@@ -1174,8 +1174,195 @@ main :: proc() -> int {
 	return len(s)
 }'
 
-expect_reject string_indexing_not_supported "indexing requires an array or slice" 'package main
-main :: proc() { s := "hi"; c := s[0] }'
+build_and_run string_index_chars 1 "package main
+main :: proc() -> int {
+	s := \"hello\"
+	if s[0] == 'h' && s[1] == 'e' && s[4] == 'o' { return 1 }
+	return 0
+}"
+
+build_and_run string_index_literal 2 "package main
+main :: proc() -> int {
+	if \"world\"[2] == 'r' { return 2 }
+	return 0
+}"
+
+build_and_run string_index_slice 3 "package main
+main :: proc() -> int {
+	s := \"hello\"
+	t := s[1:4]
+	if t[0] == 'e' && t[2] == 'l' { return 3 }
+	return 0
+}"
+
+build_and_run string_index_uint_literal 4 "package main
+main :: proc() -> int {
+	s := \"hello\"
+	if s[1] == 101 && 104 == s[0] { return 4 }
+	return 0
+}"
+
+build_and_run string_index_loop 2 "package main
+main :: proc() -> int {
+	s := \"hello\"
+	n := 0
+	for i := 0; i < len(s); i += 1 {
+		if s[i] == 'l' { n += 1 }
+	}
+	return n
+}"
+
+build_and_run string_eq_literals 1 'package main
+main :: proc() -> int {
+	if "abc" == "abc" && "abc" != "abd" && "abc" != "ab" {
+		return 1
+	}
+	return 0
+}'
+
+build_and_run string_eq_runtime 2 'package main
+main :: proc() -> int {
+	a := "hello"
+	b := "hello"
+	c := "hellp"
+	if a == b && a != c && b != c {
+		return 2
+	}
+	return 0
+}'
+
+build_and_run string_eq_slices 3 'package main
+main :: proc() -> int {
+	s := "hello"
+	if s[1:4] == "ell" && s[1:4] != "elm" && s[:] == s {
+		return 3
+	}
+	return 0
+}'
+
+build_and_run string_eq_empty 4 'package main
+main :: proc() -> int {
+	a := ""
+	b := "hello"
+	t := b[2:2]
+	if a == t && a == "" && a != b {
+		return 4
+	}
+	return 0
+}'
+
+build_and_run string_eq_globals 5 'package main
+G := "hello"
+H: string = "hello"
+main :: proc() -> int {
+	if G == H && G == "hello" && H != "world" {
+		return 5
+	}
+	return 0
+}'
+
+build_and_run string_eq_params 6 'package main
+same :: proc(a, b: string) -> bool { return a == b }
+main :: proc() -> int {
+	if same("ab", "ab") && !same("ab", "abc") && !same("xyz", "xyw") {
+		return 6
+	}
+	return 0
+}'
+
+build_and_run string_eq_const 7 'package main
+SAME :: "abc" == "abc"
+DIFF :: "abc" != "abd"
+main :: proc() -> int {
+	if SAME && DIFF { return 7 }
+	return 0
+}'
+
+build_and_run u8_arrays_structs_copies 8 "package main
+S :: struct { tag: u8, x: int, flag: u8 }
+main :: proc() -> int {
+	a := [3]u8{'a', 'b', 'c'}
+	b := a
+	b[1] = 'z'
+	if a[1] != 'b' || b[1] != 'z' { return 1 }
+	s := S{'x', 40, 'y'}
+	t := s
+	t.x += 2
+	if s.x != 40 || t.x != 42 || t.tag != 'x' || t.flag != 'y' { return 2 }
+	return 8
+}"
+
+build_and_run u8_pointer_field 9 "package main
+S :: struct { a: u8, b: u8 }
+main :: proc() -> int {
+	c: u8 = 'a'
+	p := &c
+	p^ = 'b'
+	if c != 'b' { return 1 }
+	s := S{'h', 'i'}
+	ps := &s.b
+	ps^ = 'j'
+	if s.a == 'h' && s.b == 'j' { return 9 }
+	return 0
+}"
+
+build_and_run char_literal_escapes 10 "package main
+main :: proc() -> int {
+	if '\\n' == 10 && '\\x41' == 'A' && '\\0' == 0 && '\\\\' == 92 {
+		return 10
+	}
+	return 0
+}"
+
+build_and_run u8_global 11 "package main
+G: u8 = 'A'
+H := 66
+main :: proc() -> int {
+	if G == 'A' && H == 66 {
+		G += 2
+		if G == 'C' { return 11 }
+	}
+	return 0
+}"
+
+build_and_run u8_param_and_return 12 "package main
+f :: proc(c: u8) -> u8 { return c }
+main :: proc() -> int {
+	if f('q') == 'q' { return 12 }
+	return 0
+}"
+
+build_and_run u8_small_array_copy 13 "package main
+P :: struct { c: u8 }
+main :: proc() -> int {
+	a := [2]P{P{'a'}, P{'b'}}
+	b := a
+	b[1].c = 'c'
+	if a[1].c == 'b' && b[1].c == 'c' { return 13 }
+	return 0
+}"
+
+expect_reject string_index_assign "cannot assign to a string element" "package main
+main :: proc() {
+	s := \"hi\"
+	s[0] = 'x'
+}"
+
+expect_reject string_index_address "cannot take the address of a string element" "package main
+main :: proc() {
+	s := \"hi\"
+	p := &s[0]
+}"
+
+expect_reject u8_literal_out_of_range "cannot initialize" "package main
+main :: proc() {
+	x: u8 = 256
+}"
+
+expect_reject empty_char_literal "empty character literal" "package main
+main :: proc() {
+	c := ''
+}"
 
 expect_reject too_many_string_register_slots "more than 6 parameters" 'package main
 f :: proc(a: string, b: string, c: string, d: string) -> int { return 0 }

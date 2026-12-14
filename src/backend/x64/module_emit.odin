@@ -105,14 +105,32 @@ is_aggregate_type :: proc(p: ^Proc_Builder, id: types.ID) -> bool {
 	return types.is_aggregate(&p.m.program.types, id)
 }
 
-// Copy size bytes from [rax] to [rcx] using r8 as scratch. Sizes are multiples of 8.
+// Copy size bytes from [rax] to [rcx] using r8 as scratch.
 @(private)
-emit_copy_qwords :: proc(e: ^Emitter, size: int) {
+emit_copy_bytes :: proc(e: ^Emitter, size: int) {
 	off := 0
-	for off < size {
+	for off + 8 <= size {
 		mov_r64_m64(e, .R8, .RAX, i32(off))
 		mov_m64_r64(e, .RCX, i32(off), .R8)
 		off += 8
+	}
+	for off < size {
+		movzx_r32_m8(e, .R8, .RAX, i32(off))
+		mov_m8_r64(e, .RCX, i32(off), .R8)
+		off += 1
+	}
+}
+
+// Load a scalar from the address in rax. Aggregate values stay as addresses.
+@(private)
+emit_load_at_rax :: proc(p: ^Proc_Builder, type_id: types.ID) {
+	if is_aggregate_type(p, type_id) {
+		return
+	}
+	if types.kind_of(&p.m.program.types, type_id) == .U8 {
+		movzx_r32_m8(&p.m.e, .RAX, .RAX, 0)
+	} else {
+		mov_r64_m64(&p.m.e, .RAX, .RAX, 0)
 	}
 }
 
@@ -254,10 +272,11 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Index:
 		arr_info := types.info_of(&p.m.program.types, expr.left.type)
 		elem_size := types.size_of(&p.m.program.types, arr_info.elem)
-		// Array values evaluate to their base address; slice values to their header,
-		// whose first word is the element data pointer.
+		// Array values evaluate to their base address; string/slice values to their
+		// header, whose first word is the element data pointer.
+		base_kind := types.kind_of(&p.m.program.types, expr.left.type)
 		emit_expr(p, expr.left)
-		if types.kind_of(&p.m.program.types, expr.left.type) == .Slice {
+		if base_kind == .Slice || base_kind == .String {
 			mov_r64_m64(e, .RAX, .RAX, 0)
 		}
 		push_rax(p)
@@ -315,7 +334,7 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			if field.offset != 0 {
 				add_r64_imm32(e, .RCX, u32(field.offset))
 			}
-			emit_copy_qwords(e, types.size_of(&p.m.program.types, field.type))
+			emit_copy_bytes(e, types.size_of(&p.m.program.types, field.type))
 		} else {
 			mov_m64_r64(e, .RCX, i32(field.offset), .RAX)
 		}
@@ -338,7 +357,7 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			if off != 0 {
 				add_r64_imm32(e, .RCX, u32(off))
 			}
-			emit_copy_qwords(e, elem_size)
+			emit_copy_bytes(e, elem_size)
 		} else {
 			mov_m64_r64(e, .RCX, i32(off), .RAX)
 		}
@@ -408,6 +427,51 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+emit_string_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	is_eq := expr.binary_op == .Eq
+
+	emit_expr(p, expr.left)
+	push_rax(p)
+	emit_expr(p, expr.right)
+	mov_r64_r64(e, .R8, .RAX) // right header
+	pop_reg(p, .R9)           // left header
+
+	mov_r64_m64(e, .RCX, .R9, 8) // left length
+	mov_r64_m64(e, .RDX, .R8, 8) // right length
+	not_equal := new_label(p)
+	cmp_r64_r64(e, .RCX, .RDX)
+	emit_jcc(p, .NE, not_equal)
+
+	mov_r64_m64(e, .R9, .R9, 0) // left data
+	mov_r64_m64(e, .R8, .R8, 0) // right data
+	equal := new_label(p)
+	cmp_r64_r64(e, .R9, .R8)
+	emit_jcc(p, .E, equal)
+	test_r64_r64(e, .RCX, .RCX)
+	emit_jcc(p, .E, equal)
+
+	loop_label := new_label(p)
+	bind_label(p, loop_label)
+	movzx_r32_m8(e, .RAX, .R9, 0)
+	movzx_r32_m8(e, .RDX, .R8, 0)
+	cmp_r64_r64(e, .RAX, .RDX)
+	emit_jcc(p, .NE, not_equal)
+	add_r64_imm32(e, .R9, 1)
+	add_r64_imm32(e, .R8, 1)
+	sub_r64_imm32(e, .RCX, 1)
+	emit_jcc(p, .NE, loop_label)
+
+	bind_label(p, equal)
+	mov_r32_imm32(e, .RAX, 1 if is_eq else 0)
+	end := new_label(p)
+	emit_jmp(p, end)
+	bind_label(p, not_equal)
+	mov_r32_imm32(e, .RAX, 0 if is_eq else 1)
+	bind_label(p, end)
+}
+
+@(private)
 emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	switch expr.kind {
@@ -449,19 +513,26 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 
 	case .Local:
+		local_kind := types.kind_of(&p.m.program.types, expr.type)
 		if is_aggregate_type(p, expr.type) {
 			lea_r64_m64(e, .RAX, .RBP, local_disp_of(p, expr.local))
+		} else if local_kind == .U8 {
+			movzx_r32_m8(e, .RAX, .RBP, local_disp_of(p, expr.local))
 		} else {
 			mov_r64_m64(e, .RAX, .RBP, local_disp_of(p, expr.local))
 		}
 
 	case .Global:
-		if is_aggregate_type(p, expr.type) {
+		global_kind := types.kind_of(&p.m.program.types, expr.type)
+		if is_aggregate_type(p, expr.type) || global_kind == .U8 {
 			off := lea_rax_rip(e)
 			append(&p.m.relocations, elf.Relocation{
 				offset = u64(off), kind = .PC32, target = .Data,
 				addend = i64(p.m.global_offsets[expr.global]) - 4,
 			})
+			if global_kind == .U8 {
+				movzx_r32_m8(e, .RAX, .RAX, 0)
+			}
 		} else {
 			off := mov_r64_rip_m64(e, .RAX)
 			append(&p.m.relocations, elf.Relocation{
@@ -475,9 +546,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Deref:
 		emit_expr(p, expr.left)
-		if !is_aggregate_type(p, expr.type) {
-			mov_r64_m64(e, .RAX, .RAX, 0)
-		}
+		emit_load_at_rax(p, expr.type)
 
 	case .Len:
 		emit_expr(p, expr.left)
@@ -494,9 +563,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Field, .Index:
 		emit_lvalue_addr(p, expr)
-		if !is_aggregate_type(p, expr.type) {
-			mov_r64_m64(e, .RAX, .RAX, 0)
-		}
+		emit_load_at_rax(p, expr.type)
 
 	case .Struct_Literal:
 		emit_struct_literal(p, expr)
@@ -518,6 +585,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_call(p, expr.callee, expr.args)
 
 	case .Binary:
+		if (expr.binary_op == .Eq || expr.binary_op == .Ne) && types.kind_of(&p.m.program.types, expr.left.type) == .String {
+			emit_string_equality(p, expr)
+			break
+		}
 		switch expr.binary_op {
 		case .LAnd:
 			end := new_label(p)
@@ -591,10 +662,14 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		if is_aggregate_type(p, local_type) {
 			emit_expr(p, stmt.expr) // address of source aggregate
 			lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.local))
-			emit_copy_qwords(e, types.size_of(&p.m.program.types, local_type))
+			emit_copy_bytes(e, types.size_of(&p.m.program.types, local_type))
 		} else {
 			emit_expr(p, stmt.expr)
-			mov_m64_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+			if types.kind_of(&p.m.program.types, local_type) == .U8 {
+				mov_m8_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+			} else {
+				mov_m64_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+			}
 		}
 
 	case .Assign:
@@ -604,7 +679,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			push_rax(p)
 			emit_expr(p, stmt.expr) // source address
 			pop_reg(p, .RCX) // destination address
-			emit_copy_qwords(e, types.size_of(&p.m.program.types, stmt.lhs.type))
+			emit_copy_bytes(e, types.size_of(&p.m.program.types, stmt.lhs.type))
 		} else {
 			emit_lvalue_addr(p, stmt.lhs)
 			push_rax(p)
@@ -612,7 +687,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_expr(p, stmt.expr)
 			} else {
 				// Load old value from the saved address.
-				mov_r64_m64(e, .RAX, .RAX, 0)
+				emit_load_at_rax(p, stmt.lhs.type)
 				push_rax(p)
 				emit_expr(p, stmt.expr)
 				mov_r64_r64(e, .RCX, .RAX)
@@ -620,7 +695,11 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_compound_op(e, stmt.assign_op)
 			}
 			pop_reg(p, .RCX) // target address
-			mov_m64_r64(e, .RCX, 0, .RAX)
+			if types.kind_of(&p.m.program.types, stmt.lhs.type) == .U8 {
+				mov_m8_r64(e, .RCX, 0, .RAX)
+			} else {
+				mov_m64_r64(e, .RCX, 0, .RAX)
+			}
 		}
 
 	case .Return:
@@ -734,7 +813,11 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			mov_m64_r64(&m.e, .RBP, disp + 8, ARG_REGS[arg_slot + 1])
 			arg_slot += 2
 		} else {
-			mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
+			if types.kind_of(&m.program.types, ptype) == .U8 {
+				mov_m8_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
+			} else {
+				mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
+			}
 			arg_slot += 1
 		}
 	}
@@ -824,27 +907,30 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	defer delete(global_offsets)
 	m.global_offsets = global_offsets
 	for &g, i in program.globals {
+		size := types.size_of(&program.types, g.type)
+		align := types.align_of(&program.types, g.type)
+		if align < 1 {
+			align = 1
+		}
+		target := align_up_int(len(m.data), align)
+		for len(m.data) < target {
+			append(&m.data, 0)
+		}
 		global_offsets[i] = len(m.data)
 		kind := types.kind_of(&program.types, g.type)
-		if kind == .String {
-			for _ in 0 ..< 16 {
-				append(&m.data, 0)
-			}
-			continue
-		}
-		if kind == .CString {
-			for _ in 0 ..< 8 {
+		if kind == .String || kind == .CString {
+			for _ in 0 ..< size {
 				append(&m.data, 0)
 			}
 			continue
 		}
 		bits := u64(0)
-		if kind == .Int {
+		if kind == .Int || kind == .U8 {
 			bits = g.int_value
 		} else if kind == .Bool {
 			bits = 1 if g.bool_value else 0
 		}
-		for bi in 0 ..< 8 {
+		for bi in 0 ..< size {
 			append(&m.data, u8(bits >> (8 * u32(bi))))
 		}
 	}

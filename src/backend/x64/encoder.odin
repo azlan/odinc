@@ -222,10 +222,7 @@ jcc_rel32 :: proc(e: ^Emitter, cond: Condition) -> int {
 // Memory operands use [base + disp], with no index register. The SIB byte is
 // emitted when the base is rsp/r12 (low bits == 4).
 @(private)
-emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wide: bool) {
-	emit_rex(e, wide, reg, base)
-	append(&e.code, opcode)
-
+emit_mem_modrm :: proc(e: ^Emitter, reg: Reg, base: Reg, disp: i32) {
 	base_low := u8(base) & 0x07
 	mod := u8(0x00)
 	if disp == 0 && base_low != 5 {
@@ -244,6 +241,13 @@ emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wid
 	} else if mod == 0x80 {
 		emit_u32(e, u32(disp))
 	}
+}
+
+@(private)
+emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wide: bool) {
+	emit_rex(e, wide, reg, base)
+	append(&e.code, opcode)
+	emit_mem_modrm(e, reg, base, disp)
 }
 
 // lea rax, [rip + disp32]; returns the offset of the 32-bit displacement.
@@ -285,6 +289,27 @@ mov_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 // mov [base + disp], r64
 mov_m64_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 	emit_mem_op(e, 0x89, src, base, disp, true)
+}
+
+// movzx r32, byte [base + disp]
+movzx_r32_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_rex(e, false, dst, base)
+	append(&e.code, 0x0F, 0xB6)
+	emit_mem_modrm(e, dst, base, disp)
+}
+
+// mov byte [base + disp], src8. REX is always emitted so rsp/rbp/rsi/rdi
+// select their low byte registers instead of ah/ch/dh/bh.
+mov_m8_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
+	rex := u8(0x40)
+	if (u8(src) & 0x08) != 0 {
+		rex |= 0x04
+	}
+	if (u8(base) & 0x08) != 0 {
+		rex |= 0x01
+	}
+	append(&e.code, rex, 0x88)
+	emit_mem_modrm(e, src, base, disp)
 }
 
 syscall :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x05) }

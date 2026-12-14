@@ -1141,6 +1141,12 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		node^ = ast.Expr{kind = .Int_Literal, pos = tok.pos, int_value = tok.int_value}
 		return node, true
 
+	case .Char_Lit:
+		advance(p)
+		node := new(ast.Expr)
+		node^ = ast.Expr{kind = .Char_Literal, pos = tok.pos, int_value = tok.int_value}
+		return node, true
+
 	case .Kw_True, .Kw_False:
 		advance(p)
 		node := new(ast.Expr)

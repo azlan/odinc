@@ -20,14 +20,15 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   relocations, crt1-style `_start` calling `__libc_start_main`; no `ld`, C
   compiler, or other tool subprocess is used. Both static and libc-using builds
   succeed with `PATH=/nonexistent`.
-- Type table (`src/types/`): primitives, interned pointers/arrays/slices, strings,
-  structs with field offsets/alignment and DFS layout, by-value cycle detection.
+- Type table (`src/types/`): primitives (including 1-byte `u8`), interned
+  pointers/arrays/slices, strings, structs with field offsets/alignment and DFS
+  layout, by-value cycle detection.
 - Lexer, parser, semantic checker, and direct x86-64 emitter for:
   - procedures in any order, calls, recursion, mutual recursion;
-  - `int` (`i32`/`i64` aliases), `bool`, `cstring`, `string`, pointers `^T`,
-    slices `[]T`, arrays `[N]T`, structs, and void; up to six SysV integer
-    argument register slots (string/slice values consume two consecutive slots and
-    return in `rax:rdx`);
+  - `int` (`i32`/`i64` aliases), `u8` (1-byte, byte load/store), `bool`, `cstring`,
+    `string`, pointers `^T`, slices `[]T`, arrays `[N]T`, structs, and void; up to
+    six SysV integer argument register slots (string/slice values consume two
+    consecutive slots and return in `rax:rdx`);
   - package-level constants (lazy evaluation, forward refs, cycles, folding) and
     variables (initialized `.data`; int/bool direct, cstring/string runtime-initialized;
     RIP-relative access; local shadowing);
@@ -36,7 +37,9 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   - structs, positional struct literals, field access/pointer auto-deref, nested
     aggregates, aggregate copies; arrays with literals, indexing, and `len`;
   - real `string` values `{data,len}`, implicit literal-to-cstring conversion,
-    `cstring(s)` builtin, `len(string)`, string slicing, string globals;
+    `cstring(s)` builtin, `len(string)`, string slicing, string globals, string
+    indexing to `u8`, and content equality/inequality (`==`/`!=`), including in
+    constant expressions;
   - slices from arrays/strings/slices (`s[lo:hi]`, `s[lo:]`, `s[:hi]`, `s[:]`),
     slice indexing/mutation, slices of structs, slices as parameters/returns, ABI
     two-word argument/return handling;
@@ -45,21 +48,23 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     literals with escapes, `foreign import` blocks with libc calls;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 29 unit tests and 144 end-to-end compile/run/reject tests pass via
+- 30 unit tests and 165 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
-  libc `puts`/`strlen`/`strcmp`/`exit`, strings/slices and their ABI, structs,
-  arrays, pointers, constants/globals, and loader rejection of unresolved symbols.
+  libc `puts`/`strlen`/`strcmp`/`exit`, strings/slices and their ABI, string
+  indexing/equality, `u8` storage and byte copies, structs, arrays, pointers,
+  constants/globals, and loader rejection of unresolved symbols.
 - Temporary limitations: struct/array parameters/returns/globals and slice globals
-  are rejected; string indexing/equality/concatenation are not implemented; composite
-  literals are positional with all fields/elements required; indexing/slicing is
-  unchecked; `bool` is an 8-byte cell so aggregate layout is not yet ABI-compatible;
-  dynamic images use one RWX `PT_LOAD` segment; only libc is linked.
+  are rejected; string concatenation and ordered comparisons are not implemented;
+  composite literals are positional with all fields/elements required;
+  indexing/slicing is unchecked; `bool` is an 8-byte cell so aggregate layout is
+  not yet ABI-compatible; dynamic images use one RWX `PT_LOAD` segment; only libc
+  is linked.
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: bounds checks, string indexing/equality, aggregate globals/ABI for
-structs/arrays, packages/imports, multi-library dynamic linking, and then official
-runtime/core work.
+Next up: bounds checks, aggregate globals/ABI for structs/arrays,
+packages/imports, multi-library dynamic linking, and then official runtime/core
+work.
 
 ## Non-negotiable constraints
 

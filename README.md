@@ -9,8 +9,8 @@ JUMP_SLOT relocations, and a crt1-style `_start` stub that enters libc through
 
 **Current state:** working native vertical slice. `odinc build file.odin -o prog`
 compiles multiple procedures with parameters, calls, recursion, booleans, control
-flow, 64-bit integers, pointers, structs, arrays, string literals, package-level
-constants/variables, and foreign libc calls. Both static and dynamic builds run with
+flow, 64-bit integers, 8-bit bytes (`u8`), pointers, structs, arrays, strings,
+slices, package-level constants/variables, and foreign libc calls. Both static and dynamic builds run with
 no external tools at all.
 
 ## Build
@@ -31,7 +31,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 144 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 165 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -76,7 +76,8 @@ EOF
   SysV AMD64 integer argument registers. `string` and slice parameters/returns use
   two consecutive register words (data, length), matching a two-integer aggregate
   ABI. Stack-passed arguments are not implemented yet.
-- Types: `int` (signed 64-bit; `i32` and `i64` are temporary aliases), `bool`,
+- Types: `int` (signed 64-bit; `i32` and `i64` are temporary aliases), `u8`
+  (unsigned 8-bit byte with true 1-byte layout and byte loads/stores), `bool`,
   `cstring` (pointer to NUL-terminated bytes, 64-bit), `string` (16-byte
   `{data, len}` value), slices `[]T` (16-byte `{data, len}` value), pointers `^T`
   to any supported type (arbitrary pointer depth), arrays `[N]T`, and named
@@ -89,6 +90,9 @@ EOF
   unary `-`, `!`, prefix address-of `&lvalue`, postfix dereference `expr^`,
   arithmetic `+ - * / %`, bitwise `& | ~` (XOR is `~`, matching Odin), comparisons
   `== != < <= > >=` (including pointer equality), and short-circuiting `&& ||`.
+- Character literals `'a'`, with escapes `\n \r \t \\ \" \' \0 \xNN`, have
+  type `u8`; untyped integer literals in `0..255` coerce to `u8` in typed
+  contexts.
 - String literals with escapes `\n \r \t \\ \" \' \0 \xNN`; string data is
   NUL-terminated and placed in `.rodata`. A string literal has type `string`
   (`{data, len}`) and implicitly converts to `cstring` in typed cstring contexts
@@ -96,10 +100,12 @@ EOF
   converts a `string` value to its data pointer.
 - Strings and slices: `len(s)` runtime length for strings/slices (compile-time
   length for arrays), slicing `s[lo:hi]`, `s[lo:]`, `s[:hi]`, `s[:]` for arrays,
-  strings, and slices, and indexing `s[i]` for slices (not strings yet). Slices
-  alias their backing array/string and can be passed to and returned from
-  procedures. String globals are initialized in the entry stub/wrapper with a
-  16-byte `{data, len}` cell. Bounds are not checked yet.
+  strings, and slices, indexing `s[i]` for slices and strings (string indexing
+  yields a byte unlike slices, so strings are not assignable via `s[i]`), and
+  content equality/inequality `==`/`!=` for strings (also folded in constant
+  expressions). Slices alias their backing array/string and can be passed to and
+  returned from procedures. String globals are initialized in the entry stub/wrapper
+  with a 16-byte `{data, len}` cell. Bounds are not checked yet.
 - `string` and slice locals/fields/elements work as 16-byte memory aggregates and
   copy independently. Slices of structs and arrays of strings are supported.
 - Foreign calls:
@@ -141,12 +147,13 @@ EOF
 Pointers can be used in locals, globals (runtime values, not constant initializers
 yet), parameters, and return types. Struct and array values are currently rejected
 as procedure parameters/return values and as global variable types (their ABI and
-initialized-data paths are not implemented yet). `bool` is still an 8-byte memory
-cell internally, so struct layout is not yet C/Odin ABI-compatible. Address-of works on locals, globals, and
+initialized-data paths are not implemented yet). `u8` has 1-byte layout, but `bool`
+is still an 8-byte memory cell internally, so struct layout is not yet C/Odin
+ABI-compatible. Address-of works on locals, globals, and
 pointer dereferences; dereferences are lvalues and may be chained.
 
 Not implemented yet: struct/array parameters/returns/globals, slice globals, string
-indexing/concatenation/equality, keyed composite literals, bounds checks,
+concatenation/ordered comparisons, keyed composite literals, bounds checks,
 packages/imports, `defer`,
 multiple returns, named results, method syntax, stack-passed arguments, variadics,
 compiler intrinsics, official runtime/core, inline asm, built-in linker, DWARF.

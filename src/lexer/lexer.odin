@@ -9,6 +9,7 @@ Token_Kind :: enum {
 
 	Ident,
 	Int_Lit,
+	Char_Lit,
 	String_Lit,
 
 	Kw_Package,
@@ -83,6 +84,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .EOF:            return "end of file"
 	case .Ident:          return "identifier"
 	case .Int_Lit:        return "integer literal"
+	case .Char_Lit:       return "character literal"
 	case .String_Lit:     return "string literal"
 	case .Kw_Package:     return "'package'"
 	case .Kw_Proc:        return "'proc'"
@@ -283,6 +285,9 @@ scan_token :: proc(l: ^Lexer) -> Token {
 	if c == '"' {
 		return scan_string(l)
 	}
+	if c == '\'' {
+		return scan_char(l)
+	}
 
 	// Two-character operators.
 	if l.pos + 1 < len(text) {
@@ -355,6 +360,66 @@ scan_token :: proc(l: ^Lexer) -> Token {
 		return Token{kind = .Invalid, pos = start, end = l.pos}
 	}
 	return Token{kind = kind, pos = start, end = l.pos}
+}
+
+@(private)
+scan_char :: proc(l: ^Lexer) -> Token {
+	text := l.file.text
+	start := l.pos
+	l.pos += 1 // opening quote
+	if l.pos >= len(text) || text[l.pos] == '\n' {
+		diag.add(l.diags, start, "unterminated character literal")
+		return Token{kind = .Invalid, pos = start, end = l.pos}
+	}
+	value := u64(0)
+	c := text[l.pos]
+	if c == '\\' {
+		l.pos += 1
+		if l.pos >= len(text) {
+			diag.add(l.diags, start, "unterminated character literal")
+			return Token{kind = .Invalid, pos = start, end = l.pos}
+		}
+		e := text[l.pos]
+		l.pos += 1
+		switch e {
+		case 'n':  value = '\n'
+		case 'r':  value = '\r'
+		case 't':  value = '\t'
+		case '\\': value = '\\'
+		case '"':  value = '"'
+		case '\'': value = '\''
+		case '0':  value = 0
+		case 'x':
+			if l.pos + 1 >= len(text) {
+				diag.add(l.diags, start, "incomplete hex escape sequence")
+				return Token{kind = .Invalid, pos = start, end = l.pos}
+			}
+			hi, hi_ok := digit_value(text[l.pos])
+			lo, lo_ok := digit_value(text[l.pos + 1])
+			if !hi_ok || !lo_ok || hi >= 16 || lo >= 16 {
+				diag.add(l.diags, start, "invalid hex escape sequence")
+				return Token{kind = .Invalid, pos = start, end = l.pos}
+			}
+			value = (hi << 4) | lo
+			l.pos += 2
+		case:
+			diag.add(l.diags, start, "unsupported escape sequence '\\%c'", rune(e))
+			return Token{kind = .Invalid, pos = start, end = l.pos}
+		}
+	} else {
+		if c == '\'' {
+			diag.add(l.diags, start, "empty character literal")
+			return Token{kind = .Invalid, pos = start, end = l.pos}
+		}
+		value = u64(c)
+		l.pos += 1
+	}
+	if l.pos >= len(text) || text[l.pos] != '\'' {
+		diag.add(l.diags, start, "unterminated character literal; expected closing quote")
+		return Token{kind = .Invalid, pos = start, end = l.pos}
+	}
+	l.pos += 1 // closing quote
+	return Token{kind = .Char_Lit, pos = start, end = l.pos, int_value = value}
 }
 
 @(private)

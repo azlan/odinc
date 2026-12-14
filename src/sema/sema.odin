@@ -122,6 +122,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 		return Const_Value{type = types.INT, int_value = e.int_value}, true
 
+	case .Char_Literal:
+		return Const_Value{type = types.U8, int_value = e.int_value}, true
+
 	case .Bool_Literal:
 		return Const_Value{type = types.BOOL, bool_value = e.bool_value}, true
 
@@ -235,21 +238,31 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 
 		case .Eq, .Ne:
-			if left.type != right.type || (left.type != types.INT && left.type != types.BOOL) {
+			if left.type != right.type || (left.type != types.INT && left.type != types.U8 && left.type != types.BOOL && left.type != types.STRING) {
 				diag.add(env.diags, e.pos, "cannot compare %s and %s for equality in a constant expression", type_name(env.tt, left.type), type_name(env.tt, right.type))
 				return {}, false
 			}
 			equal := false
-			if left.type == types.INT {
+			if left.type == types.INT || left.type == types.U8 {
 				equal = left.int_value == right.int_value
-			} else {
+			} else if left.type == types.BOOL {
 				equal = left.bool_value == right.bool_value
+			} else {
+				equal = len(left.string_bytes) == len(right.string_bytes)
+				if equal {
+					for i in 0 ..< len(left.string_bytes) {
+						if left.string_bytes[i] != right.string_bytes[i] {
+							equal = false
+							break
+						}
+					}
+				}
 			}
 			return Const_Value{type = types.BOOL, bool_value = equal if e.binary_op == .Eq else !equal}, true
 
 		case .Lt, .Le, .Gt, .Ge:
-			if left.type != types.INT || right.type != types.INT {
-				diag.add(env.diags, e.pos, "ordered comparison requires 'int' operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
+			if !types.is_integer(env.tt, left.type) || left.type != right.type {
+				diag.add(env.diags, e.pos, "ordered comparison requires matching integer operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
 				return {}, false
 			}
 			sa := i64(left.int_value)
@@ -448,6 +461,8 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 	switch te.name {
 	case "int", "i32", "i64":
 		return types.INT, true
+	case "u8":
+		return types.U8, true
 	case "bool":
 		return types.BOOL, true
 	case "cstring":
@@ -503,6 +518,10 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = types.CSTRING
 		return true
 	}
+	if expr.kind == .Int_Literal && expr.type == types.INT && want == types.U8 && expr.int_value <= 255 {
+		expr.type = types.U8
+		return true
+	}
 	return false
 }
 
@@ -518,6 +537,14 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 		out := new_expr(c)
 		out.kind = .Int_Literal
 		out.type = types.INT
+		out.pos = e.pos
+		out.int_value = e.int_value
+		return out
+
+	case .Char_Literal:
+		out := new_expr(c)
+		out.kind = .Int_Literal
+		out.type = types.U8
 		out.pos = e.pos
 		out.int_value = e.int_value
 		return out
@@ -562,7 +589,7 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 				out.pos = e.pos
 				out.type = v.type
 				switch v.type {
-				case types.INT:
+				case types.INT, types.U8:
 					out.kind = .Int_Literal
 					out.int_value = v.int_value
 				case types.BOOL:
@@ -635,6 +662,12 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 		if right == nil {
 			return nil
 		}
+		// Untyped integer literals coerce to u8 when the other operand is u8.
+		if left.type == types.U8 && right.type == types.INT && right.kind == .Int_Literal && right.int_value <= 255 {
+			right.type = types.U8
+		} else if right.type == types.U8 && left.type == types.INT && left.kind == .Int_Literal && left.int_value <= 255 {
+			left.type = types.U8
+		}
 		out := new_expr(c)
 		out.kind = .Binary
 		out.pos = e.pos
@@ -644,11 +677,11 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 
 		switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor:
-			if left.type != types.INT || right.type != types.INT {
+			if left.type != right.type || !types.is_integer(&c.program.types, left.type) {
 				diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
-			out.type = types.INT
+			out.type = left.type
 		case .LAnd, .LOr:
 			if left.type != types.BOOL || right.type != types.BOOL {
 				diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
@@ -657,13 +690,13 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			out.type = types.BOOL
 		case .Eq, .Ne:
 			left_kind := types.kind_of(&c.program.types, left.type)
-			if left.type != right.type || (left_kind != .Int && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer) {
+			if left.type != right.type || (left_kind != .Int && left_kind != .U8 && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .String) {
 				diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
 			out.type = types.BOOL
 		case .Lt, .Le, .Gt, .Ge:
-			if left.type != types.INT || right.type != types.INT {
+			if left.type != right.type || !types.is_integer(&c.program.types, left.type) {
 				diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -678,6 +711,10 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 		}
 		if !is_lvalue(operand) {
 			diag.add(c.diags, e.pos, "cannot take the address of this expression")
+			return nil
+		}
+		if operand.kind == .Index && types.kind_of(&c.program.types, operand.left.type) == .String {
+			diag.add(c.diags, e.pos, "cannot take the address of a string element")
 			return nil
 		}
 		out := new_expr(c)
@@ -748,8 +785,8 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			return nil
 		}
 		base_kind := types.kind_of(&c.program.types, base.type)
-		if base_kind != .Array && base_kind != .Slice {
-			diag.add(c.diags, e.pos, "indexing requires an array or slice, got %s", type_name(&c.program.types, base.type))
+		if base_kind != .Array && base_kind != .Slice && base_kind != .String {
+			diag.add(c.diags, e.pos, "indexing requires an array, slice, or string, got %s", type_name(&c.program.types, base.type))
 			return nil
 		}
 		index := check_expr(c, e.right, false)
@@ -1056,6 +1093,10 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			diag.add(c.diags, stmt.lhs.pos, "expression is not assignable")
 			return nil, false
 		}
+		if lhs.kind == .Index && types.kind_of(&c.program.types, lhs.left.type) == .String {
+			diag.add(c.diags, stmt.lhs.pos, "cannot assign to a string element")
+			return nil, false
+		}
 		rhs := check_expr(c, stmt.expr, false)
 		if rhs == nil {
 			return nil, false
@@ -1070,7 +1111,10 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				return nil, false
 			}
 		} else {
-			if lhs.type != types.INT || rhs.type != types.INT {
+			if lhs.type == types.U8 && rhs.type == types.INT && rhs.kind == .Int_Literal && rhs.int_value <= 255 {
+				rhs.type = types.U8
+			}
+			if lhs.type != rhs.type || !types.is_integer(&c.program.types, lhs.type) {
 				diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
 				return nil, false
 			}
@@ -1454,6 +1498,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		if declared != types.INVALID {
 			if declared == types.CSTRING && val.type == types.STRING {
 				global_type = types.CSTRING
+			} else if declared == types.U8 && val.type == types.INT && val.int_value <= 255 {
+				global_type = types.U8
 			} else if declared != val.type {
 				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
 				global_valid = false
@@ -1465,7 +1511,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 
 		g := checked.Global{name = gd.name, type = global_type, pos = gd.pos}
 		switch global_type {
-		case types.INT:
+		case types.INT, types.U8:
 			g.int_value = val.int_value
 		case types.BOOL:
 			g.bool_value = val.bool_value

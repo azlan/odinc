@@ -260,3 +260,23 @@ test_sub_rsp_fixed :: proc(t: ^testing.T) {
 	patch_u32(&e, off, 128)
 	expect_code(t, e.code[:], []u8{0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00})
 }
+
+@(test)
+test_byte_load_and_store :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 32)
+	defer emitter_destroy(&e)
+
+	movzx_r32_m8(&e, .RAX, .RBP, -8)
+	movzx_r32_m8(&e, .RDX, .R9, 0)
+	mov_m8_r64(&e, .RCX, 0, .RAX)
+	mov_m8_r64(&e, .RBP, -8, .RDI)
+	mov_m8_r64(&e, .R8, 0, .R9)
+	expect_code(t, e.code[:], []u8{
+		0x0F, 0xB6, 0x45, 0xF8,
+		0x41, 0x0F, 0xB6, 0x11,
+		0x40, 0x88, 0x01,
+		0x40, 0x88, 0x7D, 0xF8,
+		0x45, 0x88, 0x08,
+	})
+}

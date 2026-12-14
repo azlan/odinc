@@ -11,9 +11,10 @@ INT     :: ID(2)
 BOOL    :: ID(3)
 CSTRING :: ID(4)
 STRING  :: ID(5)
-FIRST_DYNAMIC :: ID(6)
+U8      :: ID(6)
+FIRST_DYNAMIC :: ID(7)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8 }
 
 Info :: struct {
 	kind: Kind,
@@ -52,7 +53,8 @@ table_init :: proc(t: ^Table) {
 	// register ABI. It will become 1 byte with byte load/store support.
 	append(&t.infos, Info{kind = .Bool, size = 8, align = 8, name = "bool"})
 	append(&t.infos, Info{kind = .CString, size = 8, align = 8, name = "cstring"})
-	append(&t.infos, Info{kind = .String, size = 16, align = 8, name = "string"})
+	append(&t.infos, Info{kind = .String, size = 16, align = 8, elem = U8, name = "string"})
+	append(&t.infos, Info{kind = .U8, size = 1, align = 1, name = "u8"})
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -102,6 +104,11 @@ is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
 	return k == .String || k == .Slice
+}
+
+is_integer :: proc(t: ^Table, id: ID) -> bool {
+	k := kind_of(t, id)
+	return k == .Int || k == .U8
 }
 
 find_named :: proc(t: ^Table, name: string) -> ID {
