@@ -1,0 +1,122 @@
+package lexer
+
+import "core:testing"
+import "../source"
+import "../diag"
+
+@(test)
+test_lex_subset_program :: proc(t: ^testing.T) {
+	text := `package main
+// comment
+main :: proc() -> int {
+	x := 0x10 + 2
+	/* nested /* block */ comment */
+	return x / 2
+}`
+	file: source.File
+	source.file_init(&file, "test.odin", text)
+	defer source.file_destroy(&file)
+
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+
+	testing.expect_value(t, len(diags.items), 0)
+
+	want := []Token_Kind{
+		.Kw_Package, .Ident,
+		.Ident, .Colon_Colon, .Kw_Proc, .LParen, .RParen, .Arrow, .Ident, .LBrace,
+		.Ident, .Colon_Equals, .Int_Lit, .Plus, .Int_Lit,
+		.Kw_Return, .Ident, .Slash, .Int_Lit,
+		.RBrace, .EOF,
+	}
+	if !testing.expect_value(t, len(tokens), len(want)) {
+		return
+	}
+	for i in 0 ..< len(want) {
+		if !testing.expect_value(t, tokens[i].kind, want[i]) {
+			return
+		}
+	}
+	testing.expect_value(t, tokens[2].kind, Token_Kind.Ident)
+	testing.expect_value(t, tokens[12].int_value, u64(0x10))
+	testing.expect_value(t, tokens[14].int_value, u64(2))
+}
+
+@(test)
+test_lex_integer_bases :: proc(t: ^testing.T) {
+	text := "0b1010 0o17 0xff 1_000_000 42"
+	file: source.File
+	source.file_init(&file, "numbers.odin", text)
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+
+	testing.expect_value(t, len(diags.items), 0)
+	want := []u64{10, 15, 255, 1_000_000, 42}
+	idx := 0
+	for tok in tokens {
+		if tok.kind == .Int_Lit {
+			if idx < len(want) {
+				testing.expect_value(t, tok.int_value, want[idx])
+			}
+			idx += 1
+		}
+	}
+	testing.expect_value(t, idx, len(want))
+}
+
+@(test)
+test_lex_errors :: proc(t: ^testing.T) {
+	file: source.File
+	source.file_init(&file, "bad.odin", "0x 123abc @")
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+
+	// 0x has no digits, 123abc has a decimal-invalid digit, and @ is unexpected.
+	testing.expect_value(t, len(diags.items), 3)
+	testing.expect_value(t, tokens[len(tokens) - 2].kind, Token_Kind.Invalid)
+	testing.expect_value(t, tokens[len(tokens) - 1].kind, Token_Kind.EOF)
+}
+
+@(test)
+test_lex_operators_and_lines :: proc(t: ^testing.T) {
+	text := "if a == b && c != d || !e { x += 1; y -= 2; z *= 3 }\nreturn true"
+	file: source.File
+	source.file_init(&file, "ops.odin", text)
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+
+	testing.expect_value(t, len(diags.items), 0)
+	want := []Token_Kind{
+		.Kw_If, .Ident, .Eq, .Ident, .AndAnd, .Ident, .Ne, .Ident, .OrOr, .Bang, .Ident,
+		.LBrace, .Ident, .Plus_Equals, .Int_Lit, .Semicolon,
+		.Ident, .Minus_Equals, .Int_Lit, .Semicolon,
+		.Ident, .Star_Equals, .Int_Lit, .RBrace,
+		.Kw_Return, .Kw_True, .EOF,
+	}
+	if !testing.expect_value(t, len(tokens), len(want)) {
+		return
+	}
+	for i in 0 ..< len(want) {
+		if !testing.expect_value(t, tokens[i].kind, want[i]) {
+			return
+		}
+	}
+	testing.expect_value(t, tokens[0].line, 1)
+	testing.expect_value(t, tokens[24].kind, Token_Kind.Kw_Return)
+	testing.expect_value(t, tokens[24].line, 2)
+}

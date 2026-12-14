@@ -1,0 +1,1408 @@
+package sema
+
+import "../ast"
+import "../checked"
+import "../diag"
+import "../types"
+
+@(private)
+Scope_Entry :: struct {
+	name: string,
+	local: int,
+}
+
+@(private)
+Scopes :: struct {
+	entries: [dynamic]Scope_Entry,
+	marks: [dynamic]int,
+}
+
+@(private)
+scopes_push :: proc(s: ^Scopes) {
+	append(&s.marks, len(s.entries))
+}
+
+@(private)
+scopes_pop :: proc(s: ^Scopes) {
+	mark := s.marks[len(s.marks) - 1]
+	resize(&s.marks, len(s.marks) - 1)
+	resize(&s.entries, mark)
+}
+
+@(private)
+scopes_lookup :: proc(s: ^Scopes, name: string) -> int {
+	for i := len(s.entries) - 1; i >= 0; i -= 1 {
+		if s.entries[i].name == name {
+			return s.entries[i].local
+		}
+	}
+	return -1
+}
+
+@(private)
+scopes_lookup_current :: proc(s: ^Scopes, name: string) -> bool {
+	start := s.marks[len(s.marks) - 1] if len(s.marks) > 0 else 0
+	for i := start; i < len(s.entries); i += 1 {
+		if s.entries[i].name == name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+scopes_declare :: proc(s: ^Scopes, name: string, local: int) -> bool {
+	if scopes_lookup_current(s, name) {
+		return false
+	}
+	append(&s.entries, Scope_Entry{name = name, local = local})
+	return true
+}
+
+@(private)
+Name_Entry :: struct {
+	name: string,
+	pos: int,
+}
+
+@(private)
+Const_State :: enum { Unresolved, Evaluating, Resolved, Failed }
+
+@(private)
+Const_Value :: struct {
+	type: types.ID,
+	int_value: u64,
+	bool_value: bool,
+	// Borrowed from AST string literal data.
+	string_bytes: []u8,
+}
+
+@(private)
+Const_Entry :: struct {
+	decl: ^ast.Const_Decl,
+	state: Const_State,
+	value: Const_Value,
+}
+
+@(private)
+Const_Env :: struct {
+	entries: [dynamic]Const_Entry,
+	diags: ^diag.List,
+	tt: ^types.Table,
+}
+
+@(private)
+find_const :: proc(env: ^Const_Env, name: string) -> int {
+	for i in 0 ..< len(env.entries) {
+		if env.entries[i].decl.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+find_global :: proc(program: ^checked.Program, name: string) -> int {
+	for i in 0 ..< len(program.globals) {
+		if program.globals[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
+	#partial switch e.kind {
+	case .Int_Literal:
+		max_magnitude := (u64(1) << 63) if allow_i64_min_magnitude else ((u64(1) << 63) - 1)
+		if e.int_value > max_magnitude {
+			diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
+			return {}, false
+		}
+		return Const_Value{type = types.INT, int_value = e.int_value}, true
+
+	case .Bool_Literal:
+		return Const_Value{type = types.BOOL, bool_value = e.bool_value}, true
+
+	case .String_Literal:
+		return Const_Value{type = types.CSTRING, string_bytes = e.string_bytes}, true
+
+	case .Ident:
+		index := find_const(env, e.name)
+		if index < 0 {
+			diag.add(env.diags, e.pos, "'%s' is not a compile-time constant", e.name)
+			return {}, false
+		}
+		if !resolve_const(env, index) {
+			return {}, false
+		}
+		return env.entries[index].value, true
+
+	case .Unary:
+		allow_min := e.unary_op == .Neg && e.left != nil && e.left.kind == .Int_Literal
+		left, left_ok := const_eval_expr(env, e.left, allow_i64_min_magnitude || allow_min)
+		if !left_ok {
+			return {}, false
+		}
+		switch e.unary_op {
+		case .Neg:
+			if left.type != types.INT {
+				diag.add(env.diags, e.pos, "unary '-' requires an 'int' operand, got %s", type_name(env.tt, left.type))
+				return {}, false
+			}
+			return Const_Value{type = types.INT, int_value = 0 - left.int_value}, true
+		case .Not:
+			if left.type != types.BOOL {
+				diag.add(env.diags, e.pos, "unary '!' requires a 'bool' operand, got %s", type_name(env.tt, left.type))
+				return {}, false
+			}
+			return Const_Value{type = types.BOOL, bool_value = !left.bool_value}, true
+		}
+
+	case .Binary:
+		left, left_ok := const_eval_expr(env, e.left, false)
+		if !left_ok {
+			return {}, false
+		}
+
+		// Short-circuit logical operators.
+		if e.binary_op == .LAnd || e.binary_op == .LOr {
+			if left.type != types.BOOL {
+				diag.add(env.diags, e.pos, "logical operator requires 'bool' operands, got %s", type_name(env.tt, left.type))
+				return {}, false
+			}
+			if e.binary_op == .LAnd && !left.bool_value {
+				return Const_Value{type = types.BOOL, bool_value = false}, true
+			}
+			if e.binary_op == .LOr && left.bool_value {
+				return Const_Value{type = types.BOOL, bool_value = true}, true
+			}
+			right, right_ok := const_eval_expr(env, e.right, false)
+			if !right_ok {
+				return {}, false
+			}
+			if right.type != types.BOOL {
+				diag.add(env.diags, e.pos, "logical operator requires 'bool' operands, got bool and %s", type_name(env.tt, right.type))
+				return {}, false
+			}
+			return Const_Value{type = types.BOOL, bool_value = right.bool_value}, true
+		}
+
+		right, right_ok := const_eval_expr(env, e.right, false)
+		if !right_ok {
+			return {}, false
+		}
+
+		switch e.binary_op {
+		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor:
+			if left.type != types.INT || right.type != types.INT {
+				diag.add(env.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
+				return {}, false
+			}
+			a := left.int_value
+			b := right.int_value
+			switch e.binary_op {
+			case .Add:
+				return Const_Value{type = types.INT, int_value = a + b}, true
+			case .Sub:
+				return Const_Value{type = types.INT, int_value = a - b}, true
+			case .Mul:
+				return Const_Value{type = types.INT, int_value = a * b}, true
+			case .And:
+				return Const_Value{type = types.INT, int_value = a & b}, true
+			case .Or:
+				return Const_Value{type = types.INT, int_value = a | b}, true
+			case .Xor:
+				return Const_Value{type = types.INT, int_value = a ~ b}, true
+			case .Quo, .Rem:
+				sb := i64(b)
+				if sb == 0 {
+					diag.add(env.diags, e.pos, "division by zero in constant expression")
+					return {}, false
+				}
+				if a == (u64(1) << 63) && sb == -1 {
+					diag.add(env.diags, e.pos, "division overflow in constant expression")
+					return {}, false
+				}
+				sa := i64(a)
+				if e.binary_op == .Quo {
+					return Const_Value{type = types.INT, int_value = u64(sa / sb)}, true
+				}
+				return Const_Value{type = types.INT, int_value = u64(sa % sb)}, true
+			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr:
+				unreachable()
+			}
+
+		case .Eq, .Ne:
+			if left.type != right.type || (left.type != types.INT && left.type != types.BOOL) {
+				diag.add(env.diags, e.pos, "cannot compare %s and %s for equality in a constant expression", type_name(env.tt, left.type), type_name(env.tt, right.type))
+				return {}, false
+			}
+			equal := false
+			if left.type == types.INT {
+				equal = left.int_value == right.int_value
+			} else {
+				equal = left.bool_value == right.bool_value
+			}
+			return Const_Value{type = types.BOOL, bool_value = equal if e.binary_op == .Eq else !equal}, true
+
+		case .Lt, .Le, .Gt, .Ge:
+			if left.type != types.INT || right.type != types.INT {
+				diag.add(env.diags, e.pos, "ordered comparison requires 'int' operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
+				return {}, false
+			}
+			sa := i64(left.int_value)
+			sb := i64(right.int_value)
+			result := false
+			#partial switch e.binary_op {
+			case .Lt: result = sa < sb
+			case .Le: result = sa <= sb
+			case .Gt: result = sa > sb
+			case .Ge: result = sa >= sb
+			}
+			return Const_Value{type = types.BOOL, bool_value = result}, true
+
+		case .LAnd, .LOr:
+			unreachable()
+		}
+
+	case .Call:
+		diag.add(env.diags, e.pos, "procedure calls are not allowed in constant expressions")
+		return {}, false
+
+	case .Address_Of, .Deref, .Field, .Index, .Struct_Literal, .Array_Literal:
+		diag.add(env.diags, e.pos, "expression is not a compile-time constant")
+		return {}, false
+	}
+	return {}, false
+}
+
+@(private)
+resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
+	entry := &env.entries[index]
+	switch entry.state {
+	case .Resolved:
+		return true
+	case .Failed:
+		return false
+	case .Evaluating:
+		diag.add(env.diags, entry.decl.name_pos, "constant '%s' depends on itself", entry.decl.name)
+		return false
+	case .Unresolved:
+	}
+	entry.state = .Evaluating
+	val, val_ok := const_eval_expr(env, entry.decl.expr, false)
+	if !val_ok {
+		entry.state = .Failed
+		return false
+	}
+	entry.value = val
+	entry.state = .Resolved
+	return true
+}
+
+@(private)
+Checker :: struct {
+	program: ^checked.Program,
+	procedure: ^checked.Procedure,
+	const_env: ^Const_Env,
+	diags: ^diag.List,
+	scopes: Scopes,
+	loop_depth: int,
+	ok: bool,
+}
+
+@(private)
+find_proc :: proc(program: ^checked.Program, name: string) -> int {
+	for i in 0 ..< len(program.procs) {
+		if program.procs[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+Struct_Layout_State :: enum { Unresolved, InProgress, Done, Failed }
+
+@(private)
+Struct_Layout_Env :: struct {
+	tt: ^types.Table,
+	decls: []ast.Struct_Decl,
+	ids: []types.ID,
+	state: []Struct_Layout_State,
+	diags: ^diag.List,
+}
+
+@(private)
+align_up_int :: proc(n, alignment: int) -> int {
+	return ((n + alignment - 1) / alignment) * alignment
+}
+
+@(private)
+layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
+	switch env.state[index] {
+	case .Done:
+		return true
+	case .Failed:
+		return false
+	case .InProgress:
+		diag.add(env.diags, env.decls[index].name_pos, "struct '%s' contains itself by value", env.decls[index].name)
+		return false
+	case .Unresolved:
+	}
+	env.state[index] = .InProgress
+
+	sd := &env.decls[index]
+	id := env.ids[index]
+	data := types.struct_data(env.tt, id)
+
+	offset := 0
+	max_align := 1
+	for &field in sd.fields {
+		for existing in data.fields {
+			if existing.name == field.name {
+				diag.add(env.diags, field.name_pos, "duplicate field '%s' in struct '%s'", field.name, sd.name)
+				env.state[index] = .Failed
+				return false
+			}
+		}
+		if !struct_dependencies_ready(env, field.type_expr) {
+			env.state[index] = .Failed
+			return false
+		}
+		ft, ft_ok := resolve_type_expr(env.tt, field.type_expr, env.diags, "field type")
+		if !ft_ok || ft == types.VOID {
+			env.state[index] = .Failed
+			return false
+		}
+		info := types.info_of(env.tt, ft)
+		if info.align > max_align {
+			max_align = info.align
+		}
+		offset = align_up_int(offset, info.align)
+		append(&data.fields, types.Field{name = field.name, type = ft, offset = offset})
+		offset += info.size
+	}
+
+	size := align_up_int(offset, max_align)
+	data.size = size
+	data.align = max_align
+	data.complete = true
+	info := types.info_of(env.tt, id)
+	info.size = size
+	info.align = max_align
+	env.state[index] = .Done
+	return true
+}
+
+// Ensure struct types used by value (directly or as array elements) are laid out
+// before array sizes are computed. Pointers do not require a complete pointee.
+@(private)
+struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return true
+	}
+	if te.kind == .Pointer {
+		return true
+	}
+	if te.kind == .Array {
+		return struct_dependencies_ready(env, te.elem)
+	}
+	if te.kind == .Named {
+		id := types.find_named(env.tt, te.name)
+		if id != types.INVALID {
+			return layout_struct(env, types.info_of(env.tt, id).struct_index)
+		}
+	}
+	return true
+}
+
+@(private)
+resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, label: string) -> (types.ID, bool) {
+	if te == nil {
+		return types.VOID, true
+	}
+	if te.kind == .Pointer {
+		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_ok || elem == types.INVALID || elem == types.VOID {
+			return types.INVALID, false
+		}
+		return types.add_pointer(tt, elem), true
+	}
+	if te.kind == .Array {
+		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_ok || elem == types.INVALID || elem == types.VOID {
+			return types.INVALID, false
+		}
+		return types.add_array(tt, elem, te.array_len), true
+	}
+	switch te.name {
+	case "int", "i32", "i64":
+		return types.INT, true
+	case "bool":
+		return types.BOOL, true
+	case "cstring":
+		return types.CSTRING, true
+	}
+	id := types.find_named(tt, te.name)
+	if id != types.INVALID {
+		return id, true
+	}
+	diag.add(diags, te.pos, "unsupported %s '%s'", label, te.name)
+	return types.INVALID, false
+}
+
+@(private)
+type_name :: proc(tt: ^types.Table, id: types.ID) -> string {
+	return types.name_of(tt, id)
+}
+
+@(private)
+new_expr :: proc(c: ^Checker) -> ^checked.Expr {
+	e := new(checked.Expr)
+	append(&c.procedure.exprs, e)
+	return e
+}
+
+@(private)
+new_stmt :: proc(c: ^Checker, kind: checked.Stmt_Kind, pos: int) -> ^checked.Stmt {
+	s := new(checked.Stmt)
+	s.kind = kind
+	s.pos = pos
+	append(&c.procedure.stmt_nodes, s)
+	return s
+}
+
+@(private)
+is_lvalue :: proc(e: ^checked.Expr) -> bool {
+	#partial switch e.kind {
+	case .Local, .Global, .Deref, .Field, .Index:
+		return true
+	}
+	return false
+}
+
+@(private)
+check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> ^checked.Expr {
+	#partial switch e.kind {
+	case .Int_Literal:
+		max_magnitude := (u64(1) << 63) if allow_i64_min_magnitude else ((u64(1) << 63) - 1)
+		if e.int_value > max_magnitude {
+			diag.add(c.diags, e.pos, "integer literal is out of range for 'int'")
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Int_Literal
+		out.type = types.INT
+		out.pos = e.pos
+		out.int_value = e.int_value
+		return out
+
+	case .Bool_Literal:
+		out := new_expr(c)
+		out.kind = .Bool_Literal
+		out.type = types.BOOL
+		out.pos = e.pos
+		out.bool_value = e.bool_value
+		return out
+
+	case .String_Literal:
+		bytes := make([]u8, len(e.string_bytes))
+		copy(bytes, e.string_bytes)
+		out := new_expr(c)
+		out.kind = .String_Literal
+		out.type = types.CSTRING
+		out.pos = e.pos
+		out.string_bytes = bytes
+		return out
+
+	case .Ident:
+		index := scopes_lookup(&c.scopes, e.name)
+		if index >= 0 {
+			out := new_expr(c)
+			out.kind = .Local
+			out.type = c.procedure.locals[index].type
+			out.pos = e.pos
+			out.local = index
+			return out
+		}
+
+		if c.const_env != nil {
+			ci := find_const(c.const_env, e.name)
+			if ci >= 0 {
+				if !resolve_const(c.const_env, ci) {
+					return nil
+				}
+				v := c.const_env.entries[ci].value
+				out := new_expr(c)
+				out.pos = e.pos
+				out.type = v.type
+				switch v.type {
+				case types.INT:
+					out.kind = .Int_Literal
+					out.int_value = v.int_value
+				case types.BOOL:
+					out.kind = .Bool_Literal
+					out.bool_value = v.bool_value
+				case types.CSTRING:
+					bytes := make([]u8, len(v.string_bytes))
+					copy(bytes, v.string_bytes)
+					out.kind = .String_Literal
+					out.string_bytes = bytes
+				case types.INVALID, types.VOID:
+					diag.add(c.diags, e.pos, "constant '%s' has no value", e.name)
+					return nil
+				}
+				return out
+			}
+		}
+
+		gi := find_global(c.program, e.name)
+		if gi >= 0 {
+			out := new_expr(c)
+			out.kind = .Global
+			out.type = c.program.globals[gi].type
+			out.pos = e.pos
+			out.global = gi
+			return out
+		}
+
+		if find_proc(c.program, e.name) >= 0 {
+			diag.add(c.diags, e.pos, "procedure '%s' used as a value is not supported yet", e.name)
+			return nil
+		}
+
+		diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
+		return nil
+
+	case .Unary:
+		allow_min := e.unary_op == .Neg && e.left != nil && e.left.kind == .Int_Literal
+		left := check_expr(c, e.left, allow_i64_min_magnitude || allow_min)
+		if left == nil {
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Unary
+		out.pos = e.pos
+		out.unary_op = checked.Unary_Op(e.unary_op)
+		out.left = left
+		switch e.unary_op {
+		case .Neg:
+			if left.type != types.INT {
+				diag.add(c.diags, e.pos, "unary '-' requires an 'int' operand, got %s", type_name(&c.program.types, left.type))
+				return nil
+			}
+			out.type = types.INT
+		case .Not:
+			if left.type != types.BOOL {
+				diag.add(c.diags, e.pos, "unary '!' requires a 'bool' operand, got %s", type_name(&c.program.types, left.type))
+				return nil
+			}
+			out.type = types.BOOL
+		}
+		return out
+
+	case .Binary:
+		left := check_expr(c, e.left, false)
+		if left == nil {
+			return nil
+		}
+		right := check_expr(c, e.right, false)
+		if right == nil {
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Binary
+		out.pos = e.pos
+		out.binary_op = checked.Binary_Op(e.binary_op)
+		out.left = left
+		out.right = right
+
+		switch e.binary_op {
+		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor:
+			if left.type != types.INT || right.type != types.INT {
+				diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+				return nil
+			}
+			out.type = types.INT
+		case .LAnd, .LOr:
+			if left.type != types.BOOL || right.type != types.BOOL {
+				diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+				return nil
+			}
+			out.type = types.BOOL
+		case .Eq, .Ne:
+			left_kind := types.kind_of(&c.program.types, left.type)
+			if left.type != right.type || (left_kind != .Int && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer) {
+				diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+				return nil
+			}
+			out.type = types.BOOL
+		case .Lt, .Le, .Gt, .Ge:
+			if left.type != types.INT || right.type != types.INT {
+				diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+				return nil
+			}
+			out.type = types.BOOL
+		}
+		return out
+
+	case .Address_Of:
+		operand := check_expr(c, e.left, false)
+		if operand == nil {
+			return nil
+		}
+		if !is_lvalue(operand) {
+			diag.add(c.diags, e.pos, "cannot take the address of this expression")
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Address_Of
+		out.pos = e.pos
+		out.left = operand
+		out.type = types.add_pointer(&c.program.types, operand.type)
+		return out
+
+	case .Deref:
+		operand := check_expr(c, e.left, false)
+		if operand == nil {
+			return nil
+		}
+		if types.kind_of(&c.program.types, operand.type) != .Pointer {
+			diag.add(c.diags, e.pos, "cannot dereference value of type %s", type_name(&c.program.types, operand.type))
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Deref
+		out.pos = e.pos
+		out.left = operand
+		out.type = types.elem_of(&c.program.types, operand.type)
+		return out
+
+	case .Field:
+		base := check_expr(c, e.left, false)
+		if base == nil {
+			return nil
+		}
+		struct_id := base.type
+		base_kind := types.kind_of(&c.program.types, base.type)
+		if base_kind == .Pointer {
+			elem := types.elem_of(&c.program.types, base.type)
+			if types.kind_of(&c.program.types, elem) != .Struct {
+				diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, got %s", type_name(&c.program.types, base.type))
+				return nil
+			}
+			struct_id = elem
+		} else if base_kind != .Struct {
+			diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, got %s", type_name(&c.program.types, base.type))
+			return nil
+		}
+		data := types.struct_data(&c.program.types, struct_id)
+		field_index := -1
+		for f, fi in data.fields {
+			if f.name == e.name {
+				field_index = fi
+				break
+			}
+		}
+		if field_index < 0 {
+			diag.add(c.diags, e.pos, "struct '%s' has no field '%s'", types.name_of(&c.program.types, struct_id), e.name)
+			return nil
+		}
+		f := data.fields[field_index]
+		out := new_expr(c)
+		out.kind = .Field
+		out.pos = e.pos
+		out.left = base
+		out.field_offset = f.offset
+		out.type = f.type
+		return out
+
+	case .Index:
+		base := check_expr(c, e.left, false)
+		if base == nil {
+			return nil
+		}
+		if types.kind_of(&c.program.types, base.type) != .Array {
+			diag.add(c.diags, e.pos, "indexing requires an array, got %s", type_name(&c.program.types, base.type))
+			return nil
+		}
+		index := check_expr(c, e.right, false)
+		if index == nil {
+			return nil
+		}
+		if index.type != types.INT {
+			diag.add(c.diags, e.right.pos, "array index must be 'int', got %s", type_name(&c.program.types, index.type))
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Index
+		out.pos = e.pos
+		out.left = base
+		out.right = index
+		out.type = types.elem_of(&c.program.types, base.type)
+		return out
+
+	case .Struct_Literal:
+		struct_id := types.find_named(&c.program.types, e.name)
+		if struct_id == types.INVALID {
+			diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
+			return nil
+		}
+		data := types.struct_data(&c.program.types, struct_id)
+		if len(e.args) != len(data.fields) {
+			diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(data.fields), len(e.args))
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Struct_Literal
+		out.pos = e.pos
+		out.type = struct_id
+		if len(e.args) > 0 {
+			out.args = make([]^checked.Expr, len(e.args))
+		}
+		for arg, i in e.args {
+			ca := check_expr(c, arg, false)
+			if ca == nil {
+				return nil
+			}
+			want := data.fields[i].type
+			if ca.type != want {
+				diag.add(c.diags, arg.pos, "field %d of struct '%s' has type %s, got %s", i + 1, e.name, type_name(&c.program.types, want), type_name(&c.program.types, ca.type))
+				return nil
+			}
+			out.args[i] = ca
+		}
+		return out
+
+	case .Array_Literal:
+		arr_id, arr_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "array type")
+		if !arr_ok {
+			return nil
+		}
+		if types.kind_of(&c.program.types, arr_id) != .Array {
+			diag.add(c.diags, e.pos, "array literal requires an array type, got %s", type_name(&c.program.types, arr_id))
+			return nil
+		}
+		info := types.info_of(&c.program.types, arr_id)
+		elem_type := info.elem
+		n := info.array_len
+		if len(e.args) != n {
+			diag.add(c.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, n, len(e.args))
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Array_Literal
+		out.pos = e.pos
+		out.type = arr_id
+		if n > 0 {
+			out.args = make([]^checked.Expr, n)
+		}
+		for arg, i in e.args {
+			ca := check_expr(c, arg, false)
+			if ca == nil {
+				return nil
+			}
+			if ca.type != elem_type {
+				diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", i + 1, type_name(&c.program.types, ca.type), type_name(&c.program.types, elem_type))
+				return nil
+			}
+			out.args[i] = ca
+		}
+		return out
+
+	case .Call:
+		callee_index := find_proc(c.program, e.name)
+		if callee_index < 0 && e.name == "len" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'len' expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			arg := check_expr(c, e.args[0], false)
+			if arg == nil {
+				return nil
+			}
+			if types.kind_of(&c.program.types, arg.type) == .Array {
+				out := new_expr(c)
+				out.kind = .Int_Literal
+				out.type = types.INT
+				out.pos = e.pos
+				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
+				return out
+			}
+			diag.add(c.diags, e.pos, "'len' is only supported for arrays for now")
+			return nil
+		}
+		if callee_index < 0 {
+			if scopes_lookup(&c.scopes, e.name) >= 0 {
+				diag.add(c.diags, e.pos, "identifier '%s' is not a procedure", e.name)
+			} else {
+				diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
+			}
+			return nil
+		}
+		callee := &c.program.procs[callee_index]
+		if len(e.args) != callee.param_count {
+			diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, callee.param_count, len(e.args))
+			return nil
+		}
+
+		out := new_expr(c)
+		out.kind = .Call
+		out.pos = e.pos
+		out.callee = callee_index
+		out.type = callee.return_type
+		if len(e.args) > 0 {
+			out.args = make([]^checked.Expr, len(e.args))
+		}
+		for arg, i in e.args {
+			checked_arg := check_expr(c, arg, false)
+			if checked_arg == nil {
+				return nil
+			}
+			param_type := callee.locals[i].type
+			if checked_arg.type != param_type {
+				diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", i + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, param_type))
+				return nil
+			}
+			out.args[i] = checked_arg
+		}
+		return out
+	}
+	return nil
+}
+
+@(private)
+check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bool) {
+	scopes_push(&c.scopes)
+	out := make([]^checked.Stmt, len(ast_stmts))
+	ok := true
+	for s, i in ast_stmts {
+		cs, cs_ok := check_stmt(c, s)
+		if !cs_ok {
+			ok = false
+			break
+		}
+		out[i] = cs
+	}
+	scopes_pop(&c.scopes)
+	if !ok {
+		delete(out)
+		return nil, false
+	}
+	return out, true
+}
+
+@(private)
+check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
+	#partial switch stmt.kind {
+	case .Var_Decl:
+		declared_type := types.INVALID
+		if stmt.type_expr != nil {
+			t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
+			if !t_ok {
+				return nil, false
+			}
+			declared_type = t
+		}
+		if scopes_lookup_current(&c.scopes, stmt.name) {
+			diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.name)
+			return nil, false
+		}
+		expr := check_expr(c, stmt.expr, false)
+		if expr == nil {
+			return nil, false
+		}
+		if expr.type == types.VOID || expr.type == types.INVALID {
+			diag.add(c.diags, stmt.pos, "expression has no value")
+			return nil, false
+		}
+		if declared_type != types.INVALID && declared_type != expr.type {
+			diag.add(c.diags, stmt.pos, "cannot initialize '%s' of type %s with value of type %s", stmt.name, type_name(&c.program.types, declared_type), type_name(&c.program.types, expr.type))
+			return nil, false
+		}
+		local_type := declared_type if declared_type != types.INVALID else expr.type
+		index := len(c.procedure.locals)
+		append(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos})
+		scopes_declare(&c.scopes, stmt.name, index)
+		s := new_stmt(c, .Init_Local, stmt.pos)
+		s.local = index
+		s.expr = expr
+		return s, true
+
+	case .Assign:
+		lhs := check_expr(c, stmt.lhs, false)
+		if lhs == nil {
+			return nil, false
+		}
+		if !is_lvalue(lhs) {
+			diag.add(c.diags, stmt.lhs.pos, "expression is not assignable")
+			return nil, false
+		}
+		rhs := check_expr(c, stmt.expr, false)
+		if rhs == nil {
+			return nil, false
+		}
+		s := new_stmt(c, .Assign, stmt.pos)
+		s.lhs = lhs
+		s.assign_op = checked.Assign_Op(stmt.assign_op)
+		s.expr = rhs
+		if stmt.assign_op == .Set {
+			if rhs.type != lhs.type {
+				diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, rhs.type), type_name(&c.program.types, lhs.type))
+				return nil, false
+			}
+		} else {
+			if lhs.type != types.INT || rhs.type != types.INT {
+				diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
+				return nil, false
+			}
+		}
+		return s, true
+
+	case .Return:
+		rt := c.procedure.return_type
+		if rt == types.VOID {
+			if stmt.expr != nil {
+				diag.add(c.diags, stmt.pos, "cannot return a value from a procedure with no return type")
+				return nil, false
+			}
+			return new_stmt(c, .Return, stmt.pos), true
+		}
+		if stmt.expr == nil {
+			diag.add(c.diags, stmt.pos, "missing return value; procedure returns %s", type_name(&c.program.types, rt))
+			return nil, false
+		}
+		expr := check_expr(c, stmt.expr, false)
+		if expr == nil {
+			return nil, false
+		}
+		if expr.type != rt {
+			diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, expr.type), type_name(&c.program.types, rt))
+			return nil, false
+		}
+		s := new_stmt(c, .Return, stmt.pos)
+		s.expr = expr
+		return s, true
+
+	case .Expr:
+		expr := check_expr(c, stmt.expr, false)
+		if expr == nil {
+			return nil, false
+		}
+		if expr.kind != .Call {
+			diag.add(c.diags, stmt.pos, "expression is not used")
+			return nil, false
+		}
+		s := new_stmt(c, .Expr, stmt.pos)
+		s.expr = expr
+		return s, true
+
+	case .If:
+		cond := check_expr(c, stmt.cond, false)
+		if cond == nil {
+			return nil, false
+		}
+		if cond.type != types.BOOL {
+			diag.add(c.diags, stmt.cond.pos, "if condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
+			return nil, false
+		}
+		s := new_stmt(c, .If, stmt.pos)
+		s.cond = cond
+		body, body_ok := check_block(c, stmt.body)
+		if !body_ok {
+			return nil, false
+		}
+		s.body = body
+		if len(stmt.else_body) > 0 {
+			else_body, else_ok := check_block(c, stmt.else_body)
+			if !else_ok {
+				return nil, false
+			}
+			s.else_body = else_body
+		}
+		return s, true
+
+	case .For:
+		s := new_stmt(c, .For, stmt.pos)
+		scopes_push(&c.scopes)
+
+		if stmt.init != nil {
+			init_stmt, init_ok := check_stmt(c, stmt.init)
+			if !init_ok {
+				scopes_pop(&c.scopes)
+				return nil, false
+			}
+			if init_stmt.kind != .Init_Local && init_stmt.kind != .Assign && init_stmt.kind != .Expr {
+				diag.add(c.diags, stmt.init.pos, "for initializer must be a variable declaration or assignment")
+				scopes_pop(&c.scopes)
+				return nil, false
+			}
+			s.init = init_stmt
+		}
+
+		if stmt.cond != nil {
+			cond := check_expr(c, stmt.cond, false)
+			if cond == nil {
+				scopes_pop(&c.scopes)
+				return nil, false
+			}
+			if cond.type != types.BOOL {
+				diag.add(c.diags, stmt.cond.pos, "for condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
+				scopes_pop(&c.scopes)
+				return nil, false
+			}
+			s.cond = cond
+		}
+
+		if stmt.post != nil {
+			post_stmt, post_ok := check_stmt(c, stmt.post)
+			if !post_ok {
+				scopes_pop(&c.scopes)
+				return nil, false
+			}
+			if post_stmt.kind != .Assign {
+				diag.add(c.diags, stmt.post.pos, "for post statement must be an assignment")
+				scopes_pop(&c.scopes)
+				return nil, false
+			}
+			s.post = post_stmt
+		}
+
+		c.loop_depth += 1
+		body, body_ok := check_block(c, stmt.body)
+		c.loop_depth -= 1
+		scopes_pop(&c.scopes)
+		if !body_ok {
+			return nil, false
+		}
+		s.body = body
+		return s, true
+
+	case .Block:
+		s := new_stmt(c, .Block, stmt.pos)
+		body, body_ok := check_block(c, stmt.body)
+		if !body_ok {
+			return nil, false
+		}
+		s.body = body
+		return s, true
+
+	case .Break:
+		if c.loop_depth == 0 {
+			diag.add(c.diags, stmt.pos, "'break' is only allowed inside a loop")
+			return nil, false
+		}
+		return new_stmt(c, .Break, stmt.pos), true
+
+	case .Continue:
+		if c.loop_depth == 0 {
+			diag.add(c.diags, stmt.pos, "'continue' is only allowed inside a loop")
+			return nil, false
+		}
+		return new_stmt(c, .Continue, stmt.pos), true
+	}
+	return nil, false
+}
+
+@(private)
+sequence_always_returns :: proc(stmts: []^checked.Stmt) -> bool {
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		if stmt_always_returns(s) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
+	#partial switch s.kind {
+	case .Return:
+		return true
+	case .Block:
+		return sequence_always_returns(s.body)
+	case .If:
+		return len(s.else_body) > 0 && sequence_always_returns(s.body) && sequence_always_returns(s.else_body)
+	}
+	return false
+}
+
+@(private)
+register_top_name :: proc(names: ^[dynamic]Name_Entry, name: string, pos: int, diags: ^diag.List) -> bool {
+	for n in names^ {
+		if n.name == name {
+			diag.add(diags, pos, "duplicate top-level name '%s'", name)
+			return false
+		}
+	}
+	append(names, Name_Entry{name = name, pos = pos})
+	return true
+}
+
+// check validates the parsed file and produces checked procedures and globals.
+// On failure it destroys partial allocations and returns a zero Program.
+check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, ok: bool) {
+	if file.package_name != "main" {
+		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
+		return {}, false
+	}
+
+	types.table_init(&program.types)
+	valid := true
+
+	// Top-level names are unique across procedures, constants, and globals.
+	names := make([dynamic]Name_Entry)
+	defer delete(names)
+	for &apd in file.procs {
+		if !register_top_name(&names, apd.name, apd.name_pos, diags) {
+			valid = false
+		}
+	}
+	for &cd in file.consts {
+		if !register_top_name(&names, cd.name, cd.name_pos, diags) {
+			valid = false
+		}
+	}
+	for &gd in file.globals {
+		if !register_top_name(&names, gd.name, gd.name_pos, diags) {
+			valid = false
+		}
+	}
+	for &sd in file.structs {
+		if !register_top_name(&names, sd.name, sd.name_pos, diags) {
+			valid = false
+		}
+	}
+	if !valid {
+		checked.destroy_program(&program)
+		return {}, false
+	}
+
+	// Struct placeholders first, then DFS layout so pointers to later structs work
+	// and by-value cycles are diagnosed.
+	struct_ids := make([]types.ID, len(file.structs))
+	defer delete(struct_ids)
+	struct_states := make([]Struct_Layout_State, len(file.structs))
+	defer delete(struct_states)
+	for &sd, i in file.structs {
+		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
+	}
+	layout_env := Struct_Layout_Env{
+		tt = &program.types,
+		decls = file.structs,
+		ids = struct_ids,
+		state = struct_states,
+		diags = diags,
+	}
+	for i in 0 ..< len(file.structs) {
+		if !layout_struct(&layout_env, i) {
+			valid = false
+		}
+	}
+	if !valid {
+		checked.destroy_program(&program)
+		return {}, false
+	}
+
+	// Procedure signatures and parameter slots.
+	has_main := false
+	for &apd in file.procs {
+		if apd.name == "main" {
+			has_main = true
+		}
+
+		cp: checked.Procedure
+		cp.name = apd.name
+		cp.is_foreign = apd.is_foreign
+
+		if len(apd.params) > 6 {
+			diag.add(diags, apd.params[6].name_pos, "more than 6 parameters are not supported yet")
+			valid = false
+		}
+
+		for &param in apd.params {
+			ptype, ptype_ok := resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")
+			if !ptype_ok {
+				valid = false
+				ptype = types.INVALID
+			} else if types.is_aggregate(&program.types, ptype) {
+				diag.add(diags, param.type_expr.pos, "aggregate parameters are not supported yet")
+				valid = false
+			}
+			for i in 0 ..< len(cp.locals) {
+				if cp.locals[i].name == param.name {
+					diag.add(diags, param.name_pos, "duplicate parameter '%s'", param.name)
+					valid = false
+					break
+				}
+			}
+			append(&cp.locals, checked.Local{name = param.name, type = ptype, pos = param.name_pos})
+		}
+		cp.param_count = len(cp.locals)
+
+		if apd.return_type == nil {
+			cp.return_type = types.VOID
+		} else {
+			rtype, rtype_ok := resolve_type_expr(&program.types, apd.return_type, diags, "return type")
+			if !rtype_ok || rtype == types.VOID {
+				valid = false
+				cp.return_type = types.INVALID
+			} else if types.is_aggregate(&program.types, rtype) {
+				diag.add(diags, apd.return_type.pos, "aggregate return values are not supported yet")
+				valid = false
+				cp.return_type = types.INVALID
+			} else {
+				cp.return_type = rtype
+			}
+		}
+
+		if apd.is_foreign && cp.return_type == types.BOOL {
+			diag.add(diags, apd.return_type.pos, "foreign procedures returning 'bool' are not supported yet")
+			valid = false
+		}
+
+		if apd.name == "main" {
+			if apd.is_foreign {
+				diag.add(diags, apd.name_pos, "entry point 'main' cannot be foreign")
+				valid = false
+			}
+			if len(apd.params) != 0 {
+				diag.add(diags, apd.name_pos, "entry point 'main' cannot have parameters yet")
+				valid = false
+			}
+			if cp.return_type != types.VOID && cp.return_type != types.INT {
+				diag.add(diags, apd.return_type.pos, "entry point 'main' must return nothing (or 'int' as a temporary extension)")
+				valid = false
+			}
+		}
+
+		append(&program.procs, cp)
+	}
+
+	if !has_main {
+		diag.add(diags, file.package_pos, "no 'main' procedure found")
+		valid = false
+	}
+	if !valid {
+		checked.destroy_program(&program)
+		return {}, false
+	}
+
+	// Constant declaration table (evaluated lazily, supports forward references).
+	const_env: Const_Env
+	const_env.diags = diags
+	const_env.tt = &program.types
+	defer delete(const_env.entries)
+	for &cd in file.consts {
+		append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
+	}
+
+	// Package-level variables with compile-time constant initializers.
+	global_valid := true
+	for &gd in file.globals {
+		declared := types.INVALID
+		if gd.type_expr != nil {
+			t, t_ok := resolve_type_expr(&program.types, gd.type_expr, diags, "global type")
+			if !t_ok || t == types.VOID {
+				global_valid = false
+				continue
+			}
+			if types.is_aggregate(&program.types, t) {
+				diag.add(diags, gd.type_expr.pos, "global variables of aggregate type are not supported yet")
+				global_valid = false
+				continue
+			}
+			declared = t
+		}
+
+		val, val_ok := const_eval_expr(&const_env, gd.expr, false)
+		if !val_ok {
+			global_valid = false
+			continue
+		}
+		if declared != types.INVALID && declared != val.type {
+			diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+			global_valid = false
+			continue
+		}
+
+		g := checked.Global{name = gd.name, type = val.type, pos = gd.pos}
+		switch val.type {
+		case types.INT:
+			g.int_value = val.int_value
+		case types.BOOL:
+			g.bool_value = val.bool_value
+		case types.CSTRING:
+			bytes := make([]u8, len(val.string_bytes))
+			copy(bytes, val.string_bytes)
+			g.string_bytes = bytes
+		case types.INVALID, types.VOID:
+			global_valid = false
+			continue
+		}
+		append(&program.globals, g)
+	}
+	if !global_valid {
+		checked.destroy_program(&program)
+		return {}, false
+	}
+
+	// Check procedure bodies.
+	c := Checker{program = &program, const_env = &const_env, diags = diags, ok = true}
+	for i in 0 ..< len(file.procs) {
+		apd := &file.procs[i]
+		if apd.is_foreign {
+			continue
+		}
+		c.procedure = &program.procs[i]
+		c.loop_depth = 0
+		c.ok = true
+
+		scopes_push(&c.scopes)
+		for pi in 0 ..< c.procedure.param_count {
+			scopes_declare(&c.scopes, c.procedure.locals[pi].name, pi)
+		}
+
+		for &ast_stmt in apd.body {
+			cs, cs_ok := check_stmt(&c, ast_stmt)
+			if !cs_ok {
+				c.ok = false
+				continue
+			}
+			append(&c.procedure.stmts, cs)
+		}
+
+		if c.ok && c.procedure.return_type != types.VOID && !sequence_always_returns(c.procedure.stmts[:]) {
+			diag.add(diags, apd.end_pos, "missing return statement in procedure '%s'", apd.name)
+			c.ok = false
+		}
+
+		for len(c.scopes.marks) > 0 {
+			scopes_pop(&c.scopes)
+		}
+		if !c.ok {
+			valid = false
+		}
+	}
+	delete(c.scopes.entries)
+	delete(c.scopes.marks)
+
+	// Ensure unused constant declarations are still validated.
+	for i in 0 ..< len(const_env.entries) {
+		if !resolve_const(&const_env, i) {
+			valid = false
+		}
+	}
+
+	if !valid {
+		checked.destroy_program(&program)
+		return {}, false
+	}
+	return program, true
+}

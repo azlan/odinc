@@ -1,0 +1,160 @@
+package ast
+
+Unary_Op :: enum { Neg, Not }
+Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr }
+Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
+Expr_Kind :: enum { Int_Literal, Bool_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Struct_Literal, Array_Literal }
+
+Type_Expr_Kind :: enum { Named, Pointer, Array }
+Type_Expr :: struct {
+	kind: Type_Expr_Kind,
+	pos: int,
+	name: string,
+	elem: ^Type_Expr,
+	array_len: int,
+}
+
+Expr :: struct {
+	kind: Expr_Kind,
+	pos: int,
+	int_value: u64,
+	bool_value: bool,
+	string_bytes: []u8,
+	name: string,
+	unary_op: Unary_Op,
+	binary_op: Binary_Op,
+	left: ^Expr,
+	right: ^Expr,
+	args: []^Expr,
+	type_expr: ^Type_Expr,
+}
+
+Stmt_Kind :: enum { Return, Var_Decl, Assign, Expr, If, For, Block, Break, Continue }
+
+Stmt :: struct {
+	kind: Stmt_Kind,
+	pos: int,
+	name: string,
+	name_pos: int,
+	type_expr: ^Type_Expr,
+	assign_op: Assign_Op,
+	lhs: ^Expr,
+	expr: ^Expr,
+	cond: ^Expr,
+	body: []^Stmt,
+	else_body: []^Stmt,
+	init: ^Stmt,
+	post: ^Stmt,
+}
+
+Param :: struct {
+	name: string,
+	name_pos: int,
+	type_expr: ^Type_Expr,
+}
+
+Const_Decl :: struct {
+	name: string,
+	name_pos: int,
+	expr: ^Expr,
+	pos: int,
+}
+
+Global_Decl :: struct {
+	name: string,
+	name_pos: int,
+	type_expr: ^Type_Expr,
+	expr: ^Expr,
+	pos: int,
+}
+
+Struct_Decl :: struct {
+	name: string,
+	name_pos: int,
+	fields: []Param,
+	pos: int,
+	end_pos: int,
+}
+
+Proc :: struct {
+	name: string,
+	name_pos: int,
+	params: []Param,
+	return_type: ^Type_Expr,
+	body: []^Stmt,
+	pos: int,
+	end_pos: int,
+	is_foreign: bool,
+}
+
+File :: struct {
+	package_name: string,
+	package_pos: int,
+	procs: []Proc,
+	consts: []Const_Decl,
+	globals: []Global_Decl,
+	structs: []Struct_Decl,
+	// Ownership lists for nodes allocated by the parser.
+	stmts_owned: []^Stmt,
+	types_owned: []^Type_Expr,
+}
+
+destroy_expr :: proc(e: ^Expr) {
+	if e == nil {
+		return
+	}
+	if e.kind == .String_Literal {
+		delete(e.string_bytes)
+	}
+	for arg in e.args {
+		destroy_expr(arg)
+	}
+	delete(e.args)
+	destroy_expr(e.left)
+	destroy_expr(e.right)
+	free(e)
+}
+
+destroy_stmts :: proc(stmts: []^Stmt) {
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		destroy_expr(s.lhs)
+		destroy_expr(s.expr)
+		destroy_expr(s.cond)
+		delete(s.body)
+		delete(s.else_body)
+		free(s)
+	}
+}
+
+destroy_file :: proc(f: ^File) {
+	if f == nil {
+		return
+	}
+	destroy_stmts(f.stmts_owned)
+	delete(f.stmts_owned)
+	for te in f.types_owned {
+		free(te)
+	}
+	delete(f.types_owned)
+	for &pd in f.procs {
+		delete(pd.params)
+		delete(pd.body)
+	}
+	delete(f.procs)
+	for &cd in f.consts {
+		destroy_expr(cd.expr)
+	}
+	delete(f.consts)
+	for &gd in f.globals {
+		destroy_expr(gd.expr)
+	}
+	delete(f.globals)
+	for &sd in f.structs {
+		delete(sd.fields)
+	}
+	delete(f.structs)
+	free(f)
+}

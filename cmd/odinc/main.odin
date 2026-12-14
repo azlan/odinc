@@ -1,0 +1,100 @@
+package main
+
+import "core:fmt"
+import "core:os"
+import "../../src/driver"
+import "../../src/spike"
+
+VERSION :: "0.0.0-dev"
+
+print_usage :: proc() {
+	fmt.println("odinc", VERSION)
+	fmt.println("usage:")
+	fmt.println("  odinc version")
+	fmt.println("  odinc help")
+	fmt.println("  odinc build <file.odin> [-o <path>]")
+	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
+}
+
+main :: proc() {
+	args := os.args
+	if len(args) < 2 {
+		print_usage()
+		os.exit(2)
+	}
+
+	switch args[1] {
+	case "version", "--version":
+		fmt.println("odinc", VERSION)
+
+	case "help", "-h", "--help":
+		print_usage()
+
+	case "build":
+		src_path := ""
+		out_path := "a.out"
+		i := 2
+		for i < len(args) {
+			arg := args[i]
+			if arg == "-o" {
+				if i + 1 >= len(args) {
+					fmt.eprintln("odinc: expected a path after '-o'")
+					os.exit(2)
+				}
+				out_path = args[i + 1]
+				i += 2
+			} else if len(arg) > 0 && arg[0] == '-' {
+				fmt.eprintfln("odinc: unknown option %q", arg)
+				os.exit(2)
+			} else {
+				if src_path != "" {
+					fmt.eprintln("odinc: multiple input files are not supported yet")
+					os.exit(2)
+				}
+				src_path = arg
+				i += 1
+			}
+		}
+		if src_path == "" {
+			fmt.eprintln("odinc: no input file")
+			os.exit(2)
+		}
+
+		data, read_err := os.read_entire_file(src_path, context.allocator)
+		if read_err != nil {
+			fmt.eprintfln("odinc: could not read '%s': %v", src_path, read_err)
+			os.exit(1)
+		}
+		defer delete(data)
+
+		if !driver.compile_and_link(src_path, string(data), out_path) {
+			os.exit(1)
+		}
+
+	case "_spike":
+		if len(args) != 4 || args[2] != "-o" {
+			fmt.eprintln("odinc: usage: odinc _spike -o <path>")
+			os.exit(2)
+		}
+		out_path := args[3]
+
+		data, err := spike.build_ok_and_exit()
+		if err != .None {
+			fmt.eprintfln("odinc: failed to build spike image: %v", err)
+			os.exit(1)
+		}
+		defer delete(data)
+
+		perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
+		write_err := os.write_entire_file(out_path, data, perms)
+		if write_err != nil {
+			fmt.eprintfln("odinc: could not write '%s': %v", out_path, write_err)
+			os.exit(1)
+		}
+
+	case:
+		fmt.eprintfln("odinc: unknown command %q", args[1])
+		print_usage()
+		os.exit(2)
+	}
+}

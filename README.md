@@ -1,0 +1,171 @@
+# odinc
+
+An Odin compiler written in Odin with its own fast x86-64 native backend. No LLVM and
+no external assembler. Self-contained programs are linked entirely by the built-in
+static linker; programs that use foreign libc procedures temporarily use the system
+`ld` path (to be replaced by the built-in dynamic linker).
+
+**Current state:** working native vertical slice. `odinc build file.odin -o prog`
+compiles multiple procedures with parameters, calls, recursion, booleans, control
+flow, 64-bit integers, pointers, structs, arrays, string literals, package-level
+constants/variables, and foreign libc calls. Programs with no foreign declarations
+are built with no external tools at all.
+
+## Build
+
+Requires the official Odin compiler only to build `odinc` itself (bootstrap):
+
+```sh
+./build.sh
+# For a faster compiler binary:
+./build.sh -o:speed
+./bin/odinc version
+```
+
+## Test
+
+```sh
+./tests/run.sh
+```
+
+Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
+sema), the raw-syscall spike, and 124 end-to-end compile/run/reject tests.
+
+## Use
+
+```sh
+cat > /tmp/hello.odin <<'EOF'
+package main
+
+foreign import libc "system:c"
+foreign libc {
+    puts :: proc(s: cstring) -> i32 ---
+}
+
+fib :: proc(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+main :: proc() {
+    if fib(10) == 55 {
+        puts("hello from odinc")
+    }
+}
+EOF
+
+./bin/odinc build /tmp/hello.odin -o /tmp/hello
+/tmp/hello
+```
+
+## Implemented subset
+
+- Multiple top-level procedures, declared in any order; mutual recursion works.
+- Package-level constants: `NAME :: expr`, evaluated at compile time. Supports
+  forward references and cycle detection; integer, boolean, and cstring constants;
+  constant unary/binary/logical operators with short-circuiting; division-by-zero
+  diagnostics. Constants are usable in expressions wherever a value is expected.
+- Package-level variables: `name: Type = expr` or `name := expr`, with
+  compile-time constant initializers. `int`/`bool` values are initialized directly
+  in `.data`; `cstring` globals hold an 8-byte pointer cell initialized in the entry
+  wrapper and can be reassigned. Globals are loaded/stored with RIP-relative
+  instructions and `R_X86_64_PC32` relocations; locals may shadow them.
+- Parameters (individually typed or grouped, e.g. `a, b: int`), up to 6 per
+  procedure for now. Arguments use the first six SysV AMD64 integer registers;
+  stack-passed arguments are not implemented yet.
+- Types: `int` (signed 64-bit; `i32` and `i64` are temporary aliases), `bool`,
+  `cstring` (pointer to NUL-terminated bytes, 64-bit), pointers `^T` to any
+  supported type (arbitrary pointer depth, e.g. `^^int`), arrays `[N]T`, and named
+  structs. Return types may also be empty (void). A per-program type table
+  (`src/types/`) owns canonical type IDs, sizes, alignment, and struct field
+  offsets; pointers and arrays are interned, so type equality is ID equality.
+- `main :: proc()` exits with status 0. `main :: proc() -> int` is a temporary
+  extension whose return value becomes the exit status (low 8 bits).
+- Expressions: calls, identifiers, integer/boolean/string literals, parentheses,
+  unary `-`, `!`, prefix address-of `&lvalue`, postfix dereference `expr^`,
+  arithmetic `+ - * / %`, bitwise `& | ~` (XOR is `~`, matching Odin), comparisons
+  `== != < <= > >=` (including pointer equality), and short-circuiting `&& ||`.
+- String literals with escapes `\n \r \t \\ \" \' \0 \xNN`; string data is
+  NUL-terminated and placed in `.rodata`. A string literal has type `cstring` for
+  now (the 16-byte `string` type is not implemented yet).
+- Foreign calls:
+  ```odin
+  foreign import libc "system:c"
+  foreign libc {
+      puts :: proc(s: cstring) -> i32 ---
+      strlen :: proc(s: cstring) -> int ---
+  }
+  ```
+  Foreign procedures emit no code; calls become `R_X86_64_PLT32` relocations and
+  use the SysV integer calling convention. Foreign procedures returning `bool` are
+  rejected for now, variadics are not supported, and the library name/path after
+  `foreign import` is validated syntactically but not used (everything links
+  against libc).
+- Statements: local declarations `x := expr` / `x: int = expr`, assignment to any
+  lvalue (`x = e`, `p^ = e`, `g = e`), compound assignment `+=` etc. (evaluating
+  the target address once), expression statements (procedure calls),
+  `if` / `else if` / `else`, `for {}`, `for cond {}`, `for init; cond; post {}`,
+  `break`, `continue`, and nested blocks.
+- Lexical scoping with shadowing in nested blocks; redeclaration in the same scope is
+  an error. Return-path checking rejects non-void procedures that can fall through.
+- Integer literals in decimal, `0x`, `0o`, `0b` with underscores (signed 64-bit
+  range), line and nested block comments, and `file:line:col` diagnostics.
+
+- Struct declarations: `Point :: struct { x, y: int }` with grouped fields,
+  forward by-value references, pointer-recursive structs (mutual pointers work),
+  duplicate-field diagnostics, and by-value cycle detection.
+- Struct literals `Point{40, 2}` (positional, all fields required for now), field
+  access `p.x` (auto-dereferences `^Point`), nested fields, and field addresses.
+- Array types `[N]T` (including nested arrays and arrays of structs), array literals
+  `[3]int{10, 20, 12}` (positional, exact length), indexing `a[i]` with a runtime
+  `int` index, element addresses, and `len(a)` for arrays. Indexing is currently
+  unchecked (no bounds check yet).
+- Whole aggregate copies on initialization and assignment copy the bytes, so copies
+  are independent. Aggregates can be locals, struct fields, array elements, and
+  pointer targets (address-of/auto-deref field access).
+
+Pointers can be used in locals, globals (runtime values, not constant initializers
+yet), parameters, and return types. Struct and array values are currently rejected
+as procedure parameters/return values and as global variable types (their ABI and
+initialized-data paths are not implemented yet). `bool` is still an 8-byte memory
+cell internally, so struct layout is not yet C/Odin ABI-compatible. Address-of works on locals, globals, and
+pointer dereferences; dereferences are lvalues and may be chained.
+
+Not implemented yet: aggregate parameters/returns/globals, slices, keyed composite
+literals, array bounds checks, the real `string` type, packages/imports, `defer`,
+multiple returns, named results, method syntax, stack-passed arguments, variadics,
+compiler intrinsics, official runtime/core, inline asm, built-in linker, DWARF.
+
+## Toolchain and speed
+
+- **Built-in static linker** (`src/linker/`): for programs with no foreign
+declarations, `odinc` emits a freestanding `_start` stub, resolves its own
+`R_X86_64_PC32` relocations against fixed text/rodata/data virtual addresses, and
+writes a static ELF executable directly. No `ld`, compiler, assembler, or other
+subprocess is invoked. Compile+link for a small program is about 0.9 ms.
+
+- `odinc` lexes, parses, checks, emits x86-64 machine code, and writes an ELF64
+  object directly in memory with no LLVM or assembler subprocess.
+- Programs that declare foreign procedures take the temporary dynamic path: the
+  CLI emits an ELF64 object and invokes `ld` directly with `crt1.o`, `crti.o`, the
+  object, `-lc`, and `crtn.o`. A typical libc hello-world compile+link is about
+  10 ms on the development machine.
+- The separate `odinc _spike` command still emits a static raw-syscall ELF
+  executable directly without `ld`.
+
+## Layout
+
+- `cmd/odinc/` — CLI entry point
+- `src/source/` — source files and line/column mapping
+- `src/types/` — canonical type table: primitives, pointers, arrays, structs/layout
+- `src/diag/` — diagnostics
+- `src/lexer/` — tokenizer
+- `src/ast/`, `src/parser/` — syntax tree and parser
+- `src/checked/`, `src/sema/` — procedure-local checked tree and checker
+- `src/backend/x64/` — instruction encoder and direct code emitter
+- `src/object/elf/` — ELF64 executable writer and relocatable object writer
+- `src/linker/` — built-in static linker (PC32 relocation resolution + ELF image)
+- `src/driver/` — pipeline, built-in static link, and temporary system-linker path
+- `src/spike/` — temporary hard-coded raw-syscall program
+- `tests/` — unit and end-to-end test scripts
+- `PLAN.md` — full architecture, speed constraints, and milestones

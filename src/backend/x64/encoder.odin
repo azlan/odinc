@@ -1,0 +1,308 @@
+package x64
+
+// Reg values are the hardware register numbers used in ModRM/REX/opcode fields.
+Reg :: enum u8 {
+	RAX = 0,
+	RCX = 1,
+	RDX = 2,
+	RBX = 3,
+	RSP = 4,
+	RBP = 5,
+	RSI = 6,
+	RDI = 7,
+	R8  = 8,
+	R9  = 9,
+	R10 = 10,
+	R11 = 11,
+	R12 = 12,
+	R13 = 13,
+	R14 = 14,
+	R15 = 15,
+}
+
+// Emitter appends x86-64 machine code to a contiguous byte buffer.
+// Label and relocation fixups will live alongside this in the procedure emitter.
+Emitter :: struct {
+	code: [dynamic]u8,
+}
+
+emitter_init :: proc(e: ^Emitter, capacity := 256) {
+	e.code = make([dynamic]u8, 0, capacity)
+}
+
+emitter_destroy :: proc(e: ^Emitter) {
+	delete(e.code)
+}
+
+@(private)
+emit_u32 :: proc(e: ^Emitter, v: u32) {
+	append(&e.code, u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24))
+}
+
+@(private)
+emit_u64 :: proc(e: ^Emitter, v: u64) {
+	append(&e.code,
+		u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24),
+		u8(v >> 32), u8(v >> 40), u8(v >> 48), u8(v >> 56),
+	)
+}
+
+@(private)
+emit_rex_bits :: proc(e: ^Emitter, w, r, x, b: bool) {
+	rex := u8(0x40)
+	if w { rex |= 0x08 }
+	if r { rex |= 0x04 }
+	if x { rex |= 0x02 }
+	if b { rex |= 0x01 }
+	if rex != 0x40 {
+		append(&e.code, rex)
+	}
+}
+
+// REX is only needed when W=1 or a register operand is R8-R15.
+@(private)
+emit_rex :: proc(e: ^Emitter, wide: bool, reg: Reg, rm: Reg) {
+	emit_rex_bits(e, wide, (u8(reg) & 0x08) != 0, false, (u8(rm) & 0x08) != 0)
+}
+
+// ALU r/m, r with mod=11 (register direct). Opcode is the r/m <- r direction.
+@(private)
+emit_alu_rr :: proc(e: ^Emitter, opcode: u8, dst, src: Reg, wide: bool) {
+	emit_rex(e, wide, src, dst)
+	modrm := u8(0xC0) | ((u8(src) & 0x07) << 3) | (u8(dst) & 0x07)
+	append(&e.code, opcode, modrm)
+}
+
+mov_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_alu_rr(e, 0x89, dst, src, true)
+}
+
+mov_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_alu_rr(e, 0x89, dst, src, false)
+}
+
+add_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x01, dst, src, true) }
+sub_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x29, dst, src, true) }
+and_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x21, dst, src, true) }
+or_r64_r64  :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x09, dst, src, true) }
+xor_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x31, dst, src, true) }
+cmp_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x39, dst, src, true) }
+
+// The 32-bit forms zero-extend their result into the full 64-bit register.
+xor_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x31, dst, src, false) }
+
+// mov r32, imm32: zero-extends the immediate into the 64-bit register.
+// Safe for addresses only when the address is below 4 GiB.
+mov_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	if (u8(dst) & 0x08) != 0 {
+		append(&e.code, 0x41) // REX.B
+	}
+	append(&e.code, 0xB8 + (u8(dst) & 0x07))
+	emit_u32(e, imm)
+}
+
+// mov r64, imm64 (movabs).
+mov_r64_imm64 :: proc(e: ^Emitter, dst: Reg, imm: u64) {
+	rex := u8(0x48)
+	if (u8(dst) & 0x08) != 0 {
+		rex |= 0x01
+	}
+	append(&e.code, rex, 0xB8 + (u8(dst) & 0x07))
+	emit_u64(e, imm)
+}
+
+push_r64 :: proc(e: ^Emitter, reg: Reg) {
+	if (u8(reg) & 0x08) != 0 {
+		append(&e.code, 0x41)
+	}
+	append(&e.code, 0x50 + (u8(reg) & 0x07))
+}
+
+pop_r64 :: proc(e: ^Emitter, reg: Reg) {
+	if (u8(reg) & 0x08) != 0 {
+		append(&e.code, 0x41)
+	}
+	append(&e.code, 0x58 + (u8(reg) & 0x07))
+}
+
+imul_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_rex(e, true, dst, src)
+	append(&e.code, 0x0F, 0xAF, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
+
+@(private)
+emit_group3_b64 :: proc(e: ^Emitter, extension: u8, reg: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xF7, 0xC0 | ((extension & 0x07) << 3) | (u8(reg) & 0x07))
+}
+
+neg_r64  :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 3, reg) }
+idiv_r64 :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 7, reg) }
+
+// cqo: sign-extend rax into rdx:rax for 64-bit idiv.
+cqo :: proc(e: ^Emitter) { append(&e.code, 0x48, 0x99) }
+
+// ALU r64, imm32 with the group /extension opcode (0x83 imm8 when it fits).
+@(private)
+emit_alu_r64_imm32 :: proc(e: ^Emitter, extension: u8, dst: Reg, imm: u32) {
+	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
+	rm := u8(dst) & 0x07
+	if imm <= 127 {
+		append(&e.code, 0x83, 0xC0 | ((extension & 0x07) << 3) | rm, u8(imm))
+	} else {
+		append(&e.code, 0x81, 0xC0 | ((extension & 0x07) << 3) | rm)
+		emit_u32(e, imm)
+	}
+}
+
+// add r64, imm32 (imm is non-negative).
+add_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_alu_r64_imm32(e, 0, dst, imm)
+}
+
+// sub r64, imm32 (imm is non-negative).
+sub_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_alu_r64_imm32(e, 5, dst, imm)
+}
+
+// sub rsp, imm32 using a fixed 7-byte encoding; returns the imm32 offset for patching.
+sub_rsp_imm32_fixed :: proc(e: ^Emitter) -> int {
+	append(&e.code, 0x48, 0x81, 0xEC)
+	off := len(e.code)
+	emit_u32(e, 0)
+	return off
+}
+
+// Condition codes (low nibble of the 0F 8x / 0F 9x opcodes).
+Condition :: enum u8 {
+	E  = 0x4,
+	NE = 0x5,
+	L  = 0xC,
+	LE = 0xE,
+	G  = 0xF,
+	GE = 0xD,
+}
+
+// test r64, r64
+test_r64_r64 :: proc(e: ^Emitter, a, b: Reg) {
+	emit_rex(e, true, a, b)
+	append(&e.code, 0x85, 0xC0 | ((u8(a) & 0x07) << 3) | (u8(b) & 0x07))
+}
+
+// Materialize al = condition flags, then zero-extend al into rax.
+emit_bool_from_flags :: proc(e: ^Emitter, cond: Condition) {
+	append(&e.code, 0x0F, 0x90 + u8(cond), 0xC0) // setcc al
+	append(&e.code, 0x0F, 0xB6, 0xC0)            // movzx eax, al
+}
+
+// call rel32; returns the offset of the 32-bit displacement for patching.
+call_rel32 :: proc(e: ^Emitter) -> int {
+	append(&e.code, 0xE8)
+	off := len(e.code)
+	emit_u32(e, 0)
+	return off
+}
+
+// jmp rel32; returns the offset of the 32-bit displacement for patching.
+jmp_rel32 :: proc(e: ^Emitter) -> int {
+	append(&e.code, 0xE9)
+	off := len(e.code)
+	emit_u32(e, 0)
+	return off
+}
+
+// jcc rel32; returns the offset of the 32-bit displacement for patching.
+jcc_rel32 :: proc(e: ^Emitter, cond: Condition) -> int {
+	append(&e.code, 0x0F, 0x80 + u8(cond))
+	off := len(e.code)
+	emit_u32(e, 0)
+	return off
+}
+
+// Memory operands use [base + disp], with no index register. The SIB byte is
+// emitted when the base is rsp/r12 (low bits == 4).
+@(private)
+emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wide: bool) {
+	emit_rex(e, wide, reg, base)
+	append(&e.code, opcode)
+
+	base_low := u8(base) & 0x07
+	mod := u8(0x00)
+	if disp == 0 && base_low != 5 {
+		mod = 0x00
+	} else if disp >= -128 && disp <= 127 {
+		mod = 0x40
+	} else {
+		mod = 0x80
+	}
+	append(&e.code, mod | ((u8(reg) & 0x07) << 3) | base_low)
+	if base_low == 4 {
+		append(&e.code, 0x24) // scale=0, index=none (4), base=rsp/r12 (4)
+	}
+	if mod == 0x40 {
+		append(&e.code, u8(i8(disp)))
+	} else if mod == 0x80 {
+		emit_u32(e, u32(disp))
+	}
+}
+
+// lea rax, [rip + disp32]; returns the offset of the 32-bit displacement.
+lea_rax_rip :: proc(e: ^Emitter) -> int {
+	append(&e.code, 0x48, 0x8D, 0x05)
+	off := len(e.code)
+	emit_u32(e, 0)
+	return off
+}
+
+// mov dst, [rip + disp32]; returns the offset of the 32-bit displacement.
+mov_r64_rip_m64 :: proc(e: ^Emitter, dst: Reg) -> int {
+	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, false)
+	append(&e.code, 0x8B, 0x05 | ((u8(dst) & 0x07) << 3))
+	off := len(e.code)
+	emit_u32(e, 0)
+	return off
+}
+
+// mov [rip + disp32], src; returns the offset of the 32-bit displacement.
+mov_rip_m64_r64 :: proc(e: ^Emitter, src: Reg) -> int {
+	emit_rex_bits(e, true, (u8(src) & 0x08) != 0, false, false)
+	append(&e.code, 0x89, 0x05 | ((u8(src) & 0x07) << 3))
+	off := len(e.code)
+	emit_u32(e, 0)
+	return off
+}
+
+// lea r64, [base + disp]
+lea_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_mem_op(e, 0x8D, dst, base, disp, true)
+}
+
+// mov r64, [base + disp]
+mov_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_mem_op(e, 0x8B, dst, base, disp, true)
+}
+
+// mov [base + disp], r64
+mov_m64_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
+	emit_mem_op(e, 0x89, src, base, disp, true)
+}
+
+syscall :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x05) }
+ret     :: proc(e: ^Emitter) { append(&e.code, 0xC3) }
+nop     :: proc(e: ^Emitter) { append(&e.code, 0x90) }
+ud2     :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x0B) }
+
+patch_u32 :: proc(e: ^Emitter, offset: int, value: u32) {
+	assert(offset >= 0 && offset + 4 <= len(e.code))
+	e.code[offset + 0] = u8(value)
+	e.code[offset + 1] = u8(value >> 8)
+	e.code[offset + 2] = u8(value >> 16)
+	e.code[offset + 3] = u8(value >> 24)
+}
+
+patch_u64 :: proc(e: ^Emitter, offset: int, value: u64) {
+	assert(offset >= 0 && offset + 8 <= len(e.code))
+	for i in 0 ..< 8 {
+		e.code[offset + i] = u8(value >> (8 * u32(i)))
+	}
+}

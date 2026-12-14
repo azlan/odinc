@@ -1,0 +1,115 @@
+package checked
+
+import "../types"
+
+// Procedure-local checked tree. This is the last representation before machine
+// code; it exists only for one procedure at a time and is discarded after emission.
+
+Unary_Op :: enum { Neg, Not }
+Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr }
+Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
+
+Expr_Kind :: enum { Int_Literal, Bool_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Struct_Literal, Array_Literal }
+
+Expr :: struct {
+	kind: Expr_Kind,
+	type: types.ID,
+	pos: int,
+	callee: int,
+	int_value: u64,
+	bool_value: bool,
+	string_bytes: []u8,
+	local: int,
+	global: int,
+	field_offset: int,
+	unary_op: Unary_Op,
+	binary_op: Binary_Op,
+	left: ^Expr,
+	right: ^Expr,
+	args: []^Expr,
+}
+
+Stmt_Kind :: enum { Init_Local, Assign, Return, Expr, If, For, Block, Break, Continue }
+
+Stmt :: struct {
+	kind: Stmt_Kind,
+	pos: int,
+	local: int,
+	lhs: ^Expr,
+	assign_op: Assign_Op,
+	expr: ^Expr,
+	cond: ^Expr,
+	body: []^Stmt,
+	else_body: []^Stmt,
+	init: ^Stmt,
+	post: ^Stmt,
+}
+
+Local :: struct {
+	name: string,
+	type: types.ID,
+	pos: int,
+}
+
+Procedure :: struct {
+	name: string,
+	return_type: types.ID,
+	param_count: int,
+	is_foreign: bool,
+	locals: [dynamic]Local,
+	stmts: [dynamic]^Stmt,
+	// Ownership lists for all nodes allocated in this procedure.
+	stmt_nodes: [dynamic]^Stmt,
+	exprs: [dynamic]^Expr,
+}
+
+Global :: struct {
+	name: string,
+	type: types.ID,
+	int_value: u64,
+	bool_value: bool,
+	// Owned copy of the string data for cstring globals.
+	string_bytes: []u8,
+	pos: int,
+}
+
+Program :: struct {
+	types: types.Table,
+	procs: [dynamic]Procedure,
+	globals: [dynamic]Global,
+}
+
+destroy_procedure :: proc(p: ^Procedure) {
+	for s in p.stmt_nodes {
+		delete(s.body)
+		delete(s.else_body)
+		free(s)
+	}
+	delete(p.stmt_nodes)
+	for e in p.exprs {
+		if e.kind == .String_Literal {
+			delete(e.string_bytes)
+		}
+		delete(e.args)
+		free(e)
+	}
+	delete(p.exprs)
+	delete(p.locals)
+	delete(p.stmts)
+	p^ = Procedure{}
+}
+
+destroy_program :: proc(program: ^Program) {
+	for &p in program.procs {
+		destroy_procedure(&p)
+	}
+	delete(program.procs)
+	for &g in program.globals {
+		if g.string_bytes != nil {
+			delete(g.string_bytes)
+		}
+	}
+	delete(program.globals)
+	types.table_destroy(&program.types)
+	program^ = Program{}
+}

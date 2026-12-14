@@ -1,0 +1,455 @@
+package lexer
+
+import "../source"
+import "../diag"
+
+Token_Kind :: enum {
+	Invalid,
+	EOF,
+
+	Ident,
+	Int_Lit,
+	String_Lit,
+
+	Kw_Package,
+	Kw_Proc,
+	Kw_Return,
+	Kw_If,
+	Kw_Else,
+	Kw_For,
+	Kw_Break,
+	Kw_Continue,
+	Kw_True,
+	Kw_False,
+	Kw_Struct,
+
+	LParen,
+	RParen,
+	LBrace,
+	RBrace,
+	LBracket,
+	RBracket,
+	Comma,
+	Dot,
+	Semicolon,
+
+	Colon,
+	Colon_Colon,
+	Colon_Equals,
+	Arrow,
+
+	Assign,
+	Plus,
+	Minus,
+	Star,
+	Slash,
+	Percent,
+	Amp,
+	Pipe,
+	Caret,
+	Bang,
+	Tilde,
+
+	Eq,
+	Ne,
+	Lt,
+	Le,
+	Gt,
+	Ge,
+	AndAnd,
+	OrOr,
+
+	Plus_Equals,
+	Minus_Equals,
+	Star_Equals,
+	Slash_Equals,
+	Percent_Equals,
+	Amp_Equals,
+	Pipe_Equals,
+	Caret_Equals,
+}
+
+Token :: struct {
+	kind: Token_Kind,
+	pos: int,
+	end: int,
+	line: int,
+	int_value: u64,
+}
+
+token_kind_name :: proc(kind: Token_Kind) -> string {
+	switch kind {
+	case .Invalid:        return "invalid token"
+	case .EOF:            return "end of file"
+	case .Ident:          return "identifier"
+	case .Int_Lit:        return "integer literal"
+	case .String_Lit:     return "string literal"
+	case .Kw_Package:     return "'package'"
+	case .Kw_Proc:        return "'proc'"
+	case .Kw_Return:      return "'return'"
+	case .Kw_If:          return "'if'"
+	case .Kw_Else:        return "'else'"
+	case .Kw_For:         return "'for'"
+	case .Kw_Break:       return "'break'"
+	case .Kw_Continue:    return "'continue'"
+	case .Kw_True:        return "'true'"
+	case .Kw_False:       return "'false'"
+	case .Kw_Struct:      return "'struct'"
+	case .LParen:         return "'('"
+	case .RParen:         return "')'"
+	case .LBrace:         return "'{'"
+	case .RBrace:         return "'}'"
+	case .LBracket:       return "'['"
+	case .RBracket:       return "']'"
+	case .Comma:          return "','"
+	case .Dot:            return "'.'"
+	case .Semicolon:      return "';'"
+	case .Colon:          return "':'"
+	case .Colon_Colon:    return "'::'"
+	case .Colon_Equals:   return "':='"
+	case .Arrow:          return "'->'"
+	case .Assign:         return "'='"
+	case .Plus:           return "'+'"
+	case .Minus:          return "'-'"
+	case .Star:           return "'*'"
+	case .Slash:          return "'/'"
+	case .Percent:        return "'%'"
+	case .Amp:            return "'&'"
+	case .Pipe:           return "'|'"
+	case .Caret:          return "'^'"
+	case .Bang:           return "'!'"
+	case .Tilde:          return "'~'"
+	case .Eq:             return "'=='"
+	case .Ne:             return "'!='"
+	case .Lt:             return "'<'"
+	case .Le:             return "'<='"
+	case .Gt:             return "'>'"
+	case .Ge:             return "'>='"
+	case .AndAnd:         return "'&&'"
+	case .OrOr:           return "'||'"
+	case .Plus_Equals:    return "'+='"
+	case .Minus_Equals:   return "'-='"
+	case .Star_Equals:    return "'*='"
+	case .Slash_Equals:   return "'/='"
+	case .Percent_Equals: return "'%='"
+	case .Amp_Equals:     return "'&='"
+	case .Pipe_Equals:    return "'|='"
+	case .Caret_Equals:   return "'^='"
+	}
+	return "unknown token"
+}
+
+@(private)
+Lexer :: struct {
+	file: ^source.File,
+	diags: ^diag.List,
+	pos: int,
+	line: int,
+}
+
+lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token {
+	l := Lexer{file = file, diags = diags, line = 1}
+	tokens := make([dynamic]Token, 0, 128)
+
+	for {
+		skip_trivia(&l)
+		if l.pos >= len(file.text) {
+			break
+		}
+		tok := scan_token(&l)
+		tok.line = l.line
+		append(&tokens, tok)
+		if tok.kind == .Invalid {
+			break
+		}
+	}
+	append(&tokens, Token{kind = .EOF, pos = l.pos, end = l.pos, line = l.line})
+	return tokens[:]
+}
+
+@(private)
+is_ident_start :: proc(c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+@(private)
+is_ident_continue :: proc(c: u8) -> bool {
+	return is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+@(private)
+is_digit :: proc(c: u8) -> bool {
+	return c >= '0' && c <= '9'
+}
+
+@(private)
+digit_value :: proc(c: u8) -> (value: u64, ok: bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return u64(c - '0'), true
+	case c >= 'a' && c <= 'f':
+		return u64(c - 'a' + 10), true
+	case c >= 'A' && c <= 'F':
+		return u64(c - 'A' + 10), true
+	}
+	return 0, false
+}
+
+@(private)
+skip_trivia :: proc(l: ^Lexer) {
+	text := l.file.text
+	for l.pos < len(text) {
+		c := text[l.pos]
+		if c == ' ' || c == '\t' || c == '\r' {
+			l.pos += 1
+			continue
+		}
+		if c == '\n' {
+			l.line += 1
+			l.pos += 1
+			continue
+		}
+		if c == '/' && l.pos + 1 < len(text) && text[l.pos + 1] == '/' {
+			l.pos += 2
+			for l.pos < len(text) && text[l.pos] != '\n' {
+				l.pos += 1
+			}
+			continue
+		}
+		if c == '/' && l.pos + 1 < len(text) && text[l.pos + 1] == '*' {
+			start := l.pos
+			l.pos += 2
+			depth := 1
+			for l.pos < len(text) && depth > 0 {
+				if text[l.pos] == '\n' {
+					l.line += 1
+					l.pos += 1
+				} else if l.pos + 1 < len(text) && text[l.pos] == '/' && text[l.pos + 1] == '*' {
+					depth += 1
+					l.pos += 2
+				} else if l.pos + 1 < len(text) && text[l.pos] == '*' && text[l.pos + 1] == '/' {
+					depth -= 1
+					l.pos += 2
+				} else {
+					l.pos += 1
+				}
+			}
+			if depth > 0 {
+				diag.add(l.diags, start, "unterminated block comment")
+			}
+			continue
+		}
+		break
+	}
+}
+
+@(private)
+keyword_kind :: proc(word: string) -> Token_Kind {
+	switch word {
+	case "package":  return .Kw_Package
+	case "proc":     return .Kw_Proc
+	case "return":   return .Kw_Return
+	case "if":       return .Kw_If
+	case "else":     return .Kw_Else
+	case "for":      return .Kw_For
+	case "break":    return .Kw_Break
+	case "continue": return .Kw_Continue
+	case "true":     return .Kw_True
+	case "false":    return .Kw_False
+	case "struct":   return .Kw_Struct
+	}
+	return .Ident
+}
+
+@(private)
+scan_token :: proc(l: ^Lexer) -> Token {
+	text := l.file.text
+	start := l.pos
+	c := text[l.pos]
+
+	if is_ident_start(c) {
+		l.pos += 1
+		for l.pos < len(text) && is_ident_continue(text[l.pos]) {
+			l.pos += 1
+		}
+		word := text[start:l.pos]
+		return Token{kind = keyword_kind(word), pos = start, end = l.pos}
+	}
+
+	if is_digit(c) {
+		return scan_int(l)
+	}
+
+	if c == '"' {
+		return scan_string(l)
+	}
+
+	// Two-character operators.
+	if l.pos + 1 < len(text) {
+		next := text[l.pos + 1]
+		two := Token_Kind.Invalid
+		switch c {
+		case ':':
+			if next == ':' { two = .Colon_Colon } else if next == '=' { two = .Colon_Equals }
+		case '-':
+			if next == '>' { two = .Arrow } else if next == '=' { two = .Minus_Equals }
+		case '=':
+			if next == '=' { two = .Eq }
+		case '!':
+			if next == '=' { two = .Ne }
+		case '<':
+			if next == '=' { two = .Le }
+		case '>':
+			if next == '=' { two = .Ge }
+		case '&':
+			if next == '&' { two = .AndAnd } else if next == '=' { two = .Amp_Equals }
+		case '|':
+			if next == '|' { two = .OrOr } else if next == '=' { two = .Pipe_Equals }
+		case '+':
+			if next == '=' { two = .Plus_Equals }
+		case '*':
+			if next == '=' { two = .Star_Equals }
+		case '/':
+			if next == '=' { two = .Slash_Equals }
+		case '%':
+			if next == '=' { two = .Percent_Equals }
+		case '^':
+			if next == '=' { two = .Caret_Equals }
+		}
+		if two != .Invalid {
+			l.pos += 2
+			return Token{kind = two, pos = start, end = l.pos}
+		}
+	}
+
+	kind := Token_Kind.Invalid
+	switch c {
+	case '(': kind = .LParen
+	case ')': kind = .RParen
+	case '{': kind = .LBrace
+	case '}': kind = .RBrace
+	case '[': kind = .LBracket
+	case ']': kind = .RBracket
+	case '.': kind = .Dot
+	case ',': kind = .Comma
+	case ';': kind = .Semicolon
+	case ':': kind = .Colon
+	case '=': kind = .Assign
+	case '+': kind = .Plus
+	case '-': kind = .Minus
+	case '*': kind = .Star
+	case '/': kind = .Slash
+	case '%': kind = .Percent
+	case '&': kind = .Amp
+	case '|': kind = .Pipe
+	case '^': kind = .Caret
+	case '!': kind = .Bang
+	case '~': kind = .Tilde
+	case '<': kind = .Lt
+	case '>': kind = .Gt
+	}
+
+	l.pos += 1
+	if kind == .Invalid {
+		diag.add(l.diags, start, "unexpected character %q", rune(c))
+		return Token{kind = .Invalid, pos = start, end = l.pos}
+	}
+	return Token{kind = kind, pos = start, end = l.pos}
+}
+
+@(private)
+scan_string :: proc(l: ^Lexer) -> Token {
+	text := l.file.text
+	start := l.pos
+	l.pos += 1 // opening quote
+	closed := false
+
+	for l.pos < len(text) {
+		c := text[l.pos]
+		if c == '\n' {
+			break
+		}
+		if c == '\\' {
+			if l.pos + 1 >= len(text) {
+				break
+			}
+			l.pos += 2
+			continue
+		}
+		if c == '"' {
+			l.pos += 1
+			closed = true
+			break
+		}
+		l.pos += 1
+	}
+
+	if !closed {
+		diag.add(l.diags, start, "unterminated string literal")
+		return Token{kind = .Invalid, pos = start, end = l.pos}
+	}
+	return Token{kind = .String_Lit, pos = start, end = l.pos}
+}
+
+@(private)
+scan_int :: proc(l: ^Lexer) -> Token {
+	text := l.file.text
+	start := l.pos
+	base := u64(10)
+
+	if text[l.pos] == '0' && l.pos + 1 < len(text) {
+		switch text[l.pos + 1] {
+		case 'x', 'X':
+			base = 16
+			l.pos += 2
+		case 'o', 'O':
+			base = 8
+			l.pos += 2
+		case 'b', 'B':
+			base = 2
+			l.pos += 2
+		}
+	}
+
+	max_u64 := ~u64(0)
+	value := u64(0)
+	digits := 0
+	valid := true
+
+	for l.pos < len(text) && is_ident_continue(text[l.pos]) {
+		c := text[l.pos]
+		l.pos += 1
+		if c == '_' {
+			continue
+		}
+		d, ok := digit_value(c)
+		if !ok || d >= base {
+			if valid {
+				diag.add(l.diags, start, "invalid digit %q in integer literal", rune(c))
+			}
+			valid = false
+			continue
+		}
+		digits += 1
+		if value > (max_u64 - d) / base {
+			if valid {
+				diag.add(l.diags, start, "integer literal overflows 64 bits")
+			}
+			valid = false
+			continue
+		}
+		value = value * base + d
+	}
+
+	if digits == 0 && valid {
+		diag.add(l.diags, start, "no digits in integer literal")
+		valid = false
+	}
+
+	return Token{
+		kind = .Int_Lit,
+		pos = start,
+		end = l.pos,
+		int_value = value if valid else 0,
+	}
+}

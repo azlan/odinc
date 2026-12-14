@@ -1,0 +1,1019 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ODIN_BIN="$ROOT/bin/odinc"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+pass=0
+fail=0
+
+build_and_run() {
+	local name="$1" want="$2" text="$3"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne "$want" ]]; then
+		echo "FAIL $name: expected exit $want, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (exit $got)"
+	pass=$((pass + 1))
+}
+
+expect_reject() {
+	local name="$1" needle="$2" text="$3"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: expected compile failure" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -q -- "$needle" "$TMP/$name.err"; then
+		echo "FAIL $name: missing diagnostic containing '$needle'" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (rejected)"
+	pass=$((pass + 1))
+}
+
+build_and_run_output() {
+	local name="$1" want_status="$2" want_out="$3" text="$4"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	local output
+	set +e
+	output="$("$TMP/$name" 2>"$TMP/$name.runerr")"
+	got=$?
+	set -e
+	if [[ "$got" -ne "$want_status" ]]; then
+		echo "FAIL $name: expected exit $want_status, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if [[ "$output" != "$want_out" ]]; then
+		echo "FAIL $name: stdout mismatch" >&2
+		printf '  expected: %q\n  got:      %q\n' "$want_out" "$output" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (stdout + exit $got)"
+	pass=$((pass + 1))
+}
+
+expect_link_reject() {
+	local name="$1" needle="$2" text="$3"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: expected link failure" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -q -- "$needle" "$TMP/$name.err"; then
+		echo "FAIL $name: missing linker diagnostic containing '$needle'" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (link rejected)"
+	pass=$((pass + 1))
+}
+
+
+static_build_without_tools() {
+	local name="static_no_external_tools"
+	printf '%s\n' 'package main
+Point :: struct { x, y: int }
+main :: proc() -> int {
+	p := Point{40, 2}
+	return p.x + p.y
+}' > "$TMP/$name.odin"
+	# The built-in static path must not spawn ld/clang or any PATH tool.
+	if ! env PATH=/nonexistent "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed without PATH tools" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 42 ]]; then
+		echo "FAIL $name: expected exit 42, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (built-in static linker, exit $got)"
+	pass=$((pass + 1))
+}
+
+build_and_run ret42 42 'package main
+main :: proc() -> int {
+	return 42
+}'
+
+build_and_run locals 46 'package main
+main :: proc() -> int {
+	x := 40
+	y := 2
+	return x + y * 3
+}'
+
+build_and_run parens 20 'package main
+main :: proc() -> int {
+	return (2 + 3) * 4
+}'
+
+build_and_run negative 253 'package main
+main :: proc() -> int {
+	x := 5
+	y := 8
+	return x - y
+}'
+
+build_and_run divmod 16 'package main
+main :: proc() -> int {
+	return 100 / 7 + 100 % 7
+}'
+
+build_and_run bitops 11 'package main
+main :: proc() -> int {
+	return (6 & 3) | (8 ~ 1)
+}'
+
+build_and_run unary 5 'package main
+main :: proc() -> int {
+	return -5 + 10
+}'
+
+build_and_run assign 42 'package main
+main :: proc() -> int {
+	x: int = 7
+	x = x * 6
+	return x
+}'
+
+build_and_run i64_min 0 'package main
+main :: proc() -> int {
+	return -9223372036854775808
+}'
+
+build_and_run comments 7 'package main
+// line comment
+main :: proc() -> int {
+	/* nested /* block */ comment */
+	return 0b111
+}'
+
+build_and_run dead_after_return 9 'package main
+main :: proc() -> int {
+	return 9
+	x := 100
+}'
+
+expect_reject undeclared "undeclared identifier" 'package main
+main :: proc() -> int {
+	return missing
+}'
+
+expect_reject syntax "expected an expression" 'package main
+main :: proc() -> int {
+	x := 1 +
+}'
+
+expect_reject redeclaration "redeclaration" 'package main
+main :: proc() -> int {
+	x := 1
+	x := 2
+	return x
+}'
+
+expect_reject missing_return "missing return" 'package main
+main :: proc() -> int {
+	x := 1
+}'
+
+expect_reject bad_return_type "unsupported return type" 'package main
+main :: proc() -> f64 {
+	return 1
+}'
+
+expect_reject out_of_range "out of range" 'package main
+main :: proc() -> int {
+	return 9223372036854775808
+}'
+
+
+build_and_run if_else 42 'package main
+main :: proc() -> int {
+	x := 7
+	if x == 7 {
+		return 42
+	} else {
+		return 1
+	}
+}'
+
+build_and_run else_if 2 'package main
+main :: proc() -> int {
+	x := 15
+	if x < 10 {
+		return 1
+	} else if x < 20 {
+		return 2
+	} else {
+		return 3
+	}
+}'
+
+build_and_run comparisons 6 'package main
+main :: proc() -> int {
+	n := 0
+	if 1 < 2 { n += 1 }
+	if 2 <= 2 { n += 1 }
+	if 3 > 2 { n += 1 }
+	if 2 >= 2 { n += 1 }
+	if 1 != 2 { n += 1 }
+	if 2 == 2 { n += 1 }
+	return n
+}'
+
+build_and_run logic 1 'package main
+main :: proc() -> int {
+	if !false && (true || false) && !(1 == 2) {
+		return 1
+	}
+	return 0
+}'
+
+build_and_run short_circuit 2 'package main
+main :: proc() -> int {
+	if false && (1 / 0 == 0) { return 1 }
+	if true || (1 / 0 == 0) { return 2 }
+	return 3
+}'
+
+build_and_run for_sum 55 'package main
+main :: proc() -> int {
+	sum := 0
+	for i := 1; i <= 10; i += 1 {
+		sum += i
+	}
+	return sum
+}'
+
+build_and_run while_style_loop 5 'package main
+main :: proc() -> int {
+	x := 0
+	for x < 5 {
+		x += 1
+	}
+	return x
+}'
+
+build_and_run break_continue 25 'package main
+main :: proc() -> int {
+	sum := 0
+	for i := 0; i < 100; i += 1 {
+		if i >= 10 { break }
+		if i % 2 == 0 { continue }
+		sum += i
+	}
+	return sum
+}'
+
+build_and_run infinite_loop_break 7 'package main
+main :: proc() -> int {
+	x := 0
+	for {
+		x += 1
+		if x == 7 { break }
+	}
+	return x
+}'
+
+build_and_run scoped_shadowing 3 'package main
+main :: proc() -> int {
+	x := 1
+	{
+		x := 100
+		x += 2
+	}
+	x = x + 2
+	return x
+}'
+
+build_and_run procedure_call 42 'package main
+add :: proc(a, b: int) -> int {
+	return a + b
+}
+main :: proc() -> int {
+	return add(20, 22)
+}'
+
+build_and_run six_arguments 21 'package main
+sum6 :: proc(a, b, c, d, e, f: int) -> int {
+	return a + b + c + d + e + f
+}
+main :: proc() -> int {
+	return sum6(1, 2, 3, 4, 5, 6)
+}'
+
+build_and_run recursion_factorial 120 'package main
+fact :: proc(n: int) -> int {
+	if n <= 1 { return 1 }
+	return n * fact(n - 1)
+}
+main :: proc() -> int {
+	return fact(5)
+}'
+
+build_and_run recursion_fibonacci 55 'package main
+fib :: proc(n: int) -> int {
+	if n < 2 { return n }
+	return fib(n - 1) + fib(n - 2)
+}
+main :: proc() -> int {
+	return fib(10)
+}'
+
+build_and_run mutual_recursion 1 'package main
+is_even :: proc(n: int) -> bool {
+	if n == 0 { return true }
+	return is_odd(n - 1)
+}
+is_odd :: proc(n: int) -> bool {
+	if n == 0 { return false }
+	return is_even(n - 1)
+}
+main :: proc() -> int {
+	if is_even(10) && !is_even(7) {
+		return 1
+	}
+	return 0
+}'
+
+build_and_run nested_calls 9 'package main
+add :: proc(a, b: int) -> int { return a + b }
+main :: proc() -> int {
+	return 1 + add(add(1, 2), add(3, 2))
+}'
+
+build_and_run void_call_statement 5 'package main
+noop :: proc(x: int) {
+	y := x + 1
+}
+main :: proc() -> int {
+	noop(4)
+	return 5
+}'
+
+build_and_run void_main 0 'package main
+main :: proc() {
+	x := 5
+	if x > 0 {
+		return
+	}
+}'
+
+build_and_run bool_return 1 'package main
+check :: proc(x: int) -> bool { return x > 10 }
+main :: proc() -> int {
+	if check(11) { return 1 }
+	return 0
+}'
+
+expect_reject if_condition_type "if condition must be 'bool'" 'package main
+main :: proc() -> int {
+	if 1 { return 1 }
+	return 0
+}'
+
+expect_reject operator_type "requires 'int' operands" 'package main
+main :: proc() -> int {
+	x := true + 1
+	return 1
+}'
+
+expect_reject break_outside "only allowed inside a loop" 'package main
+main :: proc() -> int {
+	break
+	return 1
+}'
+
+expect_reject continue_outside "only allowed inside a loop" 'package main
+main :: proc() {
+	continue
+}'
+
+expect_reject unknown_procedure "undeclared procedure" 'package main
+main :: proc() -> int {
+	return nope(1)
+}'
+
+expect_reject wrong_arg_count "expects 2 argument" 'package main
+add :: proc(a, b: int) -> int { return a + b }
+main :: proc() -> int {
+	return add(1)
+}'
+
+expect_reject wrong_arg_type "has type bool, expected int" 'package main
+add :: proc(a, b: int) -> int { return a + b }
+main :: proc() -> int {
+	return add(1, true)
+}'
+
+expect_reject value_from_void "cannot return a value" 'package main
+f :: proc() {
+	return 1
+}
+main :: proc() {
+	f()
+}'
+
+expect_reject missing_return_value "missing return value" 'package main
+f :: proc() -> int {
+	return
+}
+main :: proc() -> int {
+	return f()
+}'
+
+expect_reject assignment_type "cannot assign value of type bool" 'package main
+main :: proc() -> int {
+	x := 1
+	x = false
+	return x
+}'
+
+expect_reject missing_return_path "missing return" 'package main
+f :: proc(x: int) -> int {
+	if x > 0 {
+		return 1
+	}
+}
+main :: proc() -> int {
+	return f(1)
+}'
+
+expect_reject too_many_params "more than 6 parameters" 'package main
+f :: proc(a, b, c, d, e, f, g: int) -> int { return a }
+main :: proc() -> int { return 0 }'
+
+expect_reject bare_expression_statement "expected a statement" 'package main
+main :: proc() -> int {
+	1 + 2
+	return 0
+}'
+
+
+build_and_run_output hello_puts 0 "hello from odinc" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() {
+	puts("hello from odinc")
+}'
+
+build_and_run_output string_escapes 0 $'line1\nline2\t"q"\\' 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() {
+	puts("line1\nline2\t\"q\"\\")
+}'
+
+build_and_run_output cstring_roundtrip 0 "len-ok" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+	strlen :: proc(s: cstring) -> int ---
+}
+
+main :: proc() {
+	s := "abcdef"
+	if strlen(s) == 6 {
+		puts("len-ok")
+	}
+}'
+
+build_and_run_output foreign_strcmp 0 "same" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+	strcmp :: proc(a, b: cstring) -> int ---
+}
+
+main :: proc() {
+	if strcmp("abc", "abc") == 0 {
+		puts("same")
+	}
+}'
+
+build_and_run_output foreign_exit 7 "" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	exit :: proc(code: int) ---
+}
+
+main :: proc() -> int {
+	exit(7)
+	return 0
+}'
+
+expect_link_reject unresolved_foreign_symbol "undefined reference" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	no_such_function :: proc() -> int ---
+}
+
+main :: proc() -> int {
+	return no_such_function()
+}'
+
+
+build_and_run const_forward_reference 42 'package main
+DOUBLE :: N * 2
+N :: 21
+main :: proc() -> int { return DOUBLE }'
+
+build_and_run const_loop_and_expr 15 'package main
+LIMIT :: 2 + 3
+main :: proc() -> int {
+	sum := 0
+	for i := 0; i < LIMIT; i += 1 { sum += i }
+	return sum + LIMIT
+}'
+
+build_and_run const_short_circuit 1 'package main
+FLAG :: false && (1 / 0 == 0)
+main :: proc() -> int {
+	if !FLAG { return 1 }
+	return 0
+}'
+
+build_and_run global_int_mutation 2 'package main
+counter: int = 0
+bump :: proc() { counter += 1 }
+main :: proc() -> int {
+	bump()
+	bump()
+	return counter
+}'
+
+build_and_run global_from_const 42 'package main
+BASE :: 40
+value: int = BASE + 2
+main :: proc() -> int { return value }'
+
+build_and_run global_bool_mutation 1 'package main
+flag: bool = true
+toggle :: proc() { flag = !flag }
+main :: proc() -> int {
+	if flag { toggle() }
+	if flag { return 0 }
+	return 1
+}'
+
+build_and_run local_shadows_global 6 'package main
+x: int = 100
+main :: proc() -> int {
+	x := 5
+	x += 1
+	return x
+}'
+
+build_and_run_output const_cstring 0 "hi" 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+GREETING :: "hi"
+main :: proc() { puts(GREETING) }'
+
+build_and_run_output global_cstring_init_and_assign 0 $'initial\nchanged' 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+msg: cstring = "initial"
+set_msg :: proc() { msg = "changed" }
+main :: proc() {
+	puts(msg)
+	set_msg()
+	puts(msg)
+}'
+
+expect_reject duplicate_top_level_name "duplicate top-level name" 'package main
+X :: 1
+X :: 2
+main :: proc() {}'
+
+expect_reject const_cycle "depends on itself" 'package main
+A :: B
+B :: A
+main :: proc() {}'
+
+expect_reject const_div_zero "division by zero in constant expression" 'package main
+X :: 1 / 0
+main :: proc() {}'
+
+expect_reject nonconstant_global_init "not allowed in constant expressions" 'package main
+f :: proc() -> int { return 1 }
+x: int = f()
+main :: proc() {}'
+
+expect_reject global_type_mismatch "cannot initialize global" 'package main
+x: int = true
+main :: proc() {}'
+
+expect_reject unsupported_global_type "unsupported global type" 'package main
+x: f64 = 1
+main :: proc() {}'
+
+expect_reject unknown_const_ident "not a compile-time constant" 'package main
+Y :: missing + 1
+main :: proc() {}'
+
+expect_reject assign_global_type "cannot assign value of type bool to target of type int" 'package main
+g: int = 0
+main :: proc() {
+	g = true
+}'
+
+
+build_and_run pointer_local 42 'package main
+main :: proc() -> int {
+	x := 40
+	p := &x
+	p^ += 2
+	return x
+}'
+
+build_and_run pointer_to_global 42 'package main
+g: int = 5
+main :: proc() -> int {
+	p := &g
+	p^ = 42
+	return g
+}'
+
+build_and_run pointer_params_and_returns 42 'package main
+set :: proc(p: ^int, v: int) { p^ = v }
+get :: proc(p: ^int) -> int { return p^ }
+main :: proc() -> int {
+	x := 0
+	set(&x, 42)
+	return get(&x)
+}'
+
+build_and_run pointer_to_pointer 42 'package main
+main :: proc() -> int {
+	x := 0
+	p := &x
+	pp := &p
+	pp^^ = 42
+	return x
+}'
+
+build_and_run address_of_deref 42 'package main
+main :: proc() -> int {
+	x := 1
+	p := &x
+	q := &p^
+	q^ = 42
+	return x
+}'
+
+build_and_run pointer_equality 1 'package main
+main :: proc() -> int {
+	x := 0
+	p := &x
+	q := p
+	if p == q { return 1 }
+	return 0
+}'
+
+build_and_run pointer_bool 1 'package main
+main :: proc() -> int {
+	b := true
+	pb := &b
+	pb^ = false
+	if !b { return 1 }
+	return 0
+}'
+
+build_and_run pointer_typed_local 42 'package main
+main :: proc() -> int {
+	x := 42
+	p: ^int = &x
+	return p^
+}'
+
+build_and_run pointer_in_loop 10 'package main
+main :: proc() -> int {
+	x := 0
+	p := &x
+	for p^ < 10 {
+		p^ += 1
+	}
+	return x
+}'
+
+expect_reject address_of_rvalue "cannot take the address" 'package main
+main :: proc() -> int {
+	p := &1
+	return 0
+}'
+
+expect_reject deref_non_pointer "cannot dereference" 'package main
+main :: proc() -> int {
+	x := 1
+	return x^
+}'
+
+expect_reject deref_assign_type "cannot assign value of type bool to target of type int" 'package main
+main :: proc() -> int {
+	x := 1
+	p := &x
+	p^ = true
+	return 0
+}'
+
+expect_reject pointer_arithmetic_type "requires 'int' operands" 'package main
+main :: proc() -> int {
+	x := 0
+	p := &x
+	q := p + 1
+	return 0
+}'
+
+expect_reject unsupported_pointer_base "unsupported local type" 'package main
+main :: proc() -> int {
+	x := 1
+	p: ^f64 = &x
+	return 0
+}'
+
+expect_reject address_of_global_init "not a compile-time constant" 'package main
+g: int = 1
+p: ^int = &g
+main :: proc() {}'
+
+
+build_and_run struct_literal_fields 42 'package main
+Point :: struct { x: int, y: int }
+main :: proc() -> int {
+	p := Point{40, 2}
+	return p.x + p.y
+}'
+
+build_and_run struct_field_mutation 22 'package main
+Point :: struct { x, y: int }
+main :: proc() -> int {
+	p := Point{1, 2}
+	p.x += 10
+	p.y = p.x * 2
+	return p.y
+}'
+
+build_and_run struct_pointer_fields 42 'package main
+Point :: struct { x, y: int }
+main :: proc() -> int {
+	p := Point{5, 6}
+	q := &p
+	q.x = 40
+	q.x += 2
+	return p.x
+}'
+
+build_and_run struct_pointer_parameter 42 'package main
+Point :: struct { x, y: int }
+sum :: proc(p: ^Point) -> int { return p.x + p.y }
+main :: proc() -> int {
+	p := Point{20, 22}
+	return sum(&p)
+}'
+
+build_and_run nested_struct_fields 21 'package main
+Point :: struct { x, y: int }
+Line :: struct { a: Point, b: Point }
+main :: proc() -> int {
+	l := Line{Point{1, 2}, Point{10, 20}}
+	return l.a.x + l.b.y
+}'
+
+build_and_run struct_copy_is_independent 101 'package main
+Point :: struct { x, y: int }
+main :: proc() -> int {
+	p := Point{1, 2}
+	q := p
+	q.x = 100
+	return p.x + q.x
+}'
+
+build_and_run struct_forward_by_value 42 'package main
+A :: struct { b: B }
+B :: struct { x: int }
+main :: proc() -> int {
+	v := A{B{42}}
+	return v.b.x
+}'
+
+build_and_run struct_mixed_bool_fields 42 'package main
+S :: struct { a: bool, x: int, b: bool }
+main :: proc() -> int {
+	s := S{true, 42, false}
+	if s.a && !s.b { return s.x }
+	return 0
+}'
+
+build_and_run struct_field_address 42 'package main
+Point :: struct { x, y: int }
+main :: proc() -> int {
+	p := Point{1, 2}
+	px := &p.x
+	px^ = 42
+	return p.x
+}'
+
+build_and_run struct_nested_field_and_array 42 'package main
+Inner :: struct { x: int }
+Outer :: struct { inner: Inner, arr: [2]int }
+main :: proc() -> int {
+	o := Outer{Inner{40}, [2]int{1, 2}}
+	o.arr[1] = 2
+	return o.inner.x + o.arr[1]
+}'
+
+build_and_run pointer_chain_field 42 'package main
+Inner :: struct { x: int }
+Outer :: struct { inner: Inner }
+main :: proc() -> int {
+	o := Outer{Inner{40}}
+	p := &o
+	p.inner.x += 2
+	return o.inner.x
+}'
+
+build_and_run struct_literal_field_rvalue 42 'package main
+P :: struct { x, y: int }
+main :: proc() -> int {
+	return P{40, 2}.x + P{0, 2}.y
+}'
+
+build_and_run array_literal_index 42 'package main
+main :: proc() -> int {
+	a := [3]int{10, 20, 12}
+	return a[0] + a[1] + a[2]
+}'
+
+build_and_run array_len_loop_sum 15 'package main
+main :: proc() -> int {
+	a := [5]int{1, 2, 3, 4, 5}
+	sum := 0
+	for i := 0; i < len(a); i += 1 {
+		sum += a[i]
+	}
+	return sum
+}'
+
+build_and_run array_dynamic_index 43 'package main
+main :: proc() -> int {
+	a := [4]int{10, 20, 30, 40}
+	i := 1
+	i += 2
+	return a[i] + 3
+}'
+
+build_and_run array_copy_is_independent 1 'package main
+main :: proc() -> int {
+	a := [2]int{1, 2}
+	b := a
+	b[0] = 40
+	if a[0] == 1 && b[0] == 40 { return 1 }
+	return 0
+}'
+
+build_and_run array_element_address 42 'package main
+main :: proc() -> int {
+	a := [2]int{1, 2}
+	pe := &a[1]
+	pe^ = 42
+	return a[1]
+}'
+
+build_and_run array_of_structs 42 'package main
+Point :: struct { x, y: int }
+main :: proc() -> int {
+	a := [2]Point{Point{1, 1}, Point{2, 2}}
+	a[0].x = 40
+	p := &a[1]
+	p.y = 2
+	return a[0].x + a[1].y
+}'
+
+build_and_run nested_arrays 31 'package main
+main :: proc() -> int {
+	m := [2][2]int{[2]int{1, 2}, [2]int{10, 20}}
+	return m[0][0] + m[1][0] + m[1][1]
+}'
+
+build_and_run array_of_bools 2 'package main
+main :: proc() -> int {
+	a := [3]bool{true, false, true}
+	n := 0
+	if a[0] { n += 1 }
+	if a[1] { n += 1 }
+	if a[2] { n += 1 }
+	return n
+}'
+
+build_and_run array_rvalue_index 12 'package main
+main :: proc() -> int {
+	return [3]int{10, 20, 12}[2]
+}'
+
+expect_reject unknown_struct_type "unknown struct type" 'package main
+main :: proc() { x := Nope{1, 2} }'
+
+expect_reject struct_field_count "expects 2 field" 'package main
+P :: struct { x, y: int }
+main :: proc() { p := P{1} }'
+
+expect_reject struct_field_type "field 1 of struct" 'package main
+P :: struct { x: int, y: bool }
+main :: proc() { p := P{true, 2} }'
+
+expect_reject struct_no_field "has no field" 'package main
+P :: struct { x: int }
+main :: proc() { p := P{1}; x := p.y }'
+
+expect_reject field_access_non_struct "field access requires a struct or pointer" 'package main
+main :: proc() { x := 1; y := x.a }'
+
+expect_reject index_non_array "indexing requires an array" 'package main
+main :: proc() { x := 1; y := x[0] }'
+
+expect_reject array_index_non_int "array index must be 'int'" 'package main
+main :: proc() { a := [2]int{1, 2}; y := a[true] }'
+
+expect_reject array_literal_count "expects 3 element" 'package main
+main :: proc() { a := [3]int{1, 2} }'
+
+expect_reject array_literal_element_type "array element 2 has type bool" 'package main
+main :: proc() { a := [2]int{1, true} }'
+
+expect_reject aggregate_parameter_rejected "aggregate parameters are not supported" 'package main
+P :: struct { x: int }
+f :: proc(p: P) {}
+main :: proc() { p := P{1}; f(p) }'
+
+expect_reject aggregate_return_rejected "aggregate return values are not supported" 'package main
+P :: struct { x: int }
+f :: proc() -> P { p := P{1}; return p }
+main :: proc() { f() }'
+
+expect_reject aggregate_global_rejected "global variables of aggregate type" 'package main
+P :: struct { x: int }
+g: P = P{1}
+main :: proc() {}'
+
+expect_reject recursive_struct_by_value "contains itself by value" 'package main
+Node :: struct { next: Node }
+main :: proc() {}'
+
+expect_reject struct_duplicate_field "duplicate field" 'package main
+P :: struct { x: int, x: int }
+main :: proc() {}'
+
+expect_reject len_non_array "'len' is only supported for arrays" 'package main
+main :: proc() { s := "hi"; x := len(s) }'
+
+
+static_build_without_tools
+echo "e2e: $pass passed, $fail failed"
+if [[ "$fail" -ne 0 ]]; then
+	exit 1
+fi

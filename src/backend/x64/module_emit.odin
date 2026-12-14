@@ -1,0 +1,758 @@
+package x64
+
+import checked "../../checked"
+import types "../../types"
+import elf "../../object/elf"
+
+// Direct x86-64 code generation for checked procedures. There is no MIR or SSA:
+// checked nodes emit instructions immediately. Expression temporaries and call
+// arguments use the machine stack, with depth tracked for SysV stack alignment.
+// The output is a code/rodata/data image plus symbols and relocations for the ELF writer.
+
+ARG_REGS := [6]Reg{.RDI, .RSI, .RDX, .RCX, .R8, .R9}
+FRAME_SLOT_SIZE :: 8
+FRAME_ALIGNMENT :: 16
+
+Emitted_Module :: struct {
+	text: []u8,
+	rodata: []u8,
+	data: []u8,
+	entry_offset: int,
+	symbols: []elf.Symbol,
+	relocations: []elf.Relocation,
+}
+
+@(private)
+Call_Fixup :: struct {
+	disp_offset: int,
+	callee: int,
+}
+
+@(private)
+Label :: struct {
+	bound: bool,
+	offset: int,
+}
+
+@(private)
+Jump_Fixup :: struct {
+	disp_offset: int,
+	label: int,
+}
+
+@(private)
+Loop_Target :: struct {
+	break_label: int,
+	continue_label: int,
+}
+
+@(private)
+Module_Builder :: struct {
+	e: Emitter,
+	program: ^checked.Program,
+	call_fixups: [dynamic]Call_Fixup,
+	relocations: [dynamic]elf.Relocation,
+	rodata: [dynamic]u8,
+	data: [dynamic]u8,
+	global_offsets: []int,
+}
+
+@(private)
+Proc_Builder :: struct {
+	m: ^Module_Builder,
+	procedure: ^checked.Procedure,
+	labels: [dynamic]Label,
+	jump_fixups: [dynamic]Jump_Fixup,
+	loops: [dynamic]Loop_Target,
+	stack_depth: int,
+	return_type: types.ID,
+	// Positive byte offsets below rbp for locals and lazily allocated aggregate temps.
+	local_offsets: []int,
+	frame_used: int,
+	frame_imm_offset: int,
+}
+
+@(private)
+align_frame :: proc(n: int) -> int {
+	return ((n + FRAME_ALIGNMENT - 1) / FRAME_ALIGNMENT) * FRAME_ALIGNMENT
+}
+
+@(private)
+align_up_int :: proc(n, alignment: int) -> int {
+	return ((n + alignment - 1) / alignment) * alignment
+}
+
+@(private)
+local_disp_of :: proc(p: ^Proc_Builder, local: int) -> i32 {
+	return -i32(p.local_offsets[local])
+}
+
+@(private)
+align8 :: proc(n: int) -> int {
+	return ((n + 7) / 8) * 8
+}
+
+// Allocate an aggregate temporary in the frame. The frame size is patched into
+// the prologue after the procedure body has been emitted.
+@(private)
+alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
+	p.frame_used = align8(p.frame_used) + size
+	return p.frame_used
+}
+
+@(private)
+is_aggregate_type :: proc(p: ^Proc_Builder, id: types.ID) -> bool {
+	return types.is_aggregate(&p.m.program.types, id)
+}
+
+// Copy size bytes from [rax] to [rcx] using r8 as scratch. Sizes are multiples of 8.
+@(private)
+emit_copy_qwords :: proc(e: ^Emitter, size: int) {
+	off := 0
+	for off < size {
+		mov_r64_m64(e, .R8, .RAX, i32(off))
+		mov_m64_r64(e, .RCX, i32(off), .R8)
+		off += 8
+	}
+}
+
+@(private)
+new_label :: proc(p: ^Proc_Builder) -> int {
+	append(&p.labels, Label{})
+	return len(p.labels) - 1
+}
+
+@(private)
+bind_label :: proc(p: ^Proc_Builder, label: int) {
+	p.labels[label].bound = true
+	p.labels[label].offset = len(p.m.e.code)
+}
+
+@(private)
+emit_jmp :: proc(p: ^Proc_Builder, label: int) {
+	off := jmp_rel32(&p.m.e)
+	append(&p.jump_fixups, Jump_Fixup{disp_offset = off, label = label})
+}
+
+@(private)
+emit_jcc :: proc(p: ^Proc_Builder, cond: Condition, label: int) {
+	off := jcc_rel32(&p.m.e, cond)
+	append(&p.jump_fixups, Jump_Fixup{disp_offset = off, label = label})
+}
+
+@(private)
+push_rax :: proc(p: ^Proc_Builder) {
+	push_r64(&p.m.e, .RAX)
+	p.stack_depth += 8
+}
+
+@(private)
+pop_reg :: proc(p: ^Proc_Builder, reg: Reg) {
+	pop_r64(&p.m.e, reg)
+	p.stack_depth -= 8
+}
+
+@(private)
+emit_epilogue :: proc(p: ^Proc_Builder) {
+	mov_r64_r64(&p.m.e, .RSP, .RBP)
+	pop_r64(&p.m.e, .RBP)
+	ret(&p.m.e)
+}
+
+@(private)
+emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
+	e := &p.m.e
+	assert(len(args) <= len(ARG_REGS))
+
+	for arg in args {
+		emit_expr(p, arg)
+		push_rax(p)
+	}
+	for i := len(args) - 1; i >= 0; i -= 1 {
+		pop_reg(p, ARG_REGS[i])
+	}
+
+	padded := (p.stack_depth % 16) != 0
+	if padded {
+		sub_r64_imm32(e, .RSP, 8)
+	}
+	off := call_rel32(e)
+	callee_proc := &p.m.program.procs[callee]
+	if callee_proc.is_foreign {
+		append(&p.m.relocations, elf.Relocation{
+			offset = u64(off),
+			kind = .PLT32,
+			target = .Symbol,
+			symbol = callee_proc.name,
+			addend = -4,
+		})
+	} else {
+		append(&p.m.call_fixups, Call_Fixup{disp_offset = off, callee = callee})
+	}
+	if padded {
+		add_r64_imm32(e, .RSP, 8)
+	}
+}
+
+@(private)
+emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	switch expr.kind {
+	case .Local:
+		lea_r64_m64(e, .RAX, .RBP, local_disp_of(p, expr.local))
+
+	case .Global:
+		off := lea_rax_rip(e)
+		append(&p.m.relocations, elf.Relocation{
+			offset = u64(off),
+			kind = .PC32,
+			target = .Data,
+			addend = i64(p.m.global_offsets[expr.global]) - 4,
+		})
+
+	case .Deref:
+		// The address held by the pointer operand is the lvalue's address.
+		emit_expr(p, expr.left)
+
+	case .Field:
+		// Struct values evaluate to their address; pointer values are addresses.
+		emit_expr(p, expr.left)
+		if expr.field_offset != 0 {
+			add_r64_imm32(e, .RAX, u32(expr.field_offset))
+		}
+
+	case .Index:
+		arr_info := types.info_of(&p.m.program.types, expr.left.type)
+		elem_size := types.size_of(&p.m.program.types, arr_info.elem)
+		// Array values evaluate to their base address.
+		emit_expr(p, expr.left)
+		push_rax(p)
+		emit_expr(p, expr.right)
+		mov_r64_imm64(e, .RCX, u64(elem_size))
+		imul_r64_r64(e, .RAX, .RCX)
+		pop_reg(p, .RCX)
+		add_r64_r64(e, .RAX, .RCX)
+
+	case .Int_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	     .Struct_Literal, .Array_Literal:
+		unreachable()
+	}
+}
+
+@(private)
+emit_compound_op :: proc(e: ^Emitter, op: checked.Assign_Op) {
+	// rax = lhs value, rcx = rhs value; result in rax.
+	switch op {
+	case .Add:
+		add_r64_r64(e, .RAX, .RCX)
+	case .Sub:
+		sub_r64_r64(e, .RAX, .RCX)
+	case .Mul:
+		imul_r64_r64(e, .RAX, .RCX)
+	case .Quo:
+		cqo(e)
+		idiv_r64(e, .RCX)
+	case .Rem:
+		cqo(e)
+		idiv_r64(e, .RCX)
+		mov_r64_r64(e, .RAX, .RDX)
+	case .And:
+		and_r64_r64(e, .RAX, .RCX)
+	case .Or:
+		or_r64_r64(e, .RAX, .RCX)
+	case .Xor:
+		xor_r64_r64(e, .RAX, .RCX)
+	case .Set:
+		unreachable()
+	}
+}
+
+@(private)
+emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	info := types.info_of(&p.m.program.types, expr.type)
+	temp_off := alloc_temp(p, info.size)
+	data := types.struct_data(&p.m.program.types, expr.type)
+	for arg, i in expr.args {
+		field := data.fields[i]
+		emit_expr(p, arg)
+		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		if is_aggregate_type(p, field.type) {
+			if field.offset != 0 {
+				add_r64_imm32(e, .RCX, u32(field.offset))
+			}
+			emit_copy_qwords(e, types.size_of(&p.m.program.types, field.type))
+		} else {
+			mov_m64_r64(e, .RCX, i32(field.offset), .RAX)
+		}
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+}
+
+@(private)
+emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	info := types.info_of(&p.m.program.types, expr.type)
+	elem_type := info.elem
+	elem_size := types.size_of(&p.m.program.types, elem_type)
+	temp_off := alloc_temp(p, info.size)
+	for arg, i in expr.args {
+		emit_expr(p, arg)
+		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		off := i * elem_size
+		if is_aggregate_type(p, elem_type) {
+			if off != 0 {
+				add_r64_imm32(e, .RCX, u32(off))
+			}
+			emit_copy_qwords(e, elem_size)
+		} else {
+			mov_m64_r64(e, .RCX, i32(off), .RAX)
+		}
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+}
+
+@(private)
+emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	switch expr.kind {
+	case .Int_Literal:
+		mov_r64_imm64(e, .RAX, expr.int_value)
+
+	case .Bool_Literal:
+		mov_r32_imm32(e, .RAX, 1 if expr.bool_value else 0)
+
+	case .String_Literal:
+		str_off := len(p.m.rodata)
+		for b in expr.string_bytes {
+			append(&p.m.rodata, b)
+		}
+		append(&p.m.rodata, 0)
+		disp_off := lea_rax_rip(e)
+		append(&p.m.relocations, elf.Relocation{
+			offset = u64(disp_off),
+			kind = .PC32,
+			target = .Rodata,
+			addend = i64(str_off) - 4,
+		})
+
+	case .Local:
+		if is_aggregate_type(p, expr.type) {
+			lea_r64_m64(e, .RAX, .RBP, local_disp_of(p, expr.local))
+		} else {
+			mov_r64_m64(e, .RAX, .RBP, local_disp_of(p, expr.local))
+		}
+
+	case .Global:
+		if is_aggregate_type(p, expr.type) {
+			off := lea_rax_rip(e)
+			append(&p.m.relocations, elf.Relocation{
+				offset = u64(off), kind = .PC32, target = .Data,
+				addend = i64(p.m.global_offsets[expr.global]) - 4,
+			})
+		} else {
+			off := mov_r64_rip_m64(e, .RAX)
+			append(&p.m.relocations, elf.Relocation{
+				offset = u64(off), kind = .PC32, target = .Data,
+				addend = i64(p.m.global_offsets[expr.global]) - 4,
+			})
+		}
+
+	case .Address_Of:
+		emit_lvalue_addr(p, expr.left)
+
+	case .Deref:
+		emit_expr(p, expr.left)
+		if !is_aggregate_type(p, expr.type) {
+			mov_r64_m64(e, .RAX, .RAX, 0)
+		}
+
+	case .Field, .Index:
+		emit_lvalue_addr(p, expr)
+		if !is_aggregate_type(p, expr.type) {
+			mov_r64_m64(e, .RAX, .RAX, 0)
+		}
+
+	case .Struct_Literal:
+		emit_struct_literal(p, expr)
+
+	case .Array_Literal:
+		emit_array_literal(p, expr)
+
+	case .Unary:
+		emit_expr(p, expr.left)
+		switch expr.unary_op {
+		case .Neg:
+			neg_r64(e, .RAX)
+		case .Not:
+			test_r64_r64(e, .RAX, .RAX)
+			emit_bool_from_flags(e, .E)
+		}
+
+	case .Call:
+		emit_call(p, expr.callee, expr.args)
+
+	case .Binary:
+		switch expr.binary_op {
+		case .LAnd:
+			end := new_label(p)
+			emit_expr(p, expr.left)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, end)
+			emit_expr(p, expr.right)
+			bind_label(p, end)
+
+		case .LOr:
+			end := new_label(p)
+			emit_expr(p, expr.left)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .NE, end)
+			emit_expr(p, expr.right)
+			bind_label(p, end)
+
+		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor,
+		     .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+			emit_expr(p, expr.left)
+			push_rax(p)
+			emit_expr(p, expr.right)
+			mov_r64_r64(e, .RCX, .RAX)
+			pop_reg(p, .RAX)
+
+			switch expr.binary_op {
+			case .Add:
+				add_r64_r64(e, .RAX, .RCX)
+			case .Sub:
+				sub_r64_r64(e, .RAX, .RCX)
+			case .Mul:
+				imul_r64_r64(e, .RAX, .RCX)
+			case .Quo:
+				cqo(e)
+				idiv_r64(e, .RCX)
+			case .Rem:
+				cqo(e)
+				idiv_r64(e, .RCX)
+				mov_r64_r64(e, .RAX, .RDX)
+			case .And:
+				and_r64_r64(e, .RAX, .RCX)
+			case .Or:
+				or_r64_r64(e, .RAX, .RCX)
+			case .Xor:
+				xor_r64_r64(e, .RAX, .RCX)
+			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+				cmp_r64_r64(e, .RAX, .RCX)
+				cond: Condition
+				#partial switch expr.binary_op {
+				case .Eq: cond = .E
+				case .Ne: cond = .NE
+				case .Lt: cond = .L
+				case .Le: cond = .LE
+				case .Gt: cond = .G
+				case .Ge: cond = .GE
+				}
+				emit_bool_from_flags(e, cond)
+			case .LAnd, .LOr:
+				unreachable()
+			}
+		}
+	}
+}
+
+@(private)
+emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
+	e := &p.m.e
+	switch stmt.kind {
+	case .Init_Local:
+		local_type := p.procedure.locals[stmt.local].type
+		if is_aggregate_type(p, local_type) {
+			emit_expr(p, stmt.expr) // address of source aggregate
+			lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.local))
+			emit_copy_qwords(e, types.size_of(&p.m.program.types, local_type))
+		} else {
+			emit_expr(p, stmt.expr)
+			mov_m64_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+		}
+
+	case .Assign:
+		// Compute target address once, keep it on the stack, then evaluate RHS.
+		if is_aggregate_type(p, stmt.lhs.type) {
+			emit_lvalue_addr(p, stmt.lhs)
+			push_rax(p)
+			emit_expr(p, stmt.expr) // source address
+			pop_reg(p, .RCX) // destination address
+			emit_copy_qwords(e, types.size_of(&p.m.program.types, stmt.lhs.type))
+		} else {
+			emit_lvalue_addr(p, stmt.lhs)
+			push_rax(p)
+			if stmt.assign_op == .Set {
+				emit_expr(p, stmt.expr)
+			} else {
+				// Load old value from the saved address.
+				mov_r64_m64(e, .RAX, .RAX, 0)
+				push_rax(p)
+				emit_expr(p, stmt.expr)
+				mov_r64_r64(e, .RCX, .RAX)
+				pop_reg(p, .RAX) // old value
+				emit_compound_op(e, stmt.assign_op)
+			}
+			pop_reg(p, .RCX) // target address
+			mov_m64_r64(e, .RCX, 0, .RAX)
+		}
+
+	case .Return:
+		if p.return_type != types.VOID {
+			emit_expr(p, stmt.expr)
+		}
+		emit_epilogue(p)
+
+	case .Expr:
+		emit_expr(p, stmt.expr)
+
+	case .Block:
+		for s in stmt.body {
+			emit_stmt(p, s)
+		}
+
+	case .If:
+		else_label := new_label(p)
+		emit_expr(p, stmt.cond)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, else_label)
+		for s in stmt.body {
+			emit_stmt(p, s)
+		}
+		if len(stmt.else_body) > 0 {
+			end_label := new_label(p)
+			emit_jmp(p, end_label)
+			bind_label(p, else_label)
+			for s in stmt.else_body {
+				emit_stmt(p, s)
+			}
+			bind_label(p, end_label)
+		} else {
+			bind_label(p, else_label)
+		}
+
+	case .For:
+		cond_label := new_label(p)
+		post_label := new_label(p)
+		end_label := new_label(p)
+
+		if stmt.init != nil {
+			emit_stmt(p, stmt.init)
+		}
+		bind_label(p, cond_label)
+		if stmt.cond != nil {
+			emit_expr(p, stmt.cond)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, end_label)
+		}
+		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label})
+		for s in stmt.body {
+			emit_stmt(p, s)
+		}
+		resize(&p.loops, len(p.loops) - 1)
+		bind_label(p, post_label)
+		if stmt.post != nil {
+			emit_stmt(p, stmt.post)
+		}
+		emit_jmp(p, cond_label)
+		bind_label(p, end_label)
+
+	case .Break:
+		assert(len(p.loops) > 0)
+		emit_jmp(p, p.loops[len(p.loops) - 1].break_label)
+
+	case .Continue:
+		assert(len(p.loops) > 0)
+		emit_jmp(p, p.loops[len(p.loops) - 1].continue_label)
+	}
+}
+
+@(private)
+emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^checked.Procedure) {
+	offsets[index] = len(m.e.code)
+
+	// Lay out locals using type sizes/alignment. All current scalar types are
+	// 8-byte cells and aggregates are multiples of 8, so rbp-relative offsets are
+	// multiples of 8.
+	local_offsets := make([]int, len(pd.locals))
+	defer delete(local_offsets)
+	frame_used := 0
+	for &local, i in pd.locals {
+		info := types.info_of(&m.program.types, local.type)
+		alignment := info.align
+		if alignment < 8 {
+			alignment = 8
+		}
+		start := align_up_int(frame_used, alignment)
+		frame_used = start + info.size
+		local_offsets[i] = frame_used
+	}
+
+	push_r64(&m.e, .RBP)
+	mov_r64_r64(&m.e, .RBP, .RSP)
+	frame_imm_offset := sub_rsp_imm32_fixed(&m.e)
+	for pi in 0 ..< pd.param_count {
+		mov_m64_r64(&m.e, .RBP, -i32(local_offsets[pi]), ARG_REGS[pi])
+	}
+
+	pb := Proc_Builder{
+		m = m,
+		procedure = pd,
+		return_type = pd.return_type,
+		local_offsets = local_offsets,
+		frame_used = frame_used,
+		frame_imm_offset = frame_imm_offset,
+	}
+	for stmt in pd.stmts {
+		emit_stmt(&pb, stmt)
+	}
+
+	if pd.return_type == types.VOID {
+		emit_epilogue(&pb)
+	} else {
+		ud2(&m.e)
+	}
+
+	for fix in pb.jump_fixups {
+		label := pb.labels[fix.label]
+		assert(label.bound)
+		diff := label.offset - (fix.disp_offset + 4)
+		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+
+	// Patch the prologue frame reservation now that aggregate temps are known.
+	patch_u32(&m.e, frame_imm_offset, u32(align_frame(pb.frame_used)))
+
+	delete(pb.labels)
+	delete(pb.jump_fixups)
+	delete(pb.loops)
+}
+
+@(private)
+emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
+	for &g, i in m.program.globals {
+		if types.kind_of(&m.program.types, g.type) != .CString {
+			continue
+		}
+		str_off := len(m.rodata)
+		for b in g.string_bytes {
+			append(&m.rodata, b)
+		}
+		append(&m.rodata, 0)
+		lea_off := lea_rax_rip(&m.e)
+		append(&m.relocations, elf.Relocation{
+			offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
+		})
+		store_off := mov_rip_m64_r64(&m.e, .RAX)
+		append(&m.relocations, elf.Relocation{
+			offset = u64(store_off), kind = .PC32, target = .Data, addend = i64(global_offsets[i]) - 4,
+		})
+	}
+}
+
+// emit_module emits an entry stub (freestanding syscall exit or C-ABI "main"
+// wrapper) followed by every internal checked procedure in one .text image.
+// Foreign procedures emit no code; their calls become relocations.
+emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Module {
+	m := Module_Builder{program = program}
+	emitter_init(&m.e, 256)
+	defer emitter_destroy(&m.e)
+	defer delete(m.call_fixups)
+	defer delete(m.relocations)
+	defer delete(m.rodata)
+	defer delete(m.data)
+
+	proc_count := len(program.procs)
+	offsets := make([]int, proc_count)
+	defer delete(offsets)
+
+	// Lay out package-level variables in .data as 8-byte cells. CString globals
+	// get a zero cell here and are initialized by the entry wrapper via code.
+	global_offsets := make([]int, len(program.globals))
+	defer delete(global_offsets)
+	m.global_offsets = global_offsets
+	for &g, i in program.globals {
+		global_offsets[i] = len(m.data)
+		kind := types.kind_of(&program.types, g.type)
+		bits := u64(0)
+		if kind == .Int {
+			bits = g.int_value
+		} else if kind == .Bool {
+			bits = 1 if g.bool_value else 0
+		}
+		for bi in 0 ..< 8 {
+			append(&m.data, u8(bits >> (8 * u32(bi))))
+		}
+	}
+
+	main_index := -1
+	for i in 0 ..< proc_count {
+		if program.procs[i].name == "main" {
+			main_index = i
+			break
+		}
+	}
+	assert(main_index >= 0)
+
+	if freestanding {
+		// Raw Linux _start entry: RSP is 16-byte aligned at process entry. Initialize
+		// globals, call odinc main, then exit with its result via SYS_exit.
+		emit_global_inits(&m, global_offsets)
+		main_call_off := call_rel32(&m.e)
+		append(&m.call_fixups, Call_Fixup{disp_offset = main_call_off, callee = main_index})
+		if types.kind_of(&program.types, program.procs[main_index].return_type) == .Int {
+			mov_r64_r64(&m.e, .RDI, .RAX)
+		} else {
+			mov_r32_imm32(&m.e, .RDI, 0)
+		}
+		mov_r32_imm32(&m.e, .RAX, 60) // SYS_exit
+		syscall(&m.e)
+	} else {
+		// C-ABI main(argc, argv, envp) wrapper at text offset 0. The CRT calls this;
+		// it calls odinc's main and returns its int result (or 0 for void main).
+		push_r64(&m.e, .RBP)
+		mov_r64_r64(&m.e, .RBP, .RSP)
+		emit_global_inits(&m, global_offsets)
+		main_call_off := call_rel32(&m.e)
+		append(&m.call_fixups, Call_Fixup{disp_offset = main_call_off, callee = main_index})
+		if types.kind_of(&program.types, program.procs[main_index].return_type) != .Int {
+			mov_r32_imm32(&m.e, .RAX, 0)
+		}
+		pop_r64(&m.e, .RBP)
+		ret(&m.e)
+	}
+
+	for i in 0 ..< proc_count {
+		if program.procs[i].is_foreign {
+			continue
+		}
+		emit_procedure(&m, offsets, i, &program.procs[i])
+	}
+
+	for fix in m.call_fixups {
+		diff := offsets[fix.callee] - (fix.disp_offset + 4)
+		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+
+	text := make([]u8, len(m.e.code))
+	copy(text, m.e.code[:])
+	rodata := make([]u8, len(m.rodata))
+	copy(rodata, m.rodata[:])
+	data := make([]u8, len(m.data))
+	copy(data, m.data[:])
+	relocs := make([]elf.Relocation, len(m.relocations))
+	copy(relocs, m.relocations[:])
+
+	symbols := make([]elf.Symbol, 1)
+	symbols[0] = elf.Symbol{
+		name = "main",
+		section = .Text,
+		value = 0,
+		size = 0,
+		binding = .Global,
+		sym_type = .Func,
+	}
+
+	return Emitted_Module{text = text, rodata = rodata, data = data, entry_offset = 0, symbols = symbols, relocations = relocs}
+}

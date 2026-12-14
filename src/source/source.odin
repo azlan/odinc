@@ -1,0 +1,38 @@
+package source
+
+// File holds source text and a line-start table for diagnostics.
+File :: struct {
+	path: string,
+	text: string,
+	line_starts: [dynamic]int,
+}
+
+file_init :: proc(f: ^File, path, text: string) {
+	f.path = path
+	f.text = text
+	append(&f.line_starts, 0)
+	for i in 0 ..< len(text) {
+		if text[i] == '\n' {
+			append(&f.line_starts, i + 1)
+		}
+	}
+}
+
+file_destroy :: proc(f: ^File) {
+	delete(f.line_starts)
+}
+
+// location converts a byte offset into 1-based line and column numbers.
+location :: proc(f: ^File, offset: int) -> (line, col: int) {
+	off := clamp(offset, 0, len(f.text))
+	lo, hi := 0, len(f.line_starts)
+	for lo + 1 < hi {
+		mid := (lo + hi) / 2
+		if f.line_starts[mid] <= off {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo + 1, off - f.line_starts[lo] + 1
+}

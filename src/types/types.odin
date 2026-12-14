@@ -1,0 +1,158 @@
+package types
+
+import "core:fmt"
+
+// Type IDs index a per-program type table. Equality of IDs means equal types.
+ID :: int
+
+INVALID :: ID(0)
+VOID    :: ID(1)
+INT     :: ID(2)
+BOOL    :: ID(3)
+CSTRING :: ID(4)
+
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct }
+
+Info :: struct {
+	kind: Kind,
+	size: int,
+	align: int,
+	elem: ID,       // Pointer and Array element type
+	array_len: int, // Array length
+	struct_index: int,
+	name: string,
+	owns_name: bool,
+}
+
+Field :: struct {
+	name: string,
+	type: ID,
+	offset: int,
+}
+
+Struct_Data :: struct {
+	fields: [dynamic]Field,
+	size: int,
+	align: int,
+	complete: bool,
+}
+
+Table :: struct {
+	infos: [dynamic]Info,
+	structs: [dynamic]Struct_Data,
+}
+
+table_init :: proc(t: ^Table) {
+	append(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
+	append(&t.infos, Info{kind = .Void, name = "void"})
+	append(&t.infos, Info{kind = .Int, size = 8, align = 8, name = "int"})
+	// NOTE: bool is temporarily an 8-byte cell to match the current stack-slot and
+	// register ABI. It will become 1 byte with byte load/store support.
+	append(&t.infos, Info{kind = .Bool, size = 8, align = 8, name = "bool"})
+	append(&t.infos, Info{kind = .CString, size = 8, align = 8, name = "cstring"})
+}
+
+table_destroy :: proc(t: ^Table) {
+	for &info in t.infos {
+		if info.owns_name {
+			delete(info.name)
+		}
+	}
+	delete(t.infos)
+	for &s in t.structs {
+		delete(s.fields)
+	}
+	delete(t.structs)
+	t^ = Table{}
+}
+
+info_of :: proc(t: ^Table, id: ID) -> ^Info {
+	assert(id >= 0 && id < ID(len(t.infos)))
+	return &t.infos[id]
+}
+
+kind_of :: proc(t: ^Table, id: ID) -> Kind {
+	return info_of(t, id).kind
+}
+
+name_of :: proc(t: ^Table, id: ID) -> string {
+	return info_of(t, id).name
+}
+
+size_of :: proc(t: ^Table, id: ID) -> int {
+	return info_of(t, id).size
+}
+
+align_of :: proc(t: ^Table, id: ID) -> int {
+	return info_of(t, id).align
+}
+
+elem_of :: proc(t: ^Table, id: ID) -> ID {
+	return info_of(t, id).elem
+}
+
+is_aggregate :: proc(t: ^Table, id: ID) -> bool {
+	k := kind_of(t, id)
+	return k == .Struct || k == .Array
+}
+
+find_named :: proc(t: ^Table, name: string) -> ID {
+	for i in 5 ..< len(t.infos) {
+		if t.infos[i].kind == .Struct && t.infos[i].name == name {
+			return ID(i)
+		}
+	}
+	return INVALID
+}
+
+add_pointer :: proc(t: ^Table, elem: ID) -> ID {
+	for i in 5 ..< len(t.infos) {
+		if t.infos[i].kind == .Pointer && t.infos[i].elem == elem {
+			return ID(i)
+		}
+	}
+	ptr_name := fmt.aprintf("^%s", info_of(t, elem).name)
+	append(&t.infos, Info{kind = .Pointer, size = 8, align = 8, elem = elem, name = ptr_name, owns_name = true})
+	return ID(len(t.infos) - 1)
+}
+
+add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
+	for i in 5 ..< len(t.infos) {
+		if t.infos[i].kind == .Array && t.infos[i].elem == elem && t.infos[i].array_len == length {
+			return ID(i)
+		}
+	}
+	einfo := info_of(t, elem)
+	arr_name := fmt.aprintf("[%d]%s", length, einfo.name)
+	append(&t.infos, Info{
+		kind = .Array,
+		size = einfo.size * length,
+		align = einfo.align,
+		elem = elem,
+		array_len = length,
+		name = arr_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+add_struct_placeholder :: proc(t: ^Table, name: string) -> ID {
+	name_copy := make([]u8, len(name))
+	copy(name_copy, name)
+	owned_name := string(name_copy)
+	append(&t.structs, Struct_Data{align = 1})
+	append(&t.infos, Info{
+		kind = .Struct,
+		name = owned_name,
+		owns_name = true,
+		align = 1,
+		struct_index = len(t.structs) - 1,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+struct_data :: proc(t: ^Table, id: ID) -> ^Struct_Data {
+	info := info_of(t, id)
+	assert(info.kind == .Struct)
+	return &t.structs[info.struct_index]
+}
