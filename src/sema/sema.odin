@@ -316,6 +316,112 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 }
 
 @(private)
+write_le_int :: proc(dst: []u8, offset, size: int, value: u64) {
+	for i in 0 ..< size {
+		dst[offset + i] = u8(value >> (8 * u32(i)))
+	}
+}
+
+// Evaluate a compile-time aggregate initializer into zeroed destination bytes.
+@(private)
+const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types.ID, dst: []u8, base: int) -> bool {
+	kind := types.kind_of(env.tt, expected)
+	switch kind {
+	case .Struct:
+		if e.kind != .Struct_Literal {
+			diag.add(env.diags, e.pos, "aggregate global initializer must be a %s literal", type_name(env.tt, expected))
+			return false
+		}
+		actual := types.find_named(env.tt, e.name)
+		if actual == types.INVALID {
+			diag.add(env.diags, e.pos, "unknown struct type '%s'", e.name)
+			return false
+		}
+		if actual != expected {
+			diag.add(env.diags, e.pos, "cannot initialize %s with value of type %s", type_name(env.tt, expected), type_name(env.tt, actual))
+			return false
+		}
+		data := types.struct_data(env.tt, expected)
+		if len(e.args) != len(data.fields) {
+			diag.add(env.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(data.fields), len(e.args))
+			return false
+		}
+		for arg, i in e.args {
+			field := data.fields[i]
+			if !const_eval_aggregate_into(env, arg, field.type, dst, base + field.offset) {
+				return false
+			}
+		}
+		return true
+
+	case .Array:
+		if e.kind != .Array_Literal {
+			diag.add(env.diags, e.pos, "aggregate global initializer must be an %s literal", type_name(env.tt, expected))
+			return false
+		}
+		actual, actual_ok := resolve_type_expr(env.tt, e.type_expr, env.diags, "array type")
+		if !actual_ok {
+			return false
+		}
+		if actual != expected {
+			diag.add(env.diags, e.pos, "cannot initialize %s with value of type %s", type_name(env.tt, expected), type_name(env.tt, actual))
+			return false
+		}
+		info := types.info_of(env.tt, expected)
+		if len(e.args) != info.array_len {
+			diag.add(env.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, info.array_len, len(e.args))
+			return false
+		}
+		elem_size := types.size_of(env.tt, info.elem)
+		for arg, i in e.args {
+			if !const_eval_aggregate_into(env, arg, info.elem, dst, base + i * elem_size) {
+				return false
+			}
+		}
+		return true
+
+	case .Int, .U8, .Bool:
+		val, val_ok := const_eval_expr(env, e, false)
+		if !val_ok {
+			return false
+		}
+		value := val.int_value
+		if kind == .Int {
+			if val.type != types.INT {
+				diag.add(env.diags, e.pos, "cannot initialize int field with value of type %s", type_name(env.tt, val.type))
+				return false
+			}
+		} else if kind == .U8 {
+			if val.type == types.U8 {
+				// already a character/u8 value
+			} else if val.type == types.INT && val.int_value <= 255 {
+				value = val.int_value
+			} else {
+				diag.add(env.diags, e.pos, "cannot initialize u8 field with value of type %s", type_name(env.tt, val.type))
+				return false
+			}
+		} else {
+			if val.type != types.BOOL {
+				diag.add(env.diags, e.pos, "cannot initialize bool field with value of type %s", type_name(env.tt, val.type))
+				return false
+			}
+			value = 1 if val.bool_value else 0
+		}
+		write_le_int(dst, base, types.size_of(env.tt, expected), value)
+		return true
+
+	case .String, .CString:
+		diag.add(env.diags, e.pos, "aggregate globals containing strings are not supported yet")
+		return false
+
+	case .Void, .Pointer, .Slice, .Invalid:
+		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
+		return false
+	}
+	return false
+}
+
+@(private)
 Checker :: struct {
 	program: ^checked.Program,
 	procedure: ^checked.Procedure,
@@ -1008,11 +1114,7 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 				return nil
 			}
 			out.args[i] = checked_arg
-			if types.is_two_word_abi(&c.program.types, param_type) {
-				slot_count += 2
-			} else {
-				slot_count += 1
-			}
+			slot_count += types.abi_word_count(&c.program.types, param_type)
 		}
 		if slot_count > 6 {
 			diag.add(c.diags, e.pos, "call to '%s' requires more than 6 argument registers", e.name)
@@ -1388,15 +1490,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				ptype = types.INVALID
 			} else {
 				pkind := types.kind_of(&program.types, ptype)
-				if pkind == .Struct || pkind == .Array {
-					diag.add(diags, param.type_expr.pos, "aggregate parameters are not supported yet")
+				if (pkind == .Struct || pkind == .Array) && types.abi_word_count(&program.types, ptype) > 2 {
+					diag.add(diags, param.type_expr.pos, "aggregate parameters larger than 16 bytes are not supported yet")
 					valid = false
 				}
-				if types.is_two_word_abi(&program.types, ptype) {
-					param_slots += 2
-				} else {
-					param_slots += 1
-				}
+				param_slots += types.abi_word_count(&program.types, ptype)
 			}
 			for i in 0 ..< len(cp.locals) {
 				if cp.locals[i].name == param.name {
@@ -1420,8 +1518,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			if !rtype_ok || rtype == types.VOID {
 				valid = false
 				cp.return_type = types.INVALID
-			} else if types.kind_of(&program.types, rtype) == .Struct || types.kind_of(&program.types, rtype) == .Array {
-				diag.add(diags, apd.return_type.pos, "aggregate return values are not supported yet")
+			} else if (types.kind_of(&program.types, rtype) == .Struct || types.kind_of(&program.types, rtype) == .Array) && types.abi_word_count(&program.types, rtype) > 2 {
+				diag.add(diags, apd.return_type.pos, "aggregate return values larger than 16 bytes are not supported yet")
 				valid = false
 				cp.return_type = types.INVALID
 			} else {
@@ -1480,13 +1578,58 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				global_valid = false
 				continue
 			}
-			tk := types.kind_of(&program.types, t)
-			if tk == .Struct || tk == .Array || tk == .Slice {
-				diag.add(diags, gd.type_expr.pos, "global variables of aggregate type are not supported yet")
+			if types.kind_of(&program.types, t) == .Slice {
+				diag.add(diags, gd.type_expr.pos, "slice global variables are not supported yet")
 				global_valid = false
 				continue
 			}
 			declared = t
+		}
+
+		// Infer aggregate type for `g := Struct{...}` / `g := [N]T{...}` globals.
+		aggregate_type := declared
+		if aggregate_type == types.INVALID {
+			if gd.expr.kind == .Struct_Literal {
+				sid := types.find_named(&program.types, gd.expr.name)
+				if sid == types.INVALID {
+					diag.add(diags, gd.expr.pos, "unknown struct type '%s'", gd.expr.name)
+					global_valid = false
+					continue
+				}
+				aggregate_type = sid
+			} else if gd.expr.kind == .Array_Literal {
+				aid, aid_ok := resolve_type_expr(&program.types, gd.expr.type_expr, diags, "array type")
+				if !aid_ok {
+					global_valid = false
+					continue
+				}
+				if types.kind_of(&program.types, aid) != .Array {
+					diag.add(diags, gd.expr.pos, "array literal requires an array type, got %s", type_name(&program.types, aid))
+					global_valid = false
+					continue
+				}
+				aggregate_type = aid
+			}
+		}
+
+		if aggregate_type != types.INVALID {
+			akind := types.kind_of(&program.types, aggregate_type)
+			if akind == .Struct || akind == .Array {
+				size := types.size_of(&program.types, aggregate_type)
+				buf := make([]u8, size)
+				if !const_eval_aggregate_into(&const_env, gd.expr, aggregate_type, buf, 0) {
+					delete(buf)
+					global_valid = false
+					continue
+				}
+				append(&program.globals, checked.Global{
+					name = gd.name,
+					type = aggregate_type,
+					aggregate_bytes = buf,
+					pos = gd.pos,
+				})
+				continue
+			}
 		}
 
 		val, val_ok := const_eval_expr(&const_env, gd.expr, false)

@@ -1054,20 +1054,106 @@ main :: proc() { a := [3]int{1, 2} }'
 expect_reject array_literal_element_type "array element 2 has type bool" 'package main
 main :: proc() { a := [2]int{1, true} }'
 
-expect_reject aggregate_parameter_rejected "aggregate parameters are not supported" 'package main
-P :: struct { x: int }
-f :: proc(p: P) {}
-main :: proc() { p := P{1}; f(p) }'
+build_and_run aggregate_globals 3 "package main
+P :: struct { x, y: int }
+G: P = P{40, 2}
+A: [3]int = [3]int{1, 2, 3}
+H := [2]u8{'h', 'i'}
+main :: proc() -> int {
+	G.x += 1
+	A[2] = 4
+	if G.x != 41 || G.y != 2 { return 1 }
+	if A[0] + A[1] + A[2] != 7 { return 2 }
+	if H[0] == 'h' && H[1] == 'i' { return 3 }
+	return 0
+}"
 
-expect_reject aggregate_return_rejected "aggregate return values are not supported" 'package main
-P :: struct { x: int }
-f :: proc() -> P { p := P{1}; return p }
-main :: proc() { f() }'
+build_and_run aggregate_nested_global 9 'package main
+E :: struct { a: [2]int, b: [2]int }
+G: E = E{[2]int{1, 2}, [2]int{3, 4}}
+main :: proc() -> int {
+	G.a[1] = 5
+	return G.a[1] + G.b[1]
+}'
 
-expect_reject aggregate_global_rejected "global variables of aggregate type" 'package main
-P :: struct { x: int }
-g: P = P{1}
-main :: proc() {}'
+build_and_run aggregate_bool_global 42 'package main
+P :: struct { f: bool, x: int }
+G: P = P{true, 41}
+main :: proc() -> int {
+	if G.f { G.x += 1 }
+	return G.x
+}'
+
+build_and_run aggregate_params_and_returns 6 'package main
+P :: struct { x, y: int }
+addp :: proc(p: P) -> P {
+	p.x += 1
+	return P{p.x + p.y, p.y}
+}
+modify :: proc(p: P) { p.x = 999 }
+sumarr :: proc(a: [2]int) -> int { return a[0] + a[1] }
+mkarr :: proc(x: int) -> [2]int { return [2]int{x, x + 1} }
+main :: proc() -> int {
+	p := P{40, 2}
+	q := addp(p)
+	if p.x != 40 || p.y != 2 { return 1 }
+	if q.x != 43 || q.y != 2 { return 2 }
+	modify(p)
+	if p.x != 40 { return 3 }
+	a := [2]int{10, 32}
+	if sumarr(a) != 42 { return 4 }
+	b := mkarr(20)
+	if b[0] != 20 || b[1] != 21 { return 5 }
+	return 6
+}'
+
+build_and_run aggregate_param_two_structures 3 'package main
+P :: struct { x, y: int }
+big :: proc(p: P, q: P) -> int { return p.x + q.y }
+main :: proc() -> int {
+	p := P{1, 2}
+	return big(p, p)
+}'
+
+build_and_run aggregate_mixed_string_args 7 'package main
+P :: struct { x, y: int }
+mix :: proc(p: P, s: string, n: int) -> int {
+	return p.x + p.y + len(s) + n
+}
+main :: proc() -> int {
+	p := P{10, 20}
+	if mix(p, "abc", 9) == 42 { return 7 }
+	return 0
+}'
+
+build_and_run aggregate_small_u8_struct 12 "package main
+U :: struct { c: u8 }
+f :: proc(u: U) -> U { return u }
+main :: proc() -> int {
+	u := U{'z'}
+	v := f(u)
+	if v.c == 'z' { return 12 }
+	return 0
+}"
+
+build_and_run aggregate_nine_byte_struct 8 "package main
+S :: struct { a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8 }
+f :: proc(s: S) -> u8 { return s.i }
+main :: proc() -> int {
+	s := S{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'z'}
+	if f(s) == 'z' { return 8 }
+	return 0
+}"
+
+expect_reject aggregate_parameter_large "aggregate parameters larger than 16 bytes" 'package main
+Big :: struct { a, b, c: int }
+f :: proc(x: Big) -> int { return x.a }
+main :: proc() -> int { return 0 }'
+
+expect_reject aggregate_return_large "aggregate return values larger than 16 bytes" 'package main
+Big :: struct { a, b, c: int }
+f :: proc() -> Big { return Big{1, 2, 3} }
+main :: proc() -> int { return 0 }'
 
 expect_reject recursive_struct_by_value "contains itself by value" 'package main
 Node :: struct { next: Node }

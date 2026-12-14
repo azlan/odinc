@@ -70,8 +70,10 @@ Global :: struct {
 	type: types.ID,
 	int_value: u64,
 	bool_value: bool,
-	// Owned copy of the string data for cstring globals.
+	// Owned copy of the string data for cstring/string globals.
 	string_bytes: []u8,
+	// Owned initialized bytes for struct/array globals.
+	aggregate_bytes: []u8,
 	pos: int,
 }
 
@@ -109,6 +111,9 @@ destroy_program :: proc(program: ^Program) {
 	for &g in program.globals {
 		if g.string_bytes != nil {
 			delete(g.string_bytes)
+		}
+		if g.aggregate_bytes != nil {
+			delete(g.aggregate_bytes)
 		}
 	}
 	delete(program.globals)

@@ -102,13 +102,28 @@ align8 :: proc(n: int) -> int {
 // the prologue after the procedure body has been emitted.
 @(private)
 alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
-	p.frame_used = align8(p.frame_used) + size
+	p.frame_used = align8(p.frame_used) + align8(size)
 	return p.frame_used
 }
 
 @(private)
 is_aggregate_type :: proc(p: ^Proc_Builder, id: types.ID) -> bool {
 	return types.is_aggregate(&p.m.program.types, id)
+}
+
+// Ensure an aggregate at the address in rax can be loaded as whole eightbytes
+// without reading past the object by copying non-multiple-of-8 sizes into a
+// rounded frame temp.
+@(private)
+ensure_aggregate_loadable :: proc(p: ^Proc_Builder, size: int) {
+	if size <= 0 || size % 8 == 0 {
+		return
+	}
+	e := &p.m.e
+	temp_off := alloc_temp(p, size)
+	lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+	emit_copy_bytes(e, size)
+	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
 
 // Copy size bytes from [rax] to [rcx] using r8 as scratch.
@@ -195,16 +210,31 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 	tt := &p.m.program.types
 
 	// Evaluate arguments left-to-right and push their ABI words in order. Two-word
-	// values (string/slice) occupy two consecutive integer argument registers.
+	// values (string/slice) occupy two consecutive integer argument registers;
+	// structs/arrays up to 16 bytes occupy one or two integer registers.
 	slot_count := 0
 	for arg in args {
-		if types.is_two_word_abi(tt, arg.type) {
+		arg_kind := types.kind_of(tt, arg.type)
+		if arg_kind == .String || arg_kind == .Slice {
 			emit_expr(p, arg) // address of 16-byte string/slice value
 			mov_r64_m64(e, .RCX, .RAX, 0) // data
 			mov_r64_m64(e, .RDX, .RAX, 8) // len
 			push_reg(p, .RCX)
 			push_reg(p, .RDX)
 			slot_count += 2
+		} else if arg_kind == .Struct || arg_kind == .Array {
+			size := types.size_of(tt, arg.type)
+			emit_expr(p, arg)
+			ensure_aggregate_loadable(p, size)
+			mov_r64_m64(e, .RCX, .RAX, 0)
+			if size > 8 {
+				mov_r64_m64(e, .RDX, .RAX, 8)
+			}
+			push_reg(p, .RCX)
+			if size > 8 {
+				push_reg(p, .RDX)
+			}
+			slot_count += types.abi_word_count(tt, arg.type)
 		} else {
 			emit_expr(p, arg)
 			push_rax(p)
@@ -237,13 +267,24 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 		add_r64_imm32(e, .RSP, 8)
 	}
 
-	// Two-word return values arrive in rax:rdx; materialize them in a frame temp
-	// so aggregate expressions consistently evaluate to an address.
-	if types.is_two_word_abi(tt, callee_proc.return_type) {
+	// Return values of aggregate type arrive in rax:rdx (or just rax for <=8
+	// bytes); materialize them in a frame temp so aggregate expressions evaluate
+	// to an address.
+	ret_kind := types.kind_of(tt, callee_proc.return_type)
+	if ret_kind == .String || ret_kind == .Slice {
 		temp_off := alloc_temp(p, 16)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		mov_m64_r64(e, .RCX, 0, .RAX)
 		mov_m64_r64(e, .RCX, 8, .RDX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+	} else if ret_kind == .Struct || ret_kind == .Array {
+		size := types.size_of(tt, callee_proc.return_type)
+		temp_off := alloc_temp(p, size)
+		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		mov_m64_r64(e, .RCX, 0, .RAX)
+		if size > 8 {
+			mov_m64_r64(e, .RCX, 8, .RDX)
+		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	}
 }
@@ -370,6 +411,8 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				add_r64_imm32(e, .RCX, u32(field.offset))
 			}
 			emit_copy_bytes(e, types.size_of(&p.m.program.types, field.type))
+		} else if types.kind_of(&p.m.program.types, field.type) == .U8 {
+			mov_m8_r64(e, .RCX, i32(field.offset), .RAX)
 		} else {
 			mov_m64_r64(e, .RCX, i32(field.offset), .RAX)
 		}
@@ -393,6 +436,8 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				add_r64_imm32(e, .RCX, u32(off))
 			}
 			emit_copy_bytes(e, elem_size)
+		} else if types.kind_of(&p.m.program.types, elem_type) == .U8 {
+			mov_m8_r64(e, .RCX, i32(off), .RAX)
 		} else {
 			mov_m64_r64(e, .RCX, i32(off), .RAX)
 		}
@@ -760,11 +805,20 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	case .Return:
 		if p.return_type != types.VOID {
 			emit_expr(p, stmt.expr)
-			if types.is_two_word_abi(&p.m.program.types, p.return_type) {
+			ret_kind := types.kind_of(&p.m.program.types, p.return_type)
+			if ret_kind == .String || ret_kind == .Slice {
 				// Return string/slice in rax:rdx.
 				mov_r64_m64(e, .RCX, .RAX, 0)
 				mov_r64_m64(e, .RDX, .RAX, 8)
 				mov_r64_r64(e, .RAX, .RCX)
+			} else if ret_kind == .Struct || ret_kind == .Array {
+				size := types.size_of(&p.m.program.types, p.return_type)
+				ensure_aggregate_loadable(p, size)
+				mov_r64_r64(e, .RCX, .RAX)
+				if size > 8 {
+					mov_r64_m64(e, .RDX, .RCX, 8)
+				}
+				mov_r64_m64(e, .RAX, .RCX, 0)
 			}
 		}
 		emit_epilogue(p)
@@ -849,8 +903,12 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		if alignment < 8 {
 			alignment = 8
 		}
+		alloc_size := align8(info.size)
+		if alloc_size < 8 {
+			alloc_size = 8
+		}
 		start := align_up_int(frame_used, alignment)
-		frame_used = start + info.size
+		frame_used = start + alloc_size
 		local_offsets[i] = frame_used
 	}
 
@@ -858,17 +916,26 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	mov_r64_r64(&m.e, .RBP, .RSP)
 	frame_imm_offset := sub_rsp_imm32_fixed(&m.e)
 	// Spill incoming integer argument registers into parameter slots. String and
-	// slice parameters consume two consecutive integer registers (data, len).
+	// slice parameters consume two consecutive integer registers (data, len);
+	// struct/array parameters up to 16 bytes consume one or two words.
 	arg_slot := 0
 	for pi in 0 ..< pd.param_count {
 		ptype := pd.locals[pi].type
 		disp := -i32(local_offsets[pi])
-		if types.is_two_word_abi(&m.program.types, ptype) {
+		pkind := types.kind_of(&m.program.types, ptype)
+		if pkind == .String || pkind == .Slice {
 			mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
 			mov_m64_r64(&m.e, .RBP, disp + 8, ARG_REGS[arg_slot + 1])
 			arg_slot += 2
+		} else if pkind == .Struct || pkind == .Array {
+			words := types.abi_word_count(&m.program.types, ptype)
+			mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
+			if words > 1 {
+				mov_m64_r64(&m.e, .RBP, disp + 8, ARG_REGS[arg_slot + 1])
+			}
+			arg_slot += words
 		} else {
-			if types.kind_of(&m.program.types, ptype) == .U8 {
+			if pkind == .U8 {
 				mov_m8_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
 			} else {
 				mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
@@ -974,6 +1041,16 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		}
 		global_offsets[i] = len(m.data)
 		kind := types.kind_of(&program.types, g.type)
+		if kind == .Struct || kind == .Array {
+			for bi in 0 ..< size {
+				b := u8(0)
+				if bi < len(g.aggregate_bytes) {
+					b = g.aggregate_bytes[bi]
+				}
+				append(&m.data, b)
+			}
+			continue
+		}
 		if kind == .String || kind == .CString {
 			for _ in 0 ..< size {
 				append(&m.data, 0)

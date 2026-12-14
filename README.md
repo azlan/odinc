@@ -10,7 +10,8 @@ JUMP_SLOT relocations, and a crt1-style `_start` stub that enters libc through
 **Current state:** working native vertical slice. `odinc build file.odin -o prog`
 compiles multiple procedures with parameters, calls, recursion, booleans, control
 flow, 64-bit integers, 8-bit bytes (`u8`), pointers, structs, arrays, strings,
-slices, package-level constants/variables, and foreign libc calls. Both static and dynamic builds run with
+slices, aggregate globals and value parameters/returns, package-level
+constants/variables, and foreign libc calls. Both static and dynamic builds run with
 no external tools at all.
 
 ## Build
@@ -31,7 +32,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 176 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 183 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -68,14 +69,18 @@ EOF
   constant unary/binary/logical operators with short-circuiting; division-by-zero
   diagnostics. Constants are usable in expressions wherever a value is expected.
 - Package-level variables: `name: Type = expr` or `name := expr`, with
-  compile-time constant initializers. `int`/`bool` values are initialized directly
-  in `.data`; `cstring` globals hold an 8-byte pointer cell initialized in the entry
-  wrapper and can be reassigned. Globals are loaded/stored with RIP-relative
-  instructions and `R_X86_64_PC32` relocations; locals may shadow them.
+  compile-time constant initializers. `int`/`bool`/`u8` and struct/array values
+  (composed of those scalar leaf types, including nested aggregates) are
+  initialized directly in `.data`; `cstring`/`string` globals hold pointer/header
+  cells initialized in the entry wrapper and can be reassigned. Globals are
+  loaded/stored with RIP-relative instructions and `R_X86_64_PC32` relocations;
+  locals may shadow them.
 - Parameters (individually typed or grouped, e.g. `a, b: int`), using the first six
   SysV AMD64 integer argument registers. `string` and slice parameters/returns use
-  two consecutive register words (data, length), matching a two-integer aggregate
-  ABI. Stack-passed arguments are not implemented yet.
+  two consecutive register words (data, length); struct/array parameters/returns
+  up to 16 bytes occupy one or two integer words in `rax`/`rax:rdx` style,
+  matching integer eightbyte ABI classification. Larger aggregates and
+  stack-passed arguments are not implemented yet.
 - Types: `int` (signed 64-bit; `i32` and `i64` are temporary aliases), `u8`
   (unsigned 8-bit byte with true 1-byte layout and byte loads/stores), `bool`,
   `cstring` (pointer to NUL-terminated bytes, 64-bit), `string` (16-byte
@@ -147,18 +152,20 @@ EOF
   pointer targets (address-of/auto-deref field access).
 
 Pointers can be used in locals, globals (runtime values, not constant initializers
-yet), parameters, and return types. Struct and array values are currently rejected
-as procedure parameters/return values and as global variable types (their ABI and
-initialized-data paths are not implemented yet). `u8` has 1-byte layout, but `bool`
-is still an 8-byte memory cell internally, so struct layout is not yet C/Odin
-ABI-compatible. Address-of works on locals, globals, and
-pointer dereferences; dereferences are lvalues and may be chained.
+yet), parameters, and return types. Struct and array values are supported as
+procedure parameters/returns up to 16 bytes and as global variables when their
+initializer is a compile-time composite literal of scalar `int`/`bool`/`u8` leaves;
+larger aggregates, aggregate globals containing strings/pointers, and slice globals
+are rejected for now. `u8` has 1-byte layout, but `bool` is still an 8-byte memory
+cell internally, so struct layout is not yet C/Odin ABI-compatible. Address-of works
+on locals, globals, and pointer dereferences; dereferences are lvalues and may be
+chained.
 
-Not implemented yet: struct/array parameters/returns/globals, slice globals, string
+Not implemented yet: aggregates larger than 16 bytes, stack-passed arguments,
+aggregate globals containing strings/pointers, slice globals, string
 concatenation/ordered comparisons, keyed composite literals, packages/imports,
-`defer`,
-multiple returns, named results, method syntax, stack-passed arguments, variadics,
-compiler intrinsics, official runtime/core, inline asm, built-in linker, DWARF.
+`defer`, multiple returns, named results, method syntax, variadics, compiler
+intrinsics, official runtime/core, inline asm, DWARF.
 
 ## Toolchain and speed
 

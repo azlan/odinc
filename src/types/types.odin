@@ -106,6 +106,25 @@ is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
 	return k == .String || k == .Slice
 }
 
+// Number of integer argument/return registers occupied by a value. Strings and
+// slices are always two words; structs/arrays use one eightbyte per 8 bytes
+// (currently limited to at most two by the semantic checker).
+abi_word_count :: proc(t: ^Table, id: ID) -> int {
+	k := kind_of(t, id)
+	if k == .String || k == .Slice {
+		return 2
+	}
+	if k == .Struct || k == .Array {
+		size := size_of(t, id)
+		words := (size + 7) / 8
+		if words < 1 {
+			words = 1
+		}
+		return words
+	}
+	return 1
+}
+
 is_integer :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
 	return k == .Int || k == .U8
