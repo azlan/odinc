@@ -540,9 +540,13 @@ main :: proc() -> int {
 	return f(1)
 }'
 
-expect_reject too_many_params "more than 6 parameters" 'package main
-f :: proc(a, b, c, d, e, f, g: int) -> int { return a }
-main :: proc() -> int { return 0 }'
+build_and_run stack_arguments_eight_ints 36 'package main
+sum8 :: proc(a, b, c, d, e, f, g, h: int) -> int { return a + b + c + d + e + f + g + h }
+main :: proc() -> int { return sum8(1, 2, 3, 4, 5, 6, 7, 8) }'
+
+build_and_run stack_arguments_with_nested_expr 82 'package main
+sum8 :: proc(a, b, c, d, e, f, g, h: int) -> int { return a + b + c + d + e + f + g + h }
+main :: proc() -> int { return 10 + sum8(1, 2, 3, 4, 5, 6, 7, 8) * 2 }'
 
 expect_reject bare_expression_statement "expected a statement" 'package main
 main :: proc() -> int {
@@ -1145,15 +1149,68 @@ main :: proc() -> int {
 	return 0
 }"
 
-expect_reject aggregate_parameter_large "aggregate parameters larger than 16 bytes" 'package main
-Big :: struct { a, b, c: int }
-f :: proc(x: Big) -> int { return x.a }
-main :: proc() -> int { return 0 }'
+build_and_run aggregate_large_param_and_return 34 'package main
+P :: struct { a, b, c: int }
+mk :: proc(x: int) -> P { return P{x, x + 1, x + 2} }
+sum :: proc(p: P) -> int { return p.a + p.b + p.c }
+main :: proc() -> int {
+	p := mk(10)
+	q := p
+	q.a = 100
+	if p.a != 10 { return 1 }
+	return sum(p) + (p.b - p.a)
+}'
 
-expect_reject aggregate_return_large "aggregate return values larger than 16 bytes" 'package main
-Big :: struct { a, b, c: int }
-f :: proc() -> Big { return Big{1, 2, 3} }
-main :: proc() -> int { return 0 }'
+build_and_run aggregate_large_return_field 14 'package main
+P :: struct { a, b, c: int }
+mk :: proc(x: int) -> P { return P{x, x + 1, x + 2} }
+main :: proc() -> int {
+	return mk(10).b + [3]int{1, 2, 3}[2]
+}'
+
+build_and_run aggregate_large_param_copy 3 'package main
+P :: struct { a, b, c: int }
+mod :: proc(p: P) -> int { p.a = 999; return p.b }
+main :: proc() -> int {
+	p := P{1, 2, 3}
+	if mod(p) != 2 { return 1 }
+	if p.a != 1 { return 2 }
+	return 3
+}'
+
+build_and_run aggregate_large_array_stack 42 'package main
+sum5 :: proc(a: [5]int) -> int {
+	return a[0] + a[1] + a[2] + a[3] + a[4]
+}
+mk5 :: proc() -> [5]int { return [5]int{1, 2, 3, 4, 30} }
+main :: proc() -> int {
+	return sum5(mk5()) + 2
+}'
+
+build_and_run aggregate_does_not_split_registers 42 'package main
+P :: struct { x, y: int }
+f :: proc(a, b, c, d, e: int, p: P) -> int {
+	return a + b + c + d + e + p.x + p.y
+}
+main :: proc() -> int { return f(1, 2, 3, 4, 5, P{20, 7}) }'
+
+build_and_run aggregate_between_register_args 20 'package main
+P :: struct { a, b, c: int }
+f :: proc(x: int, p: P, y: int) -> int { return x + p.a + p.b + p.c + y }
+main :: proc() -> int { return f(10, P{1, 2, 3}, 4) }'
+
+build_and_run aggregate_sret_with_registers 54 'package main
+P :: struct { a, b, c: int }
+f :: proc(a, b, c, d, e, f: int, p: P) -> int {
+	return a + b + c + d + e + f + p.a + p.b + p.c
+}
+main :: proc() -> int { return f(1, 2, 3, 4, 5, 6, P{10, 11, 12}) }'
+
+build_and_run string_falls_back_to_stack 20 'package main
+f :: proc(a, b, c, d, e: int, s: string) -> int {
+	return a + b + c + d + e + len(s)
+}
+main :: proc() -> int { return f(1, 2, 3, 4, 5, "hello") }'
 
 expect_reject recursive_struct_by_value "contains itself by value" 'package main
 Node :: struct { next: Node }
@@ -1565,9 +1622,9 @@ main :: proc() -> int {
 	return s[0] + t[3] + len(u)
 }'
 
-expect_reject too_many_string_register_slots "more than 6 parameters" 'package main
-f :: proc(a: string, b: string, c: string, d: string) -> int { return 0 }
-main :: proc() -> int { return f("a", "b", "c", "d") }'
+build_and_run stack_string_arguments 10 'package main
+cat :: proc(a, b, c, d: string) -> int { return len(a) + len(b) + len(c) + len(d) }
+main :: proc() -> int { return cat("a", "bb", "ccc", "dddd") }'
 
 
 echo "e2e: $pass passed, $fail failed"

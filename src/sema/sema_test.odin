@@ -167,13 +167,6 @@ f :: proc(x: int) -> int {
 main :: proc() -> int {
 	return f(1)
 }`, "missing return"},
-		{`package main
-f :: proc(a, b, c, d, e, f, g: int) -> int {
-	return a
-}
-main :: proc() -> int {
-	return 0
-}`, "more than 6 parameters"},
 	}
 
 	for tc in cases {

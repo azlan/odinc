@@ -32,7 +32,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 183 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 190 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -75,12 +75,13 @@ EOF
   cells initialized in the entry wrapper and can be reassigned. Globals are
   loaded/stored with RIP-relative instructions and `R_X86_64_PC32` relocations;
   locals may shadow them.
-- Parameters (individually typed or grouped, e.g. `a, b: int`), using the first six
-  SysV AMD64 integer argument registers. `string` and slice parameters/returns use
-  two consecutive register words (data, length); struct/array parameters/returns
-  up to 16 bytes occupy one or two integer words in `rax`/`rax:rdx` style,
-  matching integer eightbyte ABI classification. Larger aggregates and
-  stack-passed arguments are not implemented yet.
+- Parameters (individually typed or grouped, e.g. `a, b: int`), using SysV AMD64
+  integer argument classification: the first six integer register words, then
+  stack-passed arguments. `string`/slice values and small aggregates take one/two
+  consecutive register words if they fit, otherwise the whole aggregate moves to
+  the stack; structs/arrays larger than 16 bytes are stack-passed, and large
+  aggregate returns use a hidden result pointer in `rdi`. Aggregate returns up to
+  16 bytes use `rax:rdx`.
 - Types: `int` (signed 64-bit; `i32` and `i64` are temporary aliases), `u8`
   (unsigned 8-bit byte with true 1-byte layout and byte loads/stores), `bool`,
   `cstring` (pointer to NUL-terminated bytes, 64-bit), `string` (16-byte
@@ -152,20 +153,20 @@ EOF
   pointer targets (address-of/auto-deref field access).
 
 Pointers can be used in locals, globals (runtime values, not constant initializers
-yet), parameters, and return types. Struct and array values are supported as
-procedure parameters/returns up to 16 bytes and as global variables when their
-initializer is a compile-time composite literal of scalar `int`/`bool`/`u8` leaves;
-larger aggregates, aggregate globals containing strings/pointers, and slice globals
-are rejected for now. `u8` has 1-byte layout, but `bool` is still an 8-byte memory
-cell internally, so struct layout is not yet C/Odin ABI-compatible. Address-of works
-on locals, globals, and pointer dereferences; dereferences are lvalues and may be
-chained.
+yet), parameters, and return types. Struct and array values of any size are
+supported as procedure parameters/returns (small values in registers, large values
+on the stack/through a hidden return pointer) and as global variables when their
+initializer is a compile-time composite literal of scalar `int`/`bool`/`u8` leaves.
+Aggregate globals containing strings/pointers and slice globals are rejected for
+now. `u8` has 1-byte layout, but `bool` is still an 8-byte memory cell internally,
+so struct layout is not yet C/Odin ABI-compatible. Address-of works on locals,
+globals, and pointer dereferences; dereferences are lvalues and may be chained.
 
-Not implemented yet: aggregates larger than 16 bytes, stack-passed arguments,
-aggregate globals containing strings/pointers, slice globals, string
-concatenation/ordered comparisons, keyed composite literals, packages/imports,
-`defer`, multiple returns, named results, method syntax, variadics, compiler
-intrinsics, official runtime/core, inline asm, DWARF.
+Not implemented yet: floating-point/SSE ABI and types, aggregate globals containing
+strings/pointers, slice globals, string concatenation/ordered comparisons, keyed
+composite literals, packages/imports, `defer`, multiple returns, named results,
+method syntax, variadics, compiler intrinsics, official runtime/core, inline asm,
+DWARF.
 
 ## Toolchain and speed
 

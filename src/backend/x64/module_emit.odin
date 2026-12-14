@@ -76,6 +76,7 @@ Proc_Builder :: struct {
 	local_offsets: []int,
 	frame_used: int,
 	frame_imm_offset: int,
+	sret_offset: int,
 }
 
 @(private)
@@ -205,53 +206,197 @@ emit_epilogue :: proc(p: ^Proc_Builder) {
 }
 
 @(private)
+Arg_Location_Kind :: enum { Register, Stack }
+@(private)
+Arg_Location :: struct {
+	kind: Arg_Location_Kind,
+	reg_start: int,
+	words: int,
+	stack_offset: int,
+	size: int,
+}
+@(private)
+Call_Layout :: struct {
+	locations: []Arg_Location,
+	stack_bytes: int,
+	uses_sret: bool,
+}
+
+// SysV AMD64 integer-only argument classification. Aggregates up to 16 bytes
+// take one or two integer registers if they fit, otherwise the whole aggregate
+// goes on the stack. Larger aggregates always go on the stack. A large aggregate
+// return consumes the first integer register as a hidden result pointer.
+@(private)
+classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, arg_types: []types.ID) -> Call_Layout {
+	locations := make([]Arg_Location, len(arg_types))
+	reg_used := 0
+	ret_kind := types.kind_of(tt, return_type)
+	uses_sret := (ret_kind == .Struct || ret_kind == .Array) && types.size_of(tt, return_type) > 16
+	if uses_sret {
+		reg_used = 1
+	}
+	stack_bytes := 0
+	for id, i in arg_types {
+		k := types.kind_of(tt, id)
+		size := types.size_of(tt, id)
+		if k == .String || k == .Slice {
+			if reg_used + 2 <= len(ARG_REGS) {
+				locations[i] = Arg_Location{kind = .Register, reg_start = reg_used, words = 2, size = 16}
+				reg_used += 2
+			} else {
+				off := align_up_int(stack_bytes, 8)
+				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 2, size = 16}
+				stack_bytes = off + 16
+			}
+		} else if k == .Struct || k == .Array {
+			if size > 16 {
+				off := align_up_int(stack_bytes, 8)
+				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = (size + 7) / 8, size = size}
+				stack_bytes = off + align_up_int(size, 8)
+			} else {
+				words := (size + 7) / 8
+				if words < 1 {
+					words = 1
+				}
+				if reg_used + words <= len(ARG_REGS) {
+					locations[i] = Arg_Location{kind = .Register, reg_start = reg_used, words = words, size = size}
+					reg_used += words
+				} else {
+					off := align_up_int(stack_bytes, 8)
+					locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = words, size = size}
+					stack_bytes = off + align_up_int(size, 8)
+				}
+			}
+		} else {
+			if reg_used < len(ARG_REGS) {
+				locations[i] = Arg_Location{kind = .Register, reg_start = reg_used, words = 1, size = size}
+				reg_used += 1
+			} else {
+				off := align_up_int(stack_bytes, 8)
+				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 1, size = 8}
+				stack_bytes = off + 8
+			}
+		}
+	}
+	return Call_Layout{locations = locations, stack_bytes = stack_bytes, uses_sret = uses_sret}
+}
+
+@(private)
+emit_copy_rbp_to_rbp :: proc(e: ^Emitter, src_disp, dst_disp: i32, size: int) {
+	off := 0
+	for off + 8 <= size {
+		mov_r64_m64(e, .R8, .RBP, src_disp + i32(off))
+		mov_m64_r64(e, .RBP, dst_disp + i32(off), .R8)
+		off += 8
+	}
+	for off < size {
+		movzx_r32_m8(e, .R8, .RBP, src_disp + i32(off))
+		mov_m8_r64(e, .RBP, dst_disp + i32(off), .R8)
+		off += 1
+	}
+}
+
+@(private)
+emit_copy_rbp_to_rsp :: proc(e: ^Emitter, src_disp, rsp_disp: i32, size: int) {
+	off := 0
+	for off + 8 <= size {
+		mov_r64_m64(e, .R8, .RBP, src_disp + i32(off))
+		mov_m64_r64(e, .RSP, rsp_disp + i32(off), .R8)
+		off += 8
+	}
+	for off < size {
+		movzx_r32_m8(e, .R8, .RBP, src_disp + i32(off))
+		mov_m8_r64(e, .RSP, rsp_disp + i32(off), .R8)
+		off += 1
+	}
+}
+
+@(private)
 emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
+	callee_proc := &p.m.program.procs[callee]
 
-	// Evaluate arguments left-to-right and push their ABI words in order. Two-word
-	// values (string/slice) occupy two consecutive integer argument registers;
-	// structs/arrays up to 16 bytes occupy one or two integer registers.
-	slot_count := 0
-	for arg in args {
+	arg_types := make([]types.ID, len(args))
+	defer delete(arg_types)
+	for arg, i in args {
+		arg_types[i] = arg.type
+	}
+	layout := classify_arguments(tt, callee_proc.return_type, arg_types)
+	defer delete(layout.locations)
+
+	ret_temp_off := 0
+	if layout.uses_sret {
+		ret_temp_off = alloc_temp(p, types.size_of(tt, callee_proc.return_type))
+	}
+
+	// Evaluate all arguments left-to-right and stage each value in the frame.
+	stage_offsets := make([]int, len(args))
+	defer delete(stage_offsets)
+	for arg, i in args {
 		arg_kind := types.kind_of(tt, arg.type)
+		size := types.size_of(tt, arg.type)
+		emit_expr(p, arg)
 		if arg_kind == .String || arg_kind == .Slice {
-			emit_expr(p, arg) // address of 16-byte string/slice value
-			mov_r64_m64(e, .RCX, .RAX, 0) // data
-			mov_r64_m64(e, .RDX, .RAX, 8) // len
-			push_reg(p, .RCX)
-			push_reg(p, .RDX)
-			slot_count += 2
-		} else if arg_kind == .Struct || arg_kind == .Array {
-			size := types.size_of(tt, arg.type)
-			emit_expr(p, arg)
-			ensure_aggregate_loadable(p, size)
+			temp := alloc_temp(p, 16)
+			stage_offsets[i] = temp
 			mov_r64_m64(e, .RCX, .RAX, 0)
-			if size > 8 {
-				mov_r64_m64(e, .RDX, .RAX, 8)
-			}
-			push_reg(p, .RCX)
-			if size > 8 {
-				push_reg(p, .RDX)
-			}
-			slot_count += types.abi_word_count(tt, arg.type)
+			mov_r64_m64(e, .RDX, .RAX, 8)
+			lea_r64_m64(e, .R8, .RBP, -i32(temp))
+			mov_m64_r64(e, .R8, 0, .RCX)
+			mov_m64_r64(e, .R8, 8, .RDX)
+		} else if arg_kind == .Struct || arg_kind == .Array {
+			temp := alloc_temp(p, size)
+			stage_offsets[i] = temp
+			lea_r64_m64(e, .RCX, .RBP, -i32(temp))
+			emit_copy_bytes(e, size)
 		} else {
-			emit_expr(p, arg)
-			push_rax(p)
-			slot_count += 1
+			temp := alloc_temp(p, 8)
+			stage_offsets[i] = temp
+			mov_m64_r64(e, .RBP, -i32(temp), .RAX)
 		}
 	}
-	assert(slot_count <= len(ARG_REGS))
-	for i := slot_count - 1; i >= 0; i -= 1 {
-		pop_reg(p, ARG_REGS[i])
+
+	total_stack := layout.stack_bytes
+	if (p.stack_depth + total_stack) % 16 != 0 {
+		total_stack += 8
+	}
+	if total_stack > 0 {
+		sub_r64_imm32(e, .RSP, u32(total_stack))
 	}
 
-	padded := (p.stack_depth % 16) != 0
-	if padded {
-		sub_r64_imm32(e, .RSP, 8)
+	// Place stack-passed arguments starting at [rsp].
+	for loc, i in layout.locations {
+		if loc.kind != .Stack {
+			continue
+		}
+		arg_kind := types.kind_of(tt, args[i].type)
+		src_disp := -i32(stage_offsets[i])
+		if arg_kind == .String || arg_kind == .Slice {
+			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
+		} else if arg_kind == .Struct || arg_kind == .Array {
+			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
+		} else {
+			mov_r64_m64(e, .RAX, .RBP, src_disp)
+			mov_m64_r64(e, .RSP, i32(loc.stack_offset), .RAX)
+		}
 	}
+
+	// Load register-passed arguments after stack writes use scratch registers.
+	for loc, i in layout.locations {
+		if loc.kind != .Register {
+			continue
+		}
+		src_disp := -i32(stage_offsets[i])
+		for w in 0 ..< loc.words {
+			mov_r64_m64(e, ARG_REGS[loc.reg_start + w], .RBP, src_disp + i32(w * 8))
+		}
+	}
+	if layout.uses_sret {
+		lea_r64_m64(e, ARG_REGS[0], .RBP, -i32(ret_temp_off))
+	}
+
 	off := call_rel32(e)
-	callee_proc := &p.m.program.procs[callee]
 	if callee_proc.is_foreign {
 		append(&p.m.relocations, elf.Relocation{
 			offset = u64(off),
@@ -263,15 +408,17 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 	} else {
 		append(&p.m.call_fixups, Call_Fixup{disp_offset = off, callee = callee})
 	}
-	if padded {
-		add_r64_imm32(e, .RSP, 8)
+	if total_stack > 0 {
+		add_r64_imm32(e, .RSP, u32(total_stack))
 	}
 
 	// Return values of aggregate type arrive in rax:rdx (or just rax for <=8
 	// bytes); materialize them in a frame temp so aggregate expressions evaluate
 	// to an address.
 	ret_kind := types.kind_of(tt, callee_proc.return_type)
-	if ret_kind == .String || ret_kind == .Slice {
+	if layout.uses_sret {
+		lea_r64_m64(e, .RAX, .RBP, -i32(ret_temp_off))
+	} else if ret_kind == .String || ret_kind == .Slice {
 		temp_off := alloc_temp(p, 16)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		mov_m64_r64(e, .RCX, 0, .RAX)
@@ -813,12 +960,20 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				mov_r64_r64(e, .RAX, .RCX)
 			} else if ret_kind == .Struct || ret_kind == .Array {
 				size := types.size_of(&p.m.program.types, p.return_type)
-				ensure_aggregate_loadable(p, size)
-				mov_r64_r64(e, .RCX, .RAX)
-				if size > 8 {
-					mov_r64_m64(e, .RDX, .RCX, 8)
+				if size > 16 {
+					// Hidden result pointer was passed in rdi; copy into it and
+					// return the pointer in rax as SysV requires.
+					mov_r64_m64(e, .RCX, .RBP, -i32(p.sret_offset))
+					emit_copy_bytes(e, size)
+					mov_r64_m64(e, .RAX, .RBP, -i32(p.sret_offset))
+				} else {
+					ensure_aggregate_loadable(p, size)
+					mov_r64_r64(e, .RCX, .RAX)
+					if size > 8 {
+						mov_r64_m64(e, .RDX, .RCX, 8)
+					}
+					mov_r64_m64(e, .RAX, .RCX, 0)
 				}
-				mov_r64_m64(e, .RAX, .RCX, 0)
 			}
 		}
 		emit_epilogue(p)
@@ -912,35 +1067,57 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		local_offsets[i] = frame_used
 	}
 
+	// Large aggregate returns use a hidden result pointer in rdi, saved in a
+	// dedicated frame slot for return statements.
+	ret_kind := types.kind_of(&m.program.types, pd.return_type)
+	uses_sret := (ret_kind == .Struct || ret_kind == .Array) && types.size_of(&m.program.types, pd.return_type) > 16
+	sret_offset := 0
+	if uses_sret {
+		start := align_up_int(frame_used, 8)
+		frame_used = start + 8
+		sret_offset = frame_used
+	}
+
 	push_r64(&m.e, .RBP)
 	mov_r64_r64(&m.e, .RBP, .RSP)
 	frame_imm_offset := sub_rsp_imm32_fixed(&m.e)
-	// Spill incoming integer argument registers into parameter slots. String and
-	// slice parameters consume two consecutive integer registers (data, len);
-	// struct/array parameters up to 16 bytes consume one or two words.
-	arg_slot := 0
+	if uses_sret {
+		mov_m64_r64(&m.e, .RBP, -i32(sret_offset), .RDI)
+	}
+
+	param_types := make([]types.ID, pd.param_count)
+	defer delete(param_types)
 	for pi in 0 ..< pd.param_count {
+		param_types[pi] = pd.locals[pi].type
+	}
+	layout := classify_arguments(&m.program.types, pd.return_type, param_types)
+	defer delete(layout.locations)
+	for loc, pi in layout.locations {
 		ptype := pd.locals[pi].type
 		disp := -i32(local_offsets[pi])
 		pkind := types.kind_of(&m.program.types, ptype)
-		if pkind == .String || pkind == .Slice {
-			mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
-			mov_m64_r64(&m.e, .RBP, disp + 8, ARG_REGS[arg_slot + 1])
-			arg_slot += 2
-		} else if pkind == .Struct || pkind == .Array {
-			words := types.abi_word_count(&m.program.types, ptype)
-			mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
-			if words > 1 {
-				mov_m64_r64(&m.e, .RBP, disp + 8, ARG_REGS[arg_slot + 1])
-			}
-			arg_slot += words
-		} else {
-			if pkind == .U8 {
-				mov_m8_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
+		if loc.kind == .Register {
+			if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array {
+				for w in 0 ..< loc.words {
+					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.reg_start + w])
+				}
+			} else if pkind == .U8 {
+				mov_m8_r64(&m.e, .RBP, disp, ARG_REGS[loc.reg_start])
 			} else {
-				mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[arg_slot])
+				mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[loc.reg_start])
 			}
-			arg_slot += 1
+		} else {
+			stack_disp := 16 + i32(loc.stack_offset)
+			if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array {
+				emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
+			} else {
+				mov_r64_m64(&m.e, .RAX, .RBP, stack_disp)
+				if pkind == .U8 {
+					mov_m8_r64(&m.e, .RBP, disp, .RAX)
+				} else {
+					mov_m64_r64(&m.e, .RBP, disp, .RAX)
+				}
+			}
 		}
 	}
 
@@ -951,6 +1128,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		local_offsets = local_offsets,
 		frame_used = frame_used,
 		frame_imm_offset = frame_imm_offset,
+		sret_offset = sret_offset,
 	}
 	for stmt in pd.stmts {
 		emit_stmt(&pb, stmt)

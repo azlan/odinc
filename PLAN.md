@@ -26,10 +26,12 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
 - Lexer, parser, semantic checker, and direct x86-64 emitter for:
   - procedures in any order, calls, recursion, mutual recursion;
   - `int` (`i32`/`i64` aliases), `u8` (1-byte, byte load/store), `bool`, `cstring`,
-    `string`, pointers `^T`, slices `[]T`, arrays `[N]T`, structs, and void; up to
-    six SysV integer argument register slots (string/slice values consume two
-    consecutive slots and return in `rax:rdx`; structs/arrays up to 16 bytes
-    occupy one or two integer words in registers);
+    `string`, pointers `^T`, slices `[]T`, arrays `[N]T`, structs, and void;
+    SysV AMD64 integer argument classification: six integer registers, then
+    stack-passed arguments (string/slice and small aggregates consume two/one
+    register words or move wholly to the stack if they do not fit; large
+    structs/arrays are stack-passed and large returns use a hidden `rdi` result
+    pointer); aggregate returns up to 16 bytes in `rax:rdx`;
   - package-level constants (lazy evaluation, forward refs, cycles, folding) and
     variables (initialized `.data`; int/bool/u8 and struct/array constant
     initializers direct, cstring/string runtime-initialized; RIP-relative access;
@@ -52,24 +54,25 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     literals with escapes, `foreign import` blocks with libc calls;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 30 unit tests and 183 end-to-end compile/run/reject tests pass via
+- 30 unit tests and 190 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, strings/slices and their ABI, struct/array
-  globals and value parameters/returns, string indexing/equality, bounds-check
-  failures (static and dynamic), `u8` storage and byte copies, structs, arrays,
-  pointers, constants/globals, and loader rejection of unresolved symbols.
-- Temporary limitations: aggregate parameters/returns larger than 16 bytes and
-  stack-passed arguments are rejected; aggregate globals containing strings,
-  pointers, or slices and slice globals are rejected; string concatenation and
-  ordered comparisons are not implemented; composite literals are positional with
-  all fields/elements required; `bool` is an 8-byte cell so aggregate layout is not
-  yet ABI-compatible; dynamic images use one RWX `PT_LOAD` segment; only libc is
-  linked.
+  globals and value parameters/returns (including stack-passed args and large
+  hidden-pointer returns), string indexing/equality, bounds-check failures
+  (static and dynamic), `u8` storage and byte copies, structs, arrays, pointers,
+  constants/globals, and loader rejection of unresolved symbols.
+- Temporary limitations: aggregate globals containing strings, pointers, or slices
+  and slice globals are rejected; floating-point/SSE arguments and returns,
+  variadics, and `bool` ABI layout are not implemented yet; string concatenation
+  and ordered comparisons are not implemented; composite literals are positional
+  with all fields/elements required; `bool` is an 8-byte cell so aggregate layout
+  is not yet ABI-compatible; dynamic images use one RWX `PT_LOAD` segment; only
+  libc is linked.
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: packages/imports, multi-library dynamic linking, full ABI/stack-passed
-arguments and larger aggregates, and then official runtime/core work.
+Next up: packages/imports, multi-library dynamic linking, floating-point/SSE and
+remaining ABI work (variadics, bool layout), and then official runtime/core work.
 
 ## Non-negotiable constraints
 

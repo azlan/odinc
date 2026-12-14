@@ -1102,7 +1102,6 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 		if len(e.args) > 0 {
 			out.args = make([]^checked.Expr, len(e.args))
 		}
-		slot_count := 0
 		for arg, i in e.args {
 			checked_arg := check_expr(c, arg, false)
 			if checked_arg == nil {
@@ -1114,11 +1113,6 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 				return nil
 			}
 			out.args[i] = checked_arg
-			slot_count += types.abi_word_count(&c.program.types, param_type)
-		}
-		if slot_count > 6 {
-			diag.add(c.diags, e.pos, "call to '%s' requires more than 6 argument registers", e.name)
-			return nil
 		}
 		return out
 	}
@@ -1482,19 +1476,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp.name = apd.name
 		cp.is_foreign = apd.is_foreign
 
-		param_slots := 0
 		for &param in apd.params {
 			ptype, ptype_ok := resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")
 			if !ptype_ok {
 				valid = false
 				ptype = types.INVALID
-			} else {
-				pkind := types.kind_of(&program.types, ptype)
-				if (pkind == .Struct || pkind == .Array) && types.abi_word_count(&program.types, ptype) > 2 {
-					diag.add(diags, param.type_expr.pos, "aggregate parameters larger than 16 bytes are not supported yet")
-					valid = false
-				}
-				param_slots += types.abi_word_count(&program.types, ptype)
 			}
 			for i in 0 ..< len(cp.locals) {
 				if cp.locals[i].name == param.name {
@@ -1505,10 +1491,6 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			}
 			append(&cp.locals, checked.Local{name = param.name, type = ptype, pos = param.name_pos})
 		}
-		if param_slots > 6 {
-			diag.add(diags, apd.name_pos, "more than 6 parameters/argument registers are not supported yet")
-			valid = false
-		}
 		cp.param_count = len(cp.locals)
 
 		if apd.return_type == nil {
@@ -1516,10 +1498,6 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		} else {
 			rtype, rtype_ok := resolve_type_expr(&program.types, apd.return_type, diags, "return type")
 			if !rtype_ok || rtype == types.VOID {
-				valid = false
-				cp.return_type = types.INVALID
-			} else if (types.kind_of(&program.types, rtype) == .Struct || types.kind_of(&program.types, rtype) == .Array) && types.abi_word_count(&program.types, rtype) > 2 {
-				diag.add(diags, apd.return_type.pos, "aggregate return values larger than 16 bytes are not supported yet")
 				valid = false
 				cp.return_type = types.INVALID
 			} else {
