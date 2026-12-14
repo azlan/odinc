@@ -11,63 +11,65 @@ code-generation model.
 
 ## Current status
 
-The working tree contains the M0 skeleton and a growing M3/M4/M5 vertical slice:
+The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical slice:
 
 - x86-64 encoder with byte-exact unit tests, ELF64 executable writer for the
   raw-syscall spike, and an ELF64 relocatable object writer (`.text`, `.rodata`,
   `.data`, `.bss`, `.rela.text`, `.symtab`, `.strtab`, `.shstrtab`,
   `.note.GNU-stack`).
-- Built-in static linker (`src/linker/`): resolves `R_X86_64_PC32` relocations
-  against fixed text/rodata/data virtual addresses and emits a static ELF executable
-  directly with no external tools. Programs with no foreign declarations use a
-  freestanding `_start` stub and this path; a small program builds in about 0.9 ms.
+- **Built-in static linker** (`src/linker/linker.odin`): resolves
+  `R_X86_64_PC32` relocations against fixed text/rodata/data virtual addresses and
+  emits a static ELF executable directly. Programs with no foreign declarations use
+  a freestanding `_start` stub and this path (about 0.9 ms for a small program).
+- **Built-in dynamic linker** (`src/linker/dynamic.odin`): for programs declaring
+  foreign procedures, emits a dynamically linked `ET_EXEC` with `PT_INTERP`,
+  `PT_DYNAMIC`, SysV hash, dynamic symbol/string tables, PLT stubs, GOT slots,
+  eager `R_X86_64_JUMP_SLOT` relocations, `PT_GNU_STACK`, and a crt1-style
+  `_start` stub that calls `__libc_start_main`. `/lib64/ld-linux-x86-64.so.2`
+  and `libc.so.6` are resolved by the system dynamic loader at run time; no `ld`,
+  C compiler, assembler, or other tool subprocess is invoked. Unresolved foreign
+  symbols are reported by the dynamic loader at load time.
+- Both static and libc-using builds succeed with `PATH=/nonexistent`.
 - Canonical per-program type table (`src/types/`): primitives, interned pointer
   and array types, named struct types with field offsets/alignment/DFS layout,
   forward by-value struct references, pointer recursion, and by-value cycle
   diagnostics.
 - Lexer, parser, semantic checker, and direct stack-machine emitter for:
   - multiple procedures in any order, calls, recursion, mutual recursion;
-  - parameters and returns of `int` (signed 64-bit, with `i32`/`i64` aliases),
-    `bool`, `cstring`, pointers `^T`, and void, up to 6 arguments in SysV AMD64
-    registers;
-  - package-level constants with lazy evaluation, forward references, cycle
-    detection, constant folding, and int/bool/cstring values;
-  - package-level variables with constant initializers in `.data` (int/bool
-    direct, cstring initialized by the entry wrapper/stub), RIP-relative
-    loads/stores, and local shadowing;
-  - pointers in locals, parameters, returns, and runtime global values; prefix
-    `&` address-of, postfix `^` dereference, pointer equality, general lvalue
-    assignment including fields and array elements, compound assignment evaluating
-    the target address once;
+  - parameters/returns of `int` (`i32`/`i64` aliases), `bool`, `cstring`,
+    pointers `^T`, and void, up to 6 arguments in SysV AMD64 registers;
+  - package-level constants (lazy evaluation, forward refs, cycle detection,
+    constant folding) and variables (initialized `.data`, cstring runtime init,
+    RIP-relative access, local shadowing);
+  - pointers, address-of/dereference, pointer equality, general lvalue assignment
+    and compound assignment evaluating target address once;
   - structs, positional struct literals, field access with pointer auto-deref,
-    nested aggregates, field/element addresses, and whole-aggregate copies;
+    nested aggregates, field/element addresses, aggregate copies;
   - arrays `[N]T`, positional array literals, runtime indexing, nested arrays and
-    arrays of structs, `len(array)` (bounds checks not yet implemented);
-  - `if` / `else if` / `else`, `for {}`, `for cond {}`,
-    `for init; cond; post {}`, `break`, `continue`, nested blocks and scoping;
+    arrays of structs, `len(array)` (no bounds checks yet);
+  - `if`/`else if`/`else`, `for` loops (infinite, condition, C-style),
+    `break`, `continue`, nested blocks and scoping;
   - arithmetic, bitwise `& | ~`, comparisons, short-circuit `&&`/`||`, unary
     `-`/`!`, compound assignments, expression statements;
-  - string literals with escapes, NUL-terminated in `.rodata`, referenced through
-    RIP-relative `lea` + PC32 relocations;
-  - `foreign import` and `foreign alias { name :: proc(...) -> ... --- }`
-    declarations; foreign calls emit `R_X86_64_PLT32` relocations and use the
-    temporary `ld` + crt/libc path;
-  - direct machine-code emission with label/call fixups, tracked stack depth for
-    16-byte SysV call alignment, lazy frame temporaries for composite literals, and
-    prologue frame-size patching.
-- 29 unit tests and 124 end-to-end compile/run/reject tests pass via
-  `./tests/run.sh`, including a static build with `PATH=/nonexistent` proving no
-  external tool invocation. Foreign-using programs still take the temporary
-  `ld` + crt/libc path (about 10 ms for a hello-world build).
-- Temporary limitations tracked explicitly: aggregate parameters/returns/globals
-  are rejected, composite literals are positional and require every field/element,
-  array indexing is unchecked, keyed literals/slices are absent, and `bool` is an
-  8-byte cell so aggregate layout is not yet ABI-compatible.
+  - string literals with escapes in `.rodata`; `foreign import`/`foreign` blocks
+    with SysV integer calls;
+  - direct emission with label/call fixups, stack alignment tracking, lazy frame
+    temporaries for composite literals, and prologue frame-size patching.
+- 29 unit tests and 125 end-to-end compile/run/reject tests pass via
+  `./tests/run.sh`, including `PATH=/nonexistent` builds for both static and
+  dynamically linked libc programs, libc `puts`/`strlen`/`strcmp`/`exit`,
+  structs/arrays/pointers, constants/globals, and dynamic-loader rejection of an
+  unresolved symbol.
+- Temporary limitations: aggregate parameters/returns/globals are rejected,
+  composite literals are positional and require every field/element, array indexing
+  is unchecked, keyed literals/slices are absent, `bool` is an 8-byte cell so
+  aggregate layout is not yet ABI-compatible, dynamic images use one RWX `PT_LOAD`
+  segment, and only libc is linked (no other shared libraries yet).
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: built-in dynamic linking for libc/foreign symbols (replacing the `ld`
-fallback), aggregate ABI/globals, real `string`/`slice` types, and packages/imports.
+Next up: aggregate ABI/globals, real `string` and slice types, packages/imports,
+bounds checks, multi-library dynamic linking, and then official runtime/core work.
 
 ## Non-negotiable constraints
 

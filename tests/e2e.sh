@@ -77,21 +77,32 @@ build_and_run_output() {
 	pass=$((pass + 1))
 }
 
-expect_link_reject() {
+expect_dynamic_load_failure() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.err"; then
-		echo "FAIL $name: expected link failure" >&2
-		fail=$((fail + 1))
-		return
-	fi
-	if ! grep -q -- "$needle" "$TMP/$name.err"; then
-		echo "FAIL $name: missing linker diagnostic containing '$needle'" >&2
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: expected build to succeed" >&2
 		cat "$TMP/$name.err" >&2
 		fail=$((fail + 1))
 		return
 	fi
-	echo "ok   $name (link rejected)"
+	local got
+	set +e
+	"$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.runerr"
+	got=$?
+	set -e
+	if [[ "$got" -eq 0 ]]; then
+		echo "FAIL $name: expected dynamic loader failure" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -q -- "$needle" "$TMP/$name.runerr"; then
+		echo "FAIL $name: missing loader diagnostic containing '$needle'" >&2
+		cat "$TMP/$name.runerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (dynamic loader rejected unresolved symbol)"
 	pass=$((pass + 1))
 }
 
@@ -119,6 +130,35 @@ main :: proc() -> int {
 		return
 	fi
 	echo "ok   $name (built-in static linker, exit $got)"
+	pass=$((pass + 1))
+}
+
+
+dynamic_build_without_tools() {
+	local name="dynamic_no_external_tools"
+	printf '%s\n' 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+main :: proc() { puts("dyn-no-tools") }' > "$TMP/$name.odin"
+	if ! env PATH=/nonexistent "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: build failed without PATH tools" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	local output
+	set +e
+	output="$("$TMP/$name" 2>"$TMP/$name.runerr")"
+	got=$?
+	set -e
+	if [[ "$got" -ne 0 || "$output" != "dyn-no-tools" ]]; then
+		echo "FAIL $name: expected 'dyn-no-tools' exit 0, got '$output' exit $got" >&2
+		cat "$TMP/$name.runerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (built-in dynamic linker + libc, exit $got)"
 	pass=$((pass + 1))
 }
 
@@ -545,7 +585,7 @@ main :: proc() -> int {
 	return 0
 }'
 
-expect_link_reject unresolved_foreign_symbol "undefined reference" 'package main
+expect_dynamic_load_failure unresolved_foreign_symbol "undefined symbol" 'package main
 
 foreign import libc "system:c"
 foreign libc {
@@ -1013,6 +1053,7 @@ main :: proc() { s := "hi"; x := len(s) }'
 
 
 static_build_without_tools
+dynamic_build_without_tools
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

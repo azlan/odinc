@@ -1,15 +1,17 @@
 # odinc
 
-An Odin compiler written in Odin with its own fast x86-64 native backend. No LLVM and
-no external assembler. Self-contained programs are linked entirely by the built-in
-static linker; programs that use foreign libc procedures temporarily use the system
-`ld` path (to be replaced by the built-in dynamic linker).
+An Odin compiler written in Odin with its own fast x86-64 native backend. No LLVM,
+no external assembler, no external linker, and no C compiler. Self-contained programs
+are linked by the built-in static linker; programs using foreign libc procedures are
+linked by the built-in dynamic linker, which writes ELF dynamic metadata, PLT/GOT,
+JUMP_SLOT relocations, and a crt1-style `_start` stub that enters libc through
+`__libc_start_main`.
 
 **Current state:** working native vertical slice. `odinc build file.odin -o prog`
 compiles multiple procedures with parameters, calls, recursion, booleans, control
 flow, 64-bit integers, pointers, structs, arrays, string literals, package-level
-constants/variables, and foreign libc calls. Programs with no foreign declarations
-are built with no external tools at all.
+constants/variables, and foreign libc calls. Both static and dynamic builds run with
+no external tools at all.
 
 ## Build
 
@@ -29,7 +31,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 124 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 125 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -138,18 +140,19 @@ compiler intrinsics, official runtime/core, inline asm, built-in linker, DWARF.
 
 ## Toolchain and speed
 
-- **Built-in static linker** (`src/linker/`): for programs with no foreign
-declarations, `odinc` emits a freestanding `_start` stub, resolves its own
-`R_X86_64_PC32` relocations against fixed text/rodata/data virtual addresses, and
-writes a static ELF executable directly. No `ld`, compiler, assembler, or other
-subprocess is invoked. Compile+link for a small program is about 0.9 ms.
-
-- `odinc` lexes, parses, checks, emits x86-64 machine code, and writes an ELF64
-  object directly in memory with no LLVM or assembler subprocess.
-- Programs that declare foreign procedures take the temporary dynamic path: the
-  CLI emits an ELF64 object and invokes `ld` directly with `crt1.o`, `crti.o`, the
-  object, `-lc`, and `crtn.o`. A typical libc hello-world compile+link is about
-  10 ms on the development machine.
+- **Built-in static linker** (`src/linker/linker.odin`): for programs with no
+  foreign declarations, `odinc` emits a freestanding `_start` stub, resolves its own
+  `R_X86_64_PC32` relocations against fixed text/rodata/data virtual addresses, and
+  writes a static ELF executable directly. Compile+link for a small program is about
+  0.9 ms with no subprocesses.
+- **Built-in dynamic linker** (`src/linker/dynamic.odin`): for programs declaring
+  foreign procedures, `odinc` emits a dynamic `ET_EXEC` image with `PT_INTERP`,
+  `PT_DYNAMIC`, a SysV hash table, dynamic symbol/string tables, PLT stubs, GOT
+  slots, eager `R_X86_64_JUMP_SLOT` relocations, and a `_start` stub modelled on
+  glibc's `crt1.o` that calls `__libc_start_main`. The system dynamic loader and
+  libc are used at runtime, but linking needs no `ld` or other tool subprocess.
+- **No external toolchain**: `PATH=/nonexistent odinc build ...` succeeds for both
+  static and libc-using programs.
 - The separate `odinc _spike` command still emits a static raw-syscall ELF
   executable directly without `ld`.
 
@@ -164,8 +167,8 @@ subprocess is invoked. Compile+link for a small program is about 0.9 ms.
 - `src/checked/`, `src/sema/` — procedure-local checked tree and checker
 - `src/backend/x64/` — instruction encoder and direct code emitter
 - `src/object/elf/` — ELF64 executable writer and relocatable object writer
-- `src/linker/` — built-in static linker (PC32 relocation resolution + ELF image)
-- `src/driver/` — pipeline, built-in static link, and temporary system-linker path
+- `src/linker/` — built-in static linker and built-in dynamic (libc) linker
+- `src/driver/` — pipeline, static/dynamic link selection, and executable output
 - `src/spike/` — temporary hard-coded raw-syscall program
 - `tests/` — unit and end-to-end test scripts
 - `PLAN.md` — full architecture, speed constraints, and milestones
