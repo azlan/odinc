@@ -31,7 +31,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 125 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 144 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -72,15 +72,17 @@ EOF
   in `.data`; `cstring` globals hold an 8-byte pointer cell initialized in the entry
   wrapper and can be reassigned. Globals are loaded/stored with RIP-relative
   instructions and `R_X86_64_PC32` relocations; locals may shadow them.
-- Parameters (individually typed or grouped, e.g. `a, b: int`), up to 6 per
-  procedure for now. Arguments use the first six SysV AMD64 integer registers;
-  stack-passed arguments are not implemented yet.
+- Parameters (individually typed or grouped, e.g. `a, b: int`), using the first six
+  SysV AMD64 integer argument registers. `string` and slice parameters/returns use
+  two consecutive register words (data, length), matching a two-integer aggregate
+  ABI. Stack-passed arguments are not implemented yet.
 - Types: `int` (signed 64-bit; `i32` and `i64` are temporary aliases), `bool`,
-  `cstring` (pointer to NUL-terminated bytes, 64-bit), pointers `^T` to any
-  supported type (arbitrary pointer depth, e.g. `^^int`), arrays `[N]T`, and named
+  `cstring` (pointer to NUL-terminated bytes, 64-bit), `string` (16-byte
+  `{data, len}` value), slices `[]T` (16-byte `{data, len}` value), pointers `^T`
+  to any supported type (arbitrary pointer depth), arrays `[N]T`, and named
   structs. Return types may also be empty (void). A per-program type table
   (`src/types/`) owns canonical type IDs, sizes, alignment, and struct field
-  offsets; pointers and arrays are interned, so type equality is ID equality.
+  offsets; pointers, arrays, and slices are interned.
 - `main :: proc()` exits with status 0. `main :: proc() -> int` is a temporary
   extension whose return value becomes the exit status (low 8 bits).
 - Expressions: calls, identifiers, integer/boolean/string literals, parentheses,
@@ -88,8 +90,18 @@ EOF
   arithmetic `+ - * / %`, bitwise `& | ~` (XOR is `~`, matching Odin), comparisons
   `== != < <= > >=` (including pointer equality), and short-circuiting `&& ||`.
 - String literals with escapes `\n \r \t \\ \" \' \0 \xNN`; string data is
-  NUL-terminated and placed in `.rodata`. A string literal has type `cstring` for
-  now (the 16-byte `string` type is not implemented yet).
+  NUL-terminated and placed in `.rodata`. A string literal has type `string`
+  (`{data, len}`) and implicitly converts to `cstring` in typed cstring contexts
+  (foreign calls, cstring variables/fields/returns). The builtin `cstring(s)`
+  converts a `string` value to its data pointer.
+- Strings and slices: `len(s)` runtime length for strings/slices (compile-time
+  length for arrays), slicing `s[lo:hi]`, `s[lo:]`, `s[:hi]`, `s[:]` for arrays,
+  strings, and slices, and indexing `s[i]` for slices (not strings yet). Slices
+  alias their backing array/string and can be passed to and returned from
+  procedures. String globals are initialized in the entry stub/wrapper with a
+  16-byte `{data, len}` cell. Bounds are not checked yet.
+- `string` and slice locals/fields/elements work as 16-byte memory aggregates and
+  copy independently. Slices of structs and arrays of strings are supported.
 - Foreign calls:
   ```odin
   foreign import libc "system:c"
@@ -133,8 +145,9 @@ initialized-data paths are not implemented yet). `bool` is still an 8-byte memor
 cell internally, so struct layout is not yet C/Odin ABI-compatible. Address-of works on locals, globals, and
 pointer dereferences; dereferences are lvalues and may be chained.
 
-Not implemented yet: aggregate parameters/returns/globals, slices, keyed composite
-literals, array bounds checks, the real `string` type, packages/imports, `defer`,
+Not implemented yet: struct/array parameters/returns/globals, slice globals, string
+indexing/concatenation/equality, keyed composite literals, bounds checks,
+packages/imports, `defer`,
 multiple returns, named results, method syntax, stack-passed arguments, variadics,
 compiler intrinsics, official runtime/core, inline asm, built-in linker, DWARF.
 

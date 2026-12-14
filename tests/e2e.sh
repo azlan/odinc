@@ -553,7 +553,7 @@ foreign libc {
 }
 
 main :: proc() {
-	s := "abcdef"
+	s: cstring = "abcdef"
 	if strlen(s) == 6 {
 		puts("len-ok")
 	}
@@ -1048,12 +1048,140 @@ expect_reject struct_duplicate_field "duplicate field" 'package main
 P :: struct { x: int, x: int }
 main :: proc() {}'
 
-expect_reject len_non_array "'len' is only supported for arrays" 'package main
-main :: proc() { s := "hi"; x := len(s) }'
+expect_reject len_non_container "'len' is only supported for arrays, strings, and slices" 'package main
+main :: proc() { x := len(1) }'
 
 
 static_build_without_tools
 dynamic_build_without_tools
+build_and_run string_len_local 5 'package main
+main :: proc() -> int { s := "hello"; return len(s) }'
+
+build_and_run string_len_global_inferred 5 'package main
+msg := "hello"
+main :: proc() -> int { return len(msg) }'
+
+build_and_run string_len_global_typed 5 'package main
+msg: string = "world"
+main :: proc() -> int { return len(msg) }'
+
+build_and_run_output string_cstring_conversion 0 "hello" 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+main :: proc() {
+	s := "hello"
+	puts(cstring(s))
+}'
+
+build_and_run_output string_slice_suffix_puts 0 "llo" 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+main :: proc() {
+	s := "hello"
+	t := s[2:]
+	puts(cstring(t))
+}'
+
+build_and_run string_slice_lengths 54 'package main
+main :: proc() -> int {
+	s := "hello"
+	a := s[1:4]
+	b := s[2:]
+	c := s[:3]
+	return len(a) * 10 + len(b) + len(c) * 7
+}'
+
+build_and_run slice_from_array_bounds 22 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	s := a[1:3]
+	return len(s) * 10 + s[0]
+}'
+
+build_and_run slice_nested_bounds 52 'package main
+main :: proc() -> int {
+	a := [5]int{0, 10, 20, 30, 40}
+	s := a[1:4]
+	t := s[1:3]
+	return t[0] + t[1] + len(t)
+}'
+
+build_and_run slice_of_slice_full 7 'package main
+main :: proc() -> int {
+	a := [3]int{1, 2, 3}
+	s := a[1:]
+	return s[0] + s[1] + len(s)
+}'
+
+build_and_run slice_mutation_aliases_array 40 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	s := a[:]
+	s[0] = 40
+	return a[0]
+}'
+
+build_and_run slice_param_and_return 12 'package main
+sum :: proc(xs: []int) -> int {
+	total := 0
+	for i := 0; i < len(xs); i += 1 { total += xs[i] }
+	return total
+}
+id :: proc(xs: []int) -> []int { return xs }
+main :: proc() -> int {
+	a := [5]int{1, 2, 3, 4, 5}
+	return sum(id(a[1:4])) + 3
+}'
+
+build_and_run string_param_and_return 5 'package main
+first_len :: proc(s: string) -> int { return len(s) }
+get :: proc() -> string { return "hello" }
+main :: proc() -> int {
+	g := get()
+	return first_len(g)
+}'
+
+build_and_run slice_of_structs 42 'package main
+P :: struct { x: int }
+main :: proc() -> int {
+	a := [2]P{P{1}, P{2}}
+	s := a[:]
+	s[1].x = 42
+	return a[1].x
+}'
+
+build_and_run array_of_strings 5 'package main
+main :: proc() -> int {
+	a := [2]string{"hi", "hello"}
+	return len(a[1])
+}'
+
+build_and_run mixed_string_and_int_args 12 'package main
+f :: proc(prefix: string, x: int) -> int { return len(prefix) + x }
+main :: proc() -> int {
+	s := "abcd"
+	return f(s, 8)
+}'
+
+build_and_run three_string_args 12 'package main
+f :: proc(a: string, b: string, c: string) -> int { return len(a) + len(b) + len(c) }
+main :: proc() -> int { return f("ab", "cde", "ghijklm") }'
+
+build_and_run string_const_to_string_local 2 'package main
+GREETING :: "hi"
+main :: proc() -> int {
+	s: string = GREETING
+	return len(s)
+}'
+
+expect_reject string_indexing_not_supported "indexing requires an array or slice" 'package main
+main :: proc() { s := "hi"; c := s[0] }'
+
+expect_reject too_many_string_register_slots "more than 6 parameters" 'package main
+f :: proc(a: string, b: string, c: string, d: string) -> int { return 0 }
+main :: proc() -> int { return f("a", "b", "c", "d") }'
+
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

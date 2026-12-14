@@ -3,9 +3,9 @@ package ast
 Unary_Op :: enum { Neg, Not }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
-Expr_Kind :: enum { Int_Literal, Bool_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Struct_Literal, Array_Literal }
+Expr_Kind :: enum { Int_Literal, Bool_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal }
 
-Type_Expr_Kind :: enum { Named, Pointer, Array }
+Type_Expr_Kind :: enum { Named, Pointer, Array, Slice }
 Type_Expr :: struct {
 	kind: Type_Expr_Kind,
 	pos: int,
@@ -25,6 +25,8 @@ Expr :: struct {
 	binary_op: Binary_Op,
 	left: ^Expr,
 	right: ^Expr,
+	low: ^Expr,
+	high: ^Expr,
 	args: []^Expr,
 	type_expr: ^Type_Expr,
 }
@@ -112,6 +114,8 @@ destroy_expr :: proc(e: ^Expr) {
 	delete(e.args)
 	destroy_expr(e.left)
 	destroy_expr(e.right)
+	destroy_expr(e.low)
+	destroy_expr(e.high)
 	free(e)
 }
 

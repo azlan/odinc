@@ -126,7 +126,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		return Const_Value{type = types.BOOL, bool_value = e.bool_value}, true
 
 	case .String_Literal:
-		return Const_Value{type = types.CSTRING, string_bytes = e.string_bytes}, true
+		return Const_Value{type = types.STRING, string_bytes = e.string_bytes}, true
 
 	case .Ident:
 		index := find_const(env, e.name)
@@ -438,6 +438,13 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		return types.add_array(tt, elem, te.array_len), true
 	}
+	if te.kind == .Slice {
+		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_ok || elem == types.INVALID || elem == types.VOID {
+			return types.INVALID, false
+		}
+		return types.add_slice(tt, elem), true
+	}
 	switch te.name {
 	case "int", "i32", "i64":
 		return types.INT, true
@@ -445,6 +452,8 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		return types.BOOL, true
 	case "cstring":
 		return types.CSTRING, true
+	case "string":
+		return types.STRING, true
 	}
 	id := types.find_named(tt, te.name)
 	if id != types.INVALID {
@@ -484,6 +493,19 @@ is_lvalue :: proc(e: ^checked.Expr) -> bool {
 	return false
 }
 
+// Allow an untyped-style string literal to convert to cstring in typed contexts.
+@(private)
+coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
+	if expr.type == want {
+		return true
+	}
+	if expr.kind == .String_Literal && expr.type == types.STRING && want == types.CSTRING {
+		expr.type = types.CSTRING
+		return true
+	}
+	return false
+}
+
 @(private)
 check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> ^checked.Expr {
 	#partial switch e.kind {
@@ -513,7 +535,7 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 		copy(bytes, e.string_bytes)
 		out := new_expr(c)
 		out.kind = .String_Literal
-		out.type = types.CSTRING
+		out.type = types.STRING
 		out.pos = e.pos
 		out.string_bytes = bytes
 		return out
@@ -546,7 +568,7 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 				case types.BOOL:
 					out.kind = .Bool_Literal
 					out.bool_value = v.bool_value
-				case types.CSTRING:
+				case types.CSTRING, types.STRING:
 					bytes := make([]u8, len(v.string_bytes))
 					copy(bytes, v.string_bytes)
 					out.kind = .String_Literal
@@ -725,8 +747,9 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 		if base == nil {
 			return nil
 		}
-		if types.kind_of(&c.program.types, base.type) != .Array {
-			diag.add(c.diags, e.pos, "indexing requires an array, got %s", type_name(&c.program.types, base.type))
+		base_kind := types.kind_of(&c.program.types, base.type)
+		if base_kind != .Array && base_kind != .Slice {
+			diag.add(c.diags, e.pos, "indexing requires an array or slice, got %s", type_name(&c.program.types, base.type))
 			return nil
 		}
 		index := check_expr(c, e.right, false)
@@ -743,6 +766,55 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 		out.left = base
 		out.right = index
 		out.type = types.elem_of(&c.program.types, base.type)
+		return out
+
+	case .Slice_Expr:
+		base := check_expr(c, e.left, false)
+		if base == nil {
+			return nil
+		}
+		base_kind := types.kind_of(&c.program.types, base.type)
+		result_type := types.INVALID
+		#partial switch base_kind {
+		case .Array, .Slice:
+			result_type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, base.type))
+		case .String:
+			result_type = types.STRING
+		case:
+			diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", type_name(&c.program.types, base.type))
+			return nil
+		}
+		low: ^checked.Expr = nil
+		high: ^checked.Expr = nil
+		if e.low != nil {
+			lo := check_expr(c, e.low, false)
+			if lo == nil {
+				return nil
+			}
+			if lo.type != types.INT {
+				diag.add(c.diags, e.low.pos, "slice lower bound must be 'int', got %s", type_name(&c.program.types, lo.type))
+				return nil
+			}
+			low = lo
+		}
+		if e.high != nil {
+			hi := check_expr(c, e.high, false)
+			if hi == nil {
+				return nil
+			}
+			if hi.type != types.INT {
+				diag.add(c.diags, e.high.pos, "slice upper bound must be 'int', got %s", type_name(&c.program.types, hi.type))
+				return nil
+			}
+			high = hi
+		}
+		out := new_expr(c)
+		out.kind = .Slice_Expr
+		out.pos = e.pos
+		out.left = base
+		out.low = low
+		out.high = high
+		out.type = result_type
 		return out
 
 	case .Struct_Literal:
@@ -769,7 +841,7 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 				return nil
 			}
 			want := data.fields[i].type
-			if ca.type != want {
+			if !coerce_expr(c, ca, want) {
 				diag.add(c.diags, arg.pos, "field %d of struct '%s' has type %s, got %s", i + 1, e.name, type_name(&c.program.types, want), type_name(&c.program.types, ca.type))
 				return nil
 			}
@@ -805,7 +877,7 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			if ca == nil {
 				return nil
 			}
-			if ca.type != elem_type {
+			if !coerce_expr(c, ca, elem_type) {
 				diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", i + 1, type_name(&c.program.types, ca.type), type_name(&c.program.types, elem_type))
 				return nil
 			}
@@ -824,7 +896,8 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			if arg == nil {
 				return nil
 			}
-			if types.kind_of(&c.program.types, arg.type) == .Array {
+			arg_kind := types.kind_of(&c.program.types, arg.type)
+			if arg_kind == .Array {
 				out := new_expr(c)
 				out.kind = .Int_Literal
 				out.type = types.INT
@@ -832,8 +905,37 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
 				return out
 			}
-			diag.add(c.diags, e.pos, "'len' is only supported for arrays for now")
+			if arg_kind == .String || arg_kind == .Slice {
+				out := new_expr(c)
+				out.kind = .Len
+				out.type = types.INT
+				out.pos = e.pos
+				out.left = arg
+				return out
+			}
+			diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, and slices")
 			return nil
+		}
+		if callee_index < 0 && e.name == "cstring" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'cstring' conversion expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			arg := check_expr(c, e.args[0], false)
+			if arg == nil {
+				return nil
+			}
+			arg_kind := types.kind_of(&c.program.types, arg.type)
+			if arg_kind != .String && arg_kind != .CString {
+				diag.add(c.diags, e.pos, "'cstring' conversion requires a 'string' or 'cstring' argument, got %s", type_name(&c.program.types, arg.type))
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .To_CString
+			out.type = types.CSTRING
+			out.pos = e.pos
+			out.left = arg
+			return out
 		}
 		if callee_index < 0 {
 			if scopes_lookup(&c.scopes, e.name) >= 0 {
@@ -857,17 +959,27 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 		if len(e.args) > 0 {
 			out.args = make([]^checked.Expr, len(e.args))
 		}
+		slot_count := 0
 		for arg, i in e.args {
 			checked_arg := check_expr(c, arg, false)
 			if checked_arg == nil {
 				return nil
 			}
 			param_type := callee.locals[i].type
-			if checked_arg.type != param_type {
+			if !coerce_expr(c, checked_arg, param_type) {
 				diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", i + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, param_type))
 				return nil
 			}
 			out.args[i] = checked_arg
+			if types.is_two_word_abi(&c.program.types, param_type) {
+				slot_count += 2
+			} else {
+				slot_count += 1
+			}
+		}
+		if slot_count > 6 {
+			diag.add(c.diags, e.pos, "call to '%s' requires more than 6 argument registers", e.name)
+			return nil
 		}
 		return out
 	}
@@ -919,11 +1031,14 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			diag.add(c.diags, stmt.pos, "expression has no value")
 			return nil, false
 		}
-		if declared_type != types.INVALID && declared_type != expr.type {
-			diag.add(c.diags, stmt.pos, "cannot initialize '%s' of type %s with value of type %s", stmt.name, type_name(&c.program.types, declared_type), type_name(&c.program.types, expr.type))
-			return nil, false
+		local_type := expr.type
+		if declared_type != types.INVALID {
+			if !coerce_expr(c, expr, declared_type) {
+				diag.add(c.diags, stmt.pos, "cannot initialize '%s' of type %s with value of type %s", stmt.name, type_name(&c.program.types, declared_type), type_name(&c.program.types, expr.type))
+				return nil, false
+			}
+			local_type = declared_type
 		}
-		local_type := declared_type if declared_type != types.INVALID else expr.type
 		index := len(c.procedure.locals)
 		append(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos})
 		scopes_declare(&c.scopes, stmt.name, index)
@@ -950,7 +1065,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		s.assign_op = checked.Assign_Op(stmt.assign_op)
 		s.expr = rhs
 		if stmt.assign_op == .Set {
-			if rhs.type != lhs.type {
+			if !coerce_expr(c, rhs, lhs.type) {
 				diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, rhs.type), type_name(&c.program.types, lhs.type))
 				return nil, false
 			}
@@ -979,7 +1094,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if expr == nil {
 			return nil, false
 		}
-		if expr.type != rt {
+		if !coerce_expr(c, expr, rt) {
 			diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, expr.type), type_name(&c.program.types, rt))
 			return nil, false
 		}
@@ -1221,19 +1336,23 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp.name = apd.name
 		cp.is_foreign = apd.is_foreign
 
-		if len(apd.params) > 6 {
-			diag.add(diags, apd.params[6].name_pos, "more than 6 parameters are not supported yet")
-			valid = false
-		}
-
+		param_slots := 0
 		for &param in apd.params {
 			ptype, ptype_ok := resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")
 			if !ptype_ok {
 				valid = false
 				ptype = types.INVALID
-			} else if types.is_aggregate(&program.types, ptype) {
-				diag.add(diags, param.type_expr.pos, "aggregate parameters are not supported yet")
-				valid = false
+			} else {
+				pkind := types.kind_of(&program.types, ptype)
+				if pkind == .Struct || pkind == .Array {
+					diag.add(diags, param.type_expr.pos, "aggregate parameters are not supported yet")
+					valid = false
+				}
+				if types.is_two_word_abi(&program.types, ptype) {
+					param_slots += 2
+				} else {
+					param_slots += 1
+				}
 			}
 			for i in 0 ..< len(cp.locals) {
 				if cp.locals[i].name == param.name {
@@ -1244,6 +1363,10 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			}
 			append(&cp.locals, checked.Local{name = param.name, type = ptype, pos = param.name_pos})
 		}
+		if param_slots > 6 {
+			diag.add(diags, apd.name_pos, "more than 6 parameters/argument registers are not supported yet")
+			valid = false
+		}
 		cp.param_count = len(cp.locals)
 
 		if apd.return_type == nil {
@@ -1253,7 +1376,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			if !rtype_ok || rtype == types.VOID {
 				valid = false
 				cp.return_type = types.INVALID
-			} else if types.is_aggregate(&program.types, rtype) {
+			} else if types.kind_of(&program.types, rtype) == .Struct || types.kind_of(&program.types, rtype) == .Array {
 				diag.add(diags, apd.return_type.pos, "aggregate return values are not supported yet")
 				valid = false
 				cp.return_type = types.INVALID
@@ -1313,7 +1436,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				global_valid = false
 				continue
 			}
-			if types.is_aggregate(&program.types, t) {
+			tk := types.kind_of(&program.types, t)
+			if tk == .Struct || tk == .Array || tk == .Slice {
 				diag.add(diags, gd.type_expr.pos, "global variables of aggregate type are not supported yet")
 				global_valid = false
 				continue
@@ -1326,23 +1450,30 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			global_valid = false
 			continue
 		}
-		if declared != types.INVALID && declared != val.type {
-			diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
-			global_valid = false
-			continue
+		global_type := val.type
+		if declared != types.INVALID {
+			if declared == types.CSTRING && val.type == types.STRING {
+				global_type = types.CSTRING
+			} else if declared != val.type {
+				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+				global_valid = false
+				continue
+			} else {
+				global_type = declared
+			}
 		}
 
-		g := checked.Global{name = gd.name, type = val.type, pos = gd.pos}
-		switch val.type {
+		g := checked.Global{name = gd.name, type = global_type, pos = gd.pos}
+		switch global_type {
 		case types.INT:
 			g.int_value = val.int_value
 		case types.BOOL:
 			g.bool_value = val.bool_value
-		case types.CSTRING:
+		case types.CSTRING, types.STRING:
 			bytes := make([]u8, len(val.string_bytes))
 			copy(bytes, val.string_bytes)
 			g.string_bytes = bytes
-		case types.INVALID, types.VOID:
+		case:
 			global_valid = false
 			continue
 		}

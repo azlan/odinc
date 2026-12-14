@@ -101,6 +101,16 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .LBracket {
 		tok := advance(p)
+		if peek(p).kind == .RBracket {
+			advance(p)
+			elem, elem_ok := parse_type_expr(p, file)
+			if !elem_ok {
+				return nil, false
+			}
+			node := new_type_expr(p, .Slice, tok.pos)
+			node.elem = elem
+			return node, true
+		}
 		len_tok, len_ok := expect(p, .Int_Lit)
 		if !len_ok {
 			return nil, false
@@ -1032,18 +1042,49 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		if tok.kind == .LBracket {
 			advance(p)
-			index, index_ok := parse_expr_nested(p, file)
-			if !index_ok {
+			low: ^ast.Expr = nil
+			high: ^ast.Expr = nil
+			if peek(p).kind != .Colon {
+				first, first_ok := parse_expr_nested(p, file)
+				if !first_ok {
+					ast.destroy_expr(base)
+					return nil, false
+				}
+				if peek(p).kind != .Colon {
+					if _, close_ok := expect(p, .RBracket); !close_ok {
+						ast.destroy_expr(base)
+						ast.destroy_expr(first)
+						return nil, false
+					}
+					node := new(ast.Expr)
+					node^ = ast.Expr{kind = .Index, pos = tok.pos, left = base, right = first}
+					base = node
+					continue
+				}
+				low = first
+			}
+			if _, colon_ok := expect(p, .Colon); !colon_ok {
 				ast.destroy_expr(base)
+				ast.destroy_expr(low)
 				return nil, false
+			}
+			if peek(p).kind != .RBracket {
+				high_expr, high_ok := parse_expr_nested(p, file)
+				if !high_ok {
+					ast.destroy_expr(base)
+					ast.destroy_expr(low)
+					return nil, false
+				}
+				high = high_expr
 			}
 			if _, close_ok := expect(p, .RBracket); !close_ok {
 				ast.destroy_expr(base)
-				ast.destroy_expr(index)
+				ast.destroy_expr(low)
+				ast.destroy_expr(high)
 				return nil, false
 			}
 			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Index, pos = tok.pos, left = base, right = index}
+			node^ = ast.Expr{kind = .Slice_Expr, pos = tok.pos, left = base, low = low, high = high}
 			base = node
 			continue
 		}

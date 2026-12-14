@@ -10,8 +10,10 @@ VOID    :: ID(1)
 INT     :: ID(2)
 BOOL    :: ID(3)
 CSTRING :: ID(4)
+STRING  :: ID(5)
+FIRST_DYNAMIC :: ID(6)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice }
 
 Info :: struct {
 	kind: Kind,
@@ -50,6 +52,7 @@ table_init :: proc(t: ^Table) {
 	// register ABI. It will become 1 byte with byte load/store support.
 	append(&t.infos, Info{kind = .Bool, size = 8, align = 8, name = "bool"})
 	append(&t.infos, Info{kind = .CString, size = 8, align = 8, name = "cstring"})
+	append(&t.infos, Info{kind = .String, size = 16, align = 8, name = "string"})
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -93,11 +96,16 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array
+	return k == .Struct || k == .Array || k == .String || k == .Slice
+}
+
+is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
+	k := kind_of(t, id)
+	return k == .String || k == .Slice
 }
 
 find_named :: proc(t: ^Table, name: string) -> ID {
-	for i in 5 ..< len(t.infos) {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		if t.infos[i].kind == .Struct && t.infos[i].name == name {
 			return ID(i)
 		}
@@ -106,7 +114,7 @@ find_named :: proc(t: ^Table, name: string) -> ID {
 }
 
 add_pointer :: proc(t: ^Table, elem: ID) -> ID {
-	for i in 5 ..< len(t.infos) {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		if t.infos[i].kind == .Pointer && t.infos[i].elem == elem {
 			return ID(i)
 		}
@@ -117,7 +125,7 @@ add_pointer :: proc(t: ^Table, elem: ID) -> ID {
 }
 
 add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
-	for i in 5 ..< len(t.infos) {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		if t.infos[i].kind == .Array && t.infos[i].elem == elem && t.infos[i].array_len == length {
 			return ID(i)
 		}
@@ -131,6 +139,25 @@ add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
 		elem = elem,
 		array_len = length,
 		name = arr_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+add_slice :: proc(t: ^Table, elem: ID) -> ID {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
+		if t.infos[i].kind == .Slice && t.infos[i].elem == elem {
+			return ID(i)
+		}
+	}
+	einfo := info_of(t, elem)
+	slice_name := fmt.aprintf("[]%s", einfo.name)
+	append(&t.infos, Info{
+		kind = .Slice,
+		size = 16,
+		align = 8,
+		elem = elem,
+		name = slice_name,
 		owns_name = true,
 	})
 	return ID(len(t.infos) - 1)

@@ -9,7 +9,7 @@ Unary_Op :: enum { Neg, Not }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
 
-Expr_Kind :: enum { Int_Literal, Bool_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Struct_Literal, Array_Literal }
+Expr_Kind :: enum { Int_Literal, Bool_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal }
 
 Expr :: struct {
 	kind: Expr_Kind,
@@ -26,6 +26,8 @@ Expr :: struct {
 	binary_op: Binary_Op,
 	left: ^Expr,
 	right: ^Expr,
+	low: ^Expr,
+	high: ^Expr,
 	args: []^Expr,
 }
 
