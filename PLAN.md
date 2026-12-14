@@ -43,28 +43,29 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   - slices from arrays/strings/slices (`s[lo:hi]`, `s[lo:]`, `s[:hi]`, `s[:]`),
     slice indexing/mutation, slices of structs, slices as parameters/returns, ABI
     two-word argument/return handling;
+  - runtime bounds checks for array/slice/string indexing and slicing (`0 <= low
+    <= high <= len`) with a shared failure helper writing to stderr and exiting 1;
   - control flow (`if`, `else if`, `else`, `for` forms, `break`, `continue`,
     blocks, shadowing), arithmetic/bitwise/comparison/logical operators, string
     literals with escapes, `foreign import` blocks with libc calls;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 30 unit tests and 165 end-to-end compile/run/reject tests pass via
+- 30 unit tests and 176 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, strings/slices and their ABI, string
-  indexing/equality, `u8` storage and byte copies, structs, arrays, pointers,
-  constants/globals, and loader rejection of unresolved symbols.
+  indexing/equality, bounds-check failures (static and dynamic), `u8` storage and
+  byte copies, structs, arrays, pointers, constants/globals, and loader rejection
+  of unresolved symbols.
 - Temporary limitations: struct/array parameters/returns/globals and slice globals
   are rejected; string concatenation and ordered comparisons are not implemented;
-  composite literals are positional with all fields/elements required;
-  indexing/slicing is unchecked; `bool` is an 8-byte cell so aggregate layout is
-  not yet ABI-compatible; dynamic images use one RWX `PT_LOAD` segment; only libc
-  is linked.
+  composite literals are positional with all fields/elements required; `bool` is
+  an 8-byte cell so aggregate layout is not yet ABI-compatible; dynamic images use
+  one RWX `PT_LOAD` segment; only libc is linked.
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: bounds checks, aggregate globals/ABI for structs/arrays,
-packages/imports, multi-library dynamic linking, and then official runtime/core
-work.
+Next up: aggregate globals/ABI for structs/arrays, packages/imports,
+multi-library dynamic linking, and then official runtime/core work.
 
 ## Non-negotiable constraints
 

@@ -29,6 +29,11 @@ Call_Fixup :: struct {
 }
 
 @(private)
+Bounds_Fixup :: struct {
+	disp_offset: int,
+}
+
+@(private)
 Label :: struct {
 	bound: bool,
 	offset: int,
@@ -51,6 +56,7 @@ Module_Builder :: struct {
 	e: Emitter,
 	program: ^checked.Program,
 	call_fixups: [dynamic]Call_Fixup,
+	bounds_fixups: [dynamic]Bounds_Fixup,
 	relocations: [dynamic]elf.Relocation,
 	rodata: [dynamic]u8,
 	data: [dynamic]u8,
@@ -243,6 +249,13 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 }
 
 @(private)
+emit_bounds_failure :: proc(p: ^Proc_Builder) {
+	off := call_rel32(&p.m.e)
+	append(&p.m.bounds_fixups, Bounds_Fixup{disp_offset = off})
+	ud2(&p.m.e)
+}
+
+@(private)
 emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	switch expr.kind {
@@ -277,10 +290,32 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		base_kind := types.kind_of(&p.m.program.types, expr.left.type)
 		emit_expr(p, expr.left)
 		if base_kind == .Slice || base_kind == .String {
-			mov_r64_m64(e, .RAX, .RAX, 0)
+			mov_r64_m64(e, .RCX, .RAX, 8) // length
+			mov_r64_m64(e, .RAX, .RAX, 0) // data pointer
+			push_rax(p)
+			push_reg(p, .RCX)
+		} else {
+			push_rax(p)
 		}
-		push_rax(p)
-		emit_expr(p, expr.right)
+		emit_expr(p, expr.right) // rax = index
+
+		// Bounds check: 0 <= index < length.
+		ok_low := new_label(p)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .GE, ok_low)
+		emit_bounds_failure(p)
+		bind_label(p, ok_low)
+		if base_kind == .Slice || base_kind == .String {
+			pop_reg(p, .RCX) // length
+		} else {
+			mov_r32_imm32(e, .RCX, u32(arr_info.array_len))
+		}
+		ok_high := new_label(p)
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .L, ok_high)
+		emit_bounds_failure(p)
+		bind_label(p, ok_high)
+
 		mov_r64_imm64(e, .RCX, u64(elem_size))
 		imul_r64_r64(e, .RAX, .RCX)
 		pop_reg(p, .RCX)
@@ -410,7 +445,27 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		mov_r64_m64(e, .RAX, .RCX, 8)
 	}
 
+	// Bounds check: 0 <= low <= high <= total length.
+	lea_r64_m64(e, .R10, .RBP, -i32(temp_off))
+	mov_r64_m64(e, .R10, .R10, 8) // total length
+	ok_high := new_label(p)
+	cmp_r64_r64(e, .RAX, .R10)
+	emit_jcc(p, .LE, ok_high)
+	emit_bounds_failure(p)
+	bind_label(p, ok_high)
+
 	pop_reg(p, .RCX) // low bound; rax = high bound
+	ok_low := new_label(p)
+	test_r64_r64(e, .RCX, .RCX)
+	emit_jcc(p, .GE, ok_low)
+	emit_bounds_failure(p)
+	bind_label(p, ok_low)
+	ok_order := new_label(p)
+	cmp_r64_r64(e, .RCX, .RAX)
+	emit_jcc(p, .LE, ok_order)
+	emit_bounds_failure(p)
+	bind_label(p, ok_order)
+
 	mov_r64_r64(e, .RDX, .RAX) // rdx = high
 	sub_r64_r64(e, .RDX, .RCX) // length = high - low (before scaling low)
 	lea_r64_m64(e, .R8, .RBP, -i32(temp_off))
@@ -893,6 +948,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	emitter_init(&m.e, 256)
 	defer emitter_destroy(&m.e)
 	defer delete(m.call_fixups)
+	defer delete(m.bounds_fixups)
 	defer delete(m.relocations)
 	defer delete(m.rodata)
 	defer delete(m.data)
@@ -982,6 +1038,34 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	for fix in m.call_fixups {
 		diff := offsets[fix.callee] - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+
+	// Shared bounds-check failure helper: write a diagnostic to stderr and exit(1).
+	helper_offset := len(m.e.code)
+	if len(m.bounds_fixups) > 0 {
+		msg := "odinc: index out of bounds\n"
+		msg_off := len(m.rodata)
+		for i in 0 ..< len(msg) {
+			append(&m.rodata, msg[i])
+		}
+		append(&m.rodata, 0)
+		lea_off := lea_rax_rip(&m.e)
+		append(&m.relocations, elf.Relocation{
+			offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(msg_off) - 4,
+		})
+		mov_r64_r64(&m.e, .RSI, .RAX)
+		mov_r32_imm32(&m.e, .RDI, 2)
+		mov_r32_imm32(&m.e, .RDX, u32(len(msg)))
+		mov_r32_imm32(&m.e, .RAX, 1) // SYS_write
+		syscall(&m.e)
+		mov_r32_imm32(&m.e, .RDI, 1)
+		mov_r32_imm32(&m.e, .RAX, 60) // SYS_exit
+		syscall(&m.e)
+		ud2(&m.e)
+		for fix in m.bounds_fixups {
+			diff := helper_offset - (fix.disp_offset + 4)
+			patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+		}
 	}
 
 	text := make([]u8, len(m.e.code))

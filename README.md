@@ -31,7 +31,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 165 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 176 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -105,7 +105,9 @@ EOF
   content equality/inequality `==`/`!=` for strings (also folded in constant
   expressions). Slices alias their backing array/string and can be passed to and
   returned from procedures. String globals are initialized in the entry stub/wrapper
-  with a 16-byte `{data, len}` cell. Bounds are not checked yet.
+  with a 16-byte `{data, len}` cell. Indexing and slicing are bounds-checked at
+  runtime (`0 <= low <= high <= len`); a failure writes `odinc: index out of bounds`
+  to stderr and exits with status 1.
 - `string` and slice locals/fields/elements work as 16-byte memory aggregates and
   copy independently. Slices of structs and arrays of strings are supported.
 - Foreign calls:
@@ -138,8 +140,8 @@ EOF
   access `p.x` (auto-dereferences `^Point`), nested fields, and field addresses.
 - Array types `[N]T` (including nested arrays and arrays of structs), array literals
   `[3]int{10, 20, 12}` (positional, exact length), indexing `a[i]` with a runtime
-  `int` index, element addresses, and `len(a)` for arrays. Indexing is currently
-  unchecked (no bounds check yet).
+  `int` index, element addresses, and `len(a)` for arrays. Indexing and slicing
+  are bounds-checked at runtime.
 - Whole aggregate copies on initialization and assignment copy the bytes, so copies
   are independent. Aggregates can be locals, struct fields, array elements, and
   pointer targets (address-of/auto-deref field access).
@@ -153,8 +155,8 @@ ABI-compatible. Address-of works on locals, globals, and
 pointer dereferences; dereferences are lvalues and may be chained.
 
 Not implemented yet: struct/array parameters/returns/globals, slice globals, string
-concatenation/ordered comparisons, keyed composite literals, bounds checks,
-packages/imports, `defer`,
+concatenation/ordered comparisons, keyed composite literals, packages/imports,
+`defer`,
 multiple returns, named results, method syntax, stack-passed arguments, variadics,
 compiler intrinsics, official runtime/core, inline asm, built-in linker, DWARF.
 

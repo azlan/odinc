@@ -107,6 +107,35 @@ expect_dynamic_load_failure() {
 }
 
 
+expect_runtime_failure() {
+	local name="$1" needle="$2" text="$3"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: expected build to succeed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	set +e
+	"$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.runerr"
+	got=$?
+	set -e
+	if [[ "$got" -eq 0 ]]; then
+		echo "FAIL $name: expected runtime failure" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -q -- "$needle" "$TMP/$name.runerr"; then
+		echo "FAIL $name: missing runtime diagnostic containing '$needle'" >&2
+		cat "$TMP/$name.runerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (runtime failure, exit $got)"
+	pass=$((pass + 1))
+}
+
 static_build_without_tools() {
 	local name="static_no_external_tools"
 	printf '%s\n' 'package main
@@ -1363,6 +1392,92 @@ expect_reject empty_char_literal "empty character literal" "package main
 main :: proc() {
 	c := ''
 }"
+
+expect_runtime_failure bounds_array_index_high "index out of bounds" 'package main
+main :: proc() -> int {
+	a := [3]int{1, 2, 3}
+	i := 3
+	return a[i]
+}'
+
+expect_runtime_failure bounds_array_index_negative "index out of bounds" 'package main
+main :: proc() -> int {
+	a := [3]int{1, 2, 3}
+	i := -1
+	return a[i]
+}'
+
+expect_runtime_failure bounds_slice_index_high "index out of bounds" 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	s := a[1:3]
+	i := 2
+	return s[i]
+}'
+
+expect_runtime_failure bounds_string_index_high "index out of bounds" "package main
+main :: proc() -> int {
+	s := \"hi\"
+	i := 2
+	if s[i] == 'x' { return 1 }
+	return 0
+}"
+
+expect_runtime_failure bounds_string_index_negative "index out of bounds" "package main
+main :: proc() -> int {
+	s := \"hi\"
+	i := -1
+	if s[i] == 'x' { return 1 }
+	return 0
+}"
+
+expect_runtime_failure bounds_slice_high_oob "index out of bounds" 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	s := a[1:5]
+	return len(s)
+}'
+
+expect_runtime_failure bounds_slice_low_negative "index out of bounds" 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	lo := -1
+	s := a[lo:2]
+	return len(s)
+}'
+
+expect_runtime_failure bounds_slice_low_gt_high "index out of bounds" 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	s := a[3:1]
+	return len(s)
+}'
+
+expect_runtime_failure bounds_string_slice_high_oob "index out of bounds" 'package main
+main :: proc() -> int {
+	s := "hello"
+	t := s[1:6]
+	return len(t)
+}'
+
+expect_runtime_failure bounds_dynamic_helper "index out of bounds" "package main
+foreign import libc \"system:c\"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+main :: proc() {
+	puts(\"before\")
+	s := \"hi\"
+	i := 5
+	if s[i] == 'x' { puts(\"bad\") }
+}"
+
+build_and_run bounds_valid_boundaries 6 'package main
+main :: proc() -> int {
+	a := [4]int{1, 2, 3, 4}
+	s := a[1:]
+	t := a[:4]
+	u := a[4:4]
+	return s[0] + t[3] + len(u)
+}'
 
 expect_reject too_many_string_register_slots "more than 6 parameters" 'package main
 f :: proc(a: string, b: string, c: string, d: string) -> int { return 0 }
