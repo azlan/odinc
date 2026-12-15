@@ -7,7 +7,13 @@ procedures are linked by the built-in dynamic linker, which writes ELF dynamic
 metadata with multiple `DT_NEEDED` libraries, PLT/GOT, JUMP_SLOT relocations, and a
 crt1-style `_start` stub that enters libc through `__libc_start_main`.
 
-**Current state:** working native vertical slice. `odinc build file.odin -o prog`
+**Current state:** M4 frontier — `base:runtime`, `core:mem`, `core:io`,
+`core:slice`, `core:strings`, `core:bytes`, `core:os` and most other `core:*`
+packages compile and run clean (0 checker errors; import-only binaries run).
+`core:fmt` compiles clean but its runtime printing path (`fmt.println` through
+`io.Writer` streams) is not yet correct. Self-hosting (M6) is close: `odinc`
+parses its own full source tree and fails only at semantic registration
+(5 field-type resolution errors in recursive/alias-heavy declarations). `odinc build file.odin -o prog`
 compiles multiple procedures with parameters, calls, recursion, booleans, control
 flow, 64-bit integers, 8-bit bytes (`u8`), `f32`/`f64` IEEE floating point,
 pointers, structs, arrays, strings, slices, aggregate globals and value
@@ -33,7 +39,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 356 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 369 end-to-end compile/run/reject tests.
 
 ## Use
 

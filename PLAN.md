@@ -11,6 +11,19 @@ code-generation model.
 
 ## Current status
 
+Update (latest): M4 core frontier is nearly complete. `base:runtime`, `core:mem`,
+`core:io`, `core:slice`, `core:strings`, `core:bytes`, `core:os`, `core:sys/posix`,
+`core:math`, `core:strconv`, `core:time`, `core:sync`, `core:unicode/utf8` and
+`core:container/queue` all compile with 0 checker errors and their binaries run.
+`core:fmt` compiles with 0 errors; `fmt.println`/`io.Writer` runtime output is
+still broken (assert/segfault in the indirect stream-call chain). `@init`/`@fini`
+procedures now run at startup/exit. M6 self-hosting: `odinc` parses its entire
+own source tree; self-build currently fails with 5 semantic field-type
+resolution errors (`ID`, `Type_Expr`, `Update_Channel` fields in recursive /
+alias-heavy declarations). Full `context` struct semantics (real multi-field
+`Context` value passed by value) remains the main known limitation behind the
+fmt runtime issues.
+
 The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical slice:
 
 - x86-64 encoder, ELF64 executable writer, ELF64 relocatable object writer, and
