@@ -3967,6 +3967,95 @@ check_loc :: proc() -> int {
 
 main :: proc() -> int { return check_loc() }'
 
+build_and_run nested_procedures 42 'package main
+outer :: proc() -> int {
+	double :: proc(x: int) -> int { return x * 2 }
+	fact :: proc(n: int) -> int {
+		if n <= 1 { return 1 }
+		return n * fact(n - 1)
+	}
+	v := double(20) + fact(2)
+	return v + 0
+}
+main :: proc() -> int {
+	r := outer()
+	if r != 42 { return 1 }
+	return 42
+}'
+
+build_and_run nested_declarations 42 'package main
+main :: proc() -> int {
+	N :: 40
+	Point :: struct { x: int, y: int }
+	p: Point
+	p.x = N
+	p.y = 2
+	if p.x + p.y != 42 { return 1 }
+	return 42
+}'
+
+build_and_run never_returning 42 'package main
+die :: proc() -> ! {
+	panic("boom")
+}
+main :: proc() -> int {
+	x := 0
+	if x != 0 { die() }
+	return 42
+}'
+
+build_and_run const_array_lengths 42 'package main
+N :: 4
+M :: N * 2 + 1
+main :: proc() -> int {
+	a: [N]int
+	b: [M]byte
+	if len(a) != 4 || len(b) != 9 { return 1 }
+	c := [N]int{1, 2, 3, 42}
+	if c[3] != 42 { return 2 }
+	return 42
+}'
+
+build_and_run range_bit_sets 42 'package main
+N :: 6
+main :: proc() -> int {
+	s: bit_set[0..<N]
+	s += {0, 5}
+	if !(5 in s) { return 1 }
+	if 3 in s { return 2 }
+	t: bit_set[0..=4]
+	t += {4}
+	if !(4 in t) { return 3 }
+	if 5 in t { return 4 }
+	return 42
+}'
+
+build_and_run labeled_loops 42 'package main
+main :: proc() -> int {
+	total := 0
+	outer: for i in 0..<4 {
+		for j in 0..<4 {
+			if j == 2 { continue outer }
+			total += 1
+		}
+	}
+	if total != 8 { return 1 }
+	done := false
+	outer2: for k in 0..<3 {
+		for m in 0..<3 {
+			if k == 1 && m == 1 { done = true; break outer2 }
+			total += 100
+		}
+	}
+	if !done { return 2 }
+	if total != 408 { return 3 }
+	sw: switch total {
+	case 408:
+		break sw
+	}
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

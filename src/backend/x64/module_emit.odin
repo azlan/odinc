@@ -51,6 +51,7 @@ Loop_Target :: struct {
 	continue_label: int,
 	defer_mark: int,
 	is_switch: bool,
+	label: string,
 }
 
 @(private)
@@ -4354,6 +4355,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			continue_label = -1,
 			defer_mark = switch_mark,
 			is_switch = true,
+			label = stmt.label,
 		})
 		for c, i in stmt.cases {
 			bind_label(p, body_labels[i])
@@ -4394,7 +4396,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			emit_jcc(p, .E, end_label)
 		}
 		loop_defer_mark := len(p.defers)
-		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label, defer_mark = loop_defer_mark})
+		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label, defer_mark = loop_defer_mark, label = stmt.label})
 		for s in stmt.body {
 			emit_stmt(p, s)
 		}
@@ -4457,7 +4459,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			emit_copy_bytes(e, types.size_of(tt, types.elem_of(tt, map_type)))
 		}
 		loop_defer_mark := len(p.defers)
-		append(&p.loops, Loop_Target{break_label = end_label, continue_label = inc_label, defer_mark = loop_defer_mark})
+		append(&p.loops, Loop_Target{break_label = end_label, continue_label = inc_label, defer_mark = loop_defer_mark, label = stmt.label})
 		for bs in stmt.body {
 			emit_stmt(p, bs)
 		}
@@ -4472,14 +4474,35 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 
 	case .Break:
 		assert(len(p.loops) > 0)
-		target := p.loops[len(p.loops) - 1]
+		break_idx := len(p.loops) - 1
+		if stmt.label != "" {
+			break_idx = -1
+			for i := len(p.loops) - 1; i >= 0; i -= 1 {
+				if p.loops[i].label == stmt.label {
+					break_idx = i
+					break
+				}
+			}
+		}
+		assert(break_idx >= 0)
+		target := p.loops[break_idx]
 		emit_defers_above(p, target.defer_mark)
 		emit_jmp(p, target.break_label)
 
 	case .Continue:
 		idx := len(p.loops) - 1
-		for idx >= 0 && p.loops[idx].is_switch {
-			idx -= 1
+		if stmt.label != "" {
+			idx = -1
+			for i := len(p.loops) - 1; i >= 0; i -= 1 {
+				if !p.loops[i].is_switch && p.loops[i].label == stmt.label {
+					idx = i
+					break
+				}
+			}
+		} else {
+			for idx >= 0 && p.loops[idx].is_switch {
+				idx -= 1
+			}
 		}
 		assert(idx >= 0)
 		target := p.loops[idx]

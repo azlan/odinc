@@ -111,6 +111,7 @@ Table :: struct {
 	structs: [dynamic]Struct_Data,
 	proc_types: [dynamic]Proc_Data,
 	unions: [dynamic]Union_Data,
+	array_len_consts: map[string]int,
 }
 
 table_init :: proc(t: ^Table) {
@@ -159,6 +160,9 @@ table_destroy :: proc(t: ^Table) {
 		if info.owns_name {
 			delete(info.name)
 		}
+	}
+	if t.array_len_consts != nil {
+		delete(t.array_len_consts)
 	}
 	delete(t.infos)
 	for &s in t.structs {

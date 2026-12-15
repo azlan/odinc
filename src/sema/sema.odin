@@ -313,6 +313,8 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.STRING, true
 	case "Source_Code_Location":
 		return types.CALLER_LOCATION, true
+	case "never":
+		return types.VOID, true
 	}
 	if sid, sok := types.lookup_subst(tt, name); sok {
 		return sid, true
@@ -1597,6 +1599,8 @@ Checker :: struct {
 	diags: ^diag.List,
 	scopes: Scopes,
 	loop_depth: int,
+	loop_labels: [dynamic]string,
+	break_labels: [dynamic]string,
 	break_depth: int,
 	ok: bool,
 }
@@ -2535,6 +2539,63 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 }
 
 @(private)
+eval_array_len_expr :: proc(e: ^ast.Expr, consts: ^map[string]int) -> (int, bool) {
+	if e == nil {
+		return 0, false
+	}
+	#partial switch e.kind {
+	case .Int_Literal:
+		return int(e.int_value), true
+	case .Ident:
+		v, ok := consts^[e.name]
+		return v, ok
+	case .Unary:
+		v, ok := eval_array_len_expr(e.left, consts)
+		if !ok {
+			return 0, false
+		}
+		if e.unary_op == .Neg {
+			return -v, true
+		}
+	case .Binary:
+		lv, lok := eval_array_len_expr(e.left, consts)
+		rv, rok := eval_array_len_expr(e.right, consts)
+		if !lok || !rok {
+			return 0, false
+		}
+		#partial switch e.binary_op {
+		case .Add: return lv + rv, true
+		case .Sub: return lv - rv, true
+		case .Mul: return lv * rv, true
+		case .Quo:
+			if rv == 0 { return 0, false }
+			return lv / rv, true
+		case .Rem:
+			if rv == 0 { return 0, false }
+			return lv % rv, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
+resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (int, bool) {
+	if te.array_len_name != "" {
+		if tt.array_len_consts == nil {
+			diag.add(diags, te.pos, "unknown array length constant '%s'", te.array_len_name)
+			return 0, false
+		}
+		v, ok := tt.array_len_consts[te.array_len_name]
+		if !ok {
+			diag.add(diags, te.pos, "unknown array length constant '%s'", te.array_len_name)
+			return 0, false
+		}
+		return v, true
+	}
+	return te.array_len, true
+}
+
+@(private)
 resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, label: string) -> (types.ID, bool) {
 	if te == nil {
 		return types.VOID, true
@@ -2556,6 +2617,13 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return types.INVALID, false
 		}
 		nbits := te.array_len
+		if te.array_len_name != "" {
+			total, total_ok := resolve_array_len(tt, te, diags)
+			if !total_ok {
+				return types.INVALID, false
+			}
+			nbits = total + te.array_len
+		}
 		if nbits > 64 {
 			diag.add(diags, te.pos, "bit_set size must be between 1 and 64 bits")
 			return types.INVALID, false
@@ -2567,7 +2635,10 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		if !elem_ok || elem == types.INVALID || elem == types.VOID {
 			return types.INVALID, false
 		}
-		lanes := te.array_len
+		lanes, lanes_ok := resolve_array_len(tt, te, diags)
+		if !lanes_ok {
+			return types.INVALID, false
+		}
 		size := types.size_of(tt, elem) * lanes
 		if lanes < 1 || (size != 16 && size != 32) {
 			diag.add(diags, te.pos, "unsupported #simd size %d bytes; expected 16 or 32 bytes", size)
@@ -2643,7 +2714,14 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		if !elem_ok || elem == types.INVALID || elem == types.VOID {
 			return types.INVALID, false
 		}
-		return types.add_array(tt, elem, te.array_len), true
+		arr_len, arr_len_ok := resolve_array_len(tt, te, diags)
+		if !arr_len_ok || arr_len < 0 {
+			if arr_len_ok {
+				diag.add(diags, te.pos, "array length must not be negative")
+			}
+			return types.INVALID, false
+		}
+		return types.add_array(tt, elem, arr_len), true
 	}
 	if te.kind == .Slice {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
@@ -5110,6 +5188,44 @@ synth_name :: proc(prefix: string, n: int) -> string {
 }
 
 @(private)
+push_loop_labels :: proc(c: ^Checker, label: string) {
+	if label != "" {
+		append(&c.loop_labels, label)
+		append(&c.break_labels, label)
+	}
+}
+
+@(private)
+pop_loop_labels :: proc(c: ^Checker, label: string) {
+	if label != "" {
+		resize(&c.loop_labels, len(c.loop_labels) - 1)
+		resize(&c.break_labels, len(c.break_labels) - 1)
+	}
+}
+
+@(private)
+push_switch_label :: proc(c: ^Checker, label: string) {
+	if label != "" {
+		append(&c.break_labels, label)
+	}
+}
+
+@(private)
+pop_switch_label :: proc(c: ^Checker, label: string) {
+	if label != "" {
+		resize(&c.break_labels, len(c.break_labels) - 1)
+	}
+}
+
+@(private)
+find_label_in :: proc(stack: [dynamic]string, name: string) -> bool {
+	for l in stack {
+		if l == name { return true }
+	}
+	return false
+}
+
+@(private)
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	#partial switch stmt.kind {
 	case .Var_Decl:
@@ -5671,11 +5787,14 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				if len(stmt.names) == 2 {
 					fs.value_local = declare_map_var(c, stmt.names[1], stmt.name_positions[1], types.elem_of(&c.program.types, probe.type))
 				}
+				fs.label = stmt.label
+				push_loop_labels(c, stmt.label)
 				c.loop_depth += 1
 				c.break_depth += 1
 				body, body_ok := check_block(c, stmt.body)
 				c.break_depth -= 1
 				c.loop_depth -= 1
+				pop_loop_labels(c, stmt.label)
 				scopes_pop(&c.scopes)
 				if !body_ok {
 					return nil, false
@@ -5728,6 +5847,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				loop_body[2 + bi] = bs
 			}
 			loop := synth_stmt(.For, pos)
+			loop.label = stmt.label
 			loop.body = loop_body
 			block := synth_stmt(.Block, pos)
 			block.body = make([]^ast.Stmt, 1)
@@ -5788,6 +5908,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				loop_body[lbi + bi] = bs
 			}
 			loop := synth_stmt(.For, pos)
+			loop.label = stmt.label
 			loop.init = idx_init
 			loop.cond = cond_expr
 			loop.post = post
@@ -5847,11 +5968,14 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			s.post = post_stmt
 		}
 
+		s.label = stmt.label
+		push_loop_labels(c, stmt.label)
 		c.loop_depth += 1
 		c.break_depth += 1
 		body, body_ok := check_block(c, stmt.body)
 		c.break_depth -= 1
 		c.loop_depth -= 1
+		pop_loop_labels(c, stmt.label)
 		scopes_pop(&c.scopes)
 		if !body_ok {
 			return nil, false
@@ -5915,6 +6039,8 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			s.expr = tag
 		}
 
+		s.label = stmt.label
+		push_switch_label(c, stmt.label)
 		c.break_depth += 1
 		cases := make([dynamic]checked.Switch_Case, 0, len(stmt.cases))
 		has_default := false
@@ -6020,6 +6146,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			append(&cases, cc)
 		}
 		c.break_depth -= 1
+		pop_switch_label(c, stmt.label)
 		if !cases_ok {
 			for cc in cases {
 				delete(cc.values)
@@ -6045,14 +6172,26 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			diag.add(c.diags, stmt.pos, "'break' is only allowed inside a loop or switch")
 			return nil, false
 		}
-		return new_stmt(c, .Break, stmt.pos), true
+		if stmt.name != "" && !find_label_in(c.break_labels, stmt.name) {
+			diag.add(c.diags, stmt.pos, "unknown loop label '%s'", stmt.name)
+			return nil, false
+		}
+		bs := new_stmt(c, .Break, stmt.pos)
+		bs.label = stmt.name
+		return bs, true
 
 	case .Continue:
 		if c.loop_depth == 0 {
 			diag.add(c.diags, stmt.pos, "'continue' is only allowed inside a loop")
 			return nil, false
 		}
-		return new_stmt(c, .Continue, stmt.pos), true
+		if stmt.name != "" && !find_label_in(c.loop_labels, stmt.name) {
+			diag.add(c.diags, stmt.pos, "unknown loop label '%s'", stmt.name)
+			return nil, false
+		}
+		cs := new_stmt(c, .Continue, stmt.pos)
+		cs.label = stmt.name
+		return cs, true
 
 	case .Using:
 		base := check_expr(c, stmt.expr, false)
@@ -6237,6 +6376,13 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	if !valid {
 		checked.destroy_program(&program)
 		return {}, false
+	}
+
+	program.types.array_len_consts = make(map[string]int)
+	for &cd in file.consts {
+		if v, vok := eval_array_len_expr(cd.expr, &program.types.array_len_consts); vok {
+			program.types.array_len_consts[cd.name] = v
+		}
 	}
 
 	// Struct placeholders first, then DFS layout so pointers to later structs work
@@ -6477,8 +6623,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index})
 			}
 		} else if apd.return_type != nil {
+			if apd.return_type.name == "never" {
+				cp.is_never = true
+			}
 			rtype, rtype_ok := resolve_type_expr(&program.types, apd.return_type, diags, "return type")
-			if !rtype_ok || rtype == types.VOID {
+			if !rtype_ok || (rtype == types.VOID && apd.return_type.name != "never") {
 				valid = false
 				rtype = types.INVALID
 			}
@@ -6996,7 +7145,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			append(&c.procedure.stmts, cs)
 		}
 
-		if c.ok && len(c.procedure.returns) > 0 && !sequence_always_returns(c.procedure.stmts[:]) {
+		if c.ok && len(c.procedure.returns) > 0 && !c.procedure.is_never && !sequence_always_returns(c.procedure.stmts[:]) {
 			diag.add(diags, apd.end_pos, "missing return statement in procedure '%s'", apd.name)
 			c.ok = false
 		}

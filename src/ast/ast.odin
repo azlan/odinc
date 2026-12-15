@@ -14,6 +14,7 @@ Type_Expr :: struct {
 	elem: ^Type_Expr,
 	key_elem: ^Type_Expr,
 	array_len: int,
+	array_len_name: string,
 	proc_params: []Param,
 	proc_returns: []Param,
 	type_args: []^Type_Expr,
@@ -61,6 +62,7 @@ Stmt :: struct {
 	pos: int,
 	name: string,
 	name_pos: int,
+	label: string,
 	// Multi-name local declaration (`a, b := ...` / `a, b: T = ...`).
 	// Single-name declarations continue to use name/name_pos.
 	names: []string,
