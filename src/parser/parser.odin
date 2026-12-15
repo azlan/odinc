@@ -740,7 +740,7 @@ parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param
 is_assignment_token :: proc(kind: lexer.Token_Kind) -> bool {
 	#partial switch kind {
 	case .Assign, .Plus_Equals, .Minus_Equals, .Star_Equals, .Slash_Equals, .Percent_Equals,
-	     .Amp_Equals, .Pipe_Equals, .Caret_Equals:
+	     .Amp_Equals, .Pipe_Equals, .Caret_Equals, .Amp_Tilde_Equals, .Lt_Lt_Equals, .Gt_Gt_Equals:
 		return true
 	}
 	return false
@@ -756,6 +756,9 @@ assign_op_from_token :: proc(kind: lexer.Token_Kind) -> (ast.Assign_Op, bool) {
 	case .Slash_Equals:   return .Quo, true
 	case .Percent_Equals: return .Rem, true
 	case .Amp_Equals:     return .And, true
+	case .Amp_Tilde_Equals: return .AndNot, true
+	case .Lt_Lt_Equals: return .Shl, true
+	case .Gt_Gt_Equals: return .Shr, true
 	case .Pipe_Equals:    return .Or, true
 	case .Caret_Equals:   return .Xor, true
 	}
@@ -789,6 +792,8 @@ is_binary_op :: proc(kind: lexer.Token_Kind) -> (op: ast.Binary_Op, prec: int, o
 		return .Xor, 5, true
 	case .Amp:
 		return .And, 6, true
+	case .Amp_Tilde:
+		return .AndNot, 6, true
 	case .Plus:
 		return .Add, 8, true
 	case .Minus:
@@ -799,6 +804,10 @@ is_binary_op :: proc(kind: lexer.Token_Kind) -> (op: ast.Binary_Op, prec: int, o
 		return .Quo, 9, true
 	case .Percent:
 		return .Rem, 9, true
+	case .Lt_Lt:
+		return .Shl, 9, true
+	case .Gt_Gt:
+		return .Shr, 9, true
 	}
 	return .Add, 0, false
 }
@@ -3353,6 +3362,51 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 
 	case .LParen:
+		{
+			type_end := scan_type_tokens(p, p.at + 1)
+			is_cast := false
+			if type_end + 1 < len(p.tokens) && p.tokens[type_end].kind == .RParen {
+				first_kind := p.tokens[p.at + 1].kind
+				obvious_type := false
+				#partial switch first_kind {
+				case .Caret, .LBracket, .Kw_Proc, .Kw_Struct, .Kw_Enum, .Kw_Union, .Kw_Distinct, .Hash, .Dollar:
+					obvious_type = true
+				case .Ident:
+					type_name := text_of(file, p.tokens[p.at + 1])
+					switch type_name {
+					case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "uint", "uintptr", "byte", "rune", "bool", "string", "cstring", "f32", "f64", "complex64", "complex128", "typeid", "any", "rawptr", "context", "Context", "Source_Code_Location", "never":
+						obvious_type = true
+					case:
+						if len(type_name) > 0 && type_name[0] >= 'A' && type_name[0] <= 'Z' {
+							obvious_type = true
+						}
+					}
+				}
+				if obvious_type {
+					#partial switch p.tokens[type_end + 1].kind {
+					case .LParen, .Ident, .Int_Lit, .Float_Lit, .String_Lit, .Char_Lit, .Minus, .Bang, .Tilde, .Amp, .LBracket, .LBrace, .Hash, .Kw_True, .Kw_False, .Kw_Nil:
+						is_cast = true
+					}
+				}
+			}
+			if is_cast {
+				advance(p) // '('
+				te, te_ok := parse_type_expr(p, file)
+				if !te_ok {
+					return nil, false
+				}
+				if _, close_ok := expect(p, .RParen); !close_ok {
+					return nil, false
+				}
+				operand, operand_ok := parse_unary(p, file)
+				if !operand_ok {
+					return nil, false
+				}
+				node := new(ast.Expr)
+				node^ = ast.Expr{kind = .Cast, pos = tok.pos, left = operand, type_expr = te}
+				return node, true
+			}
+		}
 		advance(p)
 		expr, expr_ok := parse_expr_nested(p, file)
 		if !expr_ok {

@@ -85,6 +85,12 @@ Token_Kind :: enum {
 	Amp_Equals,
 	Pipe_Equals,
 	Caret_Equals,
+	Amp_Tilde,
+	Amp_Tilde_Equals,
+	Lt_Lt,
+	Gt_Gt,
+	Lt_Lt_Equals,
+	Gt_Gt_Equals,
 }
 
 Token :: struct {
@@ -170,6 +176,12 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Slash_Equals:   return "'/='"
 	case .Percent_Equals: return "'%='"
 	case .Amp_Equals:     return "'&='"
+	case .Amp_Tilde:      return "'&~'"
+	case .Amp_Tilde_Equals: return "'&~='"
+	case .Lt_Lt:          return "'<<'"
+	case .Gt_Gt:          return "'>>'"
+	case .Lt_Lt_Equals:   return "'<<='"
+	case .Gt_Gt_Equals:   return "'>>='"
 	case .Pipe_Equals:    return "'|='"
 	case .Caret_Equals:   return "'^='"
 	}
@@ -334,6 +346,15 @@ scan_token :: proc(l: ^Lexer) -> Token {
 		return scan_char(l)
 	}
 
+	if (c == '<' || c == '>') && l.pos + 2 < len(text) && text[l.pos + 1] == c && text[l.pos + 2] == '=' {
+		l.pos += 3
+		return Token{kind = .Lt_Lt_Equals if c == '<' else .Gt_Gt_Equals, pos = start, end = l.pos}
+	}
+	if c == '&' && l.pos + 2 < len(text) && text[l.pos + 1] == '~' && text[l.pos + 2] == '=' {
+		l.pos += 3
+		return Token{kind = .Amp_Tilde_Equals, pos = start, end = l.pos}
+	}
+
 	// Two-character operators.
 	if l.pos + 1 < len(text) {
 		next := text[l.pos + 1]
@@ -348,11 +369,11 @@ scan_token :: proc(l: ^Lexer) -> Token {
 		case '!':
 			if next == '=' { two = .Ne }
 		case '<':
-			if next == '=' { two = .Le }
+			if next == '=' { two = .Le } else if next == '<' { two = .Lt_Lt }
 		case '>':
-			if next == '=' { two = .Ge }
+			if next == '=' { two = .Ge } else if next == '>' { two = .Gt_Gt }
 		case '&':
-			if next == '&' { two = .AndAnd } else if next == '=' { two = .Amp_Equals }
+			if next == '&' { two = .AndAnd } else if next == '=' { two = .Amp_Equals } else if next == '~' { two = .Amp_Tilde }
 		case '|':
 			if next == '|' { two = .OrOr } else if next == '=' { two = .Pipe_Equals }
 		case '+':

@@ -643,7 +643,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 
 		switch e.binary_op {
-		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor:
+		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr:
 			if e.binary_op == .Add && left.type == types.STRING && right.type == types.STRING {
 				concatenated := make([]u8, len(left.string_bytes) + len(right.string_bytes))
 				copy(concatenated, left.string_bytes)
@@ -665,6 +665,22 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a * b)}, true
 				case .And:
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a & b)}, true
+				case .AndNot:
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a & ~b)}, true
+				case .Shl, .Shr:
+					if i64(b) < 0 || b >= 64 {
+						diag.add(env.diags, e.pos, "shift amount out of range in constant expression")
+						return {}, false
+					}
+					shifted: u64
+					if e.binary_op == .Shl {
+						shifted = a << u8(b)
+					} else if signed {
+						shifted = u64(i64(a) >> u8(b))
+					} else {
+						shifted = a >> u8(b)
+					}
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, shifted)}, true
 				case .Or:
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a | b)}, true
 				case .Xor:
@@ -716,7 +732,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						return {}, false
 					}
 					return Const_Value{type = left.type, float_value = left.float_value / right.float_value}, true
-				case .Rem, .And, .Or, .Xor:
+				case .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr:
 					diag.add(env.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
 					return {}, false
 				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr, .In:
@@ -933,6 +949,45 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 		diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 		return {}, false
+
+	case .Cast:
+	{
+		target, target_ok := resolve_type_arg(env.tt, e, env.diags, "cast")
+		if !target_ok {
+			return {}, false
+		}
+		operand, operand_ok := const_eval_expr(env, e.left, false)
+		if !operand_ok {
+			return {}, false
+		}
+		tk := types.kind_of(env.tt, target)
+		ak := types.kind_of(env.tt, operand.type)
+		if types.is_integer_kind(tk) {
+			if ak == .F32 || ak == .F64 {
+				return Const_Value{type = target, int_value = wrap_int_value(env.tt, target, u64(i64(operand.float_value)))}, true
+			}
+			if types.is_integer_kind(ak) || ak == .Typeid {
+				return Const_Value{type = target, int_value = wrap_int_value(env.tt, target, operand.int_value)}, true
+			}
+		}
+		if tk == .F32 || tk == .F64 {
+			fv: f64
+			if ak == .F32 || ak == .F64 {
+				fv = operand.float_value
+			} else if types.is_integer_kind(ak) {
+				fv = f64(i64(operand.int_value))
+			} else {
+				diag.add(env.diags, e.pos, "cannot cast constant to %s", type_name(env.tt, target))
+				return {}, false
+			}
+			if tk == .F32 {
+				fv = f64(f32(fv))
+			}
+			return Const_Value{type = target, float_value = fv}, true
+		}
+		diag.add(env.diags, e.pos, "cannot cast constant of type %s to %s", type_name(env.tt, operand.type), type_name(env.tt, target))
+		return {}, false
+	}
 
 	case .Field:
 		if e.left != nil && e.left.kind == .Ident && env.enums != nil {
@@ -3224,6 +3279,57 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		copy(out.string_bytes, e.loc_file)
 		return out
 
+	case .Cast:
+	{
+		target, target_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "cast type")
+		if !target_ok {
+			return nil
+		}
+		operand := check_expr(c, e.left, false)
+		if operand == nil {
+			return nil
+		}
+		tk := types.kind_of(&c.program.types, target)
+		ak := types.kind_of(&c.program.types, operand.type)
+		if tk == .CString && ak == .String {
+			out := new_expr(c)
+			out.kind = .To_CString
+			out.type = target
+			out.pos = e.pos
+			out.left = operand
+			return out
+		}
+		if tk == .String && ak == .CString {
+			out := new_expr(c)
+			out.kind = .Conversion
+			out.type = target
+			out.pos = e.pos
+			out.left = operand
+			return out
+		}
+		valid_cast_kind := proc(k: types.Kind) -> bool {
+			return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice
+		}
+		if (types.is_integer_kind(ak) || ak == .F32 || ak == .F64) && (types.is_integer_kind(tk) || tk == .F32 || tk == .F64) {
+			out := new_expr(c)
+			out.kind = .Conversion
+			out.type = target
+			out.pos = e.pos
+			out.left = operand
+			return out
+		}
+		if types.size_of(&c.program.types, operand.type) == types.size_of(&c.program.types, target) && valid_cast_kind(ak) && valid_cast_kind(tk) {
+			out := new_expr(c)
+			out.kind = .Transmute
+			out.type = target
+			out.pos = e.pos
+			out.left = operand
+			return out
+		}
+		diag.add(c.diags, e.pos, "cannot cast %s to %s", type_name(&c.program.types, operand.type), type_name(&c.program.types, target))
+		return nil
+	}
+
 	case .Spread:
 		diag.add(c.diags, e.pos, "spread argument is only allowed in a variadic procedure call")
 		return nil
@@ -3337,7 +3443,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			out.type = left.type
-		case .Rem, .And, .Or, .Xor:
+		case .Shl, .Shr:
+			if !types.is_integer(&c.program.types, left.type) || !types.is_integer(&c.program.types, right.type) {
+				diag.add(c.diags, e.pos, "shift requires integer operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+				return nil
+			}
+			out.type = left.type
+		case .Rem, .And, .Or, .Xor, .AndNot:
 			is_bitset_op := types.kind_of(&c.program.types, left.type) == .Bit_Set && left.type == right.type && e.binary_op != .Rem
 			simd_elem2 := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
 			is_simd_bit_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && e.binary_op != .Rem && (types.is_integer(&c.program.types, simd_elem2) || (types.kind_of(&c.program.types, simd_elem2) == .Bool && (e.binary_op == .And || e.binary_op == .Or)))
@@ -5484,6 +5596,9 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				case .And: bin.binary_op = .And
 				case .Or: bin.binary_op = .Or
 				case .Xor: bin.binary_op = .Xor
+				case .AndNot: bin.binary_op = .AndNot
+				case .Shl: bin.binary_op = .Shl
+				case .Shr: bin.binary_op = .Shr
 				case: bin.binary_op = .Add
 				}
 				bin.left = lhs
@@ -5536,8 +5651,8 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
 			simd_elem3 := types.elem_of(&c.program.types, lhs.type) if types.is_simd(&c.program.types, lhs.type) else types.INVALID
-			is_simd_compound := types.is_simd(&c.program.types, lhs.type) && lhs.type == rhs.type && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && (types.is_float(&c.program.types, simd_elem3) || types.is_integer(&c.program.types, simd_elem3)) || (stmt.assign_op == .Quo && types.is_float(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor) && types.is_integer(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, simd_elem3) == .Bool))
-			valid_operand := lhs.type == rhs.type && (types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Xor)) || is_simd_compound)
+			is_simd_compound := types.is_simd(&c.program.types, lhs.type) && lhs.type == rhs.type && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && (types.is_float(&c.program.types, simd_elem3) || types.is_integer(&c.program.types, simd_elem3)) || (stmt.assign_op == .Quo && types.is_float(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot) && types.is_integer(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, simd_elem3) == .Bool))
+			valid_operand := lhs.type == rhs.type && (types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound)
 			if !valid_operand {
 				diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
 				return nil, false

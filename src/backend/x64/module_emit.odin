@@ -1263,7 +1263,7 @@ emit_compound_op :: proc(e: ^Emitter, op: checked.Assign_Op, kind: types.Kind) {
 			and_r64_r64(e, .RAX, .RCX)
 		case .Xor:
 			xor_r64_r64(e, .RAX, .RCX)
-		case .Sub:
+		case .Sub, .AndNot:
 			mov_r64_imm64(e, .RDX, ~u64(0))
 			xor_r64_r64(e, .RDX, .RCX)
 			and_r64_r64(e, .RAX, .RDX)
@@ -1304,6 +1304,20 @@ emit_compound_op :: proc(e: ^Emitter, op: checked.Assign_Op, kind: types.Kind) {
 		emit_normalize_rax(e, kind)
 	case .And:
 		and_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
+	case .AndNot:
+		not_r64(e, .RCX)
+		and_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
+	case .Shl:
+		shl_r64_cl(e, .RAX)
+		emit_normalize_rax(e, kind)
+	case .Shr:
+		if signed {
+			sar_r64_cl(e, .RAX)
+		} else {
+			shr_r64_cl(e, .RAX)
+		}
 		emit_normalize_rax(e, kind)
 	case .Or:
 		or_r64_r64(e, .RAX, .RCX)
@@ -2509,6 +2523,9 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 		case .Sub: sub_r64_r64(e, .RAX, .RCX)
 		case .Mul: imul_r64_r64(e, .RAX, .RCX)
 		case .And: and_r64_r64(e, .RAX, .RCX)
+		case .AndNot:
+			not_r64(e, .RCX)
+			and_r64_r64(e, .RAX, .RCX)
 		case .Or: or_r64_r64(e, .RAX, .RCX)
 		case .Xor: xor_r64_r64(e, .RAX, .RCX)
 		case:
@@ -3764,7 +3781,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_expr(p, expr.right)
 			bind_label(p, end)
 
-		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor,
+		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr,
 		     .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 			emit_expr(p, expr.left)
 			push_rax(p)
@@ -3805,11 +3822,25 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			case .And:
 				and_r64_r64(e, .RAX, .RCX)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+			case .AndNot:
+				not_r64(e, .RCX)
+				and_r64_r64(e, .RAX, .RCX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Or:
 				or_r64_r64(e, .RAX, .RCX)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Xor:
 				xor_r64_r64(e, .RAX, .RCX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+			case .Shl:
+				shl_r64_cl(e, .RAX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+			case .Shr:
+				if int_signed {
+					sar_r64_cl(e, .RAX)
+				} else {
+					shr_r64_cl(e, .RAX)
+				}
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 				cmp_r64_r64(e, .RAX, .RCX)
@@ -4093,6 +4124,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			case .And: op = .And
 			case .Or: op = .Or
 			case .Xor: op = .Xor
+			case .AndNot: op = .AndNot
 			case:
 			}
 			emit_lvalue_addr(p, stmt.lhs)

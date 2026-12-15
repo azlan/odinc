@@ -556,6 +556,12 @@ shl_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 	append(&e.code, 0x48, 0xD3, 0xE0 | (u8(dst) & 0x07))
 }
 
+// sar r64, cl (arithmetic)
+sar_r64_cl :: proc(e: ^Emitter, dst: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0x48, 0xD3, 0xF8 | (u8(dst) & 0x07))
+}
+
 // shr r64, cl (logical)
 shr_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)

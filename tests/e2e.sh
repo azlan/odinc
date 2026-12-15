@@ -4056,6 +4056,45 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run andnot_operator 42 'package main
+main :: proc() -> int {
+	a := 0xFF
+	b := a &~ 0x0F
+	if b != 0xF0 { return 1 }
+	c := 0b1100 &~ 0b1010
+	if c != 0b0100 { return 2 }
+	x := 0xFF
+	x &~= 0x0F
+	if x != 0xF0 { return 3 }
+	s: bit_set[0..<8]
+	s += {0, 1, 2, 3}
+	s &~= {1, 3}
+	if !(0 in s) || (1 in s) || (3 in s) || !(2 in s) { return 4 }
+	v := #simd[4]i32{0xFF, 0xFF, 0, 7}
+	w := v &~ #simd[4]i32{0x0F, 0xFF, 0, 3}
+	wa := transmute([4]i32, w)
+	if wa[0] != 0xF0 || wa[1] != 0 || wa[3] != 4 { return 5 }
+	return 42
+}'
+
+build_and_run shift_operators 42 'package main
+main :: proc() -> int {
+	if (1 << 2 + 1) != 5 { return 1 }
+	if (8 >> 1 + 1) != 5 { return 2 }
+	if (-8 >> 1) != -4 { return 3 }
+	if int(u8(255) >> 4) != 15 { return 4 }
+	x := 1
+	x <<= 5
+	if x != 32 { return 5 }
+	x >>= 2
+	if x != 8 { return 6 }
+	y := -16
+	y >>= 2
+	if y != -4 { return 7 }
+	if (0xF0 >> 4) != 15 { return 8 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
