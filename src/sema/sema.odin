@@ -269,6 +269,14 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.COMPLEX64, true
 	case "complex128":
 		return types.COMPLEX128, true
+	case "complex32":
+		return types.COMPLEX64, true
+	case "quaternion64":
+		return types.QUAT64, true
+	case "quaternion128":
+		return types.QUAT128, true
+	case "quaternion256":
+		return types.QUAT256, true
 	case "context", "Context":
 		return types.CONTEXT, true
 	case "rawptr":
@@ -3039,6 +3047,14 @@ count_procs_named :: proc(program: ^checked.Program, name: string) -> int {
 
 @(private)
 arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int {
+	if arg.kind == .Local && arg.local >= 0 && c.procedure != nil && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref && types.kind_of(&c.program.types, arg.type) == .Pointer {
+		saved_ty_ac := arg.type
+		arg.type = types.elem_of(&c.program.types, arg.type)
+		sc_ac := arg_compat_score(c, arg, want)
+		arg.type = saved_ty_ac
+		return sc_ac
+	}
+
 	if arg.type == want {
 		return 0
 	}
@@ -6068,6 +6084,14 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 	}
+	if types.is_distinct(tt, expr.type) && types.elem_of(tt, expr.type) == want {
+		expr.type = want
+		return true
+	}
+	if types.is_distinct(tt, want) && types.elem_of(tt, want) == expr.type {
+		expr.type = want
+		return true
+	}
 	if types.is_distinct(tt, want) {
 		if expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(tt, want) && int_literal_fits_type(tt, expr.int_value, want) {
 			expr.type = want
@@ -7202,7 +7226,7 @@ diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.p
 				if left.type != right.type && left_kind == .Procedure && types.kind_of(&c.program.types, right.type) == .Procedure {
 					coerce_expr(c, right, left.type)
 				}
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Union) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256) {
 diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -8473,6 +8497,50 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			}
 		}
+		if (e.left != nil && e.left.kind == .Ident || e.name != "") && c.const_env != nil {
+			ci_bs_name := e.left.name if e.left != nil && e.left.kind == .Ident else e.name
+			if ci_bs := find_const(c.const_env, ci_bs_name); ci_bs >= 0 {
+				decl_bs := c.const_env.entries[ci_bs].decl
+				if decl_bs.expr != nil && decl_bs.expr.kind == .Ident {
+					if c.proc_groups != nil {
+						for &g_bs in c.proc_groups^ {
+							if g_bs.name == decl_bs.expr.name || same_base_name(g_bs.name, decl_bs.expr.name) {
+								e.name = g_bs.name
+								e.left = nil
+								break
+							}
+						}
+					}
+					if e.left != nil || e.name == ci_bs_name {
+						cur_bs := decl_bs.expr.name
+						for hop_bs in 0 ..< 4 {
+							if find_generic_template(c, cur_bs) >= 0 || find_proc(c.program, cur_bs) >= 0 || strings_contains(cur_bs, "__builtin$") {
+								e.name = cur_bs
+								e.left = nil
+								break
+							}
+							if c.proc_groups != nil {
+								matched_grp_bs := false
+								for &g2_bs in c.proc_groups^ {
+									if g2_bs.name == cur_bs || same_base_name(g2_bs.name, cur_bs) {
+										e.name = g2_bs.name
+										e.left = nil
+										matched_grp_bs = true
+										break
+									}
+								}
+								if matched_grp_bs { break }
+							}
+							ci2_bs := find_const(c.const_env, cur_bs)
+							if ci2_bs < 0 { break }
+							d2_bs := c.const_env.entries[ci2_bs].decl
+							if d2_bs.expr == nil || d2_bs.expr.kind != .Ident { break }
+							cur_bs = d2_bs.expr.name
+						}
+					}
+				}
+			}
+		}
 		if e.left != nil && e.left.kind == .Ident && find_proc(c.program, e.left.name) >= 0 {
 			e.name = e.left.name
 			e.left = nil
@@ -9554,6 +9622,14 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			arg := check_expr(c, e.args[0], false)
 			if arg == nil {
 				return nil
+			}
+			if arg.kind == .Local && arg.local >= 0 && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref && types.kind_of(&c.program.types, arg.type) == .Pointer {
+				deref_arg := new_expr(c)
+				deref_arg.kind = .Deref
+				deref_arg.pos = arg.pos
+				deref_arg.left = arg
+				deref_arg.type = types.elem_of(&c.program.types, arg.type)
+				arg = deref_arg
 			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
 			if !types.is_complex(&c.program.types, arg.type) && arg_kind != .Quaternion64 && arg_kind != .Quaternion128 && arg_kind != .Quaternion256 {
@@ -11101,6 +11177,14 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 				if arg == nil {
 					return nil
 				}
+				if arg.kind == .Local && arg.local >= 0 && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref && types.kind_of(&c.program.types, arg.type) == .Pointer {
+					deref_arg2 := new_expr(c)
+					deref_arg2.kind = .Deref
+					deref_arg2.pos = arg.pos
+					deref_arg2.left = arg
+					deref_arg2.type = types.elem_of(&c.program.types, arg.type)
+					arg = deref_arg2
+				}
 				arg_kind := types.kind_of(&c.program.types, arg.type)
 				if target_type == types.STRING && arg_kind == .CString {
 					out := new_expr(c)
@@ -11633,7 +11717,11 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 		if probe == nil {
 			return {}, false
 		}
-		if types.kind_of(&c.program.types, probe.left.type) == .Map {
+		probe_map_type := probe.left.type
+		if types.kind_of(&c.program.types, probe_map_type) == .Pointer {
+			probe_map_type = types.elem_of(&c.program.types, probe_map_type)
+		}
+		if types.kind_of(&c.program.types, probe_map_type) == .Map {
 			if count != 2 {
 				diag.add(c.diags, pos, "%s mismatch: map index provides 2 values, got %d target(s)", label, count)
 				return {}, false
@@ -12041,7 +12129,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			declared_type = t
 		}
 		if stmt.name != "_" && scopes_lookup_current(&c.scopes, stmt.name) {
-			diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.name)
+diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.name)
 			return nil, false
 		}
 		if stmt.expr == nil || (stmt.expr.kind == .Uninitialized && declared_type != types.INVALID) {
@@ -12284,6 +12372,14 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 		s.lhs = lhs
 		s.assign_op = checked.Assign_Op(stmt.assign_op)
 		s.expr = rhs
+		if lhs.kind == .Local && lhs.local >= 0 && lhs.local < len(c.procedure.locals) && c.procedure.locals[lhs.local].is_ref && types.kind_of(&c.program.types, lhs.type) == .Pointer && rhs.type != types.elem_of(&c.program.types, lhs.type) {
+			curl_elem_ra := types.elem_of(&c.program.types, lhs.type)
+			if types.is_integer(&c.program.types, curl_elem_ra) {
+				if cv_ra, cv_ra_ok := checked_const_int_value(rhs); cv_ra_ok && int_literal_fits_type(&c.program.types, cv_ra, curl_elem_ra) {
+					coerce_expr(c, rhs, curl_elem_ra)
+				}
+			}
+		}
 		if lhs.kind == .Local && lhs.local >= 0 && lhs.local < len(c.procedure.locals) && c.procedure.locals[lhs.local].is_ref && types.kind_of(&c.program.types, lhs.type) == .Pointer && rhs.type == types.elem_of(&c.program.types, lhs.type) {
 			saved_lhs2 := lhs^
 			deref_lhs2 := new_expr(c)
@@ -12780,7 +12876,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				skip_bs.body = skip_body_bs
 				prepend_bs := 2
 				if len(stmt.names) == 2 { prepend_bs = 3 }
-				loop_body_bs := make([]^ast.Stmt, len(stmt.body) + prepend_bs)
+				loop_body_bs := make([]^ast.Stmt, prepend_bs + 1)
 				lbi_bs := 0
 				if len(stmt.names) == 2 {
 					index_decl_bs := synth_stmt(.Var_Decl, stmt.name_positions[1])
@@ -12798,9 +12894,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				lbi_bs += 1
 				loop_body_bs[lbi_bs] = skip_bs
 				lbi_bs += 1
-				for bs_bs, bi_bs in stmt.body {
-					loop_body_bs[lbi_bs + bi_bs] = bs_bs
-				}
+				inner_blk_bs := synth_stmt(.Block, pos)
+				inner_blk_bs.body = stmt.body
+				loop_body_bs[lbi_bs] = inner_blk_bs
 				loop_bs := synth_stmt(.For, pos)
 				loop_bs.label = stmt.label
 				loop_bs.init = idx_init_bs
@@ -12850,12 +12946,12 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			if_body := make([]^ast.Stmt, 1)
 			if_body[0] = brk
 			if_stmt.body = if_body
-			loop_body := make([]^ast.Stmt, len(stmt.body) + 2)
+			loop_body := make([]^ast.Stmt, 3)
 			loop_body[0] = bind
 			loop_body[1] = if_stmt
-			for bs, bi in stmt.body {
-				loop_body[2 + bi] = bs
-			}
+			inner_blk_it := synth_stmt(.Block, pos)
+			inner_blk_it.body = stmt.body
+			loop_body[2] = inner_blk_it
 			loop := synth_stmt(.For, pos)
 			loop.label = stmt.label
 			loop.body = loop_body
@@ -12946,7 +13042,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			post.lhs = synth_ident(idx_name, pos)
 			post.expr = synth_int(1, pos)
 			prepend_count := 2 if len(stmt.names) == 2 else 1
-			loop_body := make([]^ast.Stmt, len(stmt.body) + prepend_count)
+			loop_body := make([]^ast.Stmt, prepend_count + 1)
 			lbi := 0
 			if len(stmt.names) == 2 {
 				index_decl := synth_stmt(.Var_Decl, stmt.name_positions[1])
@@ -12992,9 +13088,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			loop_body[lbi] = value_decl
 			lbi += 1
-			for bs, bi in stmt.body {
-				loop_body[lbi + bi] = bs
-			}
+			inner_blk_coll := synth_stmt(.Block, pos)
+			inner_blk_coll.body = stmt.body
+			loop_body[lbi] = inner_blk_coll
 			loop := synth_stmt(.For, pos)
 			loop.label = stmt.label
 			loop.init = idx_init

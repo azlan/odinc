@@ -4869,7 +4869,7 @@ case .Complex_Construct:
 			emit_union_equality(p, expr)
 			break
 		}
-		if (expr.binary_op == .Eq || expr.binary_op == .Ne) && (types.kind_of(&p.m.program.types, expr.left.type) == .Array || types.kind_of(&p.m.program.types, expr.right.type) == .Array) {
+		if (expr.binary_op == .Eq || expr.binary_op == .Ne) && (types.kind_of(&p.m.program.types, expr.left.type) == .Array || types.kind_of(&p.m.program.types, expr.right.type) == .Array || types.is_quaternion(&p.m.program.types, expr.left.type) || types.is_quaternion(&p.m.program.types, expr.right.type)) {
 			emit_array_equality(p, expr)
 			break
 		}
@@ -5367,9 +5367,9 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 emit_array_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
-	left_is_arr := types.kind_of(tt, expr.left.type) == .Array
+	left_is_arr := types.kind_of(tt, expr.left.type) == .Array || types.is_quaternion(tt, expr.left.type)
 	arr_type := expr.left.type if left_is_arr else expr.right.type
-	other_is_arr := types.kind_of(tt, expr.right.type) == .Array if left_is_arr else false
+	other_is_arr := (types.kind_of(tt, expr.right.type) == .Array || types.is_quaternion(tt, expr.right.type)) if left_is_arr else false
 	size_ae := types.size_of(tt, arr_type)
 	if left_is_arr {
 		emit_expr(p, expr.left)

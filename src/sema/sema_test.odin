@@ -364,7 +364,7 @@ main :: proc() -> int {
 	mixed_call := main_p.stmts[5].expr
 	testing.expect_value(t, len(mixed_call.args), 5)
 	testing.expect_value(t, mixed_call.args[1].type, types.INT)
-	testing.expect_value(t, mixed_call.args[3].type, types.U8)
+	testing.expect_value(t, mixed_call.args[3].type, types.I32)
 	testing.expect_value(t, mixed_call.args[4].type, types.BOOL)
 
 	many_call := main_p.stmts[6].expr
