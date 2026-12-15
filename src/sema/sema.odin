@@ -10985,6 +10985,14 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				}
 			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
+			if arg_kind == .Bit_Set {
+				out := new_expr(c)
+				out.kind = .Int_Literal
+				out.type = types.INT
+				out.pos = e.pos
+				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
+				return out
+			}
 			if arg_kind == .Array || arg_kind == .Simd {
 				out := new_expr(c)
 				out.kind = .Int_Literal
@@ -12627,6 +12635,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		counter := c.iter_counter
 		call_checked: ^checked.Expr = nil
 		iter_is_string := false
+		probe_ty_outer: types.ID = types.INVALID
 		nret := 0
 		if stmt.expr.kind == .Call {
 			call_checked = check_expr_impl(c, stmt.expr, false, true)
@@ -12642,6 +12651,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 		} else {
 			probe := check_expr(c, stmt.expr, false)
+			if probe != nil { probe_ty_outer = probe.type }
 			if probe != nil {
 				probe_ty_is := probe.type
 				if types.kind_of(&c.program.types, probe_ty_is) == .Pointer {
@@ -12700,6 +12710,109 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				return fs, true
 			}
 			nret = 1
+		}
+		// Bit-set iteration desugar: for idx in 0..<nbits { if elem(idx) not_in set { continue } ... }
+		{
+			bs_type_1: types.ID = types.INVALID
+			if stmt.expr.kind == .Call {
+				if nret == 1 && call_checked != nil {
+					crt_1 := call_return_type_at(c, call_checked, 0)
+					bt_1 := crt_1
+					for types.is_distinct(&c.program.types, bt_1) {
+						bt_1 = types.elem_of(&c.program.types, bt_1)
+					}
+					if types.kind_of(&c.program.types, bt_1) == .Bit_Set {
+						bs_type_1 = bt_1
+					}
+				}
+			} else {
+				bt_2 := probe_ty_outer
+				for types.is_distinct(&c.program.types, bt_2) {
+					bt_2 = types.elem_of(&c.program.types, bt_2)
+				}
+				if types.kind_of(&c.program.types, bt_2) == .Bit_Set {
+					bs_type_1 = bt_2
+				}
+			}
+			if bs_type_1 != types.INVALID {
+				elem_bs := types.bitset_elem(&c.program.types, bs_type_1)
+				nbits_bs := types.info_of(&c.program.types, bs_type_1).array_len
+				iter_name_bs := synth_name("__bsiter_", counter)
+				idx_name_bs := synth_name("__bsidx_", counter)
+				iter_decl_bs := synth_stmt(.Var_Decl, pos)
+				iter_decl_bs.name = iter_name_bs
+				iter_decl_bs.name_pos = pos
+				iter_decl_bs.expr = stmt.expr
+				idx_init_bs := synth_stmt(.Var_Decl, pos)
+				idx_init_bs.name = idx_name_bs
+				idx_init_bs.name_pos = pos
+				idx_init_bs.expr = synth_int(0, pos)
+				cond_bs := new(ast.Expr)
+				cond_bs.kind = .Binary
+				cond_bs.pos = pos
+				cond_bs.binary_op = .Lt
+				cond_bs.left = synth_ident(idx_name_bs, pos)
+				cond_bs.right = synth_int(u64(nbits_bs), pos)
+				post_bs := synth_stmt(.Assign, pos)
+				post_bs.assign_op = .Add
+				post_bs.lhs = synth_ident(idx_name_bs, pos)
+				post_bs.expr = synth_int(1, pos)
+				make_cast_bs :: proc(elem_name_bs: string, idx_name_bs2: string, pos_bs2: int) -> ^ast.Expr {
+					cast_bs := new(ast.Expr)
+					cast_bs.kind = .Call
+					cast_bs.pos = pos_bs2
+					cast_bs.name = elem_name_bs
+					cast_bs.args = make([]^ast.Expr, 1)
+					cast_bs.args[0] = synth_ident(idx_name_bs2, pos_bs2)
+					return cast_bs
+				}
+				elem_name_bs := type_name(&c.program.types, elem_bs)
+				mem_bs := new(ast.Expr)
+				mem_bs.kind = .Binary
+				mem_bs.pos = pos
+				mem_bs.binary_op = .Not_In
+				mem_bs.left = make_cast_bs(elem_name_bs, idx_name_bs, pos)
+				mem_bs.right = synth_ident(iter_name_bs, pos)
+				skip_bs := synth_stmt(.If, pos)
+				skip_bs.cond = mem_bs
+				skip_body_bs := make([]^ast.Stmt, 1)
+				skip_body_bs[0] = synth_stmt(.Continue, pos)
+				skip_bs.body = skip_body_bs
+				prepend_bs := 2
+				if len(stmt.names) == 2 { prepend_bs = 3 }
+				loop_body_bs := make([]^ast.Stmt, len(stmt.body) + prepend_bs)
+				lbi_bs := 0
+				if len(stmt.names) == 2 {
+					index_decl_bs := synth_stmt(.Var_Decl, stmt.name_positions[1])
+					index_decl_bs.name = stmt.names[1]
+					index_decl_bs.name_pos = stmt.name_positions[1]
+					index_decl_bs.expr = synth_ident(idx_name_bs, pos)
+					loop_body_bs[lbi_bs] = index_decl_bs
+					lbi_bs += 1
+				}
+				value_decl_bs := synth_stmt(.Var_Decl, stmt.name_positions[0])
+				value_decl_bs.name = stmt.names[0]
+				value_decl_bs.name_pos = stmt.name_positions[0]
+				value_decl_bs.expr = make_cast_bs(elem_name_bs, idx_name_bs, pos)
+				loop_body_bs[lbi_bs] = value_decl_bs
+				lbi_bs += 1
+				loop_body_bs[lbi_bs] = skip_bs
+				lbi_bs += 1
+				for bs_bs, bi_bs in stmt.body {
+					loop_body_bs[lbi_bs + bi_bs] = bs_bs
+				}
+				loop_bs := synth_stmt(.For, pos)
+				loop_bs.label = stmt.label
+				loop_bs.init = idx_init_bs
+				loop_bs.cond = cond_bs
+				loop_bs.post = post_bs
+				loop_bs.body = loop_body_bs
+				block_bs := synth_stmt(.Block, pos)
+				block_bs.body = make([]^ast.Stmt, 2)
+				block_bs.body[0] = iter_decl_bs
+				block_bs.body[1] = loop_bs
+				return check_stmt(c, block_bs)
+			}
 		}
 		if nret == 2 || nret == 3 {
 			last_type := call_return_type_at(c, call_checked, nret - 1)
