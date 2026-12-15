@@ -1480,6 +1480,58 @@ case .Quo, .Rem:
 			}
 			return Const_Value{type = types.TYPEID, int_value = u64(under_tu2)}, true
 		}
+		if (call_base_name(e.name) == "min" || call_base_name(e.name) == "max") && len(e.args) >= 1 {
+			is_max_ce := call_base_name(e.name) == "max"
+			if len(e.args) == 1 {
+				scratch_mm2: diag.List
+				tid_mm2, tid_mm2_ok := resolve_type_arg(env.tt, e.args[0], &scratch_mm2, e.name)
+				diag.destroy(&scratch_mm2)
+				if tid_mm2_ok && tid_mm2 != types.INVALID {
+					if types.kind_of(env.tt, tid_mm2) == .Bool {
+						return Const_Value{type = tid_mm2, bool_value = is_max_ce}, true
+					}
+					bits_mm2 := u64(types.size_of(env.tt, tid_mm2) * 8)
+					v_mm2: u64 = 0
+					if is_max_ce {
+						if types.is_signed_integer(env.tt, tid_mm2) {
+							v_mm2 = (u64(1) << uint(bits_mm2 - 1)) - 1 if bits_mm2 < 64 else 0x7fffffffffffffff
+						} else if bits_mm2 >= 64 {
+							v_mm2 = ~u64(0)
+						} else {
+							v_mm2 = (u64(1) << uint(bits_mm2)) - 1
+						}
+					} else if types.is_signed_integer(env.tt, tid_mm2) {
+						v_mm2 = u64(0x8000000000000000) if bits_mm2 >= 64 else (~u64(0) << uint(bits_mm2)) | (u64(1) << uint(bits_mm2 - 1))
+					}
+					return Const_Value{type = types.INT, int_value = wrap_int_value(env.tt, tid_mm2, v_mm2), int_wide = v_mm2 > 0x7fffffffffffffff}, true
+				}
+			}
+			best_ce, best_ok_ce := const_eval_expr(env, e.args[0], false)
+			if !best_ok_ce {
+				return {}, false
+			}
+			for a_ce in e.args[1:] {
+				v_ce, v_ok_ce := const_eval_expr(env, a_ce, false)
+				if !v_ok_ce {
+					return {}, false
+				}
+				if v_ce.type == types.INT && types.is_integer(env.tt, best_ce.type) && best_ce.type != types.INT {
+					if cc2, cc_ok2 := const_int_to_type(env.tt, v_ce, best_ce.type); cc_ok2 { v_ce = cc2 }
+					} else if best_ce.type == types.INT && types.is_integer(env.tt, v_ce.type) && v_ce.type != types.INT {
+					if cc3, cc_ok3 := const_int_to_type(env.tt, best_ce, v_ce.type); cc_ok3 { best_ce = cc3 }
+					}
+				cmpv := i64(v_ce.int_value)
+				cmpb := i64(best_ce.int_value)
+				if !types.is_signed_integer(env.tt, best_ce.type) {
+					cmpv = i64(v_ce.int_value)
+					cmpb = i64(best_ce.int_value)
+				}
+				if (is_max_ce && cmpv > cmpb) || (!is_max_ce && cmpv < cmpb) {
+					best_ce = v_ce
+				}
+			}
+			return best_ce, true
+		}
 		if e.name == "transmute" && len(e.args) == 2 {
 			tt_target, tt_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "transmute")
 			if tt_ok {
@@ -5422,6 +5474,25 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 
+		{
+			base_name := e.name
+			for ci_suf := len(base_name) - 1; ci_suf >= 0; ci_suf -= 1 {
+				if base_name[ci_suf] == '$' {
+					base_name = base_name[ci_suf+1:]
+					break
+				}
+			}
+			if base_name != e.name {
+				if index2 := scopes_lookup(&c.scopes, base_name); index2 >= 0 {
+					out := new_expr(c)
+					out.kind = .Local
+					out.type = c.procedure.locals[index2].type
+					out.pos = e.pos
+					out.local = index2
+					return out
+				}
+			}
+		}
 		for i := len(c.scopes.usings) - 1; i >= 0; i -= 1 {
 			base_expr := c.scopes.usings[i]
 			struct_id := base_expr.type
@@ -5550,7 +5621,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 
 		if find_generic_template(c, e.name) >= 0 {
-			diag.add(c.diags, e.pos, "polymorphic procedure '%s' cannot be used as a value", e.name)
+diag.add(c.diags, e.pos, "polymorphic procedure '%s' cannot be used as a value", e.name)
 			return nil
 		}
 		if count_procs_named(c.program, e.name) > 1 {
@@ -5593,7 +5664,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				}
 			}
 		}
-		diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
+diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		return nil
 
 	case .Unary:
@@ -5824,6 +5895,8 @@ diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&
 		saved_exp_bin := c.expected_type
 		if e.right.kind == .Implicit_Selector {
 			c.expected_type = left.type
+		} else if types.is_integer(&c.program.types, left.type) && left.type != types.INT {
+			c.expected_type = left.type
 		}
 		right: ^checked.Expr = nil
 		if right_pre != nil {
@@ -5947,7 +6020,7 @@ diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float ope
 			simd_elem2 := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
 			is_simd_bit_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && e.binary_op != .Rem && (types.is_integer(&c.program.types, simd_elem2) || (types.kind_of(&c.program.types, simd_elem2) == .Bool && (e.binary_op == .And || e.binary_op == .Or)))
 			if !is_bool_bit_op && !is_bitset_op && !is_simd_bit_op && (left.type != right.type || !types.is_integer(&c.program.types, left.type)) {
-				diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
 			out.type = left.type
@@ -6037,7 +6110,7 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 		if operand == nil {
 			return nil
 		}
-		if !is_lvalue(operand) {
+		if !is_lvalue(operand) && operand.kind != .Array_Literal && operand.kind != .Struct_Literal && operand.kind != .Set_Literal {
 			diag.add(c.diags, e.pos, "cannot take the address of this expression")
 			return nil
 		}
@@ -6534,6 +6607,13 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				out.args[i] = ca
 			}
 			c.expected_type = saved_exp
+			return out
+		}
+		if struct_id != types.INVALID && types.is_distinct(&c.program.types, struct_id) && types.kind_of(&c.program.types, struct_id) == .Array {
+			out := new_expr(c)
+			out.kind = .Array_Literal
+			out.pos = e.pos
+			out.type = struct_id
 			return out
 		}
 		if struct_id == types.INVALID || types.kind_of(&c.program.types, struct_id) != .Struct || types.is_enum(&c.program.types, struct_id) {
@@ -7217,7 +7297,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 					return nil
 				}
 			} else {
-			inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds, best_int_bounds)
+		inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds, best_int_bounds)
 			delete(best_bounds)
 			if !inst_ok {
 				return nil
@@ -8071,7 +8151,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				return out
 			}
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "abs" || call_base_name(e.name) == "sqrt" || call_base_name(e.name) == "count_leading_zeros" || call_base_name(e.name) == "count_trailing_zeros") {
+		if callee_index < 0 && (call_base_name(e.name) == "abs" || call_base_name(e.name) == "sqrt" || call_base_name(e.name) == "count_leading_zeros" || call_base_name(e.name) == "count_trailing_zeros" || call_base_name(e.name) == "count_ones" || call_base_name(e.name) == "count_zeros") {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -8096,6 +8176,9 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				out.type = types.U64
 			case "count_trailing_zeros":
 				out.unary_op = .Count_Trailing_Zeros
+				out.type = types.U64
+			case "count_ones", "count_zeros":
+				out.unary_op = .Count_Ones
 				out.type = types.U64
 			}
 			return out
@@ -8419,7 +8502,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			}
 			return out
 		}
-		if callee_index < 0 && (e.name == "min" || e.name == "max") {
+		if callee_index < 0 && (call_base_name(e.name) == "min" || call_base_name(e.name) == "max") {
 			if len(e.args) < 1 {
 				diag.add(c.diags, e.pos, "'%s' expects at least 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -8429,7 +8512,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				tt_id, tt_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_mm, e.name)
 				diag.destroy(&scratch_mm)
 				if tt_ok && tt_id != types.INVALID {
-					is_max_mm := e.name == "max"
+					is_max_mm := call_base_name(e.name) == "max"
 					out_mm := new_expr(c)
 					out_mm.pos = e.pos
 					out_mm.type = tt_id
@@ -8479,7 +8562,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 					out_mm2.kind = .Min_Max
 					out_mm2.type = second_mm.type
 					out_mm2.pos = e.pos
-					out_mm2.or_index = 1 if e.name == "max" else 0
+					out_mm2.or_index = 1 if call_base_name(e.name) == "max" else 0
 					out_mm2.args = make([]^checked.Expr, len(e.args))
 					out_mm2.args[0] = first
 					out_mm2.args[1] = second_mm
@@ -8502,7 +8585,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 						out_mm3.kind = .Min_Max
 						out_mm3.type = types.INT
 						out_mm3.pos = e.pos
-						out_mm3.or_index = 1 if e.name == "max" else 0
+						out_mm3.or_index = 1 if call_base_name(e.name) == "max" else 0
 						out_mm3.args = make([]^checked.Expr, len(e.args))
 						out_mm3.args[0] = first
 						out_mm3.args[1] = second_mm
@@ -8528,7 +8611,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			out.kind = .Min_Max
 			out.type = first.type
 			out.pos = e.pos
-			out.or_index = 1 if e.name == "max" else 0
+			out.or_index = 1 if call_base_name(e.name) == "max" else 0
 			out.args = make([]^checked.Expr, len(e.args))
 			out.args[0] = first
 			for a, i in e.args[1:] {
@@ -12130,6 +12213,18 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		if const_env.entries[i].decl.expr != nil && expr_mentions_proc(const_env.entries[i].decl.expr, &program) {
 			resize(&diags.items, saved_nd)
 			continue
+		}
+		if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.kind == .Ident {
+			is_group_alias := false
+			for &grp in proc_groups {
+				if grp.name == const_env.entries[i].decl.expr.name || find_generic_template(&tmp_c, const_env.entries[i].decl.expr.name) >= 0 {
+					is_group_alias = true
+					break
+				}
+			}
+			if is_group_alias {
+				continue
+			}
 		}
 		if !resolve_const(&const_env, i) {
 			if is_nested_decl_name(const_env.entries[i].decl.name) {

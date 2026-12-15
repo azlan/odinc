@@ -887,6 +887,22 @@ emit_copy_rbp_to_rsp :: proc(e: ^Emitter, src_disp, rsp_disp: i32, size: int) {
 }
 
 @(private)
+is_stub_runtime_foreign :: proc(pr: ^checked.Procedure) -> bool {
+	if !pr.is_foreign {
+		return false
+	}
+	if len(pr.foreign_link_name) >= 3 && pr.foreign_link_name[:3] == "__$" {
+		return true
+	}
+	for suffix in ([2]string{"_cleanup_runtime", "_startup_runtime"}) {
+		if len(pr.name) >= len(suffix) && pr.name[len(pr.name)-len(suffix):] == suffix {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -919,7 +935,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		ret_type = callee_proc.return_type
 		callee_is_variadic = callee_proc.is_variadic
 		callee_has_context = callee_proc.has_context
-		callee_is_foreign = callee_proc.is_foreign
+		callee_is_foreign = callee_proc.is_foreign && !is_stub_runtime_foreign(callee_proc)
 		callee_param_count = callee_proc.param_count
 		callee_multi = len(callee_proc.returns) > 1
 	}
@@ -1100,7 +1116,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	} else {
 		off = call_rel32(e)
 	}
-	if !is_indirect && callee_proc.is_foreign {
+	if !is_indirect && callee_proc.is_foreign && !is_stub_runtime_foreign(callee_proc) {
 		symbol := callee_proc.foreign_link_name
 		if symbol == "" {
 			symbol = callee_proc.name
@@ -1254,8 +1270,11 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
+	case .Array_Literal, .Struct_Literal, .Set_Literal:
+		emit_expr(p, expr)
+
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op:
+	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op:
 		unreachable()
 	}
 }
@@ -3556,7 +3575,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Proc_Value:
 		callee_p := &p.m.program.procs[expr.callee]
-		if callee_p.is_foreign {
+		if callee_p.is_foreign && !is_stub_runtime_foreign(callee_p) {
 			symbol := callee_p.foreign_link_name
 			if symbol == "" {
 				symbol = callee_p.name
@@ -4310,6 +4329,8 @@ case .Complex_Construct:
 				mov_r64_imm64(e, .RAX, 64)
 				bind_label(p, done_l)
 			}
+		case .Count_Ones:
+			popcnt_r64_r64(e, .RAX, .RAX)
 		case .Byte_Swap:
 			{
 				sz_bs := types.size_of(&p.m.program.types, expr.left.type)
@@ -6536,7 +6557,7 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 
 			case .Proc_Value:
 				callee_p := &m.program.procs[init.target]
-				if callee_p.is_foreign {
+				if callee_p.is_foreign && !is_stub_runtime_foreign(callee_p) {
 					symbol := callee_p.foreign_link_name
 					if symbol == "" {
 						symbol = callee_p.name
@@ -6696,6 +6717,12 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 
 	for i in 0 ..< proc_count {
 		if program.procs[i].is_foreign {
+			if is_stub_runtime_foreign(&program.procs[i]) {
+				offsets[i] = len(m.e.code)
+				xor_r32_r32(&m.e, .RAX, .RAX)
+				xorps_xmm_xmm(&m.e, .XMM0, .XMM0)
+				ret(&m.e)
+			}
 			continue
 		}
 		emit_procedure(&m, offsets, i, &program.procs[i])

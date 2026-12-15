@@ -19,6 +19,7 @@ Parser :: struct {
 	iter_counter: int,
 	pending_is_test: bool,
 	pending_private_file: bool,
+	pending_link_name: string,
 	cur_proc_name: string,
 	nested_procs: [dynamic]ast.Proc,
 	nested_groups: [dynamic]ast.Proc_Group_Decl,
@@ -70,6 +71,12 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 				}
 				if text_of(file, tok) == "private" && peek(p).kind == .Assign && peek_next(p).kind == .String_Lit && text_of(file, peek_next(p)) == "\"file\"" {
 					p.pending_private_file = true
+				}
+				if text_of(file, tok) == "link_name" && peek(p).kind == .Assign && peek_next(p).kind == .String_Lit {
+					raw_ln := text_of(file, peek_next(p))
+					if len(raw_ln) >= 2 {
+						p.pending_link_name = raw_ln[1:len(raw_ln)-1]
+					}
 				}
 			}
 		}
@@ -3687,6 +3694,8 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast.Proc, ok: bool) {
 	pd.private_file = p.pending_private_file
 	p.pending_private_file = false
+	pd.foreign_link_name = p.pending_link_name
+	p.pending_link_name = ""
 	pd.is_test = p.pending_is_test && !is_foreign
 	p.pending_is_test = false
 	prev_proc_name := p.cur_proc_name

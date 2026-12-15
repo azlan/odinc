@@ -6,7 +6,7 @@ import "../types"
 // Procedure-local checked tree. This is the last representation before machine
 // code; it exists only for one procedure at a time and is discarded after emission.
 
-Unary_Op :: enum { Neg, Not, Complement, Abs, Sqrt, Count_Leading_Zeros, Count_Trailing_Zeros, Byte_Swap }
+Unary_Op :: enum { Neg, Not, Complement, Abs, Sqrt, Count_Leading_Zeros, Count_Trailing_Zeros, Byte_Swap, Count_Ones }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In, AndNot, Shl, Shr, Not_In, Mod, Min, Max }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }
 

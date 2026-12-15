@@ -442,23 +442,33 @@ filename_excludes :: proc(name: string) -> bool {
 	other_os := [?]string{"windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "haiku", "android", "ios", "js", "wasm", "uefi", "ps4", "ps5", "aix", "bedrock", "hurd", "orca", "emscripten", "wasi", "bsd", "freestanding"}
 	other_arch := [?]string{"arm64", "arm", "arm32", "i386", "wasm32", "wasm64", "riscv64", "riscv32", "ppc64le", "ppc64", "mips", "mips64", "s390x", "loong64"}
 	stem := name[:len(name) - len(".odin")]
-	// Check the last two underscore-separated segments.
-	seg_start := len(stem)
-	for seg_idx in 0 ..< 2 {
-		for seg_start > 0 && stem[seg_start - 1] != '_' {
-			seg_start -= 1
+	// Collect the last two underscore-separated segments.
+	seg_ends := [2]int{-1, -1}
+	seg_starts := [2]int{-1, -1}
+	end := len(stem)
+	for si in 0 ..< 2 {
+		start := end
+		for start > 0 && stem[start - 1] != '_' {
+			start -= 1
 		}
-		seg := stem[seg_start:]
+		seg_starts[si] = start
+		seg_ends[si] = end
+		if start == 0 {
+			break
+		}
+		end = start - 1
+	}
+	for si in 0 ..< 2 {
+		if seg_starts[si] < 0 {
+			continue
+		}
+		seg := stem[seg_starts[si]:seg_ends[si]]
 		for t in other_os {
 			if seg == t { return true }
 		}
 		for t in other_arch {
 			if seg == t { return true }
 		}
-		if seg_start == 0 {
-			break
-		}
-		seg_start -= 1
 	}
 	return false
 }

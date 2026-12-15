@@ -520,6 +520,12 @@ bswap_r64 :: proc(e: ^Emitter, reg: Reg) {
 	append(&e.code, 0x0F, 0xC8 | (u8(reg) & 0x07))
 }
 
+// popcnt r64, r/m64
+popcnt_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_rex(e, true, dst, src)
+	append(&e.code, 0xF3, 0x0F, 0xB8, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
+
 // bsr r64, r/m64 (bit scan reverse)
 bsr_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 	emit_rex(e, true, dst, src)
