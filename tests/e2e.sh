@@ -1299,7 +1299,7 @@ expect_reject struct_duplicate_field "duplicate field" 'package main
 P :: struct { x: int, x: int }
 main :: proc() {}'
 
-expect_reject len_non_container "'len' is only supported for arrays, strings, and slices" 'package main
+expect_reject len_non_container "'len' is only supported for arrays, strings, slices, and cstrings" 'package main
 main :: proc() { x := len(1) }'
 
 
@@ -3132,6 +3132,21 @@ main :: proc() -> int {
 	nr: rawptr = nil
 	if nr != nil { return 5 }
 	puts(cs)
+	return 42
+}'
+
+build_and_run_output len_cap_string_conversion 42 "hello" 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+main :: proc() -> int {
+	c: cstring = "hello"
+	if len(c) != 5 { return 1 }
+	a := [4]int{1, 2, 3, 4}
+	s := a[1:3]
+	if cap(s) != 2 || cap(a) != 4 { return 2 }
+	str := string(c)
+	if str != "hello" || len(str) != 5 { return 3 }
+	puts(cstring(str))
 	return 42
 }'
 

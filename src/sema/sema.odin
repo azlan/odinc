@@ -251,6 +251,8 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.F32, true
 	case "f64":
 		return types.F64, true
+	case "string":
+		return types.STRING, true
 	}
 	return types.INVALID, false
 }
@@ -2535,6 +2537,35 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.left = msg
 			return out
 		}
+		if callee_index < 0 && e.name == "cap" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'cap' expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			arg := check_expr(c, e.args[0], false)
+			if arg == nil {
+				return nil
+			}
+			arg_kind := types.kind_of(&c.program.types, arg.type)
+			if arg_kind == .Array {
+				out := new_expr(c)
+				out.kind = .Int_Literal
+				out.type = types.INT
+				out.pos = e.pos
+				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
+				return out
+			}
+			if arg_kind == .Slice {
+				out := new_expr(c)
+				out.kind = .Len
+				out.type = types.INT
+				out.pos = e.pos
+				out.left = arg
+				return out
+			}
+			diag.add(c.diags, e.pos, "'cap' is only supported for arrays and slices")
+			return nil
+		}
 		if callee_index < 0 && e.name == "len" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'len' expects exactly 1 argument, got %d", len(e.args))
@@ -2553,7 +2584,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
 				return out
 			}
-			if arg_kind == .String || arg_kind == .Slice {
+			if arg_kind == .String || arg_kind == .Slice || arg_kind == .CString {
 				out := new_expr(c)
 				out.kind = .Len
 				out.type = types.INT
@@ -2561,7 +2592,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.left = arg
 				return out
 			}
-			diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, and slices")
+			diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, and cstrings")
 			return nil
 		}
 		if callee_index < 0 && e.name == "cstring" {
@@ -2610,6 +2641,22 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					return nil
 				}
 				arg_kind := types.kind_of(&c.program.types, arg.type)
+				if target_type == types.STRING && arg_kind == .CString {
+					out := new_expr(c)
+					out.kind = .Conversion
+					out.type = target_type
+					out.pos = e.pos
+					out.left = arg
+					return out
+				}
+				if target_type == types.STRING && arg_kind == .String {
+					out := new_expr(c)
+					out.kind = .Conversion
+					out.type = target_type
+					out.pos = e.pos
+					out.left = arg
+					return out
+				}
 				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid {
 					diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil

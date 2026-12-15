@@ -1615,6 +1615,29 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	src := types.kind_of(tt, expr.left.type)
 	dst := types.kind_of(tt, expr.type)
 	emit_expr(p, expr.left)
+	if dst == .String && src == .String {
+		return
+	}
+	if dst == .String && src == .CString {
+		// Build {data, len} header pointing at the cstring bytes (no copy).
+		temp_off := alloc_temp(p, 16)
+		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		mov_m64_r64(e, .RCX, 0, .RAX)
+		done_label := new_label(p)
+		loop_label := new_label(p)
+		xor_r32_r32(e, .RDX, .RDX)
+		bind_label(p, loop_label)
+		movzx_r32_m8(e, .R8, .RAX, 0)
+		test_r64_r64(e, .R8, .R8)
+		emit_jcc(p, .E, done_label)
+		add_r64_imm32(e, .RAX, 1)
+		add_r64_imm32(e, .RDX, 1)
+		emit_jmp(p, loop_label)
+		bind_label(p, done_label)
+		mov_m64_r64(e, .RCX, 8, .RDX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		return
+	}
 	switch dst {
 	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Typeid:
 		if src == .F32 {
@@ -1989,7 +2012,23 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Len:
 		emit_expr(p, expr.left)
-		mov_r64_m64(e, .RAX, .RAX, 8)
+		if types.kind_of(&p.m.program.types, expr.left.type) == .CString {
+			// Runtime strlen: count bytes until NUL.
+			done_label := new_label(p)
+			loop_label := new_label(p)
+			xor_r32_r32(e, .RCX, .RCX)
+			bind_label(p, loop_label)
+			movzx_r32_m8(e, .RDX, .RAX, 0)
+			test_r64_r64(e, .RDX, .RDX)
+			emit_jcc(p, .E, done_label)
+			add_r64_imm32(e, .RAX, 1)
+			add_r64_imm32(e, .RCX, 1)
+			emit_jmp(p, loop_label)
+			bind_label(p, done_label)
+			mov_r64_r64(e, .RAX, .RCX)
+		} else {
+			mov_r64_m64(e, .RAX, .RAX, 8)
+		}
 
 	case .To_CString:
 		emit_expr(p, expr.left)
