@@ -51,6 +51,9 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     support;
   - multi-pointers `[^]T` (raw without-length element pointer, indexing without
     upper length bound, `&elem` coercion, nil support);
+  - `or_return` postfix on calls (single-error statement form and multi-return
+    assignment/nested-expression form, bool inverted-ok semantics, nil/zero
+    semantics for other types, named-result preservation, defer execution);
   - procedure types `proc(...) -> ...` (anonymous and named aliases
     `Op :: proc(...)`), procedure values (direct proc names, foreign procs,
     locals/globals/struct fields/array elements), indirect calls, multi-return

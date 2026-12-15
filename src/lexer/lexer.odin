@@ -32,6 +32,7 @@ Token_Kind :: enum {
 	Kw_Enum,
 	Kw_Distinct,
 	Kw_Using,
+	Kw_When,
 
 	LParen,
 	RParen,
@@ -116,6 +117,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Kw_Enum:        return "'enum'"
 	case .Kw_Distinct:    return "'distinct'"
 	case .Kw_Using:       return "'using'"
+	case .Kw_When:        return "'when'"
 	case .LParen:         return "'('"
 	case .RParen:         return "')'"
 	case .LBrace:         return "'{'"
@@ -286,6 +288,7 @@ keyword_kind :: proc(word: string) -> Token_Kind {
 	case "enum":     return .Kw_Enum
 	case "distinct": return .Kw_Distinct
 	case "using":    return .Kw_Using
+	case "when":     return .Kw_When
 	}
 	return .Ident
 }

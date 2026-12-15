@@ -2944,6 +2944,110 @@ main :: proc() -> int {
 EOF
 run_package_program package_procedure_values "$PKG_PROC" 42 ""
 
+build_and_run when_compile_time 42 'package main
+A :: true
+B :: false
+N :: 10
+main :: proc() -> int {
+	x := 1
+	when A {
+		x += 40
+	} else {
+		x += 100
+	}
+	when B {
+		x += 1000
+	}
+	when N > 5 {
+		x += 1
+	} else when B {
+		x += 100
+	} else {
+		x += 1000
+	}
+	when false {
+		return -1
+	}
+	return x
+}'
+
+expect_reject when_non_constant "not a compile-time constant" 'package main
+main :: proc() -> int {
+	x := 1
+	when x == 1 { return 1 }
+	return 0
+}'
+
+build_and_run if_switch_init_statements 42 'package main
+main :: proc() -> int {
+	x := 0
+	if y := 40; y > 0 {
+		x = y + 2
+	} else {
+		x = -1
+	}
+	if x != 42 { return 1 }
+	switch z := x - 2; z {
+	case 40:
+		return 42
+	case:
+		return 2
+	}
+}'
+
+expect_reject if_init_scope "undeclared identifier 'y'" 'package main
+main :: proc() -> int {
+	if y := 1; y > 0 {
+		return y
+	}
+	return y
+}'
+
+build_and_run using_statements 42 'package main
+P :: struct { x: int, y: int }
+main :: proc() -> int {
+	p := P{40, 2}
+	{
+		using p
+		x += 2
+		if y != 2 { return 1 }
+	}
+	if p.x != 42 { return 2 }
+	q := &p;
+	{
+		using q
+		y = 5
+	}
+	if p.y != 5 { return 3 }
+	return 42
+}'
+
+build_and_run or_return_semantics 42 'package main
+counter: int = 0
+bump :: proc() { counter += 1 }
+check :: proc(ok: bool) -> bool { return ok }
+divmod_ok :: proc(n, d: int, ok: bool) -> (int, bool) { return n / d, ok }
+f :: proc(ok: bool) -> bool {
+	defer bump()
+	check(ok) or_return
+	return true
+}
+g :: proc(ok: bool) -> (n: int, good: bool) {
+	defer bump()
+	n = divmod_ok(40, 2, ok) or_return
+	n += 2
+	return
+}
+main :: proc() -> int {
+	if f(true) != true || counter != 1 { return 1 }
+	if f(false) != false || counter != 2 { return 2 }
+	n, good := g(true)
+	if n != 22 || good || counter != 3 { return 3 }
+	n2, good2 := g(false)
+	if n2 != 0 || good2 || counter != 4 { return 4 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

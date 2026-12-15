@@ -1191,6 +1191,10 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		advance(p)
 		return parse_if_rest(p, file, tok.pos)
 
+	case .Kw_When:
+		advance(p)
+		return parse_when_rest(p, file, tok.pos)
+
 	case .Kw_For:
 		advance(p)
 		return parse_for_rest(p, file, tok.pos)
@@ -1206,6 +1210,16 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	case .Kw_Continue:
 		advance(p)
 		return new_stmt(p, .Continue, tok.pos), true
+
+	case .Kw_Using:
+		advance(p)
+		s := new_stmt(p, .Using, tok.pos)
+		expr, expr_ok := parse_expr_nested(p, file)
+		if !expr_ok {
+			return nil, false
+		}
+		s.expr = expr
+		return s, true
 
 	case .Kw_Defer:
 		advance(p)
@@ -1427,8 +1441,40 @@ parse_assign_or_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool
 }
 
 @(private)
+parse_header_init :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
+	if is_local_decl_start(p) {
+		return parse_local_decl(p, file)
+	}
+	return parse_assign_or_expr(p, file)
+}
+
+@(private)
+wrap_init_block :: proc(p: ^Parser, init: ^ast.Stmt, inner: ^ast.Stmt, pos: int) -> ^ast.Stmt {
+	if init == nil {
+		return inner
+	}
+	block := new_stmt(p, .Block, pos)
+	body := make([]^ast.Stmt, 2)
+	body[0] = init
+	body[1] = inner
+	block.body = body
+	return block
+}
+
+@(private)
 parse_if_rest :: proc(p: ^Parser, file: ^source.File, if_pos: int) -> (^ast.Stmt, bool) {
 	s := new_stmt(p, .If, if_pos)
+	init_stmt: ^ast.Stmt = nil
+	if for_header_has_semicolon(p) {
+		init_ok: bool
+		init_stmt, init_ok = parse_header_init(p, file)
+		if !init_ok {
+			return nil, false
+		}
+		if _, semi_ok := expect(p, .Semicolon); !semi_ok {
+			return nil, false
+		}
+	}
 	cond, cond_ok := parse_condition(p, file)
 	if !cond_ok {
 		return nil, false
@@ -1446,6 +1492,41 @@ parse_if_rest :: proc(p: ^Parser, file: ^source.File, if_pos: int) -> (^ast.Stmt
 		if peek(p).kind == .Kw_If {
 			else_if_tok := advance(p)
 			nested, nested_ok := parse_if_rest(p, file, else_if_tok.pos)
+			if !nested_ok {
+				return nil, false
+			}
+			else_body := make([]^ast.Stmt, 1)
+			else_body[0] = nested
+			s.else_body = else_body
+		} else {
+			else_body, _, else_ok := parse_block(p, file)
+			if !else_ok {
+				return nil, false
+			}
+			s.else_body = else_body
+		}
+	}
+	return wrap_init_block(p, init_stmt, s, if_pos), true
+}
+
+@(private)
+parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.Stmt, bool) {
+	s := new_stmt(p, .When, when_pos)
+	cond, cond_ok := parse_condition(p, file)
+	if !cond_ok {
+		return nil, false
+	}
+	s.cond = cond
+	body, _, body_ok := parse_block(p, file)
+	if !body_ok {
+		return nil, false
+	}
+	s.body = body
+	if peek(p).kind == .Kw_Else {
+		advance(p)
+		if peek(p).kind == .Kw_When {
+			else_when_tok := advance(p)
+			nested, nested_ok := parse_when_rest(p, file, else_when_tok.pos)
 			if !nested_ok {
 				return nil, false
 			}
@@ -1493,6 +1574,17 @@ for_header_has_semicolon :: proc(p: ^Parser) -> bool {
 @(private)
 parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^ast.Stmt, bool) {
 	s := new_stmt(p, .Switch, switch_pos)
+	init_stmt: ^ast.Stmt = nil
+	if for_header_has_semicolon(p) {
+		init_ok: bool
+		init_stmt, init_ok = parse_header_init(p, file)
+		if !init_ok {
+			return nil, false
+		}
+		if _, semi_ok := expect(p, .Semicolon); !semi_ok {
+			return nil, false
+		}
+	}
 	if peek(p).kind != .LBrace {
 		tag, tag_ok := parse_condition(p, file)
 		if !tag_ok {
@@ -1584,7 +1676,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 		return nil, false
 	}
 	s.cases = cases[:]
-	return s, true
+	return wrap_init_block(p, init_stmt, s, switch_pos), true
 }
 
 @(private)
@@ -2016,6 +2108,13 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			advance(p)
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Deref, pos = tok.pos, left = base}
+			base = node
+			continue
+		}
+		if tok.kind == .Ident && text_of(file, tok) == "or_return" {
+			advance(p)
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Or_Return, pos = tok.pos, left = base}
 			base = node
 			continue
 		}

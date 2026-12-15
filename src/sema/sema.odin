@@ -15,11 +15,14 @@ Scope_Entry :: struct {
 Scopes :: struct {
 	entries: [dynamic]Scope_Entry,
 	marks: [dynamic]int,
+	usings: [dynamic]^checked.Expr,
+	using_marks: [dynamic]int,
 }
 
 @(private)
 scopes_push :: proc(s: ^Scopes) {
 	append(&s.marks, len(s.entries))
+	append(&s.using_marks, len(s.usings))
 }
 
 @(private)
@@ -27,6 +30,9 @@ scopes_pop :: proc(s: ^Scopes) {
 	mark := s.marks[len(s.marks) - 1]
 	resize(&s.marks, len(s.marks) - 1)
 	resize(&s.entries, mark)
+	using_mark := s.using_marks[len(s.using_marks) - 1]
+	resize(&s.using_marks, len(s.using_marks) - 1)
+	resize(&s.usings, using_mark)
 }
 
 @(private)
@@ -1752,6 +1758,26 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 
+		for i := len(c.scopes.usings) - 1; i >= 0; i -= 1 {
+			base_expr := c.scopes.usings[i]
+			struct_id := base_expr.type
+			if types.kind_of(&c.program.types, struct_id) == .Pointer {
+				struct_id = types.elem_of(&c.program.types, struct_id)
+			}
+			if types.kind_of(&c.program.types, struct_id) != .Struct {
+				continue
+			}
+			if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0); ok {
+				out := new_expr(c)
+				out.kind = .Field
+				out.pos = e.pos
+				out.left = base_expr
+				out.field_offset = off
+				out.type = ft
+				return out
+			}
+		}
+
 		if c.const_env != nil {
 			ci := find_const(c.const_env, e.name)
 			if ci >= 0 {
@@ -2247,6 +2273,43 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			out.args[i] = ca
 		}
+		return out
+
+	case .Or_Return:
+		left := check_expr_impl(c, e.left, false, true)
+		if left == nil {
+			return nil
+		}
+		if left.kind != .Call {
+			diag.add(c.diags, e.pos, "'or_return' requires a procedure call")
+			return nil
+		}
+		nret := call_return_count(c, left)
+		err_type := call_return_type_at(c, left, nret - 1)
+		value_type := types.VOID
+		if nret > 1 {
+			value_type = call_return_type_at(c, left, 0)
+		}
+		if types.is_float(&c.program.types, err_type) {
+			diag.add(c.diags, e.pos, "'or_return' does not support float error values yet")
+			return nil
+		}
+		err_index := -1
+		for ret, i in c.procedure.returns {
+			if ret.type == err_type {
+				err_index = i
+			}
+		}
+		if err_index < 0 {
+			diag.add(c.diags, e.pos, "'or_return' error type %s is not returned by the enclosing procedure", type_name(&c.program.types, err_type))
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Or_Return
+		out.pos = e.pos
+		out.left = left
+		out.type = value_type
+		out.or_index = err_index
 		return out
 
 	case .Call:
@@ -3045,12 +3108,34 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if expr == nil {
 			return nil, false
 		}
-		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic {
+		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return {
 			diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}
 		s := new_stmt(c, .Expr, stmt.pos)
 		s.expr = expr
+		return s, true
+
+	case .When:
+		if c.const_env == nil {
+			diag.add(c.diags, stmt.pos, "'when' condition must be a compile-time constant")
+			return nil, false
+		}
+		val, val_ok := const_eval_expr(c.const_env, stmt.cond, false)
+		if !val_ok {
+			return nil, false
+		}
+		if val.type != types.BOOL {
+			diag.add(c.diags, stmt.cond.pos, "'when' condition must be a compile-time 'bool' constant, got %s", type_name(&c.program.types, val.type))
+			return nil, false
+		}
+		branch := stmt.body if val.bool_value else stmt.else_body
+		body, body_ok := check_block(c, branch)
+		if !body_ok {
+			return nil, false
+		}
+		s := new_stmt(c, .Block, stmt.pos)
+		s.body = body
 		return s, true
 
 	case .If:
@@ -3243,6 +3328,22 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			return nil, false
 		}
 		return new_stmt(c, .Continue, stmt.pos), true
+
+	case .Using:
+		base := check_expr(c, stmt.expr, false)
+		if base == nil {
+			return nil, false
+		}
+		struct_id := base.type
+		if types.kind_of(&c.program.types, struct_id) == .Pointer {
+			struct_id = types.elem_of(&c.program.types, struct_id)
+		}
+		if types.kind_of(&c.program.types, struct_id) != .Struct {
+			diag.add(c.diags, stmt.expr.pos, "'using' requires a struct or pointer to struct value, got %s", type_name(&c.program.types, base.type))
+			return nil, false
+		}
+		append(&c.scopes.usings, base)
+		return new_stmt(c, .Block, stmt.pos), true
 
 	case .Defer:
 		s := new_stmt(c, .Defer, stmt.pos)
@@ -3933,6 +4034,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	}
 	delete(c.scopes.entries)
 	delete(c.scopes.marks)
+	delete(c.scopes.usings)
+	delete(c.scopes.using_marks)
 
 	// Ensure unused constant declarations are still validated.
 	for i in 0 ..< len(const_env.entries) {

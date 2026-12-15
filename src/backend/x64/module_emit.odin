@@ -1109,7 +1109,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return:
 		unreachable()
 	}
 }
@@ -1653,6 +1653,57 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+emit_zero_through_out_slot :: proc(p: ^Proc_Builder, type_id: types.ID, dst_off: i32) {
+	e := &p.m.e
+	mov_r64_m64(e, .RCX, .RBP, -i32(p.out_ptr_offset))
+	if dst_off != 0 {
+		add_r64_imm32(e, .RCX, u32(dst_off))
+	}
+	xor_r32_r32(e, .RAX, .RAX)
+	size := types.size_of(&p.m.program.types, type_id)
+	off := 0
+	for off + 8 <= size {
+		mov_m64_r64(e, .RCX, i32(off), .RAX)
+		off += 8
+	}
+	for off < size {
+		mov_m8_r64(e, .RCX, i32(off), .RAX)
+		off += 1
+	}
+}
+
+@(private)
+emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: int, err_temp_off: int) {
+	e := &p.m.e
+	if p.is_multi_return {
+		for ret, i in p.procedure.returns {
+			dst_off := i32(p.return_offsets[i])
+			if i == err_index {
+				emit_load_value_from_rbp(p, ret.type, -i32(err_temp_off))
+				emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), dst_off)
+			} else if ret.local >= 0 {
+				emit_load_value_from_rbp(p, ret.type, local_disp_of(p, ret.local))
+				emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), dst_off)
+			} else {
+				emit_zero_through_out_slot(p, ret.type, dst_off)
+			}
+		}
+		emit_defers_above(p, 0)
+		emit_epilogue(p)
+		return
+	}
+	emit_defers_above(p, 0)
+	err_kind := types.kind_of(&p.m.program.types, err_type)
+	if err_kind == .String || err_kind == .Slice {
+		mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
+		mov_r64_m64(e, .RDX, .RBP, -i32(err_temp_off) + 8)
+	} else {
+		emit_load_value_from_rbp(p, err_type, -i32(err_temp_off))
+	}
+	emit_epilogue(p)
+}
+
+@(private)
 emit_abort_with_message :: proc(p: ^Proc_Builder, bytes: []u8) {
 	e := &p.m.e
 	str_off := len(p.m.rodata)
@@ -1714,6 +1765,67 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct:
 			ud2(e)
+		}
+
+	case .Or_Return:
+		{
+			tt := &p.m.program.types
+			left_call := expr.left
+			nret := 1
+			if left_call.callee >= 0 {
+				nret = len(p.m.program.procs[left_call.callee].returns)
+			} else {
+				nret = len(types.proc_data(tt, left_call.left.type).returns)
+			}
+			err_type := call_return_type_at(p, left_call, nret - 1)
+			err_temp_off := alloc_temp(p, types.size_of(tt, err_type))
+			res_off := 0
+			err_slot_off := 0
+			if nret > 1 {
+				res_off = emit_call(p, left_call)
+				cursor := 0
+				for i in 0 ..< nret {
+					slot := return_slot_offset(tt, call_return_type_at(p, left_call, i), &cursor)
+					if i == nret - 1 {
+						err_slot_off = slot
+					}
+				}
+				emit_load_value_from_rbp(p, err_type, -i32(res_off) + i32(err_slot_off))
+			} else {
+				emit_expr(p, left_call)
+			}
+			emit_store_value_at_rbp(p, err_type, -i32(err_temp_off))
+			// Zero check from the saved error value.
+			ok_label := new_label(p)
+			err_kind := types.kind_of(tt, err_type)
+			if is_aggregate_type(p, err_type) {
+				// String/slice: error is nil iff both header words are zero.
+				mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
+				mov_r64_m64(e, .RCX, .RAX, 0)
+				mov_r64_m64(e, .RAX, .RAX, 8)
+				or_r64_r64(e, .RAX, .RCX)
+			} else {
+				emit_load_value_from_rbp(p, err_type, -i32(err_temp_off))
+			}
+			test_r64_r64(e, .RAX, .RAX)
+			if err_kind == .Bool {
+				// Bool "errors" are inverted: true means ok/continue, false returns.
+				emit_jcc(p, .NE, ok_label)
+			} else {
+				emit_jcc(p, .E, ok_label)
+			}
+			emit_or_return_error(p, err_type, expr.or_index, err_temp_off)
+			bind_label(p, ok_label)
+			if nret > 1 {
+				first_type := call_return_type_at(p, left_call, 0)
+				cursor := 0
+				first_slot := return_slot_offset(tt, first_type, &cursor)
+				if is_aggregate_type(p, expr.type) {
+					lea_r64_m64(e, .RAX, .RBP, -i32(res_off) + i32(first_slot))
+				} else {
+					emit_load_value_from_rbp(p, first_type, -i32(res_off) + i32(first_slot))
+				}
+			}
 		}
 
 	case .Proc_Value:

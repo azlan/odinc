@@ -117,6 +117,10 @@ EOF
   `Op :: proc(int) -> int` types; procedure names are values that can be stored in
   locals, globals, struct fields and arrays, passed/returned, compared to `nil`,
   and called indirectly (including multiple-return targets and foreign procs).
+- `or_return` postfix: `call() or_return` as a statement and
+  `x := call() or_return` / nested expressions for multi-return calls; bool errors
+  continue on `true`, other nilable/zero errors continue on nil/zero, otherwise the
+  error is returned from the enclosing procedure (running defers).
 - Expressions: calls, identifiers, integer/float/boolean/string literals,
   parentheses, unary `-`, `!`, prefix address-of `&lvalue`, postfix dereference
   `expr^`, arithmetic `+ - * / %`, bitwise `& | ~` (XOR is `~`, matching Odin),
