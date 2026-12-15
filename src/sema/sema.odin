@@ -911,6 +911,25 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		diag.add(env.diags, e.pos, "procedure calls are not allowed in constant expressions")
 		return {}, false
 
+	case .Implicit_Selector:
+		if env.enums != nil {
+			matches := 0
+			match_type := types.INVALID
+			match_value: u64 = 0
+			for &en in env.enums^ {
+				if v, ok := find_enum_member(env.tt, env.enums, en.id, e.name); ok {
+					matches += 1
+					match_type = en.id
+					match_value = v
+				}
+			}
+			if matches == 1 {
+				return Const_Value{type = match_type, int_value = match_value}, true
+			}
+		}
+		diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
+		return {}, false
+
 	case .Field:
 		if e.left != nil && e.left.kind == .Ident && env.enums != nil {
 			enum_id := find_enum_by_name(env.tt, env.enums, e.left.name)
@@ -2960,6 +2979,51 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 		return out
 
+	case .Ternary:
+		cond := check_expr(c, e.left, false)
+		if cond == nil {
+			return nil
+		}
+		if cond.type != types.BOOL {
+			diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
+			return nil
+		}
+		then_e := check_expr(c, e.right, false)
+		if then_e == nil {
+			return nil
+		}
+		else_e := check_expr(c, e.low, false)
+		if else_e == nil {
+			return nil
+		}
+		result_type := then_e.type
+		if result_type != else_e.type {
+			if then_e.kind == .Nil_Literal && else_e.type != types.INVALID {
+				result_type = else_e.type
+				if !coerce_expr(c, then_e, result_type) {
+					return nil
+				}
+			} else if else_e.kind == .Nil_Literal {
+				if !coerce_expr(c, else_e, result_type) {
+					return nil
+				}
+			} else if !coerce_expr(c, else_e, result_type) {
+				if !coerce_expr(c, then_e, else_e.type) {
+					diag.add(c.diags, e.pos, "ternary branches have mismatched types %s and %s", type_name(&c.program.types, then_e.type), type_name(&c.program.types, else_e.type))
+					return nil
+				}
+				result_type = else_e.type
+			}
+		}
+		out := new_expr(c)
+		out.kind = .Ternary
+		out.pos = e.pos
+		out.type = result_type
+		out.left = cond
+		out.right = then_e
+		out.low = else_e
+		return out
+
 	case .Binary:
 		left := check_expr(c, e.left, false)
 		if left == nil {
@@ -3138,6 +3202,34 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.pos = e.pos
 		out.left = operand
 		out.type = types.elem_of(&c.program.types, operand.type)
+		return out
+
+	case .Implicit_Selector:
+		matches := 0
+		match_type := types.INVALID
+		match_value: u64 = 0
+		if c.enums != nil {
+			for &en in c.enums^ {
+				if v, ok := find_enum_member(&c.program.types, c.enums, en.id, e.name); ok {
+					matches += 1
+					match_type = en.id
+					match_value = v
+				}
+			}
+		}
+		if matches != 1 {
+			if matches == 0 {
+				diag.add(c.diags, e.pos, "unknown implicit selector '.%s'", e.name)
+			} else {
+				diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
+			}
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Int_Literal
+		out.type = match_type
+		out.pos = e.pos
+		out.int_value = match_value
 		return out
 
 	case .Field:

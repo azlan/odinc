@@ -56,6 +56,9 @@ File_Loc :: struct {
 
 @(private)
 Load_Context :: struct {
+	root_checked: bool,
+	root_found: bool,
+	root: string,
 	packages:   [dynamic]Package,
 	by_path:    map[string]int,
 	loaded:     ^Loaded,
@@ -279,6 +282,43 @@ make_single_file_target :: proc(file_path: string) -> (Resolved_Target, bool) {
 }
 
 @(private)
+collection_root :: proc(ctx: ^Load_Context) -> (string, bool) {
+	if ctx.root_checked {
+		return ctx.root, ctx.root_found
+	}
+	ctx.root_checked = true
+	if env_root, found := os.lookup_env("ODIN_ROOT", context.allocator); found && env_root != "" {
+		ctx.root = env_root
+		ctx.root_found = true
+		return ctx.root, true
+	}
+	if exe_path, err := os.get_executable_path(context.allocator); err == nil && exe_path != "" {
+		defer delete(exe_path)
+		dir := exe_path
+		for _ in 0..<2 {
+			idx := len(dir) - 1
+			for idx >= 0 && dir[idx] != '/' {
+				idx -= 1
+			}
+			if idx <= 0 {
+				break
+			}
+			dir = dir[:idx]
+			candidate, jerr := os.join_path({dir, "core"}, context.allocator)
+			if jerr == nil {
+				defer delete(candidate)
+				if os.is_dir(candidate) {
+					ctx.root = strings.clone(dir, context.allocator)
+					ctx.root_found = true
+					return ctx.root, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+@(private)
 resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_dir, import_path: string, pos: int) -> (Resolved_Target, bool) {
 	if import_path == "" {
 		add_at_loc(ctx, parent_loc, pos, "package import path is empty")
@@ -286,14 +326,39 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 	}
 
 	resolved: string
-	if os.is_absolute_path(import_path) {
+	coll_dirs := [3]string{"core", "base", "vendor"}
+	for coll_dir in coll_dirs {
+		prefix_len := len(coll_dir) + 1
+		if len(import_path) > prefix_len && strings.has_prefix(import_path, coll_dir) && import_path[len(coll_dir)] == ':' {
+			rest := import_path[prefix_len:]
+			root, root_ok := collection_root(ctx)
+			if !root_ok {
+				add_at_loc(ctx, parent_loc, pos, "could not find imported package '%s' (set ODIN_ROOT)", import_path)
+				return {}, false
+			}
+			joined, jerr := os.join_path({root, coll_dir, rest}, context.allocator)
+			if jerr != nil {
+				add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
+				return {}, false
+			}
+			defer delete(joined)
+			abs, ok := make_abs_path(joined)
+			if !ok {
+				add_at_loc(ctx, parent_loc, pos, "could not find imported package '%s'", import_path)
+				return {}, false
+			}
+			resolved = abs
+			break
+		}
+	}
+	if resolved == "" && os.is_absolute_path(import_path) {
 		abs, ok := make_abs_path(import_path)
 		if !ok {
 			add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
 			return {}, false
 		}
 		resolved = abs
-	} else {
+	} else if resolved == "" {
 		joined, jerr := os.join_path({parent_dir, import_path}, context.allocator)
 		if jerr != nil {
 			add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
@@ -369,6 +434,54 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 
 	add_at_loc(ctx, parent_loc, pos, "could not find imported package '%s'", import_path)
 	return {}, false
+}
+
+@(private)
+build_directive_excludes :: proc(text: string) -> bool {
+	other_os := [?]string{"windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "haiku", "android", "ios", "js", "wasm", "uefi", "ps4", "ps5", "aix"}
+	other_arch := [?]string{"arm64", "arm", "i386", "wasm32", "wasm64", "riscv64", "ppc64le"}
+	pos := 0
+	for pos < len(text) {
+		line_end := pos
+		for line_end < len(text) && text[line_end] != '\n' {
+			line_end += 1
+		}
+		line := text[pos:line_end]
+		if strings.has_prefix(line, "#+exclude") {
+			return true
+		}
+		if strings.has_prefix(line, "#+build") {
+			rest := line[len("#+build"):]
+			tok_start := 0
+			for tok_start <= len(rest) {
+				tok_end := tok_start
+				for tok_end < len(rest) && rest[tok_end] != ' ' && rest[tok_end] != ',' && rest[tok_end] != '\t' && rest[tok_end] != '\r' {
+					tok_end += 1
+				}
+				if tok_end > tok_start {
+					tok := rest[tok_start:tok_end]
+					if tok == "ignore" {
+						return true
+					}
+					for t in other_os {
+						if tok == t { return true }
+					}
+					for t in other_arch {
+						if tok == t { return true }
+					}
+				}
+				if tok_end >= len(rest) {
+					break
+				}
+				tok_start = tok_end + 1
+			}
+		}
+		if strings.has_prefix(line, "package ") || strings.has_prefix(line, "package\t") {
+			break
+		}
+		pos = line_end + 1
+	}
+	return false
 }
 
 @(private)
@@ -481,6 +594,10 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 			return idx, false
 		}
 		append(&ctx.loaded.texts, data)
+
+		if build_directive_excludes(string(data)) {
+			continue
+		}
 
 		src: source.File
 		source.file_init(&src, file_path, string(data))

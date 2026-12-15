@@ -181,6 +181,9 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		if !simd_ok {
 			return nil, false
 		}
+		if text_of(file, simd_tok) == "type" {
+			return parse_type_expr(p, file)
+		}
 		if text_of(file, simd_tok) != "simd" {
 			fail(p, simd_tok, "expected 'simd' after '#'")
 			return nil, false
@@ -508,6 +511,35 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 			}
 			append(&out, u8((hi << 4) | lo))
 			i += 2
+		case 'u', 'U':
+			ndigits := 4 if e == 'u' else 8
+			if i + ndigits > len(raw) {
+				fail(p, tok, "incomplete unicode escape sequence")
+				delete(out)
+				return nil, false
+			}
+			cp: u32 = 0
+			valid := true
+			for d in 0 ..< ndigits {
+				dv, dv_ok := hex_digit_value(raw[i + d])
+				if !dv_ok { valid = false }
+				cp = (cp << 4) | u32(dv)
+			}
+			if !valid || cp > 0x10FFFF {
+				fail(p, tok, "invalid unicode escape sequence")
+				delete(out)
+				return nil, false
+			}
+			i += ndigits
+			if cp < 0x80 {
+				append(&out, u8(cp))
+			} else if cp < 0x800 {
+				append(&out, u8(0xC0 | (cp >> 6)), u8(0x80 | (cp & 0x3F)))
+			} else if cp < 0x10000 {
+				append(&out, u8(0xE0 | (cp >> 12)), u8(0x80 | ((cp >> 6) & 0x3F)), u8(0x80 | (cp & 0x3F)))
+			} else {
+				append(&out, u8(0xF0 | (cp >> 18)), u8(0x80 | ((cp >> 12) & 0x3F)), u8(0x80 | ((cp >> 6) & 0x3F)), u8(0x80 | (cp & 0x3F)))
+			}
 		case:
 			fail(p, tok, "unsupported escape sequence '\\%c'", rune(e))
 			delete(out)
@@ -2347,6 +2379,26 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 		}
 		left = node
 	}
+	if min_prec == 1 && peek(p).kind == .Question {
+		q_tok := advance(p)
+		then_expr, then_ok := parse_expr(p, file)
+		if !then_ok {
+			return nil, false
+		}
+		if _, colon_ok := expect(p, .Colon); !colon_ok {
+			ast.destroy_expr(then_expr)
+			return nil, false
+		}
+		else_expr, else_ok := parse_expr(p, file)
+		if !else_ok {
+			ast.destroy_expr(then_expr)
+			return nil, false
+		}
+		node := new(ast.Expr)
+		node^ = ast.Expr{kind = .Ternary, pos = q_tok.pos, left = left, right = then_expr, low = else_expr}
+		return node, true
+	}
+
 	return left, true
 }
 
@@ -2810,6 +2862,16 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		node := new(ast.Expr)
 		node^ = ast.Expr{kind = .String_Literal, pos = tok.pos, string_bytes = bytes}
+		return node, true
+
+	case .Dot:
+		advance(p)
+		member_tok, member_ok := expect(p, .Ident)
+		if !member_ok {
+			return nil, false
+		}
+		node := new(ast.Expr)
+		node^ = ast.Expr{kind = .Implicit_Selector, pos = tok.pos, name = text_of(file, member_tok)}
 		return node, true
 
 	case .LBrace:

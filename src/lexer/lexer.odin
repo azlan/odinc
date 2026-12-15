@@ -38,6 +38,7 @@ Token_Kind :: enum {
 	Hash,
 	Dollar,
 	At,
+	Question,
 
 	LParen,
 	RParen,
@@ -129,6 +130,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Hash:           return "'#'"
 	case .Dollar:         return "'$'"
 	case .At:             return "'@'"
+	case .Question:      return "'?'"
 	case .LParen:         return "'('"
 	case .RParen:         return "')'"
 	case .LBrace:         return "'{'"
@@ -397,6 +399,7 @@ scan_token :: proc(l: ^Lexer) -> Token {
 	case '~': kind = .Tilde
 	case '#': kind = .Hash
 	case '@': kind = .At
+	case '?': kind = .Question
 	case '$': kind = .Dollar
 	case '<': kind = .Lt
 	case '>': kind = .Gt
@@ -450,6 +453,25 @@ scan_char :: proc(l: ^Lexer) -> Token {
 			}
 			value = (hi << 4) | lo
 			l.pos += 2
+		case 'u', 'U':
+			ndigits := 4 if e == 'u' else 8
+			if l.pos + ndigits > len(text) {
+				diag.add(l.diags, start, "incomplete unicode escape sequence")
+				return Token{kind = .Invalid, pos = start, end = l.pos}
+			}
+			cp: u64 = 0
+			valid := true
+			for d in 0 ..< ndigits {
+				dv, dv_ok := digit_value(text[l.pos + d])
+				if !dv_ok || dv >= 16 { valid = false }
+				cp = (cp << 4) | u64(dv)
+			}
+			if !valid || cp > 0x10FFFF {
+				diag.add(l.diags, start, "invalid unicode escape sequence")
+				return Token{kind = .Invalid, pos = start, end = l.pos}
+			}
+			value = cp
+			l.pos += ndigits
 		case:
 			diag.add(l.diags, start, "unsupported escape sequence '\\%c'", rune(e))
 			return Token{kind = .Invalid, pos = start, end = l.pos}
@@ -459,8 +481,23 @@ scan_char :: proc(l: ^Lexer) -> Token {
 			diag.add(l.diags, start, "empty character literal")
 			return Token{kind = .Invalid, pos = start, end = l.pos}
 		}
-		value = u64(c)
-		l.pos += 1
+		// Decode one UTF-8 rune (char literals are runes).
+		if c < 0x80 {
+			value = u64(c)
+			l.pos += 1
+		} else if c >= 0xC0 && c < 0xE0 && l.pos + 1 < len(text) {
+			value = u64(c & 0x1F) << 6 | u64(text[l.pos + 1] & 0x3F)
+			l.pos += 2
+		} else if c >= 0xE0 && c < 0xF0 && l.pos + 2 < len(text) {
+			value = u64(c & 0x0F) << 12 | u64(text[l.pos + 1] & 0x3F) << 6 | u64(text[l.pos + 2] & 0x3F)
+			l.pos += 3
+		} else if c >= 0xF0 && l.pos + 3 < len(text) {
+			value = u64(c & 0x07) << 18 | u64(text[l.pos + 1] & 0x3F) << 12 | u64(text[l.pos + 2] & 0x3F) << 6 | u64(text[l.pos + 3] & 0x3F)
+			l.pos += 4
+		} else {
+			diag.add(l.diags, start, "invalid UTF-8 in character literal")
+			return Token{kind = .Invalid, pos = start, end = l.pos + 1}
+		}
 	}
 	if l.pos >= len(text) || text[l.pos] != '\'' {
 		diag.add(l.diags, start, "unterminated character literal; expected closing quote")

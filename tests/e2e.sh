@@ -3821,6 +3821,55 @@ else
 	pass=$((pass + 1))
 fi
 
+build_and_run ternary_implicit_selectors 42 'package main
+Color :: enum { Red, Green = 5, Blue }
+use_color :: proc(c: Color) -> int { return int(c) }
+pick :: proc(c: bool, a: int, b: int) -> int { return c ? a : b }
+main :: proc() -> int {
+	if pick(true, 40, 1) + pick(false, 1, 2) != 42 { return 1 }
+	if use_color(.Blue) != 6 { return 2 }
+	c: Color = .Green
+	if int(c) != 5 { return 3 }
+	s := "Aé𝄞"
+	if len(s) != 7 { return 4 }
+	r := s[1]
+	if int(r) != 0xc3 { return 5 }
+	z := false ? 1 : true ? 2 : 3
+	if z != 2 { return 6 }
+	big := (1 > 0) ? "yes" : "no"
+	if big != "yes" { return 7 }
+	return 42
+}'
+
+ROOT_TEST_DIR="$TMP/collection_root"
+mkdir -p "$ROOT_TEST_DIR/root/core/fakepkg"
+cat > "$ROOT_TEST_DIR/root/core/fakepkg/fakepkg.odin" <<'EOF'
+package fakepkg
+answer :: proc() -> int { return 42 }
+EOF
+cat > "$ROOT_TEST_DIR/main.odin" <<'EOF'
+package main
+import "core:fakepkg"
+main :: proc() -> int {
+	if fakepkg.answer() != 42 { return 1 }
+	return 42
+}
+EOF
+if ODIN_ROOT="$ROOT_TEST_DIR/root" "$ODIN_BIN" build "$ROOT_TEST_DIR/main.odin" -o "$ROOT_TEST_DIR/prog" 2>"$ROOT_TEST_DIR/build.err"; then
+	if "$ROOT_TEST_DIR/prog"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 42 ]]; then
+		echo "FAIL collection_root_import: expected exit 42, got $got" >&2
+		fail=$((fail + 1))
+	else
+		echo "ok   collection_root_import (exit 42)"
+		pass=$((pass + 1))
+	fi
+else
+	echo "FAIL collection_root_import: compile failed" >&2
+	cat "$ROOT_TEST_DIR/build.err" >&2
+	fail=$((fail + 1))
+fi
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

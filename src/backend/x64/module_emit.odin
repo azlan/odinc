@@ -1245,7 +1245,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Make, .New_Alloc, .Free, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Make, .New_Alloc, .Free, .Ternary, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap:
 		unreachable()
 	}
@@ -3446,6 +3446,36 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Free:
 		emit_expr(p, expr.left)
+
+	case .Ternary:
+	{
+		is_agg := is_aggregate_type(p, expr.type)
+		result_off := 0
+		if is_agg {
+			result_off = alloc_temp(p, types.size_of(&p.m.program.types, expr.type))
+		}
+		else_label := new_label(p)
+		end_label := new_label(p)
+		emit_expr(p, expr.left)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, else_label)
+		emit_expr(p, expr.right)
+		if is_agg {
+			lea_r64_m64(e, .RCX, .RBP, -i32(result_off))
+			emit_copy_bytes(e, types.size_of(&p.m.program.types, expr.type))
+		}
+		emit_jmp(p, end_label)
+		bind_label(p, else_label)
+		emit_expr(p, expr.low)
+		if is_agg {
+			lea_r64_m64(e, .RCX, .RBP, -i32(result_off))
+			emit_copy_bytes(e, types.size_of(&p.m.program.types, expr.type))
+		}
+		bind_label(p, end_label)
+		if is_agg {
+			lea_r64_m64(e, .RAX, .RBP, -i32(result_off))
+		}
+	}
 
 	case .Swizzle, .Shuffle:
 		emit_swizzle_expr(p, expr)
