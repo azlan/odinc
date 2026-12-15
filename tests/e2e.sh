@@ -4447,6 +4447,18 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run type_constraints_slice_literals 42 'package main
+wrap :: proc($T: typeid/[]$E, v: T) -> int { return len(v) }
+sumdiff :: proc(#any_int a, #any_int b) -> int { return a + b }
+main :: proc() -> int {
+	if wrap([]byte{65, 66}) != 2 { return 1 }
+	if sumdiff(20, 22) != 42 { return 2 }
+	arr := [4]byte{1, 2, 3, 4}
+	if size_of(arr[0]) != 1 { return 3 }
+	if size_of(int) != 8 { return 4 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

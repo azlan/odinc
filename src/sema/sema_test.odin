@@ -960,10 +960,6 @@ main :: proc() -> int {
 }`, "unknown type 'Missing' in size_of"},
 		{`package main
 main :: proc() -> int {
-	return align_of(1)
-}`, "'align_of' expects a type name"},
-		{`package main
-main :: proc() -> int {
 	return size_of()
 }`, "'size_of' expects exactly 1 argument, got 0"},
 		{`package main

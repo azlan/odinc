@@ -4579,6 +4579,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 		}
+		is_slice_lit := types.kind_of(&c.program.types, arr_id) == .Slice
+		if is_slice_lit {
+			arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, arr_id), len(e.args))
+		}
 		if types.kind_of(&c.program.types, arr_id) != .Array && types.kind_of(&c.program.types, arr_id) != .Simd {
 			diag.add(c.diags, e.pos, "array literal requires an array type, got %s", type_name(&c.program.types, arr_id))
 			return nil
@@ -4610,6 +4614,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			out.args[i] = ca
+		}
+		if is_slice_lit {
+			wrapped := new_expr(c)
+			wrapped.kind = .Conversion
+			wrapped.type = types.add_slice(&c.program.types, elem_type)
+			wrapped.pos = e.pos
+			wrapped.left = out
+			return wrapped
 		}
 		return out
 
@@ -4830,6 +4842,15 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				if !infer_ok {
 					continue
 				}
+				for param in tmpl.decl.params {
+					if len(param.name) > 1 && param.name[0] == '$' {
+						for pn, pi2 in tmpl.poly_names {
+							if pn == param.name[1:] && bounds[pi2] != types.INVALID {
+								infer_poly_from_type(c, tmpl, param.type_expr, bounds[pi2], bounds)
+							}
+						}
+					}
+				}
 				all_bound := true
 				for b in bounds {
 					if b == types.INVALID {
@@ -4965,6 +4986,22 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = types.TYPEID
 			out.pos = e.pos
 			out.int_value = u64(tid)
+			return out
+		}
+		if callee_index < 0 && (call_base_name(e.name) == "size_of" || call_base_name(e.name) == "align_of") && len(e.args) == 1 && e.args[0].type_expr == nil {
+			ce := check_expr(c, e.args[0], false)
+			if ce == nil {
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Int_Literal
+			out.type = types.INT
+			out.pos = e.pos
+			if call_base_name(e.name) == "size_of" {
+				out.int_value = u64(types.size_of(&c.program.types, ce.type))
+			} else {
+				out.int_value = u64(types.align_of(&c.program.types, ce.type))
+			}
 			return out
 		}
 		if callee_index < 0 && (call_base_name(e.name) == "size_of" || call_base_name(e.name) == "align_of" || call_base_name(e.name) == "offset_of") {

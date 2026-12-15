@@ -185,6 +185,15 @@ parse_type_arg_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Type_Expr
 
 @(private)
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
+	if peek(p).kind == .Dot_Dot {
+		advance(p)
+		if peek(p).kind == .Dot {
+			advance(p)
+		}
+		node := new_type_expr(p, .Named, peek(p).pos)
+		node.name = "any"
+		return node, true
+	}
 	if peek(p).kind == .Bang {
 		tok := advance(p)
 		node := new_type_expr(p, .Named, tok.pos)
@@ -515,6 +524,16 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		tok := advance(p)
 		if peek(p).kind == .Ident && text_of(file, peek(p)) == "dynamic" {
 			advance(p)
+			if peek(p).kind == .Semicolon {
+				advance(p)
+				// Fixed-capacity dynamic: [dynamic; N]T — length parsed for syntax; treated as [dynamic]T.
+				if peek(p).kind == .Int_Lit || peek(p).kind == .Ident || peek(p).kind == .Dollar {
+					if peek(p).kind == .Dollar {
+						advance(p)
+					}
+					advance(p)
+				}
+			}
 			if _, close_ok := expect(p, .RBracket); !close_ok {
 				return nil, false
 			}
@@ -2181,6 +2200,10 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 	params := make([dynamic]ast.Param, 0, 4)
 	if peek(p).kind != .RParen {
 		for {
+			any_int_param := false
+			if peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "any_int" {
+				any_int_param = true
+			}
 			skip_directives(p)
 			if peek(p).kind == .Dollar {
 				dollar_names := make([dynamic]lexer.Token, 0, 2)
@@ -2252,6 +2275,20 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 				append(&names, advance(p))
 			}
 
+			if any_int_param && peek(p).kind != .Colon && peek(p).kind != .Colon_Equals {
+				int_te := new_type_expr(p, .Named, peek(p).pos)
+				int_te.name = "int"
+				append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = int_te})
+				delete(names)
+				if peek(p).kind == .Comma {
+					advance(p)
+					if peek(p).kind == .RParen {
+						break
+					}
+					continue
+				}
+				break
+			}
 			if peek(p).kind == .Colon_Equals {
 				advance(p)
 				if len(names) != 1 {
@@ -3728,7 +3765,30 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 	if peek(p).kind != .RParen {
 		first_kind := peek(p).kind
 		if first_kind == .Ident || first_kind == .Caret || first_kind == .LBracket || first_kind == .Kw_Proc || first_kind == .Hash {
+			saved_at := p.at
+			saved_failed := p.failed
+			saved_diags := len(p.diags.items)
 			te, te_ok := parse_type_expr(p, file)
+			looks_like_expr := false
+			if te_ok {
+				#partial switch peek(p).kind {
+				case .LBracket, .LParen, .Dot:
+					looks_like_expr = true
+				}
+			}
+			if !te_ok || looks_like_expr {
+				p.at = saved_at
+				p.failed = saved_failed
+				resize(&p.diags.items, saved_diags)
+				first2, first2_ok := parse_expr_nested(p, file)
+				if !first2_ok {
+					delete(args)
+					delete(names)
+					return nil, nil, false
+				}
+				append(&args, first2)
+				append(&names, "")
+			} else {
 			if !te_ok {
 				delete(args)
 				delete(names)
@@ -3740,6 +3800,7 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 			type_node.type_expr = te
 			append(&args, type_node)
 			append(&names, "")
+			}
 		} else {
 			first, first_ok := parse_expr_nested(p, file)
 			if !first_ok {
@@ -4741,6 +4802,13 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		te, te_ok := parse_type_expr(p, file)
 		if !te_ok {
 			return nil, false
+		}
+		if peek(p).kind != .LBrace {
+			type_node := new(ast.Expr)
+			type_node.kind = .Int_Literal
+			type_node.pos = te.pos
+			type_node.type_expr = te
+			return type_node, true
 		}
 		args, key_exprs, has_keys, args_ok := parse_array_literal_args(p, file)
 		if !args_ok {
