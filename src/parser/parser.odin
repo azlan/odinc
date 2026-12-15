@@ -19,6 +19,8 @@ Parser :: struct {
 	range_counter: int,
 	iter_counter: int,
 	pending_is_test: bool,
+	pending_is_init: bool,
+	pending_is_fini: bool,
 	pending_private_file: bool,
 	cur_when_cond: ^ast.Expr,
 	cur_when_neg: bool,
@@ -56,6 +58,12 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			if text_of(file, peek(p)) == "test" {
 				found_test = true
 			}
+			if text_of(file, peek(p)) == "init" {
+				p.pending_is_init = true
+			}
+			if text_of(file, peek(p)) == "fini" {
+				p.pending_is_fini = true
+			}
 			advance(p)
 			continue
 		}
@@ -73,6 +81,12 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 				first_ident = false
 				if text_of(file, tok) == "test" {
 					found_test = true
+				}
+				if text_of(file, tok) == "init" {
+					p.pending_is_init = true
+				}
+				if text_of(file, tok) == "fini" {
+					p.pending_is_fini = true
 				}
 				if text_of(file, tok) == "private" && peek(p).kind == .Assign && peek_next(p).kind == .String_Lit && text_of(file, peek_next(p)) == "\"file\"" {
 					p.pending_private_file = true
@@ -3804,6 +3818,10 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	p.pending_link_name = ""
 	pd.is_test = p.pending_is_test && !is_foreign
 	p.pending_is_test = false
+	pd.is_init = p.pending_is_init && !is_foreign
+	p.pending_is_init = false
+	pd.is_fini = p.pending_is_fini && !is_foreign
+	p.pending_is_fini = false
 	prev_proc_name := p.cur_proc_name
 	p.cur_proc_name = text_of(file, peek(p))
 	defer p.cur_proc_name = prev_proc_name

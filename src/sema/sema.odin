@@ -14393,6 +14393,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp.name = apd.name
 		cp.is_foreign = apd.is_foreign
 		cp.is_stub = apd.is_stub
+		cp.is_init = apd.is_init
+		cp.is_fini = apd.is_fini
 		cp.is_asm = apd.is_asm
 		cp.asm_body = apd.asm_body
 		for am in apd.asm_ins {

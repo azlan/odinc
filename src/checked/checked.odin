@@ -113,6 +113,8 @@ Procedure :: struct {
 	is_never: bool,
 	optional_ok: bool,
 	is_stub: bool,
+	is_init: bool,
+	is_fini: bool,
 	has_context: bool,
 	// Internal variadic parameter local index (slice-typed), or -1. Foreign
 	// variadic procedures have no slice local; see variadic_elem.

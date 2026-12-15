@@ -7395,8 +7395,24 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		// Raw Linux _start entry: RSP is 16-byte aligned at process entry. Initialize
 		// globals, call odinc main, then exit with its result via SYS_exit.
 		emit_global_inits(&m, global_offsets)
+		for ip in 0 ..< proc_count {
+			if program.procs[ip].is_init {
+				xor_r32_r32(&m.e, .RDI, .RDI)
+				init_off := call_rel32(&m.e)
+				append(&m.call_fixups, Call_Fixup{disp_offset = init_off, callee = ip})
+			}
+		}
 		main_call_off := call_rel32(&m.e)
 		append(&m.call_fixups, Call_Fixup{disp_offset = main_call_off, callee = main_index})
+		push_r64(&m.e, .RAX)
+		for fp := proc_count - 1; fp >= 0; fp -= 1 {
+			if program.procs[fp].is_fini {
+				xor_r32_r32(&m.e, .RDI, .RDI)
+				fini_off := call_rel32(&m.e)
+				append(&m.call_fixups, Call_Fixup{disp_offset = fini_off, callee = fp})
+			}
+		}
+		pop_r64(&m.e, .RAX)
 		if types.kind_of(&program.types, program.procs[main_index].return_type) == .Int {
 			mov_r64_r64(&m.e, .RDI, .RAX)
 		} else {
@@ -7410,8 +7426,24 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		push_r64(&m.e, .RBP)
 		mov_r64_r64(&m.e, .RBP, .RSP)
 		emit_global_inits(&m, global_offsets)
+		for ip2 in 0 ..< proc_count {
+			if program.procs[ip2].is_init {
+				xor_r32_r32(&m.e, .RDI, .RDI)
+				init_off2 := call_rel32(&m.e)
+				append(&m.call_fixups, Call_Fixup{disp_offset = init_off2, callee = ip2})
+			}
+		}
 		main_call_off := call_rel32(&m.e)
 		append(&m.call_fixups, Call_Fixup{disp_offset = main_call_off, callee = main_index})
+		push_r64(&m.e, .RAX)
+		for fp2 := proc_count - 1; fp2 >= 0; fp2 -= 1 {
+			if program.procs[fp2].is_fini {
+				xor_r32_r32(&m.e, .RDI, .RDI)
+				fini_off2 := call_rel32(&m.e)
+				append(&m.call_fixups, Call_Fixup{disp_offset = fini_off2, callee = fp2})
+			}
+		}
+		pop_r64(&m.e, .RAX)
 		if types.kind_of(&program.types, program.procs[main_index].return_type) != .Int {
 			mov_r32_imm32(&m.e, .RAX, 0)
 		}
