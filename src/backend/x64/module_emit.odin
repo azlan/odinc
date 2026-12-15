@@ -1255,7 +1255,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op:
 		unreachable()
 	}
 }
@@ -1444,6 +1444,21 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
 	base_kind := types.kind_of(tt, expr.left.type)
+	if types.kind_of(tt, expr.type) == .Multi_Pointer {
+		stride_mp := types.size_of(tt, types.elem_of(tt, expr.left.type))
+		emit_expr(p, expr.left)
+		if expr.low != nil {
+			push_rax(p)
+			emit_expr(p, expr.low)
+			if stride_mp != 1 {
+				mov_r64_imm64(e, .RCX, u64(stride_mp))
+				imul_r64_r64(e, .RAX, .RCX)
+			}
+			pop_reg(p, .RCX)
+			add_r64_r64(e, .RAX, .RCX)
+		}
+		return
+	}
 	temp_off := alloc_temp(p, 16)
 	stride := 1
 
@@ -4101,6 +4116,12 @@ case .Complex_Construct:
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		}
 
+	case .Overflow_Op:
+		{
+			emit_overflow_compute(p, expr, false)
+			if is_int_scalar_kind(types.kind_of(&p.m.program.types, expr.type)) { emit_normalize_rax(e, types.kind_of(&p.m.program.types, expr.type)) }
+		}
+
 	case .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare:
 		emit_mem_op_expr(p, expr)
 
@@ -4284,6 +4305,16 @@ case .Complex_Construct:
 				bind_label(p, zero_l)
 				mov_r64_imm64(e, .RAX, 64)
 				bind_label(p, done_l)
+			}
+		case .Byte_Swap:
+			{
+				sz_bs := types.size_of(&p.m.program.types, expr.left.type)
+				bswap_r64(e, .RAX)
+				if sz_bs < 8 {
+					mov_r64_imm64(e, .RCX, u64(64 - 8 * sz_bs))
+					shr_r64_cl(e, .RAX)
+				}
+				if is_int_scalar_kind(types.kind_of(&p.m.program.types, expr.type)) { emit_normalize_rax(e, types.kind_of(&p.m.program.types, expr.type)) }
 			}
 		case .Not:
 			test_r64_r64(e, .RAX, .RAX)
@@ -4545,6 +4576,9 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 	if e.kind == .Make && e.or_index == 1 {
 		return e.type if index == 0 else types.RAWPTR
 	}
+	if e.kind == .Overflow_Op {
+		return e.type if index == 0 else types.BOOL
+	}
 	if e.kind == .Type_Assert {
 		return e.type if index == 0 else types.BOOL
 	}
@@ -4553,6 +4587,101 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 	}
 	pd := types.proc_data(&p.m.program.types, e.left.type)
 	return pd.returns[index]
+}
+
+@(private)
+emit_overflow_compute :: proc(p: ^Proc_Builder, call: ^checked.Expr, want_flag: bool) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	tk := types.kind_of(tt, call.type)
+	emit_expr(p, call.args[0])
+	push_rax(p)
+	emit_expr(p, call.args[1])
+	mov_r64_r64(e, .RCX, .RAX)
+	pop_reg(p, .RAX)
+	mov_r64_r64(e, .R8, .RAX)
+	mov_r64_r64(e, .R9, .RCX)
+	xor_r32_r32(e, .R11, .R11)
+	switch call.or_index {
+	case 0: add_r64_r64(e, .RAX, .RCX)
+	case 1: sub_r64_r64(e, .RAX, .RCX)
+	case 2: imul_r64_r64(e, .RAX, .RCX)
+	}
+	mov_r64_r64(e, .R10, .RAX)
+	if want_flag {
+		ov_l := new_label(p)
+		done_l := new_label(p)
+		// Normalize-demand check for sub-64 widths handled after normalize below via saved copy compare.
+		bw := types.size_of(tt, call.type) * 8
+		if bw < 64 {
+			if is_int_scalar_kind(tk) { emit_normalize_rax(e, tk) }
+			cmp_r64_r64(e, .RAX, .R10)
+			emit_jcc(p, .NE, ov_l)
+		} else {
+			if call.or_index == 2 {
+				// mul: overflow iff a != 0 && r/a != b
+				test_r64_r64(e, .R8, .R8)
+				emit_jcc(p, .E, done_l)
+				mov_r64_r64(e, .RAX, .R10)
+				cqo(e)
+				idiv_r64(e, .R9)
+				cmp_r64_r64(e, .RAX, .R8)
+				mov_r64_r64(e, .RAX, .R10)
+				emit_jcc(p, .NE, ov_l)
+			} else if is_signed_int_kind(tk) {
+				// add: sign(a)==sign(b) && sign(r)!=sign(a); sub: sign(a)!=sign(b) && sign(r)!=sign(a)
+				mov_r64_r64(e, .RAX, .R8)
+				xor_r64_r64(e, .RAX, .R9)
+				js_noov := new_label(p)
+				if call.or_index == 0 {
+					emit_jcc(p, .S, js_noov)
+				} else {
+					emit_jcc(p, .NP, js_noov)
+				}
+				mov_r64_r64(e, .RAX, .R10)
+				xor_r64_r64(e, .RAX, .R8)
+				emit_jcc(p, .S, ov_l)
+				bind_label(p, js_noov)
+				mov_r64_r64(e, .RAX, .R10)
+			} else {
+				// unsigned 64-bit add/sub carry/borrow
+				if call.or_index == 0 {
+					cmp_r64_r64(e, .R10, .R8)
+					emit_jcc(p, .B, ov_l)
+				} else {
+					cmp_r64_r64(e, .R8, .R9)
+					emit_jcc(p, .B, ov_l)
+				}
+			}
+		}
+		emit_jmp(p, done_l)
+		bind_label(p, ov_l)
+		mov_r64_imm64(e, .R11, 1)
+		bind_label(p, done_l)
+	}
+}
+
+@(private)
+emit_overflow_multi :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
+	e := &p.m.e
+	tt := &p.m.program.types
+	rets := make([dynamic]checked.Return_Info, 0, 2)
+	defer delete(rets)
+	append(&rets, checked.Return_Info{type = call.type, local = -1})
+	append(&rets, checked.Return_Info{type = types.BOOL, local = -1})
+	buf_off := alloc_temp(p, return_buffer_size(tt, rets[:]))
+	cursor := 0
+	val_slot := return_slot_offset(tt, call.type, &cursor)
+	bool_slot := return_slot_offset(tt, types.BOOL, &cursor)
+	emit_overflow_compute(p, call, true)
+	if is_int_scalar_kind(types.kind_of(tt, call.type)) && types.size_of(tt, call.type) < 8 {
+		// rax already normalized for <64 widths in flag path; ensure canonical
+		emit_normalize_rax(e, types.kind_of(tt, call.type))
+	}
+	emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot))
+	mov_r64_r64(e, .RAX, .R11)
+	mov_m64_r64(e, .RBP, -i32(buf_off) + i32(bool_slot), .RAX)
+	return buf_off
 }
 
 @(private)
@@ -4576,6 +4705,9 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 			mov_m64_r64(e, .RBP, -i32(buf_off) + i32(err_slot), .RAX)
 		}
 		return buf_off
+	}
+	if call.kind == .Overflow_Op {
+		return emit_overflow_multi(p, call)
 	}
 	if call.kind != .Type_Assert {
 		return emit_call(p, call)
@@ -4633,6 +4765,9 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 		return e.or_index == 1
 	}
 	if e.kind == .Make && e.or_index == 1 {
+		return true
+	}
+	if e.kind == .Overflow_Op {
 		return true
 	}
 	if e.kind != .Call {

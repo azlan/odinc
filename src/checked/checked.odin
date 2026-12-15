@@ -6,11 +6,11 @@ import "../types"
 // Procedure-local checked tree. This is the last representation before machine
 // code; it exists only for one procedure at a time and is discarded after emission.
 
-Unary_Op :: enum { Neg, Not, Complement, Abs, Sqrt, Count_Leading_Zeros, Count_Trailing_Zeros }
+Unary_Op :: enum { Neg, Not, Complement, Abs, Sqrt, Count_Leading_Zeros, Count_Trailing_Zeros, Byte_Swap }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In, AndNot, Shl, Shr, Not_In, Mod, Min, Max }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }
 
-Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, Nil_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal, Conversion, Assert, Panic, Transmute, Proc_Value, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Type_Of, Set_Literal, Imaginary_Literal, Component, Append, Pop, Clear, Cap, Make, New_Alloc, Free, Swizzle, Shuffle, Mem_Copy, Mem_Zero, Mem_Move, Mem_Compare, Ternary, Variadic_Pack, Spread, Caller_Location, Min_Max, Range_Expr, Syscall, Raw_Data, Type_Info_Of, Simd_Extract, Simd_Indices, Simd_Select, Simd_Swizzle, Simd_Reduce, Unaligned_Store, Atomic, Complex_Construct }
+Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, Nil_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal, Conversion, Assert, Panic, Transmute, Proc_Value, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Type_Of, Set_Literal, Imaginary_Literal, Component, Append, Pop, Clear, Cap, Make, New_Alloc, Free, Swizzle, Shuffle, Mem_Copy, Mem_Zero, Mem_Move, Mem_Compare, Ternary, Variadic_Pack, Spread, Caller_Location, Min_Max, Range_Expr, Syscall, Raw_Data, Type_Info_Of, Simd_Extract, Simd_Indices, Simd_Select, Simd_Swizzle, Simd_Reduce, Unaligned_Store, Atomic, Complex_Construct, Overflow_Op }
 
 Expr :: struct {
 	kind: Expr_Kind,

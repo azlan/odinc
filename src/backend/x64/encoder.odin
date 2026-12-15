@@ -244,6 +244,7 @@ Condition :: enum u8 {
 	A  = 0x7,
 	P  = 0xA,
 	NP = 0xB,
+	S  = 0x8,
 }
 
 // test r64, r64
@@ -512,6 +513,12 @@ mulss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x59, u
 divss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5E, u8(dst), u8(src), false) }
 sqrtsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x51, u8(dst), u8(src), false) }
 sqrtss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x51, u8(dst), u8(src), false) }
+
+// bswap r64
+bswap_r64 :: proc(e: ^Emitter, reg: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0x0F, 0xC8 | (u8(reg) & 0x07))
+}
 
 // bsr r64, r/m64 (bit scan reverse)
 bsr_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {

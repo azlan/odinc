@@ -4628,6 +4628,30 @@ main :: proc() -> int {
     return 42
 }'
 
+build_and_run overflow_intrinsics 42 'package main
+main :: proc() -> int {
+    a: i32 = 2000000000
+    r, ov := overflow_add(a, a)
+    if !ov { return 1 }
+    _ = r
+    x: u8 = 200
+    r2, ov2 := overflow_add(x, x)
+    if !ov2 { return 2 }
+    if r2 != 144 { return 3 }
+    y: i64 = 40
+    r3, ov3 := overflow_add(y, i64(2))
+    if ov3 || r3 != 42 { return 4 }
+    r4, ov4 := overflow_mul(i32(100000), i32(100000))
+    if !ov4 { return 5 }
+    _ = r4
+    r5, ov5 := overflow_sub(i32(-2000000000), i32(1000000000))
+    if !ov5 { return 6 }
+    _ = r5
+    if max(u8) != 255 { return 7 }
+    if min(i32) != -2147483648 { return 8 }
+    return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
