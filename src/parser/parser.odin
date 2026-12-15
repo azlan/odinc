@@ -17,9 +17,37 @@ Parser :: struct {
 	owned_bytes: [dynamic][]u8,
 	range_counter: int,
 	iter_counter: int,
+	pending_is_test: bool,
 	// True while parsing a top-level condition/post expression that is followed
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
-	suppress_struct_literal: bool,
+
+suppress_struct_literal: bool,
+}
+
+	@(private)
+skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
+	found_test := false
+	for peek(p).kind == .At {
+		advance(p)
+		if peek(p).kind != .LParen {
+			break
+		}
+		advance(p)
+		depth := 1
+		first_ident := true
+		for depth > 0 && peek(p).kind != .EOF {
+			tok := advance(p)
+			if tok.kind == .LParen { depth += 1 }
+			if tok.kind == .RParen { depth -= 1 }
+			if tok.kind == .Ident && depth == 1 && first_ident {
+				first_ident = false
+				if text_of(file, tok) == "test" {
+					found_test = true
+				}
+			}
+		}
+	}
+	return found_test
 }
 
 @(private)
@@ -779,6 +807,13 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 			continue
 		}
 
+		if peek(&p).kind == .At {
+			if skip_attributes(&p, file) {
+				p.pending_is_test = true
+			}
+			continue
+		}
+
 		if peek(&p).kind != .Ident {
 			fail(&p, peek(&p), "expected a top-level declaration")
 			break
@@ -944,6 +979,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 			delete(fields)
 			return sd, false
 		}
+		_ = skip_attributes(p, file)
 		using_field := false
 		if peek(p).kind == .Kw_Using {
 			advance(p)
@@ -1291,6 +1327,8 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Global_Decl, ok
 
 @(private)
 parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast.Proc, ok: bool) {
+	pd.is_test = p.pending_is_test && !is_foreign
+	p.pending_is_test = false
 	name_tok := advance(p)
 	pd.name = text_of(file, name_tok)
 	pd.name_pos = name_tok.pos
@@ -1466,6 +1504,7 @@ parse_block :: proc(p: ^Parser, file: ^source.File) -> (stmts: []^ast.Stmt, clos
 
 @(private)
 parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
+	_ = skip_attributes(p, file)
 	tok := peek(p)
 
 	#partial switch tok.kind {

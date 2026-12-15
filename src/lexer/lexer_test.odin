@@ -119,9 +119,9 @@ test_lex_errors :: proc(t: ^testing.T) {
 	tokens := lex_all(&file, &diags)
 	defer delete(tokens)
 
-	// 0x has no digits, 123abc has a decimal-invalid digit, and @ is unexpected.
-	testing.expect_value(t, len(diags.items), 3)
-	testing.expect_value(t, tokens[len(tokens) - 2].kind, Token_Kind.Invalid)
+	// 0x has no digits and 123abc has a decimal-invalid digit; @ lexes as At.
+	testing.expect_value(t, len(diags.items), 2)
+	testing.expect_value(t, tokens[len(tokens) - 2].kind, Token_Kind.At)
 	testing.expect_value(t, tokens[len(tokens) - 1].kind, Token_Kind.EOF)
 }
 

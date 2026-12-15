@@ -176,6 +176,7 @@ Proc :: struct {
 	pos: int,
 	end_pos: int,
 	is_foreign: bool,
+	is_test: bool,
 	contextless: bool,
 	foreign_link_name: string,
 }

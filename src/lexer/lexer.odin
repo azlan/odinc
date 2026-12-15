@@ -37,6 +37,7 @@ Token_Kind :: enum {
 	Kw_In,
 	Hash,
 	Dollar,
+	At,
 
 	LParen,
 	RParen,
@@ -127,6 +128,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Kw_In:          return "'in'"
 	case .Hash:           return "'#'"
 	case .Dollar:         return "'$'"
+	case .At:             return "'@'"
 	case .LParen:         return "'('"
 	case .RParen:         return "')'"
 	case .LBrace:         return "'{'"
@@ -394,6 +396,7 @@ scan_token :: proc(l: ^Lexer) -> Token {
 	case '!': kind = .Bang
 	case '~': kind = .Tilde
 	case '#': kind = .Hash
+	case '@': kind = .At
 	case '$': kind = .Dollar
 	case '<': kind = .Lt
 	case '>': kind = .Gt

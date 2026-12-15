@@ -3780,6 +3780,47 @@ EOF
 	fi
 fi
 
+build_and_run attributes_skipped 42 'package main
+@(private="file")
+hidden :: proc() -> int { return 40 }
+P :: struct { @(align=8) x: int }
+main :: proc() -> int {
+	@(test)
+	y := hidden()
+	if y + 2 != 42 { return 1 }
+	return 42
+}'
+
+TEST_MODE_DIR="$TMP/test_mode"
+mkdir -p "$TEST_MODE_DIR"
+cat > "$TEST_MODE_DIR/tests.odin" <<'EOF'
+package main
+counter := 0
+@(test)
+test_one :: proc() { counter = 1 }
+@(test)
+test_two :: proc() { if counter != 1 { panic("expected counter==1") } }
+EOF
+if "$ODIN_BIN" test "$TEST_MODE_DIR/tests.odin" -o "$TEST_MODE_DIR/bin" >/dev/null 2>&1; then
+	echo "ok   odinc_test_mode (exit 0)"
+	pass=$((pass + 1))
+else
+	echo "FAIL odinc_test_mode: expected exit 0" >&2
+	fail=$((fail + 1))
+fi
+cat > "$TEST_MODE_DIR/failing.odin" <<'EOF'
+package main
+@(test)
+test_fail :: proc() { panic("boom") }
+EOF
+if "$ODIN_BIN" test "$TEST_MODE_DIR/failing.odin" -o "$TEST_MODE_DIR/bin2" >/dev/null 2>&1; then
+	echo "FAIL odinc_test_mode_failures: expected nonzero exit" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   odinc_test_mode_failures (nonzero exit)"
+	pass=$((pass + 1))
+fi
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

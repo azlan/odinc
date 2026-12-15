@@ -3,9 +3,15 @@ package main
 import "core:fmt"
 import "core:os"
 import "../../src/driver"
+import "core:strings"
 import "../../src/spike"
 
 VERSION :: "0.0.0-dev"
+
+foreign import libc "system:c"
+foreign libc {
+	system :: proc(cmd: cstring) -> i32 ---
+}
 
 print_usage :: proc() {
 	fmt.println("odinc", VERSION)
@@ -14,6 +20,7 @@ print_usage :: proc() {
 	fmt.println("  odinc help")
 	fmt.println("  odinc build <file.odin> [-o <path>]")
 	fmt.println("  odinc check <file.odin>")
+	fmt.println("  odinc test <file.odin> [-o <path>]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
 }
 
@@ -70,6 +77,54 @@ main :: proc() {
 
 		if !driver.compile_and_link(src_path, string(data), out_path) {
 			os.exit(1)
+		}
+
+	case "test":
+		src_path := ""
+		out_path := "odinc_test_bin"
+		i := 2
+		for i < len(args) {
+			arg := args[i]
+			if arg == "-o" {
+				if i + 1 >= len(args) {
+					fmt.eprintln("odinc: expected a path after '-o'")
+					os.exit(2)
+				}
+				out_path = args[i + 1]
+				i += 2
+			} else if len(arg) > 0 && arg[0] == '-' {
+				fmt.eprintfln("odinc: unknown option %q", arg)
+				os.exit(2)
+			} else {
+				if src_path != "" {
+					fmt.eprintln("odinc: multiple input files are not supported yet")
+					os.exit(2)
+				}
+				src_path = arg
+				i += 1
+			}
+		}
+		if src_path == "" {
+			fmt.eprintln("odinc: no input file")
+			os.exit(2)
+		}
+		data, read_err := os.read_entire_file(src_path, context.allocator)
+		if read_err != nil {
+			fmt.eprintfln("odinc: could not read '%s': %v", src_path, read_err)
+			os.exit(1)
+		}
+		defer delete(data)
+		if !driver.compile_and_link(src_path, string(data), out_path, true) {
+			os.exit(1)
+		}
+		{
+			cmd_text := fmt.aprintf("\"%s\"", out_path)
+			defer delete(cmd_text)
+			c_cmd := strings.clone_to_cstring(cmd_text)
+			status := system(c_cmd)
+			if status != 0 {
+				os.exit(int(status >> 8) & 0xff)
+			}
 		}
 
 	case "check":

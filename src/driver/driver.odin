@@ -111,7 +111,7 @@ check_file :: proc(src_path, text: string) -> bool {
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
-compile_and_link :: proc(src_path, text, out_path: string) -> bool {
+compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false) -> bool {
 	file: src.File
 	src.file_init(&file, src_path, text)
 	defer src.file_destroy(&file)
@@ -144,6 +144,45 @@ compile_and_link :: proc(src_path, text, out_path: string) -> bool {
 			fmt.eprintln("odinc: package loading failed without a diagnostic")
 		}
 		return false
+	}
+
+	if test_mode {
+		test_names := make([dynamic]string)
+		defer delete(test_names)
+		has_main := false
+		for &tp in ast_file.procs {
+			if tp.name == "main" && !tp.is_foreign {
+				has_main = true
+			}
+			if tp.is_test && !tp.is_foreign {
+				append(&test_names, tp.name)
+			}
+		}
+		if has_main {
+			fmt.eprintln("odinc: test mode requires no 'main' procedure")
+			return false
+		}
+		if len(test_names) == 0 {
+			fmt.eprintln("odinc: no @(test) procedures found")
+			return false
+		}
+		synth_main: ast.Proc
+		synth_main.name = "main"
+		synth_main.body = make([]^ast.Stmt, len(test_names))
+		for tn, ti in test_names {
+			call_expr := new(ast.Expr)
+			call_expr.kind = .Call
+			call_expr.name = tn
+			call_expr.pos = 0
+			st := new(ast.Stmt)
+			st.kind = .Expr
+			st.expr = call_expr
+			synth_main.body[ti] = st
+		}
+		new_procs := make([]ast.Proc, len(ast_file.procs) + 1)
+		copy(new_procs, ast_file.procs)
+		new_procs[len(ast_file.procs)] = synth_main
+		ast_file.procs = new_procs
 	}
 
 	program, checked_ok := sema.check(ast_file, &diags)
