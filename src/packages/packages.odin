@@ -1001,8 +1001,22 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^Fil
 
 	rewrite_type(ctx, pkg_index, s.type_expr, loc)
 	rewrite_expr(ctx, pkg_index, s.lhs, loc)
+	for le in s.lhs_list {
+		rewrite_expr(ctx, pkg_index, le, loc)
+	}
 	rewrite_expr(ctx, pkg_index, s.expr, loc)
+	for ee in s.exprs {
+		rewrite_expr(ctx, pkg_index, ee, loc)
+	}
 	rewrite_expr(ctx, pkg_index, s.cond, loc)
+	for &cs in s.cases {
+		for v in cs.values {
+			rewrite_expr(ctx, pkg_index, v, loc)
+		}
+		for bs in cs.body {
+			rewrite_stmt(ctx, pkg_index, bs, loc)
+		}
+	}
 
 	for child in s.body {
 		rewrite_stmt(ctx, pkg_index, child, loc)

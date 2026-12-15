@@ -4560,6 +4560,33 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run simd_intrinsics_atomics 42 'package main
+main :: proc() -> int {
+    a := #simd[4]i32{1,2,3,4}
+    b := #simd[4]i32{10,20,30,40}
+    s := simd_add(a, b)
+    if s[0] != 11 || s[3] != 44 { return 1 }
+    if simd_reduce_add(s) != 110 { return 2 }
+    m := simd_extract_lsbs(#simd[4]u8{1,0,1,1})
+    if !(0 in m) || (1 in m) || !(2 in m) || !(3 in m) { return 3 }
+    idx := simd_indices(#simd[4]i32)
+    if idx[2] != 2 { return 4 }
+    sel := simd_select(#simd[4]bool{true,false,true,false}, a, b)
+    if sel[0] != 1 || sel[1] != 20 { return 5 }
+    sw := simd_runtime_swizzle(a, #simd[4]i32{3,2,1,0})
+    if sw[0] != 4 || sw[3] != 1 { return 6 }
+    x: int = 40
+    if atomic_add(&x, 2) != 40 || x != 42 { return 7 }
+    unaligned_store(cast(rawptr)&x, 42)
+    if unaligned_load(cast(^int)&x) != 42 { return 8 }
+    y: int = 5
+    if atomic_exchange(&y, 100) != 5 || y != 100 { return 9 }
+    atomic_store(&y, 77)
+    if atomic_load(&y) != 77 { return 10 }
+    if atomic_sub(&y, 7) != 77 || y != 70 { return 11 }
+    return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

@@ -510,6 +510,10 @@ addss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x58, u
 subss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5C, u8(dst), u8(src), false) }
 mulss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x59, u8(dst), u8(src), false) }
 divss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5E, u8(dst), u8(src), false) }
+minsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x5D, u8(dst), u8(src), false) }
+maxsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x5F, u8(dst), u8(src), false) }
+minss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5D, u8(dst), u8(src), false) }
+maxss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5F, u8(dst), u8(src), false) }
 
 // ucomisd xmm1, xmm2: reg field is a, r/m is b.
 ucomisd_xmm_xmm :: proc(e: ^Emitter, a, b: Xmm) { emit_sse_rr(e, 0x66, 0x2E, u8(a), u8(b), false) }
@@ -553,19 +557,19 @@ xorps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x00, 0x57, u
 // shl r64, cl
 shl_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0x48, 0xD3, 0xE0 | (u8(dst) & 0x07))
+	append(&e.code, 0xD3, 0xE0 | (u8(dst) & 0x07))
 }
 
 // sar r64, cl (arithmetic)
 sar_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0x48, 0xD3, 0xF8 | (u8(dst) & 0x07))
+	append(&e.code, 0xD3, 0xF8 | (u8(dst) & 0x07))
 }
 
 // shr r64, cl (logical)
 shr_r64_cl :: proc(e: ^Emitter, dst: Reg) {
 	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
-	append(&e.code, 0x48, 0xD3, 0xE8 | (u8(dst) & 0x07))
+	append(&e.code, 0xD3, 0xE8 | (u8(dst) & 0x07))
 }
 
 not_r64 :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 2, reg) }

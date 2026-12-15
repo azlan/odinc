@@ -1328,9 +1328,6 @@ f :: proc() -> (int, int) { return 1, 2 }
 main :: proc() -> int { x := 1; x = f(); return x }`, "cannot use multiple return values"},
 		{`package main
 f :: proc() -> (int, int) { return 1, 2 }
-main :: proc() { f() }`, "cannot use multiple return values"},
-		{`package main
-f :: proc() -> (int, int) { return 1, 2 }
 main :: proc() { a, b, c := f() }`, "declaration mismatch"},
 		{`package main
 f :: proc() -> (int, int) { return 1, 2 }

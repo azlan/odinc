@@ -62,6 +62,8 @@ Module_Builder :: struct {
 	proc_value_fixups: [dynamic]Call_Fixup,
 	bounds_fixups: [dynamic]Bounds_Fixup,
 	relocations: [dynamic]elf.Relocation,
+	ti_fixups: [dynamic]Ti_Fixup,
+	ti_offsets: map[types.ID]int,
 	rodata: [dynamic]u8,
 	data: [dynamic]u8,
 	global_offsets: []int,
@@ -1253,7 +1255,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic:
 		unreachable()
 	}
 }
@@ -3267,6 +3269,31 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+emit_lock_xadd_mem_rcx :: proc(e: ^Emitter, src: Reg, opcode: u8) {
+	// lock <op> [rcx], src  (opcode: 0x01 add, 0x29 sub, 0x21 and, 0x09 or, 0x31 xor, 0x87 xchg, 0xC1 xadd handled separately)
+	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0xF0, opcode, 0x01 | ((u8(src) & 0x07) << 3))
+}
+
+@(private)
+emit_lock_xadd_rcx :: proc(e: ^Emitter, src: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0xF0, 0x0F, 0xC1, 0x01 | ((u8(src) & 0x07) << 3))
+}
+
+@(private)
+emit_lock_xchg_mem_rcx :: proc(e: ^Emitter, src: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0xF0, 0x87, 0x01 | ((u8(src) & 0x07) << 3))
+}
+
+@(private)
+emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0xF0, 0x0F, 0xB1, 0x01 | ((u8(src) & 0x07) << 3))
+}
+
+@(private)
 emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	switch expr.kind {
@@ -3782,11 +3809,258 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Type_Info_Of:
 		{
-			temp_off := alloc_temp(p, 64)
+			disp_off := lea_rax_rip(e)
+			append(&p.m.relocations, elf.Relocation{
+				offset = u64(disp_off), kind = .PC32, target = .Data, addend = -4,
+			})
+			append(&p.m.ti_fixups, Ti_Fixup{reloc_index = len(p.m.relocations) - 1, tid = types.ID(expr.int_value)})
+		}
+
+	case .Simd_Extract:
+		{
+			tt := &p.m.program.types
+			info := types.info_of(tt, expr.left.type)
+			elem_size := types.size_of(tt, info.elem)
+			emit_expr(p, expr.left)
+			mov_r64_r64(e, .R11, .RAX)
+			xor_r32_r32(e, .R10, .R10)
+			bitpos := u64(elem_size * 8 - 1) if expr.or_index == 0 else 0
+			for li := info.array_len - 1; li >= 0; li -= 1 {
+				mov_r64_m64(e, .RAX, .R11, i32(li * elem_size))
+				if bitpos > 0 {
+					shr_r64_imm8(e, .RAX, u8(bitpos))
+				}
+				and_r64_imm32(e, .RAX, 1)
+				mov_r64_imm64(e, .RCX, 1)
+				shl_r64_cl(e, .R10)
+				or_r64_r64(e, .R10, .RAX)
+			}
+			mov_r64_r64(e, .RAX, .R10)
+		}
+
+	case .Simd_Indices:
+		{
+			tt := &p.m.program.types
+			tid := types.ID(expr.int_value)
+			info := types.info_of(tt, tid)
+			elem_size := types.size_of(tt, info.elem)
+			temp_off := alloc_temp(p, types.size_of(tt, tid))
+			lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+			ek := types.kind_of(tt, info.elem)
+			for li in 0 ..< info.array_len {
+				mov_r64_imm64(e, .RAX, u64(li))
+				if ek == .F32 {
+					cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+					movd_r32_xmm(e, .RAX, .XMM0)
+				} else if ek == .F64 {
+					cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+					movq_r64_xmm(e, .RAX, .XMM0)
+				}
+				if ek == .F32 {
+					mov_m32_r64(e, .RCX, i32(li * elem_size), .RAX)
+				} else if ek == .F64 {
+					mov_m64_r64(e, .RCX, i32(li * elem_size), .RAX)
+				} else {
+					emit_store_int_reg_to_mem(e, ek, .RCX, i32(li * elem_size), .RAX)
+				}
+			}
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-			xor_r32_r32(e, .RCX, .RCX)
-			for off := 0; off < 64; off += 8 {
-				mov_m64_r64(e, .RAX, i32(off), .RCX)
+		}
+
+	case .Simd_Select:
+		{
+			tt := &p.m.program.types
+			size := types.size_of(tt, expr.type)
+			mask_off := alloc_temp(p, size)
+			emit_expr(p, expr.left)
+			mov_r64_r64(e, .RCX, .RAX)
+			lea_r64_m64(e, .RCX, .RBP, -i32(mask_off))
+			emit_copy_bytes(e, size)
+			_ = mask_off
+			a_off := alloc_temp(p, size)
+			emit_expr(p, expr.args[0])
+			mov_r64_r64(e, .RCX, .RAX)
+			lea_r64_m64(e, .RCX, .RBP, -i32(a_off))
+			emit_copy_bytes(e, size)
+			b_off := alloc_temp(p, size)
+			emit_expr(p, expr.args[1])
+			mov_r64_r64(e, .RCX, .RAX)
+			lea_r64_m64(e, .RCX, .RBP, -i32(b_off))
+			emit_copy_bytes(e, size)
+			out_off := alloc_temp(p, size)
+			lea_r64_m64(e, .RDX, .RBP, -i32(out_off))
+			for bi in 0 ..< size {
+				movzx_r64_m8(e, .RAX, .RBP, -i32(mask_off) + i32(bi))
+				movzx_r64_m8(e, .RCX, .RBP, -i32(b_off) + i32(bi))
+				test_r64_r64(e, .RAX, .RAX)
+				je_next := new_label(p)
+				emit_jcc(p, .E, je_next)
+				movzx_r64_m8(e, .RCX, .RBP, -i32(a_off) + i32(bi))
+				bind_label(p, je_next)
+				mov_m8_r64(e, .RDX, i32(bi), .RCX)
+			}
+			lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
+		}
+
+	case .Simd_Swizzle:
+		{
+			tt := &p.m.program.types
+			size := types.size_of(tt, expr.type)
+			info := types.info_of(tt, expr.type)
+			elem_size := types.size_of(tt, info.elem)
+			ek := types.kind_of(tt, info.elem)
+			v_off := alloc_temp(p, size)
+			emit_expr(p, expr.left)
+			mov_r64_r64(e, .RCX, .RAX)
+			lea_r64_m64(e, .RCX, .RBP, -i32(v_off))
+			emit_copy_bytes(e, size)
+			idx_off := alloc_temp(p, size)
+			emit_expr(p, expr.args[0])
+			mov_r64_r64(e, .RCX, .RAX)
+			lea_r64_m64(e, .RCX, .RBP, -i32(idx_off))
+			emit_copy_bytes(e, size)
+			out_off := alloc_temp(p, size)
+			lea_r64_m64(e, .RDX, .RBP, -i32(out_off))
+			lea_r64_m64(e, .R11, .RBP, -i32(v_off))
+			for bi in 0 ..< info.array_len {
+				emit_load_int_from_mem(e, ek, .RBP, -i32(idx_off) + i32(bi * elem_size))
+				if elem_size != 1 {
+					mov_r64_imm64(e, .RCX, u64(elem_size))
+					imul_r64_r64(e, .RAX, .RCX)
+				}
+				add_r64_r64(e, .RAX, .R11)
+				emit_load_int_from_mem_to_reg(e, ek, .RCX, .RAX, 0)
+				emit_store_int_reg_to_mem(e, ek, .RDX, i32(bi * elem_size), .RCX)
+			}
+			lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
+		}
+
+	case .Simd_Reduce:
+		{
+			tt := &p.m.program.types
+			info := types.info_of(tt, expr.left.type)
+			elem_size := types.size_of(tt, info.elem)
+			emit_expr(p, expr.left)
+			tmp_off := alloc_temp(p, types.size_of(tt, expr.left.type))
+			mov_r64_r64(e, .RCX, .RAX)
+			lea_r64_m64(e, .RCX, .RBP, -i32(tmp_off))
+			emit_copy_bytes(e, types.size_of(tt, expr.left.type))
+			ek := types.kind_of(tt, info.elem)
+			is_float := ek == .F32 || ek == .F64
+			if is_float {
+				if ek == .F32 {
+					movss_xmm_m32(e, .XMM0, .RBP, -i32(tmp_off))
+				} else {
+					movsd_xmm_m64(e, .XMM0, .RBP, -i32(tmp_off))
+				}
+				for li in 1 ..< info.array_len {
+					if ek == .F32 {
+						movss_xmm_m32(e, .XMM1, .RBP, -i32(tmp_off) + i32(li * elem_size))
+					} else {
+						movsd_xmm_m64(e, .XMM1, .RBP, -i32(tmp_off) + i32(li * elem_size))
+					}
+					switch expr.or_index {
+					case 0:
+						if ek == .F32 { addss_xmm_xmm(e, .XMM0, .XMM1) } else { addsd_xmm_xmm(e, .XMM0, .XMM1) }
+					case 1:
+						if ek == .F32 { mulss_xmm_xmm(e, .XMM0, .XMM1) } else { mulsd_xmm_xmm(e, .XMM0, .XMM1) }
+					case 2:
+						if ek == .F32 { minss_xmm_xmm(e, .XMM0, .XMM1) } else { minsd_xmm_xmm(e, .XMM0, .XMM1) }
+					case 3:
+						if ek == .F32 { maxss_xmm_xmm(e, .XMM0, .XMM1) } else { maxsd_xmm_xmm(e, .XMM0, .XMM1) }
+					}
+				}
+			} else {
+				emit_load_int_from_mem(e, ek, .RBP, -i32(tmp_off))
+				for li in 1 ..< info.array_len {
+					emit_load_int_from_mem_to_reg(e, ek, .RCX, .RBP, -i32(tmp_off) + i32(li * elem_size))
+					switch expr.or_index {
+					case 0: add_r64_r64(e, .RAX, .RCX)
+					case 1: imul_r64_r64(e, .RAX, .RCX)
+					case 2:
+						cmp_r64_r64(e, .RAX, .RCX)
+						jge_keep := new_label(p)
+						emit_jcc(p, .GE, jge_keep)
+						mov_r64_r64(e, .RAX, .RCX)
+						bind_label(p, jge_keep)
+					case 3:
+						cmp_r64_r64(e, .RAX, .RCX)
+						jle_keep := new_label(p)
+						emit_jcc(p, .LE, jle_keep)
+						mov_r64_r64(e, .RAX, .RCX)
+						bind_label(p, jle_keep)
+					case 4: and_r64_r64(e, .RAX, .RCX)
+					case 5: or_r64_r64(e, .RAX, .RCX)
+					case 6: xor_r64_r64(e, .RAX, .RCX)
+					}
+				}
+				emit_normalize_rax(e, ek)
+			}
+		}
+
+	case .Unaligned_Store:
+		{
+			emit_expr(p, expr.left)
+			push_rax(p)
+			src_size := types.size_of(&p.m.program.types, expr.args[0].type)
+			src_off := alloc_temp(p, src_size)
+			emit_expr(p, expr.args[0])
+			{
+				sk := types.kind_of(&p.m.program.types, expr.args[0].type)
+				if sk == .Struct || sk == .Array || sk == .Union || sk == .Simd {
+					mov_r64_r64(e, .RCX, .RAX)
+					lea_r64_m64(e, .RCX, .RBP, -i32(src_off))
+			emit_copy_bytes(e, src_size)
+				} else if sk == .F32 || sk == .F64 {
+					emit_store_float_at_reg(e, sk, .RBP, -i32(src_off))
+				} else {
+					emit_store_int_reg_to_mem(e, sk, .RBP, -i32(src_off), .RAX)
+				}
+			}
+			pop_reg(p, .RCX)
+			lea_r64_m64(e, .RAX, .RBP, -i32(src_off))
+			emit_copy_bytes(e, src_size)
+		}
+
+	case .Atomic:
+		{
+			emit_expr(p, expr.left)
+			mov_r64_r64(e, .RCX, .RAX)
+			switch expr.or_index {
+			case 7:
+				mov_r64_m64(e, .RAX, .RCX, 0)
+			case 8:
+				if len(expr.args) > 0 {
+					emit_expr(p, expr.args[0])
+					mov_m64_r64(e, .RCX, 0, .RAX)
+				}
+			case 6:
+				if len(expr.args) >= 2 {
+					emit_expr(p, expr.args[1])
+					push_rax(p)
+					emit_expr(p, expr.args[0])
+					pop_reg(p, .RDX)
+					emit_lock_cmpxchg_mem_rcx(e, .RDX)
+					emit_bool_from_flags(e, .E)
+				}
+			case 5:
+				if len(expr.args) > 0 {
+					emit_expr(p, expr.args[0])
+					emit_lock_xchg_mem_rcx(e, .RAX)
+				}
+			case 0, 1, 2, 3, 4:
+				if len(expr.args) > 0 {
+					emit_expr(p, expr.args[0])
+					switch expr.or_index {
+					case 0: emit_lock_xadd_rcx(e, .RAX)
+					case 1:
+						neg_r64(e, .RAX)
+						emit_lock_xadd_rcx(e, .RAX)
+					case 2: emit_lock_xadd_mem_rcx(e, .RAX, 0x21)
+					case 3: emit_lock_xadd_mem_rcx(e, .RAX, 0x09)
+					case 4: emit_lock_xadd_mem_rcx(e, .RAX, 0x31)
+					}
+				}
 			}
 		}
 
@@ -5478,6 +5752,488 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	delete(pb.defers)
 }
 
+Ti_Fixup :: struct {
+	reloc_index: int,
+	tid: types.ID,
+}
+
+@(private)
+ti_text_base :: proc() -> u64 {
+	return 0x400000
+}
+
+@(private)
+ti_align_page :: proc(v: u64) -> u64 {
+	p := u64(elf.PAGE_SIZE)
+	return (v + p - 1) & ~(p - 1)
+}
+
+@(private)
+ti_data_vaddr :: proc(m: ^Module_Builder) -> u64 {
+	rodata_vaddr := ti_align_page(ti_text_base() + u64(len(m.e.code)))
+	return ti_align_page(rodata_vaddr + u64(len(m.rodata)))
+}
+
+@(private)
+ti_put_u64 :: proc(data: []u8, off: int, v: u64) {
+	for i in 0 ..< 8 {
+		data[off + i] = u8(v >> (8 * u32(i)))
+	}
+}
+
+@(private)
+ti_put_u32 :: proc(data: []u8, off: int, v: u32) {
+	for i in 0 ..< 4 {
+		data[off + i] = u8(v >> (8 * u32(i)))
+	}
+}
+
+@(private)
+ti_put_i32 :: proc(data: []u8, off: int, v: i32) {
+	ti_put_u32(data, off, u32(v))
+}
+
+@(private)
+ti_field_off :: proc(tt: ^types.Table, struct_id: types.ID, name: string) -> int {
+	data := types.struct_data(tt, struct_id)
+	for f in data.fields {
+		if f.name == name {
+			return f.offset
+		}
+	}
+	return -1
+}
+
+@(private)
+ti_variant_struct :: proc(tt: ^types.Table, tid: types.ID) -> types.ID {
+	if types.is_distinct(tt, tid) {
+		return types.find_by_suffix(tt, "$Type_Info_Named")
+	}
+	if types.is_enum(tt, tid) {
+		return types.find_by_suffix(tt, "$Type_Info_Enum")
+	}
+	suffix := ""
+	#partial switch types.kind_of(tt, tid) {
+	case .Bool: suffix = "$Type_Info_Boolean"
+	case .F32, .F64: suffix = "$Type_Info_Float"
+	case .Complex64, .Complex128: suffix = "$Type_Info_Complex"
+	case .Quaternion64, .Quaternion128, .Quaternion256: suffix = "$Type_Info_Quaternion"
+	case .String, .CString: suffix = "$Type_Info_String"
+	case .Pointer, .Rawptr: suffix = "$Type_Info_Pointer"
+	case .Multi_Pointer: suffix = "$Type_Info_Multi_Pointer"
+	case .Procedure: suffix = "$Type_Info_Procedure"
+	case .Array: suffix = "$Type_Info_Array"
+	case .Slice: suffix = "$Type_Info_Slice"
+	case .Dynamic: suffix = "$Type_Info_Dynamic_Array"
+	case .Struct: suffix = "$Type_Info_Struct"
+	case .Union: suffix = "$Type_Info_Union"
+	case .Map: suffix = "$Type_Info_Map"
+	case .Bit_Set: suffix = "$Type_Info_Bit_Set"
+	case .Simd: suffix = "$Type_Info_Simd_Vector"
+	case .Any: suffix = "$Type_Info_Any"
+	case .Typeid: suffix = "$Type_Info_Type_Id"
+	case .Context: suffix = "$Type_Info_Struct"
+	case:
+		suffix = "$Type_Info_Integer"
+	}
+	if suffix == "$Type_Info_Struct" && types.kind_of(tt, tid) == .Context {
+		if cid := types.find_by_suffix(tt, "$Context"); cid != types.INVALID {
+			return cid
+		}
+	}
+	return types.find_by_suffix(tt, suffix)
+}
+
+@(private)
+ti_alloc_data :: proc(m: ^Module_Builder, size: int, align: int) -> int {
+	a := align
+	if a < 1 {
+		a = 1
+	}
+	target := align_up_int(len(m.data), a)
+	for len(m.data) < target {
+		append(&m.data, 0)
+	}
+	off := len(m.data)
+	for _ in 0 ..< size {
+		append(&m.data, 0)
+	}
+	return off
+}
+
+@(private)
+ti_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> bool {
+	if depth > 8 {
+		return false
+	}
+	if types.is_distinct(tt, tid) {
+		return ti_simple_compare(tt, types.elem_of(tt, tid), depth + 1)
+	}
+	if types.is_enum(tt, tid) {
+		return ti_simple_compare(tt, types.elem_of(tt, tid), depth + 1)
+	}
+	#partial switch types.kind_of(tt, tid) {
+	case .Bool, .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Pointer, .Multi_Pointer, .Rawptr, .Typeid, .CString:
+		return true
+	case .Array:
+		return ti_simple_compare(tt, types.elem_of(tt, tid), depth + 1)
+	case .Struct:
+		data := types.struct_data(tt, tid)
+		if !data.complete {
+			return false
+		}
+		for f in data.fields {
+			if !ti_simple_compare(tt, f.type, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@(private)
+ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_vaddr: u64) -> int {
+	if existing, found := m.ti_offsets[tid]; found {
+		return existing
+	}
+	tt := &m.program.types
+	variant_id := ti_variant_struct(tt, tid)
+	if variant_id == types.INVALID {
+		return -1
+	}
+	blob_size := types.size_of(tt, variant_id)
+	blob_align := types.align_of(tt, variant_id)
+	off := ti_alloc_data(m, blob_size, blob_align)
+	m.ti_offsets[tid] = off
+	// Header fields.
+	put_field_u64 :: proc(m2: ^Module_Builder, base: int, struct_id: types.ID, name: string, v: u64) {
+		foff := ti_field_off(&m2.program.types, struct_id, name)
+		if foff >= 0 {
+			ti_put_u64(m2.data[:], base + foff, v)
+		}
+	}
+	put_field_u32 :: proc(m2: ^Module_Builder, base: int, struct_id: types.ID, name: string, v: u32) {
+		foff := ti_field_off(&m2.program.types, struct_id, name)
+		if foff >= 0 {
+			ti_put_u32(m2.data[:], base + foff, v)
+		}
+	}
+	put_field_u8 :: proc(m2: ^Module_Builder, base: int, struct_id: types.ID, name: string, v: u8) {
+		foff := ti_field_off(&m2.program.types, struct_id, name)
+		if foff >= 0 && base + foff < len(m2.data) {
+			m2.data[base + foff] = v
+		}
+	}
+	eff_tid := tid
+	is_named := types.is_distinct(tt, tid)
+	if is_named {
+		eff_tid = types.elem_of(tt, tid)
+	}
+	put_field_u64(m, off, variant_id, "size", u64(types.size_of(tt, tid)))
+	put_field_u64(m, off, variant_id, "align", u64(types.align_of(tt, tid)))
+	put_field_u64(m, off, variant_id, "id", u64(tid))
+	flags: u32 = 0
+	comparable := true
+	kk := types.kind_of(tt, eff_tid)
+	#partial switch kk {
+	case .Slice, .Dynamic, .Map, .Procedure:
+		comparable = false
+	}
+	if comparable {
+		flags |= 1
+	}
+	if ti_simple_compare(tt, tid, 0) {
+		flags |= 2
+	}
+	put_field_u32(m, off, variant_id, "type_flags", flags)
+	// Variant pointer + tag.
+	variant_off := ti_field_off(tt, ti_struct, "variant")
+	if variant_off >= 0 {
+		ti_put_u64(m.data[:], off + variant_off, data_vaddr + u64(off))
+		union_id := types.INVALID
+		for f in types.struct_data(tt, ti_struct).fields {
+			if f.name == "variant" {
+				union_id = f.type
+				break
+			}
+		}
+		if types.kind_of(tt, union_id) == .Union {
+			udata := types.union_data(tt, union_id)
+			tag_index: u64 = 0
+			for v_id, vi in udata.variants {
+				if v_id == variant_id {
+					tag_index = u64(vi)
+					break
+				}
+			}
+			ti_put_u64(m.data[:], off + variant_off + udata.tag_offset, tag_index)
+		}
+	}
+	va_of :: proc(m2: ^Module_Builder, tid2: types.ID, ti_struct2: types.ID, dv: u64) -> u64 {
+		if tid2 == types.INVALID || tid2 == 0 {
+			return 0
+		}
+		o := ti_alloc(m2, tid2, ti_struct2, dv)
+		if o < 0 {
+			return 0
+		}
+		return dv + u64(o)
+	}
+	if is_named {
+		put_field_u64(m, off, variant_id, "base", va_of(m, eff_tid, ti_struct, data_vaddr))
+		if foff := ti_field_off(tt, variant_id, "name"); foff >= 0 {
+			full_name := types.name_of(tt, tid)
+			short_name := full_name
+			for ci := len(full_name) - 1; ci >= 0; ci -= 1 {
+				if full_name[ci] == '$' {
+					short_name = full_name[ci + 1:]
+					break
+				}
+			}
+			str_off := len(m.data)
+			for b in short_name {
+				append(&m.data, u8(b))
+			}
+			ti_put_u64(m.data[:], off + foff, data_vaddr + u64(str_off))
+			ti_put_u64(m.data[:], off + foff + 8, u64(len(short_name)))
+		}
+		return off
+	}
+	if types.is_enum(tt, tid) {
+		base_tid := types.elem_of(tt, tid)
+		put_field_u64(m, off, variant_id, "base", va_of(m, base_tid, ti_struct, data_vaddr))
+		names := m.program.enum_names[int(tid)] if m.program.enum_names != nil else nil
+		values := m.program.enum_values[int(tid)] if m.program.enum_values != nil else nil
+		if names != nil {
+			arr_off := ti_alloc_data(m, len(names) * 16, 8)
+			for nm, ni in names {
+				str_off := len(m.data)
+				for b in nm {
+					append(&m.data, u8(b))
+				}
+				ti_put_u64(m.data[:], arr_off + ni * 16, data_vaddr + u64(str_off))
+				ti_put_u64(m.data[:], arr_off + ni * 16 + 8, u64(len(nm)))
+			}
+			put_field_u64(m, off, variant_id, "names", data_vaddr + u64(arr_off))
+			// slice header len stored right after ptr field
+			if foff := ti_field_off(tt, variant_id, "names"); foff >= 0 {
+				ti_put_u64(m.data[:], off + foff + 8, u64(len(names)))
+			}
+			varr_off := ti_alloc_data(m, len(values) * 8, 8)
+			for vv, vi in values {
+				ti_put_u64(m.data[:], varr_off + vi * 8, vv)
+			}
+			put_field_u64(m, off, variant_id, "values", data_vaddr + u64(varr_off))
+			if foff := ti_field_off(tt, variant_id, "values"); foff >= 0 {
+				ti_put_u64(m.data[:], off + foff + 8, u64(len(values)))
+			}
+		}
+		return off
+	}
+	#partial switch kk {
+	case .Int, .I8, .I16, .I32, .I64, .U8, .U16, .U32, .U64, .I128, .U128:
+		put_field_u8(m, off, variant_id, "signed", 1 if types.is_signed_integer(tt, tid) else 0)
+		put_field_u8(m, off, variant_id, "endianness", 1)
+	case .F32, .F64:
+		put_field_u8(m, off, variant_id, "endianness", 1)
+	case .String, .CString:
+		put_field_u8(m, off, variant_id, "is_cstring", 1 if kk == .CString else 0)
+		put_field_u8(m, off, variant_id, "encoding", 0)
+	case .Pointer, .Multi_Pointer:
+		elem_tid := types.elem_of(tt, tid)
+		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+	case .Rawptr:
+	case .Array:
+		elem_tid := types.elem_of(tt, tid)
+		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+		put_field_u64(m, off, variant_id, "elem_size", u64(types.size_of(tt, elem_tid)))
+		put_field_u64(m, off, variant_id, "count", u64(types.info_of(tt, tid).array_len))
+	case .Slice, .Dynamic:
+		elem_tid := types.elem_of(tt, tid)
+		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+		put_field_u64(m, off, variant_id, "elem_size", u64(types.size_of(tt, elem_tid)))
+	case .Simd:
+		elem_tid := types.elem_of(tt, tid)
+		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+		put_field_u64(m, off, variant_id, "elem_size", u64(types.size_of(tt, elem_tid)))
+		put_field_u64(m, off, variant_id, "count", u64(types.info_of(tt, tid).array_len))
+	case .Map:
+		minfo := types.info_of(tt, tid)
+		put_field_u64(m, off, variant_id, "key", va_of(m, minfo.key_elem, ti_struct, data_vaddr))
+		put_field_u64(m, off, variant_id, "value", va_of(m, minfo.elem, ti_struct, data_vaddr))
+	case .Bit_Set:
+		elem_tid := types.elem_of(tt, tid)
+		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+		bsz := types.size_of(tt, tid)
+		esz := types.size_of(tt, elem_tid)
+		if bsz != esz {
+			under_tid: types.ID = types.U64
+			switch bsz {
+			case 1: under_tid = types.U8
+			case 2: under_tid = types.U16
+			case 4: under_tid = types.U32
+			}
+			put_field_u64(m, off, variant_id, "underlying", va_of(m, under_tid, ti_struct, data_vaddr))
+			put_field_u8(m, off, variant_id, "explicit_underlying", 1)
+		}
+		put_field_u64(m, off, variant_id, "lower", 0)
+		{
+			upper_v: u64 = 0
+			if types.is_enum(tt, elem_tid) && m.program.enum_values != nil {
+				if vals := m.program.enum_values[int(elem_tid)]; vals != nil {
+					for vv in vals {
+						if vv > upper_v {
+							upper_v = vv
+						}
+					}
+				}
+			} else {
+				upper_v = u64(types.info_of(tt, tid).array_len)
+				if upper_v > 0 {
+					upper_v -= 1
+				}
+			}
+			put_field_u64(m, off, variant_id, "upper", upper_v)
+		}
+	case .Struct:
+		data := types.struct_data(tt, tid)
+		count := len(data.fields)
+		types_off := ti_alloc_data(m, count * 8, 8)
+		names_off := ti_alloc_data(m, count * 16, 8)
+		offsets_off := ti_alloc_data(m, count * 8, 8)
+		flags_off := ti_alloc_data(m, count, 1)
+		tags_off := ti_alloc_data(m, count * 16, 8)
+		for f, fi in data.fields {
+			ti_put_u64(m.data[:], types_off + fi * 8, va_of(m, f.type, ti_struct, data_vaddr))
+			str_off := len(m.data)
+			for b in f.name {
+				append(&m.data, u8(b))
+			}
+			ti_put_u64(m.data[:], names_off + fi * 16, data_vaddr + u64(str_off))
+			ti_put_u64(m.data[:], names_off + fi * 16 + 8, u64(len(f.name)))
+			ti_put_u64(m.data[:], offsets_off + fi * 8, u64(f.offset))
+			if f.is_using {
+				m.data[flags_off + fi] = 1
+			}
+		}
+		put_field_u64(m, off, variant_id, "types", data_vaddr + u64(types_off))
+		put_field_u64(m, off, variant_id, "names", data_vaddr + u64(names_off))
+		put_field_u64(m, off, variant_id, "offsets", data_vaddr + u64(offsets_off))
+		put_field_u64(m, off, variant_id, "field_flags", data_vaddr + u64(flags_off))
+		put_field_u64(m, off, variant_id, "tags", data_vaddr + u64(tags_off))
+		put_field_u32(m, off, variant_id, "field_count", u32(count))
+		simple_all := true
+		raw_sum := 0
+		for f in data.fields {
+			if !ti_simple_compare(tt, f.type, 0) {
+				simple_all = false
+			}
+			raw_sum += types.size_of(tt, f.type)
+		}
+		sflags: u32 = 0
+		if types.align_of(tt, tid) == 1 {
+			sflags |= 1
+		}
+		if raw_sum == types.size_of(tt, tid) {
+			sflags |= 4
+		}
+		if simple_all {
+			sflags |= 16
+		}
+		put_field_u32(m, off, variant_id, "flags", sflags)
+	case .Union:
+		udata := types.union_data(tt, tid)
+		varr_off := ti_alloc_data(m, len(udata.variants) * 8, 8)
+		for v_id, vi in udata.variants {
+			ti_put_u64(m.data[:], varr_off + vi * 8, va_of(m, v_id, ti_struct, data_vaddr))
+		}
+		put_field_u64(m, off, variant_id, "variants", data_vaddr + u64(varr_off))
+		if foff := ti_field_off(tt, variant_id, "variants"); foff >= 0 {
+			ti_put_u64(m.data[:], off + foff + 8, u64(len(udata.variants)))
+		}
+		put_field_u64(m, off, variant_id, "tag_offset", u64(udata.tag_offset))
+		put_field_u64(m, off, variant_id, "tag_type", va_of(m, types.I32, ti_struct, data_vaddr))
+	case .Procedure:
+		pd := types.proc_data(tt, tid)
+		params_off := ti_make_params_blob(m, ti_struct, pd.params[:], data_vaddr)
+		results_off := ti_make_params_blob(m, ti_struct, pd.returns[:], data_vaddr)
+		put_field_u64(m, off, variant_id, "params", data_vaddr + u64(params_off))
+		put_field_u64(m, off, variant_id, "results", data_vaddr + u64(results_off))
+		put_field_u8(m, off, variant_id, "variadic", 1 if pd.is_variadic else 0)
+	}
+	return off
+}
+
+@(private)
+ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []types.ID, data_vaddr: u64) -> int {
+	tt := &m.program.types
+	params_struct := types.find_by_suffix(tt, "$Type_Info_Parameters")
+	if params_struct == types.INVALID {
+		return 0
+	}
+	blob_size := types.size_of(tt, params_struct)
+	off := ti_alloc_data(m, blob_size, types.align_of(tt, params_struct))
+	if foff := ti_field_off(tt, params_struct, "types"); foff >= 0 {
+		arr_off := ti_alloc_data(m, len(params) * 8, 8)
+		for p_tid, pi in params {
+			o := ti_alloc(m, p_tid, ti_struct, data_vaddr)
+			if o >= 0 {
+				ti_put_u64(m.data[:], arr_off + pi * 8, data_vaddr + u64(o))
+			}
+		}
+		ti_put_u64(m.data[:], off + foff, data_vaddr + u64(arr_off))
+		ti_put_u64(m.data[:], off + foff + 8, u64(len(params)))
+	}
+	if foff := ti_field_off(tt, params_struct, "names"); foff >= 0 {
+		arr_off := ti_alloc_data(m, len(params) * 16, 8)
+		ti_put_u64(m.data[:], off + foff, data_vaddr + u64(arr_off))
+		ti_put_u64(m.data[:], off + foff + 8, u64(len(params)))
+	}
+	variant_off := ti_field_off(tt, params_struct, "variant")
+	if variant_off >= 0 {
+		ti_put_u64(m.data[:], off + variant_off, data_vaddr + u64(off))
+		union_id := types.INVALID
+		for f in types.struct_data(tt, params_struct).fields {
+			if f.name == "variant" {
+				union_id = f.type
+				break
+			}
+		}
+		if union_id != types.INVALID && types.kind_of(tt, union_id) == .Union {
+			udata := types.union_data(tt, union_id)
+			for v_id, vi in udata.variants {
+				if v_id == params_struct {
+					ti_put_u64(m.data[:], off + variant_off + udata.tag_offset, u64(vi))
+					break
+				}
+			}
+		}
+	}
+	return off
+}
+
+@(private)
+emit_type_info_blobs :: proc(m: ^Module_Builder) {
+	if len(m.ti_fixups) == 0 {
+		return
+	}
+	m.ti_offsets = make(map[types.ID]int)
+	defer {
+		delete(m.ti_offsets)
+		m.ti_offsets = nil
+	}
+	tt := &m.program.types
+	ti_struct := types.find_by_suffix(tt, "$Type_Info")
+	data_vaddr := ti_data_vaddr(m)
+	for fix in m.ti_fixups {
+		off := ti_alloc(m, fix.tid, ti_struct, data_vaddr)
+		if off >= 0 {
+			m.relocations[fix.reloc_index].addend = i64(off) - 4
+		}
+	}
+}
+
 @(private)
 emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 	for &g, i in m.program.globals {
@@ -5597,6 +6353,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	defer delete(m.proc_value_fixups)
 	defer delete(m.bounds_fixups)
 	defer delete(m.relocations)
+	defer delete(m.ti_fixups)
 	defer delete(m.rodata)
 	defer delete(m.data)
 
@@ -5733,6 +6490,8 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 			patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 		}
 	}
+
+	emit_type_info_blobs(&m)
 
 	text := make([]u8, len(m.e.code))
 	copy(text, m.e.code[:])
