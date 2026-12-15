@@ -90,6 +90,8 @@ Procedure :: struct {
 	param_count: int,
 	is_foreign: bool,
 	is_variadic: bool,
+	has_context: bool,
+	context_local: int,
 	foreign_link_name: string,
 	locals: [dynamic]Local,
 	stmts: [dynamic]^Stmt,

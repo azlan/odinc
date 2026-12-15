@@ -2913,7 +2913,7 @@ main :: proc() -> int {
 build_and_run_output procedure_values_foreign 0 "foreign-value" 'package main
 foreign import libc "system:c"
 foreign libc { puts :: proc(s: cstring) -> i32 --- }
-apply :: proc(f: proc(cstring) -> i32) -> i32 { return f("foreign-value") }
+apply :: proc(f: proc "contextless" (cstring) -> i32) -> i32 { return f("foreign-value") }
 main :: proc() {
 	if apply(puts) < 0 { puts("bad") }
 }'
@@ -3488,6 +3488,18 @@ main :: proc() -> int {
 }
 EOF
 run_package_program package_generic_struct "$PKG_GENERIC_STRUCT" 42 ""
+
+build_and_run implicit_context 42 'package main
+get_ctx :: proc() -> int { return int(context) }
+passes :: proc(x: int) -> int { return get_ctx() + x }
+nocontext :: proc "contextless" (x: int) -> int { return x + 1 }
+main :: proc() -> int {
+	context = transmute(Context, 40)
+	if get_ctx() != 40 { return 1 }
+	if passes(2) != 42 { return 2 }
+	if nocontext(41) != 42 { return 3 }
+	return 42
+}'
 
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then

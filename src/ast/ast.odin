@@ -17,6 +17,7 @@ Type_Expr :: struct {
 	proc_returns: []Param,
 	type_args: []^Type_Expr,
 	proc_variadic: bool,
+	proc_contextless: bool,
 }
 
 Expr :: struct {
@@ -174,6 +175,7 @@ Proc :: struct {
 	pos: int,
 	end_pos: int,
 	is_foreign: bool,
+	contextless: bool,
 	foreign_link_name: string,
 }
 

@@ -256,6 +256,8 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.COMPLEX64, true
 	case "complex128":
 		return types.COMPLEX128, true
+	case "context", "Context":
+		return types.CONTEXT, true
 	case "string":
 		return types.STRING, true
 	}
@@ -299,6 +301,8 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.ANY, true
 	case "rawptr":
 		return types.RAWPTR, true
+	case "context", "Context":
+		return types.CONTEXT, true
 	case "bool":
 		return types.BOOL, true
 	case "cstring":
@@ -1539,7 +1543,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return true
 		}
 
-	case .Void, .Invalid, .Typeid, .Rawptr, .Any, .Dynamic:
+	case .Void, .Invalid, .Typeid, .Rawptr, .Any, .Dynamic, .Context:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
 	}
@@ -1847,6 +1851,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 	cp: checked.Procedure
 	cp.name = mangled_name
 	cp.is_variadic = decl.variadic
+	cp.context_local = -1
+	cp.has_context = !decl.contextless
 	sig_ok := true
 	for &param in decl.params {
 		pt, pt_ok := resolve_type_expr(tt, param.type_expr, c.diags, "parameter type")
@@ -1913,6 +1919,21 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 		checked.destroy_procedure(&cp)
 		return -1, false
 	}
+	if cp.has_context {
+		has_user_context := false
+		for loc in cp.locals {
+			if loc.name == "context" {
+				has_user_context = true
+				break
+			}
+		}
+		if has_user_context {
+			cp.has_context = false
+		} else {
+			cp.context_local = len(cp.locals)
+			append(&cp.locals, checked.Local{name = "context", type = types.CONTEXT, pos = decl.name_pos})
+		}
+	}
 	new_idx := len(c.program.procs)
 	append(&c.program.procs, cp)
 	bounds_copy := make([]types.ID, len(bounds_in))
@@ -1937,6 +1958,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 		if ret.local >= 0 {
 			scopes_declare(&c.scopes, c.procedure.locals[ret.local].name, ret.local)
 		}
+	}
+	if c.procedure.context_local >= 0 {
+		scopes_declare(&c.scopes, "context", c.procedure.context_local)
 	}
 	for &ast_stmt in decl.body {
 		cs, cs_ok := check_stmt(c, ast_stmt)
@@ -1987,7 +2011,7 @@ proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) 
 	for r in cp.returns {
 		append(&returns, r.type)
 	}
-	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic)
+	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic, !cp.has_context)
 }
 
 @(private)
@@ -2410,7 +2434,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 			append(&return_ids, rt)
 		}
-		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic), true
+		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless), true
 	}
 	if te.kind == .Pointer {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
@@ -3039,7 +3063,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Complex64 && left_kind != .Complex128) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -3728,7 +3752,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
 			valid_k := proc(k: types.Kind) -> bool {
-				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd
+				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context
 			}
 			if !valid_k(ak) || !valid_k(tk) {
 				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
@@ -4017,7 +4041,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					out.left = arg
 					return out
 				}
-				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && !types.is_complex(&c.program.types, arg.type) {
+				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && arg_kind != .Context && !types.is_complex(&c.program.types, arg.type) {
 					diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -5332,6 +5356,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp.name = apd.name
 		cp.is_foreign = apd.is_foreign
 		cp.is_variadic = apd.variadic
+		cp.context_local = -1
+		cp.has_context = !apd.is_foreign && !apd.contextless
 		cp.foreign_link_name = apd.foreign_link_name
 
 		if apd.variadic && !apd.is_foreign {
@@ -5440,6 +5466,21 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			}
 		}
 
+		if cp.has_context {
+			has_user_context := false
+			for loc in cp.locals {
+				if loc.name == "context" {
+					has_user_context = true
+					break
+				}
+			}
+			if has_user_context {
+				cp.has_context = false
+			} else {
+				cp.context_local = len(cp.locals)
+				append(&cp.locals, checked.Local{name = "context", type = types.CONTEXT, pos = apd.name_pos})
+			}
+		}
 		proc_index_of_apd[apd_index] = len(program.procs)
 		append(&program.procs, cp)
 	}
@@ -5874,6 +5915,9 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			if ret.local >= 0 {
 				scopes_declare(&c.scopes, c.procedure.locals[ret.local].name, ret.local)
 			}
+		}
+		if c.procedure.context_local >= 0 {
+			scopes_declare(&c.scopes, "context", c.procedure.context_local)
 		}
 
 		for &ast_stmt in apd.body {

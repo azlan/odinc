@@ -63,7 +63,7 @@ main :: proc() -> int {
 	mi := proc_index(&program, "main")
 	testing.expect(t, mi >= 0)
 	main_p := &program.procs[mi]
-	testing.expect_value(t, len(main_p.locals), 2)
+	testing.expect_value(t, len(main_p.locals), 3) // x, y, context
 	testing.expect_value(t, len(main_p.stmts), 4)
 	testing.expect_value(t, main_p.stmts[2].kind, checked.Stmt_Kind.Assign)
 	testing.expect_value(t, main_p.stmts[2].expr.kind, checked.Expr_Kind.Call)
@@ -1631,7 +1631,7 @@ main :: proc() -> int {
 	mi := proc_index(&program, "main")
 	testing.expect(t, mi >= 0)
 	main_p := &program.procs[mi]
-	testing.expect_value(t, len(main_p.locals), 12)
+	testing.expect_value(t, len(main_p.locals), 13) // 12 declared + context
 
 	expected_local_types := []types.ID{
 		types.INT,
@@ -1649,30 +1649,30 @@ main :: proc() -> int {
 	}
 	for expected, i in expected_local_types {
 		if expected != types.INVALID {
-			testing.expect_value(t, main_p.locals[i].type, expected)
+			testing.expect_value(t, main_p.locals[i + 1].type, expected)
 		}
 	}
-	testing.expect_value(t, types.kind_of(&program.types, main_p.locals[5].type), types.Kind.Pointer)
-	testing.expect_value(t, types.elem_of(&program.types, main_p.locals[5].type), types.INT)
-	testing.expect_value(t, types.kind_of(&program.types, main_p.locals[7].type), types.Kind.Slice)
-	testing.expect_value(t, types.elem_of(&program.types, main_p.locals[7].type), types.INT)
-	testing.expect_value(t, types.kind_of(&program.types, main_p.locals[8].type), types.Kind.Array)
-	testing.expect_value(t, types.elem_of(&program.types, main_p.locals[8].type), types.F64)
-	testing.expect_value(t, types.info_of(&program.types, main_p.locals[8].type).array_len, 3)
-	testing.expect_value(t, main_p.locals[10].name, "a")
-	testing.expect_value(t, main_p.locals[11].name, "b")
+	testing.expect_value(t, types.kind_of(&program.types, main_p.locals[6].type), types.Kind.Pointer)
+	testing.expect_value(t, types.elem_of(&program.types, main_p.locals[6].type), types.INT)
+	testing.expect_value(t, types.kind_of(&program.types, main_p.locals[8].type), types.Kind.Slice)
+	testing.expect_value(t, types.elem_of(&program.types, main_p.locals[8].type), types.INT)
+	testing.expect_value(t, types.kind_of(&program.types, main_p.locals[9].type), types.Kind.Array)
+	testing.expect_value(t, types.elem_of(&program.types, main_p.locals[9].type), types.F64)
+	testing.expect_value(t, types.info_of(&program.types, main_p.locals[9].type).array_len, 3)
+	testing.expect_value(t, main_p.locals[11].name, "a")
+	testing.expect_value(t, main_p.locals[12].name, "b")
 
 	for i in 0 ..< 10 {
 		stmt := main_p.stmts[i]
 		testing.expect_value(t, stmt.kind, checked.Stmt_Kind.Init_Local)
-		testing.expect_value(t, stmt.local, i)
+		testing.expect_value(t, stmt.local, i + 1)
 		testing.expect(t, stmt.expr == nil)
 	}
 	multi := main_p.stmts[10]
 	testing.expect_value(t, multi.kind, checked.Stmt_Kind.Init_Locals)
 	testing.expect_value(t, len(multi.locals), 2)
-	testing.expect_value(t, multi.locals[0], 10)
-	testing.expect_value(t, multi.locals[1], 11)
+	testing.expect_value(t, multi.locals[0], 11)
+	testing.expect_value(t, multi.locals[1], 12)
 	testing.expect_value(t, len(multi.exprs), 0)
 }
 
@@ -1813,8 +1813,8 @@ main :: proc() -> int {
 		body := program.procs[mi].stmts
 		testing.expect_value(t, body[0].expr.kind, checked.Expr_Kind.Nil_Literal)
 		// Nil was coerced to the declared pointer type.
-		testing.expect_value(t, body[0].expr.type, program.procs[mi].locals[0].type)
-		testing.expect_value(t, types.kind_of(&program.types, program.procs[mi].locals[0].type), types.Kind.Pointer)
+		testing.expect_value(t, body[0].expr.type, program.procs[mi].locals[1].type)
+		testing.expect_value(t, types.kind_of(&program.types, program.procs[mi].locals[1].type), types.Kind.Pointer)
 	}
 }
 

@@ -202,7 +202,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		mov_r32_r32(e, .RAX, .RAX)
 	case .Int, .I64, .U64, .Typeid, .Rawptr:
 		// Already represented in a full 64-bit register word.
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
 	}
 }
 
@@ -223,7 +223,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
 		unreachable()
 	}
 }
@@ -260,7 +260,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
 		unreachable()
 	}
 }
@@ -617,6 +617,8 @@ Call_Layout :: struct {
 	stack_bytes: int,
 	uses_sret: bool,
 	uses_multi_out: bool,
+	has_context: bool,
+	context_reg: int,
 }
 
 @(private)
@@ -704,7 +706,7 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		mark_eightbyte_class(classes, base + 8, .Integer)
 	case .F32, .F64:
 		mark_eightbyte_class(classes, base, .SSE)
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr, .Bit_Set, .Dynamic:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr, .Bit_Set, .Dynamic, .Context:
 		mark_eightbyte_class(classes, base, .Integer)
 	case .Invalid, .Void:
 	}
@@ -739,7 +741,7 @@ classify_aggregate :: proc(tt: ^types.Table, id: types.ID) -> ([2]Eightbyte_Clas
 // large aggregate return consumes the first integer register as a hidden result
 // pointer.
 @(private)
-classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return: bool, arg_types: []types.ID) -> Call_Layout {
+classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return: bool, arg_types: []types.ID, has_context: bool = false) -> Call_Layout {
 	locations := make([]Arg_Location, len(arg_types))
 	reg_used := 0
 	xmm_used := 0
@@ -747,6 +749,11 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic) && types.size_of(tt, return_type) > 16
 	if multi_return || uses_sret {
 		reg_used = 1
+	}
+	context_reg := -1
+	if has_context {
+		context_reg = reg_used
+		reg_used += 1
 	}
 	stack_bytes := 0
 	for id, i in arg_types {
@@ -822,7 +829,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 			}
 		}
 	}
-	return Call_Layout{locations = locations, stack_bytes = stack_bytes, uses_sret = uses_sret, uses_multi_out = multi_return}
+	return Call_Layout{locations = locations, stack_bytes = stack_bytes, uses_sret = uses_sret, uses_multi_out = multi_return, has_context = has_context, context_reg = context_reg}
 }
 
 @(private)
@@ -867,11 +874,13 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	callee_is_variadic := false
 	callee_param_count := 0
 	callee_multi := false
+	callee_has_context := false
 	indirect_returns := make([dynamic]checked.Return_Info, 0, 0)
 	defer delete(indirect_returns)
 	if is_indirect {
 		pd := types.proc_data(tt, call_expr.left.type)
 		callee_is_variadic = pd.is_variadic
+		callee_has_context = !pd.is_contextless
 		callee_param_count = len(pd.params)
 		callee_multi = len(pd.returns) > 1
 		if len(pd.returns) == 1 {
@@ -884,6 +893,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		callee_proc = &p.m.program.procs[callee]
 		ret_type = callee_proc.return_type
 		callee_is_variadic = callee_proc.is_variadic
+		callee_has_context = callee_proc.has_context
 		callee_param_count = callee_proc.param_count
 		callee_multi = len(callee_proc.returns) > 1
 	}
@@ -901,7 +911,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			arg_types[i] = arg.type
 		}
 	}
-	layout := classify_arguments(tt, ret_type, callee_multi, arg_types)
+	layout := classify_arguments(tt, ret_type, callee_multi, arg_types, callee_has_context)
 	defer delete(layout.locations)
 
 	ret_temp_off := 0
@@ -1023,6 +1033,13 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 	if layout.uses_sret || layout.uses_multi_out {
 		lea_r64_m64(e, ARG_REGS[0], .RBP, -i32(ret_temp_off))
+	}
+	if layout.has_context {
+		if p.procedure.context_local >= 0 {
+			mov_r64_m64(e, ARG_REGS[layout.context_reg], .RBP, local_disp_of(p, p.procedure.context_local))
+		} else {
+			mov_r32_imm32(e, ARG_REGS[layout.context_reg], 0)
+		}
 	}
 	if callee_is_variadic {
 		xmm_used := 0
@@ -2067,7 +2084,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
 		unreachable()
 	}
 }
@@ -2339,7 +2356,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RCX, 0, .RAX)
 			mov_m64_r64(e, .RCX, 8, .RAX)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic:
+		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
 			ud2(e)
 		}
 
@@ -3568,8 +3585,16 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	for pi in 0 ..< pd.param_count {
 		param_types[pi] = pd.locals[pi].type
 	}
-	layout := classify_arguments(&m.program.types, pd.return_type, multi_return, param_types)
+	layout := classify_arguments(&m.program.types, pd.return_type, multi_return, param_types, pd.has_context)
 	defer delete(layout.locations)
+	if layout.has_context && pd.context_local >= 0 {
+		if pd.name == "main" {
+			xor_r32_r32(&m.e, .RAX, .RAX)
+			mov_m64_r64(&m.e, .RBP, -i32(local_offsets[pd.context_local]), .RAX)
+		} else {
+			mov_m64_r64(&m.e, .RBP, -i32(local_offsets[pd.context_local]), ARG_REGS[layout.context_reg])
+		}
+	}
 	for loc, pi in layout.locations {
 		ptype := pd.locals[pi].type
 		disp := -i32(local_offsets[pi])

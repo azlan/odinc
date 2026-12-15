@@ -202,6 +202,18 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .Kw_Proc {
 		tok := advance(p)
+		is_contextless := false
+		if peek(p).kind == .String_Lit {
+			conv_tok := advance(p)
+			decoded, decoded_ok := decode_string_literal(p, file, conv_tok)
+			if !decoded_ok {
+				return nil, false
+			}
+			if string(decoded) == "contextless" {
+				is_contextless = true
+			}
+			delete(decoded)
+		}
 		if _, open_ok := expect(p, .LParen); !open_ok {
 			return nil, false
 		}
@@ -268,6 +280,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node := new_type_expr(p, .Procedure, tok.pos)
 		node.proc_params = params[:]
 		node.proc_variadic = is_variadic
+		node.proc_contextless = is_contextless
 		if _, arrow_ok := expect_opt(p, .Arrow); arrow_ok {
 			if peek(p).kind == .LParen {
 				returns, returns_ok := parse_return_list_params(p, file)
@@ -1269,6 +1282,17 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	}
 	if _, ok := expect(p, .Kw_Proc); !ok {
 		return pd, false
+	}
+	if peek(p).kind == .String_Lit {
+		conv_tok := advance(p)
+		decoded, decoded_ok := decode_string_literal(p, file, conv_tok)
+		if !decoded_ok {
+			return pd, false
+		}
+		if string(decoded) == "contextless" {
+			pd.contextless = true
+		}
+		delete(decoded)
 	}
 	if _, ok := expect(p, .LParen); !ok {
 		return pd, false
