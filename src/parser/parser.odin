@@ -1172,9 +1172,19 @@ parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param
 			names := make([dynamic]lexer.Token, 0, 2)
 			first := advance(p)
 			append(&names, first)
-			for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
-				advance(p)
-				append(&names, advance(p))
+			for peek(p).kind == .Comma {
+				if peek_next(p).kind == .Ident {
+					advance(p)
+					append(&names, advance(p))
+					continue
+				}
+				if peek_next(p).kind == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at+2].kind == .Ident && text_of(file, p.tokens[p.at+2]) == "any_int" && p.tokens[p.at+3].kind == .Ident {
+					advance(p) // comma
+					skip_directives(p, file)
+					append(&names, advance(p))
+					continue
+				}
+				break
 			}
 			if _, colon_ok := expect(p, .Colon); !colon_ok {
 				delete(names)
@@ -1384,7 +1394,7 @@ eval_when_cond :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 		return e.bool_value
 	case .Ident:
 		switch e.name {
-		case "ODIN_NO_RTTI", "ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK":
+		case "ODIN_NO_RTTI", "ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_TEST", "__ODIN_INTERNAL_BY_REFERENCE":
 			return false
 		}
 		return true
@@ -3448,15 +3458,27 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 			}
 			append(&names, first)
 
-			for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
-				advance(p)
-				append(&names, advance(p))
+			for peek(p).kind == .Comma {
+				if peek_next(p).kind == .Ident {
+					advance(p)
+					append(&names, advance(p))
+					continue
+				}
+				if peek_next(p).kind == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at+2].kind == .Ident && text_of(file, p.tokens[p.at+2]) == "any_int" && p.tokens[p.at+3].kind == .Ident {
+					advance(p)
+					skip_directives(p, file)
+					append(&names, advance(p))
+					continue
+				}
+				break
 			}
 
 			if any_int_param && peek(p).kind != .Colon && peek(p).kind != .Colon_Equals {
 				int_te := new_type_expr(p, .Named, peek(p).pos)
 				int_te.name = "int"
-				append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = int_te})
+				for nm_ai in names {
+					append(&params, ast.Param{name = text_of(file, nm_ai), name_pos = nm_ai.pos, type_expr = int_te, any_int = true})
+				}
 				delete(names)
 				if peek(p).kind == .Comma {
 					advance(p)
@@ -3481,7 +3503,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 					delete(params)
 					return false
 				}
-				append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, default_expr = default_expr})
+				append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, default_expr = default_expr, any_int = any_int_param})
 				delete(names)
 			} else {
 				if _, colon_ok := expect(p, .Colon); !colon_ok {
@@ -3578,6 +3600,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 						name_pos = nt.pos,
 						type_expr = type_expr,
 						default_expr = default_expr,
+						any_int = any_int_param,
 					})
 				}
 				delete(names)
@@ -5317,6 +5340,34 @@ parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []strin
 }
 
 @(private)
+clone_expr_deep :: proc(e: ^ast.Expr) -> ^ast.Expr {
+	if e == nil {
+		return nil
+	}
+	out := new(ast.Expr)
+	out^ = e^
+	if e.kind == .String_Literal && e.string_bytes != nil {
+		out.string_bytes = make([]u8, len(e.string_bytes))
+		copy(out.string_bytes, e.string_bytes)
+	}
+	if e.args != nil {
+		out.args = make([]^ast.Expr, len(e.args))
+		for a, i in e.args {
+			out.args[i] = clone_expr_deep(a)
+		}
+	}
+	if e.arg_names != nil {
+		out.arg_names = make([]string, len(e.arg_names))
+		copy(out.arg_names, e.arg_names)
+	}
+	out.left = clone_expr_deep(e.left)
+	out.right = clone_expr_deep(e.right)
+	out.low = clone_expr_deep(e.low)
+	out.high = clone_expr_deep(e.high)
+	return out
+}
+
+@(private)
 parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	base, base_ok := parse_primary(p, file)
 	if !base_ok {
@@ -5378,6 +5429,22 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			}
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Field, pos = tok.pos, name = text_of(file, field_tok2), left = base}
+			if peek(p).kind == .LParen {
+				cargs, cnames, cargs_ok := parse_call_args(p, file)
+				if !cargs_ok {
+					ast.destroy_expr(base)
+					return nil, false
+				}
+				new_args := make([]^ast.Expr, 1 + len(cargs))
+				new_args[0] = clone_expr_deep(base)
+				copy(new_args[1:], cargs)
+				new_names := make([]string, 1 + len(cnames))
+				copy(new_names[1:], cnames)
+				call_node := new(ast.Expr)
+				call_node^ = ast.Expr{kind = .Call, pos = tok.pos, left = node, args = new_args, arg_names = new_names}
+				base = call_node
+				continue
+			}
 			base = node
 			continue
 		}

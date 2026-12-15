@@ -219,6 +219,8 @@ table_init :: proc(t: ^Table) {
 	add_distinct(t, "b16", U16)
 	add_distinct(t, "b32", U32)
 	add_distinct(t, "b64", U64)
+	add_enum(t, "Atomic_Memory_Order", INT)
+	add_enum(t, "Futex_Operation", INT)
 }
 
 table_destroy :: proc(t: ^Table) {

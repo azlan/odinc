@@ -102,6 +102,7 @@ Param :: struct {
 	default_expr: ^Expr,
 	is_using: bool,
 	variadic: bool,
+	any_int: bool,
 }
 
 Const_Decl :: struct {

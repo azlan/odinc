@@ -3175,6 +3175,8 @@ emit_multi_or_return_check :: proc(p: ^Proc_Builder, call: ^checked.Expr, res_of
 		nret = 2
 	} else if call.kind == .Type_Assert {
 		nret = 2
+	} else if call.kind == .Atomic && call.or_index == 6 {
+		nret = 2
 	} else {
 		nret = len(types.proc_data(tt, call.left.type).returns)
 	}
@@ -4779,6 +4781,9 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 	if e.kind == .Type_Assert {
 		return e.type if index == 0 else types.BOOL
 	}
+	if e.kind == .Atomic && e.or_index == 6 {
+		return e.type if index == 0 else types.BOOL
+	}
 	if e.callee >= 0 {
 		return p.m.program.procs[e.callee].returns[index].type
 	}
@@ -4906,6 +4911,29 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	if call.kind == .Overflow_Op {
 		return emit_overflow_multi(p, call)
 	}
+	if call.kind == .Atomic && call.or_index == 6 {
+		e := &p.m.e
+		tt := &p.m.program.types
+		rets := make([dynamic]checked.Return_Info, 0, 2)
+		defer delete(rets)
+		append(&rets, checked.Return_Info{type = call.type, local = -1})
+		append(&rets, checked.Return_Info{type = types.BOOL, local = -1})
+		buf_off := alloc_temp(p, return_buffer_size(tt, rets[:]))
+		cursor := 0
+		val_slot := return_slot_offset(tt, call.type, &cursor)
+		bool_slot := return_slot_offset(tt, types.BOOL, &cursor)
+		emit_expr(p, call.left)
+		mov_r64_r64(e, .RCX, .RAX)
+		emit_expr(p, call.args[1])
+		push_rax(p)
+		emit_expr(p, call.args[0])
+		pop_reg(p, .RDX)
+		emit_lock_cmpxchg_mem_rcx(e, .RDX)
+		emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot))
+		emit_bool_from_flags(e, .E)
+		mov_m64_r64(e, .RBP, -i32(buf_off) + i32(bool_slot), .RAX)
+		return buf_off
+	}
 	if call.kind != .Type_Assert {
 		return emit_call(p, call)
 	}
@@ -4965,6 +4993,9 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 		return true
 	}
 	if e.kind == .Overflow_Op {
+		return true
+	}
+	if e.kind == .Atomic && e.or_index == 6 {
 		return true
 	}
 	if e.kind != .Call {

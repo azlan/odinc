@@ -81,6 +81,7 @@ Stmt :: struct {
 
 Local :: struct {
 	is_ref: bool,
+	any_int: bool,
 	name: string,
 	type: types.ID,
 	pos: int,
