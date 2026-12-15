@@ -84,6 +84,7 @@ Param :: struct {
 	name: string,
 	name_pos: int,
 	type_expr: ^Type_Expr,
+	default_expr: ^Expr,
 	is_using: bool,
 }
 

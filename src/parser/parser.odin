@@ -1404,43 +1404,79 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 				append(&names, advance(p))
 			}
 
-			if _, colon_ok := expect(p, .Colon); !colon_ok {
-				delete(names)
-				delete(params)
-				return pd, false
-			}
-			if peek(p).kind == .Dot_Dot {
+			if peek(p).kind == .Colon_Equals {
 				advance(p)
-				if _, variadic_type_ok := expect(p, .Ident); !variadic_type_ok {
+				if len(names) != 1 {
+					fail(p, peek(p), "multiple parameters cannot share a default value")
 					delete(names)
 					delete(params)
 					return pd, false
 				}
-				pd.variadic = true
-				delete(names)
-				if peek(p).kind == .Comma {
-					advance(p)
-					if peek(p).kind == .RParen {
-						break
-					}
-					continue
+				default_expr, default_ok := parse_expr(p, file)
+				if !default_ok {
+					delete(names)
+					delete(params)
+					return pd, false
 				}
-				break
-			}
-			type_expr, type_ok := parse_type_expr(p, file)
-			if !type_ok {
+				append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, default_expr = default_expr})
 				delete(names)
-				delete(params)
-				return pd, false
+			} else {
+				if _, colon_ok := expect(p, .Colon); !colon_ok {
+					delete(names)
+					delete(params)
+					return pd, false
+				}
+				if peek(p).kind == .Dot_Dot {
+					advance(p)
+					if _, variadic_type_ok := expect(p, .Ident); !variadic_type_ok {
+						delete(names)
+						delete(params)
+						return pd, false
+					}
+					pd.variadic = true
+					delete(names)
+					if peek(p).kind == .Comma {
+						advance(p)
+						if peek(p).kind == .RParen {
+							break
+						}
+						continue
+					}
+					break
+				}
+				type_expr, type_ok := parse_type_expr(p, file)
+				if !type_ok {
+					delete(names)
+					delete(params)
+					return pd, false
+				}
+				default_expr: ^ast.Expr = nil
+				if peek(p).kind == .Assign {
+					advance(p)
+					if len(names) != 1 {
+						fail(p, peek(p), "multiple parameters cannot share a default value")
+						delete(names)
+						delete(params)
+						return pd, false
+					}
+					dexpr, dexpr_ok := parse_expr(p, file)
+					if !dexpr_ok {
+						delete(names)
+						delete(params)
+						return pd, false
+					}
+					default_expr = dexpr
+				}
+				for nt in names {
+					append(&params, ast.Param{
+						name = text_of(file, nt),
+						name_pos = nt.pos,
+						type_expr = type_expr,
+						default_expr = default_expr,
+					})
+				}
+				delete(names)
 			}
-			for nt in names {
-				append(&params, ast.Param{
-					name = text_of(file, nt),
-					name_pos = nt.pos,
-					type_expr = type_expr,
-				})
-			}
-			delete(names)
 
 			if peek(p).kind == .Comma {
 				advance(p)

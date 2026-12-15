@@ -1877,7 +1877,14 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 	cp.has_context = !decl.contextless
 	sig_ok := true
 	for &param in decl.params {
-		pt, pt_ok := resolve_type_expr(tt, param.type_expr, c.diags, "parameter type")
+		pt: types.ID = types.INVALID
+		pt_ok := true
+		if param.type_expr != nil {
+			pt, pt_ok = resolve_type_expr(tt, param.type_expr, c.diags, "parameter type")
+		} else if param.default_expr != nil {
+			pt, pt_ok = infer_default_param_type(tt, param.default_expr, c.diags, param.name_pos, param.name)
+		}
+		append(&cp.defaults, param.default_expr)
 		if !pt_ok || pt == types.INVALID || pt == types.VOID {
 			sig_ok = false
 			pt = types.INVALID
@@ -2384,6 +2391,34 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	info.size = size
 	info.align = max_align
 	return id, true
+}
+
+@(private)
+infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, param_pos: int, param_name: string) -> (types.ID, bool) {
+	if e == nil {
+		return types.INVALID, false
+	}
+	#partial switch e.kind {
+	case .Int_Literal:
+		return types.INT, true
+	case .Float_Literal:
+		return types.F64, true
+	case .Bool_Literal:
+		return types.BOOL, true
+	case .String_Literal:
+		return types.STRING, true
+	case .Char_Literal:
+		return types.U8, true
+	case .Unary:
+		if e.unary_op == .Neg && e.left != nil && e.left.kind == .Int_Literal {
+			return types.INT, true
+		}
+		if e.unary_op == .Neg && e.left != nil && e.left.kind == .Float_Literal {
+			return types.F64, true
+		}
+	}
+	diag.add(diags, param_pos, "cannot infer type of parameter '%s' from its default value; add an explicit type", param_name)
+	return types.INVALID, false
 }
 
 @(private)
@@ -4508,14 +4543,27 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		callee := &c.program.procs[callee_index]
+		filled_arg_count := len(e.args)
 		if callee.is_variadic {
 			if len(e.args) < callee.param_count {
 				diag.add(c.diags, e.pos, "procedure '%s' expects at least %d argument(s), got %d", e.name, callee.param_count, len(e.args))
 				return nil
 			}
 		} else if len(e.args) != callee.param_count {
-			diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, callee.param_count, len(e.args))
-			return nil
+			can_fill := len(e.args) < callee.param_count && len(callee.defaults) >= callee.param_count
+			if can_fill {
+				for di in len(e.args) ..< callee.param_count {
+					if callee.defaults[di] == nil {
+						can_fill = false
+						break
+					}
+				}
+			}
+			if !can_fill {
+				diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, callee.param_count, len(e.args))
+				return nil
+			}
+			filled_arg_count = callee.param_count
 		}
 
 		out := new_expr(c)
@@ -4523,8 +4571,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.pos = e.pos
 		out.callee = callee_index
 		out.type = callee.return_type
-		if len(e.args) > 0 {
-			out.args = make([]^checked.Expr, len(e.args))
+		if filled_arg_count > 0 {
+			out.args = make([]^checked.Expr, filled_arg_count)
 		}
 		for arg, i in e.args {
 			checked_arg := check_expr(c, arg, false)
@@ -4553,6 +4601,18 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			out.args[i] = checked_arg
+		}
+		for di in len(e.args) ..< filled_arg_count {
+			default_checked := check_expr(c, callee.defaults[di], false)
+			if default_checked == nil {
+				return nil
+			}
+			param_type := callee.locals[di].type
+			if !coerce_expr(c, default_checked, param_type) {
+				diag.add(c.diags, callee.defaults[di].pos, "default argument %d has type %s, expected %s", di + 1, type_name(&c.program.types, default_checked.type), type_name(&c.program.types, param_type))
+				return nil
+			}
+			out.args[di] = default_checked
 		}
 		if len(callee.returns) > 1 {
 			if !allow_multi {
@@ -6095,7 +6155,17 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 
 		for &param in apd.params {
-			ptype, ptype_ok := resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")
+			ptype: types.ID = types.INVALID
+			ptype_ok := true
+			if param.type_expr != nil {
+				ptype, ptype_ok = resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")
+			} else if param.default_expr != nil {
+				ptype, ptype_ok = infer_default_param_type(&program.types, param.default_expr, diags, param.name_pos, param.name)
+				if !ptype_ok {
+					valid = false
+				}
+			}
+			append(&cp.defaults, param.default_expr)
 			if !ptype_ok {
 				valid = false
 				ptype = types.INVALID

@@ -1,5 +1,6 @@
 package checked
 
+import "../ast"
 import "../types"
 
 // Procedure-local checked tree. This is the last representation before machine
@@ -95,6 +96,8 @@ Procedure :: struct {
 	is_foreign: bool,
 	is_variadic: bool,
 	has_context: bool,
+	// AST default expressions parallel to the leading parameter locals (nil = none).
+	defaults: [dynamic]^ast.Expr,
 	context_local: int,
 	foreign_link_name: string,
 	locals: [dynamic]Local,
@@ -158,7 +161,7 @@ destroy_procedure :: proc(p: ^Procedure) {
 		for c in s.cases {
 			delete(c.values)
 			delete(c.body)
-		}
+}
 		delete(s.cases)
 		free(s)
 	}
@@ -173,6 +176,7 @@ destroy_procedure :: proc(p: ^Procedure) {
 	delete(p.exprs)
 	delete(p.returns)
 	delete(p.locals)
+	delete(p.defaults)
 	delete(p.stmts)
 	p^ = Procedure{}
 }

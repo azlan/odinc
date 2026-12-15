@@ -3870,6 +3870,21 @@ else
 	fail=$((fail + 1))
 fi
 
+build_and_run default_parameters 42 'package main
+greet :: proc(sep := " ", n: int = 40) -> int {
+	if sep != " " { return 100 }
+	return n + 2
+}
+add :: proc(a: int, b: int = 2, c := 40) -> int { return a + b + c }
+main :: proc() -> int {
+	if greet() != 42 { return 1 }
+	if greet("x", 1) != 100 { return 2 }
+	if add(0) != 42 { return 3 }
+	if add(1, 1) != 42 { return 4 }
+	if add(0, 0, 42) != 42 { return 5 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
