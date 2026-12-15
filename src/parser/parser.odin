@@ -29,6 +29,7 @@ Parser :: struct {
 	nested_bit_sets: [dynamic]ast.Bit_Set_Decl,
 	nested_simd_types: [dynamic]ast.Simd_Decl,
 	nested_counter: int,
+	const_ints: map[string]int,
 	// True while parsing a top-level condition/post expression that is followed
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
 
@@ -542,6 +543,20 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			node := new_type_expr(p, .Array, tok.pos)
 			node.elem = elem
 			node.array_len_name = text_of(file, name_tok)
+			return node, true
+		}
+		if peek(p).kind == .Question {
+			advance(p)
+			if _, close_ok := expect(p, .RBracket); !close_ok {
+				return nil, false
+			}
+			elem, elem_ok := parse_type_expr(p, file)
+			if !elem_ok {
+				return nil, false
+			}
+			node := new_type_expr(p, .Array, tok.pos)
+			node.elem = elem
+			node.array_len_name = "?"
 			return node, true
 		}
 		len_tok, len_ok := expect(p, .Int_Lit)
@@ -1639,6 +1654,56 @@ parse_distinct_decl :: proc(p: ^Parser, file: ^source.File) -> (dd: ast.Distinct
 }
 
 @(private)
+eval_parser_const_int :: proc(p: ^Parser, e: ^ast.Expr) -> (int, bool) {
+	if e == nil {
+		return 0, false
+	}
+	#partial switch e.kind {
+	case .Int_Literal:
+		return int(e.int_value), true
+	case .Char_Literal:
+		return int(e.int_value), true
+	case .Ident:
+		if p.const_ints == nil {
+			return 0, false
+		}
+		v, ok := p.const_ints[e.name]
+		return v, ok
+	case .Unary:
+		v, ok := eval_parser_const_int(p, e.left)
+		if !ok {
+			return 0, false
+		}
+		if e.unary_op == .Neg {
+			return -v, true
+		}
+	case .Binary:
+		lv, lok := eval_parser_const_int(p, e.left)
+		rv, rok := eval_parser_const_int(p, e.right)
+		if !lok || !rok {
+			return 0, false
+		}
+		#partial switch e.binary_op {
+		case .Add: return lv + rv, true
+		case .Sub: return lv - rv, true
+		case .Mul: return lv * rv, true
+		case .Quo:
+			if rv == 0 { return 0, false }
+			return lv / rv, true
+		case .Rem:
+			if rv == 0 { return 0, false }
+			return lv % rv, true
+		case .Shl:
+			if rv < 0 || rv >= 64 { return 0, false }
+			return lv << u8(rv), true
+		case .Shr:
+			if rv < 0 || rv >= 64 { return 0, false }
+			return lv >> u8(rv), true
+		}
+	}
+	return 0, false
+}
+
 parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: bool) {
 	name_tok := advance(p)
 	cd.name = text_of(file, name_tok)
@@ -1652,6 +1717,12 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 		return cd, false
 	}
 	cd.expr = expr
+	if p.const_ints == nil {
+		p.const_ints = make(map[string]int)
+	}
+	if cv, cv_ok := eval_parser_const_int(p, expr); cv_ok {
+		p.const_ints[cd.name] = cv
+	}
 	return cd, true
 }
 
@@ -1745,6 +1816,32 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	params := make([dynamic]ast.Param, 0, 4)
 	if peek(p).kind != .RParen {
 		for {
+			if peek(p).kind == .Dollar {
+				advance(p)
+				pname_tok, pname_ok := expect(p, .Ident)
+				if !pname_ok {
+					delete(params)
+					return pd, false
+				}
+				if _, colon_ok := expect(p, .Colon); !colon_ok {
+					delete(params)
+					return pd, false
+				}
+				constraint_te, constraint_ok := parse_type_expr(p, file)
+				if !constraint_ok {
+					delete(params)
+					return pd, false
+				}
+				append(&params, ast.Param{name = fmt.aprintf("$%s", text_of(file, pname_tok)), name_pos = pname_tok.pos, type_expr = constraint_te})
+				if peek(p).kind == .Comma {
+					advance(p)
+					if peek(p).kind == .RParen {
+						break
+					}
+					continue
+				}
+				break
+			}
 			names := make([dynamic]lexer.Token, 0, 2)
 			first, first_ok := expect(p, .Ident)
 			if !first_ok {
@@ -3493,6 +3590,130 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 }
 
 @(private)
+parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, bool, bool) {
+	if _, lb_ok := expect(p, .LBrace); !lb_ok {
+		return nil, false, false
+	}
+	args := make([dynamic]^ast.Expr, 0, 8)
+	has_keys := false
+	fail_cleanup := proc(p2: ^Parser, args2: ^[dynamic]^ast.Expr) {
+		for a in args2^ {
+			if a != nil {
+				ast.destroy_expr(a)
+			}
+		}
+		delete(args2^)
+	}
+	if peek(p).kind != .RBrace {
+		for {
+			entry_start := p.at
+			first, first_ok := parse_expr_nested(p, file)
+			if !first_ok {
+				fail_cleanup(p, &args)
+				return nil, false, false
+			}
+			is_range := peek(p).kind == .Dot_Dot
+			if is_range || peek(p).kind == .Assign {
+				has_keys = true
+				lo, lo_ok := eval_parser_const_int(p, first)
+				if !lo_ok {
+					fail(p, peek(p), "array literal key must be a compile-time constant")
+					fail_cleanup(p, &args)
+					return nil, false, false
+				}
+				hi := lo + 1
+				if is_range {
+					advance(p) // ..
+					inclusive := false
+					if peek(p).kind == .Lt {
+						advance(p)
+					} else if peek(p).kind == .Assign {
+						advance(p)
+						inclusive = true
+					} else {
+						fail(p, peek(p), "expected '..<' or '..=' in array literal range")
+						fail_cleanup(p, &args)
+						return nil, false, false
+					}
+					bound_expr, bound_ok := parse_expr_nested(p, file)
+					if !bound_ok {
+						fail_cleanup(p, &args)
+						return nil, false, false
+					}
+					bound_val, bound_val_ok := eval_parser_const_int(p, bound_expr)
+					if !bound_val_ok {
+						fail(p, peek(p), "array literal range bound must be a compile-time constant")
+						fail_cleanup(p, &args)
+						return nil, false, false
+					}
+					hi = bound_val
+					if inclusive {
+						hi += 1
+					}
+				}
+				if _, assign_ok := expect(p, .Assign); !assign_ok {
+					fail_cleanup(p, &args)
+					return nil, false, false
+				}
+				if lo < 0 || hi < lo {
+					fail(p, peek(p), "array literal range is invalid")
+					fail_cleanup(p, &args)
+					return nil, false, false
+				}
+				value_start := p.at
+				for slot := lo; slot < hi; slot += 1 {
+					for len(args) < slot {
+						append(&args, nil)
+					}
+					if slot == lo {
+						vv, vv_ok := parse_expr_nested(p, file)
+						if !vv_ok {
+							fail_cleanup(p, &args)
+							return nil, false, false
+						}
+						if len(args) == slot {
+							append(&args, vv)
+						} else {
+							ast.destroy_expr(args[slot])
+							args[slot] = vv
+						}
+					} else {
+						p.at = value_start
+						vv, vv_ok := parse_expr_nested(p, file)
+						if !vv_ok {
+							fail_cleanup(p, &args)
+							return nil, false, false
+						}
+						if len(args) == slot {
+							append(&args, vv)
+						} else {
+							ast.destroy_expr(args[slot])
+							args[slot] = vv
+						}
+					}
+				}
+				_ = entry_start
+			} else {
+				append(&args, first)
+			}
+			if peek(p).kind == .Comma {
+				advance(p)
+				if peek(p).kind == .RBrace {
+					break
+				}
+				continue
+			}
+			break
+		}
+	}
+	if _, rb_ok := expect(p, .RBrace); !rb_ok {
+		fail_cleanup(p, &args)
+		return nil, false, false
+	}
+	return args[:], has_keys, true
+}
+
+@(private)
 parse_brace_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, bool) {
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
 		return nil, false
@@ -3763,12 +3984,16 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !te_ok {
 			return nil, false
 		}
-		args, args_ok := parse_brace_expr_list(p, file)
+		args, has_keys, args_ok := parse_array_literal_args(p, file)
 		if !args_ok {
 			return nil, false
 		}
 		node := new(ast.Expr)
 		node^ = ast.Expr{kind = .Array_Literal, pos = start_tok.pos, type_expr = te, args = args}
+		if has_keys {
+			node.arg_names = make([]string, 1)
+			node.arg_names[0] = "keyed"
+		}
 		return node, true
 	}
 

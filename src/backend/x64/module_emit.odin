@@ -1383,7 +1383,11 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	elem_type := info.elem
 	elem_size := types.size_of(&p.m.program.types, elem_type)
 	temp_off := alloc_temp(p, info.size)
+	emit_zero_bytes_at_rbp(p, -i32(temp_off), info.size)
 	for arg, i in expr.args {
+		if arg == nil {
+			continue
+		}
 		emit_expr(p, arg)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		off := i * elem_size

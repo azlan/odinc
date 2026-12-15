@@ -1682,6 +1682,7 @@ Checker :: struct {
 	scopes: Scopes,
 	loop_depth: int,
 	loop_labels: [dynamic]string,
+	expected_type: types.ID,
 	break_labels: [dynamic]string,
 	break_depth: int,
 	ok: bool,
@@ -1967,6 +1968,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 	cp.has_context = !decl.contextless
 	sig_ok := true
 	for &param in decl.params {
+		if len(param.name) > 0 && param.name[0] == '$' {
+			continue
+		}
 		pt: types.ID = types.INVALID
 		pt_ok := true
 		if param.type_expr != nil {
@@ -2662,6 +2666,9 @@ eval_array_len_expr :: proc(e: ^ast.Expr, consts: ^map[string]int) -> (int, bool
 
 @(private)
 resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (int, bool) {
+	if te.array_len_name == "?" {
+		return 0, true
+	}
 	if te.array_len_name != "" {
 		if tt.array_len_consts == nil {
 			diag.add(diags, te.pos, "unknown array length constant '%s'", te.array_len_name)
@@ -3914,9 +3921,25 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 
 	case .Array_Literal:
-		arr_id, arr_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "array type")
-		if !arr_ok {
-			return nil
+		arr_id: types.ID = types.INVALID
+		arr_ok := true
+		if e.type_expr == nil && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Array || types.kind_of(&c.program.types, c.expected_type) == .Simd) {
+			if types.info_of(&c.program.types, c.expected_type).array_len == 0 {
+				arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, c.expected_type), len(e.args))
+			} else {
+				arr_id = c.expected_type
+			}
+		} else if e.type_expr != nil && e.type_expr.array_len_name == "?" {
+			elem_id, elem_ok := resolve_type_expr(&c.program.types, e.type_expr.elem, c.diags, "array element type")
+			if !elem_ok {
+				return nil
+			}
+			arr_id = types.add_array(&c.program.types, elem_id, len(e.args))
+		} else {
+			arr_id, arr_ok = resolve_type_expr(&c.program.types, e.type_expr, c.diags, "array type")
+			if !arr_ok {
+				return nil
+			}
 		}
 		if types.kind_of(&c.program.types, arr_id) != .Array && types.kind_of(&c.program.types, arr_id) != .Simd {
 			diag.add(c.diags, e.pos, "array literal requires an array type, got %s", type_name(&c.program.types, arr_id))
@@ -3925,7 +3948,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		info := types.info_of(&c.program.types, arr_id)
 		elem_type := info.elem
 		n := info.array_len
-		if len(e.args) != n {
+		if len(e.args) > n || (len(e.args) < n && e.arg_names == nil) {
 			diag.add(c.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, n, len(e.args))
 			return nil
 		}
@@ -3937,6 +3960,9 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.args = make([]^checked.Expr, n)
 		}
 		for arg, i in e.args {
+			if arg == nil {
+				continue
+			}
 			ca := check_expr(c, arg, false)
 			if ca == nil {
 				return nil
@@ -4112,7 +4138,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				if tmpl.decl.name != e.name {
 					continue
 				}
-				if len(e.args) != len(tmpl.decl.params) && !tmpl.decl.variadic {
+				decl_value_params := 0
+				for dp in tmpl.decl.params {
+					if len(dp.name) == 0 || dp.name[0] != '$' {
+						decl_value_params += 1
+					}
+				}
+				if len(e.args) != decl_value_params && !tmpl.decl.variadic {
 					continue
 				}
 				if tmpl.decl.variadic && len(e.args) < len(tmpl.decl.params) {
@@ -4138,11 +4170,16 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					return nil
 				}
 				infer_ok := true
-				for param, i in tmpl.decl.params {
-					if !infer_poly_from_type(c, tmpl, param.type_expr, checked_args[i].type, bounds) {
+				arg_cursor := 0
+				for param in tmpl.decl.params {
+					if len(param.name) > 0 && param.name[0] == '$' {
+						continue
+					}
+					if !infer_poly_from_type(c, tmpl, param.type_expr, checked_args[arg_cursor].type, bounds) {
 						infer_ok = false
 						break
 					}
+					arg_cursor += 1
 				}
 				delete(checked_args)
 				if !infer_ok {
@@ -5438,6 +5475,14 @@ find_label_in :: proc(stack: [dynamic]string, name: string) -> bool {
 }
 
 @(private)
+convert_brace_literal :: proc(c: ^Checker, e: ^ast.Expr, target: types.ID) {
+	if e != nil && e.kind == .Set_Literal && target != types.INVALID && types.kind_of(&c.program.types, target) == .Array {
+		e.kind = .Array_Literal
+		c.expected_type = target
+	}
+}
+
+@(private)
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	#partial switch stmt.kind {
 	case .Var_Decl:
@@ -5485,7 +5530,13 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				s.locals = local_indices
 				return s, true
 			}
+			saved_expected := c.expected_type
+			c.expected_type = types.INVALID
+			if stmt.expr != nil && declared_type != types.INVALID {
+				convert_brace_literal(c, stmt.expr, declared_type)
+			}
 			rhs, rhs_ok := check_multi_rhs(c, stmt.exprs, stmt.expr, n, "declaration", stmt.pos)
+			c.expected_type = saved_expected
 			if !rhs_ok {
 				return nil, false
 			}
@@ -5493,6 +5544,9 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			defer delete(local_types)
 			for i in 0 ..< n {
 				value_type := multi_rhs_value_type(c, rhs, i)
+				if declared_type != types.INVALID && stmt.type_expr != nil && stmt.type_expr.array_len_name == "?" && !rhs.is_call_spread {
+					declared_type = value_type
+				}
 				if declared_type != types.INVALID {
 					if rhs.is_call_spread {
 						if value_type != declared_type {
@@ -5557,11 +5611,20 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			s.local = index
 			return s, true
 		}
+		saved_expected2 := c.expected_type
+		c.expected_type = types.INVALID
+		if declared_type != types.INVALID {
+			convert_brace_literal(c, stmt.expr, declared_type)
+		}
 		expr := check_expr(c, stmt.expr, false)
+		c.expected_type = saved_expected2
 		if expr == nil {
 			return nil, false
 		}
 		local_type := expr.type
+		if declared_type != types.INVALID && stmt.type_expr != nil && stmt.type_expr.array_len_name == "?" {
+			declared_type = expr.type
+		}
 		if declared_type != types.INVALID {
 			if !coerce_expr(c, expr, declared_type) {
 				diag.add(c.diags, stmt.pos, "cannot initialize '%s' of type %s with value of type %s", stmt.name, type_name(&c.program.types, declared_type), type_name(&c.program.types, expr.type))
@@ -6738,6 +6801,19 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			poly_names := make([dynamic]string, 0, 2)
 			for &param in apd.params {
 				collect_poly_names(param.type_expr, &poly_names)
+				if len(param.name) > 1 && param.name[0] == '$' {
+					poly_name := param.name[1:]
+					found_existing := false
+					for existing in poly_names {
+						if existing == poly_name {
+							found_existing = true
+							break
+						}
+					}
+					if !found_existing {
+						append(&poly_names, poly_name)
+					}
+				}
 			}
 			for &rp in apd.returns {
 				collect_poly_names(rp.type_expr, &poly_names)

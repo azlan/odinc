@@ -4251,6 +4251,30 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run keyed_array_literals 42 'package main
+N :: 4
+main :: proc() -> int {
+	a := [4]int{1, 2, 3 = 99}
+	if a[0] != 1 || a[1] != 2 || a[2] != 0 || a[3] != 99 { return 1 }
+	b := [8]int{0..<2 = 7, 5..=6 = 9}
+	if b[0] != 7 || b[1] != 7 || b[2] != 0 || b[5] != 9 || b[6] != 9 || b[7] != 0 { return 2 }
+	c: [?]byte = {65, 66, 67}
+	if len(c) != 3 || c[2] != 67 { return 3 }
+	d := [N]int{10, 20, 30, 42}
+	if d[3] != 42 { return 4 }
+	return 42
+}'
+
+build_and_run dollar_type_params 42 'package main
+make_new :: proc($T: typeid, v: T) -> T { return v }
+len_of :: proc($T: typeid, arr: []T) -> int { return len(arr) }
+main :: proc() -> int {
+	if make_new(i32(40)) + 2 != 42 { return 1 }
+	a := [3]int{1, 2, 3}
+	if len_of(a[:]) != 3 { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
