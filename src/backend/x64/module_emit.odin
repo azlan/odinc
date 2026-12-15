@@ -79,6 +79,9 @@ Proc_Builder :: struct {
 	frame_used: int,
 	frame_imm_offset: int,
 	sret_offset: int,
+	is_multi_return: bool,
+	out_ptr_offset: int,
+	return_offsets: []int,
 }
 
 @(private)
@@ -107,6 +110,35 @@ align8 :: proc(n: int) -> int {
 alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
 	p.frame_used = align8(p.frame_used) + align8(size)
 	return p.frame_used
+}
+
+// Layout slots for the internal multi-return output buffer. Each result starts
+// at an 8-byte aligned offset; string/slice occupy 16 bytes and aggregates
+// occupy their exact byte size rounded up for slot spacing.
+@(private)
+return_slot_offset :: proc(tt: ^types.Table, type_id: types.ID, cursor: ^int) -> int {
+	size := types.size_of(tt, type_id)
+	align := types.align_of(tt, type_id)
+	if align < 8 {
+		align = 8
+	}
+	cursor^ = align_up_int(cursor^, align)
+	off := cursor^
+	step := align_up_int(size, 8)
+	if step < 8 {
+		step = 8
+	}
+	cursor^ = off + step
+	return off
+}
+
+@(private)
+return_buffer_size :: proc(tt: ^types.Table, returns: []checked.Return_Info) -> int {
+	cursor := 0
+	for ret in returns {
+		return_slot_offset(tt, ret.type, &cursor)
+	}
+	return align_up_int(cursor, 8)
 }
 
 @(private)
@@ -261,6 +293,68 @@ emit_load_at_rax :: proc(p: ^Proc_Builder, type_id: types.ID) {
 	}
 }
 
+// Load a value of `type_id` from [rbp + disp] into the normal expression result
+// location: address in RAX for aggregates, XMM0 for floats, value in RAX
+// otherwise.
+@(private)
+emit_load_value_from_rbp :: proc(p: ^Proc_Builder, type_id: types.ID, disp: i32) {
+	if is_aggregate_type(p, type_id) {
+		lea_r64_m64(&p.m.e, .RAX, .RBP, disp)
+		return
+	}
+	kind := types.kind_of(&p.m.program.types, type_id)
+	if is_byte_kind(kind) {
+		movzx_r32_m8(&p.m.e, .RAX, .RBP, disp)
+	} else if is_float_kind(kind) {
+		emit_load_float_at_reg(&p.m.e, kind, .RBP, disp)
+	} else {
+		mov_r64_m64(&p.m.e, .RAX, .RBP, disp)
+	}
+}
+
+// Store the current expression result (same convention as emit_load_value_from_rbp)
+// into [rbp + disp].
+@(private)
+emit_store_value_at_rbp :: proc(p: ^Proc_Builder, type_id: types.ID, disp: i32) {
+	e := &p.m.e
+	if is_aggregate_type(p, type_id) {
+		lea_r64_m64(e, .RCX, .RBP, disp)
+		emit_copy_bytes(e, types.size_of(&p.m.program.types, type_id))
+		return
+	}
+	kind := types.kind_of(&p.m.program.types, type_id)
+	if is_byte_kind(kind) {
+		mov_m8_r64(e, .RBP, disp, .RAX)
+	} else if is_float_kind(kind) {
+		emit_store_float_at_reg(e, kind, .RBP, disp)
+	} else {
+		mov_m64_r64(e, .RBP, disp, .RAX)
+	}
+}
+
+// Store the current expression result through the pointer saved in frame slot
+// [rbp + ptr_slot_disp], plus dst_off bytes.
+@(private)
+emit_store_value_via_ptr_slot :: proc(p: ^Proc_Builder, type_id: types.ID, ptr_slot_disp: i32, dst_off: i32) {
+	e := &p.m.e
+	mov_r64_m64(e, .RCX, .RBP, ptr_slot_disp)
+	if dst_off != 0 {
+		add_r64_imm32(e, .RCX, u32(dst_off))
+	}
+	if is_aggregate_type(p, type_id) {
+		emit_copy_bytes(e, types.size_of(&p.m.program.types, type_id))
+		return
+	}
+	kind := types.kind_of(&p.m.program.types, type_id)
+	if is_byte_kind(kind) {
+		mov_m8_r64(e, .RCX, 0, .RAX)
+	} else if is_float_kind(kind) {
+		emit_store_float_at_reg(e, kind, .RCX, 0)
+	} else {
+		mov_m64_r64(e, .RCX, 0, .RAX)
+	}
+}
+
 @(private)
 new_label :: proc(p: ^Proc_Builder) -> int {
 	append(&p.labels, Label{})
@@ -331,6 +425,7 @@ Call_Layout :: struct {
 	locations: []Arg_Location,
 	stack_bytes: int,
 	uses_sret: bool,
+	uses_multi_out: bool,
 }
 
 @(private)
@@ -420,13 +515,13 @@ classify_aggregate :: proc(tt: ^types.Table, id: types.ID) -> ([2]Eightbyte_Clas
 // large aggregate return consumes the first integer register as a hidden result
 // pointer.
 @(private)
-classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, arg_types: []types.ID) -> Call_Layout {
+classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return: bool, arg_types: []types.ID) -> Call_Layout {
 	locations := make([]Arg_Location, len(arg_types))
 	reg_used := 0
 	xmm_used := 0
 	ret_kind := types.kind_of(tt, return_type)
-	uses_sret := (ret_kind == .Struct || ret_kind == .Array) && types.size_of(tt, return_type) > 16
-	if uses_sret {
+	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array) && types.size_of(tt, return_type) > 16
+	if multi_return || uses_sret {
 		reg_used = 1
 	}
 	stack_bytes := 0
@@ -503,7 +598,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, arg_types: [
 			}
 		}
 	}
-	return Call_Layout{locations = locations, stack_bytes = stack_bytes, uses_sret = uses_sret}
+	return Call_Layout{locations = locations, stack_bytes = stack_bytes, uses_sret = uses_sret, uses_multi_out = multi_return}
 }
 
 @(private)
@@ -537,7 +632,7 @@ emit_copy_rbp_to_rsp :: proc(e: ^Emitter, src_disp, rsp_disp: i32, size: int) {
 }
 
 @(private)
-emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
+emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
 	e := &p.m.e
 	tt := &p.m.program.types
 	callee_proc := &p.m.program.procs[callee]
@@ -555,11 +650,14 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 			arg_types[i] = arg.type
 		}
 	}
-	layout := classify_arguments(tt, callee_proc.return_type, arg_types)
+	callee_multi := len(callee_proc.returns) > 1
+	layout := classify_arguments(tt, callee_proc.return_type, callee_multi, arg_types)
 	defer delete(layout.locations)
 
 	ret_temp_off := 0
-	if layout.uses_sret {
+	if layout.uses_multi_out {
+		ret_temp_off = alloc_temp(p, return_buffer_size(tt, callee_proc.returns[:]))
+	} else if layout.uses_sret {
 		ret_temp_off = alloc_temp(p, types.size_of(tt, callee_proc.return_type))
 	}
 
@@ -660,7 +758,7 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 			mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 		}
 	}
-	if layout.uses_sret {
+	if layout.uses_sret || layout.uses_multi_out {
 		lea_r64_m64(e, ARG_REGS[0], .RBP, -i32(ret_temp_off))
 	}
 	if callee_proc.is_variadic {
@@ -705,6 +803,10 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 		add_r64_imm32(e, .RSP, u32(total_stack))
 	}
 
+	if layout.uses_multi_out {
+		return ret_temp_off
+	}
+
 	// Return values of aggregate type arrive in rax:rdx (or just rax for <=8
 	// bytes); materialize them in a frame temp so aggregate expressions evaluate
 	// to an address.
@@ -741,6 +843,7 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	}
+	return 0
 }
 
 @(private)
@@ -1401,7 +1504,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 
 	case .Call:
-		emit_call(p, expr.callee, expr.args)
+		_ = emit_call(p, expr.callee, expr.args)
 
 	case .Conversion:
 		emit_conversion(p, expr)
@@ -1522,6 +1625,18 @@ emit_and_pop_defers :: proc(p: ^Proc_Builder, mark: int) {
 }
 
 @(private)
+stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
+	if len(exprs) != 1 {
+		return false
+	}
+	e := exprs[0]
+	if e.kind != .Call {
+		return false
+	}
+	return len(p.m.program.procs[e.callee].returns) > 1
+}
+
+@(private)
 emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	e := &p.m.e
 	switch stmt.kind {
@@ -1541,6 +1656,69 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				mov_m8_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
 			} else {
 				mov_m64_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+			}
+		}
+
+	case .Init_Locals:
+		tt := &p.m.program.types
+		if stmt_multi_call(p, stmt.exprs) {
+			call := stmt.exprs[0]
+			callee_proc := &p.m.program.procs[call.callee]
+			res_off := emit_call(p, call.callee, call.args)
+			cursor := 0
+			for ret, i in callee_proc.returns {
+				src_off := return_slot_offset(tt, ret.type, &cursor)
+				local_index := stmt.locals[i]
+				local_type := p.procedure.locals[local_index].type
+				emit_load_value_from_rbp(p, local_type, -i32(res_off) + i32(src_off))
+				emit_store_value_at_rbp(p, local_type, local_disp_of(p, local_index))
+			}
+		} else {
+			for i in 0 ..< len(stmt.locals) {
+				local_index := stmt.locals[i]
+				local_type := p.procedure.locals[local_index].type
+				emit_expr(p, stmt.exprs[i])
+				emit_store_value_at_rbp(p, local_type, local_disp_of(p, local_index))
+			}
+		}
+
+	case .Multi_Assign:
+		tt := &p.m.program.types
+		n := len(stmt.lhs_list)
+		lhs_slots_off := alloc_temp(p, n * 8)
+		for lhs, i in stmt.lhs_list {
+			emit_lvalue_addr(p, lhs)
+			mov_m64_r64(e, .RBP, -i32(lhs_slots_off) + i32(i * 8), .RAX)
+		}
+		if stmt_multi_call(p, stmt.exprs) {
+			call := stmt.exprs[0]
+			callee_proc := &p.m.program.procs[call.callee]
+			res_off := emit_call(p, call.callee, call.args)
+			cursor := 0
+			for ret, i in callee_proc.returns {
+				src_off := return_slot_offset(tt, ret.type, &cursor)
+				target_type := stmt.lhs_list[i].type
+				emit_load_value_from_rbp(p, target_type, -i32(res_off) + i32(src_off))
+				emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
+			}
+		} else {
+			total := 0
+			for lhs in stmt.lhs_list {
+				return_slot_offset(tt, lhs.type, &total)
+			}
+			total = align_up_int(total, 8)
+			result_off := alloc_temp(p, total)
+			cursor := 0
+			for i in 0 ..< n {
+				off := return_slot_offset(tt, stmt.lhs_list[i].type, &cursor)
+				emit_expr(p, stmt.exprs[i])
+				emit_store_value_at_rbp(p, stmt.lhs_list[i].type, -i32(result_off) + i32(off))
+			}
+			cursor = 0
+			for i in 0 ..< n {
+				off := return_slot_offset(tt, stmt.lhs_list[i].type, &cursor)
+				emit_load_value_from_rbp(p, stmt.lhs_list[i].type, -i32(result_off) + i32(off))
+				emit_store_value_via_ptr_slot(p, stmt.lhs_list[i].type, -i32(lhs_slots_off) + i32(i * 8), 0)
 			}
 		}
 
@@ -1595,7 +1773,28 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		}
 
 	case .Return:
-		if p.return_type != types.VOID {
+		if p.is_multi_return {
+			tt := &p.m.program.types
+			if stmt_multi_call(p, stmt.exprs) {
+				call := stmt.exprs[0]
+				callee_proc := &p.m.program.procs[call.callee]
+				res_off := emit_call(p, call.callee, call.args)
+				cursor := 0
+				for ret, i in p.procedure.returns {
+					src_off := return_slot_offset(tt, callee_proc.returns[i].type, &cursor)
+					dst_off := p.return_offsets[i]
+					emit_load_value_from_rbp(p, ret.type, -i32(res_off) + i32(src_off))
+					emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), i32(dst_off))
+				}
+			} else {
+				for ret, i in p.procedure.returns {
+					emit_expr(p, stmt.exprs[i])
+					emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), i32(p.return_offsets[i]))
+				}
+			}
+			emit_defers_above(p, 0)
+			emit_epilogue(p)
+		} else if p.return_type != types.VOID {
 			emit_expr(p, stmt.expr)
 			ret_kind := types.kind_of(&p.m.program.types, p.return_type)
 			if ret_kind == .String || ret_kind == .Slice {
@@ -1763,14 +1962,30 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	}
 
 	// Large aggregate returns use a hidden result pointer in rdi, saved in a
-	// dedicated frame slot for return statements.
+	// dedicated frame slot for return statements. Multiple returns use a hidden
+	// result-buffer pointer in rdi occupying the first integer argument slot.
+	multi_return := len(pd.returns) > 1
 	ret_kind := types.kind_of(&m.program.types, pd.return_type)
-	uses_sret := (ret_kind == .Struct || ret_kind == .Array) && types.size_of(&m.program.types, pd.return_type) > 16
+	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array) && types.size_of(&m.program.types, pd.return_type) > 16
 	sret_offset := 0
 	if uses_sret {
 		start := align_up_int(frame_used, 8)
 		frame_used = start + 8
 		sret_offset = frame_used
+	}
+	out_ptr_offset := 0
+	if multi_return {
+		start := align_up_int(frame_used, 8)
+		frame_used = start + 8
+		out_ptr_offset = frame_used
+	}
+	return_offsets := make([]int, len(pd.returns))
+	defer delete(return_offsets)
+	if multi_return {
+		cursor := 0
+		for ret, i in pd.returns {
+			return_offsets[i] = return_slot_offset(&m.program.types, ret.type, &cursor)
+		}
 	}
 
 	push_r64(&m.e, .RBP)
@@ -1779,13 +1994,37 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	if uses_sret {
 		mov_m64_r64(&m.e, .RBP, -i32(sret_offset), .RDI)
 	}
+	if multi_return {
+		mov_m64_r64(&m.e, .RBP, -i32(out_ptr_offset), .RDI)
+	}
+
+	// Named results are ordinary locals initialized to zero on entry.
+	zero_started := false
+	for ret in pd.returns {
+		if ret.local < 0 {
+			continue
+		}
+		if !zero_started {
+			xor_r32_r32(&m.e, .RAX, .RAX)
+			zero_started = true
+		}
+		local_type := pd.locals[ret.local].type
+		rounded := align_up_int(types.size_of(&m.program.types, local_type), 8)
+		if rounded < 8 {
+			rounded = 8
+		}
+		disp := -i32(local_offsets[ret.local])
+		for off := 0; off < rounded; off += 8 {
+			mov_m64_r64(&m.e, .RBP, disp + i32(off), .RAX)
+		}
+	}
 
 	param_types := make([]types.ID, pd.param_count)
 	defer delete(param_types)
 	for pi in 0 ..< pd.param_count {
 		param_types[pi] = pd.locals[pi].type
 	}
-	layout := classify_arguments(&m.program.types, pd.return_type, param_types)
+	layout := classify_arguments(&m.program.types, pd.return_type, multi_return, param_types)
 	defer delete(layout.locations)
 	for loc, pi in layout.locations {
 		ptype := pd.locals[pi].type
@@ -1846,12 +2085,15 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		frame_used = frame_used,
 		frame_imm_offset = frame_imm_offset,
 		sret_offset = sret_offset,
+		is_multi_return = multi_return,
+		out_ptr_offset = out_ptr_offset,
+		return_offsets = return_offsets,
 	}
 	for stmt in pd.stmts {
 		emit_stmt(&pb, stmt)
 	}
 
-	if pd.return_type == types.VOID {
+	if len(pd.returns) == 0 {
 		emit_and_pop_defers(&pb, 0)
 		emit_epilogue(&pb)
 	} else {

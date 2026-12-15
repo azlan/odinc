@@ -53,6 +53,10 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     (`< <= > >=`), including in constant expressions;
   - numeric conversion calls (`int(...)`, `i32(...)`, `i64(...)`, `u8(...)`,
     `f32(...)`, `f64(...)`) with wrapping/truncation and constant folding;
+  - multiple returns `-> (T1, T2)` and named zero-initialized results
+    `-> (a, b: T)` with tuple returns, bare named returns, multi-assignment
+    `a, b := f()`/`a, b = f()`, multi-expression swap assignment, `return f()`
+    spread, and hidden out-pointer ABI;
   - compile-time type query builtins `size_of(T)`, `align_of(T)`, and
     `offset_of(T, field)` usable in expressions and constants;
   - slices from arrays/strings/slices (`s[lo:hi]`, `s[lo:]`, `s[:hi]`, `s[:]`),
@@ -77,7 +81,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     variadic arguments;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 64 unit tests and 243 end-to-end compile/run/reject tests pass via
+- 67 unit tests and 247 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -93,8 +97,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   struct literals, ordered string comparisons, numeric conversions, SysV SSE
   aggregate parameter/return classification, defer ordering/return/loop tests,
   type query intrinsics, string concatenation (static and printf/dynamic),
-  aggregate string/cstring globals, pointer globals/fields, slice globals, and
-  loader rejection of unresolved symbols.
+  aggregate string/cstring globals, pointer globals/fields, slice globals,
+  multiple/named returns, and loader rejection of unresolved symbols.
 - Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string
@@ -108,8 +112,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: multiple/named returns, method syntax, remaining runtime intrinsics, and
-then official runtime/core work.
+Next up: remaining runtime intrinsics, method-like/parser surface, SSE/SIMD vectors,
+and then official runtime/core work.
 
 ## Non-negotiable constraints
 

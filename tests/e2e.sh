@@ -2331,6 +2331,72 @@ main :: proc() {
 	printf("%s", cstring(a + b))
 }'
 
+build_and_run multiple_returns_basic 42 'package main
+swap :: proc(a, b: int) -> (int, int) { return b, a }
+divmod :: proc(n, d: int) -> (int, int) { return n / d, n % d }
+main :: proc() -> int {
+	x, y := swap(1, 2)
+	if x != 2 || y != 1 { return 1 }
+	q, r := divmod(100, 7)
+	if q != 14 || r != 2 { return 2 }
+	a := 10
+	b := 20
+	a, b = swap(a, b)
+	if a != 20 || b != 10 { return 3 }
+	a, b = b, a
+	if a != 10 || b != 20 { return 4 }
+	return 42
+}'
+
+build_and_run named_results 42 'package main
+f :: proc(x: int) -> (sum: int, count: int) {
+	sum = x
+	count = 1
+	if x > 0 {
+		sum += 10
+		count += 1
+	}
+	return
+}
+g :: proc(x: int) -> (a: int, b: string) {
+	a = x
+	b = "hi"
+	return
+}
+main :: proc() -> int {
+	s, c := f(30)
+	if s != 40 || c != 2 { return 1 }
+	a, b := g(41)
+	if a != 41 || b != "hi" { return 2 }
+	return 42
+}'
+
+build_and_run multiple_returns_mixed_types 42 'package main
+P :: struct { x, y: int }
+mk :: proc() -> (string, f64, P) {
+	return "ok", 2.5, P{40, 2}
+}
+main :: proc() -> int {
+	s, f, p := mk()
+	if s != "ok" || f != 2.5 { return 1 }
+	if p.x + p.y != 42 { return 2 }
+	return 42
+}'
+
+build_and_run multiple_returns_defer 42 'package main
+counter: int = 0
+bump :: proc() { counter += 1 }
+f :: proc() -> (int, int) {
+	defer bump()
+	return 40, 2
+}
+main :: proc() -> int {
+	a, b := f()
+	if counter != 1 { return 1 }
+	if a + b != 42 { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

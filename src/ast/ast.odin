@@ -42,10 +42,18 @@ Stmt :: struct {
 	pos: int,
 	name: string,
 	name_pos: int,
+	// Multi-name local declaration (`a, b := ...` / `a, b: T = ...`).
+	// Single-name declarations continue to use name/name_pos.
+	names: []string,
+	name_positions: []int,
 	type_expr: ^Type_Expr,
 	assign_op: Assign_Op,
 	lhs: ^Expr,
+	// Multi-assignment targets (`a, b = ...`). Single assignment uses lhs.
+	lhs_list: []^Expr,
 	expr: ^Expr,
+	// Multiple expressions (return values or multi RHS values).
+	exprs: []^Expr,
 	cond: ^Expr,
 	body: []^Stmt,
 	else_body: []^Stmt,
@@ -87,6 +95,9 @@ Proc :: struct {
 	name_pos: int,
 	params: []Param,
 	return_type: ^Type_Expr,
+	// Parenthesized return list: `-> (a, b: int)`, `-> (int, string)`, etc.
+	// Legacy single `-> T` continues to populate return_type.
+	returns: []Param,
 	variadic: bool,
 	body: []^Stmt,
 	pos: int,
@@ -147,7 +158,21 @@ destroy_stmts :: proc(stmts: []^Stmt) {
 			continue
 		}
 		destroy_expr(s.lhs)
+		if s.lhs_list != nil {
+			for e in s.lhs_list {
+				destroy_expr(e)
+			}
+			delete(s.lhs_list)
+		}
 		destroy_expr(s.expr)
+		if s.exprs != nil {
+			for e in s.exprs {
+				destroy_expr(e)
+			}
+			delete(s.exprs)
+		}
+		delete(s.names)
+		delete(s.name_positions)
 		destroy_expr(s.cond)
 		delete(s.body)
 		delete(s.else_body)
@@ -167,6 +192,7 @@ destroy_file :: proc(f: ^File) {
 	delete(f.types_owned)
 	for &pd in f.procs {
 		delete(pd.params)
+		delete(pd.returns)
 		delete(pd.body)
 	}
 	delete(f.procs)

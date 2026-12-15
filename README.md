@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 243 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 247 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -96,6 +96,12 @@ EOF
   structs. Return types may also be empty (void). A per-program type table
   (`src/types/`) owns canonical type IDs, sizes, alignment, and struct field
   offsets; pointers, arrays, and slices are interned.
+- Multiple/named results: return type tuples `-> (T1, T2)` or
+  `-> (a, b: T)` with zero-initialized named result locals, `return a, b`, bare
+  `return` for named results, `return f()` spread for matching result types,
+  multi-assignment/declaration `a, b := f()`/`a, b = f()`, and multi-expression
+  assignments like `a, b = b, a`. Multiple returns use a hidden caller-provided
+  result buffer pointer in `rdi`.
 - `main :: proc()` exits with status 0. `main :: proc() -> int` is a temporary
   extension whose return value becomes the exit status (low 8 bits).
 - Expressions: calls, identifiers, integer/float/boolean/string literals,
@@ -197,9 +203,8 @@ layout is C/Odin ABI-compatible, with SysV INTEGER/SSE eightbyte classification 
 by-value aggregates up to 16 bytes. Address-of works on locals, globals, and
 pointer dereferences; dereferences are lvalues and may be chained.
 
-Not implemented yet: SSE/SIMD vectors, multiple returns, named results, method
-syntax, runtime/compiler intrinsics beyond type queries, official runtime/core,
-inline asm, DWARF.
+Not implemented yet: SSE/SIMD vectors, method syntax, runtime/compiler intrinsics
+beyond type queries, official runtime/core, inline asm, DWARF.
 
 ## Toolchain and speed
 

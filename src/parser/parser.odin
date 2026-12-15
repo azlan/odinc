@@ -223,8 +223,89 @@ is_local_decl_start :: proc(p: ^Parser) -> bool {
 	if peek(p).kind != .Ident {
 		return false
 	}
-	next := peek_next(p).kind
-	return next == .Colon_Equals || next == .Colon
+	i := p.at + 1
+	for i + 1 < len(p.tokens) && p.tokens[i].kind == .Comma && p.tokens[i + 1].kind == .Ident {
+		i += 2
+	}
+	if i >= len(p.tokens) {
+		return false
+	}
+	return p.tokens[i].kind == .Colon_Equals || p.tokens[i].kind == .Colon
+}
+
+@(private)
+is_named_return_group_start :: proc(p: ^Parser) -> bool {
+	if peek(p).kind != .Ident {
+		return false
+	}
+	i := p.at + 1
+	for i + 1 < len(p.tokens) && p.tokens[i].kind == .Comma && p.tokens[i + 1].kind == .Ident {
+		i += 2
+	}
+	return i < len(p.tokens) && p.tokens[i].kind == .Colon
+}
+
+@(private)
+parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param, bool) {
+	if _, open_ok := expect(p, .LParen); !open_ok {
+		return nil, false
+	}
+	params := make([dynamic]ast.Param, 0, 4)
+	if peek(p).kind == .RParen {
+		advance(p)
+		return params[:], true
+	}
+	for {
+		if is_named_return_group_start(p) {
+			names := make([dynamic]lexer.Token, 0, 2)
+			first := advance(p)
+			append(&names, first)
+			for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
+				advance(p)
+				append(&names, advance(p))
+			}
+			if _, colon_ok := expect(p, .Colon); !colon_ok {
+				delete(names)
+				delete(params)
+				return nil, false
+			}
+			type_expr, type_ok := parse_type_expr(p, file)
+			if !type_ok {
+				delete(names)
+				delete(params)
+				return nil, false
+			}
+			for nt in names {
+				append(&params, ast.Param{
+					name = text_of(file, nt),
+					name_pos = nt.pos,
+					type_expr = type_expr,
+				})
+			}
+			delete(names)
+		} else {
+			pos := peek(p).pos
+			type_expr, type_ok := parse_type_expr(p, file)
+			if !type_ok {
+				delete(params)
+				return nil, false
+			}
+			append(&params, ast.Param{name = "", name_pos = pos, type_expr = type_expr})
+		}
+		if peek(p).kind == .Comma {
+			advance(p)
+			if peek(p).kind == .RParen {
+				break
+			}
+			continue
+		}
+		break
+	}
+	if _, close_ok := expect(p, .RParen); !close_ok {
+		delete(params)
+		return nil, false
+	}
+	return params[:], true
 }
 
 @(private)
@@ -678,12 +759,21 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	}
 
 	if _, arrow_ok := expect_opt(p, .Arrow); arrow_ok {
-		rt_expr, rt_ok := parse_type_expr(p, file)
-		if !rt_ok {
-			delete(params)
-			return pd, false
+		if peek(p).kind == .LParen {
+			returns, returns_ok := parse_return_list_params(p, file)
+			if !returns_ok {
+				delete(params)
+				return pd, false
+			}
+			pd.returns = returns
+		} else {
+			rt_expr, rt_ok := parse_type_expr(p, file)
+			if !rt_ok {
+				delete(params)
+				return pd, false
+			}
+			pd.return_type = rt_expr
 		}
-		pd.return_type = rt_expr
 	}
 
 	if is_foreign {
@@ -755,11 +845,16 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		next := peek(p)
 		has_value := next.kind != .RBrace && next.kind != .Semicolon && next.kind != .EOF && next.line == tok.line
 		if has_value {
-			expr, expr_ok := parse_expr(p, file)
-			if !expr_ok {
+			list, list_ok := parse_comma_expr_list(p, file)
+			if !list_ok {
 				return nil, false
 			}
-			s.expr = expr
+			if len(list) == 1 {
+				s.expr = list[0]
+				delete(list)
+			} else {
+				s.exprs = list
+			}
 		}
 		return s, true
 
@@ -818,11 +913,50 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 }
 
 @(private)
+parse_comma_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, bool) {
+	exprs := make([dynamic]^ast.Expr, 0, 2)
+	for {
+		expr, expr_ok := parse_expr_nested(p, file)
+		if !expr_ok {
+			for e in exprs {
+				ast.destroy_expr(e)
+			}
+			delete(exprs)
+			return nil, false
+		}
+		append(&exprs, expr)
+		if peek(p).kind == .Comma {
+			advance(p)
+			continue
+		}
+		break
+	}
+	return exprs[:], true
+}
+
+@(private)
 parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
-	name_tok := advance(p)
-	s := new_stmt(p, .Var_Decl, name_tok.pos)
-	s.name = text_of(file, name_tok)
-	s.name_pos = name_tok.pos
+	name_toks := make([dynamic]lexer.Token, 0, 2)
+	first_tok := advance(p)
+	append(&name_toks, first_tok)
+	for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
+		advance(p)
+		append(&name_toks, advance(p))
+	}
+	s := new_stmt(p, .Var_Decl, first_tok.pos)
+	if len(name_toks) == 1 {
+		s.name = text_of(file, first_tok)
+		s.name_pos = first_tok.pos
+	} else {
+		names := make([]string, len(name_toks))
+		positions := make([]int, len(name_toks))
+		for nt, i in name_toks {
+			names[i] = text_of(file, nt)
+			positions[i] = nt.pos
+		}
+		s.names = names
+		s.name_positions = positions
+	}
 
 	#partial switch peek(p).kind {
 	case .Colon_Equals:
@@ -831,15 +965,34 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		advance(p)
 		te, te_ok := parse_type_expr(p, file)
 		if !te_ok {
+			delete(name_toks)
 			return nil, false
 		}
 		s.type_expr = te
 		if _, eq_ok := expect(p, .Assign); !eq_ok {
+			delete(name_toks)
 			return nil, false
 		}
 	case:
 		fail(p, peek(p), "expected ':=' or ':'")
+		delete(name_toks)
 		return nil, false
+	}
+	multi_names := len(name_toks) > 1
+	delete(name_toks)
+
+	if multi_names {
+		list, list_ok := parse_comma_expr_list(p, file)
+		if !list_ok {
+			return nil, false
+		}
+		if len(list) == 1 {
+			s.expr = list[0]
+			delete(list)
+		} else {
+			s.exprs = list
+		}
+		return s, true
 	}
 
 	expr, expr_ok := parse_expr_nested(p, file)
@@ -856,6 +1009,55 @@ parse_assign_or_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool
 	lhs, lhs_ok := parse_expr_nested(p, file)
 	if !lhs_ok {
 		return nil, false
+	}
+
+	if peek(p).kind == .Comma {
+		lhs_list := make([dynamic]^ast.Expr, 0, 2)
+		append(&lhs_list, lhs)
+		for peek(p).kind == .Comma {
+			advance(p)
+			next_lhs, next_ok := parse_expr_nested(p, file)
+			if !next_ok {
+				for e in lhs_list {
+					ast.destroy_expr(e)
+				}
+				delete(lhs_list)
+				return nil, false
+			}
+			append(&lhs_list, next_lhs)
+		}
+		tok := peek(p)
+		if !is_assignment_token(tok.kind) {
+			fail(p, tok, "expected an assignment operator after expression list")
+			for e in lhs_list {
+				ast.destroy_expr(e)
+			}
+			delete(lhs_list)
+			return nil, false
+		}
+		op_tok := advance(p)
+		op, op_ok := assign_op_from_token(op_tok.kind)
+		if !op_ok || op != .Set {
+			fail(p, op_tok, "multiple assignment only supports '='")
+			for e in lhs_list {
+				ast.destroy_expr(e)
+			}
+			delete(lhs_list)
+			return nil, false
+		}
+		rhs_list, rhs_ok := parse_comma_expr_list(p, file)
+		if !rhs_ok {
+			for e in lhs_list {
+				ast.destroy_expr(e)
+			}
+			delete(lhs_list)
+			return nil, false
+		}
+		s := new_stmt(p, .Assign, start_tok.pos)
+		s.lhs_list = lhs_list[:]
+		s.exprs = rhs_list
+		s.assign_op = op
+		return s, true
 	}
 
 	tok := peek(p)

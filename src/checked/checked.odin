@@ -32,15 +32,21 @@ Expr :: struct {
 	args: []^Expr,
 }
 
-Stmt_Kind :: enum { Init_Local, Assign, Return, Expr, If, For, Block, Break, Continue, Defer }
+Stmt_Kind :: enum { Init_Local, Init_Locals, Assign, Multi_Assign, Return, Expr, If, For, Block, Break, Continue, Defer }
 
 Stmt :: struct {
 	kind: Stmt_Kind,
 	pos: int,
 	local: int,
+	// Multiple newly declared locals for Init_Locals.
+	locals: []int,
 	lhs: ^Expr,
+	// Multiple assignment targets for Multi_Assign.
+	lhs_list: []^Expr,
 	assign_op: Assign_Op,
 	expr: ^Expr,
+	// Multiple expressions (multi return or multi RHS).
+	exprs: []^Expr,
 	cond: ^Expr,
 	body: []^Stmt,
 	else_body: []^Stmt,
@@ -54,9 +60,19 @@ Local :: struct {
 	pos: int,
 }
 
+Return_Info :: struct {
+	type: types.ID,
+	name: string,
+	// Local slot index for a named result, or -1 for an unnamed result.
+	local: int,
+}
+
 Procedure :: struct {
 	name: string,
 	return_type: types.ID,
+	// All declared results in order. A single legacy return is represented as
+	// one entry and mirrored in return_type; multiple returns use this list.
+	returns: [dynamic]Return_Info,
 	param_count: int,
 	is_foreign: bool,
 	is_variadic: bool,
@@ -110,6 +126,9 @@ Program :: struct {
 
 destroy_procedure :: proc(p: ^Procedure) {
 	for s in p.stmt_nodes {
+		delete(s.locals)
+		delete(s.lhs_list)
+		delete(s.exprs)
 		delete(s.body)
 		delete(s.else_body)
 		free(s)
@@ -123,6 +142,7 @@ destroy_procedure :: proc(p: ^Procedure) {
 		free(e)
 	}
 	delete(p.exprs)
+	delete(p.returns)
 	delete(p.locals)
 	delete(p.stmts)
 	p^ = Procedure{}

@@ -1170,6 +1170,11 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 
 @(private)
 check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> ^checked.Expr {
+	return check_expr_impl(c, e, allow_i64_min_magnitude, false)
+}
+
+@(private)
+check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool, allow_multi: bool) -> ^checked.Expr {
 	#partial switch e.kind {
 	case .Int_Literal:
 		max_magnitude := (u64(1) << 63) if allow_i64_min_magnitude else ((u64(1) << 63) - 1)
@@ -1777,6 +1782,13 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			}
 			out.args[i] = checked_arg
 		}
+		if len(callee.returns) > 1 {
+			if !allow_multi {
+				diag.add(c.diags, e.pos, "procedure '%s' returns %d values; cannot use multiple return values as a single expression", e.name, len(callee.returns))
+				return nil
+			}
+			out.type = types.INVALID
+		}
 		return out
 	}
 	return nil
@@ -1804,9 +1816,150 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 }
 
 @(private)
+Multi_RHS :: struct {
+	exprs: []^checked.Expr,
+	is_call_spread: bool,
+	callee: int,
+}
+
+@(private)
+multi_rhs_value_type :: proc(c: ^Checker, rhs: Multi_RHS, index: int) -> types.ID {
+	if rhs.is_call_spread {
+		return c.program.procs[rhs.callee].returns[index].type
+	}
+	return rhs.exprs[index].type
+}
+
+// Check the right-hand side of a multi-value declaration/assignment. A single
+// call returning multiple values may supply all values; otherwise the
+// comma-separated expression list must have exactly `count` single values.
+@(private)
+check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, count: int, label: string, pos: int) -> (rhs: Multi_RHS, ok: bool) {
+	ast_list: []^ast.Expr
+	temp_list: []^ast.Expr = nil
+	if ast_exprs != nil {
+		ast_list = ast_exprs
+	} else if single != nil {
+		temp_list = make([]^ast.Expr, 1)
+		temp_list[0] = single
+		ast_list = temp_list
+	}
+	defer if temp_list != nil {
+		delete(temp_list)
+	}
+	if len(ast_list) == 0 {
+		diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got none", label, count)
+		return {}, false
+	}
+	if len(ast_list) == 1 && ast_list[0].kind == .Call {
+		checked_call := check_expr_impl(c, ast_list[0], false, true)
+		if checked_call == nil {
+			return {}, false
+		}
+		callee_count := 1
+		if checked_call.kind == .Call {
+			callee_count = len(c.program.procs[checked_call.callee].returns)
+		}
+		if callee_count > 1 {
+			if callee_count != count {
+				diag.add(c.diags, pos, "%s mismatch: %d target(s) but procedure returns %d value(s)", label, count, callee_count)
+				return {}, false
+			}
+			exprs := make([]^checked.Expr, 1)
+			exprs[0] = checked_call
+			return Multi_RHS{exprs = exprs, is_call_spread = true, callee = checked_call.callee}, true
+		}
+		if count != 1 {
+			diag.add(c.diags, pos, "%s mismatch: %d target(s) but expression provides 1 value", label, count)
+			return {}, false
+		}
+		exprs := make([]^checked.Expr, 1)
+		exprs[0] = checked_call
+		return Multi_RHS{exprs = exprs}, true
+	}
+	if len(ast_list) != count {
+		diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got %d", label, count, len(ast_list))
+		return {}, false
+	}
+	exprs := make([]^checked.Expr, count)
+	for a, i in ast_list {
+		ce := check_expr(c, a, false)
+		if ce == nil {
+			delete(exprs)
+			return {}, false
+		}
+		if ce.type == types.VOID || ce.type == types.INVALID {
+			diag.add(c.diags, a.pos, "expression has no value")
+			delete(exprs)
+			return {}, false
+		}
+		exprs[i] = ce
+	}
+	return Multi_RHS{exprs = exprs}, true
+}
+
+@(private)
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	#partial switch stmt.kind {
 	case .Var_Decl:
+		if stmt.names != nil {
+			declared_type := types.INVALID
+			if stmt.type_expr != nil {
+				t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
+				if !t_ok {
+					return nil, false
+				}
+				declared_type = t
+			}
+			n := len(stmt.names)
+			for name, i in stmt.names {
+				if scopes_lookup_current(&c.scopes, name) {
+					diag.add(c.diags, stmt.name_positions[i], "redeclaration of '%s' in this scope", name)
+					return nil, false
+				}
+				for j in 0 ..< i {
+					if stmt.names[j] == name {
+						diag.add(c.diags, stmt.name_positions[i], "redeclaration of '%s' in this scope", name)
+						return nil, false
+					}
+				}
+			}
+			rhs, rhs_ok := check_multi_rhs(c, stmt.exprs, stmt.expr, n, "declaration", stmt.pos)
+			if !rhs_ok {
+				return nil, false
+			}
+			local_types := make([]types.ID, n)
+			defer delete(local_types)
+			for i in 0 ..< n {
+				value_type := multi_rhs_value_type(c, rhs, i)
+				if declared_type != types.INVALID {
+					if rhs.is_call_spread {
+						if value_type != declared_type {
+							diag.add(c.diags, stmt.pos, "cannot initialize '%s' of type %s with value of type %s", stmt.names[i], type_name(&c.program.types, declared_type), type_name(&c.program.types, value_type))
+							return nil, false
+						}
+					} else if !coerce_expr(c, rhs.exprs[i], declared_type) {
+						diag.add(c.diags, stmt.pos, "cannot initialize '%s' of type %s with value of type %s", stmt.names[i], type_name(&c.program.types, declared_type), type_name(&c.program.types, value_type))
+						return nil, false
+					}
+					local_types[i] = declared_type
+				} else {
+					local_types[i] = value_type
+				}
+			}
+			local_indices := make([]int, n)
+			for i in 0 ..< n {
+				index := len(c.procedure.locals)
+				append(&c.procedure.locals, checked.Local{name = stmt.names[i], type = local_types[i], pos = stmt.name_positions[i]})
+				scopes_declare(&c.scopes, stmt.names[i], index)
+				local_indices[i] = index
+			}
+			s := new_stmt(c, .Init_Locals, stmt.pos)
+			s.locals = local_indices
+			s.exprs = rhs.exprs
+			return s, true
+		}
+
 		declared_type := types.INVALID
 		if stmt.type_expr != nil {
 			t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
@@ -1844,6 +1997,51 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		return s, true
 
 	case .Assign:
+		if stmt.lhs_list != nil {
+			n := len(stmt.lhs_list)
+			lhs_checked := make([]^checked.Expr, n)
+			for a, i in stmt.lhs_list {
+				lhs := check_expr(c, a, false)
+				if lhs == nil {
+					return nil, false
+				}
+				if !is_lvalue(lhs) {
+					diag.add(c.diags, a.pos, "expression is not assignable")
+					return nil, false
+				}
+				if lhs.kind == .Index && types.kind_of(&c.program.types, lhs.left.type) == .String {
+					diag.add(c.diags, a.pos, "cannot assign to a string element")
+					return nil, false
+				}
+				lhs_checked[i] = lhs
+			}
+			if stmt.assign_op != .Set {
+				diag.add(c.diags, stmt.pos, "multiple assignment only supports '='")
+				return nil, false
+			}
+			rhs, rhs_ok := check_multi_rhs(c, stmt.exprs, nil, n, "assignment", stmt.pos)
+			if !rhs_ok {
+				return nil, false
+			}
+			for i in 0 ..< n {
+				lhs_type := lhs_checked[i].type
+				value_type := multi_rhs_value_type(c, rhs, i)
+				if rhs.is_call_spread {
+					if value_type != lhs_type {
+						diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, value_type), type_name(&c.program.types, lhs_type))
+						return nil, false
+					}
+				} else if !coerce_expr(c, rhs.exprs[i], lhs_type) {
+					diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, value_type), type_name(&c.program.types, lhs_type))
+					return nil, false
+				}
+			}
+			s := new_stmt(c, .Multi_Assign, stmt.pos)
+			s.lhs_list = lhs_checked
+			s.exprs = rhs.exprs
+			s.assign_op = .Set
+			return s, true
+		}
 		lhs := check_expr(c, stmt.lhs, false)
 		if lhs == nil {
 			return nil, false
@@ -1886,28 +2084,148 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		return s, true
 
 	case .Return:
-		rt := c.procedure.return_type
-		if rt == types.VOID {
-			if stmt.expr != nil {
+		returns := c.procedure.returns[:]
+		nret := len(returns)
+		expr_count := 0
+		if stmt.exprs != nil {
+			expr_count = len(stmt.exprs)
+		} else if stmt.expr != nil {
+			expr_count = 1
+		}
+		if nret == 0 {
+			if expr_count != 0 {
 				diag.add(c.diags, stmt.pos, "cannot return a value from a procedure with no return type")
 				return nil, false
 			}
 			return new_stmt(c, .Return, stmt.pos), true
 		}
-		if stmt.expr == nil {
-			diag.add(c.diags, stmt.pos, "missing return value; procedure returns %s", type_name(&c.program.types, rt))
+		if nret == 1 {
+			ret := returns[0]
+			if expr_count == 0 {
+				if ret.name == "" || ret.local < 0 {
+					diag.add(c.diags, stmt.pos, "missing return value; procedure returns %s", type_name(&c.program.types, ret.type))
+					return nil, false
+				}
+				e := new_expr(c)
+				e.kind = .Local
+				e.type = ret.type
+				e.pos = stmt.pos
+				e.local = ret.local
+				s := new_stmt(c, .Return, stmt.pos)
+				s.expr = e
+				return s, true
+			}
+			if expr_count != 1 {
+				diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns 1 value, got %d", expr_count)
+				return nil, false
+			}
+			ast_expr := stmt.expr
+			if ast_expr == nil {
+				ast_expr = stmt.exprs[0]
+			}
+			expr: ^checked.Expr
+			if ast_expr.kind == .Call {
+				expr = check_expr_impl(c, ast_expr, false, true)
+				if expr != nil && expr.kind == .Call {
+					callee_count := len(c.program.procs[expr.callee].returns)
+					if callee_count > 1 {
+						diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns 1 value, call returns %d value(s)", callee_count)
+						return nil, false
+					}
+				}
+			} else {
+				expr = check_expr(c, ast_expr, false)
+			}
+			if expr == nil {
+				return nil, false
+			}
+			if !coerce_expr(c, expr, ret.type) {
+				diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, expr.type), type_name(&c.program.types, ret.type))
+				return nil, false
+			}
+			s := new_stmt(c, .Return, stmt.pos)
+			s.expr = expr
+			return s, true
+		}
+		// Multiple return values.
+		if expr_count == 0 {
+			for ret in returns {
+				if ret.name == "" || ret.local < 0 {
+					diag.add(c.diags, stmt.pos, "missing return values; procedure returns %d values", nret)
+					return nil, false
+				}
+			}
+			exprs := make([]^checked.Expr, nret)
+			for ret, i in returns {
+				e := new_expr(c)
+				e.kind = .Local
+				e.type = ret.type
+				e.pos = stmt.pos
+				e.local = ret.local
+				exprs[i] = e
+			}
+			s := new_stmt(c, .Return, stmt.pos)
+			s.exprs = exprs
+			return s, true
+		}
+		if expr_count == 1 {
+			single_ast := stmt.expr
+			if single_ast == nil {
+				single_ast = stmt.exprs[0]
+			}
+			if single_ast.kind == .Call {
+				ce := check_expr_impl(c, single_ast, false, true)
+				if ce == nil {
+					return nil, false
+				}
+				if ce.kind == .Call {
+					callee_count := len(c.program.procs[ce.callee].returns)
+					if callee_count > 1 {
+						if callee_count != nret {
+							diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), call returns %d value(s)", nret, callee_count)
+							return nil, false
+						}
+						for ret, i in returns {
+							rt := c.program.procs[ce.callee].returns[i].type
+							if rt != ret.type {
+								diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, rt), type_name(&c.program.types, ret.type))
+								return nil, false
+							}
+						}
+						exprs := make([]^checked.Expr, 1)
+						exprs[0] = ce
+						s := new_stmt(c, .Return, stmt.pos)
+						s.exprs = exprs
+						return s, true
+					}
+					diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), got %d", nret, callee_count)
+					return nil, false
+				}
+			}
+			diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), got 1", nret)
 			return nil, false
 		}
-		expr := check_expr(c, stmt.expr, false)
-		if expr == nil {
+		if expr_count != nret {
+			diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), got %d", nret, expr_count)
 			return nil, false
 		}
-		if !coerce_expr(c, expr, rt) {
-			diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, expr.type), type_name(&c.program.types, rt))
-			return nil, false
+		exprs := make([]^checked.Expr, nret)
+		for a, i in stmt.exprs {
+			ce := check_expr(c, a, false)
+			if ce == nil {
+				delete(exprs)
+				return nil, false
+			}
+			ret := returns[i]
+			if !coerce_expr(c, ce, ret.type) {
+				diag.add(c.diags, a.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, ce.type), type_name(&c.program.types, ret.type))
+				delete(exprs)
+				return nil, false
+			}
+			exprs[i] = ce
 		}
 		s := new_stmt(c, .Return, stmt.pos)
-		s.expr = expr
+		s.exprs = exprs
 		return s, true
 
 	case .Expr:
@@ -1958,7 +2276,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				scopes_pop(&c.scopes)
 				return nil, false
 			}
-			if init_stmt.kind != .Init_Local && init_stmt.kind != .Assign && init_stmt.kind != .Expr {
+			if init_stmt.kind != .Init_Local && init_stmt.kind != .Init_Locals && init_stmt.kind != .Assign && init_stmt.kind != .Multi_Assign && init_stmt.kind != .Expr {
 				diag.add(c.diags, stmt.init.pos, "for initializer must be a variable declaration or assignment")
 				scopes_pop(&c.scopes)
 				return nil, false
@@ -1986,7 +2304,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				scopes_pop(&c.scopes)
 				return nil, false
 			}
-			if post_stmt.kind != .Assign {
+			if post_stmt.kind != .Assign && post_stmt.kind != .Multi_Assign {
 				diag.add(c.diags, stmt.post.pos, "for post statement must be an assignment")
 				scopes_pop(&c.scopes)
 				return nil, false
@@ -2194,20 +2512,66 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 		cp.param_count = len(cp.locals)
 
-		if apd.return_type == nil {
-			cp.return_type = types.VOID
-		} else {
+		if len(apd.returns) > 0 {
+			for &rp in apd.returns {
+				rtype := types.INVALID
+				if rp.type_expr != nil {
+					rt, rt_ok := resolve_type_expr(&program.types, rp.type_expr, diags, "return type")
+					if !rt_ok || rt == types.VOID {
+						valid = false
+					} else {
+						rtype = rt
+					}
+				} else {
+					valid = false
+				}
+				local_index := -1
+				if rp.name != "" {
+					for i in 0 ..< len(cp.locals) {
+						if cp.locals[i].name == rp.name {
+							diag.add(diags, rp.name_pos, "duplicate result name '%s'", rp.name)
+							valid = false
+							break
+						}
+					}
+					local_index = len(cp.locals)
+					append(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
+				}
+				append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index})
+			}
+		} else if apd.return_type != nil {
 			rtype, rtype_ok := resolve_type_expr(&program.types, apd.return_type, diags, "return type")
 			if !rtype_ok || rtype == types.VOID {
 				valid = false
-				cp.return_type = types.INVALID
-			} else {
-				cp.return_type = rtype
+				rtype = types.INVALID
 			}
+			append(&cp.returns, checked.Return_Info{type = rtype, name = "", local = -1})
 		}
 
-		if apd.is_foreign && cp.return_type == types.BOOL {
-			diag.add(diags, apd.return_type.pos, "foreign procedures returning 'bool' are not supported yet")
+		if len(cp.returns) == 0 {
+			cp.return_type = types.VOID
+		} else if len(cp.returns) == 1 {
+			cp.return_type = cp.returns[0].type
+		} else {
+			cp.return_type = types.VOID
+		}
+
+		if apd.is_foreign && len(cp.returns) > 1 {
+			pos := apd.pos
+			if len(apd.returns) > 0 {
+				pos = apd.returns[0].name_pos
+			}
+			diag.add(diags, pos, "foreign procedures with multiple return values are not supported yet")
+			valid = false
+		}
+		if apd.is_foreign && len(cp.returns) == 1 && cp.returns[0].type == types.BOOL {
+			pos := apd.pos
+			if apd.return_type != nil {
+				pos = apd.return_type.pos
+			} else if len(apd.returns) > 0 {
+				pos = apd.returns[0].name_pos
+			}
+			diag.add(diags, pos, "foreign procedures returning 'bool' are not supported yet")
 			valid = false
 		}
 
@@ -2220,8 +2584,14 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				diag.add(diags, apd.name_pos, "entry point 'main' cannot have parameters yet")
 				valid = false
 			}
-			if cp.return_type != types.VOID && cp.return_type != types.INT {
-				diag.add(diags, apd.return_type.pos, "entry point 'main' must return nothing (or 'int' as a temporary extension)")
+			main_return_pos := apd.pos
+			if apd.return_type != nil {
+				main_return_pos = apd.return_type.pos
+			} else if len(apd.returns) > 0 {
+				main_return_pos = apd.returns[0].name_pos
+			}
+			if len(cp.returns) > 1 || (len(cp.returns) == 1 && cp.return_type != types.INT) {
+				diag.add(diags, main_return_pos, "entry point 'main' must return nothing (or 'int' as a temporary extension)")
 				valid = false
 			}
 		}
@@ -2430,6 +2800,12 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		for pi in 0 ..< c.procedure.param_count {
 			scopes_declare(&c.scopes, c.procedure.locals[pi].name, pi)
 		}
+		for ri in 0 ..< len(c.procedure.returns) {
+			ret := c.procedure.returns[ri]
+			if ret.local >= 0 {
+				scopes_declare(&c.scopes, c.procedure.locals[ret.local].name, ret.local)
+			}
+		}
 
 		for &ast_stmt in apd.body {
 			cs, cs_ok := check_stmt(&c, ast_stmt)
@@ -2440,7 +2816,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			append(&c.procedure.stmts, cs)
 		}
 
-		if c.ok && c.procedure.return_type != types.VOID && !sequence_always_returns(c.procedure.stmts[:]) {
+		if c.ok && len(c.procedure.returns) > 0 && !sequence_always_returns(c.procedure.stmts[:]) {
 			diag.add(diags, apd.end_pos, "missing return statement in procedure '%s'", apd.name)
 			c.ok = false
 		}

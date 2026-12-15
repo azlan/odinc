@@ -1272,3 +1272,122 @@ main :: proc() {}`, "cannot initialize cstring field"},
 		source.file_destroy(&f)
 	}
 }
+
+@(test)
+test_check_multi_return_and_named_results :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+divmod :: proc(a, b: int) -> (q, r: int) {
+	q = a / b
+	r = a % b
+	return
+}
+main :: proc() -> int {
+	q, r := divmod(17, 5)
+	x, y := 0, 0
+	x, y = y, x
+	q, r = divmod(q + r, 2)
+	if q == 3 && r == 1 {
+		return 0
+	}
+	return 1
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	di := proc_index(&program, "divmod")
+	testing.expect(t, di >= 0)
+	div := &program.procs[di]
+	testing.expect_value(t, len(div.returns), 2)
+	testing.expect_value(t, div.returns[0].name, "q")
+	testing.expect_value(t, div.returns[1].name, "r")
+	testing.expect(t, div.returns[0].local >= 2)
+	testing.expect(t, div.returns[1].local >= 2)
+	testing.expect_value(t, div.return_type, types.VOID)
+	testing.expect_value(t, div.stmts[2].kind, checked.Stmt_Kind.Return)
+	testing.expect_value(t, len(div.stmts[2].exprs), 2)
+
+	mi := proc_index(&program, "main")
+	main_p := &program.procs[mi]
+	testing.expect_value(t, main_p.stmts[0].kind, checked.Stmt_Kind.Init_Locals)
+	testing.expect_value(t, len(main_p.stmts[0].locals), 2)
+	testing.expect_value(t, main_p.stmts[2].kind, checked.Stmt_Kind.Multi_Assign)
+	testing.expect_value(t, len(main_p.stmts[2].lhs_list), 2)
+}
+
+@(test)
+test_check_multi_return_errors :: proc(t: ^testing.T) {
+	cases := []struct {
+		text: string,
+		needle: string,
+	}{
+		{`package main
+f :: proc() -> (int, int) { return 1, 2, 3 }
+main :: proc() {}`, "return count mismatch"},
+		{`package main
+f :: proc() -> (int, int) { return 1 }
+main :: proc() {}`, "return count mismatch"},
+		{`package main
+f :: proc() -> (int, int) { return 1, 2 }
+main :: proc() -> int { x := f(); return x }`, "cannot use multiple return values"},
+		{`package main
+f :: proc() -> (int, int) { return 1, 2 }
+main :: proc() -> int { x := 1; x = f(); return x }`, "cannot use multiple return values"},
+		{`package main
+f :: proc() -> (int, int) { return 1, 2 }
+main :: proc() { f() }`, "cannot use multiple return values"},
+		{`package main
+f :: proc() -> (int, int) { return 1, 2 }
+main :: proc() { a, b, c := f() }`, "declaration mismatch"},
+		{`package main
+f :: proc() -> (int, int) { return 1, 2 }
+main :: proc() { a := 1; a, b := f() }`, "redeclaration"},
+		{`package main
+f :: proc() -> (a, b: int) { return 1 }
+main :: proc() { a, b := f() }`, "return count mismatch"},
+		{`package main
+f :: proc() -> (int, int) { return }
+main :: proc() {}`, "missing return values"},
+		{`package main
+f :: proc(x: int) -> (x: int) { return x }
+main :: proc() {}`, "duplicate result name"},
+		{`package main
+f :: proc() -> (int, int) { return 1, true }
+main :: proc() {}`, "cannot return value of type bool"},
+		{`package main
+foreign import libc "system:c"
+foreign libc { f :: proc() -> (int, int) --- }
+main :: proc() {}`, "foreign procedures with multiple return values"},
+	}
+	for tc in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, tc.text, &d)
+		testing.expect(t, !p_ok, tc.needle)
+		checked.destroy_program(&p)
+		found := false
+		for item in d.items {
+			if len(item.message) >= len(tc.needle) {
+				for i in 0 ..< len(item.message) - len(tc.needle) + 1 {
+					if item.message[i:i + len(tc.needle)] == tc.needle {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			testing.expectf(t, false, "missing diagnostic containing %q", tc.needle)
+		}
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}

@@ -416,3 +416,82 @@ main :: proc() {
 		testing.expect_value(t, s.expr.kind, ast.Expr_Kind.Call)
 	}
 }
+
+@(test)
+test_parse_multi_returns_and_assignments :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+f :: proc(a, b: int) -> (int, int) {
+	return a, b
+}
+g :: proc() -> (x, y: int) {
+	x = 1
+	y = 2
+	return
+}
+h :: proc() -> (name: string, n: int) {
+	return "ok", 3
+}
+main :: proc() {
+	a, b := f(1, 2)
+	a, b = b, a
+	c, d: int = f(a, b)
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.procs), 4)
+
+	fp := f.procs[0]
+	testing.expect(t, fp.return_type == nil)
+	testing.expect_value(t, len(fp.returns), 2)
+	testing.expect_value(t, fp.returns[0].name, "")
+	testing.expect_value(t, fp.returns[0].type_expr.name, "int")
+	testing.expect_value(t, fp.returns[1].type_expr.name, "int")
+	testing.expect_value(t, len(fp.body), 1)
+	testing.expect_value(t, fp.body[0].kind, ast.Stmt_Kind.Return)
+	testing.expect(t, fp.body[0].expr == nil)
+	testing.expect_value(t, len(fp.body[0].exprs), 2)
+
+	gp := f.procs[1]
+	testing.expect_value(t, len(gp.returns), 2)
+	testing.expect_value(t, gp.returns[0].name, "x")
+	testing.expect_value(t, gp.returns[1].name, "y")
+	testing.expect_value(t, gp.body[2].kind, ast.Stmt_Kind.Return)
+	testing.expect(t, gp.body[2].expr == nil)
+	testing.expect_value(t, len(gp.body[2].exprs), 0)
+
+	hp := f.procs[2]
+	testing.expect_value(t, len(hp.returns), 2)
+	testing.expect_value(t, hp.returns[0].name, "name")
+	testing.expect_value(t, hp.returns[0].type_expr.name, "string")
+	testing.expect_value(t, hp.returns[1].name, "n")
+	testing.expect_value(t, hp.returns[1].type_expr.name, "int")
+
+	body := f.procs[3].body
+	testing.expect_value(t, len(body), 3)
+	decl := body[0]
+	testing.expect_value(t, decl.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, len(decl.names), 2)
+	testing.expect_value(t, decl.names[0], "a")
+	testing.expect_value(t, decl.names[1], "b")
+	testing.expect(t, decl.expr != nil && decl.expr.kind == ast.Expr_Kind.Call)
+
+	assign := body[1]
+	testing.expect_value(t, assign.kind, ast.Stmt_Kind.Assign)
+	testing.expect_value(t, len(assign.lhs_list), 2)
+	testing.expect_value(t, len(assign.exprs), 2)
+
+	typed := body[2]
+	testing.expect_value(t, typed.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, len(typed.names), 2)
+	testing.expect(t, typed.type_expr != nil && typed.type_expr.name == "int")
+	testing.expect(t, typed.expr != nil && typed.expr.kind == ast.Expr_Kind.Call)
+}
