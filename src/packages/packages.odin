@@ -150,6 +150,11 @@ Fingerprint_Precheck :: struct {
 	user_data: rawptr,
 }
 
+Manifest_Paths :: struct {
+	files: [dynamic]string,
+	dirs:  [dynamic]string,
+}
+
 Loaded :: struct {
 	// Owned source byte buffers for imported files (the main text is borrowed).
 	texts: [dynamic][]u8,
@@ -217,6 +222,7 @@ Load_Context :: struct {
 	missing_member_positions: [dynamic]int,
 	owned_mangle_bytes: [dynamic][]u8,
 	parse_pool: ^Parse_Pool,
+	manifest: ^Manifest_Paths,
 	fingerprint: Fingerprint,
 	do_fingerprint: bool,
 	ok:         bool,
@@ -235,7 +241,7 @@ destroy_loaded :: proc(l: ^Loaded) {
 // Mutates main_file in place: recursively loads imports, flattens all imported
 // declarations into main_file with mangled top-level names, rewrites qualified
 // and unqualified references, and moves ownership lists into main_file.
-load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil) -> (loaded: Loaded, ok: bool) {
+load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil, manifest_paths: ^Manifest_Paths = nil) -> (loaded: Loaded, ok: bool) {
 	if main_file == nil {
 		diag.add(diags, 0, "cannot load packages for a missing main file")
 		return loaded, false
@@ -246,6 +252,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		loaded    = &loaded,
 		diags     = diags,
 		main_file = main_file,
+		manifest = manifest_paths,
 		fingerprint = seed_fp,
 		do_fingerprint = do_fp,
 		ok        = true,
@@ -698,6 +705,9 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 				return {}, false
 			}
 
+			if ctx.manifest != nil {
+				append(&ctx.manifest.dirs, strings.clone(resolved, context.allocator))
+			}
 			return Resolved_Target{
 				key   = strings.clone(resolved, context.allocator),
 				dir   = strings.clone(resolved, context.allocator),
@@ -1135,6 +1145,9 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 		loc := new(File_Loc)
 		loc.path = file_path
 		loc.text = string(data)
+		if ctx.manifest != nil {
+			append(&ctx.manifest.files, strings.clone(file_path, context.allocator))
+		}
 		append(&ctx.locs, loc)
 		pf: Pending_File
 		pf.loc = loc

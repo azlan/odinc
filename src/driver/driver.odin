@@ -134,6 +134,20 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	defer {
 		context.allocator = old_alloc
 	}
+	cc: Cache_Context
+	cc.out_path = out_path
+	cc.show_timings = show_timings
+	cache_on := enable_cache && !cache_disabled()
+	if cache_on {
+		cache_prepare_context(&cc, src_path, text, test_mode)
+		if cache_fast_hit(&cc) {
+			if show_timings {
+				fmt.eprintfln("timings: cache hit")
+				fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
+			}
+			return true
+		}
+	}
 	file: src.File
 	src.file_init(&file, src_path, text)
 	defer src.file_destroy(&file)
@@ -157,21 +171,26 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		return false
 	}
 
-	cc: Cache_Context
-	cc.out_path = out_path
-	cc.show_timings = show_timings
-	cache_on := enable_cache && !cache_disabled()
-	seed_fp := packages.fingerprint_new()
 	precheck: packages.Fingerprint_Precheck
 	if cache_on {
-		seed_fp = cache_seed_fingerprint(src_path, text, test_mode)
 		precheck.callback = cache_precheck
 		precheck.user_data = rawptr(&cc)
 	}
+	manifest_paths: packages.Manifest_Paths
+	manifest_ptr: ^packages.Manifest_Paths = nil
+	if cache_on {
+		manifest_ptr = &manifest_paths
+	}
+	fp_ptr: ^packages.Fingerprint = nil
+	if cache_on {
+		fp_ptr = &cc.key
+	}
 	t_load0 := time.tick_now()
-	fp: packages.Fingerprint
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, seed_fp, &fp)
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr)
 	if cc.hit {
+		if cache_on {
+			cache_write_manifest(&cc, manifest_ptr)
+		}
 		if show_timings {
 			fmt.eprintfln("timings: cache hit")
 			fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
@@ -351,7 +370,9 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		fmt.eprintfln("timings: write %.1f ms", time.duration_milliseconds(time.tick_diff(t_wr0, time.tick_now())))
 	}
 	if cache_on {
-		cache_store(cc.key, image)
+		if cache_store(cc.key, image) {
+			cache_write_manifest(&cc, manifest_ptr)
+		}
 	}
 	if show_timings {
 		fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))

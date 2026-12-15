@@ -3,20 +3,57 @@ package driver
 import "core:fmt"
 import "core:os"
 import "core:time"
+import "core:sys/linux"
 import "../packages"
 
 @(private)
-CACHE_FORMAT_VERSION :: "odinc-cache-v1"
+CACHE_FORMAT_VERSION :: "odinc-cache-v2"
 
 @(private)
 CACHE_HEADER_SIZE :: 32
 
 @(private)
+MANIFEST_HEADER_SIZE :: 48
+
+@(private)
 Cache_Context :: struct {
 	out_path:     string,
 	show_timings: bool,
+	context_key:  packages.Fingerprint,
+	main_hash:    packages.Fingerprint,
+	seed_fp:      packages.Fingerprint,
 	key:          packages.Fingerprint,
 	hit:          bool,
+}
+
+@(private)
+File_Meta :: struct {
+	size:       u64,
+	mtime_sec:  u64,
+	mtime_nsec: u64,
+	ctime_sec:  u64,
+	ctime_nsec: u64,
+	inode:      u64,
+}
+
+@(private)
+fast_stat :: proc(path: string) -> (File_Meta, bool) {
+	cbuf := make([]u8, len(path) + 1)
+	copy(cbuf, path)
+	cbuf[len(path)] = 0
+	st: linux.Statx
+	errno := linux.statx(linux.AT_FDCWD, cstring(raw_data(cbuf)), {}, {.TYPE, .SIZE, .INO, .MTIME, .CTIME}, &st)
+	if errno != .NONE {
+		return {}, false
+	}
+	return File_Meta{
+		size       = st.size,
+		mtime_sec  = u64(st.mtime.sec),
+		mtime_nsec = u64(st.mtime.nsec),
+		ctime_sec  = u64(st.ctime.sec),
+		ctime_nsec = u64(st.ctime.nsec),
+		inode      = u64(st.ino),
+	}, true
 }
 
 @(private)
@@ -56,9 +93,8 @@ hex_digit :: proc(v: u8) -> u8 {
 }
 
 @(private)
-cache_path :: proc(dir: string, key: packages.Fingerprint) -> string {
-	// dir + '/' + 32 hex chars + ".bin"
-	n := len(dir) + 1 + 32 + 4
+keyed_path :: proc(dir: string, key: packages.Fingerprint, suffix: string) -> string {
+	n := len(dir) + 1 + 32 + len(suffix)
 	buf := make([]u8, n)
 	copy(buf[:len(dir)], dir)
 	off := len(dir)
@@ -72,11 +108,31 @@ cache_path :: proc(dir: string, key: packages.Fingerprint) -> string {
 		}
 		off += 16
 	}
-	buf[off] = '.'
-	buf[off + 1] = 'b'
-	buf[off + 2] = 'i'
-	buf[off + 3] = 'n'
+	copy(buf[off:], transmute([]u8)suffix)
 	return string(buf)
+}
+
+@(private)
+cache_path :: proc(dir: string, key: packages.Fingerprint) -> string {
+	return keyed_path(dir, key, ".bin")
+}
+
+@(private)
+manifest_path :: proc(dir: string, key: packages.Fingerprint) -> string {
+	return keyed_path(dir, key, ".man")
+}
+
+@(private)
+write_u32_le :: proc(buf: []u8, off: int, v: u32) #no_bounds_check {
+	buf[off] = u8(v)
+	buf[off + 1] = u8(v >> 8)
+	buf[off + 2] = u8(v >> 16)
+	buf[off + 3] = u8(v >> 24)
+}
+
+@(private)
+read_u32_le :: proc(buf: []u8, off: int) -> u32 #no_bounds_check {
+	return u32(buf[off]) | (u32(buf[off + 1]) << 8) | (u32(buf[off + 2]) << 16) | (u32(buf[off + 3]) << 24)
 }
 
 @(private)
@@ -96,27 +152,66 @@ read_u64_le :: proc(buf: []u8, off: int) -> u64 #no_bounds_check {
 }
 
 @(private)
-cache_seed_fingerprint :: proc(src_path, text: string, test_mode: bool) -> packages.Fingerprint {
+compiler_fingerprint :: proc() -> packages.Fingerprint {
 	fp := packages.fingerprint_new()
 	packages.fingerprint_add_string(&fp, CACHE_FORMAT_VERSION)
-	// Include the compiler executable identity so rebuilding odinc invalidates cache.
-	if fi, stat_err := os.stat("/proc/self/exe", context.allocator); stat_err == nil {
-		packages.fingerprint_add_u64(&fp, u64(fi.size))
-		packages.fingerprint_add_u64(&fp, u64(time.time_to_unix_nano(fi.modification_time)))
-		packages.fingerprint_add_string(&fp, fi.fullpath)
-		os.file_info_delete(fi, context.allocator)
+	if meta, ok := fast_stat("/proc/self/exe"); ok {
+		packages.fingerprint_add_u64(&fp, meta.size)
+		packages.fingerprint_add_u64(&fp, meta.mtime_sec)
+		packages.fingerprint_add_u64(&fp, meta.mtime_nsec)
+		packages.fingerprint_add_u64(&fp, meta.inode)
 	} else {
 		packages.fingerprint_add_string(&fp, "no-exe-stat")
 		if len(os.args) > 0 {
 			packages.fingerprint_add_string(&fp, os.args[0])
 		}
 	}
+	if exe_path, err := os.get_executable_path(context.allocator); err == nil && exe_path != "" {
+		packages.fingerprint_add_string(&fp, exe_path)
+	}
+	return fp
+}
+
+@(private)
+cache_prepare_context :: proc(cc: ^Cache_Context, src_path, text: string, test_mode: bool) {
+	compiler_fp := compiler_fingerprint()
+	cc.context_key = compiler_fp
 	flag: [1]u8
 	flag[0] = 1 if test_mode else 0
-	packages.fingerprint_add_bytes(&fp, flag[:])
-	packages.fingerprint_add_string(&fp, src_path)
-	packages.fingerprint_add_string(&fp, text)
-	return fp
+	packages.fingerprint_add_bytes(&cc.context_key, flag[:])
+	packages.fingerprint_add_string(&cc.context_key, src_path)
+	if abs_path, abs_err := os.get_absolute_path(src_path, context.allocator); abs_err == nil {
+		packages.fingerprint_add_string(&cc.context_key, abs_path)
+	}
+	if root, ok := os.lookup_env("ODIN_ROOT", context.allocator); ok && root != "" {
+		packages.fingerprint_add_string(&cc.context_key, "ODIN_ROOT=")
+		packages.fingerprint_add_string(&cc.context_key, root)
+	}
+	cc.main_hash = packages.fingerprint_new()
+	packages.fingerprint_add_string(&cc.main_hash, text)
+	cc.seed_fp = compiler_fp
+	packages.fingerprint_add_bytes(&cc.seed_fp, flag[:])
+	packages.fingerprint_add_string(&cc.seed_fp, src_path)
+	packages.fingerprint_add_string(&cc.seed_fp, text)
+}
+
+@(private)
+cache_seed_fingerprint :: proc(src_path, text: string, test_mode: bool) -> packages.Fingerprint {
+	cc: Cache_Context
+	cache_prepare_context(&cc, src_path, text, test_mode)
+	return cc.seed_fp
+}
+
+@(private)
+meta_matches_file :: proc(a, b: File_Meta) -> bool {
+	return a.size == b.size && a.mtime_sec == b.mtime_sec && a.mtime_nsec == b.mtime_nsec &&
+	       a.ctime_sec == b.ctime_sec && a.ctime_nsec == b.ctime_nsec && a.inode == b.inode
+}
+
+@(private)
+meta_matches_dir :: proc(a, b: File_Meta) -> bool {
+	return a.mtime_sec == b.mtime_sec && a.mtime_nsec == b.mtime_nsec &&
+	       a.ctime_sec == b.ctime_sec && a.ctime_nsec == b.ctime_nsec && a.inode == b.inode
 }
 
 @(private)
@@ -131,7 +226,7 @@ cache_try_load :: proc(cc: ^Cache_Context, key: packages.Fingerprint) -> ([]u8, 
 		os.remove(path)
 		return nil, false
 	}
-	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'C', '0', '1'}
+	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'C', '0', '2'}
 	for i in 0 ..< 8 {
 		if bytes[i] != magic[i] {
 			os.remove(path)
@@ -152,16 +247,138 @@ cache_try_load :: proc(cc: ^Cache_Context, key: packages.Fingerprint) -> ([]u8, 
 }
 
 @(private)
-cache_store :: proc(key: packages.Fingerprint, image: []u8) {
+write_image_output :: proc(cc: ^Cache_Context, data: []u8) -> bool {
+	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
+	if err := os.write_entire_file(cc.out_path, data, perms); err != nil {
+		return false
+	}
+	cc.hit = true
+	return true
+}
+
+@(private)
+manifest_validate :: proc(key: packages.Fingerprint, main_hash: packages.Fingerprint) -> (packages.Fingerprint, bool) {
+	dir := cache_dir()
+	path := manifest_path(dir, key)
+	buf, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		return {}, false
+	}
+	if len(buf) < MANIFEST_HEADER_SIZE {
+		return {}, false
+	}
+	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'M', '0', '2'}
+	for i in 0 ..< 8 {
+		if buf[i] != magic[i] {
+			return {}, false
+		}
+	}
+	content_key: packages.Fingerprint
+	content_key.a = read_u64_le(buf, 8)
+	content_key.b = read_u64_le(buf, 16)
+	stored_main := packages.Fingerprint{a = read_u64_le(buf, 24), b = read_u64_le(buf, 32)}
+	if stored_main.a != main_hash.a || stored_main.b != main_hash.b {
+		return {}, false
+	}
+	file_count := int(read_u32_le(buf, 40))
+	dir_count := int(read_u32_le(buf, 44))
+	pos := MANIFEST_HEADER_SIZE
+	for i in 0 ..< file_count {
+		if pos + 4 > len(buf) {
+			return {}, false
+		}
+		plen := int(read_u32_le(buf, pos))
+		pos += 4
+		if plen <= 0 || pos + plen + 48 > len(buf) {
+			return {}, false
+		}
+		path_str := string(buf[pos:pos + plen])
+		pos += plen
+		stored := File_Meta{
+			size       = read_u64_le(buf, pos),
+			mtime_sec  = read_u64_le(buf, pos + 8),
+			mtime_nsec = read_u64_le(buf, pos + 16),
+			ctime_sec  = read_u64_le(buf, pos + 24),
+			ctime_nsec = read_u64_le(buf, pos + 32),
+			inode      = read_u64_le(buf, pos + 40),
+		}
+		pos += 48
+		meta, ok := fast_stat(path_str)
+		if !ok || !meta_matches_file(meta, stored) {
+			return {}, false
+		}
+	}
+	for i in 0 ..< dir_count {
+		if pos + 4 > len(buf) {
+			return {}, false
+		}
+		plen := int(read_u32_le(buf, pos))
+		pos += 4
+		if plen <= 0 || pos + plen + 48 > len(buf) {
+			return {}, false
+		}
+		path_str := string(buf[pos:pos + plen])
+		pos += plen
+		stored := File_Meta{
+			size       = read_u64_le(buf, pos),
+			mtime_sec  = read_u64_le(buf, pos + 8),
+			mtime_nsec = read_u64_le(buf, pos + 16),
+			ctime_sec  = read_u64_le(buf, pos + 24),
+			ctime_nsec = read_u64_le(buf, pos + 32),
+			inode      = read_u64_le(buf, pos + 40),
+		}
+		pos += 48
+		meta, ok := fast_stat(path_str)
+		if !ok || !meta_matches_dir(meta, stored) {
+			return {}, false
+		}
+	}
+	if pos != len(buf) {
+		return {}, false
+	}
+	return content_key, true
+}
+
+@(private)
+cache_fast_hit :: proc(cc: ^Cache_Context) -> bool {
+	dir := cache_dir()
+	content_key, ok := manifest_validate(cc.context_key, cc.main_hash)
+	if !ok {
+		return false
+	}
+	data, load_ok := cache_try_load(cc, content_key)
+	if !load_ok {
+		return false
+	}
+	if !write_image_output(cc, data) {
+		return false
+	}
+	cc.key = content_key
+	return true
+}
+
+@(private)
+cache_precheck :: proc(user_data: rawptr, fp: packages.Fingerprint) -> bool {
+	cc := cast(^Cache_Context)user_data
+	cc.key = fp
+	data, ok := cache_try_load(cc, fp)
+	if !ok {
+		return false
+	}
+	return write_image_output(cc, data)
+}
+
+@(private)
+cache_store :: proc(key: packages.Fingerprint, image: []u8) -> bool {
 	if len(image) == 0 {
-		return
+		return false
 	}
 	dir := cache_dir()
 	os.make_directory_all(dir)
 	path := cache_path(dir, key)
 	tmp := fmt.aprintf("%s.tmp.%d", path, os.get_pid())
 	buf := make([]u8, CACHE_HEADER_SIZE + len(image))
-	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'C', '0', '1'}
+	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'C', '0', '2'}
 	for i in 0 ..< 8 {
 		buf[i] = magic[i]
 	}
@@ -175,21 +392,93 @@ cache_store :: proc(key: packages.Fingerprint, image: []u8) {
 	}
 	if err != nil {
 		os.remove(tmp)
+		return false
+	}
+	return true
+}
+
+@(private)
+write_meta_entry :: proc(buf: []u8, pos: int, path: string, meta: File_Meta) -> int #no_bounds_check {
+	p := pos
+	write_u32_le(buf, p, u32(len(path)))
+	p += 4
+	copy(buf[p:p + len(path)], transmute([]u8)path)
+	p += len(path)
+	write_u64_le(buf, p, meta.size)
+	write_u64_le(buf, p + 8, meta.mtime_sec)
+	write_u64_le(buf, p + 16, meta.mtime_nsec)
+	write_u64_le(buf, p + 24, meta.ctime_sec)
+	write_u64_le(buf, p + 32, meta.ctime_nsec)
+	write_u64_le(buf, p + 40, meta.inode)
+	p += 48
+	return p
+}
+
+@(private)
+manifest_write :: proc(context_key: packages.Fingerprint, content_key: packages.Fingerprint, main_hash: packages.Fingerprint, paths: ^packages.Manifest_Paths) {
+	if paths == nil {
+		return
+	}
+	file_count := len(paths.files)
+	dir_count := len(paths.dirs)
+	file_metas := make([]File_Meta, file_count)
+	for path, i in paths.files {
+		meta, ok := fast_stat(path)
+		if !ok {
+			return
+		}
+		file_metas[i] = meta
+	}
+	dir_metas := make([]File_Meta, dir_count)
+	for path, i in paths.dirs {
+		meta, ok := fast_stat(path)
+		if !ok {
+			return
+		}
+		dir_metas[i] = meta
+	}
+	total := MANIFEST_HEADER_SIZE
+	for path in paths.files {
+		total += 4 + len(path) + 48
+	}
+	for path in paths.dirs {
+		total += 4 + len(path) + 48
+	}
+	buf := make([]u8, total)
+	magic := [8]u8{'O', 'D', 'I', 'N', 'C', 'M', '0', '2'}
+	for i in 0 ..< 8 {
+		buf[i] = magic[i]
+	}
+	write_u64_le(buf, 8, content_key.a)
+	write_u64_le(buf, 16, content_key.b)
+	write_u64_le(buf, 24, main_hash.a)
+	write_u64_le(buf, 32, main_hash.b)
+	write_u32_le(buf, 40, u32(file_count))
+	write_u32_le(buf, 44, u32(dir_count))
+	pos := MANIFEST_HEADER_SIZE
+	for path, i in paths.files {
+		pos = write_meta_entry(buf, pos, path, file_metas[i])
+	}
+	for path, i in paths.dirs {
+		pos = write_meta_entry(buf, pos, path, dir_metas[i])
+	}
+	dir := cache_dir()
+	os.make_directory_all(dir)
+	path := manifest_path(dir, context_key)
+	tmp := fmt.aprintf("%s.tmp.%d", path, os.get_pid())
+	err := os.write_entire_file(tmp, buf, os.Permissions_Read_All + {.Write_User})
+	if err == nil {
+		err = os.rename(tmp, path)
+	}
+	if err != nil {
+		os.remove(tmp)
 	}
 }
 
 @(private)
-cache_precheck :: proc(user_data: rawptr, fp: packages.Fingerprint) -> bool {
-	cc := cast(^Cache_Context)user_data
-	cc.key = fp
-	data, ok := cache_try_load(cc, fp)
-	if !ok {
-		return false
+cache_write_manifest :: proc(cc: ^Cache_Context, paths: ^packages.Manifest_Paths) {
+	if len(paths.files) == 0 && len(paths.dirs) == 0 {
+		return
 	}
-	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
-	if err := os.write_entire_file(cc.out_path, data, perms); err != nil {
-		return false
-	}
-	cc.hit = true
-	return true
+	manifest_write(cc.context_key, cc.key, cc.main_hash, paths)
 }
