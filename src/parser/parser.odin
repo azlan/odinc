@@ -628,6 +628,24 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 				delete(params)
 				return pd, false
 			}
+			if peek(p).kind == .Dot_Dot {
+				advance(p)
+				if _, variadic_type_ok := expect(p, .Ident); !variadic_type_ok {
+					delete(names)
+					delete(params)
+					return pd, false
+				}
+				pd.variadic = true
+				delete(names)
+				if peek(p).kind == .Comma {
+					advance(p)
+					if peek(p).kind == .RParen {
+						break
+					}
+					continue
+				}
+				break
+			}
 			type_expr, type_ok := parse_type_expr(p, file)
 			if !type_ok {
 				delete(names)
@@ -645,6 +663,9 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 
 			if peek(p).kind == .Comma {
 				advance(p)
+				if peek(p).kind == .RParen {
+					break
+				}
 				continue
 			}
 			break

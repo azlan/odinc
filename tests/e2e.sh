@@ -2073,6 +2073,38 @@ main :: proc() {}
 EOF
 expect_package_reject package_name_mismatch "$PKG_MISMATCH" "package name mismatch"
 
+build_and_run_output variadic_printf 0 "42 ok 2.5" 'package main
+foreign import libc "system:c"
+foreign libc { printf :: proc(format: cstring, args: ..any) -> i32 --- }
+main :: proc() {
+	printf("%d %s %.1f", 42, "ok", 2.5)
+}'
+
+build_and_run_output variadic_f32_promotion 0 "2.5" "package main
+foreign import libc \"system:c\"
+foreign libc { printf :: proc(format: cstring, args: ..any) -> i32 --- }
+main :: proc() {
+	x: f32 = 2.5
+	printf(\"%.1f\", x)
+}"
+
+expect_reject variadic_non_foreign_rejected "variadic procedures are only supported for foreign declarations" 'package main
+f :: proc(x: int, args: ..any) {}
+main :: proc() {}'
+
+PKG_DIAG_PARSE="$TMP/pkg_diag_parse"
+mkdir -p "$PKG_DIAG_PARSE/bad"
+cat > "$PKG_DIAG_PARSE/bad/bad.odin" <<'EOF'
+package bad
+x := 1 +
+EOF
+cat > "$PKG_DIAG_PARSE/main.odin" <<'EOF'
+package main
+import "bad"
+main :: proc() {}
+EOF
+expect_package_reject package_parse_error_file "$PKG_DIAG_PARSE" "$PKG_DIAG_PARSE/bad/bad.odin:"
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

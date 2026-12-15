@@ -44,6 +44,16 @@ Resolved_Target :: struct {
 	files: [dynamic]string,
 }
 
+// Retained location information for an imported source file. path and
+// line_starts are owned; text is borrowed from Loaded.texts for the duration
+// of load_program.
+@(private)
+File_Loc :: struct {
+	path:        string,
+	text:        string,
+	line_starts: [dynamic]int,
+}
+
 @(private)
 Load_Context :: struct {
 	packages:   [dynamic]Package,
@@ -52,6 +62,8 @@ Load_Context :: struct {
 	diags:      ^diag.List,
 	main_file:  ^ast.File,
 	types_seen: map[^ast.Type_Expr]bool,
+	file_locs:  map[^ast.File]^File_Loc,
+	locs:       [dynamic]^File_Loc,
 	ok:         bool,
 }
 
@@ -114,7 +126,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List)
 
 	for i in 0 ..< len(ctx.packages) {
 		for f in ctx.packages[i].files {
-			rewrite_file(&ctx, i, f)
+			rewrite_file(&ctx, i, f, file_loc_of(&ctx, f))
 		}
 	}
 
@@ -142,7 +154,56 @@ destroy_imported_files :: proc(ctx: ^Load_Context) {
 }
 
 @(private)
+destroy_file_loc :: proc(loc: ^File_Loc) {
+	if loc == nil {
+		return
+	}
+	if loc.path != "" {
+		delete(loc.path)
+		loc.path = ""
+	}
+	delete(loc.line_starts)
+	loc.line_starts = nil
+}
+
+@(private)
+file_loc_of :: proc(ctx: ^Load_Context, file: ^ast.File) -> ^File_Loc {
+	if loc, ok := ctx.file_locs[file]; ok {
+		return loc
+	}
+	return nil
+}
+
+@(private)
+loc_position :: proc(loc: ^File_Loc, pos: int) -> (line, col: int) {
+	view := source.File{
+		path        = loc.path,
+		text        = loc.text,
+		line_starts = loc.line_starts,
+	}
+	return source.location(&view, pos)
+}
+
+@(private)
+add_at_loc :: proc(ctx: ^Load_Context, loc: ^File_Loc, pos: int, format: string, args: ..any) {
+	if loc == nil {
+		diag.add(ctx.diags, pos, format, ..args)
+		return
+	}
+	line, col := loc_position(loc, pos)
+	diag.add_at(ctx.diags, loc.path, line, col, format, ..args)
+}
+
+@(private)
 destroy_context :: proc(ctx: ^Load_Context) {
+	for loc in ctx.locs {
+		if loc != nil {
+			destroy_file_loc(loc)
+			free(loc)
+		}
+	}
+	delete(ctx.locs)
+	delete(ctx.file_locs)
 	for i in 0 ..< len(ctx.packages) {
 		pkg := &ctx.packages[i]
 		if pkg.prefix != "" {
@@ -218,9 +279,9 @@ make_single_file_target :: proc(file_path: string) -> (Resolved_Target, bool) {
 }
 
 @(private)
-resolve_import_target :: proc(parent_dir, import_path: string, pos: int, diags: ^diag.List) -> (Resolved_Target, bool) {
+resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_dir, import_path: string, pos: int) -> (Resolved_Target, bool) {
 	if import_path == "" {
-		diag.add(diags, pos, "package import path is empty")
+		add_at_loc(ctx, parent_loc, pos, "package import path is empty")
 		return {}, false
 	}
 
@@ -228,20 +289,20 @@ resolve_import_target :: proc(parent_dir, import_path: string, pos: int, diags: 
 	if os.is_absolute_path(import_path) {
 		abs, ok := make_abs_path(import_path)
 		if !ok {
-			diag.add(diags, pos, "could not resolve package import '%s'", import_path)
+			add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
 			return {}, false
 		}
 		resolved = abs
 	} else {
 		joined, jerr := os.join_path({parent_dir, import_path}, context.allocator)
 		if jerr != nil {
-			diag.add(diags, pos, "could not resolve package import '%s'", import_path)
+			add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
 			return {}, false
 		}
 		abs, ok := make_abs_path(joined)
 		delete(joined)
 		if !ok {
-			diag.add(diags, pos, "could not resolve package import '%s'", import_path)
+			add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
 			return {}, false
 		}
 		resolved = abs
@@ -251,7 +312,7 @@ resolve_import_target :: proc(parent_dir, import_path: string, pos: int, diags: 
 	if os.is_dir(resolved) {
 		entries, derr := os.read_all_directory_by_path(resolved, context.allocator)
 		if derr != nil {
-			diag.add(diags, pos, "could not read package directory '%s': %s", import_path, os.error_string(derr))
+			add_at_loc(ctx, parent_loc, pos, "could not read package directory '%s': %s", import_path, os.error_string(derr))
 			return {}, false
 		}
 		defer os.file_info_slice_delete(entries, context.allocator)
@@ -274,7 +335,7 @@ resolve_import_target :: proc(parent_dir, import_path: string, pos: int, diags: 
 				delete(p)
 			}
 			delete(odin_files)
-			diag.add(diags, pos, "package import '%s' contains no .odin files", import_path)
+			add_at_loc(ctx, parent_loc, pos, "package import '%s' contains no .odin files", import_path)
 			return {}, false
 		}
 
@@ -287,7 +348,7 @@ resolve_import_target :: proc(parent_dir, import_path: string, pos: int, diags: 
 
 	if os.is_file(resolved) {
 		if !strings.has_suffix(resolved, ".odin") {
-			diag.add(diags, pos, "package import '%s' is not a .odin file or directory", import_path)
+			add_at_loc(ctx, parent_loc, pos, "package import '%s' is not a .odin file or directory", import_path)
 			return {}, false
 		}
 		return make_single_file_target(resolved)
@@ -306,7 +367,7 @@ resolve_import_target :: proc(parent_dir, import_path: string, pos: int, diags: 
 		}
 	}
 
-	diag.add(diags, pos, "could not find imported package '%s'", import_path)
+	add_at_loc(ctx, parent_loc, pos, "could not find imported package '%s'", import_path)
 	return {}, false
 }
 
@@ -325,8 +386,9 @@ load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 		if file == nil {
 			continue
 		}
+		parent_loc := file_loc_of(ctx, file)
 		for imp in file.imports {
-			target_idx, import_ok := load_import(ctx, pkg_index, imp)
+			target_idx, import_ok := load_import(ctx, pkg_index, imp, parent_loc)
 			if !import_ok {
 				ok = false
 				continue
@@ -340,14 +402,14 @@ load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 				}
 			}
 			if alias == "" {
-				diag.add(ctx.diags, imp.pos, "imported package '%s' has no package name", imp.path)
+				add_at_loc(ctx, parent_loc, imp.pos, "imported package '%s' has no package name", imp.path)
 				ok = false
 				continue
 			}
 
 			pkg := &ctx.packages[pkg_index]
 			if _, exists := pkg.aliases[alias]; exists {
-				diag.add(ctx.diags, imp.pos, "duplicate import alias '%s'", alias)
+				add_at_loc(ctx, parent_loc, imp.pos, "duplicate import alias '%s'", alias)
 				ok = false
 				continue
 			}
@@ -364,9 +426,9 @@ load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 }
 
 @(private)
-load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl) -> (int, bool) {
+load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, parent_loc: ^File_Loc) -> (int, bool) {
 	parent_dir := ctx.packages[parent_idx].dir
-	target, resolve_ok := resolve_import_target(parent_dir, imp.path, imp.pos, ctx.diags)
+	target, resolve_ok := resolve_import_target(ctx, parent_loc, parent_dir, imp.path, imp.pos)
 	if !resolve_ok {
 		return 0, false
 	}
@@ -376,7 +438,7 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl) -
 	if existing_idx, exists := ctx.by_path[target_path]; exists {
 		state := ctx.packages[existing_idx].state
 		if state == .InProgress {
-			diag.add(ctx.diags, imp.pos, "import cycle detected involving '%s'", target_path)
+			add_at_loc(ctx, parent_loc, imp.pos, "import cycle detected involving '%s'", target_path)
 			return existing_idx, false
 		}
 		if state == .Failed {
@@ -414,7 +476,7 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl) -
 	for file_path in paths {
 		data, read_err := os.read_entire_file(file_path, context.allocator)
 		if read_err != nil {
-			diag.add(ctx.diags, imp.pos, "could not read imported file '%s': %s", imp.path, os.error_string(read_err))
+			add_at_loc(ctx, parent_loc, imp.pos, "could not read imported file '%s': %s", imp.path, os.error_string(read_err))
 			ctx.packages[idx].state = .Failed
 			return idx, false
 		}
@@ -435,10 +497,29 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl) -
 			}
 		}
 
+		// Attach this file's path and real line/column to diagnostics emitted
+		// while lexing/parsing it, before the temporary source.File goes away.
+		for i in diag_count_before ..< len(ctx.diags.items) {
+			line, col := source.location(&src, ctx.diags.items[i].pos)
+			ctx.diags.items[i].file = strings.clone(file_path, context.allocator)
+			ctx.diags.items[i].line = line
+			ctx.diags.items[i].col = col
+		}
+
 		delete(tokens)
+
+		// Retain lightweight location data (path + line starts) beyond the
+		// lifetime of the temporary source.File for later loader diagnostics.
+		parsed_loc := new(File_Loc)
+		parsed_loc.path = strings.clone(file_path, context.allocator)
+		parsed_loc.text = string(data)
+		parsed_loc.line_starts = src.line_starts
+		src.line_starts = nil
 		source.file_destroy(&src)
 
 		if !lex_ok || !parse_ok {
+			destroy_file_loc(parsed_loc)
+			free(parsed_loc)
 			ctx.packages[idx].state = .Failed
 			return idx, false
 		}
@@ -447,12 +528,16 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl) -
 			expected_name = parsed.package_name
 			have_expected_name = true
 		} else if parsed.package_name != expected_name {
-			diag.add(ctx.diags, imp.pos, "package name mismatch in '%s': expected '%s', got '%s'", key_copy, expected_name, parsed.package_name)
+			add_at_loc(ctx, parent_loc, imp.pos, "package name mismatch in '%s': expected '%s', got '%s'", key_copy, expected_name, parsed.package_name)
 			ast.destroy_file(parsed)
+			destroy_file_loc(parsed_loc)
+			free(parsed_loc)
 			ctx.packages[idx].state = .Failed
 			return idx, false
 		}
 		append(&ctx.packages[idx].files, parsed)
+		ctx.file_locs[parsed] = parsed_loc
+		append(&ctx.locs, parsed_loc)
 	}
 
 	if !load_package_imports(ctx, idx) {
@@ -558,7 +643,7 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 }
 
 @(private)
-rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File) {
+rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^File_Loc) {
 	if f == nil {
 		return
 	}
@@ -570,32 +655,32 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File) {
 					param.name = mangled
 				}
 			}
-			rewrite_type(ctx, pkg_index, param.type_expr)
+			rewrite_type(ctx, pkg_index, param.type_expr, loc)
 		}
-		rewrite_type(ctx, pkg_index, pd.return_type)
+		rewrite_type(ctx, pkg_index, pd.return_type, loc)
 		for stmt in pd.body {
-			rewrite_stmt(ctx, pkg_index, stmt)
+			rewrite_stmt(ctx, pkg_index, stmt, loc)
 		}
 	}
 
 	for &cd in f.consts {
-		rewrite_expr(ctx, pkg_index, cd.expr)
+		rewrite_expr(ctx, pkg_index, cd.expr, loc)
 	}
 
 	for &gd in f.globals {
-		rewrite_type(ctx, pkg_index, gd.type_expr)
-		rewrite_expr(ctx, pkg_index, gd.expr)
+		rewrite_type(ctx, pkg_index, gd.type_expr, loc)
+		rewrite_expr(ctx, pkg_index, gd.expr, loc)
 	}
 
 	for &sd in f.structs {
 		for &field in sd.fields {
-			rewrite_type(ctx, pkg_index, field.type_expr)
+			rewrite_type(ctx, pkg_index, field.type_expr, loc)
 		}
 	}
 }
 
 @(private)
-rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt) {
+rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^File_Loc) {
 	if s == nil {
 		return
 	}
@@ -606,27 +691,27 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt) {
 		}
 	}
 
-	rewrite_type(ctx, pkg_index, s.type_expr)
-	rewrite_expr(ctx, pkg_index, s.lhs)
-	rewrite_expr(ctx, pkg_index, s.expr)
-	rewrite_expr(ctx, pkg_index, s.cond)
+	rewrite_type(ctx, pkg_index, s.type_expr, loc)
+	rewrite_expr(ctx, pkg_index, s.lhs, loc)
+	rewrite_expr(ctx, pkg_index, s.expr, loc)
+	rewrite_expr(ctx, pkg_index, s.cond, loc)
 
 	for child in s.body {
-		rewrite_stmt(ctx, pkg_index, child)
+		rewrite_stmt(ctx, pkg_index, child, loc)
 	}
 	for child in s.else_body {
-		rewrite_stmt(ctx, pkg_index, child)
+		rewrite_stmt(ctx, pkg_index, child, loc)
 	}
 	if s.init != nil {
-		rewrite_stmt(ctx, pkg_index, s.init)
+		rewrite_stmt(ctx, pkg_index, s.init, loc)
 	}
 	if s.post != nil {
-		rewrite_stmt(ctx, pkg_index, s.post)
+		rewrite_stmt(ctx, pkg_index, s.post, loc)
 	}
 }
 
 @(private)
-rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr) {
+rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^File_Loc) {
 	if e == nil {
 		return
 	}
@@ -652,7 +737,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr) {
 					ast.destroy_expr(old_left)
 					return
 				}
-				diag.add(ctx.diags, e.pos, "package '%s' has no member '%s'", e.left.name, e.name)
+				add_at_loc(ctx, loc, e.pos, "package '%s' has no member '%s'", e.left.name, e.name)
 				ctx.ok = false
 				return
 			}
@@ -666,11 +751,11 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr) {
 					e.name = mangled
 					e.pkg = ""
 				} else {
-					diag.add(ctx.diags, e.pos, "package '%s' has no member '%s'", e.pkg, e.name)
+					add_at_loc(ctx, loc, e.pos, "package '%s' has no member '%s'", e.pkg, e.name)
 					ctx.ok = false
 				}
 			} else {
-				diag.add(ctx.diags, e.pos, "unknown package '%s'", e.pkg)
+				add_at_loc(ctx, loc, e.pos, "unknown package '%s'", e.pkg)
 				ctx.ok = false
 			}
 		} else {
@@ -681,17 +766,17 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr) {
 	}
 
 	for arg in e.args {
-		rewrite_expr(ctx, pkg_index, arg)
+		rewrite_expr(ctx, pkg_index, arg, loc)
 	}
-	rewrite_expr(ctx, pkg_index, e.left)
-	rewrite_expr(ctx, pkg_index, e.right)
-	rewrite_expr(ctx, pkg_index, e.low)
-	rewrite_expr(ctx, pkg_index, e.high)
-	rewrite_type(ctx, pkg_index, e.type_expr)
+	rewrite_expr(ctx, pkg_index, e.left, loc)
+	rewrite_expr(ctx, pkg_index, e.right, loc)
+	rewrite_expr(ctx, pkg_index, e.low, loc)
+	rewrite_expr(ctx, pkg_index, e.high, loc)
+	rewrite_type(ctx, pkg_index, e.type_expr, loc)
 }
 
 @(private)
-rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr) {
+rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc: ^File_Loc) {
 	if te == nil {
 		return
 	}
@@ -709,11 +794,11 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr) {
 					te.name = mangled
 					te.pkg = ""
 				} else {
-					diag.add(ctx.diags, te.pos, "package '%s' has no member '%s'", te.pkg, te.name)
+					add_at_loc(ctx, loc, te.pos, "package '%s' has no member '%s'", te.pkg, te.name)
 					ctx.ok = false
 				}
 			} else {
-				diag.add(ctx.diags, te.pos, "unknown package '%s'", te.pkg)
+				add_at_loc(ctx, loc, te.pos, "unknown package '%s'", te.pkg)
 				ctx.ok = false
 			}
 		} else {
@@ -724,7 +809,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr) {
 	}
 
 	if te.elem != nil {
-		rewrite_type(ctx, pkg_index, te.elem)
+		rewrite_type(ctx, pkg_index, te.elem, loc)
 	}
 }
 

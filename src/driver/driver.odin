@@ -16,8 +16,12 @@ import linker "../linker"
 @(private)
 report_diagnostics :: proc(file: ^src.File, diags: ^diag.List) {
 	for item in diags.items {
-		line, col := src.location(file, item.pos)
-		fmt.eprintfln("%s:%d:%d: error: %s", file.path, line, col, item.message)
+		if item.file != "" {
+			fmt.eprintfln("%s:%d:%d: error: %s", item.file, item.line, item.col, item.message)
+		} else {
+			line, col := src.location(file, item.pos)
+			fmt.eprintfln("%s:%d:%d: error: %s", file.path, line, col, item.message)
+		}
 	}
 }
 

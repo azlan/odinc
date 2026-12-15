@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 218 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 222 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -137,8 +137,11 @@ EOF
   }
   ```
   Foreign procedures emit no code; calls become `R_X86_64_PLT32` relocations and
-  use the SysV integer calling convention. Foreign procedures returning `bool` are
-  rejected for now, and variadics are not supported. Multiple `foreign import`
+  use the SysV integer/SSE calling convention. Foreign procedures returning `bool`
+  are rejected for now. Variadic foreign declarations use syntax
+  `proc(fmt: cstring, args: ..any) ---` and support SysV varargs (`AL` vector
+  count, scalar/cstring/float arguments, `f32`→`f64` promotion, stack-spilled
+  variadic args). Multiple `foreign import`
   libraries are honored: `system:c`, `system:m`, `system:pthread`, `system:dl`,
   and `system:rt` map to their Linux sonames, while other specs are emitted as
   written, each as a deduplicated ELF `DT_NEEDED` entry (libc is always included).
@@ -151,8 +154,9 @@ EOF
   struct literals (`pkg.Type{...}`) work across packages, including transitive
   imports. The loader (`src/packages/`) flattens packages with unique mangled
   top-level names, rewrites references, supports foreign imports in imported
-  packages, and reports missing packages/members and import cycles. Diagnostics
-  from imported files currently use local AST positions.
+  packages, and reports missing packages/members and import cycles. Loader/import/
+  parse diagnostics include the imported file path and line/column; semantic
+  diagnostics from flattened imported nodes still use the main-file mapping.
 - Statements: local declarations `x := expr` / `x: int = expr`, assignment to any
   lvalue (`x = e`, `p^ = e`, `g = e`), compound assignment `+=` etc. (evaluating
   the target address once), expression statements (procedure calls),
@@ -192,7 +196,7 @@ Not implemented yet: full SysV SSE classification for aggregates containing floa
 float/int conversions, SSE/SIMD vectors, aggregate globals containing
 strings/pointers, slice globals, string concatenation/ordered comparisons, keyed
 composite literals, `defer`, multiple returns, named results, method syntax,
-variadics, compiler intrinsics, official runtime/core, inline asm, DWARF.
+compiler intrinsics, official runtime/core, inline asm, DWARF.
 
 ## Toolchain and speed
 

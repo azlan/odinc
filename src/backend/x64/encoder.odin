@@ -428,6 +428,16 @@ cvtsi2ss_xmm_r64 :: proc(e: ^Emitter, dst: Xmm, src: Reg) {
 	emit_sse_rr(e, 0xF3, 0x2A, u8(dst), u8(src), true)
 }
 
+// cvtss2sd xmm, xmm: convert scalar single-precision to double-precision.
+cvtss2sd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) {
+	emit_sse_rr(e, 0xF3, 0x5A, u8(dst), u8(src), false)
+}
+
+// cvtsd2ss xmm, xmm: convert scalar double-precision to single-precision.
+cvtsd2ss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) {
+	emit_sse_rr(e, 0xF2, 0x5A, u8(dst), u8(src), false)
+}
+
 // cvttsd2si r64, xmm: reg field is the GPR dst, r/m is the XMM src.
 cvttsd2si_r64_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
 	emit_sse_rr(e, 0xF2, 0x2C, u8(dst), u8(src), true)

@@ -157,3 +157,29 @@ test_lex_operators_and_lines :: proc(t: ^testing.T) {
 	testing.expect_value(t, tokens[24].kind, Token_Kind.Kw_Return)
 	testing.expect_value(t, tokens[24].line, 2)
 }
+
+@(test)
+test_lex_dot_and_dot_dot :: proc(t: ^testing.T) {
+	text := ".. . x.y"
+	file: source.File
+	source.file_init(&file, "dots.odin", text)
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+
+	testing.expect_value(t, len(diags.items), 0)
+	want := []Token_Kind{.Dot_Dot, .Dot, .Ident, .Dot, .Ident, .EOF}
+	if !testing.expect_value(t, len(tokens), len(want)) {
+		return
+	}
+	for i in 0 ..< len(want) {
+		if !testing.expect_value(t, tokens[i].kind, want[i]) {
+			return
+		}
+	}
+	testing.expect_value(t, token_kind_name(.Dot_Dot), "'..'")
+	testing.expect_value(t, token_kind_name(.Dot), "'.'")
+}

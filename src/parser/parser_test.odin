@@ -229,3 +229,54 @@ main :: proc(p: geo.Point) -> geo.Point {
 	testing.expect_value(t, field.left.kind, ast.Expr_Kind.Ident)
 	testing.expect_value(t, field.left.name, "p")
 }
+
+@(test)
+test_parse_variadic_foreign_proc :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+foreign import libc "system:c"
+foreign libc {
+	printf :: proc(format: cstring, args: ..any) -> i32 ---
+	foo :: proc(x: int, rest: ..int,) ---
+}
+main :: proc() {
+	printf("%d\n", 42)
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.procs), 3)
+
+	printf_pd := f.procs[0]
+	testing.expect_value(t, printf_pd.name, "printf")
+	testing.expect(t, printf_pd.is_foreign)
+	testing.expect(t, printf_pd.variadic)
+	testing.expect_value(t, len(printf_pd.params), 1)
+	testing.expect_value(t, printf_pd.params[0].name, "format")
+	testing.expect(t, printf_pd.return_type != nil)
+	testing.expect_value(t, printf_pd.return_type.name, "i32")
+
+	foo_pd := f.procs[1]
+	testing.expect_value(t, foo_pd.name, "foo")
+	testing.expect(t, foo_pd.is_foreign)
+	testing.expect(t, foo_pd.variadic)
+	testing.expect_value(t, len(foo_pd.params), 1)
+	testing.expect_value(t, foo_pd.params[0].name, "x")
+
+	main_pd := f.procs[2]
+	testing.expect_value(t, main_pd.name, "main")
+	testing.expect(t, !main_pd.is_foreign)
+	testing.expect(t, !main_pd.variadic)
+	testing.expect_value(t, len(main_pd.params), 0)
+	testing.expect_value(t, len(main_pd.body), 1)
+	call := main_pd.body[0].expr
+	testing.expect_value(t, call.kind, ast.Expr_Kind.Call)
+	testing.expect_value(t, len(call.args), 2)
+}

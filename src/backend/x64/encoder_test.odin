@@ -430,3 +430,23 @@ test_sse_xor_and_extended_conditions :: proc(t: ^testing.T) {
 		0x0F, 0x86, 0x00, 0x00, 0x00, 0x00,
 	})
 }
+
+@(test)
+test_sse_variadic_float_conversions :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 128)
+	defer emitter_destroy(&e)
+
+	cvtss2sd_xmm_xmm(&e, .XMM0, .XMM0)
+	cvtss2sd_xmm_xmm(&e, .XMM1, .XMM2)
+	cvtss2sd_xmm_xmm(&e, .XMM8, .XMM9)
+	cvtsd2ss_xmm_xmm(&e, .XMM0, .XMM1)
+	cvtsd2ss_xmm_xmm(&e, .XMM15, .XMM9)
+	expect_code(t, e.code[:], []u8{
+		0xF3, 0x0F, 0x5A, 0xC0,
+		0xF3, 0x0F, 0x5A, 0xCA,
+		0xF3, 0x45, 0x0F, 0x5A, 0xC1,
+		0xF2, 0x0F, 0x5A, 0xC1,
+		0xF2, 0x45, 0x0F, 0x5A, 0xF9,
+	})
+}

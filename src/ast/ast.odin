@@ -86,6 +86,7 @@ Proc :: struct {
 	name_pos: int,
 	params: []Param,
 	return_type: ^Type_Expr,
+	variadic: bool,
 	body: []^Stmt,
 	pos: int,
 	end_pos: int,

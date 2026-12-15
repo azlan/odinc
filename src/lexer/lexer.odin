@@ -34,6 +34,7 @@ Token_Kind :: enum {
 	RBracket,
 	Comma,
 	Dot,
+	Dot_Dot,
 	Semicolon,
 
 	Colon,
@@ -109,6 +110,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .RBracket:       return "']'"
 	case .Comma:          return "','"
 	case .Dot:            return "'.'"
+	case .Dot_Dot:        return "'..'"
 	case .Semicolon:      return "';'"
 	case .Colon:          return "':'"
 	case .Colon_Colon:    return "'::'"
@@ -324,6 +326,8 @@ scan_token :: proc(l: ^Lexer) -> Token {
 			if next == '=' { two = .Percent_Equals }
 		case '^':
 			if next == '=' { two = .Caret_Equals }
+		case '.':
+			if next == '.' { two = .Dot_Dot }
 		}
 		if two != .Invalid {
 			l.pos += 2

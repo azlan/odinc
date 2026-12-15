@@ -1195,7 +1195,12 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			return nil
 		}
 		callee := &c.program.procs[callee_index]
-		if len(e.args) != callee.param_count {
+		if callee.is_variadic {
+			if len(e.args) < callee.param_count {
+				diag.add(c.diags, e.pos, "procedure '%s' expects at least %d argument(s), got %d", e.name, callee.param_count, len(e.args))
+				return nil
+			}
+		} else if len(e.args) != callee.param_count {
 			diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, callee.param_count, len(e.args))
 			return nil
 		}
@@ -1213,9 +1218,27 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			if checked_arg == nil {
 				return nil
 			}
-			param_type := callee.locals[i].type
-			if !coerce_expr(c, checked_arg, param_type) {
-				diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", i + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, param_type))
+			if i < callee.param_count {
+				param_type := callee.locals[i].type
+				if !coerce_expr(c, checked_arg, param_type) {
+					diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", i + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, param_type))
+					return nil
+				}
+				out.args[i] = checked_arg
+				continue
+			}
+			if checked_arg.type == types.VOID || checked_arg.type == types.INVALID {
+				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has no value", i + 1, e.name)
+				return nil
+			}
+			if checked_arg.kind == .String_Literal && checked_arg.type == types.STRING {
+				coerce_expr(c, checked_arg, types.CSTRING)
+			}
+			arg_kind := types.kind_of(&c.program.types, checked_arg.type)
+			#partial switch arg_kind {
+			case .Int, .Bool, .U8, .F32, .F64, .CString, .Pointer:
+			case:
+				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s; variadic arguments must be scalars or pointers", i + 1, e.name, type_name(&c.program.types, checked_arg.type))
 				return nil
 			}
 			out.args[i] = checked_arg
@@ -1591,7 +1614,13 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp: checked.Procedure
 		cp.name = apd.name
 		cp.is_foreign = apd.is_foreign
+		cp.is_variadic = apd.variadic
 		cp.foreign_link_name = apd.foreign_link_name
+
+		if apd.variadic && !apd.is_foreign {
+			diag.add(diags, apd.name_pos, "variadic procedures are only supported for foreign declarations yet")
+			valid = false
+		}
 
 		for &param in apd.params {
 			ptype, ptype_ok := resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")

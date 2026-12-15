@@ -433,8 +433,16 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 
 	arg_types := make([]types.ID, len(args))
 	defer delete(arg_types)
+	// C variadic default promotion: extra f32 variadic arguments are passed as f64.
+	promoted_f32 := make([]bool, len(args))
+	defer delete(promoted_f32)
 	for arg, i in args {
-		arg_types[i] = arg.type
+		if callee_proc.is_variadic && i >= callee_proc.param_count && types.kind_of(tt, arg.type) == .F32 {
+			promoted_f32[i] = true
+			arg_types[i] = types.F64
+		} else {
+			arg_types[i] = arg.type
+		}
 	}
 	layout := classify_arguments(tt, callee_proc.return_type, arg_types)
 	defer delete(layout.locations)
@@ -451,7 +459,12 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 		arg_kind := types.kind_of(tt, arg.type)
 		size := types.size_of(tt, arg.type)
 		emit_expr(p, arg)
-		if arg_kind == .String || arg_kind == .Slice {
+		if promoted_f32[i] {
+			temp := alloc_temp(p, 8)
+			stage_offsets[i] = temp
+			cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
+			movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
+		} else if arg_kind == .String || arg_kind == .Slice {
 			temp := alloc_temp(p, 16)
 			stage_offsets[i] = temp
 			mov_r64_m64(e, .RCX, .RAX, 0)
@@ -511,7 +524,7 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 		}
 		src_disp := -i32(stage_offsets[i])
 		if loc.float_reg {
-			arg_kind := types.kind_of(tt, args[i].type)
+			arg_kind := types.kind_of(tt, arg_types[i])
 			xmm := Xmm(u8(loc.reg_start))
 			if arg_kind == .F32 {
 				movss_xmm_m32(e, xmm, .RBP, src_disp)
@@ -526,6 +539,15 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 	}
 	if layout.uses_sret {
 		lea_r64_m64(e, ARG_REGS[0], .RBP, -i32(ret_temp_off))
+	}
+	if callee_proc.is_variadic {
+		xmm_used := 0
+		for loc in layout.locations {
+			if loc.kind == .Register && loc.float_reg {
+				xmm_used += 1
+			}
+		}
+		mov_r32_imm32(e, .RAX, u32(xmm_used))
 	}
 
 	off := call_rel32(e)

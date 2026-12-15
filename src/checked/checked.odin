@@ -59,6 +59,7 @@ Procedure :: struct {
 	return_type: types.ID,
 	param_count: int,
 	is_foreign: bool,
+	is_variadic: bool,
 	foreign_link_name: string,
 	locals: [dynamic]Local,
 	stmts: [dynamic]^Stmt,
