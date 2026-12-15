@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 263 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 264 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -198,7 +198,8 @@ EOF
   duplicate-field diagnostics, and by-value cycle detection.
 - Struct literals `Point{40, 2}` (positional, all fields required), keyed and
   partial literals `Point{x = 1}` with omitted fields zero-initialized, field
-  access `p.x` (auto-dereferences `^Point`), nested fields, and field addresses.
+  access `p.x` (auto-dereferences `^Point`), nested fields, field addresses, and
+  `using` value-field promotion (`using inner: Inner` exposes nested fields).
 - Array types `[N]T` (including nested arrays and arrays of structs), array literals
   `[3]int{10, 20, 12}` (positional, exact length), indexing `a[i]` with a runtime
   `int` index, element addresses, and `len(a)` for arrays. Indexing and slicing

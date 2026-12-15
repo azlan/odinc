@@ -74,6 +74,7 @@ Param :: struct {
 	name: string,
 	name_pos: int,
 	type_expr: ^Type_Expr,
+	is_using: bool,
 }
 
 Const_Decl :: struct {

@@ -33,6 +33,7 @@ Field :: struct {
 	name: string,
 	type: ID,
 	offset: int,
+	is_using: bool,
 }
 
 Struct_Data :: struct {

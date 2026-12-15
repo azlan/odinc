@@ -577,6 +577,11 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 			delete(fields)
 			return sd, false
 		}
+		using_field := false
+		if peek(p).kind == .Kw_Using {
+			advance(p)
+			using_field = true
+		}
 		names := make([dynamic]lexer.Token, 0, 2)
 		first, first_ok := expect(p, .Ident)
 		if !first_ok {
@@ -601,7 +606,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 			return sd, false
 		}
 		for nt in names {
-			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, type_expr = te})
+			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, type_expr = te, is_using = using_field})
 		}
 		delete(names)
 		if peek(p).kind == .Comma {

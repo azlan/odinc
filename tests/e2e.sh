@@ -2649,6 +2649,21 @@ main :: proc() {
 	x := transmute(f32, 1.0)
 }'
 
+build_and_run using_field_promotion 42 'package main
+Inner :: struct { x: int }
+Mid :: struct { using inner: Inner, y: int }
+Outer :: struct { using mid: Mid, z: int }
+main :: proc() -> int {
+	o := Outer{Mid{Inner{40}, 1}, 1}
+	if o.x + o.y + o.z != 42 { return 1 }
+	p := &o
+	p.x = 41
+	px := &o.x
+	px^ = 42
+	if o.x != 42 || p.x != 42 { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

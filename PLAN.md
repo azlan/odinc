@@ -44,7 +44,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   - pointers, address-of/dereference, pointer equality, general lvalue assignment,
     compound assignment evaluating target address once;
   - structs, positional and keyed/partial zero-filled struct literals (`P{x = 1}`),
-    field access/pointer auto-deref, nested aggregates, aggregate copies; arrays
+    `using` value-field promotion (multi-level and through pointers), field
+    access/pointer auto-deref, nested aggregates, aggregate copies; arrays
     with literals, indexing, and `len`;
   - real `string` values `{data,len}`, implicit literal-to-cstring conversion,
     `cstring(s)` builtin, `len(string)`, string slicing, string globals, string
@@ -91,7 +92,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 80 unit tests and 263 end-to-end compile/run/reject tests pass via
+- 80 unit tests and 264 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -110,7 +111,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   aggregate string/cstring globals, pointer globals/fields, slice globals,
   multiple/named returns, tagged/tagless switches, assert/panic runtime failures,
   zero-initialized declarations, nil literals/nil comparisons, transmute builtin,
-  and loader rejection of unresolved symbols.
+  `using` field promotion, and loader rejection of unresolved symbols.
 - Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string

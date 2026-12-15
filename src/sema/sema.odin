@@ -1039,7 +1039,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			max_align = info.align
 		}
 		offset = align_up_int(offset, info.align)
-		append(&data.fields, types.Field{name = field.name, type = ft, offset = offset})
+		append(&data.fields, types.Field{name = field.name, type = ft, offset = offset, is_using = field.is_using})
 		offset += info.size
 	}
 
@@ -1189,6 +1189,34 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		return true
 	}
 	return false
+}
+
+@(private)
+find_promoted_field :: proc(tt: ^types.Table, struct_id: types.ID, name: string, base_offset: int, depth: int) -> (offset: int, type: types.ID, found: bool) {
+	if depth > 64 {
+		return 0, types.INVALID, false
+	}
+	data := types.struct_data(tt, struct_id)
+	// Direct fields take precedence.
+	for f in data.fields {
+		if f.name == name {
+			return base_offset + f.offset, f.type, true
+		}
+	}
+	// Search promoted fields from `using` value fields.
+	for f in data.fields {
+		if !f.is_using {
+			continue
+		}
+		if types.kind_of(tt, f.type) != .Struct {
+			continue
+		}
+		off, ft, ok := find_promoted_field(tt, f.type, name, base_offset + f.offset, depth + 1)
+		if ok {
+			return off, ft, true
+		}
+	}
+	return 0, types.INVALID, false
 }
 
 @(private)
@@ -1491,18 +1519,27 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				break
 			}
 		}
-		if field_index < 0 {
-			diag.add(c.diags, e.pos, "struct '%s' has no field '%s'", types.name_of(&c.program.types, struct_id), e.name)
-			return nil
+		if field_index >= 0 {
+			f := data.fields[field_index]
+			out := new_expr(c)
+			out.kind = .Field
+			out.pos = e.pos
+			out.left = base
+			out.field_offset = f.offset
+			out.type = f.type
+			return out
 		}
-		f := data.fields[field_index]
-		out := new_expr(c)
-		out.kind = .Field
-		out.pos = e.pos
-		out.left = base
-		out.field_offset = f.offset
-		out.type = f.type
-		return out
+		if off, ft, ok := find_promoted_field(&c.program.types, struct_id, e.name, 0, 0); ok {
+			out := new_expr(c)
+			out.kind = .Field
+			out.pos = e.pos
+			out.left = base
+			out.field_offset = off
+			out.type = ft
+			return out
+		}
+		diag.add(c.diags, e.pos, "struct '%s' has no field '%s'", types.name_of(&c.program.types, struct_id), e.name)
+		return nil
 
 	case .Index:
 		base := check_expr(c, e.left, false)
