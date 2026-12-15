@@ -350,6 +350,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		is_variadic := false
 		if peek(p).kind != .RParen {
 			for {
+				skip_directives(p)
 				if is_grouped_param_start(p) {
 					names := make([dynamic]lexer.Token, 0, 2)
 					append(&names, advance(p))
@@ -531,8 +532,23 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			node.elem = elem
 			return node, true
 		}
-		if peek(p).kind == .Ident {
+		if peek(p).kind == .Ident && peek_next(p).kind == .RBracket {
 			name_tok := advance(p)
+			advance(p) // ]
+			elem, elem_ok := parse_type_expr(p, file)
+			if !elem_ok {
+				return nil, false
+			}
+			node := new_type_expr(p, .Array, tok.pos)
+			node.elem = elem
+			node.array_len_name = text_of(file, name_tok)
+			return node, true
+		}
+		if peek(p).kind != .RBracket && peek(p).kind != .Question {
+			len_expr, len_expr_ok := parse_expr_nested(p, file)
+			if !len_expr_ok {
+				return nil, false
+			}
 			if _, close_ok := expect(p, .RBracket); !close_ok {
 				return nil, false
 			}
@@ -542,7 +558,16 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			}
 			node := new_type_expr(p, .Array, tok.pos)
 			node.elem = elem
-			node.array_len_name = text_of(file, name_tok)
+			if len_expr.kind == .Field && len_expr.left != nil && len_expr.left.kind == .Ident {
+				node.array_len_name = len_expr.name
+			} else if len_expr.kind == .Ident {
+				node.array_len_name = len_expr.name
+			} else if lv, lv_ok := eval_parser_const_int(p, len_expr); lv_ok {
+				node.array_len = lv
+			} else {
+				fail(p, peek(p), "array length must be a compile-time constant")
+				return nil, false
+			}
 			return node, true
 		}
 		if peek(p).kind == .Question {
@@ -1816,6 +1841,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	params := make([dynamic]ast.Param, 0, 4)
 	if peek(p).kind != .RParen {
 		for {
+			skip_directives(p)
 			if peek(p).kind == .Dollar {
 				advance(p)
 				pname_tok, pname_ok := expect(p, .Ident)
@@ -1831,6 +1857,15 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 				if !constraint_ok {
 					delete(params)
 					return pd, false
+				}
+				for peek(p).kind == .Slash {
+					advance(p)
+					next_te, next_ok := parse_type_expr(p, file)
+					if !next_ok {
+						delete(params)
+						return pd, false
+					}
+					constraint_te = next_te
 				}
 				append(&params, ast.Param{name = fmt.aprintf("$%s", text_of(file, pname_tok)), name_pos = pname_tok.pos, type_expr = constraint_te})
 				if peek(p).kind == .Comma {

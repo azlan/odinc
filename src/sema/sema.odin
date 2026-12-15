@@ -1337,12 +1337,15 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return false
 		}
 		info := types.info_of(env.tt, expected)
-		if len(e.args) != info.array_len {
+		if len(e.args) > info.array_len || (len(e.args) < info.array_len && e.arg_names == nil) {
 			diag.add(env.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, info.array_len, len(e.args))
 			return false
 		}
 		elem_size := types.size_of(env.tt, info.elem)
 		for arg, i in e.args {
+			if arg == nil {
+				continue
+			}
 			if !const_eval_aggregate_into(env, arg, info.elem, dst, base + i * elem_size, inits) {
 				return false
 			}
@@ -4763,6 +4766,29 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 		if callee_index < 0 && (e.name == "append" || e.name == "pop" || e.name == "clear") {
+			// Named arguments (e.g. loc=) are accepted and ignored for append.
+			{
+				filtered := make([dynamic]^ast.Expr, 0, len(e.args))
+				defer delete(filtered)
+				kept_any := false
+				for a, ai in e.args {
+					aname2: string = ""
+					if ai < len(e.arg_names) {
+						aname2 = e.arg_names[ai]
+					}
+					if aname2 != "" {
+						continue
+					}
+					kept_any = true
+					append(&filtered, a)
+				}
+				if kept_any && len(filtered) != len(e.args) {
+					new_args := make([]^ast.Expr, len(filtered))
+					copy(new_args, filtered[:])
+					e.args = new_args
+					e.arg_names = nil
+				}
+			}
 			if e.name == "append" && len(e.args) < 2 {
 				diag.add(c.diags, e.pos, "'append' expects at least 2 arguments, got %d", len(e.args))
 				return nil
@@ -4798,11 +4824,21 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = types.VOID
 			// Spread form: append(&d, slice)
 			if len(e.args) == 2 {
-				second := check_expr(c, e.args[1], false)
+				second_ast := e.args[1]
+				is_spread_ast := second_ast.kind == .Spread
+				if is_spread_ast {
+					second_ast = second_ast.left
+				}
+				second := check_expr(c, second_ast, false)
 				if second == nil {
 					return nil
 				}
-				if types.kind_of(&c.program.types, second.type) == .Slice && types.elem_of(&c.program.types, second.type) == elem_type {
+				second_kind := types.kind_of(&c.program.types, second.type)
+				if is_spread_ast && second_kind != .Slice && second_kind != .Dynamic {
+					diag.add(c.diags, e.args[1].pos, "spread argument must be a slice or dynamic array, got %s", type_name(&c.program.types, second.type))
+					return nil
+				}
+				if (second_kind == .Slice || second_kind == .Dynamic) && types.elem_of(&c.program.types, second.type) == elem_type && (is_spread_ast || second_kind == .Slice) {
 					out.or_index = 1
 					spread_args := make([]^checked.Expr, 1)
 					spread_args[0] = second
@@ -6662,6 +6698,12 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	for &cd in file.consts {
 		if v, vok := eval_array_len_expr(cd.expr, &program.types.array_len_consts); vok {
 			program.types.array_len_consts[cd.name] = v
+			for ci := len(cd.name) - 1; ci >= 0; ci -= 1 {
+				if cd.name[ci] == '$' {
+					program.types.array_len_consts[cd.name[ci + 1:]] = v
+					break
+				}
+			}
 		}
 	}
 
