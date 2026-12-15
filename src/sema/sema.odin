@@ -521,6 +521,20 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			return Const_Value{type = types.BOOL, bool_value = !left.bool_value}, true
 		}
 
+	case .Ternary:
+		cond, cond_ok := const_eval_expr(env, e.left, false)
+		if !cond_ok {
+			return {}, false
+		}
+		if cond.type != types.BOOL {
+			diag.add(env.diags, e.pos, "ternary condition must be 'bool' in a constant expression")
+			return {}, false
+		}
+		if cond.bool_value {
+			return const_eval_expr(env, e.right, false)
+		}
+		return const_eval_expr(env, e.low, false)
+
 	case .Binary:
 		left, left_ok := const_eval_expr(env, e.left, false)
 		if !left_ok {
@@ -668,9 +682,16 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				case .AndNot:
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a & ~b)}, true
 				case .Shl, .Shr:
-					if i64(b) < 0 || b >= 64 {
+					if i64(b) < 0 {
 						diag.add(env.diags, e.pos, "shift amount out of range in constant expression")
 						return {}, false
+					}
+					if b >= 64 {
+						shifted_big: u64 = 0
+						if e.binary_op == .Shr && signed && i64(a) < 0 {
+							shifted_big = ~u64(0)
+						}
+						return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, shifted_big)}, true
 					}
 					shifted: u64
 					if e.binary_op == .Shl {
@@ -1642,12 +1663,18 @@ Instantiation :: struct {
 	proc_index: int,
 }
 
+Proc_Group_Info :: struct {
+	name: string,
+	members: [dynamic]int,
+}
+
 Checker :: struct {
 	program: ^checked.Program,
 	procedure: ^checked.Procedure,
 	procedure_index: int,
 	iter_counter: int,
 	templates: ^[dynamic]Generic_Template,
+	proc_groups: ^[dynamic]Proc_Group_Info,
 	instantiations: ^[dynamic]Instantiation,
 	const_env: ^Const_Env,
 	enums: ^[dynamic]Enum_Info,
@@ -2672,6 +2699,14 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return types.INVALID, false
 		}
 		nbits := te.array_len
+		if te.bitset_underlying != "" {
+			ut, ut_ok := type_id_from_name(tt, te.bitset_underlying)
+			if !ut_ok || !types.is_integer(tt, ut) {
+				diag.add(diags, te.pos, "bit_set underlying type must be an integer type, got '%s'", te.bitset_underlying)
+				return types.INVALID, false
+			}
+			nbits = types.size_of(tt, ut) * 8
+		}
 		if te.array_len_name != "" {
 			total, total_ok := resolve_array_len(tt, te, diags)
 			if !total_ok {
@@ -3463,7 +3498,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				diag.add(c.diags, e.pos, "'in' requires a bit_set on the right-hand side, got %s", type_name(&c.program.types, right.type))
 				return nil
 			}
-			elem_type := types.elem_of(&c.program.types, right.type)
+			elem_type := types.bitset_elem(&c.program.types, right.type)
 			if left.type != elem_type {
 				if left.kind == .Int_Literal && types.is_integer(&c.program.types, elem_type) {
 					if !coerce_expr(c, left, elem_type) {
@@ -4143,10 +4178,22 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			// Restore caller procedure pointer after possible procs realloc.
 			c.procedure = &c.program.procs[c.procedure_index]
 		}
-		if !generic_resolved {
+		group_members: [dynamic]int = nil
+		if c.proc_groups != nil {
+			for &g in c.proc_groups^ {
+				if g.name == e.name {
+					group_members = g.members
+					break
+				}
+			}
+		}
+		if !generic_resolved && group_members == nil {
 			callee_index = find_proc(c.program, e.name)
 		}
-		if callee_index >= 0 && count_procs_named(c.program, e.name) > 1 {
+		if group_members != nil && len(group_members) > 0 && callee_index < 0 {
+			callee_index = group_members[0]
+		}
+		if group_members != nil || (callee_index >= 0 && count_procs_named(c.program, e.name) > 1) {
 			// Overload resolution: score candidates against checked arguments.
 			checked_args := make([]^checked.Expr, len(e.args))
 			defer delete(checked_args)
@@ -4167,7 +4214,18 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			tied := false
 			for ci in 0 ..< len(c.program.procs) {
 				cand := &c.program.procs[ci]
-				if cand.name != e.name {
+				if group_members != nil {
+					in_group := false
+					for mi in group_members {
+						if mi == ci {
+							in_group = true
+							break
+						}
+					}
+					if !in_group {
+						continue
+					}
+				} else if cand.name != e.name {
 					continue
 				}
 				if cand.is_variadic {
@@ -7266,7 +7324,31 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 
 	// Check procedure bodies.
 	reserve(&program.procs, len(program.procs) + 4096)
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, diags = diags, ok = true}
+	proc_groups := make([dynamic]Proc_Group_Info, 0, len(file.proc_groups))
+	defer {
+		for &g in proc_groups {
+			delete(g.members)
+		}
+		delete(proc_groups)
+	}
+	for &gd in file.proc_groups {
+		ginfo := Proc_Group_Info{name = gd.name}
+		for member_name in gd.members {
+			mi := find_proc(&program, member_name)
+			if mi < 0 {
+				diag.add(diags, gd.pos, "procedure group '%s' references unknown procedure '%s'", gd.name, member_name)
+				valid = false
+			} else {
+				append(&ginfo.members, mi)
+			}
+		}
+		if len(ginfo.members) > 0 {
+			append(&proc_groups, ginfo)
+		} else {
+			delete(ginfo.members)
+		}
+	}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true}
 	for i in 0 ..< len(file.procs) {
 		apd := &file.procs[i]
 		if apd.is_foreign {

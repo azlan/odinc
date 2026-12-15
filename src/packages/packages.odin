@@ -711,6 +711,9 @@ build_symbols :: proc(ctx: ^Load_Context) {
 			for pd in f.procs {
 				register_symbol(ctx, i, pd.name)
 			}
+			for pgd in f.proc_groups {
+				register_symbol(ctx, i, pgd.name)
+			}
 			for cd in f.consts {
 				register_symbol(ctx, i, cd.name)
 			}
@@ -756,6 +759,16 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 				}
 				if mangled, ok := pkg.symbols[pd.name]; ok {
 					pd.name = mangled
+				}
+			}
+			for &pgd in f.proc_groups {
+				if mangled, ok := pkg.symbols[pgd.name]; ok {
+					pgd.name = mangled
+				}
+				for &member in pgd.members {
+					if mangled, ok := pkg.symbols[member]; ok {
+						member = mangled
+					}
 				}
 			}
 			for &cd in f.consts {
@@ -1017,6 +1030,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	n := len(ctx.packages)
 
 	total_procs := len(main.procs)
+	total_groups := len(main.proc_groups)
 	total_consts := len(main.consts)
 	total_globals := len(main.globals)
 	total_structs := len(main.structs)
@@ -1038,6 +1052,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 				continue
 			}
 			total_procs += len(f.procs)
+			total_groups += len(f.proc_groups)
 			total_consts += len(f.consts)
 			total_globals += len(f.globals)
 			total_structs += len(f.structs)
@@ -1056,6 +1071,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	}
 
 	new_procs := make([]ast.Proc, total_procs)
+	new_groups := make([]ast.Proc_Group_Decl, total_groups)
 	new_consts := make([]ast.Const_Decl, total_consts)
 	new_globals := make([]ast.Global_Decl, total_globals)
 	new_structs := make([]ast.Struct_Decl, total_structs)
@@ -1072,6 +1088,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	new_bytes := make([][]u8, total_bytes)
 
 	pi := 0
+	gi2 := 0
 	ci := 0
 	gi := 0
 	si := 0
@@ -1090,6 +1107,10 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	for pd in main.procs {
 		new_procs[pi] = pd
 		pi += 1
+	}
+	for pgd in main.proc_groups {
+		new_groups[gi2] = pgd
+		gi2 += 1
 	}
 	for cd in main.consts {
 		new_consts[ci] = cd
@@ -1156,6 +1177,10 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 			for pd in f.procs {
 				new_procs[pi] = pd
 				pi += 1
+			}
+			for pgd in f.proc_groups {
+				new_groups[gi2] = pgd
+				gi2 += 1
 			}
 			for cd in f.consts {
 				new_consts[ci] = cd
@@ -1246,6 +1271,9 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	if main.simd_types != nil {
 		delete(main.simd_types)
 	}
+	if main.proc_groups != nil {
+		delete(main.proc_groups)
+	}
 	if main.foreign_libs != nil {
 		delete(main.foreign_libs)
 	}
@@ -1263,6 +1291,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	}
 
 	main.procs = new_procs
+	main.proc_groups = new_groups
 	main.consts = new_consts
 	main.globals = new_globals
 	main.structs = new_structs

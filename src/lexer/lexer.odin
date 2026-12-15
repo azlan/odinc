@@ -222,7 +222,7 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token {
 
 @(private)
 is_ident_start :: proc(c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
 }
 
 @(private)
@@ -350,6 +350,9 @@ scan_token :: proc(l: ^Lexer) -> Token {
 		return scan_number(l)
 	}
 
+	if c == '`' {
+		return scan_raw_string(l)
+	}
 	if c == '"' {
 		return scan_string(l)
 	}
@@ -544,6 +547,25 @@ scan_char :: proc(l: ^Lexer) -> Token {
 }
 
 @(private)
+scan_raw_string :: proc(l: ^Lexer) -> Token {
+	text := l.file.text
+	start := l.pos
+	l.pos += 1 // opening backtick
+	for l.pos < len(text) {
+		if text[l.pos] == '\n' {
+			l.line += 1
+		}
+		if text[l.pos] == '`' {
+			l.pos += 1
+			return Token{kind = .String_Lit, pos = start, end = l.pos}
+		}
+		l.pos += 1
+	}
+	diag.add(l.diags, start, "unterminated raw string literal")
+	return Token{kind = .Invalid, pos = start, end = l.pos}
+}
+
+@(private)
 scan_string :: proc(l: ^Lexer) -> Token {
 	text := l.file.text
 	start := l.pos
@@ -580,6 +602,34 @@ scan_string :: proc(l: ^Lexer) -> Token {
 @(private)
 scan_number :: proc(l: ^Lexer) -> Token {
 	text := l.file.text
+
+	// 0h... hex-float bit-pattern literals (8 hex digits = f32 bits, 16 = f64).
+	if text[l.pos] == '0' && l.pos + 1 < len(text) && text[l.pos + 1] == 'h' {
+		start_pos := l.pos
+		l.pos += 2
+		bits: u64 = 0
+		ndigits := 0
+		for l.pos < len(text) {
+			if text[l.pos] == '_' {
+				l.pos += 1
+				continue
+			}
+			dv, dv_ok := digit_value(text[l.pos])
+			if !dv_ok || dv >= 16 {
+				break
+			}
+			bits = (bits << 4) | u64(dv)
+			ndigits += 1
+			l.pos += 1
+		}
+		fv: f64
+		if ndigits <= 8 {
+			fv = f64(transmute(f32)u32(bits))
+		} else {
+			fv = transmute(f64)bits
+		}
+		return Token{kind = .Float_Lit, pos = start_pos, end = l.pos, float_value = fv}
+	}
 
 	// Hex, octal and binary prefixes are always integer literals.
 	if text[l.pos] == '0' && l.pos + 1 < len(text) {

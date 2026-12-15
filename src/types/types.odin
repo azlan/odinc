@@ -284,6 +284,14 @@ is_enum :: proc(t: ^Table, id: ID) -> bool {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].is_enum
 }
 
+bitset_elem :: proc(t: ^Table, id: ID) -> ID {
+	cur := id
+	for is_distinct(t, cur) {
+		cur = elem_of(t, cur)
+	}
+	return elem_of(t, cur)
+}
+
 is_distinct :: proc(t: ^Table, id: ID) -> bool {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].is_distinct
 }

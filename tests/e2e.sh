@@ -4195,6 +4195,62 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run bitset_underlying 42 'package main
+Flag :: enum u8 { A, B, C }
+Flags :: distinct bit_set[Flag; u16]
+main :: proc() -> int {
+	s: Flags
+	s += {.B}
+	if !(Flag.B in s) { return 1 }
+	if Flag.A in s { return 2 }
+	if size_of(Flags) != 2 { return 3 }
+	return 42
+}'
+
+build_and_run core_language_bits 42 'package main
+τ :: 40
+U64_MAX :: 1 << 64 - 1
+UINT_MAX :: U64_MAX when size_of(uint) == 8 else 0
+S :: struct { x: int `fmt:"v"`, y: string `name:"why"` }
+main :: proc() -> int {
+	if τ + 2 != 42 { return 1 }
+	if U64_MAX != -1 { return 2 }
+	if UINT_MAX != -1 { return 3 }
+	s := `raw
+string`
+	if len(s) != 10 { return 4 }
+	p: S
+	p.x = τ
+	if p.x != 40 { return 5 }
+	return 42
+}'
+
+build_and_run proc_type_defaults_where 42 'package main
+Hasher :: distinct proc "contextless" (data: rawptr, seed: uintptr = 0) -> uintptr
+log2like :: proc(x: $T) -> int where x == x { return int(x) }
+delete_dyn :: proc(array: $T/[dynamic]$E) -> int { return len(array) }
+get_loc :: proc(loc := #caller_location) -> int { return loc.line }
+main :: proc() -> int {
+	d: [dynamic]int
+	append(&d, 1, 2, 3)
+	if delete_dyn(d) != 3 { return 1 }
+	if log2like(40) != 40 { return 2 }
+	return 42
+}'
+
+build_and_run procedure_groups 42 'package main
+sqrt_f64 :: proc(x: f64) -> f64 { return x }
+sqrt_i32 :: proc(x: i32) -> i32 { return x }
+sqrt :: proc{
+	sqrt_f64,
+	sqrt_i32,
+}
+main :: proc() -> int {
+	if sqrt(2.5) != 2.5 { return 1 }
+	if sqrt(i32(7)) != 7 { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

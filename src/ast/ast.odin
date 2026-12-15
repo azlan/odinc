@@ -15,6 +15,7 @@ Type_Expr :: struct {
 	key_elem: ^Type_Expr,
 	array_len: int,
 	array_len_name: string,
+	bitset_underlying: string,
 	proc_params: []Param,
 	proc_returns: []Param,
 	type_args: []^Type_Expr,
@@ -135,6 +136,13 @@ Enum_Decl :: struct {
 	end_pos: int,
 }
 
+Proc_Group_Decl :: struct {
+	name: string,
+	name_pos: int,
+	pos: int,
+	members: []string,
+}
+
 Proc_Type_Decl :: struct {
 	name: string,
 	name_pos: int,
@@ -211,6 +219,7 @@ File :: struct {
 	enums: []Enum_Decl,
 	distincts: []Distinct_Decl,
 	proc_types: []Proc_Type_Decl,
+	proc_groups: []Proc_Group_Decl,
 	unions: []Union_Decl,
 	bit_sets: []Bit_Set_Decl,
 	simd_types: []Simd_Decl,
@@ -320,6 +329,10 @@ destroy_file :: proc(f: ^File) {
 	delete(f.enums)
 	delete(f.distincts)
 	delete(f.proc_types)
+	for &pg in f.proc_groups {
+		delete(pg.members)
+	}
+	delete(f.proc_groups)
 	delete(f.foreign_libs)
 	delete(f.imports)
 	for bytes in f.owned_bytes {
