@@ -18,9 +18,9 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
-	fmt.println("  odinc build <file.odin> [-o <path>]")
-	fmt.println("  odinc check <file.odin>")
-	fmt.println("  odinc test <file.odin> [-o <path>]")
+	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache]")
+	fmt.println("  odinc check <file.odin> [-show-timings]")
+	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
 }
 
@@ -42,6 +42,7 @@ main :: proc() {
 		src_path := ""
 		out_path := "a.out"
 		show_timings := false
+		no_cache := false
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -54,6 +55,9 @@ main :: proc() {
 				i += 2
 			} else if arg == "-show-timings" {
 				show_timings = true
+				i += 1
+			} else if arg == "-no-cache" {
+				no_cache = true
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
@@ -79,7 +83,7 @@ main :: proc() {
 		}
 		defer delete(data)
 
-		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings) {
+		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache) {
 			os.exit(1)
 		}
 
@@ -87,6 +91,7 @@ main :: proc() {
 		src_path := ""
 		out_path := "odinc_test_bin"
 		show_timings := false
+		no_cache := false
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -99,6 +104,9 @@ main :: proc() {
 				i += 2
 			} else if arg == "-show-timings" {
 				show_timings = true
+				i += 1
+			} else if arg == "-no-cache" {
+				no_cache = true
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
@@ -122,7 +130,7 @@ main :: proc() {
 			os.exit(1)
 		}
 		defer delete(data)
-		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings) {
+		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache) {
 			os.exit(1)
 		}
 		{

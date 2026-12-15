@@ -126,7 +126,7 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
-compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false) -> bool {
+compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true) -> bool {
 	t_total0 := time.tick_now()
 	ar := arena.make()
 	old_alloc := context.allocator
@@ -157,8 +157,27 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		return false
 	}
 
+	cc: Cache_Context
+	cc.out_path = out_path
+	cc.show_timings = show_timings
+	cache_on := enable_cache && !cache_disabled()
+	seed_fp := packages.fingerprint_new()
+	precheck: packages.Fingerprint_Precheck
+	if cache_on {
+		seed_fp = cache_seed_fingerprint(src_path, text, test_mode)
+		precheck.callback = cache_precheck
+		precheck.user_data = rawptr(&cc)
+	}
 	t_load0 := time.tick_now()
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings)
+	fp: packages.Fingerprint
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, seed_fp, &fp)
+	if cc.hit {
+		if show_timings {
+			fmt.eprintfln("timings: cache hit")
+			fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
+		}
+		return true
+	}
 	if show_timings {
 		fmt.eprintfln("timings: load packages %.1f ms", time.duration_milliseconds(time.tick_diff(t_load0, time.tick_now())))
 	}
@@ -330,6 +349,9 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 	if show_timings {
 		fmt.eprintfln("timings: write %.1f ms", time.duration_milliseconds(time.tick_diff(t_wr0, time.tick_now())))
+	}
+	if cache_on {
+		cache_store(cc.key, image)
 	}
 	if show_timings {
 		fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))

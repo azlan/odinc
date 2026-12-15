@@ -77,6 +77,77 @@ Parse_Pool :: struct {
 	packages:      []Package,
 	next_job:      int,
 	done:          bool,
+	abort:         bool,
+}
+
+Fingerprint :: struct {
+	a: u64,
+	b: u64,
+}
+
+fingerprint_new :: proc() -> Fingerprint {
+	return Fingerprint{a = 0x243f6a8885a308d3, b = 0x13198a2e03707344}
+}
+
+@(private)
+mix64 :: #force_inline proc(x: u64) -> u64 {
+	y := x
+	y ~= y >> 30
+	y *= 0xbf58476d1ce4e5b9
+	y ~= y >> 27
+	y *= 0x94d049bb133111eb
+	y ~= y >> 31
+	return y
+}
+
+fingerprint_add_bytes :: proc(fp: ^Fingerprint, data: []u8) {
+	n := len(data)
+	fp.a = mix64(fp.a ~ u64(n))
+	fp.b = mix64(fp.b + u64(n) * 0x9e3779b97f4a7c15)
+	h1 := fp.a
+	h2 := fp.b
+	i := 0
+	ptr := uintptr(raw_data(data))
+	for i + 8 <= n {
+		w := (cast(^u64)(rawptr(ptr + uintptr(i))))^
+		h1 = (h1 ~ w) * 0x9E3779B185EBCA87
+		h1 = (h1 << 31) | (h1 >> 33)
+		h2 = (h2 + w) * 0xC2B2AE3D27D4EB4F
+		h2 = (h2 << 29) | (h2 >> 35)
+		i += 8
+	}
+	if i < n {
+		tail := u64(0)
+		shift := uint(0)
+		for i < n {
+			tail |= u64(data[i]) << shift
+			shift += 8
+			i += 1
+		}
+		h1 = (h1 ~ tail) * 0x9E3779B185EBCA87
+		h2 = (h2 + tail) * 0xC2B2AE3D27D4EB4F
+	}
+	fp.a = mix64(h1 ~ u64(n))
+	fp.b = mix64(h2 + u64(n) * 0x85ebca6b)
+}
+
+fingerprint_add_string :: proc(fp: ^Fingerprint, s: string) {
+	fingerprint_add_bytes(fp, transmute([]u8)s)
+}
+
+fingerprint_add_u64 :: proc(fp: ^Fingerprint, v: u64) {
+	buf: [8]u8
+	for i in 0 ..< 8 {
+		buf[i] = u8(v >> uint(i * 8))
+	}
+	fingerprint_add_bytes(fp, buf[:])
+}
+
+Precheck_Proc :: #type proc(user_data: rawptr, fp: Fingerprint) -> bool
+
+Fingerprint_Precheck :: struct {
+	callback:  Precheck_Proc,
+	user_data: rawptr,
 }
 
 Loaded :: struct {
@@ -146,6 +217,8 @@ Load_Context :: struct {
 	missing_member_positions: [dynamic]int,
 	owned_mangle_bytes: [dynamic][]u8,
 	parse_pool: ^Parse_Pool,
+	fingerprint: Fingerprint,
+	do_fingerprint: bool,
 	ok:         bool,
 }
 
@@ -162,16 +235,19 @@ destroy_loaded :: proc(l: ^Loaded) {
 // Mutates main_file in place: recursively loads imports, flattens all imported
 // declarations into main_file with mangled top-level names, rewrites qualified
 // and unqualified references, and moves ownership lists into main_file.
-load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false) -> (loaded: Loaded, ok: bool) {
+load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil) -> (loaded: Loaded, ok: bool) {
 	if main_file == nil {
 		diag.add(diags, 0, "cannot load packages for a missing main file")
 		return loaded, false
 	}
 
+	do_fp := precheck.callback != nil || fingerprint_out != nil
 	ctx := Load_Context{
 		loaded    = &loaded,
 		diags     = diags,
 		main_file = main_file,
+		fingerprint = seed_fp,
+		do_fingerprint = do_fp,
 		ok        = true,
 	}
 	defer destroy_context(&ctx)
@@ -213,6 +289,38 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		ctx.ok = false
 	}
 	t_discover_end := time.tick_now()
+	if ctx.ok && precheck.callback != nil {
+		if fingerprint_out != nil {
+			fingerprint_out^ = ctx.fingerprint
+		}
+		if precheck.callback(precheck.user_data, ctx.fingerprint) {
+			// Cache hit: stop workers and skip parsing/merging.
+			pthread_mutex_lock(rawptr(&pool.mutex_storage))
+			pool.abort = true
+			pool.done = true
+			pthread_cond_broadcast(rawptr(&pool.cond_storage))
+			pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+			for wi in 0 ..< 7 {
+				if parse_created[wi] {
+					pthread_join(parse_threads[wi], nil)
+				}
+			}
+			pthread_mutex_destroy(rawptr(&pool.mutex_storage))
+			pthread_cond_destroy(rawptr(&pool.cond_storage))
+			delete(pool.jobs)
+			ctx.parse_pool = nil
+			cleanup_pending_after(&ctx, 1, 0)
+			destroy_imported_files(&ctx)
+			if show_timings {
+				fmt.eprintfln("timings:   packages discover %.1f ms", time.duration_milliseconds(time.tick_diff(t_load_start, t_discover_end)))
+			}
+			return loaded, true
+		}
+	} else if fingerprint_out != nil {
+		if fingerprint_out != nil {
+			fingerprint_out^ = ctx.fingerprint
+		}
+	}
 	// Discovery complete: main joins the parse pool work until the queue is empty,
 	// then signals workers to finish.
 	for {
@@ -1035,6 +1143,13 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 			pf.included = true
 			scan_source_meta(loc.text, &ctx.packages[idx].defined_names, &pf.imports)
 		}
+		if ctx.do_fingerprint {
+			fingerprint_add_string(&ctx.fingerprint, loc.path)
+			flag: [1]u8
+			flag[0] = 1 if pf.included else 0
+			fingerprint_add_bytes(&ctx.fingerprint, flag[:])
+			fingerprint_add_bytes(&ctx.fingerprint, data)
+		}
 		append(&ctx.packages[idx].pending, pf)
 	}
 	return true
@@ -1265,7 +1380,7 @@ parse_pool_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
 		for !pool.done && pool.next_job >= len(pool.jobs) {
 			pthread_cond_wait(rawptr(&pool.cond_storage), rawptr(&pool.mutex_storage))
 		}
-		if pool.next_job >= len(pool.jobs) && pool.done {
+		if pool.abort || (pool.next_job >= len(pool.jobs) && pool.done) {
 			pthread_mutex_unlock(rawptr(&pool.mutex_storage))
 			break
 		}

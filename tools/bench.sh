@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ODINC="${ODINC:-$ROOT/bin/odinc}"
+# Benchmarks measure cold non-cached compilation by default.
+export ODINC_NO_CACHE="${ODINC_NO_CACHE:-1}"
 REPS="${REPS:-20}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
