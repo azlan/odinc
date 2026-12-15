@@ -5399,7 +5399,11 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				ret_type := call_return_type_at(p, call, i)
 				src_off := return_slot_offset(tt, ret_type, &cursor)
 				target_type := stmt.lhs_list[i].type
-				emit_load_value_from_rbp(p, target_type, -i32(res_off) + i32(src_off))
+				if ret_type != target_type && types.kind_of(tt, target_type) == .Union {
+					emit_box_union_value(p, ret_type, target_type, res_off - src_off)
+				} else {
+					emit_load_value_from_rbp(p, target_type, -i32(res_off) + i32(src_off))
+				}
 				emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
 			}
 		} else {

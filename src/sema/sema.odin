@@ -11752,8 +11752,16 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				lhs_type := lhs_checked[i].type
 				if rhs.is_call_spread {
 					if value_type != lhs_type {
+						mr_as := new_expr(c)
+						mr_as.kind = .Multi_Result
+						mr_as.pos = stmt.pos
+						if len(rhs.exprs) > 0 { mr_as.left = rhs.exprs[0] }
+						mr_as.or_index = i
+						mr_as.type = value_type
+						if !coerce_expr(c, mr_as, lhs_type) {
 diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, value_type), type_name(&c.program.types, lhs_type))
-						return nil, false
+							return nil, false
+						}
 					}
 				} else if !coerce_expr(c, rhs.exprs[i], lhs_type) {
 					diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, value_type), type_name(&c.program.types, lhs_type))
