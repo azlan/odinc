@@ -1260,6 +1260,10 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 
 	case .Index:
+		if types.kind_of(&p.m.program.types, expr.left.type) == .Map {
+			emit_map_index_addr(p, expr)
+			return
+		}
 		arr_type := expr.left.type
 		if types.kind_of(&p.m.program.types, arr_type) == .Pointer {
 			arr_type = types.elem_of(&p.m.program.types, arr_type)
@@ -1844,6 +1848,49 @@ emit_map_index_found :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	entry_temp := alloc_temp(p, 8)
 	emit_map_scan(p, map_type, map_temp, key_temp, found_temp, idx_temp, free_temp, entry_temp)
 	mov_r64_m64(e, .RAX, .RBP, -i32(found_temp))
+	bind_label(p, done_label)
+}
+
+@(private)
+emit_map_index_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	map_type := expr.left.type
+	minfo := types.info_of(tt, map_type)
+	key_type := minfo.key_elem
+	value_type := expr.type
+	key_size := types.size_of(tt, key_type)
+	if key_size < 1 { key_size = 1 }
+	key_temp := alloc_temp(p, key_size)
+	map_temp := alloc_temp(p, 8)
+	value_size := types.size_of(tt, value_type)
+	out_temp := alloc_temp(p, value_size)
+	emit_zero_bytes_at_rbp(p, -i32(out_temp), value_size)
+	emit_map_lookup_setup(p, expr, key_temp, map_temp)
+	lea_r64_m64(e, .RAX, .RBP, -i32(out_temp))
+	done_label := new_label(p)
+	mov_r64_m64(e, .RCX, .RBP, -i32(map_temp))
+	test_r64_r64(e, .RCX, .RCX)
+	emit_jcc(p, .E, done_label)
+	found_temp := alloc_temp(p, 8)
+	idx_temp := alloc_temp(p, 8)
+	free_temp := alloc_temp(p, 8)
+	entry_temp := alloc_temp(p, 8)
+	emit_map_scan(p, map_type, map_temp, key_temp, found_temp, idx_temp, free_temp, entry_temp)
+	mov_r64_m64(e, .RCX, .RBP, -i32(found_temp))
+	test_r64_r64(e, .RCX, .RCX)
+	emit_jcc(p, .E, done_label)
+	edata := types.struct_data(tt, minfo.map_entry)
+	value_off := edata.fields[1].offset
+	mov_r64_m64(e, .RAX, .RBP, -i32(entry_temp))
+	if value_off != 0 {
+		add_r64_imm32(e, .RAX, u32(value_off))
+	}
+	ok_found := new_label(p)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .NE, ok_found)
+	lea_r64_m64(e, .RAX, .RBP, -i32(out_temp))
+	bind_label(p, ok_found)
 	bind_label(p, done_label)
 }
 
@@ -3088,6 +3135,14 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		return
 	}
+	if dst == .Bool {
+		if src == .F32 || src == .F64 {
+			emit_float_bits_to_rax(e, src)
+		}
+		test_r64_r64(e, .RAX, .RAX)
+		emit_bool_from_flags(e, .NE)
+		return
+	}
 	switch dst {
 	case .Bit_Set:
 		emit_mask_bits(p, expr.type)
@@ -3871,6 +3926,12 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Set_Literal:
 		{
+			if types.kind_of(&p.m.program.types, expr.type) == .Dynamic {
+				temp_off_dyn := alloc_temp(p, types.size_of(&p.m.program.types, expr.type))
+				emit_zero_bytes_at_rbp(p, -i32(temp_off_dyn), types.size_of(&p.m.program.types, expr.type))
+				lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_dyn))
+				break
+			}
 			temp_off := alloc_temp(p, 8)
 			xor_r32_r32(e, .RAX, .RAX)
 			mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
@@ -4538,6 +4599,17 @@ case .Complex_Construct:
 			return
 		}
 		if expr.binary_op == .In || expr.binary_op == .Not_In {
+			if types.kind_of(&p.m.program.types, expr.right.type) == .Map {
+				swapped_in := expr^
+				swapped_in.left = expr.right
+				swapped_in.right = expr.left
+				emit_map_index_found(p, &swapped_in)
+				if expr.binary_op == .Not_In {
+					mov_r32_imm32(e, .RCX, 1)
+					xor_r64_r64(e, .RAX, .RCX)
+				}
+				break
+			}
 			temp_off := alloc_temp(p, 8)
 			emit_expr(p, expr.right)
 			emit_store_value_at_rbp(p, expr.right.type, -i32(temp_off))
@@ -4550,6 +4622,10 @@ case .Complex_Construct:
 				mov_r32_imm32(e, .RCX, 1)
 				xor_r64_r64(e, .RAX, .RCX)
 			}
+			break
+		}
+		if (expr.binary_op == .Eq || expr.binary_op == .Ne) && (types.kind_of(&p.m.program.types, expr.left.type) == .Array || types.kind_of(&p.m.program.types, expr.right.type) == .Array) {
+			emit_array_equality(p, expr)
 			break
 		}
 		if types.is_simd(&p.m.program.types, expr.left.type) {
@@ -5005,6 +5081,64 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 		return len(p.m.program.procs[e.callee].returns) > 1
 	}
 	return len(types.proc_data(&p.m.program.types, e.left.type).returns) > 1
+}
+
+@(private)
+emit_array_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	left_is_arr := types.kind_of(tt, expr.left.type) == .Array
+	arr_type := expr.left.type if left_is_arr else expr.right.type
+	other_is_arr := types.kind_of(tt, expr.right.type) == .Array if left_is_arr else false
+	size_ae := types.size_of(tt, arr_type)
+	if left_is_arr {
+		emit_expr(p, expr.left)
+	} else {
+		emit_expr(p, expr.right)
+	}
+	push_rax(p)
+	if other_is_arr {
+		if left_is_arr {
+			emit_expr(p, expr.right)
+		} else {
+			emit_expr(p, expr.left)
+		}
+		mov_r64_r64(e, .RCX, .RAX)
+	}
+	pop_reg(p, .RAX)
+	ne_label := new_label(p)
+	done_label := new_label(p)
+	off_ae := 0
+	for off_ae + 8 <= size_ae {
+		mov_r64_m64(e, .RDX, .RAX, i32(off_ae))
+		if other_is_arr {
+			cmp_r64_m64(e, .RCX, i32(off_ae), .RDX)
+		} else {
+			test_r64_r64(e, .RDX, .RDX)
+		}
+		emit_jcc(p, .NE, ne_label)
+		off_ae += 8
+	}
+	for off_ae < size_ae {
+		movzx_r32_m8(e, .RDX, .RAX, i32(off_ae))
+		if other_is_arr {
+			movzx_r32_m8(e, .R8, .RCX, i32(off_ae))
+			cmp_r64_r64(e, .RDX, .R8)
+		} else {
+			test_r64_r64(e, .RDX, .RDX)
+		}
+		emit_jcc(p, .NE, ne_label)
+		off_ae += 1
+	}
+	mov_r64_imm64(e, .RAX, 1)
+	emit_jmp(p, done_label)
+	bind_label(p, ne_label)
+	xor_r32_r32(e, .RAX, .RAX)
+	bind_label(p, done_label)
+	if expr.binary_op == .Ne {
+		mov_r32_imm32(e, .RCX, 1)
+		xor_r64_r64(e, .RAX, .RCX)
+	}
 }
 
 @(private)

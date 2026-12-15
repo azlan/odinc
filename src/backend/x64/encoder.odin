@@ -361,6 +361,11 @@ mov_m64_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 	emit_mem_op(e, 0x89, src, base, disp, true)
 }
 
+// cmp [base + disp], r64 (39 /r)
+cmp_r64_m64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
+	emit_mem_op(e, 0x39, src, base, disp, true)
+}
+
 // movzx r32, byte [base + disp]
 movzx_r32_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	emit_rex(e, false, dst, base)
