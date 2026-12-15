@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 265 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 269 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -194,6 +194,10 @@ EOF
 - Integer literals in decimal, `0x`, `0o`, `0b` with underscores (signed 64-bit
   range), line and nested block comments, and `file:line:col` diagnostics.
 
+- Enum declarations: `Color :: enum { Red, Green, Blue = 5 }` or
+  `Color :: enum u8 { ... }`, with member access `Color.Red`, explicit conversion
+  `Color(5)`/`int(c)`, enum-typed globals/fields/params/switch tags, and package
+  imports.
 - Struct declarations: `Point :: struct { x, y: int }` with grouped fields,
   forward by-value references, pointer-recursive structs (mutual pointers work),
   duplicate-field diagnostics, and by-value cycle detection.

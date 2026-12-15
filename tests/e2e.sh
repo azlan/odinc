@@ -2692,6 +2692,60 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run enum_basic 42 'package main
+Color :: enum { Red, Green, Blue = 5, Next }
+main :: proc() -> int {
+	c := Color.Red
+	if c != Color.Red { return 1 }
+	d := Color.Green
+	if d != Color.Green || d == Color.Red { return 2 }
+	if Color.Blue != Color(5) { return 3 }
+	if Color.Next != Color(6) { return 4 }
+	if int(Color.Blue) != 5 { return 5 }
+	switch c {
+	case Color.Red:
+		return 42
+	case:
+		return 6
+	}
+}'
+
+build_and_run enum_underlying_globals_structs 42 'package main
+Color :: enum u8 { Red, Green, Blue = 5, Next }
+G: Color = Color.Blue
+S :: struct { c: Color }
+C :: Color.Green
+main :: proc() -> int {
+	if G != Color.Blue || int(G) != 5 { return 1 }
+	if C != Color.Green || int(C) != 1 { return 2 }
+	s := S{Color.Next}
+	if s.c != Color.Next || int(s.c) != 6 { return 3 }
+	if size_of(Color) != 1 || align_of(Color) != 1 { return 4 }
+	return 42
+}'
+
+expect_reject enum_unknown_member "has no member" 'package main
+Color :: enum { Red }
+main :: proc() { c := Color.Blue }'
+
+PKG_ENUM="$TMP/pkg_enum"
+mkdir -p "$PKG_ENUM/colors"
+cat > "$PKG_ENUM/colors/colors.odin" <<'EOF'
+package colors
+Color :: enum { Red, Green, Blue }
+main_color :: proc() -> Color { return Color.Green }
+EOF
+cat > "$PKG_ENUM/main.odin" <<'EOF'
+package main
+import "colors"
+main :: proc() -> int {
+	c := colors.main_color()
+	if c == colors.Color.Green && c != colors.Color.Red { return 42 }
+	return 0
+}
+EOF
+run_package_program package_enum "$PKG_ENUM" 42 ""
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

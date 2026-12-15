@@ -384,14 +384,16 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	consts := make([dynamic]ast.Const_Decl, 0, 4)
 	globals := make([dynamic]ast.Global_Decl, 0, 4)
 	structs := make([dynamic]ast.Struct_Decl, 0, 4)
+	enums := make([dynamic]ast.Enum_Decl, 0, 4)
 	foreign_libs := make([dynamic]ast.Foreign_Lib, 0, 4)
 	imports := make([dynamic]ast.Import_Decl, 0, 4)
 
-	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
+	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
 		f.procs = procs[:]
 		f.consts = consts[:]
 		f.globals = globals[:]
 		f.structs = structs[:]
+		f.enums = enums[:]
 		f.foreign_libs = foreign_libs[:]
 		f.imports = imports[:]
 		f.stmts_owned = p.owned_stmts[:]
@@ -401,12 +403,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if _, pkg_ok := expect(&p, .Kw_Package); !pkg_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	name_tok, name_ok := expect(&p, .Ident)
 	if !name_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.package_name = text_of(file, name_tok)
@@ -516,6 +518,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 					break
 				}
 				append(&structs, sd)
+			} else if third.kind == .Kw_Enum {
+				ed, ed_ok := parse_enum_decl(&p, file)
+				if !ed_ok {
+					break
+				}
+				append(&enums, ed)
 			} else {
 				cd, cd_ok := parse_const(&p, file)
 				if !cd_ok {
@@ -540,13 +548,14 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if p.failed {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.procs = procs[:]
 	f.consts = consts[:]
 	f.globals = globals[:]
 	f.structs = structs[:]
+	f.enums = enums[:]
 	f.foreign_libs = foreign_libs[:]
 	f.imports = imports[:]
 	f.stmts_owned = p.owned_stmts[:]
@@ -625,6 +634,60 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 	sd.fields = fields[:]
 	sd.end_pos = end_tok.pos
 	return sd, true
+}
+
+@(private)
+parse_enum_decl :: proc(p: ^Parser, file: ^source.File) -> (ed: ast.Enum_Decl, ok: bool) {
+	name_tok := advance(p)
+	ed.name = text_of(file, name_tok)
+	ed.name_pos = name_tok.pos
+	ed.pos = name_tok.pos
+	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return ed, false }
+	if _, kw_ok := expect(p, .Kw_Enum); !kw_ok { return ed, false }
+	if peek(p).kind != .LBrace {
+		ut, ut_ok := parse_type_expr(p, file)
+		if !ut_ok { return ed, false }
+		ed.underlying = ut
+	}
+	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ed, false }
+	fields := make([dynamic]ast.Enum_Field, 0, 4)
+	for peek(p).kind != .RBrace {
+		if peek(p).kind == .EOF {
+			fail(p, peek(p), "unterminated enum declaration; expected '}'")
+			delete(fields)
+			return ed, false
+		}
+		ft, ft_ok := expect(p, .Ident)
+		if !ft_ok {
+			delete(fields)
+			return ed, false
+		}
+		ef := ast.Enum_Field{name = text_of(file, ft), name_pos = ft.pos, pos = ft.pos}
+		if peek(p).kind == .Assign {
+			advance(p)
+			val, val_ok := parse_expr_nested(p, file)
+			if !val_ok {
+				delete(fields)
+				return ed, false
+			}
+			ef.value = val
+		}
+		append(&fields, ef)
+		if peek(p).kind == .Comma {
+			advance(p)
+			if peek(p).kind == .RBrace { break }
+			continue
+		}
+		break
+	}
+	end_tok, end_ok := expect(p, .RBrace)
+	if !end_ok {
+		delete(fields)
+		return ed, false
+	}
+	ed.fields = fields[:]
+	ed.end_pos = end_tok.pos
+	return ed, true
 }
 
 @(private)

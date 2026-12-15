@@ -27,6 +27,7 @@ Info :: struct {
 	struct_index: int,
 	name: string,
 	owns_name: bool,
+	is_enum: bool,
 }
 
 Field :: struct {
@@ -140,11 +141,32 @@ is_float :: proc(t: ^Table, id: ID) -> bool {
 
 find_named :: proc(t: ^Table, name: string) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind == .Struct && t.infos[i].name == name {
+		if (t.infos[i].kind == .Struct || t.infos[i].is_enum) && t.infos[i].name == name {
 			return ID(i)
 		}
 	}
 	return INVALID
+}
+
+is_enum :: proc(t: ^Table, id: ID) -> bool {
+	return id > 0 && id < ID(len(t.infos)) && t.infos[id].is_enum
+}
+
+add_enum :: proc(t: ^Table, name: string, underlying: ID) -> ID {
+	name_copy := make([]u8, len(name))
+	copy(name_copy, name)
+	owned_name := string(name_copy)
+	uinfo := info_of(t, underlying)
+	append(&t.infos, Info{
+		kind = uinfo.kind,
+		size = uinfo.size,
+		align = uinfo.align,
+		elem = underlying,
+		name = owned_name,
+		owns_name = true,
+		is_enum = true,
+	})
+	return ID(len(t.infos) - 1)
 }
 
 add_pointer :: proc(t: ^Table, elem: ID) -> ID {

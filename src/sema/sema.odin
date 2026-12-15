@@ -86,6 +86,58 @@ Const_Entry :: struct {
 }
 
 @(private)
+Enum_Member_Info :: struct {
+	name: string,
+	value: u64,
+}
+
+@(private)
+Enum_Info :: struct {
+	id: types.ID,
+	members: [dynamic]Enum_Member_Info,
+}
+
+@(private)
+find_enum_info :: proc(enums: ^[dynamic]Enum_Info, id: types.ID) -> ^Enum_Info {
+	if enums == nil {
+		return nil
+	}
+	for &e in enums^ {
+		if e.id == id {
+			return &e
+		}
+	}
+	return nil
+}
+
+@(private)
+find_enum_by_name :: proc(tt: ^types.Table, enums: ^[dynamic]Enum_Info, name: string) -> types.ID {
+	if enums == nil {
+		return types.INVALID
+	}
+	for &e in enums^ {
+		if types.name_of(tt, e.id) == name {
+			return e.id
+		}
+	}
+	return types.INVALID
+}
+
+@(private)
+find_enum_member :: proc(tt: ^types.Table, enums: ^[dynamic]Enum_Info, id: types.ID, name: string) -> (value: u64, ok: bool) {
+	info := find_enum_info(enums, id)
+	if info == nil {
+		return 0, false
+	}
+	for m in info.members {
+		if m.name == name {
+			return m.value, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
 Const_Env :: struct {
 	entries: [dynamic]Const_Entry,
 	// Allocations produced while folding constant string concatenations.
@@ -93,6 +145,7 @@ Const_Env :: struct {
 	diags: ^diag.List,
 	tt: ^types.Table,
 	program: ^checked.Program,
+	enums: ^[dynamic]Enum_Info,
 }
 
 @(private)
@@ -527,7 +580,22 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		diag.add(env.diags, e.pos, "procedure calls are not allowed in constant expressions")
 		return {}, false
 
-	case .Address_Of, .Deref, .Field, .Index, .Struct_Literal, .Array_Literal:
+	case .Field:
+		if e.left != nil && e.left.kind == .Ident && env.enums != nil {
+			enum_id := find_enum_by_name(env.tt, env.enums, e.left.name)
+			if enum_id != types.INVALID {
+				val, ok := find_enum_member(env.tt, env.enums, enum_id, e.name)
+				if !ok {
+					diag.add(env.diags, e.pos, "enum '%s' has no member '%s'", e.left.name, e.name)
+					return {}, false
+				}
+				return Const_Value{type = enum_id, int_value = val}, true
+			}
+		}
+		diag.add(env.diags, e.pos, "expression is not a compile-time constant")
+		return {}, false
+
+	case .Address_Of, .Deref, .Index, .Struct_Literal, .Array_Literal:
 		diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		return {}, false
 	}
@@ -845,7 +913,12 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return false
 		}
 		value := val.int_value
-		if kind == .Int {
+		if types.is_enum(env.tt, expected) {
+			if val.type != expected {
+				diag.add(env.diags, e.pos, "cannot initialize enum field with value of type %s", type_name(env.tt, val.type))
+				return false
+			}
+		} else if kind == .Int {
 			if val.type != types.INT {
 				diag.add(env.diags, e.pos, "cannot initialize int field with value of type %s", type_name(env.tt, val.type))
 				return false
@@ -963,6 +1036,7 @@ Checker :: struct {
 	program: ^checked.Program,
 	procedure: ^checked.Procedure,
 	const_env: ^Const_Env,
+	enums: ^[dynamic]Enum_Info,
 	diags: ^diag.List,
 	scopes: Scopes,
 	loop_depth: int,
@@ -1069,7 +1143,7 @@ struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -
 	}
 	if te.kind == .Named {
 		id := types.find_named(env.tt, te.name)
-		if id != types.INVALID {
+		if id != types.INVALID && types.kind_of(env.tt, id) == .Struct {
 			return layout_struct(env, types.info_of(env.tt, id).struct_index)
 		}
 	}
@@ -1302,24 +1376,29 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out := new_expr(c)
 				out.pos = e.pos
 				out.type = v.type
-				switch v.type {
-				case types.INT, types.U8:
+				if types.is_enum(&c.program.types, v.type) {
 					out.kind = .Int_Literal
 					out.int_value = v.int_value
-				case types.F32, types.F64:
-					out.kind = .Float_Literal
-					out.float_value = v.float_value
-				case types.BOOL:
-					out.kind = .Bool_Literal
-					out.bool_value = v.bool_value
-				case types.CSTRING, types.STRING:
-					bytes := make([]u8, len(v.string_bytes))
-					copy(bytes, v.string_bytes)
-					out.kind = .String_Literal
-					out.string_bytes = bytes
-				case types.INVALID, types.VOID:
-					diag.add(c.diags, e.pos, "constant '%s' has no value", e.name)
-					return nil
+				} else {
+					switch v.type {
+					case types.INT, types.U8:
+						out.kind = .Int_Literal
+						out.int_value = v.int_value
+					case types.F32, types.F64:
+						out.kind = .Float_Literal
+						out.float_value = v.float_value
+					case types.BOOL:
+						out.kind = .Bool_Literal
+						out.bool_value = v.bool_value
+					case types.CSTRING, types.STRING:
+						bytes := make([]u8, len(v.string_bytes))
+						copy(bytes, v.string_bytes)
+						out.kind = .String_Literal
+						out.string_bytes = bytes
+					case types.INVALID, types.VOID:
+						diag.add(c.diags, e.pos, "constant '%s' has no value", e.name)
+						return nil
+					}
 				}
 				return out
 			}
@@ -1494,6 +1573,22 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 
 	case .Field:
+		if e.left != nil && e.left.kind == .Ident && scopes_lookup(&c.scopes, e.left.name) < 0 {
+			enum_id := find_enum_by_name(&c.program.types, c.enums, e.left.name)
+			if enum_id != types.INVALID {
+				val, ok := find_enum_member(&c.program.types, c.enums, enum_id, e.name)
+				if !ok {
+					diag.add(c.diags, e.pos, "enum '%s' has no member '%s'", e.left.name, e.name)
+					return nil
+				}
+				out := new_expr(c)
+				out.kind = .Int_Literal
+				out.type = enum_id
+				out.pos = e.pos
+				out.int_value = val
+				return out
+			}
+		}
 		base := check_expr(c, e.left, false)
 		if base == nil {
 			return nil
@@ -1878,7 +1973,15 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 		if callee_index < 0 {
-			if target_type, is_conversion := conversion_target(e.name); is_conversion {
+			target_type, is_conversion := conversion_target(e.name)
+			if !is_conversion {
+				enum_id := find_enum_by_name(&c.program.types, c.enums, e.name)
+				if enum_id != types.INVALID {
+					target_type = enum_id
+					is_conversion = true
+				}
+			}
+			if is_conversion {
 				if len(e.args) != 1 {
 					diag.add(c.diags, e.pos, "'%s' conversion expects exactly 1 argument, got %d", e.name, len(e.args))
 					return nil
@@ -2764,6 +2867,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			valid = false
 		}
 	}
+	for &ed in file.enums {
+		if !register_top_name(&names, ed.name, ed.name_pos, diags) {
+			valid = false
+		}
+	}
 	if !valid {
 		checked.destroy_program(&program)
 		return {}, false
@@ -2777,6 +2885,25 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	defer delete(struct_states)
 	for &sd, i in file.structs {
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
+	}
+	enum_ids := make([]types.ID, len(file.enums))
+	defer delete(enum_ids)
+	for &ed, i in file.enums {
+		underlying := types.ID(types.INT)
+		if ed.underlying != nil {
+			ut, ut_ok := resolve_type_expr(&program.types, ed.underlying, diags, "enum underlying type")
+			if !ut_ok {
+				valid = false
+				ut = types.INT
+			}
+			if !types.is_integer(&program.types, ut) {
+				diag.add(diags, ed.underlying.pos, "enum underlying type must be an integer, got %s", type_name(&program.types, ut))
+				valid = false
+				ut = types.INT
+			}
+			underlying = ut
+		}
+		enum_ids[i] = types.add_enum(&program.types, ed.name, underlying)
 	}
 	layout_env := Struct_Layout_Env{
 		tt = &program.types,
@@ -2940,6 +3067,41 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	for &cd in file.consts {
 		append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
 	}
+
+	enum_infos := make([dynamic]Enum_Info, 0, len(file.enums))
+	defer {
+		for &ei in enum_infos {
+			delete(ei.members)
+		}
+		delete(enum_infos)
+	}
+	for &ed, i in file.enums {
+		ei := Enum_Info{id = enum_ids[i]}
+		next_value: i64 = 0
+		for &ef in ed.fields {
+			val: u64
+			if ef.value != nil {
+				cv, cv_ok := const_eval_expr(&const_env, ef.value, false)
+				if !cv_ok {
+					valid = false
+					continue
+				}
+				if !types.is_integer(&program.types, cv.type) {
+					diag.add(diags, ef.pos, "enum member value must be an integer")
+					valid = false
+					continue
+				}
+				val = cv.int_value
+				next_value = i64(val)
+			} else {
+				val = u64(next_value)
+			}
+			append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
+			next_value += 1
+		}
+		append(&enum_infos, ei)
+	}
+	const_env.enums = &enum_infos
 
 	// Package-level variables. Collect all declared names/types first so pointer
 	// and slice initializers can refer to globals declared later in the file.
@@ -3111,24 +3273,28 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			global_type = declared
 		}
 
-		switch global_type {
-		case types.INT, types.U8:
+		if types.is_enum(&program.types, global_type) {
 			g.int_value = val.int_value
-		case types.F32, types.F64:
-			if val.type == types.INT {
-				g.float_value = f64(i64(val.int_value))
-			} else {
-				g.float_value = val.float_value
+		} else {
+			switch global_type {
+			case types.INT, types.U8:
+				g.int_value = val.int_value
+			case types.F32, types.F64:
+				if val.type == types.INT {
+					g.float_value = f64(i64(val.int_value))
+				} else {
+					g.float_value = val.float_value
+				}
+			case types.BOOL:
+				g.bool_value = val.bool_value
+			case types.CSTRING, types.STRING:
+				bytes := make([]u8, len(val.string_bytes))
+				copy(bytes, val.string_bytes)
+				g.string_bytes = bytes
+			case:
+				global_valid = false
+				continue
 			}
-		case types.BOOL:
-			g.bool_value = val.bool_value
-		case types.CSTRING, types.STRING:
-			bytes := make([]u8, len(val.string_bytes))
-			copy(bytes, val.string_bytes)
-			g.string_bytes = bytes
-		case:
-			global_valid = false
-			continue
 		}
 	}
 	if !global_valid {
@@ -3137,7 +3303,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	}
 
 	// Check procedure bodies.
-	c := Checker{program = &program, const_env = &const_env, diags = diags, ok = true}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, diags = diags, ok = true}
 	for i in 0 ..< len(file.procs) {
 		apd := &file.procs[i]
 		if apd.is_foreign {

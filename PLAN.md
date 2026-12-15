@@ -43,6 +43,9 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     access; local shadowing);
   - pointers, address-of/dereference, pointer equality, general lvalue assignment,
     compound assignment evaluating target address once;
+  - enum declarations `E :: enum [Underlying] { A, B = 5 }` with integer
+    underlying types, enum member access `E.A`, explicit conversions `E(5)` and
+    `int(e)`, enum globals/fields/switches/packages;
   - structs, positional and keyed/partial zero-filled struct literals (`P{x = 1}`),
     `using` value-field promotion (multi-level and through pointers), field
     access/pointer auto-deref, nested aggregates, aggregate copies; arrays
@@ -93,7 +96,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 80 unit tests and 265 end-to-end compile/run/reject tests pass via
+- 80 unit tests and 269 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -112,7 +115,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   aggregate string/cstring globals, pointer globals/fields, slice globals,
   multiple/named returns, tagged/tagless switches, assert/panic runtime failures,
   zero-initialized declarations, nil literals/nil comparisons, transmute builtin,
-  `using` field promotion, range loops, and loader rejection of unresolved
+  `using` field promotion, range loops, enums, and loader rejection of unresolved
   symbols.
 - Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with

@@ -603,6 +603,9 @@ build_symbols :: proc(ctx: ^Load_Context) {
 			for sd in f.structs {
 				register_symbol(ctx, i, sd.name)
 			}
+			for ed in f.enums {
+				register_symbol(ctx, i, ed.name)
+			}
 		}
 	}
 }
@@ -636,6 +639,11 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 			for &sd in f.structs {
 				if mangled, ok := pkg.symbols[sd.name]; ok {
 					sd.name = mangled
+				}
+			}
+			for &ed in f.enums {
+				if mangled, ok := pkg.symbols[ed.name]; ok {
+					ed.name = mangled
 				}
 			}
 		}
@@ -675,6 +683,13 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 	for &sd in f.structs {
 		for &field in sd.fields {
 			rewrite_type(ctx, pkg_index, field.type_expr, loc)
+		}
+	}
+
+	for &ed in f.enums {
+		rewrite_type(ctx, pkg_index, ed.underlying, loc)
+		for &ef in ed.fields {
+			rewrite_expr(ctx, pkg_index, ef.value, loc)
 		}
 	}
 }
@@ -822,6 +837,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	total_consts := len(main.consts)
 	total_globals := len(main.globals)
 	total_structs := len(main.structs)
+	total_enums := len(main.enums)
 	total_foreign := len(main.foreign_libs)
 	total_imports := len(main.imports)
 	total_stmts := len(main.stmts_owned)
@@ -837,6 +853,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 			total_consts += len(f.consts)
 			total_globals += len(f.globals)
 			total_structs += len(f.structs)
+			total_enums += len(f.enums)
 			total_foreign += len(f.foreign_libs)
 			total_imports += len(f.imports)
 			total_stmts += len(f.stmts_owned)
@@ -849,6 +866,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	new_consts := make([]ast.Const_Decl, total_consts)
 	new_globals := make([]ast.Global_Decl, total_globals)
 	new_structs := make([]ast.Struct_Decl, total_structs)
+	new_enums := make([]ast.Enum_Decl, total_enums)
 	new_foreign := make([]ast.Foreign_Lib, total_foreign)
 	new_imports := make([]ast.Import_Decl, total_imports)
 	new_stmts := make([]^ast.Stmt, total_stmts)
@@ -859,6 +877,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	ci := 0
 	gi := 0
 	si := 0
+	ei := 0
 	fi := 0
 	ii := 0
 	stmi := 0
@@ -880,6 +899,10 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	for sd in main.structs {
 		new_structs[si] = sd
 		si += 1
+	}
+	for ed in main.enums {
+		new_enums[ei] = ed
+		ei += 1
 	}
 	for fl in main.foreign_libs {
 		new_foreign[fi] = fl
@@ -923,6 +946,10 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 				new_structs[si] = sd
 				si += 1
 			}
+			for ed in f.enums {
+				new_enums[ei] = ed
+				ei += 1
+			}
 			for fl in f.foreign_libs {
 				new_foreign[fi] = fl
 				fi += 1
@@ -958,6 +985,9 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	if main.structs != nil {
 		delete(main.structs)
 	}
+	if main.enums != nil {
+		delete(main.enums)
+	}
 	if main.foreign_libs != nil {
 		delete(main.foreign_libs)
 	}
@@ -978,6 +1008,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	main.consts = new_consts
 	main.globals = new_globals
 	main.structs = new_structs
+	main.enums = new_enums
 	main.foreign_libs = new_foreign
 	main.imports = new_imports
 	main.stmts_owned = new_stmts
@@ -1006,6 +1037,10 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 			if f.structs != nil {
 				delete(f.structs)
 				f.structs = nil
+			}
+			if f.enums != nil {
+				delete(f.enums)
+				f.enums = nil
 			}
 			if f.foreign_libs != nil {
 				delete(f.foreign_libs)
