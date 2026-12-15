@@ -214,6 +214,7 @@ table_init :: proc(t: ^Table) {
 	add_enum(t, "Error_Pos_Style", INT)
 	add_enum(t, "Odin_Optimization_Mode", INT)
 	add_enum(t, "Odin_Build_Mode", INT)
+	add_distinct(t, "b8", U8)
 }
 
 table_destroy :: proc(t: ^Table) {

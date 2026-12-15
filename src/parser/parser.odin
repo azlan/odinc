@@ -3119,6 +3119,11 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		for &nc2 in p2.nested_consts {
 			rewrite_expr_ref_name(nc2.expr, from_name, to_name)
 		}
+		for &ns2 in p2.nested_structs {
+			for &fld2 in ns2.fields {
+				rewrite_type_ref_name(fld2.type_expr, from_name, to_name)
+			}
+		}
 		for ni in snap_procs2 ..< len(p2.nested_procs) {
 			np := &p2.nested_procs[ni]
 			for &pr in np.params {

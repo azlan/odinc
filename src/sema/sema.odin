@@ -245,8 +245,6 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.U128, true
 	case "intptr":
 		return types.INT, true
-	case "b8":
-		return types.U8, true
 	case "b16":
 		return types.U16, true
 	case "b32":
@@ -366,8 +364,6 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.I64, true
 	case "uint64_t":
 		return types.U64, true
-	case "b8":
-		return types.U8, true
 	case "b16":
 		return types.U16, true
 	case "b32":
@@ -735,7 +731,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 
 	case .Ident:
 		{
-			builtin_consts := [16]struct {
+			builtin_consts := [17]struct {
 				name: string,
 				type_name: string,
 				value: u64,
@@ -756,6 +752,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				{"ODIN_OPTIMIZATION_MODE", "Odin_Optimization_Mode", 0},
 				{"ODIN_BUILD_MODE", "Odin_Build_Mode", 1},
 				{"NO_DEFAULT_TEMP_ALLOCATOR", "bool", 0},
+				{"ODIN_SANITIZER_FLAGS", "Odin_Sanitizer_Flags", 0},
 			}
 			for bc in builtin_consts {
 				if e.name == bc.name {
@@ -861,7 +858,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		if !cond_ok {
 			return {}, false
 		}
-		if cond.type != types.BOOL {
+		if cond.type != types.BOOL && !is_b8_type(env.tt, cond.type) {
 			diag.add(env.diags, e.pos, "ternary condition must be 'bool' in a constant expression")
 			return {}, false
 		}
@@ -4162,6 +4159,15 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 		case .Rem:
 			if rv == 0 { return 0, false }
 			return lv % rv, true
+		case .Shl:
+			if rv < 0 || rv >= 63 { return 0, false }
+			return lv << uint(rv), true
+		case .Shr:
+			if rv < 0 || rv >= 63 { return 0, false }
+			return lv >> uint(rv), true
+		case .And: return lv & rv, true
+		case .Or: return lv | rv, true
+		case .Xor: return lv ~ rv, true
 		}
 		return 0, false
 	}
@@ -5132,11 +5138,17 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	tt := &c.program.types
 	if expr.kind == .Nil_Literal {
 		want_kind := types.kind_of(tt, want)
-		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure || want_kind == .Rawptr || want_kind == .Any || types.is_enum(tt, want) {
+		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure || want_kind == .Rawptr || want_kind == .Any || want_kind == .Union || want_kind == .Bit_Set || want_kind == .Typeid || want_kind == .Map || want_kind == .Dynamic || types.is_enum(tt, want) {
 			expr.type = want
 			return true
 		}
 		return false
+	}
+	if expr.kind == .Int_Literal && (types.kind_of(tt, want) == .Pointer || types.kind_of(tt, want) == .Multi_Pointer || types.kind_of(tt, want) == .Rawptr) {
+		if cv0b, ok0b := checked_const_int_value(expr); ok0b && cv0b == 0 {
+			expr.type = want
+			return true
+		}
 	}
 	if is_const_int_expr(expr) && types.is_integer(tt, want) {
 		if cv2, cv_ok2 := checked_const_int_value(expr); cv_ok2 && int_literal_fits_type(tt, cv2, want) {
@@ -5288,6 +5300,21 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id: types.ID, name: string,
 @(private)
 check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> ^checked.Expr {
 	return check_expr_impl(c, e, allow_i64_min_magnitude, false)
+}
+
+@(private)
+is_b8_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	if !types.is_distinct(tt, id) {
+		return false
+	}
+	name_b8 := types.name_of(tt, id)
+	for ci := len(name_b8) - 1; ci >= 0; ci -= 1 {
+		if name_b8[ci] == '$' {
+			name_b8 = name_b8[ci+1:]
+			break
+		}
+	}
+	return name_b8 == "b8"
 }
 
 @(private)
@@ -5500,10 +5527,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 
 		{
-			bc_names := [16]string{"ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_BEDROCK", "ODIN_NO_CRT", "ODIN_USE_SEPARATE_MODULES", "ODIN_NO_ENTRY_POINT", "__ODIN_LLVM_F16_SUPPORTED", "ODIN_NO_RTTI", "ODIN_DISABLE_ASSERT", "ODIN_ERROR_POS_STYLE", "ODIN_OPTIMIZATION_MODE", "ODIN_BUILD_MODE", "NO_DEFAULT_TEMP_ALLOCATOR"}
-			bc_types := [16]string{"Odin_Arch", "Odin_OS", "Odin_Endian", "Odin_Platform_Subtarget", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "Error_Pos_Style", "Odin_Optimization_Mode", "Odin_Build_Mode", "bool"}
-			bc_vals := [16]u64{1, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}
-			for bc_i in 0 ..< 16 {
+			bc_names := [17]string{"ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_BEDROCK", "ODIN_NO_CRT", "ODIN_USE_SEPARATE_MODULES", "ODIN_NO_ENTRY_POINT", "__ODIN_LLVM_F16_SUPPORTED", "ODIN_NO_RTTI", "ODIN_DISABLE_ASSERT", "ODIN_ERROR_POS_STYLE", "ODIN_OPTIMIZATION_MODE", "ODIN_BUILD_MODE", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_SANITIZER_FLAGS"}
+			bc_types := [17]string{"Odin_Arch", "Odin_OS", "Odin_Endian", "Odin_Platform_Subtarget", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "Error_Pos_Style", "Odin_Optimization_Mode", "Odin_Build_Mode", "bool", "Odin_Sanitizer_Flags"}
+			bc_vals := [17]u64{1, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0}
+			for bc_i in 0 ..< 17 {
 				if e.name == bc_names[bc_i] {
 					btid := types.BOOL if bc_types[bc_i] == "bool" else types.find_named(&c.program.types, bc_types[bc_i])
 					if btid != types.INVALID {
@@ -5688,7 +5715,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if cond == nil {
 			return nil
 		}
-		if cond.type != types.BOOL {
+		if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
 diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 			return nil
 		}
@@ -5888,6 +5915,20 @@ diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&
 				left.type = right.type
 			} else if right.kind == .Set_Literal && types.kind_of(&c.program.types, left.type) == .Bit_Set {
 				right.type = left.type
+			}
+			{
+				lk_eq := types.kind_of(&c.program.types, left.type)
+				rk_eq := types.kind_of(&c.program.types, right.type)
+				ptr_family_eq :: proc(k: types.Kind) -> bool {
+					return k == .Pointer || k == .Multi_Pointer || k == .Rawptr || k == .CString
+				}
+				if left.kind == .Int_Literal && is_const_int_expr(left) && ptr_family_eq(rk_eq) {
+					if cv0, ok0 := checked_const_int_value(left); ok0 && cv0 == 0 { left.type = right.type }
+				} else if right.kind == .Int_Literal && is_const_int_expr(right) && ptr_family_eq(lk_eq) {
+					if cv0, ok0 := checked_const_int_value(right); ok0 && cv0 == 0 { right.type = left.type }
+				} else if ptr_family_eq(lk_eq) && ptr_family_eq(rk_eq) && left.type != right.type {
+					coerce_expr(c, right, left.type)
+				}
 			}
 			if left.kind == .Nil_Literal || right.kind == .Nil_Literal {
 				if left.kind == .Nil_Literal && right.kind == .Nil_Literal {
@@ -6111,7 +6152,7 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 				out.type = types.RAWPTR
 				return out
 			}
-			if e.name == "typeid" {
+			if e.name == "typeid" || e.name == "id" {
 				out := new_expr(c)
 				out.kind = .Field
 				out.pos = e.pos
@@ -7026,6 +7067,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 								infer_ok = false
 								break
 							}
+							append(&consumed_tid_args, arg_cursor)
 							arg_cursor += 1
 						}
 						continue
@@ -7389,7 +7431,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			if cond == nil {
 				return nil
 			}
-			if cond.type != types.BOOL {
+			if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
 				diag.add(c.diags, e.args[0].pos, "assert condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 				return nil
 			}
@@ -7459,7 +7501,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			if cond == nil {
 				return nil
 			}
-			if cond.type != types.BOOL {
+			if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
 				diag.add(c.diags, e.args[0].pos, "assert condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 				return nil
 			}
@@ -9836,6 +9878,7 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 		exprs := make([]^checked.Expr, nret)
 		for a, i in stmt.exprs {
 			ret := returns[i]
+			convert_brace_literal(c, a, ret.type)
 			saved_exp_mr := c.expected_type
 			c.expected_type = ret.type
 			ce := check_expr(c, a, false)
@@ -9905,7 +9948,7 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 		if cond == nil {
 			return nil, false
 		}
-		if cond.type != types.BOOL {
+		if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
 			diag.add(c.diags, stmt.cond.pos, "if condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 			return nil, false
 		}
@@ -10197,7 +10240,7 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 				scopes_pop(&c.scopes)
 				return nil, false
 			}
-			if cond.type != types.BOOL {
+			if cond.type != types.BOOL && !is_b8_type(&c.program.types, cond.type) {
 				diag.add(c.diags, stmt.cond.pos, "for condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 				scopes_pop(&c.scopes)
 				return nil, false
