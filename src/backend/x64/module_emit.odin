@@ -1320,7 +1320,7 @@ emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Ki
 	// rax = lhs value, rcx = rhs value; result in rax.
 	if kind == .Bit_Set {
 		#partial switch op {
-		case .Add:
+		case .Add, .Or:
 			or_r64_r64(e, .RAX, .RCX)
 		case .And:
 			and_r64_r64(e, .RAX, .RCX)
@@ -3163,6 +3163,54 @@ emit_box_union_value :: proc(p: ^Proc_Builder, err_type: types.ID, union_type: t
 }
 
 @(private)
+emit_multi_or_return_check :: proc(p: ^Proc_Builder, call: ^checked.Expr, res_off: int, or_err_index: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	nret := 1
+	if call.callee >= 0 {
+		nret = len(p.m.program.procs[call.callee].returns)
+	} else if call.kind == .Make && call.or_index == 1 {
+		nret = 2
+	} else if call.kind == .Overflow_Op {
+		nret = 2
+	} else if call.kind == .Type_Assert {
+		nret = 2
+	} else {
+		nret = len(types.proc_data(tt, call.left.type).returns)
+	}
+	err_type := call_return_type_at(p, call, nret - 1)
+	err_temp_off := alloc_temp(p, types.size_of(tt, err_type))
+	cursor := 0
+	err_slot_off := 0
+	for i in 0 ..< nret {
+		slot := return_slot_offset(tt, call_return_type_at(p, call, i), &cursor)
+		if i == nret - 1 {
+			err_slot_off = slot
+		}
+	}
+	emit_load_value_from_rbp(p, err_type, -i32(res_off) + i32(err_slot_off))
+	emit_store_value_at_rbp(p, err_type, -i32(err_temp_off))
+	ok_label := new_label(p)
+	err_kind := types.kind_of(tt, err_type)
+	if is_aggregate_type(p, err_type) {
+		mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
+		mov_r64_m64(e, .RCX, .RAX, 0)
+		mov_r64_m64(e, .RAX, .RAX, 8)
+		or_r64_r64(e, .RAX, .RCX)
+	} else {
+		emit_load_value_from_rbp(p, err_type, -i32(err_temp_off))
+	}
+	test_r64_r64(e, .RAX, .RAX)
+	if err_kind == .Bool {
+		emit_jcc(p, .NE, ok_label)
+	} else {
+		emit_jcc(p, .E, ok_label)
+	}
+	emit_or_return_error(p, err_type, or_err_index, err_temp_off)
+	bind_label(p, ok_label)
+}
+
+@(private)
 emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: int, err_temp_off: int) {
 	e := &p.m.e
 	if p.is_multi_return {
@@ -4967,6 +5015,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		} else if stmt_multi_call(p, stmt.exprs) {
 			call := stmt.exprs[0]
 			res_off := emit_multi_call_or_assert(p, call)
+			if stmt.or_err_index >= 0 { emit_multi_or_return_check(p, call, res_off, stmt.or_err_index) }
 			cursor := 0
 			for i in 0 ..< len(stmt.locals) {
 				ret_type := call_return_type_at(p, call, i)
@@ -4996,6 +5045,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		if stmt_multi_call(p, stmt.exprs) {
 			call := stmt.exprs[0]
 			res_off := emit_multi_call_or_assert(p, call)
+			if stmt.or_err_index >= 0 { emit_multi_or_return_check(p, call, res_off, stmt.or_err_index) }
 			cursor := 0
 			for i in 0 ..< len(stmt.lhs_list) {
 				ret_type := call_return_type_at(p, call, i)

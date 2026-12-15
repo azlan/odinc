@@ -970,6 +970,20 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				case .Ne: res_w = lv_w != rv_w
 				}
 				return Const_Value{type = types.BOOL, bool_value = res_w}, true
+			case .Add, .Sub, .Mul, .And, .Or, .Xor, .AndNot, .Shl, .Shr:
+				res_v := u64(0)
+				#partial switch e.binary_op {
+				case .Add: res_v = left.int_value + right.int_value
+				case .Sub: res_v = left.int_value - right.int_value
+				case .Mul: res_v = left.int_value * right.int_value
+				case .And: res_v = left.int_value & right.int_value
+				case .Or: res_v = left.int_value | right.int_value
+				case .Xor: res_v = left.int_value ~ right.int_value
+				case .AndNot: res_v = left.int_value & ~right.int_value
+				case .Shl: res_v = left.int_value << uint(right.int_value) if right.int_value < 64 else 0
+				case .Shr: res_v = left.int_value >> uint(right.int_value) if right.int_value < 64 else 0
+				}
+				return Const_Value{type = types.INT, int_value = res_v, int_wide = res_v > 0x7fffffffffffffff}, true
 			}
 			diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
 			return {}, false
@@ -3219,7 +3233,7 @@ if rc_ok_fc {
 				if other_g.decl.name == gname { break }
 				oname := other_g.decl.name
 				obase_g, obase_ok_g := nested_base_name(oname)
-				if obase_ok_g && obase_g == base_name_g {
+				if obase_ok_g && obase_g == base_name_g && other_g.decl.when_cond == entry_g.decl.when_cond {
 					is_first_g = false
 					break
 				}
@@ -3231,7 +3245,7 @@ if rc_ok_fc {
 			for &cand_g in c.const_env.entries {
 				cname := cand_g.decl.name
 				cbase_g, cbase_ok_g := nested_base_name(cname)
-				if !cbase_ok_g || cbase_g != base_name_g {
+				if !cbase_ok_g || cbase_g != base_name_g || cand_g.decl.when_cond != entry_g.decl.when_cond {
 					continue
 				}
 				if cand_g.decl.when_cond == nil {
@@ -3279,6 +3293,7 @@ if rc_ok_fc {
 	}
 	scopes_push(&c.scopes)
 	for &ast_stmt in decl.body {
+		nd_inst := len(c.diags.items)
 		cs, cs_ok := check_stmt(c, ast_stmt)
 		c.procedure = &c.program.procs[new_idx]
 		if !cs_ok {
@@ -5268,6 +5283,7 @@ new_stmt :: proc(c: ^Checker, kind: checked.Stmt_Kind, pos: int) -> ^checked.Stm
 	s := new(checked.Stmt)
 	s.kind = kind
 	s.pos = pos
+	s.or_err_index = -1
 	append(&c.procedure.stmt_nodes, s)
 	return s
 }
@@ -6279,7 +6295,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		saved_exp_bin := c.expected_type
 		if e.right.kind == .Implicit_Selector || e.right.kind == .Set_Literal {
 			c.expected_type = left.type
-		} else if types.is_integer(&c.program.types, left.type) && left.type != types.INT {
+		} else if types.is_integer(&c.program.types, left.type) {
 			c.expected_type = left.type
 		}
 		right: ^checked.Expr = nil
@@ -6404,7 +6420,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			simd_elem2 := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
 			is_simd_bit_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && e.binary_op != .Rem && (types.is_integer(&c.program.types, simd_elem2) || (types.kind_of(&c.program.types, simd_elem2) == .Bool && (e.binary_op == .And || e.binary_op == .Or)))
 			if !is_bool_bit_op && !is_bitset_op && !is_simd_bit_op && (left.type != right.type || !types.is_integer(&c.program.types, left.type)) {
-				diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
 			out.type = left.type
@@ -6498,7 +6514,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		if !is_lvalue(operand) && operand.kind != .Array_Literal && operand.kind != .Struct_Literal && operand.kind != .Set_Literal {
-			diag.add(c.diags, e.pos, "cannot take the address of this expression")
+diag.add(c.diags, e.pos, "cannot take the address of this expression")
 			return nil
 		}
 		if operand.kind == .Index && types.kind_of(&c.program.types, operand.left.type) == .Map {
@@ -6586,7 +6602,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if matches == 0 {
 				diag.add(c.diags, e.pos, "unknown implicit selector '.%s'", e.name)
 			} else {
-				diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
+diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			}
 			return nil
 		}
@@ -6922,7 +6938,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			} else if types.kind_of(&c.program.types, c.expected_type) == .Multi_Pointer {
 				result_type = c.expected_type
 			} else {
-				diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", type_name(&c.program.types, base.type))
+diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", type_name(&c.program.types, base.type))
 				return nil
 			}
 		case .Pointer:
@@ -7563,7 +7579,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		has_group_templates := false
 		if c.proc_groups != nil {
 			for &g in c.proc_groups^ {
-				if g.name == e.name || same_base_name(g.name, e.name) {
+				if g.name == e.name || (!strings_contains(e.name, "$") && same_base_name(g.name, e.name)) {
 					for gm in g.members {
 						if gm < 0 {
 							has_group_templates = true
@@ -7586,7 +7602,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			if c.proc_groups != nil {
 				for &g in c.proc_groups^ {
-					if g.name == e.name || same_base_name(g.name, e.name) {
+					if g.name == e.name || (!strings_contains(e.name, "$") && same_base_name(g.name, e.name)) {
 						for gm in g.members {
 							if gm < 0 {
 								append(&cand_tidxs, -gm - 1)
@@ -7629,8 +7645,24 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				if !tmpl.decl.variadic && (len(e.args) < required_params || len(e.args) > decl_value_params) {
 					continue
 				}
-				if tmpl.decl.variadic && len(e.args) < len(tmpl.decl.params) {
-					continue
+				if tmpl.decl.variadic {
+					req_var := 0
+					for dpv in tmpl.decl.params {
+						if dpv.variadic { break }
+						if dpv.default_expr == nil && !(len(dpv.name) > 0 && dpv.name[0] == '$') { req_var += 1 }
+					}
+					if len(e.args) < req_var {
+						continue
+					}
+				}
+				{
+					has_spread_c := false
+					for sa_c in e.args {
+						if sa_c.kind == .Spread { has_spread_c = true }
+					}
+					if has_spread_c && !tmpl.decl.variadic {
+						continue
+					}
 				}
 				bounds := make([]types.ID, len(tmpl.poly_names))
 				defer delete(bounds)
@@ -7803,7 +7835,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 							diag.destroy(&scratch_cp)
 						}
 					}
-					if !infer_poly_from_type(c, tmpl, param.type_expr, checked_args[arg_cursor].type, bounds, &int_bounds) {
+					infer_arg_type := checked_args[arg_cursor].type
+					if checked_args[arg_cursor].kind == .Spread && (types.kind_of(&c.program.types, infer_arg_type) == .Slice || types.kind_of(&c.program.types, infer_arg_type) == .Dynamic) {
+						infer_arg_type = types.elem_of(&c.program.types, infer_arg_type)
+					}
+					if !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds) {
 						infer_ok = false
 						break
 					}
@@ -7871,7 +7907,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				group_has_plain := false
 				if c.proc_groups != nil {
 					for &g2 in c.proc_groups^ {
-						if g2.name == e.name || same_base_name(g2.name, e.name) {
+						if g2.name == e.name || (!strings_contains(e.name, "$") && same_base_name(g2.name, e.name)) {
 							for gm2 in g2.members {
 								if gm2 >= 0 {
 									group_has_plain = true
@@ -7881,7 +7917,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					}
 				}
 				if !group_has_plain {
-					diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.name)
+diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.name)
 					return nil
 				}
 			} else {
@@ -7927,7 +7963,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		group_members: [dynamic]int = nil
 		if c.proc_groups != nil {
 			for &g in c.proc_groups^ {
-				if g.name == e.name || same_base_name(g.name, e.name) {
+				if g.name == e.name || (!strings_contains(e.name, "$") && same_base_name(g.name, e.name)) {
 					group_members = g.members
 					break
 				}
@@ -9684,7 +9720,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		for ai in 0 ..< len(e.args) {
 			if e.args[ai].kind == .Spread {
 				if !internal_variadic {
-					diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for internal variadic procedures")
+diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for internal variadic procedures")
 					return nil
 				}
 				if spread_ai >= 0 || len(extra_args) > 0 {
@@ -9941,6 +9977,7 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 	out := make([]^checked.Stmt, len(ast_stmts))
 	ok := true
 	for s, i in ast_stmts {
+		nd_silent := len(c.diags.items)
 		cs, cs_ok := check_stmt(c, s)
 		if !cs_ok {
 			ok = false
@@ -10003,6 +10040,9 @@ Multi_RHS :: struct {
 	callee: int,
 	return_types: []types.ID,
 	assert_target: types.ID,
+	is_or_return: bool,
+	or_err_index: int,
+	err_type: types.ID,
 }
 
 @(private)
@@ -10067,8 +10107,42 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 			exprs[0] = probe
 			return Multi_RHS{exprs = exprs}, true
 		}
-		diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got 1", label, count)
+diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got 1", label, count)
 		return {}, false
+	}
+	if len(ast_list) == 1 && ast_list[0].kind == .Or_Return {
+		checked_or := check_expr(c, ast_list[0], false)
+		if checked_or == nil || checked_or.left == nil {
+			return {}, false
+		}
+		call_expr_mo := checked_or.left
+		callee_count_mo := call_return_count(c, call_expr_mo)
+		if callee_count_mo != count + 1 {
+			diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got 1", label, count)
+			return {}, false
+		}
+		exprs_mo := make([]^checked.Expr, 1)
+		exprs_mo[0] = call_expr_mo
+		rt_types_mo: []types.ID = nil
+		assert_target_mo := types.INVALID
+		callee_field_mo := call_expr_mo.callee
+		if call_expr_mo.kind == .Make && call_expr_mo.or_index == 1 {
+			callee_field_mo = -3
+			rt_types_mo = make([]types.ID, 2)
+			rt_types_mo[0] = call_expr_mo.type
+			rt_types_mo[1] = types.RAWPTR
+		} else if call_expr_mo.kind == .Overflow_Op {
+			callee_field_mo = -4
+			rt_types_mo = make([]types.ID, 2)
+			rt_types_mo[0] = call_expr_mo.type
+			rt_types_mo[1] = types.BOOL
+		} else if call_expr_mo.kind == .Type_Assert {
+			callee_field_mo = -2
+			assert_target_mo = call_expr_mo.type
+		} else if call_expr_mo.callee < 0 {
+			rt_types_mo = types.proc_data(&c.program.types, call_expr_mo.left.type).returns[:]
+		}
+		return Multi_RHS{exprs = exprs_mo, is_call_spread = true, callee = callee_field_mo, return_types = rt_types_mo, assert_target = assert_target_mo, is_or_return = true, or_err_index = checked_or.or_index, err_type = call_return_type_at(c, call_expr_mo, callee_count_mo - 1)}, true
 	}
 	if len(ast_list) == 1 && (ast_list[0].kind == .Call || ast_list[0].kind == .Type_Assert) {
 		checked_call := check_expr_impl(c, ast_list[0], false, true)
@@ -10113,7 +10187,7 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 		return Multi_RHS{exprs = exprs}, true
 	}
 	if len(ast_list) != count {
-		diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got %d", label, count, len(ast_list))
+diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got %d", label, count, len(ast_list))
 		return {}, false
 	}
 	exprs := make([]^checked.Expr, count)
@@ -10390,6 +10464,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			s := new_stmt(c, .Init_Locals, stmt.pos)
 			s.locals = local_indices
 			s.exprs = rhs.exprs
+			if rhs.is_or_return { s.or_err_index = rhs.or_err_index }
 			return s, true
 		}
 
@@ -10549,7 +10624,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				lhs_type := lhs_checked[i].type
 				if rhs.is_call_spread {
 					if value_type != lhs_type {
-						diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, value_type), type_name(&c.program.types, lhs_type))
+diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, value_type), type_name(&c.program.types, lhs_type))
 						return nil, false
 					}
 				} else if !coerce_expr(c, rhs.exprs[i], lhs_type) {
@@ -10561,6 +10636,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			s.lhs_list = lhs_checked
 			s.exprs = rhs.exprs
 			s.assign_op = .Set
+			if rhs.is_or_return { s.or_err_index = rhs.or_err_index }
 			return s, true
 		}
 		lhs := check_expr(c, stmt.lhs, false)
@@ -10568,6 +10644,12 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			return nil, false
 		}
 		if !is_lvalue(lhs) {
+if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ident && stmt.lhs.left.name == "context" {
+				if stmt.expr != nil {
+					_ = check_expr(c, stmt.expr, false)
+				}
+				return new_stmt(c, .Block, stmt.pos), true
+			}
 			diag.add(c.diags, stmt.lhs.pos, "expression is not assignable")
 			return nil, false
 		}
@@ -10619,7 +10701,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			return s, true
 		}
 		saved_expected3 := c.expected_type
-		c.expected_type = types.INVALID
+		c.expected_type = lhs.type if stmt.assign_op == .Set else types.INVALID
 		if stmt.assign_op == .Set {
 			convert_brace_literal(c, stmt.expr, lhs.type)
 		}
@@ -10643,9 +10725,22 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			lhs.args = nil
 			s.lhs = lhs
 		}
+		if stmt.assign_op == .Set && lhs.kind == .Deref && types.kind_of(&c.program.types, lhs.type) == .Array && types.elem_of(&c.program.types, lhs.type) == rhs.type && rhs.type != lhs.type {
+			arr_n := types.info_of(&c.program.types, lhs.type).array_len
+			lit := new_expr(c)
+			lit.kind = .Array_Literal
+			lit.pos = stmt.pos
+			lit.type = lhs.type
+			lit.args = make([]^checked.Expr, arr_n)
+			for bi in 0 ..< arr_n {
+				lit.args[bi] = rhs
+			}
+			rhs = lit
+			s.expr = rhs
+		}
 		if stmt.assign_op == .Set {
 			if !coerce_expr(c, rhs, lhs.type) {
-				diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, rhs.type), type_name(&c.program.types, lhs.type))
+diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, rhs.type), type_name(&c.program.types, lhs.type))
 				return nil, false
 			}
 		} else {
@@ -10681,12 +10776,23 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			if types.is_integer(&c.program.types, lhs.type) && rhs.type == types.INT && is_const_int_expr(rhs) {
 				if !coerce_expr(c, rhs, lhs.type) { rhs.type = lhs.type }
 			}
+			if types.is_integer(&c.program.types, lhs.type) && rhs.type == types.INT && lhs.type != types.INT && rhs.kind != .Int_Literal {
+				saved_rhsc := rhs^
+				boxed_rhsc := new_expr(c)
+				boxed_rhsc^ = saved_rhsc
+				rhs.kind = .Conversion
+				rhs.type = lhs.type
+				rhs.left = boxed_rhsc
+				rhs.right = nil
+				rhs.args = nil
+				s.expr = rhs
+			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
 			simd_elem3 := types.elem_of(&c.program.types, lhs.type) if types.is_simd(&c.program.types, lhs.type) else types.INVALID
 			is_simd_compound := types.is_simd(&c.program.types, lhs.type) && lhs.type == rhs.type && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && (types.is_float(&c.program.types, simd_elem3) || types.is_integer(&c.program.types, simd_elem3)) || (stmt.assign_op == .Quo && types.is_float(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot) && types.is_integer(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, simd_elem3) == .Bool))
-			valid_operand := (lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound)) || ((stmt.assign_op == .Shl || stmt.assign_op == .Shr) && types.is_integer(&c.program.types, lhs.type) && types.is_integer(&c.program.types, rhs.type))
+			valid_operand := (lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound)) || ((stmt.assign_op == .Shl || stmt.assign_op == .Shr) && types.is_integer(&c.program.types, lhs.type) && types.is_integer(&c.program.types, rhs.type))
 			if !valid_operand {
-				diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
+diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
 				return nil, false
 			}
 		}
@@ -10742,8 +10848,11 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				if expr != nil && expr.kind == .Call {
 					callee_count := call_return_count(c, expr)
 					if callee_count > 1 {
-						diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns 1 value, call returns %d value(s)", callee_count)
-						return nil, false
+						callee_opt_ok := expr.callee >= 0 && expr.callee < len(c.program.procs) && c.program.procs[expr.callee].optional_ok
+						if !callee_opt_ok {
+							diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns 1 value, call returns %d value(s)", callee_count)
+							return nil, false
+						}
 					}
 				}
 			} else {
@@ -11047,11 +11156,20 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			iter_decl := synth_stmt(.Var_Decl, pos)
 			iter_decl.name = iter_name
 			iter_decl.name_pos = pos
+			coll_temp_name := ""
 			if stmt.iter_ref {
 				addr_decl := new(ast.Expr)
 				addr_decl.kind = .Address_Of
 				addr_decl.pos = pos
 				addr_decl.left = stmt.expr
+				if stmt.expr.kind != .Ident && stmt.expr.kind != .Field && stmt.expr.kind != .Index && stmt.expr.kind != .Deref {
+					coll_temp_name = synth_name("__coll_", counter)
+					hidden_ident := new(ast.Expr)
+					hidden_ident.kind = .Ident
+					hidden_ident.pos = pos
+					hidden_ident.name = coll_temp_name
+					addr_decl.left = hidden_ident
+				}
 				iter_decl.expr = addr_decl
 			} else {
 				iter_decl.expr = stmt.expr
@@ -11170,9 +11288,20 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			loop.post = post
 			loop.body = loop_body
 			block := synth_stmt(.Block, pos)
-			block.body = make([]^ast.Stmt, 2)
-			block.body[0] = iter_decl
-			block.body[1] = loop
+			if coll_temp_name != "" {
+				coll_decl := synth_stmt(.Var_Decl, pos)
+				coll_decl.name = coll_temp_name
+				coll_decl.name_pos = pos
+				coll_decl.expr = stmt.expr
+				block.body = make([]^ast.Stmt, 3)
+				block.body[0] = coll_decl
+				block.body[1] = iter_decl
+				block.body[2] = loop
+			} else {
+				block.body = make([]^ast.Stmt, 2)
+				block.body[0] = iter_decl
+				block.body[1] = loop
+			}
 			return check_stmt(c, block)
 		}
 		diag.add(c.diags, stmt.pos, "cannot iterate over call returning %d values", nret)

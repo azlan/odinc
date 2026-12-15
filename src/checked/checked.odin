@@ -73,6 +73,8 @@ Stmt :: struct {
 	key_local: int,
 	value_local: int,
 	is_type_switch: bool,
+	// Enclosing-return index for multi-assign or_return (-1 = none).
+	or_err_index: int,
 	// Switch case bodies and case expressions (`expr` is the tag, if any).
 	cases: []Switch_Case,
 }
