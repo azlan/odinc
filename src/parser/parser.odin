@@ -870,6 +870,13 @@ parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param
 		return params[:], true
 	}
 	for {
+		if peek(p).kind == .Dot_Dot {
+			advance(p)
+			if peek(p).kind == .Dot {
+				advance(p)
+			}
+			break
+		}
 		if is_named_return_group_start(p) {
 			names := make([dynamic]lexer.Token, 0, 2)
 			first := advance(p)
@@ -938,7 +945,7 @@ parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param
 is_assignment_token :: proc(kind: lexer.Token_Kind) -> bool {
 	#partial switch kind {
 	case .Assign, .Plus_Equals, .Minus_Equals, .Star_Equals, .Slash_Equals, .Percent_Equals,
-	     .Amp_Equals, .Pipe_Equals, .Caret_Equals, .Amp_Tilde_Equals, .Lt_Lt_Equals, .Gt_Gt_Equals, .AndAnd_Equals, .OrOr_Equals:
+	     .Amp_Equals, .Pipe_Equals, .Caret_Equals, .Amp_Tilde_Equals, .Lt_Lt_Equals, .Gt_Gt_Equals, .AndAnd_Equals, .OrOr_Equals, .Percent_Percent_Equals:
 		return true
 	}
 	return false
@@ -959,6 +966,7 @@ assign_op_from_token :: proc(kind: lexer.Token_Kind) -> (ast.Assign_Op, bool) {
 	case .Gt_Gt_Equals: return .Shr, true
 	case .AndAnd_Equals: return .LAnd, true
 	case .OrOr_Equals: return .LOr, true
+	case .Percent_Percent_Equals: return .Mod, true
 	case .Pipe_Equals:    return .Or, true
 	case .Caret_Equals:   return .Xor, true
 	}
@@ -1006,6 +1014,8 @@ is_binary_op :: proc(kind: lexer.Token_Kind) -> (op: ast.Binary_Op, prec: int, o
 		return .Quo, 9, true
 	case .Percent:
 		return .Rem, 9, true
+	case .Percent_Percent:
+		return .Mod, 9, true
 	case .Lt_Lt:
 		return .Shl, 9, true
 	case .Gt_Gt:
@@ -2148,29 +2158,15 @@ skip_where_clauses :: proc(p: ^Parser, file: ^source.File) {
 }
 
 @(private)
-parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast.Proc, ok: bool) {
-	pd.is_test = p.pending_is_test && !is_foreign
-	p.pending_is_test = false
-	prev_proc_name := p.cur_proc_name
-	p.cur_proc_name = text_of(file, peek(p))
-	defer p.cur_proc_name = prev_proc_name
-	name_tok := advance(p)
-	pd.name = text_of(file, name_tok)
-	pd.name_pos = name_tok.pos
-	pd.pos = name_tok.pos
-
-	if _, ok := expect(p, .Colon_Colon); !ok {
-		return pd, false
-	}
-	skip_directives(p)
+parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreign: bool) -> bool {
 	if _, ok := expect(p, .Kw_Proc); !ok {
-		return pd, false
+		return false
 	}
 	if peek(p).kind == .String_Lit {
 		conv_tok := advance(p)
 		decoded, decoded_ok := decode_string_literal(p, file, conv_tok)
 		if !decoded_ok {
-			return pd, false
+			return false
 		}
 		if string(decoded) == "contextless" {
 			pd.contextless = true
@@ -2178,7 +2174,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 		delete(decoded)
 	}
 	if _, ok := expect(p, .LParen); !ok {
-		return pd, false
+		return false
 	}
 
 	params := make([dynamic]ast.Param, 0, 4)
@@ -2205,18 +2201,18 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 				if !dollar_ok {
 					delete(dollar_names)
 					delete(params)
-					return pd, false
+					return false
 				}
 				if _, colon_ok := expect(p, .Colon); !colon_ok {
 					delete(dollar_names)
 					delete(params)
-					return pd, false
+					return false
 				}
 				constraint_te, constraint_ok := parse_type_expr(p, file)
 				if !constraint_ok {
 					delete(dollar_names)
 					delete(params)
-					return pd, false
+					return false
 				}
 				for peek(p).kind == .Slash {
 					advance(p)
@@ -2224,7 +2220,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 					if !next_ok {
 						delete(dollar_names)
 						delete(params)
-						return pd, false
+						return false
 					}
 					constraint_te = next_te
 				}
@@ -2246,7 +2242,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 			if !first_ok {
 				delete(names)
 				delete(params)
-				return pd, false
+				return false
 			}
 			append(&names, first)
 
@@ -2261,13 +2257,13 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 					fail(p, peek(p), "multiple parameters cannot share a default value")
 					delete(names)
 					delete(params)
-					return pd, false
+					return false
 				}
 				default_expr, default_ok := parse_expr(p, file)
 				if !default_ok {
 					delete(names)
 					delete(params)
-					return pd, false
+					return false
 				}
 				append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, default_expr = default_expr})
 				delete(names)
@@ -2275,7 +2271,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 				if _, colon_ok := expect(p, .Colon); !colon_ok {
 					delete(names)
 					delete(params)
-					return pd, false
+					return false
 				}
 				if peek(p).kind == .Dot_Dot {
 					advance(p)
@@ -2283,19 +2279,19 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 						fail(p, peek(p), "variadic parameter must have a single name")
 						delete(names)
 						delete(params)
-						return pd, false
+						return false
 					}
 					if pd.variadic {
 						fail(p, peek(p), "multiple variadic parameters are not allowed")
 						delete(names)
 						delete(params)
-						return pd, false
+						return false
 					}
 					variadic_elem, variadic_elem_ok := parse_type_expr(p, file)
 					if !variadic_elem_ok {
 						delete(names)
 						delete(params)
-						return pd, false
+						return false
 					}
 					pd.variadic = true
 					append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = variadic_elem, variadic = true})
@@ -2313,7 +2309,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 				if !type_ok {
 					delete(names)
 					delete(params)
-					return pd, false
+					return false
 				}
 				default_expr: ^ast.Expr = nil
 				if peek(p).kind == .Assign {
@@ -2322,13 +2318,13 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 						fail(p, peek(p), "multiple parameters cannot share a default value")
 						delete(names)
 						delete(params)
-						return pd, false
+						return false
 					}
 					dexpr, dexpr_ok := parse_expr(p, file)
 					if !dexpr_ok {
 						delete(names)
 						delete(params)
-						return pd, false
+						return false
 					}
 					default_expr = dexpr
 				}
@@ -2356,7 +2352,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 
 	if _, ok := expect(p, .RParen); !ok {
 		delete(params)
-		return pd, false
+		return false
 	}
 
 	if _, arrow_ok := expect_opt(p, .Arrow); arrow_ok {
@@ -2364,14 +2360,14 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 			returns, returns_ok := parse_return_list_params(p, file)
 			if !returns_ok {
 				delete(params)
-				return pd, false
+				return false
 			}
 			pd.returns = returns
 		} else {
 			rt_expr, rt_ok := parse_type_expr(p, file)
 			if !rt_ok {
 				delete(params)
-				return pd, false
+				return false
 			}
 			pd.return_type = rt_expr
 		}
@@ -2383,21 +2379,21 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	if is_foreign {
 		if _, ok := expect(p, .Minus); !ok {
 			delete(params)
-			return pd, false
+			return false
 		}
 		if _, ok := expect(p, .Minus); !ok {
 			delete(params)
-			return pd, false
+			return false
 		}
 		marker, marker_ok := expect(p, .Minus)
 		if !marker_ok {
 			delete(params)
-			return pd, false
+			return false
 		}
 		pd.is_foreign = true
 		pd.params = params[:]
 		pd.end_pos = marker.pos
-		return pd, true
+		return true
 	}
 
 	if peek(p).kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus {
@@ -2408,18 +2404,38 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 		pd.is_stub = !is_foreign
 		pd.params = params[:]
 		pd.end_pos = marker.pos
-		return pd, true
+		return true
 	}
 
 	body, close_pos, body_ok := parse_block(p, file)
 	if !body_ok {
 		delete(params)
-		return pd, false
+		return false
 	}
 	pd.params = params[:]
 	pd.body = body
 	pd.end_pos = close_pos
-	return pd, true
+	return true
+}
+
+@(private)
+parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast.Proc, ok: bool) {
+	pd.is_test = p.pending_is_test && !is_foreign
+	p.pending_is_test = false
+	prev_proc_name := p.cur_proc_name
+	p.cur_proc_name = text_of(file, peek(p))
+	defer p.cur_proc_name = prev_proc_name
+	name_tok := advance(p)
+	pd.name = text_of(file, name_tok)
+	pd.name_pos = name_tok.pos
+	pd.pos = name_tok.pos
+
+	if _, ok := expect(p, .Colon_Colon); !ok {
+		return pd, false
+	}
+	skip_directives(p)
+	ok_tail := parse_proc_tail(p, file, &pd, is_foreign)
+	return pd, ok_tail
 }
 
 @(private)
@@ -2598,7 +2614,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		return new_stmt(p, .Block, tok.pos), true
 	}
 
-	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon && (p.tokens[p.at + 2].kind == .Kw_For || p.tokens[p.at + 2].kind == .Kw_Switch || p.tokens[p.at + 2].kind == .Kw_If) {
+	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon && (p.tokens[p.at + 2].kind == .Kw_For || p.tokens[p.at + 2].kind == .Kw_Switch || p.tokens[p.at + 2].kind == .Kw_If || p.tokens[p.at + 2].kind == .LBrace) {
 		label_tok := advance(p)
 		advance(p) // ':'
 		inner, inner_ok := parse_stmt(p, file)
@@ -4565,6 +4581,25 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			return nil, false
 		}
 		return expr, true
+
+	case .Kw_Proc:
+	{
+		lit_pd: ast.Proc
+		lit_pd.pos = tok.pos
+		lit_pd.name_pos = tok.pos
+		if !parse_proc_tail(p, file, &lit_pd, false) {
+			return nil, false
+		}
+		p.nested_counter += 1
+		path_hash := u64(5381)
+		for i in 0 ..< len(file.path) {
+			path_hash = path_hash * 33 + u64(file.path[i])
+		}
+		mangled := fmt.aprintf("__odinc_literal_%d_%d", path_hash, p.nested_counter)
+		lit_pd.name = mangled
+		append(&p.nested_procs, lit_pd)
+		return make_ident_expr(mangled, tok.pos), true
+	}
 
 	case .Hash:
 		start_tok := peek(p)

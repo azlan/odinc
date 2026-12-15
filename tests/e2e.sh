@@ -4418,6 +4418,22 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run modulo_operator 42 'package main
+main :: proc() -> int {
+	if (7 %% 3) != 1 { return 1 }
+	if (-7 %% 3) != 2 { return 2 }
+	if (7 %% -3) != -2 { return 3 }
+	if (-7 %% -3) != -1 { return 4 }
+	x := 17
+	x %%= 5
+	if x != 2 { return 5 }
+	y := -7.5 %% 2.0
+	if y != 0.5 { return 6 }
+	z := 7.5 %% -2.0
+	if z != -0.5 { return 7 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

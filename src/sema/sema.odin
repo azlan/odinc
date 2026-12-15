@@ -657,7 +657,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 
 		switch e.binary_op {
-		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr:
+		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr, .Mod:
 			if e.binary_op == .Add && left.type == types.STRING && right.type == types.STRING {
 				concatenated := make([]u8, len(left.string_bytes) + len(right.string_bytes))
 				copy(concatenated, left.string_bytes)
@@ -709,7 +709,21 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a | b)}, true
 				case .Xor:
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a ~ b)}, true
-				case .Quo, .Rem:
+								case .Mod:
+					if b == 0 {
+						diag.add(env.diags, e.pos, "division by zero in constant expression")
+						return {}, false
+					}
+					raw := a % b
+					if signed {
+						sraw := i64(a) % i64(b)
+						if sraw != 0 && ((sraw < 0) != (i64(b) < 0)) {
+							sraw += i64(b)
+						}
+						raw = u64(sraw)
+					}
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, raw)}, true
+case .Quo, .Rem:
 					raw: u64
 					if signed {
 						sb := i64(b)
@@ -756,6 +770,25 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						return {}, false
 					}
 					return Const_Value{type = left.type, float_value = left.float_value / right.float_value}, true
+				case .Mod:
+					if right.float_value == 0.0 {
+						diag.add(env.diags, e.pos, "division by zero in constant expression")
+						return {}, false
+					}
+					{
+						q := left.float_value / right.float_value
+						t: f64
+						if q >= 0 {
+							t = f64(u64(q))
+						} else {
+							t = -f64(u64(-q))
+						}
+						r := left.float_value - t * right.float_value
+						if r != 0.0 && ((r < 0) != (right.float_value < 0)) {
+							r += right.float_value
+						}
+						return Const_Value{type = left.type, float_value = r}, true
+					}
 				case .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr, .Not_In:
 					diag.add(env.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
 					return {}, false
@@ -3941,6 +3974,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			out.type = left.type
+		case .Mod:
+			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type)) {
+				diag.add(c.diags, e.pos, "operator requires matching numeric operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+				return nil
+			}
+			out.type = left.type
 		case .Rem, .And, .Or, .Xor, .AndNot:
 			is_bitset_op := types.kind_of(&c.program.types, left.type) == .Bit_Set && left.type == right.type && e.binary_op != .Rem
 			simd_elem2 := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
@@ -6401,6 +6440,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				case .Shr: bin.binary_op = .Shr
 				case .LAnd: bin.binary_op = .LAnd
 				case .LOr: bin.binary_op = .LOr
+				case .Mod: bin.binary_op = .Mod
 				case: bin.binary_op = .Add
 				}
 				bin.left = lhs
@@ -7148,7 +7188,12 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 
 	case .Block:
 		s := new_stmt(c, .Block, stmt.pos)
+		s.label = stmt.label
+		push_switch_label(c, stmt.label)
+		c.break_depth += 1
 		body, body_ok := check_block(c, stmt.body)
+		c.break_depth -= 1
+		pop_switch_label(c, stmt.label)
 		if !body_ok {
 			return nil, false
 		}

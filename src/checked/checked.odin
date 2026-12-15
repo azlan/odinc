@@ -7,8 +7,8 @@ import "../types"
 // code; it exists only for one procedure at a time and is discarded after emission.
 
 Unary_Op :: enum { Neg, Not, Complement }
-Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In, AndNot, Shl, Shr, Not_In }
-Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr }
+Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In, AndNot, Shl, Shr, Not_In, Mod }
+Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }
 
 Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, Nil_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal, Conversion, Assert, Panic, Transmute, Proc_Value, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Type_Of, Set_Literal, Imaginary_Literal, Component, Append, Pop, Clear, Cap, Make, New_Alloc, Free, Swizzle, Shuffle, Mem_Copy, Mem_Zero, Mem_Move, Mem_Compare, Ternary, Variadic_Pack, Spread, Caller_Location, Min_Max, Range_Expr }
 

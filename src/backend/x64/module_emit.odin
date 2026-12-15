@@ -1253,7 +1253,8 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
-emit_compound_op :: proc(e: ^Emitter, op: checked.Assign_Op, kind: types.Kind) {
+emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Kind) {
+	e := &p.m.e
 	// rax = lhs value, rcx = rhs value; result in rax.
 	if kind == .Bit_Set {
 		#partial switch op {
@@ -1301,6 +1302,26 @@ emit_compound_op :: proc(e: ^Emitter, op: checked.Assign_Op, kind: types.Kind) {
 			div_r64(e, .RCX)
 		}
 		mov_r64_r64(e, .RAX, .RDX)
+		emit_normalize_rax(e, kind)
+	case .Mod:
+		if signed {
+			cqo(e)
+			idiv_r64(e, .RCX)
+		} else {
+			xor_r32_r32(e, .RDX, .RDX)
+			div_r64(e, .RCX)
+		}
+		mov_r64_r64(e, .RAX, .RDX)
+		{
+			cmp_done := new_label(p)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, cmp_done)
+			mov_r64_r64(e, .RDX, .RAX)
+			xor_r64_r64(e, .RDX, .RCX)
+			emit_jcc(p, .GE, cmp_done)
+			add_r64_r64(e, .RAX, .RCX)
+			bind_label(p, cmp_done)
+		}
 		emit_normalize_rax(e, kind)
 	case .And:
 		and_r64_r64(e, .RAX, .RCX)
@@ -2433,6 +2454,50 @@ emit_float_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	#partial switch expr.binary_op {
 	case .Add, .Sub, .Mul, .Quo:
 		emit_float_arith_op(e, expr.binary_op, kind)
+	case .Mod:
+		if kind == .F64 {
+			movq_r64_xmm(e, .RAX, .XMM0)
+			push_rax(p)
+			divsd_xmm_xmm(e, .XMM0, .XMM1)
+			cvttsd2si_r64_xmm(e, .RAX, .XMM0)
+			cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+			mulsd_xmm_xmm(e, .XMM0, .XMM1)
+			pop_reg(p, .RCX)
+			movq_xmm_r64(e, .XMM2, .RCX)
+			subsd_xmm_xmm(e, .XMM2, .XMM0)
+			mod_done := new_label(p)
+			movq_r64_xmm(e, .RAX, .XMM2)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, mod_done)
+			movq_r64_xmm(e, .RDX, .XMM1)
+			xor_r64_r64(e, .RAX, .RDX)
+			emit_jcc(p, .GE, mod_done)
+			addsd_xmm_xmm(e, .XMM2, .XMM1)
+			bind_label(p, mod_done)
+			movq_r64_xmm(e, .RAX, .XMM2)
+			movq_xmm_r64(e, .XMM0, .RAX)
+		} else {
+			movd_r32_xmm(e, .RAX, .XMM0)
+			push_rax(p)
+			divss_xmm_xmm(e, .XMM0, .XMM1)
+			cvttss2si_r64_xmm(e, .RAX, .XMM0)
+			cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+			mulss_xmm_xmm(e, .XMM0, .XMM1)
+			pop_reg(p, .RCX)
+			movd_xmm_r32(e, .XMM2, .RCX)
+			subss_xmm_xmm(e, .XMM2, .XMM0)
+			mod_done := new_label(p)
+			movd_r32_xmm(e, .RAX, .XMM2)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, mod_done)
+			movd_r32_xmm(e, .RDX, .XMM1)
+			xor_r64_r64(e, .RAX, .RDX)
+			emit_jcc(p, .GE, mod_done)
+			addss_xmm_xmm(e, .XMM2, .XMM1)
+			bind_label(p, mod_done)
+			movd_r32_xmm(e, .RAX, .XMM2)
+			movd_xmm_r32(e, .XMM0, .RAX)
+		}
 	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 		if kind == .F32 {
 			ucomiss_xmm_xmm(e, .XMM0, .XMM1)
@@ -3862,7 +3927,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_expr(p, expr.right)
 			bind_label(p, end)
 
-		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr,
+		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr, .Mod,
 		     .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 			emit_expr(p, expr.left)
 			push_rax(p)
@@ -3899,6 +3964,26 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					div_r64(e, .RCX)
 				}
 				mov_r64_r64(e, .RAX, .RDX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+			case .Mod:
+				if int_signed {
+					cqo(e)
+					idiv_r64(e, .RCX)
+				} else {
+					xor_r32_r32(e, .RDX, .RDX)
+					div_r64(e, .RCX)
+				}
+				mov_r64_r64(e, .RAX, .RDX)
+				{
+					mod_done := new_label(p)
+					test_r64_r64(e, .RAX, .RAX)
+					emit_jcc(p, .E, mod_done)
+					mov_r64_r64(e, .RDX, .RAX)
+					xor_r64_r64(e, .RDX, .RCX)
+					emit_jcc(p, .GE, mod_done)
+					add_r64_r64(e, .RAX, .RCX)
+					bind_label(p, mod_done)
+				}
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .And:
 				and_r64_r64(e, .RAX, .RCX)
@@ -4270,7 +4355,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				mov_r64_r64(e, .RCX, .RAX)
 				pop_reg(p, .RAX) // old value
 				lhs_kind := types.kind_of(&p.m.program.types, stmt.lhs.type)
-				emit_compound_op(e, stmt.assign_op, lhs_kind)
+				emit_compound_op(p, stmt.assign_op, lhs_kind)
 				if lhs_kind == .Bit_Set {
 					emit_mask_bits(p, stmt.lhs.type)
 				}
@@ -4384,11 +4469,19 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		append(&p.defers, stmt)
 
 	case .Block:
+		block_end := new_label(p)
+		if stmt.label != "" {
+			append(&p.loops, Loop_Target{break_label = block_end, continue_label = -1, defer_mark = len(p.defers), is_switch = true, label = stmt.label})
+		}
 		mark := len(p.defers)
 		for s in stmt.body {
 			emit_stmt(p, s)
 		}
 		emit_and_pop_defers(p, mark)
+		if stmt.label != "" {
+			resize(&p.loops, len(p.loops) - 1)
+			bind_label(p, block_end)
+		}
 
 	case .If:
 		else_label := new_label(p)
