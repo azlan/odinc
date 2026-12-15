@@ -5950,7 +5950,12 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		for c, i in stmt.cases {
 			bind_label(p, body_labels[i])
 			if c.bound_local >= 0 && stmt.switch_base != nil {
-				if c.is_default {
+				if c.bound_ref {
+					emit_expr(p, stmt.switch_base)
+					if types.kind_of(&p.m.program.types, stmt.switch_base.type) != .Union {
+						mov_r64_m64(e, .RAX, .RAX, 0)
+					}
+				} else if c.is_default {
 					emit_expr(p, stmt.switch_base)
 				} else {
 					emit_expr(p, stmt.switch_base)

@@ -6321,7 +6321,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 	case .Char_Literal:
 		out := new_expr(c)
 		out.kind = .Int_Literal
-		out.type = types.U8
+		out.type = types.I32
 		out.pos = e.pos
 		out.int_value = e.int_value
 		return out
@@ -13124,9 +13124,14 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 			bound_pushed := false
 			if stmt.switch_var != "" {
 				bound_idx := len(c.procedure.locals)
-				append(&c.procedure.locals, checked.Local{name = stmt.switch_var, type = bound_type, pos = stmt.switch_var_pos})
+				local_bound_type := bound_type
+				if stmt.iter_ref && bound_type != types.INVALID {
+					local_bound_type = types.add_pointer(&c.program.types, bound_type)
+				}
+				append(&c.procedure.locals, checked.Local{name = stmt.switch_var, type = local_bound_type, pos = stmt.switch_var_pos, is_ref = stmt.iter_ref})
 				cc.bound_local = bound_idx
-				cc.bound_type = bound_type
+				cc.bound_type = local_bound_type
+				cc.bound_ref = stmt.iter_ref
 				scopes_push(&c.scopes)
 				scopes_declare(&c.scopes, stmt.switch_var, bound_idx)
 				bound_pushed = true

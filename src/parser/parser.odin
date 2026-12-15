@@ -4586,6 +4586,14 @@ for_header_has_semicolon :: proc(p: ^Parser) -> bool {
 @(private)
 parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^ast.Stmt, bool) {
 	s := new_stmt(p, .Switch, switch_pos)
+	if peek(p).kind == .Amp && peek_next(p).kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 2].kind == .Kw_In {
+		advance(p)
+		var_tok := advance(p)
+		advance(p) // in
+		s.iter_ref = true
+		s.switch_var = text_of(file, var_tok)
+		s.switch_var_pos = var_tok.pos
+	}
 	if peek(p).kind == .Ident && peek_next(p).kind == .Kw_In {
 		var_tok := advance(p)
 		advance(p) // in

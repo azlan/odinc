@@ -46,6 +46,7 @@ Switch_Case :: struct {
 	is_default: bool,
 	bound_local: int,
 	bound_type: types.ID,
+	bound_ref: bool,
 	has_fallthrough: bool,
 }
 
