@@ -1384,6 +1384,67 @@ find_proc :: proc(program: ^checked.Program, name: string) -> int {
 }
 
 @(private)
+count_procs_named :: proc(program: ^checked.Program, name: string) -> int {
+	n := 0
+	for &pd in program.procs {
+		if pd.name == name {
+			n += 1
+		}
+	}
+	return n
+}
+
+@(private)
+arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int {
+	if arg.type == want {
+		return 0
+	}
+	if arg.kind == .Nil_Literal {
+		wk := types.kind_of(&c.program.types, want)
+		if wk == .Pointer || wk == .Multi_Pointer || wk == .Slice || wk == .String || wk == .CString || wk == .Procedure || wk == .Rawptr || wk == .Any {
+			return 1
+		}
+		return -1
+	}
+	if types.kind_of(&c.program.types, want) == .Any {
+		return 2
+	}
+	if arg.kind == .Int_Literal && arg.type == types.INT {
+		if types.is_integer(&c.program.types, want) && int_literal_fits_type(&c.program.types, arg.int_value, want) {
+			return 1
+		}
+		if types.is_float(&c.program.types, want) {
+			return 1
+		}
+		if types.is_enum(&c.program.types, want) {
+			return 1
+		}
+		return -1
+	}
+	if magnitude, is_neg := negative_int_literal_magnitude(arg); is_neg {
+		if types.is_integer(&c.program.types, want) && negative_literal_fits_type(&c.program.types, magnitude, want) {
+			return 1
+		}
+		return -1
+	}
+	if arg.kind == .Float_Literal && types.is_float(&c.program.types, want) {
+		return 1
+	}
+	if arg.kind == .String_Literal && (want == types.STRING || want == types.CSTRING) {
+		return 1
+	}
+	if types.kind_of(&c.program.types, want) == .Procedure && types.kind_of(&c.program.types, arg.type) == .Procedure && same_proc_signature(&c.program.types, arg.type, want) {
+		return 1
+	}
+	if types.kind_of(&c.program.types, want) == .Multi_Pointer && arg.kind == .Address_Of && types.kind_of(&c.program.types, arg.type) == .Pointer && types.elem_of(&c.program.types, want) == types.elem_of(&c.program.types, arg.type) {
+		return 1
+	}
+	// Distinct/enum integer literals handled above via fits checks on the
+	// underlying kind; exact-type matches returned at the top.
+	return -1
+}
+
+@(private)
 proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) -> types.ID {
 	params := make([dynamic]types.ID, 0, cp.param_count)
 	defer delete(params)
@@ -2070,6 +2131,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 
+		if count_procs_named(c.program, e.name) > 1 {
+			diag.add(c.diags, e.pos, "ambiguous procedure group '%s' used as a value", e.name)
+			return nil
+		}
 		if pi := find_proc(c.program, e.name); pi >= 0 {
 			out := new_expr(c)
 			out.kind = .Proc_Value
@@ -2655,6 +2720,68 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 		}
 		callee_index := find_proc(c.program, e.name)
+		if callee_index >= 0 && count_procs_named(c.program, e.name) > 1 {
+			// Overload resolution: score candidates against checked arguments.
+			checked_args := make([]^checked.Expr, len(e.args))
+			defer delete(checked_args)
+			args_ok := true
+			for a, i in e.args {
+				ca := check_expr(c, a, false)
+				if ca == nil {
+					args_ok = false
+					break
+				}
+				checked_args[i] = ca
+			}
+			if !args_ok {
+				return nil
+			}
+			best := -1
+			best_score := 1 << 30
+			tied := false
+			for ci in 0 ..< len(c.program.procs) {
+				cand := &c.program.procs[ci]
+				if cand.name != e.name {
+					continue
+				}
+				if cand.is_variadic {
+					if len(e.args) < cand.param_count {
+						continue
+					}
+				} else if len(e.args) != cand.param_count {
+					continue
+				}
+				score := 0
+				ok_cand := true
+				for i in 0 ..< cand.param_count {
+					sc := arg_compat_score(c, checked_args[i], cand.locals[i].type)
+					if sc < 0 {
+						ok_cand = false
+						break
+					}
+					score += sc
+				}
+				if !ok_cand {
+					continue
+				}
+				if score < best_score {
+					best_score = score
+					best = ci
+					tied = false
+				} else if score == best_score {
+					tied = true
+				}
+			}
+			if best < 0 {
+				diag.add(c.diags, e.pos, "no overload of '%s' accepts %d argument(s) of the given types", e.name, len(e.args))
+				return nil
+			}
+			if tied {
+				diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
+				return nil
+			}
+			callee_index = best
+		}
 		if callee_index < 0 && e.name == "typeid_of" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'typeid_of' expects exactly 1 argument, got %d", len(e.args))
@@ -3960,9 +4087,28 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	// Top-level names are unique across procedures, constants, and globals.
 	names := make([dynamic]Name_Entry)
 	defer delete(names)
+	main_count := 0
 	for &apd in file.procs {
-		if !register_top_name(&names, apd.name, apd.name_pos, diags) {
-			valid = false
+		if apd.name == "main" {
+			main_count += 1
+			if main_count > 1 {
+				diag.add(diags, apd.name_pos, "duplicate top-level name 'main'")
+				valid = false
+			}
+		}
+		// Duplicate procedure names form overload groups; conflicts with
+		// non-procedure top-level names are rejected below when those names
+		// are registered (register_top_name sees proc names already present,
+		// so only register each proc name once here).
+		seen_proc_name := false
+		for n in names {
+			if n.name == apd.name {
+				seen_proc_name = true
+				break
+			}
+		}
+		if !seen_proc_name {
+			append(&names, Name_Entry{name = apd.name, pos = apd.name_pos})
 		}
 	}
 	for &cd in file.consts {

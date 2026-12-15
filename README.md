@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 298 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 301 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -115,6 +115,9 @@ EOF
 - `nil` literals coerced in typed contexts to pointers, slices, strings, and
   cstrings (including aggregate fields, args/returns, assignments, and `==`/`!=`
   nil comparisons for pointer/slice/string/cstring values).
+- Procedure overload groups: multiple procedures may share a name and are
+  selected by arity and argument-type compatibility (ambiguous calls and
+  ambiguous group values are diagnosed).
 - Procedure types/values: anonymous `proc(int) -> int` and named
   `Op :: proc(int) -> int` types; procedure names are values that can be stored in
   locals, globals, struct fields and arrays, passed/returned, compared to `nil`,

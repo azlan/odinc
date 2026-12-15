@@ -54,6 +54,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   - `or_return` postfix on calls (single-error statement form and multi-return
     assignment/nested-expression form, bool inverted-ok semantics, nil/zero
     semantics for other types, named-result preservation, defer execution);
+  - procedure overload groups (same-name procedures resolved by arity and
+    argument-type compatibility scoring, with ambiguity diagnostics);
   - procedure types `proc(...) -> ...` (anonymous and named aliases
     `Op :: proc(...)`), procedure values (direct proc names, foreign procs,
     locals/globals/struct fields/array elements), indirect calls, multi-return
@@ -112,7 +114,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 87 unit tests and 298 end-to-end compile/run/reject tests pass via
+- 87 unit tests and 301 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,

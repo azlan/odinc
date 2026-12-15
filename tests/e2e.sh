@@ -3272,6 +3272,31 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run procedure_overloads 42 'package main
+f :: proc(x: int) -> int { return x + 1 }
+f :: proc(x: string) -> int { return len(x) }
+f :: proc(x, y: int) -> int { return x + y }
+g :: proc(x: i32) -> int { return int(x) }
+g :: proc(x: f64) -> int { return int(x) }
+main :: proc() -> int {
+	if f(41) != 42 { return 1 }
+	if f("hi") != 2 { return 2 }
+	if f(20, 22) != 42 { return 3 }
+	if g(i32(7)) != 7 { return 4 }
+	if g(2.5) != 2 { return 5 }
+	return 42
+}'
+
+expect_reject overload_ambiguous "ambiguous call" 'package main
+f :: proc(x: i32) -> int { return 1 }
+f :: proc(x: u32) -> int { return 2 }
+main :: proc() -> int { return f(1) }'
+
+expect_reject overload_no_match "no overload" 'package main
+f :: proc(x: int) -> int { return x }
+f :: proc(x: string) -> int { return len(x) }
+main :: proc() -> int { return f(true) }'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
