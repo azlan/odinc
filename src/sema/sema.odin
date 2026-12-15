@@ -13534,13 +13534,17 @@ stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
 		if len(s.cases) == 0 {
 			return false
 		}
-		for c in s.cases {
+		next_returns := false
+		for ci := len(s.cases) - 1; ci >= 0; ci -= 1 {
+			c := s.cases[ci]
 			if c.is_default {
 				has_default = true
 			}
-			if !sequence_always_returns(c.body) {
+			case_returns := sequence_always_returns(c.body) || (c.has_fallthrough && next_returns)
+			if !case_returns {
 				return false
 			}
+			next_returns = true
 		}
 		return has_default
 	}

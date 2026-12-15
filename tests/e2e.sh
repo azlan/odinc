@@ -4652,6 +4652,38 @@ main :: proc() -> int {
     return 42
 }'
 
+build_and_run fallthrough_stmt 42 'package main
+f :: proc(x: int) -> int {
+	switch x {
+	case 1:
+		fallthrough
+	case 2:
+		return 42
+	case:
+		return 0
+	}
+}
+main :: proc() -> int {
+	if f(1) != 42 { return 1 }
+	if f(2) != 42 { return 2 }
+	if f(3) != 0 { return 3 }
+	return 42
+}'
+
+build_and_run init_fini_procs 42 'package main
+x: int
+y: int
+@(init)
+init_x :: proc "contextless" () { x = 40 }
+@init
+init_y :: proc() { y = 2 }
+@(fini)
+fini_x :: proc "contextless" () { x = 0 }
+main :: proc() -> int {
+	if x + y != 42 { return 1 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
