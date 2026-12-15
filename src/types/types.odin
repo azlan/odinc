@@ -394,6 +394,33 @@ find_named :: proc(t: ^Table, name: string) -> ID {
 			return ID(i)
 		}
 	}
+	// Suffix fallback for unmangled references (e.g. map keys the loader
+	// did not rewrite): match a unique "__pkgN$<name>" registration.
+	{
+		match_id_fn: ID = INVALID
+		match_count_fn := 0
+		for alias_name_fn, aid_fn in t.aliases {
+			ln_fn := len(alias_name_fn)
+			if ln_fn > len(name) && alias_name_fn[ln_fn - len(name) - 1] == '$' && alias_name_fn[ln_fn - len(name):] == name {
+				match_id_fn = aid_fn
+				match_count_fn += 1
+			}
+		}
+		for i_fn in FIRST_DYNAMIC ..< len(t.infos) {
+			if !(t.infos[i_fn].kind == .Struct || t.infos[i_fn].kind == .Union || t.infos[i_fn].kind == .Bit_Set || t.infos[i_fn].kind == .Simd || t.infos[i_fn].is_enum || t.infos[i_fn].is_distinct || (t.infos[i_fn].kind == .Procedure && t.infos[i_fn].name != "proc")) {
+				continue
+			}
+			iname_fn := t.infos[i_fn].name
+			lin_fn := len(iname_fn)
+			if lin_fn > len(name) && iname_fn[lin_fn - len(name) - 1] == '$' && iname_fn[lin_fn - len(name):] == name {
+				match_id_fn = ID(i_fn)
+				match_count_fn += 1
+			}
+		}
+		if match_count_fn == 1 {
+			return match_id_fn
+		}
+	}
 	return INVALID
 }
 

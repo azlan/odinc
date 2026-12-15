@@ -1004,7 +1004,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 
 	for &pd in f.procs {
 		for &param in pd.params {
-			if param.name != "" {
+			if param.name != "" && param.name != "_" {
 				if mangled, ok := ctx.packages[pkg_index].symbols[param.name]; ok {
 					param.name = mangled
 				}
@@ -1033,6 +1033,18 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 	for &sd in f.structs {
 		for &field in sd.fields {
 			rewrite_type(ctx, pkg_index, field.type_expr, loc)
+		}
+		for &cstr_sd in sd.poly_constraints {
+			if cstr_sd != "" {
+				if mangled_sd, ok_sd := symbol_lookup(ctx, pkg_index, cstr_sd); ok_sd {
+					cstr_sd = mangled_sd
+				}
+			}
+		}
+		for def_sd in sd.poly_defaults {
+			if def_sd != nil {
+				rewrite_expr(ctx, pkg_index, def_sd, loc)
+			}
 		}
 	}
 
@@ -1267,6 +1279,33 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 
 	if te.elem != nil {
 		rewrite_type(ctx, pkg_index, te.elem, loc)
+	}
+	if te.key_elem != nil {
+		key_te_rw := te.key_elem
+		for key_depth_rw in 0 ..< 6 {
+			if key_te_rw == nil { break }
+			if key_te_rw.kind == .Named && key_te_rw.pkg == "" {
+				if mangled_rw, ok_rw := symbol_lookup(ctx, pkg_index, key_te_rw.name); ok_rw {
+					key_te_rw.name = mangled_rw
+				}
+				break
+			}
+			if key_te_rw.kind == .Named && key_te_rw.pkg != "" {
+				pkg_rw := &ctx.packages[pkg_index]
+				if tidx_rw, alias_ok_rw := pkg_rw.aliases[key_te_rw.pkg]; alias_ok_rw {
+					if mangled_rw2, ok_rw2 := ctx.packages[tidx_rw].symbols[key_te_rw.name]; ok_rw2 {
+						key_te_rw.name = mangled_rw2
+						key_te_rw.pkg = ""
+					}
+				}
+				break
+			}
+			if key_te_rw.kind == .Map && key_te_rw.key_elem != nil {
+				key_te_rw = key_te_rw.key_elem
+				continue
+			}
+			key_te_rw = key_te_rw.elem
+		}
 	}
 	for ta in te.type_args {
 		rewrite_type(ctx, pkg_index, ta, loc)

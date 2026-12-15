@@ -1,5 +1,7 @@
 package sema
 
+import "core:fmt"
+import "core:strings"
 import "../ast"
 import "../checked"
 import "../diag"
@@ -515,6 +517,58 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 			}
 		}
 		return types.INVALID, false
+	}
+	if e.kind == .Call && len(e.args) > 0 {
+		callee_name_ct := e.name
+		if callee_name_ct == "" && e.left != nil && e.left.kind == .Ident {
+			callee_name_ct = e.left.name
+		}
+		is_generic_tmpl_ct := false
+		for g_ct in tt.generic_structs {
+			if g_ct.name == callee_name_ct || same_base_name(g_ct.name, callee_name_ct) {
+				is_generic_tmpl_ct = true
+				break
+			}
+		}
+		if !is_generic_tmpl_ct {
+			for gu_ct in tt.generic_unions {
+				if gu_ct.name == callee_name_ct || same_base_name(gu_ct.name, callee_name_ct) {
+					is_generic_tmpl_ct = true
+					break
+				}
+			}
+		}
+		if callee_name_ct != "" && is_generic_tmpl_ct {
+			te_ct := new(ast.Type_Expr)
+			te_ct.kind = .Named
+			te_ct.pos = e.pos
+			te_ct.name = callee_name_ct
+			te_ct.type_args = make([]^ast.Type_Expr, len(e.args))
+			for arg_ct, ai_ct in e.args {
+				if arg_ct.type_expr != nil {
+					te_ct.type_args[ai_ct] = arg_ct.type_expr
+				} else if arg_ct.kind == .Ident {
+					sub_ct := new(ast.Type_Expr)
+					sub_ct.kind = .Named
+					sub_ct.pos = arg_ct.pos
+					sub_ct.name = arg_ct.name
+					te_ct.type_args[ai_ct] = sub_ct
+				} else if arg_ct.kind == .Implicit_Selector {
+					sub_ct2 := new(ast.Type_Expr)
+					sub_ct2.kind = .Named
+					sub_ct2.pos = arg_ct.pos
+					buf_ct := make([dynamic]u8, 0, 1 + len(arg_ct.name))
+					append(&buf_ct, '.')
+					for ch_ct in 0 ..< len(arg_ct.name) { append(&buf_ct, arg_ct.name[ch_ct]) }
+					sub_ct2.name = string(buf_ct[:])
+					te_ct.type_args[ai_ct] = sub_ct2
+				} else {
+					return types.INVALID, false
+				}
+			}
+			res_id_ct, res_ok_ct := resolve_type_expr(tt, te_ct, diags, "type alias")
+			return res_id_ct, res_ok_ct
+		}
 	}
 	if e.kind == .Ternary && e.left != nil {
 		if e.left.kind == .Bool_Literal {
@@ -1756,6 +1810,33 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		return {}, false
 
 	case .Implicit_Selector:
+		{
+			exp_sel := env.expected_type
+			for types.is_distinct(env.tt, exp_sel) {
+				exp_sel = types.elem_of(env.tt, exp_sel)
+			}
+			if types.kind_of(env.tt, exp_sel) == .Array {
+				exp_sel = types.elem_of(env.tt, exp_sel)
+				for types.is_distinct(env.tt, exp_sel) {
+					exp_sel = types.elem_of(env.tt, exp_sel)
+				}
+			}
+			if types.kind_of(env.tt, exp_sel) == .Bit_Set {
+				exp_sel = types.bitset_elem(env.tt, exp_sel)
+			}
+			if types.is_enum(env.tt, exp_sel) && env.tt.enum_member_values != nil {
+				enum_name_sel := types.name_of(env.tt, exp_sel)
+				key_sel := make([dynamic]u8, 0, len(enum_name_sel) + 1 + len(e.name))
+				for ch_sel in 0 ..< len(enum_name_sel) { append(&key_sel, enum_name_sel[ch_sel]) }
+				append(&key_sel, '.')
+				for ch_sel2 in 0 ..< len(e.name) { append(&key_sel, e.name[ch_sel2]) }
+				if mv_sel, mv_sel_ok := env.tt.enum_member_values[string(key_sel[:])]; mv_sel_ok {
+					delete(key_sel)
+					return Const_Value{type = exp_sel, int_value = mv_sel}, true
+				}
+				delete(key_sel)
+			}
+		}
 		if env.enums != nil {
 			matches := 0
 			match_type := types.INVALID
@@ -2209,6 +2290,12 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 
 	entry.value = val
 	entry.state = .Resolved
+	if types.is_integer(env.tt, val.type) {
+		if env.tt.array_len_consts == nil {
+			env.tt.array_len_consts = make(map[string]int)
+		}
+		env.tt.array_len_consts[entry.decl.name] = int(val.int_value)
+	}
 	return true
 }
 
@@ -2437,6 +2524,9 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 // Evaluate a compile-time aggregate initializer into zeroed destination bytes.
 @(private)
 const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types.ID, dst: []u8, base: int, inits: ^[dynamic]checked.Global_Init) -> bool {
+	saved_exp_ai := env.expected_type
+	env.expected_type = expected
+	defer env.expected_type = saved_exp_ai
 	kind := types.kind_of(env.tt, expected)
 	if e.kind == .Nil_Literal {
 		#partial switch kind {
@@ -2999,6 +3089,7 @@ Checker :: struct {
 	proc_groups: ^[dynamic]Proc_Group_Info,
 	instantiations: ^[dynamic]Instantiation,
 	const_env: ^Const_Env,
+	file_globals: []ast.Global_Decl,
 	enums: ^[dynamic]Enum_Info,
 	diags: ^diag.List,
 	scopes: Scopes,
@@ -3537,7 +3628,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			pt = types.INVALID
 		}
 		for i in 0 ..< len(cp.locals) {
-			if cp.locals[i].name == param.name && param.name != "" {
+			if cp.locals[i].name == param.name && param.name != "" && param.name != "_" {
 				diag.add(c.diags, param.name_pos, "duplicate parameter '%s'", param.name)
 				sig_ok = false
 				break
@@ -4372,6 +4463,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			return false
 		}
 		ft, ft_ok := resolve_type_expr(env.tt, field.type_expr, env.diags, "field type")
+		data = types.struct_data(env.tt, id)
 		if !ft_ok || ft == types.VOID {
 			env.state[index] = .Failed
 			return false
@@ -4386,6 +4478,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	}
 
 	size := align_up_int(offset, max_align)
+	data = types.struct_data(env.tt, id)
 	data.size = size
 	data.align = max_align
 	data.complete = true
@@ -4400,6 +4493,9 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 // before array sizes are computed. Pointers do not require a complete pointee.
 @(private)
 layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
+	if index < 0 || index >= len(env.union_state) {
+		return true
+	}
 	switch env.union_state[index] {
 	case .Done, .Deferred:
 		return true
@@ -4436,6 +4532,7 @@ layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			env.union_state[index] = .Failed
 			return false
 		}
+		data = types.union_data(env.tt, id)
 		append(&data.variants, vt)
 		vinfo := types.info_of(env.tt, vt)
 		if vinfo.size > max_size {
@@ -4451,6 +4548,7 @@ layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	if align < 8 {
 		align = 8
 	}
+	data = types.union_data(env.tt, id)
 	data.data_size = max_size
 	data.tag_offset = tag_offset
 	data.size = size
@@ -4654,6 +4752,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			ok = false
 			break
 		}
+		data = types.struct_data(tt, id)
 		for existing in data.fields {
 			if existing.name == field.name && field.name != "_" {
 				diag.add(diags, field.type_expr.pos, "duplicate field '%s' in struct '%s'", field.name, te.name)
@@ -4669,6 +4768,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			max_align = finfo.align
 		}
 		offset = align_up_int(offset, finfo.align)
+		data := types.struct_data(tt, id)
 		append(&data.fields, types.Field{name = field.name, type = ft, offset = offset, is_using = field.is_using})
 		offset += finfo.size
 	}
@@ -4679,9 +4779,12 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	resize(&tt.int_subst_values, saved_int_values_gs)
 	tt.generic_insts[inst_idx].in_progress = false
 	if !ok {
+		tt.generic_insts[inst_idx].name = ""
+		tt.generic_insts[inst_idx].bounds = nil
 		return types.INVALID, false
 	}
 	size := align_up_int(offset, max_align)
+	data = types.struct_data(tt, id)
 	data.size = size
 	data.align = max_align
 	data.complete = true
@@ -4706,10 +4809,15 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 	case .String_Literal:
 		return types.STRING, true
 	case .Char_Literal:
-		return types.U8, true
+		return types.I32, true
 	case .Caller_Location:
 		return types.CALLER_LOCATION, true
 	case .Ident:
+		if ck != nil && ck.const_env != nil {
+			if ci_idp := find_const(ck.const_env, e.name); ci_idp >= 0 && resolve_const(ck.const_env, ci_idp) {
+				return ck.const_env.entries[ci_idp].value.type, true
+			}
+		}
 		if tt.array_len_consts != nil {
 			if _, ok := tt.array_len_consts[e.name]; ok {
 				return types.INT, true
@@ -4718,6 +4826,18 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 		if program != nil {
 			if gi := find_global(program, e.name); gi >= 0 {
 				return program.globals[gi].type, true
+			}
+		}
+		if ck != nil {
+			for &gd_fg in ck.file_globals {
+				if gd_fg.name == e.name {
+					if gd_fg.type_expr != nil {
+						return resolve_type_expr(tt, gd_fg.type_expr, diags, "global type")
+					}
+					if gd_fg.expr != nil && gd_fg.expr.type_expr != nil {
+						return resolve_type_expr(tt, gd_fg.expr.type_expr, diags, "global type")
+					}
+				}
 			}
 		}
 	case .Address_Of:
@@ -5015,6 +5135,11 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 					}
 				}
 			}
+			if arg_al.kind == .Ident && consts != nil {
+				if gv_al, gv_al_ok := consts^[arg_al.name]; gv_al_ok {
+					return gv_al, true
+				}
+			}
 			if arg_al.kind == .Ident {
 				scratch_al2: diag.List
 				if tid_al2, tid_al2_ok := resolve_type_arg(tt, arg_al, &scratch_al2, "len"); tid_al2_ok {
@@ -5055,7 +5180,7 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 			if !tid_ok {
 				return 0, false
 			}
-			if e.name == "size_of" {
+			if callee_name_e2 == "size_of" {
 				return types.size_of(tt, tid), true
 			}
 			return types.align_of(tt, tid), true
@@ -5101,10 +5226,35 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 }
 
 @(private)
+expr_has_poly_ref :: proc(e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.type_expr != nil && type_expr_has_polymorphic(e.type_expr) {
+		return true
+	}
+	if expr_has_poly_ref(e.left) || expr_has_poly_ref(e.right) || expr_has_poly_ref(e.low) || expr_has_poly_ref(e.high) {
+		return true
+	}
+	for a_ehp in e.args {
+		if expr_has_poly_ref(a_ehp) {
+			return true
+		}
+	}
+	for k_ehp in e.key_exprs {
+		if expr_has_poly_ref(k_ehp) {
+			return true
+		}
+	}
+	return false
+}
+
 resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (int, bool) {
 	if te.array_len_expr != nil {
 		if tt.array_len_consts == nil {
-			diag.add(diags, te.pos, "array length must be a compile-time constant")
+			if !expr_has_poly_ref(te.array_len_expr) {
+				diag.add(diags, te.pos, "array length must be a compile-time constant")
+			}
 			return 0, false
 		}
 		v, ok := eval_array_len_expr2(tt, te.array_len_expr, &tt.array_len_consts)
@@ -5125,7 +5275,9 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 			resize(&diags.items, saved_diags)
 		}
-		diag.add(diags, te.pos, "array length must be a compile-time constant")
+		if !expr_has_poly_ref(te.array_len_expr) {
+			diag.add(diags, te.pos, "array length must be a compile-time constant")
+		}
 		return 0, false
 	}
 	if te.array_len_name == "?" {
@@ -5271,6 +5423,7 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 			ok = false
 			break
 		}
+		data = types.union_data(tt, id)
 		append(&data.variants, vt)
 		vinfo := types.info_of(tt, vt)
 		if vinfo.size > max_size {
@@ -5284,8 +5437,11 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 	resize(&tt.subst_ids, saved_ids_len)
 	tt.generic_union_insts[inst_idx].in_progress = false
 	if !ok {
+		tt.generic_union_insts[inst_idx].name = ""
+		tt.generic_union_insts[inst_idx].bounds = nil
 		return types.INVALID, false
 	}
+	data = types.union_data(tt, id)
 	tag_offset := align_up_int(max_size, 8)
 	size := tag_offset + 8
 	align := max_align
@@ -5592,6 +5748,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				ok = false
 				break
 			}
+			data = types.struct_data(tt, id)
 			for existing in data.fields {
 				if existing.name == field.name && field.name != "_" {
 					diag.add(diags, field.type_expr.pos, "duplicate field '%s' in anonymous struct", field.name)
@@ -5607,6 +5764,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				max_align = finfo.align
 			}
 			offset = align_up_int(offset, finfo.align)
+			data = types.struct_data(tt, id)
 			append(&data.fields, types.Field{name = field.name, type = ft, offset = offset, is_using = field.is_using})
 			offset += finfo.size
 		}
@@ -5614,6 +5772,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return types.INVALID, false
 		}
 		size := align_up_int(offset, max_align)
+		data = types.struct_data(tt, id)
 		data.size = size
 		data.align = max_align
 		data.complete = true
@@ -5714,6 +5873,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				diag.add(diags, vte.pos, "anonymous union contains itself by value")
 				return types.INVALID, false
 			}
+			data = types.union_data(tt, id)
 			append(&data.variants, vt)
 			vinfo := types.info_of(tt, vt)
 			if vinfo.size > max_size {
@@ -5729,6 +5889,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		if align < 8 {
 			align = 8
 		}
+		data = types.union_data(tt, id)
 		data.data_size = max_size
 		data.tag_offset = tag_offset
 		data.size = size
@@ -9487,6 +9648,32 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			if arg_local_name == "" && e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Named {
 				arg_local_name = e.args[0].type_expr.name
 			}
+			if e.args[0].type_expr != nil && e.args[0].type_expr.pkg != "" && e.args[0].type_expr.name != "" {
+				pkg_id_sz := new(ast.Expr)
+				pkg_id_sz.kind = .Ident
+				pkg_id_sz.pos = e.args[0].pos
+				pkg_id_sz.name = e.args[0].type_expr.pkg
+				field_sz := new(ast.Expr)
+				field_sz.kind = .Field
+				field_sz.pos = e.args[0].pos
+				field_sz.name = e.args[0].type_expr.name
+				field_sz.left = pkg_id_sz
+				saved_nd_sz2 := len(c.diags.items)
+				ce_sz := check_expr(c, field_sz, false)
+				if ce_sz != nil {
+					out_sz2 := new_expr(c)
+					out_sz2.kind = .Int_Literal
+					out_sz2.type = types.INT
+					out_sz2.pos = e.pos
+					if call_base_name(e.name) == "size_of" {
+						out_sz2.int_value = u64(types.size_of(&c.program.types, ce_sz.type))
+					} else {
+						out_sz2.int_value = u64(types.align_of(&c.program.types, ce_sz.type))
+					}
+					return out_sz2
+				}
+				resize(&c.diags.items, saved_nd_sz2)
+			}
 			if arg_local_name != "" {
 				if li_sz := scopes_lookup(&c.scopes, arg_local_name); li_sz >= 0 {
 					lt_sz := c.procedure.locals[li_sz].type
@@ -10234,6 +10421,9 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 		if callee_index < 0 && call_base_name(e.name) == "expect" && len(e.args) == 2 {
 			_ = check_expr(c, e.args[0], false)
 			return check_expr(c, e.args[1], false)
+		}
+		if callee_index < 0 && (call_base_name(e.name) == "unlikely" || call_base_name(e.name) == "likely") && len(e.args) == 1 {
+			return check_expr(c, e.args[0], false)
 		}
 		if callee_index < 0 && call_base_name(e.name) == "alloca" && (len(e.args) == 1 || len(e.args) == 2) {
 			sz_al := check_expr(c, e.args[0], false)
@@ -12069,28 +12259,6 @@ subst_sizeof_locals :: proc(c: ^Checker, e: ^ast.Expr) {
 		if arg_name == "" && e.args[0].type_expr != nil {
 			arg_name = e.args[0].type_expr.name
 		}
-		if e.args[0].type_expr != nil && e.args[0].type_expr.pkg != "" && e.args[0].type_expr.name != "" {
-			pkg_id_node := new(ast.Expr)
-			pkg_id_node.kind = .Ident
-			pkg_id_node.pos = e.args[0].pos
-			pkg_id_node.name = e.args[0].type_expr.pkg
-			field_node_sz := new(ast.Expr)
-			field_node_sz.kind = .Field
-			field_node_sz.pos = e.args[0].pos
-			field_node_sz.name = e.args[0].type_expr.name
-			field_node_sz.left = pkg_id_node
-			saved_nd_sz := len(c.diags.items)
-			checked_sz := check_expr(c, field_node_sz, false)
-			if checked_sz != nil {
-				v_sz := types.size_of(&c.program.types, checked_sz.type) if e.name == "size_of" else types.align_of(&c.program.types, checked_sz.type)
-				e.kind = .Int_Literal
-				e.int_value = u64(v_sz)
-				e.args = nil
-				e.type_expr = nil
-				return
-			}
-			resize(&c.diags.items, saved_nd_sz)
-		}
 		if li := scopes_lookup(&c.scopes, arg_name); li >= 0 {
 			lt := c.procedure.locals[li].type
 			v := types.size_of(&c.program.types, lt) if e.name == "size_of" else types.align_of(&c.program.types, lt)
@@ -13915,14 +14083,37 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 
 		if file.missing_member_nodes != nil {
 		for mmp in file.missing_member_nodes { append(&program.types.missing_member_positions, mmp) }
-	}program.types.array_len_consts = make(map[string]int)
-	for &cd in file.consts {
-		if v, vok := eval_array_len_expr(cd.expr, &program.types.array_len_consts); vok {
-			program.types.array_len_consts[cd.name] = v
-			for ci := len(cd.name) - 1; ci >= 0; ci -= 1 {
-				if cd.name[ci] == '$' {
-					program.types.array_len_consts[cd.name[ci + 1:]] = v
-					break
+	}
+	program.types.array_len_consts = make(map[string]int)
+	{
+		pending_al := true
+		for pass_al in 0 ..< len(file.consts) + 1 {
+			if !pending_al {
+				break
+			}
+			pending_al = false
+			for &cd in file.consts {
+				if _, already_al := program.types.array_len_consts[cd.name]; already_al {
+					continue
+				}
+				if cd.when_cond != nil {
+					scratch_al: diag.List
+					env_al := Const_Env{tt = &program.types, diags = &scratch_al}
+					cv_al, cv_al_ok := const_eval_expr(&env_al, cd.when_cond, false)
+					diag.destroy(&scratch_al)
+					if !cv_al_ok || cv_al.type != types.BOOL || cv_al.bool_value == cd.when_neg {
+						continue
+					}
+				}
+				if v, vok := eval_array_len_expr2(&program.types, cd.expr, &program.types.array_len_consts); vok {
+					program.types.array_len_consts[cd.name] = v
+					for ci := len(cd.name) - 1; ci >= 0; ci -= 1 {
+						if cd.name[ci] == '$' {
+							program.types.array_len_consts[cd.name[ci + 1:]] = v
+							break
+						}
+					}
+					pending_al = true
 				}
 			}
 		}
@@ -13998,7 +14189,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 						tid, tid_ok := const_decl_type_id(&program.types, &cd, &scratch, &when_env)
 						diag.destroy(&scratch)
 						if tid_ok && tid != types.INVALID && tid != types.VOID {
-							types.add_alias(&program.types, cd.name, tid)
+types.add_alias(&program.types, cd.name, tid)
 							alias_pending = true
 							progress = true
 						}
@@ -14026,6 +14217,46 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 					types.info_of(&program.types, enum_ids[i]).array_len = len(ed.fields)
 					enum_done[i] = true
 					progress = true
+					if program.types.enum_member_values == nil {
+						program.types.enum_member_values = make(map[string]u64)
+					}
+					{
+						next_val_reg: i64 = 0
+						prev_names_reg := make([dynamic]string, 0, len(ed.fields))
+						prev_vals_reg := make([dynamic]i64, 0, len(ed.fields))
+						defer delete(prev_names_reg)
+						defer delete(prev_vals_reg)
+						for &ef_reg in ed.fields {
+							val_reg: i64 = next_val_reg
+							if ef_reg.value != nil {
+								if ef_reg.value.kind == .Ident || ef_reg.value.kind == .Implicit_Selector {
+									for pn_reg, pi_reg in prev_names_reg {
+										if pn_reg == ef_reg.value.name {
+											val_reg = prev_vals_reg[pi_reg]
+											break
+										}
+									}
+								} else {
+									scratch_reg: diag.List
+									env_reg := Const_Env{tt = &program.types, diags = &scratch_reg}
+									cv_reg, cv_reg_ok := const_eval_expr(&env_reg, ef_reg.value, false)
+									diag.destroy(&scratch_reg)
+									if cv_reg_ok {
+										val_reg = i64(cv_reg.int_value)
+									}
+								}
+							}
+							append(&prev_names_reg, ef_reg.name)
+							append(&prev_vals_reg, val_reg)
+							key_reg2 := make([dynamic]u8, 0, len(ed.name) + 1 + len(ef_reg.name))
+							for ch_reg in 0 ..< len(ed.name) { append(&key_reg2, ed.name[ch_reg]) }
+							append(&key_reg2, '.')
+							for ch_reg2 in 0 ..< len(ef_reg.name) { append(&key_reg2, ef_reg.name[ch_reg2]) }
+							program.types.enum_member_values[strings.clone(string(key_reg2[:]), context.allocator)] = u64(val_reg)
+							delete(key_reg2)
+							next_val_reg = val_reg + 1
+						}
+					}
 				}
 			}
 			for &dd, i in file.distincts {
@@ -14435,7 +14666,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			for ch_reg in 0 ..< len(ed.name) { append(&key_reg, ed.name[ch_reg]) }
 			append(&key_reg, '.')
 			for ch_reg2 in 0 ..< len(m_reg.name) { append(&key_reg, m_reg.name[ch_reg2]) }
-			program.types.enum_member_values[string(key_reg[:])] = m_reg.value
+			program.types.enum_member_values[strings.clone(string(key_reg[:]), context.allocator)] = m_reg.value
 			delete(key_reg)
 		}
 		if program.enum_names == nil {
@@ -14503,7 +14734,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		proc_index_of_apd[i] = -1
 	}
 	has_main := false
-	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true}
+	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals}
 	for &apd, apd_index in file.procs {
 		if apd.name == "main" {
 			has_main = true
@@ -14594,7 +14825,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				ptype = types.INVALID
 			}
 			for i in 0 ..< len(cp.locals) {
-				if cp.locals[i].name == param.name && param.name != "" {
+				if cp.locals[i].name == param.name && param.name != "" && param.name != "_" {
 					diag.add(diags, param.name_pos, "duplicate parameter '%s'", param.name)
 					valid = false
 					break
@@ -14783,6 +15014,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			diag.add(diags, gd.pos, "global declaration without initializer requires a type")
 			global_valid = false
 		}
+		if gd.type_expr == nil && gd.expr != nil && gd.expr.kind == .Array_Literal && gd.expr.type_expr != nil && gd.expr.type_expr.kind == .Array && gd.expr.type_expr.array_len_name == "?" {
+			if elem_gd, elem_gd_ok := resolve_type_expr(&program.types, gd.expr.type_expr.elem, diags, "global element type"); elem_gd_ok && elem_gd != types.INVALID {
+				t = types.add_array(&program.types, elem_gd, len(gd.expr.args))
+			}
+		}
 		if gd.type_expr != nil && gd.type_expr.kind == .Array && gd.type_expr.array_len_name == "?" && t != types.INVALID && gd.expr != nil {
 			#partial switch gd.expr.kind {
 			case .Array_Literal, .Set_Literal, .Struct_Literal:
@@ -14795,6 +15031,12 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			zero_initialized = gd.expr == nil,
 			pos = gd.pos,
 		})
+		if types.kind_of(&program.types, t) == .Array {
+			if program.types.array_len_consts == nil {
+				program.types.array_len_consts = make(map[string]int)
+			}
+			program.types.array_len_consts[gd.name] = types.info_of(&program.types, t).array_len
+		}
 	}
 
 	// Infer types for `name := expr` globals, retrying pointer/slice globals
@@ -14826,6 +15068,14 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 		if !changed {
 			break
+		}
+	}
+	for &g_rec in program.globals {
+		if types.kind_of(&program.types, g_rec.type) == .Array {
+			if program.types.array_len_consts == nil {
+				program.types.array_len_consts = make(map[string]int)
+			}
+			program.types.array_len_consts[g_rec.name] = types.info_of(&program.types, g_rec.type).array_len
 		}
 	}
 	for &gd, i in file.globals {
@@ -15130,7 +15380,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			delete(ginfo.members)
 		}
 	}
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals}
 	for i in 0 ..< len(file.procs) {
 		apd := &file.procs[i]
 		if apd.is_foreign {
