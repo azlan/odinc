@@ -6845,7 +6845,7 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		right = unwrap_ref(c, right)
 		// Untyped integer literals (and negative literal forms) coerce to the other
 		// integer operand's fixed-width type when the value fits.
-		is_int_literal_like := proc(expr: ^checked.Expr) -> bool {
+		is_int_literal_like := proc(c: ^Checker, expr: ^checked.Expr) -> bool {
 			if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.I32 || expr.type == types.U8) {
 				return true
 			}
@@ -6853,12 +6853,15 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				return true
 			}
 			_, is_neg := negative_int_literal_magnitude(expr)
-			return is_neg
+			if is_neg { return true }
+			if types.is_enum(&c.program.types, expr.type) || types.kind_of(&c.program.types, expr.type) == .Bit_Set { return false }
+			_, cv_ok := checked_const_int_value(expr)
+			return cv_ok
 		}
 		if e.binary_op != .Shl && e.binary_op != .Shr {
-			if types.is_integer(&c.program.types, left.type) && is_int_literal_like(right) {
+			if types.is_integer(&c.program.types, left.type) && is_int_literal_like(c, right) {
 				if !coerce_expr(c, right, left.type) { right.type = left.type }
-			} else if types.is_integer(&c.program.types, right.type) && is_int_literal_like(left) {
+			} else if types.is_integer(&c.program.types, right.type) && is_int_literal_like(c, left) {
 				if !coerce_expr(c, left, right.type) { left.type = right.type }
 			}
 		}
@@ -6953,7 +6956,7 @@ diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float ope
 			}
 			out.type = left.type
 		case .Shl, .Shr:
-			if left.type == types.INT && is_int_literal_like(left) && c.expected_type != types.INVALID && types.is_integer(&c.program.types, c.expected_type) {
+			if left.type == types.INT && is_int_literal_like(c, left) && c.expected_type != types.INVALID && types.is_integer(&c.program.types, c.expected_type) {
 				if !coerce_expr(c, left, c.expected_type) { left.type = c.expected_type }
 			}
 			if !types.is_integer(&c.program.types, left.type) || !types.is_integer(&c.program.types, right.type) {
