@@ -2316,6 +2316,9 @@ emit_and_pop_defers :: proc(p: ^Proc_Builder, mark: int) {
 
 @(private)
 call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> types.ID {
+	if e.kind == .Type_Assert {
+		return e.type if index == 0 else types.BOOL
+	}
 	if e.callee >= 0 {
 		return p.m.program.procs[e.callee].returns[index].type
 	}
@@ -2324,11 +2327,56 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 }
 
 @(private)
+emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
+	if call.kind != .Type_Assert {
+		return emit_call(p, call)
+	}
+	e := &p.m.e
+	tt := &p.m.program.types
+	target := call.type
+	rets := make([dynamic]checked.Return_Info, 0, 2)
+	defer delete(rets)
+	append(&rets, checked.Return_Info{type = target, local = -1})
+	append(&rets, checked.Return_Info{type = types.BOOL, local = -1})
+	buf_off := alloc_temp(p, return_buffer_size(tt, rets[:]))
+	cursor := 0
+	target_slot := return_slot_offset(tt, target, &cursor)
+	bool_slot := return_slot_offset(tt, types.BOOL, &cursor)
+	emit_expr(p, call.left)
+	push_rax(p)
+	mov_r64_m64(e, .RCX, .RAX, 8)
+	mov_r64_imm64(e, .RAX, u64(target))
+	cmp_r64_r64(e, .RCX, .RAX)
+	pop_reg(p, .RAX)
+	match_label := new_label(p)
+	done_label := new_label(p)
+	emit_jcc(p, .E, match_label)
+	emit_zero_bytes_at_rbp(p, -i32(buf_off), return_buffer_size(tt, rets[:]))
+	emit_jmp(p, done_label)
+	bind_label(p, match_label)
+	mov_r64_m64(e, .RAX, .RAX, 0)
+	emit_load_at_rax(p, target)
+	if is_aggregate_type(p, target) {
+		lea_r64_m64(e, .RCX, .RBP, -i32(buf_off) + i32(target_slot))
+		emit_copy_bytes(e, types.size_of(tt, target))
+	} else {
+		emit_store_value_at_rbp(p, target, -i32(buf_off) + i32(target_slot))
+	}
+	mov_r64_imm64(e, .RAX, 1)
+	mov_m64_r64(e, .RBP, -i32(buf_off) + i32(bool_slot), .RAX)
+	bind_label(p, done_label)
+	return buf_off
+}
+
+@(private)
 stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 	if len(exprs) != 1 {
 		return false
 	}
 	e := exprs[0]
+	if e.kind == .Type_Assert {
+		return e.or_index == 1
+	}
 	if e.kind != .Call {
 		return false
 	}
@@ -2374,7 +2422,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 		} else if stmt_multi_call(p, stmt.exprs) {
 			call := stmt.exprs[0]
-			res_off := emit_call(p, call)
+			res_off := emit_multi_call_or_assert(p, call)
 			cursor := 0
 			for i in 0 ..< len(stmt.locals) {
 				ret_type := call_return_type_at(p, call, i)
@@ -2403,7 +2451,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		}
 		if stmt_multi_call(p, stmt.exprs) {
 			call := stmt.exprs[0]
-			res_off := emit_call(p, call)
+			res_off := emit_multi_call_or_assert(p, call)
 			cursor := 0
 			for i in 0 ..< len(stmt.lhs_list) {
 				ret_type := call_return_type_at(p, call, i)
@@ -2490,7 +2538,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			tt := &p.m.program.types
 			if stmt_multi_call(p, stmt.exprs) {
 				call := stmt.exprs[0]
-				res_off := emit_call(p, call)
+				res_off := emit_multi_call_or_assert(p, call)
 				cursor := 0
 				for ret, i in p.procedure.returns {
 					src_off := return_slot_offset(tt, call_return_type_at(p, call, i), &cursor)

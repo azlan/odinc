@@ -2428,6 +2428,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.pos = e.pos
 		out.left = base
 		out.type = target
+		out.or_index = 1 if allow_multi else 0
 		return out
 
 	case .Call:
@@ -2793,7 +2794,13 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 
 @(private)
 call_return_count :: proc(c: ^Checker, e: ^checked.Expr) -> int {
-	if e == nil || e.kind != .Call {
+	if e == nil {
+		return 1
+	}
+	if e.kind == .Type_Assert {
+		return 1 + e.or_index
+	}
+	if e.kind != .Call {
 		return 1
 	}
 	if e.callee >= 0 {
@@ -2804,6 +2811,9 @@ call_return_count :: proc(c: ^Checker, e: ^checked.Expr) -> int {
 
 @(private)
 call_return_type_at :: proc(c: ^Checker, e: ^checked.Expr, index: int) -> types.ID {
+	if e.kind == .Type_Assert {
+		return e.type if index == 0 else types.BOOL
+	}
 	if e.callee >= 0 {
 		return c.program.procs[e.callee].returns[index].type
 	}
@@ -2816,11 +2826,15 @@ Multi_RHS :: struct {
 	is_call_spread: bool,
 	callee: int,
 	return_types: []types.ID,
+	assert_target: types.ID,
 }
 
 @(private)
 multi_rhs_value_type :: proc(c: ^Checker, rhs: Multi_RHS, index: int) -> types.ID {
 	if rhs.is_call_spread {
+		if rhs.callee == -2 {
+			return rhs.assert_target if index == 0 else types.BOOL
+		}
 		if rhs.return_types != nil {
 			return rhs.return_types[index]
 		}
@@ -2850,7 +2864,7 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 		diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got none", label, count)
 		return {}, false
 	}
-	if len(ast_list) == 1 && ast_list[0].kind == .Call {
+	if len(ast_list) == 1 && (ast_list[0].kind == .Call || ast_list[0].kind == .Type_Assert) {
 		checked_call := check_expr_impl(c, ast_list[0], false, true)
 		if checked_call == nil {
 			return {}, false
@@ -2864,10 +2878,15 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 			exprs := make([]^checked.Expr, 1)
 			exprs[0] = checked_call
 			rt_types: []types.ID = nil
-			if checked_call.callee < 0 {
+			assert_target := types.INVALID
+			callee_field := checked_call.callee
+			if checked_call.kind == .Type_Assert {
+				callee_field = -2
+				assert_target = checked_call.type
+			} else if checked_call.callee < 0 {
 				rt_types = types.proc_data(&c.program.types, checked_call.left.type).returns[:]
 			}
-			return Multi_RHS{exprs = exprs, is_call_spread = true, callee = checked_call.callee, return_types = rt_types}, true
+			return Multi_RHS{exprs = exprs, is_call_spread = true, callee = callee_field, return_types = rt_types, assert_target = assert_target}, true
 		}
 		if count != 1 {
 			diag.add(c.diags, pos, "%s mismatch: %d target(s) but expression provides 1 value", label, count)
@@ -3266,12 +3285,12 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			if single_ast == nil {
 				single_ast = stmt.exprs[0]
 			}
-			if single_ast.kind == .Call {
+			if single_ast.kind == .Call || single_ast.kind == .Type_Assert {
 				ce := check_expr_impl(c, single_ast, false, true)
 				if ce == nil {
 					return nil, false
 				}
-				if ce.kind == .Call {
+				if ce.kind == .Call || ce.kind == .Type_Assert {
 					callee_count := call_return_count(c, ce)
 					if callee_count > 1 {
 						if callee_count != nret {

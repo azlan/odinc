@@ -3178,6 +3178,19 @@ main :: proc() {
 	_ = a.(string)
 }'
 
+build_and_run any_type_assertion_ok 42 'package main
+main :: proc() -> int {
+	a: any = 42
+	v, ok := a.(int)
+	if !ok || v != 42 { return 1 }
+	b: any = "hi"
+	s, ok2 := b.(int)
+	if ok2 || s != 0 { return 2 }
+	x := a.(int)
+	if x != 42 { return 3 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
