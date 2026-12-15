@@ -4322,6 +4322,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run switch_range_cases 42 'package main
+classify :: proc(r: int) -> int {
+	switch r {
+	case 48..=57:
+		return 1
+	case 97..<122:
+		return 2
+	case 65:
+		return 3
+	case:
+		return 0
+	}
+}
+main :: proc() -> int {
+	if classify(53) != 1 { return 1 }
+	if classify(98) != 2 { return 2 }
+	if classify(122) != 0 { return 3 }
+	if classify(65) != 3 { return 4 }
+	if classify(33) != 0 { return 5 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

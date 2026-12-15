@@ -1246,7 +1246,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap:
 		unreachable()
 	}
@@ -3621,6 +3621,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Min_Max:
 		emit_min_max_expr(p, expr)
 
+	case .Range_Expr:
+		unreachable()
+
 	case .Variadic_Pack:
 		emit_variadic_pack(p, expr)
 
@@ -4435,6 +4438,31 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					continue
 				}
 				for value in c.values {
+					if value.kind == .Range_Expr {
+						signed_range := is_signed_int_kind(tag_kind)
+						hi_label := new_label(p)
+						next_label := new_label(p)
+						emit_load_value_from_rbp(p, tag.type, tag_disp)
+						emit_expr(p, value.left)
+						mov_r64_r64(e, .RCX, .RAX)
+						emit_load_value_from_rbp(p, tag.type, tag_disp)
+						cmp_r64_r64(e, .RAX, .RCX)
+						emit_jcc(p, .GE if signed_range else .AE, hi_label)
+						emit_jmp(p, next_label)
+						bind_label(p, hi_label)
+						emit_load_value_from_rbp(p, tag.type, tag_disp)
+						emit_expr(p, value.right)
+						mov_r64_r64(e, .RCX, .RAX)
+						emit_load_value_from_rbp(p, tag.type, tag_disp)
+						cmp_r64_r64(e, .RAX, .RCX)
+						if value.or_index == 1 {
+							emit_jcc(p, .LE if signed_range else .BE, body_labels[i])
+						} else {
+							emit_jcc(p, .L if signed_range else .B, body_labels[i])
+						}
+						bind_label(p, next_label)
+						continue
+					}
 					emit_expr(p, value)
 					if tag_kind == .String {
 						emit_string_match_from_temp(p, tag_disp, body_labels[i])

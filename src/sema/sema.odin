@@ -2691,11 +2691,25 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return 0, false
 		}
 		v, ok := eval_array_len_expr(te.array_len_expr, &tt.array_len_consts)
-		if !ok {
-			diag.add(diags, te.pos, "array length must be a compile-time constant")
-			return 0, false
+		if ok {
+			return v, true
 		}
-		return v, true
+		{
+			saved_diags := len(diags.items)
+			env := Const_Env{tt = tt, diags = diags}
+			cv, cv_ok := const_eval_expr(&env, te.array_len_expr, false)
+			if cv_ok && types.is_integer(tt, cv.type) {
+				resize(&diags.items, saved_diags)
+				wrapped := wrap_int_value(tt, cv.type, cv.int_value)
+				if types.is_signed_integer(tt, cv.type) {
+					return int(i64(wrapped)), true
+				}
+				return int(wrapped), true
+			}
+			resize(&diags.items, saved_diags)
+		}
+		diag.add(diags, te.pos, "array length must be a compile-time constant")
+		return 0, false
 	}
 	if te.array_len_name == "?" {
 		return 0, true
@@ -3167,7 +3181,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 		return false
 	}
-	if expr.kind == .Int_Literal && expr.type == types.INT {
+	if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.U8) {
 		if types.is_integer(tt, want) {
 			if !int_literal_fits_type(tt, expr.int_value, want) {
 				if want == types.INT {
@@ -3585,6 +3599,30 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 		diag.add(c.diags, e.pos, "cannot cast %s to %s", type_name(&c.program.types, operand.type), type_name(&c.program.types, target))
 		return nil
+	}
+
+	case .Range_Expr:
+	{
+		lo_e := check_expr(c, e.left, false)
+		if lo_e == nil {
+			return nil
+		}
+		hi_e := check_expr(c, e.right, false)
+		if hi_e == nil {
+			return nil
+		}
+		if !coerce_expr(c, hi_e, lo_e.type) {
+			diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.program.types, hi_e.type), type_name(&c.program.types, lo_e.type))
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Range_Expr
+		out.pos = e.pos
+		out.type = lo_e.type
+		out.left = lo_e
+		out.right = hi_e
+		out.or_index = 1 if e.assert_ok else 0
+		return out
 	}
 
 	case .Spread:
@@ -6652,7 +6690,14 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 						break
 					}
 					if stmt.expr != nil {
-						if !coerce_expr(c, ce, tag_type) {
+						if ce.kind == .Range_Expr {
+							if !coerce_expr(c, ce.left, tag_type) || !coerce_expr(c, ce.right, tag_type) {
+								diag.add(c.diags, av.pos, "case value has type %s, expected %s", type_name(&c.program.types, ce.type), type_name(&c.program.types, tag_type))
+								values_ok = false
+								break
+							}
+							ce.type = tag_type
+						} else if !coerce_expr(c, ce, tag_type) {
 							diag.add(c.diags, av.pos, "case value has type %s, expected %s", type_name(&c.program.types, ce.type), type_name(&c.program.types, tag_type))
 							values_ok = false
 							break

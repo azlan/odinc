@@ -1576,6 +1576,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 		}
 		sd.poly_names = poly_names[:]
 	}
+	skip_directives(p)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
 		return sd, false
 	}
@@ -3007,12 +3008,58 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 				}
 				values = list[:]
 			} else {
-				list, list_ok := parse_comma_expr_list(p, file)
+				list := make([dynamic]^ast.Expr, 0, 2)
+				list_ok := true
+				for {
+					lo_expr, lo_ok := parse_expr_nested(p, file)
+					if !lo_ok {
+						list_ok = false
+						break
+					}
+					if peek(p).kind == .Dot_Dot {
+						advance(p)
+						inclusive := false
+						if peek(p).kind == .Lt {
+							advance(p)
+						} else if peek(p).kind == .Assign {
+							advance(p)
+							inclusive = true
+						} else {
+							fail(p, peek(p), "expected '..<' or '..=' in switch case range")
+							ast.destroy_expr(lo_expr)
+							list_ok = false
+							break
+						}
+						hi_expr, hi_ok := parse_expr_nested(p, file)
+						if !hi_ok {
+							ast.destroy_expr(lo_expr)
+							list_ok = false
+							break
+						}
+						range_node := new(ast.Expr)
+						range_node^ = ast.Expr{kind = .Range_Expr, pos = lo_expr.pos, left = lo_expr, right = hi_expr, assert_ok = inclusive}
+						append(&list, range_node)
+					} else {
+						append(&list, lo_expr)
+					}
+					if peek(p).kind == .Comma {
+						advance(p)
+						if peek(p).kind == .Colon {
+							break
+						}
+						continue
+					}
+					break
+				}
 				if !list_ok {
+					for v in list {
+						ast.destroy_expr(v)
+					}
+					delete(list)
 					s.cases = cases[:]
 					return nil, false
 				}
-				values = list
+				values = list[:]
 			}
 		}
 		if _, colon_ok := expect(p, .Colon); !colon_ok {
@@ -3684,6 +3731,18 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			base = node
 			continue
 		}
+		if tok.kind == .Arrow {
+			advance(p)
+			field_tok2, field_ok2 := expect(p, .Ident)
+			if !field_ok2 {
+				ast.destroy_expr(base)
+				return nil, false
+			}
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Field, pos = tok.pos, name = text_of(file, field_tok2), left = base}
+			base = node
+			continue
+		}
 		if tok.kind == .Dot {
 			advance(p)
 			if peek(p).kind == .LParen {
@@ -4328,6 +4387,22 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			loc_line, loc_col := source.location(file, start_tok.pos)
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Caller_Location, pos = start_tok.pos, name = p.cur_proc_name, loc_file = file.path, loc_line = loc_line, loc_col = loc_col}
+			return node, true
+		}
+		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "defined" {
+			advance(p)
+			advance(p)
+			if _, open_ok := expect(p, .LParen); !open_ok {
+				return nil, false
+			}
+			if _, name_ok := expect(p, .Ident); !name_ok {
+				return nil, false
+			}
+			if _, close_ok := expect(p, .RParen); !close_ok {
+				return nil, false
+			}
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Bool_Literal, pos = start_tok.pos, bool_value = true}
 			return node, true
 		}
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "config" {
