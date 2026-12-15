@@ -1825,6 +1825,20 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 	}
 
 	case .Field:
+		if e.left != nil && e.left.kind == .Ident && env.tt != nil && env.tt.enum_member_values != nil {
+			key_fb := make([dynamic]u8, 0, len(e.left.name) + 1 + len(e.name))
+			for ch_fb in 0 ..< len(e.left.name) { append(&key_fb, e.left.name[ch_fb]) }
+			append(&key_fb, '.')
+			for ch_fb2 in 0 ..< len(e.name) { append(&key_fb, e.name[ch_fb2]) }
+			if mv_fb, mv_fb_ok := env.tt.enum_member_values[string(key_fb[:])]; mv_fb_ok {
+				delete(key_fb)
+				if eid_fb := types.find_named(env.tt, e.left.name); eid_fb != types.INVALID {
+					return Const_Value{type = eid_fb, int_value = mv_fb}, true
+				}
+				return Const_Value{type = types.INT, int_value = mv_fb}, true
+			}
+			delete(key_fb)
+		}
 		if e.left != nil && e.left.kind == .Ident && env.enums != nil {
 			enum_id := find_enum_by_name(env.tt, env.enums, e.left.name)
 			if enum_id != types.INVALID {
@@ -4498,18 +4512,82 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		return types.INVALID, false
 	}
 	tmpl := &tt.generic_structs[tmpl_idx]
-	if len(te.type_args) != len(tmpl.poly_names) {
+	if len(te.type_args) > len(tmpl.poly_names) {
 		diag.add(diags, te.pos, "generic type '%s' expects %d type argument(s), got %d", te.name, len(tmpl.poly_names), len(te.type_args))
 		return types.INVALID, false
 	}
-	bounds := make([]types.ID, len(te.type_args))
+	bounds := make([]types.ID, len(tmpl.poly_names))
 	defer delete(bounds)
+	int_defaults_gs := make([]int, len(tmpl.poly_names))
+	defer delete(int_defaults_gs)
+	int_default_types_gs := make([]types.ID, len(tmpl.poly_names))
+	defer delete(int_default_types_gs)
+	has_int_default_gs := make([]bool, len(tmpl.poly_names))
+	defer delete(has_int_default_gs)
 	for ta, i in te.type_args {
+		if ta.kind == .Named && len(ta.name) > 1 && ta.name[0] == '.' {
+			constraint_gs := ""
+			if i < len(tmpl.poly_constraints) {
+				constraint_gs = tmpl.poly_constraints[i]
+			}
+			if constraint_gs == "" || tt.enum_member_values == nil {
+				diag.add(diags, ta.pos, "implicit selector type argument requires a constrained parameter")
+				return types.INVALID, false
+			}
+			key_gs := make([dynamic]u8, 0, len(constraint_gs) + 1 + len(ta.name))
+			for ch_gs in 0 ..< len(constraint_gs) { append(&key_gs, constraint_gs[ch_gs]) }
+			append(&key_gs, '.')
+			for ch_gs2 in 1 ..< len(ta.name) { append(&key_gs, ta.name[ch_gs2]) }
+			mv_gs, mv_gs_ok := tt.enum_member_values[string(key_gs[:])]
+			delete(key_gs)
+			if !mv_gs_ok {
+				diag.add(diags, ta.pos, "enum '%s' has no member '%s'", constraint_gs, ta.name[1:])
+				return types.INVALID, false
+			}
+			int_defaults_gs[i] = int(i64(mv_gs))
+			if eid_gs := types.find_named(tt, constraint_gs); eid_gs != types.INVALID {
+				int_default_types_gs[i] = eid_gs
+			} else {
+				int_default_types_gs[i] = types.INT
+			}
+			has_int_default_gs[i] = true
+			bounds[i] = types.INVALID
+			continue
+		}
 		bt, bt_ok := resolve_type_expr(tt, ta, diags, "type argument")
 		if !bt_ok || bt == types.INVALID || bt == types.VOID {
 			return types.INVALID, false
 		}
 		bounds[i] = bt
+	}
+	for i in len(te.type_args) ..< len(tmpl.poly_names) {
+		def_gs: ^ast.Expr = nil
+		if i < len(tmpl.poly_defaults) {
+			def_gs = tmpl.poly_defaults[i]
+		}
+		if def_gs == nil {
+			diag.add(diags, te.pos, "generic type '%s' expects %d type argument(s), got %d", te.name, len(tmpl.poly_names), len(te.type_args))
+			return types.INVALID, false
+		}
+		scratch_gs2: diag.List
+		if tid_gs, tid_gs_ok := resolve_type_arg(tt, def_gs, &scratch_gs2, "default type argument"); tid_gs_ok && tid_gs != types.INVALID && tid_gs != types.VOID {
+			bounds[i] = tid_gs
+			diag.destroy(&scratch_gs2)
+			continue
+		}
+		diag.destroy(&scratch_gs2)
+		scratch_gs3: diag.List
+		env_gs3 := Const_Env{tt = tt, diags = &scratch_gs3}
+		cv_gs3, cv_gs3_ok := const_eval_expr(&env_gs3, def_gs, false)
+		diag.destroy(&scratch_gs3)
+		if !cv_gs3_ok {
+			diag.add(diags, te.pos, "generic type '%s' argument %d has no valid default", te.name, i)
+			return types.INVALID, false
+		}
+		int_defaults_gs[i] = int(cv_gs3.int_value)
+		int_default_types_gs[i] = cv_gs3.type
+		has_int_default_gs[i] = true
+		bounds[i] = types.INVALID
 	}
 	for gi in 0 ..< len(tt.generic_insts) {
 		inst := &tt.generic_insts[gi]
@@ -4549,9 +4627,17 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	append(&tt.generic_insts, types.Generic_Instantiation{name = te.name, bounds = bounds_copy, id = id, in_progress = true})
 	saved_names_len := len(tt.subst_names)
 	saved_ids_len := len(tt.subst_ids)
+	saved_int_names_gs := len(tt.int_subst_names)
+	saved_int_types_gs := len(tt.int_subst_types)
+	saved_int_values_gs := len(tt.int_subst_values)
 	for n, i in tmpl.poly_names {
 		append(&tt.subst_names, n)
 		append(&tt.subst_ids, bounds[i])
+		if has_int_default_gs[i] {
+			append(&tt.int_subst_names, n)
+			append(&tt.int_subst_types, int_default_types_gs[i])
+			append(&tt.int_subst_values, int_defaults_gs[i])
+		}
 	}
 	data := types.struct_data(tt, id)
 	offset := 0
@@ -4588,6 +4674,9 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	}
 	resize(&tt.subst_names, saved_names_len)
 	resize(&tt.subst_ids, saved_ids_len)
+	resize(&tt.int_subst_names, saved_int_names_gs)
+	resize(&tt.int_subst_types, saved_int_types_gs)
+	resize(&tt.int_subst_values, saved_int_values_gs)
 	tt.generic_insts[inst_idx].in_progress = false
 	if !ok {
 		return types.INVALID, false
@@ -7412,8 +7501,17 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 				return out
 			}
 		}
+		saved_nd_fld := len(c.diags.items)
 		base := check_expr(c, e.left, false)
 		if base == nil {
+			is_missing_member := false
+			for mmp2 in c.program.types.missing_member_positions {
+				if mmp2 == e.pos { is_missing_member = true }
+			}
+			if is_missing_member {
+				resize(&c.diags.items, saved_nd_fld)
+				diag.add(c.diags, e.pos, "package '%s' has no member '%s'", e.left.name, e.name)
+			}
 			return nil
 		}
 		if base.type == types.CONTEXT {
@@ -11971,6 +12069,28 @@ subst_sizeof_locals :: proc(c: ^Checker, e: ^ast.Expr) {
 		if arg_name == "" && e.args[0].type_expr != nil {
 			arg_name = e.args[0].type_expr.name
 		}
+		if e.args[0].type_expr != nil && e.args[0].type_expr.pkg != "" && e.args[0].type_expr.name != "" {
+			pkg_id_node := new(ast.Expr)
+			pkg_id_node.kind = .Ident
+			pkg_id_node.pos = e.args[0].pos
+			pkg_id_node.name = e.args[0].type_expr.pkg
+			field_node_sz := new(ast.Expr)
+			field_node_sz.kind = .Field
+			field_node_sz.pos = e.args[0].pos
+			field_node_sz.name = e.args[0].type_expr.name
+			field_node_sz.left = pkg_id_node
+			saved_nd_sz := len(c.diags.items)
+			checked_sz := check_expr(c, field_node_sz, false)
+			if checked_sz != nil {
+				v_sz := types.size_of(&c.program.types, checked_sz.type) if e.name == "size_of" else types.align_of(&c.program.types, checked_sz.type)
+				e.kind = .Int_Literal
+				e.int_value = u64(v_sz)
+				e.args = nil
+				e.type_expr = nil
+				return
+			}
+			resize(&c.diags.items, saved_nd_sz)
+		}
 		if li := scopes_lookup(&c.scopes, arg_name); li >= 0 {
 			lt := c.procedure.locals[li].type
 			v := types.size_of(&c.program.types, lt) if e.name == "size_of" else types.align_of(&c.program.types, lt)
@@ -12726,6 +12846,23 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		return s, true
 
 	case .For_Iter:
+		if stmt.init != nil {
+			outer_blk_fi := new_stmt(c, .Block, stmt.pos)
+			inner_fi := stmt
+			inner_fi.init = nil
+			outer_blk_fi.body = make([]^checked.Stmt, 2)
+			init_checked_fi, init_fi_ok := check_stmt(c, stmt.init)
+			if !init_fi_ok {
+				return nil, false
+			}
+			outer_blk_fi.body[0] = init_checked_fi
+			inner_checked_fi, inner_fi_ok := check_stmt(c, inner_fi)
+			if !inner_fi_ok {
+				return nil, false
+			}
+			outer_blk_fi.body[1] = inner_checked_fi
+			return outer_blk_fi, true
+		}
 		pos := stmt.pos
 		c.iter_counter += 1
 		counter := c.iter_counter
@@ -13270,6 +13407,16 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 				values_ok := true
 				for av, vi in ac.values {
 					if is_type_switch {
+						if av.kind == .Nil_Literal {
+							ce_nil := new_expr(c)
+							ce_nil.kind = .Int_Literal
+							ce_nil.type = types.TYPEID
+							ce_nil.pos = av.pos
+							ce_nil.int_value = 0
+							values[vi] = ce_nil
+							bound_type = types.VOID
+							continue
+						}
 						tid, tid_ok := resolve_type_arg(&c.program.types, av, c.diags, "type switch")
 						if !tid_ok {
 							values_ok = false
@@ -13546,7 +13693,7 @@ stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
 			}
 			next_returns = true
 		}
-		return has_default
+		return has_default || s.is_type_switch
 	}
 	return false
 }
@@ -13766,7 +13913,9 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		return {}, false
 	}
 
-	program.types.array_len_consts = make(map[string]int)
+		if file.missing_member_nodes != nil {
+		for mmp in file.missing_member_nodes { append(&program.types.missing_member_positions, mmp) }
+	}program.types.array_len_consts = make(map[string]int)
 	for &cd in file.consts {
 		if v, vok := eval_array_len_expr(cd.expr, &program.types.array_len_consts); vok {
 			program.types.array_len_consts[cd.name] = v
@@ -13801,7 +13950,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			for f, fi in sd.fields {
 				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using}
 			}
-			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, poly_names = sd.poly_names, fields = gfields})
+			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
 			continue
 		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
@@ -14278,6 +14427,17 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			}
 		}
 		append(&enum_infos, ei)
+		if program.types.enum_member_values == nil {
+			program.types.enum_member_values = make(map[string]u64)
+		}
+		for m_reg in ei.members {
+			key_reg := make([dynamic]u8, 0, len(ed.name) + 1 + len(m_reg.name))
+			for ch_reg in 0 ..< len(ed.name) { append(&key_reg, ed.name[ch_reg]) }
+			append(&key_reg, '.')
+			for ch_reg2 in 0 ..< len(m_reg.name) { append(&key_reg, m_reg.name[ch_reg2]) }
+			program.types.enum_member_values[string(key_reg[:])] = m_reg.value
+			delete(key_reg)
+		}
 		if program.enum_names == nil {
 			program.enum_names = make(map[int][]string)
 			program.enum_values = make(map[int][]u64)

@@ -102,6 +102,8 @@ Generic_Field :: struct {
 Generic_Struct_Info :: struct {
 	name: string,
 	poly_names: []string,
+	poly_defaults: []^ast.Expr,
+	poly_constraints: []string,
 	fields: []Generic_Field,
 }
 
@@ -141,11 +143,14 @@ Table :: struct {
 	unions: [dynamic]Union_Data,
 	array_len_consts: map[string]int,
 	anon_enum_members: map[ID][]Anon_Enum_Member,
+	enum_member_values: map[string]u64,
+	missing_member_positions: [dynamic]int,
 	aliases: map[string]ID,
 }
 
 table_init :: proc(t: ^Table) {
 	t.aliases = make(map[string]ID)
+	t.enum_member_values = make(map[string]u64)
 	append(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
 	append(&t.infos, Info{kind = .Void, name = "void"})
 	append(&t.infos, Info{kind = .Int, size = 8, align = 8, name = "int"})
@@ -234,6 +239,9 @@ table_destroy :: proc(t: ^Table) {
 	}
 	if t.anon_enum_members != nil {
 		delete(t.anon_enum_members)
+	}
+	if t.enum_member_values != nil {
+		delete(t.enum_member_values)
 	}
 	if t.array_len_consts != nil {
 		delete(t.array_len_consts)

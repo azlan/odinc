@@ -129,6 +129,8 @@ Struct_Decl :: struct {
 	private_file: bool,
 	name_pos: int,
 	poly_names: []string,
+	poly_defaults: []^Expr,
+	poly_constraints: []string,
 	fields: []Param,
 	pos: int,
 	end_pos: int,
@@ -266,6 +268,7 @@ File :: struct {
 	stmts_owned: []^Stmt,
 	types_owned: []^Type_Expr,
 	owned_bytes: [][]u8,
+	missing_member_nodes: []int,
 }
 
 destroy_expr :: proc(e: ^Expr) {

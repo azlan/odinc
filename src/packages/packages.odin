@@ -68,6 +68,7 @@ Load_Context :: struct {
 	rewrite_file_idx: int,
 	file_locs:  map[^ast.File]^File_Loc,
 	locs:       [dynamic]^File_Loc,
+	missing_member_positions: [dynamic]int,
 	ok:         bool,
 }
 
@@ -207,6 +208,9 @@ destroy_context :: proc(ctx: ^Load_Context) {
 		}
 	}
 	delete(ctx.locs)
+	if ctx.missing_member_positions != nil {
+		delete(ctx.missing_member_positions)
+	}
 	delete(ctx.file_locs)
 	for i in 0 ..< len(ctx.packages) {
 		pkg := &ctx.packages[i]
@@ -921,7 +925,15 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 					pgd.name = mangled
 				}
 				for &member in pgd.members {
-					if mangled, ok := pkg.symbols[scoped_symbol_key(member, fi)]; ok {
+					if dot_i_pg := strings.index_byte(member, '.'); dot_i_pg > 0 {
+						alias_pg := member[:dot_i_pg]
+						mname_pg := member[dot_i_pg+1:]
+						if tidx_pg, alias_ok_pg := pkg.aliases[alias_pg]; alias_ok_pg {
+							if mangled_pg, ok_pg := ctx.packages[tidx_pg].symbols[mname_pg]; ok_pg {
+								member = mangled_pg
+							}
+						}
+					} else if mangled, ok := pkg.symbols[scoped_symbol_key(member, fi)]; ok {
 						member = mangled
 					} else if mangled, ok := pkg.symbols[member]; ok {
 						member = mangled
@@ -1152,9 +1164,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 					ast.destroy_expr(old_left)
 					return
 				}
-				add_at_loc(ctx, loc, e.pos, "package '%s' has no member '%s'", e.left.name, e.name)
-				ctx.ok = false
-				return
+				append(&ctx.missing_member_positions, e.pos)
 			}
 		}
 
@@ -1245,8 +1255,8 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 					ctx.ok = false
 				}
 			} else {
-				add_at_loc(ctx, loc, te.pos, "unknown package '%s'", te.pkg)
-				ctx.ok = false
+				// Unknown qualifier: may be a value expression (e.g. size_of(field))
+				// misparsed as a type; leave for the checker to resolve.
 			}
 		} else {
 			if mangled, ok := symbol_lookup(ctx, pkg_index, te.name); ok {
@@ -1279,6 +1289,10 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 
 @(private)
 merge_into_main :: proc(ctx: ^Load_Context) {
+	if len(ctx.missing_member_positions) > 0 {
+		ctx.main_file.missing_member_nodes = ctx.missing_member_positions[:]
+		ctx.missing_member_positions = nil
+	}
 	main := ctx.main_file
 	n := len(ctx.packages)
 
