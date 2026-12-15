@@ -260,6 +260,19 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .LBracket {
 		tok := advance(p)
+		if peek(p).kind == .Ident && text_of(file, peek(p)) == "dynamic" {
+			advance(p)
+			if _, close_ok := expect(p, .RBracket); !close_ok {
+				return nil, false
+			}
+			elem, elem_ok := parse_type_expr(p, file)
+			if !elem_ok {
+				return nil, false
+			}
+			node := new_type_expr(p, .Dynamic, tok.pos)
+			node.elem = elem
+			return node, true
+		}
 		if peek(p).kind == .Caret {
 			advance(p)
 			if _, close_ok := expect(p, .RBracket); !close_ok {

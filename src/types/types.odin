@@ -26,9 +26,10 @@ RAWPTR  :: ID(17)
 ANY     :: ID(18)
 COMPLEX64 :: ID(19)
 COMPLEX128 :: ID(20)
-FIRST_DYNAMIC :: ID(21)
+DYNAMIC :: ID(21)
+FIRST_DYNAMIC :: ID(22)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic }
 
 Info :: struct {
 	kind: Kind,
@@ -103,6 +104,7 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .Any, size = 16, align = 8, name = "any"})
 	append(&t.infos, Info{kind = .Complex64, size = 8, align = 4, elem = F32, name = "complex64"})
 	append(&t.infos, Info{kind = .Complex128, size = 16, align = 8, elem = F64, name = "complex128"})
+	append(&t.infos, Info{kind = .Dynamic, size = 24, align = 8, name = "[dynamic]"})
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -155,7 +157,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -523,6 +525,25 @@ add_named_simd :: proc(t: ^Table, name: string, elem: ID, lanes: int) -> ID {
 		elem = elem,
 		array_len = lanes,
 		name = owned_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+add_dynamic :: proc(t: ^Table, elem: ID) -> ID {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
+		if t.infos[i].kind == .Dynamic && t.infos[i].elem == elem {
+			return ID(i)
+		}
+	}
+	einfo := info_of(t, elem)
+	dyn_name := fmt.aprintf("[dynamic]%s", einfo.name)
+	append(&t.infos, Info{
+		kind = .Dynamic,
+		size = 24,
+		align = 8,
+		elem = elem,
+		name = dyn_name,
 		owns_name = true,
 	})
 	return ID(len(t.infos) - 1)

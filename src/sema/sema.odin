@@ -1536,7 +1536,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return true
 		}
 
-	case .Void, .Invalid, .Typeid, .Rawptr, .Any:
+	case .Void, .Invalid, .Typeid, .Rawptr, .Any, .Dynamic:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
 	}
@@ -1907,6 +1907,13 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return types.INVALID, false
 		}
 		return types.add_simd(tt, elem, lanes), true
+	}
+	if te.kind == .Dynamic {
+		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_ok || elem == types.INVALID || elem == types.VOID {
+			return types.INVALID, false
+		}
+		return types.add_dynamic(tt, elem), true
 	}
 	if te.kind == .Procedure {
 		param_ids := make([dynamic]types.ID, 0, len(te.proc_params))
@@ -2677,7 +2684,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		base_kind := types.kind_of(&c.program.types, base.type)
-		if base_kind != .Array && base_kind != .Slice && base_kind != .String && base_kind != .Multi_Pointer {
+		if base_kind != .Array && base_kind != .Slice && base_kind != .String && base_kind != .Multi_Pointer && base_kind != .Dynamic {
 			diag.add(c.diags, e.pos, "indexing requires an array, slice, string, or multi-pointer, got %s", type_name(&c.program.types, base.type))
 			return nil
 		}
@@ -2705,7 +2712,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		base_kind := types.kind_of(&c.program.types, base.type)
 		result_type := types.INVALID
 		#partial switch base_kind {
-		case .Array, .Slice:
+		case .Array, .Slice, .Dynamic:
 			result_type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, base.type))
 		case .String:
 			result_type = types.STRING
@@ -3239,6 +3246,77 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = types.elem_of(&c.program.types, arg.type)
 			return out
 		}
+		if callee_index < 0 && (e.name == "append" || e.name == "pop" || e.name == "clear") {
+			if e.name == "append" && len(e.args) < 2 {
+				diag.add(c.diags, e.pos, "'append' expects at least 2 arguments, got %d", len(e.args))
+				return nil
+			}
+			if e.name != "append" && len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+				return nil
+			}
+			target := check_expr(c, e.args[0], false)
+			if target == nil {
+				return nil
+			}
+			if target.kind != .Address_Of || types.kind_of(&c.program.types, types.elem_of(&c.program.types, target.type)) != .Dynamic {
+				diag.add(c.diags, e.args[0].pos, "'%s' expects a pointer to a dynamic array", e.name)
+				return nil
+			}
+			header := target.left
+			elem_type := types.elem_of(&c.program.types, types.elem_of(&c.program.types, target.type))
+			out := new_expr(c)
+			out.pos = e.pos
+			out.left = header
+			if e.name == "pop" {
+				out.kind = .Pop
+				out.type = elem_type
+				return out
+			}
+			if e.name == "clear" {
+				out.kind = .Clear
+				out.type = types.VOID
+				return out
+			}
+			out.kind = .Append
+			out.type = types.VOID
+			// Spread form: append(&d, slice)
+			if len(e.args) == 2 {
+				second := check_expr(c, e.args[1], false)
+				if second == nil {
+					return nil
+				}
+				if types.kind_of(&c.program.types, second.type) == .Slice && types.elem_of(&c.program.types, second.type) == elem_type {
+					out.or_index = 1
+					spread_args := make([]^checked.Expr, 1)
+					spread_args[0] = second
+					out.args = spread_args
+					return out
+				}
+				// Fall through to single-value form using `second` as the value.
+				if !coerce_expr(c, second, elem_type) {
+					diag.add(c.diags, e.args[1].pos, "append element has type %s, expected %s", type_name(&c.program.types, second.type), type_name(&c.program.types, elem_type))
+					return nil
+				}
+				single_args := make([]^checked.Expr, 1)
+				single_args[0] = second
+				out.args = single_args
+				return out
+			}
+			out.args = make([]^checked.Expr, len(e.args) - 1)
+			for a, i in e.args[1:] {
+				ca := check_expr(c, a, false)
+				if ca == nil {
+					return nil
+				}
+				if !coerce_expr(c, ca, elem_type) {
+					diag.add(c.diags, a.pos, "append element %d has type %s, expected %s", i + 1, type_name(&c.program.types, ca.type), type_name(&c.program.types, elem_type))
+					return nil
+				}
+				out.args[i] = ca
+			}
+			return out
+		}
 		if callee_index < 0 && e.name == "cap" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'cap' expects exactly 1 argument, got %d", len(e.args))
@@ -3265,7 +3343,15 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.left = arg
 				return out
 			}
-			diag.add(c.diags, e.pos, "'cap' is only supported for arrays and slices")
+			if arg_kind == .Dynamic {
+				out := new_expr(c)
+				out.kind = .Cap
+				out.type = types.INT
+				out.pos = e.pos
+				out.left = arg
+				return out
+			}
+			diag.add(c.diags, e.pos, "'cap' is only supported for arrays, slices, and dynamic arrays")
 			return nil
 		}
 		if callee_index < 0 && e.name == "len" {
@@ -3286,7 +3372,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
 				return out
 			}
-			if arg_kind == .String || arg_kind == .Slice || arg_kind == .CString {
+			if arg_kind == .String || arg_kind == .Slice || arg_kind == .CString || arg_kind == .Dynamic {
 				out := new_expr(c)
 				out.kind = .Len
 				out.type = types.INT
@@ -4015,7 +4101,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if expr == nil {
 			return nil, false
 		}
-		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue {
+		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear {
 			diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}

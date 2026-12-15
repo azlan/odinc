@@ -3389,6 +3389,32 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run dynamic_arrays 42 'package main
+main :: proc() -> int {
+	d: [dynamic]int
+	append(&d, 10, 20, 30)
+	if len(d) != 3 || cap(d) < 3 { return 1 }
+	if d[0] + d[1] + d[2] != 60 { return 2 }
+	append(&d, 40)
+	if d[3] != 40 { return 3 }
+	src := [2]int{50, 60}
+	append(&d, src[:])
+	if len(d) != 6 || d[5] != 60 { return 4 }
+	v := pop(&d)
+	if v != 60 || len(d) != 5 { return 5 }
+	d[0] = 99
+	s := d[1:3]
+	if len(s) != 2 || s[0] != 20 { return 6 }
+	clear(&d)
+	if len(d) != 0 { return 7 }
+	append(&d, 42)
+	if d[0] != 42 { return 8 }
+	sum := 0
+	for x in d { sum += x }
+	if sum != 42 { return 9 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
