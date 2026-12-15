@@ -501,7 +501,8 @@ scan_number :: proc(l: ^Lexer) -> Token {
 	if pos < len(text) && text[pos] == '.' {
 		next_is_digit := pos + 1 < len(text) && is_digit(text[pos + 1])
 		next_is_ident := pos + 1 < len(text) && is_ident_start(text[pos + 1])
-		if next_is_digit || !next_is_ident {
+		next_is_dot := pos + 1 < len(text) && text[pos + 1] == '.'
+		if next_is_digit || (!next_is_ident && !next_is_dot) {
 			has_dot = true
 			pos += 1
 			for pos < len(text) && (is_digit(text[pos]) || text[pos] == '_') {

@@ -78,7 +78,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     scalars, strings, slices, pointers and aggregates;
   - untyped `nil` literal coercible to pointers, slices, strings and cstrings
     (locals, globals, aggregates, args/returns, assignments, `==`/`!=` nil checks);
-  - control flow (`if`, `else if`, `else`, `for` forms, tagged/tagless `switch`
+  - control flow (`if`, `else if`, `else`, `for` forms including `for i in a..<b`
+    and `a..=b` range loops, tagged/tagless `switch`
     with multi-value cases/default and `break`, `break`, `continue`, blocks,
     shadowing), `defer` call/block statements with LIFO scope cleanup on
     normal exit/return/break/continue and return-value preservation;
@@ -92,7 +93,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 80 unit tests and 264 end-to-end compile/run/reject tests pass via
+- 80 unit tests and 265 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -111,7 +112,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   aggregate string/cstring globals, pointer globals/fields, slice globals,
   multiple/named returns, tagged/tagless switches, assert/panic runtime failures,
   zero-initialized declarations, nil literals/nil comparisons, transmute builtin,
-  `using` field promotion, and loader rejection of unresolved symbols.
+  `using` field promotion, range loops, and loader rejection of unresolved
+  symbols.
 - Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string

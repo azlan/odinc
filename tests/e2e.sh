@@ -2664,6 +2664,34 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run for_range_loops 42 'package main
+calls: int = 0
+bound :: proc() -> int {
+	calls += 1
+	return 5
+}
+sum_to :: proc(n: int) -> int {
+	s := 0
+	for i in 0..<n { s += i }
+	return s
+}
+sum_inclusive :: proc(n: int) -> int {
+	s := 0
+	for i := 1; i <= n; i += 1 { s += i }
+	return s
+}
+main :: proc() -> int {
+	if sum_to(10) != 45 { return 1 }
+	s := 0
+	for i in 1..=10 { s += i }
+	if s != 55 { return 2 }
+	t := 0
+	for i in 0..<bound() { t += i }
+	if calls != 1 || t != 10 { return 3 }
+	if sum_inclusive(10) != 55 { return 4 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

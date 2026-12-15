@@ -1,5 +1,6 @@
 package parser
 
+import "core:fmt"
 import "../source"
 import "../diag"
 import "../lexer"
@@ -14,6 +15,7 @@ Parser :: struct {
 	owned_stmts: [dynamic]^ast.Stmt,
 	owned_types: [dynamic]^ast.Type_Expr,
 	owned_bytes: [dynamic][]u8,
+	range_counter: int,
 	// True while parsing a top-level condition/post expression that is followed
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
 	suppress_struct_literal: bool,
@@ -1267,6 +1269,24 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 }
 
 @(private)
+make_ident_expr :: proc(name: string, pos: int) -> ^ast.Expr {
+	e := new(ast.Expr)
+	e.kind = .Ident
+	e.pos = pos
+	e.name = name
+	return e
+}
+
+@(private)
+make_int_lit_expr :: proc(v: u64, pos: int) -> ^ast.Expr {
+	e := new(ast.Expr)
+	e.kind = .Int_Literal
+	e.pos = pos
+	e.int_value = v
+	return e
+}
+
+@(private)
 parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.Stmt, bool) {
 	s := new_stmt(p, .For, for_pos)
 
@@ -1278,6 +1298,93 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 		}
 		s.body = body
 		return s, true
+	}
+
+	// Range loop: for i in start..<end { ... } / start..=end
+	if peek(p).kind == .Ident && peek_next(p).kind == .Ident {
+		// Look ahead for `name in ...`.
+		in_tok := p.tokens[p.at + 1]
+		if text_of(file, in_tok) == "in" {
+			name_tok := advance(p) // loop variable
+			advance(p)             // in
+			start_expr, start_ok := parse_expr_nested(p, file)
+			if !start_ok {
+				return nil, false
+			}
+			if _, dd_ok := expect(p, .Dot_Dot); !dd_ok {
+				ast.destroy_expr(start_expr)
+				return nil, false
+			}
+			inclusive := false
+			if peek(p).kind == .Lt {
+				advance(p)
+			} else if peek(p).kind == .Assign {
+				advance(p)
+				inclusive = true
+			} else {
+				fail(p, peek(p), "expected '..<' or '..=' in range loop")
+				ast.destroy_expr(start_expr)
+				return nil, false
+			}
+			sup := p.suppress_struct_literal
+			p.suppress_struct_literal = true
+			end_expr, end_ok := parse_expr(p, file)
+			p.suppress_struct_literal = sup
+			if !end_ok {
+				ast.destroy_expr(start_expr)
+				return nil, false
+			}
+			body, _, body_ok := parse_block(p, file)
+			if !body_ok {
+				ast.destroy_expr(start_expr)
+				ast.destroy_expr(end_expr)
+				return nil, false
+			}
+
+			// Lower to a block containing an end-bound temp and a regular for loop.
+			p.range_counter += 1
+			var_name := text_of(file, name_tok)
+			end_name := fmt.aprintf("__range_end_%d", p.range_counter)
+
+			// __range_end := end_expr
+			end_decl := new_stmt(p, .Var_Decl, name_tok.pos)
+			end_decl.name = end_name
+			end_decl.name_pos = name_tok.pos
+			end_decl.expr = end_expr
+
+			// i := start_expr
+			loop_init := new_stmt(p, .Var_Decl, name_tok.pos)
+			loop_init.name = var_name
+			loop_init.name_pos = name_tok.pos
+			loop_init.expr = start_expr
+
+			// i < / <= __range_end
+			cond := new(ast.Expr)
+			cond.kind = .Binary
+			cond.pos = name_tok.pos
+			cond.binary_op = .Le if inclusive else .Lt
+			cond.left = make_ident_expr(var_name, name_tok.pos)
+			cond.right = make_ident_expr(end_name, name_tok.pos)
+
+			// i += 1
+			post := new_stmt(p, .Assign, name_tok.pos)
+			post.assign_op = .Add
+			post.lhs = make_ident_expr(var_name, name_tok.pos)
+			post.expr = make_int_lit_expr(1, name_tok.pos)
+
+			loop := new_stmt(p, .For, name_tok.pos)
+			loop.init = loop_init
+			loop.cond = cond
+			loop.post = post
+			loop.body = body
+
+			block := new_stmt(p, .Block, name_tok.pos)
+			bl := make([]^ast.Stmt, 2)
+			bl[0] = end_decl
+			bl[1] = loop
+			block.body = bl
+			return block, true
+		}
 	}
 
 	// C-style header: for init; cond; post { ... }
