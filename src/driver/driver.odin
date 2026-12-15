@@ -268,6 +268,15 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 				append(&extra_libs, lib)
 			}
 		}
+		{
+			has_libm := false
+			for el in extra_libs {
+				if el == "libm.so.6" { has_libm = true }
+			}
+			if !has_libm {
+				append(&extra_libs, "libm.so.6")
+			}
+		}
 
 		dynamic_image, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
 			text = module.text,

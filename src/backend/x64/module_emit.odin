@@ -903,6 +903,36 @@ is_stub_runtime_foreign :: proc(pr: ^checked.Procedure) -> bool {
 }
 
 @(private)
+foreign_symbol_name :: proc(name: string) -> string {
+	if len(name) > 5 && name[:5] == "llvm." {
+		rest := name[5:]
+		dot := -1
+		for i in 0 ..< len(rest) {
+			if rest[i] == '.' {
+				dot = i
+			}
+		}
+		base := rest
+		suffix := ""
+		if dot >= 0 {
+			base = rest[:dot]
+			suffix = rest[dot+1:]
+		}
+		if base == "fmuladd" {
+			base = "fma"
+		}
+		buf := make([dynamic]u8, 0, len(base) + 8)
+		for i in 0 ..< len(base) {
+			append(&buf, base[i])
+		}
+		if suffix == "f32" || suffix == "f16" {
+			append(&buf, 'f')
+		}
+		return string(buf[:])
+	}
+	return name
+}
+
 emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -1156,6 +1186,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		if symbol == "" {
 			symbol = callee_proc.name
 		}
+		symbol = foreign_symbol_name(symbol)
 		append(&p.m.relocations, elf.Relocation{
 			offset = u64(off),
 			kind = .PLT32,
@@ -3883,6 +3914,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			if symbol == "" {
 				symbol = callee_p.name
 			}
+			symbol = foreign_symbol_name(symbol)
 			off := lea_rax_rip(e)
 			append(&p.m.relocations, elf.Relocation{
 				offset = u64(off), kind = .PLT32, target = .Symbol, symbol = symbol, addend = -4,
@@ -7124,6 +7156,7 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 					if symbol == "" {
 						symbol = callee_p.name
 					}
+					symbol = foreign_symbol_name(symbol)
 					lea_off := lea_rax_rip(&m.e)
 					append(&m.relocations, elf.Relocation{
 						offset = u64(lea_off), kind = .PLT32, target = .Symbol, symbol = symbol, addend = -4,

@@ -1348,6 +1348,7 @@ when_operand_key :: proc(p: ^Parser, e: ^ast.Expr) -> (string, bool) {
 		case "ODIN_ARCH": return "amd64", true
 		case "ODIN_OS": return "linux", true
 		case "ODIN_ENDIAN": return "Little", true
+		case "ODIN_PLATFORM_SUBTARGET": return "freestanding", true
 		case "ODIN_NO_RTTI": return "false", true
 		}
 		return "", false
