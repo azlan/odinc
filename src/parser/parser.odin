@@ -2204,6 +2204,22 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		if tok.kind == .Dot {
 			advance(p)
+			if peek(p).kind == .LParen {
+				advance(p)
+				te, te_ok := parse_type_expr(p, file)
+				if !te_ok {
+					ast.destroy_expr(base)
+					return nil, false
+				}
+				if _, close_ok := expect(p, .RParen); !close_ok {
+					ast.destroy_expr(base)
+					return nil, false
+				}
+				node := new(ast.Expr)
+				node^ = ast.Expr{kind = .Type_Assert, pos = tok.pos, left = base, type_expr = te}
+				base = node
+				continue
+			}
 			field_tok, field_ok := expect(p, .Ident)
 			if !field_ok {
 				ast.destroy_expr(base)

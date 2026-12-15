@@ -202,7 +202,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		mov_r32_r32(e, .RAX, .RAX)
 	case .Int, .I64, .U64, .Typeid, .Rawptr:
 		// Already represented in a full 64-bit register word.
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any:
 	}
 }
 
@@ -223,7 +223,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any:
 		unreachable()
 	}
 }
@@ -260,7 +260,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any:
 		unreachable()
 	}
 }
@@ -609,7 +609,7 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		for i in 0 ..< info.array_len {
 			classify_type_into(tt, info.elem, base + i * elem_size, classes)
 		}
-	case .String, .Slice:
+	case .String, .Slice, .Any:
 		mark_eightbyte_class(classes, base, .Integer)
 		mark_eightbyte_class(classes, base + 8, .Integer)
 	case .F32, .F64:
@@ -662,7 +662,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	for id, i in arg_types {
 		k := types.kind_of(tt, id)
 		size := types.size_of(tt, id)
-		if k == .String || k == .Slice {
+		if k == .String || k == .Slice || k == .Any {
 			if reg_used + 2 <= len(ARG_REGS) {
 				loc := Arg_Location{kind = .Register, reg_start = reg_used, words = 2, size = 16}
 				loc.word_reg[0] = reg_used
@@ -846,7 +846,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			stage_offsets[i] = temp
 			cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
 			movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
-		} else if arg_kind == .String || arg_kind == .Slice {
+		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any {
 			temp := alloc_temp(p, 16)
 			stage_offsets[i] = temp
 			mov_r64_m64(e, .RCX, .RAX, 0)
@@ -889,7 +889,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 		arg_kind := types.kind_of(tt, args[i].type)
 		src_disp := -i32(stage_offsets[i])
-		if arg_kind == .String || arg_kind == .Slice {
+		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
 		} else if arg_kind == .Struct || arg_kind == .Array {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
@@ -999,7 +999,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	ret_kind := types.kind_of(tt, ret_type)
 	if layout.uses_sret {
 		lea_r64_m64(e, .RAX, .RBP, -i32(ret_temp_off))
-	} else if ret_kind == .String || ret_kind == .Slice {
+	} else if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any {
 		temp_off := alloc_temp(p, 16)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		mov_m64_r64(e, .RCX, 0, .RAX)
@@ -1109,7 +1109,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert:
 		unreachable()
 	}
 }
@@ -1488,6 +1488,32 @@ emit_nil_header_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+emit_any_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	is_eq := expr.binary_op == .Eq
+	emit_expr(p, expr.left)
+	push_rax(p)
+	emit_expr(p, expr.right)
+	mov_r64_r64(e, .R8, .RAX)
+	pop_reg(p, .R9)
+	not_equal := new_label(p)
+	mov_r64_m64(e, .RCX, .R9, 0)
+	mov_r64_m64(e, .RDX, .R8, 0)
+	cmp_r64_r64(e, .RCX, .RDX)
+	emit_jcc(p, .NE, not_equal)
+	mov_r64_m64(e, .RCX, .R9, 8)
+	mov_r64_m64(e, .RDX, .R8, 8)
+	cmp_r64_r64(e, .RCX, .RDX)
+	emit_jcc(p, .NE, not_equal)
+	mov_r32_imm32(e, .RAX, 1 if is_eq else 0)
+	end_label := new_label(p)
+	emit_jmp(p, end_label)
+	bind_label(p, not_equal)
+	mov_r32_imm32(e, .RAX, 0 if is_eq else 1)
+	bind_label(p, end_label)
+}
+
+@(private)
 emit_string_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 
@@ -1638,6 +1664,19 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		return
 	}
+	if dst == .Any {
+		src_type := expr.left.type
+		storage_off := alloc_temp(p, types.size_of(tt, src_type))
+		header_off := alloc_temp(p, 16)
+		emit_store_value_at_rbp(p, src_type, -i32(storage_off))
+		lea_r64_m64(e, .RCX, .RBP, -i32(header_off))
+		lea_r64_m64(e, .RAX, .RBP, -i32(storage_off))
+		mov_m64_r64(e, .RCX, 0, .RAX)
+		mov_r64_imm64(e, .RAX, u64(src_type))
+		mov_m64_r64(e, .RCX, 8, .RAX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(header_off))
+		return
+	}
 	switch dst {
 	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Typeid:
 		if src == .F32 {
@@ -1670,7 +1709,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any:
 		unreachable()
 	}
 }
@@ -1779,7 +1818,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		switch nil_kind {
 		case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr:
 			mov_r32_imm32(e, .RAX, 0)
-		case .String, .Slice:
+		case .String, .Slice, .Any:
 			temp_off := alloc_temp(p, 16)
 			lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 			xor_r32_r32(e, .RAX, .RAX)
@@ -1920,6 +1959,20 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 			bind_label(p, end_label)
 		}
+
+	case .Type_Assert:
+		emit_expr(p, expr.left)
+		push_rax(p)
+		mov_r64_m64(e, .RCX, .RAX, 8)
+		mov_r64_imm64(e, .RAX, u64(expr.type))
+		cmp_r64_r64(e, .RCX, .RAX)
+		pop_reg(p, .RAX)
+		ok_label := new_label(p)
+		emit_jcc(p, .E, ok_label)
+		emit_abort_with_message(p, transmute([]u8)string("odinc: type assertion failed\n"))
+		bind_label(p, ok_label)
+		mov_r64_m64(e, .RAX, .RAX, 0)
+		emit_load_at_rax(p, expr.type)
 
 	case .Proc_Value:
 		callee_p := &p.m.program.procs[expr.callee]
@@ -2084,8 +2137,12 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Binary:
 		left_kind := types.kind_of(&p.m.program.types, expr.left.type)
-		if (left_kind == .String || left_kind == .Slice) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
+		if (left_kind == .String || left_kind == .Slice || left_kind == .Any) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
 			emit_nil_header_comparison(p, expr)
+			return
+		}
+		if left_kind == .Any && (expr.binary_op == .Eq || expr.binary_op == .Ne) && expr.left.kind != .Nil_Literal && expr.right.kind != .Nil_Literal {
+			emit_any_equality(p, expr)
 			return
 		}
 		if left_kind == .String {
@@ -2452,7 +2509,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		} else if p.return_type != types.VOID {
 			emit_expr(p, stmt.expr)
 			ret_kind := types.kind_of(&p.m.program.types, p.return_type)
-			if ret_kind == .String || ret_kind == .Slice {
+			if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any {
 				// Snapshot the 16-byte header, run defers, then return in rax:rdx.
 				temp_off := alloc_temp(p, 16)
 				lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
@@ -2796,7 +2853,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 						mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 					}
 				}
-			} else if pkind == .String || pkind == .Slice {
+			} else if pkind == .String || pkind == .Slice || pkind == .Any {
 				for w in 0 ..< loc.words {
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}

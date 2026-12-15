@@ -3150,6 +3150,34 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run any_type_basics 42 'package main
+get_int :: proc(a: any) -> int { return a.(int) }
+get_str :: proc(a: any) -> string { return a.(string) }
+make_any :: proc(x: int) -> any { return x }
+main :: proc() -> int {
+	a: any = 42
+	if a.(int) != 42 { return 1 }
+	b: any = "hello"
+	if b.(string) != "hello" { return 2 }
+	if get_int(7) != 7 { return 3 }
+	if get_str("hi") != "hi" { return 4 }
+	c := make_any(40)
+	if c.(int) + 2 != 42 { return 5 }
+	n: any = nil
+	if n != nil { return 6 }
+	if size_of(any) != 16 { return 7 }
+	f: any = 2.5
+	if f.(f64) != 2.5 { return 8 }
+	if a == b { return 9 }
+	return 42
+}'
+
+expect_runtime_failure any_assertion_failure "type assertion failed" 'package main
+main :: proc() {
+	a: any = 42
+	_ = a.(string)
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

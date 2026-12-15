@@ -286,6 +286,8 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.F64, true
 	case "typeid":
 		return types.TYPEID, true
+	case "any":
+		return types.ANY, true
 	case "rawptr":
 		return types.RAWPTR, true
 	case "bool":
@@ -1281,7 +1283,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		})
 		return true
 
-	case .Void, .Invalid, .Typeid, .Rawptr:
+	case .Void, .Invalid, .Typeid, .Rawptr, .Any:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
 	}
@@ -1617,6 +1619,18 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = want
 		return true
 	}
+	// Boxing conversion to `any`: wrap the expression in a Conversion node.
+	if want == types.ANY && expr.type != types.ANY && expr.type != types.INVALID && expr.type != types.VOID {
+		saved := expr^
+		boxed := new_expr(c)
+		boxed^ = saved
+		expr.kind = .Conversion
+		expr.type = want
+		expr.left = boxed
+		expr.right = nil
+		expr.args = nil
+		return true
+	}
 	// Pointer-family coercions involving rawptr.
 	{
 		src_k := types.kind_of(&c.program.types, expr.type)
@@ -1639,7 +1653,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	tt := &c.program.types
 	if expr.kind == .Nil_Literal {
 		want_kind := types.kind_of(tt, want)
-		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure || want_kind == .Rawptr {
+		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure || want_kind == .Rawptr || want_kind == .Any {
 			expr.type = want
 			return true
 		}
@@ -1996,7 +2010,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				nil_side := left if left.kind == .Nil_Literal else right
 				other_side := right if left.kind == .Nil_Literal else left
 				other_kind := types.kind_of(&c.program.types, other_side.type)
-				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr {
+				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any {
 					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
 					return nil
 				}
@@ -2007,7 +2021,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -2394,6 +2408,26 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.left = left
 		out.right = fallback
 		out.type = value_type
+		return out
+
+	case .Type_Assert:
+		base := check_expr(c, e.left, false)
+		if base == nil {
+			return nil
+		}
+		if base.type != types.ANY {
+			diag.add(c.diags, e.pos, "type assertion requires an 'any' value, got %s", type_name(&c.program.types, base.type))
+			return nil
+		}
+		target, target_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "type assertion")
+		if !target_ok {
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Type_Assert
+		out.pos = e.pos
+		out.left = base
+		out.type = target
 		return out
 
 	case .Call:

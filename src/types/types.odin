@@ -23,9 +23,10 @@ U32     :: ID(14)
 U64     :: ID(15)
 TYPEID  :: ID(16)
 RAWPTR  :: ID(17)
-FIRST_DYNAMIC :: ID(18)
+ANY     :: ID(18)
+FIRST_DYNAMIC :: ID(19)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any }
 
 Info :: struct {
 	kind: Kind,
@@ -86,6 +87,7 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .U64, size = 8, align = 8, name = "u64"})
 	append(&t.infos, Info{kind = .Typeid, size = 8, align = 8, name = "typeid"})
 	append(&t.infos, Info{kind = .Rawptr, size = 8, align = 8, name = "rawptr"})
+	append(&t.infos, Info{kind = .Any, size = 16, align = 8, name = "any"})
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -134,7 +136,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -147,7 +149,7 @@ is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
 // (currently limited to at most two by the semantic checker).
 abi_word_count :: proc(t: ^Table, id: ID) -> int {
 	k := kind_of(t, id)
-	if k == .String || k == .Slice {
+	if k == .String || k == .Slice || k == .Any {
 		return 2
 	}
 	if k == .Struct || k == .Array {
