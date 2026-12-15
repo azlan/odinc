@@ -4610,16 +4610,24 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		emit_jcc(p, .E, inc_label)
 		if stmt.key_local >= 0 {
 			mov_r64_m64(e, .RAX, .RBP, -i32(entry_temp))
-			lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.key_local))
-			emit_copy_bytes(e, types.size_of(tt, minfo.key_elem))
+			if stmt.key_ref {
+				mov_m64_r64(e, .RBP, local_disp_of(p, stmt.key_local), .RAX)
+			} else {
+				lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.key_local))
+				emit_copy_bytes(e, types.size_of(tt, minfo.key_elem))
+			}
 		}
 		if stmt.value_local >= 0 {
 			mov_r64_m64(e, .RAX, .RBP, -i32(entry_temp))
 			if value_off != 0 {
 				add_r64_imm32(e, .RAX, u32(value_off))
 			}
-			lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.value_local))
-			emit_copy_bytes(e, types.size_of(tt, types.elem_of(tt, map_type)))
+			if stmt.iter_ref {
+				mov_m64_r64(e, .RBP, local_disp_of(p, stmt.value_local), .RAX)
+			} else {
+				lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.value_local))
+				emit_copy_bytes(e, types.size_of(tt, types.elem_of(tt, map_type)))
+			}
 		}
 		loop_defer_mark := len(p.defers)
 		append(&p.loops, Loop_Target{break_label = end_label, continue_label = inc_label, defer_mark = loop_defer_mark, label = stmt.label})

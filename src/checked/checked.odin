@@ -67,6 +67,8 @@ Stmt :: struct {
 	post: ^Stmt,
 	switch_base: ^Expr,
 	label: string,
+	iter_ref: bool,
+	key_ref: bool,
 	// For_Map loop variable locals (-1 when absent or '_').
 	key_local: int,
 	value_local: int,
@@ -76,6 +78,7 @@ Stmt :: struct {
 }
 
 Local :: struct {
+	is_ref: bool,
 	name: string,
 	type: types.ID,
 	pos: int,
@@ -98,6 +101,7 @@ Procedure :: struct {
 	is_foreign: bool,
 	is_variadic: bool,
 	is_never: bool,
+	is_stub: bool,
 	has_context: bool,
 	// Internal variadic parameter local index (slice-typed), or -1. Foreign
 	// variadic procedures have no slice local; see variadic_elem.

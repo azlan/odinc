@@ -4375,6 +4375,49 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run generic_unions_ref_loops 42 'package main
+Maybe :: union($T: typeid) { T, nil }
+main :: proc() -> int {
+	m: Maybe(int)
+	m = 40
+	if m.(int) != 40 { return 1 }
+	s: Maybe(string)
+	s = "hi"
+	if s.(string) != "hi" { return 2 }
+	arr := [3]int{10, 20, 12}
+	for &v in arr {
+		v += 1
+	}
+	if arr[0] + arr[1] + arr[2] != 45 { return 3 }
+	d: [dynamic]int
+	append(&d, 1, 2)
+	m2 := make(map[int]int)
+	m2[1] = 5
+	for _, &val in m2 {
+		val += 37
+	}
+	if m2[1] != 42 { return 4 }
+	return 42
+}'
+
+build_and_run top_level_when_config 42 'package main
+when ODIN_ARCH == .amd64 {
+	arch_val :: 40
+} else {
+	arch_val :: 0
+}
+when !ODIN_NO_RTTI {
+	with_rtti :: 2
+} else {
+	with_rtti :: 0
+}
+FAST :: #config(STRCONV_FAST_FLOAT, true)
+main :: proc() -> int {
+	if arch_val + with_rtti != 42 { return 1 }
+	if !FAST { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

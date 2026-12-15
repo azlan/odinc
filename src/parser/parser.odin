@@ -777,6 +777,7 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 		case 'b':  append(&out, 8)
 		case 'f':  append(&out, 12)
 		case 'v':  append(&out, 11)
+		case 'e':  append(&out, 27)
 		case '0':  append(&out, 0)
 		case 'x':
 			if i + 1 >= len(raw) {
@@ -1900,6 +1901,46 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 	ud.pos = name_tok.pos
 	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return ud, false }
 	if _, kw_ok := expect(p, .Kw_Union); !kw_ok { return ud, false }
+	if peek(p).kind == .LParen {
+		advance(p)
+		poly_names := make([dynamic]string, 0, 2)
+		if peek(p).kind != .RParen {
+			for {
+				if peek(p).kind != .Dollar {
+					fail(p, peek(p), "expected '$' polymorphic parameter in union declaration")
+					delete(poly_names)
+					return ud, false
+				}
+				advance(p)
+				pname_tok, pname_ok := expect(p, .Ident)
+				if !pname_ok {
+					delete(poly_names)
+					return ud, false
+				}
+				append(&poly_names, text_of(file, pname_tok))
+				if peek(p).kind == .Colon {
+					advance(p)
+					if _, constraint_ok := expect(p, .Ident); !constraint_ok {
+						delete(poly_names)
+						return ud, false
+					}
+				}
+				if peek(p).kind == .Comma {
+					advance(p)
+					if peek(p).kind == .RParen {
+						break
+					}
+					continue
+				}
+				break
+			}
+		}
+		if _, close_ok := expect(p, .RParen); !close_ok {
+			delete(poly_names)
+			return ud, false
+		}
+		ud.poly_names = poly_names[:]
+	}
 	skip_directives(p)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ud, false }
 	variants := make([dynamic]^ast.Type_Expr, 0, 4)
@@ -1909,10 +1950,18 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 			delete(variants)
 			return ud, false
 		}
-		te, te_ok := parse_type_expr(p, file)
-		if !te_ok {
-			delete(variants)
-			return ud, false
+		te: ^ast.Type_Expr
+		if peek(p).kind == .Kw_Nil {
+			nil_tok := advance(p)
+			te = new_type_expr(p, .Named, nil_tok.pos)
+			te.name = "nil"
+		} else {
+			te_ok2 := false
+			te, te_ok2 = parse_type_expr(p, file)
+			if !te_ok2 {
+				delete(variants)
+				return ud, false
+			}
 		}
 		append(&variants, te)
 		if peek(p).kind == .Comma {
@@ -2346,6 +2395,17 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 			return pd, false
 		}
 		pd.is_foreign = true
+		pd.params = params[:]
+		pd.end_pos = marker.pos
+		return pd, true
+	}
+
+	if peek(p).kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus {
+		advance(p)
+		advance(p)
+		marker := advance(p)
+		pd.is_foreign = true
+		pd.is_stub = !is_foreign
 		pd.params = params[:]
 		pd.end_pos = marker.pos
 		return pd, true
@@ -3209,6 +3269,11 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 	//   for i in start..<end { ... } / start..=end
 	//   for v in collection { ... }
 	//   for v, i in collection { ... }
+	iter_ref := false
+	if peek(p).kind == .Amp && peek_next(p).kind == .Ident {
+		advance(p)
+		iter_ref = true
+	}
 	if peek(p).kind == .Ident {
 		iter_form := 0 // 1 = `v in`, 2 = `v, i in`
 		if peek_next(p).kind == .Kw_In {
@@ -3217,13 +3282,23 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 			p.tokens[p.at + 2].kind == .Ident &&
 			p.tokens[p.at + 3].kind == .Kw_In {
 			iter_form = 2
+		} else if peek_next(p).kind == .Comma && p.at + 4 < len(p.tokens) &&
+			p.tokens[p.at + 2].kind == .Amp &&
+			p.tokens[p.at + 3].kind == .Ident &&
+			p.tokens[p.at + 4].kind == .Kw_In {
+			iter_form = 2
 		}
 
 		if iter_form != 0 {
 			first_tok := advance(p)
 			second_tok: lexer.Token
+			iter_ref2 := false
 			if iter_form == 2 {
 				advance(p) // ','
+				if peek(p).kind == .Amp {
+					advance(p)
+					iter_ref2 = true
+				}
 				second_tok = advance(p)
 			}
 			advance(p) // 'in'
@@ -3326,6 +3401,8 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 			}
 
 			iter_stmt := new_stmt(p, .For_Iter, first_tok.pos)
+			iter_stmt.iter_ref = iter_ref
+			iter_stmt.iter_ref2 = iter_ref2
 			iter_stmt.expr = iter_expr
 			iter_stmt.body = body
 			if iter_form == 2 {

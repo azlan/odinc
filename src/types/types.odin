@@ -100,6 +100,19 @@ Generic_Struct_Info :: struct {
 	fields: []Generic_Field,
 }
 
+Generic_Union_Info :: struct {
+	name: string,
+	poly_names: []string,
+	variants: []^ast.Type_Expr,
+}
+
+Generic_Union_Instantiation :: struct {
+	name: string,
+	bounds: []ID,
+	id: ID,
+	in_progress: bool,
+}
+
 Generic_Instantiation :: struct {
 	name: string,
 	bounds: []ID,
@@ -109,6 +122,8 @@ Generic_Instantiation :: struct {
 
 Table :: struct {
 	generic_structs: [dynamic]Generic_Struct_Info,
+	generic_unions: [dynamic]Generic_Union_Info,
+	generic_union_insts: [dynamic]Generic_Union_Instantiation,
 	generic_insts: [dynamic]Generic_Instantiation,
 	subst_names: [dynamic]string,
 	subst_ids: [dynamic]ID,

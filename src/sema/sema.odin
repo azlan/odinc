@@ -313,7 +313,7 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.STRING, true
 	case "Source_Code_Location":
 		return types.CALLER_LOCATION, true
-	case "never":
+	case "never", "nil":
 		return types.VOID, true
 	}
 	if sid, sok := types.lookup_subst(tt, name); sok {
@@ -2481,7 +2481,7 @@ layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			return false
 		}
 		vt, vt_ok := resolve_type_expr(env.tt, vte, env.diags, "union variant type")
-		if !vt_ok || vt == types.INVALID || vt == types.VOID {
+		if !vt_ok || vt == types.INVALID {
 			env.union_state[index] = .Failed
 			return false
 		}
@@ -2782,6 +2782,122 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 }
 
 @(private)
+instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (types.ID, bool) {
+	tmpl_idx := -1
+	for g, i in tt.generic_unions {
+		if g.name == te.name {
+			tmpl_idx = i
+			break
+		}
+	}
+	if tmpl_idx < 0 {
+		diag.add(diags, te.pos, "unknown generic union '%s'", te.name)
+		return types.INVALID, false
+	}
+	tmpl := &tt.generic_unions[tmpl_idx]
+	if len(te.type_args) != len(tmpl.poly_names) {
+		diag.add(diags, te.pos, "generic union '%s' expects %d type argument(s), got %d", te.name, len(tmpl.poly_names), len(te.type_args))
+		return types.INVALID, false
+	}
+	bounds := make([]types.ID, len(te.type_args))
+	defer delete(bounds)
+	for ta, i in te.type_args {
+		bt, bt_ok := resolve_type_expr(tt, ta, diags, "type argument")
+		if !bt_ok || bt == types.INVALID || bt == types.VOID {
+			return types.INVALID, false
+		}
+		bounds[i] = bt
+	}
+	for gi in 0 ..< len(tt.generic_union_insts) {
+		inst := &tt.generic_union_insts[gi]
+		if inst.name != te.name || len(inst.bounds) != len(bounds) {
+			continue
+		}
+		same := true
+		for b, i in bounds {
+			if inst.bounds[i] != b {
+				same = false
+				break
+			}
+		}
+		if same {
+			return inst.id, true
+		}
+	}
+	name_buf := make([dynamic]u8, 0, len(te.name) + 16)
+	defer delete(name_buf)
+	for i in 0 ..< len(te.name) {
+		append(&name_buf, te.name[i])
+	}
+	append(&name_buf, '$')
+	for b, i in bounds {
+		if i > 0 {
+			append(&name_buf, ',')
+		}
+		bn := types.name_of(tt, b)
+		for j in 0 ..< len(bn) {
+			append(&name_buf, bn[j])
+		}
+	}
+	id := types.add_union_placeholder(tt, string(name_buf[:]))
+	inst_idx := len(tt.generic_union_insts)
+	bounds_copy := make([]types.ID, len(bounds))
+	copy(bounds_copy, bounds)
+	append(&tt.generic_union_insts, types.Generic_Union_Instantiation{name = te.name, bounds = bounds_copy, id = id, in_progress = true})
+	saved_names_len := len(tt.subst_names)
+	saved_ids_len := len(tt.subst_ids)
+	for n, i in tmpl.poly_names {
+		append(&tt.subst_names, n)
+		append(&tt.subst_ids, bounds[i])
+	}
+	data := types.union_data(tt, id)
+	max_size := 0
+	max_align := 1
+	ok := true
+	for vte in tmpl.variants {
+		vt, vt_ok := resolve_type_expr(tt, vte, diags, "union variant type")
+		if !vt_ok || vt == types.INVALID {
+			ok = false
+			break
+		}
+		if vt == id {
+			diag.add(diags, vte.pos, "anonymous union contains itself by value")
+			ok = false
+			break
+		}
+		append(&data.variants, vt)
+		vinfo := types.info_of(tt, vt)
+		if vinfo.size > max_size {
+			max_size = vinfo.size
+		}
+		if vinfo.align > max_align {
+			max_align = vinfo.align
+		}
+	}
+	resize(&tt.subst_names, saved_names_len)
+	resize(&tt.subst_ids, saved_ids_len)
+	tt.generic_union_insts[inst_idx].in_progress = false
+	if !ok {
+		return types.INVALID, false
+	}
+	tag_offset := align_up_int(max_size, 8)
+	size := tag_offset + 8
+	align := max_align
+	if align < 8 {
+		align = 8
+	}
+	data.data_size = max_size
+	data.tag_offset = tag_offset
+	data.size = size
+	data.align = align
+	data.complete = true
+	info := types.info_of(tt, id)
+	info.size = size
+	info.align = align
+	return id, true
+}
+
+@(private)
 resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, label: string) -> (types.ID, bool) {
 	if te == nil {
 		return types.VOID, true
@@ -3043,6 +3159,11 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		return types.add_dynamic(tt, elem), true
 	}
 	if len(te.type_args) > 0 {
+		for g in tt.generic_unions {
+			if g.name == te.name {
+				return instantiate_generic_union(tt, te, diags)
+			}
+		}
 		return instantiate_generic_struct(tt, te, diags)
 	}
 	if te.kind == .Procedure {
@@ -3207,6 +3328,18 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.kind = .Conversion
 		expr.type = want
 		expr.left = boxed
+		expr.right = nil
+		expr.args = nil
+		return true
+	}
+	// Reference variables (for &x in ...) auto-dereference to the element type.
+	if expr.kind == .Local && c.procedure != nil && expr.local >= 0 && expr.local < len(c.procedure.locals) && c.procedure.locals[expr.local].is_ref && types.kind_of(&c.program.types, expr.type) == .Pointer && types.elem_of(&c.program.types, expr.type) == want {
+		saved_ref := expr^
+		deref_node := new_expr(c)
+		deref_node^ = saved_ref
+		expr.kind = .Deref
+		expr.type = want
+		expr.left = deref_node
 		expr.right = nil
 		expr.args = nil
 		return true
@@ -3785,6 +3918,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.left = left
 		out.right = right
 
+		if types.kind_of(&c.program.types, left.type) == .Pointer && types.elem_of(&c.program.types, left.type) == right.type {
+			coerce_expr(c, left, right.type)
+		}
+		if types.kind_of(&c.program.types, right.type) == .Pointer && types.elem_of(&c.program.types, right.type) == left.type {
+			coerce_expr(c, right, left.type)
+		}
 		switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo:
 			is_string_add := e.binary_op == .Add && left.type == types.STRING && right.type == types.STRING
@@ -4677,6 +4816,9 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 		if !generic_resolved && group_members == nil {
 			callee_index = find_proc(c.program, e.name)
+		}
+		if callee_index >= 0 && c.program.procs[callee_index].is_stub {
+			callee_index = -1
 		}
 		if group_members != nil && len(group_members) > 0 && callee_index < 0 {
 			callee_index = group_members[0]
@@ -6139,7 +6281,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 		}
 		index := len(c.procedure.locals)
-		append(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos})
+		append(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos, is_ref = stmt.iter_ref})
 		if stmt.name != "_" {
 			scopes_declare(&c.scopes, stmt.name, index)
 		}
@@ -6314,6 +6456,16 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			if types.kind_of(&c.program.types, lhs.type) == .Bit_Set {
 				coerce_expr(c, rhs, lhs.type)
+			}
+			if lhs.kind == .Local && lhs.local >= 0 && lhs.local < len(c.procedure.locals) && c.procedure.locals[lhs.local].is_ref && types.kind_of(&c.program.types, lhs.type) == .Pointer && rhs.type == types.elem_of(&c.program.types, lhs.type) {
+				saved_lhs := lhs^
+				deref_lhs := new_expr(c)
+				deref_lhs^ = saved_lhs
+				lhs.kind = .Deref
+				lhs.type = rhs.type
+				lhs.left = deref_lhs
+				lhs.right = nil
+				lhs.args = nil
 			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
 			simd_elem3 := types.elem_of(&c.program.types, lhs.type) if types.is_simd(&c.program.types, lhs.type) else types.INVALID
@@ -6560,20 +6712,30 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				fs.key_local = -1
 				fs.value_local = -1
 				scopes_push(&c.scopes)
-				declare_map_var := proc(cc: ^Checker, name: string, npos: int, ty: types.ID) -> int {
+				declare_map_var := proc(cc: ^Checker, name: string, npos: int, ty: types.ID, is_ref: bool = false) -> int {
 					if name == "_" {
 						return -1
 					}
 					idx := len(cc.procedure.locals)
-					append(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos})
+					append(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos, is_ref = is_ref})
 					scopes_declare(&cc.scopes, name, idx)
 					return idx
 				}
-				fs.key_local = declare_map_var(c, stmt.names[0], stmt.name_positions[0], minfo.key_elem)
+				key_ty0 := minfo.key_elem
+				if stmt.iter_ref {
+					key_ty0 = types.add_pointer(&c.program.types, key_ty0)
+				}
+				fs.key_local = declare_map_var(c, stmt.names[0], stmt.name_positions[0], key_ty0, stmt.iter_ref)
 				if len(stmt.names) == 2 {
-					fs.value_local = declare_map_var(c, stmt.names[1], stmt.name_positions[1], types.elem_of(&c.program.types, probe.type))
+					value_ty := types.elem_of(&c.program.types, probe.type)
+					if stmt.iter_ref2 {
+						value_ty = types.add_pointer(&c.program.types, value_ty)
+					}
+					fs.value_local = declare_map_var(c, stmt.names[1], stmt.name_positions[1], value_ty, stmt.iter_ref2)
 				}
 				fs.label = stmt.label
+				fs.iter_ref = stmt.iter_ref2
+				fs.key_ref = stmt.iter_ref
 				push_loop_labels(c, stmt.label)
 				c.loop_depth += 1
 				c.break_depth += 1
@@ -6646,7 +6808,15 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			iter_decl := synth_stmt(.Var_Decl, pos)
 			iter_decl.name = iter_name
 			iter_decl.name_pos = pos
-			iter_decl.expr = stmt.expr
+			if stmt.iter_ref {
+				addr_decl := new(ast.Expr)
+				addr_decl.kind = .Address_Of
+				addr_decl.pos = pos
+				addr_decl.left = stmt.expr
+				iter_decl.expr = addr_decl
+			} else {
+				iter_decl.expr = stmt.expr
+			}
 			idx_init := synth_stmt(.Var_Decl, pos)
 			idx_init.name = idx_name
 			idx_init.name_pos = pos
@@ -6661,7 +6831,15 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			len_call.pos = pos
 			len_call.name = "len"
 			len_args := make([]^ast.Expr, 1)
-			len_args[0] = synth_ident(iter_name, pos)
+			if stmt.iter_ref {
+				deref_len := new(ast.Expr)
+				deref_len.kind = .Deref
+				deref_len.pos = pos
+				deref_len.left = synth_ident(iter_name, pos)
+				len_args[0] = deref_len
+			} else {
+				len_args[0] = synth_ident(iter_name, pos)
+			}
 			len_call.args = len_args
 			cond_expr.right = len_call
 			post := synth_stmt(.Assign, pos)
@@ -6680,14 +6858,31 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				lbi += 1
 			}
 			value_decl := synth_stmt(.Var_Decl, stmt.name_positions[0])
+			value_decl.iter_ref = stmt.iter_ref
 			value_decl.name = stmt.names[0]
 			value_decl.name_pos = stmt.name_positions[0]
 			index_expr := new(ast.Expr)
 			index_expr.kind = .Index
 			index_expr.pos = pos
-			index_expr.left = synth_ident(iter_name, pos)
+			if stmt.iter_ref {
+				deref_base := new(ast.Expr)
+				deref_base.kind = .Deref
+				deref_base.pos = pos
+				deref_base.left = synth_ident(iter_name, pos)
+				index_expr.left = deref_base
+			} else {
+				index_expr.left = synth_ident(iter_name, pos)
+			}
 			index_expr.right = synth_ident(idx_name, pos)
-			value_decl.expr = index_expr
+			if stmt.iter_ref {
+				addr_expr := new(ast.Expr)
+				addr_expr.kind = .Address_Of
+				addr_expr.pos = pos
+				addr_expr.left = index_expr
+				value_decl.expr = addr_expr
+			} else {
+				value_decl.expr = index_expr
+			}
 			loop_body[lbi] = value_decl
 			lbi += 1
 			for bs, bi in stmt.body {
@@ -7260,6 +7455,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	union_states := make([]Struct_Layout_State, len(file.unions))
 	defer delete(union_states)
 	for &ud, i in file.unions {
+		if len(ud.poly_names) > 0 {
+			union_ids[i] = types.INVALID
+			append(&program.types.generic_unions, types.Generic_Union_Info{name = ud.name, poly_names = ud.poly_names, variants = ud.variants})
+			continue
+		}
 		union_ids[i] = types.add_union_placeholder(&program.types, ud.name)
 	}
 	layout_env := Struct_Layout_Env{
@@ -7281,6 +7481,9 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 	}
 	for i in 0 ..< len(file.unions) {
+		if union_ids[i] == types.INVALID {
+			continue
+		}
 		if !layout_union(&layout_env, i) {
 			valid = false
 		}
@@ -7362,6 +7565,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp: checked.Procedure
 		cp.name = apd.name
 		cp.is_foreign = apd.is_foreign
+		cp.is_stub = apd.is_stub
 		cp.is_variadic = apd.variadic
 		cp.context_local = -1
 		cp.variadic_index = -1

@@ -69,6 +69,8 @@ Stmt :: struct {
 	name: string,
 	name_pos: int,
 	label: string,
+	iter_ref: bool,
+	iter_ref2: bool,
 	// Multi-name local declaration (`a, b := ...` / `a, b: T = ...`).
 	// Single-name declarations continue to use name/name_pos.
 	names: []string,
@@ -156,6 +158,7 @@ Proc_Type_Decl :: struct {
 }
 
 Union_Decl :: struct {
+	poly_names: []string,
 	name: string,
 	name_pos: int,
 	variants: []^Type_Expr,
@@ -197,6 +200,7 @@ Proc :: struct {
 	pos: int,
 	end_pos: int,
 	is_foreign: bool,
+	is_stub: bool,
 	is_test: bool,
 	contextless: bool,
 	foreign_link_name: string,

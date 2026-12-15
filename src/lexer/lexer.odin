@@ -485,6 +485,7 @@ scan_char :: proc(l: ^Lexer) -> Token {
 		case 'b':  value = 8
 		case 'f':  value = 12
 		case 'v':  value = 11
+		case 'e':  value = 27
 		case '0':  value = 0
 		case 'x':
 			if l.pos + 1 >= len(text) {
