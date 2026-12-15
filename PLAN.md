@@ -59,6 +59,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     spread, and hidden out-pointer ABI;
   - compile-time type query builtins `size_of(T)`, `align_of(T)`, and
     `offset_of(T, field)` usable in expressions and constants;
+  - runtime `assert(cond[, "message"])` and `panic("message")` builtins writing
+    diagnostics to stderr and exiting with status 1;
   - slices from arrays/strings/slices (`s[lo:hi]`, `s[lo:]`, `s[:hi]`, `s[:]`),
     slice indexing/mutation, slices of structs, slices as parameters/returns, ABI
     two-word argument/return handling;
@@ -82,7 +84,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     variadic arguments;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 72 unit tests and 251 end-to-end compile/run/reject tests pass via
+- 72 unit tests and 255 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -99,8 +101,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   aggregate parameter/return classification, defer ordering/return/loop tests,
   type query intrinsics, string concatenation (static and printf/dynamic),
   aggregate string/cstring globals, pointer globals/fields, slice globals,
-  multiple/named returns, tagged/tagless switches, and loader rejection of
-  unresolved symbols.
+  multiple/named returns, tagged/tagless switches, assert/panic runtime failures,
+  and loader rejection of unresolved symbols.
 - Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string
@@ -114,8 +116,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: remaining runtime intrinsics, method-like/parser surface, SSE/SIMD vectors,
-and then official runtime/core work.
+Next up: SSE/SIMD vectors, method-like/parser surface, remaining runtime
+intrinsics, and then official runtime/core work.
 
 ## Non-negotiable constraints
 

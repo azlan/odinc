@@ -2481,6 +2481,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run assert_pass 42 'package main
+main :: proc() -> int {
+	assert(1 + 1 == 2)
+	assert(true, "should not fire")
+	return 42
+}'
+
+expect_runtime_failure assert_failure "bad value" 'package main
+main :: proc() {
+	assert(false, "bad value")
+}'
+
+expect_runtime_failure panic_failure "boom" 'package main
+main :: proc() {
+	panic("boom")
+}'
+
+expect_reject assert_non_bool "assert condition must be 'bool'" 'package main
+main :: proc() {
+	assert(1)
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

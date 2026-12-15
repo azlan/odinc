@@ -921,7 +921,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic:
 		unreachable()
 	}
 }
@@ -1418,6 +1418,29 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+emit_abort_with_message :: proc(p: ^Proc_Builder, bytes: []u8) {
+	e := &p.m.e
+	str_off := len(p.m.rodata)
+	for b in bytes {
+		append(&p.m.rodata, b)
+	}
+	append(&p.m.rodata, 0)
+	lea_off := lea_rax_rip(e)
+	append(&p.m.relocations, elf.Relocation{
+		offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
+	})
+	mov_r64_r64(e, .RSI, .RAX)
+	mov_r32_imm32(e, .RDI, 2)
+	mov_r32_imm32(e, .RDX, u32(len(bytes)))
+	mov_r32_imm32(e, .RAX, 1) // SYS_write
+	syscall(e)
+	mov_r32_imm32(e, .RDI, 1)
+	mov_r32_imm32(e, .RAX, 60) // SYS_exit
+	syscall(e)
+	ud2(e)
+}
+
+@(private)
 emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	switch expr.kind {
@@ -1633,6 +1656,25 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			case .LAnd, .LOr:
 				unreachable()
 			}
+		}
+
+	case .Assert:
+		ok_label := new_label(p)
+		emit_expr(p, expr.left)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .NE, ok_label)
+		if expr.right != nil && expr.right.kind == .String_Literal {
+			emit_abort_with_message(p, expr.right.string_bytes)
+		} else {
+			emit_abort_with_message(p, transmute([]u8)string("odinc: assertion failed\n"))
+		}
+		bind_label(p, ok_label)
+
+	case .Panic:
+		if expr.left != nil && expr.left.kind == .String_Literal {
+			emit_abort_with_message(p, expr.left.string_bytes)
+		} else {
+			emit_abort_with_message(p, transmute([]u8)string("odinc: panic\n"))
 		}
 	}
 }

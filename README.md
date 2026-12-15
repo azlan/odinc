@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 251 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 255 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -110,7 +110,9 @@ EOF
   comparisons `== != < <= > >=` (including pointer equality and float
   comparisons), and short-circuiting `&& ||`. Compile-time type queries
   `size_of(T)`, `align_of(T)`, and `offset_of(T, field)` work in expressions and
-  constants (field may be an identifier or string literal).
+  constants (field may be an identifier or string literal). Runtime `assert(cond)`
+  / `assert(cond, "message")` and `panic("message")` write diagnostics to stderr and
+  exit with status 1.
 - Floating point: decimal float literals (`1.5`, `1e3`, `1.5e-2`), `f32`/`f64`
   locals, globals, constants, struct/array fields and value parameters/returns
   using scalar SSE instructions. `f32`/`f64` are distinct widths; literals coerce
@@ -206,7 +208,7 @@ by-value aggregates up to 16 bytes. Address-of works on locals, globals, and
 pointer dereferences; dereferences are lvalues and may be chained.
 
 Not implemented yet: SSE/SIMD vectors, method syntax, runtime/compiler intrinsics
-beyond type queries, official runtime/core, inline asm, DWARF.
+beyond type queries/assert/panic, official runtime/core, inline asm, DWARF.
 
 ## Toolchain and speed
 

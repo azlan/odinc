@@ -1653,6 +1653,58 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.int_value = value
 			return out
 		}
+		if callee_index < 0 && e.name == "assert" {
+			if len(e.args) < 1 || len(e.args) > 2 {
+				diag.add(c.diags, e.pos, "'assert' expects 1 or 2 arguments, got %d", len(e.args))
+				return nil
+			}
+			cond := check_expr(c, e.args[0], false)
+			if cond == nil {
+				return nil
+			}
+			if cond.type != types.BOOL {
+				diag.add(c.diags, e.args[0].pos, "assert condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
+				return nil
+			}
+			msg: ^checked.Expr = nil
+			if len(e.args) == 2 {
+				msg = check_expr(c, e.args[1], false)
+				if msg == nil {
+					return nil
+				}
+				if msg.kind != .String_Literal {
+					diag.add(c.diags, e.args[1].pos, "assert message must be a string literal")
+					return nil
+				}
+			}
+			out := new_expr(c)
+			out.kind = .Assert
+			out.type = types.VOID
+			out.pos = e.pos
+			out.left = cond
+			out.right = msg
+			return out
+		}
+		if callee_index < 0 && e.name == "panic" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'panic' expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			msg := check_expr(c, e.args[0], false)
+			if msg == nil {
+				return nil
+			}
+			if msg.kind != .String_Literal {
+				diag.add(c.diags, e.args[0].pos, "panic message must be a string literal")
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Panic
+			out.type = types.VOID
+			out.pos = e.pos
+			out.left = msg
+			return out
+		}
 		if callee_index < 0 && e.name == "len" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'len' expects exactly 1 argument, got %d", len(e.args))
@@ -2234,7 +2286,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if expr == nil {
 			return nil, false
 		}
-		if expr.kind != .Call {
+		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic {
 			diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}
