@@ -1705,6 +1705,39 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.int_value = value
 			return out
 		}
+		if callee_index < 0 && e.name == "transmute" {
+			if len(e.args) != 2 {
+				diag.add(c.diags, e.pos, "'transmute' expects exactly 2 arguments, got %d", len(e.args))
+				return nil
+			}
+			target, target_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "transmute")
+			if !target_ok {
+				return nil
+			}
+			arg := check_expr(c, e.args[1], false)
+			if arg == nil {
+				return nil
+			}
+			ak := types.kind_of(&c.program.types, arg.type)
+			tk := types.kind_of(&c.program.types, target)
+			valid_k := proc(k: types.Kind) -> bool {
+				return k == .Int || k == .U8 || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer
+			}
+			if !valid_k(ak) || !valid_k(tk) {
+				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
+				return nil
+			}
+			if types.size_of(&c.program.types, arg.type) != types.size_of(&c.program.types, target) {
+				diag.add(c.diags, e.pos, "'transmute' requires source and destination types of the same size, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Transmute
+			out.type = target
+			out.pos = e.pos
+			out.left = arg
+			return out
+		}
 		if callee_index < 0 && e.name == "assert" {
 			if len(e.args) < 1 || len(e.args) > 2 {
 				diag.add(c.diags, e.pos, "'assert' expects 1 or 2 arguments, got %d", len(e.args))

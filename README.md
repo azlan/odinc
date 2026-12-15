@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 261 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 263 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -119,7 +119,8 @@ EOF
   `size_of(T)`, `align_of(T)`, and `offset_of(T, field)` work in expressions and
   constants (field may be an identifier or string literal). Runtime `assert(cond)`
   / `assert(cond, "message")` and `panic("message")` write diagnostics to stderr and
-  exit with status 1.
+  exit with status 1. `transmute(T, x)` reinterprets same-size scalar types
+  bitwise (e.g. `int`↔`f64`, `u8`↔`bool`).
 - Floating point: decimal float literals (`1.5`, `1e3`, `1.5e-2`), `f32`/`f64`
   locals, globals, constants, struct/array fields and value parameters/returns
   using scalar SSE instructions. `f32`/`f64` are distinct widths; literals coerce

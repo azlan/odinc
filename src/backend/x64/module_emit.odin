@@ -941,7 +941,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute:
 		unreachable()
 	}
 }
@@ -1717,6 +1717,16 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			case .LAnd, .LOr:
 				unreachable()
 			}
+		}
+
+	case .Transmute:
+		emit_expr(p, expr.left)
+		src_kind := types.kind_of(&p.m.program.types, expr.left.type)
+		dst_kind := types.kind_of(&p.m.program.types, expr.type)
+		if src_kind == .F64 && dst_kind != .F64 {
+			movq_r64_xmm(e, .RAX, .XMM0)
+		} else if src_kind != .F64 && dst_kind == .F64 {
+			movq_xmm_r64(e, .XMM0, .RAX)
 		}
 
 	case .Assert:

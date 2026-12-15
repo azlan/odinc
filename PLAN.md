@@ -61,6 +61,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     `offset_of(T, field)` usable in expressions and constants;
   - runtime `assert(cond[, "message"])` and `panic("message")` builtins writing
     diagnostics to stderr and exiting with status 1;
+  - scalar `transmute(T, x)` bit-reinterpretation for same-size scalar types;
   - slices from arrays/strings/slices (`s[lo:hi]`, `s[lo:]`, `s[:hi]`, `s[:]`),
     slice indexing/mutation, slices of structs, slices as parameters/returns, ABI
     two-word argument/return handling;
@@ -90,7 +91,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 80 unit tests and 261 end-to-end compile/run/reject tests pass via
+- 80 unit tests and 263 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -108,8 +109,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   type query intrinsics, string concatenation (static and printf/dynamic),
   aggregate string/cstring globals, pointer globals/fields, slice globals,
   multiple/named returns, tagged/tagless switches, assert/panic runtime failures,
-  zero-initialized declarations, nil literals/nil comparisons, and loader rejection
-  of unresolved symbols.
+  zero-initialized declarations, nil literals/nil comparisons, transmute builtin,
+  and loader rejection of unresolved symbols.
 - Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string

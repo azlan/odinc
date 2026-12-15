@@ -2628,6 +2628,27 @@ else
 	pass=$((pass + 1))
 fi
 
+build_and_run transmute_builtin 42 'package main
+main :: proc() -> int {
+	a := transmute(int, 1.0)
+	if a != 4607182418800017408 { return 1 }
+	f := transmute(f64, a)
+	if f != 1.0 { return 2 }
+	u := transmute(u8, true)
+	if u != 1 { return 3 }
+	b := transmute(bool, u8(0))
+	if b { return 4 }
+	x := 42
+	ip := transmute(int, &x)
+	if ip == 0 { return 5 }
+	return 42
+}'
+
+expect_reject transmute_size_mismatch "same size" 'package main
+main :: proc() {
+	x := transmute(f32, 1.0)
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
