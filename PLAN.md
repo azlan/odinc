@@ -114,7 +114,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 87 unit tests and 316 end-to-end compile/run/reject tests pass via
+- 87 unit tests and 317 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -138,8 +138,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   switch init statements, using statements, or_return/or_break/or_continue/or_else,
   blank identifiers, typeid/typeid_of, rawptr, and loader rejection of unresolved
   symbols.
-- Temporary limitations: foreign SIMD ABI is not
-  implemented yet (internal eightbyte-split allocation is used); array literals
+- Temporary limitations: 32-byte foreign SIMD arguments use stack passing
+  without 16/32-byte slot alignment guarantees; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string
   concatenation allocations use raw `mmap` with no deallocation and no mmap failure

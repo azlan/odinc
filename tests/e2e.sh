@@ -3728,6 +3728,58 @@ main :: proc() -> int {
 	return 42
 }'
 
+if command -v cc >/dev/null 2>&1; then
+	SIMD_FOREIGN_DIR="$TMP/simd_foreign"
+	mkdir -p "$SIMD_FOREIGN_DIR"
+	cat > "$SIMD_FOREIGN_DIR/simdtest.c" <<'EOF'
+typedef float v4 __attribute__((vector_size(16)));
+float sum4(v4 v) { return v[0]+v[1]+v[2]+v[3]; }
+v4 add4(v4 a, v4 b) { return a+b; }
+v4 scale4(v4 a, float s) { return a*s; }
+float get2(v4 a) { return a[2]; }
+double sum_mixed(int x, v4 v, double d) { return (double)x + v[0]+v[1]+v[2]+v[3] + d; }
+EOF
+	cc -shared -fPIC -O2 -o "$SIMD_FOREIGN_DIR/libsimdtest.so" "$SIMD_FOREIGN_DIR/simdtest.c"
+	cat > "$SIMD_FOREIGN_DIR/main.odin" <<'EOF'
+package main
+foreign import simdtest "libsimdtest.so"
+foreign simdtest {
+	sum4 :: proc(v: #simd[4]f32) -> f32 ---
+	add4 :: proc(a, b: #simd[4]f32) -> #simd[4]f32 ---
+	scale4 :: proc(a: #simd[4]f32, s: f32) -> #simd[4]f32 ---
+	get2 :: proc(a: #simd[4]f32) -> f32 ---
+	sum_mixed :: proc(x: i32, v: #simd[4]f32, d: f64) -> f64 ---
+}
+main :: proc() -> int {
+	v := #simd[4]f32{1, 2, 3, 4}
+	if sum4(v) != 10 { return 1 }
+	r := add4(v, v)
+	ra := transmute([4]f32, r)
+	if ra[0] != 2 || ra[3] != 8 { return 2 }
+	sc := scale4(v, 3)
+	sa := transmute([4]f32, sc)
+	if sa[1] != 6 || sa[2] != 9 { return 3 }
+	if get2(v) != 3 { return 4 }
+	if sum_mixed(1, v, 0.5) != 11.5 { return 5 }
+	return 42
+}
+EOF
+	if "$ODIN_BIN" build "$SIMD_FOREIGN_DIR/main.odin" -o "$SIMD_FOREIGN_DIR/prog" 2>"$SIMD_FOREIGN_DIR/build.err"; then
+		if LD_LIBRARY_PATH="$SIMD_FOREIGN_DIR" "$SIMD_FOREIGN_DIR/prog"; then got=0; else got=$?; fi
+		if [[ "$got" -ne 42 ]]; then
+			echo "FAIL simd_foreign_abi: expected exit 42, got $got" >&2
+			fail=$((fail + 1))
+		else
+			echo "ok   simd_foreign_abi (exit 42)"
+			pass=$((pass + 1))
+		fi
+	else
+		echo "FAIL simd_foreign_abi: compile failed" >&2
+		cat "$SIMD_FOREIGN_DIR/build.err" >&2
+		fail=$((fail + 1))
+	fi
+fi
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

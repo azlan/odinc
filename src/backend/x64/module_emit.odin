@@ -610,6 +610,10 @@ Arg_Location :: struct {
 	// word_reg with word_is_float false.
 	word_is_float: [2]bool,
 	word_reg: [2]int,
+	// Foreign 16-byte vector arguments live in one XMM register (SysV vector
+	// class), not split across eightbyte registers like internal aggregates.
+	is_vec: bool,
+	vec_reg: int,
 }
 @(private)
 Call_Layout :: struct {
@@ -741,7 +745,7 @@ classify_aggregate :: proc(tt: ^types.Table, id: types.ID) -> ([2]Eightbyte_Clas
 // large aggregate return consumes the first integer register as a hidden result
 // pointer.
 @(private)
-classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return: bool, arg_types: []types.ID, has_context: bool = false) -> Call_Layout {
+classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return: bool, arg_types: []types.ID, has_context: bool = false, is_foreign: bool = false) -> Call_Layout {
 	locations := make([]Arg_Location, len(arg_types))
 	reg_used := 0
 	xmm_used := 0
@@ -772,7 +776,18 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				stack_bytes = off + 16
 			}
 		} else if k == .Struct || k == .Array || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic {
-			if size > 16 {
+			if is_foreign && k == .Simd && size == 16 {
+				if xmm_used < 8 {
+					loc := Arg_Location{kind = .Register, words = 2, size = 16, is_vec = true, vec_reg = xmm_used}
+					loc.word_is_float[0] = true
+					locations[i] = loc
+					xmm_used += 1
+				} else {
+					off := align_up_int(stack_bytes, 8)
+					locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 2, size = 16}
+					stack_bytes = off + 16
+				}
+			} else if size > 16 {
 				off := align_up_int(stack_bytes, 8)
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = (size + 7) / 8, size = size}
 				stack_bytes = off + align_up_int(size, 8)
@@ -875,6 +890,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	callee_param_count := 0
 	callee_multi := false
 	callee_has_context := false
+	callee_is_foreign := false
 	indirect_returns := make([dynamic]checked.Return_Info, 0, 0)
 	defer delete(indirect_returns)
 	if is_indirect {
@@ -894,6 +910,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		ret_type = callee_proc.return_type
 		callee_is_variadic = callee_proc.is_variadic
 		callee_has_context = callee_proc.has_context
+		callee_is_foreign = callee_proc.is_foreign
 		callee_param_count = callee_proc.param_count
 		callee_multi = len(callee_proc.returns) > 1
 	}
@@ -911,7 +928,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			arg_types[i] = arg.type
 		}
 	}
-	layout := classify_arguments(tt, ret_type, callee_multi, arg_types, callee_has_context)
+	layout := classify_arguments(tt, ret_type, callee_multi, arg_types, callee_has_context, callee_is_foreign)
 	defer delete(layout.locations)
 
 	ret_temp_off := 0
@@ -1005,6 +1022,10 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			continue
 		}
 		src_disp := -i32(stage_offsets[i])
+		if loc.is_vec {
+			movups_xmm_m128(e, Xmm(u8(loc.vec_reg)), .RBP, src_disp)
+			continue
+		}
 		if loc.float_reg {
 			arg_kind := types.kind_of(tt, arg_types[i])
 			xmm := Xmm(u8(loc.reg_start))
@@ -1111,6 +1132,11 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		mov_m64_r64(e, .RCX, 0, .RAX)
 		mov_m64_r64(e, .RCX, 8, .RDX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+	} else if callee_is_foreign && ret_kind == .Simd && types.size_of(tt, ret_type) == 16 {
+		temp_off := alloc_temp(p, 16)
+		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		movups_m128_xmm(e, .RCX, 0, .XMM0)
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic {
 		size := types.size_of(tt, ret_type)
