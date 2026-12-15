@@ -71,6 +71,8 @@ Stmt :: struct {
 	else_body: []^Stmt,
 	init: ^Stmt,
 	post: ^Stmt,
+	switch_var: string,
+	switch_var_pos: int,
 	// Switch cases (`expr` holds the tag, nil for a tagless/condition switch).
 	cases: []Switch_Case,
 }

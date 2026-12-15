@@ -2856,7 +2856,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					is_conversion = true
 				} else {
 					named_id := types.find_named(&c.program.types, e.name)
-					if named_id != types.INVALID && types.is_distinct(&c.program.types, named_id) {
+					if named_id != types.INVALID && (types.is_distinct(&c.program.types, named_id) || types.kind_of(&c.program.types, named_id) == .Union) {
 						target_type = named_id
 						is_conversion = true
 					}
@@ -3676,6 +3676,26 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			tag.type = types.TYPEID
 			tag_type = types.TYPEID
 			s.expr = tag
+			s.is_type_switch = true
+		} else if stmt.switch_var != "" {
+			is_type_switch = true
+			base := check_expr(c, stmt.expr, false)
+			if base == nil {
+				return nil, false
+			}
+			if base.type != types.ANY && types.kind_of(&c.program.types, base.type) != .Union {
+				diag.add(c.diags, stmt.expr.pos, "type switch requires an 'any' or union value, got %s", type_name(&c.program.types, base.type))
+				return nil, false
+			}
+			tag = new_expr(c)
+			tag.kind = .Type_Of
+			tag.pos = stmt.expr.pos
+			tag.left = base
+			tag.type = types.TYPEID
+			tag_type = types.TYPEID
+			s.expr = tag
+			s.switch_base = base
+			s.is_type_switch = true
 		} else if stmt.expr != nil {
 			tag = check_expr(c, stmt.expr, false)
 			if tag == nil {
@@ -3698,6 +3718,8 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			cc: checked.Switch_Case
 			cc.pos = ac.pos
 			cc.is_default = ac.is_default
+			cc.bound_local = -1
+			bound_type := types.INVALID
 			if ac.is_default {
 				if has_default {
 					diag.add(c.diags, ac.pos, "multiple default cases in switch")
@@ -3732,6 +3754,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 						ce.pos = av.pos
 						ce.int_value = u64(tid)
 						values[vi] = ce
+						bound_type = tid
 						continue
 					}
 					ce := check_expr(c, av, false)
@@ -3760,8 +3783,29 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 					break
 				}
 				cc.values = values
+				if stmt.switch_var != "" && len(values) != 1 {
+					diag.add(c.diags, ac.pos, "type switch case with a bound variable must name exactly one type")
+					cases_ok = false
+					break
+				}
+			}
+			if stmt.switch_var != "" && ac.is_default {
+				bound_type = tag.left.type
+			}
+			bound_pushed := false
+			if stmt.switch_var != "" {
+				bound_idx := len(c.procedure.locals)
+				append(&c.procedure.locals, checked.Local{name = stmt.switch_var, type = bound_type, pos = stmt.switch_var_pos})
+				cc.bound_local = bound_idx
+				cc.bound_type = bound_type
+				scopes_push(&c.scopes)
+				scopes_declare(&c.scopes, stmt.switch_var, bound_idx)
+				bound_pushed = true
 			}
 			body, body_ok := check_block(c, ac.body)
+			if bound_pushed {
+				scopes_pop(&c.scopes)
+			}
 			if !body_ok {
 				delete(cc.values)
 				cases_ok = false

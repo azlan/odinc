@@ -668,7 +668,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	reg_used := 0
 	xmm_used := 0
 	ret_kind := types.kind_of(tt, return_type)
-	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array) && types.size_of(tt, return_type) > 16
+	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union) && types.size_of(tt, return_type) > 16
 	if multi_return || uses_sret {
 		reg_used = 1
 	}
@@ -688,7 +688,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 2, size = 16}
 				stack_bytes = off + 16
 			}
-		} else if k == .Struct || k == .Array {
+		} else if k == .Struct || k == .Array || k == .Union {
 			if size > 16 {
 				off := align_up_int(stack_bytes, 8)
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = (size + 7) / 8, size = size}
@@ -876,7 +876,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			} else {
 				movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
 			}
-		} else if arg_kind == .Struct || arg_kind == .Array {
+		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union {
 			temp := alloc_temp(p, size)
 			stage_offsets[i] = temp
 			lea_r64_m64(e, .RCX, .RBP, -i32(temp))
@@ -905,7 +905,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		src_disp := -i32(stage_offsets[i])
 		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
-		} else if arg_kind == .Struct || arg_kind == .Array {
+		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
 		} else {
 			mov_r64_m64(e, .RAX, .RBP, src_disp)
@@ -930,7 +930,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			continue
 		}
 		arg_kind := types.kind_of(tt, arg_types[i])
-		if arg_kind == .Struct || arg_kind == .Array {
+		if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union {
 			for w in 0 ..< loc.words {
 				if loc.word_is_float[w] {
 					mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
@@ -1019,7 +1019,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		mov_m64_r64(e, .RCX, 0, .RAX)
 		mov_m64_r64(e, .RCX, 8, .RDX)
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-	} else if ret_kind == .Struct || ret_kind == .Array {
+	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union {
 		size := types.size_of(tt, ret_type)
 		classes, words := classify_aggregate(tt, ret_type)
 		temp_off := alloc_temp(p, size)
@@ -2624,7 +2624,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_defers_above(p, 0)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
-			} else if ret_kind == .Struct || ret_kind == .Array {
+			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union {
 				size := types.size_of(&p.m.program.types, p.return_type)
 				if size > 16 {
 					// Hidden result pointer was passed in rdi; copy into it before
@@ -2794,6 +2794,18 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		})
 		for c, i in stmt.cases {
 			bind_label(p, body_labels[i])
+			if c.bound_local >= 0 && stmt.switch_base != nil {
+				if c.is_default {
+					emit_expr(p, stmt.switch_base)
+				} else {
+					emit_expr(p, stmt.switch_base)
+					if types.kind_of(&p.m.program.types, stmt.switch_base.type) != .Union {
+						mov_r64_m64(e, .RAX, .RAX, 0)
+					}
+					emit_load_at_rax(p, c.bound_type)
+				}
+				emit_store_value_at_rbp(p, c.bound_type, local_disp_of(p, c.bound_local))
+			}
 			case_mark := len(p.defers)
 			for s in c.body {
 				emit_stmt(p, s)
@@ -2879,7 +2891,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// result-buffer pointer in rdi occupying the first integer argument slot.
 	multi_return := len(pd.returns) > 1
 	ret_kind := types.kind_of(&m.program.types, pd.return_type)
-	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array) && types.size_of(&m.program.types, pd.return_type) > 16
+	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union) && types.size_of(&m.program.types, pd.return_type) > 16
 	sret_offset := 0
 	if uses_sret {
 		start := align_up_int(frame_used, 8)
@@ -2951,7 +2963,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 				} else {
 					movsd_m64_xmm(&m.e, .RBP, disp, xmm)
 				}
-			} else if pkind == .Struct || pkind == .Array {
+			} else if pkind == .Struct || pkind == .Array || pkind == .Union {
 				for w in 0 ..< loc.words {
 					if loc.word_is_float[w] {
 						movq_r64_xmm(&m.e, .RAX, Xmm(u8(loc.word_reg[w])))
@@ -2960,7 +2972,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 						mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 					}
 				}
-			} else if pkind == .String || pkind == .Slice || pkind == .Any {
+			} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Union {
 				for w in 0 ..< loc.words {
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}
@@ -2977,7 +2989,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			} else if pkind == .F64 {
 				movsd_xmm_m64(&m.e, .XMM0, .RBP, stack_disp)
 				movsd_m64_xmm(&m.e, .RBP, disp, .XMM0)
-			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array {
+			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array || pkind == .Union {
 				emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 			} else {
 				// Scalar stack argument: load the full 8-byte ABI slot, then store

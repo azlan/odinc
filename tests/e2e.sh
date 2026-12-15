@@ -3239,6 +3239,39 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run binding_type_switches 42 'package main
+U :: union { int, string }
+classify_any :: proc(a: any) -> int {
+	switch v in a {
+	case int:
+		return v + 1
+	case string:
+		return len(v) + 10
+	case:
+		return 100
+	}
+}
+classify_union :: proc(u: U) -> int {
+	switch v in u {
+	case int:
+		return v + 2
+	case string:
+		return len(v) + 20
+	case:
+		return 200
+	}
+}
+main :: proc() -> int {
+	if classify_any(41) != 42 { return 1 }
+	if classify_any("hi") != 12 { return 2 }
+	if classify_any(2.5) != 100 { return 3 }
+	u: U = 40
+	if classify_union(u) != 42 { return 4 }
+	u = "hello"
+	if classify_union(u) != 25 { return 5 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

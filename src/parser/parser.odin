@@ -1622,6 +1622,12 @@ for_header_has_semicolon :: proc(p: ^Parser) -> bool {
 @(private)
 parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^ast.Stmt, bool) {
 	s := new_stmt(p, .Switch, switch_pos)
+	if peek(p).kind == .Ident && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "in" {
+		var_tok := advance(p)
+		advance(p) // in
+		s.switch_var = text_of(file, var_tok)
+		s.switch_var_pos = var_tok.pos
+	}
 	init_stmt: ^ast.Stmt = nil
 	if for_header_has_semicolon(p) {
 		init_ok: bool
@@ -1666,12 +1672,47 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 		values: []^ast.Expr = nil
 		is_default := peek(p).kind == .Colon
 		if !is_default {
-			list, list_ok := parse_comma_expr_list(p, file)
-			if !list_ok {
-				s.cases = cases[:]
-				return nil, false
+			is_type_values := s.switch_var != "" || (s.expr != nil && s.expr.kind == .Type_Assert && s.expr.type_switch)
+			if is_type_values {
+				list := make([dynamic]^ast.Expr, 0, 2)
+				list_ok := true
+				for {
+					te, te_ok := parse_type_expr(p, file)
+					if !te_ok {
+						list_ok = false
+						break
+					}
+					type_node := new(ast.Expr)
+					type_node.kind = .Int_Literal
+					type_node.pos = te.pos
+					type_node.type_expr = te
+					append(&list, type_node)
+					if peek(p).kind == .Comma {
+						advance(p)
+						if peek(p).kind == .Colon {
+							break
+						}
+						continue
+					}
+					break
+				}
+				if !list_ok {
+					for v in list {
+						ast.destroy_expr(v)
+					}
+					delete(list)
+					s.cases = cases[:]
+					return nil, false
+				}
+				values = list[:]
+			} else {
+				list, list_ok := parse_comma_expr_list(p, file)
+				if !list_ok {
+					s.cases = cases[:]
+					return nil, false
+				}
+				values = list
 			}
-			values = list
 		}
 		if _, colon_ok := expect(p, .Colon); !colon_ok {
 			for v in values {

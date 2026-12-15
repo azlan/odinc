@@ -40,6 +40,8 @@ Switch_Case :: struct {
 	body: []^Stmt,
 	pos: int,
 	is_default: bool,
+	bound_local: int,
+	bound_type: types.ID,
 }
 
 Stmt :: struct {
@@ -60,6 +62,8 @@ Stmt :: struct {
 	else_body: []^Stmt,
 	init: ^Stmt,
 	post: ^Stmt,
+	switch_base: ^Expr,
+	is_type_switch: bool,
 	// Switch case bodies and case expressions (`expr` is the tag, if any).
 	cases: []Switch_Case,
 }
