@@ -768,6 +768,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return Const_Value{type = types.INT, int_value = u64(iv2)}, true
 			}
 		}
+		if tn_ce, tn_ce_ok := type_id_from_name(env.tt, e.name); tn_ce_ok {
+			return Const_Value{type = types.TYPEID, int_value = u64(tn_ce)}, true
+		}
 		if sid_ce, sid_ce_ok := types.lookup_subst(env.tt, e.name); sid_ce_ok {
 			return Const_Value{type = types.TYPEID, int_value = u64(sid_ce)}, true
 		}
@@ -1159,7 +1162,7 @@ case .Quo, .Rem:
 				other_v := right.int_value if left.type == types.INVALID else left.int_value
 				return Const_Value{type = types.BOOL, bool_value = (other_v == 0) == (e.binary_op == .Eq)}, true
 			}
-			if left.type != right.type || (!types.is_integer(env.tt, left.type) && left.type != types.BOOL && left.type != types.STRING && !types.is_float(env.tt, left.type)) {
+			if left.type != right.type || (!types.is_integer(env.tt, left.type) && left.type != types.BOOL && left.type != types.STRING && !types.is_float(env.tt, left.type) && left.type != types.TYPEID) {
 				diag.add(env.diags, e.pos, "cannot compare %s and %s for equality in a constant expression", type_name(env.tt, left.type), type_name(env.tt, right.type))
 				return {}, false
 			}
@@ -2542,6 +2545,12 @@ Generic_Template :: struct {
 	poly_names: [dynamic]string,
 }
 
+Template_Alias :: struct {
+	tidx: int,
+	bounds: []types.ID,
+	int_bounds: []Int_Bound,
+}
+
 Int_Bound :: struct {
 	name: string,
 	value: int,
@@ -2577,6 +2586,11 @@ Checker :: struct {
 	break_labels: [dynamic]string,
 	break_depth: int,
 	ok: bool,
+	alias_templates: map[int]Template_Alias,
+	alias_records: [dynamic]Template_Alias,
+	pending_alias_tidx: int,
+	pending_alias_bounds: []types.ID,
+	pending_alias_ints: []Int_Bound,
 }
 
 @(private)
@@ -3107,6 +3121,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	saved_break := c.break_depth
 	saved_ok := c.ok
 	c.procedure = &c.program.procs[new_idx]
+	saved_alias_templates := c.alias_templates
+	c.alias_templates = nil
 	c.procedure_index = new_idx
 	c.loop_depth = 0
 	c.break_depth = 0
@@ -3160,6 +3176,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.loop_depth = saved_loop
 	c.break_depth = saved_break
 	c.ok = saved_ok
+	delete(c.alias_templates)
+	c.alias_templates = saved_alias_templates
 	if caller_idx >= 0 {
 		c.procedure = &c.program.procs[caller_idx]
 		c.procedure_index = caller_idx
@@ -5143,6 +5161,9 @@ checked_const_int_value :: proc(expr: ^checked.Expr) -> (u64, bool) {
 
 @(private)
 is_const_int_expr :: proc(expr: ^checked.Expr) -> bool {
+	if expr.kind == .Int_Literal && expr.type == types.I32 {
+		return true
+	}
 	if expr.type != types.INT {
 		return false
 	}
@@ -5277,7 +5298,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 	}
-	if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.U8) {
+	if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.U8 || expr.type == types.I32) {
 		if types.is_integer(tt, want) {
 			if !int_literal_fits_type(tt, expr.int_value, want) {
 				if want == types.INT {
@@ -5665,19 +5686,96 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 
 		if tmpl_idx_v := find_generic_template(c, e.name); tmpl_idx_v >= 0 {
-			if types.kind_of(&c.program.types, c.expected_type) == .Procedure {
+			if true {
 				tmpl_v := &c.templates^[tmpl_idx_v]
 				bounds_v := make([]types.ID, len(tmpl_v.poly_names))
 				bounds_ok_v := true
+				partial_v := false
+				int_bounds_v := make([dynamic]Int_Bound, 0, 2)
+				defer delete(int_bounds_v)
 				for pn_v, pi_v in tmpl_v.poly_names {
 					if bv, bv_ok := types.lookup_subst(&c.program.types, pn_v); bv_ok {
 						bounds_v[pi_v] = bv
+					} else if iv_v, iv_v_ok := types.lookup_int_subst(&c.program.types, pn_v); iv_v_ok {
+						append(&int_bounds_v, Int_Bound{name = pn_v, value = iv_v})
 					} else {
+						dbuf_v := make([]u8, 1 + len(pn_v))
+						dbuf_v[0] = '$'
+						copy(dbuf_v[1:], pn_v)
+						iv_v2, iv_v2_ok := types.lookup_int_subst(&c.program.types, string(dbuf_v))
+						bound_name_v := string(dbuf_v)
+						if iv_v2_ok {
+							append(&int_bounds_v, Int_Bound{name = bound_name_v, value = iv_v2})
+						} else {
+							partial_v = true
+						}
+					}
+					if false {
 						bounds_ok_v = false
 					}
 				}
+				if bounds_ok_v && partial_v {
+					bounds_copy := make([]types.ID, len(bounds_v))
+					copy(bounds_copy, bounds_v)
+					ints_copy := make([]Int_Bound, len(int_bounds_v))
+					copy(ints_copy, int_bounds_v[:])
+					delete(bounds_v)
+					if c.alias_records == nil {
+						// dynamic zero value ok
+					}
+					append(&c.alias_records, Template_Alias{tidx = tmpl_idx_v, bounds = bounds_copy, int_bounds = ints_copy})
+					rec_idx_v := len(c.alias_records) - 1
+					param_ids_v := make([dynamic]types.ID, 0, 4)
+					defer delete(param_ids_v)
+					for &pp_v in tmpl_v.decl.params {
+						if len(pp_v.name) > 0 && pp_v.name[0] == '$' { continue }
+						if pp_v.type_expr != nil {
+							scratch_pv: diag.List
+							ptid_v, ptid_v_ok := resolve_type_expr(&c.program.types, pp_v.type_expr, &scratch_pv, "parameter type")
+							diag.destroy(&scratch_pv)
+							if ptid_v_ok { append(&param_ids_v, ptid_v) } else { append(&param_ids_v, types.INT) }
+						} else {
+							append(&param_ids_v, types.INT)
+						}
+					}
+					ret_ids_v := make([dynamic]types.ID, 0, 2)
+					defer delete(ret_ids_v)
+					for &rp_v in tmpl_v.decl.returns {
+						if rp_v.type_expr != nil {
+							scratch_rv: diag.List
+							rtid_v, rtid_v_ok := resolve_type_expr(&c.program.types, rp_v.type_expr, &scratch_rv, "return type")
+							diag.destroy(&scratch_rv)
+							if rtid_v_ok { append(&ret_ids_v, rtid_v) } else { append(&ret_ids_v, types.INT) }
+						} else {
+							append(&ret_ids_v, types.INT)
+						}
+					}
+					is_variadic_v := false
+					variadic_elem_v: types.ID = types.INVALID
+					variadic_index_v := -1
+					for pp2_v, pp2_i in tmpl_v.decl.params {
+						if pp2_v.variadic {
+							is_variadic_v = true
+							variadic_index_v = pp2_i
+							if pp2_v.type_expr != nil {
+								scratch_vv: diag.List
+								vtid_v, vtid_v_ok := resolve_type_expr(&c.program.types, pp2_v.type_expr, &scratch_vv, "variadic type")
+								diag.destroy(&scratch_vv)
+								if vtid_v_ok { variadic_elem_v = vtid_v }
+							}
+						}
+					}
+					proc_type_v := types.add_proc_type(&c.program.types, param_ids_v[:], ret_ids_v[:], is_variadic_v, true, variadic_elem_v, variadic_index_v)
+					out := new_expr(c)
+					out.kind = .Proc_Value
+					out.pos = e.pos
+					out.callee = -2
+					out.or_index = rec_idx_v
+					out.type = proc_type_v
+					return out
+				}
 				if bounds_ok_v {
-					empty_ints := make([]Int_Bound, 0)
+					empty_ints := int_bounds_v[:]
 					inst_v, inst_v_ok := instantiate_generic(c, tmpl_idx_v, bounds_v, empty_ints)
 					delete(bounds_v)
 					if inst_v_ok {
@@ -5685,7 +5783,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 						out.kind = .Proc_Value
 						out.pos = e.pos
 						out.callee = inst_v
-						out.type = c.expected_type
+						out.type = c.expected_type if types.kind_of(&c.program.types, c.expected_type) == .Procedure else proc_type_id_for_checked_proc(&c.program.types, &c.program.procs[inst_v])
 						return out
 					}
 				} else {
@@ -5995,7 +6093,7 @@ diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&
 		// Untyped integer literals (and negative literal forms) coerce to the other
 		// integer operand's fixed-width type when the value fits.
 		is_int_literal_like := proc(expr: ^checked.Expr) -> bool {
-			if expr.kind == .Int_Literal && expr.type == types.INT {
+			if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.I32) {
 				return true
 			}
 			if is_const_int_expr(expr) {
@@ -6157,6 +6255,9 @@ diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.p
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
+				if left.type != right.type && left_kind == .Procedure && types.kind_of(&c.program.types, right.type) == .Procedure {
+					coerce_expr(c, right, left.type)
+				}
 				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
@@ -7086,6 +7187,35 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 
 	case .Call:
 		e := e
+		c.pending_alias_tidx = -1
+		c.pending_alias_bounds = nil
+		c.pending_alias_ints = nil
+		if e.left == nil && e.name != "" && c.alias_templates != nil {
+			li_al := scopes_lookup(&c.scopes, e.name)
+			if li_al < 0 {
+				li_al = scopes_lookup(&c.scopes, call_base_name(e.name))
+			}
+			if li_al < 0 {
+				bn_al := call_base_name(e.name)
+				if len(bn_al) > 15 && bn_al[:15] == "__odinc_nested_" {
+					ci_al2 := 15
+					for ci_al2 < len(bn_al) && bn_al[ci_al2] >= '0' && bn_al[ci_al2] <= '9' {
+						ci_al2 += 1
+					}
+					if ci_al2 < len(bn_al) && bn_al[ci_al2] == '_' {
+						li_al = scopes_lookup(&c.scopes, bn_al[ci_al2+1:])
+					}
+				}
+			}
+			if li_al >= 0 {
+				if al_rec, al_ok := c.alias_templates[li_al]; al_ok {
+					c.pending_alias_tidx = al_rec.tidx
+					c.pending_alias_bounds = al_rec.bounds
+					c.pending_alias_ints = al_rec.int_bounds
+					e.name = c.templates^[al_rec.tidx].decl.name
+				}
+			}
+		}
 		if e.left != nil && e.left.kind == .Ident && c.const_env != nil {
 			if ci_al := find_const(c.const_env, e.left.name); ci_al >= 0 {
 				decl_al := c.const_env.entries[ci_al].decl
@@ -7191,22 +7321,31 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			for tidx in cand_tidxs {
 				tmpl := &c.templates^[tidx]
 				decl_value_params := 0
+				required_params := 0
 				for dp in tmpl.decl.params {
-					if len(dp.name) == 0 || dp.name[0] != '$' {
-						decl_value_params += 1
+					is_dollar_p := len(dp.name) > 0 && dp.name[0] == '$'
+					counts_p := false
+					if !is_dollar_p {
+						counts_p = true
 					} else if dp.type_expr != nil && dp.type_expr.kind == .Named {
 						if tid2, tid2_ok := type_id_from_name(&c.program.types, dp.type_expr.name); tid2_ok && types.is_integer(&c.program.types, tid2) {
-							decl_value_params += 1
+							counts_p = true
 						} else if explicit_typeid && tid2_ok && tid2 == types.TYPEID {
-							decl_value_params += 1
+							counts_p = true
 						} else if explicit_typeid {
-							decl_value_params += 1
+							counts_p = true
 						}
 					} else if explicit_typeid {
+						counts_p = true
+					}
+					if counts_p {
 						decl_value_params += 1
+						if dp.default_expr == nil {
+							required_params += 1
+						}
 					}
 				}
-				if len(e.args) != decl_value_params && !tmpl.decl.variadic {
+				if !tmpl.decl.variadic && (len(e.args) < required_params || len(e.args) > decl_value_params) {
 					continue
 				}
 				if tmpl.decl.variadic && len(e.args) < len(tmpl.decl.params) {
@@ -7216,6 +7355,13 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				defer delete(bounds)
 				for i in 0 ..< len(bounds) {
 					bounds[i] = types.INVALID
+				}
+				if c.pending_alias_tidx == tidx && c.pending_alias_bounds != nil {
+					for pb_i in 0 ..< len(bounds) {
+						if pb_i < len(c.pending_alias_bounds) {
+							bounds[pb_i] = c.pending_alias_bounds[pb_i]
+						}
+					}
 				}
 				checked_args := make([]^checked.Expr, len(e.args))
 				args_ok := true
@@ -7234,9 +7380,17 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				resize(&consumed_tid_args, 0)
 				int_bounds := make([dynamic]Int_Bound, 0, 2)
 				defer delete(int_bounds)
+				if c.pending_alias_tidx == tidx {
+					for &pib in c.pending_alias_ints {
+						append(&int_bounds, pib)
+					}
+				}
 				infer_ok := true
 				arg_cursor := 0
 				for param in tmpl.decl.params {
+					if arg_cursor >= len(checked_args) {
+						break
+					}
 					if len(param.name) > 0 && param.name[0] == '$' {
 						if explicit_typeid && arg_cursor < len(e.args) {
 							scratch_t2: diag.List
@@ -7340,6 +7494,21 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 							if pn == param.name[1:] && bounds[pi2] != types.INVALID {
 								infer_poly_from_type(c, tmpl, param.type_expr, bounds[pi2], bounds, &int_bounds)
 							}
+						}
+					}
+				}
+				for pn_su, pi_su in tmpl.poly_names {
+					if bounds[pi_su] == types.INVALID {
+						if bv_su, bv_su_ok := types.lookup_subst(&c.program.types, pn_su); bv_su_ok {
+							bounds[pi_su] = bv_su
+						} else {
+							dbuf_su := make([]u8, 1 + len(pn_su))
+							dbuf_su[0] = '$'
+							copy(dbuf_su[1:], pn_su)
+							if iv_su, iv_su_ok := types.lookup_int_subst(&c.program.types, string(dbuf_su)); iv_su_ok {
+								bind_int_bound(&int_bounds, string(dbuf_su), iv_su)
+							}
+							delete(dbuf_su)
 						}
 					}
 				}
@@ -9894,6 +10063,12 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if stmt.name != "_" {
 			scopes_declare(&c.scopes, stmt.name, index)
 		}
+		if expr.kind == .Proc_Value && expr.callee == -2 && expr.or_index >= 0 && expr.or_index < len(c.alias_records) {
+			if c.alias_templates == nil {
+				c.alias_templates = make(map[int]Template_Alias)
+			}
+			c.alias_templates[index] = c.alias_records[expr.or_index]
+		}
 		s := new_stmt(c, .Init_Local, stmt.pos)
 		s.local = index
 		s.expr = expr
@@ -10350,6 +10525,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		c.iter_counter += 1
 		counter := c.iter_counter
 		call_checked: ^checked.Expr = nil
+		iter_is_string := false
 		nret := 0
 		if stmt.expr.kind == .Call {
 			call_checked = check_expr_impl(c, stmt.expr, false, true)
@@ -10359,6 +10535,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			nret = call_return_count(c, call_checked)
 		} else {
 			probe := check_expr(c, stmt.expr, false)
+			if probe != nil && probe.type == types.STRING {
+				iter_is_string = true
+			}
 			if probe == nil {
 				return nil, false
 			}
@@ -10565,6 +10744,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				addr_expr.pos = pos
 				addr_expr.left = index_expr
 				value_decl.expr = addr_expr
+			} else if iter_is_string {
+				conv_rune := new(ast.Expr)
+				conv_rune.kind = .Call
+				conv_rune.pos = pos
+				conv_rune.name = "rune"
+				conv_rune.args = make([]^ast.Expr, 1)
+				conv_rune.args[0] = index_expr
+				value_decl.expr = conv_rune
 			} else {
 				value_decl.expr = index_expr
 			}
@@ -12309,6 +12496,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			continue
 		}
 		c.procedure = &program.procs[proc_index_of_apd[i]]
+		delete(c.alias_templates)
+		c.alias_templates = nil
 		c.procedure_index = proc_index_of_apd[i]
 		c.loop_depth = 0
 		c.break_depth = 0

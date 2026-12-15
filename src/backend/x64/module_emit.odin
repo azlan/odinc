@@ -3612,6 +3612,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_load_at_rax(p, expr.type)
 
 	case .Proc_Value:
+		if expr.callee < 0 {
+			xor_r32_r32(e, .RAX, .RAX)
+			break
+		}
 		callee_p := &p.m.program.procs[expr.callee]
 		if callee_p.is_foreign && !is_stub_runtime_foreign(callee_p) {
 			symbol := callee_p.foreign_link_name
