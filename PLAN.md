@@ -70,7 +70,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     variadic arguments;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 52 unit tests and 231 end-to-end compile/run/reject tests pass via
+- 53 unit tests and 231 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -92,8 +92,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   import/parse diagnostics carry per-file locations, while sema diagnostics from
   flattened imported AST nodes still use local offsets; dynamic images use one RWX
   `PT_LOAD` segment; shared-library lookup relies on the system dynamic loader and
-  a small `system:*` soname map; static text size is currently capped by fixed
-  4 KiB rodata/data virtual-address layout.
+  a small `system:*` soname map; the static linker now lays out text/rodata/data
+  segments on consecutive page boundaries for programs of any size.
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 

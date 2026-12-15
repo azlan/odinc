@@ -202,9 +202,9 @@ asm, DWARF.
 ## Toolchain and speed
 
 - **Built-in static linker** (`src/linker/linker.odin`): for programs with no
-  foreign declarations, `odinc` emits a freestanding `_start` stub, resolves its own
-  `R_X86_64_PC32` relocations against fixed text/rodata/data virtual addresses, and
-  writes a static ELF executable directly. Compile+link for a small program is about
+  foreign declarations, `odinc` emits a freestanding `_start` stub, lays out
+  text/rodata/data segments on consecutive page boundaries, resolves its own
+  `R_X86_64_PC32` relocations, and writes a static ELF executable directly. Compile+link for a small program is about
   0.9 ms with no subprocesses.
 - **Built-in dynamic linker** (`src/linker/dynamic.odin`): for programs declaring
   foreign procedures, `odinc` emits a dynamic `ET_EXEC` image with `PT_INTERP`,

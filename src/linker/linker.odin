@@ -5,9 +5,13 @@ import "../object/elf"
 // Built-in static linker for self-contained Linux x86-64 images (no external
 // symbols, no libc). Dynamic/libc linking still uses the system linker fallback.
 
-TEXT_VADDR   :: u64(0x400000)
-RODATA_VADDR :: u64(0x401000)
-DATA_VADDR   :: u64(0x402000)
+TEXT_VADDR :: u64(0x400000)
+
+@(private)
+link_align_page :: proc(v: u64) -> u64 {
+	p := elf.PAGE_SIZE
+	return (v + p - 1) & ~(p - 1)
+}
 
 Static_Image :: struct {
 	text: []u8,
@@ -40,15 +44,21 @@ link_static :: proc(image: Static_Image) -> (file: []u8, err: Link_Error) {
 		return nil, .Empty_Text
 	}
 
+	// Lay out each segment on a fresh page after the previous segment's bytes so
+	// arbitrarily large text/rodata/data images never overlap.
+	text_vaddr := TEXT_VADDR
+	rodata_vaddr := link_align_page(text_vaddr + u64(len(image.text)))
+	data_vaddr := link_align_page(rodata_vaddr + u64(len(image.rodata)))
+
 	for rel in image.relocations {
 		base := u64(0)
 		#partial switch rel.target {
 		case .Text:
-			base = TEXT_VADDR
+			base = text_vaddr
 		case .Rodata:
-			base = RODATA_VADDR
+			base = rodata_vaddr
 		case .Data:
-			base = DATA_VADDR
+			base = data_vaddr
 		case .Bss, .Symbol:
 			return nil, .External_Symbol_Unsupported
 		}
@@ -58,7 +68,7 @@ link_static :: proc(image: Static_Image) -> (file: []u8, err: Link_Error) {
 			if rel.offset + 4 > u64(len(image.text)) {
 				return nil, .Unsupported_Relocation
 			}
-			p := i64(TEXT_VADDR) + i64(rel.offset)
+			p := i64(text_vaddr) + i64(rel.offset)
 			s := i64(base)
 			value := s + rel.addend - p
 			link_put_u32(image.text, int(rel.offset), u32(i32(value)))
@@ -67,19 +77,19 @@ link_static :: proc(image: Static_Image) -> (file: []u8, err: Link_Error) {
 		}
 	}
 
-	entry := TEXT_VADDR + u64(image.entry_offset)
+	entry := text_vaddr + u64(image.entry_offset)
 
 	segments: [3]elf.Executable_Segment
 	count := 0
 	segments[count] = elf.Executable_Segment{
-		vaddr = TEXT_VADDR,
+		vaddr = text_vaddr,
 		data = image.text,
 		flags = elf.PF_Read | elf.PF_Execute,
 	}
 	count += 1
 	if len(image.rodata) > 0 {
 		segments[count] = elf.Executable_Segment{
-			vaddr = RODATA_VADDR,
+			vaddr = rodata_vaddr,
 			data = image.rodata,
 			flags = elf.PF_Read,
 		}
@@ -87,7 +97,7 @@ link_static :: proc(image: Static_Image) -> (file: []u8, err: Link_Error) {
 	}
 	if len(image.data) > 0 {
 		segments[count] = elf.Executable_Segment{
-			vaddr = DATA_VADDR,
+			vaddr = data_vaddr,
 			data = image.data,
 			flags = elf.PF_Read | elf.PF_Write,
 		}
