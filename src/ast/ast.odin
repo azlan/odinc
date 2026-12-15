@@ -47,6 +47,7 @@ Expr :: struct {
 	low: ^Expr,
 	high: ^Expr,
 	args: []^Expr,
+	key_exprs: []^Expr,
 	arg_names: []string,
 	type_expr: ^Type_Expr,
 	assert_ok: bool,

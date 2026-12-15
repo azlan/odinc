@@ -114,7 +114,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 87 unit tests and 353 end-to-end compile/run/reject tests pass via
+- 87 unit tests and 354 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,

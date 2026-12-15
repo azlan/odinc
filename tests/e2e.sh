@@ -4254,7 +4254,7 @@ main :: proc() -> int {
 build_and_run keyed_array_literals 42 'package main
 N :: 4
 main :: proc() -> int {
-	a := [4]int{1, 2, 3 = 99}
+	a := [4]int{0 = 1, 1 = 2, 3 = 99}
 	if a[0] != 1 || a[1] != 2 || a[2] != 0 || a[3] != 99 { return 1 }
 	b := [8]int{0..<2 = 7, 5..=6 = 9}
 	if b[0] != 7 || b[1] != 7 || b[2] != 0 || b[5] != 9 || b[6] != 9 || b[7] != 0 { return 2 }
@@ -4356,6 +4356,22 @@ main :: proc() -> int {
 	}
 	x += 2
 	if x != 42 { return 1 }
+	return 42
+}'
+
+build_and_run symbolic_array_keys 42 'package main
+E :: enum int { A = 3, B = 7 }
+tbl := [16]int{
+	.EB = 0,
+	.A = 40,
+	.B = 2,
+}
+E2 :: enum int { EB = 0 }
+main :: proc() -> int {
+	if tbl[E.A] != 40 { return 1 }
+	if tbl[E.B] != 2 { return 2 }
+	a := [8]int{E.A = 42}
+	if a[3] != 42 { return 3 }
 	return 42
 }'
 

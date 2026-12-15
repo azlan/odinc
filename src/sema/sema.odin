@@ -1351,11 +1351,63 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return false
 		}
 		info := types.info_of(env.tt, expected)
-		if len(e.args) > info.array_len || (len(e.args) < info.array_len && e.arg_names == nil) {
+		has_symbolic := false
+		for k in e.key_exprs {
+			if k != nil {
+				has_symbolic = true
+				break
+			}
+		}
+		if len(e.args) > info.array_len && !has_symbolic {
+			diag.add(env.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, info.array_len, len(e.args))
+			return false
+		}
+		if len(e.args) < info.array_len && e.arg_names == nil && !has_symbolic {
 			diag.add(env.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, info.array_len, len(e.args))
 			return false
 		}
 		elem_size := types.size_of(env.tt, info.elem)
+		if has_symbolic {
+			sym_pos := 0
+			for arg, i in e.args {
+				kexpr := e.key_exprs[i] if i < len(e.key_exprs) else nil
+				lo := sym_pos
+				hi := sym_pos + 1
+				if kexpr != nil && kexpr.kind == .Range_Expr {
+					lo_cv, lo_ok := const_eval_expr(env, kexpr.left, false)
+					hi_cv, hi_ok := const_eval_expr(env, kexpr.right, false)
+					if !lo_ok || !hi_ok {
+						return false
+					}
+					lo = int(i64(lo_cv.int_value))
+					hi = int(i64(hi_cv.int_value))
+					if kexpr.assert_ok {
+						hi += 1
+					}
+				} else if kexpr != nil {
+					kv, kv_ok := const_eval_expr(env, kexpr, false)
+					if !kv_ok {
+						return false
+					}
+					lo = int(i64(kv.int_value))
+					hi = lo + 1
+				}
+				sym_pos = hi
+				if arg == nil {
+					continue
+				}
+				if lo < 0 || hi > info.array_len {
+					diag.add(env.diags, e.pos, "array literal index out of bounds")
+					return false
+				}
+				for slot := lo; slot < hi; slot += 1 {
+					if !const_eval_aggregate_into(env, arg, info.elem, dst, base + slot * elem_size, inits) {
+						return false
+					}
+				}
+			}
+			return true
+		}
 		for arg, i in e.args {
 			if arg == nil {
 				continue
@@ -4005,8 +4057,24 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		if index.type != types.INT {
-			diag.add(c.diags, e.right.pos, "array index must be 'int', got %s", type_name(&c.program.types, index.type))
-			return nil
+			if types.is_enum(&c.program.types, index.type) {
+				enum_info := types.info_of(&c.program.types, index.type)
+				underlying := enum_info.elem if enum_info.elem != types.INVALID else types.INT
+				index_ok := false
+				if index.kind == .Int_Literal {
+					index.type = underlying
+					index_ok = true
+				} else {
+					index_ok = coerce_expr(c, index, underlying)
+				}
+				if !index_ok {
+					diag.add(c.diags, e.right.pos, "array index must be 'int', got %s", type_name(&c.program.types, index.type))
+					return nil
+				}
+			} else {
+				diag.add(c.diags, e.right.pos, "array index must be 'int', got %s", type_name(&c.program.types, index.type))
+				return nil
+			}
 		}
 		out := new_expr(c)
 		out.kind = .Index
@@ -4193,6 +4261,117 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 
 	case .Array_Literal:
+		has_symbolic_keys := false
+		for k in e.key_exprs {
+			if k != nil {
+				has_symbolic_keys = true
+				break
+			}
+		}
+		if has_symbolic_keys {
+			elem_id2, elem_ok2 := resolve_type_expr(&c.program.types, e.type_expr.elem, c.diags, "array element type")
+			if !elem_ok2 {
+				return nil
+			}
+			los := make([dynamic]int, 0, len(e.args))
+			defer delete(los)
+			his := make([dynamic]int, 0, len(e.args))
+			defer delete(his)
+			sym_pos := 0
+			sym_ok := true
+			for kexpr, ki in e.key_exprs {
+				_ = ki
+				if kexpr == nil {
+					append(&los, sym_pos)
+					append(&his, sym_pos + 1)
+					sym_pos += 1
+					continue
+				}
+				if kexpr.kind == .Range_Expr {
+					lo_cv, lo_cok := const_eval_expr(c.const_env, kexpr.left, false)
+					hi_cv, hi_cok := const_eval_expr(c.const_env, kexpr.right, false)
+					if !lo_cok || !hi_cok {
+						sym_ok = false
+						break
+					}
+					lo_v := int(i64(lo_cv.int_value))
+					hi_v := int(i64(hi_cv.int_value))
+					if kexpr.assert_ok {
+						hi_v += 1
+					}
+					append(&los, lo_v)
+					append(&his, hi_v)
+					sym_pos = hi_v
+				} else {
+					kv, kv_ok := const_eval_expr(c.const_env, kexpr, false)
+					if !kv_ok {
+						sym_ok = false
+						break
+					}
+					idx_v := int(i64(kv.int_value))
+					append(&los, idx_v)
+					append(&his, idx_v + 1)
+					sym_pos = idx_v + 1
+				}
+			}
+			if !sym_ok {
+				return nil
+			}
+			sym_n := sym_pos
+			declared_n := -1
+			if e.type_expr != nil && e.type_expr.array_len_name != "?" {
+				dn, dn_ok := resolve_array_len(&c.program.types, e.type_expr, c.diags)
+				if !dn_ok {
+					return nil
+				}
+				declared_n = dn
+				sym_n = dn
+			} else {
+				for hi_v in his {
+					if hi_v > sym_n {
+						sym_n = hi_v
+					}
+				}
+			}
+			arr_id2 := types.add_array(&c.program.types, elem_id2, sym_n)
+			for li in los {
+				if li < 0 {
+					diag.add(c.diags, e.pos, "array literal index out of bounds")
+					return nil
+				}
+			}
+			for hi_v in his {
+				if hi_v > sym_n {
+					diag.add(c.diags, e.pos, "array literal index out of bounds")
+					return nil
+				}
+			}
+			_ = declared_n
+			out2 := new_expr(c)
+			out2.kind = .Array_Literal
+			out2.pos = e.pos
+			out2.type = arr_id2
+			if sym_n > 0 {
+				out2.args = make([]^checked.Expr, sym_n)
+			}
+			for arg, i in e.args {
+				if arg == nil {
+					continue
+				}
+				ca := check_expr(c, arg, false)
+				if ca == nil {
+					return nil
+				}
+				if !coerce_expr(c, ca, elem_id2) {
+					diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", i + 1, type_name(&c.program.types, ca.type), type_name(&c.program.types, elem_id2))
+					return nil
+				}
+				for slot := los[i]; slot < his[i]; slot += 1 {
+					out2.args[slot] = ca
+				}
+			}
+			return out2
+		}
 		arr_id: types.ID = types.INVALID
 		arr_ok := true
 		if e.type_expr == nil && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Array || types.kind_of(&c.program.types, c.expected_type) == .Simd) {

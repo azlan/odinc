@@ -1249,6 +1249,32 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 		// Foreign library import and foreign procedure blocks.
 		if peek(&p).kind == .Ident && text_of(file, peek(&p)) == "foreign" {
 			advance(&p)
+			if peek(&p).kind == .LBrace {
+				advance(&p)
+				for peek(&p).kind != .RBrace && peek(&p).kind != .EOF {
+					_ = skip_attributes(&p, file)
+					skip_directives(&p)
+					if peek(&p).kind == .RBrace {
+						break
+					}
+					if peek(&p).kind != .Ident {
+						fail(&p, peek(&p), "expected a foreign procedure declaration")
+						break
+					}
+					fpd, fpd_ok := parse_proc(&p, file, true)
+					if !fpd_ok {
+						break
+					}
+					append(&procs, fpd)
+				}
+				if p.failed {
+					break
+				}
+				if _, close_ok := expect(&p, .RBrace); !close_ok {
+					break
+				}
+				continue
+			}
 			kind_tok, kind_ok := expect(&p, .Ident)
 			if !kind_ok {
 				break
@@ -1314,7 +1340,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 			continue
 		}
 
-		if peek(&p).kind != .Ident {
+		if peek(&p).kind != .Ident && peek(&p).kind != .Kw_Nil && peek(&p).kind != .Kw_True && peek(&p).kind != .Kw_False {
 			fail(&p, peek(&p), "expected a top-level declaration")
 			break
 		}
@@ -2111,18 +2137,35 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 		for {
 			skip_directives(p)
 			if peek(p).kind == .Dollar {
-				advance(p)
-				pname_tok, pname_ok := expect(p, .Ident)
-				if !pname_ok {
+				dollar_names := make([dynamic]lexer.Token, 0, 2)
+				dollar_ok := true
+				for {
+					advance(p) // $
+					pname_tok, pname_ok := expect(p, .Ident)
+					if !pname_ok {
+						dollar_ok = false
+						break
+					}
+					append(&dollar_names, pname_tok)
+					if peek(p).kind == .Comma && peek_next(p).kind == .Dollar {
+						advance(p)
+						continue
+					}
+					break
+				}
+				if !dollar_ok {
+					delete(dollar_names)
 					delete(params)
 					return pd, false
 				}
 				if _, colon_ok := expect(p, .Colon); !colon_ok {
+					delete(dollar_names)
 					delete(params)
 					return pd, false
 				}
 				constraint_te, constraint_ok := parse_type_expr(p, file)
 				if !constraint_ok {
+					delete(dollar_names)
 					delete(params)
 					return pd, false
 				}
@@ -2130,12 +2173,16 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 					advance(p)
 					next_te, next_ok := parse_type_expr(p, file)
 					if !next_ok {
+						delete(dollar_names)
 						delete(params)
 						return pd, false
 					}
 					constraint_te = next_te
 				}
-				append(&params, ast.Param{name = fmt.aprintf("$%s", text_of(file, pname_tok)), name_pos = pname_tok.pos, type_expr = constraint_te})
+				for dnt in dollar_names {
+					append(&params, ast.Param{name = fmt.aprintf("$%s", text_of(file, dnt)), name_pos = dnt.pos, type_expr = constraint_te})
+				}
+				delete(dollar_names)
 				if peek(p).kind == .Comma {
 					advance(p)
 					if peek(p).kind == .RParen {
@@ -3960,41 +4007,51 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 }
 
 @(private)
-parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, bool, bool) {
+parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []^ast.Expr, bool, bool) {
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
-		return nil, false, false
+		return nil, nil, false, false
 	}
 	args := make([dynamic]^ast.Expr, 0, 8)
+	key_exprs := make([dynamic]^ast.Expr, 0, 8)
 	has_keys := false
-	fail_cleanup := proc(p2: ^Parser, args2: ^[dynamic]^ast.Expr) {
+	has_positional := false
+	has_symbolic := false
+	fail_cleanup := proc(p2: ^Parser, args2: ^[dynamic]^ast.Expr, keys2: ^[dynamic]^ast.Expr) {
 		for a in args2^ {
 			if a != nil {
 				ast.destroy_expr(a)
 			}
 		}
+		for k in keys2^ {
+			if k != nil {
+				ast.destroy_expr(k)
+			}
+		}
 		delete(args2^)
+		delete(keys2^)
 	}
 	if peek(p).kind != .RBrace {
 		for {
-			entry_start := p.at
 			first, first_ok := parse_expr_nested(p, file)
 			if !first_ok {
-				fail_cleanup(p, &args)
-				return nil, false, false
+				fail_cleanup(p, &args, &key_exprs)
+				return nil, nil, false, false
 			}
 			is_range := peek(p).kind == .Dot_Dot
 			if is_range || peek(p).kind == .Assign {
+				if has_positional {
+					fail(p, peek(p), "mixture of keyed and positional elements in array literal is not allowed")
+					fail_cleanup(p, &args, &key_exprs)
+					return nil, nil, false, false
+				}
 				has_keys = true
 				lo, lo_ok := eval_parser_const_int(p, first)
-				if !lo_ok {
-					fail(p, peek(p), "array literal key must be a compile-time constant")
-					fail_cleanup(p, &args)
-					return nil, false, false
-				}
 				hi := lo + 1
+				hi_ok := lo_ok
+				bound_expr: ^ast.Expr = nil
+				inclusive := false
 				if is_range {
 					advance(p) // ..
-					inclusive := false
 					if peek(p).kind == .Lt {
 						advance(p)
 					} else if peek(p).kind == .Assign {
@@ -4002,69 +4059,95 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 						inclusive = true
 					} else {
 						fail(p, peek(p), "expected '..<' or '..=' in array literal range")
-						fail_cleanup(p, &args)
-						return nil, false, false
+						fail_cleanup(p, &args, &key_exprs)
+						return nil, nil, false, false
 					}
-					bound_expr, bound_ok := parse_expr_nested(p, file)
-					if !bound_ok {
-						fail_cleanup(p, &args)
-						return nil, false, false
+					bound_ok_parse := false
+					bound_expr, bound_ok_parse = parse_expr_nested(p, file)
+					if !bound_ok_parse {
+						fail_cleanup(p, &args, &key_exprs)
+						return nil, nil, false, false
 					}
 					bound_val, bound_val_ok := eval_parser_const_int(p, bound_expr)
-					if !bound_val_ok {
-						fail(p, peek(p), "array literal range bound must be a compile-time constant")
-						fail_cleanup(p, &args)
-						return nil, false, false
-					}
+					hi_ok = bound_val_ok && lo_ok
 					hi = bound_val
 					if inclusive {
 						hi += 1
 					}
 				}
 				if _, assign_ok := expect(p, .Assign); !assign_ok {
-					fail_cleanup(p, &args)
-					return nil, false, false
+					fail_cleanup(p, &args, &key_exprs)
+					return nil, nil, false, false
 				}
-				if lo < 0 || hi < lo {
-					fail(p, peek(p), "array literal range is invalid")
-					fail_cleanup(p, &args)
-					return nil, false, false
-				}
-				value_start := p.at
-				for slot := lo; slot < hi; slot += 1 {
-					for len(args) < slot {
-						append(&args, nil)
+				if lo_ok && hi_ok {
+					if lo < 0 || hi < lo {
+						fail(p, peek(p), "array literal range is invalid")
+						fail_cleanup(p, &args, &key_exprs)
+						return nil, nil, false, false
 					}
-					if slot == lo {
-						vv, vv_ok := parse_expr_nested(p, file)
-						if !vv_ok {
-							fail_cleanup(p, &args)
-							return nil, false, false
+					value_start := p.at
+					for slot := lo; slot < hi; slot += 1 {
+						for len(args) < slot {
+							append(&args, nil)
+							append(&key_exprs, nil)
 						}
-						if len(args) == slot {
-							append(&args, vv)
+						if slot == lo {
+							vv, vv_ok := parse_expr_nested(p, file)
+							if !vv_ok {
+								fail_cleanup(p, &args, &key_exprs)
+								return nil, nil, false, false
+							}
+							if len(args) == slot {
+								append(&args, vv)
+								append(&key_exprs, nil)
+							} else {
+								if args[slot] != nil {
+									ast.destroy_expr(args[slot])
+								}
+								args[slot] = vv
+							}
 						} else {
-							ast.destroy_expr(args[slot])
-							args[slot] = vv
-						}
-					} else {
-						p.at = value_start
-						vv, vv_ok := parse_expr_nested(p, file)
-						if !vv_ok {
-							fail_cleanup(p, &args)
-							return nil, false, false
-						}
-						if len(args) == slot {
-							append(&args, vv)
-						} else {
-							ast.destroy_expr(args[slot])
-							args[slot] = vv
+							p.at = value_start
+							vv, vv_ok := parse_expr_nested(p, file)
+							if !vv_ok {
+								fail_cleanup(p, &args, &key_exprs)
+								return nil, nil, false, false
+							}
+							if len(args) == slot {
+								append(&args, vv)
+								append(&key_exprs, nil)
+							} else {
+								if args[slot] != nil {
+									ast.destroy_expr(args[slot])
+								}
+								args[slot] = vv
+							}
 						}
 					}
+				} else {
+					has_symbolic = true
+					vv, vv_ok := parse_expr_nested(p, file)
+					if !vv_ok {
+						fail_cleanup(p, &args, &key_exprs)
+						return nil, nil, false, false
+					}
+					key_node := first
+					if is_range {
+						key_node = new(ast.Expr)
+						key_node^ = ast.Expr{kind = .Range_Expr, pos = first.pos, left = first, right = bound_expr, assert_ok = inclusive}
+					}
+					append(&args, vv)
+					append(&key_exprs, key_node)
 				}
-				_ = entry_start
 			} else {
+				if has_keys {
+					fail(p, peek(p), "mixture of keyed and positional elements in array literal is not allowed")
+					fail_cleanup(p, &args, &key_exprs)
+					return nil, nil, false, false
+				}
+				has_positional = true
 				append(&args, first)
+				append(&key_exprs, nil)
 			}
 			if peek(p).kind == .Comma {
 				advance(p)
@@ -4077,10 +4160,14 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 		}
 	}
 	if _, rb_ok := expect(p, .RBrace); !rb_ok {
-		fail_cleanup(p, &args)
-		return nil, false, false
+		fail_cleanup(p, &args, &key_exprs)
+		return nil, nil, false, false
 	}
-	return args[:], has_keys, true
+	if !has_symbolic {
+		delete(key_exprs)
+		key_exprs = nil
+	}
+	return args[:], key_exprs[:], has_keys, true
 }
 
 @(private)
@@ -4491,12 +4578,12 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !te_ok {
 			return nil, false
 		}
-		args, has_keys, args_ok := parse_array_literal_args(p, file)
+		args, key_exprs, has_keys, args_ok := parse_array_literal_args(p, file)
 		if !args_ok {
 			return nil, false
 		}
 		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Array_Literal, pos = start_tok.pos, type_expr = te, args = args}
+		node^ = ast.Expr{kind = .Array_Literal, pos = start_tok.pos, type_expr = te, args = args, key_exprs = key_exprs}
 		if has_keys {
 			node.arg_names = make([]string, 1)
 			node.arg_names[0] = "keyed"
