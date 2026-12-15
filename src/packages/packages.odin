@@ -600,7 +600,35 @@ load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 	return ok
 }
 
-@(private)
+scan_defined_names :: proc(text: string, names: ^map[string]bool) {
+	for line in strings.split_lines(text) {
+		if len(line) == 0 {
+			continue
+		}
+		c0 := line[0]
+		is_alpha := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+		if !is_alpha {
+			continue
+		}
+		i := 1
+		for i < len(line) {
+			ch := line[i]
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+				i += 1
+			} else {
+				break
+			}
+		}
+		j := i
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+			j += 1
+		}
+		if j + 1 < len(line) && line[j] == ':' && line[j + 1] == ':' {
+			names^[strings.clone(line[:i], context.allocator)] = true
+		}
+	}
+}
+
 load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, parent_loc: ^File_Loc) -> (int, bool) {
 	parent_dir := ctx.packages[parent_idx].dir
 	target, resolve_ok := resolve_import_target(ctx, parent_loc, parent_dir, imp.path, imp.pos)
@@ -654,6 +682,19 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 		delete(paths)
 	}
 
+	pkg_defined_names := make(map[string]bool)
+	for scan_path in paths {
+		scan_data, scan_err := os.read_entire_file(scan_path, context.allocator)
+		if scan_err != nil {
+			continue
+		}
+		if !build_directive_excludes(string(scan_data)) {
+			scan_defined_names(string(scan_data), &pkg_defined_names)
+		}
+		delete(scan_data)
+	}
+	defer delete(pkg_defined_names)
+
 	for file_path in paths {
 		data, read_err := os.read_entire_file(file_path, context.allocator)
 		if read_err != nil {
@@ -676,7 +717,7 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 		parsed: ^ast.File
 		parse_ok := false
 		if lex_ok {
-			parsed, parse_ok = parser.parse(&src, tokens, ctx.diags)
+			parsed, parse_ok = parser.parse_with_defined(&src, tokens, ctx.diags, pkg_defined_names)
 			if !parse_ok && len(ctx.diags.items) == diag_count_before {
 				diag.add(ctx.diags, 0, "failed to parse imported file '%s'", imp.path)
 			}

@@ -1,6 +1,7 @@
 package parser
 
 import "core:fmt"
+import "core:strings"
 import "../source"
 import "../diag"
 import "../lexer"
@@ -39,6 +40,7 @@ Parser :: struct {
 	poly_scope: [dynamic]string,
 	when_frames: [dynamic]When_Frame,
 	const_ints: map[string]int,
+	defined_names: map[string]bool,
 	// True while parsing a top-level condition/post expression that is followed
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
 
@@ -1425,7 +1427,32 @@ eval_when_cond :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 }
 
 parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (result: ^ast.File, ok: bool) {
+	return parse_with_defined(file, tokens, diags, nil)
+}
+
+parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool) -> (result: ^ast.File, ok: bool) {
 	p := Parser{tokens = tokens, diags = diags}
+	if defined_names != nil {
+		p.defined_names = defined_names
+	} else {
+		p.defined_names = make(map[string]bool)
+	}
+	// Register this file's own top-level names for #defined() evaluation.
+	{
+		depth_dn := 0
+		if defined_names == nil {
+		for ti in 0 ..< len(tokens) {
+			tk := tokens[ti]
+			if tk.kind == .LBrace {
+				depth_dn += 1
+			} else if tk.kind == .RBrace {
+				depth_dn -= 1
+			} else if depth_dn == 0 && tk.kind == .Ident && ti + 1 < len(tokens) && tokens[ti + 1].kind == .Colon_Colon {
+			p.defined_names[strings.clone(text_of(file, tk), context.allocator)] = true
+			}
+		}
+		}
+	}
 	f := new(ast.File)
 	procs := make([dynamic]ast.Proc, 0, 4)
 	consts := make([dynamic]ast.Const_Decl, 0, 4)
@@ -6270,14 +6297,26 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			if _, open_ok := expect(p, .LParen); !open_ok {
 				return nil, false
 			}
-			if _, name_ok := expect(p, .Ident); !name_ok {
+			name_tok_dn, name_ok := expect(p, .Ident)
+			if !name_ok {
 				return nil, false
+			}
+			defined_bare_dn := text_of(file, name_tok_dn)
+			if peek(p).kind == .Dot {
+				advance(p)
+				if qual_tok_dn, qual_ok := expect(p, .Ident); qual_ok {
+					defined_bare_dn = text_of(file, qual_tok_dn)
+				}
 			}
 			if _, close_ok := expect(p, .RParen); !close_ok {
 				return nil, false
 			}
+			defined_val_dn := false
+			if p.defined_names != nil {
+				defined_val_dn = p.defined_names[defined_bare_dn]
+			}
 			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Bool_Literal, pos = start_tok.pos, bool_value = true}
+			node^ = ast.Expr{kind = .Bool_Literal, pos = start_tok.pos, bool_value = defined_val_dn}
 			return node, true
 		}
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "type" {
