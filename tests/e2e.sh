@@ -4587,6 +4587,47 @@ main :: proc() -> int {
     return 42
 }'
 
+build_and_run frontier_batch1 42 'package main
+Errno :: enum i32 { NONE = 0, EPERM = 1 }
+eu3 :: proc "contextless" (ret: $P, $T: typeid, $U: typeid) -> (T, Errno) {
+    if ret < 0 { default_value: T; return default_value, Errno(-ret) }
+    return T(transmute(U)ret), Errno(.NONE)
+}
+Lvl :: enum { SOCKET = 28, TCP = 1, UDP = 17 }
+LvlSock :: distinct Lvl
+SOL_SOCKET :: LvlSock(.SOCKET)
+Flags :: bit_set[enum { A, B, C }; u32]
+check_when :: proc(x: int) -> int {
+    when size_of(int) == 8 {
+        ret := x + 1
+    } else {
+        ret := x
+    }
+    return ret
+}
+sigmask :: proc(sig: i32) -> uint { return 1 << ((cast(uint)sig - 1) % (8*size_of(uint))) }
+elem_sizeof :: proc(val: $T) -> int
+where type_is_pointer(T)
+{
+    return size_of(type_elem_type(T))
+}
+main :: proc() -> int {
+    if check_when(41) != 42 { return 1 }
+    if sigmask(3) != 4 { return 2 }
+    f: Flags = {.A}
+    if f > {} { } else { return 3 }
+    if SOL_SOCKET != LvlSock(.SOCKET) { return 4 }
+    ret: i64 = 42
+    v, err := eu3(ret, i64, i64)
+    if err != .NONE || v != 42 { return 5 }
+    x: i32 = 1
+    if elem_sizeof(&x) != 4 { return 6 }
+    p := rawptr(nil)
+    q := cast(^int)nil
+    if p != nil || q != nil { return 7 }
+    return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

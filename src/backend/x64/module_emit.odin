@@ -2955,6 +2955,8 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		return
 	}
 	switch dst {
+	case .Bit_Set:
+		emit_mask_bits(p, expr.type)
 	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Typeid, .I128, .U128:
 		if src == .F32 {
 			cvttss2si_r64_xmm(e, .RAX, .XMM0)
@@ -2986,7 +2988,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256:
 		unreachable()
 	}
 }
