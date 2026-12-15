@@ -3858,6 +3858,22 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 	}
 
+	case .Panic:
+		msg := check_expr(c, e.left, false)
+		if msg == nil {
+			return nil
+		}
+		if msg.kind != .String_Literal {
+			diag.add(c.diags, e.pos, "panic message must be a string literal")
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Panic
+		out.type = types.VOID
+		out.pos = e.pos
+		out.left = msg
+		return out
+
 	case .Spread:
 		diag.add(c.diags, e.pos, "spread argument is only allowed in a variadic procedure call")
 		return nil

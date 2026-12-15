@@ -295,6 +295,15 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				}
 				node.array_len = int(hi_tok.int_value) + (1 if inclusive else 0)
 			}
+			if peek(p).kind == .Semicolon {
+				advance(p)
+				if peek(p).kind == .Ident {
+					node.bitset_underlying = text_of(file, advance(p))
+				} else {
+					fail(p, peek(p), "expected bit_set underlying type name")
+					return nil, false
+				}
+			}
 			if _, close_ok := expect(p, .RBracket); !close_ok {
 				return nil, false
 			}
@@ -382,12 +391,31 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					}
 					if peek(p).kind == .Dot_Dot {
 						advance(p)
-						if len(names) != 1 {
+						if peek(p).kind == .Dot {
+							advance(p)
+							if len(names) != 1 {
+								fail(p, peek(p), "variadic parameter must have a single name")
+								delete(names)
+								delete(params)
+								return nil, false
+							}
+							if is_variadic {
+								fail(p, peek(p), "multiple variadic parameters are not allowed")
+								delete(names)
+								delete(params)
+								return nil, false
+							}
+							any_te2 := new_type_expr(p, .Named, peek(p).pos)
+							any_te2.name = "any"
+							is_variadic = true
+							append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = any_te2, variadic = true})
+							delete(names)
+						} else if len(names) != 1 {
 							fail(p, peek(p), "variadic parameter must have a single name")
 							delete(names)
 							delete(params)
 							return nil, false
-						}
+						} else {
 						if is_variadic {
 							fail(p, peek(p), "multiple variadic parameters are not allowed")
 							delete(names)
@@ -403,6 +431,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 						is_variadic = true
 						append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = variadic_elem, variadic = true})
 						delete(names)
+						}
 					} else {
 						type_expr, type_ok := parse_type_expr(p, file)
 						if !type_ok {
@@ -1762,6 +1791,16 @@ scan_type_tokens :: proc(p: ^Parser, start: int) -> int {
 		j := scan_matching(p, i, .LBracket, .RBracket) + 1
 		return scan_type_tokens(p, j)
 	}
+	if k == .Hash {
+		i += 1
+		if i < len(p.tokens) && p.tokens[i].kind == .Ident {
+			i += 1
+		}
+		if i < len(p.tokens) && p.tokens[i].kind == .LParen {
+			i = scan_matching(p, i, .LParen, .RParen) + 1
+		}
+		return scan_type_tokens(p, i)
+	}
 	if k == .Kw_Proc {
 		i += 1
 		if i < len(p.tokens) && p.tokens[i].kind == .LParen {
@@ -2605,6 +2644,30 @@ rewrite_stmt_self_refs :: proc(stmt: ^ast.Stmt, from_name, to_name: string) {
 
 @(private)
 parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
+	if peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "panic" {
+		advance(p)
+		advance(p)
+		if _, open_ok := expect(p, .LParen); !open_ok {
+			return nil, false
+		}
+		msg_expr, msg_ok := parse_expr_nested(p, file)
+		if !msg_ok {
+			return nil, false
+		}
+		if _, close_ok := expect(p, .RParen); !close_ok {
+			ast.destroy_expr(msg_expr)
+			return nil, false
+		}
+		panic_expr := new(ast.Expr)
+		panic_expr.kind = .Panic
+		panic_expr.pos = peek(p).pos
+		panic_expr.left = msg_expr
+		s := new_stmt(p, .Expr, peek(p).pos)
+		s.expr = panic_expr
+		return s, true
+	}
+
+
 	_ = skip_attributes(p, file)
 	skip_directives(p)
 	tok := peek(p)
@@ -3772,7 +3835,7 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 			looks_like_expr := false
 			if te_ok {
 				#partial switch peek(p).kind {
-				case .LBracket, .LParen, .Dot:
+				case .LBracket, .LParen, .Dot, .LBrace:
 					looks_like_expr = true
 				}
 			}
