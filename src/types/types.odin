@@ -34,6 +34,11 @@ FIRST_DYNAMIC :: ID(24)
 
 Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map }
 
+Anon_Enum_Member :: struct {
+	name: string,
+	value: u64,
+}
+
 Info :: struct {
 	kind: Kind,
 	size: int,
@@ -112,6 +117,7 @@ Table :: struct {
 	proc_types: [dynamic]Proc_Data,
 	unions: [dynamic]Union_Data,
 	array_len_consts: map[string]int,
+	anon_enum_members: map[ID][]Anon_Enum_Member,
 }
 
 table_init :: proc(t: ^Table) {
@@ -160,6 +166,12 @@ table_destroy :: proc(t: ^Table) {
 		if info.owns_name {
 			delete(info.name)
 		}
+	}
+	for _, members in t.anon_enum_members {
+		delete(members)
+	}
+	if t.anon_enum_members != nil {
+		delete(t.anon_enum_members)
 	}
 	if t.array_len_consts != nil {
 		delete(t.array_len_consts)

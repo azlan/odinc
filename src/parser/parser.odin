@@ -610,6 +610,43 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.array_len = int(len_tok.int_value)
 		return node, true
 	}
+	if peek(p).kind == .Kw_Struct {
+		tok := advance(p)
+		skip_directives(p)
+		if _, lb_ok := expect(p, .LBrace); !lb_ok {
+			return nil, false
+		}
+		fields, _, fields_ok := parse_struct_field_list(p, file)
+		if !fields_ok {
+			return nil, false
+		}
+		node := new_type_expr(p, .Anonymous_Struct, tok.pos)
+		node.anon_fields = fields
+		return node, true
+	}
+	if peek(p).kind == .Kw_Enum {
+		tok := advance(p)
+		skip_directives(p)
+		underlying_te: ^ast.Type_Expr = nil
+		if peek(p).kind != .LBrace {
+			ute, ute_ok := parse_type_expr(p, file)
+			if !ute_ok {
+				return nil, false
+			}
+			underlying_te = ute
+		}
+		if _, lb_ok := expect(p, .LBrace); !lb_ok {
+			return nil, false
+		}
+		members, members_ok := parse_enum_member_list(p, file)
+		if !members_ok {
+			return nil, false
+		}
+		node := new_type_expr(p, .Anonymous_Enum, tok.pos)
+		node.elem = underlying_te
+		node.anon_members = members
+		return node, true
+	}
 	tok, tok_ok := expect(p, .Ident)
 	if !tok_ok {
 		return nil, false
@@ -1233,6 +1270,65 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 }
 
 @(private)
+parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param, int, bool) {
+	fields := make([dynamic]ast.Param, 0, 4)
+	for peek(p).kind != .RBrace {
+		if peek(p).kind == .EOF {
+			fail(p, peek(p), "unterminated struct declaration; expected '}'")
+			delete(fields)
+			return nil, 0, false
+		}
+		_ = skip_attributes(p, file)
+		using_field := false
+		if peek(p).kind == .Kw_Using {
+			advance(p)
+			using_field = true
+		}
+		names := make([dynamic]lexer.Token, 0, 2)
+		first, first_ok := expect(p, .Ident)
+		if !first_ok {
+			delete(names)
+			delete(fields)
+			return nil, 0, false
+		}
+		append(&names, first)
+		for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
+			advance(p)
+			append(&names, advance(p))
+		}
+		if _, colon_ok := expect(p, .Colon); !colon_ok {
+			delete(names)
+			delete(fields)
+			return nil, 0, false
+		}
+		te, te_ok := parse_type_expr(p, file)
+		if !te_ok {
+			delete(names)
+			delete(fields)
+			return nil, 0, false
+		}
+		if peek(p).kind == .String_Lit {
+			advance(p) // struct field tag
+		}
+		for nt in names {
+			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, type_expr = te, is_using = using_field})
+		}
+		delete(names)
+		if peek(p).kind == .Comma {
+			advance(p)
+			continue
+		}
+		break
+	}
+	end_tok, end_ok := expect(p, .RBrace)
+	if !end_ok {
+		delete(fields)
+		return nil, 0, false
+	}
+	return fields[:], end_tok.pos, true
+}
+
+@(private)
 parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Decl, ok: bool) {
 	name_tok := advance(p)
 	sd.name = text_of(file, name_tok)
@@ -1289,51 +1385,43 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 		return sd, false
 	}
 
-	fields := make([dynamic]ast.Param, 0, 4)
+	fields, end_pos, fields_ok := parse_struct_field_list(p, file)
+	if !fields_ok {
+		return sd, false
+	}
+	sd.fields = fields
+	sd.end_pos = end_pos
+	return sd, true
+}
+
+@(private)
+parse_enum_member_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Enum_Field, bool) {
+	fields := make([dynamic]ast.Enum_Field, 0, 4)
 	for peek(p).kind != .RBrace {
 		if peek(p).kind == .EOF {
-			fail(p, peek(p), "unterminated struct declaration; expected '}'")
+			fail(p, peek(p), "unterminated enum declaration; expected '}'")
 			delete(fields)
-			return sd, false
+			return nil, false
 		}
-		_ = skip_attributes(p, file)
-		using_field := false
-		if peek(p).kind == .Kw_Using {
+		ft, ft_ok := expect(p, .Ident)
+		if !ft_ok {
+			delete(fields)
+			return nil, false
+		}
+		ef := ast.Enum_Field{name = text_of(file, ft), name_pos = ft.pos, pos = ft.pos}
+		if peek(p).kind == .Assign {
 			advance(p)
-			using_field = true
+			val, val_ok := parse_expr_nested(p, file)
+			if !val_ok {
+				delete(fields)
+				return nil, false
+			}
+			ef.value = val
 		}
-		names := make([dynamic]lexer.Token, 0, 2)
-		first, first_ok := expect(p, .Ident)
-		if !first_ok {
-			delete(names)
-			delete(fields)
-			return sd, false
-		}
-		append(&names, first)
-		for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
-			advance(p)
-			append(&names, advance(p))
-		}
-		if _, colon_ok := expect(p, .Colon); !colon_ok {
-			delete(names)
-			delete(fields)
-			return sd, false
-		}
-		te, te_ok := parse_type_expr(p, file)
-		if !te_ok {
-			delete(names)
-			delete(fields)
-			return sd, false
-		}
-		if peek(p).kind == .String_Lit {
-			advance(p) // struct field tag
-		}
-		for nt in names {
-			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, type_expr = te, is_using = using_field})
-		}
-		delete(names)
+		append(&fields, ef)
 		if peek(p).kind == .Comma {
 			advance(p)
+			if peek(p).kind == .RBrace { break }
 			continue
 		}
 		break
@@ -1341,11 +1429,9 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 	end_tok, end_ok := expect(p, .RBrace)
 	if !end_ok {
 		delete(fields)
-		return sd, false
+		return nil, false
 	}
-	sd.fields = fields[:]
-	sd.end_pos = end_tok.pos
-	return sd, true
+	return fields[:], true
 }
 
 @(private)
@@ -1362,43 +1448,11 @@ parse_enum_decl :: proc(p: ^Parser, file: ^source.File) -> (ed: ast.Enum_Decl, o
 		ed.underlying = ut
 	}
 	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ed, false }
-	fields := make([dynamic]ast.Enum_Field, 0, 4)
-	for peek(p).kind != .RBrace {
-		if peek(p).kind == .EOF {
-			fail(p, peek(p), "unterminated enum declaration; expected '}'")
-			delete(fields)
-			return ed, false
-		}
-		ft, ft_ok := expect(p, .Ident)
-		if !ft_ok {
-			delete(fields)
-			return ed, false
-		}
-		ef := ast.Enum_Field{name = text_of(file, ft), name_pos = ft.pos, pos = ft.pos}
-		if peek(p).kind == .Assign {
-			advance(p)
-			val, val_ok := parse_expr_nested(p, file)
-			if !val_ok {
-				delete(fields)
-				return ed, false
-			}
-			ef.value = val
-		}
-		append(&fields, ef)
-		if peek(p).kind == .Comma {
-			advance(p)
-			if peek(p).kind == .RBrace { break }
-			continue
-		}
-		break
-	}
-	end_tok, end_ok := expect(p, .RBrace)
-	if !end_ok {
-		delete(fields)
+	fields, fields_ok := parse_enum_member_list(p, file)
+	if !fields_ok {
 		return ed, false
 	}
-	ed.fields = fields[:]
-	ed.end_pos = end_tok.pos
+	ed.fields = fields
 	return ed, true
 }
 

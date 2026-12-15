@@ -4293,6 +4293,24 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run anonymous_types 42 'package main
+S :: struct {
+	layout: enum u8 { Column_Major, Row_Major },
+	err: struct { code: int, msg: string },
+	x: int,
+}
+main :: proc() -> int {
+	s: S
+	s.layout = .Row_Major
+	s.err.code = 40
+	s.err.msg = "hi"
+	s.x = 2
+	if int(s.layout) != 1 { return 1 }
+	if s.err.code + s.x != 42 { return 2 }
+	if s.err.msg != "hi" { return 3 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

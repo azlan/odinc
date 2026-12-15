@@ -967,6 +967,17 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 					match_value = v
 				}
 			}
+			if matches == 0 && env.tt.anon_enum_members != nil {
+				for aid, amembers in env.tt.anon_enum_members {
+					for am in amembers {
+						if am.name == e.name {
+							matches += 1
+							match_type = aid
+							match_value = am.value
+						}
+					}
+				}
+			}
 			if matches == 1 {
 				return Const_Value{type = match_type, int_value = match_value}, true
 			}
@@ -2774,6 +2785,127 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		return types.add_map(tt, key, value), true
 	}
+	if te.kind == .Anonymous_Struct {
+		gen_buf := make([dynamic]u8, 0, 24)
+		defer delete(gen_buf)
+		prefix := "anon_struct_"
+		for i in 0 ..< len(prefix) { append(&gen_buf, prefix[i]) }
+		serial := len(tt.structs)
+		if serial == 0 {
+			append(&gen_buf, '0')
+		} else {
+			digits: [16]u8
+			nd := 0
+			v := serial
+			for v > 0 {
+				digits[nd] = u8('0' + v % 10)
+				nd += 1
+				v /= 10
+			}
+			for i := nd - 1; i >= 0; i -= 1 {
+				append(&gen_buf, digits[i])
+			}
+		}
+		id := types.add_struct_placeholder(tt, string(gen_buf[:]))
+		data := types.struct_data(tt, id)
+		offset := 0
+		max_align := 1
+		ok := true
+		for &field in te.anon_fields {
+			ft, ft_ok := resolve_type_expr(tt, field.type_expr, diags, label)
+			if !ft_ok || ft == types.INVALID || ft == types.VOID {
+				ok = false
+				break
+			}
+			if ft == id {
+				diag.add(diags, field.type_expr.pos, "struct contains itself by value")
+				ok = false
+				break
+			}
+			for existing in data.fields {
+				if existing.name == field.name {
+					diag.add(diags, field.type_expr.pos, "duplicate field '%s' in anonymous struct", field.name)
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				break
+			}
+			finfo := types.info_of(tt, ft)
+			if finfo.align > max_align {
+				max_align = finfo.align
+			}
+			offset = align_up_int(offset, finfo.align)
+			append(&data.fields, types.Field{name = field.name, type = ft, offset = offset, is_using = field.is_using})
+			offset += finfo.size
+		}
+		if !ok {
+			return types.INVALID, false
+		}
+		size := align_up_int(offset, max_align)
+		data.size = size
+		data.align = max_align
+		data.complete = true
+		info := types.info_of(tt, id)
+		info.size = size
+		info.align = max_align
+		return id, true
+	}
+	if te.kind == .Anonymous_Enum {
+		underlying := types.INT
+		if te.elem != nil {
+			ut, ut_ok := resolve_type_expr(tt, te.elem, diags, label)
+			if !ut_ok || ut == types.INVALID || !types.is_integer(tt, ut) {
+				diag.add(diags, te.pos, "enum underlying type must be an integer")
+				return types.INVALID, false
+			}
+			underlying = ut
+		}
+		gen_buf2 := make([dynamic]u8, 0, 24)
+		defer delete(gen_buf2)
+		prefix2 := "anon_enum_"
+		for i in 0 ..< len(prefix2) { append(&gen_buf2, prefix2[i]) }
+		serial2 := len(tt.infos)
+		if serial2 == 0 {
+			append(&gen_buf2, '0')
+		} else {
+			digits2: [16]u8
+			nd2 := 0
+			v2 := serial2
+			for v2 > 0 {
+				digits2[nd2] = u8('0' + v2 % 10)
+				nd2 += 1
+				v2 /= 10
+			}
+			for i := nd2 - 1; i >= 0; i -= 1 {
+				append(&gen_buf2, digits2[i])
+			}
+		}
+		id := types.add_enum(tt, string(gen_buf2[:]), underlying)
+		env := Const_Env{tt = tt, diags = diags}
+		members_dyn := make([dynamic]types.Anon_Enum_Member, 0, len(te.anon_members))
+		next_value: u64 = 0
+		for &mf in te.anon_members {
+			val := next_value
+			if mf.value != nil {
+				cv, cv_ok := const_eval_expr(&env, mf.value, false)
+				if !cv_ok || !types.is_integer(tt, cv.type) {
+					diag.add(diags, mf.pos, "enum member value must be a constant integer")
+					delete(members_dyn)
+					return types.INVALID, false
+				}
+				val = wrap_int_value(tt, underlying, cv.int_value)
+			}
+			append(&members_dyn, types.Anon_Enum_Member{name = mf.name, value = val})
+			next_value = wrap_int_value(tt, underlying, val + 1)
+		}
+		if tt.anon_enum_members == nil {
+			tt.anon_enum_members = make(map[types.ID][]types.Anon_Enum_Member)
+		}
+		tt.anon_enum_members[id] = members_dyn[:]
+		return id, true
+	}
 	if te.kind == .Dynamic {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
 		if !elem_ok || elem == types.INVALID || elem == types.VOID {
@@ -3637,6 +3769,17 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					matches += 1
 					match_type = en.id
 					match_value = v
+				}
+			}
+		}
+		if matches == 0 && c.program.types.anon_enum_members != nil {
+			for aid, amembers in c.program.types.anon_enum_members {
+				for am in amembers {
+					if am.name == e.name {
+						matches += 1
+						match_type = aid
+						match_value = am.value
+					}
 				}
 			}
 		}
