@@ -1,6 +1,5 @@
 package x64
 
-import "core:fmt"
 import checked "../../checked"
 import types "../../types"
 import elf "../../object/elf"
@@ -7319,7 +7318,6 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 // wrapper) followed by every internal checked procedure in one .text image.
 // Foreign procedures emit no code; their calls become relocations.
 emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Module {
-	fmt.eprintln("EMITENTRY", len(program.procs), len(program.globals))
 	m := Module_Builder{program = program}
 	emitter_init(&m.e, 256)
 	defer emitter_destroy(&m.e)
@@ -7397,7 +7395,6 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		// Raw Linux _start entry: RSP is 16-byte aligned at process entry. Initialize
 		// globals, call odinc main, then exit with its result via SYS_exit.
 		emit_global_inits(&m, global_offsets)
-		fmt.eprintln("EMITSTAGE1")
 	for ip in 0 ..< proc_count {
 			if program.procs[ip].is_init {
 				xor_r32_r32(&m.e, .RDI, .RDI)
@@ -7429,7 +7426,6 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		push_r64(&m.e, .RBP)
 		mov_r64_r64(&m.e, .RBP, .RSP)
 		emit_global_inits(&m, global_offsets)
-		fmt.eprintln("EMITSTAGE2")
 	for ip2 in 0 ..< proc_count {
 			if program.procs[ip2].is_init {
 				xor_r32_r32(&m.e, .RDI, .RDI)
@@ -7465,7 +7461,6 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 			}
 			continue
 		}
-		fmt.eprintln("EMITPROC", program.procs[i].name)
 		emit_procedure(&m, offsets, i, &program.procs[i])
 	}
 
