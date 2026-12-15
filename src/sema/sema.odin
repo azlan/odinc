@@ -811,9 +811,13 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			dbuf[0] = '$'
 			copy(dbuf[1:], e.name)
 			iv2, iv2_ok := types.lookup_int_subst(env.tt, string(dbuf))
+			itype_ce2 := types.INT
+			if at_ce2, at_ce2_ok := types.lookup_int_subst_type(env.tt, string(dbuf)); at_ce2_ok {
+				itype_ce2 = at_ce2
+			}
 			delete(dbuf)
 			if iv2_ok {
-				return Const_Value{type = types.INT, int_value = u64(iv2)}, true
+				return Const_Value{type = itype_ce2, int_value = wrap_int_value(env.tt, itype_ce2, u64(iv2))}, true
 			}
 		}
 		if sid_ce, sid_ce_ok := types.lookup_subst(env.tt, e.name); sid_ce_ok {
@@ -4875,7 +4879,11 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 	}
 	#partial switch e.kind {
 	case .Call:
-		if (e.name == "len" || e.name == "cap") && len(e.args) == 1 {
+		callee_name_e2 := e.name
+		if callee_name_e2 == "" && e.left != nil {
+			callee_name_e2 = e.left.name
+		}
+		if (callee_name_e2 == "len" || callee_name_e2 == "cap") && len(e.args) == 1 {
 			arg_al := e.args[0]
 			callee_al := ""
 			if arg_al.kind == .Deref && arg_al.left != nil && arg_al.left.kind == .Call {
@@ -4914,7 +4922,24 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 				}
 			}
 		}
-		if (e.name == "size_of" || e.name == "align_of") && len(e.args) == 1 {
+		if (callee_name_e2 == "min" || callee_name_e2 == "max" || callee_name_e2 == "__builtin$min" || callee_name_e2 == "__builtin$max") && len(e.args) >= 1 {
+			mm_val, mm_ok := eval_array_len_expr2(tt, e.args[0], consts)
+			if !mm_ok {
+				return 0, false
+			}
+			mm_is_max := callee_name_e2 == "max" || callee_name_e2 == "__builtin$max"
+			for mm_i in 1 ..< len(e.args) {
+				mm_v, mm_v_ok := eval_array_len_expr2(tt, e.args[mm_i], consts)
+				if !mm_v_ok {
+					return 0, false
+				}
+				if mm_is_max {
+					if mm_v > mm_val { mm_val = mm_v }
+				} else if mm_v < mm_val { mm_val = mm_v }
+			}
+			return mm_val, true
+		}
+		if (callee_name_e2 == "size_of" || callee_name_e2 == "align_of") && len(e.args) == 1 {
 			scratch_d: diag.List
 			tid, tid_ok := resolve_type_arg(tt, e.args[0], &scratch_d, e.name)
 			diag.destroy(&scratch_d)
@@ -8554,6 +8579,75 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					}
 				}
 				checked_args := make([]^checked.Expr, len(e.args))
+				// Expected types per argument (for implicit selectors etc.),
+				// from concrete parameter types via the same assignment
+				// simulation the inference loop uses.
+				arg_expected_gt := make([]types.ID, len(e.args))
+				defer delete(arg_expected_gt)
+				for aei in 0 ..< len(arg_expected_gt) { arg_expected_gt[aei] = types.INVALID }
+				{
+					poa_gt := make([]int, len(e.args))
+					defer delete(poa_gt)
+					for pai_gt in 0 ..< len(poa_gt) { poa_gt[pai_gt] = -1 }
+					naa_gt := make([]bool, len(tmpl.decl.params))
+					defer delete(naa_gt)
+					for ai_gt in 0 ..< len(e.args) {
+						an_gt := ""
+						if ai_gt < len(e.arg_names) { an_gt = e.arg_names[ai_gt] }
+						if an_gt != "" {
+							for param_gt, pi_gt in tmpl.decl.params {
+								if param_gt.name == an_gt {
+									poa_gt[ai_gt] = pi_gt
+									naa_gt[pi_gt] = true
+									break
+								}
+							}
+						}
+					}
+					pos_gt := 0
+					for param_gt2, pi_gt2 in tmpl.decl.params {
+						if naa_gt[pi_gt2] { continue }
+						consumes_gt := false
+						if len(param_gt2.name) > 0 && param_gt2.name[0] == '$' {
+							if explicit_typeid {
+								consumes_gt = true
+							} else if param_gt2.type_expr != nil && param_gt2.type_expr.kind == .Named {
+								if tid_gt, tid_gt_ok := type_id_from_name(&c.program.types, param_gt2.type_expr.name); tid_gt_ok && (types.is_integer(&c.program.types, tid_gt) || types.is_enum(&c.program.types, tid_gt)) {
+									consumes_gt = true
+								}
+							}
+						} else {
+							consumes_gt = true
+						}
+						if !consumes_gt { continue }
+						for pos_gt < len(e.args) && poa_gt[pos_gt] != -1 { pos_gt += 1 }
+						if pos_gt < len(e.args) {
+							an_pos_gt := ""
+							if pos_gt < len(e.arg_names) { an_pos_gt = e.arg_names[pos_gt] }
+							if an_pos_gt == "" {
+								poa_gt[pos_gt] = pi_gt2
+								pos_gt += 1
+							}
+						}
+					}
+					for ai_gt2 in 0 ..< len(e.args) {
+						pi_e := poa_gt[ai_gt2]
+						if pi_e < 0 || pi_e >= len(tmpl.decl.params) { continue }
+						param_e := tmpl.decl.params[pi_e]
+						if param_e.type_expr == nil { continue }
+						poly_e := make([dynamic]string, 0, 2)
+						collect_poly_names(param_e.type_expr, &poly_e)
+						is_conc_e := len(poly_e) == 0
+						delete(poly_e)
+						if is_conc_e {
+							scratch_e: diag.List
+							if rid_e, rid_e_ok := resolve_type_expr(&c.program.types, param_e.type_expr, &scratch_e, "parameter type"); rid_e_ok {
+								arg_expected_gt[ai_gt2] = rid_e
+							}
+							diag.destroy(&scratch_e)
+						}
+					}
+				}
 				args_ok := true
 				for a, i in e.args {
 					ca: ^checked.Expr = nil
@@ -8568,7 +8662,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							ca = sp_node
 						}
 					} else {
+						saved_exp_gt := c.expected_type
+						if i < len(arg_expected_gt) { c.expected_type = arg_expected_gt[i] }
 						ca = check_expr(c, a, false)
+						c.expected_type = saved_exp_gt
 					}
 					if ca == nil {
 						args_ok = false
@@ -8616,7 +8713,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							if explicit_typeid {
 								consumes_na = true
 							} else if param_na2.type_expr != nil && param_na2.type_expr.kind == .Named {
-								if tid_na, tid_na_ok := type_id_from_name(&c.program.types, param_na2.type_expr.name); tid_na_ok && types.is_integer(&c.program.types, tid_na) {
+								if tid_na, tid_na_ok := type_id_from_name(&c.program.types, param_na2.type_expr.name); tid_na_ok && (types.is_integer(&c.program.types, tid_na) || types.is_enum(&c.program.types, tid_na)) {
 									consumes_na = true
 								}
 							}
@@ -8746,7 +8843,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 						is_explicit_int := false
 						if param.type_expr != nil && param.type_expr.kind == .Named {
-							if tid3, tid3_ok := type_id_from_name(&c.program.types, param.type_expr.name); tid3_ok && types.is_integer(&c.program.types, tid3) {
+							if tid3, tid3_ok := type_id_from_name(&c.program.types, param.type_expr.name); tid3_ok && (types.is_integer(&c.program.types, tid3) || types.is_enum(&c.program.types, tid3)) {
 								is_explicit_int = true
 							}
 						}
