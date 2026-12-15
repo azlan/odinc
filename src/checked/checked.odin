@@ -90,6 +90,10 @@ Return_Info :: struct {
 	// Local slot index for a named result, or -1 for an unnamed result.
 	local: int,
 }
+Asm_Map :: struct {
+	name: string,
+	reg: string,
+}
 
 Procedure :: struct {
 	name: string,
@@ -111,6 +115,10 @@ Procedure :: struct {
 	defaults: [dynamic]^ast.Expr,
 	context_local: int,
 	foreign_link_name: string,
+	is_asm: bool,
+	asm_body: string,
+	asm_ins: [dynamic]Asm_Map,
+	asm_outs: [dynamic]Asm_Map,
 	locals: [dynamic]Local,
 	stmts: [dynamic]^Stmt,
 	// Ownership lists for all nodes allocated in this procedure.

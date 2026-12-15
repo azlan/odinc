@@ -238,6 +238,10 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.I32, true
 	case "i64":
 		return types.I64, true
+	case "i128":
+		return types.I128, true
+	case "u128":
+		return types.U128, true
 	case "u8", "byte":
 		return types.U8, true
 	case "u16":
@@ -279,6 +283,10 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.I32, true
 	case "i64":
 		return types.I64, true
+	case "i128":
+		return types.I128, true
+	case "u128":
+		return types.U128, true
 	case "u8", "byte":
 		return types.U8, true
 	case "u16":
@@ -489,6 +497,19 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		return {}, false
 
 	case .Ident:
+		if iv, iv_ok := types.lookup_int_subst(env.tt, e.name); iv_ok {
+			return Const_Value{type = types.INT, int_value = u64(iv)}, true
+		}
+		{
+			dbuf := make([]u8, 1 + len(e.name))
+			dbuf[0] = '$'
+			copy(dbuf[1:], e.name)
+			iv2, iv2_ok := types.lookup_int_subst(env.tt, string(dbuf))
+			delete(dbuf)
+			if iv2_ok {
+				return Const_Value{type = types.INT, int_value = u64(iv2)}, true
+			}
+		}
 		index := find_const(env, e.name)
 		if index < 0 {
 			diag.add(env.diags, e.pos, "'%s' is not a compile-time constant", e.name)
@@ -1128,7 +1149,35 @@ case .Quo, .Rem:
 		diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		return {}, false
 
-	case .Address_Of, .Deref, .Index, .Struct_Literal:
+	case .Struct_Literal:
+		bid := types.INVALID
+		if e.type_expr != nil {
+			bid2, bid2_ok := resolve_type_expr(env.tt, e.type_expr, env.diags, "bit_set type")
+			if bid2_ok {
+				bid = bid2
+			}
+		} else if e.name != "" {
+			bid = types.find_named(env.tt, e.name)
+		}
+		if bid != types.INVALID && types.kind_of(env.tt, bid) == .Bit_Set {
+			bits: u64 = 0
+			for arg in e.args {
+				av, av_ok := const_eval_expr(env, arg, false)
+				if !av_ok {
+					return {}, false
+				}
+				if av.int_value >= 64 {
+					diag.add(env.diags, arg.pos, "bit_set element is out of range")
+					return {}, false
+				}
+				bits |= u64(1) << uint(av.int_value)
+			}
+			return Const_Value{type = bid, int_value = bits}, true
+		}
+		diag.add(env.diags, e.pos, "expression is not a compile-time constant")
+		return {}, false
+
+	case .Address_Of, .Deref, .Index:
 		diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		return {}, false
 	}
@@ -1507,7 +1556,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		return true
 
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .I128, .U128:
 		val, val_ok := const_eval_expr(env, e, false)
 		if !val_ok {
 			return false
@@ -1815,9 +1864,15 @@ Generic_Template :: struct {
 	poly_names: [dynamic]string,
 }
 
+Int_Bound :: struct {
+	name: string,
+	value: int,
+}
+
 Instantiation :: struct {
 	template: int,
 	bounds: []types.ID,
+	int_bounds: []Int_Bound,
 	proc_index: int,
 }
 
@@ -1927,6 +1982,27 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 }
 
 @(private)
+bind_int_bound :: proc(int_bounds: ^[dynamic]Int_Bound, name: string, value: int) -> bool {
+	for b in int_bounds^ {
+		if b.name == name {
+			return b.value == value
+		}
+	}
+	append(int_bounds, Int_Bound{name = name, value = value})
+	return true
+}
+
+@(private)
+find_int_bound :: proc(int_bounds: []Int_Bound, name: string) -> (int, bool) {
+	for b in int_bounds {
+		if b.name == name {
+			return b.value, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
 collect_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
 	if te == nil {
 		return
@@ -1940,6 +2016,22 @@ collect_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
 		append(names, te.name)
 		return
 	}
+	if len(te.array_len_name) > 1 && te.array_len_name[0] == '$' {
+		found_len := false
+		for n in names^ {
+			if n == te.array_len_name[1:] {
+				found_len = true
+				break
+			}
+		}
+		if !found_len {
+			append(names, te.array_len_name[1:])
+		}
+	}
+	for ta in te.type_args {
+		collect_poly_names(ta, names)
+	}
+	collect_poly_names(te.key_elem, names)
 	collect_poly_names(te.elem, names)
 	for &param in te.proc_params {
 		collect_poly_names(param.type_expr, names)
@@ -1961,7 +2053,7 @@ find_generic_template :: proc(c: ^Checker, name: string) -> int {
 	return -1
 }
 
-infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at: types.ID, bounds: []types.ID) -> bool {
+infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at: types.ID, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound) -> bool {
 	if te == nil || at == types.INVALID || at == types.VOID {
 		return true
 	}
@@ -2031,49 +2123,85 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		if types.kind_of(&c.program.types, at) != .Pointer {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds, int_bounds)
 	case .Multi_Pointer:
 		if types.kind_of(&c.program.types, at) != .Multi_Pointer {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds, int_bounds)
 	case .Slice:
 		if types.kind_of(&c.program.types, at) != .Slice {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds, int_bounds)
 	case .Dynamic:
 		if types.kind_of(&c.program.types, at) != .Dynamic {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds, int_bounds)
 	case .Array:
 		if types.kind_of(&c.program.types, at) != .Array {
 			return false
 		}
 		ainfo := types.info_of(&c.program.types, at)
-		if ainfo.array_len != te.array_len {
+		if len(te.array_len_name) > 0 && te.array_len_name[0] == '$' {
+			if !bind_int_bound(int_bounds, te.array_len_name, ainfo.array_len) {
+				return false
+			}
+		} else if te.array_len_name != "" {
+			scratch_d: diag.List
+			want_len, want_ok := resolve_array_len(&c.program.types, te, &scratch_d)
+			diag.destroy(&scratch_d)
+			if !want_ok || ainfo.array_len != want_len {
+				return false
+			}
+		} else if ainfo.array_len != te.array_len {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, ainfo.elem, bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, ainfo.elem, bounds, int_bounds)
 	case .Procedure:
 		return true
 	case .Bit_Set:
 		if types.kind_of(&c.program.types, at) != .Bit_Set {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+		if len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
+			uname := te.bitset_underlying[1:]
+			for n, i in tmpl.poly_names {
+				if n == uname {
+					nbits := types.info_of(&c.program.types, at).array_len
+					ut: types.ID = types.U64
+					switch nbits {
+					case 8: ut = types.U8
+					case 16: ut = types.U16
+					case 32: ut = types.U32
+					case 64: ut = types.U64
+					}
+					if bounds[i] == types.INVALID {
+						bounds[i] = ut
+					} else if bounds[i] != ut {
+						return false
+					}
+				}
+			}
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds, int_bounds)
 	case .Simd:
 		if types.kind_of(&c.program.types, at) != .Simd {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+		if len(te.array_len_name) > 0 && te.array_len_name[0] == '$' {
+			if !bind_int_bound(int_bounds, te.array_len_name, types.info_of(&c.program.types, at).array_len) {
+				return false
+			}
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds, int_bounds)
 	}
 	resolved, resolved_ok := resolve_type_expr(&c.program.types, te, c.diags, "parameter type")
 	return resolved_ok && resolved == at
 }
 
-instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (int, bool) {
+instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_bounds_in: []Int_Bound) -> (int, bool) {
 	if c.instantiations != nil {
 		for ins in c.instantiations^ {
 			if ins.template != tidx || len(ins.bounds) != len(bounds_in) {
@@ -2085,6 +2213,16 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 					same = false
 					break
 				}
+			}
+			if same && len(ins.int_bounds) == len(int_bounds_in) {
+				for ib, ibi in int_bounds_in {
+					if ins.int_bounds[ibi].name != ib.name || ins.int_bounds[ibi].value != ib.value {
+						same = false
+						break
+					}
+				}
+			} else if same {
+				same = false
 			}
 			if same {
 				return ins.proc_index, true
@@ -2122,9 +2260,18 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 	caller_idx := c.procedure_index
 	saved_names_len := len(tt.subst_names)
 	saved_ids_len := len(tt.subst_ids)
+	saved_int_names_len := len(tt.int_subst_names)
+	saved_int_values_len := len(tt.int_subst_values)
 	for n, i in tmpl.poly_names {
+		if bounds_in[i] == types.INVALID {
+			continue
+		}
 		append(&tt.subst_names, n)
 		append(&tt.subst_ids, bounds_in[i])
+	}
+	for ib in int_bounds_in {
+		append(&tt.int_subst_names, ib.name)
+		append(&tt.int_subst_values, ib.value)
 	}
 	cp: checked.Procedure
 	cp.name = mangled_name
@@ -2211,6 +2358,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 	if !sig_ok {
 		resize(&tt.subst_names, saved_names_len)
 		resize(&tt.subst_ids, saved_ids_len)
+		resize(&tt.int_subst_names, saved_int_names_len)
+		resize(&tt.int_subst_values, saved_int_values_len)
 		checked.destroy_procedure(&cp)
 		return -1, false
 	}
@@ -2233,7 +2382,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 	append(&c.program.procs, cp)
 	bounds_copy := make([]types.ID, len(bounds_in))
 	copy(bounds_copy, bounds_in)
-	append(c.instantiations, Instantiation{template = tidx, bounds = bounds_copy, proc_index = new_idx})
+	int_bounds_copy := make([]Int_Bound, len(int_bounds_in))
+	copy(int_bounds_copy, int_bounds_in)
+	append(c.instantiations, Instantiation{template = tidx, bounds = bounds_copy, int_bounds = int_bounds_copy, proc_index = new_idx})
 	saved_scopes := c.scopes
 	saved_loop := c.loop_depth
 	saved_break := c.break_depth
@@ -2284,6 +2435,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 	delete(c.scopes.using_marks)
 	resize(&tt.subst_names, saved_names_len)
 	resize(&tt.subst_ids, saved_ids_len)
+	resize(&tt.int_subst_names, saved_int_names_len)
+	resize(&tt.int_subst_values, saved_int_values_len)
 	c.scopes = saved_scopes
 	c.loop_depth = saved_loop
 	c.break_depth = saved_break
@@ -2865,9 +3018,29 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		return 0, true
 	}
 	if te.array_len_name != "" {
+		if len(te.array_len_name) > 0 && te.array_len_name[0] == '$' {
+			if iv, iv_ok := types.lookup_int_subst(tt, te.array_len_name); iv_ok {
+				return iv, true
+			}
+			diag.add(diags, te.pos, "unknown polymorphic array length '%s'", te.array_len_name)
+			return 0, false
+		}
 		if tt.array_len_consts == nil {
 			diag.add(diags, te.pos, "unknown array length constant '%s'", te.array_len_name)
 			return 0, false
+		}
+		if iv, iv_ok := types.lookup_int_subst(tt, te.array_len_name); iv_ok {
+			return iv, true
+		}
+		{
+			dbuf := make([]u8, 1 + len(te.array_len_name))
+			dbuf[0] = '$'
+			copy(dbuf[1:], te.array_len_name)
+			iv2, iv2_ok := types.lookup_int_subst(tt, string(dbuf))
+			delete(dbuf)
+			if iv2_ok {
+				return iv2, true
+			}
 		}
 		v, ok := tt.array_len_consts[te.array_len_name]
 		if !ok {
@@ -3022,6 +3195,9 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		if te.bitset_underlying != "" {
 			ut, ut_ok := type_id_from_name(tt, te.bitset_underlying)
+			if !ut_ok && len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
+				ut, ut_ok = types.lookup_subst(tt, te.bitset_underlying[1:])
+			}
 			if !ut_ok || !types.is_integer(tt, ut) {
 				diag.add(diags, te.pos, "bit_set underlying type must be an integer type, got '%s'", te.bitset_underlying)
 				return types.INVALID, false
@@ -3721,6 +3897,29 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 		}
 
+		if iv, iv_ok := types.lookup_int_subst(&c.program.types, e.name); iv_ok {
+			out := new_expr(c)
+			out.kind = .Int_Literal
+			out.pos = e.pos
+			out.type = types.INT
+			out.int_value = u64(iv)
+			return out
+		}
+		{
+			dbuf := make([]u8, 1 + len(e.name))
+			dbuf[0] = '$'
+			copy(dbuf[1:], e.name)
+			iv2, iv2_ok := types.lookup_int_subst(&c.program.types, string(dbuf))
+			delete(dbuf)
+			if iv2_ok {
+				out := new_expr(c)
+				out.kind = .Int_Literal
+				out.pos = e.pos
+				out.type = types.INT
+				out.int_value = u64(iv2)
+				return out
+			}
+		}
 		if c.const_env != nil {
 			ci := find_const(c.const_env, e.name)
 			if ci >= 0 {
@@ -4331,7 +4530,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if base_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) == .Array {
 			base_kind = .Array
 		}
-		if base_kind != .Array && base_kind != .Slice && base_kind != .String && base_kind != .Multi_Pointer && base_kind != .Dynamic {
+		if base_kind != .Array && base_kind != .Slice && base_kind != .String && base_kind != .Multi_Pointer && base_kind != .Dynamic && base_kind != .Simd {
 			diag.add(c.diags, e.pos, "indexing requires an array, slice, string, or multi-pointer, got %s", type_name(&c.program.types, base.type))
 			return nil
 		}
@@ -4468,6 +4667,48 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			struct_id = c.expected_type
 		} else {
 			struct_id = types.find_named(&c.program.types, e.name)
+		}
+		if struct_id != types.INVALID && types.kind_of(&c.program.types, struct_id) == .Simd {
+			out := new_expr(c)
+			out.kind = .Array_Literal
+			out.pos = e.pos
+			out.type = struct_id
+			if len(e.args) > 0 {
+				out.args = make([]^checked.Expr, len(e.args))
+			}
+			saved_exp2 := c.expected_type
+			c.expected_type = types.elem_of(&c.program.types, struct_id)
+			for arg, i in e.args {
+				ca := check_expr(c, arg, false)
+				if ca == nil {
+					c.expected_type = saved_exp2
+					return nil
+				}
+				out.args[i] = ca
+			}
+			c.expected_type = saved_exp2
+			return out
+		}
+		if struct_id != types.INVALID && types.kind_of(&c.program.types, struct_id) == .Bit_Set {
+			out := new_expr(c)
+			out.kind = .Set_Literal
+			out.pos = e.pos
+			out.type = struct_id
+			if len(e.args) > 0 {
+				out.args = make([]^checked.Expr, len(e.args))
+			}
+			saved_exp := c.expected_type
+			c.expected_type = types.elem_of(&c.program.types, struct_id)
+			for arg, i in e.args {
+				ca := check_expr(c, arg, false)
+				if ca == nil {
+					c.expected_type = saved_exp
+					return nil
+				}
+				out.args[i] = ca
+			}
+			c.expected_type = saved_exp
+			return out
 		}
 		if struct_id == types.INVALID || types.kind_of(&c.program.types, struct_id) != .Struct || types.is_enum(&c.program.types, struct_id) {
 			diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
@@ -4886,6 +5127,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			// Try each same-name template; first successful inference wins.
 			best_tidx := -1
 			best_bounds: []types.ID = nil
+			best_int_bounds: []Int_Bound = nil
 			for tidx in 0 ..< len(c.templates^) {
 				tmpl := &c.templates^[tidx]
 				if tmpl.decl.name != e.name {
@@ -4895,6 +5137,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				for dp in tmpl.decl.params {
 					if len(dp.name) == 0 || dp.name[0] != '$' {
 						decl_value_params += 1
+					} else if dp.type_expr != nil && dp.type_expr.kind == .Named {
+						if tid2, tid2_ok := type_id_from_name(&c.program.types, dp.type_expr.name); tid2_ok && types.is_integer(&c.program.types, tid2) {
+							decl_value_params += 1
+						}
 					}
 				}
 				if len(e.args) != decl_value_params && !tmpl.decl.variadic {
@@ -4922,13 +5168,38 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					delete(checked_args)
 					return nil
 				}
+				int_bounds := make([dynamic]Int_Bound, 0, 2)
+				defer delete(int_bounds)
 				infer_ok := true
 				arg_cursor := 0
 				for param in tmpl.decl.params {
 					if len(param.name) > 0 && param.name[0] == '$' {
+						is_explicit_int := false
+						if param.type_expr != nil && param.type_expr.kind == .Named {
+							if tid3, tid3_ok := type_id_from_name(&c.program.types, param.type_expr.name); tid3_ok && types.is_integer(&c.program.types, tid3) {
+								is_explicit_int = true
+							}
+						}
+						if is_explicit_int {
+							aval := checked_args[arg_cursor]
+							iv: int
+							iv_ok := false
+							if aval.kind == .Int_Literal {
+								iv = int(aval.int_value)
+								iv_ok = true
+							} else if aval.kind == .Unary && aval.unary_op == .Neg && aval.left != nil && aval.left.kind == .Int_Literal {
+								iv = -int(aval.left.int_value)
+								iv_ok = true
+							}
+							if !iv_ok || !bind_int_bound(&int_bounds, param.name, iv) {
+								infer_ok = false
+								break
+							}
+							arg_cursor += 1
+						}
 						continue
 					}
-					if !infer_poly_from_type(c, tmpl, param.type_expr, checked_args[arg_cursor].type, bounds) {
+					if !infer_poly_from_type(c, tmpl, param.type_expr, checked_args[arg_cursor].type, bounds, &int_bounds) {
 						infer_ok = false
 						break
 					}
@@ -4942,16 +5213,24 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					if len(param.name) > 1 && param.name[0] == '$' {
 						for pn, pi2 in tmpl.poly_names {
 							if pn == param.name[1:] && bounds[pi2] != types.INVALID {
-								infer_poly_from_type(c, tmpl, param.type_expr, bounds[pi2], bounds)
+								infer_poly_from_type(c, tmpl, param.type_expr, bounds[pi2], bounds, &int_bounds)
 							}
 						}
 					}
 				}
 				all_bound := true
-				for b in bounds {
+				for b, bi in bounds {
 					if b == types.INVALID {
-						all_bound = false
-						break
+						pn := tmpl.poly_names[bi]
+						iname_buf := make([]u8, 1 + len(pn))
+						iname_buf[0] = '$'
+						copy(iname_buf[1:], pn)
+						_, ib_ok := find_int_bound(int_bounds[:], string(iname_buf))
+						delete(iname_buf)
+						if !ib_ok {
+							all_bound = false
+							break
+						}
 					}
 				}
 				if !all_bound {
@@ -4960,6 +5239,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				best_tidx = tidx
 				best_bounds = make([]types.ID, len(bounds))
 				copy(best_bounds, bounds)
+				best_int_bounds = make([]Int_Bound, len(int_bounds))
+				copy(best_int_bounds, int_bounds[:])
 				_ = best_bounds
 				break
 			}
@@ -4967,7 +5248,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.name)
 				return nil
 			}
-			inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds)
+			inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds, best_int_bounds)
 			delete(best_bounds)
 			if !inst_ok {
 				return nil
@@ -7940,6 +8221,14 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp.name = apd.name
 		cp.is_foreign = apd.is_foreign
 		cp.is_stub = apd.is_stub
+		cp.is_asm = apd.is_asm
+		cp.asm_body = apd.asm_body
+		for am in apd.asm_ins {
+			append(&cp.asm_ins, checked.Asm_Map{name = am.name, reg = am.reg})
+		}
+		for am in apd.asm_outs {
+			append(&cp.asm_outs, checked.Asm_Map{name = am.name, reg = am.reg})
+		}
 		cp.is_variadic = apd.variadic
 		cp.context_local = -1
 		cp.variadic_index = -1
@@ -8563,6 +8852,27 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			append(&c.procedure.stmts, cs)
 		}
 
+		if apd.is_asm {
+			all_named := len(c.procedure.returns) > 0
+			for r in c.procedure.returns {
+				if r.name == "" {
+					all_named = false
+				}
+			}
+			if all_named {
+				ast_rs := new(ast.Stmt)
+				ast_rs.kind = .Return
+				ast_rs.pos = apd.pos
+				if cs, cs_ok := check_stmt(&c, ast_rs); cs_ok {
+					append(&c.procedure.stmts, cs)
+				} else {
+					c.ok = false
+				}
+			} else {
+				rs := new_stmt(&c, .Return, apd.pos)
+				append(&c.procedure.stmts, rs)
+			}
+		}
 		if c.ok && len(c.procedure.returns) > 0 && !c.procedure.is_never && !sequence_always_returns(c.procedure.stmts[:]) {
 			diag.add(diags, apd.end_pos, "missing return statement in procedure '%s'", apd.name)
 			c.ok = false

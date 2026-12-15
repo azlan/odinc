@@ -201,8 +201,8 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		movzx_r64_r16(e, .RAX, .RAX)
 	case .U32:
 		mov_r32_r32(e, .RAX, .RAX)
-	case .Int, .I64, .U64, .Typeid, .Rawptr:
-		// Already represented in a full 64-bit register word.
+	case .Int, .I64, .U64, .Typeid, .Rawptr, .I128, .U128:
+		// Already represented in a full 64-bit register word (i128/u128 stub: low 64 bits only).
 	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
 	}
 }
@@ -222,7 +222,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		mov_r32_m32(e, .RAX, base, disp)
 	case .I32:
 		movsxd_r64_m32(e, .RAX, base, disp)
-	case .Int, .I64, .U64:
+	case .Int, .I64, .U64, .I128, .U128:
 		mov_r64_m64(e, .RAX, base, disp)
 	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
 		unreachable()
@@ -259,7 +259,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m16_r64(e, base, disp, src)
 	case .I32, .U32:
 		mov_m32_r64(e, base, disp, src)
-	case .Int, .I64, .U64:
+	case .Int, .I64, .U64, .I128, .U128:
 		mov_m64_r64(e, base, disp, src)
 	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
 		unreachable()
@@ -713,6 +713,9 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		mark_eightbyte_class(classes, base, .SSE)
 	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr, .Bit_Set, .Dynamic, .Context, .Map:
 		mark_eightbyte_class(classes, base, .Integer)
+	case .I128, .U128:
+		mark_eightbyte_class(classes, base, .Integer)
+		mark_eightbyte_class(classes, base + 8, .Integer)
 	case .Invalid, .Void:
 	}
 }
@@ -2947,7 +2950,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		return
 	}
 	switch dst {
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Typeid:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Typeid, .I128, .U128:
 		if src == .F32 {
 			cvttss2si_r64_xmm(e, .RAX, .XMM0)
 		} else if src == .F64 {
@@ -3317,7 +3320,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RCX, 0, .RAX)
 			mov_m64_r64(e, .RCX, 8, .RAX)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
+		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .I128, .U128:
 			ud2(e)
 		}
 
@@ -4427,6 +4430,13 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					emit_load_value_from_rbp(p, ret.type, -i32(res_off) + i32(src_off))
 					emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), i32(dst_off))
 				}
+			} else if len(stmt.exprs) == 0 {
+				for ret, i in p.procedure.returns {
+					if ret.local >= 0 {
+						emit_load_value_from_rbp(p, ret.type, -i32(p.local_offsets[ret.local]))
+						emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), i32(p.return_offsets[i]))
+					}
+				}
 			} else {
 				for ret, i in p.procedure.returns {
 					emit_expr(p, stmt.exprs[i])
@@ -4436,7 +4446,9 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			emit_defers_above(p, 0)
 			emit_epilogue(p)
 		} else if p.return_type != types.VOID {
-			emit_expr(p, stmt.expr)
+			if stmt.expr != nil {
+				emit_expr(p, stmt.expr)
+			}
 			ret_kind := types.kind_of(&p.m.program.types, p.return_type)
 			if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any {
 				// Snapshot the 16-byte header, run defers, then return in rax:rdx.
@@ -4819,6 +4831,419 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 }
 
 @(private)
+asm_reg_from_name :: proc(name: string) -> (Reg, bool) {
+	n := name
+	if len(n) > 0 && n[0] == '%' {
+		n = n[1:]
+	}
+	switch n {
+	case "rax", "eax", "ax", "al": return .RAX, true
+	case "rcx", "ecx", "cx", "cl": return .RCX, true
+	case "rdx", "edx", "dx", "dl": return .RDX, true
+	case "rbx", "ebx", "bx", "bl": return .RBX, true
+	case "rsp", "esp", "sp": return .RSP, true
+	case "rbp", "ebp", "bp": return .RBP, true
+	case "rsi", "esi", "si": return .RSI, true
+	case "rdi", "edi", "di": return .RDI, true
+	case "r8", "r8d", "r8w", "r8b": return .R8, true
+	case "r9", "r9d", "r9w", "r9b": return .R9, true
+	case "r10", "r10d", "r10w", "r10b": return .R10, true
+	case "r11", "r11d", "r11w", "r11b": return .R11, true
+	case "r12", "r12d": return .R12, true
+	case "r13", "r13d": return .R13, true
+	case "r14", "r14d": return .R14, true
+	case "r15", "r15d": return .R15, true
+	}
+	return .RAX, false
+}
+
+@(private)
+asm_parse_imm :: proc(text: string) -> (u64, bool) {
+	if len(text) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if text[0] == '-' {
+		neg = true
+		i = 1
+	} else if text[0] == '+' {
+		i = 1
+	}
+	if i >= len(text) {
+		return 0, false
+	}
+	v: u64 = 0
+	if i + 1 < len(text) && text[i] == '0' && (text[i + 1] == 'x' || text[i + 1] == 'X') {
+		i += 2
+		if i >= len(text) { return 0, false }
+		for ; i < len(text); i += 1 {
+			c := text[i]
+			d: u64
+			if c >= '0' && c <= '9' { d = u64(c - '0') } else if c >= 'a' && c <= 'f' { d = u64(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { d = u64(c - 'A' + 10) } else { return 0, false }
+			v = (v << 4) | d
+		}
+	} else if i + 1 < len(text) && text[i] == '0' && (text[i + 1] == 'b' || text[i + 1] == 'B') {
+		i += 2
+		if i >= len(text) { return 0, false }
+		for ; i < len(text); i += 1 {
+			c := text[i]
+			if c != '0' && c != '1' { return 0, false }
+			v = (v << 1) | u64(c - '0')
+		}
+	} else {
+		for ; i < len(text); i += 1 {
+			c := text[i]
+			if c < '0' || c > '9' { return 0, false }
+			v = v * 10 + u64(c - '0')
+		}
+	}
+	if neg {
+		v = 0 - v
+	}
+	return v, true
+}
+
+@(private)
+asm_shl_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
+	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xC1, 0xC0 | (4 << 3) | (u8(reg) & 0x07), count)
+}
+
+@(private)
+asm_sar_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
+	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xC1, 0xC0 | (7 << 3) | (u8(reg) & 0x07), count)
+}
+
+@(private)
+asm_inc_reg :: proc(e: ^Emitter, reg: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xFF, 0xC0 | (u8(reg) & 0x07))
+}
+
+@(private)
+asm_dec_reg :: proc(e: ^Emitter, reg: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xFF, 0xC8 | (u8(reg) & 0x07))
+}
+
+@(private)
+emit_asm_body :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offsets: []int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	in_regs := make([]Reg, pd.param_count)
+	in_assigned := make([]bool, pd.param_count)
+	defer delete(in_regs)
+	defer delete(in_assigned)
+	out_regs := make([]Reg, len(pd.returns))
+	out_assigned := make([]bool, len(pd.returns))
+	defer delete(out_regs)
+	defer delete(out_assigned)
+	find_param := proc(pd: ^checked.Procedure, name: string) -> int {
+		for i in 0 ..< pd.param_count {
+			if pd.locals[i].name == name {
+				return i
+			}
+		}
+		return -1
+	}
+	find_return := proc(pd: ^checked.Procedure, name: string) -> int {
+		for r, i in pd.returns {
+			if r.name == name {
+				return i
+			}
+		}
+		return -1
+	}
+	reg_used := proc(regs: []Reg, assigned: []bool, r: Reg) -> bool {
+		for a, i in assigned {
+			if a && regs[i] == r {
+				return true
+			}
+		}
+		return false
+	}
+	for m in pd.asm_ins {
+		idx := find_param(pd, m.name)
+		if idx < 0 {
+			continue
+		}
+		if r, r_ok := asm_reg_from_name(m.reg); r_ok {
+			in_regs[idx] = r
+			in_assigned[idx] = true
+		}
+	}
+	for m in pd.asm_outs {
+		idx := find_return(pd, m.name)
+		if idx < 0 {
+			continue
+		}
+		if r, r_ok := asm_reg_from_name(m.reg); r_ok {
+			out_regs[idx] = r
+			out_assigned[idx] = true
+		}
+	}
+	pool := [7]Reg{.RCX, .R8, .R9, .R10, .R11, .RSI, .RDI}
+	pool_at := 0
+	for i in 0 ..< pd.param_count {
+		if in_assigned[i] {
+			continue
+		}
+		for pool_at < len(pool) {
+			cand := pool[pool_at]
+			pool_at += 1
+			if !reg_used(in_regs, in_assigned, cand) && !reg_used(out_regs, out_assigned, cand) {
+				in_regs[i] = cand
+				in_assigned[i] = true
+				break
+			}
+		}
+		if !in_assigned[i] {
+			in_regs[i] = .RCX
+			in_assigned[i] = true
+		}
+	}
+	for i in 0 ..< len(pd.returns) {
+		if !out_assigned[i] {
+			out_regs[i] = .RAX
+			out_assigned[i] = true
+		}
+	}
+	resolve_operand := proc(text: string) -> (reg: Reg, is_reg: bool, imm: u64, is_imm: bool) {
+		if r, r_ok := asm_reg_from_name(text); r_ok {
+			return r, true, 0, false
+		}
+		return .RAX, false, 0, false
+	}
+	_ = resolve_operand
+
+	// Load inputs into assigned registers. %rax-targeted inputs load last so
+	// the load-into-%rax + move sequence cannot clobber a live %rax input.
+	for pass in 0 ..< 2 {
+		for i in 0 ..< pd.param_count {
+			is_rax_target := in_regs[i] == .RAX
+			if pass == 0 && is_rax_target {
+				continue
+			}
+			if pass == 1 && !is_rax_target {
+				continue
+			}
+			emit_load_int_from_mem(e, types.kind_of(tt, pd.locals[i].type), .RBP, -i32(local_offsets[i]))
+			if in_regs[i] != .RAX {
+				mov_r64_r64(e, in_regs[i], .RAX)
+			}
+		}
+	}
+
+	body := pd.asm_body
+	line_start := 0
+	for line_start <= len(body) {
+		line_end := line_start
+		for line_end < len(body) && body[line_end] != '\n' {
+			line_end += 1
+		}
+		line := body[line_start:line_end]
+		line_start = line_end + 1
+		// Strip comment and trailing semicolon; also split on ';' handled by treating ';' as space.
+		clean: [256]u8
+		clen := 0
+		for ci in 0 ..< len(line) {
+			c := line[ci]
+			if c == '/' && ci + 1 < len(line) && line[ci + 1] == '/' {
+				break
+			}
+			if c == ';' {
+				c = ' '
+			}
+			if clen < len(clean) {
+				clean[clen] = c
+				clen += 1
+			}
+		}
+		text := string(clean[:clen])
+		// Tokenize on whitespace and commas.
+		toks := make([dynamic]string, 0, 4)
+		defer delete(toks)
+		ti := 0
+		for ti < len(text) {
+			for ti < len(text) && (text[ti] == ' ' || text[ti] == '\t' || text[ti] == '\r' || text[ti] == ',') {
+				ti += 1
+			}
+			if ti >= len(text) {
+				break
+			}
+			tstart := ti
+			for ti < len(text) && text[ti] != ' ' && text[ti] != '\t' && text[ti] != '\r' && text[ti] != ',' {
+				ti += 1
+			}
+			append(&toks, text[tstart:ti])
+		}
+		if len(toks) == 0 {
+			continue
+		}
+		mnemonic := toks[0]
+		operand_at := proc(pd: ^checked.Procedure, in_regs2: []Reg, in_assigned2: []bool, out_regs2: []Reg, out_assigned2: []bool, text: string) -> (Reg, bool, u64, bool) {
+			if r, r_ok := asm_reg_from_name(text); r_ok {
+				return r, true, 0, false
+			}
+			for i in 0 ..< pd.param_count {
+				if pd.locals[i].name == text && in_assigned2[i] {
+					return in_regs2[i], true, 0, false
+				}
+			}
+			for r2, i2 in pd.returns {
+				if r2.name == text && out_assigned2[i2] {
+					return out_regs2[i2], true, 0, false
+				}
+			}
+			if v, v_ok := asm_parse_imm(text); v_ok {
+				return .RAX, false, v, true
+			}
+			return .RAX, false, 0, false
+		}
+		switch mnemonic {
+		case "nop":
+		case "ret":
+		case "div":
+			if len(toks) >= 2 {
+				r, is_r, imm, is_i := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[1])
+				if is_r {
+					div_r64(e, r)
+				} else if is_i {
+					mov_r64_imm64(e, .R11, imm)
+					div_r64(e, .R11)
+				} else {
+					append(&e.code, 0x90)
+				}
+			}
+		case "idiv":
+			if len(toks) >= 2 {
+				r, is_r, imm, is_i := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[1])
+				if is_r {
+					idiv_r64(e, r)
+				} else if is_i {
+					mov_r64_imm64(e, .R11, imm)
+					idiv_r64(e, .R11)
+				} else {
+					append(&e.code, 0x90)
+				}
+			}
+		case "mov", "add", "sub", "and", "or", "xor", "cmp", "test":
+			if len(toks) >= 3 {
+				dr, d_is_r, _, _ := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[1])
+				sr, s_is_r, simm, s_is_i := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[2])
+				if d_is_r && s_is_r {
+					switch mnemonic {
+					case "mov": mov_r64_r64(e, dr, sr)
+					case "add": add_r64_r64(e, dr, sr)
+					case "sub": sub_r64_r64(e, dr, sr)
+					case "and": and_r64_r64(e, dr, sr)
+					case "or": or_r64_r64(e, dr, sr)
+					case "xor": xor_r64_r64(e, dr, sr)
+					case "cmp": cmp_r64_r64(e, dr, sr)
+					case "test": test_r64_r64(e, dr, sr)
+					}
+				} else if d_is_r && s_is_i {
+					switch mnemonic {
+					case "mov":
+						mov_r64_imm64(e, dr, simm)
+					case "add":
+						add_r64_imm32(e, dr, u32(simm))
+					case "sub":
+						sub_r64_imm32(e, dr, u32(simm))
+					case "and":
+						and_r64_imm32(e, dr, u32(simm))
+					case:
+						if dr != .R11 && sr != .R11 {
+							mov_r64_imm64(e, .R11, simm)
+							switch mnemonic {
+							case "or": or_r64_r64(e, dr, .R11)
+							case "xor": xor_r64_r64(e, dr, .R11)
+							case "cmp": cmp_r64_r64(e, dr, .R11)
+							case "test": test_r64_r64(e, dr, .R11)
+							}
+						} else {
+							append(&e.code, 0x90)
+						}
+					}
+				} else {
+					append(&e.code, 0x90)
+				}
+			}
+		case "shl", "shr", "sar":
+			if len(toks) >= 3 {
+				dr, d_is_r, _, _ := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[1])
+				_, _, simm, s_is_i := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[2])
+				if toks[2] == "%cl" || toks[2] == "cl" {
+					switch mnemonic {
+					case "shl": shl_r64_cl(e, dr)
+					case "shr": shr_r64_cl(e, dr)
+					case "sar": sar_r64_cl(e, dr)
+					}
+				} else if d_is_r && s_is_i {
+					switch mnemonic {
+					case "shl": asm_shl_imm8(e, dr, u8(simm))
+					case "shr": shr_r64_imm8(e, dr, u8(simm))
+					case "sar": asm_sar_imm8(e, dr, u8(simm))
+					}
+				} else {
+					append(&e.code, 0x90)
+				}
+			}
+		case "inc":
+			if len(toks) >= 2 {
+				r, is_r, _, _ := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[1])
+				if is_r { asm_inc_reg(e, r) }
+			}
+		case "dec":
+			if len(toks) >= 2 {
+				r, is_r, _, _ := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[1])
+				if is_r { asm_dec_reg(e, r) }
+			}
+		case "push":
+			if len(toks) >= 2 {
+				r, is_r, imm, is_i := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[1])
+				if is_r {
+					push_r64(e, r)
+				} else if is_i {
+					mov_r64_imm64(e, .R11, imm)
+					push_r64(e, .R11)
+				}
+			}
+		case "pop":
+			if len(toks) >= 2 {
+				r, is_r, _, _ := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[1])
+				if is_r { pop_r64(e, r) }
+			}
+		case "xchg":
+			if len(toks) >= 3 {
+				dr, d_is_r, _, _ := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[1])
+				sr, s_is_r, _, _ := operand_at(pd, in_regs, in_assigned, out_regs, out_assigned, toks[2])
+				if d_is_r && s_is_r && dr != sr {
+					xor_r64_r64(e, dr, sr)
+					xor_r64_r64(e, sr, dr)
+					xor_r64_r64(e, dr, sr)
+				}
+			}
+		case:
+			append(&e.code, 0x90)
+		}
+	}
+
+	// Store outputs.
+	for ret, i in pd.returns {
+		reg := out_regs[i]
+		if ret.local >= 0 {
+			emit_store_int_reg_to_mem(e, types.kind_of(tt, pd.locals[ret.local].type), .RBP, -i32(local_offsets[ret.local]), reg)
+		} else if p.is_multi_return {
+			mov_r64_m64(e, .RCX, .RBP, -i32(p.out_ptr_offset))
+			emit_store_int_reg_to_mem(e, types.kind_of(tt, ret.type), .RCX, i32(p.return_offsets[i]), reg)
+		}
+	}
+}
+
+@(private)
 emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^checked.Procedure) {
 	offsets[index] = len(m.e.code)
 
@@ -4980,6 +5405,9 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		is_multi_return = multi_return,
 		out_ptr_offset = out_ptr_offset,
 		return_offsets = return_offsets,
+	}
+	if pd.is_asm {
+		emit_asm_body(&pb, pd, local_offsets)
 	}
 	for stmt in pd.stmts {
 		emit_stmt(&pb, stmt)

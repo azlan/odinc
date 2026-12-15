@@ -205,6 +205,15 @@ Proc :: struct {
 	is_test: bool,
 	contextless: bool,
 	foreign_link_name: string,
+	is_asm: bool,
+	asm_body: string,
+	asm_ins: []Asm_Map,
+	asm_outs: []Asm_Map,
+}
+
+Asm_Map :: struct {
+	name: string,
+	reg: string,
 }
 
 Foreign_Lib :: struct {

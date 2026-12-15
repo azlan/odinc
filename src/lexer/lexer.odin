@@ -88,6 +88,7 @@ Token_Kind :: enum {
 	Caret_Equals,
 	Amp_Tilde,
 	Amp_Tilde_Equals,
+	Tilde_Equals,
 	Lt_Lt,
 	Gt_Gt,
 	Lt_Lt_Equals,
@@ -184,6 +185,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Amp_Equals:     return "'&='"
 	case .Amp_Tilde:      return "'&~'"
 	case .Amp_Tilde_Equals: return "'&~='"
+	case .Tilde_Equals: return "'~='"
 	case .Lt_Lt:          return "'<<'"
 	case .Gt_Gt:          return "'>>'"
 	case .Lt_Lt_Equals:   return "'<<='"
@@ -423,6 +425,8 @@ scan_token :: proc(l: ^Lexer) -> Token {
 			if next == '=' { two = .Percent_Equals }
 		case '^':
 			if next == '=' { two = .Caret_Equals }
+		case '~':
+			if next == '=' { two = .Tilde_Equals }
 		case '.':
 			if next == '.' { two = .Dot_Dot }
 		}

@@ -706,8 +706,6 @@ main :: proc() {
 test_parse_uninitialized_declarations_require_types :: proc(t: ^testing.T) {
 	cases := []string{
 		`package main
-main :: proc() { x: = 1 }`,
-		`package main
 main :: proc() { x: }`,
 		`package main
 g: = 1

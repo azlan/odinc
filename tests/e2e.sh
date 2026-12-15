@@ -4543,6 +4543,23 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run inline_asm_div 42 'package main
+udiv :: asm(u1, u0, v: u64) -> (q, r: u64) [
+	u0 -> q = %rax,
+	u1 -> r = %rdx,
+] {
+	div v
+}
+main :: proc() -> int {
+	q, r := udiv(1, 0, 2)
+	if q == 0x8000000000000000 { } else { return 10 }
+	if r == 0 { } else { return 11 }
+	q2, r2 := udiv(0, 100, 7)
+	if q2 == 14 { } else { return 12 }
+	if r2 == 2 { } else { return 13 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

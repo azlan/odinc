@@ -30,9 +30,11 @@ COMPLEX128 :: ID(20)
 DYNAMIC :: ID(21)
 CONTEXT :: ID(22)
 CALLER_LOCATION :: ID(23)
-FIRST_DYNAMIC :: ID(24)
+I128 :: ID(24)
+U128 :: ID(25)
+FIRST_DYNAMIC :: ID(26)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128 }
 
 Anon_Enum_Member :: struct {
 	name: string,
@@ -127,6 +129,8 @@ Table :: struct {
 	generic_insts: [dynamic]Generic_Instantiation,
 	subst_names: [dynamic]string,
 	subst_ids: [dynamic]ID,
+	int_subst_names: [dynamic]string,
+	int_subst_values: [dynamic]int,
 	infos: [dynamic]Info,
 	structs: [dynamic]Struct_Data,
 	proc_types: [dynamic]Proc_Data,
@@ -176,6 +180,8 @@ table_init :: proc(t: ^Table) {
 		sinfo.size = 48
 		sinfo.align = 8
 	}
+	append(&t.infos, Info{kind = .I128, size = 16, align = 16, name = "i128"})
+	append(&t.infos, Info{kind = .U128, size = 16, align = 16, name = "u128"})
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -199,6 +205,8 @@ table_destroy :: proc(t: ^Table) {
 		}
 		delete(t.aliases)
 	}
+	delete(t.int_subst_names)
+	delete(t.int_subst_values)
 	delete(t.infos)
 	for &s in t.structs {
 		delete(s.fields)
@@ -272,7 +280,7 @@ abi_word_count :: proc(t: ^Table, id: ID) -> int {
 
 is_integer_kind :: proc(k: Kind) -> bool {
 	#partial switch k {
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .I128, .U128:
 		return true
 	}
 	return false
@@ -284,12 +292,12 @@ is_integer :: proc(t: ^Table, id: ID) -> bool {
 
 is_signed_integer :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Int || k == .I8 || k == .I16 || k == .I32 || k == .I64
+	return k == .Int || k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .I128
 }
 
 is_unsigned_integer :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .U8 || k == .U16 || k == .U32 || k == .U64
+	return k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .U128
 }
 
 integer_size :: proc(t: ^Table, id: ID) -> int {
@@ -722,6 +730,15 @@ lookup_subst :: proc(t: ^Table, name: string) -> (ID, bool) {
 		}
 	}
 	return INVALID, false
+}
+
+lookup_int_subst :: proc(t: ^Table, name: string) -> (int, bool) {
+	for i := len(t.int_subst_names) - 1; i >= 0; i -= 1 {
+		if t.int_subst_names[i] == name {
+			return t.int_subst_values[i], true
+		}
+	}
+	return 0, false
 }
 
 struct_data :: proc(t: ^Table, id: ID) -> ^Struct_Data {

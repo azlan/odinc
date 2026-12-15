@@ -384,7 +384,7 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 
 		odin_files := make([dynamic]string)
 		for fi in entries {
-			if fi.type == .Regular && strings.has_suffix(fi.name, ".odin") {
+			if fi.type == .Regular && strings.has_suffix(fi.name, ".odin") && !filename_excludes(fi.name) {
 				abs, ok := make_abs_path(fi.fullpath)
 				if ok {
 					append(&odin_files, abs)
@@ -434,6 +434,32 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 
 	add_at_loc(ctx, parent_loc, pos, "could not find imported package '%s'", import_path)
 	return {}, false
+}
+
+@(private)
+filename_excludes :: proc(name: string) -> bool {
+	other_os := [?]string{"windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "haiku", "android", "ios", "js", "wasm", "uefi", "ps4", "ps5", "aix", "bedrock", "hurd", "orca", "emscripten"}
+	other_arch := [?]string{"arm64", "arm", "i386", "wasm32", "wasm64", "riscv64", "ppc64le"}
+	stem := name[:len(name) - len(".odin")]
+	// Check the last two underscore-separated segments.
+	seg_start := len(stem)
+	for seg_idx in 0 ..< 2 {
+		for seg_start > 0 && stem[seg_start - 1] != '_' {
+			seg_start -= 1
+		}
+		seg := stem[seg_start:]
+		for t in other_os {
+			if seg == t { return true }
+		}
+		for t in other_arch {
+			if seg == t { return true }
+		}
+		if seg_start == 0 {
+			break
+		}
+		seg_start -= 1
+	}
+	return false
 }
 
 @(private)
