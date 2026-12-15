@@ -3538,6 +3538,52 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run simd_int_compare_ops 42 'package main
+main :: proc() -> int {
+	a := #simd[4]i32{10, 7, 6, 5}
+	b := #simd[4]i32{3, 2, 4, 5}
+	c := a * b + a - b
+	ca := transmute([4]i32, c)
+	if ca[0] != 37 || ca[1] != 19 || ca[2] != 26 || ca[3] != 25 { return 1 }
+	if !(a != b) { return 2 }
+	if a == b { return 3 }
+	d := a & b
+	da := transmute([4]i32, d)
+	if da[0] != 2 || da[1] != 2 || da[2] != 4 || da[3] != 5 { return 4 }
+	e := ~a
+	ea := transmute([4]i32, e)
+	if ea[0] != -11 || ea[1] != -8 { return 5 }
+	f := -a
+	fa := transmute([4]i32, f)
+	if fa[0] != -10 || fa[3] != -5 { return 6 }
+	a += b
+	aa := transmute([4]i32, a)
+	if aa[0] != 13 || aa[1] != 9 || aa[2] != 10 || aa[3] != 10 { return 7 }
+	u := #simd[16]u8{200, 7, 6, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	v := #simd[16]u8{100, 2, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	w := u + v
+	wa := transmute([16]u8, w)
+	if wa[0] != 44 || wa[1] != 9 { return 8 }
+	bo := #simd[16]bool{true, false, true, true, false, false, false, false, false, false, false, false, false, false, false, false}
+	bp := #simd[16]bool{true, true, false, true, false, false, false, false, false, false, false, false, false, false, false, false}
+	bq := bo & bp
+	ba := transmute([16]bool, bq)
+	if !ba[0] || ba[1] || ba[2] || !ba[3] { return 10 }
+	if bo == bp { return 11 }
+	bn := ~bo
+	bna := transmute([16]bool, bn)
+	if bna[0] || !bna[1] || bna[2] || bna[3] { return 12 }
+	fl := #simd[4]f32{1, 2, 3, 4}
+	if !(fl == fl) { return 13 }
+	g := #simd[2]f64{1.5, 2.5}
+	if !(g != #simd[2]f64{1.5, 9.5}) { return 14 }
+	big := #simd[8]i32{1,2,3,4,5,6,7,8}
+	bigs := big + big
+	bsa := transmute([8]i32, bigs)
+	if bsa[7] != 16 || bsa[0] != 2 { return 15 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

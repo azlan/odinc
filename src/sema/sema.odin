@@ -2922,13 +2922,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.left = left
 		switch e.unary_op {
 		case .Complement:
-			if !types.is_integer(&c.program.types, left.type) && types.kind_of(&c.program.types, left.type) != .Bit_Set {
+			is_simd_comp := types.is_simd(&c.program.types, left.type) && (types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.kind_of(&c.program.types, types.elem_of(&c.program.types, left.type)) == .Bool)
+			if !types.is_integer(&c.program.types, left.type) && types.kind_of(&c.program.types, left.type) != .Bit_Set && !is_simd_comp {
 				diag.add(c.diags, e.pos, "unary '~' requires an integer or bit_set operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
 			out.type = left.type
 		case .Neg:
-			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) && !(types.is_simd(&c.program.types, left.type) && types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type))) {
+			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) && !(types.is_simd(&c.program.types, left.type) && (types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)))) {
 				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
@@ -3003,7 +3004,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		case .Add, .Sub, .Mul, .Quo:
 			is_string_add := e.binary_op == .Add && left.type == types.STRING && right.type == types.STRING
 			is_complex_op := types.is_complex(&c.program.types, left.type) && left.type == right.type
-			is_simd_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type))
+			simd_elem := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
+			is_simd_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && (types.is_float(&c.program.types, simd_elem) || (e.binary_op != .Quo && types.is_integer(&c.program.types, simd_elem)))
 			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op && !is_simd_op) {
 				diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
@@ -3011,7 +3013,9 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = left.type
 		case .Rem, .And, .Or, .Xor:
 			is_bitset_op := types.kind_of(&c.program.types, left.type) == .Bit_Set && left.type == right.type && e.binary_op != .Rem
-			if !is_bitset_op && (left.type != right.type || !types.is_integer(&c.program.types, left.type)) {
+			simd_elem2 := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
+			is_simd_bit_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && e.binary_op != .Rem && (types.is_integer(&c.program.types, simd_elem2) || (types.kind_of(&c.program.types, simd_elem2) == .Bool && (e.binary_op == .And || e.binary_op == .Or)))
+			if !is_bitset_op && !is_simd_bit_op && (left.type != right.type || !types.is_integer(&c.program.types, left.type)) {
 				diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -3064,7 +3068,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -4594,7 +4598,9 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				coerce_expr(c, rhs, lhs.type)
 			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
-			valid_operand := lhs.type == rhs.type && (types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Xor)))
+			simd_elem3 := types.elem_of(&c.program.types, lhs.type) if types.is_simd(&c.program.types, lhs.type) else types.INVALID
+			is_simd_compound := types.is_simd(&c.program.types, lhs.type) && lhs.type == rhs.type && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && (types.is_float(&c.program.types, simd_elem3) || types.is_integer(&c.program.types, simd_elem3)) || (stmt.assign_op == .Quo && types.is_float(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor) && types.is_integer(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, simd_elem3) == .Bool))
+			valid_operand := lhs.type == rhs.type && (types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Xor)) || is_simd_compound)
 			if !valid_operand {
 				diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
 				return nil, false

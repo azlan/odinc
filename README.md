@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 301 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 312 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -143,8 +143,10 @@ EOF
   `f32`, `f64`) handle integer/float conversion, truncation, and `u8` wrapping.
   Foreign calls with `f64` arguments/returns work (e.g. `sqrt`, `sin`, `pow` from
   `system:m`). SysV SSE/INTEGER eightbyte classification is implemented for
-  by-value aggregates up to 16 bytes; larger aggregates use stack/sret. SSE
-  vectors/SIMD are not implemented.
+  by-value aggregates up to 16 bytes; larger aggregates use stack/sret. Basic
+  `#simd[N]T` vectors (16/32 bytes) support literals, packed float/integer
+  arithmetic, bitwise ops, unary `-`/`~`, compound assignment, transmute to
+  arrays, and all-lanes `==`/`!=` returning a scalar `bool`.
 - Character literals `'a'`, with escapes `\n \r \t \\ \" \' \0 \xNN`, have
   type `u8`; untyped integer literals in `0..255` coerce to `u8` in typed
   contexts.
@@ -242,8 +244,9 @@ layout is C/Odin ABI-compatible, with SysV INTEGER/SSE eightbyte classification 
 by-value aggregates up to 16 bytes. Address-of works on locals, globals, and
 pointer dereferences; dereferences are lvalues and may be chained.
 
-Not implemented yet: SSE/SIMD vectors, method syntax, runtime/compiler intrinsics
-beyond type queries/assert/panic, official runtime/core, inline asm, DWARF.
+Not implemented yet: SIMD swizzles/shuffles and foreign SIMD ABI, method syntax,
+runtime/compiler intrinsics beyond type queries/assert/panic, official
+runtime/core, inline asm, DWARF.
 
 ## Toolchain and speed
 
