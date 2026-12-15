@@ -1,6 +1,5 @@
 package sema
 
-import "core:fmt"
 import "../ast"
 import "../checked"
 import "../diag"
@@ -1170,7 +1169,7 @@ case .Quo, .Rem:
 			equal := false
 			if types.is_float(env.tt, left.type) {
 				equal = left.float_value == right.float_value
-			} else if types.is_integer(env.tt, left.type) {
+			} else if types.is_integer(env.tt, left.type) || left.type == types.TYPEID {
 				equal = left.int_value == right.int_value
 			} else if left.type == types.BOOL {
 				equal = left.bool_value == right.bool_value
@@ -3187,6 +3186,68 @@ if rc_ok_fc {
 			}
 		}
 	}
+	// Select when-branch nested const aliases for this instantiation.
+	if c.const_env != nil {
+		for entry_g, ei_g in c.const_env.entries {
+			_ = ei_g
+			if entry_g.decl.when_cond == nil {
+				continue
+			}
+			gname := entry_g.decl.name
+			base_name_g, base_ok_g := nested_base_name(gname)
+			if !base_ok_g {
+				continue
+			}
+			// Only act on the first entry of each group.
+			is_first_g := true
+			for &other_g in c.const_env.entries {
+				if other_g.decl.name == gname { break }
+				oname := other_g.decl.name
+				obase_g, obase_ok_g := nested_base_name(oname)
+				if obase_ok_g && obase_g == base_name_g {
+					is_first_g = false
+					break
+				}
+			}
+			if !is_first_g {
+				continue
+			}
+			selected_g: ^ast.Const_Decl = nil
+			for &cand_g in c.const_env.entries {
+				cname := cand_g.decl.name
+				cbase_g, cbase_ok_g := nested_base_name(cname)
+				if !cbase_ok_g || cbase_g != base_name_g {
+					continue
+				}
+				if cand_g.decl.when_cond == nil {
+					selected_g = cand_g.decl
+					break
+				}
+				saved_nd_g := len(c.diags.items)
+				cv_g, cv_g_ok := const_eval_expr(c.const_env, cand_g.decl.when_cond, false)
+				if cand_g.decl.when_cond.kind == .Binary {
+				}
+				resize(&c.diags.items, saved_nd_g)
+				if cv_g_ok && cv_g.type == types.BOOL {
+					taken_g := cv_g.bool_value != cand_g.decl.when_neg
+					if taken_g {
+						selected_g = cand_g.decl
+						break
+					}
+				}
+			}
+			if selected_g != nil {
+				scratch_g: diag.List
+				if tid_g, tid_g_ok := const_decl_type_id(tt, selected_g, &scratch_g, c.const_env); tid_g_ok && tid_g != types.INVALID {
+					if tt.aliases == nil {
+						tt.aliases = make(map[string]int)
+					}
+					tt.aliases[gname] = int(tid_g)
+				}
+				diag.destroy(&scratch_g)
+			}
+		}
+	}
 	c.scopes = Scopes{}
 	scopes_push(&c.scopes)
 	for pi in 0 ..< c.procedure.param_count {
@@ -3726,6 +3787,27 @@ type_expr_has_single_upper_unresolved :: proc(tt: ^types.Table, te: ^ast.Type_Ex
 }
 
 @(private)
+nested_base_name :: proc(name: string) -> (string, bool) {
+	first_dollar := -1
+	for gi := 0; gi < len(name); gi += 1 {
+		if name[gi] == '$' { first_dollar = gi; break }
+	}
+	if first_dollar < 0 {
+		return "", false
+	}
+	nested_at := -1
+	for gi := first_dollar; gi + 7 <= len(name); gi += 1 {
+		if name[gi:gi+7] == "$nested" { nested_at = gi; break }
+	}
+	if nested_at < 0 {
+		return "", false
+	}
+	if nested_at == first_dollar {
+		return name[:nested_at], true
+	}
+	return name[first_dollar+1:nested_at], true
+}
+
 is_nested_decl_name :: proc(name: string) -> bool {
 	for ci := 0; ci + 7 <= len(name); ci += 1 {
 		if name[ci:ci + 7] == "$nested" {

@@ -110,6 +110,8 @@ Const_Decl :: struct {
 	name_pos: int,
 	expr: ^Expr,
 	pos: int,
+	when_cond: ^Expr,
+	when_neg: bool,
 }
 
 Global_Decl :: struct {

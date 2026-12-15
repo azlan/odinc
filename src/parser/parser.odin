@@ -19,6 +19,8 @@ Parser :: struct {
 	iter_counter: int,
 	pending_is_test: bool,
 	pending_private_file: bool,
+	cur_when_cond: ^ast.Expr,
+	cur_when_neg: bool,
 	pending_optional_ok: bool,
 	pending_link_name: string,
 	cur_proc_name: string,
@@ -2846,6 +2848,8 @@ eval_parser_const_int :: proc(p: ^Parser, e: ^ast.Expr) -> (int, bool) {
 }
 
 parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: bool) {
+	cd.when_cond = p.cur_when_cond
+	cd.when_neg = p.cur_when_neg
 	cd.private_file = p.pending_private_file
 	p.pending_private_file = false
 	name_tok := advance(p)
@@ -4408,7 +4412,13 @@ parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.
 		return nil, false
 	}
 	s.cond = cond
+	saved_wc := p.cur_when_cond
+	saved_wn := p.cur_when_neg
+	p.cur_when_cond = cond
+	p.cur_when_neg = false
 	body, _, body_ok := parse_block(p, file)
+	p.cur_when_cond = saved_wc
+	p.cur_when_neg = saved_wn
 	if !body_ok {
 		return nil, false
 	}
@@ -4417,7 +4427,15 @@ parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.
 		advance(p)
 		if peek(p).kind == .Kw_When {
 			else_when_tok := advance(p)
+			p.cur_when_cond = cond
+			p.cur_when_neg = true
+			p.cur_when_cond = cond
+			p.cur_when_neg = true
 			nested, nested_ok := parse_when_rest(p, file, else_when_tok.pos)
+			p.cur_when_cond = saved_wc
+			p.cur_when_neg = saved_wn
+			p.cur_when_cond = saved_wc
+			p.cur_when_neg = saved_wn
 			if !nested_ok {
 				return nil, false
 			}
@@ -4425,6 +4443,8 @@ parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.
 			else_body[0] = nested
 			s.else_body = else_body
 		} else {
+			p.cur_when_cond = cond
+			p.cur_when_neg = true
 			else_body, _, else_ok := parse_block(p, file)
 			if !else_ok {
 				return nil, false
