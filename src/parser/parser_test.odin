@@ -712,3 +712,33 @@ main :: proc() { a, b := }`,
 		source.file_destroy(&file)
 	}
 }
+
+@(test)
+test_parse_nil_literal :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	p: ^int = nil
+	if p == nil {
+		p = nil
+	}
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	body := f.procs[0].body
+	testing.expect_value(t, len(body), 2)
+	testing.expect_value(t, body[0].expr.kind, ast.Expr_Kind.Nil_Literal)
+	cond := body[1].cond
+	testing.expect_value(t, cond.kind, ast.Expr_Kind.Binary)
+	testing.expect_value(t, cond.binary_op, ast.Binary_Op.Eq)
+	testing.expect_value(t, cond.right.kind, ast.Expr_Kind.Nil_Literal)
+	testing.expect_value(t, body[1].body[0].expr.kind, ast.Expr_Kind.Nil_Literal)
+}

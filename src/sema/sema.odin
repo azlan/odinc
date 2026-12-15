@@ -253,6 +253,10 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 	case .String_Literal:
 		return Const_Value{type = types.STRING, string_bytes = e.string_bytes}, true
 
+	case .Nil_Literal:
+		diag.add(env.diags, e.pos, "'nil' is not a compile-time constant without a type")
+		return {}, false
+
 	case .Ident:
 		index := find_const(env, e.name)
 		if index < 0 {
@@ -723,6 +727,9 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 			return types.add_slice(env.tt, types.elem_of(env.tt, base_type)), true
 		}
 		return types.INVALID, false
+
+	case .Nil_Literal:
+		return types.INVALID, false
 	}
 
 	val, val_ok := const_eval_expr(env, e, false)
@@ -736,6 +743,13 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 @(private)
 const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types.ID, dst: []u8, base: int, inits: ^[dynamic]checked.Global_Init) -> bool {
 	kind := types.kind_of(env.tt, expected)
+	if e.kind == .Nil_Literal {
+		#partial switch kind {
+		case .Pointer, .Slice, .String, .CString:
+			// Destination bytes are already zero; no runtime init descriptor is needed.
+			return true
+		}
+	}
 	switch kind {
 	case .Struct:
 		if e.kind != .Struct_Literal {
@@ -1145,6 +1159,14 @@ is_lvalue :: proc(e: ^checked.Expr) -> bool {
 // Allow an untyped-style string literal to convert to cstring in typed contexts.
 @(private)
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
+	if expr.kind == .Nil_Literal {
+		want_kind := types.kind_of(&c.program.types, want)
+		if want_kind == .Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString {
+			expr.type = want
+			return true
+		}
+		return false
+	}
 	if expr.type == want {
 		return true
 	}
@@ -1212,6 +1234,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.type = types.BOOL
 		out.pos = e.pos
 		out.bool_value = e.bool_value
+		return out
+
+	case .Nil_Literal:
+		out := new_expr(c)
+		out.kind = .Nil_Literal
+		out.type = types.INVALID
+		out.pos = e.pos
 		return out
 
 	case .String_Literal:
@@ -1362,13 +1391,36 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			out.type = types.BOOL
 		case .Eq, .Ne:
-			left_kind := types.kind_of(&c.program.types, left.type)
-			if left.type != right.type || (left_kind != .Int && left_kind != .U8 && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64) {
-				diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+			if left.kind == .Nil_Literal || right.kind == .Nil_Literal {
+				if left.kind == .Nil_Literal && right.kind == .Nil_Literal {
+					diag.add(c.diags, e.pos, "cannot compare two untyped 'nil' values for equality")
+					return nil
+				}
+				nil_side := left if left.kind == .Nil_Literal else right
+				other_side := right if left.kind == .Nil_Literal else left
+				other_kind := types.kind_of(&c.program.types, other_side.type)
+				if other_kind != .Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString {
+					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
+					return nil
+				}
+				if !coerce_expr(c, nil_side, other_side.type) {
+					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+					return nil
+				}
+				out.type = types.BOOL
+			} else {
+				left_kind := types.kind_of(&c.program.types, left.type)
+				if left.type != right.type || (left_kind != .Int && left_kind != .U8 && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64) {
+					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+					return nil
+				}
+				out.type = types.BOOL
+			}
+		case .Lt, .Le, .Gt, .Ge:
+			if left.kind == .Nil_Literal || right.kind == .Nil_Literal {
+				diag.add(c.diags, e.pos, "'nil' cannot be used in ordered comparisons")
 				return nil
 			}
-			out.type = types.BOOL
-		case .Lt, .Le, .Gt, .Ge:
 			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && left.type != types.STRING) {
 				diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
@@ -1941,7 +1993,7 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 			delete(exprs)
 			return {}, false
 		}
-		if ce.type == types.VOID || ce.type == types.INVALID {
+		if ce.type == types.VOID || (ce.type == types.INVALID && ce.kind != .Nil_Literal) {
 			diag.add(c.diags, a.pos, "expression has no value")
 			delete(exprs)
 			return {}, false
@@ -2014,6 +2066,14 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 					}
 					local_types[i] = declared_type
 				} else {
+					if value_type == types.VOID || value_type == types.INVALID {
+						if !rhs.is_call_spread && rhs.exprs[i].kind == .Nil_Literal {
+							diag.add(c.diags, stmt.pos, "cannot infer type for '%s' from 'nil'", stmt.names[i])
+						} else {
+							diag.add(c.diags, stmt.pos, "expression has no value")
+						}
+						return nil, false
+					}
 					local_types[i] = value_type
 				}
 			}
@@ -2058,10 +2118,6 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if expr == nil {
 			return nil, false
 		}
-		if expr.type == types.VOID || expr.type == types.INVALID {
-			diag.add(c.diags, stmt.pos, "expression has no value")
-			return nil, false
-		}
 		local_type := expr.type
 		if declared_type != types.INVALID {
 			if !coerce_expr(c, expr, declared_type) {
@@ -2069,6 +2125,13 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				return nil, false
 			}
 			local_type = declared_type
+		} else if expr.type == types.VOID || expr.type == types.INVALID {
+			if expr.kind == .Nil_Literal {
+				diag.add(c.diags, stmt.pos, "cannot infer type for '%s' from 'nil'", stmt.name)
+			} else {
+				diag.add(c.diags, stmt.pos, "expression has no value")
+			}
+			return nil, false
 		}
 		index := len(c.procedure.locals)
 		append(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos})
@@ -2872,6 +2935,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 					diag.add(diags, gd.expr.pos, "pointer global initializer must be the address of a global variable")
 				case .Slice_Expr:
 					diag.add(diags, gd.expr.pos, "slice global initializer must be based on a global array")
+				case .Nil_Literal:
+					diag.add(diags, gd.expr.pos, "cannot infer type for global '%s' from 'nil'", gd.name)
 				}
 			}
 			global_valid = false
@@ -2891,6 +2956,18 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			continue
 		}
 		kind := types.kind_of(&program.types, g.type)
+		if gd.expr.kind == .Nil_Literal {
+			#partial switch kind {
+			case .Pointer, .Slice, .String, .CString:
+				// Nil initialization leaves .data zeroed with no runtime descriptors.
+				g.zero_initialized = true
+				continue
+			case:
+				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with 'nil'", gd.name, type_name(&program.types, g.type))
+				global_valid = false
+				continue
+			}
+		}
 		#partial switch kind {
 		case .Struct, .Array:
 			size := types.size_of(&program.types, g.type)

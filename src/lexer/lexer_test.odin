@@ -237,3 +237,28 @@ test_lex_switch_keywords :: proc(t: ^testing.T) {
 	testing.expect_value(t, token_kind_name(.Kw_Switch), "'switch'")
 	testing.expect_value(t, token_kind_name(.Kw_Case), "'case'")
 }
+
+@(test)
+test_lex_nil_keyword :: proc(t: ^testing.T) {
+	text := "nil x nilly"
+	file: source.File
+	source.file_init(&file, "nil.odin", text)
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+
+	testing.expect_value(t, len(diags.items), 0)
+	want := []Token_Kind{.Kw_Nil, .Ident, .Ident, .EOF}
+	if !testing.expect_value(t, len(tokens), len(want)) {
+		return
+	}
+	for i in 0 ..< len(want) {
+		if !testing.expect_value(t, tokens[i].kind, want[i]) {
+			return
+		}
+	}
+	testing.expect_value(t, token_kind_name(.Kw_Nil), "'nil'")
+}

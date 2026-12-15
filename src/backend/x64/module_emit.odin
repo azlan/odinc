@@ -940,7 +940,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic:
 		unreachable()
 	}
@@ -1280,6 +1280,26 @@ emit_cstring_match_from_temp :: proc(p: ^Proc_Builder, tag_disp: i32, target: in
 	bind_label(p, no_match)
 }
 
+// Compare a string/slice value against nil. Nil is represented by a zero
+// {data=0, len=0} header, so equality is true iff both header words are zero.
+@(private)
+emit_nil_header_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	non_nil := expr.right if expr.left.kind == .Nil_Literal else expr.left
+	emit_expr(p, non_nil) // rax = address of {data, len} header
+	mov_r64_m64(e, .RCX, .RAX, 0)
+	mov_r64_m64(e, .RDX, .RAX, 8)
+	or_r64_r64(e, .RCX, .RDX)
+	test_r64_r64(e, .RCX, .RCX)
+	cond: Condition
+	#partial switch expr.binary_op {
+	case .Eq: cond = .E
+	case .Ne: cond = .NE
+	case: unreachable()
+	}
+	emit_bool_from_flags(e, cond)
+}
+
 @(private)
 emit_string_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -1481,6 +1501,22 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Bool_Literal:
 		mov_r32_imm32(e, .RAX, 1 if expr.bool_value else 0)
 
+	case .Nil_Literal:
+		nil_kind := types.kind_of(&p.m.program.types, expr.type)
+		switch nil_kind {
+		case .Pointer, .CString:
+			mov_r32_imm32(e, .RAX, 0)
+		case .String, .Slice:
+			temp_off := alloc_temp(p, 16)
+			lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+			xor_r32_r32(e, .RAX, .RAX)
+			mov_m64_r64(e, .RCX, 0, .RAX)
+			mov_m64_r64(e, .RCX, 8, .RAX)
+			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		case .Invalid, .Void, .Int, .Bool, .U8, .F32, .F64, .Array, .Struct:
+			ud2(e)
+		}
+
 	case .String_Literal:
 		str_off := len(p.m.rodata)
 		for b in expr.string_bytes {
@@ -1604,7 +1640,12 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_conversion(p, expr)
 
 	case .Binary:
-		if types.kind_of(&p.m.program.types, expr.left.type) == .String {
+		left_kind := types.kind_of(&p.m.program.types, expr.left.type)
+		if (left_kind == .String || left_kind == .Slice) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
+			emit_nil_header_comparison(p, expr)
+			return
+		}
+		if left_kind == .String {
 			if expr.binary_op == .Add {
 				emit_string_concat(p, expr)
 			} else {

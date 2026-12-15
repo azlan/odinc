@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 257 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 259 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -104,6 +104,9 @@ EOF
   result buffer pointer in `rdi`.
 - `main :: proc()` exits with status 0. `main :: proc() -> int` is a temporary
   extension whose return value becomes the exit status (low 8 bits).
+- `nil` literals coerced in typed contexts to pointers, slices, strings, and
+  cstrings (including aggregate fields, args/returns, assignments, and `==`/`!=`
+  nil comparisons for pointer/slice/string/cstring values).
 - Expressions: calls, identifiers, integer/float/boolean/string literals,
   parentheses, unary `-`, `!`, prefix address-of `&lvalue`, postfix dereference
   `expr^`, arithmetic `+ - * / %`, bitwise `& | ~` (XOR is `~`, matching Odin),

@@ -72,8 +72,10 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     checked program;
   - runtime bounds checks for array/slice/string indexing and slicing (`0 <= low
     <= high <= len`) with a shared failure helper writing to stderr and exiting 1;
-  - zero-initialized typed local declarations (`x: T`, `a, b: T`) for scalars,
-    strings, slices, pointers and aggregates;
+  - zero-initialized typed local/global declarations (`x: T`, `a, b: T`) for
+    scalars, strings, slices, pointers and aggregates;
+  - untyped `nil` literal coercible to pointers, slices, strings and cstrings
+    (locals, globals, aggregates, args/returns, assignments, `==`/`!=` nil checks);
   - control flow (`if`, `else if`, `else`, `for` forms, tagged/tagless `switch`
     with multi-value cases/default and `break`, `break`, `continue`, blocks,
     shadowing), `defer` call/block statements with LIFO scope cleanup on
@@ -86,7 +88,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     variadic arguments;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 76 unit tests and 257 end-to-end compile/run/reject tests pass via
+- 80 unit tests and 259 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -104,7 +106,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   type query intrinsics, string concatenation (static and printf/dynamic),
   aggregate string/cstring globals, pointer globals/fields, slice globals,
   multiple/named returns, tagged/tagless switches, assert/panic runtime failures,
-  zero-initialized declarations, and loader rejection of unresolved symbols.
+  zero-initialized declarations, nil literals/nil comparisons, and loader rejection
+  of unresolved symbols.
 - Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string

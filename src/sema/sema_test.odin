@@ -1698,3 +1698,183 @@ main :: proc() {}`,
 		source.file_destroy(&f)
 	}
 }
+
+@(test)
+test_check_nil_literals :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+S :: struct { p: ^int, s: string, sl: []int, c: cstring }
+g_i: int = 5
+gp: ^int = nil
+gc: cstring = nil
+gs: string = nil
+gsl: []int = nil
+gst: S = S{p = nil, s = nil, sl = nil, c = nil}
+garr: [2]string = [2]string{nil, "ok"}
+take_ptr :: proc(p: ^int) {}
+take_str :: proc(s: string) {}
+ret_ptr :: proc() -> ^int { return nil }
+ret_str :: proc() -> string { return nil }
+ret_sl :: proc() -> []int { return nil }
+ret_multi :: proc() -> (^int, string) { return nil, nil }
+main :: proc() -> int {
+	p: ^int = nil
+	s: string = nil
+	sl: []int = nil
+	c: cstring = nil
+	a: ^int = &g_i
+	p = nil
+	p = a
+	s = "hi"
+	s = nil
+	sl = nil
+	c = nil
+	p = nil
+	sp: S = S{p = nil, s = nil, sl = nil, c = nil}
+	arr: [2]string = [2]string{nil, s}
+	take_ptr(nil)
+	take_str(nil)
+	rp := ret_ptr()
+	rs := ret_str()
+	rsl := ret_sl()
+	m1, m2 := ret_multi()
+	m1, m2 = nil, nil
+	tp, ts: ^int = nil, nil
+	if p == nil { c = nil }
+	if p != nil { p = nil }
+	if sl == nil { sl = nil }
+	if sl != nil { sl = nil }
+	if s == nil { s = nil }
+	if s != nil { s = nil }
+	if c == nil { c = nil }
+	if c != nil { c = nil }
+	if nil == p { p = nil }
+	if nil != s { s = nil }
+	if nil == sl { sl = nil }
+	if rp == nil && rs == nil && rsl == nil && m1 == nil && m2 == nil && tp == nil && ts == nil {
+		return len(s) + len(sl) + len(arr[1])
+	}
+	return 0
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+
+	nil_globals := []string{"gp", "gc", "gs", "gsl"}
+	for name in nil_globals {
+		idx := find_global(&program, name)
+		testing.expect(t, idx >= 0)
+		if idx < 0 {
+			continue
+		}
+		g := &program.globals[idx]
+		testing.expect_value(t, len(g.inits), 0)
+		testing.expect(t, g.string_bytes == nil)
+		testing.expect(t, g.aggregate_bytes == nil)
+		testing.expect(t, g.zero_initialized)
+	}
+
+	gst_idx := find_global(&program, "gst")
+	testing.expect(t, gst_idx >= 0)
+	if gst_idx >= 0 {
+		gst := &program.globals[gst_idx]
+		testing.expect_value(t, len(gst.inits), 0)
+		testing.expect_value(t, len(gst.aggregate_bytes), types.size_of(&program.types, gst.type))
+		for b in gst.aggregate_bytes {
+			testing.expect_value(t, b, u8(0))
+		}
+	}
+
+	garr_idx := find_global(&program, "garr")
+	testing.expect(t, garr_idx >= 0)
+	if garr_idx >= 0 {
+		garr := &program.globals[garr_idx]
+		testing.expect_value(t, len(garr.aggregate_bytes), 32)
+		for i in 0 ..< 16 {
+			testing.expect_value(t, garr.aggregate_bytes[i], u8(0))
+		}
+		testing.expect_value(t, len(garr.inits), 1)
+		testing.expect_value(t, garr.inits[0].kind, checked.Global_Init_Kind.String)
+		testing.expect_value(t, garr.inits[0].offset, 16)
+		testing.expect_value(t, string(garr.inits[0].bytes), "ok")
+	}
+
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	if mi >= 0 {
+		body := program.procs[mi].stmts
+		testing.expect_value(t, body[0].expr.kind, checked.Expr_Kind.Nil_Literal)
+		// Nil was coerced to the declared pointer type.
+		testing.expect_value(t, body[0].expr.type, program.procs[mi].locals[0].type)
+		testing.expect_value(t, types.kind_of(&program.types, program.procs[mi].locals[0].type), types.Kind.Pointer)
+	}
+}
+
+@(test)
+test_check_nil_literal_errors :: proc(t: ^testing.T) {
+	cases := []struct {
+		text: string,
+		needle: string,
+	}{
+		{`package main
+main :: proc() { x := nil }`, "cannot infer type"},
+		{`package main
+main :: proc() { x: int = nil }`, "cannot initialize 'x' of type int"},
+		{`package main
+main :: proc() { a, b := nil, nil }`, "cannot infer type"},
+		{`package main
+main :: proc() { nil }`, "expected a statement"},
+		{`package main
+main :: proc() { if nil == 1 {} }`, "cannot compare 'nil' with int"},
+		{`package main
+main :: proc() { p: ^int = nil; if nil == nil {} }`, "cannot compare two untyped"},
+		{`package main
+main :: proc() { p: ^int = nil; if p < nil {} }`, "ordered comparisons"},
+		{`package main
+f :: proc(x: int) {}
+main :: proc() { f(nil) }`, "argument 1"},
+		{`package main
+f :: proc() -> int { return nil }
+main :: proc() {}`, "cannot return value"},
+		{`package main
+S :: struct { x: int }
+main :: proc() { s := S{x = nil} }`, "field"},
+		{`package main
+g: int = nil
+main :: proc() {}`, "cannot initialize global 'g' of type int with 'nil'"},
+		{`package main
+g := nil
+main :: proc() {}`, "cannot infer type for global 'g'"},
+	}
+	for tc in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, tc.text, &d)
+		testing.expect(t, !p_ok, tc.needle)
+		checked.destroy_program(&p)
+		found := false
+		for item in d.items {
+			if len(item.message) >= len(tc.needle) {
+				for i in 0 ..< len(item.message) - len(tc.needle) + 1 {
+					if item.message[i:i + len(tc.needle)] == tc.needle {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			testing.expectf(t, false, "missing diagnostic containing %q", tc.needle)
+		}
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}

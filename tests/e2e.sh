@@ -2556,6 +2556,50 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run nil_locals_and_globals 42 'package main
+G: ^int = nil
+GS: string = nil
+GSL: []int = nil
+main :: proc() -> int {
+	p: ^int = nil
+	s: string = nil
+	sl: []int = nil
+	c: cstring = nil
+	if p != nil || s != nil || sl != nil || c != nil { return 1 }
+	x := 41
+	p = &x
+	p^ += 1
+	if p == nil || x != 42 { return 2 }
+	backing := [2]int{10, 20}
+	sl = backing[:]
+	if sl == nil || len(sl) != 2 || sl[1] != 20 { return 3 }
+	s = "ok"
+	if s == nil || s != "ok" { return 4 }
+	if G != nil || GS != nil || GSL != nil { return 5 }
+	p = nil
+	s = nil
+	sl = nil
+	if p != nil || s != nil || sl != nil { return 6 }
+	return 42
+}'
+
+build_and_run nil_aggregates_and_params 42 'package main
+P :: struct { p: ^int, s: string, sl: []int }
+GP: P = P{nil, nil, nil}
+is_nil_ptr :: proc(p: ^int) -> bool { return p == nil }
+is_nil_slice :: proc(sl: []int) -> bool { return sl == nil }
+is_nil_string :: proc(s: string) -> bool { return s == nil }
+main :: proc() -> int {
+	gp := GP
+	if gp.p != nil || gp.s != nil || gp.sl != nil { return 1 }
+	p := P{nil, nil, nil}
+	if p.p != nil || p.s != nil || p.sl != nil { return 2 }
+	if !is_nil_ptr(nil) || !is_nil_slice(nil) || !is_nil_string(nil) { return 3 }
+	x := 5
+	if is_nil_ptr(&x) || is_nil_string("hi") { return 4 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

@@ -1708,6 +1708,12 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		node^ = ast.Expr{kind = .Bool_Literal, pos = tok.pos, bool_value = tok.kind == .Kw_True}
 		return node, true
 
+	case .Kw_Nil:
+		advance(p)
+		node := new(ast.Expr)
+		node^ = ast.Expr{kind = .Nil_Literal, pos = tok.pos}
+		return node, true
+
 	case .String_Lit:
 		advance(p)
 		bytes, bytes_ok := decode_string_literal(p, file, tok)
