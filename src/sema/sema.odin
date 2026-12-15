@@ -724,6 +724,15 @@ const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) 
 
 @(private)
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
+	if e.kind == .Set_Literal && env.expected_type != types.INVALID {
+		ek_sl := types.kind_of(env.tt, env.expected_type)
+		if ek_sl == .Struct || ek_sl == .Array {
+			copy_sl := new(ast.Expr)
+			copy_sl^ = e^
+			copy_sl.kind = .Struct_Literal if ek_sl == .Struct else .Array_Literal
+			return const_eval_expr(env, copy_sl, allow_i64_min_magnitude)
+		}
+	}
 	#partial switch e.kind {
 	case .Int_Literal:
 		_ = allow_i64_min_magnitude
@@ -1840,6 +1849,12 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			if arr_type_ac == types.INVALID && env.expected_type != types.INVALID && types.kind_of(env.tt, env.expected_type) == .Array {
 				arr_type_ac = env.expected_type
 			}
+			if arr_type_ac != types.INVALID && types.kind_of(env.tt, arr_type_ac) == .Struct {
+				copy_sa := new(ast.Expr)
+				copy_sa^ = e^
+				copy_sa.kind = .Struct_Literal
+				return const_eval_expr(env, copy_sa, allow_i64_min_magnitude)
+			}
 			if arr_type_ac != types.INVALID && types.kind_of(env.tt, arr_type_ac) == .Array {
 				info_ac := types.info_of(env.tt, arr_type_ac)
 				buf_ac := make([]u8, types.size_of(env.tt, arr_type_ac))
@@ -1936,9 +1951,13 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				if kn_sc != "" { keyed_sc = true; break }
 			}
 			for arg_sc, i_sc in e.args {
-				fi_sc := i_sc if keyed_sc else -1
-				if keyed_sc {
-					kn2_sc := e.arg_names[i_sc] if i_sc < len(e.arg_names) else ""
+				fi_sc := i_sc
+				kn2_sc := e.arg_names[i_sc] if i_sc < len(e.arg_names) else ""
+				if kn2_sc == "" && i_sc < len(e.key_exprs) && e.key_exprs[i_sc] != nil && e.key_exprs[i_sc].kind == .Ident {
+					kn2_sc = e.key_exprs[i_sc].name
+				}
+				if kn2_sc != "" {
+					fi_sc = -1
 					for field_sc, fj_sc in data_ac.fields {
 						if field_sc.name == kn2_sc { fi_sc = fj_sc; break }
 					}
@@ -2001,7 +2020,11 @@ write_const_value_bytes :: proc(tt: ^types.Table, dst: []u8, off: int, v: Const_
 		return true
 	}
 	if k == .F64 {
-		write_le_int(dst, off, 8, transmute(u64)v.float_value)
+		if size == 4 {
+			write_le_int(dst, off, 4, u64(transmute(u32)f32(v.float_value)))
+		} else {
+			write_le_int(dst, off, 8, transmute(u64)v.float_value)
+		}
 		return true
 	}
 	if k == .String {

@@ -2978,6 +2978,9 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	src := types.kind_of(tt, expr.left.type)
 	dst := types.kind_of(tt, expr.type)
 	emit_expr(p, expr.left)
+	if expr.type == expr.left.type {
+		return
+	}
 	if (dst == .Pointer || dst == .Multi_Pointer) && (src == .Pointer || src == .Multi_Pointer || src == .Rawptr) {
 		return
 	}
@@ -3622,6 +3625,33 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		{
 			tt := &p.m.program.types
 			left_call := expr.left
+			if left_call.kind != .Call && left_call.kind != .Make && left_call.kind != .Overflow_Op && left_call.kind != .Type_Assert && left_call.kind != .Atomic {
+				emit_expr(p, left_call)
+				test_r64_r64(e, .RAX, .RAX)
+				ok_label_b := new_label(p)
+				emit_jcc(p, .NE, ok_label_b)
+				if expr.kind == .Or_Return {
+					err_temp_off_b := alloc_temp(p, 8)
+					xor_r32_r32(e, .RAX, .RAX)
+					mov_m64_r64(e, .RBP, -i32(err_temp_off_b), .RAX)
+					emit_or_return_error(p, types.BOOL, expr.or_index, err_temp_off_b)
+				} else if expr.kind == .Or_Break {
+					assert(len(p.loops) > 0)
+					target_b := p.loops[len(p.loops) - 1]
+					emit_defers_above(p, target_b.defer_mark)
+					emit_jmp(p, target_b.break_label)
+				} else {
+					idx_b := len(p.loops) - 1
+					for idx_b >= 0 && p.loops[idx_b].is_switch {
+						idx_b -= 1
+					}
+					assert(idx_b >= 0)
+					target_b2 := p.loops[idx_b]
+					emit_defers_above(p, target_b2.defer_mark)
+					emit_jmp(p, target_b2.continue_label)
+				}
+				bind_label(p, ok_label_b)
+			} else {
 			nret := 1
 			if left_call.callee >= 0 {
 				nret = len(p.m.program.procs[left_call.callee].returns)
@@ -3695,6 +3725,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 		}
 
+			}
 	case .Or_Else:
 		{
 			tt := &p.m.program.types
