@@ -181,7 +181,11 @@ Program :: struct {
 	enum_names: map[int][]string,
 	enum_values: map[int][]u64,
 	procs: [dynamic]Procedure,
+	proc_first_by_name: map[string]int,
+	proc_count_by_name: map[string]int,
+	proc_base_index: map[string]int,
 	globals: [dynamic]Global,
+	global_index: map[string]int,
 	foreign_lib_specs: [dynamic]string,
 }
 
@@ -220,6 +224,10 @@ destroy_program :: proc(program: ^Program) {
 		destroy_procedure(&p)
 	}
 	delete(program.procs)
+	if program.proc_first_by_name != nil { delete(program.proc_first_by_name) }
+	if program.proc_count_by_name != nil { delete(program.proc_count_by_name) }
+	if program.proc_base_index != nil { delete(program.proc_base_index) }
+	if program.global_index != nil { delete(program.global_index) }
 	for &g in program.globals {
 		if g.string_bytes != nil {
 			delete(g.string_bytes)

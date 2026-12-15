@@ -200,8 +200,16 @@ find_enum_member :: proc(tt: ^types.Table, enums: ^[dynamic]Enum_Info, id: types
 }
 
 @(private)
+When_Nested_Group :: struct {
+	gname: string,
+	cond: ^ast.Expr,
+	candidates: [dynamic]^ast.Const_Decl,
+}
+
 Const_Env :: struct {
 	entries: [dynamic]Const_Entry,
+	entry_index: map[string]int,
+	when_nested_groups: [dynamic]When_Nested_Group,
 	global_consts: map[string]Const_Value,
 	// Allocations produced while folding constant string concatenations.
 	owned_strings: [dynamic][]u8,
@@ -214,6 +222,12 @@ Const_Env :: struct {
 
 @(private)
 find_const :: proc(env: ^Const_Env, name: string) -> int {
+	if env.entry_index != nil {
+		if idx, ok := env.entry_index[name]; ok {
+			return idx
+		}
+		return -1
+	}
 	for i in 0 ..< len(env.entries) {
 		if env.entries[i].decl.name == name {
 			return i
@@ -223,7 +237,22 @@ find_const :: proc(env: ^Const_Env, name: string) -> int {
 }
 
 @(private)
+register_global_index :: proc(program: ^checked.Program, name: string, idx: int) {
+	if program.global_index == nil {
+		program.global_index = make(map[string]int)
+	}
+	if _, exists := program.global_index[name]; !exists {
+		program.global_index[name] = idx
+	}
+}
+
 find_global :: proc(program: ^checked.Program, name: string) -> int {
+	if program.global_index != nil {
+		if idx, ok := program.global_index[name]; ok {
+			return idx
+		}
+		return -1
+	}
 	for i in 0 ..< len(program.globals) {
 		if program.globals[i].name == name {
 			return i
@@ -914,7 +943,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 					return Const_Value{type = proc_type_id_for_checked_proc(env.tt, &env.program.procs[pi2]), int_value = u64(pi2)}, true
 				}
 			}
-			if strings_contains(e.name, "__builtin$") {
+			if is_builtin_name(e.name) {
 				return Const_Value{type = types.INVALID, int_value = 0}, true
 			}
 			if tn_ce2, tn_ce2_ok := type_id_from_name(env.tt, e.name); tn_ce2_ok {
@@ -1476,7 +1505,8 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		if e.name == "" && e.left != nil {
 			e.name = e.left.name
 		}
-		if (call_base_name(e.name) == "len" || call_base_name(e.name) == "cap") && len(e.args) == 1 {
+		ce_cb := call_base_name(e.name)
+		if (ce_cb == "len" || ce_cb == "cap") && len(e.args) == 1 {
 			arg_ln := e.args[0]
 			callee_ln := ""
 			if arg_ln.kind == .Deref && arg_ln.left != nil && arg_ln.left.kind == .Call {
@@ -1513,14 +1543,14 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				}
 			}
 		}
-		if call_base_name(e.name) == "type_of" && len(e.args) == 1 {
+		if ce_cb == "type_of" && len(e.args) == 1 {
 			tid_to, tid_to_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_of")
 			if !tid_to_ok {
 				return {}, false
 			}
 			return Const_Value{type = types.TYPEID, int_value = u64(tid_to)}, true
 		}
-		if call_base_name(e.name) == "offset_of_by_string" && len(e.args) == 2 {
+		if ce_cb == "offset_of_by_string" && len(e.args) == 2 {
 			tid_os, tid_os_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "offset_of_by_string")
 			if !tid_os_ok {
 				return {}, false
@@ -1543,7 +1573,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			return const_eval_expr(env, e.args[0], false)
 		}
-		if call_base_name(e.name) == "cstring" && len(e.args) == 1 {
+		if ce_cb == "cstring" && len(e.args) == 1 {
 			inner_tc2, inner_tc2_ok := const_eval_expr(env, e.args[0], false)
 			if !inner_tc2_ok {
 				return {}, false
@@ -1638,8 +1668,8 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			return Const_Value{type = types.INT, int_value = value}, true
 		}
-		if call_base_name(e.name) == "log2" || call_base_name(e.name) == "constant_log2" {
-			is_const_log2 := call_base_name(e.name) == "constant_log2"
+		if ce_cb == "log2" || ce_cb == "constant_log2" {
+			is_const_log2 := ce_cb == "constant_log2"
 			if !is_const_log2 {
 				if ci := find_const(env, e.name); ci >= 0 {
 					decl_expr := env.entries[ci].decl.expr
@@ -1660,7 +1690,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					return Const_Value{type = types.INT, int_value = res}, true
 				}
 			}
-			if call_base_name(e.name) == "log2" && len(e.args) == 1 {
+			if ce_cb == "log2" && len(e.args) == 1 {
 				av, av_ok := const_eval_expr(env, e.args[0], false)
 				if av_ok && types.is_integer(env.tt, av.type) {
 					v := av.int_value
@@ -1673,24 +1703,24 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				}
 			}
 		}
-		if call_base_name(e.name) == "type_elem_type" && len(e.args) == 1 {
+		if ce_cb == "type_elem_type" && len(e.args) == 1 {
 			te_id, te_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_elem_type")
 			if !te_ok {
 				return {}, false
 			}
 			return Const_Value{type = types.TYPEID, int_value = u64(types.elem_of(env.tt, te_id))}, true
 		}
-		if (len(call_base_name(e.name)) >= 8 && call_base_name(e.name)[:8] == "type_is_") && len(e.args) == 1 {
+		if (len(ce_cb) >= 8 && ce_cb[:8] == "type_is_") && len(e.args) == 1 {
 			ti_id, ti_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_is")
 			if !ti_ok {
 				return {}, false
 			}
-			return Const_Value{type = types.BOOL, bool_value = type_is_predicate(env.tt, call_base_name(e.name), ti_id)}, true
+			return Const_Value{type = types.BOOL, bool_value = type_is_predicate(env.tt, ce_cb, ti_id)}, true
 		}
-		if call_base_name(e.name) == "has_target_feature" && len(e.args) == 1 && e.args[0].kind == .String_Literal {
+		if ce_cb == "has_target_feature" && len(e.args) == 1 && e.args[0].kind == .String_Literal {
 			return Const_Value{type = types.BOOL, bool_value = target_feature_present(string(e.args[0].string_bytes))}, true
 		}
-		if call_base_name(e.name) == "type_bit_set_underlying_type" && len(e.args) == 1 {
+		if ce_cb == "type_bit_set_underlying_type" && len(e.args) == 1 {
 			tu_id, tu_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_bit_set_underlying_type")
 			if !tu_ok {
 				return {}, false
@@ -1703,8 +1733,8 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			return Const_Value{type = types.TYPEID, int_value = u64(under_tu2)}, true
 		}
-		if (call_base_name(e.name) == "min" || call_base_name(e.name) == "max") && len(e.args) >= 1 {
-			is_max_ce := call_base_name(e.name) == "max"
+		if (ce_cb == "min" || ce_cb == "max") && len(e.args) >= 1 {
+			is_max_ce := ce_cb == "max"
 			if len(e.args) == 1 {
 				scratch_mm2: diag.List
 				tid_mm2, tid_mm2_ok := resolve_type_arg(env.tt, e.args[0], &scratch_mm2, e.name)
@@ -3080,7 +3110,88 @@ Proc_Group_Info :: struct {
 	members: [dynamic]int,
 }
 
+Reach_State :: struct {
+	needed: []bool,
+	queue: [dynamic]int,
+	ast_of_proc: []int,
+}
+
+@(private)
+reach_mark_proc :: proc(st: ^Reach_State, checked_idx: int) {
+	if st == nil || checked_idx < 0 || checked_idx >= len(st.ast_of_proc) {
+		return
+	}
+	ai := st.ast_of_proc[checked_idx]
+	if ai >= 0 && ai < len(st.needed) && !st.needed[ai] {
+		st.needed[ai] = true
+		append(&st.queue, ai)
+	}
+}
+
+@(private)
+reach_collect_expr :: proc(e: ^checked.Expr, st: ^Reach_State) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Call || e.kind == .Proc_Value {
+		reach_mark_proc(st, e.callee)
+	}
+	reach_collect_expr(e.left, st)
+	reach_collect_expr(e.right, st)
+	reach_collect_expr(e.low, st)
+	reach_collect_expr(e.high, st)
+	for a in e.args {
+		reach_collect_expr(a, st)
+	}
+}
+
+@(private)
+reach_collect_stmt :: proc(s: ^checked.Stmt, st: ^Reach_State) {
+	if s == nil {
+		return
+	}
+	reach_collect_expr(s.lhs, st)
+	for le in s.lhs_list {
+		reach_collect_expr(le, st)
+	}
+	reach_collect_expr(s.expr, st)
+	for ee in s.exprs {
+		reach_collect_expr(ee, st)
+	}
+	reach_collect_expr(s.cond, st)
+	reach_collect_expr(s.switch_base, st)
+	reach_collect_stmt(s.init, st)
+	reach_collect_stmt(s.post, st)
+	for child in s.body {
+		reach_collect_stmt(child, st)
+	}
+	for child in s.else_body {
+		reach_collect_stmt(child, st)
+	}
+	for &c in s.cases {
+		for v in c.values {
+			reach_collect_expr(v, st)
+		}
+		for child in c.body {
+			reach_collect_stmt(child, st)
+		}
+	}
+}
+
+@(private)
+reach_collect_stmts :: proc(stmts: []^checked.Stmt, st: ^Reach_State) {
+	for s in stmts {
+		reach_collect_stmt(s, st)
+	}
+}
+
 Checker :: struct {
+	reach: ^Reach_State,
+	template_index: map[string]int,
+	template_index_count: int,
+	template_by_base: map[string]int,
+	group_by_name: map[string]int,
+	group_by_base: map[string]int,
 	program: ^checked.Program,
 	procedure: ^checked.Procedure,
 	procedure_index: int,
@@ -3122,7 +3233,7 @@ same_base_name :: proc(a, b: string) -> bool {
 	return call_base_name(a) == call_base_name(b)
 }
 
-call_base_name :: proc(name: string) -> string {
+call_base_name :: proc(name: string) -> string #no_bounds_check {
 	for i := len(name) - 1; i >= 0; i -= 1 {
 		if name[i] == '$' {
 			return name[i + 1:]
@@ -3131,7 +3242,37 @@ call_base_name :: proc(name: string) -> string {
 	return name
 }
 
+register_proc_index :: proc(program: ^checked.Program, name: string, idx: int) {
+	if program.proc_first_by_name == nil {
+		program.proc_first_by_name = make(map[string]int)
+		program.proc_count_by_name = make(map[string]int)
+	}
+	if _, exists := program.proc_first_by_name[name]; !exists {
+		program.proc_first_by_name[name] = idx
+	}
+	if c, exists := program.proc_count_by_name[name]; exists {
+		program.proc_count_by_name[name] = c + 1
+	} else {
+		program.proc_count_by_name[name] = 1
+	}
+	if program.proc_base_index == nil {
+		program.proc_base_index = make(map[string]int)
+	}
+	base := call_base_name(name)
+	if _, exists := program.proc_base_index[base]; exists {
+		program.proc_base_index[base] = -1
+	} else {
+		program.proc_base_index[base] = idx
+	}
+}
+
 find_proc :: proc(program: ^checked.Program, name: string) -> int {
+	if program.proc_first_by_name != nil {
+		if idx, ok := program.proc_first_by_name[name]; ok {
+			return idx
+		}
+		return -1
+	}
 	for i in 0 ..< len(program.procs) {
 		if program.procs[i].name == name {
 			return i
@@ -3142,6 +3283,12 @@ find_proc :: proc(program: ^checked.Program, name: string) -> int {
 
 @(private)
 count_procs_named :: proc(program: ^checked.Program, name: string) -> int {
+	if program.proc_count_by_name != nil {
+		if c, ok := program.proc_count_by_name[name]; ok {
+			return c
+		}
+		return 0
+	}
 	n := 0
 	for &pd in program.procs {
 		if pd.name == name {
@@ -3307,9 +3454,56 @@ find_generic_template :: proc(c: ^Checker, name: string) -> int {
 	if c.templates == nil {
 		return -1
 	}
-	for t, i in c.templates^ {
-		if t.decl.name == name {
-			return i
+	if c.template_index == nil || c.template_index_count != len(c.templates^) {
+		if c.template_index == nil {
+			c.template_index = make(map[string]int)
+		} else {
+			clear(&c.template_index)
+		}
+		if c.template_by_base == nil {
+			c.template_by_base = make(map[string]int)
+		} else {
+			clear(&c.template_by_base)
+		}
+		for t, i in c.templates^ {
+			if _, exists := c.template_index[t.decl.name]; !exists {
+				c.template_index[t.decl.name] = i
+			}
+			base_t := call_base_name(t.decl.name)
+			if _, exists_b := c.template_by_base[base_t]; !exists_b {
+				c.template_by_base[base_t] = i
+			}
+		}
+		c.template_index_count = len(c.templates^)
+	}
+	if idx, ok := c.template_index[name]; ok {
+		return idx
+	}
+	return -1
+}
+
+find_proc_group_index :: proc(c: ^Checker, name: string, has_dollar: bool) -> int {
+	if c.proc_groups == nil {
+		return -1
+	}
+	if c.group_by_name != nil {
+		if has_dollar {
+			if idx, ok := c.group_by_name[name]; ok {
+				return idx
+			}
+			return -1
+		}
+		if idx, ok := c.group_by_base[name]; ok {
+			if idx >= 0 {
+				return idx
+			}
+		} else {
+			return -1
+		}
+	}
+	for &g, gi in c.proc_groups^ {
+		if g.name == name || (!has_dollar && same_base_name(g.name, name)) {
+			return gi
 		}
 	}
 	return -1
@@ -3335,17 +3529,19 @@ runtime_name_prefix :: proc(c: ^Checker) -> string {
 }
 
 has_runtime_template_base :: proc(c: ^Checker, name: string) -> bool {
-	if c.templates == nil || strings_contains(name, "$") {
+	if c.templates == nil || has_dollar_name(name) {
 		return false
 	}
 	rp_ht := runtime_name_prefix(c)
 	if rp_ht == "" {
 		return false
 	}
-	for t in c.templates^ {
-		tdn := t.decl.name
-		if len(tdn) > len(rp_ht) && tdn[:len(rp_ht)] == rp_ht && same_base_name(tdn, name) {
-			return true
+	if _ = find_generic_template(c, name); c.template_by_base != nil {
+		if ti, ok := c.template_by_base[name]; ok {
+			tdn := c.templates^[ti].decl.name
+			if len(tdn) > len(rp_ht) && tdn[:len(rp_ht)] == rp_ht {
+				return true
+			}
 		}
 	}
 	return false
@@ -3712,6 +3908,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	}
 	new_idx := len(c.program.procs)
 	append(&c.program.procs, cp)
+	register_proc_index(c.program, mangled_name, new_idx)
 	bounds_copy := make([]types.ID, len(bounds_in))
 	copy(bounds_copy, bounds_in)
 	int_bounds_copy := make([]Int_Bound, len(int_bounds_in))
@@ -3751,50 +3948,20 @@ if rc_ok_fc {
 	}
 	// Select when-branch nested const aliases for this instantiation.
 	if c.const_env != nil {
-		for entry_g, ei_g in c.const_env.entries {
-			_ = ei_g
-			if entry_g.decl.when_cond == nil {
-				continue
-			}
-			gname := entry_g.decl.name
-			base_name_g, base_ok_g := nested_base_name(gname)
-			if !base_ok_g {
-				continue
-			}
-			// Only act on the first entry of each group.
-			is_first_g := true
-			for &other_g in c.const_env.entries {
-				if other_g.decl.name == gname { break }
-				oname := other_g.decl.name
-				obase_g, obase_ok_g := nested_base_name(oname)
-				if obase_ok_g && obase_g == base_name_g && other_g.decl.when_cond == entry_g.decl.when_cond {
-					is_first_g = false
-					break
-				}
-			}
-			if !is_first_g {
-				continue
-			}
+		for &grp_g in c.const_env.when_nested_groups {
 			selected_g: ^ast.Const_Decl = nil
-			for &cand_g in c.const_env.entries {
-				cname := cand_g.decl.name
-				cbase_g, cbase_ok_g := nested_base_name(cname)
-				if !cbase_ok_g || cbase_g != base_name_g || cand_g.decl.when_cond != entry_g.decl.when_cond {
-					continue
-				}
-				if cand_g.decl.when_cond == nil {
-					selected_g = cand_g.decl
+			for cand_g in grp_g.candidates {
+				if cand_g.when_cond == nil {
+					selected_g = cand_g
 					break
 				}
 				saved_nd_g := len(c.diags.items)
-				cv_g, cv_g_ok := const_eval_expr(c.const_env, cand_g.decl.when_cond, false)
-				if cand_g.decl.when_cond.kind == .Binary {
-				}
+				cv_g, cv_g_ok := const_eval_expr(c.const_env, cand_g.when_cond, false)
 				resize(&c.diags.items, saved_nd_g)
 				if cv_g_ok && cv_g.type == types.BOOL {
-					taken_g := cv_g.bool_value != cand_g.decl.when_neg
+					taken_g := cv_g.bool_value != cand_g.when_neg
 					if taken_g {
-						selected_g = cand_g.decl
+						selected_g = cand_g
 						break
 					}
 				}
@@ -3805,7 +3972,7 @@ if rc_ok_fc {
 					if tt.aliases == nil {
 						tt.aliases = make(map[string]int)
 					}
-					tt.aliases[gname] = int(tid_g)
+					tt.aliases[grp_g.gname] = int(tid_g)
 				}
 				diag.destroy(&scratch_g)
 			}
@@ -3847,6 +4014,9 @@ if rc_ok_fc {
 	if c.ok && len(c.procedure.returns) > 1 && !sequence_always_returns(c.procedure.stmts[:]) {
 		diag.add(c.diags, decl.end_pos, "missing return statement in procedure '%s'", decl.name)
 		c.ok = false
+	}
+	if c.reach != nil && new_idx < len(c.program.procs) {
+		reach_collect_stmts(c.program.procs[new_idx].stmts[:], c.reach)
 	}
 	inner_ok := c.ok
 	for len(c.scopes.marks) > 0 {
@@ -4393,7 +4563,7 @@ type_expr_has_single_upper_unresolved :: proc(tt: ^types.Table, te: ^ast.Type_Ex
 }
 
 @(private)
-nested_base_name :: proc(name: string) -> (string, bool) {
+nested_base_name :: proc(name: string) -> (string, bool) #no_bounds_check {
 	first_dollar := -1
 	for gi := 0; gi < len(name); gi += 1 {
 		if name[gi] == '$' { first_dollar = gi; break }
@@ -4403,7 +4573,7 @@ nested_base_name :: proc(name: string) -> (string, bool) {
 	}
 	nested_at := -1
 	for gi := first_dollar; gi + 7 <= len(name); gi += 1 {
-		if name[gi:gi+7] == "$nested" { nested_at = gi; break }
+		if name[gi] == '$' && name[gi+1] == 'n' && name[gi+2] == 'e' && name[gi+3] == 's' && name[gi+4] == 't' && name[gi+5] == 'e' && name[gi+6] == 'd' { nested_at = gi; break }
 	}
 	if nested_at < 0 {
 		return "", false
@@ -4414,9 +4584,9 @@ nested_base_name :: proc(name: string) -> (string, bool) {
 	return name[first_dollar+1:nested_at], true
 }
 
-is_nested_decl_name :: proc(name: string) -> bool {
+is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
 	for ci := 0; ci + 7 <= len(name); ci += 1 {
-		if name[ci:ci + 7] == "$nested" {
+		if name[ci] == '$' && name[ci+1] == 'n' && name[ci+2] == 'e' && name[ci+3] == 's' && name[ci+4] == 't' && name[ci+5] == 'e' && name[ci+6] == 'd' {
 			return true
 		}
 	}
@@ -6036,7 +6206,9 @@ new_stmt :: proc(c: ^Checker, kind: checked.Stmt_Kind, pos: int) -> ^checked.Stm
 register_static_local :: proc(c: ^Checker, index: int, local_name: string, type: types.ID, pos: int) -> int {
 	gi := len(c.program.globals)
 	gname := fmt.aprintf("__odinc_static_%d_%s", gi, local_name)
+	glob_index := len(c.program.globals)
 	append(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true})
+	register_global_index(c.program, gname, glob_index)
 	c.procedure.locals[index].is_static = true
 	if c.static_globals == nil {
 		c.static_globals = make(map[int]int)
@@ -8861,7 +9033,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		if e.left != nil && e.left.kind == .Ident && c.const_env != nil {
 			if ci_al := find_const(c.const_env, e.left.name); ci_al >= 0 {
 				decl_al := c.const_env.entries[ci_al].decl
-				if decl_al.expr != nil && decl_al.expr.kind == .Ident && strings_contains(decl_al.expr.name, "__builtin$") {
+				if decl_al.expr != nil && decl_al.expr.kind == .Ident && is_builtin_name(decl_al.expr.name) {
 					e.name = decl_al.expr.name
 					e.left = nil
 				}
@@ -8884,7 +9056,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					if e.left != nil || e.name == ci_bs_name {
 						cur_bs := decl_bs.expr.name
 						for hop_bs in 0 ..< 4 {
-							if find_generic_template(c, cur_bs) >= 0 || find_proc(c.program, cur_bs) >= 0 || strings_contains(cur_bs, "__builtin$") {
+							if find_generic_template(c, cur_bs) >= 0 || find_proc(c.program, cur_bs) >= 0 || is_builtin_name(cur_bs) {
 								e.name = cur_bs
 								e.left = nil
 								break
@@ -8929,7 +9101,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			case "make", "make_slice", "new", "transmute", "size_of", "align_of", "offset_of", "typeid_of", "syscall", "raw_data", "mem_copy", "mem_zero", "mem_move", "mem_compare", "type_info_of", "type_info_base", "type_base_info":
 				is_intrinsic_left = true
 			}
-			if strings_contains(e.left.name, "__builtin$") {
+			if is_builtin_name(e.left.name) {
 				is_intrinsic_left = true
 			}
 			if find_generic_template(c, e.left.name) >= 0 || (is_intrinsic_left && scopes_lookup(&c.scopes, e.left.name) < 0) {
@@ -8972,7 +9144,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				return check_indirect_call(c, e, callee_expr, allow_multi)
 			}
 		}
-		if strings_contains(e.name, "__builtin$") {
+		if is_builtin_name(e.name) {
 			bn_br := call_base_name(e.name)
 			if bn_br == "resize" || bn_br == "shrink" || bn_br == "reserve" {
 				rp_br := runtime_name_prefix(c)
@@ -8985,7 +9157,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 						}
 					}
-					if strings_contains(e.name, "__builtin$") && c.templates != nil {
+					if is_builtin_name(e.name) && c.templates != nil {
 						for t_br in c.templates^ {
 							tdn_br := t_br.decl.name
 							if len(tdn_br) > len(rp_br) && tdn_br[:len(rp_br)] == rp_br && same_base_name(tdn_br, bn_br) {
@@ -8997,41 +9169,43 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			}
 		}
+		call_cb := call_base_name(e.name)
+		call_has_dollar := has_dollar_name(e.name)
+		call_is_builtin := is_builtin_name(e.name)
 		callee_index := -1
 		generic_resolved := false
 		has_group_templates := false
-		if c.proc_groups != nil {
-			for &g in c.proc_groups^ {
-				if g.name == e.name || (!strings_contains(e.name, "$") && same_base_name(g.name, e.name)) {
-					for gm in g.members {
-						if gm < 0 {
-							has_group_templates = true
-						}
-					}
+		if gidx_gt := find_proc_group_index(c, e.name, call_has_dollar); gidx_gt >= 0 {
+			for gm in c.proc_groups^[gidx_gt].members {
+				if gm < 0 {
+					has_group_templates = true
 				}
 			}
 		}
-		if e.left == nil && !strings_contains(e.name, "__builtin$") && (find_generic_template(c, e.name) >= 0 || has_group_templates || (find_proc(c.program, e.name) < 0 && has_runtime_template_base(c, e.name))) {
+		if e.left == nil && !call_is_builtin && (find_generic_template(c, e.name) >= 0 || has_group_templates || (find_proc(c.program, e.name) < 0 && has_runtime_template_base(c, e.name))) {
 			// Try each same-name template (or proc-group template member); first successful inference wins.
 			best_tidx := -1
 			best_bounds: []types.ID = nil
 			best_int_bounds: []Int_Bound = nil
 			cand_tidxs := make([dynamic]int, 0, 4)
 			defer delete(cand_tidxs)
-			for tidx2 in 0 ..< len(c.templates^) {
-				tdn := c.templates^[tidx2].decl.name
-				if tdn == e.name || (!strings_contains(e.name, "$") && runtime_name_prefix(c) != "" && len(tdn) > len(runtime_name_prefix(c)) && tdn[:len(runtime_name_prefix(c))] == runtime_name_prefix(c) && same_base_name(tdn, e.name)) {
-					append(&cand_tidxs, tidx2)
+			if call_has_dollar {
+				if tidx_ex := find_generic_template(c, e.name); tidx_ex >= 0 {
+					append(&cand_tidxs, tidx_ex)
+				}
+			} else {
+				rp_cd := runtime_name_prefix(c)
+				for tidx2 in 0 ..< len(c.templates^) {
+					tdn := c.templates^[tidx2].decl.name
+					if tdn == e.name || (rp_cd != "" && len(tdn) > len(rp_cd) && tdn[:len(rp_cd)] == rp_cd && same_base_name(tdn, e.name)) {
+						append(&cand_tidxs, tidx2)
+					}
 				}
 			}
-			if c.proc_groups != nil {
-				for &g in c.proc_groups^ {
-					if g.name == e.name || (!strings_contains(e.name, "$") && same_base_name(g.name, e.name)) {
-						for gm in g.members {
-							if gm < 0 {
-								append(&cand_tidxs, -gm - 1)
-							}
-						}
+			if gidx_cd := find_proc_group_index(c, e.name, call_has_dollar); gidx_cd >= 0 {
+				for gm in c.proc_groups^[gidx_cd].members {
+					if gm < 0 {
+						append(&cand_tidxs, -gm - 1)
 					}
 				}
 			}
@@ -9491,14 +9665,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			}
 			if best_tidx < 0 {
 				group_has_plain := false
-				if c.proc_groups != nil {
-					for &g2 in c.proc_groups^ {
-						if g2.name == e.name || (!strings_contains(e.name, "$") && same_base_name(g2.name, e.name)) {
-							for gm2 in g2.members {
-								if gm2 >= 0 {
-									group_has_plain = true
-								}
-							}
+				if gidx_gp := find_proc_group_index(c, e.name, call_has_dollar); gidx_gp >= 0 {
+					for gm2 in c.proc_groups^[gidx_gp].members {
+						if gm2 >= 0 {
+							group_has_plain = true
 						}
 					}
 				}
@@ -9547,27 +9717,30 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			}
 		}
 		group_members: [dynamic]int = nil
-		if c.proc_groups != nil {
-			for &g in c.proc_groups^ {
-				if g.name == e.name || (!strings_contains(e.name, "$") && same_base_name(g.name, e.name)) {
-					group_members = g.members
-					break
-				}
-			}
+		if gidx_gm := find_proc_group_index(c, e.name, call_has_dollar); gidx_gm >= 0 {
+			group_members = c.proc_groups^[gidx_gm].members
 		}
 		if !generic_resolved && group_members == nil {
 			callee_index = find_proc(c.program, e.name)
 			if callee_index < 0 {
-				match_count := 0
-				match_idx := -1
-				for pi2 in 0 ..< len(c.program.procs) {
-					if strings_contains(e.name, "$") && !strings_contains(e.name, "__builtin$") && !is_intrinsic_base_name(call_base_name(e.name)) && same_base_name(c.program.procs[pi2].name, e.name) {
-						match_count += 1
-						match_idx = pi2
+				if call_has_dollar && !call_is_builtin && !is_intrinsic_base_name(call_cb) {
+					if c.program.proc_base_index != nil {
+						if bidx, bok := c.program.proc_base_index[call_cb]; bok && bidx >= 0 {
+							callee_index = bidx
+						}
+					} else {
+						match_count := 0
+						match_idx := -1
+						for pi2 in 0 ..< len(c.program.procs) {
+							if same_base_name(c.program.procs[pi2].name, e.name) {
+								match_count += 1
+								match_idx = pi2
+							}
+						}
+						if match_count == 1 {
+							callee_index = match_idx
+						}
 					}
-				}
-				if match_count == 1 {
-					callee_index = match_idx
 				}
 			}
 		}
@@ -9701,7 +9874,7 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			}
 			}
 			if best < 0 && !skip_scoring {
-				cb := call_base_name(e.name)
+				cb := call_cb
 				if cb != "len" && cb != "cap" && cb != "syscall" && cb != "raw_data" && cb != "mem_copy" && cb != "mem_zero" && cb != "mem_move" && cb != "mem_compare" && cb != "type_info_of" {
 diag.add(c.diags, e.pos, "no overload of '%s' accepts %d argument(s) of the given types", e.name, len(e.args))
 					return nil
@@ -9733,7 +9906,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			out.int_value = u64(tid)
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "type_of" {
+		if callee_index < 0 && call_cb == "type_of" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'type_of' expects exactly 1 argument, got %d", len(e.args))
 				return nil
@@ -9759,7 +9932,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			out.int_value = u64(tid)
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "size_of" || call_base_name(e.name) == "align_of") && len(e.args) == 1 {
+		if callee_index < 0 && (call_cb == "size_of" || call_cb == "align_of") && len(e.args) == 1 {
 			arg_local_name := e.args[0].name
 			if arg_local_name == "" && e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Named {
 				arg_local_name = e.args[0].type_expr.name
@@ -9781,7 +9954,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 					out_sz2.kind = .Int_Literal
 					out_sz2.type = types.INT
 					out_sz2.pos = e.pos
-					if call_base_name(e.name) == "size_of" {
+					if call_cb == "size_of" {
 						out_sz2.int_value = u64(types.size_of(&c.program.types, ce_sz.type))
 					} else {
 						out_sz2.int_value = u64(types.align_of(&c.program.types, ce_sz.type))
@@ -9797,7 +9970,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 					out_sz.kind = .Int_Literal
 					out_sz.type = types.INT
 					out_sz.pos = e.pos
-					if call_base_name(e.name) == "size_of" {
+					if call_cb == "size_of" {
 						out_sz.int_value = u64(types.size_of(&c.program.types, lt_sz))
 					} else {
 						out_sz.int_value = u64(types.align_of(&c.program.types, lt_sz))
@@ -9806,7 +9979,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				}
 			}
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "size_of" || call_base_name(e.name) == "align_of") && len(e.args) == 1 && e.args[0].type_expr == nil {
+		if callee_index < 0 && (call_cb == "size_of" || call_cb == "align_of") && len(e.args) == 1 && e.args[0].type_expr == nil {
 			ce := check_expr(c, e.args[0], false)
 			if ce == nil {
 				return nil
@@ -9815,14 +9988,14 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			out.kind = .Int_Literal
 			out.type = types.INT
 			out.pos = e.pos
-			if call_base_name(e.name) == "size_of" {
+			if call_cb == "size_of" {
 				out.int_value = u64(types.size_of(&c.program.types, ce.type))
 			} else {
 				out.int_value = u64(types.align_of(&c.program.types, ce.type))
 			}
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "size_of" || call_base_name(e.name) == "align_of" || call_base_name(e.name) == "offset_of") {
+		if callee_index < 0 && (call_cb == "size_of" || call_cb == "align_of" || call_cb == "offset_of") {
 			value, value_ok := eval_type_query_intrinsic(&c.program.types, e, c.diags)
 			if !value_ok {
 				return nil
@@ -9834,7 +10007,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			out.int_value = value
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "transmute" {
+		if callee_index < 0 && call_cb == "transmute" {
 			if len(e.args) != 2 {
 				diag.add(c.diags, e.pos, "'transmute' expects exactly 2 arguments, got %d", len(e.args))
 				return nil
@@ -9934,7 +10107,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.left = msg
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "panic_contextless" {
+		if callee_index < 0 && call_cb == "panic_contextless" {
 			msg_text_pc := "panic"
 			msg_expr_pc: ^checked.Expr = nil
 			if len(e.args) > 0 {
@@ -9964,8 +10137,8 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out_pc2.left = lit_pc
 			return out_pc2
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "unreachable" || call_base_name(e.name) == "unimplemented" || call_base_name(e.name) == "unimplemented_contextless") {
-			msg_text := "unreachable" if call_base_name(e.name) == "unreachable" else "not yet implemented"
+		if callee_index < 0 && (call_cb == "unreachable" || call_cb == "unimplemented" || call_cb == "unimplemented_contextless") {
+			msg_text := "unreachable" if call_cb == "unreachable" else "not yet implemented"
 			for extra_a in e.args {
 				_ = check_expr(c, extra_a, false)
 			}
@@ -9982,7 +10155,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.left = lit
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "assert_contextless" || call_base_name(e.name) == "ensure" || call_base_name(e.name) == "ensure_contextless") {
+		if callee_index < 0 && (call_cb == "assert_contextless" || call_cb == "ensure" || call_cb == "ensure_contextless") {
 			if len(e.args) < 1 {
 				diag.add(c.diags, e.pos, "'%s' expects at least 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -10045,7 +10218,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.type = types.elem_of(&c.program.types, arg.type)
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "make" {
+		if callee_index < 0 && call_cb == "make" {
 			if len(e.args) < 1 || len(e.args) > 3 {
 				diag.add(c.diags, e.pos, "'make' expects a type and 0 to 2 size arguments, got %d", len(e.args))
 				return nil
@@ -10118,14 +10291,14 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			}
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "auto_cast" {
+		if callee_index < 0 && call_cb == "auto_cast" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'auto_cast' expects exactly 1 argument, got %d", len(e.args))
 				return nil
 			}
 			return check_expr(c, e.args[0], false)
 		}
-		if callee_index < 0 && call_base_name(e.name) == "make_slice" {
+		if callee_index < 0 && call_cb == "make_slice" {
 			if len(e.args) < 2 {
 				diag.add(c.diags, e.pos, "'make_slice' expects a type and a length argument")
 				return nil
@@ -10220,7 +10393,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.right = cap_checked
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "new" {
+		if callee_index < 0 && call_cb == "new" {
 			if len(e.args) < 1 || len(e.args) > 3 {
 				diag.add(c.diags, e.pos, "'new' expects a type argument and optional allocator/location arguments, got %d", len(e.args))
 				return nil
@@ -10306,8 +10479,8 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.args[0] = key
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "swizzle" || call_base_name(e.name) == "shuffle" || call_base_name(e.name) == "simd_swizzle" || call_base_name(e.name) == "simd_shuffle") {
-			is_swizzle := call_base_name(e.name) == "swizzle" || call_base_name(e.name) == "simd_swizzle"
+		if callee_index < 0 && (call_cb == "swizzle" || call_cb == "shuffle" || call_cb == "simd_swizzle" || call_cb == "simd_shuffle") {
+			is_swizzle := call_cb == "swizzle" || call_cb == "simd_swizzle"
 			min_args := 2 if is_swizzle else 3
 			if len(e.args) < min_args {
 				diag.add(c.diags, e.pos, "'%s' expects at least %d arguments, got %d", e.name, min_args, len(e.args))
@@ -10382,7 +10555,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			}
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "TEMP_ALLOCATOR_GUARD" {
+		if callee_index < 0 && call_cb == "TEMP_ALLOCATOR_GUARD" {
 			aid := types.find_by_suffix(&c.program.types, "$Allocator")
 			if aid == types.INVALID {
 				aid = types.find_named(&c.program.types, "Allocator")
@@ -10402,7 +10575,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.type = aid
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "type_soa_field_sizes" && len(e.args) == 1 {
+		if callee_index < 0 && call_cb == "type_soa_field_sizes" && len(e.args) == 1 {
 			scratch_sf: diag.List
 			tid_sf, tid_sf_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_sf, "type_soa_field_sizes")
 			diag.destroy(&scratch_sf)
@@ -10425,7 +10598,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out_sf
 			}
 		}
-		if callee_index < 0 && call_base_name(e.name) == "type_bit_set_underlying_type" && len(e.args) == 1 {
+		if callee_index < 0 && call_cb == "type_bit_set_underlying_type" && len(e.args) == 1 {
 			scratch_tu: diag.List
 			tid_tu, tid_tu_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_tu, "type_bit_set_underlying_type")
 			diag.destroy(&scratch_tu)
@@ -10445,7 +10618,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out
 			}
 		}
-		if callee_index < 0 && call_base_name(e.name) == "type_elem_type" && len(e.args) == 1 {
+		if callee_index < 0 && call_cb == "type_elem_type" && len(e.args) == 1 {
 			scratch_te: diag.List
 			tid_te, tid_te_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_te, "type_elem_type")
 			diag.destroy(&scratch_te)
@@ -10458,12 +10631,12 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out
 			}
 		}
-		if callee_index < 0 && (len(call_base_name(e.name)) >= 8 && call_base_name(e.name)[:8] == "type_is_") && len(e.args) == 1 {
+		if callee_index < 0 && (len(call_cb) >= 8 && call_cb[:8] == "type_is_") && len(e.args) == 1 {
 			scratch_ti: diag.List
 			tid_ti, tid_ti_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_ti, "type_is")
 			diag.destroy(&scratch_ti)
 			if tid_ti_ok {
-				res_ti := type_is_predicate(&c.program.types, call_base_name(e.name), tid_ti)
+				res_ti := type_is_predicate(&c.program.types, call_cb, tid_ti)
 				out := new_expr(c)
 				out.kind = .Bool_Literal
 				out.type = types.BOOL
@@ -10472,7 +10645,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out
 			}
 		}
-		if callee_index < 0 && call_base_name(e.name) == "has_target_feature" && len(e.args) == 1 && e.args[0].kind == .String_Literal {
+		if callee_index < 0 && call_cb == "has_target_feature" && len(e.args) == 1 && e.args[0].kind == .String_Literal {
 			out := new_expr(c)
 			out.kind = .Bool_Literal
 			out.type = types.BOOL
@@ -10480,7 +10653,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.bool_value = target_feature_present(string(e.args[0].string_bytes))
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "overflow_add" || call_base_name(e.name) == "overflow_sub" || call_base_name(e.name) == "overflow_mul") {
+		if callee_index < 0 && (call_cb == "overflow_add" || call_cb == "overflow_sub" || call_cb == "overflow_mul") {
 			if len(e.args) != 2 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 2 arguments, got %d", e.name, len(e.args))
 				return nil
@@ -10502,13 +10675,13 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.kind = .Overflow_Op
 			out.pos = e.pos
 			out.type = oa.type
-			out.or_index = 0 if call_base_name(e.name) == "overflow_add" else (1 if call_base_name(e.name) == "overflow_sub" else 2)
+			out.or_index = 0 if call_cb == "overflow_add" else (1 if call_cb == "overflow_sub" else 2)
 			out.args = make([]^checked.Expr, 2)
 			out.args[0] = oa
 			out.args[1] = ob
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "offset_of_by_string" && len(e.args) == 2 {
+		if callee_index < 0 && call_cb == "offset_of_by_string" && len(e.args) == 2 {
 			scratch_os2: diag.List
 			tid_os2, tid_os2_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_os2, "offset_of_by_string")
 			diag.destroy(&scratch_os2)
@@ -10534,14 +10707,14 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			diag.add(c.diags, e.pos, "struct has no field '%s'", fname_os2)
 			return nil
 		}
-		if callee_index < 0 && call_base_name(e.name) == "expect" && len(e.args) == 2 {
+		if callee_index < 0 && call_cb == "expect" && len(e.args) == 2 {
 			_ = check_expr(c, e.args[0], false)
 			return check_expr(c, e.args[1], false)
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "unlikely" || call_base_name(e.name) == "likely") && len(e.args) == 1 {
+		if callee_index < 0 && (call_cb == "unlikely" || call_cb == "likely") && len(e.args) == 1 {
 			return check_expr(c, e.args[0], false)
 		}
-		if callee_index < 0 && call_base_name(e.name) == "alloca" && (len(e.args) == 1 || len(e.args) == 2) {
+		if callee_index < 0 && call_cb == "alloca" && (len(e.args) == 1 || len(e.args) == 2) {
 			sz_al := check_expr(c, e.args[0], false)
 			if sz_al == nil {
 				return nil
@@ -10557,7 +10730,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.args[0] = sz_al
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "byte_swap" && len(e.args) == 1 {
+		if callee_index < 0 && call_cb == "byte_swap" && len(e.args) == 1 {
 			arg_bs := check_expr(c, e.args[0], false)
 			if arg_bs == nil {
 				return nil
@@ -10570,7 +10743,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.type = arg_bs.type
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "trap" {
+		if callee_index < 0 && call_cb == "trap" {
 			out := new_expr(c)
 			out.kind = .Panic
 			out.type = types.VOID
@@ -10584,7 +10757,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.left = lit
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "type_map_info" || call_base_name(e.name) == "map_info") {
+		if callee_index < 0 && (call_cb == "type_map_info" || call_cb == "map_info") {
 			info_type_mi := types.find_by_suffix(&c.program.types, "$Map_Info")
 			if info_type_mi != types.INVALID {
 				out := new_expr(c)
@@ -10594,7 +10767,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out
 			}
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "type_map_cell_info" || call_base_name(e.name) == "map_cell_info") {
+		if callee_index < 0 && (call_cb == "type_map_cell_info" || call_cb == "map_cell_info") {
 			info_type := types.find_by_suffix(&c.program.types, "$Map_Cell_Info")
 			if info_type != types.INVALID {
 				out := new_expr(c)
@@ -10604,7 +10777,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out
 			}
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "abs" || call_base_name(e.name) == "sqrt" || call_base_name(e.name) == "count_leading_zeros" || call_base_name(e.name) == "count_trailing_zeros" || call_base_name(e.name) == "count_ones" || call_base_name(e.name) == "count_zeros") {
+		if callee_index < 0 && (call_cb == "abs" || call_cb == "sqrt" || call_cb == "count_leading_zeros" || call_cb == "count_trailing_zeros" || call_cb == "count_ones" || call_cb == "count_zeros") {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -10617,7 +10790,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.kind = .Unary
 			out.pos = e.pos
 			out.left = arg
-			switch call_base_name(e.name) {
+			switch call_cb {
 			case "abs":
 				out.unary_op = .Abs
 				out.type = arg.type
@@ -10636,7 +10809,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "complex" {
+		if callee_index < 0 && call_cb == "complex" {
 			if len(e.args) != 2 {
 				diag.add(c.diags, e.pos, "'complex' expects exactly 2 arguments, got %d", len(e.args))
 				return nil
@@ -10664,7 +10837,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.args[1] = is_
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "quaternion" {
+		if callee_index < 0 && call_cb == "quaternion" {
 			comp_names := [8]string{"w", "x", "y", "z", "real", "imag", "jmag", "kmag"}
 			comp_args := make([]^checked.Expr, 4)
 			for an, ai in e.args {
@@ -10710,7 +10883,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.args = comp_args
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "type_info_of" || call_base_name(e.name) == "type_info_base") {
+		if callee_index < 0 && (call_cb == "type_info_of" || call_cb == "type_info_base") {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -10738,7 +10911,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					dyn_arg_ti = ce
 				}
 			}
-			is_base_ti := call_base_name(e.name) == "type_info_base"
+			is_base_ti := call_cb == "type_info_base"
 			if dyn_arg_ti == nil && is_base_ti {
 				for types.is_distinct(&c.program.types, tid_arg) {
 					tid_arg = types.elem_of(&c.program.types, tid_arg)
@@ -10762,7 +10935,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out
 		}
-		if callee_index < 0 && strings_contains(call_base_name(e.name), "simd_") {
+		if callee_index < 0 && strings_contains(call_cb, "simd_") {
 			simds := check_simd_intrinsic(c, e)
 			if simds != nil {
 				return simds
@@ -10771,7 +10944,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return nil
 			}
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "unaligned_load" || call_base_name(e.name) == "volatile_load") {
+		if callee_index < 0 && (call_cb == "unaligned_load" || call_cb == "volatile_load") {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -10791,7 +10964,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.type = types.elem_of(&c.program.types, arg.type)
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "unaligned_store" || call_base_name(e.name) == "volatile_store") {
+		if callee_index < 0 && (call_cb == "unaligned_store" || call_cb == "volatile_store") {
 			if len(e.args) != 2 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 2 arguments, got %d", e.name, len(e.args))
 				return nil
@@ -10813,7 +10986,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.type = types.VOID
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "ptr_sub" {
+		if callee_index < 0 && call_cb == "ptr_sub" {
 			if len(e.args) != 2 {
 				diag.add(c.diags, e.pos, "'ptr_sub' expects exactly 2 arguments, got %d", len(e.args))
 				return nil
@@ -10835,7 +11008,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.type = types.INT
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "cpu_relax" {
+		if callee_index < 0 && call_cb == "cpu_relax" {
 			for ca_r in e.args {
 				_ = check_expr(c, ca_r, false)
 			}
@@ -10845,7 +11018,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.pos = e.pos
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "mem_zero_volatile" || call_base_name(e.name) == "mem_copy_volatile" || call_base_name(e.name) == "mem_set_volatile") {
+		if callee_index < 0 && (call_cb == "mem_zero_volatile" || call_cb == "mem_copy_volatile" || call_cb == "mem_set_volatile") {
 			for va_v in e.args {
 				_ = check_expr(c, va_v, false)
 			}
@@ -10855,7 +11028,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out_v.pos = e.pos
 			return out_v
 		}
-		if (callee_index < 0 || atomic_op_index(call_base_name(e.name)) != 0 || call_base_name(e.name) == "atomic_add") && strings_contains(call_base_name(e.name), "atomic_") && atomic_is_intrinsic_name(call_base_name(e.name)) {
+		if (callee_index < 0 || atomic_op_index(call_cb) != 0 || call_cb == "atomic_add") && strings_contains(call_cb, "atomic_") && atomic_is_intrinsic_name(call_cb) {
 			if len(e.args) < 1 {
 				diag.add(c.diags, e.pos, "'%s' expects at least 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -10864,10 +11037,10 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.kind = .Atomic
 			out.callee = -1
 			out.pos = e.pos
-			out.or_index = atomic_op_index(call_base_name(e.name))
+			out.or_index = atomic_op_index(call_cb)
 			ord_id_atom := types.find_named(&c.program.types, "Atomic_Memory_Order")
 			saved_exp_atom := c.expected_type
-			if (call_base_name(e.name) == "atomic_thread_fence" || call_base_name(e.name) == "atomic_signal_fence") && e.args[0].kind == .Implicit_Selector && ord_id_atom != types.INVALID {
+			if (call_cb == "atomic_thread_fence" || call_cb == "atomic_signal_fence") && e.args[0].kind == .Implicit_Selector && ord_id_atom != types.INVALID {
 				c.expected_type = ord_id_atom
 			}
 			out.left = check_expr(c, e.args[0], false)
@@ -10890,7 +11063,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "raw_data" {
+		if callee_index < 0 && call_cb == "raw_data" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'raw_data' expects exactly 1 argument, got %d", len(e.args))
 				return nil
@@ -10914,7 +11087,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.type = res_type
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "syscall" {
+		if callee_index < 0 && call_cb == "syscall" {
 			if len(e.args) < 1 {
 				diag.add(c.diags, e.pos, "'syscall' expects at least 1 argument, got %d", len(e.args))
 				return nil
@@ -10938,8 +11111,8 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "mem_copy" || call_base_name(e.name) == "mem_copy_non_overlapping" || call_base_name(e.name) == "mem_move_non_overlapping" || call_base_name(e.name) == "mem_zero" || call_base_name(e.name) == "mem_move" || call_base_name(e.name) == "mem_compare" || call_base_name(e.name) == "mem_set") {
-			mem_op_name := call_base_name(e.name)
+		if callee_index < 0 && (call_cb == "mem_copy" || call_cb == "mem_copy_non_overlapping" || call_cb == "mem_move_non_overlapping" || call_cb == "mem_zero" || call_cb == "mem_move" || call_cb == "mem_compare" || call_cb == "mem_set") {
+			mem_op_name := call_cb
 			want_args := 2 if mem_op_name == "mem_zero" else 3
 			if mem_op_name == "mem_copy_non_overlapping" { mem_op_name = "mem_copy" }
 			if mem_op_name == "mem_move_non_overlapping" { mem_op_name = "mem_move" }
@@ -11001,7 +11174,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.args = make([]^checked.Expr, 1)
 				out.args[0] = sz
 			case "mem_zero":
-				sz := check_expr(c, e.args[2] if call_base_name(e.name) == "mem_set" else e.args[1], false)
+				sz := check_expr(c, e.args[2] if call_cb == "mem_set" else e.args[1], false)
 				if sz == nil { return nil }
 				if sz.type != types.INT && sz.type != types.U64 {
 					diag.add(c.diags, e.args[1].pos, "'mem_zero' size must be 'int', got %s", type_name(&c.program.types, sz.type))
@@ -11032,7 +11205,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "clamp" {
+		if callee_index < 0 && call_cb == "clamp" {
 			if len(e.args) != 3 {
 				diag.add(c.diags, e.pos, "'clamp' expects exactly 3 arguments, got %d", len(e.args))
 				return nil
@@ -11065,7 +11238,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out_mm.args[1] = hi
 			return out_mm
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "min" || call_base_name(e.name) == "max") {
+		if callee_index < 0 && (call_cb == "min" || call_cb == "max") {
 			if len(e.args) < 1 {
 				diag.add(c.diags, e.pos, "'%s' expects at least 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -11075,7 +11248,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				tt_id, tt_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_mm, e.name)
 				diag.destroy(&scratch_mm)
 				if tt_ok && tt_id != types.INVALID {
-					is_max_mm := call_base_name(e.name) == "max"
+					is_max_mm := call_cb == "max"
 					out_mm := new_expr(c)
 					out_mm.pos = e.pos
 					out_mm.type = tt_id
@@ -11137,7 +11310,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					out_mm2.kind = .Min_Max
 					out_mm2.type = second_mm.type
 					out_mm2.pos = e.pos
-					out_mm2.or_index = 1 if call_base_name(e.name) == "max" else 0
+					out_mm2.or_index = 1 if call_cb == "max" else 0
 					out_mm2.args = make([]^checked.Expr, len(e.args))
 					out_mm2.args[0] = first
 					out_mm2.args[1] = second_mm
@@ -11160,7 +11333,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 						out_mm3.kind = .Min_Max
 						out_mm3.type = types.INT
 						out_mm3.pos = e.pos
-						out_mm3.or_index = 1 if call_base_name(e.name) == "max" else 0
+						out_mm3.or_index = 1 if call_cb == "max" else 0
 						out_mm3.args = make([]^checked.Expr, len(e.args))
 						out_mm3.args[0] = first
 						out_mm3.args[1] = second_mm
@@ -11186,7 +11359,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.kind = .Min_Max
 			out.type = first.type
 			out.pos = e.pos
-			out.or_index = 1 if call_base_name(e.name) == "max" else 0
+			out.or_index = 1 if call_cb == "max" else 0
 			out.args = make([]^checked.Expr, len(e.args))
 			out.args[0] = first
 			for a, i in e.args[1:] {
@@ -11202,7 +11375,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "clear_map" {
+		if callee_index < 0 && call_cb == "clear_map" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'clear_map' expects exactly 1 argument, got %d", len(e.args))
 				return nil
@@ -11334,7 +11507,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out
 		}
-		if callee_index < 0 && call_base_name(e.name) == "cap" {
+		if callee_index < 0 && call_cb == "cap" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'cap' expects exactly 1 argument, got %d", len(e.args))
 				return nil
@@ -11391,7 +11564,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			diag.add(c.diags, e.pos, "'cap' is only supported for arrays, slices, and dynamic arrays")
 			return nil
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "soa_zip" || e.name == "__builtin$soa_zip") {
+		if callee_index < 0 && (call_cb == "soa_zip" || e.name == "__builtin$soa_zip") {
 			exp_sz := c.expected_type
 			if exp_sz == types.INVALID || types.kind_of(&c.program.types, exp_sz) != .Slice {
 				diag.add(c.diags, e.pos, "'soa_zip' requires an expected #soa slice result type")
@@ -11457,7 +11630,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out_sz
 		}
-		if callee_index < 0 && call_base_name(e.name) == "len" {
+		if callee_index < 0 && call_cb == "len" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'len' expects exactly 1 argument, got %d", len(e.args))
 				return nil
@@ -11536,7 +11709,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 			return out
 		}
 		if callee_index < 0 {
-			conv_base := call_base_name(e.name)
+			conv_base := call_cb
 			target_type, is_conversion := conversion_target(e.name)
 			if !is_conversion {
 				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd || types.kind_of(&c.program.types, tid) == .Struct || types.kind_of(&c.program.types, tid) == .String || types.kind_of(&c.program.types, tid) == .CString || types.kind_of(&c.program.types, tid) == .Slice) {
@@ -11682,7 +11855,7 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 				return out
 			}
 		}
-		if callee_index < 0 && call_base_name(e.name) == "__entry_point" {
+		if callee_index < 0 && call_cb == "__entry_point" {
 			if mi_ep := find_proc(c.program, "main"); mi_ep >= 0 {
 				callee_index = mi_ep
 			}
@@ -13217,7 +13390,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 	case .For_Iter:
 		if stmt.init != nil {
 			outer_blk_fi := new_stmt(c, .Block, stmt.pos)
-			inner_fi := stmt
+			inner_fi := stmt^
 			inner_fi.init = nil
 			outer_blk_fi.body = make([]^checked.Stmt, 2)
 			init_checked_fi, init_fi_ok := check_stmt(c, stmt.init)
@@ -13225,7 +13398,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				return nil, false
 			}
 			outer_blk_fi.body[0] = init_checked_fi
-			inner_checked_fi, inner_fi_ok := check_stmt(c, inner_fi)
+			inner_checked_fi, inner_fi_ok := check_stmt(c, &inner_fi)
 			if !inner_fi_ok {
 				return nil, false
 			}
@@ -14068,30 +14241,57 @@ stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
 }
 
 @(private)
-strings_contains :: proc(haystack, needle: string) -> bool {
-	if len(needle) == 0 {
-		return true
-	}
-	for i in 0 ..< len(haystack) - len(needle) + 1 {
-		if haystack[i:i + len(needle)] == needle {
+has_dollar_name :: proc(s: string) -> bool #no_bounds_check {
+	for i in 0 ..< len(s) {
+		if s[i] == '$' {
 			return true
 		}
 	}
 	return false
 }
 
+is_builtin_name :: proc(s: string) -> bool #no_bounds_check {
+	return len(s) >= 10 && s[0] == '_' && s[1] == '_' && s[2] == 'b' && s[3] == 'u' && s[4] == 'i' && s[5] == 'l' && s[6] == 't' && s[7] == 'i' && s[8] == 'n' && s[9] == '$'
+}
+
+strings_contains :: proc(haystack, needle: string) -> bool #no_bounds_check {
+	nlen := len(needle)
+	if nlen == 0 {
+		return true
+	}
+	hlen := len(haystack)
+	if nlen > hlen {
+		return false
+	}
+	first := needle[0]
+	limit := hlen - nlen
+	for i in 0 ..= limit {
+		if haystack[i] == first {
+			ok := true
+			for j in 1 ..< nlen {
+				if haystack[i + j] != needle[j] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 @(private)
-register_top_name :: proc(names: ^[dynamic]Name_Entry, name: string, pos: int, diags: ^diag.List) -> bool {
+register_top_name :: proc(names: ^map[string]bool, name: string, pos: int, diags: ^diag.List) -> bool {
 	if name == "_" || (len(name) >= 2 && name[len(name) - 2] == '$' && name[len(name) - 1] == '_') {
 		return true
 	}
-	for n in names^ {
-		if n.name == name {
-			diag.add(diags, pos, "duplicate top-level name '%s'", name)
-			return false
-		}
+	if _, exists := names^[name]; exists {
+		diag.add(diags, pos, "duplicate top-level name '%s'", name)
+		return false
 	}
-	append(names, Name_Entry{name = name, pos = pos})
+	names^[name] = true
 	return true
 }
 
@@ -14102,7 +14302,7 @@ expr_mentions_proc :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool {
 	if e == nil {
 		return false
 	}
-	if e.name != "" && (strings_contains(e.name, "__builtin$") || find_proc(program, e.name) >= 0) {
+	if e.name != "" && (is_builtin_name(e.name) || find_proc(program, e.name) >= 0) {
 		return true
 	}
 	if expr_mentions_proc(e.left, program) { return true }
@@ -14157,14 +14357,14 @@ make_stub_proc :: proc(program2: ^checked.Program, tt2: ^types.Table, name: stri
 		}
 	}
 	append(&cp.stmts, ret_stmt)
+	stub_idx := len(program2.procs)
 	append(&program2.procs, cp)
+	register_proc_index(program2, cp.name, stub_idx)
 }
 @(private)
 ensure_stub_proc :: proc(c: ^Checker, name: string) -> int {
-	for pi, i in c.program.procs {
-		if pi.name == name {
-			return i
-		}
+	if existing := find_proc(c.program, name); existing >= 0 {
+		return existing
 	}
 	tt_s := &c.program.types
 	switch name {
@@ -14184,7 +14384,7 @@ ensure_stub_proc :: proc(c: ^Checker, name: string) -> int {
 	return idx_s
 }
 
-check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, ok: bool) {
+check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false) -> (program: checked.Program, ok: bool) {
 	if file.package_name != "main" {
 		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
 		return {}, false
@@ -14206,7 +14406,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	valid := true
 
 	// Top-level names are unique across procedures, constants, and globals.
-	names := make([dynamic]Name_Entry)
+	names := make(map[string]bool)
 	defer delete(names)
 	main_count := 0
 	for &apd in file.procs {
@@ -14217,19 +14417,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				valid = false
 			}
 		}
-		// Duplicate procedure names form overload groups; conflicts with
-		// non-procedure top-level names are rejected below when those names
-		// are registered (register_top_name sees proc names already present,
-		// so only register each proc name once here).
-		seen_proc_name := false
-		for n in names {
-			if n.name == apd.name {
-				seen_proc_name = true
-				break
-			}
-		}
-		if !seen_proc_name {
-			append(&names, Name_Entry{name = apd.name, pos = apd.name_pos})
+		if _, seen_proc_name := names[apd.name]; !seen_proc_name {
+			names[apd.name] = true
 		}
 	}
 	for &cd in file.consts {
@@ -14728,17 +14917,55 @@ types.add_alias(&program.types, cd.name, tid)
 	const_env.diags = diags
 	const_env.tt = &program.types
 	defer delete(const_env.entries)
+	defer if const_env.entry_index != nil { delete(const_env.entry_index) }
+	defer {
+		for &grp_ng2 in const_env.when_nested_groups {
+			delete(grp_ng2.candidates)
+		}
+		delete(const_env.when_nested_groups)
+	}
 	defer {
 		for bytes in const_env.owned_strings {
 			delete(bytes)
 		}
 		delete(const_env.owned_strings)
 	}
+	const_env.entry_index = make(map[string]int)
 	for &cd in file.consts {
+		entry_idx := len(const_env.entries)
+		if _, exists_ce := const_env.entry_index[cd.name]; !exists_ce {
+			const_env.entry_index[cd.name] = entry_idx
+		}
 		if aid, a_ok := types.lookup_alias(&program.types, cd.name); a_ok {
 			append(&const_env.entries, Const_Entry{decl = &cd, state = .Resolved, value = Const_Value{type = types.TYPEID, int_value = u64(aid)}})
 		} else {
 			append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
+		}
+	}
+	{
+		for &entry_ng in const_env.entries {
+			if entry_ng.decl.when_cond == nil {
+				continue
+			}
+			base_ng, base_ok_ng := nested_base_name(entry_ng.decl.name)
+			if !base_ok_ng {
+				continue
+			}
+			found_grp := -1
+			for &grp_ng, gi_ng in const_env.when_nested_groups {
+				if grp_ng.cond == entry_ng.decl.when_cond && len(grp_ng.candidates) > 0 {
+					// Group key includes the base name; check against first candidate.
+					if b0, ok0 := nested_base_name(grp_ng.gname); ok0 && b0 == base_ng {
+						found_grp = gi_ng
+						break
+					}
+				}
+			}
+			if found_grp < 0 {
+				append(&const_env.when_nested_groups, When_Nested_Group{gname = entry_ng.decl.name, cond = entry_ng.decl.when_cond})
+				found_grp = len(const_env.when_nested_groups) - 1
+			}
+			append(&const_env.when_nested_groups[found_grp].candidates, entry_ng.decl)
 		}
 	}
 
@@ -15147,8 +15374,10 @@ types.add_alias(&program.types, cd.name, tid)
 				append(&cp.locals, checked.Local{name = "context", type = types.CONTEXT, pos = apd.name_pos})
 			}
 		}
-		proc_index_of_apd[apd_index] = len(program.procs)
+		sig_idx := len(program.procs)
+		proc_index_of_apd[apd_index] = sig_idx
 		append(&program.procs, cp)
+		register_proc_index(&program, apd.name, sig_idx)
 	}
 
 	if !has_main {
@@ -15202,6 +15431,7 @@ types.add_alias(&program.types, cd.name, tid)
 	// and slice initializers can refer to globals declared later in the file.
 	const_env.program = &program
 	global_valid := true
+	program.global_index = make(map[string]int)
 	for &gd in file.globals {
 		t := types.INVALID
 		if gd.type_expr != nil {
@@ -15226,12 +15456,14 @@ types.add_alias(&program.types, cd.name, tid)
 				t = types.add_array(&program.types, types.elem_of(&program.types, t), len(gd.expr.args))
 			}
 		}
+		glob_idx_top := len(program.globals)
 		append(&program.globals, checked.Global{
 			name = gd.name,
 			type = t,
 			zero_initialized = gd.expr == nil,
 			pos = gd.pos,
 		})
+		register_global_index(&program, gd.name, glob_idx_top)
 		if types.kind_of(&program.types, t) == .Array {
 			if program.types.array_len_consts == nil {
 				program.types.array_len_consts = make(map[string]int)
@@ -15581,8 +15813,49 @@ types.add_alias(&program.types, cd.name, tid)
 			delete(ginfo.members)
 		}
 	}
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals}
-	for i in 0 ..< len(file.procs) {
+	reach: Reach_State
+	reach.needed = make([]bool, len(file.procs))
+	reach.ast_of_proc = make([]int, len(program.procs))
+	for i_aop in 0 ..< len(reach.ast_of_proc) {
+		reach.ast_of_proc[i_aop] = -1
+	}
+	for i_apd in 0 ..< len(file.procs) {
+		pi_apd := proc_index_of_apd[i_apd]
+		if pi_apd >= 0 && pi_apd < len(reach.ast_of_proc) {
+			reach.ast_of_proc[pi_apd] = i_apd
+		}
+	}
+	for i_root in 0 ..< len(file.procs) {
+		apd_r := &file.procs[i_root]
+		if !reachable_only || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini {
+			if !reach.needed[i_root] {
+				reach.needed[i_root] = true
+				append(&reach.queue, i_root)
+			}
+		}
+	}
+	for &g_root in program.globals {
+		for &init_root in g_root.inits {
+			if init_root.kind == .Proc_Value {
+				reach_mark_proc(&reach, init_root.target)
+			}
+		}
+	}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, reach = &reach}
+	c.group_by_name = make(map[string]int)
+	c.group_by_base = make(map[string]int)
+	for &g_ix, gi_ix in proc_groups {
+		c.group_by_name[g_ix.name] = gi_ix
+		base_g_ix := call_base_name(g_ix.name)
+		if _, exists_g_ix := c.group_by_base[base_g_ix]; exists_g_ix {
+			c.group_by_base[base_g_ix] = -1
+		} else {
+			c.group_by_base[base_g_ix] = gi_ix
+		}
+	}
+	for len(reach.queue) > 0 {
+		i := reach.queue[len(reach.queue) - 1]
+		resize(&reach.queue, len(reach.queue) - 1)
 		apd := &file.procs[i]
 		if apd.is_foreign {
 			continue
@@ -15615,6 +15888,7 @@ types.add_alias(&program.types, cd.name, tid)
 
 		for &ast_stmt in apd.body {
 			cs, cs_ok := check_stmt(&c, ast_stmt)
+			c.procedure = &program.procs[proc_index_of_apd[i]]
 			if !cs_ok {
 				c.ok = false
 				continue
@@ -15654,7 +15928,13 @@ types.add_alias(&program.types, cd.name, tid)
 		if !c.ok {
 			valid = false
 		}
+		if proc_index_of_apd[i] >= 0 && proc_index_of_apd[i] < len(program.procs) {
+			reach_collect_stmts(program.procs[proc_index_of_apd[i]].stmts[:], &reach)
+		}
 	}
+	delete(reach.queue)
+	delete(reach.needed)
+	delete(reach.ast_of_proc)
 	delete(c.scopes.entries)
 	delete(c.scopes.marks)
 	delete(c.scopes.usings)
@@ -15669,7 +15949,7 @@ types.add_alias(&program.types, cd.name, tid)
 		if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.kind == .Address_Of {
 			continue
 		}
-		if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.kind == .Ident && (strings_contains(const_env.entries[i].decl.expr.name, "__builtin$") || find_proc(&program, const_env.entries[i].decl.expr.name) >= 0) {
+		if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.kind == .Ident && (is_builtin_name(const_env.entries[i].decl.expr.name) || find_proc(&program, const_env.entries[i].decl.expr.name) >= 0) {
 			continue
 		}
 		if const_env.entries[i].decl.expr != nil && expr_mentions_proc(const_env.entries[i].decl.expr, &program) {
@@ -15697,6 +15977,12 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 	}
 
+	if c.template_index != nil { delete(c.template_index) }
+	if c.template_by_base != nil { delete(c.template_by_base) }
+	if c.group_by_name != nil { delete(c.group_by_name) }
+	if c.group_by_base != nil { delete(c.group_by_base) }
+	if tmp_c.template_index != nil { delete(tmp_c.template_index) }
+	if tmp_c.template_by_base != nil { delete(tmp_c.template_by_base) }
 	if !valid {
 		checked.destroy_program(&program)
 		return {}, false

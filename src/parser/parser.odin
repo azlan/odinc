@@ -112,12 +112,12 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 }
 
 @(private)
-peek :: proc(p: ^Parser) -> lexer.Token {
+peek :: #force_inline proc(p: ^Parser) -> lexer.Token #no_bounds_check {
 	return p.tokens[p.at]
 }
 
 @(private)
-peek_next :: proc(p: ^Parser) -> lexer.Token {
+peek_next :: #force_inline proc(p: ^Parser) -> lexer.Token #no_bounds_check {
 	if p.at + 1 < len(p.tokens) {
 		return p.tokens[p.at + 1]
 	}
@@ -125,7 +125,7 @@ peek_next :: proc(p: ^Parser) -> lexer.Token {
 }
 
 @(private)
-advance :: proc(p: ^Parser) -> lexer.Token {
+advance :: #force_inline proc(p: ^Parser) -> lexer.Token #no_bounds_check {
 	tok := p.tokens[p.at]
 	if p.at + 1 < len(p.tokens) {
 		p.at += 1
@@ -140,7 +140,7 @@ fail :: proc(p: ^Parser, tok: lexer.Token, format: string, args: ..any) {
 }
 
 @(private)
-expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) {
+expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) #no_bounds_check {
 	tok := peek(p)
 	if tok.kind == kind {
 		return advance(p), true
@@ -150,7 +150,7 @@ expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) {
 }
 
 @(private)
-expect_opt :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) {
+expect_opt :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) #no_bounds_check {
 	if peek(p).kind == kind {
 		return advance(p), true
 	}
@@ -158,12 +158,12 @@ expect_opt :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) {
 }
 
 @(private)
-text_of :: proc(file: ^source.File, tok: lexer.Token) -> string {
+text_of :: #force_inline proc(file: ^source.File, tok: lexer.Token) -> string #no_bounds_check {
 	return file.text[tok.pos:tok.end]
 }
 
 @(private)
-new_stmt :: proc(p: ^Parser, kind: ast.Stmt_Kind, pos: int) -> ^ast.Stmt {
+new_stmt :: proc(p: ^Parser, kind: ast.Stmt_Kind, pos: int) -> ^ast.Stmt #no_bounds_check {
 	s := new(ast.Stmt)
 	s.kind = kind
 	s.pos = pos
@@ -172,7 +172,7 @@ new_stmt :: proc(p: ^Parser, kind: ast.Stmt_Kind, pos: int) -> ^ast.Stmt {
 }
 
 @(private)
-new_type_expr :: proc(p: ^Parser, kind: ast.Type_Expr_Kind, pos: int) -> ^ast.Type_Expr {
+new_type_expr :: proc(p: ^Parser, kind: ast.Type_Expr_Kind, pos: int) -> ^ast.Type_Expr #no_bounds_check {
 	te := new(ast.Type_Expr)
 	te.kind = kind
 	te.pos = pos

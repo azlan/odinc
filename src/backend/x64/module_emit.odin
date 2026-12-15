@@ -66,6 +66,9 @@ Module_Builder :: struct {
 	ti_table_relocs: [dynamic]int,
 	ti_table_off: int,
 	ti_offsets: map[types.ID]int,
+	needed_ti_table: map[types.ID]bool,
+	reachable: []bool,
+	reachable_globals: []bool,
 	rodata: [dynamic]u8,
 	data: [dynamic]u8,
 	global_offsets: []int,
@@ -7256,7 +7259,7 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 	if len(m.ti_table_relocs) > 0 {
 		table_off := ti_alloc_data(m, len(tt.infos) * 8, 8)
 		for tid_i in 0 ..< len(tt.infos) {
-			if tid_i == 0 || tid_i == 1 {
+			if !m.needed_ti_table[types.ID(tid_i)] {
 				continue
 			}
 			if types.kind_of(tt, types.ID(tid_i)) == .Context {
@@ -7282,6 +7285,9 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 @(private)
 emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 	for &g, i in m.program.globals {
+		if global_offsets[i] < 0 {
+			continue
+		}
 		kind := types.kind_of(&m.program.types, g.type)
 		if (kind == .CString || kind == .String) && !g.zero_initialized {
 			str_off := len(m.rodata)
@@ -7388,11 +7394,159 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 	}
 }
 
+@(private)
+mark_reachable_proc :: proc(program: ^checked.Program, reach: []bool, work: ^[dynamic]int, idx: int) {
+	if idx < 0 || idx >= len(reach) {
+		return
+	}
+	if !reach[idx] {
+		reach[idx] = true
+		append(work, idx)
+	}
+}
+
+@(private)
+mark_reachable_global :: proc(program: ^checked.Program, reach_g: []bool, work_g: ^[dynamic]int, idx: int) {
+	if idx < 0 || idx >= len(reach_g) {
+		return
+	}
+	if !reach_g[idx] {
+		reach_g[idx] = true
+		append(work_g, idx)
+	}
+}
+
+@(private)
+collect_reach_expr_backend :: proc(e: ^checked.Expr, program: ^checked.Program, reach: []bool, work: ^[dynamic]int, reach_g: []bool, work_g: ^[dynamic]int, needed_ti: ^map[types.ID]bool) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Call || e.kind == .Proc_Value {
+		mark_reachable_proc(program, reach, work, e.callee)
+	}
+	if e.kind == .Global {
+		mark_reachable_global(program, reach_g, work_g, e.global)
+	}
+	if e.kind == .Conversion && e.type == types.ANY && e.left != nil {
+		if e.left.type != types.ANY && e.left.type != types.INVALID && e.left.type != types.VOID {
+			needed_ti^[e.left.type] = true
+		}
+	}
+	if e.kind == .Int_Literal && e.type == types.TYPEID {
+		tid := types.ID(e.int_value)
+		if tid > 1 && int(tid) < len(program.types.infos) {
+			needed_ti^[tid] = true
+		}
+	}
+	if e.kind == .Type_Info_Of && !e.dyn_ti {
+		tid := types.ID(e.int_value)
+		if tid > 1 && int(tid) < len(program.types.infos) {
+			needed_ti^[tid] = true
+		}
+	}
+	collect_reach_expr_backend(e.left, program, reach, work, reach_g, work_g, needed_ti)
+	collect_reach_expr_backend(e.right, program, reach, work, reach_g, work_g, needed_ti)
+	collect_reach_expr_backend(e.low, program, reach, work, reach_g, work_g, needed_ti)
+	collect_reach_expr_backend(e.high, program, reach, work, reach_g, work_g, needed_ti)
+	for a in e.args {
+		collect_reach_expr_backend(a, program, reach, work, reach_g, work_g, needed_ti)
+	}
+}
+
+@(private)
+collect_reach_stmt_backend :: proc(st: ^checked.Stmt, program: ^checked.Program, reach: []bool, work: ^[dynamic]int, reach_g: []bool, work_g: ^[dynamic]int, needed_ti: ^map[types.ID]bool) {
+	if st == nil {
+		return
+	}
+	collect_reach_expr_backend(st.lhs, program, reach, work, reach_g, work_g, needed_ti)
+	for le in st.lhs_list {
+		collect_reach_expr_backend(le, program, reach, work, reach_g, work_g, needed_ti)
+	}
+	collect_reach_expr_backend(st.expr, program, reach, work, reach_g, work_g, needed_ti)
+	for ee in st.exprs {
+		collect_reach_expr_backend(ee, program, reach, work, reach_g, work_g, needed_ti)
+	}
+	collect_reach_expr_backend(st.cond, program, reach, work, reach_g, work_g, needed_ti)
+	collect_reach_expr_backend(st.switch_base, program, reach, work, reach_g, work_g, needed_ti)
+	collect_reach_stmt_backend(st.init, program, reach, work, reach_g, work_g, needed_ti)
+	collect_reach_stmt_backend(st.post, program, reach, work, reach_g, work_g, needed_ti)
+	for ch in st.body {
+		collect_reach_stmt_backend(ch, program, reach, work, reach_g, work_g, needed_ti)
+	}
+	for ch in st.else_body {
+		collect_reach_stmt_backend(ch, program, reach, work, reach_g, work_g, needed_ti)
+	}
+	for &c in st.cases {
+		for v in c.values {
+			collect_reach_expr_backend(v, program, reach, work, reach_g, work_g, needed_ti)
+		}
+		for ch in c.body {
+			collect_reach_stmt_backend(ch, program, reach, work, reach_g, work_g, needed_ti)
+		}
+	}
+}
+
+@(private)
+compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types.ID]bool) -> (reach: []bool, reach_g: []bool) {
+	reach = make([]bool, len(program.procs))
+	reach_g = make([]bool, len(program.globals))
+	work := make([dynamic]int, 0, 64)
+	work_g := make([dynamic]int, 0, 64)
+	defer delete(work)
+	defer delete(work_g)
+	for &p, i in program.procs {
+		if p.name == "main" || p.is_init || p.is_fini {
+			mark_reachable_proc(program, reach, &work, i)
+		}
+	}
+	for {
+		for len(work) > 0 {
+			i := work[len(work) - 1]
+			resize(&work, len(work) - 1)
+			p := &program.procs[i]
+			if p.is_foreign {
+				continue
+			}
+			for st in p.stmts {
+				collect_reach_stmt_backend(st, program, reach, &work, reach_g, &work_g, needed_ti)
+			}
+		}
+		for len(work_g) > 0 {
+			gi := work_g[len(work_g) - 1]
+			resize(&work_g, len(work_g) - 1)
+			g := &program.globals[gi]
+			if g.type == types.TYPEID {
+				tid := types.ID(g.int_value)
+				if tid > 1 && int(tid) < len(program.types.infos) {
+					needed_ti^[tid] = true
+				}
+			}
+			for &init in g.inits {
+				#partial switch init.kind {
+				case .Proc_Value:
+					mark_reachable_proc(program, reach, &work, init.target)
+				case .Pointer, .Slice:
+					mark_reachable_global(program, reach_g, &work_g, init.target)
+				}
+			}
+		}
+		if len(work) == 0 && len(work_g) == 0 {
+			break
+		}
+	}
+	return reach, reach_g
+}
+
 // emit_module emits an entry stub (freestanding syscall exit or C-ABI "main"
 // wrapper) followed by every internal checked procedure in one .text image.
 // Foreign procedures emit no code; their calls become relocations.
 emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Module {
 	m := Module_Builder{program = program}
+	m.needed_ti_table = make(map[types.ID]bool)
+	defer delete(m.needed_ti_table)
+	m.reachable, m.reachable_globals = compute_reachable_procs(program, &m.needed_ti_table)
+	defer delete(m.reachable)
+	defer delete(m.reachable_globals)
 	emitter_init(&m.e, 256)
 	defer emitter_destroy(&m.e)
 	defer delete(m.call_fixups)
@@ -7412,8 +7566,14 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	// wrapper via code.
 	global_offsets := make([]int, len(program.globals))
 	defer delete(global_offsets)
+	for i_gu in 0 ..< len(global_offsets) {
+		global_offsets[i_gu] = -1
+	}
 	m.global_offsets = global_offsets
 	for &g, i in program.globals {
+		if !m.reachable_globals[i] {
+			continue
+		}
 		size := types.size_of(&program.types, g.type)
 		align := types.align_of(&program.types, g.type)
 		if align < 1 {
@@ -7526,6 +7686,9 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	}
 
 	for i in 0 ..< proc_count {
+		if !m.reachable[i] {
+			continue
+		}
 		if program.procs[i].is_foreign {
 			if is_stub_runtime_foreign(&program.procs[i]) {
 				offsets[i] = len(m.e.code)

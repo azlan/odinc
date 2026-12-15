@@ -146,11 +146,31 @@ Table :: struct {
 	enum_member_values: map[string]u64,
 	missing_member_positions: [dynamic]int,
 	aliases: map[string]ID,
+	named_ids: map[string]ID,
+	suffix_ids: map[string]ID,
+	pointer_ids: map[ID]ID,
+	multi_pointer_ids: map[ID]ID,
+	slice_ids: map[ID]ID,
+	dynamic_ids: map[ID]ID,
+	array_ids: map[int]ID,
+	bit_set_ids: map[int]ID,
+	simd_ids: map[int]ID,
+	map_ids: map[int]ID,
 }
 
 table_init :: proc(t: ^Table) {
 	t.aliases = make(map[string]ID)
 	t.enum_member_values = make(map[string]u64)
+	t.named_ids = make(map[string]ID)
+	t.suffix_ids = make(map[string]ID)
+	t.pointer_ids = make(map[ID]ID)
+	t.multi_pointer_ids = make(map[ID]ID)
+	t.slice_ids = make(map[ID]ID)
+	t.dynamic_ids = make(map[ID]ID)
+	t.array_ids = make(map[int]ID)
+	t.bit_set_ids = make(map[int]ID)
+	t.simd_ids = make(map[int]ID)
+	t.map_ids = make(map[int]ID)
 	append(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
 	append(&t.infos, Info{kind = .Void, name = "void"})
 	append(&t.infos, Info{kind = .Int, size = 8, align = 8, name = "int"})
@@ -201,9 +221,11 @@ table_init :: proc(t: ^Table) {
 		key1 := make([]u8, len("__builtin$Fast_Math_Flag"))
 		copy(key1, "__builtin$Fast_Math_Flag")
 		t.aliases[string(key1)] = fmf
+		register_suffix_name(t, string(key1), fmf)
 		key2 := make([]u8, len("__builtin$Fast_Math_Flags"))
 		copy(key2, "__builtin$Fast_Math_Flags")
 		t.aliases[string(key2)] = fmfs
+		register_suffix_name(t, string(key2), fmfs)
 	}
 	add_enum(t, "Calling_Convention", U8)
 	add_enum(t, "Odin_Arch", INT)
@@ -252,6 +274,16 @@ table_destroy :: proc(t: ^Table) {
 		}
 		delete(t.aliases)
 	}
+	if t.named_ids != nil { delete(t.named_ids) }
+	if t.suffix_ids != nil { delete(t.suffix_ids) }
+	if t.pointer_ids != nil { delete(t.pointer_ids) }
+	if t.multi_pointer_ids != nil { delete(t.multi_pointer_ids) }
+	if t.slice_ids != nil { delete(t.slice_ids) }
+	if t.dynamic_ids != nil { delete(t.dynamic_ids) }
+	if t.array_ids != nil { delete(t.array_ids) }
+	if t.bit_set_ids != nil { delete(t.bit_set_ids) }
+	if t.simd_ids != nil { delete(t.simd_ids) }
+	if t.map_ids != nil { delete(t.map_ids) }
 	delete(t.int_subst_names)
 	delete(t.int_subst_types)
 	delete(t.int_subst_values)
@@ -377,6 +409,32 @@ find_by_suffix :: proc(t: ^Table, suffix: string) -> ID {
 	return INVALID
 }
 
+register_suffix_name :: proc(t: ^Table, name: string, id: ID) {
+	if t.suffix_ids == nil {
+		t.suffix_ids = make(map[string]ID)
+	}
+	for pos in 0 ..< len(name) {
+		if name[pos] == '$' && pos + 1 < len(name) {
+			suffix := name[pos + 1:]
+			if _, exists := t.suffix_ids[suffix]; exists {
+				t.suffix_ids[suffix] = ID(-1)
+			} else {
+				t.suffix_ids[suffix] = id
+			}
+		}
+	}
+}
+
+register_named_type :: proc(t: ^Table, name: string, id: ID) {
+	if t.named_ids == nil {
+		t.named_ids = make(map[string]ID)
+	}
+	if _, exists := t.named_ids[name]; !exists {
+		t.named_ids[name] = id
+	}
+	register_suffix_name(t, name, id)
+}
+
 find_named :: proc(t: ^Table, name: string) -> ID {
 	if name == "Source_Code_Location" {
 		return CALLER_LOCATION
@@ -389,37 +447,17 @@ find_named :: proc(t: ^Table, name: string) -> ID {
 			return aid
 		}
 	}
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if (t.infos[i].kind == .Struct || t.infos[i].kind == .Union || t.infos[i].kind == .Bit_Set || t.infos[i].kind == .Simd || t.infos[i].is_enum || t.infos[i].is_distinct || (t.infos[i].kind == .Procedure && t.infos[i].name != "proc")) && t.infos[i].name == name {
-			return ID(i)
+	if t.named_ids != nil {
+		if id, ok := t.named_ids[name]; ok {
+			return id
 		}
-	}
-	// Suffix fallback for unmangled references (e.g. map keys the loader
-	// did not rewrite): match a unique "__pkgN$<name>" registration.
-	{
-		match_id_fn: ID = INVALID
-		match_count_fn := 0
-		for alias_name_fn, aid_fn in t.aliases {
-			ln_fn := len(alias_name_fn)
-			if ln_fn > len(name) && alias_name_fn[ln_fn - len(name) - 1] == '$' && alias_name_fn[ln_fn - len(name):] == name {
-				match_id_fn = aid_fn
-				match_count_fn += 1
+		if sid, sok := t.suffix_ids[name]; sok {
+			if sid > 0 {
+				return sid
 			}
+			return INVALID
 		}
-		for i_fn in FIRST_DYNAMIC ..< len(t.infos) {
-			if !(t.infos[i_fn].kind == .Struct || t.infos[i_fn].kind == .Union || t.infos[i_fn].kind == .Bit_Set || t.infos[i_fn].kind == .Simd || t.infos[i_fn].is_enum || t.infos[i_fn].is_distinct || (t.infos[i_fn].kind == .Procedure && t.infos[i_fn].name != "proc")) {
-				continue
-			}
-			iname_fn := t.infos[i_fn].name
-			lin_fn := len(iname_fn)
-			if lin_fn > len(name) && iname_fn[lin_fn - len(name) - 1] == '$' && iname_fn[lin_fn - len(name):] == name {
-				match_id_fn = ID(i_fn)
-				match_count_fn += 1
-			}
-		}
-		if match_count_fn == 1 {
-			return match_id_fn
-		}
+		return INVALID
 	}
 	return INVALID
 }
@@ -434,6 +472,7 @@ add_alias :: proc(t: ^Table, name: string, id: ID) {
 	name_copy := make([]u8, len(name))
 	copy(name_copy, name)
 	t.aliases[string(name_copy)] = id
+	register_suffix_name(t, string(name_copy), id)
 }
 
 lookup_alias :: proc(t: ^Table, name: string) -> (ID, bool) {
@@ -475,7 +514,9 @@ add_distinct :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 		is_distinct = true,
 		proc_index = uinfo.proc_index,
 	})
-	return ID(len(t.infos) - 1)
+	_id := ID(len(t.infos) - 1)
+	register_named_type(t, owned_name, _id)
+	return _id
 }
 
 add_enum :: proc(t: ^Table, name: string, underlying: ID) -> ID {
@@ -492,25 +533,32 @@ add_enum :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 		owns_name = true,
 		is_enum = true,
 	})
-	return ID(len(t.infos) - 1)
+	_id := ID(len(t.infos) - 1)
+	register_named_type(t, owned_name, _id)
+	return _id
 }
 
 add_pointer :: proc(t: ^Table, elem: ID) -> ID {
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind == .Pointer && t.infos[i].elem == elem {
-			return ID(i)
-		}
+	if t.pointer_ids == nil {
+		t.pointer_ids = make(map[ID]ID)
+	}
+	if id, ok := t.pointer_ids[elem]; ok {
+		return id
 	}
 	ptr_name := fmt.aprintf("^%s", info_of(t, elem).name)
 	append(&t.infos, Info{kind = .Pointer, size = 8, align = 8, elem = elem, name = ptr_name, owns_name = true})
-	return ID(len(t.infos) - 1)
+	id := ID(len(t.infos) - 1)
+	t.pointer_ids[elem] = id
+	return id
 }
 
 add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind == .Array && t.infos[i].elem == elem && t.infos[i].array_len == length {
-			return ID(i)
-		}
+	if t.array_ids == nil {
+		t.array_ids = make(map[int]ID)
+	}
+	akey := int((i64(elem) << 32) | (i64(length) & 0xffffffff))
+	if id, ok := t.array_ids[akey]; ok {
+		return id
 	}
 	einfo := info_of(t, elem)
 	arr_name := fmt.aprintf("[%d]%s", length, einfo.name)
@@ -523,14 +571,17 @@ add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
 		name = arr_name,
 		owns_name = true,
 	})
-	return ID(len(t.infos) - 1)
+	id := ID(len(t.infos) - 1)
+	t.array_ids[akey] = id
+	return id
 }
 
 add_multi_pointer :: proc(t: ^Table, elem: ID) -> ID {
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind == .Multi_Pointer && t.infos[i].elem == elem {
-			return ID(i)
-		}
+	if t.multi_pointer_ids == nil {
+		t.multi_pointer_ids = make(map[ID]ID)
+	}
+	if id, ok := t.multi_pointer_ids[elem]; ok {
+		return id
 	}
 	einfo := info_of(t, elem)
 	mp_name := fmt.aprintf("[^]%s", einfo.name)
@@ -542,14 +593,17 @@ add_multi_pointer :: proc(t: ^Table, elem: ID) -> ID {
 		name = mp_name,
 		owns_name = true,
 	})
-	return ID(len(t.infos) - 1)
+	id := ID(len(t.infos) - 1)
+	t.multi_pointer_ids[elem] = id
+	return id
 }
 
 add_slice :: proc(t: ^Table, elem: ID) -> ID {
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind == .Slice && t.infos[i].elem == elem {
-			return ID(i)
-		}
+	if t.slice_ids == nil {
+		t.slice_ids = make(map[ID]ID)
+	}
+	if id, ok := t.slice_ids[elem]; ok {
+		return id
 	}
 	einfo := info_of(t, elem)
 	slice_name := fmt.aprintf("[]%s", einfo.name)
@@ -561,7 +615,9 @@ add_slice :: proc(t: ^Table, elem: ID) -> ID {
 		name = slice_name,
 		owns_name = true,
 	})
-	return ID(len(t.infos) - 1)
+	id := ID(len(t.infos) - 1)
+	t.slice_ids[elem] = id
+	return id
 }
 
 add_struct_placeholder :: proc(t: ^Table, name: string) -> ID {
@@ -576,7 +632,9 @@ add_struct_placeholder :: proc(t: ^Table, name: string) -> ID {
 		align = 1,
 		struct_index = len(t.structs) - 1,
 	})
-	return ID(len(t.infos) - 1)
+	_id := ID(len(t.infos) - 1)
+	register_named_type(t, owned_name, _id)
+	return _id
 }
 
 add_named_proc_type :: proc(t: ^Table, name: string, proc_id: ID) -> ID {
@@ -592,7 +650,11 @@ add_named_proc_type :: proc(t: ^Table, name: string, proc_id: ID) -> ID {
 		owns_name = true,
 		proc_index = pinfo.proc_index,
 	})
-	return ID(len(t.infos) - 1)
+	_id := ID(len(t.infos) - 1)
+	if owned_name != "proc" {
+		register_named_type(t, owned_name, _id)
+	}
+	return _id
 }
 
 proc_data :: proc(t: ^Table, id_in: ID) -> ^Proc_Data {
@@ -665,7 +727,9 @@ add_union_placeholder :: proc(t: ^Table, name: string) -> ID {
 		align = 1,
 		union_index = len(t.unions) - 1,
 	})
-	return ID(len(t.infos) - 1)
+	_id := ID(len(t.infos) - 1)
+	register_named_type(t, owned_name, _id)
+	return _id
 }
 
 union_data :: proc(t: ^Table, id: ID) -> ^Union_Data {
@@ -679,10 +743,12 @@ is_bit_set :: proc(t: ^Table, id: ID) -> bool {
 }
 
 add_bit_set :: proc(t: ^Table, elem: ID, nbits: int) -> ID {
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind == .Bit_Set && t.infos[i].elem == elem && t.infos[i].array_len == nbits && t.infos[i].name == "bit_set" {
-			return ID(i)
-		}
+	if t.bit_set_ids == nil {
+		t.bit_set_ids = make(map[int]ID)
+	}
+	bkey := int((i64(elem) << 32) | (i64(nbits) & 0xffffffff))
+	if id, ok := t.bit_set_ids[bkey]; ok {
+		return id
 	}
 	size := (nbits + 7) / 8
 	if size < 1 {
@@ -698,7 +764,9 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int) -> ID {
 		name = "bit_set",
 	})
 	_ = einfo
-	return ID(len(t.infos) - 1)
+	id := ID(len(t.infos) - 1)
+	t.bit_set_ids[bkey] = id
+	return id
 }
 
 add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int) -> ID {
@@ -718,7 +786,9 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int) -> ID {
 		name = owned_name,
 		owns_name = true,
 	})
-	return ID(len(t.infos) - 1)
+	_id := ID(len(t.infos) - 1)
+	register_named_type(t, owned_name, _id)
+	return _id
 }
 
 is_simd :: proc(t: ^Table, id: ID) -> bool {
@@ -726,10 +796,12 @@ is_simd :: proc(t: ^Table, id: ID) -> bool {
 }
 
 add_simd :: proc(t: ^Table, elem: ID, lanes: int) -> ID {
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind == .Simd && t.infos[i].elem == elem && t.infos[i].array_len == lanes && t.infos[i].name == "#simd" {
-			return ID(i)
-		}
+	if t.simd_ids == nil {
+		t.simd_ids = make(map[int]ID)
+	}
+	skey := int((i64(elem) << 32) | (i64(lanes) & 0xffffffff))
+	if id, ok := t.simd_ids[skey]; ok {
+		return id
 	}
 	size := info_of(t, elem).size * lanes
 	append(&t.infos, Info{
@@ -740,7 +812,9 @@ add_simd :: proc(t: ^Table, elem: ID, lanes: int) -> ID {
 		array_len = lanes,
 		name = "#simd",
 	})
-	return ID(len(t.infos) - 1)
+	id := ID(len(t.infos) - 1)
+	t.simd_ids[skey] = id
+	return id
 }
 
 add_named_simd :: proc(t: ^Table, name: string, elem: ID, lanes: int) -> ID {
@@ -757,14 +831,17 @@ add_named_simd :: proc(t: ^Table, name: string, elem: ID, lanes: int) -> ID {
 		name = owned_name,
 		owns_name = true,
 	})
-	return ID(len(t.infos) - 1)
+	_id := ID(len(t.infos) - 1)
+	register_named_type(t, owned_name, _id)
+	return _id
 }
 
 add_dynamic :: proc(t: ^Table, elem: ID) -> ID {
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind == .Dynamic && t.infos[i].elem == elem {
-			return ID(i)
-		}
+	if t.dynamic_ids == nil {
+		t.dynamic_ids = make(map[ID]ID)
+	}
+	if id, ok := t.dynamic_ids[elem]; ok {
+		return id
 	}
 	einfo := info_of(t, elem)
 	dyn_name := fmt.aprintf("[dynamic]%s", einfo.name)
@@ -776,14 +853,18 @@ add_dynamic :: proc(t: ^Table, elem: ID) -> ID {
 		name = dyn_name,
 		owns_name = true,
 	})
-	return ID(len(t.infos) - 1)
+	id := ID(len(t.infos) - 1)
+	t.dynamic_ids[elem] = id
+	return id
 }
 
 add_map :: proc(t: ^Table, key: ID, value: ID) -> ID {
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind == .Map && t.infos[i].key_elem == key && t.infos[i].elem == value {
-			return ID(i)
-		}
+	if t.map_ids == nil {
+		t.map_ids = make(map[int]ID)
+	}
+	mkey := int((i64(key) << 32) | (i64(value) & 0xffffffff))
+	if id, ok := t.map_ids[mkey]; ok {
+		return id
 	}
 	kinfo := info_of(t, key)
 	vinfo := info_of(t, value)
@@ -820,7 +901,9 @@ add_map :: proc(t: ^Table, key: ID, value: ID) -> ID {
 		name = map_name,
 		owns_name = true,
 	})
-	return ID(len(t.infos) - 1)
+	id := ID(len(t.infos) - 1)
+	t.map_ids[mkey] = id
+	return id
 }
 
 lookup_subst :: proc(t: ^Table, name: string) -> (ID, bool) {

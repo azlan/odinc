@@ -1,5 +1,6 @@
 package packages
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -9,7 +10,33 @@ import "../ast"
 import "../diag"
 import "../lexer"
 import "../parser"
+import arena "../arena"
 import "../source"
+
+foreign import libc "system:c"
+foreign libc {
+	pthread_create :: proc(thread: ^u64, attr: rawptr, start_routine: proc "c" (rawptr) -> rawptr, arg: rawptr) -> i32 ---
+	pthread_join   :: proc(thread: u64, retval: rawptr) -> i32 ---
+}
+
+Parse_File_Result :: struct {
+	parsed: ^ast.File,
+	loc:    ^File_Loc,
+	lex_ok: bool,
+	parse_ok: bool,
+	diags:  diag.List,
+}
+
+Parse_Worker_Job :: struct {
+	paths:         []string,
+	datas:         [][]u8,
+	included:      []bool,
+	defined_names: map[string]bool,
+	results:       []Parse_File_Result,
+	worker_id:     int,
+	worker_count:  int,
+}
+
 
 Loaded :: struct {
 	// Owned source byte buffers for imported files (the main text is borrowed).
@@ -35,6 +62,7 @@ Package :: struct {
 	aliases: map[string]int,
 	// Original top-level name -> name in the flattened program.
 	symbols: map[string]string,
+	scoped_names: map[string]bool,
 }
 
 @(private)
@@ -61,6 +89,7 @@ Load_Context :: struct {
 	root: string,
 	packages:   [dynamic]Package,
 	by_path:    map[string]int,
+	spec_cache: map[string]string,
 	loaded:     ^Loaded,
 	diags:      ^diag.List,
 	main_file:  ^ast.File,
@@ -69,6 +98,7 @@ Load_Context :: struct {
 	file_locs:  map[^ast.File]^File_Loc,
 	locs:       [dynamic]^File_Loc,
 	missing_member_positions: [dynamic]int,
+	owned_mangle_bytes: [dynamic][]u8,
 	ok:         bool,
 }
 
@@ -127,13 +157,9 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List)
 	}
 
 	build_symbols(&ctx)
+	flush_mangle_bytes(&ctx)
 	mangle_declarations(&ctx)
-
-	for i in 0 ..< len(ctx.packages) {
-		for f in ctx.packages[i].files {
-			rewrite_file(&ctx, i, f, file_loc_of(&ctx, f))
-		}
-	}
+	rewrite_all_files(&ctx)
 
 	if !ctx.ok {
 		// Rewriting failed. Mangled strings live in main_file.owned_bytes, so
@@ -211,6 +237,7 @@ destroy_context :: proc(ctx: ^Load_Context) {
 	if ctx.missing_member_positions != nil {
 		delete(ctx.missing_member_positions)
 	}
+	delete(ctx.owned_mangle_bytes)
 	delete(ctx.file_locs)
 	for i in 0 ..< len(ctx.packages) {
 		pkg := &ctx.packages[i]
@@ -226,9 +253,17 @@ destroy_context :: proc(ctx: ^Load_Context) {
 		delete(pkg.files)
 		delete(pkg.aliases)
 		delete(pkg.symbols)
+		if pkg.scoped_names != nil { delete(pkg.scoped_names) }
 	}
 	delete(ctx.packages)
 	delete(ctx.by_path)
+	if ctx.spec_cache != nil {
+		for k, v in ctx.spec_cache {
+			delete(k)
+			delete(v)
+		}
+		delete(ctx.spec_cache)
+	}
 	delete(ctx.types_seen)
 }
 
@@ -389,7 +424,8 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 
 		odin_files := make([dynamic]string)
 		for fi in entries {
-			if fi.type == .Regular && strings.has_suffix(fi.name, ".odin") && !filename_excludes(fi.name) {
+			// Test-only files belong to `odin test`, not to normal imports of a package.
+			if fi.type == .Regular && strings.has_suffix(fi.name, ".odin") && !strings.has_suffix(fi.name, "_test.odin") && !filename_excludes(fi.name) {
 				abs, ok := make_abs_path(fi.fullpath)
 				if ok {
 					append(&odin_files, abs)
@@ -604,9 +640,18 @@ load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 	return ok
 }
 
-scan_defined_names :: proc(text: string, names: ^map[string]bool) {
-	for line in strings.split_lines(text) {
-		if len(line) == 0 {
+scan_defined_names :: proc(text: string, names: ^map[string]bool) #no_bounds_check {
+	tlen := len(text)
+	p := 0
+	for p < tlen {
+		line_start := p
+		for p < tlen && text[p] != '\n' {
+			p += 1
+		}
+		line := text[line_start:p]
+		p += 1
+		llen := len(line)
+		if llen == 0 {
 			continue
 		}
 		c0 := line[0]
@@ -615,7 +660,7 @@ scan_defined_names :: proc(text: string, names: ^map[string]bool) {
 			continue
 		}
 		i := 1
-		for i < len(line) {
+		for i < llen {
 			ch := line[i]
 			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
 				i += 1
@@ -624,22 +669,110 @@ scan_defined_names :: proc(text: string, names: ^map[string]bool) {
 			}
 		}
 		j := i
-		for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+		for j < llen && (line[j] == ' ' || line[j] == '\t') {
 			j += 1
 		}
-		if j + 1 < len(line) && line[j] == ':' && line[j + 1] == ':' {
-			names^[strings.clone(line[:i], context.allocator)] = true
+		if j + 1 < llen && line[j] == ':' && line[j + 1] == ':' {
+			names^[line[:i]] = true
+		}
+	}
+}
+
+@(private)
+parse_one_import_file :: proc(job: ^Parse_Worker_Job, fi: int) {
+	file_path := job.paths[fi]
+	data := job.datas[fi]
+	res := &job.results[fi]
+	src: source.File
+	source.file_init(&src, file_path, string(data))
+	tokens := lexer.lex_all(&src, &res.diags)
+	res.lex_ok = len(res.diags.items) == 0
+	if res.lex_ok {
+		parsed, parse_ok := parser.parse_with_defined(&src, tokens, &res.diags, job.defined_names)
+		res.parsed = parsed
+		res.parse_ok = parse_ok
+		if !parse_ok && len(res.diags.items) == 0 {
+			diag.add(&res.diags, 0, "failed to parse imported file")
+		}
+	}
+	for &item in res.diags.items {
+		line, col := source.location(&src, item.pos)
+		item.file = strings.clone(file_path, context.allocator)
+		item.line = line
+		item.col = col
+	}
+	delete(tokens)
+	loc := new(File_Loc)
+	loc.path = strings.clone(file_path, context.allocator)
+	loc.text = string(data)
+	loc.line_starts = src.line_starts
+	src.line_starts = nil
+	source.file_destroy(&src)
+	res.loc = loc
+}
+
+@(private)
+parse_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
+	context = runtime.default_context()
+	ar := new(arena.Arena)
+	context.allocator = arena.allocator(ar)
+	job := cast(^Parse_Worker_Job)arg
+	for fi := job.worker_id; fi < len(job.paths); fi += job.worker_count {
+		if job.included[fi] {
+			parse_one_import_file(job, fi)
+		}
+	}
+	return nil
+}
+
+@(private)
+cleanup_parse_results :: proc(results: []Parse_File_Result, start: int) {
+	for i in start ..< len(results) {
+		r := &results[i]
+		diag.destroy(&r.diags)
+		if r.parsed != nil {
+			ast.destroy_file(r.parsed)
+			r.parsed = nil
+		}
+		if r.loc != nil {
+			destroy_file_loc(r.loc)
+			free(r.loc)
+			r.loc = nil
 		}
 	}
 }
 
 load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, parent_loc: ^File_Loc) -> (int, bool) {
 	parent_dir := ctx.packages[parent_idx].dir
+	cacheable := strings.has_prefix(imp.path, "core:") || strings.has_prefix(imp.path, "base:")
+	if cacheable && ctx.spec_cache != nil {
+		if cached_key, cached_ok := ctx.spec_cache[imp.path]; cached_ok {
+			if existing_idx, exists := ctx.by_path[cached_key]; exists {
+				state := ctx.packages[existing_idx].state
+				if state == .InProgress {
+					add_at_loc(ctx, parent_loc, imp.pos, "import cycle detected involving '%s'", cached_key)
+					return existing_idx, false
+				}
+				if state == .Failed {
+					return existing_idx, false
+				}
+				return existing_idx, true
+			}
+		}
+	}
 	target, resolve_ok := resolve_import_target(ctx, parent_loc, parent_dir, imp.path, imp.pos)
 	if !resolve_ok {
 		return 0, false
 	}
 	defer destroy_resolved_target(&target)
+	if cacheable {
+		if ctx.spec_cache == nil {
+			ctx.spec_cache = make(map[string]string)
+		}
+		if _, exists_sc := ctx.spec_cache[imp.path]; !exists_sc {
+			ctx.spec_cache[strings.clone(imp.path, context.allocator)] = strings.clone(target.key, context.allocator)
+		}
+	}
 
 	target_path := target.key
 	if existing_idx, exists := ctx.by_path[target_path]; exists {
@@ -687,91 +820,136 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 	}
 
 	pkg_defined_names := make(map[string]bool)
-	for scan_path in paths {
-		scan_data, scan_err := os.read_entire_file(scan_path, context.allocator)
-		if scan_err != nil {
-			continue
-		}
-		if !build_directive_excludes(string(scan_data)) {
-			scan_defined_names(string(scan_data), &pkg_defined_names)
-		}
-		delete(scan_data)
-	}
 	defer delete(pkg_defined_names)
-
-	for file_path in paths {
-		data, read_err := os.read_entire_file(file_path, context.allocator)
-		if read_err != nil {
-			add_at_loc(ctx, parent_loc, imp.pos, "could not read imported file '%s': %s", imp.path, os.error_string(read_err))
-			ctx.packages[idx].state = .Failed
-			return idx, false
+	cached_datas := make([][]u8, len(paths))
+	defer delete(cached_datas)
+	included := make([]bool, len(paths))
+	defer delete(included)
+	{
+		for scan_path, si_p in paths {
+			scan_data, scan_err := os.read_entire_file(scan_path, context.allocator)
+			if scan_err != nil {
+				continue
+			}
+			cached_datas[si_p] = scan_data
 		}
-		append(&ctx.loaded.texts, data)
-
-		if build_directive_excludes(string(data)) {
-			continue
-		}
-
-		src: source.File
-		source.file_init(&src, file_path, string(data))
-		diag_count_before := len(ctx.diags.items)
-		tokens := lexer.lex_all(&src, ctx.diags)
-		lex_ok := len(ctx.diags.items) == diag_count_before
-
-		parsed: ^ast.File
-		parse_ok := false
-		if lex_ok {
-			parsed, parse_ok = parser.parse_with_defined(&src, tokens, ctx.diags, pkg_defined_names)
-			if !parse_ok && len(ctx.diags.items) == diag_count_before {
-				diag.add(ctx.diags, 0, "failed to parse imported file '%s'", imp.path)
+		for scan_data, si_p in cached_datas {
+			if scan_data == nil {
+				continue
+			}
+			if !build_directive_excludes(string(scan_data)) {
+				included[si_p] = true
+				scan_defined_names(string(scan_data), &pkg_defined_names)
 			}
 		}
+	}
 
-		// Attach this file's path and real line/column to diagnostics emitted
-		// while lexing/parsing it, before the temporary source.File goes away.
-		for i in diag_count_before ..< len(ctx.diags.items) {
-			line, col := source.location(&src, ctx.diags.items[i].pos)
-			ctx.diags.items[i].file = strings.clone(file_path, context.allocator)
-			ctx.diags.items[i].line = line
-			ctx.diags.items[i].col = col
-		}
-
-		delete(tokens)
-
-		// Retain lightweight location data (path + line starts) beyond the
-		// lifetime of the temporary source.File for later loader diagnostics.
-		parsed_loc := new(File_Loc)
-		parsed_loc.path = strings.clone(file_path, context.allocator)
-		parsed_loc.text = string(data)
-		parsed_loc.line_starts = src.line_starts
-		src.line_starts = nil
-		source.file_destroy(&src)
-
-		if !lex_ok || !parse_ok {
-			destroy_file_loc(parsed_loc)
-			free(parsed_loc)
+	for file_path, fi_p in paths {
+		_ = file_path
+		if cached_datas[fi_p] == nil {
+			add_at_loc(ctx, parent_loc, imp.pos, "could not read imported file '%s': %s", imp.path, os.error_string(.Not_Exist))
 			ctx.packages[idx].state = .Failed
 			return idx, false
 		}
+		append(&ctx.loaded.texts, cached_datas[fi_p])
+	}
 
+	results := make([]Parse_File_Result, len(paths))
+	defer delete(results)
+	n_included := 0
+	for b_inc in included {
+		if b_inc {
+			n_included += 1
+		}
+	}
+	n_workers := 1
+	if n_included > 1 {
+		n_workers = 8
+		if n_workers > n_included {
+			n_workers = n_included
+		}
+	}
+	if n_workers <= 1 {
+		job := Parse_Worker_Job{
+			paths = paths[:],
+			datas = cached_datas,
+			included = included,
+			defined_names = pkg_defined_names,
+			results = results,
+			worker_id = 0,
+			worker_count = 1,
+		}
+		for fi in 0 ..< len(paths) {
+			if included[fi] {
+				parse_one_import_file(&job, fi)
+			}
+		}
+	} else {
+		threads := make([]u64, n_workers)
+		defer delete(threads)
+		created := make([]bool, n_workers)
+		defer delete(created)
+		jobs := make([]Parse_Worker_Job, n_workers)
+		defer delete(jobs)
+		for wi in 0 ..< n_workers {
+			jobs[wi] = Parse_Worker_Job{
+				paths = paths[:],
+				datas = cached_datas,
+				included = included,
+				defined_names = pkg_defined_names,
+				results = results,
+				worker_id = wi,
+				worker_count = n_workers,
+			}
+			rc := pthread_create(&threads[wi], nil, parse_worker_entry, &jobs[wi])
+			if rc == 0 {
+				created[wi] = true
+			} else {
+				parse_worker_entry(&jobs[wi])
+			}
+		}
+		for wi in 0 ..< n_workers {
+			if created[wi] {
+				pthread_join(threads[wi], nil)
+			}
+		}
+	}
+
+	for fi_p in 0 ..< len(paths) {
+		res := &results[fi_p]
+		if !included[fi_p] {
+			diag.destroy(&res.diags)
+			continue
+		}
+		parsed := res.parsed
+		parsed_loc := res.loc
+		if !res.lex_ok || !res.parse_ok {
+			for item in res.diags.items {
+				append(&ctx.diags.items, item)
+			}
+			delete(res.diags.items)
+			res.diags.items = nil
+			res.parsed = nil
+			res.loc = nil
+			cleanup_parse_results(results, fi_p)
+			ctx.packages[idx].state = .Failed
+			return idx, false
+		}
+		for item in res.diags.items {
+			append(&ctx.diags.items, item)
+		}
+		delete(res.diags.items)
+		res.diags.items = nil
 		if !have_expected_name {
 			expected_name = parsed.package_name
 			have_expected_name = true
 		} else if parsed.package_name != expected_name {
 			add_at_loc(ctx, parent_loc, imp.pos, "package name mismatch in '%s': expected '%s', got '%s'", key_copy, expected_name, parsed.package_name)
-			ast.destroy_file(parsed)
-			destroy_file_loc(parsed_loc)
-			free(parsed_loc)
+			res.parsed = nil
+			res.loc = nil
+			cleanup_parse_results(results, fi_p)
 			ctx.packages[idx].state = .Failed
 			return idx, false
-		}
-		{
-			has_fs := false
-			has_fv := false
-			for pd_n in parsed.procs {
-				if pd_n.name == "fmt_string" { has_fs = true }
-				if pd_n.name == "_fmt_value" { has_fv = true }
-			}
 		}
 		append(&ctx.packages[idx].files, parsed)
 		ctx.file_locs[parsed] = parsed_loc
@@ -807,6 +985,10 @@ register_symbol_scoped :: proc(ctx: ^Load_Context, pkg_index: int, orig: string,
 		return
 	}
 	pkg := &ctx.packages[pkg_index]
+	if pkg.scoped_names == nil {
+		pkg.scoped_names = make(map[string]bool)
+	}
+	pkg.scoped_names[orig] = true
 	key := scoped_symbol_key(orig, file_idx)
 	if _, exists := pkg.symbols[key]; exists {
 		return
@@ -820,7 +1002,7 @@ symbol_lookup :: proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (stri
 		return "", false
 	}
 	pkg := &ctx.packages[pkg_index]
-	if ctx.rewrite_file_idx >= 0 {
+	if ctx.rewrite_file_idx >= 0 && pkg.scoped_names != nil && pkg.scoped_names[name] {
 		if mangled, ok := pkg.symbols[scoped_symbol_key(name, ctx.rewrite_file_idx)]; ok {
 			return mangled, true
 		}
@@ -846,7 +1028,7 @@ register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) {
 	buf := make([]u8, len(prefix) + len(orig))
 	copy(buf[:len(prefix)], transmute([]u8)prefix)
 	copy(buf[len(prefix):], transmute([]u8)orig)
-	append_file_owned_bytes(ctx.main_file, buf)
+	append(&ctx.owned_mangle_bytes, buf)
 	pkg.symbols[orig] = string(buf)
 }
 
@@ -899,6 +1081,25 @@ build_symbols :: proc(ctx: ^Load_Context) {
 }
 
 @(private)
+flush_mangle_bytes :: proc(ctx: ^Load_Context) {
+	if len(ctx.owned_mangle_bytes) == 0 {
+		return
+	}
+	old := ctx.main_file.owned_bytes
+	extra := len(ctx.owned_mangle_bytes)
+	next := make([][]u8, len(old) + extra)
+	copy(next, old)
+	for b, i in ctx.owned_mangle_bytes {
+		next[len(old) + i] = b
+	}
+	if old != nil {
+		delete(old)
+	}
+	ctx.main_file.owned_bytes = next
+	clear(&ctx.owned_mangle_bytes)
+}
+
+@(private)
 mangle_declarations :: proc(ctx: ^Load_Context) {
 	for i in 0 ..< len(ctx.packages) {
 		pkg := &ctx.packages[i]
@@ -933,10 +1134,19 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 								member = mangled_pg
 							}
 						}
-					} else if mangled, ok := pkg.symbols[scoped_symbol_key(member, fi)]; ok {
-						member = mangled
-					} else if mangled, ok := pkg.symbols[member]; ok {
-						member = mangled
+					} else {
+						found_member := false
+						if pkg.scoped_names != nil && pkg.scoped_names[member] {
+							if mangled, ok := pkg.symbols[scoped_symbol_key(member, fi)]; ok {
+								member = mangled
+								found_member = true
+							}
+						}
+						if !found_member {
+							if mangled, ok := pkg.symbols[member]; ok {
+								member = mangled
+							}
+						}
 					}
 				}
 			}
@@ -1324,6 +1534,118 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 		rewrite_type(ctx, pkg_index, tv, loc)
 	}
 	rewrite_expr(ctx, pkg_index, te.array_len_expr, loc)
+}
+
+Rewrite_Task :: struct {
+	pkg_index: int,
+	f:         ^ast.File,
+	loc:       ^File_Loc,
+}
+
+Rewrite_Worker_State :: struct {
+	ok:      bool,
+	diags:   diag.List,
+	missing: [dynamic]int,
+}
+
+Rewrite_Worker_Job :: struct {
+	base_ctx:      ^Load_Context,
+	tasks:         []Rewrite_Task,
+	worker_id:     int,
+	worker_count:  int,
+	state:         ^Rewrite_Worker_State,
+}
+
+@(private)
+rewrite_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
+	context = runtime.default_context()
+	ar := new(arena.Arena)
+	context.allocator = arena.allocator(ar)
+	job := cast(^Rewrite_Worker_Job)arg
+	wc := job.base_ctx^
+	wc.rewrite_file_idx = -1
+	wc.types_seen = make(map[^ast.Type_Expr]bool)
+	wc.missing_member_positions = nil
+	wc.ok = true
+	local_diags: diag.List
+	wc.diags = &local_diags
+	for ti := job.worker_id; ti < len(job.tasks); ti += job.worker_count {
+		task := job.tasks[ti]
+		rewrite_file(&wc, task.pkg_index, task.f, task.loc)
+	}
+	st := job.state
+	st.ok = wc.ok
+	st.diags = local_diags
+	st.missing = wc.missing_member_positions
+	delete(wc.types_seen)
+	return nil
+}
+
+@(private)
+rewrite_all_files :: proc(ctx: ^Load_Context) {
+	tasks := make([dynamic]Rewrite_Task, 0, 256)
+	defer delete(tasks)
+	for i in 0 ..< len(ctx.packages) {
+		for f in ctx.packages[i].files {
+			if f == nil {
+				continue
+			}
+			append(&tasks, Rewrite_Task{pkg_index = i, f = f, loc = file_loc_of(ctx, f)})
+		}
+	}
+	n_tasks := len(tasks)
+	if n_tasks == 0 {
+		return
+	}
+	n_workers := 1
+	if n_tasks > 1 {
+		n_workers = 8
+		if n_workers > n_tasks {
+			n_workers = n_tasks
+		}
+	}
+	threads := make([]u64, n_workers)
+	defer delete(threads)
+	created := make([]bool, n_workers)
+	defer delete(created)
+	states := make([]Rewrite_Worker_State, n_workers)
+	defer delete(states)
+	jobs := make([]Rewrite_Worker_Job, n_workers)
+	defer delete(jobs)
+	for wi in 0 ..< n_workers {
+		jobs[wi] = Rewrite_Worker_Job{
+			base_ctx = ctx,
+			tasks = tasks[:],
+			worker_id = wi,
+			worker_count = n_workers,
+			state = &states[wi],
+		}
+		rc := pthread_create(&threads[wi], nil, rewrite_worker_entry, &jobs[wi])
+		if rc == 0 {
+			created[wi] = true
+		} else {
+			rewrite_worker_entry(&jobs[wi])
+		}
+	}
+	for wi in 0 ..< n_workers {
+		if created[wi] {
+			pthread_join(threads[wi], nil)
+		}
+	}
+	for wi in 0 ..< n_workers {
+		st := &states[wi]
+		if !st.ok {
+			ctx.ok = false
+		}
+		for item in st.diags.items {
+			append(&ctx.diags.items, item)
+		}
+		delete(st.diags.items)
+		for mp in st.missing {
+			append(&ctx.missing_member_positions, mp)
+		}
+		delete(st.missing)
+	}
 }
 
 @(private)

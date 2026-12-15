@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import src "../source"
+import arena "../arena"
 import "../diag"
 import "../lexer"
 import "../parser"
@@ -71,6 +72,13 @@ find_interpreter :: proc() -> string {
 // check_file runs lexing, parsing, package loading, and semantic checking
 // without generating code or linking.
 check_file :: proc(src_path, text: string) -> bool {
+	ar := arena.make()
+	old_alloc := context.allocator
+	context.allocator = arena.allocator(&ar)
+	defer {
+		context.allocator = old_alloc
+		arena.destroy(&ar)
+	}
 	file: src.File
 	src.file_init(&file, src_path, text)
 	defer src.file_destroy(&file)
@@ -93,10 +101,8 @@ check_file :: proc(src_path, text: string) -> bool {
 		}
 		return false
 	}
-	defer ast.destroy_file(ast_file)
 
 	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags)
-	defer packages.destroy_loaded(&loaded)
 	if !loaded_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -106,7 +112,6 @@ check_file :: proc(src_path, text: string) -> bool {
 	}
 
 	program, checked_ok := sema.check(ast_file, &diags)
-	defer checked.destroy_program(&program)
 	if !checked_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -122,6 +127,13 @@ check_file :: proc(src_path, text: string) -> bool {
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
 compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false) -> bool {
+	ar := arena.make()
+	old_alloc := context.allocator
+	context.allocator = arena.allocator(&ar)
+	defer {
+		context.allocator = old_alloc
+		arena.destroy(&ar)
+	}
 	file: src.File
 	src.file_init(&file, src_path, text)
 	defer src.file_destroy(&file)
@@ -144,10 +156,8 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		}
 		return false
 	}
-	defer ast.destroy_file(ast_file)
 
 	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags)
-	defer packages.destroy_loaded(&loaded)
 	if !loaded_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -195,8 +205,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		ast_file.procs = new_procs
 	}
 
-	program, checked_ok := sema.check(ast_file, &diags)
-	defer checked.destroy_program(&program)
+	program, checked_ok := sema.check(ast_file, &diags, true)
 	if !checked_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {

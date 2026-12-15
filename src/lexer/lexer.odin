@@ -210,10 +210,14 @@ Lexer :: struct {
 	line: int,
 }
 
-lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token {
+lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_check {
 	l := Lexer{file = file, diags = diags, line = 1}
-	tokens := make([dynamic]Token, 0, 128)
-
+	cap := len(file.text) / 4 + 32
+	if cap < 32 {
+		cap = 32
+	}
+	toks := make([]Token, cap)
+	n := 0
 	for {
 		skip_trivia(&l)
 		if l.pos >= len(file.text) {
@@ -221,27 +225,39 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token {
 		}
 		tok := scan_token(&l)
 		tok.line = l.line
-		append(&tokens, tok)
+		if n >= len(toks) {
+			nt := make([]Token, len(toks) * 2)
+			copy(nt, toks[:n])
+			toks = nt
+		}
+		toks[n] = tok
+		n += 1
 		if tok.kind == .Invalid {
 			break
 		}
 	}
-	append(&tokens, Token{kind = .EOF, pos = l.pos, end = l.pos, line = l.line})
-	return tokens[:]
+	if n >= len(toks) {
+		nt := make([]Token, len(toks) * 2)
+		copy(nt, toks[:n])
+		toks = nt
+	}
+	toks[n] = Token{kind = .EOF, pos = l.pos, end = l.pos, line = l.line}
+	n += 1
+	return toks[:n]
 }
 
 @(private)
-is_ident_start :: proc(c: u8) -> bool {
+is_ident_start :: #force_inline proc(c: u8) -> bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
 }
 
 @(private)
-is_ident_continue :: proc(c: u8) -> bool {
+is_ident_continue :: #force_inline proc(c: u8) -> bool {
 	return is_ident_start(c) || (c >= '0' && c <= '9')
 }
 
 @(private)
-is_digit :: proc(c: u8) -> bool {
+is_digit :: #force_inline proc(c: u8) -> bool {
 	return c >= '0' && c <= '9'
 }
 
@@ -259,7 +275,7 @@ digit_value :: proc(c: u8) -> (value: u64, ok: bool) {
 }
 
 @(private)
-skip_trivia :: proc(l: ^Lexer) {
+skip_trivia :: proc(l: ^Lexer) #no_bounds_check {
 	text := l.file.text
 	for l.pos < len(text) {
 		c := text[l.pos]
@@ -348,7 +364,7 @@ keyword_kind :: proc(word: string) -> Token_Kind {
 }
 
 @(private)
-scan_token :: proc(l: ^Lexer) -> Token {
+scan_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
 	c := text[l.pos]

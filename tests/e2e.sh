@@ -4670,6 +4670,30 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run static_local 42 'package main
+counter :: proc() -> int {
+	@(static) n: int
+	n += 1
+	return n
+}
+main :: proc() -> int {
+	if counter() != 1 { return 1 }
+	if counter() != 2 { return 2 }
+	if counter() != 3 { return 3 }
+	return 42
+}'
+
+build_and_run for_iter_init 42 'package main
+main :: proc() -> int {
+	total := 0
+	for j := 1; v in []int{10, 20, 12} {
+		if j != 1 { return 2 }
+		total += v
+	}
+	if total != 42 { return 1 }
+	return 42
+}'
+
 build_and_run init_fini_procs 42 'package main
 x: int
 y: int
