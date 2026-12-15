@@ -2173,112 +2173,27 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				return nil, false
 			}
 
-			if iter_expr.kind == .Call {
-				iter_stmt := new_stmt(p, .For_Iter, first_tok.pos)
-				iter_stmt.expr = iter_expr
-				iter_stmt.body = body
-				if iter_form == 2 {
-					names := make([]string, 2)
-					positions := make([]int, 2)
-					names[0] = text_of(file, first_tok)
-					positions[0] = first_tok.pos
-					names[1] = text_of(file, second_tok)
-					positions[1] = second_tok.pos
-					iter_stmt.names = names
-					iter_stmt.name_positions = positions
-				} else {
-					names := make([]string, 1)
-					positions := make([]int, 1)
-					names[0] = text_of(file, first_tok)
-					positions[0] = first_tok.pos
-					iter_stmt.names = names
-					iter_stmt.name_positions = positions
-				}
-				return iter_stmt, true
-			}
-
-			// Lower collection iteration to a block with a once-evaluated
-			// temporary collection, an index variable, and a regular for loop.
-			p.iter_counter += 1
-			iter_name := fmt.aprintf("__iter_%d", p.iter_counter)
-			idx_name := fmt.aprintf("__idx_%d", p.iter_counter)
-			pos := first_tok.pos
-			value_tok := first_tok
-
-			// __iter_N := collection_expr
-			iter_decl := new_stmt(p, .Var_Decl, pos)
-			iter_decl.name = iter_name
-			iter_decl.name_pos = pos
-			iter_decl.expr = iter_expr
-
-			// __idx_N := 0
-			idx_init := new_stmt(p, .Var_Decl, pos)
-			idx_init.name = idx_name
-			idx_init.name_pos = pos
-			idx_init.expr = make_int_lit_expr(0, pos)
-
-			// __idx_N < len(__iter_N)
-			cond := new(ast.Expr)
-			cond.kind = .Binary
-			cond.pos = pos
-			cond.binary_op = .Lt
-			cond.left = make_ident_expr(idx_name, pos)
-			len_call := new(ast.Expr)
-			len_call.kind = .Call
-			len_call.pos = pos
-			len_call.name = "len"
-			len_args := make([]^ast.Expr, 1)
-			len_args[0] = make_ident_expr(iter_name, pos)
-			len_call.args = len_args
-			cond.right = len_call
-
-			// __idx_N += 1
-			post := new_stmt(p, .Assign, pos)
-			post.assign_op = .Add
-			post.lhs = make_ident_expr(idx_name, pos)
-			post.expr = make_int_lit_expr(1, pos)
-
-			prepend_count := 2 if iter_form == 2 else 1
-			new_body := make([]^ast.Stmt, len(body) + prepend_count)
-			bi := 0
+			iter_stmt := new_stmt(p, .For_Iter, first_tok.pos)
+			iter_stmt.expr = iter_expr
+			iter_stmt.body = body
 			if iter_form == 2 {
-				// i := __idx_N (second variable is the index)
-				index_decl := new_stmt(p, .Var_Decl, second_tok.pos)
-				index_decl.name = text_of(file, second_tok)
-				index_decl.name_pos = second_tok.pos
-				index_decl.expr = make_ident_expr(idx_name, second_tok.pos)
-				new_body[bi] = index_decl
-				bi += 1
+				names := make([]string, 2)
+				positions := make([]int, 2)
+				names[0] = text_of(file, first_tok)
+				positions[0] = first_tok.pos
+				names[1] = text_of(file, second_tok)
+				positions[1] = second_tok.pos
+				iter_stmt.names = names
+				iter_stmt.name_positions = positions
+			} else {
+				names := make([]string, 1)
+				positions := make([]int, 1)
+				names[0] = text_of(file, first_tok)
+				positions[0] = first_tok.pos
+				iter_stmt.names = names
+				iter_stmt.name_positions = positions
 			}
-			// v := __iter_N[__idx_N]
-			value_decl := new_stmt(p, .Var_Decl, value_tok.pos)
-			value_decl.name = text_of(file, value_tok)
-			value_decl.name_pos = value_tok.pos
-			index_expr := new(ast.Expr)
-			index_expr.kind = .Index
-			index_expr.pos = value_tok.pos
-			index_expr.left = make_ident_expr(iter_name, pos)
-			index_expr.right = make_ident_expr(idx_name, pos)
-			value_decl.expr = index_expr
-			new_body[bi] = value_decl
-			bi += 1
-			for s, j in body {
-				new_body[bi + j] = s
-			}
-			delete(body)
-
-			loop := new_stmt(p, .For, pos)
-			loop.init = idx_init
-			loop.cond = cond
-			loop.post = post
-			loop.body = new_body
-
-			block := new_stmt(p, .Block, pos)
-			bl := make([]^ast.Stmt, 2)
-			bl[0] = iter_decl
-			bl[1] = loop
-			block.body = bl
-			return block, true
+			return iter_stmt, true
 		}
 	}
 

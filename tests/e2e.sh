@@ -3658,6 +3658,42 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run map_iteration 42 'package main
+main :: proc() -> int {
+	m := make(map[string]int)
+	m["a"] = 1
+	m["bb"] = 2
+	m["ccc"] = 3
+	delete_key(&m, "bb")
+	sum := 0
+	keys := 0
+	for k, v in m {
+		sum += v
+		keys += len(k)
+	}
+	if sum != 4 { return 1 }
+	if keys != 4 { return 2 }
+	n := 0
+	for k in m {
+		if len(k) == 0 { return 3 }
+		n += 1
+	}
+	if n != 2 { return 4 }
+	for k, v in m {
+		if v == 3 { break }
+		n += 100
+	}
+	if n != 2 && n != 102 { return 5 }
+	mi := make(map[int]int)
+	for i in 0..<5 { mi[i] = i * 10 }
+	total := 0
+	for _, v in mi { total += v }
+	if total != 100 { return 6 }
+	empty := make(map[string]int)
+	for _, _ in empty { return 7 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

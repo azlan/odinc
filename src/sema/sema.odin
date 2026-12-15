@@ -5047,18 +5047,56 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		return s, true
 
 	case .For_Iter:
-		call_checked := check_expr_impl(c, stmt.expr, false, true)
-		if call_checked == nil {
-			return nil, false
-		}
-		if call_checked.kind != .Call {
-			diag.add(c.diags, stmt.expr.pos, "iterator expression must be a procedure call")
-			return nil, false
-		}
-		nret := call_return_count(c, call_checked)
+		pos := stmt.pos
 		c.iter_counter += 1
 		counter := c.iter_counter
-		pos := stmt.pos
+		call_checked: ^checked.Expr = nil
+		nret := 0
+		if stmt.expr.kind == .Call {
+			call_checked = check_expr_impl(c, stmt.expr, false, true)
+			if call_checked == nil {
+				return nil, false
+			}
+			nret = call_return_count(c, call_checked)
+		} else {
+			probe := check_expr(c, stmt.expr, false)
+			if probe == nil {
+				return nil, false
+			}
+			if types.kind_of(&c.program.types, probe.type) == .Map {
+				minfo := types.info_of(&c.program.types, probe.type)
+				fs := new_stmt(c, .For_Map, pos)
+				fs.expr = probe
+				fs.key_local = -1
+				fs.value_local = -1
+				scopes_push(&c.scopes)
+				declare_map_var := proc(cc: ^Checker, name: string, npos: int, ty: types.ID) -> int {
+					if name == "_" {
+						return -1
+					}
+					idx := len(cc.procedure.locals)
+					append(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos})
+					scopes_declare(&cc.scopes, name, idx)
+					return idx
+				}
+				fs.key_local = declare_map_var(c, stmt.names[0], stmt.name_positions[0], minfo.key_elem)
+				if len(stmt.names) == 2 {
+					fs.value_local = declare_map_var(c, stmt.names[1], stmt.name_positions[1], types.elem_of(&c.program.types, probe.type))
+				}
+				c.loop_depth += 1
+				c.break_depth += 1
+				body, body_ok := check_block(c, stmt.body)
+				c.break_depth -= 1
+				c.loop_depth -= 1
+				scopes_pop(&c.scopes)
+				if !body_ok {
+					return nil, false
+				}
+				fs.body = body
+				return fs, true
+			}
+			nret = 1
+		}
 		if nret == 2 || nret == 3 {
 			last_type := call_return_type_at(c, call_checked, nret - 1)
 			if last_type != types.BOOL {

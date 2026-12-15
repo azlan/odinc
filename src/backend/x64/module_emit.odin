@@ -4128,6 +4128,69 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		emit_jmp(p, cond_label)
 		bind_label(p, end_label)
 
+	case .For_Map:
+		tt := &p.m.program.types
+		map_type := stmt.expr.type
+		minfo := types.info_of(tt, map_type)
+		edata := types.struct_data(tt, minfo.map_entry)
+		entry_size := types.size_of(tt, minfo.map_entry)
+		used_off := edata.fields[2].offset
+		value_off := edata.fields[1].offset
+		map_temp := alloc_temp(p, 8)
+		i_temp := alloc_temp(p, 8)
+		entry_temp := alloc_temp(p, 8)
+		emit_expr(p, stmt.expr)
+		mov_m64_r64(e, .RBP, -i32(map_temp), .RAX)
+		mov_r32_imm32(e, .RAX, 0)
+		mov_m64_r64(e, .RBP, -i32(i_temp), .RAX)
+		cond_label := new_label(p)
+		inc_label := new_label(p)
+		end_label := new_label(p)
+		bind_label(p, cond_label)
+		mov_r64_m64(e, .RAX, .RBP, -i32(map_temp))
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, end_label)
+		mov_r64_m64(e, .RCX, .RAX, 8)
+		mov_r64_m64(e, .RAX, .RBP, -i32(i_temp))
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .AE, end_label)
+		mov_r64_m64(e, .RAX, .RBP, -i32(map_temp))
+		mov_r64_m64(e, .RAX, .RAX, 0)
+		mov_r64_m64(e, .RCX, .RBP, -i32(i_temp))
+		mov_r64_imm64(e, .RDX, u64(entry_size))
+		imul_r64_r64(e, .RCX, .RDX)
+		add_r64_r64(e, .RAX, .RCX)
+		mov_m64_r64(e, .RBP, -i32(entry_temp), .RAX)
+		movzx_r32_m8(e, .RAX, .RAX, i32(used_off))
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, inc_label)
+		if stmt.key_local >= 0 {
+			mov_r64_m64(e, .RAX, .RBP, -i32(entry_temp))
+			lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.key_local))
+			emit_copy_bytes(e, types.size_of(tt, minfo.key_elem))
+		}
+		if stmt.value_local >= 0 {
+			mov_r64_m64(e, .RAX, .RBP, -i32(entry_temp))
+			if value_off != 0 {
+				add_r64_imm32(e, .RAX, u32(value_off))
+			}
+			lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.value_local))
+			emit_copy_bytes(e, types.size_of(tt, types.elem_of(tt, map_type)))
+		}
+		loop_defer_mark := len(p.defers)
+		append(&p.loops, Loop_Target{break_label = end_label, continue_label = inc_label, defer_mark = loop_defer_mark})
+		for bs in stmt.body {
+			emit_stmt(p, bs)
+		}
+		emit_and_pop_defers(p, loop_defer_mark)
+		resize(&p.loops, len(p.loops) - 1)
+		bind_label(p, inc_label)
+		mov_r64_m64(e, .RAX, .RBP, -i32(i_temp))
+		add_r64_imm32(e, .RAX, 1)
+		mov_m64_r64(e, .RBP, -i32(i_temp), .RAX)
+		emit_jmp(p, cond_label)
+		bind_label(p, end_label)
+
 	case .Break:
 		assert(len(p.loops) > 0)
 		target := p.loops[len(p.loops) - 1]

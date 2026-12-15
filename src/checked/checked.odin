@@ -33,7 +33,7 @@ Expr :: struct {
 	args: []^Expr,
 }
 
-Stmt_Kind :: enum { Init_Local, Init_Locals, Assign, Multi_Assign, Return, Expr, If, For, Switch, Block, Break, Continue, Defer }
+Stmt_Kind :: enum { Init_Local, Init_Locals, Assign, Multi_Assign, Return, Expr, If, For, For_Map, Switch, Block, Break, Continue, Defer }
 
 Switch_Case :: struct {
 	values: []^Expr,
@@ -63,6 +63,9 @@ Stmt :: struct {
 	init: ^Stmt,
 	post: ^Stmt,
 	switch_base: ^Expr,
+	// For_Map loop variable locals (-1 when absent or '_').
+	key_local: int,
+	value_local: int,
 	is_type_switch: bool,
 	// Switch case bodies and case expressions (`expr` is the tag, if any).
 	cases: []Switch_Case,

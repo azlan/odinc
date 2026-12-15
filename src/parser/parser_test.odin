@@ -812,12 +812,12 @@ main :: proc() -> int {
 	testing.expect_value(t, block2.expr.kind, ast.Expr_Kind.Call)
 	testing.expect_value(t, len(block2.body), 1)
 
-	// String collection uses the same lowering.
+	// String collection uses the same For_Iter form (lowered later by sema).
 	block3 := body[3]
-	testing.expect_value(t, block3.kind, ast.Stmt_Kind.Block)
-	testing.expect_value(t, block3.body[0].name, "__iter_1")
-	testing.expect_value(t, block3.body[0].expr.kind, ast.Expr_Kind.String_Literal)
-	testing.expect_value(t, block3.body[1].body[0].name, "b")
+	testing.expect_value(t, block3.kind, ast.Stmt_Kind.For_Iter)
+	testing.expect_value(t, block3.names[0], "b")
+	testing.expect_value(t, block3.expr.kind, ast.Expr_Kind.String_Literal)
+	testing.expect_value(t, block3.body[0].kind, ast.Stmt_Kind.Assign)
 
 	// Exclusive range loop remains unchanged.
 	block4 := body[4]
@@ -872,33 +872,22 @@ main :: proc() {
 	testing.expect_value(t, len(body), 4)
 
 	outer := body[2]
-	testing.expect_value(t, outer.kind, ast.Stmt_Kind.Block)
-	testing.expect_value(t, len(outer.body), 2)
-	outer_loop := outer.body[1]
-	testing.expect_value(t, outer_loop.kind, ast.Stmt_Kind.For)
-	testing.expect_value(t, len(outer_loop.body), 3)
-	outer_iter_name := outer.body[0].name
-	outer_idx_name := outer_loop.init.name
-	testing.expect(t, outer_iter_name != "")
-	testing.expect(t, outer_idx_name != "")
+	testing.expect_value(t, outer.kind, ast.Stmt_Kind.For_Iter)
+	testing.expect_value(t, len(outer.names), 2)
+	testing.expect_value(t, outer.names[0], "i")
+	testing.expect_value(t, outer.names[1], "row")
+	testing.expect_value(t, outer.expr.kind, ast.Expr_Kind.Ident)
+	testing.expect_value(t, outer.expr.name, "rows")
+	testing.expect_value(t, len(outer.body), 1)
 
-	inner := outer_loop.body[2]
-	testing.expect_value(t, inner.kind, ast.Stmt_Kind.Block)
-	testing.expect_value(t, len(inner.body), 2)
-	inner_iter_name := inner.body[0].name
-	inner_idx_name := inner.body[1].init.name
-	testing.expect(t, inner_iter_name != "")
-	testing.expect(t, inner_idx_name != "")
-	testing.expect(t, inner_iter_name != outer_iter_name)
-	testing.expect(t, inner_idx_name != outer_idx_name)
-
-	inner_loop := inner.body[1]
-	testing.expect_value(t, len(inner_loop.body), 3)
-	testing.expect_value(t, inner_loop.body[0].name, "j")
-	testing.expect_value(t, inner_loop.body[0].expr.name, inner_idx_name)
-	testing.expect_value(t, inner_loop.body[1].name, "x")
-	testing.expect_value(t, inner_loop.body[1].expr.left.name, inner_iter_name)
-	testing.expect_value(t, inner_loop.body[1].expr.right.name, inner_idx_name)
+	inner := outer.body[0]
+	testing.expect_value(t, inner.kind, ast.Stmt_Kind.For_Iter)
+	testing.expect_value(t, len(inner.names), 2)
+	testing.expect_value(t, inner.names[0], "x")
+	testing.expect_value(t, inner.names[1], "j")
+	testing.expect_value(t, inner.expr.name, "row")
+	testing.expect_value(t, len(inner.body), 1)
+	testing.expect_value(t, inner.body[0].kind, ast.Stmt_Kind.Assign)
 
 	// C-style loop disambiguation still parses as a normal for loop.
 	c_loop := body[3]
