@@ -6369,6 +6369,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return out
 			}
 		}
+		if e.name != "context" {
 		if tid_name, tid_found := type_id_from_name(&c.program.types, e.name); tid_found {
 			out := new_expr(c)
 			out.kind = .Int_Literal
@@ -6376,6 +6377,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = types.TYPEID
 			out.int_value = u64(tid_name)
 			return out
+		}
 		}
 		if c.const_env != nil {
 			ci := find_const(c.const_env, e.name)
@@ -11138,7 +11140,7 @@ call_return_type_at :: proc(c: ^Checker, e: ^checked.Expr, index: int) -> types.
 	if e.kind == .Free {
 		return e.type
 	}
-	if e.kind == .Conversion {
+	if e.kind == .Conversion || e.kind == .Transmute {
 		return e.type
 	}
 	if e.callee >= 0 {

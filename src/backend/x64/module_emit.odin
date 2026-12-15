@@ -4951,8 +4951,15 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 	if e.kind == .Free {
 		return e.type
 	}
+	if e.kind == .Conversion || e.kind == .Transmute {
+		return e.type
+	}
 	if e.callee >= 0 {
-		return p.m.program.procs[e.callee].returns[index].type
+		rets_b := p.m.program.procs[e.callee].returns
+		if index < 0 || index >= len(rets_b) {
+			return types.VOID
+		}
+		return rets_b[index].type
 	}
 	pd := types.proc_data(&p.m.program.types, e.left.type)
 	return pd.returns[index]
