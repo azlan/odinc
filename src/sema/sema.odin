@@ -956,6 +956,21 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 		}
 		if left.type == types.INT && right.type == types.INT && (left.int_wide || right.int_wide) {
+			#partial switch e.binary_op {
+			case .Lt, .Le, .Gt, .Ge, .Eq, .Ne:
+				lv_w := i64(left.int_value)
+				rv_w := i64(right.int_value)
+				res_w := false
+				#partial switch e.binary_op {
+				case .Lt: res_w = lv_w < rv_w
+				case .Le: res_w = lv_w <= rv_w
+				case .Gt: res_w = lv_w > rv_w
+				case .Ge: res_w = lv_w >= rv_w
+				case .Eq: res_w = lv_w == rv_w
+				case .Ne: res_w = lv_w != rv_w
+				}
+				return Const_Value{type = types.BOOL, bool_value = res_w}, true
+			}
 			diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
 			return {}, false
 		}
@@ -6685,13 +6700,20 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			}
 			if types.kind_of(&c.program.types, dyn_type_f) == .Dynamic {
 				elem_f := types.elem_of(&c.program.types, dyn_type_f)
-				if e.name == "data" || e.name == "len" || e.name == "cap" {
+				if e.name == "data" || e.name == "len" || e.name == "cap" || e.name == "allocator" {
 					out := new_expr(c)
 					out.kind = .Field
 					out.pos = e.pos
 					out.left = base
-					out.field_offset = 0 if e.name == "data" else (8 if e.name == "len" else 16)
-					out.type = types.add_multi_pointer(&c.program.types, elem_f) if e.name == "data" else types.INT
+					out.field_offset = 0 if e.name == "data" else (8 if e.name == "len" else (16 if e.name == "cap" else 24))
+					if e.name == "data" {
+						out.type = types.add_multi_pointer(&c.program.types, elem_f)
+					} else if e.name == "allocator" {
+						alloc_f := types.find_by_suffix(&c.program.types, "$Allocator")
+						out.type = alloc_f if alloc_f != types.INVALID else types.RAWPTR
+					} else {
+						out.type = types.INT
+					}
 					return out
 				}
 			}
@@ -6807,6 +6829,19 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				conv_bk.type = types.add_multi_pointer(&c.program.types, elem_bk)
 				base = conv_bk
 				base_kind = .Multi_Pointer
+			}
+		}
+		if base_kind == .Pointer {
+			elem_ib := types.elem_of(&c.program.types, base.type)
+			ek_ib := types.kind_of(&c.program.types, elem_ib)
+			if ek_ib == .Dynamic || ek_ib == .String || ek_ib == .Slice || ek_ib == .Array {
+				deref_ib := new_expr(c)
+				deref_ib.kind = .Deref
+				deref_ib.pos = base.pos
+				deref_ib.left = base
+				deref_ib.type = elem_ib
+				base = deref_ib
+				base_kind = ek_ib
 			}
 		}
 		if base_kind != .Array && base_kind != .Slice && base_kind != .String && base_kind != .Multi_Pointer && base_kind != .Dynamic && base_kind != .Simd {
@@ -7824,7 +7859,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 					return nil
 				}
 			} else {
-			inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds, best_int_bounds)
+	inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds, best_int_bounds)
 			delete(best_bounds)
 			if !inst_ok {
 				return nil
@@ -8668,6 +8703,22 @@ diag.add(c.diags, e.pos, "'transmute' requires source and destination types of t
 			_ = check_expr(c, e.args[0], false)
 			return check_expr(c, e.args[1], false)
 		}
+		if callee_index < 0 && call_base_name(e.name) == "alloca" && (len(e.args) == 1 || len(e.args) == 2) {
+			sz_al := check_expr(c, e.args[0], false)
+			if sz_al == nil {
+				return nil
+			}
+			if len(e.args) == 2 {
+				_ = check_expr(c, e.args[1], false)
+			}
+			out := new_expr(c)
+			out.kind = .Alloca
+			out.type = types.RAWPTR
+			out.pos = e.pos
+			out.args = make([]^checked.Expr, 1)
+			out.args[0] = sz_al
+			return out
+		}
 		if callee_index < 0 && call_base_name(e.name) == "byte_swap" && len(e.args) == 1 {
 			arg_bs := check_expr(c, e.args[0], false)
 			if arg_bs == nil {
@@ -8764,7 +8815,7 @@ diag.add(c.diags, e.pos, "'transmute' requires source and destination types of t
 			return out
 		}
 		if callee_index < 0 && call_base_name(e.name) == "quaternion" {
-			comp_names := [4]string{"w", "x", "y", "z"}
+			comp_names := [8]string{"w", "x", "y", "z", "real", "imag", "jmag", "kmag"}
 			comp_args := make([]^checked.Expr, 4)
 			for an, ai in e.args {
 				idx_q := ai
@@ -8774,6 +8825,7 @@ diag.add(c.diags, e.pos, "'transmute' requires source and destination types of t
 						if cn == e.arg_names[ai] { idx_q = ci2; break }
 					}
 				}
+				if idx_q >= 4 { idx_q -= 4 }
 				if idx_q < 0 || idx_q >= 4 {
 					diag.add(c.diags, an.pos, "unknown quaternion component '%s'", e.arg_names[ai] if ai < len(e.arg_names) else "?")
 					return nil
@@ -9131,6 +9183,18 @@ diag.add(c.diags, e.pos, "'transmute' requires source and destination types of t
 						if is_sg && bits_mm < 64 {
 							v_mm = (~u64(0) << uint(bits_mm)) | (u64(1) << uint(bits_mm - 1))
 						}
+					}
+					if !is_max_mm && is_sg {
+						mag_mm := u64(1) << uint(bits_mm - 1) if bits_mm < 64 else u64(0x8000000000000000)
+						lit_mm := new_expr(c)
+						lit_mm.kind = .Int_Literal
+						lit_mm.type = types.INT
+						lit_mm.pos = e.pos
+						lit_mm.int_value = mag_mm
+						out_mm.kind = .Unary
+						out_mm.unary_op = .Neg
+						out_mm.left = lit_mm
+						return out_mm
 					}
 					out_mm.kind = .Int_Literal
 					out_mm.int_value = v_mm

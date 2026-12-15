@@ -526,6 +526,17 @@ popcnt_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 	append(&e.code, 0xF3, 0x0F, 0xB8, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
 }
 
+// sub rsp, rax
+sub_rsp_rax :: proc(e: ^Emitter) {
+	append(&e.code, 0x48, 0x29, 0x04, 0x24)
+}
+
+// mov r64, rsp (register direct via 89 /r with rsp as source)
+mov_r64_rsp :: proc(e: ^Emitter, dst: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0x89, 0xC0 | ((u8(Reg.RSP) & 0x07) << 3) | (u8(dst) & 0x07))
+}
+
 // bsr r64, r/m64 (bit scan reverse)
 bsr_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 	emit_rex(e, true, dst, src)

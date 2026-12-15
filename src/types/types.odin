@@ -167,7 +167,7 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .Any, size = 16, align = 8, name = "any"})
 	append(&t.infos, Info{kind = .Complex64, size = 8, align = 4, elem = F32, name = "complex64"})
 	append(&t.infos, Info{kind = .Complex128, size = 16, align = 8, elem = F64, name = "complex128"})
-	append(&t.infos, Info{kind = .Dynamic, size = 24, align = 8, name = "[dynamic]"})
+	append(&t.infos, Info{kind = .Dynamic, size = 40, align = 8, name = "[dynamic]"})
 	append(&t.infos, Info{kind = .Context, size = 8, align = 8, name = "context"})
 	{
 		scl := add_struct_placeholder(t, "Source_Code_Location")
