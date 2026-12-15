@@ -106,6 +106,16 @@ is_grouped_param_start :: proc(p: ^Parser) -> bool {
 
 @(private)
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
+	if peek(p).kind == .Dollar {
+		tok := advance(p)
+		name_tok, name_ok := expect(p, .Ident)
+		if !name_ok {
+			return nil, false
+		}
+		node := new_type_expr(p, .Polymorphic, tok.pos)
+		node.name = text_of(file, name_tok)
+		return node, true
+	}
 	if peek(p).kind == .Hash {
 		tok := advance(p)
 		simd_tok, simd_ok := expect(p, .Ident)
@@ -953,6 +963,9 @@ scan_type_tokens :: proc(p: ^Parser, start: int) -> int {
 		return i
 	}
 	k := p.tokens[i].kind
+	if k == .Dollar {
+		return i + 2
+	}
 	if k == .Caret {
 		return scan_type_tokens(p, i + 1)
 	}

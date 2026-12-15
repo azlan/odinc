@@ -306,6 +306,9 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 	case "string":
 		return types.STRING, true
 	}
+	if sid, sok := types.lookup_subst(tt, name); sok {
+		return sid, true
+	}
 	id := types.find_named(tt, name)
 	if id != types.INVALID {
 		return id, true
@@ -1544,9 +1547,23 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 }
 
 @(private)
+Generic_Template :: struct {
+	decl: ^ast.Proc,
+	poly_names: [dynamic]string,
+}
+
+Instantiation :: struct {
+	template: int,
+	bounds: []types.ID,
+	proc_index: int,
+}
+
 Checker :: struct {
 	program: ^checked.Program,
 	procedure: ^checked.Procedure,
+	procedure_index: int,
+	templates: ^[dynamic]Generic_Template,
+	instantiations: ^[dynamic]Instantiation,
 	const_env: ^Const_Env,
 	enums: ^[dynamic]Enum_Info,
 	diags: ^diag.List,
@@ -1628,6 +1645,319 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 }
 
 @(private)
+collect_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
+	if te == nil {
+		return
+	}
+	if te.kind == .Polymorphic {
+		for n in names^ {
+			if n == te.name {
+				return
+			}
+		}
+		append(names, te.name)
+		return
+	}
+	collect_poly_names(te.elem, names)
+	for &param in te.proc_params {
+		collect_poly_names(param.type_expr, names)
+	}
+	for &ret in te.proc_returns {
+		collect_poly_names(ret.type_expr, names)
+	}
+}
+
+find_generic_template :: proc(c: ^Checker, name: string) -> int {
+	if c.templates == nil {
+		return -1
+	}
+	for t, i in c.templates^ {
+		if t.decl.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at: types.ID, bounds: []types.ID) -> bool {
+	if te == nil || at == types.INVALID || at == types.VOID {
+		return true
+	}
+	if te.kind == .Polymorphic {
+		for n, i in tmpl.poly_names {
+			if n == te.name {
+				if bounds[i] == types.INVALID {
+					bounds[i] = at
+					return true
+				}
+				return bounds[i] == at
+			}
+		}
+		return false
+	}
+	if te.kind == .Named {
+		// Bare polymorphic name declared via a $T elsewhere in the signature.
+		for n, i in tmpl.poly_names {
+			if n == te.name {
+				if bounds[i] == types.INVALID {
+					bounds[i] = at
+					return true
+				}
+				return bounds[i] == at
+			}
+		}
+		resolved, resolved_ok := resolve_type_expr(&c.program.types, te, c.diags, "parameter type")
+		if !resolved_ok {
+			return false
+		}
+		if resolved == at {
+			return true
+		}
+		// Literal-friendly coercions are accepted here and rechecked by the
+		// normal call argument coercion against the concrete signature.
+		if at == types.INT && (types.is_integer(&c.program.types, resolved) || types.is_float(&c.program.types, resolved)) {
+			return true
+		}
+		if at == types.F64 && types.is_float(&c.program.types, resolved) {
+			return true
+		}
+		if at == types.STRING && resolved == types.CSTRING {
+			return true
+		}
+		return false
+	}
+	#partial switch te.kind {
+	case .Pointer:
+		if types.kind_of(&c.program.types, at) != .Pointer {
+			return false
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+	case .Multi_Pointer:
+		if types.kind_of(&c.program.types, at) != .Multi_Pointer {
+			return false
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+	case .Slice:
+		if types.kind_of(&c.program.types, at) != .Slice {
+			return false
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+	case .Dynamic:
+		if types.kind_of(&c.program.types, at) != .Dynamic {
+			return false
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+	case .Array:
+		if types.kind_of(&c.program.types, at) != .Array {
+			return false
+		}
+		ainfo := types.info_of(&c.program.types, at)
+		if ainfo.array_len != te.array_len {
+			return false
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, ainfo.elem, bounds)
+	case .Procedure:
+		return true
+	case .Bit_Set:
+		if types.kind_of(&c.program.types, at) != .Bit_Set {
+			return false
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+	case .Simd:
+		if types.kind_of(&c.program.types, at) != .Simd {
+			return false
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at), bounds)
+	}
+	resolved, resolved_ok := resolve_type_expr(&c.program.types, te, c.diags, "parameter type")
+	return resolved_ok && resolved == at
+}
+
+instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (int, bool) {
+	if c.instantiations != nil {
+		for ins in c.instantiations^ {
+			if ins.template != tidx || len(ins.bounds) != len(bounds_in) {
+				continue
+			}
+			same := true
+			for b, i in bounds_in {
+				if ins.bounds[i] != b {
+					same = false
+					break
+				}
+			}
+			if same {
+				return ins.proc_index, true
+			}
+		}
+	}
+	tmpl := &c.templates^[tidx]
+	decl := tmpl.decl
+	tt := &c.program.types
+	// Build mangled name: decl.name + "$" + serial
+	serial := len(c.instantiations^) if c.instantiations != nil else 0
+	name_buf := make([dynamic]u8, 0, len(decl.name) + 8)
+	for i in 0 ..< len(decl.name) {
+		append(&name_buf, decl.name[i])
+	}
+	append(&name_buf, '$')
+	{
+		digits: [16]u8
+		nd := 0
+		v := serial
+		if v == 0 {
+			append(&name_buf, '0')
+		} else {
+			for v > 0 {
+				digits[nd] = u8('0' + v % 10)
+				nd += 1
+				v /= 10
+			}
+			for i := nd - 1; i >= 0; i -= 1 {
+				append(&name_buf, digits[i])
+			}
+		}
+	}
+	mangled_name := string(name_buf[:])
+	caller_idx := c.procedure_index
+	saved_names_len := len(tt.subst_names)
+	saved_ids_len := len(tt.subst_ids)
+	for n, i in tmpl.poly_names {
+		append(&tt.subst_names, n)
+		append(&tt.subst_ids, bounds_in[i])
+	}
+	cp: checked.Procedure
+	cp.name = mangled_name
+	cp.is_variadic = decl.variadic
+	sig_ok := true
+	for &param in decl.params {
+		pt, pt_ok := resolve_type_expr(tt, param.type_expr, c.diags, "parameter type")
+		if !pt_ok || pt == types.INVALID || pt == types.VOID {
+			sig_ok = false
+			pt = types.INVALID
+		}
+		for i in 0 ..< len(cp.locals) {
+			if cp.locals[i].name == param.name {
+				diag.add(c.diags, param.name_pos, "duplicate parameter '%s'", param.name)
+				sig_ok = false
+				break
+			}
+		}
+		append(&cp.locals, checked.Local{name = param.name, type = pt, pos = param.name_pos})
+	}
+	cp.param_count = len(cp.locals)
+	if len(decl.returns) > 0 {
+		for &rp in decl.returns {
+			rtype := types.INVALID
+			if rp.type_expr != nil {
+				rt, rt_ok := resolve_type_expr(tt, rp.type_expr, c.diags, "return type")
+				if !rt_ok || rt == types.VOID {
+					sig_ok = false
+				} else {
+					rtype = rt
+				}
+			} else {
+				sig_ok = false
+			}
+			local_index := -1
+			if rp.name != "" {
+				for i in 0 ..< len(cp.locals) {
+					if cp.locals[i].name == rp.name {
+						diag.add(c.diags, rp.name_pos, "duplicate result name '%s'", rp.name)
+						sig_ok = false
+						break
+					}
+				}
+				local_index = len(cp.locals)
+				append(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
+			}
+			append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index})
+		}
+	} else if decl.return_type != nil {
+		rt, rt_ok := resolve_type_expr(tt, decl.return_type, c.diags, "return type")
+		rtype := rt
+		if !rt_ok || rt == types.VOID {
+			sig_ok = false
+			rtype = types.INVALID
+		}
+		append(&cp.returns, checked.Return_Info{type = rtype, name = "", local = -1})
+	}
+	if len(cp.returns) == 0 {
+		cp.return_type = types.VOID
+	} else if len(cp.returns) == 1 {
+		cp.return_type = cp.returns[0].type
+	} else {
+		cp.return_type = types.VOID
+	}
+	if !sig_ok {
+		resize(&tt.subst_names, saved_names_len)
+		resize(&tt.subst_ids, saved_ids_len)
+		checked.destroy_procedure(&cp)
+		return -1, false
+	}
+	new_idx := len(c.program.procs)
+	append(&c.program.procs, cp)
+	bounds_copy := make([]types.ID, len(bounds_in))
+	copy(bounds_copy, bounds_in)
+	append(c.instantiations, Instantiation{template = tidx, bounds = bounds_copy, proc_index = new_idx})
+	saved_scopes := c.scopes
+	saved_loop := c.loop_depth
+	saved_break := c.break_depth
+	saved_ok := c.ok
+	c.procedure = &c.program.procs[new_idx]
+	c.procedure_index = new_idx
+	c.loop_depth = 0
+	c.break_depth = 0
+	c.ok = true
+	c.scopes = Scopes{}
+	scopes_push(&c.scopes)
+	for pi in 0 ..< c.procedure.param_count {
+		scopes_declare(&c.scopes, c.procedure.locals[pi].name, pi)
+	}
+	for ri in 0 ..< len(c.procedure.returns) {
+		ret := c.procedure.returns[ri]
+		if ret.local >= 0 {
+			scopes_declare(&c.scopes, c.procedure.locals[ret.local].name, ret.local)
+		}
+	}
+	for &ast_stmt in decl.body {
+		cs, cs_ok := check_stmt(c, ast_stmt)
+		c.procedure = &c.program.procs[new_idx]
+		if !cs_ok {
+			c.ok = false
+			continue
+		}
+		append(&c.procedure.stmts, cs)
+	}
+	if c.ok && c.procedure.return_type != types.VOID && len(c.procedure.returns) <= 1 && !sequence_always_returns(c.procedure.stmts[:]) {
+		diag.add(c.diags, decl.end_pos, "missing return statement in procedure '%s'", decl.name)
+		c.ok = false
+	}
+	if c.ok && len(c.procedure.returns) > 1 && !sequence_always_returns(c.procedure.stmts[:]) {
+		diag.add(c.diags, decl.end_pos, "missing return statement in procedure '%s'", decl.name)
+		c.ok = false
+	}
+	inner_ok := c.ok
+	for len(c.scopes.marks) > 0 {
+		scopes_pop(&c.scopes)
+	}
+	delete(c.scopes.entries)
+	delete(c.scopes.marks)
+	delete(c.scopes.usings)
+	delete(c.scopes.using_marks)
+	resize(&tt.subst_names, saved_names_len)
+	resize(&tt.subst_ids, saved_ids_len)
+	c.scopes = saved_scopes
+	c.loop_depth = saved_loop
+	c.break_depth = saved_break
+	c.ok = saved_ok
+	if caller_idx >= 0 {
+		c.procedure = &c.program.procs[caller_idx]
+		c.procedure_index = caller_idx
+	}
+	return new_idx, inner_ok
+}
+
 proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) -> types.ID {
 	params := make([dynamic]types.ID, 0, cp.param_count)
 	defer delete(params)
@@ -1878,6 +2208,13 @@ struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -
 resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, label: string) -> (types.ID, bool) {
 	if te == nil {
 		return types.VOID, true
+	}
+	if te.kind == .Polymorphic {
+		if sid, sok := types.lookup_subst(tt, te.name); sok {
+			return sid, true
+		}
+		diag.add(diags, te.pos, "undeclared polymorphic parameter '%s'", te.name)
+		return types.INVALID, false
 	}
 	if te.kind == .Bit_Set {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
@@ -2388,6 +2725,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 
+		if find_generic_template(c, e.name) >= 0 {
+			diag.add(c.diags, e.pos, "polymorphic procedure '%s' cannot be used as a value", e.name)
+			return nil
+		}
 		if count_procs_named(c.program, e.name) > 1 {
 			diag.add(c.diags, e.pos, "ambiguous procedure group '%s' used as a value", e.name)
 			return nil
@@ -3049,7 +3390,86 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return check_indirect_call(c, e, callee_expr, allow_multi)
 			}
 		}
-		callee_index := find_proc(c.program, e.name)
+		callee_index := -1
+		generic_resolved := false
+		if e.left == nil && find_generic_template(c, e.name) >= 0 {
+			// Try each same-name template; first successful inference wins.
+			best_tidx := -1
+			best_bounds: []types.ID = nil
+			for tidx in 0 ..< len(c.templates^) {
+				tmpl := &c.templates^[tidx]
+				if tmpl.decl.name != e.name {
+					continue
+				}
+				if len(e.args) != len(tmpl.decl.params) && !tmpl.decl.variadic {
+					continue
+				}
+				if tmpl.decl.variadic && len(e.args) < len(tmpl.decl.params) {
+					continue
+				}
+				bounds := make([]types.ID, len(tmpl.poly_names))
+				defer delete(bounds)
+				for i in 0 ..< len(bounds) {
+					bounds[i] = types.INVALID
+				}
+				checked_args := make([]^checked.Expr, len(e.args))
+				args_ok := true
+				for a, i in e.args {
+					ca := check_expr(c, a, false)
+					if ca == nil {
+						args_ok = false
+						break
+					}
+					checked_args[i] = ca
+				}
+				if !args_ok {
+					delete(checked_args)
+					return nil
+				}
+				infer_ok := true
+				for param, i in tmpl.decl.params {
+					if !infer_poly_from_type(c, tmpl, param.type_expr, checked_args[i].type, bounds) {
+						infer_ok = false
+						break
+					}
+				}
+				delete(checked_args)
+				if !infer_ok {
+					continue
+				}
+				all_bound := true
+				for b in bounds {
+					if b == types.INVALID {
+						all_bound = false
+						break
+					}
+				}
+				if !all_bound {
+					continue
+				}
+				best_tidx = tidx
+				best_bounds = make([]types.ID, len(bounds))
+				copy(best_bounds, bounds)
+				_ = best_bounds
+				break
+			}
+			if best_tidx < 0 {
+				diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.name)
+				return nil
+			}
+			inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds)
+			delete(best_bounds)
+			if !inst_ok {
+				return nil
+			}
+			callee_index = inst_idx
+			generic_resolved = true
+			// Restore caller procedure pointer after possible procs realloc.
+			c.procedure = &c.program.procs[c.procedure_index]
+		}
+		if !generic_resolved {
+			callee_index = find_proc(c.program, e.name)
+		}
 		if callee_index >= 0 && count_procs_named(c.program, e.name) > 1 {
 			// Overload resolution: score candidates against checked arguments.
 			checked_args := make([]^checked.Expr, len(e.args))
@@ -4689,10 +5109,59 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	}
 
 	// Procedure signatures and parameter slots.
+	templates := make([dynamic]Generic_Template, 0, 4)
+	defer {
+		for &t in templates {
+			delete(t.poly_names)
+		}
+		delete(templates)
+	}
+	instantiations := make([dynamic]Instantiation, 0, 8)
+	defer {
+		for &ins in instantiations {
+			delete(ins.bounds)
+		}
+		delete(instantiations)
+	}
+	proc_index_of_apd := make([]int, len(file.procs))
+	defer delete(proc_index_of_apd)
+	for i in 0 ..< len(proc_index_of_apd) {
+		proc_index_of_apd[i] = -1
+	}
 	has_main := false
-	for &apd in file.procs {
+	for &apd, apd_index in file.procs {
 		if apd.name == "main" {
 			has_main = true
+		}
+
+		{
+			poly_names := make([dynamic]string, 0, 2)
+			for &param in apd.params {
+				collect_poly_names(param.type_expr, &poly_names)
+			}
+			for &rp in apd.returns {
+				collect_poly_names(rp.type_expr, &poly_names)
+			}
+			if apd.return_type != nil {
+				collect_poly_names(apd.return_type, &poly_names)
+			}
+			if len(poly_names) > 0 {
+				if apd.is_foreign {
+					diag.add(diags, apd.name_pos, "foreign procedures cannot be polymorphic yet")
+					valid = false
+				}
+				if apd.variadic {
+					diag.add(diags, apd.name_pos, "polymorphic variadic procedures are not supported yet")
+					valid = false
+				}
+				if apd.name == "main" {
+					diag.add(diags, apd.name_pos, "entry point 'main' cannot be polymorphic")
+					valid = false
+				}
+				append(&templates, Generic_Template{decl = &apd, poly_names = poly_names})
+				continue
+			}
+			delete(poly_names)
 		}
 
 		cp: checked.Procedure
@@ -4807,6 +5276,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			}
 		}
 
+		proc_index_of_apd[apd_index] = len(program.procs)
 		append(&program.procs, cp)
 	}
 
@@ -5215,13 +5685,18 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	}
 
 	// Check procedure bodies.
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, diags = diags, ok = true}
+	reserve(&program.procs, len(program.procs) + 4096)
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, diags = diags, ok = true}
 	for i in 0 ..< len(file.procs) {
 		apd := &file.procs[i]
 		if apd.is_foreign {
 			continue
 		}
-		c.procedure = &program.procs[i]
+		if proc_index_of_apd[i] < 0 {
+			continue
+		}
+		c.procedure = &program.procs[proc_index_of_apd[i]]
+		c.procedure_index = proc_index_of_apd[i]
 		c.loop_depth = 0
 		c.break_depth = 0
 		c.ok = true

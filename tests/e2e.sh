@@ -3415,6 +3415,37 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run generic_procedures 42 'package main
+twice :: proc(x: $T) -> $T { return identity(x) }
+identity :: proc(x: $T) -> $T { return x }
+max :: proc(a: $T, b: $T) -> $T {
+	if a > b { return a }
+	return b
+}
+sum_slice :: proc(s: []$T) -> int {
+	n := 0
+	for v in s { n += int(v) }
+	return n
+}
+first :: proc(p: ^$T) -> $T { return p^ }
+count_down :: proc(n: int, x: $T) -> $T {
+	if n <= 0 { return x }
+	return count_down(n - 1, x)
+}
+sz :: proc(x: $T) -> int { return size_of(T) }
+main :: proc() -> int {
+	if max(1, 2) != 2 { return 1 }
+	if max(1.5, 2.5) != 2.5 { return 2 }
+	if twice(41) + 1 != 42 { return 3 }
+	a := [3]int{10, 20, 12}
+	if sum_slice(a[:]) != 42 { return 4 }
+	x := 40
+	if first(&x) != 40 { return 5 }
+	if count_down(100, 42) != 42 { return 6 }
+	if sz(i32(1)) != 4 { return 7 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

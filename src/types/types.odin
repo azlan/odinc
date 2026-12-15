@@ -76,6 +76,8 @@ Struct_Data :: struct {
 }
 
 Table :: struct {
+	subst_names: [dynamic]string,
+	subst_ids: [dynamic]ID,
 	infos: [dynamic]Info,
 	structs: [dynamic]Struct_Data,
 	proc_types: [dynamic]Proc_Data,
@@ -547,6 +549,15 @@ add_dynamic :: proc(t: ^Table, elem: ID) -> ID {
 		owns_name = true,
 	})
 	return ID(len(t.infos) - 1)
+}
+
+lookup_subst :: proc(t: ^Table, name: string) -> (ID, bool) {
+	for i := len(t.subst_names) - 1; i >= 0; i -= 1 {
+		if t.subst_names[i] == name {
+			return t.subst_ids[i], true
+		}
+	}
+	return INVALID, false
 }
 
 struct_data :: proc(t: ^Table, id: ID) -> ^Struct_Data {
