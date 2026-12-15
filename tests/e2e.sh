@@ -5,6 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ODIN_BIN="$ROOT/bin/odinc"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# Regular e2e cases do not need persistent cache; incremental tests below
+# opt in explicitly with a temporary cache directory.
+export ODINC_NO_CACHE="${ODINC_NO_CACHE:-1}"
 
 pass=0
 fail=0
@@ -4707,6 +4710,229 @@ main :: proc() -> int {
 	if x + y != 42 { return 1 }
 	return 42
 }'
+
+
+echo "== incremental compilation cache =="
+
+INC_DIR="$TMP/inc_proj"
+INC_CACHE="$TMP/inc_cache"
+mkdir -p "$INC_DIR/dep" "$INC_DIR/trans/mid/leaf"
+
+inc_build() {
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" "$@"
+}
+
+inc_run_exit() {
+	local bin="$1" want="$2"
+	local got
+	if "$bin" >/dev/null 2>&1; then got=0; else got=$?; fi
+	[[ "$got" -eq "$want" ]]
+}
+
+cat > "$INC_DIR/dep/dep.odin" <<'EOF'
+package dep
+value :: proc() -> int { return 7 }
+EOF
+
+cat > "$INC_DIR/trans/mid/leaf/leaf.odin" <<'EOF'
+package leaf
+value :: proc() -> int { return 20 }
+EOF
+
+cat > "$INC_DIR/trans/mid/mid.odin" <<'EOF'
+package mid
+import "leaf"
+value :: proc() -> int { return leaf.value() }
+EOF
+
+cat > "$INC_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+main :: proc() -> int { return dep.value() }
+EOF
+
+cat > "$INC_DIR/trans/main.odin" <<'EOF'
+package main
+import "mid"
+main :: proc() -> int { return mid.value() }
+EOF
+
+# 1. Unchanged rebuild uses the manifest fast path and is under 15 ms.
+if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc.out" 2>"$TMP/inc.err" &&
+   inc_run_exit "$INC_DIR/prog" 7; then
+	cp "$INC_DIR/prog" "$TMP/inc_prog_first"
+	inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc_hit.out" 2>"$TMP/inc_hit.err"
+	if grep -q "timings: cache hit" "$TMP/inc_hit.err" &&
+	   awk '/timings: total/ { if ($3 + 0 < 15.0) ok = 1 } END { exit !ok }' "$TMP/inc_hit.err" &&
+	   cmp -s "$INC_DIR/prog" "$TMP/inc_prog_first" &&
+	   inc_run_exit "$INC_DIR/prog" 7; then
+		echo "ok   incremental_unchanged_cache_hit (fast manifest, <15 ms)"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_unchanged_cache_hit" >&2
+		cat "$TMP/inc_hit.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_unchanged_cache_hit: initial build/run failed" >&2
+	cat "$TMP/inc.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 2. Editing the main source invalidates the manifest and rebuilds.
+sed -i 's/return dep.value()/return dep.value() + 2/' "$INC_DIR/main.odin"
+if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc2.out" 2>"$TMP/inc2.err" &&
+   inc_run_exit "$INC_DIR/prog" 9 &&
+   inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" 2>"$TMP/inc2_hit.err" &&
+   grep -q "timings: cache hit" "$TMP/inc2_hit.err" &&
+   inc_run_exit "$INC_DIR/prog" 9; then
+	echo "ok   incremental_main_edit_rebuilds"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_main_edit_rebuilds" >&2
+	cat "$TMP/inc2.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 3. Editing an imported dependency invalidates the cache and changes output.
+cp "$INC_DIR/prog" "$TMP/inc_prog_before_dep"
+sed -i 's/return 7/return 12/' "$INC_DIR/dep/dep.odin"
+if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc3.out" 2>"$TMP/inc3.err" &&
+   inc_run_exit "$INC_DIR/prog" 14 &&
+   ! cmp -s "$INC_DIR/prog" "$TMP/inc_prog_before_dep" &&
+   inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" 2>"$TMP/inc3_hit.err" &&
+   grep -q "timings: cache hit" "$TMP/inc3_hit.err" &&
+   inc_run_exit "$INC_DIR/prog" 14; then
+	echo "ok   incremental_dep_edit_rebuilds"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_dep_edit_rebuilds" >&2
+	cat "$TMP/inc3.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 4. Editing a transitive dependency rebuilds and updates the cached binary.
+if inc_build build "$INC_DIR/trans/main.odin" -o "$INC_DIR/trans_prog" >/dev/null 2>&1 &&
+   inc_run_exit "$INC_DIR/trans_prog" 20; then
+	sed -i 's/return 20/return 22/' "$INC_DIR/trans/mid/leaf/leaf.odin"
+	if inc_build build "$INC_DIR/trans/main.odin" -o "$INC_DIR/trans_prog" >"$TMP/inc4.out" 2>"$TMP/inc4.err" &&
+	   inc_run_exit "$INC_DIR/trans_prog" 22; then
+		echo "ok   incremental_transitive_dep_rebuilds"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_transitive_dep_rebuilds" >&2
+		cat "$TMP/inc4.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_transitive_dep_rebuilds: initial build failed" >&2
+	fail=$((fail + 1))
+fi
+
+# 5. Adding a file to an imported package invalidates the manifest (directory mtime).
+cat > "$INC_DIR/dep/extra.odin" <<'EOF'
+package dep
+this is not valid odin
+EOF
+if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc5.out" 2>"$TMP/inc5.err"; then
+	echo "FAIL incremental_import_add_file_invalidates: expected failure" >&2
+	fail=$((fail + 1))
+else
+	rm "$INC_DIR/dep/extra.odin"
+	if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc5b.out" 2>"$TMP/inc5b.err" &&
+	   inc_run_exit "$INC_DIR/prog" 14 &&
+	   inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" 2>"$TMP/inc5_hit.err" &&
+	   grep -q "timings: cache hit" "$TMP/inc5_hit.err"; then
+		echo "ok   incremental_import_add_file_invalidates"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_import_add_file_invalidates: post-removal build failed" >&2
+		cat "$TMP/inc5b.err" >&2
+		fail=$((fail + 1))
+	fi
+fi
+
+# 6. Different output path reuses the cache.
+if inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_alt" 2>"$TMP/inc6.err" &&
+   grep -q "timings: cache hit" "$TMP/inc6.err" &&
+   inc_run_exit "$INC_DIR/prog_alt" 14; then
+	echo "ok   incremental_alternate_output_path"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_alternate_output_path" >&2
+	cat "$TMP/inc6.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 7. Corrupt cached binary is detected and regenerated.
+for f in "$INC_CACHE"/*.bin; do
+	[[ -e "$f" ]] && printf 'corrupt-cache' > "$f"
+done
+if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc7.out" 2>"$TMP/inc7.err" &&
+   inc_run_exit "$INC_DIR/prog" 14 &&
+   inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" 2>"$TMP/inc7_hit.err" &&
+   grep -q "timings: cache hit" "$TMP/inc7_hit.err"; then
+	echo "ok   incremental_corrupt_binary_recovers"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_corrupt_binary_recovers" >&2
+	cat "$TMP/inc7.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 8. Corrupt manifest falls back to content cache/full build and recovers.
+for f in "$INC_CACHE"/*.man; do
+	[[ -e "$f" ]] && printf 'bad-manifest' > "$f"
+done
+if inc_build build "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc8.out" 2>"$TMP/inc8.err" &&
+   inc_run_exit "$INC_DIR/prog" 14 &&
+   inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" 2>"$TMP/inc8_hit.err" &&
+   grep -q "timings: cache hit" "$TMP/inc8_hit.err"; then
+	echo "ok   incremental_corrupt_manifest_recovers"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_corrupt_manifest_recovers" >&2
+	cat "$TMP/inc8.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 9. Test mode has a separate cache key and invalidates on edits.
+cat > "$INC_DIR/inc_test.odin" <<'EOF'
+package main
+@(test)
+t :: proc() {
+}
+EOF
+if inc_build test "$INC_DIR/inc_test.odin" -o "$INC_DIR/inc_test_bin" >"$TMP/inc9.out" 2>"$TMP/inc9.err" &&
+   inc_build test -show-timings "$INC_DIR/inc_test.odin" -o "$INC_DIR/inc_test_bin" >"$TMP/inc9b.out" 2>"$TMP/inc9b.err" &&
+   grep -q "timings: cache hit" "$TMP/inc9b.err"; then
+	printf '\n// touched\n' >> "$INC_DIR/inc_test.odin"
+	if inc_build test "$INC_DIR/inc_test.odin" -o "$INC_DIR/inc_test_bin" >"$TMP/inc9c.out" 2>"$TMP/inc9c.err"; then
+		echo "ok   incremental_test_mode_cache"
+		pass=$((pass + 1))
+	else
+		echo "FAIL incremental_test_mode_cache: rebuild after edit failed" >&2
+		cat "$TMP/inc9c.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_test_mode_cache" >&2
+	cat "$TMP/inc9.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 10. ODINC_NO_CACHE=1 bypasses the manifest and content cache.
+if env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_nocache" >"$TMP/inc10.out" 2>"$TMP/inc10.err" &&
+   ! grep -q "timings: cache hit" "$TMP/inc10.err" &&
+   grep -q "timings: sema" "$TMP/inc10.err" &&
+   inc_run_exit "$INC_DIR/prog_nocache" 14; then
+	echo "ok   incremental_no_cache_bypass"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_no_cache_bypass" >&2
+	cat "$TMP/inc10.err" >&2
+	fail=$((fail + 1))
+fi
 
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
