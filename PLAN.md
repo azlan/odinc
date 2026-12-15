@@ -26,7 +26,10 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   and DFS layout, by-value cycle detection.
 - Lexer, parser, semantic checker, and direct x86-64 emitter for:
   - procedures in any order, calls, recursion, mutual recursion;
-  - `int` (`i32`/`i64` aliases), `u8` (1-byte, byte load/store), `f32`, `f64`
+  - `int` (signed 64), fixed-width signed/unsigned integer types
+    `i8`/`i16`/`i32`/`i64` and `u8`/`u16`/`u32`/`u64` (signed/unsigned arithmetic,
+    division, comparisons, wrapping, conversions, temporaries `uint`/`byte`/`rune`/
+    `uintptr` aliases), `f32`, `f64`
     (SSE scalar arithmetic/comparisons, literals, globals and aggregate leaves),
     `bool` (1-byte ABI-compatible layout), `cstring`, `string`, pointers `^T`,
     slices `[]T`, arrays `[N]T`, structs, and void; SysV AMD64 argument classification: six integer registers
@@ -85,7 +88,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   - untyped `nil` literal coercible to pointers, slices, strings and cstrings
     (locals, globals, aggregates, args/returns, assignments, `==`/`!=` nil checks);
   - control flow (`if`, `else if`, `else`, `for` forms including `for i in a..<b`
-    and `a..=b` range loops, tagged/tagless `switch`
+    and `a..=b` range loops and `for v in arr` / `for i, v in arr` collection
+    iteration over arrays/slices/strings, tagged/tagless `switch`
     with multi-value cases/default and `break`, `break`, `continue`, blocks,
     shadowing), `defer` call/block statements with LIFO scope cleanup on
     normal exit/return/break/continue and return-value preservation;
@@ -99,7 +103,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 80 unit tests and 271 end-to-end compile/run/reject tests pass via
+- 87 unit tests and 275 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -118,8 +122,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   aggregate string/cstring globals, pointer globals/fields, slice globals,
   multiple/named returns, tagged/tagless switches, assert/panic runtime failures,
   zero-initialized declarations, nil literals/nil comparisons, transmute builtin,
-  `using` field promotion, range loops, enums, distinct types, and loader rejection
-  of unresolved symbols.
+  `using` field promotion, range/collection loops, enums/distinct types,
+  fixed-width integer types, and loader rejection of unresolved symbols.
 - Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string

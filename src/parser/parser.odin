@@ -16,6 +16,7 @@ Parser :: struct {
 	owned_types: [dynamic]^ast.Type_Expr,
 	owned_bytes: [dynamic][]u8,
 	range_counter: int,
+	iter_counter: int,
 	// True while parsing a top-level condition/post expression that is followed
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
 	suppress_struct_literal: bool,
@@ -1386,87 +1387,203 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 		return s, true
 	}
 
-	// Range loop: for i in start..<end { ... } / start..=end
-	if peek(p).kind == .Ident && peek_next(p).kind == .Ident {
-		// Look ahead for `name in ...`.
-		in_tok := p.tokens[p.at + 1]
-		if text_of(file, in_tok) == "in" {
-			name_tok := advance(p) // loop variable
-			advance(p)             // in
-			start_expr, start_ok := parse_expr_nested(p, file)
-			if !start_ok {
+	// Range and collection loops:
+	//   for i in start..<end { ... } / start..=end
+	//   for v in collection { ... }
+	//   for i, v in collection { ... }
+	if peek(p).kind == .Ident {
+		iter_form := 0 // 1 = `v in`, 2 = `i, v in`
+		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "in" {
+			iter_form = 1
+		} else if peek_next(p).kind == .Comma && p.at + 3 < len(p.tokens) &&
+			p.tokens[p.at + 2].kind == .Ident &&
+			p.tokens[p.at + 3].kind == .Ident &&
+			text_of(file, p.tokens[p.at + 3]) == "in" {
+			iter_form = 2
+		}
+
+		if iter_form != 0 {
+			first_tok := advance(p)
+			second_tok: lexer.Token
+			if iter_form == 2 {
+				advance(p) // ','
+				second_tok = advance(p)
+			}
+			advance(p) // 'in'
+			iter_expr, iter_ok := parse_condition(p, file)
+			if !iter_ok {
 				return nil, false
 			}
-			if _, dd_ok := expect(p, .Dot_Dot); !dd_ok {
-				ast.destroy_expr(start_expr)
-				return nil, false
-			}
-			inclusive := false
-			if peek(p).kind == .Lt {
+
+			if peek(p).kind == .Dot_Dot {
+				if iter_form == 2 {
+					fail(p, peek(p), "range loop supports a single loop variable")
+					ast.destroy_expr(iter_expr)
+					return nil, false
+				}
 				advance(p)
-			} else if peek(p).kind == .Assign {
-				advance(p)
-				inclusive = true
-			} else {
-				fail(p, peek(p), "expected '..<' or '..=' in range loop")
-				ast.destroy_expr(start_expr)
-				return nil, false
+				inclusive := false
+				if peek(p).kind == .Lt {
+					advance(p)
+				} else if peek(p).kind == .Assign {
+					advance(p)
+					inclusive = true
+				} else {
+					fail(p, peek(p), "expected '..<' or '..=' in range loop")
+					ast.destroy_expr(iter_expr)
+					return nil, false
+				}
+				sup := p.suppress_struct_literal
+				p.suppress_struct_literal = true
+				end_expr, end_ok := parse_expr(p, file)
+				p.suppress_struct_literal = sup
+				if !end_ok {
+					ast.destroy_expr(iter_expr)
+					return nil, false
+				}
+				body, _, body_ok := parse_block(p, file)
+				if !body_ok {
+					ast.destroy_expr(iter_expr)
+					ast.destroy_expr(end_expr)
+					return nil, false
+				}
+
+				// Lower to a block containing an end-bound temp and a regular for loop.
+				p.range_counter += 1
+				name_tok := first_tok
+				var_name := text_of(file, name_tok)
+				end_name := fmt.aprintf("__range_end_%d", p.range_counter)
+
+				// __range_end := end_expr
+				end_decl := new_stmt(p, .Var_Decl, name_tok.pos)
+				end_decl.name = end_name
+				end_decl.name_pos = name_tok.pos
+				end_decl.expr = end_expr
+
+				// i := start_expr
+				loop_init := new_stmt(p, .Var_Decl, name_tok.pos)
+				loop_init.name = var_name
+				loop_init.name_pos = name_tok.pos
+				loop_init.expr = iter_expr
+
+				// i < / <= __range_end
+				cond := new(ast.Expr)
+				cond.kind = .Binary
+				cond.pos = name_tok.pos
+				cond.binary_op = .Le if inclusive else .Lt
+				cond.left = make_ident_expr(var_name, name_tok.pos)
+				cond.right = make_ident_expr(end_name, name_tok.pos)
+
+				// i += 1
+				post := new_stmt(p, .Assign, name_tok.pos)
+				post.assign_op = .Add
+				post.lhs = make_ident_expr(var_name, name_tok.pos)
+				post.expr = make_int_lit_expr(1, name_tok.pos)
+
+				loop := new_stmt(p, .For, name_tok.pos)
+				loop.init = loop_init
+				loop.cond = cond
+				loop.post = post
+				loop.body = body
+
+				block := new_stmt(p, .Block, name_tok.pos)
+				bl := make([]^ast.Stmt, 2)
+				bl[0] = end_decl
+				bl[1] = loop
+				block.body = bl
+				return block, true
 			}
-			sup := p.suppress_struct_literal
-			p.suppress_struct_literal = true
-			end_expr, end_ok := parse_expr(p, file)
-			p.suppress_struct_literal = sup
-			if !end_ok {
-				ast.destroy_expr(start_expr)
+
+			if peek(p).kind != .LBrace {
+				fail(p, peek(p), "expected '..<', '..=', or '{' after loop expression")
+				ast.destroy_expr(iter_expr)
 				return nil, false
 			}
 			body, _, body_ok := parse_block(p, file)
 			if !body_ok {
-				ast.destroy_expr(start_expr)
-				ast.destroy_expr(end_expr)
+				ast.destroy_expr(iter_expr)
 				return nil, false
 			}
 
-			// Lower to a block containing an end-bound temp and a regular for loop.
-			p.range_counter += 1
-			var_name := text_of(file, name_tok)
-			end_name := fmt.aprintf("__range_end_%d", p.range_counter)
+			// Lower collection iteration to a block with a once-evaluated
+			// temporary collection, an index variable, and a regular for loop.
+			p.iter_counter += 1
+			iter_name := fmt.aprintf("__iter_%d", p.iter_counter)
+			idx_name := fmt.aprintf("__idx_%d", p.iter_counter)
+			pos := first_tok.pos
+			value_tok := second_tok if iter_form == 2 else first_tok
 
-			// __range_end := end_expr
-			end_decl := new_stmt(p, .Var_Decl, name_tok.pos)
-			end_decl.name = end_name
-			end_decl.name_pos = name_tok.pos
-			end_decl.expr = end_expr
+			// __iter_N := collection_expr
+			iter_decl := new_stmt(p, .Var_Decl, pos)
+			iter_decl.name = iter_name
+			iter_decl.name_pos = pos
+			iter_decl.expr = iter_expr
 
-			// i := start_expr
-			loop_init := new_stmt(p, .Var_Decl, name_tok.pos)
-			loop_init.name = var_name
-			loop_init.name_pos = name_tok.pos
-			loop_init.expr = start_expr
+			// __idx_N := 0
+			idx_init := new_stmt(p, .Var_Decl, pos)
+			idx_init.name = idx_name
+			idx_init.name_pos = pos
+			idx_init.expr = make_int_lit_expr(0, pos)
 
-			// i < / <= __range_end
+			// __idx_N < len(__iter_N)
 			cond := new(ast.Expr)
 			cond.kind = .Binary
-			cond.pos = name_tok.pos
-			cond.binary_op = .Le if inclusive else .Lt
-			cond.left = make_ident_expr(var_name, name_tok.pos)
-			cond.right = make_ident_expr(end_name, name_tok.pos)
+			cond.pos = pos
+			cond.binary_op = .Lt
+			cond.left = make_ident_expr(idx_name, pos)
+			len_call := new(ast.Expr)
+			len_call.kind = .Call
+			len_call.pos = pos
+			len_call.name = "len"
+			len_args := make([]^ast.Expr, 1)
+			len_args[0] = make_ident_expr(iter_name, pos)
+			len_call.args = len_args
+			cond.right = len_call
 
-			// i += 1
-			post := new_stmt(p, .Assign, name_tok.pos)
+			// __idx_N += 1
+			post := new_stmt(p, .Assign, pos)
 			post.assign_op = .Add
-			post.lhs = make_ident_expr(var_name, name_tok.pos)
-			post.expr = make_int_lit_expr(1, name_tok.pos)
+			post.lhs = make_ident_expr(idx_name, pos)
+			post.expr = make_int_lit_expr(1, pos)
 
-			loop := new_stmt(p, .For, name_tok.pos)
-			loop.init = loop_init
+			prepend_count := 2 if iter_form == 2 else 1
+			new_body := make([]^ast.Stmt, len(body) + prepend_count)
+			bi := 0
+			if iter_form == 2 {
+				// i := __idx_N
+				index_decl := new_stmt(p, .Var_Decl, first_tok.pos)
+				index_decl.name = text_of(file, first_tok)
+				index_decl.name_pos = first_tok.pos
+				index_decl.expr = make_ident_expr(idx_name, first_tok.pos)
+				new_body[bi] = index_decl
+				bi += 1
+			}
+			// v := __iter_N[__idx_N]
+			value_decl := new_stmt(p, .Var_Decl, value_tok.pos)
+			value_decl.name = text_of(file, value_tok)
+			value_decl.name_pos = value_tok.pos
+			index_expr := new(ast.Expr)
+			index_expr.kind = .Index
+			index_expr.pos = value_tok.pos
+			index_expr.left = make_ident_expr(iter_name, pos)
+			index_expr.right = make_ident_expr(idx_name, pos)
+			value_decl.expr = index_expr
+			new_body[bi] = value_decl
+			bi += 1
+			for s, j in body {
+				new_body[bi + j] = s
+			}
+			delete(body)
+
+			loop := new_stmt(p, .For, pos)
+			loop.init = idx_init
 			loop.cond = cond
 			loop.post = post
-			loop.body = body
+			loop.body = new_body
 
-			block := new_stmt(p, .Block, name_tok.pos)
+			block := new_stmt(p, .Block, pos)
 			bl := make([]^ast.Stmt, 2)
-			bl[0] = end_decl
+			bl[0] = iter_decl
 			bl[1] = loop
 			block.body = bl
 			return block, true

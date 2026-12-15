@@ -14,9 +14,16 @@ STRING  :: ID(5)
 U8      :: ID(6)
 F32     :: ID(7)
 F64     :: ID(8)
-FIRST_DYNAMIC :: ID(9)
+I8      :: ID(9)
+I16     :: ID(10)
+I32     :: ID(11)
+I64     :: ID(12)
+U16     :: ID(13)
+U32     :: ID(14)
+U64     :: ID(15)
+FIRST_DYNAMIC :: ID(16)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64 }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64 }
 
 Info :: struct {
 	kind: Kind,
@@ -60,6 +67,13 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .U8, size = 1, align = 1, name = "u8"})
 	append(&t.infos, Info{kind = .F32, size = 4, align = 4, name = "f32"})
 	append(&t.infos, Info{kind = .F64, size = 8, align = 8, name = "f64"})
+	append(&t.infos, Info{kind = .I8, size = 1, align = 1, name = "i8"})
+	append(&t.infos, Info{kind = .I16, size = 2, align = 2, name = "i16"})
+	append(&t.infos, Info{kind = .I32, size = 4, align = 4, name = "i32"})
+	append(&t.infos, Info{kind = .I64, size = 8, align = 8, name = "i64"})
+	append(&t.infos, Info{kind = .U16, size = 2, align = 2, name = "u16"})
+	append(&t.infos, Info{kind = .U32, size = 4, align = 4, name = "u32"})
+	append(&t.infos, Info{kind = .U64, size = 8, align = 8, name = "u64"})
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -130,9 +144,30 @@ abi_word_count :: proc(t: ^Table, id: ID) -> int {
 	return 1
 }
 
+is_integer_kind :: proc(k: Kind) -> bool {
+	#partial switch k {
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64:
+		return true
+	}
+	return false
+}
+
 is_integer :: proc(t: ^Table, id: ID) -> bool {
+	return is_integer_kind(kind_of(t, id))
+}
+
+is_signed_integer :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Int || k == .U8
+	return k == .Int || k == .I8 || k == .I16 || k == .I32 || k == .I64
+}
+
+is_unsigned_integer :: proc(t: ^Table, id: ID) -> bool {
+	k := kind_of(t, id)
+	return k == .U8 || k == .U16 || k == .U32 || k == .U64
+}
+
+integer_size :: proc(t: ^Table, id: ID) -> int {
+	return size_of(t, id)
 }
 
 is_float :: proc(t: ^Table, id: ID) -> bool {

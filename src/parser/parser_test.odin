@@ -742,3 +742,223 @@ main :: proc() {
 	testing.expect_value(t, cond.right.kind, ast.Expr_Kind.Nil_Literal)
 	testing.expect_value(t, body[1].body[0].expr.kind, ast.Expr_Kind.Nil_Literal)
 }
+
+@(test)
+test_parse_collection_for_loops :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+make_arr :: proc() -> [2]int {
+	return [2]int{1, 2}
+}
+main :: proc() -> int {
+	total := 0
+	for v in make_arr() {
+		total += v
+	}
+	for i, v in make_arr() {
+		total += i + v
+	}
+	for b in "abc" {
+		total += int(b)
+	}
+	for i in 0..<3 {
+		total += i
+	}
+	for i in 1..=3 {
+		total += i
+	}
+	return total
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.procs), 2)
+	body := f.procs[1].body
+	testing.expect_value(t, len(body), 7)
+
+	// One-variable form: for v in make_arr() { total += v }
+	block1 := body[1]
+	testing.expect_value(t, block1.kind, ast.Stmt_Kind.Block)
+	testing.expect_value(t, len(block1.body), 2)
+	iter1 := block1.body[0]
+	testing.expect_value(t, iter1.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, iter1.name, "__iter_1")
+	testing.expect_value(t, iter1.expr.kind, ast.Expr_Kind.Call)
+	testing.expect_value(t, iter1.expr.name, "make_arr")
+	testing.expect_value(t, len(iter1.expr.args), 0)
+
+	loop1 := block1.body[1]
+	testing.expect_value(t, loop1.kind, ast.Stmt_Kind.For)
+	testing.expect_value(t, loop1.init.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, loop1.init.name, "__idx_1")
+	testing.expect_value(t, loop1.init.expr.kind, ast.Expr_Kind.Int_Literal)
+	testing.expect_value(t, loop1.init.expr.int_value, u64(0))
+	testing.expect_value(t, loop1.cond.kind, ast.Expr_Kind.Binary)
+	testing.expect_value(t, loop1.cond.binary_op, ast.Binary_Op.Lt)
+	testing.expect_value(t, loop1.cond.left.kind, ast.Expr_Kind.Ident)
+	testing.expect_value(t, loop1.cond.left.name, "__idx_1")
+	testing.expect_value(t, loop1.cond.right.kind, ast.Expr_Kind.Call)
+	testing.expect_value(t, loop1.cond.right.name, "len")
+	testing.expect_value(t, len(loop1.cond.right.args), 1)
+	testing.expect_value(t, loop1.cond.right.args[0].kind, ast.Expr_Kind.Ident)
+	testing.expect_value(t, loop1.cond.right.args[0].name, "__iter_1")
+	testing.expect_value(t, loop1.post.kind, ast.Stmt_Kind.Assign)
+	testing.expect_value(t, loop1.post.assign_op, ast.Assign_Op.Add)
+	testing.expect_value(t, loop1.post.lhs.name, "__idx_1")
+	testing.expect_value(t, loop1.post.expr.int_value, u64(1))
+	testing.expect_value(t, len(loop1.body), 2)
+	val1 := loop1.body[0]
+	testing.expect_value(t, val1.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, val1.name, "v")
+	testing.expect_value(t, val1.expr.kind, ast.Expr_Kind.Index)
+	testing.expect_value(t, val1.expr.left.kind, ast.Expr_Kind.Ident)
+	testing.expect_value(t, val1.expr.left.name, "__iter_1")
+	testing.expect_value(t, val1.expr.right.kind, ast.Expr_Kind.Ident)
+	testing.expect_value(t, val1.expr.right.name, "__idx_1")
+	testing.expect_value(t, loop1.body[1].kind, ast.Stmt_Kind.Assign)
+
+	// Two-variable form: for i, v in make_arr() { total += i + v }
+	block2 := body[2]
+	testing.expect_value(t, block2.kind, ast.Stmt_Kind.Block)
+	testing.expect_value(t, block2.body[0].name, "__iter_2")
+	loop2 := block2.body[1]
+	testing.expect_value(t, loop2.kind, ast.Stmt_Kind.For)
+	testing.expect_value(t, loop2.init.name, "__idx_2")
+	testing.expect_value(t, len(loop2.body), 3)
+	idx2 := loop2.body[0]
+	testing.expect_value(t, idx2.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, idx2.name, "i")
+	testing.expect_value(t, idx2.expr.kind, ast.Expr_Kind.Ident)
+	testing.expect_value(t, idx2.expr.name, "__idx_2")
+	val2 := loop2.body[1]
+	testing.expect_value(t, val2.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, val2.name, "v")
+	testing.expect_value(t, val2.expr.kind, ast.Expr_Kind.Index)
+	testing.expect_value(t, loop2.body[2].kind, ast.Stmt_Kind.Assign)
+
+	// String collection uses the same lowering.
+	block3 := body[3]
+	testing.expect_value(t, block3.kind, ast.Stmt_Kind.Block)
+	testing.expect_value(t, block3.body[0].name, "__iter_3")
+	testing.expect_value(t, block3.body[0].expr.kind, ast.Expr_Kind.String_Literal)
+	testing.expect_value(t, block3.body[1].body[0].name, "b")
+
+	// Exclusive range loop remains unchanged.
+	block4 := body[4]
+	testing.expect_value(t, block4.kind, ast.Stmt_Kind.Block)
+	testing.expect_value(t, block4.body[0].kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, block4.body[0].name, "__range_end_1")
+	range_loop := block4.body[1]
+	testing.expect_value(t, range_loop.kind, ast.Stmt_Kind.For)
+	testing.expect_value(t, range_loop.init.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, range_loop.init.name, "i")
+	testing.expect_value(t, range_loop.cond.binary_op, ast.Binary_Op.Lt)
+	testing.expect_value(t, range_loop.cond.left.name, "i")
+	testing.expect_value(t, range_loop.cond.right.name, "__range_end_1")
+	testing.expect_value(t, len(range_loop.body), 1)
+
+	// Inclusive range loop remains unchanged.
+	block5 := body[5]
+	testing.expect_value(t, block5.kind, ast.Stmt_Kind.Block)
+	testing.expect_value(t, block5.body[0].name, "__range_end_2")
+	range_loop2 := block5.body[1]
+	testing.expect_value(t, range_loop2.cond.binary_op, ast.Binary_Op.Le)
+	testing.expect_value(t, len(range_loop2.body), 1)
+}
+
+@(test)
+test_parse_nested_collection_for_loops :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	rows := [2][2]int{[2]int{1, 2}, [2]int{3, 4}}
+	total := 0
+	for i, row in rows {
+		for j, x in row {
+			total += i + j + x
+		}
+	}
+	for k := 0; k < 2; k += 1 {
+		total += k
+	}
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	body := f.procs[0].body
+	testing.expect_value(t, len(body), 4)
+
+	outer := body[2]
+	testing.expect_value(t, outer.kind, ast.Stmt_Kind.Block)
+	testing.expect_value(t, len(outer.body), 2)
+	outer_loop := outer.body[1]
+	testing.expect_value(t, outer_loop.kind, ast.Stmt_Kind.For)
+	testing.expect_value(t, len(outer_loop.body), 3)
+	outer_iter_name := outer.body[0].name
+	outer_idx_name := outer_loop.init.name
+	testing.expect(t, outer_iter_name != "")
+	testing.expect(t, outer_idx_name != "")
+
+	inner := outer_loop.body[2]
+	testing.expect_value(t, inner.kind, ast.Stmt_Kind.Block)
+	testing.expect_value(t, len(inner.body), 2)
+	inner_iter_name := inner.body[0].name
+	inner_idx_name := inner.body[1].init.name
+	testing.expect(t, inner_iter_name != "")
+	testing.expect(t, inner_idx_name != "")
+	testing.expect(t, inner_iter_name != outer_iter_name)
+	testing.expect(t, inner_idx_name != outer_idx_name)
+
+	inner_loop := inner.body[1]
+	testing.expect_value(t, len(inner_loop.body), 3)
+	testing.expect_value(t, inner_loop.body[0].name, "j")
+	testing.expect_value(t, inner_loop.body[0].expr.name, inner_idx_name)
+	testing.expect_value(t, inner_loop.body[1].name, "x")
+	testing.expect_value(t, inner_loop.body[1].expr.left.name, inner_iter_name)
+	testing.expect_value(t, inner_loop.body[1].expr.right.name, inner_idx_name)
+
+	// C-style loop disambiguation still parses as a normal for loop.
+	c_loop := body[3]
+	testing.expect_value(t, c_loop.kind, ast.Stmt_Kind.For)
+	testing.expect_value(t, c_loop.init.name, "k")
+	testing.expect_value(t, len(c_loop.body), 1)
+}
+
+@(test)
+test_parse_collection_for_failure_cases :: proc(t: ^testing.T) {
+	cases := []string{
+		`package main
+main :: proc() {
+	for i, v in 0..<3 {
+	}
+}`,
+		`package main
+main :: proc() {
+	for v in {
+	}
+}`,
+	}
+	for text in cases {
+		file: source.File
+		diags: diag.List
+		f := parse_text(&file, text, &diags)
+		testing.expect(t, f == nil)
+		testing.expect(t, len(diags.items) > 0)
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+}

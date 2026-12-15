@@ -673,7 +673,7 @@ main :: proc() -> int {
 	d := f64(1.5)
 	e := int(b)
 	f := i32(3)
-	return e + int(c) + int(a) + int(d) + int(b) + f
+	return e + int(c) + int(a) + int(d) + int(b) + int(f)
 }`, &diags)
 	defer checked.destroy_program(&program)
 
@@ -700,7 +700,7 @@ main :: proc() -> int {
 
 	c := body[2].expr
 	testing.expect_value(t, c.kind, checked.Expr_Kind.Conversion)
-	testing.expect_value(t, c.type, types.INT)
+	testing.expect_value(t, c.type, types.I64)
 	testing.expect_value(t, c.left.type, types.U8)
 
 	d := body[3].expr
@@ -723,9 +723,9 @@ test_check_constant_numeric_conversions :: proc(t: ^testing.T) {
 a: u8 = C1
 b: int = C2
 c: f64 = C3
-d: int = C4
+d: int = int(C4)
 e: f64 = C5
-f: int = C6
+f: int = int(C6)
 g: f32 = C7
 C1 :: u8(300)
 C2 :: int(u8(3))
@@ -900,7 +900,7 @@ main :: proc() -> int {
 	mi := proc_index(&program, "main")
 	testing.expect(t, mi >= 0)
 	body := program.procs[mi].stmts
-	expected := []u64{8, 8, 8, 1, 4, 8, 1, 8, 16, 8, 8, 0, 8, 16, 8}
+	expected := []u64{8, 4, 8, 1, 4, 8, 1, 8, 16, 8, 8, 0, 8, 16, 8}
 	for i in 0 ..< len(body) - 1 {
 		expr := body[i].expr
 		testing.expect(t, expr != nil)
@@ -1853,6 +1853,254 @@ main :: proc() {}`, "cannot initialize global 'g' of type int with 'nil'"},
 		{`package main
 g := nil
 main :: proc() {}`, "cannot infer type for global 'g'"},
+	}
+	for tc in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, tc.text, &d)
+		testing.expect(t, !p_ok, tc.needle)
+		checked.destroy_program(&p)
+		found := false
+		for item in d.items {
+			if len(item.message) >= len(tc.needle) {
+				for i in 0 ..< len(item.message) - len(tc.needle) + 1 {
+					if item.message[i:i + len(tc.needle)] == tc.needle {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			testing.expectf(t, false, "missing diagnostic containing %q", tc.needle)
+		}
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}
+
+@(test)
+test_check_fixed_width_types_and_aliases :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+S :: struct {
+	a: i8,
+	b: i16,
+	c: i32,
+	d: i64,
+	e: u8,
+	f: u16,
+	g: u32,
+	h: u64,
+}
+s_i8: int = size_of(i8)
+s_i16: int = size_of(i16)
+s_i32: int = size_of(i32)
+s_i64: int = size_of(i64)
+s_u8: int = size_of(u8)
+s_u16: int = size_of(u16)
+s_u32: int = size_of(u32)
+s_u64: int = size_of(u64)
+a_i16: int = align_of(i16)
+a_u32: int = align_of(u32)
+off_b: int = offset_of(S, b)
+off_d: int = offset_of(S, d)
+off_h: int = offset_of(S, h)
+sz_s: int = size_of(S)
+al_s: int = align_of(S)
+bu: byte = 7
+rn: rune = -2
+un: uint = 18446744073709551615
+up: uintptr = 123
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect(t, types.kind_of(&program.types, types.I8) == .I8)
+	testing.expect(t, types.is_integer(&program.types, types.I16))
+	testing.expect(t, types.is_integer(&program.types, types.U64))
+	testing.expect(t, types.is_signed_integer(&program.types, types.I32))
+	testing.expect(t, types.is_unsigned_integer(&program.types, types.U16))
+	// Locate the global for each name using the existing helper style.
+	names := []string{
+		"s_i8", "s_i16", "s_i32", "s_i64", "s_u8", "s_u16", "s_u32", "s_u64",
+		"a_i16", "a_u32", "off_b", "off_d", "off_h", "sz_s", "al_s",
+	}
+	wants := []u64{1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 2, 8, 24, 32, 8}
+	for name, i in names {
+		idx := find_global(&program, name)
+		testing.expect(t, idx >= 0)
+		if idx >= 0 {
+			testing.expect_value(t, program.globals[idx].int_value, wants[i])
+		}
+	}
+	bu := find_global(&program, "bu")
+	rn := find_global(&program, "rn")
+	un := find_global(&program, "un")
+	up := find_global(&program, "up")
+	testing.expect(t, bu >= 0 && rn >= 0 && un >= 0 && up >= 0)
+	if bu >= 0 && rn >= 0 && un >= 0 && up >= 0 {
+		testing.expect_value(t, program.globals[bu].type, types.U8)
+		testing.expect_value(t, program.globals[rn].type, types.I32)
+		testing.expect_value(t, program.globals[un].type, types.U64)
+		testing.expect_value(t, program.globals[up].type, types.U64)
+		testing.expect_value(t, program.globals[rn].int_value, ~u64(1))
+		testing.expect_value(t, program.globals[un].int_value, ~u64(0))
+	}
+}
+
+@(test)
+test_check_fixed_width_constants_and_conversions :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+CA :: i8(127) + 1
+CB :: u8(255) + 2
+CC :: i16(-32767) - 1
+CD :: i8(-7) / i8(2)
+CE :: u8(250) % u8(7)
+CF :: i8(-1) < i8(1)
+CG :: u8(250) > u8(7)
+CH :: u16(65535) / 256
+CI :: u64(18446744073709551615) + 1
+ga: i8 = CA
+gb: u8 = CB
+gc: i16 = CC
+gd: i8 = CD
+ge: u8 = CE
+gf: bool = CF
+gg: bool = CG
+gh: u16 = CH
+gi: u64 = CI
+maxu: u64 = 18446744073709551615
+i8min: i8 = -128
+u16max: u16 = 65535
+main :: proc() -> int {
+	x: i8 = -5
+	y := i32(300)
+	z := u64(18446744073709551615)
+	w := i8(y)
+	u := f64(x)
+	return int(w) + int(z) + int(u) + int(y)
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	global_names := []string{"ga", "gb", "gc", "gd", "ge", "gh", "gi", "maxu", "i8min", "u16max"}
+	global_wants := []u64{~u64(127), u64(1), ~u64(32767), ~u64(2), u64(5), u64(255), u64(0), ~u64(0), ~u64(127), u64(65535)}
+	for name, i in global_names {
+		idx := find_global(&program, name)
+		testing.expect(t, idx >= 0)
+		if idx >= 0 {
+			testing.expect_value(t, program.globals[idx].int_value, global_wants[i])
+		}
+	}
+	testing.expect_value(t, program.globals[find_global(&program, "gf")].bool_value, true)
+	testing.expect_value(t, program.globals[find_global(&program, "gg")].bool_value, true)
+
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	body := program.procs[mi].stmts
+	// x, y, z, w, u declarations.
+	testing.expect_value(t, body[0].expr.type, types.I8)
+	testing.expect_value(t, body[1].expr.type, types.I32)
+	testing.expect_value(t, body[2].expr.type, types.U64)
+	testing.expect_value(t, body[3].expr.kind, checked.Expr_Kind.Conversion)
+	testing.expect_value(t, body[3].expr.type, types.I8)
+	testing.expect_value(t, body[4].expr.type, types.F64)
+}
+
+@(test)
+test_check_fixed_width_rejections :: proc(t: ^testing.T) {
+	cases := []struct {
+		text: string,
+		needle: string,
+	}{
+		{`package main
+main :: proc() -> int {
+	x: i8 = 128
+	return 0
+}`, "cannot initialize"},
+		{`package main
+main :: proc() -> int {
+	x: i8 = -129
+	return 0
+}`, "cannot initialize"},
+		{`package main
+main :: proc() -> int {
+	x: u8 = 256
+	return 0
+}`, "cannot initialize"},
+		{`package main
+main :: proc() -> int {
+	x: u8 = -1
+	return 0
+}`, "cannot initialize"},
+		{`package main
+main :: proc() -> int {
+	x: u16 = 65536
+	return 0
+}`, "cannot initialize"},
+		{`package main
+main :: proc() -> int {
+	x: i16 = -32769
+	return 0
+}`, "cannot initialize"},
+		{`package main
+main :: proc() -> int {
+	x: i32 = 2147483648
+	return 0
+}`, "cannot initialize"},
+		{`package main
+main :: proc() -> int {
+	x: u32 = 4294967296
+	return 0
+}`, "cannot initialize"},
+		{`package main
+main :: proc() -> int {
+	x: i64 = 9223372036854775808
+	return 0
+}`, "cannot initialize"},
+		{`package main
+main :: proc() -> int {
+	x: i8 = 1
+	x = 200
+	return 0
+}`, "cannot assign"},
+		{`package main
+f :: proc(a: i8) {}
+main :: proc() {
+	f(128)
+}`, "argument 1"},
+		{`package main
+f :: proc(a: u32) {}
+main :: proc() {
+	f(-1)
+}`, "argument 1"},
+		{`package main
+C :: 9223372036854775808
+main :: proc() {}`, "out of range"},
+		{`package main
+main :: proc() -> int {
+	x: i32 = 2
+	y: i16 = 3
+	return int(x + y)
+}`, "operator requires"},
 	}
 	for tc in cases {
 		f: source.File

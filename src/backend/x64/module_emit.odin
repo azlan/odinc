@@ -158,6 +158,118 @@ is_byte_kind :: proc(k: types.Kind) -> bool {
 }
 
 @(private)
+is_int_scalar_kind :: proc(k: types.Kind) -> bool {
+	return types.is_integer_kind(k) || k == .Bool
+}
+
+@(private)
+int_scalar_size :: proc(k: types.Kind) -> int {
+	#partial switch k {
+	case .Bool, .U8, .I8:
+		return 1
+	case .I16, .U16:
+		return 2
+	case .I32, .U32:
+		return 4
+	case .Int, .I64, .U64:
+		return 8
+	}
+	return 8
+}
+
+@(private)
+is_signed_int_kind :: proc(k: types.Kind) -> bool {
+	return k == .Int || k == .I8 || k == .I16 || k == .I32 || k == .I64
+}
+
+// Canonical scalar register representation: signed fixed-width integers are
+// sign-extended to 64 bits and unsigned ones are zero-extended to 64 bits.
+@(private)
+emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
+	switch kind {
+	case .I8:
+		movsx_r64_r8(e, .RAX, .RAX)
+	case .I16:
+		movsx_r64_r16(e, .RAX, .RAX)
+	case .I32:
+		movsxd_r64_r32(e, .RAX, .RAX)
+	case .U8, .Bool:
+		movzx_r64_r8(e, .RAX, .RAX)
+	case .U16:
+		movzx_r64_r16(e, .RAX, .RAX)
+	case .U32:
+		mov_r32_r32(e, .RAX, .RAX)
+	case .Int, .I64, .U64:
+		// Already represented in a full 64-bit register word.
+	case .Invalid, .Void, .CString, .Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
+	}
+}
+
+@(private)
+emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32) {
+	switch kind {
+	case .Bool, .U8:
+		movzx_r64_m8(e, .RAX, base, disp)
+	case .I8:
+		movsx_r64_m8(e, .RAX, base, disp)
+	case .U16:
+		movzx_r64_m16(e, .RAX, base, disp)
+	case .I16:
+		movsx_r64_m16(e, .RAX, base, disp)
+	case .U32:
+		mov_r32_m32(e, .RAX, base, disp)
+	case .I32:
+		movsxd_r64_m32(e, .RAX, base, disp)
+	case .Int, .I64, .U64:
+		mov_r64_m64(e, .RAX, base, disp)
+	case .Invalid, .Void, .CString, .Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
+		unreachable()
+	}
+}
+
+@(private)
+emit_load_int_from_mem_to_reg :: proc(e: ^Emitter, kind: types.Kind, dst, base: Reg, disp: i32) {
+	// Used for parameter values that are stored into locals without first
+	// touching rax.
+	if kind == .Bool || kind == .U8 {
+		movzx_r64_m8(e, dst, base, disp)
+	} else if kind == .I8 {
+		movsx_r64_m8(e, dst, base, disp)
+	} else if kind == .U16 {
+		movzx_r64_m16(e, dst, base, disp)
+	} else if kind == .I16 {
+		movsx_r64_m16(e, dst, base, disp)
+	} else if kind == .U32 {
+		mov_r32_m32(e, dst, base, disp)
+	} else if kind == .I32 {
+		movsxd_r64_m32(e, dst, base, disp)
+	} else {
+		mov_r64_m64(e, dst, base, disp)
+	}
+}
+
+@(private)
+emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32, src: Reg) {
+	switch kind {
+	case .Bool, .U8, .I8:
+		mov_m8_r64(e, base, disp, src)
+	case .I16, .U16:
+		mov_m16_r64(e, base, disp, src)
+	case .I32, .U32:
+		mov_m32_r64(e, base, disp, src)
+	case .Int, .I64, .U64:
+		mov_m64_r64(e, base, disp, src)
+	case .Invalid, .Void, .CString, .Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
+		unreachable()
+	}
+}
+
+@(private)
+emit_store_rax_int_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32) {
+	emit_store_int_reg_to_mem(e, kind, base, disp, .RAX)
+}
+
+@(private)
 emit_load_float_at_reg :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32) {
 	if kind == .F32 {
 		movss_xmm_m32(e, .XMM0, base, disp)
@@ -285,8 +397,8 @@ emit_load_at_rax :: proc(p: ^Proc_Builder, type_id: types.ID) {
 		return
 	}
 	kind := types.kind_of(&p.m.program.types, type_id)
-	if is_byte_kind(kind) {
-		movzx_r32_m8(&p.m.e, .RAX, .RAX, 0)
+	if is_int_scalar_kind(kind) {
+		emit_load_int_from_mem(&p.m.e, kind, .RAX, 0)
 	} else if is_float_kind(kind) {
 		emit_load_float_at_reg(&p.m.e, kind, .RAX, 0)
 	} else {
@@ -304,8 +416,8 @@ emit_load_value_from_rbp :: proc(p: ^Proc_Builder, type_id: types.ID, disp: i32)
 		return
 	}
 	kind := types.kind_of(&p.m.program.types, type_id)
-	if is_byte_kind(kind) {
-		movzx_r32_m8(&p.m.e, .RAX, .RBP, disp)
+	if is_int_scalar_kind(kind) {
+		emit_load_int_from_mem(&p.m.e, kind, .RBP, disp)
 	} else if is_float_kind(kind) {
 		emit_load_float_at_reg(&p.m.e, kind, .RBP, disp)
 	} else {
@@ -344,8 +456,8 @@ emit_store_value_at_rbp :: proc(p: ^Proc_Builder, type_id: types.ID, disp: i32) 
 		return
 	}
 	kind := types.kind_of(&p.m.program.types, type_id)
-	if is_byte_kind(kind) {
-		mov_m8_r64(e, .RBP, disp, .RAX)
+	if is_int_scalar_kind(kind) {
+		emit_store_rax_int_to_mem(e, kind, .RBP, disp)
 	} else if is_float_kind(kind) {
 		emit_store_float_at_reg(e, kind, .RBP, disp)
 	} else {
@@ -367,8 +479,8 @@ emit_store_value_via_ptr_slot :: proc(p: ^Proc_Builder, type_id: types.ID, ptr_s
 		return
 	}
 	kind := types.kind_of(&p.m.program.types, type_id)
-	if is_byte_kind(kind) {
-		mov_m8_r64(e, .RCX, 0, .RAX)
+	if is_int_scalar_kind(kind) {
+		emit_store_rax_int_to_mem(e, kind, .RCX, 0)
 	} else if is_float_kind(kind) {
 		emit_store_float_at_reg(e, kind, .RCX, 0)
 	} else {
@@ -501,7 +613,7 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		mark_eightbyte_class(classes, base + 8, .Integer)
 	case .F32, .F64:
 		mark_eightbyte_class(classes, base, .SSE)
-	case .Int, .U8, .Bool, .CString, .Pointer:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer:
 		mark_eightbyte_class(classes, base, .Integer)
 	case .Invalid, .Void:
 	}
@@ -824,6 +936,13 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
 		add_r64_imm32(e, .RSP, u32(total_stack))
 	}
 
+	if !layout.uses_multi_out && !layout.uses_sret {
+		call_ret_kind := types.kind_of(tt, callee_proc.return_type)
+		if is_int_scalar_kind(call_ret_kind) {
+			emit_normalize_rax(e, call_ret_kind)
+		}
+	}
+
 	if layout.uses_multi_out {
 		return ret_temp_off
 	}
@@ -947,28 +1066,47 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
-emit_compound_op :: proc(e: ^Emitter, op: checked.Assign_Op) {
+emit_compound_op :: proc(e: ^Emitter, op: checked.Assign_Op, kind: types.Kind) {
 	// rax = lhs value, rcx = rhs value; result in rax.
+	signed := is_signed_int_kind(kind)
 	switch op {
 	case .Add:
 		add_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
 	case .Sub:
 		sub_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
 	case .Mul:
 		imul_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
 	case .Quo:
-		cqo(e)
-		idiv_r64(e, .RCX)
+		if signed {
+			cqo(e)
+			idiv_r64(e, .RCX)
+		} else {
+			xor_r32_r32(e, .RDX, .RDX)
+			div_r64(e, .RCX)
+		}
+		emit_normalize_rax(e, kind)
 	case .Rem:
-		cqo(e)
-		idiv_r64(e, .RCX)
+		if signed {
+			cqo(e)
+			idiv_r64(e, .RCX)
+		} else {
+			xor_r32_r32(e, .RDX, .RDX)
+			div_r64(e, .RCX)
+		}
 		mov_r64_r64(e, .RAX, .RDX)
+		emit_normalize_rax(e, kind)
 	case .And:
 		and_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
 	case .Or:
 		or_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
 	case .Xor:
 		xor_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
 	case .Set:
 		unreachable()
 	}
@@ -1001,8 +1139,8 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				add_r64_imm32(e, .RCX, u32(field.offset))
 			}
 			emit_copy_bytes(e, types.size_of(&p.m.program.types, field.type))
-		} else if is_byte_kind(field_kind) {
-			mov_m8_r64(e, .RCX, i32(field.offset), .RAX)
+		} else if is_int_scalar_kind(field_kind) {
+			emit_store_rax_int_to_mem(e, field_kind, .RCX, i32(field.offset))
 		} else if is_float_kind(field_kind) {
 			emit_store_float_at_reg(e, field_kind, .RCX, i32(field.offset))
 		} else {
@@ -1029,8 +1167,8 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				add_r64_imm32(e, .RCX, u32(off))
 			}
 			emit_copy_bytes(e, elem_size)
-		} else if is_byte_kind(elem_kind) {
-			mov_m8_r64(e, .RCX, i32(off), .RAX)
+		} else if is_int_scalar_kind(elem_kind) {
+			emit_store_rax_int_to_mem(e, elem_kind, .RCX, i32(off))
 		} else if is_float_kind(elem_kind) {
 			emit_store_float_at_reg(e, elem_kind, .RCX, i32(off))
 		} else {
@@ -1390,67 +1528,75 @@ emit_float_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
-emit_mask_rax_u8 :: proc(e: ^Emitter) {
-	mov_r32_imm32(e, .RCX, 0xff)
-	and_r64_r64(e, .RAX, .RCX)
+emit_u64_to_float :: proc(p: ^Proc_Builder, to_f32: bool) {
+	e := &p.m.e
+	done := new_label(p)
+	end := new_label(p)
+	// If the sign bit is clear, the value fits a signed 64-bit conversion.
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .GE, done)
+	// Standard unsigned64 -> float conversion: round away the low bit and
+	// convert the halved value, then double it.
+	mov_r64_r64(e, .RCX, .RAX)
+	mov_r64_imm64(e, .RDX, 1)
+	and_r64_r64(e, .RCX, .RDX)
+	shr_r64_imm8(e, .RAX, 1)
+	or_r64_r64(e, .RAX, .RCX)
+	if to_f32 {
+		cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+		addss_xmm_xmm(e, .XMM0, .XMM0)
+	} else {
+		cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+		addsd_xmm_xmm(e, .XMM0, .XMM0)
+	}
+	emit_jmp(p, end)
+	bind_label(p, done)
+	if to_f32 {
+		cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+	} else {
+		cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+	}
+	bind_label(p, end)
 }
 
 @(private)
 emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
-	emit_expr(p, expr.left)
 	src := types.kind_of(tt, expr.left.type)
 	dst := types.kind_of(tt, expr.type)
+	emit_expr(p, expr.left)
 	switch dst {
-	case .Int:
-		#partial switch src {
-		case .Int:
-		case .U8:
-			emit_mask_rax_u8(e)
-		case .F32:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64:
+		if src == .F32 {
 			cvttss2si_r64_xmm(e, .RAX, .XMM0)
-		case .F64:
+		} else if src == .F64 {
 			cvttsd2si_r64_xmm(e, .RAX, .XMM0)
-		case: unreachable()
 		}
-	case .U8:
-		#partial switch src {
-		case .Int:
-			emit_mask_rax_u8(e)
-		case .U8:
-			emit_mask_rax_u8(e)
-		case .F32:
-			cvttss2si_r64_xmm(e, .RAX, .XMM0)
-			emit_mask_rax_u8(e)
-		case .F64:
-			cvttsd2si_r64_xmm(e, .RAX, .XMM0)
-			emit_mask_rax_u8(e)
-		case: unreachable()
-		}
+		// Integer-to-integer conversions wrap/truncate to the target width and
+		// re-establish the canonical sign/zero extension.
+		emit_normalize_rax(e, dst)
 	case .F32:
-		#partial switch src {
-		case .Int:
-			cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
-		case .U8:
-			emit_mask_rax_u8(e)
-			cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
-		case .F32:
-		case .F64:
+		if src == .F64 {
 			cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
-		case: unreachable()
+		} else if src == .F32 {
+		} else if src == .U64 {
+			emit_u64_to_float(p, true)
+		} else if is_int_scalar_kind(src) {
+			cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+		} else {
+			unreachable()
 		}
 	case .F64:
-		#partial switch src {
-		case .Int:
-			cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
-		case .U8:
-			emit_mask_rax_u8(e)
-			cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
-		case .F32:
+		if src == .F32 {
 			cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
-		case .F64:
-		case: unreachable()
+		} else if src == .F64 {
+		} else if src == .U64 {
+			emit_u64_to_float(p, false)
+		} else if is_int_scalar_kind(src) {
+			cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+		} else {
+			unreachable()
 		}
 	case .Invalid, .Void, .Bool, .CString, .Pointer, .Array, .Struct, .String, .Slice:
 		unreachable()
@@ -1486,6 +1632,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	switch expr.kind {
 	case .Int_Literal:
 		mov_r64_imm64(e, .RAX, expr.int_value)
+		lit_kind := types.kind_of(&p.m.program.types, expr.type)
+		if is_int_scalar_kind(lit_kind) {
+			emit_normalize_rax(e, lit_kind)
+		}
 
 	case .Float_Literal:
 		if expr.type == types.F32 {
@@ -1513,7 +1663,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RCX, 0, .RAX)
 			mov_m64_r64(e, .RCX, 8, .RAX)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-		case .Invalid, .Void, .Int, .Bool, .U8, .F32, .F64, .Array, .Struct:
+		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct:
 			ud2(e)
 		}
 
@@ -1552,8 +1702,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		local_kind := types.kind_of(&p.m.program.types, expr.type)
 		if is_aggregate_type(p, expr.type) {
 			lea_r64_m64(e, .RAX, .RBP, local_disp_of(p, expr.local))
-		} else if is_byte_kind(local_kind) {
-			movzx_r32_m8(e, .RAX, .RBP, local_disp_of(p, expr.local))
+		} else if is_int_scalar_kind(local_kind) {
+			emit_load_int_from_mem(e, local_kind, .RBP, local_disp_of(p, expr.local))
 		} else if is_float_kind(local_kind) {
 			emit_load_float_at_reg(e, local_kind, .RBP, local_disp_of(p, expr.local))
 		} else {
@@ -1562,14 +1712,16 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Global:
 		global_kind := types.kind_of(&p.m.program.types, expr.type)
-		if is_aggregate_type(p, expr.type) || is_byte_kind(global_kind) || is_float_kind(global_kind) {
+		needs_address_load := is_aggregate_type(p, expr.type) || is_float_kind(global_kind) ||
+			(is_int_scalar_kind(global_kind) && int_scalar_size(global_kind) < 8)
+		if needs_address_load {
 			off := lea_rax_rip(e)
 			append(&p.m.relocations, elf.Relocation{
 				offset = u64(off), kind = .PC32, target = .Data,
 				addend = i64(p.m.global_offsets[expr.global]) - 4,
 			})
-			if is_byte_kind(global_kind) {
-				movzx_r32_m8(e, .RAX, .RAX, 0)
+			if is_int_scalar_kind(global_kind) {
+				emit_load_int_from_mem(e, global_kind, .RAX, 0)
 			} else if is_float_kind(global_kind) {
 				emit_load_float_at_reg(e, global_kind, .RAX, 0)
 			}
@@ -1615,18 +1767,23 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_expr(p, expr.left)
 		switch expr.unary_op {
 		case .Neg:
-			if types.kind_of(&p.m.program.types, expr.left.type) == .F32 {
+			neg_left_kind := types.kind_of(&p.m.program.types, expr.left.type)
+			if neg_left_kind == .F32 {
 				movd_r32_xmm(e, .RAX, .XMM0)
 				mov_r32_imm32(e, .RCX, 0x80000000)
 				xor_r32_r32(e, .RAX, .RCX)
 				movd_xmm_r32(e, .XMM0, .RAX)
-			} else if types.kind_of(&p.m.program.types, expr.left.type) == .F64 {
+			} else if neg_left_kind == .F64 {
 				movq_r64_xmm(e, .RAX, .XMM0)
 				mov_r64_imm64(e, .RCX, 0x8000000000000000)
 				xor_r64_r64(e, .RAX, .RCX)
 				movq_xmm_r64(e, .XMM0, .RAX)
 			} else {
 				neg_r64(e, .RAX)
+				neg_result_kind := types.kind_of(&p.m.program.types, expr.type)
+				if is_int_scalar_kind(neg_result_kind) {
+					emit_normalize_rax(e, neg_result_kind)
+				}
 			}
 		case .Not:
 			test_r64_r64(e, .RAX, .RAX)
@@ -1682,36 +1839,55 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_r64_r64(e, .RCX, .RAX)
 			pop_reg(p, .RAX)
 
+			int_signed := is_signed_int_kind(left_kind)
 			switch expr.binary_op {
 			case .Add:
 				add_r64_r64(e, .RAX, .RCX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Sub:
 				sub_r64_r64(e, .RAX, .RCX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Mul:
 				imul_r64_r64(e, .RAX, .RCX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Quo:
-				cqo(e)
-				idiv_r64(e, .RCX)
+				if int_signed {
+					cqo(e)
+					idiv_r64(e, .RCX)
+				} else {
+					xor_r32_r32(e, .RDX, .RDX)
+					div_r64(e, .RCX)
+				}
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Rem:
-				cqo(e)
-				idiv_r64(e, .RCX)
+				if int_signed {
+					cqo(e)
+					idiv_r64(e, .RCX)
+				} else {
+					xor_r32_r32(e, .RDX, .RDX)
+					div_r64(e, .RCX)
+				}
 				mov_r64_r64(e, .RAX, .RDX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .And:
 				and_r64_r64(e, .RAX, .RCX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Or:
 				or_r64_r64(e, .RAX, .RCX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Xor:
 				xor_r64_r64(e, .RAX, .RCX)
+				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 				cmp_r64_r64(e, .RAX, .RCX)
 				cond: Condition
 				#partial switch expr.binary_op {
 				case .Eq: cond = .E
 				case .Ne: cond = .NE
-				case .Lt: cond = .L
-				case .Le: cond = .LE
-				case .Gt: cond = .G
-				case .Ge: cond = .GE
+				case .Lt: cond = int_signed ? .L : .B
+				case .Le: cond = int_signed ? .LE : .BE
+				case .Gt: cond = int_signed ? .G : .A
+				case .Ge: cond = int_signed ? .GE : .AE
 				}
 				emit_bool_from_flags(e, cond)
 			case .LAnd, .LOr:
@@ -1727,6 +1903,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			movq_r64_xmm(e, .RAX, .XMM0)
 		} else if src_kind != .F64 && dst_kind == .F64 {
 			movq_xmm_r64(e, .XMM0, .RAX)
+		} else if src_kind == .F32 && dst_kind != .F32 {
+			movd_r32_xmm(e, .RAX, .XMM0)
+		} else if src_kind != .F32 && dst_kind == .F32 {
+			movd_xmm_r32(e, .XMM0, .RAX)
+		}
+		if is_int_scalar_kind(dst_kind) {
+			emit_normalize_rax(e, dst_kind)
 		}
 
 	case .Assert:
@@ -1819,8 +2002,8 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_store_float_at_reg(e, local_kind, .RBP, local_disp_of(p, stmt.local))
 			} else {
 				emit_expr(p, stmt.expr)
-				if is_byte_kind(local_kind) {
-					mov_m8_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+				if is_int_scalar_kind(local_kind) {
+					emit_store_rax_int_to_mem(e, local_kind, .RBP, local_disp_of(p, stmt.local))
 				} else {
 					mov_m64_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
 				}
@@ -1935,11 +2118,13 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_expr(p, stmt.expr)
 				mov_r64_r64(e, .RCX, .RAX)
 				pop_reg(p, .RAX) // old value
-				emit_compound_op(e, stmt.assign_op)
+				lhs_kind := types.kind_of(&p.m.program.types, stmt.lhs.type)
+				emit_compound_op(e, stmt.assign_op, lhs_kind)
 			}
 			pop_reg(p, .RCX) // target address
-			if is_byte_kind(types.kind_of(&p.m.program.types, stmt.lhs.type)) {
-				mov_m8_r64(e, .RCX, 0, .RAX)
+			lhs_kind := types.kind_of(&p.m.program.types, stmt.lhs.type)
+			if is_int_scalar_kind(lhs_kind) {
+				emit_store_rax_int_to_mem(e, lhs_kind, .RCX, 0)
 			} else {
 				mov_m64_r64(e, .RCX, 0, .RAX)
 			}
@@ -2021,10 +2206,16 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_defers_above(p, 0)
 				emit_load_float_at_reg(e, ret_kind, .RBP, -i32(temp_off))
 			} else {
+				if is_int_scalar_kind(ret_kind) {
+					emit_normalize_rax(e, ret_kind)
+				}
 				temp_off := alloc_temp(p, 8)
 				mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
 				emit_defers_above(p, 0)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+				if is_int_scalar_kind(ret_kind) {
+					emit_normalize_rax(e, ret_kind)
+				}
 			}
 		} else {
 			emit_defers_above(p, 0)
@@ -2312,8 +2503,8 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 				for w in 0 ..< loc.words {
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}
-			} else if is_byte_kind(pkind) {
-				mov_m8_r64(&m.e, .RBP, disp, ARG_REGS[loc.word_reg[0]])
+			} else if is_int_scalar_kind(pkind) {
+				emit_store_int_reg_to_mem(&m.e, pkind, .RBP, disp, ARG_REGS[loc.word_reg[0]])
 			} else {
 				mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[loc.word_reg[0]])
 			}
@@ -2328,10 +2519,13 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array {
 				emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 			} else {
-				mov_r64_m64(&m.e, .RAX, .RBP, stack_disp)
-				if is_byte_kind(pkind) {
-					mov_m8_r64(&m.e, .RBP, disp, .RAX)
+				// Scalar stack argument: load the full 8-byte ABI slot, then store
+				// the low bytes appropriate for the parameter width.
+				if is_int_scalar_kind(pkind) {
+					emit_load_int_from_mem(&m.e, .I64, .RBP, stack_disp)
+					emit_store_rax_int_to_mem(&m.e, pkind, .RBP, disp)
 				} else {
+					mov_r64_m64(&m.e, .RAX, .RBP, stack_disp)
 					mov_m64_r64(&m.e, .RBP, disp, .RAX)
 				}
 			}
@@ -2516,7 +2710,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 			continue
 		}
 		bits := u64(0)
-		if kind == .Int || kind == .U8 {
+		if types.is_integer(&program.types, g.type) {
 			bits = g.int_value
 		} else if kind == .Bool {
 			bits = 1 if g.bool_value else 0

@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 271 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 275 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -91,8 +91,9 @@ EOF
   the stack; structs/arrays larger than 16 bytes are stack-passed, and large
   aggregate returns use a hidden result pointer in `rdi`. Aggregate returns up to
   16 bytes use `rax:rdx`.
-- Types: `int` (signed 64-bit; `i32` and `i64` are temporary aliases), `u8`
-  (unsigned 8-bit byte with true 1-byte layout and byte loads/stores), `f32`
+- Types: `int` (signed 64-bit), fixed-width integers `i8`/`i16`/`i32`/`i64` and
+  `u8`/`u16`/`u32`/`u64` (Temporary aliases: `uint`=`u64`, `byte`=`u8`,
+  `rune`=`i32`, `uintptr`=`u64`), `f32`
   (4-byte float), `f64` (8-byte double), `bool` (1-byte ABI-compatible layout),
   `cstring` (pointer to NUL-terminated bytes, 64-bit), `string` (16-byte
   `{data, len}` value), slices `[]T` (16-byte `{data, len}` value), pointers `^T`
@@ -185,6 +186,8 @@ EOF
   the target address once), expression statements (procedure calls),
   `if` / `else if` / `else`, `for {}`, `for cond {}`, `for init; cond; post {}`,
   `for i in a..<b {}` and `for i in a..=b {}` range loops,
+  `for v in arr {}` / `for i, v in arr {}` collection iteration over arrays, slices,
+  and strings,
   `switch` (tagged over int/u8/bool/f32/f64/string/cstring or tagless bool
   conditions, comma-separated cases, `case:` default, no fallthrough),
   `break`, `continue`, `defer call(...)` / `defer { ... }` with LIFO scope cleanup

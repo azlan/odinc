@@ -158,6 +158,43 @@ emit_group3_b64 :: proc(e: ^Emitter, extension: u8, reg: Reg) {
 
 neg_r64  :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 3, reg) }
 idiv_r64 :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 7, reg) }
+div_r64  :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 6, reg) }
+
+// shr r64, imm8
+shr_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
+	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xC1, 0xC0 | (5 << 3) | (u8(reg) & 0x07), count)
+}
+
+// movsxd r64, r/m32 (register direct).
+movsxd_r64_r32 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_rex(e, true, dst, src)
+	append(&e.code, 0x63, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
+
+// movsx r64, r/m8 (register direct).
+movsx_r64_r8 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0x0F, 0xBE, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
+
+// movsx r64, r/m16 (register direct).
+movsx_r64_r16 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0x0F, 0xBF, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
+
+// movzx r64, r/m8 (register direct).
+movzx_r64_r8 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0x0F, 0xB6, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
+
+// movzx r64, r/m16 (register direct).
+movzx_r64_r16 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_rex_bits(e, true, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0x0F, 0xB7, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
 
 // cqo: sign-extend rax into rdx:rax for 64-bit idiv.
 cqo :: proc(e: ^Emitter) { append(&e.code, 0x48, 0x99) }
@@ -322,6 +359,62 @@ movzx_r32_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	emit_rex(e, false, dst, base)
 	append(&e.code, 0x0F, 0xB6)
 	emit_mem_modrm(e, dst, base, disp)
+}
+
+// movzx r64, byte [base + disp]
+movzx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_rex(e, true, dst, base)
+	append(&e.code, 0x0F, 0xB6)
+	emit_mem_modrm(e, dst, base, disp)
+}
+
+// movsx r64, byte [base + disp]
+movsx_r64_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_rex(e, true, dst, base)
+	append(&e.code, 0x0F, 0xBE)
+	emit_mem_modrm(e, dst, base, disp)
+}
+
+// movzx r64, word [base + disp]
+movzx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_rex(e, true, dst, base)
+	append(&e.code, 0x0F, 0xB7)
+	emit_mem_modrm(e, dst, base, disp)
+}
+
+// movsx r64, word [base + disp]
+movsx_r64_m16 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_rex(e, true, dst, base)
+	append(&e.code, 0x0F, 0xBF)
+	emit_mem_modrm(e, dst, base, disp)
+}
+
+// mov r32, dword [base + disp] (zero-extends into r64)
+mov_r32_m32 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_mem_op(e, 0x8B, dst, base, disp, false)
+}
+
+// movzx r64, dword [base + disp]
+movzx_r64_m32 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	mov_r32_m32(e, dst, base, disp)
+}
+
+// movsxd r64, dword [base + disp]
+movsxd_r64_m32 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_mem_op(e, 0x63, dst, base, disp, true)
+}
+
+// mov word [base + disp], src16
+mov_m16_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
+	append(&e.code, 0x66)
+	emit_rex(e, false, src, base)
+	append(&e.code, 0x89)
+	emit_mem_modrm(e, src, base, disp)
+}
+
+// mov dword [base + disp], src32
+mov_m32_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
+	emit_mem_op(e, 0x89, src, base, disp, false)
 }
 
 // mov byte [base + disp], src8. REX is always emitted so rsp/rbp/rsi/rdi

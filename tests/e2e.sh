@@ -2773,6 +2773,81 @@ main :: proc() -> int {
 	return int(m + s)
 }'
 
+build_and_run fixed_width_integer_layout 42 'package main
+S :: struct { a: i8, b: i16, c: i32, d: u16, e: u32 }
+main :: proc() -> int {
+	if size_of(i8) != 1 || size_of(i16) != 2 || size_of(i32) != 4 || size_of(i64) != 8 { return 1 }
+	if size_of(u16) != 2 || size_of(u32) != 4 || size_of(u64) != 8 { return 2 }
+	if align_of(i8) != 1 || align_of(i16) != 2 || align_of(i32) != 4 || align_of(u64) != 8 { return 3 }
+	if size_of(S) != 16 { return 4 }
+	if offset_of(S, a) != 0 || offset_of(S, b) != 2 || offset_of(S, c) != 4 { return 5 }
+	if offset_of(S, d) != 8 || offset_of(S, e) != 12 { return 6 }
+	return 42
+}'
+
+build_and_run fixed_width_integer_arithmetic 42 'package main
+main :: proc() -> int {
+	a: i8 = 127
+	a += 1
+	if a != -128 { return 1 }
+	b: u16 = 65535
+	b += 1
+	if b != 0 { return 2 }
+	x: i32 = -7
+	y: i32 = 2
+	if x / y != -3 || x % y != -1 { return 3 }
+	ux: u32 = 100
+	uy: u32 = 7
+	if ux / uy != 14 || ux % uy != 2 { return 4 }
+	if !(x < 0) || !(uy > 0) { return 5 }
+	if i8(200) != -56 { return 6 }
+	if u8(257) != 1 { return 7 }
+	if i64(i32(-1)) != -1 { return 8 }
+	if int(u16(65535)) != 65535 { return 9 }
+	return 42
+}'
+
+build_and_run fixed_width_integer_functions_aggregates 42 'package main
+S :: struct { a: i16, b: u32, c: i64 }
+add :: proc(a: i32, b: u16) -> i64 { return i64(a) + i64(b) }
+main :: proc() -> int {
+	s := S{-2, 40, 4}
+	if add(i32(s.a), u16(s.b)) != 38 { return 1 }
+	arr := [3]i8{-1, 2, -3}
+	if int(arr[0]) + int(arr[1]) + int(arr[2]) != -2 { return 2 }
+	s.b = 42
+	if s.b != 42 { return 3 }
+	return 42
+}'
+
+build_and_run collection_for_loops 42 'package main
+calls: int = 0
+make_arr :: proc() -> [3]int {
+	calls += 1
+	return [3]int{10, 20, 12}
+}
+main :: proc() -> int {
+	sum := 0
+	for v in make_arr() { sum += v }
+	if sum != 42 || calls != 1 { return 1 }
+	a := [3]int{1, 2, 3}
+	s := a[1:]
+	total := 0
+	for i, v in s { total += i * 10 + v }
+	if total != 15 { return 2 }
+	bytes := 0
+	for ch in "hello" { bytes += int(ch) }
+	if bytes != 532 { return 3 }
+	n := 0
+	for i, v in a {
+		if i == 1 { continue }
+		if v == 3 { break }
+		n += v
+	}
+	if n != 1 { return 4 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

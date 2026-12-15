@@ -72,10 +72,60 @@ Const_State :: enum { Unresolved, Evaluating, Resolved, Failed }
 Const_Value :: struct {
 	type: types.ID,
 	int_value: u64,
+	// True for a non-negative INT literal whose magnitude exceeds signed i64.
+	int_wide: bool,
 	bool_value: bool,
 	float_value: f64,
 	// Borrowed from AST string literal data.
 	string_bytes: []u8,
+}
+
+@(private)
+wrap_int_value :: proc(tt: ^types.Table, id: types.ID, value: u64) -> u64 {
+	size := types.integer_size(tt, id)
+	if size >= 8 {
+		return value
+	}
+	bits := uint(size * 8)
+	mask := (u64(1) << bits) - 1
+	v := value & mask
+	if types.is_signed_integer(tt, id) {
+		sign := u64(1) << (bits - 1)
+		if (v & sign) != 0 {
+			v |= ~mask
+		}
+	}
+	return v
+}
+
+@(private)
+int_literal_fits_type :: proc(tt: ^types.Table, raw: u64, target: types.ID) -> bool {
+	if !types.is_integer(tt, target) {
+		return false
+	}
+	bits := uint(types.integer_size(tt, target) * 8)
+	if types.is_signed_integer(tt, target) {
+		if bits >= 64 {
+			return raw <= (u64(1) << 63) - 1
+		}
+		return raw <= (u64(1) << (bits - 1)) - 1
+	}
+	if bits >= 64 {
+		return true
+	}
+	return raw <= (u64(1) << bits) - 1
+}
+
+@(private)
+negative_literal_fits_type :: proc(tt: ^types.Table, magnitude: u64, target: types.ID) -> bool {
+	if !types.is_signed_integer(tt, target) {
+		return false
+	}
+	bits := uint(types.integer_size(tt, target) * 8)
+	if bits >= 64 {
+		return magnitude <= (u64(1) << 63)
+	}
+	return magnitude <= (u64(1) << (bits - 1))
 }
 
 @(private)
@@ -171,10 +221,26 @@ find_global :: proc(program: ^checked.Program, name: string) -> int {
 @(private)
 conversion_target :: proc(name: string) -> (types.ID, bool) {
 	switch name {
-	case "int", "i32", "i64":
+	case "int":
 		return types.INT, true
-	case "u8":
+	case "i8":
+		return types.I8, true
+	case "i16":
+		return types.I16, true
+	case "i32":
+		return types.I32, true
+	case "i64":
+		return types.I64, true
+	case "u8", "byte":
 		return types.U8, true
+	case "u16":
+		return types.U16, true
+	case "u32":
+		return types.U32, true
+	case "u64", "uint", "uintptr":
+		return types.U64, true
+	case "rune":
+		return types.I32, true
 	case "f32":
 		return types.F32, true
 	case "f64":
@@ -186,10 +252,26 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 @(private)
 type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 	switch name {
-	case "int", "i32", "i64":
+	case "int":
 		return types.INT, true
-	case "u8":
+	case "i8":
+		return types.I8, true
+	case "i16":
+		return types.I16, true
+	case "i32":
+		return types.I32, true
+	case "i64":
+		return types.I64, true
+	case "u8", "byte":
 		return types.U8, true
+	case "u16":
+		return types.U16, true
+	case "u32":
+		return types.U32, true
+	case "u64", "uint", "uintptr":
+		return types.U64, true
+	case "rune":
+		return types.I32, true
 	case "f32":
 		return types.F32, true
 	case "f64":
@@ -284,15 +366,48 @@ eval_type_query_intrinsic :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.L
 }
 
 @(private)
+const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) -> (Const_Value, bool) {
+	if val.type != types.INT || !types.is_integer(tt, target) {
+		return {}, false
+	}
+	if val.int_wide {
+		if types.is_signed_integer(tt, target) || !int_literal_fits_type(tt, val.int_value, target) {
+			return {}, false
+		}
+		return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value)}, true
+	}
+	if types.is_signed_integer(tt, target) {
+		v := i64(val.int_value)
+		bits := uint(types.integer_size(tt, target) * 8)
+		if bits < 64 {
+			minv := -(i64(1) << (bits - 1))
+			maxv := (i64(1) << (bits - 1)) - 1
+			if v < minv || v > maxv {
+				return {}, false
+			}
+		}
+		return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value)}, true
+	}
+	v := i64(val.int_value)
+	if v < 0 {
+		return {}, false
+	}
+	bits := uint(types.integer_size(tt, target) * 8)
+	if bits < 64 {
+		maxv := (u64(1) << bits) - 1
+		if val.int_value > maxv {
+			return {}, false
+		}
+	}
+	return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value)}, true
+}
+
+@(private)
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	#partial switch e.kind {
 	case .Int_Literal:
-		max_magnitude := (u64(1) << 63) if allow_i64_min_magnitude else ((u64(1) << 63) - 1)
-		if e.int_value > max_magnitude {
-			diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
-			return {}, false
-		}
-		return Const_Value{type = types.INT, int_value = e.int_value}, true
+		_ = allow_i64_min_magnitude
+		return Const_Value{type = types.INT, int_value = e.int_value, int_wide = e.int_value > (u64(1) << 63) - 1}, true
 
 	case .Float_Literal:
 		return Const_Value{type = types.F64, float_value = e.float_value}, true
@@ -332,11 +447,18 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			if types.is_float(env.tt, left.type) {
 				return Const_Value{type = left.type, float_value = -left.float_value}, true
 			}
-			if left.type != types.INT {
-				diag.add(env.diags, e.pos, "unary '-' requires an 'int' or float operand, got %s", type_name(env.tt, left.type))
+			if !types.is_integer(env.tt, left.type) {
+				diag.add(env.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(env.tt, left.type))
 				return {}, false
 			}
-			return Const_Value{type = types.INT, int_value = 0 - left.int_value}, true
+			if left.int_wide {
+				if left.type == types.INT && left.int_value == (u64(1) << 63) {
+					return Const_Value{type = types.INT, int_value = u64(1) << 63}, true
+				}
+				diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
+				return {}, false
+			}
+			return Const_Value{type = left.type, int_value = wrap_int_value(env.tt, left.type, 0 - left.int_value)}, true
 		case .Not:
 			if left.type != types.BOOL {
 				diag.add(env.diags, e.pos, "unary '!' requires a 'bool' operand, got %s", type_name(env.tt, left.type))
@@ -381,9 +503,41 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 
 		// Coerce untyped-style integer literals in mixed int/float operations.
 		if types.is_float(env.tt, left.type) && right.type == types.INT {
+			if right.int_wide {
+				diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
+				return {}, false
+			}
 			right = Const_Value{type = left.type, float_value = f64(i64(right.int_value))}
 		} else if types.is_float(env.tt, right.type) && left.type == types.INT {
+			if left.int_wide {
+				diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
+				return {}, false
+			}
 			left = Const_Value{type = right.type, float_value = f64(i64(left.int_value))}
+		}
+
+		// Coerce an untyped INT constant/literal to the other integer operand's
+		// fixed-width type when the value fits.
+		if types.is_integer(env.tt, left.type) && types.is_integer(env.tt, right.type) && left.type != right.type {
+			if left.type == types.INT {
+				coerced, coerced_ok := const_int_to_type(env.tt, left, right.type)
+				if !coerced_ok {
+					diag.add(env.diags, e.pos, "cannot convert constant of type int to %s", type_name(env.tt, right.type))
+					return {}, false
+				}
+				left = coerced
+			} else if right.type == types.INT {
+				coerced, coerced_ok := const_int_to_type(env.tt, right, left.type)
+				if !coerced_ok {
+					diag.add(env.diags, e.pos, "cannot convert constant of type int to %s", type_name(env.tt, left.type))
+					return {}, false
+				}
+				right = coerced
+			}
+		}
+		if left.type == types.INT && right.type == types.INT && (left.int_wide || right.int_wide) {
+			diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
+			return {}, false
 		}
 
 		switch e.binary_op {
@@ -395,37 +549,54 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				append(&env.owned_strings, concatenated)
 				return Const_Value{type = types.STRING, string_bytes = concatenated}, true
 			}
-			if left.type == types.INT && right.type == types.INT {
+			if types.is_integer(env.tt, left.type) && left.type == right.type {
 				a := left.int_value
 				b := right.int_value
+				res_type := left.type
+				signed := types.is_signed_integer(env.tt, res_type)
 				switch e.binary_op {
 				case .Add:
-					return Const_Value{type = types.INT, int_value = a + b}, true
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a + b)}, true
 				case .Sub:
-					return Const_Value{type = types.INT, int_value = a - b}, true
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a - b)}, true
 				case .Mul:
-					return Const_Value{type = types.INT, int_value = a * b}, true
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a * b)}, true
 				case .And:
-					return Const_Value{type = types.INT, int_value = a & b}, true
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a & b)}, true
 				case .Or:
-					return Const_Value{type = types.INT, int_value = a | b}, true
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a | b)}, true
 				case .Xor:
-					return Const_Value{type = types.INT, int_value = a ~ b}, true
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a ~ b)}, true
 				case .Quo, .Rem:
-					sb := i64(b)
-					if sb == 0 {
-						diag.add(env.diags, e.pos, "division by zero in constant expression")
-						return {}, false
+					raw: u64
+					if signed {
+						sb := i64(b)
+						if sb == 0 {
+							diag.add(env.diags, e.pos, "division by zero in constant expression")
+							return {}, false
+						}
+						sa := i64(a)
+						if types.integer_size(env.tt, res_type) >= 8 && a == (u64(1) << 63) && sb == -1 {
+							diag.add(env.diags, e.pos, "division overflow in constant expression")
+							return {}, false
+						}
+						if e.binary_op == .Quo {
+							raw = u64(sa / sb)
+						} else {
+							raw = u64(sa % sb)
+						}
+					} else {
+						if b == 0 {
+							diag.add(env.diags, e.pos, "division by zero in constant expression")
+							return {}, false
+						}
+						if e.binary_op == .Quo {
+							raw = a / b
+						} else {
+							raw = a % b
+						}
 					}
-					if a == (u64(1) << 63) && sb == -1 {
-						diag.add(env.diags, e.pos, "division overflow in constant expression")
-						return {}, false
-					}
-					sa := i64(a)
-					if e.binary_op == .Quo {
-						return Const_Value{type = types.INT, int_value = u64(sa / sb)}, true
-					}
-					return Const_Value{type = types.INT, int_value = u64(sa % sb)}, true
+					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, raw)}, true
 				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr:
 					unreachable()
 				}
@@ -455,14 +626,14 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 
 		case .Eq, .Ne:
-			if left.type != right.type || (left.type != types.INT && left.type != types.U8 && left.type != types.BOOL && left.type != types.STRING && !types.is_float(env.tt, left.type)) {
+			if left.type != right.type || (!types.is_integer(env.tt, left.type) && left.type != types.BOOL && left.type != types.STRING && !types.is_float(env.tt, left.type)) {
 				diag.add(env.diags, e.pos, "cannot compare %s and %s for equality in a constant expression", type_name(env.tt, left.type), type_name(env.tt, right.type))
 				return {}, false
 			}
 			equal := false
 			if types.is_float(env.tt, left.type) {
 				equal = left.float_value == right.float_value
-			} else if left.type == types.INT || left.type == types.U8 {
+			} else if types.is_integer(env.tt, left.type) {
 				equal = left.int_value == right.int_value
 			} else if left.type == types.BOOL {
 				equal = left.bool_value == right.bool_value
@@ -518,7 +689,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				case .Gt: result = left.float_value > right.float_value
 				case .Ge: result = left.float_value >= right.float_value
 				}
-			} else {
+			} else if types.is_signed_integer(env.tt, left.type) {
 				sa := i64(left.int_value)
 				sb := i64(right.int_value)
 				#partial switch e.binary_op {
@@ -526,6 +697,15 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				case .Le: result = sa <= sb
 				case .Gt: result = sa > sb
 				case .Ge: result = sa >= sb
+				}
+			} else {
+				ua := left.int_value
+				ub := right.int_value
+				#partial switch e.binary_op {
+				case .Lt: result = ua < ub
+				case .Le: result = ua <= ub
+				case .Gt: result = ua > ub
+				case .Ge: result = ua >= ub
 				}
 			}
 			return Const_Value{type = types.BOOL, bool_value = result}, true
@@ -545,26 +725,27 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return {}, false
 			}
 			arg_kind := types.kind_of(env.tt, arg_val.type)
-			if arg_kind != .Int && arg_kind != .U8 && arg_kind != .F32 && arg_kind != .F64 {
+			if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 {
 				diag.add(env.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(env.tt, arg_val.type))
 				return {}, false
 			}
 			target_kind := types.kind_of(env.tt, target_type)
-			if target_kind == .Int || target_kind == .U8 {
+			if types.is_integer_kind(target_kind) {
 				converted: u64
 				if arg_kind == .F32 || arg_kind == .F64 {
 					converted = u64(i64(arg_val.float_value))
 				} else {
 					converted = arg_val.int_value
 				}
-				if target_type == types.U8 {
-					converted &= 0xff
-				}
-				return Const_Value{type = target_type, int_value = converted}, true
+				return Const_Value{type = target_type, int_value = wrap_int_value(env.tt, target_type, converted)}, true
 			}
 			value: f64
 			if arg_kind == .F32 || arg_kind == .F64 {
 				value = arg_val.float_value
+			} else if types.is_signed_integer(env.tt, arg_val.type) {
+				value = f64(i64(arg_val.int_value))
+			} else if arg_val.int_wide || arg_val.type == types.U64 {
+				value = f64(arg_val.int_value)
 			} else {
 				value = f64(i64(arg_val.int_value))
 			}
@@ -618,6 +799,11 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	entry.state = .Evaluating
 	val, val_ok := const_eval_expr(env, entry.decl.expr, false)
 	if !val_ok {
+		entry.state = .Failed
+		return false
+	}
+	if val.type == types.INT && val.int_wide {
+		diag.add(env.diags, entry.decl.name_pos, "integer literal is out of range for 'int'")
 		entry.state = .Failed
 		return false
 	}
@@ -907,7 +1093,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		return true
 
-	case .Int, .U8, .Bool:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool:
 		val, val_ok := const_eval_expr(env, e, false)
 		if !val_ok {
 			return false
@@ -918,26 +1104,36 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				diag.add(env.diags, e.pos, "cannot initialize enum field with value of type %s", type_name(env.tt, val.type))
 				return false
 			}
-		} else if kind == .Int {
-			if val.type != types.INT {
-				diag.add(env.diags, e.pos, "cannot initialize int field with value of type %s", type_name(env.tt, val.type))
-				return false
-			}
-		} else if kind == .U8 {
-			if val.type == types.U8 {
-				// already a character/u8 value
-			} else if val.type == types.INT && val.int_value <= 255 {
-				value = val.int_value
-			} else {
-				diag.add(env.diags, e.pos, "cannot initialize u8 field with value of type %s", type_name(env.tt, val.type))
-				return false
-			}
-		} else {
+		} else if kind == .Bool {
 			if val.type != types.BOOL {
 				diag.add(env.diags, e.pos, "cannot initialize bool field with value of type %s", type_name(env.tt, val.type))
 				return false
 			}
 			value = 1 if val.bool_value else 0
+		} else if types.is_integer(env.tt, expected) {
+			if val.type == expected {
+				value = val.int_value
+			} else if val.type == types.INT {
+				coerced, coerced_ok := const_int_to_type(env.tt, val, expected)
+				if !coerced_ok {
+					diag.add(env.diags, e.pos, "cannot initialize %s field with value of type %s", type_name(env.tt, expected), type_name(env.tt, val.type))
+					return false
+				}
+				value = coerced.int_value
+			} else if types.is_distinct(env.tt, expected) && types.is_integer(env.tt, val.type) {
+				// Distinct integer underlying values from same-sized constants.
+				if types.size_of(env.tt, val.type) != types.size_of(env.tt, expected) {
+					diag.add(env.diags, e.pos, "cannot initialize %s field with value of type %s", type_name(env.tt, expected), type_name(env.tt, val.type))
+					return false
+				}
+				value = wrap_int_value(env.tt, expected, val.int_value)
+			} else {
+				diag.add(env.diags, e.pos, "cannot initialize %s field with value of type %s", type_name(env.tt, expected), type_name(env.tt, val.type))
+				return false
+			}
+		} else {
+			diag.add(env.diags, e.pos, "cannot initialize %s field with value of type %s", type_name(env.tt, expected), type_name(env.tt, val.type))
+			return false
 		}
 		write_le_int(dst, base, types.size_of(env.tt, expected), value)
 		return true
@@ -1176,24 +1372,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		return types.add_slice(tt, elem), true
 	}
-	switch te.name {
-	case "int", "i32", "i64":
-		return types.INT, true
-	case "u8":
-		return types.U8, true
-	case "f32":
-		return types.F32, true
-	case "f64":
-		return types.F64, true
-	case "bool":
-		return types.BOOL, true
-	case "cstring":
-		return types.CSTRING, true
-	case "string":
-		return types.STRING, true
-	}
-	id := types.find_named(tt, te.name)
-	if id != types.INVALID {
+	if id, found := type_id_from_name(tt, te.name); found {
 		return id, true
 	}
 	diag.add(diags, te.pos, "unsupported %s '%s'", label, te.name)
@@ -1230,16 +1409,56 @@ is_lvalue :: proc(e: ^checked.Expr) -> bool {
 	return false
 }
 
+@(private)
+negative_int_literal_magnitude :: proc(expr: ^checked.Expr) -> (u64, bool) {
+	if expr != nil && expr.kind == .Unary && expr.unary_op == .Neg && expr.left != nil &&
+		expr.left.kind == .Int_Literal && expr.left.type == types.INT {
+		return expr.left.int_value, true
+	}
+	return 0, false
+}
+
 // Allow an untyped-style string literal to convert to cstring in typed contexts.
 @(private)
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
+	tt := &c.program.types
 	if expr.kind == .Nil_Literal {
-		want_kind := types.kind_of(&c.program.types, want)
+		want_kind := types.kind_of(tt, want)
 		if want_kind == .Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString {
 			expr.type = want
 			return true
 		}
 		return false
+	}
+	if expr.kind == .Int_Literal && expr.type == types.INT {
+		if types.is_integer(tt, want) {
+			if !int_literal_fits_type(tt, expr.int_value, want) {
+				if want == types.INT {
+					diag.add(c.diags, expr.pos, "integer literal is out of range for 'int'")
+				}
+				return false
+			}
+			expr.type = want
+			return true
+		}
+		if (want == types.F32 || want == types.F64) && expr.int_value <= (u64(1) << 63) - 1 {
+			expr.kind = .Float_Literal
+			expr.type = want
+			expr.float_value = f64(i64(expr.int_value))
+			return true
+		}
+	}
+	if magnitude, is_neg := negative_int_literal_magnitude(expr); is_neg {
+		if types.is_integer(tt, want) {
+			if !negative_literal_fits_type(tt, magnitude, want) {
+				if want == types.INT {
+					diag.add(c.diags, expr.pos, "integer literal is out of range for 'int'")
+				}
+				return false
+			}
+			expr.type = want
+			return true
+		}
 	}
 	if expr.type == want {
 		return true
@@ -1248,26 +1467,16 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = types.CSTRING
 		return true
 	}
-	if expr.kind == .Int_Literal && expr.type == types.INT && want == types.U8 && expr.int_value <= 255 {
-		expr.type = types.U8
-		return true
-	}
 	if expr.kind == .Float_Literal && (expr.type == types.F32 || expr.type == types.F64) && (want == types.F32 || want == types.F64) {
 		expr.type = want
 		return true
 	}
-	if expr.kind == .Int_Literal && expr.type == types.INT && (want == types.F32 || want == types.F64) && expr.int_value <= (u64(1) << 63) - 1 {
-		expr.kind = .Float_Literal
-		expr.type = want
-		expr.float_value = f64(i64(expr.int_value))
-		return true
-	}
-	if types.is_distinct(&c.program.types, want) {
-		if expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(&c.program.types, want) {
+	if types.is_distinct(tt, want) {
+		if expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(tt, want) && int_literal_fits_type(tt, expr.int_value, want) {
 			expr.type = want
 			return true
 		}
-		if expr.kind == .Float_Literal && types.is_float(&c.program.types, want) {
+		if expr.kind == .Float_Literal && types.is_float(tt, want) {
 			expr.type = want
 			return true
 		}
@@ -1312,11 +1521,7 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool, allow_multi: bool) -> ^checked.Expr {
 	#partial switch e.kind {
 	case .Int_Literal:
-		max_magnitude := (u64(1) << 63) if allow_i64_min_magnitude else ((u64(1) << 63) - 1)
-		if e.int_value > max_magnitude {
-			diag.add(c.diags, e.pos, "integer literal is out of range for 'int'")
-			return nil
-		}
+		_ = allow_i64_min_magnitude
 		out := new_expr(c)
 		out.kind = .Int_Literal
 		out.type = types.INT
@@ -1389,11 +1594,24 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				if types.is_enum(&c.program.types, v.type) {
 					out.kind = .Int_Literal
 					out.int_value = v.int_value
-				} else {
-					switch v.type {
-					case types.INT, types.U8:
+				} else if types.is_integer(&c.program.types, v.type) {
+					if v.type == types.INT && i64(v.int_value) < 0 {
+						// Preserve negative integer constants as unary negation of a
+						// positive literal so narrowing coercion can range-check them.
+						left := new_expr(c)
+						left.kind = .Int_Literal
+						left.type = types.INT
+						left.pos = e.pos
+						left.int_value = 0 - v.int_value
+						out.kind = .Unary
+						out.unary_op = .Neg
+						out.left = left
+					} else {
 						out.kind = .Int_Literal
 						out.int_value = v.int_value
+					}
+				} else {
+					switch v.type {
 					case types.F32, types.F64:
 						out.kind = .Float_Literal
 						out.float_value = v.float_value
@@ -1405,7 +1623,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 						copy(bytes, v.string_bytes)
 						out.kind = .String_Literal
 						out.string_bytes = bytes
-					case types.INVALID, types.VOID:
+					case:
 						diag.add(c.diags, e.pos, "constant '%s' has no value", e.name)
 						return nil
 					}
@@ -1445,8 +1663,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.left = left
 		switch e.unary_op {
 		case .Neg:
-			if left.type != types.INT && !types.is_float(&c.program.types, left.type) {
-				diag.add(c.diags, e.pos, "unary '-' requires an 'int' or float operand, got %s", type_name(&c.program.types, left.type))
+			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) {
+				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
+				return nil
+			}
+			if left.kind == .Int_Literal && left.type == types.INT && left.int_value > (u64(1) << 63) {
+				diag.add(c.diags, e.pos, "integer literal is out of range for 'int'")
 				return nil
 			}
 			out.type = left.type
@@ -1468,16 +1690,30 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if right == nil {
 			return nil
 		}
-		// Untyped integer literals coerce to u8 when the other operand is u8.
-		if left.type == types.U8 && right.type == types.INT && right.kind == .Int_Literal && right.int_value <= 255 {
-			right.type = types.U8
-		} else if right.type == types.U8 && left.type == types.INT && left.kind == .Int_Literal && left.int_value <= 255 {
-			left.type = types.U8
+		// Untyped integer literals (and negative literal forms) coerce to the other
+		// integer operand's fixed-width type when the value fits.
+		is_int_literal_like := proc(expr: ^checked.Expr) -> bool {
+			if expr.kind == .Int_Literal && expr.type == types.INT {
+				return true
+			}
+			_, is_neg := negative_int_literal_magnitude(expr)
+			return is_neg
 		}
-		if types.is_distinct(&c.program.types, left.type) && right.kind == .Int_Literal && right.type == types.INT && types.is_integer(&c.program.types, left.type) {
-			right.type = left.type
-		} else if types.is_distinct(&c.program.types, right.type) && left.kind == .Int_Literal && left.type == types.INT && types.is_integer(&c.program.types, right.type) {
-			left.type = right.type
+		if types.is_integer(&c.program.types, left.type) && right.type == types.INT && is_int_literal_like(right) {
+			coerce_expr(c, right, left.type)
+		} else if types.is_integer(&c.program.types, right.type) && left.type == types.INT && is_int_literal_like(left) {
+			coerce_expr(c, left, right.type)
+		}
+		// Validate plain INT literals used with INT operands.
+		if left.type == types.INT && left.kind == .Int_Literal {
+			if !coerce_expr(c, left, types.INT) {
+				return nil
+			}
+		}
+		if right.type == types.INT && right.kind == .Int_Literal {
+			if !coerce_expr(c, right, types.INT) {
+				return nil
+			}
 		}
 		// Literals coerce to the float type of the other operand.
 		if types.is_float(&c.program.types, left.type) && (right.kind == .Int_Literal || right.kind == .Float_Literal) {
@@ -1532,7 +1768,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
-				if left.type != right.type || (left_kind != .Int && left_kind != .U8 && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -1868,7 +2104,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
 			valid_k := proc(k: types.Kind) -> bool {
-				return k == .Int || k == .U8 || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer
+				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer
 			}
 			if !valid_k(ak) || !valid_k(tk) {
 				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
@@ -2012,7 +2248,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					return nil
 				}
 				arg_kind := types.kind_of(&c.program.types, arg.type)
-				if arg_kind != .Int && arg_kind != .U8 && arg_kind != .F32 && arg_kind != .F64 {
+				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 {
 					diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -2073,9 +2309,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				coerce_expr(c, checked_arg, types.CSTRING)
 			}
 			arg_kind := types.kind_of(&c.program.types, checked_arg.type)
-			#partial switch arg_kind {
-			case .Int, .Bool, .U8, .F32, .F64, .CString, .Pointer:
-			case:
+			if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .CString && arg_kind != .Pointer {
 				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s; variadic arguments must be scalars or pointers", i + 1, e.name, type_name(&c.program.types, checked_arg.type))
 				return nil
 			}
@@ -2326,6 +2560,10 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				diag.add(c.diags, stmt.pos, "expression has no value")
 			}
 			return nil, false
+		} else if expr.type == types.INT && expr.kind == .Int_Literal {
+			if !coerce_expr(c, expr, types.INT) {
+				return nil, false
+			}
 		}
 		index := len(c.procedure.locals)
 		append(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos})
@@ -2407,14 +2645,21 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				return nil, false
 			}
 		} else {
-			if lhs.type == types.U8 && rhs.type == types.INT && rhs.kind == .Int_Literal && rhs.int_value <= 255 {
-				rhs.type = types.U8
+			if types.is_integer(&c.program.types, lhs.type) && rhs.type == types.INT {
+				_, is_neg_lit := negative_int_literal_magnitude(rhs)
+				if rhs.kind == .Int_Literal || is_neg_lit {
+					if types.is_integer(&c.program.types, lhs.type) && lhs.type != types.INT {
+						coerce_expr(c, rhs, lhs.type)
+					}
+				}
+			}
+			if lhs.type == types.INT && rhs.type == types.INT && rhs.kind == .Int_Literal {
+				if !coerce_expr(c, rhs, types.INT) {
+					return nil, false
+				}
 			}
 			if types.is_float(&c.program.types, lhs.type) && (rhs.kind == .Int_Literal || rhs.kind == .Float_Literal) {
 				coerce_expr(c, rhs, lhs.type)
-			}
-			if types.is_distinct(&c.program.types, lhs.type) && rhs.kind == .Int_Literal && rhs.type == types.INT && types.is_integer(&c.program.types, lhs.type) {
-				rhs.type = lhs.type
 			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
 			valid_operand := lhs.type == rhs.type && (types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)))
@@ -2677,9 +2922,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			tag_type = tag.type
 			tag_kind := types.kind_of(&c.program.types, tag_type)
-			#partial switch tag_kind {
-			case .Int, .U8, .Bool, .F32, .F64, .String, .CString:
-			case:
+			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString {
 				diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or string, got %s", type_name(&c.program.types, tag_type))
 				return nil, false
 			}
@@ -3296,11 +3539,53 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 		declared := g.type
 		global_type := val.type
+		final_int_value := val.int_value
 		if declared == types.CSTRING && val.type == types.STRING {
 			global_type = types.CSTRING
-		} else if declared == types.U8 && val.type == types.INT && val.int_value <= 255 {
-			global_type = types.U8
+		} else if types.is_enum(&program.types, declared) {
+			if val.type != declared {
+				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+				global_valid = false
+				continue
+			}
+			global_type = declared
+			final_int_value = val.int_value
+		} else if types.is_integer(&program.types, declared) {
+			if val.type == declared {
+				if declared == types.INT && val.int_wide {
+					diag.add(diags, gd.pos, "integer literal is out of range for 'int'")
+					diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+					global_valid = false
+					continue
+				}
+				global_type = declared
+				final_int_value = val.int_value
+			} else if val.type == types.INT {
+				coerced, coerced_ok := const_int_to_type(&program.types, val, declared)
+				if !coerced_ok {
+					if declared == types.INT && val.int_wide {
+						diag.add(diags, gd.pos, "integer literal is out of range for 'int'")
+					}
+					diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+					global_valid = false
+					continue
+				}
+				global_type = declared
+				final_int_value = coerced.int_value
+			} else if types.is_distinct(&program.types, declared) && types.is_integer(&program.types, val.type) && types.size_of(&program.types, declared) == types.size_of(&program.types, val.type) {
+				global_type = declared
+				final_int_value = wrap_int_value(&program.types, declared, val.int_value)
+			} else {
+				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+				global_valid = false
+				continue
+			}
 		} else if (declared == types.F32 || declared == types.F64) && (val.type == types.INT || val.type == types.F32 || val.type == types.F64) {
+			if val.type == types.INT && val.int_wide {
+				diag.add(diags, gd.pos, "integer literal is out of range for 'int'")
+				global_valid = false
+				continue
+			}
 			global_type = declared
 		} else if declared != val.type {
 			diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
@@ -3311,11 +3596,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 
 		if types.is_enum(&program.types, global_type) || types.is_distinct(&program.types, global_type) {
-			g.int_value = val.int_value
+			g.int_value = final_int_value
 		} else {
 			switch global_type {
-			case types.INT, types.U8:
-				g.int_value = val.int_value
+			case types.INT, types.U8, types.I8, types.I16, types.I32, types.I64, types.U16, types.U32, types.U64:
+				g.int_value = final_int_value
 			case types.F32, types.F64:
 				if val.type == types.INT {
 					g.float_value = f64(i64(val.int_value))
