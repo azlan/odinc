@@ -2131,9 +2131,9 @@ main :: proc() {
 	printf(\"%.1f\", x)
 }"
 
-expect_reject variadic_by_name_rejected "cannot be passed by name" 'package main
+build_and_run variadic_by_name_slice 42 'package main
 f :: proc(args: ..int) -> int { return len(args) }
-main :: proc() -> int { return f(args = []int{1}) }'
+main :: proc() -> int { if f(args = []int{1, 2}) != 2 { return 1 } return 42 }'
 
 PKG_DIAG_PARSE="$TMP/pkg_diag_parse"
 mkdir -p "$PKG_DIAG_PARSE/bad"

@@ -7160,6 +7160,11 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 					coerce_expr(c, right, left.type)
 				}
 			}
+			if types.is_distinct(&c.program.types, left.type) && types.elem_of(&c.program.types, left.type) == right.type {
+				coerce_expr(c, left, right.type)
+			} else if types.is_distinct(&c.program.types, right.type) && types.elem_of(&c.program.types, right.type) == left.type {
+				coerce_expr(c, right, left.type)
+			}
 			if types.kind_of(&c.program.types, left.type) == .Union && left.type != right.type {
 				for variant_eq in types.union_data(&c.program.types, left.type).variants {
 					if right.type == variant_eq {
@@ -7828,8 +7833,10 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 				return nil
 			}
 			struct_id = sid
-		} else if e.name == "" && c.expected_type != types.INVALID && types.kind_of(&c.program.types, c.expected_type) == .Struct {
+		} else if e.name == "" && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Struct || c.expected_type == types.ANY) {
 			struct_id = c.expected_type
+		} else if e.name == "any" {
+			struct_id = types.ANY
 		} else {
 			struct_id = types.find_named(&c.program.types, e.name)
 		}
@@ -7880,6 +7887,52 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			out.kind = .Array_Literal
 			out.pos = e.pos
 			out.type = struct_id
+			return out
+		}
+		if struct_id == types.ANY {
+			out := new_expr(c)
+			out.kind = .Struct_Literal
+			out.pos = e.pos
+			out.type = types.ANY
+			data_any: ^checked.Expr = nil
+			id_any: ^checked.Expr = nil
+			for arg, i in e.args {
+				field_name_any := ""
+				if i < len(e.arg_names) && e.arg_names[i] != "" {
+					field_name_any = e.arg_names[i]
+				} else if i == 0 {
+					field_name_any = "data"
+				} else if i == 1 {
+					field_name_any = "id"
+				}
+				want_any: types.ID = types.INVALID
+				if field_name_any == "data" {
+					want_any = types.RAWPTR
+				} else if field_name_any == "id" {
+					want_any = types.TYPEID
+				} else {
+					diag.add(c.diags, arg.pos, "'any' has no field '%s'", field_name_any)
+					return nil
+				}
+				convert_brace_literal(c, arg, want_any)
+				saved_exp_any := c.expected_type
+				c.expected_type = want_any
+				ca_any := check_expr(c, arg, false)
+				c.expected_type = saved_exp_any
+				if ca_any == nil {
+					return nil
+				}
+				if !coerce_expr(c, ca_any, want_any) {
+					diag.add(c.diags, arg.pos, "'any' field '%s' has type %s, expected %s", field_name_any, type_name(&c.program.types, ca_any.type), type_name(&c.program.types, want_any))
+					return nil
+				}
+				if field_name_any == "data" { data_any = ca_any } else { id_any = ca_any }
+			}
+			if len(e.args) > 0 {
+				out.args = make([]^checked.Expr, 2)
+				out.args[0] = data_any
+				out.args[1] = id_any
+			}
 			return out
 		}
 		if struct_id == types.INVALID || types.kind_of(&c.program.types, struct_id) != .Struct || types.is_enum(&c.program.types, struct_id) {
@@ -11025,6 +11078,14 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					out.left = arg
 					return out
 				}
+				if target_type == types.CSTRING && arg_kind == .Rawptr {
+					out := new_expr(c)
+					out.kind = .Conversion
+					out.type = target_type
+					out.pos = e.pos
+					out.left = arg
+					return out
+				}
 				if (target_type == types.RAWPTR || target_type == types.CSTRING) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString || arg_kind == .String || arg_kind == .Slice || arg_kind == .Dynamic) {
 					out := new_expr(c)
 					out.kind = .Conversion
@@ -11033,7 +11094,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					out.left = arg
 					return out
 				}
-				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && arg.type != target_type {
+				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && !(types.is_distinct(&c.program.types, target_type) && types.elem_of(&c.program.types, target_type) == arg.type) && arg.type != target_type {
 diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -11114,8 +11175,13 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 					return nil
 				}
 				if internal_variadic && found == callee.variadic_index {
-diag.add(c.diags, e.args[ai].pos, "variadic parameter '%s' cannot be passed by name", aname)
-					return nil
+					if spread_ai >= 0 || len(extra_args) > 0 {
+						diag.add(c.diags, e.args[ai].pos, "a variadic call can have only one spread argument and no other variadic arguments")
+						return nil
+					}
+					spread_ai = ai
+					targets[ai] = -1
+					continue
 				}
 				if filled[found] {
 					diag.add(c.diags, e.args[ai].pos, "duplicate argument for parameter '%s'", aname)
@@ -11285,7 +11351,9 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 		if internal_variadic {
 			slice_type := types.add_slice(&c.program.types, callee.variadic_elem)
 			if spread_ai >= 0 {
-				inner := check_expr(c, e.args[spread_ai].left, false)
+				spread_src := e.args[spread_ai]
+				if spread_src.kind == .Spread { spread_src = spread_src.left }
+				inner := check_expr(c, spread_src, false)
 				if inner == nil {
 					return nil
 				}
@@ -11719,6 +11787,10 @@ convert_brace_literal :: proc(c: ^Checker, e: ^ast.Expr, target: types.ID) {
 		c.expected_type = target
 	}
 	if e.kind == .Set_Literal && tk == .Struct {
+		e.kind = .Struct_Literal
+		c.expected_type = target
+	}
+	if e.kind == .Set_Literal && target == types.ANY {
 		e.kind = .Struct_Literal
 		c.expected_type = target
 	}
@@ -12879,7 +12951,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			tag_type = tag.type
 			tag_kind := types.kind_of(&c.program.types, tag_type)
-			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid && tag_kind != .Bit_Set && tag_kind != .Union {
+			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid && tag_kind != .Bit_Set && tag_kind != .Union && tag_kind != .Procedure {
 diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or string, got %s", type_name(&c.program.types, tag_type))
 				return nil, false
 			}

@@ -1462,6 +1462,25 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		stype = types.elem_of(&p.m.program.types, stype)
 	}
 	info := types.info_of(&p.m.program.types, stype)
+	if stype == types.ANY {
+		temp_off_any := alloc_temp(p, 16)
+		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off_any))
+		xor_r32_r32(e, .RAX, .RAX)
+		mov_m64_r64(e, .RCX, 0, .RAX)
+		mov_m64_r64(e, .RCX, 8, .RAX)
+		if len(expr.args) > 0 && expr.args[0] != nil {
+			emit_expr(p, expr.args[0])
+			lea_r64_m64(e, .RCX, .RBP, -i32(temp_off_any))
+			mov_m64_r64(e, .RCX, 0, .RAX)
+		}
+		if len(expr.args) > 1 && expr.args[1] != nil {
+			emit_expr(p, expr.args[1])
+			lea_r64_m64(e, .RCX, .RBP, -i32(temp_off_any))
+			mov_m64_r64(e, .RCX, 8, .RAX)
+		}
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_any))
+		return
+	}
 	temp_off := alloc_temp(p, info.size)
 	data := types.struct_data(&p.m.program.types, stype)
 	// Zero the whole rounded allocation first so omitted keyed fields are
