@@ -3203,6 +3203,16 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		info.align = align
 		return id, true
 	}
+	if te.kind == .Type_Of_Expr {
+		operand := te.array_len_expr
+		if operand != nil && operand.kind == .Ident {
+			if id2, found2 := type_id_from_name(tt, operand.name); found2 {
+				return id2, true
+			}
+		}
+		diag.add(diags, te.pos, "type_of requires a type name")
+		return types.INVALID, false
+	}
 	if te.kind == .Dynamic {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
 		if !elem_ok || elem == types.INVALID || elem == types.VOID {
@@ -5006,6 +5016,32 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			tid, tid_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "typeid_of")
 			if !tid_ok {
 				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Int_Literal
+			out.type = types.TYPEID
+			out.pos = e.pos
+			out.int_value = u64(tid)
+			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "type_of" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'type_of' expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			tid: types.ID = types.INVALID
+			if e.args[0].type_expr != nil {
+				t2, t2_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "type_of")
+				if !t2_ok {
+					return nil
+				}
+				tid = t2
+			} else {
+				ce2 := check_expr(c, e.args[0], false)
+				if ce2 == nil {
+					return nil
+				}
+				tid = ce2.type
 			}
 			out := new_expr(c)
 			out.kind = .Int_Literal
@@ -7030,11 +7066,36 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			idx_init := synth_stmt(.Var_Decl, pos)
 			idx_init.name = idx_name
 			idx_init.name_pos = pos
-			idx_init.expr = synth_int(0, pos)
+			if stmt.reverse {
+				len_call_i := new(ast.Expr)
+				len_call_i.kind = .Call
+				len_call_i.pos = pos
+				len_call_i.name = "len"
+				len_args_i := make([]^ast.Expr, 1)
+				if stmt.iter_ref {
+					dl := new(ast.Expr)
+					dl.kind = .Deref
+					dl.pos = pos
+					dl.left = synth_ident(iter_name, pos)
+					len_args_i[0] = dl
+				} else {
+					len_args_i[0] = synth_ident(iter_name, pos)
+				}
+				len_call_i.args = len_args_i
+				sub_node := new(ast.Expr)
+				sub_node.kind = .Binary
+				sub_node.pos = pos
+				sub_node.binary_op = .Sub
+				sub_node.left = len_call_i
+				sub_node.right = synth_int(1, pos)
+				idx_init.expr = sub_node
+			} else {
+				idx_init.expr = synth_int(0, pos)
+			}
 			cond_expr := new(ast.Expr)
 			cond_expr.kind = .Binary
 			cond_expr.pos = pos
-			cond_expr.binary_op = .Lt
+			cond_expr.binary_op = .Ge if stmt.reverse else .Lt
 			cond_expr.left = synth_ident(idx_name, pos)
 			len_call := new(ast.Expr)
 			len_call.kind = .Call
@@ -7052,8 +7113,11 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			len_call.args = len_args
 			cond_expr.right = len_call
+			if stmt.reverse {
+				cond_expr.right = synth_int(0, pos)
+			}
 			post := synth_stmt(.Assign, pos)
-			post.assign_op = .Add
+			post.assign_op = .Sub if stmt.reverse else .Add
 			post.lhs = synth_ident(idx_name, pos)
 			post.expr = synth_int(1, pos)
 			prepend_count := 2 if len(stmt.names) == 2 else 1

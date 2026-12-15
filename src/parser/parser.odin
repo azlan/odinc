@@ -29,6 +29,7 @@ Parser :: struct {
 	nested_bit_sets: [dynamic]ast.Bit_Set_Decl,
 	nested_simd_types: [dynamic]ast.Simd_Decl,
 	nested_counter: int,
+	stmt_reverse: bool,
 	when_frames: [dynamic]When_Frame,
 	const_ints: map[string]int,
 	// True while parsing a top-level condition/post expression that is followed
@@ -376,7 +377,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		is_variadic := false
 		if peek(p).kind != .RParen {
 			for {
-				skip_directives(p)
+				skip_directives(p, file)
 				if is_grouped_param_start(p) {
 			names := make([dynamic]lexer.Token, 0, 2)
 					append(&names, advance(p))
@@ -670,7 +671,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .Kw_Union {
 		tok := advance(p)
-		skip_directives(p)
+		skip_directives(p, file)
 		if _, lb_ok := expect(p, .LBrace); !lb_ok {
 			return nil, false
 		}
@@ -704,7 +705,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .Kw_Struct {
 		tok := advance(p)
-		skip_directives(p)
+		skip_directives(p, file)
 		if _, lb_ok := expect(p, .LBrace); !lb_ok {
 			return nil, false
 		}
@@ -718,7 +719,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .Kw_Enum {
 		tok := advance(p)
-		skip_directives(p)
+		skip_directives(p, file)
 		underlying_te: ^ast.Type_Expr = nil
 		if peek(p).kind != .LBrace {
 			ute, ute_ok := parse_type_expr(p, file)
@@ -745,6 +746,21 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	node := new_type_expr(p, .Named, tok.pos)
 	first_name := text_of(file, tok)
+	if first_name == "type_of" && peek(p).kind == .LParen {
+		advance(p)
+		operand, operand_ok := parse_expr_nested(p, file)
+		if !operand_ok {
+			return nil, false
+		}
+		if _, close_ok := expect(p, .RParen); !close_ok {
+			ast.destroy_expr(operand)
+			return nil, false
+		}
+		tof_node := new_type_expr(p, .Type_Of_Expr, tok.pos)
+		tof_node.name = "type_of"
+		tof_node.array_len_expr = operand
+		return tof_node, true
+	}
 	if peek(p).kind == .Dot {
 		advance(p)
 		member_tok, member_ok := expect(p, .Ident)
@@ -1312,7 +1328,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 				advance(&p)
 				for peek(&p).kind != .RBrace && peek(&p).kind != .EOF {
 					_ = skip_attributes(&p, file)
-					skip_directives(&p)
+					skip_directives(&p, file)
 					if peek(&p).kind == .RBrace {
 						break
 					}
@@ -1364,7 +1380,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 			}
 			for peek(&p).kind != .RBrace && peek(&p).kind != .EOF {
 				_ = skip_attributes(&p, file)
-				skip_directives(&p)
+				skip_directives(&p, file)
 				if peek(&p).kind == .RBrace {
 					break
 				}
@@ -1395,7 +1411,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 		}
 
 		if peek(&p).kind == .Hash {
-			skip_directives(&p)
+			skip_directives(&p, file)
 			continue
 		}
 
@@ -1671,7 +1687,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 		sd.poly_names = poly_names[:]
 	}
 	skip_where_clauses(p, file)
-	skip_directives(p)
+	skip_directives(p, file)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
 		return sd, false
 	}
@@ -1858,6 +1874,9 @@ looks_like_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> bool {
 		return false
 	}
 	i += 1
+	if i < len(p.tokens) && p.tokens[i].kind == .String_Lit {
+		i += 1
+	}
 	if i >= len(p.tokens) || p.tokens[i].kind != .LParen {
 		return false
 	}
@@ -1924,7 +1943,7 @@ parse_proc_group :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Proc_Group_
 	gd.name_pos = name_tok.pos
 	gd.pos = name_tok.pos
 	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return gd, false }
-	skip_directives(p)
+	skip_directives(p, file)
 	if _, proc_ok := expect(p, .Kw_Proc); !proc_ok { return gd, false }
 	if _, lb_ok := expect(p, .LBrace); !lb_ok { return gd, false }
 	members := make([dynamic]string, 0, 4)
@@ -2010,7 +2029,7 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 		}
 		ud.poly_names = poly_names[:]
 	}
-	skip_directives(p)
+	skip_directives(p, file)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ud, false }
 	variants := make([dynamic]^ast.Type_Expr, 0, 4)
 	for peek(p).kind != .RBrace {
@@ -2252,7 +2271,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 			if peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "any_int" {
 				any_int_param = true
 			}
-			skip_directives(p)
+			skip_directives(p, file)
 			if peek(p).kind == .Dollar {
 				dollar_names := make([dynamic]lexer.Token, 0, 2)
 				dollar_ok := true
@@ -2504,7 +2523,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 	}
 
 	skip_where_clauses(p, file)
-	skip_directives(p)
+	skip_directives(p, file)
 
 	if is_foreign {
 		if _, ok := expect(p, .Minus); !ok {
@@ -2563,7 +2582,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	if _, ok := expect(p, .Colon_Colon); !ok {
 		return pd, false
 	}
-	skip_directives(p)
+	skip_directives(p, file)
 	ok_tail := parse_proc_tail(p, file, &pd, is_foreign)
 	return pd, ok_tail
 }
@@ -2596,10 +2615,14 @@ parse_block :: proc(p: ^Parser, file: ^source.File) -> (stmts: []^ast.Stmt, clos
 }
 
 @(private)
-skip_directives :: proc(p: ^Parser) {
+skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
+	seen_reverse := false
 	for peek(p).kind == .Hash {
 		advance(p)
 		if peek(p).kind == .Ident {
+			if text_of(file, peek(p)) == "reverse" {
+				seen_reverse = true
+			}
 			advance(p)
 		} else {
 			break
@@ -2616,6 +2639,7 @@ skip_directives :: proc(p: ^Parser) {
 			}
 		}
 	}
+	return seen_reverse
 }
 
 @(private)
@@ -2694,7 +2718,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 
 
 	_ = skip_attributes(p, file)
-	skip_directives(p)
+	p.stmt_reverse = skip_directives(p, file)
 	tok := peek(p)
 	if tok.kind == .Ident && p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon && p.tokens[p.at + 2].kind == .Kw_Proc && p.tokens[p.at + 3].kind == .LBrace {
 		pgd, pgd_ok := parse_proc_group(p, file)
@@ -2768,7 +2792,24 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		return new_stmt(p, .Block, tok.pos), true
 	}
 
-	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon && (p.tokens[p.at + 2].kind == .Kw_For || p.tokens[p.at + 2].kind == .Kw_Switch || p.tokens[p.at + 2].kind == .Kw_If || p.tokens[p.at + 2].kind == .LBrace) {
+	label_follower_ok := false
+	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon {
+		j := p.at + 2
+		for j < len(p.tokens) && p.tokens[j].kind == .Hash {
+			j += 1
+			if j < len(p.tokens) && p.tokens[j].kind == .Ident {
+				j += 1
+			}
+			if j < len(p.tokens) && p.tokens[j].kind == .LParen {
+				j = scan_matching(p, j, .LParen, .RParen) + 1
+			}
+		}
+		if j < len(p.tokens) {
+			fk := p.tokens[j].kind
+			label_follower_ok = fk == .Kw_For || fk == .Kw_Switch || fk == .Kw_If || fk == .LBrace
+		}
+	}
+	if label_follower_ok {
 		label_tok := advance(p)
 		advance(p) // ':'
 		inner, inner_ok := parse_stmt(p, file)
@@ -3423,6 +3464,8 @@ make_int_lit_expr :: proc(v: u64, pos: int) -> ^ast.Expr {
 
 @(private)
 parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.Stmt, bool) {
+	reverse_flag := p.stmt_reverse
+	p.stmt_reverse = false
 	s := new_stmt(p, .For, for_pos)
 
 	// Infinite loop: for { ... }
@@ -3573,6 +3616,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 			iter_stmt := new_stmt(p, .For_Iter, first_tok.pos)
 			iter_stmt.iter_ref = iter_ref
 			iter_stmt.iter_ref2 = iter_ref2
+			iter_stmt.reverse = reverse_flag
 			iter_stmt.expr = iter_expr
 			iter_stmt.body = body
 			if iter_form == 2 {
@@ -4668,6 +4712,16 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				node^ = ast.Expr{kind = .Struct_Literal, pos = name_tok.pos, name = text_of(file, name_tok), args = args, arg_names = arg_names, type_expr = te_node}
 				return node, true
 			}
+		}
+		if text_of(file, name_tok) == "auto_cast" && peek(p).kind != .LParen {
+			operand, operand_ok := parse_unary_no_postfix(p, file)
+			if !operand_ok {
+				return nil, false
+			}
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Call, pos = name_tok.pos, name = "auto_cast", args = make([]^ast.Expr, 1)}
+			node.args[0] = operand
+			return node, true
 		}
 		if peek(p).kind != .LParen || peek(p).line != name_tok.line {
 			node := new(ast.Expr)

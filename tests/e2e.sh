@@ -4471,6 +4471,21 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run reverse_loops_typeof 42 'package main
+CTX :: struct { x: int }
+get_ctx_type :: proc() -> typeid { return type_of(context) }
+main :: proc() -> int {
+	if get_ctx_type() != typeid_of(CTX) && get_ctx_type() == typeid_of(int) { return 1 }
+	arr := [4]int{10, 20, 30, 42}
+	sum := 0
+	rev: #reverse for v in arr {
+		sum += v
+		if sum == 42 { break rev }
+	}
+	if sum != 42 { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

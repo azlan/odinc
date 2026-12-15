@@ -5,7 +5,7 @@ Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, G
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }
 Expr_Kind :: enum { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Set_Literal, Imaginary_Literal, Ternary, Implicit_Selector, Spread, Caller_Location, Cast, Range_Expr, Panic }
 
-Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum, Anonymous_Union }
+Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum, Anonymous_Union, Type_Of_Expr }
 Type_Expr :: struct {
 	kind: Type_Expr_Kind,
 	pos: int,
@@ -71,6 +71,7 @@ Stmt :: struct {
 	label: string,
 	iter_ref: bool,
 	iter_ref2: bool,
+	reverse: bool,
 	// Multi-name local declaration (`a, b := ...` / `a, b: T = ...`).
 	// Single-name declarations continue to use name/name_pos.
 	names: []string,
