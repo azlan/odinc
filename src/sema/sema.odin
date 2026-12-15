@@ -3183,6 +3183,19 @@ find_generic_template :: proc(c: ^Checker, name: string) -> int {
 	return -1
 }
 
+has_runtime_template_base :: proc(c: ^Checker, name: string) -> bool {
+	if c.templates == nil || strings_contains(name, "$") {
+		return false
+	}
+	for t in c.templates^ {
+		tdn := t.decl.name
+		if len(tdn) > 7 && tdn[:7] == "__pkg2$" && same_base_name(tdn, name) {
+			return true
+		}
+	}
+	return false
+}
+
 infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at: types.ID, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound) -> bool {
 	if te == nil || at == types.INVALID || at == types.VOID {
 		return true
@@ -3245,6 +3258,9 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		// Literal-friendly coercions are accepted here and rechecked by the
 		// normal call argument coercion against the concrete signature.
 		if at == types.INT && (types.is_integer(&c.program.types, resolved) || types.is_float(&c.program.types, resolved)) {
+			return true
+		}
+		if types.is_integer(&c.program.types, at) && types.is_integer(&c.program.types, resolved) {
 			return true
 		}
 		if at == types.F64 && types.is_float(&c.program.types, resolved) {
@@ -8386,7 +8402,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			}
 		}
-		if e.left == nil && !strings_contains(e.name, "__builtin$") && (find_generic_template(c, e.name) >= 0 || has_group_templates) {
+		if e.left == nil && !strings_contains(e.name, "__builtin$") && (find_generic_template(c, e.name) >= 0 || has_group_templates || (find_proc(c.program, e.name) < 0 && has_runtime_template_base(c, e.name))) {
 			// Try each same-name template (or proc-group template member); first successful inference wins.
 			best_tidx := -1
 			best_bounds: []types.ID = nil
@@ -8394,7 +8410,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			cand_tidxs := make([dynamic]int, 0, 4)
 			defer delete(cand_tidxs)
 			for tidx2 in 0 ..< len(c.templates^) {
-				if c.templates^[tidx2].decl.name == e.name {
+				tdn := c.templates^[tidx2].decl.name
+				if tdn == e.name || (!strings_contains(e.name, "$") && len(tdn) > 7 && tdn[:7] == "__pkg2$" && same_base_name(tdn, e.name)) {
 					append(&cand_tidxs, tidx2)
 				}
 			}
@@ -8501,6 +8518,88 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					delete(checked_args)
 					return nil
 				}
+				// Reorder args into parameter order when named arguments are
+				// present so the positional inference loop below stays valid.
+				sorted_raw_args := e.args
+				sorted_orig_args := make([]int, len(e.args))
+				for soi in 0 ..< len(sorted_orig_args) { sorted_orig_args[soi] = soi }
+				defer delete(sorted_orig_args)
+				param_sorted_idx := make([]int, len(tmpl.decl.params))
+				defer delete(param_sorted_idx)
+				for psi in 0 ..< len(param_sorted_idx) { param_sorted_idx[psi] = -1 }
+				{
+					param_of_arg_na := make([]int, len(e.args))
+					defer delete(param_of_arg_na)
+					for pai in 0 ..< len(param_of_arg_na) { param_of_arg_na[pai] = -1 }
+					named_assigned_na := make([]bool, len(tmpl.decl.params))
+					defer delete(named_assigned_na)
+					for ai_na in 0 ..< len(e.args) {
+						an_na := ""
+						if ai_na < len(e.arg_names) { an_na = e.arg_names[ai_na] }
+						if an_na != "" {
+							for param_na, pi_na in tmpl.decl.params {
+								if param_na.name == an_na {
+									param_of_arg_na[ai_na] = pi_na
+									named_assigned_na[pi_na] = true
+									break
+								}
+							}
+						}
+					}
+					pos_ai_na := 0
+					for param_na2, pi_na2 in tmpl.decl.params {
+						if named_assigned_na[pi_na2] { continue }
+						consumes_na := false
+						if len(param_na2.name) > 0 && param_na2.name[0] == '$' {
+							if explicit_typeid {
+								consumes_na = true
+							} else if param_na2.type_expr != nil && param_na2.type_expr.kind == .Named {
+								if tid_na, tid_na_ok := type_id_from_name(&c.program.types, param_na2.type_expr.name); tid_na_ok && types.is_integer(&c.program.types, tid_na) {
+									consumes_na = true
+								}
+							}
+						} else {
+							consumes_na = true
+						}
+						if !consumes_na { continue }
+						for pos_ai_na < len(e.args) && param_of_arg_na[pos_ai_na] != -1 { pos_ai_na += 1 }
+						if pos_ai_na < len(e.args) {
+							an_pos := ""
+							if pos_ai_na < len(e.arg_names) { an_pos = e.arg_names[pos_ai_na] }
+							if an_pos == "" {
+								param_of_arg_na[pos_ai_na] = pi_na2
+								pos_ai_na += 1
+							}
+						}
+					}
+					new_checked_na := make([]^checked.Expr, len(e.args))
+					new_raw_na := make([]^ast.Expr, len(e.args))
+					new_orig_na := make([]int, len(e.args))
+					w_na := 0
+					for pi_na3 in 0 ..< len(tmpl.decl.params) {
+						for ai_na3 in 0 ..< len(e.args) {
+							if param_of_arg_na[ai_na3] == pi_na3 {
+								param_sorted_idx[pi_na3] = w_na
+								new_checked_na[w_na] = checked_args[ai_na3]
+								new_raw_na[w_na] = e.args[ai_na3]
+								new_orig_na[w_na] = ai_na3
+								w_na += 1
+							}
+						}
+					}
+					for ai_na4 in 0 ..< len(e.args) {
+						if param_of_arg_na[ai_na4] == -1 {
+							new_checked_na[w_na] = checked_args[ai_na4]
+							new_raw_na[w_na] = e.args[ai_na4]
+							new_orig_na[w_na] = ai_na4
+							w_na += 1
+						}
+					}
+					checked_args = new_checked_na
+					sorted_raw_args = new_raw_na
+					copy(sorted_orig_args, new_orig_na)
+					delete(new_orig_na)
+				}
 				resize(&consumed_tid_args, 0)
 				int_bounds := make([dynamic]Int_Bound, 0, 2)
 				defer delete(int_bounds)
@@ -8511,14 +8610,16 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 				infer_ok := true
 				arg_cursor := 0
-				for param in tmpl.decl.params {
-					if arg_cursor >= len(checked_args) {
-						break
+				for param, param_pi in tmpl.decl.params {
+					if param_pi < len(param_sorted_idx) && param_sorted_idx[param_pi] >= 0 {
+						arg_cursor = param_sorted_idx[param_pi]
+					} else {
+						continue
 					}
 					if len(param.name) > 0 && param.name[0] == '$' {
 						if explicit_typeid && arg_cursor < len(e.args) {
 							scratch_t2: diag.List
-							bound_tid2, bound_ok2 := resolve_type_arg(&c.program.types, e.args[arg_cursor], &scratch_t2, "typeid argument")
+							bound_tid2, bound_ok2 := resolve_type_arg(&c.program.types, sorted_raw_args[arg_cursor], &scratch_t2, "typeid argument")
 							diag.destroy(&scratch_t2)
 							if bound_ok2 {
 								bound_ok_t2 := false
@@ -8542,7 +8643,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									if bound_ok_t2 && param.type_expr != nil {
 										infer_poly_from_type(c, tmpl, param.type_expr, bound_tid2, bounds, &int_bounds)
 									}
-									append(&consumed_tid_args, arg_cursor)
+									append(&consumed_tid_args, sorted_orig_args[arg_cursor])
 									arg_cursor += 1
 									continue
 								}
@@ -8556,7 +8657,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 							if bound_tid == types.INVALID && arg_cursor < len(e.args) {
 								scratch_t: diag.List
-								if tid_ast, tid_ast_ok := resolve_type_arg(&c.program.types, e.args[arg_cursor], &scratch_t, "typeid argument"); tid_ast_ok {
+								if tid_ast, tid_ast_ok := resolve_type_arg(&c.program.types, sorted_raw_args[arg_cursor], &scratch_t, "typeid argument"); tid_ast_ok {
 									bound_tid = tid_ast
 								}
 								diag.destroy(&scratch_t)
@@ -8577,7 +8678,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								infer_ok = false
 								break
 							}
-							append(&consumed_tid_args, arg_cursor)
+							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
 							continue
 						}
@@ -8602,7 +8703,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								infer_ok = false
 								break
 							}
-							append(&consumed_tid_args, arg_cursor)
+							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
 						}
 						continue
