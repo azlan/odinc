@@ -35,7 +35,7 @@ Expr :: struct {
 	type_expr: ^Type_Expr,
 }
 
-Stmt_Kind :: enum { Return, Var_Decl, Assign, Expr, If, For, Block, Break, Continue }
+Stmt_Kind :: enum { Return, Var_Decl, Assign, Expr, If, For, Block, Break, Continue, Defer }
 
 Stmt :: struct {
 	kind: Stmt_Kind,

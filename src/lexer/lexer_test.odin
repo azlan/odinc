@@ -183,3 +183,28 @@ test_lex_dot_and_dot_dot :: proc(t: ^testing.T) {
 	testing.expect_value(t, token_kind_name(.Dot_Dot), "'..'")
 	testing.expect_value(t, token_kind_name(.Dot), "'.'")
 }
+
+@(test)
+test_lex_defer_keyword :: proc(t: ^testing.T) {
+	text := "defer f() { }"
+	file: source.File
+	source.file_init(&file, "defer.odin", text)
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+
+	testing.expect_value(t, len(diags.items), 0)
+	want := []Token_Kind{.Kw_Defer, .Ident, .LParen, .RParen, .LBrace, .RBrace, .EOF}
+	if !testing.expect_value(t, len(tokens), len(want)) {
+		return
+	}
+	for i in 0 ..< len(want) {
+		if !testing.expect_value(t, tokens[i].kind, want[i]) {
+			return
+		}
+	}
+	testing.expect_value(t, token_kind_name(.Kw_Defer), "'defer'")
+}

@@ -375,3 +375,44 @@ main :: proc() {
 		source.file_destroy(&file)
 	}
 }
+
+@(test)
+test_parse_defer_statements :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	defer puts("bye")
+	defer {
+		puts("a")
+		puts("b")
+	}
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	body := f.procs[0].body
+	testing.expect_value(t, len(body), 2)
+
+	call_defer := body[0]
+	testing.expect_value(t, call_defer.kind, ast.Stmt_Kind.Defer)
+	testing.expect(t, call_defer.expr != nil)
+	testing.expect_value(t, call_defer.expr.kind, ast.Expr_Kind.Call)
+	testing.expect_value(t, call_defer.expr.name, "puts")
+	testing.expect_value(t, len(call_defer.body), 0)
+
+	block_defer := body[1]
+	testing.expect_value(t, block_defer.kind, ast.Stmt_Kind.Defer)
+	testing.expect(t, block_defer.expr == nil)
+	testing.expect_value(t, len(block_defer.body), 2)
+	for s in block_defer.body {
+		testing.expect_value(t, s.kind, ast.Stmt_Kind.Expr)
+		testing.expect_value(t, s.expr.kind, ast.Expr_Kind.Call)
+	}
+}

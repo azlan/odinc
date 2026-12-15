@@ -62,15 +62,17 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   - runtime bounds checks for array/slice/string indexing and slicing (`0 <= low
     <= high <= len`) with a shared failure helper writing to stderr and exiting 1;
   - control flow (`if`, `else if`, `else`, `for` forms, `break`, `continue`,
-    blocks, shadowing), integer/float arithmetic, bitwise/comparison/logical
-    operators, string/character/float literals with escapes, `foreign import`
-    blocks with libc and other shared library calls;
+    blocks, shadowing), `defer` call/block statements with LIFO scope cleanup on
+    normal exit/return/break/continue and return-value preservation;
+    integer/float arithmetic, bitwise/comparison/logical operators,
+    string/character/float literals with escapes, `foreign import` blocks with
+    libc and other shared library calls;
   - variadic foreign calls (`proc(format: cstring, args: ..any) ---`) with SysV
     vector-register count in `AL`, `f32`→`f64` vararg promotion, and stack-spilled
     variadic arguments;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 53 unit tests and 231 end-to-end compile/run/reject tests pass via
+- 56 unit tests and 235 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -84,8 +86,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   imports/members, name mismatches and cycles, per-file parse diagnostic paths),
   1-byte bool layout, variadic `printf` calls with `f32` promotion, keyed/partial
   struct literals, ordered string comparisons, numeric conversions, SysV SSE
-  aggregate parameter/return classification, and loader rejection of unresolved
-  symbols.
+  aggregate parameter/return classification, defer ordering/return/loop tests, and
+  loader rejection of unresolved symbols.
 - Temporary limitations: aggregate globals containing strings, pointers, or slices
   and slice globals are rejected; SSE/SIMD vectors are not implemented yet;
   string concatenation is not implemented; array literals are positional; loader/
@@ -97,9 +99,9 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: dynamic static-linker segment layout, aggregate globals containing
-strings/pointers and slice globals, string concatenation, `defer`/multiple
-returns/named results/intrinsics, and then official runtime/core work.
+Next up: aggregate globals containing strings/pointers and slice globals, string
+concatenation, multiple/named returns and intrinsics, and then official
+runtime/core work.
 
 ## Non-negotiable constraints
 

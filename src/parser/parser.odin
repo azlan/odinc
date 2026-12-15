@@ -779,6 +779,24 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		advance(p)
 		return new_stmt(p, .Continue, tok.pos), true
 
+	case .Kw_Defer:
+		advance(p)
+		s := new_stmt(p, .Defer, tok.pos)
+		if peek(p).kind == .LBrace {
+			body, _, body_ok := parse_block(p, file)
+			if !body_ok {
+				return nil, false
+			}
+			s.body = body
+			return s, true
+		}
+		expr, expr_ok := parse_expr_nested(p, file)
+		if !expr_ok {
+			return nil, false
+		}
+		s.expr = expr
+		return s, true
+
 	case .LBrace:
 		s := new_stmt(p, .Block, tok.pos)
 		body, _, body_ok := parse_block(p, file)

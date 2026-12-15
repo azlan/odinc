@@ -49,6 +49,7 @@ Jump_Fixup :: struct {
 Loop_Target :: struct {
 	break_label: int,
 	continue_label: int,
+	defer_mark: int,
 }
 
 @(private)
@@ -70,6 +71,7 @@ Proc_Builder :: struct {
 	labels: [dynamic]Label,
 	jump_fixups: [dynamic]Jump_Fixup,
 	loops: [dynamic]Loop_Target,
+	defers: [dynamic]^checked.Stmt,
 	stack_depth: int,
 	return_type: types.ID,
 	// Positive byte offsets below rbp for locals and lazily allocated aggregate temps.
@@ -1384,6 +1386,44 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+execute_defer :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
+	if stmt.expr != nil {
+		emit_expr(p, stmt.expr)
+		return
+	}
+	mark := len(p.defers)
+	for s in stmt.body {
+		emit_stmt(p, s)
+	}
+	// Defers registered inside a deferred block run in LIFO order when that
+	// block finishes executing.
+	emit_and_pop_defers(p, mark)
+}
+
+// Emit active defers above mark in LIFO order without removing them from the
+// compile-time list. Used by return/break/continue, where emission continues
+// for other control-flow paths.
+@(private)
+emit_defers_above :: proc(p: ^Proc_Builder, mark: int) {
+	count := len(p.defers)
+	for i := count - 1; i >= mark; i -= 1 {
+		execute_defer(p, p.defers[i])
+	}
+}
+
+// Emit active defers above mark in LIFO order and remove them from the
+// compile-time list. Used when a lexical scope exits normally.
+@(private)
+emit_and_pop_defers :: proc(p: ^Proc_Builder, mark: int) {
+	for len(p.defers) > mark {
+		idx := len(p.defers) - 1
+		d := p.defers[idx]
+		resize(&p.defers, idx)
+		execute_defer(p, d)
+	}
+}
+
+@(private)
 emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	e := &p.m.e
 	switch stmt.kind {
@@ -1461,67 +1501,98 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			emit_expr(p, stmt.expr)
 			ret_kind := types.kind_of(&p.m.program.types, p.return_type)
 			if ret_kind == .String || ret_kind == .Slice {
-				// Return string/slice in rax:rdx.
-				mov_r64_m64(e, .RCX, .RAX, 0)
-				mov_r64_m64(e, .RDX, .RAX, 8)
-				mov_r64_r64(e, .RAX, .RCX)
+				// Snapshot the 16-byte header, run defers, then return in rax:rdx.
+				temp_off := alloc_temp(p, 16)
+				lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+				emit_copy_bytes(e, 16)
+				emit_defers_above(p, 0)
+				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
 			} else if ret_kind == .Struct || ret_kind == .Array {
 				size := types.size_of(&p.m.program.types, p.return_type)
 				if size > 16 {
-					// Hidden result pointer was passed in rdi; copy into it and
-					// return the pointer in rax as SysV requires.
+					// Hidden result pointer was passed in rdi; copy into it before
+					// defers, then return the pointer in rax as SysV requires.
 					mov_r64_m64(e, .RCX, .RBP, -i32(p.sret_offset))
 					emit_copy_bytes(e, size)
+					emit_defers_above(p, 0)
 					mov_r64_m64(e, .RAX, .RBP, -i32(p.sret_offset))
 				} else {
-					ensure_aggregate_loadable(p, size)
+					temp_off := alloc_temp(p, size)
+					lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+					emit_copy_bytes(e, size)
+					emit_defers_above(p, 0)
 					classes, words := classify_aggregate(&p.m.program.types, p.return_type)
-					mov_r64_r64(e, .RCX, .RAX)
 					int_index := 0
 					sse_index := 0
 					for w in 0 ..< words {
 						disp := i32(w * 8)
 						if classes[w] == .SSE {
-							mov_r64_m64(e, .R8, .RCX, disp)
+							mov_r64_m64(e, .R8, .RBP, -i32(temp_off) + disp)
 							movq_xmm_r64(e, Xmm(u8(sse_index)), .R8)
 							sse_index += 1
 						} else {
 							if int_index == 0 {
-								mov_r64_m64(e, .RAX, .RCX, disp)
+								mov_r64_m64(e, .RAX, .RBP, -i32(temp_off) + disp)
 							} else {
-								mov_r64_m64(e, .RDX, .RCX, disp)
+								mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + disp)
 							}
 							int_index += 1
 						}
 					}
 				}
+			} else if is_float_kind(ret_kind) {
+				temp_off := alloc_temp(p, 8)
+				if ret_kind == .F32 {
+					movss_m32_xmm(e, .RBP, -i32(temp_off), .XMM0)
+				} else {
+					movsd_m64_xmm(e, .RBP, -i32(temp_off), .XMM0)
+				}
+				emit_defers_above(p, 0)
+				emit_load_float_at_reg(e, ret_kind, .RBP, -i32(temp_off))
+			} else {
+				temp_off := alloc_temp(p, 8)
+				mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
+				emit_defers_above(p, 0)
+				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 			}
+		} else {
+			emit_defers_above(p, 0)
 		}
 		emit_epilogue(p)
 
 	case .Expr:
 		emit_expr(p, stmt.expr)
 
+	case .Defer:
+		append(&p.defers, stmt)
+
 	case .Block:
+		mark := len(p.defers)
 		for s in stmt.body {
 			emit_stmt(p, s)
 		}
+		emit_and_pop_defers(p, mark)
 
 	case .If:
 		else_label := new_label(p)
 		emit_expr(p, stmt.cond)
 		test_r64_r64(e, .RAX, .RAX)
 		emit_jcc(p, .E, else_label)
+		then_mark := len(p.defers)
 		for s in stmt.body {
 			emit_stmt(p, s)
 		}
+		emit_and_pop_defers(p, then_mark)
 		if len(stmt.else_body) > 0 {
 			end_label := new_label(p)
 			emit_jmp(p, end_label)
 			bind_label(p, else_label)
+			else_mark := len(p.defers)
 			for s in stmt.else_body {
 				emit_stmt(p, s)
 			}
+			emit_and_pop_defers(p, else_mark)
 			bind_label(p, end_label)
 		} else {
 			bind_label(p, else_label)
@@ -1541,10 +1612,12 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			test_r64_r64(e, .RAX, .RAX)
 			emit_jcc(p, .E, end_label)
 		}
-		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label})
+		loop_defer_mark := len(p.defers)
+		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label, defer_mark = loop_defer_mark})
 		for s in stmt.body {
 			emit_stmt(p, s)
 		}
+		emit_and_pop_defers(p, loop_defer_mark)
 		resize(&p.loops, len(p.loops) - 1)
 		bind_label(p, post_label)
 		if stmt.post != nil {
@@ -1555,11 +1628,15 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 
 	case .Break:
 		assert(len(p.loops) > 0)
-		emit_jmp(p, p.loops[len(p.loops) - 1].break_label)
+		target := p.loops[len(p.loops) - 1]
+		emit_defers_above(p, target.defer_mark)
+		emit_jmp(p, target.break_label)
 
 	case .Continue:
 		assert(len(p.loops) > 0)
-		emit_jmp(p, p.loops[len(p.loops) - 1].continue_label)
+		target := p.loops[len(p.loops) - 1]
+		emit_defers_above(p, target.defer_mark)
+		emit_jmp(p, target.continue_label)
 	}
 }
 
@@ -1677,6 +1754,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	}
 
 	if pd.return_type == types.VOID {
+		emit_and_pop_defers(&pb, 0)
 		emit_epilogue(&pb)
 	} else {
 		ud2(&m.e)
@@ -1695,6 +1773,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	delete(pb.labels)
 	delete(pb.jump_fixups)
 	delete(pb.loops)
+	delete(pb.defers)
 }
 
 @(private)

@@ -32,7 +32,7 @@ Expr :: struct {
 	args: []^Expr,
 }
 
-Stmt_Kind :: enum { Init_Local, Assign, Return, Expr, If, For, Block, Break, Continue }
+Stmt_Kind :: enum { Init_Local, Assign, Return, Expr, If, For, Block, Break, Continue, Defer }
 
 Stmt :: struct {
 	kind: Stmt_Kind,

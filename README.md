@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 231 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 235 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -162,7 +162,8 @@ EOF
   lvalue (`x = e`, `p^ = e`, `g = e`), compound assignment `+=` etc. (evaluating
   the target address once), expression statements (procedure calls),
   `if` / `else if` / `else`, `for {}`, `for cond {}`, `for init; cond; post {}`,
-  `break`, `continue`, and nested blocks.
+  `break`, `continue`, `defer call(...)` / `defer { ... }` with LIFO scope cleanup
+  on block exit/return/break/continue, and nested blocks.
 - Lexical scoping with shadowing in nested blocks; redeclaration in the same scope is
   an error. Return-path checking rejects non-void procedures that can fall through.
 - Integer literals in decimal, `0x`, `0o`, `0b` with underscores (signed 64-bit
@@ -195,9 +196,9 @@ locals, globals, and pointer dereferences; dereferences are lvalues and may be
 chained.
 
 Not implemented yet: SSE/SIMD vectors, aggregate globals containing
-strings/pointers, slice globals, string concatenation, `defer`, multiple returns,
-named results, method syntax, compiler intrinsics, official runtime/core, inline
-asm, DWARF.
+strings/pointers, slice globals, string concatenation, multiple returns, named
+results, method syntax, compiler intrinsics, official runtime/core, inline asm,
+DWARF.
 
 ## Toolchain and speed
 

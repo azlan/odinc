@@ -159,6 +159,16 @@ main :: proc() -> int {
 	return x
 }`, "cannot assign value of type bool"},
 		{`package main
+f :: proc() {}
+main :: proc() {
+	defer 1 + 2
+}`, "defer requires a procedure call"},
+		{`package main
+f :: proc() {}
+main :: proc() -> int {
+	defer f()
+}`, "missing return"},
+		{`package main
 f :: proc(x: int) -> int {
 	if x > 0 {
 		return 1
@@ -736,4 +746,44 @@ main :: proc() -> int {
 		diag.destroy(&d)
 		source.file_destroy(&f)
 	}
+}
+
+@(test)
+test_check_defer_statements :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+f :: proc() {}
+main :: proc() {
+	defer f()
+	defer {
+		f()
+		defer f()
+	}
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	body := program.procs[mi].stmts
+	testing.expect_value(t, len(body), 2)
+
+	call_defer := body[0]
+	testing.expect_value(t, call_defer.kind, checked.Stmt_Kind.Defer)
+	testing.expect(t, call_defer.expr != nil)
+	testing.expect_value(t, call_defer.expr.kind, checked.Expr_Kind.Call)
+
+	block_defer := body[1]
+	testing.expect_value(t, block_defer.kind, checked.Stmt_Kind.Defer)
+	testing.expect(t, block_defer.expr == nil)
+	testing.expect_value(t, len(block_defer.body), 2)
+	testing.expect_value(t, block_defer.body[1].kind, checked.Stmt_Kind.Defer)
 }

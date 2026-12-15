@@ -1670,6 +1670,27 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			return nil, false
 		}
 		return new_stmt(c, .Continue, stmt.pos), true
+
+	case .Defer:
+		s := new_stmt(c, .Defer, stmt.pos)
+		if stmt.expr != nil {
+			expr := check_expr(c, stmt.expr, false)
+			if expr == nil {
+				return nil, false
+			}
+			if expr.kind != .Call {
+				diag.add(c.diags, stmt.pos, "defer requires a procedure call")
+				return nil, false
+			}
+			s.expr = expr
+			return s, true
+		}
+		body, body_ok := check_block(c, stmt.body)
+		if !body_ok {
+			return nil, false
+		}
+		s.body = body
+		return s, true
 	}
 	return nil, false
 }

@@ -2196,6 +2196,46 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run_output defer_lifo_order 0 $'A\nB\nC' 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+main :: proc() {
+	puts("A")
+	defer puts("C")
+	defer puts("B")
+}'
+
+build_and_run defer_return_value 43 'package main
+counter: int = 0
+bump :: proc() { counter += 1 }
+f :: proc() -> int {
+	defer bump()
+	return 42
+}
+main :: proc() -> int {
+	if f() != 42 { return 1 }
+	if counter != 1 { return 2 }
+	return 43
+}'
+
+build_and_run defer_loop_break_continue 3 'package main
+add :: proc(p: ^int) { p^ += 1 }
+run :: proc() -> int {
+	n := 0
+	for i := 0; i < 3; i += 1 {
+		defer add(&n)
+		if i == 1 { continue }
+		if i == 2 { break }
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+expect_reject defer_non_call_rejected "defer requires a procedure call" 'package main
+main :: proc() {
+	defer 1 + 2
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
