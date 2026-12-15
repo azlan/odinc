@@ -209,7 +209,7 @@ table_init :: proc(t: ^Table) {
 		add_named_bit_set(t, "Odin_Sanitizer_Flags", sf, 32)
 	}
 	append(&t.infos, Info{kind = .Quaternion64, size = 16, align = 8, elem = F32, name = "quaternion64"})
-	append(&t.infos, Info{kind = .Quaternion128, size = 32, align = 8, elem = F64, name = "quaternion128"})
+	append(&t.infos, Info{kind = .Quaternion128, size = 16, align = 4, elem = F32, name = "quaternion128"})
 	append(&t.infos, Info{kind = .Quaternion256, size = 64, align = 16, elem = F64, name = "quaternion256"})
 	add_enum(t, "Error_Pos_Style", INT)
 	add_enum(t, "Odin_Optimization_Mode", INT)

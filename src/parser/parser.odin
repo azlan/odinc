@@ -3204,6 +3204,36 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		rewrite_all(p, body, snap_procs, orig, mangled)
 		rewrite_type_ref_name(p.nested_simd_types[i].type_expr, orig, mangled)
 	}
+	// Sibling nested procs may call each other by their original names.
+	for ni in snap_procs ..< len(p.nested_procs) {
+		full_name := p.nested_procs[ni].name
+		orig_np := ""
+		if len(full_name) > 15 && full_name[:15] == "__odinc_nested_" {
+			ci7 := 15
+			for ci7 < len(full_name) && full_name[ci7] >= '0' && full_name[ci7] <= '9' {
+				ci7 += 1
+			}
+			if ci7 < len(full_name) && full_name[ci7] == '_' && ci7 + 1 < len(full_name) {
+				orig_np = full_name[ci7+1:]
+			}
+		}
+		if orig_np == "" {
+			continue
+		}
+		for nj in snap_procs ..< len(p.nested_procs) {
+			if nj == ni {
+				continue
+			}
+			for bs in p.nested_procs[nj].body {
+				rewrite_stmt_ref_name(bs, orig_np, full_name)
+			}
+			for &pr in p.nested_procs[nj].params {
+				if pr.default_expr != nil {
+					rewrite_expr_ref_name(pr.default_expr, orig_np, full_name)
+				}
+			}
+		}
+	}
 }
 
 @(private)

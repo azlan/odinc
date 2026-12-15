@@ -4982,6 +4982,39 @@ same_proc_signature :: proc(tt: ^types.Table, a, b: types.ID) -> bool {
 }
 
 @(private)
+checked_const_int_value :: proc(expr: ^checked.Expr) -> (u64, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	#partial switch expr.kind {
+	case .Int_Literal:
+		return expr.int_value, true
+	case .Binary:
+		lv, lok := checked_const_int_value(expr.left)
+		rv, rok := checked_const_int_value(expr.right)
+		if !lok || !rok {
+			return 0, false
+		}
+		#partial switch expr.binary_op {
+		case .Add: return lv + rv, true
+		case .Sub: return lv - rv, true
+		case .Mul: return lv * rv, true
+		case .And: return lv & rv, true
+		case .Or: return lv | rv, true
+		case .Xor: return lv ~ rv, true
+		case .Shl: return lv << uint(rv), true
+		case .Shr: return lv >> uint(rv), true
+		}
+	case .Unary:
+		if expr.unary_op == .Neg {
+			v2, ok2 := checked_const_int_value(expr.left)
+			return 0 - v2, ok2
+		}
+	}
+	return 0, false
+}
+
+@(private)
 is_const_int_expr :: proc(expr: ^checked.Expr) -> bool {
 	if expr.type != types.INT {
 		return false
@@ -5104,6 +5137,12 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 		return false
+	}
+	if is_const_int_expr(expr) && types.is_integer(tt, want) {
+		if cv2, cv_ok2 := checked_const_int_value(expr); cv_ok2 && int_literal_fits_type(tt, cv2, want) {
+			expr.type = want
+			return true
+		}
 	}
 	if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.U8) {
 		if types.is_integer(tt, want) {
@@ -5650,7 +5689,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		if cond.type != types.BOOL {
-			diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
+diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&c.program.types, cond.type))
 			return nil
 		}
 		then_e := check_expr(c, e.right, false)
@@ -5733,10 +5772,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			_, is_neg := negative_int_literal_magnitude(expr)
 			return is_neg
 		}
-		if types.is_integer(&c.program.types, left.type) && right.type == types.INT && is_int_literal_like(right) {
-			if !coerce_expr(c, right, left.type) { right.type = left.type }
-		} else if types.is_integer(&c.program.types, right.type) && left.type == types.INT && is_int_literal_like(left) {
-			if !coerce_expr(c, left, right.type) { left.type = right.type }
+		if e.binary_op != .Shl && e.binary_op != .Shr {
+			if types.is_integer(&c.program.types, left.type) && right.type == types.INT && is_int_literal_like(right) {
+				if !coerce_expr(c, right, left.type) { right.type = left.type }
+			} else if types.is_integer(&c.program.types, right.type) && left.type == types.INT && is_int_literal_like(left) {
+				if !coerce_expr(c, left, right.type) { left.type = right.type }
+			}
 		}
 		// Validate plain INT literals used with INT operands.
 		if left.type == types.INT && left.kind == .Int_Literal {
@@ -5795,6 +5836,9 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			out.type = left.type
 		case .Shl, .Shr:
+			if left.type == types.INT && is_int_literal_like(left) && c.expected_type != types.INVALID && types.is_integer(&c.program.types, c.expected_type) {
+				if !coerce_expr(c, left, c.expected_type) { left.type = c.expected_type }
+			}
 			if !types.is_integer(&c.program.types, left.type) || !types.is_integer(&c.program.types, right.type) {
 				diag.add(c.diags, e.pos, "shift requires integer operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
@@ -5858,7 +5902,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					return nil
 				}
 				if !coerce_expr(c, nil_side, other_side.type) {
-					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
 				out.type = types.BOOL
@@ -5876,7 +5920,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && left.type != types.STRING && types.kind_of(&c.program.types, left.type) != .Bit_Set && types.kind_of(&c.program.types, left.type) != .Pointer && types.kind_of(&c.program.types, left.type) != .Multi_Pointer && types.kind_of(&c.program.types, left.type) != .Rawptr) {
-				diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
 			out.type = types.BOOL
@@ -5977,7 +6021,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if matches == 0 {
 				diag.add(c.diags, e.pos, "unknown implicit selector '.%s'", e.name)
 			} else {
-				diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
+diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			}
 			return nil
 		}
@@ -6112,7 +6156,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if base_kind == .Pointer {
 			elem := types.elem_of(&c.program.types, base.type)
 			if types.kind_of(&c.program.types, elem) != .Struct {
-				diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, got %s", type_name(&c.program.types, base.type))
+diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, got %s", type_name(&c.program.types, base.type))
 				return nil
 			}
 			struct_id = elem
@@ -8538,6 +8582,18 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if arg == nil {
 				return nil
 			}
+			if types.kind_of(&c.program.types, arg.type) == .Pointer {
+				elem_ld := types.elem_of(&c.program.types, arg.type)
+				ek_ld := types.kind_of(&c.program.types, elem_ld)
+				if ek_ld == .Array || ek_ld == .Slice || ek_ld == .String || ek_ld == .Dynamic || ek_ld == .Map || ek_ld == .Simd {
+					deref_ld := new_expr(c)
+					deref_ld.kind = .Deref
+					deref_ld.pos = arg.pos
+					deref_ld.left = arg
+					deref_ld.type = elem_ld
+					arg = deref_ld
+				}
+			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
 			if arg_kind == .Array || arg_kind == .Simd {
 				out := new_expr(c)
@@ -8563,7 +8619,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.left = arg
 				return out
 			}
-			diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, and cstrings")
+diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, and cstrings")
 			return nil
 		}
 		if callee_index < 0 && e.name == "cstring" {
@@ -8679,6 +8735,19 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.pos = e.pos
 				out.left = arg
 				return out
+			}
+		}
+		if callee_index < 0 && call_base_name(e.name) == "__entry_point" {
+			if mi_ep := find_proc(c.program, "main"); mi_ep >= 0 {
+				callee_index = mi_ep
+			}
+		}
+		if callee_index < 0 && c.const_env != nil {
+			if ci_cp := find_const(c.const_env, e.name); ci_cp >= 0 && resolve_const(c.const_env, ci_cp) {
+				cv_cp := c.const_env.entries[ci_cp].value
+				if types.kind_of(&c.program.types, cv_cp.type) == .Procedure {
+					callee_index = int(cv_cp.int_value)
+				}
 			}
 		}
 		if callee_index < 0 {
@@ -9625,7 +9694,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			is_simd_compound := types.is_simd(&c.program.types, lhs.type) && lhs.type == rhs.type && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && (types.is_float(&c.program.types, simd_elem3) || types.is_integer(&c.program.types, simd_elem3)) || (stmt.assign_op == .Quo && types.is_float(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot) && types.is_integer(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, simd_elem3) == .Bool))
 			valid_operand := lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound)
 			if !valid_operand {
-				diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
+diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
 				return nil, false
 			}
 		}
@@ -9672,6 +9741,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				ast_expr = stmt.exprs[0]
 			}
 			expr: ^checked.Expr
+			convert_brace_literal(c, ast_expr, ret.type)
 			if ast_expr.kind == .Call {
 				saved_exp_retc := c.expected_type
 				c.expected_type = ret.type
@@ -9694,7 +9764,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				return nil, false
 			}
 			if !coerce_expr(c, expr, ret.type) {
-				diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, expr.type), type_name(&c.program.types, ret.type))
+diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, expr.type), type_name(&c.program.types, ret.type))
 				return nil, false
 			}
 			s := new_stmt(c, .Return, stmt.pos)
@@ -9765,12 +9835,15 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		}
 		exprs := make([]^checked.Expr, nret)
 		for a, i in stmt.exprs {
+			ret := returns[i]
+			saved_exp_mr := c.expected_type
+			c.expected_type = ret.type
 			ce := check_expr(c, a, false)
+			c.expected_type = saved_exp_mr
 			if ce == nil {
 				delete(exprs)
 				return nil, false
 			}
-			ret := returns[i]
 			if !coerce_expr(c, ce, ret.type) {
 				diag.add(c.diags, a.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, ce.type), type_name(&c.program.types, ret.type))
 				delete(exprs)
@@ -9787,7 +9860,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if expr == nil {
 			return nil, false
 		}
-		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear && expr.kind != .Free && expr.kind != .Mem_Copy && expr.kind != .Mem_Zero && expr.kind != .Mem_Move && expr.kind != .Unaligned_Store && expr.kind != .Atomic {
+		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear && expr.kind != .Free && expr.kind != .Mem_Copy && expr.kind != .Mem_Zero && expr.kind != .Mem_Move && expr.kind != .Unaligned_Store && expr.kind != .Atomic && expr.kind != .Overflow_Op {
 			diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}
