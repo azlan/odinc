@@ -118,6 +118,11 @@ is_float_kind :: proc(k: types.Kind) -> bool {
 }
 
 @(private)
+is_byte_kind :: proc(k: types.Kind) -> bool {
+	return k == .U8 || k == .Bool
+}
+
+@(private)
 emit_load_float_at_reg :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32) {
 	if kind == .F32 {
 		movss_xmm_m32(e, .XMM0, base, disp)
@@ -245,7 +250,7 @@ emit_load_at_rax :: proc(p: ^Proc_Builder, type_id: types.ID) {
 		return
 	}
 	kind := types.kind_of(&p.m.program.types, type_id)
-	if kind == .U8 {
+	if is_byte_kind(kind) {
 		movzx_r32_m8(&p.m.e, .RAX, .RAX, 0)
 	} else if is_float_kind(kind) {
 		emit_load_float_at_reg(&p.m.e, kind, .RAX, 0)
@@ -690,7 +695,7 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				add_r64_imm32(e, .RCX, u32(field.offset))
 			}
 			emit_copy_bytes(e, types.size_of(&p.m.program.types, field.type))
-		} else if field_kind == .U8 {
+		} else if is_byte_kind(field_kind) {
 			mov_m8_r64(e, .RCX, i32(field.offset), .RAX)
 		} else if is_float_kind(field_kind) {
 			emit_store_float_at_reg(e, field_kind, .RCX, i32(field.offset))
@@ -718,7 +723,7 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				add_r64_imm32(e, .RCX, u32(off))
 			}
 			emit_copy_bytes(e, elem_size)
-		} else if elem_kind == .U8 {
+		} else if is_byte_kind(elem_kind) {
 			mov_m8_r64(e, .RCX, i32(off), .RAX)
 		} else if is_float_kind(elem_kind) {
 			emit_store_float_at_reg(e, elem_kind, .RCX, i32(off))
@@ -946,7 +951,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		local_kind := types.kind_of(&p.m.program.types, expr.type)
 		if is_aggregate_type(p, expr.type) {
 			lea_r64_m64(e, .RAX, .RBP, local_disp_of(p, expr.local))
-		} else if local_kind == .U8 {
+		} else if is_byte_kind(local_kind) {
 			movzx_r32_m8(e, .RAX, .RBP, local_disp_of(p, expr.local))
 		} else if is_float_kind(local_kind) {
 			emit_load_float_at_reg(e, local_kind, .RBP, local_disp_of(p, expr.local))
@@ -956,13 +961,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Global:
 		global_kind := types.kind_of(&p.m.program.types, expr.type)
-		if is_aggregate_type(p, expr.type) || global_kind == .U8 || is_float_kind(global_kind) {
+		if is_aggregate_type(p, expr.type) || is_byte_kind(global_kind) || is_float_kind(global_kind) {
 			off := lea_rax_rip(e)
 			append(&p.m.relocations, elf.Relocation{
 				offset = u64(off), kind = .PC32, target = .Data,
 				addend = i64(p.m.global_offsets[expr.global]) - 4,
 			})
-			if global_kind == .U8 {
+			if is_byte_kind(global_kind) {
 				movzx_r32_m8(e, .RAX, .RAX, 0)
 			} else if is_float_kind(global_kind) {
 				emit_load_float_at_reg(e, global_kind, .RAX, 0)
@@ -1119,7 +1124,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			emit_store_float_at_reg(e, local_kind, .RBP, local_disp_of(p, stmt.local))
 		} else {
 			emit_expr(p, stmt.expr)
-			if local_kind == .U8 {
+			if is_byte_kind(local_kind) {
 				mov_m8_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
 			} else {
 				mov_m64_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
@@ -1169,7 +1174,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_compound_op(e, stmt.assign_op)
 			}
 			pop_reg(p, .RCX) // target address
-			if types.kind_of(&p.m.program.types, stmt.lhs.type) == .U8 {
+			if is_byte_kind(types.kind_of(&p.m.program.types, stmt.lhs.type)) {
 				mov_m8_r64(e, .RCX, 0, .RAX)
 			} else {
 				mov_m64_r64(e, .RCX, 0, .RAX)
@@ -1273,9 +1278,8 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^checked.Procedure) {
 	offsets[index] = len(m.e.code)
 
-	// Lay out locals using type sizes/alignment. All current scalar types are
-	// 8-byte cells and aggregates are multiples of 8, so rbp-relative offsets are
-	// multiples of 8.
+	// Lay out locals using type sizes/alignment, rounding each slot up to an
+	// 8-byte frame allocation so rbp-relative offsets stay aligned.
 	local_offsets := make([]int, len(pd.locals))
 	defer delete(local_offsets)
 	frame_used := 0
@@ -1335,7 +1339,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 				for w in 0 ..< loc.words {
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.reg_start + w])
 				}
-			} else if pkind == .U8 {
+			} else if is_byte_kind(pkind) {
 				mov_m8_r64(&m.e, .RBP, disp, ARG_REGS[loc.reg_start])
 			} else {
 				mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[loc.reg_start])
@@ -1352,7 +1356,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 				emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 			} else {
 				mov_r64_m64(&m.e, .RAX, .RBP, stack_disp)
-				if pkind == .U8 {
+				if is_byte_kind(pkind) {
 					mov_m8_r64(&m.e, .RBP, disp, .RAX)
 				} else {
 					mov_m64_r64(&m.e, .RBP, disp, .RAX)
@@ -1442,8 +1446,9 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	offsets := make([]int, proc_count)
 	defer delete(offsets)
 
-	// Lay out package-level variables in .data as 8-byte cells. CString globals
-	// get a zero cell here and are initialized by the entry wrapper via code.
+	// Lay out package-level variables in .data using their exact size/alignment.
+	// CString globals get a zeroed slot here and are initialized by the entry
+	// wrapper via code.
 	global_offsets := make([]int, len(program.globals))
 	defer delete(global_offsets)
 	m.global_offsets = global_offsets

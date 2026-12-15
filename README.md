@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 214 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 218 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -85,7 +85,8 @@ EOF
   aggregate returns use a hidden result pointer in `rdi`. Aggregate returns up to
   16 bytes use `rax:rdx`.
 - Types: `int` (signed 64-bit; `i32` and `i64` are temporary aliases), `u8`
-  (unsigned 8-bit byte with true 1-byte layout and byte loads/stores), `bool`,
+  (unsigned 8-bit byte with true 1-byte layout and byte loads/stores), `f32`
+  (4-byte float), `f64` (8-byte double), `bool` (1-byte ABI-compatible layout),
   `cstring` (pointer to NUL-terminated bytes, 64-bit), `string` (16-byte
   `{data, len}` value), slices `[]T` (16-byte `{data, len}` value), pointers `^T`
   to any supported type (arbitrary pointer depth), arrays `[N]T`, and named
@@ -142,15 +143,16 @@ EOF
   and `system:rt` map to their Linux sonames, while other specs are emitted as
   written, each as a deduplicated ELF `DT_NEEDED` entry (libc is always included).
 - Packages/imports: `import "path"` and `import alias "path"` resolve relative to
-  the importing file, accepting a `.odin` file or a directory containing a single
-  `.odin` package file. Default aliases use the imported file's `package` name.
-  Qualified calls (`pkg.fn(...)`), constants/globals/member access, named types
-  (`pkg.Type`), and struct literals (`pkg.Type{...}`) work across packages,
-  including transitive imports. The loader (`src/packages/`) flattens packages with
-  unique mangled top-level names, rewrites references, supports foreign imports in
-  imported packages, and reports missing packages/members and import cycles.
-  Multi-file package directories are not supported yet; diagnostics from imported
-  files currently use local positions.
+  the importing file/package directory, accepting a `.odin` file or a directory of
+  `.odin` package files. Multi-file packages share package-wide top-level symbols,
+  imports, and aliases across files; package-name mismatches are diagnosed. Default
+  aliases use the imported package's `package` name. Qualified calls
+  (`pkg.fn(...)`), constants/globals/member access, named types (`pkg.Type`), and
+  struct literals (`pkg.Type{...}`) work across packages, including transitive
+  imports. The loader (`src/packages/`) flattens packages with unique mangled
+  top-level names, rewrites references, supports foreign imports in imported
+  packages, and reports missing packages/members and import cycles. Diagnostics
+  from imported files currently use local AST positions.
 - Statements: local declarations `x := expr` / `x: int = expr`, assignment to any
   lvalue (`x = e`, `p^ = e`, `g = e`), compound assignment `+=` etc. (evaluating
   the target address once), expression statements (procedure calls),
@@ -180,17 +182,17 @@ supported as procedure parameters/returns (small values in registers, large valu
 on the stack/through a hidden return pointer) and as global variables when their
 initializer is a compile-time composite literal of scalar `int`/`bool`/`u8`/`f32`/
 `f64` leaves. Aggregate globals containing strings/pointers and slice globals are
-rejected for now. `u8` has 1-byte layout, but `bool` is still an 8-byte memory cell
-internally, so struct layout is not yet C/Odin ABI-compatible. Address-of works on
+rejected for now. `u8` and `bool` both have exact 1-byte layouts, so primitive and
+aggregate field layout is C/Odin ABI-compatible apart from remaining ABI
+classification gaps (e.g. floats inside by-value aggregates). Address-of works on
 locals, globals, and pointer dereferences; dereferences are lvalues and may be
 chained.
 
-Not implemented yet: multi-file packages, full SysV SSE classification for
-aggregates containing floats, float/int conversions, SSE/SIMD vectors, aggregate
-globals containing strings/pointers, slice globals, string concatenation/ordered
-comparisons, keyed composite literals, `defer`, multiple returns, named results,
-method syntax, variadics, compiler intrinsics, official runtime/core, inline asm,
-DWARF.
+Not implemented yet: full SysV SSE classification for aggregates containing floats,
+float/int conversions, SSE/SIMD vectors, aggregate globals containing
+strings/pointers, slice globals, string concatenation/ordered comparisons, keyed
+composite literals, `defer`, multiple returns, named results, method syntax,
+variadics, compiler intrinsics, official runtime/core, inline asm, DWARF.
 
 ## Toolchain and speed
 

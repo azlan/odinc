@@ -51,9 +51,7 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
 	append(&t.infos, Info{kind = .Void, name = "void"})
 	append(&t.infos, Info{kind = .Int, size = 8, align = 8, name = "int"})
-	// NOTE: bool is temporarily an 8-byte cell to match the current stack-slot and
-	// register ABI. It will become 1 byte with byte load/store support.
-	append(&t.infos, Info{kind = .Bool, size = 8, align = 8, name = "bool"})
+	append(&t.infos, Info{kind = .Bool, size = 1, align = 1, name = "bool"})
 	append(&t.infos, Info{kind = .CString, size = 8, align = 8, name = "cstring"})
 	append(&t.infos, Info{kind = .String, size = 16, align = 8, elem = U8, name = "string"})
 	append(&t.infos, Info{kind = .U8, size = 1, align = 1, name = "u8"})

@@ -1991,6 +1991,88 @@ import "../a"
 EOF
 expect_package_reject package_import_cycle "$PKG_CYCLE" "import cycle"
 
+build_and_run bool_byte_layout 42 'package main
+B :: struct { a: bool, b: bool, x: int }
+flip :: proc(x: bool) -> bool { return !x }
+main :: proc() -> int {
+	b := B{true, false, 40}
+	c := b
+	c.a = false
+	c.b = true
+	if !b.a || b.b || c.a || !c.b || c.x != 40 { return 1 }
+	arr := [3]bool{true, false, true}
+	brr := arr
+	brr[1] = true
+	if !arr[0] || arr[1] || !brr[1] { return 2 }
+	f := true
+	p := &f
+	p^ = false
+	if f { return 3 }
+	if flip(true) || !flip(false) { return 4 }
+	return 42
+}'
+
+build_and_run bool_stack_params 43 'package main
+count :: proc(a, b, c, d, e, f, g: bool) -> int {
+	n := 0
+	if a { n += 1 }
+	if b { n += 1 }
+	if c { n += 1 }
+	if d { n += 1 }
+	if e { n += 1 }
+	if f { n += 1 }
+	if g { n += 1 }
+	return n
+}
+main :: proc() -> int {
+	if count(true, false, true, false, true, false, true) == 4 { return 43 }
+	return 0
+}'
+
+PKG_MULTI="$TMP/pkg_multi"
+mkdir -p "$PKG_MULTI/lib/extra"
+cat > "$PKG_MULTI/lib/extra/extra.odin" <<'EOF'
+package extra
+EXTRA :: 2
+EOF
+cat > "$PKG_MULTI/lib/a.odin" <<'EOF'
+package lib
+BASE :: 40
+Point :: struct { x, y: int }
+sum :: proc(p: Point) -> int { return p.x + p.y }
+EOF
+cat > "$PKG_MULTI/lib/b.odin" <<'EOF'
+package lib
+import "extra"
+make :: proc() -> Point { return Point{BASE, extra.EXTRA} }
+EOF
+cat > "$PKG_MULTI/main.odin" <<'EOF'
+package main
+import "lib"
+main :: proc() -> int {
+	p := lib.make()
+	return lib.sum(p)
+}
+EOF
+run_package_program package_multifile "$PKG_MULTI" 42 ""
+
+PKG_MISMATCH="$TMP/pkg_mismatch"
+mkdir -p "$PKG_MISMATCH/bad"
+cat > "$PKG_MISMATCH/bad/a.odin" <<'EOF'
+package bad
+A :: 1
+EOF
+cat > "$PKG_MISMATCH/bad/b.odin" <<'EOF'
+package wrong
+B :: 2
+EOF
+cat > "$PKG_MISMATCH/main.odin" <<'EOF'
+package main
+import "bad"
+main :: proc() {}
+EOF
+expect_package_reject package_name_mismatch "$PKG_MISMATCH" "package name mismatch"
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

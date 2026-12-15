@@ -28,8 +28,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   - procedures in any order, calls, recursion, mutual recursion;
   - `int` (`i32`/`i64` aliases), `u8` (1-byte, byte load/store), `f32`, `f64`
     (SSE scalar arithmetic/comparisons, literals, globals and aggregate leaves),
-    `bool`, `cstring`, `string`, pointers `^T`, slices `[]T`, arrays `[N]T`,
-    structs, and void; SysV AMD64 argument classification: six integer registers
+    `bool` (1-byte ABI-compatible layout), `cstring`, `string`, pointers `^T`,
+    slices `[]T`, arrays `[N]T`, structs, and void; SysV AMD64 argument classification: six integer registers
     plus eight XMM registers, then stack-passed arguments (string/slice and small
     aggregates consume two/one integer words or move wholly to the stack if they
     do not fit; large structs/arrays are stack-passed and large returns use a
@@ -51,9 +51,10 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     slice indexing/mutation, slices of structs, slices as parameters/returns, ABI
     two-word argument/return handling;
   - packages/imports: `import "pkg"` / `import alias "pkg"` with relative file or
-    single-file directory resolution, default alias from package name, transitive
-    imports, duplicate/cycle/missing diagnostics, qualified calls, constants,
-    globals, types and struct literals, and name-mangled flattening into one
+    multi-file directory resolution, package-name consistency checking, default
+    alias from package name, transitive imports, duplicate/cycle/missing
+    diagnostics, qualified calls, constants, globals, types and struct literals,
+    package-wide cross-file symbols/imports, and name-mangled flattening into one
     checked program;
   - runtime bounds checks for array/slice/string indexing and slicing (`0 <= low
     <= high <= len`) with a shared failure helper writing to stderr and exiting 1;
@@ -63,7 +64,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     blocks with libc and other shared library calls;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 40 unit tests and 214 end-to-end compile/run/reject tests pass via
+- 40 unit tests and 218 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -72,25 +73,24 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   value parameters/returns (including stack-passed args and large hidden-pointer
   returns), string indexing/equality, bounds-check failures (static and dynamic),
   `u8` storage and byte copies, structs, arrays, pointers, constants/globals,
-  packages/imports (aliases, structs/globals/types, foreign calls in imported
-  packages, missing imports/members and cycles), and loader rejection of unresolved
-  symbols.
+  packages/imports (aliases, multi-file packages, cross-file symbols and imports,
+  structs/globals/types, foreign calls in imported packages, missing
+  imports/members, name mismatches and cycles), 1-byte bool layout, and loader
+  rejection of unresolved symbols.
 - Temporary limitations: aggregate globals containing strings, pointers, or slices
-  and slice globals are rejected; `bool` is an 8-byte cell so aggregate layout is
-  not yet ABI-compatible; aggregate values containing floats are passed via
+  and slice globals are rejected; aggregate values containing floats are passed via
   integer words internally (not yet full SysV SSE aggregate classification);
   variadics, SSE/SIMD vectors, and float/int conversions are not implemented yet;
   string concatenation and ordered comparisons are not implemented; composite
-  literals are positional with all fields/elements required; multi-file packages are
-  rejected and diagnostics from imported files use their local AST positions;
-  dynamic images use one RWX `PT_LOAD` segment; shared-library lookup relies on the
-  system dynamic loader and a small `system:*` soname map.
+  literals are positional with all fields/elements required; diagnostics from
+  imported files use local AST positions; dynamic images use one RWX `PT_LOAD`
+  segment; shared-library lookup relies on the system dynamic loader and a small
+  `system:*` soname map.
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: multi-file packages and proper per-file diagnostics, remaining ABI work
-(variadics, bool layout, SysV SSE aggregate classification), and then official
-runtime/core work.
+Next up: per-file import diagnostics, remaining ABI work (variadics, SysV SSE
+aggregate classification), and then official runtime/core work.
 
 ## Non-negotiable constraints
 
