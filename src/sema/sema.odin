@@ -1791,6 +1791,15 @@ Checker :: struct {
 }
 
 @(private)
+call_base_name :: proc(name: string) -> string {
+	for i := len(name) - 1; i >= 0; i -= 1 {
+		if name[i] == '$' {
+			return name[i + 1:]
+		}
+	}
+	return name
+}
+
 find_proc :: proc(program: ^checked.Program, name: string) -> int {
 	for i in 0 ..< len(program.procs) {
 		if program.procs[i].name == name {
@@ -4726,9 +4735,16 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 
 	case .Call:
-		if e.left != nil && e.left.kind == .Ident && find_generic_template(c, e.left.name) >= 0 {
-			e.name = e.left.name
-			e.left = nil
+		if e.left != nil && e.left.kind == .Ident {
+			is_intrinsic_left := false
+			switch call_base_name(e.left.name) {
+			case "make", "make_slice", "new", "transmute", "size_of", "align_of", "offset_of", "typeid_of":
+				is_intrinsic_left = true
+			}
+			if find_generic_template(c, e.left.name) >= 0 || (is_intrinsic_left && scopes_lookup(&c.scopes, e.left.name) < 0) {
+				e.name = e.left.name
+				e.left = nil
+			}
 		}
 		if e.left != nil {
 			callee_expr := check_expr(c, e.left, false)
@@ -4951,7 +4967,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.int_value = u64(tid)
 			return out
 		}
-		if callee_index < 0 && (e.name == "size_of" || e.name == "align_of" || e.name == "offset_of") {
+		if callee_index < 0 && (call_base_name(e.name) == "size_of" || call_base_name(e.name) == "align_of" || call_base_name(e.name) == "offset_of") {
 			value, value_ok := eval_type_query_intrinsic(&c.program.types, e, c.diags)
 			if !value_ok {
 				return nil
@@ -4963,7 +4979,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.int_value = value
 			return out
 		}
-		if callee_index < 0 && e.name == "transmute" {
+		if callee_index < 0 && call_base_name(e.name) == "transmute" {
 			if len(e.args) != 2 {
 				diag.add(c.diags, e.pos, "'transmute' expects exactly 2 arguments, got %d", len(e.args))
 				return nil
@@ -5069,7 +5085,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = types.elem_of(&c.program.types, arg.type)
 			return out
 		}
-		if callee_index < 0 && e.name == "make" {
+		if callee_index < 0 && call_base_name(e.name) == "make" {
 			if len(e.args) < 1 || len(e.args) > 3 {
 				diag.add(c.diags, e.pos, "'make' expects a type and 0 to 2 size arguments, got %d", len(e.args))
 				return nil
@@ -5119,7 +5135,80 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			return out
 		}
-		if callee_index < 0 && e.name == "new" {
+		if callee_index < 0 && call_base_name(e.name) == "make_slice" {
+			if len(e.args) < 2 {
+				diag.add(c.diags, e.pos, "'make_slice' expects a type and a length argument")
+				return nil
+			}
+			target_ms, target_ms_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "make_slice")
+			if !target_ms_ok {
+				return nil
+			}
+			if types.kind_of(&c.program.types, target_ms) != .Slice {
+				diag.add(c.diags, e.pos, "'make_slice' expects a slice type, got %s", type_name(&c.program.types, target_ms))
+				return nil
+			}
+			len_arg: ^ast.Expr = nil
+			cap_arg: ^ast.Expr = nil
+			pos_index := 0
+			for a, ai in e.args[1:] {
+				aname_ms: string = ""
+				if ai + 1 < len(e.arg_names) {
+					aname_ms = e.arg_names[ai + 1]
+				}
+				if aname_ms == "len" {
+					len_arg = a
+				} else if aname_ms == "cap" {
+					cap_arg = a
+				} else if aname_ms == "allocator" || aname_ms == "loc" {
+					continue
+				} else if pos_index == 0 {
+					len_arg = a
+					pos_index = 1
+				} else if pos_index == 1 {
+					cap_arg = a
+					pos_index = 2
+				} else {
+					diag.add(c.diags, a.pos, "too many arguments to 'make_slice'")
+					return nil
+				}
+				if aname_ms == "cap" {
+					pos_index = 2
+				}
+			}
+			if len_arg == nil {
+				diag.add(c.diags, e.pos, "'make_slice' expects a length argument")
+				return nil
+			}
+			len_checked := check_expr(c, len_arg, false)
+			if len_checked == nil {
+				return nil
+			}
+			if len_checked.type != types.INT {
+				diag.add(c.diags, len_arg.pos, "'make_slice' length must be 'int', got %s", type_name(&c.program.types, len_checked.type))
+				return nil
+			}
+			cap_checked: ^checked.Expr = nil
+			if cap_arg != nil {
+				cap_checked = check_expr(c, cap_arg, false)
+				if cap_checked == nil {
+					return nil
+				}
+				if cap_checked.type != types.INT {
+					diag.add(c.diags, cap_arg.pos, "'make_slice' capacity must be 'int', got %s", type_name(&c.program.types, cap_checked.type))
+					return nil
+				}
+			}
+			out := new_expr(c)
+			out.kind = .Make
+			out.type = target_ms
+			out.pos = e.pos
+			out.or_index = 1
+			out.left = len_checked
+			out.right = cap_checked
+			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "new" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'new' expects exactly 1 type argument, got %d", len(e.args))
 				return nil
@@ -5907,6 +5996,9 @@ call_return_count :: proc(c: ^Checker, e: ^checked.Expr) -> int {
 	if e.kind == .Type_Assert {
 		return 1 + e.or_index
 	}
+	if e.kind == .Make && e.or_index == 1 {
+		return 2
+	}
 	if e.kind != .Call {
 		return 1
 	}
@@ -5918,6 +6010,9 @@ call_return_count :: proc(c: ^Checker, e: ^checked.Expr) -> int {
 
 @(private)
 call_return_type_at :: proc(c: ^Checker, e: ^checked.Expr, index: int) -> types.ID {
+	if e.kind == .Make && e.or_index == 1 {
+		return e.type if index == 0 else types.RAWPTR
+	}
 	if e.kind == .Type_Assert {
 		return e.type if index == 0 else types.BOOL
 	}
@@ -6017,7 +6112,12 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 			rt_types: []types.ID = nil
 			assert_target := types.INVALID
 			callee_field := checked_call.callee
-			if checked_call.kind == .Type_Assert {
+			if checked_call.kind == .Make && checked_call.or_index == 1 {
+				callee_field = -3
+				rt_types = make([]types.ID, 2)
+				rt_types[0] = checked_call.type
+				rt_types[1] = types.RAWPTR
+			} else if checked_call.kind == .Type_Assert {
 				callee_field = -2
 				assert_target = checked_call.type
 			} else if checked_call.callee < 0 {

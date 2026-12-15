@@ -4434,6 +4434,19 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run make_slice_intrinsic 42 'package main
+main :: proc() -> int {
+	s, err := make_slice([]int, 3)
+	if err != nil { return 1 }
+	if len(s) != 3 || s[1] != 0 { return 2 }
+	s[1] = 42
+	if s[1] != 42 { return 3 }
+	s2, err2 := make_slice([]byte, len = 2, allocator = nil)
+	if err2 != nil { return 4 }
+	if len(s2) != 2 { return 5 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

@@ -4113,6 +4113,9 @@ emit_and_pop_defers :: proc(p: ^Proc_Builder, mark: int) {
 
 @(private)
 call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> types.ID {
+	if e.kind == .Make && e.or_index == 1 {
+		return e.type if index == 0 else types.RAWPTR
+	}
 	if e.kind == .Type_Assert {
 		return e.type if index == 0 else types.BOOL
 	}
@@ -4125,6 +4128,26 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 
 @(private)
 emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
+	if call.kind == .Make && call.or_index == 1 {
+		e := &p.m.e
+		tt := &p.m.program.types
+		rets := make([dynamic]checked.Return_Info, 0, 2)
+		defer delete(rets)
+		append(&rets, checked.Return_Info{type = call.type, local = -1})
+		append(&rets, checked.Return_Info{type = types.RAWPTR, local = -1})
+		buf_off := alloc_temp(p, return_buffer_size(tt, rets[:]))
+		emit_make_expr(p, call)
+		lea_r64_m64(e, .RCX, .RBP, -i32(buf_off))
+		emit_copy_bytes(e, types.size_of(tt, call.type))
+		{
+			cursor := 0
+			return_slot_offset(tt, call.type, &cursor)
+			err_slot := return_slot_offset(tt, types.RAWPTR, &cursor)
+			xor_r32_r32(e, .RAX, .RAX)
+			mov_m64_r64(e, .RBP, -i32(buf_off) + i32(err_slot), .RAX)
+		}
+		return buf_off
+	}
 	if call.kind != .Type_Assert {
 		return emit_call(p, call)
 	}
@@ -4179,6 +4202,9 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 	e := exprs[0]
 	if e.kind == .Type_Assert {
 		return e.or_index == 1
+	}
+	if e.kind == .Make && e.or_index == 1 {
+		return true
 	}
 	if e.kind != .Call {
 		return false
