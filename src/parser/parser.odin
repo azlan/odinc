@@ -200,6 +200,25 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.array_len = nbits
 		return node, true
 	}
+	if peek(p).kind == .Ident && text_of(file, peek(p)) == "map" && peek_next(p).kind == .LBracket {
+		tok := advance(p)
+		advance(p) // [
+		key_elem, key_ok := parse_type_expr(p, file)
+		if !key_ok {
+			return nil, false
+		}
+		if _, close_ok := expect(p, .RBracket); !close_ok {
+			return nil, false
+		}
+		elem, elem_ok := parse_type_expr(p, file)
+		if !elem_ok {
+			return nil, false
+		}
+		node := new_type_expr(p, .Map, tok.pos)
+		node.key_elem = key_elem
+		node.elem = elem
+		return node, true
+	}
 	if peek(p).kind == .Kw_Proc {
 		tok := advance(p)
 		is_contextless := false

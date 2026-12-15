@@ -3619,6 +3619,45 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run maps_basic 42 'package main
+main :: proc() -> int {
+	m := make(map[string]int)
+	m["a"] = 1
+	m["b"] = 2
+	m["a"] = 10
+	if len(m) != 2 { return 1 }
+	if m["a"] != 10 { return 2 }
+	if m["zz"] != 0 { return 3 }
+	v, ok := m["b"]
+	if !ok || v != 2 { return 4 }
+	v2, ok2 := m["zz"]
+	if ok2 || v2 != 0 { return 5 }
+	delete_key(&m, "a")
+	if len(m) != 1 { return 6 }
+	if m["a"] != 0 { return 7 }
+	m["b"] += 5
+	if m["b"] != 7 { return 8 }
+	mi := make(map[int]string)
+	mi[40] = "x"
+	mi[2] = "y"
+	if mi[40] != "x" || mi[2] != "y" { return 9 }
+	if len(mi) != 2 { return 10 }
+	zm: map[int]int
+	if len(zm) != 0 { return 11 }
+	zm[1] = 42
+	if zm[1] != 42 { return 12 }
+	clear(&zm)
+	if len(zm) != 0 || zm[1] != 0 { return 13 }
+	grow := make(map[int]int)
+	for i in 0..<20 { grow[i] = i * 2 }
+	if len(grow) != 20 { return 14 }
+	for i in 0..<20 { if grow[i] != i * 2 { return 15 } }
+	delete_key(&grow, 5)
+	grow[5] = 500
+	if grow[5] != 500 || len(grow) != 20 { return 16 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

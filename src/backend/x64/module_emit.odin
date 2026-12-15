@@ -202,7 +202,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		mov_r32_r32(e, .RAX, .RAX)
 	case .Int, .I64, .U64, .Typeid, .Rawptr:
 		// Already represented in a full 64-bit register word.
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
 	}
 }
 
@@ -223,7 +223,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
 		unreachable()
 	}
 }
@@ -260,7 +260,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
 		unreachable()
 	}
 }
@@ -706,7 +706,7 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		mark_eightbyte_class(classes, base + 8, .Integer)
 	case .F32, .F64:
 		mark_eightbyte_class(classes, base, .SSE)
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr, .Bit_Set, .Dynamic, .Context:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr, .Bit_Set, .Dynamic, .Context, .Map:
 		mark_eightbyte_class(classes, base, .Integer)
 	case .Invalid, .Void:
 	}
@@ -1444,6 +1444,407 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 // {data, len} header in rax. Allocate a fresh header + bytes with SYS_mmap and
 // return the address of the new header in rax.
 @(private)
+emit_map_key_not_equal :: proc(p: ^Proc_Builder, key_type: types.ID, a_base: Reg, a_off: i32, b_base: Reg, b_off: i32, ne_label: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	pa_temp := alloc_temp(p, 8)
+	pb_temp := alloc_temp(p, 8)
+	mov_r64_m64(e, .RAX, a_base, a_off)
+	mov_m64_r64(e, .RBP, -i32(pa_temp), .RAX)
+	lea_r64_m64(e, .RAX, b_base, b_off)
+	mov_m64_r64(e, .RBP, -i32(pb_temp), .RAX)
+	key_kind := types.kind_of(tt, key_type)
+	if key_kind == .String {
+		mov_r64_m64(e, .RAX, .RBP, -i32(pa_temp))
+		mov_r64_m64(e, .RAX, .RAX, 8)
+		mov_r64_m64(e, .RCX, .RBP, -i32(pb_temp))
+		mov_r64_m64(e, .RCX, .RCX, 8)
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .NE, ne_label)
+		mov_r64_m64(e, .R8, .RBP, -i32(pa_temp))
+		mov_r64_m64(e, .R8, .R8, 0)
+		mov_r64_m64(e, .R9, .RBP, -i32(pb_temp))
+		mov_r64_m64(e, .R9, .R9, 0)
+		mov_r64_r64(e, .R10, .RAX)
+		loop_label := new_label(p)
+		done_label := new_label(p)
+		bind_label(p, loop_label)
+		test_r64_r64(e, .R10, .R10)
+		emit_jcc(p, .E, done_label)
+		movzx_r32_m8(e, .RAX, .R8, 0)
+		movzx_r32_m8(e, .RCX, .R9, 0)
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .NE, ne_label)
+		add_r64_imm32(e, .R8, 1)
+		add_r64_imm32(e, .R9, 1)
+		sub_r64_imm32(e, .R10, 1)
+		emit_jmp(p, loop_label)
+		bind_label(p, done_label)
+		return
+	}
+	if key_kind == .CString {
+		mov_r64_m64(e, .R8, .RBP, -i32(pa_temp))
+		mov_r64_m64(e, .R8, .R8, 0)
+		mov_r64_m64(e, .R9, .RBP, -i32(pb_temp))
+		mov_r64_m64(e, .R9, .R9, 0)
+		loop_label := new_label(p)
+		done_label := new_label(p)
+		bind_label(p, loop_label)
+		movzx_r32_m8(e, .RAX, .R8, 0)
+		movzx_r32_m8(e, .RCX, .R9, 0)
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .NE, ne_label)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, done_label)
+		add_r64_imm32(e, .R8, 1)
+		add_r64_imm32(e, .R9, 1)
+		emit_jmp(p, loop_label)
+		bind_label(p, done_label)
+		return
+	}
+	key_size := types.size_of(tt, key_type)
+	mov_r64_m64(e, .R8, .RBP, -i32(pa_temp))
+	mov_r64_m64(e, .R9, .RBP, -i32(pb_temp))
+	mov_r64_imm64(e, .R10, u64(key_size))
+	loop_label := new_label(p)
+	done_label := new_label(p)
+	bind_label(p, loop_label)
+	test_r64_r64(e, .R10, .R10)
+	emit_jcc(p, .E, done_label)
+	movzx_r32_m8(e, .RAX, .R8, 0)
+	movzx_r32_m8(e, .RCX, .R9, 0)
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .NE, ne_label)
+	add_r64_imm32(e, .R8, 1)
+	add_r64_imm32(e, .R9, 1)
+	sub_r64_imm32(e, .R10, 1)
+	emit_jmp(p, loop_label)
+	bind_label(p, done_label)
+}
+
+// Linear scan over map entry slots. found_temp/idx_temp/free_temp/entry_temp
+// are caller-allocated frame temps (8 bytes each); on exit found_temp is 1
+// when a live entry matched the key in key_temp, idx_temp is its slot (or
+// the slot count), free_temp is the first free slot or -1, and entry_temp
+// points at the matching entry when found.
+@(private)
+emit_map_scan :: proc(p: ^Proc_Builder, map_type: types.ID, map_temp: int, key_temp: int, found_temp: int, idx_temp: int, free_temp: int, entry_temp: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	minfo := types.info_of(tt, map_type)
+	entry_type := minfo.map_entry
+	edata := types.struct_data(tt, entry_type)
+	entry_size := types.size_of(tt, entry_type)
+	used_off := edata.fields[2].offset
+	key_type := minfo.key_elem
+	i_temp := alloc_temp(p, 8)
+	mov_r32_imm32(e, .RAX, 0)
+	mov_m64_r64(e, .RBP, -i32(i_temp), .RAX)
+	mov_m64_r64(e, .RBP, -i32(found_temp), .RAX)
+	mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+	mov_r64_imm64(e, .RAX, ~u64(0))
+	mov_m64_r64(e, .RBP, -i32(free_temp), .RAX)
+	loop_label := new_label(p)
+	next_label := new_label(p)
+	done_label := new_label(p)
+	bind_label(p, loop_label)
+	mov_r64_m64(e, .RAX, .RBP, -i32(i_temp))
+	mov_r64_m64(e, .RCX, .RBP, -i32(map_temp))
+	mov_r64_m64(e, .RDX, .RCX, 8)
+	cmp_r64_r64(e, .RAX, .RDX)
+	emit_jcc(p, .AE, done_label)
+	mov_r64_m64(e, .RAX, .RCX, 0)
+	mov_r64_r64(e, .RCX, .RAX)
+	mov_r64_m64(e, .RDX, .RBP, -i32(i_temp))
+	mov_r64_imm64(e, .RAX, u64(entry_size))
+	imul_r64_r64(e, .RDX, .RAX)
+	add_r64_r64(e, .RCX, .RDX)
+	mov_m64_r64(e, .RBP, -i32(entry_temp), .RCX)
+	mov_r64_r64(e, .RAX, .RCX)
+	movzx_r32_m8(e, .RAX, .RAX, i32(used_off))
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, next_label)
+	emit_map_key_not_equal(p, key_type, .RBP, -i32(entry_temp), .RBP, -i32(key_temp), next_label)
+	mov_r32_imm32(e, .RAX, 1)
+	mov_m64_r64(e, .RBP, -i32(found_temp), .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(i_temp))
+	mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+	emit_jmp(p, done_label)
+	bind_label(p, next_label)
+	mov_r64_m64(e, .RAX, .RBP, -i32(i_temp))
+	add_r64_imm32(e, .RAX, 1)
+	mov_m64_r64(e, .RBP, -i32(i_temp), .RAX)
+	emit_jmp(p, loop_label)
+	bind_label(p, done_label)
+}
+
+@(private)
+emit_map_entry_ptr :: proc(p: ^Proc_Builder, map_type: types.ID, map_temp: int, idx_temp: int, entry_temp: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	entry_type := types.info_of(tt, map_type).map_entry
+	entry_size := types.size_of(tt, entry_type)
+	mov_r64_m64(e, .RAX, .RBP, -i32(map_temp))
+	mov_r64_m64(e, .RAX, .RAX, 0)
+	mov_r64_m64(e, .RCX, .RBP, -i32(idx_temp))
+	mov_r64_imm64(e, .RDX, u64(entry_size))
+	imul_r64_r64(e, .RCX, .RDX)
+	add_r64_r64(e, .RAX, .RCX)
+	mov_m64_r64(e, .RBP, -i32(entry_temp), .RAX)
+}
+
+@(private)
+emit_map_lookup_setup :: proc(p: ^Proc_Builder, expr: ^checked.Expr, key_temp: int, map_temp: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	key_type := types.info_of(tt, expr.left.type).key_elem
+	emit_expr(p, expr.right)
+	emit_store_value_at_rbp(p, key_type, -i32(key_temp))
+	emit_expr(p, expr.left)
+	mov_m64_r64(e, .RBP, -i32(map_temp), .RAX)
+}
+
+@(private)
+emit_map_index_value :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	map_type := expr.left.type
+	minfo := types.info_of(tt, map_type)
+	key_type := minfo.key_elem
+	value_type := expr.type
+	key_size := types.size_of(tt, key_type)
+	if key_size < 1 { key_size = 1 }
+	key_temp := alloc_temp(p, key_size)
+	map_temp := alloc_temp(p, 8)
+	value_size := types.size_of(tt, value_type)
+	out_temp := alloc_temp(p, value_size)
+	emit_zero_bytes_at_rbp(p, -i32(out_temp), value_size)
+	emit_map_lookup_setup(p, expr, key_temp, map_temp)
+	done_label := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(map_temp))
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, done_label)
+	found_temp := alloc_temp(p, 8)
+	idx_temp := alloc_temp(p, 8)
+	free_temp := alloc_temp(p, 8)
+	entry_temp := alloc_temp(p, 8)
+	emit_map_scan(p, map_type, map_temp, key_temp, found_temp, idx_temp, free_temp, entry_temp)
+	mov_r64_m64(e, .RAX, .RBP, -i32(found_temp))
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, done_label)
+	edata := types.struct_data(tt, minfo.map_entry)
+	value_off := edata.fields[1].offset
+	mov_r64_m64(e, .RAX, .RBP, -i32(entry_temp))
+	if value_off != 0 {
+		add_r64_imm32(e, .RAX, u32(value_off))
+	}
+	lea_r64_m64(e, .RCX, .RBP, -i32(out_temp))
+	emit_copy_bytes(e, value_size)
+	bind_label(p, done_label)
+	lea_r64_m64(e, .RAX, .RBP, -i32(out_temp))
+}
+
+@(private)
+emit_map_index_found :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	map_type := expr.left.type
+	minfo := types.info_of(tt, map_type)
+	key_type := minfo.key_elem
+	key_size := types.size_of(tt, key_type)
+	if key_size < 1 { key_size = 1 }
+	key_temp := alloc_temp(p, key_size)
+	map_temp := alloc_temp(p, 8)
+	emit_map_lookup_setup(p, expr, key_temp, map_temp)
+	done_label := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(map_temp))
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, done_label)
+	found_temp := alloc_temp(p, 8)
+	idx_temp := alloc_temp(p, 8)
+	free_temp := alloc_temp(p, 8)
+	entry_temp := alloc_temp(p, 8)
+	emit_map_scan(p, map_type, map_temp, key_temp, found_temp, idx_temp, free_temp, entry_temp)
+	mov_r64_m64(e, .RAX, .RBP, -i32(found_temp))
+	bind_label(p, done_label)
+}
+
+@(private)
+emit_map_insert :: proc(p: ^Proc_Builder, lhs: ^checked.Expr, rhs: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	map_type := lhs.left.type
+	minfo := types.info_of(tt, map_type)
+	key_type := minfo.key_elem
+	value_type := lhs.type
+	entry_type := minfo.map_entry
+	edata := types.struct_data(tt, entry_type)
+	entry_size := types.size_of(tt, entry_type)
+	value_off := edata.fields[1].offset
+	used_off := edata.fields[2].offset
+	key_size := types.size_of(tt, key_type)
+	if key_size < 1 { key_size = 1 }
+	value_size := types.size_of(tt, value_type)
+	slot_temp := alloc_temp(p, 8)
+	map_temp := alloc_temp(p, 8)
+	key_temp := alloc_temp(p, key_size)
+	val_temp := alloc_temp(p, value_size)
+	target_temp := alloc_temp(p, 8)
+	emit_lvalue_addr(p, lhs.left)
+	mov_m64_r64(e, .RBP, -i32(slot_temp), .RAX)
+	emit_expr(p, lhs.right)
+	emit_store_value_at_rbp(p, key_type, -i32(key_temp))
+	emit_expr(p, rhs)
+	emit_store_value_at_rbp(p, value_type, -i32(val_temp))
+	have_map := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(slot_temp))
+	mov_r64_m64(e, .RAX, .RAX, 0)
+	mov_m64_r64(e, .RBP, -i32(map_temp), .RAX)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .NE, have_map)
+	mov_r64_imm64(e, .RCX, 4096)
+	emit_mmap_alloc(p, .RCX)
+	mov_m64_r64(e, .RBP, -i32(map_temp), .RAX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(slot_temp))
+	mov_m64_r64(e, .RCX, 0, .RAX)
+	bind_label(p, have_map)
+	found_temp := alloc_temp(p, 8)
+	idx_temp := alloc_temp(p, 8)
+	free_temp := alloc_temp(p, 8)
+	entry_temp := alloc_temp(p, 8)
+	emit_map_scan(p, map_type, map_temp, key_temp, found_temp, idx_temp, free_temp, entry_temp)
+	done_label := new_label(p)
+	notfound_label := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(found_temp))
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, notfound_label)
+	lea_r64_m64(e, .RAX, .RBP, -i32(val_temp))
+	mov_r64_m64(e, .RCX, .RBP, -i32(entry_temp))
+	if value_off != 0 {
+		add_r64_imm32(e, .RCX, u32(value_off))
+	}
+	emit_copy_bytes(e, value_size)
+	emit_jmp(p, done_label)
+	bind_label(p, notfound_label)
+	have_target := new_label(p)
+	// target = free >= 0 ? free : slots (growing the entry buffer if needed)
+	mov_r64_m64(e, .RAX, .RBP, -i32(free_temp))
+	mov_m64_r64(e, .RBP, -i32(target_temp), .RAX)
+	mov_r64_imm64(e, .RCX, ~u64(0))
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .NE, have_target)
+	mov_r64_m64(e, .RCX, .RBP, -i32(map_temp))
+	mov_r64_m64(e, .RAX, .RCX, 8)
+	mov_m64_r64(e, .RBP, -i32(target_temp), .RAX)
+	mov_r64_m64(e, .RDX, .RCX, 16)
+	cmp_r64_r64(e, .RAX, .RDX)
+	emit_jcc(p, .B, have_target)
+	newcap_temp := alloc_temp(p, 8)
+	nd_temp := alloc_temp(p, 8)
+	mov_r64_m64(e, .RCX, .RBP, -i32(map_temp))
+	mov_r64_m64(e, .RAX, .RCX, 16)
+	mov_r64_r64(e, .RDX, .RAX)
+	add_r64_r64(e, .RDX, .RAX)
+	test_r64_r64(e, .RAX, .RAX)
+	cap_ready := new_label(p)
+	emit_jcc(p, .NE, cap_ready)
+	mov_r64_imm64(e, .RDX, 8)
+	bind_label(p, cap_ready)
+	mov_m64_r64(e, .RBP, -i32(newcap_temp), .RDX)
+	mov_r64_r64(e, .RAX, .RDX)
+	mov_r64_imm64(e, .RCX, u64(entry_size))
+	imul_r64_r64(e, .RAX, .RCX)
+	mov_r64_r64(e, .RCX, .RAX)
+	emit_mmap_alloc(p, .RCX)
+	mov_m64_r64(e, .RBP, -i32(nd_temp), .RAX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(map_temp))
+	mov_r64_m64(e, .RAX, .RCX, 0)
+	mov_r64_r64(e, .RDX, .RCX)
+	mov_r64_m64(e, .RDX, .RDX, 8)
+	mov_r64_imm64(e, .R8, u64(entry_size))
+	imul_r64_r64(e, .RDX, .R8)
+	mov_r64_m64(e, .RCX, .RBP, -i32(nd_temp))
+	emit_runtime_byte_copy(p)
+	mov_r64_m64(e, .RCX, .RBP, -i32(map_temp))
+	mov_r64_m64(e, .RAX, .RBP, -i32(nd_temp))
+	mov_m64_r64(e, .RCX, 0, .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(newcap_temp))
+	mov_m64_r64(e, .RCX, 16, .RAX)
+	bind_label(p, have_target)
+	emit_map_entry_ptr(p, map_type, map_temp, target_temp, entry_temp)
+	lea_r64_m64(e, .RAX, .RBP, -i32(key_temp))
+	mov_r64_m64(e, .RCX, .RBP, -i32(entry_temp))
+	emit_copy_bytes(e, key_size)
+	lea_r64_m64(e, .RAX, .RBP, -i32(val_temp))
+	mov_r64_m64(e, .RCX, .RBP, -i32(entry_temp))
+	if value_off != 0 {
+		add_r64_imm32(e, .RCX, u32(value_off))
+	}
+	emit_copy_bytes(e, value_size)
+	mov_r64_m64(e, .RCX, .RBP, -i32(entry_temp))
+	mov_r32_imm32(e, .RAX, 1)
+	mov_m8_r64(e, .RCX, i32(used_off), .RAX)
+	// live count++
+	mov_r64_m64(e, .RAX, .RBP, -i32(map_temp))
+	mov_r64_m64(e, .RCX, .RAX, 24)
+	add_r64_imm32(e, .RCX, 1)
+	mov_m64_r64(e, .RAX, 24, .RCX)
+	// slot count++ only when appending (no free slot was reused)
+	mov_r64_m64(e, .RAX, .RBP, -i32(free_temp))
+	mov_r64_imm64(e, .RCX, ~u64(0))
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .NE, done_label)
+	mov_r64_m64(e, .RAX, .RBP, -i32(map_temp))
+	mov_r64_m64(e, .RCX, .RAX, 8)
+	add_r64_imm32(e, .RCX, 1)
+	mov_m64_r64(e, .RAX, 8, .RCX)
+	bind_label(p, done_label)
+}
+
+@(private)
+emit_map_delete_key :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	map_type := expr.left.type
+	minfo := types.info_of(tt, map_type)
+	key_type := minfo.key_elem
+	edata := types.struct_data(tt, minfo.map_entry)
+	used_off := edata.fields[2].offset
+	key_size := types.size_of(tt, key_type)
+	if key_size < 1 { key_size = 1 }
+	slot_temp := alloc_temp(p, 8)
+	map_temp := alloc_temp(p, 8)
+	key_temp := alloc_temp(p, key_size)
+	emit_lvalue_addr(p, expr.left)
+	mov_m64_r64(e, .RBP, -i32(slot_temp), .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(slot_temp))
+	mov_r64_m64(e, .RAX, .RAX, 0)
+	mov_m64_r64(e, .RBP, -i32(map_temp), .RAX)
+	emit_expr(p, expr.args[0])
+	emit_store_value_at_rbp(p, key_type, -i32(key_temp))
+	done_label := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(map_temp))
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, done_label)
+	found_temp := alloc_temp(p, 8)
+	idx_temp := alloc_temp(p, 8)
+	free_temp := alloc_temp(p, 8)
+	entry_temp := alloc_temp(p, 8)
+	emit_map_scan(p, map_type, map_temp, key_temp, found_temp, idx_temp, free_temp, entry_temp)
+	mov_r64_m64(e, .RAX, .RBP, -i32(found_temp))
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, done_label)
+	mov_r64_m64(e, .RCX, .RBP, -i32(entry_temp))
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_m8_r64(e, .RCX, i32(used_off), .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(map_temp))
+	mov_r64_m64(e, .RCX, .RAX, 24)
+	sub_r64_imm32(e, .RCX, 1)
+	mov_m64_r64(e, .RAX, 24, .RCX)
+	bind_label(p, done_label)
+}
+
+@(private)
 emit_string_concat :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	temp_off := alloc_temp(p, 32)
@@ -2172,7 +2573,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
 		unreachable()
 	}
 }
@@ -2285,6 +2686,11 @@ emit_mmap_alloc :: proc(p: ^Proc_Builder, size_reg: Reg) {
 emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
+	if types.kind_of(tt, expr.type) == .Map {
+		mov_r64_imm64(e, .RCX, 4096)
+		emit_mmap_alloc(p, .RCX)
+		return
+	}
 	is_dynamic := types.kind_of(tt, expr.type) == .Dynamic
 	header_size := 24 if is_dynamic else 16
 	elem_size := types.size_of(tt, types.elem_of(tt, expr.type))
@@ -2497,7 +2903,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Nil_Literal:
 		nil_kind := types.kind_of(&p.m.program.types, expr.type)
 		switch nil_kind {
-		case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr:
+		case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr, .Map:
 			mov_r32_imm32(e, .RAX, 0)
 		case .String, .Slice, .Any:
 			temp_off := alloc_temp(p, 16)
@@ -2778,6 +3184,14 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_jmp(p, loop_label)
 			bind_label(p, done_label)
 			mov_r64_r64(e, .RAX, .RCX)
+		} else if types.kind_of(&p.m.program.types, expr.left.type) == .Map {
+			done_label := new_label(p)
+			test_r64_r64(e, .RAX, .RAX)
+			if types.kind_of(&p.m.program.types, expr.left.type) == .Map {
+				emit_jcc(p, .E, done_label)
+				mov_r64_m64(e, .RAX, .RAX, 24)
+				bind_label(p, done_label)
+			}
 		} else {
 			mov_r64_m64(e, .RAX, .RAX, 8)
 		}
@@ -2792,6 +3206,15 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_slice_expr(p, expr)
 
 	case .Field, .Index:
+		if expr.kind == .Index && types.kind_of(&p.m.program.types, expr.left.type) == .Map {
+			if expr.or_index == 1 {
+				emit_map_index_found(p, expr)
+			} else {
+				emit_map_index_value(p, expr)
+				emit_load_at_rax(p, expr.type)
+			}
+			break
+		}
 		emit_lvalue_addr(p, expr)
 		emit_load_at_rax(p, expr.type)
 
@@ -2820,6 +3243,23 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		mov_r64_m64(e, .RAX, .RAX, 16)
 
 	case .Clear:
+		if expr.or_index == 1 {
+			emit_map_delete_key(p, expr)
+			break
+		}
+		if types.kind_of(&p.m.program.types, expr.left.type) == .Map {
+			emit_lvalue_addr(p, expr.left)
+			mov_r64_r64(e, .RCX, .RAX)
+			mov_r64_m64(e, .RAX, .RCX, 0)
+			done_label := new_label(p)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, done_label)
+			xor_r32_r32(e, .RDX, .RDX)
+			mov_m64_r64(e, .RAX, 8, .RDX)
+			mov_m64_r64(e, .RAX, 24, .RDX)
+			bind_label(p, done_label)
+			break
+		}
 		emit_lvalue_addr(p, expr.left)
 		mov_r64_r64(e, .RCX, .RAX)
 		xor_r32_r32(e, .RAX, .RAX)
@@ -3361,7 +3801,9 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 
 	case .Assign:
 		// Compute target address once, keep it on the stack, then evaluate RHS.
-		if types.is_simd(&p.m.program.types, stmt.lhs.type) && stmt.assign_op != .Set {
+		if stmt.lhs.kind == .Index && types.kind_of(&p.m.program.types, stmt.lhs.left.type) == .Map {
+			emit_map_insert(p, stmt.lhs, stmt.expr)
+		} else if types.is_simd(&p.m.program.types, stmt.lhs.type) && stmt.assign_op != .Set {
 			op := checked.Binary_Op.Add
 			#partial switch stmt.assign_op {
 			case .Add: op = .Add

@@ -1154,7 +1154,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	kind := types.kind_of(env.tt, expected)
 	if e.kind == .Nil_Literal {
 		#partial switch kind {
-		case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure, .Rawptr, .Union:
+		case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure, .Rawptr, .Union, .Map:
 			// Destination bytes are already zero; no runtime init descriptor is needed.
 			return true
 		}
@@ -1543,7 +1543,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return true
 		}
 
-	case .Void, .Invalid, .Typeid, .Rawptr, .Any, .Dynamic, .Context:
+	case .Void, .Invalid, .Typeid, .Rawptr, .Any, .Dynamic, .Context, .Map:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
 	}
@@ -2406,6 +2406,17 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		return types.add_simd(tt, elem, lanes), true
 	}
+	if te.kind == .Map {
+		key, key_ok := resolve_type_expr(tt, te.key_elem, diags, label)
+		if !key_ok || key == types.INVALID || key == types.VOID {
+			return types.INVALID, false
+		}
+		value, value_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !value_ok || value == types.INVALID || value == types.VOID {
+			return types.INVALID, false
+		}
+		return types.add_map(tt, key, value), true
+	}
 	if te.kind == .Dynamic {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
 		if !elem_ok || elem == types.INVALID || elem == types.VOID {
@@ -3057,7 +3068,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				nil_side := left if left.kind == .Nil_Literal else right
 				other_side := right if left.kind == .Nil_Literal else left
 				other_kind := types.kind_of(&c.program.types, other_side.type)
-				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any {
+				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any && other_kind != .Map {
 					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
 					return nil
 				}
@@ -3094,6 +3105,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 		if !is_lvalue(operand) {
 			diag.add(c.diags, e.pos, "cannot take the address of this expression")
+			return nil
+		}
+		if operand.kind == .Index && types.kind_of(&c.program.types, operand.left.type) == .Map {
+			diag.add(c.diags, e.pos, "cannot take the address of a map element")
 			return nil
 		}
 		if operand.kind == .Index && types.kind_of(&c.program.types, operand.left.type) == .String {
@@ -3193,6 +3208,24 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		base_kind := types.kind_of(&c.program.types, base.type)
+		if base_kind == .Map {
+			index := check_expr(c, e.right, false)
+			if index == nil {
+				return nil
+			}
+			key_type := types.info_of(&c.program.types, base.type).key_elem
+			if !coerce_expr(c, index, key_type) {
+				diag.add(c.diags, e.right.pos, "map key has type %s, expected %s", type_name(&c.program.types, index.type), type_name(&c.program.types, key_type))
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Index
+			out.pos = e.pos
+			out.left = base
+			out.right = index
+			out.type = types.elem_of(&c.program.types, base.type)
+			return out
+		}
 		if base_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) == .Array {
 			base_kind = .Array
 		}
@@ -3864,8 +3897,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			tk := types.kind_of(&c.program.types, target)
-			if tk != .Slice && tk != .Dynamic {
-				diag.add(c.diags, e.pos, "'make' expects a slice or dynamic array type, got %s", type_name(&c.program.types, target))
+			if tk != .Slice && tk != .Dynamic && tk != .Map {
+				diag.add(c.diags, e.pos, "'make' expects a slice, dynamic array, or map type, got %s", type_name(&c.program.types, target))
+				return nil
+			}
+			if tk == .Map && len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'make' for a map takes no size arguments")
 				return nil
 			}
 			if tk == .Slice && len(e.args) < 2 {
@@ -3942,6 +3979,39 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.left = arg
 			return out
 		}
+		if callee_index < 0 && e.name == "delete_key" {
+			if len(e.args) != 2 {
+				diag.add(c.diags, e.pos, "'delete_key' expects exactly 2 arguments, got %d", len(e.args))
+				return nil
+			}
+			target := check_expr(c, e.args[0], false)
+			if target == nil {
+				return nil
+			}
+			if target.kind != .Address_Of || types.kind_of(&c.program.types, types.elem_of(&c.program.types, target.type)) != .Map {
+				diag.add(c.diags, e.args[0].pos, "'delete_key' expects a pointer to a map")
+				return nil
+			}
+			key := check_expr(c, e.args[1], false)
+			if key == nil {
+				return nil
+			}
+			map_type := types.elem_of(&c.program.types, target.type)
+			key_type := types.info_of(&c.program.types, map_type).key_elem
+			if !coerce_expr(c, key, key_type) {
+				diag.add(c.diags, e.args[1].pos, "map key has type %s, expected %s", type_name(&c.program.types, key.type), type_name(&c.program.types, key_type))
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Clear
+			out.or_index = 1
+			out.type = types.VOID
+			out.pos = e.pos
+			out.left = target.left
+			out.args = make([]^checked.Expr, 1)
+			out.args[0] = key
+			return out
+		}
 		if callee_index < 0 && (e.name == "append" || e.name == "pop" || e.name == "clear") {
 			if e.name == "append" && len(e.args) < 2 {
 				diag.add(c.diags, e.pos, "'append' expects at least 2 arguments, got %d", len(e.args))
@@ -3955,7 +4025,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if target == nil {
 				return nil
 			}
-			if target.kind != .Address_Of || types.kind_of(&c.program.types, types.elem_of(&c.program.types, target.type)) != .Dynamic {
+			if target.kind != .Address_Of || (types.kind_of(&c.program.types, types.elem_of(&c.program.types, target.type)) != .Dynamic && !(e.name == "clear" && types.kind_of(&c.program.types, types.elem_of(&c.program.types, target.type)) == .Map)) {
 				diag.add(c.diags, e.args[0].pos, "'%s' expects a pointer to a dynamic array", e.name)
 				return nil
 			}
@@ -4066,6 +4136,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.INT
 				out.pos = e.pos
 				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
+				return out
+			}
+			if arg_kind == .Map {
+				out := new_expr(c)
+				out.kind = .Len
+				out.type = types.INT
+				out.pos = e.pos
+				out.left = arg
 				return out
 			}
 			if arg_kind == .String || arg_kind == .Slice || arg_kind == .CString || arg_kind == .Dynamic {
@@ -4311,6 +4389,36 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 	}
 	if len(ast_list) == 0 {
 		diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got none", label, count)
+		return {}, false
+	}
+	if len(ast_list) == 1 && ast_list[0].kind == .Index {
+		probe := check_expr(c, ast_list[0], false)
+		if probe == nil {
+			return {}, false
+		}
+		if types.kind_of(&c.program.types, probe.left.type) == .Map {
+			if count != 2 {
+				diag.add(c.diags, pos, "%s mismatch: map index provides 2 values, got %d target(s)", label, count)
+				return {}, false
+			}
+			ok_probe := new_expr(c)
+			ok_probe.kind = .Index
+			ok_probe.pos = probe.pos
+			ok_probe.left = probe.left
+			ok_probe.right = probe.right
+			ok_probe.type = types.BOOL
+			ok_probe.or_index = 1
+			exprs := make([]^checked.Expr, 2)
+			exprs[0] = probe
+			exprs[1] = ok_probe
+			return Multi_RHS{exprs = exprs}, true
+		}
+		if count == 1 {
+			exprs := make([]^checked.Expr, 1)
+			exprs[0] = probe
+			return Multi_RHS{exprs = exprs}, true
+		}
+		diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got 1", label, count)
 		return {}, false
 	}
 	if len(ast_list) == 1 && (ast_list[0].kind == .Call || ast_list[0].kind == .Type_Assert) {
@@ -4651,6 +4759,43 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if lhs.kind == .Index && types.kind_of(&c.program.types, lhs.left.type) == .String {
 			diag.add(c.diags, stmt.lhs.pos, "cannot assign to a string element")
 			return nil, false
+		}
+		if lhs.kind == .Index && types.kind_of(&c.program.types, lhs.left.type) == .Map {
+			rhs := check_expr(c, stmt.expr, false)
+			if rhs == nil {
+				return nil, false
+			}
+			value_type := lhs.type
+			final_rhs := rhs
+			if stmt.assign_op != .Set {
+				bin := new_expr(c)
+				bin.kind = .Binary
+				bin.pos = stmt.pos
+				#partial switch stmt.assign_op {
+				case .Add: bin.binary_op = .Add
+				case .Sub: bin.binary_op = .Sub
+				case .Mul: bin.binary_op = .Mul
+				case .Quo: bin.binary_op = .Quo
+				case .Rem: bin.binary_op = .Rem
+				case .And: bin.binary_op = .And
+				case .Or: bin.binary_op = .Or
+				case .Xor: bin.binary_op = .Xor
+				case: bin.binary_op = .Add
+				}
+				bin.left = lhs
+				bin.right = rhs
+				bin.type = value_type
+				final_rhs = bin
+			}
+			if !coerce_expr(c, final_rhs, value_type) {
+				diag.add(c.diags, stmt.pos, "cannot assign value of type %s to map element of type %s", type_name(&c.program.types, final_rhs.type), type_name(&c.program.types, value_type))
+				return nil, false
+			}
+			s := new_stmt(c, .Assign, stmt.pos)
+			s.lhs = lhs
+			s.assign_op = .Set
+			s.expr = final_rhs
+			return s, true
 		}
 		rhs := check_expr(c, stmt.expr, false)
 		if rhs == nil {

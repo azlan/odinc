@@ -31,13 +31,15 @@ DYNAMIC :: ID(21)
 CONTEXT :: ID(22)
 FIRST_DYNAMIC :: ID(23)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map }
 
 Info :: struct {
 	kind: Kind,
 	size: int,
 	align: int,
-	elem: ID,       // Pointer and Array element type
+	elem: ID,       // Pointer and Array element type (Map: value type)
+	key_elem: ID,   // Map key type
+	map_entry: ID,  // Map entry struct type
 	array_len: int, // Array length
 	struct_index: int,
 	proc_index: int,
@@ -572,6 +574,50 @@ add_dynamic :: proc(t: ^Table, elem: ID) -> ID {
 		align = 8,
 		elem = elem,
 		name = dyn_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+add_map :: proc(t: ^Table, key: ID, value: ID) -> ID {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
+		if t.infos[i].kind == .Map && t.infos[i].key_elem == key && t.infos[i].elem == value {
+			return ID(i)
+		}
+	}
+	kinfo := info_of(t, key)
+	vinfo := info_of(t, value)
+	value_off := (kinfo.size + vinfo.align - 1) / vinfo.align * vinfo.align if vinfo.align > 0 else kinfo.size
+	used_off := value_off + vinfo.size
+	max_align := kinfo.align
+	if vinfo.align > max_align {
+		max_align = vinfo.align
+	}
+	if max_align < 1 {
+		max_align = 1
+	}
+	entry_size := (used_off + 1 + max_align - 1) / max_align * max_align
+	entry := add_struct_placeholder(t, "map_entry")
+	edata := struct_data(t, entry)
+	edata.fields = make([dynamic]Field, 0, 3)
+	append(&edata.fields, Field{name = "key", type = key, offset = 0})
+	append(&edata.fields, Field{name = "value", type = value, offset = value_off})
+	append(&edata.fields, Field{name = "used", type = BOOL, offset = used_off})
+	edata.size = entry_size
+	edata.align = max_align
+	edata.complete = true
+	einfo2 := info_of(t, entry)
+	einfo2.size = entry_size
+	einfo2.align = max_align
+	map_name := fmt.aprintf("map[%s]%s", kinfo.name, vinfo.name)
+	append(&t.infos, Info{
+		kind = .Map,
+		size = 8,
+		align = 8,
+		elem = value,
+		key_elem = key,
+		map_entry = entry,
+		name = map_name,
 		owns_name = true,
 	})
 	return ID(len(t.infos) - 1)
