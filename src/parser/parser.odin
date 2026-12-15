@@ -26,6 +26,7 @@ Parser :: struct {
 	nested_enums: [dynamic]ast.Enum_Decl,
 	nested_unions: [dynamic]ast.Union_Decl,
 	nested_distincts: [dynamic]ast.Distinct_Decl,
+	nested_globals: [dynamic]ast.Global_Decl,
 	nested_bit_sets: [dynamic]ast.Bit_Set_Decl,
 	nested_simd_types: [dynamic]ast.Simd_Decl,
 	nested_counter: int,
@@ -222,6 +223,21 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			return nil, false
 		}
 		if text_of(file, simd_tok) == "type" {
+			if peek(p).kind == .LParen {
+				advance(p)
+				operand, operand_ok := parse_expr_nested(p, file)
+				if !operand_ok {
+					return nil, false
+				}
+				if _, close_ok := expect(p, .RParen); !close_ok {
+					ast.destroy_expr(operand)
+					return nil, false
+				}
+				tnode := new_type_expr(p, .Type_Of_Expr, tok.pos)
+				tnode.name = "type_of"
+				tnode.array_len_expr = operand
+				return tnode, true
+			}
 			return parse_type_expr(p, file)
 		}
 		if text_of(file, simd_tok) != "simd" {
@@ -1392,6 +1408,14 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 						fail(&p, peek(&p), "expected a foreign procedure declaration")
 						break
 					}
+					if is_foreign_var_ahead(&p, file) {
+						fgd: ast.Global_Decl
+						if !parse_foreign_var(&p, file, &fgd) {
+							break
+						}
+						append(&globals, fgd)
+						continue
+					}
 					fpd, fpd_ok := parse_proc(&p, file, true)
 					if !fpd_ok {
 						break
@@ -1443,6 +1467,14 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 				if peek(&p).kind != .Ident {
 					fail(&p, peek(&p), "expected a foreign procedure declaration")
 					break
+				}
+				if is_foreign_var_ahead(&p, file) {
+					fgd2: ast.Global_Decl
+					if !parse_foreign_var(&p, file, &fgd2) {
+						break
+					}
+					append(&globals, fgd2)
+					continue
 				}
 				fpd, fpd_ok := parse_proc(&p, file, true)
 				if !fpd_ok {
@@ -1535,6 +1567,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 					break
 				}
 				append(&bit_sets, bd)
+			} else if third.kind == .Ident && text_of(file, third) == "bit_field" {
+				bfd, bfd_ok := parse_bitfield_decl(&p, file)
+				if !bfd_ok {
+					break
+				}
+				append(&structs, bfd)
 			} else if third.kind == .Kw_Union {
 				ud, ud_ok := parse_union_decl(&p, file)
 				if !ud_ok {
@@ -1611,6 +1649,10 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 		append(&simd_types, ns2)
 	}
 	delete(p.nested_simd_types)
+	for ng2 in p.nested_globals {
+		append(&globals, ng2)
+	}
+	delete(p.nested_globals)
 	f.procs = procs[:]
 	f.consts = consts[:]
 	f.globals = globals[:]
@@ -1847,7 +1889,7 @@ scan_matching :: proc(p: ^Parser, start: int, open_kind, close_kind: lexer.Token
 }
 
 @(private)
-scan_type_tokens :: proc(p: ^Parser, start: int) -> int {
+scan_type_tokens :: proc(p: ^Parser, file: ^source.File, start: int) -> int {
 	i := start
 	if i >= len(p.tokens) {
 		return i
@@ -1857,21 +1899,26 @@ scan_type_tokens :: proc(p: ^Parser, start: int) -> int {
 		return i + 2
 	}
 	if k == .Caret {
-		return scan_type_tokens(p, i + 1)
+		return scan_type_tokens(p, file, i + 1)
 	}
 	if k == .LBracket {
 		j := scan_matching(p, i, .LBracket, .RBracket) + 1
-		return scan_type_tokens(p, j)
+		return scan_type_tokens(p, file, j)
 	}
 	if k == .Hash {
 		i += 1
+		is_type_dir := false
 		if i < len(p.tokens) && p.tokens[i].kind == .Ident {
+			is_type_dir = text_of(file, p.tokens[i]) == "type"
 			i += 1
 		}
 		if i < len(p.tokens) && p.tokens[i].kind == .LParen {
 			i = scan_matching(p, i, .LParen, .RParen) + 1
 		}
-		return scan_type_tokens(p, i)
+		if is_type_dir {
+			return i
+		}
+		return scan_type_tokens(p, file, i)
 	}
 	if k == .Kw_Proc {
 		i += 1
@@ -1883,12 +1930,15 @@ scan_type_tokens :: proc(p: ^Parser, start: int) -> int {
 			if i < len(p.tokens) && p.tokens[i].kind == .LParen {
 				i = scan_matching(p, i, .LParen, .RParen) + 1
 			} else {
-				i = scan_type_tokens(p, i)
+				i = scan_type_tokens(p, file, i)
 			}
 		}
 		return i
 	}
 	if k == .Ident {
+		if text_of(file, p.tokens[i]) == "type_of" && i + 1 < len(p.tokens) && p.tokens[i + 1].kind == .LParen {
+			return scan_matching(p, i + 1, .LParen, .RParen) + 1
+		}
 		i += 1
 		if i + 1 < len(p.tokens) && p.tokens[i].kind == .Dot && p.tokens[i + 1].kind == .Ident {
 			i += 2
@@ -1942,7 +1992,7 @@ looks_like_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> bool {
 		if i < len(p.tokens) && p.tokens[i].kind == .LParen {
 			i = scan_matching(p, i, .LParen, .RParen) + 1
 		} else {
-			i = scan_type_tokens(p, i)
+			i = scan_type_tokens(p, file, i)
 		}
 	}
 	if i >= len(p.tokens) {
@@ -2150,6 +2200,53 @@ bit_set_const_ahead :: proc(p: ^Parser, file: ^source.File) -> bool {
 		return false
 	}
 	return p.tokens[close_idx + 1].kind == .LBrace
+}
+
+@(private)
+parse_foreign_var :: proc(p: ^Parser, file: ^source.File, gd: ^ast.Global_Decl) -> bool {
+	name_tok := advance(p)
+	gd.name = text_of(file, name_tok)
+	gd.name_pos = name_tok.pos
+	gd.pos = name_tok.pos
+	if _, colon_ok := expect(p, .Colon); !colon_ok {
+		return false
+	}
+	te, te_ok := parse_type_expr(p, file)
+	if !te_ok {
+		return false
+	}
+	gd.type_expr = te
+	if peek(p).kind == .Comma {
+		advance(p)
+	}
+	return true
+}
+
+@(private)
+is_foreign_var_ahead :: proc(p: ^Parser, file: ^source.File) -> bool {
+	_ = file
+	return peek(p).kind == .Ident && p.at + 1 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon
+}
+
+@(private)
+parse_bitfield_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Decl, ok: bool) {
+	name_tok := advance(p)
+	sd.name = text_of(file, name_tok)
+	sd.name_pos = name_tok.pos
+	sd.pos = name_tok.pos
+	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return sd, false }
+	te, te_ok := parse_type_expr(p, file)
+	if !te_ok { return sd, false }
+	if te.kind != .Anonymous_Struct {
+		fail(p, peek(p), "expected bit_field body")
+		return sd, false
+	}
+	fields_copy := make([dynamic]ast.Param, 0, len(te.anon_fields))
+	for f in te.anon_fields {
+		append(&fields_copy, f)
+	}
+	sd.fields = fields_copy[:]
+	return sd, true
 }
 
 @(private)
@@ -2890,6 +2987,12 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			append(&p.nested_simd_types, sd2)
 			return new_stmt(p, .Block, tok.pos), true
 		}
+		if third_kind == .Ident && text_of(file, p.tokens[p.at + 2]) == "bit_field" {
+			bfd2, bfd2_ok := parse_bitfield_decl(p, file)
+			if !bfd2_ok { return nil, false }
+			append(&p.nested_structs, bfd2)
+			return new_stmt(p, .Block, tok.pos), true
+		}
 		if third_kind == .Ident && text_of(file, p.tokens[p.at + 2]) == "bit_set" && !bit_set_const_ahead(p, file) {
 			bd, bd_ok := parse_bit_set_decl(p, file)
 			if !bd_ok { return nil, false }
@@ -2919,6 +3022,14 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			if peek(p).kind != .Ident {
 				fail(p, peek(p), "expected a foreign procedure declaration")
 				return nil, false
+			}
+			if is_foreign_var_ahead(p, file) {
+				fgd3: ast.Global_Decl
+				if !parse_foreign_var(p, file, &fgd3) {
+					return nil, false
+				}
+				append(&p.nested_globals, fgd3)
+				continue
 			}
 			fpd2, fpd2_ok := parse_proc(p, file, true)
 			if !fpd2_ok {
@@ -3117,6 +3228,7 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	}
 
 	has_initializer := true
+	uninit_count := 0
 	#partial switch peek(p).kind {
 	case .Colon_Equals:
 		advance(p)
@@ -3137,6 +3249,14 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 				advance(p)
 				advance(p)
 				has_initializer = false
+				uninit_count = 1
+				for peek(p).kind == .Comma && p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus && p.tokens[p.at + 3].kind == .Minus {
+					advance(p)
+					advance(p)
+					advance(p)
+					advance(p)
+					uninit_count += 1
+				}
 			}
 		} else {
 			has_initializer = false
@@ -3149,6 +3269,16 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	multi_names := len(name_toks) > 1
 	delete(name_toks)
 
+	if uninit_count > 1 {
+		list := make([dynamic]^ast.Expr, 0, uninit_count)
+		for i in 0 ..< uninit_count {
+			ue := new(ast.Expr)
+			ue^ = ast.Expr{kind = .Uninitialized, pos = s.name_pos}
+			append(&list, ue)
+		}
+		s.exprs = list[:]
+		return s, true
+	}
 	if !has_initializer {
 		return s, true
 	}
@@ -3959,6 +4089,15 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 @(private)
 parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	tok := peek(p)
+	if tok.kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus {
+		advance(p)
+		advance(p)
+		advance(p)
+		node := new(ast.Expr)
+		node^ = ast.Expr{kind = .Uninitialized, pos = tok.pos}
+		return node, true
+	}
+
 	if tok.kind == .Minus || tok.kind == .Bang || tok.kind == .Tilde || tok.kind == .Amp {
 		advance(p)
 		operand, operand_ok := parse_unary_no_postfix(p, file)
@@ -3985,6 +4124,15 @@ parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bo
 @(private)
 parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	tok := peek(p)
+	if tok.kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus {
+		advance(p)
+		advance(p)
+		advance(p)
+		node := new(ast.Expr)
+		node^ = ast.Expr{kind = .Uninitialized, pos = tok.pos}
+		return node, true
+	}
+
 	if tok.kind == .Plus {
 		advance(p)
 		return parse_unary(p, file)
@@ -4921,7 +5069,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .LParen:
 		{
-			type_end := scan_type_tokens(p, p.at + 1)
+			type_end := scan_type_tokens(p, file, p.at + 1)
 			is_cast := false
 			if type_end + 1 < len(p.tokens) && p.tokens[type_end].kind == .RParen {
 				first_kind := p.tokens[p.at + 1].kind

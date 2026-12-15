@@ -275,6 +275,10 @@ skip_trivia :: proc(l: ^Lexer) {
 			}
 			continue
 		}
+		if c == '\\' && l.pos + 1 < len(text) && (text[l.pos + 1] == '\n' || text[l.pos + 1] == '\r') {
+			l.pos += 1
+			continue
+		}
 		if c == '/' && l.pos + 1 < len(text) && text[l.pos + 1] == '/' {
 			l.pos += 2
 			for l.pos < len(text) && text[l.pos] != '\n' {

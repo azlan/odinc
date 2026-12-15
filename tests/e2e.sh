@@ -4518,6 +4518,31 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run bitfield_uninitialized_foreign_vars 42 'package main
+BF :: bit_field i32 {
+	lo: u16 | 16,
+	hi: u16 | 16,
+}
+foreign libc {
+	ext_var: int,
+	ext_fn :: proc() -> int ---
+}
+main :: proc() -> int {
+	spike_ranks, kept_ranks: [3]int = ---, ---
+	_ = spike_ranks
+	_ = kept_ranks
+	b: BF
+	b.lo = 7
+	b.hi = 9
+	if b.lo != 7 { return 1 }
+	if b.hi != 9 { return 2 }
+	x: int = ---
+	if x != 0 { return 3 }
+	ext_var = 5
+	if ext_var != 5 { return 4 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

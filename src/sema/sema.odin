@@ -3930,6 +3930,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 	}
 
+	case .Uninitialized:
+		out := new_expr(c)
+		out.kind = .Int_Literal
+		out.pos = e.pos
+		out.type = c.expected_type if c.expected_type != types.INVALID else types.INT
+		out.int_value = 0
+		return out
+
 	case .Panic:
 		msg := check_expr(c, e.left, false)
 		if msg == nil {
@@ -6430,6 +6438,19 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				declared_type = t
 			}
 			uninitialized := stmt.expr == nil && stmt.exprs == nil
+			if !uninitialized && declared_type != types.INVALID {
+				if stmt.expr != nil && stmt.expr.kind == .Uninitialized {
+					uninitialized = true
+				} else if stmt.exprs != nil && len(stmt.exprs) > 0 {
+					uninitialized = true
+					for ue in stmt.exprs {
+						if ue.kind != .Uninitialized {
+							uninitialized = false
+							break
+						}
+					}
+				}
+			}
 			if uninitialized && (stmt.type_expr == nil || declared_type == types.INVALID || declared_type == types.VOID) {
 				diag.add(c.diags, stmt.pos, "variable declaration without initializer requires a type")
 				return nil, false
@@ -6465,7 +6486,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				return s, true
 			}
 			saved_expected := c.expected_type
-			c.expected_type = types.INVALID
+			c.expected_type = declared_type if (declared_type != types.INVALID && !(stmt.type_expr != nil && stmt.type_expr.array_len_name == "?")) else types.INVALID
 			if stmt.expr != nil && declared_type != types.INVALID {
 				convert_brace_literal(c, stmt.expr, declared_type)
 			}
@@ -6531,7 +6552,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.name)
 			return nil, false
 		}
-		if stmt.expr == nil {
+		if stmt.expr == nil || (stmt.expr.kind == .Uninitialized && declared_type != types.INVALID) {
 			if stmt.type_expr == nil || declared_type == types.INVALID || declared_type == types.VOID {
 				diag.add(c.diags, stmt.pos, "variable declaration without initializer requires a type")
 				return nil, false
@@ -6546,7 +6567,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			return s, true
 		}
 		saved_expected2 := c.expected_type
-		c.expected_type = types.INVALID
+		c.expected_type = declared_type if (declared_type != types.INVALID && !(stmt.type_expr != nil && stmt.type_expr.array_len_name == "?")) else types.INVALID
 		if declared_type != types.INVALID {
 			convert_brace_literal(c, stmt.expr, declared_type)
 		}
