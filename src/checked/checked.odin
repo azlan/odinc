@@ -22,6 +22,7 @@ Expr :: struct {
 	bool_value: bool,
 	string_bytes: []u8,
 	loc_proc: string,
+	label: string,
 	local: int,
 	global: int,
 	field_offset: int,

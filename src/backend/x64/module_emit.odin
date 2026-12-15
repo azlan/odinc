@@ -3657,13 +3657,25 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					emit_or_return_error(p, left_call.type, expr.or_index, err_temp_off_b)
 				} else if expr.kind == .Or_Break {
 					assert(len(p.loops) > 0)
-					target_b := p.loops[len(p.loops) - 1]
+					tb_idx := len(p.loops) - 1
+					if expr.label != "" {
+						for ti_b := len(p.loops) - 1; ti_b >= 0; ti_b -= 1 {
+							if p.loops[ti_b].label == expr.label { tb_idx = ti_b; break }
+						}
+					}
+					target_b := p.loops[tb_idx]
 					emit_defers_above(p, target_b.defer_mark)
 					emit_jmp(p, target_b.break_label)
 				} else {
 					idx_b := len(p.loops) - 1
-					for idx_b >= 0 && p.loops[idx_b].is_switch {
-						idx_b -= 1
+					if expr.label != "" {
+						for ti_b2 := len(p.loops) - 1; ti_b2 >= 0; ti_b2 -= 1 {
+							if !p.loops[ti_b2].is_switch && p.loops[ti_b2].label == expr.label { idx_b = ti_b2; break }
+						}
+					} else {
+						for idx_b >= 0 && p.loops[idx_b].is_switch {
+							idx_b -= 1
+						}
 					}
 					assert(idx_b >= 0)
 					target_b2 := p.loops[idx_b]
@@ -3729,13 +3741,25 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				emit_or_return_error(p, err_type, expr.or_index, err_temp_off)
 			} else if expr.kind == .Or_Break {
 				assert(len(p.loops) > 0)
-				target := p.loops[len(p.loops) - 1]
+				t_idx := len(p.loops) - 1
+				if expr.label != "" {
+					for ti_c := len(p.loops) - 1; ti_c >= 0; ti_c -= 1 {
+						if p.loops[ti_c].label == expr.label { t_idx = ti_c; break }
+					}
+				}
+				target := p.loops[t_idx]
 				emit_defers_above(p, target.defer_mark)
 				emit_jmp(p, target.break_label)
 			} else {
 				idx := len(p.loops) - 1
-				for idx >= 0 && p.loops[idx].is_switch {
-					idx -= 1
+				if expr.label != "" {
+					for ti_c2 := len(p.loops) - 1; ti_c2 >= 0; ti_c2 -= 1 {
+						if !p.loops[ti_c2].is_switch && p.loops[ti_c2].label == expr.label { idx = ti_c2; break }
+					}
+				} else {
+					for idx >= 0 && p.loops[idx].is_switch {
+						idx -= 1
+					}
 				}
 				assert(idx >= 0)
 				target := p.loops[idx]

@@ -8100,6 +8100,16 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 		return out
 
 	case .Or_Return, .Or_Break, .Or_Continue:
+		if e.kind != .Or_Return && e.name != "" {
+			if e.kind == .Or_Break && !find_label_in(c.break_labels, e.name) {
+				diag.add(c.diags, e.pos, "unknown loop label '%s'", e.name)
+				return nil
+			}
+			if e.kind == .Or_Continue && !find_label_in(c.loop_labels, e.name) {
+				diag.add(c.diags, e.pos, "unknown loop label '%s'", e.name)
+				return nil
+			}
+		}
 		left := check_expr_impl(c, e.left, false, true)
 		if left == nil {
 			return nil
@@ -8130,6 +8140,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 				out_b.kind = .Or_Return if e.kind == .Or_Return else (.Or_Break if e.kind == .Or_Break else .Or_Continue)
 				out_b.pos = e.pos
 				out_b.left = left
+				out_b.label = e.name
 				out_b.type = types.VOID
 				out_b.or_index = err_index_b
 				return out_b
@@ -8203,6 +8214,7 @@ diag.add(c.diags, e.pos, "'or_return' error type %s is not returned by the enclo
 		out.kind = .Or_Return if e.kind == .Or_Return else (.Or_Break if e.kind == .Or_Break else .Or_Continue)
 		out.pos = e.pos
 		out.left = left
+		out.label = e.name
 		out.type = value_type
 		out.or_index = err_index
 		return out

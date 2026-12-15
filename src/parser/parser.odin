@@ -5475,6 +5475,13 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			advance(p)
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Or_Break, pos = tok.pos, left = base}
+			if peek(p).kind == .Ident {
+				ob_line, _ := source.location(file, tok.pos)
+				lb_line, _ := source.location(file, peek(p).pos)
+				if lb_line == ob_line {
+					node.name = text_of(file, advance(p))
+				}
+			}
 			base = node
 			continue
 		}
@@ -5482,6 +5489,13 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			advance(p)
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Or_Continue, pos = tok.pos, left = base}
+			if peek(p).kind == .Ident {
+				oc_line, _ := source.location(file, tok.pos)
+				lc_line, _ := source.location(file, peek(p).pos)
+				if lc_line == oc_line {
+					node.name = text_of(file, advance(p))
+				}
+			}
 			base = node
 			continue
 		}
