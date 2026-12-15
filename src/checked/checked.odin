@@ -9,7 +9,7 @@ Unary_Op :: enum { Neg, Not }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
 
-Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, Nil_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal, Conversion, Assert, Panic, Transmute }
+Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, Nil_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal, Conversion, Assert, Panic, Transmute, Proc_Value }
 
 Expr :: struct {
 	kind: Expr_Kind,
@@ -93,7 +93,7 @@ Procedure :: struct {
 	exprs: [dynamic]^Expr,
 }
 
-Global_Init_Kind :: enum { String, CString, Pointer, Slice }
+Global_Init_Kind :: enum { String, CString, Pointer, Slice, Proc_Value }
 
 // Runtime initialization work for a global that cannot be represented purely by
 // bytes in .data (string/cstring leaves, pointers to globals, and slices over

@@ -23,7 +23,7 @@ U32     :: ID(14)
 U64     :: ID(15)
 FIRST_DYNAMIC :: ID(16)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure }
 
 Info :: struct {
 	kind: Kind,
@@ -32,6 +32,7 @@ Info :: struct {
 	elem: ID,       // Pointer and Array element type
 	array_len: int, // Array length
 	struct_index: int,
+	proc_index: int,
 	name: string,
 	owns_name: bool,
 	is_enum: bool,
@@ -45,6 +46,12 @@ Field :: struct {
 	is_using: bool,
 }
 
+Proc_Data :: struct {
+	params: [dynamic]ID,
+	returns: [dynamic]ID,
+	is_variadic: bool,
+}
+
 Struct_Data :: struct {
 	fields: [dynamic]Field,
 	size: int,
@@ -55,6 +62,7 @@ Struct_Data :: struct {
 Table :: struct {
 	infos: [dynamic]Info,
 	structs: [dynamic]Struct_Data,
+	proc_types: [dynamic]Proc_Data,
 }
 
 table_init :: proc(t: ^Table) {
@@ -87,6 +95,11 @@ table_destroy :: proc(t: ^Table) {
 		delete(s.fields)
 	}
 	delete(t.structs)
+	for &pd in t.proc_types {
+		delete(pd.params)
+		delete(pd.returns)
+	}
+	delete(t.proc_types)
 	t^ = Table{}
 }
 
@@ -177,7 +190,7 @@ is_float :: proc(t: ^Table, id: ID) -> bool {
 
 find_named :: proc(t: ^Table, name: string) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if (t.infos[i].kind == .Struct || t.infos[i].is_enum || t.infos[i].is_distinct) && t.infos[i].name == name {
+		if (t.infos[i].kind == .Struct || t.infos[i].is_enum || t.infos[i].is_distinct || (t.infos[i].kind == .Procedure && t.infos[i].name != "proc")) && t.infos[i].name == name {
 			return ID(i)
 		}
 	}
@@ -205,6 +218,7 @@ add_distinct :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 		name = owned_name,
 		owns_name = true,
 		is_distinct = true,
+		proc_index = uinfo.proc_index,
 	})
 	return ID(len(t.infos) - 1)
 }
@@ -306,6 +320,69 @@ add_struct_placeholder :: proc(t: ^Table, name: string) -> ID {
 		owns_name = true,
 		align = 1,
 		struct_index = len(t.structs) - 1,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+add_named_proc_type :: proc(t: ^Table, name: string, proc_id: ID) -> ID {
+	name_copy := make([]u8, len(name))
+	copy(name_copy, name)
+	owned_name := string(name_copy)
+	pinfo := info_of(t, proc_id)
+	append(&t.infos, Info{
+		kind = .Procedure,
+		size = 8,
+		align = 8,
+		name = owned_name,
+		owns_name = true,
+		proc_index = pinfo.proc_index,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+proc_data :: proc(t: ^Table, id: ID) -> ^Proc_Data {
+	info := info_of(t, id)
+	assert(info.kind == .Procedure)
+	return &t.proc_types[info.proc_index]
+}
+
+is_proc_type :: proc(t: ^Table, id: ID) -> bool {
+	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Procedure
+}
+
+add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool) -> ID {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
+		if t.infos[i].kind != .Procedure {
+			continue
+		}
+		pd := &t.proc_types[t.infos[i].proc_index]
+		if pd.is_variadic != is_variadic || len(pd.params) != len(params) || len(pd.returns) != len(returns) {
+			continue
+		}
+		same := true
+		for v, j in params {
+			if pd.params[j] != v { same = false; break }
+		}
+		if !same { continue }
+		for v, j in returns {
+			if pd.returns[j] != v { same = false; break }
+		}
+		if same {
+			return ID(i)
+		}
+	}
+	pd_copy: Proc_Data
+	pd_copy.is_variadic = is_variadic
+	for v in params { append(&pd_copy.params, v) }
+	for v in returns { append(&pd_copy.returns, v) }
+	append(&t.proc_types, pd_copy)
+	append(&t.infos, Info{
+		kind = .Procedure,
+		size = 8,
+		align = 8,
+		name = "proc",
+		owns_name = false,
+		proc_index = len(t.proc_types) - 1,
 	})
 	return ID(len(t.infos) - 1)
 }

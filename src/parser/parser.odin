@@ -92,7 +92,109 @@ new_type_expr :: proc(p: ^Parser, kind: ast.Type_Expr_Kind, pos: int) -> ^ast.Ty
 }
 
 @(private)
+is_grouped_param_start :: proc(p: ^Parser) -> bool {
+	at := p.at
+	if at >= len(p.tokens) || p.tokens[at].kind != .Ident {
+		return false
+	}
+	at += 1
+	for at + 1 < len(p.tokens) && p.tokens[at].kind == .Comma && p.tokens[at + 1].kind == .Ident {
+		at += 2
+	}
+	return at < len(p.tokens) && p.tokens[at].kind == .Colon
+}
+
+@(private)
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
+	if peek(p).kind == .Kw_Proc {
+		tok := advance(p)
+		if _, open_ok := expect(p, .LParen); !open_ok {
+			return nil, false
+		}
+		params := make([dynamic]ast.Param, 0, 4)
+		is_variadic := false
+		if peek(p).kind != .RParen {
+			for {
+				if is_grouped_param_start(p) {
+					names := make([dynamic]lexer.Token, 0, 2)
+					append(&names, advance(p))
+					for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
+						advance(p)
+						append(&names, advance(p))
+					}
+					if _, colon_ok := expect(p, .Colon); !colon_ok {
+						delete(names)
+						delete(params)
+						return nil, false
+					}
+					if peek(p).kind == .Dot_Dot {
+						advance(p)
+						if _, type_ok := expect(p, .Ident); !type_ok {
+							delete(names)
+							delete(params)
+							return nil, false
+						}
+						is_variadic = true
+						delete(names)
+					} else {
+						type_expr, type_ok := parse_type_expr(p, file)
+						if !type_ok {
+							delete(names)
+							delete(params)
+							return nil, false
+						}
+						for nt in names {
+							append(&params, ast.Param{name = text_of(file, nt), name_pos = nt.pos, type_expr = type_expr})
+						}
+						delete(names)
+					}
+				} else {
+					pos := peek(p).pos
+					type_expr, type_ok := parse_type_expr(p, file)
+					if !type_ok {
+						delete(params)
+						return nil, false
+					}
+					append(&params, ast.Param{name = "", name_pos = pos, type_expr = type_expr})
+				}
+				if peek(p).kind == .Comma {
+					advance(p)
+					if peek(p).kind == .RParen {
+						break
+					}
+					continue
+				}
+				break
+			}
+		}
+		if _, close_ok := expect(p, .RParen); !close_ok {
+			delete(params)
+			return nil, false
+		}
+		node := new_type_expr(p, .Procedure, tok.pos)
+		node.proc_params = params[:]
+		node.proc_variadic = is_variadic
+		if _, arrow_ok := expect_opt(p, .Arrow); arrow_ok {
+			if peek(p).kind == .LParen {
+				returns, returns_ok := parse_return_list_params(p, file)
+				if !returns_ok {
+					delete(params)
+					return nil, false
+				}
+				node.proc_returns = returns
+			} else {
+				rt_expr, rt_ok := parse_type_expr(p, file)
+				if !rt_ok {
+					delete(params)
+					return nil, false
+				}
+				rets := make([dynamic]ast.Param, 0, 1)
+				append(&rets, ast.Param{name = "", name_pos = rt_expr.pos, type_expr = rt_expr})
+				node.proc_returns = rets[:]
+			}
+		}
+		return node, true
+	}
 	if peek(p).kind == .Caret {
 		tok := advance(p)
 		elem, elem_ok := parse_type_expr(p, file)
@@ -400,16 +502,18 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	structs := make([dynamic]ast.Struct_Decl, 0, 4)
 	enums := make([dynamic]ast.Enum_Decl, 0, 4)
 	distincts := make([dynamic]ast.Distinct_Decl, 0, 4)
+	proc_types := make([dynamic]ast.Proc_Type_Decl, 0, 4)
 	foreign_libs := make([dynamic]ast.Foreign_Lib, 0, 4)
 	imports := make([dynamic]ast.Import_Decl, 0, 4)
 
-	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, distincts: ^[dynamic]ast.Distinct_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
+	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, distincts: ^[dynamic]ast.Distinct_Decl, proc_types: ^[dynamic]ast.Proc_Type_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
 		f.procs = procs[:]
 		f.consts = consts[:]
 		f.globals = globals[:]
 		f.structs = structs[:]
 		f.enums = enums[:]
 		f.distincts = distincts[:]
+		f.proc_types = proc_types[:]
 		f.foreign_libs = foreign_libs[:]
 		f.imports = imports[:]
 		f.stmts_owned = p.owned_stmts[:]
@@ -419,12 +523,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if _, pkg_ok := expect(&p, .Kw_Package); !pkg_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	name_tok, name_ok := expect(&p, .Ident)
 	if !name_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.package_name = text_of(file, name_tok)
@@ -522,7 +626,13 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 		next := peek_next(&p)
 		if next.kind == .Colon_Colon {
 			third := p.tokens[p.at + 2] if p.at + 2 < len(p.tokens) else p.tokens[len(p.tokens) - 1]
-			if third.kind == .Kw_Proc {
+			if third.kind == .Kw_Proc && looks_like_proc_type_decl(&p) {
+				ptd, ptd_ok := parse_proc_type_decl(&p, file)
+				if !ptd_ok {
+					break
+				}
+				append(&proc_types, ptd)
+			} else if third.kind == .Kw_Proc {
 				top_proc, top_proc_ok := parse_proc(&p, file, false)
 				if !top_proc_ok {
 					break
@@ -570,7 +680,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if p.failed {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.procs = procs[:]
@@ -579,6 +689,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	f.structs = structs[:]
 	f.enums = enums[:]
 	f.distincts = distincts[:]
+	f.proc_types = proc_types[:]
 	f.foreign_libs = foreign_libs[:]
 	f.imports = imports[:]
 	f.stmts_owned = p.owned_stmts[:]
@@ -711,6 +822,114 @@ parse_enum_decl :: proc(p: ^Parser, file: ^source.File) -> (ed: ast.Enum_Decl, o
 	ed.fields = fields[:]
 	ed.end_pos = end_tok.pos
 	return ed, true
+}
+
+@(private)
+token_at :: proc(p: ^Parser, index: int) -> lexer.Token {
+	if index >= len(p.tokens) {
+		return p.tokens[len(p.tokens) - 1]
+	}
+	return p.tokens[index]
+}
+
+@(private)
+scan_matching :: proc(p: ^Parser, start: int, open_kind, close_kind: lexer.Token_Kind) -> int {
+	depth := 0
+	for i := start; i < len(p.tokens); i += 1 {
+		k := p.tokens[i].kind
+		if k == open_kind {
+			depth += 1
+		} else if k == close_kind {
+			depth -= 1
+			if depth == 0 {
+				return i
+			}
+		} else if k == .EOF {
+			return len(p.tokens) - 1
+		}
+	}
+	return len(p.tokens) - 1
+}
+
+@(private)
+scan_type_tokens :: proc(p: ^Parser, start: int) -> int {
+	i := start
+	if i >= len(p.tokens) {
+		return i
+	}
+	k := p.tokens[i].kind
+	if k == .Caret {
+		return scan_type_tokens(p, i + 1)
+	}
+	if k == .LBracket {
+		j := scan_matching(p, i, .LBracket, .RBracket) + 1
+		return scan_type_tokens(p, j)
+	}
+	if k == .Kw_Proc {
+		i += 1
+		if i < len(p.tokens) && p.tokens[i].kind == .LParen {
+			i = scan_matching(p, i, .LParen, .RParen) + 1
+		}
+		if i < len(p.tokens) && p.tokens[i].kind == .Arrow {
+			i += 1
+			if i < len(p.tokens) && p.tokens[i].kind == .LParen {
+				i = scan_matching(p, i, .LParen, .RParen) + 1
+			} else {
+				i = scan_type_tokens(p, i)
+			}
+		}
+		return i
+	}
+	if k == .Ident {
+		i += 1
+		if i + 1 < len(p.tokens) && p.tokens[i].kind == .Dot && p.tokens[i + 1].kind == .Ident {
+			i += 2
+		}
+		return i
+	}
+	return i + 1
+}
+
+@(private)
+looks_like_proc_type_decl :: proc(p: ^Parser) -> bool {
+	// At Ident; expect Ident :: proc ( ... ) [-> ...] followed by neither { nor ---.
+	i := p.at + 3
+	if i >= len(p.tokens) || p.tokens[i].kind != .LParen {
+		return false
+	}
+	i = scan_matching(p, i, .LParen, .RParen) + 1
+	if i < len(p.tokens) && p.tokens[i].kind == .Arrow {
+		i += 1
+		if i < len(p.tokens) && p.tokens[i].kind == .LParen {
+			i = scan_matching(p, i, .LParen, .RParen) + 1
+		} else {
+			i = scan_type_tokens(p, i)
+		}
+	}
+	if i >= len(p.tokens) {
+		return true
+	}
+	k := p.tokens[i].kind
+	if k == .LBrace {
+		return false
+	}
+	if k == .Minus && i + 2 < len(p.tokens) && p.tokens[i + 1].kind == .Minus && p.tokens[i + 2].kind == .Minus {
+		return false
+	}
+	return true
+}
+
+@(private)
+parse_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> (ptd: ast.Proc_Type_Decl, ok: bool) {
+	name_tok := advance(p)
+	ptd.name = text_of(file, name_tok)
+	ptd.name_pos = name_tok.pos
+	ptd.pos = name_tok.pos
+	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return ptd, false }
+	te, te_ok := parse_type_expr(p, file)
+	if !te_ok { return ptd, false }
+	ptd.type_expr = te
+	return ptd, true
 }
 
 @(private)
@@ -1813,20 +2032,6 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			continue
 		}
 		if base.kind == .Field && base.left != nil && base.left.kind == .Ident {
-			if tok.kind == .LParen {
-				pkg_name := base.left.name
-				free(base.left)
-				base.left = nil
-				base.kind = .Call
-				base.pkg = pkg_name
-				args, args_ok := parse_call_args(p, file)
-				if !args_ok {
-					ast.destroy_expr(base)
-					return nil, false
-				}
-				base.args = args
-				continue
-			}
 			if tok.kind == .LBrace && !p.suppress_struct_literal {
 				pkg_name := base.left.name
 				free(base.left)
@@ -1842,6 +2047,17 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				base.arg_names = arg_names
 				continue
 			}
+		}
+		if tok.kind == .LParen {
+			args, args_ok := parse_call_args(p, file)
+			if !args_ok {
+				ast.destroy_expr(base)
+				return nil, false
+			}
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Call, pos = tok.pos, left = base, args = args}
+			base = node
+			continue
 		}
 		if tok.kind == .LBracket {
 			advance(p)

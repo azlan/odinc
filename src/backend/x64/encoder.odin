@@ -266,6 +266,12 @@ call_rel32 :: proc(e: ^Emitter) -> int {
 	return off
 }
 
+// call r64 (indirect): FF /2.
+call_r64 :: proc(e: ^Emitter, reg: Reg) {
+	emit_rex_bits(e, false, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xFF, 0xD0 | (u8(reg) & 0x07))
+}
+
 // jmp rel32; returns the offset of the 32-bit displacement for patching.
 jmp_rel32 :: proc(e: ^Emitter) -> int {
 	append(&e.code, 0xE9)

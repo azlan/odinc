@@ -58,6 +58,7 @@ Module_Builder :: struct {
 	e: Emitter,
 	program: ^checked.Program,
 	call_fixups: [dynamic]Call_Fixup,
+	proc_value_fixups: [dynamic]Call_Fixup,
 	bounds_fixups: [dynamic]Bounds_Fixup,
 	relocations: [dynamic]elf.Relocation,
 	rodata: [dynamic]u8,
@@ -201,7 +202,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		mov_r32_r32(e, .RAX, .RAX)
 	case .Int, .I64, .U64:
 		// Already represented in a full 64-bit register word.
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure:
 	}
 }
 
@@ -222,7 +223,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure:
 		unreachable()
 	}
 }
@@ -259,7 +260,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure:
 		unreachable()
 	}
 }
@@ -613,7 +614,7 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		mark_eightbyte_class(classes, base + 8, .Integer)
 	case .F32, .F64:
 		mark_eightbyte_class(classes, base, .SSE)
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure:
 		mark_eightbyte_class(classes, base, .Integer)
 	case .Invalid, .Void:
 	}
@@ -765,10 +766,37 @@ emit_copy_rbp_to_rsp :: proc(e: ^Emitter, src_disp, rsp_disp: i32, size: int) {
 }
 
 @(private)
-emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
+emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	e := &p.m.e
 	tt := &p.m.program.types
-	callee_proc := &p.m.program.procs[callee]
+	callee := call_expr.callee
+	args := call_expr.args
+	is_indirect := callee < 0
+	callee_proc: ^checked.Procedure = nil
+	ret_type := types.VOID
+	callee_is_variadic := false
+	callee_param_count := 0
+	callee_multi := false
+	indirect_returns := make([dynamic]checked.Return_Info, 0, 0)
+	defer delete(indirect_returns)
+	if is_indirect {
+		pd := types.proc_data(tt, call_expr.left.type)
+		callee_is_variadic = pd.is_variadic
+		callee_param_count = len(pd.params)
+		callee_multi = len(pd.returns) > 1
+		if len(pd.returns) == 1 {
+			ret_type = pd.returns[0]
+		}
+		for rt in pd.returns {
+			append(&indirect_returns, checked.Return_Info{type = rt, local = -1})
+		}
+	} else {
+		callee_proc = &p.m.program.procs[callee]
+		ret_type = callee_proc.return_type
+		callee_is_variadic = callee_proc.is_variadic
+		callee_param_count = callee_proc.param_count
+		callee_multi = len(callee_proc.returns) > 1
+	}
 
 	arg_types := make([]types.ID, len(args))
 	defer delete(arg_types)
@@ -776,22 +804,34 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
 	promoted_f32 := make([]bool, len(args))
 	defer delete(promoted_f32)
 	for arg, i in args {
-		if callee_proc.is_variadic && i >= callee_proc.param_count && types.kind_of(tt, arg.type) == .F32 {
+		if callee_is_variadic && i >= callee_param_count && types.kind_of(tt, arg.type) == .F32 {
 			promoted_f32[i] = true
 			arg_types[i] = types.F64
 		} else {
 			arg_types[i] = arg.type
 		}
 	}
-	callee_multi := len(callee_proc.returns) > 1
-	layout := classify_arguments(tt, callee_proc.return_type, callee_multi, arg_types)
+	layout := classify_arguments(tt, ret_type, callee_multi, arg_types)
 	defer delete(layout.locations)
 
 	ret_temp_off := 0
 	if layout.uses_multi_out {
-		ret_temp_off = alloc_temp(p, return_buffer_size(tt, callee_proc.returns[:]))
+		if is_indirect {
+			ret_temp_off = alloc_temp(p, return_buffer_size(tt, indirect_returns[:]))
+		} else {
+			ret_temp_off = alloc_temp(p, return_buffer_size(tt, callee_proc.returns[:]))
+		}
 	} else if layout.uses_sret {
-		ret_temp_off = alloc_temp(p, types.size_of(tt, callee_proc.return_type))
+		ret_temp_off = alloc_temp(p, types.size_of(tt, ret_type))
+	}
+
+	target_temp_off := 0
+	if is_indirect {
+		// Evaluate and save the callee expression first; argument evaluation
+		// may clobber registers.
+		target_temp_off = alloc_temp(p, 8)
+		emit_expr(p, call_expr.left)
+		mov_m64_r64(e, .RBP, -i32(target_temp_off), .RAX)
 	}
 
 	// Evaluate all arguments left-to-right and stage each value in the frame.
@@ -894,7 +934,7 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
 	if layout.uses_sret || layout.uses_multi_out {
 		lea_r64_m64(e, ARG_REGS[0], .RBP, -i32(ret_temp_off))
 	}
-	if callee_proc.is_variadic {
+	if callee_is_variadic {
 		xmm_used := 0
 		for loc in layout.locations {
 			if loc.kind != .Register {
@@ -916,8 +956,14 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
 		mov_r32_imm32(e, .RAX, u32(xmm_used))
 	}
 
-	off := call_rel32(e)
-	if callee_proc.is_foreign {
+	off := 0
+	if is_indirect {
+		mov_r64_m64(e, .R11, .RBP, -i32(target_temp_off))
+		call_r64(e, .R11)
+	} else {
+		off = call_rel32(e)
+	}
+	if !is_indirect && callee_proc.is_foreign {
 		symbol := callee_proc.foreign_link_name
 		if symbol == "" {
 			symbol = callee_proc.name
@@ -929,7 +975,7 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
 			symbol = symbol,
 			addend = -4,
 		})
-	} else {
+	} else if !is_indirect {
 		append(&p.m.call_fixups, Call_Fixup{disp_offset = off, callee = callee})
 	}
 	if total_stack > 0 {
@@ -937,7 +983,7 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
 	}
 
 	if !layout.uses_multi_out && !layout.uses_sret {
-		call_ret_kind := types.kind_of(tt, callee_proc.return_type)
+		call_ret_kind := types.kind_of(tt, ret_type)
 		if is_int_scalar_kind(call_ret_kind) {
 			emit_normalize_rax(e, call_ret_kind)
 		}
@@ -950,7 +996,7 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
 	// Return values of aggregate type arrive in rax:rdx (or just rax for <=8
 	// bytes); materialize them in a frame temp so aggregate expressions evaluate
 	// to an address.
-	ret_kind := types.kind_of(tt, callee_proc.return_type)
+	ret_kind := types.kind_of(tt, ret_type)
 	if layout.uses_sret {
 		lea_r64_m64(e, .RAX, .RBP, -i32(ret_temp_off))
 	} else if ret_kind == .String || ret_kind == .Slice {
@@ -960,8 +1006,8 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) -> int {
 		mov_m64_r64(e, .RCX, 8, .RDX)
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	} else if ret_kind == .Struct || ret_kind == .Array {
-		size := types.size_of(tt, callee_proc.return_type)
-		classes, words := classify_aggregate(tt, callee_proc.return_type)
+		size := types.size_of(tt, ret_type)
+		classes, words := classify_aggregate(tt, ret_type)
 		temp_off := alloc_temp(p, size)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		int_index := 0
@@ -1063,7 +1109,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value:
 		unreachable()
 	}
 }
@@ -1601,7 +1647,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure:
 		unreachable()
 	}
 }
@@ -1657,7 +1703,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Nil_Literal:
 		nil_kind := types.kind_of(&p.m.program.types, expr.type)
 		switch nil_kind {
-		case .Pointer, .Multi_Pointer, .CString:
+		case .Pointer, .Multi_Pointer, .CString, .Procedure:
 			mov_r32_imm32(e, .RAX, 0)
 		case .String, .Slice:
 			temp_off := alloc_temp(p, 16)
@@ -1668,6 +1714,22 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct:
 			ud2(e)
+		}
+
+	case .Proc_Value:
+		callee_p := &p.m.program.procs[expr.callee]
+		if callee_p.is_foreign {
+			symbol := callee_p.foreign_link_name
+			if symbol == "" {
+				symbol = callee_p.name
+			}
+			off := lea_rax_rip(e)
+			append(&p.m.relocations, elf.Relocation{
+				offset = u64(off), kind = .PLT32, target = .Symbol, symbol = symbol, addend = -4,
+			})
+		} else {
+			off := lea_rax_rip(e)
+			append(&p.m.proc_value_fixups, Call_Fixup{disp_offset = off, callee = expr.callee})
 		}
 
 	case .String_Literal:
@@ -1794,7 +1856,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 
 	case .Call:
-		_ = emit_call(p, expr.callee, expr.args)
+		_ = emit_call(p, expr)
 
 	case .Conversion:
 		emit_conversion(p, expr)
@@ -1975,6 +2037,15 @@ emit_and_pop_defers :: proc(p: ^Proc_Builder, mark: int) {
 }
 
 @(private)
+call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> types.ID {
+	if e.callee >= 0 {
+		return p.m.program.procs[e.callee].returns[index].type
+	}
+	pd := types.proc_data(&p.m.program.types, e.left.type)
+	return pd.returns[index]
+}
+
+@(private)
 stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 	if len(exprs) != 1 {
 		return false
@@ -1983,7 +2054,10 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 	if e.kind != .Call {
 		return false
 	}
-	return len(p.m.program.procs[e.callee].returns) > 1
+	if e.callee >= 0 {
+		return len(p.m.program.procs[e.callee].returns) > 1
+	}
+	return len(types.proc_data(&p.m.program.types, e.left.type).returns) > 1
 }
 
 @(private)
@@ -2022,11 +2096,11 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 		} else if stmt_multi_call(p, stmt.exprs) {
 			call := stmt.exprs[0]
-			callee_proc := &p.m.program.procs[call.callee]
-			res_off := emit_call(p, call.callee, call.args)
+			res_off := emit_call(p, call)
 			cursor := 0
-			for ret, i in callee_proc.returns {
-				src_off := return_slot_offset(tt, ret.type, &cursor)
+			for i in 0 ..< len(stmt.locals) {
+				ret_type := call_return_type_at(p, call, i)
+				src_off := return_slot_offset(tt, ret_type, &cursor)
 				local_index := stmt.locals[i]
 				local_type := p.procedure.locals[local_index].type
 				emit_load_value_from_rbp(p, local_type, -i32(res_off) + i32(src_off))
@@ -2051,11 +2125,11 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		}
 		if stmt_multi_call(p, stmt.exprs) {
 			call := stmt.exprs[0]
-			callee_proc := &p.m.program.procs[call.callee]
-			res_off := emit_call(p, call.callee, call.args)
+			res_off := emit_call(p, call)
 			cursor := 0
-			for ret, i in callee_proc.returns {
-				src_off := return_slot_offset(tt, ret.type, &cursor)
+			for i in 0 ..< len(stmt.lhs_list) {
+				ret_type := call_return_type_at(p, call, i)
+				src_off := return_slot_offset(tt, ret_type, &cursor)
 				target_type := stmt.lhs_list[i].type
 				emit_load_value_from_rbp(p, target_type, -i32(res_off) + i32(src_off))
 				emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
@@ -2138,11 +2212,10 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			tt := &p.m.program.types
 			if stmt_multi_call(p, stmt.exprs) {
 				call := stmt.exprs[0]
-				callee_proc := &p.m.program.procs[call.callee]
-				res_off := emit_call(p, call.callee, call.args)
+				res_off := emit_call(p, call)
 				cursor := 0
 				for ret, i in p.procedure.returns {
-					src_off := return_slot_offset(tt, callee_proc.returns[i].type, &cursor)
+					src_off := return_slot_offset(tt, call_return_type_at(p, call, i), &cursor)
 					dst_off := p.return_offsets[i]
 					emit_load_value_from_rbp(p, ret.type, -i32(res_off) + i32(src_off))
 					emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), i32(dst_off))
@@ -2627,6 +2700,27 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 					})
 				}
 
+			case .Proc_Value:
+				callee_p := &m.program.procs[init.target]
+				if callee_p.is_foreign {
+					symbol := callee_p.foreign_link_name
+					if symbol == "" {
+						symbol = callee_p.name
+					}
+					lea_off := lea_rax_rip(&m.e)
+					append(&m.relocations, elf.Relocation{
+						offset = u64(lea_off), kind = .PLT32, target = .Symbol, symbol = symbol, addend = -4,
+					})
+				} else {
+					lea_off := lea_rax_rip(&m.e)
+					append(&m.proc_value_fixups, Call_Fixup{disp_offset = lea_off, callee = init.target})
+				}
+				store_off := mov_rip_m64_r64(&m.e, .RAX)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(store_off), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[i] + init.offset) - 4,
+				})
+
 			case .Pointer:
 				lea_off := lea_rax_rip(&m.e)
 				append(&m.relocations, elf.Relocation{
@@ -2669,6 +2763,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	emitter_init(&m.e, 256)
 	defer emitter_destroy(&m.e)
 	defer delete(m.call_fixups)
+	defer delete(m.proc_value_fixups)
 	defer delete(m.bounds_fixups)
 	defer delete(m.relocations)
 	defer delete(m.rodata)
@@ -2772,6 +2867,10 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	}
 
 	for fix in m.call_fixups {
+		diff := offsets[fix.callee] - (fix.disp_offset + 4)
+		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+	for fix in m.proc_value_fixups {
 		diff := offsets[fix.callee] - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}

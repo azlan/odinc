@@ -2870,6 +2870,80 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run procedure_values 42 'package main
+add :: proc(a, b: int) -> int { return a + b }
+sub :: proc(a, b: int) -> int { return a - b }
+apply :: proc(f: proc(int, int) -> int, a, b: int) -> int { return f(a, b) }
+Op :: struct { f: proc(int, int) -> int }
+main :: proc() -> int {
+	f: proc(int, int) -> int = add
+	g := sub
+	if f(40, 2) != 42 { return 1 }
+	if g(44, 2) != 42 { return 2 }
+	if apply(f, 20, 22) != 42 { return 3 }
+	if apply(sub, 44, 2) != 42 { return 4 }
+	h := f
+	if h(1, 41) != 42 { return 5 }
+	o := Op{add}
+	if o.f(40, 2) != 42 { return 6 }
+	o.f = sub
+	if o.f(44, 2) != 42 { return 7 }
+	ops := [2]proc(int, int) -> int{add, sub}
+	if ops[0](1, 41) + ops[1](44, 2) != 84 { return 8 }
+	return 42
+}'
+
+build_and_run procedure_values_named_and_multi 42 'package main
+Op :: proc(int, int) -> int
+add :: proc(a, b: int) -> int { return a + b }
+divmod :: proc(n, d: int) -> (int, int) { return n / d, n % d }
+GF: Op = add
+main :: proc() -> int {
+	f: Op = add
+	if f(40, 2) != 42 { return 1 }
+	if GF(20, 22) != 42 { return 2 }
+	dm: proc(int, int) -> (int, int) = divmod
+	q, r := dm(100, 7)
+	if q != 14 || r != 2 { return 3 }
+	nf: proc(int) -> int = nil
+	if nf != nil { return 4 }
+	return 42
+}'
+
+build_and_run_output procedure_values_foreign 0 "foreign-value" 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+apply :: proc(f: proc(cstring) -> i32) -> i32 { return f("foreign-value") }
+main :: proc() {
+	if apply(puts) < 0 { puts("bad") }
+}'
+
+expect_reject procedure_call_non_callable "is not callable" 'package main
+main :: proc() -> int {
+	x := 1
+	return x()
+}'
+
+PKG_PROC="$TMP/pkg_proc_values"
+mkdir -p "$PKG_PROC/ops"
+cat > "$PKG_PROC/ops/ops.odin" <<'EOF'
+package ops
+Op :: proc(int, int) -> int
+add :: proc(a, b: int) -> int { return a + b }
+apply :: proc(f: Op, a, b: int) -> int { return f(a, b) }
+EOF
+cat > "$PKG_PROC/main.odin" <<'EOF'
+package main
+import "ops"
+main :: proc() -> int {
+	f: ops.Op = ops.add
+	if f(40, 2) != 42 { return 1 }
+	if ops.apply(ops.add, 20, 22) != 42 { return 2 }
+	return 42
+}
+EOF
+run_package_program package_procedure_values "$PKG_PROC" 42 ""
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

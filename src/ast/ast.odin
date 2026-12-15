@@ -5,7 +5,7 @@ Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, G
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
 Expr_Kind :: enum { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal }
 
-Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer }
+Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer, Procedure }
 Type_Expr :: struct {
 	kind: Type_Expr_Kind,
 	pos: int,
@@ -13,6 +13,9 @@ Type_Expr :: struct {
 	name: string,
 	elem: ^Type_Expr,
 	array_len: int,
+	proc_params: []Param,
+	proc_returns: []Param,
+	proc_variadic: bool,
 }
 
 Expr :: struct {
@@ -116,6 +119,13 @@ Enum_Decl :: struct {
 	end_pos: int,
 }
 
+Proc_Type_Decl :: struct {
+	name: string,
+	name_pos: int,
+	type_expr: ^Type_Expr,
+	pos: int,
+}
+
 Distinct_Decl :: struct {
 	name: string,
 	name_pos: int,
@@ -160,6 +170,7 @@ File :: struct {
 	structs: []Struct_Decl,
 	enums: []Enum_Decl,
 	distincts: []Distinct_Decl,
+	proc_types: []Proc_Type_Decl,
 	foreign_libs: []Foreign_Lib,
 	imports: []Import_Decl,
 	// Ownership lists for nodes allocated by the parser.
@@ -230,6 +241,10 @@ destroy_file :: proc(f: ^File) {
 	destroy_stmts(f.stmts_owned)
 	delete(f.stmts_owned)
 	for te in f.types_owned {
+		if te.kind == .Procedure {
+			delete(te.proc_params)
+			delete(te.proc_returns)
+		}
 		free(te)
 	}
 	delete(f.types_owned)
@@ -251,6 +266,15 @@ destroy_file :: proc(f: ^File) {
 		delete(sd.fields)
 	}
 	delete(f.structs)
+	for &ed in f.enums {
+		for &ef in ed.fields {
+			destroy_expr(ef.value)
+		}
+		delete(ed.fields)
+	}
+	delete(f.enums)
+	delete(f.distincts)
+	delete(f.proc_types)
 	delete(f.foreign_libs)
 	delete(f.imports)
 	for bytes in f.owned_bytes {

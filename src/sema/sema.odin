@@ -984,6 +984,13 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 
 	case .Nil_Literal:
 		return types.INVALID, false
+
+	case .Ident:
+		if env.program != nil {
+			if pi := find_proc(env.program, e.name); pi >= 0 {
+				return proc_type_id_for_checked_proc(env.tt, &env.program.procs[pi]), true
+			}
+		}
 	}
 
 	val, val_ok := const_eval_expr(env, e, false)
@@ -999,7 +1006,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	kind := types.kind_of(env.tt, expected)
 	if e.kind == .Nil_Literal {
 		#partial switch kind {
-		case .Pointer, .Multi_Pointer, .Slice, .String, .CString:
+		case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure:
 			// Destination bytes are already zero; no runtime init descriptor is needed.
 			return true
 		}
@@ -1220,6 +1227,28 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		})
 		return true
 
+	case .Procedure:
+		if e.kind != .Ident || env.program == nil {
+			diag.add(env.diags, e.pos, "procedure global initializer must be a procedure name")
+			return false
+		}
+		pi := find_proc(env.program, e.name)
+		if pi < 0 {
+			diag.add(env.diags, e.pos, "undeclared procedure '%s'", e.name)
+			return false
+		}
+		pt := proc_type_id_for_checked_proc(env.tt, &env.program.procs[pi])
+		if !same_proc_signature(env.tt, pt, expected) {
+			diag.add(env.diags, e.pos, "cannot initialize procedure field of type %s with value of type %s", type_name(env.tt, expected), type_name(env.tt, pt))
+			return false
+		}
+		append(inits, checked.Global_Init{
+			kind = .Proc_Value,
+			offset = base,
+			target = pi,
+		})
+		return true
+
 	case .Void, .Invalid:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
@@ -1248,6 +1277,86 @@ find_proc :: proc(program: ^checked.Program, name: string) -> int {
 		}
 	}
 	return -1
+}
+
+@(private)
+proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) -> types.ID {
+	params := make([dynamic]types.ID, 0, cp.param_count)
+	defer delete(params)
+	for i in 0 ..< cp.param_count {
+		append(&params, cp.locals[i].type)
+	}
+	returns := make([dynamic]types.ID, 0, len(cp.returns))
+	defer delete(returns)
+	for r in cp.returns {
+		append(&returns, r.type)
+	}
+	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic)
+}
+
+@(private)
+check_indirect_call :: proc(c: ^Checker, e: ^ast.Expr, callee_expr: ^checked.Expr, allow_multi: bool) -> ^checked.Expr {
+	if types.kind_of(&c.program.types, callee_expr.type) != .Procedure {
+		diag.add(c.diags, e.pos, "expression of type %s is not callable", type_name(&c.program.types, callee_expr.type))
+		return nil
+	}
+	pd := types.proc_data(&c.program.types, callee_expr.type)
+	if pd.is_variadic {
+		if len(e.args) < len(pd.params) {
+			diag.add(c.diags, e.pos, "procedure expects at least %d argument(s), got %d", len(pd.params), len(e.args))
+			return nil
+		}
+	} else if len(e.args) != len(pd.params) {
+		diag.add(c.diags, e.pos, "procedure expects %d argument(s), got %d", len(pd.params), len(e.args))
+		return nil
+	}
+	out := new_expr(c)
+	out.kind = .Call
+	out.pos = e.pos
+	out.callee = -1
+	out.left = callee_expr
+	if len(pd.returns) == 1 {
+		out.type = pd.returns[0]
+	} else if len(pd.returns) == 0 {
+		out.type = types.VOID
+	} else {
+		out.type = types.INVALID
+	}
+	if len(e.args) > 0 {
+		out.args = make([]^checked.Expr, len(e.args))
+	}
+	for arg, i in e.args {
+		checked_arg := check_expr(c, arg, false)
+		if checked_arg == nil {
+			return nil
+		}
+		if i < len(pd.params) {
+			if !coerce_expr(c, checked_arg, pd.params[i]) {
+				diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[i]))
+				return nil
+			}
+			out.args[i] = checked_arg
+			continue
+		}
+		if checked_arg.type == types.VOID || checked_arg.type == types.INVALID {
+			diag.add(c.diags, arg.pos, "variadic argument %d has no value", i + 1)
+			return nil
+		}
+		if checked_arg.kind == .String_Literal && checked_arg.type == types.STRING {
+			coerce_expr(c, checked_arg, types.CSTRING)
+		}
+		arg_kind := types.kind_of(&c.program.types, checked_arg.type)
+		if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Multi_Pointer && arg_kind != .Procedure {
+			diag.add(c.diags, arg.pos, "variadic argument %d has type %s; variadic arguments must be scalars or pointers", i + 1, type_name(&c.program.types, checked_arg.type))
+			return nil
+		}
+		out.args[i] = checked_arg
+	}
+	if len(pd.returns) > 1 && !allow_multi {
+		diag.add(c.diags, e.pos, "procedure returns %d values; cannot use multiple return values as a single expression", len(pd.returns))
+		return nil
+	}
+	return out
 }
 
 @(private)
@@ -1351,6 +1460,27 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 	if te == nil {
 		return types.VOID, true
 	}
+	if te.kind == .Procedure {
+		param_ids := make([dynamic]types.ID, 0, len(te.proc_params))
+		defer delete(param_ids)
+		for &param in te.proc_params {
+			pt, pt_ok := resolve_type_expr(tt, param.type_expr, diags, label)
+			if !pt_ok || pt == types.INVALID || pt == types.VOID {
+				return types.INVALID, false
+			}
+			append(&param_ids, pt)
+		}
+		return_ids := make([dynamic]types.ID, 0, len(te.proc_returns))
+		defer delete(return_ids)
+		for &ret in te.proc_returns {
+			rt, rt_ok := resolve_type_expr(tt, ret.type_expr, diags, label)
+			if !rt_ok || rt == types.INVALID || rt == types.VOID {
+				return types.INVALID, false
+			}
+			append(&return_ids, rt)
+		}
+		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic), true
+	}
 	if te.kind == .Pointer {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
 		if !elem_ok || elem == types.INVALID || elem == types.VOID {
@@ -1427,7 +1557,34 @@ negative_int_literal_magnitude :: proc(expr: ^checked.Expr) -> (u64, bool) {
 
 // Allow an untyped-style string literal to convert to cstring in typed contexts.
 @(private)
+same_proc_signature :: proc(tt: ^types.Table, a, b: types.ID) -> bool {
+	if types.kind_of(tt, a) != .Procedure || types.kind_of(tt, b) != .Procedure {
+		return false
+	}
+	pa := types.proc_data(tt, a)
+	pb := types.proc_data(tt, b)
+	if pa.is_variadic != pb.is_variadic || len(pa.params) != len(pb.params) || len(pa.returns) != len(pb.returns) {
+		return false
+	}
+	for v, i in pa.params {
+		if pb.params[i] != v {
+			return false
+		}
+	}
+	for v, i in pa.returns {
+		if pb.returns[i] != v {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
+	if types.kind_of(&c.program.types, want) == .Procedure && types.kind_of(&c.program.types, expr.type) == .Procedure && same_proc_signature(&c.program.types, expr.type, want) {
+		expr.type = want
+		return true
+	}
 	// &lvalue coerces ^T to [^]T when element types match.
 	if expr.kind == .Address_Of && types.kind_of(&c.program.types, want) == .Multi_Pointer && types.kind_of(&c.program.types, expr.type) == .Pointer {
 		if types.elem_of(&c.program.types, want) == types.elem_of(&c.program.types, expr.type) {
@@ -1438,7 +1595,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	tt := &c.program.types
 	if expr.kind == .Nil_Literal {
 		want_kind := types.kind_of(tt, want)
-		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString {
+		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure {
 			expr.type = want
 			return true
 		}
@@ -1656,9 +1813,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 
-		if find_proc(c.program, e.name) >= 0 {
-			diag.add(c.diags, e.pos, "procedure '%s' used as a value is not supported yet", e.name)
-			return nil
+		if pi := find_proc(c.program, e.name); pi >= 0 {
+			out := new_expr(c)
+			out.kind = .Proc_Value
+			out.pos = e.pos
+			out.callee = pi
+			out.type = proc_type_id_for_checked_proc(&c.program.types, &c.program.procs[pi])
+			return out
 		}
 
 		diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
@@ -1771,7 +1932,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				nil_side := left if left.kind == .Nil_Literal else right
 				other_side := right if left.kind == .Nil_Literal else left
 				other_kind := types.kind_of(&c.program.types, other_side.type)
-				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString {
+				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure {
 					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
 					return nil
 				}
@@ -1782,7 +1943,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -2089,6 +2250,32 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 
 	case .Call:
+		if e.left != nil {
+			callee_expr := check_expr(c, e.left, false)
+			if callee_expr == nil {
+				return nil
+			}
+			return check_indirect_call(c, e, callee_expr, allow_multi)
+		}
+		if scopes_lookup(&c.scopes, e.name) >= 0 {
+			li := scopes_lookup(&c.scopes, e.name)
+			callee_expr := new_expr(c)
+			callee_expr.kind = .Local
+			callee_expr.pos = e.pos
+			callee_expr.local = li
+			callee_expr.type = c.procedure.locals[li].type
+			return check_indirect_call(c, e, callee_expr, allow_multi)
+		}
+		if find_proc(c.program, e.name) < 0 {
+			if gi := find_global(c.program, e.name); gi >= 0 {
+				callee_expr := new_expr(c)
+				callee_expr.kind = .Global
+				callee_expr.pos = e.pos
+				callee_expr.global = gi
+				callee_expr.type = c.program.globals[gi].type
+				return check_indirect_call(c, e, callee_expr, allow_multi)
+			}
+		}
 		callee_index := find_proc(c.program, e.name)
 		if callee_index < 0 && (e.name == "size_of" || e.name == "align_of" || e.name == "offset_of") {
 			value, value_ok := eval_type_query_intrinsic(&c.program.types, e, c.diags)
@@ -2363,15 +2550,38 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 }
 
 @(private)
+call_return_count :: proc(c: ^Checker, e: ^checked.Expr) -> int {
+	if e == nil || e.kind != .Call {
+		return 1
+	}
+	if e.callee >= 0 {
+		return len(c.program.procs[e.callee].returns)
+	}
+	return len(types.proc_data(&c.program.types, e.left.type).returns)
+}
+
+@(private)
+call_return_type_at :: proc(c: ^Checker, e: ^checked.Expr, index: int) -> types.ID {
+	if e.callee >= 0 {
+		return c.program.procs[e.callee].returns[index].type
+	}
+	return types.proc_data(&c.program.types, e.left.type).returns[index]
+}
+
+@(private)
 Multi_RHS :: struct {
 	exprs: []^checked.Expr,
 	is_call_spread: bool,
 	callee: int,
+	return_types: []types.ID,
 }
 
 @(private)
 multi_rhs_value_type :: proc(c: ^Checker, rhs: Multi_RHS, index: int) -> types.ID {
 	if rhs.is_call_spread {
+		if rhs.return_types != nil {
+			return rhs.return_types[index]
+		}
 		return c.program.procs[rhs.callee].returns[index].type
 	}
 	return rhs.exprs[index].type
@@ -2403,10 +2613,7 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 		if checked_call == nil {
 			return {}, false
 		}
-		callee_count := 1
-		if checked_call.kind == .Call {
-			callee_count = len(c.program.procs[checked_call.callee].returns)
-		}
+		callee_count := call_return_count(c, checked_call)
 		if callee_count > 1 {
 			if callee_count != count {
 				diag.add(c.diags, pos, "%s mismatch: %d target(s) but procedure returns %d value(s)", label, count, callee_count)
@@ -2414,7 +2621,11 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 			}
 			exprs := make([]^checked.Expr, 1)
 			exprs[0] = checked_call
-			return Multi_RHS{exprs = exprs, is_call_spread = true, callee = checked_call.callee}, true
+			rt_types: []types.ID = nil
+			if checked_call.callee < 0 {
+				rt_types = types.proc_data(&c.program.types, checked_call.left.type).returns[:]
+			}
+			return Multi_RHS{exprs = exprs, is_call_spread = true, callee = checked_call.callee, return_types = rt_types}, true
 		}
 		if count != 1 {
 			diag.add(c.diags, pos, "%s mismatch: %d target(s) but expression provides 1 value", label, count)
@@ -2728,7 +2939,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			if ast_expr.kind == .Call {
 				expr = check_expr_impl(c, ast_expr, false, true)
 				if expr != nil && expr.kind == .Call {
-					callee_count := len(c.program.procs[expr.callee].returns)
+					callee_count := call_return_count(c, expr)
 					if callee_count > 1 {
 						diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns 1 value, call returns %d value(s)", callee_count)
 						return nil, false
@@ -2780,14 +2991,14 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 					return nil, false
 				}
 				if ce.kind == .Call {
-					callee_count := len(c.program.procs[ce.callee].returns)
+					callee_count := call_return_count(c, ce)
 					if callee_count > 1 {
 						if callee_count != nret {
 							diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), call returns %d value(s)", nret, callee_count)
 							return nil, false
 						}
 						for ret, i in returns {
-							rt := c.program.procs[ce.callee].returns[i].type
+							rt := call_return_type_at(c, ce, i)
 							if rt != ret.type {
 								diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, rt), type_name(&c.program.types, ret.type))
 								return nil, false
@@ -3158,6 +3369,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			valid = false
 		}
 	}
+	for &ptd in file.proc_types {
+		if !register_top_name(&names, ptd.name, ptd.name_pos, diags) {
+			valid = false
+		}
+	}
 	if !valid {
 		checked.destroy_program(&program)
 		return {}, false
@@ -3190,6 +3406,14 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			underlying = ut
 		}
 		enum_ids[i] = types.add_enum(&program.types, ed.name, underlying)
+	}
+	for &ptd in file.proc_types {
+		pt, pt_ok := resolve_type_expr(&program.types, ptd.type_expr, diags, "procedure type")
+		if !pt_ok || pt == types.INVALID || types.kind_of(&program.types, pt) != .Procedure {
+			valid = false
+			continue
+		}
+		types.add_named_proc_type(&program.types, ptd.name, pt)
 	}
 	for &dd in file.distincts {
 		ut, ut_ok := resolve_type_expr(&program.types, dd.underlying, diags, "distinct underlying type")
@@ -3484,7 +3708,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		kind := types.kind_of(&program.types, g.type)
 		if gd.expr.kind == .Nil_Literal {
 			#partial switch kind {
-			case .Pointer, .Slice, .String, .CString:
+			case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure:
 				// Nil initialization leaves .data zeroed with no runtime descriptors.
 				g.zero_initialized = true
 				continue
@@ -3504,6 +3728,31 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				continue
 			}
 			g.aggregate_bytes = buf
+			continue
+
+		case .Procedure:
+			if gd.expr.kind != .Ident {
+				diag.add(diags, gd.pos, "procedure global initializer must be a procedure name")
+				global_valid = false
+				continue
+			}
+			pi := find_proc(&program, gd.expr.name)
+			if pi < 0 {
+				diag.add(diags, gd.expr.pos, "undeclared procedure '%s'", gd.expr.name)
+				global_valid = false
+				continue
+			}
+			pt := proc_type_id_for_checked_proc(&program.types, &program.procs[pi])
+			if !same_proc_signature(&program.types, pt, g.type) {
+				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, g.type), type_name(&program.types, pt))
+				global_valid = false
+				continue
+			}
+			append(&g.inits, checked.Global_Init{
+				kind = .Proc_Value,
+				offset = 0,
+				target = pi,
+			})
 			continue
 
 		case .Pointer:

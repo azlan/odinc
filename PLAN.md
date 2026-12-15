@@ -51,6 +51,10 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     support;
   - multi-pointers `[^]T` (raw without-length element pointer, indexing without
     upper length bound, `&elem` coercion, nil support);
+  - procedure types `proc(...) -> ...` (anonymous and named aliases
+    `Op :: proc(...)`), procedure values (direct proc names, foreign procs,
+    locals/globals/struct fields/array elements), indirect calls, multi-return
+    indirect calls, and nil proc values;
   - enum declarations `E :: enum [Underlying] { A, B = 5 }` with integer
     underlying types, enum member access `E.A`, explicit conversions `E(5)` and
     `int(e)`, enum globals/fields/switches/packages;
@@ -105,7 +109,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 87 unit tests and 276 end-to-end compile/run/reject tests pass via
+- 87 unit tests and 281 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -125,7 +129,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   multiple/named returns, tagged/tagless switches, assert/panic runtime failures,
   zero-initialized declarations, nil literals/nil comparisons, transmute builtin,
   `using` field promotion, range/collection loops, enums/distinct types,
-  fixed-width integer types, and loader rejection of unresolved symbols.
+  fixed-width integer types, procedure types/values and indirect calls, and loader
+  rejection of unresolved symbols.
 - Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string

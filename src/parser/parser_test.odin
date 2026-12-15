@@ -209,9 +209,18 @@ main :: proc(p: geo.Point) -> geo.Point {
 
 	call := pd.body[0].expr
 	testing.expect_value(t, call.kind, ast.Expr_Kind.Call)
-	testing.expect_value(t, call.pkg, "geo")
-	testing.expect_value(t, call.name, "fn")
-	testing.expect(t, call.left == nil)
+	testing.expect_value(t, call.pkg, "")
+	testing.expect_value(t, call.name, "")
+	testing.expect(t, call.left != nil)
+	if call.left != nil {
+		testing.expect_value(t, call.left.kind, ast.Expr_Kind.Field)
+		testing.expect_value(t, call.left.name, "fn")
+		testing.expect(t, call.left.left != nil)
+		if call.left.left != nil {
+			testing.expect_value(t, call.left.left.kind, ast.Expr_Kind.Ident)
+			testing.expect_value(t, call.left.left.name, "geo")
+		}
+	}
 	testing.expect_value(t, len(call.args), 2)
 
 	lit := pd.body[1].expr
