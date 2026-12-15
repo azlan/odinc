@@ -3694,6 +3694,40 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run simd_swizzle_mem_ops 42 'package main
+main :: proc() -> int {
+	v := #simd[4]i32{10, 20, 30, 40}
+	w := swizzle(v, 3, 2, 1, 0)
+	wa := transmute([4]i32, w)
+	if wa[0] != 40 || wa[1] != 30 || wa[2] != 20 || wa[3] != 10 { return 1 }
+	u := #simd[4]i32{1, 2, 3, 4}
+	s := shuffle(v, u, 0, 5, 2, 7)
+	sa := transmute([4]i32, s)
+	if sa[0] != 10 || sa[1] != 2 || sa[2] != 30 || sa[3] != 4 { return 2 }
+	dst := make([]u8, 8)
+	src := make([]u8, 8)
+	for i in 0..<8 { src[i] = u8(65 + i) }
+	mem_copy(rawptr(&dst[0]), rawptr(&src[0]), 8)
+	if dst[0] != 65 || dst[7] != 72 { return 3 }
+	mem_zero(rawptr(&dst[0]), 8)
+	if dst[0] != 0 || dst[7] != 0 { return 4 }
+	if mem_compare(rawptr(&src[0]), rawptr(&dst[0]), 8) == 0 { return 5 }
+	mem_copy(rawptr(&dst[0]), rawptr(&src[0]), 8)
+	if mem_compare(rawptr(&src[0]), rawptr(&dst[0]), 8) != 0 { return 6 }
+	arr := [5]u8{1, 2, 3, 4, 5}
+	mem_move(rawptr(&arr[1]), rawptr(&arr[0]), 4)
+	if arr[0] != 1 || arr[1] != 1 || arr[2] != 2 || arr[3] != 3 || arr[4] != 4 { return 7 }
+	strs := make([]string, 2)
+	strs[0] = "x"
+	strs[1] = "yy"
+	raw := make([]u8, 32)
+	mem_copy(rawptr(&raw[0]), rawptr(&strs[0]), 32)
+	strs2 := make([]string, 2)
+	mem_copy(rawptr(&strs2[0]), rawptr(&raw[0]), 32)
+	if strs2[0] != "x" || strs2[1] != "yy" { return 8 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

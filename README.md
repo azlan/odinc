@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 315 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 316 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -244,7 +244,7 @@ layout is C/Odin ABI-compatible, with SysV INTEGER/SSE eightbyte classification 
 by-value aggregates up to 16 bytes. Address-of works on locals, globals, and
 pointer dereferences; dereferences are lvalues and may be chained.
 
-Not implemented yet: SIMD swizzles/shuffles and foreign SIMD ABI, method syntax,
+Not implemented yet: foreign SIMD ABI, method syntax,
 runtime/compiler intrinsics beyond type queries/assert/panic, official
 runtime/core, inline asm, DWARF.
 

@@ -1219,7 +1219,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Make, .New_Alloc, .Free, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Make, .New_Alloc, .Free, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap:
 		unreachable()
 	}
@@ -1845,6 +1845,132 @@ emit_map_delete_key :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+emit_swizzle_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	elem_size := types.size_of(tt, types.elem_of(tt, expr.type))
+	out_size := types.size_of(tt, expr.type)
+	is_shuffle := expr.kind == .Shuffle
+	n_ops := 2 if is_shuffle else 1
+	op_temps := make([]int, n_ops)
+	defer delete(op_temps)
+	for op, oi in expr.args {
+		emit_expr(p, op)
+		op_temps[oi] = alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(op_temps[oi]), .RAX)
+	}
+	out_temp := alloc_temp(p, out_size)
+	lanes_a := types.info_of(tt, expr.args[0].type).array_len
+	for idx_value, lane in expr.indices {
+		oi := 0
+		src_lane := idx_value
+		if is_shuffle && idx_value >= lanes_a {
+			oi = 1
+			src_lane = idx_value - lanes_a
+		}
+		mov_r64_m64(e, .RAX, .RBP, -i32(op_temps[oi]))
+		if src_lane * elem_size != 0 {
+			add_r64_imm32(e, .RAX, u32(src_lane * elem_size))
+		}
+		lea_r64_m64(e, .RCX, .RBP, -i32(out_temp))
+		if lane * elem_size != 0 {
+			add_r64_imm32(e, .RCX, u32(lane * elem_size))
+		}
+		emit_copy_bytes(e, elem_size)
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(out_temp))
+}
+
+@(private)
+emit_mem_op_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	dst_temp := alloc_temp(p, 8)
+	src_temp := alloc_temp(p, 8)
+	emit_expr(p, expr.left)
+	mov_m64_r64(e, .RBP, -i32(dst_temp), .RAX)
+	if expr.kind != .Mem_Zero {
+		emit_expr(p, expr.right)
+		mov_m64_r64(e, .RBP, -i32(src_temp), .RAX)
+	}
+	emit_expr(p, expr.args[0])
+	mov_r64_r64(e, .R10, .RAX)
+	if expr.kind == .Mem_Copy || expr.kind == .Mem_Move || expr.kind == .Mem_Zero {
+		mov_r64_m64(e, .RCX, .RBP, -i32(dst_temp))
+		mov_r64_r64(e, .RDX, .R10)
+		if expr.kind == .Mem_Zero {
+			xor_r32_r32(e, .RAX, .RAX)
+			loop_label := new_label(p)
+			done_label := new_label(p)
+			bind_label(p, loop_label)
+			test_r64_r64(e, .RDX, .RDX)
+			emit_jcc(p, .E, done_label)
+			mov_m8_r64(e, .RCX, 0, .RAX)
+			add_r64_imm32(e, .RCX, 1)
+			sub_r64_imm32(e, .RDX, 1)
+			emit_jmp(p, loop_label)
+			bind_label(p, done_label)
+		} else if expr.kind == .Mem_Move {
+			// Copy forward unless dst > src, in which case copy backward.
+			mov_r64_m64(e, .RAX, .RBP, -i32(src_temp))
+			cmp_r64_r64(e, .RCX, .RAX)
+			backward_label := new_label(p)
+			forward_label := new_label(p)
+			emit_jcc(p, .A, backward_label)
+			mov_r64_r64(e, .RAX, .RAX)
+			emit_runtime_byte_copy(p)
+			emit_jmp(p, forward_label)
+			bind_label(p, backward_label)
+			add_r64_r64(e, .RCX, .RDX)
+			mov_r64_m64(e, .RAX, .RBP, -i32(src_temp))
+			add_r64_r64(e, .RAX, .RDX)
+			loop_label := new_label(p)
+			done_label := new_label(p)
+			bind_label(p, loop_label)
+			test_r64_r64(e, .RDX, .RDX)
+			emit_jcc(p, .E, done_label)
+			sub_r64_imm32(e, .RAX, 1)
+			sub_r64_imm32(e, .RCX, 1)
+			sub_r64_imm32(e, .RDX, 1)
+			movzx_r32_m8(e, .R8, .RAX, 0)
+			mov_m8_r64(e, .RCX, 0, .R8)
+			emit_jmp(p, loop_label)
+			bind_label(p, done_label)
+			bind_label(p, forward_label)
+		} else {
+			mov_r64_m64(e, .RAX, .RBP, -i32(src_temp))
+			emit_runtime_byte_copy(p)
+		}
+		mov_r64_m64(e, .RAX, .RBP, -i32(dst_temp))
+		return
+	}
+	// Mem_Compare: byte-wise difference of the first mismatching pair.
+	mov_r64_m64(e, .R8, .RBP, -i32(dst_temp))
+	mov_r64_m64(e, .R9, .RBP, -i32(src_temp))
+	mov_r64_r64(e, .R10, .R10)
+	loop_label := new_label(p)
+	done_label := new_label(p)
+	not_equal_label := new_label(p)
+	equal_label := new_label(p)
+	bind_label(p, loop_label)
+	test_r64_r64(e, .R10, .R10)
+	emit_jcc(p, .E, equal_label)
+	movzx_r32_m8(e, .RAX, .R8, 0)
+	movzx_r32_m8(e, .RCX, .R9, 0)
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .NE, not_equal_label)
+	add_r64_imm32(e, .R8, 1)
+	add_r64_imm32(e, .R9, 1)
+	sub_r64_imm32(e, .R10, 1)
+	emit_jmp(p, loop_label)
+	bind_label(p, not_equal_label)
+	sub_r64_r64(e, .RAX, .RCX)
+	emit_jmp(p, done_label)
+	bind_label(p, equal_label)
+	xor_r32_r32(e, .RAX, .RAX)
+	bind_label(p, done_label)
+}
+
+@(private)
 emit_string_concat :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	temp_off := alloc_temp(p, 32)
@@ -2423,6 +2549,9 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	src := types.kind_of(tt, expr.left.type)
 	dst := types.kind_of(tt, expr.type)
 	emit_expr(p, expr.left)
+	if dst == .Rawptr {
+		return
+	}
 	if dst == .String && src == .String {
 		return
 	}
@@ -3291,6 +3420,12 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Free:
 		emit_expr(p, expr.left)
+
+	case .Swizzle, .Shuffle:
+		emit_swizzle_expr(p, expr)
+
+	case .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare:
+		emit_mem_op_expr(p, expr)
 
 	case .Struct_Literal:
 		emit_struct_literal(p, expr)

@@ -258,6 +258,8 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.COMPLEX128, true
 	case "context", "Context":
 		return types.CONTEXT, true
+	case "rawptr":
+		return types.RAWPTR, true
 	case "string":
 		return types.STRING, true
 	}
@@ -4012,6 +4014,172 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.args[0] = key
 			return out
 		}
+		if callee_index < 0 && (e.name == "swizzle" || e.name == "shuffle") {
+			is_swizzle := e.name == "swizzle"
+			min_args := 2 if is_swizzle else 3
+			if len(e.args) < min_args {
+				diag.add(c.diags, e.pos, "'%s' expects at least %d arguments, got %d", e.name, min_args, len(e.args))
+				return nil
+			}
+			first := check_expr(c, e.args[0], false)
+			if first == nil {
+				return nil
+			}
+			if !types.is_simd(&c.program.types, first.type) {
+				diag.add(c.diags, e.args[0].pos, "'%s' operand must be a #simd type, got %s", e.name, type_name(&c.program.types, first.type))
+				return nil
+			}
+			second: ^checked.Expr = nil
+			total_lanes := types.info_of(&c.program.types, first.type).array_len
+			idx_start := 1
+			if !is_swizzle {
+				second = check_expr(c, e.args[1], false)
+				if second == nil {
+					return nil
+				}
+				if !types.is_simd(&c.program.types, second.type) || types.elem_of(&c.program.types, second.type) != types.elem_of(&c.program.types, first.type) {
+					diag.add(c.diags, e.args[1].pos, "'shuffle' operands must be #simd types with matching element types")
+					return nil
+				}
+				total_lanes += types.info_of(&c.program.types, second.type).array_len
+				idx_start = 2
+			}
+			indices := make([dynamic]int, 0, len(e.args) - idx_start)
+			defer delete(indices)
+			for ai in idx_start ..< len(e.args) {
+				idx_expr := check_expr(c, e.args[ai], false)
+				if idx_expr == nil {
+					return nil
+				}
+				if idx_expr.kind != .Int_Literal || idx_expr.type != types.INT {
+					diag.add(c.diags, e.args[ai].pos, "'%s' indices must be integer literals", e.name)
+					return nil
+				}
+				iv := int(idx_expr.int_value)
+				if iv < 0 || iv >= total_lanes {
+					diag.add(c.diags, e.args[ai].pos, "'%s' index %d out of range 0..< %d", e.name, iv, total_lanes)
+					return nil
+				}
+				append(&indices, iv)
+			}
+			out := new_expr(c)
+			out.pos = e.pos
+			out.indices = make([]int, len(indices))
+			copy(out.indices, indices[:])
+			if is_swizzle {
+				if len(indices) != types.info_of(&c.program.types, first.type).array_len {
+					diag.add(c.diags, e.pos, "'swizzle' expects %d indices, got %d", types.info_of(&c.program.types, first.type).array_len, len(indices))
+					return nil
+				}
+				out.kind = .Swizzle
+				out.type = first.type
+				out.args = make([]^checked.Expr, 1)
+				out.args[0] = first
+			} else {
+				elem := types.elem_of(&c.program.types, first.type)
+				result_size := types.size_of(&c.program.types, elem) * len(indices)
+				if result_size != 16 && result_size != 32 {
+					diag.add(c.diags, e.pos, "'shuffle' result size %d bytes; expected 16 or 32 bytes", result_size)
+					return nil
+				}
+				out.kind = .Shuffle
+				out.type = types.add_simd(&c.program.types, elem, len(indices))
+				out.args = make([]^checked.Expr, 2)
+				out.args[0] = first
+				out.args[1] = second
+			}
+			return out
+		}
+		if callee_index < 0 && (e.name == "mem_copy" || e.name == "mem_zero" || e.name == "mem_move" || e.name == "mem_compare") {
+			want_args := 3 if e.name != "mem_zero" else 2
+			if len(e.args) != want_args {
+				diag.add(c.diags, e.pos, "'%s' expects %d arguments, got %d", e.name, want_args, len(e.args))
+				return nil
+			}
+			ptr_ok := proc(tt: ^types.Table, id: types.ID) -> bool {
+				k := types.kind_of(tt, id)
+				return k == .Pointer || k == .Multi_Pointer || k == .Rawptr || k == .CString
+			}
+			dst := check_expr(c, e.args[0], false)
+			if dst == nil {
+				return nil
+			}
+			if !ptr_ok(&c.program.types, dst.type) {
+				diag.add(c.diags, e.args[0].pos, "'%s' destination must be a pointer, got %s", e.name, type_name(&c.program.types, dst.type))
+				return nil
+			}
+			out := new_expr(c)
+			out.pos = e.pos
+			out.left = dst
+			switch e.name {
+			case "mem_copy":
+				src := check_expr(c, e.args[1], false)
+				if src == nil { return nil }
+				if !ptr_ok(&c.program.types, src.type) {
+					diag.add(c.diags, e.args[1].pos, "'mem_copy' source must be a pointer, got %s", type_name(&c.program.types, src.type))
+					return nil
+				}
+				sz := check_expr(c, e.args[2], false)
+				if sz == nil { return nil }
+				if sz.type != types.INT && sz.type != types.U64 {
+					diag.add(c.diags, e.args[2].pos, "'mem_copy' size must be 'int', got %s", type_name(&c.program.types, sz.type))
+					return nil
+				}
+				out.kind = .Mem_Copy
+				out.type = dst.type
+				out.right = src
+				out.args = make([]^checked.Expr, 1)
+				out.args[0] = sz
+			case "mem_move":
+				src := check_expr(c, e.args[1], false)
+				if src == nil { return nil }
+				if !ptr_ok(&c.program.types, src.type) {
+					diag.add(c.diags, e.args[1].pos, "'mem_move' source must be a pointer, got %s", type_name(&c.program.types, src.type))
+					return nil
+				}
+				sz := check_expr(c, e.args[2], false)
+				if sz == nil { return nil }
+				if sz.type != types.INT && sz.type != types.U64 {
+					diag.add(c.diags, e.args[2].pos, "'mem_move' size must be 'int', got %s", type_name(&c.program.types, sz.type))
+					return nil
+				}
+				out.kind = .Mem_Move
+				out.type = dst.type
+				out.right = src
+				out.args = make([]^checked.Expr, 1)
+				out.args[0] = sz
+			case "mem_zero":
+				sz := check_expr(c, e.args[1], false)
+				if sz == nil { return nil }
+				if sz.type != types.INT && sz.type != types.U64 {
+					diag.add(c.diags, e.args[1].pos, "'mem_zero' size must be 'int', got %s", type_name(&c.program.types, sz.type))
+					return nil
+				}
+				out.kind = .Mem_Zero
+				out.type = dst.type
+				out.args = make([]^checked.Expr, 1)
+				out.args[0] = sz
+			case "mem_compare":
+				src := check_expr(c, e.args[1], false)
+				if src == nil { return nil }
+				if !ptr_ok(&c.program.types, src.type) {
+					diag.add(c.diags, e.args[1].pos, "'mem_compare' source must be a pointer, got %s", type_name(&c.program.types, src.type))
+					return nil
+				}
+				sz := check_expr(c, e.args[2], false)
+				if sz == nil { return nil }
+				if sz.type != types.INT && sz.type != types.U64 {
+					diag.add(c.diags, e.args[2].pos, "'mem_compare' size must be 'int', got %s", type_name(&c.program.types, sz.type))
+					return nil
+				}
+				out.kind = .Mem_Compare
+				out.type = types.INT
+				out.right = src
+				out.args = make([]^checked.Expr, 1)
+				out.args[0] = sz
+			}
+			return out
+		}
 		if callee_index < 0 && (e.name == "append" || e.name == "pop" || e.name == "clear") {
 			if e.name == "append" && len(e.args) < 2 {
 				diag.add(c.diags, e.pos, "'append' expects at least 2 arguments, got %d", len(e.args))
@@ -4212,6 +4380,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					return out
 				}
 				if target_type == types.STRING && arg_kind == .String {
+					out := new_expr(c)
+					out.kind = .Conversion
+					out.type = target_type
+					out.pos = e.pos
+					out.left = arg
+					return out
+				}
+				if target_type == types.RAWPTR && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString) {
 					out := new_expr(c)
 					out.kind = .Conversion
 					out.type = target_type
@@ -4991,7 +5167,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if expr == nil {
 			return nil, false
 		}
-		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear && expr.kind != .Free {
+		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear && expr.kind != .Free && expr.kind != .Mem_Copy && expr.kind != .Mem_Zero && expr.kind != .Mem_Move {
 			diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}
