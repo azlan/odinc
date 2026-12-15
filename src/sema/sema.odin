@@ -4543,27 +4543,63 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		callee := &c.program.procs[callee_index]
-		filled_arg_count := len(e.args)
-		if callee.is_variadic {
-			if len(e.args) < callee.param_count {
-				diag.add(c.diags, e.pos, "procedure '%s' expects at least %d argument(s), got %d", e.name, callee.param_count, len(e.args))
-				return nil
+		param_count := callee.param_count
+		targets := make([]int, len(e.args))
+		defer delete(targets)
+		filled := make([]bool, param_count)
+		defer delete(filled)
+		next_pos := 0
+		extra_count := 0
+		for ai in 0 ..< len(e.args) {
+			aname: string = ""
+			if ai < len(e.arg_names) {
+				aname = e.arg_names[ai]
 			}
-		} else if len(e.args) != callee.param_count {
-			can_fill := len(e.args) < callee.param_count && len(callee.defaults) >= callee.param_count
-			if can_fill {
-				for di in len(e.args) ..< callee.param_count {
-					if callee.defaults[di] == nil {
-						can_fill = false
+			if aname != "" {
+				found := -1
+				for pi in 0 ..< param_count {
+					if callee.locals[pi].name == aname {
+						found = pi
 						break
 					}
 				}
+				if found < 0 {
+					diag.add(c.diags, e.args[ai].pos, "unknown named argument '%s' for procedure '%s'", aname, e.name)
+					return nil
+				}
+				if filled[found] {
+					diag.add(c.diags, e.args[ai].pos, "duplicate argument for parameter '%s'", aname)
+					return nil
+				}
+				targets[ai] = found
+				filled[found] = true
+				if found >= next_pos {
+					next_pos = found + 1
+				}
+			} else {
+				for next_pos < param_count && filled[next_pos] {
+					next_pos += 1
+				}
+				if next_pos < param_count {
+					targets[ai] = next_pos
+					filled[next_pos] = true
+					next_pos += 1
+				} else if callee.is_variadic {
+					targets[ai] = param_count + extra_count
+					extra_count += 1
+				} else {
+					diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, param_count, len(e.args))
+					return nil
+				}
 			}
-			if !can_fill {
-				diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, callee.param_count, len(e.args))
-				return nil
+		}
+		for pi in 0 ..< param_count {
+			if !filled[pi] {
+				if pi >= len(callee.defaults) || callee.defaults[pi] == nil {
+					diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d (missing '%s')", e.name, param_count, len(e.args), callee.locals[pi].name)
+					return nil
+				}
 			}
-			filled_arg_count = callee.param_count
 		}
 
 		out := new_expr(c)
@@ -4571,25 +4607,27 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.pos = e.pos
 		out.callee = callee_index
 		out.type = callee.return_type
-		if filled_arg_count > 0 {
-			out.args = make([]^checked.Expr, filled_arg_count)
+		total_out := param_count + extra_count
+		if total_out > 0 {
+			out.args = make([]^checked.Expr, total_out)
 		}
-		for arg, i in e.args {
+		for arg, ai in e.args {
 			checked_arg := check_expr(c, arg, false)
 			if checked_arg == nil {
 				return nil
 			}
-			if i < callee.param_count {
-				param_type := callee.locals[i].type
+			ti := targets[ai]
+			if ti < param_count {
+				param_type := callee.locals[ti].type
 				if !coerce_expr(c, checked_arg, param_type) {
-					diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", i + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, param_type))
+					diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, param_type))
 					return nil
 				}
-				out.args[i] = checked_arg
+				out.args[ti] = checked_arg
 				continue
 			}
 			if checked_arg.type == types.VOID || checked_arg.type == types.INVALID {
-				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has no value", i + 1, e.name)
+				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has no value", ai + 1, e.name)
 				return nil
 			}
 			if checked_arg.kind == .String_Literal && checked_arg.type == types.STRING {
@@ -4597,22 +4635,24 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			arg_kind := types.kind_of(&c.program.types, checked_arg.type)
 			if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr {
-				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s; variadic arguments must be scalars or pointers", i + 1, e.name, type_name(&c.program.types, checked_arg.type))
+				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s; variadic arguments must be scalars or pointers", ai + 1, e.name, type_name(&c.program.types, checked_arg.type))
 				return nil
 			}
-			out.args[i] = checked_arg
+			out.args[ti] = checked_arg
 		}
-		for di in len(e.args) ..< filled_arg_count {
-			default_checked := check_expr(c, callee.defaults[di], false)
-			if default_checked == nil {
-				return nil
+		for pi in 0 ..< param_count {
+			if out.args[pi] == nil {
+				default_checked := check_expr(c, callee.defaults[pi], false)
+				if default_checked == nil {
+					return nil
+				}
+				param_type := callee.locals[pi].type
+				if !coerce_expr(c, default_checked, param_type) {
+					diag.add(c.diags, callee.defaults[pi].pos, "default argument %d has type %s, expected %s", pi + 1, type_name(&c.program.types, default_checked.type), type_name(&c.program.types, param_type))
+					return nil
+				}
+				out.args[pi] = default_checked
 			}
-			param_type := callee.locals[di].type
-			if !coerce_expr(c, default_checked, param_type) {
-				diag.add(c.diags, callee.defaults[di].pos, "default argument %d has type %s, expected %s", di + 1, type_name(&c.program.types, default_checked.type), type_name(&c.program.types, param_type))
-				return nil
-			}
-			out.args[di] = default_checked
 		}
 		if len(callee.returns) > 1 {
 			if !allow_multi {

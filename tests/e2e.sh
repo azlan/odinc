@@ -3885,6 +3885,23 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run named_arguments 42 'package main
+greet :: proc(sep := " ", punct := "!", n: int = 40) -> int {
+	if sep != " " { return 100 }
+	if punct != "!" { return 101 }
+	return n + 2
+}
+add :: proc(a: int, b: int = 2, c := 40) -> int { return a + b + c }
+main :: proc() -> int {
+	if greet() != 42 { return 1 }
+	if greet(punct = "?") != 101 { return 2 }
+	if greet(n = 40, sep = " ") != 42 { return 3 }
+	if add(0, c = 42, b = 0) != 42 { return 4 }
+	if add(b = 2, a = 0) != 42 { return 5 }
+	if add(1, 1) != 42 { return 6 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

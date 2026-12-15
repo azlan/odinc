@@ -395,7 +395,7 @@ foreign libc {
 }
 main :: proc() {
 	printf()
-}`, "expects at least 1 argument"},
+}`, "expects 1 argument(s), got 0"},
 		{`package main
 foreign import libc "system:c"
 foreign libc {

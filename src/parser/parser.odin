@@ -2534,22 +2534,30 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 }
 
 @(private)
-parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, bool) {
+parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []string, bool) {
 	if _, open_ok := expect(p, .LParen); !open_ok {
-		return nil, false
+		return nil, nil, false
 	}
 	args := make([dynamic]^ast.Expr, 0, 4)
+	names := make([dynamic]string, 0, 4)
 	if peek(p).kind != .RParen {
 		for {
+			arg_name: string = ""
+			if peek(p).kind == .Ident && peek_next(p).kind == .Assign {
+				arg_name = text_of(file, advance(p))
+				advance(p) // '='
+			}
 			arg, arg_ok := parse_expr_nested(p, file)
 			if !arg_ok {
 				for a in args {
 					ast.destroy_expr(a)
 				}
 				delete(args)
-				return nil, false
+				delete(names)
+				return nil, nil, false
 			}
 			append(&args, arg)
+			append(&names, arg_name)
 
 			if peek(p).kind == .Comma {
 				advance(p)
@@ -2566,9 +2574,10 @@ parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, bool) {
 			ast.destroy_expr(a)
 		}
 		delete(args)
-		return nil, false
+		delete(names)
+		return nil, nil, false
 	}
-	return args[:], true
+	return args[:], names[:], true
 }
 
 @(private)
@@ -2673,13 +2682,13 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			}
 		}
 		if tok.kind == .LParen {
-			args, args_ok := parse_call_args(p, file)
+			args, arg_names, args_ok := parse_call_args(p, file)
 			if !args_ok {
 				ast.destroy_expr(base)
 				return nil, false
 			}
 			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Call, pos = tok.pos, left = base, args = args}
+			node^ = ast.Expr{kind = .Call, pos = tok.pos, left = base, args = args, arg_names = arg_names}
 			base = node
 			continue
 		}
@@ -2958,17 +2967,18 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 		intrinsic_name := text_of(file, name_tok)
 		args: []^ast.Expr
+		arg_names: []string = nil
 		args_ok: bool
 		if intrinsic_name == "transmute" || intrinsic_name == "make" || intrinsic_name == "new" || intrinsic_name == "typeid_of" || intrinsic_name == "size_of" || intrinsic_name == "align_of" || intrinsic_name == "offset_of" {
 			args, args_ok = parse_intrinsic_call_args(p, file, intrinsic_name == "offset_of", intrinsic_name == "transmute")
 		} else {
-			args, args_ok = parse_call_args(p, file)
+			args, arg_names, args_ok = parse_call_args(p, file)
 		}
 		if !args_ok {
 			return nil, false
 		}
 		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Call, pos = name_tok.pos, name = intrinsic_name, args = args}
+		node^ = ast.Expr{kind = .Call, pos = name_tok.pos, name = intrinsic_name, args = args, arg_names = arg_names}
 		return node, true
 
 	case .LParen:
