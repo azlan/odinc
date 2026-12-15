@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 281 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 291 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -96,7 +96,9 @@ EOF
   `rune`=`i32`, `uintptr`=`u64`), `f32`
   (4-byte float), `f64` (8-byte double), `bool` (1-byte ABI-compatible layout),
   `cstring` (pointer to NUL-terminated bytes, 64-bit), multi-pointer `[^]T`
-  (raw element pointer without runtime length), `string` (16-byte
+  (raw element pointer without runtime length), `rawptr` (untyped pointer,
+  coercible to/from pointer-family types), `typeid` (type identifier values from
+  `typeid_of(T)`), `string` (16-byte
   `{data, len}` value), slices `[]T` (16-byte `{data, len}` value), pointers `^T`
   to any supported type (arbitrary pointer depth), arrays `[N]T`, and named
   structs. Return types may also be empty (void). A per-program type table
