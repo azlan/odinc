@@ -1246,7 +1246,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap:
 		unreachable()
 	}
@@ -2046,6 +2046,67 @@ emit_caller_location_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	defer delete(proc_bytes)
 	emit_caller_location_string_field(p, proc_bytes, -i32(temp_off) + 32)
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+}
+
+@(private)
+emit_min_max_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	kind := types.kind_of(tt, expr.type)
+	is_float := kind == .F32 || kind == .F64
+	best_temp := alloc_temp(p, 8)
+	emit_expr(p, expr.args[0])
+	emit_store_value_at_rbp(p, expr.type, -i32(best_temp))
+	next_temp := alloc_temp(p, 8)
+	for arg in expr.args[1:] {
+		if is_float {
+			emit_expr(p, arg)
+			emit_store_value_at_rbp(p, expr.type, -i32(next_temp))
+			if kind == .F64 {
+				movsd_xmm_m64(e, .XMM1, .RBP, -i32(next_temp))
+				movsd_xmm_m64(e, .XMM0, .RBP, -i32(best_temp))
+				ucomisd_xmm_xmm(e, .XMM1, .XMM0)
+			} else {
+				movss_xmm_m32(e, .XMM1, .RBP, -i32(next_temp))
+				movss_xmm_m32(e, .XMM0, .RBP, -i32(best_temp))
+				ucomiss_xmm_xmm(e, .XMM1, .XMM0)
+			}
+			take_label := new_label(p)
+			done_label := new_label(p)
+			if expr.or_index == 1 {
+				emit_jcc(p, .A, take_label)
+			} else {
+				emit_jcc(p, .B, take_label)
+			}
+			emit_jmp(p, done_label)
+			bind_label(p, take_label)
+			if kind == .F64 {
+				movsd_m64_xmm(e, .RBP, -i32(best_temp), .XMM1)
+			} else {
+				movss_m32_xmm(e, .RBP, -i32(best_temp), .XMM1)
+			}
+			bind_label(p, done_label)
+		} else {
+			emit_expr(p, arg)
+			mov_r64_r64(e, .RCX, .RAX)
+			emit_load_value_from_rbp(p, expr.type, -i32(best_temp))
+			cmp_r64_r64(e, .RCX, .RAX)
+			take_label := new_label(p)
+			done_label := new_label(p)
+			signed_cmp := is_signed_int_kind(kind)
+			if expr.or_index == 1 {
+				emit_jcc(p, .G if signed_cmp else .A, take_label)
+			} else {
+				emit_jcc(p, .L if signed_cmp else .B, take_label)
+			}
+			emit_jmp(p, done_label)
+			bind_label(p, take_label)
+			mov_r64_r64(e, .RAX, .RCX)
+			bind_label(p, done_label)
+			emit_store_value_at_rbp(p, expr.type, -i32(best_temp))
+		}
+	}
+	emit_load_value_from_rbp(p, expr.type, -i32(best_temp))
 }
 
 @(private)
@@ -3546,6 +3607,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Caller_Location:
 		emit_caller_location_expr(p, expr)
+
+	case .Min_Max:
+		emit_min_max_expr(p, expr)
 
 	case .Variadic_Pack:
 		emit_variadic_pack(p, expr)

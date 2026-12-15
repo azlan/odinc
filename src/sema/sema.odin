@@ -3308,7 +3308,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 		valid_cast_kind := proc(k: types.Kind) -> bool {
-			return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice
+			return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .String || k == .Slice
 		}
 		if (types.is_integer_kind(ak) || ak == .F32 || ak == .F64) && (types.is_integer_kind(tk) || tk == .F32 || tk == .F64) {
 			out := new_expr(c)
@@ -4252,7 +4252,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
 			valid_k := proc(k: types.Kind) -> bool {
-				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context
+				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice
 			}
 			if !valid_k(ak) || !valid_k(tk) {
 				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
@@ -4633,6 +4633,40 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			return out
 		}
+		if callee_index < 0 && (e.name == "min" || e.name == "max") {
+			if len(e.args) < 1 {
+				diag.add(c.diags, e.pos, "'%s' expects at least 1 argument, got %d", e.name, len(e.args))
+				return nil
+			}
+			first := check_expr(c, e.args[0], false)
+			if first == nil {
+				return nil
+			}
+			fk := types.kind_of(&c.program.types, first.type)
+			if !types.is_integer_kind(fk) && fk != .F32 && fk != .F64 {
+				diag.add(c.diags, e.args[0].pos, "'%s' requires numeric arguments, got %s", e.name, type_name(&c.program.types, first.type))
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Min_Max
+			out.type = first.type
+			out.pos = e.pos
+			out.or_index = 1 if e.name == "max" else 0
+			out.args = make([]^checked.Expr, len(e.args))
+			out.args[0] = first
+			for a, i in e.args[1:] {
+				ca := check_expr(c, a, false)
+				if ca == nil {
+					return nil
+				}
+				if !coerce_expr(c, ca, first.type) {
+					diag.add(c.diags, a.pos, "'%s' argument %d has type %s, expected %s", e.name, i + 2, type_name(&c.program.types, ca.type), type_name(&c.program.types, first.type))
+					return nil
+				}
+				out.args[i + 1] = ca
+			}
+			return out
+		}
 		if callee_index < 0 && (e.name == "append" || e.name == "pop" || e.name == "clear") {
 			if e.name == "append" && len(e.args) < 2 {
 				diag.add(c.diags, e.pos, "'append' expects at least 2 arguments, got %d", len(e.args))
@@ -4835,6 +4869,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				if target_type == types.STRING && arg_kind == .String {
 					out := new_expr(c)
 					out.kind = .Conversion
+					out.type = target_type
+					out.pos = e.pos
+					out.left = arg
+					return out
+				}
+				if target_type == types.STRING && arg_kind == .Slice && types.elem_of(&c.program.types, arg.type) == types.U8 {
+					out := new_expr(c)
+					out.kind = .Transmute
 					out.type = target_type
 					out.pos = e.pos
 					out.left = arg

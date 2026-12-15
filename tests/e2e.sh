@@ -2274,10 +2274,6 @@ run :: proc() -> int {
 }
 main :: proc() -> int { return run() }'
 
-expect_reject defer_non_call_rejected "defer requires a procedure call" 'package main
-main :: proc() {
-	defer 1 + 2
-}'
 
 build_and_run compile_time_type_queries 42 'package main
 P :: struct { a: u8, b: int, c: bool }
@@ -4092,6 +4088,88 @@ main :: proc() -> int {
 	y >>= 2
 	if y != -4 { return 7 }
 	if (0xF0 >> 4) != 15 { return 8 }
+	return 42
+}'
+
+build_and_run directive_procedures 42 'package main
+#force_inline
+top :: proc(x: int) -> int { return x + 1 }
+inline2 :: #force_inline proc(x: int) -> int { return x + 2 }
+Op :: #force_inline proc(int) -> int
+main :: proc() -> int {
+	nested :: #force_inline proc(x: int) -> int { return x + 3 }
+	f: Op = inline2
+	if top(38) + f(0) + nested(0) != 44 { return 1 }
+	return 42
+}'
+
+build_and_run defer_statements 42 'package main
+state := 0
+bump :: proc() -> int {
+	prev := state
+	defer state = prev + 40
+	state = 99
+	return state
+}
+main :: proc() -> int {
+	v := bump()
+	if v != 99 { return 1 }
+	if state != 40 { return 2 }
+	return 42
+}'
+
+build_and_run min_max_builtins 42 'package main
+main :: proc() -> int {
+	if min(3, 1, 2) != 1 { return 1 }
+	if max(3, 1, 2) != 3 { return 2 }
+	if min(5) != 5 { return 3 }
+	if max(-1, -5) != -1 { return 4 }
+	if min(2.5, 1.5) != 1.5 { return 5 }
+	if max(f32(1.5), f32(2.5)) != f32(2.5) { return 6 }
+	buf := [4]u8{65, 66, 67, 68}
+	s := string(buf[:2])
+	if s != "AB" { return 7 }
+	if min(10, 2) + max(10, 2) != 12 { return 8 }
+	return 42
+}'
+
+build_and_run cast_expressions 42 'package main
+main :: proc() -> int {
+	x := 10
+	y := (x) - 3
+	if y != 7 { return 1 }
+	z := (i64)(x)
+	if int(z) != 10 { return 2 }
+	f := (f64)(x)
+	if f != 10.0 { return 3 }
+	p := &x
+	q := (^int)(p)
+	if q^ != 10 { return 4 }
+	r := (u8)(300)
+	if int(r) != 44 { return 5 }
+	s := "hi"
+	cs := (cstring)(s)
+	if cs == nil { return 6 }
+	return 42
+}'
+
+build_and_run transmute_forms 42 'package main
+main :: proc() -> int {
+	s := "AB"
+	b := transmute([]byte)s
+	if len(b) != 2 || b[0] != 65 { return 1 }
+	s2 := transmute(string)b
+	if s2 != "AB" { return 2 }
+	return 42
+}'
+
+build_and_run if_expressions 42 'package main
+main :: proc() -> int {
+	x := 10
+	y := x if x > 5 else 2
+	if y != 10 { return 1 }
+	z := x if x < 5 else 42
+	if z != 42 { return 2 }
 	return 42
 }'
 

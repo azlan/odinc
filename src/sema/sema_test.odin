@@ -160,11 +160,6 @@ main :: proc() -> int {
 }`, "cannot assign value of type bool"},
 		{`package main
 f :: proc() {}
-main :: proc() {
-	defer 1 + 2
-}`, "defer requires a procedure call"},
-		{`package main
-f :: proc() {}
 main :: proc() -> int {
 	defer f()
 }`, "missing return"},
@@ -846,8 +841,10 @@ main :: proc() {
 
 	call_defer := body[0]
 	testing.expect_value(t, call_defer.kind, checked.Stmt_Kind.Defer)
-	testing.expect(t, call_defer.expr != nil)
-	testing.expect_value(t, call_defer.expr.kind, checked.Expr_Kind.Call)
+	testing.expect(t, call_defer.expr == nil)
+	testing.expect_value(t, len(call_defer.body), 1)
+	testing.expect_value(t, call_defer.body[0].kind, checked.Stmt_Kind.Expr)
+	testing.expect_value(t, call_defer.body[0].expr.kind, checked.Expr_Kind.Call)
 
 	block_defer := body[1]
 	testing.expect_value(t, block_defer.kind, checked.Stmt_Kind.Defer)

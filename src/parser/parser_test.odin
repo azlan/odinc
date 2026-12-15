@@ -414,10 +414,11 @@ main :: proc() {
 
 	call_defer := body[0]
 	testing.expect_value(t, call_defer.kind, ast.Stmt_Kind.Defer)
-	testing.expect(t, call_defer.expr != nil)
-	testing.expect_value(t, call_defer.expr.kind, ast.Expr_Kind.Call)
-	testing.expect_value(t, call_defer.expr.name, "puts")
-	testing.expect_value(t, len(call_defer.body), 0)
+	testing.expect(t, call_defer.expr == nil)
+	testing.expect_value(t, len(call_defer.body), 1)
+	testing.expect_value(t, call_defer.body[0].kind, ast.Stmt_Kind.Expr)
+	testing.expect_value(t, call_defer.body[0].expr.kind, ast.Expr_Kind.Call)
+	testing.expect_value(t, call_defer.body[0].expr.name, "puts")
 
 	block_defer := body[1]
 	testing.expect_value(t, block_defer.kind, ast.Stmt_Kind.Defer)
