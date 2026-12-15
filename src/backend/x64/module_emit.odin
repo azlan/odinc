@@ -979,10 +979,45 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	// Evaluate all arguments left-to-right and stage each value in the frame.
 	stage_offsets := make([]int, len(args))
 	defer delete(stage_offsets)
+	multi_buf_off_sp := 0
+	multi_call_sp: ^checked.Expr = nil
 	for arg, i in args {
 		arg_kind := types.kind_of(tt, arg.type)
 		size := types.size_of(tt, arg.type)
-		emit_expr(p, arg)
+		spread_call_sp: ^checked.Expr = nil
+		spread_idx_sp := 0
+		if arg.kind == .Multi_Result {
+			spread_call_sp = arg.left
+			spread_idx_sp = arg.or_index
+		} else {
+			for later_sp in args[i+1:] {
+				if later_sp.kind == .Multi_Result && later_sp.left == arg {
+					spread_call_sp = arg
+					break
+				}
+			}
+		}
+		if spread_call_sp != nil {
+			if multi_call_sp != spread_call_sp {
+				multi_buf_off_sp = emit_multi_call_or_assert(p, spread_call_sp)
+				multi_call_sp = spread_call_sp
+			}
+			cursor_sp := 0
+			slot_type_sp: types.ID = types.INVALID
+			slot_off_sp := 0
+			for ri_sp in 0 ..= spread_idx_sp {
+				rt_sp := call_return_type_at(p, spread_call_sp, ri_sp)
+				if ri_sp == spread_idx_sp {
+					slot_type_sp = rt_sp
+					slot_off_sp = return_slot_offset(tt, rt_sp, &cursor_sp)
+				} else {
+					return_slot_offset(tt, rt_sp, &cursor_sp)
+				}
+			}
+			emit_load_value_from_rbp(p, slot_type_sp, -i32(multi_buf_off_sp) + i32(slot_off_sp))
+		} else {
+			emit_expr(p, arg)
+		}
 		if promoted_f32[i] {
 			temp := alloc_temp(p, 8)
 			stage_offsets[i] = temp
@@ -1274,7 +1309,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_expr(p, expr)
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op:
+	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result:
 		unreachable()
 	}
 }
@@ -2879,6 +2914,9 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	src := types.kind_of(tt, expr.left.type)
 	dst := types.kind_of(tt, expr.type)
 	emit_expr(p, expr.left)
+	if (dst == .Pointer || dst == .Multi_Pointer) && (src == .Pointer || src == .Multi_Pointer || src == .Rawptr) {
+		return
+	}
 	if dst == .Rawptr {
 		if src == .Slice || src == .String || src == .Dynamic {
 			mov_r64_m64(e, .RAX, .RAX, 0)
@@ -4139,6 +4177,8 @@ case .Complex_Construct:
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		}
 
+	case .Multi_Result:
+		unreachable()
 	case .Overflow_Op:
 		{
 			emit_overflow_compute(p, expr, false)

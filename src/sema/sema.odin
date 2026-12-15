@@ -768,6 +768,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return Const_Value{type = types.INT, int_value = u64(iv2)}, true
 			}
 		}
+		if sid_ce, sid_ce_ok := types.lookup_subst(env.tt, e.name); sid_ce_ok {
+			return Const_Value{type = types.TYPEID, int_value = u64(sid_ce)}, true
+		}
 		index := find_const(env, e.name)
 		if index < 0 {
 			if env.enums != nil {
@@ -3365,6 +3368,47 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 }
 
 @(private)
+ast_multi_call_count :: proc(c: ^Checker, e: ^ast.Expr) -> int {
+	if e == nil || e.kind != .Call {
+		return 1
+	}
+	name := e.name
+	if name == "" && e.left != nil && e.left.kind == .Ident {
+		name = e.left.name
+	}
+	if name == "" {
+		return 1
+	}
+	bn := call_base_name(name)
+	if bn == "overflow_add" || bn == "overflow_sub" || bn == "overflow_mul" {
+		return 2
+	}
+	if bn == "make" {
+		return 1
+	}
+	if ti := find_generic_template(c, name); ti >= 0 {
+		return len(c.templates^[ti].decl.returns)
+	}
+	if pi := find_proc(c.program, name); pi >= 0 {
+		return len(c.program.procs[pi].returns)
+	}
+	if c.proc_groups != nil {
+		for &grp in c.proc_groups^ {
+			if grp.name == name || same_base_name(grp.name, name) {
+				best_g := 1
+				for gm in grp.members {
+					if gm >= 0 && len(c.program.procs[gm].returns) > best_g {
+						best_g = len(c.program.procs[gm].returns)
+					}
+				}
+				return best_g
+			}
+		}
+	}
+	return 1
+}
+
+@(private)
 check_indirect_call :: proc(c: ^Checker, e: ^ast.Expr, callee_expr: ^checked.Expr, allow_multi: bool) -> ^checked.Expr {
 	if types.kind_of(&c.program.types, callee_expr.type) != .Procedure {
 		diag.add(c.diags, e.pos, "expression of type %s is not callable", type_name(&c.program.types, callee_expr.type))
@@ -5620,8 +5664,35 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 
-		if find_generic_template(c, e.name) >= 0 {
-diag.add(c.diags, e.pos, "polymorphic procedure '%s' cannot be used as a value", e.name)
+		if tmpl_idx_v := find_generic_template(c, e.name); tmpl_idx_v >= 0 {
+			if types.kind_of(&c.program.types, c.expected_type) == .Procedure {
+				tmpl_v := &c.templates^[tmpl_idx_v]
+				bounds_v := make([]types.ID, len(tmpl_v.poly_names))
+				bounds_ok_v := true
+				for pn_v, pi_v in tmpl_v.poly_names {
+					if bv, bv_ok := types.lookup_subst(&c.program.types, pn_v); bv_ok {
+						bounds_v[pi_v] = bv
+					} else {
+						bounds_ok_v = false
+					}
+				}
+				if bounds_ok_v {
+					empty_ints := make([]Int_Bound, 0)
+					inst_v, inst_v_ok := instantiate_generic(c, tmpl_idx_v, bounds_v, empty_ints)
+					delete(bounds_v)
+					if inst_v_ok {
+						out := new_expr(c)
+						out.kind = .Proc_Value
+						out.pos = e.pos
+						out.callee = inst_v
+						out.type = c.expected_type
+						return out
+					}
+				} else {
+					delete(bounds_v)
+				}
+			}
+			diag.add(c.diags, e.pos, "polymorphic procedure '%s' cannot be used as a value", e.name)
 			return nil
 		}
 		if count_procs_named(c.program, e.name) > 1 {
@@ -6417,6 +6488,19 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 		if base_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) == .Array {
 			base_kind = .Array
 		}
+		if base_kind == .Pointer {
+			elem_bk := types.elem_of(&c.program.types, base.type)
+			ek_bk := types.kind_of(&c.program.types, elem_bk)
+			if ek_bk != .Array && ek_bk != .Slice && ek_bk != .String {
+				conv_bk := new_expr(c)
+				conv_bk.kind = .Conversion
+				conv_bk.pos = base.pos
+				conv_bk.left = base
+				conv_bk.type = types.add_multi_pointer(&c.program.types, elem_bk)
+				base = conv_bk
+				base_kind = .Multi_Pointer
+			}
+		}
 		if base_kind != .Array && base_kind != .Slice && base_kind != .String && base_kind != .Multi_Pointer && base_kind != .Dynamic && base_kind != .Simd {
 			diag.add(c.diags, e.pos, "indexing requires an array, slice, string, or multi-pointer, got %s", type_name(&c.program.types, base.type))
 			return nil
@@ -7001,6 +7085,16 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 		return out
 
 	case .Call:
+		e := e
+		if e.left != nil && e.left.kind == .Ident && c.const_env != nil {
+			if ci_al := find_const(c.const_env, e.left.name); ci_al >= 0 {
+				decl_al := c.const_env.entries[ci_al].decl
+				if decl_al.expr != nil && decl_al.expr.kind == .Ident && strings_contains(decl_al.expr.name, "__builtin$") {
+					e.name = decl_al.expr.name
+					e.left = nil
+				}
+			}
+		}
 		if e.left != nil && e.left.kind == .Ident && find_proc(c.program, e.left.name) >= 0 {
 			e.name = e.left.name
 			e.left = nil
@@ -7324,10 +7418,13 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 						}
 					}
 				}
-				e.args = filtered_args[:]
+				e_copy := new(ast.Expr)
+				e_copy^ = e^
+				e_copy.args = filtered_args[:]
 				if len(e.arg_names) > 0 {
-					e.arg_names = filtered_names[:]
+					e_copy.arg_names = filtered_names[:]
 				}
+				e = e_copy
 			}
 			// Restore caller procedure pointer after possible procs realloc.
 			c.procedure = &c.program.procs[c.procedure_index]
@@ -8502,6 +8599,39 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			}
 			return out
 		}
+		if callee_index < 0 && call_base_name(e.name) == "clamp" {
+			if len(e.args) != 3 {
+				diag.add(c.diags, e.pos, "'clamp' expects exactly 3 arguments, got %d", len(e.args))
+				return nil
+			}
+			cv := check_expr(c, e.args[0], false)
+			lo := check_expr(c, e.args[1], false)
+			hi := check_expr(c, e.args[2], false)
+			if cv == nil || lo == nil || hi == nil {
+				return nil
+			}
+			if !coerce_expr(c, lo, cv.type) || !coerce_expr(c, hi, cv.type) {
+				diag.add(c.diags, e.pos, "'clamp' arguments must have matching types")
+				return nil
+			}
+			inner_mm := new_expr(c)
+			inner_mm.kind = .Min_Max
+			inner_mm.type = cv.type
+			inner_mm.pos = e.pos
+			inner_mm.or_index = 1
+			inner_mm.args = make([]^checked.Expr, 2)
+			inner_mm.args[0] = cv
+			inner_mm.args[1] = lo
+			out_mm := new_expr(c)
+			out_mm.kind = .Min_Max
+			out_mm.type = cv.type
+			out_mm.pos = e.pos
+			out_mm.or_index = 0
+			out_mm.args = make([]^checked.Expr, 2)
+			out_mm.args[0] = inner_mm
+			out_mm.args[1] = hi
+			return out_mm
+		}
 		if callee_index < 0 && (call_base_name(e.name) == "min" || call_base_name(e.name) == "max") {
 			if len(e.args) < 1 {
 				diag.add(c.diags, e.pos, "'%s' expects at least 1 argument, got %d", e.name, len(e.args))
@@ -8972,6 +9102,8 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 		callee := &c.program.procs[callee_index]
 		param_count := callee.param_count
 		targets := make([]int, len(e.args))
+		spread_counts := make([]int, len(e.args))
+		defer delete(spread_counts)
 		defer delete(targets)
 		filled := make([]bool, param_count)
 		defer delete(filled)
@@ -9028,7 +9160,15 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 				for next_pos < param_count && (filled[next_pos] || next_pos == callee.variadic_index) {
 					next_pos += 1
 				}
-				if next_pos < param_count && !(internal_variadic && next_pos >= callee.variadic_index) {
+				spread_cnt := ast_multi_call_count(c, e.args[ai])
+				if spread_cnt > 1 && !internal_variadic && next_pos + spread_cnt <= param_count {
+					targets[ai] = next_pos
+					spread_counts[ai] = spread_cnt
+					for sj in 0 ..< spread_cnt {
+						filled[next_pos + sj] = true
+					}
+					next_pos += spread_cnt
+				} else if next_pos < param_count && !(internal_variadic && next_pos >= callee.variadic_index) {
 					targets[ai] = next_pos
 					filled[next_pos] = true
 					next_pos += 1
@@ -9092,10 +9232,48 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 			if ti >= 0 && ti < param_count {
 				c.expected_type = callee.locals[ti].type
 			}
-			checked_arg := check_expr(c, arg, false)
+			checked_arg: ^checked.Expr = nil
+			if spread_counts[ai] > 1 {
+				checked_arg = check_expr_impl(c, arg, false, true)
+			} else {
+				checked_arg = check_expr(c, arg, false)
+			}
 			c.expected_type = saved_exp_arg2
 			if checked_arg == nil {
 				return nil
+			}
+			if spread_counts[ai] > 1 && ti >= 0 && ti < param_count {
+				cnt_sp := call_return_count(c, checked_arg)
+				if cnt_sp != spread_counts[ai] {
+					diag.add(c.diags, arg.pos, "procedure call returns %d value(s), but %d argument(s) remain", cnt_sp, spread_counts[ai])
+					return nil
+				}
+				checked_arg.type = call_return_type_at(c, checked_arg, 0)
+				for sj in 0 ..< cnt_sp {
+					pt_sp := callee.locals[ti + sj].type
+					if sj == 0 {
+						if !coerce_expr(c, checked_arg, pt_sp) {
+							diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pt_sp))
+							return nil
+						}
+						out.args[ti] = checked_arg
+					} else {
+					rt_sp := call_return_type_at(c, checked_arg, sj)
+					mr_node := new_expr(c)
+					mr_node.kind = .Multi_Result
+					mr_node.pos = arg.pos
+					mr_node.left = checked_arg
+					mr_node.or_index = sj
+					mr_node.type = rt_sp
+					if mr_node.type != pt_sp && !coerce_expr(c, mr_node, pt_sp) {
+						diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 1 + sj, e.name, type_name(&c.program.types, rt_sp), type_name(&c.program.types, pt_sp))
+						return nil
+					}
+					mr_node.type = pt_sp
+					out.args[ti + sj] = mr_node
+				}
+				}
+				continue
 			}
 			if ti < param_count {
 				param_type := callee.locals[ti].type
