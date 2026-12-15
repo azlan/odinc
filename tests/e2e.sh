@@ -3446,6 +3446,49 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run generic_structs 42 'package main
+Stack :: struct($T: typeid) { data: [dynamic]T, n: int }
+Pair :: struct($A: typeid, $B: typeid) { first: A, second: B }
+push42 :: proc(s: ^Stack(int)) {
+	append(&s.data, 40)
+	s.n = 2
+}
+main :: proc() -> int {
+	st: Stack(int)
+	push42(&st)
+	append(&st.data, 42)
+	if st.data[0] + st.data[1] != 82 { return 1 }
+	p := Pair(int, string){first = 42, second = "hi"}
+	if p.first != 42 || p.second != "hi" { return 2 }
+	q: Stack(string)
+	append(&q.data, "hello")
+	if q.data[0] != "hello" { return 3 }
+	if size_of(Stack(int)) != size_of(Stack(int)) { return 4 }
+	return 42
+}'
+
+PKG_GENERIC_STRUCT="$TMP/pkg_generic_struct"
+mkdir -p "$PKG_GENERIC_STRUCT/stack"
+cat > "$PKG_GENERIC_STRUCT/stack/stack.odin" <<'EOF'
+package stack
+Stack :: struct($T: typeid) { data: [dynamic]T }
+push :: proc(s: ^Stack($T), v: $T) { append(&s.data, v) }
+EOF
+cat > "$PKG_GENERIC_STRUCT/main.odin" <<'EOF'
+package main
+import "stack"
+main :: proc() -> int {
+	s: stack.Stack(int)
+	stack.push(&s, 42)
+	if s.data[0] != 42 { return 1 }
+	q: stack.Stack(string)
+	stack.push(&q, "hi")
+	if q.data[0] != "hi" { return 2 }
+	return 42
+}
+EOF
+run_package_program package_generic_struct "$PKG_GENERIC_STRUCT" 42 ""
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

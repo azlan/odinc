@@ -319,7 +319,7 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 @(private)
 resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intrinsic: string) -> (types.ID, bool) {
 	if e != nil && e.type_expr != nil {
-		if e.type_expr.kind == .Named && e.type_expr.pkg == "" {
+		if e.type_expr.kind == .Named && e.type_expr.pkg == "" && len(e.type_expr.type_args) == 0 {
 			if _, found := type_id_from_name(tt, e.type_expr.name); !found {
 				diag.add(diags, e.type_expr.pos, "unknown type '%s' in %s", e.type_expr.name, intrinsic)
 				return types.INVALID, false
@@ -1695,6 +1695,24 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		}
 		return false
 	}
+	if te.kind == .Named && len(te.type_args) > 0 {
+		for &inst in c.program.types.generic_insts {
+			if inst.name == te.name && inst.id == at {
+				for b, bi in inst.bounds {
+					if bi >= len(bounds) {
+						return false
+					}
+					if bounds[bi] == types.INVALID {
+						bounds[bi] = b
+					} else if bounds[bi] != b {
+						return false
+					}
+				}
+				return true
+			}
+		}
+		return false
+	}
 	if te.kind == .Named {
 		// Bare polymorphic name declared via a $T elsewhere in the signature.
 		for n, i in tmpl.poly_names {
@@ -2205,6 +2223,124 @@ struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -
 }
 
 @(private)
+instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (types.ID, bool) {
+	tmpl_idx := -1
+	for g, i in tt.generic_structs {
+		if g.name == te.name {
+			tmpl_idx = i
+			break
+		}
+	}
+	if tmpl_idx < 0 {
+		diag.add(diags, te.pos, "unknown generic type '%s'", te.name)
+		return types.INVALID, false
+	}
+	tmpl := &tt.generic_structs[tmpl_idx]
+	if len(te.type_args) != len(tmpl.poly_names) {
+		diag.add(diags, te.pos, "generic type '%s' expects %d type argument(s), got %d", te.name, len(tmpl.poly_names), len(te.type_args))
+		return types.INVALID, false
+	}
+	bounds := make([]types.ID, len(te.type_args))
+	defer delete(bounds)
+	for ta, i in te.type_args {
+		bt, bt_ok := resolve_type_expr(tt, ta, diags, "type argument")
+		if !bt_ok || bt == types.INVALID || bt == types.VOID {
+			return types.INVALID, false
+		}
+		bounds[i] = bt
+	}
+	for gi in 0 ..< len(tt.generic_insts) {
+		inst := &tt.generic_insts[gi]
+		if inst.name != te.name || len(inst.bounds) != len(bounds) {
+			continue
+		}
+		same := true
+		for b, i in bounds {
+			if inst.bounds[i] != b {
+				same = false
+				break
+			}
+		}
+		if same {
+			return inst.id, true
+		}
+	}
+	name_buf := make([dynamic]u8, 0, len(te.name) + 16)
+	defer delete(name_buf)
+	for i in 0 ..< len(te.name) {
+		append(&name_buf, te.name[i])
+	}
+	append(&name_buf, '$')
+	for b, i in bounds {
+		if i > 0 {
+			append(&name_buf, ',')
+		}
+		bn := types.name_of(tt, b)
+		for j in 0 ..< len(bn) {
+			append(&name_buf, bn[j])
+		}
+	}
+	id := types.add_struct_placeholder(tt, string(name_buf[:]))
+	inst_idx := len(tt.generic_insts)
+	bounds_copy := make([]types.ID, len(bounds))
+	copy(bounds_copy, bounds)
+	append(&tt.generic_insts, types.Generic_Instantiation{name = te.name, bounds = bounds_copy, id = id, in_progress = true})
+	saved_names_len := len(tt.subst_names)
+	saved_ids_len := len(tt.subst_ids)
+	for n, i in tmpl.poly_names {
+		append(&tt.subst_names, n)
+		append(&tt.subst_ids, bounds[i])
+	}
+	data := types.struct_data(tt, id)
+	offset := 0
+	max_align := 1
+	ok := true
+	for &field in tmpl.fields {
+		ft, ft_ok := resolve_type_expr(tt, field.type_expr, diags, "field type")
+		if !ft_ok || ft == types.INVALID || ft == types.VOID {
+			ok = false
+			break
+		}
+		if ft == id {
+			diag.add(diags, field.type_expr.pos, "struct '%s' contains itself by value", te.name)
+			ok = false
+			break
+		}
+		for existing in data.fields {
+			if existing.name == field.name {
+				diag.add(diags, field.type_expr.pos, "duplicate field '%s' in struct '%s'", field.name, te.name)
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			break
+		}
+		finfo := types.info_of(tt, ft)
+		if finfo.align > max_align {
+			max_align = finfo.align
+		}
+		offset = align_up_int(offset, finfo.align)
+		append(&data.fields, types.Field{name = field.name, type = ft, offset = offset, is_using = field.is_using})
+		offset += finfo.size
+	}
+	resize(&tt.subst_names, saved_names_len)
+	resize(&tt.subst_ids, saved_ids_len)
+	tt.generic_insts[inst_idx].in_progress = false
+	if !ok {
+		return types.INVALID, false
+	}
+	size := align_up_int(offset, max_align)
+	data.size = size
+	data.align = max_align
+	data.complete = true
+	info := types.info_of(tt, id)
+	info.size = size
+	info.align = max_align
+	return id, true
+}
+
+@(private)
 resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, label: string) -> (types.ID, bool) {
 	if te == nil {
 		return types.VOID, true
@@ -2251,6 +2387,9 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return types.INVALID, false
 		}
 		return types.add_dynamic(tt, elem), true
+	}
+	if len(te.type_args) > 0 {
+		return instantiate_generic_struct(tt, te, diags)
 	}
 	if te.kind == .Procedure {
 		param_ids := make([dynamic]types.ID, 0, len(te.proc_params))
@@ -3131,8 +3270,17 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 
 	case .Struct_Literal:
-		struct_id := types.find_named(&c.program.types, e.name)
-		if struct_id == types.INVALID {
+		struct_id := types.INVALID
+		if e.type_expr != nil {
+			sid, sid_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "struct type")
+			if !sid_ok {
+				return nil
+			}
+			struct_id = sid
+		} else {
+			struct_id = types.find_named(&c.program.types, e.name)
+		}
+		if struct_id == types.INVALID || types.kind_of(&c.program.types, struct_id) != .Struct || types.is_enum(&c.program.types, struct_id) {
 			diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 			return nil
 		}
@@ -3364,6 +3512,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 
 	case .Call:
+		if e.left != nil && e.left.kind == .Ident && find_generic_template(c, e.left.name) >= 0 {
+			e.name = e.left.name
+			e.left = nil
+		}
 		if e.left != nil {
 			callee_expr := check_expr(c, e.left, false)
 			if callee_expr == nil {
@@ -5021,6 +5173,15 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	struct_states := make([]Struct_Layout_State, len(file.structs))
 	defer delete(struct_states)
 	for &sd, i in file.structs {
+		if len(sd.poly_names) > 0 {
+			struct_ids[i] = types.INVALID
+			gfields := make([]types.Generic_Field, len(sd.fields))
+			for f, fi in sd.fields {
+				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using}
+			}
+			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, poly_names = sd.poly_names, fields = gfields})
+			continue
+		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
 	}
 	enum_ids := make([]types.ID, len(file.enums))
@@ -5094,6 +5255,9 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		diags = diags,
 	}
 	for i in 0 ..< len(file.structs) {
+		if struct_ids[i] == types.INVALID {
+			continue
+		}
 		if !layout_struct(&layout_env, i) {
 			valid = false
 		}

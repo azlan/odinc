@@ -15,6 +15,7 @@ Type_Expr :: struct {
 	array_len: int,
 	proc_params: []Param,
 	proc_returns: []Param,
+	type_args: []^Type_Expr,
 	proc_variadic: bool,
 }
 
@@ -102,6 +103,7 @@ Global_Decl :: struct {
 Struct_Decl :: struct {
 	name: string,
 	name_pos: int,
+	poly_names: []string,
 	fields: []Param,
 	pos: int,
 	end_pos: int,
@@ -274,6 +276,7 @@ destroy_file :: proc(f: ^File) {
 			delete(te.proc_params)
 			delete(te.proc_returns)
 		}
+		delete(te.type_args)
 		free(te)
 	}
 	delete(f.types_owned)
@@ -293,6 +296,7 @@ destroy_file :: proc(f: ^File) {
 	delete(f.globals)
 	for &sd in f.structs {
 		delete(sd.fields)
+		delete(sd.poly_names)
 	}
 	delete(f.structs)
 	for &ed in f.enums {

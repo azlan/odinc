@@ -105,6 +105,37 @@ is_grouped_param_start :: proc(p: ^Parser) -> bool {
 }
 
 @(private)
+parse_type_arg_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Type_Expr, bool) {
+	if _, open_ok := expect(p, .LParen); !open_ok {
+		return nil, false
+	}
+	args := make([dynamic]^ast.Type_Expr, 0, 2)
+	if peek(p).kind != .RParen {
+		for {
+			te, te_ok := parse_type_expr(p, file)
+			if !te_ok {
+				delete(args)
+				return nil, false
+			}
+			append(&args, te)
+			if peek(p).kind == .Comma {
+				advance(p)
+				if peek(p).kind == .RParen {
+					break
+				}
+				continue
+			}
+			break
+		}
+	}
+	if _, close_ok := expect(p, .RParen); !close_ok {
+		delete(args)
+		return nil, false
+	}
+	return args[:], true
+}
+
+@(private)
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
 	if peek(p).kind == .Dollar {
 		tok := advance(p)
@@ -340,9 +371,23 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		}
 		node.pkg = first_name
 		node.name = text_of(file, member_tok)
+		if peek(p).kind == .LParen {
+			type_args, ta_ok := parse_type_arg_list(p, file)
+			if !ta_ok {
+				return nil, false
+			}
+			node.type_args = type_args
+		}
 		return node, true
 	}
 	node.name = first_name
+	if peek(p).kind == .LParen {
+		type_args, ta_ok := parse_type_arg_list(p, file)
+		if !ta_ok {
+			return nil, false
+		}
+		node.type_args = type_args
+	}
 	return node, true
 }
 
@@ -815,6 +860,46 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 	}
 	if _, kw_ok := expect(p, .Kw_Struct); !kw_ok {
 		return sd, false
+	}
+	if peek(p).kind == .LParen {
+		advance(p)
+		poly_names := make([dynamic]string, 0, 2)
+		if peek(p).kind != .RParen {
+			for {
+				if peek(p).kind != .Dollar {
+					fail(p, peek(p), "expected '$' polymorphic parameter in struct declaration")
+					delete(poly_names)
+					return sd, false
+				}
+				advance(p)
+				pname_tok, pname_ok := expect(p, .Ident)
+				if !pname_ok {
+					delete(poly_names)
+					return sd, false
+				}
+				append(&poly_names, text_of(file, pname_tok))
+				if peek(p).kind == .Colon {
+					advance(p)
+					if _, constraint_ok := expect(p, .Ident); !constraint_ok {
+						delete(poly_names)
+						return sd, false
+					}
+				}
+				if peek(p).kind == .Comma {
+					advance(p)
+					if peek(p).kind == .RParen {
+						break
+					}
+					continue
+				}
+				break
+			}
+		}
+		if _, close_ok := expect(p, .RParen); !close_ok {
+			delete(poly_names)
+			return sd, false
+		}
+		sd.poly_names = poly_names[:]
 	}
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
 		return sd, false
@@ -2725,6 +2810,25 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Struct_Literal, pos = name_tok.pos, name = text_of(file, name_tok), args = args, arg_names = arg_names}
 			return node, true
+		}
+		if peek(p).kind == .LParen {
+			close_idx := scan_matching(p, p.at, .LParen, .RParen)
+			if close_idx + 1 < len(p.tokens) && p.tokens[close_idx + 1].kind == .LBrace && !p.suppress_struct_literal {
+				type_args, ta_ok := parse_type_arg_list(p, file)
+				if !ta_ok {
+					return nil, false
+				}
+				args, arg_names, args_ok := parse_struct_literal_fields(p, file)
+				if !args_ok {
+					return nil, false
+				}
+				te_node := new_type_expr(p, .Named, name_tok.pos)
+				te_node.name = text_of(file, name_tok)
+				te_node.type_args = type_args
+				node := new(ast.Expr)
+				node^ = ast.Expr{kind = .Struct_Literal, pos = name_tok.pos, name = text_of(file, name_tok), args = args, arg_names = arg_names, type_expr = te_node}
+				return node, true
+			}
 		}
 		if peek(p).kind != .LParen {
 			node := new(ast.Expr)

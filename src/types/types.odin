@@ -1,6 +1,7 @@
 package types
 
 import "core:fmt"
+import "../ast"
 
 // Type IDs index a per-program type table. Equality of IDs means equal types.
 ID :: int
@@ -75,7 +76,28 @@ Struct_Data :: struct {
 	complete: bool,
 }
 
+Generic_Field :: struct {
+	name: string,
+	type_expr: ^ast.Type_Expr,
+	is_using: bool,
+}
+
+Generic_Struct_Info :: struct {
+	name: string,
+	poly_names: []string,
+	fields: []Generic_Field,
+}
+
+Generic_Instantiation :: struct {
+	name: string,
+	bounds: []ID,
+	id: ID,
+	in_progress: bool,
+}
+
 Table :: struct {
+	generic_structs: [dynamic]Generic_Struct_Info,
+	generic_insts: [dynamic]Generic_Instantiation,
 	subst_names: [dynamic]string,
 	subst_ids: [dynamic]ID,
 	infos: [dynamic]Info,

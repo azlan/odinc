@@ -883,6 +883,15 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	if te.elem != nil {
 		rewrite_type(ctx, pkg_index, te.elem, loc)
 	}
+	for ta in te.type_args {
+		rewrite_type(ctx, pkg_index, ta, loc)
+	}
+	for &param in te.proc_params {
+		rewrite_type(ctx, pkg_index, param.type_expr, loc)
+	}
+	for &ret in te.proc_returns {
+		rewrite_type(ctx, pkg_index, ret.type_expr, loc)
+	}
 }
 
 @(private)
