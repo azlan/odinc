@@ -761,6 +761,14 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 			ctx.packages[idx].state = .Failed
 			return idx, false
 		}
+		{
+			has_fs := false
+			has_fv := false
+			for pd_n in parsed.procs {
+				if pd_n.name == "fmt_string" { has_fs = true }
+				if pd_n.name == "_fmt_value" { has_fv = true }
+			}
+		}
 		append(&ctx.packages[idx].files, parsed)
 		ctx.file_locs[parsed] = parsed_loc
 		append(&ctx.locs, parsed_loc)

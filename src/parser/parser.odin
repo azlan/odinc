@@ -5542,6 +5542,13 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		if tok.kind == .Dot {
 			advance(p)
+			if peek(p).kind == .Question {
+				advance(p)
+				node := new(ast.Expr)
+				node^ = ast.Expr{kind = .Type_Assert, pos = tok.pos, left = base}
+				base = node
+				continue
+			}
 			if peek(p).kind == .LParen {
 				advance(p)
 				if peek(p).kind == .Ident && text_of(file, peek(p)) == "type" && peek_next(p).kind == .RParen {

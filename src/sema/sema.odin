@@ -6803,7 +6803,7 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		if lo_e.type == types.INT && is_const_int_expr(lo_e) && types.is_integer(&c.program.types, hi_e.type) && hi_e.type != types.INT {
 			if !coerce_expr(c, lo_e, hi_e.type) { lo_e.type = hi_e.type }
 		} else if !coerce_expr(c, hi_e, lo_e.type) {
-			diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.program.types, hi_e.type), type_name(&c.program.types, lo_e.type))
+diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.program.types, hi_e.type), type_name(&c.program.types, lo_e.type))
 			return nil
 		}
 		out := new_expr(c)
@@ -7883,7 +7883,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			return out
 		}
 		if struct_id == types.INVALID || types.kind_of(&c.program.types, struct_id) != .Struct || types.is_enum(&c.program.types, struct_id) {
-			diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
+diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 			return nil
 		}
 		data := types.struct_data(&c.program.types, struct_id)
@@ -8333,7 +8333,29 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			diag.add(c.diags, e.pos, "type assertion requires an 'any' or union value, got %s", type_name(&c.program.types, base.type))
 			return nil
 		}
-		target, target_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "type assertion")
+		target: types.ID = types.INVALID
+		target_ok := false
+		if e.type_expr == nil {
+			if types.kind_of(&c.program.types, base.type) == .Union {
+				for v_opt in types.union_data(&c.program.types, base.type).variants {
+					if v_opt != types.VOID && v_opt != types.INVALID {
+						if target == types.INVALID {
+							target = v_opt
+							target_ok = true
+						} else if target != v_opt {
+							target = types.INVALID
+							target_ok = false
+						}
+					}
+				}
+			}
+			if !target_ok {
+				diag.add(c.diags, e.pos, "optional type assertion '.?' requires a union with a single non-nil variant")
+				return nil
+			}
+		} else {
+			target, target_ok = resolve_type_expr(&c.program.types, e.type_expr, c.diags, "type assertion")
+		}
 		if !target_ok {
 			return nil
 		}
@@ -10868,7 +10890,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.left = arg
 				return out
 			}
-			diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, and cstrings")
+diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, and cstrings")
 			return nil
 		}
 		if callee_index < 0 && e.name == "cstring" {
@@ -11092,7 +11114,7 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 					return nil
 				}
 				if internal_variadic && found == callee.variadic_index {
-					diag.add(c.diags, e.args[ai].pos, "variadic parameter '%s' cannot be passed by name", aname)
+diag.add(c.diags, e.args[ai].pos, "variadic parameter '%s' cannot be passed by name", aname)
 					return nil
 				}
 				if filled[found] {
