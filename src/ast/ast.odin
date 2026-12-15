@@ -128,6 +128,14 @@ Proc_Type_Decl :: struct {
 	pos: int,
 }
 
+Union_Decl :: struct {
+	name: string,
+	name_pos: int,
+	variants: []^Type_Expr,
+	pos: int,
+	end_pos: int,
+}
+
 Distinct_Decl :: struct {
 	name: string,
 	name_pos: int,
@@ -173,6 +181,7 @@ File :: struct {
 	enums: []Enum_Decl,
 	distincts: []Distinct_Decl,
 	proc_types: []Proc_Type_Decl,
+	unions: []Union_Decl,
 	foreign_libs: []Foreign_Lib,
 	imports: []Import_Decl,
 	// Ownership lists for nodes allocated by the parser.

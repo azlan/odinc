@@ -202,7 +202,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		mov_r32_r32(e, .RAX, .RAX)
 	case .Int, .I64, .U64, .Typeid, .Rawptr:
 		// Already represented in a full 64-bit register word.
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union:
 	}
 }
 
@@ -223,7 +223,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union:
 		unreachable()
 	}
 }
@@ -260,7 +260,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union:
 		unreachable()
 	}
 }
@@ -608,6 +608,20 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		}
 		for i in 0 ..< info.array_len {
 			classify_type_into(tt, info.elem, base + i * elem_size, classes)
+		}
+	case .Union:
+		{
+			udata := types.union_data(tt, id)
+			for variant in udata.variants {
+				tmp_classes: [2]Eightbyte_Class
+				classify_type_into(tt, variant, base, &tmp_classes)
+				for w in 0 ..< 2 {
+					cur := classes[w]
+					merged := merge_eightbyte_class(cur, tmp_classes[w])
+					classes[w] = merged
+				}
+			}
+			mark_eightbyte_class(classes, base + udata.tag_offset, .Integer)
 		}
 	case .String, .Slice, .Any:
 		mark_eightbyte_class(classes, base, .Integer)
@@ -1677,6 +1691,31 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(header_off))
 		return
 	}
+	if dst == .Union {
+		src_type := expr.left.type
+		udata := types.union_data(tt, expr.type)
+		temp_off := alloc_temp(p, udata.size)
+		emit_store_value_at_rbp(p, src_type, -i32(temp_off))
+		// Zero any data bytes beyond the stored source value.
+		{
+			off := align8(types.size_of(tt, src_type))
+			xor_r32_r32(e, .RAX, .RAX)
+			for off < udata.data_size {
+				end := off + 8
+				if end > udata.data_size {
+					end = udata.data_size
+				}
+				for off < end {
+					mov_m8_r64(e, .RBP, -i32(temp_off) + i32(off), .RAX)
+					off += 1
+				}
+			}
+		}
+		mov_r64_imm64(e, .RAX, u64(src_type))
+		mov_m64_r64(e, .RBP, -i32(temp_off) + i32(udata.tag_offset), .RAX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		return
+	}
 	switch dst {
 	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Typeid:
 		if src == .F32 {
@@ -1709,7 +1748,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union:
 		unreachable()
 	}
 }
@@ -1825,7 +1864,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RCX, 0, .RAX)
 			mov_m64_r64(e, .RCX, 8, .RAX)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid:
+		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union:
 			ud2(e)
 		}
 
@@ -1962,12 +2001,20 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Type_Of:
 		emit_expr(p, expr.left)
-		mov_r64_m64(e, .RAX, .RAX, 8)
+		if types.kind_of(&p.m.program.types, expr.left.type) == .Union {
+			mov_r64_m64(e, .RAX, .RAX, i32(types.union_data(&p.m.program.types, expr.left.type).tag_offset))
+		} else {
+			mov_r64_m64(e, .RAX, .RAX, 8)
+		}
 
 	case .Type_Assert:
 		emit_expr(p, expr.left)
 		push_rax(p)
-		mov_r64_m64(e, .RCX, .RAX, 8)
+		if types.kind_of(&p.m.program.types, expr.left.type) == .Union {
+			mov_r64_m64(e, .RCX, .RAX, i32(types.union_data(&p.m.program.types, expr.left.type).tag_offset))
+		} else {
+			mov_r64_m64(e, .RCX, .RAX, 8)
+		}
 		mov_r64_imm64(e, .RAX, u64(expr.type))
 		cmp_r64_r64(e, .RCX, .RAX)
 		pop_reg(p, .RAX)
@@ -1975,7 +2022,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_jcc(p, .E, ok_label)
 		emit_abort_with_message(p, transmute([]u8)string("odinc: type assertion failed\n"))
 		bind_label(p, ok_label)
-		mov_r64_m64(e, .RAX, .RAX, 0)
+		if types.kind_of(&p.m.program.types, expr.left.type) != .Union {
+			mov_r64_m64(e, .RAX, .RAX, 0)
+		}
 		emit_load_at_rax(p, expr.type)
 
 	case .Proc_Value:
@@ -2348,7 +2397,11 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	bool_slot := return_slot_offset(tt, types.BOOL, &cursor)
 	emit_expr(p, call.left)
 	push_rax(p)
-	mov_r64_m64(e, .RCX, .RAX, 8)
+	if types.kind_of(tt, call.left.type) == .Union {
+		mov_r64_m64(e, .RCX, .RAX, i32(types.union_data(tt, call.left.type).tag_offset))
+	} else {
+		mov_r64_m64(e, .RCX, .RAX, 8)
+	}
 	mov_r64_imm64(e, .RAX, u64(target))
 	cmp_r64_r64(e, .RCX, .RAX)
 	pop_reg(p, .RAX)
@@ -2358,7 +2411,9 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	emit_zero_bytes_at_rbp(p, -i32(buf_off), return_buffer_size(tt, rets[:]))
 	emit_jmp(p, done_label)
 	bind_label(p, match_label)
-	mov_r64_m64(e, .RAX, .RAX, 0)
+	if types.kind_of(tt, call.left.type) != .Union {
+		mov_r64_m64(e, .RAX, .RAX, 0)
+	}
 	emit_load_at_rax(p, target)
 	if is_aggregate_type(p, target) {
 		lea_r64_m64(e, .RCX, .RBP, -i32(buf_off) + i32(target_slot))
@@ -3121,7 +3176,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		}
 		global_offsets[i] = len(m.data)
 		kind := types.kind_of(&program.types, g.type)
-		if kind == .Struct || kind == .Array {
+		if kind == .Struct || kind == .Array || kind == .Union {
 			for bi in 0 ..< size {
 				b := u8(0)
 				if bi < len(g.aggregate_bytes) {

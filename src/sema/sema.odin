@@ -1040,7 +1040,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	kind := types.kind_of(env.tt, expected)
 	if e.kind == .Nil_Literal {
 		#partial switch kind {
-		case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure, .Rawptr:
+		case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure, .Rawptr, .Union:
 			// Destination bytes are already zero; no runtime init descriptor is needed.
 			return true
 		}
@@ -1283,6 +1283,76 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		})
 		return true
 
+	case .Union:
+		{
+			udata := types.union_data(env.tt, expected)
+			variant := types.INVALID
+			if e.kind == .Address_Of {
+				_, _, pt, pt_ok := eval_pointer_address(env, e)
+				if pt_ok {
+					for v in udata.variants {
+						if v == pt { variant = v; break }
+					}
+				}
+			} else if e.kind == .Slice_Expr {
+				_, _, _, st, st_ok := eval_slice_address(env, e)
+				if st_ok {
+					for v in udata.variants {
+						if v == st { variant = v; break }
+					}
+				}
+			} else {
+				val, val_ok := const_eval_expr(env, e, false)
+				if !val_ok {
+					return false
+				}
+				for v in udata.variants {
+					if v == val.type {
+						variant = v
+						break
+					}
+				}
+				if variant == types.INVALID {
+					if val.type == types.INT {
+						for v in udata.variants {
+							if types.is_integer(env.tt, v) {
+								if _, cok := const_int_to_type(env.tt, val, v); cok {
+									variant = v
+									break
+								}
+							} else if types.is_float(env.tt, v) {
+								variant = v
+								break
+							}
+						}
+					} else if val.type == types.F64 {
+						for v in udata.variants {
+							if types.is_float(env.tt, v) {
+								variant = v
+								break
+							}
+						}
+					} else if val.type == types.STRING {
+						for v in udata.variants {
+							if v == types.STRING || v == types.CSTRING {
+								variant = v
+								break
+							}
+						}
+					}
+				}
+			}
+			if variant == types.INVALID {
+				diag.add(env.diags, e.pos, "cannot initialize union '%s' with this value", type_name(env.tt, expected))
+				return false
+			}
+			if !const_eval_aggregate_into(env, e, variant, dst, base, inits) {
+				return false
+			}
+			write_le_int(dst, base + udata.tag_offset, 8, u64(variant))
+			return true
+		}
+
 	case .Void, .Invalid, .Typeid, .Rawptr, .Any:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
@@ -1402,6 +1472,9 @@ Struct_Layout_Env :: struct {
 	decls: []ast.Struct_Decl,
 	ids: []types.ID,
 	state: []Struct_Layout_State,
+	union_decls: []ast.Union_Decl,
+	union_ids: []types.ID,
+	union_state: []Struct_Layout_State,
 	diags: ^diag.List,
 }
 
@@ -1470,6 +1543,71 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 // Ensure struct types used by value (directly or as array elements) are laid out
 // before array sizes are computed. Pointers do not require a complete pointee.
 @(private)
+layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
+	switch env.union_state[index] {
+	case .Done:
+		return true
+	case .Failed:
+		return false
+	case .InProgress:
+		diag.add(env.diags, env.union_decls[index].name_pos, "union '%s' contains itself by value", env.union_decls[index].name)
+		return false
+	case .Unresolved:
+	}
+	env.union_state[index] = .InProgress
+	ud := &env.union_decls[index]
+	id := env.union_ids[index]
+	data := types.union_data(env.tt, id)
+	if len(ud.variants) == 0 {
+		diag.add(env.diags, ud.name_pos, "union '%s' has no variants", ud.name)
+		env.union_state[index] = .Failed
+		return false
+	}
+	max_size := 0
+	max_align := 1
+	for vte in ud.variants {
+		if !struct_dependencies_ready(env, vte) {
+			env.union_state[index] = .Failed
+			return false
+		}
+		vt, vt_ok := resolve_type_expr(env.tt, vte, env.diags, "union variant type")
+		if !vt_ok || vt == types.INVALID || vt == types.VOID {
+			env.union_state[index] = .Failed
+			return false
+		}
+		if vt == id {
+			diag.add(env.diags, vte.pos, "union '%s' contains itself by value", ud.name)
+			env.union_state[index] = .Failed
+			return false
+		}
+		append(&data.variants, vt)
+		vinfo := types.info_of(env.tt, vt)
+		if vinfo.size > max_size {
+			max_size = vinfo.size
+		}
+		if vinfo.align > max_align {
+			max_align = vinfo.align
+		}
+	}
+	tag_offset := align_up_int(max_size, 8)
+	size := tag_offset + 8
+	align := max_align
+	if align < 8 {
+		align = 8
+	}
+	data.data_size = max_size
+	data.tag_offset = tag_offset
+	data.size = size
+	data.align = align
+	data.complete = true
+	info := types.info_of(env.tt, id)
+	info.size = size
+	info.align = align
+	env.union_state[index] = .Done
+	return true
+}
+
+@(private)
 struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -> bool {
 	if te == nil {
 		return true
@@ -1484,6 +1622,9 @@ struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -
 		id := types.find_named(env.tt, te.name)
 		if id != types.INVALID && types.kind_of(env.tt, id) == .Struct && !types.is_distinct(env.tt, id) && !types.is_enum(env.tt, id) {
 			return layout_struct(env, types.info_of(env.tt, id).struct_index)
+		}
+		if id != types.INVALID && types.kind_of(env.tt, id) == .Union {
+			return layout_union(env, types.info_of(env.tt, id).union_index)
 		}
 	}
 	return true
@@ -1708,6 +1849,44 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		if expr.kind == .Float_Literal && types.is_float(tt, want) {
 			expr.type = want
 			return true
+		}
+	}
+	if types.kind_of(tt, want) == .Union {
+		udata := types.union_data(tt, want)
+		for variant in udata.variants {
+			matched := false
+			if expr.type == variant {
+				matched = true
+			} else if expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(tt, variant) && int_literal_fits_type(tt, expr.int_value, variant) {
+				expr.type = variant
+				matched = true
+			} else if magnitude, is_neg := negative_int_literal_magnitude(expr); is_neg && types.is_integer(tt, variant) && negative_literal_fits_type(tt, magnitude, variant) {
+				expr.type = variant
+				matched = true
+			} else if expr.kind == .Float_Literal && types.is_float(tt, variant) {
+				expr.type = variant
+				matched = true
+			} else if expr.kind == .String_Literal && (variant == types.STRING || variant == types.CSTRING) {
+				expr.type = variant
+				matched = true
+			} else if expr.kind == .Nil_Literal {
+				vk := types.kind_of(tt, variant)
+				if vk == .Pointer || vk == .Multi_Pointer || vk == .Slice || vk == .String || vk == .CString || vk == .Procedure || vk == .Rawptr || vk == .Any {
+					expr.type = variant
+					matched = true
+				}
+			}
+			if matched {
+				saved := expr^
+				boxed := new_expr(c)
+				boxed^ = saved
+				expr.kind = .Conversion
+				expr.type = want
+				expr.left = boxed
+				expr.right = nil
+				expr.args = nil
+				return true
+			}
 		}
 	}
 	return false
@@ -2419,13 +2598,26 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if base == nil {
 			return nil
 		}
-		if base.type != types.ANY {
-			diag.add(c.diags, e.pos, "type assertion requires an 'any' value, got %s", type_name(&c.program.types, base.type))
+		if base.type != types.ANY && types.kind_of(&c.program.types, base.type) != .Union {
+			diag.add(c.diags, e.pos, "type assertion requires an 'any' or union value, got %s", type_name(&c.program.types, base.type))
 			return nil
 		}
 		target, target_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "type assertion")
 		if !target_ok {
 			return nil
+		}
+		if types.kind_of(&c.program.types, base.type) == .Union {
+			found_variant := false
+			for v in types.union_data(&c.program.types, base.type).variants {
+				if v == target {
+					found_variant = true
+					break
+				}
+			}
+			if !found_variant {
+				diag.add(c.diags, e.pos, "cannot type assert %s to %s: not a variant of the union", type_name(&c.program.types, base.type), type_name(&c.program.types, target))
+				return nil
+			}
 		}
 		out := new_expr(c)
 		out.kind = .Type_Assert
@@ -3473,8 +3665,8 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			if base == nil {
 				return nil, false
 			}
-			if base.type != types.ANY {
-				diag.add(c.diags, stmt.expr.pos, "type switch requires an 'any' value, got %s", type_name(&c.program.types, base.type))
+			if base.type != types.ANY && types.kind_of(&c.program.types, base.type) != .Union {
+				diag.add(c.diags, stmt.expr.pos, "type switch requires an 'any' or union value, got %s", type_name(&c.program.types, base.type))
 				return nil, false
 			}
 			tag = new_expr(c)
@@ -3522,6 +3714,17 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 						if !tid_ok {
 							values_ok = false
 							break
+						}
+						if types.kind_of(&c.program.types, tag.left.type) == .Union {
+							is_variant := false
+							for v in types.union_data(&c.program.types, tag.left.type).variants {
+								if v == tid { is_variant = true; break }
+							}
+							if !is_variant {
+								diag.add(c.diags, av.pos, "type %s is not a variant of union %s", type_name(&c.program.types, tid), type_name(&c.program.types, tag.left.type))
+								values_ok = false
+								break
+							}
 						}
 						ce := new_expr(c)
 						ce.kind = .Int_Literal
@@ -3748,6 +3951,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			valid = false
 		}
 	}
+	for &ud in file.unions {
+		if !register_top_name(&names, ud.name, ud.name_pos, diags) {
+			valid = false
+		}
+	}
 	if !valid {
 		checked.destroy_program(&program)
 		return {}, false
@@ -3797,15 +4005,30 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 		types.add_distinct(&program.types, dd.name, ut)
 	}
+	union_ids := make([]types.ID, len(file.unions))
+	defer delete(union_ids)
+	union_states := make([]Struct_Layout_State, len(file.unions))
+	defer delete(union_states)
+	for &ud, i in file.unions {
+		union_ids[i] = types.add_union_placeholder(&program.types, ud.name)
+	}
 	layout_env := Struct_Layout_Env{
 		tt = &program.types,
 		decls = file.structs,
 		ids = struct_ids,
 		state = struct_states,
+		union_decls = file.unions,
+		union_ids = union_ids,
+		union_state = union_states,
 		diags = diags,
 	}
 	for i in 0 ..< len(file.structs) {
 		if !layout_struct(&layout_env, i) {
+			valid = false
+		}
+	}
+	for i in 0 ..< len(file.unions) {
+		if !layout_union(&layout_env, i) {
 			valid = false
 		}
 	}
@@ -4127,6 +4350,17 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				offset = 0,
 				target = pi,
 			})
+			continue
+
+		case .Union:
+			size := types.size_of(&program.types, g.type)
+			buf := make([]u8, size)
+			if !const_eval_aggregate_into(&const_env, gd.expr, g.type, buf, 0, &g.inits) {
+				delete(buf)
+				global_valid = false
+				continue
+			}
+			g.aggregate_bytes = buf
 			continue
 
 		case .Pointer:

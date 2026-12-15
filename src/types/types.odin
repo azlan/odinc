@@ -26,7 +26,7 @@ RAWPTR  :: ID(17)
 ANY     :: ID(18)
 FIRST_DYNAMIC :: ID(19)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union }
 
 Info :: struct {
 	kind: Kind,
@@ -36,6 +36,7 @@ Info :: struct {
 	array_len: int, // Array length
 	struct_index: int,
 	proc_index: int,
+	union_index: int,
 	name: string,
 	owns_name: bool,
 	is_enum: bool,
@@ -55,6 +56,15 @@ Proc_Data :: struct {
 	is_variadic: bool,
 }
 
+Union_Data :: struct {
+	variants: [dynamic]ID,
+	size: int,
+	align: int,
+	data_size: int,
+	tag_offset: int,
+	complete: bool,
+}
+
 Struct_Data :: struct {
 	fields: [dynamic]Field,
 	size: int,
@@ -66,6 +76,7 @@ Table :: struct {
 	infos: [dynamic]Info,
 	structs: [dynamic]Struct_Data,
 	proc_types: [dynamic]Proc_Data,
+	unions: [dynamic]Union_Data,
 }
 
 table_init :: proc(t: ^Table) {
@@ -106,6 +117,10 @@ table_destroy :: proc(t: ^Table) {
 		delete(pd.returns)
 	}
 	delete(t.proc_types)
+	for &u in t.unions {
+		delete(u.variants)
+	}
+	delete(t.unions)
 	t^ = Table{}
 }
 
@@ -136,7 +151,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -196,7 +211,7 @@ is_float :: proc(t: ^Table, id: ID) -> bool {
 
 find_named :: proc(t: ^Table, name: string) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if (t.infos[i].kind == .Struct || t.infos[i].is_enum || t.infos[i].is_distinct || (t.infos[i].kind == .Procedure && t.infos[i].name != "proc")) && t.infos[i].name == name {
+		if (t.infos[i].kind == .Struct || t.infos[i].kind == .Union || t.infos[i].is_enum || t.infos[i].is_distinct || (t.infos[i].kind == .Procedure && t.infos[i].name != "proc")) && t.infos[i].name == name {
 			return ID(i)
 		}
 	}
@@ -391,6 +406,31 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool)
 		proc_index = len(t.proc_types) - 1,
 	})
 	return ID(len(t.infos) - 1)
+}
+
+is_union :: proc(t: ^Table, id: ID) -> bool {
+	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Union
+}
+
+add_union_placeholder :: proc(t: ^Table, name: string) -> ID {
+	name_copy := make([]u8, len(name))
+	copy(name_copy, name)
+	owned_name := string(name_copy)
+	append(&t.unions, Union_Data{align = 1})
+	append(&t.infos, Info{
+		kind = .Union,
+		name = owned_name,
+		owns_name = true,
+		align = 1,
+		union_index = len(t.unions) - 1,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+union_data :: proc(t: ^Table, id: ID) -> ^Union_Data {
+	info := info_of(t, id)
+	assert(info.kind == .Union)
+	return &t.unions[info.union_index]
 }
 
 struct_data :: proc(t: ^Table, id: ID) -> ^Struct_Data {

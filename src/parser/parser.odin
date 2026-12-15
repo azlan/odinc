@@ -503,10 +503,11 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	enums := make([dynamic]ast.Enum_Decl, 0, 4)
 	distincts := make([dynamic]ast.Distinct_Decl, 0, 4)
 	proc_types := make([dynamic]ast.Proc_Type_Decl, 0, 4)
+	unions := make([dynamic]ast.Union_Decl, 0, 4)
 	foreign_libs := make([dynamic]ast.Foreign_Lib, 0, 4)
 	imports := make([dynamic]ast.Import_Decl, 0, 4)
 
-	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, distincts: ^[dynamic]ast.Distinct_Decl, proc_types: ^[dynamic]ast.Proc_Type_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
+	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, distincts: ^[dynamic]ast.Distinct_Decl, proc_types: ^[dynamic]ast.Proc_Type_Decl, unions: ^[dynamic]ast.Union_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
 		f.procs = procs[:]
 		f.consts = consts[:]
 		f.globals = globals[:]
@@ -514,6 +515,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 		f.enums = enums[:]
 		f.distincts = distincts[:]
 		f.proc_types = proc_types[:]
+		f.unions = unions[:]
 		f.foreign_libs = foreign_libs[:]
 		f.imports = imports[:]
 		f.stmts_owned = p.owned_stmts[:]
@@ -523,12 +525,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if _, pkg_ok := expect(&p, .Kw_Package); !pkg_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	name_tok, name_ok := expect(&p, .Ident)
 	if !name_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.package_name = text_of(file, name_tok)
@@ -650,6 +652,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 					break
 				}
 				append(&enums, ed)
+			} else if third.kind == .Kw_Union {
+				ud, ud_ok := parse_union_decl(&p, file)
+				if !ud_ok {
+					break
+				}
+				append(&unions, ud)
 			} else if third.kind == .Kw_Distinct {
 				dd, dd_ok := parse_distinct_decl(&p, file)
 				if !dd_ok {
@@ -680,7 +688,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if p.failed {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.procs = procs[:]
@@ -690,6 +698,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	f.enums = enums[:]
 	f.distincts = distincts[:]
 	f.proc_types = proc_types[:]
+	f.unions = unions[:]
 	f.foreign_libs = foreign_libs[:]
 	f.imports = imports[:]
 	f.stmts_owned = p.owned_stmts[:]
@@ -930,6 +939,45 @@ parse_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> (ptd: ast.Proc_T
 	if !te_ok { return ptd, false }
 	ptd.type_expr = te
 	return ptd, true
+}
+
+@(private)
+parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl, ok: bool) {
+	name_tok := advance(p)
+	ud.name = text_of(file, name_tok)
+	ud.name_pos = name_tok.pos
+	ud.pos = name_tok.pos
+	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return ud, false }
+	if _, kw_ok := expect(p, .Kw_Union); !kw_ok { return ud, false }
+	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ud, false }
+	variants := make([dynamic]^ast.Type_Expr, 0, 4)
+	for peek(p).kind != .RBrace {
+		if peek(p).kind == .EOF {
+			fail(p, peek(p), "unterminated union declaration; expected '}'")
+			delete(variants)
+			return ud, false
+		}
+		te, te_ok := parse_type_expr(p, file)
+		if !te_ok {
+			delete(variants)
+			return ud, false
+		}
+		append(&variants, te)
+		if peek(p).kind == .Comma {
+			advance(p)
+			if peek(p).kind == .RBrace { break }
+			continue
+		}
+		break
+	}
+	end_tok, end_ok := expect(p, .RBrace)
+	if !end_ok {
+		delete(variants)
+		return ud, false
+	}
+	ud.variants = variants[:]
+	ud.end_pos = end_tok.pos
+	return ud, true
 }
 
 @(private)

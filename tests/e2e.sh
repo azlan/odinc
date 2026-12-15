@@ -3213,6 +3213,32 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run union_basics 42 'package main
+U :: union { int, string }
+P :: struct { x: int }
+V :: union { int, P }
+G: U = 40
+main :: proc() -> int {
+	u: U = 42
+	if u.(int) != 42 { return 1 }
+	v, ok := u.(string)
+	if ok || v != "" { return 2 }
+	u = "hi"
+	if u.(string) != "hi" { return 3 }
+	switch u.(type) {
+	case string:
+		if u.(string) != "hi" { return 4 }
+	case:
+		return 5
+	}
+	w: V = P{7}
+	if w.(P).x != 7 { return 6 }
+	if G.(int) != 40 { return 7 }
+	vv, ok2 := w.(int)
+	if ok2 || vv != 0 { return 8 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
