@@ -83,6 +83,9 @@ Union_Data :: struct {
 	align: int,
 	data_size: int,
 	tag_offset: int,
+	tag_size: int,
+	no_nil: bool,
+	shared_nil: bool,
 	complete: bool,
 }
 
@@ -110,12 +113,15 @@ Generic_Struct_Info :: struct {
 Generic_Union_Info :: struct {
 	name: string,
 	poly_names: []string,
+	no_nil: bool,
+	shared_nil: bool,
 	variants: []^ast.Type_Expr,
 }
 
 Generic_Union_Instantiation :: struct {
 	name: string,
 	bounds: []ID,
+	int_bounds: []int,
 	id: ID,
 	in_progress: bool,
 }
@@ -123,6 +129,7 @@ Generic_Union_Instantiation :: struct {
 Generic_Instantiation :: struct {
 	name: string,
 	bounds: []ID,
+	int_bounds: []int,
 	id: ID,
 	in_progress: bool,
 }
@@ -736,6 +743,68 @@ union_data :: proc(t: ^Table, id: ID) -> ^Union_Data {
 	info := info_of(t, id)
 	assert(info.kind == .Union)
 	return &t.unions[info.union_index]
+}
+
+@(private)
+union_align_up :: proc(v, a: int) -> int {
+	if a <= 1 {
+		return v
+	}
+	return ((v + a - 1) / a) * a
+}
+
+finalize_union_layout :: proc(t: ^Table, id: ID, max_size, max_align: int, no_nil, shared_nil: bool) {
+	data := union_data(t, id)
+	count := len(data.variants)
+	tag_align := 1
+	if count >= 256 {
+		if count < 65536 {
+			tag_align = 2
+		} else {
+			tag_align = 4
+		}
+	}
+	if max_align > tag_align {
+		tag_align = max_align
+	}
+	tag_size := tag_align
+	if tag_size > 8 {
+		tag_size = 8
+	}
+	if tag_size < 1 {
+		tag_size = 1
+	}
+	tag_offset := union_align_up(max_size, tag_size)
+	size := tag_offset + tag_size
+	align := max_align
+	if align < 1 {
+		align = 1
+	}
+	size = union_align_up(size, align)
+	data.data_size = max_size
+	data.tag_offset = tag_offset
+	data.tag_size = tag_size
+	data.no_nil = no_nil
+	data.shared_nil = shared_nil
+	data.size = size
+	data.align = align
+	data.complete = true
+	info := info_of(t, id)
+	info.size = size
+	info.align = align
+}
+
+union_tag_for_variant :: proc(t: ^Table, union_id: ID, variant_id: ID) -> (u64, bool) {
+	data := union_data(t, union_id)
+	for v, i in data.variants {
+		if v == variant_id {
+			if data.no_nil {
+				return u64(i), true
+			}
+			return u64(i + 1), true
+		}
+	}
+	return 0, false
 }
 
 is_bit_set :: proc(t: ^Table, id: ID) -> bool {

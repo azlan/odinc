@@ -5,16 +5,19 @@ Binary_Op :: enum u8 { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt
 Assign_Op :: enum u8 { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }
 Expr_Kind :: enum u8 { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Set_Literal, Imaginary_Literal, Ternary, Implicit_Selector, Spread, Caller_Location, Cast, Range_Expr, Panic, Uninitialized }
 
-Type_Expr_Kind :: enum u8 { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum, Anonymous_Union, Type_Of_Expr }
+Type_Expr_Kind :: enum u8 { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum, Anonymous_Union, Type_Of_Expr, Expr_Arg }
 Type_Expr :: struct {
 	kind: Type_Expr_Kind,
 	proc_variadic: bool,
 	proc_contextless: bool,
+	union_no_nil: bool,
+	union_shared_nil: bool,
 	pos: int,
 	elem: ^Type_Expr,
 	key_elem: ^Type_Expr,
 	array_len: int,
 	array_len_expr: ^Expr,
+	const_expr: ^Expr,
 	pkg: string,
 	name: string,
 	array_len_name: string,
@@ -179,6 +182,8 @@ Union_Decl :: struct {
 	name: string,
 	private_file: bool,
 	name_pos: int,
+	no_nil: bool,
+	shared_nil: bool,
 	variants: []^Type_Expr,
 	pos: int,
 	end_pos: int,
@@ -227,6 +232,7 @@ Proc :: struct {
 	is_fini: bool,
 	optional_ok: bool,
 	contextless: bool,
+	c_conv: bool,
 	foreign_link_name: string,
 	is_asm: bool,
 	enclosing_poly_names: []string,

@@ -186,6 +186,7 @@ Program :: struct {
 	proc_base_index: map[string]int,
 	globals: [dynamic]Global,
 	global_index: map[string]int,
+	global_init_procs: [dynamic]int,
 	foreign_lib_specs: [dynamic]string,
 }
 
@@ -243,6 +244,7 @@ destroy_program :: proc(program: ^Program) {
 		delete(g.inits)
 	}
 	delete(program.globals)
+	delete(program.global_init_procs)
 	for spec in program.foreign_lib_specs {
 		delete(spec)
 	}

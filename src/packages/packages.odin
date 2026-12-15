@@ -401,10 +401,12 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 @(private)
 destroy_imported_files :: proc(ctx: ^Load_Context) {
 	for i in 1 ..< len(ctx.packages) {
-		for &f in ctx.packages[i].files {
+		files := ctx.packages[i].files
+		for fi in 0 ..< len(files) {
+			f := files[fi]
 			if f != nil {
 				ast.destroy_file(f)
-				f = nil
+				files[fi] = nil
 			}
 		}
 	}
@@ -1509,7 +1511,8 @@ symbol_lookup :: proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (stri
 			return mangled, true
 		}
 	}
-	return pkg.symbols[name]
+	v, ok := pkg.symbols[name]
+	return v, ok
 }
 
 @(private)
@@ -1611,9 +1614,11 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 			}
 			lookup_decl :: proc(pkg2: ^Package, name: string, private_file: bool, fi2: int) -> (string, bool) {
 				if private_file {
-					return pkg2.symbols[scoped_symbol_key(name, fi2)]
+					v, ok := pkg2.symbols[scoped_symbol_key(name, fi2)]
+					return v, ok
 				}
-				return pkg2.symbols[name]
+				v, ok := pkg2.symbols[name]
+				return v, ok
 			}
 			for &pd in f.procs {
 				if pd.is_foreign && pd.foreign_link_name == "" {
@@ -2036,6 +2041,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 		rewrite_type(ctx, pkg_index, tv, loc)
 	}
 	rewrite_expr(ctx, pkg_index, te.array_len_expr, loc)
+	rewrite_expr(ctx, pkg_index, te.const_expr, loc)
 }
 
 Rewrite_Task :: struct {
@@ -2452,7 +2458,9 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	main.owned_bytes = new_bytes
 
 	for i := 1; i < n; i += 1 {
-		for &f in ctx.packages[i].files {
+		files_i := ctx.packages[i].files
+		for fi_m := 0; fi_m < len(files_i); fi_m += 1 {
+			f := files_i[fi_m]
 			if f == nil {
 				continue
 			}

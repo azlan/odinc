@@ -103,6 +103,8 @@ mov_r32_r32 :: proc(e: ^Emitter, dst, src: Reg) {
 
 add_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x01, dst, src, true) }
 sub_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x29, dst, src, true) }
+adc_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x11, dst, src, true) }
+sbb_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x19, dst, src, true) }
 and_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x21, dst, src, true) }
 or_r64_r64  :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x09, dst, src, true) }
 xor_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) { emit_alu_rr(e, 0x31, dst, src, true) }
@@ -156,6 +158,9 @@ emit_group3_b64 :: proc(e: ^Emitter, extension: u8, reg: Reg) {
 	append(&e.code, 0xF7, 0xC0 | ((extension & 0x07) << 3) | (u8(reg) & 0x07))
 }
 
+// mul r64: RDX:RAX = RAX * reg (unsigned)
+mul_r64 :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 4, reg) }
+
 neg_r64  :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 3, reg) }
 idiv_r64 :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 7, reg) }
 div_r64  :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 6, reg) }
@@ -170,6 +175,12 @@ shl_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 shr_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
 	append(&e.code, 0xC1, 0xC0 | (5 << 3) | (u8(reg) & 0x07), count)
+}
+
+// sar r64, imm8
+sar_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
+	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xC1, 0xC0 | (7 << 3) | (u8(reg) & 0x07), count)
 }
 
 // movsxd r64, r/m32 (register direct).

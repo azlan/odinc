@@ -274,12 +274,28 @@ parse_type_arg_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Type_Expr
 	args := make([dynamic]^ast.Type_Expr, 0, 2)
 	if peek(p).kind != .RParen {
 		for {
+			saved_at := p.at
+			saved_diags := len(p.diags.items)
+			saved_failed := p.failed
 			te, te_ok := parse_type_expr(p, file)
-			if !te_ok {
-				delete(args)
-				return nil, false
+			is_arg_ok := te_ok && (peek(p).kind == .Comma || peek(p).kind == .RParen)
+			if !is_arg_ok {
+				p.at = saved_at
+				if len(p.diags.items) > saved_diags {
+					resize(&p.diags.items, saved_diags)
+				}
+				p.failed = saved_failed
+				ex, ex_ok := parse_expr_nested(p, file)
+				if !ex_ok {
+					delete(args)
+					return nil, false
+				}
+				arg_te := new_type_expr(p, .Expr_Arg, ex.pos)
+				arg_te.const_expr = ex
+				append(&args, arg_te)
+			} else {
+				append(&args, te)
 			}
-			append(&args, te)
 			if peek(p).kind == .Comma {
 				advance(p)
 				if peek(p).kind == .RParen {
@@ -614,7 +630,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			if !decoded_ok {
 				return nil, false
 			}
-			if string(decoded) == "contextless" {
+			if string(decoded) == "contextless" || string(decoded) == "c" {
 				is_contextless = true
 			}
 			delete(decoded)
@@ -995,7 +1011,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .Kw_Union {
 		tok := advance(p)
-		skip_directives(p, file)
+		un_no_nil, un_shared_nil := parse_union_directives(p, file)
 		if _, lb_ok := expect(p, .LBrace); !lb_ok {
 			return nil, false
 		}
@@ -1024,6 +1040,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			return nil, false
 		}
 		node := new_type_expr(p, .Anonymous_Union, tok.pos)
+		node.union_no_nil = un_no_nil
+		node.union_shared_nil = un_shared_nil
 		node.anon_variants = variants[:]
 		return node, true
 	}
@@ -1470,8 +1488,14 @@ when_operand_key :: proc(p: ^Parser, e: ^ast.Expr) -> (string, bool) {
 	case .String_Literal:
 		return string(e.string_bytes), true
 	case .Call:
-		if e.name == "size_of" && len(e.args) == 1 && e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Named {
-			switch e.args[0].type_expr.name {
+		if e.name == "size_of" && len(e.args) == 1 {
+			tname := ""
+			if e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Named {
+				tname = e.args[0].type_expr.name
+			} else if e.args[0].kind == .Ident {
+				tname = e.args[0].name
+			}
+			switch tname {
 			case "rawptr", "int", "i64", "u64", "uintptr", "f64", "typeid":
 				return "8", true
 			case "string", "any", "slice":
@@ -1483,9 +1507,9 @@ when_operand_key :: proc(p: ^Parser, e: ^ast.Expr) -> (string, bool) {
 			case "i8", "u8", "byte", "bool":
 				return "1", true
 			}
-		}
-		if e.name == "size_of" && len(e.args) == 1 && e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Pointer {
-			return "8", true
+			if e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Pointer {
+				return "8", true
+			}
 		}
 		return "", false
 	}
@@ -1502,7 +1526,7 @@ eval_when_cond :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 		return e.bool_value
 	case .Ident:
 		switch e.name {
-		case "ODIN_NO_RTTI", "ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_TEST", "__ODIN_INTERNAL_BY_REFERENCE":
+		case "ODIN_NO_RTTI", "ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_TEST", "__ODIN_INTERNAL_BY_REFERENCE":
 			return false
 		}
 		return true
@@ -2709,7 +2733,7 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 		}
 		ud.poly_names = poly_names[:]
 	}
-	skip_directives(p, file)
+	ud.no_nil, ud.shared_nil = parse_union_directives(p, file)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ud, false }
 	variants := make([dynamic]^ast.Type_Expr, 0, 4)
 	for peek(p).kind != .RBrace {
@@ -3107,10 +3131,14 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 		return cd, false
 	}
 	if expr.kind == .Ternary && expr.left != nil {
-		if eval_when_cond(p, expr.left) {
-			cd.expr = expr.right
+		if when_cond_parse_time_safe(p, expr.left) {
+			if eval_when_cond(p, expr.left) {
+				cd.expr = expr.right
+			} else {
+				cd.expr = expr.low
+			}
 		} else {
-			cd.expr = expr.low
+			cd.expr = expr
 		}
 	} else {
 		cd.expr = expr
@@ -3235,6 +3263,7 @@ rewrite_type_ref_name :: proc(te: ^ast.Type_Expr, from_name, to_name: string) {
 		rewrite_type_ref_name(tv, from_name, to_name)
 	}
 	rewrite_expr_ref_name(te.array_len_expr, from_name, to_name)
+	rewrite_expr_ref_name(te.const_expr, from_name, to_name)
 }
 
 @(private)
@@ -3337,14 +3366,30 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		return mangled
 	}
 	_ = mangle_one
-	for i in snap_consts ..< len(p.nested_consts) {
-		orig := p.nested_consts[i].name
-		p.nested_counter += 1
-		mangled := fmt.aprintf("%s$nested%d", orig, p.nested_counter)
-		p.nested_consts[i].name = mangled
-		rewrite_all(p, body, snap_procs, orig, mangled)
-		for ni in snap_consts ..< len(p.nested_consts) {
-			rewrite_expr_ref_name(p.nested_consts[ni].expr, orig, mangled)
+	if len(p.nested_consts) > snap_consts {
+		const_orig := make([]string, len(p.nested_consts) - snap_consts)
+		defer delete(const_orig)
+		for i in snap_consts ..< len(p.nested_consts) {
+			const_orig[i - snap_consts] = p.nested_consts[i].name
+		}
+		for i in snap_consts ..< len(p.nested_consts) {
+			orig := const_orig[i - snap_consts]
+			mangled := ""
+			for j in snap_consts ..< i {
+				if const_orig[j - snap_consts] == orig {
+					mangled = p.nested_consts[j].name
+					break
+				}
+			}
+			if mangled == "" {
+				p.nested_counter += 1
+				mangled = fmt.aprintf("%s$nested%d", orig, p.nested_counter)
+				rewrite_all(p, body, snap_procs, orig, mangled)
+				for ni in snap_consts ..< len(p.nested_consts) {
+					rewrite_expr_ref_name(p.nested_consts[ni].expr, orig, mangled)
+				}
+			}
+			p.nested_consts[i].name = mangled
 		}
 	}
 	for i in snap_structs ..< len(p.nested_structs) {
@@ -3393,13 +3438,29 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		rewrite_all(p, body, snap_procs, orig, mangled)
 		rewrite_type_ref_name(p.nested_bit_sets[i].type_expr, orig, mangled)
 	}
-	for i in snap_simds ..< len(p.nested_simd_types) {
-		orig := p.nested_simd_types[i].name
-		p.nested_counter += 1
-		mangled := fmt.aprintf("%s$nested%d", orig, p.nested_counter)
-		p.nested_simd_types[i].name = mangled
-		rewrite_all(p, body, snap_procs, orig, mangled)
-		rewrite_type_ref_name(p.nested_simd_types[i].type_expr, orig, mangled)
+	if len(p.nested_simd_types) > snap_simds {
+		simd_orig := make([]string, len(p.nested_simd_types) - snap_simds)
+		defer delete(simd_orig)
+		for i in snap_simds ..< len(p.nested_simd_types) {
+			simd_orig[i - snap_simds] = p.nested_simd_types[i].name
+		}
+		for i in snap_simds ..< len(p.nested_simd_types) {
+			orig := simd_orig[i - snap_simds]
+			mangled := ""
+			for j in snap_simds ..< i {
+				if simd_orig[j - snap_simds] == orig {
+					mangled = p.nested_simd_types[j].name
+					break
+				}
+			}
+			if mangled == "" {
+				p.nested_counter += 1
+				mangled = fmt.aprintf("%s$nested%d", orig, p.nested_counter)
+				rewrite_all(p, body, snap_procs, orig, mangled)
+				rewrite_type_ref_name(p.nested_simd_types[i].type_expr, orig, mangled)
+			}
+			p.nested_simd_types[i].name = mangled
+		}
 	}
 	// Sibling nested procs may call each other by their original names.
 	for ni in snap_procs ..< len(p.nested_procs) {
@@ -3576,8 +3637,12 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 		if !decoded_ok {
 			return false
 		}
-		if string(decoded) == "contextless" {
+		conv_name := string(decoded)
+		if conv_name == "contextless" {
 			pd.contextless = true
+		} else if conv_name == "c" {
+			pd.contextless = true
+			pd.c_conv = true
 		}
 		delete(decoded)
 	}
@@ -4024,6 +4089,34 @@ skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
 	}
 	return seen_reverse
 }
+
+@(private)
+parse_union_directives :: proc(p: ^Parser, file: ^source.File) -> (no_nil, shared_nil: bool) {
+	for peek(p).kind == .Hash {
+		advance(p)
+		if peek(p).kind == .Ident {
+			name := text_of(file, peek(p))
+			if name == "no_nil" { no_nil = true }
+			if name == "shared_nil" { shared_nil = true }
+			advance(p)
+		} else {
+			break
+		}
+		if peek(p).kind == .LParen {
+			depth := 0
+			for peek(p).kind != .EOF {
+				tok := advance(p)
+				if tok.kind == .LParen { depth += 1 }
+				if tok.kind == .RParen {
+					depth -= 1
+					if depth == 0 { break }
+				}
+			}
+		}
+	}
+	return
+}
+
 
 @(private)
 rewrite_expr_self_refs :: proc(e: ^ast.Expr, from_name, to_name: string) {
@@ -4699,6 +4792,8 @@ parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.
 			p.cur_when_cond = cond
 			p.cur_when_neg = true
 			else_body, _, else_ok := parse_block(p, file)
+			p.cur_when_cond = saved_wc
+			p.cur_when_neg = saved_wn
 			if !else_ok {
 				return nil, false
 			}
@@ -5901,12 +5996,9 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			args: []^ast.Expr
 			arg_names: []string = nil
 			args_ok := false
-			is_intrinsic_field := base.kind == .Field && (base.name == "make" || base.name == "make_slice" || base.name == "new" || base.name == "transmute" || base.name == "size_of" || base.name == "align_of" || base.name == "offset_of" || base.name == "typeid_of")
-			if is_intrinsic_field {
-				args, arg_names, args_ok = parse_intrinsic_call_args(p, file, base.name == "offset_of", base.name == "transmute")
-			} else {
-				args, arg_names, args_ok = parse_call_args(p, file)
-			}
+			// Package-qualified calls (e.g. types.size_of(tt, id)) are ordinary
+			// calls; only unqualified builtin names use intrinsic argument parsing.
+			args, arg_names, args_ok = parse_call_args(p, file)
 			if !args_ok {
 				ast.destroy_expr(base)
 				return nil, false
@@ -6562,7 +6654,9 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		args: []^ast.Expr
 		arg_names: []string = nil
 		args_ok: bool
-		if intrinsic_name == "transmute" || intrinsic_name == "make" || intrinsic_name == "make_slice" || intrinsic_name == "new" || intrinsic_name == "typeid_of" || intrinsic_name == "size_of" || intrinsic_name == "align_of" || intrinsic_name == "offset_of" {
+		is_intrinsic_name := intrinsic_name == "transmute" || intrinsic_name == "make" || intrinsic_name == "make_slice" || intrinsic_name == "new" || intrinsic_name == "typeid_of" || intrinsic_name == "size_of" || intrinsic_name == "align_of" || intrinsic_name == "offset_of"
+		shadowed_by_proc := p.defined_names != nil && p.defined_names[intrinsic_name]
+		if is_intrinsic_name && !shadowed_by_proc {
 			args, arg_names, args_ok = parse_intrinsic_call_args(p, file, intrinsic_name == "offset_of", intrinsic_name == "transmute")
 		} else {
 			args, arg_names, args_ok = parse_call_args(p, file)
