@@ -3390,6 +3390,8 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	}
 	for {
 		tok := peek(p)
+		if tok.kind == .LParen {
+		}
 		if p.at > 0 && tok.line != p.tokens[p.at - 1].line {
 			break
 		}
@@ -3874,7 +3876,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .Ident:
 		name_tok := advance(p)
-		if peek(p).kind == .LBrace && !p.suppress_struct_literal {
+		if peek(p).kind == .LBrace && !p.suppress_struct_literal && peek(p).line == name_tok.line {
 			args, arg_names, args_ok := parse_struct_literal_fields(p, file)
 			if !args_ok {
 				return nil, false
@@ -3903,7 +3905,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				return node, true
 			}
 		}
-		if peek(p).kind != .LParen {
+		if peek(p).kind != .LParen || peek(p).line != name_tok.line {
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Ident, pos = name_tok.pos, name = text_of(file, name_tok)}
 			return node, true
