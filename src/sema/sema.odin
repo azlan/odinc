@@ -10897,6 +10897,72 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			diag.add(c.diags, e.pos, "'cap' is only supported for arrays, slices, and dynamic arrays")
 			return nil
 		}
+		if callee_index < 0 && (call_base_name(e.name) == "soa_zip" || e.name == "__builtin$soa_zip") {
+			exp_sz := c.expected_type
+			if exp_sz == types.INVALID || types.kind_of(&c.program.types, exp_sz) != .Slice {
+				diag.add(c.diags, e.pos, "'soa_zip' requires an expected #soa slice result type")
+				return nil
+			}
+			elem_sz := types.elem_of(&c.program.types, exp_sz)
+			struct_sz := elem_sz
+			for types.is_distinct(&c.program.types, struct_sz) {
+				struct_sz = types.elem_of(&c.program.types, struct_sz)
+			}
+			if types.kind_of(&c.program.types, struct_sz) != .Struct {
+				diag.add(c.diags, e.pos, "'soa_zip' result element must be a struct type")
+				return nil
+			}
+			data_sz := types.struct_data(&c.program.types, struct_sz)
+			out_sz := new_expr(c)
+			out_sz.kind = .Soa_Zip
+			out_sz.pos = e.pos
+			out_sz.type = exp_sz
+			out_sz.args = make([]^checked.Expr, len(e.args))
+			out_sz.indices = make([]int, len(e.args))
+			for arg_sz, ai_sz in e.args {
+				an_sz := ""
+				if ai_sz < len(e.arg_names) { an_sz = e.arg_names[ai_sz] }
+				field_sz: types.Field
+				found_sz := false
+				for fld_sz in data_sz.fields {
+					if fld_sz.name == an_sz {
+						field_sz = fld_sz
+						found_sz = true
+						break
+					}
+				}
+				if !found_sz {
+					diag.add(c.diags, arg_sz.pos, "'soa_zip' argument '%s' is not a field of the result struct", an_sz)
+					return nil
+				}
+				want_slice_sz := types.add_slice(&c.program.types, field_sz.type)
+				saved_exp_sz := c.expected_type
+				c.expected_type = want_slice_sz
+				ca_sz := check_expr(c, arg_sz, false)
+				c.expected_type = saved_exp_sz
+				if ca_sz == nil {
+					return nil
+				}
+				if ca_sz.type != want_slice_sz {
+					if types.kind_of(&c.program.types, ca_sz.type) == .Slice && types.size_of(&c.program.types, types.elem_of(&c.program.types, ca_sz.type)) == types.size_of(&c.program.types, field_sz.type) {
+						saved_sz := ca_sz^
+						boxed_sz := new_expr(c)
+						boxed_sz^ = saved_sz
+						ca_sz.kind = .Conversion
+						ca_sz.type = want_slice_sz
+						ca_sz.left = boxed_sz
+						ca_sz.right = nil
+						ca_sz.args = nil
+					} else if !coerce_expr(c, ca_sz, want_slice_sz) {
+						diag.add(c.diags, arg_sz.pos, "'soa_zip' field '%s' argument has type %s, expected %s", an_sz, type_name(&c.program.types, ca_sz.type), type_name(&c.program.types, want_slice_sz))
+						return nil
+					}
+				}
+				out_sz.args[ai_sz] = ca_sz
+				out_sz.indices[ai_sz] = field_sz.offset
+			}
+			return out_sz
+		}
 		if callee_index < 0 && call_base_name(e.name) == "len" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'len' expects exactly 1 argument, got %d", len(e.args))
@@ -10956,7 +11022,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 				return nil
 			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
-			if arg_kind != .String && arg_kind != .CString && !((arg_kind == .Pointer || arg_kind == .Multi_Pointer) && types.elem_of(&c.program.types, arg.type) == types.U8) {
+			if arg_kind != .String && arg_kind != .CString && arg_kind != .Rawptr && !((arg_kind == .Pointer || arg_kind == .Multi_Pointer) && types.elem_of(&c.program.types, arg.type) == types.U8) {
 				diag.add(c.diags, e.pos, "'cstring' conversion requires a 'string' or 'cstring' argument, got %s", type_name(&c.program.types, arg.type))
 				return nil
 			}

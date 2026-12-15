@@ -1283,6 +1283,9 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		// The address held by the pointer operand is the lvalue's address.
 		emit_expr(p, expr.left)
 
+	case .Soa_Zip:
+		emit_expr(p, expr)
+
 	case .Field:
 		// Struct values evaluate to their address; pointer values are addresses.
 		emit_expr(p, expr.left)
@@ -1452,6 +1455,85 @@ emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Ki
 	case .Set:
 		unreachable()
 	}
+}
+
+@(private)
+emit_soa_zip :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	elem_type := types.elem_of(tt, expr.type)
+	elem_size := types.size_of(tt, elem_type)
+	if len(expr.args) == 0 {
+		hdr0 := alloc_temp(p, 16)
+		xor_r32_r32(e, .RAX, .RAX)
+		mov_m64_r64(e, .RBP, -i32(hdr0), .RAX)
+		mov_m64_r64(e, .RBP, -i32(hdr0) + 8, .RAX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(hdr0))
+		return
+	}
+	data_temps := make([]int, len(expr.args))
+	defer delete(data_temps)
+	for arg_z, i_z in expr.args {
+		data_temps[i_z] = alloc_temp(p, 8)
+		emit_expr(p, arg_z)
+		mov_r64_m64(e, .RCX, .RAX, 0)
+		mov_m64_r64(e, .RBP, -i32(data_temps[i_z]), .RCX)
+	}
+	count_temp := alloc_temp(p, 8)
+	emit_expr(p, expr.args[0])
+	mov_r64_m64(e, .RAX, .RAX, 8)
+	mov_m64_r64(e, .RBP, -i32(count_temp), .RAX)
+	base_temp := alloc_temp(p, 8)
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(base_temp), .RAX)
+	have_count := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(count_temp))
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, have_count)
+	mov_r64_imm64(e, .RCX, u64(elem_size))
+	imul_r64_r64(e, .RAX, .RCX)
+	mov_r64_r64(e, .RCX, .RAX)
+	emit_mmap_alloc(p, .RCX)
+	mov_m64_r64(e, .RBP, -i32(base_temp), .RAX)
+	idx_temp := alloc_temp(p, 8)
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+	loop_z := new_label(p)
+	bind_label(p, loop_z)
+	mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
+	mov_r64_m64(e, .RCX, .RBP, -i32(count_temp))
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .AE, have_count)
+	for arg_z2, i_z2 in expr.args {
+		arg_elem := types.elem_of(tt, arg_z2.type)
+		arg_elem_size := types.size_of(tt, arg_elem)
+		field_off := expr.indices[i_z2] if i_z2 < len(expr.indices) else 0
+		mov_r64_m64(e, .RAX, .RBP, -i32(data_temps[i_z2]))
+		mov_r64_m64(e, .RCX, .RBP, -i32(idx_temp))
+		mov_r64_imm64(e, .RDX, u64(arg_elem_size))
+		imul_r64_r64(e, .RCX, .RDX)
+		add_r64_r64(e, .RAX, .RCX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(base_temp))
+		mov_r64_m64(e, .RDX, .RBP, -i32(idx_temp))
+		mov_r64_imm64(e, .R8, u64(elem_size))
+		imul_r64_r64(e, .RDX, .R8)
+		add_r64_r64(e, .RCX, .RDX)
+		if field_off != 0 {
+			add_r64_imm32(e, .RCX, u32(field_off))
+		}
+		emit_copy_bytes(e, arg_elem_size)
+	}
+	mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
+	add_r64_imm32(e, .RAX, 1)
+	mov_m64_r64(e, .RBP, -i32(idx_temp), .RAX)
+	emit_jmp(p, loop_z)
+	bind_label(p, have_count)
+	hdr_temp := alloc_temp(p, 16)
+	mov_r64_m64(e, .RAX, .RBP, -i32(base_temp))
+	mov_m64_r64(e, .RBP, -i32(hdr_temp), .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(count_temp))
+	mov_m64_r64(e, .RBP, -i32(hdr_temp) + 8, .RAX)
+	lea_r64_m64(e, .RAX, .RBP, -i32(hdr_temp))
 }
 
 @(private)
@@ -3830,6 +3912,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 
 			}
+	case .Soa_Zip:
+		emit_soa_zip(p, expr)
+
 	case .Or_Else:
 		{
 			tt := &p.m.program.types
