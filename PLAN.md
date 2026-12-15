@@ -17,9 +17,10 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   **built-in static and dynamic linkers**. Static path: no foreign declarations,
   freestanding `_start`, PC32 resolution, direct ELF output. Dynamic path:
   `PT_INTERP`/`PT_DYNAMIC`, SysV hash, dynsym/dynstr, PLT/GOT, eager JUMP_SLOT
-  relocations, crt1-style `_start` calling `__libc_start_main`; no `ld`, C
-  compiler, or other tool subprocess is used. Both static and libc-using builds
-  succeed with `PATH=/nonexistent`.
+  relocations, multiple `DT_NEEDED` shared libraries from `foreign import` specs,
+  crt1-style `_start` calling `__libc_start_main`; no `ld`, C compiler, or other
+  tool subprocess is used. Both static and libc-using builds succeed with
+  `PATH=/nonexistent`.
 - Type table (`src/types/`): primitives (including 1-byte `u8`), interned
   pointers/arrays/slices, strings, structs with field offsets/alignment and DFS
   layout, by-value cycle detection.
@@ -51,14 +52,17 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     <= high <= len`) with a shared failure helper writing to stderr and exiting 1;
   - control flow (`if`, `else if`, `else`, `for` forms, `break`, `continue`,
     blocks, shadowing), arithmetic/bitwise/comparison/logical operators, string
-    literals with escapes, `foreign import` blocks with libc calls;
+    literals with escapes, `foreign import` blocks with libc and other shared
+    library calls;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 30 unit tests and 190 end-to-end compile/run/reject tests pass via
+- 30 unit tests and 193 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
-  libc `puts`/`strlen`/`strcmp`/`exit`, strings/slices and their ABI, struct/array
-  globals and value parameters/returns (including stack-passed args and large
-  hidden-pointer returns), string indexing/equality, bounds-check failures
+  libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
+  (`system:m`, `system:pthread`, missing custom sonames), strings/slices and
+  their ABI, struct/array globals and value parameters/returns (including
+  stack-passed args and large hidden-pointer returns), string
+  indexing/equality, bounds-check failures
   (static and dynamic), `u8` storage and byte copies, structs, arrays, pointers,
   constants/globals, and loader rejection of unresolved symbols.
 - Temporary limitations: aggregate globals containing strings, pointers, or slices
@@ -66,13 +70,14 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   variadics, and `bool` ABI layout are not implemented yet; string concatenation
   and ordered comparisons are not implemented; composite literals are positional
   with all fields/elements required; `bool` is an 8-byte cell so aggregate layout
-  is not yet ABI-compatible; dynamic images use one RWX `PT_LOAD` segment; only
-  libc is linked.
+  is not yet ABI-compatible; dynamic images use one RWX `PT_LOAD` segment;
+  shared-library lookup relies on the system dynamic loader and a small
+  `system:*` soname map.
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: packages/imports, multi-library dynamic linking, floating-point/SSE and
-remaining ABI work (variadics, bool layout), and then official runtime/core work.
+Next up: packages/imports, floating-point/SSE and remaining ABI work (variadics,
+bool layout), and then official runtime/core work.
 
 ## Non-negotiable constraints
 

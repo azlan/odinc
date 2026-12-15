@@ -21,6 +21,23 @@ report_diagnostics :: proc(file: ^src.File, diags: ^diag.List) {
 }
 
 @(private)
+resolve_foreign_lib :: proc(spec: string) -> string {
+	switch spec {
+	case "system:c":
+		return "libc.so.6"
+	case "system:m":
+		return "libm.so.6"
+	case "system:pthread":
+		return "libpthread.so.0"
+	case "system:dl":
+		return "libdl.so.2"
+	case "system:rt":
+		return "librt.so.1"
+	}
+	return spec
+}
+
+@(private)
 find_interpreter :: proc() -> string {
 	candidates := [3]string{
 		"/lib64/ld-linux-x86-64.so.2",
@@ -119,6 +136,25 @@ compile_and_link :: proc(src_path, text, out_path: string) -> bool {
 		defer delete(module.symbols)
 		defer delete(module.relocations)
 
+		extra_libs: [dynamic]string
+		defer delete(extra_libs)
+		for spec in program.foreign_lib_specs {
+			lib := resolve_foreign_lib(spec)
+			if lib == "" || lib == "libc.so.6" {
+				continue
+			}
+			duplicate := false
+			for existing in extra_libs {
+				if existing == lib {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				append(&extra_libs, lib)
+			}
+		}
+
 		dynamic_image, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
 			text = module.text,
 			rodata = module.rodata,
@@ -126,6 +162,7 @@ compile_and_link :: proc(src_path, text, out_path: string) -> bool {
 			entry_offset = module.entry_offset,
 			relocations = module.relocations,
 			interpreter = interp,
+			libraries = extra_libs[:],
 		})
 		if dynamic_err != .None {
 			fmt.eprintfln("odinc: dynamic link failed: %v", dynamic_err)

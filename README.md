@@ -2,10 +2,10 @@
 
 An Odin compiler written in Odin with its own fast x86-64 native backend. No LLVM,
 no external assembler, no external linker, and no C compiler. Self-contained programs
-are linked by the built-in static linker; programs using foreign libc procedures are
-linked by the built-in dynamic linker, which writes ELF dynamic metadata, PLT/GOT,
-JUMP_SLOT relocations, and a crt1-style `_start` stub that enters libc through
-`__libc_start_main`.
+are linked by the built-in static linker; programs using foreign shared-library
+procedures are linked by the built-in dynamic linker, which writes ELF dynamic
+metadata with multiple `DT_NEEDED` libraries, PLT/GOT, JUMP_SLOT relocations, and a
+crt1-style `_start` stub that enters libc through `__libc_start_main`.
 
 **Current state:** working native vertical slice. `odinc build file.odin -o prog`
 compiles multiple procedures with parameters, calls, recursion, booleans, control
@@ -32,7 +32,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 190 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 193 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -126,9 +126,10 @@ EOF
   ```
   Foreign procedures emit no code; calls become `R_X86_64_PLT32` relocations and
   use the SysV integer calling convention. Foreign procedures returning `bool` are
-  rejected for now, variadics are not supported, and the library name/path after
-  `foreign import` is validated syntactically but not used (everything links
-  against libc).
+  rejected for now, and variadics are not supported. Multiple `foreign import`
+  libraries are honored: `system:c`, `system:m`, `system:pthread`, `system:dl`,
+  and `system:rt` map to their Linux sonames, while other specs are emitted as
+  written, each as a deduplicated ELF `DT_NEEDED` entry (libc is always included).
 - Statements: local declarations `x := expr` / `x: int = expr`, assignment to any
   lvalue (`x = e`, `p^ = e`, `g = e`), compound assignment `+=` etc. (evaluating
   the target address once), expression statements (procedure calls),
@@ -179,8 +180,10 @@ DWARF.
   foreign procedures, `odinc` emits a dynamic `ET_EXEC` image with `PT_INTERP`,
   `PT_DYNAMIC`, a SysV hash table, dynamic symbol/string tables, PLT stubs, GOT
   slots, eager `R_X86_64_JUMP_SLOT` relocations, and a `_start` stub modelled on
-  glibc's `crt1.o` that calls `__libc_start_main`. The system dynamic loader and
-  libc are used at runtime, but linking needs no `ld` or other tool subprocess.
+  glibc's `crt1.o` that calls `__libc_start_main`. It emits deduplicated
+  `DT_NEEDED` entries for libc and each `foreign import` library. The system
+  dynamic loader and shared libraries are used at runtime, but linking needs no
+  `ld` or other tool subprocess.
 - **No external toolchain**: `PATH=/nonexistent odinc build ...` succeeds for both
   static and libc-using programs.
 - The separate `odinc _spike` command still emits a static raw-syscall ELF
@@ -197,7 +200,7 @@ DWARF.
 - `src/checked/`, `src/sema/` — procedure-local checked tree and checker
 - `src/backend/x64/` — instruction encoder and direct code emitter
 - `src/object/elf/` — ELF64 executable writer and relocatable object writer
-- `src/linker/` — built-in static linker and built-in dynamic (libc) linker
+- `src/linker/` — built-in static linker and built-in dynamic shared-library linker
 - `src/driver/` — pipeline, static/dynamic link selection, and executable output
 - `src/spike/` — temporary hard-coded raw-syscall program
 - `tests/` — unit and end-to-end test scripts

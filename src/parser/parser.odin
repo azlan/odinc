@@ -13,6 +13,7 @@ Parser :: struct {
 	failed: bool,
 	owned_stmts: [dynamic]^ast.Stmt,
 	owned_types: [dynamic]^ast.Type_Expr,
+	owned_bytes: [dynamic][]u8,
 	// True while parsing a top-level condition/post expression that is followed
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
 	suppress_struct_literal: bool,
@@ -289,24 +290,27 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	consts := make([dynamic]ast.Const_Decl, 0, 4)
 	globals := make([dynamic]ast.Global_Decl, 0, 4)
 	structs := make([dynamic]ast.Struct_Decl, 0, 4)
+	foreign_libs := make([dynamic]ast.Foreign_Lib, 0, 4)
 
-	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, p: ^Parser) {
+	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, p: ^Parser) {
 		f.procs = procs[:]
 		f.consts = consts[:]
 		f.globals = globals[:]
 		f.structs = structs[:]
+		f.foreign_libs = foreign_libs[:]
 		f.stmts_owned = p.owned_stmts[:]
 		f.types_owned = p.owned_types[:]
+		f.owned_bytes = p.owned_bytes[:]
 		ast.destroy_file(f)
 	}
 
 	if _, pkg_ok := expect(&p, .Kw_Package); !pkg_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &foreign_libs, &p)
 		return nil, false
 	}
 	name_tok, name_ok := expect(&p, .Ident)
 	if !name_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &foreign_libs, &p)
 		return nil, false
 	}
 	f.package_name = text_of(file, name_tok)
@@ -326,7 +330,8 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 				break
 			}
 			if text_of(file, kind_tok) == "import" {
-				if _, alias_ok := expect(&p, .Ident); !alias_ok {
+				alias_tok, alias_ok := expect(&p, .Ident)
+				if !alias_ok {
 					break
 				}
 				lib_tok, lib_ok := expect(&p, .String_Lit)
@@ -337,7 +342,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 				if !decoded_ok {
 					break
 				}
-				delete(decoded)
+				append(&p.owned_bytes, decoded)
+				append(&foreign_libs, ast.Foreign_Lib{
+					alias = text_of(file, alias_tok),
+					spec = string(decoded),
+					pos = alias_tok.pos,
+				})
 				continue
 			}
 			if _, brace_ok := expect(&p, .LBrace); !brace_ok {
@@ -407,15 +417,17 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if p.failed {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &foreign_libs, &p)
 		return nil, false
 	}
 	f.procs = procs[:]
 	f.consts = consts[:]
 	f.globals = globals[:]
 	f.structs = structs[:]
+	f.foreign_libs = foreign_libs[:]
 	f.stmts_owned = p.owned_stmts[:]
 	f.types_owned = p.owned_types[:]
+	f.owned_bytes = p.owned_bytes[:]
 	return f, true
 }
 

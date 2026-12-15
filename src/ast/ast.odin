@@ -89,6 +89,12 @@ Proc :: struct {
 	is_foreign: bool,
 }
 
+Foreign_Lib :: struct {
+	alias: string,
+	spec: string,
+	pos: int,
+}
+
 File :: struct {
 	package_name: string,
 	package_pos: int,
@@ -96,9 +102,11 @@ File :: struct {
 	consts: []Const_Decl,
 	globals: []Global_Decl,
 	structs: []Struct_Decl,
+	foreign_libs: []Foreign_Lib,
 	// Ownership lists for nodes allocated by the parser.
 	stmts_owned: []^Stmt,
 	types_owned: []^Type_Expr,
+	owned_bytes: [][]u8,
 }
 
 destroy_expr :: proc(e: ^Expr) {
@@ -160,5 +168,10 @@ destroy_file :: proc(f: ^File) {
 		delete(sd.fields)
 	}
 	delete(f.structs)
+	delete(f.foreign_libs)
+	for bytes in f.owned_bytes {
+		delete(bytes)
+	}
+	delete(f.owned_bytes)
 	free(f)
 }

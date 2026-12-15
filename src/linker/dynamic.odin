@@ -17,6 +17,7 @@ Dynamic_Image :: struct {
 	entry_offset: int,
 	relocations: []elf.Relocation,
 	interpreter: string,
+	libraries: []string,
 }
 
 Dynamic_Error :: enum {
@@ -132,12 +133,37 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	}
 	import_count := len(imports)
 
-	// Dynamic string table: NUL, library name, imported symbol names.
+	// Needed libraries: libc first, then additional libraries in order, deduped.
+	needed := make([dynamic]string)
+	defer delete(needed)
+	const_libc := "libc.so.6"
+	append(&needed, const_libc)
+	for lib in image.libraries {
+		if len(lib) == 0 {
+			continue
+		}
+		found := false
+		for name in needed {
+			if name == lib {
+				found = true
+				break
+			}
+		}
+		if !found {
+			append(&needed, lib)
+		}
+	}
+	needed_count := len(needed)
+
+	// Dynamic string table: NUL, library names, imported symbol names.
 	dynstr := make([dynamic]u8)
 	defer delete(dynstr)
 	append(&dynstr, 0)
-	const_libc := "libc.so.6"
-	libc_name_off := dynstr_add(&dynstr, const_libc)
+	needed_name_offs := make([]u32, needed_count)
+	defer delete(needed_name_offs)
+	for name, i in needed {
+		needed_name_offs[i] = dynstr_add(&dynstr, name)
+	}
 	import_name_offs := make([]u32, import_count)
 	defer delete(import_name_offs)
 	for name, i in imports {
@@ -151,7 +177,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	hash_size := (2 + nbucket + nchain) * 4
 	rela_size := import_count * 24
 	got_size := 24 + import_count * 8 // 3 reserved lazy-binding slots, then our slots
-	dynamic_entries := 17
+	dynamic_entries := needed_count + 16
 	dynamic_size := dynamic_entries * 16
 	plt_size := import_count * 16
 	start_stub_size := 33
@@ -264,7 +290,9 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	// Dynamic section.
 	dyn_off := dynamic_off
 	dyn_idx := 0
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 1, u64(libc_name_off))              // DT_NEEDED
+	for name_off in needed_name_offs {
+		dyn_add_entry(buf, dyn_off, &dyn_idx, 1, u64(name_off))              // DT_NEEDED
+	}
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 2, u64(rela_size))                 // DT_PLTRELSZ
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 3, dyn_vaddr(got_off))              // DT_PLTGOT
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 4, dyn_vaddr(hash_off))             // DT_HASH

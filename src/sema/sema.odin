@@ -1409,6 +1409,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	}
 
 	types.table_init(&program.types)
+	for &fl in file.foreign_libs {
+		bytes := make([]u8, len(fl.spec))
+		copy(bytes, fl.spec)
+		append(&program.foreign_lib_specs, string(bytes))
+	}
 	valid := true
 
 	// Top-level names are unique across procedures, constants, and globals.

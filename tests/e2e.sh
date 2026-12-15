@@ -77,6 +77,42 @@ build_and_run_output() {
 	pass=$((pass + 1))
 }
 
+build_and_run_with_binary_needle() {
+	local name="$1" want_status="$2" want_out="$3" needle="$4" text="$5"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	local output
+	set +e
+	output="$("$TMP/$name" 2>"$TMP/$name.runerr")"
+	got=$?
+	set -e
+	if [[ "$got" -ne "$want_status" ]]; then
+		echo "FAIL $name: expected exit $want_status, got $got" >&2
+		cat "$TMP/$name.runerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if [[ "$output" != "$want_out" ]]; then
+		echo "FAIL $name: stdout mismatch" >&2
+		printf '  expected: %q\n  got:      %q\n' "$want_out" "$output" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -aq -- "$needle" "$TMP/$name"; then
+		echo "FAIL $name: missing binary string '$needle'" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (stdout + exit $got + DT_NEEDED string)"
+	pass=$((pass + 1))
+}
+
 expect_dynamic_load_failure() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
@@ -1625,6 +1661,35 @@ main :: proc() -> int {
 build_and_run stack_string_arguments 10 'package main
 cat :: proc(a, b, c, d: string) -> int { return len(a) + len(b) + len(c) + len(d) }
 main :: proc() -> int { return cat("a", "bb", "ccc", "dddd") }'
+
+build_and_run_with_binary_needle multi_library_needed 0 "multi-lib" "libm.so.6" 'package main
+foreign import libc "system:c"
+foreign import libm "system:m"
+foreign import pthread "system:pthread"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+foreign libm { dummy_m :: proc() -> int --- }
+foreign pthread { pthread_self :: proc() -> int --- }
+main :: proc() {
+	tid := pthread_self()
+	if tid != 0 { puts("multi-lib") }
+}'
+
+build_and_run_with_binary_needle multi_library_pthread_needed 0 "multi-lib" "libpthread.so.0" 'package main
+foreign import libc "system:c"
+foreign import pthread "system:pthread"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+foreign pthread { pthread_self :: proc() -> int --- }
+main :: proc() {
+	tid := pthread_self()
+	if tid != 0 { puts("multi-lib") }
+}'
+
+expect_dynamic_load_failure missing_custom_library "libodinc_missing_test.so" 'package main
+foreign import libc "system:c"
+foreign import missing "libodinc_missing_test.so"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+foreign missing { nope :: proc() -> int --- }
+main :: proc() { puts("unreachable") }'
 
 
 echo "e2e: $pass passed, $fail failed"

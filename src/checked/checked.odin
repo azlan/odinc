@@ -81,6 +81,7 @@ Program :: struct {
 	types: types.Table,
 	procs: [dynamic]Procedure,
 	globals: [dynamic]Global,
+	foreign_lib_specs: [dynamic]string,
 }
 
 destroy_procedure :: proc(p: ^Procedure) {
@@ -117,6 +118,10 @@ destroy_program :: proc(program: ^Program) {
 		}
 	}
 	delete(program.globals)
+	for spec in program.foreign_lib_specs {
+		delete(spec)
+	}
+	delete(program.foreign_lib_specs)
 	types.table_destroy(&program.types)
 	program^ = Program{}
 }
