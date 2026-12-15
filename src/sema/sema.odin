@@ -971,17 +971,17 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 
 		// Coerce untyped-style integer literals in mixed int/float operations.
 		if types.is_float(env.tt, left.type) && right.type == types.INT {
-			if right.int_wide {
+			if right.int_wide && right.float_value == 0 {
 				diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
 				return {}, false
 			}
-			right = Const_Value{type = left.type, float_value = f64(i64(right.int_value))}
+			right = Const_Value{type = left.type, float_value = right.float_value if right.int_wide else f64(i64(right.int_value))}
 		} else if types.is_float(env.tt, right.type) && left.type == types.INT {
-			if left.int_wide {
+			if left.int_wide && left.float_value == 0 {
 				diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
 				return {}, false
 			}
-			left = Const_Value{type = right.type, float_value = f64(i64(left.int_value))}
+			left = Const_Value{type = right.type, float_value = left.float_value if left.int_wide else f64(i64(left.int_value))}
 		}
 
 		// Coerce an untyped INT constant/literal to the other integer operand's
@@ -1028,7 +1028,21 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				case .Or: res_v = left.int_value | right.int_value
 				case .Xor: res_v = left.int_value ~ right.int_value
 				case .AndNot: res_v = left.int_value & ~right.int_value
-				case .Shl: res_v = left.int_value << uint(right.int_value) if right.int_value < 64 else 0
+				case .Shl:
+					if right.int_value >= 64 {
+						if left.int_value != 0 && right.int_value > 64 {
+							wf := f64(i64(left.int_value))
+							n_wf := right.int_value
+							if n_wf > 2100 { n_wf = 2100 }
+							for _ in u64(0)..<n_wf {
+								wf *= 2
+							}
+							return Const_Value{type = types.INT, int_value = 0, int_wide = true, float_value = wf}, true
+						}
+						res_v = 0
+					} else {
+						res_v = left.int_value << uint(right.int_value)
+					}
 				case .Shr: res_v = left.int_value >> uint(right.int_value) if right.int_value < 64 else 0
 				}
 				return Const_Value{type = types.INT, int_value = res_v, int_wide = res_v > 0x7fffffffffffffff}, true
@@ -1118,6 +1132,15 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 						return {}, false
 					}
 					if b >= 64 {
+						if res_type == types.INT && e.binary_op == .Shl && a != 0 && b > 64 {
+							wf := f64(i64(a))
+							n_wf := b
+							if n_wf > 2100 { n_wf = 2100 }
+							for _ in u64(0)..<n_wf {
+								wf *= 2
+							}
+							return Const_Value{type = types.INT, int_value = 0, int_wide = true, float_value = wf}, true
+						}
 						shifted_big: u64 = 0
 						if e.binary_op == .Shr && signed && i64(a) < 0 {
 							shifted_big = ~u64(0)
