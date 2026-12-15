@@ -1886,7 +1886,11 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				copy_sa.kind = .Struct_Literal
 				return const_eval_expr(env, copy_sa, allow_i64_min_magnitude)
 			}
-			if arr_type_ac != types.INVALID && types.kind_of(env.tt, arr_type_ac) == .Array {
+			if arr_type_ac != types.INVALID && types.kind_of(env.tt, arr_type_ac) == .Union && len(e.args) == 0 {
+				zero_bytes_u := make([]u8, types.size_of(env.tt, arr_type_ac))
+				return Const_Value{type = arr_type_ac, bytes = zero_bytes_u}, true
+			}
+			if arr_type_ac != types.INVALID && (types.kind_of(env.tt, arr_type_ac) == .Array || types.kind_of(env.tt, arr_type_ac) == .Simd) {
 				info_ac := types.info_of(env.tt, arr_type_ac)
 				buf_ac := make([]u8, types.size_of(env.tt, arr_type_ac))
 				defer delete(buf_ac)
