@@ -3747,14 +3747,24 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			tt := &p.m.program.types
 			left_call := expr.left
 			nret := 1
-			if left_call.callee >= 0 {
+			if left_call.kind == .Make && left_call.or_index == 1 {
+				nret = 2
+			} else if left_call.kind == .New_Alloc {
+				nret = 2
+			} else if left_call.kind == .Overflow_Op {
+				nret = 2
+			} else if left_call.kind == .Type_Assert {
+				nret = 1 + left_call.or_index
+			} else if left_call.kind == .Atomic && left_call.or_index == 6 {
+				nret = 2
+			} else if left_call.callee >= 0 {
 				nret = len(p.m.program.procs[left_call.callee].returns)
 			} else {
 				nret = len(types.proc_data(tt, left_call.left.type).returns)
 			}
 			err_type := call_return_type_at(p, left_call, nret - 1)
 			err_temp_off := alloc_temp(p, types.size_of(tt, err_type))
-			res_off := emit_call(p, left_call)
+			res_off := emit_multi_call_or_assert(p, left_call)
 			cursor := 0
 			err_slot_off := 0
 			for i in 0 ..< nret {
@@ -4059,6 +4069,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Free:
 		emit_expr(p, expr.left)
+		xor_r32_r32(e, .RAX, .RAX)
 
 	case .Caller_Location:
 		emit_caller_location_expr(p, expr)
@@ -4922,6 +4933,9 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 	}
 	if e.kind == .Atomic && e.or_index == 6 {
 		return e.type if index == 0 else types.BOOL
+	}
+	if e.kind == .Free {
+		return e.type
 	}
 	if e.callee >= 0 {
 		return p.m.program.procs[e.callee].returns[index].type

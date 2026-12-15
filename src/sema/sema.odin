@@ -1,6 +1,5 @@
 package sema
 
-import "core:fmt"
 import "../ast"
 import "../checked"
 import "../diag"
@@ -143,6 +142,7 @@ Const_Entry :: struct {
 	decl: ^ast.Const_Decl,
 	state: Const_State,
 	value: Const_Value,
+	fail_count: int,
 }
 
 @(private)
@@ -1334,9 +1334,12 @@ case .Quo, .Rem:
 			if e.type_expr != nil {
 				scratch_ds: diag.List
 				if bt_id, bt_ok := resolve_type_expr(env.tt, e.type_expr, &scratch_ds, "bit_set type"); bt_ok && types.kind_of(env.tt, bt_id) == .Bit_Set {
-					expected_elem = types.elem_of(env.tt, bt_id)
+					expected_elem = types.bitset_elem(env.tt, bt_id)
 				}
 				diag.destroy(&scratch_ds)
+			}
+			if expected_elem == types.INVALID && env.expected_type != types.INVALID && types.kind_of(env.tt, env.expected_type) == .Bit_Set {
+				expected_elem = types.bitset_elem(env.tt, env.expected_type)
 			}
 			bits: u64 = 0
 			for arg in e.args {
@@ -1744,7 +1747,7 @@ case .Quo, .Rem:
 				return Const_Value{type = match_type, int_value = match_value}, true
 			}
 		}
-		diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
+diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 		return {}, false
 
 	case .Cast:
@@ -1805,7 +1808,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		if e.type_expr != nil {
 			bid, bid_ok := resolve_type_expr(env.tt, e.type_expr, env.diags, "bit_set type")
 			if bid_ok && types.kind_of(env.tt, bid) == .Bit_Set {
-				elem := types.elem_of(env.tt, bid)
+				elem := types.bitset_elem(env.tt, bid)
 				bits: u64 = 0
 				for arg in e.args {
 					bit_idx: u64
@@ -1919,7 +1922,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			bits: u64 = 0
 			for arg in e.args {
 				if arg.kind == .Implicit_Selector && env.enums != nil {
-					elem_id := types.elem_of(env.tt, bid)
+					elem_id := types.bitset_elem(env.tt, bid)
 					if mv, mv_ok := find_enum_member(env.tt, env.enums, elem_id, arg.name); mv_ok {
 						if mv >= 64 {
 							diag.add(env.diags, arg.pos, "bit_set element is out of range")
@@ -2117,11 +2120,18 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 
 resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	entry := &env.entries[index]
+	saved_nd_retry := len(env.diags.items)
+	is_retry := false
 	switch entry.state {
 	case .Resolved:
 		return true
 	case .Failed:
-		return false
+		if entry.fail_count >= 8 {
+			return false
+		}
+		entry.fail_count += 1
+		entry.state = .Unresolved
+		is_retry = true
 	case .Evaluating:
 		diag.add(env.diags, entry.decl.name_pos, "constant '%s' depends on itself", entry.decl.name)
 		return false
@@ -2137,6 +2147,9 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	}
 	val, val_ok := const_eval_expr(env, entry.decl.expr, false)
 	if !val_ok {
+		if is_retry {
+			resize(&env.diags.items, saved_nd_retry)
+		}
 		entry.state = .Failed
 		return false
 	}
@@ -7957,7 +7970,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 		if left == nil {
 			return nil
 		}
-		if left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && !(left.kind == .Atomic && left.or_index == 6) {
+		if left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && left.kind != .Free && !(left.kind == .Atomic && left.or_index == 6) {
 			if left.type == types.BOOL || is_b8_type(&c.program.types, left.type) {
 				if e.kind == .Or_Break && c.break_depth == 0 {
 					diag.add(c.diags, e.pos, "'or_break' is only allowed inside a loop or switch")
@@ -7987,7 +8000,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 				out_b.or_index = err_index_b
 				return out_b
 			}
-			diag.add(c.diags, e.pos, "'%s' requires a procedure call", "or_return" if e.kind == .Or_Return else ("or_break" if e.kind == .Or_Break else "or_continue"))
+diag.add(c.diags, e.pos, "'%s' requires a procedure call", "or_return" if e.kind == .Or_Return else ("or_break" if e.kind == .Or_Break else "or_continue"))
 			return nil
 		}
 		nret := call_return_count(c, left)
@@ -8044,7 +8057,7 @@ diag.add(c.diags, e.pos, "'or_return' error type %s is not returned by the enclo
 		if left == nil {
 			return nil
 		}
-		if left.kind != .Call {
+		if left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && !(left.kind == .Atomic && left.or_index == 6) {
 			diag.add(c.diags, e.pos, "'or_else' requires a procedure call")
 			return nil
 		}
@@ -9285,6 +9298,11 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out := new_expr(c)
 			out.kind = .Free
 			out.type = types.VOID
+			if e.name == "free" {
+				if ae_fr := types.find_by_suffix(&c.program.types, "$Allocator_Error"); ae_fr != types.INVALID {
+					out.type = ae_fr
+				}
+			}
 			out.pos = e.pos
 			out.left = arg
 			return out
@@ -10949,6 +10967,9 @@ call_return_type_at :: proc(c: ^Checker, e: ^checked.Expr, index: int) -> types.
 	}
 	if e.kind == .Atomic && e.or_index == 6 {
 		return e.type if index == 0 else types.BOOL
+	}
+	if e.kind == .Free {
+		return e.type
 	}
 	if e.callee >= 0 {
 		return c.program.procs[e.callee].returns[index].type
