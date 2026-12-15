@@ -1368,9 +1368,13 @@ emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Ki
 @(private)
 emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
-	info := types.info_of(&p.m.program.types, expr.type)
+	stype := expr.type
+	if types.kind_of(&p.m.program.types, stype) == .Pointer {
+		stype = types.elem_of(&p.m.program.types, stype)
+	}
+	info := types.info_of(&p.m.program.types, stype)
 	temp_off := alloc_temp(p, info.size)
-	data := types.struct_data(&p.m.program.types, expr.type)
+	data := types.struct_data(&p.m.program.types, stype)
 	// Zero the whole rounded allocation first so omitted keyed fields are
 	// initialized and padding bytes stay deterministic.
 	lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
@@ -4408,7 +4412,14 @@ case .Complex_Construct:
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Sub:
 				sub_r64_r64(e, .RAX, .RCX)
-				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+				if (left_kind == .Pointer || left_kind == .Multi_Pointer) && expr.left.type == expr.right.type {
+					stride_pd := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, expr.left.type))
+					if stride_pd > 1 {
+						mov_r64_imm64(e, .R8, u64(stride_pd))
+						cqo(e)
+						idiv_r64(e, .R8)
+					}
+				} else if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Mul:
 				imul_r64_r64(e, .RAX, .RCX)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }

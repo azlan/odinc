@@ -2,6 +2,7 @@ package driver
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import src "../source"
 import "../diag"
 import "../lexer"
@@ -27,6 +28,9 @@ report_diagnostics :: proc(file: ^src.File, diags: ^diag.List) {
 
 @(private)
 resolve_foreign_lib :: proc(spec: string) -> string {
+	if strings.has_suffix(spec, ".lib") {
+		return ""
+	}
 	switch spec {
 	case "system:c":
 		return "libc.so.6"
@@ -38,6 +42,12 @@ resolve_foreign_lib :: proc(spec: string) -> string {
 		return "libdl.so.2"
 	case "system:rt":
 		return "librt.so.1"
+	}
+	if strings.has_prefix(spec, "system:") {
+		name := spec[7:]
+		if !strings.contains(name, "/") && !strings.contains(name, ".so") {
+			return ""
+		}
 	}
 	return spec
 }

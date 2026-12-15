@@ -753,6 +753,9 @@ register_symbol_scoped :: proc(ctx: ^Load_Context, pkg_index: int, orig: string,
 
 @(private)
 symbol_lookup :: proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (string, bool) {
+	if name == "_" {
+		return "", false
+	}
 	pkg := &ctx.packages[pkg_index]
 	if ctx.rewrite_file_idx >= 0 {
 		if mangled, ok := pkg.symbols[scoped_symbol_key(name, ctx.rewrite_file_idx)]; ok {

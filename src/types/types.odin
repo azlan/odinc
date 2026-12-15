@@ -133,6 +133,7 @@ Table :: struct {
 	subst_names: [dynamic]string,
 	subst_ids: [dynamic]ID,
 	int_subst_names: [dynamic]string,
+	int_subst_types: [dynamic]ID,
 	int_subst_values: [dynamic]int,
 	infos: [dynamic]Info,
 	structs: [dynamic]Struct_Data,
@@ -215,6 +216,9 @@ table_init :: proc(t: ^Table) {
 	add_enum(t, "Odin_Optimization_Mode", INT)
 	add_enum(t, "Odin_Build_Mode", INT)
 	add_distinct(t, "b8", U8)
+	add_distinct(t, "b16", U16)
+	add_distinct(t, "b32", U32)
+	add_distinct(t, "b64", U64)
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -239,6 +243,7 @@ table_destroy :: proc(t: ^Table) {
 		delete(t.aliases)
 	}
 	delete(t.int_subst_names)
+	delete(t.int_subst_types)
 	delete(t.int_subst_values)
 	delete(t.infos)
 	for &s in t.structs {
@@ -548,7 +553,11 @@ add_named_proc_type :: proc(t: ^Table, name: string, proc_id: ID) -> ID {
 	return ID(len(t.infos) - 1)
 }
 
-proc_data :: proc(t: ^Table, id: ID) -> ^Proc_Data {
+proc_data :: proc(t: ^Table, id_in: ID) -> ^Proc_Data {
+	id := id_in
+	for is_distinct(t, id) {
+		id = elem_of(t, id)
+	}
 	info := info_of(t, id)
 	assert(info.kind == .Procedure)
 	return &t.proc_types[info.proc_index]
@@ -788,6 +797,15 @@ lookup_int_subst :: proc(t: ^Table, name: string) -> (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+lookup_int_subst_type :: proc(t: ^Table, name: string) -> (ID, bool) {
+	for i := len(t.int_subst_names) - 1; i >= 0; i -= 1 {
+		if t.int_subst_names[i] == name && i < len(t.int_subst_types) {
+			return t.int_subst_types[i], t.int_subst_types[i] != INVALID
+		}
+	}
+	return INVALID, false
 }
 
 struct_data :: proc(t: ^Table, id: ID) -> ^Struct_Data {
