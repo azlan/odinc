@@ -106,6 +106,7 @@ Param :: struct {
 
 Const_Decl :: struct {
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	expr: ^Expr,
 	pos: int,
@@ -113,6 +114,7 @@ Const_Decl :: struct {
 
 Global_Decl :: struct {
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	expr: ^Expr,
@@ -121,6 +123,7 @@ Global_Decl :: struct {
 
 Struct_Decl :: struct {
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	poly_names: []string,
 	fields: []Param,
@@ -137,6 +140,7 @@ Enum_Field :: struct {
 
 Enum_Decl :: struct {
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	underlying: ^Type_Expr,
 	fields: []Enum_Field,
@@ -146,6 +150,7 @@ Enum_Decl :: struct {
 
 Proc_Group_Decl :: struct {
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	pos: int,
 	members: []string,
@@ -153,6 +158,7 @@ Proc_Group_Decl :: struct {
 
 Proc_Type_Decl :: struct {
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	pos: int,
@@ -161,6 +167,7 @@ Proc_Type_Decl :: struct {
 Union_Decl :: struct {
 	poly_names: []string,
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	variants: []^Type_Expr,
 	pos: int,
@@ -169,6 +176,7 @@ Union_Decl :: struct {
 
 Simd_Decl :: struct {
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	pos: int,
@@ -176,6 +184,7 @@ Simd_Decl :: struct {
 
 Bit_Set_Decl :: struct {
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	pos: int,
@@ -183,6 +192,7 @@ Bit_Set_Decl :: struct {
 
 Distinct_Decl :: struct {
 	name: string,
+	private_file: bool,
 	name_pos: int,
 	underlying: ^Type_Expr,
 	pos: int,
@@ -206,6 +216,8 @@ Proc :: struct {
 	contextless: bool,
 	foreign_link_name: string,
 	is_asm: bool,
+	enclosing_poly_names: []string,
+	private_file: bool,
 	asm_body: string,
 	asm_ins: []Asm_Map,
 	asm_outs: []Asm_Map,

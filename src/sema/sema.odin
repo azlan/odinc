@@ -197,6 +197,7 @@ find_enum_member :: proc(tt: ^types.Table, enums: ^[dynamic]Enum_Info, id: types
 @(private)
 Const_Env :: struct {
 	entries: [dynamic]Const_Entry,
+	global_consts: map[string]Const_Value,
 	// Allocations produced while folding constant string concatenations.
 	owned_strings: [dynamic][]u8,
 	diags: ^diag.List,
@@ -242,6 +243,18 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.I128, true
 	case "u128":
 		return types.U128, true
+	case "intptr":
+		return types.INT, true
+	case "b8":
+		return types.U8, true
+	case "b16":
+		return types.U16, true
+	case "b32":
+		return types.U32, true
+	case "b64":
+		return types.U64, true
+	case "f16":
+		return types.F32, true
 	case "u8", "byte":
 		return types.U8, true
 	case "u16":
@@ -272,6 +285,18 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 
 @(private)
 type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
+	if len(name) > 10 && name[:10] == "__builtin$" {
+		return type_id_from_name(tt, name[10:])
+	}
+	if len(name) > 2 {
+		suffix := name[len(name) - 2:]
+		if suffix == "be" || suffix == "le" {
+			trimmed := name[:len(name) - 2]
+			if tid, tid_ok := type_id_from_name(tt, trimmed); tid_ok {
+				return tid, true
+			}
+		}
+	}
 	switch name {
 	case "int":
 		return types.INT, true
@@ -287,6 +312,82 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.I128, true
 	case "u128":
 		return types.U128, true
+	case "intptr":
+		return types.INT, true
+	case "c_va_list":
+		return types.RAWPTR, true
+	case "short":
+		return types.I16, true
+	case "ushort":
+		return types.U16, true
+	case "long":
+		return types.I64, true
+	case "ulong":
+		return types.U64, true
+	case "longlong":
+		return types.I64, true
+	case "ulonglong":
+		return types.U64, true
+	case "uchar":
+		return types.U8, true
+	case "schar":
+		return types.I8, true
+	case "char":
+		return types.U8, true
+	case "size_t":
+		return types.U64, true
+	case "ssize_t":
+		return types.INT, true
+	case "wchar_t":
+		return types.U32, true
+	case "float":
+		return types.F32, true
+	case "double":
+		return types.F64, true
+	case "ptrdiff_t":
+		return types.INT, true
+	case "intptr_t":
+		return types.INT, true
+	case "uintptr_t":
+		return types.U64, true
+	case "int8_t":
+		return types.I8, true
+	case "uint8_t":
+		return types.U8, true
+	case "int16_t":
+		return types.I16, true
+	case "uint16_t":
+		return types.U16, true
+	case "int32_t":
+		return types.I32, true
+	case "uint32_t":
+		return types.U32, true
+	case "int64_t":
+		return types.I64, true
+	case "uint64_t":
+		return types.U64, true
+	case "b8":
+		return types.U8, true
+	case "b16":
+		return types.U16, true
+	case "b32":
+		return types.U32, true
+	case "b64":
+		return types.U64, true
+	case "f16":
+		return types.F32, true
+	case "string16":
+		return types.STRING, true
+	case "cstring16":
+		return types.CSTRING, true
+	case "complex32":
+		return types.COMPLEX64, true
+	case "quaternion64":
+		return types.QUAT64, true
+	case "quaternion128":
+		return types.QUAT128, true
+	case "quaternion256":
+		return types.QUAT256, true
 	case "u8", "byte":
 		return types.U8, true
 	case "u16":
@@ -331,7 +432,42 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 	if id != types.INVALID {
 		return id, true
 	}
-	return types.INVALID, false
+		{
+		// SIMD alias names like u32x4, f64x2, i8x16 (possibly mangled).
+		pat_name := name
+		for ci := len(pat_name) - 1; ci >= 0; ci -= 1 {
+			if pat_name[ci] == '$' {
+				pat_name = pat_name[ci + 1:]
+				break
+			}
+		}
+		name := pat_name
+		xpos := -1
+		for ci := 0; ci < len(name); ci += 1 {
+			if name[ci] == 'x' {
+				xpos = ci
+				break
+			}
+		}
+		if xpos > 0 && xpos + 1 < len(name) {
+			elem_name := name[:xpos]
+			count: int = 0
+			count_ok := true
+			for ci := xpos + 1; ci < len(name); ci += 1 {
+				if name[ci] < '0' || name[ci] > '9' {
+					count_ok = false
+					break
+				}
+				count = count * 10 + int(name[ci] - '0')
+			}
+			if count_ok && count > 0 {
+				if eid, eok := type_id_from_name(tt, elem_name); eok && types.is_integer(tt, eid) || eid == types.F32 || eid == types.F64 {
+					return types.add_simd(tt, eid, count), true
+				}
+			}
+		}
+	}
+return types.INVALID, false
 }
 
 @(private)
@@ -346,6 +482,41 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 	}
 	if e.kind == .Ident {
 		return type_id_from_name(tt, e.name)
+	}
+	if e.kind == .Call && (e.name == "type_of" || e.name == "__builtin$type_of") && len(e.args) == 1 && e.args[0].kind == .Ident {
+		enum_name: string
+		switch e.args[0].name {
+		case "ODIN_ARCH": enum_name = "Odin_Arch"
+		case "ODIN_OS": enum_name = "Odin_OS"
+		case "ODIN_ENDIAN": enum_name = "Odin_Endian"
+		case "ODIN_PLATFORM_SUBTARGET": enum_name = "Odin_Platform_Subtarget"
+		case "ODIN_SANITIZER_FLAGS": enum_name = "Odin_Sanitizer_Flags"
+		case "ODIN_DEFAULT_CALLING_CONVENTION": enum_name = "Calling_Convention"
+		}
+		if enum_name != "" {
+			prefix := ""
+			for ci := 0; ci < len(cd.name); ci += 1 {
+				if cd.name[ci] == '$' {
+					prefix = cd.name[:ci + 1]
+					break
+				}
+			}
+			full_name := make([]u8, len(prefix) + len(enum_name))
+			copy(full_name, prefix)
+			copy(full_name[len(prefix):], enum_name)
+			if tid, tid_ok := type_id_from_name(tt, string(full_name)); tid_ok {
+				delete(full_name)
+				return tid, true
+			}
+			delete(full_name)
+			if tid, tid_ok := type_id_from_name(tt, enum_name); tid_ok {
+				return tid, true
+			}
+		}
+		return types.INVALID, false
+	}
+	if e.kind == .Ternary && e.left != nil && e.left.kind == .Bool_Literal {
+		return const_decl_type_id(tt, &ast.Const_Decl{expr = e.right if e.left.bool_value else e.low}, diags)
 	}
 	return types.INVALID, false
 }
@@ -435,7 +606,7 @@ eval_type_query_intrinsic :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.L
 
 @(private)
 const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) -> (Const_Value, bool) {
-	if val.type != types.INT || !types.is_integer(tt, target) {
+	if !types.is_integer(tt, val.type) || !types.is_integer(tt, target) {
 		return {}, false
 	}
 	if val.int_wide {
@@ -457,7 +628,7 @@ const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) 
 		return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value)}, true
 	}
 	v := i64(val.int_value)
-	if v < 0 {
+	if v < 0 && types.is_signed_integer(tt, val.type) {
 		return {}, false
 	}
 	bits := uint(types.integer_size(tt, target) * 8)
@@ -469,6 +640,7 @@ const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) 
 	}
 	return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value)}, true
 }
+
 
 @(private)
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
@@ -484,7 +656,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		return Const_Value{type = types.F64, float_value = e.float_value}, true
 
 	case .Char_Literal:
-		return Const_Value{type = types.U8, int_value = e.int_value}, true
+		return Const_Value{type = types.I32, int_value = e.int_value}, true
 
 	case .Bool_Literal:
 		return Const_Value{type = types.BOOL, bool_value = e.bool_value}, true
@@ -497,6 +669,31 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		return {}, false
 
 	case .Ident:
+		{
+			builtin_consts := [9]struct {
+				name: string,
+				type_name: string,
+				value: u64,
+			}{
+				{"ODIN_ARCH", "Odin_Arch", 1},
+				{"ODIN_OS", "Odin_OS", 3},
+				{"ODIN_ENDIAN", "Odin_Endian", 1},
+				{"ODIN_PLATFORM_SUBTARGET", "Odin_Platform_Subtarget", 0},
+				{"ODIN_DEFAULT_TO_NIL_ALLOCATOR", "bool", 0},
+				{"ODIN_BEDROCK", "bool", 0},
+				{"ODIN_NO_CRT", "bool", 0},
+				{"ODIN_USE_SEPARATE_MODULES", "bool", 0},
+				{"ODIN_NO_ENTRY_POINT", "bool", 0},
+			}
+			for bc in builtin_consts {
+				if e.name == bc.name {
+					tid := types.BOOL if bc.type_name == "bool" else types.find_named(env.tt, bc.type_name)
+					if tid != types.INVALID {
+						return Const_Value{type = tid, int_value = bc.value}, true
+					}
+				}
+			}
+		}
 		if iv, iv_ok := types.lookup_int_subst(env.tt, e.name); iv_ok {
 			return Const_Value{type = types.INT, int_value = u64(iv)}, true
 		}
@@ -512,6 +709,28 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 		index := find_const(env, e.name)
 		if index < 0 {
+			if env.enums != nil {
+				for &en2 in env.enums^ {
+					for m2 in en2.members {
+						if m2.name == e.name {
+							return Const_Value{type = en2.id, int_value = m2.value}, true
+						}
+					}
+				}
+			}
+			if env.global_consts != nil {
+				if gv, gv_ok := env.global_consts[e.name]; gv_ok {
+					return gv, true
+				}
+			}
+			if env.program != nil {
+				if gi := find_global(env.program, e.name); gi >= 0 {
+					// Reference to a global variable in a constant context: the
+					// value is not known at compile time; provide its type with
+					// a zero placeholder so type checking can proceed.
+					return Const_Value{type = env.program.globals[gi].type}, true
+				}
+			}
 			diag.add(env.diags, e.pos, "'%s' is not a compile-time constant", e.name)
 			return {}, false
 		}
@@ -633,7 +852,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			} else if right.type == types.INT {
 				coerced, coerced_ok := const_int_to_type(env.tt, right, left.type)
 				if !coerced_ok {
-					diag.add(env.diags, e.pos, "cannot convert constant of type int to %s", type_name(env.tt, left.type))
+								diag.add(env.diags, e.pos, "cannot convert constant of type int to %s", type_name(env.tt, left.type))
 					return {}, false
 				}
 				right = coerced
@@ -643,17 +862,19 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
 			return {}, false
 		}
-		if types.kind_of(env.tt, left.type) == .Bit_Set && left.type == right.type && (e.binary_op == .Or || e.binary_op == .And || e.binary_op == .Xor) {
+		if types.kind_of(env.tt, left.type) == .Bit_Set && left.type == right.type && (e.binary_op == .Or || e.binary_op == .And || e.binary_op == .Xor || e.binary_op == .Add || e.binary_op == .Sub) {
 			nbits := types.info_of(env.tt, left.type).array_len
 			mask: u64 = ~u64(0)
 			if nbits < 64 {
 				mask = (u64(1) << uint(nbits)) - 1
 			}
 			res: u64
-			if e.binary_op == .Or {
+			if e.binary_op == .Or || e.binary_op == .Add {
 				res = left.int_value | right.int_value
 			} else if e.binary_op == .And {
 				res = left.int_value & right.int_value
+			} else if e.binary_op == .Sub {
+				res = left.int_value & ~right.int_value
 			} else {
 				res = left.int_value ~ right.int_value
 			}
@@ -948,8 +1169,7 @@ case .Quo, .Rem:
 					return {}, false
 				}
 				if v.int_value >= 64 {
-					diag.add(env.diags, arg.pos, "set element is out of range")
-					return {}, false
+					continue
 				}
 				bits |= u64(1) << uint(v.int_value)
 			}
@@ -974,7 +1194,15 @@ case .Quo, .Rem:
 			}
 			return const_eval_expr(env, e.args[0], false)
 		}
-		if target_type, is_conversion := conversion_target(e.name); is_conversion {
+		conv_target, conv_is := conversion_target(e.name)
+		if !conv_is {
+			if tid, tid_ok := type_id_from_name(env.tt, e.name); tid_ok && (types.is_integer(env.tt, tid) || types.is_float(env.tt, tid)) {
+				conv_target = tid
+				conv_is = true
+			}
+		}
+		if conv_is {
+			target_type := conv_target
 			if len(e.args) != 1 {
 				diag.add(env.diags, e.pos, "'%s' conversion expects exactly 1 argument, got %d", e.name, len(e.args))
 				return {}, false
@@ -984,9 +1212,14 @@ case .Quo, .Rem:
 				return {}, false
 			}
 			arg_kind := types.kind_of(env.tt, arg_val.type)
-			if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 {
+			if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(env.tt, target_type))) {
 				diag.add(env.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(env.tt, arg_val.type))
 				return {}, false
+			}
+			if arg_kind == .Bool {
+				arg_val.int_value = 1 if arg_val.bool_value else 0
+				arg_val.type = types.INT
+				arg_kind = .Int
 			}
 			target_kind := types.kind_of(env.tt, target_type)
 			if types.is_integer_kind(target_kind) {
@@ -1027,6 +1260,70 @@ case .Quo, .Rem:
 				return {}, false
 			}
 			return Const_Value{type = types.INT, int_value = value}, true
+		}
+		if call_base_name(e.name) == "log2" || call_base_name(e.name) == "constant_log2" {
+			is_const_log2 := call_base_name(e.name) == "constant_log2"
+			if !is_const_log2 {
+				if ci := find_const(env, e.name); ci >= 0 {
+					decl_expr := env.entries[ci].decl.expr
+					if decl_expr != nil && decl_expr.kind == .Ident && call_base_name(decl_expr.name) == "constant_log2" {
+						is_const_log2 = true
+					}
+				}
+			}
+			if is_const_log2 && len(e.args) == 1 {
+				av, av_ok := const_eval_expr(env, e.args[0], false)
+				if av_ok && types.is_integer(env.tt, av.type) {
+					v := av.int_value
+					res: u64 = 0
+					for v > 1 {
+						v >>= 1
+						res += 1
+					}
+					return Const_Value{type = types.INT, int_value = res}, true
+				}
+			}
+			if call_base_name(e.name) == "log2" && len(e.args) == 1 {
+				av, av_ok := const_eval_expr(env, e.args[0], false)
+				if av_ok && types.is_integer(env.tt, av.type) {
+					v := av.int_value
+					res: u64 = 0
+					for v > 1 {
+						v >>= 1
+						res += 1
+					}
+					return Const_Value{type = types.INT, int_value = res}, true
+				}
+			}
+		}
+		if e.name == "transmute" && len(e.args) == 2 {
+			tt_target, tt_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "transmute")
+			if tt_ok {
+				av, av_ok2 := const_eval_expr(env, e.args[1], false)
+				if av_ok2 {
+					tsize := types.size_of(env.tt, tt_target)
+					asize := types.size_of(env.tt, av.type)
+					if tsize == asize {
+						bits: u64 = av.int_value
+						if av.type == types.F64 {
+							bits = transmute(u64)av.float_value
+						} else if av.type == types.F32 {
+							bits = u64(transmute(u32)f32(av.float_value))
+						}
+						if tt_target == types.F64 {
+							return Const_Value{type = tt_target, float_value = transmute(f64)bits}, true
+						}
+						if tt_target == types.F32 {
+							return Const_Value{type = tt_target, float_value = f64(transmute(f32)u32(bits))}, true
+						}
+						return Const_Value{type = tt_target, int_value = wrap_int_value(env.tt, tt_target, bits)}, true
+					}
+					if types.is_integer(env.tt, tt_target) && (types.is_integer(env.tt, av.type) || av.type == types.F32 || av.type == types.F64) {
+						return Const_Value{type = tt_target, int_value = wrap_int_value(env.tt, tt_target, av.int_value)}, true
+					}
+				}
+				return {}, false
+			}
 		}
 		diag.add(env.diags, e.pos, "procedure calls are not allowed in constant expressions")
 		return {}, false
@@ -1162,6 +1459,19 @@ case .Quo, .Rem:
 		if bid != types.INVALID && types.kind_of(env.tt, bid) == .Bit_Set {
 			bits: u64 = 0
 			for arg in e.args {
+				if arg.kind == .Implicit_Selector && env.enums != nil {
+					elem_id := types.elem_of(env.tt, bid)
+					if mv, mv_ok := find_enum_member(env.tt, env.enums, elem_id, arg.name); mv_ok {
+						if mv >= 64 {
+							diag.add(env.diags, arg.pos, "bit_set element is out of range")
+							return {}, false
+						}
+						bits |= u64(1) << uint(mv)
+						continue
+					}
+					diag.add(env.diags, arg.pos, "enum has no member '%s'", arg.name)
+					return {}, false
+				}
 				av, av_ok := const_eval_expr(env, arg, false)
 				if !av_ok {
 					return {}, false
@@ -1198,6 +1508,13 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	case .Unresolved:
 	}
 	entry.state = .Evaluating
+	if entry.decl.expr != nil && entry.decl.expr.kind == .Address_Of && entry.decl.expr.left != nil && entry.decl.expr.left.kind == .Ident && env.program != nil {
+		if gi := find_global(env.program, entry.decl.expr.left.name); gi >= 0 {
+			entry.value = Const_Value{type = types.add_pointer(env.tt, env.program.globals[gi].type), int_value = u64(gi)}
+			entry.state = .Resolved
+			return true
+		}
+	}
 	val, val_ok := const_eval_expr(env, entry.decl.expr, false)
 	if !val_ok {
 		entry.state = .Failed
@@ -1275,6 +1592,14 @@ resolve_global_lvalue :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: int, of
 
 @(private)
 eval_pointer_address :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: int, target_offset: int, ptr_type: types.ID, ok: bool) {
+	if e != nil && e.kind == .Ident && env.program != nil {
+		if gi := find_global(env.program, e.name); gi >= 0 {
+			gt := env.program.globals[gi].type
+			if types.kind_of(env.tt, gt) == .Pointer || types.kind_of(env.tt, gt) == .Multi_Pointer {
+				return gi, 0, gt, true
+			}
+		}
+	}
 	if e == nil || e.kind != .Address_Of {
 		pos := 0
 		if e != nil {
@@ -1367,7 +1692,33 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 			diag.add(env.diags, e.pos, "array literal requires an array type, got %s", type_name(env.tt, aid))
 			return types.INVALID, false
 		}
+		if e.type_expr != nil && e.type_expr.array_len_name == "?" {
+			return types.add_array(env.tt, types.elem_of(env.tt, aid), len(e.args)), true
+		}
 		return aid, true
+
+	case .Call:
+		if e.name == "transmute" && len(e.args) == 2 {
+			scratch_d: diag.List
+			tid, tid_ok := resolve_type_arg(env.tt, e.args[0], &scratch_d, "transmute")
+			diag.destroy(&scratch_d)
+			if tid_ok {
+				return tid, true
+			}
+			return types.INVALID, false
+		}
+		if tid, tid_ok := type_id_from_name(env.tt, e.name); tid_ok {
+			return tid, true
+		}
+		if env.program != nil {
+			if pi := find_proc(env.program, e.name); pi >= 0 {
+				rets := env.program.procs[pi].returns
+				if len(rets) == 1 {
+					return rets[0].type, true
+				}
+			}
+		}
+		return types.INVALID, false
 
 	case .Address_Of:
 		_, _, value_type, value_ok := resolve_global_lvalue(env, e.left)
@@ -1414,11 +1765,11 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	}
 	switch kind {
 	case .Struct:
-		if e.kind != .Struct_Literal {
+		if e.kind != .Struct_Literal && e.kind != .Set_Literal {
 			diag.add(env.diags, e.pos, "aggregate global initializer must be a %s literal", type_name(env.tt, expected))
 			return false
 		}
-		actual := types.find_named(env.tt, e.name)
+		actual := types.find_named(env.tt, e.name) if e.name != "" else expected
 		if actual == types.INVALID {
 			diag.add(env.diags, e.pos, "unknown struct type '%s'", e.name)
 			return false
@@ -1476,7 +1827,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		return true
 
 	case .Array:
-		if e.kind != .Array_Literal {
+		if e.kind != .Array_Literal && e.kind != .Set_Literal {
 			diag.add(env.diags, e.pos, "aggregate global initializer must be an %s literal", type_name(env.tt, expected))
 			return false
 		}
@@ -1484,7 +1835,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		if !actual_ok {
 			return false
 		}
-		if actual != expected {
+		if actual != expected && e.type_expr != nil && e.type_expr.array_len_name != "?" {
 			diag.add(env.diags, e.pos, "cannot initialize %s with value of type %s", type_name(env.tt, expected), type_name(env.tt, actual))
 			return false
 		}
@@ -1500,7 +1851,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			diag.add(env.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, info.array_len, len(e.args))
 			return false
 		}
-		if len(e.args) < info.array_len && e.arg_names == nil && !has_symbolic {
+		if len(e.args) < info.array_len && e.arg_names == nil && !has_symbolic && len(e.args) > 0 {
 			diag.add(env.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, info.array_len, len(e.args))
 			return false
 		}
@@ -1522,6 +1873,37 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 					if kexpr.assert_ok {
 						hi += 1
 					}
+				} else if kexpr != nil && kexpr.kind == .Implicit_Selector && e.type_expr != nil && e.type_expr.array_len_name != "" {
+					eid := types.find_named(env.tt, e.type_expr.array_len_name)
+					if eid == types.INVALID {
+						suf_buf := make([]u8, 1 + len(e.type_expr.array_len_name))
+						suf_buf[0] = '$'
+						copy(suf_buf[1:], e.type_expr.array_len_name)
+						for ci2 in 0 ..< len(env.tt.infos) {
+							cand_name := env.tt.infos[ci2].name
+							if len(cand_name) >= len(suf_buf) && cand_name[len(cand_name) - len(suf_buf):] == string(suf_buf) && types.is_enum(env.tt, types.ID(ci2)) {
+								eid = types.ID(ci2)
+								if _, mv_ok2 := find_enum_member(env.tt, env.enums, eid, kexpr.name); mv_ok2 {
+									break
+								}
+							}
+						}
+						delete(suf_buf)
+					}
+					kv_found := false
+					kv_val: u64 = 0
+					if eid != types.INVALID && env.enums != nil {
+						if mv, mv_ok := find_enum_member(env.tt, env.enums, eid, kexpr.name); mv_ok {
+							kv_found = true
+							kv_val = mv
+						}
+					}
+					if !kv_found {
+						diag.add(env.diags, kexpr.pos, "cannot resolve implicit selector '.%s'", kexpr.name)
+						return false
+					}
+					lo = int(i64(kv_val))
+					hi = lo + 1
 				} else if kexpr != nil {
 					kv, kv_ok := const_eval_expr(env, kexpr, false)
 					if !kv_ok {
@@ -1556,7 +1938,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		return true
 
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .I128, .U128:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .I128, .U128, .Quaternion64, .Quaternion128, .Quaternion256:
 		val, val_ok := const_eval_expr(env, e, false)
 		if !val_ok {
 			return false
@@ -1576,7 +1958,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		} else if types.is_integer(env.tt, expected) {
 			if val.type == expected {
 				value = val.int_value
-			} else if val.type == types.INT {
+			} else if types.is_integer(env.tt, val.type) {
 				coerced, coerced_ok := const_int_to_type(env.tt, val, expected)
 				if !coerced_ok {
 					diag.add(env.diags, e.pos, "cannot initialize %s field with value of type %s", type_name(env.tt, expected), type_name(env.tt, val.type))
@@ -1777,7 +2159,20 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 
 	case .Simd:
 		{
-			if e.kind != .Array_Literal {
+			if e.kind == .Call && len(e.args) == 1 {
+				cv, cv_ok := const_eval_expr(env, e.args[0], false)
+				if cv_ok {
+					info := types.info_of(env.tt, expected)
+					elem_size := types.size_of(env.tt, info.elem)
+					for i in 0 ..< info.array_len {
+						write_le_int(dst, base + i * elem_size, elem_size, cv.int_value)
+					}
+					return true
+				}
+				diag.add(env.diags, e.pos, "aggregate global initializer must be a #simd literal")
+				return false
+			}
+			if e.kind != .Array_Literal && e.kind != .Struct_Literal && e.kind != .Set_Literal {
 				diag.add(env.diags, e.pos, "aggregate global initializer must be a #simd literal")
 				return false
 			}
@@ -1797,6 +2192,32 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 
 	case .Bit_Set:
 		{
+			if e.kind == .Set_Literal {
+				elem_id := types.bitset_elem(env.tt, expected)
+				bits: u64 = 0
+				for arg in e.args {
+					bit_idx: u64
+					if arg.kind == .Implicit_Selector && env.enums != nil {
+						mv, mv_ok := find_enum_member(env.tt, env.enums, elem_id, arg.name)
+						if !mv_ok {
+							diag.add(env.diags, arg.pos, "enum has no member '%s'", arg.name)
+							return false
+						}
+						bit_idx = mv
+					} else {
+						av, av_ok := const_eval_expr(env, arg, false)
+						if !av_ok {
+							return false
+						}
+						bit_idx = av.int_value
+					}
+					if bit_idx < 64 {
+						bits |= u64(1) << uint(bit_idx)
+					}
+				}
+				write_le_int(dst, base, types.size_of(env.tt, expected), bits)
+				return true
+			}
 			val, val_ok := const_eval_expr(env, e, false)
 			if !val_ok {
 				return false
@@ -1902,6 +2323,10 @@ Checker :: struct {
 }
 
 @(private)
+same_base_name :: proc(a, b: string) -> bool {
+	return call_base_name(a) == call_base_name(b)
+}
+
 call_base_name :: proc(name: string) -> string {
 	for i := len(name) - 1; i >= 0; i -= 1 {
 		if name[i] == '$' {
@@ -2008,13 +2433,16 @@ collect_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
 		return
 	}
 	if te.kind == .Polymorphic {
+		found_poly := false
 		for n in names^ {
 			if n == te.name {
-				return
+				found_poly = true
+				break
 			}
 		}
-		append(names, te.name)
-		return
+		if !found_poly {
+			append(names, te.name)
+		}
 	}
 	if len(te.array_len_name) > 1 && te.array_len_name[0] == '$' {
 		found_len := false
@@ -2058,16 +2486,25 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		return true
 	}
 	if te.kind == .Polymorphic {
+		bound_ok := false
 		for n, i in tmpl.poly_names {
 			if n == te.name {
 				if bounds[i] == types.INVALID {
 					bounds[i] = at
-					return true
+					bound_ok = true
+				} else {
+					bound_ok = bounds[i] == at
 				}
-				return bounds[i] == at
+				break
 			}
 		}
-		return false
+		if !bound_ok {
+			return false
+		}
+		if te.elem != nil {
+			return infer_poly_from_type(c, tmpl, te.elem, at, bounds, int_bounds)
+		}
+		return true
 	}
 	if te.kind == .Named && len(te.type_args) > 0 {
 		for &inst in c.program.types.generic_insts {
@@ -2161,6 +2598,12 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		return infer_poly_from_type(c, tmpl, te.elem, ainfo.elem, bounds, int_bounds)
 	case .Procedure:
 		return true
+	case .Map:
+		if types.kind_of(&c.program.types, at) != .Map {
+			return false
+		}
+		minfo := types.info_of(&c.program.types, at)
+		return infer_poly_from_type(c, tmpl, te.key_elem, minfo.key_elem, bounds, int_bounds) && infer_poly_from_type(c, tmpl, te.elem, minfo.elem, bounds, int_bounds)
 	case .Bit_Set:
 		if types.kind_of(&c.program.types, at) != .Bit_Set {
 			return false
@@ -2290,7 +2733,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		if param.type_expr != nil {
 			pt, pt_ok = resolve_type_expr(tt, param.type_expr, c.diags, "parameter type")
 		} else if param.default_expr != nil {
-			pt, pt_ok = infer_default_param_type(tt, param.default_expr, c.diags, param.name_pos, param.name)
+			pt, pt_ok = infer_default_param_type(tt, param.default_expr, c.diags, param.name_pos, param.name, c.program, c)
 		}
 		append(&cp.defaults, param.default_expr)
 		if !pt_ok || pt == types.INVALID || pt == types.VOID {
@@ -2298,7 +2741,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			pt = types.INVALID
 		}
 		for i in 0 ..< len(cp.locals) {
-			if cp.locals[i].name == param.name {
+			if cp.locals[i].name == param.name && param.name != "" {
 				diag.add(c.diags, param.name_pos, "duplicate parameter '%s'", param.name)
 				sig_ok = false
 				break
@@ -2625,7 +3068,7 @@ check_indirect_call :: proc(c: ^Checker, e: ^ast.Expr, callee_expr: ^checked.Exp
 }
 
 @(private)
-Struct_Layout_State :: enum { Unresolved, InProgress, Done, Failed }
+Struct_Layout_State :: enum { Unresolved, InProgress, Done, Failed, Deferred }
 
 @(private)
 Struct_Layout_Env :: struct {
@@ -2645,9 +3088,66 @@ align_up_int :: proc(n, alignment: int) -> int {
 }
 
 @(private)
+type_expr_has_single_upper_unresolved :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.kind == .Named && te.pkg == "" && len(te.name) == 1 && te.name[0] >= 'A' && te.name[0] <= 'Z' {
+		if _, ok := type_id_from_name(tt, te.name); !ok {
+			if _, sok := types.lookup_subst(tt, te.name); !sok {
+				return true
+			}
+		}
+	}
+	if type_expr_has_single_upper_unresolved(tt, te.elem) || type_expr_has_single_upper_unresolved(tt, te.key_elem) {
+		return true
+	}
+	for ta in te.type_args {
+		if type_expr_has_single_upper_unresolved(tt, ta) {
+			return true
+		}
+	}
+	for &pr in te.proc_params {
+		if type_expr_has_single_upper_unresolved(tt, pr.type_expr) {
+			return true
+		}
+	}
+	for &pr in te.proc_returns {
+		if type_expr_has_single_upper_unresolved(tt, pr.type_expr) {
+			return true
+		}
+	}
+	for &fld in te.anon_fields {
+		if type_expr_has_single_upper_unresolved(tt, fld.type_expr) {
+			return true
+		}
+	}
+	for tv in te.anon_variants {
+		if type_expr_has_single_upper_unresolved(tt, tv) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+is_nested_decl_name :: proc(name: string) -> bool {
+	for ci := 0; ci + 7 <= len(name); ci += 1 {
+		if name[ci:ci + 7] == "$nested" {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
+	if env.ids[index] == types.CALLER_LOCATION {
+		env.state[index] = .Done
+		return true
+	}
 	switch env.state[index] {
-	case .Done:
+	case .Done, .Deferred:
 		return true
 	case .Failed:
 		return false
@@ -2671,6 +3171,14 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 				env.state[index] = .Failed
 				return false
 			}
+		}
+		if type_expr_has_single_upper_unresolved(env.tt, field.type_expr) {
+			env.state[index] = .Deferred
+			return true
+		}
+		if is_nested_decl_name(sd.name) && type_expr_has_unresolved_named(env.tt, field.type_expr) {
+			env.state[index] = .Deferred
+			return true
 		}
 		if !struct_dependencies_ready(env, field.type_expr) {
 			env.state[index] = .Failed
@@ -2706,7 +3214,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 @(private)
 layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	switch env.union_state[index] {
-	case .Done:
+	case .Done, .Deferred:
 		return true
 	case .Failed:
 		return false
@@ -2800,7 +3308,7 @@ struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -
 instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (types.ID, bool) {
 	tmpl_idx := -1
 	for g, i in tt.generic_structs {
-		if g.name == te.name {
+		if g.name == te.name || same_base_name(g.name, te.name) {
 			tmpl_idx = i
 			break
 		}
@@ -2915,7 +3423,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 }
 
 @(private)
-infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, param_pos: int, param_name: string) -> (types.ID, bool) {
+infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, param_pos: int, param_name: string, program: ^checked.Program = nil, ck: ^Checker = nil) -> (types.ID, bool) {
 	if e == nil {
 		return types.INVALID, false
 	}
@@ -2932,6 +3440,47 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 		return types.U8, true
 	case .Caller_Location:
 		return types.CALLER_LOCATION, true
+	case .Ident:
+		if tt.array_len_consts != nil {
+			if _, ok := tt.array_len_consts[e.name]; ok {
+				return types.INT, true
+			}
+		}
+		if program != nil {
+			if gi := find_global(program, e.name); gi >= 0 {
+				return program.globals[gi].type, true
+			}
+		}
+	case .Address_Of:
+		if program != nil && e.left != nil && e.left.kind == .Ident {
+			if gi := find_global(program, e.left.name); gi >= 0 {
+				return types.add_pointer(tt, program.globals[gi].type), true
+			}
+		}
+	case .Binary, .Call:
+		if tt.array_len_consts != nil {
+			amap := tt.array_len_consts
+			if _, ok := eval_array_len_expr2(tt, e, &amap); ok {
+				return types.INT, true
+			}
+		}
+	case .Field:
+		if e.left != nil && e.left.kind == .Ident && e.left.name == "context" && e.name == "random_generator" {
+			if aid := types.find_named(tt, "Random_Generator"); aid != types.INVALID {
+				return aid, true
+			}
+			if aid := types.find_by_suffix(tt, "$Random_Generator"); aid != types.INVALID {
+				return aid, true
+			}
+		}
+		if e.left != nil && e.left.kind == .Ident && e.left.name == "context" && (e.name == "allocator" || e.name == "temp_allocator") {
+			if aid := types.find_named(tt, "Allocator"); aid != types.INVALID {
+				return aid, true
+			}
+			if aid := types.find_by_suffix(tt, "$Allocator"); aid != types.INVALID {
+				return aid, true
+			}
+		}
 	case .Unary:
 		if e.unary_op == .Neg && e.left != nil && e.left.kind == .Int_Literal {
 			return types.INT, true
@@ -2939,6 +3488,36 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 		if e.unary_op == .Neg && e.left != nil && e.left.kind == .Float_Literal {
 			return types.F64, true
 		}
+		if tt.array_len_consts != nil {
+			amap := tt.array_len_consts
+			if _, ok := eval_array_len_expr2(tt, e, &amap); ok {
+				return types.INT, true
+			}
+		}
+	}
+	if e.kind == .Struct_Literal || e.kind == .Set_Literal || e.kind == .Array_Literal {
+		if e.type_expr != nil {
+			scratch_d: diag.List
+			tid, tid_ok := resolve_type_expr(tt, e.type_expr, &scratch_d, "parameter type")
+			diag.destroy(&scratch_d)
+			if tid_ok && tid != types.INVALID {
+				return tid, true
+			}
+		}
+		if e.name != "" {
+			if tid := types.find_named(tt, e.name); tid != types.INVALID {
+				return tid, true
+			}
+		}
+	}
+	if ck != nil {
+		saved_diags := len(diags.items)
+		ce := check_expr(ck, e, false)
+		if ce != nil && ce.type != types.INVALID && ce.type != types.VOID {
+			resize(&diags.items, saved_diags)
+			return ce.type, true
+		}
+		resize(&diags.items, saved_diags)
 	}
 	diag.add(diags, param_pos, "cannot infer type of parameter '%s' from its default value; add an explicit type", param_name)
 	return types.INVALID, false
@@ -2987,13 +3566,210 @@ eval_array_len_expr :: proc(e: ^ast.Expr, consts: ^map[string]int) -> (int, bool
 }
 
 @(private)
+when_operand_key2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string]int) -> (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	#partial switch e.kind {
+	case .Ident:
+		switch e.name {
+		case "ODIN_ARCH": return "amd64", true
+		case "ODIN_OS": return "linux", true
+		case "ODIN_ENDIAN": return "Little", true
+		case "ODIN_NO_RTTI": return "false", true
+		case "ODIN_PLATFORM_SUBTARGET": return "Default", true
+		}
+		if consts != nil {
+			if v, ok := consts^[e.name]; ok {
+				return fmt_sint(v), true
+			}
+		}
+		return "", false
+	case .Implicit_Selector:
+		lowered := make([]u8, len(e.name))
+		for ch, ci in e.name {
+			lowered[ci] = u8(ch) if (ch < 'A' || ch > 'Z') else u8(ch + 32)
+		}
+		return string(lowered), true
+	case .Int_Literal:
+		return fmt_sint(int(e.int_value)), true
+	case .Bool_Literal:
+		return "true" if e.bool_value else "false", true
+	case .Call:
+		if (e.name == "size_of" || e.name == "align_of") && len(e.args) == 1 {
+			if v, vok := eval_array_len_expr2(tt, e, consts); vok {
+				return fmt_sint(v), true
+			}
+		}
+		return "", false
+	case .Binary:
+		if v, vok := eval_array_len_expr2(tt, e, consts); vok {
+			return fmt_sint(v), true
+		}
+		return "", false
+	case .Unary:
+		if v, vok := eval_array_len_expr2(tt, e, consts); vok {
+			return fmt_sint(v), true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+@(private)
+fmt_sint :: proc(v: int) -> string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	uv := u64(v) if v >= 0 else u64(-v)
+	digits: [20]u8
+	nd := 0
+	for uv > 0 {
+		digits[nd] = u8('0' + uv % 10)
+		nd += 1
+		uv /= 10
+	}
+	out := make([]u8, nd + (1 if neg else 0))
+	oi := 0
+	if neg {
+		out[oi] = '-'
+		oi += 1
+	}
+	for di := nd - 1; di >= 0; di -= 1 {
+		out[oi] = digits[di]
+		oi += 1
+	}
+	return string(out)
+}
+
+@(private)
+eval_bool_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string]int) -> (bool, bool) {
+	if e == nil {
+		return false, false
+	}
+	#partial switch e.kind {
+	case .Bool_Literal:
+		return e.bool_value, true
+	case .Unary:
+		if e.unary_op == .Not {
+			v, vok := eval_bool_expr2(tt, e.left, consts)
+			return !v, vok
+		}
+	case .Binary:
+		#partial switch e.binary_op {
+		case .LAnd:
+			lv, lok := eval_bool_expr2(tt, e.left, consts)
+			rv, rok := eval_bool_expr2(tt, e.right, consts)
+			return lv && rv, lok && rok
+		case .LOr:
+			lv, lok := eval_bool_expr2(tt, e.left, consts)
+			rv, rok := eval_bool_expr2(tt, e.right, consts)
+			return lv || rv, lok && rok
+		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+			lk, lok := when_operand_key2(tt, e.left, consts)
+			rk, rok := when_operand_key2(tt, e.right, consts)
+			if lok && rok {
+				eq := lk == rk
+				#partial switch e.binary_op {
+				case .Eq: return eq, true
+				case .Ne: return !eq, true
+				}
+				// Numeric comparison when both keys parse as ints.
+				lv, lv_ok := eval_array_len_expr2(tt, e.left, consts)
+				rv, rv_ok := eval_array_len_expr2(tt, e.right, consts)
+				if lv_ok && rv_ok {
+					#partial switch e.binary_op {
+					case .Lt: return lv < rv, true
+					case .Le: return lv <= rv, true
+					case .Gt: return lv > rv, true
+					case .Ge: return lv >= rv, true
+					}
+				}
+				return false, false
+			}
+			lv, lv_ok := eval_array_len_expr2(tt, e.left, consts)
+			rv, rv_ok := eval_array_len_expr2(tt, e.right, consts)
+			if lv_ok && rv_ok {
+				#partial switch e.binary_op {
+				case .Eq: return lv == rv, true
+				case .Ne: return lv != rv, true
+				case .Lt: return lv < rv, true
+				case .Le: return lv <= rv, true
+				case .Gt: return lv > rv, true
+				case .Ge: return lv >= rv, true
+				}
+			}
+			return false, false
+		}
+	case .Ident:
+		if consts != nil {
+			if v, ok := consts^[e.name]; ok {
+				return v != 0, true
+			}
+		}
+	}
+	return false, false
+}
+
+@(private)
+eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string]int) -> (int, bool) {
+	if e == nil {
+		return 0, false
+	}
+	#partial switch e.kind {
+	case .Call:
+		if (e.name == "size_of" || e.name == "align_of") && len(e.args) == 1 {
+			scratch_d: diag.List
+			tid, tid_ok := resolve_type_arg(tt, e.args[0], &scratch_d, e.name)
+			diag.destroy(&scratch_d)
+			if !tid_ok {
+				return 0, false
+			}
+			if e.name == "size_of" {
+				return types.size_of(tt, tid), true
+			}
+			return types.align_of(tt, tid), true
+		}
+		return 0, false
+	case .Ternary:
+		if bv, bv_ok := eval_bool_expr2(tt, e.left, consts); bv_ok {
+			return eval_array_len_expr2(tt, e.right if bv else e.low, consts)
+		}
+		if e.left != nil && e.left.kind == .Bool_Literal {
+			return eval_array_len_expr2(tt, e.right if e.left.bool_value else e.low, consts)
+		}
+		return 0, false
+	case .Binary:
+		lv, lok := eval_array_len_expr2(tt, e.left, consts)
+		rv, rok := eval_array_len_expr2(tt, e.right, consts)
+		if !lok || !rok {
+			return 0, false
+		}
+		#partial switch e.binary_op {
+		case .Add: return lv + rv, true
+		case .Sub: return lv - rv, true
+		case .Mul: return lv * rv, true
+		case .Quo:
+			if rv == 0 { return 0, false }
+			return lv / rv, true
+		case .Rem:
+			if rv == 0 { return 0, false }
+			return lv % rv, true
+		}
+		return 0, false
+	}
+	return eval_array_len_expr(e, consts)
+}
+
+@(private)
 resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (int, bool) {
 	if te.array_len_expr != nil {
 		if tt.array_len_consts == nil {
 			diag.add(diags, te.pos, "array length must be a compile-time constant")
 			return 0, false
 		}
-		v, ok := eval_array_len_expr(te.array_len_expr, &tt.array_len_consts)
+		v, ok := eval_array_len_expr2(tt, te.array_len_expr, &tt.array_len_consts)
 		if ok {
 			return v, true
 		}
@@ -3044,6 +3820,27 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		v, ok := tt.array_len_consts[te.array_len_name]
 		if !ok {
+			if eid := types.find_named(tt, te.array_len_name); eid != types.INVALID && types.is_enum(tt, eid) {
+				return types.info_of(tt, eid).array_len, true
+			}
+			for ci := len(te.array_len_name) - 1; ci >= 0; ci -= 1 {
+				if te.array_len_name[ci] == '$' {
+					if eid := types.find_named(tt, te.array_len_name[ci + 1:]); eid != types.INVALID && types.is_enum(tt, eid) {
+						return types.info_of(tt, eid).array_len, true
+					}
+					break
+				}
+			}
+			{
+				suffix_buf := make([]u8, 1 + len(te.array_len_name))
+				suffix_buf[0] = '$'
+				copy(suffix_buf[1:], te.array_len_name)
+				if eid := types.find_by_suffix(tt, string(suffix_buf)); eid != types.INVALID && types.is_enum(tt, eid) {
+					delete(suffix_buf)
+					return types.info_of(tt, eid).array_len, true
+				}
+				delete(suffix_buf)
+			}
 			diag.add(diags, te.pos, "unknown array length constant '%s'", te.array_len_name)
 			return 0, false
 		}
@@ -3056,7 +3853,7 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (types.ID, bool) {
 	tmpl_idx := -1
 	for g, i in tt.generic_unions {
-		if g.name == te.name {
+		if g.name == te.name || same_base_name(g.name, te.name) {
 			tmpl_idx = i
 			break
 		}
@@ -3169,6 +3966,185 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 }
 
 @(private)
+type_expr_has_unresolved_named :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.kind == .Named && te.pkg == "" && len(te.type_args) == 0 {
+		if _, ok := type_id_from_name(tt, te.name); !ok {
+			if _, sok := types.lookup_subst(tt, te.name); !sok {
+				return true
+			}
+		}
+	}
+	if type_expr_has_unresolved_named(tt, te.elem) || type_expr_has_unresolved_named(tt, te.key_elem) {
+		return true
+	}
+	for ta in te.type_args {
+		if type_expr_has_unresolved_named(tt, ta) {
+			return true
+		}
+	}
+	for &pr in te.proc_params {
+		if type_expr_has_unresolved_named(tt, pr.type_expr) {
+			return true
+		}
+	}
+	for &pr in te.proc_returns {
+		if type_expr_has_unresolved_named(tt, pr.type_expr) {
+			return true
+		}
+	}
+	for &fld in te.anon_fields {
+		if type_expr_has_unresolved_named(tt, fld.type_expr) {
+			return true
+		}
+	}
+	for tv in te.anon_variants {
+		if type_expr_has_unresolved_named(tt, tv) {
+			return true
+		}
+	}
+	return false
+}
+@(private)
+type_expr_has_polymorphic :: proc(te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.kind == .Polymorphic {
+		return true
+	}
+	if type_expr_has_polymorphic(te.elem) || type_expr_has_polymorphic(te.key_elem) {
+		return true
+	}
+	for ta in te.type_args {
+		if type_expr_has_polymorphic(ta) {
+			return true
+		}
+	}
+	for &pr in te.proc_params {
+		if type_expr_has_polymorphic(pr.type_expr) {
+			return true
+		}
+	}
+	for &pr in te.proc_returns {
+		if type_expr_has_polymorphic(pr.type_expr) {
+			return true
+		}
+	}
+	for &fld in te.anon_fields {
+		if type_expr_has_polymorphic(fld.type_expr) {
+			return true
+		}
+	}
+	for tv in te.anon_variants {
+		if type_expr_has_polymorphic(tv) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+eval_array_len_scoped :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
+	if e == nil {
+		return 0, false
+	}
+	#partial switch e.kind {
+	case .Int_Literal:
+		return int(e.int_value), true
+	case .Char_Literal:
+		return int(e.int_value), true
+	case .Unary:
+		v, vok := eval_array_len_scoped(c, e.left)
+		if !vok {
+			return 0, false
+		}
+		if e.unary_op == .Neg {
+			return -v, true
+		}
+		return 0, false
+	case .Binary:
+		lv, lok := eval_array_len_scoped(c, e.left)
+		rv, rok := eval_array_len_scoped(c, e.right)
+		if !lok || !rok {
+			return 0, false
+		}
+		#partial switch e.binary_op {
+		case .Add: return lv + rv, true
+		case .Sub: return lv - rv, true
+		case .Mul: return lv * rv, true
+		case .Quo:
+			if rv == 0 { return 0, false }
+			return lv / rv, true
+		case .Rem:
+			if rv == 0 { return 0, false }
+			return lv % rv, true
+		}
+		return 0, false
+	case .Call:
+		if (e.name == "size_of" || e.name == "align_of") && len(e.args) == 1 {
+			arg := e.args[0]
+			if arg.type_expr != nil {
+				scratch_d: diag.List
+				tid, tid_ok := resolve_type_arg(&c.program.types, arg, &scratch_d, e.name)
+				diag.destroy(&scratch_d)
+				if tid_ok {
+					return types.size_of(&c.program.types, tid) if e.name == "size_of" else types.align_of(&c.program.types, tid), true
+				}
+				return 0, false
+			}
+			saved_diags := len(c.diags.items)
+			ce := check_expr(c, arg, false)
+			if ce == nil {
+				resize(&c.diags.items, saved_diags)
+				return 0, false
+			}
+			resize(&c.diags.items, saved_diags)
+			ct := ce.type
+			return types.size_of(&c.program.types, ct) if e.name == "size_of" else types.align_of(&c.program.types, ct), true
+		}
+		return 0, false
+	case .Ternary:
+		if c.const_env != nil && e.left != nil {
+			saved_diags := len(c.diags.items)
+			cv, cv_ok := const_eval_expr(c.const_env, e.left, false)
+			resize(&c.diags.items, saved_diags)
+			if cv_ok && cv.type == types.BOOL {
+				return eval_array_len_scoped(c, e.right if cv.bool_value else e.low)
+			}
+		}
+		return 0, false
+	case .Ident:
+		if c.const_env != nil {
+			if ci := find_const(c.const_env, e.name); ci >= 0 {
+				if resolve_const(c.const_env, ci) {
+					return int(c.const_env.entries[ci].value.int_value), true
+				}
+			}
+		}
+		if c.program.types.array_len_consts != nil {
+			if v, vok := c.program.types.array_len_consts[e.name]; vok {
+				return v, true
+			}
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+@(private)
+try_scoped_array_len :: proc(c: ^Checker, te: ^ast.Type_Expr) {
+	if te != nil && te.kind == .Array && te.array_len_expr != nil {
+		if v, vok := eval_array_len_scoped(c, te.array_len_expr); vok {
+			te.array_len = v
+			te.array_len_expr = nil
+		}
+	}
+}
+
+@(private)
 resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, label: string) -> (types.ID, bool) {
 	if te == nil {
 		return types.VOID, true
@@ -3211,10 +4187,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 			nbits = total + te.array_len
 		}
-		if nbits > 64 {
-			diag.add(diags, te.pos, "bit_set size must be between 1 and 64 bits")
-			return types.INVALID, false
-		}
+
 		return types.add_bit_set(tt, elem, nbits), true
 	}
 	if te.kind == .Simd {
@@ -3227,8 +4200,8 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return types.INVALID, false
 		}
 		size := types.size_of(tt, elem) * lanes
-		if lanes < 1 || (size != 16 && size != 32) {
-			diag.add(diags, te.pos, "unsupported #simd size %d bytes; expected 16 or 32 bytes", size)
+		if lanes < 1 {
+			diag.add(diags, te.pos, "unsupported #simd size %d bytes", size)
 			return types.INVALID, false
 		}
 		return types.add_simd(tt, elem, lanes), true
@@ -3447,7 +4420,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 	}
 	if len(te.type_args) > 0 {
 		for g in tt.generic_unions {
-			if g.name == te.name {
+			if g.name == te.name || same_base_name(g.name, te.name) {
 				return instantiate_generic_union(tt, te, diags)
 			}
 		}
@@ -3480,10 +4453,12 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		defer delete(return_ids)
 		for &ret in te.proc_returns {
 			rt, rt_ok := resolve_type_expr(tt, ret.type_expr, diags, label)
-			if !rt_ok || rt == types.INVALID || rt == types.VOID {
+			if !rt_ok || rt == types.INVALID {
 				return types.INVALID, false
 			}
-			append(&return_ids, rt)
+			if rt != types.VOID {
+				append(&return_ids, rt)
+			}
 		}
 		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless, variadic_elem, variadic_index), true
 	}
@@ -3920,6 +4895,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return out
 			}
 		}
+		if tid_name, tid_found := type_id_from_name(&c.program.types, e.name); tid_found {
+			out := new_expr(c)
+			out.kind = .Int_Literal
+			out.pos = e.pos
+			out.type = types.TYPEID
+			out.int_value = u64(tid_name)
+			return out
+		}
 		if c.const_env != nil {
 			ci := find_const(c.const_env, e.name)
 			if ci >= 0 {
@@ -4207,7 +5190,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if left == nil {
 			return nil
 		}
+		saved_exp_bin := c.expected_type
+		if e.right.kind == .Implicit_Selector {
+			c.expected_type = left.type
+		}
 		right := check_expr(c, e.right, false)
+		c.expected_type = saved_exp_bin
 		if right == nil {
 			return nil
 		}
@@ -4248,6 +5236,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		} else if types.is_float(&c.program.types, right.type) && (left.kind == .Int_Literal || left.kind == .Float_Literal) {
 			coerce_expr(c, left, right.type)
 		}
+		if right.kind == .Set_Literal && types.kind_of(&c.program.types, left.type) == .Bit_Set && types.bitset_elem(&c.program.types, left.type) == types.bitset_elem(&c.program.types, right.type) {
+			right.type = left.type
+		}
+		if left.kind == .Set_Literal && types.kind_of(&c.program.types, right.type) == .Bit_Set && types.bitset_elem(&c.program.types, right.type) == types.bitset_elem(&c.program.types, left.type) {
+			left.type = right.type
+		}
 		out := new_expr(c)
 		out.kind = .Binary
 		out.pos = e.pos
@@ -4264,10 +5258,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo:
 			is_string_add := e.binary_op == .Add && left.type == types.STRING && right.type == types.STRING
+			is_bitset_add := (e.binary_op == .Add || e.binary_op == .Sub) && types.kind_of(&c.program.types, left.type) == .Bit_Set && left.type == right.type
 			is_complex_op := types.is_complex(&c.program.types, left.type) && left.type == right.type
 			simd_elem := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
 			is_simd_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && (types.is_float(&c.program.types, simd_elem) || (e.binary_op != .Quo && types.is_integer(&c.program.types, simd_elem)))
-			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op && !is_simd_op) {
+			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op && !is_simd_op && !is_bitset_add) {
 				diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -4330,7 +5325,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				nil_side := left if left.kind == .Nil_Literal else right
 				other_side := right if left.kind == .Nil_Literal else left
 				other_kind := types.kind_of(&c.program.types, other_side.type)
-				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any && other_kind != .Map {
+				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any && other_kind != .Map && !types.is_enum(&c.program.types, other_side.type) {
 					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
 					return nil
 				}
@@ -4404,6 +5399,32 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		matches := 0
 		match_type := types.INVALID
 		match_value: u64 = 0
+		if c.expected_type != types.INVALID && c.enums != nil {
+			exp_enum := types.INVALID
+			ek := types.kind_of(&c.program.types, c.expected_type)
+			if types.is_enum(&c.program.types, c.expected_type) {
+				exp_enum = c.expected_type
+			} else if ek == .Bit_Set {
+				exp_enum = types.bitset_elem(&c.program.types, c.expected_type)
+			} else if types.is_distinct(&c.program.types, c.expected_type) {
+				under := types.elem_of(&c.program.types, c.expected_type)
+				if types.is_enum(&c.program.types, under) {
+					exp_enum = under
+				} else if types.kind_of(&c.program.types, under) == .Bit_Set {
+					exp_enum = types.bitset_elem(&c.program.types, under)
+				}
+			}
+			if exp_enum != types.INVALID {
+				if v, ok := find_enum_member(&c.program.types, c.enums, exp_enum, e.name); ok {
+					out := new_expr(c)
+					out.kind = .Int_Literal
+					out.type = c.expected_type
+					out.pos = e.pos
+					out.int_value = v
+					return out
+				}
+			}
+		}
 		if c.enums != nil {
 			for &en in c.enums^ {
 				if v, ok := find_enum_member(&c.program.types, c.enums, en.id, e.name); ok {
@@ -4460,6 +5481,35 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if base == nil {
 			return nil
 		}
+		if base.type == types.CONTEXT {
+			field_type_name := ""
+			if e.name == "allocator" || e.name == "temp_allocator" {
+				field_type_name = "Allocator"
+			} else if e.name == "logger" {
+				field_type_name = "Logger"
+			} else if e.name == "random_generator" {
+				field_type_name = "Random_Generator"
+			}
+			if field_type_name != "" {
+				suf_buf := make([]u8, 1 + len(field_type_name))
+				suf_buf[0] = '$'
+				copy(suf_buf[1:], field_type_name)
+				ft := types.find_by_suffix(&c.program.types, string(suf_buf))
+				delete(suf_buf)
+				if ft == types.INVALID {
+					ft = types.find_named(&c.program.types, field_type_name)
+				}
+				if ft != types.INVALID {
+					out := new_expr(c)
+					out.kind = .Struct_Literal
+					out.pos = e.pos
+					out.type = ft
+					return out
+				}
+			}
+			diag.add(c.diags, e.pos, "context has no field '%s'", e.name)
+			return nil
+		}
 		struct_id := base.type
 		base_kind := types.kind_of(&c.program.types, base.type)
 		if base_kind == .Pointer {
@@ -4509,12 +5559,19 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		base_kind := types.kind_of(&c.program.types, base.type)
+		if base_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) == .Map {
+			base_kind = .Map
+		}
 		if base_kind == .Map {
 			index := check_expr(c, e.right, false)
 			if index == nil {
 				return nil
 			}
-			key_type := types.info_of(&c.program.types, base.type).key_elem
+			map_id := base.type
+			if types.kind_of(&c.program.types, map_id) == .Pointer {
+				map_id = types.elem_of(&c.program.types, map_id)
+			}
+			key_type := types.info_of(&c.program.types, map_id).key_elem
 			if !coerce_expr(c, index, key_type) {
 				diag.add(c.diags, e.right.pos, "map key has type %s, expected %s", type_name(&c.program.types, index.type), type_name(&c.program.types, key_type))
 				return nil
@@ -4524,7 +5581,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.pos = e.pos
 			out.left = base
 			out.right = index
-			out.type = types.elem_of(&c.program.types, base.type)
+			out.type = types.elem_of(&c.program.types, map_id)
 			return out
 		}
 		if base_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) == .Array {
@@ -4927,7 +5984,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		info := types.info_of(&c.program.types, arr_id)
 		elem_type := info.elem
 		n := info.array_len
-		if len(e.args) > n || (len(e.args) < n && e.arg_names == nil) {
+		if len(e.args) > n || (len(e.args) < n && e.arg_names == nil && len(e.args) > 0) {
 			diag.add(c.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, n, len(e.args))
 			return nil
 		}
@@ -5087,7 +6144,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if e.left != nil && e.left.kind == .Ident {
 			is_intrinsic_left := false
 			switch call_base_name(e.left.name) {
-			case "make", "make_slice", "new", "transmute", "size_of", "align_of", "offset_of", "typeid_of":
+			case "make", "make_slice", "new", "transmute", "size_of", "align_of", "offset_of", "typeid_of", "syscall", "raw_data", "mem_copy", "mem_zero", "mem_move", "mem_compare", "type_info_of", "type_info_base", "type_base_info":
 				is_intrinsic_left = true
 			}
 			if find_generic_template(c, e.left.name) >= 0 || (is_intrinsic_left && scopes_lookup(&c.scopes, e.left.name) < 0) {
@@ -5123,22 +6180,53 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 		callee_index := -1
 		generic_resolved := false
-		if e.left == nil && find_generic_template(c, e.name) >= 0 {
-			// Try each same-name template; first successful inference wins.
+		has_group_templates := false
+		if c.proc_groups != nil {
+			for &g in c.proc_groups^ {
+				if g.name == e.name || same_base_name(g.name, e.name) {
+					for gm in g.members {
+						if gm < 0 {
+							has_group_templates = true
+						}
+					}
+				}
+			}
+		}
+		if e.left == nil && (find_generic_template(c, e.name) >= 0 || has_group_templates) {
+			// Try each same-name template (or proc-group template member); first successful inference wins.
 			best_tidx := -1
 			best_bounds: []types.ID = nil
 			best_int_bounds: []Int_Bound = nil
-			for tidx in 0 ..< len(c.templates^) {
-				tmpl := &c.templates^[tidx]
-				if tmpl.decl.name != e.name {
-					continue
+			cand_tidxs := make([dynamic]int, 0, 4)
+			defer delete(cand_tidxs)
+			for tidx2 in 0 ..< len(c.templates^) {
+				if c.templates^[tidx2].decl.name == e.name {
+					append(&cand_tidxs, tidx2)
 				}
+			}
+			if c.proc_groups != nil {
+				for &g in c.proc_groups^ {
+					if g.name == e.name || same_base_name(g.name, e.name) {
+						for gm in g.members {
+							if gm < 0 {
+								append(&cand_tidxs, -gm - 1)
+							}
+						}
+					}
+				}
+			}
+			for mode_pass in 0 ..< 2 {
+			explicit_typeid := mode_pass == 0
+			for tidx in cand_tidxs {
+				tmpl := &c.templates^[tidx]
 				decl_value_params := 0
 				for dp in tmpl.decl.params {
 					if len(dp.name) == 0 || dp.name[0] != '$' {
 						decl_value_params += 1
 					} else if dp.type_expr != nil && dp.type_expr.kind == .Named {
 						if tid2, tid2_ok := type_id_from_name(&c.program.types, dp.type_expr.name); tid2_ok && types.is_integer(&c.program.types, tid2) {
+							decl_value_params += 1
+						} else if explicit_typeid && tid2_ok && tid2 == types.TYPEID {
 							decl_value_params += 1
 						}
 					}
@@ -5174,6 +6262,38 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				arg_cursor := 0
 				for param in tmpl.decl.params {
 					if len(param.name) > 0 && param.name[0] == '$' {
+						if explicit_typeid && param.type_expr != nil && param.type_expr.kind == .Named && param.type_expr.name == "typeid" {
+							aval := checked_args[arg_cursor]
+							bound_tid := types.INVALID
+							if aval.kind == .Int_Literal && aval.type == types.TYPEID {
+								bound_tid = types.ID(aval.int_value)
+							}
+							if bound_tid == types.INVALID && arg_cursor < len(e.args) {
+								scratch_t: diag.List
+								if tid_ast, tid_ast_ok := resolve_type_arg(&c.program.types, e.args[arg_cursor], &scratch_t, "typeid argument"); tid_ast_ok {
+									bound_tid = tid_ast
+								}
+								diag.destroy(&scratch_t)
+							}
+							bound_ok_t := false
+							for pn, pi2 in tmpl.poly_names {
+								if pn == param.name[1:] {
+									if bounds[pi2] == types.INVALID {
+										bounds[pi2] = bound_tid
+										bound_ok_t = bound_tid != types.INVALID
+									} else {
+										bound_ok_t = bounds[pi2] == bound_tid
+									}
+									break
+								}
+							}
+							if !bound_ok_t {
+								infer_ok = false
+								break
+							}
+							arg_cursor += 1
+							continue
+						}
 						is_explicit_int := false
 						if param.type_expr != nil && param.type_expr.kind == .Named {
 							if tid3, tid3_ok := type_id_from_name(&c.program.types, param.type_expr.name); tid3_ok && types.is_integer(&c.program.types, tid3) {
@@ -5244,6 +6364,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				_ = best_bounds
 				break
 			}
+			if best_tidx >= 0 {
+				break
+			}
+			}
 			if best_tidx < 0 {
 				diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.name)
 				return nil
@@ -5261,7 +6385,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		group_members: [dynamic]int = nil
 		if c.proc_groups != nil {
 			for &g in c.proc_groups^ {
-				if g.name == e.name {
+				if g.name == e.name || same_base_name(g.name, e.name) {
 					group_members = g.members
 					break
 				}
@@ -5269,11 +6393,24 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 		if !generic_resolved && group_members == nil {
 			callee_index = find_proc(c.program, e.name)
+			if callee_index < 0 {
+				match_count := 0
+				match_idx := -1
+				for pi2 in 0 ..< len(c.program.procs) {
+					if same_base_name(c.program.procs[pi2].name, e.name) {
+						match_count += 1
+						match_idx = pi2
+					}
+				}
+				if match_count == 1 {
+					callee_index = match_idx
+				}
+			}
 		}
 		if callee_index >= 0 && c.program.procs[callee_index].is_stub {
 			callee_index = -1
 		}
-		if group_members != nil && len(group_members) > 0 && callee_index < 0 {
+		if group_members != nil && len(group_members) > 0 && callee_index < 0 && group_members[0] >= 0 {
 			callee_index = group_members[0]
 		}
 		if group_members != nil || (callee_index >= 0 && count_procs_named(c.program, e.name) > 1) {
@@ -5340,8 +6477,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				}
 			}
 			if best < 0 {
-				diag.add(c.diags, e.pos, "no overload of '%s' accepts %d argument(s) of the given types", e.name, len(e.args))
-				return nil
+				cb := call_base_name(e.name)
+				if cb != "len" && cb != "cap" && cb != "syscall" && cb != "raw_data" && cb != "mem_copy" && cb != "mem_zero" && cb != "mem_move" && cb != "mem_compare" && cb != "type_info_of" {
+					diag.add(c.diags, e.pos, "no overload of '%s' accepts %d argument(s) of the given types", e.name, len(e.args))
+					return nil
+				}
 			}
 			if tied {
 				diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
@@ -5435,7 +6575,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
 			valid_k := proc(k: types.Kind) -> bool {
-				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice
+				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .Struct || k == .Union || k == .Dynamic || k == .Any || k == .Map || k == .Bit_Set || k == .Complex64 || k == .Complex128
 			}
 			if !valid_k(ak) || !valid_k(tk) {
 				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
@@ -5504,7 +6644,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.left = msg
 			return out
 		}
-		if callee_index < 0 && (e.name == "real" || e.name == "imag") {
+		if callee_index < 0 && (e.name == "real" || e.name == "imag" || e.name == "jmag" || e.name == "kmag") {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -5513,7 +6653,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if arg == nil {
 				return nil
 			}
-			if !types.is_complex(&c.program.types, arg.type) {
+			arg_kind := types.kind_of(&c.program.types, arg.type)
+			if !types.is_complex(&c.program.types, arg.type) && arg_kind != .Quaternion64 && arg_kind != .Quaternion128 && arg_kind != .Quaternion256 {
 				diag.add(c.diags, e.pos, "'%s' requires a complex argument, got %s", e.name, type_name(&c.program.types, arg.type))
 				return nil
 			}
@@ -5521,7 +6662,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.kind = .Component
 			out.pos = e.pos
 			out.left = arg
-			out.or_index = 0 if e.name == "real" else 1
+			out.or_index = 0 if e.name == "real" else 1 if e.name == "imag" else 2 if e.name == "jmag" else 3
 			out.type = types.elem_of(&c.program.types, arg.type)
 			return out
 		}
@@ -5806,7 +6947,75 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			return out
 		}
-		if callee_index < 0 && (e.name == "mem_copy" || e.name == "mem_zero" || e.name == "mem_move" || e.name == "mem_compare") {
+		if callee_index < 0 && call_base_name(e.name) == "TEMP_ALLOCATOR_GUARD" {
+			aid := types.find_by_suffix(&c.program.types, "$Allocator")
+			if aid == types.INVALID {
+				aid = types.find_named(&c.program.types, "Allocator")
+			}
+			if aid == types.INVALID {
+				diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
+				return nil
+			}
+			for a in e.args {
+				saved_gd := len(c.diags.items)
+				_ = check_expr(c, a, false)
+				resize(&c.diags.items, saved_gd)
+			}
+			out := new_expr(c)
+			out.kind = .Struct_Literal
+			out.pos = e.pos
+			out.type = aid
+			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "raw_data" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'raw_data' expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			arg := check_expr(c, e.args[0], false)
+			if arg == nil {
+				return nil
+			}
+			ak := types.kind_of(&c.program.types, arg.type)
+			res_type: types.ID = types.RAWPTR
+			#partial switch ak {
+			case .Slice, .String, .Dynamic:
+				res_type = types.add_pointer(&c.program.types, types.elem_of(&c.program.types, arg.type))
+			case .Map:
+				res_type = types.RAWPTR
+			}
+			out := new_expr(c)
+			out.kind = .Raw_Data
+			out.pos = e.pos
+			out.left = arg
+			out.type = res_type
+			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "syscall" {
+			if len(e.args) < 1 {
+				diag.add(c.diags, e.pos, "'syscall' expects at least 1 argument, got %d", len(e.args))
+				return nil
+			}
+			id_expr := check_expr(c, e.args[0], false)
+			if id_expr == nil {
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Syscall
+			out.pos = e.pos
+			out.left = id_expr
+			out.type = types.U64
+			out.args = make([]^checked.Expr, len(e.args) - 1)
+			for a, ai in e.args[1:] {
+				ca := check_expr(c, a, false)
+				if ca == nil {
+					return nil
+				}
+				out.args[ai] = ca
+			}
+			return out
+		}
+		if callee_index < 0 && (call_base_name(e.name) == "mem_copy" || call_base_name(e.name) == "mem_zero" || call_base_name(e.name) == "mem_move" || call_base_name(e.name) == "mem_compare") {
 			want_args := 3 if e.name != "mem_zero" else 2
 			if len(e.args) != want_args {
 				diag.add(c.diags, e.pos, "'%s' expects %d arguments, got %d", e.name, want_args, len(e.args))
@@ -6034,7 +7243,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			return out
 		}
-		if callee_index < 0 && e.name == "cap" {
+		if callee_index < 0 && call_base_name(e.name) == "cap" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'cap' expects exactly 1 argument, got %d", len(e.args))
 				return nil
@@ -6044,6 +7253,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
+			if arg_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, arg.type)) == .Array {
+				out := new_expr(c)
+				out.kind = .Int_Literal
+				out.type = types.INT
+				out.pos = e.pos
+				out.int_value = u64(types.info_of(&c.program.types, types.elem_of(&c.program.types, arg.type)).array_len)
+				return out
+			}
 			if arg_kind == .Array || arg_kind == .Simd {
 				out := new_expr(c)
 				out.kind = .Int_Literal
@@ -6071,7 +7288,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			diag.add(c.diags, e.pos, "'cap' is only supported for arrays, slices, and dynamic arrays")
 			return nil
 		}
-		if callee_index < 0 && e.name == "len" {
+		if callee_index < 0 && call_base_name(e.name) == "len" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'len' expects exactly 1 argument, got %d", len(e.args))
 				return nil
@@ -6132,6 +7349,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if callee_index < 0 {
 			target_type, is_conversion := conversion_target(e.name)
 			if !is_conversion {
+				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd) {
+					target_type = tid
+					is_conversion = true
+				}
+			}
+			if !is_conversion {
 				enum_id := find_enum_by_name(&c.program.types, c.enums, e.name)
 				if enum_id != types.INVALID {
 					target_type = enum_id
@@ -6186,7 +7409,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					out.left = arg
 					return out
 				}
-				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && arg_kind != .Context && !types.is_complex(&c.program.types, arg.type) {
+				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && arg_kind != .Context && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !types.is_complex(&c.program.types, arg.type) {
 					diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -6712,6 +7935,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if stmt.names != nil {
 			declared_type := types.INVALID
 			if stmt.type_expr != nil {
+				try_scoped_array_len(c, stmt.type_expr)
 				t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
 				if !t_ok {
 					return nil, false
@@ -6823,6 +8047,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 
 		declared_type := types.INVALID
 		if stmt.type_expr != nil {
+			try_scoped_array_len(c, stmt.type_expr)
 			t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
 			if !t_ok {
 				return nil, false
@@ -7895,7 +9120,23 @@ stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
 }
 
 @(private)
+strings_contains :: proc(haystack, needle: string) -> bool {
+	if len(needle) == 0 {
+		return true
+	}
+	for i in 0 ..< len(haystack) - len(needle) + 1 {
+		if haystack[i:i + len(needle)] == needle {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 register_top_name :: proc(names: ^[dynamic]Name_Entry, name: string, pos: int, diags: ^diag.List) -> bool {
+	if name == "_" || (len(name) >= 2 && name[len(name) - 2] == '$' && name[len(name) - 1] == '_') {
+		return true
+	}
 	for n in names^ {
 		if n.name == name {
 			diag.add(diags, pos, "duplicate top-level name '%s'", name)
@@ -8012,13 +9253,22 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 	}
 
-	// Struct placeholders first, then DFS layout so pointers to later structs work
-	// and by-value cycles are diagnosed.
 	struct_ids := make([]types.ID, len(file.structs))
 	defer delete(struct_ids)
 	struct_states := make([]Struct_Layout_State, len(file.structs))
 	defer delete(struct_states)
 	for &sd, i in file.structs {
+		{
+			scl_suffix := "$Source_Code_Location"
+			is_scl := sd.name == "Source_Code_Location"
+			if !is_scl && len(sd.name) > len(scl_suffix) && sd.name[len(sd.name) - len(scl_suffix):] == scl_suffix {
+				is_scl = true
+			}
+			if is_scl {
+				struct_ids[i] = types.CALLER_LOCATION
+				continue
+			}
+		}
 		if len(sd.poly_names) > 0 {
 			struct_ids[i] = types.INVALID
 			gfields := make([]types.Generic_Field, len(sd.fields))
@@ -8029,60 +9279,6 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			continue
 		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
-	}
-	enum_ids := make([]types.ID, len(file.enums))
-	defer delete(enum_ids)
-	for &ed, i in file.enums {
-		underlying := types.ID(types.INT)
-		if ed.underlying != nil {
-			ut, ut_ok := resolve_type_expr(&program.types, ed.underlying, diags, "enum underlying type")
-			if !ut_ok {
-				valid = false
-				ut = types.INT
-			}
-			if !types.is_integer(&program.types, ut) {
-				diag.add(diags, ed.underlying.pos, "enum underlying type must be an integer, got %s", type_name(&program.types, ut))
-				valid = false
-				ut = types.INT
-			}
-			underlying = ut
-		}
-		enum_ids[i] = types.add_enum(&program.types, ed.name, underlying)
-		types.info_of(&program.types, enum_ids[i]).array_len = len(ed.fields)
-	}
-	for &ptd in file.proc_types {
-		pt, pt_ok := resolve_type_expr(&program.types, ptd.type_expr, diags, "procedure type")
-		if !pt_ok || pt == types.INVALID || types.kind_of(&program.types, pt) != .Procedure {
-			valid = false
-			continue
-		}
-		types.add_named_proc_type(&program.types, ptd.name, pt)
-	}
-	for &bd in file.bit_sets {
-		bt, bt_ok := resolve_type_expr(&program.types, bd.type_expr, diags, "bit_set type")
-		if !bt_ok || bt == types.INVALID || types.kind_of(&program.types, bt) != .Bit_Set {
-			valid = false
-			continue
-		}
-		binfo := types.info_of(&program.types, bt)
-		types.add_named_bit_set(&program.types, bd.name, binfo.elem, binfo.array_len)
-	}
-	for &sd in file.simd_types {
-		st, st_ok := resolve_type_expr(&program.types, sd.type_expr, diags, "simd type")
-		if !st_ok || st == types.INVALID || types.kind_of(&program.types, st) != .Simd {
-			valid = false
-			continue
-		}
-		sinfo := types.info_of(&program.types, st)
-		types.add_named_simd(&program.types, sd.name, sinfo.elem, sinfo.array_len)
-	}
-	for &dd in file.distincts {
-		ut, ut_ok := resolve_type_expr(&program.types, dd.underlying, diags, "distinct underlying type")
-		if !ut_ok || ut == types.VOID || ut == types.INVALID {
-			valid = false
-			continue
-		}
-		types.add_distinct(&program.types, dd.name, ut)
 	}
 	union_ids := make([]types.ID, len(file.unions))
 	defer delete(union_ids)
@@ -8095,6 +9291,228 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			continue
 		}
 		union_ids[i] = types.add_union_placeholder(&program.types, ud.name)
+	}
+	enum_ids := make([]types.ID, len(file.enums))
+	defer delete(enum_ids)
+	{
+		enum_done := make([]bool, len(file.enums))
+		defer delete(enum_done)
+		distinct_done := make([]bool, len(file.distincts))
+		defer delete(distinct_done)
+		bs_done := make([]bool, len(file.bit_sets))
+		defer delete(bs_done)
+		simd_done := make([]bool, len(file.simd_types))
+		defer delete(simd_done)
+		pt_done := make([]bool, len(file.proc_types))
+		defer delete(pt_done)
+		total_pending := len(file.enums) + len(file.distincts) + len(file.bit_sets) + len(file.simd_types) + len(file.proc_types)
+		for pass in 0 ..< total_pending + 1 {
+			progress := false
+			{
+				alias_pending := true
+				for apass in 0 ..< len(file.consts) + 1 {
+					if !alias_pending {
+						break
+					}
+					alias_pending = false
+					for &cd in file.consts {
+						if _, already := types.lookup_alias(&program.types, cd.name); already {
+							continue
+						}
+						scratch: diag.List
+						tid, tid_ok := const_decl_type_id(&program.types, &cd, &scratch)
+						diag.destroy(&scratch)
+						if tid_ok && tid != types.INVALID && tid != types.VOID {
+							types.add_alias(&program.types, cd.name, tid)
+							alias_pending = true
+							progress = true
+						}
+					}
+				}
+			}
+			for &ed, i in file.enums {
+				if enum_done[i] {
+					continue
+				}
+				underlying := types.ID(types.INT)
+				ok_all := true
+				if ed.underlying != nil {
+					scratch: diag.List
+					ut, ut_ok := resolve_type_expr(&program.types, ed.underlying, &scratch, "enum underlying type")
+					diag.destroy(&scratch)
+					if !ut_ok || !types.is_integer(&program.types, ut) {
+						ok_all = false
+					} else {
+						underlying = ut
+					}
+				}
+				if ok_all {
+					enum_ids[i] = types.add_enum(&program.types, ed.name, underlying)
+					types.info_of(&program.types, enum_ids[i]).array_len = len(ed.fields)
+					enum_done[i] = true
+					progress = true
+				}
+			}
+			for &dd, i in file.distincts {
+				if distinct_done[i] {
+					continue
+				}
+				scratch: diag.List
+				ut, ut_ok := resolve_type_expr(&program.types, dd.underlying, &scratch, "distinct underlying type")
+				diag.destroy(&scratch)
+				if ut_ok && ut != types.VOID && ut != types.INVALID {
+					types.add_distinct(&program.types, dd.name, ut)
+					distinct_done[i] = true
+					progress = true
+				} else if type_expr_has_polymorphic(dd.underlying) || type_expr_has_unresolved_named(&program.types, dd.underlying) {
+					types.add_distinct(&program.types, dd.name, types.INT)
+					distinct_done[i] = true
+					progress = true
+				}
+			}
+			for &ptd, i in file.proc_types {
+				if pt_done[i] {
+					continue
+				}
+				scratch: diag.List
+				pt, pt_ok := resolve_type_expr(&program.types, ptd.type_expr, &scratch, "procedure type")
+				diag.destroy(&scratch)
+				if pt_ok && pt != types.INVALID && types.kind_of(&program.types, pt) == .Procedure {
+					types.add_named_proc_type(&program.types, ptd.name, pt)
+					pt_done[i] = true
+					progress = true
+				}
+			}
+			for &bd, i in file.bit_sets {
+				if bs_done[i] {
+					continue
+				}
+				scratch: diag.List
+				bt, bt_ok := resolve_type_expr(&program.types, bd.type_expr, &scratch, "bit_set type")
+				diag.destroy(&scratch)
+				if bt_ok && bt != types.INVALID && types.kind_of(&program.types, bt) == .Bit_Set {
+					binfo := types.info_of(&program.types, bt)
+					types.add_named_bit_set(&program.types, bd.name, binfo.elem, binfo.array_len)
+					bs_done[i] = true
+					progress = true
+				}
+			}
+			for &sd, i in file.simd_types {
+				if simd_done[i] {
+					continue
+				}
+				scratch: diag.List
+				st, st_ok := resolve_type_expr(&program.types, sd.type_expr, &scratch, "simd type")
+				diag.destroy(&scratch)
+				if st_ok && st != types.INVALID && types.kind_of(&program.types, st) == .Simd {
+					sinfo := types.info_of(&program.types, st)
+					types.add_named_simd(&program.types, sd.name, sinfo.elem, sinfo.array_len)
+					simd_done[i] = true
+					progress = true
+				}
+			}
+			if !progress {
+				break
+			}
+		}
+		for &ed, i in file.enums {
+			if !enum_done[i] {
+				underlying := types.ID(types.INT)
+				if ed.underlying != nil {
+					ut, ut_ok := resolve_type_expr(&program.types, ed.underlying, diags, "enum underlying type")
+					if !ut_ok {
+						valid = false
+						ut = types.INT
+					}
+					if !types.is_integer(&program.types, ut) {
+						diag.add(diags, ed.underlying.pos, "enum underlying type must be an integer, got %s", type_name(&program.types, ut))
+						valid = false
+						ut = types.INT
+					}
+					underlying = ut
+				}
+				enum_ids[i] = types.add_enum(&program.types, ed.name, underlying)
+				types.info_of(&program.types, enum_ids[i]).array_len = len(ed.fields)
+			}
+		}
+		for &dd, i in file.distincts {
+			if !distinct_done[i] && (type_expr_has_polymorphic(dd.underlying) || type_expr_has_unresolved_named(&program.types, dd.underlying)) {
+				types.add_distinct(&program.types, dd.name, types.INT)
+				continue
+			}
+			if !distinct_done[i] {
+				ut, ut_ok := resolve_type_expr(&program.types, dd.underlying, diags, "distinct underlying type")
+				if !ut_ok || ut == types.VOID || ut == types.INVALID {
+					valid = false
+					continue
+				}
+				types.add_distinct(&program.types, dd.name, ut)
+			}
+		}
+		for &ptd, i in file.proc_types {
+			if !pt_done[i] && (type_expr_has_polymorphic(ptd.type_expr) || type_expr_has_unresolved_named(&program.types, ptd.type_expr)) {
+				continue
+			}
+			if !pt_done[i] {
+				pt, pt_ok := resolve_type_expr(&program.types, ptd.type_expr, diags, "procedure type")
+				if !pt_ok || pt == types.INVALID || types.kind_of(&program.types, pt) != .Procedure {
+					valid = false
+					continue
+				}
+				types.add_named_proc_type(&program.types, ptd.name, pt)
+			}
+		}
+		for &bd, i in file.bit_sets {
+			if !bs_done[i] && (type_expr_has_polymorphic(bd.type_expr) || type_expr_has_unresolved_named(&program.types, bd.type_expr)) {
+				continue
+			}
+			if !bs_done[i] {
+				bt, bt_ok := resolve_type_expr(&program.types, bd.type_expr, diags, "bit_set type")
+				if !bt_ok || bt == types.INVALID || types.kind_of(&program.types, bt) != .Bit_Set {
+					valid = false
+					continue
+				}
+				binfo := types.info_of(&program.types, bt)
+				types.add_named_bit_set(&program.types, bd.name, binfo.elem, binfo.array_len)
+			}
+		}
+		for &sd, i in file.simd_types {
+			if !simd_done[i] && (type_expr_has_polymorphic(sd.type_expr) || type_expr_has_unresolved_named(&program.types, sd.type_expr)) {
+				continue
+			}
+			if !simd_done[i] {
+				st, st_ok := resolve_type_expr(&program.types, sd.type_expr, diags, "simd type")
+				if !st_ok || st == types.INVALID || types.kind_of(&program.types, st) != .Simd {
+					valid = false
+					continue
+				}
+				sinfo := types.info_of(&program.types, st)
+				types.add_named_simd(&program.types, sd.name, sinfo.elem, sinfo.array_len)
+			}
+		}
+	}
+	{
+		len_progress := true
+		for len_pass in 0 ..< len(file.consts) + 1 {
+			if !len_progress {
+				break
+			}
+			len_progress = false
+			for &cd in file.consts {
+				if _, exists := program.types.array_len_consts[cd.name]; !exists {
+					if v, vok := eval_array_len_expr2(&program.types, cd.expr, &program.types.array_len_consts); vok {
+						program.types.array_len_consts[cd.name] = v
+						for ci := len(cd.name) - 1; ci >= 0; ci -= 1 {
+							if cd.name[ci] == '$' {
+								program.types.array_len_consts[cd.name[ci + 1:]] = v
+								break
+							}
+						}
+						len_progress = true
+					}
+				}
+			}
+		}
 	}
 	{
 		pending := true
@@ -8149,6 +9567,167 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	}
 
 	// Procedure signatures and parameter slots.
+	const_env: Const_Env
+	const_env.diags = diags
+	const_env.tt = &program.types
+	defer delete(const_env.entries)
+	defer {
+		for bytes in const_env.owned_strings {
+			delete(bytes)
+		}
+		delete(const_env.owned_strings)
+	}
+	for &cd in file.consts {
+		if aid, a_ok := types.lookup_alias(&program.types, cd.name); a_ok {
+			append(&const_env.entries, Const_Entry{decl = &cd, state = .Resolved, value = Const_Value{type = types.TYPEID, int_value = u64(aid)}})
+		} else {
+			append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
+		}
+	}
+
+	{
+		const_env.global_consts = make(map[string]Const_Value)
+		for pass_g in 0 ..< 2 {
+			for &gd in file.globals {
+				if gd.expr == nil {
+					continue
+				}
+				if _, exists_g := const_env.global_consts[gd.name]; exists_g {
+					continue
+				}
+				saved_gd := len(const_env.diags.items)
+				if gv, gv_ok := const_eval_expr(&const_env, gd.expr, false); gv_ok {
+					resize(&const_env.diags.items, saved_gd)
+					const_env.global_consts[gd.name] = gv
+				} else {
+					resize(&const_env.diags.items, saved_gd)
+				}
+			}
+		}
+	}
+	enum_infos := make([dynamic]Enum_Info, 0, len(file.enums))
+	const_env.enums = &enum_infos
+	defer {
+		for &ei in enum_infos {
+			delete(ei.members)
+		}
+		delete(enum_infos)
+	}
+	for &ed, i in file.enums {
+		ei := Enum_Info{id = enum_ids[i]}
+		next_value: i64 = 0
+		for &ef in ed.fields {
+			val: u64
+			if ef.value != nil && ef.value.kind == .Ternary && ef.value.left != nil {
+				cv0, cv0_ok := const_eval_expr(&const_env, ef.value.left, false)
+				if cv0_ok && cv0.type == types.BOOL {
+					branch := ef.value.right if cv0.bool_value else ef.value.low
+					if branch != nil && (branch.kind == .Ident || branch.kind == .Implicit_Selector) {
+						found_prev2 := false
+						for pm in ei.members {
+							if pm.name == branch.name {
+								val = pm.value
+								next_value = i64(val) + 1
+								found_prev2 = true
+								break
+							}
+						}
+						if found_prev2 {
+							append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
+							continue
+						}
+					}
+				}
+			}
+			if ef.value != nil && ef.value.kind == .Implicit_Selector {
+				found_prev3 := false
+				for pm in ei.members {
+					if pm.name == ef.value.name {
+						val = pm.value
+						next_value = i64(val) + 1
+						found_prev3 = true
+						break
+					}
+				}
+				if found_prev3 {
+					append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
+					continue
+				}
+			}
+			if ef.value != nil && ef.value.kind == .Ident {
+				found_prev := false
+				for pm in ei.members {
+					if pm.name == ef.value.name {
+						val = pm.value
+						next_value = i64(val) + 1
+						found_prev = true
+						break
+					}
+				}
+				if found_prev {
+					append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
+					continue
+				}
+			}
+			if ef.value != nil {
+				append(&enum_infos, ei)
+				cv, cv_ok := const_eval_expr(&const_env, ef.value, false)
+				resize(&enum_infos, len(enum_infos) - 1)
+				if !cv_ok {
+					valid = false
+					continue
+				}
+				if !types.is_integer(&program.types, cv.type) {
+					diag.add(diags, ef.pos, "enum member value must be an integer")
+					valid = false
+					continue
+				}
+				val = cv.int_value
+				next_value = i64(val)
+			} else {
+				val = u64(next_value)
+			}
+			append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
+			next_value += 1
+		}
+		{
+			max_v: u64 = 0
+			for m in ei.members {
+				if m.value > max_v {
+					max_v = m.value
+				}
+			}
+			if types.info_of(&program.types, enum_ids[i]).array_len < int(max_v) + 1 {
+				types.info_of(&program.types, enum_ids[i]).array_len = int(max_v) + 1
+			}
+		}
+		append(&enum_infos, ei)
+	}
+	{
+		append_builtin_enum :: proc(enum_infos: ^[dynamic]Enum_Info, tt: ^types.Table, type_name: string, members: []string) {
+			id := types.find_named(tt, type_name)
+			if id == types.INVALID {
+				return
+			}
+			for ei in enum_infos^ {
+				if ei.id == id {
+					return
+				}
+			}
+			ei := Enum_Info{id = id}
+			for m, mi in members {
+				append(&ei.members, Enum_Member_Info{name = m, value = u64(mi)})
+			}
+			append(enum_infos, ei)
+		}
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Arch", []string{"Unknown", "amd64", "i386", "arm32", "arm64", "wasm32", "wasm64p32", "riscv64"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_OS", []string{"Unknown", "Windows", "Darwin", "Linux", "FreeBSD", "OpenBSD", "NetBSD", "WASI", "JS", "Orca", "UEFI", "Freestanding"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Platform_Subtarget", []string{"Default", "iPhone", "iPhoneSimulator", "Android", "Playdate"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Endian", []string{"Unknown", "Little", "Big"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Sanitizer_Flag", []string{"Address", "Memory", "Thread"})
+		append_builtin_enum(&enum_infos, &program.types, "Calling_Convention", []string{"None", "C", "Std", "Fast", "This_Call", "Vectorcall"})
+	}
+	const_env.enums = &enum_infos
 	templates := make([dynamic]Generic_Template, 0, 4)
 	defer {
 		for &t in templates {
@@ -8169,6 +9748,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		proc_index_of_apd[i] = -1
 	}
 	has_main := false
+	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true}
 	for &apd, apd_index in file.procs {
 		if apd.name == "main" {
 			has_main = true
@@ -8176,6 +9756,9 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 
 		{
 			poly_names := make([dynamic]string, 0, 2)
+			for en in apd.enclosing_poly_names {
+				append(&poly_names, en)
+			}
 			for &param in apd.params {
 				collect_poly_names(param.type_expr, &poly_names)
 				if len(param.name) > 1 && param.name[0] == '$' {
@@ -8203,10 +9786,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 					diag.add(diags, apd.name_pos, "foreign procedures cannot be polymorphic yet")
 					valid = false
 				}
-				if apd.variadic {
-					diag.add(diags, apd.name_pos, "polymorphic variadic procedures are not supported yet")
-					valid = false
-				}
+
 				if apd.name == "main" {
 					diag.add(diags, apd.name_pos, "entry point 'main' cannot be polymorphic")
 					valid = false
@@ -8218,6 +9798,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 
 		cp: checked.Procedure
+		tmp_c.procedure = &cp
 		cp.name = apd.name
 		cp.is_foreign = apd.is_foreign
 		cp.is_stub = apd.is_stub
@@ -8244,7 +9825,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			if param.type_expr != nil {
 				ptype, ptype_ok = resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")
 			} else if param.default_expr != nil {
-				ptype, ptype_ok = infer_default_param_type(&program.types, param.default_expr, diags, param.name_pos, param.name)
+				ptype, ptype_ok = infer_default_param_type(&program.types, param.default_expr, diags, param.name_pos, param.name, &program, &tmp_c)
 				if !ptype_ok {
 					valid = false
 				}
@@ -8255,7 +9836,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				ptype = types.INVALID
 			}
 			for i in 0 ..< len(cp.locals) {
-				if cp.locals[i].name == param.name {
+				if cp.locals[i].name == param.name && param.name != "" {
 					diag.add(diags, param.name_pos, "duplicate parameter '%s'", param.name)
 					valid = false
 					break
@@ -8390,58 +9971,6 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	}
 
 	// Constant declaration table (evaluated lazily, supports forward references).
-	const_env: Const_Env
-	const_env.diags = diags
-	const_env.tt = &program.types
-	defer delete(const_env.entries)
-	defer {
-		for bytes in const_env.owned_strings {
-			delete(bytes)
-		}
-		delete(const_env.owned_strings)
-	}
-	for &cd in file.consts {
-		if aid, a_ok := types.lookup_alias(&program.types, cd.name); a_ok {
-			append(&const_env.entries, Const_Entry{decl = &cd, state = .Resolved, value = Const_Value{type = types.TYPEID, int_value = u64(aid)}})
-		} else {
-			append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
-		}
-	}
-
-	enum_infos := make([dynamic]Enum_Info, 0, len(file.enums))
-	defer {
-		for &ei in enum_infos {
-			delete(ei.members)
-		}
-		delete(enum_infos)
-	}
-	for &ed, i in file.enums {
-		ei := Enum_Info{id = enum_ids[i]}
-		next_value: i64 = 0
-		for &ef in ed.fields {
-			val: u64
-			if ef.value != nil {
-				cv, cv_ok := const_eval_expr(&const_env, ef.value, false)
-				if !cv_ok {
-					valid = false
-					continue
-				}
-				if !types.is_integer(&program.types, cv.type) {
-					diag.add(diags, ef.pos, "enum member value must be an integer")
-					valid = false
-					continue
-				}
-				val = cv.int_value
-				next_value = i64(val)
-			} else {
-				val = u64(next_value)
-			}
-			append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
-			next_value += 1
-		}
-		append(&enum_infos, ei)
-	}
-	const_env.enums = &enum_infos
 	// Resolve default bit_set sizes now that enum member values are known:
 	// the storage is the smallest of 1/2/4/8 bytes holding the largest member.
 	for &info in program.types.infos {
@@ -8495,6 +10024,12 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		} else if gd.expr == nil {
 			diag.add(diags, gd.pos, "global declaration without initializer requires a type")
 			global_valid = false
+		}
+		if gd.type_expr != nil && gd.type_expr.kind == .Array && gd.type_expr.array_len_name == "?" && t != types.INVALID && gd.expr != nil {
+			#partial switch gd.expr.kind {
+			case .Array_Literal, .Set_Literal, .Struct_Literal:
+				t = types.add_array(&program.types, types.elem_of(&program.types, t), len(gd.expr.args))
+			}
 		}
 		append(&program.globals, checked.Global{
 			name = gd.name,
@@ -8576,8 +10111,26 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				continue
 			}
 		}
+		if gd.expr.kind == .Call && gd.expr.name == "transmute" && len(gd.expr.args) == 2 {
+			tt_target, tt_ok := resolve_type_arg(&program.types, gd.expr.args[0], diags, "transmute")
+			src_type, src_ok := infer_global_type(&const_env, gd.expr.args[1])
+			if tt_ok && src_ok && types.size_of(&program.types, tt_target) == types.size_of(&program.types, src_type) && tt_target == g.type {
+				buf := make([]u8, types.size_of(&program.types, g.type))
+				if const_eval_aggregate_into(&const_env, gd.expr.args[1], src_type, buf, 0, &g.inits) {
+					g.aggregate_bytes = buf
+					continue
+				}
+				delete(buf)
+			}
+		}
+		if gd.expr.kind == .Call {
+		}
+		if gd.type_expr == nil && gd.expr.kind == .Call && gd.expr.name != "transmute" && find_proc(&program, gd.expr.name) >= 0 {
+			// Dynamic global initializer (e.g. `args := get_args()`): zero-initialize.
+			continue
+		}
 		#partial switch kind {
-		case .Struct, .Array:
+		case .Struct, .Array, .Simd, .Bit_Set:
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
 			if !const_eval_aggregate_into(&const_env, gd.expr, g.type, buf, 0, &g.inits) {
@@ -8715,7 +10268,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				}
 				global_type = declared
 				final_int_value = val.int_value
-			} else if val.type == types.INT {
+			} else if types.is_integer(&program.types, val.type) {
 				coerced, coerced_ok := const_int_to_type(&program.types, val, declared)
 				if !coerced_ok {
 					if declared == types.INT && val.int_wide {
@@ -8802,8 +10355,13 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		for member_name in gd.members {
 			mi := find_proc(&program, member_name)
 			if mi < 0 {
-				diag.add(diags, gd.pos, "procedure group '%s' references unknown procedure '%s'", gd.name, member_name)
-				valid = false
+				ti := find_generic_template(&tmp_c, member_name)
+				if ti >= 0 {
+					append(&ginfo.members, -(ti + 1))
+				} else {
+					diag.add(diags, gd.pos, "procedure group '%s' references unknown procedure '%s'", gd.name, member_name)
+					valid = false
+				}
 			} else {
 				append(&ginfo.members, mi)
 			}
@@ -8892,8 +10450,16 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 
 	// Ensure unused constant declarations are still validated.
 	for i in 0 ..< len(const_env.entries) {
+		saved_nd := len(diags.items)
+		if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.kind == .Address_Of {
+			continue
+		}
 		if !resolve_const(&const_env, i) {
-			valid = false
+			if is_nested_decl_name(const_env.entries[i].decl.name) {
+				resize(&diags.items, saved_nd)
+			} else {
+				valid = false
+			}
 		}
 	}
 

@@ -203,7 +203,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		mov_r32_r32(e, .RAX, .RAX)
 	case .Int, .I64, .U64, .Typeid, .Rawptr, .I128, .U128:
 		// Already represented in a full 64-bit register word (i128/u128 stub: low 64 bits only).
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256:
 	}
 }
 
@@ -224,7 +224,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64, .I128, .U128:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256:
 		unreachable()
 	}
 }
@@ -261,7 +261,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64, .I128, .U128:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256:
 		unreachable()
 	}
 }
@@ -687,6 +687,9 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 			}
 			mark_eightbyte_class(classes, base + udata.tag_offset, .Integer)
 		}
+	case .Quaternion64, .Quaternion128, .Quaternion256:
+		mark_eightbyte_class(classes, base, .SSE)
+		mark_eightbyte_class(classes, base + 8, .SSE)
 	case .Complex64:
 		mark_eightbyte_class(classes, base, .SSE)
 	case .Complex128:
@@ -1250,7 +1253,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of:
 		unreachable()
 	}
 }
@@ -2981,7 +2984,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256:
 		unreachable()
 	}
 }
@@ -3320,7 +3323,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RCX, 0, .RAX)
 			mov_m64_r64(e, .RCX, 8, .RAX)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .I128, .U128:
+		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .I128, .U128, .Quaternion64, .Quaternion128, .Quaternion256:
 			ud2(e)
 		}
 
@@ -3748,7 +3751,46 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Swizzle, .Shuffle:
 		emit_swizzle_expr(p, expr)
 
-	case .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare:
+		case .Raw_Data:
+		emit_expr(p, expr.left)
+		{
+			ak := types.kind_of(&p.m.program.types, expr.left.type)
+			if ak == .Slice || ak == .String || ak == .Dynamic {
+				mov_r64_m64(e, .RAX, .RAX, 0)
+			}
+		}
+
+	case .Syscall:
+		{
+			emit_expr(p, expr.left)
+			push_rax(p)
+			for a in expr.args {
+				emit_expr(p, a)
+				push_rax(p)
+			}
+			arg_regs := [6]Reg{.RDI, .RSI, .RDX, .R10, .R8, .R9}
+			nargs := len(expr.args)
+			for ri := nargs - 1; ri >= 0; ri -= 1 {
+				pop_reg(p, arg_regs[ri])
+			}
+			pop_reg(p, .RAX)
+			for ri := nargs; ri < 6; ri += 1 {
+				xor_r32_r32(e, arg_regs[ri], arg_regs[ri])
+			}
+			append(&e.code, 0x0F, 0x05)
+		}
+
+	case .Type_Info_Of:
+		{
+			temp_off := alloc_temp(p, 64)
+			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+			xor_r32_r32(e, .RCX, .RCX)
+			for off := 0; off < 64; off += 8 {
+				mov_m64_r64(e, .RAX, i32(off), .RCX)
+			}
+		}
+
+case .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare:
 		emit_mem_op_expr(p, expr)
 
 	case .Struct_Literal:
@@ -5580,7 +5622,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		}
 		global_offsets[i] = len(m.data)
 		kind := types.kind_of(&program.types, g.type)
-		if kind == .Struct || kind == .Array || kind == .Union {
+		if kind == .Struct || kind == .Array || kind == .Union || kind == .Bit_Set || kind == .Simd {
 			for bi in 0 ..< size {
 				b := u8(0)
 				if bi < len(g.aggregate_bytes) {

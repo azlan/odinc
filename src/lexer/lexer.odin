@@ -506,7 +506,16 @@ scan_char :: proc(l: ^Lexer) -> Token {
 		case 'f':  value = 12
 		case 'v':  value = 11
 		case 'e':  value = 27
-		case '0':  value = 0
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			value = u64(e - '0')
+			for d in 0 ..< 2 {
+				if l.pos < len(text) && text[l.pos] >= '0' && text[l.pos] <= '7' {
+					value = (value << 3) | u64(text[l.pos] - '0')
+					l.pos += 1
+				} else {
+					break
+				}
+			}
 		case 'x':
 			if l.pos + 1 >= len(text) {
 				diag.add(l.diags, start, "incomplete hex escape sequence")

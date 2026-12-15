@@ -32,9 +32,12 @@ CONTEXT :: ID(22)
 CALLER_LOCATION :: ID(23)
 I128 :: ID(24)
 U128 :: ID(25)
-FIRST_DYNAMIC :: ID(26)
+QUAT64 :: ID(35)
+QUAT128 :: ID(36)
+QUAT256 :: ID(37)
+FIRST_DYNAMIC :: ID(24)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128 }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256 }
 
 Anon_Enum_Member :: struct {
 	name: string,
@@ -182,6 +185,32 @@ table_init :: proc(t: ^Table) {
 	}
 	append(&t.infos, Info{kind = .I128, size = 16, align = 16, name = "i128"})
 	append(&t.infos, Info{kind = .U128, size = 16, align = 16, name = "u128"})
+	{
+		fmf := add_enum(t, "Fast_Math_Flag", INT)
+		fmfs := add_named_bit_set(t, "Fast_Math_Flags", fmf, 8)
+		_ = fmfs
+		if t.aliases == nil {
+			t.aliases = make(map[string]ID)
+		}
+		key1 := make([]u8, len("__builtin$Fast_Math_Flag"))
+		copy(key1, "__builtin$Fast_Math_Flag")
+		t.aliases[string(key1)] = fmf
+		key2 := make([]u8, len("__builtin$Fast_Math_Flags"))
+		copy(key2, "__builtin$Fast_Math_Flags")
+		t.aliases[string(key2)] = fmfs
+	}
+	add_enum(t, "Calling_Convention", U8)
+	add_enum(t, "Odin_Arch", INT)
+	add_enum(t, "Odin_OS", INT)
+	add_enum(t, "Odin_Platform_Subtarget", INT)
+	add_enum(t, "Odin_Endian", INT)
+	{
+		sf := add_enum(t, "Odin_Sanitizer_Flag", U32)
+		add_named_bit_set(t, "Odin_Sanitizer_Flags", sf, 32)
+	}
+	append(&t.infos, Info{kind = .Quaternion64, size = 16, align = 8, elem = F32, name = "quaternion64"})
+	append(&t.infos, Info{kind = .Quaternion128, size = 32, align = 8, elem = F64, name = "quaternion128"})
+	append(&t.infos, Info{kind = .Quaternion256, size = 64, align = 16, elem = F64, name = "quaternion256"})
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -314,7 +343,23 @@ is_float :: proc(t: ^Table, id: ID) -> bool {
 	return k == .F32 || k == .F64
 }
 
+find_by_suffix :: proc(t: ^Table, suffix: string) -> ID {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
+		name := t.infos[i].name
+		if len(name) >= len(suffix) && name[len(name) - len(suffix):] == suffix {
+			return ID(i)
+		}
+	}
+	return INVALID
+}
+
 find_named :: proc(t: ^Table, name: string) -> ID {
+	if name == "Source_Code_Location" {
+		return CALLER_LOCATION
+	}
+	if len(name) > 21 && name[len(name) - 21:] == "$Source_Code_Location" {
+		return CALLER_LOCATION
+	}
 	if t.aliases != nil {
 		if aid, a_ok := t.aliases[name]; a_ok {
 			return aid

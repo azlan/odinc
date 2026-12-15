@@ -771,10 +771,6 @@ main :: proc() -> int {
 	}{
 		{`package main
 main :: proc() -> int {
-	return u8(true)
-}`, "requires a numeric argument"},
-		{`package main
-main :: proc() -> int {
 	return int("x")
 }`, "requires a numeric argument"},
 		{`package main

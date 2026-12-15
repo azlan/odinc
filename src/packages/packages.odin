@@ -65,6 +65,7 @@ Load_Context :: struct {
 	diags:      ^diag.List,
 	main_file:  ^ast.File,
 	types_seen: map[^ast.Type_Expr]bool,
+	rewrite_file_idx: int,
 	file_locs:  map[^ast.File]^File_Loc,
 	locs:       [dynamic]^File_Loc,
 	ok:         bool,
@@ -438,8 +439,8 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 
 @(private)
 filename_excludes :: proc(name: string) -> bool {
-	other_os := [?]string{"windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "haiku", "android", "ios", "js", "wasm", "uefi", "ps4", "ps5", "aix", "bedrock", "hurd", "orca", "emscripten"}
-	other_arch := [?]string{"arm64", "arm", "i386", "wasm32", "wasm64", "riscv64", "ppc64le"}
+	other_os := [?]string{"windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "haiku", "android", "ios", "js", "wasm", "uefi", "ps4", "ps5", "aix", "bedrock", "hurd", "orca", "emscripten", "wasi", "bsd", "freestanding"}
+	other_arch := [?]string{"arm64", "arm", "arm32", "i386", "wasm32", "wasm64", "riscv64", "riscv32", "ppc64le", "ppc64", "mips", "mips64", "s390x", "loong64"}
 	stem := name[:len(name) - len(".odin")]
 	// Check the last two underscore-separated segments.
 	seg_start := len(stem)
@@ -464,8 +465,8 @@ filename_excludes :: proc(name: string) -> bool {
 
 @(private)
 build_directive_excludes :: proc(text: string) -> bool {
-	other_os := [?]string{"windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "haiku", "android", "ios", "js", "wasm", "uefi", "ps4", "ps5", "aix"}
-	other_arch := [?]string{"arm64", "arm", "i386", "wasm32", "wasm64", "riscv64", "ppc64le"}
+	other_os := [?]string{"windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "haiku", "android", "ios", "js", "wasm", "uefi", "ps4", "ps5", "aix", "wasi", "emscripten", "bedrock", "hurd", "orca", "bsd", "freestanding"}
+	other_arch := [?]string{"arm64", "arm", "arm32", "i386", "wasm32", "wasm64", "riscv64", "riscv32", "ppc64le", "ppc64", "mips", "mips64", "s390x", "loong64"}
 	pos := 0
 	for pos < len(text) {
 		line_end := pos
@@ -477,6 +478,8 @@ build_directive_excludes :: proc(text: string) -> bool {
 			return true
 		}
 		if strings.has_prefix(line, "#+build") {
+			has_positive := false
+			saw_platform := false
 			rest := line[len("#+build"):]
 			tok_start := 0
 			for tok_start <= len(rest) {
@@ -489,17 +492,34 @@ build_directive_excludes :: proc(text: string) -> bool {
 					if tok == "ignore" {
 						return true
 					}
+					if len(tok) > 1 && tok[0] == '!' {
+						neg := tok[1:]
+						if neg == "linux" || neg == "amd64" {
+							return true
+						}
+						saw_platform = true
+						has_positive = true
+					}
+					if tok == "linux" || tok == "amd64" {
+						has_positive = true
+					}
 					for t in other_os {
-						if tok == t { return true }
+						if tok == t { saw_platform = true }
 					}
 					for t in other_arch {
-						if tok == t { return true }
+						if tok == t { saw_platform = true }
+					}
+					if tok == "linux" || tok == "amd64" {
+						saw_platform = true
 					}
 				}
 				if tok_end >= len(rest) {
 					break
 				}
 				tok_start = tok_end + 1
+			}
+			if saw_platform && !has_positive {
+				return true
 			}
 		}
 		if strings.has_prefix(line, "package ") || strings.has_prefix(line, "package\t") {
@@ -514,8 +534,10 @@ build_directive_excludes :: proc(text: string) -> bool {
 load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 	ctx.packages[pkg_index].state = .InProgress
 	if len(ctx.packages[pkg_index].files) == 0 {
-		ctx.packages[pkg_index].state = .Failed
-		return false
+		// Package whose files are all excluded by build directives (e.g.
+		// the documentation-only base:intrinsics): load as an empty package.
+		ctx.packages[pkg_index].state = .Done
+		return true
 	}
 
 	ok := true
@@ -535,10 +557,11 @@ load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 
 			alias := imp.alias
 			if alias == "" {
-				target_files := ctx.packages[target_idx].files
-				if len(target_files) > 0 && target_files[0] != nil {
-					alias = target_files[0].package_name
+				base_start := len(imp.path)
+				for base_start > 0 && imp.path[base_start - 1] != '/' && imp.path[base_start - 1] != ':' {
+					base_start -= 1
 				}
+				alias = strings.clone(imp.path[base_start:], context.allocator)
 			}
 			if alias == "" {
 				add_at_loc(ctx, parent_loc, imp.pos, "imported package '%s' has no package name", imp.path)
@@ -547,7 +570,10 @@ load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 			}
 
 			pkg := &ctx.packages[pkg_index]
-			if _, exists := pkg.aliases[alias]; exists {
+			if existing, exists := pkg.aliases[alias]; exists {
+				if existing == target_idx {
+					continue
+				}
 				add_at_loc(ctx, parent_loc, imp.pos, "duplicate import alias '%s'", alias)
 				ok = false
 				continue
@@ -601,6 +627,12 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 		state = .InProgress,
 	})
 	ctx.by_path[key_copy] = idx
+
+	if strings.has_suffix(target_path, "/base/builtin") {
+		// Documentation-only package: load as empty (compiler provides builtins).
+		ctx.packages[idx].state = .Done
+		return idx, true
+	}
 
 	expected_name := ""
 	have_expected_name := false
@@ -702,6 +734,35 @@ append_file_owned_bytes :: proc(f: ^ast.File, buf: []u8) {
 }
 
 @(private)
+scoped_symbol_key :: proc(name: string, file_idx: int) -> string {
+	return fmt.aprintf("%s\x01%d", name, file_idx)
+}
+
+@(private)
+register_symbol_scoped :: proc(ctx: ^Load_Context, pkg_index: int, orig: string, file_idx: int) {
+	if orig == "" {
+		return
+	}
+	pkg := &ctx.packages[pkg_index]
+	key := scoped_symbol_key(orig, file_idx)
+	if _, exists := pkg.symbols[key]; exists {
+		return
+	}
+	pkg.symbols[key] = fmt.aprintf("%s%s$file%d", pkg.prefix, orig, file_idx)
+}
+
+@(private)
+symbol_lookup :: proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (string, bool) {
+	pkg := &ctx.packages[pkg_index]
+	if ctx.rewrite_file_idx >= 0 {
+		if mangled, ok := pkg.symbols[scoped_symbol_key(name, ctx.rewrite_file_idx)]; ok {
+			return mangled, true
+		}
+	}
+	return pkg.symbols[name]
+}
+
+@(private)
 register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) {
 	if orig == "" {
 		return
@@ -730,42 +791,42 @@ build_symbols :: proc(ctx: ^Load_Context) {
 	}
 
 	for i := 0; i < len(ctx.packages); i += 1 {
-		for f in ctx.packages[i].files {
+		for f, fi in ctx.packages[i].files {
 			if f == nil {
 				continue
 			}
 			for pd in f.procs {
-				register_symbol(ctx, i, pd.name)
+				if pd.private_file { register_symbol_scoped(ctx, i, pd.name, fi) } else { register_symbol(ctx, i, pd.name) }
 			}
 			for pgd in f.proc_groups {
-				register_symbol(ctx, i, pgd.name)
+				if pgd.private_file { register_symbol_scoped(ctx, i, pgd.name, fi) } else { register_symbol(ctx, i, pgd.name) }
 			}
 			for cd in f.consts {
-				register_symbol(ctx, i, cd.name)
+				if cd.private_file { register_symbol_scoped(ctx, i, cd.name, fi) } else { register_symbol(ctx, i, cd.name) }
 			}
 			for gd in f.globals {
-				register_symbol(ctx, i, gd.name)
+				if gd.private_file { register_symbol_scoped(ctx, i, gd.name, fi) } else { register_symbol(ctx, i, gd.name) }
 			}
 			for sd in f.structs {
-				register_symbol(ctx, i, sd.name)
+				if sd.private_file { register_symbol_scoped(ctx, i, sd.name, fi) } else { register_symbol(ctx, i, sd.name) }
 			}
 			for ed in f.enums {
-				register_symbol(ctx, i, ed.name)
+				if ed.private_file { register_symbol_scoped(ctx, i, ed.name, fi) } else { register_symbol(ctx, i, ed.name) }
 			}
 			for dd in f.distincts {
-				register_symbol(ctx, i, dd.name)
+				if dd.private_file { register_symbol_scoped(ctx, i, dd.name, fi) } else { register_symbol(ctx, i, dd.name) }
 			}
 			for ptd in f.proc_types {
-				register_symbol(ctx, i, ptd.name)
+				if ptd.private_file { register_symbol_scoped(ctx, i, ptd.name, fi) } else { register_symbol(ctx, i, ptd.name) }
 			}
 			for ud in f.unions {
-				register_symbol(ctx, i, ud.name)
+				if ud.private_file { register_symbol_scoped(ctx, i, ud.name, fi) } else { register_symbol(ctx, i, ud.name) }
 			}
 			for bd in f.bit_sets {
-				register_symbol(ctx, i, bd.name)
+				if bd.private_file { register_symbol_scoped(ctx, i, bd.name, fi) } else { register_symbol(ctx, i, bd.name) }
 			}
 			for sd in f.simd_types {
-				register_symbol(ctx, i, sd.name)
+				if sd.private_file { register_symbol_scoped(ctx, i, sd.name, fi) } else { register_symbol(ctx, i, sd.name) }
 			}
 		}
 	}
@@ -773,72 +834,80 @@ build_symbols :: proc(ctx: ^Load_Context) {
 
 @(private)
 mangle_declarations :: proc(ctx: ^Load_Context) {
-	for i in 1 ..< len(ctx.packages) {
+	for i in 0 ..< len(ctx.packages) {
 		pkg := &ctx.packages[i]
-		for f in pkg.files {
+		for f, fi in pkg.files {
 			if f == nil {
 				continue
+			}
+			lookup_decl :: proc(pkg2: ^Package, name: string, private_file: bool, fi2: int) -> (string, bool) {
+				if private_file {
+					return pkg2.symbols[scoped_symbol_key(name, fi2)]
+				}
+				return pkg2.symbols[name]
 			}
 			for &pd in f.procs {
 				if pd.is_foreign && pd.foreign_link_name == "" {
 					pd.foreign_link_name = pd.name
 				}
-				if mangled, ok := pkg.symbols[pd.name]; ok {
+				if mangled, ok := lookup_decl(pkg, pd.name, pd.private_file, fi); ok {
 					pd.name = mangled
 				}
 			}
 			for &pgd in f.proc_groups {
-				if mangled, ok := pkg.symbols[pgd.name]; ok {
+				if mangled, ok := lookup_decl(pkg, pgd.name, pgd.private_file, fi); ok {
 					pgd.name = mangled
 				}
 				for &member in pgd.members {
-					if mangled, ok := pkg.symbols[member]; ok {
+					if mangled, ok := pkg.symbols[scoped_symbol_key(member, fi)]; ok {
+						member = mangled
+					} else if mangled, ok := pkg.symbols[member]; ok {
 						member = mangled
 					}
 				}
 			}
 			for &cd in f.consts {
-				if mangled, ok := pkg.symbols[cd.name]; ok {
+				if mangled, ok := lookup_decl(pkg, cd.name, cd.private_file, fi); ok {
 					cd.name = mangled
 				}
 			}
 			for &gd in f.globals {
-				if mangled, ok := pkg.symbols[gd.name]; ok {
+				if mangled, ok := lookup_decl(pkg, gd.name, gd.private_file, fi); ok {
 					gd.name = mangled
 				}
 			}
 			for &sd in f.structs {
-				if mangled, ok := pkg.symbols[sd.name]; ok {
+				if mangled, ok := lookup_decl(pkg, sd.name, sd.private_file, fi); ok {
 					sd.name = mangled
 				}
 			}
 			for &ed in f.enums {
-				if mangled, ok := pkg.symbols[ed.name]; ok {
+				if mangled, ok := lookup_decl(pkg, ed.name, ed.private_file, fi); ok {
 					ed.name = mangled
 				}
 			}
 			for &dd in f.distincts {
-				if mangled, ok := pkg.symbols[dd.name]; ok {
+				if mangled, ok := lookup_decl(pkg, dd.name, dd.private_file, fi); ok {
 					dd.name = mangled
 				}
 			}
 			for &ptd in f.proc_types {
-				if mangled, ok := pkg.symbols[ptd.name]; ok {
+				if mangled, ok := lookup_decl(pkg, ptd.name, ptd.private_file, fi); ok {
 					ptd.name = mangled
 				}
 			}
 			for &ud in f.unions {
-				if mangled, ok := pkg.symbols[ud.name]; ok {
+				if mangled, ok := lookup_decl(pkg, ud.name, ud.private_file, fi); ok {
 					ud.name = mangled
 				}
 			}
 			for &bd in f.bit_sets {
-				if mangled, ok := pkg.symbols[bd.name]; ok {
+				if mangled, ok := lookup_decl(pkg, bd.name, bd.private_file, fi); ok {
 					bd.name = mangled
 				}
 			}
 			for &sd in f.simd_types {
-				if mangled, ok := pkg.symbols[sd.name]; ok {
+				if mangled, ok := lookup_decl(pkg, sd.name, sd.private_file, fi); ok {
 					sd.name = mangled
 				}
 			}
@@ -851,6 +920,13 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 	if f == nil {
 		return
 	}
+	ctx.rewrite_file_idx = -1
+	for rf, rfi in ctx.packages[pkg_index].files {
+		if rf == f {
+			ctx.rewrite_file_idx = rfi
+			break
+		}
+	}
 
 	for &pd in f.procs {
 		for &param in pd.params {
@@ -860,8 +936,12 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 				}
 			}
 			rewrite_type(ctx, pkg_index, param.type_expr, loc)
+			rewrite_expr(ctx, pkg_index, param.default_expr, loc)
 		}
 		rewrite_type(ctx, pkg_index, pd.return_type, loc)
+		for &ret in pd.returns {
+			rewrite_type(ctx, pkg_index, ret.type_expr, loc)
+		}
 		for stmt in pd.body {
 			rewrite_stmt(ctx, pkg_index, stmt, loc)
 		}
@@ -939,6 +1019,19 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^Fil
 }
 
 @(private)
+builtin_member_name :: proc(member: string) -> string {
+	return fmt.aprintf("__builtin$%s", member)
+}
+
+@(private)
+target_is_empty :: proc(target: ^Package) -> bool {
+	if len(target.files) == 0 {
+		return true
+	}
+	return strings.has_suffix(target.path, "/base/builtin") || strings.has_suffix(target.path, "/base/intrinsics")
+}
+
+@(private)
 rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^File_Loc) {
 	if e == nil {
 		return
@@ -948,7 +1041,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 
 	#partial switch e.kind {
 	case .Ident:
-		if mangled, ok := pkg.symbols[e.name]; ok {
+		if mangled, ok := symbol_lookup(ctx, pkg_index, e.name); ok {
 			e.name = mangled
 		}
 
@@ -956,10 +1049,28 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 		if e.left != nil && e.left.kind == .Ident {
 			if target_idx, alias_ok := pkg.aliases[e.left.name]; alias_ok {
 				target := &ctx.packages[target_idx]
+				if target_is_empty(target) {
+					old_left := e.left
+					e.kind = .Ident
+					e.name = builtin_member_name(e.name)
+					e.pkg = ""
+					e.left = nil
+					ast.destroy_expr(old_left)
+					return
+				}
 				if mangled, member_ok := target.symbols[e.name]; member_ok {
 					old_left := e.left
 					e.kind = .Ident
 					e.name = mangled
+					e.pkg = ""
+					e.left = nil
+					ast.destroy_expr(old_left)
+					return
+				}
+				if target_is_empty(target) {
+					old_left := e.left
+					e.kind = .Ident
+					e.name = builtin_member_name(e.name)
 					e.pkg = ""
 					e.left = nil
 					ast.destroy_expr(old_left)
@@ -975,8 +1086,14 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 		if e.pkg != "" {
 			if target_idx, alias_ok := pkg.aliases[e.pkg]; alias_ok {
 				target := &ctx.packages[target_idx]
-				if mangled, member_ok := target.symbols[e.name]; member_ok {
+				if target_is_empty(target) {
+					e.name = builtin_member_name(e.name)
+					e.pkg = ""
+				} else if mangled, member_ok := target.symbols[e.name]; member_ok {
 					e.name = mangled
+					e.pkg = ""
+				} else if target_is_empty(target) {
+					e.name = builtin_member_name(e.name)
 					e.pkg = ""
 				} else {
 					add_at_loc(ctx, loc, e.pos, "package '%s' has no member '%s'", e.pkg, e.name)
@@ -987,7 +1104,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 				ctx.ok = false
 			}
 		} else {
-			if mangled, ok := pkg.symbols[e.name]; ok {
+			if mangled, ok := symbol_lookup(ctx, pkg_index, e.name); ok {
 				e.name = mangled
 			}
 		}
@@ -1013,13 +1130,39 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	}
 	ctx.types_seen[te] = true
 
+	if te.pkg != "" && te.array_len_name != "" {
+		pkg2 := &ctx.packages[pkg_index]
+		if target_idx, alias_ok := pkg2.aliases[te.pkg]; alias_ok {
+			target := &ctx.packages[target_idx]
+			if mangled, member_ok := target.symbols[te.array_len_name]; member_ok {
+				te.array_len_name = mangled
+			}
+		}
+		te.pkg = ""
+	}
+	if te.array_len_name != "" && te.array_len_name != "?" && !strings.has_prefix(te.array_len_name, "$") {
+		if mangled, ok := symbol_lookup(ctx, pkg_index, te.array_len_name); ok {
+			te.array_len_name = mangled
+		}
+	}
+	if te.bitset_underlying != "" && !strings.has_prefix(te.bitset_underlying, "__builtin$") && !strings.has_prefix(te.bitset_underlying, "$") {
+		if mangled, ok := symbol_lookup(ctx, pkg_index, te.bitset_underlying); ok {
+			te.bitset_underlying = mangled
+		}
+	}
 	if te.kind == .Named {
 		pkg := &ctx.packages[pkg_index]
 		if te.pkg != "" {
 			if target_idx, alias_ok := pkg.aliases[te.pkg]; alias_ok {
 				target := &ctx.packages[target_idx]
-				if mangled, member_ok := target.symbols[te.name]; member_ok {
+				if target_is_empty(target) {
+					te.name = builtin_member_name(te.name)
+					te.pkg = ""
+				} else if mangled, member_ok := target.symbols[te.name]; member_ok {
 					te.name = mangled
+					te.pkg = ""
+				} else if target_is_empty(target) {
+					te.name = builtin_member_name(te.name)
 					te.pkg = ""
 				} else {
 					add_at_loc(ctx, loc, te.pos, "package '%s' has no member '%s'", te.pkg, te.name)
@@ -1030,7 +1173,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 				ctx.ok = false
 			}
 		} else {
-			if mangled, ok := pkg.symbols[te.name]; ok {
+			if mangled, ok := symbol_lookup(ctx, pkg_index, te.name); ok {
 				te.name = mangled
 			}
 		}
@@ -1044,10 +1187,18 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	}
 	for &param in te.proc_params {
 		rewrite_type(ctx, pkg_index, param.type_expr, loc)
+		rewrite_expr(ctx, pkg_index, param.default_expr, loc)
 	}
 	for &ret in te.proc_returns {
 		rewrite_type(ctx, pkg_index, ret.type_expr, loc)
 	}
+	for &fld in te.anon_fields {
+		rewrite_type(ctx, pkg_index, fld.type_expr, loc)
+	}
+	for tv in te.anon_variants {
+		rewrite_type(ctx, pkg_index, tv, loc)
+	}
+	rewrite_expr(ctx, pkg_index, te.array_len_expr, loc)
 }
 
 @(private)
@@ -1343,6 +1494,10 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 			if f.procs != nil {
 				delete(f.procs)
 				f.procs = nil
+			}
+			if f.proc_groups != nil {
+				delete(f.proc_groups)
+				f.proc_groups = nil
 			}
 			if f.consts != nil {
 				delete(f.consts)
