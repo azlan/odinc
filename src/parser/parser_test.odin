@@ -280,3 +280,98 @@ main :: proc() {
 	testing.expect_value(t, call.kind, ast.Expr_Kind.Call)
 	testing.expect_value(t, len(call.args), 2)
 }
+
+@(test)
+test_parse_keyed_struct_literals :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	a := Point{x = 1, y = 2}
+	b := Point{x = 1}
+	c := geo.Point{y = 2, x = 3,}
+	d := Point{1, 2}
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	body := f.procs[0].body
+	testing.expect_value(t, len(body), 4)
+
+	a := body[0].expr
+	testing.expect_value(t, a.kind, ast.Expr_Kind.Struct_Literal)
+	testing.expect_value(t, len(a.args), 2)
+	testing.expect_value(t, len(a.arg_names), 2)
+	testing.expect_value(t, a.arg_names[0], "x")
+	testing.expect_value(t, a.arg_names[1], "y")
+
+	b := body[1].expr
+	testing.expect_value(t, b.kind, ast.Expr_Kind.Struct_Literal)
+	testing.expect_value(t, len(b.args), 1)
+	testing.expect_value(t, len(b.arg_names), 1)
+	testing.expect_value(t, b.arg_names[0], "x")
+
+	c := body[2].expr
+	testing.expect_value(t, c.kind, ast.Expr_Kind.Struct_Literal)
+	testing.expect_value(t, c.pkg, "geo")
+	testing.expect_value(t, c.name, "Point")
+	testing.expect_value(t, len(c.args), 2)
+	testing.expect_value(t, len(c.arg_names), 2)
+	testing.expect_value(t, c.arg_names[0], "y")
+	testing.expect_value(t, c.arg_names[1], "x")
+
+	d := body[3].expr
+	testing.expect_value(t, d.kind, ast.Expr_Kind.Struct_Literal)
+	testing.expect_value(t, len(d.args), 2)
+	testing.expect_value(t, len(d.arg_names), 0)
+
+	// Existing qualified positional literal remains positional.
+	file2: source.File
+	defer source.file_destroy(&file2)
+	diags2: diag.List
+	defer diag.destroy(&diags2)
+	f2 := parse_text(&file2, `package main
+main :: proc() {
+	q := geo.Point{1, 2}
+}`, &diags2)
+	if !testing.expect(t, f2 != nil) {
+		return
+	}
+	defer ast.destroy_file(f2)
+	q := f2.procs[0].body[0].expr
+	testing.expect_value(t, len(q.args), 2)
+	testing.expect_value(t, len(q.arg_names), 0)
+}
+
+@(test)
+test_parse_struct_literal_key_errors :: proc(t: ^testing.T) {
+	cases := []string{
+		`package main
+main :: proc() {
+	p := Point{x = 1, 2}
+}`,
+		`package main
+main :: proc() {
+	p := Point{1, x = 2}
+}`,
+		`package main
+main :: proc() {
+	a := [2]int{x = 1, 2}
+}`,
+	}
+	for text in cases {
+		file: source.File
+		diags: diag.List
+		f := parse_text(&file, text, &diags)
+		testing.expect(t, f == nil)
+		testing.expect(t, len(diags.items) > 0)
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+}

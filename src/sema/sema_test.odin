@@ -461,3 +461,279 @@ main :: proc() {
 		source.file_destroy(&file)
 	}
 }
+
+@(test)
+test_check_keyed_struct_literals :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+S :: struct {
+	x: int,
+	y: u8,
+}
+g: S = S{y = 3}
+main :: proc() -> int {
+	a := S{x = 1, y = 2}
+	b := S{y = 3}
+	c := S{x = 4, y = 5,}
+	d := S{6, 7}
+	return a.x + int(b.y) + c.x + int(d.y)
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	body := program.procs[mi].stmts
+	testing.expect_value(t, len(body), 5)
+
+	a := body[0].expr
+	testing.expect_value(t, a.kind, checked.Expr_Kind.Struct_Literal)
+	testing.expect_value(t, a.type, types.find_named(&program.types, "S"))
+	testing.expect_value(t, len(a.args), 2)
+	testing.expect(t, a.args[0] != nil)
+	testing.expect(t, a.args[1] != nil)
+	testing.expect_value(t, a.args[0].type, types.INT)
+	testing.expect_value(t, a.args[1].type, types.U8)
+
+	b := body[1].expr
+	testing.expect_value(t, b.kind, checked.Expr_Kind.Struct_Literal)
+	testing.expect_value(t, len(b.args), 2)
+	testing.expect(t, b.args[0] == nil)
+	testing.expect(t, b.args[1] != nil)
+	testing.expect_value(t, b.args[1].type, types.U8)
+
+	c := body[2].expr
+	testing.expect_value(t, len(c.args), 2)
+	testing.expect(t, c.args[0] != nil)
+	testing.expect(t, c.args[1] != nil)
+
+	d := body[3].expr
+	testing.expect_value(t, d.kind, checked.Expr_Kind.Struct_Literal)
+	testing.expect_value(t, len(d.args), 2)
+	testing.expect(t, d.args[0] != nil)
+	testing.expect(t, d.args[1] != nil)
+
+	testing.expect_value(t, len(program.globals), 1)
+	testing.expect_value(t, program.globals[0].type, types.find_named(&program.types, "S"))
+}
+
+@(test)
+test_check_string_ordering :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+lt1: bool = "abc" < "abd"
+lt2: bool = "abc" < "ab"
+le: bool = "abc" <= "abc"
+gt: bool = "b" > "aa"
+ge: bool = "abc" >= "abc"
+less :: proc(a, b: string) -> bool {
+	return a < b
+}
+main :: proc() -> int {
+	if less("a", "b") {
+		return 1
+	}
+	return 0
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(program.globals), 5)
+	testing.expect_value(t, program.globals[0].bool_value, true)
+	testing.expect_value(t, program.globals[1].bool_value, false)
+	testing.expect_value(t, program.globals[2].bool_value, true)
+	testing.expect_value(t, program.globals[3].bool_value, true)
+	testing.expect_value(t, program.globals[4].bool_value, true)
+	li := proc_index(&program, "less")
+	testing.expect(t, li >= 0)
+	ret := program.procs[li].stmts[0].expr
+	testing.expect_value(t, ret.kind, checked.Expr_Kind.Binary)
+	testing.expect_value(t, ret.type, types.BOOL)
+	testing.expect_value(t, ret.left.type, types.STRING)
+	testing.expect_value(t, ret.right.type, types.STRING)
+}
+
+@(test)
+test_check_numeric_conversions :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+C1 :: u8(300)
+C2 :: int(u8(3))
+C3 :: f64(u8(7))
+C4 :: i64(-3.9)
+C5 :: f64(5)
+C6 :: i32(2.5)
+C7 :: f32(2.5)
+main :: proc() -> int {
+	a := u8(300)
+	b := f32(2)
+	c := i64(a)
+	d := f64(1.5)
+	e := int(b)
+	f := i32(3)
+	return e + int(c) + int(a) + int(d) + int(b) + f
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	body := program.procs[mi].stmts
+	testing.expect_value(t, len(body), 7)
+
+	a := body[0].expr
+	testing.expect_value(t, a.kind, checked.Expr_Kind.Conversion)
+	testing.expect_value(t, a.type, types.U8)
+	testing.expect(t, a.left != nil)
+	testing.expect_value(t, a.left.type, types.INT)
+
+	b := body[1].expr
+	testing.expect_value(t, b.kind, checked.Expr_Kind.Conversion)
+	testing.expect_value(t, b.type, types.F32)
+	testing.expect_value(t, b.left.type, types.INT)
+
+	c := body[2].expr
+	testing.expect_value(t, c.kind, checked.Expr_Kind.Conversion)
+	testing.expect_value(t, c.type, types.INT)
+	testing.expect_value(t, c.left.type, types.U8)
+
+	d := body[3].expr
+	testing.expect_value(t, d.kind, checked.Expr_Kind.Conversion)
+	testing.expect_value(t, d.type, types.F64)
+	testing.expect_value(t, d.left.type, types.F64)
+
+	// Constant conversion results.
+	testing.expect_value(t, len(program.globals), 0)
+}
+
+@(test)
+test_check_constant_numeric_conversions :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+a: u8 = C1
+b: int = C2
+c: f64 = C3
+d: int = C4
+e: f64 = C5
+f: int = C6
+g: f32 = C7
+C1 :: u8(300)
+C2 :: int(u8(3))
+C3 :: f64(u8(7))
+C4 :: i64(-3.9)
+C5 :: f64(5)
+C6 :: i32(2.5)
+C7 :: f32(2.5)
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(program.globals), 7)
+	testing.expect_value(t, program.globals[0].int_value, u64(300 & 0xff))
+	testing.expect_value(t, program.globals[1].int_value, u64(3))
+	testing.expect_value(t, program.globals[2].float_value, f64(7))
+	testing.expect_value(t, program.globals[3].int_value, ~u64(2))
+	testing.expect_value(t, program.globals[4].float_value, f64(5))
+	testing.expect_value(t, program.globals[5].int_value, u64(2))
+	testing.expect_value(t, program.globals[6].float_value, f64(2.5))
+}
+
+@(test)
+test_check_conversion_errors_and_literal_args :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+f :: proc() -> f64 {
+	return f64(2)
+}
+main :: proc() -> int {
+	x: u8 = u8(7)
+	y: f32 = f32(3)
+	return int(x) + int(y)
+}`, &diags)
+	defer checked.destroy_program(&program)
+	testing.expect(t, ok)
+	if ok {
+		testing.expect_value(t, len(diags.items), 0)
+	}
+
+	cases := []struct {
+		text: string,
+		needle: string,
+	}{
+		{`package main
+main :: proc() -> int {
+	return u8(true)
+}`, "requires a numeric argument"},
+		{`package main
+main :: proc() -> int {
+	return int("x")
+}`, "requires a numeric argument"},
+		{`package main
+main :: proc() -> int {
+	return int(1, 2)
+}`, "expects exactly 1 argument"},
+		{`package main
+main :: proc() -> int {
+	return u8(missing)
+}`, "undeclared identifier"},
+	}
+	for tc in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, tc.text, &d)
+		testing.expect(t, !p_ok, tc.needle)
+		checked.destroy_program(&p)
+		found := false
+		for item in d.items {
+			if len(item.message) >= len(tc.needle) {
+				for i in 0 ..< len(item.message) - len(tc.needle) + 1 {
+					if item.message[i:i + len(tc.needle)] == tc.needle {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			testing.expectf(t, false, "missing diagnostic containing %q", tc.needle)
+		}
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}

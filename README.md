@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 222 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 231 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -103,11 +103,12 @@ EOF
 - Floating point: decimal float literals (`1.5`, `1e3`, `1.5e-2`), `f32`/`f64`
   locals, globals, constants, struct/array fields and value parameters/returns
   using scalar SSE instructions. `f32`/`f64` are distinct widths; literals coerce
-  to the expected float type. Foreign calls with `f64` arguments/returns work
-  (e.g. `sqrt`, `sin`, `pow` from `system:m`). Aggregate values containing floats
-  are currently passed as integer words internally and do not yet implement full
-  SysV SSE eightbyte classification; variadics and SSE vectors/SIMD are not
-  implemented.
+  to the expected float type. Numeric conversion calls (`int`, `i32`, `i64`, `u8`,
+  `f32`, `f64`) handle integer/float conversion, truncation, and `u8` wrapping.
+  Foreign calls with `f64` arguments/returns work (e.g. `sqrt`, `sin`, `pow` from
+  `system:m`). SysV SSE/INTEGER eightbyte classification is implemented for
+  by-value aggregates up to 16 bytes; larger aggregates use stack/sret. SSE
+  vectors/SIMD are not implemented.
 - Character literals `'a'`, with escapes `\n \r \t \\ \" \' \0 \xNN`, have
   type `u8`; untyped integer literals in `0..255` coerce to `u8` in typed
   contexts.
@@ -121,8 +122,8 @@ EOF
   strings, and slices, indexing `s[i]` for slices and strings (string indexing
   yields a byte unlike slices, so strings are not assignable via `s[i]`), and
   content equality/inequality `==`/`!=` for strings (also folded in constant
-  expressions). Slices alias their backing array/string and can be passed to and
-  returned from procedures. String globals are initialized in the entry stub/wrapper
+  expressions) and lexicographic ordered comparisons (`< <= > >=`). Slices alias
+  their backing array/string and can be passed to and returned from procedures. String globals are initialized in the entry stub/wrapper
   with a 16-byte `{data, len}` cell. Indexing and slicing are bounds-checked at
   runtime (`0 <= low <= high <= len`); a failure writes `odinc: index out of bounds`
   to stderr and exits with status 1.
@@ -170,7 +171,8 @@ EOF
 - Struct declarations: `Point :: struct { x, y: int }` with grouped fields,
   forward by-value references, pointer-recursive structs (mutual pointers work),
   duplicate-field diagnostics, and by-value cycle detection.
-- Struct literals `Point{40, 2}` (positional, all fields required for now), field
+- Struct literals `Point{40, 2}` (positional, all fields required), keyed and
+  partial literals `Point{x = 1}` with omitted fields zero-initialized, field
   access `p.x` (auto-dereferences `^Point`), nested fields, and field addresses.
 - Array types `[N]T` (including nested arrays and arrays of structs), array literals
   `[3]int{10, 20, 12}` (positional, exact length), indexing `a[i]` with a runtime
@@ -192,11 +194,10 @@ classification gaps (e.g. floats inside by-value aggregates). Address-of works o
 locals, globals, and pointer dereferences; dereferences are lvalues and may be
 chained.
 
-Not implemented yet: full SysV SSE classification for aggregates containing floats,
-float/int conversions, SSE/SIMD vectors, aggregate globals containing
-strings/pointers, slice globals, string concatenation/ordered comparisons, keyed
-composite literals, `defer`, multiple returns, named results, method syntax,
-compiler intrinsics, official runtime/core, inline asm, DWARF.
+Not implemented yet: SSE/SIMD vectors, aggregate globals containing
+strings/pointers, slice globals, string concatenation, `defer`, multiple returns,
+named results, method syntax, compiler intrinsics, official runtime/core, inline
+asm, DWARF.
 
 ## Toolchain and speed
 

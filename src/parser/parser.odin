@@ -1173,12 +1173,13 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				base.left = nil
 				base.kind = .Struct_Literal
 				base.pkg = pkg_name
-				args, args_ok := parse_brace_expr_list(p, file)
+				args, arg_names, args_ok := parse_struct_literal_fields(p, file)
 				if !args_ok {
 					ast.destroy_expr(base)
 					return nil, false
 				}
 				base.args = args
+				base.arg_names = arg_names
 				continue
 			}
 		}
@@ -1233,6 +1234,80 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		break
 	}
 	return base, true
+}
+
+@(private)
+cleanup_struct_literal_fields :: proc(args: ^[dynamic]^ast.Expr, arg_names: ^[dynamic]string) {
+	for a in args^ {
+		ast.destroy_expr(a)
+	}
+	delete(args^)
+	delete(arg_names^)
+}
+
+@(private)
+parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []string, bool) {
+	if _, lb_ok := expect(p, .LBrace); !lb_ok {
+		return nil, nil, false
+	}
+	args := make([dynamic]^ast.Expr, 0, 4)
+	arg_names := make([dynamic]string, 0, 4)
+	keyed_seen := false
+	positional_seen := false
+	if peek(p).kind != .RBrace {
+		for {
+			entry_tok := peek(p)
+			is_keyed := entry_tok.kind == .Ident && peek_next(p).kind == .Assign
+			if is_keyed {
+				if positional_seen {
+					fail(p, entry_tok, "cannot mix keyed and positional fields in struct literal")
+					cleanup_struct_literal_fields(&args, &arg_names)
+					return nil, nil, false
+				}
+				keyed_seen = true
+				key_tok := advance(p)
+				advance(p) // '='
+				arg, arg_ok := parse_expr_nested(p, file)
+				if !arg_ok {
+					cleanup_struct_literal_fields(&args, &arg_names)
+					return nil, nil, false
+				}
+				append(&args, arg)
+				append(&arg_names, text_of(file, key_tok))
+			} else {
+				if keyed_seen {
+					fail(p, entry_tok, "cannot mix keyed and positional fields in struct literal")
+					cleanup_struct_literal_fields(&args, &arg_names)
+					return nil, nil, false
+				}
+				positional_seen = true
+				arg, arg_ok := parse_expr_nested(p, file)
+				if !arg_ok {
+					cleanup_struct_literal_fields(&args, &arg_names)
+					return nil, nil, false
+				}
+				append(&args, arg)
+				append(&arg_names, "")
+			}
+			if peek(p).kind == .Comma {
+				advance(p)
+				if peek(p).kind == .RBrace {
+					break
+				}
+				continue
+			}
+			break
+		}
+	}
+	if _, rb_ok := expect(p, .RBrace); !rb_ok {
+		cleanup_struct_literal_fields(&args, &arg_names)
+		return nil, nil, false
+	}
+	if !keyed_seen {
+		delete(arg_names)
+		return args[:], nil, true
+	}
+	return args[:], arg_names[:], true
 }
 
 @(private)
@@ -1314,12 +1389,12 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	case .Ident:
 		name_tok := advance(p)
 		if peek(p).kind == .LBrace && !p.suppress_struct_literal {
-			args, args_ok := parse_brace_expr_list(p, file)
+			args, arg_names, args_ok := parse_struct_literal_fields(p, file)
 			if !args_ok {
 				return nil, false
 			}
 			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Struct_Literal, pos = name_tok.pos, name = text_of(file, name_tok), args = args}
+			node^ = ast.Expr{kind = .Struct_Literal, pos = name_tok.pos, name = text_of(file, name_tok), args = args, arg_names = arg_names}
 			return node, true
 		}
 		if peek(p).kind != .LParen {

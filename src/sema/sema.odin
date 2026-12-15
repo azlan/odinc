@@ -113,6 +113,21 @@ find_global :: proc(program: ^checked.Program, name: string) -> int {
 }
 
 @(private)
+conversion_target :: proc(name: string) -> (types.ID, bool) {
+	switch name {
+	case "int", "i32", "i64":
+		return types.INT, true
+	case "u8":
+		return types.U8, true
+	case "f32":
+		return types.F32, true
+	case "f64":
+		return types.F64, true
+	}
+	return types.INVALID, false
+}
+
+@(private)
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	#partial switch e.kind {
 	case .Int_Literal:
@@ -298,12 +313,38 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			return Const_Value{type = types.BOOL, bool_value = equal if e.binary_op == .Eq else !equal}, true
 
 		case .Lt, .Le, .Gt, .Ge:
-			if left.type != right.type || (!types.is_integer(env.tt, left.type) && !types.is_float(env.tt, left.type)) {
+			if left.type != right.type || (!types.is_integer(env.tt, left.type) && !types.is_float(env.tt, left.type) && left.type != types.STRING) {
 				diag.add(env.diags, e.pos, "ordered comparison requires matching integer operands or matching float operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
 				return {}, false
 			}
 			result := false
-			if types.is_float(env.tt, left.type) {
+			if left.type == types.STRING {
+				cmp := 0
+				min_len := len(left.string_bytes) if len(left.string_bytes) < len(right.string_bytes) else len(right.string_bytes)
+				for i in 0 ..< min_len {
+					if left.string_bytes[i] < right.string_bytes[i] {
+						cmp = -1
+						break
+					}
+					if left.string_bytes[i] > right.string_bytes[i] {
+						cmp = 1
+						break
+					}
+				}
+				if cmp == 0 {
+					if len(left.string_bytes) < len(right.string_bytes) {
+						cmp = -1
+					} else if len(left.string_bytes) > len(right.string_bytes) {
+						cmp = 1
+					}
+				}
+				#partial switch e.binary_op {
+				case .Lt: result = cmp < 0
+				case .Le: result = cmp <= 0
+				case .Gt: result = cmp > 0
+				case .Ge: result = cmp >= 0
+				}
+			} else if types.is_float(env.tt, left.type) {
 				#partial switch e.binary_op {
 				case .Lt: result = left.float_value < right.float_value
 				case .Le: result = left.float_value <= right.float_value
@@ -327,6 +368,41 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 
 	case .Call:
+		if target_type, is_conversion := conversion_target(e.name); is_conversion {
+			if len(e.args) != 1 {
+				diag.add(env.diags, e.pos, "'%s' conversion expects exactly 1 argument, got %d", e.name, len(e.args))
+				return {}, false
+			}
+			arg_val, arg_ok := const_eval_expr(env, e.args[0], false)
+			if !arg_ok {
+				return {}, false
+			}
+			arg_kind := types.kind_of(env.tt, arg_val.type)
+			if arg_kind != .Int && arg_kind != .U8 && arg_kind != .F32 && arg_kind != .F64 {
+				diag.add(env.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(env.tt, arg_val.type))
+				return {}, false
+			}
+			target_kind := types.kind_of(env.tt, target_type)
+			if target_kind == .Int || target_kind == .U8 {
+				converted: u64
+				if arg_kind == .F32 || arg_kind == .F64 {
+					converted = u64(i64(arg_val.float_value))
+				} else {
+					converted = arg_val.int_value
+				}
+				if target_type == types.U8 {
+					converted &= 0xff
+				}
+				return Const_Value{type = target_type, int_value = converted}, true
+			}
+			value: f64
+			if arg_kind == .F32 || arg_kind == .F64 {
+				value = arg_val.float_value
+			} else {
+				value = f64(i64(arg_val.int_value))
+			}
+			return Const_Value{type = target_type, float_value = value}, true
+		}
 		diag.add(env.diags, e.pos, "procedure calls are not allowed in constant expressions")
 		return {}, false
 
@@ -388,6 +464,41 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return false
 		}
 		data := types.struct_data(env.tt, expected)
+		keyed := false
+		for key in e.arg_names {
+			if key != "" {
+				keyed = true
+				break
+			}
+		}
+		if keyed {
+			seen := make([]bool, len(data.fields))
+			defer delete(seen)
+			for arg, i in e.args {
+				key := e.arg_names[i] if i < len(e.arg_names) else ""
+				field_index := -1
+				for field, fi in data.fields {
+					if field.name == key {
+						field_index = fi
+						break
+					}
+				}
+				if field_index < 0 {
+					diag.add(env.diags, e.pos, "struct '%s' has no field '%s'", e.name, key)
+					return false
+				}
+				if seen[field_index] {
+					diag.add(env.diags, e.pos, "duplicate field '%s' in struct literal", key)
+					return false
+				}
+				seen[field_index] = true
+				field := data.fields[field_index]
+				if !const_eval_aggregate_into(env, arg, field.type, dst, base + field.offset) {
+					return false
+				}
+			}
+			return true
+		}
 		if len(e.args) != len(data.fields) {
 			diag.add(env.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(data.fields), len(e.args))
 			return false
@@ -908,7 +1019,7 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			}
 			out.type = types.BOOL
 		case .Lt, .Le, .Gt, .Ge:
-			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type)) {
+			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && left.type != types.STRING) {
 				diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -1073,14 +1184,58 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			return nil
 		}
 		data := types.struct_data(&c.program.types, struct_id)
-		if len(e.args) != len(data.fields) {
-			diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(data.fields), len(e.args))
-			return nil
+		keyed := false
+		for key in e.arg_names {
+			if key != "" {
+				keyed = true
+				break
+			}
 		}
 		out := new_expr(c)
 		out.kind = .Struct_Literal
 		out.pos = e.pos
 		out.type = struct_id
+		if keyed {
+			if len(data.fields) > 0 {
+				out.args = make([]^checked.Expr, len(data.fields))
+			}
+			seen := make([]bool, len(data.fields))
+			defer delete(seen)
+			for arg, i in e.args {
+				key := e.arg_names[i] if i < len(e.arg_names) else ""
+				field_index := -1
+				for field, fi in data.fields {
+					if field.name == key {
+						field_index = fi
+						break
+					}
+				}
+				if field_index < 0 {
+					diag.add(c.diags, arg.pos, "struct '%s' has no field '%s'", e.name, key)
+					return nil
+				}
+				if seen[field_index] {
+					diag.add(c.diags, arg.pos, "duplicate field '%s' in struct literal", key)
+					return nil
+				}
+				seen[field_index] = true
+				ca := check_expr(c, arg, false)
+				if ca == nil {
+					return nil
+				}
+				want := data.fields[field_index].type
+				if !coerce_expr(c, ca, want) {
+					diag.add(c.diags, arg.pos, "field '%s' of struct '%s' has type %s, got %s", key, e.name, type_name(&c.program.types, want), type_name(&c.program.types, ca.type))
+					return nil
+				}
+				out.args[field_index] = ca
+			}
+			return out
+		}
+		if len(e.args) != len(data.fields) {
+			diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(data.fields), len(e.args))
+			return nil
+		}
 		if len(e.args) > 0 {
 			out.args = make([]^checked.Expr, len(e.args))
 		}
@@ -1185,6 +1340,29 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 			out.pos = e.pos
 			out.left = arg
 			return out
+		}
+		if callee_index < 0 {
+			if target_type, is_conversion := conversion_target(e.name); is_conversion {
+				if len(e.args) != 1 {
+					diag.add(c.diags, e.pos, "'%s' conversion expects exactly 1 argument, got %d", e.name, len(e.args))
+					return nil
+				}
+				arg := check_expr(c, e.args[0], false)
+				if arg == nil {
+					return nil
+				}
+				arg_kind := types.kind_of(&c.program.types, arg.type)
+				if arg_kind != .Int && arg_kind != .U8 && arg_kind != .F32 && arg_kind != .F64 {
+					diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
+					return nil
+				}
+				out := new_expr(c)
+				out.kind = .Conversion
+				out.type = target_type
+				out.pos = e.pos
+				out.left = arg
+				return out
+			}
 		}
 		if callee_index < 0 {
 			if scopes_lookup(&c.scopes, e.name) >= 0 {

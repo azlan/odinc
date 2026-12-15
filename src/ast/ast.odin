@@ -31,6 +31,7 @@ Expr :: struct {
 	low: ^Expr,
 	high: ^Expr,
 	args: []^Expr,
+	arg_names: []string,
 	type_expr: ^Type_Expr,
 }
 
@@ -132,6 +133,7 @@ destroy_expr :: proc(e: ^Expr) {
 		destroy_expr(arg)
 	}
 	delete(e.args)
+	delete(e.arg_names)
 	destroy_expr(e.left)
 	destroy_expr(e.right)
 	destroy_expr(e.low)

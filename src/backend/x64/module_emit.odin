@@ -318,6 +318,11 @@ Arg_Location :: struct {
 	stack_offset: int,
 	size: int,
 	float_reg: bool,
+	// Per-eightbyte assignment for aggregate register arguments. Scalar float
+	// arguments use float_reg/reg_start; integer, string, and slice words use
+	// word_reg with word_is_float false.
+	word_is_float: [2]bool,
+	word_reg: [2]int,
 }
 @(private)
 Call_Layout :: struct {
@@ -326,10 +331,92 @@ Call_Layout :: struct {
 	uses_sret: bool,
 }
 
-// SysV AMD64 integer-only argument classification. Aggregates up to 16 bytes
-// take one or two integer registers if they fit, otherwise the whole aggregate
-// goes on the stack. Larger aggregates always go on the stack. A large aggregate
-// return consumes the first integer register as a hidden result pointer.
+@(private)
+Eightbyte_Class :: enum u8 { None, Integer, SSE }
+
+// SysV merge rule: INTEGER dominates SSE when fields of different classes share
+// an eightbyte. Our supported layouts never require MEMORY classification for
+// <=16-byte aggregates.
+@(private)
+merge_eightbyte_class :: proc(existing, incoming: Eightbyte_Class) -> Eightbyte_Class {
+	if existing == .None {
+		return incoming
+	}
+	if incoming == .None || existing == incoming {
+		return existing
+	}
+	if existing == .Integer || incoming == .Integer {
+		return .Integer
+	}
+	return .SSE
+}
+
+@(private)
+mark_eightbyte_class :: proc(classes: ^[2]Eightbyte_Class, offset: int, cls: Eightbyte_Class) {
+	word := offset / 8
+	if word < 0 || word >= len(classes) {
+		return
+	}
+	classes[word] = merge_eightbyte_class(classes[word], cls)
+}
+
+@(private)
+classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^[2]Eightbyte_Class) {
+	k := types.kind_of(tt, id)
+	switch k {
+	case .Struct:
+		data := types.struct_data(tt, id)
+		for f in data.fields {
+			classify_type_into(tt, f.type, base + f.offset, classes)
+		}
+	case .Array:
+		info := types.info_of(tt, id)
+		elem_size := types.size_of(tt, info.elem)
+		if elem_size == 0 {
+			return
+		}
+		for i in 0 ..< info.array_len {
+			classify_type_into(tt, info.elem, base + i * elem_size, classes)
+		}
+	case .String, .Slice:
+		mark_eightbyte_class(classes, base, .Integer)
+		mark_eightbyte_class(classes, base + 8, .Integer)
+	case .F32, .F64:
+		mark_eightbyte_class(classes, base, .SSE)
+	case .Int, .U8, .Bool, .CString, .Pointer:
+		mark_eightbyte_class(classes, base, .Integer)
+	case .Invalid, .Void:
+	}
+}
+
+// Classify a <=16-byte aggregate into one or two eightbytes.
+@(private)
+classify_aggregate :: proc(tt: ^types.Table, id: types.ID) -> ([2]Eightbyte_Class, int) {
+	classes: [2]Eightbyte_Class
+	size := types.size_of(tt, id)
+	words := (size + 7) / 8
+	if words < 1 {
+		words = 1
+	}
+	if words > 2 {
+		words = 2
+	}
+	classify_type_into(tt, id, 0, &classes)
+	for w in 0 ..< words {
+		if classes[w] == .None {
+			classes[w] = .Integer
+		}
+	}
+	return classes, words
+}
+
+// SysV AMD64 argument classification. Scalar integers and strings/slices use
+// the integer register bank; scalar floats use XMM0-XMM7; <=16-byte aggregates
+// classify each eightbyte into the integer or SSE bank. If all needed registers
+// are available the whole aggregate is assigned registers, otherwise it is
+// passed entirely on the stack. Larger aggregates always go on the stack. A
+// large aggregate return consumes the first integer register as a hidden result
+// pointer.
 @(private)
 classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, arg_types: []types.ID) -> Call_Layout {
 	locations := make([]Arg_Location, len(arg_types))
@@ -346,7 +433,10 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, arg_types: [
 		size := types.size_of(tt, id)
 		if k == .String || k == .Slice {
 			if reg_used + 2 <= len(ARG_REGS) {
-				locations[i] = Arg_Location{kind = .Register, reg_start = reg_used, words = 2, size = 16}
+				loc := Arg_Location{kind = .Register, reg_start = reg_used, words = 2, size = 16}
+				loc.word_reg[0] = reg_used
+				loc.word_reg[1] = reg_used + 1
+				locations[i] = loc
 				reg_used += 2
 			} else {
 				off := align_up_int(stack_bytes, 8)
@@ -359,13 +449,30 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, arg_types: [
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = (size + 7) / 8, size = size}
 				stack_bytes = off + align_up_int(size, 8)
 			} else {
-				words := (size + 7) / 8
-				if words < 1 {
-					words = 1
+				classes, words := classify_aggregate(tt, id)
+				int_words := 0
+				sse_words := 0
+				for w in 0 ..< words {
+					if classes[w] == .SSE {
+						sse_words += 1
+					} else {
+						int_words += 1
+					}
 				}
-				if reg_used + words <= len(ARG_REGS) {
-					locations[i] = Arg_Location{kind = .Register, reg_start = reg_used, words = words, size = size}
-					reg_used += words
+				if reg_used + int_words <= len(ARG_REGS) && xmm_used + sse_words <= 8 {
+					loc := Arg_Location{kind = .Register, words = words, size = size}
+					for w in 0 ..< words {
+						if classes[w] == .SSE {
+							loc.word_is_float[w] = true
+							loc.word_reg[w] = xmm_used
+							xmm_used += 1
+						} else {
+							loc.word_is_float[w] = false
+							loc.word_reg[w] = reg_used
+							reg_used += 1
+						}
+					}
+					locations[i] = loc
 				} else {
 					off := align_up_int(stack_bytes, 8)
 					locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = words, size = size}
@@ -383,7 +490,9 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, arg_types: [
 			}
 		} else {
 			if reg_used < len(ARG_REGS) {
-				locations[i] = Arg_Location{kind = .Register, reg_start = reg_used, words = 1, size = size}
+				loc := Arg_Location{kind = .Register, reg_start = reg_used, words = 1, size = size}
+				loc.word_reg[0] = reg_used
+				locations[i] = loc
 				reg_used += 1
 			} else {
 				off := align_up_int(stack_bytes, 8)
@@ -533,8 +642,20 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 			}
 			continue
 		}
+		arg_kind := types.kind_of(tt, arg_types[i])
+		if arg_kind == .Struct || arg_kind == .Array {
+			for w in 0 ..< loc.words {
+				if loc.word_is_float[w] {
+					mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
+					movq_xmm_r64(e, Xmm(u8(loc.word_reg[w])), .RAX)
+				} else {
+					mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
+				}
+			}
+			continue
+		}
 		for w in 0 ..< loc.words {
-			mov_r64_m64(e, ARG_REGS[loc.reg_start + w], .RBP, src_disp + i32(w * 8))
+			mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 		}
 	}
 	if layout.uses_sret {
@@ -543,9 +664,21 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 	if callee_proc.is_variadic {
 		xmm_used := 0
 		for loc in layout.locations {
-			if loc.kind == .Register && loc.float_reg {
-				xmm_used += 1
+			if loc.kind != .Register {
+				continue
 			}
+			if loc.float_reg {
+				xmm_used += 1
+			} else {
+				for w in 0 ..< loc.words {
+					if loc.word_is_float[w] {
+						xmm_used += 1
+					}
+				}
+			}
+		}
+		if xmm_used > 8 {
+			xmm_used = 8
 		}
 		mov_r32_imm32(e, .RAX, u32(xmm_used))
 	}
@@ -584,11 +717,25 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	} else if ret_kind == .Struct || ret_kind == .Array {
 		size := types.size_of(tt, callee_proc.return_type)
+		classes, words := classify_aggregate(tt, callee_proc.return_type)
 		temp_off := alloc_temp(p, size)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
-		mov_m64_r64(e, .RCX, 0, .RAX)
-		if size > 8 {
-			mov_m64_r64(e, .RCX, 8, .RDX)
+		int_index := 0
+		sse_index := 0
+		for w in 0 ..< words {
+			disp := i32(w * 8)
+			if classes[w] == .SSE {
+				movq_r64_xmm(e, .R8, Xmm(u8(sse_index)))
+				mov_m64_r64(e, .RCX, disp, .R8)
+				sse_index += 1
+			} else {
+				if int_index == 0 {
+					mov_m64_r64(e, .RCX, disp, .RAX)
+				} else {
+					mov_m64_r64(e, .RCX, disp, .RDX)
+				}
+				int_index += 1
+			}
 		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 	}
@@ -668,7 +815,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion:
 		unreachable()
 	}
 }
@@ -707,7 +854,18 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	info := types.info_of(&p.m.program.types, expr.type)
 	temp_off := alloc_temp(p, info.size)
 	data := types.struct_data(&p.m.program.types, expr.type)
+	// Zero the whole rounded allocation first so omitted keyed fields are
+	// initialized and padding bytes stay deterministic.
+	lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+	xor_r32_r32(e, .RAX, .RAX)
+	rounded := align8(info.size)
+	for off := 0; off < rounded; off += 8 {
+		mov_m64_r64(e, .RCX, i32(off), .RAX)
+	}
 	for arg, i in expr.args {
+		if arg == nil {
+			continue
+		}
 		field := data.fields[i]
 		emit_expr(p, arg)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
@@ -838,9 +996,23 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
-emit_string_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+string_cmp_result :: proc(op: checked.Binary_Op, order: int) -> u32 {
+	#partial switch op {
+	case .Eq: return 1 if order == 0 else 0
+	case .Ne: return 1 if order != 0 else 0
+	case .Lt: return 1 if order < 0 else 0
+	case .Le: return 1 if order <= 0 else 0
+	case .Gt: return 1 if order > 0 else 0
+	case .Ge: return 1 if order >= 0 else 0
+	}
+	return 0
+}
+
+// Lexicographic comparison over string bytes. Bytes compare as unsigned values;
+// if one string is an equal-length prefix of the other, the shorter is less.
+@(private)
+emit_string_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
-	is_eq := expr.binary_op == .Eq
 
 	emit_expr(p, expr.left)
 	push_rax(p)
@@ -850,35 +1022,45 @@ emit_string_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	mov_r64_m64(e, .RCX, .R9, 8) // left length
 	mov_r64_m64(e, .RDX, .R8, 8) // right length
-	not_equal := new_label(p)
-	cmp_r64_r64(e, .RCX, .RDX)
-	emit_jcc(p, .NE, not_equal)
+	mov_r64_m64(e, .R9, .R9, 0)  // left data
+	mov_r64_m64(e, .R8, .R8, 0)  // right data
 
-	mov_r64_m64(e, .R9, .R9, 0) // left data
-	mov_r64_m64(e, .R8, .R8, 0) // right data
+	less := new_label(p)
 	equal := new_label(p)
-	cmp_r64_r64(e, .R9, .R8)
-	emit_jcc(p, .E, equal)
-	test_r64_r64(e, .RCX, .RCX)
-	emit_jcc(p, .E, equal)
-
+	greater := new_label(p)
+	end := new_label(p)
 	loop_label := new_label(p)
+	left_exhausted := new_label(p)
+
 	bind_label(p, loop_label)
+	test_r64_r64(e, .RCX, .RCX)
+	emit_jcc(p, .E, left_exhausted)
+	test_r64_r64(e, .RDX, .RDX)
+	emit_jcc(p, .E, greater)
 	movzx_r32_m8(e, .RAX, .R9, 0)
-	movzx_r32_m8(e, .RDX, .R8, 0)
-	cmp_r64_r64(e, .RAX, .RDX)
-	emit_jcc(p, .NE, not_equal)
+	movzx_r32_m8(e, .R11, .R8, 0)
+	cmp_r64_r64(e, .RAX, .R11)
+	emit_jcc(p, .B, less)
+	emit_jcc(p, .A, greater)
 	add_r64_imm32(e, .R9, 1)
 	add_r64_imm32(e, .R8, 1)
 	sub_r64_imm32(e, .RCX, 1)
-	emit_jcc(p, .NE, loop_label)
+	sub_r64_imm32(e, .RDX, 1)
+	emit_jmp(p, loop_label)
 
-	bind_label(p, equal)
-	mov_r32_imm32(e, .RAX, 1 if is_eq else 0)
-	end := new_label(p)
+	bind_label(p, left_exhausted)
+	test_r64_r64(e, .RDX, .RDX)
+	emit_jcc(p, .NE, less)
+	emit_jmp(p, equal)
+
+	bind_label(p, less)
+	mov_r32_imm32(e, .RAX, string_cmp_result(expr.binary_op, -1))
 	emit_jmp(p, end)
-	bind_label(p, not_equal)
-	mov_r32_imm32(e, .RAX, 0 if is_eq else 1)
+	bind_label(p, equal)
+	mov_r32_imm32(e, .RAX, string_cmp_result(expr.binary_op, 0))
+	emit_jmp(p, end)
+	bind_label(p, greater)
+	mov_r32_imm32(e, .RAX, string_cmp_result(expr.binary_op, 1))
 	bind_label(p, end)
 }
 
@@ -914,6 +1096,74 @@ emit_float_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		case .Ge: cond = .AE
 		}
 		emit_bool_from_flags(e, cond)
+	}
+}
+
+@(private)
+emit_mask_rax_u8 :: proc(e: ^Emitter) {
+	mov_r32_imm32(e, .RCX, 0xff)
+	and_r64_r64(e, .RAX, .RCX)
+}
+
+@(private)
+emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	emit_expr(p, expr.left)
+	src := types.kind_of(tt, expr.left.type)
+	dst := types.kind_of(tt, expr.type)
+	switch dst {
+	case .Int:
+		#partial switch src {
+		case .Int:
+		case .U8:
+			emit_mask_rax_u8(e)
+		case .F32:
+			cvttss2si_r64_xmm(e, .RAX, .XMM0)
+		case .F64:
+			cvttsd2si_r64_xmm(e, .RAX, .XMM0)
+		case: unreachable()
+		}
+	case .U8:
+		#partial switch src {
+		case .Int:
+			emit_mask_rax_u8(e)
+		case .U8:
+			emit_mask_rax_u8(e)
+		case .F32:
+			cvttss2si_r64_xmm(e, .RAX, .XMM0)
+			emit_mask_rax_u8(e)
+		case .F64:
+			cvttsd2si_r64_xmm(e, .RAX, .XMM0)
+			emit_mask_rax_u8(e)
+		case: unreachable()
+		}
+	case .F32:
+		#partial switch src {
+		case .Int:
+			cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+		case .U8:
+			emit_mask_rax_u8(e)
+			cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+		case .F32:
+		case .F64:
+			cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
+		case: unreachable()
+		}
+	case .F64:
+		#partial switch src {
+		case .Int:
+			cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+		case .U8:
+			emit_mask_rax_u8(e)
+			cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+		case .F32:
+			cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
+		case .F64:
+		case: unreachable()
+		}
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Array, .Struct, .String, .Slice:
+		unreachable()
 	}
 }
 
@@ -1057,10 +1307,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Call:
 		emit_call(p, expr.callee, expr.args)
 
+	case .Conversion:
+		emit_conversion(p, expr)
+
 	case .Binary:
-		if (expr.binary_op == .Eq || expr.binary_op == .Ne) && types.kind_of(&p.m.program.types, expr.left.type) == .String {
-			emit_string_equality(p, expr)
-			break
+		if types.kind_of(&p.m.program.types, expr.left.type) == .String {
+			emit_string_comparison(p, expr)
+			return
 		}
 		if types.is_float(&p.m.program.types, expr.left.type) {
 			emit_float_binary(p, expr)
@@ -1222,11 +1475,25 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					mov_r64_m64(e, .RAX, .RBP, -i32(p.sret_offset))
 				} else {
 					ensure_aggregate_loadable(p, size)
+					classes, words := classify_aggregate(&p.m.program.types, p.return_type)
 					mov_r64_r64(e, .RCX, .RAX)
-					if size > 8 {
-						mov_r64_m64(e, .RDX, .RCX, 8)
+					int_index := 0
+					sse_index := 0
+					for w in 0 ..< words {
+						disp := i32(w * 8)
+						if classes[w] == .SSE {
+							mov_r64_m64(e, .R8, .RCX, disp)
+							movq_xmm_r64(e, Xmm(u8(sse_index)), .R8)
+							sse_index += 1
+						} else {
+							if int_index == 0 {
+								mov_r64_m64(e, .RAX, .RCX, disp)
+							} else {
+								mov_r64_m64(e, .RDX, .RCX, disp)
+							}
+							int_index += 1
+						}
 					}
-					mov_r64_m64(e, .RAX, .RCX, 0)
 				}
 			}
 		}
@@ -1357,14 +1624,23 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 				} else {
 					movsd_m64_xmm(&m.e, .RBP, disp, xmm)
 				}
-			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array {
+			} else if pkind == .Struct || pkind == .Array {
 				for w in 0 ..< loc.words {
-					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.reg_start + w])
+					if loc.word_is_float[w] {
+						movq_r64_xmm(&m.e, .RAX, Xmm(u8(loc.word_reg[w])))
+						mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), .RAX)
+					} else {
+						mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
+					}
+				}
+			} else if pkind == .String || pkind == .Slice {
+				for w in 0 ..< loc.words {
+					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}
 			} else if is_byte_kind(pkind) {
-				mov_m8_r64(&m.e, .RBP, disp, ARG_REGS[loc.reg_start])
+				mov_m8_r64(&m.e, .RBP, disp, ARG_REGS[loc.word_reg[0]])
 			} else {
-				mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[loc.reg_start])
+				mov_m64_r64(&m.e, .RBP, disp, ARG_REGS[loc.word_reg[0]])
 			}
 		} else {
 			stack_disp := 16 + i32(loc.stack_offset)

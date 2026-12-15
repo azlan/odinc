@@ -41,12 +41,15 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     local shadowing);
   - pointers, address-of/dereference, pointer equality, general lvalue assignment,
     compound assignment evaluating target address once;
-  - structs, positional struct literals, field access/pointer auto-deref, nested
-    aggregates, aggregate copies; arrays with literals, indexing, and `len`;
+  - structs, positional and keyed/partial zero-filled struct literals (`P{x = 1}`),
+    field access/pointer auto-deref, nested aggregates, aggregate copies; arrays
+    with literals, indexing, and `len`;
   - real `string` values `{data,len}`, implicit literal-to-cstring conversion,
     `cstring(s)` builtin, `len(string)`, string slicing, string globals, string
-    indexing to `u8`, and content equality/inequality (`==`/`!=`), including in
-    constant expressions;
+    indexing to `u8`, content equality/inequality and lexicographic ordered
+    comparisons (`< <= > >=`), including in constant expressions;
+  - numeric conversion calls (`int(...)`, `i32(...)`, `i64(...)`, `u8(...)`,
+    `f32(...)`, `f64(...)`) with wrapping/truncation and constant folding;
   - slices from arrays/strings/slices (`s[lo:hi]`, `s[lo:]`, `s[:hi]`, `s[:]`),
     slice indexing/mutation, slices of structs, slices as parameters/returns, ABI
     two-word argument/return handling;
@@ -67,7 +70,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     variadic arguments;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 45 unit tests and 222 end-to-end compile/run/reject tests pass via
+- 52 unit tests and 231 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -79,23 +82,24 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   packages/imports (aliases, multi-file packages, cross-file symbols and imports,
   structs/globals/types, foreign calls in imported packages, missing
   imports/members, name mismatches and cycles, per-file parse diagnostic paths),
-  1-byte bool layout, variadic `printf` calls with `f32` promotion, and loader
-  rejection of unresolved symbols.
+  1-byte bool layout, variadic `printf` calls with `f32` promotion, keyed/partial
+  struct literals, ordered string comparisons, numeric conversions, SysV SSE
+  aggregate parameter/return classification, and loader rejection of unresolved
+  symbols.
 - Temporary limitations: aggregate globals containing strings, pointers, or slices
-  and slice globals are rejected; aggregate values containing floats are passed via
-  integer words internally (not yet full SysV SSE aggregate classification);
-  SSE/SIMD vectors and float/int conversions are not implemented yet;
-  string concatenation and ordered comparisons are not implemented; composite
-  literals are positional with all fields/elements required; loader/import/parse
-  diagnostics carry per-file locations, while sema diagnostics from flattened
-  imported AST nodes still use local offsets; dynamic images use one RWX `PT_LOAD`
-  segment; shared-library lookup relies on the system dynamic loader and a small
-  `system:*` soname map.
+  and slice globals are rejected; SSE/SIMD vectors are not implemented yet;
+  string concatenation is not implemented; array literals are positional; loader/
+  import/parse diagnostics carry per-file locations, while sema diagnostics from
+  flattened imported AST nodes still use local offsets; dynamic images use one RWX
+  `PT_LOAD` segment; shared-library lookup relies on the system dynamic loader and
+  a small `system:*` soname map; static text size is currently capped by fixed
+  4 KiB rodata/data virtual-address layout.
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: SysV SSE aggregate classification, float/int conversions, string ordered
-comparisons/keyed literals, and then official runtime/core work.
+Next up: dynamic static-linker segment layout, aggregate globals containing
+strings/pointers and slice globals, string concatenation, `defer`/multiple
+returns/named results/intrinsics, and then official runtime/core work.
 
 ## Non-negotiable constraints
 

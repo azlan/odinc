@@ -2105,6 +2105,97 @@ main :: proc() {}
 EOF
 expect_package_reject package_parse_error_file "$PKG_DIAG_PARSE" "$PKG_DIAG_PARSE/bad/bad.odin:"
 
+build_and_run keyed_struct_literals 42 'package main
+P :: struct { x, y: int }
+S :: struct { a: P, z: int }
+main :: proc() -> int {
+	p := P{y = 2}
+	if p.x != 0 || p.y != 2 { return 1 }
+	q := P{y = 4, x = 3}
+	if q.x != 3 || q.y != 4 { return 2 }
+	s := S{z = 7, a = P{x = 5}}
+	if s.a.x != 5 || s.a.y != 0 || s.z != 7 { return 3 }
+	return 42
+}'
+
+expect_reject keyed_unknown_field "has no field" 'package main
+P :: struct { x: int }
+main :: proc() { p := P{y = 1} }'
+
+expect_reject keyed_duplicate_field "duplicate field" 'package main
+P :: struct { x: int }
+main :: proc() { p := P{x = 1, x = 2} }'
+
+expect_reject keyed_mixed_rejected "cannot mix keyed and positional" 'package main
+P :: struct { x, y: int }
+main :: proc() { p := P{1, y = 2} }'
+
+build_and_run string_ordered_comparisons 42 'package main
+LT :: "ab" < "abc"
+main :: proc() -> int {
+	if !("abc" < "abd") { return 1 }
+	if !("ab" < "abc") { return 2 }
+	if !("" < "a") { return 3 }
+	if !("abc" >= "abc") { return 4 }
+	if !("b" > "abc") { return 5 }
+	if !("abc" <= "abc") { return 6 }
+	if !("abd" > "abc") { return 7 }
+	if !LT { return 8 }
+	return 42
+}'
+
+build_and_run numeric_conversions 42 'package main
+main :: proc() -> int {
+	if f64(42) != 42.0 { return 1 }
+	if f32(3) != 3.0 { return 2 }
+	if int(2.9) != 2 { return 3 }
+	if int(-2.9) != -2 { return 4 }
+	if u8(257) != 1 { return 5 }
+	if u8(-1) != 255 { return 6 }
+	if f64(u8(300)) != 44.0 { return 7 }
+	if f32(1.5) + f32(2.5) != 4.0 { return 8 }
+	if f64(f32(1.5)) != 1.5 { return 9 }
+	if int(f64(7)) != 7 { return 10 }
+	return 42
+}'
+
+expect_reject conversion_non_numeric "conversion requires a numeric argument" 'package main
+main :: proc() -> int { x := f64(true); return 0 }'
+
+build_and_run sse_aggregate_abi 42 'package main
+P :: struct { x: f64, y: int }
+Q :: struct { a: int, b: f64 }
+R :: struct { a: f64, b: f64 }
+mkP :: proc() -> P { return P{40.0, 2} }
+mkQ :: proc() -> Q { return Q{3, 4.5} }
+mkR :: proc() -> R { return R{1.5, 2.5} }
+sumP :: proc(p: P) -> f64 { return p.x + f64(p.y) }
+sumQ :: proc(q: Q) -> f64 { return q.b + f64(q.a) }
+sumR :: proc(r: R) -> f64 { return r.a + r.b }
+main :: proc() -> int {
+	if sumP(mkP()) != 42.0 { return 1 }
+	if sumQ(mkQ()) != 7.5 { return 2 }
+	if sumR(mkR()) != 4.0 { return 3 }
+	p := mkP()
+	q := P{0.0, 99}
+	r := p
+	r.y = 100
+	if p.y != 2 || r.y != 100 || q.y != 99 { return 4 }
+	return 42
+}'
+
+build_and_run sse_array_and_large_aggregates 42 'package main
+Big :: struct { a: f64, b: f64, c: f64 }
+sumarr :: proc(a: [2]f64) -> f64 { return a[0] + a[1] }
+mkarr :: proc() -> [2]f64 { return [2]f64{20.0, 22.0} }
+mkbig :: proc() -> Big { return Big{10.0, 20.0, 12.0} }
+sumbig :: proc(b: Big) -> f64 { return b.a + b.b + b.c }
+main :: proc() -> int {
+	if sumarr(mkarr()) != 42.0 { return 1 }
+	if sumbig(mkbig()) != 42.0 { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
