@@ -3340,6 +3340,33 @@ main :: proc() -> int {
 EOF
 run_package_program package_bit_set "$PKG_BITSET" 42 ""
 
+build_and_run complex_numbers 42 'package main
+addc :: proc(a, b: complex128) -> complex128 { return a + b }
+main :: proc() -> int {
+	a := 1 + 2i
+	b := 1.5 + 2.5i
+	if real(a) != 1.0 || imag(a) != 2.0 { return 1 }
+	if real(b) != 1.5 || imag(b) != 2.5 { return 2 }
+	c := a * b
+	if real(c) != -3.5 || imag(c) != 5.5 { return 3 }
+	d := a / b
+	if real(d) < 0.76 || real(d) > 0.77 { return 4 }
+	e: complex64 = 1.5
+	if real(e) != 1.5 || imag(e) != 0.0 { return 5 }
+	f := addc(a, b)
+	if real(f) != 2.5 || imag(f) != 4.5 { return 6 }
+	g := -a
+	if real(g) != -1.0 || imag(g) != -2.0 { return 7 }
+	if a == b { return 8 }
+	if a != a { return 9 }
+	h: complex128 = 3
+	if real(h) != 3.0 { return 10 }
+	s := a - b
+	if real(s) != -0.5 || imag(s) != -0.5 { return 11 }
+	if size_of(complex64) != 8 || size_of(complex128) != 16 { return 12 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

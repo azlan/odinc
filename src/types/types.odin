@@ -24,9 +24,11 @@ U64     :: ID(15)
 TYPEID  :: ID(16)
 RAWPTR  :: ID(17)
 ANY     :: ID(18)
-FIRST_DYNAMIC :: ID(19)
+COMPLEX64 :: ID(19)
+COMPLEX128 :: ID(20)
+FIRST_DYNAMIC :: ID(21)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128 }
 
 Info :: struct {
 	kind: Kind,
@@ -99,6 +101,8 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .Typeid, size = 8, align = 8, name = "typeid"})
 	append(&t.infos, Info{kind = .Rawptr, size = 8, align = 8, name = "rawptr"})
 	append(&t.infos, Info{kind = .Any, size = 16, align = 8, name = "any"})
+	append(&t.infos, Info{kind = .Complex64, size = 8, align = 4, elem = F32, name = "complex64"})
+	append(&t.infos, Info{kind = .Complex128, size = 16, align = 8, elem = F64, name = "complex128"})
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -151,7 +155,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -202,6 +206,11 @@ is_unsigned_integer :: proc(t: ^Table, id: ID) -> bool {
 
 integer_size :: proc(t: ^Table, id: ID) -> int {
 	return size_of(t, id)
+}
+
+is_complex :: proc(t: ^Table, id: ID) -> bool {
+	k := kind_of(t, id)
+	return k == .Complex64 || k == .Complex128
 }
 
 is_float :: proc(t: ^Table, id: ID) -> bool {

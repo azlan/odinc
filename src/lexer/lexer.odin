@@ -90,6 +90,7 @@ Token :: struct {
 	line: int,
 	int_value: u64,
 	float_value: f64,
+	imaginary: bool,
 }
 
 token_kind_name :: proc(kind: Token_Kind) -> string {
@@ -565,6 +566,11 @@ scan_float :: proc(l: ^Lexer) -> Token {
 		}
 	}
 
+	imaginary := false
+	if l.pos < len(text) && text[l.pos] == 'i' && (l.pos + 1 >= len(text) || !is_ident_continue(text[l.pos + 1])) {
+		imaginary = true
+		l.pos += 1
+	}
 	invalid_suffix := false
 	if l.pos < len(text) && is_ident_continue(text[l.pos]) {
 		diag.add(l.diags, start, "invalid digit %q in floating-point literal", rune(text[l.pos]))
@@ -575,6 +581,9 @@ scan_float :: proc(l: ^Lexer) -> Token {
 	}
 
 	raw := text[start:l.pos]
+	if imaginary {
+		raw = text[start:l.pos - 1]
+	}
 	value: f64 = 0
 	ok := false
 	if !invalid_suffix {
@@ -610,6 +619,7 @@ scan_float :: proc(l: ^Lexer) -> Token {
 		pos = start,
 		end = l.pos,
 		float_value = value if ok else 0,
+		imaginary = imaginary,
 	}
 }
 
@@ -638,9 +648,14 @@ scan_int :: proc(l: ^Lexer) -> Token {
 	digits := 0
 	valid := true
 
+	imaginary := false
 	for l.pos < len(text) && is_ident_continue(text[l.pos]) {
 		c := text[l.pos]
 		l.pos += 1
+		if c == 'i' && (l.pos >= len(text) || !is_ident_continue(text[l.pos])) {
+			imaginary = true
+			break
+		}
 		if c == '_' {
 			continue
 		}
@@ -673,5 +688,6 @@ scan_int :: proc(l: ^Lexer) -> Token {
 		pos = start,
 		end = l.pos,
 		int_value = value if valid else 0,
+		imaginary = imaginary,
 	}
 }

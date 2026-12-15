@@ -2584,13 +2584,21 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	case .Int_Lit:
 		advance(p)
 		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Int_Literal, pos = tok.pos, int_value = tok.int_value}
+		if tok.imaginary {
+			node^ = ast.Expr{kind = .Imaginary_Literal, pos = tok.pos, float_value = f64(tok.int_value)}
+		} else {
+			node^ = ast.Expr{kind = .Int_Literal, pos = tok.pos, int_value = tok.int_value}
+		}
 		return node, true
 
 	case .Float_Lit:
 		advance(p)
 		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Float_Literal, pos = tok.pos, float_value = tok.float_value}
+		if tok.imaginary {
+			node^ = ast.Expr{kind = .Imaginary_Literal, pos = tok.pos, float_value = tok.float_value}
+		} else {
+			node^ = ast.Expr{kind = .Float_Literal, pos = tok.pos, float_value = tok.float_value}
+		}
 		return node, true
 
 	case .Char_Lit:

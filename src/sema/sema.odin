@@ -82,6 +82,7 @@ Const_Value :: struct {
 	int_wide: bool,
 	bool_value: bool,
 	float_value: f64,
+	imag_value: f64,
 	// Borrowed from AST string literal data.
 	string_bytes: []u8,
 }
@@ -251,6 +252,10 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 		return types.F32, true
 	case "f64":
 		return types.F64, true
+	case "complex64":
+		return types.COMPLEX64, true
+	case "complex128":
+		return types.COMPLEX128, true
 	case "string":
 		return types.STRING, true
 	}
@@ -284,6 +289,10 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.F32, true
 	case "f64":
 		return types.F64, true
+	case "complex64":
+		return types.COMPLEX64, true
+	case "complex128":
+		return types.COMPLEX128, true
 	case "typeid":
 		return types.TYPEID, true
 	case "any":
@@ -431,6 +440,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 	case .Int_Literal:
 		_ = allow_i64_min_magnitude
 		return Const_Value{type = types.INT, int_value = e.int_value, int_wide = e.int_value > (u64(1) << 63) - 1}, true
+
+	case .Imaginary_Literal:
+		return Const_Value{type = types.COMPLEX128, float_value = 0, imag_value = e.float_value}, true
 
 	case .Float_Literal:
 		return Const_Value{type = types.F64, float_value = e.float_value}, true
@@ -589,6 +601,32 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return Const_Value{type = types.BOOL, bool_value = false}, true
 			}
 			return Const_Value{type = types.BOOL, bool_value = ((right.int_value >> uint(left.int_value)) & 1) == 1}, true
+		}
+		if types.is_complex(env.tt, left.type) && left.type == right.type {
+			ar, ai := left.float_value, left.imag_value
+			br, bi := right.float_value, right.imag_value
+			#partial switch e.binary_op {
+			case .Add:
+				return Const_Value{type = left.type, float_value = ar + br, imag_value = ai + bi}, true
+			case .Sub:
+				return Const_Value{type = left.type, float_value = ar - br, imag_value = ai - bi}, true
+			case .Mul:
+				return Const_Value{type = left.type, float_value = ar * br - ai * bi, imag_value = ar * bi + ai * br}, true
+			case .Quo:
+				den := br * br + bi * bi
+				if den == 0 {
+					diag.add(env.diags, e.pos, "division by zero in constant expression")
+					return {}, false
+				}
+				return Const_Value{type = left.type, float_value = (ar * br + ai * bi) / den, imag_value = (ai * br - ar * bi) / den}, true
+			case .Eq:
+				return Const_Value{type = types.BOOL, bool_value = ar == br && ai == bi}, true
+			case .Ne:
+				return Const_Value{type = types.BOOL, bool_value = ar != br || ai != bi}, true
+			case:
+				diag.add(env.diags, e.pos, "operator requires matching complex operands")
+				return {}, false
+			}
 		}
 
 		switch e.binary_op {
@@ -1444,6 +1482,40 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return false
 		}
 
+	case .Complex64, .Complex128:
+		{
+			val, val_ok := const_eval_expr(env, e, false)
+			if !val_ok {
+				return false
+			}
+			real_v: f64
+			imag_v: f64
+			if types.is_complex(env.tt, val.type) {
+				if val.type != expected {
+					diag.add(env.diags, e.pos, "cannot initialize complex field with value of type %s", type_name(env.tt, val.type))
+					return false
+				}
+				real_v = val.float_value
+				imag_v = val.imag_value
+			} else if types.is_float(env.tt, val.type) {
+				real_v = val.float_value
+			} else if val.type == types.INT {
+				real_v = f64(i64(val.int_value))
+			} else {
+				diag.add(env.diags, e.pos, "cannot initialize complex field with value of type %s", type_name(env.tt, val.type))
+				return false
+			}
+			comp_size := types.size_of(env.tt, types.elem_of(env.tt, expected))
+			if comp_size == 4 {
+				write_le_int(dst, base, 4, u64(transmute(u32)f32(real_v)))
+				write_le_int(dst, base + 4, 4, u64(transmute(u32)f32(imag_v)))
+			} else {
+				write_le_int(dst, base, 8, transmute(u64)real_v)
+				write_le_int(dst, base + 8, 8, transmute(u64)imag_v)
+			}
+			return true
+		}
+
 	case .Void, .Invalid, .Typeid, .Rawptr, .Any:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
@@ -2029,6 +2101,17 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 	}
+	if types.is_complex(tt, want) && (types.is_integer(tt, expr.type) || types.is_float(tt, expr.type)) {
+		saved := expr^
+		boxed := new_expr(c)
+		boxed^ = saved
+		expr.kind = .Conversion
+		expr.type = want
+		expr.left = boxed
+		expr.right = nil
+		expr.args = nil
+		return true
+	}
 	if types.kind_of(tt, want) == .Union {
 		udata := types.union_data(tt, want)
 		for variant in udata.variants {
@@ -2113,6 +2196,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.type = types.INT
 		out.pos = e.pos
 		out.int_value = e.int_value
+		return out
+
+	case .Imaginary_Literal:
+		out := new_expr(c)
+		out.kind = .Imaginary_Literal
+		out.type = types.COMPLEX128
+		out.pos = e.pos
+		out.float_value = e.float_value
 		return out
 
 	case .Float_Literal:
@@ -2283,7 +2374,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			out.type = left.type
 		case .Neg:
-			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) {
+			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) {
 				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
@@ -2335,6 +2426,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 		}
+		// Numeric literals coerce to complex when the other operand is complex.
+		if types.is_complex(&c.program.types, left.type) && (right.kind == .Int_Literal || right.kind == .Float_Literal || right.kind == .Imaginary_Literal) {
+			coerce_expr(c, right, left.type)
+		} else if types.is_complex(&c.program.types, right.type) && (left.kind == .Int_Literal || left.kind == .Float_Literal || left.kind == .Imaginary_Literal) {
+			coerce_expr(c, left, right.type)
+		}
 		// Literals coerce to the float type of the other operand.
 		if types.is_float(&c.program.types, left.type) && (right.kind == .Int_Literal || right.kind == .Float_Literal) {
 			coerce_expr(c, right, left.type)
@@ -2351,7 +2448,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo:
 			is_string_add := e.binary_op == .Add && left.type == types.STRING && right.type == types.STRING
-			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add) {
+			is_complex_op := types.is_complex(&c.program.types, left.type) && left.type == right.type
+			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op) {
 				diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -2411,7 +2509,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Complex64 && left_kind != .Complex128) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -3077,6 +3175,27 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.left = msg
 			return out
 		}
+		if callee_index < 0 && (e.name == "real" || e.name == "imag") {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+				return nil
+			}
+			arg := check_expr(c, e.args[0], false)
+			if arg == nil {
+				return nil
+			}
+			if !types.is_complex(&c.program.types, arg.type) {
+				diag.add(c.diags, e.pos, "'%s' requires a complex argument, got %s", e.name, type_name(&c.program.types, arg.type))
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Component
+			out.pos = e.pos
+			out.left = arg
+			out.or_index = 0 if e.name == "real" else 1
+			out.type = types.elem_of(&c.program.types, arg.type)
+			return out
+		}
 		if callee_index < 0 && e.name == "cap" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'cap' expects exactly 1 argument, got %d", len(e.args))
@@ -3197,7 +3316,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					out.left = arg
 					return out
 				}
-				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid {
+				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && !types.is_complex(&c.program.types, arg.type) {
 					diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -4854,6 +4973,21 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			}
 			global_type = declared
 			final_int_value = val.int_value
+		} else if types.is_complex(&program.types, declared) {
+			if types.is_complex(&program.types, val.type) {
+				if val.type != declared {
+					diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+					global_valid = false
+					continue
+				}
+				global_type = declared
+			} else if types.is_float(&program.types, val.type) || val.type == types.INT {
+				global_type = declared
+			} else {
+				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+				global_valid = false
+				continue
+			}
 		} else if types.is_integer(&program.types, declared) {
 			if val.type == declared {
 				if declared == types.INT && val.int_wide {
@@ -4907,6 +5041,15 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 				g.int_value = final_int_value
 			case types.F32, types.F64:
 				if val.type == types.INT {
+					g.float_value = f64(i64(val.int_value))
+				} else {
+					g.float_value = val.float_value
+				}
+			case types.COMPLEX64, types.COMPLEX128:
+				if types.is_complex(&program.types, val.type) {
+					g.float_value = val.float_value
+					g.imag_value = val.imag_value
+				} else if val.type == types.INT {
 					g.float_value = f64(i64(val.int_value))
 				} else {
 					g.float_value = val.float_value

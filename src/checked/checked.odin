@@ -9,7 +9,7 @@ Unary_Op :: enum { Neg, Not, Complement }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
 
-Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, Nil_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal, Conversion, Assert, Panic, Transmute, Proc_Value, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Type_Of, Set_Literal }
+Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, Nil_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal, Conversion, Assert, Panic, Transmute, Proc_Value, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Type_Of, Set_Literal, Imaginary_Literal, Component }
 
 Expr :: struct {
 	kind: Expr_Kind,
@@ -124,6 +124,7 @@ Global :: struct {
 	bool_value: bool,
 	// Owned copy of the string data for cstring/string globals.
 	string_bytes: []u8,
+	imag_value: f64,
 	// Owned initialized bytes for struct/array globals.
 	aggregate_bytes: []u8,
 	// Owned runtime initialization descriptors (nested strings, pointers, slices).
