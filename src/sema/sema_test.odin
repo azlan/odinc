@@ -385,10 +385,6 @@ test_check_variadic_errors :: proc(t: ^testing.T) {
 		needle: string,
 	}{
 		{`package main
-f :: proc(x: int, rest: ..any) {
-}
-main :: proc() {}`, "variadic procedures are only supported for foreign declarations yet"},
-		{`package main
 foreign import libc "system:c"
 foreign libc {
 	printf :: proc(format: cstring, args: ..any) -> i32 ---

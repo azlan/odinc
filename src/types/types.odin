@@ -29,7 +29,8 @@ COMPLEX64 :: ID(19)
 COMPLEX128 :: ID(20)
 DYNAMIC :: ID(21)
 CONTEXT :: ID(22)
-FIRST_DYNAMIC :: ID(23)
+CALLER_LOCATION :: ID(23)
+FIRST_DYNAMIC :: ID(24)
 
 Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map }
 
@@ -62,6 +63,8 @@ Proc_Data :: struct {
 	returns: [dynamic]ID,
 	is_variadic: bool,
 	is_contextless: bool,
+	variadic_elem: ID,
+	variadic_index: int,
 }
 
 Union_Data :: struct {
@@ -134,6 +137,21 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .Complex128, size = 16, align = 8, elem = F64, name = "complex128"})
 	append(&t.infos, Info{kind = .Dynamic, size = 24, align = 8, name = "[dynamic]"})
 	append(&t.infos, Info{kind = .Context, size = 8, align = 8, name = "context"})
+	{
+		scl := add_struct_placeholder(t, "Source_Code_Location")
+		sdata := struct_data(t, scl)
+		sdata.fields = make([dynamic]Field, 0, 4)
+		append(&sdata.fields, Field{name = "file", type = STRING, offset = 0})
+		append(&sdata.fields, Field{name = "line", type = INT, offset = 16})
+		append(&sdata.fields, Field{name = "column", type = INT, offset = 24})
+		append(&sdata.fields, Field{name = "proc", type = STRING, offset = 32})
+		sdata.size = 48
+		sdata.align = 8
+		sdata.complete = true
+		sinfo := info_of(t, scl)
+		sinfo.size = 48
+		sinfo.align = 8
+	}
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -411,13 +429,13 @@ is_proc_type :: proc(t: ^Table, id: ID) -> bool {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Procedure
 }
 
-add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false) -> ID {
+add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false, variadic_elem: ID = INVALID, variadic_index: int = -1) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		if t.infos[i].kind != .Procedure {
 			continue
 		}
 		pd := &t.proc_types[t.infos[i].proc_index]
-		if pd.is_variadic != is_variadic || pd.is_contextless != is_contextless || len(pd.params) != len(params) || len(pd.returns) != len(returns) {
+		if pd.is_variadic != is_variadic || pd.is_contextless != is_contextless || pd.variadic_elem != variadic_elem || pd.variadic_index != variadic_index || len(pd.params) != len(params) || len(pd.returns) != len(returns) {
 			continue
 		}
 		same := true
@@ -434,6 +452,8 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 	}
 	pd_copy: Proc_Data
 	pd_copy.is_variadic = is_variadic
+	pd_copy.variadic_elem = variadic_elem
+	pd_copy.variadic_index = variadic_index
 	pd_copy.is_contextless = is_contextless
 	for v in params { append(&pd_copy.params, v) }
 	for v in returns { append(&pd_copy.returns, v) }

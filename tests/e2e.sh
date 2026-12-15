@@ -2131,9 +2131,9 @@ main :: proc() {
 	printf(\"%.1f\", x)
 }"
 
-expect_reject variadic_non_foreign_rejected "variadic procedures are only supported for foreign declarations" 'package main
-f :: proc(x: int, args: ..any) {}
-main :: proc() {}'
+expect_reject variadic_by_name_rejected "cannot be passed by name" 'package main
+f :: proc(args: ..int) -> int { return len(args) }
+main :: proc() -> int { return f(args = []int{1}) }'
 
 PKG_DIAG_PARSE="$TMP/pkg_diag_parse"
 mkdir -p "$PKG_DIAG_PARSE/bad"
@@ -3901,6 +3901,71 @@ main :: proc() -> int {
 	if add(1, 1) != 42 { return 6 }
 	return 42
 }'
+
+build_and_run internal_variadic_procedures 42 'package main
+sum_all :: proc(args: ..int) -> int {
+	total := 0
+	for a in args { total += a }
+	return total
+}
+sum2 :: proc(start: int, args: ..int, scale: int = 1) -> int {
+	total := start
+	for a in args { total += a }
+	return total * scale
+}
+cat3 :: proc(sep := "-", parts: ..string) -> string {
+	out := ""
+	for i in 0..<len(parts) {
+		if i > 0 { out = out + sep }
+		out = out + parts[i]
+	}
+	return out
+}
+main :: proc() -> int {
+	if sum_all(1, 2, 3, 4) != 10 { return 1 }
+	if sum_all() != 0 { return 2 }
+	arr := [3]int{10, 20, 12}
+	if sum_all(..arr[:]) != 42 { return 3 }
+	dyn: [dynamic]int
+	append(&dyn, 40, 2)
+	if sum_all(..dyn) != 42 { return 4 }
+	if sum2(40, 1, 1) != 42 { return 5 }
+	if sum2(20, 1, 1, scale = 2) != 44 { return 6 }
+	ab := [2]string{"a", "b"}
+	if cat3(..ab[:]) != "a-b" { return 7 }
+	s := cat3(..[3]string{"x", "y", "z"})
+	if s != "x-y-z" { return 8 }
+	return 42
+}'
+
+build_and_run variadic_proc_values 42 'package main
+sum_all :: proc(args: ..int) -> int {
+	total := 0
+	for a in args { total += a }
+	return total
+}
+main :: proc() -> int {
+	f := sum_all
+	if f(40, 2) != 42 { return 1 }
+	g: proc(..int) -> int = sum_all
+	if g(1, 2, 3) != 6 { return 2 }
+	return 42
+}'
+
+build_and_run caller_location 42 'package main
+
+get_loc :: proc(loc := #caller_location) -> Source_Code_Location { return loc }
+
+check_loc :: proc() -> int {
+	loc := get_loc()
+	if loc.line != 6 { return 1 }
+	if loc.column != 9 { return 2 }
+	if len(loc.file) == 0 { return 3 }
+	if loc.proc != "check_loc" { return 4 }
+	return 42
+}
+
+main :: proc() -> int { return check_loc() }'
 
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then

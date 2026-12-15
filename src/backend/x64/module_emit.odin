@@ -1062,7 +1062,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			mov_r32_imm32(e, ARG_REGS[layout.context_reg], 0)
 		}
 	}
-	if callee_is_variadic {
+	if callee_is_variadic && callee_is_foreign {
 		xmm_used := 0
 		for loc in layout.locations {
 			if loc.kind != .Register {
@@ -1245,7 +1245,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Make, .New_Alloc, .Free, .Ternary, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap:
 		unreachable()
 	}
@@ -1994,6 +1994,85 @@ emit_mem_op_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	bind_label(p, equal_label)
 	xor_r32_r32(e, .RAX, .RAX)
 	bind_label(p, done_label)
+}
+
+@(private)
+emit_caller_location_string_field :: proc(p: ^Proc_Builder, bytes: []u8, dst_disp: i32) {
+	e := &p.m.e
+	str_off := len(p.m.rodata)
+	for b in bytes {
+		append(&p.m.rodata, b)
+	}
+	append(&p.m.rodata, 0)
+	disp_off := lea_rax_rip(e)
+	append(&p.m.relocations, elf.Relocation{
+		offset = u64(disp_off),
+		kind = .PC32,
+		target = .Rodata,
+		addend = i64(str_off) - 4,
+	})
+	mov_m64_r64(e, .RBP, dst_disp, .RAX)
+	mov_r64_imm64(e, .RAX, u64(len(bytes)))
+	mov_m64_r64(e, .RBP, dst_disp + 8, .RAX)
+}
+
+@(private)
+emit_caller_location_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	temp_off := alloc_temp(p, 48)
+	emit_zero_bytes_at_rbp(p, -i32(temp_off), 48)
+	emit_caller_location_string_field(p, expr.string_bytes, -i32(temp_off))
+	mov_r64_imm64(e, .RAX, expr.int_value)
+	mov_m64_r64(e, .RBP, -i32(temp_off) + 16, .RAX)
+	mov_r64_imm64(e, .RAX, u64(expr.or_index))
+	mov_m64_r64(e, .RBP, -i32(temp_off) + 24, .RAX)
+	proc_bytes := make([]u8, len(expr.loc_proc))
+	copy(proc_bytes, expr.loc_proc)
+	defer delete(proc_bytes)
+	emit_caller_location_string_field(p, proc_bytes, -i32(temp_off) + 32)
+	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+}
+
+@(private)
+emit_variadic_pack :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	elem := types.elem_of(tt, expr.type)
+	elem_size := types.size_of(tt, elem)
+	buf_size := len(expr.args) * elem_size
+	if buf_size < 1 { buf_size = 1 }
+	buf_temp := alloc_temp(p, buf_size)
+	for extra, i in expr.args {
+		emit_expr(p, extra)
+		emit_store_value_at_rbp(p, elem, -i32(buf_temp) + i32(i * elem_size))
+	}
+	hdr_temp := alloc_temp(p, 16)
+	lea_r64_m64(e, .RCX, .RBP, -i32(hdr_temp))
+	lea_r64_m64(e, .RAX, .RBP, -i32(buf_temp))
+	mov_m64_r64(e, .RCX, 0, .RAX)
+	mov_r64_imm64(e, .RAX, u64(len(expr.args)))
+	mov_m64_r64(e, .RCX, 8, .RAX)
+	lea_r64_m64(e, .RAX, .RBP, -i32(hdr_temp))
+}
+
+@(private)
+emit_spread_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	hdr_temp := alloc_temp(p, 16)
+	emit_expr(p, expr.left)
+	lea_r64_m64(e, .RCX, .RBP, -i32(hdr_temp))
+	if types.kind_of(tt, expr.left.type) == .Array {
+		mov_m64_r64(e, .RCX, 0, .RAX)
+		mov_r64_imm64(e, .RAX, u64(types.info_of(tt, expr.left.type).array_len))
+		mov_m64_r64(e, .RCX, 8, .RAX)
+	} else {
+		mov_r64_m64(e, .R8, .RAX, 0)
+		mov_m64_r64(e, .RCX, 0, .R8)
+		mov_r64_m64(e, .R8, .RAX, 8)
+		mov_m64_r64(e, .RCX, 8, .R8)
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(hdr_temp))
 }
 
 @(private)
@@ -3446,6 +3525,15 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Free:
 		emit_expr(p, expr.left)
+
+	case .Caller_Location:
+		emit_caller_location_expr(p, expr)
+
+	case .Variadic_Pack:
+		emit_variadic_pack(p, expr)
+
+	case .Spread:
+		emit_spread_expr(p, expr)
 
 	case .Ternary:
 	{

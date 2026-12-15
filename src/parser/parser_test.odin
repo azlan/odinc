@@ -267,8 +267,10 @@ main :: proc() {
 	testing.expect_value(t, printf_pd.name, "printf")
 	testing.expect(t, printf_pd.is_foreign)
 	testing.expect(t, printf_pd.variadic)
-	testing.expect_value(t, len(printf_pd.params), 1)
+	testing.expect_value(t, len(printf_pd.params), 2)
 	testing.expect_value(t, printf_pd.params[0].name, "format")
+	testing.expect_value(t, printf_pd.params[1].name, "args")
+	testing.expect(t, printf_pd.params[1].variadic)
 	testing.expect(t, printf_pd.return_type != nil)
 	testing.expect_value(t, printf_pd.return_type.name, "i32")
 
@@ -276,8 +278,9 @@ main :: proc() {
 	testing.expect_value(t, foo_pd.name, "foo")
 	testing.expect(t, foo_pd.is_foreign)
 	testing.expect(t, foo_pd.variadic)
-	testing.expect_value(t, len(foo_pd.params), 1)
+	testing.expect_value(t, len(foo_pd.params), 2)
 	testing.expect_value(t, foo_pd.params[0].name, "x")
+	testing.expect(t, foo_pd.params[1].variadic)
 
 	main_pd := f.procs[2]
 	testing.expect_value(t, main_pd.name, "main")

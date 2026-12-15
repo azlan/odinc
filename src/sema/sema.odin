@@ -311,6 +311,8 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.CSTRING, true
 	case "string":
 		return types.STRING, true
+	case "Source_Code_Location":
+		return types.CALLER_LOCATION, true
 	}
 	if sid, sok := types.lookup_subst(tt, name); sok {
 		return sid, true
@@ -1874,6 +1876,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 	cp.name = mangled_name
 	cp.is_variadic = decl.variadic
 	cp.context_local = -1
+	cp.variadic_index = -1
+	cp.variadic_elem = types.INVALID
 	cp.has_context = !decl.contextless
 	sig_ok := true
 	for &param in decl.params {
@@ -1895,6 +1899,11 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID) -> (i
 				sig_ok = false
 				break
 			}
+		}
+		if param.variadic {
+			cp.variadic_elem = pt
+			cp.variadic_index = len(cp.locals)
+			pt = types.add_slice(tt, pt)
 		}
 		append(&cp.locals, checked.Local{name = param.name, type = pt, pos = param.name_pos})
 	}
@@ -2040,7 +2049,7 @@ proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) 
 	for r in cp.returns {
 		append(&returns, r.type)
 	}
-	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic, !cp.has_context)
+	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic, !cp.has_context, cp.variadic_elem, cp.variadic_index)
 }
 
 @(private)
@@ -2050,6 +2059,103 @@ check_indirect_call :: proc(c: ^Checker, e: ^ast.Expr, callee_expr: ^checked.Exp
 		return nil
 	}
 	pd := types.proc_data(&c.program.types, callee_expr.type)
+	for n in e.arg_names {
+		if n != "" {
+			diag.add(c.diags, e.pos, "named arguments are not supported for indirect calls yet")
+			return nil
+		}
+	}
+	if pd.variadic_index >= 0 {
+		if pd.variadic_index != len(pd.params) - 1 {
+			diag.add(c.diags, e.pos, "indirect variadic calls with parameters after the variadic parameter are not supported yet")
+			return nil
+		}
+		fixed_count := pd.variadic_index
+		out := new_expr(c)
+		out.kind = .Call
+		out.pos = e.pos
+		out.callee = -1
+		out.left = callee_expr
+		if len(pd.returns) == 1 {
+			out.type = pd.returns[0]
+		} else if len(pd.returns) == 0 {
+			out.type = types.VOID
+		} else {
+			out.type = types.INVALID
+		}
+		out.args = make([]^checked.Expr, len(pd.params))
+		pack_extras := make([dynamic]^checked.Expr, 0, 4)
+		defer delete(pack_extras)
+		spread_ai := -1
+		pos_index := 0
+		for arg, ai in e.args {
+			if arg.kind == .Spread {
+				if spread_ai >= 0 || len(pack_extras) > 0 || pos_index != fixed_count {
+					diag.add(c.diags, arg.pos, "a variadic call can have only one spread argument and no other variadic arguments")
+					return nil
+				}
+				spread_ai = ai
+				continue
+			}
+			checked_arg := check_expr(c, arg, false)
+			if checked_arg == nil {
+				return nil
+			}
+			if pos_index < fixed_count {
+				if !coerce_expr(c, checked_arg, pd.params[pos_index]) {
+					diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[pos_index]))
+					return nil
+				}
+				out.args[pos_index] = checked_arg
+				pos_index += 1
+				continue
+			}
+			if spread_ai >= 0 {
+				diag.add(c.diags, arg.pos, "a variadic call can have only one spread argument and no other variadic arguments")
+				return nil
+			}
+			if !coerce_expr(c, checked_arg, pd.variadic_elem) {
+				diag.add(c.diags, arg.pos, "variadic argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.variadic_elem))
+				return nil
+			}
+			append(&pack_extras, checked_arg)
+		}
+		if pos_index < fixed_count {
+			diag.add(c.diags, e.pos, "procedure expects at least %d argument(s), got %d", fixed_count, len(e.args))
+			return nil
+		}
+		slice_type := types.add_slice(&c.program.types, pd.variadic_elem)
+		if spread_ai >= 0 {
+			inner := check_expr(c, e.args[spread_ai].left, false)
+			if inner == nil {
+				return nil
+			}
+			inner_kind := types.kind_of(&c.program.types, inner.type)
+			if (inner_kind != .Slice && inner_kind != .Dynamic && inner_kind != .Array) || types.elem_of(&c.program.types, inner.type) != pd.variadic_elem {
+				diag.add(c.diags, e.args[spread_ai].pos, "spread argument does not match variadic element type %s", type_name(&c.program.types, slice_type))
+				return nil
+			}
+			spread_node := new_expr(c)
+			spread_node.kind = .Spread
+			spread_node.pos = e.args[spread_ai].pos
+			spread_node.type = slice_type
+			spread_node.left = inner
+			out.args[pd.variadic_index] = spread_node
+		} else {
+			pack_node := new_expr(c)
+			pack_node.kind = .Variadic_Pack
+			pack_node.pos = e.pos
+			pack_node.type = slice_type
+			pack_node.args = make([]^checked.Expr, len(pack_extras))
+			copy(pack_node.args, pack_extras[:])
+			out.args[pd.variadic_index] = pack_node
+		}
+		if len(pd.returns) > 1 && !allow_multi {
+			diag.add(c.diags, e.pos, "procedure returns %d values; cannot use multiple return values as a single expression", len(pd.returns))
+			return nil
+		}
+		return out
+	}
 	if pd.is_variadic {
 		if len(e.args) < len(pd.params) {
 			diag.add(c.diags, e.pos, "procedure expects at least %d argument(s), got %d", len(pd.params), len(e.args))
@@ -2266,7 +2372,12 @@ struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -
 	if te.kind == .Named {
 		id := types.find_named(env.tt, te.name)
 		if id != types.INVALID && types.kind_of(env.tt, id) == .Struct && !types.is_distinct(env.tt, id) && !types.is_enum(env.tt, id) {
-			return layout_struct(env, types.info_of(env.tt, id).struct_index)
+			for decl_id, decl_index in env.ids {
+				if decl_id == id {
+					return layout_struct(env, decl_index)
+				}
+			}
+			return true
 		}
 		if id != types.INVALID && types.kind_of(env.tt, id) == .Union {
 			return layout_union(env, types.info_of(env.tt, id).union_index)
@@ -2409,6 +2520,8 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 		return types.STRING, true
 	case .Char_Literal:
 		return types.U8, true
+	case .Caller_Location:
+		return types.CALLER_LOCATION, true
 	case .Unary:
 		if e.unary_op == .Neg && e.left != nil && e.left.kind == .Int_Literal {
 			return types.INT, true
@@ -2486,10 +2599,17 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 	if te.kind == .Procedure {
 		param_ids := make([dynamic]types.ID, 0, len(te.proc_params))
 		defer delete(param_ids)
+		variadic_elem: types.ID = types.INVALID
+		variadic_index := -1
 		for &param in te.proc_params {
 			pt, pt_ok := resolve_type_expr(tt, param.type_expr, diags, label)
 			if !pt_ok || pt == types.INVALID || pt == types.VOID {
 				return types.INVALID, false
+			}
+			if param.variadic {
+				variadic_elem = pt
+				variadic_index = len(param_ids)
+				pt = types.add_slice(tt, pt)
 			}
 			append(&param_ids, pt)
 		}
@@ -2502,7 +2622,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 			append(&return_ids, rt)
 		}
-		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless), true
+		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless, variadic_elem, variadic_index), true
 	}
 	if te.kind == .Pointer {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
@@ -3013,6 +3133,22 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = types.BOOL
 		}
 		return out
+
+	case .Caller_Location:
+		out := new_expr(c)
+		out.kind = .Caller_Location
+		out.type = types.CALLER_LOCATION
+		out.pos = e.pos
+		out.int_value = u64(e.loc_line)
+		out.or_index = e.loc_col
+		out.loc_proc = e.name
+		out.string_bytes = make([]u8, len(e.loc_file))
+		copy(out.string_bytes, e.loc_file)
+		return out
+
+	case .Spread:
+		diag.add(c.diags, e.pos, "spread argument is only allowed in a variadic procedure call")
+		return nil
 
 	case .Ternary:
 		cond := check_expr(c, e.left, false)
@@ -4550,7 +4686,24 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		defer delete(filled)
 		next_pos := 0
 		extra_count := 0
+		internal_variadic := callee.variadic_index >= 0
+		spread_ai := -1
+		extra_args := make([dynamic]int, 0, 2)
+		defer delete(extra_args)
 		for ai in 0 ..< len(e.args) {
+			if e.args[ai].kind == .Spread {
+				if !internal_variadic {
+					diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for internal variadic procedures")
+					return nil
+				}
+				if spread_ai >= 0 || len(extra_args) > 0 {
+					diag.add(c.diags, e.args[ai].pos, "a variadic call can have only one spread argument and no other variadic arguments")
+					return nil
+				}
+				spread_ai = ai
+				targets[ai] = -1
+				continue
+			}
 			aname: string = ""
 			if ai < len(e.arg_names) {
 				aname = e.arg_names[ai]
@@ -4567,6 +4720,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					diag.add(c.diags, e.args[ai].pos, "unknown named argument '%s' for procedure '%s'", aname, e.name)
 					return nil
 				}
+				if internal_variadic && found == callee.variadic_index {
+					diag.add(c.diags, e.args[ai].pos, "variadic parameter '%s' cannot be passed by name", aname)
+					return nil
+				}
 				if filled[found] {
 					diag.add(c.diags, e.args[ai].pos, "duplicate argument for parameter '%s'", aname)
 					return nil
@@ -4577,13 +4734,20 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					next_pos = found + 1
 				}
 			} else {
-				for next_pos < param_count && filled[next_pos] {
+				for next_pos < param_count && (filled[next_pos] || next_pos == callee.variadic_index) {
 					next_pos += 1
 				}
-				if next_pos < param_count {
+				if next_pos < param_count && !(internal_variadic && next_pos >= callee.variadic_index) {
 					targets[ai] = next_pos
 					filled[next_pos] = true
 					next_pos += 1
+				} else if internal_variadic {
+					if spread_ai >= 0 {
+						diag.add(c.diags, e.args[ai].pos, "a variadic call can have only one spread argument and no other variadic arguments")
+						return nil
+					}
+					targets[ai] = -1
+					append(&extra_args, ai)
 				} else if callee.is_variadic {
 					targets[ai] = param_count + extra_count
 					extra_count += 1
@@ -4594,7 +4758,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 		}
 		for pi in 0 ..< param_count {
-			if !filled[pi] {
+			if !filled[pi] && pi != callee.variadic_index {
 				if pi >= len(callee.defaults) || callee.defaults[pi] == nil {
 					diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d (missing '%s')", e.name, param_count, len(e.args), callee.locals[pi].name)
 					return nil
@@ -4607,16 +4771,33 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.pos = e.pos
 		out.callee = callee_index
 		out.type = callee.return_type
-		total_out := param_count + extra_count
+		total_out := param_count + (0 if internal_variadic else extra_count)
 		if total_out > 0 {
 			out.args = make([]^checked.Expr, total_out)
 		}
+		pack_extras := make([dynamic]^checked.Expr, 0, 4)
+		defer delete(pack_extras)
 		for arg, ai in e.args {
+			ti := targets[ai]
+			if internal_variadic && ti == -1 && ai != spread_ai {
+				checked_extra := check_expr(c, arg, false)
+				if checked_extra == nil {
+					return nil
+				}
+				if !coerce_expr(c, checked_extra, callee.variadic_elem) {
+					diag.add(c.diags, arg.pos, "variadic argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_extra.type), type_name(&c.program.types, callee.variadic_elem))
+					return nil
+				}
+				append(&pack_extras, checked_extra)
+				continue
+			}
+			if ai == spread_ai {
+				continue
+			}
 			checked_arg := check_expr(c, arg, false)
 			if checked_arg == nil {
 				return nil
 			}
-			ti := targets[ai]
 			if ti < param_count {
 				param_type := callee.locals[ti].type
 				if !coerce_expr(c, checked_arg, param_type) {
@@ -4640,11 +4821,50 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			out.args[ti] = checked_arg
 		}
+		if internal_variadic {
+			slice_type := types.add_slice(&c.program.types, callee.variadic_elem)
+			if spread_ai >= 0 {
+				inner := check_expr(c, e.args[spread_ai].left, false)
+				if inner == nil {
+					return nil
+				}
+				inner_kind := types.kind_of(&c.program.types, inner.type)
+				if inner_kind != .Slice && inner_kind != .Dynamic && inner_kind != .Array {
+					diag.add(c.diags, e.args[spread_ai].pos, "spread argument must be a slice, dynamic array, or array, got %s", type_name(&c.program.types, inner.type))
+					return nil
+				}
+				if types.elem_of(&c.program.types, inner.type) != callee.variadic_elem {
+					diag.add(c.diags, e.args[spread_ai].pos, "spread argument element type %s does not match variadic element type %s", type_name(&c.program.types, types.elem_of(&c.program.types, inner.type)), type_name(&c.program.types, callee.variadic_elem))
+					return nil
+				}
+				spread_node := new_expr(c)
+				spread_node.kind = .Spread
+				spread_node.pos = e.args[spread_ai].pos
+				spread_node.type = slice_type
+				spread_node.left = inner
+				out.args[callee.variadic_index] = spread_node
+			} else {
+				pack_node := new_expr(c)
+				pack_node.kind = .Variadic_Pack
+				pack_node.pos = e.pos
+				pack_node.type = slice_type
+				pack_node.args = make([]^checked.Expr, len(pack_extras))
+				copy(pack_node.args, pack_extras[:])
+				out.args[callee.variadic_index] = pack_node
+			}
+		}
 		for pi in 0 ..< param_count {
 			if out.args[pi] == nil {
 				default_checked := check_expr(c, callee.defaults[pi], false)
 				if default_checked == nil {
 					return nil
+				}
+				if default_checked.kind == .Caller_Location && e.loc_file != "" {
+					default_checked.string_bytes = make([]u8, len(e.loc_file))
+					copy(default_checked.string_bytes, e.loc_file)
+					default_checked.int_value = u64(e.loc_line)
+					default_checked.or_index = e.loc_col
+					default_checked.loc_proc = e.loc_proc
 				}
 				param_type := callee.locals[pi].type
 				if !coerce_expr(c, default_checked, param_type) {
@@ -6186,13 +6406,12 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp.is_foreign = apd.is_foreign
 		cp.is_variadic = apd.variadic
 		cp.context_local = -1
+		cp.variadic_index = -1
+		cp.variadic_elem = types.INVALID
 		cp.has_context = !apd.is_foreign && !apd.contextless
 		cp.foreign_link_name = apd.foreign_link_name
 
-		if apd.variadic && !apd.is_foreign {
-			diag.add(diags, apd.name_pos, "variadic procedures are only supported for foreign declarations yet")
-			valid = false
-		}
+
 
 		for &param in apd.params {
 			ptype: types.ID = types.INVALID
@@ -6216,6 +6435,15 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 					valid = false
 					break
 				}
+			}
+			if param.variadic {
+				cp.variadic_elem = ptype
+				if cp.is_foreign {
+					cp.is_variadic = true
+					continue
+				}
+				cp.variadic_index = len(cp.locals)
+				ptype = types.add_slice(&program.types, ptype)
 			}
 			append(&cp.locals, checked.Local{name = param.name, type = ptype, pos = param.name_pos})
 		}

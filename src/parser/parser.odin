@@ -18,6 +18,7 @@ Parser :: struct {
 	range_counter: int,
 	iter_counter: int,
 	pending_is_test: bool,
+	cur_proc_name: string,
 	// True while parsing a top-level condition/post expression that is followed
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
 
@@ -285,12 +286,26 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					}
 					if peek(p).kind == .Dot_Dot {
 						advance(p)
-						if _, type_ok := expect(p, .Ident); !type_ok {
+						if len(names) != 1 {
+							fail(p, peek(p), "variadic parameter must have a single name")
+							delete(names)
+							delete(params)
+							return nil, false
+						}
+						if is_variadic {
+							fail(p, peek(p), "multiple variadic parameters are not allowed")
+							delete(names)
+							delete(params)
+							return nil, false
+						}
+						variadic_elem, variadic_elem_ok := parse_type_expr(p, file)
+						if !variadic_elem_ok {
 							delete(names)
 							delete(params)
 							return nil, false
 						}
 						is_variadic = true
+						append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = variadic_elem, variadic = true})
 						delete(names)
 					} else {
 						type_expr, type_ok := parse_type_expr(p, file)
@@ -306,12 +321,28 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					}
 				} else {
 					pos := peek(p).pos
-					type_expr, type_ok := parse_type_expr(p, file)
-					if !type_ok {
-						delete(params)
-						return nil, false
+					if peek(p).kind == .Dot_Dot {
+						advance(p)
+						if is_variadic {
+							fail(p, peek(p), "multiple variadic parameters are not allowed")
+							delete(params)
+							return nil, false
+						}
+						variadic_elem, variadic_elem_ok := parse_type_expr(p, file)
+						if !variadic_elem_ok {
+							delete(params)
+							return nil, false
+						}
+						is_variadic = true
+						append(&params, ast.Param{name = "", name_pos = pos, type_expr = variadic_elem, variadic = true})
+					} else {
+						type_expr, type_ok := parse_type_expr(p, file)
+						if !type_ok {
+							delete(params)
+							return nil, false
+						}
+						append(&params, ast.Param{name = "", name_pos = pos, type_expr = type_expr})
 					}
-					append(&params, ast.Param{name = "", name_pos = pos, type_expr = type_expr})
 				}
 				if peek(p).kind == .Comma {
 					advance(p)
@@ -1361,6 +1392,9 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Global_Decl, ok
 parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast.Proc, ok: bool) {
 	pd.is_test = p.pending_is_test && !is_foreign
 	p.pending_is_test = false
+	prev_proc_name := p.cur_proc_name
+	p.cur_proc_name = text_of(file, peek(p))
+	defer p.cur_proc_name = prev_proc_name
 	name_tok := advance(p)
 	pd.name = text_of(file, name_tok)
 	pd.name_pos = name_tok.pos
@@ -1428,12 +1462,26 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 				}
 				if peek(p).kind == .Dot_Dot {
 					advance(p)
-					if _, variadic_type_ok := expect(p, .Ident); !variadic_type_ok {
+					if len(names) != 1 {
+						fail(p, peek(p), "variadic parameter must have a single name")
+						delete(names)
+						delete(params)
+						return pd, false
+					}
+					if pd.variadic {
+						fail(p, peek(p), "multiple variadic parameters are not allowed")
+						delete(names)
+						delete(params)
+						return pd, false
+					}
+					variadic_elem, variadic_elem_ok := parse_type_expr(p, file)
+					if !variadic_elem_ok {
 						delete(names)
 						delete(params)
 						return pd, false
 					}
 					pd.variadic = true
+					append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = variadic_elem, variadic = true})
 					delete(names)
 					if peek(p).kind == .Comma {
 						advance(p)
@@ -2543,6 +2591,30 @@ parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []strin
 	if peek(p).kind != .RParen {
 		for {
 			arg_name: string = ""
+			if peek(p).kind == .Dot_Dot {
+				dot_tok := advance(p)
+				spread_inner, spread_ok := parse_expr_nested(p, file)
+				if !spread_ok {
+					for a in args {
+						ast.destroy_expr(a)
+					}
+					delete(args)
+					delete(names)
+					return nil, nil, false
+				}
+				spread_node := new(ast.Expr)
+				spread_node^ = ast.Expr{kind = .Spread, pos = dot_tok.pos, left = spread_inner}
+				append(&args, spread_node)
+				append(&names, arg_name)
+				if peek(p).kind == .Comma {
+					advance(p)
+					if peek(p).kind == .RParen {
+						break
+					}
+					continue
+				}
+				break
+			}
 			if peek(p).kind == .Ident && peek_next(p).kind == .Assign {
 				arg_name = text_of(file, advance(p))
 				advance(p) // '='
@@ -2654,7 +2726,17 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				base = node
 				continue
 			}
-			field_tok, field_ok := expect(p, .Ident)
+			field_tok: lexer.Token
+			field_ok := false
+			if peek(p).kind == .Ident {
+				field_tok, field_ok = expect(p, .Ident)
+			} else {
+				#partial switch peek(p).kind {
+				case .Kw_Proc, .Kw_Struct, .Kw_Enum, .Kw_Union, .Kw_In, .Kw_For, .Kw_If, .Kw_Else, .Kw_Return, .Kw_Break, .Kw_Continue, .Kw_Using, .Kw_When, .Kw_Switch, .Kw_Case, .Kw_Defer, .Kw_Distinct:
+					field_tok = advance(p)
+					field_ok = true
+				}
+			}
 			if !field_ok {
 				ast.destroy_expr(base)
 				return nil, false
@@ -2689,6 +2771,11 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			}
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Call, pos = tok.pos, left = base, args = args, arg_names = arg_names}
+			call_line, call_col := source.location(file, tok.pos)
+			node.loc_file = file.path
+			node.loc_line = call_line
+			node.loc_col = call_col
+			node.loc_proc = p.cur_proc_name
 			base = node
 			continue
 		}
@@ -2979,6 +3066,11 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		node := new(ast.Expr)
 		node^ = ast.Expr{kind = .Call, pos = name_tok.pos, name = intrinsic_name, args = args, arg_names = arg_names}
+		call_line, call_col := source.location(file, name_tok.pos)
+		node.loc_file = file.path
+		node.loc_line = call_line
+		node.loc_col = call_col
+		node.loc_proc = p.cur_proc_name
 		return node, true
 
 	case .LParen:
@@ -2995,6 +3087,14 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .Hash:
 		start_tok := peek(p)
+		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "caller_location" {
+			advance(p)
+			advance(p)
+			loc_line, loc_col := source.location(file, start_tok.pos)
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Caller_Location, pos = start_tok.pos, name = p.cur_proc_name, loc_file = file.path, loc_line = loc_line, loc_col = loc_col}
+			return node, true
+		}
 		te, te_ok := parse_type_expr(p, file)
 		if !te_ok {
 			return nil, false

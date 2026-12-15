@@ -3,7 +3,7 @@ package ast
 Unary_Op :: enum { Neg, Not, Complement }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
-Expr_Kind :: enum { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Set_Literal, Imaginary_Literal, Ternary, Implicit_Selector }
+Expr_Kind :: enum { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Set_Literal, Imaginary_Literal, Ternary, Implicit_Selector, Spread, Caller_Location }
 
 Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map }
 Type_Expr :: struct {
@@ -25,6 +25,10 @@ Expr :: struct {
 	kind: Expr_Kind,
 	pos: int,
 	int_value: u64,
+	loc_file: string,
+	loc_line: int,
+	loc_col: int,
+	loc_proc: string,
 	float_value: f64,
 	bool_value: bool,
 	string_bytes: []u8,
@@ -86,6 +90,7 @@ Param :: struct {
 	type_expr: ^Type_Expr,
 	default_expr: ^Expr,
 	is_using: bool,
+	variadic: bool,
 }
 
 Const_Decl :: struct {

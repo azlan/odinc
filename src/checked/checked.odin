@@ -10,7 +10,7 @@ Unary_Op :: enum { Neg, Not, Complement }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
 
-Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, Nil_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal, Conversion, Assert, Panic, Transmute, Proc_Value, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Type_Of, Set_Literal, Imaginary_Literal, Component, Append, Pop, Clear, Cap, Make, New_Alloc, Free, Swizzle, Shuffle, Mem_Copy, Mem_Zero, Mem_Move, Mem_Compare, Ternary }
+Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, Nil_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal, Conversion, Assert, Panic, Transmute, Proc_Value, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Type_Of, Set_Literal, Imaginary_Literal, Component, Append, Pop, Clear, Cap, Make, New_Alloc, Free, Swizzle, Shuffle, Mem_Copy, Mem_Zero, Mem_Move, Mem_Compare, Ternary, Variadic_Pack, Spread, Caller_Location }
 
 Expr :: struct {
 	kind: Expr_Kind,
@@ -21,6 +21,7 @@ Expr :: struct {
 	float_value: f64,
 	bool_value: bool,
 	string_bytes: []u8,
+	loc_proc: string,
 	local: int,
 	global: int,
 	field_offset: int,
@@ -96,6 +97,10 @@ Procedure :: struct {
 	is_foreign: bool,
 	is_variadic: bool,
 	has_context: bool,
+	// Internal variadic parameter local index (slice-typed), or -1. Foreign
+	// variadic procedures have no slice local; see variadic_elem.
+	variadic_index: int,
+	variadic_elem: types.ID,
 	// AST default expressions parallel to the leading parameter locals (nil = none).
 	defaults: [dynamic]^ast.Expr,
 	context_local: int,
