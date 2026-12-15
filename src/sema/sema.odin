@@ -12287,6 +12287,9 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 			lhs.args = nil
 			s.lhs = lhs
 		}
+		if stmt.assign_op == .Set && lhs.kind == .Deref && types.kind_of(&c.program.types, lhs.type) == .Array && types.elem_of(&c.program.types, lhs.type) != rhs.type && types.is_integer(&c.program.types, types.elem_of(&c.program.types, lhs.type)) && is_const_int_expr(rhs) {
+			coerce_expr(c, rhs, types.elem_of(&c.program.types, lhs.type))
+		}
 		if stmt.assign_op == .Set && lhs.kind == .Deref && types.kind_of(&c.program.types, lhs.type) == .Array && types.elem_of(&c.program.types, lhs.type) == rhs.type && rhs.type != lhs.type {
 			arr_n := types.info_of(&c.program.types, lhs.type).array_len
 			lit := new_expr(c)
@@ -12359,6 +12362,16 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 					rhs.kind = .Int_Literal
 					rhs.type = lhs.type
 					rhs.int_value = u64(iv_ca)
+				}
+			}
+			if types.is_integer(&c.program.types, lhs.type) && rhs.type != lhs.type {
+				if cv_ca, cv_ok_ca := checked_const_int_value(rhs); cv_ok_ca && int_literal_fits_type(&c.program.types, cv_ca, lhs.type) {
+					rhs.kind = .Int_Literal
+					rhs.type = lhs.type
+					rhs.int_value = cv_ca
+					rhs.left = nil
+					rhs.right = nil
+					rhs.args = nil
 				}
 			}
 			valid_operand := (lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr || stmt.assign_op == .And || stmt.assign_op == .Or)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound)) || ((stmt.assign_op == .Shl || stmt.assign_op == .Shr) && types.is_integer(&c.program.types, lhs.type) && types.is_integer(&c.program.types, rhs.type))
