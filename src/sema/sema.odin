@@ -2983,6 +2983,8 @@ Checker :: struct {
 	pending_alias_tidx: int,
 	pending_alias_bounds: []types.ID,
 	pending_alias_ints: []Int_Bound,
+	runtime_prefix: string,
+	runtime_prefix_done: bool,
 }
 
 @(private)
@@ -3183,13 +3185,36 @@ find_generic_template :: proc(c: ^Checker, name: string) -> int {
 	return -1
 }
 
+runtime_name_prefix :: proc(c: ^Checker) -> string {
+	if c.runtime_prefix_done {
+		return c.runtime_prefix
+	}
+	c.runtime_prefix_done = true
+	ae_rp := types.find_by_suffix(&c.program.types, "$Allocator_Error")
+	if ae_rp == types.INVALID {
+		return ""
+	}
+	nm_rp := types.name_of(&c.program.types, ae_rp)
+	for i_rp := len(nm_rp) - 1; i_rp >= 0; i_rp -= 1 {
+		if nm_rp[i_rp] == '$' {
+			c.runtime_prefix = nm_rp[:i_rp+1]
+			break
+		}
+	}
+	return c.runtime_prefix
+}
+
 has_runtime_template_base :: proc(c: ^Checker, name: string) -> bool {
 	if c.templates == nil || strings_contains(name, "$") {
 		return false
 	}
+	rp_ht := runtime_name_prefix(c)
+	if rp_ht == "" {
+		return false
+	}
 	for t in c.templates^ {
 		tdn := t.decl.name
-		if len(tdn) > 7 && tdn[:7] == "__pkg2$" && same_base_name(tdn, name) {
+		if len(tdn) > len(rp_ht) && tdn[:len(rp_ht)] == rp_ht && same_base_name(tdn, name) {
 			return true
 		}
 	}
@@ -8400,6 +8425,31 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				return check_indirect_call(c, e, callee_expr, allow_multi)
 			}
 		}
+		if strings_contains(e.name, "__builtin$") {
+			bn_br := call_base_name(e.name)
+			if bn_br == "resize" || bn_br == "shrink" || bn_br == "reserve" {
+				rp_br := runtime_name_prefix(c)
+				if rp_br != "" {
+					if c.proc_groups != nil {
+						for &g_br in c.proc_groups^ {
+							if len(g_br.name) > len(rp_br) && g_br.name[:len(rp_br)] == rp_br && same_base_name(g_br.name, bn_br) {
+								e.name = g_br.name
+								break
+							}
+						}
+					}
+					if strings_contains(e.name, "__builtin$") && c.templates != nil {
+						for t_br in c.templates^ {
+							tdn_br := t_br.decl.name
+							if len(tdn_br) > len(rp_br) && tdn_br[:len(rp_br)] == rp_br && same_base_name(tdn_br, bn_br) {
+								e.name = tdn_br
+								break
+							}
+						}
+					}
+				}
+			}
+		}
 		callee_index := -1
 		generic_resolved := false
 		has_group_templates := false
@@ -8423,7 +8473,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			defer delete(cand_tidxs)
 			for tidx2 in 0 ..< len(c.templates^) {
 				tdn := c.templates^[tidx2].decl.name
-				if tdn == e.name || (!strings_contains(e.name, "$") && len(tdn) > 7 && tdn[:7] == "__pkg2$" && same_base_name(tdn, e.name)) {
+				if tdn == e.name || (!strings_contains(e.name, "$") && runtime_name_prefix(c) != "" && len(tdn) > len(runtime_name_prefix(c)) && tdn[:len(runtime_name_prefix(c))] == runtime_name_prefix(c) && same_base_name(tdn, e.name)) {
 					append(&cand_tidxs, tidx2)
 				}
 			}
