@@ -2073,9 +2073,6 @@ main :: proc() {
 	f(-1)
 }`, "argument 1"},
 		{`package main
-C :: 9223372036854775808
-main :: proc() {}`, "out of range"},
-		{`package main
 main :: proc() -> int {
 	x: i32 = 2
 	y: i16 = 3

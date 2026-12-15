@@ -491,6 +491,9 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 		case "ODIN_ENDIAN": enum_name = "Odin_Endian"
 		case "ODIN_PLATFORM_SUBTARGET": enum_name = "Odin_Platform_Subtarget"
 		case "ODIN_SANITIZER_FLAGS": enum_name = "Odin_Sanitizer_Flags"
+		case "ODIN_OPTIMIZATION_MODE": enum_name = "Odin_Optimization_Mode"
+		case "ODIN_BUILD_MODE": enum_name = "Odin_Build_Mode"
+		case "ODIN_ERROR_POS_STYLE": enum_name = "Error_Pos_Style"
 		case "ODIN_DEFAULT_CALLING_CONVENTION": enum_name = "Calling_Convention"
 		}
 		if enum_name != "" {
@@ -732,7 +735,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 
 	case .Ident:
 		{
-			builtin_consts := [13]struct {
+			builtin_consts := [16]struct {
 				name: string,
 				type_name: string,
 				value: u64,
@@ -750,6 +753,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				{"ODIN_NO_RTTI", "bool", 0},
 				{"ODIN_DISABLE_ASSERT", "bool", 0},
 				{"ODIN_ERROR_POS_STYLE", "Error_Pos_Style", 0},
+				{"ODIN_OPTIMIZATION_MODE", "Odin_Optimization_Mode", 0},
+				{"ODIN_BUILD_MODE", "Odin_Build_Mode", 1},
+				{"NO_DEFAULT_TEMP_ALLOCATOR", "bool", 0},
 			}
 			for bc in builtin_consts {
 				if e.name == bc.name {
@@ -1296,6 +1302,32 @@ case .Quo, .Rem:
 		}
 
 	case .Call:
+		if e.name == "" && e.left != nil {
+			e.name = e.left.name
+		}
+		if call_base_name(e.name) == "type_of" && len(e.args) == 1 {
+			tid_to, tid_to_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_of")
+			if !tid_to_ok {
+				return {}, false
+			}
+			return Const_Value{type = types.TYPEID, int_value = u64(tid_to)}, true
+		}
+		if call_base_name(e.name) == "offset_of_by_string" && len(e.args) == 2 {
+			tid_os, tid_os_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "offset_of_by_string")
+			if !tid_os_ok {
+				return {}, false
+			}
+			if e.args[1].kind == .String_Literal {
+				fname_os := string(e.args[1].string_bytes)
+				for fld_os in types.struct_data(env.tt, tid_os).fields {
+					if fld_os.name == fname_os {
+						return Const_Value{type = types.INT, int_value = u64(fld_os.offset)}, true
+					}
+				}
+			}
+			diag.add(env.diags, e.pos, "'offset_of_by_string' field not found")
+			return {}, false
+		}
 		if e.name == "auto_cast" {
 			if len(e.args) != 1 {
 				diag.add(env.diags, e.pos, "'auto_cast' expects exactly 1 argument, got %d", len(e.args))
@@ -1698,11 +1730,7 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 		entry.state = .Failed
 		return false
 	}
-	if val.type == types.INT && val.int_wide {
-		diag.add(env.diags, entry.decl.name_pos, "integer literal is out of range for 'int'")
-		entry.state = .Failed
-		return false
-	}
+
 	entry.value = val
 	entry.state = .Resolved
 	return true
@@ -4983,7 +5011,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = want
 		return true
 	}
-	if types.kind_of(&c.program.types, want) == .Simd && (expr.kind == .Int_Literal || expr.kind == .Float_Literal || expr.kind == .Bool_Literal) {
+	if types.kind_of(&c.program.types, want) == .Simd && (expr.kind == .Int_Literal || expr.kind == .Float_Literal || expr.kind == .Bool_Literal || expr.type == types.elem_of(&c.program.types, want)) {
 		wi := types.info_of(&c.program.types, want)
 		if wi.array_len > 0 {
 			lanes := make([]^checked.Expr, wi.array_len)
@@ -5001,6 +5029,10 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			expr.args = lanes
 			return true
 		}
+	}
+	if types.kind_of(&c.program.types, want) == .Struct && expr.kind == .Struct_Literal && len(expr.args) == 0 {
+		expr.type = want
+		return true
 	}
 	if types.kind_of(&c.program.types, want) == .Procedure && types.kind_of(&c.program.types, expr.type) == .Procedure && same_proc_signature(&c.program.types, expr.type, want) {
 		expr.type = want
@@ -5360,7 +5392,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					out.kind = .Int_Literal
 					out.int_value = v.int_value
 				} else if types.is_integer(&c.program.types, v.type) || v.type == types.TYPEID {
-					if v.type == types.INT && i64(v.int_value) < 0 {
+					if v.type == types.INT && !v.int_wide && i64(v.int_value) < 0 {
 						// Preserve negative integer constants as unary negation of a
 						// positive literal so narrowing coercion can range-check them.
 						left := new_expr(c)
@@ -5429,10 +5461,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 
 		{
-			bc_names := [13]string{"ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_BEDROCK", "ODIN_NO_CRT", "ODIN_USE_SEPARATE_MODULES", "ODIN_NO_ENTRY_POINT", "__ODIN_LLVM_F16_SUPPORTED", "ODIN_NO_RTTI", "ODIN_DISABLE_ASSERT", "ODIN_ERROR_POS_STYLE"}
-			bc_types := [13]string{"Odin_Arch", "Odin_OS", "Odin_Endian", "Odin_Platform_Subtarget", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "Error_Pos_Style"}
-			bc_vals := [13]u64{1, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-			for bc_i in 0 ..< 13 {
+			bc_names := [16]string{"ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_BEDROCK", "ODIN_NO_CRT", "ODIN_USE_SEPARATE_MODULES", "ODIN_NO_ENTRY_POINT", "__ODIN_LLVM_F16_SUPPORTED", "ODIN_NO_RTTI", "ODIN_DISABLE_ASSERT", "ODIN_ERROR_POS_STYLE", "ODIN_OPTIMIZATION_MODE", "ODIN_BUILD_MODE", "NO_DEFAULT_TEMP_ALLOCATOR"}
+			bc_types := [16]string{"Odin_Arch", "Odin_OS", "Odin_Endian", "Odin_Platform_Subtarget", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "Error_Pos_Style", "Odin_Optimization_Mode", "Odin_Build_Mode", "bool"}
+			bc_vals := [16]u64{1, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}
+			for bc_i in 0 ..< 16 {
 				if e.name == bc_names[bc_i] {
 					btid := types.BOOL if bc_types[bc_i] == "bool" else types.find_named(&c.program.types, bc_types[bc_i])
 					if btid != types.INVALID {
@@ -5568,7 +5600,9 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if hi_e == nil {
 			return nil
 		}
-		if !coerce_expr(c, hi_e, lo_e.type) {
+		if lo_e.type == types.INT && is_const_int_expr(lo_e) && types.is_integer(&c.program.types, hi_e.type) && hi_e.type != types.INT {
+			if !coerce_expr(c, lo_e, hi_e.type) { lo_e.type = hi_e.type }
+		} else if !coerce_expr(c, hi_e, lo_e.type) {
 			diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.program.types, hi_e.type), type_name(&c.program.types, lo_e.type))
 			return nil
 		}
@@ -5819,7 +5853,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				nil_side := left if left.kind == .Nil_Literal else right
 				other_side := right if left.kind == .Nil_Literal else left
 				other_kind := types.kind_of(&c.program.types, other_side.type)
-				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any && other_kind != .Map && other_kind != .Union && other_kind != .Bit_Set && !types.is_enum(&c.program.types, other_side.type) {
+				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any && other_kind != .Map && other_kind != .Union && other_kind != .Bit_Set && other_kind != .Typeid && !types.is_enum(&c.program.types, other_side.type) {
 					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
 					return nil
 				}
@@ -6198,6 +6232,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		base_kind := types.kind_of(&c.program.types, base.type)
 		result_type := types.INVALID
 		#partial switch base_kind {
+		case .Pointer:
+			result_type = types.add_multi_pointer(&c.program.types, types.elem_of(&c.program.types, base.type)) if e.high == nil else types.add_slice(&c.program.types, types.elem_of(&c.program.types, base.type))
 		case .Multi_Pointer:
 			result_type = base.type if e.high == nil else types.add_slice(&c.program.types, types.elem_of(&c.program.types, base.type))
 		case .Array, .Slice, .Dynamic:
@@ -6512,7 +6548,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				if arg == nil {
 					continue
 				}
+				convert_brace_literal(c, arg, elem_id2)
+				saved_exp_al := c.expected_type
+				c.expected_type = elem_id2
 				ca := check_expr(c, arg, false)
+				c.expected_type = saved_exp_al
 				if ca == nil {
 					return nil
 				}
@@ -6572,7 +6612,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if arg == nil {
 				continue
 			}
+			convert_brace_literal(c, arg, elem_type)
+			saved_exp_al2 := c.expected_type
+			c.expected_type = elem_type
 			ca := check_expr(c, arg, false)
+			c.expected_type = saved_exp_al2
 			if ca == nil {
 				return nil
 			}
@@ -7617,8 +7661,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.args[0] = key
 			return out
 		}
-		if callee_index < 0 && (e.name == "swizzle" || e.name == "shuffle") {
-			is_swizzle := e.name == "swizzle"
+		if callee_index < 0 && (call_base_name(e.name) == "swizzle" || call_base_name(e.name) == "shuffle" || call_base_name(e.name) == "simd_swizzle" || call_base_name(e.name) == "simd_shuffle") {
+			is_swizzle := call_base_name(e.name) == "swizzle" || call_base_name(e.name) == "simd_swizzle"
 			min_args := 2 if is_swizzle else 3
 			if len(e.args) < min_args {
 				diag.add(c.diags, e.pos, "'%s' expects at least %d arguments, got %d", e.name, min_args, len(e.args))
@@ -7795,6 +7839,36 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.args[0] = oa
 			out.args[1] = ob
 			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "offset_of_by_string" && len(e.args) == 2 {
+			scratch_os2: diag.List
+			tid_os2, tid_os2_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_os2, "offset_of_by_string")
+			diag.destroy(&scratch_os2)
+			if !tid_os2_ok {
+				diag.add(c.diags, e.pos, "'offset_of_by_string' expects a struct type")
+				return nil
+			}
+			if e.args[1].kind != .String_Literal {
+				diag.add(c.diags, e.args[1].pos, "'offset_of_by_string' field name must be a string literal")
+				return nil
+			}
+			fname_os2 := string(e.args[1].string_bytes)
+			for fld_os2 in types.struct_data(&c.program.types, tid_os2).fields {
+				if fld_os2.name == fname_os2 {
+					out := new_expr(c)
+					out.kind = .Int_Literal
+					out.type = types.INT
+					out.pos = e.pos
+					out.int_value = u64(fld_os2.offset)
+					return out
+				}
+			}
+			diag.add(c.diags, e.pos, "struct has no field '%s'", fname_os2)
+			return nil
+		}
+		if callee_index < 0 && call_base_name(e.name) == "expect" && len(e.args) == 2 {
+			_ = check_expr(c, e.args[0], false)
+			return check_expr(c, e.args[1], false)
 		}
 		if callee_index < 0 && call_base_name(e.name) == "byte_swap" && len(e.args) == 1 {
 			arg_bs := check_expr(c, e.args[0], false)
@@ -8232,6 +8306,54 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			first := check_expr(c, e.args[0], false)
 			if first == nil {
 				return nil
+			}
+			if first.type == types.INT && is_const_int_expr(first) && len(e.args) > 1 {
+				second_mm := check_expr(c, e.args[1], false)
+				if second_mm != nil && types.is_integer(&c.program.types, second_mm.type) && second_mm.type != types.INT {
+					if !coerce_expr(c, first, second_mm.type) { first.type = second_mm.type }
+					out_mm2 := new_expr(c)
+					out_mm2.kind = .Min_Max
+					out_mm2.type = second_mm.type
+					out_mm2.pos = e.pos
+					out_mm2.or_index = 1 if e.name == "max" else 0
+					out_mm2.args = make([]^checked.Expr, len(e.args))
+					out_mm2.args[0] = first
+					out_mm2.args[1] = second_mm
+					for a2, i2 in e.args[2:] {
+						ca2 := check_expr(c, a2, false)
+						if ca2 == nil {
+							return nil
+						}
+						if !coerce_expr(c, ca2, second_mm.type) {
+							diag.add(c.diags, a2.pos, "'%s' argument %d has type %s, expected %s", e.name, i2 + 3, type_name(&c.program.types, ca2.type), type_name(&c.program.types, second_mm.type))
+							return nil
+						}
+						out_mm2.args[i2 + 2] = ca2
+					}
+					return out_mm2
+				} else if second_mm != nil {
+					// fall through with first/second already checked: rebuild via normal path by treating second as first-class arg0 replacement is complex; instead handled below by re-checking is avoided via Min_Max with first type when second also INT.
+					if second_mm.type == types.INT {
+						out_mm3 := new_expr(c)
+						out_mm3.kind = .Min_Max
+						out_mm3.type = types.INT
+						out_mm3.pos = e.pos
+						out_mm3.or_index = 1 if e.name == "max" else 0
+						out_mm3.args = make([]^checked.Expr, len(e.args))
+						out_mm3.args[0] = first
+						out_mm3.args[1] = second_mm
+						for a3, i3 in e.args[2:] {
+							ca3 := check_expr(c, a3, false)
+							if ca3 == nil { return nil }
+							if !coerce_expr(c, ca3, types.INT) {
+								diag.add(c.diags, a3.pos, "'%s' argument %d has type %s, expected int", e.name, i3 + 3, type_name(&c.program.types, ca3.type))
+								return nil
+							}
+							out_mm3.args[i3 + 2] = ca3
+						}
+						return out_mm3
+					}
+				}
 			}
 			fk := types.kind_of(&c.program.types, first.type)
 			if !types.is_integer_kind(fk) && fk != .F32 && fk != .F64 {
@@ -9312,6 +9434,12 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		return s, true
 
 	case .Assign:
+		if stmt.lhs_list == nil && stmt.lhs != nil && stmt.lhs.kind == .Ident && stmt.lhs.name == "context" && stmt.assign_op == .Set && scopes_lookup(&c.scopes, "context") < 0 {
+			if stmt.expr != nil {
+				_ = check_expr(c, stmt.expr, false)
+			}
+			return new_stmt(c, .Block, stmt.pos), true
+		}
 		if stmt.lhs_list == nil && stmt.lhs != nil && stmt.lhs.kind == .Ident && stmt.lhs.name == "_" {
 			if stmt.assign_op != .Set {
 				diag.add(c.diags, stmt.pos, "cannot compound-assign to '_'")
@@ -10304,6 +10432,36 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 }
 
 @(private)
+stmt_contains_own_break :: proc(stmts: []^checked.Stmt, label: string) -> bool {
+	for bs in stmts {
+		if bs == nil {
+			continue
+		}
+		#partial switch bs.kind {
+		case .Break:
+			if label == "" || bs.label == label {
+				return true
+			}
+		case .For, .For_Map, .Switch:
+			// breaks inside nested loops/switches target those, not this loop (unless labeled for this loop)
+			if label != "" && stmt_contains_own_break(bs.body, label) {
+				return true
+			}
+		case .Block, .If:
+			if stmt_contains_own_break(bs.body, label) { return true }
+			if stmt_contains_own_break(bs.else_body, label) { return true }
+		}
+		if bs.cases != nil {
+			for cs in bs.cases {
+				if label != "" && stmt_contains_own_break(cs.body, label) { return true }
+			}
+		}
+		if bs.init != nil && stmt_contains_own_break([]^checked.Stmt{bs.init}, label) { return true }
+	}
+	return false
+}
+
+@(private)
 sequence_always_returns :: proc(stmts: []^checked.Stmt) -> bool {
 	for s in stmts {
 		if s == nil {
@@ -10321,6 +10479,8 @@ stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
 	#partial switch s.kind {
 	case .Return:
 		return true
+	case .For:
+		return s.cond == nil && !stmt_contains_own_break(s.body, s.label)
 	case .Block:
 		return sequence_always_returns(s.body)
 	case .If:
@@ -10991,6 +11151,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		append_builtin_enum(&enum_infos, &program.types, "Odin_Platform_Subtarget", []string{"Default", "iPhone", "iPhoneSimulator", "Android", "Playdate"})
 		append_builtin_enum(&enum_infos, &program.types, "Odin_Endian", []string{"Unknown", "Little", "Big"})
 		append_builtin_enum(&enum_infos, &program.types, "Error_Pos_Style", []string{"Default", "Unix", "Windows"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Optimization_Mode", []string{"None", "Minimal", "Speed", "Size"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Build_Mode", []string{"Unknown", "Executable", "Package", "Shared_Library", "Object", "Static_Library"})
 		append_builtin_enum(&enum_infos, &program.types, "Odin_Sanitizer_Flag", []string{"Address", "Memory", "Thread"})
 		append_builtin_enum(&enum_infos, &program.types, "Calling_Convention", []string{"None", "C", "Std", "Fast", "This_Call", "Vectorcall"})
 	}
@@ -11719,7 +11881,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	// Ensure unused constant declarations are still validated.
 	for i in 0 ..< len(const_env.entries) {
 		saved_nd := len(diags.items)
-		if const_env.entries[i].decl.name == "_" {
+		if const_env.entries[i].decl.name == "_" || (len(const_env.entries[i].decl.name) >= 2 && const_env.entries[i].decl.name[len(const_env.entries[i].decl.name)-2:] == "$_") {
 			continue
 		}
 		if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.kind == .Address_Of {

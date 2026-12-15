@@ -212,6 +212,8 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .Quaternion128, size = 32, align = 8, elem = F64, name = "quaternion128"})
 	append(&t.infos, Info{kind = .Quaternion256, size = 64, align = 16, elem = F64, name = "quaternion256"})
 	add_enum(t, "Error_Pos_Style", INT)
+	add_enum(t, "Odin_Optimization_Mode", INT)
+	add_enum(t, "Odin_Build_Mode", INT)
 }
 
 table_destroy :: proc(t: ^Table) {
