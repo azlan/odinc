@@ -735,7 +735,7 @@ add_dynamic :: proc(t: ^Table, elem: ID) -> ID {
 	dyn_name := fmt.aprintf("[dynamic]%s", einfo.name)
 	append(&t.infos, Info{
 		kind = .Dynamic,
-		size = 24,
+		size = 40,
 		align = 8,
 		elem = elem,
 		name = dyn_name,
