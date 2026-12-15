@@ -787,3 +787,189 @@ main :: proc() {
 	testing.expect_value(t, len(block_defer.body), 2)
 	testing.expect_value(t, block_defer.body[1].kind, checked.Stmt_Kind.Defer)
 }
+
+@(test)
+test_check_type_query_intrinsics_runtime :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+Point :: struct {
+	x: int,
+	y: u8,
+}
+main :: proc() -> int {
+	a := size_of(int)
+	b := size_of(i32)
+	c := size_of(i64)
+	d := size_of(u8)
+	e := size_of(f32)
+	f := size_of(f64)
+	g := size_of(bool)
+	h := size_of(cstring)
+	i := size_of(string)
+	j := align_of(f64)
+	k := offset_of(Point, y)
+	l := offset_of(Point, "x")
+	m := offset_of(Point, "y")
+	n := size_of(Point)
+	o := align_of(Point)
+	return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	body := program.procs[mi].stmts
+	expected := []u64{8, 8, 8, 1, 4, 8, 1, 8, 16, 8, 8, 0, 8, 16, 8}
+	for i in 0 ..< len(body) - 1 {
+		expr := body[i].expr
+		testing.expect(t, expr != nil)
+		if expr == nil {
+			continue
+		}
+		testing.expect_value(t, expr.kind, checked.Expr_Kind.Int_Literal)
+		testing.expect_value(t, expr.type, types.INT)
+		testing.expect_value(t, expr.int_value, expected[i])
+	}
+}
+
+@(test)
+test_check_type_query_intrinsics_constants :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+Point :: struct {
+	x: int,
+	y: u8,
+}
+N :: size_of(Point)
+A :: align_of(Point)
+Y :: offset_of(Point, y)
+X :: offset_of(Point, "x")
+B :: size_of(bool)
+C :: size_of(cstring)
+S :: size_of(string)
+gN: int = N
+gA: int = A
+gY: int = Y
+gX: int = X
+gB: int = B
+gC: int = C
+gS: int = S
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(program.globals), 7)
+	expected := []u64{16, 8, 8, 0, 1, 8, 16}
+	for g, i in program.globals {
+		testing.expect_value(t, g.type, types.INT)
+		testing.expect_value(t, g.int_value, expected[i])
+	}
+}
+
+@(test)
+test_check_type_query_intrinsics_errors :: proc(t: ^testing.T) {
+	cases := []struct {
+		text: string,
+		needle: string,
+	}{
+		{`package main
+main :: proc() -> int {
+	return size_of(Missing)
+}`, "unknown type 'Missing' in size_of"},
+		{`package main
+main :: proc() -> int {
+	return align_of(1)
+}`, "'align_of' expects a type name"},
+		{`package main
+main :: proc() -> int {
+	return size_of()
+}`, "'size_of' expects exactly 1 argument, got 0"},
+		{`package main
+main :: proc() -> int {
+	return size_of(int, u8)
+}`, "'size_of' expects exactly 1 argument, got 2"},
+		{`package main
+main :: proc() -> int {
+	return align_of(int, u8)
+}`, "'align_of' expects exactly 1 argument, got 2"},
+		{`package main
+Point :: struct { x: int, y: u8 }
+main :: proc() -> int {
+	return offset_of(Point)
+}`, "'offset_of' expects exactly 2 arguments, got 1"},
+		{`package main
+Point :: struct { x: int, y: u8 }
+main :: proc() -> int {
+	return offset_of(Point, x, y)
+}`, "'offset_of' expects exactly 2 arguments, got 3"},
+		{`package main
+Point :: struct { x: int, y: u8 }
+main :: proc() -> int {
+	return offset_of(Point, z)
+}`, "struct 'Point' has no field 'z'"},
+		{`package main
+Point :: struct { x: int, y: u8 }
+main :: proc() -> int {
+	return offset_of(Point, "z")
+}`, "struct 'Point' has no field 'z'"},
+		{`package main
+main :: proc() -> int {
+	return offset_of(int, x)
+}`, "requires a struct type"},
+		{`package main
+Point :: struct { x: int, y: u8 }
+main :: proc() -> int {
+	return offset_of(Point, 1)
+}`, "expects a field name"},
+		{`package main
+N :: size_of(Missing)
+main :: proc() {}`, "unknown type 'Missing' in size_of"},
+		{`package main
+Point :: struct { x: int }
+N :: offset_of(Point, z)
+main :: proc() {}`, "struct 'Point' has no field 'z'"},
+		{`package main
+N :: offset_of(int, x)
+main :: proc() {}`, "requires a struct type"},
+	}
+	for tc in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, tc.text, &d)
+		testing.expect(t, !p_ok, tc.needle)
+		checked.destroy_program(&p)
+		found := false
+		for item in d.items {
+			if len(item.message) >= len(tc.needle) {
+				for i in 0 ..< len(item.message) - len(tc.needle) + 1 {
+					if item.message[i:i + len(tc.needle)] == tc.needle {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			testing.expectf(t, false, "missing diagnostic containing %q", tc.needle)
+		}
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}

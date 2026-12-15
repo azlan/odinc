@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 235 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 238 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -99,7 +99,9 @@ EOF
   parentheses, unary `-`, `!`, prefix address-of `&lvalue`, postfix dereference
   `expr^`, arithmetic `+ - * / %`, bitwise `& | ~` (XOR is `~`, matching Odin),
   comparisons `== != < <= > >=` (including pointer equality and float
-  comparisons), and short-circuiting `&& ||`.
+  comparisons), and short-circuiting `&& ||`. Compile-time type queries
+  `size_of(T)`, `align_of(T)`, and `offset_of(T, field)` work in expressions and
+  constants (field may be an identifier or string literal).
 - Floating point: decimal float literals (`1.5`, `1e3`, `1.5e-2`), `f32`/`f64`
   locals, globals, constants, struct/array fields and value parameters/returns
   using scalar SSE instructions. `f32`/`f64` are distinct widths; literals coerce

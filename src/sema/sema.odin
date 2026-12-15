@@ -128,6 +128,106 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 }
 
 @(private)
+type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
+	switch name {
+	case "int", "i32", "i64":
+		return types.INT, true
+	case "u8":
+		return types.U8, true
+	case "f32":
+		return types.F32, true
+	case "f64":
+		return types.F64, true
+	case "bool":
+		return types.BOOL, true
+	case "cstring":
+		return types.CSTRING, true
+	case "string":
+		return types.STRING, true
+	}
+	id := types.find_named(tt, name)
+	if id != types.INVALID {
+		return id, true
+	}
+	return types.INVALID, false
+}
+
+@(private)
+resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intrinsic: string) -> (types.ID, bool) {
+	if e == nil {
+		diag.add(diags, 0, "'%s' expects a type name", intrinsic)
+		return types.INVALID, false
+	}
+	if e.kind != .Ident {
+		diag.add(diags, e.pos, "'%s' expects a type name", intrinsic)
+		return types.INVALID, false
+	}
+	id, found := type_id_from_name(tt, e.name)
+	if !found {
+		diag.add(diags, e.pos, "unknown type '%s' in %s", e.name, intrinsic)
+		return types.INVALID, false
+	}
+	return id, true
+}
+
+@(private)
+eval_type_query_intrinsic :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List) -> (value: u64, ok: bool) {
+	switch e.name {
+	case "size_of", "align_of":
+		if len(e.args) != 1 {
+			diag.add(diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+			return 0, false
+		}
+		id, id_ok := resolve_type_arg(tt, e.args[0], diags, e.name)
+		if !id_ok {
+			return 0, false
+		}
+		if e.name == "size_of" {
+			return u64(types.size_of(tt, id)), true
+		}
+		return u64(types.align_of(tt, id)), true
+
+	case "offset_of":
+		if len(e.args) != 2 {
+			diag.add(diags, e.pos, "'offset_of' expects exactly 2 arguments, got %d", len(e.args))
+			return 0, false
+		}
+		id, id_ok := resolve_type_arg(tt, e.args[0], diags, e.name)
+		if !id_ok {
+			return 0, false
+		}
+		if types.kind_of(tt, id) != .Struct {
+			diag.add(diags, e.args[0].pos, "'offset_of' requires a struct type, got %s", type_name(tt, id))
+			return 0, false
+		}
+		field_expr := e.args[1]
+		field_name: string
+		if field_expr == nil {
+			diag.add(diags, e.pos, "'offset_of' expects a field name")
+			return 0, false
+		}
+		#partial switch field_expr.kind {
+		case .Ident:
+			field_name = field_expr.name
+		case .String_Literal:
+			field_name = string(field_expr.string_bytes)
+		case:
+			diag.add(diags, field_expr.pos, "'offset_of' expects a field name")
+			return 0, false
+		}
+		data := types.struct_data(tt, id)
+		for field in data.fields {
+			if field.name == field_name {
+				return u64(field.offset), true
+			}
+		}
+		diag.add(diags, field_expr.pos, "struct '%s' has no field '%s'", type_name(tt, id), field_name)
+		return 0, false
+	}
+	return 0, false
+}
+
+@(private)
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	#partial switch e.kind {
 	case .Int_Literal:
@@ -402,6 +502,13 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				value = f64(i64(arg_val.int_value))
 			}
 			return Const_Value{type = target_type, float_value = value}, true
+		}
+		if e.name == "size_of" || e.name == "align_of" || e.name == "offset_of" {
+			value, value_ok := eval_type_query_intrinsic(env.tt, e, env.diags)
+			if !value_ok {
+				return {}, false
+			}
+			return Const_Value{type = types.INT, int_value = value}, true
 		}
 		diag.add(env.diags, e.pos, "procedure calls are not allowed in constant expressions")
 		return {}, false
@@ -1291,6 +1398,18 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 
 	case .Call:
 		callee_index := find_proc(c.program, e.name)
+		if callee_index < 0 && (e.name == "size_of" || e.name == "align_of" || e.name == "offset_of") {
+			value, value_ok := eval_type_query_intrinsic(&c.program.types, e, c.diags)
+			if !value_ok {
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Int_Literal
+			out.type = types.INT
+			out.pos = e.pos
+			out.int_value = value
+			return out
+		}
 		if callee_index < 0 && e.name == "len" {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'len' expects exactly 1 argument, got %d", len(e.args))

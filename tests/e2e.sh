@@ -2236,6 +2236,30 @@ main :: proc() {
 	defer 1 + 2
 }'
 
+build_and_run compile_time_type_queries 42 'package main
+P :: struct { a: u8, b: int, c: bool }
+SIZE_P :: size_of(P)
+ALIGN_P :: align_of(P)
+OFF_B :: offset_of(P, b)
+main :: proc() -> int {
+	if size_of(int) != 8 { return 1 }
+	if size_of(u8) != 1 { return 2 }
+	if align_of(P) != 8 { return 3 }
+	if SIZE_P != 24 || ALIGN_P != 8 { return 4 }
+	if offset_of(P, a) != 0 { return 5 }
+	if offset_of(P, b) != 8 { return 6 }
+	if offset_of(P, "c") != 16 { return 7 }
+	if OFF_B != 8 { return 8 }
+	return 42
+}'
+
+expect_reject size_of_unknown_type "unknown type" 'package main
+main :: proc() { x := size_of(Nope) }'
+
+expect_reject offset_of_unknown_field "has no field" 'package main
+P :: struct { x: int }
+main :: proc() { x := offset_of(P, y) }'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
