@@ -3,6 +3,7 @@ package driver
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:time"
 import src "../source"
 import arena "../arena"
 import "../diag"
@@ -71,13 +72,12 @@ find_interpreter :: proc() -> string {
 
 // check_file runs lexing, parsing, package loading, and semantic checking
 // without generating code or linking.
-check_file :: proc(src_path, text: string) -> bool {
+check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	ar := arena.make()
 	old_alloc := context.allocator
 	context.allocator = arena.allocator(&ar)
 	defer {
 		context.allocator = old_alloc
-		arena.destroy(&ar)
 	}
 	file: src.File
 	src.file_init(&file, src_path, text)
@@ -102,7 +102,7 @@ check_file :: proc(src_path, text: string) -> bool {
 		return false
 	}
 
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags)
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings)
 	if !loaded_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -111,7 +111,7 @@ check_file :: proc(src_path, text: string) -> bool {
 		return false
 	}
 
-	program, checked_ok := sema.check(ast_file, &diags)
+	program, checked_ok := sema.check(ast_file, &diags, false, show_timings)
 	if !checked_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -126,13 +126,13 @@ check_file :: proc(src_path, text: string) -> bool {
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
-compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false) -> bool {
+compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false) -> bool {
+	t_total0 := time.tick_now()
 	ar := arena.make()
 	old_alloc := context.allocator
 	context.allocator = arena.allocator(&ar)
 	defer {
 		context.allocator = old_alloc
-		arena.destroy(&ar)
 	}
 	file: src.File
 	src.file_init(&file, src_path, text)
@@ -157,7 +157,11 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		return false
 	}
 
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags)
+	t_load0 := time.tick_now()
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings)
+	if show_timings {
+		fmt.eprintfln("timings: load packages %.1f ms", time.duration_milliseconds(time.tick_diff(t_load0, time.tick_now())))
+	}
 	if !loaded_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -205,7 +209,11 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		ast_file.procs = new_procs
 	}
 
-	program, checked_ok := sema.check(ast_file, &diags, true)
+	t_sema0 := time.tick_now()
+	program, checked_ok := sema.check(ast_file, &diags, true, show_timings)
+	if show_timings {
+		fmt.eprintfln("timings: sema %.1f ms", time.duration_milliseconds(time.tick_diff(t_sema0, time.tick_now())))
+	}
 	if !checked_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -252,7 +260,11 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			fmt.eprintln("odinc: could not locate the x86-64 ELF dynamic interpreter")
 			return false
 		}
+		t_emit0 := time.tick_now()
 		module = x64.emit_module(&program, false)
+		if show_timings {
+			fmt.eprintfln("timings: emit %.1f ms", time.duration_milliseconds(time.tick_diff(t_emit0, time.tick_now())))
+		}
 		defer delete(module.text)
 		defer delete(module.rodata)
 		defer delete(module.data)
@@ -287,6 +299,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			}
 		}
 
+		t_link0 := time.tick_now()
 		dynamic_image, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
 			text = module.text,
 			rodata = module.rodata,
@@ -300,6 +313,9 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			fmt.eprintfln("odinc: dynamic link failed: %v", dynamic_err)
 			return false
 		}
+		if show_timings {
+			fmt.eprintfln("timings: link %.1f ms", time.duration_milliseconds(time.tick_diff(t_link0, time.tick_now())))
+		}
 		link_err = .None
 		_ = link_err
 		image = dynamic_image
@@ -307,9 +323,16 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 
 	defer delete(image)
 	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
+	t_wr0 := time.tick_now()
 	if write_err := os.write_entire_file(out_path, image, perms); write_err != nil {
 		fmt.eprintfln("odinc: could not write '%s': %v", out_path, write_err)
 		return false
+	}
+	if show_timings {
+		fmt.eprintfln("timings: write %.1f ms", time.duration_milliseconds(time.tick_diff(t_wr0, time.tick_now())))
+	}
+	if show_timings {
+		fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
 	}
 	return true
 }

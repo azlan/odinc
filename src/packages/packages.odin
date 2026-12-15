@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 import "../ast"
 import "../diag"
@@ -17,26 +18,47 @@ foreign import libc "system:c"
 foreign libc {
 	pthread_create :: proc(thread: ^u64, attr: rawptr, start_routine: proc "c" (rawptr) -> rawptr, arg: rawptr) -> i32 ---
 	pthread_join   :: proc(thread: u64, retval: rawptr) -> i32 ---
+	memchr         :: proc(ptr: rawptr, value: i32, count: int) -> rawptr ---
+	pthread_mutex_init    :: proc(m: rawptr, attr: rawptr) -> i32 ---
+	pthread_mutex_destroy :: proc(m: rawptr) -> i32 ---
+	pthread_mutex_lock    :: proc(m: rawptr) -> i32 ---
+	pthread_mutex_unlock  :: proc(m: rawptr) -> i32 ---
+	pthread_cond_init      :: proc(c: rawptr, attr: rawptr) -> i32 ---
+	pthread_cond_destroy   :: proc(c: rawptr) -> i32 ---
+	pthread_cond_wait      :: proc(c: rawptr, m: rawptr) -> i32 ---
+	pthread_cond_broadcast :: proc(c: rawptr) -> i32 ---
 }
 
-Parse_File_Result :: struct {
-	parsed: ^ast.File,
-	loc:    ^File_Loc,
-	lex_ok: bool,
-	parse_ok: bool,
-	diags:  diag.List,
+Scanned_Import :: struct {
+	path:  string,
+	alias: string,
+	pos:   int,
 }
 
-Parse_Worker_Job :: struct {
-	paths:         []string,
-	datas:         [][]u8,
-	included:      []bool,
-	defined_names: map[string]bool,
-	results:       []Parse_File_Result,
-	worker_id:     int,
-	worker_count:  int,
+Pending_File :: struct {
+	loc:        ^File_Loc,
+	included:   bool,
+	imports:    [dynamic]Scanned_Import,
+	task_index: int,
+	parsed:     ^ast.File,
+	lex_ok:     bool,
+	parse_ok:   bool,
+	diags:      diag.List,
 }
 
+Pending_Task :: struct {
+	pkg_index:  int,
+	file_index: int,
+}
+
+Parse_Pool :: struct {
+	mutex_storage: [5]u64,
+	cond_storage:  [6]u64,
+	jobs:          [dynamic]Pending_Task,
+	packages:      []Package,
+	next_job:      int,
+	done:          bool,
+}
 
 Loaded :: struct {
 	// Owned source byte buffers for imported files (the main text is borrowed).
@@ -63,6 +85,11 @@ Package :: struct {
 	// Original top-level name -> name in the flattened program.
 	symbols: map[string]string,
 	scoped_names: map[string]bool,
+	// Deferred parsing data for imported packages.
+	pending:           [dynamic]Pending_File,
+	defined_names:     map[string]bool,
+	import_parent_loc: ^File_Loc,
+	import_parent_pos: int,
 }
 
 @(private)
@@ -99,6 +126,7 @@ Load_Context :: struct {
 	locs:       [dynamic]^File_Loc,
 	missing_member_positions: [dynamic]int,
 	owned_mangle_bytes: [dynamic][]u8,
+	parse_pool: ^Parse_Pool,
 	ok:         bool,
 }
 
@@ -115,7 +143,7 @@ destroy_loaded :: proc(l: ^Loaded) {
 // Mutates main_file in place: recursively loads imports, flattens all imported
 // declarations into main_file with mangled top-level names, rewrites qualified
 // and unqualified references, and moves ownership lists into main_file.
-load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List) -> (loaded: Loaded, ok: bool) {
+load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false) -> (loaded: Loaded, ok: bool) {
 	if main_file == nil {
 		diag.add(diags, 0, "cannot load packages for a missing main file")
 		return loaded, false
@@ -135,6 +163,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List)
 	}
 	main_dir := strings.clone(os.dir(main_abs), context.allocator)
 
+	reserve(&ctx.packages, 512)
 	main_files: [dynamic]^ast.File
 	append(&main_files, main_file)
 	append(&ctx.packages, Package{
@@ -145,8 +174,59 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List)
 	})
 	ctx.by_path[main_abs] = 0
 
-	if !load_package_imports(&ctx, 0) {
+	pool: Parse_Pool
+	pthread_mutex_init(rawptr(&pool.mutex_storage), nil)
+	pthread_cond_init(rawptr(&pool.cond_storage), nil)
+	ctx.parse_pool = &pool
+	parse_threads := make([]u64, 3)
+	defer delete(parse_threads)
+	parse_created := make([]bool, 3)
+	defer delete(parse_created)
+	for wi in 0 ..< 3 {
+		rc := pthread_create(&parse_threads[wi], nil, parse_pool_worker_entry, &pool)
+		if rc == 0 {
+			parse_created[wi] = true
+		}
+	}
+
+	t_load_start := time.tick_now()
+	if !discover_package(&ctx, 0) {
 		ctx.ok = false
+	}
+	t_discover_end := time.tick_now()
+	// Discovery complete: main joins the parse pool work until the queue is empty,
+	// then signals workers to finish.
+	for {
+		pthread_mutex_lock(rawptr(&pool.mutex_storage))
+		if pool.next_job < len(pool.jobs) {
+			task := pool.jobs[pool.next_job]
+			pool.next_job += 1
+			pkgs := pool.packages
+			pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+			parse_pending_file(&pkgs[task.pkg_index], task.file_index)
+			continue
+		}
+		pool.done = true
+		pthread_cond_broadcast(rawptr(&pool.cond_storage))
+		pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+		break
+	}
+	for wi in 0 ..< 3 {
+		if parse_created[wi] {
+			pthread_join(parse_threads[wi], nil)
+		}
+	}
+	pthread_mutex_destroy(rawptr(&pool.mutex_storage))
+	pthread_cond_destroy(rawptr(&pool.cond_storage))
+	delete(pool.jobs)
+	ctx.parse_pool = nil
+	if ctx.ok && !merge_pending_packages(&ctx) {
+		ctx.ok = false
+	}
+	t_parse_end := time.tick_now()
+	if show_timings {
+		fmt.eprintfln("timings:   packages discover %.1f ms", time.duration_milliseconds(time.tick_diff(t_load_start, t_discover_end)))
+		fmt.eprintfln("timings:   packages parse %.1f ms", time.duration_milliseconds(time.tick_diff(t_discover_end, t_parse_end)))
 	}
 
 	if !ctx.ok {
@@ -156,10 +236,18 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List)
 		return loaded, false
 	}
 
+	t_sym_start := time.tick_now()
 	build_symbols(&ctx)
 	flush_mangle_bytes(&ctx)
+	if show_timings {
+		fmt.eprintfln("timings:   packages symbols %.1f ms", time.duration_milliseconds(time.tick_diff(t_sym_start, time.tick_now())))
+	}
 	mangle_declarations(&ctx)
+	t_rw_start := time.tick_now()
 	rewrite_all_files(&ctx)
+	if show_timings {
+		fmt.eprintfln("timings:   packages rewrite %.1f ms", time.duration_milliseconds(time.tick_diff(t_rw_start, time.tick_now())))
+	}
 
 	if !ctx.ok {
 		// Rewriting failed. Mangled strings live in main_file.owned_bytes, so
@@ -168,7 +256,11 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List)
 		return loaded, false
 	}
 
+	t_mg_start := time.tick_now()
 	merge_into_main(&ctx)
+	if show_timings {
+		fmt.eprintfln("timings:   packages merge %.1f ms", time.duration_milliseconds(time.tick_diff(t_mg_start, time.tick_now())))
+	}
 	return loaded, true
 }
 
@@ -207,6 +299,14 @@ file_loc_of :: proc(ctx: ^Load_Context, file: ^ast.File) -> ^File_Loc {
 
 @(private)
 loc_position :: proc(loc: ^File_Loc, pos: int) -> (line, col: int) {
+	if len(loc.line_starts) == 0 {
+		append(&loc.line_starts, 0)
+		for i in 0 ..< len(loc.text) {
+			if loc.text[i] == '\n' {
+				append(&loc.line_starts, i + 1)
+			}
+		}
+	}
 	view := source.File{
 		path        = loc.path,
 		text        = loc.text,
@@ -254,6 +354,11 @@ destroy_context :: proc(ctx: ^Load_Context) {
 		delete(pkg.aliases)
 		delete(pkg.symbols)
 		if pkg.scoped_names != nil { delete(pkg.scoped_names) }
+		for &pf in pkg.pending {
+			delete(pf.imports)
+		}
+		delete(pkg.pending)
+		if pkg.defined_names != nil { delete(pkg.defined_names) }
 	}
 	delete(ctx.packages)
 	delete(ctx.by_path)
@@ -328,7 +433,13 @@ collection_root :: proc(ctx: ^Load_Context) -> (string, bool) {
 	}
 	ctx.root_checked = true
 	if env_root, found := os.lookup_env("ODIN_ROOT", context.allocator); found && env_root != "" {
-		ctx.root = env_root
+		abs_root, abs_ok := make_abs_path(env_root)
+		if abs_ok {
+			delete(env_root)
+			ctx.root = abs_root
+		} else {
+			ctx.root = env_root
+		}
 		ctx.root_found = true
 		return ctx.root, true
 	}
@@ -381,36 +492,30 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 				add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
 				return {}, false
 			}
-			defer delete(joined)
-			abs, ok := make_abs_path(joined)
-			if !ok {
-				add_at_loc(ctx, parent_loc, pos, "could not find imported package '%s'", import_path)
-				return {}, false
-			}
-			resolved = abs
+			resolved = joined
 			break
 		}
 	}
 	if resolved == "" && os.is_absolute_path(import_path) {
-		abs, ok := make_abs_path(import_path)
-		if !ok {
+		cleaned, cerr := os.clean_path(import_path, context.allocator)
+		if cerr != nil {
 			add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
 			return {}, false
 		}
-		resolved = abs
+		resolved = cleaned
 	} else if resolved == "" {
 		joined, jerr := os.join_path({parent_dir, import_path}, context.allocator)
 		if jerr != nil {
 			add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
 			return {}, false
 		}
-		abs, ok := make_abs_path(joined)
+		cleaned, cerr := os.clean_path(joined, context.allocator)
 		delete(joined)
-		if !ok {
+		if cerr != nil {
 			add_at_loc(ctx, parent_loc, pos, "could not resolve package import '%s'", import_path)
 			return {}, false
 		}
-		resolved = abs
+		resolved = cleaned
 	}
 	defer delete(resolved)
 
@@ -426,12 +531,7 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 		for fi in entries {
 			// Test-only files belong to `odin test`, not to normal imports of a package.
 			if fi.type == .Regular && strings.has_suffix(fi.name, ".odin") && !strings.has_suffix(fi.name, "_test.odin") && !filename_excludes(fi.name) {
-				abs, ok := make_abs_path(fi.fullpath)
-				if ok {
-					append(&odin_files, abs)
-				} else {
-					append(&odin_files, strings.clone(fi.fullpath, context.allocator))
-				}
+				append(&odin_files, strings.clone(fi.fullpath, context.allocator))
 			}
 		}
 		slice.sort(odin_files[:])
@@ -581,30 +681,291 @@ build_directive_excludes :: proc(text: string) -> bool {
 }
 
 @(private)
-load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
-	ctx.packages[pkg_index].state = .InProgress
-	if len(ctx.packages[pkg_index].files) == 0 {
-		// Package whose files are all excluded by build directives (e.g.
-		// the documentation-only base:intrinsics): load as an empty package.
-		ctx.packages[pkg_index].state = .Done
-		return true
-	}
+is_ident_start_char :: #force_inline proc(c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+}
 
-	ok := true
-	file_count := len(ctx.packages[pkg_index].files)
-	for file_idx in 0 ..< file_count {
-		file := ctx.packages[pkg_index].files[file_idx]
-		if file == nil {
+@(private)
+is_ident_continue_char :: #force_inline proc(c: u8) -> bool {
+	return is_ident_start_char(c) || (c >= '0' && c <= '9')
+}
+
+@(private)
+skip_import_space :: proc(text: string, p_in: int) -> int #no_bounds_check {
+	p := p_in
+	n := len(text)
+	for p < n {
+		c := text[p]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			p += 1
 			continue
 		}
-		parent_loc := file_loc_of(ctx, file)
-		for imp in file.imports {
-			target_idx, import_ok := load_import(ctx, pkg_index, imp, parent_loc)
-			if !import_ok {
+		if c == '/' && p + 1 < n && text[p + 1] == '/' {
+			p += 2
+			for p < n && text[p] != '\n' {
+				p += 1
+			}
+			continue
+		}
+		if c == '/' && p + 1 < n && text[p + 1] == '*' {
+			depth := 1
+			p += 2
+			for p < n && depth > 0 {
+				if p + 1 < n && text[p] == '/' && text[p + 1] == '*' {
+					depth += 1
+					p += 2
+				} else if p + 1 < n && text[p] == '*' && text[p + 1] == '/' {
+					depth -= 1
+					p += 2
+				} else {
+					p += 1
+				}
+			}
+			continue
+		}
+		break
+	}
+	return p
+}
+
+// Scans top-level package import declarations without a full parse.
+@(private)
+scan_source_meta :: proc(text: string, names: ^map[string]bool, imports: ^[dynamic]Scanned_Import) #no_bounds_check {
+	n := len(text)
+	base := uintptr(raw_data(text))
+	pos := 0
+	in_block := 0
+	in_raw := false
+	for pos < n {
+		line_start := pos
+		nl := memchr(rawptr(base + uintptr(pos)), 10, n - pos)
+		line_end := n
+		if nl != nil {
+			line_end = int(uintptr(nl) - base)
+		}
+		pos = line_end
+		if pos < n {
+			pos += 1
+		}
+		llen := line_end - line_start
+		if llen == 0 {
+			continue
+		}
+		line := text[line_start:line_end]
+		if in_raw {
+			for j in 0 ..< llen {
+				if line[j] == '`' {
+					in_raw = false
+					break
+				}
+			}
+			continue
+		}
+		if in_block > 0 {
+			j := 0
+			for j < llen {
+				c := line[j]
+				if c == '/' && j + 1 < llen && line[j+1] == '*' {
+					in_block += 1
+					j += 2
+					continue
+				}
+				if c == '*' && j + 1 < llen && line[j+1] == '/' {
+					in_block -= 1
+					j += 2
+					continue
+				}
+				j += 1
+			}
+			continue
+		}
+		c0 := line[0]
+		if (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' {
+			i := 1
+			for i < llen && is_ident_continue_char(line[i]) {
+				i += 1
+			}
+			j := i
+			for j < llen && (line[j] == ' ' || line[j] == '\t') {
+				j += 1
+			}
+			if j + 1 < llen && line[j] == ':' && line[j + 1] == ':' {
+				names^[line[:i]] = true
+			}
+		}
+		p := 0
+		for p < llen && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r') {
+			p += 1
+		}
+		for p < llen && line[p] == '@' {
+			p += 1
+			if p < llen && line[p] == '(' {
+				dp := 1
+				p += 1
+				for p < llen && dp > 0 {
+					if line[p] == '(' {
+						dp += 1
+					} else if line[p] == ')' {
+						dp -= 1
+					}
+					p += 1
+				}
+			} else {
+				p += 1
+				for p < llen && is_ident_continue_char(line[p]) {
+					p += 1
+				}
+			}
+			for p < llen && (line[p] == ' ' || line[p] == '\t') {
+				p += 1
+			}
+		}
+		if p + 6 <= llen && line[p] == 'i' && line[p+1] == 'm' && line[p+2] == 'p' && line[p+3] == 'o' && line[p+4] == 'r' && line[p+5] == 't' && (p + 6 == llen || !is_ident_continue_char(line[p+6])) {
+			q := p + 6
+			for q < llen && (line[q] == ' ' || line[q] == '\t') {
+				q += 1
+			}
+			alias := ""
+			if q < llen && is_ident_start_char(line[q]) {
+				as := q
+				q += 1
+				for q < llen && is_ident_continue_char(line[q]) {
+					q += 1
+				}
+				alias = line[as:q]
+				for q < llen && (line[q] == ' ' || line[q] == '\t') {
+					q += 1
+				}
+			}
+			if q < llen && (line[q] == '"' || line[q] == '`') {
+				quote := line[q]
+				q += 1
+				ps := q
+				for q < llen && line[q] != quote {
+					if quote == '"' && line[q] == '\\' {
+						q += 2
+						continue
+					}
+					q += 1
+				}
+				if q < llen {
+					append(imports, Scanned_Import{path = line[ps:q], alias = alias, pos = line_start + p})
+				}
+			}
+		}
+		if memchr(rawptr(base + uintptr(line_start)), '/', llen) == nil && memchr(rawptr(base + uintptr(line_start)), '`', llen) == nil {
+			continue
+		}
+		j := 0
+		in_dq := false
+		in_sq := false
+		for j < llen {
+			c := line[j]
+			if in_dq {
+				if c == '\\' {
+					j += 2
+					continue
+				}
+				if c == '"' {
+					in_dq = false
+				}
+				j += 1
+				continue
+			}
+			if in_sq {
+				if c == '\\' {
+					j += 2
+					continue
+				}
+				if c == '\'' {
+					in_sq = false
+				}
+				j += 1
+				continue
+			}
+			if c == '/' && j + 1 < llen {
+				if line[j+1] == '/' {
+					break
+				}
+				if line[j+1] == '*' {
+					in_block = 1
+					j += 2
+					continue
+				}
+			}
+			if c == '"' {
+				in_dq = true
+				j += 1
+				continue
+			}
+			if c == '\'' {
+				in_sq = true
+				j += 1
+				continue
+			}
+			if c == '`' {
+				j += 1
+				for j < llen && line[j] != '`' {
+					j += 1
+				}
+				if j < llen {
+					j += 1
+					continue
+				}
+				in_raw = true
+				break
+			}
+			j += 1
+		}
+	}
+}
+
+@(private)
+prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]string, parent_loc: ^File_Loc, pos: int, import_path: string) -> bool {
+	ctx.packages[idx].defined_names = make(map[string]bool)
+	ctx.packages[idx].import_parent_loc = parent_loc
+	ctx.packages[idx].import_parent_pos = pos
+	for fi in 0 ..< len(paths) {
+		file_path := paths[fi]
+		data, read_err := os.read_entire_file(file_path, context.allocator)
+		if read_err != nil {
+			add_at_loc(ctx, parent_loc, pos, "could not read imported file '%s': %s", import_path, os.error_string(read_err))
+			delete(file_path)
+			for rj in fi + 1 ..< len(paths) {
+				delete(paths[rj])
+			}
+			return false
+		}
+		append(&ctx.loaded.texts, data)
+		loc := new(File_Loc)
+		loc.path = file_path
+		loc.text = string(data)
+		append(&ctx.locs, loc)
+		pf: Pending_File
+		pf.loc = loc
+		pf.task_index = -1
+		if !build_directive_excludes(loc.text) {
+			pf.included = true
+			scan_source_meta(loc.text, &ctx.packages[idx].defined_names, &pf.imports)
+		}
+		append(&ctx.packages[idx].pending, pf)
+	}
+	return true
+}
+
+@(private)
+discover_package :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
+	ctx.packages[pkg_index].state = .InProgress
+	ok := true
+	if pkg_index == 0 {
+		file_count := len(ctx.main_file.imports)
+		for ii in 0 ..< file_count {
+			imp := ctx.main_file.imports[ii]
+			target_idx, imp_ok := discover_import(ctx, 0, imp.path, imp.pos, nil)
+			if !imp_ok {
 				ok = false
 				continue
 			}
-
 			alias := imp.alias
 			if alias == "" {
 				base_start := len(imp.path)
@@ -614,24 +975,66 @@ load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 				alias = strings.clone(imp.path[base_start:], context.allocator)
 			}
 			if alias == "" {
-				add_at_loc(ctx, parent_loc, imp.pos, "imported package '%s' has no package name", imp.path)
+				add_at_loc(ctx, nil, imp.pos, "imported package '%s' has no package name", imp.path)
 				ok = false
 				continue
 			}
-
-			pkg := &ctx.packages[pkg_index]
-			if existing, exists := pkg.aliases[alias]; exists {
+			if ctx.packages[pkg_index].aliases == nil {
+				ctx.packages[pkg_index].aliases = make(map[string]int)
+			}
+			if existing, exists := ctx.packages[pkg_index].aliases[alias]; exists {
 				if existing == target_idx {
 					continue
 				}
-				add_at_loc(ctx, parent_loc, imp.pos, "duplicate import alias '%s'", alias)
+				add_at_loc(ctx, nil, imp.pos, "duplicate import alias '%s'", alias)
 				ok = false
 				continue
 			}
-			pkg.aliases[alias] = target_idx
+			ctx.packages[pkg_index].aliases[alias] = target_idx
+		}
+	} else {
+		file_count := len(ctx.packages[pkg_index].pending)
+		for fi in 0 ..< file_count {
+			if !ctx.packages[pkg_index].pending[fi].included {
+				continue
+			}
+			loc := ctx.packages[pkg_index].pending[fi].loc
+			imp_count := len(ctx.packages[pkg_index].pending[fi].imports)
+			for ii in 0 ..< imp_count {
+				imp := ctx.packages[pkg_index].pending[fi].imports[ii]
+				target_idx, imp_ok := discover_import(ctx, pkg_index, imp.path, imp.pos, loc)
+				if !imp_ok {
+					ok = false
+					continue
+				}
+				alias := imp.alias
+				if alias == "" {
+					base_start := len(imp.path)
+					for base_start > 0 && imp.path[base_start - 1] != '/' && imp.path[base_start - 1] != ':' {
+						base_start -= 1
+					}
+					alias = strings.clone(imp.path[base_start:], context.allocator)
+				}
+				if alias == "" {
+					add_at_loc(ctx, loc, imp.pos, "imported package '%s' has no package name", imp.path)
+					ok = false
+					continue
+				}
+				if ctx.packages[pkg_index].aliases == nil {
+					ctx.packages[pkg_index].aliases = make(map[string]int)
+				}
+				if existing, exists := ctx.packages[pkg_index].aliases[alias]; exists {
+					if existing == target_idx {
+						continue
+					}
+					add_at_loc(ctx, loc, imp.pos, "duplicate import alias '%s'", alias)
+					ok = false
+					continue
+				}
+				ctx.packages[pkg_index].aliases[alias] = target_idx
+			}
 		}
 	}
-
 	if ok {
 		ctx.packages[pkg_index].state = .Done
 	} else {
@@ -640,117 +1043,16 @@ load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 	return ok
 }
 
-scan_defined_names :: proc(text: string, names: ^map[string]bool) #no_bounds_check {
-	tlen := len(text)
-	p := 0
-	for p < tlen {
-		line_start := p
-		for p < tlen && text[p] != '\n' {
-			p += 1
-		}
-		line := text[line_start:p]
-		p += 1
-		llen := len(line)
-		if llen == 0 {
-			continue
-		}
-		c0 := line[0]
-		is_alpha := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
-		if !is_alpha {
-			continue
-		}
-		i := 1
-		for i < llen {
-			ch := line[i]
-			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
-				i += 1
-			} else {
-				break
-			}
-		}
-		j := i
-		for j < llen && (line[j] == ' ' || line[j] == '\t') {
-			j += 1
-		}
-		if j + 1 < llen && line[j] == ':' && line[j + 1] == ':' {
-			names^[line[:i]] = true
-		}
-	}
-}
-
 @(private)
-parse_one_import_file :: proc(job: ^Parse_Worker_Job, fi: int) {
-	file_path := job.paths[fi]
-	data := job.datas[fi]
-	res := &job.results[fi]
-	src: source.File
-	source.file_init(&src, file_path, string(data))
-	tokens := lexer.lex_all(&src, &res.diags)
-	res.lex_ok = len(res.diags.items) == 0
-	if res.lex_ok {
-		parsed, parse_ok := parser.parse_with_defined(&src, tokens, &res.diags, job.defined_names)
-		res.parsed = parsed
-		res.parse_ok = parse_ok
-		if !parse_ok && len(res.diags.items) == 0 {
-			diag.add(&res.diags, 0, "failed to parse imported file")
-		}
-	}
-	for &item in res.diags.items {
-		line, col := source.location(&src, item.pos)
-		item.file = strings.clone(file_path, context.allocator)
-		item.line = line
-		item.col = col
-	}
-	delete(tokens)
-	loc := new(File_Loc)
-	loc.path = strings.clone(file_path, context.allocator)
-	loc.text = string(data)
-	loc.line_starts = src.line_starts
-	src.line_starts = nil
-	source.file_destroy(&src)
-	res.loc = loc
-}
-
-@(private)
-parse_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
-	context = runtime.default_context()
-	ar := new(arena.Arena)
-	context.allocator = arena.allocator(ar)
-	job := cast(^Parse_Worker_Job)arg
-	for fi := job.worker_id; fi < len(job.paths); fi += job.worker_count {
-		if job.included[fi] {
-			parse_one_import_file(job, fi)
-		}
-	}
-	return nil
-}
-
-@(private)
-cleanup_parse_results :: proc(results: []Parse_File_Result, start: int) {
-	for i in start ..< len(results) {
-		r := &results[i]
-		diag.destroy(&r.diags)
-		if r.parsed != nil {
-			ast.destroy_file(r.parsed)
-			r.parsed = nil
-		}
-		if r.loc != nil {
-			destroy_file_loc(r.loc)
-			free(r.loc)
-			r.loc = nil
-		}
-	}
-}
-
-load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, parent_loc: ^File_Loc) -> (int, bool) {
+discover_import :: proc(ctx: ^Load_Context, parent_idx: int, import_path: string, pos: int, parent_loc: ^File_Loc) -> (int, bool) {
 	parent_dir := ctx.packages[parent_idx].dir
-	cacheable := strings.has_prefix(imp.path, "core:") || strings.has_prefix(imp.path, "base:")
+	cacheable := strings.has_prefix(import_path, "core:") || strings.has_prefix(import_path, "base:")
 	if cacheable && ctx.spec_cache != nil {
-		if cached_key, cached_ok := ctx.spec_cache[imp.path]; cached_ok {
+		if cached_key, cached_ok := ctx.spec_cache[import_path]; cached_ok {
 			if existing_idx, exists := ctx.by_path[cached_key]; exists {
 				state := ctx.packages[existing_idx].state
 				if state == .InProgress {
-					add_at_loc(ctx, parent_loc, imp.pos, "import cycle detected involving '%s'", cached_key)
+					add_at_loc(ctx, parent_loc, pos, "import cycle detected involving '%s'", cached_key)
 					return existing_idx, false
 				}
 				if state == .Failed {
@@ -760,7 +1062,7 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 			}
 		}
 	}
-	target, resolve_ok := resolve_import_target(ctx, parent_loc, parent_dir, imp.path, imp.pos)
+	target, resolve_ok := resolve_import_target(ctx, parent_loc, parent_dir, import_path, pos)
 	if !resolve_ok {
 		return 0, false
 	}
@@ -769,8 +1071,8 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 		if ctx.spec_cache == nil {
 			ctx.spec_cache = make(map[string]string)
 		}
-		if _, exists_sc := ctx.spec_cache[imp.path]; !exists_sc {
-			ctx.spec_cache[strings.clone(imp.path, context.allocator)] = strings.clone(target.key, context.allocator)
+		if _, exists_sc := ctx.spec_cache[import_path]; !exists_sc {
+			ctx.spec_cache[strings.clone(import_path, context.allocator)] = strings.clone(target.key, context.allocator)
 		}
 	}
 
@@ -778,7 +1080,7 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 	if existing_idx, exists := ctx.by_path[target_path]; exists {
 		state := ctx.packages[existing_idx].state
 		if state == .InProgress {
-			add_at_loc(ctx, parent_loc, imp.pos, "import cycle detected involving '%s'", target_path)
+			add_at_loc(ctx, parent_loc, pos, "import cycle detected involving '%s'", target_path)
 			return existing_idx, false
 		}
 		if state == .Failed {
@@ -804,162 +1106,147 @@ load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl, p
 	ctx.by_path[key_copy] = idx
 
 	if strings.has_suffix(target_path, "/base/builtin") {
-		// Documentation-only package: load as empty (compiler provides builtins).
 		ctx.packages[idx].state = .Done
 		return idx, true
 	}
 
-	expected_name := ""
-	have_expected_name := false
-	paths := files_copy
-	defer {
-		for p in paths {
-			delete(p)
-		}
-		delete(paths)
+	if !prepare_package_files(ctx, idx, files_copy, parent_loc, pos, import_path) {
+		delete(files_copy)
+		ctx.packages[idx].state = .Failed
+		return idx, false
 	}
-
-	pkg_defined_names := make(map[string]bool)
-	defer delete(pkg_defined_names)
-	cached_datas := make([][]u8, len(paths))
-	defer delete(cached_datas)
-	included := make([]bool, len(paths))
-	defer delete(included)
-	{
-		for scan_path, si_p in paths {
-			scan_data, scan_err := os.read_entire_file(scan_path, context.allocator)
-			if scan_err != nil {
-				continue
-			}
-			cached_datas[si_p] = scan_data
-		}
-		for scan_data, si_p in cached_datas {
-			if scan_data == nil {
-				continue
-			}
-			if !build_directive_excludes(string(scan_data)) {
-				included[si_p] = true
-				scan_defined_names(string(scan_data), &pkg_defined_names)
-			}
-		}
-	}
-
-	for file_path, fi_p in paths {
-		_ = file_path
-		if cached_datas[fi_p] == nil {
-			add_at_loc(ctx, parent_loc, imp.pos, "could not read imported file '%s': %s", imp.path, os.error_string(.Not_Exist))
-			ctx.packages[idx].state = .Failed
-			return idx, false
-		}
-		append(&ctx.loaded.texts, cached_datas[fi_p])
-	}
-
-	results := make([]Parse_File_Result, len(paths))
-	defer delete(results)
-	n_included := 0
-	for b_inc in included {
-		if b_inc {
-			n_included += 1
-		}
-	}
-	n_workers := 1
-	if n_included > 1 {
-		n_workers = 8
-		if n_workers > n_included {
-			n_workers = n_included
-		}
-	}
-	if n_workers <= 1 {
-		job := Parse_Worker_Job{
-			paths = paths[:],
-			datas = cached_datas,
-			included = included,
-			defined_names = pkg_defined_names,
-			results = results,
-			worker_id = 0,
-			worker_count = 1,
-		}
-		for fi in 0 ..< len(paths) {
-			if included[fi] {
-				parse_one_import_file(&job, fi)
-			}
-		}
-	} else {
-		threads := make([]u64, n_workers)
-		defer delete(threads)
-		created := make([]bool, n_workers)
-		defer delete(created)
-		jobs := make([]Parse_Worker_Job, n_workers)
-		defer delete(jobs)
-		for wi in 0 ..< n_workers {
-			jobs[wi] = Parse_Worker_Job{
-				paths = paths[:],
-				datas = cached_datas,
-				included = included,
-				defined_names = pkg_defined_names,
-				results = results,
-				worker_id = wi,
-				worker_count = n_workers,
-			}
-			rc := pthread_create(&threads[wi], nil, parse_worker_entry, &jobs[wi])
-			if rc == 0 {
-				created[wi] = true
-			} else {
-				parse_worker_entry(&jobs[wi])
-			}
-		}
-		for wi in 0 ..< n_workers {
-			if created[wi] {
-				pthread_join(threads[wi], nil)
-			}
-		}
-	}
-
-	for fi_p in 0 ..< len(paths) {
-		res := &results[fi_p]
-		if !included[fi_p] {
-			diag.destroy(&res.diags)
-			continue
-		}
-		parsed := res.parsed
-		parsed_loc := res.loc
-		if !res.lex_ok || !res.parse_ok {
-			for item in res.diags.items {
-				append(&ctx.diags.items, item)
-			}
-			delete(res.diags.items)
-			res.diags.items = nil
-			res.parsed = nil
-			res.loc = nil
-			cleanup_parse_results(results, fi_p)
-			ctx.packages[idx].state = .Failed
-			return idx, false
-		}
-		for item in res.diags.items {
-			append(&ctx.diags.items, item)
-		}
-		delete(res.diags.items)
-		res.diags.items = nil
-		if !have_expected_name {
-			expected_name = parsed.package_name
-			have_expected_name = true
-		} else if parsed.package_name != expected_name {
-			add_at_loc(ctx, parent_loc, imp.pos, "package name mismatch in '%s': expected '%s', got '%s'", key_copy, expected_name, parsed.package_name)
-			res.parsed = nil
-			res.loc = nil
-			cleanup_parse_results(results, fi_p)
-			ctx.packages[idx].state = .Failed
-			return idx, false
-		}
-		append(&ctx.packages[idx].files, parsed)
-		ctx.file_locs[parsed] = parsed_loc
-		append(&ctx.locs, parsed_loc)
-	}
-
-	if !load_package_imports(ctx, idx) {
+	delete(files_copy)
+	publish_pending_package(ctx, idx)
+	if !discover_package(ctx, idx) {
 		return idx, false
 	}
 	return idx, true
+}
+
+@(private)
+publish_pending_package :: proc(ctx: ^Load_Context, pkg_index: int) {
+	pool := ctx.parse_pool
+	if pool == nil {
+		return
+	}
+	pthread_mutex_lock(rawptr(&pool.mutex_storage))
+	pool.packages = ctx.packages[:]
+	for fi in 0 ..< len(ctx.packages[pkg_index].pending) {
+		if ctx.packages[pkg_index].pending[fi].included {
+			append(&pool.jobs, Pending_Task{pkg_index = pkg_index, file_index = fi})
+		}
+	}
+	pthread_cond_broadcast(rawptr(&pool.cond_storage))
+	pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+}
+
+@(private)
+parse_pending_file :: proc(pkg: ^Package, fi: int) {
+	pf := &pkg.pending[fi]
+	loc := pf.loc
+	src: source.File
+	source.file_init(&src, loc.path, loc.text)
+	tokens := lexer.lex_all(&src, &pf.diags)
+	pf.lex_ok = len(pf.diags.items) == 0
+	if pf.lex_ok {
+		parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names)
+		pf.parsed = parsed
+		pf.parse_ok = parse_ok
+		if !parse_ok && len(pf.diags.items) == 0 {
+			diag.add(&pf.diags, 0, "failed to parse imported file")
+		}
+	}
+	for &item in pf.diags.items {
+		line, col := source.location(&src, item.pos)
+		item.file = strings.clone(loc.path, context.allocator)
+		item.line = line
+		item.col = col
+	}
+	delete(tokens)
+	loc.line_starts = src.line_starts
+	src.line_starts = nil
+}
+
+@(private)
+parse_pool_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
+	context = runtime.default_context()
+	ar := new(arena.Arena)
+	context.allocator = arena.allocator(ar)
+	pool := cast(^Parse_Pool)arg
+	for {
+		pthread_mutex_lock(rawptr(&pool.mutex_storage))
+		for !pool.done && pool.next_job >= len(pool.jobs) {
+			pthread_cond_wait(rawptr(&pool.cond_storage), rawptr(&pool.mutex_storage))
+		}
+		if pool.next_job >= len(pool.jobs) && pool.done {
+			pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+			break
+		}
+		task := pool.jobs[pool.next_job]
+		pool.next_job += 1
+		pkgs := pool.packages
+		pthread_mutex_unlock(rawptr(&pool.mutex_storage))
+		parse_pending_file(&pkgs[task.pkg_index], task.file_index)
+	}
+	return nil
+}
+
+@(private)
+cleanup_pending_after :: proc(ctx: ^Load_Context, start_pi: int, start_fi: int) {
+	for pi in start_pi ..< len(ctx.packages) {
+		fi_start := start_fi if pi == start_pi else 0
+		for fi in fi_start ..< len(ctx.packages[pi].pending) {
+			pf := &ctx.packages[pi].pending[fi]
+			diag.destroy(&pf.diags)
+			if pf.parsed != nil {
+				ast.destroy_file(pf.parsed)
+				pf.parsed = nil
+			}
+		}
+	}
+}
+
+@(private)
+merge_pending_packages :: proc(ctx: ^Load_Context) -> bool {
+	for pi in 1 ..< len(ctx.packages) {
+		expected_name := ""
+		have_expected_name := false
+		for fi in 0 ..< len(ctx.packages[pi].pending) {
+			if !ctx.packages[pi].pending[fi].included {
+				continue
+			}
+			pf := &ctx.packages[pi].pending[fi]
+			for item in pf.diags.items {
+				append(&ctx.diags.items, item)
+			}
+			delete(pf.diags.items)
+			pf.diags.items = nil
+			if !pf.lex_ok || !pf.parse_ok {
+				if pf.parsed != nil {
+					ast.destroy_file(pf.parsed)
+					pf.parsed = nil
+				}
+				cleanup_pending_after(ctx, pi, fi + 1)
+				ctx.packages[pi].state = .Failed
+				return false
+			}
+			parsed := pf.parsed
+			pf.parsed = nil
+			if !have_expected_name {
+				expected_name = parsed.package_name
+				have_expected_name = true
+			} else if parsed.package_name != expected_name {
+				add_at_loc(ctx, ctx.packages[pi].import_parent_loc, ctx.packages[pi].import_parent_pos, "package name mismatch in '%s': expected '%s', got '%s'", ctx.packages[pi].path, expected_name, parsed.package_name)
+				ast.destroy_file(parsed)
+				cleanup_pending_after(ctx, pi, fi + 1)
+				ctx.packages[pi].state = .Failed
+				return false
+			}
+			append(&ctx.packages[pi].files, parsed)
+			ctx.file_locs[parsed] = pf.loc
+		}
+	}
+	return true
 }
 
 @(private)
@@ -1557,11 +1844,7 @@ Rewrite_Worker_Job :: struct {
 }
 
 @(private)
-rewrite_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
-	context = runtime.default_context()
-	ar := new(arena.Arena)
-	context.allocator = arena.allocator(ar)
-	job := cast(^Rewrite_Worker_Job)arg
+rewrite_worker_run :: proc(job: ^Rewrite_Worker_Job) {
 	wc := job.base_ctx^
 	wc.rewrite_file_idx = -1
 	wc.types_seen = make(map[^ast.Type_Expr]bool)
@@ -1578,6 +1861,14 @@ rewrite_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
 	st.diags = local_diags
 	st.missing = wc.missing_member_positions
 	delete(wc.types_seen)
+}
+
+@(private)
+rewrite_worker_entry :: proc "c" (arg: rawptr) -> rawptr {
+	context = runtime.default_context()
+	ar := new(arena.Arena)
+	context.allocator = arena.allocator(ar)
+	rewrite_worker_run(cast(^Rewrite_Worker_Job)arg)
 	return nil
 }
 
@@ -1599,35 +1890,45 @@ rewrite_all_files :: proc(ctx: ^Load_Context) {
 	}
 	n_workers := 1
 	if n_tasks > 1 {
-		n_workers = 8
+		n_workers = 4
 		if n_workers > n_tasks {
 			n_workers = n_tasks
 		}
 	}
-	threads := make([]u64, n_workers)
+	threads := make([]u64, n_workers - 1 if n_workers > 1 else 0)
 	defer delete(threads)
-	created := make([]bool, n_workers)
+	created := make([]bool, n_workers - 1 if n_workers > 1 else 0)
 	defer delete(created)
 	states := make([]Rewrite_Worker_State, n_workers)
 	defer delete(states)
 	jobs := make([]Rewrite_Worker_Job, n_workers)
 	defer delete(jobs)
-	for wi in 0 ..< n_workers {
-		jobs[wi] = Rewrite_Worker_Job{
+	n_threads := n_workers - 1
+	for wi in 0 ..< n_threads {
+		worker_id := wi + 1
+		jobs[worker_id] = Rewrite_Worker_Job{
 			base_ctx = ctx,
 			tasks = tasks[:],
-			worker_id = wi,
+			worker_id = worker_id,
 			worker_count = n_workers,
-			state = &states[wi],
+			state = &states[worker_id],
 		}
-		rc := pthread_create(&threads[wi], nil, rewrite_worker_entry, &jobs[wi])
+		rc := pthread_create(&threads[wi], nil, rewrite_worker_entry, &jobs[worker_id])
 		if rc == 0 {
 			created[wi] = true
 		} else {
-			rewrite_worker_entry(&jobs[wi])
+			rewrite_worker_entry(&jobs[worker_id])
 		}
 	}
-	for wi in 0 ..< n_workers {
+	jobs[0] = Rewrite_Worker_Job{
+		base_ctx = ctx,
+		tasks = tasks[:],
+		worker_id = 0,
+		worker_count = n_workers,
+		state = &states[0],
+	}
+	rewrite_worker_run(&jobs[0])
+	for wi in 0 ..< n_threads {
 		if created[wi] {
 			pthread_join(threads[wi], nil)
 		}

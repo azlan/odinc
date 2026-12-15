@@ -230,6 +230,7 @@ Proc :: struct {
 	asm_body: string,
 	asm_ins: []Asm_Map,
 	asm_outs: []Asm_Map,
+	poly_names: []string,
 }
 
 Asm_Map :: struct {
@@ -268,6 +269,9 @@ File :: struct {
 	// Ownership lists for nodes allocated by the parser.
 	stmts_owned: []^Stmt,
 	types_owned: []^Type_Expr,
+	expr_chunks: [][]Expr,
+	stmt_chunks: [][]Stmt,
+	type_chunks: [][]Type_Expr,
 	owned_bytes: [][]u8,
 	missing_member_nodes: []int,
 }
@@ -288,7 +292,6 @@ destroy_expr :: proc(e: ^Expr) {
 	destroy_expr(e.right)
 	destroy_expr(e.low)
 	destroy_expr(e.high)
-	free(e)
 }
 
 destroy_stmts :: proc(stmts: []^Stmt) {
@@ -323,7 +326,6 @@ destroy_stmts :: proc(stmts: []^Stmt) {
 			delete(c.body)
 		}
 		delete(s.cases)
-		free(s)
 	}
 }
 
@@ -348,13 +350,25 @@ destroy_file :: proc(f: ^File) {
 			delete(te.anon_variants)
 		}
 		delete(te.type_args)
-		free(te)
 	}
 	delete(f.types_owned)
+	for chunk in f.expr_chunks {
+		delete(chunk)
+	}
+	delete(f.expr_chunks)
+	for chunk in f.stmt_chunks {
+		delete(chunk)
+	}
+	delete(f.stmt_chunks)
+	for chunk in f.type_chunks {
+		delete(chunk)
+	}
+	delete(f.type_chunks)
 	for &pd in f.procs {
 		delete(pd.params)
 		delete(pd.returns)
 		delete(pd.body)
+		delete(pd.poly_names)
 	}
 	delete(f.procs)
 	for &cd in f.consts {

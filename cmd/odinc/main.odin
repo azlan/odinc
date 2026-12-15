@@ -41,6 +41,7 @@ main :: proc() {
 	case "build":
 		src_path := ""
 		out_path := "a.out"
+		show_timings := false
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -51,6 +52,9 @@ main :: proc() {
 				}
 				out_path = args[i + 1]
 				i += 2
+			} else if arg == "-show-timings" {
+				show_timings = true
+				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
 				os.exit(2)
@@ -75,13 +79,14 @@ main :: proc() {
 		}
 		defer delete(data)
 
-		if !driver.compile_and_link(src_path, string(data), out_path) {
+		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings) {
 			os.exit(1)
 		}
 
 	case "test":
 		src_path := ""
 		out_path := "odinc_test_bin"
+		show_timings := false
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -92,6 +97,9 @@ main :: proc() {
 				}
 				out_path = args[i + 1]
 				i += 2
+			} else if arg == "-show-timings" {
+				show_timings = true
+				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
 				os.exit(2)
@@ -114,7 +122,7 @@ main :: proc() {
 			os.exit(1)
 		}
 		defer delete(data)
-		if !driver.compile_and_link(src_path, string(data), out_path, true) {
+		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings) {
 			os.exit(1)
 		}
 		{
@@ -128,18 +136,36 @@ main :: proc() {
 		}
 
 	case "check":
-		if len(args) != 3 {
+		src_path := ""
+		show_timings := false
+		i := 2
+		for i < len(args) {
+			arg := args[i]
+			if arg == "-show-timings" {
+				show_timings = true
+				i += 1
+			} else if len(arg) > 0 && arg[0] == '-' {
+				fmt.eprintfln("odinc: unknown option %q", arg)
+				os.exit(2)
+			} else if src_path == "" {
+				src_path = arg
+				i += 1
+			} else {
+				fmt.eprintln("odinc: multiple input files are not supported yet")
+				os.exit(2)
+			}
+		}
+		if src_path == "" {
 			fmt.eprintln("odinc: usage: odinc check <file.odin>")
 			os.exit(2)
 		}
-		src_path := args[2]
 		data, read_err := os.read_entire_file(src_path, context.allocator)
 		if read_err != nil {
 			fmt.eprintfln("odinc: could not read '%s': %v", src_path, read_err)
 			os.exit(1)
 		}
 		defer delete(data)
-		if !driver.check_file(src_path, string(data)) {
+		if !driver.check_file(src_path, string(data), show_timings) {
 			os.exit(1)
 		}
 

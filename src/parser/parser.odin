@@ -15,6 +15,15 @@ Parser :: struct {
 	failed: bool,
 	owned_stmts: [dynamic]^ast.Stmt,
 	owned_types: [dynamic]^ast.Type_Expr,
+	expr_chunks: [dynamic][]ast.Expr,
+	expr_cur: []ast.Expr,
+	expr_idx: int,
+	stmt_chunks: [dynamic][]ast.Stmt,
+	stmt_cur: []ast.Stmt,
+	stmt_idx: int,
+	type_chunks: [dynamic][]ast.Type_Expr,
+	type_cur: []ast.Type_Expr,
+	type_idx: int,
 	owned_bytes: [dynamic][]u8,
 	range_counter: int,
 	iter_counter: int,
@@ -163,8 +172,47 @@ text_of :: #force_inline proc(file: ^source.File, tok: lexer.Token) -> string #n
 }
 
 @(private)
+alloc_expr :: proc(p: ^Parser) -> ^ast.Expr #no_bounds_check {
+	if p.expr_idx >= len(p.expr_cur) {
+		chunk := make([]ast.Expr, 128)
+		p.expr_cur = chunk
+		p.expr_idx = 0
+		append(&p.expr_chunks, chunk)
+	}
+	idx := p.expr_idx
+	p.expr_idx += 1
+	return &p.expr_cur[idx]
+}
+
+@(private)
+alloc_stmt_node :: proc(p: ^Parser) -> ^ast.Stmt #no_bounds_check {
+	if p.stmt_idx >= len(p.stmt_cur) {
+		chunk := make([]ast.Stmt, 64)
+		p.stmt_cur = chunk
+		p.stmt_idx = 0
+		append(&p.stmt_chunks, chunk)
+	}
+	idx := p.stmt_idx
+	p.stmt_idx += 1
+	return &p.stmt_cur[idx]
+}
+
+@(private)
+alloc_type_node :: proc(p: ^Parser) -> ^ast.Type_Expr #no_bounds_check {
+	if p.type_idx >= len(p.type_cur) {
+		chunk := make([]ast.Type_Expr, 128)
+		p.type_cur = chunk
+		p.type_idx = 0
+		append(&p.type_chunks, chunk)
+	}
+	idx := p.type_idx
+	p.type_idx += 1
+	return &p.type_cur[idx]
+}
+
+@(private)
 new_stmt :: proc(p: ^Parser, kind: ast.Stmt_Kind, pos: int) -> ^ast.Stmt #no_bounds_check {
-	s := new(ast.Stmt)
+	s := alloc_stmt_node(p)
 	s.kind = kind
 	s.pos = pos
 	append(&p.owned_stmts, s)
@@ -173,7 +221,7 @@ new_stmt :: proc(p: ^Parser, kind: ast.Stmt_Kind, pos: int) -> ^ast.Stmt #no_bou
 
 @(private)
 new_type_expr :: proc(p: ^Parser, kind: ast.Type_Expr_Kind, pos: int) -> ^ast.Type_Expr #no_bounds_check {
-	te := new(ast.Type_Expr)
+	te := alloc_type_node(p)
 	te.kind = kind
 	te.pos = pos
 	append(&p.owned_types, te)
@@ -1516,6 +1564,9 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 		f.imports = imports[:]
 		f.stmts_owned = p.owned_stmts[:]
 		f.types_owned = p.owned_types[:]
+		f.expr_chunks = p.expr_chunks[:]
+		f.stmt_chunks = p.stmt_chunks[:]
+		f.type_chunks = p.type_chunks[:]
 		f.owned_bytes = p.owned_bytes[:]
 		ast.destroy_file(f)
 	}
@@ -1931,6 +1982,9 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 	f.imports = imports[:]
 	f.stmts_owned = p.owned_stmts[:]
 	f.types_owned = p.owned_types[:]
+	f.expr_chunks = p.expr_chunks[:]
+	f.stmt_chunks = p.stmt_chunks[:]
+	f.type_chunks = p.type_chunks[:]
 	f.owned_bytes = p.owned_bytes[:]
 	return f, true
 }
@@ -2959,7 +3013,7 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 		if !te_ok {
 			return cd, false
 		}
-		type_node := new(ast.Expr)
+		type_node := alloc_expr(p)
 		type_node.kind = .Int_Literal
 		type_node.pos = te.pos
 		type_node.type_expr = te
@@ -2977,7 +3031,7 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 		if te_c_ok && peek(p).kind == .LBrace {
 			lit_args, lit_keys, lit_has_keys, lit_ok := parse_array_literal_args(p, file)
 			if lit_ok {
-				lit_node := new(ast.Expr)
+				lit_node := alloc_expr(p)
 				lit_node.kind = .Array_Literal
 				lit_node.pos = te_c.pos
 				lit_node.type_expr = te_c
@@ -2998,8 +3052,12 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 							tail_ok = false
 							break
 						}
-						bnode := new(ast.Expr)
-						bnode^ = ast.Expr{kind = .Binary, pos = tok2.pos, binary_op = bop, left = expr_tail, right = right2}
+						bnode := alloc_expr(p)
+												bnode.kind = .Binary
+						bnode.pos = tok2.pos
+						bnode.binary_op = bop
+						bnode.left = expr_tail
+						bnode.right = right2
 						expr_tail = bnode
 					}
 					if !tail_ok {
@@ -3770,6 +3828,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 			pd.return_type = rt_expr
 		}
 	}
+	pd.poly_names = proc_poly_names_of(params[:], pd.returns, pd.return_type)[:]
 
 	skip_where_clauses(p, file)
 	skip_directives(p, file)
@@ -3816,8 +3875,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 		append(&saved_poly_scope, n)
 	}
 	{
-		own_names := proc_poly_names_of(params[:], pd.returns, pd.return_type)
-		for on in own_names {
+		for on in pd.poly_names {
 			found_on := false
 			for n in p.poly_scope {
 				if n == on {
@@ -3829,7 +3887,6 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 				append(&p.poly_scope, on)
 			}
 		}
-		delete(own_names)
 	}
 	snap_consts := len(p.nested_consts)
 	snap_structs := len(p.nested_structs)
@@ -4006,7 +4063,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			ast.destroy_expr(msg_expr)
 			return nil, false
 		}
-		panic_expr := new(ast.Expr)
+		panic_expr := alloc_expr(p)
 		panic_expr.kind = .Panic
 		panic_expr.pos = peek(p).pos
 		panic_expr.left = msg_expr
@@ -4072,7 +4129,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		s := new_stmt(p, .Var_Decl, nested_pd.pos)
 		s.name = orig_name
 		s.name_pos = nested_pd.name_pos
-		s.expr = make_ident_expr(mangled_name, nested_pd.pos)
+		s.expr = make_ident_expr(p, mangled_name, nested_pd.pos)
 		return s, true
 	}
 
@@ -4388,8 +4445,9 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	if uninit_count > 1 {
 		list := make([dynamic]^ast.Expr, 0, uninit_count)
 		for i in 0 ..< uninit_count {
-			ue := new(ast.Expr)
-			ue^ = ast.Expr{kind = .Uninitialized, pos = s.name_pos}
+			ue := alloc_expr(p)
+						ue.kind = .Uninitialized
+			ue.pos = s.name_pos
 			append(&list, ue)
 		}
 		s.exprs = list[:]
@@ -4718,8 +4776,9 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 				for {
 					if peek(p).kind == .Kw_Nil {
 						nil_tok := advance(p)
-						nil_node := new(ast.Expr)
-						nil_node^ = ast.Expr{kind = .Nil_Literal, pos = nil_tok.pos}
+						nil_node := alloc_expr(p)
+												nil_node.kind = .Nil_Literal
+						nil_node.pos = nil_tok.pos
 						append(&list, nil_node)
 						if peek(p).kind == .Comma {
 							advance(p)
@@ -4735,7 +4794,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 						list_ok = false
 						break
 					}
-					type_node := new(ast.Expr)
+					type_node := alloc_expr(p)
 					type_node.kind = .Int_Literal
 					type_node.pos = te.pos
 					type_node.type_expr = te
@@ -4787,8 +4846,12 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 							list_ok = false
 							break
 						}
-						range_node := new(ast.Expr)
-						range_node^ = ast.Expr{kind = .Range_Expr, pos = lo_expr.pos, left = lo_expr, right = hi_expr, assert_ok = inclusive}
+						range_node := alloc_expr(p)
+												range_node.kind = .Range_Expr
+						range_node.pos = lo_expr.pos
+						range_node.left = lo_expr
+						range_node.right = hi_expr
+						range_node.assert_ok = inclusive
 						append(&list, range_node)
 					} else {
 						append(&list, lo_expr)
@@ -4868,8 +4931,8 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 }
 
 @(private)
-make_ident_expr :: proc(name: string, pos: int) -> ^ast.Expr {
-	e := new(ast.Expr)
+make_ident_expr :: proc(p: ^Parser, name: string, pos: int) -> ^ast.Expr {
+	e := alloc_expr(p)
 	e.kind = .Ident
 	e.pos = pos
 	e.name = name
@@ -4877,8 +4940,8 @@ make_ident_expr :: proc(name: string, pos: int) -> ^ast.Expr {
 }
 
 @(private)
-make_int_lit_expr :: proc(v: u64, pos: int) -> ^ast.Expr {
-	e := new(ast.Expr)
+make_int_lit_expr :: proc(p: ^Parser, v: u64, pos: int) -> ^ast.Expr {
+	e := alloc_expr(p)
 	e.kind = .Int_Literal
 	e.pos = pos
 	e.int_value = v
@@ -5040,18 +5103,18 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				loop_init.expr = iter_expr
 
 				// i < / <= __range_end
-				cond := new(ast.Expr)
+				cond := alloc_expr(p)
 				cond.kind = .Binary
 				cond.pos = name_tok.pos
 				cond.binary_op = .Le if inclusive else .Lt
-				cond.left = make_ident_expr(var_name, name_tok.pos)
-				cond.right = make_ident_expr(end_name, name_tok.pos)
+				cond.left = make_ident_expr(p, var_name, name_tok.pos)
+				cond.right = make_ident_expr(p, end_name, name_tok.pos)
 
 				// i += 1
 				post := new_stmt(p, .Assign, name_tok.pos)
 				post.assign_op = .Add
-				post.lhs = make_ident_expr(var_name, name_tok.pos)
-				post.expr = make_int_lit_expr(1, name_tok.pos)
+				post.lhs = make_ident_expr(p, var_name, name_tok.pos)
+				post.expr = make_int_lit_expr(p, 1, name_tok.pos)
 
 				loop := new_stmt(p, .For, name_tok.pos)
 				loop.init = loop_init
@@ -5214,14 +5277,12 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 			return nil, false
 		}
 
-		node := new(ast.Expr)
-		node^ = ast.Expr{
-			kind = .Binary,
-			pos = tok.pos,
-			binary_op = op,
-			left = left,
-			right = right,
-		}
+		node := alloc_expr(p)
+				node.kind = .Binary
+		node.pos = tok.pos
+		node.binary_op = op
+		node.left = left
+		node.right = right
 		left = node
 	}
 	if min_prec == 1 && peek(p).kind == .Kw_When && p.at > 0 && peek(p).line == p.tokens[p.at - 1].line {
@@ -5239,8 +5300,12 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 			ast.destroy_expr(cond_expr)
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Ternary, pos = when_tok.pos, left = cond_expr, right = left, low = else_expr}
+		node := alloc_expr(p)
+				node.kind = .Ternary
+		node.pos = when_tok.pos
+		node.left = cond_expr
+		node.right = left
+		node.low = else_expr
 		return node, true
 	}
 
@@ -5259,8 +5324,12 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 			ast.destroy_expr(cond_expr)
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Ternary, pos = if_tok.pos, left = cond_expr, right = left, low = else_expr}
+		node := alloc_expr(p)
+				node.kind = .Ternary
+		node.pos = if_tok.pos
+		node.left = cond_expr
+		node.right = left
+		node.low = else_expr
 		return node, true
 	}
 
@@ -5279,8 +5348,12 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 			ast.destroy_expr(then_expr)
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Ternary, pos = q_tok.pos, left = left, right = then_expr, low = else_expr}
+		node := alloc_expr(p)
+				node.kind = .Ternary
+		node.pos = q_tok.pos
+		node.left = left
+		node.right = then_expr
+		node.low = else_expr
 		return node, true
 	}
 
@@ -5294,8 +5367,9 @@ parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bo
 		advance(p)
 		advance(p)
 		advance(p)
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Uninitialized, pos = tok.pos}
+		node := alloc_expr(p)
+				node.kind = .Uninitialized
+		node.pos = tok.pos
 		return node, true
 	}
 
@@ -5305,16 +5379,27 @@ parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bo
 		if !operand_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
+		node := alloc_expr(p)
 		#partial switch tok.kind {
 		case .Minus:
-			node^ = ast.Expr{kind = .Unary, pos = tok.pos, unary_op = .Neg, left = operand}
+						node.kind = .Unary
+			node.pos = tok.pos
+			node.unary_op = .Neg
+			node.left = operand
 		case .Bang:
-			node^ = ast.Expr{kind = .Unary, pos = tok.pos, unary_op = .Not, left = operand}
+						node.kind = .Unary
+			node.pos = tok.pos
+			node.unary_op = .Not
+			node.left = operand
 		case .Tilde:
-			node^ = ast.Expr{kind = .Unary, pos = tok.pos, unary_op = .Complement, left = operand}
+						node.kind = .Unary
+			node.pos = tok.pos
+			node.unary_op = .Complement
+			node.left = operand
 		case .Amp:
-			node^ = ast.Expr{kind = .Address_Of, pos = tok.pos, left = operand}
+						node.kind = .Address_Of
+			node.pos = tok.pos
+			node.left = operand
 		case:
 		}
 		return node, true
@@ -5329,8 +5414,9 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		advance(p)
 		advance(p)
 		advance(p)
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Uninitialized, pos = tok.pos}
+		node := alloc_expr(p)
+				node.kind = .Uninitialized
+		node.pos = tok.pos
 		return node, true
 	}
 
@@ -5344,11 +5430,17 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !operand_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
+		node := alloc_expr(p)
 		if tok.kind == .Minus {
-			node^ = ast.Expr{kind = .Unary, pos = tok.pos, unary_op = .Neg, left = operand}
+						node.kind = .Unary
+			node.pos = tok.pos
+			node.unary_op = .Neg
+			node.left = operand
 		} else {
-			node^ = ast.Expr{kind = .Unary, pos = tok.pos, unary_op = .Not, left = operand}
+						node.kind = .Unary
+			node.pos = tok.pos
+			node.unary_op = .Not
+			node.left = operand
 		}
 		return node, true
 	}
@@ -5358,8 +5450,11 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !operand_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Unary, pos = tok.pos, unary_op = .Complement, left = operand}
+		node := alloc_expr(p)
+				node.kind = .Unary
+		node.pos = tok.pos
+		node.unary_op = .Complement
+		node.left = operand
 		return node, true
 	}
 	if tok.kind == .Amp {
@@ -5368,8 +5463,10 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !operand_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Address_Of, pos = tok.pos, left = operand}
+		node := alloc_expr(p)
+				node.kind = .Address_Of
+		node.pos = tok.pos
+		node.left = operand
 		return node, true
 	}
 	return parse_postfix(p, file)
@@ -5414,7 +5511,7 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 				delete(names)
 				return nil, nil, false
 			}
-			type_node := new(ast.Expr)
+			type_node := alloc_expr(p)
 			type_node.kind = .Int_Literal
 			type_node.pos = te.pos
 			type_node.type_expr = te
@@ -5503,8 +5600,10 @@ parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []strin
 					delete(names)
 					return nil, nil, false
 				}
-				spread_node := new(ast.Expr)
-				spread_node^ = ast.Expr{kind = .Spread, pos = dot_tok.pos, left = spread_inner}
+				spread_node := alloc_expr(p)
+								spread_node.kind = .Spread
+				spread_node.pos = dot_tok.pos
+				spread_node.left = spread_inner
 				append(&args, spread_node)
 				append(&names, arg_name)
 				if peek(p).kind == .Comma {
@@ -5554,11 +5653,11 @@ parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []strin
 }
 
 @(private)
-clone_expr_deep :: proc(e: ^ast.Expr) -> ^ast.Expr {
+clone_expr_deep :: proc(p: ^Parser, e: ^ast.Expr) -> ^ast.Expr {
 	if e == nil {
 		return nil
 	}
-	out := new(ast.Expr)
+	out := alloc_expr(p)
 	out^ = e^
 	if e.kind == .String_Literal && e.string_bytes != nil {
 		out.string_bytes = make([]u8, len(e.string_bytes))
@@ -5567,17 +5666,17 @@ clone_expr_deep :: proc(e: ^ast.Expr) -> ^ast.Expr {
 	if e.args != nil {
 		out.args = make([]^ast.Expr, len(e.args))
 		for a, i in e.args {
-			out.args[i] = clone_expr_deep(a)
+			out.args[i] = clone_expr_deep(p, a)
 		}
 	}
 	if e.arg_names != nil {
 		out.arg_names = make([]string, len(e.arg_names))
 		copy(out.arg_names, e.arg_names)
 	}
-	out.left = clone_expr_deep(e.left)
-	out.right = clone_expr_deep(e.right)
-	out.low = clone_expr_deep(e.low)
-	out.high = clone_expr_deep(e.high)
+	out.left = clone_expr_deep(p, e.left)
+	out.right = clone_expr_deep(p, e.right)
+	out.low = clone_expr_deep(p, e.low)
+	out.high = clone_expr_deep(p, e.high)
 	return out
 }
 
@@ -5596,22 +5695,28 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		if tok.kind == .Caret {
 			advance(p)
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Deref, pos = tok.pos, left = base}
+			node := alloc_expr(p)
+						node.kind = .Deref
+			node.pos = tok.pos
+			node.left = base
 			base = node
 			continue
 		}
 		if tok.kind == .Ident && text_of(file, tok) == "or_return" {
 			advance(p)
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Or_Return, pos = tok.pos, left = base}
+			node := alloc_expr(p)
+						node.kind = .Or_Return
+			node.pos = tok.pos
+			node.left = base
 			base = node
 			continue
 		}
 		if tok.kind == .Ident && text_of(file, tok) == "or_break" {
 			advance(p)
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Or_Break, pos = tok.pos, left = base}
+			node := alloc_expr(p)
+						node.kind = .Or_Break
+			node.pos = tok.pos
+			node.left = base
 			if peek(p).kind == .Ident {
 				ob_line, _ := source.location(file, tok.pos)
 				lb_line, _ := source.location(file, peek(p).pos)
@@ -5624,8 +5729,10 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		if tok.kind == .Ident && text_of(file, tok) == "or_continue" {
 			advance(p)
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Or_Continue, pos = tok.pos, left = base}
+			node := alloc_expr(p)
+						node.kind = .Or_Continue
+			node.pos = tok.pos
+			node.left = base
 			if peek(p).kind == .Ident {
 				oc_line, _ := source.location(file, tok.pos)
 				lc_line, _ := source.location(file, peek(p).pos)
@@ -5643,8 +5750,11 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				ast.destroy_expr(base)
 				return nil, false
 			}
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Or_Else, pos = tok.pos, left = base, right = fallback}
+			node := alloc_expr(p)
+						node.kind = .Or_Else
+			node.pos = tok.pos
+			node.left = base
+			node.right = fallback
 			base = node
 			continue
 		}
@@ -5655,8 +5765,11 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				ast.destroy_expr(base)
 				return nil, false
 			}
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Field, pos = tok.pos, name = text_of(file, field_tok2), left = base}
+			node := alloc_expr(p)
+						node.kind = .Field
+			node.pos = tok.pos
+			node.name = text_of(file, field_tok2)
+			node.left = base
 			if peek(p).kind == .LParen {
 				cargs, cnames, cargs_ok := parse_call_args(p, file)
 				if !cargs_ok {
@@ -5664,12 +5777,16 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 					return nil, false
 				}
 				new_args := make([]^ast.Expr, 1 + len(cargs))
-				new_args[0] = clone_expr_deep(base)
+				new_args[0] = clone_expr_deep(p, base)
 				copy(new_args[1:], cargs)
 				new_names := make([]string, 1 + len(cnames))
 				copy(new_names[1:], cnames)
-				call_node := new(ast.Expr)
-				call_node^ = ast.Expr{kind = .Call, pos = tok.pos, left = node, args = new_args, arg_names = new_names}
+				call_node := alloc_expr(p)
+								call_node.kind = .Call
+				call_node.pos = tok.pos
+				call_node.left = node
+				call_node.args = new_args
+				call_node.arg_names = new_names
 				base = call_node
 				continue
 			}
@@ -5680,8 +5797,10 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			advance(p)
 			if peek(p).kind == .Question {
 				advance(p)
-				node := new(ast.Expr)
-				node^ = ast.Expr{kind = .Type_Assert, pos = tok.pos, left = base}
+				node := alloc_expr(p)
+								node.kind = .Type_Assert
+				node.pos = tok.pos
+				node.left = base
 				base = node
 				continue
 			}
@@ -5690,8 +5809,11 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				if peek(p).kind == .Ident && text_of(file, peek(p)) == "type" && peek_next(p).kind == .RParen {
 					advance(p)
 					advance(p)
-					node := new(ast.Expr)
-					node^ = ast.Expr{kind = .Type_Assert, pos = tok.pos, left = base, type_switch = true}
+					node := alloc_expr(p)
+										node.kind = .Type_Assert
+					node.pos = tok.pos
+					node.left = base
+					node.type_switch = true
 					base = node
 					continue
 				}
@@ -5704,8 +5826,11 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 					ast.destroy_expr(base)
 					return nil, false
 				}
-				node := new(ast.Expr)
-				node^ = ast.Expr{kind = .Type_Assert, pos = tok.pos, left = base, type_expr = te}
+				node := alloc_expr(p)
+								node.kind = .Type_Assert
+				node.pos = tok.pos
+				node.left = base
+				node.type_expr = te
 				base = node
 				continue
 			}
@@ -5724,8 +5849,11 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				ast.destroy_expr(base)
 				return nil, false
 			}
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Field, pos = tok.pos, name = text_of(file, field_tok), left = base}
+			node := alloc_expr(p)
+						node.kind = .Field
+			node.pos = tok.pos
+			node.name = text_of(file, field_tok)
+			node.left = base
 			base = node
 			continue
 		}
@@ -5760,8 +5888,12 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				ast.destroy_expr(base)
 				return nil, false
 			}
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Call, pos = tok.pos, left = base, args = args, arg_names = arg_names}
+			node := alloc_expr(p)
+						node.kind = .Call
+			node.pos = tok.pos
+			node.left = base
+			node.args = args
+			node.arg_names = arg_names
 			call_line, call_col := source.location(file, tok.pos)
 			node.loc_file = file.path
 			node.loc_line = call_line
@@ -5786,8 +5918,11 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 						ast.destroy_expr(first)
 						return nil, false
 					}
-					node := new(ast.Expr)
-					node^ = ast.Expr{kind = .Index, pos = tok.pos, left = base, right = first}
+					node := alloc_expr(p)
+										node.kind = .Index
+					node.pos = tok.pos
+					node.left = base
+					node.right = first
 					base = node
 					continue
 				}
@@ -5813,8 +5948,12 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				ast.destroy_expr(high)
 				return nil, false
 			}
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Slice_Expr, pos = tok.pos, left = base, low = low, high = high}
+			node := alloc_expr(p)
+						node.kind = .Slice_Expr
+			node.pos = tok.pos
+			node.left = base
+			node.low = low
+			node.high = high
 			base = node
 			continue
 		}
@@ -6024,8 +6163,12 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 					}
 					key_node := first
 					if is_range {
-						key_node = new(ast.Expr)
-						key_node^ = ast.Expr{kind = .Range_Expr, pos = first.pos, left = first, right = bound_expr, assert_ok = inclusive}
+						key_node = alloc_expr(p)
+												key_node.kind = .Range_Expr
+						key_node.pos = first.pos
+						key_node.left = first
+						key_node.right = bound_expr
+						key_node.assert_ok = inclusive
 					}
 					append(&args, vv)
 					append(&key_exprs, key_node)
@@ -6153,40 +6296,53 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	#partial switch tok.kind {
 	case .Int_Lit:
 		advance(p)
-		node := new(ast.Expr)
+		node := alloc_expr(p)
 		if tok.imaginary {
-			node^ = ast.Expr{kind = .Imaginary_Literal, pos = tok.pos, float_value = f64(tok.int_value)}
+			node.kind = .Imaginary_Literal
+			node.pos = tok.pos
+			node.float_value = f64(tok.int_value)
 		} else {
-			node^ = ast.Expr{kind = .Int_Literal, pos = tok.pos, int_value = tok.int_value}
+			node.kind = .Int_Literal
+			node.pos = tok.pos
+			node.int_value = tok.int_value
 		}
 		return node, true
 
 	case .Float_Lit:
 		advance(p)
-		node := new(ast.Expr)
+		node := alloc_expr(p)
 		if tok.imaginary {
-			node^ = ast.Expr{kind = .Imaginary_Literal, pos = tok.pos, float_value = tok.float_value}
+			node.kind = .Imaginary_Literal
+			node.pos = tok.pos
+			node.float_value = tok.float_value
 		} else {
-			node^ = ast.Expr{kind = .Float_Literal, pos = tok.pos, float_value = tok.float_value}
+			node.kind = .Float_Literal
+			node.pos = tok.pos
+			node.float_value = tok.float_value
 		}
 		return node, true
 
 	case .Char_Lit:
 		advance(p)
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Char_Literal, pos = tok.pos, int_value = tok.int_value}
+		node := alloc_expr(p)
+		node.kind = .Char_Literal
+		node.pos = tok.pos
+		node.int_value = tok.int_value
 		return node, true
 
 	case .Kw_True, .Kw_False:
 		advance(p)
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Bool_Literal, pos = tok.pos, bool_value = tok.kind == .Kw_True}
+		node := alloc_expr(p)
+		node.kind = .Bool_Literal
+		node.pos = tok.pos
+		node.bool_value = tok.kind == .Kw_True
 		return node, true
 
 	case .Kw_Nil:
 		advance(p)
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Nil_Literal, pos = tok.pos}
+		node := alloc_expr(p)
+		node.kind = .Nil_Literal
+		node.pos = tok.pos
 		return node, true
 
 	case .String_Lit:
@@ -6195,8 +6351,10 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !bytes_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .String_Literal, pos = tok.pos, string_bytes = bytes}
+		node := alloc_expr(p)
+		node.kind = .String_Literal
+		node.pos = tok.pos
+		node.string_bytes = bytes
 		return node, true
 
 	case .Dot:
@@ -6205,8 +6363,10 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !member_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Implicit_Selector, pos = tok.pos, name = text_of(file, member_tok)}
+		node := alloc_expr(p)
+		node.kind = .Implicit_Selector
+		node.pos = tok.pos
+		node.name = text_of(file, member_tok)
 		return node, true
 
 	case .LBrace:
@@ -6214,11 +6374,16 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !args_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
+		node := alloc_expr(p)
 		if has_keys {
-			node^ = ast.Expr{kind = .Struct_Literal, pos = tok.pos, args = args, arg_names = arg_names}
+			node.kind = .Struct_Literal
+			node.pos = tok.pos
+			node.args = args
+			node.arg_names = arg_names
 		} else {
-			node^ = ast.Expr{kind = .Set_Literal, pos = tok.pos, args = args}
+			node.kind = .Set_Literal
+			node.pos = tok.pos
+			node.args = args
 		}
 		return node, true
 
@@ -6233,11 +6398,15 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				if !lit_ok {
 					return nil, false
 				}
-				node := new(ast.Expr)
-				node^ = ast.Expr{kind = .Struct_Literal, pos = te_s.pos, type_expr = te_s, args = lit_args, arg_names = lit_names}
+				node := alloc_expr(p)
+								node.kind = .Struct_Literal
+				node.pos = te_s.pos
+				node.type_expr = te_s
+				node.args = lit_args
+				node.arg_names = lit_names
 				return node, true
 			}
-			type_node := new(ast.Expr)
+			type_node := alloc_expr(p)
 			type_node.kind = .Int_Literal
 			type_node.pos = te_s.pos
 			type_node.type_expr = te_s
@@ -6258,11 +6427,15 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				if !lit_ok {
 					return nil, false
 				}
-				lit_node := new(ast.Expr)
-				lit_node^ = ast.Expr{kind = .Array_Literal, pos = te.pos, type_expr = te, args = lit_args, key_exprs = lit_keys}
+				lit_node := alloc_expr(p)
+								lit_node.kind = .Array_Literal
+				lit_node.pos = te.pos
+				lit_node.type_expr = te
+				lit_node.args = lit_args
+				lit_node.key_exprs = lit_keys
 				return lit_node, true
 			}
-			type_node := new(ast.Expr)
+			type_node := alloc_expr(p)
 			type_node.kind = .Int_Literal
 			type_node.pos = te.pos
 			type_node.type_expr = te
@@ -6273,8 +6446,12 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			if !args_ok {
 				return nil, false
 			}
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Struct_Literal, pos = name_tok.pos, name = text_of(file, name_tok), args = args, arg_names = arg_names}
+			node := alloc_expr(p)
+			node.kind = .Struct_Literal
+			node.pos = name_tok.pos
+			node.name = text_of(file, name_tok)
+			node.args = args
+			node.arg_names = arg_names
 			return node, true
 		}
 		if peek(p).kind == .LParen {
@@ -6292,8 +6469,13 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				te_node := new_type_expr(p, .Named, name_tok.pos)
 				te_node.name = text_of(file, name_tok)
 				te_node.type_args = type_args
-				node := new(ast.Expr)
-				node^ = ast.Expr{kind = .Struct_Literal, pos = name_tok.pos, name = text_of(file, name_tok), args = args, arg_names = arg_names, type_expr = te_node}
+				node := alloc_expr(p)
+				node.kind = .Struct_Literal
+				node.pos = name_tok.pos
+				node.name = text_of(file, name_tok)
+				node.args = args
+				node.arg_names = arg_names
+				node.type_expr = te_node
 				return node, true
 			}
 		}
@@ -6302,14 +6484,19 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			if !operand_ok {
 				return nil, false
 			}
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Call, pos = name_tok.pos, name = "auto_cast", args = make([]^ast.Expr, 1)}
+			node := alloc_expr(p)
+			node.kind = .Call
+			node.pos = name_tok.pos
+			node.name = "auto_cast"
+			node.args = make([]^ast.Expr, 1)
 			node.args[0] = operand
 			return node, true
 		}
 		if peek(p).kind != .LParen || peek(p).line != name_tok.line {
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Ident, pos = name_tok.pos, name = text_of(file, name_tok)}
+			node := alloc_expr(p)
+			node.kind = .Ident
+			node.pos = name_tok.pos
+			node.name = text_of(file, name_tok)
 			return node, true
 		}
 
@@ -6340,8 +6527,11 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 					return nil, false
 				}
 			}
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Cast, pos = name_tok.pos, left = operand, type_expr = te}
+			node := alloc_expr(p)
+			node.kind = .Cast
+			node.pos = name_tok.pos
+			node.left = operand
+			node.type_expr = te
 			return node, true
 		}
 		args: []^ast.Expr
@@ -6355,8 +6545,12 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !args_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Call, pos = name_tok.pos, name = intrinsic_name, args = args, arg_names = arg_names}
+		node := alloc_expr(p)
+		node.kind = .Call
+		node.pos = name_tok.pos
+		node.name = intrinsic_name
+		node.args = args
+		node.arg_names = arg_names
 		call_line, call_col := source.location(file, name_tok.pos)
 		node.loc_file = file.path
 		node.loc_line = call_line
@@ -6405,8 +6599,11 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				if !operand_ok {
 					return nil, false
 				}
-				node := new(ast.Expr)
-				node^ = ast.Expr{kind = .Cast, pos = tok.pos, left = operand, type_expr = te}
+				node := alloc_expr(p)
+								node.kind = .Cast
+				node.pos = tok.pos
+				node.left = operand
+				node.type_expr = te
 				return node, true
 			}
 		}
@@ -6437,7 +6634,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		mangled := fmt.aprintf("__odinc_literal_%d_%d", path_hash, p.nested_counter)
 		lit_pd.name = mangled
 		append(&p.nested_procs, lit_pd)
-		return make_ident_expr(mangled, tok.pos), true
+		return make_ident_expr(p, mangled, tok.pos), true
 	}
 
 	case .Hash:
@@ -6447,7 +6644,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			advance(p)
 			advance(p)
 			loc_line2, loc_col2 := source.location(file, start_tok.pos)
-			node := new(ast.Expr)
+			node := alloc_expr(p)
 			if dir_kind_name == "file" || dir_kind_name == "procedure" {
 				node.kind = .String_Literal
 				src_text := file.path if dir_kind_name == "file" else p.cur_proc_name
@@ -6481,7 +6678,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			src_text := file.text[expr_start:expr_end]
 			bytes := make([]u8, len(src_text))
 			copy(bytes, src_text)
-			node := new(ast.Expr)
+			node := alloc_expr(p)
 			node.kind = .String_Literal
 			node.string_bytes = bytes
 			node.pos = start_tok.pos
@@ -6491,8 +6688,13 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			advance(p)
 			advance(p)
 			loc_line, loc_col := source.location(file, start_tok.pos)
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Caller_Location, pos = start_tok.pos, name = p.cur_proc_name, loc_file = file.path, loc_line = loc_line, loc_col = loc_col}
+			node := alloc_expr(p)
+						node.kind = .Caller_Location
+			node.pos = start_tok.pos
+			node.name = p.cur_proc_name
+			node.loc_file = file.path
+			node.loc_line = loc_line
+			node.loc_col = loc_col
 			return node, true
 		}
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "defined" {
@@ -6519,8 +6721,10 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			if p.defined_names != nil {
 				defined_val_dn = p.defined_names[defined_bare_dn]
 			}
-			node := new(ast.Expr)
-			node^ = ast.Expr{kind = .Bool_Literal, pos = start_tok.pos, bool_value = defined_val_dn}
+			node := alloc_expr(p)
+						node.kind = .Bool_Literal
+			node.pos = start_tok.pos
+			node.bool_value = defined_val_dn
 			return node, true
 		}
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "type" {
@@ -6530,7 +6734,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			if !te2_ok {
 				return nil, false
 			}
-			type_node2 := new(ast.Expr)
+			type_node2 := alloc_expr(p)
 			type_node2.kind = .Int_Literal
 			type_node2.pos = te2.pos
 			type_node2.type_expr = te2
@@ -6586,7 +6790,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			return nil, false
 		}
 		if peek(p).kind != .LBrace {
-			type_node := new(ast.Expr)
+			type_node := alloc_expr(p)
 			type_node.kind = .Int_Literal
 			type_node.pos = te.pos
 			type_node.type_expr = te
@@ -6596,8 +6800,11 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !args_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Array_Literal, pos = start_tok.pos, type_expr = te, args = args}
+		node := alloc_expr(p)
+				node.kind = .Array_Literal
+		node.pos = start_tok.pos
+		node.type_expr = te
+		node.args = args
 		return node, true
 
 	case .LBracket:
@@ -6607,7 +6814,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			return nil, false
 		}
 		if peek(p).kind != .LBrace {
-			type_node := new(ast.Expr)
+			type_node := alloc_expr(p)
 			type_node.kind = .Int_Literal
 			type_node.pos = te.pos
 			type_node.type_expr = te
@@ -6617,8 +6824,12 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !args_ok {
 			return nil, false
 		}
-		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Array_Literal, pos = start_tok.pos, type_expr = te, args = args, key_exprs = key_exprs}
+		node := alloc_expr(p)
+				node.kind = .Array_Literal
+		node.pos = start_tok.pos
+		node.type_expr = te
+		node.args = args
+		node.key_exprs = key_exprs
 		if has_keys {
 			node.arg_names = make([]string, 1)
 			node.arg_names[0] = "keyed"

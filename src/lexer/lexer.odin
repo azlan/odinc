@@ -4,7 +4,7 @@ import "../source"
 import "../diag"
 import "core:strconv"
 
-Token_Kind :: enum {
+Token_Kind :: enum u8 {
 	Invalid,
 	EOF,
 
@@ -102,12 +102,12 @@ Token_Kind :: enum {
 
 Token :: struct {
 	kind: Token_Kind,
+	imaginary: bool,
 	pos: int,
 	end: int,
 	line: int,
 	int_value: u64,
 	float_value: f64,
-	imaginary: bool,
 }
 
 token_kind_name :: proc(kind: Token_Kind) -> string {
@@ -262,7 +262,7 @@ is_digit :: #force_inline proc(c: u8) -> bool {
 }
 
 @(private)
-digit_value :: proc(c: u8) -> (value: u64, ok: bool) {
+digit_value :: proc(c: u8) -> (value: u64, ok: bool) #no_bounds_check {
 	switch {
 	case c >= '0' && c <= '9':
 		return u64(c - '0'), true
@@ -334,31 +334,60 @@ skip_trivia :: proc(l: ^Lexer) #no_bounds_check {
 }
 
 @(private)
-keyword_kind :: proc(word: string) -> Token_Kind {
-	switch word {
-	case "package":  return .Kw_Package
-	case "proc":     return .Kw_Proc
-	case "return":   return .Kw_Return
-	case "if":       return .Kw_If
-	case "else":     return .Kw_Else
-	case "for":      return .Kw_For
-	case "break":    return .Kw_Break
-	case "continue": return .Kw_Continue
-	case "defer":    return .Kw_Defer
-	case "switch":   return .Kw_Switch
-	case "case":     return .Kw_Case
-	case "true":     return .Kw_True
-	case "false":    return .Kw_False
-	case "nil":      return .Kw_Nil
-	case "struct":   return .Kw_Struct
-	case "enum":     return .Kw_Enum
-	case "distinct": return .Kw_Distinct
-	case "using":    return .Kw_Using
-	case "when":     return .Kw_When
-	case "union":    return .Kw_Union
-	case "in":       return .Kw_In
-	case "not_in":   return .Kw_Not_In
-	case "fallthrough": return .Kw_Fallthrough
+keyword_kind :: proc(word: string) -> Token_Kind #no_bounds_check {
+	n := len(word)
+	switch n {
+	case 2:
+		if word[0] == 'i' {
+			if word[1] == 'f' { return .Kw_If }
+			if word[1] == 'n' { return .Kw_In }
+		}
+	case 3:
+		if word[0] == 'f' && word == "for" { return .Kw_For }
+		if word[0] == 'n' && word == "nil" { return .Kw_Nil }
+	case 4:
+		switch word[0] {
+		case 'p':
+			if word == "proc" { return .Kw_Proc }
+		case 'e':
+			if word == "else" { return .Kw_Else }
+			if word == "enum" { return .Kw_Enum }
+		case 'c':
+			if word == "case" { return .Kw_Case }
+		case 't':
+			if word == "true" { return .Kw_True }
+		case 'w':
+			if word == "when" { return .Kw_When }
+		}
+	case 5:
+		switch word[0] {
+		case 'b':
+			if word == "break" { return .Kw_Break }
+		case 'd':
+			if word == "defer" { return .Kw_Defer }
+		case 'u':
+			if word == "using" { return .Kw_Using }
+			if word == "union" { return .Kw_Union }
+		case 'f':
+			if word == "false" { return .Kw_False }
+		}
+	case 6:
+		switch word[0] {
+		case 'r':
+			if word == "return" { return .Kw_Return }
+		case 's':
+			if word == "switch" { return .Kw_Switch }
+			if word == "struct" { return .Kw_Struct }
+		case 'n':
+			if word == "not_in" { return .Kw_Not_In }
+		}
+	case 7:
+		if word[0] == 'p' && word == "package" { return .Kw_Package }
+	case 8:
+		if word[0] == 'c' && word == "continue" { return .Kw_Continue }
+		if word[0] == 'd' && word == "distinct" { return .Kw_Distinct }
+	case 11:
+		if word[0] == 'f' && word == "fallthrough" { return .Kw_Fallthrough }
 	}
 	return .Ident
 }
@@ -495,7 +524,7 @@ scan_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 }
 
 @(private)
-scan_char :: proc(l: ^Lexer) -> Token {
+scan_char :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
 	l.pos += 1 // opening quote
@@ -603,7 +632,7 @@ scan_char :: proc(l: ^Lexer) -> Token {
 }
 
 @(private)
-scan_raw_string :: proc(l: ^Lexer) -> Token {
+scan_raw_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
 	l.pos += 1 // opening backtick
@@ -622,7 +651,7 @@ scan_raw_string :: proc(l: ^Lexer) -> Token {
 }
 
 @(private)
-scan_string :: proc(l: ^Lexer) -> Token {
+scan_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
 	l.pos += 1 // opening quote
@@ -656,7 +685,7 @@ scan_string :: proc(l: ^Lexer) -> Token {
 }
 
 @(private)
-scan_number :: proc(l: ^Lexer) -> Token {
+scan_number :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 
 	// 0h... hex-float bit-pattern literals (8 hex digits = f32 bits, 16 = f64).

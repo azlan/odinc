@@ -2,6 +2,7 @@ package sema
 
 import "core:fmt"
 import "core:strings"
+import "core:time"
 import "../ast"
 import "../checked"
 import "../diag"
@@ -217,7 +218,33 @@ Const_Env :: struct {
 	tt: ^types.Table,
 	program: ^checked.Program,
 	enums: ^[dynamic]Enum_Info,
+	enum_maps_ready: bool,
+	enum_member_types: map[string]types.ID,
+	enum_member_values: map[string]u64,
+	enum_member_counts: map[string]int,
 	expected_type: types.ID,
+}
+
+@(private)
+init_enum_member_maps :: proc(env: ^Const_Env) {
+	if env == nil || env.enums == nil {
+		return
+	}
+	env.enum_member_types = make(map[string]types.ID)
+	env.enum_member_values = make(map[string]u64)
+	env.enum_member_counts = make(map[string]int)
+	for &en in env.enums^ {
+		for m in en.members {
+			if existing, exists := env.enum_member_counts[m.name]; exists {
+				env.enum_member_counts[m.name] = existing + 1
+			} else {
+				env.enum_member_types[m.name] = en.id
+				env.enum_member_values[m.name] = m.value
+				env.enum_member_counts[m.name] = 1
+			}
+		}
+	}
+	env.enum_maps_ready = true
 }
 
 @(private)
@@ -324,15 +351,6 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 	if len(name) > 10 && name[:10] == "__builtin$" {
 		return type_id_from_name(tt, name[10:])
-	}
-	if len(name) > 2 {
-		suffix := name[len(name) - 2:]
-		if suffix == "be" || suffix == "le" {
-			trimmed := name[:len(name) - 2]
-			if tid, tid_ok := type_id_from_name(tt, trimmed); tid_ok {
-				return tid, true
-			}
-		}
 	}
 	switch name {
 	case "int":
@@ -457,11 +475,19 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 	if sid, sok := types.lookup_subst(tt, name); sok {
 		return sid, true
 	}
+	if len(name) > 2 && name[len(name) - 1] == 'e' {
+		c_prev := name[len(name) - 2]
+		if c_prev == 'b' || c_prev == 'l' {
+			if tid, tid_ok := type_id_from_name(tt, name[:len(name) - 2]); tid_ok {
+				return tid, true
+			}
+		}
+	}
 	id := types.find_named(tt, name)
 	if id != types.INVALID {
 		return id, true
 	}
-		{
+	if len(name) > 0 && name[len(name) - 1] >= '0' && name[len(name) - 1] <= '9' {
 		// SIMD alias names like u32x4, f64x2, i8x16 (possibly mangled).
 		pat_name := name
 		for ci := len(pat_name) - 1; ci >= 0; ci -= 1 {
@@ -500,6 +526,18 @@ return types.INVALID, false
 }
 
 @(private)
+const_may_be_type_alias :: proc(e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	#partial switch e.kind {
+	case .Int_Literal:
+		return e.type_expr != nil
+	case .Ident, .Call, .Ternary:
+		return true
+	}
+	return false
+}
 
 const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.List, env: ^Const_Env = nil) -> (types.ID, bool) {
 	e := cd.expr
@@ -917,10 +955,16 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		index := find_const(env, e.name)
 		if index < 0 {
 			if env.enums != nil {
-				for &en2 in env.enums^ {
-					for m2 in en2.members {
-						if m2.name == e.name {
-							return Const_Value{type = en2.id, int_value = m2.value}, true
+				if env.enum_maps_ready {
+					if tid_em, ok_em := env.enum_member_types[e.name]; ok_em {
+						return Const_Value{type = tid_em, int_value = env.enum_member_values[e.name]}, true
+					}
+				} else {
+					for &en2 in env.enums^ {
+						for m2 in en2.members {
+							if m2.name == e.name {
+								return Const_Value{type = en2.id, int_value = m2.value}, true
+							}
 						}
 					}
 				}
@@ -1871,11 +1915,19 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			matches := 0
 			match_type := types.INVALID
 			match_value: u64 = 0
-			for &en in env.enums^ {
-				if v, ok := find_enum_member(env.tt, env.enums, en.id, e.name); ok {
-					matches += 1
-					match_type = en.id
-					match_value = v
+			if env.enum_maps_ready {
+				matches = env.enum_member_counts[e.name]
+				if matches > 0 {
+					match_type = env.enum_member_types[e.name]
+					match_value = env.enum_member_values[e.name]
+				}
+			} else {
+				for &en in env.enums^ {
+					if v, ok := find_enum_member(env.tt, env.enums, en.id, e.name); ok {
+						matches += 1
+						match_type = en.id
+						match_value = v
+					}
 				}
 			}
 			if matches == 0 && env.tt.anon_enum_members != nil {
@@ -3229,8 +3281,31 @@ is_intrinsic_base_name :: proc(name: string) -> bool {
 	return false
 }
 
-same_base_name :: proc(a, b: string) -> bool {
-	return call_base_name(a) == call_base_name(b)
+same_base_name :: proc(a, b: string) -> bool #no_bounds_check {
+	ia := 0
+	for i := len(a) - 1; i >= 0; i -= 1 {
+		if a[i] == '$' {
+			ia = i + 1
+			break
+		}
+	}
+	ib := 0
+	for i := len(b) - 1; i >= 0; i -= 1 {
+		if b[i] == '$' {
+			ib = i + 1
+			break
+		}
+	}
+	la := len(a) - ia
+	if la != len(b) - ib {
+		return false
+	}
+	for k in 0 ..< la {
+		if a[ia + k] != b[ib + k] {
+			return false
+		}
+	}
+	return true
 }
 
 call_base_name :: proc(name: string) -> string #no_bounds_check {
@@ -14384,13 +14459,285 @@ ensure_stub_proc :: proc(c: ^Checker, name: string) -> int {
 	return idx_s
 }
 
-check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false) -> (program: checked.Program, ok: bool) {
+@(private)
+Ast_Reach :: struct {
+	file:          ^ast.File,
+	is_template:   []bool,
+	needed:        []bool,
+	proc_head:     map[string]int,
+	proc_next:     []int,
+	template_head: map[string]int,
+	template_next: []int,
+	group_head:    map[string]int,
+	group_next:    []int,
+	group_base_head: map[string]int,
+	group_base_next: []int,
+	plain_bloom:   [64]u64,
+	work:          [dynamic]int,
+}
+
+@(private)
+ast_reach_bloom_slot :: proc(name: string) -> u32 #no_bounds_check {
+	n := len(name)
+	h := u32(n) * 7 + u32(name[0]) * 31
+	if n > 1 {
+		h += u32(name[n - 1]) * 13
+	}
+	return h & 4095
+}
+
+@(private)
+ast_reach_add_plain_bloom :: proc(r: ^Ast_Reach, name: string) {
+	if len(name) == 0 || (len(name) > 5 && name[0] == '_' && name[1] == '_' && name[2] == 'p') {
+		return
+	}
+	slot := ast_reach_bloom_slot(name)
+	r.plain_bloom[slot >> 6] |= u64(1) << uint(slot & 63)
+}
+
+@(private)
+ast_reach_plain_maybe :: proc(r: ^Ast_Reach, name: string) -> bool #no_bounds_check {
+	if len(name) == 0 {
+		return false
+	}
+	slot := ast_reach_bloom_slot(name)
+	return (r.plain_bloom[slot >> 6] & (u64(1) << uint(slot & 63))) != 0
+}
+
+@(private)
+ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) {
+	if len(name) < 1 {
+		return
+	}
+	if len(name) <= 5 || name[0] != '_' || name[1] != '_' {
+		if !ast_reach_plain_maybe(r, name) {
+			return
+		}
+	}
+	if gi, gok := r.group_head[name]; gok {
+		for idx := gi; idx >= 0; idx = r.group_next[idx] {
+			for member in r.file.proc_groups[idx].members {
+				ast_reach_mark_name(r, member)
+			}
+		}
+	}
+	if !has_dollar_name(name) {
+		if gi, gok := r.group_base_head[name]; gok {
+			for idx := gi; idx >= 0; idx = r.group_base_next[idx] {
+				for member in r.file.proc_groups[idx].members {
+					ast_reach_mark_name(r, member)
+				}
+			}
+		}
+	}
+	if pi, pok := r.proc_head[name]; pok {
+		for idx := pi; idx >= 0; idx = r.proc_next[idx] {
+			if !r.needed[idx] {
+				r.needed[idx] = true
+				append(&r.work, idx)
+			}
+		}
+	}
+	if ti, tok := r.template_head[name]; tok {
+		for idx := ti; idx >= 0; idx = r.template_next[idx] {
+			if !r.needed[idx] {
+				r.needed[idx] = true
+				append(&r.work, idx)
+			}
+		}
+	}
+}
+
+@(private)
+ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
+	if e == nil {
+		return
+	}
+	#partial switch e.kind {
+	case .Ident:
+		name := e.name
+		if len(name) >= 1 {
+			if (len(name) > 5 && name[0] == '_' && name[1] == '_' && name[2] == 'p') || ast_reach_plain_maybe(r, name) {
+				ast_reach_mark_name(r, name)
+			}
+		}
+		return
+	case .Int_Literal, .Float_Literal, .Char_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Caller_Location:
+		return
+	case .Call:
+		name := e.name
+		if len(name) >= 1 {
+			if (len(name) > 5 && name[0] == '_' && name[1] == '_' && name[2] == 'p') || ast_reach_plain_maybe(r, name) {
+				ast_reach_mark_name(r, name)
+			}
+		}
+	case:
+	}
+	ast_reach_expr(r, e.left)
+	ast_reach_expr(r, e.right)
+	ast_reach_expr(r, e.low)
+	ast_reach_expr(r, e.high)
+	for a in e.args {
+		ast_reach_expr(r, a)
+	}
+	for ke in e.key_exprs {
+		ast_reach_expr(r, ke)
+	}
+	if e.type_expr != nil && e.type_expr.array_len_expr != nil {
+		ast_reach_expr(r, e.type_expr.array_len_expr)
+	}
+}
+
+@(private)
+ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
+	if st == nil {
+		return
+	}
+	ast_reach_expr(r, st.lhs)
+	for le in st.lhs_list {
+		ast_reach_expr(r, le)
+	}
+	ast_reach_expr(r, st.expr)
+	for ee in st.exprs {
+		ast_reach_expr(r, ee)
+	}
+	ast_reach_expr(r, st.cond)
+	ast_reach_stmt(r, st.init)
+	ast_reach_stmt(r, st.post)
+	for ch in st.body {
+		ast_reach_stmt(r, ch)
+	}
+	for ch in st.else_body {
+		ast_reach_stmt(r, ch)
+	}
+	for &c in st.cases {
+		for v in c.values {
+			ast_reach_expr(r, v)
+		}
+		for ch in c.body {
+			ast_reach_stmt(r, ch)
+		}
+	}
+}
+
+@(private)
+compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool) -> []bool {
+	n := len(file.procs)
+	r := Ast_Reach{
+		file = file,
+		is_template = is_template,
+		needed = make([]bool, n),
+		proc_head = make(map[string]int),
+		proc_next = make([]int, n),
+		template_head = make(map[string]int),
+		template_next = make([]int, n),
+		group_head = make(map[string]int),
+		group_next = make([]int, len(file.proc_groups)),
+		group_base_head = make(map[string]int),
+		group_base_next = make([]int, len(file.proc_groups)),
+	}
+	defer delete(r.work)
+	defer delete(r.proc_head)
+	defer delete(r.proc_next)
+	defer delete(r.template_head)
+	defer delete(r.template_next)
+	defer delete(r.group_head)
+	defer delete(r.group_next)
+	defer delete(r.group_base_head)
+	defer delete(r.group_base_next)
+	for i in 0 ..< n {
+		r.proc_next[i] = -1
+		r.template_next[i] = -1
+		apd := &file.procs[i]
+		if is_template[i] {
+			if head, exists := r.template_head[apd.name]; exists {
+				r.template_next[i] = head
+			}
+			r.template_head[apd.name] = i
+			ast_reach_add_plain_bloom(&r, apd.name)
+		} else {
+			if head, exists := r.proc_head[apd.name]; exists {
+				r.proc_next[i] = head
+			}
+			r.proc_head[apd.name] = i
+			ast_reach_add_plain_bloom(&r, apd.name)
+		}
+	}
+	for i in 0 ..< len(file.proc_groups) {
+		r.group_next[i] = -1
+		r.group_base_next[i] = -1
+		name := file.proc_groups[i].name
+		if head, exists := r.group_head[name]; exists {
+			r.group_next[i] = head
+		}
+		r.group_head[name] = i
+		ast_reach_add_plain_bloom(&r, name)
+		base_g := call_base_name(name)
+		ast_reach_add_plain_bloom(&r, base_g)
+		if head_b, exists_b := r.group_base_head[base_g]; exists_b {
+			r.group_base_next[i] = head_b
+		}
+		r.group_base_head[base_g] = i
+	}
+	for i in 0 ..< n {
+		apd := &file.procs[i]
+		if !is_template[i] && (apd.name == "main" || apd.is_init || apd.is_fini) {
+			if !r.needed[i] {
+				r.needed[i] = true
+				append(&r.work, i)
+			}
+		}
+	}
+	for &cd in file.consts {
+		ast_reach_expr(&r, cd.expr)
+		ast_reach_expr(&r, cd.when_cond)
+	}
+	for &gd in file.globals {
+		ast_reach_expr(&r, gd.expr)
+	}
+	for &ed in file.enums {
+		for &ef in ed.fields {
+			ast_reach_expr(&r, ef.value)
+		}
+	}
+	for &sd in file.structs {
+		for pd in sd.poly_defaults {
+			ast_reach_expr(&r, pd)
+		}
+	}
+	for len(r.work) > 0 {
+		ai := r.work[len(r.work) - 1]
+		resize(&r.work, len(r.work) - 1)
+		apd := &file.procs[ai]
+		if apd.is_foreign {
+			continue
+		}
+		for &param in apd.params {
+			ast_reach_expr(&r, param.default_expr)
+		}
+		for st in apd.body {
+			ast_reach_stmt(&r, st)
+		}
+	}
+	return r.needed
+}
+
+check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false) -> (program: checked.Program, ok: bool) {
 	if file.package_name != "main" {
 		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
 		return {}, false
 	}
 
 	types.table_init(&program.types)
+	t_sem0 := time.tick_now()
+	t_sp := time.tick_now()
+	sp :: proc(label: string, prev: ^time.Tick, enabled: bool) {
+		now := time.tick_now()
+		if enabled {
+			fmt.eprintfln("timings:   sema %s %.1f ms", label, time.duration_milliseconds(time.tick_diff(prev^, now)))
+		}
+		prev^ = now
+	}
 	when_env: Const_Env
 	when_env.diags = diags
 	when_env.tt = &program.types
@@ -14474,6 +14821,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false) 
 		if file.missing_member_nodes != nil {
 		for mmp in file.missing_member_nodes { append(&program.types.missing_member_positions, mmp) }
 	}
+	sp("names", &t_sp, show_timings)
 	program.types.array_len_consts = make(map[string]int)
 	{
 		pending_al := true
@@ -14509,6 +14857,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false) 
 		}
 	}
 
+	sp("array_lengths", &t_sp, show_timings)
 	struct_ids := make([]types.ID, len(file.structs))
 	defer delete(struct_ids)
 	struct_states := make([]Struct_Layout_State, len(file.structs))
@@ -14548,6 +14897,14 @@ check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false) 
 		}
 		union_ids[i] = types.add_union_placeholder(&program.types, ud.name)
 	}
+	sp("placeholders", &t_sp, show_timings)
+	alias_candidates := make([dynamic]int, 0, 64)
+	for &cd_ac, ci_ac in file.consts {
+		if const_may_be_type_alias(cd_ac.expr) {
+			append(&alias_candidates, ci_ac)
+		}
+	}
+	defer delete(alias_candidates)
 	enum_ids := make([]types.ID, len(file.enums))
 	defer delete(enum_ids)
 	{
@@ -14571,12 +14928,13 @@ check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false) 
 						break
 					}
 					alias_pending = false
-					for &cd in file.consts {
+					for ci_ac2 in alias_candidates {
+						cd := &file.consts[ci_ac2]
 						if _, already := types.lookup_alias(&program.types, cd.name); already {
 							continue
 						}
 						scratch: diag.List
-						tid, tid_ok := const_decl_type_id(&program.types, &cd, &scratch, &when_env)
+						tid, tid_ok := const_decl_type_id(&program.types, cd, &scratch, &when_env)
 						diag.destroy(&scratch)
 						if tid_ok && tid != types.INVALID && tid != types.VOID {
 types.add_alias(&program.types, cd.name, tid)
@@ -14788,6 +15146,7 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 	}
 	{
+	sp("decls", &t_sp, show_timings)
 		len_progress := true
 		for len_pass in 0 ..< len(file.consts) + 1 {
 			if !len_progress {
@@ -14831,12 +15190,13 @@ types.add_alias(&program.types, cd.name, tid)
 					}
 				}
 			}
-			for &cd in file.consts {
+			for ci_ac2 in alias_candidates {
+				cd := &file.consts[ci_ac2]
 				if _, already := types.lookup_alias(&program.types, cd.name); already {
 					continue
 				}
 				scratch: diag.List
-				tid, tid_ok := const_decl_type_id(&program.types, &cd, &scratch, &when_env)
+				tid, tid_ok := const_decl_type_id(&program.types, cd, &scratch, &when_env)
 				diag.destroy(&scratch)
 				if tid_ok && tid != types.INVALID && tid != types.VOID {
 					types.add_alias(&program.types, cd.name, tid)
@@ -14845,6 +15205,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
+	sp("array_lens", &t_sp, show_timings)
 	layout_env := Struct_Layout_Env{
 		tt = &program.types,
 		decls = file.structs,
@@ -14893,12 +15254,13 @@ types.add_alias(&program.types, cd.name, tid)
 				break
 			}
 			pending2 = false
-			for &cd in file.consts {
+			for ci_ac2 in alias_candidates {
+				cd := &file.consts[ci_ac2]
 				if _, already2 := types.lookup_alias(&program.types, cd.name); already2 {
 					continue
 				}
 				scratch2: diag.List
-				tid2, tid2_ok := const_decl_type_id(&program.types, &cd, &scratch2, &when_env)
+				tid2, tid2_ok := const_decl_type_id(&program.types, cd, &scratch2, &when_env)
 				diag.destroy(&scratch2)
 				if tid2_ok && tid2 != types.INVALID && tid2 != types.VOID {
 					types.add_alias(&program.types, cd.name, tid2)
@@ -14912,6 +15274,7 @@ types.add_alias(&program.types, cd.name, tid)
 		return {}, false
 	}
 
+	sp("layout", &t_sp, show_timings)
 	// Procedure signatures and parameter slots.
 	const_env: Const_Env
 	const_env.diags = diags
@@ -14989,6 +15352,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
+	sp("const_eval", &t_sp, show_timings)
 	enum_infos := make([dynamic]Enum_Info, 0, len(file.enums))
 	const_env.enums = &enum_infos
 	defer {
@@ -15090,12 +15454,12 @@ types.add_alias(&program.types, cd.name, tid)
 			program.types.enum_member_values = make(map[string]u64)
 		}
 		for m_reg in ei.members {
-			key_reg := make([dynamic]u8, 0, len(ed.name) + 1 + len(m_reg.name))
-			for ch_reg in 0 ..< len(ed.name) { append(&key_reg, ed.name[ch_reg]) }
-			append(&key_reg, '.')
-			for ch_reg2 in 0 ..< len(m_reg.name) { append(&key_reg, m_reg.name[ch_reg2]) }
-			program.types.enum_member_values[strings.clone(string(key_reg[:]), context.allocator)] = m_reg.value
-			delete(key_reg)
+			klen_reg := len(ed.name) + 1 + len(m_reg.name)
+			kbuf_reg := make([]u8, klen_reg)
+			copy(kbuf_reg[:len(ed.name)], ed.name)
+			kbuf_reg[len(ed.name)] = '.'
+			copy(kbuf_reg[len(ed.name) + 1:], m_reg.name)
+			program.types.enum_member_values[string(kbuf_reg)] = m_reg.value
 		}
 		if program.enum_names == nil {
 			program.enum_names = make(map[int][]string)
@@ -15141,7 +15505,9 @@ types.add_alias(&program.types, cd.name, tid)
 		append_builtin_enum(&enum_infos, &program.types, "Atomic_Memory_Order", []string{"Relaxed", "Consume", "Acquire", "Release", "Acq_Rel", "Seq_Cst"})
 		append_builtin_enum(&enum_infos, &program.types, "Futex_Operation", []string{"Wait", "Wake"})
 	}
+	sp("enums", &t_sp, show_timings)
 	const_env.enums = &enum_infos
+	init_enum_member_maps(&const_env)
 	templates := make([dynamic]Generic_Template, 0, 4)
 	defer {
 		for &t in templates {
@@ -15163,52 +15529,50 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 	has_main := false
 	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals}
+	is_template := make([]bool, len(file.procs))
+	defer delete(is_template)
 	for &apd, apd_index in file.procs {
 		if apd.name == "main" {
 			has_main = true
 		}
-
-		{
-			poly_names := make([dynamic]string, 0, 2)
-			for en in apd.enclosing_poly_names {
-				append(&poly_names, en)
+		if len(apd.poly_names) == 0 && len(apd.enclosing_poly_names) == 0 {
+			continue
+		}
+		poly_names := make([dynamic]string, 0, len(apd.poly_names) + len(apd.enclosing_poly_names))
+		for en in apd.enclosing_poly_names {
+			append(&poly_names, en)
+		}
+		for pn in apd.poly_names {
+			append(&poly_names, pn)
+		}
+		if len(poly_names) > 0 {
+			if apd.is_foreign {
+				diag.add(diags, apd.name_pos, "foreign procedures cannot be polymorphic yet")
+				valid = false
 			}
-			for &param in apd.params {
-				collect_poly_names(param.type_expr, &poly_names)
-				if len(param.name) > 1 && param.name[0] == '$' {
-					poly_name := param.name[1:]
-					found_existing := false
-					for existing in poly_names {
-						if existing == poly_name {
-							found_existing = true
-							break
-						}
-					}
-					if !found_existing {
-						append(&poly_names, poly_name)
-					}
-				}
+			if apd.name == "main" {
+				diag.add(diags, apd.name_pos, "entry point 'main' cannot be polymorphic")
+				valid = false
 			}
-			for &rp in apd.returns {
-				collect_poly_names(rp.type_expr, &poly_names)
-			}
-			if apd.return_type != nil {
-				collect_poly_names(apd.return_type, &poly_names)
-			}
-			if len(poly_names) > 0 {
-				if apd.is_foreign {
-					diag.add(diags, apd.name_pos, "foreign procedures cannot be polymorphic yet")
-					valid = false
-				}
-
-				if apd.name == "main" {
-					diag.add(diags, apd.name_pos, "entry point 'main' cannot be polymorphic")
-					valid = false
-				}
-				append(&templates, Generic_Template{decl = &apd, poly_names = poly_names})
-				continue
-			}
+			append(&templates, Generic_Template{decl = &apd, poly_names = poly_names})
+			is_template[apd_index] = true
+		} else {
 			delete(poly_names)
+		}
+	}
+	sp("templates", &t_sp, show_timings)
+	ast_needed: []bool
+	if reachable_only {
+		ast_needed = compute_ast_reachable(file, is_template)
+		defer delete(ast_needed)
+	}
+	sp("ast_reach", &t_sp, show_timings)
+	for &apd, apd_index in file.procs {
+		if is_template[apd_index] {
+			continue
+		}
+		if reachable_only && !ast_needed[apd_index] {
+			continue
 		}
 
 		cp: checked.Procedure
@@ -15427,6 +15791,7 @@ types.add_alias(&program.types, cd.name, tid)
 		info.align = info.size
 	}
 
+	sp("signatures", &t_sp, show_timings)
 	// Package-level variables. Collect all declared names/types first so pointer
 	// and slice initializers can refer to globals declared later in the file.
 	const_env.program = &program
@@ -15782,6 +16147,7 @@ types.add_alias(&program.types, cd.name, tid)
 		return {}, false
 	}
 
+	sp("globals", &t_sp, show_timings)
 	// Check procedure bodies.
 	reserve(&program.procs, len(program.procs) + 4096)
 	proc_groups := make([dynamic]Proc_Group_Info, 0, len(file.proc_groups))
@@ -15793,12 +16159,16 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 	for &gd in file.proc_groups {
 		ginfo := Proc_Group_Info{name = gd.name}
+		group_skip := false
 		for member_name in gd.members {
 			mi := find_proc(&program, member_name)
 			if mi < 0 {
 				ti := find_generic_template(&tmp_c, member_name)
 				if ti >= 0 {
 					append(&ginfo.members, -(ti + 1))
+				} else if reachable_only {
+					group_skip = true
+					break
 				} else {
 					diag.add(diags, gd.pos, "procedure group '%s' references unknown procedure '%s'", gd.name, member_name)
 					valid = false
@@ -15806,6 +16176,10 @@ types.add_alias(&program.types, cd.name, tid)
 			} else {
 				append(&ginfo.members, mi)
 			}
+		}
+		if group_skip {
+			delete(ginfo.members)
+			continue
 		}
 		if len(ginfo.members) > 0 {
 			append(&proc_groups, ginfo)
@@ -15853,6 +16227,7 @@ types.add_alias(&program.types, cd.name, tid)
 			c.group_by_base[base_g_ix] = gi_ix
 		}
 	}
+	sp("proc_prep", &t_sp, show_timings)
 	for len(reach.queue) > 0 {
 		i := reach.queue[len(reach.queue) - 1]
 		resize(&reach.queue, len(reach.queue) - 1)
@@ -15940,6 +16315,7 @@ types.add_alias(&program.types, cd.name, tid)
 	delete(c.scopes.usings)
 	delete(c.scopes.using_marks)
 
+	sp("bodies", &t_sp, show_timings)
 	// Ensure unused constant declarations are still validated.
 	for i in 0 ..< len(const_env.entries) {
 		saved_nd := len(diags.items)
