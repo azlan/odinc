@@ -133,9 +133,11 @@ Table :: struct {
 	unions: [dynamic]Union_Data,
 	array_len_consts: map[string]int,
 	anon_enum_members: map[ID][]Anon_Enum_Member,
+	aliases: map[string]ID,
 }
 
 table_init :: proc(t: ^Table) {
+	t.aliases = make(map[string]ID)
 	append(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
 	append(&t.infos, Info{kind = .Void, name = "void"})
 	append(&t.infos, Info{kind = .Int, size = 8, align = 8, name = "int"})
@@ -190,6 +192,12 @@ table_destroy :: proc(t: ^Table) {
 	}
 	if t.array_len_consts != nil {
 		delete(t.array_len_consts)
+	}
+	if t.aliases != nil {
+		for alias_name in t.aliases {
+			delete(alias_name)
+		}
+		delete(t.aliases)
 	}
 	delete(t.infos)
 	for &s in t.structs {
@@ -299,12 +307,37 @@ is_float :: proc(t: ^Table, id: ID) -> bool {
 }
 
 find_named :: proc(t: ^Table, name: string) -> ID {
+	if t.aliases != nil {
+		if aid, a_ok := t.aliases[name]; a_ok {
+			return aid
+		}
+	}
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		if (t.infos[i].kind == .Struct || t.infos[i].kind == .Union || t.infos[i].kind == .Bit_Set || t.infos[i].kind == .Simd || t.infos[i].is_enum || t.infos[i].is_distinct || (t.infos[i].kind == .Procedure && t.infos[i].name != "proc")) && t.infos[i].name == name {
 			return ID(i)
 		}
 	}
 	return INVALID
+}
+
+add_alias :: proc(t: ^Table, name: string, id: ID) {
+	if t.aliases == nil {
+		t.aliases = make(map[string]ID)
+	}
+	if _, exists := t.aliases[name]; exists {
+		return
+	}
+	name_copy := make([]u8, len(name))
+	copy(name_copy, name)
+	t.aliases[string(name_copy)] = id
+}
+
+lookup_alias :: proc(t: ^Table, name: string) -> (ID, bool) {
+	if t.aliases == nil {
+		return INVALID, false
+	}
+	id, ok := t.aliases[name]
+	return id, ok
 }
 
 is_enum :: proc(t: ^Table, id: ID) -> bool {

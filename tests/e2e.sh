@@ -4486,6 +4486,38 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run bitfield_bitset_const_type_alias 42 'package main
+Sort_Kind :: enum { Less, Ordered, Ordered_Reverse, Less_Reverse_Constant }
+HODGEPODGE_ORDERED_KINDS :: bit_set[Sort_Kind]{.Ordered, .Ordered_Reverse}
+BitF :: struct {
+	_: u32,
+	using _: bit_field u32 {
+		_: u32 | 16,
+		disposition: u32 | 8,
+		type: u32 | 8,
+	},
+}
+
+Pt :: ^int
+get_errno :: proc() -> int {
+	foreign libc {
+		__errno_probe :: proc() -> ^int ---
+	}
+	return 42
+}
+main :: proc() -> int {
+	if !(Sort_Kind.Ordered in HODGEPODGE_ORDERED_KINDS) { return 1 }
+	f: BitF
+	f.disposition = 3
+	f.type = 5
+	if f.disposition != 3 { return 2 }
+	if f.type != 5 { return 3 }
+	p: Pt
+	_ = p
+	if get_errno() != 42 { return 4 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

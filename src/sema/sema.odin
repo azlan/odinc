@@ -327,6 +327,21 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 }
 
 @(private)
+
+const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.List) -> (types.ID, bool) {
+	e := cd.expr
+	if e == nil {
+		return types.INVALID, false
+	}
+	if e.type_expr != nil && e.kind == .Int_Literal {
+		return resolve_type_expr(tt, e.type_expr, diags, "type alias")
+	}
+	if e.kind == .Ident {
+		return type_id_from_name(tt, e.name)
+	}
+	return types.INVALID, false
+}
+
 resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intrinsic: string) -> (types.ID, bool) {
 	if e != nil && e.type_expr != nil {
 		if e.type_expr.kind == .Named && e.type_expr.pkg == "" && len(e.type_expr.type_args) == 0 {
@@ -1079,7 +1094,41 @@ case .Quo, .Rem:
 		diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		return {}, false
 
-	case .Address_Of, .Deref, .Index, .Struct_Literal, .Array_Literal:
+	case .Array_Literal:
+		if e.type_expr != nil {
+			bid, bid_ok := resolve_type_expr(env.tt, e.type_expr, env.diags, "bit_set type")
+			if bid_ok && types.kind_of(env.tt, bid) == .Bit_Set {
+				elem := types.elem_of(env.tt, bid)
+				bits: u64 = 0
+				for arg in e.args {
+					bit_idx: u64
+					if arg.kind == .Field && arg.left == nil && env.enums != nil && types.is_enum(env.tt, elem) {
+						mv, mv_ok := find_enum_member(env.tt, env.enums, elem, arg.name)
+						if !mv_ok {
+							diag.add(env.diags, arg.pos, "enum has no member '%s'", arg.name)
+							return {}, false
+						}
+						bit_idx = mv
+					} else {
+						av, av_ok := const_eval_expr(env, arg, false)
+						if !av_ok {
+							return {}, false
+						}
+						bit_idx = av.int_value
+					}
+					if bit_idx >= 64 {
+						diag.add(env.diags, arg.pos, "bit_set element is out of range")
+						return {}, false
+					}
+					bits |= u64(1) << uint(bit_idx)
+				}
+				return Const_Value{type = bid, int_value = bits}, true
+			}
+		}
+		diag.add(env.diags, e.pos, "expression is not a compile-time constant")
+		return {}, false
+
+	case .Address_Of, .Deref, .Index, .Struct_Literal:
 		diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		return {}, false
 	}
@@ -2464,7 +2513,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	max_align := 1
 	for &field in sd.fields {
 		for existing in data.fields {
-			if existing.name == field.name {
+			if existing.name == field.name && field.name != "_" {
 				diag.add(env.diags, field.name_pos, "duplicate field '%s' in struct '%s'", field.name, sd.name)
 				env.state[index] = .Failed
 				return false
@@ -2679,7 +2728,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			break
 		}
 		for existing in data.fields {
-			if existing.name == field.name {
+			if existing.name == field.name && field.name != "_" {
 				diag.add(diags, field.type_expr.pos, "duplicate field '%s' in struct '%s'", field.name, te.name)
 				ok = false
 				break
@@ -3057,7 +3106,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				break
 			}
 			for existing in data.fields {
-				if existing.name == field.name {
+				if existing.name == field.name && field.name != "_" {
 					diag.add(diags, field.type_expr.pos, "duplicate field '%s' in anonymous struct", field.name)
 					ok = false
 					break
@@ -3683,6 +3732,9 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.pos = e.pos
 				out.type = v.type
 				if types.is_enum(&c.program.types, v.type) {
+					out.kind = .Int_Literal
+					out.int_value = v.int_value
+				} else if types.kind_of(&c.program.types, v.type) == .Bit_Set {
 					out.kind = .Int_Literal
 					out.int_value = v.int_value
 				} else if types.is_integer(&c.program.types, v.type) || v.type == types.TYPEID {
@@ -7742,6 +7794,27 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 		union_ids[i] = types.add_union_placeholder(&program.types, ud.name)
 	}
+	{
+		pending := true
+		for pass in 0 ..< len(file.consts) + 1 {
+			if !pending {
+				break
+			}
+			pending = false
+			for &cd in file.consts {
+				if _, already := types.lookup_alias(&program.types, cd.name); already {
+					continue
+				}
+				scratch: diag.List
+				tid, tid_ok := const_decl_type_id(&program.types, &cd, &scratch)
+				diag.destroy(&scratch)
+				if tid_ok && tid != types.INVALID && tid != types.VOID {
+					types.add_alias(&program.types, cd.name, tid)
+					pending = true
+				}
+			}
+		}
+	}
 	layout_env := Struct_Layout_Env{
 		tt = &program.types,
 		decls = file.structs,
@@ -8018,7 +8091,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		delete(const_env.owned_strings)
 	}
 	for &cd in file.consts {
-		append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
+		if aid, a_ok := types.lookup_alias(&program.types, cd.name); a_ok {
+			append(&const_env.entries, Const_Entry{decl = &cd, state = .Resolved, value = Const_Value{type = types.TYPEID, int_value = u64(aid)}})
+		} else {
+			append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
+		}
 	}
 
 	enum_infos := make([dynamic]Enum_Info, 0, len(file.enums))
