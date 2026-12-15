@@ -3210,14 +3210,12 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 	}
 	if te.kind == .Named && len(te.type_args) > 0 {
 		for &inst in c.program.types.generic_insts {
-			if inst.name == te.name && inst.id == at {
+			if (inst.name == te.name || same_base_name(inst.name, te.name)) && inst.id == at {
+				if len(inst.bounds) != len(te.type_args) {
+					return false
+				}
 				for b, bi in inst.bounds {
-					if bi >= len(bounds) {
-						return false
-					}
-					if bounds[bi] == types.INVALID {
-						bounds[bi] = b
-					} else if bounds[bi] != b {
+					if !infer_poly_from_type(c, tmpl, te.type_args[bi], b, bounds, int_bounds) {
 						return false
 					}
 				}
@@ -6952,6 +6950,13 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		if left.kind == .Set_Literal && types.kind_of(&c.program.types, right.type) == .Bit_Set && (len(left.args) == 0 || types.bitset_elem(&c.program.types, right.type) == types.bitset_elem(&c.program.types, left.type)) {
 			left.type = right.type
 			left.kind = .Set_Literal
+		}
+		// len()/cap() results (INT) adapt to a uint operand, matching
+		// official uint op len() mixing (e.g. uint(i) % len(data)).
+		if left.type == types.U64 && right.type == types.INT && (right.kind == .Len || right.kind == .Cap) {
+			coerce_expr(c, right, left.type)
+		} else if right.type == types.U64 && left.type == types.INT && (left.kind == .Len || left.kind == .Cap) {
+			coerce_expr(c, left, right.type)
 		}
 		out := new_expr(c)
 		out.kind = .Binary
