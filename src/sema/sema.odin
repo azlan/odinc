@@ -4274,7 +4274,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		base_kind := types.kind_of(&c.program.types, base.type)
 		result_type := types.INVALID
 		#partial switch base_kind {
-		case .Array, .Slice, .Dynamic:
+		case .Array, .Slice, .Dynamic, .Multi_Pointer:
 			result_type = types.add_slice(&c.program.types, types.elem_of(&c.program.types, base.type))
 		case .String:
 			result_type = types.STRING

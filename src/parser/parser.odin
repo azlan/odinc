@@ -1622,6 +1622,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 		}
 		sd.poly_names = poly_names[:]
 	}
+	skip_where_clauses(p, file)
 	skip_directives(p)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
 		return sd, false
@@ -2121,7 +2122,7 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Global_Decl, ok
 		gd.type_expr = te
 		// The initializer is optional for typed globals; when absent the global
 		// is zero-initialized. Do not consume the next declaration's token.
-		if peek(p).kind != .Assign {
+		if peek(p).kind != .Assign && peek(p).kind != .Colon {
 			return gd, true
 		}
 		advance(p)
@@ -2275,6 +2276,34 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 				}
 				if peek(p).kind == .Dot_Dot {
 					advance(p)
+					if peek(p).kind == .Dot {
+						advance(p)
+						if len(names) != 1 {
+							fail(p, peek(p), "variadic parameter must have a single name")
+							delete(names)
+							delete(params)
+							return false
+						}
+						if pd.variadic {
+							fail(p, peek(p), "multiple variadic parameters are not allowed")
+							delete(names)
+							delete(params)
+							return false
+						}
+						any_te := new_type_expr(p, .Named, peek(p).pos)
+						any_te.name = "any"
+						pd.variadic = true
+						append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = any_te, variadic = true})
+						delete(names)
+						if peek(p).kind == .Comma {
+							advance(p)
+							if peek(p).kind == .RParen {
+								break
+							}
+							continue
+						}
+						break
+					}
 					if len(names) != 1 {
 						fail(p, peek(p), "variadic parameter must have a single name")
 						delete(names)
@@ -2796,7 +2825,7 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		s.type_expr = te
 		// Typed declarations may omit `= expr`; the local is then
 		// zero-initialized. Leave the next statement/line terminator alone.
-		if peek(p).kind == .Assign {
+		if peek(p).kind == .Assign || peek(p).kind == .Colon {
 			advance(p)
 			if peek(p).kind == .Minus && peek_next(p).kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 2].kind == .Minus {
 				advance(p)

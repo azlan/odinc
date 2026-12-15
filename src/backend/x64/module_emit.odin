@@ -1448,6 +1448,14 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		mov_m64_r64(e, .RAX, 0, .RCX)
 		mov_r64_imm64(e, .RCX, u64(info.array_len))
 		mov_m64_r64(e, .RAX, 8, .RCX)
+	} else if base_kind == .Multi_Pointer {
+		stride = types.size_of(tt, types.elem_of(tt, expr.left.type))
+		emit_expr(p, expr.left)
+		mov_r64_r64(e, .RCX, .RAX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		mov_m64_r64(e, .RAX, 0, .RCX)
+		mov_r64_imm64(e, .RCX, 0x7fffffffffffffff)
+		mov_m64_r64(e, .RAX, 8, .RCX)
 	} else {
 		if base_kind == .Slice || base_kind == .Dynamic {
 			stride = types.size_of(tt, types.elem_of(tt, expr.left.type))
