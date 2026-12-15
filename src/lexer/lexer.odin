@@ -36,6 +36,7 @@ Token_Kind :: enum {
 	Kw_Union,
 	Kw_In,
 	Kw_Not_In,
+	Kw_Fallthrough,
 	Hash,
 	Dollar,
 	At,
@@ -140,6 +141,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Kw_Union:       return "'union'"
 	case .Kw_In:          return "'in'"
 	case .Kw_Not_In:      return "'not_in'"
+	case .Kw_Fallthrough: return "'fallthrough'"
 	case .Hash:           return "'#'"
 	case .Dollar:         return "'$'"
 	case .At:             return "'@'"
@@ -340,6 +342,7 @@ keyword_kind :: proc(word: string) -> Token_Kind {
 	case "union":    return .Kw_Union
 	case "in":       return .Kw_In
 	case "not_in":   return .Kw_Not_In
+	case "fallthrough": return .Kw_Fallthrough
 	}
 	return .Ident
 }

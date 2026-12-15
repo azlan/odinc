@@ -3617,7 +3617,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RCX, 0, .RAX)
 			mov_m64_r64(e, .RCX, 8, .RAX)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .I128, .U128, .Quaternion64, .Quaternion128, .Quaternion256:
+		case .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Typeid, .I128, .U128:
+			mov_r32_imm32(e, .RAX, 0)
+		case .Union, .Dynamic:
+			temp_off_u := alloc_temp(p, types.size_of(&p.m.program.types, expr.type))
+			emit_zero_bytes_at_rbp(p, -i32(temp_off_u), types.size_of(&p.m.program.types, expr.type))
+			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_u))
+		case .Invalid, .Void, .F32, .F64, .Array, .Struct, .Bit_Set, .Complex64, .Complex128, .Simd, .Context, .Quaternion64, .Quaternion128, .Quaternion256:
 			ud2(e)
 		}
 
@@ -3653,7 +3659,17 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				bind_label(p, ok_label_b)
 			} else {
 			nret := 1
-			if left_call.callee >= 0 {
+			if left_call.kind == .Make && left_call.or_index == 1 {
+				nret = 2
+			} else if left_call.kind == .New_Alloc {
+				nret = 2
+			} else if left_call.kind == .Overflow_Op {
+				nret = 2
+			} else if left_call.kind == .Type_Assert {
+				nret = 1 + left_call.or_index
+			} else if left_call.kind == .Atomic && left_call.or_index == 6 {
+				nret = 2
+			} else if left_call.callee >= 0 {
 				nret = len(p.m.program.procs[left_call.callee].returns)
 			} else {
 				nret = len(types.proc_data(tt, left_call.left.type).returns)
@@ -3663,7 +3679,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			res_off := 0
 			err_slot_off := 0
 			if nret > 1 {
-				res_off = emit_call(p, left_call)
+				res_off = emit_multi_call_or_assert(p, left_call)
 				cursor := 0
 				for i in 0 ..< nret {
 					slot := return_slot_offset(tt, call_return_type_at(p, left_call, i), &cursor)
@@ -3957,6 +3973,15 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Set_Literal:
 		{
+			{
+				sk_sl := types.kind_of(&p.m.program.types, expr.type)
+				if sk_sl == .Slice || sk_sl == .String || sk_sl == .Dynamic || sk_sl == .Array || sk_sl == .Struct || sk_sl == .Simd {
+					temp_off_sl := alloc_temp(p, types.size_of(&p.m.program.types, expr.type))
+					emit_zero_bytes_at_rbp(p, -i32(temp_off_sl), types.size_of(&p.m.program.types, expr.type))
+					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_sl))
+					break
+				}
+			}
 			if types.kind_of(&p.m.program.types, expr.type) == .Dynamic {
 				temp_off_dyn := alloc_temp(p, types.size_of(&p.m.program.types, expr.type))
 				emit_zero_bytes_at_rbp(p, -i32(temp_off_dyn), types.size_of(&p.m.program.types, expr.type))
@@ -4613,7 +4638,7 @@ case .Complex_Construct:
 
 	case .Binary:
 		left_kind := types.kind_of(&p.m.program.types, expr.left.type)
-		if (left_kind == .String || left_kind == .Slice || left_kind == .Any) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
+		if (left_kind == .String || left_kind == .Slice || left_kind == .Any || left_kind == .Dynamic) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
 			emit_nil_header_comparison(p, expr)
 			return
 		}
@@ -4653,6 +4678,10 @@ case .Complex_Construct:
 				mov_r32_imm32(e, .RCX, 1)
 				xor_r64_r64(e, .RAX, .RCX)
 			}
+			break
+		}
+		if (expr.binary_op == .Eq || expr.binary_op == .Ne) && types.kind_of(&p.m.program.types, expr.left.type) == .Union {
+			emit_union_equality(p, expr)
 			break
 		}
 		if (expr.binary_op == .Eq || expr.binary_op == .Ne) && (types.kind_of(&p.m.program.types, expr.left.type) == .Array || types.kind_of(&p.m.program.types, expr.right.type) == .Array) {
@@ -4882,6 +4911,9 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 	if e.kind == .Make && e.or_index == 1 {
 		return e.type if index == 0 else types.RAWPTR
 	}
+	if e.kind == .New_Alloc {
+		return e.type if index == 0 else types.RAWPTR
+	}
 	if e.kind == .Overflow_Op {
 		return e.type if index == 0 else types.BOOL
 	}
@@ -5018,6 +5050,25 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	if call.kind == .Overflow_Op {
 		return emit_overflow_multi(p, call)
 	}
+	if call.kind == .New_Alloc {
+		e := &p.m.e
+		tt := &p.m.program.types
+		rets := make([dynamic]checked.Return_Info, 0, 2)
+		defer delete(rets)
+		append(&rets, checked.Return_Info{type = call.type, local = -1})
+		append(&rets, checked.Return_Info{type = types.RAWPTR, local = -1})
+		buf_off := alloc_temp(p, return_buffer_size(tt, rets[:]))
+		emit_new_expr(p, call)
+		mov_m64_r64(e, .RBP, -i32(buf_off), .RAX)
+		{
+			cursor := 0
+			return_slot_offset(tt, call.type, &cursor)
+			err_slot := return_slot_offset(tt, types.RAWPTR, &cursor)
+			xor_r32_r32(e, .RAX, .RAX)
+			mov_m64_r64(e, .RBP, -i32(buf_off) + i32(err_slot), .RAX)
+		}
+		return buf_off
+	}
 	if call.kind == .Atomic && call.or_index == 6 {
 		e := &p.m.e
 		tt := &p.m.program.types
@@ -5105,6 +5156,9 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 	if e.kind == .Atomic && e.or_index == 6 {
 		return true
 	}
+	if e.kind == .New_Alloc {
+		return true
+	}
 	if e.kind != .Call {
 		return false
 	}
@@ -5170,6 +5224,44 @@ emit_array_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		mov_r32_imm32(e, .RCX, 1)
 		xor_r64_r64(e, .RAX, .RCX)
 	}
+}
+
+@(private)
+emit_union_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	udata := types.union_data(tt, expr.left.type)
+	emit_expr(p, expr.left)
+	push_rax(p)
+	emit_expr(p, expr.right)
+	mov_r64_r64(e, .R9, .RAX)
+	pop_reg(p, .R8)
+	ne_label := new_label(p)
+	done_label := new_label(p)
+	mov_r64_m64(e, .RAX, .R8, i32(udata.tag_offset))
+	mov_r64_m64(e, .RCX, .R9, i32(udata.tag_offset))
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .NE, ne_label)
+	off_ue := 0
+	for off_ue + 8 <= udata.data_size {
+		mov_r64_m64(e, .RAX, .R8, i32(off_ue))
+		mov_r64_m64(e, .RCX, .R9, i32(off_ue))
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .NE, ne_label)
+		off_ue += 8
+	}
+	for off_ue < udata.data_size {
+		movzx_r32_m8(e, .RAX, .R8, i32(off_ue))
+		movzx_r32_m8(e, .RCX, .R9, i32(off_ue))
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .NE, ne_label)
+		off_ue += 1
+	}
+	mov_r32_imm32(e, .RAX, 1 if expr.binary_op == .Eq else 0)
+	emit_jmp(p, done_label)
+	bind_label(p, ne_label)
+	mov_r32_imm32(e, .RAX, 0 if expr.binary_op == .Eq else 1)
+	bind_label(p, done_label)
 }
 
 @(private)
@@ -5372,9 +5464,14 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				res_off := emit_multi_call_or_assert(p, call)
 				cursor := 0
 				for ret, i in p.procedure.returns {
-					src_off := return_slot_offset(tt, call_return_type_at(p, call, i), &cursor)
+					slot_type_rt := call_return_type_at(p, call, i)
+					src_off := return_slot_offset(tt, slot_type_rt, &cursor)
 					dst_off := p.return_offsets[i]
-					emit_load_value_from_rbp(p, ret.type, -i32(res_off) + i32(src_off))
+					if slot_type_rt != ret.type && types.kind_of(tt, ret.type) == .Union {
+						emit_box_union_value(p, slot_type_rt, ret.type, res_off - src_off)
+					} else {
+						emit_load_value_from_rbp(p, ret.type, -i32(res_off) + i32(src_off))
+					}
 					emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), i32(dst_off))
 				}
 			} else if len(stmt.exprs) == 0 {
@@ -5634,7 +5731,9 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_stmt(p, s)
 			}
 			emit_and_pop_defers(p, case_mark)
-			emit_jmp(p, end_label)
+			if !c.has_fallthrough {
+				emit_jmp(p, end_label)
+			}
 		}
 		resize(&p.loops, len(p.loops) - 1)
 		bind_label(p, end_label)
@@ -5738,6 +5837,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		emit_jmp(p, cond_label)
 		bind_label(p, end_label)
 
+	case .Fallthrough:
 	case .Break:
 		assert(len(p.loops) > 0)
 		break_idx := len(p.loops) - 1

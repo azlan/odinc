@@ -4087,6 +4087,10 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		}
 		return s, true
 
+	case .Kw_Fallthrough:
+		advance(p)
+		return new_stmt(p, .Fallthrough, tok.pos), true
+
 	case .Kw_Continue:
 		advance(p)
 		s := new_stmt(p, .Continue, tok.pos)

@@ -36,7 +36,7 @@ Expr :: struct {
 	indices: []int,
 }
 
-Stmt_Kind :: enum { Init_Local, Init_Locals, Assign, Multi_Assign, Return, Expr, If, For, For_Map, Switch, Block, Break, Continue, Defer }
+Stmt_Kind :: enum { Init_Local, Init_Locals, Assign, Multi_Assign, Return, Expr, If, For, For_Map, Switch, Block, Break, Continue, Defer, Fallthrough }
 
 Switch_Case :: struct {
 	values: []^Expr,
@@ -45,6 +45,7 @@ Switch_Case :: struct {
 	is_default: bool,
 	bound_local: int,
 	bound_type: types.ID,
+	has_fallthrough: bool,
 }
 
 Stmt :: struct {
