@@ -563,3 +563,152 @@ test_parse_switch_failure_cleans_up :: proc(t: ^testing.T) {
 	testing.expect(t, f == nil)
 	testing.expect(t, len(diags.items) > 0)
 }
+
+@(test)
+test_parse_uninitialized_declarations :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+g: int
+p: ^Point
+s: string
+arr: [3]f64
+st: MyStruct
+sl: []int
+c: cstring
+existing: int = 1
+existing2 := 2
+main :: proc() {
+	x: int
+	p: ^Point
+	s: string
+	arr: [3]f64
+	st: MyStruct
+	sl: []int
+	a, b: int
+	semi: u8; after_semi := 1
+	y := 2
+	z: f64 = 3.5
+	u, v := 1, 2
+	w, k: int = 3, 4
+	endvar: bool
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.globals), 9)
+
+	expect_global_nil_expr :: proc(t: ^testing.T, gd: ast.Global_Decl, name: string) {
+		testing.expect_value(t, gd.name, name)
+		testing.expect(t, gd.type_expr != nil)
+		testing.expect(t, gd.expr == nil)
+	}
+
+	expect_global_nil_expr(t, f.globals[0], "g")
+	testing.expect_value(t, f.globals[0].type_expr.kind, ast.Type_Expr_Kind.Named)
+	testing.expect_value(t, f.globals[0].type_expr.name, "int")
+	expect_global_nil_expr(t, f.globals[1], "p")
+	testing.expect_value(t, f.globals[1].type_expr.kind, ast.Type_Expr_Kind.Pointer)
+	testing.expect_value(t, f.globals[1].type_expr.elem.name, "Point")
+	expect_global_nil_expr(t, f.globals[2], "s")
+	testing.expect_value(t, f.globals[2].type_expr.name, "string")
+	expect_global_nil_expr(t, f.globals[3], "arr")
+	testing.expect_value(t, f.globals[3].type_expr.kind, ast.Type_Expr_Kind.Array)
+	testing.expect_value(t, f.globals[3].type_expr.array_len, 3)
+	testing.expect_value(t, f.globals[3].type_expr.elem.name, "f64")
+	expect_global_nil_expr(t, f.globals[4], "st")
+	testing.expect_value(t, f.globals[4].type_expr.name, "MyStruct")
+	expect_global_nil_expr(t, f.globals[5], "sl")
+	testing.expect_value(t, f.globals[5].type_expr.kind, ast.Type_Expr_Kind.Slice)
+	testing.expect_value(t, f.globals[5].type_expr.elem.name, "int")
+	expect_global_nil_expr(t, f.globals[6], "c")
+	testing.expect_value(t, f.globals[6].type_expr.name, "cstring")
+	testing.expect_value(t, f.globals[7].name, "existing")
+	testing.expect(t, f.globals[7].expr != nil)
+	testing.expect_value(t, f.globals[7].expr.kind, ast.Expr_Kind.Int_Literal)
+	testing.expect_value(t, f.globals[8].name, "existing2")
+	testing.expect(t, f.globals[8].type_expr == nil)
+	testing.expect(t, f.globals[8].expr != nil)
+
+	testing.expect_value(t, len(f.procs), 1)
+	body := f.procs[0].body
+	testing.expect_value(t, len(body), 14)
+
+	testing.expect_value(t, body[0].kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, body[0].name, "x")
+	testing.expect(t, body[0].type_expr != nil && body[0].type_expr.name == "int")
+	testing.expect(t, body[0].expr == nil)
+
+	testing.expect_value(t, body[1].kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect(t, body[1].type_expr != nil && body[1].type_expr.kind == ast.Type_Expr_Kind.Pointer)
+	testing.expect(t, body[1].expr == nil)
+	testing.expect(t, body[2].type_expr != nil && body[2].type_expr.name == "string")
+	testing.expect(t, body[2].expr == nil)
+	testing.expect(t, body[3].type_expr != nil && body[3].type_expr.kind == ast.Type_Expr_Kind.Array)
+	testing.expect(t, body[3].type_expr.array_len == 3 && body[3].type_expr.elem.name == "f64")
+	testing.expect(t, body[3].expr == nil)
+	testing.expect(t, body[4].type_expr != nil && body[4].type_expr.name == "MyStruct")
+	testing.expect(t, body[4].expr == nil)
+	testing.expect(t, body[5].type_expr != nil && body[5].type_expr.kind == ast.Type_Expr_Kind.Slice)
+	testing.expect(t, body[5].type_expr.elem.name == "int")
+	testing.expect(t, body[5].expr == nil)
+
+	multi_uninit := body[6]
+	testing.expect_value(t, multi_uninit.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, len(multi_uninit.names), 2)
+	testing.expect_value(t, multi_uninit.names[0], "a")
+	testing.expect_value(t, multi_uninit.names[1], "b")
+	testing.expect(t, multi_uninit.type_expr != nil && multi_uninit.type_expr.name == "int")
+	testing.expect(t, multi_uninit.expr == nil)
+	testing.expect_value(t, len(multi_uninit.exprs), 0)
+
+	testing.expect_value(t, body[7].name, "semi")
+	testing.expect(t, body[7].type_expr != nil && body[7].type_expr.name == "u8")
+	testing.expect(t, body[7].expr == nil)
+	testing.expect_value(t, body[8].name, "after_semi")
+	testing.expect(t, body[8].expr != nil && body[8].expr.kind == ast.Expr_Kind.Int_Literal)
+	testing.expect(t, body[9].name == "y" && body[9].type_expr == nil && body[9].expr != nil)
+	testing.expect(t, body[10].name == "z" && body[10].type_expr != nil && body[10].expr != nil)
+
+	multi_short := body[11]
+	testing.expect_value(t, len(multi_short.names), 2)
+	testing.expect(t, multi_short.type_expr == nil)
+	testing.expect_value(t, len(multi_short.exprs), 2)
+
+	multi_typed := body[12]
+	testing.expect_value(t, len(multi_typed.names), 2)
+	testing.expect(t, multi_typed.type_expr != nil && multi_typed.type_expr.name == "int")
+	testing.expect_value(t, len(multi_typed.exprs), 2)
+
+	testing.expect(t, body[13].name == "endvar" && body[13].type_expr != nil && body[13].type_expr.name == "bool" && body[13].expr == nil)
+}
+
+@(test)
+test_parse_uninitialized_declarations_require_types :: proc(t: ^testing.T) {
+	cases := []string{
+		`package main
+main :: proc() { x: = 1 }`,
+		`package main
+main :: proc() { x: }`,
+		`package main
+g: = 1
+main :: proc() {}`,
+		`package main
+main :: proc() { a, b := }`,
+	}
+	for text in cases {
+		file: source.File
+		diags: diag.List
+		f := parse_text(&file, text, &diags)
+		testing.expect(t, f == nil)
+		testing.expect(t, len(diags.items) > 0)
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+}

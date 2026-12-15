@@ -652,9 +652,12 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Global_Decl, ok
 			return gd, false
 		}
 		gd.type_expr = te
-		if _, eq_ok := expect(p, .Assign); !eq_ok {
-			return gd, false
+		// The initializer is optional for typed globals; when absent the global
+		// is zero-initialized. Do not consume the next declaration's token.
+		if peek(p).kind != .Assign {
+			return gd, true
 		}
+		advance(p)
 	case .Colon_Equals:
 		advance(p)
 	case:
@@ -962,6 +965,7 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		s.name_positions = positions
 	}
 
+	has_initializer := true
 	#partial switch peek(p).kind {
 	case .Colon_Equals:
 		advance(p)
@@ -973,9 +977,12 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			return nil, false
 		}
 		s.type_expr = te
-		if _, eq_ok := expect(p, .Assign); !eq_ok {
-			delete(name_toks)
-			return nil, false
+		// Typed declarations may omit `= expr`; the local is then
+		// zero-initialized. Leave the next statement/line terminator alone.
+		if peek(p).kind == .Assign {
+			advance(p)
+		} else {
+			has_initializer = false
 		}
 	case:
 		fail(p, peek(p), "expected ':=' or ':'")
@@ -984,6 +991,10 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	}
 	multi_names := len(name_toks) > 1
 	delete(name_toks)
+
+	if !has_initializer {
+		return s, true
+	}
 
 	if multi_names {
 		list, list_ok := parse_comma_expr_list(p, file)

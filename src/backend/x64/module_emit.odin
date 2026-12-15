@@ -313,6 +313,26 @@ emit_load_value_from_rbp :: proc(p: ^Proc_Builder, type_id: types.ID, disp: i32)
 	}
 }
 
+// Zero exactly `size` bytes at [rbp + disp], leaving any frame-slot padding
+// beyond the object untouched. Uses rax as scratch.
+@(private)
+emit_zero_bytes_at_rbp :: proc(p: ^Proc_Builder, disp: i32, size: int) {
+	if size <= 0 {
+		return
+	}
+	e := &p.m.e
+	xor_r32_r32(e, .RAX, .RAX)
+	off := 0
+	for off + 8 <= size {
+		mov_m64_r64(e, .RBP, disp + i32(off), .RAX)
+		off += 8
+	}
+	for off < size {
+		mov_m8_r64(e, .RBP, disp + i32(off), .RAX)
+		off += 1
+	}
+}
+
 // Store the current expression result (same convention as emit_load_value_from_rbp)
 // into [rbp + disp].
 @(private)
@@ -1735,26 +1755,35 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	switch stmt.kind {
 	case .Init_Local:
 		local_type := p.procedure.locals[stmt.local].type
-		local_kind := types.kind_of(&p.m.program.types, local_type)
-		if is_aggregate_type(p, local_type) {
-			emit_expr(p, stmt.expr) // address of source aggregate
-			lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.local))
-			emit_copy_bytes(e, types.size_of(&p.m.program.types, local_type))
-		} else if is_float_kind(local_kind) {
-			emit_expr(p, stmt.expr)
-			emit_store_float_at_reg(e, local_kind, .RBP, local_disp_of(p, stmt.local))
+		if stmt.expr == nil {
+			emit_zero_bytes_at_rbp(p, local_disp_of(p, stmt.local), types.size_of(&p.m.program.types, local_type))
 		} else {
-			emit_expr(p, stmt.expr)
-			if is_byte_kind(local_kind) {
-				mov_m8_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+			local_kind := types.kind_of(&p.m.program.types, local_type)
+			if is_aggregate_type(p, local_type) {
+				emit_expr(p, stmt.expr) // address of source aggregate
+				lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.local))
+				emit_copy_bytes(e, types.size_of(&p.m.program.types, local_type))
+			} else if is_float_kind(local_kind) {
+				emit_expr(p, stmt.expr)
+				emit_store_float_at_reg(e, local_kind, .RBP, local_disp_of(p, stmt.local))
 			} else {
-				mov_m64_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+				emit_expr(p, stmt.expr)
+				if is_byte_kind(local_kind) {
+					mov_m8_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+				} else {
+					mov_m64_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
+				}
 			}
 		}
 
 	case .Init_Locals:
 		tt := &p.m.program.types
-		if stmt_multi_call(p, stmt.exprs) {
+		if len(stmt.exprs) == 0 {
+			for local_index in stmt.locals {
+				local_type := p.procedure.locals[local_index].type
+				emit_zero_bytes_at_rbp(p, local_disp_of(p, local_index), types.size_of(&p.m.program.types, local_type))
+			}
+		} else if stmt_multi_call(p, stmt.exprs) {
 			call := stmt.exprs[0]
 			callee_proc := &p.m.program.procs[call.callee]
 			res_off := emit_call(p, call.callee, call.args)
@@ -2301,7 +2330,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 	for &g, i in m.program.globals {
 		kind := types.kind_of(&m.program.types, g.type)
-		if kind == .CString || kind == .String {
+		if (kind == .CString || kind == .String) && !g.zero_initialized {
 			str_off := len(m.rodata)
 			for b in g.string_bytes {
 				append(&m.rodata, b)

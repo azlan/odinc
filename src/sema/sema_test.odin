@@ -1537,3 +1537,164 @@ main :: proc() {}`, "missing return"},
 		source.file_destroy(&f)
 	}
 }
+
+@(test)
+test_check_uninitialized_declarations :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+P :: struct { a: int, b: u8, c: f64 }
+gi: int
+gu: u8
+gf32: f32
+gf64: f64
+gb: bool
+gc: cstring
+gp: ^int
+gs: string
+gsl: []int
+gar: [2]int
+gst: P
+main :: proc() -> int {
+	x: int
+	u: u8
+	fv32: f32
+	fv64: f64
+	flag: bool
+	ptr: ^int
+	str: string
+	sl: []int
+	arr: [3]f64
+	st: P
+	a, b: int
+	x = 7
+	ptr = &x
+	arr[0] = 1.5
+	st.a = 3
+	if flag {
+		return 1
+	}
+	if len(sl) != 0 && len(str) != 0 {
+		return 2
+	}
+	return x + int(u) + int(fv32) + int(fv64) + a + b + gi + int(gu) + int(gf32) + int(gf64) + len(gs) + len(gsl) + len(gar) + gst.a
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(program.globals), 11)
+
+	globals := []struct {
+		name: string,
+		kind: types.Kind,
+	}{
+		{"gi", .Int},
+		{"gu", .U8},
+		{"gf32", .F32},
+		{"gf64", .F64},
+		{"gb", .Bool},
+		{"gc", .CString},
+		{"gp", .Pointer},
+		{"gs", .String},
+		{"gsl", .Slice},
+		{"gar", .Array},
+		{"gst", .Struct},
+	}
+	for tc in globals {
+		idx := find_global(&program, tc.name)
+		testing.expect(t, idx >= 0)
+		if idx < 0 {
+			continue
+		}
+		g := &program.globals[idx]
+		testing.expect_value(t, types.kind_of(&program.types, g.type), tc.kind)
+		testing.expect_value(t, g.int_value, u64(0))
+		testing.expect_value(t, g.float_value, f64(0))
+		testing.expect_value(t, g.bool_value, false)
+		testing.expect(t, g.string_bytes == nil)
+		testing.expect(t, g.aggregate_bytes == nil)
+		testing.expect_value(t, len(g.inits), 0)
+		testing.expect(t, g.zero_initialized)
+	}
+	testing.expect_value(t, types.elem_of(&program.types, program.globals[find_global(&program, "gp")].type), types.INT)
+	testing.expect_value(t, types.elem_of(&program.types, program.globals[find_global(&program, "gsl")].type), types.INT)
+	testing.expect_value(t, types.elem_of(&program.types, program.globals[find_global(&program, "gar")].type), types.INT)
+	testing.expect_value(t, types.info_of(&program.types, program.globals[find_global(&program, "gar")].type).array_len, 2)
+
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	main_p := &program.procs[mi]
+	testing.expect_value(t, len(main_p.locals), 12)
+
+	expected_local_types := []types.ID{
+		types.INT,
+		types.U8,
+		types.F32,
+		types.F64,
+		types.BOOL,
+		types.INVALID, // pointer, checked below
+		types.STRING,
+		types.INVALID, // slice, checked below
+		types.INVALID, // array, checked below
+		types.find_named(&program.types, "P"),
+		types.INT,
+		types.INT,
+	}
+	for expected, i in expected_local_types {
+		if expected != types.INVALID {
+			testing.expect_value(t, main_p.locals[i].type, expected)
+		}
+	}
+	testing.expect_value(t, types.kind_of(&program.types, main_p.locals[5].type), types.Kind.Pointer)
+	testing.expect_value(t, types.elem_of(&program.types, main_p.locals[5].type), types.INT)
+	testing.expect_value(t, types.kind_of(&program.types, main_p.locals[7].type), types.Kind.Slice)
+	testing.expect_value(t, types.elem_of(&program.types, main_p.locals[7].type), types.INT)
+	testing.expect_value(t, types.kind_of(&program.types, main_p.locals[8].type), types.Kind.Array)
+	testing.expect_value(t, types.elem_of(&program.types, main_p.locals[8].type), types.F64)
+	testing.expect_value(t, types.info_of(&program.types, main_p.locals[8].type).array_len, 3)
+	testing.expect_value(t, main_p.locals[10].name, "a")
+	testing.expect_value(t, main_p.locals[11].name, "b")
+
+	for i in 0 ..< 10 {
+		stmt := main_p.stmts[i]
+		testing.expect_value(t, stmt.kind, checked.Stmt_Kind.Init_Local)
+		testing.expect_value(t, stmt.local, i)
+		testing.expect(t, stmt.expr == nil)
+	}
+	multi := main_p.stmts[10]
+	testing.expect_value(t, multi.kind, checked.Stmt_Kind.Init_Locals)
+	testing.expect_value(t, len(multi.locals), 2)
+	testing.expect_value(t, multi.locals[0], 10)
+	testing.expect_value(t, multi.locals[1], 11)
+	testing.expect_value(t, len(multi.exprs), 0)
+}
+
+@(test)
+test_check_uninitialized_declarations_require_types :: proc(t: ^testing.T) {
+	cases := []string{
+		`package main
+main :: proc() { x: = 1 }`,
+		`package main
+main :: proc() { x: }`,
+		`package main
+g: = 1
+main :: proc() {}`,
+	}
+	for text in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, text, &d)
+		testing.expect(t, !p_ok)
+		testing.expect(t, len(d.items) > 0)
+		checked.destroy_program(&p)
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}

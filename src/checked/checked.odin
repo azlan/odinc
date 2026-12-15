@@ -123,6 +123,9 @@ Global :: struct {
 	aggregate_bytes: []u8,
 	// Owned runtime initialization descriptors (nested strings, pointers, slices).
 	inits: [dynamic]Global_Init,
+	// True when the declaration omitted an initializer and must remain all zeros.
+	// Used to distinguish uninitialized strings/cstrings from explicit "" globals.
+	zero_initialized: bool,
 	pos: int,
 }
 

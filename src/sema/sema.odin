@@ -1964,6 +1964,11 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				}
 				declared_type = t
 			}
+			uninitialized := stmt.expr == nil && stmt.exprs == nil
+			if uninitialized && (stmt.type_expr == nil || declared_type == types.INVALID || declared_type == types.VOID) {
+				diag.add(c.diags, stmt.pos, "variable declaration without initializer requires a type")
+				return nil, false
+			}
 			n := len(stmt.names)
 			for name, i in stmt.names {
 				if scopes_lookup_current(&c.scopes, name) {
@@ -1976,6 +1981,18 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 						return nil, false
 					}
 				}
+			}
+			if uninitialized {
+				local_indices := make([]int, n)
+				for i in 0 ..< n {
+					index := len(c.procedure.locals)
+					append(&c.procedure.locals, checked.Local{name = stmt.names[i], type = declared_type, pos = stmt.name_positions[i]})
+					scopes_declare(&c.scopes, stmt.names[i], index)
+					local_indices[i] = index
+				}
+				s := new_stmt(c, .Init_Locals, stmt.pos)
+				s.locals = local_indices
+				return s, true
 			}
 			rhs, rhs_ok := check_multi_rhs(c, stmt.exprs, stmt.expr, n, "declaration", stmt.pos)
 			if !rhs_ok {
@@ -2024,6 +2041,18 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if scopes_lookup_current(&c.scopes, stmt.name) {
 			diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.name)
 			return nil, false
+		}
+		if stmt.expr == nil {
+			if stmt.type_expr == nil || declared_type == types.INVALID || declared_type == types.VOID {
+				diag.add(c.diags, stmt.pos, "variable declaration without initializer requires a type")
+				return nil, false
+			}
+			index := len(c.procedure.locals)
+			append(&c.procedure.locals, checked.Local{name = stmt.name, type = declared_type, pos = stmt.name_pos})
+			scopes_declare(&c.scopes, stmt.name, index)
+			s := new_stmt(c, .Init_Local, stmt.pos)
+			s.local = index
+			return s, true
 		}
 		expr := check_expr(c, stmt.expr, false)
 		if expr == nil {
@@ -2792,8 +2821,16 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			} else {
 				t = rt
 			}
+		} else if gd.expr == nil {
+			diag.add(diags, gd.pos, "global declaration without initializer requires a type")
+			global_valid = false
 		}
-		append(&program.globals, checked.Global{name = gd.name, type = t, pos = gd.pos})
+		append(&program.globals, checked.Global{
+			name = gd.name,
+			type = t,
+			zero_initialized = gd.expr == nil,
+			pos = gd.pos,
+		})
 	}
 
 	// Infer types for `name := expr` globals, retrying pointer/slice globals
@@ -2804,6 +2841,10 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		changed := false
 		for &gd, i in file.globals {
 			if inferred[i] || gd.type_expr != nil {
+				continue
+			}
+			if gd.expr == nil {
+				inferred[i] = true
 				continue
 			}
 			t, t_ok := infer_global_type(&const_env, gd.expr)
@@ -2825,11 +2866,13 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	}
 	for &gd, i in file.globals {
 		if program.globals[i].type == types.INVALID && gd.type_expr == nil {
-			#partial switch gd.expr.kind {
-			case .Address_Of:
-				diag.add(diags, gd.expr.pos, "pointer global initializer must be the address of a global variable")
-			case .Slice_Expr:
-				diag.add(diags, gd.expr.pos, "slice global initializer must be based on a global array")
+			if gd.expr != nil {
+				#partial switch gd.expr.kind {
+				case .Address_Of:
+					diag.add(diags, gd.expr.pos, "pointer global initializer must be the address of a global variable")
+				case .Slice_Expr:
+					diag.add(diags, gd.expr.pos, "slice global initializer must be based on a global array")
+				}
 			}
 			global_valid = false
 		}
@@ -2840,6 +2883,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		g := &program.globals[i]
 		if g.type == types.INVALID {
 			global_valid = false
+			continue
+		}
+		// Typed globals without an initializer retain their zero-value defaults
+		// (zeroed .data bytes, no runtime init descriptors).
+		if gd.expr == nil {
 			continue
 		}
 		kind := types.kind_of(&program.types, g.type)

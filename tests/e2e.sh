@@ -2503,6 +2503,59 @@ main :: proc() {
 	assert(1)
 }'
 
+build_and_run zero_initialized_locals 42 'package main
+P :: struct { x: int, f: f64 }
+main :: proc() -> int {
+	i: int
+	u: u8
+	b: bool
+	f: f32
+	d: f64
+	s: string
+	sl: []int
+	p: ^int
+	arr: [3]int
+	st: P
+	a, c: int
+	if i != 0 || u != 0 || b || f != 0.0 || d != 0.0 { return 1 }
+	if len(s) != 0 || len(sl) != 0 { return 2 }
+	if arr[0] != 0 || arr[1] != 0 || arr[2] != 0 { return 3 }
+	if st.x != 0 || st.f != 0.0 { return 4 }
+	if a != 0 || c != 0 { return 5 }
+	p = &i
+	p^ = 40
+	backing := [3]int{1, 2, 3}
+	sl = backing[1:]
+	if len(sl) != 2 || sl[0] != 2 { return 6 }
+	i += 2
+	if i != 42 { return 7 }
+	return i
+}'
+
+build_and_run zero_initialized_globals 42 'package main
+P :: struct { x: int, s: string }
+gi: int
+gu: u8
+gb: bool
+gf: f64
+gs: string
+gsl: []int
+gp: ^int
+ga: [2]int
+gst: P
+backing: [3]int = [3]int{10, 20, 30}
+main :: proc() -> int {
+	if gi != 0 || gu != 0 || gb || gf != 0.0 { return 1 }
+	if len(gs) != 0 || len(gsl) != 0 { return 2 }
+	if ga[0] != 0 || ga[1] != 0 || gst.x != 0 || len(gst.s) != 0 { return 3 }
+	gp = &gi
+	gp^ = 20
+	gsl = backing[1:]
+	gs = "ok"
+	if gi != 20 || len(gsl) != 2 || gsl[0] != 20 || gs != "ok" { return 4 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

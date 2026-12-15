@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 255 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 257 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -70,8 +70,8 @@ EOF
   constants; constant unary/binary/logical operators with short-circuiting;
   division-by-zero diagnostics. Constants are usable in expressions wherever a
   value is expected.
-- Package-level variables: `name: Type = expr` or `name := expr`, with
-  compile-time constant initializers. `int`/`bool`/`u8`/`f32`/`f64` and
+- Package-level variables: `name: Type = expr`, `name := expr`, or
+  zero-initialized `name: Type`, with compile-time constant initializers. `int`/`bool`/`u8`/`f32`/`f64` and
   struct/array values (composed of those scalar leaf types, including nested
   aggregates) are initialized directly in `.data`; `cstring`/`string` globals and
   string/cstring leaves inside aggregate globals are initialized in the entry
@@ -171,7 +171,8 @@ EOF
   packages, and reports missing packages/members and import cycles. Loader/import/
   parse diagnostics include the imported file path and line/column; semantic
   diagnostics from flattened imported nodes still use the main-file mapping.
-- Statements: local declarations `x := expr` / `x: int = expr`, assignment to any
+- Statements: local declarations `x := expr` / `x: int = expr` /
+  zero-initialized `x: int` (and grouped `a, b: int`), assignment to any
   lvalue (`x = e`, `p^ = e`, `g = e`), compound assignment `+=` etc. (evaluating
   the target address once), expression statements (procedure calls),
   `if` / `else if` / `else`, `for {}`, `for cond {}`, `for init; cond; post {}`,
