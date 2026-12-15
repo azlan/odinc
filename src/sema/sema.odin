@@ -466,6 +466,12 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			return {}, false
 		}
 		switch e.unary_op {
+		case .Complement:
+			if types.is_integer(env.tt, left.type) {
+				return Const_Value{type = left.type, int_value = ~left.int_value}, true
+			}
+			diag.add(env.diags, e.pos, "unary '~' requires an integer operand in a constant expression")
+			return {}, false
 		case .Neg:
 			if types.is_float(env.tt, left.type) {
 				return Const_Value{type = left.type, float_value = -left.float_value}, true
@@ -562,6 +568,28 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
 			return {}, false
 		}
+		if types.kind_of(env.tt, left.type) == .Bit_Set && left.type == right.type && (e.binary_op == .Or || e.binary_op == .And || e.binary_op == .Xor) {
+			nbits := types.info_of(env.tt, left.type).array_len
+			mask: u64 = ~u64(0)
+			if nbits < 64 {
+				mask = (u64(1) << uint(nbits)) - 1
+			}
+			res: u64
+			if e.binary_op == .Or {
+				res = left.int_value | right.int_value
+			} else if e.binary_op == .And {
+				res = left.int_value & right.int_value
+			} else {
+				res = left.int_value ~ right.int_value
+			}
+			return Const_Value{type = left.type, int_value = res & mask}, true
+		}
+		if e.binary_op == .In && types.kind_of(env.tt, right.type) == .Bit_Set {
+			if left.int_value >= 64 {
+				return Const_Value{type = types.BOOL, bool_value = false}, true
+			}
+			return Const_Value{type = types.BOOL, bool_value = ((right.int_value >> uint(left.int_value)) & 1) == 1}, true
+		}
 
 		switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor:
@@ -620,7 +648,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						}
 					}
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, raw)}, true
-				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr:
+				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr, .In:
 					unreachable()
 				}
 			} else if types.is_float(env.tt, left.type) && left.type == right.type {
@@ -640,7 +668,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				case .Rem, .And, .Or, .Xor:
 					diag.add(env.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
 					return {}, false
-				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr:
+				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr, .In:
 					unreachable()
 				}
 			} else {
@@ -648,6 +676,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return {}, false
 			}
 
+		case .In:
+			diag.add(env.diags, e.pos, "'in' requires a bit_set on the right-hand side in a constant expression")
+			return {}, false
 		case .Eq, .Ne:
 			if left.type != right.type || (!types.is_integer(env.tt, left.type) && left.type != types.BOOL && left.type != types.STRING && !types.is_float(env.tt, left.type)) {
 				diag.add(env.diags, e.pos, "cannot compare %s and %s for equality in a constant expression", type_name(env.tt, left.type), type_name(env.tt, right.type))
@@ -735,6 +766,44 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 
 		case .LAnd, .LOr:
 			unreachable()
+		}
+
+	case .Set_Literal:
+		{
+			elem_type := types.INVALID
+			bits: u64 = 0
+			for arg in e.args {
+				v, v_ok := const_eval_expr(env, arg, false)
+				if !v_ok {
+					return {}, false
+				}
+				if !types.is_integer(env.tt, v.type) && !types.is_enum(env.tt, v.type) {
+					diag.add(env.diags, arg.pos, "set element must be an integer or enum value")
+					return {}, false
+				}
+				if elem_type == types.INVALID {
+					elem_type = v.type
+				} else if v.type != elem_type {
+					diag.add(env.diags, arg.pos, "set elements must have the same type")
+					return {}, false
+				}
+				if v.int_value >= 64 {
+					diag.add(env.diags, arg.pos, "set element is out of range")
+					return {}, false
+				}
+				bits |= u64(1) << uint(v.int_value)
+			}
+			if elem_type == types.INVALID {
+				return Const_Value{type = types.INVALID, int_value = 0}, true
+			}
+			nbits := types.size_of(env.tt, elem_type) * 8
+			if nbits > 64 {
+				nbits = 64
+			}
+			if nbits < 64 {
+				bits &= (u64(1) << uint(nbits)) - 1
+			}
+			return Const_Value{type = types.add_bit_set(env.tt, elem_type, nbits), int_value = bits}, true
 		}
 
 	case .Call:
@@ -1353,6 +1422,28 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return true
 		}
 
+	case .Bit_Set:
+		{
+			val, val_ok := const_eval_expr(env, e, false)
+			if !val_ok {
+				return false
+			}
+			if types.kind_of(env.tt, val.type) == .Bit_Set {
+				if types.elem_of(env.tt, val.type) != types.elem_of(env.tt, expected) {
+					diag.add(env.diags, e.pos, "cannot initialize bit_set field with value of type %s", type_name(env.tt, val.type))
+					return false
+				}
+				write_le_int(dst, base, types.size_of(env.tt, expected), val.int_value)
+				return true
+			}
+			if types.is_integer(env.tt, val.type) {
+				write_le_int(dst, base, types.size_of(env.tt, expected), val.int_value)
+				return true
+			}
+			diag.add(env.diags, e.pos, "cannot initialize bit_set field with value of type %s", type_name(env.tt, val.type))
+			return false
+		}
+
 	case .Void, .Invalid, .Typeid, .Rawptr, .Any:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
@@ -1696,6 +1787,22 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 	if te == nil {
 		return types.VOID, true
 	}
+	if te.kind == .Bit_Set {
+		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_ok || elem == types.INVALID || elem == types.VOID {
+			return types.INVALID, false
+		}
+		if !types.is_enum(tt, elem) && !types.is_integer(tt, elem) {
+			diag.add(diags, te.pos, "bit_set element type must be an enum or integer, got %s", type_name(tt, elem))
+			return types.INVALID, false
+		}
+		nbits := te.array_len
+		if nbits > 64 {
+			diag.add(diags, te.pos, "bit_set size must be between 1 and 64 bits")
+			return types.INVALID, false
+		}
+		return types.add_bit_set(tt, elem, nbits), true
+	}
 	if te.kind == .Procedure {
 		param_ids := make([dynamic]types.ID, 0, len(te.proc_params))
 		defer delete(param_ids)
@@ -1908,6 +2015,16 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 		if expr.kind == .Float_Literal && types.is_float(tt, want) {
+			expr.type = want
+			return true
+		}
+	}
+	if types.kind_of(tt, want) == .Bit_Set {
+		if expr.kind == .Set_Literal {
+			expr.type = want
+			return true
+		}
+		if expr.kind == .Int_Literal && expr.type == types.INT {
 			expr.type = want
 			return true
 		}
@@ -2159,6 +2276,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.unary_op = checked.Unary_Op(e.unary_op)
 		out.left = left
 		switch e.unary_op {
+		case .Complement:
+			if !types.is_integer(&c.program.types, left.type) && types.kind_of(&c.program.types, left.type) != .Bit_Set {
+				diag.add(c.diags, e.pos, "unary '~' requires an integer or bit_set operand, got %s", type_name(&c.program.types, left.type))
+				return nil
+			}
+			out.type = left.type
 		case .Neg:
 			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) {
 				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
@@ -2234,11 +2357,29 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			out.type = left.type
 		case .Rem, .And, .Or, .Xor:
-			if left.type != right.type || !types.is_integer(&c.program.types, left.type) {
+			is_bitset_op := types.kind_of(&c.program.types, left.type) == .Bit_Set && left.type == right.type && e.binary_op != .Rem
+			if !is_bitset_op && (left.type != right.type || !types.is_integer(&c.program.types, left.type)) {
 				diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
 			out.type = left.type
+		case .In:
+			if types.kind_of(&c.program.types, right.type) != .Bit_Set {
+				diag.add(c.diags, e.pos, "'in' requires a bit_set on the right-hand side, got %s", type_name(&c.program.types, right.type))
+				return nil
+			}
+			elem_type := types.elem_of(&c.program.types, right.type)
+			if left.type != elem_type {
+				if left.kind == .Int_Literal && types.is_integer(&c.program.types, elem_type) {
+					if !coerce_expr(c, left, elem_type) {
+						return nil
+					}
+				} else {
+					diag.add(c.diags, e.pos, "bit_set element has type %s, expected %s", type_name(&c.program.types, left.type), type_name(&c.program.types, elem_type))
+					return nil
+				}
+			}
+			out.type = types.BOOL
 		case .LAnd, .LOr:
 			if left.type != types.BOOL || right.type != types.BOOL {
 				diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
@@ -2246,6 +2387,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			out.type = types.BOOL
 		case .Eq, .Ne:
+			if left.kind == .Set_Literal && types.kind_of(&c.program.types, right.type) == .Bit_Set {
+				left.type = right.type
+			} else if right.kind == .Set_Literal && types.kind_of(&c.program.types, left.type) == .Bit_Set {
+				right.type = left.type
+			}
 			if left.kind == .Nil_Literal || right.kind == .Nil_Literal {
 				if left.kind == .Nil_Literal && right.kind == .Nil_Literal {
 					diag.add(c.diags, e.pos, "cannot compare two untyped 'nil' values for equality")
@@ -2265,7 +2411,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -2457,6 +2603,42 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.low = low
 		out.high = high
 		out.type = result_type
+		return out
+
+	case .Set_Literal:
+		elem_type := types.INVALID
+		out := new_expr(c)
+		out.kind = .Set_Literal
+		out.pos = e.pos
+		if len(e.args) > 0 {
+			out.args = make([]^checked.Expr, len(e.args))
+		}
+		for arg, i in e.args {
+			ca := check_expr(c, arg, false)
+			if ca == nil {
+				return nil
+			}
+			if elem_type == types.INVALID {
+				elem_type = ca.type
+			} else if ca.type != elem_type {
+				diag.add(c.diags, arg.pos, "set elements must have the same type, got %s and %s", type_name(&c.program.types, elem_type), type_name(&c.program.types, ca.type))
+				return nil
+			}
+			out.args[i] = ca
+		}
+		if elem_type == types.INVALID {
+			out.type = types.INVALID
+			return out
+		}
+		if !types.is_enum(&c.program.types, elem_type) && !types.is_integer(&c.program.types, elem_type) {
+			diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", type_name(&c.program.types, elem_type))
+			return nil
+		}
+		nbits := types.size_of(&c.program.types, elem_type) * 8
+		if nbits > 64 {
+			nbits = 64
+		}
+		out.type = types.add_bit_set(&c.program.types, elem_type, nbits)
 		return out
 
 	case .Struct_Literal:
@@ -3509,8 +3691,11 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			if types.is_float(&c.program.types, lhs.type) && (rhs.kind == .Int_Literal || rhs.kind == .Float_Literal) {
 				coerce_expr(c, rhs, lhs.type)
 			}
+			if types.kind_of(&c.program.types, lhs.type) == .Bit_Set {
+				coerce_expr(c, rhs, lhs.type)
+			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
-			valid_operand := lhs.type == rhs.type && (types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)))
+			valid_operand := lhs.type == rhs.type && (types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Xor)))
 			if !valid_operand {
 				diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
 				return nil, false
@@ -3830,7 +4015,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			tag_type = tag.type
 			tag_kind := types.kind_of(&c.program.types, tag_type)
-			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid {
+			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid && tag_kind != .Bit_Set {
 				diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or string, got %s", type_name(&c.program.types, tag_type))
 				return nil, false
 			}
@@ -4141,6 +4326,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			valid = false
 		}
 	}
+	for &bd in file.bit_sets {
+		if !register_top_name(&names, bd.name, bd.name_pos, diags) {
+			valid = false
+		}
+	}
 	for &ud in file.unions {
 		if !register_top_name(&names, ud.name, ud.name_pos, diags) {
 			valid = false
@@ -4186,6 +4376,15 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			continue
 		}
 		types.add_named_proc_type(&program.types, ptd.name, pt)
+	}
+	for &bd in file.bit_sets {
+		bt, bt_ok := resolve_type_expr(&program.types, bd.type_expr, diags, "bit_set type")
+		if !bt_ok || bt == types.INVALID || types.kind_of(&program.types, bt) != .Bit_Set {
+			valid = false
+			continue
+		}
+		binfo := types.info_of(&program.types, bt)
+		types.add_named_bit_set(&program.types, bd.name, binfo.elem, binfo.array_len)
 	}
 	for &dd in file.distincts {
 		ut, ut_ok := resolve_type_expr(&program.types, dd.underlying, diags, "distinct underlying type")
@@ -4407,6 +4606,42 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		append(&enum_infos, ei)
 	}
 	const_env.enums = &enum_infos
+	// Resolve default bit_set sizes now that enum member values are known:
+	// the storage is the smallest of 1/2/4/8 bytes holding the largest member.
+	for &info in program.types.infos {
+		if info.kind != .Bit_Set || info.array_len != 0 {
+			continue
+		}
+		nbits := types.size_of(&program.types, info.elem) * 8
+		if types.is_enum(&program.types, info.elem) {
+			max_val: u64 = 0
+			if ei := find_enum_info(&enum_infos, info.elem); ei != nil {
+				for m in ei.members {
+					if m.value > max_val {
+						max_val = m.value
+					}
+				}
+			}
+			if max_val < 256 {
+				nbits = 8
+			} else if max_val < 65536 {
+				nbits = 16
+			} else if max_val < 4294967296 {
+				nbits = 32
+			} else {
+				nbits = 64
+			}
+		}
+		if nbits > 64 {
+			nbits = 64
+		}
+		info.array_len = nbits
+		info.size = (nbits + 7) / 8
+		if info.size < 1 {
+			info.size = 1
+		}
+		info.align = info.size
+	}
 
 	// Package-level variables. Collect all declared names/types first so pointer
 	// and slice initializers can refer to globals declared later in the file.
@@ -4611,6 +4846,14 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			}
 			global_type = declared
 			final_int_value = val.int_value
+		} else if types.kind_of(&program.types, declared) == .Bit_Set {
+			if types.kind_of(&program.types, val.type) != .Bit_Set || types.elem_of(&program.types, val.type) != types.elem_of(&program.types, declared) {
+				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+				global_valid = false
+				continue
+			}
+			global_type = declared
+			final_int_value = val.int_value
 		} else if types.is_integer(&program.types, declared) {
 			if val.type == declared {
 				if declared == types.INT && val.int_wide {
@@ -4656,7 +4899,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			global_type = declared
 		}
 
-		if types.is_enum(&program.types, global_type) || types.is_distinct(&program.types, global_type) {
+		if types.is_enum(&program.types, global_type) || types.is_distinct(&program.types, global_type) || types.kind_of(&program.types, global_type) == .Bit_Set {
 			g.int_value = final_int_value
 		} else {
 			switch global_type {

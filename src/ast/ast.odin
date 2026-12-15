@@ -1,11 +1,11 @@
 package ast
 
-Unary_Op :: enum { Neg, Not }
-Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr }
+Unary_Op :: enum { Neg, Not, Complement }
+Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
-Expr_Kind :: enum { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert }
+Expr_Kind :: enum { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Set_Literal }
 
-Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer, Procedure }
+Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set }
 Type_Expr :: struct {
 	kind: Type_Expr_Kind,
 	pos: int,
@@ -138,6 +138,13 @@ Union_Decl :: struct {
 	end_pos: int,
 }
 
+Bit_Set_Decl :: struct {
+	name: string,
+	name_pos: int,
+	type_expr: ^Type_Expr,
+	pos: int,
+}
+
 Distinct_Decl :: struct {
 	name: string,
 	name_pos: int,
@@ -184,6 +191,7 @@ File :: struct {
 	distincts: []Distinct_Decl,
 	proc_types: []Proc_Type_Decl,
 	unions: []Union_Decl,
+	bit_sets: []Bit_Set_Decl,
 	foreign_libs: []Foreign_Lib,
 	imports: []Import_Decl,
 	// Ownership lists for nodes allocated by the parser.

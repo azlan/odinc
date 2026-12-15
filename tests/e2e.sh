@@ -3297,6 +3297,49 @@ f :: proc(x: int) -> int { return x }
 f :: proc(x: string) -> int { return len(x) }
 main :: proc() -> int { return f(true) }'
 
+build_and_run bit_set_types 42 'package main
+Color :: enum { Red, Green, Blue }
+Flags :: bit_set[Color]
+GF: Flags = {Color.Red, Color.Blue}
+main :: proc() -> int {
+	a: Flags = {Color.Red, Color.Blue}
+	b: Flags = {Color.Blue, Color.Green}
+	u := a | b
+	if u != {Color.Red, Color.Green, Color.Blue} { return 1 }
+	if a & b != {Color.Blue} { return 2 }
+	if a ~ b != {Color.Red, Color.Green} { return 3 }
+	if !(Color.Red in a) || (Color.Green in a) { return 4 }
+	c := a
+	c += {Color.Green}
+	if c != u { return 5 }
+	if !(Color.Green in ~a) || (Color.Red in ~a) { return 6 }
+	if GF != a { return 7 }
+	if size_of(Flags) != 1 { return 8 }
+	return 42
+}'
+
+PKG_BITSET="$TMP/pkg_bitset"
+mkdir -p "$PKG_BITSET/flags"
+cat > "$PKG_BITSET/flags/flags.odin" <<'EOF'
+package flags
+Color :: enum { Red, Green, Blue }
+Flags :: bit_set[Color]
+both :: proc() -> Flags { return {Color.Red, Color.Blue} }
+EOF
+cat > "$PKG_BITSET/main.odin" <<'EOF'
+package main
+import "flags"
+main :: proc() -> int {
+	f := flags.both()
+	if !(flags.Color.Red in f) { return 1 }
+	g: flags.Flags = {flags.Color.Green}
+	if flags.Color.Green in f { return 2 }
+	if g != {flags.Color.Green} { return 3 }
+	return 42
+}
+EOF
+run_package_program package_bit_set "$PKG_BITSET" 42 ""
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

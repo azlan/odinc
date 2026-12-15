@@ -550,6 +550,25 @@ cvttss2si_r64_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
 xorpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x57, u8(dst), u8(src), false) }
 xorps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x00, 0x57, u8(dst), u8(src), false) }
 
+// shl r64, cl
+shl_r64_cl :: proc(e: ^Emitter, dst: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0x48, 0xD3, 0xE0 | (u8(dst) & 0x07))
+}
+
+// shr r64, cl (logical)
+shr_r64_cl :: proc(e: ^Emitter, dst: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0x48, 0xD3, 0xE8 | (u8(dst) & 0x07))
+}
+
+not_r64 :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 2, reg) }
+
+// and r64, imm32 (sign-extended by the 0x83/0x81 encoding via emit_alu_r64_imm32)
+and_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_alu_r64_imm32(e, 4, dst, imm)
+}
+
 syscall :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x05) }
 ret     :: proc(e: ^Emitter) { append(&e.code, 0xC3) }
 nop     :: proc(e: ^Emitter) { append(&e.code, 0x90) }

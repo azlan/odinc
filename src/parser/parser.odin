@@ -106,6 +106,30 @@ is_grouped_param_start :: proc(p: ^Parser) -> bool {
 
 @(private)
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
+	if peek(p).kind == .Ident && text_of(file, peek(p)) == "bit_set" && peek_next(p).kind == .LBracket {
+		tok := advance(p)
+		advance(p) // [
+		elem, elem_ok := parse_type_expr(p, file)
+		if !elem_ok {
+			return nil, false
+		}
+		nbits := 0
+		if peek(p).kind == .Semicolon {
+			advance(p)
+			len_tok, len_ok := expect(p, .Int_Lit)
+			if !len_ok {
+				return nil, false
+			}
+			nbits = int(len_tok.int_value)
+		}
+		if _, close_ok := expect(p, .RBracket); !close_ok {
+			return nil, false
+		}
+		node := new_type_expr(p, .Bit_Set, tok.pos)
+		node.elem = elem
+		node.array_len = nbits
+		return node, true
+	}
 	if peek(p).kind == .Kw_Proc {
 		tok := advance(p)
 		if _, open_ok := expect(p, .LParen); !open_ok {
@@ -459,24 +483,26 @@ is_binary_op :: proc(kind: lexer.Token_Kind) -> (op: ast.Binary_Op, prec: int, o
 		return .LOr, 1, true
 	case .AndAnd:
 		return .LAnd, 2, true
-	case .Pipe:
-		return .Or, 3, true
-	case .Tilde:
-		return .Xor, 4, true
-	case .Amp:
-		return .And, 5, true
 	case .Eq:
-		return .Eq, 6, true
+		return .Eq, 3, true
 	case .Ne:
-		return .Ne, 6, true
+		return .Ne, 3, true
 	case .Lt:
-		return .Lt, 7, true
+		return .Lt, 3, true
 	case .Le:
-		return .Le, 7, true
+		return .Le, 3, true
 	case .Gt:
-		return .Gt, 7, true
+		return .Gt, 3, true
 	case .Ge:
-		return .Ge, 7, true
+		return .Ge, 3, true
+	case .Kw_In:
+		return .In, 3, true
+	case .Pipe:
+		return .Or, 4, true
+	case .Tilde:
+		return .Xor, 5, true
+	case .Amp:
+		return .And, 6, true
 	case .Plus:
 		return .Add, 8, true
 	case .Minus:
@@ -504,10 +530,11 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	distincts := make([dynamic]ast.Distinct_Decl, 0, 4)
 	proc_types := make([dynamic]ast.Proc_Type_Decl, 0, 4)
 	unions := make([dynamic]ast.Union_Decl, 0, 4)
+	bit_sets := make([dynamic]ast.Bit_Set_Decl, 0, 4)
 	foreign_libs := make([dynamic]ast.Foreign_Lib, 0, 4)
 	imports := make([dynamic]ast.Import_Decl, 0, 4)
 
-	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, distincts: ^[dynamic]ast.Distinct_Decl, proc_types: ^[dynamic]ast.Proc_Type_Decl, unions: ^[dynamic]ast.Union_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
+	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, distincts: ^[dynamic]ast.Distinct_Decl, proc_types: ^[dynamic]ast.Proc_Type_Decl, unions: ^[dynamic]ast.Union_Decl, bit_sets: ^[dynamic]ast.Bit_Set_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
 		f.procs = procs[:]
 		f.consts = consts[:]
 		f.globals = globals[:]
@@ -516,6 +543,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 		f.distincts = distincts[:]
 		f.proc_types = proc_types[:]
 		f.unions = unions[:]
+		f.bit_sets = bit_sets[:]
 		f.foreign_libs = foreign_libs[:]
 		f.imports = imports[:]
 		f.stmts_owned = p.owned_stmts[:]
@@ -525,12 +553,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if _, pkg_ok := expect(&p, .Kw_Package); !pkg_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &bit_sets, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	name_tok, name_ok := expect(&p, .Ident)
 	if !name_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &bit_sets, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.package_name = text_of(file, name_tok)
@@ -652,6 +680,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 					break
 				}
 				append(&enums, ed)
+			} else if third.kind == .Ident && text_of(file, third) == "bit_set" {
+				bd, bd_ok := parse_bit_set_decl(&p, file)
+				if !bd_ok {
+					break
+				}
+				append(&bit_sets, bd)
 			} else if third.kind == .Kw_Union {
 				ud, ud_ok := parse_union_decl(&p, file)
 				if !ud_ok {
@@ -688,7 +722,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if p.failed {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &bit_sets, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.procs = procs[:]
@@ -699,6 +733,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	f.distincts = distincts[:]
 	f.proc_types = proc_types[:]
 	f.unions = unions[:]
+	f.bit_sets = bit_sets[:]
 	f.foreign_libs = foreign_libs[:]
 	f.imports = imports[:]
 	f.stmts_owned = p.owned_stmts[:]
@@ -978,6 +1013,19 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 	ud.variants = variants[:]
 	ud.end_pos = end_tok.pos
 	return ud, true
+}
+
+@(private)
+parse_bit_set_decl :: proc(p: ^Parser, file: ^source.File) -> (bd: ast.Bit_Set_Decl, ok: bool) {
+	name_tok := advance(p)
+	bd.name = text_of(file, name_tok)
+	bd.name_pos = name_tok.pos
+	bd.pos = name_tok.pos
+	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return bd, false }
+	te, te_ok := parse_type_expr(p, file)
+	if !te_ok { return bd, false }
+	bd.type_expr = te
+	return bd, true
 }
 
 @(private)
@@ -1622,7 +1670,7 @@ for_header_has_semicolon :: proc(p: ^Parser) -> bool {
 @(private)
 parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^ast.Stmt, bool) {
 	s := new_stmt(p, .Switch, switch_pos)
-	if peek(p).kind == .Ident && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "in" {
+	if peek(p).kind == .Ident && peek_next(p).kind == .Kw_In {
 		var_tok := advance(p)
 		advance(p) // in
 		s.switch_var = text_of(file, var_tok)
@@ -1806,12 +1854,11 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 	//   for v, i in collection { ... }
 	if peek(p).kind == .Ident {
 		iter_form := 0 // 1 = `v in`, 2 = `v, i in`
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "in" {
+		if peek_next(p).kind == .Kw_In {
 			iter_form = 1
 		} else if peek_next(p).kind == .Comma && p.at + 3 < len(p.tokens) &&
 			p.tokens[p.at + 2].kind == .Ident &&
-			p.tokens[p.at + 3].kind == .Ident &&
-			text_of(file, p.tokens[p.at + 3]) == "in" {
+			p.tokens[p.at + 3].kind == .Kw_In {
 			iter_form = 2
 		}
 
@@ -2135,6 +2182,16 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		} else {
 			node^ = ast.Expr{kind = .Unary, pos = tok.pos, unary_op = .Not, left = operand}
 		}
+		return node, true
+	}
+	if tok.kind == .Tilde {
+		advance(p)
+		operand, operand_ok := parse_unary(p, file)
+		if !operand_ok {
+			return nil, false
+		}
+		node := new(ast.Expr)
+		node^ = ast.Expr{kind = .Unary, pos = tok.pos, unary_op = .Complement, left = operand}
 		return node, true
 	}
 	if tok.kind == .Amp {
@@ -2562,6 +2619,15 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		node := new(ast.Expr)
 		node^ = ast.Expr{kind = .String_Literal, pos = tok.pos, string_bytes = bytes}
+		return node, true
+
+	case .LBrace:
+		args, args_ok := parse_brace_expr_list(p, file)
+		if !args_ok {
+			return nil, false
+		}
+		node := new(ast.Expr)
+		node^ = ast.Expr{kind = .Set_Literal, pos = tok.pos, args = args}
 		return node, true
 
 	case .Ident:

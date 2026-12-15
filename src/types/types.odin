@@ -26,7 +26,7 @@ RAWPTR  :: ID(17)
 ANY     :: ID(18)
 FIRST_DYNAMIC :: ID(19)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set }
 
 Info :: struct {
 	kind: Kind,
@@ -211,7 +211,7 @@ is_float :: proc(t: ^Table, id: ID) -> bool {
 
 find_named :: proc(t: ^Table, name: string) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if (t.infos[i].kind == .Struct || t.infos[i].kind == .Union || t.infos[i].is_enum || t.infos[i].is_distinct || (t.infos[i].kind == .Procedure && t.infos[i].name != "proc")) && t.infos[i].name == name {
+		if (t.infos[i].kind == .Struct || t.infos[i].kind == .Union || t.infos[i].kind == .Bit_Set || t.infos[i].is_enum || t.infos[i].is_distinct || (t.infos[i].kind == .Procedure && t.infos[i].name != "proc")) && t.infos[i].name == name {
 			return ID(i)
 		}
 	}
@@ -431,6 +431,53 @@ union_data :: proc(t: ^Table, id: ID) -> ^Union_Data {
 	info := info_of(t, id)
 	assert(info.kind == .Union)
 	return &t.unions[info.union_index]
+}
+
+is_bit_set :: proc(t: ^Table, id: ID) -> bool {
+	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Bit_Set
+}
+
+add_bit_set :: proc(t: ^Table, elem: ID, nbits: int) -> ID {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
+		if t.infos[i].kind == .Bit_Set && t.infos[i].elem == elem && t.infos[i].array_len == nbits && t.infos[i].name == "bit_set" {
+			return ID(i)
+		}
+	}
+	size := (nbits + 7) / 8
+	if size < 1 {
+		size = info_of(t, elem).size
+	}
+	einfo := info_of(t, elem)
+	append(&t.infos, Info{
+		kind = .Bit_Set,
+		size = size,
+		align = size,
+		elem = elem,
+		array_len = nbits,
+		name = "bit_set",
+	})
+	_ = einfo
+	return ID(len(t.infos) - 1)
+}
+
+add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int) -> ID {
+	name_copy := make([]u8, len(name))
+	copy(name_copy, name)
+	owned_name := string(name_copy)
+	size := (nbits + 7) / 8
+	if size < 1 {
+		size = info_of(t, elem).size
+	}
+	append(&t.infos, Info{
+		kind = .Bit_Set,
+		size = size,
+		align = size,
+		elem = elem,
+		array_len = nbits,
+		name = owned_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
 }
 
 struct_data :: proc(t: ^Table, id: ID) -> ^Struct_Data {
