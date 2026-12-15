@@ -3584,6 +3584,41 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run make_new_alloc 42 'package main
+P2 :: struct { x: int, y: int }
+main :: proc() -> int {
+	s := make([]int, 3)
+	if len(s) != 3 || cap(s) != 3 { return 1 }
+	if s[0] != 0 || s[2] != 0 { return 2 }
+	s[1] = 42
+	if s[1] != 42 { return 3 }
+	s2 := make([]int, 2, 8)
+	if len(s2) != 2 || cap(s2) != 2 { return 4 }
+	s2[0] = 40
+	if s2[0] + s[1] != 82 { return 5 }
+	p := new(int)
+	if p^ != 0 { return 6 }
+	p^ = 42
+	if p^ != 42 { return 7 }
+	strs := make([]string, 2)
+	strs[0] = "hi"
+	if strs[0] != "hi" { return 8 }
+	d := make([dynamic]int)
+	if len(d) != 0 || cap(d) != 0 { return 9 }
+	append(&d, 10, 20)
+	if d[0] + d[1] != 30 { return 10 }
+	d2 := make([dynamic]int, 2, 5)
+	if len(d2) != 2 || cap(d2) != 5 { return 11 }
+	if d2[1] != 0 { return 12 }
+	delete(s)
+	free(p)
+	q := new(P2)
+	q.x = 40
+	q.y = 2
+	if q.x + q.y != 42 { return 13 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

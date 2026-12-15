@@ -1219,7 +1219,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Make, .New_Alloc, .Free, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap:
 		unreachable()
 	}
@@ -2269,6 +2269,68 @@ emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 }
 
 @(private)
+emit_mmap_alloc :: proc(p: ^Proc_Builder, size_reg: Reg) {
+	e := &p.m.e
+	mov_r64_r64(e, .RSI, size_reg)
+	mov_r32_imm32(e, .RAX, 9)
+	mov_r32_imm32(e, .RDI, 0)
+	mov_r32_imm32(e, .RDX, 3)
+	mov_r64_imm64(e, .R10, 0x22)
+	mov_r64_imm64(e, .R8, ~u64(0))
+	mov_r32_imm32(e, .R9, 0)
+	syscall(e)
+}
+
+@(private)
+emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	is_dynamic := types.kind_of(tt, expr.type) == .Dynamic
+	header_size := 24 if is_dynamic else 16
+	elem_size := types.size_of(tt, types.elem_of(tt, expr.type))
+	temp_off := alloc_temp(p, header_size)
+	base := -i32(temp_off)
+	if expr.left != nil {
+		emit_expr(p, expr.left)
+	} else {
+		mov_r32_imm32(e, .RAX, 0)
+	}
+	mov_m64_r64(e, .RBP, base + 8, .RAX)
+	if expr.right != nil {
+		emit_expr(p, expr.right)
+	} else {
+		mov_r64_m64(e, .RAX, .RBP, base + 8)
+	}
+	if is_dynamic {
+		mov_m64_r64(e, .RBP, base + 16, .RAX)
+		mov_r64_m64(e, .RCX, .RBP, base + 16)
+	} else {
+		mov_r64_r64(e, .RCX, .RAX)
+	}
+	mov_r64_imm64(e, .RDX, u64(elem_size))
+	imul_r64_r64(e, .RCX, .RDX)
+	test_r64_r64(e, .RCX, .RCX)
+	have_data := new_label(p)
+	emit_jcc(p, .E, have_data)
+	emit_mmap_alloc(p, .RCX)
+	mov_m64_r64(e, .RBP, base, .RAX)
+	bind_label(p, have_data)
+	lea_r64_m64(e, .RAX, .RBP, base)
+}
+
+@(private)
+emit_new_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	size := types.size_of(tt, types.elem_of(tt, expr.type))
+	if size < 1 {
+		size = 1
+	}
+	mov_r64_imm64(e, .RCX, u64(size))
+	emit_mmap_alloc(p, .RCX)
+}
+
+@(private)
 emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -2780,6 +2842,15 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Append:
 		emit_append_expr(p, expr)
+
+	case .Make:
+		emit_make_expr(p, expr)
+
+	case .New_Alloc:
+		emit_new_expr(p, expr)
+
+	case .Free:
+		emit_expr(p, expr.left)
 
 	case .Struct_Literal:
 		emit_struct_literal(p, expr)

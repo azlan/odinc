@@ -3854,6 +3854,94 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = types.elem_of(&c.program.types, arg.type)
 			return out
 		}
+		if callee_index < 0 && e.name == "make" {
+			if len(e.args) < 1 || len(e.args) > 3 {
+				diag.add(c.diags, e.pos, "'make' expects a type and 0 to 2 size arguments, got %d", len(e.args))
+				return nil
+			}
+			target, target_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "make")
+			if !target_ok {
+				return nil
+			}
+			tk := types.kind_of(&c.program.types, target)
+			if tk != .Slice && tk != .Dynamic {
+				diag.add(c.diags, e.pos, "'make' expects a slice or dynamic array type, got %s", type_name(&c.program.types, target))
+				return nil
+			}
+			if tk == .Slice && len(e.args) < 2 {
+				diag.add(c.diags, e.pos, "'make' for a slice expects a length argument")
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Make
+			out.type = target
+			out.pos = e.pos
+			if len(e.args) >= 2 {
+				ln := check_expr(c, e.args[1], false)
+				if ln == nil {
+					return nil
+				}
+				if ln.type != types.INT {
+					diag.add(c.diags, e.args[1].pos, "'make' length must be 'int', got %s", type_name(&c.program.types, ln.type))
+					return nil
+				}
+				out.left = ln
+			}
+			if len(e.args) >= 3 {
+				cp := check_expr(c, e.args[2], false)
+				if cp == nil {
+					return nil
+				}
+				if cp.type != types.INT {
+					diag.add(c.diags, e.args[2].pos, "'make' capacity must be 'int', got %s", type_name(&c.program.types, cp.type))
+					return nil
+				}
+				out.right = cp
+			}
+			return out
+		}
+		if callee_index < 0 && e.name == "new" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'new' expects exactly 1 type argument, got %d", len(e.args))
+				return nil
+			}
+			target, target_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "new")
+			if !target_ok {
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .New_Alloc
+			out.type = types.add_pointer(&c.program.types, target)
+			out.pos = e.pos
+			return out
+		}
+		if callee_index < 0 && (e.name == "delete" || e.name == "free") {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+				return nil
+			}
+			arg := check_expr(c, e.args[0], false)
+			if arg == nil {
+				return nil
+			}
+			ak := types.kind_of(&c.program.types, arg.type)
+			ok_arg := false
+			if e.name == "delete" {
+				ok_arg = ak == .Slice || ak == .Dynamic || ak == .String
+			} else {
+				ok_arg = ak == .Pointer || ak == .Multi_Pointer
+			}
+			if !ok_arg {
+				diag.add(c.diags, e.args[0].pos, "'%s' cannot be used with %s", e.name, type_name(&c.program.types, arg.type))
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Free
+			out.type = types.VOID
+			out.pos = e.pos
+			out.left = arg
+			return out
+		}
 		if callee_index < 0 && (e.name == "append" || e.name == "pop" || e.name == "clear") {
 			if e.name == "append" && len(e.args) < 2 {
 				diag.add(c.diags, e.pos, "'append' expects at least 2 arguments, got %d", len(e.args))
@@ -4758,7 +4846,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if expr == nil {
 			return nil, false
 		}
-		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear {
+		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear && expr.kind != .Free {
 			diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}

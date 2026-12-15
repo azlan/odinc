@@ -2888,7 +2888,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		intrinsic_name := text_of(file, name_tok)
 		args: []^ast.Expr
 		args_ok: bool
-		if intrinsic_name == "transmute" || intrinsic_name == "typeid_of" || intrinsic_name == "size_of" || intrinsic_name == "align_of" || intrinsic_name == "offset_of" {
+		if intrinsic_name == "transmute" || intrinsic_name == "make" || intrinsic_name == "new" || intrinsic_name == "typeid_of" || intrinsic_name == "size_of" || intrinsic_name == "align_of" || intrinsic_name == "offset_of" {
 			args, args_ok = parse_intrinsic_call_args(p, file, intrinsic_name == "offset_of", intrinsic_name == "transmute")
 		} else {
 			args, args_ok = parse_call_args(p, file)

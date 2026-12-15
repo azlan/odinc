@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 312 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 313 end-to-end compile/run/reject tests.
 
 ## Use
 
