@@ -91,12 +91,12 @@ main :: proc() -> int {
 	x := 1
 }`, "missing return"},
 		{`package main
-main :: proc() -> f64 {
+main :: proc() -> f128 {
 	return 1
 }`, "unsupported return type"},
 		{`package main
 main :: proc() -> int {
-	x: f64 = 1
+	x: f128 = 1
 	return x
 }`, "unsupported local type"},
 		{`package main
@@ -256,4 +256,40 @@ main :: proc() {
 	mi := proc_index(&program, "main")
 	testing.expect_value(t, program.procs[mi].return_type, types.VOID)
 	testing.expect(t, len(program.procs[mi].stmts) >= 2)
+}
+
+@(test)
+test_check_floats :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+g: f64 = 1.5
+h: f32 = 2
+scale :: proc(a: f32, b: f32) -> f32 {
+	return a * b + 1
+}
+main :: proc() -> int {
+	x := 1.5
+	y: f32 = 2
+	y += 0.5
+	z := x + 2
+	w := scale(y - 1, 3.0)
+	if y <= 2.0 && x != 3.0 {
+		x = z * 2.0 + 0.25
+	}
+	return 0
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(program.globals), 2)
+	testing.expect_value(t, program.globals[0].type, types.F64)
+	testing.expect_value(t, program.globals[1].type, types.F32)
 }

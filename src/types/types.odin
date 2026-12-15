@@ -12,9 +12,11 @@ BOOL    :: ID(3)
 CSTRING :: ID(4)
 STRING  :: ID(5)
 U8      :: ID(6)
-FIRST_DYNAMIC :: ID(7)
+F32     :: ID(7)
+F64     :: ID(8)
+FIRST_DYNAMIC :: ID(9)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8 }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64 }
 
 Info :: struct {
 	kind: Kind,
@@ -55,6 +57,8 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .CString, size = 8, align = 8, name = "cstring"})
 	append(&t.infos, Info{kind = .String, size = 16, align = 8, elem = U8, name = "string"})
 	append(&t.infos, Info{kind = .U8, size = 1, align = 1, name = "u8"})
+	append(&t.infos, Info{kind = .F32, size = 4, align = 4, name = "f32"})
+	append(&t.infos, Info{kind = .F64, size = 8, align = 8, name = "f64"})
 }
 
 table_destroy :: proc(t: ^Table) {
@@ -128,6 +132,11 @@ abi_word_count :: proc(t: ^Table, id: ID) -> int {
 is_integer :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
 	return k == .Int || k == .U8
+}
+
+is_float :: proc(t: ^Table, id: ID) -> bool {
+	k := kind_of(t, id)
+	return k == .F32 || k == .F64
 }
 
 find_named :: proc(t: ^Table, name: string) -> ID {

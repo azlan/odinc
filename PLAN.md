@@ -21,20 +21,22 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   crt1-style `_start` calling `__libc_start_main`; no `ld`, C compiler, or other
   tool subprocess is used. Both static and libc-using builds succeed with
   `PATH=/nonexistent`.
-- Type table (`src/types/`): primitives (including 1-byte `u8`), interned
-  pointers/arrays/slices, strings, structs with field offsets/alignment and DFS
-  layout, by-value cycle detection.
+- Type table (`src/types/`): primitives (including 1-byte `u8`, `f32`, `f64`),
+  interned pointers/arrays/slices, strings, structs with field offsets/alignment
+  and DFS layout, by-value cycle detection.
 - Lexer, parser, semantic checker, and direct x86-64 emitter for:
   - procedures in any order, calls, recursion, mutual recursion;
-  - `int` (`i32`/`i64` aliases), `u8` (1-byte, byte load/store), `bool`, `cstring`,
-    `string`, pointers `^T`, slices `[]T`, arrays `[N]T`, structs, and void;
-    SysV AMD64 integer argument classification: six integer registers, then
-    stack-passed arguments (string/slice and small aggregates consume two/one
-    register words or move wholly to the stack if they do not fit; large
-    structs/arrays are stack-passed and large returns use a hidden `rdi` result
-    pointer); aggregate returns up to 16 bytes in `rax:rdx`;
+  - `int` (`i32`/`i64` aliases), `u8` (1-byte, byte load/store), `f32`, `f64`
+    (SSE scalar arithmetic/comparisons, literals, globals and aggregate leaves),
+    `bool`, `cstring`, `string`, pointers `^T`, slices `[]T`, arrays `[N]T`,
+    structs, and void; SysV AMD64 argument classification: six integer registers
+    plus eight XMM registers, then stack-passed arguments (string/slice and small
+    aggregates consume two/one integer words or move wholly to the stack if they
+    do not fit; large structs/arrays are stack-passed and large returns use a
+    hidden `rdi` result pointer); aggregate returns up to 16 bytes in `rax:rdx`,
+    floats return in `xmm0`;
   - package-level constants (lazy evaluation, forward refs, cycles, folding) and
-    variables (initialized `.data`; int/bool/u8 and struct/array constant
+    variables (initialized `.data`; int/bool/u8/f32/f64 and struct/array constant
     initializers direct, cstring/string runtime-initialized; RIP-relative access;
     local shadowing);
   - pointers, address-of/dereference, pointer equality, general lvalue assignment,
@@ -51,33 +53,35 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   - runtime bounds checks for array/slice/string indexing and slicing (`0 <= low
     <= high <= len`) with a shared failure helper writing to stderr and exiting 1;
   - control flow (`if`, `else if`, `else`, `for` forms, `break`, `continue`,
-    blocks, shadowing), arithmetic/bitwise/comparison/logical operators, string
-    literals with escapes, `foreign import` blocks with libc and other shared
-    library calls;
+    blocks, shadowing), integer/float arithmetic, bitwise/comparison/logical
+    operators, string/character/float literals with escapes, `foreign import`
+    blocks with libc and other shared library calls;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 30 unit tests and 193 end-to-end compile/run/reject tests pass via
+- 38 unit tests and 207 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
-  (`system:m`, `system:pthread`, missing custom sonames), strings/slices and
-  their ABI, struct/array globals and value parameters/returns (including
-  stack-passed args and large hidden-pointer returns), string
-  indexing/equality, bounds-check failures
-  (static and dynamic), `u8` storage and byte copies, structs, arrays, pointers,
-  constants/globals, and loader rejection of unresolved symbols.
+  (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
+  parameters, stack arguments, globals, aggregates and foreign `libm` calls
+  (`sin`/`pow`/`sqrt`), strings/slices and their ABI, struct/array globals and
+  value parameters/returns (including stack-passed args and large hidden-pointer
+  returns), string indexing/equality, bounds-check failures (static and dynamic),
+  `u8` storage and byte copies, structs, arrays, pointers, constants/globals, and
+  loader rejection of unresolved symbols.
 - Temporary limitations: aggregate globals containing strings, pointers, or slices
-  and slice globals are rejected; floating-point/SSE arguments and returns,
-  variadics, and `bool` ABI layout are not implemented yet; string concatenation
-  and ordered comparisons are not implemented; composite literals are positional
-  with all fields/elements required; `bool` is an 8-byte cell so aggregate layout
-  is not yet ABI-compatible; dynamic images use one RWX `PT_LOAD` segment;
-  shared-library lookup relies on the system dynamic loader and a small
-  `system:*` soname map.
+  and slice globals are rejected; `bool` is an 8-byte cell so aggregate layout is
+  not yet ABI-compatible; aggregate values containing floats are passed via
+  integer words internally (not yet full SysV SSE aggregate classification);
+  variadics, SSE/SIMD vectors, and float/int conversions are not implemented yet;
+  string concatenation and ordered comparisons are not implemented; composite
+  literals are positional with all fields/elements required; dynamic images use one
+  RWX `PT_LOAD` segment; shared-library lookup relies on the system dynamic loader
+  and a small `system:*` soname map.
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: packages/imports, floating-point/SSE and remaining ABI work (variadics,
-bool layout), and then official runtime/core work.
+Next up: packages/imports, remaining ABI work (variadics, bool layout, SysV SSE
+aggregate classification), and then official runtime/core work.
 
 ## Non-negotiable constraints
 

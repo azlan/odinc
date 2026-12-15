@@ -9,9 +9,10 @@ crt1-style `_start` stub that enters libc through `__libc_start_main`.
 
 **Current state:** working native vertical slice. `odinc build file.odin -o prog`
 compiles multiple procedures with parameters, calls, recursion, booleans, control
-flow, 64-bit integers, 8-bit bytes (`u8`), pointers, structs, arrays, strings,
-slices, aggregate globals and value parameters/returns, package-level
-constants/variables, and foreign libc calls. Both static and dynamic builds run with
+flow, 64-bit integers, 8-bit bytes (`u8`), `f32`/`f64` IEEE floating point,
+pointers, structs, arrays, strings, slices, aggregate globals and value
+parameters/returns, package-level constants/variables, and foreign libc/libm
+calls. Both static and dynamic builds run with
 no external tools at all.
 
 ## Build
@@ -32,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 193 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 207 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -65,14 +66,15 @@ EOF
 
 - Multiple top-level procedures, declared in any order; mutual recursion works.
 - Package-level constants: `NAME :: expr`, evaluated at compile time. Supports
-  forward references and cycle detection; integer, boolean, and cstring constants;
-  constant unary/binary/logical operators with short-circuiting; division-by-zero
-  diagnostics. Constants are usable in expressions wherever a value is expected.
+  forward references and cycle detection; integer, float, boolean, and cstring
+  constants; constant unary/binary/logical operators with short-circuiting;
+  division-by-zero diagnostics. Constants are usable in expressions wherever a
+  value is expected.
 - Package-level variables: `name: Type = expr` or `name := expr`, with
-  compile-time constant initializers. `int`/`bool`/`u8` and struct/array values
-  (composed of those scalar leaf types, including nested aggregates) are
-  initialized directly in `.data`; `cstring`/`string` globals hold pointer/header
-  cells initialized in the entry wrapper and can be reassigned. Globals are
+  compile-time constant initializers. `int`/`bool`/`u8`/`f32`/`f64` and
+  struct/array values (composed of those scalar leaf types, including nested
+  aggregates) are initialized directly in `.data`; `cstring`/`string` globals hold
+  pointer/header cells initialized in the entry wrapper and can be reassigned. Globals are
   loaded/stored with RIP-relative instructions and `R_X86_64_PC32` relocations;
   locals may shadow them.
 - Parameters (individually typed or grouped, e.g. `a, b: int`), using SysV AMD64
@@ -92,10 +94,19 @@ EOF
   offsets; pointers, arrays, and slices are interned.
 - `main :: proc()` exits with status 0. `main :: proc() -> int` is a temporary
   extension whose return value becomes the exit status (low 8 bits).
-- Expressions: calls, identifiers, integer/boolean/string literals, parentheses,
-  unary `-`, `!`, prefix address-of `&lvalue`, postfix dereference `expr^`,
-  arithmetic `+ - * / %`, bitwise `& | ~` (XOR is `~`, matching Odin), comparisons
-  `== != < <= > >=` (including pointer equality), and short-circuiting `&& ||`.
+- Expressions: calls, identifiers, integer/float/boolean/string literals,
+  parentheses, unary `-`, `!`, prefix address-of `&lvalue`, postfix dereference
+  `expr^`, arithmetic `+ - * / %`, bitwise `& | ~` (XOR is `~`, matching Odin),
+  comparisons `== != < <= > >=` (including pointer equality and float
+  comparisons), and short-circuiting `&& ||`.
+- Floating point: decimal float literals (`1.5`, `1e3`, `1.5e-2`), `f32`/`f64`
+  locals, globals, constants, struct/array fields and value parameters/returns
+  using scalar SSE instructions. `f32`/`f64` are distinct widths; literals coerce
+  to the expected float type. Foreign calls with `f64` arguments/returns work
+  (e.g. `sqrt`, `sin`, `pow` from `system:m`). Aggregate values containing floats
+  are currently passed as integer words internally and do not yet implement full
+  SysV SSE eightbyte classification; variadics and SSE vectors/SIMD are not
+  implemented.
 - Character literals `'a'`, with escapes `\n \r \t \\ \" \' \0 \xNN`, have
   type `u8`; untyped integer literals in `0..255` coerce to `u8` in typed
   contexts.
@@ -157,13 +168,15 @@ Pointers can be used in locals, globals (runtime values, not constant initialize
 yet), parameters, and return types. Struct and array values of any size are
 supported as procedure parameters/returns (small values in registers, large values
 on the stack/through a hidden return pointer) and as global variables when their
-initializer is a compile-time composite literal of scalar `int`/`bool`/`u8` leaves.
-Aggregate globals containing strings/pointers and slice globals are rejected for
-now. `u8` has 1-byte layout, but `bool` is still an 8-byte memory cell internally,
-so struct layout is not yet C/Odin ABI-compatible. Address-of works on locals,
-globals, and pointer dereferences; dereferences are lvalues and may be chained.
+initializer is a compile-time composite literal of scalar `int`/`bool`/`u8`/`f32`/
+`f64` leaves. Aggregate globals containing strings/pointers and slice globals are
+rejected for now. `u8` has 1-byte layout, but `bool` is still an 8-byte memory cell
+internally, so struct layout is not yet C/Odin ABI-compatible. Address-of works on
+locals, globals, and pointer dereferences; dereferences are lvalues and may be
+chained.
 
-Not implemented yet: floating-point/SSE ABI and types, aggregate globals containing
+Not implemented yet: full SysV SSE classification for aggregates containing floats,
+float/int conversions, SSE/SIMD vectors, aggregate globals containing
 strings/pointers, slice globals, string concatenation/ordered comparisons, keyed
 composite literals, packages/imports, `defer`, multiple returns, named results,
 method syntax, variadics, compiler intrinsics, official runtime/core, inline asm,

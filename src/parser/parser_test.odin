@@ -1,6 +1,7 @@
 package parser
 
 import "core:testing"
+import "core:math"
 import "../source"
 import "../diag"
 import "../lexer"
@@ -61,6 +62,33 @@ main :: proc() -> int {
 	testing.expect_value(t, pd.body[2].kind, ast.Stmt_Kind.Assign)
 	testing.expect_value(t, pd.body[2].expr.kind, ast.Expr_Kind.Unary)
 	testing.expect_value(t, pd.body[3].kind, ast.Stmt_Kind.Return)
+}
+
+@(test)
+test_parse_float_literals :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	x := 1.5e-2
+	return 2E+4
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.procs), 1)
+	x_expr := f.procs[0].body[0].expr
+	testing.expect_value(t, x_expr.kind, ast.Expr_Kind.Float_Literal)
+	testing.expect(t, math.abs(x_expr.float_value - 0.015) < 1e-9)
+	ret_expr := f.procs[0].body[1].expr
+	testing.expect_value(t, ret_expr.kind, ast.Expr_Kind.Float_Literal)
+	testing.expect_value(t, ret_expr.float_value, f64(20000.0))
 }
 
 @(test)

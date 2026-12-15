@@ -20,6 +20,26 @@ Reg :: enum u8 {
 	R15 = 15,
 }
 
+// Xmm values are the hardware XMM register numbers used in ModRM/REX fields.
+Xmm :: enum u8 {
+	XMM0  = 0,
+	XMM1  = 1,
+	XMM2  = 2,
+	XMM3  = 3,
+	XMM4  = 4,
+	XMM5  = 5,
+	XMM6  = 6,
+	XMM7  = 7,
+	XMM8  = 8,
+	XMM9  = 9,
+	XMM10 = 10,
+	XMM11 = 11,
+	XMM12 = 12,
+	XMM13 = 13,
+	XMM14 = 14,
+	XMM15 = 15,
+}
+
 // Emitter appends x86-64 machine code to a contiguous byte buffer.
 // Label and relocation fixups will live alongside this in the procedure emitter.
 Emitter :: struct {
@@ -181,6 +201,12 @@ Condition :: enum u8 {
 	LE = 0xE,
 	G  = 0xF,
 	GE = 0xD,
+	B  = 0x2,
+	AE = 0x3,
+	BE = 0x6,
+	A  = 0x7,
+	P  = 0xA,
+	NP = 0xB,
 }
 
 // test r64, r64
@@ -311,6 +337,109 @@ mov_m8_r64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 	append(&e.code, rex, 0x88)
 	emit_mem_modrm(e, src, base, disp)
 }
+
+// SSE register-register form. The mandatory legacy prefix (66/F2/F3), if any,
+// precedes REX. `reg` is the ModRM.reg field (REX.R) and `rm` is the r/m field
+// (REX.B); either may be an Xmm or general-purpose register number.
+@(private)
+emit_sse_rr :: proc(e: ^Emitter, prefix: u8, opcode: u8, reg, rm: u8, wide: bool) {
+	if prefix != 0 {
+		append(&e.code, prefix)
+	}
+	emit_rex_bits(e, wide, (reg & 0x08) != 0, false, (rm & 0x08) != 0)
+	append(&e.code, 0x0F, opcode, 0xC0 | ((reg & 0x07) << 3) | (rm & 0x07))
+}
+
+// SSE load/store with a memory operand [base + disp]. `reg` is the XMM operand
+// in ModRM.reg (REX.R); `base` is the GPR in r/m (REX.B).
+@(private)
+emit_sse_mem :: proc(e: ^Emitter, prefix: u8, opcode: u8, reg: u8, base: Reg, disp: i32, wide: bool) {
+	if prefix != 0 {
+		append(&e.code, prefix)
+	}
+	emit_rex_bits(e, wide, (reg & 0x08) != 0, false, (u8(base) & 0x08) != 0)
+	append(&e.code, 0x0F, opcode)
+	emit_mem_modrm(e, Reg(reg), base, disp)
+}
+
+// movsd xmm, m64
+movsd_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
+	emit_sse_mem(e, 0xF2, 0x10, u8(dst), base, disp, false)
+}
+
+// movsd m64, xmm
+movsd_m64_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
+	emit_sse_mem(e, 0xF2, 0x11, u8(src), base, disp, false)
+}
+
+// movss xmm, m32
+movss_xmm_m32 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
+	emit_sse_mem(e, 0xF3, 0x10, u8(dst), base, disp, false)
+}
+
+// movss m32, xmm
+movss_m32_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
+	emit_sse_mem(e, 0xF3, 0x11, u8(src), base, disp, false)
+}
+
+// movq r64, xmm: r/m is the GPR, reg is the XMM.
+movq_r64_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
+	emit_sse_rr(e, 0x66, 0x7E, u8(src), u8(dst), true)
+}
+
+// movq xmm, r64: r/m is the GPR, reg is the XMM.
+movq_xmm_r64 :: proc(e: ^Emitter, dst: Xmm, src: Reg) {
+	emit_sse_rr(e, 0x66, 0x6E, u8(dst), u8(src), true)
+}
+
+// movd r32, xmm: r/m is the GPR, reg is the XMM.
+movd_r32_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
+	emit_sse_rr(e, 0x66, 0x7E, u8(src), u8(dst), false)
+}
+
+// movd xmm, r32: r/m is the GPR, reg is the XMM.
+movd_xmm_r32 :: proc(e: ^Emitter, dst: Xmm, src: Reg) {
+	emit_sse_rr(e, 0x66, 0x6E, u8(dst), u8(src), false)
+}
+
+addsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x58, u8(dst), u8(src), false) }
+subsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x5C, u8(dst), u8(src), false) }
+mulsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x59, u8(dst), u8(src), false) }
+divsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x5E, u8(dst), u8(src), false) }
+
+addss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x58, u8(dst), u8(src), false) }
+subss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5C, u8(dst), u8(src), false) }
+mulss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x59, u8(dst), u8(src), false) }
+divss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5E, u8(dst), u8(src), false) }
+
+// ucomisd xmm1, xmm2: reg field is a, r/m is b.
+ucomisd_xmm_xmm :: proc(e: ^Emitter, a, b: Xmm) { emit_sse_rr(e, 0x66, 0x2E, u8(a), u8(b), false) }
+
+// ucomiss xmm1, xmm2: reg field is a, r/m is b.
+ucomiss_xmm_xmm :: proc(e: ^Emitter, a, b: Xmm) { emit_sse_rr(e, 0x00, 0x2E, u8(a), u8(b), false) }
+
+// cvtsi2sd xmm, r64: reg field is the XMM dst, r/m is the GPR src.
+cvtsi2sd_xmm_r64 :: proc(e: ^Emitter, dst: Xmm, src: Reg) {
+	emit_sse_rr(e, 0xF2, 0x2A, u8(dst), u8(src), true)
+}
+
+// cvtsi2ss xmm, r64: reg field is the XMM dst, r/m is the GPR src.
+cvtsi2ss_xmm_r64 :: proc(e: ^Emitter, dst: Xmm, src: Reg) {
+	emit_sse_rr(e, 0xF3, 0x2A, u8(dst), u8(src), true)
+}
+
+// cvttsd2si r64, xmm: reg field is the GPR dst, r/m is the XMM src.
+cvttsd2si_r64_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
+	emit_sse_rr(e, 0xF2, 0x2C, u8(dst), u8(src), true)
+}
+
+// cvttss2si r64, xmm: reg field is the GPR dst, r/m is the XMM src.
+cvttss2si_r64_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
+	emit_sse_rr(e, 0xF3, 0x2C, u8(dst), u8(src), true)
+}
+
+xorpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x57, u8(dst), u8(src), false) }
+xorps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x00, 0x57, u8(dst), u8(src), false) }
 
 syscall :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x05) }
 ret     :: proc(e: ^Emitter) { append(&e.code, 0xC3) }

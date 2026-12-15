@@ -314,7 +314,7 @@ main :: proc() -> int {
 }'
 
 expect_reject bad_return_type "unsupported return type" 'package main
-main :: proc() -> f64 {
+main :: proc() -> f128 {
 	return 1
 }'
 
@@ -758,7 +758,7 @@ x: int = true
 main :: proc() {}'
 
 expect_reject unsupported_global_type "unsupported global type" 'package main
-x: f64 = 1
+x: f128 = 1
 main :: proc() {}'
 
 expect_reject unknown_const_ident "not a compile-time constant" 'package main
@@ -881,7 +881,7 @@ main :: proc() -> int {
 expect_reject unsupported_pointer_base "unsupported local type" 'package main
 main :: proc() -> int {
 	x := 1
-	p: ^f64 = &x
+	p: ^f128 = &x
 	return 0
 }'
 
@@ -1661,6 +1661,141 @@ main :: proc() -> int {
 build_and_run stack_string_arguments 10 'package main
 cat :: proc(a, b, c, d: string) -> int { return len(a) + len(b) + len(c) + len(d) }
 main :: proc() -> int { return cat("a", "bb", "ccc", "dddd") }'
+
+build_and_run float_arithmetic 42 'package main
+main :: proc() -> int {
+	x := 1.5
+	y := 2.0
+	if x + y != 3.5 { return 1 }
+	if x * y != 3.0 { return 2 }
+	if y - x != 0.5 { return 3 }
+	if y / x != 1.3333333333333333 { return 4 }
+	return 42
+}'
+
+build_and_run float_comparisons 43 'package main
+main :: proc() -> int {
+	x := 1.5
+	y := 2.0
+	if !(x < y && x <= y && y > x && y >= x && x != y && x == 1.5) { return 1 }
+	return 43
+}'
+
+build_and_run float_unary_neg 44 'package main
+main :: proc() -> int {
+	x := 1.5
+	if -x != -1.5 { return 1 }
+	if -x == 1.5 { return 2 }
+	return 44
+}'
+
+build_and_run float_f32_ops 45 'package main
+mul :: proc(a, b: f32) -> f32 { return a * b }
+main :: proc() -> int {
+	x: f32 = 1.5
+	x += 2.5
+	if x != 4.0 { return 1 }
+	if mul(2.0, 3.0) != 6.0 { return 2 }
+	return 45
+}'
+
+build_and_run float_params_and_returns 46 'package main
+add :: proc(a, b: f64) -> f64 { return a + b }
+scale :: proc(x: f64) -> f64 { return x * 2.0 }
+main :: proc() -> int {
+	if add(1.5, 2.5) != 4.0 { return 1 }
+	if scale(add(2.5, 3.5)) != 12.0 { return 2 }
+	return 46
+}'
+
+build_and_run float_stack_arguments 47 'package main
+sum10 :: proc(a, b, c, d, e, f, g, h, i, j: f64) -> f64 {
+	return a + b + c + d + e + f + g + h + i + j
+}
+main :: proc() -> int {
+	if sum10(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0) != 55.0 { return 1 }
+	return 47
+}'
+
+build_and_run float_mixed_int_args 48 'package main
+f :: proc(x: int, a: f64, b: int, c: f64) -> f64 { return a + c }
+main :: proc() -> int {
+	if f(1, 2.5, 2, 3.5) != 6.0 { return 1 }
+	return 48
+}'
+
+build_and_run float_globals_and_constants 49 'package main
+G :: 1.25
+H: f64 = 2.5
+K: f32 = 0.5
+main :: proc() -> int {
+	if G + H != 3.75 { return 1 }
+	if K != 0.5 { return 2 }
+	return 49
+}'
+
+build_and_run float_compound_assignment 50 'package main
+main :: proc() -> int {
+	x := 1.0
+	x += 2.5
+	x *= 2.0
+	x -= 1.0
+	x /= 2.0
+	if x != 3.0 { return 1 }
+	return 50
+}'
+
+build_and_run float_struct_array_values 51 'package main
+S :: struct { x: f64, y: f64 }
+S32 :: struct { x: f32 }
+g: S = S{1.5, 2.5}
+g32: S32 = S32{3.5}
+arr: [2]f64 = [2]f64{3.0, 4.0}
+main :: proc() -> int {
+	s := S{40.5, 1.5}
+	if s.x + s.y != 42.0 { return 1 }
+	if g.x + g.y != 4.0 { return 2 }
+	if arr[0] + arr[1] != 7.0 { return 3 }
+	as := [2]f64{10.0, 32.0}
+	if as[0] + as[1] != 42.0 { return 4 }
+	if g32.x != 3.5 { return 5 }
+	return 51
+}'
+
+build_and_run float_aggregate_param 52 'package main
+S :: struct { a: f64, b: int }
+f :: proc(s: S) -> f64 { return s.a }
+main :: proc() -> int {
+	s := S{42.0, 7}
+	if f(s) == 42.0 { return 52 }
+	return 0
+}'
+
+build_and_run float_foreign_libm 53 'package main
+foreign import libm "system:m"
+foreign libm {
+	sin :: proc(x: f64) -> f64 ---
+	pow :: proc(x, y: f64) -> f64 ---
+}
+main :: proc() -> int {
+	if sin(0.0) != 0.0 { return 1 }
+	if pow(2.0, 10.0) != 1024.0 { return 2 }
+	return 53
+}'
+
+expect_reject float_mixed_widths "matching float operands" 'package main
+main :: proc() -> int {
+	a: f64 = 1.0
+	b: f32 = 2.0
+	x := a + b
+	return 0
+}'
+
+expect_reject float_remainder "operator requires" 'package main
+main :: proc() -> int {
+	x := 1.5 % 1.0
+	return 0
+}'
 
 build_and_run_with_binary_needle multi_library_needed 0 "multi-lib" "libm.so.6" 'package main
 foreign import libc "system:c"

@@ -2,6 +2,7 @@ package lexer
 
 import "../source"
 import "../diag"
+import "core:strconv"
 
 Token_Kind :: enum {
 	Invalid,
@@ -9,6 +10,7 @@ Token_Kind :: enum {
 
 	Ident,
 	Int_Lit,
+	Float_Lit,
 	Char_Lit,
 	String_Lit,
 
@@ -76,6 +78,7 @@ Token :: struct {
 	end: int,
 	line: int,
 	int_value: u64,
+	float_value: f64,
 }
 
 token_kind_name :: proc(kind: Token_Kind) -> string {
@@ -84,6 +87,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .EOF:            return "end of file"
 	case .Ident:          return "identifier"
 	case .Int_Lit:        return "integer literal"
+	case .Float_Lit:      return "float literal"
 	case .Char_Lit:       return "character literal"
 	case .String_Lit:     return "string literal"
 	case .Kw_Package:     return "'package'"
@@ -279,7 +283,7 @@ scan_token :: proc(l: ^Lexer) -> Token {
 	}
 
 	if is_digit(c) {
-		return scan_int(l)
+		return scan_number(l)
 	}
 
 	if c == '"' {
@@ -454,6 +458,124 @@ scan_string :: proc(l: ^Lexer) -> Token {
 		return Token{kind = .Invalid, pos = start, end = l.pos}
 	}
 	return Token{kind = .String_Lit, pos = start, end = l.pos}
+}
+
+@(private)
+scan_number :: proc(l: ^Lexer) -> Token {
+	text := l.file.text
+
+	// Hex, octal and binary prefixes are always integer literals.
+	if text[l.pos] == '0' && l.pos + 1 < len(text) {
+		switch text[l.pos + 1] {
+		case 'x', 'X', 'o', 'O', 'b', 'B':
+			return scan_int(l)
+		}
+	}
+
+	// Look ahead to decide whether this is a decimal float. A dot followed by
+	// an identifier start is left for postfix field access (e.g. `1.foo`).
+	pos := l.pos
+	for pos < len(text) && (is_digit(text[pos]) || text[pos] == '_') {
+		pos += 1
+	}
+	has_dot := false
+	if pos < len(text) && text[pos] == '.' {
+		next_is_digit := pos + 1 < len(text) && is_digit(text[pos + 1])
+		next_is_ident := pos + 1 < len(text) && is_ident_start(text[pos + 1])
+		if next_is_digit || !next_is_ident {
+			has_dot = true
+			pos += 1
+			for pos < len(text) && (is_digit(text[pos]) || text[pos] == '_') {
+				pos += 1
+			}
+		}
+	}
+	has_exp := false
+	if pos < len(text) && (text[pos] == 'e' || text[pos] == 'E') {
+		epos := pos + 1
+		if epos < len(text) && (text[epos] == '+' || text[epos] == '-') {
+			epos += 1
+		}
+		if epos < len(text) && is_digit(text[epos]) {
+			has_exp = true
+		}
+	}
+	if !has_dot && !has_exp {
+		return scan_int(l)
+	}
+	return scan_float(l)
+}
+
+@(private)
+scan_float :: proc(l: ^Lexer) -> Token {
+	text := l.file.text
+	start := l.pos
+
+	for l.pos < len(text) && (is_digit(text[l.pos]) || text[l.pos] == '_') {
+		l.pos += 1
+	}
+	if l.pos < len(text) && text[l.pos] == '.' {
+		l.pos += 1
+		for l.pos < len(text) && (is_digit(text[l.pos]) || text[l.pos] == '_') {
+			l.pos += 1
+		}
+	}
+	if l.pos < len(text) && (text[l.pos] == 'e' || text[l.pos] == 'E') {
+		l.pos += 1
+		if l.pos < len(text) && (text[l.pos] == '+' || text[l.pos] == '-') {
+			l.pos += 1
+		}
+		for l.pos < len(text) && (is_digit(text[l.pos]) || text[l.pos] == '_') {
+			l.pos += 1
+		}
+	}
+
+	invalid_suffix := false
+	if l.pos < len(text) && is_ident_continue(text[l.pos]) {
+		diag.add(l.diags, start, "invalid digit %q in floating-point literal", rune(text[l.pos]))
+		invalid_suffix = true
+		for l.pos < len(text) && is_ident_continue(text[l.pos]) {
+			l.pos += 1
+		}
+	}
+
+	raw := text[start:l.pos]
+	value: f64 = 0
+	ok := false
+	if !invalid_suffix {
+		cleaned := raw
+		has_underscore := false
+		for i in 0 ..< len(raw) {
+			if raw[i] == '_' {
+				has_underscore = true
+				break
+			}
+		}
+		buf: []u8
+		if has_underscore {
+			buf = make([]u8, len(raw))
+			defer delete(buf)
+			j := 0
+			for i in 0 ..< len(raw) {
+				if raw[i] != '_' {
+					buf[j] = raw[i]
+					j += 1
+				}
+			}
+			cleaned = string(buf[:j])
+		}
+		value, ok = strconv.parse_f64(cleaned)
+		if !ok {
+			diag.add(l.diags, start, "invalid floating-point literal")
+		}
+	}
+
+	return Token{
+		kind = .Float_Lit,
+		pos = start,
+		end = l.pos,
+		float_value = value if ok else 0,
+	}
 }
 
 @(private)

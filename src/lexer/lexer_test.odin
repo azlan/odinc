@@ -1,6 +1,7 @@
 package lexer
 
 import "core:testing"
+import "core:math"
 import "../source"
 import "../diag"
 
@@ -69,6 +70,42 @@ test_lex_integer_bases :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, idx, len(want))
+}
+
+@(test)
+test_lex_float_literals :: proc(t: ^testing.T) {
+	text := "1.5 0.0 123. 1e3 1.5e-2 2E+4 42 0xff 1.foo"
+	file: source.File
+	source.file_init(&file, "floats.odin", text)
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+
+	testing.expect_value(t, len(diags.items), 0)
+	want_kinds := []Token_Kind{
+		.Float_Lit, .Float_Lit, .Float_Lit, .Float_Lit, .Float_Lit, .Float_Lit,
+		.Int_Lit, .Int_Lit, .Int_Lit, .Dot, .Ident, .EOF,
+	}
+	if !testing.expect_value(t, len(tokens), len(want_kinds)) {
+		return
+	}
+	for i in 0 ..< len(want_kinds) {
+		if !testing.expect_value(t, tokens[i].kind, want_kinds[i]) {
+			return
+		}
+	}
+	want_values := []f64{1.5, 0.0, 123.0, 1000.0, 0.015, 20000.0}
+	for i in 0 ..< len(want_values) {
+		if !testing.expect(t, math.abs(tokens[i].float_value - want_values[i]) < 1e-9) {
+			return
+		}
+	}
+	testing.expect_value(t, tokens[6].int_value, u64(42))
+	testing.expect_value(t, tokens[7].int_value, u64(255))
+	testing.expect_value(t, tokens[8].int_value, u64(1))
 }
 
 @(test)

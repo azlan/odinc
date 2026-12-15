@@ -9,7 +9,7 @@ Unary_Op :: enum { Neg, Not }
 Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr }
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor }
 
-Expr_Kind :: enum { Int_Literal, Bool_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal }
+Expr_Kind :: enum { Int_Literal, Float_Literal, Bool_Literal, String_Literal, Local, Global, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Len, To_CString, Struct_Literal, Array_Literal }
 
 Expr :: struct {
 	kind: Expr_Kind,
@@ -17,6 +17,7 @@ Expr :: struct {
 	pos: int,
 	callee: int,
 	int_value: u64,
+	float_value: f64,
 	bool_value: bool,
 	string_bytes: []u8,
 	local: int,
@@ -69,6 +70,7 @@ Global :: struct {
 	name: string,
 	type: types.ID,
 	int_value: u64,
+	float_value: f64,
 	bool_value: bool,
 	// Owned copy of the string data for cstring/string globals.
 	string_bytes: []u8,

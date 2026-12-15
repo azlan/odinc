@@ -112,6 +112,101 @@ is_aggregate_type :: proc(p: ^Proc_Builder, id: types.ID) -> bool {
 	return types.is_aggregate(&p.m.program.types, id)
 }
 
+@(private)
+is_float_kind :: proc(k: types.Kind) -> bool {
+	return k == .F32 || k == .F64
+}
+
+@(private)
+emit_load_float_at_reg :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32) {
+	if kind == .F32 {
+		movss_xmm_m32(e, .XMM0, base, disp)
+	} else {
+		movsd_xmm_m64(e, .XMM0, base, disp)
+	}
+}
+
+@(private)
+emit_store_float_at_reg :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32) {
+	if kind == .F32 {
+		movss_m32_xmm(e, base, disp, .XMM0)
+	} else {
+		movsd_m64_xmm(e, base, disp, .XMM0)
+	}
+}
+
+@(private)
+emit_float_bits_to_rax :: proc(e: ^Emitter, kind: types.Kind) {
+	if kind == .F32 {
+		movd_r32_xmm(e, .RAX, .XMM0)
+	} else {
+		movq_r64_xmm(e, .RAX, .XMM0)
+	}
+}
+
+@(private)
+emit_float_bits_to_rcx :: proc(e: ^Emitter, kind: types.Kind) {
+	if kind == .F32 {
+		movd_r32_xmm(e, .RCX, .XMM0)
+	} else {
+		movq_r64_xmm(e, .RCX, .XMM0)
+	}
+}
+
+@(private)
+emit_load_float_pair_from_bits :: proc(e: ^Emitter, kind: types.Kind) {
+	// left bits in rax, right bits in rcx -> xmm0=left, xmm1=right
+	if kind == .F32 {
+		movd_xmm_r32(e, .XMM0, .RAX)
+		movd_xmm_r32(e, .XMM1, .RCX)
+	} else {
+		movq_xmm_r64(e, .XMM0, .RAX)
+		movq_xmm_r64(e, .XMM1, .RCX)
+	}
+}
+
+@(private)
+emit_float_arith_op :: proc(e: ^Emitter, op: checked.Binary_Op, kind: types.Kind) {
+	if kind == .F32 {
+		#partial switch op {
+		case .Add: addss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Sub: subss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Mul: mulss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Quo: divss_xmm_xmm(e, .XMM0, .XMM1)
+		case: unreachable()
+		}
+	} else {
+		#partial switch op {
+		case .Add: addsd_xmm_xmm(e, .XMM0, .XMM1)
+		case .Sub: subsd_xmm_xmm(e, .XMM0, .XMM1)
+		case .Mul: mulsd_xmm_xmm(e, .XMM0, .XMM1)
+		case .Quo: divsd_xmm_xmm(e, .XMM0, .XMM1)
+		case: unreachable()
+		}
+	}
+}
+
+@(private)
+emit_float_assign_op :: proc(e: ^Emitter, op: checked.Assign_Op, kind: types.Kind) {
+	if kind == .F32 {
+		#partial switch op {
+		case .Add: addss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Sub: subss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Mul: mulss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Quo: divss_xmm_xmm(e, .XMM0, .XMM1)
+		case: unreachable()
+		}
+	} else {
+		#partial switch op {
+		case .Add: addsd_xmm_xmm(e, .XMM0, .XMM1)
+		case .Sub: subsd_xmm_xmm(e, .XMM0, .XMM1)
+		case .Mul: mulsd_xmm_xmm(e, .XMM0, .XMM1)
+		case .Quo: divsd_xmm_xmm(e, .XMM0, .XMM1)
+		case: unreachable()
+		}
+	}
+}
+
 // Ensure an aggregate at the address in rax can be loaded as whole eightbytes
 // without reading past the object by copying non-multiple-of-8 sizes into a
 // rounded frame temp.
@@ -149,8 +244,11 @@ emit_load_at_rax :: proc(p: ^Proc_Builder, type_id: types.ID) {
 	if is_aggregate_type(p, type_id) {
 		return
 	}
-	if types.kind_of(&p.m.program.types, type_id) == .U8 {
+	kind := types.kind_of(&p.m.program.types, type_id)
+	if kind == .U8 {
 		movzx_r32_m8(&p.m.e, .RAX, .RAX, 0)
+	} else if is_float_kind(kind) {
+		emit_load_float_at_reg(&p.m.e, kind, .RAX, 0)
 	} else {
 		mov_r64_m64(&p.m.e, .RAX, .RAX, 0)
 	}
@@ -214,6 +312,7 @@ Arg_Location :: struct {
 	words: int,
 	stack_offset: int,
 	size: int,
+	float_reg: bool,
 }
 @(private)
 Call_Layout :: struct {
@@ -230,6 +329,7 @@ Call_Layout :: struct {
 classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, arg_types: []types.ID) -> Call_Layout {
 	locations := make([]Arg_Location, len(arg_types))
 	reg_used := 0
+	xmm_used := 0
 	ret_kind := types.kind_of(tt, return_type)
 	uses_sret := (ret_kind == .Struct || ret_kind == .Array) && types.size_of(tt, return_type) > 16
 	if uses_sret {
@@ -266,6 +366,15 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, arg_types: [
 					locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = words, size = size}
 					stack_bytes = off + align_up_int(size, 8)
 				}
+			}
+		} else if k == .F32 || k == .F64 {
+			if xmm_used < 8 {
+				locations[i] = Arg_Location{kind = .Register, reg_start = xmm_used, words = 1, size = size, float_reg = true}
+				xmm_used += 1
+			} else {
+				off := align_up_int(stack_bytes, 8)
+				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 1, size = 8}
+				stack_bytes = off + 8
 			}
 		} else {
 			if reg_used < len(ARG_REGS) {
@@ -345,6 +454,14 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 			lea_r64_m64(e, .R8, .RBP, -i32(temp))
 			mov_m64_r64(e, .R8, 0, .RCX)
 			mov_m64_r64(e, .R8, 8, .RDX)
+		} else if arg_kind == .F32 || arg_kind == .F64 {
+			temp := alloc_temp(p, 8)
+			stage_offsets[i] = temp
+			if arg_kind == .F32 {
+				movss_m32_xmm(e, .RBP, -i32(temp), .XMM0)
+			} else {
+				movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
+			}
 		} else if arg_kind == .Struct || arg_kind == .Array {
 			temp := alloc_temp(p, size)
 			stage_offsets[i] = temp
@@ -388,6 +505,16 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 			continue
 		}
 		src_disp := -i32(stage_offsets[i])
+		if loc.float_reg {
+			arg_kind := types.kind_of(tt, args[i].type)
+			xmm := Xmm(u8(loc.reg_start))
+			if arg_kind == .F32 {
+				movss_xmm_m32(e, xmm, .RBP, src_disp)
+			} else {
+				movsd_xmm_m64(e, xmm, .RBP, src_disp)
+			}
+			continue
+		}
 		for w in 0 ..< loc.words {
 			mov_r64_m64(e, ARG_REGS[loc.reg_start + w], .RBP, src_disp + i32(w * 8))
 		}
@@ -509,7 +636,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Int_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString:
 		unreachable()
 	}
@@ -553,13 +680,16 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		field := data.fields[i]
 		emit_expr(p, arg)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		field_kind := types.kind_of(&p.m.program.types, field.type)
 		if is_aggregate_type(p, field.type) {
 			if field.offset != 0 {
 				add_r64_imm32(e, .RCX, u32(field.offset))
 			}
 			emit_copy_bytes(e, types.size_of(&p.m.program.types, field.type))
-		} else if types.kind_of(&p.m.program.types, field.type) == .U8 {
+		} else if field_kind == .U8 {
 			mov_m8_r64(e, .RCX, i32(field.offset), .RAX)
+		} else if is_float_kind(field_kind) {
+			emit_store_float_at_reg(e, field_kind, .RCX, i32(field.offset))
 		} else {
 			mov_m64_r64(e, .RCX, i32(field.offset), .RAX)
 		}
@@ -578,13 +708,16 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_expr(p, arg)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		off := i * elem_size
+		elem_kind := types.kind_of(&p.m.program.types, elem_type)
 		if is_aggregate_type(p, elem_type) {
 			if off != 0 {
 				add_r64_imm32(e, .RCX, u32(off))
 			}
 			emit_copy_bytes(e, elem_size)
-		} else if types.kind_of(&p.m.program.types, elem_type) == .U8 {
+		} else if elem_kind == .U8 {
 			mov_m8_r64(e, .RCX, i32(off), .RAX)
+		} else if is_float_kind(elem_kind) {
+			emit_store_float_at_reg(e, elem_kind, .RCX, i32(off))
 		} else {
 			mov_m64_r64(e, .RCX, i32(off), .RAX)
 		}
@@ -719,11 +852,57 @@ emit_string_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+emit_float_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	kind := types.kind_of(&p.m.program.types, expr.left.type)
+
+	emit_expr(p, expr.left)
+	emit_float_bits_to_rax(e, kind)
+	push_rax(p)
+	emit_expr(p, expr.right)
+	emit_float_bits_to_rcx(e, kind)
+	pop_reg(p, .RAX)
+	emit_load_float_pair_from_bits(e, kind)
+
+	#partial switch expr.binary_op {
+	case .Add, .Sub, .Mul, .Quo:
+		emit_float_arith_op(e, expr.binary_op, kind)
+	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+		if kind == .F32 {
+			ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+		} else {
+			ucomisd_xmm_xmm(e, .XMM0, .XMM1)
+		}
+		cond: Condition
+		#partial switch expr.binary_op {
+		case .Eq: cond = .E
+		case .Ne: cond = .NE
+		case .Lt: cond = .B
+		case .Le: cond = .BE
+		case .Gt: cond = .A
+		case .Ge: cond = .AE
+		}
+		emit_bool_from_flags(e, cond)
+	}
+}
+
+@(private)
 emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	switch expr.kind {
 	case .Int_Literal:
 		mov_r64_imm64(e, .RAX, expr.int_value)
+
+	case .Float_Literal:
+		if expr.type == types.F32 {
+			bits := transmute(u32)f32(expr.float_value)
+			mov_r32_imm32(e, .RAX, bits)
+			movd_xmm_r32(e, .XMM0, .RAX)
+		} else {
+			bits := transmute(u64)expr.float_value
+			mov_r64_imm64(e, .RAX, bits)
+			movq_xmm_r64(e, .XMM0, .RAX)
+		}
 
 	case .Bool_Literal:
 		mov_r32_imm32(e, .RAX, 1 if expr.bool_value else 0)
@@ -765,13 +944,15 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			lea_r64_m64(e, .RAX, .RBP, local_disp_of(p, expr.local))
 		} else if local_kind == .U8 {
 			movzx_r32_m8(e, .RAX, .RBP, local_disp_of(p, expr.local))
+		} else if is_float_kind(local_kind) {
+			emit_load_float_at_reg(e, local_kind, .RBP, local_disp_of(p, expr.local))
 		} else {
 			mov_r64_m64(e, .RAX, .RBP, local_disp_of(p, expr.local))
 		}
 
 	case .Global:
 		global_kind := types.kind_of(&p.m.program.types, expr.type)
-		if is_aggregate_type(p, expr.type) || global_kind == .U8 {
+		if is_aggregate_type(p, expr.type) || global_kind == .U8 || is_float_kind(global_kind) {
 			off := lea_rax_rip(e)
 			append(&p.m.relocations, elf.Relocation{
 				offset = u64(off), kind = .PC32, target = .Data,
@@ -779,6 +960,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			})
 			if global_kind == .U8 {
 				movzx_r32_m8(e, .RAX, .RAX, 0)
+			} else if is_float_kind(global_kind) {
+				emit_load_float_at_reg(e, global_kind, .RAX, 0)
 			}
 		} else {
 			off := mov_r64_rip_m64(e, .RAX)
@@ -822,7 +1005,19 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_expr(p, expr.left)
 		switch expr.unary_op {
 		case .Neg:
-			neg_r64(e, .RAX)
+			if types.kind_of(&p.m.program.types, expr.left.type) == .F32 {
+				movd_r32_xmm(e, .RAX, .XMM0)
+				mov_r32_imm32(e, .RCX, 0x80000000)
+				xor_r32_r32(e, .RAX, .RCX)
+				movd_xmm_r32(e, .XMM0, .RAX)
+			} else if types.kind_of(&p.m.program.types, expr.left.type) == .F64 {
+				movq_r64_xmm(e, .RAX, .XMM0)
+				mov_r64_imm64(e, .RCX, 0x8000000000000000)
+				xor_r64_r64(e, .RAX, .RCX)
+				movq_xmm_r64(e, .XMM0, .RAX)
+			} else {
+				neg_r64(e, .RAX)
+			}
 		case .Not:
 			test_r64_r64(e, .RAX, .RAX)
 			emit_bool_from_flags(e, .E)
@@ -834,6 +1029,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Binary:
 		if (expr.binary_op == .Eq || expr.binary_op == .Ne) && types.kind_of(&p.m.program.types, expr.left.type) == .String {
 			emit_string_equality(p, expr)
+			break
+		}
+		if types.is_float(&p.m.program.types, expr.left.type) {
+			emit_float_binary(p, expr)
 			break
 		}
 		switch expr.binary_op {
@@ -906,13 +1105,17 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	switch stmt.kind {
 	case .Init_Local:
 		local_type := p.procedure.locals[stmt.local].type
+		local_kind := types.kind_of(&p.m.program.types, local_type)
 		if is_aggregate_type(p, local_type) {
 			emit_expr(p, stmt.expr) // address of source aggregate
 			lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.local))
 			emit_copy_bytes(e, types.size_of(&p.m.program.types, local_type))
+		} else if is_float_kind(local_kind) {
+			emit_expr(p, stmt.expr)
+			emit_store_float_at_reg(e, local_kind, .RBP, local_disp_of(p, stmt.local))
 		} else {
 			emit_expr(p, stmt.expr)
-			if types.kind_of(&p.m.program.types, local_type) == .U8 {
+			if local_kind == .U8 {
 				mov_m8_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
 			} else {
 				mov_m64_r64(e, .RBP, local_disp_of(p, stmt.local), .RAX)
@@ -927,6 +1130,26 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			emit_expr(p, stmt.expr) // source address
 			pop_reg(p, .RCX) // destination address
 			emit_copy_bytes(e, types.size_of(&p.m.program.types, stmt.lhs.type))
+		} else if is_float_kind(types.kind_of(&p.m.program.types, stmt.lhs.type)) {
+			lhs_kind := types.kind_of(&p.m.program.types, stmt.lhs.type)
+			emit_lvalue_addr(p, stmt.lhs)
+			if stmt.assign_op == .Set {
+				push_rax(p)
+				emit_expr(p, stmt.expr)
+				pop_reg(p, .RCX)
+			} else {
+				emit_load_float_at_reg(e, lhs_kind, .RAX, 0)
+				push_rax(p) // target address
+				emit_float_bits_to_rax(e, lhs_kind)
+				push_rax(p) // old bits
+				emit_expr(p, stmt.expr)
+				emit_float_bits_to_rcx(e, lhs_kind)
+				pop_reg(p, .RAX) // old bits
+				emit_load_float_pair_from_bits(e, lhs_kind)
+				emit_float_assign_op(e, stmt.assign_op, lhs_kind)
+				pop_reg(p, .RCX) // target address
+			}
+			emit_store_float_at_reg(e, lhs_kind, .RCX, 0)
 		} else {
 			emit_lvalue_addr(p, stmt.lhs)
 			push_rax(p)
@@ -1097,7 +1320,14 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		disp := -i32(local_offsets[pi])
 		pkind := types.kind_of(&m.program.types, ptype)
 		if loc.kind == .Register {
-			if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array {
+			if loc.float_reg {
+				xmm := Xmm(u8(loc.reg_start))
+				if pkind == .F32 {
+					movss_m32_xmm(&m.e, .RBP, disp, xmm)
+				} else {
+					movsd_m64_xmm(&m.e, .RBP, disp, xmm)
+				}
+			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array {
 				for w in 0 ..< loc.words {
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.reg_start + w])
 				}
@@ -1108,7 +1338,13 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			}
 		} else {
 			stack_disp := 16 + i32(loc.stack_offset)
-			if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array {
+			if pkind == .F32 {
+				movss_xmm_m32(&m.e, .XMM0, .RBP, stack_disp)
+				movss_m32_xmm(&m.e, .RBP, disp, .XMM0)
+			} else if pkind == .F64 {
+				movsd_xmm_m64(&m.e, .XMM0, .RBP, stack_disp)
+				movsd_m64_xmm(&m.e, .RBP, disp, .XMM0)
+			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array {
 				emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 			} else {
 				mov_r64_m64(&m.e, .RAX, .RBP, stack_disp)
@@ -1240,6 +1476,10 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 			bits = g.int_value
 		} else if kind == .Bool {
 			bits = 1 if g.bool_value else 0
+		} else if kind == .F64 {
+			bits = transmute(u64)g.float_value
+		} else if kind == .F32 {
+			bits = u64(transmute(u32)f32(g.float_value))
 		}
 		for bi in 0 ..< size {
 			append(&m.data, u8(bits >> (8 * u32(bi))))
