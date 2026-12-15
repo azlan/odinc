@@ -4311,6 +4311,17 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run anonymous_unions_brace_literals 42 'package main
+main :: proc() -> int {
+	u: union { int, string }
+	u = 40
+	if u.(int) != 40 { return 1 }
+	s: struct { x: int, y: int }
+	s = {x = 40, y = 2}
+	if s.x + s.y != 42 { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

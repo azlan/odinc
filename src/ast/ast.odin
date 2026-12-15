@@ -5,7 +5,7 @@ Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, G
 Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr }
 Expr_Kind :: enum { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Set_Literal, Imaginary_Literal, Ternary, Implicit_Selector, Spread, Caller_Location, Cast }
 
-Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum }
+Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum, Anonymous_Union }
 Type_Expr :: struct {
 	kind: Type_Expr_Kind,
 	pos: int,
@@ -19,6 +19,7 @@ Type_Expr :: struct {
 	array_len_expr: ^Expr,
 	anon_fields: []Param,
 	anon_members: []Enum_Field,
+	anon_variants: []^Type_Expr,
 	proc_params: []Param,
 	proc_returns: []Param,
 	type_args: []^Type_Expr,
@@ -305,6 +306,9 @@ destroy_file :: proc(f: ^File) {
 		}
 		if te.kind == .Anonymous_Enum {
 			delete(te.anon_members)
+		}
+		if te.kind == .Anonymous_Union {
+			delete(te.anon_variants)
 		}
 		delete(te.type_args)
 		free(te)

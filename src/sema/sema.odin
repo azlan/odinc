@@ -2906,6 +2906,69 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		tt.anon_enum_members[id] = members_dyn[:]
 		return id, true
 	}
+	if te.kind == .Anonymous_Union {
+		gen_buf3 := make([dynamic]u8, 0, 24)
+		defer delete(gen_buf3)
+		prefix3 := "anon_union_"
+		for i in 0 ..< len(prefix3) { append(&gen_buf3, prefix3[i]) }
+		serial3 := len(tt.unions)
+		if serial3 == 0 {
+			append(&gen_buf3, '0')
+		} else {
+			digits3: [16]u8
+			nd3 := 0
+			v3 := serial3
+			for v3 > 0 {
+				digits3[nd3] = u8('0' + v3 % 10)
+				nd3 += 1
+				v3 /= 10
+			}
+			for i := nd3 - 1; i >= 0; i -= 1 {
+				append(&gen_buf3, digits3[i])
+			}
+		}
+		id := types.add_union_placeholder(tt, string(gen_buf3[:]))
+		data := types.union_data(tt, id)
+		if len(te.anon_variants) == 0 {
+			diag.add(diags, te.pos, "anonymous union has no variants")
+			return types.INVALID, false
+		}
+		max_size := 0
+		max_align := 1
+		for vte in te.anon_variants {
+			vt, vt_ok := resolve_type_expr(tt, vte, diags, label)
+			if !vt_ok || vt == types.INVALID || vt == types.VOID {
+				return types.INVALID, false
+			}
+			if vt == id {
+				diag.add(diags, vte.pos, "anonymous union contains itself by value")
+				return types.INVALID, false
+			}
+			append(&data.variants, vt)
+			vinfo := types.info_of(tt, vt)
+			if vinfo.size > max_size {
+				max_size = vinfo.size
+			}
+			if vinfo.align > max_align {
+				max_align = vinfo.align
+			}
+		}
+		tag_offset := align_up_int(max_size, 8)
+		size := tag_offset + 8
+		align := max_align
+		if align < 8 {
+			align = 8
+		}
+		data.data_size = max_size
+		data.tag_offset = tag_offset
+		data.size = size
+		data.align = align
+		data.complete = true
+		info := types.info_of(tt, id)
+		info.size = size
+		info.align = align
+		return id, true
+	}
 	if te.kind == .Dynamic {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
 		if !elem_ok || elem == types.INVALID || elem == types.VOID {
@@ -4006,6 +4069,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			struct_id = sid
+		} else if e.name == "" && c.expected_type != types.INVALID && types.kind_of(&c.program.types, c.expected_type) == .Struct {
+			struct_id = c.expected_type
 		} else {
 			struct_id = types.find_named(&c.program.types, e.name)
 		}
@@ -5672,8 +5737,19 @@ find_label_in :: proc(stack: [dynamic]string, name: string) -> bool {
 
 @(private)
 convert_brace_literal :: proc(c: ^Checker, e: ^ast.Expr, target: types.ID) {
-	if e != nil && e.kind == .Set_Literal && target != types.INVALID && types.kind_of(&c.program.types, target) == .Array {
+	if e == nil || target == types.INVALID {
+		return
+	}
+	tk := types.kind_of(&c.program.types, target)
+	if e.kind == .Set_Literal && tk == .Array {
 		e.kind = .Array_Literal
+		c.expected_type = target
+	}
+	if e.kind == .Set_Literal && tk == .Struct {
+		e.kind = .Struct_Literal
+		c.expected_type = target
+	}
+	if e.kind == .Struct_Literal && tk == .Struct {
 		c.expected_type = target
 	}
 }
@@ -5977,7 +6053,13 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			s.expr = final_rhs
 			return s, true
 		}
+		saved_expected3 := c.expected_type
+		c.expected_type = types.INVALID
+		if stmt.assign_op == .Set {
+			convert_brace_literal(c, stmt.expr, lhs.type)
+		}
 		rhs := check_expr(c, stmt.expr, false)
+		c.expected_type = saved_expected3
 		if rhs == nil {
 			return nil, false
 		}

@@ -29,6 +29,7 @@ Parser :: struct {
 	nested_bit_sets: [dynamic]ast.Bit_Set_Decl,
 	nested_simd_types: [dynamic]ast.Simd_Decl,
 	nested_counter: int,
+	when_frames: [dynamic]When_Frame,
 	const_ints: map[string]int,
 	// True while parsing a top-level condition/post expression that is followed
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
@@ -610,6 +611,40 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.array_len = int(len_tok.int_value)
 		return node, true
 	}
+	if peek(p).kind == .Kw_Union {
+		tok := advance(p)
+		skip_directives(p)
+		if _, lb_ok := expect(p, .LBrace); !lb_ok {
+			return nil, false
+		}
+		variants := make([dynamic]^ast.Type_Expr, 0, 4)
+		for peek(p).kind != .RBrace {
+			if peek(p).kind == .EOF {
+				fail(p, peek(p), "unterminated anonymous union; expected '}'")
+				delete(variants)
+				return nil, false
+			}
+			vte, vte_ok := parse_type_expr(p, file)
+			if !vte_ok {
+				delete(variants)
+				return nil, false
+			}
+			append(&variants, vte)
+			if peek(p).kind == .Comma {
+				advance(p)
+				if peek(p).kind == .RBrace { break }
+				continue
+			}
+			break
+		}
+		if _, rb_ok := expect(p, .RBrace); !rb_ok {
+			delete(variants)
+			return nil, false
+		}
+		node := new_type_expr(p, .Anonymous_Union, tok.pos)
+		node.anon_variants = variants[:]
+		return node, true
+	}
 	if peek(p).kind == .Kw_Struct {
 		tok := advance(p)
 		skip_directives(p)
@@ -729,6 +764,10 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 		case '\\': append(&out, '\\')
 		case '"': append(&out, '"')
 		case '\'': append(&out, '\'')
+		case 'a':  append(&out, 7)
+		case 'b':  append(&out, 8)
+		case 'f':  append(&out, 12)
+		case 'v':  append(&out, 11)
 		case '0':  append(&out, 0)
 		case 'x':
 			if i + 1 >= len(raw) {
@@ -967,6 +1006,79 @@ is_binary_op :: proc(kind: lexer.Token_Kind) -> (op: ast.Binary_Op, prec: int, o
 
 // parse consumes a token stream and returns an AST. On failure diagnostics are
 // appended and nil, false is returned (all partial allocations are freed).
+When_Frame :: struct {
+	saved: [22]int,
+	parent_included: bool,
+	branch_taken: bool,
+	included: bool,
+}
+
+@(private)
+when_operand_key :: proc(p: ^Parser, e: ^ast.Expr) -> (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	#partial switch e.kind {
+	case .Ident:
+		switch e.name {
+		case "ODIN_ARCH": return "amd64", true
+		case "ODIN_OS": return "linux", true
+		case "ODIN_ENDIAN": return "Little", true
+		case "ODIN_NO_RTTI": return "false", true
+		}
+		return "", false
+	case .Implicit_Selector:
+		return e.name, true
+	case .Bool_Literal:
+		return "true" if e.bool_value else "false", true
+	case .Int_Literal:
+		return fmt.aprintf("%d", i64(e.int_value)), true
+	case .String_Literal:
+		return string(e.string_bytes), true
+	}
+	return "", false
+}
+
+@(private)
+eval_when_cond :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
+	if e == nil {
+		return true
+	}
+	#partial switch e.kind {
+	case .Bool_Literal:
+		return e.bool_value
+	case .Ident:
+		switch e.name {
+		case "ODIN_NO_RTTI", "ODIN_DEBUG":
+			return false
+		}
+		return true
+	case .Unary:
+		if e.unary_op == .Not {
+			return !eval_when_cond(p, e.left)
+		}
+		return true
+	case .Binary:
+		if e.binary_op == .LAnd {
+			return eval_when_cond(p, e.left) && eval_when_cond(p, e.right)
+		}
+		if e.binary_op == .LOr {
+			return eval_when_cond(p, e.left) || eval_when_cond(p, e.right)
+		}
+		if e.binary_op == .Eq || e.binary_op == .Ne {
+			lk, lok := when_operand_key(p, e.left)
+			rk, rok := when_operand_key(p, e.right)
+			if lok && rok {
+				eq := lk == rk
+				return eq if e.binary_op == .Eq else !eq
+			}
+			return true
+		}
+		return true
+	}
+	return true
+}
+
 parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (result: ^ast.File, ok: bool) {
 	p := Parser{tokens = tokens, diags = diags}
 	f := new(ast.File)
@@ -1016,6 +1128,83 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	f.package_pos = name_tok.pos
 
 	for peek(&p).kind != .EOF {
+		if peek(&p).kind == .Kw_When {
+			advance(&p)
+			cond_expr, cond_ok := parse_condition(&p, file)
+			if !cond_ok {
+				break
+			}
+			cond_val := eval_when_cond(&p, cond_expr)
+			ast.destroy_expr(cond_expr)
+			if _, lb_ok := expect(&p, .LBrace); !lb_ok {
+				break
+			}
+			parent_included := true
+			if len(p.when_frames) > 0 {
+				parent_included = p.when_frames[len(p.when_frames) - 1].included
+			}
+			included_now := parent_included && cond_val
+			frame: When_Frame
+			frame.saved = [22]int{len(procs), len(consts), len(globals), len(structs), len(enums), len(distincts), len(proc_types), len(proc_groups), len(unions), len(bit_sets), len(simd_types), len(foreign_libs), len(imports), len(p.nested_procs), len(p.nested_consts), len(p.nested_structs), len(p.nested_enums), len(p.nested_unions), len(p.nested_distincts), len(p.nested_bit_sets), len(p.nested_simd_types), len(p.nested_groups)}
+			frame.parent_included = parent_included
+			frame.branch_taken = included_now
+			frame.included = included_now
+			append(&p.when_frames, frame)
+			continue
+		}
+		if peek(&p).kind == .RBrace && len(p.when_frames) > 0 {
+			advance(&p)
+			frame := p.when_frames[len(p.when_frames) - 1]
+			resize(&p.when_frames, len(p.when_frames) - 1)
+			if !frame.included {
+				resize(&procs, frame.saved[0])
+				resize(&consts, frame.saved[1])
+				resize(&globals, frame.saved[2])
+				resize(&structs, frame.saved[3])
+				resize(&enums, frame.saved[4])
+				resize(&distincts, frame.saved[5])
+				resize(&proc_types, frame.saved[6])
+				resize(&proc_groups, frame.saved[7])
+				resize(&unions, frame.saved[8])
+				resize(&bit_sets, frame.saved[9])
+				resize(&simd_types, frame.saved[10])
+				resize(&foreign_libs, frame.saved[11])
+				resize(&imports, frame.saved[12])
+				resize(&p.nested_procs, frame.saved[13])
+				resize(&p.nested_consts, frame.saved[14])
+				resize(&p.nested_structs, frame.saved[15])
+				resize(&p.nested_enums, frame.saved[16])
+				resize(&p.nested_unions, frame.saved[17])
+				resize(&p.nested_distincts, frame.saved[18])
+				resize(&p.nested_bit_sets, frame.saved[19])
+				resize(&p.nested_simd_types, frame.saved[20])
+				resize(&p.nested_groups, frame.saved[21])
+			}
+			if peek(&p).kind == .Kw_Else {
+				advance(&p)
+				branch_included := frame.parent_included && !frame.branch_taken
+				if peek(&p).kind == .Kw_When {
+					advance(&p)
+					cond_expr, cond_ok := parse_condition(&p, file)
+					if !cond_ok {
+						break
+					}
+					cond_val := eval_when_cond(&p, cond_expr)
+					ast.destroy_expr(cond_expr)
+					branch_included = branch_included && cond_val
+				}
+				if _, lb_ok := expect(&p, .LBrace); !lb_ok {
+					break
+				}
+				new_frame: When_Frame
+				new_frame.saved = [22]int{len(procs), len(consts), len(globals), len(structs), len(enums), len(distincts), len(proc_types), len(proc_groups), len(unions), len(bit_sets), len(simd_types), len(foreign_libs), len(imports), len(p.nested_procs), len(p.nested_consts), len(p.nested_structs), len(p.nested_enums), len(p.nested_unions), len(p.nested_distincts), len(p.nested_bit_sets), len(p.nested_simd_types), len(p.nested_groups)}
+				new_frame.parent_included = frame.parent_included
+				new_frame.branch_taken = frame.branch_taken || branch_included
+				new_frame.included = branch_included
+				append(&p.when_frames, new_frame)
+			}
+			continue
+		}
 		if peek(&p).kind == .Semicolon {
 			advance(&p)
 			continue
@@ -1080,6 +1269,11 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 				break
 			}
 			for peek(&p).kind != .RBrace && peek(&p).kind != .EOF {
+				_ = skip_attributes(&p, file)
+				skip_directives(&p)
+				if peek(&p).kind == .RBrace {
+					break
+				}
 				if peek(&p).kind != .Ident {
 					fail(&p, peek(&p), "expected a foreign procedure declaration")
 					break
@@ -1163,7 +1357,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 					}
 					append(&procs, top_proc)
 				}
-			} else if third.kind == .Hash {
+			} else if third.kind == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at + 3].kind == .Ident && text_of(file, p.tokens[p.at + 3]) == "simd" {
 				sd2, sd2_ok := parse_simd_decl(&p, file)
 				if !sd2_ok {
 					break
@@ -1222,6 +1416,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 		append(&proc_groups, ng)
 	}
 	delete(p.nested_groups)
+	delete(p.when_frames)
 	for nc in p.nested_consts {
 		append(&consts, nc)
 	}
@@ -3820,6 +4015,54 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 }
 
 @(private)
+parse_brace_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []string, bool, bool) {
+	if _, lb_ok := expect(p, .LBrace); !lb_ok {
+		return nil, nil, false, false
+	}
+	args := make([dynamic]^ast.Expr, 0, 4)
+	names := make([dynamic]string, 0, 4)
+	has_keys := false
+	if peek(p).kind != .RBrace {
+		for {
+			arg_name: string = ""
+			if peek(p).kind == .Ident && peek_next(p).kind == .Assign {
+				arg_name = text_of(file, advance(p))
+				advance(p) // '='
+				has_keys = true
+			}
+			arg, arg_ok := parse_expr_nested(p, file)
+			if !arg_ok {
+				for a in args {
+					ast.destroy_expr(a)
+				}
+				delete(args)
+				delete(names)
+				return nil, nil, false, false
+			}
+			append(&args, arg)
+			append(&names, arg_name)
+			if peek(p).kind == .Comma {
+				advance(p)
+				if peek(p).kind == .RBrace {
+					break
+				}
+				continue
+			}
+			break
+		}
+	}
+	if _, rb_ok := expect(p, .RBrace); !rb_ok {
+		for a in args {
+			ast.destroy_expr(a)
+		}
+		delete(args)
+		delete(names)
+		return nil, nil, false, false
+	}
+	return args[:], names[:], has_keys, true
+}
+
+@(private)
 parse_brace_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, bool) {
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
 		return nil, false
@@ -3920,12 +4163,16 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 
 	case .LBrace:
-		args, args_ok := parse_brace_expr_list(p, file)
+		args, arg_names, has_keys, args_ok := parse_brace_literal_args(p, file)
 		if !args_ok {
 			return nil, false
 		}
 		node := new(ast.Expr)
-		node^ = ast.Expr{kind = .Set_Literal, pos = tok.pos, args = args}
+		if has_keys {
+			node^ = ast.Expr{kind = .Struct_Literal, pos = tok.pos, args = args, arg_names = arg_names}
+		} else {
+			node^ = ast.Expr{kind = .Set_Literal, pos = tok.pos, args = args}
+		}
 		return node, true
 
 	case .Ident:
@@ -4082,6 +4329,28 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Caller_Location, pos = start_tok.pos, name = p.cur_proc_name, loc_file = file.path, loc_line = loc_line, loc_col = loc_col}
 			return node, true
+		}
+		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "config" {
+			advance(p)
+			advance(p)
+			if _, open_ok := expect(p, .LParen); !open_ok {
+				return nil, false
+			}
+			if _, name_ok := expect(p, .Ident); !name_ok {
+				return nil, false
+			}
+			if peek(p).kind == .Comma {
+				advance(p)
+			}
+			default_expr, default_ok := parse_expr_nested(p, file)
+			if !default_ok {
+				return nil, false
+			}
+			if _, close_ok := expect(p, .RParen); !close_ok {
+				ast.destroy_expr(default_expr)
+				return nil, false
+			}
+			return default_expr, true
 		}
 		if peek_next(p).kind == .Ident {
 			dir_name := text_of(file, peek_next(p))
