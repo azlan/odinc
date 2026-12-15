@@ -4012,7 +4012,7 @@ diag.add(c.diags, e.pos, "expression of type %s is not callable", type_name(&c.p
 			}
 			if pos_index < fixed_count {
 				if !coerce_expr(c, checked_arg, pd.params[pos_index]) {
-					diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[pos_index]))
+diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[pos_index]))
 					return nil
 				}
 				out.args[pos_index] = checked_arg
@@ -4103,7 +4103,7 @@ diag.add(c.diags, e.pos, "procedure expects %d argument(s), got %d", len(pd.para
 		}
 		if i < len(pd.params) {
 			if !coerce_expr(c, checked_arg, pd.params[i]) {
-				diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[i]))
+diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[i]))
 				return nil
 			}
 			out.args[i] = checked_arg
@@ -6153,6 +6153,8 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 					expr.type = variant
 					matched = true
 				}
+			} else if types.kind_of(tt, expr.type) == .Procedure && types.kind_of(tt, variant) == .Procedure && same_proc_signature(tt, expr.type, variant) {
+				matched = true
 			}
 			if matched {
 				saved := expr^
@@ -6907,7 +6909,7 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			coerce_expr(c, left, right.type)
 		}
 		// Untyped float literals with integral values adapt to an integer operand.
-		if types.is_integer(&c.program.types, left.type) && right.kind == .Float_Literal {
+		if types.is_integer(&c.program.types, left.type) && right.kind == .Float_Literal && !is_int_literal_like(c, left) {
 			fv_fi := right.float_value
 			iv_fi := i64(fv_fi)
 			if f64(iv_fi) == fv_fi {
@@ -6915,7 +6917,7 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				right.type = left.type
 				right.int_value = u64(iv_fi)
 			}
-		} else if types.is_integer(&c.program.types, right.type) && left.kind == .Float_Literal {
+		} else if types.is_integer(&c.program.types, right.type) && left.kind == .Float_Literal && !is_int_literal_like(c, right) {
 			fv_fi2 := left.float_value
 			iv_fi2 := i64(fv_fi2)
 			if f64(iv_fi2) == fv_fi2 {
@@ -7158,6 +7160,19 @@ diag.add(c.diags, e.pos, "cannot take the address of this expression")
 		if operand.kind == .Index && types.kind_of(&c.program.types, operand.left.type) == .String {
 			diag.add(c.diags, e.pos, "cannot take the address of a string element")
 			return nil
+		}
+		if operand.kind == .Local && operand.local >= 0 && operand.local < len(c.procedure.locals) && c.procedure.locals[operand.local].is_ref && types.kind_of(&c.program.types, operand.type) == .Pointer {
+			deref_ref := new_expr(c)
+			deref_ref.kind = .Deref
+			deref_ref.pos = operand.pos
+			deref_ref.left = operand
+			deref_ref.type = types.elem_of(&c.program.types, operand.type)
+			out_ref := new_expr(c)
+			out_ref.kind = .Address_Of
+			out_ref.pos = e.pos
+			out_ref.left = deref_ref
+			out_ref.type = operand.type
+			return out_ref
 		}
 		out := new_expr(c)
 		out.kind = .Address_Of
@@ -7524,7 +7539,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 		if base_kind == .Pointer {
 			elem_bk := types.elem_of(&c.program.types, base.type)
 			ek_bk := types.kind_of(&c.program.types, elem_bk)
-			if ek_bk != .Array && ek_bk != .Slice && ek_bk != .String {
+			if ek_bk != .Array && ek_bk != .Slice && ek_bk != .String && ek_bk != .Dynamic {
 				conv_bk := new_expr(c)
 				conv_bk.kind = .Conversion
 				conv_bk.pos = base.pos
@@ -7583,7 +7598,11 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 		if types.kind_of(&c.program.types, base.type) == .Pointer {
 			out.type = types.elem_of(&c.program.types, types.elem_of(&c.program.types, base.type))
 		} else {
-			out.type = types.elem_of(&c.program.types, base.type)
+			idx_base_ty := base.type
+			for types.is_distinct(&c.program.types, idx_base_ty) {
+				idx_base_ty = types.elem_of(&c.program.types, idx_base_ty)
+			}
+			out.type = types.elem_of(&c.program.types, idx_base_ty)
 		}
 		return out
 
@@ -8190,12 +8209,23 @@ diag.add(c.diags, e.pos, "'or_return' error type %s is not returned by the enclo
 			return nil
 		}
 		value_type := call_return_type_at(c, left, 0)
+		saved_exp_oe := c.expected_type
+		c.expected_type = value_type
 		fallback := check_expr(c, e.right, false)
+		c.expected_type = saved_exp_oe
 		if fallback == nil {
 			return nil
 		}
+		if len(fallback.args) == 0 && (fallback.kind == .Array_Literal || fallback.kind == .Set_Literal || fallback.kind == .Struct_Literal) && types.is_integer(&c.program.types, value_type) {
+			zero_fb := new_expr(c)
+			zero_fb.kind = .Int_Literal
+			zero_fb.pos = e.pos
+			zero_fb.type = value_type
+			zero_fb.int_value = 0
+			fallback = zero_fb
+		}
 		if fallback.kind != .Panic && !coerce_expr(c, fallback, value_type) {
-			diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_name(&c.program.types, fallback.type), type_name(&c.program.types, value_type))
+diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_name(&c.program.types, fallback.type), type_name(&c.program.types, value_type))
 			return nil
 		}
 		out := new_expr(c)
@@ -9021,7 +9051,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				tn := type_name(&c.program.types, target)
 				is_f16_patt := (types.size_of(&c.program.types, arg.type) == 2 || types.size_of(&c.program.types, target) == 2) && (ak == .F32 || ak == .F64 || tk == .F32 || tk == .F64)
 				if !is_f16_patt && !strings_contains(an, "float16") && !strings_contains(tn, "float16") && !strings_contains(an, "f16") && !strings_contains(tn, "f16") && !types.is_distinct(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, target) {
-					diag.add(c.diags, e.pos, "'transmute' requires source and destination types of the same size, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
+diag.add(c.diags, e.pos, "'transmute' requires source and destination types of the same size, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
 					return nil
 				}
 			}
@@ -9540,7 +9570,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				aid = types.find_named(&c.program.types, "Allocator")
 			}
 			if aid == types.INVALID {
-				diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
+diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return nil
 			}
 			for a in e.args {
@@ -12133,8 +12163,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			nret = call_return_count(c, call_checked)
 		} else {
 			probe := check_expr(c, stmt.expr, false)
-			if probe != nil && probe.type == types.STRING {
-				iter_is_string = true
+			if probe != nil {
+				probe_ty_is := probe.type
+				if types.kind_of(&c.program.types, probe_ty_is) == .Pointer {
+					probe_ty_is = types.elem_of(&c.program.types, probe_ty_is)
+				}
+				if probe_ty_is == types.STRING || probe_ty_is == types.CSTRING {
+					iter_is_string = true
+				}
 			}
 			if probe == nil {
 				return nil, false
