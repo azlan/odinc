@@ -1827,6 +1827,170 @@ foreign missing { nope :: proc() -> int --- }
 main :: proc() { puts("unreachable") }'
 
 
+run_package_program() {
+	local name="$1" dir="$2" want_status="$3" want_out="$4"
+	if ! "$ODIN_BIN" build "$dir/main.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	local output
+	set +e
+	output="$("$TMP/$name" 2>"$TMP/$name.runerr")"
+	got=$?
+	set -e
+	if [[ "$got" -ne "$want_status" ]]; then
+		echo "FAIL $name: expected exit $want_status, got $got" >&2
+		cat "$TMP/$name.runerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if [[ "$output" != "$want_out" ]]; then
+		echo "FAIL $name: stdout mismatch" >&2
+		printf '  expected: %q\n  got:      %q\n' "$want_out" "$output" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (package build + run, exit $got)"
+	pass=$((pass + 1))
+}
+
+expect_package_reject() {
+	local name="$1" dir="$2" needle="$3"
+	pkg_err="$TMP/$name.err"
+	if "$ODIN_BIN" build "$dir/main.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$pkg_err"; then
+		echo "FAIL $name: expected package compile failure" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! grep -q -- "$needle" "$pkg_err"; then
+		echo "FAIL $name: missing package diagnostic containing '$needle'" >&2
+		cat "$pkg_err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (package rejected)"
+	pass=$((pass + 1))
+}
+
+# Basic import, default package-name alias, constants and procedure calls.
+PKG_BASIC="$TMP/pkg_basic"
+mkdir -p "$PKG_BASIC/mathx"
+cat > "$PKG_BASIC/mathx/mathx.odin" <<'EOF'
+package mathx
+BASE :: 40
+add :: proc(a, b: int) -> int { return a + b }
+EOF
+cat > "$PKG_BASIC/main.odin" <<'EOF'
+package main
+import "mathx"
+main :: proc() -> int {
+	return mathx.BASE + mathx.add(1, 1)
+}
+EOF
+run_package_program package_import_basic "$PKG_BASIC" 42 ""
+
+# Explicit import alias.
+PKG_ALIAS="$TMP/pkg_alias"
+mkdir -p "$PKG_ALIAS/mathx"
+cp "$PKG_BASIC/mathx/mathx.odin" "$PKG_ALIAS/mathx/mathx.odin"
+cat > "$PKG_ALIAS/main.odin" <<'EOF'
+package main
+import mx "mathx"
+main :: proc() -> int { return mx.add(mx.BASE, 2) }
+EOF
+run_package_program package_import_alias "$PKG_ALIAS" 42 ""
+
+# Qualified struct types/literals, globals, constants, and transitive imports.
+PKG_COMPLEX="$TMP/pkg_complex"
+mkdir -p "$PKG_COMPLEX/geo" "$PKG_COMPLEX/base"
+cat > "$PKG_COMPLEX/geo/geo.odin" <<'EOF'
+package geo
+Point :: struct { x, y: int }
+ORIGIN :: 10
+counter: int = 5
+make :: proc() -> Point { return Point{ORIGIN, 2} }
+sum :: proc(p: Point) -> int { return p.x + p.y }
+EOF
+cat > "$PKG_COMPLEX/base/base.odin" <<'EOF'
+package base
+import "../geo"
+BASEVAL :: 100
+calc :: proc() -> int {
+	p := geo.Point{1, 2}
+	q := geo.make()
+	return geo.sum(p) + geo.sum(q) + BASEVAL
+}
+EOF
+cat > "$PKG_COMPLEX/main.odin" <<'EOF'
+package main
+import "geo"
+import b "base"
+main :: proc() -> int {
+	p := geo.Point{40, 2}
+	geo.counter += 1
+	q := geo.make()
+	return geo.sum(p) + geo.sum(q) - 10 + b.calc() - b.BASEVAL + geo.counter
+}
+EOF
+run_package_program package_import_complex "$PKG_COMPLEX" 65 ""
+
+# Foreign declarations inside an imported package.
+PKG_FOREIGN="$TMP/pkg_foreign"
+mkdir -p "$PKG_FOREIGN/io"
+cat > "$PKG_FOREIGN/io/io.odin" <<'EOF'
+package io
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+say :: proc() { puts("from-package") }
+EOF
+cat > "$PKG_FOREIGN/main.odin" <<'EOF'
+package main
+import "io"
+main :: proc() { io.say() }
+EOF
+run_package_program package_import_foreign "$PKG_FOREIGN" 0 "from-package"
+
+# Negative package diagnostics.
+PKG_MISSING="$TMP/pkg_missing"
+mkdir -p "$PKG_MISSING"
+cat > "$PKG_MISSING/main.odin" <<'EOF'
+package main
+import "does_not_exist"
+main :: proc() {}
+EOF
+expect_package_reject package_missing_import "$PKG_MISSING" "could not find imported package"
+
+PKG_MEMBER="$TMP/pkg_member"
+mkdir -p "$PKG_MEMBER"
+mkdir -p "$PKG_MEMBER/mathx"
+cp "$PKG_BASIC/mathx/mathx.odin" "$PKG_MEMBER/mathx/mathx.odin"
+cat > "$PKG_MEMBER/main.odin" <<'EOF'
+package main
+import "mathx"
+main :: proc() -> int { return mathx.nope }
+EOF
+expect_package_reject package_missing_member "$PKG_MEMBER" "has no member"
+
+PKG_CYCLE="$TMP/pkg_cycle"
+mkdir -p "$PKG_CYCLE/a" "$PKG_CYCLE/b"
+cat > "$PKG_CYCLE/main.odin" <<'EOF'
+package main
+import "a"
+main :: proc() {}
+EOF
+cat > "$PKG_CYCLE/a/a.odin" <<'EOF'
+package a
+import "../b"
+EOF
+cat > "$PKG_CYCLE/b/b.odin" <<'EOF'
+package b
+import "../a"
+EOF
+expect_package_reject package_import_cycle "$PKG_CYCLE" "import cycle"
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

@@ -1591,6 +1591,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp: checked.Procedure
 		cp.name = apd.name
 		cp.is_foreign = apd.is_foreign
+		cp.foreign_link_name = apd.foreign_link_name
 
 		for &param in apd.params {
 			ptype, ptype_ok := resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")

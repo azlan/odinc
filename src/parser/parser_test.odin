@@ -151,3 +151,81 @@ main :: proc() -> int {
 	testing.expect_value(t, len(if_stmt.else_body), 1)
 	testing.expect_value(t, if_stmt.else_body[0].kind, ast.Stmt_Kind.If)
 }
+
+@(test)
+test_parse_imports :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+import "foo/bar"
+import geo "geo"
+main :: proc() {}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.imports), 2)
+	testing.expect_value(t, f.imports[0].alias, "")
+	testing.expect_value(t, f.imports[0].path, "foo/bar")
+	testing.expect(t, f.imports[0].pos > 0)
+	testing.expect_value(t, f.imports[1].alias, "geo")
+	testing.expect_value(t, f.imports[1].path, "geo")
+	testing.expect(t, f.imports[1].pos > f.imports[0].pos)
+}
+
+@(test)
+test_parse_qualified_types_and_exprs :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc(p: geo.Point) -> geo.Point {
+	geo.fn(1, 2)
+	q := geo.Point{1, 2}
+	x := p.x
+	return p
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.procs), 1)
+	pd := f.procs[0]
+	testing.expect(t, pd.params[0].type_expr != nil)
+	testing.expect_value(t, pd.params[0].type_expr.pkg, "geo")
+	testing.expect_value(t, pd.params[0].type_expr.name, "Point")
+	testing.expect(t, pd.return_type != nil)
+	testing.expect_value(t, pd.return_type.pkg, "geo")
+	testing.expect_value(t, pd.return_type.name, "Point")
+
+	call := pd.body[0].expr
+	testing.expect_value(t, call.kind, ast.Expr_Kind.Call)
+	testing.expect_value(t, call.pkg, "geo")
+	testing.expect_value(t, call.name, "fn")
+	testing.expect(t, call.left == nil)
+	testing.expect_value(t, len(call.args), 2)
+
+	lit := pd.body[1].expr
+	testing.expect_value(t, lit.kind, ast.Expr_Kind.Struct_Literal)
+	testing.expect_value(t, lit.pkg, "geo")
+	testing.expect_value(t, lit.name, "Point")
+	testing.expect(t, lit.left == nil)
+	testing.expect_value(t, len(lit.args), 2)
+
+	field := pd.body[2].expr
+	testing.expect_value(t, field.kind, ast.Expr_Kind.Field)
+	testing.expect_value(t, field.pkg, "")
+	testing.expect_value(t, field.name, "x")
+	testing.expect(t, field.left != nil)
+	testing.expect_value(t, field.left.kind, ast.Expr_Kind.Ident)
+	testing.expect_value(t, field.left.name, "p")
+}

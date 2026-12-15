@@ -8,6 +8,7 @@ import "../lexer"
 import "../parser"
 import "../ast"
 import "../sema"
+import "../packages"
 import "../checked"
 import x64 "../backend/x64"
 import linker "../linker"
@@ -80,6 +81,16 @@ compile_and_link :: proc(src_path, text, out_path: string) -> bool {
 		return false
 	}
 	defer ast.destroy_file(ast_file)
+
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags)
+	defer packages.destroy_loaded(&loaded)
+	if !loaded_ok {
+		report_diagnostics(&file, &diags)
+		if len(diags.items) == 0 {
+			fmt.eprintln("odinc: package loading failed without a diagnostic")
+		}
+		return false
+	}
 
 	program, checked_ok := sema.check(ast_file, &diags)
 	defer checked.destroy_program(&program)

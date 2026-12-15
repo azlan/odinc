@@ -525,11 +525,15 @@ emit_call :: proc(p: ^Proc_Builder, callee: int, args: []^checked.Expr) {
 
 	off := call_rel32(e)
 	if callee_proc.is_foreign {
+		symbol := callee_proc.foreign_link_name
+		if symbol == "" {
+			symbol = callee_proc.name
+		}
 		append(&p.m.relocations, elf.Relocation{
 			offset = u64(off),
 			kind = .PLT32,
 			target = .Symbol,
-			symbol = callee_proc.name,
+			symbol = symbol,
 			addend = -4,
 		})
 	} else {

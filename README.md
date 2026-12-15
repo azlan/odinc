@@ -11,8 +11,8 @@ crt1-style `_start` stub that enters libc through `__libc_start_main`.
 compiles multiple procedures with parameters, calls, recursion, booleans, control
 flow, 64-bit integers, 8-bit bytes (`u8`), `f32`/`f64` IEEE floating point,
 pointers, structs, arrays, strings, slices, aggregate globals and value
-parameters/returns, package-level constants/variables, and foreign libc/libm
-calls. Both static and dynamic builds run with
+parameters/returns, package-level constants/variables, imports/qualified package
+references, and foreign libc/libm calls. Both static and dynamic builds run with
 no external tools at all.
 
 ## Build
@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 207 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 214 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -141,6 +141,16 @@ EOF
   libraries are honored: `system:c`, `system:m`, `system:pthread`, `system:dl`,
   and `system:rt` map to their Linux sonames, while other specs are emitted as
   written, each as a deduplicated ELF `DT_NEEDED` entry (libc is always included).
+- Packages/imports: `import "path"` and `import alias "path"` resolve relative to
+  the importing file, accepting a `.odin` file or a directory containing a single
+  `.odin` package file. Default aliases use the imported file's `package` name.
+  Qualified calls (`pkg.fn(...)`), constants/globals/member access, named types
+  (`pkg.Type`), and struct literals (`pkg.Type{...}`) work across packages,
+  including transitive imports. The loader (`src/packages/`) flattens packages with
+  unique mangled top-level names, rewrites references, supports foreign imports in
+  imported packages, and reports missing packages/members and import cycles.
+  Multi-file package directories are not supported yet; diagnostics from imported
+  files currently use local positions.
 - Statements: local declarations `x := expr` / `x: int = expr`, assignment to any
   lvalue (`x = e`, `p^ = e`, `g = e`), compound assignment `+=` etc. (evaluating
   the target address once), expression statements (procedure calls),
@@ -175,10 +185,10 @@ internally, so struct layout is not yet C/Odin ABI-compatible. Address-of works 
 locals, globals, and pointer dereferences; dereferences are lvalues and may be
 chained.
 
-Not implemented yet: full SysV SSE classification for aggregates containing floats,
-float/int conversions, SSE/SIMD vectors, aggregate globals containing
-strings/pointers, slice globals, string concatenation/ordered comparisons, keyed
-composite literals, packages/imports, `defer`, multiple returns, named results,
+Not implemented yet: multi-file packages, full SysV SSE classification for
+aggregates containing floats, float/int conversions, SSE/SIMD vectors, aggregate
+globals containing strings/pointers, slice globals, string concatenation/ordered
+comparisons, keyed composite literals, `defer`, multiple returns, named results,
 method syntax, variadics, compiler intrinsics, official runtime/core, inline asm,
 DWARF.
 
@@ -213,6 +223,7 @@ DWARF.
 - `src/checked/`, `src/sema/` — procedure-local checked tree and checker
 - `src/backend/x64/` — instruction encoder and direct code emitter
 - `src/object/elf/` — ELF64 executable writer and relocatable object writer
+- `src/packages/` — import loader, package name mangling, and AST flattening
 - `src/linker/` — built-in static linker and built-in dynamic shared-library linker
 - `src/driver/` — pipeline, static/dynamic link selection, and executable output
 - `src/spike/` — temporary hard-coded raw-syscall program

@@ -59,6 +59,7 @@ Procedure :: struct {
 	return_type: types.ID,
 	param_count: int,
 	is_foreign: bool,
+	foreign_link_name: string,
 	locals: [dynamic]Local,
 	stmts: [dynamic]^Stmt,
 	// Ownership lists for all nodes allocated in this procedure.

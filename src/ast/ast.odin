@@ -9,6 +9,7 @@ Type_Expr_Kind :: enum { Named, Pointer, Array, Slice }
 Type_Expr :: struct {
 	kind: Type_Expr_Kind,
 	pos: int,
+	pkg: string,
 	name: string,
 	elem: ^Type_Expr,
 	array_len: int,
@@ -21,6 +22,7 @@ Expr :: struct {
 	float_value: f64,
 	bool_value: bool,
 	string_bytes: []u8,
+	pkg: string,
 	name: string,
 	unary_op: Unary_Op,
 	binary_op: Binary_Op,
@@ -88,11 +90,18 @@ Proc :: struct {
 	pos: int,
 	end_pos: int,
 	is_foreign: bool,
+	foreign_link_name: string,
 }
 
 Foreign_Lib :: struct {
 	alias: string,
 	spec: string,
+	pos: int,
+}
+
+Import_Decl :: struct {
+	alias: string,
+	path: string,
 	pos: int,
 }
 
@@ -104,6 +113,7 @@ File :: struct {
 	globals: []Global_Decl,
 	structs: []Struct_Decl,
 	foreign_libs: []Foreign_Lib,
+	imports: []Import_Decl,
 	// Ownership lists for nodes allocated by the parser.
 	stmts_owned: []^Stmt,
 	types_owned: []^Type_Expr,
@@ -170,6 +180,7 @@ destroy_file :: proc(f: ^File) {
 	}
 	delete(f.structs)
 	delete(f.foreign_libs)
+	delete(f.imports)
 	for bytes in f.owned_bytes {
 		delete(bytes)
 	}

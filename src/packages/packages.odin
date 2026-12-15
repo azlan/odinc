@@ -1,0 +1,849 @@
+package packages
+
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strings"
+
+import "../ast"
+import "../diag"
+import "../lexer"
+import "../parser"
+import "../source"
+
+Loaded :: struct {
+	// Owned source byte buffers for imported files (the main text is borrowed).
+	texts: [dynamic][]u8,
+}
+
+Package_State :: enum {
+	InProgress,
+	Done,
+	Failed,
+}
+
+@(private)
+Package :: struct {
+	path:    string,
+	file:    ^ast.File,
+	state:   Package_State,
+	prefix:  string,
+	aliases: map[string]int,
+	// Original top-level name -> name in the flattened program.
+	symbols: map[string]string,
+}
+
+@(private)
+Load_Context :: struct {
+	packages:   [dynamic]Package,
+	by_path:    map[string]int,
+	loaded:     ^Loaded,
+	diags:      ^diag.List,
+	main_file:  ^ast.File,
+	types_seen: map[^ast.Type_Expr]bool,
+	ok:         bool,
+}
+
+destroy_loaded :: proc(l: ^Loaded) {
+	if l == nil {
+		return
+	}
+	for bytes in l.texts {
+		delete(bytes)
+	}
+	delete(l.texts)
+}
+
+// Mutates main_file in place: recursively loads imports, flattens all imported
+// declarations into main_file with mangled top-level names, rewrites qualified
+// and unqualified references, and moves ownership lists into main_file.
+load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List) -> (loaded: Loaded, ok: bool) {
+	if main_file == nil {
+		diag.add(diags, 0, "cannot load packages for a missing main file")
+		return loaded, false
+	}
+
+	ctx := Load_Context{
+		loaded    = &loaded,
+		diags     = diags,
+		main_file = main_file,
+		ok        = true,
+	}
+	defer destroy_context(&ctx)
+
+	main_abs, abs_ok := make_abs_path(main_path)
+	if !abs_ok {
+		main_abs = strings.clone(main_path, context.allocator)
+	}
+
+	append(&ctx.packages, Package{
+		path  = main_abs,
+		file  = main_file,
+		state = .InProgress,
+	})
+	ctx.by_path[main_abs] = 0
+
+	if !load_package_imports(&ctx, 0) {
+		ctx.ok = false
+	}
+
+	if !ctx.ok {
+		// Nothing has been flattened yet. Destroy imported AST files, but keep
+		// the main file (and loaded texts for destroy_loaded) safe to destroy.
+		for i in 1 ..< len(ctx.packages) {
+			f := ctx.packages[i].file
+			if f != nil {
+				ast.destroy_file(f)
+				ctx.packages[i].file = nil
+			}
+		}
+		return loaded, false
+	}
+
+	build_symbols(&ctx)
+	mangle_declarations(&ctx)
+
+	for i in 0 ..< len(ctx.packages) {
+		rewrite_file(&ctx, i)
+	}
+
+	if !ctx.ok {
+		// Rewriting failed. Mangled strings live in main_file.owned_bytes, so
+		// main_file remains safe to destroy; drop the imported AST files.
+		for i in 1 ..< len(ctx.packages) {
+			f := ctx.packages[i].file
+			if f != nil {
+				ast.destroy_file(f)
+				ctx.packages[i].file = nil
+			}
+		}
+		return loaded, false
+	}
+
+	merge_into_main(&ctx)
+	return loaded, true
+}
+
+@(private)
+destroy_context :: proc(ctx: ^Load_Context) {
+	for i in 0 ..< len(ctx.packages) {
+		pkg := &ctx.packages[i]
+		if pkg.prefix != "" {
+			delete(pkg.prefix)
+		}
+		if pkg.path != "" {
+			delete(pkg.path)
+		}
+		delete(pkg.aliases)
+		delete(pkg.symbols)
+	}
+	delete(ctx.packages)
+	delete(ctx.by_path)
+	delete(ctx.types_seen)
+}
+
+@(private)
+make_abs_path :: proc(path: string) -> (string, bool) {
+	abs, err := os.get_absolute_path(path, context.allocator)
+	if err == nil && len(abs) > 0 {
+		return abs, true
+	}
+
+	if os.is_absolute_path(path) {
+		cleaned, cerr := os.clean_path(path, context.allocator)
+		if cerr != nil {
+			return "", false
+		}
+		return cleaned, true
+	}
+
+	cwd, werr := os.get_working_directory(context.allocator)
+	if werr != nil {
+		return "", false
+	}
+	defer delete(cwd)
+
+	joined, jerr := os.join_path({cwd, path}, context.allocator)
+	if jerr != nil {
+		return "", false
+	}
+	return joined, true
+}
+
+@(private)
+resolve_import_target :: proc(parent_path, import_path: string, pos: int, diags: ^diag.List) -> (string, bool) {
+	if import_path == "" {
+		diag.add(diags, pos, "package import path is empty")
+		return "", false
+	}
+
+	resolved: string
+	if os.is_absolute_path(import_path) {
+		abs, ok := make_abs_path(import_path)
+		if !ok {
+			diag.add(diags, pos, "could not resolve package import '%s'", import_path)
+			return "", false
+		}
+		resolved = abs
+	} else {
+		parent_dir := os.dir(parent_path)
+		joined, jerr := os.join_path({parent_dir, import_path}, context.allocator)
+		if jerr != nil {
+			diag.add(diags, pos, "could not resolve package import '%s'", import_path)
+			return "", false
+		}
+		abs, ok := make_abs_path(joined)
+		delete(joined)
+		if !ok {
+			diag.add(diags, pos, "could not resolve package import '%s'", import_path)
+			return "", false
+		}
+		resolved = abs
+	}
+	defer delete(resolved)
+
+	if os.is_dir(resolved) {
+		entries, derr := os.read_all_directory_by_path(resolved, context.allocator)
+		if derr != nil {
+			diag.add(diags, pos, "could not read package directory '%s': %s", import_path, os.error_string(derr))
+			return "", false
+		}
+		defer os.file_info_slice_delete(entries, context.allocator)
+
+		odin_files := make([dynamic]string)
+		defer {
+			for p in odin_files {
+				delete(p)
+			}
+			delete(odin_files)
+		}
+
+		for fi in entries {
+			if fi.type == .Regular && strings.has_suffix(fi.name, ".odin") {
+				append(&odin_files, strings.clone(fi.fullpath, context.allocator))
+			}
+		}
+		slice.sort(odin_files[:])
+
+		if len(odin_files) == 0 {
+			diag.add(diags, pos, "package import '%s' contains no .odin files", import_path)
+			return "", false
+		}
+		if len(odin_files) > 1 {
+			diag.add(diags, pos, "package import '%s': multi-file packages are not supported yet", import_path)
+			return "", false
+		}
+
+		chosen := odin_files[0]
+		abs, ok := make_abs_path(chosen)
+		if !ok {
+			return strings.clone(chosen, context.allocator), true
+		}
+		return abs, true
+	}
+
+	if os.is_file(resolved) {
+		if !strings.has_suffix(resolved, ".odin") {
+			diag.add(diags, pos, "package import '%s' is not a .odin file or directory", import_path)
+			return "", false
+		}
+		return strings.clone(resolved, context.allocator), true
+	}
+
+	// Also allow importing "name" when only "name.odin" exists.
+	if !strings.has_suffix(resolved, ".odin") {
+		candidate := fmt.aprintf("%s.odin", resolved)
+		defer delete(candidate)
+		if os.is_file(candidate) {
+			abs, ok := make_abs_path(candidate)
+			if !ok {
+				return strings.clone(candidate, context.allocator), true
+			}
+			return abs, true
+		}
+	}
+
+	diag.add(diags, pos, "could not find imported package '%s'", import_path)
+	return "", false
+}
+
+@(private)
+load_package_imports :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
+	ctx.packages[pkg_index].state = .InProgress
+	file := ctx.packages[pkg_index].file
+	if file == nil {
+		ctx.packages[pkg_index].state = .Failed
+		return false
+	}
+
+	ok := true
+	for imp in file.imports {
+		target_idx, import_ok := load_import(ctx, pkg_index, imp)
+		if !import_ok {
+			ok = false
+			continue
+		}
+
+		alias := imp.alias
+		if alias == "" {
+			target_file := ctx.packages[target_idx].file
+			if target_file != nil {
+				alias = target_file.package_name
+			}
+		}
+		if alias == "" {
+			diag.add(ctx.diags, imp.pos, "imported package '%s' has no package name", imp.path)
+			ok = false
+			continue
+		}
+
+		pkg := &ctx.packages[pkg_index]
+		if _, exists := pkg.aliases[alias]; exists {
+			diag.add(ctx.diags, imp.pos, "duplicate import alias '%s'", alias)
+			ok = false
+			continue
+		}
+		pkg.aliases[alias] = target_idx
+	}
+
+	if ok {
+		ctx.packages[pkg_index].state = .Done
+	} else {
+		ctx.packages[pkg_index].state = .Failed
+	}
+	return ok
+}
+
+@(private)
+load_import :: proc(ctx: ^Load_Context, parent_idx: int, imp: ast.Import_Decl) -> (int, bool) {
+	parent_path := ctx.packages[parent_idx].path
+	target_path, resolve_ok := resolve_import_target(parent_path, imp.path, imp.pos, ctx.diags)
+	if !resolve_ok {
+		return 0, false
+	}
+	defer delete(target_path)
+
+	if existing_idx, exists := ctx.by_path[target_path]; exists {
+		state := ctx.packages[existing_idx].state
+		if state == .InProgress {
+			diag.add(ctx.diags, imp.pos, "import cycle detected involving '%s'", target_path)
+			return existing_idx, false
+		}
+		if state == .Failed {
+			return existing_idx, false
+		}
+		return existing_idx, true
+	}
+
+	path_copy := strings.clone(target_path, context.allocator)
+	idx := len(ctx.packages)
+	append(&ctx.packages, Package{
+		path  = path_copy,
+		state = .InProgress,
+	})
+	ctx.by_path[path_copy] = idx
+
+	data, read_err := os.read_entire_file(target_path, context.allocator)
+	if read_err != nil {
+		diag.add(ctx.diags, imp.pos, "could not read imported file '%s': %s", imp.path, os.error_string(read_err))
+		ctx.packages[idx].state = .Failed
+		return idx, false
+	}
+	append(&ctx.loaded.texts, data)
+
+	src: source.File
+	source.file_init(&src, target_path, string(data))
+	diag_count_before := len(ctx.diags.items)
+	tokens := lexer.lex_all(&src, ctx.diags)
+	lex_ok := len(ctx.diags.items) == diag_count_before
+
+	parsed: ^ast.File
+	parse_ok := false
+	if lex_ok {
+		parsed, parse_ok = parser.parse(&src, tokens, ctx.diags)
+		if !parse_ok && len(ctx.diags.items) == diag_count_before {
+			diag.add(ctx.diags, 0, "failed to parse imported file '%s'", imp.path)
+		}
+	}
+
+	delete(tokens)
+	source.file_destroy(&src)
+
+	if !lex_ok || !parse_ok {
+		ctx.packages[idx].state = .Failed
+		return idx, false
+	}
+
+	ctx.packages[idx].file = parsed
+	if !load_package_imports(ctx, idx) {
+		return idx, false
+	}
+	return idx, true
+}
+
+@(private)
+append_file_owned_bytes :: proc(f: ^ast.File, buf: []u8) {
+	n := len(f.owned_bytes)
+	next := make([][]u8, n + 1)
+	copy(next, f.owned_bytes)
+	next[n] = buf
+	if f.owned_bytes != nil {
+		delete(f.owned_bytes)
+	}
+	f.owned_bytes = next
+}
+
+@(private)
+register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) {
+	if orig == "" {
+		return
+	}
+	pkg := &ctx.packages[pkg_index]
+	if _, exists := pkg.symbols[orig]; exists {
+		return
+	}
+	if pkg_index == 0 {
+		pkg.symbols[orig] = orig
+		return
+	}
+
+	prefix := pkg.prefix
+	buf := make([]u8, len(prefix) + len(orig))
+	copy(buf[:len(prefix)], transmute([]u8)prefix)
+	copy(buf[len(prefix):], transmute([]u8)orig)
+	append_file_owned_bytes(ctx.main_file, buf)
+	pkg.symbols[orig] = string(buf)
+}
+
+@(private)
+build_symbols :: proc(ctx: ^Load_Context) {
+	for i in 1 ..< len(ctx.packages) {
+		ctx.packages[i].prefix = fmt.aprintf("__pkg%d$", i)
+	}
+
+	for i := 0; i < len(ctx.packages); i += 1 {
+		f := ctx.packages[i].file
+		if f == nil {
+			continue
+		}
+		for pd in f.procs {
+			register_symbol(ctx, i, pd.name)
+		}
+		for cd in f.consts {
+			register_symbol(ctx, i, cd.name)
+		}
+		for gd in f.globals {
+			register_symbol(ctx, i, gd.name)
+		}
+		for sd in f.structs {
+			register_symbol(ctx, i, sd.name)
+		}
+	}
+}
+
+@(private)
+mangle_declarations :: proc(ctx: ^Load_Context) {
+	for i in 1 ..< len(ctx.packages) {
+		pkg := &ctx.packages[i]
+		f := pkg.file
+		if f == nil {
+			continue
+		}
+		for &pd in f.procs {
+			if pd.is_foreign && pd.foreign_link_name == "" {
+				pd.foreign_link_name = pd.name
+			}
+			if mangled, ok := pkg.symbols[pd.name]; ok {
+				pd.name = mangled
+			}
+		}
+		for &cd in f.consts {
+			if mangled, ok := pkg.symbols[cd.name]; ok {
+				cd.name = mangled
+			}
+		}
+		for &gd in f.globals {
+			if mangled, ok := pkg.symbols[gd.name]; ok {
+				gd.name = mangled
+			}
+		}
+		for &sd in f.structs {
+			if mangled, ok := pkg.symbols[sd.name]; ok {
+				sd.name = mangled
+			}
+		}
+	}
+}
+
+@(private)
+rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int) {
+	f := ctx.packages[pkg_index].file
+	if f == nil {
+		return
+	}
+
+	for &pd in f.procs {
+		for &param in pd.params {
+			if param.name != "" {
+				if mangled, ok := ctx.packages[pkg_index].symbols[param.name]; ok {
+					param.name = mangled
+				}
+			}
+			rewrite_type(ctx, pkg_index, param.type_expr)
+		}
+		rewrite_type(ctx, pkg_index, pd.return_type)
+		for stmt in pd.body {
+			rewrite_stmt(ctx, pkg_index, stmt)
+		}
+	}
+
+	for &cd in f.consts {
+		rewrite_expr(ctx, pkg_index, cd.expr)
+	}
+
+	for &gd in f.globals {
+		rewrite_type(ctx, pkg_index, gd.type_expr)
+		rewrite_expr(ctx, pkg_index, gd.expr)
+	}
+
+	for &sd in f.structs {
+		for &field in sd.fields {
+			rewrite_type(ctx, pkg_index, field.type_expr)
+		}
+	}
+}
+
+@(private)
+rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt) {
+	if s == nil {
+		return
+	}
+
+	if s.kind == .Var_Decl && s.name != "" {
+		if mangled, ok := ctx.packages[pkg_index].symbols[s.name]; ok {
+			s.name = mangled
+		}
+	}
+
+	rewrite_type(ctx, pkg_index, s.type_expr)
+	rewrite_expr(ctx, pkg_index, s.lhs)
+	rewrite_expr(ctx, pkg_index, s.expr)
+	rewrite_expr(ctx, pkg_index, s.cond)
+
+	for child in s.body {
+		rewrite_stmt(ctx, pkg_index, child)
+	}
+	for child in s.else_body {
+		rewrite_stmt(ctx, pkg_index, child)
+	}
+	if s.init != nil {
+		rewrite_stmt(ctx, pkg_index, s.init)
+	}
+	if s.post != nil {
+		rewrite_stmt(ctx, pkg_index, s.post)
+	}
+}
+
+@(private)
+rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr) {
+	if e == nil {
+		return
+	}
+
+	pkg := &ctx.packages[pkg_index]
+
+	#partial switch e.kind {
+	case .Ident:
+		if mangled, ok := pkg.symbols[e.name]; ok {
+			e.name = mangled
+		}
+
+	case .Field:
+		if e.left != nil && e.left.kind == .Ident {
+			if target_idx, alias_ok := pkg.aliases[e.left.name]; alias_ok {
+				target := &ctx.packages[target_idx]
+				if mangled, member_ok := target.symbols[e.name]; member_ok {
+					old_left := e.left
+					e.kind = .Ident
+					e.name = mangled
+					e.pkg = ""
+					e.left = nil
+					ast.destroy_expr(old_left)
+					return
+				}
+				diag.add(ctx.diags, e.pos, "package '%s' has no member '%s'", e.left.name, e.name)
+				ctx.ok = false
+				return
+			}
+		}
+
+	case .Call, .Struct_Literal:
+		if e.pkg != "" {
+			if target_idx, alias_ok := pkg.aliases[e.pkg]; alias_ok {
+				target := &ctx.packages[target_idx]
+				if mangled, member_ok := target.symbols[e.name]; member_ok {
+					e.name = mangled
+					e.pkg = ""
+				} else {
+					diag.add(ctx.diags, e.pos, "package '%s' has no member '%s'", e.pkg, e.name)
+					ctx.ok = false
+				}
+			} else {
+				diag.add(ctx.diags, e.pos, "unknown package '%s'", e.pkg)
+				ctx.ok = false
+			}
+		} else {
+			if mangled, ok := pkg.symbols[e.name]; ok {
+				e.name = mangled
+			}
+		}
+	}
+
+	for arg in e.args {
+		rewrite_expr(ctx, pkg_index, arg)
+	}
+	rewrite_expr(ctx, pkg_index, e.left)
+	rewrite_expr(ctx, pkg_index, e.right)
+	rewrite_expr(ctx, pkg_index, e.low)
+	rewrite_expr(ctx, pkg_index, e.high)
+	rewrite_type(ctx, pkg_index, e.type_expr)
+}
+
+@(private)
+rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr) {
+	if te == nil {
+		return
+	}
+	if ctx.types_seen[te] {
+		return
+	}
+	ctx.types_seen[te] = true
+
+	if te.kind == .Named {
+		pkg := &ctx.packages[pkg_index]
+		if te.pkg != "" {
+			if target_idx, alias_ok := pkg.aliases[te.pkg]; alias_ok {
+				target := &ctx.packages[target_idx]
+				if mangled, member_ok := target.symbols[te.name]; member_ok {
+					te.name = mangled
+					te.pkg = ""
+				} else {
+					diag.add(ctx.diags, te.pos, "package '%s' has no member '%s'", te.pkg, te.name)
+					ctx.ok = false
+				}
+			} else {
+				diag.add(ctx.diags, te.pos, "unknown package '%s'", te.pkg)
+				ctx.ok = false
+			}
+		} else {
+			if mangled, ok := pkg.symbols[te.name]; ok {
+				te.name = mangled
+			}
+		}
+	}
+
+	if te.elem != nil {
+		rewrite_type(ctx, pkg_index, te.elem)
+	}
+}
+
+@(private)
+merge_into_main :: proc(ctx: ^Load_Context) {
+	main := ctx.main_file
+	n := len(ctx.packages)
+
+	total_procs := len(main.procs)
+	total_consts := len(main.consts)
+	total_globals := len(main.globals)
+	total_structs := len(main.structs)
+	total_foreign := len(main.foreign_libs)
+	total_stmts := len(main.stmts_owned)
+	total_types := len(main.types_owned)
+	total_bytes := len(main.owned_bytes)
+
+	for i in 1 ..< n {
+		f := ctx.packages[i].file
+		if f == nil {
+			continue
+		}
+		total_procs += len(f.procs)
+		total_consts += len(f.consts)
+		total_globals += len(f.globals)
+		total_structs += len(f.structs)
+		total_foreign += len(f.foreign_libs)
+		total_stmts += len(f.stmts_owned)
+		total_types += len(f.types_owned)
+		total_bytes += len(f.owned_bytes)
+	}
+
+	new_procs := make([]ast.Proc, total_procs)
+	new_consts := make([]ast.Const_Decl, total_consts)
+	new_globals := make([]ast.Global_Decl, total_globals)
+	new_structs := make([]ast.Struct_Decl, total_structs)
+	new_foreign := make([]ast.Foreign_Lib, total_foreign)
+	new_stmts := make([]^ast.Stmt, total_stmts)
+	new_types := make([]^ast.Type_Expr, total_types)
+	new_bytes := make([][]u8, total_bytes)
+
+	pi := 0
+	ci := 0
+	gi := 0
+	si := 0
+	fi := 0
+	stmi := 0
+	ti := 0
+	bi := 0
+
+	for pd in main.procs {
+		new_procs[pi] = pd
+		pi += 1
+	}
+	for cd in main.consts {
+		new_consts[ci] = cd
+		ci += 1
+	}
+	for gd in main.globals {
+		new_globals[gi] = gd
+		gi += 1
+	}
+	for sd in main.structs {
+		new_structs[si] = sd
+		si += 1
+	}
+	for fl in main.foreign_libs {
+		new_foreign[fi] = fl
+		fi += 1
+	}
+	for s in main.stmts_owned {
+		new_stmts[stmi] = s
+		stmi += 1
+	}
+	for t in main.types_owned {
+		new_types[ti] = t
+		ti += 1
+	}
+	for b in main.owned_bytes {
+		new_bytes[bi] = b
+		bi += 1
+	}
+
+	for i := 1; i < n; i += 1 {
+		f := ctx.packages[i].file
+		if f == nil {
+			continue
+		}
+		for pd in f.procs {
+			new_procs[pi] = pd
+			pi += 1
+		}
+		for cd in f.consts {
+			new_consts[ci] = cd
+			ci += 1
+		}
+		for gd in f.globals {
+			new_globals[gi] = gd
+			gi += 1
+		}
+		for sd in f.structs {
+			new_structs[si] = sd
+			si += 1
+		}
+		for fl in f.foreign_libs {
+			new_foreign[fi] = fl
+			fi += 1
+		}
+		for s in f.stmts_owned {
+			new_stmts[stmi] = s
+			stmi += 1
+		}
+		for t in f.types_owned {
+			new_types[ti] = t
+			ti += 1
+		}
+		for b in f.owned_bytes {
+			new_bytes[bi] = b
+			bi += 1
+		}
+	}
+
+	if main.procs != nil {
+		delete(main.procs)
+	}
+	if main.consts != nil {
+		delete(main.consts)
+	}
+	if main.globals != nil {
+		delete(main.globals)
+	}
+	if main.structs != nil {
+		delete(main.structs)
+	}
+	if main.foreign_libs != nil {
+		delete(main.foreign_libs)
+	}
+	if main.stmts_owned != nil {
+		delete(main.stmts_owned)
+	}
+	if main.types_owned != nil {
+		delete(main.types_owned)
+	}
+	if main.owned_bytes != nil {
+		delete(main.owned_bytes)
+	}
+
+	main.procs = new_procs
+	main.consts = new_consts
+	main.globals = new_globals
+	main.structs = new_structs
+	main.foreign_libs = new_foreign
+	main.stmts_owned = new_stmts
+	main.types_owned = new_types
+	main.owned_bytes = new_bytes
+
+	for i := 1; i < n; i += 1 {
+		f := ctx.packages[i].file
+		if f == nil {
+			continue
+		}
+		// Nested data has been moved into main; drop only the old slice
+		// backing arrays so destroy_file will not free moved data twice.
+		if f.procs != nil {
+			delete(f.procs)
+			f.procs = nil
+		}
+		if f.consts != nil {
+			delete(f.consts)
+			f.consts = nil
+		}
+		if f.globals != nil {
+			delete(f.globals)
+			f.globals = nil
+		}
+		if f.structs != nil {
+			delete(f.structs)
+			f.structs = nil
+		}
+		if f.foreign_libs != nil {
+			delete(f.foreign_libs)
+			f.foreign_libs = nil
+		}
+		if f.stmts_owned != nil {
+			delete(f.stmts_owned)
+			f.stmts_owned = nil
+		}
+		if f.types_owned != nil {
+			delete(f.types_owned)
+			f.types_owned = nil
+		}
+		if f.owned_bytes != nil {
+			delete(f.owned_bytes)
+			f.owned_bytes = nil
+		}
+		if f.imports != nil {
+			delete(f.imports)
+			f.imports = nil
+		}
+		ast.destroy_file(f)
+		ctx.packages[i].file = nil
+	}
+}
