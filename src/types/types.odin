@@ -211,7 +211,7 @@ table_init :: proc(t: ^Table) {
 	}
 	append(&t.infos, Info{kind = .Quaternion64, size = 16, align = 8, elem = F32, name = "quaternion64"})
 	append(&t.infos, Info{kind = .Quaternion128, size = 16, align = 4, elem = F32, name = "quaternion128"})
-	append(&t.infos, Info{kind = .Quaternion256, size = 64, align = 16, elem = F64, name = "quaternion256"})
+	append(&t.infos, Info{kind = .Quaternion256, size = 32, align = 8, elem = F64, name = "quaternion256"})
 	add_enum(t, "Error_Pos_Style", INT)
 	add_enum(t, "Odin_Optimization_Mode", INT)
 	add_enum(t, "Odin_Build_Mode", INT)
@@ -289,7 +289,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -340,6 +340,11 @@ is_unsigned_integer :: proc(t: ^Table, id: ID) -> bool {
 
 integer_size :: proc(t: ^Table, id: ID) -> int {
 	return size_of(t, id)
+}
+
+is_quaternion :: proc(t: ^Table, id: ID) -> bool {
+	k := kind_of(t, id)
+	return k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
 }
 
 is_complex :: proc(t: ^Table, id: ID) -> bool {

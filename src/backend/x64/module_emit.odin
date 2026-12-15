@@ -759,7 +759,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	reg_used := 0
 	xmm_used := 0
 	ret_kind := types.kind_of(tt, return_type)
-	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic) && types.size_of(tt, return_type) > 16
+	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256) && types.size_of(tt, return_type) > 16
 	if multi_return || uses_sret {
 		reg_used = 1
 	}
@@ -784,7 +784,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 2, size = 16}
 				stack_bytes = off + 16
 			}
-		} else if k == .Struct || k == .Array || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic {
+		} else if k == .Struct || k == .Array || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 {
 			if is_foreign && k == .Simd && size == 16 {
 				if xmm_used < 8 {
 					loc := Arg_Location{kind = .Register, words = 2, size = 16, is_vec = true, vec_reg = xmm_used}
@@ -1039,7 +1039,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			} else {
 				movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
 			}
-		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic {
+		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 {
 			temp := alloc_temp(p, size)
 			stage_offsets[i] = temp
 			lea_r64_m64(e, .RCX, .RBP, -i32(temp))
@@ -1068,7 +1068,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		src_disp := -i32(stage_offsets[i])
 		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
-		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic {
+		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
 		} else {
 			mov_r64_m64(e, .RAX, .RBP, src_disp)
@@ -1097,7 +1097,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			continue
 		}
 		arg_kind := types.kind_of(tt, arg_types[i])
-		if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic {
+		if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 {
 			for w in 0 ..< loc.words {
 				if loc.word_is_float[w] {
 					mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
@@ -1198,7 +1198,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		movups_m128_xmm(e, .RCX, 0, .XMM0)
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic {
+	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 {
 		size := types.size_of(tt, ret_type)
 		classes, words := classify_aggregate(tt, ret_type)
 		temp_off := alloc_temp(p, size)
@@ -1537,6 +1537,14 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		mov_m64_r64(e, .RAX, 0, .RCX)
 		mov_r64_imm64(e, .RCX, u64(info.array_len))
+		mov_m64_r64(e, .RAX, 8, .RCX)
+	} else if base_kind == .Rawptr {
+		stride = types.size_of(tt, types.elem_of(tt, expr.type))
+		emit_expr(p, expr.left)
+		mov_r64_r64(e, .RCX, .RAX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		mov_m64_r64(e, .RAX, 0, .RCX)
+		mov_r64_imm64(e, .RCX, 0x7fffffffffffffff)
 		mov_m64_r64(e, .RAX, 8, .RCX)
 	} else if base_kind == .Multi_Pointer {
 		stride = types.size_of(tt, types.elem_of(tt, expr.left.type))
@@ -3015,6 +3023,27 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		return
 	}
+	if types.is_quaternion(tt, expr.type) && types.is_quaternion(tt, expr.left.type) && expr.type != expr.left.type {
+		dst_elem_q := types.elem_of(tt, expr.type)
+		src_elem_q := types.elem_of(tt, expr.left.type)
+		dst_comp_q := types.size_of(tt, dst_elem_q)
+		src_comp_q := types.size_of(tt, src_elem_q)
+		dst64_q := dst_comp_q == 8
+		src64_q := src_comp_q == 8
+		temp_off_q := alloc_temp(p, types.size_of(tt, expr.type))
+		mov_r64_r64(e, .R10, .RAX)
+		for ci_q in 0 ..< 4 {
+			emit_load_complex_part(e, src64_q, .XMM0, .R10, i32(ci_q * src_comp_q))
+			if src64_q && !dst64_q {
+				cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
+			} else if !src64_q && dst64_q {
+				cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
+			}
+			emit_store_complex_part(e, dst64_q, .RBP, -i32(temp_off_q) + i32(ci_q*dst_comp_q), .XMM0)
+		}
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_q))
+		return
+	}
 	if types.is_complex(tt, expr.left.type) {
 		// Complex -> numeric: load the real component and fall through with
 		// `src` rewritten to the component float kind.
@@ -3119,13 +3148,32 @@ emit_zero_through_out_slot :: proc(p: ^Proc_Builder, type_id: types.ID, dst_off:
 }
 
 @(private)
+emit_box_union_value :: proc(p: ^Proc_Builder, err_type: types.ID, union_type: types.ID, err_temp_off: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	udata := types.union_data(tt, union_type)
+	temp_off := alloc_temp(p, udata.size)
+	emit_zero_bytes_at_rbp(p, -i32(temp_off), udata.size)
+	lea_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
+	lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+	emit_copy_bytes(e, types.size_of(tt, err_type))
+	mov_r64_imm64(e, .RAX, u64(err_type))
+	mov_m64_r64(e, .RBP, -i32(temp_off) + i32(udata.tag_offset), .RAX)
+	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+}
+
+@(private)
 emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: int, err_temp_off: int) {
 	e := &p.m.e
 	if p.is_multi_return {
 		for ret, i in p.procedure.returns {
 			dst_off := i32(p.return_offsets[i])
 			if i == err_index {
-				emit_load_value_from_rbp(p, ret.type, -i32(err_temp_off))
+				if types.kind_of(&p.m.program.types, ret.type) == .Union && ret.type != err_type {
+					emit_box_union_value(p, err_type, ret.type, err_temp_off)
+				} else {
+					emit_load_value_from_rbp(p, ret.type, -i32(err_temp_off))
+				}
 				emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), dst_off)
 			} else if ret.local >= 0 {
 				emit_load_value_from_rbp(p, ret.type, local_disp_of(p, ret.local))
@@ -3144,7 +3192,11 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 		mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
 		mov_r64_m64(e, .RDX, .RBP, -i32(err_temp_off) + 8)
 	} else {
-		emit_load_value_from_rbp(p, err_type, -i32(err_temp_off))
+		if types.kind_of(&p.m.program.types, p.return_type) == .Union && p.return_type != err_type {
+			emit_box_union_value(p, err_type, p.return_type, err_temp_off)
+		} else {
+			emit_load_value_from_rbp(p, err_type, -i32(err_temp_off))
+		}
 	}
 	emit_epilogue(p)
 }
@@ -5107,7 +5159,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_defers_above(p, 0)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
-			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic {
+			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 {
 				size := types.size_of(&p.m.program.types, p.return_type)
 				if size > 16 {
 					// Hidden result pointer was passed in rdi; copy into it before
@@ -5921,7 +5973,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// result-buffer pointer in rdi occupying the first integer argument slot.
 	multi_return := len(pd.returns) > 1
 	ret_kind := types.kind_of(&m.program.types, pd.return_type)
-	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic) && types.size_of(&m.program.types, pd.return_type) > 16
+	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256) && types.size_of(&m.program.types, pd.return_type) > 16
 	sret_offset := 0
 	if uses_sret {
 		start := align_up_int(frame_used, 8)
@@ -6001,7 +6053,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 				} else {
 					movsd_m64_xmm(&m.e, .RBP, disp, xmm)
 				}
-			} else if pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic {
+			} else if pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 {
 				for w in 0 ..< loc.words {
 					if loc.word_is_float[w] {
 						movq_r64_xmm(&m.e, .RAX, Xmm(u8(loc.word_reg[w])))
@@ -6010,7 +6062,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 						mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 					}
 				}
-			} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd {
+			} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 {
 				for w in 0 ..< loc.words {
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}
@@ -6027,7 +6079,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			} else if pkind == .F64 {
 				movsd_xmm_m64(&m.e, .XMM0, .RBP, stack_disp)
 				movsd_m64_xmm(&m.e, .RBP, disp, .XMM0)
-			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic {
+			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 {
 				emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 			} else {
 				// Scalar stack argument: load the full 8-byte ABI slot, then store
