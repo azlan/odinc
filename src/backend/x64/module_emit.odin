@@ -1520,7 +1520,16 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	temp_off := alloc_temp(p, 16)
 	stride := 1
 
-	if base_kind == .Array {
+	if base_kind == .Pointer && types.kind_of(tt, types.elem_of(tt, expr.left.type)) == .Array {
+		info := types.info_of(tt, types.elem_of(tt, expr.left.type))
+		stride = types.size_of(tt, info.elem)
+		emit_expr(p, expr.left)
+		mov_r64_r64(e, .RCX, .RAX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		mov_m64_r64(e, .RAX, 0, .RCX)
+		mov_r64_imm64(e, .RCX, u64(info.array_len))
+		mov_m64_r64(e, .RAX, 8, .RCX)
+	} else if base_kind == .Array {
 		info := types.info_of(tt, expr.left.type)
 		stride = types.size_of(tt, info.elem)
 		emit_expr(p, expr.left)
@@ -4391,7 +4400,10 @@ case .Complex_Construct:
 		}
 
 	case .Call:
-		_ = emit_call(p, expr)
+		buf_off_c := emit_call(p, expr)
+		if buf_off_c != 0 {
+			emit_load_value_from_rbp(p, expr.type, -i32(buf_off_c))
+		}
 
 	case .Conversion:
 		emit_conversion(p, expr)

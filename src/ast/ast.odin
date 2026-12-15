@@ -213,6 +213,7 @@ Proc :: struct {
 	is_foreign: bool,
 	is_stub: bool,
 	is_test: bool,
+	optional_ok: bool,
 	contextless: bool,
 	foreign_link_name: string,
 	is_asm: bool,

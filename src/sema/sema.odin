@@ -1,5 +1,6 @@
 package sema
 
+import "core:fmt"
 import "../ast"
 import "../checked"
 import "../diag"
@@ -768,9 +769,6 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return Const_Value{type = types.INT, int_value = u64(iv2)}, true
 			}
 		}
-		if tn_ce, tn_ce_ok := type_id_from_name(env.tt, e.name); tn_ce_ok {
-			return Const_Value{type = types.TYPEID, int_value = u64(tn_ce)}, true
-		}
 		if sid_ce, sid_ce_ok := types.lookup_subst(env.tt, e.name); sid_ce_ok {
 			return Const_Value{type = types.TYPEID, int_value = u64(sid_ce)}, true
 		}
@@ -805,6 +803,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 			if strings_contains(e.name, "__builtin$") {
 				return Const_Value{type = types.INVALID, int_value = 0}, true
+			}
+			if tn_ce2, tn_ce2_ok := type_id_from_name(env.tt, e.name); tn_ce2_ok {
+				return Const_Value{type = types.TYPEID, int_value = u64(tn_ce2)}, true
 			}
 			if e.name == "intrinsics" || e.name == "builtin" {
 				return {}, false
@@ -1306,6 +1307,43 @@ case .Quo, .Rem:
 	case .Call:
 		if e.name == "" && e.left != nil {
 			e.name = e.left.name
+		}
+		if (call_base_name(e.name) == "len" || call_base_name(e.name) == "cap") && len(e.args) == 1 {
+			arg_ln := e.args[0]
+			callee_ln := ""
+			if arg_ln.kind == .Deref && arg_ln.left != nil && arg_ln.left.kind == .Call {
+				callee_ln = arg_ln.left.name
+				if callee_ln == "" && arg_ln.left.left != nil {
+					callee_ln = arg_ln.left.left.name
+				}
+			}
+			if arg_ln.kind == .Deref && arg_ln.left != nil && arg_ln.left.kind == .Call && call_base_name(callee_ln) == "type_soa_field_sizes" && len(arg_ln.left.args) == 1 {
+				scratch_ln: diag.List
+				tid_ln, tid_ln_ok := resolve_type_arg(env.tt, arg_ln.left.args[0], &scratch_ln, "len")
+				diag.destroy(&scratch_ln)
+				if tid_ln_ok {
+					sid_ln := tid_ln
+					for types.kind_of(env.tt, sid_ln) != .Struct && sid_ln != types.INVALID {
+						sid_ln = types.elem_of(env.tt, sid_ln)
+					}
+					if sid_ln != types.INVALID {
+						return Const_Value{type = types.INT, int_value = u64(len(types.struct_data(env.tt, sid_ln).fields))}, true
+					}
+				}
+			}
+			av_ln, av_ok_ln := const_eval_expr(env, arg_ln, false)
+			if av_ok_ln {
+				at_ln := av_ln.type
+				if types.kind_of(env.tt, at_ln) == .Pointer {
+					at_ln = types.elem_of(env.tt, at_ln)
+				}
+				if types.kind_of(env.tt, at_ln) == .Array || types.kind_of(env.tt, at_ln) == .Simd {
+					return Const_Value{type = types.INT, int_value = u64(types.info_of(env.tt, at_ln).array_len)}, true
+				}
+				if av_ln.type == types.STRING {
+					return Const_Value{type = types.INT, int_value = u64(len(av_ln.string_bytes))}, true
+				}
+			}
 		}
 		if call_base_name(e.name) == "type_of" && len(e.args) == 1 {
 			tid_to, tid_to_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_of")
@@ -3006,6 +3044,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	cp: checked.Procedure
 	cp.name = mangled_name
 	cp.is_variadic = decl.variadic
+	cp.optional_ok = decl.optional_ok
 	cp.context_local = -1
 	cp.variadic_index = -1
 	cp.variadic_elem = types.INVALID
@@ -3127,6 +3166,27 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.loop_depth = 0
 	c.break_depth = 0
 	c.ok = true
+	if c.const_env != nil {
+		for &entry_nc, ei_nc in c.const_env.entries {
+			if entry_nc.state == .Failed {
+				entry_nc.state = .Unresolved
+			}
+			if entry_nc.state == .Unresolved && is_nested_decl_name(entry_nc.decl.name) {
+				saved_nd_nc := len(c.diags.items)
+			rc_ok_fc := resolve_const(c.const_env, ei_nc)
+if rc_ok_fc {
+					v_nc := entry_nc.value
+					if types.is_integer(tt, v_nc.type) {
+						if tt.array_len_consts == nil {
+							tt.array_len_consts = make(map[string]int)
+						}
+						tt.array_len_consts[entry_nc.decl.name] = int(v_nc.int_value)
+					}
+				}
+				resize(&c.diags.items, saved_nd_nc)
+			}
+		}
+	}
 	c.scopes = Scopes{}
 	scopes_push(&c.scopes)
 	for pi in 0 ..< c.procedure.param_count {
@@ -4261,6 +4321,45 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 	}
 	#partial switch e.kind {
 	case .Call:
+		if (e.name == "len" || e.name == "cap") && len(e.args) == 1 {
+			arg_al := e.args[0]
+			callee_al := ""
+			if arg_al.kind == .Deref && arg_al.left != nil && arg_al.left.kind == .Call {
+				callee_al = arg_al.left.name
+				if callee_al == "" && arg_al.left.left != nil {
+					callee_al = arg_al.left.left.name
+				}
+			}
+			if arg_al.kind == .Deref && arg_al.left != nil && arg_al.left.kind == .Call && call_base_name(callee_al) == "type_soa_field_sizes" && len(arg_al.left.args) == 1 {
+				scratch_al: diag.List
+				tid_al, tid_al_ok := resolve_type_arg(tt, arg_al.left.args[0], &scratch_al, "len")
+				diag.destroy(&scratch_al)
+				if tid_al_ok {
+					sid_al := tid_al
+					for types.kind_of(tt, sid_al) != .Struct && sid_al != types.INVALID {
+						sid_al = types.elem_of(tt, sid_al)
+					}
+					if sid_al != types.INVALID {
+						return len(types.struct_data(tt, sid_al).fields), true
+					}
+				}
+			}
+			if arg_al.kind == .Ident {
+				scratch_al2: diag.List
+				if tid_al2, tid_al2_ok := resolve_type_arg(tt, arg_al, &scratch_al2, "len"); tid_al2_ok {
+					diag.destroy(&scratch_al2)
+					at_al := tid_al2
+					if types.kind_of(tt, at_al) == .Pointer {
+						at_al = types.elem_of(tt, at_al)
+					}
+					if types.kind_of(tt, at_al) == .Array {
+						return types.info_of(tt, at_al).array_len, true
+					}
+				} else {
+					diag.destroy(&scratch_al2)
+				}
+			}
+		}
 		if (e.name == "size_of" || e.name == "align_of") && len(e.args) == 1 {
 			scratch_d: diag.List
 			tid, tid_ok := resolve_type_arg(tt, e.args[0], &scratch_d, e.name)
@@ -5161,7 +5260,7 @@ checked_const_int_value :: proc(expr: ^checked.Expr) -> (u64, bool) {
 
 @(private)
 is_const_int_expr :: proc(expr: ^checked.Expr) -> bool {
-	if expr.kind == .Int_Literal && expr.type == types.I32 {
+	if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.I32 || expr.type == types.U8) {
 		return true
 	}
 	if expr.type != types.INT {
@@ -5932,6 +6031,14 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			out.left = operand
 			return out
 		}
+		if types.is_complex(&c.program.types, operand.type) && types.is_complex(&c.program.types, target) {
+			out := new_expr(c)
+			out.kind = .Conversion
+			out.type = target
+			out.pos = e.pos
+			out.left = operand
+			return out
+		}
 		if types.size_of(&c.program.types, operand.type) == types.size_of(&c.program.types, target) && valid_cast_kind(ak) && valid_cast_kind(tk) {
 			out := new_expr(c)
 			out.kind = .Transmute
@@ -5995,7 +6102,7 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		return out
 
 	case .Spread:
-		diag.add(c.diags, e.pos, "spread argument is only allowed in a variadic procedure call")
+diag.add(c.diags, e.pos, "spread argument is only allowed in a variadic procedure call")
 		return nil
 
 	case .Ternary:
@@ -6046,7 +6153,7 @@ diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&
 	case .Binary:
 		left: ^checked.Expr = nil
 		right_pre: ^checked.Expr = nil
-		if e.left.kind == .Implicit_Selector && e.right.kind != .Implicit_Selector {
+		if (e.left.kind == .Implicit_Selector || e.left.kind == .Set_Literal) && e.right.kind != .Implicit_Selector && e.right.kind != .Set_Literal {
 			saved_exp_bin0 := c.expected_type
 			right_pre = check_expr(c, e.right, false)
 			if right_pre == nil {
@@ -6062,7 +6169,7 @@ diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&
 			return nil
 		}
 		saved_exp_bin := c.expected_type
-		if e.right.kind == .Implicit_Selector {
+		if e.right.kind == .Implicit_Selector || e.right.kind == .Set_Literal {
 			c.expected_type = left.type
 		} else if types.is_integer(&c.program.types, left.type) && left.type != types.INT {
 			c.expected_type = left.type
@@ -6093,7 +6200,7 @@ diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&
 		// Untyped integer literals (and negative literal forms) coerce to the other
 		// integer operand's fixed-width type when the value fits.
 		is_int_literal_like := proc(expr: ^checked.Expr) -> bool {
-			if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.I32) {
+			if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.I32 || expr.type == types.U8) {
 				return true
 			}
 			if is_const_int_expr(expr) {
@@ -6103,9 +6210,9 @@ diag.add(c.diags, e.pos, "ternary condition must be 'bool', got %s", type_name(&
 			return is_neg
 		}
 		if e.binary_op != .Shl && e.binary_op != .Shr {
-			if types.is_integer(&c.program.types, left.type) && right.type == types.INT && is_int_literal_like(right) {
+			if types.is_integer(&c.program.types, left.type) && is_int_literal_like(right) {
 				if !coerce_expr(c, right, left.type) { right.type = left.type }
-			} else if types.is_integer(&c.program.types, right.type) && left.type == types.INT && is_int_literal_like(left) {
+			} else if types.is_integer(&c.program.types, right.type) && is_int_literal_like(left) {
 				if !coerce_expr(c, left, right.type) { left.type = right.type }
 			}
 		}
@@ -6490,6 +6597,24 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			}
 		}
 		{
+			dyn_type_f := base.type
+			if types.kind_of(&c.program.types, dyn_type_f) == .Pointer {
+				dyn_type_f = types.elem_of(&c.program.types, dyn_type_f)
+			}
+			if types.kind_of(&c.program.types, dyn_type_f) == .Dynamic {
+				elem_f := types.elem_of(&c.program.types, dyn_type_f)
+				if e.name == "data" || e.name == "len" || e.name == "cap" {
+					out := new_expr(c)
+					out.kind = .Field
+					out.pos = e.pos
+					out.left = base
+					out.field_offset = 0 if e.name == "data" else (8 if e.name == "len" else 16)
+					out.type = types.add_multi_pointer(&c.program.types, elem_f) if e.name == "data" else types.INT
+					return out
+				}
+			}
+		}
+		{
 			bk0 := types.kind_of(&c.program.types, base.type)
 			if bk0 == .Quaternion64 || bk0 == .Quaternion128 || bk0 == .Quaternion256 {
 				comp_idx := -1
@@ -6648,6 +6773,19 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			return nil
 		}
 		base_kind := types.kind_of(&c.program.types, base.type)
+		if base_kind == .Pointer {
+			elem_sb := types.elem_of(&c.program.types, base.type)
+			ek_sb := types.kind_of(&c.program.types, elem_sb)
+			if ek_sb == .Dynamic || ek_sb == .String || ek_sb == .Slice || ek_sb == .Array {
+				deref_sb := new_expr(c)
+				deref_sb.kind = .Deref
+				deref_sb.pos = base.pos
+				deref_sb.left = base
+				deref_sb.type = elem_sb
+				base = deref_sb
+				base_kind = ek_sb
+			}
+		}
 		result_type := types.INVALID
 		#partial switch base_kind {
 		case .Pointer:
@@ -7366,7 +7504,20 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				checked_args := make([]^checked.Expr, len(e.args))
 				args_ok := true
 				for a, i in e.args {
-					ca := check_expr(c, a, false)
+					ca: ^checked.Expr = nil
+					if a.kind == .Spread {
+						inner_spread := check_expr(c, a.left, false)
+						if inner_spread != nil {
+							sp_node := new_expr(c)
+							sp_node.kind = .Spread
+							sp_node.pos = a.pos
+							sp_node.left = inner_spread
+							sp_node.type = inner_spread.type
+							ca = sp_node
+						}
+					} else {
+						ca = check_expr(c, a, false)
+					}
 					if ca == nil {
 						args_ok = false
 						break
@@ -7410,7 +7561,12 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 									}
 								}
 								if bound_ok_t2 {
-									if param.type_expr != nil {
+									if param.type_expr != nil && param.type_expr.kind == .Polymorphic && param.type_expr.elem != nil {
+										if !infer_poly_from_type(c, tmpl, param.type_expr.elem, bound_tid2, bounds, &int_bounds) {
+											bound_ok_t2 = false
+										}
+									}
+									if bound_ok_t2 && param.type_expr != nil {
 										infer_poly_from_type(c, tmpl, param.type_expr, bound_tid2, bounds, &int_bounds)
 									}
 									append(&consumed_tid_args, arg_cursor)
@@ -7477,6 +7633,32 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 							arg_cursor += 1
 						}
 						continue
+					}
+					if param.type_expr != nil || param.default_expr != nil {
+						poly_tmp := make([dynamic]string, 0, 2)
+						collect_poly_names(param.type_expr, &poly_tmp)
+						is_concrete_param := len(poly_tmp) == 0
+						delete(poly_tmp)
+						if is_concrete_param {
+							scratch_cp: diag.List
+							resolved_cp: types.ID = types.INVALID
+							resolved_cp_ok := false
+							if param.type_expr != nil {
+								resolved_cp, resolved_cp_ok = resolve_type_expr(&c.program.types, param.type_expr, &scratch_cp, "parameter type")
+							} else if param.default_expr != nil {
+								if def_ce := check_expr(c, param.default_expr, false); def_ce != nil {
+									resolved_cp = def_ce.type
+									resolved_cp_ok = resolved_cp != types.INVALID
+								}
+							}
+							if resolved_cp_ok {
+								if arg_compat_score(c, checked_args[arg_cursor], resolved_cp) < 0 {
+									infer_ok = false
+									break
+								}
+							}
+							diag.destroy(&scratch_cp)
+						}
 					}
 					if !infer_poly_from_type(c, tmpl, param.type_expr, checked_args[arg_cursor].type, bounds, &int_bounds) {
 						infer_ok = false
@@ -7560,7 +7742,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 					return nil
 				}
 			} else {
-		inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds, best_int_bounds)
+			inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds, best_int_bounds)
 			delete(best_bounds)
 			if !inst_ok {
 				return nil
@@ -7614,7 +7796,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				match_count := 0
 				match_idx := -1
 				for pi2 in 0 ..< len(c.program.procs) {
-					if !strings_contains(e.name, "__builtin$") && same_base_name(c.program.procs[pi2].name, e.name) {
+					if strings_contains(e.name, "$") && !strings_contains(e.name, "__builtin$") && same_base_name(c.program.procs[pi2].name, e.name) {
 						match_count += 1
 						match_idx = pi2
 					}
@@ -7834,8 +8016,9 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			if types.size_of(&c.program.types, arg.type) != types.size_of(&c.program.types, target) {
 				an := type_name(&c.program.types, arg.type)
 				tn := type_name(&c.program.types, target)
-				if !strings_contains(an, "float16") && !strings_contains(tn, "float16") && !strings_contains(an, "f16") && !strings_contains(tn, "f16") && !types.is_distinct(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, target) {
-					diag.add(c.diags, e.pos, "'transmute' requires source and destination types of the same size, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
+				is_f16_patt := (types.size_of(&c.program.types, arg.type) == 2 || types.size_of(&c.program.types, target) == 2) && (ak == .F32 || ak == .F64 || tk == .F32 || tk == .F64)
+				if !is_f16_patt && !strings_contains(an, "float16") && !strings_contains(tn, "float16") && !strings_contains(an, "f16") && !strings_contains(tn, "f16") && !types.is_distinct(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, target) {
+diag.add(c.diags, e.pos, "'transmute' requires source and destination types of the same size, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
 					return nil
 				}
 			}
@@ -8266,6 +8449,29 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			out.pos = e.pos
 			out.type = aid
 			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "type_soa_field_sizes" && len(e.args) == 1 {
+			scratch_sf: diag.List
+			tid_sf, tid_sf_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_sf, "type_soa_field_sizes")
+			diag.destroy(&scratch_sf)
+			if tid_sf_ok {
+				sid_sf := tid_sf
+				for types.kind_of(&c.program.types, sid_sf) != .Struct && sid_sf != types.INVALID {
+					sid_sf = types.elem_of(&c.program.types, sid_sf)
+				}
+				fc_sf := len(types.struct_data(&c.program.types, sid_sf).fields) if sid_sf != types.INVALID else 0
+				arr_t := types.add_array(&c.program.types, types.INT, fc_sf)
+				lit_sf := new_expr(c)
+				lit_sf.kind = .Array_Literal
+				lit_sf.type = arr_t
+				lit_sf.pos = e.pos
+				out_sf := new_expr(c)
+				out_sf.kind = .Address_Of
+				out_sf.pos = e.pos
+				out_sf.left = lit_sf
+				out_sf.type = types.add_pointer(&c.program.types, arr_t)
+				return out_sf
+			}
 		}
 		if callee_index < 0 && call_base_name(e.name) == "type_bit_set_underlying_type" && len(e.args) == 1 {
 			scratch_tu: diag.List
@@ -9039,6 +9245,18 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			if arg == nil {
 				return nil
 			}
+			if types.kind_of(&c.program.types, arg.type) == .Pointer {
+				elem_cp := types.elem_of(&c.program.types, arg.type)
+				ek_cp := types.kind_of(&c.program.types, elem_cp)
+				if ek_cp == .Slice || ek_cp == .Dynamic {
+					deref_cp := new_expr(c)
+					deref_cp.kind = .Deref
+					deref_cp.pos = arg.pos
+					deref_cp.left = arg
+					deref_cp.type = elem_cp
+					arg = deref_cp
+				}
+			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
 			if arg_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, arg.type)) == .Array {
 				out := new_expr(c)
@@ -9235,7 +9453,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					out.left = arg
 					return out
 				}
-				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !types.is_complex(&c.program.types, arg.type) {
+				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) {
 					diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -9521,11 +9739,15 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 			}
 		}
 		if len(callee.returns) > 1 {
-			if !allow_multi {
+			if callee.optional_ok {
+				out.type = callee.returns[0].type
+			} else if !allow_multi {
 				diag.add(c.diags, e.pos, "procedure '%s' returns %d values; cannot use multiple return values as a single expression", e.name, len(callee.returns))
 				return nil
 			}
-			out.type = types.INVALID
+			if !callee.optional_ok {
+				out.type = types.INVALID
+			}
 		}
 		return out
 	}
@@ -11930,6 +12152,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		cp.variadic_elem = types.INVALID
 		cp.has_context = !apd.is_foreign && !apd.contextless
 		cp.foreign_link_name = apd.foreign_link_name
+		cp.optional_ok = apd.optional_ok
 
 
 

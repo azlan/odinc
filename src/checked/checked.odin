@@ -105,6 +105,7 @@ Procedure :: struct {
 	is_foreign: bool,
 	is_variadic: bool,
 	is_never: bool,
+	optional_ok: bool,
 	is_stub: bool,
 	has_context: bool,
 	// Internal variadic parameter local index (slice-typed), or -1. Foreign

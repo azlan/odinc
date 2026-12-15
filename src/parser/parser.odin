@@ -19,6 +19,7 @@ Parser :: struct {
 	iter_counter: int,
 	pending_is_test: bool,
 	pending_private_file: bool,
+	pending_optional_ok: bool,
 	pending_link_name: string,
 	cur_proc_name: string,
 	nested_procs: [dynamic]ast.Proc,
@@ -3614,6 +3615,10 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 
 	skip_where_clauses(p, file)
 	skip_directives(p, file)
+	if p.pending_optional_ok {
+		pd.optional_ok = true
+		p.pending_optional_ok = false
+	}
 
 	if is_foreign {
 		if _, ok := expect(p, .Minus); !ok {
@@ -3749,6 +3754,9 @@ skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
 		if peek(p).kind == .Ident {
 			if text_of(file, peek(p)) == "reverse" {
 				seen_reverse = true
+			}
+			if text_of(file, peek(p)) == "optional_ok" || text_of(file, peek(p)) == "optional_allocator_error" {
+				p.pending_optional_ok = true
 			}
 			advance(p)
 		} else {
