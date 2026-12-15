@@ -23,7 +23,7 @@ U32     :: ID(14)
 U64     :: ID(15)
 FIRST_DYNAMIC :: ID(16)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64 }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer }
 
 Info :: struct {
 	kind: Kind,
@@ -252,6 +252,25 @@ add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
 		elem = elem,
 		array_len = length,
 		name = arr_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+add_multi_pointer :: proc(t: ^Table, elem: ID) -> ID {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
+		if t.infos[i].kind == .Multi_Pointer && t.infos[i].elem == elem {
+			return ID(i)
+		}
+	}
+	einfo := info_of(t, elem)
+	mp_name := fmt.aprintf("[^]%s", einfo.name)
+	append(&t.infos, Info{
+		kind = .Multi_Pointer,
+		size = 8,
+		align = 8,
+		elem = elem,
+		name = mp_name,
 		owns_name = true,
 	})
 	return ID(len(t.infos) - 1)

@@ -201,7 +201,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		mov_r32_r32(e, .RAX, .RAX)
 	case .Int, .I64, .U64:
 		// Already represented in a full 64-bit register word.
-	case .Invalid, .Void, .CString, .Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
 	}
 }
 
@@ -222,7 +222,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
 		unreachable()
 	}
 }
@@ -259,7 +259,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64:
 		unreachable()
 	}
 }
@@ -613,7 +613,7 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		mark_eightbyte_class(classes, base + 8, .Integer)
 	case .F32, .F64:
 		mark_eightbyte_class(classes, base, .SSE)
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer:
 		mark_eightbyte_class(classes, base, .Integer)
 	case .Invalid, .Void:
 	}
@@ -1045,6 +1045,9 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		bind_label(p, ok_low)
 		if base_kind == .Slice || base_kind == .String {
 			pop_reg(p, .RCX) // length
+		} else if base_kind == .Multi_Pointer {
+			// No runtime length for [^]T; skip the upper-bound check.
+			mov_r64_imm64(e, .RCX, 0x7fffffffffffffff)
 		} else {
 			mov_r32_imm32(e, .RCX, u32(arr_info.array_len))
 		}
@@ -1598,7 +1601,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Array, .Struct, .String, .Slice:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice:
 		unreachable()
 	}
 }
@@ -1654,7 +1657,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Nil_Literal:
 		nil_kind := types.kind_of(&p.m.program.types, expr.type)
 		switch nil_kind {
-		case .Pointer, .CString:
+		case .Pointer, .Multi_Pointer, .CString:
 			mov_r32_imm32(e, .RAX, 0)
 		case .String, .Slice:
 			temp_off := alloc_temp(p, 16)

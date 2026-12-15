@@ -105,6 +105,19 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .LBracket {
 		tok := advance(p)
+		if peek(p).kind == .Caret {
+			advance(p)
+			if _, close_ok := expect(p, .RBracket); !close_ok {
+				return nil, false
+			}
+			elem, elem_ok := parse_type_expr(p, file)
+			if !elem_ok {
+				return nil, false
+			}
+			node := new_type_expr(p, .Multi_Pointer, tok.pos)
+			node.elem = elem
+			return node, true
+		}
 		if peek(p).kind == .RBracket {
 			advance(p)
 			elem, elem_ok := parse_type_expr(p, file)

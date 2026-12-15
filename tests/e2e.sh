@@ -2848,6 +2848,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run multi_pointer_types 42 'package main
+sum :: proc(p: [^]int, n: int) -> int {
+	s := 0
+	for i := 0; i < n; i += 1 { s += p[i] }
+	return s
+}
+main :: proc() -> int {
+	a := [4]int{10, 20, 30, 40}
+	p: [^]int = &a[0]
+	if p[1] != 20 { return 1 }
+	q: [^]int = &a[2]
+	if q[1] != 40 { return 2 }
+	if sum(p, 4) != 100 { return 3 }
+	q[0] = 99
+	if a[2] != 99 { return 4 }
+	y: [^]f64
+	if y != nil { return 5 }
+	nilp: [^]int = nil
+	if nilp != nil { return 6 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

@@ -999,7 +999,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	kind := types.kind_of(env.tt, expected)
 	if e.kind == .Nil_Literal {
 		#partial switch kind {
-		case .Pointer, .Slice, .String, .CString:
+		case .Pointer, .Multi_Pointer, .Slice, .String, .CString:
 			// Destination bytes are already zero; no runtime init descriptor is needed.
 			return true
 		}
@@ -1185,7 +1185,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		})
 		return true
 
-	case .Pointer:
+	case .Pointer, .Multi_Pointer:
 		target, target_offset, ptr_type, ptr_ok := eval_pointer_address(env, e)
 		if !ptr_ok {
 			return false
@@ -1358,6 +1358,13 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		return types.add_pointer(tt, elem), true
 	}
+	if te.kind == .Multi_Pointer {
+		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_ok || elem == types.INVALID || elem == types.VOID {
+			return types.INVALID, false
+		}
+		return types.add_multi_pointer(tt, elem), true
+	}
 	if te.kind == .Array {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
 		if !elem_ok || elem == types.INVALID || elem == types.VOID {
@@ -1421,10 +1428,17 @@ negative_int_literal_magnitude :: proc(expr: ^checked.Expr) -> (u64, bool) {
 // Allow an untyped-style string literal to convert to cstring in typed contexts.
 @(private)
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
+	// &lvalue coerces ^T to [^]T when element types match.
+	if expr.kind == .Address_Of && types.kind_of(&c.program.types, want) == .Multi_Pointer && types.kind_of(&c.program.types, expr.type) == .Pointer {
+		if types.elem_of(&c.program.types, want) == types.elem_of(&c.program.types, expr.type) {
+			expr.type = want
+			return true
+		}
+	}
 	tt := &c.program.types
 	if expr.kind == .Nil_Literal {
 		want_kind := types.kind_of(tt, want)
-		if want_kind == .Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString {
+		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString {
 			expr.type = want
 			return true
 		}
@@ -1757,7 +1771,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				nil_side := left if left.kind == .Nil_Literal else right
 				other_side := right if left.kind == .Nil_Literal else left
 				other_kind := types.kind_of(&c.program.types, other_side.type)
-				if other_kind != .Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString {
+				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString {
 					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
 					return nil
 				}
@@ -1768,7 +1782,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -1893,8 +1907,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		base_kind := types.kind_of(&c.program.types, base.type)
-		if base_kind != .Array && base_kind != .Slice && base_kind != .String {
-			diag.add(c.diags, e.pos, "indexing requires an array, slice, or string, got %s", type_name(&c.program.types, base.type))
+		if base_kind != .Array && base_kind != .Slice && base_kind != .String && base_kind != .Multi_Pointer {
+			diag.add(c.diags, e.pos, "indexing requires an array, slice, string, or multi-pointer, got %s", type_name(&c.program.types, base.type))
 			return nil
 		}
 		index := check_expr(c, e.right, false)

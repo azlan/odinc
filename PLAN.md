@@ -49,6 +49,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   - distinct type declarations `Meters :: distinct int` with explicit
     conversions, underlying layout/operators, literal coercion, and struct/package
     support;
+  - multi-pointers `[^]T` (raw without-length element pointer, indexing without
+    upper length bound, `&elem` coercion, nil support);
   - enum declarations `E :: enum [Underlying] { A, B = 5 }` with integer
     underlying types, enum member access `E.A`, explicit conversions `E(5)` and
     `int(e)`, enum globals/fields/switches/packages;
@@ -103,7 +105,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     temporaries, prologue frame-size patching.
 - `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
   hello compile+link benchmark harness are available.
-- 87 unit tests and 275 end-to-end compile/run/reject tests pass via
+- 87 unit tests and 276 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
