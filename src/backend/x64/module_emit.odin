@@ -1109,7 +1109,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of:
 		unreachable()
 	}
 }
@@ -1959,6 +1959,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 			bind_label(p, end_label)
 		}
+
+	case .Type_Of:
+		emit_expr(p, expr.left)
+		mov_r64_m64(e, .RAX, .RAX, 8)
 
 	case .Type_Assert:
 		emit_expr(p, expr.left)

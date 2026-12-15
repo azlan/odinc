@@ -2411,6 +2411,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 
 	case .Type_Assert:
+		if e.type_switch {
+			diag.add(c.diags, e.pos, "'(type)' assertions are only supported as switch tags")
+			return nil
+		}
 		base := check_expr(c, e.left, false)
 		if base == nil {
 			return nil
@@ -3462,7 +3466,25 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		s := new_stmt(c, .Switch, stmt.pos)
 		tag: ^checked.Expr = nil
 		tag_type := types.INVALID
-		if stmt.expr != nil {
+		is_type_switch := false
+		if stmt.expr != nil && stmt.expr.kind == .Type_Assert && stmt.expr.type_switch {
+			is_type_switch = true
+			base := check_expr(c, stmt.expr.left, false)
+			if base == nil {
+				return nil, false
+			}
+			if base.type != types.ANY {
+				diag.add(c.diags, stmt.expr.pos, "type switch requires an 'any' value, got %s", type_name(&c.program.types, base.type))
+				return nil, false
+			}
+			tag = new_expr(c)
+			tag.kind = .Type_Of
+			tag.pos = stmt.expr.pos
+			tag.left = base
+			tag.type = types.TYPEID
+			tag_type = types.TYPEID
+			s.expr = tag
+		} else if stmt.expr != nil {
 			tag = check_expr(c, stmt.expr, false)
 			if tag == nil {
 				return nil, false
@@ -3495,6 +3517,20 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				values := make([]^checked.Expr, len(ac.values))
 				values_ok := true
 				for av, vi in ac.values {
+					if is_type_switch {
+						tid, tid_ok := resolve_type_arg(&c.program.types, av, c.diags, "type switch")
+						if !tid_ok {
+							values_ok = false
+							break
+						}
+						ce := new_expr(c)
+						ce.kind = .Int_Literal
+						ce.type = types.TYPEID
+						ce.pos = av.pos
+						ce.int_value = u64(tid)
+						values[vi] = ce
+						continue
+					}
 					ce := check_expr(c, av, false)
 					if ce == nil {
 						values_ok = false

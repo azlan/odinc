@@ -2206,6 +2206,14 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			advance(p)
 			if peek(p).kind == .LParen {
 				advance(p)
+				if peek(p).kind == .Ident && text_of(file, peek(p)) == "type" && peek_next(p).kind == .RParen {
+					advance(p)
+					advance(p)
+					node := new(ast.Expr)
+					node^ = ast.Expr{kind = .Type_Assert, pos = tok.pos, left = base, type_switch = true}
+					base = node
+					continue
+				}
 				te, te_ok := parse_type_expr(p, file)
 				if !te_ok {
 					ast.destroy_expr(base)

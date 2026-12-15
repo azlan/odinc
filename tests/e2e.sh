@@ -3191,6 +3191,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run any_type_switch 42 'package main
+P :: struct { x: int }
+classify :: proc(a: any) -> int {
+	switch a.(type) {
+	case int:
+		return 1
+	case string:
+		return 2
+	case P:
+		return 3
+	case:
+		return 4
+	}
+}
+main :: proc() -> int {
+	if classify(42) != 1 { return 1 }
+	if classify("hi") != 2 { return 2 }
+	if classify(P{5}) != 3 { return 3 }
+	if classify(2.5) != 4 { return 4 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

@@ -37,6 +37,7 @@ Expr :: struct {
 	arg_names: []string,
 	type_expr: ^Type_Expr,
 	assert_ok: bool,
+	type_switch: bool,
 }
 
 Stmt_Kind :: enum { Return, Var_Decl, Assign, Expr, If, When, For, Switch, Block, Break, Continue, Defer, Using }
