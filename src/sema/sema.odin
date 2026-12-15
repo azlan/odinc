@@ -931,6 +931,13 @@ case .Quo, .Rem:
 		}
 
 	case .Call:
+		if e.name == "auto_cast" {
+			if len(e.args) != 1 {
+				diag.add(env.diags, e.pos, "'auto_cast' expects exactly 1 argument, got %d", len(e.args))
+				return {}, false
+			}
+			return const_eval_expr(env, e.args[0], false)
+		}
 		if target_type, is_conversion := conversion_target(e.name); is_conversion {
 			if len(e.args) != 1 {
 				diag.add(env.diags, e.pos, "'%s' conversion expects exactly 1 argument, got %d", e.name, len(e.args))
@@ -2961,6 +2968,9 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return types.INVALID, false
 		}
 		nbits := te.array_len
+		if nbits == 0 && te.bitset_underlying == "" && te.array_len_name == "" && types.is_enum(tt, elem) {
+			nbits = types.info_of(tt, elem).array_len
+		}
 		if te.bitset_underlying != "" {
 			ut, ut_ok := type_id_from_name(tt, te.bitset_underlying)
 			if !ut_ok || !types.is_integer(tt, ut) {
@@ -5187,6 +5197,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.right = cp
 			}
 			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "auto_cast" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'auto_cast' expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			return check_expr(c, e.args[0], false)
 		}
 		if callee_index < 0 && call_base_name(e.name) == "make_slice" {
 			if len(e.args) < 2 {
@@ -7613,6 +7630,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			underlying = ut
 		}
 		enum_ids[i] = types.add_enum(&program.types, ed.name, underlying)
+		types.info_of(&program.types, enum_ids[i]).array_len = len(ed.fields)
 	}
 	for &ptd in file.proc_types {
 		pt, pt_ok := resolve_type_expr(&program.types, ptd.type_expr, diags, "procedure type")

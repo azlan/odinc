@@ -4459,6 +4459,18 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run unnamed_params_autocast 42 'package main
+Bits :: enum int { A = 1, B = 2 }
+getb :: proc(s: bit_set[Bits]) -> int { return 42 }
+main :: proc() -> int {
+	s: bit_set[Bits]
+	s += {.A}
+	if getb(s) != 42 { return 1 }
+	src := "x"
+	if size_of(src[0]) != 1 { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

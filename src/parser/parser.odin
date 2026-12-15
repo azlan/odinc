@@ -378,7 +378,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			for {
 				skip_directives(p)
 				if is_grouped_param_start(p) {
-					names := make([dynamic]lexer.Token, 0, 2)
+			names := make([dynamic]lexer.Token, 0, 2)
 					append(&names, advance(p))
 					for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
 						advance(p)
@@ -2217,6 +2217,15 @@ skip_where_clauses :: proc(p: ^Parser, file: ^source.File) {
 }
 
 @(private)
+is_builtin_type_name_text :: proc(name: string) -> bool {
+	switch name {
+	case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "uint", "uintptr", "byte", "rune", "bool", "string", "cstring", "f32", "f64", "complex64", "complex128", "typeid", "any", "rawptr", "context", "Context":
+		return true
+	}
+	return false
+}
+
+@(private)
 parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreign: bool) -> bool {
 	if _, ok := expect(p, .Kw_Proc); !ok {
 		return false
@@ -2291,6 +2300,22 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 					append(&params, ast.Param{name = fmt.aprintf("$%s", text_of(file, dnt)), name_pos = dnt.pos, type_expr = constraint_te})
 				}
 				delete(dollar_names)
+				if peek(p).kind == .Comma {
+					advance(p)
+					if peek(p).kind == .RParen {
+						break
+					}
+					continue
+				}
+				break
+			}
+			if peek(p).kind == .Caret || (peek(p).kind == .Ident && (peek_next(p).kind == .Comma || peek_next(p).kind == .RParen) && is_builtin_type_name_text(text_of(file, peek(p)))) {
+				ute, ute_ok := parse_type_expr(p, file)
+				if !ute_ok {
+					delete(params)
+					return false
+				}
+				append(&params, ast.Param{name = "", name_pos = ute.pos, type_expr = ute})
 				if peek(p).kind == .Comma {
 					advance(p)
 					if peek(p).kind == .RParen {
@@ -3835,7 +3860,7 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 			looks_like_expr := false
 			if te_ok {
 				#partial switch peek(p).kind {
-				case .LBracket, .LParen, .Dot, .LBrace:
+				case .LBracket, .LParen, .Dot, .LBrace, .Caret:
 					looks_like_expr = true
 				}
 			}
@@ -4779,6 +4804,26 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .Hash:
 		start_tok := peek(p)
+		if peek_next(p).kind == .Ident && (text_of(file, peek_next(p)) == "file" || text_of(file, peek_next(p)) == "line" || text_of(file, peek_next(p)) == "column" || text_of(file, peek_next(p)) == "procedure") {
+			dir_kind_name := text_of(file, peek_next(p))
+			advance(p)
+			advance(p)
+			loc_line2, loc_col2 := source.location(file, start_tok.pos)
+			node := new(ast.Expr)
+			if dir_kind_name == "file" || dir_kind_name == "procedure" {
+				node.kind = .String_Literal
+				src_text := file.path if dir_kind_name == "file" else p.cur_proc_name
+				bytes := make([]u8, len(src_text))
+				copy(bytes, src_text)
+				append(&p.owned_bytes, bytes)
+				node.string_bytes = bytes
+			} else {
+				node.kind = .Int_Literal
+				node.int_value = u64(loc_line2 if dir_kind_name == "line" else loc_col2)
+			}
+			node.pos = start_tok.pos
+			return node, true
+		}
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "caller_location" {
 			advance(p)
 			advance(p)
