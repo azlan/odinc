@@ -3632,15 +3632,29 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			tt := &p.m.program.types
 			left_call := expr.left
 			if left_call.kind != .Call && left_call.kind != .Make && left_call.kind != .Overflow_Op && left_call.kind != .Type_Assert && left_call.kind != .Atomic {
+				err_temp_off_b := alloc_temp(p, types.size_of(tt, left_call.type))
 				emit_expr(p, left_call)
-				test_r64_r64(e, .RAX, .RAX)
+				emit_store_value_at_rbp(p, left_call.type, -i32(err_temp_off_b))
 				ok_label_b := new_label(p)
-				emit_jcc(p, .NE, ok_label_b)
+				if is_aggregate_type(p, left_call.type) {
+					mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off_b))
+					mov_r64_m64(e, .RCX, .RAX, 0)
+					mov_r64_m64(e, .RAX, .RAX, 8)
+					or_r64_r64(e, .RAX, .RCX)
+				} else if types.kind_of(tt, left_call.type) == .F32 || types.kind_of(tt, left_call.type) == .F64 {
+					emit_load_float_at_reg(e, types.kind_of(tt, left_call.type), .RBP, -i32(err_temp_off_b))
+					emit_float_bits_to_rax(e, types.kind_of(tt, left_call.type))
+				} else {
+					emit_load_value_from_rbp(p, left_call.type, -i32(err_temp_off_b))
+				}
+				test_r64_r64(e, .RAX, .RAX)
+				if types.kind_of(tt, left_call.type) == .Bool {
+					emit_jcc(p, .NE, ok_label_b)
+				} else {
+					emit_jcc(p, .E, ok_label_b)
+				}
 				if expr.kind == .Or_Return {
-					err_temp_off_b := alloc_temp(p, 8)
-					xor_r32_r32(e, .RAX, .RAX)
-					mov_m64_r64(e, .RBP, -i32(err_temp_off_b), .RAX)
-					emit_or_return_error(p, types.BOOL, expr.or_index, err_temp_off_b)
+					emit_or_return_error(p, left_call.type, expr.or_index, err_temp_off_b)
 				} else if expr.kind == .Or_Break {
 					assert(len(p.loops) > 0)
 					target_b := p.loops[len(p.loops) - 1]

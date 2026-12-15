@@ -3062,6 +3062,12 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 	if types.kind_of(&c.program.types, want) == .Multi_Pointer && arg.kind == .Address_Of && types.kind_of(&c.program.types, arg.type) == .Pointer && types.elem_of(&c.program.types, want) == types.elem_of(&c.program.types, arg.type) {
 		return 1
 	}
+	if (want == types.RAWPTR && (types.kind_of(&c.program.types, arg.type) == .Pointer || types.kind_of(&c.program.types, arg.type) == .Multi_Pointer || types.kind_of(&c.program.types, arg.type) == .CString)) || (arg.type != types.RAWPTR && arg.type == types.RAWPTR) {
+		return 1
+	}
+	if types.kind_of(&c.program.types, arg.type) == .Pointer && types.kind_of(&c.program.types, want) == .Pointer && types.elem_of(&c.program.types, arg.type) == types.elem_of(&c.program.types, want) {
+		return 1
+	}
 	if types.is_integer(&c.program.types, arg.type) && types.is_integer(&c.program.types, want) {
 		return 2
 	}
@@ -6091,6 +6097,17 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			}
 		}
 	}
+	if want == types.RAWPTR && (types.kind_of(tt, expr.type) == .Pointer || types.kind_of(tt, expr.type) == .Multi_Pointer || types.kind_of(tt, expr.type) == .CString) {
+		saved_rp := expr^
+		boxed_rp := new_expr(c)
+		boxed_rp^ = saved_rp
+		expr.kind = .Conversion
+		expr.type = want
+		expr.left = boxed_rp
+		expr.right = nil
+		expr.args = nil
+		return true
+	}
 	if types.kind_of(tt, want) == .Union {
 		udata := types.union_data(tt, want)
 		for variant in udata.variants {
@@ -8046,7 +8063,28 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 				out_b.or_index = err_index_b
 				return out_b
 			}
-diag.add(c.diags, e.pos, "'%s' requires a procedure call", "or_return" if e.kind == .Or_Return else ("or_break" if e.kind == .Or_Break else "or_continue"))
+			if e.kind == .Or_Return {
+				err_index_v := -1
+				for ret_v, i_v in c.procedure.returns {
+					if ret_v.type == left.type {
+						err_index_v = i_v
+					} else if types.kind_of(&c.program.types, ret_v.type) == .Union {
+						for variant_v in types.union_data(&c.program.types, ret_v.type).variants {
+							if variant_v == left.type { err_index_v = i_v }
+						}
+					}
+				}
+				if err_index_v >= 0 {
+					out_v := new_expr(c)
+					out_v.kind = .Or_Return
+					out_v.pos = e.pos
+					out_v.left = left
+					out_v.type = types.VOID
+					out_v.or_index = err_index_v
+					return out_v
+				}
+			}
+			diag.add(c.diags, e.pos, "'%s' requires a procedure call", "or_return" if e.kind == .Or_Return else ("or_break" if e.kind == .Or_Break else "or_continue"))
 			return nil
 		}
 		nret := call_return_count(c, left)
