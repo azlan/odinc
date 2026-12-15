@@ -21,6 +21,8 @@ Parser :: struct {
 	pending_is_test: bool,
 	pending_is_init: bool,
 	pending_is_fini: bool,
+	pending_is_static: bool,
+	cur_is_static: bool,
 	pending_private_file: bool,
 	cur_when_cond: ^ast.Expr,
 	cur_when_neg: bool,
@@ -64,6 +66,9 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			if text_of(file, peek(p)) == "fini" {
 				p.pending_is_fini = true
 			}
+			if text_of(file, peek(p)) == "static" {
+				p.pending_is_static = true
+			}
 			advance(p)
 			continue
 		}
@@ -77,6 +82,9 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			tok := advance(p)
 			if tok.kind == .LParen { depth += 1 }
 			if tok.kind == .RParen { depth -= 1 }
+			if tok.kind == .Ident && depth == 1 && text_of(file, tok) == "static" {
+				p.pending_is_static = true
+			}
 			if tok.kind == .Ident && depth == 1 && first_ident {
 				first_ident = false
 				if text_of(file, tok) == "test" {
@@ -3855,6 +3863,8 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	p.pending_is_test = false
 	pd.is_init = p.pending_is_init && !is_foreign
 	p.pending_is_init = false
+	p.pending_is_static = false
+	p.cur_is_static = false
 	pd.is_fini = p.pending_is_fini && !is_foreign
 	p.pending_is_fini = false
 	prev_proc_name := p.cur_proc_name
@@ -4034,6 +4044,8 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	}
 
 	_ = skip_attributes(p, file)
+	p.cur_is_static = p.pending_is_static
+	p.pending_is_static = false
 	p.stmt_reverse = skip_directives(p, file)
 	tok := peek(p)
 	if tok.kind == .Ident && p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon && p.tokens[p.at + 2].kind == .Kw_Proc && p.tokens[p.at + 3].kind == .LBrace {
@@ -4311,6 +4323,8 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		append(&name_toks, advance(p))
 	}
 	s := new_stmt(p, .Var_Decl, first_tok.pos)
+	s.is_static = p.cur_is_static
+	p.cur_is_static = false
 	if len(name_toks) == 1 {
 		s.name = text_of(file, first_tok)
 		s.name_pos = first_tok.pos

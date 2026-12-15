@@ -69,6 +69,7 @@ Stmt :: struct {
 	name: string,
 	name_pos: int,
 	label: string,
+	is_static: bool,
 	iter_ref: bool,
 	iter_ref2: bool,
 	reverse: bool,

@@ -27,6 +27,9 @@ Expr :: struct {
 	global: int,
 	field_offset: int,
 	or_index: int,
+	// Type_Info_Of with a runtime typeid argument: look up the generated
+	// type table by id (or_index == 1 requests type_info_base unwrapping).
+	dyn_ti: bool,
 	unary_op: Unary_Op,
 	binary_op: Binary_Op,
 	left: ^Expr,
@@ -84,6 +87,7 @@ Stmt :: struct {
 
 Local :: struct {
 	is_ref: bool,
+	is_static: bool,
 	any_int: bool,
 	name: string,
 	type: types.ID,

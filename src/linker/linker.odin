@@ -37,6 +37,13 @@ link_put_u32 :: proc(buf: []u8, off: int, v: u32) {
 	buf[off + 3] = u8(v >> 24)
 }
 
+@(private)
+link_put_u64 :: proc(buf: []u8, off: int, v: u64) {
+	for i in 0 ..< 8 {
+		buf[off + i] = u8(v >> (8 * u32(i)))
+	}
+}
+
 // link_static resolves PC32 references against fixed section virtual addresses,
 // then writes a statically laid-out ELF executable. It mutates image.text in place.
 link_static :: proc(image: Static_Image) -> (file: []u8, err: Link_Error) {
@@ -72,6 +79,19 @@ link_static :: proc(image: Static_Image) -> (file: []u8, err: Link_Error) {
 			s := i64(base)
 			value := s + rel.addend - p
 			link_put_u32(image.text, int(rel.offset), u32(i32(value)))
+		case .Abs64:
+			value := u64(i64(base) + rel.addend)
+			if rel.reloc_section == .Data {
+				if rel.offset + 8 > u64(len(image.data)) {
+					return nil, .Unsupported_Relocation
+				}
+				link_put_u64(image.data, int(rel.offset), value)
+			} else {
+				if rel.offset + 8 > u64(len(image.text)) {
+					return nil, .Unsupported_Relocation
+				}
+				link_put_u64(image.text, int(rel.offset), value)
+			}
 		case .PLT32:
 			return nil, .Unsupported_Relocation
 		}

@@ -363,9 +363,20 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 		buf[data_off + i] = image.data[i]
 	}
 
-	// Resolve module relocations into the text copy.
+	// Resolve module relocations into the text/data copies.
 	for rel in image.relocations {
-		if rel.offset + 4 > u64(text_len) {
+		in_data := rel.reloc_section == .Data
+		if rel.kind == .Abs64 {
+			if in_data {
+				if rel.offset + 8 > u64(data_len) {
+					delete(buf)
+					return nil, .Unsupported_Relocation
+				}
+			} else if rel.offset + 8 > u64(text_len) {
+				delete(buf)
+				return nil, .Unsupported_Relocation
+			}
+		} else if rel.offset + 4 > u64(text_len) {
 			delete(buf)
 			return nil, .Unsupported_Relocation
 		}
@@ -395,8 +406,17 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 			delete(buf)
 			return nil, .Unsupported_Relocation
 		}
-		value := s + rel.addend - p
-		d_put_u32(buf, text_off + int(rel.offset), u32(i32(value)))
+		if rel.kind == .Abs64 {
+			value64 := u64(s + rel.addend)
+			if in_data {
+				d_put_u64(buf, data_off + int(rel.offset), value64)
+			} else {
+				d_put_u64(buf, text_off + int(rel.offset), value64)
+			}
+		} else {
+			value := s + rel.addend - p
+			d_put_u32(buf, text_off + int(rel.offset), u32(i32(value)))
+		}
 	}
 
 	return buf, .None

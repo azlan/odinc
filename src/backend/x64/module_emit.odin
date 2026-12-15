@@ -63,6 +63,8 @@ Module_Builder :: struct {
 	bounds_fixups: [dynamic]Bounds_Fixup,
 	relocations: [dynamic]elf.Relocation,
 	ti_fixups: [dynamic]Ti_Fixup,
+	ti_table_relocs: [dynamic]int,
+	ti_table_off: int,
 	ti_offsets: map[types.ID]int,
 	rodata: [dynamic]u8,
 	data: [dynamic]u8,
@@ -4324,11 +4326,64 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Type_Info_Of:
 		{
-			disp_off := lea_rax_rip(e)
-			append(&p.m.relocations, elf.Relocation{
-				offset = u64(disp_off), kind = .PC32, target = .Data, addend = -4,
-			})
-			append(&p.m.ti_fixups, Ti_Fixup{reloc_index = len(p.m.relocations) - 1, tid = types.ID(expr.int_value)})
+			tt := &p.m.program.types
+			if expr.dyn_ti {
+				emit_expr(p, expr.left)
+				mov_r64_r64(e, .RCX, .RAX)
+				disp_off := lea_rax_rip(e)
+				append(&p.m.relocations, elf.Relocation{
+					offset = u64(disp_off), kind = .PC32, target = .Data, addend = -4,
+				})
+				append(&p.m.ti_table_relocs, len(p.m.relocations) - 1)
+				shl_r64_imm8(e, .RCX, 3)
+				add_r64_r64(e, .RAX, .RCX)
+				mov_r64_m64(e, .RAX, .RAX, 0)
+				if expr.or_index == 1 {
+					ti_struct_b := types.find_by_suffix(tt, "$Type_Info")
+					named_b := types.find_by_suffix(tt, "$Type_Info_Named")
+					if ti_struct_b != types.INVALID && named_b != types.INVALID {
+						variant_off_b := ti_field_off(tt, ti_struct_b, "variant")
+						base_off_b := ti_field_off(tt, named_b, "base")
+						union_b := types.INVALID
+						for f_b in types.struct_data(tt, ti_struct_b).fields {
+							if f_b.name == "variant" {
+								union_b = f_b.type
+								break
+							}
+						}
+						if variant_off_b >= 0 && base_off_b >= 0 && union_b != types.INVALID && types.kind_of(tt, union_b) == .Union {
+							ud_b := types.union_data(tt, union_b)
+							named_tag_b: u64 = 0
+							for v_b, vi_b in ud_b.variants {
+								cand_b := v_b
+								if types.kind_of(tt, cand_b) == .Pointer {
+									cand_b = types.elem_of(tt, cand_b)
+								}
+								if cand_b == named_b {
+									named_tag_b = u64(vi_b)
+									break
+								}
+							}
+							loop_top_b := new_label(p)
+							loop_end_b := new_label(p)
+							bind_label(p, loop_top_b)
+							mov_r64_m64(e, .RCX, .RAX, i32(variant_off_b + ud_b.tag_offset))
+							mov_r64_imm64(e, .RDX, named_tag_b)
+							cmp_r64_r64(e, .RCX, .RDX)
+							emit_jcc(p, .NE, loop_end_b)
+							mov_r64_m64(e, .RAX, .RAX, i32(base_off_b))
+							emit_jmp(p, loop_top_b)
+							bind_label(p, loop_end_b)
+						}
+					}
+				}
+			} else {
+				disp_off := lea_rax_rip(e)
+				append(&p.m.relocations, elf.Relocation{
+					offset = u64(disp_off), kind = .PC32, target = .Data, addend = -4,
+				})
+				append(&p.m.ti_fixups, Ti_Fixup{reloc_index = len(p.m.relocations) - 1, tid = types.ID(expr.int_value)})
+			}
 		}
 
 	case .Simd_Extract:
@@ -6729,23 +6784,6 @@ Ti_Fixup :: struct {
 }
 
 @(private)
-ti_text_base :: proc() -> u64 {
-	return 0x400000
-}
-
-@(private)
-ti_align_page :: proc(v: u64) -> u64 {
-	p := u64(elf.PAGE_SIZE)
-	return (v + p - 1) & ~(p - 1)
-}
-
-@(private)
-ti_data_vaddr :: proc(m: ^Module_Builder) -> u64 {
-	rodata_vaddr := ti_align_page(ti_text_base() + u64(len(m.e.code)))
-	return ti_align_page(rodata_vaddr + u64(len(m.rodata)))
-}
-
-@(private)
 ti_put_u64 :: proc(data: []u8, off: int, v: u64) {
 	for i in 0 ..< 8 {
 		data[off + i] = u8(v >> (8 * u32(i)))
@@ -6762,6 +6800,29 @@ ti_put_u32 :: proc(data: []u8, off: int, v: u32) {
 @(private)
 ti_put_i32 :: proc(data: []u8, off: int, v: i32) {
 	ti_put_u32(data, off, u32(v))
+}
+
+// Writes a placeholder pointer into .data and records an Abs64 relocation so
+// the linker patches it with the final section virtual address.
+@(private)
+ti_put_ptr :: proc(m: ^Module_Builder, slot_off: int, target_off: int) {
+	if target_off < 0 {
+		return
+	}
+	ti_put_u64(m.data[:], slot_off, 0)
+	append(&m.relocations, elf.Relocation{
+		offset = u64(slot_off),
+		kind = .Abs64,
+		target = .Data,
+		addend = i64(target_off),
+		reloc_section = .Data,
+	})
+}
+
+@(private)
+ti_put_slice :: proc(m: ^Module_Builder, slot_off: int, target_off: int, length: int) {
+	ti_put_ptr(m, slot_off, target_off)
+	ti_put_u64(m.data[:], slot_off + 8, u64(length))
 }
 
 @(private)
@@ -6864,7 +6925,7 @@ ti_simple_compare :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> bool {
 }
 
 @(private)
-ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_vaddr: u64) -> int {
+ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID) -> int {
 	if existing, found := m.ti_offsets[tid]; found {
 		return existing
 	}
@@ -6875,6 +6936,12 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 	}
 	blob_size := types.size_of(tt, variant_id)
 	blob_align := types.align_of(tt, variant_id)
+	if blob_size < 48 {
+		// Variant structs embed the 48-byte Type_Info header; anything
+		// smaller has a broken layout and cannot hold header fields.
+		m.ti_offsets[tid] = -1
+		return -1
+	}
 	off := ti_alloc_data(m, blob_size, blob_align)
 	m.ti_offsets[tid] = off
 	// Header fields.
@@ -6896,14 +6963,32 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 			m2.data[base + foff] = v
 		}
 	}
+	put_field_ptr :: proc(m2: ^Module_Builder, base: int, struct_id: types.ID, name: string, target_off: int) {
+		foff := ti_field_off(&m2.program.types, struct_id, name)
+		if foff >= 0 {
+			ti_put_ptr(m2, base + foff, target_off)
+		}
+	}
+	put_field_slice :: proc(m2: ^Module_Builder, base: int, struct_id: types.ID, name: string, target_off: int, length: int) {
+		foff := ti_field_off(&m2.program.types, struct_id, name)
+		if foff >= 0 {
+			ti_put_slice(m2, base + foff, target_off, length)
+		}
+	}
+	ti_off_of :: proc(m2: ^Module_Builder, tid2: types.ID, ti_struct2: types.ID) -> int {
+		if tid2 == types.INVALID || tid2 == 0 {
+			return -1
+		}
+		return ti_alloc(m2, tid2, ti_struct2)
+	}
 	eff_tid := tid
 	is_named := types.is_distinct(tt, tid)
 	if is_named {
 		eff_tid = types.elem_of(tt, tid)
 	}
-	put_field_u64(m, off, variant_id, "size", u64(types.size_of(tt, tid)))
-	put_field_u64(m, off, variant_id, "align", u64(types.align_of(tt, tid)))
-	put_field_u64(m, off, variant_id, "id", u64(tid))
+	put_field_u64(m, off, ti_struct, "size", u64(types.size_of(tt, tid)))
+	put_field_u64(m, off, ti_struct, "align", u64(types.align_of(tt, tid)))
+	put_field_u64(m, off, ti_struct, "id", u64(tid))
 	flags: u32 = 0
 	comparable := true
 	kk := types.kind_of(tt, eff_tid)
@@ -6917,11 +7002,11 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 	if ti_simple_compare(tt, tid, 0) {
 		flags |= 2
 	}
-	put_field_u32(m, off, variant_id, "type_flags", flags)
+	put_field_u32(m, off, ti_struct, "type_flags", flags)
 	// Variant pointer + tag.
 	variant_off := ti_field_off(tt, ti_struct, "variant")
 	if variant_off >= 0 {
-		ti_put_u64(m.data[:], off + variant_off, data_vaddr + u64(off))
+		ti_put_ptr(m, off + variant_off, off)
 		union_id := types.INVALID
 		for f in types.struct_data(tt, ti_struct).fields {
 			if f.name == "variant" {
@@ -6931,28 +7016,13 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 		}
 		if types.kind_of(tt, union_id) == .Union {
 			udata := types.union_data(tt, union_id)
-			tag_index: u64 = 0
-			for v_id, vi in udata.variants {
-				if v_id == variant_id {
-					tag_index = u64(vi)
-					break
-				}
-			}
-			ti_put_u64(m.data[:], off + variant_off + udata.tag_offset, tag_index)
+			// odinc represents union tags as the variant's type ID.
+			variant_ptr := types.add_pointer(tt, variant_id)
+			ti_put_u64(m.data[:], off + variant_off + udata.tag_offset, u64(variant_ptr))
 		}
-	}
-	va_of :: proc(m2: ^Module_Builder, tid2: types.ID, ti_struct2: types.ID, dv: u64) -> u64 {
-		if tid2 == types.INVALID || tid2 == 0 {
-			return 0
-		}
-		o := ti_alloc(m2, tid2, ti_struct2, dv)
-		if o < 0 {
-			return 0
-		}
-		return dv + u64(o)
 	}
 	if is_named {
-		put_field_u64(m, off, variant_id, "base", va_of(m, eff_tid, ti_struct, data_vaddr))
+		put_field_ptr(m, off, variant_id, "base", ti_off_of(m, eff_tid, ti_struct))
 		if foff := ti_field_off(tt, variant_id, "name"); foff >= 0 {
 			full_name := types.name_of(tt, tid)
 			short_name := full_name
@@ -6966,14 +7036,13 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 			for b in short_name {
 				append(&m.data, u8(b))
 			}
-			ti_put_u64(m.data[:], off + foff, data_vaddr + u64(str_off))
-			ti_put_u64(m.data[:], off + foff + 8, u64(len(short_name)))
+			ti_put_slice(m, off + foff, str_off, len(short_name))
 		}
 		return off
 	}
 	if types.is_enum(tt, tid) {
 		base_tid := types.elem_of(tt, tid)
-		put_field_u64(m, off, variant_id, "base", va_of(m, base_tid, ti_struct, data_vaddr))
+		put_field_ptr(m, off, variant_id, "base", ti_off_of(m, base_tid, ti_struct))
 		names := m.program.enum_names[int(tid)] if m.program.enum_names != nil else nil
 		values := m.program.enum_values[int(tid)] if m.program.enum_values != nil else nil
 		if names != nil {
@@ -6983,22 +7052,14 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 				for b in nm {
 					append(&m.data, u8(b))
 				}
-				ti_put_u64(m.data[:], arr_off + ni * 16, data_vaddr + u64(str_off))
-				ti_put_u64(m.data[:], arr_off + ni * 16 + 8, u64(len(nm)))
+				ti_put_slice(m, arr_off + ni * 16, str_off, len(nm))
 			}
-			put_field_u64(m, off, variant_id, "names", data_vaddr + u64(arr_off))
-			// slice header len stored right after ptr field
-			if foff := ti_field_off(tt, variant_id, "names"); foff >= 0 {
-				ti_put_u64(m.data[:], off + foff + 8, u64(len(names)))
-			}
+			put_field_slice(m, off, variant_id, "names", arr_off, len(names))
 			varr_off := ti_alloc_data(m, len(values) * 8, 8)
 			for vv, vi in values {
 				ti_put_u64(m.data[:], varr_off + vi * 8, vv)
 			}
-			put_field_u64(m, off, variant_id, "values", data_vaddr + u64(varr_off))
-			if foff := ti_field_off(tt, variant_id, "values"); foff >= 0 {
-				ti_put_u64(m.data[:], off + foff + 8, u64(len(values)))
-			}
+			put_field_slice(m, off, variant_id, "values", varr_off, len(values))
 		}
 		return off
 	}
@@ -7013,29 +7074,29 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 		put_field_u8(m, off, variant_id, "encoding", 0)
 	case .Pointer, .Multi_Pointer:
 		elem_tid := types.elem_of(tt, tid)
-		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+		put_field_ptr(m, off, variant_id, "elem", ti_off_of(m, elem_tid, ti_struct))
 	case .Rawptr:
 	case .Array:
 		elem_tid := types.elem_of(tt, tid)
-		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+		put_field_ptr(m, off, variant_id, "elem", ti_off_of(m, elem_tid, ti_struct))
 		put_field_u64(m, off, variant_id, "elem_size", u64(types.size_of(tt, elem_tid)))
 		put_field_u64(m, off, variant_id, "count", u64(types.info_of(tt, tid).array_len))
 	case .Slice, .Dynamic:
 		elem_tid := types.elem_of(tt, tid)
-		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+		put_field_ptr(m, off, variant_id, "elem", ti_off_of(m, elem_tid, ti_struct))
 		put_field_u64(m, off, variant_id, "elem_size", u64(types.size_of(tt, elem_tid)))
 	case .Simd:
 		elem_tid := types.elem_of(tt, tid)
-		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+		put_field_ptr(m, off, variant_id, "elem", ti_off_of(m, elem_tid, ti_struct))
 		put_field_u64(m, off, variant_id, "elem_size", u64(types.size_of(tt, elem_tid)))
 		put_field_u64(m, off, variant_id, "count", u64(types.info_of(tt, tid).array_len))
 	case .Map:
 		minfo := types.info_of(tt, tid)
-		put_field_u64(m, off, variant_id, "key", va_of(m, minfo.key_elem, ti_struct, data_vaddr))
-		put_field_u64(m, off, variant_id, "value", va_of(m, minfo.elem, ti_struct, data_vaddr))
+		put_field_ptr(m, off, variant_id, "key", ti_off_of(m, minfo.key_elem, ti_struct))
+		put_field_ptr(m, off, variant_id, "value", ti_off_of(m, minfo.elem, ti_struct))
 	case .Bit_Set:
 		elem_tid := types.elem_of(tt, tid)
-		put_field_u64(m, off, variant_id, "elem", va_of(m, elem_tid, ti_struct, data_vaddr))
+		put_field_ptr(m, off, variant_id, "elem", ti_off_of(m, elem_tid, ti_struct))
 		bsz := types.size_of(tt, tid)
 		esz := types.size_of(tt, elem_tid)
 		if bsz != esz {
@@ -7045,7 +7106,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 			case 2: under_tid = types.U16
 			case 4: under_tid = types.U32
 			}
-			put_field_u64(m, off, variant_id, "underlying", va_of(m, under_tid, ti_struct, data_vaddr))
+			put_field_ptr(m, off, variant_id, "underlying", ti_off_of(m, under_tid, ti_struct))
 			put_field_u8(m, off, variant_id, "explicit_underlying", 1)
 		}
 		put_field_u64(m, off, variant_id, "lower", 0)
@@ -7076,23 +7137,22 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 		flags_off := ti_alloc_data(m, count, 1)
 		tags_off := ti_alloc_data(m, count * 16, 8)
 		for f, fi in data.fields {
-			ti_put_u64(m.data[:], types_off + fi * 8, va_of(m, f.type, ti_struct, data_vaddr))
+			ti_put_ptr(m, types_off + fi * 8, ti_off_of(m, f.type, ti_struct))
 			str_off := len(m.data)
 			for b in f.name {
 				append(&m.data, u8(b))
 			}
-			ti_put_u64(m.data[:], names_off + fi * 16, data_vaddr + u64(str_off))
-			ti_put_u64(m.data[:], names_off + fi * 16 + 8, u64(len(f.name)))
+			ti_put_slice(m, names_off + fi * 16, str_off, len(f.name))
 			ti_put_u64(m.data[:], offsets_off + fi * 8, u64(f.offset))
 			if f.is_using {
 				m.data[flags_off + fi] = 1
 			}
 		}
-		put_field_u64(m, off, variant_id, "types", data_vaddr + u64(types_off))
-		put_field_u64(m, off, variant_id, "names", data_vaddr + u64(names_off))
-		put_field_u64(m, off, variant_id, "offsets", data_vaddr + u64(offsets_off))
-		put_field_u64(m, off, variant_id, "field_flags", data_vaddr + u64(flags_off))
-		put_field_u64(m, off, variant_id, "tags", data_vaddr + u64(tags_off))
+		put_field_ptr(m, off, variant_id, "types", types_off)
+		put_field_ptr(m, off, variant_id, "names", names_off)
+		put_field_ptr(m, off, variant_id, "offsets", offsets_off)
+		put_field_ptr(m, off, variant_id, "field_flags", flags_off)
+		put_field_ptr(m, off, variant_id, "tags", tags_off)
 		put_field_u32(m, off, variant_id, "field_count", u32(count))
 		simple_all := true
 		raw_sum := 0
@@ -7117,55 +7177,56 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, data_va
 		udata := types.union_data(tt, tid)
 		varr_off := ti_alloc_data(m, len(udata.variants) * 8, 8)
 		for v_id, vi in udata.variants {
-			ti_put_u64(m.data[:], varr_off + vi * 8, va_of(m, v_id, ti_struct, data_vaddr))
+			ti_put_ptr(m, varr_off + vi * 8, ti_off_of(m, v_id, ti_struct))
 		}
-		put_field_u64(m, off, variant_id, "variants", data_vaddr + u64(varr_off))
-		if foff := ti_field_off(tt, variant_id, "variants"); foff >= 0 {
-			ti_put_u64(m.data[:], off + foff + 8, u64(len(udata.variants)))
-		}
+		put_field_slice(m, off, variant_id, "variants", varr_off, len(udata.variants))
 		put_field_u64(m, off, variant_id, "tag_offset", u64(udata.tag_offset))
-		put_field_u64(m, off, variant_id, "tag_type", va_of(m, types.I32, ti_struct, data_vaddr))
+		put_field_ptr(m, off, variant_id, "tag_type", ti_off_of(m, types.I32, ti_struct))
 	case .Procedure:
 		pd := types.proc_data(tt, tid)
-		params_off := ti_make_params_blob(m, ti_struct, pd.params[:], data_vaddr)
-		results_off := ti_make_params_blob(m, ti_struct, pd.returns[:], data_vaddr)
-		put_field_u64(m, off, variant_id, "params", data_vaddr + u64(params_off))
-		put_field_u64(m, off, variant_id, "results", data_vaddr + u64(results_off))
+		params_off := ti_make_params_blob(m, ti_struct, pd.params[:])
+		results_off := ti_make_params_blob(m, ti_struct, pd.returns[:])
+		put_field_ptr(m, off, variant_id, "params", params_off)
+		put_field_ptr(m, off, variant_id, "results", results_off)
 		put_field_u8(m, off, variant_id, "variadic", 1 if pd.is_variadic else 0)
 	}
 	return off
 }
 
 @(private)
-ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []types.ID, data_vaddr: u64) -> int {
+ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []types.ID) -> int {
 	tt := &m.program.types
 	params_struct := types.find_by_suffix(tt, "$Type_Info_Parameters")
 	if params_struct == types.INVALID {
-		return 0
+		return -1
 	}
 	blob_size := types.size_of(tt, params_struct)
 	off := ti_alloc_data(m, blob_size, types.align_of(tt, params_struct))
+	if foff := ti_field_off(tt, ti_struct, "size"); foff >= 0 {
+		ti_put_u64(m.data[:], off + foff, u64(blob_size))
+	}
+	if foff := ti_field_off(tt, ti_struct, "align"); foff >= 0 {
+		ti_put_u64(m.data[:], off + foff, u64(types.align_of(tt, params_struct)))
+	}
 	if foff := ti_field_off(tt, params_struct, "types"); foff >= 0 {
 		arr_off := ti_alloc_data(m, len(params) * 8, 8)
 		for p_tid, pi in params {
-			o := ti_alloc(m, p_tid, ti_struct, data_vaddr)
+			o := ti_alloc(m, p_tid, ti_struct)
 			if o >= 0 {
-				ti_put_u64(m.data[:], arr_off + pi * 8, data_vaddr + u64(o))
+				ti_put_ptr(m, arr_off + pi * 8, o)
 			}
 		}
-		ti_put_u64(m.data[:], off + foff, data_vaddr + u64(arr_off))
-		ti_put_u64(m.data[:], off + foff + 8, u64(len(params)))
+		ti_put_slice(m, off + foff, arr_off, len(params))
 	}
 	if foff := ti_field_off(tt, params_struct, "names"); foff >= 0 {
 		arr_off := ti_alloc_data(m, len(params) * 16, 8)
-		ti_put_u64(m.data[:], off + foff, data_vaddr + u64(arr_off))
-		ti_put_u64(m.data[:], off + foff + 8, u64(len(params)))
+		ti_put_slice(m, off + foff, arr_off, len(params))
 	}
-	variant_off := ti_field_off(tt, params_struct, "variant")
+	variant_off := ti_field_off(tt, ti_struct, "variant")
 	if variant_off >= 0 {
-		ti_put_u64(m.data[:], off + variant_off, data_vaddr + u64(off))
+		ti_put_ptr(m, off + variant_off, off)
 		union_id := types.INVALID
-		for f in types.struct_data(tt, params_struct).fields {
+		for f in types.struct_data(tt, ti_struct).fields {
 			if f.name == "variant" {
 				union_id = f.type
 				break
@@ -7173,12 +7234,8 @@ ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []t
 		}
 		if union_id != types.INVALID && types.kind_of(tt, union_id) == .Union {
 			udata := types.union_data(tt, union_id)
-			for v_id, vi in udata.variants {
-				if v_id == params_struct {
-					ti_put_u64(m.data[:], off + variant_off + udata.tag_offset, u64(vi))
-					break
-				}
-			}
+			variant_ptr := types.add_pointer(tt, params_struct)
+			ti_put_u64(m.data[:], off + variant_off + udata.tag_offset, u64(variant_ptr))
 		}
 	}
 	return off
@@ -7186,7 +7243,7 @@ ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []t
 
 @(private)
 emit_type_info_blobs :: proc(m: ^Module_Builder) {
-	if len(m.ti_fixups) == 0 {
+	if len(m.ti_fixups) == 0 && len(m.ti_table_relocs) == 0 {
 		return
 	}
 	m.ti_offsets = make(map[types.ID]int)
@@ -7196,9 +7253,26 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 	}
 	tt := &m.program.types
 	ti_struct := types.find_by_suffix(tt, "$Type_Info")
-	data_vaddr := ti_data_vaddr(m)
+	if len(m.ti_table_relocs) > 0 {
+		table_off := ti_alloc_data(m, len(tt.infos) * 8, 8)
+		for tid_i in 0 ..< len(tt.infos) {
+			if tid_i == 0 || tid_i == 1 {
+				continue
+			}
+			if types.kind_of(tt, types.ID(tid_i)) == .Context {
+				continue
+			}
+			off_ti := ti_alloc(m, types.ID(tid_i), ti_struct)
+			if off_ti >= 0 {
+				ti_put_ptr(m, table_off + tid_i * 8, off_ti)
+			}
+		}
+		for rel_idx in m.ti_table_relocs {
+			m.relocations[rel_idx].addend = i64(table_off) - 4
+		}
+	}
 	for fix in m.ti_fixups {
-		off := ti_alloc(m, fix.tid, ti_struct, data_vaddr)
+		off := ti_alloc(m, fix.tid, ti_struct)
 		if off >= 0 {
 			m.relocations[fix.reloc_index].addend = i64(off) - 4
 		}
