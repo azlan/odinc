@@ -419,7 +419,16 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					}
 				} else {
 					pos := peek(p).pos
-					if peek(p).kind == .Dot_Dot {
+					if peek(p).kind == .Ident && peek_next(p).kind == .Colon_Equals {
+						pname_tok2 := advance(p)
+						advance(p) // :=
+						dexpr4, dexpr4_ok := parse_expr(p, file)
+						if !dexpr4_ok {
+							delete(params)
+							return nil, false
+						}
+						append(&params, ast.Param{name = text_of(file, pname_tok2), name_pos = pname_tok2.pos, default_expr = dexpr4})
+					} else if peek(p).kind == .Dot_Dot {
 						advance(p)
 						if is_variadic {
 							fail(p, peek(p), "multiple variadic parameters are not allowed")
@@ -1865,6 +1874,7 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 	ud.pos = name_tok.pos
 	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return ud, false }
 	if _, kw_ok := expect(p, .Kw_Union); !kw_ok { return ud, false }
+	skip_directives(p)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ud, false }
 	variants := make([dynamic]^ast.Type_Expr, 0, 4)
 	for peek(p).kind != .RBrace {
@@ -2481,7 +2491,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		return new_stmt(p, .Block, tok.pos), true
 	}
 
-	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon && (p.tokens[p.at + 2].kind == .Kw_For || p.tokens[p.at + 2].kind == .Kw_Switch) {
+	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon && (p.tokens[p.at + 2].kind == .Kw_For || p.tokens[p.at + 2].kind == .Kw_Switch || p.tokens[p.at + 2].kind == .Kw_If) {
 		label_tok := advance(p)
 		advance(p) // ':'
 		inner, inner_ok := parse_stmt(p, file)
@@ -4236,6 +4246,19 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .Ident:
 		name_tok := advance(p)
+		if text_of(file, name_tok) == "map" && peek(p).kind == .LBracket {
+			// Rewind and parse as a type (map type used as a value argument).
+			p.at -= 1
+			te, te_ok := parse_type_expr(p, file)
+			if !te_ok {
+				return nil, false
+			}
+			type_node := new(ast.Expr)
+			type_node.kind = .Int_Literal
+			type_node.pos = te.pos
+			type_node.type_expr = te
+			return type_node, true
+		}
 		if peek(p).kind == .LBrace && !p.suppress_struct_literal && peek(p).line == name_tok.line {
 			args, arg_names, args_ok := parse_struct_literal_fields(p, file)
 			if !args_ok {
@@ -4418,6 +4441,10 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				advance(p)
 			}
 			default_expr, default_ok := parse_expr_nested(p, file)
+			_ = default_expr
+			if peek(p).kind == .Comma {
+				advance(p)
+			}
 			if !default_ok {
 				return nil, false
 			}

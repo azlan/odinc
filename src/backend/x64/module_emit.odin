@@ -4392,6 +4392,10 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 
 	case .If:
 		else_label := new_label(p)
+		after_label := new_label(p)
+		if stmt.label != "" {
+			append(&p.loops, Loop_Target{break_label = after_label, continue_label = -1, defer_mark = len(p.defers), is_switch = true, label = stmt.label})
+		}
 		emit_expr(p, stmt.cond)
 		test_r64_r64(e, .RAX, .RAX)
 		emit_jcc(p, .E, else_label)
@@ -4412,6 +4416,10 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			bind_label(p, end_label)
 		} else {
 			bind_label(p, else_label)
+		}
+		if stmt.label != "" {
+			resize(&p.loops, len(p.loops) - 1)
+			bind_label(p, after_label)
 		}
 
 	case .Switch:

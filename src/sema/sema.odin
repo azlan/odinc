@@ -2999,7 +2999,13 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		variadic_elem: types.ID = types.INVALID
 		variadic_index := -1
 		for &param in te.proc_params {
-			pt, pt_ok := resolve_type_expr(tt, param.type_expr, diags, label)
+			pt: types.ID = types.INVALID
+			pt_ok := true
+			if param.type_expr != nil {
+				pt, pt_ok = resolve_type_expr(tt, param.type_expr, diags, label)
+			} else if param.default_expr != nil {
+				pt, pt_ok = infer_default_param_type(tt, param.default_expr, diags, param.name_pos, param.name)
+			}
 			if !pt_ok || pt == types.INVALID || pt == types.VOID {
 				return types.INVALID, false
 			}
@@ -6332,7 +6338,12 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		}
 		s := new_stmt(c, .If, stmt.pos)
 		s.cond = cond
+		s.label = stmt.label
+		push_switch_label(c, stmt.label)
+		c.break_depth += 1
 		body, body_ok := check_block(c, stmt.body)
+		c.break_depth -= 1
+		pop_switch_label(c, stmt.label)
 		if !body_ok {
 			return nil, false
 		}

@@ -4344,6 +4344,21 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run labeled_if_break 42 'package main
+main :: proc() -> int {
+	x := 0
+	exponent: if true {
+		x = 40
+		if x == 40 {
+			break exponent
+		}
+		x = 0
+	}
+	x += 2
+	if x != 42 { return 1 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
