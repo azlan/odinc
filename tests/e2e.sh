@@ -3367,6 +3367,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run simd_vectors 42 'package main
+V4 :: #simd[4]f32
+addv :: proc(a, b: V4) -> V4 { return a + b }
+main :: proc() -> int {
+	a := #simd[4]f32{1, 2, 3, 4}
+	b := #simd[4]f32{10, 20, 30, 40}
+	c := a * b
+	arr := transmute([4]f32, c)
+	if int(arr[0]) != 10 || int(arr[1]) != 40 || int(arr[2]) != 90 || int(arr[3]) != 160 { return 1 }
+	d := addv(a, b)
+	darr := transmute([4]f32, d)
+	if int(darr[0]) != 11 || int(darr[3]) != 44 { return 2 }
+	if size_of(V4) != 16 || len(a) != 4 { return 3 }
+	e := -a
+	earr := transmute([4]f32, e)
+	if int(earr[0]) != -1 || int(earr[3]) != -4 { return 4 }
+	f := #simd[2]f64{1.5, 2.5}
+	farr := transmute([2]f64, f + f)
+	if farr[0] != 3.0 || farr[1] != 5.0 { return 5 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

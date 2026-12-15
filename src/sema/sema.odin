@@ -1460,6 +1460,26 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return true
 		}
 
+	case .Simd:
+		{
+			if e.kind != .Array_Literal {
+				diag.add(env.diags, e.pos, "aggregate global initializer must be a #simd literal")
+				return false
+			}
+			info := types.info_of(env.tt, expected)
+			if len(e.args) != info.array_len {
+				diag.add(env.diags, e.pos, "#simd literal expects %d element(s), got %d", info.array_len, len(e.args))
+				return false
+			}
+			elem_size := types.size_of(env.tt, info.elem)
+			for arg, i in e.args {
+				if !const_eval_aggregate_into(env, arg, info.elem, dst, base + i * elem_size, inits) {
+					return false
+				}
+			}
+			return true
+		}
+
 	case .Bit_Set:
 		{
 			val, val_ok := const_eval_expr(env, e, false)
@@ -1875,6 +1895,19 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		return types.add_bit_set(tt, elem, nbits), true
 	}
+	if te.kind == .Simd {
+		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_ok || elem == types.INVALID || elem == types.VOID {
+			return types.INVALID, false
+		}
+		lanes := te.array_len
+		size := types.size_of(tt, elem) * lanes
+		if lanes < 1 || (size != 16 && size != 32) {
+			diag.add(diags, te.pos, "unsupported #simd size %d bytes; expected 16 or 32 bytes", size)
+			return types.INVALID, false
+		}
+		return types.add_simd(tt, elem, lanes), true
+	}
 	if te.kind == .Procedure {
 		param_ids := make([dynamic]types.ID, 0, len(te.proc_params))
 		defer delete(param_ids)
@@ -1999,6 +2032,15 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	if types.kind_of(&c.program.types, want) == .Procedure && types.kind_of(&c.program.types, expr.type) == .Procedure && same_proc_signature(&c.program.types, expr.type, want) {
 		expr.type = want
 		return true
+	}
+	// Named/anonymous simd types with the same element and lanes are interchangeable.
+	if types.kind_of(&c.program.types, want) == .Simd && types.kind_of(&c.program.types, expr.type) == .Simd {
+		wi := types.info_of(&c.program.types, want)
+		ei := types.info_of(&c.program.types, expr.type)
+		if wi.elem == ei.elem && wi.array_len == ei.array_len {
+			expr.type = want
+			return true
+		}
 	}
 	// Boxing conversion to `any`: wrap the expression in a Conversion node.
 	if want == types.ANY && expr.type != types.ANY && expr.type != types.INVALID && expr.type != types.VOID {
@@ -2374,7 +2416,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			out.type = left.type
 		case .Neg:
-			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) {
+			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) && !(types.is_simd(&c.program.types, left.type) && types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type))) {
 				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
@@ -2449,7 +2491,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		case .Add, .Sub, .Mul, .Quo:
 			is_string_add := e.binary_op == .Add && left.type == types.STRING && right.type == types.STRING
 			is_complex_op := types.is_complex(&c.program.types, left.type) && left.type == right.type
-			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op) {
+			is_simd_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type))
+			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op && !is_simd_op) {
 				diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -2820,7 +2863,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if !arr_ok {
 			return nil
 		}
-		if types.kind_of(&c.program.types, arr_id) != .Array {
+		if types.kind_of(&c.program.types, arr_id) != .Array && types.kind_of(&c.program.types, arr_id) != .Simd {
 			diag.add(c.diags, e.pos, "array literal requires an array type, got %s", type_name(&c.program.types, arr_id))
 			return nil
 		}
@@ -3106,7 +3149,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
 			valid_k := proc(k: types.Kind) -> bool {
-				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid
+				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd
 			}
 			if !valid_k(ak) || !valid_k(tk) {
 				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
@@ -3206,7 +3249,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
-			if arg_kind == .Array {
+			if arg_kind == .Array || arg_kind == .Simd {
 				out := new_expr(c)
 				out.kind = .Int_Literal
 				out.type = types.INT
@@ -3235,7 +3278,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
-			if arg_kind == .Array {
+			if arg_kind == .Array || arg_kind == .Simd {
 				out := new_expr(c)
 				out.kind = .Int_Literal
 				out.type = types.INT
@@ -4450,6 +4493,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			valid = false
 		}
 	}
+	for &sd in file.simd_types {
+		if !register_top_name(&names, sd.name, sd.name_pos, diags) {
+			valid = false
+		}
+	}
 	for &ud in file.unions {
 		if !register_top_name(&names, ud.name, ud.name_pos, diags) {
 			valid = false
@@ -4504,6 +4552,15 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 		binfo := types.info_of(&program.types, bt)
 		types.add_named_bit_set(&program.types, bd.name, binfo.elem, binfo.array_len)
+	}
+	for &sd in file.simd_types {
+		st, st_ok := resolve_type_expr(&program.types, sd.type_expr, diags, "simd type")
+		if !st_ok || st == types.INVALID || types.kind_of(&program.types, st) != .Simd {
+			valid = false
+			continue
+		}
+		sinfo := types.info_of(&program.types, st)
+		types.add_named_simd(&program.types, sd.name, sinfo.elem, sinfo.array_len)
 	}
 	for &dd in file.distincts {
 		ut, ut_ok := resolve_type_expr(&program.types, dd.underlying, diags, "distinct underlying type")

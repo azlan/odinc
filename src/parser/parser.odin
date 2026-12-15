@@ -106,6 +106,35 @@ is_grouped_param_start :: proc(p: ^Parser) -> bool {
 
 @(private)
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
+	if peek(p).kind == .Hash {
+		tok := advance(p)
+		simd_tok, simd_ok := expect(p, .Ident)
+		if !simd_ok {
+			return nil, false
+		}
+		if text_of(file, simd_tok) != "simd" {
+			fail(p, simd_tok, "expected 'simd' after '#'")
+			return nil, false
+		}
+		if _, lb_ok := expect(p, .LBracket); !lb_ok {
+			return nil, false
+		}
+		len_tok, len_ok := expect(p, .Int_Lit)
+		if !len_ok {
+			return nil, false
+		}
+		if _, rb_ok := expect(p, .RBracket); !rb_ok {
+			return nil, false
+		}
+		elem, elem_ok := parse_type_expr(p, file)
+		if !elem_ok {
+			return nil, false
+		}
+		node := new_type_expr(p, .Simd, tok.pos)
+		node.elem = elem
+		node.array_len = int(len_tok.int_value)
+		return node, true
+	}
 	if peek(p).kind == .Ident && text_of(file, peek(p)) == "bit_set" && peek_next(p).kind == .LBracket {
 		tok := advance(p)
 		advance(p) // [
@@ -531,10 +560,11 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	proc_types := make([dynamic]ast.Proc_Type_Decl, 0, 4)
 	unions := make([dynamic]ast.Union_Decl, 0, 4)
 	bit_sets := make([dynamic]ast.Bit_Set_Decl, 0, 4)
+	simd_types := make([dynamic]ast.Simd_Decl, 0, 4)
 	foreign_libs := make([dynamic]ast.Foreign_Lib, 0, 4)
 	imports := make([dynamic]ast.Import_Decl, 0, 4)
 
-	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, distincts: ^[dynamic]ast.Distinct_Decl, proc_types: ^[dynamic]ast.Proc_Type_Decl, unions: ^[dynamic]ast.Union_Decl, bit_sets: ^[dynamic]ast.Bit_Set_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
+	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, distincts: ^[dynamic]ast.Distinct_Decl, proc_types: ^[dynamic]ast.Proc_Type_Decl, unions: ^[dynamic]ast.Union_Decl, bit_sets: ^[dynamic]ast.Bit_Set_Decl, simd_types: ^[dynamic]ast.Simd_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
 		f.procs = procs[:]
 		f.consts = consts[:]
 		f.globals = globals[:]
@@ -544,6 +574,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 		f.proc_types = proc_types[:]
 		f.unions = unions[:]
 		f.bit_sets = bit_sets[:]
+		f.simd_types = simd_types[:]
 		f.foreign_libs = foreign_libs[:]
 		f.imports = imports[:]
 		f.stmts_owned = p.owned_stmts[:]
@@ -553,12 +584,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if _, pkg_ok := expect(&p, .Kw_Package); !pkg_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &bit_sets, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &bit_sets, &simd_types, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	name_tok, name_ok := expect(&p, .Ident)
 	if !name_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &bit_sets, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &bit_sets, &simd_types, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.package_name = text_of(file, name_tok)
@@ -680,6 +711,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 					break
 				}
 				append(&enums, ed)
+			} else if third.kind == .Hash {
+				sd2, sd2_ok := parse_simd_decl(&p, file)
+				if !sd2_ok {
+					break
+				}
+				append(&simd_types, sd2)
 			} else if third.kind == .Ident && text_of(file, third) == "bit_set" {
 				bd, bd_ok := parse_bit_set_decl(&p, file)
 				if !bd_ok {
@@ -722,7 +759,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if p.failed {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &bit_sets, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &proc_types, &unions, &bit_sets, &simd_types, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.procs = procs[:]
@@ -734,6 +771,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	f.proc_types = proc_types[:]
 	f.unions = unions[:]
 	f.bit_sets = bit_sets[:]
+	f.simd_types = simd_types[:]
 	f.foreign_libs = foreign_libs[:]
 	f.imports = imports[:]
 	f.stmts_owned = p.owned_stmts[:]
@@ -1013,6 +1051,19 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 	ud.variants = variants[:]
 	ud.end_pos = end_tok.pos
 	return ud, true
+}
+
+@(private)
+parse_simd_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Simd_Decl, ok: bool) {
+	name_tok := advance(p)
+	sd.name = text_of(file, name_tok)
+	sd.name_pos = name_tok.pos
+	sd.pos = name_tok.pos
+	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return sd, false }
+	te, te_ok := parse_type_expr(p, file)
+	if !te_ok { return sd, false }
+	sd.type_expr = te
+	return sd, true
 }
 
 @(private)
@@ -2215,7 +2266,7 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 	args := make([dynamic]^ast.Expr, 0, 2)
 	if peek(p).kind != .RParen {
 		first_kind := peek(p).kind
-		if first_kind == .Ident || first_kind == .Caret || first_kind == .LBracket || first_kind == .Kw_Proc {
+		if first_kind == .Ident || first_kind == .Caret || first_kind == .LBracket || first_kind == .Kw_Proc || first_kind == .Hash {
 			te, te_ok := parse_type_expr(p, file)
 			if !te_ok {
 				delete(args)
@@ -2681,6 +2732,20 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			return nil, false
 		}
 		return expr, true
+
+	case .Hash:
+		start_tok := peek(p)
+		te, te_ok := parse_type_expr(p, file)
+		if !te_ok {
+			return nil, false
+		}
+		args, args_ok := parse_brace_expr_list(p, file)
+		if !args_ok {
+			return nil, false
+		}
+		node := new(ast.Expr)
+		node^ = ast.Expr{kind = .Array_Literal, pos = start_tok.pos, type_expr = te, args = args}
+		return node, true
 
 	case .LBracket:
 		start_tok := peek(p)

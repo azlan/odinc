@@ -35,6 +35,7 @@ Token_Kind :: enum {
 	Kw_When,
 	Kw_Union,
 	Kw_In,
+	Hash,
 
 	LParen,
 	RParen,
@@ -123,6 +124,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Kw_When:        return "'when'"
 	case .Kw_Union:       return "'union'"
 	case .Kw_In:          return "'in'"
+	case .Hash:           return "'#'"
 	case .LParen:         return "'('"
 	case .RParen:         return "')'"
 	case .LBrace:         return "'{'"
@@ -389,6 +391,7 @@ scan_token :: proc(l: ^Lexer) -> Token {
 	case '^': kind = .Caret
 	case '!': kind = .Bang
 	case '~': kind = .Tilde
+	case '#': kind = .Hash
 	case '<': kind = .Lt
 	case '>': kind = .Gt
 	}

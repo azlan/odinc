@@ -569,6 +569,23 @@ and_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 4, dst, imm)
 }
 
+movups_xmm_m128 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
+	emit_sse_mem(e, 0, 0x10, u8(dst), base, disp, false)
+}
+
+movups_m128_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
+	emit_sse_mem(e, 0, 0x11, u8(src), base, disp, false)
+}
+
+addps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x58, u8(dst), u8(src), false) }
+subps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x5C, u8(dst), u8(src), false) }
+mulps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x59, u8(dst), u8(src), false) }
+divps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x5E, u8(dst), u8(src), false) }
+addpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x58, u8(dst), u8(src), false) }
+subpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x5C, u8(dst), u8(src), false) }
+mulpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x59, u8(dst), u8(src), false) }
+divpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x5E, u8(dst), u8(src), false) }
+
 syscall :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x05) }
 ret     :: proc(e: ^Emitter) { append(&e.code, 0xC3) }
 nop     :: proc(e: ^Emitter) { append(&e.code, 0x90) }

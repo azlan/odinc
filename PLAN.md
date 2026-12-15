@@ -138,7 +138,8 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   switch init statements, using statements, or_return/or_break/or_continue/or_else,
   blank identifiers, typeid/typeid_of, rawptr, and loader rejection of unresolved
   symbols.
-- Temporary limitations: SSE/SIMD vectors are not implemented yet; array literals
+- Temporary limitations: SIMD comparisons/swizzles and foreign SIMD ABI are not
+  implemented yet (internal eightbyte-split allocation is used); array literals
   are positional; slice global bases must be global arrays (not locals/slices) with
   compile-time bounds; pointer initializers must be `&` global lvalues; string
   concatenation allocations use raw `mmap` with no deallocation and no mmap failure

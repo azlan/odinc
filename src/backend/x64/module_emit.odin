@@ -202,7 +202,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		mov_r32_r32(e, .RAX, .RAX)
 	case .Int, .I64, .U64, .Typeid, .Rawptr:
 		// Already represented in a full 64-bit register word.
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd:
 	}
 }
 
@@ -223,7 +223,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd:
 		unreachable()
 	}
 }
@@ -260,7 +260,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd:
 		unreachable()
 	}
 }
@@ -685,6 +685,20 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 	case .Complex128:
 		mark_eightbyte_class(classes, base, .SSE)
 		mark_eightbyte_class(classes, base + 8, .SSE)
+	case .Simd:
+		{
+			sz := types.size_of(tt, id)
+			words := (sz + 7) / 8
+			if words > 2 {
+				words = 2
+			}
+			if words < 1 {
+				words = 1
+			}
+			for w in 0 ..< words {
+				mark_eightbyte_class(classes, base + w * 8, .SSE)
+			}
+		}
 	case .String, .Slice, .Any:
 		mark_eightbyte_class(classes, base, .Integer)
 		mark_eightbyte_class(classes, base + 8, .Integer)
@@ -730,7 +744,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	reg_used := 0
 	xmm_used := 0
 	ret_kind := types.kind_of(tt, return_type)
-	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128) && types.size_of(tt, return_type) > 16
+	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd) && types.size_of(tt, return_type) > 16
 	if multi_return || uses_sret {
 		reg_used = 1
 	}
@@ -750,7 +764,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 2, size = 16}
 				stack_bytes = off + 16
 			}
-		} else if k == .Struct || k == .Array || k == .Union || k == .Complex64 || k == .Complex128 {
+		} else if k == .Struct || k == .Array || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd {
 			if size > 16 {
 				off := align_up_int(stack_bytes, 8)
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = (size + 7) / 8, size = size}
@@ -938,7 +952,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			} else {
 				movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
 			}
-		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 {
+		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd {
 			temp := alloc_temp(p, size)
 			stage_offsets[i] = temp
 			lea_r64_m64(e, .RCX, .RBP, -i32(temp))
@@ -967,7 +981,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		src_disp := -i32(stage_offsets[i])
 		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
-		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 {
+		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
 		} else {
 			mov_r64_m64(e, .RAX, .RBP, src_disp)
@@ -992,7 +1006,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			continue
 		}
 		arg_kind := types.kind_of(tt, arg_types[i])
-		if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 {
+		if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd {
 			for w in 0 ..< loc.words {
 				if loc.word_is_float[w] {
 					mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
@@ -1081,7 +1095,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		mov_m64_r64(e, .RCX, 0, .RAX)
 		mov_m64_r64(e, .RCX, 8, .RDX)
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 {
+	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd {
 		size := types.size_of(tt, ret_type)
 		classes, words := classify_aggregate(tt, ret_type)
 		temp_off := alloc_temp(p, size)
@@ -1771,6 +1785,45 @@ emit_complex_arith :: proc(e: ^Emitter, op: checked.Binary_Op, is128: bool, dst,
 }
 
 @(private)
+emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	elem_kind := types.kind_of(tt, types.elem_of(tt, expr.left.type))
+	is64 := elem_kind == .F64
+	size := types.size_of(tt, expr.left.type)
+	emit_expr(p, expr.left)
+	push_rax(p)
+	emit_expr(p, expr.right)
+	mov_r64_r64(e, .R9, .RAX)
+	pop_reg(p, .R8)
+	temp_off := alloc_temp(p, size)
+	lea_r64_m64(e, .R10, .RBP, -i32(temp_off))
+	for off := 0; off < size; off += 16 {
+		movups_xmm_m128(e, .XMM0, .R8, i32(off))
+		movups_xmm_m128(e, .XMM1, .R9, i32(off))
+		if is64 {
+			#partial switch expr.binary_op {
+			case .Add: addpd_xmm_xmm(e, .XMM0, .XMM1)
+			case .Sub: subpd_xmm_xmm(e, .XMM0, .XMM1)
+			case .Mul: mulpd_xmm_xmm(e, .XMM0, .XMM1)
+			case .Quo: divpd_xmm_xmm(e, .XMM0, .XMM1)
+			case:
+			}
+		} else {
+			#partial switch expr.binary_op {
+			case .Add: addps_xmm_xmm(e, .XMM0, .XMM1)
+			case .Sub: subps_xmm_xmm(e, .XMM0, .XMM1)
+			case .Mul: mulps_xmm_xmm(e, .XMM0, .XMM1)
+			case .Quo: divps_xmm_xmm(e, .XMM0, .XMM1)
+			case:
+			}
+		}
+		movups_m128_xmm(e, .R10, i32(off), .XMM0)
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+}
+
+@(private)
 emit_complex_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -2014,7 +2067,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd:
 		unreachable()
 	}
 }
@@ -2150,7 +2203,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RCX, 0, .RAX)
 			mov_m64_r64(e, .RCX, 8, .RAX)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union, .Bit_Set, .Complex64, .Complex128:
+		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid, .Union, .Bit_Set, .Complex64, .Complex128, .Simd:
 			ud2(e)
 		}
 
@@ -2476,6 +2529,32 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				emit_mask_bits(p, expr.type)
 			}
 		case .Neg:
+			if types.is_simd(&p.m.program.types, expr.left.type) {
+				tt := &p.m.program.types
+				elem_kind := types.kind_of(tt, types.elem_of(tt, expr.left.type))
+				is64 := elem_kind == .F64
+				comp_size := 8 if is64 else 4
+				size := types.size_of(tt, expr.left.type)
+				temp_off := alloc_temp(p, size)
+				lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+				for off := 0; off < size; off += comp_size {
+					emit_load_complex_part(e, is64, .XMM0, .RAX, i32(off))
+					if is64 {
+						movq_r64_xmm(e, .RDX, .XMM0)
+						mov_r64_imm64(e, .R8, 0x8000000000000000)
+						xor_r64_r64(e, .RDX, .R8)
+						movq_xmm_r64(e, .XMM0, .RDX)
+					} else {
+						movd_r32_xmm(e, .RDX, .XMM0)
+						mov_r32_imm32(e, .R8, 0x80000000)
+						xor_r32_r32(e, .RDX, .R8)
+						movd_xmm_r32(e, .XMM0, .RDX)
+					}
+					emit_store_complex_part(e, is64, .RCX, i32(off), .XMM0)
+				}
+				lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+				break
+			}
 			if types.is_complex(&p.m.program.types, expr.left.type) {
 				is128 := types.kind_of(&p.m.program.types, expr.left.type) == .Complex128
 				comp_size := 8 if is128 else 4
@@ -2563,6 +2642,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_load_value_from_rbp(p, expr.right.type, -i32(temp_off))
 			shr_r64_cl(e, .RAX)
 			and_r64_imm32(e, .RAX, 1)
+			break
+		}
+		if types.is_simd(&p.m.program.types, expr.left.type) {
+			emit_simd_binary(p, expr)
 			break
 		}
 		if types.is_complex(&p.m.program.types, expr.left.type) {
@@ -2996,7 +3079,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_defers_above(p, 0)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
-			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 {
+			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd {
 				size := types.size_of(&p.m.program.types, p.return_type)
 				if size > 16 {
 					// Hidden result pointer was passed in rdi; copy into it before
@@ -3263,7 +3346,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// result-buffer pointer in rdi occupying the first integer argument slot.
 	multi_return := len(pd.returns) > 1
 	ret_kind := types.kind_of(&m.program.types, pd.return_type)
-	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128) && types.size_of(&m.program.types, pd.return_type) > 16
+	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd) && types.size_of(&m.program.types, pd.return_type) > 16
 	sret_offset := 0
 	if uses_sret {
 		start := align_up_int(frame_used, 8)
@@ -3335,7 +3418,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 				} else {
 					movsd_m64_xmm(&m.e, .RBP, disp, xmm)
 				}
-			} else if pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 {
+			} else if pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd {
 				for w in 0 ..< loc.words {
 					if loc.word_is_float[w] {
 						movq_r64_xmm(&m.e, .RAX, Xmm(u8(loc.word_reg[w])))
@@ -3344,7 +3427,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 						mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 					}
 				}
-			} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 {
+			} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd {
 				for w in 0 ..< loc.words {
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}
@@ -3361,7 +3444,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			} else if pkind == .F64 {
 				movsd_xmm_m64(&m.e, .XMM0, .RBP, stack_disp)
 				movsd_m64_xmm(&m.e, .RBP, disp, .XMM0)
-			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 {
+			} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd {
 				emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 			} else {
 				// Scalar stack argument: load the full 8-byte ABI slot, then store

@@ -28,7 +28,7 @@ COMPLEX64 :: ID(19)
 COMPLEX128 :: ID(20)
 FIRST_DYNAMIC :: ID(21)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128 }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd }
 
 Info :: struct {
 	kind: Kind,
@@ -155,7 +155,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -220,7 +220,7 @@ is_float :: proc(t: ^Table, id: ID) -> bool {
 
 find_named :: proc(t: ^Table, name: string) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if (t.infos[i].kind == .Struct || t.infos[i].kind == .Union || t.infos[i].kind == .Bit_Set || t.infos[i].is_enum || t.infos[i].is_distinct || (t.infos[i].kind == .Procedure && t.infos[i].name != "proc")) && t.infos[i].name == name {
+		if (t.infos[i].kind == .Struct || t.infos[i].kind == .Union || t.infos[i].kind == .Bit_Set || t.infos[i].kind == .Simd || t.infos[i].is_enum || t.infos[i].is_distinct || (t.infos[i].kind == .Procedure && t.infos[i].name != "proc")) && t.infos[i].name == name {
 			return ID(i)
 		}
 	}
@@ -483,6 +483,45 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int) -> ID {
 		align = size,
 		elem = elem,
 		array_len = nbits,
+		name = owned_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+is_simd :: proc(t: ^Table, id: ID) -> bool {
+	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Simd
+}
+
+add_simd :: proc(t: ^Table, elem: ID, lanes: int) -> ID {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
+		if t.infos[i].kind == .Simd && t.infos[i].elem == elem && t.infos[i].array_len == lanes && t.infos[i].name == "#simd" {
+			return ID(i)
+		}
+	}
+	size := info_of(t, elem).size * lanes
+	append(&t.infos, Info{
+		kind = .Simd,
+		size = size,
+		align = size,
+		elem = elem,
+		array_len = lanes,
+		name = "#simd",
+	})
+	return ID(len(t.infos) - 1)
+}
+
+add_named_simd :: proc(t: ^Table, name: string, elem: ID, lanes: int) -> ID {
+	name_copy := make([]u8, len(name))
+	copy(name_copy, name)
+	owned_name := string(name_copy)
+	size := info_of(t, elem).size * lanes
+	append(&t.infos, Info{
+		kind = .Simd,
+		size = size,
+		align = size,
+		elem = elem,
+		array_len = lanes,
 		name = owned_name,
 		owns_name = true,
 	})

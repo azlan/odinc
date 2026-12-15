@@ -618,6 +618,9 @@ build_symbols :: proc(ctx: ^Load_Context) {
 			for bd in f.bit_sets {
 				register_symbol(ctx, i, bd.name)
 			}
+			for sd in f.simd_types {
+				register_symbol(ctx, i, sd.name)
+			}
 		}
 	}
 }
@@ -676,6 +679,11 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 			for &bd in f.bit_sets {
 				if mangled, ok := pkg.symbols[bd.name]; ok {
 					bd.name = mangled
+				}
+			}
+			for &sd in f.simd_types {
+				if mangled, ok := pkg.symbols[sd.name]; ok {
+					sd.name = mangled
 				}
 			}
 		}
@@ -737,6 +745,9 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 	}
 	for &bd in f.bit_sets {
 		rewrite_type(ctx, pkg_index, bd.type_expr, loc)
+	}
+	for &sd in f.simd_types {
+		rewrite_type(ctx, pkg_index, sd.type_expr, loc)
 	}
 }
 
@@ -888,6 +899,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	total_proc_types := len(main.proc_types)
 	total_unions := len(main.unions)
 	total_bit_sets := len(main.bit_sets)
+	total_simd_types := len(main.simd_types)
 	total_foreign := len(main.foreign_libs)
 	total_imports := len(main.imports)
 	total_stmts := len(main.stmts_owned)
@@ -908,6 +920,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 			total_proc_types += len(f.proc_types)
 			total_unions += len(f.unions)
 			total_bit_sets += len(f.bit_sets)
+			total_simd_types += len(f.simd_types)
 			total_foreign += len(f.foreign_libs)
 			total_imports += len(f.imports)
 			total_stmts += len(f.stmts_owned)
@@ -925,6 +938,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	new_proc_types := make([]ast.Proc_Type_Decl, total_proc_types)
 	new_unions := make([]ast.Union_Decl, total_unions)
 	new_bit_sets := make([]ast.Bit_Set_Decl, total_bit_sets)
+	new_simd_types := make([]ast.Simd_Decl, total_simd_types)
 	new_foreign := make([]ast.Foreign_Lib, total_foreign)
 	new_imports := make([]ast.Import_Decl, total_imports)
 	new_stmts := make([]^ast.Stmt, total_stmts)
@@ -940,6 +954,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	pti := 0
 	ui := 0
 	bsi := 0
+	sdi := 0
 	fi := 0
 	ii := 0
 	stmi := 0
@@ -981,6 +996,10 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	for bd in main.bit_sets {
 		new_bit_sets[bsi] = bd
 		bsi += 1
+	}
+	for sd in main.simd_types {
+		new_simd_types[sdi] = sd
+		sdi += 1
 	}
 	for fl in main.foreign_libs {
 		new_foreign[fi] = fl
@@ -1044,6 +1063,10 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 				new_bit_sets[bsi] = bd
 				bsi += 1
 			}
+			for sd in f.simd_types {
+				new_simd_types[sdi] = sd
+				sdi += 1
+			}
 			for fl in f.foreign_libs {
 				new_foreign[fi] = fl
 				fi += 1
@@ -1094,6 +1117,9 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	if main.bit_sets != nil {
 		delete(main.bit_sets)
 	}
+	if main.simd_types != nil {
+		delete(main.simd_types)
+	}
 	if main.foreign_libs != nil {
 		delete(main.foreign_libs)
 	}
@@ -1119,6 +1145,7 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 	main.proc_types = new_proc_types
 	main.unions = new_unions
 	main.bit_sets = new_bit_sets
+	main.simd_types = new_simd_types
 	main.foreign_libs = new_foreign
 	main.imports = new_imports
 	main.stmts_owned = new_stmts
@@ -1167,6 +1194,10 @@ merge_into_main :: proc(ctx: ^Load_Context) {
 			if f.bit_sets != nil {
 				delete(f.bit_sets)
 				f.bit_sets = nil
+			}
+			if f.simd_types != nil {
+				delete(f.simd_types)
+				f.simd_types = nil
 			}
 			if f.foreign_libs != nil {
 				delete(f.foreign_libs)
