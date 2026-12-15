@@ -1319,6 +1319,12 @@ emit_compound_op :: proc(e: ^Emitter, op: checked.Assign_Op, kind: types.Kind) {
 			shr_r64_cl(e, .RAX)
 		}
 		emit_normalize_rax(e, kind)
+	case .LAnd:
+		and_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
+	case .LOr:
+		or_r64_r64(e, .RAX, .RCX)
+		emit_normalize_rax(e, kind)
 	case .Or:
 		or_r64_r64(e, .RAX, .RCX)
 		emit_normalize_rax(e, kind)
@@ -4223,6 +4229,21 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				pop_reg(p, .RCX) // target address
 			}
 			emit_store_float_at_reg(e, lhs_kind, .RCX, 0)
+		} else if (stmt.assign_op == .LAnd || stmt.assign_op == .LOr) && types.kind_of(&p.m.program.types, stmt.lhs.type) == .Bool {
+			emit_lvalue_addr(p, stmt.lhs)
+			push_rax(p)
+			emit_load_at_rax(p, stmt.lhs.type)
+			test_r64_r64(e, .RAX, .RAX)
+			skip_label := new_label(p)
+			if stmt.assign_op == .LAnd {
+				emit_jcc(p, .E, skip_label)
+			} else {
+				emit_jcc(p, .NE, skip_label)
+			}
+			emit_expr(p, stmt.expr)
+			bind_label(p, skip_label)
+			pop_reg(p, .RCX)
+			mov_m8_r64(e, .RCX, 0, .RAX)
 		} else {
 			emit_lvalue_addr(p, stmt.lhs)
 			push_rax(p)

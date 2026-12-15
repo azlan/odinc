@@ -4173,6 +4173,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run logical_compound_assign 42 'package main
+calls := 0
+side :: proc() -> bool { calls += 1; return true }
+main :: proc() -> int {
+	b := true
+	b &&= side()
+	if calls != 1 { return 1 }
+	b = false
+	b &&= side()
+	if calls != 1 { return 2 }
+	if b { return 3 }
+	b ||= side()
+	if calls != 2 { return 4 }
+	if !b { return 5 }
+	b ||= side()
+	if calls != 2 { return 6 }
+	b = true
+	b &&= false
+	if b { return 7 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

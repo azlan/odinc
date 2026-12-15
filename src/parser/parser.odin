@@ -754,7 +754,7 @@ parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param
 is_assignment_token :: proc(kind: lexer.Token_Kind) -> bool {
 	#partial switch kind {
 	case .Assign, .Plus_Equals, .Minus_Equals, .Star_Equals, .Slash_Equals, .Percent_Equals,
-	     .Amp_Equals, .Pipe_Equals, .Caret_Equals, .Amp_Tilde_Equals, .Lt_Lt_Equals, .Gt_Gt_Equals:
+	     .Amp_Equals, .Pipe_Equals, .Caret_Equals, .Amp_Tilde_Equals, .Lt_Lt_Equals, .Gt_Gt_Equals, .AndAnd_Equals, .OrOr_Equals:
 		return true
 	}
 	return false
@@ -773,6 +773,8 @@ assign_op_from_token :: proc(kind: lexer.Token_Kind) -> (ast.Assign_Op, bool) {
 	case .Amp_Tilde_Equals: return .AndNot, true
 	case .Lt_Lt_Equals: return .Shl, true
 	case .Gt_Gt_Equals: return .Shr, true
+	case .AndAnd_Equals: return .LAnd, true
+	case .OrOr_Equals: return .LOr, true
 	case .Pipe_Equals:    return .Or, true
 	case .Caret_Equals:   return .Xor, true
 	}

@@ -91,6 +91,8 @@ Token_Kind :: enum {
 	Gt_Gt,
 	Lt_Lt_Equals,
 	Gt_Gt_Equals,
+	AndAnd_Equals,
+	OrOr_Equals,
 }
 
 Token :: struct {
@@ -182,6 +184,8 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Gt_Gt:          return "'>>'"
 	case .Lt_Lt_Equals:   return "'<<='"
 	case .Gt_Gt_Equals:   return "'>>='"
+	case .AndAnd_Equals:  return "'&&='"
+	case .OrOr_Equals:    return "'||='"
 	case .Pipe_Equals:    return "'|='"
 	case .Caret_Equals:   return "'^='"
 	}
@@ -256,6 +260,13 @@ skip_trivia :: proc(l: ^Lexer) {
 		if c == '\n' {
 			l.line += 1
 			l.pos += 1
+			continue
+		}
+		if c == '#' && l.pos + 1 < len(text) && text[l.pos + 1] == '+' {
+			l.pos += 2
+			for l.pos < len(text) && text[l.pos] != '\n' {
+				l.pos += 1
+			}
 			continue
 		}
 		if c == '/' && l.pos + 1 < len(text) && text[l.pos + 1] == '/' {
@@ -346,6 +357,10 @@ scan_token :: proc(l: ^Lexer) -> Token {
 		return scan_char(l)
 	}
 
+	if (c == '&' || c == '|') && l.pos + 2 < len(text) && text[l.pos + 1] == c && text[l.pos + 2] == '=' {
+		l.pos += 3
+		return Token{kind = .AndAnd_Equals if c == '&' else .OrOr_Equals, pos = start, end = l.pos}
+	}
 	if (c == '<' || c == '>') && l.pos + 2 < len(text) && text[l.pos + 1] == c && text[l.pos + 2] == '=' {
 		l.pos += 3
 		return Token{kind = .Lt_Lt_Equals if c == '<' else .Gt_Gt_Equals, pos = start, end = l.pos}
