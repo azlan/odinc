@@ -1566,6 +1566,7 @@ Checker :: struct {
 	program: ^checked.Program,
 	procedure: ^checked.Procedure,
 	procedure_index: int,
+	iter_counter: int,
 	templates: ^[dynamic]Generic_Template,
 	instantiations: ^[dynamic]Instantiation,
 	const_env: ^Const_Env,
@@ -3188,6 +3189,9 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return nil
 		}
 		base_kind := types.kind_of(&c.program.types, base.type)
+		if base_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) == .Array {
+			base_kind = .Array
+		}
 		if base_kind != .Array && base_kind != .Slice && base_kind != .String && base_kind != .Multi_Pointer && base_kind != .Dynamic {
 			diag.add(c.diags, e.pos, "indexing requires an array, slice, string, or multi-pointer, got %s", type_name(&c.program.types, base.type))
 			return nil
@@ -3205,7 +3209,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.pos = e.pos
 		out.left = base
 		out.right = index
-		out.type = types.elem_of(&c.program.types, base.type)
+		if types.kind_of(&c.program.types, base.type) == .Pointer {
+			out.type = types.elem_of(&c.program.types, types.elem_of(&c.program.types, base.type))
+		} else {
+			out.type = types.elem_of(&c.program.types, base.type)
+		}
 		return out
 
 	case .Slice_Expr:
@@ -4267,6 +4275,53 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 }
 
 @(private)
+synth_ident :: proc(name: string, pos: int) -> ^ast.Expr {
+	e := new(ast.Expr)
+	e.kind = .Ident
+	e.pos = pos
+	e.name = name
+	return e
+}
+
+synth_int :: proc(v: u64, pos: int) -> ^ast.Expr {
+	e := new(ast.Expr)
+	e.kind = .Int_Literal
+	e.pos = pos
+	e.int_value = v
+	return e
+}
+
+synth_stmt :: proc(kind: ast.Stmt_Kind, pos: int) -> ^ast.Stmt {
+	st := new(ast.Stmt)
+	st.kind = kind
+	st.pos = pos
+	return st
+}
+
+synth_name :: proc(prefix: string, n: int) -> string {
+	buf := make([dynamic]u8, 0, len(prefix) + 8)
+	for i in 0 ..< len(prefix) {
+		append(&buf, prefix[i])
+	}
+	if n == 0 {
+		append(&buf, '0')
+	} else {
+		digits: [16]u8
+		nd := 0
+		v := n
+		for v > 0 {
+			digits[nd] = u8('0' + v % 10)
+			nd += 1
+			v /= 10
+		}
+		for i := nd - 1; i >= 0; i -= 1 {
+			append(&buf, digits[i])
+		}
+	}
+	return string(buf[:])
+}
+
+@(private)
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	#partial switch stmt.kind {
 	case .Var_Decl:
@@ -4751,6 +4806,135 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			s.else_body = else_body
 		}
 		return s, true
+
+	case .For_Iter:
+		call_checked := check_expr_impl(c, stmt.expr, false, true)
+		if call_checked == nil {
+			return nil, false
+		}
+		if call_checked.kind != .Call {
+			diag.add(c.diags, stmt.expr.pos, "iterator expression must be a procedure call")
+			return nil, false
+		}
+		nret := call_return_count(c, call_checked)
+		c.iter_counter += 1
+		counter := c.iter_counter
+		pos := stmt.pos
+		if nret == 2 || nret == 3 {
+			last_type := call_return_type_at(c, call_checked, nret - 1)
+			if last_type != types.BOOL {
+				diag.add(c.diags, stmt.pos, "iterator procedure must return a 'bool' ok result last")
+				return nil, false
+			}
+			if nret == 2 && len(stmt.names) != 1 {
+				diag.add(c.diags, stmt.pos, "iterator returning 2 values requires a single loop variable")
+				return nil, false
+			}
+			if nret == 3 && len(stmt.names) != 2 {
+				diag.add(c.diags, stmt.pos, "iterator returning 3 values requires two loop variables")
+				return nil, false
+			}
+			ok_name := synth_name("__it_ok_", counter)
+			bind := synth_stmt(.Var_Decl, pos)
+			bind.names = make([]string, len(stmt.names) + 1)
+			bind.name_positions = make([]int, len(stmt.names) + 1)
+			for n, i in stmt.names {
+				bind.names[i] = n
+				bind.name_positions[i] = stmt.name_positions[i]
+			}
+			bind.names[len(stmt.names)] = ok_name
+			bind.name_positions[len(stmt.names)] = pos
+			bind.expr = stmt.expr
+			cond_expr := new(ast.Expr)
+			cond_expr.kind = .Unary
+			cond_expr.pos = pos
+			cond_expr.unary_op = .Not
+			cond_expr.left = synth_ident(ok_name, pos)
+			brk := synth_stmt(.Break, pos)
+			if_stmt := synth_stmt(.If, pos)
+			if_stmt.cond = cond_expr
+			if_body := make([]^ast.Stmt, 1)
+			if_body[0] = brk
+			if_stmt.body = if_body
+			loop_body := make([]^ast.Stmt, len(stmt.body) + 2)
+			loop_body[0] = bind
+			loop_body[1] = if_stmt
+			for bs, bi in stmt.body {
+				loop_body[2 + bi] = bs
+			}
+			loop := synth_stmt(.For, pos)
+			loop.body = loop_body
+			block := synth_stmt(.Block, pos)
+			block.body = make([]^ast.Stmt, 1)
+			block.body[0] = loop
+			return check_stmt(c, block)
+		}
+		if nret == 1 {
+			iter_name := synth_name("__iter_", counter)
+			idx_name := synth_name("__idx_", counter)
+			iter_decl := synth_stmt(.Var_Decl, pos)
+			iter_decl.name = iter_name
+			iter_decl.name_pos = pos
+			iter_decl.expr = stmt.expr
+			idx_init := synth_stmt(.Var_Decl, pos)
+			idx_init.name = idx_name
+			idx_init.name_pos = pos
+			idx_init.expr = synth_int(0, pos)
+			cond_expr := new(ast.Expr)
+			cond_expr.kind = .Binary
+			cond_expr.pos = pos
+			cond_expr.binary_op = .Lt
+			cond_expr.left = synth_ident(idx_name, pos)
+			len_call := new(ast.Expr)
+			len_call.kind = .Call
+			len_call.pos = pos
+			len_call.name = "len"
+			len_args := make([]^ast.Expr, 1)
+			len_args[0] = synth_ident(iter_name, pos)
+			len_call.args = len_args
+			cond_expr.right = len_call
+			post := synth_stmt(.Assign, pos)
+			post.assign_op = .Add
+			post.lhs = synth_ident(idx_name, pos)
+			post.expr = synth_int(1, pos)
+			prepend_count := 2 if len(stmt.names) == 2 else 1
+			loop_body := make([]^ast.Stmt, len(stmt.body) + prepend_count)
+			lbi := 0
+			if len(stmt.names) == 2 {
+				index_decl := synth_stmt(.Var_Decl, stmt.name_positions[1])
+				index_decl.name = stmt.names[1]
+				index_decl.name_pos = stmt.name_positions[1]
+				index_decl.expr = synth_ident(idx_name, pos)
+				loop_body[lbi] = index_decl
+				lbi += 1
+			}
+			value_decl := synth_stmt(.Var_Decl, stmt.name_positions[0])
+			value_decl.name = stmt.names[0]
+			value_decl.name_pos = stmt.name_positions[0]
+			index_expr := new(ast.Expr)
+			index_expr.kind = .Index
+			index_expr.pos = pos
+			index_expr.left = synth_ident(iter_name, pos)
+			index_expr.right = synth_ident(idx_name, pos)
+			value_decl.expr = index_expr
+			loop_body[lbi] = value_decl
+			lbi += 1
+			for bs, bi in stmt.body {
+				loop_body[lbi + bi] = bs
+			}
+			loop := synth_stmt(.For, pos)
+			loop.init = idx_init
+			loop.cond = cond_expr
+			loop.post = post
+			loop.body = loop_body
+			block := synth_stmt(.Block, pos)
+			block.body = make([]^ast.Stmt, 2)
+			block.body[0] = iter_decl
+			block.body[1] = loop
+			return check_stmt(c, block)
+		}
+		diag.add(c.diags, stmt.pos, "cannot iterate over call returning %d values", nret)
+		return nil, false
 
 	case .For:
 		s := new_stmt(c, .For, stmt.pos)

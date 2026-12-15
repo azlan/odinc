@@ -1174,7 +1174,11 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 
 	case .Index:
-		arr_info := types.info_of(&p.m.program.types, expr.left.type)
+		arr_type := expr.left.type
+		if types.kind_of(&p.m.program.types, arr_type) == .Pointer {
+			arr_type = types.elem_of(&p.m.program.types, arr_type)
+		}
+		arr_info := types.info_of(&p.m.program.types, arr_type)
 		elem_size := types.size_of(&p.m.program.types, arr_info.elem)
 		// Array values evaluate to their base address; string/slice values to their
 		// header, whose first word is the element data pointer.

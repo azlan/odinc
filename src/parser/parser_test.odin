@@ -792,70 +792,30 @@ main :: proc() -> int {
 	body := f.procs[1].body
 	testing.expect_value(t, len(body), 7)
 
-	// One-variable form: for v in make_arr() { total += v }
+	// One-variable form: for v in make_arr() { total += v } (call -> For_Iter)
 	block1 := body[1]
-	testing.expect_value(t, block1.kind, ast.Stmt_Kind.Block)
-	testing.expect_value(t, len(block1.body), 2)
-	iter1 := block1.body[0]
-	testing.expect_value(t, iter1.kind, ast.Stmt_Kind.Var_Decl)
-	testing.expect_value(t, iter1.name, "__iter_1")
-	testing.expect_value(t, iter1.expr.kind, ast.Expr_Kind.Call)
-	testing.expect_value(t, iter1.expr.name, "make_arr")
-	testing.expect_value(t, len(iter1.expr.args), 0)
-
-	loop1 := block1.body[1]
-	testing.expect_value(t, loop1.kind, ast.Stmt_Kind.For)
-	testing.expect_value(t, loop1.init.kind, ast.Stmt_Kind.Var_Decl)
-	testing.expect_value(t, loop1.init.name, "__idx_1")
-	testing.expect_value(t, loop1.init.expr.kind, ast.Expr_Kind.Int_Literal)
-	testing.expect_value(t, loop1.init.expr.int_value, u64(0))
-	testing.expect_value(t, loop1.cond.kind, ast.Expr_Kind.Binary)
-	testing.expect_value(t, loop1.cond.binary_op, ast.Binary_Op.Lt)
-	testing.expect_value(t, loop1.cond.left.kind, ast.Expr_Kind.Ident)
-	testing.expect_value(t, loop1.cond.left.name, "__idx_1")
-	testing.expect_value(t, loop1.cond.right.kind, ast.Expr_Kind.Call)
-	testing.expect_value(t, loop1.cond.right.name, "len")
-	testing.expect_value(t, len(loop1.cond.right.args), 1)
-	testing.expect_value(t, loop1.cond.right.args[0].kind, ast.Expr_Kind.Ident)
-	testing.expect_value(t, loop1.cond.right.args[0].name, "__iter_1")
-	testing.expect_value(t, loop1.post.kind, ast.Stmt_Kind.Assign)
-	testing.expect_value(t, loop1.post.assign_op, ast.Assign_Op.Add)
-	testing.expect_value(t, loop1.post.lhs.name, "__idx_1")
-	testing.expect_value(t, loop1.post.expr.int_value, u64(1))
-	testing.expect_value(t, len(loop1.body), 2)
-	val1 := loop1.body[0]
-	testing.expect_value(t, val1.kind, ast.Stmt_Kind.Var_Decl)
-	testing.expect_value(t, val1.name, "v")
-	testing.expect_value(t, val1.expr.kind, ast.Expr_Kind.Index)
-	testing.expect_value(t, val1.expr.left.kind, ast.Expr_Kind.Ident)
-	testing.expect_value(t, val1.expr.left.name, "__iter_1")
-	testing.expect_value(t, val1.expr.right.kind, ast.Expr_Kind.Ident)
-	testing.expect_value(t, val1.expr.right.name, "__idx_1")
-	testing.expect_value(t, loop1.body[1].kind, ast.Stmt_Kind.Assign)
+	testing.expect_value(t, block1.kind, ast.Stmt_Kind.For_Iter)
+	testing.expect_value(t, len(block1.names), 1)
+	testing.expect_value(t, block1.names[0], "v")
+	testing.expect_value(t, block1.expr.kind, ast.Expr_Kind.Call)
+	testing.expect_value(t, block1.expr.name, "make_arr")
+	testing.expect_value(t, len(block1.expr.args), 0)
+	testing.expect_value(t, len(block1.body), 1)
+	testing.expect_value(t, block1.body[0].kind, ast.Stmt_Kind.Assign)
 
 	// Two-variable form: for v, i in make_arr() { total += i + v }
 	block2 := body[2]
-	testing.expect_value(t, block2.kind, ast.Stmt_Kind.Block)
-	testing.expect_value(t, block2.body[0].name, "__iter_2")
-	loop2 := block2.body[1]
-	testing.expect_value(t, loop2.kind, ast.Stmt_Kind.For)
-	testing.expect_value(t, loop2.init.name, "__idx_2")
-	testing.expect_value(t, len(loop2.body), 3)
-	idx2 := loop2.body[0]
-	testing.expect_value(t, idx2.kind, ast.Stmt_Kind.Var_Decl)
-	testing.expect_value(t, idx2.name, "i")
-	testing.expect_value(t, idx2.expr.kind, ast.Expr_Kind.Ident)
-	testing.expect_value(t, idx2.expr.name, "__idx_2")
-	val2 := loop2.body[1]
-	testing.expect_value(t, val2.kind, ast.Stmt_Kind.Var_Decl)
-	testing.expect_value(t, val2.name, "v")
-	testing.expect_value(t, val2.expr.kind, ast.Expr_Kind.Index)
-	testing.expect_value(t, loop2.body[2].kind, ast.Stmt_Kind.Assign)
+	testing.expect_value(t, block2.kind, ast.Stmt_Kind.For_Iter)
+	testing.expect_value(t, len(block2.names), 2)
+	testing.expect_value(t, block2.names[0], "v")
+	testing.expect_value(t, block2.names[1], "i")
+	testing.expect_value(t, block2.expr.kind, ast.Expr_Kind.Call)
+	testing.expect_value(t, len(block2.body), 1)
 
 	// String collection uses the same lowering.
 	block3 := body[3]
 	testing.expect_value(t, block3.kind, ast.Stmt_Kind.Block)
-	testing.expect_value(t, block3.body[0].name, "__iter_3")
+	testing.expect_value(t, block3.body[0].name, "__iter_1")
 	testing.expect_value(t, block3.body[0].expr.kind, ast.Expr_Kind.String_Literal)
 	testing.expect_value(t, block3.body[1].body[0].name, "b")
 

@@ -3501,6 +3501,43 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run custom_iterators 42 'package main
+split_iter :: proc(s: ^string, idx: ^int) -> (string, bool) {
+	if idx^ >= len(s^) { return "", false }
+	start := idx^
+	for start < len(s^) && s^[start] != u8(46) { start += 1 }
+	res := s^[idx^:start]
+	idx^ = start + 1
+	return res, true
+}
+count_iter :: proc(state: ^[3]int) -> (int, int, bool) {
+	if state[0] >= state[2] { return 0, 0, false }
+	v := state[1]
+	state[0] += 1
+	state[1] += 10
+	return v, state[0] - 1, true
+}
+make_arr :: proc() -> [3]int { return [3]int{10, 20, 12} }
+main :: proc() -> int {
+	text := "a.bb.ccc"
+	idx := 0
+	n := 0
+	for part in split_iter(&text, &idx) {
+		n += len(part)
+	}
+	if n != 6 { return 1 }
+	st := [3]int{0, 5, 3}
+	sum := 0
+	for v, i in count_iter(&st) {
+		sum += v + i
+	}
+	if sum != 48 { return 2 }
+	total := 0
+	for v in make_arr() { total += v }
+	if total != 42 { return 3 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

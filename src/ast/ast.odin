@@ -42,7 +42,7 @@ Expr :: struct {
 	type_switch: bool,
 }
 
-Stmt_Kind :: enum { Return, Var_Decl, Assign, Expr, If, When, For, Switch, Block, Break, Continue, Defer, Using }
+Stmt_Kind :: enum { Return, Var_Decl, Assign, Expr, If, When, For, For_Iter, Switch, Block, Break, Continue, Defer, Using }
 
 Switch_Case :: struct {
 	values: []^Expr,

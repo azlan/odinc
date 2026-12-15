@@ -2154,6 +2154,30 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				return nil, false
 			}
 
+			if iter_expr.kind == .Call {
+				iter_stmt := new_stmt(p, .For_Iter, first_tok.pos)
+				iter_stmt.expr = iter_expr
+				iter_stmt.body = body
+				if iter_form == 2 {
+					names := make([]string, 2)
+					positions := make([]int, 2)
+					names[0] = text_of(file, first_tok)
+					positions[0] = first_tok.pos
+					names[1] = text_of(file, second_tok)
+					positions[1] = second_tok.pos
+					iter_stmt.names = names
+					iter_stmt.name_positions = positions
+				} else {
+					names := make([]string, 1)
+					positions := make([]int, 1)
+					names[0] = text_of(file, first_tok)
+					positions[0] = first_tok.pos
+					iter_stmt.names = names
+					iter_stmt.name_positions = positions
+				}
+				return iter_stmt, true
+			}
+
 			// Lower collection iteration to a block with a once-evaluated
 			// temporary collection, an index variable, and a regular for loop.
 			p.iter_counter += 1
@@ -2283,7 +2307,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 	}
 
 	// Condition loop: for cond { ... }
-	cond, cond_ok := parse_expr(p, file)
+	cond, cond_ok := parse_condition(p, file)
 	if !cond_ok {
 		return nil, false
 	}
@@ -2837,7 +2861,8 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		if peek(p).kind == .LParen {
 			close_idx := scan_matching(p, p.at, .LParen, .RParen)
-			if close_idx + 1 < len(p.tokens) && p.tokens[close_idx + 1].kind == .LBrace && !p.suppress_struct_literal {
+			first_arg_is_type := close_idx > p.at + 1 && (p.tokens[p.at + 1].kind == .Ident || p.tokens[p.at + 1].kind == .LBracket || p.tokens[p.at + 1].kind == .Caret || p.tokens[p.at + 1].kind == .Dollar || p.tokens[p.at + 1].kind == .Hash || p.tokens[p.at + 1].kind == .Kw_Proc)
+			if first_arg_is_type && close_idx + 1 < len(p.tokens) && p.tokens[close_idx + 1].kind == .LBrace && !p.suppress_struct_literal {
 				type_args, ta_ok := parse_type_arg_list(p, file)
 				if !ta_ok {
 					return nil, false
