@@ -4815,7 +4815,6 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				src_text := file.path if dir_kind_name == "file" else p.cur_proc_name
 				bytes := make([]u8, len(src_text))
 				copy(bytes, src_text)
-				append(&p.owned_bytes, bytes)
 				node.string_bytes = bytes
 			} else {
 				node.kind = .Int_Literal

@@ -163,10 +163,10 @@ table_init :: proc(t: ^Table) {
 		scl := add_struct_placeholder(t, "Source_Code_Location")
 		sdata := struct_data(t, scl)
 		sdata.fields = make([dynamic]Field, 0, 4)
-		append(&sdata.fields, Field{name = "file", type = STRING, offset = 0})
+		append(&sdata.fields, Field{name = "file_path", type = STRING, offset = 0})
 		append(&sdata.fields, Field{name = "line", type = INT, offset = 16})
 		append(&sdata.fields, Field{name = "column", type = INT, offset = 24})
-		append(&sdata.fields, Field{name = "proc", type = STRING, offset = 32})
+		append(&sdata.fields, Field{name = "procedure", type = STRING, offset = 32})
 		sdata.size = 48
 		sdata.align = 8
 		sdata.complete = true

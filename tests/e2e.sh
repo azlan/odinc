@@ -3956,8 +3956,8 @@ check_loc :: proc() -> int {
 	loc := get_loc()
 	if loc.line != 6 { return 1 }
 	if loc.column != 9 { return 2 }
-	if len(loc.file) == 0 { return 3 }
-	if loc.proc != "check_loc" { return 4 }
+	if len(loc.file_path) == 0 { return 3 }
+	if loc.procedure != "check_loc" { return 4 }
 	return 42
 }
 
