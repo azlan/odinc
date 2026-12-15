@@ -6872,6 +6872,9 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.I32 || expr.type == types.U8) {
 				return true
 			}
+			if expr.kind == .Int_Literal {
+				return false
+			}
 			if is_const_int_expr(expr) {
 				return true
 			}
