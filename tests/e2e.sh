@@ -4229,7 +4229,7 @@ build_and_run proc_type_defaults_where 42 'package main
 Hasher :: distinct proc "contextless" (data: rawptr, seed: uintptr = 0) -> uintptr
 log2like :: proc(x: $T) -> int where x == x { return int(x) }
 delete_dyn :: proc(array: $T/[dynamic]$E) -> int { return len(array) }
-get_loc :: proc(loc := #caller_location) -> int { return loc.line }
+get_loc :: proc(loc := #caller_location) -> int { return int(loc.line) }
 main :: proc() -> int {
 	d: [dynamic]int
 	append(&d, 1, 2, 3)

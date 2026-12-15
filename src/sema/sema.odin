@@ -472,7 +472,7 @@ return types.INVALID, false
 
 @(private)
 
-const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.List) -> (types.ID, bool) {
+const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.List, env: ^Const_Env = nil) -> (types.ID, bool) {
 	e := cd.expr
 	if e == nil {
 		return types.INVALID, false
@@ -515,10 +515,29 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 		}
 		return types.INVALID, false
 	}
-	if e.kind == .Ternary && e.left != nil && e.left.kind == .Bool_Literal {
-		return const_decl_type_id(tt, &ast.Const_Decl{expr = e.right if e.left.bool_value else e.low}, diags)
+	if e.kind == .Ternary && e.left != nil {
+		if e.left.kind == .Bool_Literal {
+			return const_decl_type_id(tt, &ast.Const_Decl{expr = e.right if e.left.bool_value else e.low}, diags, env)
+		}
+		if env != nil {
+			saved_nd := len(env.diags.items)
+			cv, cv_ok := const_eval_expr(env, e.left, false)
+			resize(&env.diags.items, saved_nd)
+			if cv_ok && cv.type == types.BOOL {
+				return const_decl_type_id(tt, &ast.Const_Decl{expr = e.right if cv.bool_value else e.low}, diags, env)
+			}
+		}
 	}
 	return types.INVALID, false
+}
+
+@(private)
+target_feature_present :: proc(name: string) -> bool {
+	switch name {
+	case "sse", "sse2", "cx8", "fxsr", "mmx", "cmov", "x87":
+		return true
+	}
+	return false
 }
 
 @(private)
@@ -1385,6 +1404,9 @@ case .Quo, .Rem:
 				return {}, false
 			}
 			return Const_Value{type = types.BOOL, bool_value = type_is_predicate(env.tt, call_base_name(e.name), ti_id)}, true
+		}
+		if call_base_name(e.name) == "has_target_feature" && len(e.args) == 1 && e.args[0].kind == .String_Literal {
+			return Const_Value{type = types.BOOL, bool_value = target_feature_present(string(e.args[0].string_bytes))}, true
 		}
 		if e.name == "transmute" && len(e.args) == 2 {
 			tt_target, tt_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "transmute")
@@ -3050,6 +3072,8 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		case "simd_sub": return .Sub, true
 		case "simd_mul": return .Mul, true
 		case "simd_div": return .Quo, true
+		case "simd_min": return .Min, true
+		case "simd_max": return .Max, true
 		case "simd_bit_and": return .And, true
 		case "simd_bit_or": return .Or, true
 		case "simd_bit_xor": return .Xor, true
@@ -5652,10 +5676,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			out.type = left.type
 		case .Rem, .And, .Or, .Xor, .AndNot:
+			is_bool_bit_op := left.type == types.BOOL && right.type == types.BOOL && e.binary_op != .Rem
 			is_bitset_op := types.kind_of(&c.program.types, left.type) == .Bit_Set && left.type == right.type && e.binary_op != .Rem
 			simd_elem2 := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
 			is_simd_bit_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && e.binary_op != .Rem && (types.is_integer(&c.program.types, simd_elem2) || (types.kind_of(&c.program.types, simd_elem2) == .Bool && (e.binary_op == .And || e.binary_op == .Or)))
-			if !is_bitset_op && !is_simd_bit_op && (left.type != right.type || !types.is_integer(&c.program.types, left.type)) {
+			if !is_bool_bit_op && !is_bitset_op && !is_simd_bit_op && (left.type != right.type || !types.is_integer(&c.program.types, left.type)) {
 				diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -5928,6 +5953,29 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = types.RAWPTR
 			return out
 		}
+		{
+			bk0 := types.kind_of(&c.program.types, base.type)
+			if bk0 == .Quaternion64 || bk0 == .Quaternion128 || bk0 == .Quaternion256 {
+				comp_idx := -1
+				switch e.name {
+				case "w", "r": comp_idx = 0
+				case "x", "i": comp_idx = 1
+				case "y", "j": comp_idx = 2
+				case "z", "k": comp_idx = 3
+				}
+				if comp_idx >= 0 {
+					out := new_expr(c)
+					out.kind = .Field
+					out.pos = e.pos
+					out.left = base
+					out.field_offset = comp_idx * types.size_of(&c.program.types, types.elem_of(&c.program.types, base.type))
+					out.type = types.elem_of(&c.program.types, base.type)
+					return out
+				}
+				diag.add(c.diags, e.pos, "quaternion has no field '%s'", e.name)
+				return nil
+			}
+		}
 		struct_id := base.type
 		base_kind := types.kind_of(&c.program.types, base.type)
 		if base_kind == .Pointer {
@@ -6069,8 +6117,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			if lo.type != types.INT {
-				diag.add(c.diags, e.low.pos, "slice lower bound must be 'int', got %s", type_name(&c.program.types, lo.type))
-				return nil
+				if types.is_integer(&c.program.types, lo.type) {
+					coerce_expr(c, lo, types.INT)
+				} else {
+					diag.add(c.diags, e.low.pos, "slice lower bound must be 'int', got %s", type_name(&c.program.types, lo.type))
+					return nil
+				}
 			}
 			low = lo
 		}
@@ -6080,8 +6132,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			if hi.type != types.INT {
-				diag.add(c.diags, e.high.pos, "slice upper bound must be 'int', got %s", type_name(&c.program.types, hi.type))
-				return nil
+				if types.is_integer(&c.program.types, hi.type) {
+					coerce_expr(c, hi, types.INT)
+				} else {
+					diag.add(c.diags, e.high.pos, "slice upper bound must be 'int', got %s", type_name(&c.program.types, hi.type))
+					return nil
+				}
 			}
 			high = hi
 		}
@@ -7051,6 +7107,27 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.int_value = u64(tid)
 			return out
 		}
+		if callee_index < 0 && (call_base_name(e.name) == "size_of" || call_base_name(e.name) == "align_of") && len(e.args) == 1 {
+			arg_local_name := e.args[0].name
+			if arg_local_name == "" && e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Named {
+				arg_local_name = e.args[0].type_expr.name
+			}
+			if arg_local_name != "" {
+				if li_sz := scopes_lookup(&c.scopes, arg_local_name); li_sz >= 0 {
+					lt_sz := c.procedure.locals[li_sz].type
+					out_sz := new_expr(c)
+					out_sz.kind = .Int_Literal
+					out_sz.type = types.INT
+					out_sz.pos = e.pos
+					if call_base_name(e.name) == "size_of" {
+						out_sz.int_value = u64(types.size_of(&c.program.types, lt_sz))
+					} else {
+						out_sz.int_value = u64(types.align_of(&c.program.types, lt_sz))
+					}
+					return out_sz
+				}
+			}
+		}
 		if callee_index < 0 && (call_base_name(e.name) == "size_of" || call_base_name(e.name) == "align_of") && len(e.args) == 1 && e.args[0].type_expr == nil {
 			ce := check_expr(c, e.args[0], false)
 			if ce == nil {
@@ -7560,6 +7637,122 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return out
 			}
 		}
+		if callee_index < 0 && call_base_name(e.name) == "has_target_feature" && len(e.args) == 1 && e.args[0].kind == .String_Literal {
+			out := new_expr(c)
+			out.kind = .Bool_Literal
+			out.type = types.BOOL
+			out.pos = e.pos
+			out.bool_value = target_feature_present(string(e.args[0].string_bytes))
+			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "trap" {
+			out := new_expr(c)
+			out.kind = .Panic
+			out.type = types.VOID
+			out.pos = e.pos
+			lit := new_expr(c)
+			lit.kind = .String_Literal
+			lit.type = types.STRING
+			lit.pos = e.pos
+			lit.string_bytes = make([]u8, 4)
+			copy(lit.string_bytes, "trap")
+			out.left = lit
+			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "type_map_cell_info" {
+			info_type := types.find_by_suffix(&c.program.types, "$Map_Cell_Info")
+			if info_type != types.INVALID {
+				out := new_expr(c)
+				out.kind = .Struct_Literal
+				out.type = info_type
+				out.pos = e.pos
+				return out
+			}
+		}
+		if callee_index < 0 && (call_base_name(e.name) == "abs" || call_base_name(e.name) == "sqrt" || call_base_name(e.name) == "count_leading_zeros" || call_base_name(e.name) == "count_trailing_zeros") {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+				return nil
+			}
+			arg := check_expr(c, e.args[0], false)
+			if arg == nil {
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Unary
+			out.pos = e.pos
+			out.left = arg
+			switch call_base_name(e.name) {
+			case "abs":
+				out.unary_op = .Abs
+				out.type = arg.type
+			case "sqrt":
+				out.unary_op = .Sqrt
+				out.type = arg.type if types.is_float(&c.program.types, arg.type) else types.F64
+			case "count_leading_zeros":
+				out.unary_op = .Count_Leading_Zeros
+				out.type = types.U64
+			case "count_trailing_zeros":
+				out.unary_op = .Count_Trailing_Zeros
+				out.type = types.U64
+			}
+			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "complex" {
+			if len(e.args) != 2 {
+				diag.add(c.diags, e.pos, "'complex' expects exactly 2 arguments, got %d", len(e.args))
+				return nil
+			}
+			rs := check_expr(c, e.args[0], false)
+			is_ := check_expr(c, e.args[1], false)
+			if rs == nil || is_ == nil {
+				return nil
+			}
+			elem_t := types.F64 if (types.kind_of(&c.program.types, rs.type) == .F64 || types.kind_of(&c.program.types, is_.type) == .F64) else types.F32
+			if types.kind_of(&c.program.types, rs.type) == .F32 && types.kind_of(&c.program.types, is_.type) == .F32 {
+				elem_t = types.F32
+			}
+			out := new_expr(c)
+			out.kind = .Complex_Construct
+			out.pos = e.pos
+			out.type = types.COMPLEX128 if elem_t == types.F64 else types.COMPLEX64
+			out.args = make([]^checked.Expr, 2)
+			out.args[0] = rs
+			out.args[1] = is_
+			return out
+		}
+		if callee_index < 0 && call_base_name(e.name) == "quaternion" {
+			comp_names := [4]string{"w", "x", "y", "z"}
+			comp_args := make([]^checked.Expr, 4)
+			for an, ai in e.args {
+				idx_q := ai
+				if ai < len(e.arg_names) && e.arg_names[ai] != "" {
+					idx_q = -1
+					for cn, ci2 in comp_names {
+						if cn == e.arg_names[ai] { idx_q = ci2; break }
+					}
+				}
+				if idx_q < 0 || idx_q >= 4 {
+					diag.add(c.diags, an.pos, "unknown quaternion component '%s'", e.arg_names[ai] if ai < len(e.arg_names) else "?")
+					return nil
+				}
+				ca_q := check_expr(c, an, false)
+				if ca_q == nil {
+					return nil
+				}
+				comp_args[idx_q] = ca_q
+			}
+			is64_q := false
+			for ca2 in comp_args {
+				if ca2 != nil && types.kind_of(&c.program.types, ca2.type) == .F64 { is64_q = true }
+			}
+			out := new_expr(c)
+			out.kind = .Complex_Construct
+			out.pos = e.pos
+			out.type = types.QUAT128 if is64_q else types.QUAT64
+			out.args = comp_args
+			return out
+		}
 		if callee_index < 0 && (call_base_name(e.name) == "type_info_of" || call_base_name(e.name) == "type_info_base") {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
@@ -7721,8 +7914,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 			return out
 		}
-		if callee_index < 0 && (call_base_name(e.name) == "mem_copy" || call_base_name(e.name) == "mem_zero" || call_base_name(e.name) == "mem_move" || call_base_name(e.name) == "mem_compare") {
+		if callee_index < 0 && (call_base_name(e.name) == "mem_copy" || call_base_name(e.name) == "mem_copy_non_overlapping" || call_base_name(e.name) == "mem_move_non_overlapping" || call_base_name(e.name) == "mem_zero" || call_base_name(e.name) == "mem_move" || call_base_name(e.name) == "mem_compare" || call_base_name(e.name) == "mem_set") {
 			want_args := 3 if e.name != "mem_zero" else 2
+			mem_op_name := call_base_name(e.name)
+			if mem_op_name == "mem_copy_non_overlapping" { mem_op_name = "mem_copy" }
+			if mem_op_name == "mem_move_non_overlapping" { mem_op_name = "mem_move" }
+			if mem_op_name == "mem_set" { mem_op_name = "mem_zero" }
 			if len(e.args) != want_args {
 				diag.add(c.diags, e.pos, "'%s' expects %d arguments, got %d", e.name, want_args, len(e.args))
 				return nil
@@ -7742,7 +7939,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out := new_expr(c)
 			out.pos = e.pos
 			out.left = dst
-			switch e.name {
+			switch mem_op_name {
 			case "mem_copy":
 				src := check_expr(c, e.args[1], false)
 				if src == nil { return nil }
@@ -7815,6 +8012,49 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			if len(e.args) < 1 {
 				diag.add(c.diags, e.pos, "'%s' expects at least 1 argument, got %d", e.name, len(e.args))
 				return nil
+			}
+			if len(e.args) == 1 {
+				scratch_mm: diag.List
+				tt_id, tt_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_mm, e.name)
+				diag.destroy(&scratch_mm)
+				if tt_ok && tt_id != types.INVALID {
+					is_max_mm := e.name == "max"
+					out_mm := new_expr(c)
+					out_mm.pos = e.pos
+					out_mm.type = tt_id
+					tk_mm := types.kind_of(&c.program.types, tt_id)
+					if tk_mm == .Bool {
+						out_mm.kind = .Bool_Literal
+						out_mm.bool_value = is_max_mm
+						return out_mm
+					}
+					if tk_mm == .F32 || tk_mm == .F64 {
+						out_mm.kind = .Float_Literal
+						fv: f64 = 3.4028235e38 if tk_mm == .F32 else 1.7976931348623157e308
+						out_mm.float_value = fv if is_max_mm else -fv
+						return out_mm
+					}
+					bits_mm := u64(types.size_of(&c.program.types, tt_id) * 8)
+					is_sg := types.is_signed_integer(&c.program.types, tt_id)
+					v_mm: u64 = 0
+					if is_max_mm {
+						if is_sg {
+							v_mm = (u64(1) << uint(bits_mm - 1)) - 1 if bits_mm < 64 else 0x7fffffffffffffff
+						} else if bits_mm >= 64 {
+							v_mm = ~u64(0)
+						} else {
+							v_mm = (u64(1) << uint(bits_mm)) - 1
+						}
+					} else {
+						v_mm = u64(0x8000000000000000) if (is_sg && bits_mm >= 64) else (u64(1) << uint(bits_mm - 1)) if is_sg else 0
+						if is_sg && bits_mm < 64 {
+							v_mm = (~u64(0) << uint(bits_mm)) | (u64(1) << uint(bits_mm - 1))
+						}
+					}
+					out_mm.kind = .Int_Literal
+					out_mm.int_value = v_mm
+					return out_mm
+				}
 			}
 			first := check_expr(c, e.args[0], false)
 			if first == nil {
@@ -8126,7 +8366,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 						return out
 					}
 				}
-				if (target_type == types.RAWPTR || target_type == types.CSTRING) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString || arg_kind == .String) {
+				if (target_type == types.RAWPTR || target_type == types.CSTRING) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString || arg_kind == .String || arg_kind == .Slice || arg_kind == .Dynamic) {
 					out := new_expr(c)
 					out.kind = .Conversion
 					out.type = target_type
@@ -8662,13 +8902,52 @@ convert_brace_literal :: proc(c: ^Checker, e: ^ast.Expr, target: types.ID) {
 }
 
 @(private)
+subst_sizeof_locals :: proc(c: ^Checker, e: ^ast.Expr) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Call && (e.name == "size_of" || e.name == "align_of") && len(e.args) == 1 && (e.args[0].kind == .Ident || (e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Named)) {
+		arg_name := e.args[0].name
+		if arg_name == "" && e.args[0].type_expr != nil {
+			arg_name = e.args[0].type_expr.name
+		}
+		if li := scopes_lookup(&c.scopes, arg_name); li >= 0 {
+			lt := c.procedure.locals[li].type
+			v := types.size_of(&c.program.types, lt) if e.name == "size_of" else types.align_of(&c.program.types, lt)
+			e.kind = .Int_Literal
+			e.int_value = u64(v)
+			e.args = nil
+			e.type_expr = nil
+			return
+		}
+	}
+	subst_sizeof_locals(c, e.left)
+	subst_sizeof_locals(c, e.right)
+	subst_sizeof_locals(c, e.low)
+	subst_sizeof_locals(c, e.high)
+	for a in e.args {
+		subst_sizeof_locals(c, a)
+	}
+}
+
+@(private)
+subst_sizeof_type_locals :: proc(c: ^Checker, te: ^ast.Type_Expr) {
+	if te == nil {
+		return
+	}
+	subst_sizeof_locals(c, te.array_len_expr)
+	subst_sizeof_type_locals(c, te.elem)
+	subst_sizeof_type_locals(c, te.key_elem)
+}
+
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	#partial switch stmt.kind {
 	case .Var_Decl:
 		if stmt.names != nil {
 			declared_type := types.INVALID
 			if stmt.type_expr != nil {
-				try_scoped_array_len(c, stmt.type_expr)
+				subst_sizeof_type_locals(c, stmt.type_expr)
+			try_scoped_array_len(c, stmt.type_expr)
 				t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
 				if !t_ok {
 					return nil, false
@@ -8780,6 +9059,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 
 		declared_type := types.INVALID
 		if stmt.type_expr != nil {
+			subst_sizeof_type_locals(c, stmt.type_expr)
 			try_scoped_array_len(c, stmt.type_expr)
 			t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
 			if !t_ok {
@@ -9907,6 +10187,13 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	}
 
 	types.table_init(&program.types)
+	when_env: Const_Env
+	when_env.diags = diags
+	when_env.tt = &program.types
+	defer delete(when_env.entries)
+	for &cd2 in file.consts {
+		append(&when_env.entries, Const_Entry{decl = &cd2, state = .Unresolved})
+	}
 	for &fl in file.foreign_libs {
 		bytes := make([]u8, len(fl.spec))
 		copy(bytes, fl.spec)
@@ -10071,7 +10358,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 							continue
 						}
 						scratch: diag.List
-						tid, tid_ok := const_decl_type_id(&program.types, &cd, &scratch)
+						tid, tid_ok := const_decl_type_id(&program.types, &cd, &scratch, &when_env)
 						diag.destroy(&scratch)
 						if tid_ok && tid != types.INVALID && tid != types.VOID {
 							types.add_alias(&program.types, cd.name, tid)
@@ -10277,7 +10564,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 					continue
 				}
 				scratch: diag.List
-				tid, tid_ok := const_decl_type_id(&program.types, &cd, &scratch)
+				tid, tid_ok := const_decl_type_id(&program.types, &cd, &scratch, &when_env)
 				diag.destroy(&scratch)
 				if tid_ok && tid != types.INVALID && tid != types.VOID {
 					types.add_alias(&program.types, cd.name, tid)

@@ -3116,6 +3116,9 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		for bs in body {
 			rewrite_stmt_ref_name(bs, from_name, to_name)
 		}
+		for &nc2 in p2.nested_consts {
+			rewrite_expr_ref_name(nc2.expr, from_name, to_name)
+		}
 		for ni in snap_procs2 ..< len(p2.nested_procs) {
 			np := &p2.nested_procs[ni]
 			for &pr in np.params {
@@ -3143,6 +3146,9 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		mangled := fmt.aprintf("%s$nested%d", orig, p.nested_counter)
 		p.nested_consts[i].name = mangled
 		rewrite_all(p, body, snap_procs, orig, mangled)
+		for ni in snap_consts ..< len(p.nested_consts) {
+			rewrite_expr_ref_name(p.nested_consts[ni].expr, orig, mangled)
+		}
 	}
 	for i in snap_structs ..< len(p.nested_structs) {
 		orig := p.nested_structs[i].name

@@ -173,14 +173,14 @@ table_init :: proc(t: ^Table) {
 		sdata := struct_data(t, scl)
 		sdata.fields = make([dynamic]Field, 0, 4)
 		append(&sdata.fields, Field{name = "file_path", type = STRING, offset = 0})
-		append(&sdata.fields, Field{name = "line", type = INT, offset = 16})
-		append(&sdata.fields, Field{name = "column", type = INT, offset = 24})
-		append(&sdata.fields, Field{name = "procedure", type = STRING, offset = 32})
-		sdata.size = 48
+		append(&sdata.fields, Field{name = "line", type = I32, offset = 16})
+		append(&sdata.fields, Field{name = "column", type = I32, offset = 20})
+		append(&sdata.fields, Field{name = "procedure", type = STRING, offset = 24})
+		sdata.size = 40
 		sdata.align = 8
 		sdata.complete = true
 		sinfo := info_of(t, scl)
-		sinfo.size = 48
+		sinfo.size = 40
 		sinfo.align = 8
 	}
 	append(&t.infos, Info{kind = .I128, size = 16, align = 16, name = "i128"})

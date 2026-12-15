@@ -510,6 +510,20 @@ addss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x58, u
 subss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5C, u8(dst), u8(src), false) }
 mulss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x59, u8(dst), u8(src), false) }
 divss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5E, u8(dst), u8(src), false) }
+sqrtsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x51, u8(dst), u8(src), false) }
+sqrtss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x51, u8(dst), u8(src), false) }
+
+// bsr r64, r/m64 (bit scan reverse)
+bsr_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_rex(e, true, dst, src)
+	append(&e.code, 0x0F, 0xBD, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
+
+// bsf r64, r/m64 (bit scan forward)
+bsf_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
+	emit_rex(e, true, dst, src)
+	append(&e.code, 0x0F, 0xBC, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+}
 minsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x5D, u8(dst), u8(src), false) }
 maxsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x5F, u8(dst), u8(src), false) }
 minss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5D, u8(dst), u8(src), false) }
@@ -592,6 +606,10 @@ subps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x5C, u8(d
 mulps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x59, u8(dst), u8(src), false) }
 divps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x5E, u8(dst), u8(src), false) }
 addpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x58, u8(dst), u8(src), false) }
+minpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x5D, u8(dst), u8(src), false) }
+maxpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x5F, u8(dst), u8(src), false) }
+minps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x00, 0x5D, u8(dst), u8(src), false) }
+maxps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x00, 0x5F, u8(dst), u8(src), false) }
 subpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x5C, u8(dst), u8(src), false) }
 mulpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x59, u8(dst), u8(src), false) }
 divpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x5E, u8(dst), u8(src), false) }

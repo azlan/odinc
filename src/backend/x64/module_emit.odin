@@ -1255,7 +1255,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		add_r64_r64(e, .RAX, .RCX)
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic:
+	     .Struct_Literal, .Array_Literal, .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Set_Literal, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct:
 		unreachable()
 	}
 }
@@ -2081,17 +2081,18 @@ emit_caller_location_string_field :: proc(p: ^Proc_Builder, bytes: []u8, dst_dis
 @(private)
 emit_caller_location_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
-	temp_off := alloc_temp(p, 48)
-	emit_zero_bytes_at_rbp(p, -i32(temp_off), 48)
+	scl_size := types.size_of(&p.m.program.types, types.CALLER_LOCATION)
+	temp_off := alloc_temp(p, scl_size)
+	emit_zero_bytes_at_rbp(p, -i32(temp_off), scl_size)
 	emit_caller_location_string_field(p, expr.string_bytes, -i32(temp_off))
 	mov_r64_imm64(e, .RAX, expr.int_value)
-	mov_m64_r64(e, .RBP, -i32(temp_off) + 16, .RAX)
+	mov_m32_r64(e, .RBP, -i32(temp_off) + 16, .RAX)
 	mov_r64_imm64(e, .RAX, u64(expr.or_index))
-	mov_m64_r64(e, .RBP, -i32(temp_off) + 24, .RAX)
+	mov_m32_r64(e, .RBP, -i32(temp_off) + 20, .RAX)
 	proc_bytes := make([]u8, len(expr.loc_proc))
 	copy(proc_bytes, expr.loc_proc)
 	defer delete(proc_bytes)
-	emit_caller_location_string_field(p, proc_bytes, -i32(temp_off) + 32)
+	emit_caller_location_string_field(p, proc_bytes, -i32(temp_off) + 24)
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
 
@@ -2651,6 +2652,8 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 				case .Sub: subpd_xmm_xmm(e, .XMM0, .XMM1)
 				case .Mul: mulpd_xmm_xmm(e, .XMM0, .XMM1)
 				case .Quo: divpd_xmm_xmm(e, .XMM0, .XMM1)
+				case .Min: minpd_xmm_xmm(e, .XMM0, .XMM1)
+				case .Max: maxpd_xmm_xmm(e, .XMM0, .XMM1)
 				case:
 				}
 			} else {
@@ -2659,6 +2662,8 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 				case .Sub: subps_xmm_xmm(e, .XMM0, .XMM1)
 				case .Mul: mulps_xmm_xmm(e, .XMM0, .XMM1)
 				case .Quo: divps_xmm_xmm(e, .XMM0, .XMM1)
+				case .Min: minps_xmm_xmm(e, .XMM0, .XMM1)
+				case .Max: maxps_xmm_xmm(e, .XMM0, .XMM1)
 				case:
 				}
 			}
@@ -2680,6 +2685,18 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 			and_r64_r64(e, .RAX, .RCX)
 		case .Or: or_r64_r64(e, .RAX, .RCX)
 		case .Xor: xor_r64_r64(e, .RAX, .RCX)
+		case .Min, .Max:
+			{
+				cmp_r64_r64(e, .RAX, .RCX)
+				keep_l := new_label(p)
+				if op == .Min {
+					if is_signed_int_kind(elem_kind) { emit_jcc(p, .LE, keep_l) } else { emit_jcc(p, .BE, keep_l) }
+				} else {
+					if is_signed_int_kind(elem_kind) { emit_jcc(p, .GE, keep_l) } else { emit_jcc(p, .AE, keep_l) }
+				}
+				mov_r64_r64(e, .RAX, .RCX)
+				bind_label(p, keep_l)
+			}
 		case:
 		}
 		simd_lane_store(e, elem_size, dst_base, i32(off), .RAX)
@@ -2825,6 +2842,9 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	dst := types.kind_of(tt, expr.type)
 	emit_expr(p, expr.left)
 	if dst == .Rawptr {
+		if src == .Slice || src == .String || src == .Dynamic {
+			mov_r64_m64(e, .RAX, .RAX, 0)
+		}
 		return
 	}
 	if dst == .String && src == .String {
@@ -4066,7 +4086,22 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 		}
 
-case .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare:
+case .Complex_Construct:
+		{
+			tt := &p.m.program.types
+			comp_size := types.size_of(tt, types.elem_of(tt, expr.type))
+			total := types.size_of(tt, expr.type)
+			temp_off := alloc_temp(p, total)
+			emit_zero_bytes_at_rbp(p, -i32(temp_off), total)
+			for carg, ci in expr.args {
+				if carg == nil { continue }
+				emit_expr(p, carg)
+				emit_store_value_at_rbp(p, carg.type, -i32(temp_off) + i32(ci * comp_size))
+			}
+			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		}
+
+	case .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare:
 		emit_mem_op_expr(p, expr)
 
 	case .Struct_Literal:
@@ -4190,6 +4225,66 @@ case .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare:
 					emit_normalize_rax(e, neg_result_kind)
 				}
 			}
+		case .Abs:
+			{
+				ak := types.kind_of(&p.m.program.types, expr.left.type)
+				if ak == .F32 {
+					movd_r32_xmm(e, .RAX, .XMM0)
+					mov_r32_imm32(e, .RCX, 0x7fffffff)
+					and_r64_r64(e, .RAX, .RCX)
+					movd_xmm_r32(e, .XMM0, .RAX)
+				} else if ak == .F64 {
+					movq_r64_xmm(e, .RAX, .XMM0)
+					mov_r64_imm64(e, .RCX, 0x7fffffffffffffff)
+					and_r64_r64(e, .RAX, .RCX)
+					movq_xmm_r64(e, .XMM0, .RAX)
+				} else {
+					done_l := new_label(p)
+					test_r64_r64(e, .RAX, .RAX)
+					emit_jcc(p, .GE, done_l)
+					neg_r64(e, .RAX)
+					bind_label(p, done_l)
+					if is_int_scalar_kind(ak) { emit_normalize_rax(e, ak) }
+				}
+			}
+		case .Sqrt:
+			{
+				ak := types.kind_of(&p.m.program.types, expr.left.type)
+				if ak == .F32 {
+					sqrtss_xmm_xmm(e, .XMM0, .XMM0)
+				} else if ak == .F64 {
+					sqrtsd_xmm_xmm(e, .XMM0, .XMM0)
+				} else {
+					cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+					sqrtsd_xmm_xmm(e, .XMM0, .XMM0)
+				}
+			}
+		case .Count_Leading_Zeros:
+			{
+				zero_l := new_label(p)
+				done_l := new_label(p)
+				test_r64_r64(e, .RAX, .RAX)
+				emit_jcc(p, .E, zero_l)
+				bsr_r64_r64(e, .RAX, .RAX)
+				mov_r64_imm64(e, .RCX, 63)
+				xor_r64_r64(e, .RAX, .RCX)
+				emit_jmp(p, done_l)
+				bind_label(p, zero_l)
+				mov_r64_imm64(e, .RAX, 64)
+				bind_label(p, done_l)
+			}
+		case .Count_Trailing_Zeros:
+			{
+				zero_l := new_label(p)
+				done_l := new_label(p)
+				test_r64_r64(e, .RAX, .RAX)
+				emit_jcc(p, .E, zero_l)
+				bsf_r64_r64(e, .RAX, .RAX)
+				emit_jmp(p, done_l)
+				bind_label(p, zero_l)
+				mov_r64_imm64(e, .RAX, 64)
+				bind_label(p, done_l)
+			}
 		case .Not:
 			test_r64_r64(e, .RAX, .RAX)
 			emit_bool_from_flags(e, .E)
@@ -4247,6 +4342,8 @@ case .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare:
 			break
 		}
 		switch expr.binary_op {
+		case .Min, .Max:
+			unreachable()
 		case .In, .Not_In:
 			unreachable()
 		case .LAnd:
@@ -4360,6 +4457,8 @@ case .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare:
 				case .Ge: cond = int_signed ? .GE : .AE
 				}
 				emit_bool_from_flags(e, cond)
+			case .Min, .Max:
+				unreachable()
 			case .LAnd, .LOr, .In:
 				unreachable()
 			}
