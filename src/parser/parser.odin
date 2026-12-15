@@ -3390,6 +3390,9 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	}
 	for {
 		tok := peek(p)
+		if p.at > 0 && tok.line != p.tokens[p.at - 1].line {
+			break
+		}
 		if tok.kind == .Caret {
 			advance(p)
 			node := new(ast.Expr)
