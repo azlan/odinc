@@ -3813,7 +3813,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 			return
 		}
-		if expr.binary_op == .In {
+		if expr.binary_op == .In || expr.binary_op == .Not_In {
 			temp_off := alloc_temp(p, 8)
 			emit_expr(p, expr.right)
 			emit_store_value_at_rbp(p, expr.right.type, -i32(temp_off))
@@ -3822,6 +3822,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_load_value_from_rbp(p, expr.right.type, -i32(temp_off))
 			shr_r64_cl(e, .RAX)
 			and_r64_imm32(e, .RAX, 1)
+			if expr.binary_op == .Not_In {
+				mov_r32_imm32(e, .RCX, 1)
+				xor_r64_r64(e, .RAX, .RCX)
+			}
 			break
 		}
 		if types.is_simd(&p.m.program.types, expr.left.type) {
@@ -3837,7 +3841,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			break
 		}
 		switch expr.binary_op {
-		case .In:
+		case .In, .Not_In:
 			unreachable()
 		case .LAnd:
 			end := new_label(p)
@@ -3916,6 +3920,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					shr_r64_cl(e, .RAX)
 				}
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
+			case .Not_In:
+				unreachable()
 			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 				cmp_r64_r64(e, .RAX, .RCX)
 				cond: Condition

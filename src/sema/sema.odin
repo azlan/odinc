@@ -702,6 +702,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						shifted = a >> u8(b)
 					}
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, shifted)}, true
+				case .Not_In:
+					diag.add(env.diags, e.pos, "'in' requires a bit_set on the right-hand side in a constant expression")
+					return {}, false
 				case .Or:
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a | b)}, true
 				case .Xor:
@@ -753,7 +756,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 						return {}, false
 					}
 					return Const_Value{type = left.type, float_value = left.float_value / right.float_value}, true
-				case .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr:
+				case .Rem, .And, .Or, .Xor, .AndNot, .Shl, .Shr, .Not_In:
 					diag.add(env.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
 					return {}, false
 				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr, .In:
@@ -764,7 +767,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return {}, false
 			}
 
-		case .In:
+		case .In, .Not_In:
 			diag.add(env.diags, e.pos, "'in' requires a bit_set on the right-hand side in a constant expression")
 			return {}, false
 		case .Eq, .Ne:
@@ -2635,6 +2638,8 @@ eval_array_len_expr :: proc(e: ^ast.Expr, consts: ^map[string]int) -> (int, bool
 	#partial switch e.kind {
 	case .Int_Literal:
 		return int(e.int_value), true
+	case .Char_Literal:
+		return int(e.int_value), true
 	case .Ident:
 		v, ok := consts^[e.name]
 		return v, ok
@@ -2669,6 +2674,18 @@ eval_array_len_expr :: proc(e: ^ast.Expr, consts: ^map[string]int) -> (int, bool
 
 @(private)
 resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (int, bool) {
+	if te.array_len_expr != nil {
+		if tt.array_len_consts == nil {
+			diag.add(diags, te.pos, "array length must be a compile-time constant")
+			return 0, false
+		}
+		v, ok := eval_array_len_expr(te.array_len_expr, &tt.array_len_consts)
+		if !ok {
+			diag.add(diags, te.pos, "array length must be a compile-time constant")
+			return 0, false
+		}
+		return v, true
+	}
 	if te.array_len_name == "?" {
 		return 0, true
 	}
@@ -3503,7 +3520,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return nil
 			}
 			out.type = left.type
-		case .In:
+		case .In, .Not_In:
 			if types.kind_of(&c.program.types, right.type) != .Bit_Set {
 				diag.add(c.diags, e.pos, "'in' requires a bit_set on the right-hand side, got %s", type_name(&c.program.types, right.type))
 				return nil

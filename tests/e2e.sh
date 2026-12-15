@@ -4275,6 +4275,24 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run not_in_operator 42 'package main
+main :: proc() -> int {
+	s: bit_set[0..<8]
+	s += {1}
+	if 2 not_in s { } else { return 1 }
+	if 1 not_in s { return 2 }
+	if (5 not_in s) && (1 in s) { } else { return 3 }
+	return 42
+}'
+
+build_and_run const_expr_array_length 42 'package main
+MAX_ASCII :: 3
+main :: proc() -> int {
+	t := [MAX_ASCII + 1]u16{1, 2, 3, 4}
+	if len(t) != 4 { return 1 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

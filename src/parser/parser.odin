@@ -41,6 +41,13 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 	found_test := false
 	for peek(p).kind == .At {
 		advance(p)
+		if peek(p).kind == .Ident {
+			if text_of(file, peek(p)) == "test" {
+				found_test = true
+			}
+			advance(p)
+			continue
+		}
 		if peek(p).kind != .LParen {
 			break
 		}
@@ -565,8 +572,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			} else if lv, lv_ok := eval_parser_const_int(p, len_expr); lv_ok {
 				node.array_len = lv
 			} else {
-				fail(p, peek(p), "array length must be a compile-time constant")
-				return nil, false
+				node.array_len_expr = len_expr
 			}
 			return node, true
 		}
@@ -894,6 +900,8 @@ is_binary_op :: proc(kind: lexer.Token_Kind) -> (op: ast.Binary_Op, prec: int, o
 		return .Ge, 3, true
 	case .Kw_In:
 		return .In, 3, true
+	case .Kw_Not_In:
+		return .Not_In, 3, true
 	case .Pipe:
 		return .Or, 4, true
 	case .Tilde:
@@ -3194,6 +3202,10 @@ parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bo
 @(private)
 parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	tok := peek(p)
+	if tok.kind == .Plus {
+		advance(p)
+		return parse_unary(p, file)
+	}
 	if tok.kind == .Minus || tok.kind == .Bang {
 		advance(p)
 		operand, operand_ok := parse_unary(p, file)
@@ -3895,6 +3907,36 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 
 		intrinsic_name := text_of(file, name_tok)
+		if intrinsic_name == "cast" && peek(p).kind == .LParen {
+			advance(p) // '('
+			te, te_ok := parse_type_expr(p, file)
+			if !te_ok {
+				return nil, false
+			}
+			operand: ^ast.Expr
+			operand_ok := false
+			if peek(p).kind == .Comma {
+				advance(p)
+				operand, operand_ok = parse_expr_nested(p, file)
+				if !operand_ok {
+					return nil, false
+				}
+				if _, close_ok := expect(p, .RParen); !close_ok {
+					return nil, false
+				}
+			} else {
+				if _, close_ok := expect(p, .RParen); !close_ok {
+					return nil, false
+				}
+				operand, operand_ok = parse_unary_no_postfix(p, file)
+				if !operand_ok {
+					return nil, false
+				}
+			}
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Cast, pos = name_tok.pos, left = operand, type_expr = te}
+			return node, true
+		}
 		args: []^ast.Expr
 		arg_names: []string = nil
 		args_ok: bool
