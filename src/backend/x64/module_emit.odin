@@ -4028,7 +4028,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	switch expr.kind {
 	case .Int_Literal:
-		mov_r64_imm64(e, .RAX, expr.int_value)
+		if expr.int_value == 0 {
+			xor_r32_r32(e, .RAX, .RAX)
+		} else if expr.int_value <= 0xffffffff {
+			mov_r32_imm32(e, .RAX, u32(expr.int_value))
+		} else {
+			mov_r64_imm64(e, .RAX, expr.int_value)
+		}
 		lit_kind := types.kind_of(&p.m.program.types, expr.type)
 		if lit_kind == .I128 || lit_kind == .U128 {
 			xor_r32_r32(e, .RDX, .RDX)

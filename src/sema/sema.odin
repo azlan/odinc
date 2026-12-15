@@ -4035,6 +4035,100 @@ ast_body_uses_context :: proc(body: []^ast.Stmt) -> bool {
 	return false
 }
 
+@(private)
+ast_expr_rooted_at_context :: proc(e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Ident {
+		return e.name == "context"
+	}
+	if e.kind == .Field || e.kind == .Deref || e.kind == .Index {
+		return ast_expr_rooted_at_context(e.left)
+	}
+	return false
+}
+
+@(private)
+ast_expr_takes_context_addr :: proc(e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Address_Of && ast_expr_rooted_at_context(e.left) {
+		return true
+	}
+	if ast_expr_takes_context_addr(e.left) || ast_expr_takes_context_addr(e.right) || ast_expr_takes_context_addr(e.low) || ast_expr_takes_context_addr(e.high) {
+		return true
+	}
+	for a in e.args {
+		if ast_expr_takes_context_addr(a) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+ast_body_mutates_context :: proc(body: []^ast.Stmt) -> bool {
+	for st in body {
+		if st == nil {
+			continue
+		}
+		if st.kind == .Assign {
+			if ast_expr_rooted_at_context(st.lhs) {
+				return true
+			}
+			for le in st.lhs_list {
+				if ast_expr_rooted_at_context(le) {
+					return true
+				}
+			}
+		}
+		if ast_expr_takes_context_addr(st.lhs) || ast_expr_takes_context_addr(st.expr) || ast_expr_takes_context_addr(st.cond) {
+			return true
+		}
+		for le in st.lhs_list {
+			if ast_expr_takes_context_addr(le) {
+				return true
+			}
+		}
+		for ee in st.exprs {
+			if ast_expr_takes_context_addr(ee) {
+				return true
+			}
+		}
+		if ast_body_mutates_context(st.body) || ast_body_mutates_context(st.else_body) {
+			return true
+		}
+		if st.init != nil && ast_body_mutates_context([]^ast.Stmt{st.init}) {
+			return true
+		}
+		if st.post != nil && ast_body_mutates_context([]^ast.Stmt{st.post}) {
+			return true
+		}
+		for c in st.cases {
+			for v in c.values {
+				if ast_expr_takes_context_addr(v) {
+					return true
+				}
+			}
+			if ast_body_mutates_context(c.body) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private)
+context_local_type_for_proc :: proc(tt: ^types.Table, proc_name: string, has_incoming_context: bool, body: []^ast.Stmt) -> types.ID {
+	if proc_name == "main" || !has_incoming_context || ast_body_mutates_context(body) {
+		return context_storage_type(tt)
+	}
+	return types.CONTEXT
+}
+
+
 instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_bounds_in: []Int_Bound) -> (int, bool) {
 	if c.instantiations != nil {
 		for ins in c.instantiations^ {
@@ -4231,11 +4325,11 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			cp.has_context = false
 		} else {
 			cp.context_local = len(cp.locals)
-			append(&cp.locals, checked.Local{name = "context", type = context_storage_type(&c.program.types), pos = decl.name_pos})
+			append(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&c.program.types, mangled_name, true, decl.body), pos = decl.name_pos})
 		}
 	} else if !decl.is_foreign && decl.contextless && ast_body_uses_context(decl.body) {
 		cp.context_local = len(cp.locals)
-		append(&cp.locals, checked.Local{name = "context", type = context_storage_type(&c.program.types), pos = decl.name_pos})
+		append(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&c.program.types, mangled_name, false, decl.body), pos = decl.name_pos})
 	}
 	new_idx := len(c.program.procs)
 	append(&c.program.procs, cp)
@@ -8523,47 +8617,22 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			return nil
 		}
 		if base.type == types.CONTEXT {
-			field_type_name := ""
-			if e.name == "allocator" || e.name == "temp_allocator" {
-				field_type_name = "Allocator"
-			} else if e.name == "logger" {
-				field_type_name = "Logger"
-			} else if e.name == "random_generator" {
-				field_type_name = "Random_Generator"
-			}
-			if field_type_name != "" {
-				suf_buf := make([]u8, 1 + len(field_type_name))
-				suf_buf[0] = '$'
-				copy(suf_buf[1:], field_type_name)
-				ft := types.find_by_suffix(&c.program.types, string(suf_buf))
-				delete(suf_buf)
-				if ft == types.INVALID {
-					ft = types.find_named(&c.program.types, field_type_name)
-				}
-				if ft != types.INVALID {
-					out := new_expr(c)
-					out.kind = .Struct_Literal
-					out.pos = e.pos
-					out.type = ft
-					return out
-				}
-			}
-			{
-				ctx_struct := types.find_by_suffix(&c.program.types, "$Context")
-				if ctx_struct != types.INVALID && types.kind_of(&c.program.types, ctx_struct) == .Struct {
-					for cf in types.struct_data(&c.program.types, ctx_struct).fields {
-						if cf.name == e.name {
-							out := new_expr(c)
-							if types.kind_of(&c.program.types, cf.type) == .Struct {
-								out.kind = .Struct_Literal
-							} else {
-								out.kind = .Int_Literal
-								out.int_value = 0
-							}
-							out.pos = e.pos
-							out.type = cf.type
-							return out
-						}
+			ctx_struct := types.find_by_suffix(&c.program.types, "$Context")
+			if ctx_struct != types.INVALID && types.kind_of(&c.program.types, ctx_struct) == .Struct {
+				for cf in types.struct_data(&c.program.types, ctx_struct).fields {
+					if cf.name == e.name {
+						deref := new_expr(c)
+						deref.kind = .Deref
+						deref.pos = e.pos
+						deref.left = base
+						deref.type = ctx_struct
+						out := new_expr(c)
+						out.kind = .Field
+						out.pos = e.pos
+						out.left = deref
+						out.field_offset = cf.offset
+						out.type = cf.type
+						return out
 					}
 				}
 			}
@@ -16358,11 +16427,11 @@ types.add_alias(&program.types, cd.name, tid)
 				cp.has_context = false
 			} else {
 				cp.context_local = len(cp.locals)
-				append(&cp.locals, checked.Local{name = "context", type = context_storage_type(&program.types), pos = apd.name_pos})
+				append(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&program.types, apd.name, true, apd.body), pos = apd.name_pos})
 			}
 		} else if !apd.is_foreign && apd.contextless && ast_body_uses_context(apd.body) {
 			cp.context_local = len(cp.locals)
-			append(&cp.locals, checked.Local{name = "context", type = context_storage_type(&program.types), pos = apd.name_pos})
+			append(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&program.types, apd.name, false, apd.body), pos = apd.name_pos})
 		}
 		sig_idx := len(program.procs)
 		proc_index_of_apd[apd_index] = sig_idx
