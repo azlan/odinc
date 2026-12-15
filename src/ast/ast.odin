@@ -35,7 +35,14 @@ Expr :: struct {
 	type_expr: ^Type_Expr,
 }
 
-Stmt_Kind :: enum { Return, Var_Decl, Assign, Expr, If, For, Block, Break, Continue, Defer }
+Stmt_Kind :: enum { Return, Var_Decl, Assign, Expr, If, For, Switch, Block, Break, Continue, Defer }
+
+Switch_Case :: struct {
+	values: []^Expr,
+	body: []^Stmt,
+	pos: int,
+	is_default: bool,
+}
 
 Stmt :: struct {
 	kind: Stmt_Kind,
@@ -59,6 +66,8 @@ Stmt :: struct {
 	else_body: []^Stmt,
 	init: ^Stmt,
 	post: ^Stmt,
+	// Switch cases (`expr` holds the tag, nil for a tagless/condition switch).
+	cases: []Switch_Case,
 }
 
 Param :: struct {
@@ -176,6 +185,14 @@ destroy_stmts :: proc(stmts: []^Stmt) {
 		destroy_expr(s.cond)
 		delete(s.body)
 		delete(s.else_body)
+		for c in s.cases {
+			for v in c.values {
+				destroy_expr(v)
+			}
+			delete(c.values)
+			delete(c.body)
+		}
+		delete(s.cases)
 		free(s)
 	}
 }

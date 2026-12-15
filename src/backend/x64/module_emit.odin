@@ -50,6 +50,7 @@ Loop_Target :: struct {
 	break_label: int,
 	continue_label: int,
 	defer_mark: int,
+	is_switch: bool,
 }
 
 @(private)
@@ -1209,6 +1210,56 @@ string_cmp_result :: proc(op: checked.Binary_Op, order: int) -> u32 {
 
 // Lexicographic comparison over string bytes. Bytes compare as unsigned values;
 // if one string is an equal-length prefix of the other, the shorter is less.
+// Compare a case string value (header address in rax) with a tag header
+// stored in a frame temp. Jumps to target if the contents are equal.
+@(private)
+emit_string_match_from_temp :: proc(p: ^Proc_Builder, tag_disp: i32, target: int) {
+	e := &p.m.e
+	mov_r64_r64(e, .R8, .RAX) // right header
+	mov_r64_m64(e, .R9, .RBP, tag_disp) // left data
+	mov_r64_m64(e, .RCX, .RBP, tag_disp + 8) // left length
+	mov_r64_m64(e, .RDX, .R8, 8) // right length
+	mov_r64_m64(e, .R8, .R8, 0) // right data
+	no_match := new_label(p)
+	loop := new_label(p)
+	cmp_r64_r64(e, .RCX, .RDX)
+	emit_jcc(p, .NE, no_match)
+	bind_label(p, loop)
+	test_r64_r64(e, .RCX, .RCX)
+	emit_jcc(p, .E, target)
+	movzx_r32_m8(e, .RAX, .R9, 0)
+	movzx_r32_m8(e, .R11, .R8, 0)
+	cmp_r64_r64(e, .RAX, .R11)
+	emit_jcc(p, .NE, no_match)
+	add_r64_imm32(e, .R9, 1)
+	add_r64_imm32(e, .R8, 1)
+	sub_r64_imm32(e, .RCX, 1)
+	emit_jmp(p, loop)
+	bind_label(p, no_match)
+}
+
+// Compare a case cstring (pointer in rax) with a tag cstring pointer stored in
+// a frame temp. Jumps to target if the NUL-terminated contents are equal.
+@(private)
+emit_cstring_match_from_temp :: proc(p: ^Proc_Builder, tag_disp: i32, target: int) {
+	e := &p.m.e
+	mov_r64_m64(e, .R9, .RBP, tag_disp) // left pointer
+	mov_r64_r64(e, .R8, .RAX)           // right pointer
+	no_match := new_label(p)
+	loop := new_label(p)
+	bind_label(p, loop)
+	movzx_r32_m8(e, .RAX, .R9, 0)
+	movzx_r32_m8(e, .R11, .R8, 0)
+	cmp_r64_r64(e, .RAX, .R11)
+	emit_jcc(p, .NE, no_match)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, target)
+	add_r64_imm32(e, .R9, 1)
+	add_r64_imm32(e, .R8, 1)
+	emit_jmp(p, loop)
+	bind_label(p, no_match)
+}
+
 @(private)
 emit_string_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -1895,6 +1946,90 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			bind_label(p, else_label)
 		}
 
+	case .Switch:
+		end_label := new_label(p)
+		body_labels := make([]int, len(stmt.cases))
+		defer delete(body_labels)
+		default_index := -1
+		for c, i in stmt.cases {
+			body_labels[i] = new_label(p)
+			if c.is_default {
+				default_index = i
+			}
+		}
+		if stmt.expr != nil {
+			tag := stmt.expr
+			tag_kind := types.kind_of(&p.m.program.types, tag.type)
+			tag_size := 16 if tag_kind == .String else 8
+			tag_off := alloc_temp(p, tag_size)
+			tag_disp := -i32(tag_off)
+			emit_expr(p, tag)
+			emit_store_value_at_rbp(p, tag.type, tag_disp)
+			for c, i in stmt.cases {
+				if c.is_default {
+					continue
+				}
+				for value in c.values {
+					emit_expr(p, value)
+					if tag_kind == .String {
+						emit_string_match_from_temp(p, tag_disp, body_labels[i])
+					} else if tag_kind == .CString {
+						emit_cstring_match_from_temp(p, tag_disp, body_labels[i])
+					} else if is_float_kind(tag_kind) {
+						emit_float_bits_to_rcx(e, tag_kind)
+						emit_load_float_at_reg(e, tag_kind, .RBP, tag_disp)
+						if tag_kind == .F32 {
+							movd_xmm_r32(e, .XMM1, .RCX)
+							ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+						} else {
+							movq_xmm_r64(e, .XMM1, .RCX)
+							ucomisd_xmm_xmm(e, .XMM0, .XMM1)
+						}
+						emit_jcc(p, .E, body_labels[i])
+					} else {
+						mov_r64_r64(e, .RCX, .RAX)
+						emit_load_value_from_rbp(p, tag.type, tag_disp)
+						cmp_r64_r64(e, .RAX, .RCX)
+						emit_jcc(p, .E, body_labels[i])
+					}
+				}
+			}
+		} else {
+			for c, i in stmt.cases {
+				if c.is_default {
+					continue
+				}
+				for value in c.values {
+					emit_expr(p, value)
+					test_r64_r64(e, .RAX, .RAX)
+					emit_jcc(p, .NE, body_labels[i])
+				}
+			}
+		}
+		if default_index >= 0 {
+			emit_jmp(p, body_labels[default_index])
+		} else {
+			emit_jmp(p, end_label)
+		}
+		switch_mark := len(p.defers)
+		append(&p.loops, Loop_Target{
+			break_label = end_label,
+			continue_label = -1,
+			defer_mark = switch_mark,
+			is_switch = true,
+		})
+		for c, i in stmt.cases {
+			bind_label(p, body_labels[i])
+			case_mark := len(p.defers)
+			for s in c.body {
+				emit_stmt(p, s)
+			}
+			emit_and_pop_defers(p, case_mark)
+			emit_jmp(p, end_label)
+		}
+		resize(&p.loops, len(p.loops) - 1)
+		bind_label(p, end_label)
+
 	case .For:
 		cond_label := new_label(p)
 		post_label := new_label(p)
@@ -1930,8 +2065,12 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		emit_jmp(p, target.break_label)
 
 	case .Continue:
-		assert(len(p.loops) > 0)
-		target := p.loops[len(p.loops) - 1]
+		idx := len(p.loops) - 1
+		for idx >= 0 && p.loops[idx].is_switch {
+			idx -= 1
+		}
+		assert(idx >= 0)
+		target := p.loops[idx]
 		emit_defers_above(p, target.defer_mark)
 		emit_jmp(p, target.continue_label)
 	}

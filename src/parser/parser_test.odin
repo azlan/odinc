@@ -495,3 +495,71 @@ main :: proc() {
 	testing.expect(t, typed.type_expr != nil && typed.type_expr.name == "int")
 	testing.expect(t, typed.expr != nil && typed.expr.kind == ast.Expr_Kind.Call)
 }
+
+@(test)
+test_parse_switch :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	x := 2
+	switch x {
+	case 1: x = 10
+	case 2, 3:
+		x = 20
+	case:
+		x = 30
+	}
+	switch {
+	case x < 0: x = 1
+	case x == 0:
+	case: x = 2
+	}
+	switch x {}
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	body := f.procs[0].body
+	testing.expect_value(t, len(body), 4)
+	sw := body[1]
+	testing.expect_value(t, sw.kind, ast.Stmt_Kind.Switch)
+	testing.expect(t, sw.expr != nil && sw.expr.kind == ast.Expr_Kind.Ident)
+	testing.expect_value(t, len(sw.cases), 3)
+	testing.expect_value(t, len(sw.cases[0].values), 1)
+	testing.expect_value(t, len(sw.cases[0].body), 1)
+	testing.expect_value(t, len(sw.cases[1].values), 2)
+	testing.expect_value(t, len(sw.cases[1].body), 1)
+	testing.expect(t, sw.cases[2].is_default)
+	testing.expect_value(t, len(sw.cases[2].values), 0)
+	testing.expect_value(t, len(sw.cases[2].body), 1)
+
+	tagless := body[2]
+	testing.expect_value(t, tagless.kind, ast.Stmt_Kind.Switch)
+	testing.expect(t, tagless.expr == nil)
+	testing.expect_value(t, len(tagless.cases), 3)
+	testing.expect_value(t, len(tagless.cases[1].body), 0)
+	testing.expect(t, tagless.cases[2].is_default)
+
+	empty := body[3]
+	testing.expect_value(t, empty.kind, ast.Stmt_Kind.Switch)
+	testing.expect_value(t, len(empty.cases), 0)
+}
+
+@(test)
+test_parse_switch_failure_cleans_up :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, "package main\nmain :: proc() { switch 1 { case 1: x := } }", &diags)
+	testing.expect(t, f == nil)
+	testing.expect(t, len(diags.items) > 0)
+}

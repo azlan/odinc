@@ -1391,3 +1391,149 @@ main :: proc() {}`, "foreign procedures with multiple return values"},
 		source.file_destroy(&f)
 	}
 }
+
+@(test)
+test_check_switch :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+f :: proc(x: int) -> int {
+	switch x {
+	case 1: return 10
+	case 2, 3:
+		return 20
+	case:
+		return 30
+	}
+}
+main :: proc() -> int {
+	x := 2
+	r := 0
+	switch x {
+	case 1: r = 1
+	case 2:
+		r = 2
+		break
+	case:
+		r = 3
+	}
+	switch {
+	case r < 0: r = 4
+	case:
+		r = 5
+	}
+	return r
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	fi := proc_index(&program, "f")
+	testing.expect(t, fi >= 0)
+	fp := &program.procs[fi]
+	testing.expect_value(t, fp.stmts[0].kind, checked.Stmt_Kind.Switch)
+	testing.expect(t, fp.stmts[0].expr != nil)
+	testing.expect_value(t, len(fp.stmts[0].cases), 3)
+	testing.expect(t, fp.stmts[0].cases[2].is_default)
+	testing.expect_value(t, len(fp.stmts[0].cases[1].values), 2)
+
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	mp := &program.procs[mi]
+	testing.expect_value(t, mp.stmts[2].kind, checked.Stmt_Kind.Switch)
+	testing.expect_value(t, mp.stmts[3].kind, checked.Stmt_Kind.Switch)
+	testing.expect(t, mp.stmts[3].expr == nil)
+}
+
+@(test)
+test_check_switch_errors :: proc(t: ^testing.T) {
+	cases := []struct {
+		text: string,
+		needle: string,
+	}{
+		{`package main
+main :: proc() -> int {
+	switch 1 {
+	case 1: return 1
+	case: return 2
+	case: return 3
+	}
+}`, "multiple default"},
+		{`package main
+main :: proc() -> int {
+	switch 1 {
+	case: break
+	case: return 1
+	}
+}`, "multiple default"},
+		{`package main
+main :: proc() -> int {
+	switch "x" {
+	case 1: return 1
+	case: return 0
+	}
+}`, "case value has type"},
+		{`package main
+main :: proc() -> int {
+	x := 1
+	switch x {
+	case "a": return 1
+	case: return 0
+	}
+}`, "case value has type"},
+		{`package main
+main :: proc() -> int {
+	switch {
+	case 1: return 1
+	case: return 0
+	}
+}`, "condition must be 'bool'"},
+		{`package main
+main :: proc() -> int {
+	switch 1 {
+	case 1:
+		continue
+	case:
+	}
+	return 0
+}`, "only allowed inside a loop"},
+		{`package main
+f :: proc(x: int) -> int {
+	switch x {
+	case 1: return 1
+	case:
+		x += 1
+	}
+}
+main :: proc() {}`, "missing return"},
+	}
+	for tc in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, tc.text, &d)
+		testing.expect(t, !p_ok, tc.needle)
+		checked.destroy_program(&p)
+		found := false
+		for item in d.items {
+			if len(item.message) >= len(tc.needle) {
+				for i in 0 ..< len(item.message) - len(tc.needle) + 1 {
+					if item.message[i:i + len(tc.needle)] == tc.needle {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			testing.expectf(t, false, "missing diagnostic containing %q", tc.needle)
+		}
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}

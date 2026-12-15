@@ -866,6 +866,10 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		advance(p)
 		return parse_for_rest(p, file, tok.pos)
 
+	case .Kw_Switch:
+		advance(p)
+		return parse_switch_rest(p, file, tok.pos)
+
 	case .Kw_Break:
 		advance(p)
 		return new_stmt(p, .Break, tok.pos), true
@@ -1147,6 +1151,103 @@ for_header_has_semicolon :: proc(p: ^Parser) -> bool {
 		}
 	}
 	return false
+}
+
+@(private)
+parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^ast.Stmt, bool) {
+	s := new_stmt(p, .Switch, switch_pos)
+	if peek(p).kind != .LBrace {
+		tag, tag_ok := parse_condition(p, file)
+		if !tag_ok {
+			return nil, false
+		}
+		s.expr = tag
+	}
+	if _, open_ok := expect(p, .LBrace); !open_ok {
+		return nil, false
+	}
+
+	cases := make([dynamic]ast.Switch_Case, 0, 4)
+	for peek(p).kind != .RBrace {
+		if peek(p).kind == .EOF {
+			fail(p, peek(p), "unterminated switch; expected '}'")
+			s.cases = cases[:]
+			return nil, false
+		}
+		if peek(p).kind == .Semicolon {
+			advance(p)
+			continue
+		}
+		case_tok := peek(p)
+		if case_tok.kind != .Kw_Case {
+			fail(p, case_tok, "expected 'case' or '}' in switch")
+			s.cases = cases[:]
+			return nil, false
+		}
+		advance(p)
+
+		values: []^ast.Expr = nil
+		is_default := peek(p).kind == .Colon
+		if !is_default {
+			list, list_ok := parse_comma_expr_list(p, file)
+			if !list_ok {
+				s.cases = cases[:]
+				return nil, false
+			}
+			values = list
+		}
+		if _, colon_ok := expect(p, .Colon); !colon_ok {
+			for v in values {
+				ast.destroy_expr(v)
+			}
+			delete(values)
+			s.cases = cases[:]
+			return nil, false
+		}
+
+		body := make([dynamic]^ast.Stmt, 0, 4)
+		body_ok := true
+		for peek(p).kind != .Kw_Case && peek(p).kind != .RBrace {
+			if peek(p).kind == .EOF {
+				fail(p, peek(p), "unterminated switch case; expected '}'")
+				body_ok = false
+				break
+			}
+			if peek(p).kind == .Semicolon {
+				advance(p)
+				continue
+			}
+			stmt, stmt_ok := parse_stmt(p, file)
+			if !stmt_ok {
+				body_ok = false
+				break
+			}
+			append(&body, stmt)
+		}
+		if !body_ok {
+			for v in values {
+				ast.destroy_expr(v)
+			}
+			delete(values)
+			delete(body)
+			s.cases = cases[:]
+			return nil, false
+		}
+		append(&cases, ast.Switch_Case{
+			values = values,
+			body = body[:],
+			pos = case_tok.pos,
+			is_default = is_default,
+		})
+		s.cases = cases[:]
+	}
+
+	if _, close_ok := expect(p, .RBrace); !close_ok {
+		s.cases = cases[:]
+		return nil, false
+	}
+	s.cases = cases[:]
+	return s, true
 }
 
 @(private)

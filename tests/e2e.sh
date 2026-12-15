@@ -2397,6 +2397,90 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run switch_tagged 42 'package main
+classify :: proc(x: int) -> int {
+	switch x {
+	case 1:
+		return 10
+	case 2, 3:
+		return 20
+	case:
+		return 30
+	}
+}
+main :: proc() -> int {
+	if classify(1) != 10 { return 1 }
+	if classify(2) != 20 { return 2 }
+	if classify(3) != 20 { return 3 }
+	if classify(9) != 30 { return 4 }
+	return 42
+}'
+
+build_and_run switch_tagless 42 'package main
+f :: proc(x: int) -> int {
+	switch {
+	case x < 0:
+		return 1
+	case x == 0:
+		return 2
+	case:
+		return 3
+	}
+}
+main :: proc() -> int {
+	if f(-1) != 1 || f(0) != 2 || f(5) != 3 { return 1 }
+	return 42
+}'
+
+build_and_run switch_strings_and_break 42 'package main
+f :: proc(s: string) -> int {
+	switch s {
+	case "a", "b":
+		return 1
+	case "hello":
+		for i := 0; i < 5; i += 1 {
+			switch i {
+			case 2:
+				break
+			case:
+				if i == 4 { return 2 }
+			}
+		}
+		return 3
+	case:
+		return 4
+	}
+}
+main :: proc() -> int {
+	if f("b") != 1 { return 1 }
+	if f("hello") != 2 { return 2 }
+	if f("zzz") != 4 { return 3 }
+	return 42
+}'
+
+build_and_run switch_defer_and_float 42 'package main
+n: int = 0
+bump :: proc() { n += 1 }
+f :: proc(x: f64) -> int {
+	defer bump()
+	switch x {
+	case 1.5:
+		return 10
+	case 2.5:
+		return 20
+	case:
+		return 30
+	}
+}
+main :: proc() -> int {
+	a := f(1.5)
+	b := f(2.5)
+	c := f(9.0)
+	if a != 10 || b != 20 || c != 30 { return 1 }
+	if n != 3 { return 2 }
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

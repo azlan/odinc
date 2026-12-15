@@ -208,3 +208,32 @@ test_lex_defer_keyword :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, token_kind_name(.Kw_Defer), "'defer'")
 }
+
+@(test)
+test_lex_switch_keywords :: proc(t: ^testing.T) {
+	text := "switch x { case 1: return 0 case: break }"
+	file: source.File
+	source.file_init(&file, "switch.odin", text)
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+
+	testing.expect_value(t, len(diags.items), 0)
+	want := []Token_Kind{
+		.Kw_Switch, .Ident, .LBrace, .Kw_Case, .Int_Lit, .Colon, .Kw_Return, .Int_Lit,
+		.Kw_Case, .Colon, .Kw_Break, .RBrace, .EOF,
+	}
+	if !testing.expect_value(t, len(tokens), len(want)) {
+		return
+	}
+	for i in 0 ..< len(want) {
+		if !testing.expect_value(t, tokens[i].kind, want[i]) {
+			return
+		}
+	}
+	testing.expect_value(t, token_kind_name(.Kw_Switch), "'switch'")
+	testing.expect_value(t, token_kind_name(.Kw_Case), "'case'")
+}

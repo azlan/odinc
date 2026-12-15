@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 247 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 251 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -173,6 +173,8 @@ EOF
   lvalue (`x = e`, `p^ = e`, `g = e`), compound assignment `+=` etc. (evaluating
   the target address once), expression statements (procedure calls),
   `if` / `else if` / `else`, `for {}`, `for cond {}`, `for init; cond; post {}`,
+  `switch` (tagged over int/u8/bool/f32/f64/string/cstring or tagless bool
+  conditions, comma-separated cases, `case:` default, no fallthrough),
   `break`, `continue`, `defer call(...)` / `defer { ... }` with LIFO scope cleanup
   on block exit/return/break/continue, and nested blocks.
 - Lexical scoping with shadowing in nested blocks; redeclaration in the same scope is

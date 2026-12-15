@@ -23,6 +23,8 @@ Token_Kind :: enum {
 	Kw_Break,
 	Kw_Continue,
 	Kw_Defer,
+	Kw_Switch,
+	Kw_Case,
 	Kw_True,
 	Kw_False,
 	Kw_Struct,
@@ -101,6 +103,8 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Kw_Break:       return "'break'"
 	case .Kw_Continue:    return "'continue'"
 	case .Kw_Defer:       return "'defer'"
+	case .Kw_Switch:      return "'switch'"
+	case .Kw_Case:        return "'case'"
 	case .Kw_True:        return "'true'"
 	case .Kw_False:       return "'false'"
 	case .Kw_Struct:      return "'struct'"
@@ -265,6 +269,8 @@ keyword_kind :: proc(word: string) -> Token_Kind {
 	case "break":    return .Kw_Break
 	case "continue": return .Kw_Continue
 	case "defer":    return .Kw_Defer
+	case "switch":   return .Kw_Switch
+	case "case":     return .Kw_Case
 	case "true":     return .Kw_True
 	case "false":    return .Kw_False
 	case "struct":   return .Kw_Struct

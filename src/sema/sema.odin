@@ -952,6 +952,7 @@ Checker :: struct {
 	diags: ^diag.List,
 	scopes: Scopes,
 	loop_depth: int,
+	break_depth: int,
 	ok: bool,
 }
 
@@ -2313,13 +2314,102 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		}
 
 		c.loop_depth += 1
+		c.break_depth += 1
 		body, body_ok := check_block(c, stmt.body)
+		c.break_depth -= 1
 		c.loop_depth -= 1
 		scopes_pop(&c.scopes)
 		if !body_ok {
 			return nil, false
 		}
 		s.body = body
+		return s, true
+
+	case .Switch:
+		s := new_stmt(c, .Switch, stmt.pos)
+		tag: ^checked.Expr = nil
+		tag_type := types.INVALID
+		if stmt.expr != nil {
+			tag = check_expr(c, stmt.expr, false)
+			if tag == nil {
+				return nil, false
+			}
+			tag_type = tag.type
+			tag_kind := types.kind_of(&c.program.types, tag_type)
+			#partial switch tag_kind {
+			case .Int, .U8, .Bool, .F32, .F64, .String, .CString:
+			case:
+				diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or string, got %s", type_name(&c.program.types, tag_type))
+				return nil, false
+			}
+			s.expr = tag
+		}
+
+		c.break_depth += 1
+		cases := make([dynamic]checked.Switch_Case, 0, len(stmt.cases))
+		has_default := false
+		cases_ok := true
+		for ac in stmt.cases {
+			cc: checked.Switch_Case
+			cc.pos = ac.pos
+			cc.is_default = ac.is_default
+			if ac.is_default {
+				if has_default {
+					diag.add(c.diags, ac.pos, "multiple default cases in switch")
+					cases_ok = false
+					break
+				}
+				has_default = true
+			} else {
+				values := make([]^checked.Expr, len(ac.values))
+				values_ok := true
+				for av, vi in ac.values {
+					ce := check_expr(c, av, false)
+					if ce == nil {
+						values_ok = false
+						break
+					}
+					if stmt.expr != nil {
+						if !coerce_expr(c, ce, tag_type) {
+							diag.add(c.diags, av.pos, "case value has type %s, expected %s", type_name(&c.program.types, ce.type), type_name(&c.program.types, tag_type))
+							values_ok = false
+							break
+						}
+					} else {
+						if ce.type != types.BOOL {
+							diag.add(c.diags, av.pos, "switch case condition must be 'bool', got %s", type_name(&c.program.types, ce.type))
+							values_ok = false
+							break
+						}
+					}
+					values[vi] = ce
+				}
+				if !values_ok {
+					delete(values)
+					cases_ok = false
+					break
+				}
+				cc.values = values
+			}
+			body, body_ok := check_block(c, ac.body)
+			if !body_ok {
+				delete(cc.values)
+				cases_ok = false
+				break
+			}
+			cc.body = body
+			append(&cases, cc)
+		}
+		c.break_depth -= 1
+		if !cases_ok {
+			for cc in cases {
+				delete(cc.values)
+				delete(cc.body)
+			}
+			delete(cases)
+			return nil, false
+		}
+		s.cases = cases[:]
 		return s, true
 
 	case .Block:
@@ -2332,8 +2422,8 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		return s, true
 
 	case .Break:
-		if c.loop_depth == 0 {
-			diag.add(c.diags, stmt.pos, "'break' is only allowed inside a loop")
+		if c.break_depth == 0 {
+			diag.add(c.diags, stmt.pos, "'break' is only allowed inside a loop or switch")
 			return nil, false
 		}
 		return new_stmt(c, .Break, stmt.pos), true
@@ -2391,6 +2481,20 @@ stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
 		return sequence_always_returns(s.body)
 	case .If:
 		return len(s.else_body) > 0 && sequence_always_returns(s.body) && sequence_always_returns(s.else_body)
+	case .Switch:
+		has_default := false
+		if len(s.cases) == 0 {
+			return false
+		}
+		for c in s.cases {
+			if c.is_default {
+				has_default = true
+			}
+			if !sequence_always_returns(c.body) {
+				return false
+			}
+		}
+		return has_default
 	}
 	return false
 }
@@ -2794,6 +2898,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		}
 		c.procedure = &program.procs[i]
 		c.loop_depth = 0
+		c.break_depth = 0
 		c.ok = true
 
 		scopes_push(&c.scopes)
