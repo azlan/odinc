@@ -10630,7 +10630,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			conv_base := call_base_name(e.name)
 			target_type, is_conversion := conversion_target(e.name)
 			if !is_conversion {
-				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd || types.kind_of(&c.program.types, tid) == .Struct) {
+				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd || types.kind_of(&c.program.types, tid) == .Struct || types.kind_of(&c.program.types, tid) == .String || types.kind_of(&c.program.types, tid) == .CString || types.kind_of(&c.program.types, tid) == .Slice) {
 					target_type = tid
 					is_conversion = true
 				}
@@ -10663,6 +10663,17 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					}
 				}
 			}
+			if !is_conversion {
+				suf_buf_cs := make([]u8, 1 + len(conv_base))
+				suf_buf_cs[0] = '$'
+				copy(suf_buf_cs[1:], conv_base)
+				sid_cs := types.find_by_suffix(&c.program.types, string(suf_buf_cs))
+				delete(suf_buf_cs)
+				if sid_cs != types.INVALID && (types.is_distinct(&c.program.types, sid_cs) || types.kind_of(&c.program.types, sid_cs) == .Union || types.kind_of(&c.program.types, sid_cs) == .Slice || types.kind_of(&c.program.types, sid_cs) == .Pointer || types.kind_of(&c.program.types, sid_cs) == .Struct) {
+					target_type = sid_cs
+					is_conversion = true
+				}
+			}
 			if is_conversion {
 				if len(e.args) != 1 {
 					diag.add(c.diags, e.pos, "'%s' conversion expects exactly 1 argument, got %d", e.name, len(e.args))
@@ -10693,6 +10704,14 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					return out
 				}
 				if target_type == types.STRING && arg_kind == .Slice && types.elem_of(&c.program.types, arg.type) == types.U8 {
+					out := new_expr(c)
+					out.kind = .Transmute
+					out.type = target_type
+					out.pos = e.pos
+					out.left = arg
+					return out
+				}
+				if target_type == types.STRING && (arg_kind == .Slice || arg_kind == .Multi_Pointer || arg_kind == .Array) {
 					out := new_expr(c)
 					out.kind = .Transmute
 					out.type = target_type
@@ -10758,7 +10777,7 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 			if scopes_lookup(&c.scopes, e.name) >= 0 {
 				diag.add(c.diags, e.pos, "identifier '%s' is not a procedure", e.name)
 			} else {
-				diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
+diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return nil
 		}
@@ -11119,8 +11138,15 @@ call_return_type_at :: proc(c: ^Checker, e: ^checked.Expr, index: int) -> types.
 	if e.kind == .Free {
 		return e.type
 	}
+	if e.kind == .Conversion {
+		return e.type
+	}
 	if e.callee >= 0 {
-		return c.program.procs[e.callee].returns[index].type
+		rets_cr := c.program.procs[e.callee].returns
+		if index < 0 || index >= len(rets_cr) {
+			return types.VOID
+		}
+		return rets_cr[index].type
 	}
 	return types.proc_data(&c.program.types, e.left.type).returns[index]
 }
@@ -12161,6 +12187,12 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				return nil, false
 			}
 			nret = call_return_count(c, call_checked)
+			if nret == 1 {
+				cr_ty_is := call_return_type_at(c, call_checked, 0)
+				if cr_ty_is == types.STRING || cr_ty_is == types.CSTRING {
+					iter_is_string = true
+				}
+			}
 		} else {
 			probe := check_expr(c, stmt.expr, false)
 			if probe != nil {

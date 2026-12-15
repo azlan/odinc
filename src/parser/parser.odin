@@ -3288,6 +3288,52 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			}
 		}
 	}
+	hoist_nested_aliases(body)
+}
+
+@(private)
+hoist_nested_alias_list :: proc(list: []^ast.Stmt) {
+	if len(list) < 2 {
+		return
+	}
+	// Stable partition: nested-proc alias declarations first.
+	out_list := make([]^ast.Stmt, len(list))
+	defer delete(out_list)
+	w := 0
+	for bs in list {
+		if bs.kind == .Var_Decl && bs.expr != nil && bs.expr.kind == .Ident && len(bs.expr.name) > 15 && bs.expr.name[:15] == "__odinc_nested_" {
+			out_list[w] = bs
+			w += 1
+		}
+	}
+	if w == 0 {
+		return
+	}
+	for bs in list {
+		if !(bs.kind == .Var_Decl && bs.expr != nil && bs.expr.kind == .Ident && len(bs.expr.name) > 15 && bs.expr.name[:15] == "__odinc_nested_") {
+			out_list[w] = bs
+			w += 1
+		}
+	}
+	copy(list, out_list)
+}
+
+@(private)
+hoist_nested_aliases :: proc(list: []^ast.Stmt) {
+	hoist_nested_alias_list(list)
+	for bs in list {
+		if len(bs.body) > 0 {
+			hoist_nested_aliases(bs.body)
+		}
+		if len(bs.else_body) > 0 {
+			hoist_nested_aliases(bs.else_body)
+		}
+		for &case_h in bs.cases {
+			if len(case_h.body) > 0 {
+				hoist_nested_aliases(case_h.body)
+			}
+		}
+	}
 }
 
 @(private)
