@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 259 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 261 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -60,7 +60,11 @@ EOF
 
 ./bin/odinc build /tmp/hello.odin -o /tmp/hello
 /tmp/hello
+./bin/odinc check /tmp/hello.odin
 ```
+
+`tools/bench.sh` runs a repeatable hello-world compile+link timing benchmark
+(`REPS=20` by default).
 
 ## Implemented subset
 

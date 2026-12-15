@@ -57,6 +57,56 @@ find_interpreter :: proc() -> string {
 	return ""
 }
 
+
+// check_file runs lexing, parsing, package loading, and semantic checking
+// without generating code or linking.
+check_file :: proc(src_path, text: string) -> bool {
+	file: src.File
+	src.file_init(&file, src_path, text)
+	defer src.file_destroy(&file)
+
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	tokens := lexer.lex_all(&file, &diags)
+	defer delete(tokens)
+	if len(diags.items) > 0 {
+		report_diagnostics(&file, &diags)
+		return false
+	}
+
+	ast_file, parsed := parser.parse(&file, tokens, &diags)
+	if !parsed {
+		report_diagnostics(&file, &diags)
+		if len(diags.items) == 0 {
+			fmt.eprintln("odinc: parse failed without a diagnostic")
+		}
+		return false
+	}
+	defer ast.destroy_file(ast_file)
+
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags)
+	defer packages.destroy_loaded(&loaded)
+	if !loaded_ok {
+		report_diagnostics(&file, &diags)
+		if len(diags.items) == 0 {
+			fmt.eprintln("odinc: package loading failed without a diagnostic")
+		}
+		return false
+	}
+
+	program, checked_ok := sema.check(ast_file, &diags)
+	defer checked.destroy_program(&program)
+	if !checked_ok {
+		report_diagnostics(&file, &diags)
+		if len(diags.items) == 0 {
+			fmt.eprintln("odinc: semantic check failed without a diagnostic")
+		}
+		return false
+	}
+	return true
+}
+
 // compile_and_link runs the frontend and then:
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker

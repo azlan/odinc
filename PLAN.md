@@ -88,7 +88,9 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     variadic arguments;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 80 unit tests and 259 end-to-end compile/run/reject tests pass via
+- `odinc check <file.odin>` frontend-only validation and `tools/bench.sh` repeatable
+  hello compile+link benchmark harness are available.
+- 80 unit tests and 261 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,

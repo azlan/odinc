@@ -2600,6 +2600,34 @@ main :: proc() -> int {
 	return 42
 }'
 
+# odinc check command: frontend-only validation.
+CHECK_OK="$TMP/check_ok.odin"
+printf '%s\n' 'package main
+main :: proc() -> int { return 42 }' > "$CHECK_OK"
+if "$ODIN_BIN" check "$CHECK_OK" >"$TMP/check_ok.out" 2>"$TMP/check_ok.err"; then
+	echo "ok   check_command_ok"
+	pass=$((pass + 1))
+else
+	echo "FAIL check_command_ok: expected success" >&2
+	cat "$TMP/check_ok.err" >&2
+	fail=$((fail + 1))
+fi
+
+CHECK_BAD="$TMP/check_bad.odin"
+printf '%s\n' 'package main
+main :: proc() -> int { return missing }' > "$CHECK_BAD"
+if "$ODIN_BIN" check "$CHECK_BAD" >"$TMP/check_bad.out" 2>"$TMP/check_bad.err"; then
+	echo "FAIL check_command_reject: expected failure" >&2
+	fail=$((fail + 1))
+elif ! grep -q "undeclared identifier" "$TMP/check_bad.err"; then
+	echo "FAIL check_command_reject: missing diagnostic" >&2
+	cat "$TMP/check_bad.err" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   check_command_reject"
+	pass=$((pass + 1))
+fi
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

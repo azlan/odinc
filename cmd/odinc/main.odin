@@ -13,6 +13,7 @@ print_usage :: proc() {
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
 	fmt.println("  odinc build <file.odin> [-o <path>]")
+	fmt.println("  odinc check <file.odin>")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
 }
 
@@ -68,6 +69,22 @@ main :: proc() {
 		defer delete(data)
 
 		if !driver.compile_and_link(src_path, string(data), out_path) {
+			os.exit(1)
+		}
+
+	case "check":
+		if len(args) != 3 {
+			fmt.eprintln("odinc: usage: odinc check <file.odin>")
+			os.exit(2)
+		}
+		src_path := args[2]
+		data, read_err := os.read_entire_file(src_path, context.allocator)
+		if read_err != nil {
+			fmt.eprintfln("odinc: could not read '%s': %v", src_path, read_err)
+			os.exit(1)
+		}
+		defer delete(data)
+		if !driver.check_file(src_path, string(data)) {
 			os.exit(1)
 		}
 
