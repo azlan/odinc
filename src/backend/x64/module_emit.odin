@@ -5279,6 +5279,38 @@ emit_union_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+emit_union_case_compare :: proc(p: ^Proc_Builder, tag_disp: i32, union_type: types.ID, value: ^checked.Expr, body_label: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	udata := types.union_data(tt, union_type)
+	if value.kind == .Nil_Literal {
+		mov_r64_m64(e, .RAX, .RBP, tag_disp + i32(udata.tag_offset))
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, body_label)
+		return
+	}
+	if value.kind == .Conversion && value.left != nil {
+		variant_id := u64(value.left.type)
+		mov_r64_m64(e, .RAX, .RBP, tag_disp + i32(udata.tag_offset))
+		mov_r64_imm64(e, .RCX, variant_id)
+		cmp_r64_r64(e, .RAX, .RCX)
+		next_label := new_label(p)
+		emit_jcc(p, .NE, next_label)
+		mov_r64_m64(e, .RCX, .RBP, tag_disp)
+		emit_expr(p, value.left)
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .E, body_label)
+		bind_label(p, next_label)
+		return
+	}
+	emit_expr(p, value)
+	mov_r64_m64(e, .RCX, .RAX, i32(udata.tag_offset))
+	mov_r64_m64(e, .RAX, .RBP, tag_disp + i32(udata.tag_offset))
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .E, body_label)
+}
+
+@(private)
 emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	e := &p.m.e
 	switch stmt.kind {
@@ -5642,7 +5674,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		if stmt.expr != nil {
 			tag := stmt.expr
 			tag_kind := types.kind_of(&p.m.program.types, tag.type)
-			tag_size := 16 if tag_kind == .String else 8
+			tag_size := 16 if tag_kind == .String else (types.size_of(&p.m.program.types, tag.type) if tag_kind == .Union else 8)
 			tag_off := alloc_temp(p, tag_size)
 			tag_disp := -i32(tag_off)
 			emit_expr(p, tag)
@@ -5652,6 +5684,10 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					continue
 				}
 				for value in c.values {
+					if tag_kind == .Union {
+						emit_union_case_compare(p, tag_disp, tag.type, value, body_labels[i])
+						continue
+					}
 					if value.kind == .Range_Expr {
 						signed_range := is_signed_int_kind(tag_kind)
 						hi_label := new_label(p)

@@ -1073,7 +1073,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			case .Quo:
 				den := br * br + bi * bi
 				if den == 0 {
-					diag.add(env.diags, e.pos, "division by zero in constant expression")
+diag.add(env.diags, e.pos, "division by zero in constant expression")
 					return {}, false
 				}
 				return Const_Value{type = left.type, float_value = (ar * br + ai * bi) / den, imag_value = (ai * br - ar * bi) / den}, true
@@ -1142,7 +1142,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 					return Const_Value{type = res_type, int_value = wrap_int_value(env.tt, res_type, a ~ b)}, true
 								case .Mod:
 					if b == 0 {
-						diag.add(env.diags, e.pos, "division by zero in constant expression")
+diag.add(env.diags, e.pos, "division by zero in constant expression")
 						return {}, false
 					}
 					raw := a % b
@@ -1159,7 +1159,7 @@ case .Quo, .Rem:
 					if signed {
 						sb := i64(b)
 						if sb == 0 {
-							diag.add(env.diags, e.pos, "division by zero in constant expression")
+diag.add(env.diags, e.pos, "division by zero in constant expression")
 							return {}, false
 						}
 						sa := i64(a)
@@ -1174,7 +1174,7 @@ case .Quo, .Rem:
 						}
 					} else {
 						if b == 0 {
-							diag.add(env.diags, e.pos, "division by zero in constant expression")
+diag.add(env.diags, e.pos, "division by zero in constant expression")
 							return {}, false
 						}
 						if e.binary_op == .Quo {
@@ -1197,13 +1197,13 @@ case .Quo, .Rem:
 					return Const_Value{type = left.type, float_value = left.float_value * right.float_value}, true
 				case .Quo:
 					if right.float_value == 0.0 {
-						diag.add(env.diags, e.pos, "division by zero in constant expression")
+diag.add(env.diags, e.pos, "division by zero in constant expression")
 						return {}, false
 					}
 					return Const_Value{type = left.type, float_value = left.float_value / right.float_value}, true
 				case .Mod:
 					if right.float_value == 0.0 {
-						diag.add(env.diags, e.pos, "division by zero in constant expression")
+diag.add(env.diags, e.pos, "division by zero in constant expression")
 						return {}, false
 					}
 					{
@@ -5956,6 +5956,12 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 		return false
 	}
+	if expr.kind == .Ternary && types.is_float(tt, want) && expr.right != nil && expr.low != nil {
+		if coerce_expr(c, expr.right, want) && coerce_expr(c, expr.low, want) {
+			expr.type = want
+			return true
+		}
+	}
 	if is_const_int_expr(expr) && types.is_float(tt, want) {
 		if cv_cf, cv_cf_ok := checked_const_int_value(expr); cv_cf_ok {
 			fv_cf := f64(i64(cv_cf))
@@ -6054,6 +6060,19 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.right = nil
 		expr.args = nil
 		return true
+	}
+	if (types.kind_of(tt, expr.type) == .Pointer && types.kind_of(tt, want) == .Multi_Pointer) || (types.kind_of(tt, expr.type) == .Multi_Pointer && types.kind_of(tt, want) == .Pointer) {
+		if types.elem_of(tt, expr.type) == types.elem_of(tt, want) {
+			saved_pm := expr^
+			boxed_pm := new_expr(c)
+			boxed_pm^ = saved_pm
+			expr.kind = .Conversion
+			expr.type = want
+			expr.left = boxed_pm
+			expr.right = nil
+			expr.args = nil
+			return true
+		}
 	}
 	if types.kind_of(tt, expr.type) == .Struct {
 		data_use := types.struct_data(tt, expr.type)
@@ -7116,6 +7135,33 @@ diag.add(c.diags, e.pos, "cannot take the address of this expression")
 		matches := 0
 		match_type := types.INVALID
 		match_value: u64 = 0
+		if c.expected_type != types.INVALID && types.kind_of(&c.program.types, c.expected_type) == .Union {
+			for variant_us in types.union_data(&c.program.types, c.expected_type).variants {
+				if types.is_enum(&c.program.types, variant_us) && c.enums != nil {
+					if v_us, ok_us := find_enum_member(&c.program.types, c.enums, variant_us, e.name); ok_us {
+						out := new_expr(c)
+						out.kind = .Int_Literal
+						out.type = variant_us
+						out.pos = e.pos
+						out.int_value = v_us
+						return out
+					}
+				} else if types.kind_of(&c.program.types, variant_us) == .Union {
+					for variant_us2 in types.union_data(&c.program.types, variant_us).variants {
+						if types.is_enum(&c.program.types, variant_us2) && c.enums != nil {
+							if v_us2, ok_us2 := find_enum_member(&c.program.types, c.enums, variant_us2, e.name); ok_us2 {
+								out := new_expr(c)
+								out.kind = .Int_Literal
+								out.type = variant_us2
+								out.pos = e.pos
+								out.int_value = v_us2
+								return out
+							}
+						}
+					}
+				}
+			}
+		}
 		if c.expected_type != types.INVALID && c.enums != nil {
 			exp_enum := types.INVALID
 			ek := types.kind_of(&c.program.types, c.expected_type)
@@ -12397,8 +12443,8 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			tag_type = tag.type
 			tag_kind := types.kind_of(&c.program.types, tag_type)
-			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid && tag_kind != .Bit_Set {
-				diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or string, got %s", type_name(&c.program.types, tag_type))
+			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid && tag_kind != .Bit_Set && tag_kind != .Union {
+diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or string, got %s", type_name(&c.program.types, tag_type))
 				return nil, false
 			}
 			s.expr = tag
