@@ -1714,9 +1714,9 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 	// Range and collection loops:
 	//   for i in start..<end { ... } / start..=end
 	//   for v in collection { ... }
-	//   for i, v in collection { ... }
+	//   for v, i in collection { ... }
 	if peek(p).kind == .Ident {
-		iter_form := 0 // 1 = `v in`, 2 = `i, v in`
+		iter_form := 0 // 1 = `v in`, 2 = `v, i in`
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "in" {
 			iter_form = 1
 		} else if peek_next(p).kind == .Comma && p.at + 3 < len(p.tokens) &&
@@ -1776,6 +1776,9 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				p.range_counter += 1
 				name_tok := first_tok
 				var_name := text_of(file, name_tok)
+				if var_name == "_" {
+					var_name = fmt.aprintf("__range_var_%d", p.range_counter)
+				}
 				end_name := fmt.aprintf("__range_end_%d", p.range_counter)
 
 				// __range_end := end_expr
@@ -1835,7 +1838,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 			iter_name := fmt.aprintf("__iter_%d", p.iter_counter)
 			idx_name := fmt.aprintf("__idx_%d", p.iter_counter)
 			pos := first_tok.pos
-			value_tok := second_tok if iter_form == 2 else first_tok
+			value_tok := first_tok
 
 			// __iter_N := collection_expr
 			iter_decl := new_stmt(p, .Var_Decl, pos)
@@ -1874,11 +1877,11 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 			new_body := make([]^ast.Stmt, len(body) + prepend_count)
 			bi := 0
 			if iter_form == 2 {
-				// i := __idx_N
-				index_decl := new_stmt(p, .Var_Decl, first_tok.pos)
-				index_decl.name = text_of(file, first_tok)
-				index_decl.name_pos = first_tok.pos
-				index_decl.expr = make_ident_expr(idx_name, first_tok.pos)
+				// i := __idx_N (second variable is the index)
+				index_decl := new_stmt(p, .Var_Decl, second_tok.pos)
+				index_decl.name = text_of(file, second_tok)
+				index_decl.name_pos = second_tok.pos
+				index_decl.expr = make_ident_expr(idx_name, second_tok.pos)
 				new_body[bi] = index_decl
 				bi += 1
 			}
@@ -2115,6 +2118,32 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			advance(p)
 			node := new(ast.Expr)
 			node^ = ast.Expr{kind = .Or_Return, pos = tok.pos, left = base}
+			base = node
+			continue
+		}
+		if tok.kind == .Ident && text_of(file, tok) == "or_break" {
+			advance(p)
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Or_Break, pos = tok.pos, left = base}
+			base = node
+			continue
+		}
+		if tok.kind == .Ident && text_of(file, tok) == "or_continue" {
+			advance(p)
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Or_Continue, pos = tok.pos, left = base}
+			base = node
+			continue
+		}
+		if tok.kind == .Ident && text_of(file, tok) == "or_else" {
+			advance(p)
+			fallback, fallback_ok := parse_unary(p, file)
+			if !fallback_ok {
+				ast.destroy_expr(base)
+				return nil, false
+			}
+			node := new(ast.Expr)
+			node^ = ast.Expr{kind = .Or_Else, pos = tok.pos, left = base, right = fallback}
 			base = node
 			continue
 		}

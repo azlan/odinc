@@ -2833,13 +2833,13 @@ main :: proc() -> int {
 	a := [3]int{1, 2, 3}
 	s := a[1:]
 	total := 0
-	for i, v in s { total += i * 10 + v }
+	for v, i in s { total += i * 10 + v }
 	if total != 15 { return 2 }
 	bytes := 0
 	for ch in "hello" { bytes += int(ch) }
 	if bytes != 532 { return 3 }
 	n := 0
-	for i, v in a {
+	for v, i in a {
 		if i == 1 { continue }
 		if v == 3 { break }
 		n += v
@@ -3045,6 +3045,53 @@ main :: proc() -> int {
 	if n != 22 || good || counter != 3 { return 3 }
 	n2, good2 := g(false)
 	if n2 != 0 || good2 || counter != 4 { return 4 }
+	return 42
+}'
+
+build_and_run or_break_continue_else 42 'package main
+next_val :: proc(i: int) -> (int, bool) { return i + 1, i < 2 }
+next_plus :: proc(ok: bool) -> (int, bool) { return 40, ok }
+main :: proc() -> int {
+	sum := 0
+	for i := 0; i < 10; i += 1 {
+		v := next_val(i) or_continue
+		sum += v
+	}
+	if sum != 3 { return 1 }
+	n := 0
+	for i := 0; i < 10; i += 1 {
+		v := next_val(i) or_break
+		n += v
+	}
+	if n != 3 { return 2 }
+	x := next_plus(true) or_else 7
+	if x != 40 { return 3 }
+	y := next_plus(false) or_else 7
+	if y != 7 { return 4 }
+	return 42
+}'
+
+build_and_run blank_identifier_discards 42 'package main
+divmod :: proc(n, d: int) -> (int, int) { return n / d, n % d }
+main :: proc() -> int {
+	_ = 1 + 2
+	_, r := divmod(100, 7)
+	if r != 2 { return 1 }
+	q, _ := divmod(100, 7)
+	if q != 14 { return 2 }
+	a := 0
+	b := 0
+	a, b = divmod(84, 2)
+	if a != 42 || b != 0 { return 3 }
+	_, b = divmod(99, 3)
+	if b != 0 { return 4 }
+	sum := 0
+	arr := [3]int{10, 20, 12}
+	for v, _ in arr { sum += v }
+	if sum != 42 { return 5 }
+	cnt := 0
+	for _ in 0..<3 { cnt += 1 }
+	if cnt != 3 { return 6 }
 	return 42
 }'
 

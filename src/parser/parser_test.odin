@@ -768,7 +768,7 @@ main :: proc() -> int {
 	for v in make_arr() {
 		total += v
 	}
-	for i, v in make_arr() {
+	for v, i in make_arr() {
 		total += i + v
 	}
 	for b in "abc" {
@@ -833,7 +833,7 @@ main :: proc() -> int {
 	testing.expect_value(t, val1.expr.right.name, "__idx_1")
 	testing.expect_value(t, loop1.body[1].kind, ast.Stmt_Kind.Assign)
 
-	// Two-variable form: for i, v in make_arr() { total += i + v }
+	// Two-variable form: for v, i in make_arr() { total += i + v }
 	block2 := body[2]
 	testing.expect_value(t, block2.kind, ast.Stmt_Kind.Block)
 	testing.expect_value(t, block2.body[0].name, "__iter_2")
@@ -894,7 +894,7 @@ main :: proc() {
 	rows := [2][2]int{[2]int{1, 2}, [2]int{3, 4}}
 	total := 0
 	for i, row in rows {
-		for j, x in row {
+		for x, j in row {
 			total += i + j + x
 		}
 	}

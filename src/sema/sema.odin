@@ -2275,13 +2275,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 		return out
 
-	case .Or_Return:
+	case .Or_Return, .Or_Break, .Or_Continue:
 		left := check_expr_impl(c, e.left, false, true)
 		if left == nil {
 			return nil
 		}
 		if left.kind != .Call {
-			diag.add(c.diags, e.pos, "'or_return' requires a procedure call")
+			diag.add(c.diags, e.pos, "'%s' requires a procedure call", "or_return" if e.kind == .Or_Return else ("or_break" if e.kind == .Or_Break else "or_continue"))
 			return nil
 		}
 		nret := call_return_count(c, left)
@@ -2294,22 +2294,68 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			diag.add(c.diags, e.pos, "'or_return' does not support float error values yet")
 			return nil
 		}
-		err_index := -1
-		for ret, i in c.procedure.returns {
-			if ret.type == err_type {
-				err_index = i
-			}
-		}
-		if err_index < 0 {
-			diag.add(c.diags, e.pos, "'or_return' error type %s is not returned by the enclosing procedure", type_name(&c.program.types, err_type))
+		if e.kind == .Or_Break && c.break_depth == 0 {
+			diag.add(c.diags, e.pos, "'or_break' is only allowed inside a loop or switch")
 			return nil
 		}
+		if e.kind == .Or_Continue && c.loop_depth == 0 {
+			diag.add(c.diags, e.pos, "'or_continue' is only allowed inside a loop")
+			return nil
+		}
+		err_index := -1
+		if e.kind == .Or_Return {
+			for ret, i in c.procedure.returns {
+				if ret.type == err_type {
+					err_index = i
+				}
+			}
+			if err_index < 0 {
+				diag.add(c.diags, e.pos, "'or_return' error type %s is not returned by the enclosing procedure", type_name(&c.program.types, err_type))
+				return nil
+			}
+		}
 		out := new_expr(c)
-		out.kind = .Or_Return
+		out.kind = .Or_Return if e.kind == .Or_Return else (.Or_Break if e.kind == .Or_Break else .Or_Continue)
 		out.pos = e.pos
 		out.left = left
 		out.type = value_type
 		out.or_index = err_index
+		return out
+
+	case .Or_Else:
+		left := check_expr_impl(c, e.left, false, true)
+		if left == nil {
+			return nil
+		}
+		if left.kind != .Call {
+			diag.add(c.diags, e.pos, "'or_else' requires a procedure call")
+			return nil
+		}
+		nret := call_return_count(c, left)
+		if nret < 2 {
+			diag.add(c.diags, e.pos, "'or_else' requires a call returning a value and an ok/error result")
+			return nil
+		}
+		err_type := call_return_type_at(c, left, nret - 1)
+		if types.is_float(&c.program.types, err_type) {
+			diag.add(c.diags, e.pos, "'or_else' does not support float ok/error values yet")
+			return nil
+		}
+		value_type := call_return_type_at(c, left, 0)
+		fallback := check_expr(c, e.right, false)
+		if fallback == nil {
+			return nil
+		}
+		if fallback.kind != .Panic && !coerce_expr(c, fallback, value_type) {
+			diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_name(&c.program.types, fallback.type), type_name(&c.program.types, value_type))
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Or_Else
+		out.pos = e.pos
+		out.left = left
+		out.right = fallback
+		out.type = value_type
 		return out
 
 	case .Call:
@@ -2739,12 +2785,15 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			n := len(stmt.names)
 			for name, i in stmt.names {
+				if name == "_" {
+					continue
+				}
 				if scopes_lookup_current(&c.scopes, name) {
 					diag.add(c.diags, stmt.name_positions[i], "redeclaration of '%s' in this scope", name)
 					return nil, false
 				}
 				for j in 0 ..< i {
-					if stmt.names[j] == name {
+					if stmt.names[j] == name && name != "_" {
 						diag.add(c.diags, stmt.name_positions[i], "redeclaration of '%s' in this scope", name)
 						return nil, false
 					}
@@ -2755,7 +2804,9 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				for i in 0 ..< n {
 					index := len(c.procedure.locals)
 					append(&c.procedure.locals, checked.Local{name = stmt.names[i], type = declared_type, pos = stmt.name_positions[i]})
-					scopes_declare(&c.scopes, stmt.names[i], index)
+					if stmt.names[i] != "_" {
+						scopes_declare(&c.scopes, stmt.names[i], index)
+					}
 					local_indices[i] = index
 				}
 				s := new_stmt(c, .Init_Locals, stmt.pos)
@@ -2797,7 +2848,9 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			for i in 0 ..< n {
 				index := len(c.procedure.locals)
 				append(&c.procedure.locals, checked.Local{name = stmt.names[i], type = local_types[i], pos = stmt.name_positions[i]})
-				scopes_declare(&c.scopes, stmt.names[i], index)
+				if stmt.names[i] != "_" {
+					scopes_declare(&c.scopes, stmt.names[i], index)
+				}
 				local_indices[i] = index
 			}
 			s := new_stmt(c, .Init_Locals, stmt.pos)
@@ -2814,7 +2867,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			declared_type = t
 		}
-		if scopes_lookup_current(&c.scopes, stmt.name) {
+		if stmt.name != "_" && scopes_lookup_current(&c.scopes, stmt.name) {
 			diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.name)
 			return nil, false
 		}
@@ -2825,7 +2878,9 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			index := len(c.procedure.locals)
 			append(&c.procedure.locals, checked.Local{name = stmt.name, type = declared_type, pos = stmt.name_pos})
-			scopes_declare(&c.scopes, stmt.name, index)
+			if stmt.name != "_" {
+				scopes_declare(&c.scopes, stmt.name, index)
+			}
 			s := new_stmt(c, .Init_Local, stmt.pos)
 			s.local = index
 			return s, true
@@ -2855,17 +2910,36 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		}
 		index := len(c.procedure.locals)
 		append(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos})
-		scopes_declare(&c.scopes, stmt.name, index)
+		if stmt.name != "_" {
+			scopes_declare(&c.scopes, stmt.name, index)
+		}
 		s := new_stmt(c, .Init_Local, stmt.pos)
 		s.local = index
 		s.expr = expr
 		return s, true
 
 	case .Assign:
+		if stmt.lhs_list == nil && stmt.lhs != nil && stmt.lhs.kind == .Ident && stmt.lhs.name == "_" {
+			if stmt.assign_op != .Set {
+				diag.add(c.diags, stmt.pos, "cannot compound-assign to '_'")
+				return nil, false
+			}
+			rhs := check_expr(c, stmt.expr, false)
+			if rhs == nil {
+				return nil, false
+			}
+			s := new_stmt(c, .Expr, stmt.pos)
+			s.expr = rhs
+			return s, true
+		}
 		if stmt.lhs_list != nil {
 			n := len(stmt.lhs_list)
 			lhs_checked := make([]^checked.Expr, n)
 			for a, i in stmt.lhs_list {
+				if a.kind == .Ident && a.name == "_" {
+					lhs_checked[i] = nil
+					continue
+				}
 				lhs := check_expr(c, a, false)
 				if lhs == nil {
 					return nil, false
@@ -2889,8 +2963,19 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				return nil, false
 			}
 			for i in 0 ..< n {
-				lhs_type := lhs_checked[i].type
 				value_type := multi_rhs_value_type(c, rhs, i)
+				if lhs_checked[i] == nil {
+					hidden := len(c.procedure.locals)
+					append(&c.procedure.locals, checked.Local{name = "_", type = value_type, pos = stmt.lhs_list[i].pos})
+					le := new_expr(c)
+					le.kind = .Local
+					le.pos = stmt.lhs_list[i].pos
+					le.local = hidden
+					le.type = value_type
+					lhs_checked[i] = le
+					continue
+				}
+				lhs_type := lhs_checked[i].type
 				if rhs.is_call_spread {
 					if value_type != lhs_type {
 						diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, value_type), type_name(&c.program.types, lhs_type))
@@ -3108,7 +3193,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if expr == nil {
 			return nil, false
 		}
-		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return {
+		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue {
 			diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}
