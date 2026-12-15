@@ -88,6 +88,8 @@ Const_Entry :: struct {
 @(private)
 Const_Env :: struct {
 	entries: [dynamic]Const_Entry,
+	// Allocations produced while folding constant string concatenations.
+	owned_strings: [dynamic][]u8,
 	diags: ^diag.List,
 	tt: ^types.Table,
 }
@@ -328,6 +330,13 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 
 		switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo, .Rem, .And, .Or, .Xor:
+			if e.binary_op == .Add && left.type == types.STRING && right.type == types.STRING {
+				concatenated := make([]u8, len(left.string_bytes) + len(right.string_bytes))
+				copy(concatenated, left.string_bytes)
+				copy(concatenated[len(left.string_bytes):], right.string_bytes)
+				append(&env.owned_strings, concatenated)
+				return Const_Value{type = types.STRING, string_bytes = concatenated}, true
+			}
 			if left.type == types.INT && right.type == types.INT {
 				a := left.int_value
 				b := right.int_value
@@ -1101,7 +1110,8 @@ check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> 
 
 		switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo:
-			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type)) {
+			is_string_add := e.binary_op == .Add && left.type == types.STRING && right.type == types.STRING
+			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add) {
 				diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -2006,6 +2016,12 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 	const_env.diags = diags
 	const_env.tt = &program.types
 	defer delete(const_env.entries)
+	defer {
+		for bytes in const_env.owned_strings {
+			delete(bytes)
+		}
+		delete(const_env.owned_strings)
+	}
 	for &cd in file.consts {
 		append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
 	}

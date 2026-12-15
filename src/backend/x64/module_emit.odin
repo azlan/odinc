@@ -997,6 +997,100 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
 
+// Concatenate two string values. Each operand evaluates to the address of a
+// {data, len} header in rax. Allocate a fresh header + bytes with SYS_mmap and
+// return the address of the new header in rax.
+@(private)
+emit_string_concat :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	temp_off := alloc_temp(p, 32)
+	base_disp := -i32(temp_off)
+
+	// Save left {data, len} in temp[0..16).
+	emit_expr(p, expr.left)
+	mov_r64_m64(e, .RCX, .RAX, 0)
+	mov_r64_m64(e, .RDX, .RAX, 8)
+	mov_m64_r64(e, .RBP, base_disp + 0, .RCX)
+	mov_m64_r64(e, .RBP, base_disp + 8, .RDX)
+
+	// Save right {data, len} in temp[16..32).
+	emit_expr(p, expr.right)
+	mov_r64_m64(e, .RCX, .RAX, 0)
+	mov_r64_m64(e, .RDX, .RAX, 8)
+	mov_m64_r64(e, .RBP, base_disp + 16, .RCX)
+	mov_m64_r64(e, .RBP, base_disp + 24, .RDX)
+
+	// total = left_len + right_len; size = 16 + total + 1 for a trailing NUL
+	// so cstring(concat_result) is also NUL-terminated.
+	mov_r64_m64(e, .RCX, .RBP, base_disp + 8)
+	mov_r64_m64(e, .RDX, .RBP, base_disp + 24)
+	add_r64_r64(e, .RCX, .RDX)
+	mov_r64_r64(e, .RSI, .RCX)
+	add_r64_imm32(e, .RSI, 17)
+
+	// SYS_mmap(NULL, 16 + total + 1, PROT_READ|PROT_WRITE,
+	//          MAP_PRIVATE|MAP_ANONYMOUS, -1, 0).
+	mov_r32_imm32(e, .RAX, 9)
+	mov_r64_imm64(e, .RDI, 0)
+	mov_r64_imm64(e, .RDX, 3)
+	mov_r64_imm64(e, .R10, 0x22)
+	mov_r64_imm64(e, .R8, 0xffffffffffffffff)
+	mov_r64_imm64(e, .R9, 0)
+	syscall(e)
+
+	// rax = mapping base. Store header {base + 16, total} at [base].
+	mov_r64_m64(e, .RCX, .RBP, base_disp + 8)
+	mov_r64_m64(e, .RDX, .RBP, base_disp + 24)
+	add_r64_r64(e, .RCX, .RDX)
+	lea_r64_m64(e, .R10, .RAX, 16)
+	mov_m64_r64(e, .RAX, 0, .R10)
+	mov_m64_r64(e, .RAX, 8, .RCX)
+	// Write trailing NUL at data[total].
+	mov_r64_r64(e, .R9, .R10)
+	add_r64_r64(e, .R9, .RCX)
+	xor_r32_r32(e, .R11, .R11)
+	mov_m8_r64(e, .R9, 0, .R11)
+	mov_r64_r64(e, .RDI, .RAX) // preserve header address
+
+	// Copy left bytes to base + 16.
+	mov_r64_m64(e, .R8, .RBP, base_disp + 0)
+	mov_r64_m64(e, .R10, .RBP, base_disp + 8)
+	lea_r64_m64(e, .R9, .RDI, 16)
+	left_loop := new_label(p)
+	left_done := new_label(p)
+	bind_label(p, left_loop)
+	test_r64_r64(e, .R10, .R10)
+	emit_jcc(p, .E, left_done)
+	movzx_r32_m8(e, .R11, .R8, 0)
+	mov_m8_r64(e, .R9, 0, .R11)
+	add_r64_imm32(e, .R8, 1)
+	add_r64_imm32(e, .R9, 1)
+	sub_r64_imm32(e, .R10, 1)
+	emit_jmp(p, left_loop)
+	bind_label(p, left_done)
+
+	// Copy right bytes to base + 16 + left_len.
+	mov_r64_m64(e, .R8, .RBP, base_disp + 16)
+	mov_r64_m64(e, .R10, .RBP, base_disp + 24)
+	mov_r64_m64(e, .RCX, .RBP, base_disp + 8)
+	lea_r64_m64(e, .R9, .RDI, 16)
+	add_r64_r64(e, .R9, .RCX)
+	right_loop := new_label(p)
+	right_done := new_label(p)
+	bind_label(p, right_loop)
+	test_r64_r64(e, .R10, .R10)
+	emit_jcc(p, .E, right_done)
+	movzx_r32_m8(e, .R11, .R8, 0)
+	mov_m8_r64(e, .R9, 0, .R11)
+	add_r64_imm32(e, .R8, 1)
+	add_r64_imm32(e, .R9, 1)
+	sub_r64_imm32(e, .R10, 1)
+	emit_jmp(p, right_loop)
+	bind_label(p, right_done)
+
+	mov_r64_r64(e, .RAX, .RDI)
+}
+
 @(private)
 string_cmp_result :: proc(op: checked.Binary_Op, order: int) -> u32 {
 	#partial switch op {
@@ -1314,7 +1408,11 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Binary:
 		if types.kind_of(&p.m.program.types, expr.left.type) == .String {
-			emit_string_comparison(p, expr)
+			if expr.binary_op == .Add {
+				emit_string_concat(p, expr)
+			} else {
+				emit_string_comparison(p, expr)
+			}
 			return
 		}
 		if types.is_float(&p.m.program.types, expr.left.type) {

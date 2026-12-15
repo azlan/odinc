@@ -46,8 +46,9 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     with literals, indexing, and `len`;
   - real `string` values `{data,len}`, implicit literal-to-cstring conversion,
     `cstring(s)` builtin, `len(string)`, string slicing, string globals, string
-    indexing to `u8`, content equality/inequality and lexicographic ordered
-    comparisons (`< <= > >=`), including in constant expressions;
+    indexing to `u8`, concatenation (`+` runtime via mmap and constant folding),
+    content equality/inequality and lexicographic ordered comparisons
+    (`< <= > >=`), including in constant expressions;
   - numeric conversion calls (`int(...)`, `i32(...)`, `i64(...)`, `u8(...)`,
     `f32(...)`, `f64(...)`) with wrapping/truncation and constant folding;
   - compile-time type query builtins `size_of(T)`, `align_of(T)`, and
@@ -74,7 +75,7 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
     variadic arguments;
   - direct emission with label/call fixups, stack-alignment tracking, lazy frame
     temporaries, prologue frame-size patching.
-- 59 unit tests and 238 end-to-end compile/run/reject tests pass via
+- 60 unit tests and 240 end-to-end compile/run/reject tests pass via
   `./tests/run.sh`, including `PATH=/nonexistent` static and dynamic builds,
   libc `puts`/`strlen`/`strcmp`/`exit`, multi-library dynamic linking
   (`system:m`, `system:pthread`, missing custom sonames), `f32`/`f64` arithmetic,
@@ -89,21 +90,23 @@ The working tree contains the M0 skeleton through a growing M3/M4/M5 vertical sl
   1-byte bool layout, variadic `printf` calls with `f32` promotion, keyed/partial
   struct literals, ordered string comparisons, numeric conversions, SysV SSE
   aggregate parameter/return classification, defer ordering/return/loop tests,
-  type query intrinsics, and loader rejection of unresolved symbols.
+  type query intrinsics, string concatenation (static and printf/dynamic), and
+  loader rejection of unresolved symbols.
 - Temporary limitations: aggregate globals containing strings, pointers, or slices
-  and slice globals are rejected; SSE/SIMD vectors are not implemented yet;
-  string concatenation is not implemented; array literals are positional; loader/
-  import/parse diagnostics carry per-file locations, while sema diagnostics from
-  flattened imported AST nodes still use local offsets; dynamic images use one RWX
-  `PT_LOAD` segment; shared-library lookup relies on the system dynamic loader and
-  a small `system:*` soname map; the static linker lays out text/rodata/data segments
-  on consecutive page boundaries for programs of any size.
+  and slice globals are rejected; SSE/SIMD vectors are not implemented yet; array
+  literals are positional; string concatenation allocations use raw `mmap` with no
+  deallocation and no mmap failure handling; loader/import/parse diagnostics carry
+  per-file locations, while sema diagnostics from flattened imported AST nodes still
+  use local offsets; dynamic images use one RWX `PT_LOAD` segment; shared-library
+  lookup relies on the system dynamic loader and a small `system:*` soname map; the
+  static linker lays out text/rodata/data segments on consecutive page boundaries
+  for programs of any size.
 - `main :: proc()` exits 0; `main :: proc() -> int` remains a temporary extension
   whose return value becomes the exit status.
 
-Next up: aggregate globals containing strings/pointers and slice globals, string
-concatenation, multiple/named returns and remaining intrinsics, and then official
-runtime/core work.
+Next up: aggregate globals containing strings/pointers and slice globals,
+multiple/named returns and remaining intrinsics, and then official runtime/core
+work.
 
 ## Non-negotiable constraints
 

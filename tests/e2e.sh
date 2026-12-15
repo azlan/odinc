@@ -2260,6 +2260,34 @@ expect_reject offset_of_unknown_field "has no field" 'package main
 P :: struct { x: int }
 main :: proc() { x := offset_of(P, y) }'
 
+build_and_run string_concatenation 42 'package main
+G :: "ab"
+H := "cd"
+main :: proc() -> int {
+	a := "hello"
+	b := " "
+	c := "world"
+	s := a + b + c
+	if len(s) != 11 { return 1 }
+	if s != "hello world" { return 2 }
+	if G + H != "abcd" { return 3 }
+	if "" + "foo" + G[1:] != "foob" { return 4 }
+	t := s[6:] + "!"
+	if t != "world!" { return 5 }
+	arr := [2]string{"x", "y"}
+	if arr[0] + arr[1] != "xy" { return 6 }
+	return 42
+}'
+
+build_and_run_output string_concatenation_printf 0 "hi!" 'package main
+foreign import libc "system:c"
+foreign libc { printf :: proc(format: cstring, args: ..any) -> i32 --- }
+main :: proc() {
+	a := "hi"
+	b := "!"
+	printf("%s", cstring(a + b))
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

@@ -580,6 +580,78 @@ main :: proc() -> int {
 }
 
 @(test)
+test_check_string_concatenation :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+A :: "ab" + "cd"
+B :: A + "!"
+G1: string = A
+G2: string = "x" + "y" + "z"
+G3: string = "" + "q"
+G4: string = "" + ""
+main :: proc() -> int {
+	a := "hi"
+	b := " there"
+	c := a + b
+	return 0
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(program.globals), 4)
+	testing.expect_value(t, program.globals[0].type, types.STRING)
+	testing.expect_value(t, string(program.globals[0].string_bytes), "abcd")
+	testing.expect_value(t, string(program.globals[1].string_bytes), "xyz")
+	testing.expect_value(t, string(program.globals[2].string_bytes), "q")
+	testing.expect_value(t, string(program.globals[3].string_bytes), "")
+
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	main_p := &program.procs[mi]
+	c := main_p.stmts[2].expr
+	testing.expect_value(t, c.kind, checked.Expr_Kind.Binary)
+	testing.expect_value(t, c.type, types.STRING)
+	testing.expect_value(t, c.left.type, types.STRING)
+	testing.expect_value(t, c.right.type, types.STRING)
+
+	// Mixing string with a non-string is still rejected.
+	bad_cases := [2]string{
+		`package main
+main :: proc() -> int {
+	s := "a" + 1
+	return 0
+}`,
+		`package main
+X :: "a" + 1
+main :: proc() {}`,
+	}
+	for text in bad_cases {
+		bad_file: source.File
+		bad_diags: diag.List
+		bad_program, bad_ok := check_text(&bad_file, text, &bad_diags)
+		testing.expect(t, !bad_ok)
+		checked.destroy_program(&bad_program)
+		found := false
+		for item in bad_diags.items {
+			if len(item.message) >= len("operator requires") && item.message[:len("operator requires")] == "operator requires" {
+				found = true
+			}
+		}
+		testing.expect(t, found)
+		diag.destroy(&bad_diags)
+		source.file_destroy(&bad_file)
+	}
+}
+
+@(test)
 test_check_numeric_conversions :: proc(t: ^testing.T) {
 	file: source.File
 	defer source.file_destroy(&file)
