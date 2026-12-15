@@ -282,6 +282,10 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 		return types.F32, true
 	case "f64":
 		return types.F64, true
+	case "typeid":
+		return types.TYPEID, true
+	case "rawptr":
+		return types.RAWPTR, true
 	case "bool":
 		return types.BOOL, true
 	case "cstring":
@@ -298,6 +302,15 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 
 @(private)
 resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intrinsic: string) -> (types.ID, bool) {
+	if e != nil && e.type_expr != nil {
+		if e.type_expr.kind == .Named && e.type_expr.pkg == "" {
+			if _, found := type_id_from_name(tt, e.type_expr.name); !found {
+				diag.add(diags, e.type_expr.pos, "unknown type '%s' in %s", e.type_expr.name, intrinsic)
+				return types.INVALID, false
+			}
+		}
+		return resolve_type_expr(tt, e.type_expr, diags, intrinsic)
+	}
 	if e == nil {
 		diag.add(diags, 0, "'%s' expects a type name", intrinsic)
 		return types.INVALID, false
@@ -757,6 +770,17 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 			return Const_Value{type = target_type, float_value = value}, true
 		}
+		if e.name == "typeid_of" {
+			if len(e.args) != 1 {
+				diag.add(env.diags, e.pos, "'typeid_of' expects exactly 1 argument, got %d", len(e.args))
+				return {}, false
+			}
+			tid, tid_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "typeid_of")
+			if !tid_ok {
+				return {}, false
+			}
+			return Const_Value{type = types.TYPEID, int_value = u64(tid)}, true
+		}
 		if e.name == "size_of" || e.name == "align_of" || e.name == "offset_of" {
 			value, value_ok := eval_type_query_intrinsic(env.tt, e, env.diags)
 			if !value_ok {
@@ -1012,7 +1036,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	kind := types.kind_of(env.tt, expected)
 	if e.kind == .Nil_Literal {
 		#partial switch kind {
-		case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure:
+		case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure, .Rawptr:
 			// Destination bytes are already zero; no runtime init descriptor is needed.
 			return true
 		}
@@ -1255,7 +1279,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		})
 		return true
 
-	case .Void, .Invalid:
+	case .Void, .Invalid, .Typeid, .Rawptr:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
 	}
@@ -1352,7 +1376,7 @@ check_indirect_call :: proc(c: ^Checker, e: ^ast.Expr, callee_expr: ^checked.Exp
 			coerce_expr(c, checked_arg, types.CSTRING)
 		}
 		arg_kind := types.kind_of(&c.program.types, checked_arg.type)
-		if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Multi_Pointer && arg_kind != .Procedure {
+		if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr && arg_kind != .Multi_Pointer && arg_kind != .Procedure {
 			diag.add(c.diags, arg.pos, "variadic argument %d has type %s; variadic arguments must be scalars or pointers", i + 1, type_name(&c.program.types, checked_arg.type))
 			return nil
 		}
@@ -1591,6 +1615,18 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = want
 		return true
 	}
+	// Pointer-family coercions involving rawptr.
+	{
+		src_k := types.kind_of(&c.program.types, expr.type)
+		dst_k := types.kind_of(&c.program.types, want)
+		is_ptr_family := proc(k: types.Kind) -> bool {
+			return k == .Pointer || k == .Multi_Pointer || k == .CString || k == .Procedure || k == .Rawptr
+		}
+		if is_ptr_family(src_k) && is_ptr_family(dst_k) && (src_k == .Rawptr || dst_k == .Rawptr) {
+			expr.type = want
+			return true
+		}
+	}
 	// &lvalue coerces ^T to [^]T when element types match.
 	if expr.kind == .Address_Of && types.kind_of(&c.program.types, want) == .Multi_Pointer && types.kind_of(&c.program.types, expr.type) == .Pointer {
 		if types.elem_of(&c.program.types, want) == types.elem_of(&c.program.types, expr.type) {
@@ -1601,7 +1637,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	tt := &c.program.types
 	if expr.kind == .Nil_Literal {
 		want_kind := types.kind_of(tt, want)
-		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure {
+		if want_kind == .Pointer || want_kind == .Multi_Pointer || want_kind == .Slice || want_kind == .String || want_kind == .CString || want_kind == .Procedure || want_kind == .Rawptr {
 			expr.type = want
 			return true
 		}
@@ -1791,7 +1827,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				if types.is_enum(&c.program.types, v.type) {
 					out.kind = .Int_Literal
 					out.int_value = v.int_value
-				} else if types.is_integer(&c.program.types, v.type) {
+				} else if types.is_integer(&c.program.types, v.type) || v.type == types.TYPEID {
 					if v.type == types.INT && i64(v.int_value) < 0 {
 						// Preserve negative integer constants as unary negation of a
 						// positive literal so narrowing coercion can range-check them.
@@ -1958,7 +1994,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				nil_side := left if left.kind == .Nil_Literal else right
 				other_side := right if left.kind == .Nil_Literal else left
 				other_kind := types.kind_of(&c.program.types, other_side.type)
-				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure {
+				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr {
 					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
 					return nil
 				}
@@ -1969,7 +2005,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				out.type = types.BOOL
 			} else {
 				left_kind := types.kind_of(&c.program.types, left.type)
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr) {
 					diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -2386,6 +2422,22 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 		}
 		callee_index := find_proc(c.program, e.name)
+		if callee_index < 0 && e.name == "typeid_of" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'typeid_of' expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			tid, tid_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "typeid_of")
+			if !tid_ok {
+				return nil
+			}
+			out := new_expr(c)
+			out.kind = .Int_Literal
+			out.type = types.TYPEID
+			out.pos = e.pos
+			out.int_value = u64(tid)
+			return out
+		}
 		if callee_index < 0 && (e.name == "size_of" || e.name == "align_of" || e.name == "offset_of") {
 			value, value_ok := eval_type_query_intrinsic(&c.program.types, e, c.diags)
 			if !value_ok {
@@ -2414,7 +2466,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
 			valid_k := proc(k: types.Kind) -> bool {
-				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer
+				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid
 			}
 			if !valid_k(ak) || !valid_k(tk) {
 				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
@@ -2558,7 +2610,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					return nil
 				}
 				arg_kind := types.kind_of(&c.program.types, arg.type)
-				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 {
+				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid {
 					diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -2619,7 +2671,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				coerce_expr(c, checked_arg, types.CSTRING)
 			}
 			arg_kind := types.kind_of(&c.program.types, checked_arg.type)
-			if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .CString && arg_kind != .Pointer {
+			if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr {
 				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s; variadic arguments must be scalars or pointers", i + 1, e.name, type_name(&c.program.types, checked_arg.type))
 				return nil
 			}
@@ -3317,7 +3369,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			tag_type = tag.type
 			tag_kind := types.kind_of(&c.program.types, tag_type)
-			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString {
+			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid {
 				diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or string, got %s", type_name(&c.program.types, tag_type))
 				return nil, false
 			}
@@ -3894,7 +3946,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		kind := types.kind_of(&program.types, g.type)
 		if gd.expr.kind == .Nil_Literal {
 			#partial switch kind {
-			case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure:
+			case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure, .Rawptr:
 				// Nil initialization leaves .data zeroed with no runtime descriptors.
 				g.zero_initialized = true
 				continue
@@ -4048,7 +4100,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			g.int_value = final_int_value
 		} else {
 			switch global_type {
-			case types.INT, types.U8, types.I8, types.I16, types.I32, types.I64, types.U16, types.U32, types.U64:
+			case types.INT, types.U8, types.I8, types.I16, types.I32, types.I64, types.U16, types.U32, types.U64, types.TYPEID:
 				g.int_value = final_int_value
 			case types.F32, types.F64:
 				if val.type == types.INT {

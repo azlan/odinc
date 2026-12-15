@@ -3095,6 +3095,46 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run typeid_builtin 42 'package main
+P :: struct { x: int }
+TID_INT :: typeid_of(int)
+main :: proc() -> int {
+	a := typeid_of(int)
+	if a != TID_INT { return 1 }
+	if a == typeid_of(string) { return 2 }
+	if typeid_of(P) == TID_INT { return 3 }
+	if size_of(typeid) != 8 { return 4 }
+	t: typeid = typeid_of(bool)
+	if t != typeid_of(bool) { return 5 }
+	switch a {
+	case typeid_of(int):
+		return 42
+	case:
+		return 6
+	}
+}'
+
+build_and_run_output rawptr_conversions 42 "hi" 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+main :: proc() -> int {
+	x := 42
+	p: ^int = &x
+	r: rawptr = p
+	q := transmute(^int, r)
+	if q^ != 42 { return 1 }
+	if r == nil { return 2 }
+	s: cstring = "hi"
+	rs: rawptr = s
+	cs := transmute(cstring, rs)
+	if cs != s { return 3 }
+	if size_of(rawptr) != 8 { return 4 }
+	nr: rawptr = nil
+	if nr != nil { return 5 }
+	puts(cs)
+	return 42
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

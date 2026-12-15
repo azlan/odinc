@@ -21,9 +21,11 @@ I64     :: ID(12)
 U16     :: ID(13)
 U32     :: ID(14)
 U64     :: ID(15)
-FIRST_DYNAMIC :: ID(16)
+TYPEID  :: ID(16)
+RAWPTR  :: ID(17)
+FIRST_DYNAMIC :: ID(18)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr }
 
 Info :: struct {
 	kind: Kind,
@@ -82,6 +84,8 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .U16, size = 2, align = 2, name = "u16"})
 	append(&t.infos, Info{kind = .U32, size = 4, align = 4, name = "u32"})
 	append(&t.infos, Info{kind = .U64, size = 8, align = 8, name = "u64"})
+	append(&t.infos, Info{kind = .Typeid, size = 8, align = 8, name = "typeid"})
+	append(&t.infos, Info{kind = .Rawptr, size = 8, align = 8, name = "rawptr"})
 }
 
 table_destroy :: proc(t: ^Table) {

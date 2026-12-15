@@ -200,7 +200,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		movzx_r64_r16(e, .RAX, .RAX)
 	case .U32:
 		mov_r32_r32(e, .RAX, .RAX)
-	case .Int, .I64, .U64:
+	case .Int, .I64, .U64, .Typeid, .Rawptr:
 		// Already represented in a full 64-bit register word.
 	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure:
 	}
@@ -223,7 +223,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr:
 		unreachable()
 	}
 }
@@ -260,7 +260,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr:
 		unreachable()
 	}
 }
@@ -614,7 +614,7 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 		mark_eightbyte_class(classes, base + 8, .Integer)
 	case .F32, .F64:
 		mark_eightbyte_class(classes, base, .SSE)
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr:
 		mark_eightbyte_class(classes, base, .Integer)
 	case .Invalid, .Void:
 	}
@@ -1616,7 +1616,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	dst := types.kind_of(tt, expr.type)
 	emit_expr(p, expr.left)
 	switch dst {
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Typeid:
 		if src == .F32 {
 			cvttss2si_r64_xmm(e, .RAX, .XMM0)
 		} else if src == .F64 {
@@ -1647,7 +1647,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr:
 		unreachable()
 	}
 }
@@ -1754,7 +1754,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Nil_Literal:
 		nil_kind := types.kind_of(&p.m.program.types, expr.type)
 		switch nil_kind {
-		case .Pointer, .Multi_Pointer, .CString, .Procedure:
+		case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr:
 			mov_r32_imm32(e, .RAX, 0)
 		case .String, .Slice:
 			temp_off := alloc_temp(p, 16)
@@ -1763,7 +1763,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_m64_r64(e, .RCX, 0, .RAX)
 			mov_m64_r64(e, .RCX, 8, .RAX)
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct:
+		case .Invalid, .Void, .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .F32, .F64, .Array, .Struct, .Typeid:
 			ud2(e)
 		}
 
