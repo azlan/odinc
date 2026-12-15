@@ -1,60 +1,64 @@
 package ast
 
-Unary_Op :: enum { Neg, Not, Complement }
-Binary_Op :: enum { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In, AndNot, Shl, Shr, Not_In, Mod }
-Assign_Op :: enum { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }
-Expr_Kind :: enum { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Set_Literal, Imaginary_Literal, Ternary, Implicit_Selector, Spread, Caller_Location, Cast, Range_Expr, Panic, Uninitialized }
+Unary_Op :: enum u8 { Neg, Not, Complement }
+Binary_Op :: enum u8 { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In, AndNot, Shl, Shr, Not_In, Mod }
+Assign_Op :: enum u8 { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }
+Expr_Kind :: enum u8 { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Set_Literal, Imaginary_Literal, Ternary, Implicit_Selector, Spread, Caller_Location, Cast, Range_Expr, Panic, Uninitialized }
 
-Type_Expr_Kind :: enum { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum, Anonymous_Union, Type_Of_Expr }
+Type_Expr_Kind :: enum u8 { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum, Anonymous_Union, Type_Of_Expr }
 Type_Expr :: struct {
 	kind: Type_Expr_Kind,
+	proc_variadic: bool,
+	proc_contextless: bool,
 	pos: int,
-	pkg: string,
-	name: string,
 	elem: ^Type_Expr,
 	key_elem: ^Type_Expr,
 	array_len: int,
+	array_len_expr: ^Expr,
+	pkg: string,
+	name: string,
 	array_len_name: string,
 	bitset_underlying: string,
-	array_len_expr: ^Expr,
 	anon_fields: []Param,
 	anon_members: []Enum_Field,
 	anon_variants: []^Type_Expr,
 	proc_params: []Param,
 	proc_returns: []Param,
 	type_args: []^Type_Expr,
-	proc_variadic: bool,
-	proc_contextless: bool,
+}
+
+Call_Loc :: struct {
+	file:      string,
+	proc_name: string,
+	line:      int,
+	col:       int,
 }
 
 Expr :: struct {
 	kind: Expr_Kind,
-	pos: int,
-	int_value: u64,
-	loc_file: string,
-	loc_line: int,
-	loc_col: int,
-	loc_proc: string,
-	float_value: f64,
 	bool_value: bool,
-	string_bytes: []u8,
-	pkg: string,
-	name: string,
+	assert_ok: bool,
+	type_switch: bool,
 	unary_op: Unary_Op,
 	binary_op: Binary_Op,
+	pos: int,
+	int_value: u64,
+	float_value: f64,
 	left: ^Expr,
 	right: ^Expr,
 	low: ^Expr,
 	high: ^Expr,
+	type_expr: ^Type_Expr,
+	string_bytes: []u8,
+	pkg: string,
+	name: string,
 	args: []^Expr,
 	key_exprs: []^Expr,
 	arg_names: []string,
-	type_expr: ^Type_Expr,
-	assert_ok: bool,
-	type_switch: bool,
+	call_loc: ^Call_Loc,
 }
 
-Stmt_Kind :: enum { Return, Var_Decl, Assign, Expr, If, When, For, For_Iter, Switch, Block, Break, Continue, Defer, Using, Fallthrough }
+Stmt_Kind :: enum u8 { Return, Var_Decl, Assign, Expr, If, When, For, For_Iter, Switch, Block, Break, Continue, Defer, Using, Fallthrough }
 
 Switch_Case :: struct {
 	values: []^Expr,
@@ -65,33 +69,33 @@ Switch_Case :: struct {
 
 Stmt :: struct {
 	kind: Stmt_Kind,
-	pos: int,
-	name: string,
-	name_pos: int,
-	label: string,
+	assign_op: Assign_Op,
 	is_static: bool,
 	iter_ref: bool,
 	iter_ref2: bool,
 	reverse: bool,
-	// Multi-name local declaration (`a, b := ...` / `a, b: T = ...`).
-	// Single-name declarations continue to use name/name_pos.
-	names: []string,
-	name_positions: []int,
+	pos: int,
+	name: string,
+	name_pos: int,
+	label: string,
 	type_expr: ^Type_Expr,
-	assign_op: Assign_Op,
 	lhs: ^Expr,
-	// Multi-assignment targets (`a, b = ...`). Single assignment uses lhs.
-	lhs_list: []^Expr,
 	expr: ^Expr,
-	// Multiple expressions (return values or multi RHS values).
-	exprs: []^Expr,
 	cond: ^Expr,
-	body: []^Stmt,
-	else_body: []^Stmt,
 	init: ^Stmt,
 	post: ^Stmt,
 	switch_var: string,
 	switch_var_pos: int,
+	// Multi-name local declaration (`a, b := ...` / `a, b: T = ...`).
+	// Single-name declarations continue to use name/name_pos.
+	names: []string,
+	name_positions: []int,
+	// Multi-assignment targets (`a, b = ...`). Single assignment uses lhs.
+	lhs_list: []^Expr,
+	// Multiple expressions (return values or multi RHS values).
+	exprs: []^Expr,
+	body: []^Stmt,
+	else_body: []^Stmt,
 	// Switch cases (`expr` holds the tag, nil for a tagless/condition switch).
 	cases: []Switch_Case,
 }
@@ -272,6 +276,7 @@ File :: struct {
 	expr_chunks: [][]Expr,
 	stmt_chunks: [][]Stmt,
 	type_chunks: [][]Type_Expr,
+	call_loc_chunks: [][]Call_Loc,
 	owned_bytes: [][]u8,
 	missing_member_nodes: []int,
 }
@@ -364,6 +369,10 @@ destroy_file :: proc(f: ^File) {
 		delete(chunk)
 	}
 	delete(f.type_chunks)
+	for chunk in f.call_loc_chunks {
+		delete(chunk)
+	}
+	delete(f.call_loc_chunks)
 	for &pd in f.procs {
 		delete(pd.params)
 		delete(pd.returns)

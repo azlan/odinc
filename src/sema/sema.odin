@@ -4551,11 +4551,13 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 		cl_id_fill := types.find_by_suffix(&c.program.types, "$Source_Code_Location")
 		if fill_t == types.CALLER_LOCATION || (cl_id_fill != types.INVALID && fill_t == cl_id_fill) {
 			fill_expr.kind = .Caller_Location
-			fill_expr.int_value = u64(e.loc_line)
-			fill_expr.or_index = e.loc_col
-			fill_expr.loc_proc = e.loc_proc
-			fill_expr.string_bytes = make([]u8, len(e.loc_file))
-			copy(fill_expr.string_bytes, e.loc_file)
+			if e.call_loc != nil {
+				fill_expr.int_value = u64(e.call_loc.line)
+				fill_expr.or_index = e.call_loc.col
+				fill_expr.loc_proc = e.call_loc.proc_name
+				fill_expr.string_bytes = make([]u8, len(e.call_loc.file))
+				copy(fill_expr.string_bytes, e.call_loc.file)
+			}
 		} else if types.kind_of(&c.program.types, fill_t) == .F32 || types.kind_of(&c.program.types, fill_t) == .F64 {
 			fill_expr.kind = .Float_Literal
 		} else if types.kind_of(&c.program.types, fill_t) == .Bool {
@@ -7349,11 +7351,13 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		out.kind = .Caller_Location
 		out.type = types.CALLER_LOCATION
 		out.pos = e.pos
-		out.int_value = u64(e.loc_line)
-		out.or_index = e.loc_col
 		out.loc_proc = e.name
-		out.string_bytes = make([]u8, len(e.loc_file))
-		copy(out.string_bytes, e.loc_file)
+		if e.call_loc != nil {
+			out.int_value = u64(e.call_loc.line)
+			out.or_index = e.call_loc.col
+			out.string_bytes = make([]u8, len(e.call_loc.file))
+			copy(out.string_bytes, e.call_loc.file)
+		}
 		return out
 
 	case .Cast:
@@ -12212,12 +12216,12 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 				if default_checked == nil {
 					return nil
 				}
-				if default_checked.kind == .Caller_Location && e.loc_file != "" {
-					default_checked.string_bytes = make([]u8, len(e.loc_file))
-					copy(default_checked.string_bytes, e.loc_file)
-					default_checked.int_value = u64(e.loc_line)
-					default_checked.or_index = e.loc_col
-					default_checked.loc_proc = e.loc_proc
+				if default_checked.kind == .Caller_Location && e.call_loc != nil && e.call_loc.file != "" {
+					default_checked.string_bytes = make([]u8, len(e.call_loc.file))
+					copy(default_checked.string_bytes, e.call_loc.file)
+					default_checked.int_value = u64(e.call_loc.line)
+					default_checked.or_index = e.call_loc.col
+					default_checked.loc_proc = e.call_loc.proc_name
 				}
 				param_type := callee.locals[pi].type
 				if !coerce_expr(c, default_checked, param_type) {

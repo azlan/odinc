@@ -19,6 +19,17 @@ foreign libc {
 	pthread_create :: proc(thread: ^u64, attr: rawptr, start_routine: proc "c" (rawptr) -> rawptr, arg: rawptr) -> i32 ---
 	pthread_join   :: proc(thread: u64, retval: rawptr) -> i32 ---
 	memchr         :: proc(ptr: rawptr, value: i32, count: int) -> rawptr ---
+	opendir        :: proc(name: cstring) -> rawptr ---
+	readdir        :: proc(dir: rawptr) -> rawptr ---
+	closedir       :: proc(dir: rawptr) -> i32 ---
+	@(link_name="open64")
+	lc_open        :: proc(name: cstring, flags: i32, mode: i32) -> i32 ---
+	@(link_name="__read")
+	lc_read        :: proc(fd: i32, buf: rawptr, count: u64) -> i64 ---
+	@(link_name="__close")
+	lc_close       :: proc(fd: i32) -> i32 ---
+	@(link_name="lseek64")
+	lc_lseek       :: proc(fd: i32, offset: i64, whence: i32) -> i64 ---
 	pthread_mutex_init    :: proc(m: rawptr, attr: rawptr) -> i32 ---
 	pthread_mutex_destroy :: proc(m: rawptr) -> i32 ---
 	pthread_mutex_lock    :: proc(m: rawptr) -> i32 ---
@@ -27,6 +38,14 @@ foreign libc {
 	pthread_cond_destroy   :: proc(c: rawptr) -> i32 ---
 	pthread_cond_wait      :: proc(c: rawptr, m: rawptr) -> i32 ---
 	pthread_cond_broadcast :: proc(c: rawptr) -> i32 ---
+}
+
+Dirent :: struct {
+	d_ino:    u64,
+	d_off:    i64,
+	d_reclen: u16,
+	d_type:   u8,
+	d_name:   [256]u8,
 }
 
 Scanned_Import :: struct {
@@ -178,11 +197,11 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	pthread_mutex_init(rawptr(&pool.mutex_storage), nil)
 	pthread_cond_init(rawptr(&pool.cond_storage), nil)
 	ctx.parse_pool = &pool
-	parse_threads := make([]u64, 3)
+	parse_threads := make([]u64, 7)
 	defer delete(parse_threads)
-	parse_created := make([]bool, 3)
+	parse_created := make([]bool, 7)
 	defer delete(parse_created)
-	for wi in 0 ..< 3 {
+	for wi in 0 ..< 7 {
 		rc := pthread_create(&parse_threads[wi], nil, parse_pool_worker_entry, &pool)
 		if rc == 0 {
 			parse_created[wi] = true
@@ -211,7 +230,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		pthread_mutex_unlock(rawptr(&pool.mutex_storage))
 		break
 	}
-	for wi in 0 ..< 3 {
+	for wi in 0 ..< 7 {
 		if parse_created[wi] {
 			pthread_join(parse_threads[wi], nil)
 		}
@@ -519,40 +538,67 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 	}
 	defer delete(resolved)
 
-	if os.is_dir(resolved) {
-		entries, derr := os.read_all_directory_by_path(resolved, context.allocator)
-		if derr != nil {
-			add_at_loc(ctx, parent_loc, pos, "could not read package directory '%s': %s", import_path, os.error_string(derr))
-			return {}, false
-		}
-		defer os.file_info_slice_delete(entries, context.allocator)
-
-		odin_files := make([dynamic]string)
-		for fi in entries {
-			// Test-only files belong to `odin test`, not to normal imports of a package.
-			if fi.type == .Regular && strings.has_suffix(fi.name, ".odin") && !strings.has_suffix(fi.name, "_test.odin") && !filename_excludes(fi.name) {
-				append(&odin_files, strings.clone(fi.fullpath, context.allocator))
+	{
+		// Fast directory scan via libc readdir: avoids stat/readlink per entry.
+		cpath := make([]u8, len(resolved) + 1)
+		copy(cpath, resolved)
+		dir := opendir(cstring(raw_data(cpath)))
+		if dir != nil {
+			odin_files := make([dynamic]string)
+			for {
+				raw_ent := readdir(dir)
+				if raw_ent == nil {
+					break
+				}
+				ent := cast(^Dirent)raw_ent
+				name_len := 0
+				for name_len < 256 && ent.d_name[name_len] != 0 {
+					name_len += 1
+				}
+				name := string(ent.d_name[:name_len])
+				if name == "." || name == ".." {
+					continue
+				}
+				// DT_REG=8; DT_UNKNOWN=0 falls back to attempting the open.
+				if ent.d_type != 8 && ent.d_type != 0 {
+					continue
+				}
+				// Test-only files belong to `odin test`, not to normal imports of a package.
+				if len(name) >= 5 && name[len(name) - 5] == '.' && name[len(name) - 4] == 'o' && name[len(name) - 3] == 'd' && name[len(name) - 2] == 'i' && name[len(name) - 1] == 'n' {
+					if len(name) >= 10 && name[len(name) - 10] == '_' && name[len(name) - 9] == 't' && name[len(name) - 8] == 'e' && name[len(name) - 7] == 's' && name[len(name) - 6] == 't' {
+						continue
+					}
+					if filename_excludes(name) {
+						continue
+					}
+					full := make([]u8, len(resolved) + 1 + len(name))
+					copy(full[:len(resolved)], resolved)
+					full[len(resolved)] = '/'
+					copy(full[len(resolved) + 1:], ent.d_name[:name_len])
+					append(&odin_files, string(full))
+				}
 			}
-		}
-		slice.sort(odin_files[:])
+			closedir(dir)
+			slice.sort(odin_files[:])
 
-		if len(odin_files) == 0 {
-			for p in odin_files {
-				delete(p)
+			if len(odin_files) == 0 {
+				for p in odin_files {
+					delete(p)
+				}
+				delete(odin_files)
+				add_at_loc(ctx, parent_loc, pos, "package import '%s' contains no .odin files", import_path)
+				return {}, false
 			}
-			delete(odin_files)
-			add_at_loc(ctx, parent_loc, pos, "package import '%s' contains no .odin files", import_path)
-			return {}, false
-		}
 
-		return Resolved_Target{
-			key   = strings.clone(resolved, context.allocator),
-			dir   = strings.clone(resolved, context.allocator),
-			files = odin_files,
-		}, true
+			return Resolved_Target{
+				key   = strings.clone(resolved, context.allocator),
+				dir   = strings.clone(resolved, context.allocator),
+				files = odin_files,
+			}, true
+		}
 	}
 
-	if os.is_file(resolved) {
+	if file_readable(resolved) {
 		if !strings.has_suffix(resolved, ".odin") {
 			add_at_loc(ctx, parent_loc, pos, "package import '%s' is not a .odin file or directory", import_path)
 			return {}, false
@@ -564,7 +610,7 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 	if !strings.has_suffix(resolved, ".odin") {
 		candidate := fmt.aprintf("%s.odin", resolved)
 		defer delete(candidate)
-		if os.is_file(candidate) {
+		if file_readable(candidate) {
 			abs, ok := make_abs_path(candidate)
 			if !ok {
 				return make_single_file_target(candidate)
@@ -921,15 +967,56 @@ scan_source_meta :: proc(text: string, names: ^map[string]bool, imports: ^[dynam
 }
 
 @(private)
+fast_read_file :: proc(path: string) -> ([]u8, bool) {
+	cpath := make([]u8, len(path) + 1)
+	copy(cpath, path)
+	fd := lc_open(cstring(raw_data(cpath)), 0x80000, 0)
+	if fd < 0 {
+		return nil, false
+	}
+	size := lc_lseek(fd, 0, 2)
+	if size < 0 || lc_lseek(fd, 0, 0) < 0 {
+		lc_close(fd)
+		return nil, false
+	}
+	buf := make([]u8, int(size))
+	total := 0
+	for total < int(size) {
+		n := lc_read(fd, rawptr(&buf[total]), u64(int(size) - total))
+		if n <= 0 {
+			break
+		}
+		total += int(n)
+	}
+	lc_close(fd)
+	if total != int(size) {
+		return nil, false
+	}
+	return buf[:total], true
+}
+
+@(private)
+file_readable :: proc(path: string) -> bool {
+	cpath := make([]u8, len(path) + 1)
+	copy(cpath, path)
+	fd := lc_open(cstring(raw_data(cpath)), 0x80000, 0)
+	if fd < 0 {
+		return false
+	}
+	lc_close(fd)
+	return true
+}
+
+@(private)
 prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]string, parent_loc: ^File_Loc, pos: int, import_path: string) -> bool {
 	ctx.packages[idx].defined_names = make(map[string]bool)
 	ctx.packages[idx].import_parent_loc = parent_loc
 	ctx.packages[idx].import_parent_pos = pos
 	for fi in 0 ..< len(paths) {
 		file_path := paths[fi]
-		data, read_err := os.read_entire_file(file_path, context.allocator)
-		if read_err != nil {
-			add_at_loc(ctx, parent_loc, pos, "could not read imported file '%s': %s", import_path, os.error_string(read_err))
+		data, read_ok := fast_read_file(file_path)
+		if !read_ok {
+			add_at_loc(ctx, parent_loc, pos, "could not read imported file '%s'", import_path)
 			delete(file_path)
 			for rj in fi + 1 ..< len(paths) {
 				delete(paths[rj])

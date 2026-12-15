@@ -10,9 +10,16 @@ File :: struct {
 file_init :: proc(f: ^File, path, text: string) {
 	f.path = path
 	f.text = text
+}
+
+@(private)
+ensure_line_starts :: proc(f: ^File) {
+	if len(f.line_starts) > 0 || len(f.text) == 0 {
+		return
+	}
 	append(&f.line_starts, 0)
-	for i in 0 ..< len(text) {
-		if text[i] == '\n' {
+	for i in 0 ..< len(f.text) {
+		if f.text[i] == '\n' {
 			append(&f.line_starts, i + 1)
 		}
 	}
@@ -25,6 +32,10 @@ file_destroy :: proc(f: ^File) {
 // location converts a byte offset into 1-based line and column numbers.
 location :: proc(f: ^File, offset: int) -> (line, col: int) {
 	off := clamp(offset, 0, len(f.text))
+	ensure_line_starts(f)
+	if len(f.line_starts) == 0 {
+		return 1, off + 1
+	}
 	lo, hi := 0, len(f.line_starts)
 	for lo + 1 < hi {
 		mid := (lo + hi) / 2

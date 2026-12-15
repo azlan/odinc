@@ -24,6 +24,9 @@ Parser :: struct {
 	type_chunks: [dynamic][]ast.Type_Expr,
 	type_cur: []ast.Type_Expr,
 	type_idx: int,
+	call_loc_chunks: [dynamic][]ast.Call_Loc,
+	call_loc_cur: []ast.Call_Loc,
+	call_loc_idx: int,
 	owned_bytes: [dynamic][]u8,
 	range_counter: int,
 	iter_counter: int,
@@ -167,6 +170,15 @@ expect_opt :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.T
 }
 
 @(private)
+loc_from_tok :: proc(file: ^source.File, tok: lexer.Token) -> (line, col: int) #no_bounds_check {
+	i := tok.pos
+	for i > 0 && file.text[i - 1] != '\n' {
+		i -= 1
+	}
+	return tok.line, tok.pos - i + 1
+}
+
+@(private)
 text_of :: #force_inline proc(file: ^source.File, tok: lexer.Token) -> string #no_bounds_check {
 	return file.text[tok.pos:tok.end]
 }
@@ -208,6 +220,19 @@ alloc_type_node :: proc(p: ^Parser) -> ^ast.Type_Expr #no_bounds_check {
 	idx := p.type_idx
 	p.type_idx += 1
 	return &p.type_cur[idx]
+}
+
+@(private)
+alloc_call_loc :: proc(p: ^Parser) -> ^ast.Call_Loc #no_bounds_check {
+	if p.call_loc_idx >= len(p.call_loc_cur) {
+		chunk := make([]ast.Call_Loc, 64)
+		p.call_loc_cur = chunk
+		p.call_loc_idx = 0
+		append(&p.call_loc_chunks, chunk)
+	}
+	idx := p.call_loc_idx
+	p.call_loc_idx += 1
+	return &p.call_loc_cur[idx]
 }
 
 @(private)
@@ -1567,6 +1592,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 		f.expr_chunks = p.expr_chunks[:]
 		f.stmt_chunks = p.stmt_chunks[:]
 		f.type_chunks = p.type_chunks[:]
+		f.call_loc_chunks = p.call_loc_chunks[:]
 		f.owned_bytes = p.owned_bytes[:]
 		ast.destroy_file(f)
 	}
@@ -1985,6 +2011,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 	f.expr_chunks = p.expr_chunks[:]
 	f.stmt_chunks = p.stmt_chunks[:]
 	f.type_chunks = p.type_chunks[:]
+	f.call_loc_chunks = p.call_loc_chunks[:]
 	f.owned_bytes = p.owned_bytes[:]
 	return f, true
 }
@@ -5718,9 +5745,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.pos = tok.pos
 			node.left = base
 			if peek(p).kind == .Ident {
-				ob_line, _ := source.location(file, tok.pos)
-				lb_line, _ := source.location(file, peek(p).pos)
-				if lb_line == ob_line {
+				if peek(p).line == tok.line {
 					node.name = text_of(file, advance(p))
 				}
 			}
@@ -5734,9 +5759,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.pos = tok.pos
 			node.left = base
 			if peek(p).kind == .Ident {
-				oc_line, _ := source.location(file, tok.pos)
-				lc_line, _ := source.location(file, peek(p).pos)
-				if lc_line == oc_line {
+				if peek(p).line == tok.line {
 					node.name = text_of(file, advance(p))
 				}
 			}
@@ -5894,11 +5917,13 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.left = base
 			node.args = args
 			node.arg_names = arg_names
-			call_line, call_col := source.location(file, tok.pos)
-			node.loc_file = file.path
-			node.loc_line = call_line
-			node.loc_col = call_col
-			node.loc_proc = p.cur_proc_name
+			call_line, call_col := loc_from_tok(file, tok)
+			cl := alloc_call_loc(p)
+			cl.file = file.path
+			cl.line = call_line
+			cl.col = call_col
+			cl.proc_name = p.cur_proc_name
+			node.call_loc = cl
 			base = node
 			continue
 		}
@@ -6551,11 +6576,13 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		node.name = intrinsic_name
 		node.args = args
 		node.arg_names = arg_names
-		call_line, call_col := source.location(file, name_tok.pos)
-		node.loc_file = file.path
-		node.loc_line = call_line
-		node.loc_col = call_col
-		node.loc_proc = p.cur_proc_name
+		call_line, call_col := loc_from_tok(file, name_tok)
+		cl := alloc_call_loc(p)
+		cl.file = file.path
+		cl.line = call_line
+		cl.col = call_col
+		cl.proc_name = p.cur_proc_name
+		node.call_loc = cl
 		return node, true
 
 	case .LParen:
@@ -6643,7 +6670,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			dir_kind_name := text_of(file, peek_next(p))
 			advance(p)
 			advance(p)
-			loc_line2, loc_col2 := source.location(file, start_tok.pos)
+			loc_line2, loc_col2 := loc_from_tok(file, start_tok)
 			node := alloc_expr(p)
 			if dir_kind_name == "file" || dir_kind_name == "procedure" {
 				node.kind = .String_Literal
@@ -6687,14 +6714,17 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "caller_location" {
 			advance(p)
 			advance(p)
-			loc_line, loc_col := source.location(file, start_tok.pos)
+			loc_line, loc_col := loc_from_tok(file, start_tok)
 			node := alloc_expr(p)
-						node.kind = .Caller_Location
+			node.kind = .Caller_Location
 			node.pos = start_tok.pos
 			node.name = p.cur_proc_name
-			node.loc_file = file.path
-			node.loc_line = loc_line
-			node.loc_col = loc_col
+			cl := alloc_call_loc(p)
+			cl.file = file.path
+			cl.line = loc_line
+			cl.col = loc_col
+			cl.proc_name = p.cur_proc_name
+			node.call_loc = cl
 			return node, true
 		}
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "defined" {
