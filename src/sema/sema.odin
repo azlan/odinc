@@ -1143,7 +1143,7 @@ struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -
 	}
 	if te.kind == .Named {
 		id := types.find_named(env.tt, te.name)
-		if id != types.INVALID && types.kind_of(env.tt, id) == .Struct {
+		if id != types.INVALID && types.kind_of(env.tt, id) == .Struct && !types.is_distinct(env.tt, id) && !types.is_enum(env.tt, id) {
 			return layout_struct(env, types.info_of(env.tt, id).struct_index)
 		}
 	}
@@ -1261,6 +1261,16 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = want
 		expr.float_value = f64(i64(expr.int_value))
 		return true
+	}
+	if types.is_distinct(&c.program.types, want) {
+		if expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(&c.program.types, want) {
+			expr.type = want
+			return true
+		}
+		if expr.kind == .Float_Literal && types.is_float(&c.program.types, want) {
+			expr.type = want
+			return true
+		}
 	}
 	return false
 }
@@ -1463,6 +1473,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			right.type = types.U8
 		} else if right.type == types.U8 && left.type == types.INT && left.kind == .Int_Literal && left.int_value <= 255 {
 			left.type = types.U8
+		}
+		if types.is_distinct(&c.program.types, left.type) && right.kind == .Int_Literal && right.type == types.INT && types.is_integer(&c.program.types, left.type) {
+			right.type = left.type
+		} else if types.is_distinct(&c.program.types, right.type) && left.kind == .Int_Literal && left.type == types.INT && types.is_integer(&c.program.types, right.type) {
+			left.type = right.type
 		}
 		// Literals coerce to the float type of the other operand.
 		if types.is_float(&c.program.types, left.type) && (right.kind == .Int_Literal || right.kind == .Float_Literal) {
@@ -1979,6 +1994,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				if enum_id != types.INVALID {
 					target_type = enum_id
 					is_conversion = true
+				} else {
+					named_id := types.find_named(&c.program.types, e.name)
+					if named_id != types.INVALID && types.is_distinct(&c.program.types, named_id) {
+						target_type = named_id
+						is_conversion = true
+					}
 				}
 			}
 			if is_conversion {
@@ -2391,6 +2412,9 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			}
 			if types.is_float(&c.program.types, lhs.type) && (rhs.kind == .Int_Literal || rhs.kind == .Float_Literal) {
 				coerce_expr(c, rhs, lhs.type)
+			}
+			if types.is_distinct(&c.program.types, lhs.type) && rhs.kind == .Int_Literal && rhs.type == types.INT && types.is_integer(&c.program.types, lhs.type) {
+				rhs.type = lhs.type
 			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
 			valid_operand := lhs.type == rhs.type && (types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)))
@@ -2872,6 +2896,11 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			valid = false
 		}
 	}
+	for &dd in file.distincts {
+		if !register_top_name(&names, dd.name, dd.name_pos, diags) {
+			valid = false
+		}
+	}
 	if !valid {
 		checked.destroy_program(&program)
 		return {}, false
@@ -2904,6 +2933,14 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			underlying = ut
 		}
 		enum_ids[i] = types.add_enum(&program.types, ed.name, underlying)
+	}
+	for &dd in file.distincts {
+		ut, ut_ok := resolve_type_expr(&program.types, dd.underlying, diags, "distinct underlying type")
+		if !ut_ok || ut == types.VOID || ut == types.INVALID {
+			valid = false
+			continue
+		}
+		types.add_distinct(&program.types, dd.name, ut)
 	}
 	layout_env := Struct_Layout_Env{
 		tt = &program.types,
@@ -3273,7 +3310,7 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			global_type = declared
 		}
 
-		if types.is_enum(&program.types, global_type) {
+		if types.is_enum(&program.types, global_type) || types.is_distinct(&program.types, global_type) {
 			g.int_value = val.int_value
 		} else {
 			switch global_type {

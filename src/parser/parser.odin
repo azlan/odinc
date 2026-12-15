@@ -385,15 +385,17 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	globals := make([dynamic]ast.Global_Decl, 0, 4)
 	structs := make([dynamic]ast.Struct_Decl, 0, 4)
 	enums := make([dynamic]ast.Enum_Decl, 0, 4)
+	distincts := make([dynamic]ast.Distinct_Decl, 0, 4)
 	foreign_libs := make([dynamic]ast.Foreign_Lib, 0, 4)
 	imports := make([dynamic]ast.Import_Decl, 0, 4)
 
-	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
+	cleanup_failure :: proc(f: ^ast.File, procs: ^[dynamic]ast.Proc, consts: ^[dynamic]ast.Const_Decl, globals: ^[dynamic]ast.Global_Decl, structs: ^[dynamic]ast.Struct_Decl, enums: ^[dynamic]ast.Enum_Decl, distincts: ^[dynamic]ast.Distinct_Decl, foreign_libs: ^[dynamic]ast.Foreign_Lib, imports: ^[dynamic]ast.Import_Decl, p: ^Parser) {
 		f.procs = procs[:]
 		f.consts = consts[:]
 		f.globals = globals[:]
 		f.structs = structs[:]
 		f.enums = enums[:]
+		f.distincts = distincts[:]
 		f.foreign_libs = foreign_libs[:]
 		f.imports = imports[:]
 		f.stmts_owned = p.owned_stmts[:]
@@ -403,12 +405,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if _, pkg_ok := expect(&p, .Kw_Package); !pkg_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	name_tok, name_ok := expect(&p, .Ident)
 	if !name_ok {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.package_name = text_of(file, name_tok)
@@ -524,6 +526,12 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 					break
 				}
 				append(&enums, ed)
+			} else if third.kind == .Kw_Distinct {
+				dd, dd_ok := parse_distinct_decl(&p, file)
+				if !dd_ok {
+					break
+				}
+				append(&distincts, dd)
 			} else {
 				cd, cd_ok := parse_const(&p, file)
 				if !cd_ok {
@@ -548,7 +556,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	}
 
 	if p.failed {
-		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &foreign_libs, &imports, &p)
+		cleanup_failure(f, &procs, &consts, &globals, &structs, &enums, &distincts, &foreign_libs, &imports, &p)
 		return nil, false
 	}
 	f.procs = procs[:]
@@ -556,6 +564,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	f.globals = globals[:]
 	f.structs = structs[:]
 	f.enums = enums[:]
+	f.distincts = distincts[:]
 	f.foreign_libs = foreign_libs[:]
 	f.imports = imports[:]
 	f.stmts_owned = p.owned_stmts[:]
@@ -688,6 +697,20 @@ parse_enum_decl :: proc(p: ^Parser, file: ^source.File) -> (ed: ast.Enum_Decl, o
 	ed.fields = fields[:]
 	ed.end_pos = end_tok.pos
 	return ed, true
+}
+
+@(private)
+parse_distinct_decl :: proc(p: ^Parser, file: ^source.File) -> (dd: ast.Distinct_Decl, ok: bool) {
+	name_tok := advance(p)
+	dd.name = text_of(file, name_tok)
+	dd.name_pos = name_tok.pos
+	dd.pos = name_tok.pos
+	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return dd, false }
+	if _, kw_ok := expect(p, .Kw_Distinct); !kw_ok { return dd, false }
+	ut, ut_ok := parse_type_expr(p, file)
+	if !ut_ok { return dd, false }
+	dd.underlying = ut
+	return dd, true
 }
 
 @(private)

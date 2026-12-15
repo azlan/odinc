@@ -2746,6 +2746,33 @@ main :: proc() -> int {
 EOF
 run_package_program package_enum "$PKG_ENUM" 42 ""
 
+build_and_run distinct_types 42 'package main
+Meters :: distinct int
+P :: struct { d: Meters }
+main :: proc() -> int {
+	a := Meters(40)
+	b := Meters(2)
+	c := a + b
+	if c != Meters(42) { return 1 }
+	if int(c) != 42 { return 2 }
+	if size_of(Meters) != 8 || align_of(Meters) != 8 { return 3 }
+	p := P{Meters(7)}
+	if p.d != Meters(7) { return 4 }
+	d: Meters = 9
+	d += 2
+	if d != Meters(11) { return 5 }
+	return 42
+}'
+
+expect_reject distinct_mismatch "requires 'int' operands or matching float operands" 'package main
+Meters :: distinct int
+Seconds :: distinct int
+main :: proc() -> int {
+	m := Meters(1)
+	s := Seconds(1)
+	return int(m + s)
+}'
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1

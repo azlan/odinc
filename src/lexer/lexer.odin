@@ -30,6 +30,7 @@ Token_Kind :: enum {
 	Kw_Nil,
 	Kw_Struct,
 	Kw_Enum,
+	Kw_Distinct,
 	Kw_Using,
 
 	LParen,
@@ -113,6 +114,7 @@ token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Kw_Nil:         return "'nil'"
 	case .Kw_Struct:      return "'struct'"
 	case .Kw_Enum:        return "'enum'"
+	case .Kw_Distinct:    return "'distinct'"
 	case .Kw_Using:       return "'using'"
 	case .LParen:         return "'('"
 	case .RParen:         return "')'"
@@ -282,6 +284,7 @@ keyword_kind :: proc(word: string) -> Token_Kind {
 	case "nil":      return .Kw_Nil
 	case "struct":   return .Kw_Struct
 	case "enum":     return .Kw_Enum
+	case "distinct": return .Kw_Distinct
 	case "using":    return .Kw_Using
 	}
 	return .Ident

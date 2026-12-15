@@ -116,6 +116,13 @@ Enum_Decl :: struct {
 	end_pos: int,
 }
 
+Distinct_Decl :: struct {
+	name: string,
+	name_pos: int,
+	underlying: ^Type_Expr,
+	pos: int,
+}
+
 Proc :: struct {
 	name: string,
 	name_pos: int,
@@ -152,6 +159,7 @@ File :: struct {
 	globals: []Global_Decl,
 	structs: []Struct_Decl,
 	enums: []Enum_Decl,
+	distincts: []Distinct_Decl,
 	foreign_libs: []Foreign_Lib,
 	imports: []Import_Decl,
 	// Ownership lists for nodes allocated by the parser.
