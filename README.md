@@ -33,7 +33,7 @@ Requires the official Odin compiler only to build `odinc` itself (bootstrap):
 ```
 
 Runs unit tests (x64 encoder, ELF executable/object writers, linker, lexer, parser,
-sema), the raw-syscall spike, and 240 end-to-end compile/run/reject tests.
+sema), the raw-syscall spike, and 243 end-to-end compile/run/reject tests.
 
 ## Use
 
@@ -73,10 +73,13 @@ EOF
 - Package-level variables: `name: Type = expr` or `name := expr`, with
   compile-time constant initializers. `int`/`bool`/`u8`/`f32`/`f64` and
   struct/array values (composed of those scalar leaf types, including nested
-  aggregates) are initialized directly in `.data`; `cstring`/`string` globals hold
-  pointer/header cells initialized in the entry wrapper and can be reassigned. Globals are
-  loaded/stored with RIP-relative instructions and `R_X86_64_PC32` relocations;
-  locals may shadow them.
+  aggregates) are initialized directly in `.data`; `cstring`/`string` globals and
+  string/cstring leaves inside aggregate globals are initialized in the entry
+  wrapper with rodata/PC32 relocations. Pointer globals/fields can be initialized
+  with `&` of a global lvalue (including forward references and constant
+  field/index chains). Slice globals can be initialized from slices of global arrays
+  with constant bounds. Globals are loaded/stored with RIP-relative instructions
+  and `R_X86_64_PC32` relocations; locals may shadow them.
 - Parameters (individually typed or grouped, e.g. `a, b: int`), using SysV AMD64
   integer argument classification: the first six integer register words, then
   stack-passed arguments. `string`/slice values and small aggregates take one/two
@@ -185,22 +188,18 @@ EOF
   are independent. Aggregates can be locals, struct fields, array elements, and
   pointer targets (address-of/auto-deref field access).
 
-Pointers can be used in locals, globals (runtime values, not constant initializers
-yet), parameters, and return types. Struct and array values of any size are
-supported as procedure parameters/returns (small values in registers, large values
-on the stack/through a hidden return pointer) and as global variables when their
-initializer is a compile-time composite literal of scalar `int`/`bool`/`u8`/`f32`/
-`f64` leaves. Aggregate globals containing strings/pointers and slice globals are
-rejected for now. `u8` and `bool` both have exact 1-byte layouts, so primitive and
-aggregate field layout is C/Odin ABI-compatible apart from remaining ABI
-classification gaps (e.g. floats inside by-value aggregates). Address-of works on
-locals, globals, and pointer dereferences; dereferences are lvalues and may be
-chained.
+Pointers can be used in locals, globals (including `&global` constant
+initializers), parameters, and return types. Struct and array values of any size
+are supported as procedure parameters/returns (small values in registers, large
+values on the stack/through a hidden return pointer) and as global variables.
+`u8` and `bool` both have exact 1-byte layouts, so primitive and aggregate field
+layout is C/Odin ABI-compatible, with SysV INTEGER/SSE eightbyte classification for
+by-value aggregates up to 16 bytes. Address-of works on locals, globals, and
+pointer dereferences; dereferences are lvalues and may be chained.
 
-Not implemented yet: SSE/SIMD vectors, aggregate globals containing
-strings/pointers, slice globals, string concatenation, multiple returns, named
-results, method syntax, compiler intrinsics, official runtime/core, inline asm,
-DWARF.
+Not implemented yet: SSE/SIMD vectors, multiple returns, named results, method
+syntax, runtime/compiler intrinsics beyond type queries, official runtime/core,
+inline asm, DWARF.
 
 ## Toolchain and speed
 

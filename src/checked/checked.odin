@@ -68,6 +68,24 @@ Procedure :: struct {
 	exprs: [dynamic]^Expr,
 }
 
+Global_Init_Kind :: enum { String, CString, Pointer, Slice }
+
+// Runtime initialization work for a global that cannot be represented purely by
+// bytes in .data (string/cstring leaves, pointers to globals, and slices over
+// global arrays). The entry wrapper applies these before calling main.
+Global_Init :: struct {
+	kind: Global_Init_Kind,
+	// Byte offset of the initialized field within the global object.
+	offset: int,
+	// Owned NUL-free string bytes for String/CString descriptors.
+	bytes: []u8,
+	// Target global and byte offset within it for Pointer/Slice descriptors.
+	target: int,
+	target_offset: int,
+	// Byte length for String descriptors; element count for Slice descriptors.
+	length: int,
+}
+
 Global :: struct {
 	name: string,
 	type: types.ID,
@@ -78,6 +96,8 @@ Global :: struct {
 	string_bytes: []u8,
 	// Owned initialized bytes for struct/array globals.
 	aggregate_bytes: []u8,
+	// Owned runtime initialization descriptors (nested strings, pointers, slices).
+	inits: [dynamic]Global_Init,
 	pos: int,
 }
 
@@ -120,6 +140,12 @@ destroy_program :: proc(program: ^Program) {
 		if g.aggregate_bytes != nil {
 			delete(g.aggregate_bytes)
 		}
+		for &init in g.inits {
+			if init.bytes != nil {
+				delete(init.bytes)
+			}
+		}
+		delete(g.inits)
 	}
 	delete(program.globals)
 	for spec in program.foreign_lib_specs {

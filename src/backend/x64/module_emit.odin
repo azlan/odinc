@@ -1878,28 +1878,85 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 	for &g, i in m.program.globals {
 		kind := types.kind_of(&m.program.types, g.type)
-		if kind != .CString && kind != .String {
-			continue
-		}
-		str_off := len(m.rodata)
-		for b in g.string_bytes {
-			append(&m.rodata, b)
-		}
-		append(&m.rodata, 0)
-		lea_off := lea_rax_rip(&m.e)
-		append(&m.relocations, elf.Relocation{
-			offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
-		})
-		store_off := mov_rip_m64_r64(&m.e, .RAX)
-		append(&m.relocations, elf.Relocation{
-			offset = u64(store_off), kind = .PC32, target = .Data, addend = i64(global_offsets[i]) - 4,
-		})
-		if kind == .String {
-			mov_r64_imm64(&m.e, .RCX, u64(len(g.string_bytes)))
-			len_off := mov_rip_m64_r64(&m.e, .RCX)
+		if kind == .CString || kind == .String {
+			str_off := len(m.rodata)
+			for b in g.string_bytes {
+				append(&m.rodata, b)
+			}
+			append(&m.rodata, 0)
+			lea_off := lea_rax_rip(&m.e)
 			append(&m.relocations, elf.Relocation{
-				offset = u64(len_off), kind = .PC32, target = .Data, addend = i64(global_offsets[i] + 8) - 4,
+				offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
 			})
+			store_off := mov_rip_m64_r64(&m.e, .RAX)
+			append(&m.relocations, elf.Relocation{
+				offset = u64(store_off), kind = .PC32, target = .Data, addend = i64(global_offsets[i]) - 4,
+			})
+			if kind == .String {
+				mov_r64_imm64(&m.e, .RCX, u64(len(g.string_bytes)))
+				len_off := mov_rip_m64_r64(&m.e, .RCX)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(len_off), kind = .PC32, target = .Data, addend = i64(global_offsets[i] + 8) - 4,
+				})
+			}
+		}
+
+		for &init in g.inits {
+			#partial switch init.kind {
+			case .String, .CString:
+				str_off := len(m.rodata)
+				for b in init.bytes {
+					append(&m.rodata, b)
+				}
+				append(&m.rodata, 0)
+				lea_off := lea_rax_rip(&m.e)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
+				})
+				store_off := mov_rip_m64_r64(&m.e, .RAX)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(store_off), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[i] + init.offset) - 4,
+				})
+				if init.kind == .String {
+					mov_r64_imm64(&m.e, .RCX, u64(init.length))
+					len_off := mov_rip_m64_r64(&m.e, .RCX)
+					append(&m.relocations, elf.Relocation{
+						offset = u64(len_off), kind = .PC32, target = .Data,
+						addend = i64(global_offsets[i] + init.offset + 8) - 4,
+					})
+				}
+
+			case .Pointer:
+				lea_off := lea_rax_rip(&m.e)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(lea_off), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[init.target] + init.target_offset) - 4,
+				})
+				store_off := mov_rip_m64_r64(&m.e, .RAX)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(store_off), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[i] + init.offset) - 4,
+				})
+
+			case .Slice:
+				lea_off := lea_rax_rip(&m.e)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(lea_off), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[init.target] + init.target_offset) - 4,
+				})
+				store_off := mov_rip_m64_r64(&m.e, .RAX)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(store_off), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[i] + init.offset) - 4,
+				})
+				mov_r64_imm64(&m.e, .RCX, u64(init.length))
+				len_off := mov_rip_m64_r64(&m.e, .RCX)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(len_off), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[i] + init.offset + 8) - 4,
+				})
+			}
 		}
 	}
 }

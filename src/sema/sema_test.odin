@@ -1045,3 +1045,230 @@ main :: proc() {}`, "requires a struct type"},
 		source.file_destroy(&f)
 	}
 }
+
+@(test)
+test_check_global_string_aggregate_inits :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+G :: "hi"
+P :: struct { name: string, id: int }
+gp: P = P{G, 42}
+A: [2]cstring = [2]cstring{"a", "b"}
+Q :: struct { inner: [2]string, n: int }
+gq: Q = Q{[2]string{"x", "yz"}, 3}
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(program.globals), 3)
+
+	p := &program.globals[0]
+	testing.expect_value(t, p.type, types.find_named(&program.types, "P"))
+	testing.expect_value(t, len(p.aggregate_bytes), types.size_of(&program.types, p.type))
+	testing.expect_value(t, len(p.inits), 1)
+	testing.expect_value(t, p.inits[0].kind, checked.Global_Init_Kind.String)
+	testing.expect_value(t, p.inits[0].offset, 0)
+	testing.expect_value(t, string(p.inits[0].bytes), "hi")
+	testing.expect_value(t, p.inits[0].length, 2)
+
+	a := &program.globals[1]
+	testing.expect_value(t, len(a.aggregate_bytes), 16)
+	testing.expect_value(t, len(a.inits), 2)
+	testing.expect_value(t, a.inits[0].kind, checked.Global_Init_Kind.CString)
+	testing.expect_value(t, a.inits[0].offset, 0)
+	testing.expect_value(t, string(a.inits[0].bytes), "a")
+	testing.expect_value(t, a.inits[1].kind, checked.Global_Init_Kind.CString)
+	testing.expect_value(t, a.inits[1].offset, 8)
+	testing.expect_value(t, string(a.inits[1].bytes), "b")
+
+	q := &program.globals[2]
+	testing.expect_value(t, q.type, types.find_named(&program.types, "Q"))
+	testing.expect_value(t, len(q.aggregate_bytes), types.size_of(&program.types, q.type))
+	testing.expect_value(t, len(q.inits), 2)
+	testing.expect_value(t, q.inits[0].kind, checked.Global_Init_Kind.String)
+	testing.expect_value(t, q.inits[0].offset, 0)
+	testing.expect_value(t, string(q.inits[0].bytes), "x")
+	testing.expect_value(t, q.inits[1].kind, checked.Global_Init_Kind.String)
+	testing.expect_value(t, q.inits[1].offset, 16)
+	testing.expect_value(t, string(q.inits[1].bytes), "yz")
+}
+
+@(test)
+test_check_global_pointer_inits :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+p: ^int = &g
+Q :: struct { p: ^int, n: int }
+q: Q = Q{&g, 7}
+arr: [3]int = [3]int{10, 20, 30}
+pe: ^int = &arr[1]
+later := &after
+after: int = 9
+g: int = 5
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(program.globals), 7)
+
+	g_index := find_global(&program, "g")
+	arr_index := find_global(&program, "arr")
+	after_index := find_global(&program, "after")
+	testing.expect(t, g_index >= 0)
+	testing.expect(t, arr_index >= 0)
+	testing.expect(t, after_index >= 0)
+
+	testing.expect_value(t, types.kind_of(&program.types, program.globals[0].type), types.Kind.Pointer)
+	testing.expect_value(t, types.elem_of(&program.types, program.globals[0].type), types.INT)
+	testing.expect_value(t, len(program.globals[0].inits), 1)
+	testing.expect_value(t, program.globals[0].inits[0].kind, checked.Global_Init_Kind.Pointer)
+	testing.expect_value(t, program.globals[0].inits[0].offset, 0)
+	testing.expect_value(t, program.globals[0].inits[0].target, g_index)
+	testing.expect_value(t, program.globals[0].inits[0].target_offset, 0)
+
+	q := &program.globals[1]
+	testing.expect_value(t, len(q.inits), 1)
+	testing.expect_value(t, q.inits[0].kind, checked.Global_Init_Kind.Pointer)
+	testing.expect_value(t, q.inits[0].offset, 0)
+	testing.expect_value(t, q.inits[0].target, g_index)
+
+	pe := &program.globals[3]
+	testing.expect_value(t, len(pe.inits), 1)
+	testing.expect_value(t, pe.inits[0].target, arr_index)
+	testing.expect_value(t, pe.inits[0].target_offset, 8)
+
+	later := &program.globals[4]
+	testing.expect_value(t, len(later.inits), 1)
+	testing.expect_value(t, later.inits[0].target, after_index)
+}
+
+@(test)
+test_check_global_slice_inits :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+a: [4]int = [4]int{10, 20, 30, 40}
+s: []int = a[1:3]
+s2 := a[:]
+mat: [2][3]int = [2][3]int{[3]int{1, 2, 3}, [3]int{4, 5, 6}}
+ms: []int = mat[1][1:]
+Holder :: struct { values: [3]int, s: []int }
+h: Holder = Holder{[3]int{7, 8, 9}, a[0:2]}
+main :: proc() {}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(program.globals), 6)
+
+	a_index := find_global(&program, "a")
+	mat_index := find_global(&program, "mat")
+	testing.expect(t, a_index >= 0)
+	testing.expect(t, mat_index >= 0)
+
+	s := &program.globals[1]
+	testing.expect_value(t, types.kind_of(&program.types, s.type), types.Kind.Slice)
+	testing.expect_value(t, types.elem_of(&program.types, s.type), types.INT)
+	testing.expect_value(t, len(s.inits), 1)
+	testing.expect_value(t, s.inits[0].kind, checked.Global_Init_Kind.Slice)
+	testing.expect_value(t, s.inits[0].offset, 0)
+	testing.expect_value(t, s.inits[0].target, a_index)
+	testing.expect_value(t, s.inits[0].target_offset, 8)
+	testing.expect_value(t, s.inits[0].length, 2)
+
+	s2 := &program.globals[2]
+	testing.expect_value(t, types.kind_of(&program.types, s2.type), types.Kind.Slice)
+	testing.expect_value(t, s2.inits[0].target, a_index)
+	testing.expect_value(t, s2.inits[0].target_offset, 0)
+	testing.expect_value(t, s2.inits[0].length, 4)
+
+	ms := &program.globals[4]
+	testing.expect_value(t, ms.inits[0].target, mat_index)
+	testing.expect_value(t, ms.inits[0].target_offset, 32)
+	testing.expect_value(t, ms.inits[0].length, 2)
+
+	h := &program.globals[5]
+	testing.expect_value(t, h.type, types.find_named(&program.types, "Holder"))
+	testing.expect_value(t, len(h.inits), 1)
+	testing.expect_value(t, h.inits[0].kind, checked.Global_Init_Kind.Slice)
+	testing.expect_value(t, h.inits[0].offset, 24)
+	testing.expect_value(t, h.inits[0].target, a_index)
+	testing.expect_value(t, h.inits[0].target_offset, 0)
+	testing.expect_value(t, h.inits[0].length, 2)
+}
+
+@(test)
+test_check_global_richer_init_errors :: proc(t: ^testing.T) {
+	cases := []struct {
+		text: string,
+		needle: string,
+	}{
+		{`package main
+a: [2]int = [2]int{1, 2}
+s: []int = a[1:3]
+main :: proc() {}`, "slice bounds are out of range"},
+		{`package main
+s: []int = [2]int{1, 2}[0:1]
+main :: proc() {}`, "slice global initializer must be based on a global array"},
+		{`package main
+p: ^int = &missing
+main :: proc() {}`, "pointer initializer must be the address of a global variable"},
+		{`package main
+P :: struct { p: ^int }
+g: P = P{&missing}
+main :: proc() {}`, "pointer initializer must be the address of a global variable"},
+		{`package main
+a: [2]int = [2]int{1, 2}
+s: []u8 = a[:]
+main :: proc() {}`, "cannot initialize global 's'"},
+		{`package main
+P :: struct { s: cstring }
+g: P = P{1}
+main :: proc() {}`, "cannot initialize cstring field"},
+	}
+	for tc in cases {
+		f: source.File
+		d: diag.List
+		p, p_ok := check_text(&f, tc.text, &d)
+		testing.expect(t, !p_ok, tc.needle)
+		checked.destroy_program(&p)
+		found := false
+		for item in d.items {
+			if len(item.message) >= len(tc.needle) {
+				for i in 0 ..< len(item.message) - len(tc.needle) + 1 {
+					if item.message[i:i + len(tc.needle)] == tc.needle {
+						found = true
+						break
+					}
+				}
+			}
+		}
+		if !found {
+			testing.expectf(t, false, "missing diagnostic containing %q", tc.needle)
+		}
+		diag.destroy(&d)
+		source.file_destroy(&f)
+	}
+}

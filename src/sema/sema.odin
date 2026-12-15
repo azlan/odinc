@@ -92,6 +92,7 @@ Const_Env :: struct {
 	owned_strings: [dynamic][]u8,
 	diags: ^diag.List,
 	tt: ^types.Table,
+	program: ^checked.Program,
 }
 
 @(private)
@@ -560,9 +561,180 @@ write_le_int :: proc(dst: []u8, offset, size: int, value: u64) {
 	}
 }
 
+// Resolve an AST lvalue rooted at a package-level global to its global index,
+// byte offset, and type. Supports constant field and array-index chains.
+@(private)
+resolve_global_lvalue :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: int, offset: int, type_id: types.ID, ok: bool) {
+	if e == nil || env.program == nil {
+		return -1, 0, types.INVALID, false
+	}
+	#partial switch e.kind {
+	case .Ident:
+		gi := find_global(env.program, e.name)
+		if gi < 0 {
+			return -1, 0, types.INVALID, false
+		}
+		return gi, 0, env.program.globals[gi].type, true
+
+	case .Field:
+		base_target, base_offset, base_type, base_ok := resolve_global_lvalue(env, e.left)
+		if !base_ok || types.kind_of(env.tt, base_type) != .Struct {
+			return -1, 0, types.INVALID, false
+		}
+		data := types.struct_data(env.tt, base_type)
+		for field in data.fields {
+			if field.name == e.name {
+				return base_target, base_offset + field.offset, field.type, true
+			}
+		}
+		return -1, 0, types.INVALID, false
+
+	case .Index:
+		base_target, base_offset, base_type, base_ok := resolve_global_lvalue(env, e.left)
+		if !base_ok || types.kind_of(env.tt, base_type) != .Array {
+			return -1, 0, types.INVALID, false
+		}
+		index, index_ok := const_eval_expr(env, e.right, false)
+		if !index_ok {
+			return -1, 0, types.INVALID, false
+		}
+		if index.type != types.INT {
+			diag.add(env.diags, e.right.pos, "array index must be 'int', got %s", type_name(env.tt, index.type))
+			return -1, 0, types.INVALID, false
+		}
+		info := types.info_of(env.tt, base_type)
+		index_value := i64(index.int_value)
+		if index_value < 0 || index_value >= i64(info.array_len) {
+			diag.add(env.diags, e.pos, "array index is out of bounds in constant expression")
+			return -1, 0, types.INVALID, false
+		}
+		elem_size := types.size_of(env.tt, info.elem)
+		return base_target, base_offset + int(index_value) * elem_size, info.elem, true
+	}
+	return -1, 0, types.INVALID, false
+}
+
+@(private)
+eval_pointer_address :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: int, target_offset: int, ptr_type: types.ID, ok: bool) {
+	if e == nil || e.kind != .Address_Of {
+		pos := 0
+		if e != nil {
+			pos = e.pos
+		}
+		diag.add(env.diags, pos, "pointer initializer must be the address of a global variable")
+		return -1, 0, types.INVALID, false
+	}
+	target_global, target_off, value_type, value_ok := resolve_global_lvalue(env, e.left)
+	if !value_ok || value_type == types.INVALID || value_type == types.VOID {
+		diag.add(env.diags, e.pos, "pointer initializer must be the address of a global variable")
+		return -1, 0, types.INVALID, false
+	}
+	return target_global, target_off, types.add_pointer(env.tt, value_type), true
+}
+
+@(private)
+eval_slice_address :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: int, target_offset: int, length: int, slice_type: types.ID, ok: bool) {
+	if e == nil || e.kind != .Slice_Expr {
+		pos := 0
+		if e != nil {
+			pos = e.pos
+		}
+		diag.add(env.diags, pos, "slice global initializer must be a slice expression over a global array")
+		return -1, 0, 0, types.INVALID, false
+	}
+	base_target, base_offset, base_type, base_ok := resolve_global_lvalue(env, e.left)
+	if !base_ok {
+		diag.add(env.diags, e.pos, "slice global initializer must be based on a global array")
+		return -1, 0, 0, types.INVALID, false
+	}
+	if types.kind_of(env.tt, base_type) != .Array {
+		diag.add(env.diags, e.pos, "slice global initializer requires a global array, got %s", type_name(env.tt, base_type))
+		return -1, 0, 0, types.INVALID, false
+	}
+	info := types.info_of(env.tt, base_type)
+
+	low := i64(0)
+	if e.low != nil {
+		low_value, low_ok := const_eval_expr(env, e.low, false)
+		if !low_ok {
+			return -1, 0, 0, types.INVALID, false
+		}
+		if low_value.type != types.INT {
+			diag.add(env.diags, e.low.pos, "slice lower bound must be 'int', got %s", type_name(env.tt, low_value.type))
+			return -1, 0, 0, types.INVALID, false
+		}
+		low = i64(low_value.int_value)
+	}
+
+	high := i64(info.array_len)
+	if e.high != nil {
+		high_value, high_ok := const_eval_expr(env, e.high, false)
+		if !high_ok {
+			return -1, 0, 0, types.INVALID, false
+		}
+		if high_value.type != types.INT {
+			diag.add(env.diags, e.high.pos, "slice upper bound must be 'int', got %s", type_name(env.tt, high_value.type))
+			return -1, 0, 0, types.INVALID, false
+		}
+		high = i64(high_value.int_value)
+	}
+
+	if low < 0 || high < 0 || low > high || high > i64(info.array_len) {
+		diag.add(env.diags, e.pos, "slice bounds are out of range for global array")
+		return -1, 0, 0, types.INVALID, false
+	}
+
+	elem_size := types.size_of(env.tt, info.elem)
+	return base_target, base_offset + int(low) * elem_size, int(high - low), types.add_slice(env.tt, info.elem), true
+}
+
+@(private)
+infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
+	#partial switch e.kind {
+	case .Struct_Literal:
+		sid := types.find_named(env.tt, e.name)
+		if sid != types.INVALID {
+			return sid, true
+		}
+		diag.add(env.diags, e.pos, "unknown struct type '%s'", e.name)
+		return types.INVALID, false
+
+	case .Array_Literal:
+		aid, aid_ok := resolve_type_expr(env.tt, e.type_expr, env.diags, "array type")
+		if !aid_ok {
+			return types.INVALID, false
+		}
+		if types.kind_of(env.tt, aid) != .Array {
+			diag.add(env.diags, e.pos, "array literal requires an array type, got %s", type_name(env.tt, aid))
+			return types.INVALID, false
+		}
+		return aid, true
+
+	case .Address_Of:
+		_, _, value_type, value_ok := resolve_global_lvalue(env, e.left)
+		if value_ok && value_type != types.INVALID && value_type != types.VOID {
+			return types.add_pointer(env.tt, value_type), true
+		}
+		return types.INVALID, false
+
+	case .Slice_Expr:
+		_, _, base_type, base_ok := resolve_global_lvalue(env, e.left)
+		if base_ok && types.kind_of(env.tt, base_type) == .Array {
+			return types.add_slice(env.tt, types.elem_of(env.tt, base_type)), true
+		}
+		return types.INVALID, false
+	}
+
+	val, val_ok := const_eval_expr(env, e, false)
+	if !val_ok {
+		return types.INVALID, false
+	}
+	return val.type, true
+}
+
 // Evaluate a compile-time aggregate initializer into zeroed destination bytes.
 @(private)
-const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types.ID, dst: []u8, base: int) -> bool {
+const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types.ID, dst: []u8, base: int, inits: ^[dynamic]checked.Global_Init) -> bool {
 	kind := types.kind_of(env.tt, expected)
 	switch kind {
 	case .Struct:
@@ -609,7 +781,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				}
 				seen[field_index] = true
 				field := data.fields[field_index]
-				if !const_eval_aggregate_into(env, arg, field.type, dst, base + field.offset) {
+				if !const_eval_aggregate_into(env, arg, field.type, dst, base + field.offset, inits) {
 					return false
 				}
 			}
@@ -621,7 +793,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		for arg, i in e.args {
 			field := data.fields[i]
-			if !const_eval_aggregate_into(env, arg, field.type, dst, base + field.offset) {
+			if !const_eval_aggregate_into(env, arg, field.type, dst, base + field.offset, inits) {
 				return false
 			}
 		}
@@ -647,7 +819,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		elem_size := types.size_of(env.tt, info.elem)
 		for arg, i in e.args {
-			if !const_eval_aggregate_into(env, arg, info.elem, dst, base + i * elem_size) {
+			if !const_eval_aggregate_into(env, arg, info.elem, dst, base + i * elem_size, inits) {
 				return false
 			}
 		}
@@ -707,10 +879,65 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		return true
 
 	case .String, .CString:
-		diag.add(env.diags, e.pos, "aggregate globals containing strings are not supported yet")
-		return false
+		val, val_ok := const_eval_expr(env, e, false)
+		if !val_ok {
+			return false
+		}
+		if kind == .String {
+			if val.type != types.STRING {
+				diag.add(env.diags, e.pos, "cannot initialize string field with value of type %s", type_name(env.tt, val.type))
+				return false
+			}
+		} else if val.type != types.STRING && val.type != types.CSTRING {
+			diag.add(env.diags, e.pos, "cannot initialize cstring field with value of type %s", type_name(env.tt, val.type))
+			return false
+		}
+		bytes := make([]u8, len(val.string_bytes))
+		copy(bytes, val.string_bytes)
+		append(inits, checked.Global_Init{
+			kind = .String if kind == .String else .CString,
+			offset = base,
+			bytes = bytes,
+			length = len(bytes),
+		})
+		return true
 
-	case .Void, .Pointer, .Slice, .Invalid:
+	case .Pointer:
+		target, target_offset, ptr_type, ptr_ok := eval_pointer_address(env, e)
+		if !ptr_ok {
+			return false
+		}
+		if ptr_type != expected {
+			diag.add(env.diags, e.pos, "cannot initialize pointer field of type %s with value of type %s", type_name(env.tt, expected), type_name(env.tt, ptr_type))
+			return false
+		}
+		append(inits, checked.Global_Init{
+			kind = .Pointer,
+			offset = base,
+			target = target,
+			target_offset = target_offset,
+		})
+		return true
+
+	case .Slice:
+		target, target_offset, length, slice_type, slice_ok := eval_slice_address(env, e)
+		if !slice_ok {
+			return false
+		}
+		if slice_type != expected {
+			diag.add(env.diags, e.pos, "cannot initialize slice field of type %s with value of type %s", type_name(env.tt, expected), type_name(env.tt, slice_type))
+			return false
+		}
+		append(inits, checked.Global_Init{
+			kind = .Slice,
+			offset = base,
+			target = target,
+			target_offset = target_offset,
+			length = length,
+		})
+		return true
+
+	case .Void, .Invalid:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
 	}
@@ -2026,68 +2253,120 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 		append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
 	}
 
-	// Package-level variables with compile-time constant initializers.
+	// Package-level variables. Collect all declared names/types first so pointer
+	// and slice initializers can refer to globals declared later in the file.
+	const_env.program = &program
 	global_valid := true
 	for &gd in file.globals {
-		declared := types.INVALID
+		t := types.INVALID
 		if gd.type_expr != nil {
-			t, t_ok := resolve_type_expr(&program.types, gd.type_expr, diags, "global type")
-			if !t_ok || t == types.VOID {
+			rt, rt_ok := resolve_type_expr(&program.types, gd.type_expr, diags, "global type")
+			if !rt_ok || rt == types.VOID {
+				global_valid = false
+			} else {
+				t = rt
+			}
+		}
+		append(&program.globals, checked.Global{name = gd.name, type = t, pos = gd.pos})
+	}
+
+	// Infer types for `name := expr` globals, retrying pointer/slice globals
+	// whose global base may appear later in the file.
+	inferred := make([]bool, len(file.globals))
+	defer delete(inferred)
+	for {
+		changed := false
+		for &gd, i in file.globals {
+			if inferred[i] || gd.type_expr != nil {
+				continue
+			}
+			t, t_ok := infer_global_type(&const_env, gd.expr)
+			#partial switch gd.expr.kind {
+			case .Address_Of, .Slice_Expr:
+				// Retry until the referenced global type is known.
+			case:
+				inferred[i] = true
+			}
+			if t_ok {
+				program.globals[i].type = t
+				inferred[i] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for &gd, i in file.globals {
+		if program.globals[i].type == types.INVALID && gd.type_expr == nil {
+			#partial switch gd.expr.kind {
+			case .Address_Of:
+				diag.add(diags, gd.expr.pos, "pointer global initializer must be the address of a global variable")
+			case .Slice_Expr:
+				diag.add(diags, gd.expr.pos, "slice global initializer must be based on a global array")
+			}
+			global_valid = false
+		}
+	}
+
+	// Evaluate initializers now that every global name/type is available.
+	for &gd, i in file.globals {
+		g := &program.globals[i]
+		if g.type == types.INVALID {
+			global_valid = false
+			continue
+		}
+		kind := types.kind_of(&program.types, g.type)
+		#partial switch kind {
+		case .Struct, .Array:
+			size := types.size_of(&program.types, g.type)
+			buf := make([]u8, size)
+			if !const_eval_aggregate_into(&const_env, gd.expr, g.type, buf, 0, &g.inits) {
+				delete(buf)
 				global_valid = false
 				continue
 			}
-			if types.kind_of(&program.types, t) == .Slice {
-				diag.add(diags, gd.type_expr.pos, "slice global variables are not supported yet")
+			g.aggregate_bytes = buf
+			continue
+
+		case .Pointer:
+			target, target_off, ptr_type, ptr_ok := eval_pointer_address(&const_env, gd.expr)
+			if !ptr_ok {
 				global_valid = false
 				continue
 			}
-			declared = t
-		}
-
-		// Infer aggregate type for `g := Struct{...}` / `g := [N]T{...}` globals.
-		aggregate_type := declared
-		if aggregate_type == types.INVALID {
-			if gd.expr.kind == .Struct_Literal {
-				sid := types.find_named(&program.types, gd.expr.name)
-				if sid == types.INVALID {
-					diag.add(diags, gd.expr.pos, "unknown struct type '%s'", gd.expr.name)
-					global_valid = false
-					continue
-				}
-				aggregate_type = sid
-			} else if gd.expr.kind == .Array_Literal {
-				aid, aid_ok := resolve_type_expr(&program.types, gd.expr.type_expr, diags, "array type")
-				if !aid_ok {
-					global_valid = false
-					continue
-				}
-				if types.kind_of(&program.types, aid) != .Array {
-					diag.add(diags, gd.expr.pos, "array literal requires an array type, got %s", type_name(&program.types, aid))
-					global_valid = false
-					continue
-				}
-				aggregate_type = aid
-			}
-		}
-
-		if aggregate_type != types.INVALID {
-			akind := types.kind_of(&program.types, aggregate_type)
-			if akind == .Struct || akind == .Array {
-				size := types.size_of(&program.types, aggregate_type)
-				buf := make([]u8, size)
-				if !const_eval_aggregate_into(&const_env, gd.expr, aggregate_type, buf, 0) {
-					delete(buf)
-					global_valid = false
-					continue
-				}
-				append(&program.globals, checked.Global{
-					name = gd.name,
-					type = aggregate_type,
-					aggregate_bytes = buf,
-					pos = gd.pos,
-				})
+			if ptr_type != g.type {
+				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, g.type), type_name(&program.types, ptr_type))
+				global_valid = false
 				continue
 			}
+			append(&g.inits, checked.Global_Init{
+				kind = .Pointer,
+				offset = 0,
+				target = target,
+				target_offset = target_off,
+			})
+			continue
+
+		case .Slice:
+			target, target_off, length, slice_type, slice_ok := eval_slice_address(&const_env, gd.expr)
+			if !slice_ok {
+				global_valid = false
+				continue
+			}
+			if slice_type != g.type {
+				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, g.type), type_name(&program.types, slice_type))
+				global_valid = false
+				continue
+			}
+			append(&g.inits, checked.Global_Init{
+				kind = .Slice,
+				offset = 0,
+				target = target,
+				target_offset = target_off,
+				length = length,
+			})
+			continue
 		}
 
 		val, val_ok := const_eval_expr(&const_env, gd.expr, false)
@@ -2095,24 +2374,22 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			global_valid = false
 			continue
 		}
+		declared := g.type
 		global_type := val.type
-		if declared != types.INVALID {
-			if declared == types.CSTRING && val.type == types.STRING {
-				global_type = types.CSTRING
-			} else if declared == types.U8 && val.type == types.INT && val.int_value <= 255 {
-				global_type = types.U8
-			} else if (declared == types.F32 || declared == types.F64) && (val.type == types.INT || val.type == types.F32 || val.type == types.F64) {
-				global_type = declared
-			} else if declared != val.type {
-				diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
-				global_valid = false
-				continue
-			} else {
-				global_type = declared
-			}
+		if declared == types.CSTRING && val.type == types.STRING {
+			global_type = types.CSTRING
+		} else if declared == types.U8 && val.type == types.INT && val.int_value <= 255 {
+			global_type = types.U8
+		} else if (declared == types.F32 || declared == types.F64) && (val.type == types.INT || val.type == types.F32 || val.type == types.F64) {
+			global_type = declared
+		} else if declared != val.type {
+			diag.add(diags, gd.pos, "cannot initialize global '%s' of type %s with value of type %s", gd.name, type_name(&program.types, declared), type_name(&program.types, val.type))
+			global_valid = false
+			continue
+		} else {
+			global_type = declared
 		}
 
-		g := checked.Global{name = gd.name, type = global_type, pos = gd.pos}
 		switch global_type {
 		case types.INT, types.U8:
 			g.int_value = val.int_value
@@ -2132,7 +2409,6 @@ check :: proc(file: ^ast.File, diags: ^diag.List) -> (program: checked.Program, 
 			global_valid = false
 			continue
 		}
-		append(&program.globals, g)
 	}
 	if !global_valid {
 		checked.destroy_program(&program)

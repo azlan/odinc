@@ -885,10 +885,53 @@ main :: proc() -> int {
 	return 0
 }'
 
-expect_reject address_of_global_init "not a compile-time constant" 'package main
-g: int = 1
+build_and_run pointer_global_init 42 'package main
 p: ^int = &g
-main :: proc() {}'
+g: int = 5
+main :: proc() -> int {
+	p^ = 42
+	return g
+}'
+
+build_and_run pointer_aggregate_globals 42 'package main
+g: int = 1
+P :: struct { p: ^int, n: int }
+gp: P = P{&g, 7}
+arr: [3]int = [3]int{10, 20, 30}
+pe: ^int = &arr[1]
+main :: proc() -> int {
+	gp.p^ = 41
+	g += 1
+	if g != 42 || gp.n != 7 { return 1 }
+	if pe^ != 20 || arr[0] != 10 { return 2 }
+	return 42
+}'
+
+build_and_run slice_globals 42 'package main
+a: [4]int = [4]int{10, 20, 30, 40}
+s: []int = a[1:3]
+s2 := a[:]
+G :: struct { vals: []int }
+gs: G = G{a[2:]}
+main :: proc() -> int {
+	if len(s) != 2 || s[0] != 20 || s[1] != 30 { return 1 }
+	s[0] = 21
+	if a[1] != 21 { return 2 }
+	if len(s2) != 4 || s2[3] != 40 { return 3 }
+	if len(gs.vals) != 2 || gs.vals[1] != 40 { return 4 }
+	return 42
+}'
+
+build_and_run_output aggregate_string_globals 0 $'hi\nb' 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+P :: struct { name: string, id: int }
+G: P = P{"hi", 42}
+A: [2]cstring = [2]cstring{"a", "b"}
+main :: proc() {
+	puts(cstring(G.name))
+	puts(A[1])
+}'
 
 
 build_and_run struct_literal_fields 42 'package main
