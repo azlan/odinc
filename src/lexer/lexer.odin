@@ -504,7 +504,8 @@ scan_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 		case '%':
 			if next == '=' { two = .Percent_Equals }
 		case '^':
-			if next == '=' { two = .Caret_Equals }
+			// '^=' is not an operator in Odin: it is postfix deref
+			// followed by assign (x^ = v), so never merge the tokens.
 		case '~':
 			if next == '=' { two = .Tilde_Equals }
 		case '.':

@@ -8633,7 +8633,8 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		return emit_soa_make(p, expr)
 	}
 	is_dynamic := make_kind == .Dynamic
-	header_size := 40 if is_dynamic else 16
+	is_multi_ptr := make_kind == .Multi_Pointer
+	header_size := 40 if is_dynamic else (8 if is_multi_ptr else 16)
 	elem_type := types.elem_of(tt, make_base)
 	elem_size := types.size_of(tt, elem_type)
 	if elem_size < 1 {
@@ -8721,14 +8722,26 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	}
 	bind_label(p, zero_alloc_l)
 	bind_label(p, write_header_l)
-	mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
-	mov_m64_r64(e, .RBP, base + 8, .RAX)
+	// Odin make zero-initializes; allocator blocks may be recycled.
+	mov_r64_m64(e, .RDI, .RBP, base)
+	mov_r64_m64(e, .RCX, .RBP, -i32(size_temp))
+	xor_r32_r32(e, .RAX, .RAX)
+	append(&e.code, 0xFC)    // cld
+	append(&e.code, 0xF3, 0xAA) // rep stosb
+	if !is_multi_ptr {
+		mov_r64_m64(e, .RAX, .RBP, -i32(len_temp))
+		mov_m64_r64(e, .RBP, base + 8, .RAX)
+	}
 	if is_dynamic {
 		mov_r64_m64(e, .RAX, .RBP, -i32(cap_temp))
 		mov_m64_r64(e, .RBP, base + 16, .RAX)
 	}
 	bind_label(p, done_l)
-	lea_r64_m64(e, .RAX, .RBP, base)
+	if is_multi_ptr {
+		mov_r64_m64(e, .RAX, .RBP, base)
+	} else {
+		lea_r64_m64(e, .RAX, .RBP, base)
+	}
 	return err_temp
 }
 
@@ -8775,6 +8788,13 @@ emit_new_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 					emit_jcc(p, .NE, fail_l)
 				}
 				mov_r64_m64(e, .RAX, .RBP, -i32(res_data))
+				push_r64(e, .RAX)
+				mov_r64_r64(e, .RDI, .RAX)
+				mov_r64_imm64(e, .RCX, u64(size))
+				xor_r32_r32(e, .RAX, .RAX)
+				append(&e.code, 0xFC)    // cld
+				append(&e.code, 0xF3, 0xAA) // rep stosb
+				pop_r64(e, .RAX)
 				emit_jmp(p, done_l)
 				bind_label(p, fail_l)
 				if info.ret_err_type != types.INVALID {

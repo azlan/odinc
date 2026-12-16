@@ -18488,11 +18488,11 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				return nil
 			}
 			tk := types.kind_of(&c.program.types, target)
-			if tk != .Slice && tk != .Dynamic && tk != .Map && !(tk == .Soa && (types.info_of(&c.program.types, target).soa_kind == 2 || types.info_of(&c.program.types, target).soa_kind == 3)) {
+			if tk != .Slice && tk != .Dynamic && tk != .Map && tk != .Multi_Pointer && !(tk == .Soa && (types.info_of(&c.program.types, target).soa_kind == 2 || types.info_of(&c.program.types, target).soa_kind == 3)) {
 				diag.add(c.diags, e.pos, "'make' expects a slice, dynamic array, or map type, got %s", type_name(&c.program.types, target))
 				return nil
 			}
-			if (tk == .Slice || (tk == .Soa && types.info_of(&c.program.types, target).soa_kind == 2)) && len(e.args) < 2 {
+			if (tk == .Slice || tk == .Multi_Pointer || (tk == .Soa && types.info_of(&c.program.types, target).soa_kind == 2)) && len(e.args) < 2 {
 				diag.add(c.diags, e.pos, "'make' for a slice expects a length argument")
 				return nil
 			}
