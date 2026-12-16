@@ -1090,6 +1090,36 @@ union_tag_for_variant :: proc(t: ^Table, union_id: ID, variant_id: ID) -> (u64, 
 			return u64(i + 1), true
 		}
 	}
+	// Fallback: a procedure type that differs only in contextless-ness
+	// (e.g. a proc literal's inferred type vs a named proc-type variant)
+	// still denotes the same variant.
+	if info_of(t, variant_id).kind == .Procedure {
+		vpd := &t.proc_types[info_of(t, variant_id).proc_index]
+		for v, i in data.variants {
+			if info_of(t, v).kind != .Procedure {
+				continue
+			}
+			vpd2 := &t.proc_types[info_of(t, v).proc_index]
+			if vpd.is_variadic != vpd2.is_variadic || len(vpd.params) != len(vpd2.params) || len(vpd.returns) != len(vpd2.returns) {
+				continue
+			}
+			same_sig := true
+			for pv, j in vpd.params {
+				if vpd2.params[j] != pv { same_sig = false; break }
+			}
+			if same_sig {
+				for rv, j in vpd.returns {
+					if vpd2.returns[j] != rv { same_sig = false; break }
+				}
+			}
+			if same_sig {
+				if data.no_nil {
+					return u64(i), true
+				}
+				return u64(i + 1), true
+			}
+		}
+	}
 	return 0, false
 }
 
