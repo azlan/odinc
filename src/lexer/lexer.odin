@@ -293,9 +293,21 @@ skip_trivia :: proc(l: ^Lexer) #no_bounds_check {
 			continue
 		}
 		if c == '#' && l.pos + 1 < len(text) && text[l.pos + 1] == '+' {
+			line_start_file := l.pos
 			l.pos += 2
 			for l.pos < len(text) && text[l.pos] != '\n' {
 				l.pos += 1
+			}
+			if l.file != nil {
+				seg := text[line_start_file:l.pos]
+				feat := "dynamic-literals"
+				found_feat := false
+				if len(seg) >= len(feat) {
+					for fi in 0 ..< len(seg) - len(feat) + 1 {
+						if seg[fi:fi + len(feat)] == feat { found_feat = true; break }
+					}
+				}
+				if found_feat { l.file.feature_dynamic_literals = true }
 			}
 			continue
 		}

@@ -13,6 +13,7 @@ Parser :: struct {
 	at: int,
 	diags: ^diag.List,
 	failed: bool,
+	allow_dynamic_literals: bool,
 	owned_stmts: [dynamic]^ast.Stmt,
 	owned_types: [dynamic]^ast.Type_Expr,
 	expr_chunks: [dynamic][]ast.Expr,
@@ -142,6 +143,17 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 				if text_of(file, tok) == "fini" {
 					p.pending_is_fini = true
 				}
+			}
+			if tok.kind == .Ident && depth == 1 {
+				if text_of(file, tok) == "test" {
+					found_test = true
+				}
+				if text_of(file, tok) == "init" {
+					p.pending_is_init = true
+				}
+				if text_of(file, tok) == "fini" {
+					p.pending_is_fini = true
+				}
 				if text_of(file, tok) == "private" && peek(p).kind == .Assign && peek_next(p).kind == .String_Lit && text_of(file, peek_next(p)) == "\"file\"" {
 					p.pending_private_file = true
 				}
@@ -227,6 +239,7 @@ alloc_expr :: proc(p: ^Parser) -> ^ast.Expr #no_bounds_check {
 	}
 	idx := p.expr_idx
 	p.expr_idx += 1
+	p.expr_cur[idx].dyn_literal_ok = p.allow_dynamic_literals
 	return &p.expr_cur[idx]
 }
 
@@ -1812,7 +1825,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 }
 
 parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0) -> (result: ^ast.File, ok: bool) {
-	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed}
+	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals}
 	if defined_names != nil {
 		p.defined_names = defined_names
 	} else {

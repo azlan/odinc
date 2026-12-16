@@ -52,6 +52,7 @@ Expr :: struct {
 	kind: Expr_Kind,
 	bool_value: bool,
 	assert_ok: bool,
+	dyn_literal_ok: bool,
 	type_switch: bool,
 	unary_op: Unary_Op,
 	binary_op: Binary_Op,
