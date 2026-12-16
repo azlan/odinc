@@ -5517,6 +5517,7 @@ Checker :: struct {
 	alias_templates: map[int]Template_Alias,
 	proc_aliases: map[int]int,
 	static_globals: map[int]int,
+	parent_statics_unused: map[string]map[string]int,
 	alias_records: [dynamic]Template_Alias,
 	pending_alias_tidx: int,
 	pending_alias_bounds: []types.ID,
@@ -6783,6 +6784,30 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	}
 	if c.procedure.context_local >= 0 {
 		scopes_declare(&c.scopes, "context", c.procedure.context_local)
+	}
+	if decl.parent_proc_name != "" && parent_statics_registry != nil {
+		parent_key := ""
+		for kk in parent_statics_registry {
+			if kk == decl.parent_proc_name {
+				parent_key = kk
+				break
+			}
+			if len(kk) > len(decl.parent_proc_name) && kk[len(kk) - len(decl.parent_proc_name) - 1:] == fmt.aprintf("$%s", decl.parent_proc_name) {
+				parent_key = kk
+				break
+			}
+		}
+		if parent_key != "" {
+			for vname_ps, gi_ps in parent_statics_registry[parent_key] {
+				idx_ps := len(c.procedure.locals)
+				append(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = decl.pos, is_static = true})
+				scopes_declare(&c.scopes, vname_ps, idx_ps)
+				if c.static_globals == nil {
+					c.static_globals = make(map[int]int)
+				}
+				c.static_globals[idx_ps] = gi_ps
+			}
+		}
 	}
 	scopes_push(&c.scopes)
 	if !check_named_return_defaults(c) {
@@ -9975,6 +10000,16 @@ register_static_local :: proc(c: ^Checker, index: int, local_name: string, type:
 		c.static_globals = make(map[int]int)
 	}
 	c.static_globals[index] = gi
+	if parent_statics_registry == nil {
+		parent_statics_registry = make(map[string]map[string]int)
+	}
+	pk := c.procedure.name
+	if parent_statics_registry[pk] == nil {
+		parent_statics_registry[pk] = make(map[string]int)
+	}
+	inner_ps := parent_statics_registry[pk]
+	inner_ps[local_name] = gi
+	parent_statics_registry[pk] = inner_ps
 	return gi
 }
 
@@ -10811,6 +10846,8 @@ cheap_const_u64 :: proc(env: ^Const_Env, e: ^ast.Expr, depth: int) -> (u64, bool
 	return 0, false
 }
 
+
+parent_statics_registry: map[string]map[string]int
 
 @(private)
 string_enc_mismatch :: proc(tt: ^types.Table, a: types.ID, b: types.ID) -> bool {
@@ -24037,6 +24074,30 @@ types.add_alias(&program.types, cd.name, tid)
 		if c.procedure.context_local >= 0 {
 			scopes_declare(&c.scopes, "context", c.procedure.context_local)
 		}
+		if apd.parent_proc_name != "" && parent_statics_registry != nil {
+			parent_key := ""
+			for kk in parent_statics_registry {
+				if kk == apd.parent_proc_name {
+					parent_key = kk
+					break
+				}
+				if len(kk) > len(apd.parent_proc_name) && kk[len(kk) - len(apd.parent_proc_name) - 1:] == fmt.aprintf("$%s", apd.parent_proc_name) {
+					parent_key = kk
+					break
+				}
+			}
+		if parent_key != "" {
+				for vname_ps, gi_ps in parent_statics_registry[parent_key] {
+					idx_ps := len(c.procedure.locals)
+					append(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
+					scopes_declare(&c.scopes, vname_ps, idx_ps)
+					if c.static_globals == nil {
+						c.static_globals = make(map[int]int)
+					}
+					c.static_globals[idx_ps] = gi_ps
+				}
+			}
+		}
 		scopes_push(&c.scopes)
 		if !check_named_return_defaults(&c) {
 			c.ok = false
@@ -24344,6 +24405,30 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		if c.procedure.context_local >= 0 {
 			scopes_declare(&c.scopes, "context", c.procedure.context_local)
 		}
+	if apd.parent_proc_name != "" && parent_statics_registry != nil {
+		parent_key := ""
+		for kk in parent_statics_registry {
+			if kk == apd.parent_proc_name {
+				parent_key = kk
+				break
+			}
+			if len(kk) > len(apd.parent_proc_name) && kk[len(kk) - len(apd.parent_proc_name) - 1:] == fmt.aprintf("$%s", apd.parent_proc_name) {
+				parent_key = kk
+				break
+			}
+		}
+		if parent_key != "" {
+			for vname_ps, gi_ps in parent_statics_registry[parent_key] {
+				idx_ps := len(c.procedure.locals)
+				append(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
+				scopes_declare(&c.scopes, vname_ps, idx_ps)
+				if c.static_globals == nil {
+					c.static_globals = make(map[int]int)
+				}
+				c.static_globals[idx_ps] = gi_ps
+			}
+		}
+	}
 		scopes_push(&c.scopes)
 		if !check_named_return_defaults(&c) {
 			c.ok = false

@@ -4903,6 +4903,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			rewrite_stmt_self_refs(bs, orig_name, mangled_name)
 		}
 		nested_pd.name = mangled_name
+		nested_pd.parent_proc_name = p.cur_proc_name
 		append(&p.nested_procs, nested_pd)
 		s := new_stmt(p, .Var_Decl, nested_pd.pos)
 		s.name = orig_name
@@ -7634,6 +7635,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		mangled := fmt.aprintf("__odinc_literal_%d_%d", path_hash, p.nested_counter)
 		lit_pd.name = mangled
+		lit_pd.parent_proc_name = p.cur_proc_name
 		append(&p.nested_procs, lit_pd)
 		return make_ident_expr(p, mangled, tok.pos), true
 	}
@@ -7719,6 +7721,28 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.kind = .String_Literal
 			node.string_bytes = bytes
 			node.pos = start_tok.pos
+			return node, true
+		}
+		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "location" {
+			advance(p)
+			advance(p)
+			if peek(p).kind == .LParen {
+				advance(p)
+				if _, close_ok := expect(p, .RParen); !close_ok {
+					return nil, false
+				}
+			}
+			loc_line3, loc_col3 := loc_from_tok(file, start_tok)
+			node := alloc_expr(p)
+			node.kind = .Caller_Location
+			node.pos = start_tok.pos
+			node.name = p.cur_proc_name
+			cl := alloc_call_loc(p)
+			cl.file = file.path
+			cl.line = loc_line3
+			cl.col = loc_col3
+			cl.proc_name = p.cur_proc_name
+			node.call_loc = cl
 			return node, true
 		}
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "caller_location" {

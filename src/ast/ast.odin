@@ -266,6 +266,7 @@ Proc :: struct {
 	is_asm: bool,
 	no_bounds_check: bool,
 	enclosing_poly_names: []string,
+	parent_proc_name: string,
 	private_file: bool,
 	is_stdlib: bool,
 	is_builtin_wrapper: bool,
