@@ -285,6 +285,7 @@ File :: struct {
 	call_loc_chunks: [][]Call_Loc,
 	owned_bytes: [][]u8,
 	missing_member_nodes: []int,
+	uses_map: bool,
 }
 
 destroy_expr :: proc(e: ^Expr) {

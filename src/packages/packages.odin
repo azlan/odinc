@@ -248,6 +248,7 @@ Load_Context :: struct {
 	fingerprint: Fingerprint,
 	do_fingerprint: bool,
 	incremental_rc: ^Rewriting_Context,
+	needs_runtime: bool,
 	ok:         bool,
 }
 
@@ -287,6 +288,12 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		main_abs = strings.clone(main_path, context.allocator)
 	}
 	main_dir := strings.clone(os.dir(main_abs), context.allocator)
+	if main_text_scan, main_text_ok := fast_read_file(main_path); main_text_ok {
+		if strings.contains(string(main_text_scan), "map[") {
+			ctx.needs_runtime = true
+		}
+		delete(main_text_scan)
+	}
 
 	reserve(&ctx.packages, 512)
 	main_files: [dynamic]^ast.File
@@ -318,6 +325,12 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	if !discover_package(&ctx, 0) {
 		ctx.ok = false
 	}
+	if ctx.ok && ctx.needs_runtime {
+		if _, rt_root_ok := collection_root(&ctx); rt_root_ok {
+			_, _ = discover_import(&ctx, 0, "base:runtime", 0, nil)
+		}
+	}
+	main_file.uses_map = ctx.needs_runtime
 	t_discover_end := time.tick_now()
 	if do_fp {
 		loaded.imports_fp = ctx.fingerprint
@@ -1224,6 +1237,9 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 				delete(paths[rj])
 			}
 			return false
+		}
+		if strings.contains(string(data), "map[") {
+			ctx.needs_runtime = true
 		}
 		append(&ctx.loaded.texts, data)
 		loc := new(File_Loc)

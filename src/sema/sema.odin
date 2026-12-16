@@ -878,6 +878,9 @@ resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intr
 diag.add(diags, e.pos, "'%s' expects a type name", intrinsic)
 		return types.INVALID, false
 	}
+	if sid, sok := types.lookup_subst(tt, e.name); sok {
+		return sid, true
+	}
 	id, found := type_id_from_name(tt, e.name)
 	if !found {
 		diag.add(diags, e.pos, "unknown type '%s' in %s", e.name, intrinsic)
@@ -8792,7 +8795,7 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			out.kind = .Field
 			out.pos = e.pos
 			out.left = base
-			out.field_offset = 32
+			out.field_offset = 16
 			alloc_t := types.find_by_suffix(&c.program.types, "$Allocator")
 			out.type = alloc_t if alloc_t != types.INVALID else types.RAWPTR
 			return out
@@ -11576,22 +11579,44 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			return out
 		}
 		if callee_index < 0 && (call_cb == "type_map_info" || call_cb == "map_info") {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+				return nil
+			}
+			map_tid, map_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, call_cb)
+			if !map_ok {
+				return nil
+			}
+			if types.kind_of(&c.program.types, map_tid) != .Map {
+				diag.add(c.diags, e.args[0].pos, "'%s' expects a map type, got %s", e.name, type_name(&c.program.types, map_tid))
+				return nil
+			}
 			info_type_mi := types.find_by_suffix(&c.program.types, "$Map_Info")
 			if info_type_mi != types.INVALID {
 				out := new_expr(c)
-				out.kind = .Struct_Literal
+				out.kind = .Map_Info
 				out.type = types.add_pointer(&c.program.types, info_type_mi)
 				out.pos = e.pos
+				out.int_value = u64(map_tid)
 				return out
 			}
 		}
 		if callee_index < 0 && (call_cb == "type_map_cell_info" || call_cb == "map_cell_info") {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+				return nil
+			}
+			cell_tid, cell_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, call_cb)
+			if !cell_ok {
+				return nil
+			}
 			info_type := types.find_by_suffix(&c.program.types, "$Map_Cell_Info")
 			if info_type != types.INVALID {
 				out := new_expr(c)
-				out.kind = .Struct_Literal
+				out.kind = .Map_Cell_Info
 				out.type = types.add_pointer(&c.program.types, info_type)
 				out.pos = e.pos
+				out.int_value = u64(cell_tid)
 				return out
 			}
 		}
@@ -15656,6 +15681,23 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool) -> []bool {
 		}
 		r.group_base_head[base_g] = i
 	}
+	if file.uses_map && r.runtime_prefix != "" {
+		map_roots := [?]string{
+			"__dynamic_map_get",
+			"__dynamic_map_set_without_hash",
+			"map_lookup_dynamic",
+			"map_erase_dynamic",
+			"map_clear_dynamic",
+			"map_reserve_dynamic",
+		}
+		for mr in map_roots {
+			mr_buf := make([]u8, len(r.runtime_prefix) + len(mr))
+			copy(mr_buf[:len(r.runtime_prefix)], transmute([]u8)r.runtime_prefix)
+			copy(mr_buf[len(r.runtime_prefix):], transmute([]u8)mr)
+			ast_reach_mark_name(&r, string(mr_buf))
+			delete(mr_buf)
+		}
+	}
 	for i in 0 ..< n {
 		apd := &file.procs[i]
 		seed_ctx := false
@@ -17211,6 +17253,14 @@ types.add_alias(&program.types, cd.name, tid)
 			reach.ast_of_proc[pi_apd] = i_apd
 		}
 	}
+	map_reach_roots := [6]string{
+		"__dynamic_map_get",
+		"__dynamic_map_set_without_hash",
+		"map_lookup_dynamic",
+		"map_erase_dynamic",
+		"map_clear_dynamic",
+		"map_reserve_dynamic",
+	}
 	for i_root in 0 ..< len(file.procs) {
 		apd_r := &file.procs[i_root]
 		seed_ctx_root := false
@@ -17219,7 +17269,17 @@ types.add_alias(&program.types, cd.name, tid)
 		} else if apd_r.name == "default_context" {
 			seed_ctx_root = true
 		}
-		if !reachable_only || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini || seed_ctx_root {
+		seed_map_root := false
+		if file.uses_map && proc_index_of_apd[i_root] >= 0 {
+			base_name_root := call_base_name(apd_r.name)
+			for mr_root in map_reach_roots {
+				if base_name_root == mr_root {
+					seed_map_root = true
+					break
+				}
+			}
+		}
+		if !reachable_only || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini || seed_ctx_root || seed_map_root {
 			if !reach.needed[i_root] {
 				reach.needed[i_root] = true
 				append(&reach.queue, i_root)

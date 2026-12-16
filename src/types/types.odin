@@ -382,7 +382,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -1015,7 +1015,7 @@ add_map :: proc(t: ^Table, key: ID, value: ID) -> ID {
 	map_name := fmt.aprintf("map[%s]%s", kinfo.name, vinfo.name)
 	append(&t.infos, Info{
 		kind = .Map,
-		size = 8,
+		size = 32,
 		align = 8,
 		elem = value,
 		key_elem = key,
