@@ -11159,6 +11159,17 @@ check_named_return_defaults :: proc(c: ^Checker) -> bool {
 // Create the package-level storage backing an @(static) local. Returns the
 // new global's index; zero-initialized unless an initializer is applied.
 @(private)
+mark_static_init_targets :: proc(c: ^Checker, gi: int) {
+	if c.reach == nil || gi < 0 || gi >= len(c.program.globals) {
+		return
+	}
+	for &init_mt in c.program.globals[gi].inits {
+		if init_mt.kind == .Proc_Value {
+			reach_mark_proc(c.reach, init_mt.target)
+		}
+	}
+}
+
 register_static_local :: proc(c: ^Checker, index: int, local_name: string, type: types.ID, pos: int, is_tls: bool = false) -> int {
 	gi := len(c.program.globals)
 	gname := fmt.aprintf("__odinc_static_%d_%s", gi, local_name)
@@ -22082,6 +22093,9 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 					}
 				}
 				if all_const_static {
+					for gi_mt in static_gis {
+						mark_static_init_targets(c, gi_mt)
+					}
 					return new_stmt(c, .Block, stmt.pos), true
 				}
 				lhs_list_static := make([]^checked.Expr, n)
@@ -22203,6 +22217,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 		if (stmt.is_static || stmt.is_thread_local) && stmt.name != "_" {
 			gi_static := register_static_local(c, index, stmt.name, local_type, stmt.name_pos, stmt.is_thread_local)
 			if static_global_init_from_expr(c, gi_static, stmt.expr, local_type) {
+				mark_static_init_targets(c, gi_static)
 				return new_stmt(c, .Block, stmt.pos), true
 			}
 			lhs_static := new_expr(c)
