@@ -1459,16 +1459,133 @@ hex_digit_value :: proc(c: u8) -> (u64, bool) {
 	return 0, false
 }
 
+@(private)
+triple_deindent :: proc(p: ^Parser, tok: lexer.Token, body: string) -> ([]u8, bool) {
+	first_nl := 0
+	for first_nl < len(body) && body[first_nl] != '\n' {
+		first_nl += 1
+	}
+	for i in 0 ..< first_nl {
+		c := body[i]
+		if c != ' ' && c != '\t' && c != '\r' {
+			fail(p, tok, "A multi-line string literal must begin on the line after the opening delimiter")
+			return nil, false
+		}
+	}
+	last_nl := len(body) - 1
+	for last_nl >= 0 && body[last_nl] != '\n' {
+		last_nl -= 1
+	}
+	indent := body[last_nl + 1:]
+	for i in 0 ..< len(indent) {
+		c := indent[i]
+		if c != ' ' && c != '\t' {
+			fail(p, tok, "The closing delimiter of a multi-line string literal must be on its own line")
+			return nil, false
+		}
+	}
+	if last_nl < first_nl + 1 {
+		return make([dynamic]u8, 0, 1)[:], true
+	}
+	content := body[first_nl + 1:last_nl]
+	out_td := make([dynamic]u8, 0, len(content) + 1)
+	li := 0
+	for {
+		le := li
+		for le < len(content) && content[le] != '\n' {
+			le += 1
+		}
+		line_len := le - li
+		if line_len > 0 && content[li + line_len - 1] == '\r' {
+			line_len -= 1
+		}
+		blank := true
+		for k in 0 ..< line_len {
+			c := content[li + k]
+			if c != ' ' && c != '\t' {
+				blank = false
+				break
+			}
+		}
+		if !blank {
+			mismatch := false
+			under := false
+			for k in 0 ..< len(indent) {
+				if k >= line_len || content[li + k] != indent[k] {
+					if k < line_len && (content[li + k] == ' ' || content[li + k] == '\t') {
+						mismatch = true
+					} else {
+						under = true
+					}
+					break
+				}
+			}
+			if mismatch {
+				fail(p, tok, "The indentation of this line does not match the closing delimiter of the multi-line string literal")
+				delete(out_td)
+				return nil, false
+			}
+			if under {
+				fail(p, tok, "This line is indented less than the closing delimiter of the multi-line string literal")
+				delete(out_td)
+				return nil, false
+			}
+			for k in len(indent) ..< line_len {
+				append(&out_td, content[li + k])
+			}
+		}
+		if le >= len(content) {
+			break
+		}
+		append(&out_td, '\n')
+		li = le + 1
+	}
+	return out_td[:], true
+}
+
 // decode_string_literal turns the raw token contents (including quotes) into bytes.
 // The returned buffer is owned by the caller.
 decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) -> ([]u8, bool) {
-	raw := file.text[tok.pos + 1:tok.end - 1]
-	if tok.pos < len(file.text) && file.text[tok.pos] == '`' {
+	raw: string = ""
+	is_triple := tok.end - tok.pos >= 6 && tok.pos + 2 < len(file.text) && file.text[tok.pos + 1] == file.text[tok.pos] && file.text[tok.pos + 2] == file.text[tok.pos]
+	if is_triple {
+		quote_td := file.text[tok.pos]
+		body_td := file.text[tok.pos + 3:tok.end - 3]
+		has_nl := false
+		for bi_td in 0 ..< len(body_td) {
+			if body_td[bi_td] == '\n' {
+				has_nl = true
+				break
+			}
+		}
+		if !has_nl {
+			if quote_td == '`' {
+				out_td2 := make([dynamic]u8, 0, len(body_td))
+				for bi2_td in 0 ..< len(body_td) {
+					append(&out_td2, body_td[bi2_td])
+				}
+				return out_td2[:], true
+			}
+			raw = body_td
+		} else {
+			content_td, content_ok_td := triple_deindent(p, tok, body_td)
+			if !content_ok_td {
+				return nil, false
+			}
+			if quote_td == '`' {
+				return content_td, true
+			}
+			raw = string(content_td)
+		}
+	} else if tok.pos < len(file.text) && file.text[tok.pos] == '`' {
+		raw = file.text[tok.pos + 1:tok.end - 1]
 		out := make([dynamic]u8, 0, len(raw))
 		for bi in 0 ..< len(raw) {
 			append(&out, raw[bi])
 		}
 		return out[:], true
+	} else {
+		raw = file.text[tok.pos + 1:tok.end - 1]
 	}
 	out := make([dynamic]u8, 0, len(raw))
 	i := 0

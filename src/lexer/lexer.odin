@@ -659,6 +659,24 @@ scan_char :: proc(l: ^Lexer) -> Token #no_bounds_check {
 scan_raw_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
+	// Triple-backtick raw strings (like Python triple quotes) close at the
+	// first run of three backticks; otherwise a single backtick closes.
+	if l.pos + 2 < len(text) && text[l.pos] == '`' && text[l.pos + 1] == '`' && text[l.pos + 2] == '`' {
+		l.pos += 3
+		for l.pos < len(text) {
+			c := text[l.pos]
+			l.pos += 1
+			if c == '\n' {
+				l.line += 1
+			}
+			if c == '`' && l.pos + 1 < len(text) && text[l.pos] == '`' && text[l.pos + 1] == '`' {
+				l.pos += 2
+				return Token{kind = .String_Lit, pos = start, end = l.pos}
+			}
+		}
+		diag.add(l.diags, start, "unterminated raw string literal")
+		return Token{kind = .Invalid, pos = start, end = l.pos}
+	}
 	l.pos += 1 // opening backtick
 	for l.pos < len(text) {
 		if text[l.pos] == '\n' {
@@ -678,6 +696,34 @@ scan_raw_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 scan_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
+	// Triple-quoted strings (Python-style) may span lines and close at the
+	// first run of three quotes; escapes are still processed.
+	if l.pos + 2 < len(text) && text[l.pos] == '"' && text[l.pos + 1] == '"' && text[l.pos + 2] == '"' {
+		l.pos += 3
+		for l.pos < len(text) {
+			c := text[l.pos]
+			l.pos += 1
+			if c == '\n' {
+				l.line += 1
+				continue
+			}
+			if c == '\\' {
+				if l.pos < len(text) {
+					if text[l.pos] == '\n' {
+						l.line += 1
+					}
+					l.pos += 1
+				}
+				continue
+			}
+			if c == '"' && l.pos + 1 < len(text) && text[l.pos] == '"' && text[l.pos + 1] == '"' {
+				l.pos += 2
+				return Token{kind = .String_Lit, pos = start, end = l.pos}
+			}
+		}
+		diag.add(l.diags, start, "unterminated string literal")
+		return Token{kind = .Invalid, pos = start, end = l.pos}
+	}
 	l.pos += 1 // opening quote
 	closed := false
 

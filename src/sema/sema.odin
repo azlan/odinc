@@ -2026,6 +2026,20 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			if !bytes_ok_ld {
 				return {}, false
 			}
+			if e.type_expr != nil {
+				tt_ld2, tt_ok_ld2 := resolve_type_expr(env.tt, e.type_expr, env.diags, "load type")
+				if tt_ok_ld2 && tt_ld2 != types.INVALID {
+					tk_ld2 := types.kind_of(env.tt, tt_ld2)
+					if tk_ld2 == .Slice {
+						return Const_Value{type = tt_ld2, bytes = bytes_ld}, true
+					}
+					if tk_ld2 == .CString {
+						return Const_Value{type = types.CSTRING, string_bytes = bytes_ld}, true
+					}
+				}
+			} else {
+				return Const_Value{type = types.add_slice(env.tt, types.U8), bytes = bytes_ld}, true
+			}
 			return Const_Value{type = types.STRING, string_bytes = bytes_ld}, true
 		}
 
@@ -2988,6 +3002,11 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				}
 				if types.kind_of(env.tt, at_ln) == .Array || types.kind_of(env.tt, at_ln) == .Simd {
 					return Const_Value{type = types.INT, int_value = u64(types.info_of(env.tt, at_ln).array_len)}, true
+				}
+				if av_ln.type == types.TYPEID && types.is_enum(env.tt, types.ID(av_ln.int_value)) && env.enums != nil {
+					if einfo_ln := find_enum_info(env.enums, types.ID(av_ln.int_value)); einfo_ln != nil {
+						return Const_Value{type = types.INT, int_value = u64(len(einfo_ln.members))}, true
+					}
 				}
 				if av_ln.type == types.STRING {
 					return Const_Value{type = types.INT, int_value = u64(len(av_ln.string_bytes))}, true
@@ -8665,6 +8684,21 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 				if resolve_const(ck.const_env, ci_idp) {
 					return ck.const_env.entries[ci_idp].value.type, true
 				}
+				// Full evaluation may fail (e.g. large struct consts with slice
+				// fields); the declared literal type is enough for inference.
+				decl_e_idp := ck.const_env.entries[ci_idp].decl.expr
+				if decl_e_idp != nil {
+					if decl_e_idp.type_expr != nil && (decl_e_idp.kind == .Struct_Literal || decl_e_idp.kind == .Array_Literal) {
+						if tid_d_idp, ok_d_idp := resolve_type_expr(tt, decl_e_idp.type_expr, diags, "default parameter type"); ok_d_idp && tid_d_idp != types.INVALID {
+							return tid_d_idp, true
+						}
+					}
+					if decl_e_idp.kind == .Struct_Literal && decl_e_idp.name != "" {
+						if tid_d2_idp := types.find_named(tt, decl_e_idp.name); tid_d2_idp != types.INVALID {
+							return tid_d2_idp, true
+						}
+					}
+				}
 			}
 		}
 		if tt.array_len_consts != nil {
@@ -9063,6 +9097,18 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 					}
 					if types.kind_of(tt, at_al) == .Array {
 						return types.info_of(tt, at_al).array_len, true
+					}
+					if types.is_enum(tt, at_al) && tt.enum_member_values != nil {
+						prefix_al := fmt.aprintf("%s.", types.name_of(tt, at_al))
+						count_al := 0
+						for key_al in tt.enum_member_values {
+							if len(key_al) > len(prefix_al) && key_al[:len(prefix_al)] == prefix_al {
+								count_al += 1
+							}
+						}
+						if count_al > 0 {
+							return count_al, true
+						}
 					}
 				} else {
 					diag.destroy(&scratch_al2)
@@ -13238,6 +13284,8 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				}
 			} else if (is_const_int_expr(then_e) || then_e.kind == .Float_Literal) && coerce_expr(c, then_e, else_e.type) {
 				result_type = else_e.type
+			} else if saved_exp_t != types.INVALID && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, saved_exp_t)) == .Union && coerce_expr(c, then_e, saved_exp_t) && coerce_expr(c, else_e, saved_exp_t) {
+				result_type = saved_exp_t
 			} else if !coerce_expr(c, else_e, result_type) {
 				if !coerce_expr(c, then_e, else_e.type) {
 					diag.add(c.diags, e.pos, "ternary branches have mismatched types %s and %s", type_name(&c.program.types, then_e.type), type_name(&c.program.types, else_e.type))
@@ -16002,7 +16050,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									if an_ex != "" {
 										found_ex := -1
 										for pi_ex in 0 ..< fixed_ex {
-											if pi_ex < len(cand_ex.locals) && cand_ex.locals[pi_ex].name == an_ex { found_ex = pi_ex; break }
+											if pi_ex < len(cand_ex.locals) && named_param_matches(cand_ex.locals[pi_ex].name, an_ex) { found_ex = pi_ex; break }
 										}
 										if found_ex < 0 || used_ex[found_ex] { map_ok_ex = false; break }
 										used_ex[found_ex] = true
@@ -16140,7 +16188,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						if ai_gt < len(e.arg_names) { an_gt = e.arg_names[ai_gt] }
 						if an_gt != "" {
 							for param_gt, pi_gt in tmpl.decl.params {
-								if param_gt.name == an_gt {
+								if named_param_matches(param_gt.name, an_gt) {
 									poa_gt[ai_gt] = pi_gt
 									naa_gt[pi_gt] = true
 									break
@@ -16249,7 +16297,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						if ai_na < len(e.arg_names) { an_na = e.arg_names[ai_na] }
 						if an_na != "" {
 							for param_na, pi_na in tmpl.decl.params {
-								if param_na.name == an_na {
+								if named_param_matches(param_na.name, an_na) {
 									param_of_arg_na[ai_na] = pi_na
 									named_assigned_na[pi_na] = true
 									break
@@ -16834,7 +16882,7 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 					if an_m != "" {
 						found_m := -1
 						for pi_m in 0 ..< fixed_count {
-							if pi_m < len(cand.locals) && cand.locals[pi_m].name == an_m {
+							if pi_m < len(cand.locals) && named_param_matches(cand.locals[pi_m].name, an_m) {
 								found_m = pi_m
 								break
 							}
@@ -16894,6 +16942,29 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 						continue
 					}
 					sc := arg_compat_score(c, checked_args[i], want_arg)
+					if sc < 0 && i < len(e.args) && (e.args[i].kind == .Set_Literal || e.args[i].kind == .Struct_Literal || e.args[i].kind == .Array_Literal) {
+						// Brace literals were checked against a positional expected
+						// type; re-check against this candidate's parameter type
+						// (matters for named arguments in proc groups).
+						saved_nd_rc := len(c.diags.items)
+						saved_exp_rc := c.expected_type
+						saved_kind_rc := e.args[i].kind
+						convert_brace_literal(c, e.args[i], want_arg)
+						c.expected_type = want_arg
+						rechecked_rc := check_expr(c, e.args[i], false)
+						c.expected_type = saved_exp_rc
+						e.args[i].kind = saved_kind_rc
+						if rechecked_rc != nil {
+							sc_rc := arg_compat_score(c, rechecked_rc, want_arg)
+							resize(&c.diags.items, saved_nd_rc)
+							if sc_rc >= 0 {
+								sc = sc_rc
+								checked_args[i] = rechecked_rc
+							}
+						} else {
+							resize(&c.diags.items, saved_nd_rc)
+						}
+					}
 					if sc == 1 && i < len(e.args) && e.args[i].kind == .Float_Literal && types.is_float(&c.program.types, want_arg) {
 						// Untyped float literal syntax adapts to any float param.
 						sc = 0
@@ -19306,6 +19377,16 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					out.pos = e.pos
 					out.int_value = u64(types.info_of(&c.program.types, tid_lt).array_len)
 					return out
+				}
+				if types.is_enum(&c.program.types, tid_lt) && c.enums != nil {
+					if einfo_lt := find_enum_info(c.enums, tid_lt); einfo_lt != nil {
+						out_lt := new_expr(c)
+						out_lt.kind = .Int_Literal
+						out_lt.type = types.INT
+						out_lt.pos = e.pos
+						out_lt.int_value = u64(len(einfo_lt.members))
+						return out_lt
+					}
 				}
 				diag.add(c.diags, e.pos, "'len' is not supported for '%s'", type_name(&c.program.types, types.ID(arg.int_value)))
 				return nil
