@@ -11689,13 +11689,16 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.type = arg.type if types.is_float(&c.program.types, arg.type) else types.F64
 			case "count_leading_zeros":
 				out.unary_op = .Count_Leading_Zeros
-				out.type = types.U64
+				out.type = arg.type
 			case "count_trailing_zeros":
 				out.unary_op = .Count_Trailing_Zeros
-				out.type = types.U64
-			case "count_ones", "count_zeros":
+				out.type = arg.type
+			case "count_ones":
 				out.unary_op = .Count_Ones
-				out.type = types.U64
+				out.type = arg.type
+			case "count_zeros":
+				out.unary_op = .Count_Zeros
+				out.type = arg.type
 			}
 			return out
 		}

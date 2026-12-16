@@ -4772,6 +4772,45 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run intrinsic_bit_counts 42 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	a: u32 = intrinsics.count_leading_zeros(u32(1))
+	if a != 31 { return 1 }
+	b: u8 = intrinsics.count_leading_zeros(u8(0))
+	if b != 8 { return 2 }
+	c: u8 = intrinsics.count_trailing_zeros(u8(8))
+	if c != 3 { return 3 }
+	d: u16 = intrinsics.count_trailing_zeros(u16(0))
+	if d != 16 { return 4 }
+	e: u32 = intrinsics.count_ones(u32(0xf0f0))
+	if e != 8 { return 5 }
+	f: i32 = intrinsics.count_ones(i32(-1))
+	if f != 32 { return 6 }
+	g: u16 = intrinsics.count_zeros(u16(0))
+	if g != 16 { return 7 }
+	h: u64 = intrinsics.count_leading_zeros(u64(0))
+	if h != 64 { return 8 }
+	return 42
+}'
+
+build_and_run llvm_libm_foreign 42 'package main
+foreign import libm "system:m"
+foreign libm {
+	@(link_name="llvm.pow.f64")
+	pow_llvm :: proc(x, y: f64) -> f64 ---
+	@(link_name="llvm.exp.f32")
+	exp_llvm :: proc(x: f32) -> f32 ---
+	@(link_name="llvm.sin.f64")
+	sin_llvm :: proc(x: f64) -> f64 ---
+}
+main :: proc() -> int {
+	if pow_llvm(2.0, 10.0) != 1024.0 { return 1 }
+	if exp_llvm(0.0) != 1.0 { return 2 }
+	if sin_llvm(0.0) != 0.0 { return 3 }
+	return 42
+}'
+
 
 echo "== incremental compilation cache =="
 

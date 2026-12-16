@@ -963,6 +963,28 @@ emit_copy_rbp_to_rsp :: proc(e: ^Emitter, src_disp, rsp_disp: i32, size: int) {
 }
 
 @(private)
+is_libm_llvm_intrinsic :: proc(name: string) -> bool {
+	if len(name) <= 5 || name[:5] != "llvm." {
+		return false
+	}
+	base := name[5:]
+	dot := -1
+	for i in 0 ..< len(base) {
+		if base[i] == '.' {
+			dot = i
+		}
+	}
+	if dot > 0 {
+		base = base[:dot]
+	}
+	switch base {
+	case "sin", "cos", "pow", "fmuladd", "exp", "fabs", "floor", "ceil", "trunc", "round", "roundeven", "log", "log2", "log10", "exp2", "exp10", "sinh", "cosh", "tanh", "atan", "atan2", "asin", "acos", "sqrt", "fma":
+		return true
+	}
+	return false
+}
+
+@(private)
 is_stub_runtime_foreign :: proc(pr: ^checked.Procedure) -> bool {
 	if !pr.is_foreign {
 		return false
@@ -971,7 +993,7 @@ is_stub_runtime_foreign :: proc(pr: ^checked.Procedure) -> bool {
 		return true
 	}
 	if len(pr.foreign_link_name) >= 5 && pr.foreign_link_name[:5] == "llvm." {
-		return true
+		return !is_libm_llvm_intrinsic(pr.foreign_link_name)
 	}
 	for suffix in ([2]string{"_cleanup_runtime", "_startup_runtime"}) {
 		if len(pr.name) >= len(suffix) && pr.name[len(pr.name)-len(suffix):] == suffix {
@@ -5856,20 +5878,31 @@ case .Complex_Construct:
 			}
 		case .Count_Leading_Zeros:
 			{
+				bw_clz := types.size_of(&p.m.program.types, expr.left.type) * 8
+				if bw_clz > 0 && bw_clz < 64 {
+					mov_r64_imm64(e, .RCX, (u64(1) << u64(bw_clz)) - 1)
+					and_r64_r64(e, .RAX, .RCX)
+				}
 				zero_l := new_label(p)
 				done_l := new_label(p)
 				test_r64_r64(e, .RAX, .RAX)
 				emit_jcc(p, .E, zero_l)
 				bsr_r64_r64(e, .RAX, .RAX)
-				mov_r64_imm64(e, .RCX, 63)
+				mov_r64_imm64(e, .RCX, u64(bw_clz - 1))
 				xor_r64_r64(e, .RAX, .RCX)
 				emit_jmp(p, done_l)
 				bind_label(p, zero_l)
-				mov_r64_imm64(e, .RAX, 64)
+				mov_r64_imm64(e, .RAX, u64(bw_clz))
 				bind_label(p, done_l)
+				if is_int_scalar_kind(types.kind_of(&p.m.program.types, expr.type)) { emit_normalize_rax(e, types.kind_of(&p.m.program.types, expr.type)) }
 			}
 		case .Count_Trailing_Zeros:
 			{
+				bw_ctz := types.size_of(&p.m.program.types, expr.left.type) * 8
+				if bw_ctz > 0 && bw_ctz < 64 {
+					mov_r64_imm64(e, .RCX, (u64(1) << u64(bw_ctz)) - 1)
+					and_r64_r64(e, .RAX, .RCX)
+				}
 				zero_l := new_label(p)
 				done_l := new_label(p)
 				test_r64_r64(e, .RAX, .RAX)
@@ -5877,11 +5910,29 @@ case .Complex_Construct:
 				bsf_r64_r64(e, .RAX, .RAX)
 				emit_jmp(p, done_l)
 				bind_label(p, zero_l)
-				mov_r64_imm64(e, .RAX, 64)
+				mov_r64_imm64(e, .RAX, u64(bw_ctz))
 				bind_label(p, done_l)
+				if is_int_scalar_kind(types.kind_of(&p.m.program.types, expr.type)) { emit_normalize_rax(e, types.kind_of(&p.m.program.types, expr.type)) }
 			}
 		case .Count_Ones:
+			bw_co := types.size_of(&p.m.program.types, expr.left.type) * 8
+			if bw_co > 0 && bw_co < 64 {
+				mov_r64_imm64(e, .RCX, (u64(1) << u64(bw_co)) - 1)
+				and_r64_r64(e, .RAX, .RCX)
+			}
 			popcnt_r64_r64(e, .RAX, .RAX)
+			if is_int_scalar_kind(types.kind_of(&p.m.program.types, expr.type)) { emit_normalize_rax(e, types.kind_of(&p.m.program.types, expr.type)) }
+		case .Count_Zeros:
+			bw_cz := types.size_of(&p.m.program.types, expr.left.type) * 8
+			if bw_cz > 0 && bw_cz < 64 {
+				mov_r64_imm64(e, .RCX, (u64(1) << u64(bw_cz)) - 1)
+				and_r64_r64(e, .RAX, .RCX)
+			}
+			popcnt_r64_r64(e, .RAX, .RAX)
+			mov_r64_imm64(e, .RCX, u64(bw_cz))
+			sub_r64_r64(e, .RCX, .RAX)
+			mov_r64_r64(e, .RAX, .RCX)
+			if is_int_scalar_kind(types.kind_of(&p.m.program.types, expr.type)) { emit_normalize_rax(e, types.kind_of(&p.m.program.types, expr.type)) }
 		case .Byte_Swap:
 			{
 				sz_bs := types.size_of(&p.m.program.types, expr.left.type)
