@@ -14,6 +14,7 @@ Parser :: struct {
 	diags: ^diag.List,
 	failed: bool,
 	allow_dynamic_literals: bool,
+	allow_using_stmt: bool,
 	owned_stmts: [dynamic]^ast.Stmt,
 	owned_types: [dynamic]^ast.Type_Expr,
 	expr_chunks: [dynamic][]ast.Expr,
@@ -506,6 +507,17 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			return inner_mt, true
 		}
 		if text_of(file, simd_tok) == "soa" {
+			if peek(p).kind == .Caret {
+				advance(p)
+				selem_p, selem_p_ok := parse_type_expr(p, file)
+				if !selem_p_ok {
+					return nil, false
+				}
+				node_p := new_type_expr(p, .Soa, tok.pos)
+				node_p.elem = selem_p
+				node_p.soa_ptr = true
+				return node_p, true
+			}
 			if _, lb_ok := expect(p, .LBracket); !lb_ok {
 				return nil, false
 			}
@@ -1882,12 +1894,89 @@ eval_when_cond :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 	return true
 }
 
+
+@(private)
+fixup_location_expr :: proc(e: ^ast.Expr, file: ^source.File, procs: []ast.Proc) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Caller_Location && e.call_loc != nil && e.pkg != "" {
+		for pr in procs {
+			match_loc := pr.name == e.pkg
+			if !match_loc {
+				suf_loc := fmt.aprintf("_%s", e.pkg)
+				if len(pr.name) > len(suf_loc) && pr.name[len(pr.name) - len(suf_loc):] == suf_loc {
+					match_loc = true
+				}
+			}
+			if match_loc {
+				line_loc := 1
+				last_nl_loc := -1
+				for bi_loc in 0 ..< pr.name_pos {
+					if file.text[bi_loc] == '\n' {
+						line_loc += 1
+						last_nl_loc = bi_loc
+					}
+				}
+				e.call_loc.file = file.path
+				e.call_loc.line = line_loc
+				e.call_loc.col = pr.name_pos - last_nl_loc
+				e.call_loc.proc_name = pr.name
+				e.name = pr.name
+				break
+			}
+		}
+	}
+	fixup_location_expr(e.left, file, procs)
+	fixup_location_expr(e.right, file, procs)
+	fixup_location_expr(e.low, file, procs)
+	fixup_location_expr(e.high, file, procs)
+	for a in e.args {
+		fixup_location_expr(a, file, procs)
+	}
+	for a in e.key_exprs {
+		fixup_location_expr(a, file, procs)
+	}
+}
+
+@(private)
+fixup_location_stmt :: proc(stmt: ^ast.Stmt, file: ^source.File, procs: []ast.Proc) {
+	if stmt == nil {
+		return
+	}
+	fixup_location_expr(stmt.lhs, file, procs)
+	for le in stmt.lhs_list {
+		fixup_location_expr(le, file, procs)
+	}
+	fixup_location_expr(stmt.expr, file, procs)
+	for ee in stmt.exprs {
+		fixup_location_expr(ee, file, procs)
+	}
+	fixup_location_expr(stmt.cond, file, procs)
+	fixup_location_stmt(stmt.init, file, procs)
+	fixup_location_stmt(stmt.post, file, procs)
+	for bs in stmt.body {
+		fixup_location_stmt(bs, file, procs)
+	}
+	for bs in stmt.else_body {
+		fixup_location_stmt(bs, file, procs)
+	}
+	for c in stmt.cases {
+		for v in c.values {
+			fixup_location_expr(v, file, procs)
+		}
+		for bs in c.body {
+			fixup_location_stmt(bs, file, procs)
+		}
+	}
+}
+
 parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (result: ^ast.File, ok: bool) {
 	return parse_with_defined(file, tokens, diags, nil)
 }
 
 parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0) -> (result: ^ast.File, ok: bool) {
-	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals}
+	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals, allow_using_stmt = file.feature_using_stmt}
 	if defined_names != nil {
 		p.defined_names = defined_names
 	} else {
@@ -2356,6 +2445,20 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 		append(&globals, ng2)
 	}
 	delete(p.nested_globals)
+	for &pr_fx in procs {
+		for bs_fx in pr_fx.body {
+			fixup_location_stmt(bs_fx, file, procs[:])
+		}
+		for &pm_fx in pr_fx.params {
+			fixup_location_expr(pm_fx.default_expr, file, procs[:])
+		}
+	}
+	for &cd_fx in consts {
+		fixup_location_expr(cd_fx.expr, file, procs[:])
+	}
+	for &gd_fx in globals {
+		fixup_location_expr(gd_fx.expr, file, procs[:])
+	}
 	f.procs = procs[:]
 	f.consts = consts[:]
 	f.globals = globals[:]
@@ -2668,6 +2771,21 @@ scan_type_tokens :: proc(p: ^Parser, file: ^source.File, start: int) -> int {
 		return scan_type_tokens(p, file, i + 1)
 	}
 	if k == .LBrace {
+		return i
+	}
+	if k == .Kw_Struct || k == .Kw_Enum || k == .Kw_Union || k == .Kw_Distinct {
+		i += 1
+		if i < len(p.tokens) && p.tokens[i].kind == .LBracket {
+			i = scan_matching(p, i, .LBracket, .RBracket) + 1
+		}
+		if i < len(p.tokens) && p.tokens[i].kind == .LBrace {
+			i = scan_matching(p, i, .LBrace, .RBrace) + 1
+		} else if i < len(p.tokens) && p.tokens[i].kind != .RParen && p.tokens[i].kind != .RBrace && p.tokens[i].kind != .Comma {
+			i = scan_type_tokens(p, file, i)
+			if i < len(p.tokens) && p.tokens[i].kind == .LBrace {
+				i = scan_matching(p, i, .LBrace, .RBrace) + 1
+			}
+		}
 		return i
 	}
 	if k == .LBracket {
@@ -4320,6 +4438,16 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 				}
 				break
 			}
+			using_param := false
+			if peek(p).kind == .Kw_Using {
+				advance(p)
+				if !p.allow_using_stmt {
+					fail(p, peek(p), "'using' has been disallowed as it is considered bad practice to use as a statement/procedure parameter outside of immediate refactoring")
+					delete(params)
+					return false
+				}
+				using_param = true
+			}
 			names := make([dynamic]lexer.Token, 0, 2)
 			first, first_ok := expect(p, .Ident)
 			if !first_ok {
@@ -4374,7 +4502,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 					delete(params)
 					return false
 				}
-				append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, default_expr = default_expr, any_int = any_int_param})
+				append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, default_expr = default_expr, any_int = any_int_param, is_using = using_param})
 				delete(names)
 			} else {
 				if _, colon_ok := expect(p, .Colon); !colon_ok {
@@ -4472,6 +4600,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 						type_expr = type_expr,
 						default_expr = default_expr,
 						any_int = any_int_param,
+						is_using = using_param,
 					})
 				}
 				delete(names)
@@ -5131,6 +5260,10 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		return s, true
 
 	case .Kw_Using:
+		if !p.allow_using_stmt {
+			fail(p, tok, "'using' has been disallowed as it is considered bad practice to use as a statement/procedure parameter outside of immediate refactoring")
+			return nil, false
+		}
 		advance(p)
 		s := new_stmt(p, .Using, tok.pos)
 		expr, expr_ok := parse_expr_nested(p, file)
@@ -7723,7 +7856,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.pos = start_tok.pos
 			return node, true
 		}
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "location" {
+		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "directory" {
 			advance(p)
 			advance(p)
 			if peek(p).kind == .LParen {
@@ -7732,16 +7865,54 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 					return nil, false
 				}
 			}
+			dir_path := file.path
+			last_slash_dir := -1
+			for di in 0 ..< len(dir_path) {
+				if dir_path[di] == '/' { last_slash_dir = di }
+			}
+			dir_str := dir_path[:last_slash_dir] if last_slash_dir > 0 else "."
+			node := alloc_expr(p)
+			node.kind = .String_Literal
+			node.pos = start_tok.pos
+			dir_bytes := make([]u8, len(dir_str))
+			copy(dir_bytes, dir_str)
+			append(&p.owned_bytes, dir_bytes)
+			node.string_bytes = dir_bytes
+			return node, true
+		}
+		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "location" {
+			advance(p)
+			advance(p)
+			loc_arg_name: string = ""
+			if peek(p).kind == .LParen {
+				advance(p)
+				if peek(p).kind != .RParen {
+					arg_e, arg_ok := parse_expr_nested(p, file)
+					if !arg_ok {
+						return nil, false
+					}
+					if arg_e.kind == .Ident {
+						loc_arg_name = arg_e.name
+					} else if arg_e.kind == .Field && arg_e.left != nil && arg_e.left.kind == .Ident {
+						loc_arg_name = fmt.aprintf("%s.%s", arg_e.left.name, arg_e.name)
+					}
+					ast.destroy_expr(arg_e)
+				}
+				if _, close_ok := expect(p, .RParen); !close_ok {
+					return nil, false
+				}
+			}
 			loc_line3, loc_col3 := loc_from_tok(file, start_tok)
 			node := alloc_expr(p)
 			node.kind = .Caller_Location
 			node.pos = start_tok.pos
-			node.name = p.cur_proc_name
+			node.name = loc_arg_name if loc_arg_name != "" else p.cur_proc_name
+			node.pkg = loc_arg_name
 			cl := alloc_call_loc(p)
 			cl.file = file.path
 			cl.line = loc_line3
 			cl.col = loc_col3
-			cl.proc_name = p.cur_proc_name
+			cl.proc_name = node.name
 			node.call_loc = cl
 			return node, true
 		}

@@ -244,7 +244,7 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 		mov_r32_r32(e, .RAX, .RAX)
 	case .Int, .I64, .U64, .Typeid, .Rawptr, .I128, .U128:
 		// Already represented in a full 64-bit register word (i128/u128 stub: low 64 bits only).
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
 	}
 }
 
@@ -265,7 +265,7 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		movsxd_r64_m32(e, .RAX, base, disp)
 	case .Int, .I64, .U64, .I128, .U128:
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
 		unreachable()
 	}
 }
@@ -302,7 +302,7 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m32_r64(e, base, disp, src)
 	case .Int, .I64, .U64, .I128, .U128:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
 		unreachable()
 	}
 }
@@ -953,7 +953,7 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 				mark_eightbyte_class(classes, base + w * 8, .SSE)
 			}
 		}
-	case .String, .Slice, .Any:
+	case .String, .Slice, .Any, .Soa_Pointer:
 		mark_eightbyte_class(classes, base, .Integer)
 		mark_eightbyte_class(classes, base + 8, .Integer)
 	case .F32, .F64:
@@ -1014,7 +1014,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	for id, i in arg_types {
 		k := types.kind_of(tt, id)
 		size := types.size_of(tt, id)
-		if k == .String || k == .Slice || k == .Any || k == .I128 || k == .U128 || (k == .Bit_Set && size == 16) {
+		if k == .String || k == .Slice || k == .Any || k == .Soa_Pointer || k == .I128 || k == .U128 || (k == .Bit_Set && size == 16) {
 			if reg_used + 2 <= len(ARG_REGS) {
 				loc := Arg_Location{kind = .Register, reg_start = reg_used, words = 2, size = 16}
 				loc.word_reg[0] = reg_used
@@ -1308,7 +1308,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			stage_offsets[i] = temp
 			cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
 			movsd_m64_xmm(e, .RBP, -i32(temp), .XMM0)
-		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any {
+		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer {
 			temp := alloc_temp(p, 16)
 			stage_offsets[i] = temp
 			mov_r64_m64(e, .RCX, .RAX, 0)
@@ -1382,7 +1382,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 		arg_kind := types.kind_of(tt, args[i].type)
 		src_disp := -i32(stage_offsets[i])
-		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && types.size_of(tt, args[i].type) == 16) {
+		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer || arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && types.size_of(tt, args[i].type) == 16) {
 			if types.info_of(tt, args[i].type).endian == 2 {
 				mov_r64_m64(e, .RAX, .RBP, src_disp)
 				mov_r64_m64(e, .RDX, .RBP, src_disp + 8)
@@ -1529,7 +1529,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	ret_kind := types.kind_of(tt, ret_type)
 	if layout.uses_sret {
 		lea_r64_m64(e, .RAX, .RBP, -i32(ret_temp_off))
-	} else if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any {
+	} else if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any || ret_kind == .Soa_Pointer {
 		temp_off := alloc_temp(p, 16)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		mov_m64_r64(e, .RCX, 0, .RAX)
@@ -1611,7 +1611,7 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 		}
 		src_disp := -i32(arg_offs[i])
 		arg_kind := types.kind_of(tt, arg_types[i])
-		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && types.size_of(tt, arg_types[i]) == 16) {
+		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer || arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && types.size_of(tt, arg_types[i]) == 16) {
 			if types.info_of(tt, arg_types[i]).endian == 2 {
 				mov_r64_m64(e, .RAX, .RBP, src_disp)
 				mov_r64_m64(e, .RDX, .RBP, src_disp + 8)
@@ -1657,7 +1657,7 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 					mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 				}
 			}
-		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && types.size_of(tt, arg_types[i]) == 16) {
+		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .Soa_Pointer || arg_kind == .I128 || arg_kind == .U128 || (arg_kind == .Bit_Set && types.size_of(tt, arg_types[i]) == 16) {
 			for w in 0 ..< loc.words {
 				mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 			}
@@ -2188,6 +2188,18 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		})
 
 	case .Deref:
+		if types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)) == .Soa_Pointer {
+			soa_id_dp := types.info_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)).elem
+			emit_expr(p, expr.left)
+			base_slot_dp := alloc_temp(p, 8)
+			idx_slot_dp := alloc_temp(p, 8)
+			mov_r64_m64(e, .RCX, .RAX, 0)
+			mov_m64_r64(e, .RBP, -i32(base_slot_dp), .RCX)
+			mov_r64_m64(e, .RCX, .RAX, 8)
+			mov_m64_r64(e, .RBP, -i32(idx_slot_dp), .RCX)
+			emit_soa_gather_slots(p, base_slot_dp, idx_slot_dp, soa_id_dp)
+			return
+		}
 		// The address held by the pointer operand is the lvalue's address.
 		emit_expr(p, expr.left)
 
@@ -2198,9 +2210,46 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		{
 			total_off_f := expr.field_offset
 			cur_f := expr.left
-			for cur_f != nil && cur_f.kind == .Field {
+			for cur_f != nil && cur_f.kind == .Field && types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, cur_f.type)) != .Soa_Pointer {
 				total_off_f += cur_f.field_offset
 				cur_f = cur_f.left
+			}
+			soa_ptr_expr_sp: ^checked.Expr = nil
+			if cur_f != nil && types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, cur_f.type)) == .Soa_Pointer {
+				soa_ptr_expr_sp = cur_f
+			} else if cur_f != nil && cur_f.kind == .Deref && cur_f.left != nil && types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, cur_f.left.type)) == .Soa_Pointer {
+				soa_ptr_expr_sp = cur_f.left
+			}
+			if soa_ptr_expr_sp != nil && types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.type)) != .Soa_Pointer {
+				soa_id_sp := types.info_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, soa_ptr_expr_sp.type)).elem
+				elem_base_sp := strip_distinct_mat(&p.m.program.types, types.info_of(&p.m.program.types, soa_id_sp).elem)
+				leaves_sp := types.soa_flatten_fields(&p.m.program.types, elem_base_sp)
+				col_idx_sp := -1
+				sub_off_sp := 0
+				field_sz_sp := types.size_of(&p.m.program.types, expr.type)
+				for leaf_sp, li_sp in leaves_sp {
+					leaf_sz_sp := types.size_of(&p.m.program.types, leaf_sp.type)
+					if total_off_f >= leaf_sp.elem_offset && total_off_f + field_sz_sp <= leaf_sp.elem_offset + leaf_sz_sp {
+						col_idx_sp = li_sp
+						sub_off_sp = total_off_f - leaf_sp.elem_offset
+						break
+					}
+				}
+				delete(leaves_sp)
+				if col_idx_sp >= 0 {
+					emit_expr(p, soa_ptr_expr_sp)
+					base_slot_sp := alloc_temp(p, 8)
+					idx_slot_sp := alloc_temp(p, 8)
+					mov_r64_m64(e, .RCX, .RAX, 0)
+					mov_m64_r64(e, .RBP, -i32(base_slot_sp), .RCX)
+					mov_r64_m64(e, .RCX, .RAX, 8)
+					mov_m64_r64(e, .RBP, -i32(idx_slot_sp), .RCX)
+					emit_soa_col_addr(p, base_slot_sp, idx_slot_sp, soa_id_sp, col_idx_sp)
+					if sub_off_sp != 0 {
+						add_r64_imm32(e, .RAX, u32(sub_off_sp))
+					}
+					return
+				}
 			}
 			if cur_f != nil && cur_f.kind == .Index {
 				soa_base_ty := cur_f.left.type
@@ -2213,15 +2262,33 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					elem_base_f := strip_distinct_mat(&p.m.program.types, soa_info_f.elem)
 					leaves_f := types.soa_flatten_fields(&p.m.program.types, elem_base_f)
 					col_idx_f := -1
+					sub_off_f := 0
+					direct_f := false
+					field_size_f := types.size_of(&p.m.program.types, expr.type)
 					for leaf_f, li_f in leaves_f {
-						if leaf_f.elem_offset == total_off_f {
+						leaf_sz_f := types.size_of(&p.m.program.types, leaf_f.type)
+						if total_off_f >= leaf_f.elem_offset && total_off_f < leaf_f.elem_offset + leaf_sz_f {
 							col_idx_f = li_f
+							sub_off_f = total_off_f - leaf_f.elem_offset
+							direct_f = total_off_f + field_size_f <= leaf_f.elem_offset + leaf_sz_f
 							break
 						}
 					}
+					if col_idx_f >= 0 && sub_off_f == 0 && !direct_f {
+						// Field starts at a leaf boundary but spans multiple leaves:
+						// fall through to the temp-gather path below by keeping
+						// col_idx_f set and skipping the direct path.
+					}
 					if col_idx_f >= 0 {
 						base_slot_f, idx_slot_f, soa_id_f := emit_soa_setup(p, cur_f)
-						field_size_f := types.size_of(&p.m.program.types, expr.type)
+						if direct_f {
+							emit_soa_col_addr(p, base_slot_f, idx_slot_f, soa_id_f, col_idx_f)
+							if sub_off_f != 0 {
+								add_r64_imm32(e, .RAX, u32(sub_off_f))
+							}
+							delete(leaves_f)
+							return
+						}
 						leaf_count_f := 0
 						for leaf_c in leaves_f {
 							if leaf_c.elem_offset >= total_off_f && leaf_c.elem_offset < total_off_f + field_size_f {
@@ -2230,6 +2297,9 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						}
 						if leaf_count_f <= 1 {
 							emit_soa_col_addr(p, base_slot_f, idx_slot_f, soa_id_f, col_idx_f)
+							if sub_off_f != 0 {
+								add_r64_imm32(e, .RAX, u32(sub_off_f))
+							}
 							delete(leaves_f)
 							return
 						}
@@ -2259,16 +2329,27 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 
 	case .Swizzle:
-		// Addressable when selecting the leading contiguous lanes of an array.
-		contiguous_sw := len(expr.indices) > 0
-		for si, sidx in expr.indices {
-			if sidx != si {
-				contiguous_sw = false
-				break
-			}
-		}
-		if contiguous_sw && len(expr.args) > 0 {
+		if len(expr.indices) == 1 && len(expr.args) > 0 {
 			emit_lvalue_addr(p, expr.args[0])
+			sw_elem_sz := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.args[0].type)))
+			if sw_elem_sz > 0 && expr.indices[0] != 0 {
+				add_r64_imm32(e, .RAX, u32(expr.indices[0] * sw_elem_sz))
+			}
+		} else if len(expr.args) > 0 {
+			// Multi-lane contiguous-from-0 swizzles are addressable as a block;
+			// other multi-lane forms are handled in the Assign case.
+			contiguous_sw := len(expr.indices) > 0
+			for si, sidx in expr.indices {
+				if sidx != si {
+					contiguous_sw = false
+					break
+				}
+			}
+			if contiguous_sw {
+				emit_lvalue_addr(p, expr.args[0])
+			} else {
+				emit_expr(p, expr)
+			}
 		} else {
 			emit_expr(p, expr)
 		}
@@ -2400,7 +2481,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Array_Literal, .Struct_Literal, .Set_Literal, .Map_Literal, .Dynamic_Literal, .Simd_Permute, .Reserve_Soa:
+	case .Array_Literal, .Struct_Literal, .Set_Literal, .Map_Literal, .Dynamic_Literal, .Simd_Permute, .Simd_Round, .Fused_Mul_Add, .Reserve_Soa, .Soa_Pointer_Make:
 		emit_expr(p, expr)
 
 	case .Frame_Temp:
@@ -2677,9 +2758,14 @@ emit_soa_col_addr :: proc(p: ^Proc_Builder, base_slot: int, idx_slot: int, soa_i
 
 @(private)
 emit_soa_gather :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	base_slot, idx_slot, soa_id := emit_soa_setup(p, expr)
+	emit_soa_gather_slots(p, base_slot, idx_slot, soa_id)
+}
+
+@(private)
+emit_soa_gather_slots :: proc(p: ^Proc_Builder, base_slot: int, idx_slot: int, soa_id: types.ID) {
 	e := &p.m.e
 	tt := &p.m.program.types
-	base_slot, idx_slot, soa_id := emit_soa_setup(p, expr)
 	info_s := types.info_of(tt, soa_id)
 	elem_base := strip_distinct_mat(tt, info_s.elem)
 	elem_size := types.size_of(tt, info_s.elem)
@@ -5308,7 +5394,193 @@ emit_array_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
 
+
 @(private)
+emit_fused_mul_add :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	is_simd_fma := types.kind_of(tt, expr.type) == .Simd
+	elem_fma := types.elem_of(tt, expr.type) if is_simd_fma else expr.type
+	is64_fma := elem_fma == types.F64
+	is16_fma := elem_fma == types.F16
+	esz_fma := 8 if is64_fma else (2 if is16_fma else 4)
+	lanes_fma := types.info_of(tt, expr.type).array_len if is_simd_fma else 1
+	total_fma := types.size_of(tt, expr.type) if is_simd_fma else esz_fma
+	operand_offs_fma := make([]int, 3)
+	defer delete(operand_offs_fma)
+	for arg_fma, ai_fma in expr.args {
+		emit_expr(p, arg_fma)
+		operand_offs_fma[ai_fma] = alloc_temp(p, total_fma)
+		if is_simd_fma {
+			lea_r64_m64(e, .RCX, .RBP, -i32(operand_offs_fma[ai_fma]))
+			emit_copy_bytes(e, total_fma)
+		} else if is16_fma {
+			mov_m64_r64(e, .RBP, -i32(operand_offs_fma[ai_fma]), .RAX)
+		} else if is64_fma {
+			movsd_m64_xmm(e, .RBP, -i32(operand_offs_fma[ai_fma]), .XMM0)
+		} else {
+			movss_m32_xmm(e, .RBP, -i32(operand_offs_fma[ai_fma]), .XMM0)
+		}
+	}
+	out_off_fma := alloc_temp(p, total_fma)
+	for lane_fma in 0 ..< lanes_fma {
+		off_fma := lane_fma * esz_fma
+		for oi_fma in 0 ..< 3 {
+			dst_xmm_fma := Xmm(u8(oi_fma))
+			src_off_fma := operand_offs_fma[oi_fma]
+			if is16_fma {
+				movzx_r64_m16(e, .RAX, .RBP, -i32(src_off_fma) + i32(off_fma))
+				emit_f16_to_f32_bits_rax(p)
+				movd_xmm_r32(e, dst_xmm_fma, .RAX)
+			} else if is64_fma {
+				movsd_xmm_m64(e, dst_xmm_fma, .RBP, -i32(src_off_fma) + i32(off_fma))
+			} else {
+				movss_xmm_m32(e, dst_xmm_fma, .RBP, -i32(src_off_fma) + i32(off_fma))
+			}
+		}
+		if is64_fma {
+			vfmadd213sd_xmm(e, .XMM0, .XMM1, .XMM2)
+		} else {
+			vfmadd213ss_xmm(e, .XMM0, .XMM1, .XMM2)
+		}
+		if is16_fma {
+			movd_r32_xmm(e, .RAX, .XMM0)
+			emit_f32_to_f16_bits_rax(p)
+			emit_store_int_reg_to_mem(e, .F16, .RBP, -i32(out_off_fma) + i32(off_fma), .RAX)
+		} else if is64_fma {
+			movsd_m64_xmm(e, .RBP, -i32(out_off_fma) + i32(off_fma), .XMM0)
+		} else {
+			movss_m32_xmm(e, .RBP, -i32(out_off_fma) + i32(off_fma), .XMM0)
+		}
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(out_off_fma))
+	if is16_fma && !is_simd_fma {
+		movzx_r64_m16(e, .RAX, .RAX, 0)
+	}
+}
+
+@(private)
+emit_simd_round :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	elem_r := types.elem_of(tt, expr.type)
+	is64_r := elem_r == types.F64
+	is16_r := elem_r == types.F16
+	esz_r := 8 if is64_r else (2 if is16_r else 4)
+	lanes_r := types.info_of(tt, expr.type).array_len
+	emit_expr(p, expr.left)
+	out_off := alloc_temp(p, types.size_of(tt, expr.type))
+	lea_r64_m64(e, .RCX, .RBP, -i32(out_off))
+	emit_copy_bytes(e, types.size_of(tt, expr.type))
+	save_off := alloc_temp(p, 8)
+	for lane_r in 0 ..< lanes_r {
+		off_r := lane_r * esz_r
+		lea_r64_m64(e, .RAX, .RBP, -i32(out_off) + i32(off_r))
+		if is16_r {
+			movzx_r64_m16(e, .RAX, .RAX, 0)
+			emit_f16_to_f32_bits_rax(p)
+			movd_xmm_r32(e, .XMM0, .RAX)
+		} else if is64_r {
+			movsd_xmm_m64(e, .XMM0, .RAX, 0)
+			movq_r64_xmm(e, .RAX, .XMM0)
+		} else {
+			movss_xmm_m32(e, .XMM0, .RAX, 0)
+			movd_r32_xmm(e, .RAX, .XMM0)
+		}
+		mov_m64_r64(e, .RBP, -i32(save_off), .RAX)
+		if expr.or_index == 3 {
+			if is64_r {
+				cvtsd2si_r64_xmm(e, .RAX, .XMM0)
+				cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+			} else {
+				cvtss2si_r64_xmm(e, .RAX, .XMM0)
+				cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+			}
+		} else {
+			if is64_r {
+				cvttsd2si_r64_xmm(e, .RAX, .XMM0)
+				cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+			} else {
+				cvttss2si_r64_xmm(e, .RAX, .XMM0)
+				cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+			}
+			if expr.or_index == 1 || expr.or_index == 2 {
+				mov_r64_m64(e, .RAX, .RBP, -i32(save_off))
+				if is64_r {
+					movq_xmm_r64(e, .XMM1, .RAX)
+					mov_r64_imm64(e, .RAX, transmute(u64)f64(1.0))
+					movq_xmm_r64(e, .XMM2, .RAX)
+					ucomisd_xmm_xmm(e, .XMM1, .XMM0)
+				} else {
+					movd_xmm_r32(e, .XMM1, .RAX)
+					mov_r32_imm32(e, .RAX, transmute(u32)f32(1.0))
+					movd_xmm_r32(e, .XMM2, .RAX)
+					ucomiss_xmm_xmm(e, .XMM1, .XMM0)
+				}
+				adj_label := new_label(p)
+				done_label := new_label(p)
+				emit_jcc(p, .B if expr.or_index == 1 else .A, adj_label)
+				emit_jmp(p, done_label)
+				bind_label(p, adj_label)
+				if is64_r {
+					if expr.or_index == 1 {
+						subsd_xmm_xmm(e, .XMM0, .XMM2)
+					} else {
+						addsd_xmm_xmm(e, .XMM0, .XMM2)
+					}
+				} else {
+					if expr.or_index == 1 {
+						subss_xmm_xmm(e, .XMM0, .XMM2)
+					} else {
+						addss_xmm_xmm(e, .XMM0, .XMM2)
+					}
+				}
+				bind_label(p, done_label)
+			}
+		}
+		// Preserve the sign of a zero result (e.g. trunc(-0.5) == -0.0).
+		sign_done := new_label(p)
+		if is64_r {
+			movq_r64_xmm(e, .RAX, .XMM0)
+			mov_r64_r64(e, .RCX, .RAX)
+			mov_r64_imm64(e, .RDX, 0x7fffffffffffffff)
+			and_r64_r64(e, .RCX, .RDX)
+		} else {
+			movd_r32_xmm(e, .RAX, .XMM0)
+			mov_r64_r64(e, .RCX, .RAX)
+			mov_r64_imm64(e, .RDX, 0x7fffffff)
+			and_r64_r64(e, .RCX, .RDX)
+		}
+		test_r64_r64(e, .RCX, .RCX)
+		emit_jcc(p, .NE, sign_done)
+		mov_r64_m64(e, .RAX, .RBP, -i32(save_off))
+		if is64_r {
+			mov_r64_imm64(e, .RDX, 0x8000000000000000)
+			and_r64_r64(e, .RAX, .RDX)
+			movq_xmm_r64(e, .XMM0, .RAX)
+		} else {
+			mov_r64_imm64(e, .RDX, 0x80000000)
+			and_r64_r64(e, .RAX, .RDX)
+			movd_xmm_r32(e, .XMM0, .RAX)
+		}
+		bind_label(p, sign_done)
+		if is16_r {
+			movd_r32_xmm(e, .RAX, .XMM0)
+			emit_f32_to_f16_bits_rax(p)
+			lea_r64_m64(e, .RCX, .RBP, -i32(out_off) + i32(off_r))
+			emit_store_int_reg_to_mem(e, .F16, .RCX, 0, .RAX)
+		} else {
+			lea_r64_m64(e, .RAX, .RBP, -i32(out_off) + i32(off_r))
+			if is64_r {
+				movsd_m64_xmm(e, .RAX, 0, .XMM0)
+			} else {
+				movss_m32_xmm(e, .RAX, 0, .XMM0)
+			}
+		}
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
+}
+
 emit_simd_permute :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -6895,7 +7167,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			unreachable()
 		}
-	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa:
+	case .Invalid, .Void, .Bool, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .Procedure, .Rawptr, .Any, .Union, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
 		unreachable()
 	}
 }
@@ -7091,7 +7363,7 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 				}
 			}
 		}
-	} else if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any {
+	} else if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any || ret_kind == .Soa_Pointer {
 		mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
 		mov_r64_m64(e, .RDX, .RBP, -i32(err_temp_off) + 8)
 	} else if ret_kind == .I128 || ret_kind == .U128 || (ret_kind == .Bit_Set && types.size_of(&p.m.program.types, p.return_type) == 16) {
@@ -9423,7 +9695,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		switch nil_kind {
 		case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr:
 			mov_r32_imm32(e, .RAX, 0)
-		case .String, .Slice, .Any:
+		case .String, .Slice, .Any, .Soa_Pointer:
 			temp_off := alloc_temp(p, 16)
 			lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 			xor_r32_r32(e, .RAX, .RAX)
@@ -10387,6 +10659,24 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Simd_Permute:
 		emit_simd_permute(p, expr)
+
+	case .Simd_Round:
+		emit_simd_round(p, expr)
+
+	case .Fused_Mul_Add:
+		emit_fused_mul_add(p, expr)
+
+	case .Soa_Pointer_Make:
+		{
+			base_slot_pm, idx_slot_pm, _soa_pm := emit_soa_setup(p, expr.left)
+			temp_pm := alloc_temp(p, 16)
+			emit_zero_bytes_at_rbp(p, -i32(temp_pm), 16)
+			mov_r64_m64(e, .RAX, .RBP, -i32(base_slot_pm))
+			mov_m64_r64(e, .RBP, -i32(temp_pm), .RAX)
+			mov_r64_m64(e, .RAX, .RBP, -i32(idx_slot_pm))
+			mov_m64_r64(e, .RBP, -i32(temp_pm) + 8, .RAX)
+			lea_r64_m64(e, .RAX, .RBP, -i32(temp_pm))
+		}
 
 	case .Simd_Swizzle:
 		{
@@ -12366,6 +12656,25 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		// Compute target address once, keep it on the stack, then evaluate RHS.
 		if stmt.lhs.kind == .Index && is_map_expr_type(&p.m.program.types, stmt.lhs.left.type) {
 			emit_map_insert(p, stmt.lhs, stmt.expr)
+		} else if stmt.lhs.kind == .Swizzle && stmt.assign_op == .Set && len(stmt.lhs.indices) > 1 && len(stmt.lhs.args) > 0 {
+			sw_base_off := alloc_temp(p, 8)
+			emit_lvalue_addr(p, stmt.lhs.args[0])
+			mov_m64_r64(e, .RBP, -i32(sw_base_off), .RAX)
+			sw_rhs_sz := types.size_of(&p.m.program.types, stmt.lhs.type)
+			sw_rhs_off := alloc_temp(p, sw_rhs_sz)
+			emit_expr(p, stmt.expr)
+			lea_r64_m64(e, .RCX, .RBP, -i32(sw_rhs_off))
+			emit_copy_bytes(e, sw_rhs_sz)
+			sw_elem_sz2 := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, stmt.lhs.args[0].type)))
+			for sw_idx, sw_lane in stmt.lhs.indices {
+				mov_r64_m64(e, .RAX, .RBP, -i32(sw_base_off))
+				if sw_idx != 0 {
+					add_r64_imm32(e, .RAX, u32(sw_idx * sw_elem_sz2))
+				}
+				mov_r64_r64(e, .RCX, .RAX)
+				lea_r64_m64(e, .RAX, .RBP, -i32(sw_rhs_off) + i32(sw_lane * sw_elem_sz2))
+				emit_copy_bytes(e, sw_elem_sz2)
+			}
 		} else if types.is_simd(&p.m.program.types, stmt.lhs.type) && stmt.assign_op != .Set {
 			op := checked.Binary_Op.Add
 			#partial switch stmt.assign_op {
@@ -12641,7 +12950,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_load_value_from_rbp(p, p.return_type, local_disp_of(p, ret_local))
 			}
 			ret_kind := types.kind_of(&p.m.program.types, p.return_type)
-			if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any {
+			if ret_kind == .String || ret_kind == .Slice || ret_kind == .Any || ret_kind == .Soa_Pointer {
 				// Snapshot the 16-byte header, run defers, then return in rax:rdx.
 				temp_off := alloc_temp(p, 16)
 				lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
@@ -13948,7 +14257,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}
 			}
-		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16) {
+		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Soa_Pointer || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16) {
 			is_wide_int := pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16)
 			if is_wide_int && loc.words == 2 && effective_endian(&m.program.types, ptype) == 2 {
 				mov_r64_r64(&m.e, .RAX, ARG_REGS[loc.word_reg[0]])
@@ -13989,7 +14298,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		} else if pkind == .F64 {
 			movsd_xmm_m64(&m.e, .XMM0, .RBP, stack_disp)
 			movsd_m64_xmm(&m.e, .RBP, disp, .XMM0)
-		} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Map || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16) {
+		} else if pkind == .String || pkind == .Slice || pkind == .Soa_Pointer || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Map || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16) {
 			emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 		} else {
 			if is_int_scalar_kind(pkind) {
@@ -15437,7 +15746,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		}
 		global_offsets[i] = len(m.data)
 		kind := types.kind_of(&program.types, g.type)
-		if kind == .Struct || kind == .Array || kind == .Union || kind == .Bit_Set || kind == .Simd || kind == .Map || kind == .Matrix || kind == .Quaternion64 || kind == .Quaternion128 || kind == .Quaternion256 {
+		if kind == .Struct || kind == .Array || kind == .Union || kind == .Bit_Set || kind == .Simd || kind == .Map || kind == .Matrix || kind == .Quaternion64 || kind == .Quaternion128 || kind == .Quaternion256 || kind == .Soa {
 			for bi in 0 ..< size {
 				b := u8(0)
 				if bi < len(g.aggregate_bytes) {

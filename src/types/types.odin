@@ -42,7 +42,7 @@ CSTRING16 :: ID(41)
 COMPLEX32 :: ID(42)
 FIRST_DYNAMIC :: ID(24)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256, F16, Matrix, Soa }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256, F16, Matrix, Soa, Soa_Pointer }
 
 Anon_Enum_Member :: struct {
 	name: string,
@@ -459,7 +459,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Matrix || k == .Soa
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Matrix || k == .Soa || k == .Soa_Pointer
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -1447,6 +1447,25 @@ add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
 	id := ID(len(t.infos) - 1)
 	soa_rebuild_fields(t, id)
 	return id
+}
+
+add_soa_pointer :: proc(t: ^Table, soa_type: ID) -> ID {
+	for id in 0 ..< len(t.infos) {
+		inf := t.infos[id]
+		if inf.kind == .Soa_Pointer && inf.elem == soa_type {
+			return ID(id)
+		}
+	}
+	dyn_name := fmt.aprintf("#soa^%s", info_of(t, soa_type).name)
+	append(&t.infos, Info{
+		kind = .Soa_Pointer,
+		size = 16,
+		align = 8,
+		elem = soa_type,
+		name = dyn_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
 }
 
 soa_col_count :: proc(t: ^Table, id: ID) -> int {

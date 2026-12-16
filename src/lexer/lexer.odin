@@ -308,6 +308,14 @@ skip_trivia :: proc(l: ^Lexer) #no_bounds_check {
 					}
 				}
 				if found_feat { l.file.feature_dynamic_literals = true }
+				feat2 := "using-stmt"
+				found_feat2 := false
+				if len(seg) >= len(feat2) {
+					for fi2 in 0 ..< len(seg) - len(feat2) + 1 {
+						if seg[fi2:fi2 + len(feat2)] == feat2 { found_feat2 = true; break }
+					}
+				}
+				if found_feat2 { l.file.feature_using_stmt = true }
 			}
 			continue
 		}

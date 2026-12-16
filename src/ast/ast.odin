@@ -35,6 +35,7 @@ Type_Expr :: struct {
 	mat_row_major: bool,
 	dyn_fixed: bool,
 	soa_kind: u8,
+	soa_ptr: bool,
 	anon_fields: []Param,
 	anon_members: []Enum_Field,
 	anon_variants: []^Type_Expr,

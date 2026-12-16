@@ -390,6 +390,22 @@ test_sse_scalar_memory :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_fma_vex :: proc(t: ^testing.T) {
+	e: Emitter
+	emitter_init(&e, 128)
+	defer emitter_destroy(&e)
+
+	vfmadd213sd_xmm(&e, .XMM0, .XMM1, .XMM2)
+	vfmadd213ss_xmm(&e, .XMM0, .XMM1, .XMM2)
+	vfmadd213sd_xmm(&e, .XMM8, .XMM9, .XMM10)
+	expect_code(t, e.code[:], []u8{
+		0xC4, 0xE2, 0xF1, 0xA9, 0xC2,
+		0xC4, 0xE2, 0x71, 0xA9, 0xC2,
+		0xC4, 0x42, 0xF1, 0xA9, 0xC2,
+	})
+}
+
+@(test)
 test_sse_movq_movd :: proc(t: ^testing.T) {
 	e: Emitter
 	emitter_init(&e, 128)
@@ -435,6 +451,9 @@ test_sse_conversions_and_compare :: proc(t: ^testing.T) {
 	cvttsd2si_r64_xmm(&e, .R10, .XMM14)
 	cvttss2si_r64_xmm(&e, .RCX, .XMM7)
 	cvttss2si_r64_xmm(&e, .R15, .XMM8)
+	cvtsd2si_r64_xmm(&e, .RAX, .XMM0)
+	cvtss2si_r64_xmm(&e, .RCX, .XMM7)
+	cvtss2si_r64_xmm(&e, .R15, .XMM8)
 	expect_code(t, e.code[:], []u8{
 		0x66, 0x0F, 0x2E, 0xC1,
 		0x66, 0x44, 0x0F, 0x2E, 0xCA,
@@ -448,6 +467,9 @@ test_sse_conversions_and_compare :: proc(t: ^testing.T) {
 		0xF2, 0x4D, 0x0F, 0x2C, 0xD6,
 		0xF3, 0x48, 0x0F, 0x2C, 0xCF,
 		0xF3, 0x4D, 0x0F, 0x2C, 0xF8,
+		0xF2, 0x48, 0x0F, 0x2D, 0xC0,
+		0xF3, 0x48, 0x0F, 0x2D, 0xCF,
+		0xF3, 0x4D, 0x0F, 0x2D, 0xF8,
 	})
 }
 

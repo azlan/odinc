@@ -618,6 +618,34 @@ cvttss2si_r64_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
 	emit_sse_rr(e, 0xF3, 0x2C, u8(dst), u8(src), true)
 }
 
+// cvtsd2si r64, xmm: round-to-nearest-even float->int conversion.
+cvtsd2si_r64_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
+	emit_sse_rr(e, 0xF2, 0x2D, u8(dst), u8(src), true)
+}
+
+// cvtss2si r64, xmm: round-to-nearest-even float->int conversion.
+cvtss2si_r64_xmm :: proc(e: ^Emitter, dst: Reg, src: Xmm) {
+	emit_sse_rr(e, 0xF3, 0x2D, u8(dst), u8(src), true)
+}
+
+// VEX-encoded FMA (213 form, 0F38 map): dst = src1 * dst + src2.
+// 3-byte VEX: pp=01 always for these opcodes; L=0 (scalar/128-bit).
+emit_vex_fma213 :: proc(e: ^Emitter, dst, src1, src2: Xmm, opcode: u8, w1: bool) {
+	r_inv: u8 = 0x80 if u8(dst) < 8 else 0
+	b_inv: u8 = 0x20 if u8(src2) < 8 else 0
+	byte2 := r_inv | 0x40 | b_inv | 0x02
+	byte3 := (u8(0x80) if w1 else u8(0)) | (((~(u8(src1) & 0x0F)) & 0x0F) << 3) | 0x01
+	append(&e.code, 0xC4, byte2, byte3, opcode, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src2) & 0x07))
+}
+
+vfmadd213sd_xmm :: proc(e: ^Emitter, dst, src1, src2: Xmm) {
+	emit_vex_fma213(e, dst, src1, src2, 0xA9, true)
+}
+
+vfmadd213ss_xmm :: proc(e: ^Emitter, dst, src1, src2: Xmm) {
+	emit_vex_fma213(e, dst, src1, src2, 0xA9, false)
+}
+
 xorpd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x57, u8(dst), u8(src), false) }
 xorps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x00, 0x57, u8(dst), u8(src), false) }
 

@@ -4490,7 +4490,7 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 		if types.kind_of(env.tt, aid) == .Slice {
 			return aid, true
 		}
-		if types.kind_of(env.tt, aid) != .Array {
+		if types.kind_of(env.tt, aid) != .Array && types.kind_of(env.tt, aid) != .Soa {
 			diag.add(env.diags, e.pos, "array literal requires an array type, got %s", type_name(env.tt, aid))
 			return types.INVALID, false
 		}
@@ -4592,6 +4592,9 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 	}
 	switch kind {
+	case .Soa_Pointer:
+		diag.add(env.diags, e.pos, "aggregate global initializer of type %s is not supported yet", type_name(env.tt, expected))
+		return false
 	case .Soa:
 		{
 			if e.kind != .Array_Literal && e.kind != .Set_Literal && e.kind != .Struct_Literal {
@@ -6142,7 +6145,32 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		if types.kind_of(&c.program.types, at_base) != .Dynamic {
 			return false
 		}
+		dinfo_dc := types.info_of(&c.program.types, at_base)
+		if dinfo_dc.is_fixed_cap != te.dyn_fixed {
+			return false
+		}
+		if len(te.array_len_name) > 0 && te.array_len_name[0] == '$' {
+			if !bind_int_bound(int_bounds, te.array_len_name, dinfo_dc.array_len) {
+				return false
+			}
+		}
 		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds)
+	case .Soa:
+		if types.kind_of(&c.program.types, at_base) != .Soa {
+			return false
+		}
+		sinfo_sc := types.info_of(&c.program.types, at_base)
+		if te.soa_kind != 0 && te.soa_kind != sinfo_sc.soa_kind {
+			return false
+		}
+		if len(te.array_len_name) > 0 && te.array_len_name[0] == '$' {
+			if !bind_int_bound(int_bounds, te.array_len_name, sinfo_sc.array_len) {
+				return false
+			}
+		} else if te.array_len_name == "" && (sinfo_sc.soa_kind == 1 || sinfo_sc.soa_kind == 4) && te.array_len > 0 && sinfo_sc.array_len != te.array_len {
+			return false
+		}
+		return infer_poly_from_type(c, tmpl, te.elem, sinfo_sc.elem, bounds, int_bounds)
 	case .Array:
 		if types.kind_of(&c.program.types, at_base) != .Array {
 			return false
@@ -6810,6 +6838,16 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		}
 	}
 	scopes_push(&c.scopes)
+	for pi_u in 0 ..< c.procedure.param_count {
+		if pi_u < len(decl.params) && decl.params[pi_u].is_using {
+			ue_u := new_expr(c)
+			ue_u.kind = .Local
+			ue_u.pos = decl.params[pi_u].name_pos
+			ue_u.local = pi_u
+			ue_u.type = c.procedure.locals[pi_u].type
+			append(&c.scopes.usings, ue_u)
+		}
+	}
 	if !check_named_return_defaults(c) {
 		c.ok = false
 	}
@@ -7159,6 +7197,35 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		out.args[0] = val
 		out.type = vec.type
 		return out
+	case "simd_trunc", "simd_floor", "simd_ceil", "simd_nearest":
+		if len(e.args) != 1 {
+			diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+			c.ok = false
+			return nil
+		}
+		arg_r := check_expr(c, e.args[0], false)
+		if arg_r == nil {
+			c.ok = false
+			return nil
+		}
+		if types.kind_of(tt, arg_r.type) != .Simd {
+			diag.add(c.diags, e.pos, "'%s' expects a SIMD vector argument, got %s", e.name, type_name(tt, arg_r.type))
+			c.ok = false
+			return nil
+		}
+		elem_r := types.elem_of(tt, arg_r.type)
+		if elem_r != types.F32 && elem_r != types.F64 && elem_r != types.F16 {
+			diag.add(c.diags, e.pos, "'%s' expects a floating-point SIMD vector, got %s", e.name, type_name(tt, arg_r.type))
+			c.ok = false
+			return nil
+		}
+		out_r := new_expr(c)
+		out_r.kind = .Simd_Round
+		out_r.pos = e.pos
+		out_r.left = arg_r
+		out_r.type = arg_r.type
+		out_r.or_index = 0 if name == "simd_trunc" else (1 if name == "simd_floor" else (2 if name == "simd_ceil" else 3))
+		return out_r
 	case "simd_indices":
 		if len(e.args) != 1 {
 			diag.add(c.diags, e.pos, "'simd_indices' expects exactly 1 argument, got %d", len(e.args))
@@ -9780,6 +9847,21 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		diag.add(diags, te.pos, "type_of requires a type name")
 		return types.INVALID, false
 	}
+	if te.kind == .Soa && te.soa_ptr {
+		elem_sp, elem_sp_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_sp_ok || elem_sp == types.INVALID || elem_sp == types.VOID {
+			return types.INVALID, false
+		}
+		elem_base_sp := strip_distinct_id(tt, elem_sp)
+		if types.kind_of(tt, elem_base_sp) == .Soa {
+			return types.add_soa_pointer(tt, elem_sp), true
+		}
+		if types.kind_of(tt, elem_base_sp) == .Struct {
+			return types.add_soa_pointer(tt, types.add_soa(tt, elem_sp, 2, 0)), true
+		}
+		diag.add(diags, te.pos, "'#soa^' requires a struct or SOA type, got %s", types.name_of(tt, elem_sp))
+		return types.INVALID, false
+	}
 	if te.kind == .Soa {
 		elem_s, elem_s_ok := resolve_type_expr(tt, te.elem, diags, label)
 		if !elem_s_ok || elem_s == types.INVALID || elem_s == types.VOID {
@@ -10877,6 +10959,59 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	if expr.type == want {
 		return true
 	}
+	if types.kind_of(&c.program.types, want) == .Soa_Pointer && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, expr.type)) == .Struct {
+		src_struct_cp := strip_distinct_id(&c.program.types, expr.type)
+		// Find a using chain from src struct to a soa-pointer field of type `want`.
+		find_cp :: proc(tt2: ^types.Table, sid: types.ID, want2: types.ID, depth2: int) -> (chain: [dynamic]int, types_out: [dynamic]types.ID, found2: bool) {
+			if depth2 > 64 { return }
+			data2 := types.struct_data(tt2, sid)
+			for f2 in data2.fields {
+				if !f2.is_using { continue }
+				ft_base2 := strip_distinct_id(tt2, f2.type)
+				if types.kind_of(tt2, ft_base2) == .Soa_Pointer && ft_base2 == want2 {
+					chain = make([dynamic]int, 0, 2)
+					types_out = make([dynamic]types.ID, 0, 2)
+					append(&chain, f2.offset)
+					append(&types_out, f2.type)
+					return chain, types_out, true
+				}
+				if types.kind_of(tt2, ft_base2) == .Struct {
+					sub_c, sub_t, sub_ok := find_cp(tt2, ft_base2, want2, depth2 + 1)
+					if sub_ok {
+						out_c := make([dynamic]int, 0, len(sub_c) + 1)
+						out_t := make([dynamic]types.ID, 0, len(sub_t) + 1)
+						append(&out_c, f2.offset)
+						append(&out_t, f2.type)
+						for oc2 in sub_c { append(&out_c, oc2) }
+						for ot2 in sub_t { append(&out_t, ot2) }
+						delete(sub_c)
+						delete(sub_t)
+						return out_c, out_t, true
+					}
+				}
+			}
+			return
+		}
+		chain_cp, chain_types_cp, found_cp := find_cp(&c.program.types, src_struct_cp, want, 0)
+		if found_cp {
+			saved_cp := new_expr(c)
+			saved_cp^ = expr^
+			cur_cp := saved_cp
+			for ci_cp in 0 ..< len(chain_cp) {
+				nd_cp := new_expr(c)
+				nd_cp.kind = .Field
+				nd_cp.pos = expr.pos
+				nd_cp.left = cur_cp
+				nd_cp.field_offset = chain_cp[ci_cp]
+				nd_cp.type = chain_types_cp[ci_cp]
+				cur_cp = nd_cp
+			}
+			delete(chain_cp)
+			delete(chain_types_cp)
+			expr^ = cur_cp^
+			return true
+		}
+	}
 	if expr.kind == .Int_Literal && expr.type == types.INT && expr.int_value == 0 && expr.int_hi == 0 {
 		wk0 := types.kind_of(&c.program.types, want)
 		if wk0 == .Array || wk0 == .Struct || wk0 == .Simd || wk0 == .Matrix {
@@ -10943,7 +11078,18 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	if types.kind_of(&c.program.types, want) == .Array && expr.kind != .Array_Literal && expr.kind != .Struct_Literal && expr.kind != .Set_Literal && expr.kind != .Nil_Literal {
 		wi_arr := types.info_of(&c.program.types, want)
 		ek_arr := types.kind_of(&c.program.types, expr.type)
-		if expr.type == wi_arr.elem || (types.is_integer(&c.program.types, wi_arr.elem) && expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.RUNE || expr.type == wi_arr.elem)) || wi_arr.elem == types.RUNE && expr.type == types.RUNE || wi_arr.elem == types.BOOL && ek_arr == .Bool || (types.is_float(&c.program.types, wi_arr.elem) && (expr.kind == .Float_Literal || types.is_float(&c.program.types, expr.type))) {
+		can_bcast_arr := expr.type == wi_arr.elem || (types.is_integer(&c.program.types, wi_arr.elem) && expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.RUNE || expr.type == wi_arr.elem)) || wi_arr.elem == types.RUNE && expr.type == types.RUNE || wi_arr.elem == types.BOOL && ek_arr == .Bool || (types.is_float(&c.program.types, wi_arr.elem) && (expr.kind == .Float_Literal || types.is_float(&c.program.types, expr.type)))
+		if !can_bcast_arr && wi_arr.array_len > 0 {
+			probe_arr := new_expr(c)
+			probe_arr^ = expr^
+			saved_diag_arr := len(c.diags.items)
+			if coerce_expr(c, probe_arr, wi_arr.elem) && probe_arr.type == wi_arr.elem {
+				can_bcast_arr = true
+			} else {
+				resize(&c.diags.items, saved_diag_arr)
+			}
+		}
+		if can_bcast_arr {
 			if wi_arr.array_len > 0 {
 				lanes_arr := make([]^checked.Expr, wi_arr.array_len)
 				for li_arr in 0 ..< wi_arr.array_len {
@@ -11579,6 +11725,49 @@ struct_literal_keyed_rec :: proc(c: ^Checker, struct_id: types.ID, args: []^ast.
 }
 
 @(private)
+// Search for `name` reachable through using fields crossing into a #soa^ pointer.
+// Returns chain of field offsets from the outermost struct down to the soa-pointer
+// field, plus the final field offset within the SOA element struct and its type.
+find_soa_ptr_chain :: proc(tt: ^types.Table, struct_id: types.ID, name: string, depth: int) -> (chain: [dynamic]int, chain_types: [dynamic]types.ID, elem_offset: int, field_type: types.ID, soa_type: types.ID, found: bool) {
+	if depth > 64 {
+		return
+	}
+	data := types.struct_data(tt, struct_id)
+	for f in data.fields {
+		if !f.is_using {
+			continue
+		}
+		ft_base := strip_distinct_id(tt, f.type)
+		if types.kind_of(tt, ft_base) == .Soa_Pointer {
+			sp_info := types.info_of(tt, ft_base)
+			elem_struct := strip_distinct_id(tt, types.info_of(tt, sp_info.elem).elem)
+			if types.kind_of(tt, elem_struct) == .Struct {
+				if off2, ft2, ok2 := find_promoted_field(tt, elem_struct, name, 0, 0); ok2 {
+					chain = make([dynamic]int, 0, 2)
+					chain_types = make([dynamic]types.ID, 0, 2)
+					append(&chain, f.offset)
+					append(&chain_types, f.type)
+					return chain, chain_types, off2, ft2, sp_info.elem, true
+				}
+			}
+		} else if types.kind_of(tt, ft_base) == .Struct {
+			sub_chain, sub_types, sub_off, sub_ft, sub_soa, sub_ok := find_soa_ptr_chain(tt, ft_base, name, depth + 1)
+			if sub_ok {
+				out_chain := make([dynamic]int, 0, len(sub_chain) + 1)
+				out_types := make([dynamic]types.ID, 0, len(sub_types) + 1)
+				append(&out_chain, f.offset)
+				append(&out_types, f.type)
+				for oc in sub_chain { append(&out_chain, oc) }
+				for ot in sub_types { append(&out_types, ot) }
+				delete(sub_chain)
+				delete(sub_types)
+				return out_chain, out_types, sub_off, sub_ft, sub_soa, true
+			}
+		}
+	}
+	return
+}
+
 find_promoted_field :: proc(tt: ^types.Table, struct_id: types.ID, name: string, base_offset: int, depth: int) -> (offset: int, type: types.ID, found: bool) {
 	if depth > 64 {
 		return 0, types.INVALID, false
@@ -11963,6 +12152,10 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			struct_id := base_expr.type
 			if types.kind_of(&c.program.types, struct_id) == .Pointer {
 				struct_id = types.elem_of(&c.program.types, struct_id)
+			}
+			if types.kind_of(&c.program.types, struct_id) == .Soa_Pointer {
+				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
+				struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
 			}
 			if types.kind_of(&c.program.types, struct_id) != .Struct {
 				continue
@@ -13279,6 +13472,21 @@ diag.add(c.diags, e.pos, "cannot take the address of this expression")
 			diag.add(c.diags, e.pos, "cannot take the address of a string element")
 			return nil
 		}
+		if operand.kind == .Index {
+			soa_base_ao := operand.left.type
+			if types.kind_of(&c.program.types, soa_base_ao) == .Pointer {
+				soa_base_ao = types.elem_of(&c.program.types, soa_base_ao)
+			}
+			soa_base_ao = strip_distinct_id(&c.program.types, soa_base_ao)
+			if types.kind_of(&c.program.types, soa_base_ao) == .Soa {
+				out_sp := new_expr(c)
+				out_sp.kind = .Soa_Pointer_Make
+				out_sp.pos = e.pos
+				out_sp.left = operand
+				out_sp.type = types.add_soa_pointer(&c.program.types, soa_base_ao)
+				return out_sp
+			}
+		}
 		if operand.kind == .Local && operand.local >= 0 && operand.local < len(c.procedure.locals) && c.procedure.locals[operand.local].is_ref && types.kind_of(&c.program.types, operand.type) == .Pointer {
 			deref_ref := new_expr(c)
 			deref_ref.kind = .Deref
@@ -13303,6 +13511,15 @@ diag.add(c.diags, e.pos, "cannot take the address of this expression")
 		operand := check_expr(c, e.left, false)
 		if operand == nil {
 			return nil
+		}
+		if types.kind_of(&c.program.types, operand.type) == .Soa_Pointer {
+			out_dp := new_expr(c)
+			out_dp.kind = .Deref
+			out_dp.pos = e.pos
+			out_dp.left = operand
+			out_dp.type = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, operand.type)).elem
+			out_dp.type = types.info_of(&c.program.types, out_dp.type).elem
+			return out_dp
 		}
 		if types.kind_of(&c.program.types, operand.type) != .Pointer {
 			diag.add(c.diags, e.pos, "cannot dereference value of type %s", type_name(&c.program.types, operand.type))
@@ -13562,6 +13779,19 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 		}
 		{
 			bk0 := types.kind_of(&c.program.types, base.type)
+			if bk0 == .Pointer {
+				elem_bk := types.elem_of(&c.program.types, base.type)
+				ek_bk := types.kind_of(&c.program.types, elem_bk)
+				if ek_bk == .Array || ek_bk == .Simd || ek_bk == .Quaternion64 || ek_bk == .Quaternion128 || ek_bk == .Quaternion256 {
+					deref_bk := new_expr(c)
+					deref_bk.kind = .Deref
+					deref_bk.pos = e.pos
+					deref_bk.left = base
+					deref_bk.type = elem_bk
+					base = deref_bk
+					bk0 = ek_bk
+				}
+			}
 			if bk0 == .Array || bk0 == .Simd {
 				lanes_sw := types.info_of(&c.program.types, base.type).array_len
 				sw_ok := len(e.name) > 0
@@ -13641,6 +13871,62 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 				}
 				diag.add(c.diags, e.pos, "quaternion has no field '%s'", e.name)
 				return nil
+			}
+		}
+		{
+			bst_sp := base.type
+			if types.kind_of(&c.program.types, bst_sp) == .Pointer {
+				bst_sp = types.elem_of(&c.program.types, bst_sp)
+			}
+			bst_sp = strip_distinct_id(&c.program.types, bst_sp)
+			bk_sp := types.kind_of(&c.program.types, bst_sp)
+			if bk_sp == .Soa_Pointer {
+				sp_info := types.info_of(&c.program.types, bst_sp)
+				elem_struct_sp := strip_distinct_id(&c.program.types, types.info_of(&c.program.types, sp_info.elem).elem)
+				if types.kind_of(&c.program.types, elem_struct_sp) == .Struct {
+					if off_sp, ft_sp, ok_sp := find_promoted_field(&c.program.types, elem_struct_sp, e.name, 0, 0); ok_sp {
+						out_sp := new_expr(c)
+						out_sp.kind = .Field
+						out_sp.pos = e.pos
+						out_sp.left = base
+						out_sp.field_offset = off_sp
+						out_sp.type = ft_sp
+						return out_sp
+					}
+				}
+				diag.add(c.diags, e.pos, "SOA pointer has no field '%s'", e.name)
+				return nil
+			}
+			if bk_sp == .Struct {
+				data_sp := types.struct_data(&c.program.types, bst_sp)
+				has_direct_sp := false
+				for f_sp in data_sp.fields {
+					if f_sp.name == e.name { has_direct_sp = true; break }
+				}
+				if !has_direct_sp {
+					chain_sp, chain_types_sp, elem_off_sp, ft_sp, _soa_sp, found_sp := find_soa_ptr_chain(&c.program.types, bst_sp, e.name, 0)
+					if found_sp {
+						cur_sp := base
+						for ci_sp in 0 ..< len(chain_sp) {
+							nd_sp := new_expr(c)
+							nd_sp.kind = .Field
+							nd_sp.pos = e.pos
+							nd_sp.left = cur_sp
+							nd_sp.field_offset = chain_sp[ci_sp]
+							nd_sp.type = chain_types_sp[ci_sp]
+							cur_sp = nd_sp
+						}
+						delete(chain_sp)
+						delete(chain_types_sp)
+						out_sp := new_expr(c)
+						out_sp.kind = .Field
+						out_sp.pos = e.pos
+						out_sp.left = cur_sp
+						out_sp.field_offset = elem_off_sp
+						out_sp.type = ft_sp
+						return out_sp
+					}
+				}
 			}
 		}
 		struct_id := base.type
@@ -17555,6 +17841,45 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out
 		}
+		if callee_index < 0 && call_cb == "fused_mul_add" {
+			if len(e.args) != 3 {
+				diag.add(c.diags, e.pos, "'fused_mul_add' expects exactly 3 arguments, got %d", len(e.args))
+				c.ok = false
+				return nil
+			}
+			fa0 := check_expr(c, e.args[0], false)
+			if fa0 == nil {
+				c.ok = false
+				return nil
+			}
+			fa1 := check_expr(c, e.args[1], false)
+			fa2 := check_expr(c, e.args[2], false)
+			if fa1 == nil || fa2 == nil {
+				c.ok = false
+				return nil
+			}
+			fk0 := types.kind_of(&c.program.types, fa0.type)
+			fe0 := types.elem_of(&c.program.types, fa0.type) if fk0 == .Simd else fa0.type
+			if (fk0 != .Simd && fe0 != types.F32 && fe0 != types.F64 && fe0 != types.F16) || (fk0 == .Simd && fe0 != types.F32 && fe0 != types.F64 && fe0 != types.F16) {
+				diag.add(c.diags, e.pos, "'fused_mul_add' expects floating-point arguments, got %s", type_name(&c.program.types, fa0.type))
+				c.ok = false
+				return nil
+			}
+			if !coerce_expr(c, fa1, fa0.type) || !coerce_expr(c, fa2, fa0.type) {
+				diag.add(c.diags, e.pos, "'fused_mul_add' argument types do not match")
+				c.ok = false
+				return nil
+			}
+			out_fma := new_expr(c)
+			out_fma.kind = .Fused_Mul_Add
+			out_fma.pos = e.pos
+			out_fma.args = make([]^checked.Expr, 3)
+			out_fma.args[0] = fa0
+			out_fma.args[1] = fa1
+			out_fma.args[2] = fa2
+			out_fma.type = fa0.type
+			return out_fma
+		}
 		if callee_index < 0 && (call_cb == "prefetch_read_data" || call_cb == "prefetch_write_data" || call_cb == "prefetch_read_instruction" || call_cb == "prefetch_write_instruction") {
 			for pa_pf in e.args {
 				_ = check_expr(c, pa_pf, false)
@@ -18238,7 +18563,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			if types.kind_of(&c.program.types, arg.type) == .Pointer {
 				elem_cp := types.elem_of(&c.program.types, arg.type)
 				ek_cp := types.kind_of(&c.program.types, elem_cp)
-				if ek_cp == .Slice || ek_cp == .Dynamic {
+				if ek_cp == .Slice || ek_cp == .Dynamic || ek_cp == .Soa {
 					deref_cp := new_expr(c)
 					deref_cp.kind = .Deref
 					deref_cp.pos = arg.pos
@@ -21504,6 +21829,10 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		if types.kind_of(&c.program.types, struct_id) == .Pointer {
 			struct_id = types.elem_of(&c.program.types, struct_id)
 		}
+		if types.kind_of(&c.program.types, struct_id) == .Soa_Pointer {
+			struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
+			struct_id = types.info_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id)).elem
+		}
 		if types.kind_of(&c.program.types, struct_id) != .Struct {
 			diag.add(c.diags, stmt.expr.pos, "'using' requires a struct or pointer to struct value, got %s", type_name(&c.program.types, base.type))
 			return nil, false
@@ -24099,6 +24428,16 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		scopes_push(&c.scopes)
+		for pi_u2 in 0 ..< c.procedure.param_count {
+			if pi_u2 < len(apd.params) && apd.params[pi_u2].is_using {
+				ue_u2 := new_expr(&c)
+				ue_u2.kind = .Local
+				ue_u2.pos = apd.params[pi_u2].name_pos
+				ue_u2.local = pi_u2
+				ue_u2.type = c.procedure.locals[pi_u2].type
+				append(&c.scopes.usings, ue_u2)
+			}
+		}
 		if !check_named_return_defaults(&c) {
 			c.ok = false
 		}
@@ -24430,6 +24769,16 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		}
 	}
 		scopes_push(&c.scopes)
+		for pi_u2 in 0 ..< c.procedure.param_count {
+			if pi_u2 < len(apd.params) && apd.params[pi_u2].is_using {
+				ue_u2 := new_expr(&c)
+				ue_u2.kind = .Local
+				ue_u2.pos = apd.params[pi_u2].name_pos
+				ue_u2.local = pi_u2
+				ue_u2.type = c.procedure.locals[pi_u2].type
+				append(&c.scopes.usings, ue_u2)
+			}
+		}
 		if !check_named_return_defaults(&c) {
 			c.ok = false
 		}
