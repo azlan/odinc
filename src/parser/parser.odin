@@ -2255,6 +2255,12 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 			return nil, 0, false
 		}
 		_ = skip_attributes(p, file)
+		is_subtype_field := false
+		for peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "subtype" {
+			advance(p)
+			advance(p)
+			is_subtype_field = true
+		}
 		skip_directives(p, file)
 		using_field := false
 		if peek(p).kind == .Kw_Using {
@@ -2296,7 +2302,7 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 			field_tag = string(tag_bytes)
 		}
 		for nt in names {
-			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, tag = field_tag, type_expr = te, is_using = using_field})
+			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, tag = field_tag, type_expr = te, is_using = using_field, is_subtype = is_subtype_field})
 		}
 		delete(names)
 		if peek(p).kind == .Comma {

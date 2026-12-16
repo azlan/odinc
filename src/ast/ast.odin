@@ -122,6 +122,7 @@ Param :: struct {
 	type_expr: ^Type_Expr,
 	default_expr: ^Expr,
 	is_using: bool,
+	is_subtype: bool,
 	variadic: bool,
 	any_int: bool,
 }

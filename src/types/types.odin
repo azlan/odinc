@@ -79,6 +79,7 @@ Field :: struct {
 	type: ID,
 	offset: int,
 	is_using: bool,
+	is_subtype: bool,
 	tag: string,
 }
 
@@ -117,6 +118,7 @@ Generic_Field :: struct {
 	name: string,
 	type_expr: ^ast.Type_Expr,
 	is_using: bool,
+	is_subtype: bool,
 	tag: string,
 }
 
