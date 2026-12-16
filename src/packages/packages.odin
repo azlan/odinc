@@ -881,6 +881,41 @@ filename_excludes :: proc(name: string) -> bool {
 	return false
 }
 
+// Odin excludes package files by filename suffix (the segment after the
+// last '_' before '.odin') for non-target OS/arch combos. On linux/amd64
+// the excluded suffixes are exactly those the oracle recognizes; unknown
+// suffixes (unix, posix, others, macos, ...) are ordinary files.
+@(private)
+filename_suffix_excludes :: proc(path: string) -> bool {
+	base := path
+	for i := len(base) - 1; i >= 0; i -= 1 {
+		if base[i] == '/' || base[i] == '\\' {
+			base = base[i + 1:]
+			break
+		}
+	}
+	if !strings.has_suffix(base, ".odin") {
+		return false
+	}
+	stem := base[:len(base) - len(".odin")]
+	last_us := -1
+	for i in 0 ..< len(stem) {
+		if stem[i] == '_' {
+			last_us = i
+		}
+	}
+	if last_us < 0 || last_us + 1 >= len(stem) {
+		return false
+	}
+	suf := stem[last_us + 1:]
+	switch suf {
+	case "windows", "darwin", "js", "freebsd", "freestanding", "netbsd", "openbsd", "orca", "uefi", "wasi",
+		"arm64", "arm32", "i386", "riscv64", "wasm32":
+		return true
+	}
+	return false
+}
+
 @(private)
 build_directive_excludes :: proc(text: string) -> bool {
 	other_os := [?]string{"windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "haiku", "android", "ios", "js", "wasm", "uefi", "ps4", "ps5", "aix", "wasi", "emscripten", "bedrock", "hurd", "orca", "bsd", "freestanding"}
@@ -1353,7 +1388,7 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 		pf: Pending_File
 		pf.loc = loc
 		pf.task_index = -1
-		if !build_directive_excludes(loc.text) {
+		if !build_directive_excludes(loc.text) && !filename_suffix_excludes(file_path) {
 			pf.included = true
 			scan_source_meta(loc.text, &ctx.packages[idx].defined_names, &ctx.packages[idx].type_names, &ctx.packages[idx].value_names, &pf.imports)
 		}

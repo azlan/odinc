@@ -6442,6 +6442,11 @@ emit_source_nil_branch :: proc(p: ^Proc_Builder, src_type: types.ID, done_label:
 		or_r64_r64(e, .RCX, .RDX)
 		emit_jcc(p, .E, done_label)
 		return true
+	} else if kind == .Union && types.union_data(tt, src_type).shared_nil {
+		mov_r64_m64(e, .RCX, .RAX, 0)
+		test_r64_r64(e, .RCX, .RCX)
+		emit_jcc(p, .E, done_label)
+		return true
 	}
 	return false
 }
@@ -12950,6 +12955,17 @@ emit_array_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 emit_union_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
+	if expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal {
+		non_nil := expr.right if expr.left.kind == .Nil_Literal else expr.left
+		if types.kind_of(tt, non_nil.type) == .Union && types.union_data(tt, non_nil.type).shared_nil {
+			emit_expr(p, non_nil)
+			mov_r64_m64(e, .RCX, .RAX, 0)
+			test_r64_r64(e, .RCX, .RCX)
+			cond_sn: Condition = .E if expr.binary_op == .Eq else .NE
+			emit_bool_from_flags(e, cond_sn)
+			return
+		}
+	}
 	emit_expr(p, expr.left)
 	push_rax(p)
 	emit_expr(p, expr.right)
@@ -12975,6 +12991,12 @@ emit_union_case_compare :: proc(p: ^Proc_Builder, tag_disp: i32, union_type: typ
 	tt := &p.m.program.types
 	udata := types.union_data(tt, union_type)
 	if value.kind == .Nil_Literal {
+		if udata.shared_nil {
+			mov_r64_m64(e, .RAX, .RBP, tag_disp)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, body_label)
+			return
+		}
 		emit_load_union_tag(e, tt, union_type, .RAX, .RBP, tag_disp)
 		test_r64_r64(e, .RAX, .RAX)
 		emit_jcc(p, .E, body_label)

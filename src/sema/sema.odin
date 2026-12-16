@@ -3202,6 +3202,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			arg_kind := types.kind_of(env.tt, arg_val.type)
 			tgt_kind_ce := types.kind_of(env.tt, target_type)
+			if e.args[0].kind == .Nil_Literal {
+				return Const_Value{type = target_type, int_value = 0}, true
+			}
 			if tgt_kind_ce == .String && (arg_kind == .String || arg_kind == .CString) {
 				arg_val.type = target_type
 				return arg_val, true
@@ -20762,7 +20765,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 				}
 				if arg.kind == .Nil_Literal {
 					wt_k := types.kind_of(&c.program.types, target_type)
-					if wt_k == .Pointer || wt_k == .Multi_Pointer || wt_k == .Rawptr || wt_k == .Slice || wt_k == .String || wt_k == .CString || wt_k == .Procedure || wt_k == .Any {
+					if wt_k == .Pointer || wt_k == .Multi_Pointer || wt_k == .Rawptr || wt_k == .Slice || wt_k == .String || wt_k == .CString || wt_k == .Procedure || wt_k == .Any || wt_k == .Union || wt_k == .Soa || types.is_enum(&c.program.types, target_type) {
 						out := new_expr(c)
 						out.kind = .Nil_Literal
 						out.type = target_type
