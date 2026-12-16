@@ -231,6 +231,7 @@ hash_stmt_opt :: proc(fp: ^packages.Fingerprint, s: ^ast.Stmt) {
 	hash_u64(fp, u64(s.kind))
 	hash_u64(fp, u64(s.assign_op))
 	hash_bool(fp, s.is_static)
+	hash_bool(fp, s.is_thread_local)
 	hash_bool(fp, s.iter_ref)
 	hash_bool(fp, s.iter_ref2)
 	hash_bool(fp, s.reverse)

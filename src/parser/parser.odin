@@ -37,6 +37,8 @@ Parser :: struct {
 	pending_is_fini: bool,
 	pending_is_static: bool,
 	cur_is_static: bool,
+	pending_is_thread_local: bool,
+	cur_is_thread_local: bool,
 	pending_private_file: bool,
 	pending_private_explicit: bool,
 	pending_private_value: bool,
@@ -96,8 +98,11 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			if text_of(file, peek(p)) == "fini" {
 				p.pending_is_fini = true
 			}
-			if text_of(file, peek(p)) == "static" || text_of(file, peek(p)) == "thread_local" {
+			if text_of(file, peek(p)) == "static" {
 				p.pending_is_static = true
+			}
+			if text_of(file, peek(p)) == "thread_local" {
+				p.pending_is_thread_local = true
 			}
 			advance(p)
 			continue
@@ -112,8 +117,11 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			tok := advance(p)
 			if tok.kind == .LParen { depth += 1 }
 			if tok.kind == .RParen { depth -= 1 }
-			if tok.kind == .Ident && depth == 1 && (text_of(file, tok) == "static" || text_of(file, tok) == "thread_local") {
+			if tok.kind == .Ident && depth == 1 && text_of(file, tok) == "static" {
 				p.pending_is_static = true
+			}
+			if tok.kind == .Ident && depth == 1 && text_of(file, tok) == "thread_local" {
+				p.pending_is_thread_local = true
 			}
 			if tok.kind == .Ident && depth == 1 {
 				tkname := text_of(file, tok)
@@ -3947,6 +3955,8 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 	private_file := private_file_value(p)
 	p.pending_private_file = false
 	p.pending_private_explicit = false
+	is_tls_global := p.pending_is_thread_local
+	p.pending_is_thread_local = false
 	names := make([dynamic]lexer.Token, 0, 2)
 	defer delete(names)
 	append(&names, advance(p))
@@ -3992,6 +4002,7 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 		gds[i].name_pos = name_tok.pos
 		gds[i].pos = name_tok.pos
 		gds[i].private_file = private_file
+		gds[i].is_thread_local = is_tls_global
 		gds[i].type_expr = type_expr
 		gds[i].is_const = typed_const
 	}
@@ -4970,6 +4981,8 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	p.pending_is_init = false
 	p.pending_is_static = false
 	p.cur_is_static = false
+	p.pending_is_thread_local = false
+	p.cur_is_thread_local = false
 	pd.is_fini = p.pending_is_fini && !is_foreign
 	p.pending_is_fini = false
 	prev_proc_name := p.cur_proc_name
@@ -5271,6 +5284,8 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	_ = skip_attributes(p, file)
 	p.cur_is_static = p.pending_is_static
 	p.pending_is_static = false
+	p.cur_is_thread_local = p.pending_is_thread_local
+	p.pending_is_thread_local = false
 	p.stmt_reverse = skip_directives(p, file)
 	tok := peek(p)
 	if tok.kind == .Ident && p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon && p.tokens[p.at + 2].kind == .Kw_Proc && p.tokens[p.at + 3].kind == .LBrace {
@@ -5676,6 +5691,8 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	s := new_stmt(p, .Var_Decl, first_tok.pos)
 	s.is_static = p.cur_is_static
 	p.cur_is_static = false
+	s.is_thread_local = p.cur_is_thread_local
+	p.cur_is_thread_local = false
 	if len(name_toks) == 1 {
 		s.name = text_of(file, first_tok)
 		s.name_pos = first_tok.pos

@@ -154,6 +154,8 @@ Procedure :: struct {
 	asm_ins: [dynamic]Asm_Map,
 	asm_outs: [dynamic]Asm_Map,
 	locals: [dynamic]Local,
+	// Local index -> global index for @static locals in this procedure.
+	static_globals: map[int]int,
 	// Count of signature locals (parameters, named results, context) at the
 	// point body checking began. Used when re-checking a procedure incrementally.
 	body_local_base: int,
@@ -198,6 +200,7 @@ Global :: struct {
 	// Used to distinguish uninitialized strings/cstrings from explicit "" globals.
 	zero_initialized: bool,
 	is_const: bool,
+	is_thread_local: bool,
 	pos: int,
 }
 

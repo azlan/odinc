@@ -5935,7 +5935,6 @@ Checker :: struct {
 	ok: bool,
 	alias_templates: map[int]Template_Alias,
 	proc_aliases: map[int]int,
-	static_globals: map[int]int,
 	parent_statics_unused: map[string]map[string]int,
 	alias_records: [dynamic]Template_Alias,
 	pending_alias_tidx: int,
@@ -7362,9 +7361,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		}
 	}
 	c.scopes = Scopes{}
-	if c.static_globals != nil {
-		delete(c.static_globals)
-		c.static_globals = nil
+	if c.procedure != nil && c.procedure.static_globals != nil {
+		delete(c.procedure.static_globals)
+		c.procedure.static_globals = nil
 	}
 	scopes_push(&c.scopes)
 	for pi in 0 ..< c.procedure.param_count {
@@ -7392,14 +7391,15 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			}
 		}
 		if parent_key != "" {
-			for vname_ps, gi_ps in parent_statics_registry[parent_key] {
+			src_ps := select_parent_statics(parent_key, decl.pos)
+			for vname_ps, gi_ps in src_ps {
 				idx_ps := len(c.procedure.locals)
 				append(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = decl.pos, is_static = true})
 				scopes_declare(&c.scopes, vname_ps, idx_ps)
-				if c.static_globals == nil {
-					c.static_globals = make(map[int]int)
+				if c.procedure.static_globals == nil {
+					c.procedure.static_globals = make(map[int]int)
 				}
-				c.static_globals[idx_ps] = gi_ps
+				c.procedure.static_globals[idx_ps] = gi_ps
 			}
 		}
 	}
@@ -11030,17 +11030,17 @@ check_named_return_defaults :: proc(c: ^Checker) -> bool {
 // Create the package-level storage backing an @(static) local. Returns the
 // new global's index; zero-initialized unless an initializer is applied.
 @(private)
-register_static_local :: proc(c: ^Checker, index: int, local_name: string, type: types.ID, pos: int) -> int {
+register_static_local :: proc(c: ^Checker, index: int, local_name: string, type: types.ID, pos: int, is_tls: bool = false) -> int {
 	gi := len(c.program.globals)
 	gname := fmt.aprintf("__odinc_static_%d_%s", gi, local_name)
 	glob_index := len(c.program.globals)
-	append(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true})
+	append(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true, is_thread_local = is_tls})
 	register_global_index(c.program, gname, glob_index)
 	c.procedure.locals[index].is_static = true
-	if c.static_globals == nil {
-		c.static_globals = make(map[int]int)
+	if c.procedure.static_globals == nil {
+		c.procedure.static_globals = make(map[int]int)
 	}
-	c.static_globals[index] = gi
+	c.procedure.static_globals[index] = gi
 	if parent_statics_registry == nil {
 		parent_statics_registry = make(map[string]map[string]int)
 	}
@@ -11051,6 +11051,7 @@ register_static_local :: proc(c: ^Checker, index: int, local_name: string, type:
 	inner_ps := parent_statics_registry[pk]
 	inner_ps[local_name] = gi
 	parent_statics_registry[pk] = inner_ps
+	append(&parent_statics_list, Static_Entry{parent = pk, name = local_name, gi = gi, pos = pos})
 	return gi
 }
 
@@ -11889,6 +11890,58 @@ cheap_const_u64 :: proc(env: ^Const_Env, e: ^ast.Expr, depth: int) -> (u64, bool
 
 
 parent_statics_registry: map[string]map[string]int
+
+Static_Entry :: struct {
+	parent: string,
+	name: string,
+	gi: int,
+	pos: int,
+}
+
+parent_statics_list: [dynamic]Static_Entry
+
+// Choose the @static/thread_local globals visible to a nested proc declared
+// at nested_pos: the latest declaration of each name at or before it
+// (sequential scoping), falling back to the earliest for forward references.
+select_parent_statics :: proc(parent_key: string, nested_pos: int) -> map[string]int {
+	result := make(map[string]int)
+	{
+		best_pos := make(map[string]int)
+		defer delete(best_pos)
+		have_entries := false
+		for e in parent_statics_list {
+			if e.parent != parent_key {
+				continue
+			}
+			have_entries = true
+			if e.pos <= nested_pos {
+				if cur, exists := best_pos[e.name]; !exists || e.pos > cur {
+					best_pos[e.name] = e.pos
+					result[e.name] = e.gi
+				}
+			}
+		}
+		if have_entries {
+			for e in parent_statics_list {
+				if e.parent != parent_key {
+					continue
+				}
+				if _, exists := result[e.name]; !exists {
+					result[e.name] = e.gi
+				}
+			}
+			return result
+		}
+	}
+	if parent_statics_registry != nil {
+		if reg, ok := parent_statics_registry[parent_key]; ok {
+			for k, v in reg {
+				result[k] = v
+			}
+		}
+	}
+	return result
+}
 
 @(private)
 string_enc_mismatch :: proc(tt: ^types.Table, a: types.ID, b: types.ID) -> bool {
@@ -13065,7 +13118,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.pos = e.pos
 			out.type = c.procedure.locals[index].type
 			if c.procedure.locals[index].is_static {
-				gi_st := c.static_globals[index]
+				gi_st := c.procedure.static_globals[index]
 				out.kind = .Global
 				out.global = gi_st
 			} else {
@@ -13123,7 +13176,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					out.type = c.procedure.locals[index2].type
 					if c.procedure.locals[index2].is_static {
 						out.kind = .Global
-						out.global = c.static_globals[index2]
+						out.global = c.procedure.static_globals[index2]
 					} else {
 						out.kind = .Local
 						out.local = index2
@@ -16554,7 +16607,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			callee_expr.type = c.procedure.locals[li].type
 			if c.procedure.locals[li].is_static {
 				callee_expr.kind = .Global
-				callee_expr.global = c.static_globals[li]
+				callee_expr.global = c.procedure.static_globals[li]
 			} else {
 				callee_expr.kind = .Local
 				callee_expr.local = li
@@ -17315,11 +17368,6 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				if strings.contains(e.name, "expect_value") && !infer_ok {
 					astr := ""
 					for ca_dbg in checked_args { astr = fmt.aprintf("%s %s; ", astr, type_name(&c.program.types, ca_dbg.type)) }
-				}
-				if strings.contains(e.name, "expect_value") && !infer_ok {
-					astr := ""
-					for ca_dbg in checked_args { astr = fmt.aprintf("%s %s;", astr, type_name(&c.program.types, ca_dbg.type)) }
-					fmt.eprintln("DBGFAIL2", bounds, astr)
 				}
 				if (strings.contains(e.name, "$get") || strings.contains(e.name, "$put")) && !infer_ok {
 					astr := ""
@@ -21677,8 +21725,8 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 					append(&c.procedure.locals, checked.Local{name = stmt.names[i], type = declared_type, pos = stmt.name_positions[i]})
 					if stmt.names[i] != "_" {
 						scopes_declare(&c.scopes, stmt.names[i], index)
-						if stmt.is_static {
-							register_static_local(c, index, stmt.names[i], declared_type, stmt.name_positions[i])
+						if stmt.is_static || stmt.is_thread_local {
+							register_static_local(c, index, stmt.names[i], declared_type, stmt.name_positions[i], stmt.is_thread_local)
 						}
 					}
 					local_indices[i] = index
@@ -21731,7 +21779,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			static_gis := make([]int, n)
 			defer delete(static_gis)
 			static_any_blank := false
-			if stmt.is_static {
+			if stmt.is_static || stmt.is_thread_local {
 				for nm_static in stmt.names {
 					if nm_static == "_" {
 						static_any_blank = true
@@ -21755,13 +21803,13 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				static_gis[i] = -1
 				if stmt.names[i] != "_" {
 					scopes_declare(&c.scopes, stmt.names[i], index)
-					if stmt.is_static && !static_any_blank {
-						static_gis[i] = register_static_local(c, index, stmt.names[i], local_types[i], stmt.name_positions[i])
+					if (stmt.is_static || stmt.is_thread_local) && !static_any_blank {
+						static_gis[i] = register_static_local(c, index, stmt.names[i], local_types[i], stmt.name_positions[i], stmt.is_thread_local)
 					}
 				}
 				local_indices[i] = index
 			}
-			if stmt.is_static && !static_any_blank {
+			if (stmt.is_static || stmt.is_thread_local) && !static_any_blank {
 				all_const_static := !rhs.is_call_spread
 				if all_const_static {
 					for i in 0 ..< n {
@@ -21828,8 +21876,8 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 			append(&c.procedure.locals, checked.Local{name = stmt.name, type = declared_type, pos = stmt.name_pos})
 			if stmt.name != "_" {
 				scopes_declare(&c.scopes, stmt.name, index)
-				if stmt.is_static {
-					register_static_local(c, index, stmt.name, declared_type, stmt.name_pos)
+				if stmt.is_static || stmt.is_thread_local {
+					register_static_local(c, index, stmt.name, declared_type, stmt.name_pos, stmt.is_thread_local)
 				}
 			}
 			s := new_stmt(c, .Init_Local, stmt.pos)
@@ -21896,8 +21944,8 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				c.proc_aliases[index] = expr.callee
 			}
 		}
-		if stmt.is_static && stmt.name != "_" {
-			gi_static := register_static_local(c, index, stmt.name, local_type, stmt.name_pos)
+		if (stmt.is_static || stmt.is_thread_local) && stmt.name != "_" {
+			gi_static := register_static_local(c, index, stmt.name, local_type, stmt.name_pos, stmt.is_thread_local)
 			if static_global_init_from_expr(c, gi_static, stmt.expr, local_type) {
 				return new_stmt(c, .Block, stmt.pos), true
 			}
@@ -25574,6 +25622,7 @@ types.add_alias(&program.types, cd.name, tid)
 			type = t,
 			zero_initialized = gd.expr == nil,
 			is_const = gd.is_const,
+			is_thread_local = gd.is_thread_local,
 			pos = gd.pos,
 		})
 		register_global_index(&program, gd.name, glob_idx_top)
@@ -26228,14 +26277,15 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 			}
 		if parent_key != "" {
-				for vname_ps, gi_ps in parent_statics_registry[parent_key] {
+				src_ps2 := select_parent_statics(parent_key, apd.pos)
+				for vname_ps, gi_ps in src_ps2 {
 					idx_ps := len(c.procedure.locals)
 					append(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
 					scopes_declare(&c.scopes, vname_ps, idx_ps)
-					if c.static_globals == nil {
-						c.static_globals = make(map[int]int)
+					if c.procedure.static_globals == nil {
+						c.procedure.static_globals = make(map[int]int)
 					}
-					c.static_globals[idx_ps] = gi_ps
+					c.procedure.static_globals[idx_ps] = gi_ps
 				}
 			}
 		}
@@ -26458,6 +26508,10 @@ reset_checked_procedure_body :: proc(p: ^checked.Procedure) {
 	delete(p.stmts)
 	p.stmts = nil
 	resize(&p.locals, p.body_local_base)
+	if p.static_globals != nil {
+		delete(p.static_globals)
+		p.static_globals = nil
+	}
 }
 
 // Re-checks the bodies of the listed main-file procedures against an existing
@@ -26588,14 +26642,15 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 			}
 		}
 		if parent_key != "" {
-			for vname_ps, gi_ps in parent_statics_registry[parent_key] {
+			src_ps := select_parent_statics(parent_key, apd.pos)
+			for vname_ps, gi_ps in src_ps {
 				idx_ps := len(c.procedure.locals)
 				append(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
 				scopes_declare(&c.scopes, vname_ps, idx_ps)
-				if c.static_globals == nil {
-					c.static_globals = make(map[int]int)
+				if c.procedure.static_globals == nil {
+					c.procedure.static_globals = make(map[int]int)
 				}
-				c.static_globals[idx_ps] = gi_ps
+				c.procedure.static_globals[idx_ps] = gi_ps
 			}
 		}
 	}
