@@ -5538,6 +5538,38 @@ main :: proc() {
 	fmt.println(len(ds[0]))
 }'
 
+
+build_and_run_output f16_literals_conversions_and_arithmetic 0 $'   0 0\n8000 -0\n7c00 +Inf\nfc00 -Inf\n   1 5.9604645e-08\n7bff 65504\n7c01 NaN\nfe00 NaN\n3e00 3e00\nbc00 bc00\n2e66 2e66\n7bff 7bff\n   1    1\n   0    0\n7c00 7c00\n3.75 -0.75 3.375 0.6665039 -1.5\nfalse true false false false false false false false false\n1.5 2.25 1.5 1.5\n2.125 1.5 3.75 64511 31743\n3 -2 0.0999755859375 3 -4\n1.5 1.500' 'package main
+import "core:fmt"
+G: f16 = 1.5
+add16 :: proc(a, b: f16) -> f16 { return a + b }
+main :: proc() {
+	f16s := []f16{0h0000, 0h8000, 0h7c00, 0hfc00, 0h0001, 0h7bff, 0h7c01, 0hfe00}
+	for f in f16s {
+		fmt.printf("%4x %v\n", transmute(u16)f, f32(f))
+	}
+	vals := []f32{1.5, -1.0, 0.1, 65504.0, 5.9604645e-8, 1.0e-8, 3.4e38}
+	for v in vals {
+		h := f16(v)
+		fmt.printf("%4x %4x\n", transmute(u16)h, transmute(u16)f16(f32(h)))
+	}
+	a: f16 = 1.5
+	b: f16 = 2.25
+	nan := f16(0h7e00)
+	fmt.println(f32(a+b), f32(a-b), f32(a*b), f32(a/b), f32(-a))
+	fmt.println(nan == nan, nan != nan, nan < a, nan <= a, nan > a, nan >= a, a < nan, a <= nan, a > nan, a >= nan)
+	fmt.println(f32(min(a, b)), f32(max(a, b)), f32(min(a, nan)), f32(max(a, nan)))
+	c := f16(1.0)
+	c += f16(0.5)
+	c *= f16(3.0)
+	c -= f16(0.25)
+	c /= f16(2.0)
+	fmt.println(f32(c), f32(G), f32(add16(a, b)), transmute(u16)min(f16), transmute(u16)max(f16))
+	fmt.println(int(f16(3.0)), int(f16(-2.0)), f64(f16(0.1)), f16(3), f32(f16(-4)))
+	fmt.printf("%v %f\n", a, a)
+}
+'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

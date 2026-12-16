@@ -49,6 +49,8 @@ Expr :: struct {
 	int_value: u64,
 	int_hi: u64,
 	float_value: f64,
+	float_bits: u64,
+	float_ndigits: u8,
 	left: ^Expr,
 	right: ^Expr,
 	low: ^Expr,

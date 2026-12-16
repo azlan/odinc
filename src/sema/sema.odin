@@ -837,10 +837,10 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 	case "type_is_integer": return types.is_integer_kind(k)
 	case "type_is_unsigned": return types.is_unsigned_integer(tt, tid)
 	case "type_is_rune": return types.is_rune(tt, tid)
-	case "type_is_float": return k == .F32 || k == .F64
-	case "type_is_number", "type_is_numeric": return types.is_integer_kind(k) || k == .F32 || k == .F64
-	case "type_is_ordered": return types.is_integer_kind(k) || k == .F32 || k == .F64 || k == .String
-	case "type_is_ordered_numeric": return types.is_integer_kind(k) || k == .F32 || k == .F64
+	case "type_is_float": return (k == .F16 || k == .F32 || k == .F64)
+	case "type_is_number", "type_is_numeric": return types.is_integer_kind(k) || (k == .F16 || k == .F32 || k == .F64)
+	case "type_is_ordered": return types.is_integer_kind(k) || (k == .F16 || k == .F32 || k == .F64) || k == .String
+	case "type_is_ordered_numeric": return types.is_integer_kind(k) || (k == .F16 || k == .F32 || k == .F64)
 	case "type_is_pointer": return k == .Pointer
 	case "type_is_multi_pointer": return k == .Multi_Pointer
 	case "type_is_slice": return k == .Slice
@@ -2127,7 +2127,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				return {}, false
 			}
 			arg_kind := types.kind_of(env.tt, arg_val.type)
-			if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && !types.is_enum(env.tt, arg_val.type) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(env.tt, target_type))) {
+			if !types.is_integer_kind(arg_kind) && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && !types.is_enum(env.tt, arg_val.type) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(env.tt, target_type))) {
 				diag.add(env.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(env.tt, arg_val.type))
 				return {}, false
 			}
@@ -2140,7 +2140,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			if types.is_integer_kind(target_kind) {
 				converted: u64
 				converted_hi: u64 = 0
-				if arg_kind == .F32 || arg_kind == .F64 {
+				if (arg_kind == .F16 || arg_kind == .F32 || arg_kind == .F64) {
 					converted = u64(i64(arg_val.float_value))
 				} else {
 					converted = arg_val.int_value
@@ -2154,7 +2154,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				return Const_Value{type = target_type, int_value = wrap_int_value(env.tt, target_type, converted), int_hi = converted_hi}, true
 			}
 			value: f64
-			if arg_kind == .F32 || arg_kind == .F64 {
+			if (arg_kind == .F16 || arg_kind == .F32 || arg_kind == .F64) {
 				value = arg_val.float_value
 			} else if types.is_signed_integer(env.tt, arg_val.type) {
 				value = f64(i64(arg_val.int_value))
@@ -2162,6 +2162,11 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				value = f64(arg_val.int_value)
 			} else {
 				value = f64(i64(arg_val.int_value))
+			}
+			if target_kind == .F16 {
+				value = types.f16_bits_to_f64(types.f64_to_f16_bits(value))
+			} else if target_kind == .F32 {
+				value = f64(f32(value))
 			}
 			return Const_Value{type = target_type, float_value = value}, true
 		}
@@ -2493,16 +2498,16 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 		tk := types.kind_of(env.tt, target)
 		ak := types.kind_of(env.tt, operand.type)
 		if types.is_integer_kind(tk) {
-			if ak == .F32 || ak == .F64 {
+			if (ak == .F16 || ak == .F32 || ak == .F64) {
 				return Const_Value{type = target, int_value = wrap_int_value(env.tt, target, u64(i64(operand.float_value)))}, true
 			}
 			if types.is_integer_kind(ak) || ak == .Typeid {
 				return Const_Value{type = target, int_value = wrap_int_value(env.tt, target, operand.int_value)}, true
 			}
 		}
-		if tk == .F32 || tk == .F64 {
+		if (tk == .F16 || tk == .F32 || tk == .F64) {
 			fv: f64
-			if ak == .F32 || ak == .F64 {
+			if (ak == .F16 || ak == .F32 || ak == .F64) {
 				fv = operand.float_value
 			} else if types.is_integer_kind(ak) {
 				fv = f64(i64(operand.int_value))
@@ -2510,7 +2515,9 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 				diag.add(env.diags, e.pos, "cannot cast constant to %s", type_name(env.tt, target))
 				return {}, false
 			}
-			if tk == .F32 {
+			if tk == .F16 {
+				fv = types.f16_bits_to_f64(types.f64_to_f16_bits(fv))
+			} else if tk == .F32 {
 				fv = f64(f32(fv))
 			}
 			return Const_Value{type = target, float_value = fv}, true
@@ -2928,6 +2935,10 @@ read_const_value_at :: proc(tt: ^types.Table, type_id: types.ID, bytes: []u8, of
 	case .Bool:
 		if size < 1 { return {}, false }
 		return Const_Value{type = type_id, bool_value = bytes[off] != 0}, true
+	case .F16:
+		if size < 2 { return {}, false }
+		bits := u16(read_le_u64_sized(bytes, off, 2))
+		return Const_Value{type = type_id, float_value = types.f16_bits_to_f64(bits)}, true
 	case .F32:
 		if size < 4 { return {}, false }
 		bits := u32(read_le_u64_sized(bytes, off, 4))
@@ -2971,6 +2982,10 @@ write_const_value_bytes :: proc(tt: ^types.Table, dst: []u8, off: int, v: Const_
 	}
 	if k == .Bool {
 		dst[off] = 1 if v.bool_value else 0
+		return true
+	}
+	if k == .F16 {
+		write_le_int(dst, off, 2, u64(types.f64_to_f16_bits(v.float_value)))
 		return true
 	}
 	if k == .F32 {
@@ -3090,6 +3105,13 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 	case .Bool:
 		out.kind = .Bool_Literal
 		out.bool_value = bytes[off] != 0
+		return out
+	case .F16:
+		if off + 2 <= len(bytes) {
+			bits16 := u16(bytes[off]) | (u16(bytes[off+1]) << 8)
+			out.float_value = types.f16_bits_to_f64(bits16)
+		}
+		out.kind = .Float_Literal
 		return out
 	case .F32:
 		bits32: u32 = 0
@@ -3754,7 +3776,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		return true
 
-	case .F32, .F64:
+	case .F16, .F32, .F64:
 		val, val_ok := const_eval_expr(env, e, false)
 		if !val_ok {
 			return false
@@ -3768,7 +3790,10 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			diag.add(env.diags, e.pos, "cannot initialize %s field with value of type %s", type_name(env.tt, expected), type_name(env.tt, val.type))
 			return false
 		}
-		if kind == .F32 {
+		if kind == .F16 {
+			bits := types.f64_to_f16_bits(value)
+			write_le_int(dst, base, 2, u64(bits))
+		} else if kind == .F32 {
 			bits := transmute(u32)f32(value)
 			write_le_int(dst, base, 4, u64(bits))
 		} else {
@@ -4285,6 +4310,7 @@ Checker :: struct {
 	loop_depth: int,
 	loop_labels: [dynamic]string,
 	expected_type: types.ID,
+	expected_type_no_literal_coerce: bool,
 	break_labels: [dynamic]string,
 	break_depth: int,
 	ok: bool,
@@ -6147,7 +6173,7 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 			coerce_expr(c, checked_arg, types.CSTRING)
 		}
 		arg_kind := types.kind_of(&c.program.types, checked_arg.type)
-		if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr && arg_kind != .Multi_Pointer && arg_kind != .Procedure {
+		if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr && arg_kind != .Multi_Pointer && arg_kind != .Procedure {
 			diag.add(c.diags, arg.pos, "variadic argument %d has type %s; variadic arguments must be scalars or pointers", i + 1, type_name(&c.program.types, checked_arg.type))
 			return nil
 		}
@@ -8539,7 +8565,7 @@ fill_zero_value_expr :: proc(c: ^Checker, out: ^checked.Expr, tid: types.ID) {
 		}
 	case .Bool:
 		out.kind = .Bool_Literal
-	case .F32, .F64:
+	case .F16, .F32, .F64:
 		out.kind = .Float_Literal
 	case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr, .String, .Slice, .Any, .Union, .Dynamic, .Map:
 		out.kind = .Nil_Literal
@@ -8736,7 +8762,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			expr.type = want
 			return true
 		}
-		if (want == types.F32 || want == types.F64) && expr.int_value <= (u64(1) << 63) - 1 {
+		if (types.is_float(tt, want)) && expr.int_value <= (u64(1) << 63) - 1 {
 			expr.kind = .Float_Literal
 			expr.type = want
 			expr.float_value = f64(i64(expr.int_value))
@@ -8762,7 +8788,14 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = types.CSTRING
 		return true
 	}
-	if expr.kind == .Float_Literal && (expr.type == types.F32 || expr.type == types.F64) && (want == types.F32 || want == types.F64) {
+	if expr.kind == .Unary && expr.unary_op == .Neg && expr.left != nil && expr.left.kind == .Float_Literal && types.is_float(tt, want) {
+		if coerce_expr(c, expr.left, want) {
+			expr.type = want
+			return true
+		}
+		return false
+	}
+	if expr.kind == .Float_Literal && types.is_float(tt, want) {
 		expr.type = want
 		return true
 	}
@@ -9069,7 +9102,7 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 		out.callee = int(v.int_value)
 	} else {
 		switch v.type {
-		case types.F32, types.F64:
+		case types.F16, types.F32, types.F64:
 			out.kind = .Float_Literal
 			out.float_value = v.float_value
 		case types.BOOL:
@@ -9159,6 +9192,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.type = types.F64
 		out.pos = e.pos
 		out.float_value = e.float_value
+		out.float_bits = e.float_bits
+		out.float_ndigits = e.float_ndigits
 		return out
 
 	case .Char_Literal:
@@ -9606,7 +9641,10 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		if !target_ok {
 			return nil
 		}
+		saved_exp_cast := c.expected_type
+		c.expected_type = types.INVALID
 		operand := check_expr(c, e.left, false)
+		c.expected_type = saved_exp_cast
 		if operand == nil {
 			return nil
 		}
@@ -9636,9 +9674,9 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			return out
 		}
 		valid_cast_kind := proc(k: types.Kind) -> bool {
-			return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .String || k == .Slice
+			return types.is_integer_kind(k) || k == .Bool || (k == .F16 || k == .F32 || k == .F64) || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .String || k == .Slice
 		}
-		if (types.is_integer_kind(ak) || ak == .F32 || ak == .F64) && (types.is_integer_kind(tk) || tk == .F32 || tk == .F64) {
+		if (types.is_integer_kind(ak) || (ak == .F16 || ak == .F32 || ak == .F64)) && (types.is_integer_kind(tk) || (tk == .F16 || tk == .F32 || tk == .F64)) {
 			out := new_expr(c)
 			out.kind = .Conversion
 			out.type = target
@@ -9898,7 +9936,7 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			_, cv_ok := checked_const_int_value(expr)
 			return cv_ok
 		}
-		if saved_exp_bin != types.INVALID && types.is_integer(&c.program.types, saved_exp_bin) && is_int_literal_like(c, left) && is_int_literal_like(c, right) {
+		if saved_exp_bin != types.INVALID && !c.expected_type_no_literal_coerce && types.is_integer(&c.program.types, saved_exp_bin) && is_int_literal_like(c, left) && is_int_literal_like(c, right) {
 			if coerce_expr(c, left, saved_exp_bin) {
 				if coerce_expr(c, right, saved_exp_bin) {
 					// Both operands now share the contextual integer type.
@@ -9961,9 +9999,12 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			}
 		}
 		// Literals coerce to the float type of the other operand.
-		if types.is_float(&c.program.types, left.type) && (right.kind == .Int_Literal || right.kind == .Float_Literal) {
+		is_neg_float_lit :: proc(ex: ^checked.Expr) -> bool {
+			return ex.kind == .Unary && ex.unary_op == .Neg && ex.left != nil && ex.left.kind == .Float_Literal
+		}
+		if types.is_float(&c.program.types, left.type) && (right.kind == .Int_Literal || right.kind == .Float_Literal || is_neg_float_lit(right)) {
 			coerce_expr(c, right, left.type)
-		} else if types.is_float(&c.program.types, right.type) && (left.kind == .Int_Literal || left.kind == .Float_Literal) {
+		} else if types.is_float(&c.program.types, right.type) && (left.kind == .Int_Literal || left.kind == .Float_Literal || is_neg_float_lit(left)) {
 			coerce_expr(c, left, right.type)
 		}
 		if right.kind == .Set_Literal && types.kind_of(&c.program.types, left.type) == .Bit_Set && (len(right.args) == 0 || types.bitset_elem(&c.program.types, left.type) == types.bitset_elem(&c.program.types, right.type)) {
@@ -10179,7 +10220,7 @@ diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.p
 				if left.type != right.type && left_kind == .Procedure && types.kind_of(&c.program.types, right.type) == .Procedure {
 					coerce_expr(c, right, left.type)
 				}
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && left_kind != .F32 && left_kind != .F64 && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && (left_kind != .F16 && left_kind != .F32 && left_kind != .F64) && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256) {
 diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -12749,7 +12790,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
 			valid_k := proc(k: types.Kind) -> bool {
-				return types.is_integer_kind(k) || k == .Bool || k == .F32 || k == .F64 || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .Struct || k == .Union || k == .Dynamic || k == .Any || k == .Map || k == .Bit_Set || k == .Complex64 || k == .Complex128 || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
+				return types.is_integer_kind(k) || k == .Bool || (k == .F16 || k == .F32 || k == .F64) || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .Struct || k == .Union || k == .Dynamic || k == .Any || k == .Map || k == .Bit_Set || k == .Complex64 || k == .Complex128 || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
 			}
 			if !valid_k(ak) || !valid_k(tk) {
 				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
@@ -12758,7 +12799,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			if types.size_of(&c.program.types, arg.type) != types.size_of(&c.program.types, target) && ak != .Map && tk != .Map {
 				an := type_name(&c.program.types, arg.type)
 				tn := type_name(&c.program.types, target)
-				is_f16_patt := (types.size_of(&c.program.types, arg.type) == 2 || types.size_of(&c.program.types, target) == 2) && (ak == .F32 || ak == .F64 || tk == .F32 || tk == .F64)
+				is_f16_patt := (types.size_of(&c.program.types, arg.type) == 2 || types.size_of(&c.program.types, target) == 2) && ((ak == .F16 || ak == .F32 || ak == .F64) || (tk == .F16 || tk == .F32 || tk == .F64))
 				if !is_f16_patt && !strings_contains(an, "float16") && !strings_contains(tn, "float16") && !strings_contains(an, "f16") && !strings_contains(tn, "f16") && !types.is_distinct(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, target) {
 diag.add(c.diags, e.pos, "'transmute' requires source and destination types of the same size, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
 					return nil
@@ -14250,9 +14291,16 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 						out_mm.bool_value = is_max_mm
 						return out_mm
 					}
-					if tk_mm == .F32 || tk_mm == .F64 {
+					if (tk_mm == .F16 || tk_mm == .F32 || tk_mm == .F64) {
 						out_mm.kind = .Float_Literal
-						fv: f64 = 3.4028235e38 if tk_mm == .F32 else 1.7976931348623157e308
+						fv: f64
+						if tk_mm == .F16 {
+							fv = 65504.0
+						} else if tk_mm == .F32 {
+							fv = 3.4028235e38
+						} else {
+							fv = 1.7976931348623157e308
+						}
 						out_mm.float_value = fv if is_max_mm else -fv
 						return out_mm
 					}
@@ -14364,7 +14412,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				}
 			}
 			fk := types.kind_of(&c.program.types, first.type)
-			if !types.is_integer_kind(fk) && fk != .F32 && fk != .F64 {
+			if !types.is_integer_kind(fk) && (fk != .F16 && fk != .F32 && fk != .F64) {
 				diag.add(c.diags, e.args[0].pos, "'%s' requires numeric arguments, got %s", e.name, type_name(&c.program.types, first.type))
 				return nil
 			}
@@ -14831,9 +14879,12 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					return nil
 				}
 				saved_exp_conv := c.expected_type
+				saved_no_lit_conv := c.expected_type_no_literal_coerce
 				c.expected_type = target_type
+				c.expected_type_no_literal_coerce = true
 				arg := check_expr(c, e.args[0], false)
 				c.expected_type = saved_exp_conv
+				c.expected_type_no_literal_coerce = saved_no_lit_conv
 				if arg == nil {
 					return nil
 				}
@@ -14919,7 +14970,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					out.left = arg
 					return out
 				}
-				if !types.is_integer_kind(arg_kind) && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Simd && types.kind_of(&c.program.types, target_type) == .Simd) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && !(types.is_distinct(&c.program.types, target_type) && types.elem_of(&c.program.types, target_type) == arg.type) && arg.type != target_type {
+				if !types.is_integer_kind(arg_kind) && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Simd && types.kind_of(&c.program.types, target_type) == .Simd) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && !(types.is_distinct(&c.program.types, target_type) && types.elem_of(&c.program.types, target_type) == arg.type) && arg.type != target_type {
 diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -15202,7 +15253,7 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 				coerce_expr(c, checked_arg, types.CSTRING)
 			}
 			arg_kind := types.kind_of(&c.program.types, checked_arg.type)
-			if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && arg_kind != .F32 && arg_kind != .F64 && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr {
+			if !types.is_integer_kind(arg_kind) && arg_kind != .Bool && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr {
 				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s; variadic arguments must be scalars or pointers", ai + 1, e.name, type_name(&c.program.types, checked_arg.type))
 				return nil
 			}
@@ -17293,7 +17344,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			tag_type = tag.type
 			tag_kind := types.kind_of(&c.program.types, tag_type)
-			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && tag_kind != .F32 && tag_kind != .F64 && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid && tag_kind != .Bit_Set && tag_kind != .Union && tag_kind != .Procedure && tag_kind != .Pointer && tag_kind != .Multi_Pointer && tag_kind != .Rawptr {
+			if !types.is_integer_kind(tag_kind) && tag_kind != .Bool && (tag_kind != .F16 && tag_kind != .F32 && tag_kind != .F64) && tag_kind != .String && tag_kind != .CString && tag_kind != .Typeid && tag_kind != .Bit_Set && tag_kind != .Union && tag_kind != .Procedure && tag_kind != .Pointer && tag_kind != .Multi_Pointer && tag_kind != .Rawptr {
 diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or string, got %s", type_name(&c.program.types, tag_type))
 				return nil, false
 			}
@@ -19586,7 +19637,7 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
-		} else if (declared == types.F32 || declared == types.F64) && (val.type == types.INT || val.type == types.F32 || val.type == types.F64) {
+		} else if (declared == types.F16 || declared == types.F32 || declared == types.F64) && (val.type == types.INT || val.type == types.F16 || val.type == types.F32 || val.type == types.F64) {
 			if val.type == types.INT && val.int_wide {
 				diag.add(diags, gd.pos, "integer literal is out of range for 'int'")
 				global_valid = false
@@ -19851,7 +19902,6 @@ types.add_alias(&program.types, cd.name, tid)
 		if !check_named_return_defaults(&c) {
 			c.ok = false
 		}
-
 		for &ast_stmt in apd.body {
 			cs, cs_ok := check_stmt(&c, ast_stmt)
 			c.procedure = &program.procs[proc_index_of_apd[i]]

@@ -39,7 +39,7 @@ RUNE :: ID(38)
 F16 :: ID(39)
 FIRST_DYNAMIC :: ID(24)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256 }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256, F16 }
 
 Anon_Enum_Member :: struct {
 	name: string,
@@ -258,7 +258,7 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .Quaternion256, size = 32, align = 8, elem = F64, name = "quaternion256"})
 	append(&t.infos, Info{kind = .I32, size = 4, align = 4, elem = I32, name = "rune", is_rune = true})
 	register_named_type(t, "rune", RUNE)
-	append(&t.infos, Info{kind = .F32, size = 2, align = 2, elem = F32, name = "f16"})
+	append(&t.infos, Info{kind = .F16, size = 2, align = 2, name = "f16"})
 	register_named_type(t, "f16", F16)
 	add_endian_type :: proc(t2: ^Table, name: string, underlying: ID, endian: u8) {
 		uinfo := info_of(t2, underlying)
@@ -479,8 +479,82 @@ is_complex :: proc(t: ^Table, id: ID) -> bool {
 
 is_float :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .F32 || k == .F64
+	return k == .F16 || k == .F32 || k == .F64
 }
+f16_bits_to_f32_bits :: proc(h: u16) -> u32 {
+	sign := u32(h & 0x8000) << 16
+	exp := u32((h >> 10) & 0x1F)
+	mant := u32(h & 0x3FF)
+	if exp == 0 {
+		if mant == 0 {
+			return sign
+		}
+		e := i32(-14)
+		for (mant & 0x400) == 0 {
+			mant <<= 1
+			e -= 1
+		}
+		mant &= 0x3FF
+		return sign | (u32(e + 127) << 23) | (mant << 13)
+	}
+	if exp == 31 {
+		return sign | 0x7F800000 | (mant << 13)
+	}
+	return sign | ((exp + 112) << 23) | (mant << 13)
+}
+
+f32_bits_to_f16_bits :: proc(bits: u32) -> u16 {
+	sign := u16((bits >> 16) & 0x8000)
+	exp := i32((bits >> 23) & 0xFF)
+	mant := bits & 0x7FFFFF
+	if exp == 255 {
+		hm_nan := u16(mant >> 13)
+		if mant != 0 && hm_nan == 0 {
+			hm_nan = 1
+		}
+		return sign | 0x7C00 | hm_nan
+	}
+	if exp == 0 {
+		return sign
+	}
+	ne := exp - 112
+	if ne >= 31 {
+		return sign | 0x7C00
+	}
+	if ne <= 0 {
+		shift := i32(14) - ne
+		if shift > 24 {
+			return sign
+		}
+		full := mant | 0x800000
+		mask := (u32(1) << uint(shift)) - 1
+		half_way := u32(1) << uint(shift - 1)
+		rem := full & mask
+		out := full >> uint(shift)
+		if rem > half_way || (rem == half_way && (out & 1) != 0) {
+			out += 1
+		}
+		return sign | u16(out)
+	}
+	hm := (mant + 0xFFF + ((mant >> 13) & 1)) >> 13
+	if hm >= 0x400 {
+		hm = 0
+		ne += 1
+		if ne >= 31 {
+			return sign | 0x7C00
+		}
+	}
+	return sign | u16(ne << 10) | u16(hm)
+}
+
+f64_to_f16_bits :: proc(v: f64) -> u16 {
+	return f32_bits_to_f16_bits(transmute(u32)f32(v))
+}
+
+f16_bits_to_f64 :: proc(h: u16) -> f64 {
+	return f64(transmute(f32)f16_bits_to_f32_bits(h))
+}
+
 
 find_runtime_context :: proc(t: ^Table) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {

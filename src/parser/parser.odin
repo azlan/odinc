@@ -6649,6 +6649,8 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.kind = .Float_Literal
 			node.pos = tok.pos
 			node.float_value = tok.float_value
+			node.float_bits = tok.float_bits
+			node.float_ndigits = tok.float_ndigits
 		}
 		return node, true
 

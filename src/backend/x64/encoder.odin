@@ -643,6 +643,11 @@ and_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 4, dst, imm)
 }
 
+@(private)
+cmp_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_alu_r64_imm32(e, 7, dst, imm)
+}
+
 movups_xmm_m128 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) {
 	emit_sse_mem(e, 0, 0x10, u8(dst), base, disp, false)
 }

@@ -109,6 +109,8 @@ Token :: struct {
 	int_value: u64,
 	int_hi: u64,
 	float_value: f64,
+	float_bits: u64,
+	float_ndigits: u8,
 }
 
 token_kind_name :: proc(kind: Token_Kind) -> string {
@@ -689,7 +691,7 @@ scan_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 scan_number :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 
-	// 0h... hex-float bit-pattern literals (8 hex digits = f32 bits, 16 = f64).
+	// 0h... hex-float bit-pattern literals (4 hex digits = f16 bits, 8 = f32, 16 = f64).
 	if text[l.pos] == '0' && l.pos + 1 < len(text) && text[l.pos + 1] == 'h' {
 		start_pos := l.pos
 		l.pos += 2
@@ -709,12 +711,36 @@ scan_number :: proc(l: ^Lexer) -> Token #no_bounds_check {
 			l.pos += 1
 		}
 		fv: f64
-		if ndigits <= 8 {
+		if ndigits <= 4 {
+			h := u16(bits)
+			sign := (u32(h & 0x8000) << 16)
+			exp := u32((h >> 10) & 0x1F)
+			mant := u32(h & 0x3FF)
+			f32bits: u32
+			if exp == 0 {
+				if mant == 0 {
+					f32bits = sign
+				} else {
+					e := i32(-14)
+					for (mant & 0x400) == 0 {
+						mant <<= 1
+						e -= 1
+					}
+					mant &= 0x3FF
+					f32bits = sign | (u32(e + 127) << 23) | (mant << 13)
+				}
+			} else if exp == 31 {
+				f32bits = sign | 0x7F800000 | (mant << 13)
+			} else {
+				f32bits = sign | ((exp + 112) << 23) | (mant << 13)
+			}
+			fv = f64(transmute(f32)f32bits)
+		} else if ndigits <= 8 {
 			fv = f64(transmute(f32)u32(bits))
 		} else {
 			fv = transmute(f64)bits
 		}
-		return Token{kind = .Float_Lit, pos = start_pos, end = l.pos, float_value = fv}
+		return Token{kind = .Float_Lit, pos = start_pos, end = l.pos, float_value = fv, float_bits = bits, float_ndigits = u8(ndigits)}
 	}
 
 	// Hex, octal and binary prefixes are always integer literals.
