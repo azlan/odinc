@@ -2231,6 +2231,10 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	if types.kind_of(&p.m.program.types, stype) == .Pointer {
 		stype = types.elem_of(&p.m.program.types, stype)
 	}
+	for types.is_distinct(&p.m.program.types, stype) {
+		stype = types.elem_of(&p.m.program.types, stype)
+	}
+	stype_size := types.size_of(&p.m.program.types, stype)
 	info := types.info_of(&p.m.program.types, stype)
 	if stype == types.ANY {
 		temp_off_any := alloc_temp(p, 16)
@@ -2251,13 +2255,13 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_any))
 		return
 	}
-	temp_off := alloc_temp(p, info.size)
+	temp_off := alloc_temp(p, stype_size)
 	data := types.struct_data(&p.m.program.types, stype)
 	// Zero the whole rounded allocation first so omitted keyed fields are
 	// initialized and padding bytes stay deterministic.
 	lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 	xor_r32_r32(e, .RAX, .RAX)
-	rounded := align8(info.size)
+	rounded := align8(stype_size)
 	for off := 0; off < rounded; off += 8 {
 		mov_m64_r64(e, .RCX, i32(off), .RAX)
 	}
@@ -2290,11 +2294,16 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 @(private)
 emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
-	info := types.info_of(&p.m.program.types, expr.type)
+	lit_type := expr.type
+	for types.is_distinct(&p.m.program.types, lit_type) {
+		lit_type = types.elem_of(&p.m.program.types, lit_type)
+	}
+	info := types.info_of(&p.m.program.types, lit_type)
 	elem_type := info.elem
 	elem_size := types.size_of(&p.m.program.types, elem_type)
-	temp_off := alloc_temp(p, info.size)
-	emit_zero_bytes_at_rbp(p, -i32(temp_off), info.size)
+	lit_size := types.size_of(&p.m.program.types, expr.type)
+	temp_off := alloc_temp(p, lit_size)
+	emit_zero_bytes_at_rbp(p, -i32(temp_off), lit_size)
 	for arg, i in expr.args {
 		if arg == nil {
 			continue
@@ -8451,12 +8460,11 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	defer delete(local_offsets)
 	frame_used := 0
 	for &local, i in pd.locals {
-		info := types.info_of(&m.program.types, local.type)
-		alignment := info.align
+		alignment := types.align_of(&m.program.types, local.type)
 		if alignment < 8 {
 			alignment = 8
 		}
-		alloc_size := align8(info.size)
+		alloc_size := align8(types.size_of(&m.program.types, local.type))
 		if alloc_size < 8 {
 			alloc_size = 8
 		}

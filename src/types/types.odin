@@ -889,7 +889,7 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int) -> ID {
 	}
 	size := (nbits + 7) / 8
 	if size < 1 {
-		size = info_of(t, elem).size
+		size = size_of(t, elem)
 	}
 	einfo := info_of(t, elem)
 	append(&t.infos, Info{
@@ -940,7 +940,7 @@ add_simd :: proc(t: ^Table, elem: ID, lanes: int) -> ID {
 	if id, ok := t.simd_ids[skey]; ok {
 		return id
 	}
-	size := info_of(t, elem).size * lanes
+	size := size_of(t, elem) * lanes
 	append(&t.infos, Info{
 		kind = .Simd,
 		size = size,
@@ -958,7 +958,7 @@ add_named_simd :: proc(t: ^Table, name: string, elem: ID, lanes: int) -> ID {
 	name_copy := make([]u8, len(name))
 	copy(name_copy, name)
 	owned_name := string(name_copy)
-	size := info_of(t, elem).size * lanes
+	size := size_of(t, elem) * lanes
 	append(&t.infos, Info{
 		kind = .Simd,
 		size = size,

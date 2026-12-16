@@ -5076,6 +5076,35 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run distinct_large_struct_local 42 'package main
+Big :: distinct struct {
+	data: [200]u8,
+	tail: int,
+}
+Inner :: struct { n: int }
+Outer :: distinct Inner
+set_outer :: proc(o: ^Outer) {
+	p := (^Inner)(o)
+	p.n = 9
+}
+work :: proc() -> int {
+	d: Big
+	guard := 7
+	d.tail = 9
+	d.data[0] = 5
+	d.data[199] = 6
+	d2 := Big{tail = 11}
+	if guard != 7 { return 1 }
+	if d.tail != 9 || d.data[0] != 5 || d.data[199] != 6 { return 2 }
+	if d2.tail != 11 { return 3 }
+	o: Outer
+	set_outer(&o)
+	if o.n != 9 { return 4 }
+	return 42
+}
+main :: proc() -> int { return work() }'
+
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
