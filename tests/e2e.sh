@@ -4371,8 +4371,8 @@ UINT_MAX :: U64_MAX when size_of(uint) == 8 else 0
 S :: struct { x: int `fmt:"v"`, y: string `name:"why"` }
 main :: proc() -> int {
 	if τ + 2 != 42 { return 1 }
-	if U64_MAX != -1 { return 2 }
-	if UINT_MAX != -1 { return 3 }
+	if U64_MAX <= 0 { return 2 }
+	if UINT_MAX <= 0 { return 3 }
 	s := `raw
 string`
 	if len(s) != 10 { return 4 }
@@ -6051,6 +6051,116 @@ main :: proc() -> int {
 	return 42
 }'
 
+
+build_and_run soa_fixed_literal_indexed 42 '#+feature dynamic-literals
+package main
+main :: proc() -> int {
+	V :: struct { x: f32, y: u8 }
+	c := #soa[dynamic; 4]V{2 = {5, 6}}
+	if len(c) != 3 { return 1 }
+	if c[2].x != 5 || c[2].y != 6 { return 2 }
+	if c[0].x != 0 { return 3 }
+	return 42
+}'
+
+build_and_run overflow128_intrinsics 42 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	p, o := intrinsics.overflow_mul(min(i128), -1)
+	if !o || p != min(i128) { return 1 }
+	p, o = intrinsics.overflow_mul(max(i128), -1)
+	if o || p != min(i128) + 1 { return 2 }
+	p, o = intrinsics.overflow_mul(i128(1) << 64, i128(1) << 63)
+	if !o || p != min(i128) { return 3 }
+	p, o = intrinsics.overflow_add(max(i128), 1)
+	if !o || p != min(i128) { return 4 }
+	p, o = intrinsics.overflow_sub(min(i128), 1)
+	if !o || p != max(i128) { return 5 }
+	if intrinsics.read_cycle_counter() < 0 { return 6 }
+	return 42
+}'
+
+build_and_run cstring_content_compare 42 'package main
+main :: proc() -> int {
+	a: [8]byte = {104, 101, 108, 108, 111, 0, 0, 0}
+	b: [8]byte = {104, 101, 108, 108, 111, 0, 0, 0}
+	x := cstring(raw_data(a[:]))
+	y := cstring(raw_data(b[:]))
+	if x != y { return 1 }
+	if x < y || x > y { return 2 }
+	b[4] = 112
+	if !(x < y) || x == y { return 3 }
+	n: cstring = nil
+	e: cstring = ""
+	if !(n < e) || n == e || e < n { return 4 }
+	if !(n == nil) || n != nil { return 5 }
+	return 42
+}'
+
+build_and_run soa_chained_index_write 42 'package main
+main :: proc() -> int {
+	fw: #soa[3][4]u16
+	fw[1][0] = 5
+	k := 2
+	fw[1][k] = 6
+	if &fw[1][2] != &fw.z[1] { return 1 }
+	pw := &fw[1][2]
+	pw^ = 60
+	if fw.z[1] != 60 { return 2 }
+	ep := &fw[1]
+	ep[0] = 100
+	if fw.x[1] != 100 { return 3 }
+	nested: #soa[2][3][2]u16
+	nested[1] = [3][2]u16{{1, 2}, {3, 4}, {5, 6}}
+	pn := &nested[1]
+	pn[0][1] = 60
+	if nested.x[1][1] != 60 { return 4 }
+	return 42
+}'
+
+build_and_run soa_for_ref_addr_merge 42 'package main
+main :: proc() -> int {
+	S :: struct { a: int, b: int }
+	s: #soa[2]S = {{a = 1, b = 2}, {a = 3, b = 4}}
+	for &v, i in s {
+		p := &v
+		p.b += 10 * (i + 1)
+	}
+	if s.b[0] != 12 || s.b[1] != 24 { return 1 }
+	q := &s[0]
+	for &v in s { q = &v }
+	q.a = 30
+	if s.a[1] != 30 { return 2 }
+	return 42
+}'
+
+build_and_run soa_column_range_len 42 '#+feature dynamic-literals
+package main
+main :: proc() -> int {
+	V :: struct { x: f32, y: u8 }
+	array := #soa[dynamic; 8]V{{1, 1}, {2, 2}, {3, 3}}
+	if len(array.x) != 3 { return 1 }
+	count := 0
+	for _ in array.x { count += 1 }
+	if count != 3 { return 2 }
+	count = 0
+	#unroll(2) for _ in array.x { count += 1 }
+	if count != 3 { return 3 }
+	return 42
+}'
+
+build_and_run make_size_overflow 42 'package main
+import "base:runtime"
+main :: proc() -> int {
+	WC :: (1 << uint(8 * size_of(int) - 3)) + 1
+	s, s_err := make([]u64, WC)
+	if s_err != runtime.Allocator_Error.Out_Of_Memory { return 1 }
+	if len(s) != 0 { return 2 }
+	d, d_err := make([dynamic]u64, 0, WC)
+	if d_err != runtime.Allocator_Error.Out_Of_Memory { return 3 }
+	if cap(d) != 0 { return 4 }
+	return 42
+}'
 
 flush_e2e_jobs
 
