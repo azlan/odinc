@@ -2092,11 +2092,19 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 			delete(fields)
 			return nil, 0, false
 		}
+		field_tag := ""
 		if peek(p).kind == .String_Lit {
-			advance(p) // struct field tag
+			tag_tok := advance(p)
+			tag_bytes, tag_ok := decode_string_literal(p, file, tag_tok)
+			if !tag_ok {
+				delete(names)
+				delete(fields)
+				return nil, 0, false
+			}
+			field_tag = string(tag_bytes)
 		}
 		for nt in names {
-			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, type_expr = te, is_using = using_field})
+			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, tag = field_tag, type_expr = te, is_using = using_field})
 		}
 		delete(names)
 		if peek(p).kind == .Comma {

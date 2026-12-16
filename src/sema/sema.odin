@@ -5371,7 +5371,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			field_offset = offset
 			offset += info_size
 		}
-		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using})
+		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, tag = field.tag})
 	}
 
 	size := align_up_int(raw_size if sd.is_raw_union else offset, max_align)
@@ -5819,7 +5819,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			offset += finfo_size
 		}
 		data = types.struct_data(tt, id)
-		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using})
+		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, tag = field.tag})
 	}
 	resize(&tt.subst_names, saved_names_len)
 	resize(&tt.subst_ids, saved_ids_len)
@@ -6813,7 +6813,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				offset += finfo_size
 			}
 			data = types.struct_data(tt, id)
-			append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using})
+			append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, tag = field.tag})
 		}
 		if !ok {
 			return types.INVALID, false
@@ -16204,7 +16204,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			struct_ids[i] = types.INVALID
 			gfields := make([]types.Generic_Field, len(sd.fields))
 			for f, fi in sd.fields {
-				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using}
+				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using, tag = f.tag}
 			}
 			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
 			continue

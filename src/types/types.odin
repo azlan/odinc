@@ -70,6 +70,7 @@ Field :: struct {
 	type: ID,
 	offset: int,
 	is_using: bool,
+	tag: string,
 }
 
 Proc_Data :: struct {
@@ -104,6 +105,7 @@ Generic_Field :: struct {
 	name: string,
 	type_expr: ^ast.Type_Expr,
 	is_using: bool,
+	tag: string,
 }
 
 Generic_Struct_Info :: struct {

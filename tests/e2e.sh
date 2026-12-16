@@ -5018,6 +5018,21 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run distinct_string_indexing 42 'package main
+Tag :: distinct string
+main :: proc() -> int {
+	t: Tag = `json:"aa"`
+	if len(t) != 9 { return 1 }
+	if t[0] != 106 || t[1] != 115 || t[4] != 58 || t[5] != 34 { return 2 }
+	for i in 0 ..< len(t) {
+		if i == 4 && t[i] != 58 { return 3 }
+		if i == 5 && t[i] != 34 { return 4 }
+	}
+	s := t[4:6]
+	if s != ":\"" { return 5 }
+	return 42
+}'
+
 
 flush_e2e_jobs
 

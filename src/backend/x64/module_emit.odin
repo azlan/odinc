@@ -1987,6 +1987,9 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		if types.kind_of(&p.m.program.types, arr_type) == .Pointer {
 			arr_type = types.elem_of(&p.m.program.types, arr_type)
 		}
+		for types.is_distinct(&p.m.program.types, arr_type) {
+			arr_type = types.elem_of(&p.m.program.types, arr_type)
+		}
 		arr_info := types.info_of(&p.m.program.types, arr_type)
 		elem_size := types.size_of(&p.m.program.types, arr_info.elem)
 		// Array values evaluate to their base address; string/slice values to their
@@ -2341,8 +2344,14 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	temp_off := alloc_temp(p, 16)
 	stride := 1
 
+	slice_base_ty := expr.left.type
+	for types.is_distinct(tt, slice_base_ty) {
+		slice_base_ty = types.elem_of(tt, slice_base_ty)
+	}
 	if base_kind == .Pointer && types.kind_of(tt, types.elem_of(tt, expr.left.type)) == .Array {
-		info := types.info_of(tt, types.elem_of(tt, expr.left.type))
+		ptr_elem_sl := types.elem_of(tt, expr.left.type)
+		for types.is_distinct(tt, ptr_elem_sl) { ptr_elem_sl = types.elem_of(tt, ptr_elem_sl) }
+		info := types.info_of(tt, ptr_elem_sl)
 		stride = types.size_of(tt, info.elem)
 		emit_expr(p, expr.left)
 		mov_r64_r64(e, .RCX, .RAX)
@@ -2351,7 +2360,7 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		mov_r64_imm64(e, .RCX, u64(info.array_len))
 		mov_m64_r64(e, .RAX, 8, .RCX)
 	} else if base_kind == .Array {
-		info := types.info_of(tt, expr.left.type)
+		info := types.info_of(tt, slice_base_ty)
 		stride = types.size_of(tt, info.elem)
 		emit_expr(p, expr.left)
 		mov_r64_r64(e, .RCX, .RAX)
@@ -2377,7 +2386,7 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		mov_m64_r64(e, .RAX, 8, .RCX)
 	} else {
 		if base_kind == .Slice || base_kind == .Dynamic {
-			stride = types.size_of(tt, types.elem_of(tt, expr.left.type))
+			stride = types.size_of(tt, types.elem_of(tt, slice_base_ty))
 		}
 		emit_expr(p, expr.left) // address of string/slice header
 		mov_r64_m64(e, .RCX, .RAX, 0)
@@ -8984,12 +8993,56 @@ ti_put_uint_le :: proc(data: []u8, at, width: int, val: u64) {
 }
 
 @(private)
-ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID) -> int {
-	if existing, found := m.ti_offsets[tid]; found {
-		return existing
+ti_display_type_name :: proc(full: string) -> string {
+	s := full
+	if len(s) >= 5 && s[:5] == "__pkg" {
+		for i in 5 ..< len(s) {
+			if s[i] == '$' {
+				s = s[i + 1:]
+				break
+			}
+		}
+	}
+	for i in 0 ..< len(s) {
+		if s[i] == '$' && i > 0 {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+@(private)
+ti_is_named_aggregate :: proc(tt: ^types.Table, tid: types.ID) -> bool {
+	if types.is_distinct(tt, tid) {
+		return false
+	}
+	is_aggregate := types.kind_of(tt, tid) == .Struct || types.kind_of(tt, tid) == .Union || types.is_enum(tt, tid)
+	if !is_aggregate {
+		return false
+	}
+	nm := ti_display_type_name(types.name_of(tt, tid))
+	if len(nm) >= 5 && nm[:5] == "anon_" {
+		return false
+	}
+	return len(nm) > 0
+}
+
+@(private)
+ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_base: bool = false) -> int {
+	if !force_base {
+		if existing, found := m.ti_offsets[tid]; found {
+			return existing
+		}
 	}
 	tt := &m.program.types
 	variant_id := ti_variant_struct(tt, tid)
+	is_distinct_named := types.is_distinct(tt, tid)
+	is_named_agg := !is_distinct_named && !force_base && ti_is_named_aggregate(tt, tid)
+	if is_named_agg {
+		if nid := types.find_by_suffix(tt, "$Type_Info_Named"); nid != types.INVALID {
+			variant_id = nid
+		}
+	}
 	if variant_id == types.INVALID {
 		return -1
 	}
@@ -8998,11 +9051,15 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID) -> int 
 	if blob_size < 48 {
 		// Variant structs embed the 48-byte Type_Info header; anything
 		// smaller has a broken layout and cannot hold header fields.
-		m.ti_offsets[tid] = -1
+		if !force_base {
+			m.ti_offsets[tid] = -1
+		}
 		return -1
 	}
 	off := ti_alloc_data(m, blob_size, blob_align)
-	m.ti_offsets[tid] = off
+	if !force_base {
+		m.ti_offsets[tid] = off
+	}
 	// Header fields.
 	put_field_u64 :: proc(m2: ^Module_Builder, base: int, struct_id: types.ID, name: string, v: u64) {
 		foff := ti_field_off(&m2.program.types, struct_id, name)
@@ -9041,8 +9098,8 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID) -> int 
 		return ti_alloc(m2, tid2, ti_struct2)
 	}
 	eff_tid := tid
-	is_named := types.is_distinct(tt, tid)
-	if is_named {
+	is_named := is_distinct_named || is_named_agg
+	if is_distinct_named {
 		eff_tid = types.elem_of(tt, tid)
 	}
 	put_field_u64(m, off, ti_struct, "size", u64(types.size_of(tt, tid)))
@@ -9080,16 +9137,15 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID) -> int 
 		}
 	}
 	if is_named {
-		put_field_ptr(m, off, variant_id, "base", ti_off_of(m, eff_tid, ti_struct))
+		base_off := -1
+		if is_named_agg {
+			base_off = ti_alloc(m, tid, ti_struct, true)
+		} else {
+			base_off = ti_off_of(m, eff_tid, ti_struct)
+		}
+		put_field_ptr(m, off, variant_id, "base", base_off)
 		if foff := ti_field_off(tt, variant_id, "name"); foff >= 0 {
-			full_name := types.name_of(tt, tid)
-			short_name := full_name
-			for ci := len(full_name) - 1; ci >= 0; ci -= 1 {
-				if full_name[ci] == '$' {
-					short_name = full_name[ci + 1:]
-					break
-				}
-			}
+			short_name := ti_display_type_name(types.name_of(tt, tid))
 			str_off := len(m.data)
 			for b in short_name {
 				append(&m.data, u8(b))
@@ -9206,6 +9262,13 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID) -> int 
 			}
 			ti_put_slice(m, names_off + fi * 16, str_off, len(f.name))
 			ti_put_u64(m.data[:], offsets_off + fi * 8, u64(f.offset))
+			if len(f.tag) > 0 {
+				tag_off := len(m.data)
+				for b in f.tag {
+					append(&m.data, u8(b))
+				}
+				ti_put_slice(m, tags_off + fi * 16, tag_off, len(f.tag))
+			}
 			if f.is_using {
 				m.data[flags_off + fi] = 1
 			}
