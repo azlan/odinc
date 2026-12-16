@@ -5,7 +5,7 @@ Binary_Op :: enum u8 { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt
 Assign_Op :: enum u8 { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }
 Expr_Kind :: enum u8 { Int_Literal, Float_Literal, Char_Literal, Bool_Literal, Nil_Literal, String_Literal, Ident, Unary, Binary, Call, Address_Of, Deref, Field, Index, Slice_Expr, Struct_Literal, Array_Literal, Or_Return, Or_Break, Or_Continue, Or_Else, Type_Assert, Set_Literal, Imaginary_Literal, Ternary, Implicit_Selector, Spread, Caller_Location, Cast, Range_Expr, Panic, Uninitialized, Hash_Directive }
 
-Type_Expr_Kind :: enum u8 { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum, Anonymous_Union, Type_Of_Expr, Expr_Arg, Matrix }
+Type_Expr_Kind :: enum u8 { Named, Pointer, Array, Slice, Multi_Pointer, Procedure, Bit_Set, Simd, Dynamic, Polymorphic, Map, Anonymous_Struct, Anonymous_Enum, Anonymous_Union, Type_Of_Expr, Expr_Arg, Matrix, Soa }
 Type_Expr :: struct {
 	kind: Type_Expr_Kind,
 	proc_variadic: bool,
@@ -33,6 +33,8 @@ Type_Expr :: struct {
 	mat_cols_name: string,
 	mat_cols: int,
 	mat_row_major: bool,
+	dyn_fixed: bool,
+	soa_kind: u8,
 	anon_fields: []Param,
 	anon_members: []Enum_Field,
 	anon_variants: []^Type_Expr,

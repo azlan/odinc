@@ -42,7 +42,7 @@ CSTRING16 :: ID(41)
 COMPLEX32 :: ID(42)
 FIRST_DYNAMIC :: ID(24)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256, F16, Matrix }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256, F16, Matrix, Soa }
 
 Anon_Enum_Member :: struct {
 	name: string,
@@ -66,6 +66,8 @@ Info :: struct {
 	mat_rows: int,
 	mat_cols: int,
 	mat_row_major: bool,
+	is_fixed_cap: bool,
+	soa_kind: u8,
 	struct_index: int,
 	proc_index: int,
 	union_index: int,
@@ -457,7 +459,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Matrix
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Matrix || k == .Soa
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -752,6 +754,8 @@ add_distinct :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 		mat_rows = uinfo.mat_rows,
 		mat_cols = uinfo.mat_cols,
 		mat_row_major = uinfo.mat_row_major,
+		is_fixed_cap = uinfo.is_fixed_cap,
+		soa_kind = uinfo.soa_kind,
 		struct_index = uinfo.struct_index,
 		union_index = uinfo.union_index,
 		endian = uinfo.endian,
@@ -1252,6 +1256,218 @@ add_named_simd :: proc(t: ^Table, name: string, elem: ID, lanes: int) -> ID {
 	return _id
 }
 
+fixed_cap_len_offset :: proc(t: ^Table, elem: ID, cap: int) -> int {
+	elem_size := size_of(t, elem)
+	raw := cap * elem_size
+	return (raw + 7) &~ 7
+}
+
+add_fixed_dynamic :: proc(t: ^Table, elem: ID, cap: int) -> ID {
+	for id in 0 ..< len(t.infos) {
+		info_f := t.infos[id]
+		if info_f.kind == .Dynamic && info_f.is_fixed_cap && info_f.elem == elem && info_f.array_len == cap {
+			return ID(id)
+		}
+	}
+	einfo := info_of(t, elem)
+	len_off := fixed_cap_len_offset(t, elem, cap)
+	al := align_of(t, elem)
+	if al < 8 { al = 8 }
+	dyn_name := fmt.aprintf("[dynamic; %d]%s", cap, einfo.name)
+	append(&t.infos, Info{
+		kind = .Dynamic,
+		size = len_off + 8,
+		align = al,
+		elem = elem,
+		array_len = cap,
+		is_fixed_cap = true,
+		name = dyn_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+
+Soa_Leaf :: struct {
+	name: string,
+	type: ID,
+	elem_offset: int,
+}
+
+soa_flatten_fields :: proc(t: ^Table, elem: ID) -> []Soa_Leaf {
+	out := make([dynamic]Soa_Leaf, 0, 4)
+	base := elem
+	for is_distinct(t, base) {
+		base = elem_of(t, base)
+	}
+	if kind_of(t, base) == .Struct {
+		sdata := struct_data(t, base)
+		for f in sdata.fields {
+			ft_base := f.type
+			for is_distinct(t, ft_base) {
+				ft_base = elem_of(t, ft_base)
+			}
+			is_split := false
+			for i in 0 ..< len(f.tag) - 8 {
+				if f.tag[i:i+9] == "soa_split" { is_split = true; break }
+			}
+			if is_split && kind_of(t, ft_base) == .Struct {
+				subs := soa_flatten_fields(t, ft_base)
+				for sub in subs {
+					append(&out, Soa_Leaf{name = fmt.aprintf("%s.%s", f.name, sub.name), type = sub.type, elem_offset = f.offset + sub.elem_offset})
+				}
+				delete(subs)
+			} else if is_split && kind_of(t, ft_base) == .Array {
+				ainfo := info_of(t, ft_base)
+				fsz := size_of(t, ainfo.elem)
+				for lane in 0 ..< ainfo.array_len {
+					lane_name: string
+					if lane == 0 { lane_name = "x" } else if lane == 1 { lane_name = "y" } else if lane == 2 { lane_name = "z" } else if lane == 3 { lane_name = "w" } else { lane_name = fmt.aprintf("%d", lane) }
+					append(&out, Soa_Leaf{name = fmt.aprintf("%s.%s", f.name, lane_name), type = ainfo.elem, elem_offset = f.offset + lane * fsz})
+				}
+			} else {
+				append(&out, Soa_Leaf{name = f.name, type = f.type, elem_offset = f.offset})
+			}
+		}
+	} else if kind_of(t, base) == .Array {
+		ainfo := info_of(t, base)
+		fsz := size_of(t, ainfo.elem)
+		for lane in 0 ..< ainfo.array_len {
+			lane_name: string
+			if lane == 0 { lane_name = "x" } else if lane == 1 { lane_name = "y" } else if lane == 2 { lane_name = "z" } else if lane == 3 { lane_name = "w" } else { lane_name = fmt.aprintf("%d", lane) }
+			append(&out, Soa_Leaf{name = lane_name, type = ainfo.elem, elem_offset = lane * fsz})
+		}
+	}
+	return out[:]
+}
+
+// SOA subkinds: 1=Fixed, 2=Slice, 3=Dynamic, 4=Fixed_Capacity_Dynamic
+add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
+	for id in 0 ..< len(t.infos) {
+		inf := t.infos[id]
+		if inf.kind == .Soa && inf.elem == elem && inf.soa_kind == soa_kind && inf.array_len == n {
+			return ID(id)
+		}
+	}
+	elem_base := elem
+	for is_distinct(t, elem_base) {
+		elem_base = elem_of(t, elem_base)
+	}
+	// Collect columns from flattened element leaves (#soa_split expands).
+	leaves := soa_flatten_fields(t, elem_base)
+	col_names: [dynamic]string
+	col_types: [dynamic]ID
+	defer delete(col_names)
+	defer delete(col_types)
+	for leaf in leaves {
+		append(&col_names, leaf.name)
+		append(&col_types, leaf.type)
+	}
+	defer delete(leaves)
+	ncols := len(col_types)
+	fields := make([dynamic]Field, 0, ncols)
+	size := 0
+	align := 8
+	if soa_kind == 1 || soa_kind == 4 {
+		offset := 0
+		max_align := 1
+		for ci in 0 ..< ncols {
+			ct := add_array(t, col_types[ci], n)
+			calign := align_of(t, ct)
+			if calign > max_align { max_align = calign }
+			offset = (offset + calign - 1) &~ (calign - 1)
+			append(&fields, Field{name = col_names[ci], type = ct, offset = offset})
+			offset += size_of(t, ct)
+		}
+		if soa_kind == 1 {
+			size = (offset + max_align - 1) &~ (max_align - 1)
+			align = max_align
+		} else {
+			len_off := (offset + 7) &~ 7
+			size = len_off + 8
+			align = max_align if max_align > 8 else 8
+		}
+	} else if soa_kind == 2 {
+		for ci in 0 ..< ncols {
+			ct := add_multi_pointer(t, col_types[ci])
+			append(&fields, Field{name = col_names[ci], type = ct, offset = ci * 8})
+		}
+		size = ncols * 8 + 8
+		align = 8
+	} else {
+		for ci in 0 ..< ncols {
+			ct := add_multi_pointer(t, col_types[ci])
+			append(&fields, Field{name = col_names[ci], type = ct, offset = ci * 8})
+		}
+		size = ncols * 8 + 32
+		align = 8
+	}
+	if soa_kind == 2 {
+		append(&fields, Field{name = "__$len", type = INT, offset = ncols * 8})
+	} else if soa_kind == 3 {
+		append(&fields, Field{name = "__$len", type = INT, offset = ncols * 8})
+		append(&fields, Field{name = "__$cap", type = INT, offset = ncols * 8 + 8})
+		alloc_tid_f := find_by_suffix(t, "$Allocator")
+		if alloc_tid_f == INVALID { alloc_tid_f = INT }
+		append(&fields, Field{name = "allocator", type = alloc_tid_f, offset = ncols * 8 + 16})
+	} else if soa_kind == 4 {
+		append(&fields, Field{name = "__$len", type = INT, offset = size - 8})
+	}
+	append(&t.structs, Struct_Data{fields = fields, size = size, align = align, complete = true})
+	struct_idx := len(t.structs) - 1
+	kind_name := "fixed" if soa_kind == 1 else "slice" if soa_kind == 2 else "dynamic" if soa_kind == 3 else "fixed_capacity_dynamic"
+	dyn_name := fmt.aprintf("#soa[%s]%s", kind_name, info_of(t, elem).name)
+	if soa_kind == 1 {
+		dyn_name = fmt.aprintf("#soa[%d]%s", n, info_of(t, elem).name)
+	} else if soa_kind == 4 {
+		dyn_name = fmt.aprintf("#soa[dynamic; %d]%s", n, info_of(t, elem).name)
+	}
+	append(&t.infos, Info{
+		kind = .Soa,
+		size = size,
+		align = align,
+		elem = elem,
+		array_len = n,
+		soa_kind = soa_kind,
+		struct_index = struct_idx,
+		name = dyn_name,
+		owns_name = true,
+	})
+	return ID(len(t.infos) - 1)
+}
+
+soa_col_count :: proc(t: ^Table, id: ID) -> int {
+	info := info_of(t, id)
+	total := len(t.structs[info.struct_index].fields)
+	if info.soa_kind == 2 || info.soa_kind == 4 {
+		return total - 1
+	}
+	if info.soa_kind == 3 {
+		return total - 3
+	}
+	return total
+}
+
+soa_len_offset :: proc(t: ^Table, id: ID) -> int {
+	info := info_of(t, id)
+	for f in t.structs[info.struct_index].fields {
+		if f.name == "__$len" {
+			return f.offset
+		}
+	}
+	return soa_col_count(t, id) * 8
+}
+
+soa_cap_offset :: proc(t: ^Table, id: ID) -> int {
+	info := info_of(t, id)
+	for f in t.structs[info.struct_index].fields {
+		if f.name == "__$cap" {
+			return f.offset
+		}
+	}
+	return soa_len_offset(t, id) + 8
+}
+
 add_dynamic :: proc(t: ^Table, elem: ID) -> ID {
 	if t.dynamic_ids == nil {
 		t.dynamic_ids = make(map[ID]ID)
@@ -1355,6 +1571,6 @@ lookup_int_subst_type :: proc(t: ^Table, name: string) -> (ID, bool) {
 
 struct_data :: proc(t: ^Table, id: ID) -> ^Struct_Data {
 	info := info_of(t, id)
-	assert(info.kind == .Struct)
+	assert(info.kind == .Struct || info.kind == .Soa)
 	return &t.structs[info.struct_index]
 }
