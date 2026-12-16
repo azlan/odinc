@@ -5225,6 +5225,24 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run where_clause_type_operands 42 'package main
+ptr_id :: proc(p: ^$T) -> ^$T where T == ^u64 || T == []^u64 {
+	return p
+}
+arr_id :: proc(a: $T) -> T where T == [4]u64 || T == #simd[4]f32 {
+	return a
+}
+proc_id :: proc(f: $T) -> T where T == proc(int) -> int || T == struct { x: int } {
+	return f
+}
+main :: proc() -> int {
+	x: u64 = 42
+	if ptr_id(&x) != &x { return 1 }
+	a := [4]u64{1, 2, 3, 4}
+	if arr_id(a)[3] != 4 { return 2 }
+	return 42
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

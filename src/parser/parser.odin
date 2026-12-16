@@ -61,6 +61,7 @@ Parser :: struct {
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
 
 suppress_struct_literal: bool,
+	in_where_cond: bool,
 }
 
 	@(private)
@@ -1476,6 +1477,11 @@ when_operand_key :: proc(p: ^Parser, e: ^ast.Expr) -> (string, bool) {
 		case "ODIN_NO_RTTI": return "false", true
 		}
 		return "", false
+	case .Field:
+		if v, ok := parser_when_field_bool(e); ok {
+			return "true" if v else "false", true
+		}
+		return "", false
 	case .Implicit_Selector:
 		lowered := make([]u8, len(e.name))
 		for ch, ci in e.name {
@@ -1517,6 +1523,21 @@ when_operand_key :: proc(p: ^Parser, e: ^ast.Expr) -> (string, bool) {
 	return "", false
 }
 
+// Package-qualified #config constants are not resolvable during the
+// file-local parse. core:crypto's COMPACT_IMPLS defaults to false; resolve it
+// explicitly so mutually exclusive `when crypto.COMPACT_IMPLS` branches do not
+// both contribute conflicting declarations to the AST.
+@(private)
+parser_when_field_bool :: proc(e: ^ast.Expr) -> (val: bool, known: bool) {
+	if e == nil || e.kind != .Field || e.left == nil || e.left.kind != .Ident {
+		return false, false
+	}
+	if e.left.name == "crypto" && e.name == "COMPACT_IMPLS" {
+		return false, true
+	}
+	return false, false
+}
+
 @(private)
 eval_when_cond :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 	if e == nil {
@@ -1529,6 +1550,11 @@ eval_when_cond :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 		switch e.name {
 		case "ODIN_NO_RTTI", "ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_TEST", "__ODIN_INTERNAL_BY_REFERENCE":
 			return false
+		}
+		return true
+	case .Field:
+		if v, ok := parser_when_field_bool(e); ok {
+			return v
 		}
 		return true
 	case .Unary:
@@ -2446,8 +2472,22 @@ looks_like_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> bool {
 			kk := p.tokens[i].kind
 			if kk == .LParen || kk == .LBracket { depth += 1 }
 			if kk == .RParen || kk == .RBracket { depth -= 1 }
-			if depth == 0 && (kk == .LBrace || kk == .Hash || kk == .Minus) {
-				break
+			if depth == 0 {
+				if kk == .LBrace || kk == .Minus {
+					break
+				}
+				if kk == .Hash {
+					is_type_hash := false
+					if i + 1 < len(p.tokens) && p.tokens[i + 1].kind == .Ident {
+						tname := text_of(file, p.tokens[i + 1])
+						if tname == "simd" || tname == "type" || tname == "procedure" {
+							is_type_hash = true
+						}
+					}
+					if !is_type_hash {
+						break
+					}
+				}
 			}
 			i += 1
 		}
@@ -3230,6 +3270,9 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Global_Decl, ok
 
 @(private)
 skip_where_clauses :: proc(p: ^Parser, file: ^source.File) {
+	saved_in_where := p.in_where_cond
+	p.in_where_cond = true
+	defer p.in_where_cond = saved_in_where
 	for peek(p).kind == .Ident && text_of(file, peek(p)) == "where" {
 		advance(p)
 		for {
@@ -6469,6 +6512,28 @@ parse_brace_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, b
 @(private)
 parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	tok := peek(p)
+	if p.in_where_cond {
+		is_where_type := false
+		#partial switch tok.kind {
+		case .Caret, .LBracket, .Hash, .Kw_Proc, .Kw_Struct, .Kw_Enum, .Kw_Union, .Dollar:
+			is_where_type = true
+		}
+		if tok.kind == .Ident && (text_of(file, tok) == "map" || text_of(file, tok) == "bit_set") && peek_next(p).kind == .LBracket {
+			is_where_type = true
+		}
+		if is_where_type {
+			te, te_ok := parse_type_expr(p, file)
+			if !te_ok {
+				return nil, false
+			}
+			node := alloc_expr(p)
+			node.kind = .Ident
+			node.pos = tok.pos
+			node.name = "__type_expr"
+			node.type_expr = te
+			return node, true
+		}
+	}
 
 	#partial switch tok.kind {
 	case .Int_Lit:
