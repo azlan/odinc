@@ -2400,7 +2400,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Array_Literal, .Struct_Literal, .Set_Literal, .Map_Literal, .Dynamic_Literal:
+	case .Array_Literal, .Struct_Literal, .Set_Literal, .Map_Literal, .Dynamic_Literal, .Simd_Permute, .Reserve_Soa:
 		emit_expr(p, expr)
 
 	case .Frame_Temp:
@@ -3973,8 +3973,10 @@ emit_nil_header_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	non_nil := expr.right if expr.left.kind == .Nil_Literal else expr.left
 	emit_expr(p, non_nil) // rax = address of {data, len} header
 	mov_r64_m64(e, .RCX, .RAX, 0)
-	mov_r64_m64(e, .RDX, .RAX, 8)
-	or_r64_r64(e, .RCX, .RDX)
+	if types.kind_of(&p.m.program.types, non_nil.type) != .Any {
+		mov_r64_m64(e, .RDX, .RAX, 8)
+		or_r64_r64(e, .RCX, .RDX)
+	}
 	test_r64_r64(e, .RCX, .RCX)
 	cond: Condition
 	#partial switch expr.binary_op {
@@ -5306,6 +5308,36 @@ emit_array_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 }
 
+@(private)
+emit_simd_permute :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	info_p := types.info_of(tt, expr.type)
+	elem_size_p := types.size_of(tt, info_p.elem)
+	src_temps := make([]int, len(expr.args))
+	defer delete(src_temps)
+	src_lanes := types.info_of(tt, expr.args[0].type).array_len
+	for src_p, si_p in expr.args {
+		src_temps[si_p] = alloc_temp(p, types.size_of(tt, src_p.type))
+		emit_expr(p, src_p)
+		mov_r64_r64(e, .R10, .RAX)
+		lea_r64_m64(e, .RCX, .RBP, -i32(src_temps[si_p]))
+		mov_r64_r64(e, .RAX, .R10)
+		emit_copy_bytes(e, types.size_of(tt, src_p.type))
+	}
+	out_off := alloc_temp(p, types.size_of(tt, expr.type))
+	emit_zero_bytes_at_rbp(p, -i32(out_off), types.size_of(tt, expr.type))
+	for lane_p in 0 ..< info_p.array_len {
+		idx_p := expr.indices[lane_p] if lane_p < len(expr.indices) else -1
+		if idx_p < 0 { continue }
+		slot_p := idx_p / src_lanes
+		inner_p := idx_p % src_lanes
+		lea_r64_m64(e, .RAX, .RBP, -i32(src_temps[slot_p]) + i32(inner_p * elem_size_p))
+		lea_r64_m64(e, .RCX, .RBP, -i32(out_off) + i32(lane_p * elem_size_p))
+		emit_copy_bytes(e, elem_size_p)
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
+}
 @(private)
 emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -7592,7 +7624,7 @@ emit_soa_make :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 }
 
 @(private)
-emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
+emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr, reserve_req_temp: int = -1) -> int {
 	e := &p.m.e
 	tt := &p.m.program.types
 	soa_id := strip_distinct_mat(tt, expr.left.type)
@@ -7632,7 +7664,10 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	len_off := types.soa_len_offset(tt, soa_id)
 	cap_off := len_off + 8
 	count_temp := alloc_temp(p, 8)
-	if is_spread {
+	if reserve_req_temp >= 0 {
+		mov_r64_imm64(e, .RAX, 0)
+		mov_m64_r64(e, .RBP, -i32(count_temp), .RAX)
+	} else if is_spread {
 		mov_r64_m64(e, .RAX, .RBP, -i32(spread_temp) + (i32(types.soa_len_offset(tt, spread_id)) if spread_id != types.INVALID else 8))
 		mov_m64_r64(e, .RBP, -i32(count_temp), .RAX)
 	} else {
@@ -7695,6 +7730,9 @@ emit_soa_append :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	mov_r64_m64(e, .RCX, .R8, i32(len_off))
 	mov_r64_m64(e, .RDX, .RBP, -i32(count_temp))
 	add_r64_r64(e, .RCX, .RDX)
+	if reserve_req_temp >= 0 {
+		mov_r64_m64(e, .RCX, .RBP, -i32(reserve_req_temp))
+	}
 	mov_r64_m64(e, .RDX, .R8, i32(cap_off))
 	cmp_r64_r64(e, .RCX, .RDX)
 	no_grow := new_label(p)
@@ -7916,6 +7954,14 @@ emit_soa_scatter_at :: proc(p: ^Proc_Builder, hdr_slot: int, soa_id: types.ID, s
 		}
 		emit_copy_bytes(e, fsz)
 	}
+}
+@(private)
+emit_soa_reserve :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
+	e := &p.m.e
+	req_temp := alloc_temp(p, 8)
+	emit_expr(p, expr.right)
+	mov_m64_r64(e, .RBP, -i32(req_temp), .RAX)
+	return emit_soa_append(p, expr, req_temp)
 }
 @(private)
 emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
@@ -10053,6 +10099,12 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Append:
 		emit_append_expr(p, expr)
 
+	case .Reserve_Soa:
+		{
+			err_t_r := emit_soa_reserve(p, expr)
+			emit_load_value_from_rbp(p, expr.type, -i32(err_t_r))
+		}
+
 	case .Make:
 		_ = emit_make_expr(p, expr)
 
@@ -10332,6 +10384,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 			lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
 		}
+
+	case .Simd_Permute:
+		emit_simd_permute(p, expr)
 
 	case .Simd_Swizzle:
 		{
