@@ -1342,44 +1342,34 @@ soa_flatten_fields :: proc(t: ^Table, elem: ID) -> []Soa_Leaf {
 }
 
 // SOA subkinds: 1=Fixed, 2=Slice, 3=Dynamic, 4=Fixed_Capacity_Dynamic
-add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
-	for id in 0 ..< len(t.infos) {
-		inf := t.infos[id]
-		if inf.kind == .Soa && inf.elem == elem && inf.soa_kind == soa_kind && inf.array_len == n {
-			return ID(id)
-		}
+soa_rebuild_fields :: proc(t: ^Table, id: ID) {
+	info := info_of(t, id)
+	elem_base := id
+	_ = elem_base
+	elem := info.elem
+	elem_base2 := elem
+	for is_distinct(t, elem_base2) {
+		elem_base2 = elem_of(t, elem_base2)
 	}
-	elem_base := elem
-	for is_distinct(t, elem_base) {
-		elem_base = elem_of(t, elem_base)
-	}
-	// Collect columns from flattened element leaves (#soa_split expands).
-	leaves := soa_flatten_fields(t, elem_base)
-	col_names: [dynamic]string
-	col_types: [dynamic]ID
-	defer delete(col_names)
-	defer delete(col_types)
-	for leaf in leaves {
-		append(&col_names, leaf.name)
-		append(&col_types, leaf.type)
-	}
+	leaves := soa_flatten_fields(t, elem_base2)
 	defer delete(leaves)
-	ncols := len(col_types)
-	fields := make([dynamic]Field, 0, ncols)
+	data := &t.structs[info.struct_index]
+	clear(&data.fields)
+	ncols := len(leaves)
 	size := 0
 	align := 8
-	if soa_kind == 1 || soa_kind == 4 {
+	if info.soa_kind == 1 || info.soa_kind == 4 {
 		offset := 0
 		max_align := 1
-		for ci in 0 ..< ncols {
-			ct := add_array(t, col_types[ci], n)
+		for leaf in leaves {
+			ct := add_array(t, leaf.type, info.array_len)
 			calign := align_of(t, ct)
 			if calign > max_align { max_align = calign }
 			offset = (offset + calign - 1) &~ (calign - 1)
-			append(&fields, Field{name = col_names[ci], type = ct, offset = offset})
+			append(&data.fields, Field{name = leaf.name, type = ct, offset = offset})
 			offset += size_of(t, ct)
 		}
-		if soa_kind == 1 {
+		if info.soa_kind == 1 {
 			size = (offset + max_align - 1) &~ (max_align - 1)
 			align = max_align
 		} else {
@@ -1387,34 +1377,53 @@ add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
 			size = len_off + 8
 			align = max_align if max_align > 8 else 8
 		}
-	} else if soa_kind == 2 {
-		for ci in 0 ..< ncols {
-			ct := add_multi_pointer(t, col_types[ci])
-			append(&fields, Field{name = col_names[ci], type = ct, offset = ci * 8})
+	} else if info.soa_kind == 2 {
+		for leaf, ci in leaves {
+			ct := add_multi_pointer(t, leaf.type)
+			append(&data.fields, Field{name = leaf.name, type = ct, offset = ci * 8})
 		}
 		size = ncols * 8 + 8
 		align = 8
 	} else {
-		for ci in 0 ..< ncols {
-			ct := add_multi_pointer(t, col_types[ci])
-			append(&fields, Field{name = col_names[ci], type = ct, offset = ci * 8})
+		for leaf, ci in leaves {
+			ct := add_multi_pointer(t, leaf.type)
+			append(&data.fields, Field{name = leaf.name, type = ct, offset = ci * 8})
 		}
 		size = ncols * 8 + 32
 		align = 8
 	}
-	if soa_kind == 2 {
-		append(&fields, Field{name = "__$len", type = INT, offset = ncols * 8})
-	} else if soa_kind == 3 {
-		append(&fields, Field{name = "__$len", type = INT, offset = ncols * 8})
-		append(&fields, Field{name = "__$cap", type = INT, offset = ncols * 8 + 8})
+	if info.soa_kind == 2 {
+		append(&data.fields, Field{name = "__$len", type = INT, offset = ncols * 8})
+	} else if info.soa_kind == 3 {
+		append(&data.fields, Field{name = "__$len", type = INT, offset = ncols * 8})
+		append(&data.fields, Field{name = "__$cap", type = INT, offset = ncols * 8 + 8})
 		alloc_tid_f := find_by_suffix(t, "$Allocator")
 		if alloc_tid_f == INVALID { alloc_tid_f = INT }
-		append(&fields, Field{name = "allocator", type = alloc_tid_f, offset = ncols * 8 + 16})
-	} else if soa_kind == 4 {
-		append(&fields, Field{name = "__$len", type = INT, offset = size - 8})
+		append(&data.fields, Field{name = "allocator", type = alloc_tid_f, offset = ncols * 8 + 16})
+	} else if info.soa_kind == 4 {
+		append(&data.fields, Field{name = "__$len", type = INT, offset = size - 8})
 	}
-	append(&t.structs, Struct_Data{fields = fields, size = size, align = align, complete = true})
-	struct_idx := len(t.structs) - 1
+	data.size = size
+	data.align = align
+	info.size = size
+	info.align = align
+	if kind_of(t, elem_base2) == .Struct {
+		data.complete = struct_data(t, elem_base2).complete
+	} else {
+		data.complete = true
+	}
+}
+
+add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
+	for id in 0 ..< len(t.infos) {
+		inf := t.infos[id]
+		if inf.kind == .Soa && inf.elem == elem && inf.soa_kind == soa_kind && inf.array_len == n {
+			if !t.structs[inf.struct_index].complete {
+				soa_rebuild_fields(t, ID(id))
+			}
+			return ID(id)
+		}
+	}
 	kind_name := "fixed" if soa_kind == 1 else "slice" if soa_kind == 2 else "dynamic" if soa_kind == 3 else "fixed_capacity_dynamic"
 	dyn_name := fmt.aprintf("#soa[%s]%s", kind_name, info_of(t, elem).name)
 	if soa_kind == 1 {
@@ -1422,10 +1431,12 @@ add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
 	} else if soa_kind == 4 {
 		dyn_name = fmt.aprintf("#soa[dynamic; %d]%s", n, info_of(t, elem).name)
 	}
+	append(&t.structs, Struct_Data{complete = false})
+	struct_idx := len(t.structs) - 1
 	append(&t.infos, Info{
 		kind = .Soa,
-		size = size,
-		align = align,
+		size = 0,
+		align = 8,
 		elem = elem,
 		array_len = n,
 		soa_kind = soa_kind,
@@ -1433,7 +1444,9 @@ add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
 		name = dyn_name,
 		owns_name = true,
 	})
-	return ID(len(t.infos) - 1)
+	id := ID(len(t.infos) - 1)
+	soa_rebuild_fields(t, id)
+	return id
 }
 
 soa_col_count :: proc(t: ^Table, id: ID) -> int {
