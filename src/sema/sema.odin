@@ -1159,6 +1159,36 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 	case "type_is_struct": return k == .Struct
 	case "type_is_union": return k == .Union
 	case "type_is_enum": return types.is_enum(tt, tid)
+	case "type_enum_is_contiguous":
+		{
+			if !types.is_enum(tt, tid) || tt.enum_member_values == nil {
+				return false
+			}
+			prefix_ec := fmt.aprintf("%s.", types.name_of(tt, tid))
+			vals_ec := make([dynamic]u64, 0, 8)
+			defer delete(vals_ec)
+			for key_ec, val_ec in tt.enum_member_values {
+				if len(key_ec) > len(prefix_ec) && key_ec[:len(prefix_ec)] == prefix_ec {
+					append(&vals_ec, val_ec)
+				}
+			}
+			for i_ec in 1 ..< len(vals_ec) {
+				j_ec := i_ec
+				for j_ec > 0 && vals_ec[j_ec - 1] > vals_ec[j_ec] {
+					tmp_ec := vals_ec[j_ec - 1]
+					vals_ec[j_ec - 1] = vals_ec[j_ec]
+					vals_ec[j_ec] = tmp_ec
+					j_ec -= 1
+				}
+			}
+			for i_ec in 1 ..< len(vals_ec) {
+				diff_ec := vals_ec[i_ec] - vals_ec[i_ec - 1]
+				if diff_ec > 1 {
+					return false
+				}
+			}
+			return true
+		}
 	case "type_is_bit_set": return k == .Bit_Set
 	case "type_is_bit_field": return false
 	case "type_is_procedure", "type_is_proc": return k == .Procedure
@@ -3297,6 +3327,13 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				res_sup = false
 			}
 			return Const_Value{type = types.BOOL, bool_value = res_sup}, true
+		}
+		if ce_cb == "type_enum_is_contiguous" && len(e.args) == 1 {
+			ti_ec, ti_ec_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_enum_is_contiguous")
+			if !ti_ec_ok {
+				return {}, false
+			}
+			return Const_Value{type = types.BOOL, bool_value = type_is_predicate(env.tt, ce_cb, ti_ec)}, true
 		}
 		if (len(ce_cb) >= 8 && ce_cb[:8] == "type_is_") && len(e.args) == 1 {
 			ti_id, ti_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_is")
@@ -18113,7 +18150,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out
 			}
 		}
-		if callee_index < 0 && (len(call_cb) >= 8 && call_cb[:8] == "type_is_") && len(e.args) == 1 {
+		if callee_index < 0 && (((len(call_cb) >= 8 && call_cb[:8] == "type_is_")) || call_cb == "type_enum_is_contiguous") && len(e.args) == 1 {
 			scratch_ti: diag.List
 			tid_ti, tid_ti_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_ti, "type_is")
 			diag.destroy(&scratch_ti)
@@ -22129,6 +22166,25 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				index_decl.name = stmt.names[1]
 				index_decl.name_pos = stmt.name_positions[1]
 				index_decl.expr = synth_ident(idx_name, pos)
+				// Enum-indexed arrays: the index variable has the key enum
+				// type, converted from the integer counter.
+				kb_ty := probe_ty_outer
+				if types.kind_of(&c.program.types, kb_ty) == .Pointer {
+					kb_ty = types.elem_of(&c.program.types, kb_ty)
+				}
+				kb_ty = strip_distinct_id(&c.program.types, kb_ty)
+				if types.kind_of(&c.program.types, kb_ty) == .Array {
+					ke_ty := types.info_of(&c.program.types, kb_ty).key_elem
+					if ke_ty != types.INVALID && types.is_enum(&c.program.types, ke_ty) {
+						conv_ke := new(ast.Expr)
+						conv_ke.kind = .Call
+						conv_ke.pos = pos
+						conv_ke.name = type_name(&c.program.types, ke_ty)
+						conv_ke.args = make([]^ast.Expr, 1)
+						conv_ke.args[0] = synth_ident(idx_name, pos)
+						index_decl.expr = conv_ke
+					}
+				}
 				loop_body[lbi] = index_decl
 				lbi += 1
 			}
