@@ -6379,11 +6379,17 @@ runtime_name_prefix :: proc(c: ^Checker) -> string {
 	if c.runtime_prefix_done {
 		return c.runtime_prefix
 	}
-	c.runtime_prefix_done = true
-	ae_rp := types.find_by_suffix(&c.program.types, "$Allocator_Error")
+	// Prefer the runtime's own Allocator_Error: other packages may define
+	// types with the same suffix (aliases), and find_by_suffix returns
+	// whichever was registered first.
+	ae_rp := types.find_named(&c.program.types, "__builtin$Allocator_Error")
+	if ae_rp == types.INVALID {
+		ae_rp = types.find_by_suffix(&c.program.types, "$Allocator_Error")
+	}
 	if ae_rp == types.INVALID {
 		return ""
 	}
+	c.runtime_prefix_done = true
 	nm_rp := types.name_of(&c.program.types, ae_rp)
 	for i_rp := len(nm_rp) - 1; i_rp >= 0; i_rp -= 1 {
 		if nm_rp[i_rp] == '$' {
@@ -6401,6 +6407,14 @@ has_runtime_template_base :: proc(c: ^Checker, name: string) -> bool {
 	rp_ht := runtime_name_prefix(c)
 	if rp_ht == "" {
 		return false
+	}
+	// Any same-base builtin wrapper template qualifies (runtime's own
+	// procs are __builtin$-prefixed while the type-derived prefix is the
+	// runtime package's mangled name, so prefix matching alone misses).
+	for &tmpl_ht in c.templates^ {
+		if tmpl_ht.decl.is_builtin_wrapper && same_base_name(tmpl_ht.decl.name, name) {
+			return true
+		}
 	}
 	if _ = find_generic_template(c, name); c.template_by_base != nil {
 		if ti, ok := c.template_by_base[name]; ok {
@@ -7111,10 +7125,21 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	for ib in int_bounds_in {
 		annotated_t: types.ID = types.INVALID
 		for &tparam in tmpl.decl.params {
-			if tparam.name == ib.name && tparam.type_expr != nil && tparam.type_expr.kind == .Named {
+			tp_name := tparam.name
+			if len(tp_name) > 0 && tp_name[0] == '$' { tp_name = tp_name[1:] }
+			ib_name := ib.name
+			if len(ib_name) > 0 && ib_name[0] == '$' { ib_name = ib_name[1:] }
+			if tp_name == ib_name && tparam.type_expr != nil && tparam.type_expr.kind == .Named {
 				if atid, atid_ok := type_id_from_name(tt, tparam.type_expr.name); atid_ok {
 					annotated_t = atid
 				}
+			}
+		}
+		if annotated_t == types.INVALID {
+			// Enclosing-poly captures (nested literals) are not params of
+			// this template; inherit the enclosing registration's type.
+			if et, et_ok := types.lookup_int_subst_type(tt, ib.name); et_ok {
+				annotated_t = et
 			}
 		}
 		append(&tt.int_subst_types, annotated_t)
@@ -7359,11 +7384,26 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			ut_dn, ut_dn_ok := resolve_type_expr(tt, dd_ns.underlying, &scratch_dn, "distinct type")
 			diag.destroy(&scratch_dn)
 			if ut_dn_ok && ut_dn != types.INVALID && ut_dn != types.VOID {
-				dn_id := types.add_distinct(tt, dd_ns.name, ut_dn)
-				if tt.aliases == nil {
-					tt.aliases = make(map[string]int)
+				// Reuse the existing registration when name and underlying
+				// match: this loop runs per instantiation, and minting a
+				// fresh distinct id each time breaks type identity for
+				// arguments already checked against the previous id.
+				reuse_dn := false
+				if tt.aliases != nil {
+					if ex_dn, ex_ok := tt.aliases[dd_ns.name]; ex_ok {
+						ex_id := types.ID(ex_dn)
+						if types.is_distinct(tt, ex_id) && types.elem_of(tt, ex_id) == ut_dn {
+							reuse_dn = true
+						}
+					}
 				}
-				tt.aliases[dd_ns.name] = int(dn_id)
+				if !reuse_dn {
+					dn_id := types.add_distinct(tt, dd_ns.name, ut_dn)
+					if tt.aliases == nil {
+						tt.aliases = make(map[string]int)
+					}
+					tt.aliases[dd_ns.name] = int(dn_id)
+				}
 			}
 		}
 	}
@@ -16860,7 +16900,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				rp_cd := runtime_name_prefix(c)
 				for tidx2 in 0 ..< len(c.templates^) {
 					tdn := c.templates^[tidx2].decl.name
-					if tdn == e.name || (rp_cd != "" && len(tdn) > len(rp_cd) && tdn[:len(rp_cd)] == rp_cd && same_base_name(tdn, e.name)) {
+					if tdn == e.name || (rp_cd != "" && len(tdn) > len(rp_cd) && tdn[:len(rp_cd)] == rp_cd && same_base_name(tdn, e.name)) || (c.templates^[tidx2].decl.is_builtin_wrapper && same_base_name(tdn, e.name)) {
 						append(&cand_tidxs, tidx2)
 					}
 				}
