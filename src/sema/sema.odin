@@ -8734,6 +8734,11 @@ layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			env.union_state[index] = .Failed
 			return false
 		}
+		if ud.shared_nil && !types.type_has_nil(env.tt, vt) {
+			diag.add(env.diags, vte.pos, "Each variant of a union with #shared_nil must have a 'nil' value, got %s", types.name_of(env.tt, vt))
+			env.union_state[index] = .Failed
+			return false
+		}
 		if vt == id {
 			diag.add(env.diags, vte.pos, "union '%s' contains itself by value", ud.name)
 			env.union_state[index] = .Failed
@@ -10202,6 +10207,11 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 			ok = false
 			break
 		}
+		if tmpl.shared_nil && !types.type_has_nil(tt, vt) {
+			diag.add(diags, vte.pos, "Each variant of a union with #shared_nil must have a 'nil' value, got %s", types.name_of(tt, vt))
+			ok = false
+			break
+		}
 		if vt == id {
 			diag.add(diags, vte.pos, "anonymous union contains itself by value")
 			ok = false
@@ -10904,6 +10914,10 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		for vte in te.anon_variants {
 			vt, vt_ok := resolve_type_expr(tt, vte, diags, label)
 			if !vt_ok || vt == types.INVALID || vt == types.VOID {
+				return types.INVALID, false
+			}
+			if te.union_shared_nil && !types.type_has_nil(tt, vt) {
+				diag.add(diags, vte.pos, "Each variant of a union with #shared_nil must have a 'nil' value, got %s", types.name_of(tt, vt))
 				return types.INVALID, false
 			}
 			if vt == id {

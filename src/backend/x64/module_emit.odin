@@ -6442,8 +6442,8 @@ emit_source_nil_branch :: proc(p: ^Proc_Builder, src_type: types.ID, done_label:
 		or_r64_r64(e, .RCX, .RDX)
 		emit_jcc(p, .E, done_label)
 		return true
-	} else if kind == .Union && types.union_data(tt, src_type).shared_nil {
-		mov_r64_m64(e, .RCX, .RAX, 0)
+	} else if kind == .Union {
+		emit_load_union_tag(e, tt, src_type, .RCX, .RAX, 0)
 		test_r64_r64(e, .RCX, .RCX)
 		emit_jcc(p, .E, done_label)
 		return true
@@ -7543,6 +7543,10 @@ emit_box_union_value :: proc(p: ^Proc_Builder, err_type: types.ID, union_type: t
 		} else if ekind == .String || ekind == .Slice || ekind == .Dynamic {
 			mov_r64_m64(e, .RCX, .RBP, -i32(err_temp_off))
 			test_r64_r64(e, .RCX, .RCX)
+			emit_jcc(p, .E, done_label)
+		} else if ekind == .Union {
+			emit_load_union_tag(e, tt, err_type, .RAX, .RBP, -i32(err_temp_off))
+			test_r64_r64(e, .RAX, .RAX)
 			emit_jcc(p, .E, done_label)
 		} else {
 			done_label = -1
@@ -12996,8 +13000,10 @@ emit_union_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	if expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal {
 		non_nil := expr.right if expr.left.kind == .Nil_Literal else expr.left
 		if types.kind_of(tt, non_nil.type) == .Union && types.union_data(tt, non_nil.type).shared_nil {
+			// A union equals nil iff its tag is zero (all unions, shared or
+			// not); #shared_nil only changes variant stores of nil values.
 			emit_expr(p, non_nil)
-			mov_r64_m64(e, .RCX, .RAX, 0)
+			emit_load_union_tag(e, tt, non_nil.type, .RCX, .RAX, 0)
 			test_r64_r64(e, .RCX, .RCX)
 			cond_sn: Condition = .E if expr.binary_op == .Eq else .NE
 			emit_bool_from_flags(e, cond_sn)
@@ -13029,12 +13035,6 @@ emit_union_case_compare :: proc(p: ^Proc_Builder, tag_disp: i32, union_type: typ
 	tt := &p.m.program.types
 	udata := types.union_data(tt, union_type)
 	if value.kind == .Nil_Literal {
-		if udata.shared_nil {
-			mov_r64_m64(e, .RAX, .RBP, tag_disp)
-			test_r64_r64(e, .RAX, .RAX)
-			emit_jcc(p, .E, body_label)
-			return
-		}
 		emit_load_union_tag(e, tt, union_type, .RAX, .RBP, tag_disp)
 		test_r64_r64(e, .RAX, .RAX)
 		emit_jcc(p, .E, body_label)

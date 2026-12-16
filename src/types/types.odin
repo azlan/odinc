@@ -1093,6 +1093,30 @@ union_tag_for_variant :: proc(t: ^Table, union_id: ID, variant_id: ID) -> (u64, 
 	return 0, false
 }
 
+// Mirrors the reference compiler's type_has_nil: whether a value of this
+// type can be nil. Used to validate #shared_nil union variants.
+type_has_nil :: proc(t: ^Table, id_in: ID) -> bool {
+	id := id_in
+	for is_distinct(t, id) {
+		id = elem_of(t, id)
+	}
+	if is_enum(t, id) {
+		return true
+	}
+	info := info_of(t, id)
+	#partial switch info.kind {
+	case .Rawptr, .Any, .CString, .Typeid, .Bit_Set, .Slice, .Procedure, .Pointer, .Soa_Pointer, .Multi_Pointer, .Map:
+		return true
+	case .Dynamic:
+		return !info.is_fixed_cap
+	case .Union:
+		return !union_data(t, id).no_nil
+	case .Soa:
+		return info.soa_kind == 2 || info.soa_kind == 3
+	}
+	return false
+}
+
 is_bit_set :: proc(t: ^Table, id: ID) -> bool {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Bit_Set
 }
