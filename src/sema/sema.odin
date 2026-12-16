@@ -6111,6 +6111,11 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 	if types.kind_of(&c.program.types, arg.type) == .Pointer && types.kind_of(&c.program.types, want) == .Pointer && types.elem_of(&c.program.types, arg.type) == types.elem_of(&c.program.types, want) {
 		return 1
 	}
+	if types.is_enum(&c.program.types, want) && arg.type != want && (types.is_integer(&c.program.types, arg.type) || types.is_float(&c.program.types, arg.type)) {
+		// Plain numeric variables do not implicitly convert to enum types
+		// (untyped literals are handled above).
+		return -1
+	}
 	if types.is_integer(&c.program.types, arg.type) && types.is_integer(&c.program.types, want) {
 		return 2
 	}
