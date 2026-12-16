@@ -28,6 +28,11 @@ Call_Fixup :: struct {
 	callee: int,
 }
 
+Hasher_Fixup :: struct {
+	disp_offset: int,
+	tid: types.ID,
+}
+
 @(private)
 Bounds_Fixup :: struct {
 	disp_offset: int,
@@ -73,6 +78,7 @@ Module_Builder :: struct {
 	program: ^checked.Program,
 	call_fixups: [dynamic]Call_Fixup,
 	proc_value_fixups: [dynamic]Call_Fixup,
+	hasher_value_fixups: [dynamic]Hasher_Fixup,
 	bounds_fixups: [dynamic]Bounds_Fixup,
 	relocations: [dynamic]elf.Relocation,
 	ti_fixups: [dynamic]Ti_Fixup,
@@ -6760,7 +6766,7 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
 		mov_r64_m64(e, .RAX, .R9, 0)
 		mov_m64_r64(e, .RBP, -i32(old_ptr_temp), .RAX)
-		mov_r64_m64(e, .RDX, .R9, 8)
+		mov_r64_m64(e, .RDX, .R9, 16)
 		mov_r64_imm64(e, .R10, u64(elem_size))
 		imul_r64_r64(e, .RDX, .R10)
 		mov_m64_r64(e, .RBP, -i32(old_size_temp), .RDX)
@@ -6779,6 +6785,28 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_r64_m64(e, .RAX, .RBP, -i32(data_temp))
 		mov_m64_r64(e, .R9, i32(24 + alloc_info.data_off), .RAX)
 		bind_label(p, has_proc_l)
+		// Grow via allocator Resize when there is an old buffer (so arena
+		// allocators can extend in place); fall back to Alloc+copy+Free
+		// when the old pointer is nil or Resize is not implemented.
+		resize_done_l := new_label(p)
+		alloc_path_l := new_label(p)
+		mov_r64_m64(e, .RAX, .RBP, -i32(old_ptr_temp))
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, alloc_path_l)
+		res_rsz, _, res_rsz_err, ok_rsz := emit_allocator_invoke_temps(p, alloc_info, 3, size_temp, align_temp, old_ptr_temp, old_size_temp, proc_temp, data_temp)
+		if ok_rsz {
+			err_type_ap := append_error_type(tt)
+			emit_load_value_from_rbp(p, err_type_ap, -i32(res_rsz_err))
+			emit_store_value_at_rbp(p, err_type_ap, -i32(err_temp))
+			cmp_r64_imm32(e, .RAX, 4)
+			emit_jcc(p, .E, alloc_path_l)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .NE, append_error_label)
+			mov_r64_m64(e, .RAX, .RBP, -i32(res_rsz))
+			mov_m64_r64(e, .RBP, -i32(buf_temp), .RAX)
+			emit_jmp(p, resize_done_l)
+		}
+		bind_label(p, alloc_path_l)
 		res_new, _, res_new_err, ok_new := emit_allocator_invoke_temps(p, alloc_info, 0, size_temp, align_temp, -1, zero_temp, proc_temp, data_temp)
 		if ok_new {
 			err_type_ap := append_error_type(tt)
@@ -6807,6 +6835,7 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		_ = res_flen
 		_ = res_ferr
 		bind_label(p, skip_free_l)
+		bind_label(p, resize_done_l)
 		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
 		mov_r64_m64(e, .RAX, .RBP, -i32(buf_temp))
 		mov_m64_r64(e, .R9, 0, .RAX)
@@ -7626,7 +7655,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		{
 			tt := &p.m.program.types
 			left_call := expr.left
-			if left_call.kind != .Call && left_call.kind != .Make && left_call.kind != .New_Alloc && left_call.kind != .Overflow_Op && left_call.kind != .Type_Assert && left_call.kind != .Atomic && left_call.kind != .Append {
+			if left_call.kind != .Call && left_call.kind != .Make && left_call.kind != .New_Alloc && left_call.kind != .Overflow_Op && left_call.kind != .Type_Assert && left_call.kind != .Atomic && left_call.kind != .Append && !(left_call.kind == .Index && left_call.left != nil && types.kind_of(tt, left_call.left.type) == .Map) {
 				err_temp_off_b := alloc_temp(p, types.size_of(tt, left_call.type))
 				emit_expr(p, left_call)
 				emit_store_value_at_rbp(p, left_call.type, -i32(err_temp_off_b))
@@ -7693,6 +7722,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			} else if left_call.kind == .Type_Assert {
 				nret = 1 + left_call.or_index
 			} else if left_call.kind == .Atomic && left_call.or_index == 6 {
+				nret = 2
+			} else if left_call.kind == .Index && left_call.left != nil && types.kind_of(tt, left_call.left.type) == .Map {
 				nret = 2
 			} else if left_call.callee >= 0 {
 				nret = len(p.m.program.procs[left_call.callee].returns)
@@ -7801,6 +7832,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				nret = 1 + left_call.or_index
 			} else if left_call.kind == .Atomic && left_call.or_index == 6 {
 				nret = 2
+			} else if left_call.kind == .Index && left_call.left != nil && types.kind_of(tt, left_call.left.type) == .Map {
+				nret = 2
 			} else if left_call.callee >= 0 {
 				nret = len(p.m.program.procs[left_call.callee].returns)
 			} else {
@@ -7883,6 +7916,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_load_at_rax(p, expr.type)
 
 	case .Proc_Value:
+		if expr.callee == -3 {
+			// type_hasher_proc(T) sentinel: address of the generated
+			// per-type hasher helper, patched after proc emission.
+			off_thp := lea_rax_rip(e)
+			append(&p.m.hasher_value_fixups, Hasher_Fixup{disp_offset = off_thp, tid = types.ID(expr.or_index)})
+			break
+		}
 		if expr.callee < 0 {
 			xor_r32_r32(e, .RAX, .RAX)
 			break
@@ -9313,6 +9353,9 @@ append_error_type :: proc(tt: ^types.Table) -> types.ID {
 
 @(private)
 call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> types.ID {
+	if e.kind == .Index && e.left != nil && types.kind_of(&p.m.program.types, e.left.type) == .Map {
+		return e.type if index == 0 else types.BOOL
+	}
 	if e.kind == .Append {
 		return types.INT if index == 0 else append_error_type(&p.m.program.types)
 	}
@@ -9650,6 +9693,35 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	}
 	if call.kind == .Address_Of {
 		return emit_address_of_multi(p, call)
+	}
+	if call.kind == .Index && call.left != nil && types.kind_of(&p.m.program.types, call.left.type) == .Map {
+		// Map lookup as (value, found): zero value when missing.
+		e := &p.m.e
+		tt := &p.m.program.types
+		rets := make([dynamic]checked.Return_Info, 0, 2)
+		defer delete(rets)
+		append(&rets, checked.Return_Info{type = call.type, local = -1})
+		append(&rets, checked.Return_Info{type = types.BOOL, local = -1})
+		buf_off := alloc_temp(p, return_buffer_size(tt, rets[:]))
+		cursor := 0
+		val_slot := return_slot_offset(tt, call.type, &cursor)
+		bool_slot := return_slot_offset(tt, types.BOOL, &cursor)
+		emit_zero_bytes_at_rbp(p, -i32(buf_off), return_buffer_size(tt, rets[:]))
+		found_t, ptr_t := emit_map_lookup_common(p, call.left, call.right)
+		mov_r64_m64(e, .RAX, .RBP, -i32(ptr_t))
+		not_found_l := new_label(p)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, not_found_l)
+		mov_r64_r64(e, .RCX, .RAX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(buf_off) + i32(val_slot))
+		mov_r64_r64(e, .R8, .RAX)
+		mov_r64_r64(e, .RAX, .RCX)
+		mov_r64_r64(e, .RCX, .R8)
+		emit_copy_bytes(e, types.size_of(tt, call.type))
+		bind_label(p, not_found_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(found_t))
+		emit_store_value_at_rbp(p, types.BOOL, -i32(buf_off) + i32(bool_slot))
+		return buf_off
 	}
 	if call.kind != .Type_Assert {
 		return emit_call(p, call)
@@ -13206,6 +13278,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	defer emitter_destroy(&m.e)
 	defer delete(m.call_fixups)
 	defer delete(m.proc_value_fixups)
+	defer delete(m.hasher_value_fixups)
 	defer delete(m.bounds_fixups)
 	defer delete(m.relocations)
 	defer delete(m.ti_fixups)
@@ -13416,6 +13489,11 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	}
 	for fix in m.proc_value_fixups {
 		diff := offsets[fix.callee] - (fix.disp_offset + 4)
+		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+	for fix in m.hasher_value_fixups {
+		hoff := ensure_type_hasher(&m, fix.tid)
+		diff := hoff - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
 
