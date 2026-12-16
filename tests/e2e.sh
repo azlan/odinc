@@ -5570,6 +5570,92 @@ main :: proc() {
 }
 '
 
+build_and_run language_batch_regressions 42 'package main
+import "core:fmt"
+E :: enum { A = 5, B, C }
+BS :: bit_set[5..=9]
+Outer :: struct { using _: struct { x: int, y: int }, z: int }
+U :: union { int, string }
+calls := 0
+seen := 0
+mk :: proc() -> U { calls += 1; return U(42) }
+read_named :: proc() -> (r: int) {
+	defer { seen = r }
+	return 7
+}
+putm :: proc(m: ^map[string]int, k: string, v: int) {
+	if k not_in m^ { m[k] = {} }
+	m[k] = v
+}
+GCS: [2]string = {"alpha", "beta"}
+main :: proc() -> int {
+	// sparse / partial / enumerated arrays with offset enum
+	sp := #sparse [E]int{.C = 3}
+	if sp[.A] != 0 || sp[.B] != 0 || sp[.C] != 3 { return 1 }
+	fu := [E]int{1, 2, 3}
+	if fu[.A] != 1 || fu[.C] != 3 { return 2 }
+	pa := #partial [E]int{.B = 9}
+	if pa[.B] != 9 || pa[.A] != 0 { return 3 }
+	// bit_set ranges
+	bs: BS = {5, 9}
+	if !(5 in bs) || !(9 in bs) || (6 in bs) { return 4 }
+	letters: bit_set[97..=99] = {97, 99}
+	if !(97 in letters) || (98 in letters) { return 5 }
+	if (100 in letters) { return 6 }
+	// map literals
+	m := map[string]int{"a" = 1, "b" = 2}
+	if m["a"] != 1 || m["b"] != 2 || len(m) != 2 { return 7 }
+	if "c" in m { return 8 }
+	total := 0
+	for k, v in m { total += v + len(k) }
+	if total != 5 { return 9 }
+	// string16 / cstring16
+	s16 := string16("abc")
+	if len(s16) != 3 { return 10 }
+	c16 := cstring16("xy")
+	if c16 == nil { return 11 }
+	if len(string16(c16)) != 2 { return 12 }
+	if typeid_of(string16) == typeid_of(string) { return 13 }
+	// promoted struct literal fields
+	o := Outer{x = 1, y = 2, z = 3}
+	if o.x != 1 || o.y != 2 || o.z != 3 { return 14 }
+	// named result visible to defer
+	if read_named() != 7 || seen != 7 { return 15 }
+	// empty string literal has nil data
+	es := ""
+	if raw_data(es) != nil { return 16 }
+	delete(es)
+	// complex32 + endian
+	c32: complex32 = complex(f16(1), f16(2))
+	if real(c32) != 1 || imag(c32) != 2 { return 17 }
+	be: i16be = 300
+	if i16(be) != 300 || transmute(u16)be != 11265 { return 18 }
+	fb: f32be = 2.5
+	if f32(fb) != 2.5 { return 19 }
+	// deep struct equality with strings
+	type_assert :: proc() -> bool { return true }
+	_ = type_assert
+	St :: struct { name: string, n: int }
+	s1 := St{name = "hi", n = 3}
+	s2 := St{name = "hi", n = 3}
+	if s1 != s2 { return 20 }
+	// const string array contents
+	if GCS[0] != "alpha" || GCS[1] != "beta" { return 21 }
+	// pointer-to-map index/insert
+	pm: map[string]int
+	putm(&pm, "k", 9)
+	if pm["k"] != 9 { return 22 }
+	// switch on call evaluates once and binds payload
+	switch x in mk() {
+	case int:
+		if x != 42 || calls != 1 { return 23 }
+	case:
+		return 24
+	}
+	fmt.println("ok")
+	return 42
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
