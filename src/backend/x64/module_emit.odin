@@ -4748,7 +4748,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Nil_Literal:
 		nil_kind := types.kind_of(&p.m.program.types, expr.type)
 		switch nil_kind {
-		case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr, .Map:
+		case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr:
 			mov_r32_imm32(e, .RAX, 0)
 		case .String, .Slice, .Any:
 			temp_off := alloc_temp(p, 16)
@@ -4759,7 +4759,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		case .Int, .Bool, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Typeid, .I128, .U128, .Bit_Set:
 			mov_r32_imm32(e, .RAX, 0)
-		case .Union, .Dynamic:
+		case .Union, .Dynamic, .Map:
 			temp_off_u := alloc_temp(p, types.size_of(&p.m.program.types, expr.type))
 			emit_zero_bytes_at_rbp(p, -i32(temp_off_u), types.size_of(&p.m.program.types, expr.type))
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_u))

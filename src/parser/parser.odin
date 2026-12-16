@@ -2340,8 +2340,13 @@ scan_type_tokens :: proc(p: ^Parser, file: ^source.File, start: int) -> int {
 		return i
 	}
 	if k == .Ident {
-		if text_of(file, p.tokens[i]) == "type_of" && i + 1 < len(p.tokens) && p.tokens[i + 1].kind == .LParen {
+		name_scan := text_of(file, p.tokens[i])
+		if name_scan == "type_of" && i + 1 < len(p.tokens) && p.tokens[i + 1].kind == .LParen {
 			return scan_matching(p, i + 1, .LParen, .RParen) + 1
+		}
+		if (name_scan == "map" || name_scan == "bit_set") && i + 1 < len(p.tokens) && p.tokens[i + 1].kind == .LBracket {
+			j_scan := scan_matching(p, i + 1, .LBracket, .RBracket) + 1
+			return scan_type_tokens(p, file, j_scan)
 		}
 		i += 1
 		had_dot := false
