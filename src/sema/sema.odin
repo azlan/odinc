@@ -3129,7 +3129,12 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			if !tid_os_ok {
 				return {}, false
 			}
-			if fname_os, fname_os_ok := string_arg_value(env.tt, e.args[1]); fname_os_ok {
+			tid_os = strip_distinct_id(env.tt, tid_os)
+			for types.kind_of(env.tt, tid_os) == .Pointer {
+				tid_os = types.elem_of(env.tt, tid_os)
+				tid_os = strip_distinct_id(env.tt, tid_os)
+			}
+			if fname_os, fname_os_ok := string_arg_value(env.tt, e.args[1]); fname_os_ok && (types.kind_of(env.tt, tid_os) == .Struct || types.kind_of(env.tt, tid_os) == .Soa) {
 				for fld_os in types.struct_data(env.tt, tid_os).fields {
 					if fld_os.name == fname_os {
 						return Const_Value{type = types.INT, int_value = u64(fld_os.offset)}, true
@@ -12385,6 +12390,37 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			}
 		}
 	}
+	// ^Outer -> ^Inner (or [^] forms) through a promoted `using` field:
+	// the pointer is adjusted by the field's offset.
+	{
+		src_k_up := types.kind_of(&c.program.types, expr.type)
+		dst_k_up := types.kind_of(&c.program.types, want)
+		if (src_k_up == .Pointer || src_k_up == .Multi_Pointer) && (dst_k_up == .Pointer || dst_k_up == .Multi_Pointer) && !(src_k_up == .Multi_Pointer && dst_k_up == .Pointer) {
+			src_elem_up := strip_distinct_id(&c.program.types, types.elem_of(&c.program.types, expr.type))
+			dst_elem_up := strip_distinct_id(&c.program.types, types.elem_of(&c.program.types, want))
+			if types.kind_of(&c.program.types, src_elem_up) == .Struct && types.kind_of(&c.program.types, dst_elem_up) == .Struct && src_elem_up != dst_elem_up {
+				if off_up, found_up := find_using_field_offset(&c.program.types, src_elem_up, dst_elem_up, 0); found_up {
+					if off_up != 0 {
+						saved_up := expr^
+						inner_up := new_expr(c)
+						inner_up^ = saved_up
+						off_node_up := new_expr(c)
+						off_node_up.kind = .Int_Literal
+						off_node_up.type = types.INT
+						off_node_up.pos = expr.pos
+						off_node_up.int_value = u64(i64(off_up))
+						expr.kind = .Binary
+						expr.binary_op = .Add
+						expr.left = inner_up
+						expr.right = off_node_up
+						expr.args = nil
+					}
+					expr.type = want
+					return true
+				}
+			}
+		}
+	}
 	// Pointer-family coercions involving rawptr.
 	{
 		src_k := types.kind_of(&c.program.types, expr.type)
@@ -13004,8 +13040,41 @@ find_soa_ptr_chain :: proc(tt: ^types.Table, struct_id: types.ID, name: string, 
 	return
 }
 
-find_promoted_field :: proc(tt: ^types.Table, struct_id: types.ID, name: string, base_offset: int, depth: int) -> (offset: int, type: types.ID, found: bool) {
+// Offset of `target` struct type reachable from `struct_id` through a
+// chain of `using` fields (for ^Outer -> ^Inner pointer coercions).
+@(private)
+find_using_field_offset :: proc(tt: ^types.Table, struct_id: types.ID, target: types.ID, depth: int) -> (offset: int, found: bool) {
 	if depth > 64 {
+		return 0, false
+	}
+	data := types.struct_data(tt, struct_id)
+	for f in data.fields {
+		if !f.is_using {
+			continue
+		}
+		ft_base := strip_distinct_id(tt, f.type)
+		if ft_base == target {
+			return f.offset, true
+		}
+		if types.kind_of(tt, ft_base) == .Struct {
+			if sub_off, sub_ok := find_using_field_offset(tt, ft_base, target, depth + 1); sub_ok {
+				return f.offset + sub_off, true
+			}
+		}
+	}
+	return 0, false
+}
+
+find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: string, base_offset: int, depth: int) -> (offset: int, type: types.ID, found: bool) {
+	if depth > 64 {
+		return 0, types.INVALID, false
+	}
+	struct_id := struct_id_in
+	for types.kind_of(tt, struct_id) == .Pointer {
+		struct_id = types.elem_of(tt, struct_id)
+	}
+	struct_id = strip_distinct_id(tt, struct_id)
+	if types.kind_of(tt, struct_id) != .Struct && types.kind_of(tt, struct_id) != .Soa {
 		return 0, types.INVALID, false
 	}
 	data := types.struct_data(tt, struct_id)
@@ -13220,6 +13289,28 @@ collect_quat_terms :: proc(ex: ^checked.Expr, neg: bool, comp: int, terms: ^[4][
 		append(&terms[ci], ex)
 		append(&signs[ci], neg)
 		return true
+	}
+	return false
+}
+
+// True when a callee name is a live polymorphic substitution (type
+// parameter or value parameter of the procedure being instantiated).
+// Const-alias rewriting in check_call must not hijack such names: a
+// package-level const that happens to share the parameter's name (e.g.
+// a proc-group alias `T :: get` colliding with a `$T` type parameter's
+// conversion call `T(x)`) would otherwise be resolved as the callee.
+@(private)
+callee_name_is_substed :: proc(c: ^Checker, name: string) -> bool {
+	tt := &c.program.types
+	if _, ok := types.lookup_subst(tt, name); ok { return true }
+	if _, ok := types.lookup_int_subst(tt, name); ok { return true }
+	if len(name) > 0 && name[0] != '$' && len(name) < 63 {
+		buf: [64]u8
+		buf[0] = '$'
+		for i in 0 ..< len(name) { buf[1 + i] = name[i] }
+		dname := string(buf[:1 + len(name)])
+		if _, ok := types.lookup_subst(tt, dname); ok { return true }
+		if _, ok := types.lookup_int_subst(tt, dname); ok { return true }
 	}
 	return false
 }
@@ -14131,6 +14222,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				return nil
 			}
 			exp_left_in := right_pre.type
+			for types.kind_of(&c.program.types, exp_left_in) == .Pointer || types.is_distinct(&c.program.types, exp_left_in) {
+				exp_left_in = types.elem_of(&c.program.types, exp_left_in)
+			}
 			if types.kind_of(&c.program.types, exp_left_in) == .Bit_Set {
 				exp_left_in = types.elem_of(&c.program.types, exp_left_in)
 			} else if types.kind_of(&c.program.types, exp_left_in) == .Map {
@@ -14639,8 +14733,31 @@ diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type
 			}
 			out.type = left.type
 		case .In, .Not_In:
-			if types.kind_of(&c.program.types, right.type) == .Map {
-				key_t_in := types.info_of(&c.program.types, right.type).key_elem
+			in_rhs_t := right.type
+			for {
+				if types.kind_of(&c.program.types, in_rhs_t) == .Pointer {
+					in_rhs_t = types.elem_of(&c.program.types, in_rhs_t)
+					continue
+				}
+				if types.is_distinct(&c.program.types, in_rhs_t) {
+					in_rhs_t = types.elem_of(&c.program.types, in_rhs_t)
+					continue
+				}
+				break
+			}
+			// 'in' auto-dereferences pointer right-hand sides (maps and
+			// bit_sets alike); materialize the deref for the backend.
+			for types.kind_of(&c.program.types, right.type) == .Pointer {
+				dw_in := new_expr(c)
+				dw_in.kind = .Deref
+				dw_in.left = right
+				dw_in.type = types.elem_of(&c.program.types, right.type)
+				dw_in.pos = right.pos
+				right = dw_in
+			}
+			out.right = right
+			if types.kind_of(&c.program.types, in_rhs_t) == .Map {
+				key_t_in := types.info_of(&c.program.types, in_rhs_t).key_elem
 				if left.type != key_t_in && !coerce_expr(c, left, key_t_in) {
 					diag.add(c.diags, e.pos, "'in' map key has type %s, expected %s", type_name(&c.program.types, left.type), type_name(&c.program.types, key_t_in))
 					return nil
@@ -16686,7 +16803,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			}
 		}
-		if e.left != nil && e.left.kind == .Ident && c.const_env != nil {
+		if e.left != nil && e.left.kind == .Ident && c.const_env != nil && !callee_name_is_substed(c, e.left.name) {
 			decl_al: ^ast.Const_Decl = find_nested_override(c.const_env, e.left.name)
 			if decl_al == nil {
 				if ci_al := find_const(c.const_env, e.left.name); ci_al >= 0 {
@@ -16698,8 +16815,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				e.left = nil
 			}
 		}
-		if (e.left != nil && e.left.kind == .Ident || e.name != "") && c.const_env != nil {
-			ci_bs_name := e.left.name if e.left != nil && e.left.kind == .Ident else e.name
+		bs_name0 := e.left.name if e.left != nil && e.left.kind == .Ident else e.name
+		if (e.left != nil && e.left.kind == .Ident || e.name != "") && c.const_env != nil && !callee_name_is_substed(c, bs_name0) {
+			ci_bs_name := bs_name0
 			decl_bs: ^ast.Const_Decl = find_nested_override(c.const_env, ci_bs_name)
 			if decl_bs == nil {
 				if ci_bs := find_const(c.const_env, ci_bs_name); ci_bs >= 0 {
@@ -17878,9 +17996,10 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			for a, i in e.args {
 				saved_nd_arg := len(c.diags.items)
 				ca := check_expr_impl(c, a, false, true)
-				if ca == nil && (a.kind == .Set_Literal || a.kind == .Struct_Literal || a.kind == .Array_Literal) && group_members != nil {
-					// Brace literals need a candidate's parameter type as
-					// expected type; retry against each group member.
+				if ca == nil && (a.kind == .Set_Literal || a.kind == .Struct_Literal || a.kind == .Array_Literal || a.kind == .Implicit_Selector) && group_members != nil {
+					// Brace literals and implicit selectors need a
+					// candidate's parameter type as expected type; retry
+					// against each group member.
 					resize(&c.diags.items, saved_nd_arg)
 					saved_kind_arg := a.kind
 					for mi_arg in group_members {
@@ -19812,8 +19931,15 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			out.type = types.elem_of(&c.program.types, out.left.type)
 			out.args = make([]^checked.Expr, len(e.args) - 1)
+			// Only the trailing memory-order arguments (.Explicit forms)
+			// take Atomic_Memory_Order as expected type; value arguments
+			// can themselves be implicit selectors (enum values).
+			n_order_atom := 0
+			if strings.has_suffix(call_cb, "_explicit") {
+				n_order_atom = 2 if strings.contains(call_cb, "compare_exchange") else 1
+			}
 			for a, ai in e.args[1:] {
-				if a.kind == .Implicit_Selector && ord_id_atom != types.INVALID {
+				if ai >= len(e.args) - 1 - n_order_atom && a.kind == .Implicit_Selector && ord_id_atom != types.INVALID {
 					c.expected_type = ord_id_atom
 				} else if out.type != types.INVALID {
 					convert_brace_literal(c, a, out.type)
