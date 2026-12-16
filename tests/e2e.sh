@@ -5806,6 +5806,114 @@ main :: proc() -> int {
 }'
 
 
+build_and_run ctx_restore_no_cross_proc 42 'package main
+import "core:fmt"
+inner :: proc($U: bool) -> int {
+	when U { _ = U }
+	t := 0
+	lp: for i in 0 ..< 3 {
+		t += 1
+		if i == 1 { break lp }
+	}
+	if context.allocator.procedure == nil { return -1 }
+	r: int
+	switch t {
+	case 2:
+		r = 2
+	case:
+		r = -2
+	}
+	if context.allocator.procedure == nil { return -3 }
+	return r
+}
+outer :: proc() -> int {
+	{
+		context.allocator = context.temp_allocator
+		return inner(false)
+	}
+}
+main :: proc() -> int {
+	_ = fmt.eprintln
+	v := outer()
+	if v != 2 { return 1 }
+	return 42
+}'
+
+
+build_and_run shared_nil_tag_compare 42 'package main
+S :: struct { pos: int }
+Inner :: union { S, int }
+E1 :: union #shared_nil { Inner }
+main :: proc() -> int {
+	a: E1 = Inner(S{0})
+	if a == nil { return 1 }
+	b: E1 = Inner(S{5})
+	if b == nil { return 2 }
+	c: E1 = nil
+	if c != nil { return 3 }
+	e: E1
+	if e != nil { return 4 }
+	g: E1 = Inner(int(0))
+	if g == nil { return 5 }
+	h: E1 = Inner(nil)
+	if h != nil { return 6 }
+	return 42
+}'
+
+
+expect_reject shared_nil_bad_variant "must have a 'nil' value" 'package main
+E1 :: union #shared_nil { int }
+main :: proc() { e: E1 = 5; _ = e }'
+
+
+build_and_run make_multi_pointer 42 'package main
+main :: proc() -> int {
+	p := make([^]int, 4)
+	if p == nil { return 1 }
+	p[0] = 10; p[1] = 20; p[2] = 30; p[3] = 40
+	s := 0
+	for i in 0 ..< 4 { s += p[i] }
+	free(p)
+	if s != 100 { return 2 }
+	q := make([^]byte, 3)
+	q[0] = 97; q[1] = 98; q[2] = 99
+	if q[0] != 97 || q[1] != 98 || q[2] != 99 { return 3 }
+	free(q)
+	return 42
+}'
+
+
+build_and_run caret_deref_assign 42 'package main
+S :: struct { data: rune }
+main :: proc() -> int {
+	node := new(S)
+	node ^= {120}
+	if node.data != 120 { return 1 }
+	free(node)
+	b: bit_set[enum{A, B}]
+	p := &b
+	p ^= {.A}
+	if .A not_in b { return 2 }
+	return 42
+}'
+
+
+build_and_run make_new_zeroed 42 'package main
+main :: proc() -> int {
+	for round in 0 ..< 50 {
+		a := make([]int, 64)
+		for i in 0 ..< 64 { a[i] = 1000 + round }
+		free(raw_data(a))
+		b := make([]int, 64)
+		for v in b { if v != 0 { return 1 } }
+		c := new([20]int)
+		for v in c^ { if v != 0 { return 2 } }
+		free(c)
+	}
+	return 42
+}'
+
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
