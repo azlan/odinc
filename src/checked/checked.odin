@@ -130,6 +130,7 @@ Procedure :: struct {
 	is_never: bool,
 	optional_ok: bool,
 	is_stub: bool,
+	is_builtin_wrapper: bool,
 	is_init: bool,
 	is_fini: bool,
 	has_context: bool,

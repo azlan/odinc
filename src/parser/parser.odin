@@ -479,6 +479,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		}
 		simd_len_name := ""
 		simd_len := 0
+		simd_len_expr: ^ast.Expr = nil
 		if peek(p).kind == .Dollar {
 			advance(p)
 			simd_len_tok, simd_len_ok := expect(p, .Ident)
@@ -486,14 +487,25 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				return nil, false
 			}
 			simd_len_name = fmt.aprintf("$%s", text_of(file, simd_len_tok))
-		} else if peek(p).kind == .Ident {
+		} else if peek(p).kind == .Ident && peek_next(p).kind == .RBracket {
 			simd_len_name = text_of(file, advance(p))
-		} else {
-			len_tok, len_ok := expect(p, .Int_Lit)
-			if !len_ok {
+		} else if peek(p).kind == .Int_Lit && peek_next(p).kind == .RBracket {
+			len_tok := advance(p)
+			simd_len = int(len_tok.int_value)
+		} else if peek(p).kind != .RBracket {
+			len_expr, len_expr_ok := parse_expr_nested(p, file)
+			if !len_expr_ok {
 				return nil, false
 			}
-			simd_len = int(len_tok.int_value)
+			if len_expr.kind == .Ident {
+				simd_len_name = len_expr.name
+			} else if lv, lv_ok := eval_parser_const_int(p, len_expr); lv_ok {
+				simd_len = lv
+			} else {
+				simd_len_expr = len_expr
+			}
+		} else {
+			/* empty */
 		}
 		if _, rb_ok := expect(p, .RBracket); !rb_ok {
 			return nil, false
@@ -506,6 +518,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.elem = elem
 		node.array_len = simd_len
 		node.array_len_name = simd_len_name
+		node.array_len_expr = simd_len_expr
 		return node, true
 	}
 	if peek(p).kind == .LParen {
@@ -6687,6 +6700,19 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 
 	case .LBrace:
+		// Keyed array literal using implicit enum selectors: {.A = x, .B = y}
+		if p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Dot && p.tokens[p.at + 2].kind == .Ident && p.tokens[p.at + 3].kind == .Assign {
+			args, keys, _, args_ok := parse_array_literal_args(p, file)
+			if !args_ok {
+				return nil, false
+			}
+			node := alloc_expr(p)
+			node.kind = .Array_Literal
+			node.pos = tok.pos
+			node.args = args
+			node.key_exprs = keys
+			return node, true
+		}
 		args, arg_names, has_keys, args_ok := parse_brace_literal_args(p, file)
 		if !args_ok {
 			return nil, false
@@ -6759,6 +6785,21 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			return type_node, true
 		}
 		if peek(p).kind == .LBrace && !p.suppress_struct_literal && peek(p).line == name_tok.line {
+			if p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Dot && p.tokens[p.at + 2].kind == .Ident && p.tokens[p.at + 3].kind == .Assign {
+				args, keys, _, args_ok := parse_array_literal_args(p, file)
+				if !args_ok {
+					return nil, false
+				}
+				te := new_type_expr(p, .Named, name_tok.pos)
+				te.name = text_of(file, name_tok)
+				node := alloc_expr(p)
+				node.kind = .Array_Literal
+				node.pos = name_tok.pos
+				node.type_expr = te
+				node.args = args
+				node.key_exprs = keys
+				return node, true
+			}
 			args, arg_names, args_ok := parse_struct_literal_fields(p, file)
 			if !args_ok {
 				return nil, false

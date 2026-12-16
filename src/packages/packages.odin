@@ -1598,6 +1598,14 @@ merge_pending_packages :: proc(ctx: ^Load_Context) -> bool {
 					parsed_proc.is_stdlib = true
 				}
 			}
+			if strings.has_suffix(ctx.packages[pi].path, "/base/runtime") {
+				for &parsed_proc in parsed.procs {
+					parsed_proc.is_builtin_wrapper = true
+				}
+				for &parsed_group in parsed.proc_groups {
+					parsed_group.is_builtin_wrapper = true
+				}
+			}
 			append(&ctx.packages[pi].files, parsed)
 			ctx.file_locs[parsed] = pf.loc
 		}

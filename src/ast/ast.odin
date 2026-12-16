@@ -168,6 +168,7 @@ Enum_Decl :: struct {
 Proc_Group_Decl :: struct {
 	name: string,
 	private_file: bool,
+	is_builtin_wrapper: bool,
 	name_pos: int,
 	pos: int,
 	members: []string,
@@ -244,6 +245,7 @@ Proc :: struct {
 	enclosing_poly_names: []string,
 	private_file: bool,
 	is_stdlib: bool,
+	is_builtin_wrapper: bool,
 	asm_body: string,
 	asm_ins: []Asm_Map,
 	asm_outs: []Asm_Map,

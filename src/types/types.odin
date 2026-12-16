@@ -168,6 +168,7 @@ Table :: struct {
 	slice_ids: map[ID]ID,
 	dynamic_ids: map[ID]ID,
 	array_ids: map[int]ID,
+	enum_array_ids: map[int]ID,
 	bit_set_ids: map[int]ID,
 	simd_ids: map[int]ID,
 	map_ids: map[int]ID,
@@ -183,6 +184,7 @@ table_init :: proc(t: ^Table) {
 	t.slice_ids = make(map[ID]ID)
 	t.dynamic_ids = make(map[ID]ID)
 	t.array_ids = make(map[int]ID)
+	t.enum_array_ids = make(map[int]ID)
 	t.bit_set_ids = make(map[int]ID)
 	t.simd_ids = make(map[int]ID)
 	t.map_ids = make(map[int]ID)
@@ -683,6 +685,32 @@ add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
 	})
 	id := ID(len(t.infos) - 1)
 	t.array_ids[akey] = id
+	return id
+}
+
+add_enumerated_array :: proc(t: ^Table, elem: ID, index_enum: ID) -> ID {
+	if t.enum_array_ids == nil {
+		t.enum_array_ids = make(map[int]ID)
+	}
+	length := info_of(t, index_enum).array_len
+	akey := int((i64(elem) << 32) | (i64(index_enum) & 0xffffffff))
+	if id, ok := t.enum_array_ids[akey]; ok {
+		return id
+	}
+	einfo := info_of(t, elem)
+	arr_name := fmt.aprintf("[%s]%s", info_of(t, index_enum).name, einfo.name)
+	append(&t.infos, Info{
+		kind = .Array,
+		size = einfo.size * length,
+		align = einfo.align,
+		elem = elem,
+		key_elem = index_enum,
+		array_len = length,
+		name = arr_name,
+		owns_name = true,
+	})
+	id := ID(len(t.infos) - 1)
+	t.enum_array_ids[akey] = id
 	return id
 }
 

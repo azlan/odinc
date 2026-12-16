@@ -5474,6 +5474,70 @@ main :: proc() {
 	delete(s, g)
 }'
 
+build_and_run_output stdlib_enum_arrays_nested_generics_and_abi_edges 0 $'10 20 30\n7 true\n3 6\n12 4\n13\n24 4\n10\ntrue\n1' 'package main
+import "base:intrinsics"
+import "base:runtime"
+import "core:fmt"
+import "core:simd"
+
+PAD_COUNT :: (64 - size_of(Sized)) / 8
+Sized :: struct {
+	a: u32,
+	b: u64,
+	c: [2]u64,
+}
+Padded :: [PAD_COUNT]u8
+
+Color :: enum u8 { Red, Green, Blue }
+Nums :: [Color]int
+Global_Array := [3]int{4, 5, 6}
+
+Rec :: struct {
+	kind: enum {None, Some},
+	value: int,
+}
+
+ErrA :: enum u8 { None, Bad }
+Err1 :: union #shared_nil { ErrA }
+Err2 :: union #shared_nil { ErrA, Err1 }
+
+nested_generic :: proc($W: int) -> int {
+	load :: proc(p: int, $MUL: bool) -> int {
+		return p * 3 if MUL else p
+	}
+	return load(4, W == 2)
+}
+
+with_defaults :: proc(x: int, add := 5, scale := 2) -> int {
+	return x * scale + add
+}
+
+step :: proc(pp: ^[^]u8) {
+	pp^ = pp[2:]
+}
+
+main :: proc() {
+	arr := Nums{.Red = 10, .Green = 20, .Blue = 30}
+	fmt.println(arr[.Red], arr[.Green], arr[.Blue])
+	rec := Rec{.Some, 7}
+	fmt.println(rec.value, rec.kind == .Some)
+	vals := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	p := raw_data(vals[:])
+	step(&p)
+	fmt.println(p[0], p[3])
+	fmt.println(nested_generic(2), nested_generic(3))
+	fmt.println(with_defaults(4))
+	fmt.println(size_of(Global_Array), size_of(Padded))
+	fmt.println(simd.reduce_add_pairs(#simd[4]i32{1, 2, 3, 4}))
+	u: Err2 = Err2(Err1(ErrA.Bad))
+	fmt.println(u != nil)
+	ds: [1][dynamic]int
+	append(&ds[0], 7)
+	for &v in ds { delete(v) }
+	intrinsics.prefetch_read_data(&vals[0], 3)
+	fmt.println(len(ds[0]))
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
