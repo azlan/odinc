@@ -7,6 +7,7 @@ File :: struct {
 	line_starts: [dynamic]int,
 	feature_dynamic_literals: bool,
 	feature_using_stmt: bool,
+	feature_private_file: bool,
 }
 
 file_init :: proc(f: ^File, path, text: string) {

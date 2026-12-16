@@ -38,6 +38,9 @@ Parser :: struct {
 	pending_is_static: bool,
 	cur_is_static: bool,
 	pending_private_file: bool,
+	pending_private_explicit: bool,
+	pending_private_value: bool,
+	file_private_all: bool,
 	cur_when_cond: ^ast.Expr,
 	cur_when_neg: bool,
 	pending_optional_ok: bool,
@@ -72,6 +75,13 @@ suppress_struct_literal: bool,
 }
 
 	@(private)
+private_file_value :: proc(p: ^Parser) -> bool {
+	if p.pending_private_explicit {
+		return p.pending_private_value
+	}
+	return p.pending_private_file || p.file_private_all
+}
+
 skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 	found_test := false
 	for peek(p).kind == .At {
@@ -157,8 +167,12 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 				if text_of(file, tok) == "fini" {
 					p.pending_is_fini = true
 				}
-				if text_of(file, tok) == "private" && peek(p).kind == .Assign && peek_next(p).kind == .String_Lit && text_of(file, peek_next(p)) == "\"file\"" {
-					p.pending_private_file = true
+				if text_of(file, tok) == "private" && peek(p).kind == .Assign && peek_next(p).kind == .String_Lit {
+					p.pending_private_explicit = true
+					p.pending_private_value = text_of(file, peek_next(p)) == "\"file\""
+					if p.pending_private_value {
+						p.pending_private_file = true
+					}
 				}
 				if text_of(file, tok) == "link_name" && peek(p).kind == .Assign && peek_next(p).kind == .String_Lit {
 					raw_ln := text_of(file, peek_next(p))
@@ -2095,7 +2109,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 }
 
 parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil) -> (result: ^ast.File, ok: bool) {
-	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals, allow_using_stmt = file.feature_using_stmt, type_names = type_names, value_names = value_names}
+	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals, allow_using_stmt = file.feature_using_stmt, file_private_all = file.feature_private_file, type_names = type_names, value_names = value_names}
 	if defined_names != nil {
 		p.defined_names = defined_names
 	} else {
@@ -2746,8 +2760,9 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 
 @(private)
 parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Decl, ok: bool) {
-	sd.private_file = p.pending_private_file
+	sd.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	name_tok := advance(p)
 	sd.name = text_of(file, name_tok)
 	sd.name_pos = name_tok.pos
@@ -2875,8 +2890,9 @@ parse_enum_member_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Enum_Fi
 
 @(private)
 parse_enum_decl :: proc(p: ^Parser, file: ^source.File) -> (ed: ast.Enum_Decl, ok: bool) {
-	ed.private_file = p.pending_private_file
+	ed.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	name_tok := advance(p)
 	ed.name = text_of(file, name_tok)
 	ed.name_pos = name_tok.pos
@@ -3286,8 +3302,9 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 
 @(private)
 parse_proc_group :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Proc_Group_Decl, ok: bool) {
-	gd.private_file = p.pending_private_file
+	gd.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	name_tok := advance(p)
 	gd.name = text_of(file, name_tok)
 	gd.name_pos = name_tok.pos
@@ -3339,8 +3356,9 @@ parse_proc_group :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Proc_Group_
 
 @(private)
 parse_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> (ptd: ast.Proc_Type_Decl, ok: bool) {
-	ptd.private_file = p.pending_private_file
+	ptd.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	name_tok := advance(p)
 	ptd.name = text_of(file, name_tok)
 	ptd.name_pos = name_tok.pos
@@ -3354,8 +3372,9 @@ parse_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> (ptd: ast.Proc_T
 
 @(private)
 parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl, ok: bool) {
-	ud.private_file = p.pending_private_file
+	ud.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	name_tok := advance(p)
 	ud.name = text_of(file, name_tok)
 	ud.name_pos = name_tok.pos
@@ -3444,8 +3463,9 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 
 @(private)
 parse_simd_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Simd_Decl, ok: bool) {
-	sd.private_file = p.pending_private_file
+	sd.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	name_tok := advance(p)
 	sd.name = text_of(file, name_tok)
 	sd.name_pos = name_tok.pos
@@ -3660,8 +3680,9 @@ parse_bitfield_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_D
 
 @(private)
 parse_bit_set_decl :: proc(p: ^Parser, file: ^source.File) -> (bd: ast.Bit_Set_Decl, ok: bool) {
-	bd.private_file = p.pending_private_file
+	bd.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	name_tok := advance(p)
 	bd.name = text_of(file, name_tok)
 	bd.name_pos = name_tok.pos
@@ -3675,8 +3696,9 @@ parse_bit_set_decl :: proc(p: ^Parser, file: ^source.File) -> (bd: ast.Bit_Set_D
 
 @(private)
 parse_distinct_decl :: proc(p: ^Parser, file: ^source.File) -> (dd: ast.Distinct_Decl, ok: bool) {
-	dd.private_file = p.pending_private_file
+	dd.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	name_tok := advance(p)
 	dd.name = text_of(file, name_tok)
 	dd.name_pos = name_tok.pos
@@ -3743,8 +3765,9 @@ eval_parser_const_int :: proc(p: ^Parser, e: ^ast.Expr) -> (int, bool) {
 parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: bool) {
 	cd.when_cond = p.cur_when_cond
 	cd.when_neg = p.cur_when_neg
-	cd.private_file = p.pending_private_file
+	cd.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	name_tok := advance(p)
 	cd.name = text_of(file, name_tok)
 	cd.name_pos = name_tok.pos
@@ -3862,8 +3885,9 @@ grouped_const_ahead :: proc(p: ^Parser) -> bool {
 
 @(private)
 parse_consts_group :: proc(p: ^Parser, file: ^source.File) -> (cds: []ast.Const_Decl, ok: bool) {
-	private_file := p.pending_private_file
+	private_file := private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	names := make([dynamic]lexer.Token, 0, 4)
 	defer delete(names)
 	name_tok, name_ok := expect(p, .Ident)
@@ -3920,8 +3944,9 @@ parse_consts_group :: proc(p: ^Parser, file: ^source.File) -> (cds: []ast.Const_
 }
 
 parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl, ok: bool) {
-	private_file := p.pending_private_file
+	private_file := private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	names := make([dynamic]lexer.Token, 0, 2)
 	defer delete(names)
 	append(&names, advance(p))
@@ -4100,8 +4125,8 @@ rewrite_expr_ref_name :: proc(e: ^ast.Expr, from_name, to_name: string) {
 }
 
 @(private)
-rewrite_stmt_ref_name :: proc(stmt: ^ast.Stmt, from_name, to_name: string) {
-	if stmt == nil {
+rewrite_stmt_ref_name :: proc(stmt: ^ast.Stmt, from_name, to_name: string, shadowed: bool = false) {
+	if stmt == nil || shadowed {
 		return
 	}
 	rewrite_type_ref_name(stmt.type_expr, from_name, to_name)
@@ -4116,18 +4141,44 @@ rewrite_stmt_ref_name :: proc(stmt: ^ast.Stmt, from_name, to_name: string) {
 	rewrite_expr_ref_name(stmt.cond, from_name, to_name)
 	rewrite_stmt_ref_name(stmt.init, from_name, to_name)
 	rewrite_stmt_ref_name(stmt.post, from_name, to_name)
-	for bs in stmt.body {
-		rewrite_stmt_ref_name(bs, from_name, to_name)
+	body_shadow_rn := shadowed
+	if stmt.kind == .For_Iter {
+		for n in stmt.names {
+			if n == from_name {
+				body_shadow_rn = true
+			}
+		}
 	}
-	for bs in stmt.else_body {
-		rewrite_stmt_ref_name(bs, from_name, to_name)
+	if stmt.switch_var == from_name {
+		body_shadow_rn = true
 	}
+	rewrite_stmts_ref_name(stmt.body, from_name, to_name, body_shadow_rn)
+	rewrite_stmts_ref_name(stmt.else_body, from_name, to_name, body_shadow_rn)
 	for c in stmt.cases {
 		for v in c.values {
 			rewrite_expr_ref_name(v, from_name, to_name)
 		}
-		for bs in c.body {
-			rewrite_stmt_ref_name(bs, from_name, to_name)
+		rewrite_stmts_ref_name(c.body, from_name, to_name, body_shadow_rn)
+	}
+}
+
+@(private)
+rewrite_stmts_ref_name :: proc(stmts: []^ast.Stmt, from_name, to_name: string, shadowed: bool) {
+	shadow := shadowed
+	for bs in stmts {
+		if bs == nil {
+			continue
+		}
+		rewrite_stmt_ref_name(bs, from_name, to_name, shadow)
+		if bs.kind == .Var_Decl {
+			if bs.name == from_name {
+				shadow = true
+			}
+			for n in bs.names {
+				if n == from_name {
+					shadow = true
+				}
+			}
 		}
 	}
 }
@@ -4146,9 +4197,7 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 	_ = apply
 	// Bodies of nested procs added during this body also see these names.
 	rewrite_all :: proc(p2: ^Parser, body: []^ast.Stmt, snap_procs2: int, from_name, to_name: string) {
-		for bs in body {
-			rewrite_stmt_ref_name(bs, from_name, to_name)
-		}
+		rewrite_stmts_ref_name(body, from_name, to_name, false)
 		for &nc2 in p2.nested_consts {
 			rewrite_expr_ref_name(nc2.expr, from_name, to_name)
 		}
@@ -4186,8 +4235,14 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 				rewrite_type_ref_name(pr.type_expr, from_name, to_name)
 			}
 			rewrite_type_ref_name(np.return_type, from_name, to_name)
-			for bs in np.body {
-				rewrite_stmt_ref_name(bs, from_name, to_name)
+			{
+				param_shadow_rn := false
+				for prm_rn in np.params {
+					if prm_rn.name == from_name {
+						param_shadow_rn = true
+					}
+				}
+				rewrite_stmts_ref_name(np.body, from_name, to_name, param_shadow_rn)
 			}
 		}
 	}
@@ -4332,7 +4387,11 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 				for &pr in np.params { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
 				for &pr in np.returns { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
 				rewrite_type_ref_name(np.return_type, orig, mangled)
-				for bs in np.body { rewrite_stmt_ref_name(bs, orig, mangled) }
+				{
+					psh4365 := false
+					for prm4365 in np.params { if prm4365.name == orig { psh4365 = true } }
+					rewrite_stmts_ref_name(np.body, orig, mangled, psh4365)
+				}
 			}
 		} else {
 			set_decl_name(p, mk.kind, mk.idx, mangled)
@@ -4361,8 +4420,10 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			if nj == ni {
 				continue
 			}
-			for bs in p.nested_procs[nj].body {
-				rewrite_stmt_ref_name(bs, orig_np, full_name)
+			{
+				psh4394 := false
+				for prm4394 in p.nested_procs[nj].params { if prm4394.name == orig_np { psh4394 = true } }
+				rewrite_stmts_ref_name(p.nested_procs[nj].body, orig_np, full_name, psh4394)
 			}
 			for &pr in p.nested_procs[nj].params {
 				if pr.default_expr != nil {
@@ -4898,8 +4959,9 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 
 @(private)
 parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast.Proc, ok: bool) {
-	pd.private_file = p.pending_private_file
+	pd.private_file = private_file_value(p)
 	p.pending_private_file = false
+	p.pending_private_explicit = false
 	pd.foreign_link_name = p.pending_link_name
 	p.pending_link_name = ""
 	pd.is_test = p.pending_is_test && !is_foreign
@@ -5072,8 +5134,8 @@ rewrite_expr_self_refs :: proc(e: ^ast.Expr, from_name, to_name: string) {
 }
 
 @(private)
-rewrite_stmt_self_refs :: proc(stmt: ^ast.Stmt, from_name, to_name: string) {
-	if stmt == nil {
+rewrite_stmt_self_refs :: proc(stmt: ^ast.Stmt, from_name, to_name: string, shadowed: bool = false) {
+	if stmt == nil || shadowed {
 		return
 	}
 	rewrite_expr_self_refs(stmt.lhs, from_name, to_name)
@@ -5087,18 +5149,44 @@ rewrite_stmt_self_refs :: proc(stmt: ^ast.Stmt, from_name, to_name: string) {
 	rewrite_expr_self_refs(stmt.cond, from_name, to_name)
 	rewrite_stmt_self_refs(stmt.init, from_name, to_name)
 	rewrite_stmt_self_refs(stmt.post, from_name, to_name)
-	for bs in stmt.body {
-		rewrite_stmt_self_refs(bs, from_name, to_name)
+	body_shadow := shadowed
+	if stmt.kind == .For_Iter {
+		for n in stmt.names {
+			if n == from_name {
+				body_shadow = true
+			}
+		}
 	}
-	for bs in stmt.else_body {
-		rewrite_stmt_self_refs(bs, from_name, to_name)
+	if stmt.switch_var == from_name {
+		body_shadow = true
 	}
+	rewrite_stmts_self_refs(stmt.body, from_name, to_name, body_shadow)
+	rewrite_stmts_self_refs(stmt.else_body, from_name, to_name, body_shadow)
 	for c in stmt.cases {
 		for v in c.values {
 			rewrite_expr_self_refs(v, from_name, to_name)
 		}
-		for bs in c.body {
-			rewrite_stmt_self_refs(bs, from_name, to_name)
+		rewrite_stmts_self_refs(c.body, from_name, to_name, body_shadow)
+	}
+}
+
+@(private)
+rewrite_stmts_self_refs :: proc(stmts: []^ast.Stmt, from_name, to_name: string, shadowed: bool) {
+	shadow := shadowed
+	for bs in stmts {
+		if bs == nil {
+			continue
+		}
+		rewrite_stmt_self_refs(bs, from_name, to_name, shadow)
+		if bs.kind == .Var_Decl {
+			if bs.name == from_name {
+				shadow = true
+			}
+			for n in bs.names {
+				if n == from_name {
+					shadow = true
+				}
+			}
 		}
 	}
 }
@@ -5223,8 +5311,14 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		p.nested_counter += 1
 		orig_name := nested_pd.name
 		mangled_name := fmt.aprintf("__odinc_nested_%d_%s", p.nested_counter, orig_name)
-		for bs in nested_pd.body {
-			rewrite_stmt_self_refs(bs, orig_name, mangled_name)
+		{
+			param_shadow := false
+			for prm_sr in nested_pd.params {
+				if prm_sr.name == orig_name {
+					param_shadow = true
+				}
+			}
+			rewrite_stmts_self_refs(nested_pd.body, orig_name, mangled_name, param_shadow)
 		}
 		nested_pd.name = mangled_name
 		nested_pd.parent_proc_name = p.cur_proc_name
@@ -5252,6 +5346,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			if !val_ok_tc { return nil, false }
 			cd_tc := ast.Const_Decl{name = text_of(file, nt_tc), name_pos = nt_tc.pos, pos = nt_tc.pos, expr = val_tc, type_expr = te_tc, when_cond = p.cur_when_cond, when_neg = p.cur_when_neg, private_file = p.pending_private_file}
 			p.pending_private_file = false
+	p.pending_private_explicit = false
 			marker_idx_tc := len(p.nested_consts)
 			append(&p.nested_consts, cd_tc)
 			marker_tc := new_stmt(p, .Block, tok.pos)

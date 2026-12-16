@@ -171,6 +171,8 @@ Table :: struct {
 	int_subst_names: [dynamic]string,
 	int_subst_types: [dynamic]ID,
 	int_subst_values: [dynamic]int,
+	string_subst_names: [dynamic]string,
+	string_subst_values: [dynamic]string,
 	infos: [dynamic]Info,
 	structs: [dynamic]Struct_Data,
 	proc_types: [dynamic]Proc_Data,
@@ -1576,6 +1578,26 @@ add_map :: proc(t: ^Table, key: ID, value: ID) -> ID {
 	id := ID(len(t.infos) - 1)
 	t.map_ids[mkey] = id
 	return id
+}
+
+lookup_string_subst :: proc(t: ^Table, name: string) -> (string, bool) {
+	for i := len(t.string_subst_names) - 1; i >= 0; i -= 1 {
+		if t.string_subst_names[i] == name {
+			return t.string_subst_values[i], true
+		}
+	}
+	// Fall back to $-prefixed and segment forms (mangled references).
+	for i := len(t.string_subst_names) - 1; i >= 0; i -= 1 {
+		sn := t.string_subst_names[i]
+		base_sn := sn
+		if len(base_sn) > 0 && base_sn[0] == '$' {
+			base_sn = base_sn[1:]
+		}
+		if base_sn == name {
+			return t.string_subst_values[i], true
+		}
+	}
+	return "", false
 }
 
 lookup_subst :: proc(t: ^Table, name: string) -> (ID, bool) {

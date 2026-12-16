@@ -396,6 +396,21 @@ init_enum_member_maps :: proc(env: ^Const_Env) {
 }
 
 @(private)
+mangled_orig_name :: proc(name: string) -> string {
+	for ci in 0 ..< len(name) {
+		if name[ci] == '$' {
+			rest_mo := name[ci + 1:]
+			for cj in 0 ..< len(rest_mo) {
+				if rest_mo[cj] == '$' {
+					return rest_mo[:cj]
+				}
+			}
+			return rest_mo
+		}
+	}
+	return name
+}
+
 find_const :: proc(env: ^Const_Env, name: string) -> int {
 	if env.entry_index != nil {
 		if idx, ok := env.entry_index[name]; ok {
@@ -1209,6 +1224,7 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 	case "type_is_endian_big": return false
 	case "type_is_indexable": return k == .Array || k == .Slice || k == .String || k == .Dynamic || k == .Pointer || k == .Multi_Pointer
 	case "type_is_sliceable": return k == .Array || k == .Slice || k == .String || k == .Dynamic
+	case "atomic_type_is_lock_free": return types.size_of(tt, tid) <= 16
 	case "type_is_comparable": return type_is_comparable_rec(tt, tid_in, 0)
 	case "type_is_simple_compare": return type_is_simple_compare_rec(tt, tid_in, 0, false)
 	case "type_is_nearly_simple_compare": return type_is_simple_compare_rec(tt, tid_in, 0, true)
@@ -2017,6 +2033,26 @@ read_load_file :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]u8, bo
 		return nil, false
 	}
 	return data_ld, true
+}
+
+string_arg_value :: proc(tt: ^types.Table, e: ^ast.Expr) -> (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	if e.kind == .String_Literal {
+		return string(e.string_bytes), true
+	}
+	if e.kind == .Ident {
+		if sv, ok := types.lookup_string_subst(tt, e.name); ok {
+			return sv, true
+		}
+		if tt.string_consts != nil {
+			if sv2, ok2 := tt.string_consts[e.name]; ok2 {
+				return sv2, true
+			}
+		}
+	}
+	return "", false
 }
 
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
@@ -3093,12 +3129,14 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			if !tid_os_ok {
 				return {}, false
 			}
-			if e.args[1].kind == .String_Literal {
-				fname_os := string(e.args[1].string_bytes)
+			if fname_os, fname_os_ok := string_arg_value(env.tt, e.args[1]); fname_os_ok {
 				for fld_os in types.struct_data(env.tt, tid_os).fields {
 					if fld_os.name == fname_os {
 						return Const_Value{type = types.INT, int_value = u64(fld_os.offset)}, true
 					}
+				}
+				if off_pf2, _, pf_ok2 := find_promoted_field(env.tt, tid_os, fname_os, 0, 0); pf_ok2 {
+					return Const_Value{type = types.INT, int_value = u64(off_pf2)}, true
 				}
 			}
 			diag.add(env.diags, e.pos, "'offset_of_by_string' field not found")
@@ -3334,6 +3372,13 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				return {}, false
 			}
 			return Const_Value{type = types.BOOL, bool_value = type_is_predicate(env.tt, ce_cb, ti_ec)}, true
+		}
+		if ce_cb == "atomic_type_is_lock_free" && len(e.args) == 1 {
+			ti_lf, ti_lf_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "atomic_type_is_lock_free")
+			if !ti_lf_ok {
+				return {}, false
+			}
+			return Const_Value{type = types.BOOL, bool_value = types.size_of(env.tt, ti_lf) <= 16}, true
 		}
 		if (len(ce_cb) >= 8 && ce_cb[:8] == "type_is_") && len(e.args) == 1 {
 			ti_id, ti_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_is")
@@ -5758,10 +5803,16 @@ Int_Bound :: struct {
 	value: int,
 }
 
+String_Bound :: struct {
+	name: string,
+	value: string,
+}
+
 Instantiation :: struct {
 	template: int,
 	bounds: []types.ID,
 	int_bounds: []Int_Bound,
+	string_bounds: []String_Bound,
 	proc_index: int,
 }
 
@@ -6076,6 +6127,7 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 		}
 		for var_ac in types.union_data(&c.program.types, want).variants {
 			if arg.type == var_ac { return 1 }
+			if arg.type == types.CONTEXT && var_ac == types.find_runtime_context(&c.program.types) { return 1 }
 			if arg.kind == .Int_Literal && arg.type == types.INT && types.is_integer(&c.program.types, var_ac) && int_literal_fits_type(&c.program.types, arg.int_value, var_ac) { return 1 }
 			if arg.kind == .String_Literal && (var_ac == types.STRING || var_ac == types.CSTRING) { return 1 }
 			if arg.kind == .Float_Literal && types.is_float(&c.program.types, var_ac) { return 1 }
@@ -6408,7 +6460,23 @@ type_expr_uses_poly :: proc(te: ^ast.Type_Expr, poly_names: []string) -> bool {
 	return false
 }
 
-infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at: types.ID, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound) -> bool {
+union_variant_match :: proc(tt: ^types.Table, union_ty: types.ID, at: types.ID) -> bool {
+	if types.kind_of(tt, union_ty) != .Union {
+		return false
+	}
+	for v in types.union_data(tt, union_ty).variants {
+		if v == at {
+			return true
+		}
+	}
+	return false
+}
+
+infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at_in: types.ID, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound) -> bool {
+	at := at_in
+	if at == types.CONTEXT {
+		at = types.find_runtime_context(&c.program.types)
+	}
 	if te == nil || at == types.INVALID || at == types.VOID {
 		return true
 	}
@@ -6420,7 +6488,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 					bounds[i] = at
 					bound_ok = true
 				} else {
-					bound_ok = bounds[i] == at || (at == types.INT && types.is_integer(&c.program.types, bounds[i])) || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
+					bound_ok = bounds[i] == at || (at == types.INT && types.is_integer(&c.program.types, bounds[i])) || union_variant_match(&c.program.types, bounds[i], at) || union_variant_match(&c.program.types, at, bounds[i]) || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
 				}
 				break
 			}
@@ -6463,6 +6531,22 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 				return true
 			}
 		}
+		// Argument may be a variant of an instantiated union type
+		// (e.g. a Context value for a Maybe(Context) parameter).
+		for &inst in c.program.types.generic_insts {
+			if (inst.name == te.name || same_base_name(inst.name, te.name)) && types.kind_of(&c.program.types, inst.id) == .Union {
+				if union_variant_match(&c.program.types, inst.id, at) {
+					return true
+				}
+			}
+		}
+		for &uinst in c.program.types.generic_union_insts {
+			if (uinst.name == te.name || same_base_name(uinst.name, te.name)) && types.kind_of(&c.program.types, uinst.id) == .Union {
+				if union_variant_match(&c.program.types, uinst.id, at) {
+					return true
+				}
+			}
+		}
 		return false
 	}
 	if te.kind == .Named {
@@ -6473,7 +6557,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 					bounds[i] = at
 					return true
 				}
-				return bounds[i] == at || (at == types.INT && types.is_integer(&c.program.types, bounds[i])) || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
+				return bounds[i] == at || (at == types.INT && types.is_integer(&c.program.types, bounds[i])) || union_variant_match(&c.program.types, bounds[i], at) || union_variant_match(&c.program.types, at, bounds[i]) || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
 			}
 		}
 		resolved, resolved_ok := resolve_type_expr(&c.program.types, te, c.diags, "parameter type")
@@ -6496,6 +6580,19 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		}
 		if at == types.STRING && resolved == types.CSTRING {
 			return true
+		}
+		// Union parameters accept variant-typed arguments.
+		if types.kind_of(&c.program.types, resolved) == .Union {
+			for var_u in types.union_data(&c.program.types, resolved).variants {
+				if var_u == at { return true }
+				if at == types.INT && types.is_integer(&c.program.types, var_u) { return true }
+				if strip_distinct_id(&c.program.types, var_u) == strip_distinct_id(&c.program.types, at) { return true }
+			}
+		}
+		if types.kind_of(&c.program.types, at) == .Union {
+			for var_u2 in types.union_data(&c.program.types, at).variants {
+				if var_u2 == resolved { return true }
+			}
 		}
 		// Pointer-family coercions (e.g. ^int argument for a rawptr param).
 		if resolved == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer || types.kind_of(&c.program.types, at) == .CString) {
@@ -6898,7 +6995,7 @@ activate_when_nested_overrides :: proc(c: ^Checker) {
 		}
 }
 
-instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_bounds_in: []Int_Bound) -> (int, bool) {
+instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_bounds_in: []Int_Bound, string_bounds_in: []String_Bound = nil) -> (int, bool) {
 	if c.instantiations != nil {
 		for ins in c.instantiations^ {
 			if ins.template != tidx || len(ins.bounds) != len(bounds_in) {
@@ -6914,6 +7011,16 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			if same && len(ins.int_bounds) == len(int_bounds_in) {
 				for ib, ibi in int_bounds_in {
 					if ins.int_bounds[ibi].name != ib.name || ins.int_bounds[ibi].value != ib.value {
+						same = false
+						break
+					}
+				}
+			} else if same {
+				same = false
+			}
+			if same && len(ins.string_bounds) == len(string_bounds_in) {
+				for sb, sbi in string_bounds_in {
+					if ins.string_bounds[sbi].name != sb.name || ins.string_bounds[sbi].value != sb.value {
 						same = false
 						break
 					}
@@ -6970,6 +7077,30 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		}
 		append(&tt.subst_names, n)
 		append(&tt.subst_ids, bounds_in[i])
+	}
+	saved_str_names_len := len(tt.string_subst_names)
+	saved_str_values_len := len(tt.string_subst_values)
+	saved_sc_keys: [dynamic]string = nil
+	saved_sc_vals: [dynamic]string = nil
+	saved_sc_had: [dynamic]bool = nil
+	for sb in string_bounds_in {
+		append(&tt.string_subst_names, sb.name)
+		append(&tt.string_subst_values, sb.value)
+		if tt.string_consts == nil {
+			tt.string_consts = make(map[string]string)
+		}
+		tt.string_consts[sb.name] = sb.value
+		plain_sb := sb.name
+		if len(plain_sb) > 0 && plain_sb[0] == '$' {
+			plain_sb = plain_sb[1:]
+		}
+		if plain_sb != sb.name {
+			old_sc, had_sc := tt.string_consts[plain_sb]
+			append(&saved_sc_keys, plain_sb)
+			append(&saved_sc_vals, old_sc)
+			append(&saved_sc_had, had_sc)
+			tt.string_consts[plain_sb] = sb.value
+		}
 	}
 	for ib in int_bounds_in {
 		annotated_t: types.ID = types.INVALID
@@ -7076,7 +7207,19 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		cp.return_type = types.VOID
 	}
 	if !sig_ok {
-		resize(&tt.subst_names, saved_names_len)
+		resize(&tt.string_subst_names, saved_str_names_len)
+	resize(&tt.string_subst_values, saved_str_values_len)
+	for sci in 0 ..< len(saved_sc_keys) {
+		if saved_sc_had[sci] {
+			tt.string_consts[saved_sc_keys[sci]] = saved_sc_vals[sci]
+		} else {
+			delete_key(&tt.string_consts, saved_sc_keys[sci])
+		}
+	}
+	delete(saved_sc_keys)
+	delete(saved_sc_vals)
+	delete(saved_sc_had)
+	resize(&tt.subst_names, saved_names_len)
 		resize(&tt.subst_ids, saved_ids_len)
 		resize(&tt.int_subst_names, saved_int_names_len)
 	resize(&tt.int_subst_types, saved_int_types_len)
@@ -7110,7 +7253,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	copy(bounds_copy, bounds_in)
 	int_bounds_copy := make([]Int_Bound, len(int_bounds_in))
 	copy(int_bounds_copy, int_bounds_in)
-	append(c.instantiations, Instantiation{template = tidx, bounds = bounds_copy, int_bounds = int_bounds_copy, proc_index = new_idx})
+	string_bounds_copy := make([]String_Bound, len(string_bounds_in))
+	copy(string_bounds_copy, string_bounds_in)
+	append(c.instantiations, Instantiation{template = tidx, bounds = bounds_copy, int_bounds = int_bounds_copy, string_bounds = string_bounds_copy, proc_index = new_idx})
 	saved_scopes := c.scopes
 	saved_loop := c.loop_depth
 	saved_break := c.break_depth
@@ -7123,6 +7268,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.procedure_index = new_idx
 	c.loop_depth = 0
 	c.break_depth = 0
+	saved_expected_inst := c.expected_type
+	c.expected_type = types.INVALID
 	c.ok = true
 	if c.const_env != nil {
 		// Select when-branch nested declarations for this instantiation.
@@ -7271,7 +7418,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		c.ok = false
 	}
 	for &ast_stmt in decl.body {
+		saved_exp_inst_stmt := c.expected_type
 		cs, cs_ok := check_stmt(c, ast_stmt)
+		c.expected_type = saved_exp_inst_stmt
 		c.procedure = &c.program.procs[new_idx]
 		if !cs_ok {
 			c.ok = false
@@ -8634,6 +8783,93 @@ eval_generic_value_arg :: proc(tt: ^types.Table, ta: ^ast.Type_Expr, diags: ^dia
 	return 0, types.INVALID, false
 }
 
+@(private)
+generic_field_type_complete :: proc(tt: ^types.Table, ft: types.ID, depth: int) -> bool {
+	if depth > 8 || ft == types.INVALID {
+		return true
+	}
+	k := types.kind_of(tt, ft)
+	if k == .Struct {
+		return types.struct_data(tt, ft).complete
+	}
+	if k == .Array || k == .Slice || k == .Dynamic || k == .Soa || types.is_distinct(tt, ft) {
+		return generic_field_type_complete(tt, types.elem_of(tt, ft), depth + 1)
+	}
+	return true
+}
+
+@(private)
+compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Struct_Info, id: types.ID, diags: ^diag.List) -> (ok: bool, complete: bool) {
+	data := types.struct_data(tt, id)
+	resize(&data.fields, 0)
+	offset := 0
+	raw_size := 0
+	max_align := 1
+	ok = true
+	complete = true
+	for &field in tmpl.fields {
+		ft, ft_ok := resolve_type_expr(tt, field.type_expr, diags, "field type")
+		if !ft_ok || ft == types.INVALID || ft == types.VOID {
+			ok = false
+			break
+		}
+		if ft == id {
+			diag.add(diags, field.type_expr.pos, "struct '%s' contains itself by value", tmpl.name)
+			ok = false
+			break
+		}
+		if !generic_field_type_complete(tt, ft, 0) {
+			complete = false
+		}
+		data = types.struct_data(tt, id)
+		for existing in data.fields {
+			if existing.name == field.name && field.name != "_" {
+				diag.add(diags, field.type_expr.pos, "duplicate field '%s' in struct '%s'", field.name, tmpl.name)
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			break
+		}
+		finfo_size := types.size_of(tt, ft)
+		finfo_align := types.align_of(tt, ft)
+		if finfo_align > max_align {
+			max_align = finfo_align
+		}
+		field_offset := 0
+		if tmpl.is_raw_union {
+			if finfo_size > raw_size {
+				raw_size = finfo_size
+			}
+		} else if tmpl.is_packed {
+			field_offset = offset
+			offset += finfo_size
+		} else {
+			offset = align_up_int(offset, finfo_align)
+			field_offset = offset
+			offset += finfo_size
+		}
+		data = types.struct_data(tt, id)
+		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
+	}
+	size := align_up_int(raw_size if tmpl.is_raw_union else offset, max_align)
+	if tmpl.is_packed && !tmpl.is_raw_union {
+		size = offset
+		max_align = 1
+	}
+	data = types.struct_data(tt, id)
+	data.size = size
+	data.align = max_align
+	data.complete = ok && complete
+	data.is_raw_union = tmpl.is_raw_union
+	data.is_packed = tmpl.is_packed
+	info := types.info_of(tt, id)
+	info.size = size
+	info.align = max_align
+	return ok, complete
+}
+
 instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (types.ID, bool) {
 	if call_base_name(te.name) == "type_elem_type" && len(te.type_args) == 1 {
 		inner_id, inner_ok := resolve_type_expr(tt, te.type_args[0], diags, "type_elem_type")
@@ -8802,6 +9038,32 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			}
 		}
 		if same {
+			if inst.in_progress {
+				saved_sn_r := len(tt.subst_names)
+				saved_si_r := len(tt.subst_ids)
+				saved_isn_r := len(tt.int_subst_names)
+				saved_ist_r := len(tt.int_subst_types)
+				saved_isv_r := len(tt.int_subst_values)
+				for n_r, i_r in tmpl.poly_names {
+					if i_r < len(inst.bounds) && inst.bounds[i_r] != types.INVALID {
+						append(&tt.subst_names, n_r)
+						append(&tt.subst_ids, inst.bounds[i_r])
+					} else if i_r < len(inst.int_bounds) {
+						append(&tt.int_subst_names, fmt.aprintf("$%s", n_r))
+						append(&tt.int_subst_types, types.INT)
+						append(&tt.int_subst_values, inst.int_bounds[i_r])
+					}
+				}
+				scratch_r: diag.List
+				_, comp_r := compute_generic_struct_layout(tt, tmpl, inst.id, &scratch_r)
+				diag.destroy(&scratch_r)
+				resize(&tt.subst_names, saved_sn_r)
+				resize(&tt.subst_ids, saved_si_r)
+				resize(&tt.int_subst_names, saved_isn_r)
+				resize(&tt.int_subst_types, saved_ist_r)
+				resize(&tt.int_subst_values, saved_isv_r)
+				tt.generic_insts[gi].in_progress = !comp_r
+			}
 			return inst.id, true
 		}
 	}
@@ -8864,81 +9126,22 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			append(&tt.subst_ids, bounds[i])
 		}
 	}
-	data := types.struct_data(tt, id)
-	offset := 0
-	raw_size := 0
-	max_align := 1
-	ok := true
-	for &field in tmpl.fields {
-		ft, ft_ok := resolve_type_expr(tt, field.type_expr, diags, "field type")
-		if !ft_ok || ft == types.INVALID || ft == types.VOID {
-			ok = false
-			break
+	{
+		ok_c, complete_c := compute_generic_struct_layout(tt, tmpl, id, diags)
+		resize(&tt.subst_names, saved_names_len)
+		resize(&tt.subst_ids, saved_ids_len)
+		resize(&tt.int_subst_names, saved_int_names_gs)
+		resize(&tt.int_subst_types, saved_int_types_gs)
+		resize(&tt.int_subst_values, saved_int_values_gs)
+		tt.generic_insts[inst_idx].in_progress = !complete_c
+		if !ok_c {
+			tt.generic_insts[inst_idx].name = ""
+			tt.generic_insts[inst_idx].bounds = nil
+			tt.generic_insts[inst_idx].int_bounds = nil
+			return types.INVALID, false
 		}
-		if ft == id {
-			diag.add(diags, field.type_expr.pos, "struct '%s' contains itself by value", te.name)
-			ok = false
-			break
-		}
-		data = types.struct_data(tt, id)
-		for existing in data.fields {
-			if existing.name == field.name && field.name != "_" {
-				diag.add(diags, field.type_expr.pos, "duplicate field '%s' in struct '%s'", field.name, te.name)
-				ok = false
-				break
-			}
-		}
-		if !ok {
-			break
-		}
-		finfo_size := types.size_of(tt, ft)
-		finfo_align := types.align_of(tt, ft)
-		if finfo_align > max_align {
-			max_align = finfo_align
-		}
-		field_offset := 0
-		if tmpl.is_raw_union {
-			if finfo_size > raw_size {
-				raw_size = finfo_size
-			}
-		} else if tmpl.is_packed {
-			field_offset = offset
-			offset += finfo_size
-		} else {
-			offset = align_up_int(offset, finfo_align)
-			field_offset = offset
-			offset += finfo_size
-		}
-		data = types.struct_data(tt, id)
-		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
+		return id, true
 	}
-	resize(&tt.subst_names, saved_names_len)
-	resize(&tt.subst_ids, saved_ids_len)
-	resize(&tt.int_subst_names, saved_int_names_gs)
-	resize(&tt.int_subst_types, saved_int_types_gs)
-	resize(&tt.int_subst_values, saved_int_values_gs)
-	tt.generic_insts[inst_idx].in_progress = false
-	if !ok {
-		tt.generic_insts[inst_idx].name = ""
-		tt.generic_insts[inst_idx].bounds = nil
-		tt.generic_insts[inst_idx].int_bounds = nil
-		return types.INVALID, false
-	}
-	size := align_up_int(raw_size if tmpl.is_raw_union else offset, max_align)
-	if tmpl.is_packed && !tmpl.is_raw_union {
-		size = offset
-		max_align = 1
-	}
-	data = types.struct_data(tt, id)
-	data.size = size
-	data.align = max_align
-	data.complete = true
-	data.is_raw_union = tmpl.is_raw_union
-	data.is_packed = tmpl.is_packed
-	info := types.info_of(tt, id)
-	info.size = size
-	info.align = max_align
-	return id, true
 }
 
 @(private)
@@ -12271,6 +12474,8 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			matched := false
 			if expr.type == variant {
 				matched = true
+			} else if expr.type == types.CONTEXT && variant == types.find_runtime_context(tt) {
+				matched = true
 			} else if pass_u == 1 && expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(tt, variant) && int_literal_fits_type(tt, expr.int_value, variant) {
 				expr.type = variant
 				matched = true
@@ -13015,6 +13220,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				return out
 			}
 		}
+		if sv_subst, sv_subst_ok := types.lookup_string_subst(&c.program.types, e.name); sv_subst_ok {
+			out := new_expr(c)
+			out.kind = .String_Literal
+			out.pos = e.pos
+			out.type = types.STRING
+			out.string_bytes = transmute([]u8)sv_subst
+			return out
+		}
 		if e.name != "context" {
 		if tid_name, tid_found := type_id_from_name(&c.program.types, e.name); tid_found {
 			out := new_expr(c)
@@ -13666,7 +13879,13 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			if right_pre == nil {
 				return nil
 			}
-			c.expected_type = right_pre.type
+			exp_left_in := right_pre.type
+			if types.kind_of(&c.program.types, exp_left_in) == .Bit_Set {
+				exp_left_in = types.elem_of(&c.program.types, exp_left_in)
+			} else if types.kind_of(&c.program.types, exp_left_in) == .Map {
+				exp_left_in = types.info_of(&c.program.types, exp_left_in).key_elem
+			}
+			c.expected_type = exp_left_in
 			if e.left.kind == .Set_Literal {
 				convert_brace_literal(c, e.left, right_pre.type)
 			}
@@ -15194,6 +15413,22 @@ diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", 
 		} else if c.expected_type != types.INVALID && types.kind_of(&c.program.types, c.expected_type) == .Bit_Set {
 			expected_bs_sl = c.expected_type
 		}
+		if len(e.args) > 0 && c.expected_type != types.INVALID && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type)) == .Struct {
+		}
+		// Brace literals in array/slice/matrix contexts are array literals,
+		// not bit sets (e.g. [][]u8{...} elements).
+		if expected_bs_sl == types.INVALID && len(e.args) > 0 && c.expected_type != types.INVALID {
+			ek_sl := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type))
+			if ek_sl == .Slice || ek_sl == .Array || ek_sl == .Simd || ek_sl == .Matrix || ek_sl == .Dynamic || ek_sl == .Soa || ek_sl == .Struct {
+				copy_sl2 := new(ast.Expr)
+				copy_sl2^ = e^
+				copy_sl2.kind = .Struct_Literal if ek_sl == .Struct else .Array_Literal
+				saved_exp_sl2 := c.expected_type
+				out_sl2 := check_expr_impl(c, copy_sl2, allow_i64_min_magnitude, allow_multi)
+				c.expected_type = saved_exp_sl2
+				return out_sl2
+			}
+		}
 		for arg, i in e.args {
 			saved_exp_sl := c.expected_type
 			if expected_bs_sl != types.INVALID {
@@ -15255,6 +15490,8 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 		return out
 
 	case .Struct_Literal:
+		if strings.contains(type_name(&c.program.types, c.expected_type), "Endpoint") {
+		}
 		if e.type_expr == nil && c.expected_type != types.INVALID {
 			ek_sc := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type))
 			named_struct_sc := false
@@ -15513,7 +15750,7 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 			return keyed_out
 		}
 		if len(e.args) != len(data.fields) && len(e.args) != 0 {
-			diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(data.fields), len(e.args))
+diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(data.fields), len(e.args))
 			return nil
 		}
 		if len(e.args) > 0 {
@@ -16401,6 +16638,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			best_tidx := -1
 			best_bounds: []types.ID = nil
 			best_int_bounds: []Int_Bound = nil
+			best_string_bounds: []String_Bound = nil
 			cand_tidxs := make([dynamic]int, 0, 4)
 			defer delete(cand_tidxs)
 			if call_has_dollar {
@@ -16503,6 +16741,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			for mode_pass in 0 ..< 2 {
 			explicit_typeid := mode_pass == 0
 			for tidx in cand_tidxs {
+				saved_nd_tidx := len(c.diags.items)
 				tmpl := &c.templates^[tidx]
 				decl_value_params := 0
 				required_params := 0
@@ -16643,6 +16882,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								scratch_e: diag.List
 								if rid_e, rid_e_ok := resolve_type_expr(&c.program.types, param_e.type_expr, &scratch_e, "parameter type"); rid_e_ok {
 									arg_expected_gt[ai_gt2] = rid_e
+								} else if strings.contains(e.name, "dial_poly") {
 								}
 								diag.destroy(&scratch_e)
 							} else {
@@ -16668,6 +16908,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							ca = sp_node
 						}
 					} else {
+						if strings.contains(e.name, "bind") {
+						}
 						saved_exp_gt := c.expected_type
 						if i < len(arg_expected_gt) { c.expected_type = arg_expected_gt[i] }
 						if eff_args_gs > len(e.args) {
@@ -16684,8 +16926,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					checked_args[i] = ca
 				}
 				if !args_ok {
+					resize(&c.diags.items, saved_nd_tidx)
 					delete(checked_args)
-					return nil
+					continue
 				}
 				// Reorder args into parameter order when named arguments are
 				// present so the positional inference loop below stays valid.
@@ -16789,6 +17032,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				resize(&consumed_tid_args, 0)
 				int_bounds := make([dynamic]Int_Bound, 0, 2)
 				defer delete(int_bounds)
+				string_bounds := make([dynamic]String_Bound, 0, 2)
+				defer delete(string_bounds)
 				if c.pending_alias_tidx == tidx {
 					for &pib in c.pending_alias_ints {
 						append(&int_bounds, pib)
@@ -16863,6 +17108,49 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							if !bound_ok_t {
 								infer_ok = false
 								break
+							}
+							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
+							arg_cursor += 1
+							continue
+						}
+						if param.type_expr != nil && param.type_expr.kind == .Named && param.type_expr.name == "string" {
+							sval_sp: string = ""
+							sok_sp := false
+							raw_sp := sorted_raw_args[arg_cursor]
+							if raw_sp.kind == .String_Literal {
+								sval_sp = string(raw_sp.string_bytes)
+								sok_sp = true
+							} else if checked_args[arg_cursor].kind == .String_Literal {
+								sval_sp = string(checked_args[arg_cursor].string_bytes)
+								sok_sp = true
+							} else if raw_sp.kind == .Ident && c.program.types.string_consts != nil {
+								if sv_sc, sv_sc_ok := c.program.types.string_consts[raw_sp.name]; sv_sc_ok {
+									sval_sp = sv_sc
+									sok_sp = true
+								}
+							}
+							if !sok_sp {
+								infer_ok = false
+								break
+							}
+							bind_str_ok := true
+							for sb_existing in string_bounds {
+								if sb_existing.name == param.name && sb_existing.value != sval_sp {
+									bind_str_ok = false
+								}
+							}
+							if !bind_str_ok {
+								infer_ok = false
+								break
+							}
+							already_sp := false
+							for sb_existing2 in string_bounds {
+								if sb_existing2.name == param.name {
+									already_sp = true
+								}
+							}
+							if !already_sp {
+								append(&string_bounds, String_Bound{name = param.name, value = sval_sp})
 							}
 							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
@@ -17024,6 +17312,23 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					}
 					arg_cursor += 1
 				}
+				if strings.contains(e.name, "expect_value") && !infer_ok {
+					astr := ""
+					for ca_dbg in checked_args { astr = fmt.aprintf("%s %s; ", astr, type_name(&c.program.types, ca_dbg.type)) }
+				}
+				if strings.contains(e.name, "expect_value") && !infer_ok {
+					astr := ""
+					for ca_dbg in checked_args { astr = fmt.aprintf("%s %s;", astr, type_name(&c.program.types, ca_dbg.type)) }
+					fmt.eprintln("DBGFAIL2", bounds, astr)
+				}
+				if (strings.contains(e.name, "$get") || strings.contains(e.name, "$put")) && !infer_ok {
+					astr := ""
+					for ca_dbg in checked_args { astr = fmt.aprintf("%s %s;", astr, type_name(&c.program.types, ca_dbg.type)) }
+				}
+				if strings.contains(e.name, "create_and_start") && !infer_ok {
+					astr := ""
+					for ca_dbg in checked_args { astr = fmt.aprintf("%s %s;", astr, type_name(&c.program.types, ca_dbg.type)) }
+				}
 				delete(checked_args)
 				if !infer_ok {
 					continue
@@ -17060,8 +17365,14 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						iname_buf[0] = '$'
 						copy(iname_buf[1:], pn)
 						_, ib_ok := find_int_bound(int_bounds[:], string(iname_buf))
+						sb_ok := false
+						for sb_ab in string_bounds {
+							if sb_ab.name == string(iname_buf) || sb_ab.name == pn {
+								sb_ok = true
+							}
+						}
 						delete(iname_buf)
-						if !ib_ok {
+						if !ib_ok && !sb_ok {
 							all_bound = false
 							break
 						}
@@ -17075,6 +17386,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				copy(best_bounds, bounds)
 				best_int_bounds = make([]Int_Bound, len(int_bounds))
 				copy(best_int_bounds, int_bounds[:])
+				best_string_bounds = make([]String_Bound, len(string_bounds))
+				copy(best_string_bounds, string_bounds[:])
 				_ = best_bounds
 				break
 			}
@@ -17127,7 +17440,7 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 					return nil
 				}
 			} else {
-	inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds, best_int_bounds)
+	inst_idx, inst_ok := instantiate_generic(c, best_tidx, best_bounds, best_int_bounds, best_string_bounds)
 			delete(best_bounds)
 			if !inst_ok {
 				return nil
@@ -17229,7 +17542,32 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			saved_nd_score := len(c.diags.items)
 			args_ok := true
 			for a, i in e.args {
+				saved_nd_arg := len(c.diags.items)
 				ca := check_expr(c, a, false)
+				if ca == nil && (a.kind == .Set_Literal || a.kind == .Struct_Literal || a.kind == .Array_Literal) && group_members != nil {
+					// Brace literals need a candidate's parameter type as
+					// expected type; retry against each group member.
+					resize(&c.diags.items, saved_nd_arg)
+					saved_kind_arg := a.kind
+					for mi_arg in group_members {
+						if mi_arg < 0 { continue }
+						cand_arg := &c.program.procs[mi_arg]
+						if i >= cand_arg.param_count { continue }
+						want_arg := cand_arg.locals[i].type
+						saved_nd_try := len(c.diags.items)
+						saved_exp_try := c.expected_type
+						convert_brace_literal(c, a, want_arg)
+						c.expected_type = want_arg
+						ca_try := check_expr(c, a, false)
+						c.expected_type = saved_exp_try
+						a.kind = saved_kind_arg
+						if ca_try != nil {
+							ca = ca_try
+							break
+						}
+						resize(&c.diags.items, saved_nd_try)
+					}
+				}
 				if ca == nil {
 					args_ok = false
 					break
@@ -17275,7 +17613,7 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 					}
 				}
 			}
-			if args_ok || skip_scoring {
+			if args_ok || skip_scoring || callee_index >= 0 {
 				resize(&c.diags.items, saved_nd_score)
 			}
 			if !args_ok && callee_index < 0 {
@@ -18416,10 +18754,10 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			var_tx: u64 = 0
 			tx_ok := false
 			if call_cb == "type_field_type" || call_cb == "type_field_index_of" {
-				if len(e.args) == 2 && e.args[1].kind == .String_Literal {
+				if len(e.args) == 2 {
 					tid_ftx, tid_ftx_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_tx, call_cb)
-					if tid_ftx_ok && types.kind_of(&c.program.types, tid_ftx) == .Struct {
-						fname_tx := string(e.args[1].string_bytes)
+					fname_tx, fname_tx_ok := string_arg_value(&c.program.types, e.args[1])
+					if tid_ftx_ok && fname_tx_ok && types.kind_of(&c.program.types, tid_ftx) == .Struct {
 						for fld_tx, fidx_tx in types.struct_data(&c.program.types, tid_ftx).fields {
 							if fld_tx.name == fname_tx {
 								if call_cb == "type_field_type" {
@@ -18457,6 +18795,19 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.type = types.INT if call_cb == "type_field_index_of" || call_cb == "type_proc_parameter_count" else types.TYPEID
 				out.pos = e.pos
 				out.int_value = var_tx
+				return out
+			}
+		}
+		if callee_index < 0 && call_cb == "atomic_type_is_lock_free" && len(e.args) == 1 {
+			scratch_lf: diag.List
+			tid_lf, tid_lf_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_lf, "atomic_type_is_lock_free")
+			diag.destroy(&scratch_lf)
+			if tid_lf_ok {
+				out := new_expr(c)
+				out.kind = .Bool_Literal
+				out.type = types.BOOL
+				out.pos = e.pos
+				out.bool_value = types.size_of(&c.program.types, tid_lf) <= 16
 				return out
 			}
 		}
@@ -18575,11 +18926,11 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				diag.add(c.diags, e.pos, "'offset_of_by_string' expects a struct type")
 				return nil
 			}
-			if e.args[1].kind != .String_Literal {
+			fname_os2, fname_os2_ok := string_arg_value(&c.program.types, e.args[1])
+			if !fname_os2_ok {
 				diag.add(c.diags, e.args[1].pos, "'offset_of_by_string' field name must be a string literal")
 				return nil
 			}
-			fname_os2 := string(e.args[1].string_bytes)
 			for fld_os2 in types.struct_data(&c.program.types, tid_os2).fields {
 				if fld_os2.name == fname_os2 {
 					out := new_expr(c)
@@ -18589,6 +18940,14 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					out.int_value = u64(fld_os2.offset)
 					return out
 				}
+			}
+			if off_pf, _, pf_ok := find_promoted_field(&c.program.types, tid_os2, fname_os2, 0, 0); pf_ok {
+				out_pf := new_expr(c)
+				out_pf.kind = .Int_Literal
+				out_pf.type = types.INT
+				out_pf.pos = e.pos
+				out_pf.int_value = u64(off_pf)
+				return out_pf
 			}
 			diag.add(c.diags, e.pos, "struct has no field '%s'", fname_os2)
 			return nil
@@ -19083,6 +19442,9 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			for a, ai in e.args[1:] {
 				if a.kind == .Implicit_Selector && ord_id_atom != types.INVALID {
 					c.expected_type = ord_id_atom
+				} else if out.type != types.INVALID {
+					convert_brace_literal(c, a, out.type)
+					c.expected_type = out.type
 				}
 				ca := check_expr(c, a, false)
 				c.expected_type = saved_exp_atom
@@ -20680,7 +21042,9 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 		ok := true
 		for s, i in ast_stmts {
 			nd_silent := len(c.diags.items)
+			saved_exp_stmt := c.expected_type
 			cs, cs_ok := check_stmt(c, s)
+			c.expected_type = saved_exp_stmt
 			if !cs_ok {
 				ok = false
 				break
@@ -20710,7 +21074,9 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 				append(&out, ctx_assign_stmt(c, c.procedure.context_local, c.ctx_saves[si], ctx_ty, s.pos))
 			}
 		}
+		saved_exp_stmt2 := c.expected_type
 		cs, cs_ok := check_stmt(c, s)
+		c.expected_type = saved_exp_stmt2
 		if !cs_ok {
 			ok = false
 			break
@@ -21184,6 +21550,12 @@ find_label_in :: proc(stack: [dynamic]string, name: string) -> bool {
 
 @(private)
 convert_brace_literal :: proc(c: ^Checker, e: ^ast.Expr, target: types.ID) {
+	if c.procedure != nil && c.procedure.name == "udp_zero_byte_send_recv" && e != nil && e.kind == .Set_Literal {
+	}
+	if c.procedure != nil && c.procedure.name == "__pkg37$udp_zero_byte_send_recv" {
+	}
+	if strings.contains(type_name(&c.program.types, target), "Endpoint") {
+	}
 	if e == nil || target == types.INVALID {
 		return
 	}
@@ -22001,6 +22373,39 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 			if single_ast == nil {
 				single_ast = stmt.exprs[0]
 			}
+			if c.procedure.optional_ok && single_ast.kind != .Call && single_ast.kind != .Type_Assert {
+				convert_brace_literal(c, single_ast, returns[0].type)
+				saved_exp_opt := c.expected_type
+				c.expected_type = returns[0].type
+				ce_opt := check_expr(c, single_ast, false)
+				c.expected_type = saved_exp_opt
+				if ce_opt != nil && coerce_expr(c, ce_opt, returns[0].type) {
+					exprs_opt := make([]^checked.Expr, nret)
+					exprs_opt[0] = ce_opt
+					for ret_o, i_o in returns {
+						if i_o == 0 {
+							continue
+						}
+						if ret_o.local >= 0 {
+							e_o := new_expr(c)
+							e_o.kind = .Local
+							e_o.type = ret_o.type
+							e_o.pos = stmt.pos
+							e_o.local = ret_o.local
+							exprs_opt[i_o] = e_o
+						} else {
+							e_o2 := new_expr(c)
+							e_o2.kind = .Int_Literal
+							e_o2.type = ret_o.type
+							e_o2.pos = stmt.pos
+							exprs_opt[i_o] = e_o2
+						}
+					}
+					s_opt := new_stmt(c, .Return, stmt.pos)
+					s_opt.exprs = exprs_opt
+					return s_opt, true
+				}
+			}
 			if single_ast.kind == .Call || single_ast.kind == .Type_Assert {
 				saved_exp_ta := c.expected_type
 				if single_ast.kind == .Type_Assert {
@@ -22011,7 +22416,7 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 				if ce == nil {
 					return nil, false
 				}
-				if ce.kind == .Call || ce.kind == .Type_Assert || ce.kind == .Append {
+				if ce.kind == .Call || ce.kind == .Type_Assert || ce.kind == .Append || ce.kind == .New_Alloc || ce.kind == .Make || ce.kind == .Overflow_Op || ce.kind == .Atomic {
 					callee_count := call_return_count(c, ce)
 					if callee_count > 1 {
 						if callee_count != nret {
@@ -22035,6 +22440,34 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 						s := new_stmt(c, .Return, stmt.pos)
 						s.exprs = exprs
 						return s, true
+					}
+					if callee_count == 1 && c.procedure.optional_ok {
+						if coerce_expr(c, ce, returns[0].type) {
+							exprs_oc := make([]^checked.Expr, nret)
+							exprs_oc[0] = ce
+							for ret_oc, i_oc in returns {
+								if i_oc == 0 {
+									continue
+								}
+								if ret_oc.local >= 0 {
+									e_oc := new_expr(c)
+									e_oc.kind = .Local
+									e_oc.type = ret_oc.type
+									e_oc.pos = stmt.pos
+									e_oc.local = ret_oc.local
+									exprs_oc[i_oc] = e_oc
+								} else {
+									e_oc2 := new_expr(c)
+									e_oc2.kind = .Int_Literal
+									e_oc2.type = ret_oc.type
+									e_oc2.pos = stmt.pos
+									exprs_oc[i_oc] = e_oc2
+								}
+							}
+							s_oc := new_stmt(c, .Return, stmt.pos)
+							s_oc.exprs = exprs_oc
+							return s_oc, true
+						}
 					}
 					diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), got %d", nret, callee_count)
 					return nil, false
@@ -24407,6 +24840,55 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 
 	sp("layout", &t_sp, show_timings)
+	generic_changed_sw := false
+	// Generic structs instantiated while a field type was still
+	// incomplete may have frozen provisional layouts; recompute them now
+	// that all named structs are laid out.
+	for gi_sw in 0 ..< len(program.types.generic_insts) {
+		if !program.types.generic_insts[gi_sw].in_progress {
+			continue
+		}
+		tmpl_sw: ^types.Generic_Struct_Info = nil
+		for &g_sw in program.types.generic_structs {
+			if g_sw.name == program.types.generic_insts[gi_sw].name || same_base_name(g_sw.name, program.types.generic_insts[gi_sw].name) {
+				tmpl_sw = &g_sw
+				break
+			}
+		}
+		if tmpl_sw == nil {
+			continue
+		}
+		saved_sn_sw := len(program.types.subst_names)
+		saved_si_sw := len(program.types.subst_ids)
+		saved_isn_sw := len(program.types.int_subst_names)
+		saved_ist_sw := len(program.types.int_subst_types)
+		saved_isv_sw := len(program.types.int_subst_values)
+		inst_sw := &program.types.generic_insts[gi_sw]
+		for n_sw, i_sw in tmpl_sw.poly_names {
+			if i_sw < len(inst_sw.bounds) && inst_sw.bounds[i_sw] != types.INVALID {
+				append(&program.types.subst_names, n_sw)
+				append(&program.types.subst_ids, inst_sw.bounds[i_sw])
+			} else if i_sw < len(inst_sw.int_bounds) {
+				append(&program.types.int_subst_names, fmt.aprintf("$%s", n_sw))
+				append(&program.types.int_subst_types, types.INT)
+				append(&program.types.int_subst_values, inst_sw.int_bounds[i_sw])
+			}
+		}
+		scratch_sw: diag.List
+		old_sz_sw := types.size_of(&program.types, inst_sw.id)
+		old_al_sw := types.align_of(&program.types, inst_sw.id)
+		_, comp_sw := compute_generic_struct_layout(&program.types, tmpl_sw, inst_sw.id, &scratch_sw)
+		if types.size_of(&program.types, inst_sw.id) != old_sz_sw || types.align_of(&program.types, inst_sw.id) != old_al_sw {
+			generic_changed_sw = true
+		}
+		diag.destroy(&scratch_sw)
+		resize(&program.types.subst_names, saved_sn_sw)
+		resize(&program.types.subst_ids, saved_si_sw)
+		resize(&program.types.int_subst_names, saved_isn_sw)
+		resize(&program.types.int_subst_types, saved_ist_sw)
+		resize(&program.types.int_subst_values, saved_isv_sw)
+		program.types.generic_insts[gi_sw].in_progress = !comp_sw
+	}
 	// Generic unions may have been instantiated while a variant struct
 	// was still incomplete (size 0); recompute their layout now that
 	// all named structs are laid out.
@@ -24426,7 +24908,7 @@ types.add_alias(&program.types, cd.name, tid)
 			types.finalize_union_layout(&program.types, types.ID(uid_lu), max_sz_lu, max_al_lu, ud_lu.no_nil, ud_lu.shared_nil)
 		}
 	}
-	if union_changed_lu {
+	if union_changed_lu || generic_changed_sw {
 		// Structs containing such unions were laid out with the stale
 		// size; recompute struct/union sizes from the types table
 		// (field types are all resolved by now), iterating to a fixpoint.
@@ -24820,6 +25302,7 @@ types.add_alias(&program.types, cd.name, tid)
 
 		cp: checked.Procedure
 		tmp_c.procedure = &cp
+		tmp_c.expected_type = types.INVALID
 		cp.name = apd.name
 		cp.deferred_kind = checked.Deferred_Proc_Kind(apd.deferred_kind)
 		cp.deferred_name = apd.deferred_name
@@ -25770,8 +26253,11 @@ types.add_alias(&program.types, cd.name, tid)
 		if !check_named_return_defaults(&c) {
 			c.ok = false
 		}
+		c.expected_type = types.INVALID
 		for &ast_stmt in apd.body {
+			saved_exp_body := c.expected_type
 			cs, cs_ok := check_stmt(&c, ast_stmt)
+			c.expected_type = saved_exp_body
 			c.procedure = &program.procs[proc_index_of_apd[i]]
 			if !cs_ok {
 				c.ok = false
@@ -25839,7 +26325,7 @@ types.add_alias(&program.types, cd.name, tid)
 	// Ensure unused constant declarations are still validated.
 	for i in 0 ..< len(const_env.entries) {
 		saved_nd := len(diags.items)
-		if const_env.entries[i].decl.name == "_" || (len(const_env.entries[i].decl.name) >= 2 && const_env.entries[i].decl.name[len(const_env.entries[i].decl.name)-2:] == "$_") {
+		if const_env.entries[i].decl.name == "_" || (len(const_env.entries[i].decl.name) >= 2 && const_env.entries[i].decl.name[len(const_env.entries[i].decl.name)-2:] == "$_") || mangled_orig_name(const_env.entries[i].decl.name) == "_" {
 			continue
 		}
 		if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.kind == .Address_Of {

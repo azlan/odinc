@@ -9885,7 +9885,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Nil_Literal:
 		nil_kind := types.kind_of(&p.m.program.types, expr.type)
 		switch nil_kind {
-		case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr:
+		case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr, .Invalid:
 			mov_r32_imm32(e, .RAX, 0)
 		case .String, .Slice, .Any, .Soa_Pointer:
 			temp_off := alloc_temp(p, 16)
@@ -9900,7 +9900,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			temp_off_u := alloc_temp(p, types.size_of(&p.m.program.types, expr.type))
 			emit_zero_bytes_at_rbp(p, -i32(temp_off_u), types.size_of(&p.m.program.types, expr.type))
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_u))
-		case .Invalid, .Void, .F32, .F64, .Array, .Struct, .Complex64, .Complex128, .Simd, .Context, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix:
+		case .Void, .F32, .F64, .Array, .Struct, .Complex64, .Complex128, .Simd, .Context, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix:
 			ud2(e)
 		}
 

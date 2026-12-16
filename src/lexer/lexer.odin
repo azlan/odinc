@@ -316,6 +316,14 @@ skip_trivia :: proc(l: ^Lexer) #no_bounds_check {
 					}
 				}
 				if found_feat2 { l.file.feature_using_stmt = true }
+				if len(seg) >= 9 && seg[2:9] == "private" {
+					rest_pf := seg[9:]
+					has_file_pf := false
+					for fi3 in 0 ..< len(rest_pf) {
+						if fi3 + 4 <= len(rest_pf) && rest_pf[fi3:fi3 + 4] == "file" { has_file_pf = true; break }
+					}
+					if has_file_pf { l.file.feature_private_file = true }
+				}
 			}
 			continue
 		}
