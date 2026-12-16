@@ -934,7 +934,7 @@ type_is_comparable_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: int) -
 	#partial switch k {
 	case .Bool, .F16, .F32, .F64, .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256, .String, .CString, .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .Typeid, .Bit_Set:
 		return true
-	case .Array, .Simd:
+	case .Array, .Simd, .Matrix:
 		return type_is_comparable_rec(tt, types.elem_of(tt, tid), depth + 1)
 	case .Struct:
 		for fld_c in types.struct_data(tt, tid).fields {
@@ -977,7 +977,7 @@ type_is_simple_compare_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: in
 		return true
 	case .F16, .F32, .F64, .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256:
 		return allow_float
-	case .Array, .Simd:
+	case .Array, .Simd, .Matrix:
 		return type_is_simple_compare_rec(tt, types.elem_of(tt, tid), depth + 1, allow_float)
 	case .Struct:
 		for fld_s in types.struct_data(tt, tid).fields {
@@ -1027,8 +1027,9 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 	case "type_is_complex": return types.is_complex(tt, tid)
 	case "type_is_quaternion": return k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
 	case "type_is_simd", "type_is_simd_vector": return k == .Simd
-	case "type_is_matrix": return false
-	case "type_is_matrix_row_major", "type_is_matrix_column_major": return false
+	case "type_is_matrix": return k == .Matrix
+	case "type_is_matrix_row_major": return k == .Matrix && types.info_of(tt, tid).mat_row_major
+	case "type_is_matrix_column_major": return k == .Matrix && !types.info_of(tt, tid).mat_row_major
 	case "type_is_rawptr": return k == .Rawptr
 	case "type_is_any": return k == .Any
 	case "type_is_typeid": return k == .Typeid
@@ -2014,7 +2015,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				if gi := find_global(env.program, e.name); gi >= 0 {
 					g := &env.program.globals[gi]
 					gk := types.kind_of(env.tt, g.type)
-					if (gk == .Struct || gk == .Array || gk == .Simd || gk == .Bit_Set) && g.aggregate_bytes != nil {
+					if (gk == .Struct || gk == .Array || gk == .Simd || gk == .Bit_Set || gk == .Matrix) && g.aggregate_bytes != nil {
 						return Const_Value{type = g.type, bytes = g.aggregate_bytes}, true
 					}
 					if (gk == .String || gk == .CString) && g.string_bytes != nil {
@@ -3488,7 +3489,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				zero_bytes_u := make([]u8, types.size_of(env.tt, arr_type_ac))
 				return Const_Value{type = arr_type_ac, bytes = zero_bytes_u}, true
 			}
-			if arr_type_ac != types.INVALID && (types.kind_of(env.tt, arr_type_ac) == .Array || types.kind_of(env.tt, arr_type_ac) == .Simd) {
+			if arr_type_ac != types.INVALID && (types.kind_of(env.tt, strip_distinct_id(env.tt, arr_type_ac)) == .Array || types.kind_of(env.tt, strip_distinct_id(env.tt, arr_type_ac)) == .Simd || types.kind_of(env.tt, strip_distinct_id(env.tt, arr_type_ac)) == .Matrix) {
 				arr_type_ac_base := strip_distinct_id(env.tt, arr_type_ac)
 				info_ac := types.info_of(env.tt, arr_type_ac_base)
 				buf_ac := make([]u8, types.size_of(env.tt, arr_type_ac))
@@ -3535,7 +3536,12 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 					env.expected_type = info_ac.elem
 					av_ac, av_ac_ok := const_eval_expr(env, arg_ac, false)
 					env.expected_type = saved_exp_ac
-					if !av_ac_ok || !write_const_value_bytes(env.tt, buf_ac, idx_ac*stride_ac, av_ac, stride_ac) {
+					sidx_ac := idx_ac
+					if types.kind_of(env.tt, strip_distinct_id(env.tt, arr_type_ac)) == .Matrix && info_ac.mat_cols > 0 {
+						sidx_ac = idx_ac if info_ac.mat_row_major else (idx_ac % info_ac.mat_cols) * info_ac.mat_rows + idx_ac / info_ac.mat_cols
+					}
+					if av_ac_ok { av_ac = const_value_coerce_scalar(env.tt, av_ac, info_ac.elem) }
+					if !av_ac_ok || !write_const_value_bytes(env.tt, buf_ac, sidx_ac*stride_ac, av_ac, stride_ac) {
 						ok_ac = false
 						break
 					}
@@ -3562,7 +3568,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		}
 		if bid == types.INVALID && env.expected_type != types.INVALID {
 			ek_exp := types.kind_of(env.tt, env.expected_type)
-			if ek_exp == .Struct || ek_exp == .Simd || ek_exp == .Array || ek_exp == .Slice || ek_exp == .Union || ek_exp == .Bit_Set {
+			if ek_exp == .Struct || ek_exp == .Simd || ek_exp == .Array || ek_exp == .Slice || ek_exp == .Union || ek_exp == .Bit_Set || ek_exp == .Matrix {
 				bid = env.expected_type
 			}
 		}
@@ -3599,11 +3605,12 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			}
 			return Const_Value{type = bid, int_value = bits, int_hi = bits_hi_bs}, true
 		}
-		if bid != types.INVALID && (types.kind_of(env.tt, bid) == .Array || types.kind_of(env.tt, bid) == .Slice) {
+		if bid != types.INVALID && (types.kind_of(env.tt, bid) == .Array || types.kind_of(env.tt, bid) == .Slice || types.kind_of(env.tt, bid) == .Matrix) {
 			bid_base := strip_distinct_id(env.tt, bid)
 			info_lit := types.info_of(env.tt, bid_base)
-			count_lit := info_lit.array_len if types.kind_of(env.tt, bid_base) == .Array else len(e.args)
-			arr_lit_t := bid if types.kind_of(env.tt, bid_base) == .Array else types.add_array(env.tt, info_lit.elem, count_lit)
+			is_mat_lit_ce := types.kind_of(env.tt, bid_base) == .Matrix
+			count_lit := info_lit.array_len if types.kind_of(env.tt, bid_base) == .Array || is_mat_lit_ce else len(e.args)
+			arr_lit_t := bid if types.kind_of(env.tt, bid_base) == .Array || is_mat_lit_ce else types.add_array(env.tt, info_lit.elem, count_lit)
 			buf_lit := make([]u8, types.size_of(env.tt, arr_lit_t))
 			defer delete(buf_lit)
 			stride_lit := types.size_of(env.tt, info_lit.elem)
@@ -3625,7 +3632,12 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				env.expected_type = info_lit.elem
 				av_lit, av_lit_ok := const_eval_expr(env, arg_lit, false)
 				env.expected_type = saved_exp_lit
-				if !av_lit_ok || !write_const_value_bytes(env.tt, buf_lit, idx_lit * stride_lit, av_lit, stride_lit) {
+				slot_lit_ce := idx_lit
+				if is_mat_lit_ce && info_lit.mat_cols > 0 {
+					slot_lit_ce = idx_lit if info_lit.mat_row_major else (idx_lit % info_lit.mat_cols) * info_lit.mat_rows + idx_lit / info_lit.mat_cols
+				}
+				if av_lit_ok { av_lit = const_value_coerce_scalar(env.tt, av_lit, info_lit.elem) }
+				if !av_lit_ok || !write_const_value_bytes(env.tt, buf_lit, slot_lit_ce * stride_lit, av_lit, stride_lit) {
 					ok_lit = false
 					break
 				}
@@ -3649,6 +3661,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				env.expected_type = sinfo.elem
 				av_s, av_s_ok := const_eval_expr(env, arg_s, false)
 				env.expected_type = saved_exp_s
+				if av_s_ok { av_s = const_value_coerce_scalar(env.tt, av_s, sinfo.elem) }
 				if !av_s_ok || i_s >= sinfo.array_len || !write_const_value_bytes(env.tt, buf_simd, i_s * stride_simd, av_s, stride_simd) {
 					ok_simd = false
 					break
@@ -3727,6 +3740,30 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						base_t := strip_distinct_id(env.tt, lv.type)
 						info := types.info_of(env.tt, base_t)
 						#partial switch types.kind_of(env.tt, base_t) {
+						case .Matrix:
+							if lv.bytes != nil && len(e.args) > 0 {
+								col_cv, col_ok := const_eval_expr(env, e.args[0], false)
+								if col_ok && types.is_integer(env.tt, col_cv.type) {
+									col_i := int(i64(col_cv.int_value))
+									elem_size_m := types.size_of(env.tt, info.elem)
+									sidx_m := idx_i * info.mat_cols + col_i if info.mat_row_major else col_i * info.mat_rows + idx_i
+									if idx_i >= 0 && idx_i < info.mat_rows && col_i >= 0 && col_i < info.mat_cols {
+										if ev, ev_ok := read_const_value_at(env.tt, info.elem, lv.bytes, sidx_m * elem_size_m); ev_ok {
+											return ev, true
+										}
+									}
+								}
+							} else if lv.bytes != nil {
+								n_vec_m := info.mat_cols if info.mat_row_major else info.mat_rows
+								lim_m := info.mat_rows if info.mat_row_major else info.mat_cols
+								elem_size_m2 := types.size_of(env.tt, info.elem)
+								if idx_i >= 0 && idx_i < lim_m {
+									start_m := idx_i * n_vec_m * elem_size_m2
+									vec_bytes := make([]u8, n_vec_m * elem_size_m2)
+									copy(vec_bytes, lv.bytes[start_m:start_m + n_vec_m * elem_size_m2])
+									return Const_Value{type = types.add_array(env.tt, info.elem, n_vec_m), bytes = vec_bytes}, true
+								}
+							}
 						case .Array, .Simd:
 							if idx_i >= 0 && idx_i < info.array_len {
 								elem_size := types.size_of(env.tt, info.elem)
@@ -3783,7 +3820,7 @@ read_const_value_at :: proc(tt: ^types.Table, type_id: types.ID, bytes: []u8, of
 		return {}, false
 	}
 	#partial switch k {
-	case .Array, .Simd, .Struct, .Union:
+	case .Array, .Simd, .Struct, .Union, .Matrix:
 		b := make([]u8, size)
 		copy(b, bytes[off:off + size])
 		return Const_Value{type = type_id, bytes = b}, true
@@ -3828,6 +3865,28 @@ read_const_value_at :: proc(tt: ^types.Table, type_id: types.ID, bytes: []u8, of
 }
 
 @(private)
+const_value_coerce_scalar :: proc(tt: ^types.Table, v: Const_Value, target: types.ID) -> Const_Value {
+	if target == types.INVALID || v.type == target {
+		return v
+	}
+	out := v
+	if types.is_float(tt, target) && types.is_integer(tt, v.type) {
+		if types.is_signed_integer(tt, v.type) {
+			out.float_value = f64(i64(v.int_value))
+		} else {
+			out.float_value = f64(v.int_value)
+		}
+		out.type = target
+		return out
+	}
+	if types.is_integer(tt, target) && types.is_float(tt, v.type) {
+		out.int_value = u64(i64(v.float_value))
+		out.type = target
+		return out
+	}
+	return v
+}
+
 write_const_value_bytes :: proc(tt: ^types.Table, dst: []u8, off: int, v: Const_Value, slot_size: int) -> bool {
 	if v.bytes != nil {
 		copy_n := len(v.bytes)
@@ -3961,7 +4020,7 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 	}
 	k := types.kind_of(tt, type_id)
 	#partial switch k {
-	case .Array, .Simd:
+	case .Array, .Simd, .Matrix:
 		info := types.info_of(tt, type_id)
 		out.kind = .Array_Literal
 		out.args = make([]^checked.Expr, info.array_len)
@@ -4406,7 +4465,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return true
 		}
 	}
-	if (kind == .Struct || kind == .Array || kind == .Simd) && e.kind != .Struct_Literal && e.kind != .Array_Literal && e.kind != .Set_Literal {
+	if (kind == .Struct || kind == .Array || kind == .Simd || kind == .Matrix) && e.kind != .Struct_Literal && e.kind != .Array_Literal && e.kind != .Set_Literal {
 		if val, val_ok := const_eval_expr(env, e, false); val_ok && val.bytes != nil && val.type == expected {
 			n := len(val.bytes)
 			if n > len(dst) - base { n = len(dst) - base }
@@ -4479,7 +4538,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		return true
 
-	case .Array:
+	case .Array, .Matrix:
 		if e.kind != .Array_Literal && e.kind != .Set_Literal && e.kind != .Struct_Literal {
 			diag.add(env.diags, e.pos, "aggregate global initializer must be an %s literal", type_name(env.tt, expected))
 			return false
@@ -4620,7 +4679,11 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			if arg == nil {
 				continue
 			}
-			if !const_eval_aggregate_into(env, arg, info.elem, dst, base + i * elem_size, inits) {
+			slot_g := i
+			if kind == .Matrix && info.mat_cols > 0 {
+				slot_g = i if info.mat_row_major else (i % info.mat_cols) * info.mat_rows + i / info.mat_cols
+			}
+			if !const_eval_aggregate_into(env, arg, info.elem, dst, base + slot_g * elem_size, inits) {
 				return false
 			}
 		}
@@ -8931,6 +8994,56 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		diag.add(diags, te.pos, "undeclared polymorphic parameter '%s'", te.name)
 		return types.INVALID, false
 	}
+	if te.mat_row_major && te.kind != .Matrix {
+		saved_rm := te.mat_row_major
+		te.mat_row_major = false
+		inner_id, inner_ok := resolve_type_expr(tt, te, diags, label)
+		te.mat_row_major = saved_rm
+		if inner_ok {
+			inner_base := inner_id
+			for types.is_distinct(tt, inner_base) {
+				inner_base = types.elem_of(tt, inner_base)
+			}
+			if types.kind_of(tt, inner_base) == .Matrix {
+				minfo_rm := types.info_of(tt, inner_base)
+				if !minfo_rm.mat_row_major {
+					return types.add_matrix(tt, minfo_rm.elem, minfo_rm.mat_rows, minfo_rm.mat_cols, true), true
+				}
+			}
+		}
+		return inner_id, inner_ok
+	}
+	if te.kind == .Matrix {
+		elem_m, elem_m_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_m_ok || elem_m == types.INVALID || elem_m == types.VOID {
+			return types.INVALID, false
+		}
+		elem_base_m := elem_m
+		for types.is_distinct(tt, elem_base_m) {
+			elem_base_m = types.elem_of(tt, elem_base_m)
+		}
+		rows_m, rows_m_ok := resolve_array_len(tt, te, diags)
+		if !rows_m_ok {
+			return types.INVALID, false
+		}
+		cols_te_m := te^
+		cols_te_m.array_len = te.mat_cols
+		cols_te_m.array_len_name = te.mat_cols_name
+		cols_te_m.array_len_expr = te.mat_cols_expr
+		cols_m, cols_m_ok := resolve_array_len(tt, &cols_te_m, diags)
+		if !cols_m_ok {
+			return types.INVALID, false
+		}
+		if rows_m < 1 || cols_m < 1 {
+			diag.add(diags, te.pos, "matrix dimensions must be positive, got %d x %d", rows_m, cols_m)
+			return types.INVALID, false
+		}
+		if !types.is_integer(tt, elem_base_m) && !types.is_float(tt, elem_base_m) && !types.is_complex(tt, elem_base_m) {
+			diag.add(diags, te.pos, "Matrix elements types are limited to integers, floats, and complex, got %s", types.name_of(tt, elem_m))
+			return types.INVALID, false
+		}
+		return types.add_matrix(tt, elem_m, rows_m, cols_m, te.mat_row_major), true
+	}
 	if te.kind == .Bit_Set {
 		if te.bitset_lower_expr != nil && te.bitset_upper_expr != nil {
 			env_bs := Const_Env{tt = tt, diags = diags}
@@ -9978,7 +10091,7 @@ fill_zero_value_expr :: proc(c: ^Checker, out: ^checked.Expr, tid: types.ID) {
 	base_tid := strip_distinct_id(tt, tid)
 	k := types.kind_of(tt, base_tid)
 	#partial switch k {
-	case .Array, .Simd:
+	case .Array, .Simd, .Matrix:
 		info := types.info_of(tt, base_tid)
 		out.kind = .Array_Literal
 		out.args = make([]^checked.Expr, info.array_len)
@@ -10334,16 +10447,16 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	}
 	if expr.kind == .Int_Literal && expr.type == types.INT && expr.int_value == 0 && expr.int_hi == 0 {
 		wk0 := types.kind_of(&c.program.types, want)
-		if wk0 == .Array || wk0 == .Struct || wk0 == .Simd {
+		if wk0 == .Array || wk0 == .Struct || wk0 == .Simd || wk0 == .Matrix {
 			fill_zero_value_expr(c, expr, want)
 			return true
 		}
 	}
 	if expr.kind == .Set_Literal && len(expr.args) == 0 {
 		wk := types.kind_of(&c.program.types, want)
-		if wk == .Slice || wk == .String || wk == .Array || wk == .Simd || wk == .Bit_Set {
+		if wk == .Slice || wk == .String || wk == .Array || wk == .Simd || wk == .Bit_Set || wk == .Matrix {
 			expr.type = want
-			expr.kind = .Array_Literal if wk == .Array || wk == .Slice else expr.kind
+			expr.kind = .Array_Literal if wk == .Array || wk == .Slice || wk == .Matrix else expr.kind
 			return true
 		}
 		if wk == .Struct || wk == .Map || wk == .Dynamic || wk == .Union {
@@ -10359,6 +10472,22 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	if expr.type == types.CONTEXT && types.find_runtime_context(&c.program.types) == want {
 		expr.type = want
 		return true
+	}
+	if types.kind_of(&c.program.types, want) == .Matrix && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, want)).mat_rows == types.info_of(&c.program.types, strip_distinct_id(&c.program.types, want)).mat_cols && (expr.kind == .Int_Literal || expr.kind == .Float_Literal || expr.type == types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, want))) {
+		wi_m := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, want))
+		if wi_m.array_len > 0 {
+			lanes_m := make([]^checked.Expr, wi_m.array_len)
+			for i_m in 0 ..< wi_m.array_len {
+				cp_m := new_expr(c)
+				cp_m^ = expr^
+				cp_m.type = wi_m.elem
+				lanes_m[i_m] = cp_m
+			}
+			expr.kind = .Array_Literal
+			expr.type = want
+			expr.args = lanes_m
+			return true
+		}
 	}
 	if types.kind_of(&c.program.types, want) == .Simd && (expr.kind == .Int_Literal || expr.kind == .Float_Literal || expr.kind == .Bool_Literal || expr.type == types.elem_of(&c.program.types, want)) {
 		wi := types.info_of(&c.program.types, want)
@@ -11719,7 +11848,7 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			}
 			out.type = left.type
 		case .Neg:
-			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) && !((types.is_simd(&c.program.types, left.type) || types.kind_of(&c.program.types, left.type) == .Array) && (types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)))) {
+			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, left.type)) != .Matrix && !((types.is_simd(&c.program.types, left.type) || types.kind_of(&c.program.types, left.type) == .Array) && (types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)))) {
 				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
@@ -12072,6 +12201,159 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		}
 		left = unwrap_ref(c, left)
 		right = unwrap_ref(c, right)
+		{
+			lb_m := strip_distinct_id(&c.program.types, left.type)
+			rb_m := strip_distinct_id(&c.program.types, right.type)
+			lk_m := types.kind_of(&c.program.types, lb_m)
+			rk_m := types.kind_of(&c.program.types, rb_m)
+			if lk_m == .Matrix || rk_m == .Matrix {
+				mat_elem_ok :: proc(c2: ^Checker, ex: ^checked.Expr, eid: types.ID) -> bool {
+					if ex.type == eid { return true }
+					if ex.kind == .Int_Literal || ex.kind == .Float_Literal { return true }
+					return false
+				}
+				switch e.binary_op {
+				case .Add, .Sub:
+					if lk_m == .Matrix && rk_m == .Matrix && lb_m == rb_m {
+						mout := new_expr(c)
+						mout.kind = .Binary
+						mout.pos = e.pos
+						mout.binary_op = checked.Binary_Op(e.binary_op)
+						mout.left = left
+						mout.right = right
+						mout.type = left.type
+						return mout
+					}
+					mat_side_ok := false
+					mat_id_ok: types.ID = types.INVALID
+					scalar_ex: ^checked.Expr = nil
+					if lk_m == .Matrix && rk_m != .Matrix {
+						mat_id_ok = lb_m
+						scalar_ex = right
+					} else if rk_m == .Matrix && lk_m != .Matrix {
+						mat_id_ok = rb_m
+						scalar_ex = left
+					}
+					if mat_id_ok != types.INVALID {
+						minfo_ok := types.info_of(&c.program.types, mat_id_ok)
+						if minfo_ok.mat_rows == minfo_ok.mat_cols && mat_elem_ok(c, scalar_ex, minfo_ok.elem) {
+							mat_side_ok = true
+						}
+					}
+					if mat_side_ok {
+						minfo_ok2 := types.info_of(&c.program.types, mat_id_ok)
+						if !coerce_expr(c, scalar_ex, minfo_ok2.elem) {
+							diag.add(c.diags, e.pos, "matrix scalar operand has type %s, expected %s", type_name(&c.program.types, scalar_ex.type), type_name(&c.program.types, minfo_ok2.elem))
+							return nil
+						}
+						mout := new_expr(c)
+						mout.kind = .Binary
+						mout.pos = e.pos
+						mout.binary_op = checked.Binary_Op(e.binary_op)
+						mout.left = left
+						mout.right = right
+						mout.type = left.type if lk_m == .Matrix else right.type
+						return mout
+					}
+					diag.add(c.diags, e.pos, "Mismatched types in binary matrix expression, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+					return nil
+				case .Mul:
+					if lk_m == .Matrix && rk_m == .Matrix {
+						linfo_mm := types.info_of(&c.program.types, lb_m)
+						rinfo_mm := types.info_of(&c.program.types, rb_m)
+						lelem_mm := strip_distinct_id(&c.program.types, linfo_mm.elem)
+						relem_mm := strip_distinct_id(&c.program.types, rinfo_mm.elem)
+						if linfo_mm.mat_row_major == rinfo_mm.mat_row_major && linfo_mm.mat_cols == rinfo_mm.mat_rows && lelem_mm == relem_mm {
+							res_mm := types.add_matrix(&c.program.types, linfo_mm.elem, linfo_mm.mat_rows, rinfo_mm.mat_cols, linfo_mm.mat_row_major)
+							res_ty_mm := res_mm
+							if lb_m == res_mm { res_ty_mm = left.type } else if rb_m == res_mm { res_ty_mm = right.type }
+							mout := new_expr(c)
+							mout.kind = .Binary
+							mout.pos = e.pos
+							mout.binary_op = .Mul
+							mout.left = left
+							mout.right = right
+							mout.type = res_ty_mm
+							return mout
+						}
+						diag.add(c.diags, e.pos, "Mismatched types in binary matrix expression, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+						return nil
+					}
+					if lk_m == .Matrix && rk_m == .Array {
+						linfo_mv := types.info_of(&c.program.types, lb_m)
+						rinfo_mv := types.info_of(&c.program.types, rb_m)
+						if rinfo_mv.array_len == linfo_mv.mat_cols && strip_distinct_id(&c.program.types, rinfo_mv.elem) == strip_distinct_id(&c.program.types, linfo_mv.elem) {
+							if !coerce_expr(c, right, linfo_mv.elem) && right.type != linfo_mv.elem {
+								// vector of distinct-but-equal elem type: accept as-is
+							}
+							mout := new_expr(c)
+							mout.kind = .Binary
+							mout.pos = e.pos
+							mout.binary_op = .Mul
+							mout.left = left
+							mout.right = right
+							mout.type = types.add_array(&c.program.types, linfo_mv.elem, linfo_mv.mat_rows) if linfo_mv.mat_rows == linfo_mv.mat_cols else types.add_matrix(&c.program.types, linfo_mv.elem, linfo_mv.mat_rows, 1, linfo_mv.mat_row_major)
+							return mout
+						}
+						diag.add(c.diags, e.pos, "Mismatched types in binary matrix expression, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+						return nil
+					}
+					if lk_m == .Array && rk_m == .Matrix {
+						linfo_vm := types.info_of(&c.program.types, lb_m)
+						rinfo_vm := types.info_of(&c.program.types, rb_m)
+						if linfo_vm.array_len == rinfo_vm.mat_rows && strip_distinct_id(&c.program.types, linfo_vm.elem) == strip_distinct_id(&c.program.types, rinfo_vm.elem) {
+							mout := new_expr(c)
+							mout.kind = .Binary
+							mout.pos = e.pos
+							mout.binary_op = .Mul
+							mout.left = left
+							mout.right = right
+							mout.type = types.add_array(&c.program.types, rinfo_vm.elem, rinfo_vm.mat_cols) if rinfo_vm.mat_rows == rinfo_vm.mat_cols else types.add_matrix(&c.program.types, rinfo_vm.elem, 1, rinfo_vm.mat_cols, rinfo_vm.mat_row_major)
+							return mout
+						}
+						diag.add(c.diags, e.pos, "Mismatched types in binary matrix expression, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+						return nil
+					}
+					// scalar multiplication (square matrices only)
+					mat_id_sm: types.ID = types.INVALID
+					scalar_sm: ^checked.Expr = nil
+					if lk_m == .Matrix { mat_id_sm = lb_m; scalar_sm = right } else { mat_id_sm = rb_m; scalar_sm = left }
+					minfo_sm := types.info_of(&c.program.types, mat_id_sm)
+					if minfo_sm.mat_rows == minfo_sm.mat_cols && mat_elem_ok(c, scalar_sm, minfo_sm.elem) {
+						if !coerce_expr(c, scalar_sm, minfo_sm.elem) {
+							diag.add(c.diags, e.pos, "matrix scalar operand has type %s, expected %s", type_name(&c.program.types, scalar_sm.type), type_name(&c.program.types, minfo_sm.elem))
+							return nil
+						}
+						mout := new_expr(c)
+						mout.kind = .Binary
+						mout.pos = e.pos
+						mout.binary_op = .Mul
+						mout.left = left
+						mout.right = right
+						mout.type = left.type if lk_m == .Matrix else right.type
+						return mout
+					}
+					diag.add(c.diags, e.pos, "Cannot convert scalar to non-square matrix type %s", type_name(&c.program.types, left.type if lk_m == .Matrix else right.type))
+					return nil
+				case .Eq, .Ne:
+					if lk_m == .Matrix && rk_m == .Matrix && lb_m == rb_m {
+						mout := new_expr(c)
+						mout.kind = .Binary
+						mout.pos = e.pos
+						mout.binary_op = checked.Binary_Op(e.binary_op)
+						mout.left = left
+						mout.right = right
+						mout.type = types.BOOL
+						return mout
+					}
+					diag.add(c.diags, e.pos, "Cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+					return nil
+				case .Quo, .Rem, .And, .Or, .Xor, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr, .In, .AndNot, .Shl, .Shr, .Not_In, .Mod:
+					diag.add(c.diags, e.pos, "Operator is not allowed with matrix types, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
+					return nil
+				}
+			}
+		}
 		// Untyped integer literals (and negative literal forms) coerce to the other
 		// integer operand's fixed-width type when the value fits.
 		is_int_literal_like := proc(c: ^Checker, expr: ^checked.Expr) -> bool {
@@ -12983,6 +13265,62 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			out.type = types.elem_of(&c.program.types, map_id)
 			return out
 		}
+		{
+			mat_id_idx := base.type
+			if types.kind_of(&c.program.types, mat_id_idx) == .Pointer {
+				mat_id_idx = types.elem_of(&c.program.types, mat_id_idx)
+			}
+			mat_id_idx = strip_distinct_id(&c.program.types, mat_id_idx)
+			if types.kind_of(&c.program.types, mat_id_idx) == .Matrix {
+				minfo_idx := types.info_of(&c.program.types, mat_id_idx)
+				check_mat_index :: proc(c2: ^Checker, ex: ^checked.Expr) -> bool {
+					return ex.type == types.INT || types.is_integer(&c2.program.types, ex.type)
+				}
+				if len(e.args) > 0 {
+					row_idx := check_expr(c, e.right, false)
+					if row_idx == nil {
+						return nil
+					}
+					if !check_mat_index(c, row_idx) {
+						diag.add(c.diags, e.right.pos, "matrix row index must be 'int', got %s", type_name(&c.program.types, row_idx.type))
+						return nil
+					}
+					col_idx := check_expr(c, e.args[0], false)
+					if col_idx == nil {
+						return nil
+					}
+					if !check_mat_index(c, col_idx) {
+						diag.add(c.diags, e.args[0].pos, "matrix column index must be 'int', got %s", type_name(&c.program.types, col_idx.type))
+						return nil
+					}
+					mout := new_expr(c)
+					mout.kind = .Index
+					mout.pos = e.pos
+					mout.left = base
+					mout.right = row_idx
+					mout.args = make([]^checked.Expr, 1)
+					mout.args[0] = col_idx
+					mout.type = minfo_idx.elem
+					return mout
+				}
+				idx_mi := check_expr(c, e.right, false)
+				if idx_mi == nil {
+					return nil
+				}
+				if !check_mat_index(c, idx_mi) {
+					diag.add(c.diags, e.right.pos, "matrix index must be 'int', got %s", type_name(&c.program.types, idx_mi.type))
+					return nil
+				}
+				mout1 := new_expr(c)
+				mout1.kind = .Index
+				mout1.pos = e.pos
+				mout1.left = base
+				mout1.right = idx_mi
+				n_vec := minfo_idx.mat_cols if minfo_idx.mat_row_major else minfo_idx.mat_rows
+				mout1.type = types.add_array(&c.program.types, minfo_idx.elem, n_vec)
+				return mout1
+			}
+		}
 		if base_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) == .Array {
 			base_kind = .Array
 		}
@@ -13243,7 +13581,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 				return nil
 			}
 			struct_id = sid
-		} else if e.name == "" && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Struct || types.kind_of(&c.program.types, c.expected_type) == .Map || c.expected_type == types.ANY) {
+		} else if e.name == "" && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Struct || types.kind_of(&c.program.types, c.expected_type) == .Map || types.kind_of(&c.program.types, c.expected_type) == .Matrix || c.expected_type == types.ANY) {
 			struct_id = c.expected_type
 		} else if e.name == "any" {
 			struct_id = types.ANY
@@ -13333,7 +13671,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			fill_zero_value_expr(c, zout, struct_id)
 			return zout
 		}
-		if struct_id != types.INVALID && (types.kind_of(&c.program.types, struct_id) == .Simd || types.kind_of(&c.program.types, struct_id) == .Array) {
+		if struct_id != types.INVALID && (types.kind_of(&c.program.types, struct_id) == .Simd || types.kind_of(&c.program.types, struct_id) == .Array || types.kind_of(&c.program.types, struct_id) == .Matrix) {
 			out := new_expr(c)
 			out.kind = .Array_Literal
 			out.pos = e.pos
@@ -13343,6 +13681,8 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			}
 			base_struct_lit := strip_distinct_id(&c.program.types, struct_id)
 			elem_id_lit := types.info_of(&c.program.types, base_struct_lit).elem
+			mat_lit_info := types.info_of(&c.program.types, base_struct_lit)
+			is_mat_lit := types.kind_of(&c.program.types, base_struct_lit) == .Matrix
 			saved_exp2 := c.expected_type
 			c.expected_type = elem_id_lit
 			for arg, i in e.args {
@@ -13357,7 +13697,15 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 					c.expected_type = saved_exp2
 					return nil
 				}
-				out.args[i] = ca
+				slot_lit := i
+				if is_mat_lit && mat_lit_info.mat_cols > 0 {
+					rr_lit := i / mat_lit_info.mat_cols
+					cc_lit := i % mat_lit_info.mat_cols
+					slot_lit = i if mat_lit_info.mat_row_major else cc_lit * mat_lit_info.mat_rows + rr_lit
+				}
+				if slot_lit >= 0 && slot_lit < len(out.args) {
+					out.args[slot_lit] = ca
+				}
 			}
 			c.expected_type = saved_exp2
 			return out
@@ -13701,7 +14049,7 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 		}
 		arr_id: types.ID = types.INVALID
 		arr_ok := true
-		if e.type_expr == nil && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Array || types.kind_of(&c.program.types, c.expected_type) == .Simd || types.kind_of(&c.program.types, c.expected_type) == .Slice) {
+		if e.type_expr == nil && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Array || types.kind_of(&c.program.types, c.expected_type) == .Simd || types.kind_of(&c.program.types, c.expected_type) == .Slice || types.kind_of(&c.program.types, c.expected_type) == .Matrix) {
 			if types.kind_of(&c.program.types, c.expected_type) == .Array && types.info_of(&c.program.types, c.expected_type).array_len == 0 {
 				arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, c.expected_type), len(e.args))
 			} else {
@@ -13736,7 +14084,7 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 			slice_lit_type = arr_id if types.kind_of(&c.program.types, arr_id) == .Slice else types.INVALID
 			arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, arr_id_base), len(e.args))
 		}
-		if types.kind_of(&c.program.types, arr_id) != .Array && types.kind_of(&c.program.types, arr_id) != .Simd {
+		if types.kind_of(&c.program.types, arr_id) != .Array && types.kind_of(&c.program.types, arr_id) != .Simd && types.kind_of(&c.program.types, arr_id) != .Matrix {
 			diag.add(c.diags, e.pos, "array literal requires an array type, got %s", type_name(&c.program.types, arr_id))
 			return nil
 		}
@@ -13771,7 +14119,11 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 				diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", i + 1, type_name(&c.program.types, ca.type), type_name(&c.program.types, elem_type))
 				return nil
 			}
-			out.args[i] = ca
+			slot_al := i
+			if types.kind_of(&c.program.types, lit_base) == .Matrix && info.mat_cols > 0 {
+				slot_al = i if info.mat_row_major else (i % info.mat_cols) * info.mat_rows + i / info.mat_cols
+			}
+			out.args[slot_al] = ca
 		}
 		if is_slice_lit {
 			wrapped := new_expr(c)
@@ -15395,7 +15747,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
 			valid_k := proc(k: types.Kind) -> bool {
-				return types.is_integer_kind(k) || k == .Bool || (k == .F16 || k == .F32 || k == .F64) || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .Struct || k == .Union || k == .Dynamic || k == .Any || k == .Map || k == .Bit_Set || k == .Complex64 || k == .Complex128 || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
+				return types.is_integer_kind(k) || k == .Bool || (k == .F16 || k == .F32 || k == .F64) || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .Struct || k == .Union || k == .Dynamic || k == .Any || k == .Map || k == .Bit_Set || k == .Complex64 || k == .Complex128 || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Matrix
 			}
 			if !valid_k(ak) || !valid_k(tk) {
 				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
@@ -18579,7 +18931,7 @@ convert_brace_literal :: proc(c: ^Checker, e: ^ast.Expr, target: types.ID) {
 		return
 	}
 	tk := types.kind_of(&c.program.types, target)
-	if e.kind == .Set_Literal && (tk == .Array || tk == .Slice) {
+	if e.kind == .Set_Literal && (tk == .Array || tk == .Slice || tk == .Matrix) {
 		e.kind = .Array_Literal
 		c.expected_type = target
 	}
@@ -19239,6 +19591,12 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 			if (types.is_simd(&c.program.types, lhs.type) || types.kind_of(&c.program.types, lhs.type) == .Array) && lhs.type != rhs.type {
 				simd_broadcast_coerce(c, rhs, lhs.type)
 			}
+			if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)) == .Matrix {
+				minfo_cp := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type))
+				if minfo_cp.mat_rows == minfo_cp.mat_cols && (rhs.kind == .Int_Literal || rhs.kind == .Float_Literal || rhs.type == minfo_cp.elem) {
+					coerce_expr(c, rhs, minfo_cp.elem)
+				}
+			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
 			simd_elem3 := types.elem_of(&c.program.types, lhs.type) if types.is_simd(&c.program.types, lhs.type) else types.INVALID
 			is_simd_compound := types.is_simd(&c.program.types, lhs.type) && lhs.type == rhs.type && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && (types.is_float(&c.program.types, simd_elem3) || types.is_integer(&c.program.types, simd_elem3)) || (stmt.assign_op == .Quo && types.is_float(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot) && types.is_integer(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, simd_elem3) == .Bool))
@@ -19263,7 +19621,8 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 					rhs.args = nil
 				}
 			}
-			valid_operand := (lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr || stmt.assign_op == .And || stmt.assign_op == .Or)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound || is_array_compound)) || ((stmt.assign_op == .Shl || stmt.assign_op == .Shr) && types.is_integer(&c.program.types, lhs.type) && types.is_integer(&c.program.types, rhs.type))
+			is_matrix_compound := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)) == .Matrix && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && strip_distinct_id(&c.program.types, rhs.type) == strip_distinct_id(&c.program.types, lhs.type) || (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)).mat_rows == types.info_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)).mat_cols && rhs.type == types.info_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type)).elem)
+			valid_operand := is_matrix_compound || (lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr || stmt.assign_op == .And || stmt.assign_op == .Or)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound || is_array_compound)) || ((stmt.assign_op == .Shl || stmt.assign_op == .Shr) && types.is_integer(&c.program.types, lhs.type) && types.is_integer(&c.program.types, rhs.type))
 			if !valid_operand {
 diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
 				return nil, false
@@ -22477,7 +22836,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		#partial switch kind {
-		case .Struct, .Array, .Simd, .Bit_Set:
+		case .Struct, .Array, .Simd, .Bit_Set, .Matrix:
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)
