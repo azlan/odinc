@@ -12,7 +12,57 @@ export ODINC_NO_CACHE="${ODINC_NO_CACHE:-1}"
 pass=0
 fail=0
 
-build_and_run() {
+# Run independent inline e2e cases concurrently. Each helper writes to its own
+# $TMP/$name paths; ordered results are printed and counted by flush_e2e_jobs.
+DEFAULT_JOBS="$(nproc 2>/dev/null || echo 4)"
+if (( DEFAULT_JOBS > 8 )); then DEFAULT_JOBS=8; fi
+E2E_JOBS="${E2E_JOBS:-$DEFAULT_JOBS}"
+if (( E2E_JOBS < 1 )); then E2E_JOBS=1; fi
+E2E_PENDING=0
+E2E_SEQ=0
+E2E_LOG_FILES=()
+mkdir -p "$TMP/.e2e_logs"
+
+e2e_run_async() {
+	local log
+	log="$TMP/.e2e_logs/$(printf '%05d' "$E2E_SEQ").log"
+	E2E_SEQ=$((E2E_SEQ + 1))
+	E2E_LOG_FILES+=("$log")
+	( "$@" ) >"$log" 2>&1 &
+	E2E_PENDING=$((E2E_PENDING + 1))
+	if (( E2E_PENDING >= E2E_JOBS )); then
+		wait -n || true
+		E2E_PENDING=$((E2E_PENDING - 1))
+	fi
+}
+
+flush_e2e_jobs() {
+	while (( E2E_PENDING > 0 )); do
+		wait -n || true
+		E2E_PENDING=$((E2E_PENDING - 1))
+	done
+	local log line saw_result
+	for log in "${E2E_LOG_FILES[@]}"; do
+		saw_result=0
+		while IFS= read -r line || [[ -n "$line" ]]; do
+			printf '%s\n' "$line"
+			if [[ "$line" == "ok   "* ]]; then
+				pass=$((pass + 1))
+				saw_result=1
+			elif [[ "$line" == FAIL* ]]; then
+				fail=$((fail + 1))
+				saw_result=1
+			fi
+		done < "$log"
+		if [[ "$saw_result" -eq 0 ]]; then
+			echo "FAIL $(basename "$log"): test process produced no result" >&2
+			fail=$((fail + 1))
+		fi
+	done
+	E2E_LOG_FILES=()
+}
+
+_e2e_build_and_run() {
 	local name="$1" want="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
@@ -32,7 +82,7 @@ build_and_run() {
 	pass=$((pass + 1))
 }
 
-expect_reject() {
+_e2e_expect_reject() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.err"; then
@@ -50,7 +100,7 @@ expect_reject() {
 	pass=$((pass + 1))
 }
 
-build_and_run_output() {
+_e2e_build_and_run_output() {
 	local name="$1" want_status="$2" want_out="$3" text="$4"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
@@ -80,7 +130,7 @@ build_and_run_output() {
 	pass=$((pass + 1))
 }
 
-build_and_run_with_binary_needle() {
+_e2e_build_and_run_with_binary_needle() {
 	local name="$1" want_status="$2" want_out="$3" needle="$4" text="$5"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
@@ -116,7 +166,7 @@ build_and_run_with_binary_needle() {
 	pass=$((pass + 1))
 }
 
-expect_dynamic_load_failure() {
+_e2e_expect_dynamic_load_failure() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
@@ -146,7 +196,7 @@ expect_dynamic_load_failure() {
 }
 
 
-expect_runtime_failure() {
+_e2e_expect_runtime_failure() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
 	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
@@ -229,6 +279,13 @@ main :: proc() { puts("dyn-no-tools") }' > "$TMP/$name.odin"
 	echo "ok   $name (built-in dynamic linker + libc, exit $got)"
 	pass=$((pass + 1))
 }
+
+build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
+expect_reject() { e2e_run_async _e2e_expect_reject "$@"; }
+build_and_run_output() { e2e_run_async _e2e_build_and_run_output "$@"; }
+build_and_run_with_binary_needle() { e2e_run_async _e2e_build_and_run_with_binary_needle "$@"; }
+expect_dynamic_load_failure() { e2e_run_async _e2e_expect_dynamic_load_failure "$@"; }
+expect_runtime_failure() { e2e_run_async _e2e_expect_runtime_failure "$@"; }
 
 build_and_run ret42 42 'package main
 main :: proc() -> int {
@@ -4811,6 +4868,8 @@ main :: proc() -> int {
 	return 42
 }'
 
+
+flush_e2e_jobs
 
 echo "== incremental compilation cache =="
 

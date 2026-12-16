@@ -9,30 +9,68 @@ export ODINC_NO_CACHE=1
 
 "$ROOT/build.sh" "$@"
 
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/logs"
+
+# Unit packages, the native spike, and e2e all only read the built compiler and
+# their own temporary directories, so run them concurrently.
 echo "== unit tests =="
-for pkg in src/backend/x64 src/object/elf src/linker src/lexer src/parser src/sema; do
-	echo "-- $pkg"
-	"$ODIN" test "$ROOT/$pkg"
+packages=(src/backend/x64 src/object/elf src/linker src/lexer src/parser src/sema)
+unit_pids=()
+unit_logs=()
+for pkg in "${packages[@]}"; do
+	log="$TMP/logs/unit_${pkg//\//_}.log"
+	echo "-- $pkg" > "$log"
+	( "$ODIN" test "$ROOT/$pkg" ) >>"$log" 2>&1 &
+	unit_pids+=("$!")
+	unit_logs+=("$log")
+done
+
+"$ROOT/tests/e2e.sh" >"$TMP/logs/e2e.log" 2>&1 &
+e2e_pid=$!
+
+(
+	"$ROOT/bin/odinc" _spike -o "$TMP/spike"
+	if OUT="$("$TMP/spike")"; then STATUS=0; else STATUS=$?; fi
+	if [[ "$OUT" != "ok" ]]; then
+		echo "expected spike stdout 'ok', got '$OUT'" >&2
+		exit 1
+	fi
+	if [[ "$STATUS" -ne 0 ]]; then
+		echo "expected spike exit status 0, got $STATUS" >&2
+		exit 1
+	fi
+	echo "native spike: ok"
+) >"$TMP/logs/spike.log" 2>&1 &
+spike_pid=$!
+
+unit_failed=0
+for i in "${!unit_pids[@]}"; do
+	rc=0
+	wait "${unit_pids[$i]}" || rc=$?
+	cat "${unit_logs[$i]}"
+	if (( rc != 0 )); then
+		unit_failed=1
+	fi
 done
 
 echo "== native spike =="
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-
-"$ROOT/bin/odinc" _spike -o "$TMP/spike"
-if OUT="$("$TMP/spike")"; then STATUS=0; else STATUS=$?; fi
-if [[ "$OUT" != "ok" ]]; then
-	echo "expected spike stdout 'ok', got '$OUT'" >&2
-	exit 1
+spike_rc=0
+wait "$spike_pid" || spike_rc=$?
+cat "$TMP/logs/spike.log"
+if (( spike_rc != 0 )); then
+	echo "native spike: failed" >&2
 fi
-if [[ "$STATUS" -ne 0 ]]; then
-	echo "expected spike exit status 0, got $STATUS" >&2
-	exit 1
-fi
-echo "native spike: ok"
 
 echo "== end-to-end compile and run =="
-"$ROOT/tests/e2e.sh"
+e2e_rc=0
+wait "$e2e_pid" || e2e_rc=$?
+cat "$TMP/logs/e2e.log"
+
+if (( unit_failed != 0 || spike_rc != 0 || e2e_rc != 0 )); then
+	exit 1
+fi
 
 echo "== incremental cache =="
 CACHE_TMP="$(mktemp -d)"
