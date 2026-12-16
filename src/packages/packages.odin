@@ -1535,6 +1535,15 @@ publish_pending_package :: proc(ctx: ^Load_Context, pkg_index: int) {
 }
 
 @(private)
+nested_seed_for_path :: proc(path: string, file_index: int) -> int {
+	h: u64 = 1469598103934665603
+	for i in 0 ..< len(path) {
+		h = h ~ u64(path[i])
+		h *= 1099511628211
+	}
+	return int(h & 0x3fffffff) * 100000 + file_index * 1000
+}
+
 parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	pf := &pkg.pending[fi]
 	loc := pf.loc
@@ -1543,7 +1552,7 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	tokens := lexer.lex_all(&src, &pf.diags)
 	pf.lex_ok = len(pf.diags.items) == 0
 	if pf.lex_ok {
-		parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names)
+		parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi))
 		pf.parsed = parsed
 		pf.parse_ok = parse_ok
 		if !parse_ok && len(pf.diags.items) == 0 {

@@ -5642,6 +5642,19 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			if !is_nested_decl_name(entry_nc.decl.name) || entry_nc.decl.when_cond != nil {
 				continue
 			}
+			// Consts that belong to a when-group are selected by
+			// activate_when_nested_overrides; registering every branch
+			// candidate here would let the last branch win.
+			is_when_group_member := false
+			for &grp_nc in c.const_env.when_nested_groups {
+				if grp_nc.gname == entry_nc.decl.name {
+					is_when_group_member = true
+					break
+				}
+			}
+			if is_when_group_member {
+				continue
+			}
 			append(&c.const_env.nested_overrides, Nested_Override{name = entry_nc.decl.name, decl = entry_nc.decl})
 			saved_nd_nc := len(c.diags.items)
 			scratch_nc: diag.List
@@ -21446,6 +21459,9 @@ types.add_alias(&program.types, cd.name, tid)
 		c.break_depth = 0
 		c.ok = true
 		saved_over_proc := 0
+		saved_isn_len := len(program.types.int_subst_names)
+		saved_ist_len := len(program.types.int_subst_types)
+		saved_isv_len := len(program.types.int_subst_values)
 		if c.const_env != nil {
 			saved_over_proc = len(c.const_env.nested_overrides)
 			activate_when_nested_overrides(&c)
@@ -21481,6 +21497,9 @@ types.add_alias(&program.types, cd.name, tid)
 		if c.const_env != nil {
 			resize(&c.const_env.nested_overrides, saved_over_proc)
 		}
+		resize(&program.types.int_subst_names, saved_isn_len)
+		resize(&program.types.int_subst_types, saved_ist_len)
+		resize(&program.types.int_subst_values, saved_isv_len)
 		if apd.is_asm {
 			all_named := len(c.procedure.returns) > 0
 			for r in c.procedure.returns {

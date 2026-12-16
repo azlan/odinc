@@ -1739,8 +1739,8 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	return parse_with_defined(file, tokens, diags, nil)
 }
 
-parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool) -> (result: ^ast.File, ok: bool) {
-	p := Parser{tokens = tokens, diags = diags}
+parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0) -> (result: ^ast.File, ok: bool) {
+	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed}
 	if defined_names != nil {
 		p.defined_names = defined_names
 	} else {
@@ -7187,7 +7187,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				return node_pl, true
 			}
 			is_cast := false
-			if type_end + 1 < len(p.tokens) && p.tokens[type_end].kind == .RParen {
+			if type_end + 1 < len(p.tokens) && p.tokens[type_end].kind == .RParen && p.tokens[type_end].line == p.tokens[type_end + 1].line {
 				first_kind := p.tokens[p.at + 1].kind
 				obvious_type := false
 				#partial switch first_kind {
