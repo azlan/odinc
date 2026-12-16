@@ -1238,7 +1238,10 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 			}
 			return false
 		}
-		if strings.contains(string(data), "map[") {
+		if strings.contains(string(data), "map[") &&
+		   !strings.contains(file_path, "/core/") &&
+		   !strings.contains(file_path, "/base/") &&
+		   !strings.contains(file_path, "/vendor/") {
 			ctx.needs_runtime = true
 		}
 		append(&ctx.loaded.texts, data)

@@ -9042,6 +9042,74 @@ collect_reach_stmt_backend :: proc(st: ^checked.Stmt, program: ^checked.Program,
 }
 
 @(private)
+reach_tid_is_map :: proc(tt: ^types.Table, tid: types.ID) -> bool {
+	cur := tid
+	if types.kind_of(tt, cur) == .Pointer {
+		cur = types.elem_of(tt, cur)
+	}
+	for types.is_distinct(tt, cur) {
+		cur = types.elem_of(tt, cur)
+	}
+	return types.kind_of(tt, cur) == .Map
+}
+
+@(private)
+Map_Op_Needs :: struct {
+	lookup: bool,
+	set:    bool,
+	erase:  bool,
+	clear:  bool,
+}
+
+@(private)
+collect_map_op_needs_expr :: proc(e: ^checked.Expr, tt: ^types.Table, needs: ^Map_Op_Needs, as_lhs: bool) {
+	if e == nil { return }
+	if e.kind == .Index && reach_tid_is_map(tt, e.left.type) {
+		if as_lhs {
+			needs.set = true
+		} else {
+			needs.lookup = true
+		}
+	}
+	if e.kind == .Clear && reach_tid_is_map(tt, e.left.type) {
+		if e.or_index == 1 {
+			needs.erase = true
+		} else {
+			needs.clear = true
+		}
+	}
+	collect_map_op_needs_expr(e.left, tt, needs, false)
+	collect_map_op_needs_expr(e.right, tt, needs, false)
+	collect_map_op_needs_expr(e.low, tt, needs, false)
+	collect_map_op_needs_expr(e.high, tt, needs, false)
+	for a in e.args {
+		collect_map_op_needs_expr(a, tt, needs, false)
+	}
+}
+
+@(private)
+collect_map_op_needs_stmt :: proc(st: ^checked.Stmt, tt: ^types.Table, needs: ^Map_Op_Needs) {
+	if st == nil { return }
+	collect_map_op_needs_expr(st.lhs, tt, needs, st.kind == .Assign)
+	for le in st.lhs_list {
+		collect_map_op_needs_expr(le, tt, needs, st.kind == .Multi_Assign)
+	}
+	collect_map_op_needs_expr(st.expr, tt, needs, false)
+	for ee in st.exprs {
+		collect_map_op_needs_expr(ee, tt, needs, false)
+	}
+	collect_map_op_needs_expr(st.cond, tt, needs, false)
+	collect_map_op_needs_stmt(st.init, tt, needs)
+	collect_map_op_needs_stmt(st.post, tt, needs)
+	for ch in st.body { collect_map_op_needs_stmt(ch, tt, needs) }
+	for ch in st.else_body { collect_map_op_needs_stmt(ch, tt, needs) }
+	for &c in st.cases {
+		for v in c.values { collect_map_op_needs_expr(v, tt, needs, false) }
+		for ch in c.body { collect_map_op_needs_stmt(ch, tt, needs) }
+	}
+}
+
+@(private)
 compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types.ID]bool) -> (reach: []bool, reach_g: []bool) {
 	reach = make([]bool, len(program.procs))
 	reach_g = make([]bool, len(program.globals))
@@ -9062,30 +9130,7 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 			mark_reachable_proc(program, reach, &work, gi_dyn)
 		}
 	}
-	has_map_type := false
-	for ti_i in 0 ..< len(program.types.infos) {
-		if program.types.infos[ti_i].kind == .Map {
-			has_map_type = true
-			break
-		}
-	}
-	if has_map_type {
-		for &p_m, i_m in program.procs {
-			if p_m.is_foreign { continue }
-			base_m := p_m.name
-			for ci_m := len(base_m) - 1; ci_m >= 0; ci_m -= 1 {
-				if base_m[ci_m] == '$' {
-					base_m = base_m[ci_m + 1:]
-					break
-				}
-			}
-			switch base_m {
-			case "__dynamic_map_get", "__dynamic_map_set_without_hash", "map_erase_dynamic", "map_clear_dynamic", "map_reserve_dynamic":
-				mark_reachable_proc(program, reach, &work, i_m)
-			case:
-			}
-		}
-	}
+	map_roots_seeded := false
 	for {
 		for len(work) > 0 {
 			i := work[len(work) - 1]
@@ -9118,6 +9163,46 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 			}
 		}
 		if len(work) == 0 && len(work_g) == 0 {
+			if !map_roots_seeded {
+				map_roots_seeded = true
+				needs: Map_Op_Needs
+				tt_r := &program.types
+				for gi_r in 0 ..< len(program.procs) {
+					if !reach[gi_r] { continue }
+					pr := &program.procs[gi_r]
+					if pr.is_foreign { continue }
+					for st_r in pr.stmts {
+						collect_map_op_needs_stmt(st_r, tt_r, &needs)
+					}
+				}
+				if needs.lookup || needs.set || needs.erase || needs.clear {
+					for &p_m, i_m in program.procs {
+						if p_m.is_foreign { continue }
+						base_m := p_m.name
+						for ci_m := len(base_m) - 1; ci_m >= 0; ci_m -= 1 {
+							if base_m[ci_m] == '$' {
+								base_m = base_m[ci_m + 1:]
+								break
+							}
+						}
+						want_m := false
+						switch base_m {
+						case "map_lookup_dynamic":
+							want_m = needs.lookup
+						case "__dynamic_map_set_without_hash":
+							want_m = needs.set
+						case "map_erase_dynamic":
+							want_m = needs.erase
+						case "map_clear_dynamic":
+							want_m = needs.clear
+						}
+						if want_m {
+							mark_reachable_proc(program, reach, &work, i_m)
+						}
+					}
+					if len(work) > 0 { continue }
+				}
+			}
 			break
 		}
 	}
