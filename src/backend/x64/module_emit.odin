@@ -1998,6 +1998,21 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			add_r64_imm32(e, .RAX, u32(expr.field_offset))
 		}
 
+	case .Swizzle:
+		// Addressable when selecting the leading contiguous lanes of an array.
+		contiguous_sw := len(expr.indices) > 0
+		for si, sidx in expr.indices {
+			if sidx != si {
+				contiguous_sw = false
+				break
+			}
+		}
+		if contiguous_sw && len(expr.args) > 0 {
+			emit_lvalue_addr(p, expr.args[0])
+		} else {
+			emit_expr(p, expr)
+		}
+
 	case .Index:
 		if types.kind_of(&p.m.program.types, expr.left.type) == .Map {
 			emit_map_index_addr(p, expr)
@@ -2064,7 +2079,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_zero_bytes_at_rbp(p, -i32(nil_temp), nil_size)
 		lea_r64_m64(e, .RAX, .RBP, -i32(nil_temp))
 
-	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info:
 		unreachable()
 	}
@@ -4527,6 +4542,7 @@ Allocator_Backend_Info :: struct {
 	ret_data_off:    int,
 	ret_err_off:     int,
 	ret_err_type:    types.ID,
+	alloc_type:      types.ID,
 	param_types:     []types.ID,
 }
 
@@ -4620,6 +4636,7 @@ get_allocator_backend_info :: proc(p: ^Proc_Builder) -> Allocator_Backend_Info {
 	info.ret_data_off = return_slot_offset(tt, pd.returns[0], &cursor)
 	info.ret_err_off = return_slot_offset(tt, pd.returns[1], &cursor)
 	info.ret_err_type = pd.returns[1]
+	info.alloc_type = alloc_type
 	return info
 }
 
@@ -4647,6 +4664,35 @@ emit_context_allocator_to_temps :: proc(p: ^Proc_Builder, info: Allocator_Backen
 }
 
 @(private)
+find_using_allocator_offset :: proc(tt: ^types.Table, tid, alloc_tid: types.ID, base: int = 0, depth: int = 0) -> (int, bool) {
+	if tid == alloc_tid {
+		return base, true
+	}
+	if depth > 8 || tid == types.INVALID {
+		return 0, false
+	}
+	cur := tid
+	for types.is_distinct(tt, cur) {
+		cur = types.elem_of(tt, cur)
+	}
+	if types.kind_of(tt, cur) != .Struct {
+		return 0, false
+	}
+	for f in types.struct_data(tt, cur).fields {
+		if !f.is_using {
+			continue
+		}
+		if f.type == alloc_tid {
+			return base + f.offset, true
+		}
+		if sub_off, sub_ok := find_using_allocator_offset(tt, f.type, alloc_tid, base + f.offset, depth + 1); sub_ok {
+			return sub_off, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
 emit_allocator_to_temps :: proc(p: ^Proc_Builder, info: Allocator_Backend_Info, alloc_expr: ^checked.Expr, proc_temp, data_temp: int) -> bool {
 	e := &p.m.e
 	if !info.available {
@@ -4662,6 +4708,11 @@ emit_allocator_to_temps :: proc(p: ^Proc_Builder, info: Allocator_Backend_Info, 
 		emit_expr(p, alloc_expr)
 		// Allocator is a 16-byte aggregate result: RAX is its address.
 		mov_r64_r64(e, .RCX, .RAX)
+		if alloc_expr.type != info.alloc_type {
+			if off_u, ok_u := find_using_allocator_offset(&p.m.program.types, alloc_expr.type, info.alloc_type); ok_u && off_u != 0 {
+				add_r64_imm32(e, .RCX, u32(off_u))
+			}
+		}
 		mov_r64_m64(e, .RAX, .RCX, i32(info.proc_off))
 		mov_m64_r64(e, .RBP, -i32(proc_temp), .RAX)
 		mov_r64_m64(e, .RAX, .RCX, i32(info.data_off))

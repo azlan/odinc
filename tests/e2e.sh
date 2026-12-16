@@ -5384,6 +5384,30 @@ main :: proc() {
 	for v, idx in next(&i) { fmt.println(v, idx) }
 }'
 
+build_and_run_output const_slices_128bit_using_allocator_and_swizzle 0 $'2 2 -64 -170141183460469231731687303715884105728 340282366920938463463374607431768211455 B A\n[7, 6, 3] [7, 6]\n3 42' 'package main
+import "base:runtime"
+import "core:fmt"
+
+E :: enum u8 { A = 0, B = 3 }
+Vec :: struct { data: []u8, val: i128, u: u128 }
+V :: []Vec{
+	{[]u8{1, 2}, -64, 0},
+	{[]u8{3}, min(i128), max(u128)},
+}
+Guard :: struct { x: int, using a: runtime.Allocator }
+
+main :: proc() {
+	fmt.println(len(V), V[0].data[1], V[0].val, V[1].val, V[1].u, max(E), min(E))
+	a := [3]u8{1, 2, 3}
+	a.xy = {7, 6}
+	fmt.println(a, a.xy)
+	g := Guard{x = 5, a = context.allocator}
+	s := make([]u8, 3, g)
+	s[1] = 42
+	fmt.println(len(s), s[1])
+	delete(s, g)
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

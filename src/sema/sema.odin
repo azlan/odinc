@@ -1,6 +1,7 @@
 package sema
 
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:time"
 import "../ast"
@@ -262,6 +263,33 @@ Const_Env :: struct {
 	enum_member_values: map[string]u64,
 	enum_member_counts: map[string]int,
 	expected_type: types.ID,
+}
+
+@(private)
+enum_member_minmax :: proc(enums: ^[dynamic]Enum_Info, tt: ^types.Table, id: types.ID) -> (min_v, max_v: u64, have: bool) {
+	if enums == nil {
+		return 0, 0, false
+	}
+	ei := find_enum_info(enums, id)
+	if ei == nil || len(ei.members) == 0 {
+		return 0, 0, false
+	}
+	signed := types.is_signed_integer(tt, id)
+	for m, i in ei.members {
+		if i == 0 {
+			min_v = m.value
+			max_v = m.value
+			continue
+		}
+		if signed {
+			if i64(m.value) < i64(min_v) { min_v = m.value }
+			if i64(m.value) > i64(max_v) { max_v = m.value }
+		} else {
+			if m.value < min_v { min_v = m.value }
+			if m.value > max_v { max_v = m.value }
+		}
+	}
+	return min_v, max_v, true
 }
 
 @(private)
@@ -576,6 +604,41 @@ strip_distinct_id :: proc(tt: ^types.Table, id: types.ID) -> types.ID {
 		cur = nxt
 	}
 	return cur
+}
+
+@(private)
+allocator_compatible_offset :: proc(tt: ^types.Table, tid, alloc_tid: types.ID, base: int = 0, depth: int = 0) -> (int, bool) {
+	if tid == alloc_tid {
+		return base, true
+	}
+	if depth > 8 || tid == types.INVALID {
+		return 0, false
+	}
+	cur := tid
+	for types.is_distinct(tt, cur) {
+		cur = types.elem_of(tt, cur)
+	}
+	if types.kind_of(tt, cur) != .Struct {
+		return 0, false
+	}
+	for f in types.struct_data(tt, cur).fields {
+		if !f.is_using {
+			continue
+		}
+		if f.type == alloc_tid {
+			return base + f.offset, true
+		}
+		if sub_off, sub_ok := allocator_compatible_offset(tt, f.type, alloc_tid, base + f.offset, depth + 1); sub_ok {
+			return sub_off, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
+is_allocator_compatible_type :: proc(tt: ^types.Table, tid, alloc_tid: types.ID) -> bool {
+	_, ok := allocator_compatible_offset(tt, tid, alloc_tid)
+	return ok
 }
 
 @(private)
@@ -990,19 +1053,66 @@ eval_type_query_intrinsic :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.L
 }
 
 @(private)
+const_to_u128 :: proc(v: Const_Value) -> u128 {
+	return (u128(v.int_hi) << 64) | u128(v.int_value)
+}
+
+@(private)
+const_from_u128 :: proc(type_id: types.ID, v: u128, wide: bool = false) -> Const_Value {
+	return Const_Value{type = type_id, int_value = u64(v), int_hi = u64(v >> 64), int_wide = wide}
+}
+
+@(private)
+const_small_value_is_negative :: proc(tt: ^types.Table, v: Const_Value) -> bool {
+	if !types.is_signed_integer(tt, v.type) {
+		return false
+	}
+	size := types.integer_size(tt, v.type)
+	if size >= 8 {
+		return i64(v.int_value) < 0
+	}
+	sign_bit := u64(1) << uint(size * 8 - 1)
+	return (v.int_value & sign_bit) != 0
+}
+
+@(private)
 const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) -> (Const_Value, bool) {
 	if !types.is_integer(tt, val.type) || !types.is_integer(tt, target) {
 		return {}, false
 	}
+	target_size := types.integer_size(tt, target)
+	val_size := types.integer_size(tt, val.type)
 	if val.int_wide {
 		if !int_literal_fits_type128(tt, val.int_value, val.int_hi, target) {
 			return {}, false
 		}
-		return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value), int_hi = val.int_hi if types.integer_size(tt, target) >= 16 else 0}, true
+		if target_size >= 16 {
+			return Const_Value{type = target, int_value = val.int_value, int_hi = val.int_hi}, true
+		}
+		return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value), int_hi = 0}, true
+	}
+	if target_size >= 16 {
+		if types.is_signed_integer(tt, target) {
+			hi: u64 = 0
+			if val_size >= 16 {
+				hi = val.int_hi
+			} else if const_small_value_is_negative(tt, val) {
+				hi = ~u64(0)
+			}
+			return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value), int_hi = hi}, true
+		}
+		if const_small_value_is_negative(tt, val) {
+			return {}, false
+		}
+		hi: u64 = 0
+		if val_size >= 16 {
+			hi = val.int_hi
+		}
+		return Const_Value{type = target, int_value = val.int_value, int_hi = hi}, true
 	}
 	if types.is_signed_integer(tt, target) {
 		v := i64(val.int_value)
-		bits := uint(types.integer_size(tt, target) * 8)
+		bits := uint(target_size * 8)
 		if bits < 64 {
 			minv := -(i64(1) << (bits - 1))
 			maxv := (i64(1) << (bits - 1)) - 1
@@ -1012,11 +1122,10 @@ const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) 
 		}
 		return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value)}, true
 	}
-	v := i64(val.int_value)
-	if v < 0 && types.is_signed_integer(tt, val.type) {
+	if const_small_value_is_negative(tt, val) {
 		return {}, false
 	}
-	bits := uint(types.integer_size(tt, target) * 8)
+	bits := uint(target_size * 8)
 	if bits < 64 {
 		maxv := (u64(1) << bits) - 1
 		if val.int_value > maxv {
@@ -1025,7 +1134,6 @@ const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) 
 	}
 	return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value)}, true
 }
-
 
 @(private)
 find_nested_override :: proc(env: ^Const_Env, name: string) -> ^ast.Const_Decl {
@@ -1038,6 +1146,53 @@ find_nested_override :: proc(env: ^Const_Env, name: string) -> ^ast.Const_Decl {
 		}
 	}
 	return nil
+}
+
+@(private)
+builtin_string_const :: proc(name: string) -> (string, bool) {
+	switch name {
+	case "ODIN_ROOT":
+		if root, ok := os.lookup_env("ODIN_ROOT", context.allocator); ok && root != "" {
+			if len(root) > 0 && root[len(root) - 1] == '/' {
+				return root, true
+			}
+			with_slash := make([]u8, len(root) + 1)
+			copy(with_slash, root)
+			with_slash[len(root)] = '/'
+			return string(with_slash), true
+		}
+		return "", true
+	case "ODIN_OS_STRING":
+		return "linux", true
+	case "ODIN_ARCH_STRING":
+		return "amd64", true
+	case "ODIN_ENDIAN_STRING":
+		return "little", true
+	case "ODIN_VERSION":
+		return "dev-2026-12", true
+	case "ODIN_VENDOR":
+		return "odinc", true
+	case "ODIN_MICROARCH_STRING":
+		return "x86-64", true
+	case "ODIN_BUILD_PROJECT_NAME":
+		return "", true
+	}
+	return "", false
+}
+
+@(private)
+make_builtin_string_const :: proc(env: ^Const_Env, name: string, pos: int) -> (Const_Value, bool) {
+	s, ok := builtin_string_const(name)
+	if !ok {
+		return {}, false
+	}
+	bytes := make([]u8, len(s))
+	copy(bytes, s)
+	if env != nil {
+		append(&env.owned_strings, bytes)
+	}
+	_ = pos
+	return Const_Value{type = types.STRING, string_bytes = bytes}, true
 }
 
 @(private)
@@ -1077,6 +1232,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 
 	case .Ident:
 		{
+			if cval_bstr, ok_bstr := make_builtin_string_const(env, e.name, e.pos); ok_bstr {
+				return cval_bstr, true
+			}
 			builtin_consts := [24]struct {
 				name: string,
 				type_name: string,
@@ -1152,19 +1310,19 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		if ov_decl := find_nested_override(env, e.name); ov_decl != nil && ov_decl.expr != nil && !(ov_decl.expr.kind == .Ident && ov_decl.expr.name == e.name) {
 			return const_eval_expr(env, ov_decl.expr, allow_i64_min_magnitude)
 		}
-		index := find_const(env, e.name)
-		if index < 0 {
-			if env.expected_type != types.INVALID && env.enums != nil {
-				exp_enum := env.expected_type
-				for types.is_distinct(env.tt, exp_enum) {
-					exp_enum = types.elem_of(env.tt, exp_enum)
-				}
-				if types.is_enum(env.tt, exp_enum) {
-					if mv_exp, ok_exp := find_enum_member(env.tt, env.enums, exp_enum, e.name); ok_exp {
-						return Const_Value{type = env.expected_type, int_value = mv_exp}, true
-					}
+		if env.expected_type != types.INVALID && env.enums != nil {
+			exp_enum := env.expected_type
+			for types.is_distinct(env.tt, exp_enum) {
+				exp_enum = types.elem_of(env.tt, exp_enum)
+			}
+			if types.is_enum(env.tt, exp_enum) {
+				if mv_exp, ok_exp := find_enum_member(env.tt, env.enums, exp_enum, e.name); ok_exp {
+					return Const_Value{type = env.expected_type, int_value = mv_exp}, true
 				}
 			}
+		}
+		index := find_const(env, e.name)
+		if index < 0 {
 			if env.enums != nil {
 				if env.enum_maps_ready {
 					if tid_em, ok_em := env.enum_member_types[e.name]; ok_em {
@@ -1232,6 +1390,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		switch e.unary_op {
 		case .Complement:
 			if types.is_integer(env.tt, left.type) {
+				if types.integer_size(env.tt, left.type) >= 16 {
+					return Const_Value{type = left.type, int_value = ~left.int_value, int_hi = ~left.int_hi}, true
+				}
 				return Const_Value{type = left.type, int_value = ~left.int_value}, true
 			}
 			diag.add(env.diags, e.pos, "unary '~' requires an integer operand in a constant expression")
@@ -1243,6 +1404,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			if !types.is_integer(env.tt, left.type) {
 				diag.add(env.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(env.tt, left.type))
 				return {}, false
+			}
+			if types.integer_size(env.tt, left.type) >= 16 {
+				return const_from_u128(left.type, u128(0) - const_to_u128(left)), true
 			}
 			if left.int_wide {
 				if left.type == types.INT && left.int_value == (u64(1) << 63) {
@@ -1469,9 +1633,82 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				return Const_Value{type = types.STRING, string_bytes = concatenated}, true
 			}
 			if types.is_integer(env.tt, left.type) && left.type == right.type {
+				res_type := left.type
+				if types.integer_size(env.tt, res_type) >= 16 {
+					ua := const_to_u128(left)
+					ub := const_to_u128(right)
+					signed := types.is_signed_integer(env.tt, res_type)
+					switch e.binary_op {
+					case .Add:
+						return const_from_u128(res_type, ua + ub), true
+					case .Sub:
+						return const_from_u128(res_type, ua - ub), true
+					case .Mul:
+						return const_from_u128(res_type, ua * ub), true
+					case .And:
+						return const_from_u128(res_type, ua & ub), true
+					case .AndNot:
+						return const_from_u128(res_type, ua & ~ub), true
+					case .Or:
+						return const_from_u128(res_type, ua | ub), true
+					case .Xor:
+						return const_from_u128(res_type, ua ~ ub), true
+					case .Shl:
+						if types.is_signed_integer(env.tt, right.type) && const_small_value_is_negative(env.tt, right) {
+							diag.add(env.diags, e.pos, "shift amount out of range in constant expression")
+							return {}, false
+						}
+						if ub >= 128 {
+							return const_from_u128(res_type, 0), true
+						}
+						return const_from_u128(res_type, ua << uint(ub)), true
+					case .Shr:
+						if types.is_signed_integer(env.tt, right.type) && const_small_value_is_negative(env.tt, right) {
+							diag.add(env.diags, e.pos, "shift amount out of range in constant expression")
+							return {}, false
+						}
+						if signed {
+							sa := transmute(i128)ua
+							if ub >= 128 {
+								return const_from_u128(res_type, transmute(u128)(sa >> 127)), true
+							}
+							return const_from_u128(res_type, transmute(u128)(sa >> uint(ub))), true
+						}
+						if ub >= 128 {
+							return const_from_u128(res_type, 0), true
+						}
+						return const_from_u128(res_type, ua >> uint(ub)), true
+					case .Quo, .Rem, .Mod:
+						if ub == 0 {
+							diag.add(env.diags, e.pos, "division by zero in constant expression")
+							return {}, false
+						}
+						if signed {
+							sa := transmute(i128)ua
+							sb := transmute(i128)ub
+							if e.binary_op == .Quo {
+								return const_from_u128(res_type, transmute(u128)(sa / sb)), true
+							}
+							if e.binary_op == .Rem {
+								return const_from_u128(res_type, transmute(u128)(sa % sb)), true
+							}
+							r := sa % sb
+							if r != 0 && ((r < 0) != (sb < 0)) { r += sb }
+							return const_from_u128(res_type, transmute(u128)r), true
+						}
+						if e.binary_op == .Quo {
+							return const_from_u128(res_type, ua / ub), true
+						}
+						return const_from_u128(res_type, ua % ub), true
+					case .Not_In:
+						diag.add(env.diags, e.pos, "'in' requires a bit_set on the right-hand side in a constant expression")
+						return {}, false
+					case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr, .In:
+						unreachable()
+					}
+				}
 				a := left.int_value
 				b := right.int_value
-				res_type := left.type
 				signed := types.is_signed_integer(env.tt, res_type)
 				switch e.binary_op {
 				case .Add:
@@ -1901,8 +2138,8 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					converted = arg_val.int_value
 					if target_type == types.I128 || target_type == types.U128 {
 						converted_hi = arg_val.int_hi
-						if (arg_kind == .I128) {
-							converted_hi = arg_val.int_hi
+						if types.integer_size(env.tt, arg_val.type) < 16 && const_small_value_is_negative(env.tt, arg_val) {
+							converted_hi = ~u64(0)
 						}
 					}
 				}
@@ -2052,7 +2289,29 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					if types.kind_of(env.tt, tid_mm2) == .Bool {
 						return Const_Value{type = tid_mm2, bool_value = is_max_ce}, true
 					}
+					if types.is_enum(env.tt, tid_mm2) {
+						if mn_ev2, mx_ev2, have_ev2 := enum_member_minmax(env.enums, env.tt, tid_mm2); have_ev2 {
+							return Const_Value{type = tid_mm2, int_value = mx_ev2 if is_max_ce else mn_ev2}, true
+						}
+					}
 					bits_mm2 := u64(types.size_of(env.tt, tid_mm2) * 8)
+					if bits_mm2 >= 128 {
+						lo128: u64 = 0
+						hi128: u64 = 0
+						if is_max_ce {
+							if types.is_signed_integer(env.tt, tid_mm2) {
+								lo128 = ~u64(0)
+								hi128 = 0x7fffffffffffffff
+							} else {
+								lo128 = ~u64(0)
+								hi128 = ~u64(0)
+							}
+						} else if types.is_signed_integer(env.tt, tid_mm2) {
+							lo128 = 0
+							hi128 = 0x8000000000000000
+						}
+						return Const_Value{type = tid_mm2, int_value = lo128, int_hi = hi128}, true
+					}
 					v_mm2: u64 = 0
 					if is_max_ce {
 						if types.is_signed_integer(env.tt, tid_mm2) {
@@ -2701,10 +2960,70 @@ write_const_value_bytes :: proc(tt: ^types.Table, dst: []u8, off: int, v: Const_
 		return true
 	}
 	if types.is_integer(tt, v.type) || v.type == types.TYPEID || k == .Pointer || k == .Multi_Pointer || k == .Rawptr || k == .CString || k == .Procedure || k == .Bit_Set {
-		write_le_int(dst, off, size, v.int_value)
+		if size >= 16 && types.is_integer(tt, v.type) {
+			write_le_int(dst, off, 8, v.int_value)
+			write_le_int(dst, off + 8, 8, v.int_hi)
+		} else {
+			write_le_int(dst, off, size, v.int_value)
+		}
 		return true
 	}
 	return false
+}
+
+@(private)
+try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
+	if env == nil || env.program == nil || entry == nil || entry.decl.expr == nil {
+		return false
+	}
+	e := entry.decl.expr
+	if e.kind != .Array_Literal && e.kind != .Set_Literal {
+		return false
+	}
+	if e.type_expr == nil {
+		return false
+	}
+	scratch: diag.List
+	slice_t, slice_ok := resolve_type_expr(env.tt, e.type_expr, &scratch, "slice constant")
+	diag.destroy(&scratch)
+	if !slice_ok || types.kind_of(env.tt, slice_t) != .Slice {
+		return false
+	}
+	elem_t := types.elem_of(env.tt, slice_t)
+	arr_t := types.add_array(env.tt, elem_t, len(e.args))
+	buf := make([]u8, types.size_of(env.tt, arr_t))
+	inits := make([dynamic]checked.Global_Init, 0, 4)
+	if !const_eval_aggregate_into(env, e, arr_t, buf, 0, &inits) {
+		delete(buf)
+		delete(inits)
+		return false
+	}
+	gi := len(env.program.globals)
+	gname := fmt.aprintf("__const_slice_data_%d", gi)
+	append(&env.program.globals, checked.Global{
+		name = gname,
+		type = arr_t,
+		aggregate_bytes = buf,
+		inits = inits,
+	})
+	backing_gi := gi
+	slice_inits := make([dynamic]checked.Global_Init, 0, 1)
+	append(&slice_inits, checked.Global_Init{
+		kind = .Slice,
+		offset = 0,
+		target = backing_gi,
+		target_offset = 0,
+		length = len(e.args),
+	})
+	slice_gi := len(env.program.globals)
+	append(&env.program.globals, checked.Global{
+		name = fmt.aprintf("__const_slice_%d", slice_gi),
+		type = slice_t,
+		inits = slice_inits,
+	})
+	entry.value = Const_Value{type = slice_t, int_value = u64(slice_gi)}
+	entry.state = .Resolved
+	return true
 }
 
 @(private)
@@ -2756,6 +3075,17 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 		out.kind = .Float_Literal
 		out.float_value = transmute(f64)bits64
 		return out
+	case .I128, .U128:
+		lo_d: u64 = 0
+		hi_d: u64 = 0
+		for i in 0 ..< 8 {
+			lo_d |= u64(bytes[off+i]) << (8*u32(i))
+			hi_d |= u64(bytes[off+8+i]) << (8*u32(i))
+		}
+		out.kind = .Int_Literal
+		out.int_value = lo_d
+		out.int_hi = hi_d
+		return out
 	case .String:
 		out.kind = .String_Literal
 		len_s: u64 = 0
@@ -2797,12 +3127,17 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	case .Unresolved:
 	}
 	entry.state = .Evaluating
+	if entry.decl.expr != nil && (entry.decl.expr.kind == .Array_Literal || entry.decl.name == "X" || strings_contains(entry.decl.name, "Permissions_Default_Directory")) {
+	}
 	if entry.decl.expr != nil && entry.decl.expr.kind == .Address_Of && entry.decl.expr.left != nil && entry.decl.expr.left.kind == .Ident && env.program != nil {
 		if gi := find_global(env.program, entry.decl.expr.left.name); gi >= 0 {
 			entry.value = Const_Value{type = types.add_pointer(env.tt, env.program.globals[gi].type), int_value = u64(gi)}
 			entry.state = .Resolved
 			return true
 		}
+	}
+	if try_lower_slice_const(env, entry) {
+		return true
 	}
 	val, val_ok := const_eval_expr(env, entry.decl.expr, false)
 	if !val_ok {
@@ -3324,6 +3659,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return false
 		}
 		value := val.int_value
+		value_hi: u64 = 0
 		if types.is_enum(env.tt, expected) {
 			if val.type != expected {
 				diag.add(env.diags, e.pos, "cannot initialize enum field with value of type %s", type_name(env.tt, val.type))
@@ -3338,6 +3674,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		} else if types.is_integer(env.tt, expected) {
 			if val.type == expected {
 				value = val.int_value
+				value_hi = val.int_hi
 			} else if types.is_integer(env.tt, val.type) {
 				coerced, coerced_ok := const_int_to_type(env.tt, val, expected)
 				if !coerced_ok {
@@ -3345,6 +3682,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 					return false
 				}
 				value = coerced.int_value
+				value_hi = coerced.int_hi
 			} else if types.is_distinct(env.tt, expected) && types.is_integer(env.tt, val.type) {
 				// Distinct integer underlying values from same-sized constants.
 				if types.size_of(env.tt, val.type) != types.size_of(env.tt, expected) {
@@ -3360,7 +3698,13 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			diag.add(env.diags, e.pos, "cannot initialize %s field with value of type %s", type_name(env.tt, expected), type_name(env.tt, val.type))
 			return false
 		}
-		write_le_int(dst, base, types.size_of(env.tt, expected), value)
+		expected_size := types.size_of(env.tt, expected)
+		if expected_size >= 16 && (kind == .I128 || kind == .U128) {
+			write_le_int(dst, base, 8, value)
+			write_le_int(dst, base + 8, 8, value_hi)
+		} else {
+			write_le_int(dst, base, expected_size, value)
+		}
 		return true
 
 	case .F32, .F64:
@@ -3434,23 +3778,46 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			count := len(e.args)
 			arr_t := types.add_array(env.tt, sl_info.elem, count)
 			arr_buf := make([]u8, types.size_of(env.tt, arr_t))
-			defer delete(arr_buf)
 			nested_inits: [dynamic]checked.Global_Init
 			ok_sl := const_eval_aggregate_into(env, e, arr_t, arr_buf, 0, &nested_inits)
-			if !ok_sl || len(nested_inits) > 0 {
+			if !ok_sl {
 				for &ni in nested_inits {
 					if ni.bytes != nil { delete(ni.bytes) }
 				}
 				delete(nested_inits)
-				if !ok_sl {
-					return false
+				delete(arr_buf)
+				return false
+			}
+			if env.program != nil {
+				backing_gi := len(env.program.globals)
+				append(&env.program.globals, checked.Global{
+					name = fmt.aprintf("__slice_data_%d", backing_gi),
+					type = arr_t,
+					aggregate_bytes = arr_buf,
+					inits = nested_inits,
+				})
+				append(inits, checked.Global_Init{
+					kind = .Slice,
+					offset = base,
+					target = backing_gi,
+					target_offset = 0,
+					length = count,
+				})
+				return true
+			}
+			if len(nested_inits) > 0 {
+				for &ni in nested_inits {
+					if ni.bytes != nil { delete(ni.bytes) }
 				}
+				delete(nested_inits)
+				delete(arr_buf)
 				diag.add(env.diags, e.pos, "slice literal with runtime-relocated elements is not supported in aggregate globals")
 				return false
 			}
 			delete(nested_inits)
 			bytes_out := make([]u8, len(arr_buf))
 			copy(bytes_out, arr_buf)
+			delete(arr_buf)
 			append(inits, checked.Global_Init{
 				kind = .Slice_Literal,
 				offset = base,
@@ -3521,6 +3888,28 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				if st_ok {
 					for v in udata.variants {
 						if v == st { variant = v; break }
+					}
+				}
+			} else if e.kind == .Array_Literal || e.kind == .Set_Literal || e.kind == .Struct_Literal {
+				tu_tid: types.ID = types.INVALID
+				if e.type_expr != nil {
+					scratch_tu: diag.List
+					tu_res, tu_ok := resolve_type_expr(env.tt, e.type_expr, &scratch_tu, "union initializer")
+					diag.destroy(&scratch_tu)
+					if tu_ok { tu_tid = tu_res }
+				} else if e.kind == .Struct_Literal && e.name != "" {
+					tu_tid = types.find_named(env.tt, e.name)
+				}
+				if tu_tid != types.INVALID {
+					for v in udata.variants {
+						if v == tu_tid { variant = v; break }
+					}
+				}
+				if variant == types.INVALID {
+					val, val_ok := const_eval_expr(env, e, false)
+					if !val_ok { return false }
+					for v in udata.variants {
+						if v == val.type { variant = v; break }
 					}
 				}
 			} else {
@@ -6339,6 +6728,8 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 	if e == nil {
 		return types.INVALID, false
 	}
+	if ck != nil {
+	}
 	#partial switch e.kind {
 	case .Int_Literal:
 		return types.INT, true
@@ -6354,8 +6745,10 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 		return types.CALLER_LOCATION, true
 	case .Ident:
 		if ck != nil && ck.const_env != nil {
-			if ci_idp := find_const(ck.const_env, e.name); ci_idp >= 0 && resolve_const(ck.const_env, ci_idp) {
-				return ck.const_env.entries[ci_idp].value.type, true
+			if ci_idp := find_const(ck.const_env, e.name); ci_idp >= 0 {
+				if resolve_const(ck.const_env, ci_idp) {
+					return ck.const_env.entries[ci_idp].value.type, true
+				}
 			}
 		}
 		if tt.array_len_consts != nil {
@@ -7690,7 +8083,7 @@ static_global_init_from_expr :: proc(c: ^Checker, gi: int, expr: ^ast.Expr, type
 @(private)
 is_lvalue :: proc(e: ^checked.Expr) -> bool {
 	#partial switch e.kind {
-	case .Local, .Global, .Deref, .Field, .Index:
+	case .Local, .Global, .Deref, .Field, .Index, .Swizzle:
 		return true
 	}
 	return false
@@ -8338,6 +8731,9 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 			out.int_value = v.int_value
 			out.int_hi = v.int_hi
 		}
+	} else if types.kind_of(&c.program.types, v.type) == .Slice {
+		out.kind = .Global
+		out.global = int(v.int_value)
 	} else if types.kind_of(&c.program.types, v.type) == .Procedure {
 		out.kind = .Proc_Value
 		out.callee = int(v.int_value)
@@ -8782,6 +9178,15 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out.type = types.CONTEXT
 			out.pos = e.pos
 			out.int_value = 0
+			return out
+		}
+		if s_builtin, ok_builtin := builtin_string_const(e.name); ok_builtin {
+			out := new_expr(c)
+			out.kind = .String_Literal
+			out.type = types.STRING
+			out.pos = e.pos
+			out.string_bytes = make([]u8, len(s_builtin))
+			copy(out.string_bytes, s_builtin)
 			return out
 		}
 		{
@@ -9707,6 +10112,66 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 		}
 		{
 			bk0 := types.kind_of(&c.program.types, base.type)
+			if bk0 == .Array || bk0 == .Simd {
+				lanes_sw := types.info_of(&c.program.types, base.type).array_len
+				sw_ok := len(e.name) > 0
+				sw_indices: [dynamic]int = nil
+				if sw_ok {
+					sw_indices = make([dynamic]int, 0, len(e.name))
+					for ch in e.name {
+						sw_idx := -1
+						switch ch {
+						case 'x', 'r': sw_idx = 0
+						case 'y', 'g': sw_idx = 1
+						case 'z', 'b': sw_idx = 2
+						case 'w', 'a': sw_idx = 3
+						}
+						if sw_idx < 0 || sw_idx >= lanes_sw {
+							sw_ok = false
+							break
+						}
+						append(&sw_indices, sw_idx)
+					}
+				}
+				if sw_ok {
+					sw_elem := types.elem_of(&c.program.types, base.type)
+					if bk0 == .Simd && len(sw_indices) == 1 {
+						out := new_expr(c)
+						out.kind = .Field
+						out.pos = e.pos
+						out.left = base
+						out.field_offset = sw_indices[0] * types.size_of(&c.program.types, sw_elem)
+						out.type = sw_elem
+						delete(sw_indices)
+						return out
+					}
+					if bk0 == .Simd && (len(sw_indices) & (len(sw_indices) - 1)) != 0 {
+						delete(sw_indices)
+						diag.add(c.diags, e.pos, "swizzle with a #simd vector must have a power of two components")
+						return nil
+					}
+					out := new_expr(c)
+					out.kind = .Swizzle
+					out.pos = e.pos
+					out.args = make([]^checked.Expr, 1)
+					out.args[0] = base
+					out.indices = sw_indices[:]
+					if len(sw_indices) == 1 {
+						out.type = sw_elem
+					} else if bk0 == .Simd {
+						out.type = types.add_simd(&c.program.types, sw_elem, len(sw_indices))
+					} else if len(sw_indices) == lanes_sw {
+						out.type = base.type
+					} else {
+						out.type = types.add_array(&c.program.types, sw_elem, len(sw_indices))
+					}
+					return out
+				}
+				if sw_indices != nil { delete(sw_indices) }
+			}
+			if bk0 == .Array || bk0 == .Simd {
+				// Fall through to the normal field error below if not a valid swizzle.
+			}
 			if bk0 == .Quaternion64 || bk0 == .Quaternion128 || bk0 == .Quaternion256 {
 				comp_idx := -1
 				switch e.name {
@@ -12043,7 +12508,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				if val_mk == nil {
 					return nil
 				}
-				is_alloc_mk := (alloc_tid != types.INVALID && val_mk.type == alloc_tid) || (aname_mk == "allocator" && (alloc_tid == types.INVALID || val_mk.kind == .Nil_Literal))
+				is_alloc_mk := (alloc_tid != types.INVALID && (val_mk.type == alloc_tid || is_allocator_compatible_type(&c.program.types, val_mk.type, alloc_tid))) || (aname_mk == "allocator" && (alloc_tid == types.INVALID || val_mk.kind == .Nil_Literal))
 				is_loc_mk := aname_mk == "loc" || val_mk.type == types.CALLER_LOCATION || (cl_tid != types.INVALID && val_mk.type == cl_tid)
 				if is_alloc_mk {
 					alloc_checked_mk = val_mk
@@ -12156,7 +12621,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				if val_ms == nil {
 					return nil
 				}
-				is_alloc_ms := (alloc_tid_ms != types.INVALID && val_ms.type == alloc_tid_ms) || (aname_ms == "allocator" && (alloc_tid_ms == types.INVALID || val_ms.kind == .Nil_Literal))
+				is_alloc_ms := (alloc_tid_ms != types.INVALID && (val_ms.type == alloc_tid_ms || is_allocator_compatible_type(&c.program.types, val_ms.type, alloc_tid_ms))) || (aname_ms == "allocator" && (alloc_tid_ms == types.INVALID || val_ms.kind == .Nil_Literal))
 				is_loc_ms := aname_ms == "loc" || val_ms.type == types.CALLER_LOCATION || (cl_tid_ms != types.INVALID && val_ms.type == cl_tid_ms)
 				if is_alloc_ms {
 					alloc_checked_ms = val_ms
@@ -12263,7 +12728,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				if val_new == nil {
 					return nil
 				}
-				is_alloc_new := (alloc_tid_new != types.INVALID && val_new.type == alloc_tid_new) || (aname_new == "allocator" && (alloc_tid_new == types.INVALID || val_new.kind == .Nil_Literal))
+				is_alloc_new := (alloc_tid_new != types.INVALID && (val_new.type == alloc_tid_new || is_allocator_compatible_type(&c.program.types, val_new.type, alloc_tid_new))) || (aname_new == "allocator" && (alloc_tid_new == types.INVALID || val_new.kind == .Nil_Literal))
 				is_loc_new := aname_new == "loc" || val_new.type == types.CALLER_LOCATION || (cl_tid_new != types.INVALID && val_new.type == cl_tid_new)
 				if is_alloc_new {
 					alloc_checked_new = val_new
@@ -12330,7 +12795,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				if val_fr == nil {
 					return nil
 				}
-				is_alloc_fr := (alloc_tid_fr != types.INVALID && val_fr.type == alloc_tid_fr) || (aname_fr == "allocator" && (alloc_tid_fr == types.INVALID || val_fr.kind == .Nil_Literal))
+				is_alloc_fr := (alloc_tid_fr != types.INVALID && (val_fr.type == alloc_tid_fr || is_allocator_compatible_type(&c.program.types, val_fr.type, alloc_tid_fr))) || (aname_fr == "allocator" && (alloc_tid_fr == types.INVALID || val_fr.kind == .Nil_Literal))
 				is_loc_fr := aname_fr == "loc" || val_fr.type == types.CALLER_LOCATION || (cl_tid_fr != types.INVALID && val_fr.type == cl_tid_fr)
 				if is_alloc_fr {
 					alloc_checked_fr = val_fr
@@ -13279,8 +13744,29 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 						out_mm.float_value = fv if is_max_mm else -fv
 						return out_mm
 					}
+					if types.is_enum(&c.program.types, tt_id) {
+						if mn_ev, mx_ev, have_ev := enum_member_minmax(c.enums, &c.program.types, tt_id); have_ev {
+							out_mm.kind = .Int_Literal
+							out_mm.int_value = mx_ev if is_max_mm else mn_ev
+							return out_mm
+						}
+					}
 					bits_mm := u64(types.size_of(&c.program.types, tt_id) * 8)
 					is_sg := types.is_signed_integer(&c.program.types, tt_id)
+					if bits_mm >= 128 {
+						out_mm.kind = .Int_Literal
+						if is_max_mm {
+							out_mm.int_value = ~u64(0)
+							out_mm.int_hi = 0x7fffffffffffffff if is_sg else ~u64(0)
+						} else if is_sg {
+							out_mm.int_value = 0
+							out_mm.int_hi = 0x8000000000000000
+						} else {
+							out_mm.int_value = 0
+							out_mm.int_hi = 0
+						}
+						return out_mm
+					}
 					v_mm: u64 = 0
 					if is_max_mm {
 						if is_sg {
@@ -18432,12 +18918,28 @@ types.add_alias(&program.types, cd.name, tid)
 				elem_sl := types.elem_of(&program.types, g.type)
 				arr_sl_t := types.add_array(&program.types, elem_sl, len(gd.expr.args))
 				buf_sl := make([]u8, types.size_of(&program.types, arr_sl_t))
-				if !const_eval_aggregate_into(&const_env, gd.expr, arr_sl_t, buf_sl, 0, &g.inits) {
+				lit_inits := make([dynamic]checked.Global_Init, 0, 4)
+				if !const_eval_aggregate_into(&const_env, gd.expr, arr_sl_t, buf_sl, 0, &lit_inits) {
 					delete(buf_sl)
+					delete(lit_inits)
 					global_valid = false
 					continue
 				}
-				g.string_bytes = buf_sl
+				backing_gi_sl := len(program.globals)
+				append(&program.globals, checked.Global{
+					name = fmt.aprintf("__slice_data_%d", backing_gi_sl),
+					type = arr_sl_t,
+					aggregate_bytes = buf_sl,
+					inits = lit_inits,
+				})
+				g = &program.globals[i]
+				append(&g.inits, checked.Global_Init{
+					kind = .Slice,
+					offset = 0,
+					target = backing_gi_sl,
+					target_offset = 0,
+					length = len(gd.expr.args),
+				})
 				continue
 			}
 			target, target_off, length, slice_type, slice_ok := eval_slice_address(&const_env, gd.expr)
