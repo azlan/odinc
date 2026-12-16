@@ -108,6 +108,7 @@ Generic_Field :: struct {
 
 Generic_Struct_Info :: struct {
 	name: string,
+	is_raw_union: bool,
 	poly_names: []string,
 	poly_defaults: []^ast.Expr,
 	poly_constraints: []string,
@@ -369,11 +370,23 @@ name_of :: proc(t: ^Table, id: ID) -> string {
 }
 
 size_of :: proc(t: ^Table, id: ID) -> int {
-	return info_of(t, id).size
+	cur := id
+	for cur > 0 && cur < ID(len(t.infos)) && t.infos[cur].is_distinct {
+		next := t.infos[cur].elem
+		if next == cur || next <= 0 { break }
+		cur = next
+	}
+	return info_of(t, cur).size
 }
 
 align_of :: proc(t: ^Table, id: ID) -> int {
-	return info_of(t, id).align
+	cur := id
+	for cur > 0 && cur < ID(len(t.infos)) && t.infos[cur].is_distinct {
+		next := t.infos[cur].elem
+		if next == cur || next <= 0 { break }
+		cur = next
+	}
+	return info_of(t, cur).align
 }
 
 elem_of :: proc(t: ^Table, id: ID) -> ID {

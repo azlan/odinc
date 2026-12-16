@@ -12,6 +12,7 @@ Type_Expr :: struct {
 	proc_contextless: bool,
 	union_no_nil: bool,
 	union_shared_nil: bool,
+	struct_raw_union: bool,
 	pos: int,
 	elem: ^Type_Expr,
 	key_elem: ^Type_Expr,
@@ -136,6 +137,7 @@ Global_Decl :: struct {
 Struct_Decl :: struct {
 	name: string,
 	private_file: bool,
+	is_raw_union: bool,
 	name_pos: int,
 	poly_names: []string,
 	poly_defaults: []^Expr,

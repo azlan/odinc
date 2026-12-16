@@ -4944,6 +4944,80 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run any_lvalue_reference 42 'package main
+P :: struct { x: int }
+main :: proc() -> int {
+	x := 1
+	a: any = x
+	x = 2
+	if a.(int) != 2 { return 1 }
+	p := P{1}
+	b: any = p
+	p.x = 2
+	if b.(P).x != 2 { return 2 }
+	arr := [2]int{1, 2}
+	c: any = arr[0]
+	arr[0] = 9
+	if c.(int) != 9 { return 3 }
+	return 42
+}'
+
+build_and_run raw_union_layout 42 'package main
+C :: struct {
+	st: struct #raw_union {
+		b: [16]u8,
+		q: [2]u64,
+	},
+	tail: int,
+}
+R :: struct #raw_union {
+	a: [8]u8,
+	b: u64,
+}
+main :: proc() -> int {
+	c: C
+	c.st.b[0] = 7
+	if c.st.q[0] & 0xff != 7 { return 1 }
+	if size_of(C) != 24 { return 2 }
+	r: R
+	r.a[0] = 0xab
+	if r.b & 0xff != 0xab { return 3 }
+	if size_of(R) != 8 { return 4 }
+	return 42
+}'
+
+build_and_run mixed_uninitialized_decl 42 'package main
+main :: proc() -> int {
+	i, j, r: i32 = ---, ---, 5
+	arr: [4]u64 = ---
+	_ = i
+	_ = j
+	if r != 5 { return 1 }
+	arr[0] = 1
+	if arr[0] != 1 { return 2 }
+	return 42
+}'
+
+build_and_run simd_extract_index 42 'package main
+main :: proc() -> int {
+	a := #simd[4]u32{10, 20, 30, 40}
+	idx: uint = 2
+	if simd_extract(a, idx) != 30 { return 1 }
+	if simd_extract(a, uint(0)) != 10 { return 2 }
+	return 42
+}'
+
+build_and_run generic_type_name_shadow 42 'package main
+T :: struct { x: int }
+count :: proc(c: $T, table: []T) -> int {
+	return len(table) + int(c)
+}
+main :: proc() -> int {
+	arr := [2]int{40, 1}
+	if count(2, arr[:]) != 4 { return 1 }
+	return 42
+}'
+
 
 flush_e2e_jobs
 

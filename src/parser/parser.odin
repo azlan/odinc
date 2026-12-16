@@ -1047,7 +1047,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .Kw_Struct {
 		tok := advance(p)
-		skip_directives(p, file)
+		raw_union := parse_struct_directives(p, file)
 		if _, lb_ok := expect(p, .LBrace); !lb_ok {
 			return nil, false
 		}
@@ -1057,6 +1057,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		}
 		node := new_type_expr(p, .Anonymous_Struct, tok.pos)
 		node.anon_fields = fields
+		node.struct_raw_union = raw_union
 		return node, true
 	}
 	if peek(p).kind == .Kw_Enum {
@@ -2187,7 +2188,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 		sd.poly_constraints = poly_constraints_sp[:]
 	}
 	skip_where_clauses(p, file)
-	skip_directives(p, file)
+	sd.is_raw_union = parse_struct_directives(p, file)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
 		return sd, false
 	}
@@ -4140,6 +4141,33 @@ skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
 }
 
 @(private)
+parse_struct_directives :: proc(p: ^Parser, file: ^source.File) -> (raw_union: bool) {
+	for peek(p).kind == .Hash {
+		advance(p)
+		if peek(p).kind == .Ident {
+			if text_of(file, peek(p)) == "raw_union" {
+				raw_union = true
+			}
+			advance(p)
+		} else {
+			break
+		}
+		if peek(p).kind == .LParen {
+			depth := 0
+			for peek(p).kind != .EOF {
+				tok := advance(p)
+				if tok.kind == .LParen { depth += 1 }
+				if tok.kind == .RParen {
+					depth -= 1
+					if depth == 0 { break }
+				}
+			}
+		}
+	}
+	return
+}
+
+@(private)
 parse_union_directives :: proc(p: ^Parser, file: ^source.File) -> (no_nil, shared_nil: bool) {
 	for peek(p).kind == .Hash {
 		advance(p)
@@ -4566,7 +4594,6 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	}
 
 	has_initializer := true
-	uninit_count := 0
 	#partial switch peek(p).kind {
 	case .Colon_Equals:
 		advance(p)
@@ -4586,20 +4613,7 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		// zero-initialized. Leave the next statement/line terminator alone.
 		if s.type_expr != nil && (peek(p).kind == .Assign || peek(p).kind == .Colon) {
 			advance(p)
-			if peek(p).kind == .Minus && peek_next(p).kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 2].kind == .Minus {
-				advance(p)
-				advance(p)
-				advance(p)
-				has_initializer = false
-				uninit_count = 1
-				for peek(p).kind == .Comma && p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus && p.tokens[p.at + 3].kind == .Minus {
-					advance(p)
-					advance(p)
-					advance(p)
-					advance(p)
-					uninit_count += 1
-				}
-			}
+
 		} else if s.type_expr != nil {
 			has_initializer = false
 		}
@@ -4611,17 +4625,6 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	multi_names := len(name_toks) > 1
 	delete(name_toks)
 
-	if uninit_count > 1 {
-		list := make([dynamic]^ast.Expr, 0, uninit_count)
-		for i in 0 ..< uninit_count {
-			ue := alloc_expr(p)
-						ue.kind = .Uninitialized
-			ue.pos = s.name_pos
-			append(&list, ue)
-		}
-		s.exprs = list[:]
-		return s, true
-	}
 	if !has_initializer {
 		return s, true
 	}

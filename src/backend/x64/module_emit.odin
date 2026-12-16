@@ -4048,11 +4048,24 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	}
 	if dst == .Any {
 		src_type := expr.left.type
-		storage_off := alloc_temp(p, types.size_of(tt, src_type))
 		header_off := alloc_temp(p, 16)
-		emit_store_value_at_rbp(p, src_type, -i32(storage_off))
+		// Odin's implicit `any` conversion aliases an addressable lvalue; this
+		// is required by reflection helpers such as set_union_variant_typeid.
+		is_lvalue_any := false
+		#partial switch expr.left.kind {
+		case .Local, .Global, .Deref, .Field:
+			is_lvalue_any = true
+		case .Index:
+			is_lvalue_any = types.kind_of(tt, expr.left.left.type) != .Map
+		}
+		if is_lvalue_any {
+			emit_lvalue_addr(p, expr.left)
+		} else {
+			storage_off := alloc_temp(p, types.size_of(tt, src_type))
+			emit_store_value_at_rbp(p, src_type, -i32(storage_off))
+			lea_r64_m64(e, .RAX, .RBP, -i32(storage_off))
+		}
 		lea_r64_m64(e, .RCX, .RBP, -i32(header_off))
-		lea_r64_m64(e, .RAX, .RBP, -i32(storage_off))
 		mov_m64_r64(e, .RCX, 0, .RAX)
 		mov_r64_imm64(e, .RAX, u64(src_type))
 		mov_m64_r64(e, .RCX, 8, .RAX)
@@ -5851,21 +5864,33 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			tt := &p.m.program.types
 			info := types.info_of(tt, expr.left.type)
 			elem_size := types.size_of(tt, info.elem)
-			emit_expr(p, expr.left)
-			mov_r64_r64(e, .R11, .RAX)
-			xor_r32_r32(e, .R10, .R10)
-			bitpos := u64(elem_size * 8 - 1) if expr.or_index == 0 else 0
-			for li := info.array_len - 1; li >= 0; li -= 1 {
-				mov_r64_m64(e, .RAX, .R11, i32(li * elem_size))
-				if bitpos > 0 {
-					shr_r64_imm8(e, .RAX, u8(bitpos))
+			if expr.or_index == 2 {
+				base_off := alloc_temp(p, 8)
+				emit_expr(p, expr.left)
+				mov_m64_r64(e, .RBP, -i32(base_off), .RAX)
+				emit_expr(p, expr.right)
+				mov_r64_imm64(e, .RCX, u64(elem_size))
+				imul_r64_r64(e, .RAX, .RCX)
+				mov_r64_m64(e, .RCX, .RBP, -i32(base_off))
+				add_r64_r64(e, .RAX, .RCX)
+				emit_load_at_rax(p, info.elem)
+			} else {
+				emit_expr(p, expr.left)
+				mov_r64_r64(e, .R11, .RAX)
+				xor_r32_r32(e, .R10, .R10)
+				bitpos := u64(elem_size * 8 - 1) if expr.or_index == 0 else 0
+				for li := info.array_len - 1; li >= 0; li -= 1 {
+					mov_r64_m64(e, .RAX, .R11, i32(li * elem_size))
+					if bitpos > 0 {
+						shr_r64_imm8(e, .RAX, u8(bitpos))
+					}
+					and_r64_imm32(e, .RAX, 1)
+					mov_r64_imm64(e, .RCX, 1)
+					shl_r64_cl(e, .R10)
+					or_r64_r64(e, .R10, .RAX)
 				}
-				and_r64_imm32(e, .RAX, 1)
-				mov_r64_imm64(e, .RCX, 1)
-				shl_r64_cl(e, .R10)
-				or_r64_r64(e, .R10, .RAX)
+				mov_r64_r64(e, .RAX, .R10)
 			}
-			mov_r64_r64(e, .RAX, .R10)
 		}
 
 	case .Simd_Indices:

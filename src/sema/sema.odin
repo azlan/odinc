@@ -3405,7 +3405,22 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return true
 		}
 
-	case .Void, .Invalid, .Typeid, .Rawptr, .Any, .Dynamic, .Context, .Map:
+	case .Typeid:
+		if e.kind == .Nil_Literal {
+			return true
+		}
+		val, val_ok := const_eval_expr(env, e, false)
+		if !val_ok {
+			return false
+		}
+		if val.type != types.TYPEID {
+			diag.add(env.diags, e.pos, "cannot initialize typeid with value of type %s", type_name(env.tt, val.type))
+			return false
+		}
+		write_le_int(dst, base, types.size_of(env.tt, expected), val.int_value)
+		return true
+
+	case .Void, .Invalid, .Rawptr, .Any, .Dynamic, .Context, .Map:
 		diag.add(env.diags, e.pos, "aggregate global initializers of type %s are not supported yet", type_name(env.tt, expected))
 		return false
 	}
@@ -3898,6 +3913,46 @@ has_runtime_template_base :: proc(c: ^Checker, name: string) -> bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+@(private)
+type_expr_uses_poly :: proc(te: ^ast.Type_Expr, poly_names: []string) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.kind == .Polymorphic {
+		return true
+	}
+	if te.kind == .Named {
+		for n in poly_names {
+			if n == te.name {
+				return true
+			}
+		}
+	}
+	if len(te.array_len_name) > 1 && te.array_len_name[0] == '$' {
+		return true
+	}
+	if len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
+		return true
+	}
+	for ta in te.type_args {
+		if type_expr_uses_poly(ta, poly_names) { return true }
+	}
+	if type_expr_uses_poly(te.key_elem, poly_names) || type_expr_uses_poly(te.elem, poly_names) { return true }
+	for &pr in te.proc_params {
+		if type_expr_uses_poly(pr.type_expr, poly_names) { return true }
+	}
+	for &pr in te.proc_returns {
+		if type_expr_uses_poly(pr.type_expr, poly_names) { return true }
+	}
+	for &fld in te.anon_fields {
+		if type_expr_uses_poly(fld.type_expr, poly_names) { return true }
+	}
+	for tv in te.anon_variants {
+		if type_expr_uses_poly(tv, poly_names) { return true }
 	}
 	return false
 }
@@ -4755,6 +4810,40 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		return out
 	}
 	switch name {
+	case "simd_extract":
+		if len(e.args) != 2 {
+			diag.add(c.diags, e.pos, "'%s' expects exactly 2 arguments, got %d", e.name, len(e.args))
+			c.ok = false
+			return nil
+		}
+		vec := check_expr(c, e.args[0], false)
+		if vec == nil {
+			c.ok = false
+			return nil
+		}
+		idx := check_expr(c, e.args[1], false)
+		if idx == nil {
+			c.ok = false
+			return nil
+		}
+		if types.kind_of(tt, vec.type) != .Simd {
+			diag.add(c.diags, e.pos, "'%s' expects a SIMD vector argument, got %s", e.name, type_name(tt, vec.type))
+			c.ok = false
+			return nil
+		}
+		if !types.is_integer(tt, idx.type) {
+			diag.add(c.diags, e.pos, "'%s' index must be an integer, got %s", e.name, type_name(tt, idx.type))
+			c.ok = false
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Simd_Extract
+		out.pos = e.pos
+		out.left = vec
+		out.right = idx
+		out.or_index = 2
+		out.type = types.elem_of(tt, vec.type)
+		return out
 	case "simd_extract_msbs", "simd_extract_lsbs":
 		if len(e.args) != 1 {
 			diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
@@ -5239,6 +5328,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	data := types.struct_data(env.tt, id)
 
 	offset := 0
+	raw_size := 0
 	max_align := 1
 	for &field in sd.fields {
 		for existing in data.fields {
@@ -5266,16 +5356,25 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			env.state[index] = .Failed
 			return false
 		}
-		info := types.info_of(env.tt, ft)
-		if info.align > max_align {
-			max_align = info.align
+		info_size := types.size_of(env.tt, ft)
+		info_align := types.align_of(env.tt, ft)
+		if info_align > max_align {
+			max_align = info_align
 		}
-		offset = align_up_int(offset, info.align)
-		append(&data.fields, types.Field{name = field.name, type = ft, offset = offset, is_using = field.is_using})
-		offset += info.size
+		field_offset := 0
+		if sd.is_raw_union {
+			if info_size > raw_size {
+				raw_size = info_size
+			}
+		} else {
+			offset = align_up_int(offset, info_align)
+			field_offset = offset
+			offset += info_size
+		}
+		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using})
 	}
 
-	size := align_up_int(offset, max_align)
+	size := align_up_int(raw_size if sd.is_raw_union else offset, max_align)
 	data = types.struct_data(env.tt, id)
 	data.size = size
 	data.align = max_align
@@ -5332,12 +5431,13 @@ layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 		}
 		data = types.union_data(env.tt, id)
 		append(&data.variants, vt)
-		vinfo := types.info_of(env.tt, vt)
-		if vinfo.size > max_size {
-			max_size = vinfo.size
+		vinfo_size := types.size_of(env.tt, vt)
+		vinfo_align := types.align_of(env.tt, vt)
+		if vinfo_size > max_size {
+			max_size = vinfo_size
 		}
-		if vinfo.align > max_align {
-			max_align = vinfo.align
+		if vinfo_align > max_align {
+			max_align = vinfo_align
 		}
 	}
 	types.finalize_union_layout(env.tt, id, max_size, max_align, ud.no_nil, ud.shared_nil)
@@ -5356,9 +5456,24 @@ struct_dependencies_ready :: proc(env: ^Struct_Layout_Env, te: ^ast.Type_Expr) -
 	if te.kind == .Array {
 		return struct_dependencies_ready(env, te.elem)
 	}
+	if te.kind == .Anonymous_Struct {
+		for &fld in te.anon_fields {
+			if !struct_dependencies_ready(env, fld.type_expr) { return false }
+		}
+		return true
+	}
+	if te.kind == .Anonymous_Union {
+		for vt in te.anon_variants {
+			if !struct_dependencies_ready(env, vt) { return false }
+		}
+		return true
+	}
 	if te.kind == .Named {
 		id := types.find_named(env.tt, te.name)
-		if id != types.INVALID && types.kind_of(env.tt, id) == .Struct && !types.is_distinct(env.tt, id) && !types.is_enum(env.tt, id) {
+		for id != types.INVALID && types.is_distinct(env.tt, id) {
+			id = types.elem_of(env.tt, id)
+		}
+		if id != types.INVALID && types.kind_of(env.tt, id) == .Struct && !types.is_enum(env.tt, id) {
 			for decl_id, decl_index in env.ids {
 				if decl_id == id {
 					return layout_struct(env, decl_index)
@@ -5663,6 +5778,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	}
 	data := types.struct_data(tt, id)
 	offset := 0
+	raw_size := 0
 	max_align := 1
 	ok := true
 	for &field in tmpl.fields {
@@ -5687,14 +5803,23 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		if !ok {
 			break
 		}
-		finfo := types.info_of(tt, ft)
-		if finfo.align > max_align {
-			max_align = finfo.align
+		finfo_size := types.size_of(tt, ft)
+		finfo_align := types.align_of(tt, ft)
+		if finfo_align > max_align {
+			max_align = finfo_align
 		}
-		offset = align_up_int(offset, finfo.align)
+		field_offset := 0
+		if tmpl.is_raw_union {
+			if finfo_size > raw_size {
+				raw_size = finfo_size
+			}
+		} else {
+			offset = align_up_int(offset, finfo_align)
+			field_offset = offset
+			offset += finfo_size
+		}
 		data = types.struct_data(tt, id)
-		append(&data.fields, types.Field{name = field.name, type = ft, offset = offset, is_using = field.is_using})
-		offset += finfo.size
+		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using})
 	}
 	resize(&tt.subst_names, saved_names_len)
 	resize(&tt.subst_ids, saved_ids_len)
@@ -5708,7 +5833,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		tt.generic_insts[inst_idx].int_bounds = nil
 		return types.INVALID, false
 	}
-	size := align_up_int(offset, max_align)
+	size := align_up_int(raw_size if tmpl.is_raw_union else offset, max_align)
 	data = types.struct_data(tt, id)
 	data.size = size
 	data.align = max_align
@@ -6350,12 +6475,13 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 		}
 		data = types.union_data(tt, id)
 		append(&data.variants, vt)
-		vinfo := types.info_of(tt, vt)
-		if vinfo.size > max_size {
-			max_size = vinfo.size
+		vinfo_size := types.size_of(tt, vt)
+		vinfo_align := types.align_of(tt, vt)
+		if vinfo_size > max_size {
+			max_size = vinfo_size
 		}
-		if vinfo.align > max_align {
-			max_align = vinfo.align
+		if vinfo_align > max_align {
+			max_align = vinfo_align
 		}
 	}
 	resize(&tt.subst_names, saved_names_len)
@@ -6646,6 +6772,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		id := types.add_struct_placeholder(tt, string(gen_buf[:]))
 		data := types.struct_data(tt, id)
 		offset := 0
+		raw_size := 0
 		max_align := 1
 		ok := true
 		for &field in te.anon_fields {
@@ -6670,19 +6797,28 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			if !ok {
 				break
 			}
-			finfo := types.info_of(tt, ft)
-			if finfo.align > max_align {
-				max_align = finfo.align
+			finfo_size := types.size_of(tt, ft)
+			finfo_align := types.align_of(tt, ft)
+			if finfo_align > max_align {
+				max_align = finfo_align
 			}
-			offset = align_up_int(offset, finfo.align)
+			field_offset := 0
+			if te.struct_raw_union {
+				if finfo_size > raw_size {
+					raw_size = finfo_size
+				}
+			} else {
+				offset = align_up_int(offset, finfo_align)
+				field_offset = offset
+				offset += finfo_size
+			}
 			data = types.struct_data(tt, id)
-			append(&data.fields, types.Field{name = field.name, type = ft, offset = offset, is_using = field.is_using})
-			offset += finfo.size
+			append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using})
 		}
 		if !ok {
 			return types.INVALID, false
 		}
-		size := align_up_int(offset, max_align)
+		size := align_up_int(raw_size if te.struct_raw_union else offset, max_align)
 		data = types.struct_data(tt, id)
 		data.size = size
 		data.align = max_align
@@ -6786,12 +6922,13 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 			data = types.union_data(tt, id)
 			append(&data.variants, vt)
-			vinfo := types.info_of(tt, vt)
-			if vinfo.size > max_size {
-				max_size = vinfo.size
+			vinfo_size := types.size_of(tt, vt)
+			vinfo_align := types.align_of(tt, vt)
+			if vinfo_size > max_size {
+				max_size = vinfo_size
 			}
-			if vinfo.align > max_align {
-				max_align = vinfo.align
+			if vinfo_align > max_align {
+				max_align = vinfo_align
 			}
 		}
 		types.finalize_union_layout(tt, id, max_size, max_align, te.union_no_nil, te.union_shared_nil)
@@ -10207,10 +10344,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						if pi_e < 0 || pi_e >= len(tmpl.decl.params) { continue }
 						param_e := tmpl.decl.params[pi_e]
 						if param_e.type_expr == nil { continue }
-						poly_e := make([dynamic]string, 0, 2)
-						collect_poly_names(param_e.type_expr, &poly_e)
-						is_conc_e := len(poly_e) == 0
-						delete(poly_e)
+						is_conc_e := !type_expr_uses_poly(param_e.type_expr, tmpl.poly_names[:])
 						if is_conc_e {
 							scratch_e: diag.List
 							if rid_e, rid_e_ok := resolve_type_expr(&c.program.types, param_e.type_expr, &scratch_e, "parameter type"); rid_e_ok {
@@ -10440,10 +10574,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						continue
 					}
 					if param.type_expr != nil || param.default_expr != nil {
-						poly_tmp := make([dynamic]string, 0, 2)
-						collect_poly_names(param.type_expr, &poly_tmp)
-						is_concrete_param := len(poly_tmp) == 0
-						delete(poly_tmp)
+						is_concrete_param := !type_expr_uses_poly(param.type_expr, tmpl.poly_names[:])
 						if is_concrete_param {
 							scratch_cp: diag.List
 							resolved_cp: types.ID = types.INVALID
@@ -16075,7 +16206,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			for f, fi in sd.fields {
 				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using}
 			}
-			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
+			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
 			continue
 		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
