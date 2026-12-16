@@ -5309,6 +5309,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run_output intrinsics_expect_and_shared_nil_boxing 0 $'ok true
+7' 'package main
+import "base:intrinsics"
+import "base:runtime"
+import "core:fmt"
+import "core:strings"
+
+E :: enum { None, Bad }
+Err :: union #shared_nil { runtime.Allocator_Error, E }
+
+f :: proc() -> (s: string, err: Err) {
+	s, err = strings.clone("ok")
+	return
+}
+
+main :: proc() {
+	s, err := f()
+	fmt.println(s, err == nil)
+	n := intrinsics.expect(7, 7)
+	fmt.println(n)
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

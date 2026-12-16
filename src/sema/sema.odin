@@ -12528,8 +12528,12 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			return nil
 		}
 		if callee_index < 0 && call_cb == "expect" && len(e.args) == 2 {
-			_ = check_expr(c, e.args[0], false)
-			return check_expr(c, e.args[1], false)
+			expect_val := check_expr(c, e.args[0], false)
+			if expect_val == nil {
+				return nil
+			}
+			_ = check_expr(c, e.args[1], false)
+			return expect_val
 		}
 		if callee_index < 0 && (call_cb == "unlikely" || call_cb == "likely") && len(e.args) == 1 {
 			return check_expr(c, e.args[0], false)

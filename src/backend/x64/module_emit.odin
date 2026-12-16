@@ -4287,7 +4287,19 @@ emit_box_union_value :: proc(p: ^Proc_Builder, err_type: types.ID, union_type: t
 	if udata.shared_nil {
 		done_label = new_label(p)
 		ekind := types.kind_of(tt, err_type)
-		if types.is_integer(tt, err_type) || ekind == .Bool || ekind == .Pointer || ekind == .Multi_Pointer || ekind == .Rawptr || ekind == .CString || ekind == .Procedure || ekind == .Typeid || ekind == .Map || ekind == .Bit_Set {
+		if ekind == .I128 || ekind == .U128 {
+			mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
+			mov_r64_m64(e, .RCX, .RBP, -i32(err_temp_off) + 8)
+			or_r64_r64(e, .RAX, .RCX)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, done_label)
+		} else if is_int_scalar_kind(ekind) {
+			// Return buffers may have stale high bytes after narrow (enum/bool)
+			// values; load using the value's actual width before testing nil.
+			emit_load_value_from_rbp(p, err_type, -i32(err_temp_off))
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, done_label)
+		} else if ekind == .Pointer || ekind == .Multi_Pointer || ekind == .Rawptr || ekind == .CString || ekind == .Procedure || ekind == .Typeid || ekind == .Map || ekind == .Bit_Set {
 			mov_r64_m64(e, .RAX, .RBP, -i32(err_temp_off))
 			test_r64_r64(e, .RAX, .RAX)
 			emit_jcc(p, .E, done_label)
