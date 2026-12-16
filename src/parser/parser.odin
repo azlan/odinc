@@ -7264,6 +7264,42 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .Hash:
 		start_tok := peek(p)
+		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "hash" {
+			advance(p)
+			advance(p)
+			if _, open_ok := expect(p, .LParen); !open_ok {
+				return nil, false
+			}
+			value_expr, value_ok := parse_expr_nested(p, file)
+			if !value_ok {
+				return nil, false
+			}
+			if _, comma_ok := expect(p, .Comma); !comma_ok {
+				ast.destroy_expr(value_expr)
+				return nil, false
+			}
+			algo_tok, algo_ok := expect(p, .String_Lit)
+			if !algo_ok {
+				ast.destroy_expr(value_expr)
+				return nil, false
+			}
+			algo_bytes, algo_bytes_ok := decode_string_literal(p, file, algo_tok)
+			if !algo_bytes_ok {
+				ast.destroy_expr(value_expr)
+				return nil, false
+			}
+			if _, close_ok := expect(p, .RParen); !close_ok {
+				ast.destroy_expr(value_expr)
+				delete(algo_bytes)
+				return nil, false
+			}
+			node := alloc_expr(p)
+			node.kind = .Hash_Directive
+			node.pos = start_tok.pos
+			node.left = value_expr
+			node.name = string(algo_bytes)
+			return node, true
+		}
 		if peek_next(p).kind == .Ident && (text_of(file, peek_next(p)) == "file" || text_of(file, peek_next(p)) == "line" || text_of(file, peek_next(p)) == "column" || text_of(file, peek_next(p)) == "procedure") {
 			dir_kind_name := text_of(file, peek_next(p))
 			advance(p)

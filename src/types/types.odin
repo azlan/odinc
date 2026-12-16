@@ -167,6 +167,7 @@ Table :: struct {
 	proc_types: [dynamic]Proc_Data,
 	unions: [dynamic]Union_Data,
 	array_len_consts: map[string]int,
+	string_consts: map[string]string,
 	anon_enum_members: map[ID][]Anon_Enum_Member,
 	enum_member_values: map[string]u64,
 	enum_key_arena: []u8,
@@ -351,6 +352,9 @@ table_destroy :: proc(t: ^Table) {
 	}
 	if t.array_len_consts != nil {
 		delete(t.array_len_consts)
+	}
+	if t.string_consts != nil {
+		delete(t.string_consts)
 	}
 	if t.aliases != nil {
 		for alias_name in t.aliases {
