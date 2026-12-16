@@ -194,6 +194,7 @@ Global :: struct {
 	// True when the declaration omitted an initializer and must remain all zeros.
 	// Used to distinguish uninitialized strings/cstrings from explicit "" globals.
 	zero_initialized: bool,
+	is_const: bool,
 	pos: int,
 }
 

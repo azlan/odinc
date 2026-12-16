@@ -62,6 +62,8 @@ Parser :: struct {
 	when_frames: [dynamic]When_Frame,
 	const_ints: map[string]int,
 	defined_names: map[string]bool,
+	type_names: map[string]bool,
+	value_names: map[string]bool,
 	// True while parsing a top-level condition/post expression that is followed
 	// by a block brace; an identifier followed by '{' is then not a struct literal.
 
@@ -1975,8 +1977,8 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 	return parse_with_defined(file, tokens, diags, nil)
 }
 
-parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0) -> (result: ^ast.File, ok: bool) {
-	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals, allow_using_stmt = file.feature_using_stmt}
+parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil) -> (result: ^ast.File, ok: bool) {
+	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals, allow_using_stmt = file.feature_using_stmt, type_names = type_names, value_names = value_names}
 	if defined_names != nil {
 		p.defined_names = defined_names
 	} else {
@@ -1986,6 +1988,8 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 	{
 		depth_dn := 0
 		if defined_names == nil {
+		if p.type_names == nil { p.type_names = make(map[string]bool) }
+		if p.value_names == nil { p.value_names = make(map[string]bool) }
 		for ti in 0 ..< len(tokens) {
 			tk := tokens[ti]
 			if tk.kind == .LBrace {
@@ -1993,7 +1997,53 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			} else if tk.kind == .RBrace {
 				depth_dn -= 1
 			} else if depth_dn == 0 && tk.kind == .Ident && ti + 1 < len(tokens) && tokens[ti + 1].kind == .Colon_Colon {
-			p.defined_names[strings.clone(text_of(file, tk), context.allocator)] = true
+			cname_dn := strings.clone(text_of(file, tk), context.allocator)
+			p.defined_names[cname_dn] = true
+			// Classify for cast disambiguation (see packages scan).
+			ki := ti + 2
+			simd_dir_dn := false
+			for ki < len(tokens) && tokens[ki].kind == .Hash {
+				ki += 1
+				if ki < len(tokens) && tokens[ki].kind == .Ident {
+					if text_of(file, tokens[ki]) == "simd" { simd_dir_dn = true }
+					ki += 1
+				}
+				if ki < len(tokens) && tokens[ki].kind == .LParen {
+					ki = scan_matching(&p, ki, .LParen, .RParen) + 1
+				}
+			}
+			if simd_dir_dn {
+				p.type_names[cname_dn] = true
+			} else if ki < len(tokens) {
+				fk_dn := tokens[ki].kind
+				#partial switch fk_dn {
+				case .Kw_Struct, .Kw_Enum, .Kw_Union, .Kw_Distinct:
+					p.type_names[cname_dn] = true
+				case .Kw_Proc:
+					ki2 := ki + 1
+					is_value_proc := false
+					if ki2 < len(tokens) && tokens[ki2].kind == .LParen {
+						ki3 := scan_matching(&p, ki2, .LParen, .RParen) + 1
+						if ki3 < len(tokens) && tokens[ki3].kind == .LBrace {
+							is_value_proc = true
+						}
+					}
+					if is_value_proc {
+						p.value_names[cname_dn] = true
+					} else {
+						p.type_names[cname_dn] = true
+					}
+				case .Int_Lit, .Float_Lit, .String_Lit, .Char_Lit, .Kw_True, .Kw_False, .Kw_Nil, .LParen, .Minus, .Bang, .Tilde:
+					p.value_names[cname_dn] = true
+				case .Ident:
+					wn_dn := text_of(file, tokens[ki])
+					if wn_dn == "bit_set" || wn_dn == "bit_field" {
+						p.type_names[cname_dn] = true
+					} else if wn_dn == "true" || wn_dn == "false" || wn_dn == "nil" {
+						p.value_names[cname_dn] = true
+					}
+				}
+			}
 			}
 		}
 		}
@@ -3769,6 +3819,7 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 
 	type_expr: ^ast.Type_Expr = nil
 	has_initializer := true
+	typed_const := false
 	#partial switch peek(p).kind {
 	case .Colon:
 		advance(p)
@@ -3779,9 +3830,11 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 		type_expr = te
 		// The initializer is optional for typed globals; when absent the global
 		// is zero-initialized. Do not consume the next declaration's token.
+		// `name: type: value` (second colon) is a typed constant; `=` is a variable.
 		if peek(p).kind != .Assign && peek(p).kind != .Colon {
 			has_initializer = false
 		} else {
+			typed_const = peek(p).kind == .Colon
 			advance(p)
 		}
 	case .Colon_Equals:
@@ -3798,6 +3851,7 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 		gds[i].pos = name_tok.pos
 		gds[i].private_file = private_file
 		gds[i].type_expr = type_expr
+		gds[i].is_const = typed_const
 	}
 	if !has_initializer {
 		return gds, true
@@ -7652,7 +7706,11 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 						paren_obvious_type = true
 					case:
 						if len(tn_pt) > 0 && tn_pt[0] >= 'A' && tn_pt[0] <= 'Z' {
-							paren_obvious_type = true
+							if p.type_names != nil && p.type_names[tn_pt] {
+								paren_obvious_type = true
+							} else if p.value_names == nil || !p.value_names[tn_pt] {
+								paren_obvious_type = true
+							}
 						} else if p.at + 3 < len(p.tokens) && p.tokens[p.at + 2].kind == .Dot && p.tokens[p.at + 3].kind == .Ident {
 							tn2_pt := text_of(file, p.tokens[p.at + 3])
 							if len(tn2_pt) > 0 && tn2_pt[0] >= 'A' && tn2_pt[0] <= 'Z' {
@@ -7710,7 +7768,11 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 						obvious_type = true
 					case:
 						if len(type_name) > 0 && type_name[0] >= 'A' && type_name[0] <= 'Z' {
-							obvious_type = true
+							if p.type_names != nil && p.type_names[type_name] {
+								obvious_type = true
+							} else if p.value_names == nil || !p.value_names[type_name] {
+								obvious_type = true
+							}
 						}
 					}
 				}

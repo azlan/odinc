@@ -206,6 +206,8 @@ Package :: struct {
 	// Deferred parsing data for imported packages.
 	pending:           [dynamic]Pending_File,
 	defined_names:     map[string]bool,
+	type_names:        map[string]bool,
+	value_names:       map[string]bool,
 	import_parent_loc: ^File_Loc,
 	import_parent_pos: int,
 	is_stdlib: bool,
@@ -593,6 +595,8 @@ destroy_context :: proc(ctx: ^Load_Context) {
 		}
 		delete(pkg.pending)
 		if pkg.defined_names != nil { delete(pkg.defined_names) }
+		if pkg.type_names != nil { delete(pkg.type_names) }
+		if pkg.value_names != nil { delete(pkg.value_names) }
 	}
 	delete(ctx.packages)
 	delete(ctx.by_path)
@@ -994,7 +998,7 @@ skip_import_space :: proc(text: string, p_in: int) -> int #no_bounds_check {
 
 // Scans top-level package import declarations without a full parse.
 @(private)
-scan_source_meta :: proc(text: string, names: ^map[string]bool, imports: ^[dynamic]Scanned_Import) #no_bounds_check {
+scan_source_meta :: proc(text: string, names: ^map[string]bool, type_names: ^map[string]bool, value_names: ^map[string]bool, imports: ^[dynamic]Scanned_Import) #no_bounds_check {
 	n := len(text)
 	base := uintptr(raw_data(text))
 	pos := 0
@@ -1055,6 +1059,55 @@ scan_source_meta :: proc(text: string, names: ^map[string]bool, imports: ^[dynam
 			}
 			if j + 1 < llen && line[j] == ':' && line[j + 1] == ':' {
 				names^[line[:i]] = true
+				// Classify the declaration for cast disambiguation: type names
+				// vs clear value names (consts/procs with literal RHS).
+				k := j + 2
+				for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
+				simd_dir := false
+				for k < llen && line[k] == '#' {
+					k += 1
+					ds := k
+					for k < llen && is_ident_continue_char(line[k]) { k += 1 }
+					if line[ds:k] == "simd" { simd_dir = true }
+					for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
+					if k < llen && line[k] == '(' {
+						dp2 := 1
+						k += 1
+						for k < llen && dp2 > 0 {
+							if line[k] == '(' { dp2 += 1 } else if line[k] == ')' { dp2 -= 1 }
+							k += 1
+						}
+					}
+					for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
+				}
+				if simd_dir {
+					type_names^[line[:i]] = true
+				} else if k < llen {
+					c1 := line[k]
+					if (c1 >= '0' && c1 <= '9') || c1 == '"' || c1 == '`' || c1 == '\'' || c1 == '(' || c1 == '-' || c1 == '!' || c1 == '~' {
+						value_names^[line[:i]] = true
+					} else if is_ident_start_char(c1) {
+						ws := k
+						for k < llen && is_ident_continue_char(line[k]) { k += 1 }
+						word := line[ws:k]
+						if word == "struct" || word == "enum" || word == "union" || word == "distinct" || word == "bit_set" || word == "bit_field" {
+							type_names^[line[:i]] = true
+						} else if word == "proc" {
+							has_brace := false
+							for k < llen {
+								if line[k] == '{' { has_brace = true }
+								k += 1
+							}
+							if has_brace {
+								value_names^[line[:i]] = true
+							} else {
+								type_names^[line[:i]] = true
+							}
+						} else if word == "true" || word == "false" || word == "nil" {
+							value_names^[line[:i]] = true
+						}
+					}
+				}
 			}
 		}
 		p := 0
@@ -1271,6 +1324,8 @@ file_readable :: proc(path: string) -> bool {
 
 prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]string, parent_loc: ^File_Loc, pos: int, import_path: string) -> bool {
 	ctx.packages[idx].defined_names = make(map[string]bool)
+	ctx.packages[idx].type_names = make(map[string]bool)
+	ctx.packages[idx].value_names = make(map[string]bool)
 	ctx.packages[idx].import_parent_loc = parent_loc
 	ctx.packages[idx].import_parent_pos = pos
 	for fi in 0 ..< len(paths) {
@@ -1300,7 +1355,7 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 		pf.task_index = -1
 		if !build_directive_excludes(loc.text) {
 			pf.included = true
-			scan_source_meta(loc.text, &ctx.packages[idx].defined_names, &pf.imports)
+			scan_source_meta(loc.text, &ctx.packages[idx].defined_names, &ctx.packages[idx].type_names, &ctx.packages[idx].value_names, &pf.imports)
 		}
 		if ctx.do_fingerprint {
 			fingerprint_add_string(&ctx.fingerprint, loc.path)
@@ -1552,7 +1607,7 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	tokens := lexer.lex_all(&src, &pf.diags)
 	pf.lex_ok = len(pf.diags.items) == 0
 	if pf.lex_ok {
-		parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi))
+		parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
 		pf.parsed = parsed
 		pf.parse_ok = parse_ok
 		if !parse_ok && len(pf.diags.items) == 0 {

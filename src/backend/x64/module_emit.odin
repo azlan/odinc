@@ -300,9 +300,9 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m16_r64(e, base, disp, src)
 	case .I32, .U32:
 		mov_m32_r64(e, base, disp, src)
-	case .Int, .I64, .U64, .I128, .U128:
+	case .Int, .I64, .U64, .I128, .U128, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
+	case .Invalid, .Void, .Array, .Struct, .String, .Slice, .F32, .F64, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
 		unreachable()
 	}
 }
@@ -10783,12 +10783,16 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_expr(p, expr.args[0])
 			{
 				sk := types.kind_of(&p.m.program.types, expr.args[0].type)
-				if sk == .Struct || sk == .Array || sk == .Union || sk == .Simd {
-					mov_r64_r64(e, .RCX, .RAX)
+				if is_aggregate_type(p, expr.args[0].type) {
 					lea_r64_m64(e, .RCX, .RBP, -i32(src_off))
-			emit_copy_bytes(e, src_size)
+					emit_copy_bytes(e, src_size)
 				} else if sk == .F32 || sk == .F64 {
 					emit_store_float_at_reg(e, sk, .RBP, -i32(src_off))
+				} else if sk == .Bit_Set {
+					mov_m64_r64(e, .RBP, -i32(src_off), .RAX)
+					if src_size == 16 {
+						mov_m64_r64(e, .RBP, -i32(src_off) + 8, .RDX)
+					}
 				} else {
 					emit_store_int_reg_to_mem(e, sk, .RBP, -i32(src_off), .RAX)
 				}
@@ -15746,7 +15750,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		}
 		global_offsets[i] = len(m.data)
 		kind := types.kind_of(&program.types, g.type)
-		if kind == .Struct || kind == .Array || kind == .Union || kind == .Bit_Set || kind == .Simd || kind == .Map || kind == .Matrix || kind == .Quaternion64 || kind == .Quaternion128 || kind == .Quaternion256 || kind == .Soa {
+		if kind == .Struct || kind == .Array || kind == .Union || kind == .Bit_Set || kind == .Simd || kind == .Map || kind == .Matrix || kind == .Quaternion64 || kind == .Quaternion128 || kind == .Quaternion256 || kind == .Soa || ((kind == .Pointer || kind == .Multi_Pointer || kind == .Rawptr) && g.aggregate_bytes != nil) {
 			for bi in 0 ..< size {
 				b := u8(0)
 				if bi < len(g.aggregate_bytes) {
@@ -15764,6 +15768,12 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 				for bi_cx in 0 ..< esz_cx {
 					append(&m.data, u8(bits_cx >> (8 * u32(bi_cx))))
 				}
+			}
+			continue
+		}
+		if kind == .CString && g.int_value != 0 && g.string_bytes == nil && len(g.inits) == 0 {
+			for bi_cstr in 0 ..< size {
+				append(&m.data, u8(g.int_value >> (8 * u32(bi_cstr))))
 			}
 			continue
 		}

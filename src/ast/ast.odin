@@ -151,6 +151,7 @@ Const_Decl :: struct {
 Global_Decl :: struct {
 	name: string,
 	private_file: bool,
+	is_const: bool,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	expr: ^Expr,

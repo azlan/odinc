@@ -2029,10 +2029,17 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 					if (gk == .String || gk == .CString) && g.string_bytes != nil {
 						return Const_Value{type = g.type, string_bytes = g.string_bytes}, true
 					}
-					// Reference to a global variable in a constant context: the
-					// value is not known at compile time; provide its type with
-					// a zero placeholder so type checking can proceed.
-					return Const_Value{type = g.type}, true
+					// Reference to a global variable in a constant context: return
+					// its already-evaluated scalar value when available (globals
+					// are evaluated in order); otherwise a zero placeholder of
+					// the right type so type checking can proceed.
+					if types.is_float(env.tt, g.type) {
+						return Const_Value{type = g.type, float_value = g.float_value}, true
+					}
+					if gk == .Bool {
+						return Const_Value{type = g.type, bool_value = g.bool_value, int_value = g.int_value}, true
+					}
+					return Const_Value{type = g.type, int_value = g.int_value}, true
 				}
 			}
 			if env.program != nil {
@@ -2855,6 +2862,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				inner_tc2.type = types.CSTRING
 				return inner_tc2, true
 			}
+			if types.is_integer(env.tt, inner_tc2.type) || inner_tc2.type == types.RAWPTR || inner_tc2.type == types.TYPEID || types.kind_of(env.tt, inner_tc2.type) == .Pointer || types.kind_of(env.tt, inner_tc2.type) == .Multi_Pointer {
+				return Const_Value{type = types.CSTRING, int_value = inner_tc2.int_value}, true
+			}
 			return {}, false
 		}
 		conv_target, conv_is := conversion_target(e.name)
@@ -2867,7 +2877,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		if !conv_is {
 			if tid, tid_ok := type_id_from_name(env.tt, e.name); tid_ok {
 				tk_ce0 := types.kind_of(env.tt, tid)
-				if types.is_integer(env.tt, tid) || types.is_float(env.tt, tid) || tk_ce0 == .String || tk_ce0 == .CString {
+				if types.is_integer(env.tt, tid) || types.is_float(env.tt, tid) || tk_ce0 == .String || tk_ce0 == .CString || tk_ce0 == .Pointer || tk_ce0 == .Multi_Pointer || tk_ce0 == .Rawptr {
 					conv_target = tid
 					conv_is = true
 				}
@@ -2914,6 +2924,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				arg_kind = .Int
 			}
 			target_kind := types.kind_of(env.tt, target_type)
+			if (target_kind == .Pointer || target_kind == .Multi_Pointer || target_kind == .Rawptr) && types.is_integer(env.tt, arg_val.type) {
+				return Const_Value{type = target_type, int_value = arg_val.int_value}, true
+			}
 			if (types.is_quaternion(env.tt, target_type) || types.is_complex(env.tt, target_type)) && (types.is_quaternion(env.tt, arg_val.type) || types.is_complex(env.tt, arg_val.type) || types.is_integer(env.tt, arg_val.type) || types.is_float(env.tt, arg_val.type)) {
 				out_qc := arg_val
 				out_qc.type = target_type
@@ -5099,6 +5112,10 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				}
 				return true
 			}
+			if (e.kind == .Set_Literal || e.kind == .Struct_Literal || e.kind == .Array_Literal) && len(e.args) == 0 {
+				// Empty {} zero-initializes the union (tag 0).
+				return true
+			}
 			variant := types.INVALID
 			if e.kind == .Address_Of {
 				_, _, pt, pt_ok := eval_pointer_address(env, e)
@@ -6192,6 +6209,26 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		}
 		return infer_poly_from_type(c, tmpl, te.elem, ainfo.elem, bounds, int_bounds)
 	case .Procedure:
+		if !types.is_proc_type(&c.program.types, at_base) {
+			return false
+		}
+		pd_uri := types.proc_data(&c.program.types, at_base)
+		for prm_uri, pi_uri in te.proc_params {
+			if pi_uri >= len(pd_uri.params) { break }
+			if prm_uri.type_expr != nil {
+				if !infer_poly_from_type(c, tmpl, prm_uri.type_expr, pd_uri.params[pi_uri], bounds, int_bounds) {
+					return false
+				}
+			}
+		}
+		for ret_uri, ri_uri in te.proc_returns {
+			if ri_uri >= len(pd_uri.returns) { break }
+			if ret_uri.type_expr != nil {
+				if !infer_poly_from_type(c, tmpl, ret_uri.type_expr, pd_uri.returns[ri_uri], bounds, int_bounds) {
+					return false
+				}
+			}
+		}
 		return true
 	case .Map:
 		if types.kind_of(&c.program.types, at_base) != .Map {
@@ -8737,6 +8774,9 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 					}
 				}
 			}
+			if arg_al.kind == .String_Literal {
+				return len(arg_al.string_bytes), true
+			}
 			if arg_al.kind == .Ident && consts != nil {
 				if gv_al, gv_al_ok := consts^[arg_al.name]; gv_al_ok {
 					return gv_al, true
@@ -9076,6 +9116,31 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 			break
 		}
 	}
+	for {
+		pass_progress := false
+		for &gd_tc in file.globals {
+			if !gd_tc.is_const || gd_tc.expr == nil {
+				continue
+			}
+			if _, already_tc := tt.array_len_consts[gd_tc.name]; already_tc {
+				continue
+			}
+			if v, vok := eval_array_len_expr2(tt, gd_tc.expr, &tt.array_len_consts); vok {
+				tt.array_len_consts[gd_tc.name] = v
+				for ci := len(gd_tc.name) - 1; ci >= 0; ci -= 1 {
+					if gd_tc.name[ci] == '$' {
+						tt.array_len_consts[gd_tc.name[ci + 1:]] = v
+						break
+					}
+				}
+				pass_progress = true
+				changed = true
+			}
+		}
+		if !pass_progress {
+			break
+		}
+	}
 	return changed
 }
 
@@ -9323,6 +9388,35 @@ eval_array_len_scoped :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 		}
 		return 0, false
 	case .Call:
+		if (e.name == "len" || e.name == "cap") && len(e.args) == 1 {
+			arg_l := e.args[0]
+			if arg_l.kind == .String_Literal {
+				return len(arg_l.string_bytes), true
+			}
+			if arg_l.kind == .Ident && c.const_env != nil {
+				if ci_l := find_const(c.const_env, arg_l.name); ci_l >= 0 {
+					if resolve_const(c.const_env, ci_l) {
+						cv_l := c.const_env.entries[ci_l].value
+						if cv_l.type == types.STRING || cv_l.type == types.CSTRING {
+							return len(cv_l.string_bytes), true
+						}
+					}
+				}
+			}
+			if arg_l.kind == .Ident && c.program.types.string_consts != nil {
+				if sv_l, sv_ok_l := c.program.types.string_consts[arg_l.name]; sv_ok_l {
+					return len(sv_l), true
+				}
+				dbuf_l := make([]u8, 1 + len(arg_l.name))
+				dbuf_l[0] = '$'
+				copy(dbuf_l[1:], arg_l.name)
+				if sv2_l, sv2_ok_l := c.program.types.string_consts[string(dbuf_l)]; sv2_ok_l {
+					delete(dbuf_l)
+					return len(sv2_l), true
+				}
+				delete(dbuf_l)
+			}
+		}
 		if (e.name == "size_of" || e.name == "align_of") && len(e.args) == 1 {
 			arg := e.args[0]
 			if arg.type_expr != nil {
@@ -20353,6 +20447,10 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 					diag.add(c.diags, a.pos, "cannot assign to a string element")
 					return nil, false
 				}
+				if lhs.kind == .Global && lhs.global >= 0 && lhs.global < len(c.program.globals) && c.program.globals[lhs.global].is_const {
+					diag.add(c.diags, a.pos, "Cannot assign to '%s'", c.program.globals[lhs.global].name)
+					return nil, false
+				}
 				if lhs.kind == .Local && lhs.local >= 0 && lhs.local < len(c.procedure.locals) && c.procedure.locals[lhs.local].is_ref && types.kind_of(&c.program.types, lhs.type) == .Pointer {
 					saved_lhs_m := lhs^
 					deref_lhs_m := new_expr(c)
@@ -20433,6 +20531,10 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 		}
 		if lhs.kind == .Index && types.kind_of(&c.program.types, lhs.left.type) == .String {
 			diag.add(c.diags, stmt.lhs.pos, "cannot assign to a string element")
+			return nil, false
+		}
+		if lhs.kind == .Global && lhs.global >= 0 && lhs.global < len(c.program.globals) && c.program.globals[lhs.global].is_const {
+			diag.add(c.diags, stmt.lhs.pos, "Cannot assign to '%s'", c.program.globals[lhs.global].name)
 			return nil, false
 		}
 		if lhs.kind == .Local && lhs.local >= 0 && lhs.local < len(c.procedure.locals) && c.procedure.locals[lhs.local].is_ref && types.kind_of(&c.program.types, lhs.type) == .Pointer {
@@ -23783,6 +23885,7 @@ types.add_alias(&program.types, cd.name, tid)
 			name = gd.name,
 			type = t,
 			zero_initialized = gd.expr == nil,
+			is_const = gd.is_const,
 			pos = gd.pos,
 		})
 		register_global_index(&program, gd.name, glob_idx_top)
@@ -24156,7 +24259,7 @@ types.add_alias(&program.types, cd.name, tid)
 
 		if types.is_enum(&program.types, global_type) || types.is_distinct(&program.types, global_type) || types.kind_of(&program.types, global_type) == .Bit_Set {
 			g.int_value = final_int_value
-		} else if types.is_integer(&program.types, global_type) || global_type == types.TYPEID {
+		} else if types.is_integer(&program.types, global_type) || global_type == types.TYPEID || global_type == types.RAWPTR || types.kind_of(&program.types, global_type) == .Pointer || types.kind_of(&program.types, global_type) == .Multi_Pointer {
 			g.int_value = final_int_value
 		} else if types.is_float(&program.types, global_type) {
 			if val.type == types.INT {
@@ -24175,6 +24278,8 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		} else if global_type == types.BOOL {
 			g.bool_value = val.bool_value
+		} else if global_type == types.CSTRING && val.string_bytes == nil {
+			g.int_value = val.int_value
 		} else if global_type == types.CSTRING || global_type == types.STRING {
 			bytes := make([]u8, len(val.string_bytes))
 			copy(bytes, val.string_bytes)
