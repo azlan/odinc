@@ -2159,6 +2159,36 @@ main :: proc() -> int {
 EOF
 run_package_program package_multifile "$PKG_MULTI" 42 ""
 
+PKG_FILE_ALIAS="$TMP/pkg_file_alias"
+mkdir -p "$PKG_FILE_ALIAS/a" "$PKG_FILE_ALIAS/b" "$PKG_FILE_ALIAS/multi"
+cat > "$PKG_FILE_ALIAS/a/a.odin" <<'EOF'
+package a
+VAL :: 10
+EOF
+cat > "$PKG_FILE_ALIAS/b/b.odin" <<'EOF'
+package b
+VAL :: 20
+EOF
+cat > "$PKG_FILE_ALIAS/multi/x.odin" <<'EOF'
+package multi
+import q "../a"
+fx :: proc() -> int { return q.VAL }
+EOF
+cat > "$PKG_FILE_ALIAS/multi/y.odin" <<'EOF'
+package multi
+import q "../b"
+fy :: proc() -> int { return q.VAL }
+EOF
+cat > "$PKG_FILE_ALIAS/main.odin" <<'EOF'
+package main
+import "multi"
+main :: proc() -> int {
+	if multi.fx() + multi.fy() != 30 { return 1 }
+	return 42
+}
+EOF
+run_package_program package_file_scoped_aliases "$PKG_FILE_ALIAS" 42 ""
+
 PKG_MISMATCH="$TMP/pkg_mismatch"
 mkdir -p "$PKG_MISMATCH/bad"
 cat > "$PKG_MISMATCH/bad/a.odin" <<'EOF'

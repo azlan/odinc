@@ -199,6 +199,7 @@ Package :: struct {
 	state:   Package_State,
 	prefix:  string,
 	aliases: map[string]int,
+	file_aliases: []map[string]int,
 	// Original top-level name -> name in the flattened program.
 	symbols: map[string]string,
 	scoped_names: map[string]bool,
@@ -466,7 +467,8 @@ capture_rewriting_context :: proc(ctx: ^Load_Context, out: ^Rewriting_Context) {
 	}
 	main_pkg := &ctx.packages[0]
 	out.aliases = make(map[string]int)
-	for alias, target in main_pkg.aliases {
+	src_aliases := aliases_for_file(ctx, 0, 0)
+	for alias, target in src_aliases {
 		out.aliases[strings.clone(alias, context.allocator)] = target
 	}
 	out.packages = make([]Rewrite_Package, len(ctx.packages))
@@ -477,7 +479,7 @@ capture_rewriting_context :: proc(ctx: ^Load_Context, out: ^Rewriting_Context) {
 		is_empty = target_is_empty(main_pkg),
 	}
 	out.packages[0] = main_rp
-	for _, target in main_pkg.aliases {
+	for _, target in src_aliases {
 		if target < 0 || target >= len(ctx.packages) {
 			continue
 		}
@@ -1294,10 +1296,18 @@ discover_package :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 				ok = false
 				continue
 			}
-			if ctx.packages[pkg_index].aliases == nil {
-				ctx.packages[pkg_index].aliases = make(map[string]int)
+			pkg_d := &ctx.packages[pkg_index]
+			if pkg_d.aliases == nil {
+				pkg_d.aliases = make(map[string]int)
 			}
-			if existing, exists := ctx.packages[pkg_index].aliases[alias]; exists {
+			if len(pkg_d.file_aliases) == 0 {
+				pkg_d.file_aliases = make([]map[string]int, 1)
+			}
+			if pkg_d.file_aliases[0] == nil {
+				pkg_d.file_aliases[0] = make(map[string]int)
+			}
+			fam := pkg_d.file_aliases[0]
+			if existing, exists := fam[alias]; exists {
 				if existing == target_idx {
 					continue
 				}
@@ -1305,14 +1315,24 @@ discover_package :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 				ok = false
 				continue
 			}
-			ctx.packages[pkg_index].aliases[alias] = target_idx
+			fam[alias] = target_idx
+			pkg_d.file_aliases[0] = fam
+			if _, exists := pkg_d.aliases[alias]; !exists {
+				pkg_d.aliases[alias] = target_idx
+			}
 		}
 	} else {
 		file_count := len(ctx.packages[pkg_index].pending)
+		if len(ctx.packages[pkg_index].file_aliases) < file_count {
+			ctx.packages[pkg_index].file_aliases = make([]map[string]int, file_count)
+		}
+		included_fi := 0
 		for fi in 0 ..< file_count {
 			if !ctx.packages[pkg_index].pending[fi].included {
 				continue
 			}
+			compact_fi := included_fi
+			included_fi += 1
 			loc := ctx.packages[pkg_index].pending[fi].loc
 			imp_count := len(ctx.packages[pkg_index].pending[fi].imports)
 			for ii in 0 ..< imp_count {
@@ -1335,10 +1355,20 @@ discover_package :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 					ok = false
 					continue
 				}
-				if ctx.packages[pkg_index].aliases == nil {
-					ctx.packages[pkg_index].aliases = make(map[string]int)
+				pkg_d := &ctx.packages[pkg_index]
+				if pkg_d.aliases == nil {
+					pkg_d.aliases = make(map[string]int)
 				}
-				if existing, exists := ctx.packages[pkg_index].aliases[alias]; exists {
+				if len(pkg_d.file_aliases) < file_count {
+					grown := make([]map[string]int, file_count)
+					copy(grown, pkg_d.file_aliases)
+					pkg_d.file_aliases = grown
+				}
+				if pkg_d.file_aliases[compact_fi] == nil {
+					pkg_d.file_aliases[compact_fi] = make(map[string]int)
+				}
+				fam := pkg_d.file_aliases[compact_fi]
+				if existing, exists := fam[alias]; exists {
 					if existing == target_idx {
 						continue
 					}
@@ -1346,7 +1376,11 @@ discover_package :: proc(ctx: ^Load_Context, pkg_index: int) -> bool {
 					ok = false
 					continue
 				}
-				ctx.packages[pkg_index].aliases[alias] = target_idx
+				fam[alias] = target_idx
+				pkg_d.file_aliases[compact_fi] = fam
+				if _, exists := pkg_d.aliases[alias]; !exists {
+					pkg_d.aliases[alias] = target_idx
+				}
 			}
 		}
 	}
@@ -1734,7 +1768,7 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 					if dot_i_pg := strings.index_byte(member, '.'); dot_i_pg > 0 {
 						alias_pg := member[:dot_i_pg]
 						mname_pg := member[dot_i_pg+1:]
-						if tidx_pg, alias_ok_pg := pkg.aliases[alias_pg]; alias_ok_pg {
+						if tidx_pg, alias_ok_pg := aliases_for_file(ctx, i, fi)[alias_pg]; alias_ok_pg {
 							if mangled_pg, ok_pg := ctx.packages[tidx_pg].symbols[mname_pg]; ok_pg {
 								member = mangled_pg
 							}
@@ -1802,6 +1836,18 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 			}
 		}
 	}
+}
+
+@(private)
+aliases_for_file :: proc(ctx: ^Load_Context, pkg_index: int, fi: int = -2) -> map[string]int {
+	p := &ctx.packages[pkg_index]
+	use_fi := fi if fi != -2 else ctx.rewrite_file_idx
+	if use_fi >= 0 && use_fi < len(p.file_aliases) {
+		if fa := p.file_aliases[use_fi]; fa != nil {
+			return fa
+		}
+	}
+	return p.aliases
 }
 
 @(private)
@@ -1962,7 +2008,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 
 	case .Field:
 		if e.left != nil && e.left.kind == .Ident {
-			if target_idx, alias_ok := pkg.aliases[e.left.name]; alias_ok {
+			if target_idx, alias_ok := aliases_for_file(ctx, pkg_index)[e.left.name]; alias_ok {
 				target := &ctx.packages[target_idx]
 				if target_is_empty(target) {
 					old_left := e.left
@@ -1997,7 +2043,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 
 	case .Call, .Struct_Literal:
 		if e.pkg != "" {
-			if target_idx, alias_ok := pkg.aliases[e.pkg]; alias_ok {
+			if target_idx, alias_ok := aliases_for_file(ctx, pkg_index)[e.pkg]; alias_ok {
 				target := &ctx.packages[target_idx]
 				if target_is_empty(target) {
 					e.name = builtin_member_name(e.name)
@@ -2044,8 +2090,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	ctx.types_seen[te] = true
 
 	if te.pkg != "" && te.array_len_name != "" {
-		pkg2 := &ctx.packages[pkg_index]
-		if target_idx, alias_ok := pkg2.aliases[te.pkg]; alias_ok {
+		if target_idx, alias_ok := aliases_for_file(ctx, pkg_index)[te.pkg]; alias_ok {
 			target := &ctx.packages[target_idx]
 			if mangled, member_ok := target.symbols[te.array_len_name]; member_ok {
 				te.array_len_name = mangled
@@ -2064,9 +2109,8 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 		}
 	}
 	if te.kind == .Named {
-		pkg := &ctx.packages[pkg_index]
 		if te.pkg != "" {
-			if target_idx, alias_ok := pkg.aliases[te.pkg]; alias_ok {
+			if target_idx, alias_ok := aliases_for_file(ctx, pkg_index)[te.pkg]; alias_ok {
 				target := &ctx.packages[target_idx]
 				if target_is_empty(target) {
 					te.name = builtin_member_name(te.name)
@@ -2106,8 +2150,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 				break
 			}
 			if key_te_rw.kind == .Named && key_te_rw.pkg != "" {
-				pkg_rw := &ctx.packages[pkg_index]
-				if tidx_rw, alias_ok_rw := pkg_rw.aliases[key_te_rw.pkg]; alias_ok_rw {
+				if tidx_rw, alias_ok_rw := aliases_for_file(ctx, pkg_index)[key_te_rw.pkg]; alias_ok_rw {
 					if mangled_rw2, ok_rw2 := ctx.packages[tidx_rw].symbols[key_te_rw.name]; ok_rw2 {
 						key_te_rw.name = mangled_rw2
 						key_te_rw.pkg = ""
