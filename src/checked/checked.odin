@@ -88,6 +88,9 @@ Stmt :: struct {
 	is_type_switch: bool,
 	// Enclosing-return index for multi-assign or_return (-1 = none).
 	or_err_index: int,
+	// Multi-assign or-action: 0 none, 1 return, 2 break, 3 continue.
+	or_action: u8,
+	or_label: string,
 	// Switch case bodies and case expressions (`expr` is the tag, if any).
 	cases: []Switch_Case,
 }

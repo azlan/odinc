@@ -3800,7 +3800,8 @@ emit_min_max_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	tt := &p.m.program.types
 	kind := types.kind_of(tt, expr.type)
 	is_float := kind == .F32 || kind == .F64
-	best_temp := alloc_temp(p, 8)
+	is128_mm := kind == .I128 || kind == .U128
+	best_temp := alloc_temp(p, 16 if is128_mm else 8)
 	if kind == .F16 {
 		emit_expr(p, expr.args[0])
 		emit_f16_to_f32_bits_rax(p)
@@ -3832,7 +3833,7 @@ emit_min_max_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	}
 	emit_expr(p, expr.args[0])
 	emit_store_value_at_rbp(p, expr.type, -i32(best_temp))
-	next_temp := alloc_temp(p, 8)
+	next_temp := alloc_temp(p, 16 if is128_mm else 8)
 	for arg in expr.args[1:] {
 		if is_float {
 			emit_expr(p, arg)
@@ -3861,6 +3862,40 @@ emit_min_max_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			} else {
 				movss_m32_xmm(e, .RBP, -i32(best_temp), .XMM1)
 			}
+			bind_label(p, done_label)
+		} else if is128_mm {
+			emit_expr(p, arg)
+			emit_store_value_at_rbp(p, expr.type, -i32(next_temp))
+			take_label := new_label(p)
+			done_label := new_label(p)
+			signed128 := kind == .I128
+			is_max128 := expr.or_index == 1
+			// Compare high words first (next in RCX vs best in RDX).
+			emit_load_value_from_rbp(p, expr.type, -i32(next_temp))
+			mov_r64_r64(e, .RCX, .RDX)
+			emit_load_value_from_rbp(p, expr.type, -i32(best_temp))
+			cmp_r64_r64(e, .RCX, .RDX)
+			if is_max128 {
+				emit_jcc(p, .G if signed128 else .A, take_label)
+				emit_jcc(p, .L if signed128 else .B, done_label)
+			} else {
+				emit_jcc(p, .L if signed128 else .B, take_label)
+				emit_jcc(p, .G if signed128 else .A, done_label)
+			}
+			// High words equal: compare low words (unsigned in both cases).
+			emit_load_value_from_rbp(p, expr.type, -i32(next_temp))
+			mov_r64_r64(e, .RCX, .RAX)
+			emit_load_value_from_rbp(p, expr.type, -i32(best_temp))
+			cmp_r64_r64(e, .RCX, .RAX)
+			if is_max128 {
+				emit_jcc(p, .A, take_label)
+			} else {
+				emit_jcc(p, .B, take_label)
+			}
+			emit_jmp(p, done_label)
+			bind_label(p, take_label)
+			emit_load_value_from_rbp(p, expr.type, -i32(next_temp))
+			emit_store_value_at_rbp(p, expr.type, -i32(best_temp))
 			bind_label(p, done_label)
 		} else {
 			emit_expr(p, arg)
@@ -7303,7 +7338,7 @@ emit_box_union_value :: proc(p: ^Proc_Builder, err_type: types.ID, union_type: t
 }
 
 @(private)
-emit_multi_or_return_check :: proc(p: ^Proc_Builder, call: ^checked.Expr, res_off: int, or_err_index: int) {
+emit_multi_or_return_check :: proc(p: ^Proc_Builder, call: ^checked.Expr, res_off: int, or_err_index: int, or_action: u8 = 1, or_label: string = "") {
 	e := &p.m.e
 	tt := &p.m.program.types
 	nret := 1
@@ -7352,7 +7387,33 @@ emit_multi_or_return_check :: proc(p: ^Proc_Builder, call: ^checked.Expr, res_of
 	} else {
 		emit_jcc(p, .E, ok_label)
 	}
-	emit_or_return_error(p, err_type, or_err_index, err_temp_off)
+	if or_action == 2 {
+		assert(len(p.loops) > 0)
+		tb_idx_m := len(p.loops) - 1
+		if or_label != "" {
+			for ti_bm := len(p.loops) - 1; ti_bm >= 0; ti_bm -= 1 {
+				if p.loops[ti_bm].label == or_label { tb_idx_m = ti_bm; break }
+			}
+		}
+		target_bm := p.loops[tb_idx_m]
+		emit_defers_above(p, target_bm.defer_mark)
+		emit_jmp(p, target_bm.break_label)
+	} else if or_action == 3 {
+		idx_bm := len(p.loops) - 1
+		if or_label != "" {
+			for ti_bm2 := len(p.loops) - 1; ti_bm2 >= 0; ti_bm2 -= 1 {
+				if !p.loops[ti_bm2].is_switch && p.loops[ti_bm2].label == or_label { idx_bm = ti_bm2; break }
+			}
+		} else {
+			for idx_bm >= 0 && p.loops[idx_bm].is_switch { idx_bm -= 1 }
+		}
+		assert(idx_bm >= 0)
+		target_bm2 := p.loops[idx_bm]
+		emit_defers_above(p, target_bm2.defer_mark)
+		emit_jmp(p, target_bm2.continue_label)
+	} else {
+		emit_or_return_error(p, err_type, or_err_index, err_temp_off)
+	}
 	bind_label(p, ok_label)
 }
 
@@ -12726,7 +12787,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		} else if stmt_multi_call(p, stmt.exprs) {
 			call := stmt.exprs[0]
 			res_off := emit_multi_call_or_assert(p, call)
-			if stmt.or_err_index >= 0 { emit_multi_or_return_check(p, call, res_off, stmt.or_err_index) }
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 { emit_multi_or_return_check(p, call, res_off, stmt.or_err_index, stmt.or_action, stmt.or_label) }
 			cursor := 0
 			for i in 0 ..< len(stmt.locals) {
 				ret_type := call_return_type_at(p, call, i)
@@ -12756,7 +12817,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		if stmt_multi_call(p, stmt.exprs) {
 			call := stmt.exprs[0]
 			res_off := emit_multi_call_or_assert(p, call)
-			if stmt.or_err_index >= 0 { emit_multi_or_return_check(p, call, res_off, stmt.or_err_index) }
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 { emit_multi_or_return_check(p, call, res_off, stmt.or_err_index, stmt.or_action, stmt.or_label) }
 			cursor := 0
 			for i in 0 ..< len(stmt.lhs_list) {
 				ret_type := call_return_type_at(p, call, i)

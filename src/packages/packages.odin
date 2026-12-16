@@ -2027,6 +2027,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 	}
 
 	for &cd in f.consts {
+		rewrite_type(ctx, pkg_index, cd.type_expr, loc)
 		rewrite_expr(ctx, pkg_index, cd.expr, loc)
 	}
 
@@ -2526,6 +2527,7 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 		}
 	}
 	for &cd in f.consts {
+		if cd.type_expr != nil { rewrite_type(&tmp_ctx, 0, cd.type_expr, loc) }
 		if cd.expr != nil { incremental_rewrite_expr(&tmp_ctx, cd.expr, loc) }
 	}
 	for &gd in f.globals {

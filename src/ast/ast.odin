@@ -143,6 +143,7 @@ Const_Decl :: struct {
 	private_file: bool,
 	name_pos: int,
 	expr: ^Expr,
+	type_expr: ^Type_Expr,
 	pos: int,
 	when_cond: ^Expr,
 	when_neg: bool,

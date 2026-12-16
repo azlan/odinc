@@ -4552,6 +4552,20 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 		entry.state = .Failed
 		return false
 	}
+	if entry.decl.type_expr != nil {
+		if tid_tc, tid_tc_ok := resolve_type_expr(env.tt, entry.decl.type_expr, env.diags, "type"); tid_tc_ok && tid_tc != types.INVALID && tid_tc != val.type {
+			if cv_tc, cv_tc_ok := const_int_to_type(env.tt, val, tid_tc); cv_tc_ok {
+				val = cv_tc
+			} else if types.kind_of(env.tt, tid_tc) == types.kind_of(env.tt, val.type) {
+				val.type = tid_tc
+			} else if types.is_float(env.tt, tid_tc) && (types.is_integer(env.tt, val.type) || types.is_float(env.tt, val.type)) {
+				val.type = tid_tc
+				if types.is_integer(env.tt, tid_tc) == false && val.float_value == 0 && !types.is_float(env.tt, val.type) {
+					val.float_value = f64(val.int_value)
+				}
+			}
+		}
+	}
 
 	entry.value = val
 	entry.state = .Resolved
@@ -13231,6 +13245,14 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		valid_cast_kind := proc(k: types.Kind) -> bool {
 			return types.is_integer_kind(k) || k == .Bool || (k == .F16 || k == .F32 || k == .F64) || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .String || k == .Slice
 		}
+		if (ak == .Bool && (types.is_integer_kind(tk) || tk == .Bool)) || (tk == .Bool && types.is_integer_kind(ak)) {
+			out := new_expr(c)
+			out.kind = .Conversion
+			out.type = target
+			out.pos = e.pos
+			out.left = operand
+			return out
+		}
 		if (types.is_integer_kind(ak) || (ak == .F16 || ak == .F32 || ak == .F64)) && (types.is_integer_kind(tk) || (tk == .F16 || tk == .F32 || tk == .F64)) {
 			out := new_expr(c)
 			out.kind = .Conversion
@@ -14062,7 +14084,7 @@ diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.p
 				if left.type != right.type && left_kind == .Procedure && types.kind_of(&c.program.types, right.type) == .Procedure {
 					coerce_expr(c, right, left.type)
 				}
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && (left_kind != .F16 && left_kind != .F32 && left_kind != .F64) && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Array && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && (left_kind != .F16 && left_kind != .F32 && left_kind != .F64) && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Array && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256 && !(left_kind == .Struct && type_is_comparable_rec(&c.program.types, left.type, 0))) {
 diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -14298,6 +14320,25 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 				diag.add(c.diags, e.pos, "package '%s' has no member '%s'", e.left.name, e.name)
 			}
 			return nil
+		}
+		// Qualified enum member access: pkg.Enum.Member (including
+		// distinct-of-enum types) reaches here with a typeid base.
+		if base.type == types.TYPEID && base.kind == .Int_Literal {
+			tid_qe := types.ID(base.int_value)
+			stripped_qe := strip_distinct_id(&c.program.types, tid_qe)
+			if types.is_enum(&c.program.types, stripped_qe) {
+				val_qe, ok_qe := find_enum_member(&c.program.types, c.enums, stripped_qe, e.name)
+				if !ok_qe {
+					diag.add(c.diags, e.pos, "enum '%s' has no member '%s'", e.left.name, e.name)
+					return nil
+				}
+				out_qe := new_expr(c)
+				out_qe.kind = .Int_Literal
+				out_qe.type = tid_qe
+				out_qe.pos = e.pos
+				out_qe.int_value = val_qe
+				return out_qe
+			}
 		}
 		if base.type == types.CONTEXT {
 			ctx_struct := types.find_runtime_context(&c.program.types)
@@ -14985,7 +15026,13 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 	case .Struct_Literal:
 		if e.type_expr == nil && c.expected_type != types.INVALID {
 			ek_sc := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type))
-			if ek_sc == .Array || ek_sc == .Simd || ek_sc == .Slice || ek_sc == .Soa {
+			named_struct_sc := false
+			if e.name != "" {
+				if nid_sc := types.find_named(&c.program.types, e.name); nid_sc != types.INVALID && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, nid_sc)) == .Struct {
+					named_struct_sc = true
+				}
+			}
+			if !named_struct_sc && (ek_sc == .Array || ek_sc == .Simd || ek_sc == .Slice || ek_sc == .Soa) {
 				copy_sc := new(ast.Expr)
 				copy_sc^ = e^
 				copy_sc.kind = .Array_Literal
@@ -20335,6 +20382,8 @@ Multi_RHS :: struct {
 	is_or_return: bool,
 	or_err_index: int,
 	err_type: types.ID,
+	or_action: u8,
+	or_label: string,
 }
 
 @(private)
@@ -20462,10 +20511,10 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 			exprs[0] = probe
 			return Multi_RHS{exprs = exprs}, true
 		}
-diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got 1", label, count)
+		diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got 1", label, count)
 		return {}, false
 	}
-	if len(ast_list) == 1 && ast_list[0].kind == .Or_Return {
+	if len(ast_list) == 1 && (ast_list[0].kind == .Or_Return || ast_list[0].kind == .Or_Break || ast_list[0].kind == .Or_Continue) {
 		checked_or := check_expr(c, ast_list[0], false)
 		if checked_or == nil || checked_or.left == nil {
 			return {}, false
@@ -20502,7 +20551,10 @@ diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got 1", label, count)
 		} else if call_expr_mo.callee < 0 {
 			rt_types_mo = types.proc_data(&c.program.types, call_expr_mo.left.type).returns[:]
 		}
-		return Multi_RHS{exprs = exprs_mo, is_call_spread = true, callee = callee_field_mo, return_types = rt_types_mo, assert_target = assert_target_mo, is_or_return = true, or_err_index = checked_or.or_index, err_type = call_return_type_at(c, call_expr_mo, callee_count_mo - 1)}, true
+		or_action_mo: u8 = 1
+		if ast_list[0].kind == .Or_Break { or_action_mo = 2 }
+		if ast_list[0].kind == .Or_Continue { or_action_mo = 3 }
+		return Multi_RHS{exprs = exprs_mo, is_call_spread = true, callee = callee_field_mo, return_types = rt_types_mo, assert_target = assert_target_mo, is_or_return = ast_list[0].kind == .Or_Return, or_err_index = checked_or.or_index, err_type = call_return_type_at(c, call_expr_mo, callee_count_mo - 1), or_action = or_action_mo, or_label = checked_or.label}, true
 	}
 	if len(ast_list) == 1 && (ast_list[0].kind == .Call || ast_list[0].kind == .Type_Assert) {
 		checked_call := check_expr_impl(c, ast_list[0], false, true)
@@ -20562,7 +20614,7 @@ diag.add(c.diags, pos, "%s mismatch: %d target(s) but expression provides 1 valu
 		return Multi_RHS{exprs = exprs}, true
 	}
 	if len(ast_list) != count {
-diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got %d", label, count, len(ast_list))
+	diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got %d", label, count, len(ast_list))
 		return {}, false
 	}
 	exprs := make([]^checked.Expr, count)
@@ -20912,12 +20964,14 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				s_static.lhs_list = lhs_list_static
 				s_static.exprs = rhs.exprs
 				if rhs.is_or_return { s_static.or_err_index = rhs.or_err_index }
+			if rhs.or_action != 0 { s_static.or_action = rhs.or_action; s_static.or_label = rhs.or_label }
 				return s_static, true
 			}
 			s := new_stmt(c, .Init_Locals, stmt.pos)
 			s.locals = local_indices
 			s.exprs = rhs.exprs
 			if rhs.is_or_return { s.or_err_index = rhs.or_err_index }
+			if rhs.or_action != 0 { s.or_action = rhs.or_action; s.or_label = rhs.or_label }
 			return s, true
 		}
 
@@ -21151,6 +21205,7 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 			s.exprs = rhs.exprs
 			s.assign_op = .Set
 			if rhs.is_or_return { s.or_err_index = rhs.or_err_index }
+			if rhs.or_action != 0 { s.or_action = rhs.or_action; s.or_label = rhs.or_label }
 			return s, true
 		}
 		lhs := check_expr(c, stmt.lhs, false)
@@ -25345,6 +25400,22 @@ types.add_alias(&program.types, cd.name, tid)
 			if is_group_alias {
 				continue
 			}
+		}
+		// Generic type alias shims (e.g. re-exported Maybe($T)) are not
+		// value constants; do not validate them as such.
+		{
+			is_generic_type_alias := false
+			for &gu in program.types.generic_unions {
+				if same_base_name(gu.name, const_env.entries[i].decl.name) { is_generic_type_alias = true; break }
+				if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.name != "" && same_base_name(gu.name, const_env.entries[i].decl.expr.name) { is_generic_type_alias = true; break }
+			}
+			if !is_generic_type_alias {
+				for &gs in program.types.generic_structs {
+					if same_base_name(gs.name, const_env.entries[i].decl.name) { is_generic_type_alias = true; break }
+					if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.name != "" && same_base_name(gs.name, const_env.entries[i].decl.expr.name) { is_generic_type_alias = true; break }
+				}
+			}
+			if is_generic_type_alias { continue }
 		}
 		if !resolve_const(&const_env, i) {
 			if is_nested_decl_name(const_env.entries[i].decl.name) {

@@ -5104,6 +5104,30 @@ rewrite_stmt_self_refs :: proc(stmt: ^ast.Stmt, from_name, to_name: string) {
 }
 
 @(private)
+typed_const_scan :: proc(p: ^Parser) -> bool {
+	// tokens: Ident Colon Type... Colon  (second colon at depth 0)
+	depth := 0
+	for i := p.at + 2; i < len(p.tokens); i += 1 {
+		k := p.tokens[i].kind
+		#partial switch k {
+		case .LParen, .LBracket, .LBrace:
+			depth += 1
+		case .RParen, .RBracket:
+			depth -= 1
+			if depth < 0 { return false }
+		case .RBrace:
+			if depth == 0 { return false }
+			depth -= 1
+		case .Colon:
+			if depth == 0 { return true }
+		case .Assign, .Semicolon, .EOF, .Colon_Colon, .Colon_Equals:
+			if depth == 0 { return false }
+		}
+	}
+	return false
+}
+
+@(private)
 parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	if peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "panic" {
 		advance(p)
@@ -5210,6 +5234,36 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		s.name_pos = nested_pd.name_pos
 		s.expr = make_ident_expr(p, mangled_name, nested_pd.pos)
 		return s, true
+	}
+
+	// Typed constant `NAME: TYPE: value` inside a procedure: register as a
+	// nested const so nested procedures can capture it (a plain local
+	// variable would not be visible there).
+	if tok.kind == .Ident && p.at + 1 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon && typed_const_scan(p) {
+		saved_at_tc := p.at
+		saved_failed_tc := p.failed
+		saved_nd_tc := len(p.diags.items)
+		nt_tc := advance(p)
+		_, _ = expect(p, .Colon)
+		te_tc, te_ok_tc := parse_type_expr(p, file)
+		if te_ok_tc && peek(p).kind == .Colon {
+			advance(p)
+			val_tc, val_ok_tc := parse_expr_nested(p, file)
+			if !val_ok_tc { return nil, false }
+			cd_tc := ast.Const_Decl{name = text_of(file, nt_tc), name_pos = nt_tc.pos, pos = nt_tc.pos, expr = val_tc, type_expr = te_tc, when_cond = p.cur_when_cond, when_neg = p.cur_when_neg, private_file = p.pending_private_file}
+			p.pending_private_file = false
+			marker_idx_tc := len(p.nested_consts)
+			append(&p.nested_consts, cd_tc)
+			marker_tc := new_stmt(p, .Block, tok.pos)
+			marker_tc.nested_kind = 1
+			marker_tc.nested_idx = marker_idx_tc
+			marker_tc.nested_count = 1
+			return marker_tc, true
+		}
+		p.at = saved_at_tc
+		p.failed = saved_failed_tc
+		resize(&p.diags.items, saved_nd_tc)
+		tok = peek(p)
 	}
 
 	if tok.kind == .Ident && grouped_const_ahead(p) {
