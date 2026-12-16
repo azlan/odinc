@@ -42,7 +42,7 @@ CSTRING16 :: ID(41)
 COMPLEX32 :: ID(42)
 FIRST_DYNAMIC :: ID(24)
 
-Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256, F16 }
+Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256, F16, Matrix }
 
 Anon_Enum_Member :: struct {
 	name: string,
@@ -63,6 +63,9 @@ Info :: struct {
 	bitset_lower: i64,
 	bitset_upper: i64,
 	string_encoding: u8,
+	mat_rows: int,
+	mat_cols: int,
+	mat_row_major: bool,
 	struct_index: int,
 	proc_index: int,
 	union_index: int,
@@ -188,6 +191,7 @@ Table :: struct {
 	enum_array_ids: map[int]ID,
 	bit_set_ids: map[string]ID,
 	simd_ids: map[int]ID,
+	matrix_ids: map[string]ID,
 	map_ids: map[int]ID,
 	anon_struct_ids: map[uintptr]ID,
 	anon_union_ids: map[uintptr]ID,
@@ -375,6 +379,7 @@ table_destroy :: proc(t: ^Table) {
 	if t.array_ids != nil { delete(t.array_ids) }
 	if t.bit_set_ids != nil { delete(t.bit_set_ids) }
 	if t.simd_ids != nil { delete(t.simd_ids) }
+	if t.matrix_ids != nil { delete(t.matrix_ids) }
 	if t.map_ids != nil { delete(t.map_ids) }
 	if t.anon_struct_ids != nil { delete(t.anon_struct_ids) }
 	if t.anon_union_ids != nil { delete(t.anon_union_ids) }
@@ -452,7 +457,7 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
-	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
+	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Matrix
 }
 
 is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
@@ -744,6 +749,9 @@ add_distinct :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 		bitset_lower = uinfo.bitset_lower,
 		bitset_upper = uinfo.bitset_upper,
 		string_encoding = uinfo.string_encoding,
+		mat_rows = uinfo.mat_rows,
+		mat_cols = uinfo.mat_cols,
+		mat_row_major = uinfo.mat_row_major,
 		struct_index = uinfo.struct_index,
 		union_index = uinfo.union_index,
 		endian = uinfo.endian,
@@ -1180,6 +1188,48 @@ add_simd :: proc(t: ^Table, elem: ID, lanes: int) -> ID {
 	})
 	id := ID(len(t.infos) - 1)
 	t.simd_ids[skey] = id
+	return id
+}
+
+matrix_align_of :: proc(t: ^Table, elem: ID, rows: int, cols: int, row_major: bool) -> int {
+	run_elems := rows if !row_major else cols
+	run_bytes := run_elems * size_of(t, elem)
+	al := size_of(t, elem)
+	a := al
+	for a < 16 && run_bytes > 0 && run_bytes % (a * 2) == 0 {
+		a *= 2
+	}
+	if a > 16 { a = 16 }
+	if a < al { a = al }
+	return a
+}
+
+add_matrix :: proc(t: ^Table, elem: ID, rows: int, cols: int, row_major: bool) -> ID {
+	if t.matrix_ids == nil {
+		t.matrix_ids = make(map[string]ID)
+	}
+	key := fmt.aprintf("%d/%d/%d/%v", int(elem), rows, cols, row_major)
+	defer delete(key)
+	if id, ok := t.matrix_ids[key]; ok {
+		return id
+	}
+	size := size_of(t, elem) * rows * cols
+	al := matrix_align_of(t, elem, rows, cols, row_major)
+	append(&t.infos, Info{
+		kind = .Matrix,
+		size = size,
+		align = al,
+		elem = elem,
+		array_len = rows * cols,
+		mat_rows = rows,
+		mat_cols = cols,
+		mat_row_major = row_major,
+		name = "matrix",
+	})
+	id := ID(len(t.infos) - 1)
+	key_copy := make([]u8, len(key))
+	copy(key_copy, key)
+	t.matrix_ids[string(key_copy)] = id
 	return id
 }
 
