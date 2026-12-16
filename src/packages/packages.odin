@@ -361,7 +361,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 			cleanup_pending_after(&ctx, 1, 0)
 			destroy_imported_files(&ctx)
 			if show_timings {
-				fmt.eprintfln("timings:   packages discover %.1f ms", time.duration_milliseconds(time.tick_diff(t_load_start, t_discover_end)))
+			fmt.eprintfln("timings:   packages discover %.1f ms", time.duration_milliseconds(time.tick_diff(t_load_start, t_discover_end)))
 			}
 			return loaded, true
 		}
@@ -1117,12 +1117,42 @@ scan_source_meta :: proc(text: string, names: ^map[string]bool, imports: ^[dynam
 				}
 			}
 		}
-		if memchr(rawptr(base + uintptr(line_start)), '/', llen) == nil && memchr(rawptr(base + uintptr(line_start)), '`', llen) == nil {
+		slash_found := memchr(rawptr(base + uintptr(line_start)), '/', llen)
+		tick_found := memchr(rawptr(base + uintptr(line_start)), '`', llen)
+		if slash_found == nil && tick_found == nil {
 			continue
 		}
-		j := 0
+		// Start the state scan at the first special char; prefix bytes are
+		// ordinary code (no quotes/comments can start earlier than the
+		// first quote/slash/backtick, handled by seeding state below).
+		j := llen
+		if slash_found != nil {
+			j = int(uintptr(slash_found) - base) - line_start
+		}
+		if tick_found != nil {
+			tk_off := int(uintptr(tick_found) - base) - line_start
+			if tk_off < j {
+				j = tk_off
+			}
+		}
 		in_dq := false
 		in_sq := false
+		{
+			k := 0
+			for k < j {
+				c := line[k]
+				if in_dq {
+					if c == 92 { k += 1 } else if c == '"' { in_dq = false }
+				} else if in_sq {
+					if c == 92 { k += 1 } else if c == 39 { in_sq = false }
+				} else if c == '"' {
+					in_dq = true
+				} else if c == 39 {
+					in_sq = true
+				}
+				k += 1
+			}
+		}
 		for j < llen {
 			c := line[j]
 			if in_dq {
@@ -1141,7 +1171,7 @@ scan_source_meta :: proc(text: string, names: ^map[string]bool, imports: ^[dynam
 					j += 2
 					continue
 				}
-				if c == '\'' {
+				if c == 39 {
 					in_sq = false
 				}
 				j += 1
@@ -1162,7 +1192,7 @@ scan_source_meta :: proc(text: string, names: ^map[string]bool, imports: ^[dynam
 				j += 1
 				continue
 			}
-			if c == '\'' {
+			if c == 39 {
 				in_sq = true
 				j += 1
 				continue
@@ -1226,6 +1256,7 @@ file_readable :: proc(path: string) -> bool {
 }
 
 @(private)
+
 prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]string, parent_loc: ^File_Loc, pos: int, import_path: string) -> bool {
 	ctx.packages[idx].defined_names = make(map[string]bool)
 	ctx.packages[idx].import_parent_loc = parent_loc
@@ -1241,7 +1272,7 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 			}
 			return false
 		}
-		if strings.contains(string(data), "map[") && !strings.contains(file_path, "/core/") && !strings.contains(file_path, "/base/") && !strings.contains(file_path, "/vendor/") {
+		if !strings.contains(file_path, "/core/") && !strings.contains(file_path, "/base/") && !strings.contains(file_path, "/vendor/") && strings.contains(string(data), "map[") {
 			ctx.needs_runtime = true
 		}
 		append(&ctx.loaded.texts, data)
@@ -2218,6 +2249,9 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	for tv in te.anon_variants {
 		rewrite_type(ctx, pkg_index, tv, loc)
 	}
+	rewrite_type(ctx, pkg_index, te.array_index_type, loc)
+	rewrite_expr(ctx, pkg_index, te.bitset_lower_expr, loc)
+	rewrite_expr(ctx, pkg_index, te.bitset_upper_expr, loc)
 	rewrite_expr(ctx, pkg_index, te.array_len_expr, loc)
 	rewrite_expr(ctx, pkg_index, te.const_expr, loc)
 }

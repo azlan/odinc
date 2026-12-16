@@ -103,6 +103,7 @@ Token_Kind :: enum u8 {
 Token :: struct {
 	kind: Token_Kind,
 	imaginary: bool,
+	imag_component: int,
 	pos: int,
 	end: int,
 	line: int,
@@ -811,8 +812,11 @@ scan_float :: proc(l: ^Lexer) -> Token {
 	}
 
 	imaginary := false
-	if l.pos < len(text) && text[l.pos] == 'i' && (l.pos + 1 >= len(text) || !is_ident_continue(text[l.pos + 1])) {
+	imag_component_f := 0
+	if l.pos < len(text) && (text[l.pos] == 'i' || text[l.pos] == 'j' || text[l.pos] == 'k') && (l.pos + 1 >= len(text) || !is_ident_continue(text[l.pos + 1])) {
 		imaginary = true
+		if text[l.pos] == 'j' { imag_component_f = 1 }
+		if text[l.pos] == 'k' { imag_component_f = 2 }
 		l.pos += 1
 	}
 	invalid_suffix := false
@@ -864,6 +868,7 @@ scan_float :: proc(l: ^Lexer) -> Token {
 		end = l.pos,
 		float_value = value if ok else 0,
 		imaginary = imaginary,
+		imag_component = imag_component_f,
 	}
 }
 
@@ -893,11 +898,14 @@ scan_int :: proc(l: ^Lexer) -> Token {
 	valid := true
 
 	imaginary := false
+	imag_component_i := 0
 	for l.pos < len(text) && is_ident_continue(text[l.pos]) {
 		c := text[l.pos]
 		l.pos += 1
-		if c == 'i' && (l.pos >= len(text) || !is_ident_continue(text[l.pos])) {
+		if (c == 'i' || c == 'j' || c == 'k') && (l.pos >= len(text) || !is_ident_continue(text[l.pos])) {
 			imaginary = true
+			if c == 'j' { imag_component_i = 1 }
+			if c == 'k' { imag_component_i = 2 }
 			break
 		}
 		if c == '_' {
@@ -938,5 +946,6 @@ scan_int :: proc(l: ^Lexer) -> Token {
 		int_value = v64,
 		int_hi = hi64,
 		imaginary = imaginary,
+		imag_component = imag_component_i,
 	}
 }

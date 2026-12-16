@@ -37,6 +37,9 @@ QUAT128 :: ID(36)
 QUAT256 :: ID(37)
 RUNE :: ID(38)
 F16 :: ID(39)
+STRING16 :: ID(40)
+CSTRING16 :: ID(41)
+COMPLEX32 :: ID(42)
 FIRST_DYNAMIC :: ID(24)
 
 Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256, F16 }
@@ -54,6 +57,12 @@ Info :: struct {
 	key_elem: ID,   // Map key type
 	map_entry: ID,  // Map entry struct type
 	array_len: int, // Array length
+	is_sparse: bool,
+	enum_min_value: i64,
+	enum_max_value: i64,
+	bitset_lower: i64,
+	bitset_upper: i64,
+	string_encoding: u8,
 	struct_index: int,
 	proc_index: int,
 	union_index: int,
@@ -100,6 +109,7 @@ Struct_Data :: struct {
 	size: int,
 	align: int,
 	complete: bool,
+	is_raw_union: bool,
 }
 
 Generic_Field :: struct {
@@ -159,6 +169,8 @@ Table :: struct {
 	array_len_consts: map[string]int,
 	anon_enum_members: map[ID][]Anon_Enum_Member,
 	enum_member_values: map[string]u64,
+	enum_key_arena: []u8,
+	enum_key_used: int,
 	missing_member_positions: [dynamic]int,
 	aliases: map[string]ID,
 	named_ids: map[string]ID,
@@ -169,9 +181,12 @@ Table :: struct {
 	dynamic_ids: map[ID]ID,
 	array_ids: map[int]ID,
 	enum_array_ids: map[int]ID,
-	bit_set_ids: map[int]ID,
+	bit_set_ids: map[string]ID,
 	simd_ids: map[int]ID,
 	map_ids: map[int]ID,
+	anon_struct_ids: map[uintptr]ID,
+	anon_union_ids: map[uintptr]ID,
+	anon_enum_ids: map[uintptr]ID,
 }
 
 table_init :: proc(t: ^Table) {
@@ -185,9 +200,12 @@ table_init :: proc(t: ^Table) {
 	t.dynamic_ids = make(map[ID]ID)
 	t.array_ids = make(map[int]ID)
 	t.enum_array_ids = make(map[int]ID)
-	t.bit_set_ids = make(map[int]ID)
+	t.bit_set_ids = make(map[string]ID)
 	t.simd_ids = make(map[int]ID)
 	t.map_ids = make(map[int]ID)
+	t.anon_struct_ids = make(map[uintptr]ID)
+	t.anon_union_ids = make(map[uintptr]ID)
+	t.anon_enum_ids = make(map[uintptr]ID)
 	append(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
 	append(&t.infos, Info{kind = .Void, name = "void"})
 	append(&t.infos, Info{kind = .Int, size = 8, align = 8, name = "int"})
@@ -260,6 +278,12 @@ table_init :: proc(t: ^Table) {
 	register_named_type(t, "rune", RUNE)
 	append(&t.infos, Info{kind = .F16, size = 2, align = 2, name = "f16"})
 	register_named_type(t, "f16", F16)
+	append(&t.infos, Info{kind = .String, size = 16, align = 8, elem = U16, name = "string16", string_encoding = 1})
+	register_named_type(t, "string16", STRING16)
+	append(&t.infos, Info{kind = .CString, size = 8, align = 8, elem = U16, name = "cstring16", string_encoding = 1})
+	register_named_type(t, "cstring16", CSTRING16)
+	append(&t.infos, Info{kind = .Complex64, size = 4, align = 2, elem = F16, name = "complex32"})
+	register_named_type(t, "complex32", COMPLEX32)
 	add_endian_type :: proc(t2: ^Table, name: string, underlying: ID, endian: u8) {
 		uinfo := info_of(t2, underlying)
 		name_copy := make([]u8, len(name))
@@ -322,6 +346,9 @@ table_destroy :: proc(t: ^Table) {
 	if t.enum_member_values != nil {
 		delete(t.enum_member_values)
 	}
+	if t.enum_key_arena != nil {
+		delete(t.enum_key_arena)
+	}
 	if t.array_len_consts != nil {
 		delete(t.array_len_consts)
 	}
@@ -341,6 +368,9 @@ table_destroy :: proc(t: ^Table) {
 	if t.bit_set_ids != nil { delete(t.bit_set_ids) }
 	if t.simd_ids != nil { delete(t.simd_ids) }
 	if t.map_ids != nil { delete(t.map_ids) }
+	if t.anon_struct_ids != nil { delete(t.anon_struct_ids) }
+	if t.anon_union_ids != nil { delete(t.anon_union_ids) }
+	if t.anon_enum_ids != nil { delete(t.anon_enum_ids) }
 	delete(t.int_subst_names)
 	delete(t.int_subst_types)
 	delete(t.int_subst_values)
@@ -428,6 +458,9 @@ is_two_word_abi :: proc(t: ^Table, id: ID) -> bool {
 abi_word_count :: proc(t: ^Table, id: ID) -> int {
 	k := kind_of(t, id)
 	if k == .String || k == .Slice || k == .Any {
+		return 2
+	}
+	if k == .Bit_Set && size_of(t, id) == 16 {
 		return 2
 	}
 	if k == .Struct || k == .Array {
@@ -697,8 +730,15 @@ add_distinct :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 		key_elem = uinfo.key_elem,
 		map_entry = uinfo.map_entry,
 		array_len = uinfo.array_len,
+		is_sparse = uinfo.is_sparse,
+		enum_min_value = uinfo.enum_min_value,
+		enum_max_value = uinfo.enum_max_value,
+		bitset_lower = uinfo.bitset_lower,
+		bitset_upper = uinfo.bitset_upper,
+		string_encoding = uinfo.string_encoding,
 		struct_index = uinfo.struct_index,
 		union_index = uinfo.union_index,
+		endian = uinfo.endian,
 	})
 	_id := ID(len(t.infos) - 1)
 	register_named_type(t, owned_name, _id)
@@ -718,6 +758,7 @@ add_enum :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 		name = owned_name,
 		owns_name = true,
 		is_enum = true,
+		endian = uinfo.endian,
 	})
 	_id := ID(len(t.infos) - 1)
 	register_named_type(t, owned_name, _id)
@@ -762,17 +803,20 @@ add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
 	return id
 }
 
-add_enumerated_array :: proc(t: ^Table, elem: ID, index_enum: ID) -> ID {
+add_enumerated_array :: proc(t: ^Table, elem: ID, index_enum: ID, is_sparse := false) -> ID {
 	if t.enum_array_ids == nil {
 		t.enum_array_ids = make(map[int]ID)
 	}
 	length := info_of(t, index_enum).array_len
-	akey := int((i64(elem) << 32) | (i64(index_enum) & 0xffffffff))
-	if id, ok := t.enum_array_ids[akey]; ok {
+	akey := (i64(elem) << 32) | (i64(index_enum) & 0xffffffff)
+	if is_sparse {
+		akey |= i64(1) << 62
+	}
+	if id, ok := t.enum_array_ids[int(akey)]; ok {
 		return id
 	}
 	einfo := info_of(t, elem)
-	arr_name := fmt.aprintf("[%s]%s", info_of(t, index_enum).name, einfo.name)
+	arr_name := fmt.aprintf("%s[%s]%s", "#sparse" if is_sparse else "", info_of(t, index_enum).name, einfo.name)
 	append(&t.infos, Info{
 		kind = .Array,
 		size = einfo.size * length,
@@ -780,11 +824,12 @@ add_enumerated_array :: proc(t: ^Table, elem: ID, index_enum: ID) -> ID {
 		elem = elem,
 		key_elem = index_enum,
 		array_len = length,
+		is_sparse = is_sparse,
 		name = arr_name,
 		owns_name = true,
 	})
 	id := ID(len(t.infos) - 1)
-	t.enum_array_ids[akey] = id
+	t.enum_array_ids[int(akey)] = id
 	return id
 }
 
@@ -1026,11 +1071,13 @@ is_bit_set :: proc(t: ^Table, id: ID) -> bool {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Bit_Set
 }
 
-add_bit_set :: proc(t: ^Table, elem: ID, nbits: int) -> ID {
+add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i64 = 0, has_upper := false, underlying: ID = INVALID) -> ID {
 	if t.bit_set_ids == nil {
-		t.bit_set_ids = make(map[int]ID)
+		t.bit_set_ids = make(map[string]ID)
 	}
-	bkey := int((i64(elem) << 32) | (i64(nbits) & 0xffffffff))
+	upper := upper_in if has_upper else lower + i64(nbits) - 1
+	bkey := fmt.aprintf("%d/%d/%d/%d/%d", elem, nbits, lower, upper, underlying)
+	defer delete(bkey)
 	if id, ok := t.bit_set_ids[bkey]; ok {
 		return id
 	}
@@ -1038,22 +1085,34 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int) -> ID {
 	if size < 1 {
 		size = size_of(t, elem)
 	}
-	einfo := info_of(t, elem)
+	if size <= 1 {
+		size = 1
+	} else if size <= 2 {
+		size = 2
+	} else if size <= 4 {
+		size = 4
+	} else if size <= 8 {
+		size = 8
+	} else {
+		size = 16
+	}
 	append(&t.infos, Info{
 		kind = .Bit_Set,
 		size = size,
 		align = size,
 		elem = elem,
+		key_elem = underlying,
 		array_len = nbits,
+		bitset_lower = lower,
+		bitset_upper = upper,
 		name = "bit_set",
 	})
-	_ = einfo
 	id := ID(len(t.infos) - 1)
 	t.bit_set_ids[bkey] = id
 	return id
 }
 
-add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int) -> ID {
+add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: i64 = 0, upper_in: i64 = 0, has_upper := false, underlying: ID = INVALID) -> ID {
 	name_copy := make([]u8, len(name))
 	copy(name_copy, name)
 	owned_name := string(name_copy)
@@ -1061,12 +1120,27 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int) -> ID {
 	if size < 1 {
 		size = info_of(t, elem).size
 	}
+	if size <= 1 {
+		size = 1
+	} else if size <= 2 {
+		size = 2
+	} else if size <= 4 {
+		size = 4
+	} else if size <= 8 {
+		size = 8
+	} else {
+		size = 16
+	}
+	upper := upper_in if has_upper else lower + i64(nbits) - 1
 	append(&t.infos, Info{
 		kind = .Bit_Set,
 		size = size,
 		align = size,
 		elem = elem,
+		key_elem = underlying,
 		array_len = nbits,
+		bitset_lower = lower,
+		bitset_upper = upper,
 		name = owned_name,
 		owns_name = true,
 	})
