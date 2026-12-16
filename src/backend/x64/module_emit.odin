@@ -7101,23 +7101,23 @@ emit_lock_xadd_mem_rcx :: proc(e: ^Emitter, src: Reg, opcode: u8) {
 }
 
 @(private)
-emit_lock_xadd_rcx :: proc(e: ^Emitter, src: Reg) {
+emit_lock_xadd_rcx :: proc(e: ^Emitter, src: Reg, wide: bool = true) {
 	append(&e.code, 0xF0)
-	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
+	emit_rex_bits(e, wide, false, false, (u8(src) & 0x08) != 0)
 	append(&e.code, 0x0F, 0xC1, 0x01 | ((u8(src) & 0x07) << 3))
 }
 
 @(private)
-emit_lock_xchg_mem_rcx :: proc(e: ^Emitter, src: Reg) {
+emit_lock_xchg_mem_rcx :: proc(e: ^Emitter, src: Reg, wide: bool = true) {
 	append(&e.code, 0xF0)
-	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
+	emit_rex_bits(e, wide, false, false, (u8(src) & 0x08) != 0)
 	append(&e.code, 0x87, 0x01 | ((u8(src) & 0x07) << 3))
 }
 
 @(private)
-emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg) {
+emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg, wide: bool = true) {
 	append(&e.code, 0xF0)
-	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
+	emit_rex_bits(e, wide, false, false, (u8(src) & 0x08) != 0)
 	append(&e.code, 0x0F, 0xB1, 0x01 | ((u8(src) & 0x07) << 3))
 }
 
@@ -8823,18 +8823,36 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Atomic:
 		{
 			// Spill the address: argument evaluation may clobber RCX.
+			asz_at := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, expr.left.type))
+			wide_at := asz_at >= 8
 			emit_expr(p, expr.left)
 			addr_temp_at := alloc_temp(p, 8)
 			mov_m64_r64(e, .RBP, -i32(addr_temp_at), .RAX)
 			switch expr.or_index {
 			case 7:
 				mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
-				mov_r64_m64(e, .RAX, .RCX, 0)
+				if asz_at >= 8 {
+					mov_r64_m64(e, .RAX, .RCX, 0)
+				} else if asz_at == 4 {
+					mov_r32_m32(e, .RAX, .RCX, 0)
+				} else if asz_at == 2 {
+					movzx_r64_m16(e, .RAX, .RCX, 0)
+				} else {
+					movzx_r64_m8(e, .RAX, .RCX, 0)
+				}
 			case 8:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
-					mov_m64_r64(e, .RCX, 0, .RAX)
+					if asz_at >= 8 {
+						mov_m64_r64(e, .RCX, 0, .RAX)
+					} else if asz_at == 4 {
+						mov_m32_r64(e, .RCX, 0, .RAX)
+					} else if asz_at == 2 {
+						mov_m16_r64(e, .RCX, 0, .RAX)
+					} else {
+						mov_m8_r64(e, .RCX, 0, .RAX)
+					}
 				}
 			case 6:
 				if len(expr.args) >= 2 {
@@ -8843,24 +8861,24 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					emit_expr(p, expr.args[0])
 					pop_reg(p, .RDX)
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
-					emit_lock_cmpxchg_mem_rcx(e, .RDX)
+					emit_lock_cmpxchg_mem_rcx(e, .RDX, wide_at)
 					emit_bool_from_flags(e, .E)
 				}
 			case 5:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
-					emit_lock_xchg_mem_rcx(e, .RAX)
+					emit_lock_xchg_mem_rcx(e, .RAX, wide_at)
 				}
 			case 0, 1, 2, 3, 4:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					switch expr.or_index {
-					case 0: emit_lock_xadd_rcx(e, .RAX)
+					case 0: emit_lock_xadd_rcx(e, .RAX, wide_at)
 					case 1:
 						neg_r64(e, .RAX)
-						emit_lock_xadd_rcx(e, .RAX)
+						emit_lock_xadd_rcx(e, .RAX, wide_at)
 					case 2, 3, 4:
 						// lock or/and/xor don't return the old value; use a CAS loop.
 						mov_r64_r64(e, .R8, .RAX)
@@ -8875,7 +8893,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						} else {
 							xor_r64_r64(e, .RDX, .R8)
 						}
-						emit_lock_cmpxchg_mem_rcx(e, .RDX)
+						emit_lock_cmpxchg_mem_rcx(e, .RDX, wide_at)
 						emit_jcc(p, .NE, loop_at)
 					}
 				}
@@ -9957,7 +9975,7 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 		emit_expr(p, call.args[0])
 		pop_reg(p, .RDX)
 		mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at2))
-		emit_lock_cmpxchg_mem_rcx(e, .RDX)
+		emit_lock_cmpxchg_mem_rcx(e, .RDX, types.size_of(tt, types.elem_of(tt, call.left.type)) >= 8)
 		emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot))
 		emit_bool_from_flags(e, .E)
 		mov_m64_r64(e, .RBP, -i32(buf_off) + i32(bool_slot), .RAX)
