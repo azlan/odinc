@@ -1424,13 +1424,13 @@ is_binary_op :: proc(kind: lexer.Token_Kind) -> (op: ast.Binary_Op, prec: int, o
 	case .Kw_Not_In:
 		return .Not_In, 3, true
 	case .Pipe:
-		return .Or, 4, true
+		return .Or, 8, true
 	case .Tilde:
-		return .Xor, 5, true
+		return .Xor, 8, true
 	case .Amp:
-		return .And, 6, true
+		return .And, 9, true
 	case .Amp_Tilde:
-		return .AndNot, 6, true
+		return .AndNot, 9, true
 	case .Plus:
 		return .Add, 8, true
 	case .Minus:
@@ -1913,7 +1913,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 					}
 					append(&procs, top_proc)
 				}
-			} else if third.kind == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at + 3].kind == .Ident && text_of(file, p.tokens[p.at + 3]) == "simd" {
+			} else if third.kind == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at + 3].kind == .Ident && text_of(file, p.tokens[p.at + 3]) == "simd" && !simd_const_ahead(&p, file) {
 				sd2, sd2_ok := parse_simd_decl(&p, file)
 				if !sd2_ok {
 					break
@@ -2816,6 +2816,30 @@ bit_set_const_ahead :: proc(p: ^Parser, file: ^source.File) -> bool {
 }
 
 @(private)
+simd_const_ahead :: proc(p: ^Parser, file: ^source.File) -> bool {
+	_ = file
+	if p.at + 4 >= len(p.tokens) || p.tokens[p.at + 4].kind != .LBracket {
+		return false
+	}
+	close_idx := scan_matching(p, p.at + 4, .LBracket, .RBracket)
+	if close_idx + 1 >= len(p.tokens) {
+		return false
+	}
+	line := p.tokens[close_idx].line
+	idx := close_idx + 1
+	for idx < len(p.tokens) && p.tokens[idx].kind != .EOF {
+		if p.tokens[idx].line != line {
+			return false
+		}
+		if p.tokens[idx].kind == .LBrace {
+			return true
+		}
+		idx += 1
+	}
+	return false
+}
+
+@(private)
 parse_one_foreign_entry :: proc(p: ^Parser, file: ^source.File, procs: ^[dynamic]ast.Proc, globals: ^[dynamic]ast.Global_Decl) -> (handled: bool, ok: bool) {
 	_ = skip_attributes(p, file)
 	skip_directives(p, file)
@@ -3344,6 +3368,26 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			for &fld2 in ns2.fields {
 				rewrite_type_ref_name(fld2.type_expr, from_name, to_name)
 			}
+		}
+		for &ne2 in p2.nested_enums {
+			rewrite_type_ref_name(ne2.underlying, from_name, to_name)
+			for &ef2 in ne2.fields {
+				rewrite_expr_ref_name(ef2.value, from_name, to_name)
+			}
+		}
+		for &nu2 in p2.nested_unions {
+			for tv2 in nu2.variants {
+				rewrite_type_ref_name(tv2, from_name, to_name)
+			}
+		}
+		for &nd2 in p2.nested_distincts {
+			rewrite_type_ref_name(nd2.underlying, from_name, to_name)
+		}
+		for &nb2 in p2.nested_bit_sets {
+			rewrite_type_ref_name(nb2.type_expr, from_name, to_name)
+		}
+		for &nsimd2 in p2.nested_simd_types {
+			rewrite_type_ref_name(nsimd2.type_expr, from_name, to_name)
 		}
 		for ni in snap_procs2 ..< len(p2.nested_procs) {
 			np := &p2.nested_procs[ni]
@@ -4279,7 +4323,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			append(&p.nested_distincts, dd)
 			return new_stmt(p, .Block, tok.pos), true
 		}
-		if third_kind == .Hash {
+		if third_kind == .Hash && !(p.at + 3 < len(p.tokens) && p.tokens[p.at + 3].kind == .Ident && text_of(file, p.tokens[p.at + 3]) == "simd" && simd_const_ahead(p, file)) {
 			sd2, sd2_ok := parse_simd_decl(p, file)
 			if !sd2_ok { return nil, false }
 			append(&p.nested_simd_types, sd2)
@@ -6896,15 +6940,16 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				advance(p)
 				advance(p)
 				if peek(p).kind == .LParen {
-					depth := 0
-					for peek(p).kind != .EOF {
-						inner_tok := advance(p)
-						if inner_tok.kind == .LParen { depth += 1 }
-						if inner_tok.kind == .RParen {
-							depth -= 1
-							if depth == 0 { break }
-						}
+					advance(p)
+					inner, inner_ok := parse_expr_nested(p, file)
+					if !inner_ok {
+						return nil, false
 					}
+					if _, close_ok := expect(p, .RParen); !close_ok {
+						ast.destroy_expr(inner)
+						return nil, false
+					}
+					return inner, true
 				}
 				return parse_unary(p, file)
 			}

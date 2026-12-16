@@ -133,6 +133,9 @@ Procedure :: struct {
 	asm_ins: [dynamic]Asm_Map,
 	asm_outs: [dynamic]Asm_Map,
 	locals: [dynamic]Local,
+	// Count of signature locals (parameters, named results, context) at the
+	// point body checking began. Used when re-checking a procedure incrementally.
+	body_local_base: int,
 	stmts: [dynamic]^Stmt,
 	// Ownership lists for all nodes allocated in this procedure.
 	stmt_nodes: [dynamic]^Stmt,

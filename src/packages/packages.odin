@@ -143,6 +143,13 @@ fingerprint_add_u64 :: proc(fp: ^Fingerprint, v: u64) {
 	fingerprint_add_bytes(fp, buf[:])
 }
 
+combine_fingerprints :: proc(seed, imports: Fingerprint) -> Fingerprint {
+	fp := seed
+	fingerprint_add_u64(&fp, imports.a)
+	fingerprint_add_u64(&fp, imports.b)
+	return fp
+}
+
 Precheck_Proc :: #type proc(user_data: rawptr, fp: Fingerprint) -> bool
 
 Fingerprint_Precheck :: struct {
@@ -158,7 +165,22 @@ Manifest_Paths :: struct {
 Loaded :: struct {
 	// Owned source byte buffers for imported files (the main text is borrowed).
 	texts: [dynamic][]u8,
+	// Fingerprint of the imported file graph only (excluding seed/main text).
+	imports_fp: Fingerprint,
 }
+
+@(private)
+Rewrite_Package :: struct {
+	symbols:      map[string]string,
+	scoped_names: map[string]bool,
+	is_empty:     bool,
+}
+
+Rewriting_Context :: struct {
+	aliases:  map[string]int,
+	packages: []Rewrite_Package,
+}
+
 
 Package_State :: enum {
 	InProgress,
@@ -225,6 +247,7 @@ Load_Context :: struct {
 	manifest: ^Manifest_Paths,
 	fingerprint: Fingerprint,
 	do_fingerprint: bool,
+	incremental_rc: ^Rewriting_Context,
 	ok:         bool,
 }
 
@@ -241,7 +264,7 @@ destroy_loaded :: proc(l: ^Loaded) {
 // Mutates main_file in place: recursively loads imports, flattens all imported
 // declarations into main_file with mangled top-level names, rewrites qualified
 // and unqualified references, and moves ownership lists into main_file.
-load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil, manifest_paths: ^Manifest_Paths = nil) -> (loaded: Loaded, ok: bool) {
+load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil, manifest_paths: ^Manifest_Paths = nil, rewrite_out: ^Rewriting_Context = nil) -> (loaded: Loaded, ok: bool) {
 	if main_file == nil {
 		diag.add(diags, 0, "cannot load packages for a missing main file")
 		return loaded, false
@@ -253,7 +276,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		diags     = diags,
 		main_file = main_file,
 		manifest = manifest_paths,
-		fingerprint = seed_fp,
+		fingerprint = fingerprint_new(),
 		do_fingerprint = do_fp,
 		ok        = true,
 	}
@@ -296,6 +319,10 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		ctx.ok = false
 	}
 	t_discover_end := time.tick_now()
+	if do_fp {
+		loaded.imports_fp = ctx.fingerprint
+		ctx.fingerprint = combine_fingerprints(seed_fp, ctx.fingerprint)
+	}
 	if ctx.ok && precheck.callback != nil {
 		if fingerprint_out != nil {
 			fingerprint_out^ = ctx.fingerprint
@@ -395,7 +422,62 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	if show_timings {
 		fmt.eprintfln("timings:   packages merge %.1f ms", time.duration_milliseconds(time.tick_diff(t_mg_start, time.tick_now())))
 	}
+	if rewrite_out != nil {
+		capture_rewriting_context(&ctx, rewrite_out)
+	}
 	return loaded, true
+}
+
+@(private)
+clone_string_map :: proc(src: map[string]string) -> map[string]string {
+	out := make(map[string]string)
+	for k, v in src {
+		out[strings.clone(k, context.allocator)] = strings.clone(v, context.allocator)
+	}
+	return out
+}
+
+@(private)
+clone_bool_map :: proc(src: map[string]bool) -> map[string]bool {
+	out := make(map[string]bool)
+	for k, v in src {
+		out[strings.clone(k, context.allocator)] = v
+	}
+	return out
+}
+
+@(private)
+capture_rewriting_context :: proc(ctx: ^Load_Context, out: ^Rewriting_Context) {
+	if len(ctx.packages) == 0 {
+		return
+	}
+	main_pkg := &ctx.packages[0]
+	out.aliases = make(map[string]int)
+	for alias, target in main_pkg.aliases {
+		out.aliases[strings.clone(alias, context.allocator)] = target
+	}
+	out.packages = make([]Rewrite_Package, len(ctx.packages))
+	// Capture main package symbol table and all directly imported targets.
+	main_rp := Rewrite_Package{
+		symbols = clone_string_map(main_pkg.symbols),
+		scoped_names = clone_bool_map(main_pkg.scoped_names),
+		is_empty = target_is_empty(main_pkg),
+	}
+	out.packages[0] = main_rp
+	for _, target in main_pkg.aliases {
+		if target < 0 || target >= len(ctx.packages) {
+			continue
+		}
+		if out.packages[target].symbols != nil {
+			continue
+		}
+		tp := &ctx.packages[target]
+		out.packages[target] = Rewrite_Package{
+			symbols = clone_string_map(tp.symbols),
+			scoped_names = clone_bool_map(tp.scoped_names),
+			is_empty = target_is_empty(tp),
+		}
+	}
 }
 
 @(private)
@@ -2042,6 +2124,240 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	}
 	rewrite_expr(ctx, pkg_index, te.array_len_expr, loc)
 	rewrite_expr(ctx, pkg_index, te.const_expr, loc)
+}
+
+@(private)
+incremental_symbol_lookup :: proc(rc: ^Rewriting_Context, name: string) -> (string, bool) {
+	if name == "_" {
+		return "", false
+	}
+	p0 := &rc.packages[0]
+	if p0.scoped_names != nil && p0.scoped_names[name] {
+		key := fmt.aprintf("%s\x01%d", name, 0)
+		defer delete(key)
+		if mangled, ok := p0.symbols[key]; ok {
+			return mangled, true
+		}
+	}
+	v, ok := p0.symbols[name]
+	return v, ok
+}
+
+@(private)
+incremental_rewrite_expr :: proc(ctx: ^Load_Context, e: ^ast.Expr, loc: ^File_Loc) {
+	if e == nil {
+		return
+	}
+	#partial switch e.kind {
+	case .Ident:
+		if mangled, ok := incremental_symbol_lookup(&ctx.incremental_rc^, e.name); ok {
+			e.name = mangled
+		}
+	case .Field:
+		if e.left != nil && e.left.kind == .Ident {
+			if target_idx, alias_ok := ctx.packages[0].aliases[e.left.name]; alias_ok {
+				target := &ctx.packages[target_idx]
+				if target_is_empty(target) {
+					old_left := e.left
+					e.kind = .Ident
+					e.name = builtin_member_name(e.name)
+					e.pkg = ""
+					e.left = nil
+					ast.destroy_expr(old_left)
+					return
+				}
+				if mangled, member_ok := target.symbols[e.name]; member_ok {
+					old_left := e.left
+					e.kind = .Ident
+					e.name = mangled
+					e.pkg = ""
+					e.left = nil
+					ast.destroy_expr(old_left)
+					return
+				}
+				append(&ctx.missing_member_positions, e.pos)
+			}
+		}
+	case .Call, .Struct_Literal:
+		if e.pkg != "" {
+			if target_idx, alias_ok := ctx.packages[0].aliases[e.pkg]; alias_ok {
+				target := &ctx.packages[target_idx]
+				if target_is_empty(target) {
+					e.name = builtin_member_name(e.name)
+					e.pkg = ""
+				} else if mangled, member_ok := target.symbols[e.name]; member_ok {
+					e.name = mangled
+					e.pkg = ""
+				} else {
+					add_at_loc(ctx, loc, e.pos, "package '%s' has no member '%s'", e.pkg, e.name)
+					ctx.ok = false
+				}
+			} else {
+				add_at_loc(ctx, loc, e.pos, "unknown package '%s'", e.pkg)
+				ctx.ok = false
+			}
+		} else {
+			if mangled, ok := incremental_symbol_lookup(&ctx.incremental_rc^, e.name); ok {
+				e.name = mangled
+			}
+		}
+	}
+	for arg in e.args {
+		incremental_rewrite_expr(ctx, arg, loc)
+	}
+	incremental_rewrite_expr(ctx, e.left, loc)
+	incremental_rewrite_expr(ctx, e.right, loc)
+	incremental_rewrite_expr(ctx, e.low, loc)
+	incremental_rewrite_expr(ctx, e.high, loc)
+	if e.type_expr != nil {
+		// Reuse the normal type rewriter by constructing a temporary package view.
+		rewrite_type(ctx, 0, e.type_expr, loc)
+	}
+}
+
+@(private)
+incremental_mangle_file :: proc(ctx: ^Load_Context, f: ^ast.File) {
+	pkg := &ctx.packages[0]
+	lookup_decl :: proc(pkg2: ^Package, name: string, private_file: bool, fi2: int) -> (string, bool) {
+		if private_file {
+			v, ok := pkg2.symbols[scoped_symbol_key(name, fi2)]
+			return v, ok
+		}
+		v, ok := pkg2.symbols[name]
+		return v, ok
+	}
+	for &pd in f.procs {
+		if mangled, ok := lookup_decl(pkg, pd.name, pd.private_file, 0); ok { pd.name = mangled }
+	}
+	for &pgd in f.proc_groups {
+		if mangled, ok := lookup_decl(pkg, pgd.name, pgd.private_file, 0); ok { pgd.name = mangled }
+		for &member in pgd.members {
+			if mangled, ok := lookup_decl(pkg, member, false, 0); ok { member = mangled }
+		}
+	}
+	for &cd in f.consts {
+		if mangled, ok := lookup_decl(pkg, cd.name, cd.private_file, 0); ok { cd.name = mangled }
+	}
+	for &gd in f.globals {
+		if mangled, ok := lookup_decl(pkg, gd.name, gd.private_file, 0); ok { gd.name = mangled }
+	}
+	for &sd in f.structs {
+		if mangled, ok := lookup_decl(pkg, sd.name, sd.private_file, 0); ok { sd.name = mangled }
+	}
+	for &ed in f.enums {
+		if mangled, ok := lookup_decl(pkg, ed.name, ed.private_file, 0); ok { ed.name = mangled }
+	}
+	for &dd in f.distincts {
+		if mangled, ok := lookup_decl(pkg, dd.name, dd.private_file, 0); ok { dd.name = mangled }
+	}
+	for &ptd in f.proc_types {
+		if mangled, ok := lookup_decl(pkg, ptd.name, ptd.private_file, 0); ok { ptd.name = mangled }
+	}
+	for &ud in f.unions {
+		if mangled, ok := lookup_decl(pkg, ud.name, ud.private_file, 0); ok { ud.name = mangled }
+	}
+	for &bd in f.bit_sets {
+		if mangled, ok := lookup_decl(pkg, bd.name, bd.private_file, 0); ok { bd.name = mangled }
+	}
+	for &sd in f.simd_types {
+		if mangled, ok := lookup_decl(pkg, sd.name, sd.private_file, 0); ok { sd.name = mangled }
+	}
+}
+
+// Rewrites a freshly parsed main source file using the symbol tables captured
+// from the original package load. Used by the incremental compilation daemon.
+rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path: string, text: string, diags: ^diag.List) -> bool {
+	if rc == nil || f == nil || len(rc.packages) == 0 {
+		return true
+	}
+	tmp_ctx: Load_Context
+	tmp_ctx.diags = diags
+	tmp_ctx.ok = true
+	tmp_ctx.incremental_rc = rc
+	tmp_ctx.types_seen = make(map[^ast.Type_Expr]bool)
+	defer delete(tmp_ctx.types_seen)
+	tmp_ctx.packages = make([dynamic]Package, len(rc.packages))
+	for rp, i in rc.packages {
+		pkg := &tmp_ctx.packages[i]
+		pkg.symbols = rp.symbols
+		pkg.scoped_names = rp.scoped_names
+		pkg.path = "/base/builtin" if rp.is_empty else "/pkg"
+		if !rp.is_empty {
+			pkg.files = make([dynamic]^ast.File, 1)
+		}
+		if i == 0 {
+			pkg.aliases = rc.aliases
+		}
+	}
+	tmp_ctx.rewrite_file_idx = 0
+	loc := new(File_Loc)
+	loc.path = file_path
+	loc.text = text
+	defer {
+		delete(loc.path)
+		delete(loc.line_starts)
+		free(loc)
+	}
+	for &pd in f.procs {
+		for &param in pd.params {
+			if param.name != "" && param.name != "_" {
+				if mangled, ok := incremental_symbol_lookup(rc, param.name); ok {
+					param.name = mangled
+				}
+			}
+			if param.type_expr != nil { rewrite_type(&tmp_ctx, 0, param.type_expr, loc) }
+			if param.default_expr != nil { incremental_rewrite_expr(&tmp_ctx, param.default_expr, loc) }
+		}
+		if pd.return_type != nil { rewrite_type(&tmp_ctx, 0, pd.return_type, loc) }
+		for &ret in pd.returns {
+			if ret.type_expr != nil { rewrite_type(&tmp_ctx, 0, ret.type_expr, loc) }
+		}
+		for stmt in pd.body {
+			// Reuse rewrite_stmt by temporarily routing through it; it uses ctx.packages[0]
+			// and symbol_lookup, which reads the copied main package symbols.
+			rewrite_stmt(&tmp_ctx, 0, stmt, loc)
+		}
+	}
+	for &cd in f.consts {
+		if cd.expr != nil { incremental_rewrite_expr(&tmp_ctx, cd.expr, loc) }
+	}
+	for &gd in f.globals {
+		if gd.type_expr != nil { rewrite_type(&tmp_ctx, 0, gd.type_expr, loc) }
+		if gd.expr != nil { incremental_rewrite_expr(&tmp_ctx, gd.expr, loc) }
+	}
+	for &sd in f.structs {
+		for &field in sd.fields {
+			if field.type_expr != nil { rewrite_type(&tmp_ctx, 0, field.type_expr, loc) }
+		}
+		for def_sd in sd.poly_defaults {
+			if def_sd != nil { incremental_rewrite_expr(&tmp_ctx, def_sd, loc) }
+		}
+	}
+	for &ed in f.enums {
+		if ed.underlying != nil { rewrite_type(&tmp_ctx, 0, ed.underlying, loc) }
+		for &ef in ed.fields {
+			if ef.value != nil { incremental_rewrite_expr(&tmp_ctx, ef.value, loc) }
+		}
+	}
+	for &dd in f.distincts {
+		rewrite_type(&tmp_ctx, 0, dd.underlying, loc)
+	}
+	for &ptd in f.proc_types {
+		rewrite_type(&tmp_ctx, 0, ptd.type_expr, loc)
+	}
+	for &ud in f.unions {
+		for v in ud.variants {
+			rewrite_type(&tmp_ctx, 0, v, loc)
+		}
+	}
+	for &bd in f.bit_sets {
+		rewrite_type(&tmp_ctx, 0, bd.type_expr, loc)
+	}
+	for &sd in f.simd_types {
+		rewrite_type(&tmp_ctx, 0, sd.type_expr, loc)
+	}
+	incremental_mangle_file(&tmp_ctx, f)
+	return tmp_ctx.ok
 }
 
 Rewrite_Task :: struct {

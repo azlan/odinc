@@ -550,7 +550,8 @@ popcnt_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 
 // sub rsp, rax
 sub_rsp_rax :: proc(e: ^Emitter) {
-	append(&e.code, 0x48, 0x29, 0x04, 0x24)
+	// sub rsp, rax (REX.W 29 /r: r/m64=rsp, r64=rax)
+	append(&e.code, 0x48, 0x29, 0xC4)
 }
 
 // mov r64, rsp (register direct via 89 /r with rsp as source)

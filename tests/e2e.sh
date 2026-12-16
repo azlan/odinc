@@ -4921,11 +4921,29 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10b. Editing the main procedure body uses the incremental compiler server.
+sed -i 's/return dep.value() + 2/return dep.value() + 3/' "$INC_DIR/main.odin"
+if inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" >"$TMP/inc10b.out" 2>"$TMP/inc10b.err" &&
+   inc_run_exit "$INC_DIR/prog" 15 &&
+   grep -q "timings: incremental" "$TMP/inc10b.err" &&
+   ! grep -q "timings: sema" "$TMP/inc10b.err" &&
+   awk '/timings: total/ { if ($3 + 0 < 15.0) ok = 1 } END { exit !ok }' "$TMP/inc10b.err" &&
+   inc_build build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog" 2>"$TMP/inc10b_hit.err" &&
+   grep -q "timings: cache hit" "$TMP/inc10b_hit.err" &&
+   inc_run_exit "$INC_DIR/prog" 15; then
+	echo "ok   incremental_main_edit_reuses_semantic_state (<15 ms internal)"
+	pass=$((pass + 1))
+else
+	echo "FAIL incremental_main_edit_reuses_semantic_state" >&2
+	cat "$TMP/inc10b.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 10. ODINC_NO_CACHE=1 bypasses the manifest and content cache.
 if env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_nocache" >"$TMP/inc10.out" 2>"$TMP/inc10.err" &&
    ! grep -q "timings: cache hit" "$TMP/inc10.err" &&
    grep -q "timings: sema" "$TMP/inc10.err" &&
-   inc_run_exit "$INC_DIR/prog_nocache" 14; then
+   inc_run_exit "$INC_DIR/prog_nocache" 15; then
 	echo "ok   incremental_no_cache_bypass"
 	pass=$((pass + 1))
 else

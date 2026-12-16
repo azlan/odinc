@@ -122,6 +122,104 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	return true
 }
 
+@(private)
+emit_and_link :: proc(program: ^checked.Program, show_timings: bool) -> (image: []u8, ok: bool) {
+	has_foreign := false
+	for &pd in program.procs {
+		if pd.is_foreign {
+			has_foreign = true
+			break
+		}
+	}
+
+	module: x64.Emitted_Module
+	if !has_foreign {
+		module = x64.emit_module(program, true)
+		defer delete(module.text)
+		defer delete(module.rodata)
+		defer delete(module.data)
+		defer delete(module.symbols)
+		defer delete(module.relocations)
+
+		static_image, static_err := linker.link_static(linker.Static_Image{
+			text = module.text,
+			rodata = module.rodata,
+			data = module.data,
+			entry_offset = module.entry_offset,
+			relocations = module.relocations,
+		})
+		if static_err != .None {
+			fmt.eprintfln("odinc: static link failed: %v", static_err)
+			return nil, false
+		}
+		image = static_image
+	} else {
+		interp := find_interpreter()
+		if interp == "" {
+			fmt.eprintln("odinc: could not locate the x86-64 ELF dynamic interpreter")
+			return nil, false
+		}
+		t_emit0 := time.tick_now()
+		module = x64.emit_module(program, false)
+		if show_timings {
+			fmt.eprintfln("timings: emit %.1f ms", time.duration_milliseconds(time.tick_diff(t_emit0, time.tick_now())))
+		}
+		defer delete(module.text)
+		defer delete(module.rodata)
+		defer delete(module.data)
+		defer delete(module.symbols)
+		defer delete(module.relocations)
+
+		extra_libs: [dynamic]string
+		defer delete(extra_libs)
+		for spec in program.foreign_lib_specs {
+			lib := resolve_foreign_lib(spec)
+			if lib == "" || lib == "libc.so.6" {
+				continue
+			}
+			duplicate := false
+			for existing in extra_libs {
+				if existing == lib {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				append(&extra_libs, lib)
+			}
+		}
+		{
+			has_libm := false
+			for el in extra_libs {
+				if el == "libm.so.6" { has_libm = true }
+			}
+			if !has_libm {
+				append(&extra_libs, "libm.so.6")
+			}
+		}
+
+		t_link0 := time.tick_now()
+		dynamic_image, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
+			text = module.text,
+			rodata = module.rodata,
+			data = module.data,
+			entry_offset = module.entry_offset,
+			relocations = module.relocations,
+			interpreter = interp,
+			libraries = extra_libs[:],
+		})
+		if dynamic_err != .None {
+			fmt.eprintfln("odinc: dynamic link failed: %v", dynamic_err)
+			return nil, false
+		}
+		if show_timings {
+			fmt.eprintfln("timings: link %.1f ms", time.duration_milliseconds(time.tick_diff(t_link0, time.tick_now())))
+		}
+		image = dynamic_image
+	}
+	return image, true
+}
+
 // compile_and_link runs the frontend and then:
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
@@ -138,6 +236,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	cc.out_path = out_path
 	cc.show_timings = show_timings
 	cache_on := enable_cache && !cache_disabled()
+	abs_src := src_path
 	if cache_on {
 		cache_prepare_context(&cc, src_path, text, test_mode)
 		if cache_fast_hit(&cc) {
@@ -147,6 +246,23 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			}
 			return true
 		}
+		if a, a_err := os.get_absolute_path(src_path, context.allocator); a_err == nil && len(a) > 0 {
+			abs_src = a
+		}
+		inc_res, inc_msg := incremental_try_client(out_path, src_path, abs_src, test_mode, show_timings, cc.compiler_fp)
+		if inc_res == .Ok {
+			if len(inc_msg) > 0 {
+				fmt.eprint(inc_msg)
+			}
+			if show_timings {
+				fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
+			}
+			return true
+		}
+	}
+	inc_state: ^Incremental_State = nil
+	if cache_on {
+		inc_state = new(Incremental_State)
 	}
 	file: src.File
 	src.file_init(&file, src_path, text)
@@ -171,6 +287,10 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		return false
 	}
 
+	main_counts_before := Main_Counts{}
+	if cache_on {
+		main_counts_before = capture_main_counts(ast_file)
+	}
 	precheck: packages.Fingerprint_Precheck
 	if cache_on {
 		precheck.callback = cache_precheck
@@ -185,8 +305,12 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	if cache_on {
 		fp_ptr = &cc.key
 	}
+	rewrite_out: ^packages.Rewriting_Context = nil
+	if cache_on {
+		rewrite_out = &inc_state.rewriting
+	}
 	t_load0 := time.tick_now()
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr)
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out)
 	if cc.hit {
 		if cache_on {
 			cache_write_manifest(&cc, manifest_ptr)
@@ -248,7 +372,13 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 
 	t_sema0 := time.tick_now()
-	program, checked_ok := sema.check(ast_file, &diags, true, show_timings)
+	program: checked.Program
+	checked_ok: bool
+	if cache_on && inc_state != nil {
+		program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session)
+	} else {
+		program, checked_ok = sema.check(ast_file, &diags, true, show_timings)
+	}
 	if show_timings {
 		fmt.eprintfln("timings: sema %.1f ms", time.duration_milliseconds(time.tick_diff(t_sema0, time.tick_now())))
 	}
@@ -259,106 +389,18 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		}
 		return false
 	}
-
-	has_foreign := false
-	for &pd in program.procs {
-		if pd.is_foreign {
-			has_foreign = true
-			break
-		}
+	if cache_on && inc_state != nil {
+		incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
 	}
 
-	module: x64.Emitted_Module
-	image: []u8
-	link_err: linker.Link_Error = .None
-
-	if !has_foreign {
-		module = x64.emit_module(&program, true)
-		defer delete(module.text)
-		defer delete(module.rodata)
-		defer delete(module.data)
-		defer delete(module.symbols)
-		defer delete(module.relocations)
-
-		static_image, static_err := linker.link_static(linker.Static_Image{
-			text = module.text,
-			rodata = module.rodata,
-			data = module.data,
-			entry_offset = module.entry_offset,
-			relocations = module.relocations,
-		})
-		if static_err != .None {
-			fmt.eprintfln("odinc: static link failed: %v", static_err)
-			return false
-		}
-		image = static_image
-	} else {
-		interp := find_interpreter()
-		if interp == "" {
-			fmt.eprintln("odinc: could not locate the x86-64 ELF dynamic interpreter")
-			return false
-		}
-		t_emit0 := time.tick_now()
-		module = x64.emit_module(&program, false)
-		if show_timings {
-			fmt.eprintfln("timings: emit %.1f ms", time.duration_milliseconds(time.tick_diff(t_emit0, time.tick_now())))
-		}
-		defer delete(module.text)
-		defer delete(module.rodata)
-		defer delete(module.data)
-		defer delete(module.symbols)
-		defer delete(module.relocations)
-
-		extra_libs: [dynamic]string
-		defer delete(extra_libs)
-		for spec in program.foreign_lib_specs {
-			lib := resolve_foreign_lib(spec)
-			if lib == "" || lib == "libc.so.6" {
-				continue
-			}
-			duplicate := false
-			for existing in extra_libs {
-				if existing == lib {
-					duplicate = true
-					break
-				}
-			}
-			if !duplicate {
-				append(&extra_libs, lib)
-			}
-		}
-		{
-			has_libm := false
-			for el in extra_libs {
-				if el == "libm.so.6" { has_libm = true }
-			}
-			if !has_libm {
-				append(&extra_libs, "libm.so.6")
-			}
-		}
-
-		t_link0 := time.tick_now()
-		dynamic_image, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
-			text = module.text,
-			rodata = module.rodata,
-			data = module.data,
-			entry_offset = module.entry_offset,
-			relocations = module.relocations,
-			interpreter = interp,
-			libraries = extra_libs[:],
-		})
-		if dynamic_err != .None {
-			fmt.eprintfln("odinc: dynamic link failed: %v", dynamic_err)
-			return false
-		}
-		if show_timings {
-			fmt.eprintfln("timings: link %.1f ms", time.duration_milliseconds(time.tick_diff(t_link0, time.tick_now())))
-		}
-		link_err = .None
-		_ = link_err
-		image = dynamic_image
+	t_emit0 := time.tick_now()
+	image, emit_ok := emit_and_link(&program, show_timings)
+	if !emit_ok {
+		return false
 	}
-
+	if show_timings && emit_ok {
+		// emit_and_link reports its own emit/link timings when enabled.
+	}
 	defer delete(image)
 	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
 	t_wr0 := time.tick_now()
@@ -372,6 +414,9 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	if cache_on {
 		if cache_store(cc.key, image) {
 			cache_write_manifest(&cc, manifest_ptr)
+		}
+		if inc_state != nil {
+			incremental_spawn_server(inc_state)
 		}
 	}
 	if show_timings {

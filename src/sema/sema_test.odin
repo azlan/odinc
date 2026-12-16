@@ -364,7 +364,7 @@ main :: proc() -> int {
 	mixed_call := main_p.stmts[5].expr
 	testing.expect_value(t, len(mixed_call.args), 5)
 	testing.expect_value(t, mixed_call.args[1].type, types.INT)
-	testing.expect_value(t, mixed_call.args[3].type, types.I32)
+	testing.expect_value(t, mixed_call.args[3].type, types.RUNE)
 	testing.expect_value(t, mixed_call.args[4].type, types.BOOL)
 
 	many_call := main_p.stmts[6].expr
@@ -1929,7 +1929,7 @@ main :: proc() {}`, &diags)
 	testing.expect(t, bu >= 0 && rn >= 0 && un >= 0 && up >= 0)
 	if bu >= 0 && rn >= 0 && un >= 0 && up >= 0 {
 		testing.expect_value(t, program.globals[bu].type, types.U8)
-		testing.expect_value(t, program.globals[rn].type, types.I32)
+		testing.expect_value(t, program.globals[rn].type, types.RUNE)
 		testing.expect_value(t, program.globals[un].type, types.U64)
 		testing.expect_value(t, program.globals[up].type, types.U64)
 		testing.expect_value(t, program.globals[rn].int_value, ~u64(1))

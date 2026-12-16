@@ -35,6 +35,8 @@ U128 :: ID(25)
 QUAT64 :: ID(35)
 QUAT128 :: ID(36)
 QUAT256 :: ID(37)
+RUNE :: ID(38)
+F16 :: ID(39)
 FIRST_DYNAMIC :: ID(24)
 
 Kind :: enum { Invalid, Void, Int, Bool, CString, Pointer, Array, Struct, String, Slice, U8, F32, F64, I8, I16, I32, I64, U16, U32, U64, Multi_Pointer, Procedure, Typeid, Rawptr, Any, Union, Bit_Set, Complex64, Complex128, Simd, Dynamic, Context, Map, I128, U128, Quaternion64, Quaternion128, Quaternion256 }
@@ -59,6 +61,8 @@ Info :: struct {
 	owns_name: bool,
 	is_enum: bool,
 	is_distinct: bool,
+	is_rune: bool,
+	endian: u8,
 }
 
 Field :: struct {
@@ -246,6 +250,46 @@ table_init :: proc(t: ^Table) {
 	append(&t.infos, Info{kind = .Quaternion64, size = 16, align = 8, elem = F32, name = "quaternion64"})
 	append(&t.infos, Info{kind = .Quaternion128, size = 16, align = 4, elem = F32, name = "quaternion128"})
 	append(&t.infos, Info{kind = .Quaternion256, size = 32, align = 8, elem = F64, name = "quaternion256"})
+	append(&t.infos, Info{kind = .I32, size = 4, align = 4, elem = I32, name = "rune", is_rune = true})
+	register_named_type(t, "rune", RUNE)
+	append(&t.infos, Info{kind = .F32, size = 2, align = 2, elem = F32, name = "f16"})
+	register_named_type(t, "f16", F16)
+	add_endian_type :: proc(t2: ^Table, name: string, underlying: ID, endian: u8) {
+		uinfo := info_of(t2, underlying)
+		name_copy := make([]u8, len(name))
+		copy(name_copy, name)
+		owned_name := string(name_copy)
+		append(&t2.infos, Info{
+			kind = uinfo.kind,
+			size = uinfo.size,
+			align = uinfo.align,
+			elem = underlying,
+			name = owned_name,
+			owns_name = true,
+			endian = endian,
+		})
+		register_named_type(t2, owned_name, ID(len(t2.infos) - 1))
+	}
+	add_endian_type(t, "i16le", I16, 1)
+	add_endian_type(t, "u16le", U16, 1)
+	add_endian_type(t, "i32le", I32, 1)
+	add_endian_type(t, "u32le", U32, 1)
+	add_endian_type(t, "i64le", I64, 1)
+	add_endian_type(t, "u64le", U64, 1)
+	add_endian_type(t, "i128le", I128, 1)
+	add_endian_type(t, "u128le", U128, 1)
+	add_endian_type(t, "i16be", I16, 2)
+	add_endian_type(t, "u16be", U16, 2)
+	add_endian_type(t, "i32be", I32, 2)
+	add_endian_type(t, "u32be", U32, 2)
+	add_endian_type(t, "i64be", I64, 2)
+	add_endian_type(t, "u64be", U64, 2)
+	add_endian_type(t, "i128be", I128, 2)
+	add_endian_type(t, "u128be", U128, 2)
+	add_endian_type(t, "f32le", F32, 1)
+	add_endian_type(t, "f64le", F64, 1)
+	add_endian_type(t, "f32be", F32, 2)
+	add_endian_type(t, "f64be", F64, 2)
 	add_enum(t, "Error_Pos_Style", INT)
 	add_enum(t, "Odin_Optimization_Mode", INT)
 	add_enum(t, "Odin_Build_Mode", INT)
@@ -506,6 +550,10 @@ is_distinct :: proc(t: ^Table, id: ID) -> bool {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].is_distinct
 }
 
+is_rune :: proc(t: ^Table, id: ID) -> bool {
+	return id > 0 && id < ID(len(t.infos)) && t.infos[id].is_rune
+}
+
 add_distinct :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 	name_copy := make([]u8, len(name))
 	copy(name_copy, name)
@@ -520,6 +568,11 @@ add_distinct :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 		owns_name = true,
 		is_distinct = true,
 		proc_index = uinfo.proc_index,
+		key_elem = uinfo.key_elem,
+		map_entry = uinfo.map_entry,
+		array_len = uinfo.array_len,
+		struct_index = uinfo.struct_index,
+		union_index = uinfo.union_index,
 	})
 	_id := ID(len(t.infos) - 1)
 	register_named_type(t, owned_name, _id)

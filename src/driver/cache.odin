@@ -7,7 +7,7 @@ import "core:sys/linux"
 import "../packages"
 
 @(private)
-CACHE_FORMAT_VERSION :: "odinc-cache-v2"
+CACHE_FORMAT_VERSION :: "odinc-cache-v3"
 
 @(private)
 CACHE_HEADER_SIZE :: 32
@@ -19,6 +19,7 @@ MANIFEST_HEADER_SIZE :: 48
 Cache_Context :: struct {
 	out_path:     string,
 	show_timings: bool,
+	compiler_fp:  packages.Fingerprint,
 	context_key:  packages.Fingerprint,
 	main_hash:    packages.Fingerprint,
 	seed_fp:      packages.Fingerprint,
@@ -173,8 +174,8 @@ compiler_fingerprint :: proc() -> packages.Fingerprint {
 }
 
 @(private)
-cache_prepare_context :: proc(cc: ^Cache_Context, src_path, text: string, test_mode: bool) {
-	compiler_fp := compiler_fingerprint()
+cache_prepare_context_known :: proc(cc: ^Cache_Context, src_path, text: string, test_mode: bool, compiler_fp: packages.Fingerprint) {
+	cc.compiler_fp = compiler_fp
 	cc.context_key = compiler_fp
 	flag: [1]u8
 	flag[0] = 1 if test_mode else 0
@@ -193,6 +194,11 @@ cache_prepare_context :: proc(cc: ^Cache_Context, src_path, text: string, test_m
 	packages.fingerprint_add_bytes(&cc.seed_fp, flag[:])
 	packages.fingerprint_add_string(&cc.seed_fp, src_path)
 	packages.fingerprint_add_string(&cc.seed_fp, text)
+}
+
+@(private)
+cache_prepare_context :: proc(cc: ^Cache_Context, src_path, text: string, test_mode: bool) {
+	cache_prepare_context_known(cc, src_path, text, test_mode, compiler_fingerprint())
 }
 
 @(private)
@@ -477,8 +483,5 @@ manifest_write :: proc(context_key: packages.Fingerprint, content_key: packages.
 
 @(private)
 cache_write_manifest :: proc(cc: ^Cache_Context, paths: ^packages.Manifest_Paths) {
-	if len(paths.files) == 0 && len(paths.dirs) == 0 {
-		return
-	}
 	manifest_write(cc.context_key, cc.key, cc.main_hash, paths)
 }
