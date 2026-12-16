@@ -2495,7 +2495,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(nil_temp))
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info:
+	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave:
 		unreachable()
 	}
 }
@@ -3634,6 +3634,16 @@ emit_map_clear :: proc(p: ^Proc_Builder, map_expr: ^checked.Expr) {
 emit_swizzle_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
+	// Single-lane swizzles have scalar result type: load the lane directly.
+	if len(expr.indices) == 1 && !is_aggregate_type(p, expr.type) && len(expr.args) > 0 {
+		emit_expr(p, expr.args[0])
+		elem1_sz := types.size_of(tt, types.elem_of(tt, expr.args[0].type))
+		if expr.indices[0] != 0 && elem1_sz > 0 {
+			add_r64_imm32(e, .RAX, u32(expr.indices[0] * elem1_sz))
+		}
+		emit_load_at_rax(p, expr.type)
+		return
+	}
 	elem_size := types.size_of(tt, types.elem_of(tt, expr.type))
 	out_size := types.size_of(tt, expr.type)
 	is_shuffle := expr.kind == .Shuffle
@@ -5062,6 +5072,19 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 			if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
 		case .Min, .Max:
 			{
+				if is_signed_int_kind(elem_kind) {
+					#partial switch elem_kind {
+					case .I8:
+						movsx_r64_r8(e, .RAX, .RAX)
+						movsx_r64_r8(e, .RCX, .RCX)
+					case .I16:
+						movsx_r64_r16(e, .RAX, .RAX)
+						movsx_r64_r16(e, .RCX, .RCX)
+					case .I32:
+						movsxd_r64_r32(e, .RAX, .RAX)
+						movsxd_r64_r32(e, .RCX, .RCX)
+					}
+				}
 				cmp_r64_r64(e, .RAX, .RCX)
 				keep_l := new_label(p)
 				if op == .Min {
@@ -5768,6 +5791,19 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			} else {
 				simd_lane_load(e, elem_kind, .RAX, .R8, i32(off))
 				simd_lane_load(e, elem_kind, .RCX, .R9, i32(off))
+				if is_signed_int_kind(elem_kind) {
+					#partial switch elem_kind {
+					case .I8:
+						movsx_r64_r8(e, .RAX, .RAX)
+						movsx_r64_r8(e, .RCX, .RCX)
+					case .I16:
+						movsx_r64_r16(e, .RAX, .RAX)
+						movsx_r64_r16(e, .RCX, .RCX)
+					case .I32:
+						movsxd_r64_r32(e, .RAX, .RAX)
+						movsxd_r64_r32(e, .RCX, .RCX)
+					}
+				}
 				cmp_r64_r64(e, .RAX, .RCX)
 				signed := is_signed_int_kind(elem_kind)
 				cond: Condition
@@ -6714,6 +6750,22 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		temp_off := alloc_temp(p, udata.size)
 		emit_zero_bytes_at_rbp(p, -i32(temp_off), udata.size)
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		return
+	}
+	// Scalar to #simd conversion broadcasts the scalar into every lane.
+	if dst == .Simd && src != .Simd && (types.is_integer_kind(src) || src == .F16 || src == .F32 || src == .F64 || src == .Bool) {
+		emit_expr(p, expr.left)
+		if src == .F16 || src == .F32 || src == .F64 {
+			emit_float_bits_to_rax(e, src)
+		}
+		elem_b := types.elem_of(tt, expr.type)
+		lanes_b := types.info_of(tt, expr.type).array_len
+		esz_b := types.size_of(tt, elem_b)
+		buf_b := alloc_temp(p, lanes_b * esz_b)
+		for li_b in 0 ..< lanes_b {
+			simd_lane_store(e, esz_b, .RBP, -i32(buf_b) + i32(li_b * esz_b), .RAX)
+		}
+		lea_r64_m64(e, .RAX, .RBP, -i32(buf_b))
 		return
 	}
 	emit_expr(p, expr.left)
@@ -10787,6 +10839,12 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Simd_Round:
 		emit_simd_round(p, expr)
 
+	case .Simd_Deinterleave:
+		{
+			res_off_di := emit_multi_call_or_assert(p, expr)
+			emit_load_value_from_rbp(p, expr.type, -i32(res_off_di))
+		}
+
 	case .Fused_Mul_Add:
 		emit_fused_mul_add(p, expr)
 
@@ -11872,6 +11930,9 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 	if e.kind == .Overflow_Op {
 		return e.type if index == 0 else types.BOOL
 	}
+	if e.kind == .Simd_Deinterleave {
+		return types.add_simd(&p.m.program.types, types.elem_of(&p.m.program.types, e.left.type), types.info_of(&p.m.program.types, e.left.type).array_len / e.or_index)
+	}
 	if e.kind == .Type_Assert {
 		return e.type if index == 0 else types.BOOL
 	}
@@ -12113,6 +12174,37 @@ emit_multi_result_slot :: proc(p: ^Proc_Builder, call: ^checked.Expr, index: int
 }
 
 @(private)
+emit_deinterleave_multi :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
+	e := &p.m.e
+	tt := &p.m.program.types
+	n_di := call.or_index
+	elem_di := types.elem_of(tt, call.left.type)
+	elem_kind_di := types.kind_of(tt, elem_di)
+	esz_di := types.size_of(tt, elem_di)
+	lanes_di := types.info_of(tt, call.left.type).array_len
+	per_di := lanes_di / n_di
+	rets_di := make([dynamic]checked.Return_Info, 0, n_di)
+	defer delete(rets_di)
+	for _ in 0 ..< n_di {
+		append(&rets_di, checked.Return_Info{type = call.type, local = -1})
+	}
+	buf_di := alloc_temp(p, return_buffer_size(tt, rets_di[:]))
+	emit_expr(p, call.left)
+	src_temp_di := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(src_temp_di), .RAX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(src_temp_di))
+	cursor_di := 0
+	for g_di in 0 ..< n_di {
+		slot_di := return_slot_offset(tt, call.type, &cursor_di)
+		for j_di in 0 ..< per_di {
+			src_lane_di := g_di + j_di * n_di
+			simd_lane_load(e, elem_kind_di, .RAX, .RCX, i32(src_lane_di * esz_di))
+			simd_lane_store(e, esz_di, .RBP, -i32(buf_di) + i32(slot_di) + i32(j_di * esz_di), .RAX)
+		}
+	}
+	return buf_di
+}
+
 emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
 	if call.kind == .Append {
 		e := &p.m.e
@@ -12153,6 +12245,9 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 	}
 	if call.kind == .Overflow_Op {
 		return emit_overflow_multi(p, call)
+	}
+	if call.kind == .Simd_Deinterleave {
+		return emit_deinterleave_multi(p, call)
 	}
 	if call.kind == .New_Alloc {
 		e := &p.m.e
@@ -12293,6 +12388,9 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 		return true
 	}
 	if e.kind == .Overflow_Op {
+		return true
+	}
+	if e.kind == .Simd_Deinterleave {
 		return true
 	}
 	if e.kind == .Atomic && e.or_index == 6 {

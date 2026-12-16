@@ -6049,7 +6049,12 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 	}
 	if arg.kind == .Nil_Literal {
 		wk := types.kind_of(&c.program.types, want)
-		if wk == .Pointer || wk == .Multi_Pointer || wk == .Slice || wk == .String || wk == .CString || wk == .Procedure || wk == .Rawptr || wk == .Any {
+		if wk == .String || wk == .CString {
+			// nil prefers pointer-family parameters over string ones
+			// (e.g. save(nil, img) picks the buffer overload).
+			return 2
+		}
+		if wk == .Pointer || wk == .Multi_Pointer || wk == .Slice || wk == .Procedure || wk == .Rawptr || wk == .Any {
 			return 1
 		}
 		if wk == .Union {
@@ -6414,7 +6419,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 					bounds[i] = at
 					bound_ok = true
 				} else {
-					bound_ok = bounds[i] == at || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
+					bound_ok = bounds[i] == at || (at == types.INT && types.is_integer(&c.program.types, bounds[i])) || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
 				}
 				break
 			}
@@ -6467,7 +6472,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 					bounds[i] = at
 					return true
 				}
-				return bounds[i] == at || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
+				return bounds[i] == at || (at == types.INT && types.is_integer(&c.program.types, bounds[i])) || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
 			}
 		}
 		resolved, resolved_ok := resolve_type_expr(&c.program.types, te, c.diags, "parameter type")
@@ -6563,11 +6568,22 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 				return false
 			}
 		} else if te.array_len_name != "" {
-			scratch_d: diag.List
-			want_len, want_ok := resolve_array_len(&c.program.types, te, &scratch_d)
-			diag.destroy(&scratch_d)
-			if !want_ok || ainfo.array_len != want_len {
-				return false
+			// Plain-length poly reference (e.g. [N]T after [$N]T bound N).
+			bound_len_ib, bound_ok_ib := find_int_bound(int_bounds[:], fmt.aprintf("$%s", te.array_len_name))
+			if !bound_ok_ib {
+				bound_len_ib, bound_ok_ib = find_int_bound(int_bounds[:], te.array_len_name)
+			}
+			if bound_ok_ib {
+				if ainfo.array_len != bound_len_ib {
+					return false
+				}
+			} else {
+				scratch_d: diag.List
+				want_len, want_ok := resolve_array_len(&c.program.types, te, &scratch_d)
+				diag.destroy(&scratch_d)
+				if !want_ok || ainfo.array_len != want_len {
+					return false
+				}
 			}
 		} else if ainfo.array_len != te.array_len {
 			return false
@@ -7394,6 +7410,15 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 			c.ok = false
 			return nil
 		}
+		if types.is_simd(tt, left.type) && !types.is_simd(tt, right.type) {
+			if !simd_broadcast_coerce(c, right, left.type) {
+				coerce_expr(c, right, left.type)
+			}
+		} else if types.is_simd(tt, right.type) && !types.is_simd(tt, left.type) {
+			if !simd_broadcast_coerce(c, left, right.type) {
+				coerce_expr(c, left, right.type)
+			}
+		}
 		out := new_expr(c)
 		out.kind = .Binary
 		out.binary_op = bop
@@ -7401,6 +7426,57 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		out.left = left
 		out.right = right
 		out.type = left.type
+		return out
+	}
+	if name == "simd_clamp" {
+		if len(e.args) != 3 {
+			diag.add(c.diags, e.pos, "'simd_clamp' expects exactly 3 arguments, got %d", len(e.args))
+			c.ok = false
+			return nil
+		}
+		v := check_expr(c, e.args[0], false)
+		if v == nil {
+			c.ok = false
+			return nil
+		}
+		lo := check_expr(c, e.args[1], false)
+		if lo == nil {
+			c.ok = false
+			return nil
+		}
+		hi := check_expr(c, e.args[2], false)
+		if hi == nil {
+			c.ok = false
+			return nil
+		}
+		if !simd_broadcast_coerce(c, lo, v.type) {
+			if !coerce_expr(c, lo, v.type) {
+				diag.add(c.diags, e.args[1].pos, "'simd_clamp' min argument has type %s, expected %s", type_name(tt, lo.type), type_name(tt, v.type))
+				c.ok = false
+				return nil
+			}
+		}
+		if !simd_broadcast_coerce(c, hi, v.type) {
+			if !coerce_expr(c, hi, v.type) {
+				diag.add(c.diags, e.args[2].pos, "'simd_clamp' max argument has type %s, expected %s", type_name(tt, hi.type), type_name(tt, v.type))
+				c.ok = false
+				return nil
+			}
+		}
+		mx := new_expr(c)
+		mx.kind = .Binary
+		mx.binary_op = .Max
+		mx.pos = e.pos
+		mx.left = v
+		mx.right = lo
+		mx.type = v.type
+		out := new_expr(c)
+		out.kind = .Binary
+		out.binary_op = .Min
+		out.pos = e.pos
+		out.left = mx
+		out.right = hi
+		out.type = v.type
 		return out
 	}
 	if name == "simd_lanes_shift_left" || name == "simd_lanes_shift_right" || name == "simd_lanes_rotate_left" || name == "simd_lanes_rotate_right" || name == "simd_lanes_reverse" || name == "simd_odd_even" || name == "simd_interleave" {
@@ -7645,6 +7721,85 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		out.type = tid
 		out.int_value = u64(tid)
 		return out
+	case "simd_abs":
+		if len(e.args) != 1 {
+			diag.add(c.diags, e.pos, "'simd_abs' expects exactly 1 argument, got %d", len(e.args))
+			c.ok = false
+			return nil
+		}
+		v := check_expr(c, e.args[0], false)
+		if v == nil {
+			c.ok = false
+			return nil
+		}
+		zero_a := new_expr(c)
+		zero_a.kind = .Int_Literal
+		zero_a.pos = e.pos
+		zero_a.type = types.INT
+		zero_a.int_value = 0
+		simd_broadcast_coerce(c, zero_a, v.type)
+		lt_a := new_expr(c)
+		lt_a.kind = .Binary
+		lt_a.binary_op = .Lt
+		lt_a.pos = e.pos
+		lt_a.left = v
+		lt_a.right = zero_a
+		lt_a.type = v.type
+		neg_a := new_expr(c)
+		neg_a.kind = .Binary
+		neg_a.binary_op = .Sub
+		neg_a.pos = e.pos
+		neg_a.left = zero_a
+		neg_a.right = v
+		neg_a.type = v.type
+		out := new_expr(c)
+		out.kind = .Simd_Select
+		out.pos = e.pos
+		out.left = lt_a
+		out.args = make([]^checked.Expr, 2)
+		out.args[0] = neg_a
+		out.args[1] = v
+		out.type = v.type
+		return out
+	case "simd_deinterleave":
+		if len(e.args) != 2 {
+			diag.add(c.diags, e.pos, "'simd_deinterleave' expects exactly 2 arguments, got %d", len(e.args))
+			c.ok = false
+			return nil
+		}
+		v := check_expr(c, e.args[0], false)
+		if v == nil {
+			c.ok = false
+			return nil
+		}
+		n_di := 0
+		n_ok_di := false
+		if e.args[1].kind == .Int_Literal {
+			n_di = int(e.args[1].int_value)
+			n_ok_di = true
+		} else {
+			nv_di := check_expr(c, e.args[1], false)
+			if nv_di != nil {
+				if cv_di, cv_ok_di := checked_const_int_value(nv_di); cv_ok_di {
+					n_di = int(cv_di)
+					n_ok_di = true
+				}
+			}
+		}
+		lanes_di := types.info_of(tt, v.type).array_len
+		if !n_ok_di || n_di < 1 || lanes_di % n_di != 0 {
+			diag.add(c.diags, e.pos, "'simd_deinterleave' stride must divide the lane count")
+			c.ok = false
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Simd_Deinterleave
+		out.pos = e.pos
+		out.left = v
+		out.or_index = n_di
+		out.callee = -10
+		out.type = types.add_simd(tt, types.elem_of(tt, v.type), lanes_di / n_di)
+		return out
 	case "simd_select":
 		if len(e.args) != 3 {
 			diag.add(c.diags, e.pos, "'simd_select' expects exactly 3 arguments, got %d", len(e.args))
@@ -7732,11 +7887,22 @@ ast_multi_call_count :: proc(c: ^Checker, e: ^ast.Expr) -> int {
 	if e == nil || e.kind != .Call {
 		return 1
 	}
-	name := e.name
-	if name == "" && e.left != nil && e.left.kind == .Ident {
+	name := ""
+	if e.left != nil && e.left.kind == .Ident {
 		name = e.left.name
 	}
 	if name == "" {
+		name = e.name
+	}
+	if name == "" {
+		return 1
+	}
+	// Nested procedure values (locals) shadow package-level names.
+	if c != nil && c.procedure != nil && scopes_lookup(&c.scopes, name) >= 0 {
+		li_mc := scopes_lookup(&c.scopes, name)
+		if li_mc >= 0 && li_mc < len(c.procedure.locals) && types.kind_of(&c.program.types, c.procedure.locals[li_mc].type) == .Procedure {
+			return len(types.proc_data(&c.program.types, c.procedure.locals[li_mc].type).returns)
+		}
 		return 1
 	}
 	bn := call_base_name(name)
@@ -11645,15 +11811,17 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 	}
-	if types.kind_of(&c.program.types, want) == .Simd && (expr.kind == .Int_Literal || expr.kind == .Float_Literal || expr.kind == .Bool_Literal || expr.type == types.elem_of(&c.program.types, want)) {
+	if types.kind_of(&c.program.types, want) == .Simd && (expr.kind == .Int_Literal || expr.kind == .Float_Literal || expr.kind == .Bool_Literal || expr.type == types.elem_of(&c.program.types, want) || simd_scalar_can_broadcast(c, expr, types.elem_of(&c.program.types, want))) {
 		wi := types.info_of(&c.program.types, want)
 		if wi.array_len > 0 {
 			lanes := make([]^checked.Expr, wi.array_len)
 			for i in 0 ..< wi.array_len {
 				cp := new_expr(c)
 				cp^ = expr^
-				cp.type = wi.elem
-				if expr.kind == .Int_Literal { cp.type = wi.elem }
+				if cp.type != wi.elem && cp.kind != .Int_Literal && cp.kind != .Float_Literal && cp.kind != .Bool_Literal {
+					coerce_expr(c, cp, wi.elem)
+				}
+				cp.type = wi.elem if cp.kind == .Int_Literal || cp.kind == .Float_Literal || cp.kind == .Bool_Literal else cp.type
 				lanes[i] = cp
 			}
 			saved := expr^
@@ -12168,6 +12336,23 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 
 // Coerce a scalar operand (elem-typed value or numeric literal) to a
 // #simd type by broadcasting, matching Odin simd-scalar binary ops.
+simd_scalar_can_broadcast :: proc(c: ^Checker, ex: ^checked.Expr, elem: types.ID) -> bool {
+	if ex == nil || elem == types.INVALID {
+		return false
+	}
+	ek := types.kind_of(&c.program.types, ex.type)
+	kk := types.kind_of(&c.program.types, elem)
+	is_scalar :: proc(k: types.Kind) -> bool {
+		return types.is_integer_kind(k) || k == .F16 || k == .F32 || k == .F64 || k == .Bool
+	}
+	if !is_scalar(ek) || !is_scalar(kk) {
+		return false
+	}
+	probe := new_expr(c)
+	probe^ = ex^
+	return coerce_expr(c, probe, elem) && probe.type == elem
+}
+
 simd_broadcast_coerce :: proc(c: ^Checker, ex: ^checked.Expr, simd_ty: types.ID) -> bool {
 	if ex == nil || simd_ty == types.INVALID {
 		return false
@@ -13245,6 +13430,27 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		valid_cast_kind := proc(k: types.Kind) -> bool {
 			return types.is_integer_kind(k) || k == .Bool || (k == .F16 || k == .F32 || k == .F64) || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .String || k == .Slice
 		}
+		if tk == .Simd && ak != .Simd {
+			elem_tk := types.elem_of(&c.program.types, target)
+			if elem_tk != types.INVALID && (types.is_integer_kind(ak) || ak == .F16 || ak == .F32 || ak == .F64 || ak == .Bool) {
+				if operand.type != elem_tk {
+					conv_tk := new_expr(c)
+					conv_tk.kind = .Conversion
+					conv_tk.pos = e.pos
+					conv_tk.left = operand
+					conv_tk.type = elem_tk
+					operand = conv_tk
+				}
+				if simd_broadcast_coerce(c, operand, target) {
+					operand.pos = e.pos
+					return operand
+				}
+				if coerce_expr(c, operand, target) {
+					operand.pos = e.pos
+					return operand
+				}
+			}
+		}
 		if (ak == .Bool && (types.is_integer_kind(tk) || tk == .Bool)) || (tk == .Bool && types.is_integer_kind(ak)) {
 			out := new_expr(c)
 			out.kind = .Conversion
@@ -13415,6 +13621,24 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				result_type = else_e.type
 			} else if saved_exp_t != types.INVALID && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, saved_exp_t)) == .Union && coerce_expr(c, then_e, saved_exp_t) && coerce_expr(c, else_e, saved_exp_t) {
 				result_type = saved_exp_t
+			} else if (types.is_integer(&c.program.types, then_e.type) && (types.is_distinct(&c.program.types, else_e.type) || types.info_of(&c.program.types, else_e.type).endian != 0)) || (types.is_integer(&c.program.types, else_e.type) && (types.is_distinct(&c.program.types, then_e.type) || types.info_of(&c.program.types, then_e.type).endian != 0)) {
+				if types.is_distinct(&c.program.types, else_e.type) || types.info_of(&c.program.types, else_e.type).endian != 0 {
+					conv_te := new_expr(c)
+					conv_te.kind = .Conversion
+					conv_te.pos = then_e.pos
+					conv_te.left = then_e
+					conv_te.type = else_e.type
+					then_e = conv_te
+					result_type = else_e.type
+				} else {
+					conv_te2 := new_expr(c)
+					conv_te2.kind = .Conversion
+					conv_te2.pos = else_e.pos
+					conv_te2.left = else_e
+					conv_te2.type = then_e.type
+					else_e = conv_te2
+					result_type = then_e.type
+				}
 			} else if !coerce_expr(c, else_e, result_type) {
 				if !coerce_expr(c, then_e, else_e.type) {
 					diag.add(c.diags, e.pos, "ternary branches have mismatched types %s and %s", type_name(&c.program.types, then_e.type), type_name(&c.program.types, else_e.type))
@@ -13862,9 +14086,13 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		#partial switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo, .Rem, .Mod, .And, .Or, .Xor, .AndNot, .Eq, .Ne:
 			if (types.is_simd(&c.program.types, left.type) || types.kind_of(&c.program.types, left.type) == .Array) && left.type != right.type {
-				simd_broadcast_coerce(c, right, left.type)
+				if !simd_broadcast_coerce(c, right, left.type) {
+					coerce_expr(c, right, left.type)
+				}
 			} else if (types.is_simd(&c.program.types, right.type) || types.kind_of(&c.program.types, right.type) == .Array) && left.type != right.type {
-				simd_broadcast_coerce(c, left, right.type)
+				if !simd_broadcast_coerce(c, left, right.type) {
+					coerce_expr(c, left, right.type)
+				}
 			}
 		}
 		out := new_expr(c)
@@ -14798,7 +15026,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			}
 		}
 		if base_kind != .Array && base_kind != .Slice && base_kind != .String && base_kind != .Multi_Pointer && base_kind != .Dynamic && base_kind != .Simd {
-			diag.add(c.diags, e.pos, "indexing requires an array, slice, string, or multi-pointer, got %s", type_name(&c.program.types, base.type))
+diag.add(c.diags, e.pos, "indexing requires an array, slice, string, or multi-pointer, got %s", type_name(&c.program.types, base.type))
 			return nil
 		}
 		base_ib := strip_distinct_id(&c.program.types, base.type)
@@ -14978,8 +15206,10 @@ diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", 
 			if elem_type == types.INVALID {
 				elem_type = ca.type
 			} else if ca.type != elem_type {
+				if !(types.is_integer(&c.program.types, elem_type) && !types.is_enum(&c.program.types, elem_type) && coerce_expr(c, ca, elem_type)) {
 diag.add(c.diags, arg.pos, "set elements must have the same type, got %s and %s", type_name(&c.program.types, elem_type), type_name(&c.program.types, ca.type))
-				return nil
+					return nil
+				}
 			}
 			out.args[i] = ca
 		}
@@ -16729,7 +16959,25 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								if bounds[pi_skip] == types.INVALID { all_bound_skip = false }
 							}
 						}
-						if used_any_skip && all_bound_skip { skip_infer_lit = true }
+						if used_any_skip && all_bound_skip {
+							skip_infer_lit = true
+							// A skipped literal must still fit the bound type
+							// (e.g. 128 cannot fill a [4]u8 $T).
+							for pn_fit, pi_fit in tmpl.poly_names {
+								if type_expr_uses_poly(param.type_expr, []string{pn_fit}) {
+									bt_fit := bounds[pi_fit]
+									if checked_args[arg_cursor].kind == .Int_Literal {
+										if !types.is_integer(&c.program.types, bt_fit) || !int_literal_fits_type128(&c.program.types, checked_args[arg_cursor].int_value, checked_args[arg_cursor].int_hi, bt_fit) {
+											skip_infer_lit = false
+										}
+									} else if checked_args[arg_cursor].kind == .Float_Literal {
+										if !types.is_float(&c.program.types, bt_fit) {
+											skip_infer_lit = false
+										}
+									}
+								}
+							}
+						}
 					}
 					if !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds) {
 						// Literal args that conflict with an already-bound
@@ -17368,6 +17616,15 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			arg := check_expr(c, e.args[1], false)
 			if arg == nil {
 				return nil
+			}
+			// Ref loop variables (&p in for &p in slice) auto-deref to values.
+			if arg.kind == .Local && arg.local >= 0 && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref && types.kind_of(&c.program.types, arg.type) == .Pointer {
+				deref_tr := new_expr(c)
+				deref_tr.kind = .Deref
+				deref_tr.pos = arg.pos
+				deref_tr.left = arg
+				deref_tr.type = types.elem_of(&c.program.types, arg.type)
+				arg = deref_tr
 			}
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
@@ -18733,6 +18990,53 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.type = types.INT
 			return out
 		}
+		if callee_index < 0 && call_cb == "ptr_offset" {
+			if len(e.args) != 2 {
+				diag.add(c.diags, e.pos, "'ptr_offset' expects exactly 2 arguments, got %d", len(e.args))
+				return nil
+			}
+			pp := check_expr(c, e.args[0], false)
+			if pp == nil {
+				return nil
+			}
+			po := check_expr(c, e.args[1], false)
+			if po == nil {
+				return nil
+			}
+			pk := types.kind_of(&c.program.types, pp.type)
+			if pk != .Pointer && pk != .Multi_Pointer && pk != .Rawptr {
+				diag.add(c.diags, e.pos, "'ptr_offset' expects a pointer argument, got %s", type_name(&c.program.types, pp.type))
+				return nil
+			}
+			elem_sz_po := 1
+			if pk != .Rawptr {
+				elem_sz_po = types.size_of(&c.program.types, types.elem_of(&c.program.types, pp.type))
+			}
+			rhs_po := po
+			if elem_sz_po != 1 {
+				mul_po := new_expr(c)
+				mul_po.kind = .Binary
+				mul_po.binary_op = .Mul
+				mul_po.pos = e.pos
+				mul_po.left = po
+				sz_po := new_expr(c)
+				sz_po.kind = .Int_Literal
+				sz_po.pos = e.pos
+				sz_po.type = types.INT
+				sz_po.int_value = u64(elem_sz_po)
+				mul_po.right = sz_po
+				mul_po.type = types.INT
+				rhs_po = mul_po
+			}
+			out := new_expr(c)
+			out.kind = .Binary
+			out.binary_op = .Add
+			out.pos = e.pos
+			out.left = pp
+			out.right = rhs_po
+			out.type = pp.type
+			return out
+		}
 		if callee_index < 0 && call_cb == "cpu_relax" {
 			for ca_r in e.args {
 				_ = check_expr(c, ca_r, false)
@@ -18800,8 +19104,15 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			ak := types.kind_of(&c.program.types, arg.type)
 			res_type: types.ID = types.RAWPTR
 			#partial switch ak {
-			case .Slice, .String, .Dynamic:
+			case .Slice, .String, .Dynamic, .Multi_Pointer:
 				res_type = types.add_multi_pointer(&c.program.types, types.elem_of(&c.program.types, arg.type))
+			case .Pointer:
+				// Pointer to array/vector: raw_data yields [^]element.
+				pointee_rd := types.elem_of(&c.program.types, arg.type)
+				pk_rd := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, pointee_rd))
+				if pk_rd == .Array || pk_rd == .Simd || pk_rd == .Matrix {
+					res_type = types.add_multi_pointer(&c.program.types, types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, pointee_rd)))
+				}
 			case .Map:
 				res_type = types.RAWPTR
 			}
@@ -19843,6 +20154,14 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 						}
 					}
 				}
+				if target_kind_str == .Simd && arg_kind != .Simd {
+					if coerce_expr(c, arg, target_type) {
+						return arg
+					}
+					if simd_broadcast_coerce(c, arg, target_type) {
+						return arg
+					}
+				}
 				out := new_expr(c)
 				out.kind = .Conversion
 				out.type = target_type
@@ -20038,7 +20357,7 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 					targets[ai] = param_count + extra_count
 					extra_count += 1
 				} else {
-diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, param_count, len(e.args))
+				diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name, param_count, len(e.args))
 					return nil
 				}
 			}
@@ -20306,6 +20625,9 @@ call_return_count :: proc(c: ^Checker, e: ^checked.Expr) -> int {
 	if e.kind == .Overflow_Op {
 		return 2
 	}
+	if e.kind == .Simd_Deinterleave {
+		return e.or_index
+	}
 	if e.kind == .Atomic && e.or_index == 6 {
 		return 2
 	}
@@ -20349,6 +20671,9 @@ call_return_type_at :: proc(c: ^Checker, e: ^checked.Expr, index: int) -> types.
 	}
 	if e.kind == .Overflow_Op {
 		return e.type if index == 0 else types.BOOL
+	}
+	if e.kind == .Simd_Deinterleave {
+		return types.add_simd(&c.program.types, types.elem_of(&c.program.types, e.left.type), types.info_of(&c.program.types, e.left.type).array_len / e.or_index)
 	}
 	if e.kind == .Type_Assert {
 		return e.type if index == 0 else types.BOOL
@@ -20394,6 +20719,9 @@ multi_rhs_value_type :: proc(c: ^Checker, rhs: Multi_RHS, index: int) -> types.I
 		}
 		if rhs.return_types != nil {
 			return rhs.return_types[index]
+		}
+		if rhs.callee < 0 && len(rhs.exprs) > 0 {
+			return call_return_type_at(c, rhs.exprs[0], index)
 		}
 		return c.program.procs[rhs.callee].returns[index].type
 	}
@@ -20548,6 +20876,8 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 		} else if call_expr_mo.kind == .Type_Assert {
 			callee_field_mo = -2
 			assert_target_mo = call_expr_mo.type
+		} else if call_expr_mo.kind == .Simd_Deinterleave {
+			callee_field_mo = -10
 		} else if call_expr_mo.callee < 0 {
 			rt_types_mo = types.proc_data(&c.program.types, call_expr_mo.left.type).returns[:]
 		}
@@ -20600,6 +20930,8 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 			} else if checked_call.kind == .Type_Assert {
 				callee_field = -2
 				assert_target = checked_call.type
+			} else if checked_call.kind == .Simd_Deinterleave {
+				callee_field = -10
 			} else if checked_call.callee < 0 {
 				rt_types = types.proc_data(&c.program.types, checked_call.left.type).returns[:]
 			}
@@ -21288,10 +21620,9 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 			return s, true
 		}
 		saved_expected3 := c.expected_type
-		c.expected_type = lhs.type if (stmt.assign_op == .Set || types.kind_of(&c.program.types, lhs.type) == .Bit_Set) else types.INVALID
-		if stmt.assign_op == .Set {
-			convert_brace_literal(c, stmt.expr, lhs.type)
-		}
+		lk_exp3 := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type))
+		c.expected_type = lhs.type if (stmt.assign_op == .Set || lk_exp3 == .Bit_Set || lk_exp3 == .Array || lk_exp3 == .Simd || lk_exp3 == .Matrix || lk_exp3 == .Struct || lk_exp3 == .Dynamic || lk_exp3 == .Soa) else types.INVALID
+		convert_brace_literal(c, stmt.expr, lhs.type)
 		rhs := check_expr(c, stmt.expr, false)
 		c.expected_type = saved_expected3
 		if rhs == nil {
@@ -25077,7 +25408,26 @@ types.add_alias(&program.types, cd.name, tid)
 			continue
 		}
 		if len(ginfo.members) > 0 {
-			append(&proc_groups, ginfo)
+			// Overload groups may be declared in multiple files with the
+			// same name; merge their members (deduplicated).
+			merged_grp := false
+			for &eg in proc_groups {
+				if eg.name == ginfo.name {
+					for mnew in ginfo.members {
+						dup_m := false
+						for mold in eg.members {
+							if mold == mnew { dup_m = true; break }
+						}
+						if !dup_m { append(&eg.members, mnew) }
+					}
+					delete(ginfo.members)
+					merged_grp = true
+					break
+				}
+			}
+			if !merged_grp {
+				append(&proc_groups, ginfo)
+			}
 		} else {
 			delete(ginfo.members)
 		}
