@@ -5331,6 +5331,59 @@ main :: proc() {
 	fmt.println(n)
 }'
 
+build_and_run_output allocators_iterators_enums_and_brace_literals 0 $'4 true 1\ntrue true\ntrue true\n0  3  4  \ntrue false\n0 0\n0 0\n1 10' 'package main
+import "base:runtime"
+import "core:fmt"
+
+Counting :: struct {
+	backing: runtime.Allocator,
+	allocs:  int,
+	budget:  int,
+}
+counting_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	c := (^Counting)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		if c.allocs >= c.budget {
+			return nil, .Out_Of_Memory
+		}
+		c.allocs += 1
+	}
+	return c.backing.procedure(c.backing.data, mode, size, align, old, old_size, loc)
+}
+
+Color :: enum { Red, Green = 3, Blue }
+Pair :: struct { a, b: int }
+zero_pair :: proc(v: $T) -> T { _ = v; return T{} }
+next :: proc(i: ^int) -> (v: int, idx: int, err: int, ok: bool) {
+	v = i^
+	idx = i^ * 10
+	i^ += 1
+	return v, idx, 0, v < 2
+}
+
+main :: proc() {
+	c := Counting{backing = context.allocator, budget = 1}
+	alc := runtime.Allocator{counting_proc, &c}
+	s, err := make([]int, 4, alc)
+	fmt.println(len(s), err == nil, c.allocs)
+	c.budget = 0
+	s2, err2 := make([]int, 4, alc)
+	fmt.println(s2 == nil, err2 == .Out_Of_Memory)
+	p, err3 := new(int, alc)
+	fmt.println(p == nil, err3 == .Out_Of_Memory)
+	delete(s, alc)
+
+	for color in Color { fmt.print(int(color), " ") }
+	fmt.println()
+	b := [4]u8{1, 2, 3, 4}
+	fmt.println(b == {1, 2, 3, 4}, b == {0, 0, 0, 0})
+	pair := zero_pair(Pair{})
+	fmt.println(pair.a, pair.b)
+	i := 0
+	for v, idx in next(&i) { fmt.println(v, idx) }
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

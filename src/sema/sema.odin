@@ -1154,6 +1154,17 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		}
 		index := find_const(env, e.name)
 		if index < 0 {
+			if env.expected_type != types.INVALID && env.enums != nil {
+				exp_enum := env.expected_type
+				for types.is_distinct(env.tt, exp_enum) {
+					exp_enum = types.elem_of(env.tt, exp_enum)
+				}
+				if types.is_enum(env.tt, exp_enum) {
+					if mv_exp, ok_exp := find_enum_member(env.tt, env.enums, exp_enum, e.name); ok_exp {
+						return Const_Value{type = env.expected_type, int_value = mv_exp}, true
+					}
+				}
+			}
 			if env.enums != nil {
 				if env.enum_maps_ready {
 					if tid_em, ok_em := env.enum_member_types[e.name]; ok_em {
@@ -3000,6 +3011,9 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 		sid := types.find_named(env.tt, e.name)
 		if sid != types.INVALID {
 			return sid, true
+		}
+		if sid_sub, sub_ok := types.lookup_subst(env.tt, e.name); sub_ok {
+			return sid_sub, true
 		}
 		diag.add(env.diags, e.pos, "unknown struct type '%s'", e.name)
 		return types.INVALID, false
@@ -8991,6 +9005,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				return nil
 			}
 			c.expected_type = else_e.type
+			if e.right.kind == .Set_Literal {
+				convert_brace_literal(c, e.right, else_e.type)
+			}
 			then_e = check_expr(c, e.right, false)
 			c.expected_type = saved_exp_t
 			if then_e == nil {
@@ -9003,6 +9020,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			}
 			if e.low.kind == .Implicit_Selector || e.low.kind == .Set_Literal {
 				c.expected_type = then_e.type
+				if e.low.kind == .Set_Literal {
+					convert_brace_literal(c, e.low, then_e.type)
+				}
 			}
 			else_e = check_expr(c, e.low, false)
 			c.expected_type = saved_exp_t
@@ -9050,6 +9070,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				return nil
 			}
 			c.expected_type = right_pre.type
+			if e.left.kind == .Set_Literal {
+				convert_brace_literal(c, e.left, right_pre.type)
+			}
 			left = check_expr(c, e.left, false)
 			c.expected_type = saved_exp_bin0
 		} else {
@@ -9068,6 +9091,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		saved_exp_bin := c.expected_type
 		if e.right.kind == .Implicit_Selector || e.right.kind == .Set_Literal {
 			c.expected_type = left.type
+			if e.right.kind == .Set_Literal {
+				convert_brace_literal(c, e.right, left.type)
+			}
 		} else if types.is_integer(&c.program.types, left.type) {
 			c.expected_type = left.type
 		}
@@ -10029,6 +10055,11 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			struct_id = types.ANY
 		} else {
 			struct_id = types.find_named(&c.program.types, e.name)
+			if struct_id == types.INVALID {
+				if sid_sub, sub_ok := types.lookup_subst(&c.program.types, e.name); sub_ok {
+					struct_id = sid_sub
+				}
+			}
 		}
 		if struct_id != types.INVALID && len(e.args) == 0 && types.kind_of(&c.program.types, struct_id) != .Struct && types.kind_of(&c.program.types, struct_id) != .Bit_Set {
 			zout := new_expr(c)
@@ -11974,10 +12005,6 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				diag.add(c.diags, e.pos, "'make' expects a slice, dynamic array, or map type, got %s", type_name(&c.program.types, target))
 				return nil
 			}
-			if tk == .Map && len(e.args) != 1 && len(e.args) <= 2 {
-				diag.add(c.diags, e.pos, "'make' for a map takes no size arguments")
-				return nil
-			}
 			if tk == .Slice && len(e.args) < 2 {
 				diag.add(c.diags, e.pos, "'make' for a slice expects a length argument")
 				return nil
@@ -11989,22 +12016,58 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.or_index = 1
 			alloc_tid := types.find_by_suffix(&c.program.types, "$Allocator")
 			cl_tid := types.find_by_suffix(&c.program.types, "$Source_Code_Location")
+			alloc_checked_mk: ^checked.Expr = nil
 			slot := 0
 			for ai_mk in 1 ..< len(e.args) {
 				aname_mk := ""
 				if ai_mk < len(e.arg_names) {
 					aname_mk = e.arg_names[ai_mk]
 				}
+				if aname_mk == "allocator" {
+					saved_exp_mk := c.expected_type
+					if alloc_tid != types.INVALID {
+						c.expected_type = alloc_tid
+					}
+					val_alloc_mk := check_expr(c, e.args[ai_mk], false)
+					c.expected_type = saved_exp_mk
+					if val_alloc_mk == nil {
+						return nil
+					}
+					if val_alloc_mk.kind == .Nil_Literal && alloc_tid != types.INVALID {
+						val_alloc_mk.type = alloc_tid
+					}
+					alloc_checked_mk = val_alloc_mk
+					continue
+				}
 				val_mk := check_expr(c, e.args[ai_mk], false)
 				if val_mk == nil {
 					return nil
 				}
-				is_alloc_mk := aname_mk == "allocator" || (alloc_tid != types.INVALID && val_mk.type == alloc_tid) || strings_contains(types.name_of(&c.program.types, val_mk.type), "Allocator")
+				is_alloc_mk := (alloc_tid != types.INVALID && val_mk.type == alloc_tid) || (aname_mk == "allocator" && (alloc_tid == types.INVALID || val_mk.kind == .Nil_Literal))
 				is_loc_mk := aname_mk == "loc" || val_mk.type == types.CALLER_LOCATION || (cl_tid != types.INVALID && val_mk.type == cl_tid)
-				if is_alloc_mk || is_loc_mk {
+				if is_alloc_mk {
+					alloc_checked_mk = val_mk
 					continue
 				}
-				if aname_mk == "cap" {
+				if is_loc_mk {
+					continue
+				}
+				if aname_mk == "cap" || aname_mk == "capacity" {
+					if val_mk.type != types.INT {
+						if types.is_integer(&c.program.types, val_mk.type) {
+							saved_mk := val_mk^
+							boxed_mk := new_expr(c)
+							boxed_mk^ = saved_mk
+							val_mk.kind = .Conversion
+							val_mk.type = types.INT
+							val_mk.left = boxed_mk
+							val_mk.right = nil
+							val_mk.args = nil
+						} else {
+							diag.add(c.diags, e.args[ai_mk].pos, "'make' capacity must be 'int', got %s", type_name(&c.program.types, val_mk.type))
+							return nil
+						}
+					}
 					out.right = val_mk
 					slot = 2
 				} else {
@@ -12032,6 +12095,10 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 					}
 				}
 			}
+			if alloc_checked_mk != nil {
+				out.args = make([]^checked.Expr, 1)
+				out.args[0] = alloc_checked_mk
+			}
 			if tk == .Slice && out.left == nil {
 				diag.add(c.diags, e.pos, "'make' for a slice expects a length argument")
 				return nil
@@ -12058,78 +12125,93 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				diag.add(c.diags, e.pos, "'make_slice' expects a slice type, got %s", type_name(&c.program.types, target_ms))
 				return nil
 			}
-			len_arg: ^ast.Expr = nil
-			cap_arg: ^ast.Expr = nil
+			len_checked: ^checked.Expr = nil
+			cap_checked: ^checked.Expr = nil
+			alloc_checked_ms: ^checked.Expr = nil
+			alloc_tid_ms := types.find_by_suffix(&c.program.types, "$Allocator")
+			cl_tid_ms := types.find_by_suffix(&c.program.types, "$Source_Code_Location")
 			pos_index := 0
 			for a, ai in e.args[1:] {
 				aname_ms: string = ""
 				if ai + 1 < len(e.arg_names) {
 					aname_ms = e.arg_names[ai + 1]
 				}
-				if aname_ms == "len" {
-					len_arg = a
-				} else if aname_ms == "cap" {
-					cap_arg = a
-				} else if aname_ms == "allocator" || aname_ms == "loc" {
+				if aname_ms == "allocator" {
+					saved_exp_ms := c.expected_type
+					if alloc_tid_ms != types.INVALID {
+						c.expected_type = alloc_tid_ms
+					}
+					av_ms := check_expr(c, a, false)
+					c.expected_type = saved_exp_ms
+					if av_ms == nil {
+						return nil
+					}
+					if av_ms.kind == .Nil_Literal && alloc_tid_ms != types.INVALID {
+						av_ms.type = alloc_tid_ms
+					}
+					alloc_checked_ms = av_ms
 					continue
-				} else if pos_index == 0 {
-					len_arg = a
-					pos_index = 1
-				} else if pos_index == 1 {
-					cap_arg = a
-					pos_index = 2
-				} else {
-					diag.add(c.diags, a.pos, "too many arguments to 'make_slice'")
+				}
+				val_ms := check_expr(c, a, false)
+				if val_ms == nil {
 					return nil
+				}
+				is_alloc_ms := (alloc_tid_ms != types.INVALID && val_ms.type == alloc_tid_ms) || (aname_ms == "allocator" && (alloc_tid_ms == types.INVALID || val_ms.kind == .Nil_Literal))
+				is_loc_ms := aname_ms == "loc" || val_ms.type == types.CALLER_LOCATION || (cl_tid_ms != types.INVALID && val_ms.type == cl_tid_ms)
+				if is_alloc_ms {
+					alloc_checked_ms = val_ms
+					continue
+				}
+				if is_loc_ms {
+					continue
+				}
+				target_slot := 0
+				if aname_ms == "len" {
+					target_slot = 1
+				} else if aname_ms == "cap" {
+					target_slot = 2
+				} else {
+					if pos_index == 0 {
+						target_slot = 1
+						pos_index = 1
+					} else if pos_index == 1 {
+						target_slot = 2
+						pos_index = 2
+					} else {
+						diag.add(c.diags, a.pos, "too many arguments to 'make_slice'")
+						return nil
+					}
 				}
 				if aname_ms == "cap" {
 					pos_index = 2
 				}
-			}
-			if len_arg == nil {
-				diag.add(c.diags, e.pos, "'make_slice' expects a length argument")
-				return nil
-			}
-			len_checked := check_expr(c, len_arg, false)
-			if len_checked == nil {
-				return nil
-			}
-			if len_checked.type != types.INT {
-				if types.is_integer(&c.program.types, len_checked.type) {
-					saved_lc := len_checked^
-					boxed_lc := new_expr(c)
-					boxed_lc^ = saved_lc
-					len_checked.kind = .Conversion
-					len_checked.type = types.INT
-					len_checked.left = boxed_lc
-					len_checked.right = nil
-					len_checked.args = nil
-				} else {
-					diag.add(c.diags, len_arg.pos, "'make_slice' length must be 'int', got %s", type_name(&c.program.types, len_checked.type))
-					return nil
-				}
-			}
-			cap_checked: ^checked.Expr = nil
-			if cap_arg != nil {
-				cap_checked = check_expr(c, cap_arg, false)
-				if cap_checked == nil {
-					return nil
-				}
-				if cap_checked.type != types.INT {
-					if types.is_integer(&c.program.types, cap_checked.type) {
-						saved_cc := cap_checked^
-						boxed_cc := new_expr(c)
-						boxed_cc^ = saved_cc
-						cap_checked.kind = .Conversion
-						cap_checked.type = types.INT
-						cap_checked.left = boxed_cc
-						cap_checked.right = nil
-						cap_checked.args = nil
+				if val_ms.type != types.INT {
+					if types.is_integer(&c.program.types, val_ms.type) {
+						saved_ms := val_ms^
+						boxed_ms := new_expr(c)
+						boxed_ms^ = saved_ms
+						val_ms.kind = .Conversion
+						val_ms.type = types.INT
+						val_ms.left = boxed_ms
+						val_ms.right = nil
+						val_ms.args = nil
+					} else if target_slot == 1 {
+						diag.add(c.diags, a.pos, "'make_slice' length must be 'int', got %s", type_name(&c.program.types, val_ms.type))
+						return nil
 					} else {
-						diag.add(c.diags, cap_arg.pos, "'make_slice' capacity must be 'int', got %s", type_name(&c.program.types, cap_checked.type))
+						diag.add(c.diags, a.pos, "'make_slice' capacity must be 'int', got %s", type_name(&c.program.types, val_ms.type))
 						return nil
 					}
 				}
+				if target_slot == 1 {
+					len_checked = val_ms
+				} else {
+					cap_checked = val_ms
+				}
+			}
+			if len_checked == nil {
+				diag.add(c.diags, e.pos, "'make_slice' expects a length argument")
+				return nil
 			}
 			out := new_expr(c)
 			out.kind = .Make
@@ -12138,6 +12220,10 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.or_index = 1
 			out.left = len_checked
 			out.right = cap_checked
+			if alloc_checked_ms != nil {
+				out.args = make([]^checked.Expr, 1)
+				out.args[0] = alloc_checked_ms
+			}
 			return out
 		}
 		if callee_index < 0 && call_cb == "new" {
@@ -12145,26 +12231,61 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				diag.add(c.diags, e.pos, "'new' expects a type argument and optional allocator/location arguments, got %d", len(e.args))
 				return nil
 			}
-			for extra_new in e.args[1:] {
-				_ = check_expr(c, extra_new, false)
-			}
 			target, target_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "new")
 			if !target_ok {
 				return nil
+			}
+			alloc_tid_new := types.find_by_suffix(&c.program.types, "$Allocator")
+			cl_tid_new := types.find_by_suffix(&c.program.types, "$Source_Code_Location")
+			alloc_checked_new: ^checked.Expr = nil
+			for extra_new, nei in e.args[1:] {
+				aname_new := ""
+				if nei + 1 < len(e.arg_names) {
+					aname_new = e.arg_names[nei + 1]
+				}
+				if aname_new == "allocator" {
+					saved_exp_new := c.expected_type
+					if alloc_tid_new != types.INVALID {
+						c.expected_type = alloc_tid_new
+					}
+					av_new := check_expr(c, extra_new, false)
+					c.expected_type = saved_exp_new
+					if av_new == nil {
+						return nil
+					}
+					if av_new.kind == .Nil_Literal && alloc_tid_new != types.INVALID {
+						av_new.type = alloc_tid_new
+					}
+					alloc_checked_new = av_new
+					continue
+				}
+				val_new := check_expr(c, extra_new, false)
+				if val_new == nil {
+					return nil
+				}
+				is_alloc_new := (alloc_tid_new != types.INVALID && val_new.type == alloc_tid_new) || (aname_new == "allocator" && (alloc_tid_new == types.INVALID || val_new.kind == .Nil_Literal))
+				is_loc_new := aname_new == "loc" || val_new.type == types.CALLER_LOCATION || (cl_tid_new != types.INVALID && val_new.type == cl_tid_new)
+				if is_alloc_new {
+					alloc_checked_new = val_new
+				} else if !is_loc_new {
+					diag.add(c.diags, extra_new.pos, "unexpected argument to 'new'")
+					return nil
+				}
 			}
 			out := new_expr(c)
 			out.kind = .New_Alloc
 			out.type = types.add_pointer(&c.program.types, target)
 			out.pos = e.pos
+			if alloc_checked_new != nil {
+				out.args = make([]^checked.Expr, 1)
+				out.args[0] = alloc_checked_new
+			}
 			return out
 		}
 		if callee_index < 0 && (call_cb == "delete" || call_cb == "free") {
 			if len(e.args) < 1 || len(e.args) > 3 {
 				diag.add(c.diags, e.pos, "'%s' expects a pointer and optional allocator/location arguments, got %d", e.name, len(e.args))
 				return nil
-			}
-			for extra_f in e.args[1:] {
-				_ = check_expr(c, extra_f, false)
 			}
 			arg := check_expr(c, e.args[0], false)
 			if arg == nil {
@@ -12181,6 +12302,43 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				diag.add(c.diags, e.args[0].pos, "'%s' cannot be used with %s", e.name, type_name(&c.program.types, arg.type))
 				return nil
 			}
+			alloc_tid_fr := types.find_by_suffix(&c.program.types, "$Allocator")
+			cl_tid_fr := types.find_by_suffix(&c.program.types, "$Source_Code_Location")
+			alloc_checked_fr: ^checked.Expr = nil
+			for extra_f, fei in e.args[1:] {
+				aname_fr := ""
+				if fei + 1 < len(e.arg_names) {
+					aname_fr = e.arg_names[fei + 1]
+				}
+				if aname_fr == "allocator" {
+					saved_exp_fr := c.expected_type
+					if alloc_tid_fr != types.INVALID {
+						c.expected_type = alloc_tid_fr
+					}
+					av_fr := check_expr(c, extra_f, false)
+					c.expected_type = saved_exp_fr
+					if av_fr == nil {
+						return nil
+					}
+					if av_fr.kind == .Nil_Literal && alloc_tid_fr != types.INVALID {
+						av_fr.type = alloc_tid_fr
+					}
+					alloc_checked_fr = av_fr
+					continue
+				}
+				val_fr := check_expr(c, extra_f, false)
+				if val_fr == nil {
+					return nil
+				}
+				is_alloc_fr := (alloc_tid_fr != types.INVALID && val_fr.type == alloc_tid_fr) || (aname_fr == "allocator" && (alloc_tid_fr == types.INVALID || val_fr.kind == .Nil_Literal))
+				is_loc_fr := aname_fr == "loc" || val_fr.type == types.CALLER_LOCATION || (cl_tid_fr != types.INVALID && val_fr.type == cl_tid_fr)
+				if is_alloc_fr {
+					alloc_checked_fr = val_fr
+				} else if !is_loc_fr {
+					diag.add(c.diags, extra_f.pos, "unexpected argument to '%s'", call_cb)
+					return nil
+				}
+			}
 			out := new_expr(c)
 			out.kind = .Free
 			out.type = types.RAWPTR
@@ -12189,6 +12347,10 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			}
 			out.pos = e.pos
 			out.left = arg
+			if alloc_checked_fr != nil {
+				out.args = make([]^checked.Expr, 1)
+				out.args[0] = alloc_checked_fr
+			}
 			return out
 		}
 		if callee_index < 0 && call_cb == "delete_key" {
@@ -15499,6 +15661,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		call_checked: ^checked.Expr = nil
 		iter_is_string := false
 		probe_ty_outer: types.ID = types.INVALID
+		enum_probe_id: types.ID = types.INVALID
 		nret := 0
 		if stmt.expr.kind == .Call {
 			call_checked = check_expr_impl(c, stmt.expr, false, true)
@@ -15515,6 +15678,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		} else {
 			probe := check_expr(c, stmt.expr, false)
 			if probe != nil { probe_ty_outer = probe.type }
+			if probe != nil && probe.kind == .Int_Literal && probe.type == types.TYPEID {
+				enum_probe_id = types.ID(probe.int_value)
+			}
 			if probe != nil {
 				probe_ty_is := probe.type
 				if types.kind_of(&c.program.types, probe_ty_is) == .Pointer {
@@ -15577,6 +15743,99 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				return fs, true
 			}
 			nret = 1
+		}
+		// Enum type iteration: for v in Some_Enum iterates over the enum members.
+		if enum_probe_id != types.INVALID && types.is_enum(&c.program.types, enum_probe_id) {
+			enum_iter_id := enum_probe_id
+			ei_ptr := find_enum_info(c.enums, enum_iter_id)
+			if ei_ptr != nil {
+				arr_te_named := new(ast.Type_Expr)
+				arr_te_named.kind = .Named
+				arr_te_named.pos = pos
+				arr_te_named.name = type_name(&c.program.types, enum_iter_id)
+				arr_te := new(ast.Type_Expr)
+				arr_te.kind = .Array
+				arr_te.pos = pos
+				arr_te.elem = arr_te_named
+				arr_te.array_len = len(ei_ptr.members)
+				lit := new(ast.Expr)
+				lit.kind = .Array_Literal
+				lit.pos = pos
+				lit.type_expr = arr_te
+				lit.args = make([]^ast.Expr, len(ei_ptr.members))
+				for em, em_i in ei_ptr.members {
+					conv := new(ast.Expr)
+					conv.kind = .Call
+					conv.pos = pos
+					conv.name = arr_te_named.name
+					conv.args = make([]^ast.Expr, 1)
+					conv.args[0] = synth_int(em.value, pos)
+					lit.args[em_i] = conv
+				}
+				arr_name_e := synth_name("__enums_", counter)
+				arr_decl_e := synth_stmt(.Var_Decl, pos)
+				arr_decl_e.name = arr_name_e
+				arr_decl_e.name_pos = pos
+				arr_decl_e.expr = lit
+				idx_init_e := synth_stmt(.Var_Decl, pos)
+				idx_init_e.name = synth_name("__enidx_", counter)
+				idx_init_e.name_pos = pos
+				idx_init_e.expr = synth_int(0, pos)
+				idx_name_e := idx_init_e.name
+				cond_e := new(ast.Expr)
+				cond_e.kind = .Binary
+				cond_e.pos = pos
+				cond_e.binary_op = .Lt
+				cond_e.left = synth_ident(idx_name_e, pos)
+				len_e := new(ast.Expr)
+				len_e.kind = .Call
+				len_e.pos = pos
+				len_e.name = "len"
+				len_e.args = make([]^ast.Expr, 1)
+				len_e.args[0] = synth_ident(arr_name_e, pos)
+				cond_e.right = len_e
+				post_e := synth_stmt(.Assign, pos)
+				post_e.assign_op = .Add
+				post_e.lhs = synth_ident(idx_name_e, pos)
+				post_e.expr = synth_int(1, pos)
+				prepend_e := 1
+				if len(stmt.names) == 2 { prepend_e = 2 }
+				loop_body_e := make([]^ast.Stmt, prepend_e + 1)
+				lbi_e := 0
+				if len(stmt.names) == 2 {
+					index_decl_e := synth_stmt(.Var_Decl, stmt.name_positions[0])
+					index_decl_e.name = stmt.names[0]
+					index_decl_e.name_pos = stmt.name_positions[0]
+					index_decl_e.expr = synth_ident(idx_name_e, pos)
+					loop_body_e[lbi_e] = index_decl_e
+					lbi_e += 1
+				}
+				value_decl_e := synth_stmt(.Var_Decl, pos)
+				value_decl_e.name = stmt.names[len(stmt.names) - 1]
+				value_decl_e.name_pos = stmt.name_positions[len(stmt.names) - 1]
+				idx_expr_e := new(ast.Expr)
+				idx_expr_e.kind = .Index
+				idx_expr_e.pos = pos
+				idx_expr_e.left = synth_ident(arr_name_e, pos)
+				idx_expr_e.right = synth_ident(idx_name_e, pos)
+				value_decl_e.expr = idx_expr_e
+				loop_body_e[lbi_e] = value_decl_e
+				lbi_e += 1
+				inner_e := synth_stmt(.Block, pos)
+				inner_e.body = stmt.body
+				loop_body_e[lbi_e] = inner_e
+				loop_e := synth_stmt(.For, pos)
+				loop_e.label = stmt.label
+				loop_e.init = idx_init_e
+				loop_e.cond = cond_e
+				loop_e.post = post_e
+				loop_e.body = loop_body_e
+				blk_e := synth_stmt(.Block, pos)
+				blk_e.body = make([]^ast.Stmt, 2)
+				blk_e.body[0] = arr_decl_e
+				blk_e.body[1] = loop_e
+				return check_stmt(c, blk_e)
+			}
 		}
 		// Bit-set iteration desugar: for idx in 0..<nbits { if elem(idx) not_in set { continue } ... }
 		{
@@ -15681,55 +15940,54 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				return check_stmt(c, block_bs)
 			}
 		}
-		if nret == 2 || nret == 3 {
+		if nret >= 2 {
 			last_type := call_return_type_at(c, call_checked, nret - 1)
-			if last_type != types.BOOL {
-				diag.add(c.diags, stmt.pos, "iterator procedure must return a 'bool' ok result last")
-				return nil, false
+			if last_type == types.BOOL {
+				if len(stmt.names) > nret - 1 {
+					diag.add(c.diags, stmt.pos, "iterator returning %d value(s) supports at most %d loop variable(s)", nret, nret - 1)
+					return nil, false
+				}
+				ok_name := synth_name("__it_ok_", counter)
+				bind := synth_stmt(.Var_Decl, pos)
+				bind.names = make([]string, nret)
+				bind.name_positions = make([]int, nret)
+				for n in 0 ..< nret - 1 {
+					if n < len(stmt.names) {
+						bind.names[n] = stmt.names[n]
+						bind.name_positions[n] = stmt.name_positions[n]
+					} else {
+						bind.names[n] = synth_name("__it_val_", counter * 64 + n)
+						bind.name_positions[n] = pos
+					}
+				}
+				bind.names[nret - 1] = ok_name
+				bind.name_positions[nret - 1] = pos
+				bind.expr = stmt.expr
+				cond_expr := new(ast.Expr)
+				cond_expr.kind = .Unary
+				cond_expr.pos = pos
+				cond_expr.unary_op = .Not
+				cond_expr.left = synth_ident(ok_name, pos)
+				brk := synth_stmt(.Break, pos)
+				if_stmt := synth_stmt(.If, pos)
+				if_stmt.cond = cond_expr
+				if_body := make([]^ast.Stmt, 1)
+				if_body[0] = brk
+				if_stmt.body = if_body
+				loop_body := make([]^ast.Stmt, 3)
+				loop_body[0] = bind
+				loop_body[1] = if_stmt
+				inner_blk_it := synth_stmt(.Block, pos)
+				inner_blk_it.body = stmt.body
+				loop_body[2] = inner_blk_it
+				loop := synth_stmt(.For, pos)
+				loop.label = stmt.label
+				loop.body = loop_body
+				block := synth_stmt(.Block, pos)
+				block.body = make([]^ast.Stmt, 1)
+				block.body[0] = loop
+				return check_stmt(c, block)
 			}
-			if nret == 2 && len(stmt.names) != 1 {
-				diag.add(c.diags, stmt.pos, "iterator returning 2 values requires a single loop variable")
-				return nil, false
-			}
-			if nret == 3 && len(stmt.names) != 2 {
-				diag.add(c.diags, stmt.pos, "iterator returning 3 values requires two loop variables")
-				return nil, false
-			}
-			ok_name := synth_name("__it_ok_", counter)
-			bind := synth_stmt(.Var_Decl, pos)
-			bind.names = make([]string, len(stmt.names) + 1)
-			bind.name_positions = make([]int, len(stmt.names) + 1)
-			for n, i in stmt.names {
-				bind.names[i] = n
-				bind.name_positions[i] = stmt.name_positions[i]
-			}
-			bind.names[len(stmt.names)] = ok_name
-			bind.name_positions[len(stmt.names)] = pos
-			bind.expr = stmt.expr
-			cond_expr := new(ast.Expr)
-			cond_expr.kind = .Unary
-			cond_expr.pos = pos
-			cond_expr.unary_op = .Not
-			cond_expr.left = synth_ident(ok_name, pos)
-			brk := synth_stmt(.Break, pos)
-			if_stmt := synth_stmt(.If, pos)
-			if_stmt.cond = cond_expr
-			if_body := make([]^ast.Stmt, 1)
-			if_body[0] = brk
-			if_stmt.body = if_body
-			loop_body := make([]^ast.Stmt, 3)
-			loop_body[0] = bind
-			loop_body[1] = if_stmt
-			inner_blk_it := synth_stmt(.Block, pos)
-			inner_blk_it.body = stmt.body
-			loop_body[2] = inner_blk_it
-			loop := synth_stmt(.For, pos)
-			loop.label = stmt.label
-			loop.body = loop_body
-			block := synth_stmt(.Block, pos)
-			block.body = make([]^ast.Stmt, 1)
-			block.body[0] = loop
-			return check_stmt(c, block)
 		}
 		if nret == 1 {
 			iter_name := synth_name("__iter_", counter)
@@ -17547,7 +17805,10 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			if ef.value != nil {
 				append(&enum_infos, ei)
+				saved_exp_enum := const_env.expected_type
+				const_env.expected_type = enum_ids[i]
 				cv, cv_ok := const_eval_expr(&const_env, ef.value, false)
+				const_env.expected_type = saved_exp_enum
 				resize(&enum_infos, len(enum_infos) - 1)
 				if !cv_ok {
 					valid = false
