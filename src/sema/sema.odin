@@ -17582,16 +17582,16 @@ Session :: struct {
 	reachable_only: bool,
 }
 
-check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies)
+check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out)
 }
 
 check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, session, false)
+	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil)
 }
 
 @(private)
-check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false) -> (program: checked.Program, ok: bool) {
+check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil) -> (program: checked.Program, ok: bool) {
 	if file.package_name != "main" {
 		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
 		return {}, false
@@ -19261,8 +19261,10 @@ types.add_alias(&program.types, cd.name, tid)
 		if proc_index_of_apd[i] < 0 {
 			continue
 		}
-		if skip_imported_bodies && len(apd.name) >= 5 && apd.name[:5] == "__pkg" && apd.deferred_kind == .None {
-			continue
+		if skip_imported_bodies && apd.is_stdlib && apd.deferred_kind == .None {
+			if validated_stdlib == nil || validated_stdlib[apd.name] {
+				continue
+			}
 		}
 		c.procedure = &program.procs[proc_index_of_apd[i]]
 		delete(c.alias_templates)
@@ -19339,6 +19341,9 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		if !c.ok {
 			valid = false
+		}
+		if checked_stdlib_out != nil && apd.is_stdlib {
+			append(checked_stdlib_out, apd.name)
 		}
 		if proc_index_of_apd[i] >= 0 && proc_index_of_apd[i] < len(program.procs) {
 			reach_collect_stmts(program.procs[proc_index_of_apd[i]].stmts[:], &reach)

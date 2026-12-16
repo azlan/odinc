@@ -243,6 +243,7 @@ Proc :: struct {
 	is_asm: bool,
 	enclosing_poly_names: []string,
 	private_file: bool,
+	is_stdlib: bool,
 	asm_body: string,
 	asm_ins: []Asm_Map,
 	asm_outs: []Asm_Map,

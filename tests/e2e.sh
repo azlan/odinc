@@ -2714,6 +2714,72 @@ else
 	pass=$((pass + 1))
 fi
 
+# Local imported package bodies are checked (the check-mode stdlib body skip
+# must not hide user package errors), and the validation cache invalidates when
+# the imported package changes.
+CHECK_LOCAL_DIR="$TMP/check_local_proj"
+CHECK_LOCAL_CACHE="$TMP/check_local_cache"
+mkdir -p "$CHECK_LOCAL_DIR/dep"
+cat > "$CHECK_LOCAL_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+main :: proc() { _ = dep.broken() }
+EOF
+cat > "$CHECK_LOCAL_DIR/dep/dep.odin" <<'EOF'
+package dep
+broken :: proc() -> int { return missing_identifier }
+EOF
+if env ODINC_NO_CACHE=1 "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_bad.out" 2>"$TMP/check_local_bad.err"; then
+	echo "FAIL check_local_import_body_rejects: expected failure" >&2
+	fail=$((fail + 1))
+elif ! grep -q "missing_identifier" "$TMP/check_local_bad.err"; then
+	echo "FAIL check_local_import_body_rejects: missing diagnostic" >&2
+	cat "$TMP/check_local_bad.err" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   check_local_import_body_rejects"
+	pass=$((pass + 1))
+fi
+cat > "$CHECK_LOCAL_DIR/dep/dep.odin" <<'EOF'
+package dep
+broken :: proc() -> int { return 7 }
+EOF
+if env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_ok.out" 2>"$TMP/check_local_ok.err" &&
+   env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_ok2.out" 2>"$TMP/check_local_ok2.err" &&
+   find "$CHECK_LOCAL_CACHE" -name '*.val' | grep -q .; then
+	sed -i 's/return 7/return missing_identifier_again/' "$CHECK_LOCAL_DIR/dep/dep.odin"
+	if env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_LOCAL_CACHE" "$ODIN_BIN" check "$CHECK_LOCAL_DIR/main.odin" >"$TMP/check_local_inv.out" 2>"$TMP/check_local_inv.err"; then
+		echo "FAIL check_cache_invalidates_local_dependency: expected failure" >&2
+		fail=$((fail + 1))
+	elif ! grep -q "missing_identifier_again" "$TMP/check_local_inv.err"; then
+		echo "FAIL check_cache_invalidates_local_dependency: missing diagnostic" >&2
+		cat "$TMP/check_local_inv.err" >&2
+		fail=$((fail + 1))
+	else
+		echo "ok   check_cache_invalidates_local_dependency"
+		pass=$((pass + 1))
+	fi
+else
+	echo "FAIL check_cache_invalidates_local_dependency: initial cached checks failed" >&2
+	cat "$TMP/check_local_ok.err" >&2
+	cat "$TMP/check_local_ok2.err" >&2
+	fail=$((fail + 1))
+fi
+
+# Full cached check validates reachable stdlib bodies once and stores a stamp.
+CHECK_STDLIB_CACHE="$TMP/check_stdlib_cache"
+if env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_STDLIB_CACHE" "$ODIN_BIN" check "$ROOT/tests/src/bst.odin" >"$TMP/check_stdlib_first.out" 2>"$TMP/check_stdlib_first.err" &&
+   find "$CHECK_STDLIB_CACHE" -name '*.val' | grep -q . &&
+   env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CHECK_STDLIB_CACHE" "$ODIN_BIN" check "$ROOT/tests/src/bst.odin" >"$TMP/check_stdlib_second.out" 2>"$TMP/check_stdlib_second.err"; then
+	echo "ok   check_stdlib_validation_cache"
+	pass=$((pass + 1))
+else
+	echo "FAIL check_stdlib_validation_cache" >&2
+	cat "$TMP/check_stdlib_first.err" >&2
+	cat "$TMP/check_stdlib_second.err" >&2
+	fail=$((fail + 1))
+fi
+
 build_and_run transmute_builtin 42 'package main
 main :: proc() -> int {
 	a := transmute(int, 1.0)

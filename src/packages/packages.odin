@@ -208,6 +208,7 @@ Package :: struct {
 	defined_names:     map[string]bool,
 	import_parent_loc: ^File_Loc,
 	import_parent_pos: int,
+	is_stdlib: bool,
 }
 
 @(private)
@@ -1449,6 +1450,7 @@ discover_import :: proc(ctx: ^Load_Context, parent_idx: int, import_path: string
 	append(&ctx.packages, Package{
 		path  = key_copy,
 		dir   = dir_copy,
+		is_stdlib = cacheable,
 		files = nil,
 		state = .InProgress,
 	})
@@ -1590,6 +1592,11 @@ merge_pending_packages :: proc(ctx: ^Load_Context) -> bool {
 				cleanup_pending_after(ctx, pi, fi + 1)
 				ctx.packages[pi].state = .Failed
 				return false
+			}
+			if ctx.packages[pi].is_stdlib {
+				for &parsed_proc in parsed.procs {
+					parsed_proc.is_stdlib = true
+				}
 			}
 			append(&ctx.packages[pi].files, parsed)
 			ctx.file_locs[parsed] = pf.loc

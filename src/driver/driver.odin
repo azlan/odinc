@@ -102,7 +102,13 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 		return false
 	}
 
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings)
+	cache_on := !cache_disabled()
+	imports_fp := packages.Fingerprint{}
+	fp_ptr: ^packages.Fingerprint = nil
+	if cache_on {
+		fp_ptr = &imports_fp
+	}
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, packages.Fingerprint_Precheck{}, packages.Fingerprint{}, fp_ptr)
 	if !loaded_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -111,13 +117,79 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 		return false
 	}
 
-	program, checked_ok := sema.check(ast_file, &diags, true, show_timings, true)
+	validated_stdlib := make(map[string]bool)
+	defer delete(validated_stdlib)
+	checked_stdlib := make([dynamic]string)
+	defer delete(checked_stdlib)
+	validation_loaded := false
+	validation_path := ""
+	if cache_on {
+		compiler_fp := compiler_fingerprint()
+		validation_key := packages.combine_fingerprints(compiler_fp, loaded.imports_fp)
+		validation_path = keyed_path(cache_dir(), validation_key, ".val")
+		if data, read_err := os.read_entire_file(validation_path, context.allocator); read_err == nil {
+			prefix := "odinc-check-v1\n"
+			if len(data) >= len(prefix) && string(data[:len(prefix)]) == prefix {
+				validation_loaded = true
+				body := data[len(prefix):]
+				start := 0
+				for i in 0 ..= len(body) {
+					if i == len(body) || body[i] == '\n' {
+						if i > start {
+							validated_stdlib[string(body[start:i])] = true
+						}
+						start = i + 1
+					}
+				}
+			}
+			delete(data)
+		}
+	}
+
+	// In no-cache mode we keep check fast by skipping already-validated stdlib
+	// bodies, while still checking user/local imported package bodies. With the
+	// cache enabled, the first check validates all reachable stdlib bodies and
+	// records them in a validation stamp; subsequent checks skip only those
+	// validated procedures and check any newly reachable ones.
+	skip_stdlib_bodies := true
+	if cache_on && !validation_loaded {
+		skip_stdlib_bodies = false
+	}
+	program, checked_ok := sema.check(ast_file, &diags, true, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib)
 	if !checked_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
 			fmt.eprintln("odinc: semantic check failed without a diagnostic")
 		}
 		return false
+	}
+	if cache_on {
+		changed := !validation_loaded
+		for name in checked_stdlib {
+			if !validated_stdlib[name] {
+				validated_stdlib[name] = true
+				changed = true
+			}
+		}
+		if changed {
+			os.make_directory_all(cache_dir())
+			prefix := "odinc-check-v1\n"
+			count := len(prefix)
+			for name in validated_stdlib {
+				count += len(name) + 1
+			}
+			buf := make([]u8, count)
+			copy(buf, prefix)
+			pos := len(prefix)
+			for name in validated_stdlib {
+				copy(buf[pos:], name)
+				pos += len(name)
+				buf[pos] = '\n'
+				pos += 1
+			}
+			_ = os.write_entire_file(validation_path, buf[:], os.Permissions_Read_All + {.Write_User})
+			delete(buf)
+		}
 	}
 	return true
 }
