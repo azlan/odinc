@@ -2892,6 +2892,32 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 
 	case .Set_Literal:
 		{
+			// Brace literals against aggregate expected types (slice/array/
+			// struct fields) are aggregate literals, not bit_sets.
+			if env.expected_type != types.INVALID {
+				ek_sl2 := types.kind_of(env.tt, strip_distinct_id(env.tt, env.expected_type))
+				if ek_sl2 == .Slice || ek_sl2 == .Array || ek_sl2 == .Struct || ek_sl2 == .Matrix || ek_sl2 == .Soa {
+					target_sl2 := env.expected_type
+					if ek_sl2 == .Slice {
+						target_sl2 = types.add_array(env.tt, types.elem_of(env.tt, strip_distinct_id(env.tt, env.expected_type)), len(e.args))
+					}
+					buf_sl2 := make([]u8, types.size_of(env.tt, target_sl2))
+					inits_sl2: [dynamic]checked.Global_Init
+					if const_eval_aggregate_into(env, e, target_sl2, buf_sl2, 0, &inits_sl2) {
+						for &ni_sl2 in inits_sl2 {
+							if ni_sl2.bytes != nil { delete(ni_sl2.bytes) }
+						}
+						delete(inits_sl2)
+						return Const_Value{type = env.expected_type, bytes = buf_sl2}, true
+					}
+					for &ni_sl3 in inits_sl2 {
+						if ni_sl3.bytes != nil { delete(ni_sl3.bytes) }
+					}
+					delete(inits_sl2)
+					delete(buf_sl2)
+					return {}, false
+				}
+			}
 			elem_type := types.INVALID
 			expected_elem := types.INVALID
 			expected_bs_id: types.ID = types.INVALID
@@ -4978,7 +5004,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			}
 		}
 		if len(e.args) > info.array_len && !has_symbolic {
-			diag.add(env.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, info.array_len, len(e.args))
+						diag.add(env.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, info.array_len, len(e.args))
 			return false
 		}
 		if len(e.args) < info.array_len && e.arg_names == nil && !has_symbolic && len(e.args) > 0 {
@@ -5249,6 +5275,38 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	case .Slice:
 		expected_base_sl := strip_distinct_id(env.tt, expected)
 		sl_info := types.info_of(env.tt, expected_base_sl)
+		if e.kind == .Load {
+			load_val, load_ok := const_eval_expr(env, e, false)
+			if !load_ok || load_val.bytes == nil {
+				return false
+			}
+			if env.program != nil {
+				arr_t_ld := types.add_array(env.tt, sl_info.elem, len(load_val.bytes))
+				backing_gi_ld := len(env.program.globals)
+				append(&env.program.globals, checked.Global{
+					name = fmt.aprintf("__slice_data_%d", backing_gi_ld),
+					type = arr_t_ld,
+					aggregate_bytes = load_val.bytes,
+				})
+				append(inits, checked.Global_Init{
+					kind = .Slice,
+					offset = base,
+					target = backing_gi_ld,
+					target_offset = 0,
+					length = len(load_val.bytes),
+				})
+				return true
+			}
+			bytes_out_ld := make([]u8, len(load_val.bytes))
+			copy(bytes_out_ld, load_val.bytes)
+			append(inits, checked.Global_Init{
+				kind = .Slice_Literal,
+				offset = base,
+				bytes = bytes_out_ld,
+				length = len(load_val.bytes),
+			})
+			return true
+		}
 		if e.kind == .Array_Literal || e.kind == .Set_Literal {
 			count := len(e.args)
 			arr_t := types.add_array(env.tt, sl_info.elem, count)
@@ -10474,6 +10532,8 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		return types.add_slice(tt, elem), true
 	}
 	if id, found := type_id_from_name(tt, te.name); found {
+		if te.name == "__pkg32$__m256i" || te.name == "__m256i" {
+			}
 		return id, true
 	}
 	diag.add(diags, te.pos, "unsupported %s '%s'", label, te.name)
@@ -11989,6 +12049,11 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			} else if pass_u == 1 && expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(tt, variant) && int_literal_fits_type(tt, expr.int_value, variant) {
 				expr.type = variant
 				matched = true
+			} else if pass_u == 1 && is_const_int_expr(expr) && types.is_integer(tt, variant) {
+				if cv_u, cv_ok_u := checked_const_int_value(expr); cv_ok_u && const_int_value_fits(tt, cv_u, variant) {
+					expr.type = variant
+					matched = true
+				}
 			} else if pass_u == 1 && expr.kind == .Float_Literal && types.is_float(tt, variant) {
 				expr.type = variant
 				matched = true
@@ -14876,6 +14941,18 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 		return out
 
 	case .Struct_Literal:
+		if e.type_expr == nil && c.expected_type != types.INVALID {
+			ek_sc := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type))
+			if ek_sc == .Array || ek_sc == .Simd || ek_sc == .Slice || ek_sc == .Soa {
+				copy_sc := new(ast.Expr)
+				copy_sc^ = e^
+				copy_sc.kind = .Array_Literal
+				saved_exp_sc2 := c.expected_type
+				out_sc := check_expr_impl(c, copy_sc, allow_i64_min_magnitude, allow_multi)
+				c.expected_type = saved_exp_sc2
+				return out_sc
+			}
+		}
 		struct_id := types.INVALID
 		if e.type_expr != nil {
 			sid, sid_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "struct type")
@@ -14894,6 +14971,8 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 					struct_id = sid_sub
 				}
 			}
+		}
+		if strings.contains(e.name, "m256") {
 		}
 		if struct_id != types.INVALID && types.kind_of(&c.program.types, struct_id) == .Map {
 			base_map_sl := strip_distinct_id(&c.program.types, struct_id)
@@ -14989,6 +15068,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			c.expected_type = elem_id_lit
 			for arg, i in e.args {
 				if arg == nil { continue }
+				convert_brace_literal(c, arg, elem_id_lit)
 				ca := check_expr(c, arg, false)
 				if ca == nil {
 					c.expected_type = saved_exp2
@@ -15351,7 +15431,17 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 		}
 		arr_id: types.ID = types.INVALID
 		arr_ok := true
-		if e.type_expr == nil && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Array || types.kind_of(&c.program.types, c.expected_type) == .Simd || types.kind_of(&c.program.types, c.expected_type) == .Slice || types.kind_of(&c.program.types, c.expected_type) == .Matrix || types.kind_of(&c.program.types, c.expected_type) == .Dynamic || types.kind_of(&c.program.types, c.expected_type) == .Soa) {
+		if e.type_expr == nil && e.name != "" {
+			if nid_al := types.find_named(&c.program.types, e.name); nid_al != types.INVALID {
+				nk_al := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, nid_al))
+				if nk_al == .Array || nk_al == .Simd || nk_al == .Slice || nk_al == .Matrix || nk_al == .Dynamic || nk_al == .Soa {
+					arr_id = nid_al
+				}
+			}
+		}
+		if arr_id != types.INVALID {
+			// Named literal type resolved from the brace name.
+		} else if e.type_expr == nil && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Array || types.kind_of(&c.program.types, c.expected_type) == .Simd || types.kind_of(&c.program.types, c.expected_type) == .Slice || types.kind_of(&c.program.types, c.expected_type) == .Matrix || types.kind_of(&c.program.types, c.expected_type) == .Dynamic || types.kind_of(&c.program.types, c.expected_type) == .Soa) {
 			if types.kind_of(&c.program.types, c.expected_type) == .Array && types.info_of(&c.program.types, c.expected_type).array_len == 0 {
 				arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, c.expected_type), len(e.args))
 			} else {
@@ -15451,7 +15541,7 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 		elem_type := info.elem
 		n := info.array_len
 		if len(e.args) > n || (len(e.args) < n && e.arg_names == nil && len(e.args) > 0 && types.kind_of(&c.program.types, lit_base) != .Soa) {
-			diag.add(c.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, n, len(e.args))
+						diag.add(c.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, n, len(e.args))
 			return nil
 		}
 		out := new_expr(c)
@@ -16321,6 +16411,21 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							consumes_na = true
 						}
 						if !consumes_na { continue }
+						if param_na2.variadic {
+							// A variadic parameter consumes all remaining
+							// positional arguments (named ones were mapped above).
+							for pos_ai_na < len(e.args) {
+								if param_of_arg_na[pos_ai_na] == -1 {
+									an_pos_v := ""
+									if pos_ai_na < len(e.arg_names) { an_pos_v = e.arg_names[pos_ai_na] }
+									if an_pos_v == "" {
+										param_of_arg_na[pos_ai_na] = pi_na2
+									}
+								}
+								pos_ai_na += 1
+							}
+							continue
+						}
 						for pos_ai_na < len(e.args) && param_of_arg_na[pos_ai_na] != -1 { pos_ai_na += 1 }
 						if pos_ai_na < len(e.args) {
 							an_pos := ""
@@ -16338,7 +16443,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					for pi_na3 in 0 ..< len(tmpl.decl.params) {
 						for ai_na3 in 0 ..< len(e.args) {
 							if param_of_arg_na[ai_na3] == pi_na3 {
-								param_sorted_idx[pi_na3] = w_na
+								if param_sorted_idx[pi_na3] < 0 {
+									param_sorted_idx[pi_na3] = w_na
+								}
 								new_checked_na[w_na] = checked_args[ai_na3]
 								new_raw_na[w_na] = e.args[ai_na3]
 								new_orig_na[w_na] = ai_na3

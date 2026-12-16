@@ -1593,6 +1593,27 @@ lookup_int_subst :: proc(t: ^Table, name: string) -> (int, bool) {
 			return t.int_subst_values[i], true
 		}
 	}
+	// Mangled references (__pkgN$NAME) match substitutions registered
+	// under the plain ($NAME) or bare (NAME) poly parameter name.
+	for i := len(name) - 1; i >= 0; i -= 1 {
+		if name[i] == '$' {
+			seg := name[i + 1:]
+			for j := len(t.int_subst_names) - 1; j >= 0; j -= 1 {
+				if t.int_subst_names[j] == seg {
+					return t.int_subst_values[j], true
+				}
+			}
+			dseg := make([]u8, 1 + len(seg))
+			dseg[0] = '$'
+			copy(dseg[1:], seg)
+			for j := len(t.int_subst_names) - 1; j >= 0; j -= 1 {
+				if t.int_subst_names[j] == string(dseg) {
+					return t.int_subst_values[j], true
+				}
+			}
+			break
+		}
+	}
 	return 0, false
 }
 
@@ -1600,6 +1621,25 @@ lookup_int_subst_type :: proc(t: ^Table, name: string) -> (ID, bool) {
 	for i := len(t.int_subst_names) - 1; i >= 0; i -= 1 {
 		if t.int_subst_names[i] == name && i < len(t.int_subst_types) {
 			return t.int_subst_types[i], t.int_subst_types[i] != INVALID
+		}
+	}
+	for i := len(name) - 1; i >= 0; i -= 1 {
+		if name[i] == '$' {
+			seg := name[i + 1:]
+			for j := len(t.int_subst_names) - 1; j >= 0; j -= 1 {
+				if t.int_subst_names[j] == seg && j < len(t.int_subst_types) {
+					return t.int_subst_types[j], t.int_subst_types[j] != INVALID
+				}
+			}
+			dseg := make([]u8, 1 + len(seg))
+			dseg[0] = '$'
+			copy(dseg[1:], seg)
+			for j := len(t.int_subst_names) - 1; j >= 0; j -= 1 {
+				if t.int_subst_names[j] == string(dseg) && j < len(t.int_subst_types) {
+					return t.int_subst_types[j], t.int_subst_types[j] != INVALID
+				}
+			}
+			break
 		}
 	}
 	return INVALID, false
