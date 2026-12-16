@@ -2986,9 +2986,18 @@ scan_type_tokens :: proc(p: ^Parser, file: ^source.File, start: int) -> int {
 	if k == .Hash {
 		i += 1
 		is_type_dir := false
+		is_type_prefix := false
 		if i < len(p.tokens) && p.tokens[i].kind == .Ident {
-			is_type_dir = text_of(file, p.tokens[i]) == "type"
+			dir_name_hash := text_of(file, p.tokens[i])
+			is_type_dir = dir_name_hash == "type"
+			// Only genuine type directives prefix a type; others
+			// (#force_inline, #hash, #file, ...) do not, so the scan
+			// stops after the directive name.
+			is_type_prefix = dir_name_hash == "simd" || dir_name_hash == "soa" || dir_name_hash == "sparse" || dir_name_hash == "row_major" || dir_name_hash == "column_major"
 			i += 1
+			if !is_type_dir && !is_type_prefix {
+				return i
+			}
 		}
 		if i < len(p.tokens) && p.tokens[i].kind == .LParen {
 			i = scan_matching(p, i, .LParen, .RParen) + 1
@@ -8120,6 +8129,22 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .Kw_Proc:
 	{
+		// A proc *type* used as a value (no body follows) vs a proc literal.
+		{
+			saved_at := p.at
+			saved_failed := p.failed
+			saved_ndiag := len(p.diags.items)
+			if te, te_ok := parse_type_expr(p, file); te_ok && te != nil && peek(p).kind != .LBrace {
+				type_node := alloc_expr(p)
+				type_node.kind = .Int_Literal
+				type_node.pos = tok.pos
+				type_node.type_expr = te
+				return type_node, true
+			}
+			p.at = saved_at
+			p.failed = saved_failed
+			resize(&p.diags.items, saved_ndiag)
+		}
 		lit_pd: ast.Proc
 		lit_pd.pos = tok.pos
 		lit_pd.name_pos = tok.pos
@@ -8569,6 +8594,25 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.arg_names[0] = "keyed"
 		}
 		return node, true
+	}
+
+	// Bare type expressions used as values (type arguments: f(^int),
+	// f(map[string]int), f(proc(int) -> int)). Only reached when no
+	// expression form matched, so backtracking is safe.
+	{
+		saved_at := p.at
+		saved_failed := p.failed
+		saved_ndiag := len(p.diags.items)
+		if te, te_ok := parse_type_expr(p, file); te_ok && te != nil {
+			type_node := alloc_expr(p)
+			type_node.kind = .Int_Literal
+			type_node.pos = te.pos
+			type_node.type_expr = te
+			return type_node, true
+		}
+		p.at = saved_at
+		p.failed = saved_failed
+		resize(&p.diags.items, saved_ndiag)
 	}
 
 	fail(p, tok, "expected an expression")
