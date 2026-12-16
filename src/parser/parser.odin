@@ -723,6 +723,62 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		if peek(p).kind != .RParen {
 			for {
 				skip_directives(p, file)
+				if peek(p).kind == .Dollar {
+					dollar_names := make([dynamic]lexer.Token, 0, 2)
+					dollar_ok := true
+					for {
+						advance(p) // $
+						pname_tok, pname_ok := expect(p, .Ident)
+						if !pname_ok {
+							dollar_ok = false
+							break
+						}
+						append(&dollar_names, pname_tok)
+						if peek(p).kind == .Comma && peek_next(p).kind == .Dollar {
+							advance(p)
+							continue
+						}
+						break
+					}
+					if !dollar_ok {
+						delete(dollar_names)
+						delete(params)
+						return nil, false
+					}
+					if _, colon_ok := expect(p, .Colon); !colon_ok {
+						delete(dollar_names)
+						delete(params)
+						return nil, false
+					}
+					constraint_te, constraint_ok := parse_type_expr(p, file)
+					if !constraint_ok {
+						delete(dollar_names)
+						delete(params)
+						return nil, false
+					}
+					for peek(p).kind == .Slash {
+						advance(p)
+						next_te, next_ok := parse_type_expr(p, file)
+						if !next_ok {
+							delete(dollar_names)
+							delete(params)
+							return nil, false
+						}
+						constraint_te = next_te
+					}
+					for dnt in dollar_names {
+						append(&params, ast.Param{name = fmt.aprintf("$%s", text_of(file, dnt)), name_pos = dnt.pos, type_expr = constraint_te})
+					}
+					delete(dollar_names)
+					if peek(p).kind == .Comma {
+						advance(p)
+						if peek(p).kind == .RParen {
+							break
+						}
+						continue
+					}
+					break
+				}
 				if is_grouped_param_start(p) {
 			names := make([dynamic]lexer.Token, 0, 2)
 					append(&names, advance(p))
@@ -4518,6 +4574,28 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		return new_stmt(p, .Block, tok.pos), true
 	}
 	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon && (p.tokens[p.at + 2].kind == .Kw_Proc || (p.tokens[p.at + 2].kind == .Hash && directives_lead_to_proc(p, p.at + 2))) {
+		// Could be a nested proc-type alias (`Convert :: proc(...) -> T`
+		// with no body) rather than a nested proc declaration. Try the
+		// type-alias parse speculatively; a following '{', '---', 'where'
+		// or trailing directive means it is a proc declaration.
+		saved_at_pt := p.at
+		saved_diags_pt := len(p.diags.items)
+		saved_failed_pt := p.failed
+		saved_priv_pt := p.pending_private_file
+		ptd, ptd_ok := parse_proc_type_decl(p, file)
+		is_alias_pt := ptd_ok && peek(p).kind != .LBrace && peek(p).kind != .Minus && peek(p).kind != .Hash && !(peek(p).kind == .Ident && text_of(file, peek(p)) == "where")
+		if is_alias_pt {
+			type_node_pt := alloc_expr(p)
+			type_node_pt.kind = .Int_Literal
+			type_node_pt.pos = ptd.type_expr.pos
+			type_node_pt.type_expr = ptd.type_expr
+			append(&p.nested_consts, ast.Const_Decl{name = ptd.name, name_pos = ptd.name_pos, pos = ptd.pos, expr = type_node_pt})
+			return new_stmt(p, .Block, tok.pos), true
+		}
+		p.at = saved_at_pt
+		resize(&p.diags.items, saved_diags_pt)
+		p.failed = saved_failed_pt
+		p.pending_private_file = saved_priv_pt
 		nested_pd, nested_ok := parse_proc(p, file, false)
 		if !nested_ok {
 			return nil, false

@@ -685,6 +685,31 @@ is_allocator_compatible_type :: proc(tt: ^types.Table, tid, alloc_tid: types.ID)
 }
 
 @(private)
+is_generic_template_call :: proc(tt: ^types.Table, e: ^ast.Expr) -> bool {
+	if e == nil || e.kind != .Call {
+		return false
+	}
+	callee := e.name
+	if callee == "" && e.left != nil && e.left.kind == .Ident {
+		callee = e.left.name
+	}
+	if callee == "" {
+		return false
+	}
+	for g in tt.generic_structs {
+		if g.name == callee || same_base_name(g.name, callee) {
+			return true
+		}
+	}
+	for g in tt.generic_unions {
+		if g.name == callee || same_base_name(g.name, callee) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 const_may_be_type_alias :: proc(e: ^ast.Expr) -> bool {
 	if e == nil {
 		return false
@@ -19795,7 +19820,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	sp("placeholders", &t_sp, show_timings)
 	alias_candidates := make([dynamic]int, 0, 64)
 	for &cd_ac, ci_ac in file.consts {
-		if const_may_be_type_alias(cd_ac.expr) {
+		if const_may_be_type_alias(cd_ac.expr) || is_generic_template_call(&program.types, cd_ac.expr) {
 			append(&alias_candidates, ci_ac)
 		}
 	}
