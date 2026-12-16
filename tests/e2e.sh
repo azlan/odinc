@@ -4919,6 +4919,31 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run simd_lane_shifts 42 'package main
+main :: proc() -> int {
+	a := #simd[4]u32{1, 2, 3, 4}
+	sh := #simd[4]u32{4, 8, 12, 16}
+	b := simd_shl(a, sh)
+	if b[0] != 16 || b[1] != 512 || b[2] != 12288 || b[3] != 262144 { return 1 }
+	c := simd_shr(b, sh)
+	if c[0] != 1 || c[1] != 2 || c[2] != 3 || c[3] != 4 { return 2 }
+	return 42
+}'
+
+build_and_run thread_local_local 42 'package main
+counter :: proc() -> int {
+	@(thread_local)
+	n: int
+	n += 1
+	return n
+}
+main :: proc() -> int {
+	if counter() != 1 { return 1 }
+	if counter() != 2 { return 2 }
+	if counter() != 3 { return 3 }
+	return 42
+}'
+
 
 flush_e2e_jobs
 

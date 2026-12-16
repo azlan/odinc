@@ -3574,6 +3574,16 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 			and_r64_r64(e, .RAX, .RCX)
 		case .Or: or_r64_r64(e, .RAX, .RCX)
 		case .Xor: xor_r64_r64(e, .RAX, .RCX)
+		case .Shl:
+			shl_r64_cl(e, .RAX)
+			if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
+		case .Shr:
+			if is_signed_int_kind(elem_kind) {
+				sar_r64_cl(e, .RAX)
+			} else {
+				shr_r64_cl(e, .RAX)
+			}
+			if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
 		case .Min, .Max:
 			{
 				cmp_r64_r64(e, .RAX, .RCX)

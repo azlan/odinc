@@ -78,7 +78,7 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			if text_of(file, peek(p)) == "fini" {
 				p.pending_is_fini = true
 			}
-			if text_of(file, peek(p)) == "static" {
+			if text_of(file, peek(p)) == "static" || text_of(file, peek(p)) == "thread_local" {
 				p.pending_is_static = true
 			}
 			advance(p)
@@ -94,7 +94,7 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			tok := advance(p)
 			if tok.kind == .LParen { depth += 1 }
 			if tok.kind == .RParen { depth -= 1 }
-			if tok.kind == .Ident && depth == 1 && text_of(file, tok) == "static" {
+			if tok.kind == .Ident && depth == 1 && (text_of(file, tok) == "static" || text_of(file, tok) == "thread_local") {
 				p.pending_is_static = true
 			}
 			if tok.kind == .Ident && depth == 1 && first_ident {
