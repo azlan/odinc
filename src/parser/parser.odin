@@ -2138,6 +2138,17 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			continue
 		}
 
+		if next.kind == .Comma && grouped_const_ahead(&p) {
+			cds_g, cds_g_ok := parse_consts_group(&p, file)
+			if !cds_g_ok {
+				break
+			}
+			for cd_g in cds_g {
+				append(&consts, cd_g)
+			}
+			delete(cds_g)
+			continue
+		}
 		if next.kind == .Colon || next.kind == .Colon_Equals || next.kind == .Comma {
 			gds, gds_ok := parse_global(&p, file)
 			if !gds_ok {
@@ -3387,7 +3398,80 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 	return cd, true
 }
 
+// Lookahead for grouped const decls: Ident (',' Ident)+ '::'
 @(private)
+grouped_const_ahead :: proc(p: ^Parser) -> bool {
+	if p.at >= len(p.tokens) || p.tokens[p.at].kind != .Ident {
+		return false
+	}
+	i := p.at + 1
+	names := 1
+	for i + 1 < len(p.tokens) && p.tokens[i].kind == .Comma && p.tokens[i + 1].kind == .Ident {
+		i += 2
+		names += 1
+	}
+	return names > 1 && i < len(p.tokens) && p.tokens[i].kind == .Colon_Colon
+}
+
+@(private)
+parse_consts_group :: proc(p: ^Parser, file: ^source.File) -> (cds: []ast.Const_Decl, ok: bool) {
+	private_file := p.pending_private_file
+	p.pending_private_file = false
+	names := make([dynamic]lexer.Token, 0, 4)
+	defer delete(names)
+	name_tok, name_ok := expect(p, .Ident)
+	if !name_ok {
+		return nil, false
+	}
+	append(&names, name_tok)
+	for peek(p).kind == .Comma {
+		advance(p)
+		name_tok2, name_ok2 := expect(p, .Ident)
+		if !name_ok2 {
+			return nil, false
+		}
+		append(&names, name_tok2)
+	}
+	if _, colon_ok := expect(p, .Colon_Colon); !colon_ok {
+		return nil, false
+	}
+	cds = make([]ast.Const_Decl, len(names))
+	for name_tok3, i in names {
+		cd := &cds[i]
+		cd.name = text_of(file, name_tok3)
+		cd.name_pos = name_tok3.pos
+		cd.pos = name_tok3.pos
+		cd.private_file = private_file
+		cd.when_cond = p.cur_when_cond
+		cd.when_neg = p.cur_when_neg
+		expr, expr_ok := parse_expr_nested(p, file)
+		if !expr_ok {
+			return nil, false
+		}
+		if expr.kind == .Ternary && expr.left != nil && when_cond_parse_time_safe(p, expr.left) {
+			if eval_when_cond(p, expr.left) {
+				cd.expr = expr.right
+			} else {
+				cd.expr = expr.low
+			}
+		} else {
+			cd.expr = expr
+		}
+		if p.const_ints == nil {
+			p.const_ints = make(map[string]int)
+		}
+		if cv, cv_ok := eval_parser_const_int(p, cd.expr); cv_ok {
+			p.const_ints[cd.name] = cv
+		}
+		if i + 1 < len(cds) {
+			if _, comma_ok := expect(p, .Comma); !comma_ok {
+				return nil, false
+			}
+		}
+	}
+	return cds, true
+}
+
 parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl, ok: bool) {
 	private_file := p.pending_private_file
 	p.pending_private_file = false
@@ -4613,6 +4697,16 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		s.name_pos = nested_pd.name_pos
 		s.expr = make_ident_expr(p, mangled_name, nested_pd.pos)
 		return s, true
+	}
+
+	if tok.kind == .Ident && grouped_const_ahead(p) {
+		cds_l, cds_l_ok := parse_consts_group(p, file)
+		if !cds_l_ok { return nil, false }
+		for cd_l in cds_l {
+			append(&p.nested_consts, cd_l)
+		}
+		delete(cds_l)
+		return new_stmt(p, .Block, tok.pos), true
 	}
 
 	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon {
