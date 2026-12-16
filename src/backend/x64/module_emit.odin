@@ -116,6 +116,9 @@ Proc_Builder :: struct {
 	is_multi_return: bool,
 	out_ptr_offset: int,
 	return_offsets: []int,
+	// Cached multi-return call result buffers keyed by the call expression, so
+	// several Multi_Result extracts in one expression evaluate the call once.
+	multi_results: map[^checked.Expr]int,
 }
 
 @(private)
@@ -1085,8 +1088,6 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	// Evaluate all arguments left-to-right and stage each value in the frame.
 	stage_offsets := make([]int, len(args))
 	defer delete(stage_offsets)
-	multi_buf_off_sp := 0
-	multi_call_sp: ^checked.Expr = nil
 	for arg, i in args {
 		arg_kind := types.kind_of(tt, arg.type)
 		size := types.size_of(tt, arg.type)
@@ -1104,23 +1105,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			}
 		}
 		if spread_call_sp != nil {
-			if multi_call_sp != spread_call_sp {
-				multi_buf_off_sp = emit_multi_call_or_assert(p, spread_call_sp)
-				multi_call_sp = spread_call_sp
-			}
-			cursor_sp := 0
-			slot_type_sp: types.ID = types.INVALID
-			slot_off_sp := 0
-			for ri_sp in 0 ..= spread_idx_sp {
-				rt_sp := call_return_type_at(p, spread_call_sp, ri_sp)
-				if ri_sp == spread_idx_sp {
-					slot_type_sp = rt_sp
-					slot_off_sp = return_slot_offset(tt, rt_sp, &cursor_sp)
-				} else {
-					return_slot_offset(tt, rt_sp, &cursor_sp)
-				}
-			}
-			emit_load_value_from_rbp(p, slot_type_sp, -i32(multi_buf_off_sp) + i32(slot_off_sp))
+			emit_multi_result_slot(p, spread_call_sp, spread_idx_sp)
 		} else {
 			emit_expr(p, arg)
 		}
@@ -1290,6 +1275,13 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 
 	if layout.uses_multi_out {
+		if call_expr.single_optional {
+			first_type := call_return_type_at(p, call_expr, 0)
+			cursor := 0
+			first_off := return_slot_offset(tt, first_type, &cursor)
+			emit_load_value_from_rbp(p, first_type, -i32(ret_temp_off) + i32(first_off))
+			return 0
+		}
 		return ret_temp_off
 	}
 
@@ -5697,7 +5689,7 @@ case .Complex_Construct:
 		}
 
 	case .Multi_Result:
-		unreachable()
+		emit_multi_result_slot(p, expr.left, expr.or_index)
 	case .Overflow_Op:
 		{
 			emit_overflow_compute(p, expr, false)
@@ -6274,32 +6266,35 @@ emit_overflow_compute :: proc(p: ^Proc_Builder, call: ^checked.Expr, want_flag: 
 	mov_r64_r64(e, .R8, .RAX)
 	mov_r64_r64(e, .R9, .RCX)
 	xor_r32_r32(e, .R11, .R11)
+	bw := types.size_of(tt, call.type) * 8
+	unsigned_mul64 := want_flag && call.or_index == 2 && bw >= 64 && !is_signed_int_kind(tk)
 	switch call.or_index {
 	case 0: add_r64_r64(e, .RAX, .RCX)
 	case 1: sub_r64_r64(e, .RAX, .RCX)
-	case 2: imul_r64_r64(e, .RAX, .RCX)
+	case 2:
+		if unsigned_mul64 {
+			mul_r64(e, .RCX)
+		} else {
+			imul_r64_r64(e, .RAX, .RCX)
+		}
 	}
 	mov_r64_r64(e, .R10, .RAX)
 	if want_flag {
 		ov_l := new_label(p)
 		done_l := new_label(p)
-		// Normalize-demand check for sub-64 widths handled after normalize below via saved copy compare.
-		bw := types.size_of(tt, call.type) * 8
 		if bw < 64 {
 			if is_int_scalar_kind(tk) { emit_normalize_rax(e, tk) }
 			cmp_r64_r64(e, .RAX, .R10)
 			emit_jcc(p, .NE, ov_l)
 		} else {
 			if call.or_index == 2 {
-				// mul: overflow iff a != 0 && r/a != b
-				test_r64_r64(e, .R8, .R8)
-				emit_jcc(p, .E, done_l)
-				mov_r64_r64(e, .RAX, .R10)
-				cqo(e)
-				idiv_r64(e, .R9)
-				cmp_r64_r64(e, .RAX, .R8)
-				mov_r64_r64(e, .RAX, .R10)
-				emit_jcc(p, .NE, ov_l)
+				if unsigned_mul64 {
+					test_r64_r64(e, .RDX, .RDX)
+					emit_jcc(p, .NE, ov_l)
+				} else {
+					// imul's OF flag is still live: mov above preserves flags.
+					emit_jcc(p, .O, ov_l)
+				}
 			} else if is_signed_int_kind(tk) {
 				// add: sign(a)==sign(b) && sign(r)!=sign(a); sub: sign(a)!=sign(b) && sign(r)!=sign(a)
 				mov_r64_r64(e, .RAX, .R8)
@@ -6308,7 +6303,7 @@ emit_overflow_compute :: proc(p: ^Proc_Builder, call: ^checked.Expr, want_flag: 
 				if call.or_index == 0 {
 					emit_jcc(p, .S, js_noov)
 				} else {
-					emit_jcc(p, .NP, js_noov)
+					emit_jcc(p, .NS, js_noov)
 				}
 				mov_r64_r64(e, .RAX, .R10)
 				xor_r64_r64(e, .RAX, .R8)
@@ -6328,6 +6323,9 @@ emit_overflow_compute :: proc(p: ^Proc_Builder, call: ^checked.Expr, want_flag: 
 		}
 		emit_jmp(p, done_l)
 		bind_label(p, ov_l)
+		if bw >= 64 && is_signed_int_kind(tk) && (call.or_index == 0 || call.or_index == 1) {
+			mov_r64_r64(e, .RAX, .R10)
+		}
 		mov_r64_imm64(e, .R11, 1)
 		bind_label(p, done_l)
 	}
@@ -6435,6 +6433,38 @@ emit_type_assert_addr :: proc(p: ^Proc_Builder, ta: ^checked.Expr) {
 	if !is_union_taa {
 		mov_r64_m64(e, .RAX, .RAX, 0)
 	}
+}
+
+@(private)
+get_multi_call_buffer :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
+	if p.multi_results == nil {
+		p.multi_results = make(map[^checked.Expr]int)
+	}
+	if buf_off, ok := p.multi_results[call]; ok {
+		return buf_off
+	}
+	buf_off := emit_multi_call_or_assert(p, call)
+	p.multi_results[call] = buf_off
+	return buf_off
+}
+
+@(private)
+emit_multi_result_slot :: proc(p: ^Proc_Builder, call: ^checked.Expr, index: int) {
+	tt := &p.m.program.types
+	buf_off := get_multi_call_buffer(p, call)
+	cursor := 0
+	slot_type: types.ID = types.INVALID
+	slot_off := 0
+	for ri in 0 ..= index {
+		rt := call_return_type_at(p, call, ri)
+		if ri == index {
+			slot_type = rt
+			slot_off = return_slot_offset(tt, rt, &cursor)
+		} else {
+			return_slot_offset(tt, rt, &cursor)
+		}
+	}
+	emit_load_value_from_rbp(p, slot_type, -i32(buf_off) + i32(slot_off))
 }
 
 @(private)
@@ -8093,6 +8123,9 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	delete(pb.jump_fixups)
 	delete(pb.loops)
 	delete(pb.defers)
+	if pb.multi_results != nil {
+		delete(pb.multi_results)
+	}
 }
 
 Ti_Fixup :: struct {

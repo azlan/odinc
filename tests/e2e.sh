@@ -4728,6 +4728,50 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run multi_return_call_expansion 42 'package main
+pair :: proc() -> (int, int) { return 20, 22 }
+opt :: proc() -> (int, int) #optional_ok { return 7, 9 }
+add2 :: proc(a, b: int) -> int { return a + b }
+sum :: proc(nums: ..int) -> int {
+	total := 0
+	for n in nums { total += n }
+	return total
+}
+main :: proc() -> int {
+	if add2(pair()) != 42 { return 1 }
+	if sum(pair()) != 42 { return 2 }
+	if sum(pair(), pair()) != 84 { return 3 }
+	if sum(1, pair(), 19) != 62 { return 4 }
+	x := opt()
+	if x != 7 { return 5 }
+	return 42
+}'
+
+build_and_run overflow_edge_cases 42 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	a: i64 = max(i64)
+	r, ov := intrinsics.overflow_add(a, i64(1))
+	if r != min(i64) || !ov { return 1 }
+	b: i64 = min(i64)
+	r2, ov2 := intrinsics.overflow_sub(b, i64(1))
+	if r2 != max(i64) || !ov2 { return 2 }
+	r3, ov3 := intrinsics.overflow_mul(b, i64(-1))
+	if r3 != min(i64) || !ov3 { return 3 }
+	x: u64 = max(u64)
+	r4, ov4 := intrinsics.overflow_add(x, u64(1))
+	if r4 != 0 || !ov4 { return 4 }
+	y: u64 = 0
+	r5, ov5 := intrinsics.overflow_sub(y, u64(1))
+	if r5 != max(u64) || !ov5 { return 5 }
+	r6, ov6 := intrinsics.overflow_mul(x, u64(2))
+	if r6 != max(u64) - 1 || !ov6 { return 6 }
+	q: u64 = 7
+	r7, ov7 := intrinsics.overflow_mul(q, u64(0))
+	if r7 != 0 || ov7 { return 7 }
+	return 42
+}'
+
 
 echo "== incremental compilation cache =="
 

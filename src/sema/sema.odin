@@ -4854,9 +4854,15 @@ ast_multi_call_count :: proc(c: ^Checker, e: ^ast.Expr) -> int {
 		return 1
 	}
 	if ti := find_generic_template(c, name); ti >= 0 {
+		if c.templates^[ti].decl.optional_ok {
+			return 1
+		}
 		return len(c.templates^[ti].decl.returns)
 	}
 	if pi := find_proc(c.program, name); pi >= 0 {
+		if c.program.procs[pi].optional_ok {
+			return 1
+		}
 		return len(c.program.procs[pi].returns)
 	}
 	if c.proc_groups != nil {
@@ -12938,10 +12944,38 @@ diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name
 			if internal_variadic && ti == -1 && ai != spread_ai {
 				saved_exp_arg := c.expected_type
 				c.expected_type = callee.variadic_elem
-				checked_extra := check_expr(c, arg, false)
+				multi_cnt_v := ast_multi_call_count(c, arg)
+				checked_extra: ^checked.Expr = nil
+				if multi_cnt_v > 1 {
+					checked_extra = check_expr_impl(c, arg, false, true)
+				} else {
+					checked_extra = check_expr(c, arg, false)
+				}
 				c.expected_type = saved_exp_arg
 				if checked_extra == nil {
 					return nil
+				}
+				if multi_cnt_v > 1 {
+					cnt_v := call_return_count(c, checked_extra)
+					if cnt_v <= 1 {
+						diag.add(c.diags, arg.pos, "procedure call does not return multiple values for variadic expansion")
+						return nil
+					}
+					for sj in 0 ..< cnt_v {
+						rt_v := call_return_type_at(c, checked_extra, sj)
+						mr_v := new_expr(c)
+						mr_v.kind = .Multi_Result
+						mr_v.pos = arg.pos
+						mr_v.left = checked_extra
+						mr_v.or_index = sj
+						mr_v.type = rt_v
+						if !coerce_expr(c, mr_v, callee.variadic_elem) {
+							diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s, expected %s", ai + 1, e.name, type_name(&c.program.types, rt_v), type_name(&c.program.types, callee.variadic_elem))
+							return nil
+						}
+						append(&pack_extras, mr_v)
+					}
+					continue
 				}
 				if !coerce_expr(c, checked_extra, callee.variadic_elem) {
 					diag.add(c.diags, arg.pos, "variadic argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_extra.type), type_name(&c.program.types, callee.variadic_elem))
@@ -12976,16 +13010,8 @@ diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name
 					diag.add(c.diags, arg.pos, "procedure call returns %d value(s), but %d argument(s) remain", cnt_sp, spread_counts[ai])
 					return nil
 				}
-				checked_arg.type = call_return_type_at(c, checked_arg, 0)
 				for sj in 0 ..< cnt_sp {
 					pt_sp := callee.locals[ti + sj].type
-					if sj == 0 {
-						if !coerce_expr(c, checked_arg, pt_sp) {
-							diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pt_sp))
-							return nil
-						}
-						out.args[ti] = checked_arg
-					} else {
 					rt_sp := call_return_type_at(c, checked_arg, sj)
 					mr_node := new_expr(c)
 					mr_node.kind = .Multi_Result
@@ -12993,13 +13019,12 @@ diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d", e.name
 					mr_node.left = checked_arg
 					mr_node.or_index = sj
 					mr_node.type = rt_sp
-					if mr_node.type != pt_sp && !coerce_expr(c, mr_node, pt_sp) {
+					if !coerce_expr(c, mr_node, pt_sp) {
 						diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 1 + sj, e.name, type_name(&c.program.types, rt_sp), type_name(&c.program.types, pt_sp))
 						return nil
 					}
 					mr_node.type = pt_sp
 					out.args[ti + sj] = mr_node
-				}
 				}
 				continue
 			}
@@ -13098,6 +13123,9 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 		if len(callee.returns) > 1 {
 			if callee.optional_ok {
 				out.type = callee.returns[0].type
+				if !allow_multi {
+					out.single_optional = true
+				}
 			} else if !allow_multi {
 diag.add(c.diags, e.pos, "procedure '%s' returns %d values; cannot use multiple return values as a single expression", e.name, len(callee.returns))
 				return nil

@@ -249,6 +249,8 @@ sub_rsp_imm32_fixed :: proc(e: ^Emitter) -> int {
 
 // Condition codes (low nibble of the 0F 8x / 0F 9x opcodes).
 Condition :: enum u8 {
+	O  = 0x0,
+	NO = 0x1,
 	E  = 0x4,
 	NE = 0x5,
 	L  = 0xC,
@@ -262,6 +264,7 @@ Condition :: enum u8 {
 	P  = 0xA,
 	NP = 0xB,
 	S  = 0x8,
+	NS = 0x9,
 }
 
 // test r64, r64
