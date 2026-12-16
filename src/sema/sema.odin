@@ -11493,7 +11493,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 		}
 		if callee_index < 0 && (call_cb == "swizzle" || call_cb == "shuffle" || call_cb == "simd_swizzle" || call_cb == "simd_shuffle") {
 			is_swizzle := call_cb == "swizzle" || call_cb == "simd_swizzle"
-			min_args := 2 if is_swizzle else 3
+			min_args := 3
 			if len(e.args) < min_args {
 				diag.add(c.diags, e.pos, "'%s' expects at least %d arguments, got %d", e.name, min_args, len(e.args))
 				return nil
@@ -11502,7 +11502,13 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			if first == nil {
 				return nil
 			}
-			if !types.is_simd(&c.program.types, first.type) {
+			first_kind := types.kind_of(&c.program.types, first.type)
+			if is_swizzle {
+				if first_kind != .Simd && first_kind != .Array {
+					diag.add(c.diags, e.args[0].pos, "'%s' operand must be a #simd or array type, got %s", e.name, type_name(&c.program.types, first.type))
+					return nil
+				}
+			} else if first_kind != .Simd {
 				diag.add(c.diags, e.args[0].pos, "'%s' operand must be a #simd type, got %s", e.name, type_name(&c.program.types, first.type))
 				return nil
 			}
@@ -11554,19 +11560,42 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.indices = make([]int, len(indices))
 			copy(out.indices, indices[:])
 			if is_swizzle {
-				if len(indices) != types.info_of(&c.program.types, first.type).array_len {
-					diag.add(c.diags, e.pos, "'swizzle' expects %d indices, got %d", types.info_of(&c.program.types, first.type).array_len, len(indices))
+				elem := types.elem_of(&c.program.types, first.type)
+				if len(indices) < 2 {
+					diag.add(c.diags, e.pos, "'swizzle' expects at least 2 indices, got %d", len(indices))
 					return nil
 				}
-				out.kind = .Swizzle
-				out.type = first.type
-				out.args = make([]^checked.Expr, 1)
-				out.args[0] = first
+				if first_kind == .Simd {
+					if len(indices) & (len(indices) - 1) != 0 {
+						diag.add(c.diags, e.pos, "'swizzle' with a #simd vector must have a power of two indices, got %d", len(indices))
+						return nil
+					}
+					if len(indices) > 64 {
+						diag.add(c.diags, e.pos, "'swizzle' constructs a #simd vector beyond the maximum element count of 64, got %d", len(indices))
+						return nil
+					}
+					out.kind = .Swizzle
+					out.type = types.add_simd(&c.program.types, elem, len(indices))
+					out.args = make([]^checked.Expr, 1)
+					out.args[0] = first
+				} else {
+					out.kind = .Swizzle
+					if len(indices) == total_lanes {
+						out.type = first.type
+					} else {
+						out.type = types.add_array(&c.program.types, elem, len(indices))
+					}
+					out.args = make([]^checked.Expr, 1)
+					out.args[0] = first
+				}
 			} else {
 				elem := types.elem_of(&c.program.types, first.type)
-				result_size := types.size_of(&c.program.types, elem) * len(indices)
-				if result_size != 16 && result_size != 32 {
-					diag.add(c.diags, e.pos, "'shuffle' result size %d bytes; expected 16 or 32 bytes", result_size)
+				if len(indices) < 1 || len(indices) & (len(indices) - 1) != 0 {
+					diag.add(c.diags, e.pos, "'%s' must have a power of two index arguments, got %d", e.name, len(indices))
+					return nil
+				}
+				if len(indices) > 64 {
+					diag.add(c.diags, e.pos, "'%s' constructs a #simd vector beyond the maximum element count of 64, got %d", e.name, len(indices))
 					return nil
 				}
 				out.kind = .Shuffle

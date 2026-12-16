@@ -5034,6 +5034,21 @@ main :: proc() -> int {
 }'
 
 
+build_and_run simd_swizzle_widen_shuffle_width 42 'package main
+main :: proc() -> int {
+	a := #simd[4]u32{1, 2, 3, 4}
+	b := swizzle(a, 0, 1, 2, 3, 0, 1, 2, 3)
+	ba := transmute([8]u32, b)
+	if ba[0] != 1 || ba[3] != 4 || ba[4] != 1 || ba[7] != 4 { return 1 }
+	x := #simd[4]u32{10, 20, 30, 40}
+	y := #simd[4]u32{50, 60, 70, 80}
+	c := shuffle(x, y, 0, 4, 2, 6, 1, 5, 3, 7)
+	ca := transmute([8]u32, c)
+	if ca[0] != 10 || ca[1] != 50 || ca[2] != 30 || ca[3] != 70 { return 2 }
+	if ca[4] != 20 || ca[5] != 60 || ca[6] != 40 || ca[7] != 80 { return 3 }
+	return 42
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
