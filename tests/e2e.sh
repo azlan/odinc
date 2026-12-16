@@ -3155,7 +3155,8 @@ main :: proc() -> int {
 	return y
 }'
 
-build_and_run using_statements 42 'package main
+build_and_run using_statements 42 '#+feature using-stmt
+package main
 P :: struct { x: int, y: int }
 main :: proc() -> int {
 	p := P{40, 2}
