@@ -5,13 +5,29 @@ directly to native x86-64 machine code and executables without LLVM, an external
 assembler, or a C compiler. **Compile-and-link speed is the primary feature.**
 Quality of generated code is secondary.
 
+**Code-generation end state (long-term):** build our own fast optimizing backend
+in the spirit of [QBE](https://c9x.me/compile/) — a compact SSA/CFG IR with
+linear-scan register allocation, spilling, instruction selection, and cheap
+optimization passes (constant folding, copy propagation, DCE) that still compiles
+quickly. The current direct stack-machine x86-64 emitter remains the bootstrap
+and self-hosting baseline; the QBE-class backend is the intended end state once
+it beats the direct path on generated-code and runtime benchmarks without giving
+up our compile-speed contract.
+
 Reference compiler for language semantics: official Odin `dev-2026-12:2666f9c85`
 (source and tests at `/home/yuzer/code/odin`). It is an oracle for behavior, not a
 code-generation model.
 
 ## Current status
 
-Update (latest): M4 core frontier is nearly complete. `base:runtime`, `core:mem`,
+Update (2026-12-16): the direct x86-64 emitter, built-in static/dynamic linkers,
+whole-program cache, incremental daemon, and self-hosted stage builds are
+working; the e2e suite is at 400 passing cases and differential stdlib checks
+cover fmt/strconv/reflect/json, math/time/sort/os/encoding, and a broad set of
+`core:crypto` algorithms. Long-term backend work is tracked by M8 below: a
+QBE-class optimizing IR/codegen backend owned by this project.
+
+Update (historical): M4 core frontier is nearly complete. `base:runtime`, `core:mem`,
 `core:io`, `core:slice`, `core:strings`, `core:bytes`, `core:os`, `core:sys/posix`,
 `core:math`, `core:strconv`, `core:time`, `core:sync`, `core:unicode/utf8` and
 `core:container/queue` all compile with 0 checker errors and their binaries run.
@@ -499,17 +515,37 @@ Ongoing, driven by the conformance dashboard:
 
 - Remaining language features, full inline `asm` support, compile-time `#run`
   (a small interpreter/JIT using our own backend), SIMD, full core/vendor coverage.
-- Better generated code only where benchmarks justify it: cheap peepholes, optional
-  linear-scan allocation for hot procedures, and—once the direct compiler and
-  self-hosting are solid—an optional MIR/SSA/optimizer pipeline behind an opt-in flag.
-  The default path stays direct; the optimized path must never be a prerequisite for
-  compiling or self-hosting.
+- Better generated code only where benchmarks justify it: cheap peepholes now;
+  the long-term path is the QBE-class optimizing backend in M8. The direct path
+  remains the bootstrap/self-hosting fallback, and the optimized path must never be
+  a prerequisite for compiling or self-hosting until it is proven faster and stable.
 - Additional targets: Windows x64 (different ABI, PE/COFF object writer and linker),
   ARM64 Linux (new encoder/emitter and ELF machine support), then others on demand.
 - Debug info (own line-table format, optional DWARF), build modes, library outputs,
   cross-compilation.
 - `#run` and compile-time execution are intentionally late: they are not needed to
   run ordinary programs or self-host.
+
+### M8 — QBE-class optimizing codegen (long-term end goal)
+
+- Build our own fast, compact optimizing backend inspired by
+  [QBE](https://c9x.me/compile/), in Odin and without external tools: a small
+  typed SSA/CFG IR, target instruction selection, linear-scan register allocation
+  with spilling, ABI/call lowering, and inexpensive optimization passes
+  (constant folding/propagation, copy elision, dead-code elimination, simple
+  block cleanup).
+- Target x86-64 first, then share the IR with additional targets. Keep the
+  existing direct stack emitter as the bootstrap and self-host fallback and for
+  differential verification.
+- Gate the QBE-class backend on output equivalence, correctness suites, and
+  benchmarks: switch it to the default only when it improves generated code and
+  runtime without violating compile-speed budgets. Do not let optimizer
+  complexity block stdlib parity or self-hosting.
+
+**Exit:** `odinc` can lower its checked IR through its own QBE-class backend,
+produces faster/smaller code than the direct emitter on agreed benchmarks,
+compiles itself with that backend, and keeps all conformance/self-host tests
+green with no external assembler, compiler, or LLVM.
 
 ## Testing strategy
 
