@@ -73,6 +73,10 @@ find_interpreter :: proc() -> string {
 // check_file runs lexing, parsing, package loading, and semantic checking
 // without generating code or linking.
 check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
+	t_all := time.tick_now()
+	if show_timings {
+		defer fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_all, time.tick_now())))
+	}
 	ar := arena.make()
 	old_alloc := context.allocator
 	context.allocator = arena.allocator(&ar)
