@@ -4711,6 +4711,23 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run named_result_defaults 42 'package main
+DEFAULT_Z :: 7
+f :: proc() -> (x: int = 40, y: int = 2, z: int = DEFAULT_Z) {
+	x += 1
+	return
+}
+g :: proc() -> (r: int = 5) {
+	r += 2
+	return
+}
+main :: proc() -> int {
+	a, b, c := f()
+	if a != 41 || b + c != 9 { return 1 }
+	if g() != 7 { return 2 }
+	return 42
+}'
+
 
 echo "== incremental compilation cache =="
 

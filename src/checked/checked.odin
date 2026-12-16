@@ -99,6 +99,8 @@ Return_Info :: struct {
 	name: string,
 	// Local slot index for a named result, or -1 for an unnamed result.
 	local: int,
+	// AST default expression for a named result such as `res: int = 1`.
+	default_expr: ^ast.Expr,
 }
 Asm_Map :: struct {
 	name: string,

@@ -4360,7 +4360,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				local_index = len(cp.locals)
 				append(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
 			}
-			append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index})
+			append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index, default_expr = rp.default_expr})
 		}
 	} else if decl.return_type != nil {
 		rt, rt_ok := resolve_type_expr(tt, decl.return_type, c.diags, "return type")
@@ -4567,6 +4567,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		scopes_declare(&c.scopes, "context", c.procedure.context_local)
 	}
 	scopes_push(&c.scopes)
+	if !check_named_return_defaults(c) {
+		c.ok = false
+	}
 	for &ast_stmt in decl.body {
 		nd_inst := len(c.diags.items)
 		cs, cs_ok := check_stmt(c, ast_stmt)
@@ -6872,6 +6875,44 @@ new_stmt :: proc(c: ^Checker, kind: checked.Stmt_Kind, pos: int) -> ^checked.Stm
 	s.or_err_index = -1
 	append(&c.procedure.stmt_nodes, s)
 	return s
+}
+
+// Named results may declare defaults (e.g. `(res: int = 1)`). Odin
+// initializes those locals at procedure entry, before the body runs.
+@(private)
+check_named_return_defaults :: proc(c: ^Checker) -> bool {
+	if c.procedure == nil || c.procedure_index < 0 || c.procedure_index >= len(c.program.procs) {
+		return true
+	}
+	ok := true
+	nret := len(c.program.procs[c.procedure_index].returns)
+	for ri in 0 ..< nret {
+		ret := c.program.procs[c.procedure_index].returns[ri]
+		if ret.local < 0 || ret.default_expr == nil {
+			continue
+		}
+		saved_expected := c.expected_type
+		c.expected_type = ret.type
+		convert_brace_literal(c, ret.default_expr, ret.type)
+		expr := check_expr(c, ret.default_expr, false)
+		c.expected_type = saved_expected
+		c.procedure = &c.program.procs[c.procedure_index]
+		if expr == nil {
+			ok = false
+			continue
+		}
+		if !coerce_expr(c, expr, ret.type) {
+			diag.add(c.diags, ret.default_expr.pos, "cannot initialize result '%s' of type %s with value of type %s", ret.name, type_name(&c.program.types, ret.type), type_name(&c.program.types, expr.type))
+			ok = false
+			continue
+		}
+		stmt := new_stmt(c, .Init_Local, ret.default_expr.pos)
+		stmt.local = ret.local
+		stmt.expr = expr
+		append(&c.procedure.stmts, stmt)
+	}
+	c.procedure = &c.program.procs[c.procedure_index]
+	return ok
 }
 
 // Create the package-level storage backing an @(static) local. Returns the
@@ -16706,7 +16747,7 @@ types.add_alias(&program.types, cd.name, tid)
 					local_index = len(cp.locals)
 					append(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
 				}
-				append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index})
+				append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index, default_expr = rp.default_expr})
 			}
 		} else if apd.return_type != nil {
 			if apd.return_type.name == "never" {
@@ -17400,6 +17441,9 @@ types.add_alias(&program.types, cd.name, tid)
 			scopes_declare(&c.scopes, "context", c.procedure.context_local)
 		}
 		scopes_push(&c.scopes)
+		if !check_named_return_defaults(&c) {
+			c.ok = false
+		}
 
 		for &ast_stmt in apd.body {
 			cs, cs_ok := check_stmt(&c, ast_stmt)
@@ -17674,6 +17718,9 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 			scopes_declare(&c.scopes, "context", c.procedure.context_local)
 		}
 		scopes_push(&c.scopes)
+		if !check_named_return_defaults(&c) {
+			c.ok = false
+		}
 		for &ast_stmt in apd.body {
 			cs, cs_ok := check_stmt(&c, ast_stmt)
 			c.procedure = &s.program.procs[pi]
