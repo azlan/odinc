@@ -5914,6 +5914,144 @@ main :: proc() -> int {
 }'
 
 
+build_and_run const_alias_poly_shadow 42 'package main
+Cat :: struct { x: int }
+ACTIVE: ^Cat
+g1 :: proc(key: string, c: ^Cat = ACTIVE) -> string { return key }
+g2 :: proc(a, b: string, c: ^Cat = ACTIVE) -> string { return b }
+getg :: proc{g1, g2}
+T :: getg
+conv :: proc(ret: $P, $T: typeid) -> T { return T(ret) }
+main :: proc() -> int {
+	if conv(42, int) != 42 { return 1 }
+	if T("x") != "x" { return 2 }
+	if T("a", "b", nil) != "b" { return 3 }
+	return 42
+}'
+
+
+build_and_run type_arg_values 42 'package main
+get_t :: proc($T: typeid) -> ^T { return nil }
+main :: proc() -> int {
+	a := get_t(^int)
+	b := get_t([]byte)
+	c := get_t(map[string]int)
+	d := get_t(proc(int) -> int)
+	_ = a; _ = b; _ = c; _ = d
+	if typeid_of(^int) != typeid_of(^int) { return 1 }
+	return 42
+}'
+
+
+build_and_run dot_float_literals 42 'package main
+F :: .7
+main :: proc() -> int {
+	if F != .7 { return 1 }
+	x := .5
+	if x != .5 { return 2 }
+	if .25 + .25 != .5 { return 3 }
+	if .5e2 != 50 { return 4 }
+	return 42
+}'
+
+
+build_and_run force_inline_qualified 42 'package main
+import "core:strings"
+TOKEN_SET :: strings.Ascii_Set{0, 2, 0, 0, 0, 0, 0, 0}
+valid :: proc(key: string) -> bool {
+	for b in transmute([]byte)key {
+		(#force_inline strings.ascii_set_contains(TOKEN_SET, b)) or_return
+	}
+	return len(key) > 0
+}
+main :: proc() -> int {
+	if !valid("!") { return 1 }
+	if valid(" ") { return 2 }
+	return 42
+}'
+
+
+build_and_run in_pointer_rhs 42 'package main
+main :: proc() -> int {
+	m := map[string]int{}
+	m["a"] = 1
+	p := &m
+	if "a" not_in p { return 1 }
+	if "b" in p { return 2 }
+	bs: bit_set[enum{A, B, C}]
+	pb := &bs
+	if .A in pb { return 3 }
+	bs += {.B}
+	if .B not_in pb { return 4 }
+	return 42
+}'
+
+
+build_and_run using_ptr_coercion 42 'package main
+Inner :: struct { x: int }
+Outer :: struct { y: int, using base: Inner }
+take :: proc(p: ^Inner) -> int { return p.x }
+main :: proc() -> int {
+	o: Outer
+	o.x = 9
+	if take(&o) != 9 { return 1 }
+	o.y = 3
+	p: ^Inner = &o
+	if p.x != 9 { return 2 }
+	p.x = 5
+	if o.x != 5 { return 3 }
+	return 42
+}'
+
+
+build_and_run make_or_return_multi 42 'package main
+import "base:runtime"
+alloc_it :: proc() -> (ptr: [^]int, err: runtime.Allocator_Error) #optional_allocator_error {
+	ptr = make([^]int, 16, context.allocator) or_return
+	return ptr, nil
+}
+main :: proc() -> int {
+	p, e := alloc_it()
+	if e != nil || p == nil { return 1 }
+	p[0] = 42
+	if p[0] != 42 { return 2 }
+	free(p)
+	return 42
+}'
+
+
+build_and_run union_named_proc_variant 42 'package main
+Handle_Proc :: proc(int) -> int
+Data_Handler :: struct { handle: proc(rawptr, int), user_data: rawptr }
+Handler :: union { Handle_Proc, Data_Handler, string }
+main :: proc() -> int {
+	arr := []Handler{proc(x: int) -> int { return x + 1 }}
+	switch h in arr[0] {
+	case Handle_Proc:
+		if h(41) != 42 { return 1 }
+	case Data_Handler:
+		return 2
+	case string:
+		return 3
+	case nil:
+		return 4
+	}
+	return 42
+}'
+
+
+build_and_run atomic_selector_args 42 'package main
+import "core:sync"
+main :: proc() -> int {
+	m: sync.Mutex
+	sync.lock(&m)
+	sync.unlock(&m)
+	if !sync.try_lock(&m) { return 1 }
+	sync.unlock(&m)
+	return 42
+}'
+
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
