@@ -568,6 +568,17 @@ return types.INVALID, false
 }
 
 @(private)
+strip_distinct_id :: proc(tt: ^types.Table, id: types.ID) -> types.ID {
+	cur := id
+	for types.is_distinct(tt, cur) {
+		nxt := types.elem_of(tt, cur)
+		if nxt == cur || nxt <= 0 { break }
+		cur = nxt
+	}
+	return cur
+}
+
+@(private)
 const_may_be_type_alias :: proc(e: ^ast.Expr) -> bool {
 	if e == nil {
 		return false
@@ -2311,7 +2322,8 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				return Const_Value{type = arr_type_ac, bytes = zero_bytes_u}, true
 			}
 			if arr_type_ac != types.INVALID && (types.kind_of(env.tt, arr_type_ac) == .Array || types.kind_of(env.tt, arr_type_ac) == .Simd) {
-				info_ac := types.info_of(env.tt, arr_type_ac)
+				arr_type_ac_base := strip_distinct_id(env.tt, arr_type_ac)
+				info_ac := types.info_of(env.tt, arr_type_ac_base)
 				buf_ac := make([]u8, types.size_of(env.tt, arr_type_ac))
 				defer delete(buf_ac)
 				stride_ac := types.size_of(env.tt, info_ac.elem)
@@ -2369,6 +2381,12 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		} else if e.name != "" {
 			bid = types.find_named(env.tt, e.name)
 		}
+		if bid == types.INVALID && env.expected_type != types.INVALID {
+			ek_exp := types.kind_of(env.tt, env.expected_type)
+			if ek_exp == .Struct || ek_exp == .Simd || ek_exp == .Array || ek_exp == .Slice || ek_exp == .Union || ek_exp == .Bit_Set {
+				bid = env.expected_type
+			}
+		}
 		if bid != types.INVALID && types.kind_of(env.tt, bid) == .Bit_Set {
 			bits: u64 = 0
 			for arg in e.args {
@@ -2397,8 +2415,43 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			}
 			return Const_Value{type = bid, int_value = bits}, true
 		}
-		if bid == types.INVALID && env.expected_type != types.INVALID && (types.kind_of(env.tt, env.expected_type) == .Struct || types.kind_of(env.tt, env.expected_type) == .Simd) {
-			bid = env.expected_type
+		if bid != types.INVALID && (types.kind_of(env.tt, bid) == .Array || types.kind_of(env.tt, bid) == .Slice) {
+			bid_base := strip_distinct_id(env.tt, bid)
+			info_lit := types.info_of(env.tt, bid_base)
+			count_lit := info_lit.array_len if types.kind_of(env.tt, bid_base) == .Array else len(e.args)
+			arr_lit_t := bid if types.kind_of(env.tt, bid_base) == .Array else types.add_array(env.tt, info_lit.elem, count_lit)
+			buf_lit := make([]u8, types.size_of(env.tt, arr_lit_t))
+			defer delete(buf_lit)
+			stride_lit := types.size_of(env.tt, info_lit.elem)
+			pos_lit := 0
+			ok_lit := true
+			for arg_lit, i_lit in e.args {
+				if arg_lit == nil { pos_lit = i_lit + 1; continue }
+				idx_lit := pos_lit
+				if i_lit < len(e.key_exprs) && e.key_exprs[i_lit] != nil {
+					kv_lit, kv_lit_ok := const_eval_expr(env, e.key_exprs[i_lit], false)
+					if !kv_lit_ok { ok_lit = false; break }
+					idx_lit = int(i64(kv_lit.int_value))
+				}
+				if idx_lit < 0 || idx_lit >= count_lit {
+					ok_lit = false
+					break
+				}
+				saved_exp_lit := env.expected_type
+				env.expected_type = info_lit.elem
+				av_lit, av_lit_ok := const_eval_expr(env, arg_lit, false)
+				env.expected_type = saved_exp_lit
+				if !av_lit_ok || !write_const_value_bytes(env.tt, buf_lit, idx_lit * stride_lit, av_lit, stride_lit) {
+					ok_lit = false
+					break
+				}
+				pos_lit = idx_lit + 1
+			}
+			if ok_lit {
+				out_lit := make([]u8, len(buf_lit))
+				copy(out_lit, buf_lit)
+				return Const_Value{type = bid, bytes = out_lit}, true
+			}
 		}
 		if bid != types.INVALID && types.kind_of(env.tt, bid) == .Simd {
 			sinfo := types.info_of(env.tt, bid)
@@ -2476,13 +2529,102 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				}
 			}
 		}
-diag.add(env.diags, e.pos, "expression is not a compile-time constant")
+		if e.left != nil && e.right != nil {
+			lv, lv_ok := const_eval_expr(env, e.left, false)
+			if lv_ok {
+				idx_v, idx_ok := const_eval_expr(env, e.right, false)
+				if idx_ok && types.is_integer(env.tt, idx_v.type) {
+					idx_i := int(i64(idx_v.int_value))
+					if lv.type == types.STRING || lv.type == types.CSTRING {
+						if idx_i >= 0 && idx_i < len(lv.string_bytes) {
+							return Const_Value{type = types.U8, int_value = u64(lv.string_bytes[idx_i])}, true
+						}
+					} else {
+						base_t := strip_distinct_id(env.tt, lv.type)
+						info := types.info_of(env.tt, base_t)
+						#partial switch types.kind_of(env.tt, base_t) {
+						case .Array, .Simd:
+							if idx_i >= 0 && idx_i < info.array_len {
+								elem_size := types.size_of(env.tt, info.elem)
+								if lv.bytes != nil {
+									if ev, ev_ok := read_const_value_at(env.tt, info.elem, lv.bytes, idx_i * elem_size); ev_ok {
+										return ev, true
+									}
+								} else {
+									// Zero-initialized aggregate constant.
+									zero_buf := make([]u8, elem_size)
+									defer delete(zero_buf)
+									if ev, ev_ok := read_const_value_at(env.tt, info.elem, zero_buf, 0); ev_ok {
+										return ev, true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		return {}, false
 	case .Address_Of, .Deref:
 diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		return {}, false
 	}
 	return {}, false
+}
+
+@(private)
+read_le_u64_sized :: proc(bytes: []u8, off, size: int) -> u64 {
+	v: u64 = 0
+	n := size
+	if n > 8 { n = 8 }
+	for i in 0 ..< n {
+		v |= u64(bytes[off + i]) << (8 * u32(i))
+	}
+	return v
+}
+
+@(private)
+read_const_value_at :: proc(tt: ^types.Table, type_id: types.ID, bytes: []u8, off: int) -> (Const_Value, bool) {
+	if types.is_distinct(tt, type_id) {
+		base_t := strip_distinct_id(tt, type_id)
+		v, ok := read_const_value_at(tt, base_t, bytes, off)
+		if !ok { return {}, false }
+		v.type = type_id
+		return v, true
+	}
+	k := types.kind_of(tt, type_id)
+	size := types.size_of(tt, type_id)
+	if off < 0 || size < 0 || off + size > len(bytes) {
+		return {}, false
+	}
+	#partial switch k {
+	case .Array, .Simd, .Struct, .Union:
+		b := make([]u8, size)
+		copy(b, bytes[off:off + size])
+		return Const_Value{type = type_id, bytes = b}, true
+	case .Bool:
+		if size < 1 { return {}, false }
+		return Const_Value{type = type_id, bool_value = bytes[off] != 0}, true
+	case .F32:
+		if size < 4 { return {}, false }
+		bits := u32(read_le_u64_sized(bytes, off, 4))
+		return Const_Value{type = type_id, float_value = f64(transmute(f32)bits)}, true
+	case .F64:
+		if size < 8 { return {}, false }
+		bits := read_le_u64_sized(bytes, off, 8)
+		return Const_Value{type = type_id, float_value = transmute(f64)bits}, true
+	case .String:
+		// String aggregate constants carry only the descriptor (length), not
+		// the backing text; element-wise reads are not meaningful here.
+		return {}, false
+	}
+	lo := read_le_u64_sized(bytes, off, size)
+	hi: u64 = 0
+	if size > 8 {
+		hi = read_le_u64_sized(bytes, off + 8, size - 8)
+	}
+	return Const_Value{type = type_id, int_value = lo, int_hi = hi}, true
 }
 
 @(private)
@@ -2954,11 +3096,23 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		return true
 
 	case .Array:
-		if e.kind != .Array_Literal && e.kind != .Set_Literal {
+		if e.kind != .Array_Literal && e.kind != .Set_Literal && e.kind != .Struct_Literal {
 			diag.add(env.diags, e.pos, "aggregate global initializer must be an %s literal", type_name(env.tt, expected))
 			return false
 		}
-		actual, actual_ok := resolve_type_expr(env.tt, e.type_expr, env.diags, "array type")
+		actual: types.ID = types.INVALID
+		actual_ok := false
+		if e.kind == .Struct_Literal {
+			if e.name != "" {
+				actual = types.find_named(env.tt, e.name)
+				actual_ok = actual != types.INVALID
+			} else {
+				actual = expected
+				actual_ok = true
+			}
+		} else {
+			actual, actual_ok = resolve_type_expr(env.tt, e.type_expr, env.diags, "array type")
+		}
 		if !actual_ok {
 			return false
 		}
@@ -2969,7 +3123,8 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				return false
 			}
 		}
-		info := types.info_of(env.tt, expected)
+		expected_base := strip_distinct_id(env.tt, expected)
+		info := types.info_of(env.tt, expected_base)
 		has_symbolic := false
 		for k in e.key_exprs {
 			if k != nil {
@@ -3603,6 +3758,33 @@ same_base_name :: proc(a, b: string) -> bool #no_bounds_check {
 	}
 	for k in 0 ..< la {
 		if a[ia + k] != b[ib + k] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+same_pkg_base_name :: proc(a, b: string) -> bool #no_bounds_check {
+	if a == b {
+		return true
+	}
+	if call_base_name(a) != call_base_name(b) {
+		return false
+	}
+	ia := -1
+	for i in 0 ..< len(a) {
+		if a[i] == '$' { ia = i; break }
+	}
+	ib := -1
+	for i in 0 ..< len(b) {
+		if b[i] == '$' { ib = i; break }
+	}
+	if ia < 0 || ib < 0 || ia != ib {
+		return false
+	}
+	for i in 0 ..< ia {
+		if a[i] != b[i] {
 			return false
 		}
 	}
@@ -7382,10 +7564,11 @@ is_const_int_expr :: proc(expr: ^checked.Expr) -> bool {
 fill_zero_value_expr :: proc(c: ^Checker, out: ^checked.Expr, tid: types.ID) {
 	tt := &c.program.types
 	out.type = tid
-	k := types.kind_of(tt, tid)
+	base_tid := strip_distinct_id(tt, tid)
+	k := types.kind_of(tt, base_tid)
 	#partial switch k {
 	case .Array, .Simd:
-		info := types.info_of(tt, tid)
+		info := types.info_of(tt, base_tid)
 		out.kind = .Array_Literal
 		out.args = make([]^checked.Expr, info.array_len)
 		for i in 0 ..< info.array_len {
@@ -7395,7 +7578,7 @@ fill_zero_value_expr :: proc(c: ^Checker, out: ^checked.Expr, tid: types.ID) {
 			fill_zero_value_expr(c, child, info.elem)
 		}
 	case .Struct:
-		data := types.struct_data(tt, tid)
+		data := types.struct_data(tt, base_tid)
 		out.kind = .Struct_Literal
 		out.args = make([]^checked.Expr, len(data.fields))
 		for fld, i in data.fields {
@@ -8478,9 +8661,15 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 
 	case .Uninitialized:
 		out := new_expr(c)
-		out.kind = .Int_Literal
 		out.pos = e.pos
-		out.type = c.expected_type if c.expected_type != types.INVALID else types.INT
+		t := c.expected_type if c.expected_type != types.INVALID else types.INT
+		k := types.kind_of(&c.program.types, t)
+		if k == .Array || k == .Struct || k == .Simd || k == .Union || k == .Dynamic || k == .Map || k == .Bit_Set {
+			fill_zero_value_expr(c, out, t)
+			return out
+		}
+		out.kind = .Int_Literal
+		out.type = t
 		out.int_value = 0
 		return out
 
@@ -9565,7 +9754,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			zout.int_value = 0
 			return zout
 		}
-		if struct_id != types.INVALID && types.kind_of(&c.program.types, struct_id) == .Simd {
+		if struct_id != types.INVALID && (types.kind_of(&c.program.types, struct_id) == .Simd || types.kind_of(&c.program.types, struct_id) == .Array) {
 			out := new_expr(c)
 			out.kind = .Array_Literal
 			out.pos = e.pos
@@ -9573,11 +9762,19 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			if len(e.args) > 0 {
 				out.args = make([]^checked.Expr, len(e.args))
 			}
+			base_struct_lit := strip_distinct_id(&c.program.types, struct_id)
+			elem_id_lit := types.info_of(&c.program.types, base_struct_lit).elem
 			saved_exp2 := c.expected_type
-			c.expected_type = types.elem_of(&c.program.types, struct_id)
+			c.expected_type = elem_id_lit
 			for arg, i in e.args {
+				if arg == nil { continue }
 				ca := check_expr(c, arg, false)
 				if ca == nil {
+					c.expected_type = saved_exp2
+					return nil
+				}
+				if !coerce_expr(c, ca, elem_id_lit) {
+					diag.add(c.diags, arg.pos, "aggregate literal element has type %s, expected %s", type_name(&c.program.types, ca.type), type_name(&c.program.types, elem_id_lit))
 					c.expected_type = saved_exp2
 					return nil
 				}
@@ -9881,15 +10078,19 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 				return nil
 			}
 		}
-		is_slice_lit := types.kind_of(&c.program.types, arr_id) == .Slice
+		arr_id_base := strip_distinct_id(&c.program.types, arr_id)
+		is_slice_lit := types.kind_of(&c.program.types, arr_id_base) == .Slice
+		slice_lit_type: types.ID = types.INVALID
 		if is_slice_lit {
-			arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, arr_id), len(e.args))
+			slice_lit_type = arr_id if types.kind_of(&c.program.types, arr_id) == .Slice else types.INVALID
+			arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, arr_id_base), len(e.args))
 		}
 		if types.kind_of(&c.program.types, arr_id) != .Array && types.kind_of(&c.program.types, arr_id) != .Simd {
 			diag.add(c.diags, e.pos, "array literal requires an array type, got %s", type_name(&c.program.types, arr_id))
 			return nil
 		}
-		info := types.info_of(&c.program.types, arr_id)
+		lit_base := strip_distinct_id(&c.program.types, arr_id)
+		info := types.info_of(&c.program.types, lit_base)
 		elem_type := info.elem
 		n := info.array_len
 		if len(e.args) > n || (len(e.args) < n && e.arg_names == nil && len(e.args) > 0) {
@@ -9924,7 +10125,7 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 		if is_slice_lit {
 			wrapped := new_expr(c)
 			wrapped.kind = .Conversion
-			wrapped.type = types.add_slice(&c.program.types, elem_type)
+			wrapped.type = slice_lit_type if slice_lit_type != types.INVALID else types.add_slice(&c.program.types, elem_type)
 			wrapped.pos = e.pos
 			wrapped.left = out
 			return wrapped
@@ -10229,7 +10430,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				if decl_bs.expr != nil && decl_bs.expr.kind == .Ident {
 					if c.proc_groups != nil {
 						for &g_bs in c.proc_groups^ {
-							if g_bs.name == decl_bs.expr.name || same_base_name(g_bs.name, decl_bs.expr.name) {
+							if g_bs.name == decl_bs.expr.name || same_pkg_base_name(g_bs.name, decl_bs.expr.name) {
 								e.name = g_bs.name
 								e.left = nil
 								break
@@ -10247,7 +10448,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							if c.proc_groups != nil {
 								matched_grp_bs := false
 								for &g2_bs in c.proc_groups^ {
-									if g2_bs.name == cur_bs || same_base_name(g2_bs.name, cur_bs) {
+									if g2_bs.name == cur_bs || same_pkg_base_name(g2_bs.name, cur_bs) {
 										e.name = g2_bs.name
 										e.left = nil
 										matched_grp_bs = true

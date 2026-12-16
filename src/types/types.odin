@@ -378,7 +378,14 @@ size_of :: proc(t: ^Table, id: ID) -> int {
 		if next == cur || next <= 0 { break }
 		cur = next
 	}
-	return info_of(t, cur).size
+	if cur <= 0 || cur >= ID(len(t.infos)) {
+		return 0
+	}
+	info := t.infos[cur]
+	if info.kind == .Array {
+		return size_of(t, info.elem) * info.array_len
+	}
+	return info.size
 }
 
 align_of :: proc(t: ^Table, id: ID) -> int {
@@ -388,7 +395,14 @@ align_of :: proc(t: ^Table, id: ID) -> int {
 		if next == cur || next <= 0 { break }
 		cur = next
 	}
-	return info_of(t, cur).align
+	if cur <= 0 || cur >= ID(len(t.infos)) {
+		return 1
+	}
+	info := t.infos[cur]
+	if info.kind == .Array {
+		return align_of(t, info.elem)
+	}
+	return info.align
 }
 
 elem_of :: proc(t: ^Table, id: ID) -> ID {
@@ -1025,11 +1039,15 @@ add_map :: proc(t: ^Table, key: ID, value: ID) -> ID {
 	}
 	kinfo := info_of(t, key)
 	vinfo := info_of(t, value)
-	value_off := (kinfo.size + vinfo.align - 1) / vinfo.align * vinfo.align if vinfo.align > 0 else kinfo.size
-	used_off := value_off + vinfo.size
-	max_align := kinfo.align
-	if vinfo.align > max_align {
-		max_align = vinfo.align
+	ksize := size_of(t, key)
+	kalign := align_of(t, key)
+	vsize := size_of(t, value)
+	valign := align_of(t, value)
+	value_off := (ksize + valign - 1) / valign * valign if valign > 0 else ksize
+	used_off := value_off + vsize
+	max_align := kalign
+	if valign > max_align {
+		max_align = valign
 	}
 	if max_align < 1 {
 		max_align = 1

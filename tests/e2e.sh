@@ -5188,6 +5188,43 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run named_array_brace_literals 42 'package main
+Vals :: [4]u64{10, 20, 30, 40}
+Pair :: distinct [4]u64
+P :: Pair{Vals[1], Vals[2], Vals[3], Vals[0]}
+Nest :: struct { a: Pair, b: Pair }
+Table :: [2]Nest
+G := Table{
+	{ {1, 2, 3, 4}, {5, 6, 7, 8} },
+	{ {9, 10, 11, 12}, {13, 14, 15, 16} },
+}
+main :: proc() -> int {
+	if P[0] != 20 || P[1] != 30 || P[2] != 40 || P[3] != 10 { return 1 }
+	if G[0].a[0] != 1 || G[0].b[3] != 8 { return 2 }
+	if G[1].a[1] != 10 || G[1].b[2] != 15 { return 3 }
+	return 42
+}'
+
+build_and_run multi_var_uninitialized_aggregate 42 'package main
+T :: distinct [4]u64
+S :: distinct struct { x, y: int }
+work :: proc(src: ^T) -> int {
+	a, b, c: T = ---, ---, src^
+	a[0] = 1
+	b[3] = 2
+	if a[1] != 0 || b[0] != 0 { return 1 }
+	if c[0] != 7 || c[3] != 11 { return 2 }
+	s1, s2: S = ---, ---
+	s1.x = 3
+	if s2.x != 0 || s2.y != 0 { return 3 }
+	return int(a[0]) + int(b[3]) + s1.x
+}
+main :: proc() -> int {
+	v := T{7, 8, 9, 11}
+	if work(&v) != 6 { return 1 }
+	return 42
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
