@@ -848,7 +848,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 	for id, i in arg_types {
 		k := types.kind_of(tt, id)
 		size := types.size_of(tt, id)
-		if k == .String || k == .Slice || k == .Any {
+		if k == .String || k == .Slice || k == .Any || k == .I128 || k == .U128 {
 			if reg_used + 2 <= len(ARG_REGS) {
 				loc := Arg_Location{kind = .Register, reg_start = reg_used, words = 2, size = 16}
 				loc.word_reg[0] = reg_used
@@ -1144,6 +1144,11 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			lea_r64_m64(e, .R8, .RBP, -i32(temp))
 			mov_m64_r64(e, .R8, 0, .RCX)
 			mov_m64_r64(e, .R8, 8, .RDX)
+		} else if arg_kind == .I128 || arg_kind == .U128 {
+			temp := alloc_temp(p, 16)
+			stage_offsets[i] = temp
+			mov_m64_r64(e, .RBP, -i32(temp), .RAX)
+			mov_m64_r64(e, .RBP, -i32(temp) + 8, .RDX)
 		} else if arg_kind == .F32 || arg_kind == .F64 {
 			temp := alloc_temp(p, 8)
 			stage_offsets[i] = temp
@@ -1179,7 +1184,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 		arg_kind := types.kind_of(tt, args[i].type)
 		src_disp := -i32(stage_offsets[i])
-		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any {
+		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .I128 || arg_kind == .U128 {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
 		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
@@ -1392,7 +1397,7 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 		}
 		src_disp := -i32(arg_offs[i])
 		arg_kind := types.kind_of(tt, arg_types[i])
-		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any {
+		if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .I128 || arg_kind == .U128 {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), 16)
 		} else if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 {
 			emit_copy_rbp_to_rsp(e, src_disp, i32(loc.stack_offset), loc.size)
@@ -1429,7 +1434,7 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 					mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 				}
 			}
-		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any {
+		} else if arg_kind == .String || arg_kind == .Slice || arg_kind == .Any || arg_kind == .I128 || arg_kind == .U128 {
 			for w in 0 ..< loc.words {
 				mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 			}
@@ -4541,16 +4546,388 @@ emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg) {
 }
 
 @(private)
+emit_int128_negate_slot :: proc(p: ^Proc_Builder, off: int) {
+	e := &p.m.e
+	xor_r32_r32(e, .R9, .R9)
+	mov_r64_m64(e, .RAX, .RBP, -i32(off))
+	not_r64(e, .RAX)
+	add_r64_imm32(e, .RAX, 1)
+	mov_m64_r64(e, .RBP, -i32(off), .RAX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(off) + 8)
+	not_r64(e, .RCX)
+	adc_r64_r64(e, .RCX, .R9)
+	mov_m64_r64(e, .RBP, -i32(off) + 8, .RCX)
+}
+
+@(private)
+emit_int128_dynamic_shift_slots :: proc(p: ^Proc_Builder, is_shl: bool, signed_right: bool, t1: int) {
+	e := &p.m.e
+	done_l := new_label(p)
+	mov_r64_r64(e, .R10, .RAX) // shift count
+	test_r64_r64(e, .R10, .R10)
+	nz_l := new_label(p)
+	emit_jcc(p, .NE, nz_l)
+	mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+	mov_r64_m64(e, .RDX, .RBP, -i32(t1) + 8)
+	emit_jmp(p, done_l)
+	bind_label(p, nz_l)
+	mov_r32_imm32(e, .RCX, 128)
+	cmp_r64_r64(e, .R10, .RCX)
+	lt128_l := new_label(p)
+	emit_jcc(p, .B, lt128_l)
+	if signed_right {
+		mov_r64_m64(e, .RDX, .RBP, -i32(t1) + 8)
+		sar_r64_imm8(e, .RDX, 63)
+		mov_r64_r64(e, .RAX, .RDX)
+	} else {
+		xor_r32_r32(e, .RAX, .RAX)
+		xor_r32_r32(e, .RDX, .RDX)
+	}
+	emit_jmp(p, done_l)
+	bind_label(p, lt128_l)
+	mov_r32_imm32(e, .RCX, 64)
+	cmp_r64_r64(e, .R10, .RCX)
+	lt64_l := new_label(p)
+	emit_jcc(p, .B, lt64_l)
+	sub_r64_imm32(e, .R10, 64)
+	if is_shl {
+		mov_r64_m64(e, .RDX, .RBP, -i32(t1))
+		mov_r64_r64(e, .RCX, .R10)
+		shl_r64_cl(e, .RDX)
+		xor_r32_r32(e, .RAX, .RAX)
+	} else if signed_right {
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+		mov_r64_r64(e, .RDX, .RAX)
+		sar_r64_imm8(e, .RDX, 63)
+		mov_r64_r64(e, .RCX, .R10)
+		sar_r64_cl(e, .RAX)
+	} else {
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+		mov_r64_r64(e, .RCX, .R10)
+		shr_r64_cl(e, .RAX)
+		xor_r32_r32(e, .RDX, .RDX)
+	}
+	emit_jmp(p, done_l)
+	bind_label(p, lt64_l)
+	mov_r64_m64(e, .R8, .RBP, -i32(t1))
+	mov_r64_m64(e, .R9, .RBP, -i32(t1) + 8)
+	if is_shl {
+		mov_r64_r64(e, .RAX, .R8)
+		mov_r64_r64(e, .RCX, .R10)
+		shl_r64_cl(e, .RAX)
+		mov_r32_imm32(e, .RCX, 64)
+		sub_r64_r64(e, .RCX, .R10)
+		mov_r64_r64(e, .R11, .R8)
+		shr_r64_cl(e, .R11)
+		mov_r64_r64(e, .RDX, .R9)
+		mov_r64_r64(e, .RCX, .R10)
+		shl_r64_cl(e, .RDX)
+		or_r64_r64(e, .RDX, .R11)
+	} else {
+		mov_r64_r64(e, .RAX, .R8)
+		mov_r64_r64(e, .RCX, .R10)
+		shr_r64_cl(e, .RAX)
+		mov_r32_imm32(e, .RCX, 64)
+		sub_r64_r64(e, .RCX, .R10)
+		mov_r64_r64(e, .R11, .R9)
+		shl_r64_cl(e, .R11)
+		or_r64_r64(e, .RAX, .R11)
+		mov_r64_r64(e, .RDX, .R9)
+		mov_r64_r64(e, .RCX, .R10)
+		if signed_right {
+			sar_r64_cl(e, .RDX)
+		} else {
+			shr_r64_cl(e, .RDX)
+		}
+	}
+	bind_label(p, done_l)
+}
+
+@(private)
+emit_int128_divmod_slots :: proc(p: ^Proc_Builder, op: checked.Binary_Op, signed128: bool, t1, t2: int) {
+	e := &p.m.e
+	q_off := alloc_temp(p, 16)
+	r_off := alloc_temp(p, 16)
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(q_off), .RAX)
+	mov_m64_r64(e, .RBP, -i32(q_off) + 8, .RAX)
+	mov_m64_r64(e, .RBP, -i32(r_off), .RAX)
+	mov_m64_r64(e, .RBP, -i32(r_off) + 8, .RAX)
+	if signed128 {
+		xor_r32_r32(e, .R11, .R11)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+		test_r64_r64(e, .RAX, .RAX)
+		pos_a_l := new_label(p)
+		emit_jcc(p, .NS, pos_a_l)
+		mov_r32_imm32(e, .R11, 1)
+		emit_int128_negate_slot(p, t1)
+		bind_label(p, pos_a_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t2) + 8)
+		test_r64_r64(e, .RAX, .RAX)
+		pos_b_l := new_label(p)
+		emit_jcc(p, .NS, pos_b_l)
+		add_r64_imm32(e, .R11, 2)
+		emit_int128_negate_slot(p, t2)
+		bind_label(p, pos_b_l)
+	}
+	// Check divisor == 0 by forcing a divide error.
+	div_zero_l := new_label(p)
+	div_ok_l := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(t2))
+	mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
+	or_r64_r64(e, .RAX, .RCX)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, div_zero_l)
+	emit_jmp(p, div_ok_l)
+	bind_label(p, div_zero_l)
+	xor_r32_r32(e, .RDX, .RDX)
+	xor_r32_r32(e, .RCX, .RCX)
+	div_r64(e, .RCX)
+	bind_label(p, div_ok_l)
+	mov_r32_imm32(e, .R10, 128)
+	loop_l := new_label(p)
+	bind_label(p, loop_l)
+	mov_r64_m64(e, .R8, .RBP, -i32(t1) + 8)
+	shr_r64_imm8(e, .R8, 63)
+	mov_r64_m64(e, .RAX, .RBP, -i32(r_off))
+	mov_r64_m64(e, .RCX, .RBP, -i32(r_off) + 8)
+	add_r64_r64(e, .RAX, .RAX)
+	adc_r64_r64(e, .RCX, .RCX)
+	or_r64_r64(e, .RAX, .R8)
+	mov_m64_r64(e, .RBP, -i32(r_off), .RAX)
+	mov_m64_r64(e, .RBP, -i32(r_off) + 8, .RCX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+	add_r64_r64(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(t1), .RAX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(t1) + 8)
+	adc_r64_r64(e, .RCX, .RCX)
+	mov_m64_r64(e, .RBP, -i32(t1) + 8, .RCX)
+	less_l := new_label(p)
+	ge_l := new_label(p)
+	done_sub_l := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(r_off) + 8)
+	mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .B, less_l)
+	emit_jcc(p, .A, ge_l)
+	mov_r64_m64(e, .RAX, .RBP, -i32(r_off))
+	mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .B, less_l)
+	bind_label(p, ge_l)
+	mov_r64_m64(e, .RAX, .RBP, -i32(r_off))
+	mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+	sub_r64_r64(e, .RAX, .RCX)
+	mov_m64_r64(e, .RBP, -i32(r_off), .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(r_off) + 8)
+	mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
+	sbb_r64_r64(e, .RAX, .RCX)
+	mov_m64_r64(e, .RBP, -i32(r_off) + 8, .RAX)
+	mov_r32_imm32(e, .R9, 1)
+	emit_jmp(p, done_sub_l)
+	bind_label(p, less_l)
+	xor_r32_r32(e, .R9, .R9)
+	bind_label(p, done_sub_l)
+	mov_r64_m64(e, .RAX, .RBP, -i32(q_off))
+	add_r64_r64(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(q_off), .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(q_off) + 8)
+	adc_r64_r64(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(q_off) + 8, .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(q_off))
+	or_r64_r64(e, .RAX, .R9)
+	mov_m64_r64(e, .RBP, -i32(q_off), .RAX)
+	sub_r64_imm32(e, .R10, 1)
+	emit_jcc(p, .NE, loop_l)
+	if signed128 {
+		// Quotient is negative iff exactly one operand was negative.
+		q_sign_done := new_label(p)
+		mov_r64_r64(e, .RAX, .R11)
+		shr_r64_imm8(e, .RAX, 1)
+		xor_r64_r64(e, .RAX, .R11)
+		and_r64_imm32(e, .RAX, 1)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, q_sign_done)
+		emit_int128_negate_slot(p, q_off)
+		bind_label(p, q_sign_done)
+		// Remainder has the sign of the dividend.
+		r_sign_done := new_label(p)
+		mov_r64_r64(e, .RAX, .R11)
+		and_r64_imm32(e, .RAX, 1)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, r_sign_done)
+		emit_int128_negate_slot(p, r_off)
+		bind_label(p, r_sign_done)
+		if op == .Mod {
+			mod_done_l := new_label(p)
+			mod_add_l := new_label(p)
+			mov_r64_r64(e, .RAX, .R11)
+			shr_r64_imm8(e, .RAX, 1)
+			xor_r64_r64(e, .RAX, .R11)
+			and_r64_imm32(e, .RAX, 1)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, mod_done_l)
+			mov_r64_m64(e, .RAX, .RBP, -i32(r_off))
+			mov_r64_m64(e, .RCX, .RBP, -i32(r_off) + 8)
+			or_r64_r64(e, .RAX, .RCX)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, mod_done_l)
+			mov_r64_r64(e, .RAX, .R11)
+			and_r64_imm32(e, .RAX, 2)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, mod_add_l)
+			// divisor was negative: remainder += original divisor = remainder - abs(divisor)
+			mov_r64_m64(e, .RAX, .RBP, -i32(r_off))
+			mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+			sub_r64_r64(e, .RAX, .RCX)
+			mov_m64_r64(e, .RBP, -i32(r_off), .RAX)
+			mov_r64_m64(e, .RAX, .RBP, -i32(r_off) + 8)
+			mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
+			sbb_r64_r64(e, .RAX, .RCX)
+			mov_m64_r64(e, .RBP, -i32(r_off) + 8, .RAX)
+			emit_jmp(p, mod_done_l)
+			bind_label(p, mod_add_l)
+			mov_r64_m64(e, .RAX, .RBP, -i32(r_off))
+			mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+			add_r64_r64(e, .RAX, .RCX)
+			mov_m64_r64(e, .RBP, -i32(r_off), .RAX)
+			mov_r64_m64(e, .RAX, .RBP, -i32(r_off) + 8)
+			mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
+			adc_r64_r64(e, .RAX, .RCX)
+			mov_m64_r64(e, .RBP, -i32(r_off) + 8, .RAX)
+			bind_label(p, mod_done_l)
+		}
+	}
+	if op == .Quo {
+		mov_r64_m64(e, .RAX, .RBP, -i32(q_off))
+		mov_r64_m64(e, .RDX, .RBP, -i32(q_off) + 8)
+	} else {
+		mov_r64_m64(e, .RAX, .RBP, -i32(r_off))
+		mov_r64_m64(e, .RDX, .RBP, -i32(r_off) + 8)
+	}
+}
+
+@(private)
+emit_int128_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, signed128: bool, old_off, rhs_off: int) {
+	e := &p.m.e
+	t1 := alloc_temp(p, 16)
+	t2 := alloc_temp(p, 16)
+	mov_r64_m64(e, .R8, .RBP, -i32(old_off))
+	mov_m64_r64(e, .RBP, -i32(t1), .R8)
+	mov_r64_m64(e, .R8, .RBP, -i32(old_off) + 8)
+	mov_m64_r64(e, .RBP, -i32(t1) + 8, .R8)
+	mov_r64_m64(e, .R8, .RBP, -i32(rhs_off))
+	mov_m64_r64(e, .RBP, -i32(t2), .R8)
+	mov_r64_m64(e, .R8, .RBP, -i32(rhs_off) + 8)
+	mov_m64_r64(e, .RBP, -i32(t2) + 8, .R8)
+	switch op {
+	case .Add:
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+		add_r64_r64(e, .RAX, .RCX)
+		mov_r64_r64(e, .R8, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
+		adc_r64_r64(e, .RAX, .RCX)
+		mov_r64_r64(e, .RDX, .RAX)
+		mov_r64_r64(e, .RAX, .R8)
+	case .Sub:
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+		sub_r64_r64(e, .RAX, .RCX)
+		mov_r64_r64(e, .R8, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
+		sbb_r64_r64(e, .RAX, .RCX)
+		mov_r64_r64(e, .RDX, .RAX)
+		mov_r64_r64(e, .RAX, .R8)
+	case .Mul:
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+		mul_r64(e, .RCX)
+		mov_r64_r64(e, .R8, .RAX)
+		mov_r64_r64(e, .R9, .RDX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
+		imul_r64_r64(e, .RAX, .RCX)
+		add_r64_r64(e, .R9, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+		imul_r64_r64(e, .RAX, .RCX)
+		add_r64_r64(e, .R9, .RAX)
+		mov_r64_r64(e, .RAX, .R8)
+		mov_r64_r64(e, .RDX, .R9)
+	case .And, .Or, .Xor, .AndNot:
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+		if op == .AndNot { not_r64(e, .RCX) }
+		if op == .AndNot || op == .And { and_r64_r64(e, .RAX, .RCX) }
+		else if op == .Or { or_r64_r64(e, .RAX, .RCX) }
+		else { xor_r64_r64(e, .RAX, .RCX) }
+		mov_r64_r64(e, .R8, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
+		if op == .AndNot { not_r64(e, .RCX) }
+		if op == .AndNot || op == .And { and_r64_r64(e, .RAX, .RCX) }
+		else if op == .Or { or_r64_r64(e, .RAX, .RCX) }
+		else { xor_r64_r64(e, .RAX, .RCX) }
+		mov_r64_r64(e, .RDX, .RAX)
+		mov_r64_r64(e, .RAX, .R8)
+	case .Quo, .Rem, .Mod:
+		bop := checked.Binary_Op.Quo
+		if op == .Rem { bop = .Rem }
+		else if op == .Mod { bop = .Mod }
+		emit_int128_divmod_slots(p, bop, signed128, t1, t2)
+	case .Shl, .Shr:
+		count_high_l := new_label(p)
+		count_ready_l := new_label(p)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t2) + 8)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, count_high_l)
+		mov_r32_imm32(e, .RAX, 128)
+		emit_jmp(p, count_ready_l)
+		bind_label(p, count_high_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t2))
+		bind_label(p, count_ready_l)
+		emit_int128_dynamic_shift_slots(p, op == .Shl, op == .Shr && signed128, t1)
+	case .Set, .LAnd, .LOr:
+		unreachable()
+	case:
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+		mov_r64_m64(e, .RDX, .RBP, -i32(t1) + 8)
+	}
+}
+
+@(private)
 emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
+	tt128 := &p.m.program.types
+	signed128 := types.is_signed_integer(tt128, expr.type) || types.is_signed_integer(tt128, expr.left.type)
+	if expr.binary_op != .Shl && expr.binary_op != .Shr {
+		signed128 = signed128 || types.is_signed_integer(tt128, expr.right.type)
+	}
 	t1 := alloc_temp(p, 16)
 	t2 := alloc_temp(p, 16)
 	emit_expr(p, expr.left)
 	mov_m64_r64(e, .RBP, -i32(t1), .RAX)
 	mov_m64_r64(e, .RBP, -i32(t1) + 8, .RDX)
 	if (expr.binary_op == .Shr || expr.binary_op == .Shl) && expr.right.kind == .Int_Literal {
-		cnt := int(expr.right.int_value & 127)
+		cnt := int(expr.right.int_value)
+		if expr.right.int_hi != 0 {
+			cnt = 128
+		}
 		if cnt == 0 {
+			return
+		}
+		if cnt >= 128 {
+			if expr.binary_op == .Shr && signed128 {
+				mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
+				sar_r64_imm8(e, .RAX, 63)
+				mov_r64_r64(e, .RDX, .RAX)
+			} else {
+				xor_r32_r32(e, .RAX, .RAX)
+				xor_r32_r32(e, .RDX, .RDX)
+			}
 			return
 		}
 		mov_r64_m64(e, .RAX, .RBP, -i32(t1))
@@ -4559,7 +4936,7 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			if cnt >= 64 {
 				mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
 				if cnt == 64 {
-					if expr.type == types.I128 {
+					if signed128 {
 						mov_r64_r64(e, .RDX, .RAX)
 						sar_r64_imm8(e, .RDX, 63)
 					} else {
@@ -4567,17 +4944,22 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					}
 				} else {
 					mov_r64_r64(e, .RDX, .RAX)
-					if expr.type == types.I128 {
+					if signed128 {
 						sar_r64_imm8(e, .RDX, 63)
+						sar_r64_imm8(e, .RAX, u8(cnt - 64))
 					} else {
 						xor_r32_r32(e, .RDX, .RDX)
+						shr_r64_imm8(e, .RAX, u8(cnt - 64))
 					}
-					shr_r64_imm8(e, .RAX, u8(cnt - 64))
 				}
 				return
 			}
 			mov_r64_r64(e, .R8, .RDX)
-			shr_r64_imm8(e, .RDX, u8(cnt))
+			if signed128 {
+				sar_r64_imm8(e, .RDX, u8(cnt))
+			} else {
+				shr_r64_imm8(e, .RDX, u8(cnt))
+			}
 			mov_r64_r64(e, .R9, .R8)
 			shl_r64_imm8(e, .R9, u8(64 - cnt))
 			shr_r64_imm8(e, .RAX, u8(cnt))
@@ -4600,6 +4982,12 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			return
 		}
 	}
+	if expr.binary_op == .Shl || expr.binary_op == .Shr {
+		emit_expr(p, expr.right)
+		signed_right := expr.binary_op == .Shr && signed128
+		emit_int128_dynamic_shift_slots(p, expr.binary_op == .Shl, signed_right, t1)
+		return
+	}
 	emit_expr(p, expr.right)
 	mov_m64_r64(e, .RBP, -i32(t2), .RAX)
 	mov_m64_r64(e, .RBP, -i32(t2) + 8, .RDX)
@@ -4616,8 +5004,6 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_bool_from_flags(e, .E if expr.binary_op == .Eq else .NE)
 	case .Lt, .Le, .Gt, .Ge:
 		{
-			tt128 := &p.m.program.types
-			signed128 := types.is_signed_integer(tt128, expr.left.type) || types.is_signed_integer(tt128, expr.right.type)
 			hi_less := Condition.B if !signed128 else Condition.L
 			hi_greater := Condition.A if !signed128 else Condition.G
 			lo_cond := Condition.B
@@ -4630,11 +5016,17 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			true_l := new_label(p)
 			false_l := new_label(p)
 			done_l := new_label(p)
+			hi_true := hi_less
+			hi_false := hi_greater
+			if expr.binary_op == .Gt || expr.binary_op == .Ge {
+				hi_true = hi_greater
+				hi_false = hi_less
+			}
 			mov_r64_m64(e, .RAX, .RBP, -i32(t1) + 8)
 			mov_r64_m64(e, .RCX, .RBP, -i32(t2) + 8)
 			cmp_r64_r64(e, .RAX, .RCX)
-			emit_jcc(p, hi_greater, true_l)
-			emit_jcc(p, hi_less, false_l)
+			emit_jcc(p, hi_true, true_l)
+			emit_jcc(p, hi_false, false_l)
 			mov_r64_m64(e, .RAX, .RBP, -i32(t1))
 			mov_r64_m64(e, .RCX, .RBP, -i32(t2))
 			cmp_r64_r64(e, .RAX, .RCX)
@@ -4699,6 +5091,8 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		else { xor_r64_r64(e, .RAX, .RCX) }
 		mov_r64_r64(e, .RDX, .RAX)
 		mov_r64_r64(e, .RAX, .R8)
+	case .Quo, .Rem, .Mod:
+		emit_int128_divmod_slots(p, expr.binary_op, signed128, t1, t2)
 	case:
 		mov_r64_m64(e, .RAX, .RBP, -i32(t1))
 		mov_r64_m64(e, .RCX, .RBP, -i32(t2))
@@ -4720,7 +5114,11 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 		lit_kind := types.kind_of(&p.m.program.types, expr.type)
 		if lit_kind == .I128 || lit_kind == .U128 {
-			xor_r32_r32(e, .RDX, .RDX)
+			if expr.int_hi == 0 {
+				xor_r32_r32(e, .RDX, .RDX)
+			} else {
+				mov_r64_imm64(e, .RDX, expr.int_hi)
+			}
 		} else if is_int_scalar_kind(lit_kind) {
 			emit_normalize_rax(e, lit_kind)
 		}
@@ -5749,7 +6147,9 @@ case .Complex_Construct:
 				break
 			}
 			not_r64(e, .RAX)
-			if is_int_scalar_kind(types.kind_of(&p.m.program.types, expr.type)) {
+			if types.kind_of(&p.m.program.types, expr.type) == .I128 || types.kind_of(&p.m.program.types, expr.type) == .U128 {
+				not_r64(e, .RDX)
+			} else if is_int_scalar_kind(types.kind_of(&p.m.program.types, expr.type)) {
 				emit_normalize_rax(e, types.kind_of(&p.m.program.types, expr.type))
 			} else if types.kind_of(&p.m.program.types, expr.type) == .Bit_Set {
 				emit_mask_bits(p, expr.type)
@@ -5835,6 +6235,12 @@ case .Complex_Construct:
 				mov_r64_imm64(e, .RCX, 0x8000000000000000)
 				xor_r64_r64(e, .RAX, .RCX)
 				movq_xmm_r64(e, .XMM0, .RAX)
+			} else if types.kind_of(&p.m.program.types, expr.left.type) == .I128 || types.kind_of(&p.m.program.types, expr.left.type) == .U128 {
+				not_r64(e, .RAX)
+				not_r64(e, .RDX)
+				xor_r32_r32(e, .R8, .R8)
+				add_r64_imm32(e, .RAX, 1)
+				adc_r64_r64(e, .RDX, .R8)
 			} else {
 				neg_r64(e, .RAX)
 				neg_result_kind := types.kind_of(&p.m.program.types, expr.type)
@@ -5855,6 +6261,18 @@ case .Complex_Construct:
 					mov_r64_imm64(e, .RCX, 0x7fffffffffffffff)
 					and_r64_r64(e, .RAX, .RCX)
 					movq_xmm_r64(e, .XMM0, .RAX)
+				} else if ak == .I128 || ak == .U128 {
+					if ak == .I128 {
+						done_l := new_label(p)
+						test_r64_r64(e, .RDX, .RDX)
+						emit_jcc(p, .NS, done_l)
+						not_r64(e, .RAX)
+						not_r64(e, .RDX)
+						xor_r32_r32(e, .R8, .R8)
+						add_r64_imm32(e, .RAX, 1)
+						adc_r64_r64(e, .RDX, .R8)
+						bind_label(p, done_l)
+					}
 				} else {
 					done_l := new_label(p)
 					test_r64_r64(e, .RAX, .RAX)
@@ -6983,6 +7401,33 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				mov_r64_m64(e, .RCX, .RBP, -i32(assign_f_off))
 			}
 			emit_store_float_at_reg(e, lhs_kind, .RCX, 0)
+		} else if types.kind_of(&p.m.program.types, stmt.lhs.type) == .I128 || types.kind_of(&p.m.program.types, stmt.lhs.type) == .U128 {
+			assign_128_off := alloc_temp(p, 8)
+			emit_lvalue_addr(p, stmt.lhs)
+			mov_m64_r64(e, .RBP, -i32(assign_128_off), .RAX)
+			if stmt.assign_op == .Set {
+				emit_expr(p, stmt.expr)
+			} else {
+				emit_load_at_rax(p, stmt.lhs.type)
+				old_off := alloc_temp(p, 16)
+				mov_m64_r64(e, .RBP, -i32(old_off), .RAX)
+				mov_m64_r64(e, .RBP, -i32(old_off) + 8, .RDX)
+				emit_expr(p, stmt.expr)
+				rhs_off := alloc_temp(p, 16)
+				mov_m64_r64(e, .RBP, -i32(rhs_off), .RAX)
+				rhs_kind := types.kind_of(&p.m.program.types, stmt.expr.type)
+				if rhs_kind == .I128 || rhs_kind == .U128 {
+					mov_m64_r64(e, .RBP, -i32(rhs_off) + 8, .RDX)
+				} else {
+					xor_r32_r32(e, .RDX, .RDX)
+					mov_m64_r64(e, .RBP, -i32(rhs_off) + 8, .RDX)
+				}
+				lhs_kind_128 := types.kind_of(&p.m.program.types, stmt.lhs.type)
+				emit_int128_compound_op(p, stmt.assign_op, lhs_kind_128 == .I128, old_off, rhs_off)
+			}
+			mov_r64_m64(e, .RCX, .RBP, -i32(assign_128_off))
+			mov_m64_r64(e, .RCX, 0, .RAX)
+			mov_m64_r64(e, .RCX, 8, .RDX)
 		} else if (stmt.assign_op == .LAnd || stmt.assign_op == .LOr) && types.kind_of(&p.m.program.types, stmt.lhs.type) == .Bool {
 			assign_b_off := alloc_temp(p, 8)
 			emit_lvalue_addr(p, stmt.lhs)
@@ -7073,6 +7518,13 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				temp_off := alloc_temp(p, 16)
 				lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 				emit_copy_bytes(e, 16)
+				emit_defers_above(p, 0)
+				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
+			} else if ret_kind == .I128 || ret_kind == .U128 {
+				temp_off := alloc_temp(p, 16)
+				mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
+				mov_m64_r64(e, .RBP, -i32(temp_off) + 8, .RDX)
 				emit_defers_above(p, 0)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
@@ -8057,7 +8509,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 				}
 			}
-		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 {
+		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .I128 || pkind == .U128 {
 			for w in 0 ..< loc.words {
 				mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), ARG_REGS[loc.word_reg[w]])
 			}
@@ -8083,7 +8535,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		} else if pkind == .F64 {
 			movsd_xmm_m64(&m.e, .XMM0, .RBP, stack_disp)
 			movsd_m64_xmm(&m.e, .RBP, disp, .XMM0)
-		} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Map || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 {
+		} else if pkind == .String || pkind == .Slice || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Map || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .I128 || pkind == .U128 {
 			emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 		} else {
 			if is_int_scalar_kind(pkind) {

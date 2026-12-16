@@ -46,6 +46,7 @@ Expr :: struct {
 	binary_op: Binary_Op,
 	pos: int,
 	int_value: u64,
+	int_hi: u64,
 	float_value: f64,
 	left: ^Expr,
 	right: ^Expr,

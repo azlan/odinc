@@ -107,6 +107,7 @@ Token :: struct {
 	end: int,
 	line: int,
 	int_value: u64,
+	int_hi: u64,
 	float_value: f64,
 }
 
@@ -860,8 +861,8 @@ scan_int :: proc(l: ^Lexer) -> Token {
 		}
 	}
 
-	max_u64 := ~u64(0)
-	value := u64(0)
+	max_u128 := ~u128(0)
+	value := u128(0)
 	digits := 0
 	valid := true
 
@@ -885,14 +886,16 @@ scan_int :: proc(l: ^Lexer) -> Token {
 			continue
 		}
 		digits += 1
-		if value > (max_u64 - d) / base {
+		d128 := u128(d)
+		b128 := u128(base)
+		if value > (max_u128 - d128) / b128 {
 			if valid {
-				diag.add(l.diags, start, "integer literal overflows 64 bits")
+				diag.add(l.diags, start, "integer literal overflows 128 bits")
 			}
 			valid = false
 			continue
 		}
-		value = value * base + d
+		value = value * b128 + d128
 	}
 
 	if digits == 0 && valid {
@@ -900,11 +903,14 @@ scan_int :: proc(l: ^Lexer) -> Token {
 		valid = false
 	}
 
+	v64 := u64(value) if valid else 0
+	hi64 := u64(value >> 64) if valid else 0
 	return Token{
 		kind = .Int_Lit,
 		pos = start,
 		end = l.pos,
-		int_value = value if valid else 0,
+		int_value = v64,
+		int_hi = hi64,
 		imaginary = imaginary,
 	}
 }

@@ -6471,6 +6471,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.kind = .Int_Literal
 			node.pos = tok.pos
 			node.int_value = tok.int_value
+			node.int_hi = tok.int_hi
 		}
 		return node, true
 

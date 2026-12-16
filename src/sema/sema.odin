@@ -81,6 +81,7 @@ Const_State :: enum { Unresolved, Evaluating, Resolved, Failed }
 Const_Value :: struct {
 	type: types.ID,
 	int_value: u64,
+	int_hi: u64,
 	// True for a non-negative INT literal whose magnitude exceeds signed i64.
 	int_wide: bool,
 	bool_value: bool,
@@ -111,33 +112,64 @@ wrap_int_value :: proc(tt: ^types.Table, id: types.ID, value: u64) -> u64 {
 }
 
 @(private)
-int_literal_fits_type :: proc(tt: ^types.Table, raw: u64, target: types.ID) -> bool {
+int_literal_fits_type128 :: proc(tt: ^types.Table, raw_lo, raw_hi: u64, target: types.ID) -> bool {
 	if !types.is_integer(tt, target) {
 		return false
 	}
 	bits := uint(types.integer_size(tt, target) * 8)
 	if types.is_signed_integer(tt, target) {
-		if bits >= 64 {
-			return raw <= (u64(1) << 63) - 1
+		if bits >= 128 {
+			return (raw_hi & (u64(1) << 63)) == 0
 		}
-		return raw <= (u64(1) << (bits - 1)) - 1
+		if raw_hi != 0 {
+			return false
+		}
+		if bits >= 64 {
+			return raw_lo <= (u64(1) << 63) - 1
+		}
+		return raw_lo <= (u64(1) << (bits - 1)) - 1
+	}
+	if bits >= 128 {
+		return true
+	}
+	if raw_hi != 0 {
+		return false
 	}
 	if bits >= 64 {
 		return true
 	}
-	return raw <= (u64(1) << bits) - 1
+	return raw_lo <= (u64(1) << bits) - 1
 }
 
 @(private)
-negative_literal_fits_type :: proc(tt: ^types.Table, magnitude: u64, target: types.ID) -> bool {
+int_literal_fits_type :: proc(tt: ^types.Table, raw: u64, target: types.ID) -> bool {
+	return int_literal_fits_type128(tt, raw, 0, target)
+}
+
+@(private)
+negative_literal_fits_type128 :: proc(tt: ^types.Table, mag_lo, mag_hi: u64, target: types.ID) -> bool {
 	if !types.is_signed_integer(tt, target) {
 		return false
 	}
 	bits := uint(types.integer_size(tt, target) * 8)
-	if bits >= 64 {
-		return magnitude <= (u64(1) << 63)
+	if bits >= 128 {
+		if mag_hi < (u64(1) << 63) {
+			return true
+		}
+		return mag_hi == (u64(1) << 63) && mag_lo == 0
 	}
-	return magnitude <= (u64(1) << (bits - 1))
+	if mag_hi != 0 {
+		return false
+	}
+	if bits >= 64 {
+		return mag_lo <= (u64(1) << 63)
+	}
+	return mag_lo <= (u64(1) << (bits - 1))
+}
+
+@(private)
+negative_literal_fits_type :: proc(tt: ^types.Table, magnitude: u64, target: types.ID) -> bool {
+	return negative_literal_fits_type128(tt, magnitude, 0, target)
 }
 
 @(private)
@@ -952,10 +984,10 @@ const_int_to_type :: proc(tt: ^types.Table, val: Const_Value, target: types.ID) 
 		return {}, false
 	}
 	if val.int_wide {
-		if types.is_signed_integer(tt, target) || !int_literal_fits_type(tt, val.int_value, target) {
+		if !int_literal_fits_type128(tt, val.int_value, val.int_hi, target) {
 			return {}, false
 		}
-		return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value)}, true
+		return Const_Value{type = target, int_value = wrap_int_value(tt, target, val.int_value), int_hi = val.int_hi if types.integer_size(tt, target) >= 16 else 0}, true
 	}
 	if types.is_signed_integer(tt, target) {
 		v := i64(val.int_value)
@@ -1011,7 +1043,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 	#partial switch e.kind {
 	case .Int_Literal:
 		_ = allow_i64_min_magnitude
-		return Const_Value{type = types.INT, int_value = e.int_value, int_wide = e.int_value > (u64(1) << 63) - 1}, true
+		return Const_Value{type = types.INT, int_value = e.int_value, int_hi = e.int_hi, int_wide = e.int_hi != 0 || e.int_value > (u64(1) << 63) - 1}, true
 
 	case .Imaginary_Literal:
 		return Const_Value{type = types.COMPLEX128, float_value = 0, imag_value = e.float_value}, true
@@ -1832,12 +1864,19 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			target_kind := types.kind_of(env.tt, target_type)
 			if types.is_integer_kind(target_kind) {
 				converted: u64
+				converted_hi: u64 = 0
 				if arg_kind == .F32 || arg_kind == .F64 {
 					converted = u64(i64(arg_val.float_value))
 				} else {
 					converted = arg_val.int_value
+					if target_type == types.I128 || target_type == types.U128 {
+						converted_hi = arg_val.int_hi
+						if (arg_kind == .I128) {
+							converted_hi = arg_val.int_hi
+						}
+					}
 				}
-				return Const_Value{type = target_type, int_value = wrap_int_value(env.tt, target_type, converted)}, true
+				return Const_Value{type = target_type, int_value = wrap_int_value(env.tt, target_type, converted), int_hi = converted_hi}, true
 			}
 			value: f64
 			if arg_kind == .F32 || arg_kind == .F64 {
@@ -3644,7 +3683,7 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 		return 2
 	}
 	if arg.kind == .Int_Literal && arg.type == types.INT {
-		if types.is_integer(&c.program.types, want) && int_literal_fits_type(&c.program.types, arg.int_value, want) {
+		if types.is_integer(&c.program.types, want) && int_literal_fits_type128(&c.program.types, arg.int_value, arg.int_hi, want) {
 			return 1
 		}
 		if types.is_float(&c.program.types, want) {
@@ -3655,8 +3694,8 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 		}
 		return -1
 	}
-	if magnitude, is_neg := negative_int_literal_magnitude(arg); is_neg {
-		if types.is_integer(&c.program.types, want) && negative_literal_fits_type(&c.program.types, magnitude, want) {
+	if magnitude, mag_hi, is_neg := negative_int_literal_magnitude(arg); is_neg {
+		if types.is_integer(&c.program.types, want) && negative_literal_fits_type128(&c.program.types, magnitude, mag_hi, want) {
 			return 1
 		}
 		return -1
@@ -7028,12 +7067,12 @@ is_lvalue :: proc(e: ^checked.Expr) -> bool {
 }
 
 @(private)
-negative_int_literal_magnitude :: proc(expr: ^checked.Expr) -> (u64, bool) {
+negative_int_literal_magnitude :: proc(expr: ^checked.Expr) -> (u64, u64, bool) {
 	if expr != nil && expr.kind == .Unary && expr.unary_op == .Neg && expr.left != nil &&
 		expr.left.kind == .Int_Literal && expr.left.type == types.INT {
-		return expr.left.int_value, true
+		return expr.left.int_value, expr.left.int_hi, true
 	}
-	return 0, false
+	return 0, 0, false
 }
 
 // Allow an untyped-style string literal to convert to cstring in typed contexts.
@@ -7261,15 +7300,20 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			}
 		}
 	}
-	if is_const_int_expr(expr) && types.is_integer(tt, want) {
-		if cv2, cv_ok2 := checked_const_int_value(expr); cv_ok2 && int_literal_fits_type(tt, cv2, want) {
+	if is_const_int_expr(expr) && types.is_integer(tt, want) && !(expr.kind == .Unary && expr.unary_op == .Neg && expr.left != nil && expr.left.kind == .Int_Literal) {
+		if expr.kind == .Int_Literal {
+			if int_literal_fits_type128(tt, expr.int_value, expr.int_hi, want) {
+				expr.type = want
+				return true
+			}
+		} else if cv2, cv_ok2 := checked_const_int_value(expr); cv_ok2 && int_literal_fits_type(tt, cv2, want) {
 			expr.type = want
 			return true
 		}
 	}
 	if expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.U8 || expr.type == types.I32 || expr.type == types.RUNE) {
 		if types.is_integer(tt, want) {
-			if !int_literal_fits_type(tt, expr.int_value, want) {
+			if !int_literal_fits_type128(tt, expr.int_value, expr.int_hi, want) {
 				if want == types.INT {
 					diag.add(c.diags, expr.pos, "integer literal is out of range for 'int'")
 				}
@@ -7285,15 +7329,18 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 	}
-	if magnitude, is_neg := negative_int_literal_magnitude(expr); is_neg {
+	if magnitude, mag_hi, is_neg := negative_int_literal_magnitude(expr); is_neg {
 		if types.is_integer(tt, want) {
-			if !negative_literal_fits_type(tt, magnitude, want) {
+			if !negative_literal_fits_type128(tt, magnitude, mag_hi, want) {
 				if want == types.INT {
 					diag.add(c.diags, expr.pos, "integer literal is out of range for 'int'")
 				}
 				return false
 			}
 			expr.type = want
+			if expr.left != nil && expr.left.kind == .Int_Literal {
+				expr.left.type = want
+			}
 			return true
 		}
 	}
@@ -7494,7 +7541,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			} else if expr.kind == .Int_Literal && expr.type == types.INT && types.is_integer(tt, variant) && int_literal_fits_type(tt, expr.int_value, variant) {
 				expr.type = variant
 				matched = true
-			} else if magnitude, is_neg := negative_int_literal_magnitude(expr); is_neg && types.is_integer(tt, variant) && negative_literal_fits_type(tt, magnitude, variant) {
+			} else if magnitude, mag_hi, is_neg := negative_int_literal_magnitude(expr); is_neg && types.is_integer(tt, variant) && negative_literal_fits_type128(tt, magnitude, mag_hi, variant) {
 				expr.type = variant
 				matched = true
 			} else if expr.kind == .Float_Literal && types.is_float(tt, variant) {
@@ -7586,6 +7633,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.type = types.INT
 		out.pos = e.pos
 		out.int_value = e.int_value
+		out.int_hi = e.int_hi
 		return out
 
 	case .Imaginary_Literal:
@@ -7825,6 +7873,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					} else {
 						out.kind = .Int_Literal
 						out.int_value = v.int_value
+						out.int_hi = v.int_hi
 					}
 				} else if types.kind_of(&c.program.types, v.type) == .Procedure {
 					out.kind = .Proc_Value
@@ -8037,9 +8086,12 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
-			if left.kind == .Int_Literal && left.type == types.INT && left.int_value > (u64(1) << 63) {
-				diag.add(c.diags, e.pos, "integer literal is out of range for 'int'")
-				return nil
+			if left.kind == .Int_Literal && left.type == types.INT {
+				allow_wide_neg := c.expected_type != types.INVALID && types.is_integer(&c.program.types, c.expected_type) && types.integer_size(&c.program.types, c.expected_type) >= 16
+				if !allow_wide_neg && (left.int_hi != 0 || left.int_value > (u64(1) << 63)) {
+					diag.add(c.diags, e.pos, "integer literal is out of range for 'int'")
+					return nil
+				}
 			}
 			out.type = left.type
 		case .Not:
@@ -8291,11 +8343,18 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			if is_const_int_expr(expr) {
 				return true
 			}
-			_, is_neg := negative_int_literal_magnitude(expr)
+			_, _, is_neg := negative_int_literal_magnitude(expr)
 			if is_neg { return true }
 			if types.is_enum(&c.program.types, expr.type) || types.kind_of(&c.program.types, expr.type) == .Bit_Set { return false }
 			_, cv_ok := checked_const_int_value(expr)
 			return cv_ok
+		}
+		if saved_exp_bin != types.INVALID && types.is_integer(&c.program.types, saved_exp_bin) && is_int_literal_like(c, left) && is_int_literal_like(c, right) {
+			if coerce_expr(c, left, saved_exp_bin) {
+				if coerce_expr(c, right, saved_exp_bin) {
+					// Both operands now share the contextual integer type.
+				}
+			}
 		}
 		if e.binary_op != .Shl && e.binary_op != .Shr {
 			if types.is_integer(&c.program.types, left.type) && is_int_literal_like(c, right) {
@@ -12796,6 +12855,22 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
+				if types.is_integer(&c.program.types, target_type) && types.integer_size(&c.program.types, target_type) >= 16 {
+					if arg.kind == .Int_Literal {
+						if !int_literal_fits_type128(&c.program.types, arg.int_value, arg.int_hi, target_type) {
+							diag.add(c.diags, e.pos, "integer literal cannot be represented by type %s", type_name(&c.program.types, target_type))
+							return nil
+						}
+						arg.type = target_type
+					} else if arg.kind == .Unary && arg.unary_op == .Neg && arg.left != nil && arg.left.kind == .Int_Literal {
+						if _, _, is_neg_conv := negative_int_literal_magnitude(arg); is_neg_conv {
+							if !coerce_expr(c, arg, target_type) {
+								diag.add(c.diags, e.pos, "integer literal cannot be represented by type %s", type_name(&c.program.types, target_type))
+								return nil
+							}
+						}
+					}
+				}
 				out := new_expr(c)
 				out.kind = .Conversion
 				out.type = target_type
@@ -14176,7 +14251,7 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 			}
 		} else {
 			if types.is_integer(&c.program.types, lhs.type) && rhs.type == types.INT {
-				_, is_neg_lit := negative_int_literal_magnitude(rhs)
+				_, _, is_neg_lit := negative_int_literal_magnitude(rhs)
 				if rhs.kind == .Int_Literal || is_neg_lit {
 					if types.is_integer(&c.program.types, lhs.type) && lhs.type != types.INT {
 						coerce_expr(c, rhs, lhs.type)

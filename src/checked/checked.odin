@@ -18,6 +18,7 @@ Expr :: struct {
 	pos: int,
 	callee: int,
 	int_value: u64,
+	int_hi: u64,
 	float_value: f64,
 	bool_value: bool,
 	string_bytes: []u8,

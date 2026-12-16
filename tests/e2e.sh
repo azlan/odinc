@@ -4868,6 +4868,57 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run int128_arithmetic_literals 42 'package main
+id :: proc(x: u128) -> u128 { return x }
+sum3 :: proc(a, b, c: u128) -> u128 { return a + b + c }
+main :: proc() -> int {
+	maxv: u128 = 340282366920938463463374607431768211455
+	hexv: u128 = 0xffffffffffffffffffffffffffffffff
+	if maxv != hexv { return 1 }
+	b: u128 = u128(123456789012345678901234567890)
+	q := b / 1000000007
+	r := b % 1000000007
+	if q * 1000000007 + r != b { return 2 }
+	q2 := maxv / 3
+	r2 := maxv % 3
+	if q2 * 3 + r2 != maxv || r2 != 0 { return 3 }
+	s: i128 = -123456789012345678901234567890
+	qs := s / 1000
+	rs := s % 1000
+	if qs * 1000 + rs != s || rs != -890 || s %% 1000 != 110 { return 4 }
+	if s >> 64 != -6692605943 || s >> 100 != -1 { return 5 }
+	minv: i128 = i128(-170141183460469231731687303715884105728)
+	if minv - 1 != 170141183460469231731687303715884105727 { return 6 }
+	base: u128 = 1
+	big := base << 100
+	if big >> 64 != base << 36 { return 7 }
+	if big >> 96 != 16 { return 8 }
+	sh: uint = 40
+	if big << sh != 0 { return 9 }
+	if big >> sh != base << 60 { return 10 }
+	shb: uint = 128
+	if base << shb != 0 || big >> shb != 0 { return 11 }
+	neg1: i128 = -1
+	if neg1 >> shb != -1 { return 12 }
+	if id(b) != b { return 13 }
+	if sum3(b, base, maxv) != b + 1 + maxv { return 14 }
+	v: u128 = b
+	v += 99
+	v -= 19
+	if v != b + 80 { return 15 }
+	v /= 10
+	if v != (b + 80) / 10 { return 16 }
+	v <<= uint(65)
+	if v != ((b + 80) / 10) << 65 { return 17 }
+	v >>= uint(70)
+	if v != (((b + 80) / 10) << 65) >> 70 { return 18 }
+	BIG :: 123456789012345678901234567890
+	if BIG != b { return 19 }
+	e: u128 = 123456789012345678901234567890 + 7
+	if e != b + 7 { return 20 }
+	return 42
+}'
+
 
 flush_e2e_jobs
 
