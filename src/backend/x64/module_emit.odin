@@ -7654,6 +7654,15 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 					emit_load_value_from_rbp(p, ret.type, -i32(err_temp_off))
 				}
 				emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), dst_off)
+				if ret.local >= 0 {
+					// Defers below must observe the named error result.
+					if types.kind_of(tt, ret.type) == .Union && ret.type != err_type {
+						emit_box_union_value(p, err_type, ret.type, err_temp_off)
+					} else {
+						emit_load_value_from_rbp(p, ret.type, -i32(err_temp_off))
+					}
+					emit_store_value_at_rbp(p, ret.type, local_disp_of(p, ret.local))
+				}
 			} else if ret.local >= 0 {
 				emit_load_value_from_rbp(p, ret.type, local_disp_of(p, ret.local))
 				emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), dst_off)
@@ -7665,9 +7674,18 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 		emit_epilogue(p)
 		return
 	}
-	emit_defers_above(p, 0)
 	ret_type := p.return_type
 	ret_kind := types.kind_of(tt, ret_type)
+	if len(p.procedure.returns) == 1 && p.procedure.returns[0].local >= 0 {
+		// Defers below must observe the named error result.
+		if ret_type != err_type && ret_kind == .Union {
+			emit_box_union_value(p, err_type, ret_type, err_temp_off)
+		} else {
+			emit_load_value_from_rbp(p, ret_type, -i32(err_temp_off))
+		}
+		emit_store_value_at_rbp(p, ret_type, local_disp_of(p, p.procedure.returns[0].local))
+	}
+	emit_defers_above(p, 0)
 	boxed_ptr := false
 	if ret_type != err_type && ret_kind == .Union {
 		emit_box_union_value(p, err_type, ret_type, err_temp_off)
@@ -13418,12 +13436,24 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					}
 				}
 			} else {
+				// Evaluate every return expression into a temp first: later
+				// expressions may read named-result locals that earlier
+				// results would otherwise clobber (return nil, d.err).
+				temp_offs_rt := make([]int, len(p.procedure.returns))
+				defer delete(temp_offs_rt)
 				for ret, i in p.procedure.returns {
+					sz_rt := types.size_of(tt, ret.type)
+					if sz_rt < 8 { sz_rt = 8 }
+					temp_offs_rt[i] = alloc_temp(p, sz_rt)
 					emit_expr(p, stmt.exprs[i])
+					emit_store_value_at_rbp(p, ret.type, -i32(temp_offs_rt[i]))
+				}
+				for ret, i in p.procedure.returns {
 					if ret.local >= 0 {
+						emit_load_value_from_rbp(p, ret.type, -i32(temp_offs_rt[i]))
 						emit_store_value_at_rbp(p, ret.type, local_disp_of(p, ret.local))
-						emit_load_value_from_rbp(p, ret.type, local_disp_of(p, ret.local))
 					}
+					emit_load_value_from_rbp(p, ret.type, -i32(temp_offs_rt[i]))
 					emit_store_value_via_ptr_slot(p, ret.type, -i32(p.out_ptr_offset), i32(p.return_offsets[i]))
 				}
 			}

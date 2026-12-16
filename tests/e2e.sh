@@ -5787,6 +5787,25 @@ main :: proc() -> int {
 }'
 
 
+
+build_and_run defer_if_or_return 42 'package main
+A :: enum i32 { None = 0, Three = 3 }
+E :: union #shared_nil { A }
+get :: proc() -> (int, E) { return 0, A.Three }
+f :: proc() -> (err: E) {
+	defer if err != nil { seen = 1 }
+	v := get() or_return
+	_ = v
+	return nil
+}
+seen := 0
+main :: proc() -> int {
+	if f() != A.Three { return 1 }
+	if seen != 1 { return 2 }
+	return 42
+}'
+
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
