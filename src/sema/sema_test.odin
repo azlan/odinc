@@ -685,9 +685,9 @@ main :: proc() -> int {
 	testing.expect_value(t, a.left.type, types.INT)
 
 	b := body[1].expr
-	testing.expect_value(t, b.kind, checked.Expr_Kind.Conversion)
+	testing.expect_value(t, b.kind, checked.Expr_Kind.Float_Literal)
 	testing.expect_value(t, b.type, types.F32)
-	testing.expect_value(t, b.left.type, types.INT)
+	testing.expect_value(t, b.float_value, f64(2))
 
 	c := body[2].expr
 	testing.expect_value(t, c.kind, checked.Expr_Kind.Conversion)
@@ -695,9 +695,9 @@ main :: proc() -> int {
 	testing.expect_value(t, c.left.type, types.U8)
 
 	d := body[3].expr
-	testing.expect_value(t, d.kind, checked.Expr_Kind.Conversion)
+	testing.expect_value(t, d.kind, checked.Expr_Kind.Float_Literal)
 	testing.expect_value(t, d.type, types.F64)
-	testing.expect_value(t, d.left.type, types.F64)
+	testing.expect_value(t, d.float_value, f64(1.5))
 
 	// Constant conversion results.
 	testing.expect_value(t, len(program.globals), 0)
