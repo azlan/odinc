@@ -21799,6 +21799,36 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			fs.body = body_fs
 			return fs, true
 		}
+		if nret > 1 && stmt.expr.kind == .Call {
+			first_ret_type := call_return_type_at(c, call_checked, 0)
+			fk_mr := types.kind_of(&c.program.types, first_ret_type)
+			if fk_mr == .Slice || fk_mr == .Array || fk_mr == .Dynamic || fk_mr == .String || fk_mr == .Map || fk_mr == .Soa {
+				coll_name_mr := synth_name("__coll_", counter)
+				bind_mr := synth_stmt(.Var_Decl, pos)
+				bind_mr.names = make([]string, nret)
+				bind_mr.name_positions = make([]int, nret)
+				bind_mr.names[0] = coll_name_mr
+				bind_mr.name_positions[0] = pos
+				for dn_mr in 1 ..< nret {
+					bind_mr.names[dn_mr] = synth_name("__mr_disc_", counter * 64 + dn_mr)
+					bind_mr.name_positions[dn_mr] = pos
+				}
+				bind_mr.expr = stmt.expr
+				inner_mr := synth_stmt(.For_Iter, pos)
+				inner_mr.label = stmt.label
+				inner_mr.names = stmt.names
+				inner_mr.name_positions = stmt.name_positions
+				inner_mr.iter_ref = stmt.iter_ref
+				inner_mr.reverse = stmt.reverse
+				inner_mr.expr = synth_ident(coll_name_mr, pos)
+				inner_mr.body = stmt.body
+				block_mr := synth_stmt(.Block, pos)
+				block_mr.body = make([]^ast.Stmt, 2)
+				block_mr.body[0] = bind_mr
+				block_mr.body[1] = inner_mr
+				return check_stmt(c, block_mr)
+			}
+		}
 		if nret == 1 {
 			iter_name := synth_name("__iter_", counter)
 			idx_name := synth_name("__idx_", counter)
