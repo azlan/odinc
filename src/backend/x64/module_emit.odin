@@ -4643,6 +4643,35 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		bind_label(p, end_label)
 		return
 	}
+	if expr.binary_op == .Shl || expr.binary_op == .Shr {
+		// Shift counts may be a scalar (simd_shr(v, 32)) held in R9 as a
+		// value, or a vector of counts addressed by R9. Dereferencing a
+		// scalar count as an address segfaults, so handle both here.
+		right_is_simd := types.is_simd(tt, expr.right.type)
+		right_elem_kind := types.kind_of(tt, types.elem_of(tt, expr.right.type)) if right_is_simd else elem_kind
+		right_esize_sh := types.size_of(tt, types.elem_of(tt, expr.right.type)) if right_is_simd else 0
+		elem_size_sh := types.size_of(tt, elem)
+		shift_temp := alloc_temp(p, size)
+		for off_sh := 0; off_sh < size; off_sh += elem_size_sh {
+			simd_lane_load(e, elem_kind, .RAX, .R8, i32(off_sh))
+			if right_is_simd {
+				simd_lane_load(e, right_elem_kind, .RCX, .R9, i32((off_sh / elem_size_sh) * right_esize_sh))
+			} else {
+				mov_r64_r64(e, .RCX, .R9)
+			}
+			if expr.binary_op == .Shl {
+				shl_r64_cl(e, .RAX)
+			} else if is_signed_int_kind(elem_kind) {
+				sar_r64_cl(e, .RAX)
+			} else {
+				shr_r64_cl(e, .RAX)
+			}
+			if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
+			simd_lane_store(e, elem_size_sh, .RBP, -i32(shift_temp) + i32(off_sh), .RAX)
+		}
+		lea_r64_m64(e, .RAX, .RBP, -i32(shift_temp))
+		return
+	}
 	temp_off := alloc_temp(p, size)
 	lea_r64_m64(e, .R10, .RBP, -i32(temp_off))
 	emit_simd_arith_mem(p, expr.binary_op, expr.left.type, .R8, .R9, .R10)
@@ -5370,6 +5399,63 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		return
 	}
 	if src == .Simd && dst == .Simd {
+		src_elem_s := types.elem_of(tt, expr.left.type)
+		dst_elem_s := types.elem_of(tt, expr.type)
+		if src_elem_s == dst_elem_s {
+			return
+		}
+		// Per-lane numeric conversion (e.g. #simd[W]u64 -> #simd[W]u32).
+		// Returning the source address here would bitcast instead.
+		src_info_s := types.info_of(tt, expr.left.type)
+		dst_info_s := types.info_of(tt, expr.type)
+		src_kind_s := types.kind_of(tt, src_elem_s)
+		dst_kind_s := types.kind_of(tt, dst_elem_s)
+		src_esize := types.size_of(tt, src_elem_s)
+		dst_esize := types.size_of(tt, dst_elem_s)
+		dst_size_s := types.size_of(tt, expr.type)
+		temp_s := alloc_temp(p, dst_size_s)
+		addr_s := alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(addr_s), .RAX)
+		emit_zero_bytes_at_rbp(p, -i32(temp_s), dst_size_s)
+		lane_count_s := dst_info_s.array_len
+		if src_info_s.array_len < lane_count_s {
+			lane_count_s = src_info_s.array_len
+		}
+		for li_s in 0 ..< lane_count_s {
+			mov_r64_m64(e, .R8, .RBP, -i32(addr_s))
+			src_off_s := i32(li_s * src_esize)
+			dst_off_s := i32(li_s * dst_esize)
+			src_is_float_s := src_kind_s == .F32 || src_kind_s == .F64
+			dst_is_float_s := dst_kind_s == .F32 || dst_kind_s == .F64
+			if src_is_float_s && dst_is_float_s {
+				emit_load_complex_part(e, src_kind_s == .F64, .XMM0, .R8, src_off_s)
+				if src_kind_s == .F64 && dst_kind_s == .F32 { cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0) }
+				if src_kind_s == .F32 && dst_kind_s == .F64 { cvtss2sd_xmm_xmm(e, .XMM0, .XMM0) }
+				emit_store_complex_part(e, dst_kind_s == .F64, .RBP, -i32(temp_s) + dst_off_s, .XMM0)
+			} else if dst_is_float_s {
+				simd_lane_load(e, src_kind_s, .RAX, .R8, src_off_s)
+				emit_normalize_rax(e, src_kind_s)
+				if src_kind_s == .U64 || src_kind_s == .Int {
+					emit_u64_to_float(p, dst_kind_s == .F32)
+				} else if dst_kind_s == .F32 {
+					cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+				} else {
+					cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+				}
+				emit_store_complex_part(e, dst_kind_s == .F64, .RBP, -i32(temp_s) + dst_off_s, .XMM0)
+			} else if src_is_float_s {
+				emit_load_complex_part(e, src_kind_s == .F64, .XMM0, .R8, src_off_s)
+				if src_kind_s == .F32 { cvttss2si_r64_xmm(e, .RAX, .XMM0) } else { cvttsd2si_r64_xmm(e, .RAX, .XMM0) }
+				emit_normalize_rax(e, dst_kind_s)
+				simd_lane_store(e, dst_esize, .RBP, -i32(temp_s) + dst_off_s, .RAX)
+			} else {
+				simd_lane_load(e, src_kind_s, .RAX, .R8, src_off_s)
+				emit_normalize_rax(e, src_kind_s)
+				emit_normalize_rax(e, dst_kind_s)
+				simd_lane_store(e, dst_esize, .RBP, -i32(temp_s) + dst_off_s, .RAX)
+			}
+		}
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_s))
 		return
 	}
 	if types.is_complex(tt, expr.type) && expr.type == expr.left.type {
