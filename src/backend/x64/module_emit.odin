@@ -5065,6 +5065,14 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 				}
 				bind_label(p, shr_done_s)
 			} else if is_signed_int_kind(elem_kind) {
+				#partial switch elem_kind {
+				case .I8:
+					movsx_r64_r8(e, .RAX, .RAX)
+				case .I16:
+					movsx_r64_r16(e, .RAX, .RAX)
+				case .I32:
+					movsxd_r64_r32(e, .RAX, .RAX)
+				}
 				sar_r64_cl(e, .RAX)
 			} else {
 				shr_r64_cl(e, .RAX)
@@ -5868,6 +5876,14 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			if expr.binary_op == .Shl {
 				shl_r64_cl(e, .RAX)
 			} else if is_signed_int_kind(elem_kind) {
+				#partial switch elem_kind {
+				case .I8:
+					movsx_r64_r8(e, .RAX, .RAX)
+				case .I16:
+					movsx_r64_r16(e, .RAX, .RAX)
+				case .I32:
+					movsxd_r64_r32(e, .RAX, .RAX)
+				}
 				sar_r64_cl(e, .RAX)
 			} else {
 				shr_r64_cl(e, .RAX)
@@ -11660,9 +11676,18 @@ case .Complex_Construct:
 			int_signed := is_signed_int_kind(left_kind)
 			switch expr.binary_op {
 			case .Add:
-				add_r64_r64(e, .RAX, .RCX)
+				if left_kind == .Bit_Set {
+					or_r64_r64(e, .RAX, .RCX)
+				} else {
+					add_r64_r64(e, .RAX, .RCX)
+				}
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Sub:
+				if left_kind == .Bit_Set {
+					not_r64(e, .RCX)
+					and_r64_r64(e, .RAX, .RCX)
+					break
+				}
 				sub_r64_r64(e, .RAX, .RCX)
 				if (left_kind == .Pointer || left_kind == .Multi_Pointer) && expr.left.type == expr.right.type {
 					stride_pd := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, expr.left.type))
@@ -13570,6 +13595,13 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		str_type_fs := stmt.expr.type
 		is_cstr_fs := types.kind_of(tt_fs, str_type_fs) == .CString
 		is_u16_fs := types.info_of(tt_fs, str_type_fs).string_encoding == 1
+		ptr_elem_kind_fs := types.Kind.Invalid
+		if types.kind_of(tt_fs, str_type_fs) == .Pointer {
+			ptr_elem_fs := types.elem_of(tt_fs, str_type_fs)
+			ptr_elem_kind_fs = types.kind_of(tt_fs, ptr_elem_fs)
+			is_u16_fs = types.info_of(tt_fs, ptr_elem_fs).string_encoding == 1
+			if ptr_elem_kind_fs == .CString { is_cstr_fs = true }
+		}
 		hdr_temp := alloc_temp(p, 16)
 		ptr_temp := alloc_temp(p, 8)
 		len_temp := alloc_temp(p, 8)
@@ -13577,7 +13609,14 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		width_temp := alloc_temp(p, 8)
 		cp_temp := alloc_temp(p, 8)
 		emit_expr(p, stmt.expr)
-		if is_cstr_fs {
+		if ptr_elem_kind_fs == .String {
+			mov_r64_r64(e, .RCX, .RAX)
+			mov_r64_m64(e, .RAX, .RCX, 0)
+			mov_m64_r64(e, .RBP, -i32(ptr_temp), .RAX)
+			mov_r64_m64(e, .RAX, .RCX, 8)
+			mov_m64_r64(e, .RBP, -i32(len_temp), .RAX)
+		} else if is_cstr_fs {
+			if ptr_elem_kind_fs == .CString { mov_r64_m64(e, .RAX, .RAX, 0) }
 			mov_m64_r64(e, .RBP, -i32(ptr_temp), .RAX)
 			xor_r32_r32(e, .RAX, .RAX)
 			mov_m64_r64(e, .RBP, -i32(len_temp), .RAX)
