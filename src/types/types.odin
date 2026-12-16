@@ -465,6 +465,26 @@ is_float :: proc(t: ^Table, id: ID) -> bool {
 	return k == .F32 || k == .F64
 }
 
+find_runtime_context :: proc(t: ^Table) -> ID {
+	for i in FIRST_DYNAMIC ..< len(t.infos) {
+		info := t.infos[i]
+		if info.kind != .Struct || len(info.name) < 8 || info.name[len(info.name)-8:] != "$Context" {
+			continue
+		}
+		data := struct_data(t, ID(i))
+		has_assert := false
+		has_alloc := false
+		for f in data.fields {
+			if f.name == "assertion_failure_proc" { has_assert = true }
+			if f.name == "allocator" || f.name == "temp_allocator" { has_alloc = true }
+		}
+		if has_assert && has_alloc {
+			return ID(i)
+		}
+	}
+	return INVALID
+}
+
 find_by_suffix :: proc(t: ^Table, suffix: string) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		name := t.infos[i].name

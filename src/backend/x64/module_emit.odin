@@ -2035,7 +2035,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_expr(p, expr)
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info:
+	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info:
 		unreachable()
 	}
 }
@@ -4064,6 +4064,49 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_load_complex_part(e, src == .Complex128, .XMM0, .RAX, 0)
 		src = types.kind_of(tt, types.elem_of(tt, expr.left.type))
 	}
+	if dst == .Simd && src != .Simd {
+		// Scalar -> SIMD broadcast conversion.
+		dst_info := types.info_of(tt, expr.type)
+		elem_id := dst_info.elem
+		elem_kind := types.kind_of(tt, elem_id)
+		elem_size := types.size_of(tt, elem_id)
+		lanes := dst_info.array_len
+		size := types.size_of(tt, expr.type)
+		temp_off := alloc_temp(p, size)
+		if elem_kind == .F32 || elem_kind == .F64 {
+			want64 := elem_kind == .F64
+			if src == .F64 {
+				if !want64 { cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0) }
+			} else if src == .F32 {
+				if want64 { cvtss2sd_xmm_xmm(e, .XMM0, .XMM0) }
+			} else if src == .U64 {
+				emit_u64_to_float(p, !want64)
+			} else if is_int_scalar_kind(src) || src == .Bool || src == .Pointer || src == .Multi_Pointer || src == .Rawptr || src == .CString {
+				if want64 { cvtsi2sd_xmm_r64(e, .XMM0, .RAX) } else { cvtsi2ss_xmm_r64(e, .XMM0, .RAX) }
+			} else {
+				unreachable()
+			}
+			for li in 0 ..< lanes {
+				if want64 {
+					movsd_m64_xmm(e, .RBP, -i32(temp_off) + i32(li * elem_size), .XMM0)
+				} else {
+					movss_m32_xmm(e, .RBP, -i32(temp_off) + i32(li * elem_size), .XMM0)
+				}
+			}
+		} else {
+			if src == .F32 {
+				cvttss2si_r64_xmm(e, .RAX, .XMM0)
+			} else if src == .F64 {
+				cvttsd2si_r64_xmm(e, .RAX, .XMM0)
+			}
+			emit_normalize_rax(e, elem_kind)
+			for li in 0 ..< lanes {
+				emit_store_int_reg_to_mem(e, elem_kind, .RBP, -i32(temp_off) + i32(li * elem_size), .RAX)
+			}
+		}
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		return
+	}
 	if dst == .Any {
 		src_type := expr.left.type
 		header_off := alloc_temp(p, 16)
@@ -5909,6 +5952,35 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				}
 				mov_r64_r64(e, .RAX, .R10)
 			}
+		}
+
+	case .Simd_Replace:
+		{
+			tt := &p.m.program.types
+			info := types.info_of(tt, expr.left.type)
+			elem_type := info.elem
+			elem_size := types.size_of(tt, elem_type)
+			size := types.size_of(tt, expr.type)
+			out_off := alloc_temp(p, size)
+			emit_expr(p, expr.left)
+			lea_r64_m64(e, .RCX, .RBP, -i32(out_off))
+			emit_copy_bytes(e, size)
+			idx_off := alloc_temp(p, 8)
+			emit_expr(p, expr.right)
+			mov_m64_r64(e, .RBP, -i32(idx_off), .RAX)
+			elem_off := alloc_temp(p, elem_size)
+			emit_expr(p, expr.args[0])
+			emit_store_value_at_rbp(p, elem_type, -i32(elem_off))
+			dest_slot := alloc_temp(p, 8)
+			mov_r64_m64(e, .RAX, .RBP, -i32(idx_off))
+			mov_r64_imm64(e, .RCX, u64(elem_size))
+			imul_r64_r64(e, .RAX, .RCX)
+			lea_r64_m64(e, .RCX, .RBP, -i32(out_off))
+			add_r64_r64(e, .RCX, .RAX)
+			mov_m64_r64(e, .RBP, -i32(dest_slot), .RCX)
+			emit_load_value_from_rbp(p, elem_type, -i32(elem_off))
+			emit_store_value_via_ptr_slot(p, elem_type, -i32(dest_slot), 0)
+			lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
 		}
 
 	case .Simd_Indices:
@@ -8918,7 +8990,7 @@ ti_variant_struct :: proc(tt: ^types.Table, tid: types.ID) -> types.ID {
 		suffix = "$Type_Info_Integer"
 	}
 	if suffix == "$Type_Info_Struct" && types.kind_of(tt, tid) == .Context {
-		if cid := types.find_by_suffix(tt, "$Context"); cid != types.INVALID {
+		if cid := types.find_runtime_context(tt); cid != types.INVALID {
 			return cid
 		}
 	}
@@ -9486,12 +9558,15 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 			continue
 		}
 		kind := types.kind_of(&m.program.types, g.type)
-		if (kind == .CString || kind == .String) && !g.zero_initialized {
+		is_slice_lit := kind == .Slice && !g.zero_initialized && len(g.string_bytes) > 0
+		if (kind == .CString || kind == .String || is_slice_lit) && !g.zero_initialized {
 			str_off := len(m.rodata)
 			for b in g.string_bytes {
 				append(&m.rodata, b)
 			}
-			append(&m.rodata, 0)
+			if !is_slice_lit {
+				append(&m.rodata, 0)
+			}
 			lea_off := lea_rax_rip(&m.e)
 			append(&m.relocations, elf.Relocation{
 				offset = u64(lea_off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
@@ -9500,8 +9575,13 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 			append(&m.relocations, elf.Relocation{
 				offset = u64(store_off), kind = .PC32, target = .Data, addend = i64(global_offsets[i]) - 4,
 			})
-			if kind == .String {
-				mov_r64_imm64(&m.e, .RCX, u64(len(g.string_bytes)))
+			if kind != .CString {
+				len_val := len(g.string_bytes)
+				if is_slice_lit {
+					elem_size_sl := types.size_of(&m.program.types, types.elem_of(&m.program.types, g.type))
+					if elem_size_sl > 0 { len_val /= elem_size_sl }
+				}
+				mov_r64_imm64(&m.e, .RCX, u64(len_val))
 				len_off := mov_rip_m64_r64(&m.e, .RCX)
 				append(&m.relocations, elf.Relocation{
 					offset = u64(len_off), kind = .PC32, target = .Data, addend = i64(global_offsets[i] + 8) - 4,

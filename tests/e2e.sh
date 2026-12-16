@@ -5135,6 +5135,59 @@ work :: proc() -> int {
 main :: proc() -> int { return work() }'
 
 
+build_and_run global_slice_literal_bytes 42 'package main
+OPS := []u8{97, 98, 99, 100}
+main :: proc() -> int {
+	if len(OPS) != 4 { return 1 }
+	if OPS[0] != 97 || OPS[3] != 100 { return 2 }
+	s := OPS[1:3]
+	if len(s) != 2 || s[0] != 98 || s[1] != 99 { return 3 }
+	return 42
+}'
+
+build_and_run zero_aggregate_assignment 42 'package main
+A :: [4]u8
+P :: struct { x, y: int }
+main :: proc() -> int {
+	a: A = {1, 2, 3, 4}
+	a = 0
+	if a[0] != 0 || a[3] != 0 { return 1 }
+	p := P{1, 2}
+	p = 0
+	if p.x != 0 || p.y != 0 { return 2 }
+	return 42
+}'
+
+build_and_run intrinsics_zero_volatile 42 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	buf := [4]u8{1, 2, 3, 4}
+	intrinsics.mem_zero_volatile(&buf, len(buf))
+	if buf[0] != 0 || buf[1] != 0 || buf[2] != 0 || buf[3] != 0 { return 1 }
+	return 42
+}'
+
+build_and_run ternary_enum_hint 42 'package main
+E1 :: enum { Alpha, Beta }
+E2 :: enum { Alpha, Beta }
+pick :: proc(cond: bool, e: E1) -> E1 {
+	return cond ? e : .Alpha
+}
+main :: proc() -> int {
+	if pick(true, .Beta) != E1.Beta { return 1 }
+	if pick(false, .Beta) != E1.Alpha { return 2 }
+	_ = E2.Alpha
+	return 42
+}'
+
+build_and_run range_unsigned_const_end 42 'package main
+main :: proc() -> int {
+	sum: u32 = 0
+	for i in u32(0) ..< 4 { sum += i }
+	if sum != 6 { return 1 }
+	return 42
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
