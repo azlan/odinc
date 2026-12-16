@@ -1023,8 +1023,8 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 	case "type_is_bit_field": return false
 	case "type_is_procedure", "type_is_proc": return k == .Procedure
 	case "type_is_map": return k == .Map
-	case "type_is_dynamic_array": return k == .Dynamic
-	case "type_is_fixed_capacity_dynamic_array": return false
+	case "type_is_dynamic_array": return k == .Dynamic && !types.info_of(tt, tid).is_fixed_cap
+	case "type_is_fixed_capacity_dynamic_array": return k == .Dynamic && types.info_of(tt, tid).is_fixed_cap
 	case "type_is_boolean": return k == .Bool
 	case "type_is_complex": return types.is_complex(tt, tid)
 	case "type_is_quaternion": return k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256
@@ -3901,7 +3901,7 @@ read_const_value_at :: proc(tt: ^types.Table, type_id: types.ID, bytes: []u8, of
 		return {}, false
 	}
 	#partial switch k {
-	case .Array, .Simd, .Struct, .Union, .Matrix:
+	case .Array, .Simd, .Struct, .Union, .Matrix, .Soa:
 		b := make([]u8, size)
 		copy(b, bytes[off:off + size])
 		return Const_Value{type = type_id, bytes = b}, true
@@ -4110,6 +4110,38 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 			out.args[i] = decode_const_value_expr(c, info.elem, bytes, off + i*stride)
 		}
 		return out
+	case .Soa:
+		{
+			soa_info_d := types.info_of(tt, type_id)
+			soa_data_d := types.struct_data(tt, type_id)
+			out.kind = .Array_Literal
+			n_d := soa_info_d.array_len
+			out.args = make([]^checked.Expr, n_d)
+			elem_base_d := strip_distinct_id(tt, soa_info_d.elem)
+			for i_d in 0 ..< n_d {
+				elem_out_d := new_expr(c)
+				elem_out_d.type = soa_info_d.elem
+				if types.kind_of(tt, elem_base_d) == .Struct {
+					elem_out_d.kind = .Struct_Literal
+					edata_d := types.struct_data(tt, elem_base_d)
+					elem_out_d.args = make([]^checked.Expr, len(edata_d.fields))
+					for fld_d, fi_d in edata_d.fields {
+						col_d := soa_data_d.fields[fi_d]
+						elem_out_d.args[fi_d] = decode_const_value_expr(c, fld_d.type, bytes, off + col_d.offset + i_d * types.size_of(tt, fld_d.type))
+					}
+				} else {
+					elem_out_d.kind = .Array_Literal
+					einfo_d := types.info_of(tt, elem_base_d)
+					elem_out_d.args = make([]^checked.Expr, einfo_d.array_len)
+					for lane_d in 0 ..< einfo_d.array_len {
+						col_d := soa_data_d.fields[lane_d]
+						elem_out_d.args[lane_d] = decode_const_value_expr(c, einfo_d.elem, bytes, off + col_d.offset + i_d * types.size_of(tt, einfo_d.elem))
+					}
+				}
+				out.args[i_d] = elem_out_d
+			}
+			return out
+		}
 	case .Struct:
 		data := types.struct_data(tt, type_id)
 		out.kind = .Struct_Literal
@@ -4557,6 +4589,44 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 	}
 	switch kind {
+	case .Soa:
+		{
+			if e.kind != .Array_Literal && e.kind != .Set_Literal && e.kind != .Struct_Literal {
+				diag.add(env.diags, e.pos, "aggregate global initializer must be a %s literal", type_name(env.tt, expected))
+				return false
+			}
+			soa_info_g := types.info_of(env.tt, strip_distinct_id(env.tt, expected))
+			soa_data_g := types.struct_data(env.tt, strip_distinct_id(env.tt, expected))
+			elem_size_g := types.size_of(env.tt, soa_info_g.elem)
+			for arg_g, i_g in e.args {
+				if arg_g == nil {
+					continue
+				}
+				tmp_g := make([]u8, elem_size_g)
+				defer delete(tmp_g)
+				tmp_inits := make([dynamic]checked.Global_Init, 0, 4)
+				defer delete(tmp_inits)
+				if !const_eval_aggregate_into(env, arg_g, soa_info_g.elem, tmp_g, 0, &tmp_inits) {
+					return false
+				}
+				if types.kind_of(env.tt, strip_distinct_id(env.tt, soa_info_g.elem)) == .Struct {
+					elem_data_g := types.struct_data(env.tt, strip_distinct_id(env.tt, soa_info_g.elem))
+					for fld_g, fi_g in elem_data_g.fields {
+						col_f := soa_data_g.fields[fi_g]
+						fsz_g := types.size_of(env.tt, fld_g.type)
+						copy(dst[base + col_f.offset + i_g * fsz_g:base + col_f.offset + (i_g + 1) * fsz_g], tmp_g[fld_g.offset:fld_g.offset + fsz_g])
+					}
+				} else {
+					elem_info_g := types.info_of(env.tt, strip_distinct_id(env.tt, soa_info_g.elem))
+					for lane_g in 0 ..< elem_info_g.array_len {
+						col_f := soa_data_g.fields[lane_g]
+						fsz_g := types.size_of(env.tt, elem_info_g.elem)
+						copy(dst[base + col_f.offset + i_g * fsz_g:base + col_f.offset + (i_g + 1) * fsz_g], tmp_g[lane_g * fsz_g:(lane_g + 1) * fsz_g])
+					}
+				}
+			}
+			return true
+		}
 	case .Struct:
 		if e.kind != .Struct_Literal && e.kind != .Set_Literal {
 			diag.add(env.diags, e.pos, "aggregate global initializer must be a %s literal", type_name(env.tt, expected))
@@ -9561,10 +9631,45 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		diag.add(diags, te.pos, "type_of requires a type name")
 		return types.INVALID, false
 	}
+	if te.kind == .Soa {
+		elem_s, elem_s_ok := resolve_type_expr(tt, te.elem, diags, label)
+		if !elem_s_ok || elem_s == types.INVALID || elem_s == types.VOID {
+			return types.INVALID, false
+		}
+		elem_base_s := elem_s
+		for types.is_distinct(tt, elem_base_s) {
+			elem_base_s = types.elem_of(tt, elem_base_s)
+		}
+		ek_s := types.kind_of(tt, elem_base_s)
+		if ek_s != .Struct && ek_s != .Array {
+			diag.add(diags, te.pos, "SOA element type must be a struct or array type, got %s", types.name_of(tt, elem_s))
+			return types.INVALID, false
+		}
+		n_s := 0
+		if te.soa_kind == 1 || te.soa_kind == 4 {
+			nv, nv_ok := resolve_array_len(tt, te, diags)
+			if !nv_ok {
+				return types.INVALID, false
+			}
+			n_s = nv
+		}
+		return types.add_soa(tt, elem_s, te.soa_kind, n_s), true
+	}
 	if te.kind == .Dynamic {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
 		if !elem_ok || elem == types.INVALID || elem == types.VOID {
 			return types.INVALID, false
+		}
+		if te.dyn_fixed {
+			cap_f, cap_ok := resolve_array_len(tt, te, diags)
+			if !cap_ok {
+				return types.INVALID, false
+			}
+			if cap_f < 0 {
+				diag.add(diags, te.pos, "fixed capacity dynamic array capacity must be non-negative")
+				return types.INVALID, false
+			}
+			return types.add_fixed_dynamic(tt, elem, cap_f), true
 		}
 		return types.add_dynamic(tt, elem), true
 	}
@@ -13450,6 +13555,31 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				return mout1
 			}
 		}
+		{
+			soa_id_idx := base.type
+			if types.kind_of(&c.program.types, soa_id_idx) == .Pointer {
+				soa_id_idx = types.elem_of(&c.program.types, soa_id_idx)
+			}
+			soa_id_idx = strip_distinct_id(&c.program.types, soa_id_idx)
+			if types.kind_of(&c.program.types, soa_id_idx) == .Soa {
+				soa_info_idx := types.info_of(&c.program.types, soa_id_idx)
+				idx_s := check_expr(c, e.right, false)
+				if idx_s == nil {
+					return nil
+				}
+				if idx_s.type != types.INT && !types.is_integer(&c.program.types, idx_s.type) {
+					diag.add(c.diags, e.right.pos, "SOA index must be 'int', got %s", type_name(&c.program.types, idx_s.type))
+					return nil
+				}
+				sout := new_expr(c)
+				sout.kind = .Index
+				sout.pos = e.pos
+				sout.left = base
+				sout.right = idx_s
+				sout.type = soa_info_idx.elem
+				return sout
+			}
+		}
 		if base_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) == .Array {
 			base_kind = .Array
 		}
@@ -13548,7 +13678,7 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 		if base_kind == .Pointer {
 			elem_sb := types.elem_of(&c.program.types, base.type)
 			ek_sb := types.kind_of(&c.program.types, elem_sb)
-			if ek_sb == .Dynamic || ek_sb == .String || ek_sb == .Slice || ek_sb == .Array || ek_sb == .Multi_Pointer {
+			if ek_sb == .Dynamic || ek_sb == .String || ek_sb == .Slice || ek_sb == .Array || ek_sb == .Multi_Pointer || ek_sb == .Soa {
 				deref_sb := new_expr(c)
 				deref_sb.kind = .Deref
 				deref_sb.pos = base.pos
@@ -13573,6 +13703,9 @@ diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", 
 			result_type = types.add_multi_pointer(&c.program.types, types.elem_of(&c.program.types, base.type)) if e.high == nil else types.add_slice(&c.program.types, types.elem_of(&c.program.types, base.type))
 		case .Multi_Pointer:
 			result_type = base.type if e.high == nil else types.add_slice(&c.program.types, types.elem_of(&c.program.types, base.type))
+		case .Soa:
+			soa_base_ty := strip_distinct_id(&c.program.types, base.type)
+			result_type = types.add_soa(&c.program.types, types.info_of(&c.program.types, soa_base_ty).elem, 2, 0)
 		case .Array, .Slice, .Dynamic:
 			slice_arr_ty := base.type
 			for types.is_distinct(&c.program.types, slice_arr_ty) {
@@ -13800,7 +13933,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			fill_zero_value_expr(c, zout, struct_id)
 			return zout
 		}
-		if struct_id != types.INVALID && (types.kind_of(&c.program.types, struct_id) == .Simd || types.kind_of(&c.program.types, struct_id) == .Array || types.kind_of(&c.program.types, struct_id) == .Matrix) {
+		if struct_id != types.INVALID && (types.kind_of(&c.program.types, struct_id) == .Simd || types.kind_of(&c.program.types, struct_id) == .Array || types.kind_of(&c.program.types, struct_id) == .Matrix || types.kind_of(&c.program.types, struct_id) == .Soa) {
 			out := new_expr(c)
 			out.kind = .Array_Literal
 			out.pos = e.pos
@@ -14178,7 +14311,7 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 		}
 		arr_id: types.ID = types.INVALID
 		arr_ok := true
-		if e.type_expr == nil && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Array || types.kind_of(&c.program.types, c.expected_type) == .Simd || types.kind_of(&c.program.types, c.expected_type) == .Slice || types.kind_of(&c.program.types, c.expected_type) == .Matrix || types.kind_of(&c.program.types, c.expected_type) == .Dynamic) {
+		if e.type_expr == nil && c.expected_type != types.INVALID && (types.kind_of(&c.program.types, c.expected_type) == .Array || types.kind_of(&c.program.types, c.expected_type) == .Simd || types.kind_of(&c.program.types, c.expected_type) == .Slice || types.kind_of(&c.program.types, c.expected_type) == .Matrix || types.kind_of(&c.program.types, c.expected_type) == .Dynamic || types.kind_of(&c.program.types, c.expected_type) == .Soa) {
 			if types.kind_of(&c.program.types, c.expected_type) == .Array && types.info_of(&c.program.types, c.expected_type).array_len == 0 {
 				arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, c.expected_type), len(e.args))
 			} else {
@@ -14197,6 +14330,37 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 			}
 		}
 		arr_id_base := strip_distinct_id(&c.program.types, arr_id)
+		if types.kind_of(&c.program.types, arr_id_base) == .Dynamic && types.info_of(&c.program.types, arr_id_base).is_fixed_cap {
+			fixed_elem := types.elem_of(&c.program.types, arr_id_base)
+			fixed_out := new_expr(c)
+			fixed_out.kind = .Array_Literal
+			fixed_out.pos = e.pos
+			fixed_out.type = arr_id
+			if len(e.args) > 0 {
+				fixed_out.args = make([]^checked.Expr, len(e.args))
+			}
+			for farg, fi2 in e.args {
+				if farg == nil { continue }
+				convert_brace_literal(c, farg, fixed_elem)
+				saved_exp_fl := c.expected_type
+				c.expected_type = fixed_elem
+				fca := check_expr(c, farg, false)
+				c.expected_type = saved_exp_fl
+				if fca == nil {
+					return nil
+				}
+				if !coerce_expr(c, fca, fixed_elem) {
+					diag.add(c.diags, farg.pos, "fixed capacity dynamic literal element %d has type %s, expected %s", fi2 + 1, type_name(&c.program.types, fca.type), type_name(&c.program.types, fixed_elem))
+					return nil
+				}
+				fixed_out.args[fi2] = fca
+			}
+			if len(e.args) > types.info_of(&c.program.types, arr_id_base).array_len {
+				diag.add(c.diags, e.pos, "fixed capacity dynamic array literal exceeds capacity %d", types.info_of(&c.program.types, arr_id_base).array_len)
+				return nil
+			}
+			return fixed_out
+		}
 		if types.kind_of(&c.program.types, arr_id_base) == .Dynamic {
 			if len(e.args) == 0 {
 				dyn_zero := new_expr(c)
@@ -14238,7 +14402,7 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 			slice_lit_type = arr_id if types.kind_of(&c.program.types, arr_id) == .Slice else types.INVALID
 			arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, arr_id_base), len(e.args))
 		}
-		if types.kind_of(&c.program.types, arr_id) != .Array && types.kind_of(&c.program.types, arr_id) != .Simd && types.kind_of(&c.program.types, arr_id) != .Matrix {
+		if types.kind_of(&c.program.types, arr_id) != .Array && types.kind_of(&c.program.types, arr_id) != .Simd && types.kind_of(&c.program.types, arr_id) != .Matrix && types.kind_of(&c.program.types, arr_id) != .Soa {
 			diag.add(c.diags, e.pos, "array literal requires an array type, got %s", type_name(&c.program.types, arr_id))
 			return nil
 		}
@@ -14246,7 +14410,7 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 		info := types.info_of(&c.program.types, lit_base)
 		elem_type := info.elem
 		n := info.array_len
-		if len(e.args) > n || (len(e.args) < n && e.arg_names == nil && len(e.args) > 0) {
+		if len(e.args) > n || (len(e.args) < n && e.arg_names == nil && len(e.args) > 0 && types.kind_of(&c.program.types, lit_base) != .Soa) {
 			diag.add(c.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, n, len(e.args))
 			return nil
 		}
@@ -14657,7 +14821,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		if e.left != nil && e.left.kind == .Ident {
 			is_intrinsic_left := false
 			switch call_base_name(e.left.name) {
-			case "make", "make_slice", "new", "transmute", "size_of", "align_of", "offset_of", "typeid_of", "syscall", "raw_data", "mem_copy", "mem_zero", "mem_move", "mem_compare", "type_info_of", "type_info_base", "type_base_info":
+			case "make", "make_slice", "new", "transmute", "size_of", "align_of", "offset_of", "typeid_of", "syscall", "raw_data", "mem_copy", "mem_zero", "mem_move", "mem_compare", "type_info_of", "type_info_base", "type_base_info", "__type_info_of":
 				is_intrinsic_left = true
 			}
 			if is_builtin_name(e.left.name) {
@@ -15901,7 +16065,7 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 			ak := types.kind_of(&c.program.types, arg.type)
 			tk := types.kind_of(&c.program.types, target)
 			valid_k := proc(k: types.Kind) -> bool {
-				return types.is_integer_kind(k) || k == .Bool || (k == .F16 || k == .F32 || k == .F64) || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .Struct || k == .Union || k == .Dynamic || k == .Any || k == .Map || k == .Bit_Set || k == .Complex64 || k == .Complex128 || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Matrix
+				return types.is_integer_kind(k) || k == .Bool || (k == .F16 || k == .F32 || k == .F64) || k == .CString || k == .Pointer || k == .Multi_Pointer || k == .Procedure || k == .Rawptr || k == .Typeid || k == .Array || k == .Simd || k == .Context || k == .String || k == .Slice || k == .Struct || k == .Union || k == .Dynamic || k == .Any || k == .Map || k == .Bit_Set || k == .Complex64 || k == .Complex128 || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Matrix || k == .Soa
 			}
 			if !valid_k(ak) || !valid_k(tk) {
 				diag.add(c.diags, e.pos, "'transmute' requires scalar source and destination types, got %s and %s", type_name(&c.program.types, arg.type), type_name(&c.program.types, target))
@@ -16106,11 +16270,11 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				return nil
 			}
 			tk := types.kind_of(&c.program.types, target)
-			if tk != .Slice && tk != .Dynamic && tk != .Map {
+			if tk != .Slice && tk != .Dynamic && tk != .Map && !(tk == .Soa && (types.info_of(&c.program.types, target).soa_kind == 2 || types.info_of(&c.program.types, target).soa_kind == 3)) {
 				diag.add(c.diags, e.pos, "'make' expects a slice, dynamic array, or map type, got %s", type_name(&c.program.types, target))
 				return nil
 			}
-			if tk == .Slice && len(e.args) < 2 {
+			if (tk == .Slice || (tk == .Soa && types.info_of(&c.program.types, target).soa_kind == 2)) && len(e.args) < 2 {
 				diag.add(c.diags, e.pos, "'make' for a slice expects a length argument")
 				return nil
 			}
@@ -16402,7 +16566,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				if ak == .Pointer && arg.kind == .Local && arg.local >= 0 && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref {
 					pte := types.elem_of(&c.program.types, arg.type)
 					pk := types.kind_of(&c.program.types, pte)
-					if pk == .Slice || pk == .Dynamic || pk == .String || pk == .Map {
+					if pk == .Slice || pk == .Dynamic || pk == .String || pk == .Map || (pk == .Soa && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, pte)).soa_kind == 3) {
 						arg_deref := new_expr(c)
 						arg_deref.kind = .Deref
 						arg_deref.pos = arg.pos
@@ -16412,7 +16576,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 						ak = pk
 					}
 				}
-				ok_arg = ak == .Slice || ak == .Dynamic || ak == .String || ak == .Map
+				ok_arg = ak == .Slice || ak == .Dynamic || ak == .String || ak == .Map || (ak == .Soa && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type)).soa_kind == 3)
 			} else {
 				ok_arg = ak == .Pointer || ak == .Multi_Pointer
 			}
@@ -17087,7 +17251,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.args = comp_args
 			return out
 		}
-		if callee_index < 0 && (call_cb == "type_info_of" || call_cb == "type_info_base") {
+		if (callee_index < 0 || call_cb == "__type_info_of") && (call_cb == "type_info_of" || call_cb == "type_info_base" || call_cb == "__type_info_of") {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -17693,7 +17857,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				target_ptr_elem = types.elem_of(tt, target.type)
 			}
 			ptr_elem_kind := types.kind_of(tt, target_ptr_elem)
-			is_dyn := ptr_elem_kind == .Dynamic
+			is_dyn := ptr_elem_kind == .Dynamic || (ptr_elem_kind == .Soa && (types.info_of(tt, strip_distinct_id(tt, target_ptr_elem)).soa_kind == 3 || types.info_of(tt, strip_distinct_id(tt, target_ptr_elem)).soa_kind == 4))
 			is_clear_map := call_cb == "clear" && ptr_elem_kind == .Map
 			if target_kind != .Pointer || (!is_dyn && !is_clear_map) {
 				diag.add(c.diags, e.args[0].pos, "'%s' expects a pointer to a dynamic array", e.name)
@@ -17711,7 +17875,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				header = dr
 			}
 			elem_type: types.ID = types.INVALID
-			if ptr_elem_kind == .Dynamic {
+			if ptr_elem_kind == .Dynamic || ptr_elem_kind == .Soa {
 				dyn_base := target_ptr_elem
 				for types.is_distinct(tt, dyn_base) {
 					dyn_base = types.elem_of(tt, dyn_base)
@@ -17856,6 +18020,23 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.left = arg
 				return out
 			}
+			if arg_kind == .Soa {
+				sk_cp := types.info_of(&c.program.types, arg.type).soa_kind
+				if sk_cp == 1 || sk_cp == 4 {
+					out := new_expr(c)
+					out.kind = .Int_Literal
+					out.type = types.INT
+					out.pos = e.pos
+					out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
+					return out
+				}
+				out := new_expr(c)
+				out.kind = .Cap if sk_cp == 3 else .Len
+				out.type = types.INT
+				out.pos = e.pos
+				out.left = arg
+				return out
+			}
 			if arg_kind == .Dynamic {
 				out := new_expr(c)
 				out.kind = .Cap
@@ -17869,67 +18050,134 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 		}
 		if callee_index < 0 && (call_cb == "soa_zip" || e.name == "__builtin$soa_zip") {
 			exp_sz := c.expected_type
-			if exp_sz == types.INVALID || types.kind_of(&c.program.types, exp_sz) != .Slice {
-				diag.add(c.diags, e.pos, "'soa_zip' requires an expected #soa slice result type")
-				return nil
+			exp_is_soa := exp_sz != types.INVALID && types.kind_of(&c.program.types, exp_sz) == .Soa && types.info_of(&c.program.types, exp_sz).soa_kind == 2
+			elem_sz: types.ID = types.INVALID
+			struct_sz: types.ID = types.INVALID
+			if exp_is_soa {
+				elem_sz = types.elem_of(&c.program.types, exp_sz)
+				struct_sz = elem_sz
+				for types.is_distinct(&c.program.types, struct_sz) {
+					struct_sz = types.elem_of(&c.program.types, struct_sz)
+				}
+				if types.kind_of(&c.program.types, struct_sz) != .Struct {
+					diag.add(c.diags, e.pos, "'soa_zip' result element must be a struct type")
+					return nil
+				}
 			}
-			elem_sz := types.elem_of(&c.program.types, exp_sz)
-			struct_sz := elem_sz
-			for types.is_distinct(&c.program.types, struct_sz) {
-				struct_sz = types.elem_of(&c.program.types, struct_sz)
-			}
-			if types.kind_of(&c.program.types, struct_sz) != .Struct {
-				diag.add(c.diags, e.pos, "'soa_zip' result element must be a struct type")
-				return nil
-			}
-			data_sz := types.struct_data(&c.program.types, struct_sz)
 			out_sz := new_expr(c)
 			out_sz.kind = .Soa_Zip
 			out_sz.pos = e.pos
-			out_sz.type = exp_sz
 			out_sz.args = make([]^checked.Expr, len(e.args))
 			out_sz.indices = make([]int, len(e.args))
+			infer_names: [dynamic]string
+			defer delete(infer_names)
+			infer_types: [dynamic]types.ID
+			defer delete(infer_types)
 			for arg_sz, ai_sz in e.args {
 				an_sz := ""
 				if ai_sz < len(e.arg_names) { an_sz = e.arg_names[ai_sz] }
-				field_sz: types.Field
-				found_sz := false
-				for fld_sz in data_sz.fields {
-					if fld_sz.name == an_sz {
-						field_sz = fld_sz
-						found_sz = true
-						break
+				if an_sz == "" {
+					diag.add(c.diags, arg_sz.pos, "'soa_zip' arguments must be named after fields")
+					return nil
+				}
+				if exp_is_soa {
+					data_sz := types.struct_data(&c.program.types, struct_sz)
+					field_sz: types.Field
+					found_sz := false
+					for fld_sz in data_sz.fields {
+						if fld_sz.name == an_sz {
+							field_sz = fld_sz
+							found_sz = true
+							break
+						}
 					}
-				}
-				if !found_sz {
-					diag.add(c.diags, arg_sz.pos, "'soa_zip' argument '%s' is not a field of the result struct", an_sz)
-					return nil
-				}
-				want_slice_sz := types.add_slice(&c.program.types, field_sz.type)
-				saved_exp_sz := c.expected_type
-				c.expected_type = want_slice_sz
-				ca_sz := check_expr(c, arg_sz, false)
-				c.expected_type = saved_exp_sz
-				if ca_sz == nil {
-					return nil
-				}
-				if ca_sz.type != want_slice_sz {
-					if types.kind_of(&c.program.types, ca_sz.type) == .Slice && types.size_of(&c.program.types, types.elem_of(&c.program.types, ca_sz.type)) == types.size_of(&c.program.types, field_sz.type) {
-						saved_sz := ca_sz^
-						boxed_sz := new_expr(c)
-						boxed_sz^ = saved_sz
-						ca_sz.kind = .Conversion
-						ca_sz.type = want_slice_sz
-						ca_sz.left = boxed_sz
-						ca_sz.right = nil
-						ca_sz.args = nil
-					} else if !coerce_expr(c, ca_sz, want_slice_sz) {
-						diag.add(c.diags, arg_sz.pos, "'soa_zip' field '%s' argument has type %s, expected %s", an_sz, type_name(&c.program.types, ca_sz.type), type_name(&c.program.types, want_slice_sz))
+					if !found_sz {
+						diag.add(c.diags, arg_sz.pos, "'soa_zip' argument '%s' is not a field of the result struct", an_sz)
 						return nil
 					}
+					is_split_sz := false
+					for si_sz in 0 ..< len(field_sz.tag) - 8 {
+						if field_sz.tag[si_sz:si_sz+9] == "soa_split" { is_split_sz = true; break }
+					}
+					if is_split_sz {
+						diag.add(c.diags, arg_sz.pos, "'soa_zip' cannot zip a '#soa_split' field")
+						return nil
+					}
+					leaves_sz := types.soa_flatten_fields(&c.program.types, struct_sz)
+					col_sz := -1
+					for leaf_sz, li_sz in leaves_sz {
+						if leaf_sz.name == an_sz { col_sz = li_sz; break }
+					}
+					delete(leaves_sz)
+					if col_sz < 0 {
+						diag.add(c.diags, arg_sz.pos, "'soa_zip' argument '%s' is not a field of the result struct", an_sz)
+						return nil
+					}
+					want_slice_sz := types.add_slice(&c.program.types, field_sz.type)
+					saved_exp_sz := c.expected_type
+					c.expected_type = want_slice_sz
+					ca_sz := check_expr(c, arg_sz, false)
+					c.expected_type = saved_exp_sz
+					if ca_sz == nil {
+						return nil
+					}
+					if ca_sz.type != want_slice_sz {
+						if types.kind_of(&c.program.types, ca_sz.type) == .Slice && types.size_of(&c.program.types, types.elem_of(&c.program.types, ca_sz.type)) == types.size_of(&c.program.types, field_sz.type) {
+							saved_sz := ca_sz^
+							boxed_sz := new_expr(c)
+							boxed_sz^ = saved_sz
+							ca_sz.kind = .Conversion
+							ca_sz.type = want_slice_sz
+							ca_sz.left = boxed_sz
+							ca_sz.right = nil
+							ca_sz.args = nil
+						} else if !coerce_expr(c, ca_sz, want_slice_sz) {
+							diag.add(c.diags, arg_sz.pos, "'soa_zip' field '%s' argument has type %s, expected %s", an_sz, type_name(&c.program.types, ca_sz.type), type_name(&c.program.types, want_slice_sz))
+							return nil
+						}
+					}
+					out_sz.args[ai_sz] = ca_sz
+					out_sz.indices[ai_sz] = col_sz
+				} else {
+					ca_sz := check_expr(c, arg_sz, false)
+					if ca_sz == nil {
+						return nil
+					}
+					ca_base_sz := strip_distinct_id(&c.program.types, ca_sz.type)
+					if types.kind_of(&c.program.types, ca_base_sz) != .Slice {
+						diag.add(c.diags, arg_sz.pos, "'soa_zip' argument '%s' must be a slice, got %s", an_sz, type_name(&c.program.types, ca_sz.type))
+						return nil
+					}
+					append(&infer_names, an_sz)
+					append(&infer_types, types.elem_of(&c.program.types, ca_base_sz))
+					out_sz.args[ai_sz] = ca_sz
+					out_sz.indices[ai_sz] = ai_sz
 				}
-				out_sz.args[ai_sz] = ca_sz
-				out_sz.indices[ai_sz] = field_sz.offset
+			}
+			if exp_is_soa {
+				out_sz.type = exp_sz
+			} else {
+				elem_sz = types.add_struct_placeholder(&c.program.types, fmt.aprintf("anon_struct_%d", len(c.program.types.structs)))
+				data_inf := types.struct_data(&c.program.types, elem_sz)
+				off_inf := 0
+				maxal_inf := 1
+				for fname_i, fi_i in infer_names {
+					ft_i := infer_types[fi_i]
+					fal_i := types.align_of(&c.program.types, ft_i)
+					if fal_i > maxal_inf { maxal_inf = fal_i }
+					off_inf = align_up_int(off_inf, fal_i)
+					append(&data_inf.fields, types.Field{name = fname_i, type = ft_i, offset = off_inf})
+					off_inf += types.size_of(&c.program.types, ft_i)
+				}
+				size_inf := align_up_int(off_inf, maxal_inf)
+				data_inf = types.struct_data(&c.program.types, elem_sz)
+				data_inf.size = size_inf
+				data_inf.align = maxal_inf
+				data_inf.complete = true
+				info_inf := types.info_of(&c.program.types, elem_sz)
+				info_inf.size = size_inf
+				info_inf.align = maxal_inf
+				out_sz.type = types.add_soa(&c.program.types, elem_sz, 2, 0)
 			}
 			return out_sz
 		}
@@ -17945,7 +18193,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			if types.kind_of(&c.program.types, arg.type) == .Pointer {
 				elem_ld := types.elem_of(&c.program.types, arg.type)
 				ek_ld := types.kind_of(&c.program.types, elem_ld)
-				if ek_ld == .Array || ek_ld == .Slice || ek_ld == .String || ek_ld == .Dynamic || ek_ld == .Map || ek_ld == .Simd {
+				if ek_ld == .Array || ek_ld == .Slice || ek_ld == .String || ek_ld == .Dynamic || ek_ld == .Map || ek_ld == .Simd || ek_ld == .Soa {
 					deref_ld := new_expr(c)
 					deref_ld.kind = .Deref
 					deref_ld.pos = arg.pos
@@ -17979,7 +18227,15 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.left = arg
 				return out
 			}
-			if arg_kind == .String || arg_kind == .Slice || arg_kind == .CString || arg_kind == .Dynamic {
+			if arg_kind == .Soa && types.info_of(&c.program.types, arg.type).soa_kind == 1 {
+				out := new_expr(c)
+				out.kind = .Int_Literal
+				out.type = types.INT
+				out.pos = e.pos
+				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
+				return out
+			}
+			if arg_kind == .String || arg_kind == .Slice || arg_kind == .CString || arg_kind == .Dynamic || arg_kind == .Soa {
 				out := new_expr(c)
 				out.kind = .Len
 				out.type = types.INT
@@ -19085,7 +19341,7 @@ convert_brace_literal :: proc(c: ^Checker, e: ^ast.Expr, target: types.ID) {
 		return
 	}
 	tk := types.kind_of(&c.program.types, target)
-	if e.kind == .Set_Literal && (tk == .Array || tk == .Slice || tk == .Matrix || tk == .Dynamic) {
+	if e.kind == .Set_Literal && (tk == .Array || tk == .Slice || tk == .Matrix || tk == .Dynamic || tk == .Soa) {
 		e.kind = .Array_Literal
 		c.expected_type = target
 	}
@@ -20054,6 +20310,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		counter := c.iter_counter
 		call_checked: ^checked.Expr = nil
 		iter_is_string := false
+		iter_is_soa := false
 		probe_ty_outer: types.ID = types.INVALID
 		enum_probe_id: types.ID = types.INVALID
 		nret := 0
@@ -20067,6 +20324,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				cr_ty_is := call_return_type_at(c, call_checked, 0)
 				if cr_ty_is == types.STRING || cr_ty_is == types.CSTRING || types.kind_of(&c.program.types, cr_ty_is) == .String || types.kind_of(&c.program.types, cr_ty_is) == .CString {
 					iter_is_string = true
+				}
+				cr_base_is := cr_ty_is
+				if types.kind_of(&c.program.types, cr_base_is) == .Pointer {
+					cr_base_is = types.elem_of(&c.program.types, cr_base_is)
+				}
+				cr_base_is = strip_distinct_id(&c.program.types, cr_base_is)
+				if types.kind_of(&c.program.types, cr_base_is) == .Soa {
+					iter_is_soa = true
 				}
 			}
 		} else {
@@ -20082,6 +20347,13 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 				if probe_ty_is == types.STRING || probe_ty_is == types.CSTRING || types.kind_of(&c.program.types, probe_ty_is) == .String || types.kind_of(&c.program.types, probe_ty_is) == .CString {
 					iter_is_string = true
+				}
+				probe_base_is := probe_ty_is
+				for types.is_distinct(&c.program.types, probe_base_is) {
+					probe_base_is = types.elem_of(&c.program.types, probe_base_is)
+				}
+				if types.kind_of(&c.program.types, probe_base_is) == .Soa {
+					iter_is_soa = true
 				}
 			}
 			if probe == nil {
@@ -20511,7 +20783,8 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			post.lhs = synth_ident(idx_name, pos)
 			post.expr = synth_int(1, pos)
 			prepend_count := 2 if len(stmt.names) == 2 else 1
-			loop_body := make([]^ast.Stmt, prepend_count + 1)
+			soa_ref_iter := stmt.iter_ref && iter_is_soa
+			loop_body := make([]^ast.Stmt, prepend_count + 1 + (1 if soa_ref_iter else 0))
 			lbi := 0
 			if len(stmt.names) == 2 {
 				index_decl := synth_stmt(.Var_Decl, stmt.name_positions[1])
@@ -20522,7 +20795,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				lbi += 1
 			}
 			value_decl := synth_stmt(.Var_Decl, stmt.name_positions[0])
-			value_decl.iter_ref = stmt.iter_ref
+			value_decl.iter_ref = stmt.iter_ref && !soa_ref_iter
 			value_decl.name = stmt.names[0]
 			value_decl.name_pos = stmt.name_positions[0]
 			index_expr := new(ast.Expr)
@@ -20538,7 +20811,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				index_expr.left = synth_ident(iter_name, pos)
 			}
 			index_expr.right = synth_ident(idx_name, pos)
-			if stmt.iter_ref {
+			if stmt.iter_ref && !soa_ref_iter {
 				addr_expr := new(ast.Expr)
 				addr_expr.kind = .Address_Of
 				addr_expr.pos = pos
@@ -20560,6 +20833,22 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			inner_blk_coll := synth_stmt(.Block, pos)
 			inner_blk_coll.body = stmt.body
 			loop_body[lbi] = inner_blk_coll
+			lbi += 1
+			if soa_ref_iter {
+				scatter_lhs := new(ast.Expr)
+				scatter_lhs.kind = .Index
+				scatter_lhs.pos = pos
+				scatter_lhs.left = synth_ident(iter_name, pos)
+				scatter_lhs.right = synth_ident(idx_name, pos)
+				if stmt.expr.kind != .Ident && stmt.expr.kind != .Field && stmt.expr.kind != .Index && stmt.expr.kind != .Deref {
+					scatter_lhs.left = synth_ident(coll_temp_name, pos)
+				}
+				scatter_stmt := synth_stmt(.Assign, pos)
+				scatter_stmt.lhs = scatter_lhs
+				scatter_stmt.expr = synth_ident(stmt.names[0], pos)
+				loop_body[lbi] = scatter_stmt
+				lbi += 1
+			}
 			loop := synth_stmt(.For, pos)
 			loop.label = stmt.label
 			loop.init = idx_init
@@ -22994,7 +23283,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		#partial switch kind {
-		case .Struct, .Array, .Simd, .Bit_Set, .Matrix, .Quaternion64, .Quaternion128, .Quaternion256:
+		case .Struct, .Array, .Simd, .Bit_Set, .Matrix, .Quaternion64, .Quaternion128, .Quaternion256, .Soa:
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)
