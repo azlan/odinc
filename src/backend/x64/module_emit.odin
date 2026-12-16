@@ -7094,26 +7094,31 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 @(private)
 emit_lock_xadd_mem_rcx :: proc(e: ^Emitter, src: Reg, opcode: u8) {
 	// lock <op> [rcx], src  (opcode: 0x01 add, 0x29 sub, 0x21 and, 0x09 or, 0x31 xor, 0x87 xchg, 0xC1 xadd handled separately)
+	// LOCK prefix must precede REX, otherwise both are ignored.
+	append(&e.code, 0xF0)
 	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0xF0, opcode, 0x01 | ((u8(src) & 0x07) << 3))
+	append(&e.code, opcode, 0x01 | ((u8(src) & 0x07) << 3))
 }
 
 @(private)
 emit_lock_xadd_rcx :: proc(e: ^Emitter, src: Reg) {
+	append(&e.code, 0xF0)
 	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0xF0, 0x0F, 0xC1, 0x01 | ((u8(src) & 0x07) << 3))
+	append(&e.code, 0x0F, 0xC1, 0x01 | ((u8(src) & 0x07) << 3))
 }
 
 @(private)
 emit_lock_xchg_mem_rcx :: proc(e: ^Emitter, src: Reg) {
+	append(&e.code, 0xF0)
 	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0xF0, 0x87, 0x01 | ((u8(src) & 0x07) << 3))
+	append(&e.code, 0x87, 0x01 | ((u8(src) & 0x07) << 3))
 }
 
 @(private)
 emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg) {
+	append(&e.code, 0xF0)
 	emit_rex_bits(e, true, false, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0xF0, 0x0F, 0xB1, 0x01 | ((u8(src) & 0x07) << 3))
+	append(&e.code, 0x0F, 0xB1, 0x01 | ((u8(src) & 0x07) << 3))
 }
 
 @(private)
@@ -8817,14 +8822,18 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Atomic:
 		{
+			// Spill the address: argument evaluation may clobber RCX.
 			emit_expr(p, expr.left)
-			mov_r64_r64(e, .RCX, .RAX)
+			addr_temp_at := alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(addr_temp_at), .RAX)
 			switch expr.or_index {
 			case 7:
+				mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 				mov_r64_m64(e, .RAX, .RCX, 0)
 			case 8:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
+					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					mov_m64_r64(e, .RCX, 0, .RAX)
 				}
 			case 6:
@@ -8833,25 +8842,41 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					push_rax(p)
 					emit_expr(p, expr.args[0])
 					pop_reg(p, .RDX)
+					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					emit_lock_cmpxchg_mem_rcx(e, .RDX)
 					emit_bool_from_flags(e, .E)
 				}
 			case 5:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
+					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					emit_lock_xchg_mem_rcx(e, .RAX)
 				}
 			case 0, 1, 2, 3, 4:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
+					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					switch expr.or_index {
 					case 0: emit_lock_xadd_rcx(e, .RAX)
 					case 1:
 						neg_r64(e, .RAX)
 						emit_lock_xadd_rcx(e, .RAX)
-					case 2: emit_lock_xadd_mem_rcx(e, .RAX, 0x21)
-					case 3: emit_lock_xadd_mem_rcx(e, .RAX, 0x09)
-					case 4: emit_lock_xadd_mem_rcx(e, .RAX, 0x31)
+					case 2, 3, 4:
+						// lock or/and/xor don't return the old value; use a CAS loop.
+						mov_r64_r64(e, .R8, .RAX)
+						mov_r64_m64(e, .RAX, .RCX, 0)
+						loop_at := new_label(p)
+						bind_label(p, loop_at)
+						mov_r64_r64(e, .RDX, .RAX)
+						if expr.or_index == 2 {
+							and_r64_r64(e, .RDX, .R8)
+						} else if expr.or_index == 3 {
+							or_r64_r64(e, .RDX, .R8)
+						} else {
+							xor_r64_r64(e, .RDX, .R8)
+						}
+						emit_lock_cmpxchg_mem_rcx(e, .RDX)
+						emit_jcc(p, .NE, loop_at)
 					}
 				}
 			}
@@ -9925,11 +9950,13 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 		val_slot := return_slot_offset(tt, call.type, &cursor)
 		bool_slot := return_slot_offset(tt, types.BOOL, &cursor)
 		emit_expr(p, call.left)
-		mov_r64_r64(e, .RCX, .RAX)
+		addr_temp_at2 := alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(addr_temp_at2), .RAX)
 		emit_expr(p, call.args[1])
 		push_rax(p)
 		emit_expr(p, call.args[0])
 		pop_reg(p, .RDX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at2))
 		emit_lock_cmpxchg_mem_rcx(e, .RDX)
 		emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot))
 		emit_bool_from_flags(e, .E)

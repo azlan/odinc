@@ -1049,8 +1049,63 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 	return false
 }
 
+// Resolve a generic type used as a call (Chan(int, .Both)) to its
+// instantiated type id. Third result reports whether the callee
+// named a generic type at all.
+resolve_generic_type_call :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List) -> (types.ID, bool, bool) {
+	callee_gt := e.name
+	if callee_gt == "" && e.left != nil {
+		callee_gt = e.left.name
+	}
+	if callee_gt == "" {
+		return types.INVALID, false, false
+	}
+	found_gt := false
+	for g_gt in tt.generic_structs {
+		if g_gt.name == callee_gt || same_base_name(g_gt.name, callee_gt) { found_gt = true; break }
+	}
+	if !found_gt {
+		for g_gt2 in tt.generic_unions {
+			if g_gt2.name == callee_gt || same_base_name(g_gt2.name, callee_gt) { found_gt = true; break }
+		}
+	}
+	if !found_gt {
+		return types.INVALID, false, false
+	}
+	te_gt := new(ast.Type_Expr)
+	te_gt.kind = .Named
+	te_gt.name = callee_gt
+	te_gt.pos = e.pos
+	tas_gt := make([]^ast.Type_Expr, len(e.args))
+	for arg_gt, ai_gt in e.args {
+		if arg_gt.type_expr != nil {
+			tas_gt[ai_gt] = arg_gt.type_expr
+		} else if arg_gt.kind == .Ident {
+			ta_gt := new(ast.Type_Expr)
+			ta_gt.kind = .Named
+			ta_gt.name = arg_gt.name
+			ta_gt.pos = arg_gt.pos
+			tas_gt[ai_gt] = ta_gt
+		} else if arg_gt.kind == .Implicit_Selector {
+			ta_gt2 := new(ast.Type_Expr)
+			ta_gt2.kind = .Named
+			ta_gt2.name = fmt.aprintf(".%s", arg_gt.name)
+			ta_gt2.pos = arg_gt.pos
+			tas_gt[ai_gt] = ta_gt2
+		} else {
+			return types.INVALID, false, true
+		}
+	}
+	te_gt.type_args = tas_gt[:]
+	id_gt, ok_gt := resolve_type_expr(tt, te_gt, diags, "generic type")
+	return id_gt, ok_gt, true
+}
+
 resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intrinsic: string) -> (types.ID, bool) {
 	if e != nil && e.kind == .Call {
+		if gid_ra, gid_ra_ok, gid_ra_matched := resolve_generic_type_call(tt, e, diags); gid_ra_matched {
+			return gid_ra, gid_ra_ok
+		}
 		cb_ra := call_base_name(e.name)
 		if cb_ra == "" && e.left != nil {
 			cb_ra = call_base_name(e.left.name)
@@ -5434,6 +5489,19 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 	if types.is_float(&c.program.types, arg.type) && types.is_integer(&c.program.types, want) {
 		return 3
 	}
+	{
+		src_sc := arg.type
+		for types.is_distinct(&c.program.types, src_sc) {
+			src_sc = types.elem_of(&c.program.types, src_sc)
+		}
+		if types.kind_of(&c.program.types, src_sc) == .Struct {
+			for fld_sc in types.struct_data(&c.program.types, src_sc).fields {
+				if fld_sc.is_subtype && fld_sc.type == want {
+					return 1
+				}
+			}
+		}
+	}
 	// Distinct/enum integer literals handled above via fits checks on the
 	// underlying kind; exact-type matches returned at the top.
 	return -1
@@ -5709,10 +5777,26 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 	if te.kind == .Named && len(te.type_args) > 0 {
 		for &inst in c.program.types.generic_insts {
 			if (inst.name == te.name || same_base_name(inst.name, te.name)) && inst.id == at {
-				if len(inst.bounds) != len(te.type_args) {
-					return false
-				}
+				// The constraint may supply only a prefix of the type's
+				// parameters (e.g. Chan($T) for Chan($T, $D = .Both)).
 				for b, bi in inst.bounds {
+					if bi >= len(te.type_args) { break }
+					if b == types.INVALID && bi < len(inst.int_bounds) {
+						// Int-bound poly param (e.g. $D): bind from instance.
+						ta_ib := te.type_args[bi]
+						pname_ib := ""
+						if ta_ib.kind == .Polymorphic {
+							pname_ib = ta_ib.name
+						} else if ta_ib.kind == .Named {
+							for pn_ib in tmpl.poly_names {
+								if pn_ib == ta_ib.name { pname_ib = pn_ib }
+							}
+						}
+						if pname_ib != "" {
+							bind_int_bound(int_bounds, fmt.aprintf("$%s", pname_ib), inst.int_bounds[bi])
+						}
+						continue
+					}
 					if !infer_poly_from_type(c, tmpl, te.type_args[bi], b, bounds, int_bounds) {
 						return false
 					}
@@ -7309,7 +7393,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			field_offset = offset
 			offset += info_size
 		}
-		append(&new_fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, tag = field.tag})
+		append(&new_fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
 	}
 
 	size := align_up_int(raw_size if sd.is_raw_union else offset, max_align)
@@ -7775,7 +7859,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			offset += finfo_size
 		}
 		data = types.struct_data(tt, id)
-		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, tag = field.tag})
+		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
 	}
 	resize(&tt.subst_names, saved_names_len)
 	resize(&tt.subst_ids, saved_ids_len)
@@ -8950,6 +9034,11 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 			bs_under2 = ut
 			nbits = types.size_of(tt, ut) * 8
+			// With an explicit underlying type, bit positions are
+			// absolute enum values (lower bound resets to 0).
+			lower_bs = 0
+			upper_bs = i64(nbits) - 1
+			has_upper_bs = true
 		}
 		if te.array_len_name != "" {
 			total, total_ok := resolve_array_len(tt, te, diags)
@@ -9065,7 +9154,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				offset += finfo_size
 			}
 			data = types.struct_data(tt, id)
-			append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, tag = field.tag})
+			append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
 		}
 		if !ok {
 			return types.INVALID, false
@@ -10267,6 +10356,10 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = want
 		return true
 	}
+	if expr.type == types.CONTEXT && types.find_runtime_context(&c.program.types) == want {
+		expr.type = want
+		return true
+	}
 	if types.kind_of(&c.program.types, want) == .Simd && (expr.kind == .Int_Literal || expr.kind == .Float_Literal || expr.kind == .Bool_Literal || expr.type == types.elem_of(&c.program.types, want)) {
 		wi := types.info_of(&c.program.types, want)
 		if wi.array_len > 0 {
@@ -10348,6 +10441,30 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.right = nil
 		expr.args = nil
 		return true
+	}
+	// #subtype coercion: a struct with a single #subtype field coerces
+	// to the field's type by extracting that field.
+	{
+		src_st := expr.type
+		for types.is_distinct(&c.program.types, src_st) {
+			src_st = types.elem_of(&c.program.types, src_st)
+		}
+		if types.kind_of(&c.program.types, src_st) == .Struct {
+			for fld_st in types.struct_data(&c.program.types, src_st).fields {
+				if fld_st.is_subtype && fld_st.type == want {
+					saved_st := expr^
+					inner_st := new_expr(c)
+					inner_st^ = saved_st
+					expr.kind = .Field
+					expr.type = want
+					expr.left = inner_st
+					expr.right = nil
+					expr.args = nil
+					expr.field_offset = fld_st.offset
+					return true
+				}
+			}
+		}
 	}
 	// Pointer-family coercions involving rawptr.
 	{
@@ -10695,6 +10812,9 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 					expr.type = variant
 					matched = true
 				}
+			} else if pass_u == 0 && ((expr.type == types.CONTEXT && variant == types.find_runtime_context(tt)) || (variant == types.CONTEXT && expr.type == types.find_runtime_context(tt))) {
+				expr.type = variant
+				matched = true
 			} else if pass_u == 0 && types.kind_of(tt, expr.type) == .Procedure && types.kind_of(tt, variant) == .Procedure && same_proc_signature(tt, expr.type, variant) {
 				matched = true
 			}
@@ -11612,11 +11732,11 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 			}
 			out.type = left.type
 		case .Not:
-			if left.type != types.BOOL {
+			if left.type != types.BOOL && !is_b8_type(&c.program.types, left.type) {
 				diag.add(c.diags, e.pos, "unary '!' requires a 'bool' operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
-			out.type = types.BOOL
+			out.type = left.type
 		}
 		return out
 
@@ -12680,6 +12800,28 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			alloc_t := types.find_by_suffix(&c.program.types, "$Allocator")
 			out.type = alloc_t if alloc_t != types.INVALID else types.RAWPTR
 			return out
+		}
+		// for-& loop variables (and other refs) auto-deref through
+		// reference layers for field access (e.g. &t in [dynamic]^Thread).
+		for {
+			ref_local_idx := -1
+			if base.kind == .Local && base.local >= 0 && base.local < len(c.procedure.locals) && c.procedure.locals[base.local].is_ref {
+				ref_local_idx = base.local
+			} else if base.kind == .Deref && base.left != nil && base.left.kind == .Local && base.left.local >= 0 && base.left.local < len(c.procedure.locals) && c.procedure.locals[base.left.local].is_ref {
+				ref_local_idx = base.left.local
+			}
+			if ref_local_idx < 0 || types.kind_of(&c.program.types, base.type) != .Pointer {
+				break
+			}
+			if types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) != .Pointer {
+				break
+			}
+			deref_ref := new_expr(c)
+			deref_ref.kind = .Deref
+			deref_ref.pos = base.pos
+			deref_ref.left = base
+			deref_ref.type = types.elem_of(&c.program.types, base.type)
+			base = deref_ref
 		}
 		{
 			bk0 := types.kind_of(&c.program.types, base.type)
@@ -17568,6 +17710,59 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 				callee_index = mi_ep
 			}
 		}
+		if callee_index < 0 {
+			// Generic type used as a value: Chan(int, .Both) is a typeid.
+			is_generic_type_gt := false
+			for g_gt in c.program.types.generic_structs {
+				if g_gt.name == e.name || same_base_name(g_gt.name, e.name) { is_generic_type_gt = true; break }
+			}
+			if !is_generic_type_gt {
+				for g_gt2 in c.program.types.generic_unions {
+					if g_gt2.name == e.name || same_base_name(g_gt2.name, e.name) { is_generic_type_gt = true; break }
+				}
+			}
+			if is_generic_type_gt {
+				te_gt := new(ast.Type_Expr)
+				te_gt.kind = .Named
+				te_gt.name = e.name
+				te_gt.pos = e.pos
+				tas_gt := make([]^ast.Type_Expr, len(e.args))
+				ok_ta_gt := true
+				for arg_gt, ai_gt in e.args {
+					if arg_gt.type_expr != nil {
+						tas_gt[ai_gt] = arg_gt.type_expr
+					} else if arg_gt.kind == .Ident {
+						ta_gt := new(ast.Type_Expr)
+						ta_gt.kind = .Named
+						ta_gt.name = arg_gt.name
+						ta_gt.pos = arg_gt.pos
+						tas_gt[ai_gt] = ta_gt
+					} else if arg_gt.kind == .Implicit_Selector {
+						ta_gt2 := new(ast.Type_Expr)
+						ta_gt2.kind = .Named
+						ta_gt2.name = fmt.aprintf(".%s", arg_gt.name)
+						ta_gt2.pos = arg_gt.pos
+						tas_gt[ai_gt] = ta_gt2
+					} else {
+						ok_ta_gt = false
+						break
+					}
+					_ = ai_gt
+				}
+				if ok_ta_gt {
+					te_gt.type_args = tas_gt[:]
+					if tid_gt, tid_gt_ok := resolve_type_expr(&c.program.types, te_gt, c.diags, "generic type"); tid_gt_ok && tid_gt != types.INVALID {
+						out := new_expr(c)
+						out.kind = .Int_Literal
+						out.type = types.TYPEID
+						out.pos = e.pos
+						out.int_value = u64(tid_gt)
+						return out
+					}
+					return nil
+				}
+			}
+		}
 		if callee_index < 0 && c.const_env != nil {
 			if ci_cp := find_const(c.const_env, e.name); ci_cp >= 0 && resolve_const(c.const_env, ci_cp) {
 				cv_cp := c.const_env.entries[ci_cp].value
@@ -20997,7 +21192,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			struct_ids[i] = types.INVALID
 			gfields := make([]types.Generic_Field, len(sd.fields))
 			for f, fi in sd.fields {
-				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using, tag = f.tag}
+				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using, is_subtype = f.is_subtype, tag = f.tag}
 			}
 			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
 			continue
@@ -21481,6 +21676,79 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 
 	sp("layout", &t_sp, show_timings)
+	// Generic unions may have been instantiated while a variant struct
+	// was still incomplete (size 0); recompute their layout now that
+	// all named structs are laid out.
+	union_changed_lu := false
+	for uid_lu in types.FIRST_DYNAMIC ..< len(program.types.infos) {
+		if types.kind_of(&program.types, types.ID(uid_lu)) == .Union {
+			ud_lu := types.union_data(&program.types, types.ID(uid_lu))
+			max_sz_lu := 0
+			max_al_lu := 1
+			for var_lu in ud_lu.variants {
+				if sz_lu := types.size_of(&program.types, var_lu); sz_lu > max_sz_lu { max_sz_lu = sz_lu }
+				if al_lu := types.align_of(&program.types, var_lu); al_lu > max_al_lu { max_al_lu = al_lu }
+			}
+			if types.size_of(&program.types, types.ID(uid_lu)) == 1 && max_sz_lu > 0 {
+				union_changed_lu = true
+			}
+			types.finalize_union_layout(&program.types, types.ID(uid_lu), max_sz_lu, max_al_lu, ud_lu.no_nil, ud_lu.shared_nil)
+		}
+	}
+	if union_changed_lu {
+		// Structs containing such unions were laid out with the stale
+		// size; recompute struct/union sizes from the types table
+		// (field types are all resolved by now), iterating to a fixpoint.
+		for pass_lu in 0 ..< 4 {
+			for uid_lu3 in types.FIRST_DYNAMIC ..< len(program.types.infos) {
+				kind_lu3 := types.kind_of(&program.types, types.ID(uid_lu3))
+				if kind_lu3 == .Union {
+					ud_lu3 := types.union_data(&program.types, types.ID(uid_lu3))
+					max_sz3 := 0
+					max_al3 := 1
+					for var_lu3 in ud_lu3.variants {
+						if sz3 := types.size_of(&program.types, var_lu3); sz3 > max_sz3 { max_sz3 = sz3 }
+						if al3 := types.align_of(&program.types, var_lu3); al3 > max_al3 { max_al3 = al3 }
+					}
+					types.finalize_union_layout(&program.types, types.ID(uid_lu3), max_sz3, max_al3, ud_lu3.no_nil, ud_lu3.shared_nil)
+				} else if kind_lu3 == .Struct {
+					sd_lu3 := types.struct_data(&program.types, types.ID(uid_lu3))
+					if !sd_lu3.complete { continue }
+					off_lu3 := 0
+					raw_lu3 := 0
+					max_al_lu3 := 1
+					for &fld_lu3 in sd_lu3.fields {
+						fsz_lu3 := types.size_of(&program.types, fld_lu3.type)
+						fal_lu3 := types.align_of(&program.types, fld_lu3.type)
+						if fal_lu3 > max_al_lu3 { max_al_lu3 = fal_lu3 }
+						if sd_lu3.is_raw_union {
+							if fsz_lu3 > raw_lu3 { raw_lu3 = fsz_lu3 }
+							fld_lu3.offset = 0
+						} else if sd_lu3.is_packed {
+							fld_lu3.offset = off_lu3
+							off_lu3 += fsz_lu3
+						} else {
+							off_lu3 = align_up_int(off_lu3, fal_lu3)
+							fld_lu3.offset = off_lu3
+							off_lu3 += fsz_lu3
+						}
+					}
+					sz_new_lu3 := raw_lu3 if sd_lu3.is_raw_union else off_lu3
+					al_new_lu3 := max_al_lu3
+					if sd_lu3.is_packed && !sd_lu3.is_raw_union {
+						al_new_lu3 = 1
+					} else {
+						sz_new_lu3 = align_up_int(sz_new_lu3, max_al_lu3)
+					}
+					sd_lu3.size = sz_new_lu3
+					sd_lu3.align = al_new_lu3
+					info_lu3 := types.info_of(&program.types, types.ID(uid_lu3))
+					info_lu3.size = sz_new_lu3
+					info_lu3.align = al_new_lu3
+				}
+			}
+		}
+	}
 	// Procedure signatures and parameter slots.
 	const_env: Const_Env
 	const_env.diags = diags
