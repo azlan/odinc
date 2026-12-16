@@ -5225,6 +5225,72 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run multi_global_pointer_literals_and_slices 42 'package main
+Counter :: struct { value: int }
+ONE, TWO := &Counter{}, &Counter{}
+E :: enum { X, Y }
+OIDS := #partial [E][]byte{
+	.X = []byte{1, 2, 3},
+	.Y = []byte{4, 5},
+}
+main :: proc() -> int {
+	ONE.value = 40
+	TWO.value = 2
+	if OIDS[.X][0] != 1 || OIDS[.X][2] != 3 { return 1 }
+	if len(OIDS[.Y]) != 2 || OIDS[.Y][1] != 5 { return 2 }
+	if ONE.value + TWO.value != 42 { return 3 }
+	return 42
+}'
+
+build_and_run overlapping_mem_copy_and_raw_data_slice 42 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	buf := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	intrinsics.mem_copy(&buf[1], &buf[0], 7)
+	if buf[1] != 1 || buf[2] != 2 || buf[7] != 7 { return 1 }
+	d: [dynamic]u8
+	append(&d, 9)
+	append(&d, 10)
+	p := raw_data(d)
+	s := p[:cap(d)]
+	if len(s) < 2 || s[0] != 9 || s[1] != 10 { return 2 }
+	z := [4]u8{1, 2, 3, 4}
+	n: u32 = 4
+	intrinsics.mem_zero(&z, n)
+	if z[0] != 0 || z[3] != 0 { return 3 }
+	return 42
+}'
+
+build_and_run typed_const_nested_constant_expr 42 'package main
+Q :: 3329
+V :: ((1 << 26) + Q / 2) / Q
+calc :: proc() -> int {
+	A : i16 : ((1 << 26) + Q / 2) / Q
+	B :: ((1 << 26) + Q / 2) / Q
+	return int(A) + int(B) + V
+}
+main :: proc() -> int {
+	if calc() != 60477 { return 1 }
+	return 42
+}'
+
+build_and_run switch_pointer_tag 42 'package main
+P :: struct { x: int }
+P1 := P{1}
+P2 := P{2}
+pick :: proc(p: ^P) -> int {
+	switch p {
+	case &P1: return 10
+	case &P2: return 32
+	case: return 0
+	}
+}
+main :: proc() -> int {
+	if pick(&P1) != 10 { return 1 }
+	if pick(&P2) != 32 { return 2 }
+	return 42
+}'
+
 build_and_run where_clause_type_operands 42 'package main
 ptr_id :: proc(p: ^$T) -> ^$T where T == ^u64 || T == []^u64 {
 	return p

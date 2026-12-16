@@ -2368,6 +2368,14 @@ emit_slice_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		mov_m64_r64(e, .RAX, 0, .RCX)
 		mov_r64_imm64(e, .RCX, u64(info.array_len))
 		mov_m64_r64(e, .RAX, 8, .RCX)
+	} else if base_kind == .Pointer {
+		stride = types.size_of(tt, types.elem_of(tt, expr.left.type))
+		emit_expr(p, expr.left)
+		mov_r64_r64(e, .RCX, .RAX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		mov_m64_r64(e, .RAX, 0, .RCX)
+		mov_r64_imm64(e, .RCX, 0x7fffffffffffffff)
+		mov_m64_r64(e, .RAX, 8, .RCX)
 	} else if base_kind == .Array {
 		info := types.info_of(tt, slice_base_ty)
 		stride = types.size_of(tt, info.elem)
@@ -9654,6 +9662,28 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 				append(&m.relocations, elf.Relocation{
 					offset = u64(lea_off), kind = .PC32, target = .Data,
 					addend = i64(global_offsets[init.target] + init.target_offset) - 4,
+				})
+				store_off := mov_rip_m64_r64(&m.e, .RAX)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(store_off), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[i] + init.offset) - 4,
+				})
+				mov_r64_imm64(&m.e, .RCX, u64(init.length))
+				len_off := mov_rip_m64_r64(&m.e, .RCX)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(len_off), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[i] + init.offset + 8) - 4,
+				})
+
+			case .Slice_Literal:
+				data_off := len(m.rodata)
+				for b in init.bytes {
+					append(&m.rodata, b)
+				}
+				lea_off := lea_rax_rip(&m.e)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(lea_off), kind = .PC32, target = .Rodata,
+					addend = i64(data_off) - 4,
 				})
 				store_off := mov_rip_m64_r64(&m.e, .RAX)
 				append(&m.relocations, elf.Relocation{

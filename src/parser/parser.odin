@@ -1986,12 +1986,14 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			continue
 		}
 
-		if next.kind == .Colon || next.kind == .Colon_Equals {
-			gd, gd_ok := parse_global(&p, file)
-			if !gd_ok {
+		if next.kind == .Colon || next.kind == .Colon_Equals || next.kind == .Comma {
+			gds, gds_ok := parse_global(&p, file)
+			if !gds_ok {
 				break
 			}
-			append(&globals, gd)
+			for gd in gds {
+				append(&globals, gd)
+			}
 			continue
 		}
 
@@ -3231,41 +3233,77 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 }
 
 @(private)
-parse_global :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Global_Decl, ok: bool) {
-	gd.private_file = p.pending_private_file
+parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl, ok: bool) {
+	private_file := p.pending_private_file
 	p.pending_private_file = false
-	name_tok := advance(p)
-	gd.name = text_of(file, name_tok)
-	gd.name_pos = name_tok.pos
-	gd.pos = name_tok.pos
+	names := make([dynamic]lexer.Token, 0, 2)
+	defer delete(names)
+	append(&names, advance(p))
+	for peek(p).kind == .Comma {
+		advance(p)
+		name_tok, name_ok := expect(p, .Ident)
+		if !name_ok {
+			return nil, false
+		}
+		append(&names, name_tok)
+	}
 
+	type_expr: ^ast.Type_Expr = nil
+	has_initializer := true
 	#partial switch peek(p).kind {
 	case .Colon:
 		advance(p)
 		te, te_ok := parse_type_expr(p, file)
 		if !te_ok {
-			return gd, false
+			return nil, false
 		}
-		gd.type_expr = te
+		type_expr = te
 		// The initializer is optional for typed globals; when absent the global
 		// is zero-initialized. Do not consume the next declaration's token.
 		if peek(p).kind != .Assign && peek(p).kind != .Colon {
-			return gd, true
+			has_initializer = false
+		} else {
+			advance(p)
 		}
-		advance(p)
 	case .Colon_Equals:
 		advance(p)
 	case:
-		fail(p, peek(p), "expected ':', ':=', or '::' after top-level name")
-		return gd, false
+		fail(p, peek(p), "expected ':', ':=', or ':' after top-level name")
+		return nil, false
 	}
 
-	expr, expr_ok := parse_expr_nested(p, file)
-	if !expr_ok {
-		return gd, false
+	gds = make([]ast.Global_Decl, len(names))
+	for name_tok, i in names {
+		gds[i].name = text_of(file, name_tok)
+		gds[i].name_pos = name_tok.pos
+		gds[i].pos = name_tok.pos
+		gds[i].private_file = private_file
+		gds[i].type_expr = type_expr
 	}
-	gd.expr = expr
-	return gd, true
+	if !has_initializer {
+		return gds, true
+	}
+	if len(gds) == 1 {
+		expr, expr_ok := parse_expr_nested(p, file)
+		if !expr_ok {
+			return nil, false
+		}
+		gds[0].expr = expr
+		return gds, true
+	}
+	for i in 0 ..< len(gds) {
+		expr, expr_ok := parse_expr_nested(p, file)
+		if !expr_ok {
+			return nil, false
+		}
+		gds[i].expr = expr
+		if i + 1 < len(gds) {
+			if _, comma_ok := expect(p, .Comma); !comma_ok {
+				return nil, false
+			}
+		}
+	}
+	return gds, true
 }
 
 @(private)
