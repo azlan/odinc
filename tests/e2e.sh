@@ -5551,6 +5551,57 @@ else
 	fail=$((fail + 1))
 fi
 
+# stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
+BST_SRC="$ROOT/tests/src/bst.odin"
+if "$ODIN_BIN" build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
+	set +e
+	timeout 10 "$TMP/bst_example" >"$TMP/bst_run.out" 2>"$TMP/bst_run.err"
+	bst_rc=$?
+	set -e
+	if [[ "$bst_rc" -eq 0 ]] &&
+	   grep -q "Inorder: {}  1{}  2{}  3{}  5{}  8" "$TMP/bst_run.out" &&
+	   grep -q "Search 3: true" "$TMP/bst_run.out" &&
+	   grep -q "Search 9: false" "$TMP/bst_run.out" &&
+	   grep -q "After delete 2: {}  1{}  3{}  5{}  8" "$TMP/bst_run.out" &&
+	   grep -q "=== 4 allocations not freed: ===" "$TMP/bst_run.out"; then
+		echo "ok   bst_example_runs"
+		pass=$((pass + 1))
+	else
+		echo "FAIL bst_example_runs: exit $bst_rc or output mismatch" >&2
+		cat "$TMP/bst_run.out" >&2
+		cat "$TMP/bst_run.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL bst_example_runs: compile failed" >&2
+	cat "$TMP/bst_build.err" >&2
+	fail=$((fail + 1))
+fi
+
+# Frontend check of the example must stay under 100 ms wall clock.
+best_check_ms=999999
+bst_check_ok=1
+for _ in 1 2 3; do
+	check_t0=$(date +%s%N)
+	if ! "$ODIN_BIN" check "$BST_SRC" >"$TMP/bst_check.out" 2>"$TMP/bst_check.err"; then
+		bst_check_ok=0
+		break
+	fi
+	check_t1=$(date +%s%N)
+	check_ms=$(( (check_t1 - check_t0) / 1000000 ))
+	if (( check_ms < best_check_ms )); then
+		best_check_ms=$check_ms
+	fi
+done
+if (( bst_check_ok == 1 && best_check_ms < 100 )); then
+	echo "ok   check_bst_under_100ms (${best_check_ms} ms)"
+	pass=$((pass + 1))
+else
+	echo "FAIL check_bst_under_100ms: failed or took ${best_check_ms} ms" >&2
+	cat "$TMP/bst_check.err" >&2
+	fail=$((fail + 1))
+fi
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
