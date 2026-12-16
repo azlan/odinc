@@ -388,6 +388,38 @@ when_cond_parse_time_safe :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 }
 
 @(private)
+parse_matrix_dim :: proc(p: ^Parser, file: ^source.File) -> (dim_len: int, dim_name: string, dim_expr: ^ast.Expr, ok: bool) {
+	if peek(p).kind == .Dollar {
+		advance(p)
+		tok_mchk, tok_ok_mchk := expect(p, .Ident)
+		if !tok_ok_mchk {
+			return 0, "", nil, false
+		}
+		return 0, fmt.aprintf("$%s", text_of(file, tok_mchk)), nil, true
+	}
+	if peek(p).kind == .Ident && (peek_next(p).kind == .Comma || peek_next(p).kind == .RBracket) {
+		return 0, text_of(file, advance(p)), nil, true
+	}
+	if peek(p).kind == .Int_Lit && (peek_next(p).kind == .Comma || peek_next(p).kind == .RBracket) {
+		len_tok_m := advance(p)
+		return int(len_tok_m.int_value), "", nil, true
+	}
+	expr_m, expr_ok_m := parse_expr_nested(p, file)
+	if !expr_ok_m {
+		return 0, "", nil, false
+	}
+	if expr_m.kind == .Field && expr_m.left != nil && expr_m.left.kind == .Ident {
+		return 0, expr_m.name, nil, true
+	}
+	if expr_m.kind == .Ident {
+		return 0, expr_m.name, nil, true
+	}
+	if lv_m, lv_ok_m := eval_parser_const_int(p, expr_m); lv_ok_m {
+		return lv_m, "", nil, true
+	}
+	return 0, "", expr_m, true
+}
+
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
 	if peek(p).kind == .Dot_Dot {
 		advance(p)
@@ -451,6 +483,14 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				return nil, false
 			}
 			return inner_te, true
+		}
+		if text_of(file, simd_tok) == "row_major" || text_of(file, simd_tok) == "column_major" {
+			inner_mt, inner_mt_ok := parse_type_expr(p, file)
+			if !inner_mt_ok {
+				return nil, false
+			}
+			inner_mt.mat_row_major = text_of(file, simd_tok) == "row_major"
+			return inner_mt, true
 		}
 		if text_of(file, simd_tok) == "type" {
 			if peek(p).kind == .LParen {
@@ -565,6 +605,37 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			return nil, false
 		}
 		return inner_te, true
+	}
+	if peek(p).kind == .Ident && text_of(file, peek(p)) == "matrix" && peek_next(p).kind == .LBracket {
+		tok := advance(p)
+		advance(p) // [
+		rows_v, rows_name, rows_expr, rows_ok := parse_matrix_dim(p, file)
+		if !rows_ok {
+			return nil, false
+		}
+		if _, comma_ok := expect(p, .Comma); !comma_ok {
+			return nil, false
+		}
+		cols_v, cols_name, cols_expr, cols_ok := parse_matrix_dim(p, file)
+		if !cols_ok {
+			return nil, false
+		}
+		if _, rb_ok := expect(p, .RBracket); !rb_ok {
+			return nil, false
+		}
+		elem_mt, elem_mt_ok := parse_type_expr(p, file)
+		if !elem_mt_ok {
+			return nil, false
+		}
+		node := new_type_expr(p, .Matrix, tok.pos)
+		node.elem = elem_mt
+		node.array_len = rows_v
+		node.array_len_name = rows_name
+		node.array_len_expr = rows_expr
+		node.mat_cols = cols_v
+		node.mat_cols_name = cols_name
+		node.mat_cols_expr = cols_expr
+		return node, true
 	}
 	if peek(p).kind == .Ident && text_of(file, peek(p)) == "bit_set" && peek_next(p).kind == .LBracket {
 		tok := advance(p)
@@ -2554,7 +2625,7 @@ scan_type_tokens :: proc(p: ^Parser, file: ^source.File, start: int) -> int {
 		if name_scan == "type_of" && i + 1 < len(p.tokens) && p.tokens[i + 1].kind == .LParen {
 			return scan_matching(p, i + 1, .LParen, .RParen) + 1
 		}
-		if (name_scan == "map" || name_scan == "bit_set") && i + 1 < len(p.tokens) && p.tokens[i + 1].kind == .LBracket {
+		if (name_scan == "map" || name_scan == "bit_set" || name_scan == "matrix") && i + 1 < len(p.tokens) && p.tokens[i + 1].kind == .LBracket {
 			j_scan := scan_matching(p, i + 1, .LBracket, .RBracket) + 1
 			return scan_type_tokens(p, file, j_scan)
 		}
@@ -6471,6 +6542,30 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 					ast.destroy_expr(base)
 					return nil, false
 				}
+				if peek(p).kind == .Comma {
+						advance(p)
+						second_idx, second_ok := parse_expr_nested(p, file)
+						if !second_ok {
+							ast.destroy_expr(base)
+							ast.destroy_expr(first)
+							return nil, false
+						}
+						if _, close_ok := expect(p, .RBracket); !close_ok {
+							ast.destroy_expr(base)
+							ast.destroy_expr(first)
+							ast.destroy_expr(second_idx)
+							return nil, false
+						}
+						node := alloc_expr(p)
+						node.kind = .Index
+						node.pos = tok.pos
+						node.left = base
+						node.right = first
+						node.args = make([]^ast.Expr, 1)
+						node.args[0] = second_idx
+						base = node
+						continue
+					}
 				if peek(p).kind != .Colon {
 					if _, close_ok := expect(p, .RBracket); !close_ok {
 						ast.destroy_expr(base)
@@ -6893,7 +6988,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		case .Caret, .LBracket, .Hash, .Kw_Proc, .Kw_Struct, .Kw_Enum, .Kw_Union, .Dollar:
 			is_where_type = true
 		}
-		if tok.kind == .Ident && (text_of(file, tok) == "map" || text_of(file, tok) == "bit_set") && peek_next(p).kind == .LBracket {
+		if tok.kind == .Ident && (text_of(file, tok) == "map" || text_of(file, tok) == "bit_set" || text_of(file, tok) == "matrix") && peek_next(p).kind == .LBracket {
 			is_where_type = true
 		}
 		if is_where_type {
@@ -7052,7 +7147,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .Ident:
 		name_tok := advance(p)
-		if (text_of(file, name_tok) == "map" || text_of(file, name_tok) == "bit_set") && peek(p).kind == .LBracket {
+		if (text_of(file, name_tok) == "map" || text_of(file, name_tok) == "bit_set" || text_of(file, name_tok) == "matrix") && peek(p).kind == .LBracket {
 			// Rewind and parse as a type (map/bit_set type used as a value argument).
 			p.at -= 1
 			te, te_ok := parse_type_expr(p, file)
@@ -7568,6 +7663,34 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 					node.arg_names[0] = "keyed"
 				}
 				return node, true
+			}
+			if dir_name == "row_major" || dir_name == "column_major" {
+				te_rm, te_rm_ok := parse_type_expr(p, file)
+				if !te_rm_ok {
+					return nil, false
+				}
+				if peek(p).kind != .LBrace {
+					type_node := alloc_expr(p)
+					type_node.kind = .Int_Literal
+					type_node.pos = te_rm.pos
+					type_node.type_expr = te_rm
+					return type_node, true
+				}
+				args_rm, keys_rm, has_keys_rm, args_rm_ok := parse_array_literal_args(p, file)
+				if !args_rm_ok {
+					return nil, false
+				}
+				node_rm := alloc_expr(p)
+				node_rm.kind = .Array_Literal
+				node_rm.pos = start_tok.pos
+				node_rm.type_expr = te_rm
+				node_rm.args = args_rm
+				node_rm.key_exprs = keys_rm
+				if has_keys_rm {
+					node_rm.arg_names = make([]string, 1)
+					node_rm.arg_names[0] = "keyed"
+				}
+				return node_rm, true
 			}
 			if dir_name != "simd" && dir_name != "type" {
 				advance(p)

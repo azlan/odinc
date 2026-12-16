@@ -2274,6 +2274,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	rewrite_expr(ctx, pkg_index, te.bitset_lower_expr, loc)
 	rewrite_expr(ctx, pkg_index, te.bitset_upper_expr, loc)
 	rewrite_expr(ctx, pkg_index, te.array_len_expr, loc)
+	rewrite_expr(ctx, pkg_index, te.mat_cols_expr, loc)
 	rewrite_expr(ctx, pkg_index, te.const_expr, loc)
 }
 
