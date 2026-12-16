@@ -386,12 +386,50 @@ parse_type_arg_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Type_Expr
 }
 
 @(private)
+type_expr_mentions_poly :: proc(p: ^Parser, te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.kind == .Polymorphic {
+		return true
+	}
+	if te.kind == .Named {
+		for n in p.poly_scope {
+			if n == te.name { return true }
+		}
+	}
+	if type_expr_mentions_poly(p, te.elem) { return true }
+	if type_expr_mentions_poly(p, te.key_elem) { return true }
+	for ta in te.type_args {
+		if type_expr_mentions_poly(p, ta) { return true }
+	}
+	for &pr in te.proc_params {
+		if type_expr_mentions_poly(p, pr.type_expr) { return true }
+	}
+	for &pr in te.proc_returns {
+		if type_expr_mentions_poly(p, pr.type_expr) { return true }
+	}
+	for &fld in te.anon_fields {
+		if type_expr_mentions_poly(p, fld.type_expr) { return true }
+	}
+	for tv in te.anon_variants {
+		if type_expr_mentions_poly(p, tv) { return true }
+	}
+	return false
+}
+
 when_cond_parse_time_safe :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 	if e == nil {
 		return true
 	}
+	if e.type_expr != nil && type_expr_mentions_poly(p, e.type_expr) {
+		return false
+	}
 	#partial switch e.kind {
 	case .Ident:
+		for n in p.poly_scope {
+			if n == e.name { return false }
+		}
 		switch e.name {
 		case "ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_NO_RTTI", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_CALLING_CONVENTION", "true", "false":
 			return true
@@ -406,9 +444,6 @@ when_cond_parse_time_safe :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 	case .Binary:
 		return when_cond_parse_time_safe(p, e.left) && when_cond_parse_time_safe(p, e.right)
 	case .Call:
-		if e.name == "size_of" || e.name == "align_of" {
-			return true
-		}
 		for a in e.args {
 			if !when_cond_parse_time_safe(p, a) {
 				return false
@@ -456,6 +491,67 @@ parse_matrix_dim :: proc(p: ^Parser, file: ^source.File) -> (dim_len: int, dim_n
 		return lv_m, "", nil, true
 	}
 	return 0, "", expr_m, true
+}
+
+@(private)
+fixup_bare_poly_te :: proc(te: ^ast.Type_Expr, introduced: []string) {
+	if te == nil {
+		return
+	}
+	if te.kind == .Named && te.pkg == "" && len(te.type_args) == 0 {
+		for n in introduced {
+			if n == te.name {
+				te.kind = .Polymorphic
+				break
+			}
+		}
+	}
+	fixup_bare_poly_te(te.elem, introduced)
+	fixup_bare_poly_te(te.key_elem, introduced)
+	fixup_bare_poly_te(te.array_index_type, introduced)
+	for ta in te.type_args {
+		fixup_bare_poly_te(ta, introduced)
+	}
+	for &fld in te.anon_fields {
+		fixup_bare_poly_te(fld.type_expr, introduced)
+	}
+	for tv in te.anon_variants {
+		fixup_bare_poly_te(tv, introduced)
+	}
+	if len(te.proc_params) > 0 || len(te.proc_returns) > 0 {
+		intro2 := make([dynamic]string, 0, len(introduced) + len(te.proc_params))
+		for n in introduced { append(&intro2, n) }
+		for &pr in te.proc_params {
+			fixup_bare_poly_te(pr.type_expr, intro2[:])
+			if len(pr.name) > 1 && pr.name[0] == '$' {
+				append(&intro2, pr.name[1:])
+			}
+			collect_type_poly_names(pr.type_expr, &intro2)
+		}
+		for &pr in te.proc_returns {
+			fixup_bare_poly_te(pr.type_expr, intro2[:])
+		}
+		delete(intro2)
+	}
+}
+
+@(private)
+fixup_bare_poly_params :: proc(params: []ast.Param, returns: []ast.Param, return_type: ^ast.Type_Expr, base: []string) {
+	introduced := make([dynamic]string, 0, len(base) + len(params))
+	for n in base { append(&introduced, n) }
+	for &param in params {
+		fixup_bare_poly_te(param.type_expr, introduced[:])
+		if len(param.name) > 1 && param.name[0] == '$' {
+			append(&introduced, param.name[1:])
+		}
+		collect_type_poly_names(param.type_expr, &introduced)
+	}
+	for &rp in returns {
+		fixup_bare_poly_te(rp.type_expr, introduced[:])
+		collect_type_poly_names(rp.type_expr, &introduced)
+	}
+	fixup_bare_poly_te(return_type, introduced[:])
+	delete(introduced)
 }
 
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
@@ -1111,6 +1207,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				node.proc_returns = rets[:]
 			}
 		}
+		fixup_bare_poly_params(node.proc_params, node.proc_returns, nil, p.poly_scope[:])
 		skip_where_clauses(p, file)
 		return node, true
 	}
@@ -1382,7 +1479,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .Kw_Struct {
 		tok := advance(p)
-		raw_union, packed_anon := parse_struct_directives(p, file)
+		raw_union, packed_anon, _ := parse_struct_directives(p, file)
 		if _, lb_ok := expect(p, .LBrace); !lb_ok {
 			return nil, false
 		}
@@ -1464,6 +1561,14 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			return nil, false
 		}
 		node.type_args = type_args
+	}
+	if len(node.type_args) == 0 {
+		for n in p.poly_scope {
+			if n == first_name {
+				node.kind = .Polymorphic
+				break
+			}
+		}
 	}
 	return node, true
 }
@@ -2842,17 +2947,27 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 		sd.poly_constraints = poly_constraints_sp[:]
 	}
 	skip_where_clauses(p, file)
-	sd.is_raw_union, sd.is_packed = parse_struct_directives(p, file)
+	sd.is_raw_union, sd.is_packed, sd.align_expr = parse_struct_directives(p, file)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
 		return sd, false
 	}
 
+	saved_poly_sd := len(p.poly_scope)
+	for pn_sd in sd.poly_names { append(&p.poly_scope, pn_sd) }
 	fields, end_pos, fields_ok := parse_struct_field_list(p, file)
+	resize(&p.poly_scope, saved_poly_sd)
 	if !fields_ok {
 		return sd, false
 	}
 	sd.fields = fields
 	sd.end_pos = end_pos
+	{
+		intro_sd := make([dynamic]string, 0, len(p.poly_scope) + len(sd.poly_names))
+		for n in p.poly_scope { append(&intro_sd, n) }
+		for n in sd.poly_names { append(&intro_sd, n) }
+		for &fld_sd in sd.fields { fixup_bare_poly_te(fld_sd.type_expr, intro_sd[:]) }
+		delete(intro_sd)
+	}
 	return sd, true
 }
 
@@ -3440,6 +3555,8 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 	}
 	ud.no_nil, ud.shared_nil = parse_union_directives(p, file)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ud, false }
+	saved_poly_ud := len(p.poly_scope)
+	for pn_ud in ud.poly_names { append(&p.poly_scope, pn_ud) }
 	variants := make([dynamic]^ast.Type_Expr, 0, 4)
 	for peek(p).kind != .RBrace {
 		if peek(p).kind == .EOF {
@@ -3468,6 +3585,7 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 		}
 		break
 	}
+	resize(&p.poly_scope, saved_poly_ud)
 	end_tok, end_ok := expect(p, .RBrace)
 	if !end_ok {
 		delete(variants)
@@ -3475,6 +3593,13 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 	}
 	ud.variants = variants[:]
 	ud.end_pos = end_tok.pos
+	{
+		intro_ud := make([dynamic]string, 0, len(p.poly_scope) + len(ud.poly_names))
+		for n in p.poly_scope { append(&intro_ud, n) }
+		for n in ud.poly_names { append(&intro_ud, n) }
+		for tv_ud in ud.variants { fixup_bare_poly_te(tv_ud, intro_ud[:]) }
+		delete(intro_ud)
+	}
 	return ud, true
 }
 
@@ -3495,13 +3620,19 @@ parse_simd_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Simd_Decl, o
 		advance(p)
 		cond_expr, cond_ok := parse_condition(p, file)
 		if !cond_ok { return sd, false }
-		take_first := eval_when_cond(p, cond_expr)
-		ast.destroy_expr(cond_expr)
 		if _, else_ok := expect(p, .Kw_Else); !else_ok { return sd, false }
 		else_te, else_ok := parse_type_expr(p, file)
 		if !else_ok { return sd, false }
-		if !take_first {
-			sd.type_expr = else_te
+		if when_cond_parse_time_safe(p, cond_expr) {
+			take_first := eval_when_cond(p, cond_expr)
+			ast.destroy_expr(cond_expr)
+			if !take_first {
+				sd.type_expr = else_te
+			}
+		} else {
+			// Defer branch selection to semantic registration.
+			sd.when_cond = cond_expr
+			sd.when_else = else_te
 		}
 	}
 	return sd, true
@@ -4266,28 +4397,35 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			}
 		}
 	}
+	Scope_Info :: struct {
+		key: uintptr,
+		stmt: ^ast.Stmt,
+		stmts: []^ast.Stmt,
+	}
 	Marker :: struct {
 		kind: u8,
 		idx: int,
-		scope: ^ast.Stmt,
+		scope_key: uintptr,
+		scope_stmt: ^ast.Stmt,
+		scope_stmts: []^ast.Stmt,
 		depth: int,
-		ancestors: [dynamic]^ast.Stmt,
+		ancestors: [dynamic]uintptr,
 	}
 	markers := make([dynamic]Marker, 0, 8)
 	defer delete(markers)
-	collect_stmts :: proc(p2: ^Parser, stmts: []^ast.Stmt, scope: ^ast.Stmt, depth: int, ancestors: [dynamic]^ast.Stmt, markers: ^[dynamic]Marker) {
+	collect_stmts :: proc(p2: ^Parser, stmts: []^ast.Stmt, scope: Scope_Info, depth: int, ancestors: [dynamic]uintptr, markers: ^[dynamic]Marker) {
 		for stmt in stmts {
 			if stmt.nested_kind != 0 {
 				for k in 0 ..< stmt.nested_count {
-					anc := make([dynamic]^ast.Stmt, 0, len(ancestors))
+					anc := make([dynamic]uintptr, 0, len(ancestors))
 					for a in ancestors { append(&anc, a) }
-					append(markers, Marker{kind = stmt.nested_kind, idx = stmt.nested_idx + k, scope = scope, depth = depth, ancestors = anc})
+					append(markers, Marker{kind = stmt.nested_kind, idx = stmt.nested_idx + k, scope_key = scope.key, scope_stmt = scope.stmt, scope_stmts = scope.stmts, depth = depth, ancestors = anc})
 				}
 			}
 			collect_stmt(p2, stmt, scope, depth, ancestors, markers)
 		}
 	}
-	collect_stmt :: proc(p2: ^Parser, stmt: ^ast.Stmt, scope: ^ast.Stmt, depth: int, ancestors: [dynamic]^ast.Stmt, markers: ^[dynamic]Marker) {
+	collect_stmt :: proc(p2: ^Parser, stmt: ^ast.Stmt, scope: Scope_Info, depth: int, ancestors: [dynamic]uintptr, markers: ^[dynamic]Marker) {
 		if stmt == nil { return }
 		if stmt.kind == .When {
 			collect_stmts(p2, stmt.body, scope, depth, ancestors, markers)
@@ -4296,19 +4434,24 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			if stmt.post != nil { collect_stmt(p2, stmt.post, scope, depth, ancestors, markers) }
 			return
 		}
-		child_anc := make([dynamic]^ast.Stmt, 0, len(ancestors) + 1)
+		child_anc := make([dynamic]uintptr, 0, len(ancestors) + 1)
 		defer delete(child_anc)
 		for a in ancestors { append(&child_anc, a) }
-		append(&child_anc, stmt)
-		collect_stmts(p2, stmt.body, stmt, depth + 1, child_anc, markers)
-		collect_stmts(p2, stmt.else_body, stmt, depth + 1, child_anc, markers)
-		for c in stmt.cases {
-			collect_stmts(p2, c.body, stmt, depth + 1, child_anc, markers)
+		append(&child_anc, uintptr(rawptr(stmt)))
+		collect_stmts(p2, stmt.body, Scope_Info{key = uintptr(rawptr(stmt)), stmt = stmt}, depth + 1, child_anc, markers)
+		collect_stmts(p2, stmt.else_body, Scope_Info{key = uintptr(rawptr(stmt)), stmt = stmt}, depth + 1, child_anc, markers)
+		for ci in 0 ..< len(stmt.cases) {
+			case_key := uintptr(rawptr(&stmt.cases[ci]))
+			case_anc := make([dynamic]uintptr, 0, len(child_anc) + 1)
+			for a in child_anc { append(&case_anc, a) }
+			append(&case_anc, case_key)
+			collect_stmts(p2, stmt.cases[ci].body, Scope_Info{key = case_key, stmts = stmt.cases[ci].body}, depth + 1, case_anc, markers)
+			delete(case_anc)
 		}
 		if stmt.init != nil { collect_stmt(p2, stmt.init, scope, depth, ancestors, markers) }
 		if stmt.post != nil { collect_stmt(p2, stmt.post, scope, depth, ancestors, markers) }
 	}
-	collect_stmts(p, body, nil, 0, nil, &markers)
+	collect_stmts(p, body, Scope_Info{}, 0, nil, &markers)
 	// Process deepest/latest markers first so inner-scope renames win their subtree.
 	for i in 0 ..< len(markers) {
 		for j in i + 1 ..< len(markers) {
@@ -4358,7 +4501,7 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		}
 	}
 	Processed_Entry :: struct {
-		scope: ^ast.Stmt,
+		scope_key: uintptr,
 		orig: string,
 		mangled: string,
 	}
@@ -4369,7 +4512,7 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		orig := decl_name_of(p, mk.kind, mk.idx)
 		reuse_mangled := ""
 		for pe in processed {
-			if pe.scope == mk.scope && pe.orig == orig {
+			if pe.scope_key == mk.scope_key && pe.orig == orig {
 				reuse_mangled = pe.mangled
 				break
 			}
@@ -4379,10 +4522,14 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			p.nested_counter += 1
 			mangled = fmt.aprintf("%s$nested%d", orig, p.nested_counter)
 			set_decl_name(p, mk.kind, mk.idx, mangled)
-			append(&processed, Processed_Entry{scope = mk.scope, orig = orig, mangled = mangled})
+			append(&processed, Processed_Entry{scope_key = mk.scope_key, orig = orig, mangled = mangled})
 			// Body references: scope subtree (or whole body for root scope).
-			if mk.scope != nil {
-				rewrite_stmt_ref_name(mk.scope, orig, mangled)
+			if mk.scope_stmt != nil {
+				rewrite_stmt_ref_name(mk.scope_stmt, orig, mangled)
+			} else if mk.scope_stmts != nil {
+				for cs in mk.scope_stmts {
+					rewrite_stmt_ref_name(cs, orig, mangled)
+				}
 			} else {
 				for bs in body {
 					rewrite_stmt_ref_name(bs, orig, mangled)
@@ -4391,10 +4538,10 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			// Declaration expressions of decls in this scope or nested scopes.
 			for mj in 0 ..< len(markers) {
 				m2 := markers[mj]
-				in_scope := mk.scope == nil || m2.scope == mk.scope
+				in_scope := mk.scope_key == 0 || m2.scope_key == mk.scope_key
 				if !in_scope {
 					for anc in m2.ancestors {
-						if anc == mk.scope { in_scope = true; break }
+						if anc == mk.scope_key { in_scope = true; break }
 					}
 				}
 				if in_scope {
@@ -4892,6 +5039,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 		}
 	}
 	pd.poly_names = proc_poly_names_of(params[:], pd.returns, pd.return_type)[:]
+	fixup_bare_poly_params(params[:], pd.returns, pd.return_type, p.poly_scope[:])
 
 	skip_where_clauses(p, file)
 	skip_directives(p, file)
@@ -5081,15 +5229,28 @@ skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
 }
 
 @(private)
-parse_struct_directives :: proc(p: ^Parser, file: ^source.File) -> (raw_union: bool, packed: bool) {
+parse_struct_directives :: proc(p: ^Parser, file: ^source.File) -> (raw_union: bool, packed: bool, align_expr: ^ast.Expr) {
 	for peek(p).kind == .Hash {
 		advance(p)
 		if peek(p).kind == .Ident {
-			if text_of(file, peek(p)) == "raw_union" {
+			dir_name_sd := text_of(file, peek(p))
+			if dir_name_sd == "raw_union" {
 				raw_union = true
 			}
-			if text_of(file, peek(p)) == "packed" {
+			if dir_name_sd == "packed" {
 				packed = true
+			}
+			if dir_name_sd == "align" && peek_next(p).kind == .LParen {
+				advance(p)
+				advance(p)
+				ae_sd, ae_ok_sd := parse_expr_nested(p, file)
+				if ae_ok_sd {
+					align_expr = ae_sd
+				}
+				if _, rp_ok_sd := expect(p, .RParen); !rp_ok_sd {
+					align_expr = nil
+				}
+				continue
 			}
 			advance(p)
 		} else {

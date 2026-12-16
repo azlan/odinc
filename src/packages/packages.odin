@@ -2075,6 +2075,9 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 		for &field in sd.fields {
 			rewrite_type(ctx, pkg_index, field.type_expr, loc)
 		}
+		if sd.align_expr != nil {
+			rewrite_expr(ctx, pkg_index, sd.align_expr, loc)
+		}
 		for &cstr_sd in sd.poly_constraints {
 			if cstr_sd != "" {
 				if mangled_sd, ok_sd := symbol_lookup(ctx, pkg_index, cstr_sd); ok_sd {
@@ -2111,6 +2114,12 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 	}
 	for &sd in f.simd_types {
 		rewrite_type(ctx, pkg_index, sd.type_expr, loc)
+		if sd.when_cond != nil {
+			rewrite_expr(ctx, pkg_index, sd.when_cond, loc)
+		}
+		if sd.when_else != nil {
+			rewrite_type(ctx, pkg_index, sd.when_else, loc)
+		}
 	}
 }
 
@@ -2573,6 +2582,7 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 		for &field in sd.fields {
 			if field.type_expr != nil { rewrite_type(&tmp_ctx, 0, field.type_expr, loc) }
 		}
+		if sd.align_expr != nil { incremental_rewrite_expr(&tmp_ctx, sd.align_expr, loc) }
 		for def_sd in sd.poly_defaults {
 			if def_sd != nil { incremental_rewrite_expr(&tmp_ctx, def_sd, loc) }
 		}

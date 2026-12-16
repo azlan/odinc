@@ -100,6 +100,15 @@ Stmt :: struct {
 	nested_count: int,
 	iter_ref: bool,
 	iter_ref2: bool,
+	// Synthesized SOA for-ref value declaration: names of the hidden
+	// container-address and index locals backing the loop variable, so
+	// that &amp;v can build an SOA pointer.
+	soa_for_base_name: string,
+	soa_for_idx_name: string,
+	// Synthesized SOA scatter-back merge: compare loop-var copy against the
+	// iteration-start snapshot (soa_snap_name) and store only changed leaves.
+	soa_scatter_merge: bool,
+	soa_snap_name: string,
 	reverse: bool,
 	no_bounds_check: bool,
 	pos: int,
@@ -167,6 +176,7 @@ Struct_Decl :: struct {
 	private_file: bool,
 	is_raw_union: bool,
 	is_packed: bool,
+	align_expr: ^Expr,
 	name_pos: int,
 	poly_names: []string,
 	poly_defaults: []^Expr,
@@ -227,6 +237,10 @@ Simd_Decl :: struct {
 	private_file: bool,
 	name_pos: int,
 	type_expr: ^Type_Expr,
+	// Deferred `when cond else` branch selection (non-parse-time-safe
+	// conditions are evaluated during semantic registration).
+	when_cond: ^Expr,
+	when_else: ^Type_Expr,
 	pos: int,
 }
 

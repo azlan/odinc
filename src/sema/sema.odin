@@ -904,6 +904,51 @@ merged_union_type :: proc(tt: ^types.Table, u_id, v_id: types.ID, diags: ^diag.L
 	return id, true
 }
 
+@(private)
+// Effective type expression for a simd decl with a deferred when-branch.
+simd_effective_type_expr :: proc(sd: ^ast.Simd_Decl, env: ^Const_Env) -> (^ast.Type_Expr, bool) {
+	if sd.when_cond == nil {
+		return sd.type_expr, true
+	}
+	if env == nil {
+		return nil, false
+	}
+	scratch: diag.List
+	env_c := env^
+	env_c.diags = &scratch
+	// Nested-simd-decl when conditions reference sibling nested consts by
+	// their plain names (not rewritten to mangled form); resolve those by
+	// base name against the env entries.
+	if sd.when_cond.kind == .Ident {
+		for entry_h in env.entries {
+			if base_h, ok_h := nested_base_name(entry_h.decl.name); ok_h && base_h == sd.when_cond.name && entry_h.decl.expr != nil {
+				cv_h, cv_h_ok := const_eval_expr(&env_c, entry_h.decl.expr, false)
+				if cv_h_ok && cv_h.type == types.BOOL {
+					diag.destroy(&scratch)
+					return sd.type_expr if cv_h.bool_value else sd.when_else, true
+				}
+				if bv_h, bv_h_ok := eval_bool_expr2(env.tt, entry_h.decl.expr, nil); bv_h_ok {
+					diag.destroy(&scratch)
+					return sd.type_expr if bv_h else sd.when_else, true
+				}
+				break
+			}
+		}
+	}
+	cv, cv_ok := const_eval_expr(&env_c, sd.when_cond, false)
+	diag.destroy(&scratch)
+	if !cv_ok || cv.type != types.BOOL {
+		// Fall back to the env-less evaluator (builtin consts and
+		// has_target_feature resolve there even when the condition
+		// references nested consts the env lookup cannot see).
+		if bv, bv_ok := eval_bool_expr2(env.tt, sd.when_cond, nil); bv_ok {
+			return sd.type_expr if bv else sd.when_else, true
+		}
+		return nil, false
+	}
+	return sd.type_expr if cv.bool_value else sd.when_else, true
+}
+
 const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.List, env: ^Const_Env = nil) -> (types.ID, bool) {
 	e := cd.expr
 	if e == nil {
@@ -1470,6 +1515,26 @@ eval_type_query_intrinsic :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.L
 }
 
 @(private)
+const_int_op_needs_wide :: proc(op: ast.Binary_Op, left, right: Const_Value) -> bool {
+	if left.int_wide || right.int_wide {
+		return true
+	}
+	la := i128(i64(left.int_value))
+	rb := i128(i64(right.int_value))
+	res: i128
+	#partial switch op {
+	case .Add: res = la + rb
+	case .Sub: res = la - rb
+	case .Mul: res = la * rb
+	case .Shl:
+		if rb < 0 { return false }
+		if rb >= 64 { return la != 0 }
+		res = la << uint(rb)
+	case: return false
+	}
+	return res > i128(max(u64)) || res < i128(min(i64))
+}
+
 const_to_u128 :: proc(v: Const_Value) -> u128 {
 	return (u128(v.int_hi) << 64) | u128(v.int_value)
 }
@@ -2462,49 +2527,87 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				right = coerced
 			}
 		}
-		if left.type == types.INT && right.type == types.INT && (left.int_wide || right.int_wide) {
+		if left.type == types.INT && right.type == types.INT && (left.int_wide || right.int_wide || const_int_op_needs_wide(e.binary_op, left, right)) {
+			to_i128_w :: proc(v: Const_Value) -> i128 {
+				hi_w := v.int_hi
+				if !v.int_wide && i64(v.int_value) < 0 { hi_w = ~u64(0) }
+				return transmute(i128)((u128(hi_w) << 64) | u128(v.int_value))
+			}
+			la_w := to_i128_w(left)
+			rb_w := to_i128_w(right)
 			#partial switch e.binary_op {
 			case .Lt, .Le, .Gt, .Ge, .Eq, .Ne:
-				lv_w := i64(left.int_value)
-				rv_w := i64(right.int_value)
 				res_w := false
 				#partial switch e.binary_op {
-				case .Lt: res_w = lv_w < rv_w
-				case .Le: res_w = lv_w <= rv_w
-				case .Gt: res_w = lv_w > rv_w
-				case .Ge: res_w = lv_w >= rv_w
-				case .Eq: res_w = lv_w == rv_w
-				case .Ne: res_w = lv_w != rv_w
+				case .Lt: res_w = la_w < rb_w
+				case .Le: res_w = la_w <= rb_w
+				case .Gt: res_w = la_w > rb_w
+				case .Ge: res_w = la_w >= rb_w
+				case .Eq: res_w = la_w == rb_w
+				case .Ne: res_w = la_w != rb_w
 				}
 				return Const_Value{type = types.BOOL, bool_value = res_w}, true
-			case .Add, .Sub, .Mul, .And, .Or, .Xor, .AndNot, .Shl, .Shr:
-				res_v := u64(0)
+			case .Add, .Sub, .Mul, .And, .Or, .Xor, .AndNot, .Shl, .Shr, .Quo, .Rem, .Mod:
+				res128_w: i128
 				#partial switch e.binary_op {
-				case .Add: res_v = left.int_value + right.int_value
-				case .Sub: res_v = left.int_value - right.int_value
-				case .Mul: res_v = left.int_value * right.int_value
-				case .And: res_v = left.int_value & right.int_value
-				case .Or: res_v = left.int_value | right.int_value
-				case .Xor: res_v = left.int_value ~ right.int_value
-				case .AndNot: res_v = left.int_value & ~right.int_value
+				case .Add: res128_w = la_w + rb_w
+				case .Sub: res128_w = la_w - rb_w
+				case .Mul: res128_w = la_w * rb_w
+				case .And: res128_w = la_w & rb_w
+				case .Or: res128_w = la_w | rb_w
+				case .Xor: res128_w = la_w ~ rb_w
+				case .AndNot: res128_w = la_w & ~rb_w
 				case .Shl:
-					if right.int_value >= 64 {
-						if left.int_value != 0 && right.int_value > 64 {
+					if rb_w < 0 {
+						diag.add(env.diags, e.pos, "shift amount out of range in constant expression")
+						return {}, false
+					}
+					if rb_w >= 127 {
+						if la_w != 0 {
 							wf := f64(i64(left.int_value))
-							n_wf := right.int_value
+							n_wf := u64(rb_w)
 							if n_wf > 2100 { n_wf = 2100 }
 							for _ in u64(0)..<n_wf {
 								wf *= 2
 							}
 							return Const_Value{type = types.INT, int_value = 0, int_wide = true, float_value = wf}, true
 						}
-						res_v = 0
+						res128_w = 0
 					} else {
-						res_v = left.int_value << uint(right.int_value)
+						res128_w = la_w << uint(rb_w)
 					}
-				case .Shr: res_v = left.int_value >> uint(right.int_value) if right.int_value < 64 else 0
+				case .Shr:
+					if rb_w < 0 {
+						diag.add(env.diags, e.pos, "shift amount out of range in constant expression")
+						return {}, false
+					}
+					if rb_w >= 127 {
+						res128_w = -1 if la_w < 0 else 0
+					} else {
+						res128_w = la_w >> uint(rb_w)
+					}
+				case .Quo, .Rem, .Mod:
+					if rb_w == 0 {
+						diag.add(env.diags, e.pos, "division by zero in constant expression")
+						return {}, false
+					}
+					if e.binary_op == .Quo {
+						res128_w = la_w / rb_w
+					} else if e.binary_op == .Rem {
+						res128_w = la_w % rb_w
+					} else {
+						r_w := la_w % rb_w
+						if r_w != 0 && ((r_w < 0) != (rb_w < 0)) { r_w += rb_w }
+						res128_w = r_w
+					}
 				}
-				return Const_Value{type = types.INT, int_value = res_v, int_wide = res_v > 0x7fffffffffffffff}, true
+				res_u128_w := transmute(u128)res128_w
+				hi_res_w := u64(res_u128_w >> 64)
+				if hi_res_w == 0 || hi_res_w == ~u64(0) {
+					lo_res_w := u64(res_u128_w)
+					return Const_Value{type = types.INT, int_value = lo_res_w, int_wide = lo_res_w > 0x7fffffffffffffff && hi_res_w == 0}, true
+				}
+				return Const_Value{type = types.INT, int_value = u64(res_u128_w), int_hi = hi_res_w, int_wide = true}, true
 			}
 			diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
 			return {}, false
@@ -3077,12 +3180,8 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				tid_ln, tid_ln_ok := resolve_type_arg(env.tt, arg_ln.left.args[0], &scratch_ln, "len")
 				diag.destroy(&scratch_ln)
 				if tid_ln_ok {
-					sid_ln := tid_ln
-					for types.kind_of(env.tt, sid_ln) != .Struct && sid_ln != types.INVALID {
-						sid_ln = types.elem_of(env.tt, sid_ln)
-					}
-					if sid_ln != types.INVALID {
-						return Const_Value{type = types.INT, int_value = u64(len(types.struct_data(env.tt, sid_ln).fields))}, true
+					if fc_ln, fc_ln_ok := soa_elem_field_count(env.tt, tid_ln); fc_ln_ok {
+						return Const_Value{type = types.INT, int_value = u64(fc_ln)}, true
 					}
 				}
 			}
@@ -3351,6 +3450,20 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			if rid, rok := resolve_type_arg(env.tt, e, env.diags, ce_cb); rok {
 				return Const_Value{type = types.TYPEID, int_value = u64(rid)}, true
+			}
+			return {}, false
+		}
+		if ce_cb == "type_fixed_capacity_dynamic_array_len_offset" && len(e.args) == 1 {
+			te_id_lo, te_ok_lo := resolve_type_arg(env.tt, e.args[0], env.diags, ce_cb)
+			if !te_ok_lo {
+				return {}, false
+			}
+			kind_lo_c := types.kind_of(env.tt, strip_distinct_id(env.tt, te_id_lo))
+			if kind_lo_c == .Soa && types.info_of(env.tt, strip_distinct_id(env.tt, te_id_lo)).soa_kind == 4 {
+				return Const_Value{type = types.INT, int_value = u64(types.size_of(env.tt, te_id_lo) - 8)}, true
+			}
+			if kind_lo_c == .Dynamic && types.info_of(env.tt, strip_distinct_id(env.tt, te_id_lo)).is_fixed_cap {
+				return Const_Value{type = types.INT, int_value = u64(types.fixed_cap_len_offset(env.tt, types.elem_of(env.tt, te_id_lo), types.info_of(env.tt, strip_distinct_id(env.tt, te_id_lo)).array_len))}, true
 			}
 			return {}, false
 		}
@@ -4227,7 +4340,9 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 	diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		return {}, false
 	case .Address_Of, .Deref:
-diag.add(env.diags, e.pos, "expression is not a compile-time constant")
+		// Silent: probing contexts (including the const-proc interpreter)
+		// evaluate address-of/deref expressions speculatively; genuine
+		// constant contexts diagnose the failure at their own site.
 		return {}, false
 	}
 	return {}, false
@@ -6485,6 +6600,24 @@ type_expr_uses_poly :: proc(te: ^ast.Type_Expr, poly_names: []string) -> bool {
 	return false
 }
 
+soa_elem_field_count :: proc(tt: ^types.Table, tid: types.ID) -> (int, bool) {
+	sid := tid
+	for sid != types.INVALID && (types.kind_of(tt, sid) == .Soa || types.kind_of(tt, sid) == .Soa_Pointer || types.kind_of(tt, sid) == .Pointer || types.is_distinct(tt, sid)) {
+		sid = types.elem_of(tt, sid)
+	}
+	if sid == types.INVALID {
+		return 0, false
+	}
+	sk := types.kind_of(tt, sid)
+	if sk == .Struct {
+		return len(types.struct_data(tt, sid).fields), true
+	}
+	if sk == .Array || sk == .Simd {
+		return types.info_of(tt, sid).array_len, true
+	}
+	return 0, true
+}
+
 union_variant_match :: proc(tt: ^types.Table, union_ty: types.ID, at: types.ID) -> bool {
 	if types.kind_of(tt, union_ty) != .Union {
 		return false
@@ -6494,6 +6627,20 @@ union_variant_match :: proc(tt: ^types.Table, union_ty: types.ID, at: types.ID) 
 			return true
 		}
 	}
+	return false
+}
+
+poly_bound_matches :: proc(tt: ^types.Table, bound, at: types.ID) -> bool {
+	if bound == at { return true }
+	if at == types.INT && types.is_integer(tt, bound) { return true }
+	if union_variant_match(tt, bound, at) { return true }
+	if union_variant_match(tt, at, bound) { return true }
+	if bound == types.RAWPTR && (types.kind_of(tt, at) == .Pointer || types.kind_of(tt, at) == .Multi_Pointer) { return true }
+	if at == types.RAWPTR && (types.kind_of(tt, bound) == .Pointer || types.kind_of(tt, bound) == .Multi_Pointer) { return true }
+	// Array broadcast: a value of the element type matches an array bound
+	// (the argument is coerced by broadcasting during arg checking).
+	bb := strip_distinct_id(tt, bound)
+	if types.kind_of(tt, bb) == .Array && types.elem_of(tt, bb) == at { return true }
 	return false
 }
 
@@ -6513,7 +6660,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 					bounds[i] = at
 					bound_ok = true
 				} else {
-					bound_ok = bounds[i] == at || (at == types.INT && types.is_integer(&c.program.types, bounds[i])) || union_variant_match(&c.program.types, bounds[i], at) || union_variant_match(&c.program.types, at, bounds[i]) || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
+					bound_ok = poly_bound_matches(&c.program.types, bounds[i], at)
 				}
 				break
 			}
@@ -6575,18 +6722,23 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		return false
 	}
 	if te.kind == .Named {
-		// Bare polymorphic name declared via a $T elsewhere in the signature.
-		for n, i in tmpl.poly_names {
-			if n == te.name {
-				if bounds[i] == types.INVALID {
-					bounds[i] = at
-					return true
+		// A concrete named type of the same spelling wins (e.g. testing.T in
+		// `t: ^T` alongside $T); bare-poly binding is the fallback for names
+		// that do not resolve to a concrete type.
+		scratch_named: diag.List
+		resolved, resolved_ok := resolve_type_expr(&c.program.types, te, &scratch_named, "parameter type")
+		diag.destroy(&scratch_named)
+		if !resolved_ok || resolved == types.INVALID {
+			// Bare polymorphic name declared via a $T elsewhere in the signature.
+			for n, i in tmpl.poly_names {
+				if n == te.name {
+					if bounds[i] == types.INVALID {
+						bounds[i] = at
+						return true
+					}
+					return poly_bound_matches(&c.program.types, bounds[i], at)
 				}
-				return bounds[i] == at || (at == types.INT && types.is_integer(&c.program.types, bounds[i])) || union_variant_match(&c.program.types, bounds[i], at) || union_variant_match(&c.program.types, at, bounds[i]) || (bounds[i] == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer)) || (at == types.RAWPTR && (types.kind_of(&c.program.types, bounds[i]) == .Pointer || types.kind_of(&c.program.types, bounds[i]) == .Multi_Pointer))
 			}
-		}
-		resolved, resolved_ok := resolve_type_expr(&c.program.types, te, c.diags, "parameter type")
-		if !resolved_ok {
 			return false
 		}
 		if resolved == at {
@@ -7340,7 +7492,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				}
 				tt.aliases[entry_nc.decl.name] = int(tid_nc)
 			} else if entry_nc.decl.expr != nil {
-				if cv_nc, cv_nc_ok := const_eval_expr(&env_nc, entry_nc.decl.expr, false); cv_nc_ok {
+				cv_nc, cv_nc_ok := const_eval_expr(&env_nc, entry_nc.decl.expr, false)
+				if cv_nc_ok {
 					if types.is_integer(tt, cv_nc.type) {
 						if tt.array_len_consts == nil {
 							tt.array_len_consts = make(map[string]int)
@@ -7371,8 +7524,12 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			if !is_nested_decl_name(sd_ns.name) {
 				continue
 			}
+			eff_sd_ns, eff_ok_ns := simd_effective_type_expr(&sd_ns, c.const_env)
+			if !eff_ok_ns {
+				continue
+			}
 			scratch_ns: diag.List
-			tid_ns, tid_ns_ok := resolve_type_expr(tt, sd_ns.type_expr, &scratch_ns, "simd type")
+			tid_ns, tid_ns_ok := resolve_type_expr(tt, eff_sd_ns, &scratch_ns, "simd type")
 			diag.destroy(&scratch_ns)
 			if tid_ns_ok && tid_ns != types.INVALID {
 				if tt.aliases == nil {
@@ -8539,7 +8696,23 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 Struct_Layout_State :: enum { Unresolved, InProgress, Done, Failed, Deferred }
 
 @(private)
+eval_align_expr :: proc(env: ^Const_Env, e: ^ast.Expr) -> int {
+	if e == nil || env == nil {
+		return 0
+	}
+	scratch_al: diag.List
+	env_c := env^
+	env_c.diags = &scratch_al
+	v_al, ok_al := const_eval_expr(&env_c, e, false)
+	diag.destroy(&scratch_al)
+	if ok_al && types.is_integer(env.tt, v_al.type) {
+		return int(v_al.int_value)
+	}
+	return 0
+}
+
 Struct_Layout_Env :: struct {
+	const_env: ^Const_Env,
 	tt: ^types.Table,
 	decls: []ast.Struct_Decl,
 	ids: []types.ID,
@@ -8719,12 +8892,19 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 		append(&new_fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
 	}
 
+
+	if !sd.is_packed {
+		if ov_al := eval_align_expr(env.const_env, sd.align_expr); ov_al > max_align {
+			max_align = ov_al
+		}
+	}
 	size := align_up_int(raw_size if sd.is_raw_union else offset, max_align)
 	if sd.is_packed && !sd.is_raw_union {
 		size = offset
 		max_align = 1
 	}
 	data = types.struct_data(env.tt, id)
+	data.align_override = eval_align_expr(env.const_env, sd.align_expr) if !sd.is_packed else 0
 	clear(&data.fields)
 	for nf in new_fields {
 		append(&data.fields, nf)
@@ -8994,6 +9174,9 @@ compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Str
 		data = types.struct_data(tt, id)
 		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
 	}
+	if !tmpl.is_packed && tmpl.align_val > max_align {
+		max_align = tmpl.align_val
+	}
 	size := align_up_int(raw_size if tmpl.is_raw_union else offset, max_align)
 	if tmpl.is_packed && !tmpl.is_raw_union {
 		size = offset
@@ -9005,6 +9188,7 @@ compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Str
 	data.complete = ok && complete
 	data.is_raw_union = tmpl.is_raw_union
 	data.is_packed = tmpl.is_packed
+	data.align_override = tmpl.align_val if !tmpl.is_packed else 0
 	info := types.info_of(tt, id)
 	info.size = size
 	info.align = max_align
@@ -9716,12 +9900,8 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 				tid_al, tid_al_ok := resolve_type_arg(tt, arg_al.left.args[0], &scratch_al, "len")
 				diag.destroy(&scratch_al)
 				if tid_al_ok {
-					sid_al := tid_al
-					for types.kind_of(tt, sid_al) != .Struct && sid_al != types.INVALID {
-						sid_al = types.elem_of(tt, sid_al)
-					}
-					if sid_al != types.INVALID {
-						return len(types.struct_data(tt, sid_al).fields), true
+					if fc_al, fc_al_ok := soa_elem_field_count(tt, tid_al); fc_al_ok {
+						return fc_al, true
 					}
 				}
 			}
@@ -11149,6 +11329,12 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		return types.add_slice(tt, elem), true
 	}
+	// Concrete named types win over a same-spelled poly substitution for
+	// Named nodes (bare poly references are Polymorphic nodes by now, e.g.
+	// `t: ^T` alongside `$T` refers to the named type T).
+	if named_id := types.find_named_exact(tt, te.name); named_id != types.INVALID {
+		return named_id, true
+	}
 	if id, found := type_id_from_name(tt, te.name); found {
 		if te.name == "__pkg32$__m256i" || te.name == "__m256i" {
 			}
@@ -12292,7 +12478,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			return true
 		}
 	}
-	if types.kind_of(&c.program.types, want) == .Array && expr.kind != .Array_Literal && expr.kind != .Struct_Literal && expr.kind != .Set_Literal && expr.kind != .Nil_Literal {
+	if types.kind_of(&c.program.types, want) == .Array && expr.kind != .Set_Literal && expr.kind != .Nil_Literal {
 		wi_arr := types.info_of(&c.program.types, want)
 		ek_arr := types.kind_of(&c.program.types, expr.type)
 		can_bcast_arr := expr.type == wi_arr.elem || (types.is_integer(&c.program.types, wi_arr.elem) && expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.RUNE || expr.type == wi_arr.elem)) || wi_arr.elem == types.RUNE && expr.type == types.RUNE || wi_arr.elem == types.BOOL && ek_arr == .Bool || (types.is_float(&c.program.types, wi_arr.elem) && (expr.kind == .Float_Literal || types.is_float(&c.program.types, expr.type)))
@@ -13173,6 +13359,7 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 			out.kind = .Int_Literal
 			out.int_value = v.int_value
 			out.int_hi = v.int_hi
+			out.int_wide = v.int_wide
 		}
 	} else if types.kind_of(&c.program.types, v.type) == .Slice {
 		// A slice const backed by a single synthesized global would be
@@ -13338,6 +13525,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		out.pos = e.pos
 		out.int_value = e.int_value
 		out.int_hi = e.int_hi
+		out.int_wide = e.int_hi != 0 || e.int_value > 0x7fffffffffffffff
 		return out
 
 	case .Imaginary_Literal:
@@ -14488,12 +14676,12 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			}
 		}
 		// Validate plain INT literals used with INT operands.
-		if left.type == types.INT && left.kind == .Int_Literal {
+		if left.type == types.INT && left.kind == .Int_Literal && !left.int_wide {
 			if !coerce_expr(c, left, types.INT) {
 				return nil
 			}
 		}
-		if right.type == types.INT && right.kind == .Int_Literal {
+		if right.type == types.INT && right.kind == .Int_Literal && !right.int_wide {
 			if !coerce_expr(c, right, types.INT) {
 				return nil
 			}
@@ -14611,6 +14799,24 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				left.left = nil
 				left.right = nil
 				left.args = nil
+			}
+		}
+		// Fold constant integer arithmetic/comparisons through const-eval
+		// so wide untyped values (e.g. 1 << 64) keep precise semantics
+		// instead of wrapping at the backend's 64-bit emission.
+		if c.const_env != nil && (saved_exp_bin == types.INVALID || saved_exp_bin == types.INT) && e.binary_op != .LAnd && e.binary_op != .LOr && e.binary_op != .In && e.binary_op != .Not_In {
+			if _, _, _, lok_cf := checked_const_int_value128(left); lok_cf {
+				if _, _, _, rok_cf := checked_const_int_value128(right); rok_cf {
+					saved_nd_cf := len(c.diags.items)
+					if cv_cf, cv_cf_ok := const_eval_expr(c.const_env, e, false); cv_cf_ok {
+						resize(&c.diags.items, saved_nd_cf)
+						if folded_cf := checked_expr_from_const_value(c, e.pos, "", cv_cf); folded_cf != nil {
+							return folded_cf
+						}
+					} else {
+						resize(&c.diags.items, saved_nd_cf)
+					}
+				}
 			}
 		}
 		// Literals coerce to the float type of the other operand.
@@ -14950,6 +15156,10 @@ diag.add(c.diags, e.pos, "cannot take the address of this expression")
 			diag.add(c.diags, e.pos, "cannot take the address of a string element")
 			return nil
 		}
+		if operand.kind == .Deref && operand.left != nil && types.kind_of(&c.program.types, operand.left.type) == .Soa_Pointer {
+			// &ep^ is just ep (a #soa pointer value).
+			return operand.left
+		}
 		if operand.kind == .Index {
 			soa_base_ao := operand.left.type
 			if types.kind_of(&c.program.types, soa_base_ao) == .Pointer {
@@ -14964,6 +15174,31 @@ diag.add(c.diags, e.pos, "cannot take the address of this expression")
 				out_sp.type = types.add_soa_pointer(&c.program.types, soa_base_ao)
 				return out_sp
 			}
+		}
+		if operand.kind == .Local && operand.local >= 0 && operand.local < len(c.procedure.locals) && c.procedure.locals[operand.local].is_soa_for_ref {
+			loc_sf := c.procedure.locals[operand.local]
+			idx_node_sf := new_expr(c)
+			idx_node_sf.kind = .Local
+			idx_node_sf.pos = operand.pos
+			idx_node_sf.local = loc_sf.soa_for_idx
+			idx_node_sf.type = c.procedure.locals[loc_sf.soa_for_idx].type
+			base_node_sf := new_expr(c)
+			base_node_sf.kind = .Local
+			base_node_sf.pos = operand.pos
+			base_node_sf.local = loc_sf.soa_for_base
+			base_node_sf.type = c.procedure.locals[loc_sf.soa_for_base].type
+			index_node_sf := new_expr(c)
+			index_node_sf.kind = .Index
+			index_node_sf.pos = e.pos
+			index_node_sf.left = base_node_sf
+			index_node_sf.right = idx_node_sf
+			index_node_sf.type = types.elem_of(&c.program.types, loc_sf.soa_for_type)
+			out_sf := new_expr(c)
+			out_sf.kind = .Soa_Pointer_Make
+			out_sf.pos = e.pos
+			out_sf.left = index_node_sf
+			out_sf.type = types.add_soa_pointer(&c.program.types, loc_sf.soa_for_type)
+			return out_sf
 		}
 		if operand.kind == .Local && operand.local >= 0 && operand.local < len(c.procedure.locals) && c.procedure.locals[operand.local].is_ref && types.kind_of(&c.program.types, operand.type) == .Pointer {
 			deref_ref := new_expr(c)
@@ -15289,6 +15524,24 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 					bk0 = ek_bk
 				}
 			}
+			if bk0 == .Soa_Pointer {
+				// Swizzle fields on an SOA pointer to an array/simd element
+				// behave as on the dereferenced element (backend addresses
+				// the columns directly for single lanes and scatters for
+				// multi-lane writes).
+				soa_ty_sw := types.elem_of(&c.program.types, base.type)
+				elem_ty_sw := types.elem_of(&c.program.types, soa_ty_sw)
+				ek_sw := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, elem_ty_sw))
+				if ek_sw == .Array || ek_sw == .Simd {
+					deref_sw := new_expr(c)
+					deref_sw.kind = .Deref
+					deref_sw.pos = e.pos
+					deref_sw.left = base
+					deref_sw.type = elem_ty_sw
+					base = deref_sw
+					bk0 = ek_sw
+				}
+			}
 			if bk0 == .Array || bk0 == .Simd {
 				lanes_sw := types.info_of(&c.program.types, base.type).array_len
 				sw_ok := len(e.name) > 0
@@ -15422,6 +15675,29 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 						out_sp.field_offset = elem_off_sp
 						out_sp.type = ft_sp
 						return out_sp
+					}
+				}
+			}
+		}
+		{
+			// Field access on #soa values/pointers resolves against the
+			// synthesized column struct (columns + footer fields).
+			soa_base_f := base.type
+			if types.kind_of(&c.program.types, soa_base_f) == .Pointer {
+				soa_base_f = types.elem_of(&c.program.types, soa_base_f)
+			}
+			soa_base_f = strip_distinct_id(&c.program.types, soa_base_f)
+			if types.kind_of(&c.program.types, soa_base_f) == .Soa {
+				soa_data_f := types.struct_data(&c.program.types, soa_base_f)
+				for f_soa in soa_data_f.fields {
+					if f_soa.name == e.name {
+						out_soa_f := new_expr(c)
+						out_soa_f.kind = .Field
+						out_soa_f.pos = e.pos
+						out_soa_f.left = base
+						out_soa_f.field_offset = f_soa.offset
+						out_soa_f.type = f_soa.type
+						return out_soa_f
 					}
 				}
 			}
@@ -15582,6 +15858,28 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				sout.right = idx_s
 				sout.type = soa_info_idx.elem
 				return sout
+			}
+			if types.kind_of(&c.program.types, base.type) == .Soa_Pointer {
+				soa_ty_ip := types.elem_of(&c.program.types, base.type)
+				elem_ty_ip := types.elem_of(&c.program.types, soa_ty_ip)
+				ek_ip := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, elem_ty_ip))
+				if ek_ip == .Array || ek_ip == .Simd {
+					idx_ip := check_expr(c, e.right, false)
+					if idx_ip == nil {
+						return nil
+					}
+					if idx_ip.type != types.INT && !types.is_integer(&c.program.types, idx_ip.type) {
+						diag.add(c.diags, e.right.pos, "index must be 'int', got %s", type_name(&c.program.types, idx_ip.type))
+						return nil
+					}
+					ipout := new_expr(c)
+					ipout.kind = .Index
+					ipout.pos = e.pos
+					ipout.left = base
+					ipout.right = idx_ip
+					ipout.type = types.elem_of(&c.program.types, elem_ty_ip)
+					return ipout
+				}
 			}
 		}
 		if base_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, base.type)) == .Array {
@@ -17693,7 +17991,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								if type_expr_uses_poly(param.type_expr, []string{pn_fit}) {
 									bt_fit := bounds[pi_fit]
 									if checked_args[arg_cursor].kind == .Int_Literal {
-										if !types.is_integer(&c.program.types, bt_fit) || !int_literal_fits_type128(&c.program.types, checked_args[arg_cursor].int_value, checked_args[arg_cursor].int_hi, bt_fit) {
+										if types.is_float(&c.program.types, bt_fit) {
+											// Untyped integer constants coerce to float bounds.
+										} else if !types.is_integer(&c.program.types, bt_fit) || !int_literal_fits_type128(&c.program.types, checked_args[arg_cursor].int_value, checked_args[arg_cursor].int_hi, bt_fit) {
 											skip_infer_lit = false
 										}
 									} else if checked_args[arg_cursor].kind == .Float_Literal {
@@ -17768,18 +18068,6 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 					}
 					arg_cursor += 1
-				}
-				if strings.contains(e.name, "expect_value") && !infer_ok {
-					astr := ""
-					for ca_dbg in checked_args { astr = fmt.aprintf("%s %s; ", astr, type_name(&c.program.types, ca_dbg.type)) }
-				}
-				if (strings.contains(e.name, "$get") || strings.contains(e.name, "$put")) && !infer_ok {
-					astr := ""
-					for ca_dbg in checked_args { astr = fmt.aprintf("%s %s;", astr, type_name(&c.program.types, ca_dbg.type)) }
-				}
-				if strings.contains(e.name, "create_and_start") && !infer_ok {
-					astr := ""
-					for ca_dbg in checked_args { astr = fmt.aprintf("%s %s;", astr, type_name(&c.program.types, ca_dbg.type)) }
 				}
 				delete(checked_args)
 				if !infer_ok {
@@ -18288,7 +18576,34 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				diag.add(c.diags, e.pos, "'typeid_of' expects exactly 1 argument, got %d", len(e.args))
 				return nil
 			}
-			tid, tid_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "typeid_of")
+			scratch_tid: diag.List
+			tid, tid_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_tid, "typeid_of")
+			diag.destroy(&scratch_tid)
+			if !tid_ok {
+				// typeid_of(type_of(expr)): check the operand as a value.
+				inner_tid := e.args[0]
+				operand_tid: ^ast.Expr = nil
+				if inner_tid.type_expr != nil && inner_tid.type_expr.kind == .Type_Of_Expr {
+					operand_tid = inner_tid.type_expr.array_len_expr
+				} else if inner_tid.kind == .Call && (call_base_name(inner_tid.name) == "type_of" || (inner_tid.left != nil && call_base_name(inner_tid.left.name) == "type_of")) && len(inner_tid.args) == 1 {
+					operand_tid = inner_tid.args[0]
+				}
+				if operand_tid != nil {
+					if ce3_tid := check_expr(c, operand_tid, false); ce3_tid != nil {
+						tid = ce3_tid.type
+						tid_ok = true
+						if ce3_tid.kind == .Field && ce3_tid.left != nil {
+							lt_tid := strip_distinct_id(&c.program.types, ce3_tid.left.type)
+							if types.kind_of(&c.program.types, lt_tid) == .Soa && types.info_of(&c.program.types, lt_tid).soa_kind != 1 {
+								ct_tid := strip_distinct_id(&c.program.types, ce3_tid.type)
+								if types.kind_of(&c.program.types, ct_tid) == .Slice || types.kind_of(&c.program.types, ct_tid) == .Array || types.kind_of(&c.program.types, ct_tid) == .Multi_Pointer {
+									tid = types.add_slice(&c.program.types, types.elem_of(&c.program.types, ct_tid))
+								}
+							}
+						}
+					}
+				}
+			}
 			if !tid_ok {
 				return nil
 			}
@@ -18305,18 +18620,58 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				return nil
 			}
 			tid: types.ID = types.INVALID
+			ce2_tof: ^checked.Expr = nil
 			if e.args[0].type_expr != nil {
-				t2, t2_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "type_of")
-				if !t2_ok {
-					return nil
+				scratch_tof: diag.List
+				t2, t2_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_tof, "type_of")
+				diag.destroy(&scratch_tof)
+				if t2_ok {
+					tid = t2
+				} else {
+					// type_of(expr): the argument parsed as a type but is a
+					// value expression (e.g. type_of(a.x)); check it as a value.
+					val_arg_tof := e.args[0]
+					if e.args[0].type_expr.pkg != "" {
+						pkg_id_tof := new(ast.Expr)
+						pkg_id_tof.kind = .Ident
+						pkg_id_tof.pos = e.args[0].pos
+						pkg_id_tof.name = e.args[0].type_expr.pkg
+						fld_tof := new(ast.Expr)
+						fld_tof.kind = .Field
+						fld_tof.pos = e.args[0].pos
+						fld_tof.name = e.args[0].type_expr.name
+						fld_tof.left = pkg_id_tof
+						val_arg_tof = fld_tof
+					} else if e.args[0].kind == .Int_Literal {
+						id_tof := new(ast.Expr)
+						id_tof.kind = .Ident
+						id_tof.pos = e.args[0].pos
+						id_tof.name = e.args[0].type_expr.name
+						val_arg_tof = id_tof
+					}
+					ce2_tof = check_expr(c, val_arg_tof, false)
+					if ce2_tof == nil {
+						return nil
+					}
+					tid = ce2_tof.type
 				}
-				tid = t2
 			} else {
-				ce2 := check_expr(c, e.args[0], false)
-				if ce2 == nil {
+				ce2_tof = check_expr(c, e.args[0], false)
+				if ce2_tof == nil {
 					return nil
 				}
-				tid = ce2.type
+				tid = ce2_tof.type
+			}
+			// SOA column fields have slice type for slice/dynamic/fixed-cap
+			// kinds (fixed arrays keep their array type).
+			if ce2_tof != nil && ce2_tof.kind == .Field && ce2_tof.left != nil {
+				lt_tof := strip_distinct_id(&c.program.types, ce2_tof.left.type)
+				if types.kind_of(&c.program.types, lt_tof) == .Soa && types.info_of(&c.program.types, lt_tof).soa_kind != 1 {
+					ct_tof := strip_distinct_id(&c.program.types, ce2_tof.type)
+					if types.kind_of(&c.program.types, ct_tof) == .Slice || types.kind_of(&c.program.types, ct_tof) == .Array || types.kind_of(&c.program.types, ct_tof) == .Multi_Pointer {
+						tid = types.add_slice(&c.program.types, types.elem_of(&c.program.types, ct_tof))
+					}
+				}
 			}
 			out := new_expr(c)
 			out.kind = .Int_Literal
@@ -18961,7 +19316,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				if ak == .Pointer && arg.kind == .Local && arg.local >= 0 && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref {
 					pte := types.elem_of(&c.program.types, arg.type)
 					pk := types.kind_of(&c.program.types, pte)
-					if pk == .Slice || pk == .Dynamic || pk == .String || pk == .CString || pk == .Map || (pk == .Soa && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, pte)).soa_kind == 3) {
+					if pk == .Slice || pk == .Dynamic || pk == .String || pk == .CString || pk == .Map || (pk == .Soa && (types.info_of(&c.program.types, strip_distinct_id(&c.program.types, pte)).soa_kind == 3 || types.info_of(&c.program.types, strip_distinct_id(&c.program.types, pte)).soa_kind == 2)) {
 						arg_deref := new_expr(c)
 						arg_deref.kind = .Deref
 						arg_deref.pos = arg.pos
@@ -18971,9 +19326,9 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 						ak = pk
 					}
 				}
-				ok_arg = ak == .Slice || ak == .Dynamic || ak == .String || ak == .CString || ak == .Map || (ak == .Soa && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type)).soa_kind == 3)
+				ok_arg = ak == .Slice || ak == .Dynamic || ak == .String || ak == .CString || ak == .Map || (ak == .Soa && (types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type)).soa_kind == 3 || types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type)).soa_kind == 2))
 			} else {
-				ok_arg = ak == .Pointer || ak == .Multi_Pointer
+				ok_arg = ak == .Pointer || ak == .Multi_Pointer || ak == .Rawptr
 			}
 			if !ok_arg {
 				diag.add(c.diags, e.args[0].pos, "'%s' cannot be used with %s", e.name, type_name(&c.program.types, arg.type))
@@ -19203,22 +19558,74 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			tid_sf, tid_sf_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_sf, "type_soa_field_sizes")
 			diag.destroy(&scratch_sf)
 			if tid_sf_ok {
-				sid_sf := tid_sf
-				for types.kind_of(&c.program.types, sid_sf) != .Struct && sid_sf != types.INVALID {
-					sid_sf = types.elem_of(&c.program.types, sid_sf)
-				}
-				fc_sf := len(types.struct_data(&c.program.types, sid_sf).fields) if sid_sf != types.INVALID else 0
+				fc_sf := 0
+				if fc_h, fc_h_ok := soa_elem_field_count(&c.program.types, tid_sf); fc_h_ok { fc_sf = fc_h }
 				arr_t := types.add_array(&c.program.types, types.INT, fc_sf)
 				lit_sf := new_expr(c)
 				lit_sf.kind = .Array_Literal
 				lit_sf.type = arr_t
 				lit_sf.pos = e.pos
+				// Populate the actual field sizes (struct fields, or the
+				// element size repeated per lane for array elements).
+				{
+					sid_sf := tid_sf
+					for sid_sf != types.INVALID && (types.kind_of(&c.program.types, sid_sf) == .Soa || types.kind_of(&c.program.types, sid_sf) == .Soa_Pointer || types.kind_of(&c.program.types, sid_sf) == .Pointer || types.is_distinct(&c.program.types, sid_sf)) {
+						sid_sf = types.elem_of(&c.program.types, sid_sf)
+					}
+					if sid_sf != types.INVALID && fc_sf > 0 {
+						lit_sf.args = make([]^checked.Expr, fc_sf)
+						sk_sf := types.kind_of(&c.program.types, sid_sf)
+						if sk_sf == .Struct {
+							fdata_sf := types.struct_data(&c.program.types, sid_sf)
+							for fi_sf in 0 ..< fc_sf {
+								sz_node_sf := new_expr(c)
+								sz_node_sf.kind = .Int_Literal
+								sz_node_sf.pos = e.pos
+								sz_node_sf.type = types.INT
+								sz_node_sf.int_value = u64(types.size_of(&c.program.types, fdata_sf.fields[fi_sf].type))
+								lit_sf.args[fi_sf] = sz_node_sf
+							}
+						} else {
+							esz_sf := types.size_of(&c.program.types, types.elem_of(&c.program.types, sid_sf))
+							for fi_sf in 0 ..< fc_sf {
+								sz_node_sf := new_expr(c)
+								sz_node_sf.kind = .Int_Literal
+								sz_node_sf.pos = e.pos
+								sz_node_sf.type = types.INT
+								sz_node_sf.int_value = u64(esz_sf)
+								lit_sf.args[fi_sf] = sz_node_sf
+							}
+						}
+					}
+				}
 				out_sf := new_expr(c)
 				out_sf.kind = .Address_Of
 				out_sf.pos = e.pos
 				out_sf.left = lit_sf
 				out_sf.type = types.add_pointer(&c.program.types, arr_t)
 				return out_sf
+			}
+		}
+		if callee_index < 0 && call_cb == "type_fixed_capacity_dynamic_array_len_offset" && len(e.args) == 1 {
+			scratch_lo: diag.List
+			tid_lo, tid_lo_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_lo, "type_fixed_capacity_dynamic_array_len_offset")
+			diag.destroy(&scratch_lo)
+			if tid_lo_ok {
+				off_lo := -1
+				kind_lo := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, tid_lo))
+				if kind_lo == .Soa && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, tid_lo)).soa_kind == 4 {
+					off_lo = types.size_of(&c.program.types, tid_lo) - 8
+				} else if kind_lo == .Dynamic && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, tid_lo)).is_fixed_cap {
+					off_lo = types.fixed_cap_len_offset(&c.program.types, types.elem_of(&c.program.types, tid_lo), types.info_of(&c.program.types, strip_distinct_id(&c.program.types, tid_lo)).array_len)
+				}
+				if off_lo >= 0 {
+					out_lo := new_expr(c)
+					out_lo.kind = .Int_Literal
+					out_lo.type = types.INT
+					out_lo.pos = e.pos
+					out_lo.int_value = u64(off_lo)
+					return out_lo
+				}
 			}
 		}
 		if callee_index < 0 && call_cb == "type_bit_set_underlying_type" && len(e.args) == 1 {
@@ -20447,7 +20854,8 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					return nil
 				}
 				second_kind := types.kind_of(tt, second.type)
-				if is_spread_ast && second_kind != .Slice && second_kind != .Dynamic {
+				second_is_soa_slice := second_kind == .Soa && types.info_of(tt, strip_distinct_id(tt, second.type)).soa_kind == 2
+				if is_spread_ast && second_kind != .Slice && second_kind != .Dynamic && !second_is_soa_slice {
 					diag.add(c.diags, e.args[1].pos, "spread argument must be a slice or dynamic array, got %s", type_name(tt, second.type))
 					return nil
 				}
@@ -20455,9 +20863,9 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				for types.is_distinct(tt, second_base) {
 					second_base = types.elem_of(tt, second_base)
 				}
-				second_elem := types.elem_of(tt, second_base) if (second_kind == .Slice || second_kind == .Dynamic) else types.INVALID
+				second_elem := types.elem_of(tt, second_base) if (second_kind == .Slice || second_kind == .Dynamic || second_is_soa_slice) else types.INVALID
 				string_append := second_kind == .String && elem_type == types.U8
-				if (((second_kind == .Slice || second_kind == .Dynamic) && second_elem == elem_type && (is_spread_ast || second_kind == .Slice)) || string_append) {
+				if (((second_kind == .Slice || second_kind == .Dynamic || second_is_soa_slice) && second_elem == elem_type && (is_spread_ast || second_kind == .Slice || second_is_soa_slice)) || string_append) {
 					out.or_index = 1
 					spread_args := make([]^checked.Expr, 1)
 					spread_args[0] = second
@@ -20505,7 +20913,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			if types.kind_of(&c.program.types, arg.type) == .Pointer {
 				elem_cp := types.elem_of(&c.program.types, arg.type)
 				ek_cp := types.kind_of(&c.program.types, elem_cp)
-				if ek_cp == .Slice || ek_cp == .Dynamic || ek_cp == .Soa {
+				if ek_cp == .Slice || ek_cp == .Dynamic || ek_cp == .Soa || ek_cp == .Map {
 					deref_cp := new_expr(c)
 					deref_cp.kind = .Deref
 					deref_cp.pos = arg.pos
@@ -20536,6 +20944,19 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.pos = e.pos
 				out.int_value = u64(types.info_of(&c.program.types, types.elem_of(&c.program.types, arg.type)).array_len)
 				return out
+			}
+			if arg.kind == .Field && arg.left != nil {
+				// cap() on a slice-typed SOA column (kinds 2/3/4) is rejected.
+				base_cp := arg.left.type
+				if types.kind_of(&c.program.types, base_cp) == .Pointer {
+					base_cp = types.elem_of(&c.program.types, base_cp)
+				}
+				base_cp = strip_distinct_id(&c.program.types, base_cp)
+				if types.kind_of(&c.program.types, base_cp) == .Soa && types.info_of(&c.program.types, base_cp).soa_kind != 1 {
+					col_elem_cp := types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type))
+					diag.add(c.diags, e.pos, "'cap' is not supported for '%s'", type_name(&c.program.types, types.add_slice(&c.program.types, col_elem_cp)))
+					return nil
+				}
 			}
 			if arg_kind == .Array || arg_kind == .Simd {
 				out := new_expr(c)
@@ -20570,7 +20991,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.left = arg
 				return out
 			}
-			if arg_kind == .Dynamic {
+			if arg_kind == .Dynamic || arg_kind == .Map {
 				out := new_expr(c)
 				out.kind = .Cap
 				out.type = types.INT
@@ -20578,7 +20999,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.left = arg
 				return out
 			}
-			diag.add(c.diags, e.pos, "'cap' is only supported for arrays, slices, and dynamic arrays")
+			diag.add(c.diags, e.pos, "'cap' is only supported for arrays, slices, dynamic arrays, and maps")
 			return nil
 		}
 		if callee_index < 0 && (call_cb == "soa_zip" || e.name == "__builtin$soa_zip") {
@@ -20768,6 +21189,32 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
 				return out
 			}
+			if arg.kind == .Field && arg.left != nil {
+				// len() of a dynamic SOA column is the SOA length, not the
+				// fixed column capacity (kind 1 columns are plain arrays).
+				base_lc := arg.left.type
+				if types.kind_of(&c.program.types, base_lc) == .Pointer {
+					base_lc = types.elem_of(&c.program.types, base_lc)
+				}
+				base_lc = strip_distinct_id(&c.program.types, base_lc)
+				if types.kind_of(&c.program.types, base_lc) == .Soa && types.info_of(&c.program.types, base_lc).soa_kind != 1 {
+					len_base_lc := arg.left
+					if types.kind_of(&c.program.types, arg.left.type) == .Pointer {
+						deref_lc := new_expr(c)
+						deref_lc.kind = .Deref
+						deref_lc.pos = arg.left.pos
+						deref_lc.left = arg.left
+						deref_lc.type = base_lc
+						len_base_lc = deref_lc
+					}
+					out := new_expr(c)
+					out.kind = .Len
+					out.type = types.INT
+					out.pos = e.pos
+					out.left = len_base_lc
+					return out
+				}
+			}
 			if arg_kind == .Array || arg_kind == .Simd {
 				out := new_expr(c)
 				out.kind = .Int_Literal
@@ -20791,6 +21238,21 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.pos = e.pos
 				out.int_value = u64(types.info_of(&c.program.types, arg.type).array_len)
 				return out
+			}
+			if arg_kind == .Soa_Pointer {
+				soa_ty_lp := types.elem_of(&c.program.types, arg.type)
+				elem_ty_lp := types.elem_of(&c.program.types, soa_ty_lp)
+				ek_lp := types.kind_of(&c.program.types, elem_ty_lp)
+				if ek_lp == .Array || ek_lp == .Simd {
+					out := new_expr(c)
+					out.kind = .Int_Literal
+					out.type = types.INT
+					out.pos = e.pos
+					out.int_value = u64(types.info_of(&c.program.types, elem_ty_lp).array_len)
+					return out
+				}
+				diag.add(c.diags, e.pos, "'len' is not supported for '%s'", type_name(&c.program.types, arg.type))
+				return nil
 			}
 			if arg_kind == .String || arg_kind == .Slice || arg_kind == .CString || arg_kind == .Dynamic || arg_kind == .Soa {
 				out := new_expr(c)
@@ -22407,6 +22869,26 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 			}
 		}
 		append(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos, is_ref = stmt.iter_ref, has_const_int = has_ci_one, const_int_value = ci_val_one})
+		if stmt.soa_for_base_name != "" && len(c.procedure.locals) > 0 {
+			li_sf := len(c.procedure.locals) - 1
+			base_sf := -1
+			idx_sf := -1
+			for li2_sf := len(c.procedure.locals) - 2; li2_sf >= 0; li2_sf -= 1 {
+				if c.procedure.locals[li2_sf].name == stmt.soa_for_base_name && base_sf < 0 { base_sf = li2_sf }
+				if c.procedure.locals[li2_sf].name == stmt.soa_for_idx_name && idx_sf < 0 { idx_sf = li2_sf }
+			}
+			if base_sf >= 0 && idx_sf >= 0 {
+				bt_sf := c.procedure.locals[base_sf].type
+				if types.kind_of(&c.program.types, bt_sf) == .Pointer { bt_sf = types.elem_of(&c.program.types, bt_sf) }
+				bt_sf = strip_distinct_id(&c.program.types, bt_sf)
+				if types.kind_of(&c.program.types, bt_sf) == .Soa {
+					c.procedure.locals[li_sf].is_soa_for_ref = true
+					c.procedure.locals[li_sf].soa_for_base = base_sf
+					c.procedure.locals[li_sf].soa_for_idx = idx_sf
+					c.procedure.locals[li_sf].soa_for_type = bt_sf
+				}
+			}
+		}
 		if stmt.name != "_" {
 			scopes_declare(&c.scopes, stmt.name, index)
 			if expr.kind == .Proc_Value && expr.callee >= 0 {
@@ -22443,6 +22925,18 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 		return s, true
 
 	case .Assign:
+		if stmt.soa_scatter_merge {
+			lhs_sm := check_expr(c, stmt.lhs, false)
+			rhs_sm := check_expr(c, stmt.expr, false)
+			if lhs_sm == nil || rhs_sm == nil {
+				return nil, false
+			}
+			ms := new_stmt(c, .Soa_Merge, stmt.pos)
+			ms.lhs = lhs_sm
+			ms.expr = rhs_sm
+			ms.local = scopes_lookup(&c.scopes, stmt.soa_snap_name)
+			return ms, true
+		}
 		if stmt.lhs_list == nil && stmt.lhs != nil && stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ident && stmt.lhs.left.name == "context" && scopes_lookup(&c.scopes, "context") < 0 {
 			if stmt.expr != nil {
 				_ = check_expr(c, stmt.expr, false)
@@ -22658,9 +23152,54 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 				rhs.args = nil
 			}
 		}
+		// Compound assignment to a multi-lane swizzle of an SOA pointer is
+		// desugared to a plain assignment of the binary result (the scatter
+		// path writes the columns; a read-modify-write through a contiguous
+		// block address would be wrong).
+		sw_desugared := false
+		is_soa_sw_base := false
+		if len(lhs.args) > 0 {
+			if lhs.args[0].kind == .Deref && lhs.args[0].left != nil && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.args[0].left.type)) == .Soa_Pointer {
+				is_soa_sw_base = true
+			} else if lhs.args[0].kind == .Index && lhs.args[0].left != nil {
+				lt_sw := strip_distinct_id(&c.program.types, lhs.args[0].left.type)
+				if types.kind_of(&c.program.types, lt_sw) == .Pointer { lt_sw = types.elem_of(&c.program.types, lt_sw) }
+				if types.kind_of(&c.program.types, lt_sw) == .Soa { is_soa_sw_base = true }
+			}
+		}
+		if stmt.assign_op != .Set && lhs.kind == .Swizzle && len(lhs.indices) > 1 && len(lhs.args) > 0 && is_soa_sw_base {
+			bin_sw := new_expr(c)
+			bin_sw.kind = .Binary
+			bin_sw.pos = stmt.pos
+			#partial switch stmt.assign_op {
+			case .Add: bin_sw.binary_op = .Add
+			case .Sub: bin_sw.binary_op = .Sub
+			case .Mul: bin_sw.binary_op = .Mul
+			case .Quo: bin_sw.binary_op = .Quo
+			case .Rem: bin_sw.binary_op = .Rem
+			case .And: bin_sw.binary_op = .And
+			case .Or: bin_sw.binary_op = .Or
+			case .Xor: bin_sw.binary_op = .Xor
+			case .AndNot: bin_sw.binary_op = .AndNot
+			case .Shl: bin_sw.binary_op = .Shl
+			case .Shr: bin_sw.binary_op = .Shr
+			case .LAnd: bin_sw.binary_op = .LAnd
+			case .LOr: bin_sw.binary_op = .LOr
+			case .Mod: bin_sw.binary_op = .Mod
+			case: bin_sw.binary_op = .Add
+			}
+			bin_sw.left = check_expr(c, stmt.lhs, false)
+			if bin_sw.left == nil {
+				return nil, false
+			}
+			bin_sw.right = rhs
+			bin_sw.type = lhs.type
+			rhs = bin_sw
+			sw_desugared = true
+		}
 		s := new_stmt(c, .Assign, stmt.pos)
 		s.lhs = lhs
-		s.assign_op = checked.Assign_Op(stmt.assign_op)
+		s.assign_op = checked.Assign_Op(stmt.assign_op) if !sw_desugared else .Set
 		s.expr = rhs
 		if lhs.kind == .Local && lhs.local >= 0 && lhs.local < len(c.procedure.locals) && c.procedure.locals[lhs.local].is_ref && types.kind_of(&c.program.types, lhs.type) == .Pointer && rhs.type != types.elem_of(&c.program.types, lhs.type) {
 			curl_elem_ra := types.elem_of(&c.program.types, lhs.type)
@@ -22697,7 +23236,7 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 			rhs = lit
 			s.expr = rhs
 		}
-		if stmt.assign_op == .Set {
+		if stmt.assign_op == .Set || sw_desugared {
 			if !coerce_expr(c, rhs, lhs.type) {
 diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, rhs.type), type_name(&c.program.types, lhs.type))
 				return nil, false
@@ -23125,6 +23664,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		call_checked: ^checked.Expr = nil
 		iter_is_string := false
 		iter_is_soa := false
+		iter_soa_col := false
+		iter_soa_ptr := false
+		iter_soa_ptr_direct := false
 		probe_ty_outer: types.ID = types.INVALID
 		enum_probe_id: types.ID = types.INVALID
 		nret := 0
@@ -23168,6 +23710,31 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 				if types.kind_of(&c.program.types, probe_base_is) == .Soa {
 					iter_is_soa = true
+				}
+				if probe.kind == .Index && probe.left != nil {
+					bt_sp := probe.left.type
+					if types.kind_of(&c.program.types, bt_sp) == .Pointer {
+						bt_sp = types.elem_of(&c.program.types, bt_sp)
+					}
+					bt_sp = strip_distinct_id(&c.program.types, bt_sp)
+					if types.kind_of(&c.program.types, bt_sp) == .Soa {
+						iter_soa_ptr = true
+					}
+				} else if probe.kind == .Deref && probe.left != nil && types.kind_of(&c.program.types, probe.left.type) == .Soa_Pointer {
+					iter_soa_ptr = true
+				} else if types.kind_of(&c.program.types, probe.type) == .Soa_Pointer {
+					iter_soa_ptr = true
+					iter_soa_ptr_direct = true
+				}
+				if probe.kind == .Field && probe.left != nil && stmt.expr.left != nil && (stmt.expr.left.kind == .Ident || stmt.expr.left.kind == .Field || stmt.expr.left.kind == .Index || stmt.expr.left.kind == .Deref) {
+					bt_sc := probe.left.type
+					if types.kind_of(&c.program.types, bt_sc) == .Pointer {
+						bt_sc = types.elem_of(&c.program.types, bt_sc)
+					}
+					bt_sc = strip_distinct_id(&c.program.types, bt_sc)
+					if types.kind_of(&c.program.types, bt_sc) == .Soa && types.info_of(&c.program.types, bt_sc).soa_kind != 1 {
+						iter_soa_col = true
+					}
 				}
 			}
 			if probe == nil {
@@ -23548,11 +24115,15 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		if nret == 1 {
 			iter_name := synth_name("__iter_", counter)
 			idx_name := synth_name("__idx_", counter)
+			soa_col_base_name := ""
+			if iter_soa_col {
+				soa_col_base_name = synth_name("__soabase_", counter)
+			}
 			iter_decl := synth_stmt(.Var_Decl, pos)
 			iter_decl.name = iter_name
 			iter_decl.name_pos = pos
 			coll_temp_name := ""
-			if stmt.iter_ref {
+			if stmt.iter_ref || (iter_soa_ptr && !iter_soa_ptr_direct) {
 				addr_decl := new(ast.Expr)
 				addr_decl.kind = .Address_Of
 				addr_decl.pos = pos
@@ -23578,7 +24149,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				len_call_i.pos = pos
 				len_call_i.name = "len"
 				len_args_i := make([]^ast.Expr, 1)
-				if stmt.iter_ref {
+				if iter_soa_col {
+					len_args_i[0] = synth_ident(soa_col_base_name, pos)
+				} else if stmt.iter_ref || iter_soa_ptr {
 					dl := new(ast.Expr)
 					dl.kind = .Deref
 					dl.pos = pos
@@ -23608,7 +24181,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			len_call.pos = pos
 			len_call.name = "len"
 			len_args := make([]^ast.Expr, 1)
-			if stmt.iter_ref {
+			if iter_soa_col {
+				len_args[0] = synth_ident(soa_col_base_name, pos)
+			} else if stmt.iter_ref || iter_soa_ptr {
 				deref_len := new(ast.Expr)
 				deref_len.kind = .Deref
 				deref_len.pos = pos
@@ -23628,7 +24203,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			post.expr = synth_int(1, pos)
 			prepend_count := 2 if len(stmt.names) == 2 else 1
 			soa_ref_iter := stmt.iter_ref && iter_is_soa
-			loop_body := make([]^ast.Stmt, prepend_count + 1 + (1 if soa_ref_iter else 0))
+			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0))
 			lbi := 0
 			if len(stmt.names) == 2 {
 				index_decl := synth_stmt(.Var_Decl, stmt.name_positions[1])
@@ -23659,12 +24234,16 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			value_decl := synth_stmt(.Var_Decl, stmt.name_positions[0])
 			value_decl.iter_ref = stmt.iter_ref && !soa_ref_iter
+			if soa_ref_iter {
+				value_decl.soa_for_base_name = iter_name
+				value_decl.soa_for_idx_name = idx_name
+			}
 			value_decl.name = stmt.names[0]
 			value_decl.name_pos = stmt.name_positions[0]
 			index_expr := new(ast.Expr)
 			index_expr.kind = .Index
 			index_expr.pos = pos
-			if stmt.iter_ref {
+			if stmt.iter_ref || iter_soa_ptr {
 				deref_base := new(ast.Expr)
 				deref_base.kind = .Deref
 				deref_base.pos = pos
@@ -23693,6 +24272,16 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			loop_body[lbi] = value_decl
 			lbi += 1
+			soa_snap_name := ""
+			if soa_ref_iter {
+				soa_snap_name = synth_name("__soasnap_", counter)
+				snap_decl := synth_stmt(.Var_Decl, pos)
+				snap_decl.name = soa_snap_name
+				snap_decl.name_pos = pos
+				snap_decl.expr = synth_ident(stmt.names[0], pos)
+				loop_body[lbi] = snap_decl
+				lbi += 1
+			}
 			inner_blk_coll := synth_stmt(.Block, pos)
 			inner_blk_coll.body = stmt.body
 			loop_body[lbi] = inner_blk_coll
@@ -23707,6 +24296,8 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					scatter_lhs.left = synth_ident(coll_temp_name, pos)
 				}
 				scatter_stmt := synth_stmt(.Assign, pos)
+				scatter_stmt.soa_scatter_merge = true
+				scatter_stmt.soa_snap_name = soa_snap_name
 				scatter_stmt.lhs = scatter_lhs
 				scatter_stmt.expr = synth_ident(stmt.names[0], pos)
 				loop_body[lbi] = scatter_stmt
@@ -23719,13 +24310,33 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			loop.post = post
 			loop.body = loop_body
 			block := synth_stmt(.Block, pos)
+			base_decl_sc: ^ast.Stmt = nil
+			if iter_soa_col {
+				base_decl_sc = synth_stmt(.Var_Decl, pos)
+				base_decl_sc.name = soa_col_base_name
+				base_decl_sc.name_pos = pos
+				base_decl_sc.expr = stmt.expr.left
+			}
 			if coll_temp_name != "" {
 				coll_decl := synth_stmt(.Var_Decl, pos)
 				coll_decl.name = coll_temp_name
 				coll_decl.name_pos = pos
 				coll_decl.expr = stmt.expr
+				if base_decl_sc != nil {
+					block.body = make([]^ast.Stmt, 4)
+					block.body[0] = base_decl_sc
+					block.body[1] = coll_decl
+					block.body[2] = iter_decl
+					block.body[3] = loop
+				} else {
+					block.body = make([]^ast.Stmt, 3)
+					block.body[0] = coll_decl
+					block.body[1] = iter_decl
+					block.body[2] = loop
+				}
+			} else if base_decl_sc != nil {
 				block.body = make([]^ast.Stmt, 3)
-				block.body[0] = coll_decl
+				block.body[0] = base_decl_sc
 				block.body[1] = iter_decl
 				block.body[2] = loop
 			} else {
@@ -24867,7 +25478,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			for f, fi in sd.fields {
 				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using, is_subtype = f.is_subtype, tag = f.tag}
 			}
-			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
+			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, align_val = eval_align_expr(&when_env, sd.align_expr), poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
 			continue
 		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
@@ -25081,8 +25692,12 @@ types.add_alias(&program.types, cd.name, tid)
 				if simd_done[i] {
 					continue
 				}
+				eff_sd, eff_ok := simd_effective_type_expr(&sd, &when_env)
+				if !eff_ok {
+					continue
+				}
 				scratch: diag.List
-				st, st_ok := resolve_type_expr(&program.types, sd.type_expr, &scratch, "simd type")
+				st, st_ok := resolve_type_expr(&program.types, eff_sd, &scratch, "simd type")
 				diag.destroy(&scratch)
 				if st_ok && st != types.INVALID && types.kind_of(&program.types, st) == .Simd {
 					sinfo := types.info_of(&program.types, st)
@@ -25167,7 +25782,12 @@ types.add_alias(&program.types, cd.name, tid)
 				continue
 			}
 			if !simd_done[i] {
-				st, st_ok := resolve_type_expr(&program.types, sd.type_expr, diags, "simd type")
+				eff_sd, eff_ok := simd_effective_type_expr(&sd, &when_env)
+				if !eff_ok {
+					valid = false
+					continue
+				}
+				st, st_ok := resolve_type_expr(&program.types, eff_sd, diags, "simd type")
 				if !st_ok || st == types.INVALID || types.kind_of(&program.types, st) != .Simd {
 					valid = false
 					continue
@@ -25239,6 +25859,7 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 	sp("array_lens", &t_sp, show_timings)
 	layout_env := Struct_Layout_Env{
+		const_env = &when_env,
 		tt = &program.types,
 		decls = file.structs,
 		ids = struct_ids,
@@ -25470,7 +26091,8 @@ types.add_alias(&program.types, cd.name, tid)
 					if sd_lu3.is_packed && !sd_lu3.is_raw_union {
 						al_new_lu3 = 1
 					} else {
-						sz_new_lu3 = align_up_int(sz_new_lu3, max_al_lu3)
+						if sd_lu3.align_override > al_new_lu3 { al_new_lu3 = sd_lu3.align_override }
+						sz_new_lu3 = align_up_int(sz_new_lu3, al_new_lu3)
 					}
 					sd_lu3.size = sz_new_lu3
 					sd_lu3.align = al_new_lu3

@@ -117,6 +117,7 @@ Struct_Data :: struct {
 	complete: bool,
 	is_raw_union: bool,
 	is_packed: bool,
+	align_override: int,
 }
 
 Generic_Field :: struct {
@@ -131,6 +132,7 @@ Generic_Struct_Info :: struct {
 	name: string,
 	is_raw_union: bool,
 	is_packed: bool,
+	align_val: int,
 	poly_names: []string,
 	poly_defaults: []^ast.Expr,
 	poly_constraints: []string,
@@ -664,6 +666,26 @@ register_named_type :: proc(t: ^Table, name: string, id: ID) {
 		t.named_ids[name] = id
 	}
 	register_suffix_name(t, name, id)
+}
+
+find_named_exact :: proc(t: ^Table, name: string) -> ID {
+	if name == "Source_Code_Location" {
+		return CALLER_LOCATION
+	}
+	if len(name) > 21 && name[len(name) - 21:] == "$Source_Code_Location" {
+		return CALLER_LOCATION
+	}
+	if t.aliases != nil {
+		if aid, a_ok := t.aliases[name]; a_ok {
+			return aid
+		}
+	}
+	if t.named_ids != nil {
+		if id, ok := t.named_ids[name]; ok {
+			return id
+		}
+	}
+	return INVALID
 }
 
 find_named :: proc(t: ^Table, name: string) -> ID {

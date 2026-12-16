@@ -19,6 +19,7 @@ Expr :: struct {
 	callee: int,
 	int_value: u64,
 	int_hi: u64,
+	int_wide: bool,
 	float_value: f64,
 	float_bits: u64,
 	float_ndigits: u8,
@@ -46,7 +47,7 @@ Expr :: struct {
 	indices: []int,
 }
 
-Stmt_Kind :: enum { Init_Local, Init_Locals, Assign, Multi_Assign, Return, Expr, If, For, For_Map, Switch, Block, Break, Continue, Defer, Fallthrough, For_String }
+Stmt_Kind :: enum { Init_Local, Init_Locals, Assign, Multi_Assign, Return, Expr, If, For, For_Map, Switch, Block, Break, Continue, Defer, Fallthrough, For_String, Soa_Merge }
 
 Switch_Case :: struct {
 	values: []^Expr,
@@ -98,6 +99,12 @@ Stmt :: struct {
 Local :: struct {
 	is_ref: bool,
 	is_static: bool,
+	// SOA for-ref loop variable (copy-in with scatter-back): address-of
+	// builds an SOA pointer from the base container and index locals.
+	is_soa_for_ref: bool,
+	soa_for_base: int,
+	soa_for_idx: int,
+	soa_for_type: types.ID,
 	any_int: bool,
 	has_const_int: bool,
 	const_int_value: i64,
