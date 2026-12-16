@@ -7918,6 +7918,50 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.pos = start_tok.pos
 			return node, true
 		}
+		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "load" {
+			advance(p)
+			advance(p)
+			if _, open_ok := expect(p, .LParen); !open_ok {
+				return nil, false
+			}
+			path_e, path_ok := parse_expr_nested(p, file)
+			if !path_ok {
+				return nil, false
+			}
+			if path_e.kind == .String_Literal && len(path_e.string_bytes) > 0 && string(path_e.string_bytes) != file.path {
+				path_str_ld := string(path_e.string_bytes)
+				if path_str_ld[0] != '/' {
+					last_slash_ld := -1
+					for li_ld in 0 ..< len(file.path) {
+						if file.path[li_ld] == '/' { last_slash_ld = li_ld }
+					}
+					if last_slash_ld > 0 {
+						joined_ld := fmt.aprintf("%s/%s", file.path[:last_slash_ld], path_str_ld)
+						joined_bytes_ld := make([]u8, len(joined_ld))
+						copy(joined_bytes_ld, joined_ld)
+						append(&p.owned_bytes, joined_bytes_ld)
+						path_e.string_bytes = joined_bytes_ld
+					}
+				}
+			}
+			node_ld := alloc_expr(p)
+			node_ld.kind = .Load
+			node_ld.pos = start_tok.pos
+			node_ld.args = make([]^ast.Expr, 1)
+			node_ld.args[0] = path_e
+			if peek(p).kind == .Comma {
+				advance(p)
+				te_ld, te_ld_ok := parse_type_expr(p, file)
+				if !te_ld_ok {
+					return nil, false
+				}
+				node_ld.type_expr = te_ld
+			}
+			if _, close_ok := expect(p, .RParen); !close_ok {
+				return nil, false
+			}
+			return node_ld, true
+		}
 		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "directory" {
 			advance(p)
 			advance(p)

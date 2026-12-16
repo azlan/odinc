@@ -209,6 +209,73 @@ find_enum_info :: proc(enums: ^[dynamic]Enum_Info, id: types.ID) -> ^Enum_Info {
 }
 
 @(private)
+type_layout_complete :: proc(tt: ^types.Table, id: types.ID, depth: int) -> bool {
+	if depth > 64 || id == types.INVALID || id == types.VOID {
+		return true
+	}
+	k := types.kind_of(tt, id)
+	#partial switch k {
+	case .Struct:
+		info_tc := types.info_of(tt, id)
+		if info_tc.struct_index < 0 || info_tc.struct_index >= len(tt.structs) {
+			return true
+		}
+		return tt.structs[info_tc.struct_index].complete
+	case .Union:
+		info_tc2 := types.info_of(tt, id)
+		if info_tc2.union_index < 0 || info_tc2.union_index >= len(tt.unions) {
+			return true
+		}
+		return tt.unions[info_tc2.union_index].complete
+	case .Array, .Simd, .Matrix, .Slice, .Dynamic:
+		return type_layout_complete(tt, types.elem_of(tt, id), depth + 1)
+	case .Soa:
+		info_tc3 := types.info_of(tt, id)
+		if info_tc3.struct_index >= 0 && info_tc3.struct_index < len(tt.structs) && !tt.structs[info_tc3.struct_index].complete {
+			return false
+		}
+		return type_layout_complete(tt, types.elem_of(tt, id), depth + 1)
+	}
+	// Distinct types report their underlying kind via kind_of in this table,
+	// so follow the distinct chain when the stripped kind is a struct/union.
+	if types.is_distinct(tt, id) {
+		under_tc := types.elem_of(tt, id)
+		uk_tc := types.kind_of(tt, under_tc)
+		if uk_tc == .Struct || uk_tc == .Union || uk_tc == .Array || uk_tc == .Simd || uk_tc == .Matrix || uk_tc == .Soa {
+			return type_layout_complete(tt, under_tc, depth + 1)
+		}
+	}
+	return true
+}
+
+@(private)
+contains_incomplete_anon :: proc(tt: ^types.Table, id: types.ID, depth: int) -> bool {
+	if depth > 64 || id == types.INVALID || id == types.VOID {
+		return false
+	}
+	k := types.kind_of(tt, id)
+	#partial switch k {
+	case .Struct:
+		info_ca := types.info_of(tt, id)
+		if info_ca.struct_index < 0 || info_ca.struct_index >= len(tt.structs) {
+			return false
+		}
+		return !tt.structs[info_ca.struct_index].complete && strings.has_prefix(types.name_of(tt, id), "anon_struct_")
+	case .Union:
+		info_ca2 := types.info_of(tt, id)
+		if info_ca2.union_index < 0 || info_ca2.union_index >= len(tt.unions) {
+			return false
+		}
+		return !tt.unions[info_ca2.union_index].complete && strings.has_prefix(types.name_of(tt, id), "anon_union_")
+	case .Array, .Simd, .Matrix, .Slice, .Dynamic, .Soa:
+		return contains_incomplete_anon(tt, types.elem_of(tt, id), depth + 1)
+	}
+	if types.is_distinct(tt, id) {
+		return contains_incomplete_anon(tt, types.elem_of(tt, id), depth + 1)
+	}
+	return false
+}
+
 find_enum_by_name :: proc(tt: ^types.Table, enums: ^[dynamic]Enum_Info, name: string) -> types.ID {
 	if enums == nil {
 		return types.INVALID
@@ -1836,6 +1903,19 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 	return rv_pc, true
 }
 
+@(private)
+read_load_file :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]u8, bool) {
+	// Relative literal paths are absolutized against the source file
+	// directory by the parser; anything still relative resolves vs CWD.
+	full_path := path_str
+	data_ld, err_ld := os.read_entire_file(full_path, context.allocator)
+	if err_ld != nil {
+		diag.add(env.diags, pos, "Failed to `#load` file: %s; file cannot be found", full_path)
+		return nil, false
+	}
+	return data_ld, true
+}
+
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	if e.kind == .Set_Literal && env.expected_type != types.INVALID {
 		ek_sl := types.kind_of(env.tt, env.expected_type)
@@ -1857,6 +1937,24 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			return Const_Value{type = types.TYPEID, int_value = u64(tid_ie)}, true
 		}
 		return Const_Value{type = types.INT, int_value = e.int_value, int_hi = e.int_hi, int_wide = e.int_hi != 0 || e.int_value > (u64(1) << 63) - 1}, true
+
+	case .Load:
+		{
+			if len(e.args) != 1 {
+				diag.add(env.diags, e.pos, "'#load' expects a file path argument")
+				return {}, false
+			}
+			pv_ld, pv_ok_ld := const_eval_expr(env, e.args[0], false)
+			if !pv_ok_ld || (pv_ld.type != types.STRING && pv_ld.type != types.CSTRING) {
+				diag.add(env.diags, e.pos, "'#load' path must be a compile-time string")
+				return {}, false
+			}
+			bytes_ld, bytes_ok_ld := read_load_file(env, e.pos, string(pv_ld.string_bytes))
+			if !bytes_ok_ld {
+				return {}, false
+			}
+			return Const_Value{type = types.STRING, string_bytes = bytes_ld}, true
+		}
 
 	case .Hash_Directive:
 		data_hd, data_ok_hd := hash_directive_const_bytes(env, e.left)
@@ -3472,22 +3570,46 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 	}
 
 	case .Field:
+		// Resolve enum type id for `Ident.Member`, following type aliases
+		// (e.g. `Subsampling :: image.JPEG_Subsampling`).
+		enum_id_fb2: types.ID = types.INVALID
+		if e.left != nil && e.left.kind == .Ident && env.tt != nil {
+			enum_id_fb2 = types.find_named(env.tt, e.left.name)
+			if enum_id_fb2 == types.INVALID && env.tt.aliases != nil {
+				if aid_fb2, aok_fb2 := env.tt.aliases[e.left.name]; aok_fb2 {
+					cand_fb2 := types.ID(aid_fb2)
+					for types.is_distinct(env.tt, cand_fb2) {
+						cand_fb2 = types.elem_of(env.tt, cand_fb2)
+					}
+					if types.is_enum(env.tt, cand_fb2) {
+						enum_id_fb2 = cand_fb2
+					}
+				}
+			}
+			if enum_id_fb2 != types.INVALID && !types.is_enum(env.tt, enum_id_fb2) {
+				enum_id_fb2 = types.INVALID
+			}
+		}
 		if e.left != nil && e.left.kind == .Ident && env.tt != nil && env.tt.enum_member_values != nil {
-			key_fb := make([dynamic]u8, 0, len(e.left.name) + 1 + len(e.name))
-			for ch_fb in 0 ..< len(e.left.name) { append(&key_fb, e.left.name[ch_fb]) }
+			key_name_fb := e.left.name
+			if enum_id_fb2 != types.INVALID {
+				key_name_fb = types.name_of(env.tt, enum_id_fb2)
+			}
+			key_fb := make([dynamic]u8, 0, len(key_name_fb) + 1 + len(e.name))
+			for ch_fb in 0 ..< len(key_name_fb) { append(&key_fb, key_name_fb[ch_fb]) }
 			append(&key_fb, '.')
 			for ch_fb2 in 0 ..< len(e.name) { append(&key_fb, e.name[ch_fb2]) }
 			if mv_fb, mv_fb_ok := env.tt.enum_member_values[string(key_fb[:])]; mv_fb_ok {
 				delete(key_fb)
-				if eid_fb := types.find_named(env.tt, e.left.name); eid_fb != types.INVALID {
-					return Const_Value{type = eid_fb, int_value = mv_fb}, true
+				if enum_id_fb2 != types.INVALID {
+					return Const_Value{type = enum_id_fb2, int_value = mv_fb}, true
 				}
 				return Const_Value{type = types.INT, int_value = mv_fb}, true
 			}
 			delete(key_fb)
 		}
 		if e.left != nil && e.left.kind == .Ident && env.enums != nil {
-			enum_id := find_enum_by_name(env.tt, env.enums, e.left.name)
+			enum_id := enum_id_fb2 if enum_id_fb2 != types.INVALID else find_enum_by_name(env.tt, env.enums, e.left.name)
 			if enum_id != types.INVALID {
 				val, ok := find_enum_member(env.tt, env.enums, enum_id, e.name)
 				if !ok {
@@ -4277,6 +4399,9 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 
 @(private)
 write_le_int :: proc(dst: []u8, offset, size: int, value: u64) {
+	if offset < 0 || size < 0 || offset + size > len(dst) {
+		return
+	}
 	for i in 0 ..< size {
 		dst[offset + i] = u8(value >> (8 * u32(i)))
 	}
@@ -4284,6 +4409,9 @@ write_le_int :: proc(dst: []u8, offset, size: int, value: u64) {
 
 @(private)
 write_int_endian :: proc(dst: []u8, offset, size: int, value: u64, endian: u8) {
+	if offset < 0 || size < 0 || offset + size > len(dst) {
+		return
+	}
 	if endian != 2 {
 		write_le_int(dst, offset, size, value)
 		return
@@ -4905,6 +5033,9 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return false
 		}
 		expected_size := types.size_of(env.tt, expected)
+		if base < 0 || base + expected_size > len(dst) {
+			return false
+		}
 		exp_end := types.info_of(env.tt, expected).endian
 		if expected_size >= 16 && (kind == .I128 || kind == .U128) {
 			if exp_end == 2 {
@@ -4947,6 +5078,9 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			}
 		} else {
 			diag.add(env.diags, e.pos, "cannot initialize %s field with value of type %s", type_name(env.tt, expected), type_name(env.tt, val.type))
+			return false
+		}
+		if base < 0 || base + types.size_of(env.tt, expected) > len(dst) {
 			return false
 		}
 		exp_end_f := types.info_of(env.tt, expected).endian
@@ -7731,6 +7865,7 @@ Struct_Layout_Env :: struct {
 	union_ids: []types.ID,
 	union_state: []Struct_Layout_State,
 	diags: ^diag.List,
+	final_pass: bool,
 }
 
 @(private)
@@ -7875,6 +8010,10 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 		if !ft_ok || ft == types.VOID {
 			env.state[index] = .Unresolved
 			return false
+		}
+		if !env.final_pass && contains_incomplete_anon(env.tt, ft, 0) {
+			env.state[index] = .Deferred
+			return true
 		}
 		info_size := types.size_of(env.tt, ft)
 		info_align := types.align_of(env.tt, ft)
@@ -8782,6 +8921,27 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 					return gv_al, true
 				}
 			}
+			if arg_al.kind == .Ident && tt.const_array_lens != nil {
+				if lv_al, lv_ok_al := tt.const_array_lens[arg_al.name]; lv_ok_al {
+					return lv_al, true
+				}
+				dbuf2_al := make([]u8, 1 + len(arg_al.name))
+				dbuf2_al[0] = '$'
+				copy(dbuf2_al[1:], arg_al.name)
+				if lv2_al, lv2_ok_al := tt.const_array_lens[string(dbuf2_al)]; lv2_ok_al {
+					delete(dbuf2_al)
+					return lv2_al, true
+				}
+				delete(dbuf2_al)
+				for ci2_al := len(arg_al.name) - 1; ci2_al >= 0; ci2_al -= 1 {
+					if arg_al.name[ci2_al] == '$' {
+						if lv3_al, lv3_ok_al := tt.const_array_lens[arg_al.name[ci2_al + 1:]]; lv3_ok_al {
+							return lv3_al, true
+						}
+						break
+					}
+				}
+			}
 			if arg_al.kind == .Ident {
 				scratch_al2: diag.List
 				if tid_al2, tid_al2_ok := resolve_type_arg(tt, arg_al, &scratch_al2, "len"); tid_al2_ok {
@@ -9116,6 +9276,51 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 			break
 		}
 	}
+	if tt.const_array_lens == nil {
+		tt.const_array_lens = make(map[string]int)
+	}
+	for {
+		progress_al := false
+		for &cd_al in file.consts {
+			if _, already_al2 := tt.const_array_lens[cd_al.name]; already_al2 {
+				continue
+			}
+			alen_al := 0
+			aok_al := false
+			if cd_al.expr != nil && cd_al.expr.kind == .Array_Literal {
+				alen_al = len(cd_al.expr.args)
+				aok_al = true
+			} else if cd_al.expr != nil && cd_al.expr.kind == .Ident {
+				if v_al, vok_al := tt.const_array_lens[cd_al.expr.name]; vok_al {
+					alen_al = v_al
+					aok_al = true
+				} else {
+					dbuf_al := make([]u8, 1 + len(cd_al.expr.name))
+					dbuf_al[0] = '$'
+					copy(dbuf_al[1:], cd_al.expr.name)
+					if v2_al, vok2_al := tt.const_array_lens[string(dbuf_al)]; vok2_al {
+						alen_al = v2_al
+						aok_al = true
+					}
+					delete(dbuf_al)
+				}
+			}
+			if aok_al {
+				tt.const_array_lens[cd_al.name] = alen_al
+				for ci_al := len(cd_al.name) - 1; ci_al >= 0; ci_al -= 1 {
+					if cd_al.name[ci_al] == '$' {
+						tt.const_array_lens[cd_al.name[ci_al + 1:]] = alen_al
+						break
+					}
+				}
+				progress_al = true
+				changed = true
+			}
+		}
+		if !progress_al {
+			break
+		}
+	}
 	for {
 		pass_progress := false
 		for &gd_tc in file.globals {
@@ -9415,6 +9620,19 @@ eval_array_len_scoped :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 					return len(sv2_l), true
 				}
 				delete(dbuf_l)
+			}
+			if arg_l.kind == .Ident && c.program.types.const_array_lens != nil {
+				if lv_l, lv_ok_l := c.program.types.const_array_lens[arg_l.name]; lv_ok_l {
+					return lv_l, true
+				}
+				dbuf3_l := make([]u8, 1 + len(arg_l.name))
+				dbuf3_l[0] = '$'
+				copy(dbuf3_l[1:], arg_l.name)
+				if lv2_l, lv2_ok_l := c.program.types.const_array_lens[string(dbuf3_l)]; lv2_ok_l {
+					delete(dbuf3_l)
+					return lv2_l, true
+				}
+				delete(dbuf3_l)
 			}
 		}
 		if (e.name == "size_of" || e.name == "align_of") && len(e.args) == 1 {
@@ -9721,11 +9939,15 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		raw_size := 0
 		max_align := 1
 		ok := true
+		all_complete := true
 		for &field in te.anon_fields {
 			ft, ft_ok := resolve_type_expr(tt, field.type_expr, diags, label)
 			if !ft_ok || ft == types.INVALID || ft == types.VOID {
 				ok = false
 				break
+			}
+			if !type_layout_complete(tt, ft, 0) {
+				all_complete = false
 			}
 			if ft == id {
 				diag.add(diags, field.type_expr.pos, "struct contains itself by value")
@@ -9775,13 +9997,13 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		data = types.struct_data(tt, id)
 		data.size = size
 		data.align = max_align
-		data.complete = true
+		data.complete = all_complete
 		data.is_raw_union = te.struct_raw_union
 		data.is_packed = te.struct_packed
 		info := types.info_of(tt, id)
 		info.size = size
 		info.align = max_align
-		if anon_cacheable_st {
+		if anon_cacheable_st && all_complete {
 			tt.anon_struct_ids[anon_key_st] = id
 		}
 		return id, true
@@ -12623,6 +12845,64 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		}
 		return out
 	}
+
+	case .Load:
+		{
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'#load' expects a file path argument")
+				return nil
+			}
+			env_ld: ^Const_Env = c.const_env
+			tmp_env_ld: Const_Env
+			if env_ld == nil {
+				tmp_env_ld = Const_Env{tt = &c.program.types, diags = c.diags, program = c.program, enums = c.enums, ast_file = c.ast_file}
+				env_ld = &tmp_env_ld
+			}
+			pv_ld, pv_ok_ld := const_eval_expr(env_ld, e.args[0], false)
+			if !pv_ok_ld || (pv_ld.type != types.STRING && pv_ld.type != types.CSTRING) {
+				diag.add(c.diags, e.pos, "'#load' path must be a compile-time string")
+				return nil
+			}
+			bytes_ld, bytes_ok_ld := read_load_file(env_ld, e.pos, string(pv_ld.string_bytes))
+			if !bytes_ok_ld {
+				return nil
+			}
+			target_ld := types.add_slice(&c.program.types, types.U8)
+			if e.type_expr != nil {
+				t_ld, t_ok_ld := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "load type")
+				if !t_ok_ld || t_ld == types.INVALID {
+					return nil
+				}
+				target_ld = t_ld
+			}
+			tk_ld := types.kind_of(&c.program.types, target_ld)
+			if tk_ld == .String || tk_ld == .CString {
+				out_ld := new_expr(c)
+				out_ld.kind = .String_Literal
+				out_ld.pos = e.pos
+				out_ld.type = target_ld
+				out_ld.string_bytes = bytes_ld
+				return out_ld
+			}
+			if tk_ld == .Slice {
+				if types.elem_of(&c.program.types, target_ld) != types.U8 {
+					diag.add(c.diags, e.pos, "'#load' slice target must be []byte, got %s", type_name(&c.program.types, target_ld))
+					return nil
+				}
+				out_ld2 := new_expr(c)
+				out_ld2.kind = .Load_Data
+				out_ld2.pos = e.pos
+				out_ld2.type = target_ld
+				out_ld2.string_bytes = bytes_ld
+				return out_ld2
+			}
+			if tk_ld == .Array {
+				diag.add(c.diags, e.pos, "'#load' invalid type, expected a string, or slice of simple types, got %s", type_name(&c.program.types, target_ld))
+				return nil
+			}
+			diag.add(c.diags, e.pos, "'#load' target type must be string, cstring, []byte, or [N]byte, got %s", type_name(&c.program.types, target_ld))
+			return nil
+		}
 
 	case .Caller_Location:
 		out := new_expr(c)
@@ -23132,6 +23412,7 @@ types.add_alias(&program.types, cd.name, tid)
 			break
 		}
 	}
+	layout_env.final_pass = true
 	for i in 0 ..< len(file.structs) {
 		if struct_ids[i] == types.INVALID || struct_states[i] == .Done {
 			continue

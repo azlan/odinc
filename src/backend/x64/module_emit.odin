@@ -2481,7 +2481,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		pop_reg(p, .RCX)
 		add_r64_r64(e, .RAX, .RCX)
 
-	case .Array_Literal, .Struct_Literal, .Set_Literal, .Map_Literal, .Dynamic_Literal, .Simd_Permute, .Simd_Round, .Fused_Mul_Add, .Reserve_Soa, .Soa_Pointer_Make:
+	case .Array_Literal, .Struct_Literal, .Set_Literal, .Map_Literal, .Dynamic_Literal, .Simd_Permute, .Simd_Round, .Fused_Mul_Add, .Load_Data, .Reserve_Soa, .Soa_Pointer_Make:
 		emit_expr(p, expr)
 
 	case .Frame_Temp:
@@ -10665,6 +10665,44 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Fused_Mul_Add:
 		emit_fused_mul_add(p, expr)
+
+	case .Load_Data:
+		{
+			tt_ld := &p.m.program.types
+			ld_off := len(p.m.rodata)
+			for b_ld in expr.string_bytes {
+				append(&p.m.rodata, b_ld)
+			}
+			append(&p.m.rodata, 0)
+			tk_ld := types.kind_of(tt_ld, expr.type)
+			if tk_ld == .Array {
+				temp_ld := alloc_temp(p, types.size_of(tt_ld, expr.type))
+				disp_ld := lea_rax_rip(e)
+				append(&p.m.relocations, elf.Relocation{
+					offset = u64(disp_ld),
+					kind = .PC32,
+					target = .Rodata,
+					addend = i64(ld_off) - 4,
+				})
+				lea_r64_m64(e, .RCX, .RBP, -i32(temp_ld))
+				emit_copy_bytes(e, len(expr.string_bytes))
+				lea_r64_m64(e, .RAX, .RBP, -i32(temp_ld))
+			} else {
+				temp_ld2 := alloc_temp(p, 16)
+				disp_ld2 := lea_rax_rip(e)
+				append(&p.m.relocations, elf.Relocation{
+					offset = u64(disp_ld2),
+					kind = .PC32,
+					target = .Rodata,
+					addend = i64(ld_off) - 4,
+				})
+				lea_r64_m64(e, .RCX, .RBP, -i32(temp_ld2))
+				mov_m64_r64(e, .RCX, 0, .RAX)
+				mov_r64_imm64(e, .RAX, u64(len(expr.string_bytes)))
+				mov_m64_r64(e, .RCX, 8, .RAX)
+				lea_r64_m64(e, .RAX, .RBP, -i32(temp_ld2))
+			}
+		}
 
 	case .Soa_Pointer_Make:
 		{
