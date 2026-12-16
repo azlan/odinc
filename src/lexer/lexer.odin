@@ -443,6 +443,12 @@ scan_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 		return scan_number(l)
 	}
 
+	// Leading-dot float literals (.7): a dot followed by a digit can
+	// never start an implicit selector, so it is always a number.
+	if c == '.' && l.pos + 1 < len(text) && is_digit(text[l.pos + 1]) {
+		return scan_number(l)
+	}
+
 	if c == '`' {
 		return scan_raw_string(l)
 	}
