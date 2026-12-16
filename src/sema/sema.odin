@@ -5875,6 +5875,7 @@ Checker :: struct {
 	scopes: Scopes,
 	loop_depth: int,
 	loop_labels: [dynamic]string,
+	ctx_saves: [dynamic]int,
 	expected_type: types.ID,
 	expected_type_no_literal_coerce: bool,
 	break_labels: [dynamic]string,
@@ -20584,25 +20585,150 @@ diag.add(c.diags, e.pos, "procedure '%s' returns %d values; cannot use multiple 
 }
 
 @(private)
+ctx_assign_stmt :: proc(c: ^Checker, dst_local: int, src_local: int, ty: types.ID, pos: int) -> ^checked.Stmt {
+	s := new_stmt(c, .Assign, pos)
+	s.assign_op = .Set
+	lhs := new_expr(c)
+	lhs.kind = .Local
+	lhs.local = dst_local
+	lhs.type = ty
+	lhs.pos = pos
+	rhs := new_expr(c)
+	rhs.kind = .Local
+	rhs.local = src_local
+	rhs.type = ty
+	rhs.pos = pos
+	s.lhs = lhs
+	s.expr = rhs
+	return s
+}
+
+stmt_is_ctx_assign :: proc(stmt: ^ast.Stmt) -> bool {
+	if stmt.kind != .Assign {
+		return false
+	}
+	check_lhs :: proc(e: ^ast.Expr) -> bool {
+		cur := e
+		for cur != nil && cur.kind == .Field {
+			cur = cur.left
+		}
+		return cur != nil && cur.kind == .Ident && cur.name == "context"
+	}
+	if stmt.lhs != nil && check_lhs(stmt.lhs) {
+		return true
+	}
+	for l in stmt.lhs_list {
+		if check_lhs(l) {
+			return true
+		}
+	}
+	return false
+}
+
+block_assigns_context :: proc(stmts: []^ast.Stmt, shadowed: bool) -> bool {
+	// Only direct statements matter: nested blocks save/restore themselves
+	// when their own check_block runs.
+	shadow := shadowed
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		if s.kind == .Var_Decl {
+			if s.name == "context" {
+				shadow = true
+			}
+			for n in s.names {
+				if n == "context" {
+					shadow = true
+				}
+			}
+			continue
+		}
+		if !shadow && stmt_is_ctx_assign(s) {
+			return true
+		}
+	}
+	return false
+}
+
 check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bool) {
 	scopes_push(&c.scopes)
-	out := make([]^checked.Stmt, len(ast_stmts))
+	// Odin scopes `context` assignments to their block: save the implicit
+	// context on entry and restore it on every exit path we handle here.
+	ctx_save_local := -1
+	ctx_ty: types.ID = types.INVALID
+	if c.procedure != nil && c.procedure.context_local >= 0 && scopes_lookup(&c.scopes, "context") == c.procedure.context_local && block_assigns_context(ast_stmts, false) {
+		ctx_ty = c.procedure.locals[c.procedure.context_local].type
+		ctx_save_local = len(c.procedure.locals)
+		append(&c.procedure.locals, checked.Local{name = "__ctx_save", type = ctx_ty, pos = 0})
+		scopes_declare(&c.scopes, "__ctx_save", ctx_save_local)
+		append(&c.ctx_saves, ctx_save_local)
+	}
+	// Fast path: no save needed here and no outer saves to restore at
+	// direct exits — keep the original fixed-size output array.
+	needs_dyn_cb := ctx_save_local >= 0
+	if !needs_dyn_cb && len(c.ctx_saves) > 0 {
+		for s in ast_stmts {
+			if s.kind == .Return || s.kind == .Break || s.kind == .Continue {
+				needs_dyn_cb = true
+				break
+			}
+		}
+	}
+	if !needs_dyn_cb {
+		out := make([]^checked.Stmt, len(ast_stmts))
+		ok := true
+		for s, i in ast_stmts {
+			nd_silent := len(c.diags.items)
+			cs, cs_ok := check_stmt(c, s)
+			if !cs_ok {
+				ok = false
+				break
+			}
+			out[i] = cs
+		}
+		scopes_pop(&c.scopes)
+		if !ok {
+			delete(out)
+			return nil, false
+		}
+		return out, true
+	}
+	capacity_cb := len(ast_stmts) + 2 + 4 * len(c.ctx_saves)
+	out := make([dynamic]^checked.Stmt, 0, capacity_cb)
 	ok := true
-	for s, i in ast_stmts {
+	if ctx_save_local >= 0 {
+		append(&out, ctx_assign_stmt(c, ctx_save_local, c.procedure.context_local, ctx_ty, 0))
+	}
+	for s in ast_stmts {
 		nd_silent := len(c.diags.items)
+		// Restore context before direct return/break/continue exits.
+		if ctx_save_local >= 0 && (s.kind == .Return || s.kind == .Break || s.kind == .Continue) {
+			append(&out, ctx_assign_stmt(c, c.procedure.context_local, ctx_save_local, ctx_ty, s.pos))
+		} else if ctx_save_local < 0 && (s.kind == .Return || s.kind == .Break || s.kind == .Continue) && len(c.ctx_saves) > 0 {
+			for si := len(c.ctx_saves) - 1; si >= 0; si -= 1 {
+				append(&out, ctx_assign_stmt(c, c.procedure.context_local, c.ctx_saves[si], ctx_ty, s.pos))
+			}
+		}
 		cs, cs_ok := check_stmt(c, s)
 		if !cs_ok {
 			ok = false
 			break
 		}
-		out[i] = cs
+		append(&out, cs)
+	}
+	if ctx_save_local >= 0 {
+		resize(&c.ctx_saves, len(c.ctx_saves) - 1)
 	}
 	scopes_pop(&c.scopes)
 	if !ok {
 		delete(out)
 		return nil, false
 	}
-	return out, true
+	if ctx_save_local >= 0 {
+		append(&out, ctx_assign_stmt(c, c.procedure.context_local, ctx_save_local, ctx_ty, 0))
+	}
+	return out[:], true
 }
 
 @(private)
