@@ -5930,6 +5930,10 @@ Checker :: struct {
 	loop_depth: int,
 	loop_labels: [dynamic]string,
 	ctx_saves: [dynamic]int,
+	// Owning procedure of each ctx_saves entry (parallel to ctx_saves).
+	// Body checks nest lazily inside other procs' block checks, so entries
+	// pushed by an outer proc must not produce restores in the inner proc.
+	ctx_save_owners: [dynamic]^checked.Procedure,
 	expected_type: types.ID,
 	expected_type_no_literal_coerce: bool,
 	break_labels: [dynamic]string,
@@ -21328,6 +21332,16 @@ block_assigns_context :: proc(stmts: []^ast.Stmt, shadowed: bool) -> bool {
 	return false
 }
 
+// True when the ctx_saves stack holds an entry owned by the procedure
+// currently being checked. Entries pushed by an outer proc (whose block
+// check triggered this proc's lazy body check) must be ignored here.
+ctx_has_own_save :: proc(c: ^Checker) -> bool {
+	for o in c.ctx_save_owners {
+		if o == c.procedure { return true }
+	}
+	return false
+}
+
 check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bool) {
 	scopes_push(&c.scopes)
 	// Odin scopes `context` assignments to their block: save the implicit
@@ -21340,11 +21354,12 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 		append(&c.procedure.locals, checked.Local{name = "__ctx_save", type = ctx_ty, pos = 0})
 		scopes_declare(&c.scopes, "__ctx_save", ctx_save_local)
 		append(&c.ctx_saves, ctx_save_local)
+		append(&c.ctx_save_owners, c.procedure)
 	}
 	// Fast path: no save needed here and no outer saves to restore at
 	// direct exits — keep the original fixed-size output array.
 	needs_dyn_cb := ctx_save_local >= 0
-	if !needs_dyn_cb && len(c.ctx_saves) > 0 {
+	if !needs_dyn_cb && ctx_has_own_save(c) {
 		for s in ast_stmts {
 			if s.kind == .Return || s.kind == .Break || s.kind == .Continue {
 				needs_dyn_cb = true
@@ -21379,13 +21394,17 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 	if ctx_save_local >= 0 {
 		append(&out, ctx_assign_stmt(c, ctx_save_local, c.procedure.context_local, ctx_ty, 0))
 	}
+	if ctx_ty == types.INVALID && c.procedure != nil && c.procedure.context_local >= 0 {
+		ctx_ty = c.procedure.locals[c.procedure.context_local].type
+	}
 	for s in ast_stmts {
 		nd_silent := len(c.diags.items)
 		// Restore context before direct return/break/continue exits.
 		if ctx_save_local >= 0 && (s.kind == .Return || s.kind == .Break || s.kind == .Continue) {
 			append(&out, ctx_assign_stmt(c, c.procedure.context_local, ctx_save_local, ctx_ty, s.pos))
-		} else if ctx_save_local < 0 && (s.kind == .Return || s.kind == .Break || s.kind == .Continue) && len(c.ctx_saves) > 0 {
+		} else if ctx_save_local < 0 && (s.kind == .Return || s.kind == .Break || s.kind == .Continue) && ctx_has_own_save(c) {
 			for si := len(c.ctx_saves) - 1; si >= 0; si -= 1 {
+				if c.ctx_save_owners[si] != c.procedure { continue }
 				append(&out, ctx_assign_stmt(c, c.procedure.context_local, c.ctx_saves[si], ctx_ty, s.pos))
 			}
 		}
@@ -21400,6 +21419,7 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 	}
 	if ctx_save_local >= 0 {
 		resize(&c.ctx_saves, len(c.ctx_saves) - 1)
+		resize(&c.ctx_save_owners, len(c.ctx_save_owners) - 1)
 	}
 	scopes_pop(&c.scopes)
 	if !ok {
