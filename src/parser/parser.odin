@@ -3902,108 +3902,155 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			}
 		}
 	}
-	mangle_one :: proc(p2: ^Parser, body: []^ast.Stmt, snap_procs2: int, orig: string) -> string {
-		p2.nested_counter += 1
-		mangled := fmt.aprintf("%s$nested%d", orig, p2.nested_counter)
-		rewrite_all(p2, body, snap_procs2, orig, mangled)
-		return mangled
+	Marker :: struct {
+		kind: u8,
+		idx: int,
+		scope: ^ast.Stmt,
+		depth: int,
+		ancestors: [dynamic]^ast.Stmt,
 	}
-	_ = mangle_one
-	if len(p.nested_consts) > snap_consts {
-		const_orig := make([]string, len(p.nested_consts) - snap_consts)
-		defer delete(const_orig)
-		for i in snap_consts ..< len(p.nested_consts) {
-			const_orig[i - snap_consts] = p.nested_consts[i].name
-		}
-		for i in snap_consts ..< len(p.nested_consts) {
-			orig := const_orig[i - snap_consts]
-			mangled := ""
-			for j in snap_consts ..< i {
-				if const_orig[j - snap_consts] == orig {
-					mangled = p.nested_consts[j].name
-					break
+	markers := make([dynamic]Marker, 0, 8)
+	defer delete(markers)
+	collect_stmts :: proc(p2: ^Parser, stmts: []^ast.Stmt, scope: ^ast.Stmt, depth: int, ancestors: [dynamic]^ast.Stmt, markers: ^[dynamic]Marker) {
+		for stmt in stmts {
+			if stmt.nested_kind != 0 {
+				for k in 0 ..< stmt.nested_count {
+					anc := make([dynamic]^ast.Stmt, 0, len(ancestors))
+					for a in ancestors { append(&anc, a) }
+					append(markers, Marker{kind = stmt.nested_kind, idx = stmt.nested_idx + k, scope = scope, depth = depth, ancestors = anc})
 				}
 			}
-			if mangled == "" {
-				p.nested_counter += 1
-				mangled = fmt.aprintf("%s$nested%d", orig, p.nested_counter)
-				rewrite_all(p, body, snap_procs, orig, mangled)
-				for ni in snap_consts ..< len(p.nested_consts) {
-					rewrite_expr_ref_name(p.nested_consts[ni].expr, orig, mangled)
+			collect_stmt(p2, stmt, scope, depth, ancestors, markers)
+		}
+	}
+	collect_stmt :: proc(p2: ^Parser, stmt: ^ast.Stmt, scope: ^ast.Stmt, depth: int, ancestors: [dynamic]^ast.Stmt, markers: ^[dynamic]Marker) {
+		if stmt == nil { return }
+		if stmt.kind == .When {
+			collect_stmts(p2, stmt.body, scope, depth, ancestors, markers)
+			collect_stmts(p2, stmt.else_body, scope, depth, ancestors, markers)
+			if stmt.init != nil { collect_stmt(p2, stmt.init, scope, depth, ancestors, markers) }
+			if stmt.post != nil { collect_stmt(p2, stmt.post, scope, depth, ancestors, markers) }
+			return
+		}
+		child_anc := make([dynamic]^ast.Stmt, 0, len(ancestors) + 1)
+		defer delete(child_anc)
+		for a in ancestors { append(&child_anc, a) }
+		append(&child_anc, stmt)
+		collect_stmts(p2, stmt.body, stmt, depth + 1, child_anc, markers)
+		collect_stmts(p2, stmt.else_body, stmt, depth + 1, child_anc, markers)
+		for c in stmt.cases {
+			collect_stmts(p2, c.body, stmt, depth + 1, child_anc, markers)
+		}
+		if stmt.init != nil { collect_stmt(p2, stmt.init, scope, depth, ancestors, markers) }
+		if stmt.post != nil { collect_stmt(p2, stmt.post, scope, depth, ancestors, markers) }
+	}
+	collect_stmts(p, body, nil, 0, nil, &markers)
+	// Process deepest/latest markers first so inner-scope renames win their subtree.
+	for i in 0 ..< len(markers) {
+		for j in i + 1 ..< len(markers) {
+			if markers[j].depth > markers[i].depth {
+				tmp_m := markers[i]
+				markers[i] = markers[j]
+				markers[j] = tmp_m
+			}
+		}
+	}
+	decl_name_of :: proc(p2: ^Parser, kind: u8, idx: int) -> string {
+		switch kind {
+		case 1: return p2.nested_consts[idx].name
+		case 2: return p2.nested_structs[idx].name
+		case 3: return p2.nested_enums[idx].name
+		case 4: return p2.nested_unions[idx].name
+		case 5: return p2.nested_distincts[idx].name
+		case 6: return p2.nested_bit_sets[idx].name
+		case 7: return p2.nested_simd_types[idx].name
+		}
+		return ""
+	}
+	set_decl_name :: proc(p2: ^Parser, kind: u8, idx: int, name: string) {
+		switch kind {
+		case 1: p2.nested_consts[idx].name = name
+		case 2: p2.nested_structs[idx].name = name
+		case 3: p2.nested_enums[idx].name = name
+		case 4: p2.nested_unions[idx].name = name
+		case 5: p2.nested_distincts[idx].name = name
+		case 6: p2.nested_bit_sets[idx].name = name
+		case 7: p2.nested_simd_types[idx].name = name
+		}
+	}
+	rewrite_decl_exprs :: proc(p2: ^Parser, kind: u8, idx: int, from_name, to_name: string) {
+		switch kind {
+		case 1: rewrite_expr_ref_name(p2.nested_consts[idx].expr, from_name, to_name)
+		case 2:
+			for &fld2 in p2.nested_structs[idx].fields { rewrite_type_ref_name(fld2.type_expr, from_name, to_name) }
+		case 3:
+			rewrite_type_ref_name(p2.nested_enums[idx].underlying, from_name, to_name)
+			for &ef2 in p2.nested_enums[idx].fields { rewrite_expr_ref_name(ef2.value, from_name, to_name) }
+		case 4:
+			for tv2 in p2.nested_unions[idx].variants { rewrite_type_ref_name(tv2, from_name, to_name) }
+		case 5: rewrite_type_ref_name(p2.nested_distincts[idx].underlying, from_name, to_name)
+		case 6: rewrite_type_ref_name(p2.nested_bit_sets[idx].type_expr, from_name, to_name)
+		case 7: rewrite_type_ref_name(p2.nested_simd_types[idx].type_expr, from_name, to_name)
+		}
+	}
+	Processed_Entry :: struct {
+		scope: ^ast.Stmt,
+		orig: string,
+		mangled: string,
+	}
+	processed := make([dynamic]Processed_Entry, 0, 8)
+	defer delete(processed)
+	for mi in 0 ..< len(markers) {
+		mk := markers[mi]
+		orig := decl_name_of(p, mk.kind, mk.idx)
+		reuse_mangled := ""
+		for pe in processed {
+			if pe.scope == mk.scope && pe.orig == orig {
+				reuse_mangled = pe.mangled
+				break
+			}
+		}
+		mangled := reuse_mangled
+		if mangled == "" {
+			p.nested_counter += 1
+			mangled = fmt.aprintf("%s$nested%d", orig, p.nested_counter)
+			set_decl_name(p, mk.kind, mk.idx, mangled)
+			append(&processed, Processed_Entry{scope = mk.scope, orig = orig, mangled = mangled})
+			// Body references: scope subtree (or whole body for root scope).
+			if mk.scope != nil {
+				rewrite_stmt_ref_name(mk.scope, orig, mangled)
+			} else {
+				for bs in body {
+					rewrite_stmt_ref_name(bs, orig, mangled)
 				}
 			}
-			p.nested_consts[i].name = mangled
-		}
-	}
-	for i in snap_structs ..< len(p.nested_structs) {
-		orig := p.nested_structs[i].name
-		p.nested_counter += 1
-		mangled := fmt.aprintf("%s$nested%d", orig, p.nested_counter)
-		p.nested_structs[i].name = mangled
-		rewrite_all(p, body, snap_procs, orig, mangled)
-		for ni in snap_structs ..< len(p.nested_structs) {
-			for &fld in p.nested_structs[ni].fields {
-				rewrite_type_ref_name(fld.type_expr, orig, mangled)
-			}
-		}
-	}
-	for i in snap_enums ..< len(p.nested_enums) {
-		orig := p.nested_enums[i].name
-		p.nested_counter += 1
-		mangled := fmt.aprintf("%s$nested%d", orig, p.nested_counter)
-		p.nested_enums[i].name = mangled
-		rewrite_all(p, body, snap_procs, orig, mangled)
-		rewrite_type_ref_name(p.nested_enums[i].underlying, orig, mangled)
-	}
-	for i in snap_unions ..< len(p.nested_unions) {
-		orig := p.nested_unions[i].name
-		p.nested_counter += 1
-		mangled := fmt.aprintf("%s$nested%d", orig, p.nested_counter)
-		p.nested_unions[i].name = mangled
-		rewrite_all(p, body, snap_procs, orig, mangled)
-		for tv in p.nested_unions[i].variants {
-			rewrite_type_ref_name(tv, orig, mangled)
-		}
-	}
-	for i in snap_distincts ..< len(p.nested_distincts) {
-		orig := p.nested_distincts[i].name
-		p.nested_counter += 1
-		mangled := fmt.aprintf("%s$nested%d", orig, p.nested_counter)
-		p.nested_distincts[i].name = mangled
-		rewrite_all(p, body, snap_procs, orig, mangled)
-		rewrite_type_ref_name(p.nested_distincts[i].underlying, orig, mangled)
-	}
-	for i in snap_bit_sets ..< len(p.nested_bit_sets) {
-		orig := p.nested_bit_sets[i].name
-		p.nested_counter += 1
-		mangled := fmt.aprintf("%s$nested%d", orig, p.nested_counter)
-		p.nested_bit_sets[i].name = mangled
-		rewrite_all(p, body, snap_procs, orig, mangled)
-		rewrite_type_ref_name(p.nested_bit_sets[i].type_expr, orig, mangled)
-	}
-	if len(p.nested_simd_types) > snap_simds {
-		simd_orig := make([]string, len(p.nested_simd_types) - snap_simds)
-		defer delete(simd_orig)
-		for i in snap_simds ..< len(p.nested_simd_types) {
-			simd_orig[i - snap_simds] = p.nested_simd_types[i].name
-		}
-		for i in snap_simds ..< len(p.nested_simd_types) {
-			orig := simd_orig[i - snap_simds]
-			mangled := ""
-			for j in snap_simds ..< i {
-				if simd_orig[j - snap_simds] == orig {
-					mangled = p.nested_simd_types[j].name
-					break
+			// Declaration expressions of decls in this scope or nested scopes.
+			for mj in 0 ..< len(markers) {
+				m2 := markers[mj]
+				in_scope := mk.scope == nil || m2.scope == mk.scope
+				if !in_scope {
+					for anc in m2.ancestors {
+						if anc == mk.scope { in_scope = true; break }
+					}
+				}
+				if in_scope {
+					rewrite_decl_exprs(p, m2.kind, m2.idx, orig, mangled)
 				}
 			}
-			if mangled == "" {
-				p.nested_counter += 1
-				mangled = fmt.aprintf("%s$nested%d", orig, p.nested_counter)
-				rewrite_all(p, body, snap_procs, orig, mangled)
-				rewrite_type_ref_name(p.nested_simd_types[i].type_expr, orig, mangled)
+			// Nested proc bodies in this batch may reference the decl.
+			for ni in snap_procs ..< len(p.nested_procs) {
+				np := &p.nested_procs[ni]
+				for &pr in np.params { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
+				for &pr in np.returns { rewrite_type_ref_name(pr.type_expr, orig, mangled) }
+				rewrite_type_ref_name(np.return_type, orig, mangled)
+				for bs in np.body { rewrite_stmt_ref_name(bs, orig, mangled) }
 			}
-			p.nested_simd_types[i].name = mangled
+		} else {
+			set_decl_name(p, mk.kind, mk.idx, mangled)
 		}
+	}
+	for &mk2 in markers {
+		delete(mk2.ancestors)
 	}
 	// Sibling nested procs may call each other by their original names.
 	for ni in snap_procs ..< len(p.nested_procs) {
@@ -4867,11 +4914,17 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	if tok.kind == .Ident && grouped_const_ahead(p) {
 		cds_l, cds_l_ok := parse_consts_group(p, file)
 		if !cds_l_ok { return nil, false }
+		marker_idx_gc := len(p.nested_consts)
+		marker_count_gc := len(cds_l)
 		for cd_l in cds_l {
 			append(&p.nested_consts, cd_l)
 		}
 		delete(cds_l)
-		return new_stmt(p, .Block, tok.pos), true
+		marker_gc := new_stmt(p, .Block, tok.pos)
+		marker_gc.nested_kind = 1
+		marker_gc.nested_idx = marker_idx_gc
+		marker_gc.nested_count = marker_count_gc
+		return marker_gc, true
 	}
 
 	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon {
@@ -4879,49 +4932,89 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		if third_kind == .Kw_Struct {
 			sd, sd_ok := parse_struct_decl(p, file)
 			if !sd_ok { return nil, false }
+			marker_idx_sd := len(p.nested_structs)
 			append(&p.nested_structs, sd)
-			return new_stmt(p, .Block, tok.pos), true
+			marker_sd := new_stmt(p, .Block, tok.pos)
+			marker_sd.nested_kind = 2
+			marker_sd.nested_idx = marker_idx_sd
+			marker_sd.nested_count = 1
+			return marker_sd, true
 		}
 		if third_kind == .Kw_Enum {
 			ed, ed_ok := parse_enum_decl(p, file)
 			if !ed_ok { return nil, false }
+			marker_idx_ed := len(p.nested_enums)
 			append(&p.nested_enums, ed)
-			return new_stmt(p, .Block, tok.pos), true
+			marker_ed := new_stmt(p, .Block, tok.pos)
+			marker_ed.nested_kind = 3
+			marker_ed.nested_idx = marker_idx_ed
+			marker_ed.nested_count = 1
+			return marker_ed, true
 		}
 		if third_kind == .Kw_Union {
 			ud, ud_ok := parse_union_decl(p, file)
 			if !ud_ok { return nil, false }
+			marker_idx_ud := len(p.nested_unions)
 			append(&p.nested_unions, ud)
-			return new_stmt(p, .Block, tok.pos), true
+			marker_ud := new_stmt(p, .Block, tok.pos)
+			marker_ud.nested_kind = 4
+			marker_ud.nested_idx = marker_idx_ud
+			marker_ud.nested_count = 1
+			return marker_ud, true
 		}
 		if third_kind == .Kw_Distinct {
 			dd, dd_ok := parse_distinct_decl(p, file)
 			if !dd_ok { return nil, false }
+			marker_idx_dd := len(p.nested_distincts)
 			append(&p.nested_distincts, dd)
-			return new_stmt(p, .Block, tok.pos), true
+			marker_dd := new_stmt(p, .Block, tok.pos)
+			marker_dd.nested_kind = 5
+			marker_dd.nested_idx = marker_idx_dd
+			marker_dd.nested_count = 1
+			return marker_dd, true
 		}
 		if third_kind == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at + 3].kind == .Ident && text_of(file, p.tokens[p.at + 3]) == "simd" && !simd_const_ahead(p, file) {
 			sd2, sd2_ok := parse_simd_decl(p, file)
 			if !sd2_ok { return nil, false }
+			marker_idx_sd2 := len(p.nested_simd_types)
 			append(&p.nested_simd_types, sd2)
-			return new_stmt(p, .Block, tok.pos), true
+			marker_sd2 := new_stmt(p, .Block, tok.pos)
+			marker_sd2.nested_kind = 7
+			marker_sd2.nested_idx = marker_idx_sd2
+			marker_sd2.nested_count = 1
+			return marker_sd2, true
 		}
 		if third_kind == .Ident && text_of(file, p.tokens[p.at + 2]) == "bit_field" {
 			bfd2, bfd2_ok := parse_bitfield_decl(p, file)
 			if !bfd2_ok { return nil, false }
+			marker_idx_bfd := len(p.nested_structs)
 			append(&p.nested_structs, bfd2)
-			return new_stmt(p, .Block, tok.pos), true
+			marker_bfd := new_stmt(p, .Block, tok.pos)
+			marker_bfd.nested_kind = 2
+			marker_bfd.nested_idx = marker_idx_bfd
+			marker_bfd.nested_count = 1
+			return marker_bfd, true
 		}
 		if third_kind == .Ident && text_of(file, p.tokens[p.at + 2]) == "bit_set" && !bit_set_const_ahead(p, file) {
 			bd, bd_ok := parse_bit_set_decl(p, file)
 			if !bd_ok { return nil, false }
+			marker_idx_bd := len(p.nested_bit_sets)
 			append(&p.nested_bit_sets, bd)
-			return new_stmt(p, .Block, tok.pos), true
+			marker_bd := new_stmt(p, .Block, tok.pos)
+			marker_bd.nested_kind = 6
+			marker_bd.nested_idx = marker_idx_bd
+			marker_bd.nested_count = 1
+			return marker_bd, true
 		}
 		cd, cd_ok := parse_const(p, file)
 		if !cd_ok { return nil, false }
+		marker_idx_cd := len(p.nested_consts)
 		append(&p.nested_consts, cd)
-		return new_stmt(p, .Block, tok.pos), true
+		marker_cd := new_stmt(p, .Block, tok.pos)
+		marker_cd.nested_kind = 1
+		marker_cd.nested_idx = marker_idx_cd
+		marker_cd.nested_count = 1
+		return marker_cd, true
 	}
 
 	if tok.kind == .Ident && text_of(file, tok) == "foreign" && (peek_next(p).kind == .LBrace || (peek_next(p).kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 2].kind == .LBrace)) {
