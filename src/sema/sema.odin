@@ -2085,11 +2085,12 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				return const_from_u128(left.type, u128(0) - const_to_u128(left)), true
 			}
 			if left.int_wide {
-				if left.type == types.INT && left.int_value == (u64(1) << 63) {
+				if left.type == types.INT && left.int_value == (u64(1) << 63) && left.int_hi == 0 {
 					return Const_Value{type = types.INT, int_value = u64(1) << 63}, true
 				}
-				diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
-				return {}, false
+				wrapped_neg := const_from_u128(left.type, u128(0) - const_to_u128(left))
+				wrapped_neg.int_wide = true
+				return wrapped_neg, true
 			}
 			return Const_Value{type = left.type, int_value = wrap_int_value(env.tt, left.type, 0 - left.int_value)}, true
 		case .Not:
@@ -2169,17 +2170,19 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 
 		// Coerce untyped-style integer literals in mixed int/float operations.
 		if types.is_float(env.tt, left.type) && right.type == types.INT {
-			if right.int_wide && right.float_value == 0 {
-				diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
-				return {}, false
+			if right.int_wide {
+				rfv := right.float_value if right.float_value != 0 else const_wide_to_f64(right, wide_literal_neg(e.right))
+				right = Const_Value{type = left.type, float_value = rfv}
+			} else {
+				right = Const_Value{type = left.type, float_value = f64(i64(right.int_value))}
 			}
-			right = Const_Value{type = left.type, float_value = right.float_value if right.int_wide else f64(i64(right.int_value))}
 		} else if types.is_float(env.tt, right.type) && left.type == types.INT {
-			if left.int_wide && left.float_value == 0 {
-				diag.add(env.diags, e.pos, "integer literal is out of range for 'int'")
-				return {}, false
+			if left.int_wide {
+				lfv := left.float_value if left.float_value != 0 else const_wide_to_f64(left, wide_literal_neg(e.left))
+				left = Const_Value{type = right.type, float_value = lfv}
+			} else {
+				left = Const_Value{type = right.type, float_value = f64(i64(left.int_value))}
 			}
-			left = Const_Value{type = right.type, float_value = left.float_value if left.int_wide else f64(i64(left.int_value))}
 		}
 
 		// Coerce an untyped INT constant/literal to the other integer operand's
@@ -4909,7 +4912,23 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		if types.is_float(env.tt, val.type) {
 			value = val.float_value
 		} else if val.type == types.INT {
-			value = f64(i64(val.int_value))
+			if val.int_wide {
+				value = val.float_value if val.float_value != 0 else const_wide_to_f64(val, wide_literal_neg(e))
+			} else {
+				value = f64(i64(val.int_value))
+			}
+		} else if types.is_integer(env.tt, val.type) {
+			if val.int_hi != 0 || types.integer_size(env.tt, val.type) >= 16 {
+				if val.int_hi >> 63 == 1 && !val.int_wide {
+					mag_lo := u64(0) - val.int_value
+					mag_hi := u64(0) - val.int_hi - (1 if mag_lo == 0 else 0)
+					value = -u128_mag_to_f64(mag_lo, mag_hi)
+				} else {
+					value = const128_mag_to_f64(val.int_value, val.int_hi, false)
+				}
+			} else {
+				value = f64(i64(val.int_value))
+			}
 		} else {
 			diag.add(env.diags, e.pos, "cannot initialize %s field with value of type %s", type_name(env.tt, expected), type_name(env.tt, val.type))
 			return false
@@ -6917,6 +6936,111 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		out.left = left
 		out.right = right
 		out.type = left.type
+		return out
+	}
+	if name == "simd_lanes_shift_left" || name == "simd_lanes_shift_right" || name == "simd_lanes_rotate_left" || name == "simd_lanes_rotate_right" || name == "simd_lanes_reverse" || name == "simd_odd_even" || name == "simd_interleave" {
+		if len(e.args) < 1 {
+			diag.add(c.diags, e.pos, "'%s' expects at least 1 argument, got %d", e.name, len(e.args))
+			c.ok = false
+			return nil
+		}
+		srcs := make([]^checked.Expr, len(e.args))
+		for sa, sai in e.args {
+			if name == "simd_lanes_reverse" && sai > 0 { break }
+			if name != "simd_interleave" && sai > 1 && name == "simd_odd_even" { break }
+			if name != "simd_interleave" && name != "simd_odd_even" && sai > 0 && name != "simd_lanes_shift_left" && name != "simd_lanes_shift_right" && name != "simd_lanes_rotate_left" && name != "simd_lanes_rotate_right" { break }
+			srcs[sai] = check_expr(c, sa, false)
+			if srcs[sai] == nil {
+				c.ok = false
+				return nil
+			}
+		}
+		if name == "simd_odd_even" && len(e.args) != 2 {
+			diag.add(c.diags, e.pos, "'simd_odd_even' expects exactly 2 arguments")
+			c.ok = false
+			return nil
+		}
+		n_sv := types.info_of(tt, srcs[0].type).array_len
+		elem_sv := types.elem_of(tt, srcs[0].type)
+		if types.kind_of(tt, srcs[0].type) != .Simd {
+			diag.add(c.diags, e.args[0].pos, "'%s' expects a SIMD vector argument, got %s", e.name, type_name(tt, srcs[0].type))
+			c.ok = false
+			return nil
+		}
+		offset_sv := 0
+		if name != "simd_lanes_reverse" && name != "simd_odd_even" && name != "simd_interleave" {
+			if len(e.args) < 2 {
+				diag.add(c.diags, e.pos, "'%s' expects exactly 2 arguments", e.name)
+				c.ok = false
+				return nil
+			}
+			off_ex := check_expr(c, e.args[1], false)
+			if off_ex == nil {
+				c.ok = false
+				return nil
+			}
+			if off_ex.kind == .Int_Literal {
+				offset_sv = int(i64(off_ex.int_value))
+			} else if off_ex.kind == .Unary && off_ex.unary_op == .Neg && off_ex.left != nil && off_ex.left.kind == .Int_Literal {
+				offset_sv = -int(i64(off_ex.left.int_value))
+			} else if ov, ov_ok := checked_const_int_value(off_ex); ov_ok {
+				offset_sv = int(i64(ov))
+			} else {
+				diag.add(c.diags, e.args[1].pos, "'%s' offset must be a compile-time constant", e.name)
+				c.ok = false
+				return nil
+			}
+			if offset_sv < 0 {
+				diag.add(c.diags, e.args[1].pos, "'%s' offset must not be negative", e.name)
+				c.ok = false
+				return nil
+			}
+		}
+		out := new_expr(c)
+		out.kind = .Simd_Permute
+		out.pos = e.pos
+		switch name {
+		case "simd_lanes_reverse":
+			out.type = srcs[0].type
+			out.args = srcs[:1]
+			out.indices = make([]int, n_sv)
+			for i_rv in 0 ..< n_sv { out.indices[i_rv] = n_sv - 1 - i_rv }
+		case "simd_lanes_shift_left":
+			out.type = srcs[0].type
+			out.args = srcs[:1]
+			out.indices = make([]int, n_sv)
+			for i_sl in 0 ..< n_sv { out.indices[i_sl] = i_sl + offset_sv if i_sl + offset_sv < n_sv else -1 }
+		case "simd_lanes_shift_right":
+			out.type = srcs[0].type
+			out.args = srcs[:1]
+			out.indices = make([]int, n_sv)
+			for i_sr in 0 ..< n_sv { out.indices[i_sr] = i_sr - offset_sv if i_sr >= offset_sv else -1 }
+		case "simd_lanes_rotate_left":
+			out.type = srcs[0].type
+			out.args = srcs[:1]
+			out.indices = make([]int, n_sv)
+			for i_rl in 0 ..< n_sv { out.indices[i_rl] = (i_rl + offset_sv) % n_sv }
+		case "simd_lanes_rotate_right":
+			out.type = srcs[0].type
+			out.args = srcs[:1]
+			out.indices = make([]int, n_sv)
+			for i_rr in 0 ..< n_sv { out.indices[i_rr] = (i_rr - offset_sv % n_sv + n_sv) % n_sv }
+		case "simd_odd_even":
+			out.type = srcs[0].type
+			out.args = srcs[:2]
+			out.indices = make([]int, n_sv)
+			for i_oe in 0 ..< n_sv { out.indices[i_oe] = n_sv + i_oe if i_oe % 2 == 0 else i_oe }
+		case "simd_interleave":
+			total_sv := n_sv * len(srcs)
+			out.type = types.add_simd(tt, elem_sv, total_sv)
+			out.args = srcs
+			out.indices = make([]int, total_sv)
+			for s_il in 0 ..< n_sv {
+				for k_il in 0 ..< len(srcs) {
+					out.indices[s_il * len(srcs) + k_il] = k_il * n_sv + s_il
+				}
+			}
+		}
 		return out
 	}
 	switch name {
@@ -9858,14 +9982,46 @@ register_static_local :: proc(c: ^Checker, index: int, local_name: string, type:
 // Returns false when the expression is not a constant (caller falls back to
 // assigning the checked initializer on each entry).
 @(private)
-static_global_init_from_expr :: proc(c: ^Checker, gi: int, expr: ^ast.Expr, type: types.ID) -> bool {
+static_global_init_from_expr :: proc(c: ^Checker, gi: int, expr: ^ast.Expr, type: types.ID) -> (result: bool) {
 	if c.const_env == nil || expr == nil || type == types.INVALID {
 		return false
 	}
+	saved_nd_sg := len(c.const_env.diags.items)
+	saved_inits_sg := len(c.program.globals[gi].inits)
+	defer if !result {
+		resize(&c.const_env.diags.items, saved_nd_sg)
+		resize(&c.program.globals[gi].inits, saved_inits_sg)
+	}
 	tt := &c.program.types
 	k := types.kind_of(tt, type)
+	if k == .Slice && (expr.kind == .Array_Literal || expr.kind == .Set_Literal) {
+		elem_sg := types.elem_of(tt, type)
+		arr_sg := types.add_array(tt, elem_sg, len(expr.args))
+		buf_sg := make([]u8, types.size_of(tt, arr_sg))
+		lit_inits_sg := make([dynamic]checked.Global_Init, 0, 4)
+		if const_eval_aggregate_into(c.const_env, expr, arr_sg, buf_sg, 0, &lit_inits_sg) {
+			backing_gi_sg := len(c.program.globals)
+			append(&c.program.globals, checked.Global{
+				name = fmt.aprintf("__odinc_static_slice_%d", backing_gi_sg),
+				type = arr_sg,
+				aggregate_bytes = buf_sg,
+				inits = lit_inits_sg,
+			})
+			append(&c.program.globals[gi].inits, checked.Global_Init{
+				kind = .Slice,
+				offset = 0,
+				target = backing_gi_sg,
+				target_offset = 0,
+				length = len(expr.args),
+			})
+			return true
+		}
+		delete(buf_sg)
+		delete(lit_inits_sg)
+		return false
+	}
 	#partial switch k {
-	case .Struct, .Array, .Union, .Simd, .Bit_Set:
+	case .Struct, .Array, .Union, .Simd, .Bit_Set, .Soa:
 		size := types.size_of(tt, type)
 		buf := make([]u8, size)
 		if !const_eval_aggregate_into(c.const_env, expr, type, buf, 0, &c.program.globals[gi].inits) {
@@ -10080,6 +10236,25 @@ u128_mag_to_f64 :: proc(lo: u64, hi: u64) -> f64 {
 }
 
 @(private)
+wide_literal_neg :: proc(e: ^ast.Expr) -> bool {
+	neg := false
+	cur := e
+	for cur != nil && cur.kind == .Unary && cur.unary_op == .Neg {
+		neg = !neg
+		cur = cur.left
+	}
+	return neg
+}
+
+const_wide_to_f64 :: proc(val: Const_Value, neg_ast: bool) -> f64 {
+	if !neg_ast {
+		return const128_mag_to_f64(val.int_value, val.int_hi, false)
+	}
+	u_w: u128 = (u128(val.int_hi) << 64) | u128(val.int_value)
+	mag_w: u128 = 0 - u_w
+	return -const128_mag_to_f64(u64(mag_w), u64(mag_w >> 64), false)
+}
+
 const128_mag_to_f64 :: proc(lo: u64, hi: u64, neg: bool) -> f64 {
 	fv := u128_mag_to_f64(lo, hi)
 	return -fv if neg else fv
@@ -10909,6 +11084,15 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 	}
 	if magnitude, mag_hi, is_neg := negative_int_literal_magnitude(expr); is_neg {
+		if types.is_float(tt, want) {
+			expr.kind = .Float_Literal
+			expr.type = want
+			expr.float_value = const128_mag_to_f64(magnitude, mag_hi, true)
+			expr.left = nil
+			expr.right = nil
+			expr.args = nil
+			return true
+		}
 		if types.is_integer(tt, want) {
 			if !negative_literal_fits_type128(tt, magnitude, mag_hi, want) {
 				if want == types.INT {
@@ -12073,7 +12257,7 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				return nil
 			}
 			if left.kind == .Int_Literal && left.type == types.INT {
-				allow_wide_neg := c.expected_type != types.INVALID && types.is_integer(&c.program.types, c.expected_type) && types.integer_size(&c.program.types, c.expected_type) >= 16
+				allow_wide_neg := c.expected_type != types.INVALID && ((types.is_integer(&c.program.types, c.expected_type) && types.integer_size(&c.program.types, c.expected_type) >= 16) || types.is_float(&c.program.types, c.expected_type))
 				if !allow_wide_neg && (left.int_hi != 0 || left.int_value > (u64(1) << 63)) {
 					diag.add(c.diags, e.pos, "integer literal is out of range for 'int'")
 					return nil
@@ -15590,6 +15774,37 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					}
 				}
 				if !group_has_plain {
+					if call_cb == "reserve" && len(e.args) >= 2 {
+						tgt_rs := check_expr(c, e.args[0], false)
+						if tgt_rs != nil && types.kind_of(&c.program.types, tgt_rs.type) == .Pointer {
+							elem_rs := strip_distinct_id(&c.program.types, types.elem_of(&c.program.types, tgt_rs.type))
+							if types.kind_of(&c.program.types, elem_rs) == .Soa && types.info_of(&c.program.types, elem_rs).soa_kind == 3 {
+								header_rs: ^checked.Expr = tgt_rs
+								if tgt_rs.kind == .Address_Of && tgt_rs.left != nil {
+									header_rs = tgt_rs.left
+								} else {
+									dr_rs := new_expr(c)
+									dr_rs.kind = .Deref
+									dr_rs.pos = tgt_rs.pos
+									dr_rs.left = tgt_rs
+									dr_rs.type = elem_rs
+									header_rs = dr_rs
+								}
+								cap_rs := check_expr(c, e.args[1], false)
+								if cap_rs != nil {
+									coerce_expr(c, cap_rs, types.INT)
+									out_rs := new_expr(c)
+									out_rs.kind = .Reserve_Soa
+									out_rs.pos = e.pos
+									out_rs.left = header_rs
+									out_rs.right = cap_rs
+									err_tid_rs := types.find_by_suffix(&c.program.types, "$Allocator_Error")
+									out_rs.type = err_tid_rs if err_tid_rs != types.INVALID else types.INT
+									return out_rs
+								}
+							}
+						}
+					}
 diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.name)
 					return nil
 				}
@@ -17996,6 +18211,20 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				}
 			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
+			if arg.type == types.TYPEID {
+				tid_ct := strip_distinct_id(&c.program.types, types.ID(arg.int_value))
+				tk_ct := types.kind_of(&c.program.types, tid_ct)
+				if tk_ct == .Array || tk_ct == .Simd || (tk_ct == .Soa && (types.info_of(&c.program.types, tid_ct).soa_kind == 1 || types.info_of(&c.program.types, tid_ct).soa_kind == 4)) || (tk_ct == .Dynamic && types.info_of(&c.program.types, tid_ct).is_fixed_cap) {
+					out := new_expr(c)
+					out.kind = .Int_Literal
+					out.type = types.INT
+					out.pos = e.pos
+					out.int_value = u64(types.info_of(&c.program.types, tid_ct).array_len)
+					return out
+				}
+				diag.add(c.diags, e.pos, "'cap' is not supported for '%s'", type_name(&c.program.types, types.ID(arg.int_value)))
+				return nil
+			}
 			if arg_kind == .Pointer && types.kind_of(&c.program.types, types.elem_of(&c.program.types, arg.type)) == .Array {
 				out := new_expr(c)
 				out.kind = .Int_Literal
@@ -18203,6 +18432,20 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				}
 			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
+			if arg.type == types.TYPEID {
+				tid_lt := strip_distinct_id(&c.program.types, types.ID(arg.int_value))
+				tk_lt := types.kind_of(&c.program.types, tid_lt)
+				if tk_lt == .Array || tk_lt == .Simd || (tk_lt == .Soa && types.info_of(&c.program.types, tid_lt).soa_kind == 1) {
+					out := new_expr(c)
+					out.kind = .Int_Literal
+					out.type = types.INT
+					out.pos = e.pos
+					out.int_value = u64(types.info_of(&c.program.types, tid_lt).array_len)
+					return out
+				}
+				diag.add(c.diags, e.pos, "'len' is not supported for '%s'", type_name(&c.program.types, types.ID(arg.int_value)))
+				return nil
+			}
 			if arg_kind == .Bit_Set {
 				out := new_expr(c)
 				out.kind = .Int_Literal
@@ -20213,7 +20456,7 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 		if expr == nil {
 			return nil, false
 		}
-		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear && expr.kind != .Free && expr.kind != .Mem_Copy && expr.kind != .Mem_Zero && expr.kind != .Mem_Move && expr.kind != .Unaligned_Store && expr.kind != .Atomic && expr.kind != .Overflow_Op && expr.kind != .Syscall && !(expr.kind == .Int_Literal && expr.type == types.VOID) {
+		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear && expr.kind != .Free && expr.kind != .Mem_Copy && expr.kind != .Mem_Zero && expr.kind != .Mem_Move && expr.kind != .Unaligned_Store && expr.kind != .Atomic && expr.kind != .Overflow_Op && expr.kind != .Syscall && expr.kind != .Reserve_Soa && !(expr.kind == .Int_Literal && expr.type == types.VOID) {
 diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}
@@ -22437,6 +22680,15 @@ types.add_alias(&program.types, cd.name, tid)
 		union_states[i] = .Unresolved
 		if !layout_union(&layout_env, i) {
 			valid = false
+		}
+	}
+	// Rebuild any SOA types synthesized while their element struct was incomplete.
+	for soa_id_rb in 0 ..< len(program.types.infos) {
+		if program.types.infos[soa_id_rb].kind == .Soa {
+			soa_struct_rb := program.types.infos[soa_id_rb].struct_index
+			if soa_struct_rb >= 0 && soa_struct_rb < len(program.types.structs) && !program.types.structs[soa_struct_rb].complete {
+				types.soa_rebuild_fields(&program.types, types.ID(soa_id_rb))
+			}
 		}
 	}
 	// Second-chance array-length consts and aliases now that layouts exist
