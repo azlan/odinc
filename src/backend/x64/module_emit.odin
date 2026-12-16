@@ -11758,7 +11758,7 @@ case .Complex_Construct:
 			return
 		}
 		if expr.binary_op == .In || expr.binary_op == .Not_In {
-			if types.kind_of(&p.m.program.types, expr.right.type) == .Map {
+			if is_map_expr_type(&p.m.program.types, expr.right.type) {
 				swapped_in := expr^
 				swapped_in.left = expr.right
 				swapped_in.right = expr.left
@@ -12451,10 +12451,17 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 		append(&rets, checked.Return_Info{type = err_type_mk, local = -1})
 		buf_off := alloc_temp(p, return_buffer_size(tt, rets[:]))
 		err_temp_mk := emit_make_expr(p, call)
-		lea_r64_m64(e, .RCX, .RBP, -i32(buf_off))
-		emit_copy_bytes(e, types.size_of(tt, call.type))
 		cursor := 0
-		return_slot_offset(tt, call.type, &cursor)
+		val_slot_mk := return_slot_offset(tt, call.type, &cursor)
+		mk_kind := types.kind_of(tt, call.type)
+		if mk_kind == .Pointer || mk_kind == .Multi_Pointer || mk_kind == .Rawptr {
+			// emit_make_expr leaves the pointer value itself in RAX for
+			// these result kinds (aggregates leave their header address).
+			emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot_mk))
+		} else {
+			lea_r64_m64(e, .RCX, .RBP, -i32(buf_off))
+			emit_copy_bytes(e, types.size_of(tt, call.type))
+		}
 		err_slot := return_slot_offset(tt, err_type_mk, &cursor)
 		emit_load_value_from_rbp(p, err_type_mk, -i32(err_temp_mk))
 		emit_store_value_at_rbp(p, err_type_mk, -i32(buf_off) + i32(err_slot))
@@ -16088,6 +16095,9 @@ collect_map_op_needs_expr :: proc(e: ^checked.Expr, tt: ^types.Table, needs: ^Ma
 		} else {
 			needs.lookup = true
 		}
+	}
+	if e.kind == .Binary && (e.binary_op == .In || e.binary_op == .Not_In) && reach_tid_is_map(tt, e.right.type) {
+		needs.lookup = true
 	}
 	if e.kind == .Map_Literal {
 		needs.set = true
