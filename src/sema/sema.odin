@@ -942,6 +942,40 @@ type_is_comparable_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: int) -
 }
 
 @(private)
+type_is_simple_compare_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: int, allow_float: bool) -> bool {
+	if depth > 16 {
+		return true
+	}
+	tid := tid_in
+	for types.is_distinct(tt, tid) {
+		tid = types.elem_of(tt, tid)
+	}
+	if types.is_enum(tt, tid) {
+		return true
+	}
+	k := types.kind_of(tt, tid)
+	if types.is_integer_kind(k) {
+		return true
+	}
+	#partial switch k {
+	case .Bool, .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .Typeid, .Bit_Set:
+		return true
+	case .F16, .F32, .F64, .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256:
+		return allow_float
+	case .Array, .Simd:
+		return type_is_simple_compare_rec(tt, types.elem_of(tt, tid), depth + 1, allow_float)
+	case .Struct:
+		for fld_s in types.struct_data(tt, tid).fields {
+			if !type_is_simple_compare_rec(tt, fld_s.type, depth + 1, allow_float) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@(private)
 type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> bool {
 	tid := tid_in
 	for types.is_distinct(tt, tid) {
@@ -988,7 +1022,8 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 	case "type_is_indexable": return k == .Array || k == .Slice || k == .String || k == .Dynamic || k == .Pointer || k == .Multi_Pointer
 	case "type_is_sliceable": return k == .Array || k == .Slice || k == .String || k == .Dynamic
 	case "type_is_comparable": return type_is_comparable_rec(tt, tid_in, 0)
-	case "type_is_simple_compare", "type_is_nearly_simple_compare": return k != .Union && k != .Map && k != .Any && k != .Context
+	case "type_is_simple_compare": return type_is_simple_compare_rec(tt, tid_in, 0, false)
+	case "type_is_nearly_simple_compare": return type_is_simple_compare_rec(tt, tid_in, 0, true)
 	case "type_is_dereferenceable": return k == .Pointer || k == .Multi_Pointer || k == .Rawptr || k == .CString || k == .Slice || k == .String || k == .Dynamic
 	case "type_is_valid_map_key": return k != .Union && k != .Map && k != .Any && k != .Slice && k != .Dynamic && k != .Procedure && k != .Context
 	case "type_is_named": return false
@@ -5371,6 +5406,13 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		if at == types.STRING && resolved == types.CSTRING {
 			return true
 		}
+		// Pointer-family coercions (e.g. ^int argument for a rawptr param).
+		if resolved == types.RAWPTR && (types.kind_of(&c.program.types, at) == .Pointer || types.kind_of(&c.program.types, at) == .Multi_Pointer || types.kind_of(&c.program.types, at) == .CString) {
+			return true
+		}
+		if at == types.RAWPTR && (types.kind_of(&c.program.types, resolved) == .Pointer || types.kind_of(&c.program.types, resolved) == .Multi_Pointer || types.kind_of(&c.program.types, resolved) == .CString) {
+			return true
+		}
 		return false
 	}
 	at_base := at
@@ -5379,6 +5421,9 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 	}
 	#partial switch te.kind {
 	case .Pointer:
+		if at_base == types.RAWPTR {
+			return true
+		}
 		if types.kind_of(&c.program.types, at_base) != .Pointer {
 			return false
 		}
@@ -13145,7 +13190,10 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 		if left == nil {
 			return nil
 		}
-		if left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && left.kind != .Free && left.kind != .Append && !(left.kind == .Atomic && left.or_index == 6) {
+		is_map_index_or := left.kind == .Index && left.left != nil && types.kind_of(&c.program.types, left.left.type) == .Map
+		if is_map_index_or {
+			// fall through to multi-return handling below
+		} else if left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && left.kind != .Free && left.kind != .Append && !(left.kind == .Atomic && left.or_index == 6) {
 			if left.type == types.BOOL || is_b8_type(&c.program.types, left.type) {
 				if e.kind == .Or_Break && c.break_depth == 0 {
 					diag.add(c.diags, e.pos, "'or_break' is only allowed inside a loop or switch")
@@ -13255,7 +13303,8 @@ diag.add(c.diags, e.pos, "'or_return' error type %s is not returned by the enclo
 		if left == nil {
 			return nil
 		}
-		if left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && left.kind != .Append && !(left.kind == .Atomic && left.or_index == 6) {
+		is_map_index_oe := left.kind == .Index && left.left != nil && types.kind_of(&c.program.types, left.left.type) == .Map
+		if !is_map_index_oe && left.kind != .Call && left.kind != .Make && left.kind != .New_Alloc && left.kind != .Overflow_Op && left.kind != .Type_Assert && left.kind != .Append && !(left.kind == .Atomic && left.or_index == 6) {
 			diag.add(c.diags, e.pos, "'or_else' requires a procedure call")
 			return nil
 		}
@@ -13735,7 +13784,24 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 					}
 				}
-				if !tmpl.decl.variadic && (len(e.args) < required_params || len(e.args) > decl_value_params) {
+				// A multi-return call arg spreads into several params.
+				eff_args_gs := len(e.args)
+				for sa_gs in e.args {
+					if sa_gs.kind == .Call {
+						cn_gs := sa_gs.name
+						if cn_gs == "" && sa_gs.left != nil { cn_gs = sa_gs.left.name }
+						if cn_gs != "" {
+							if pi_gs := find_proc(c.program, cn_gs); pi_gs >= 0 {
+								rc_gs := len(c.program.procs[pi_gs].returns)
+								if rc_gs > 1 { eff_args_gs += rc_gs - 1 }
+							} else if ti_gs := find_generic_template(c, cn_gs); ti_gs >= 0 {
+								rc_gs := len(c.templates^[ti_gs].decl.returns)
+								if rc_gs > 1 { eff_args_gs += rc_gs - 1 }
+							}
+						}
+					}
+				}
+				if !tmpl.decl.variadic && (eff_args_gs < required_params || eff_args_gs > decl_value_params) {
 					continue
 				}
 				if tmpl.decl.variadic {
@@ -13859,7 +13925,11 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					} else {
 						saved_exp_gt := c.expected_type
 						if i < len(arg_expected_gt) { c.expected_type = arg_expected_gt[i] }
-						ca = check_expr(c, a, false)
+						if eff_args_gs > len(e.args) {
+							ca = check_expr_impl(c, a, false, true)
+						} else {
+							ca = check_expr(c, a, false)
+						}
 						c.expected_type = saved_exp_gt
 					}
 					if ca == nil {
@@ -14108,6 +14178,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 					}
 					infer_arg_type := checked_args[arg_cursor].type
+					if infer_arg_type == types.INVALID && checked_args[arg_cursor].kind == .Call && call_return_count(c, checked_args[arg_cursor]) > 1 {
+						infer_arg_type = call_return_type_at(c, checked_args[arg_cursor], 0)
+					}
 					if checked_args[arg_cursor].kind == .Spread && (types.kind_of(&c.program.types, infer_arg_type) == .Slice || types.kind_of(&c.program.types, infer_arg_type) == .Dynamic) {
 						infer_arg_type = types.elem_of(&c.program.types, infer_arg_type)
 					}
@@ -15544,6 +15617,24 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.bool_value = res_ti
 				return out
 			}
+		}
+		if callee_index < 0 && call_cb == "type_hasher_proc" && len(e.args) == 1 {
+			scratch_thp: diag.List
+			tid_thp, tid_thp_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_thp, "type_hasher_proc")
+			diag.destroy(&scratch_thp)
+			if tid_thp_ok {
+				out := new_expr(c)
+				out.kind = .Proc_Value
+				out.callee = -3
+				out.or_index = int(tid_thp)
+				out.pos = e.pos
+				thp_params := [2]types.ID{types.RAWPTR, types.U64}
+				thp_rets := [1]types.ID{types.U64}
+				out.type = types.add_proc_type(&c.program.types, thp_params[:], thp_rets[:], false, true, types.INVALID, -1, nil)
+				return out
+			}
+			diag.add(c.diags, e.pos, "cannot infer type argument for 'type_hasher_proc'")
+			return nil
 		}
 		if callee_index < 0 && call_cb == "has_target_feature" && len(e.args) == 1 {
 			feat_ce: string
@@ -17361,6 +17452,9 @@ call_return_count :: proc(c: ^Checker, e: ^checked.Expr) -> int {
 	if e.kind == .Append {
 		return 2
 	}
+	if e.kind == .Index && e.left != nil && types.kind_of(&c.program.types, e.left.type) == .Map {
+		return 2
+	}
 	if e.kind != .Call {
 		return 1
 	}
@@ -17373,6 +17467,9 @@ call_return_count :: proc(c: ^Checker, e: ^checked.Expr) -> int {
 @(private)
 call_return_type_at :: proc(c: ^Checker, e: ^checked.Expr, index: int) -> types.ID {
 	if e.kind == .Address_Of && e.or_index == 1 {
+		return e.type if index == 0 else types.BOOL
+	}
+	if e.kind == .Index && e.left != nil && types.kind_of(&c.program.types, e.left.type) == .Map {
 		return e.type if index == 0 else types.BOOL
 	}
 	if e.kind == .Append {
