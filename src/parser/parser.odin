@@ -5385,6 +5385,12 @@ parse_comma_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, b
 		append(&exprs, expr)
 		if peek(p).kind == .Comma {
 			advance(p)
+			// Trailing comma before a terminator (e.g. `return x, }` in a
+			// when-branch) ends the list.
+			nk := peek(p).kind
+			if nk == .RBrace || nk == .Semicolon || nk == .EOF || nk == .RParen || nk == .RBracket {
+				break
+			}
 			continue
 		}
 		break
@@ -7482,6 +7488,19 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.args = args
 		}
 		return node, true
+
+	case .Kw_Union, .Kw_Enum, .Kw_Distinct:
+		{
+			te_u, te_u_ok := parse_type_expr(p, file)
+			if !te_u_ok {
+				return nil, false
+			}
+			type_node_u := alloc_expr(p)
+			type_node_u.kind = .Int_Literal
+			type_node_u.pos = te_u.pos
+			type_node_u.type_expr = te_u
+			return type_node_u, true
+		}
 
 	case .Kw_Struct:
 		{

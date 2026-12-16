@@ -815,13 +815,78 @@ const_may_be_type_alias :: proc(e: ^ast.Expr) -> bool {
 			}
 		}
 		cb := call_base_name(e.name)
+		if cb == "" && e.left != nil {
+			cb = call_base_name(e.left.name)
+		}
 		switch cb {
-		case "type_integer_to_unsigned", "type_unsigned_to_integer", "type_base_type", "type_core_type", "type_bit_set_elem_type", "type_elem_type":
+		case "type_integer_to_unsigned", "type_unsigned_to_integer", "type_base_type", "type_core_type", "type_bit_set_elem_type", "type_elem_type", "type_merge":
 			return true
 		}
 		return false
 	}
 	return false
+}
+
+@(private)
+merged_union_type :: proc(tt: ^types.Table, u_id, v_id: types.ID, diags: ^diag.List, pos: int) -> (types.ID, bool) {
+	u_base := u_id
+	for types.is_distinct(tt, u_base) {
+		u_base = types.elem_of(tt, u_base)
+	}
+	v_base := v_id
+	for types.is_distinct(tt, v_base) {
+		v_base = types.elem_of(tt, v_base)
+	}
+	if types.kind_of(tt, u_base) != .Union {
+		diag.add(diags, pos, "Expected a union type for 'type_merge', got %s", type_name(tt, u_id))
+		return types.INVALID, false
+	}
+	if types.kind_of(tt, v_base) != .Union {
+		diag.add(diags, pos, "Expected a union type for 'type_merge', got %s", type_name(tt, v_id))
+		return types.INVALID, false
+	}
+	ud1 := types.union_data(tt, u_base)
+	ud2 := types.union_data(tt, v_base)
+	if ud1.no_nil != ud2.no_nil || ud1.shared_nil != ud2.shared_nil {
+		diag.add(diags, pos, "Union kinds must match for 'type_merge'")
+		return types.INVALID, false
+	}
+	if u_base == v_base {
+		return u_base, true
+	}
+	merged_name := fmt.aprintf("type_merge(%s, %s)", types.name_of(tt, u_base), types.name_of(tt, v_base))
+	id := types.find_named(tt, merged_name)
+	if id == types.INVALID {
+		id = types.add_union_placeholder(tt, merged_name)
+	}
+	data := types.union_data(tt, id)
+	max_size := 0
+	max_align := 1
+	for si_tm in 0 ..< 2 {
+		src_data := ud1 if si_tm == 0 else ud2
+		for vt in src_data.variants {
+			found_vt := false
+			for existing_vt in data.variants {
+				if existing_vt == vt {
+					found_vt = true
+					break
+				}
+			}
+			if !found_vt {
+				append(&data.variants, vt)
+			}
+			vsz := types.size_of(tt, vt)
+			valign := types.align_of(tt, vt)
+			if vsz > max_size {
+				max_size = vsz
+			}
+			if valign > max_align {
+				max_align = valign
+			}
+		}
+	}
+	types.finalize_union_layout(tt, id, max_size, max_align, ud1.no_nil, ud1.shared_nil)
+	return id, true
 }
 
 const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.List, env: ^Const_Env = nil) -> (types.ID, bool) {
@@ -876,6 +941,14 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 			callee_name_ct = e.left.name
 		}
 		cb_ct := call_base_name(callee_name_ct)
+		if cb_ct == "type_merge" && len(e.args) == 2 {
+			u_tm, u_tm_ok := resolve_type_arg(tt, e.args[0], diags, "type_merge")
+			v_tm, v_tm_ok := resolve_type_arg(tt, e.args[1], diags, "type_merge")
+			if !u_tm_ok || !v_tm_ok || u_tm == types.INVALID || v_tm == types.INVALID {
+				return types.INVALID, false
+			}
+			return merged_union_type(tt, u_tm, v_tm, diags, e.pos)
+		}
 		if cb_ct == "type_integer_to_unsigned" || cb_ct == "type_unsigned_to_integer" || cb_ct == "type_base_type" || cb_ct == "type_core_type" || cb_ct == "type_bit_set_elem_type" || cb_ct == "type_elem_type" {
 			if tid_cb, ok_cb := resolve_type_arg(tt, e, diags, "type alias"); ok_cb && tid_cb != types.INVALID {
 				return tid_cb, true
@@ -2920,6 +2993,18 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					return Const_Value{type = types.INT, int_value = u64(len(av_ln.string_bytes))}, true
 				}
 			}
+		}
+		if ce_cb == "type_merge" && len(e.args) == 2 {
+			u_tm2, u_tm_ok2 := resolve_type_arg(env.tt, e.args[0], env.diags, "type_merge")
+			v_tm2, v_tm_ok2 := resolve_type_arg(env.tt, e.args[1], env.diags, "type_merge")
+			if !u_tm_ok2 || !v_tm_ok2 || u_tm2 == types.INVALID || v_tm2 == types.INVALID {
+				return {}, false
+			}
+			merged_tm2, merged_ok_tm2 := merged_union_type(env.tt, u_tm2, v_tm2, env.diags, e.pos)
+			if !merged_ok_tm2 {
+				return {}, false
+			}
+			return Const_Value{type = types.TYPEID, int_value = u64(merged_tm2)}, true
 		}
 		if ce_cb == "type_of" && len(e.args) == 1 {
 			tid_to, tid_to_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_of")
@@ -5743,6 +5828,19 @@ same_pkg_base_name :: proc(a, b: string) -> bool #no_bounds_check {
 	return true
 }
 
+@(private)
+named_param_matches :: proc(local_name, aname: string) -> bool {
+	if local_name == aname {
+		return true
+	}
+	for i := len(local_name) - 1; i >= 0; i -= 1 {
+		if local_name[i] == '$' {
+			return local_name[i + 1:] == aname
+		}
+	}
+	return false
+}
+
 call_base_name :: proc(name: string) -> string #no_bounds_check {
 	for i := len(name) - 1; i >= 0; i -= 1 {
 		if name[i] == '$' {
@@ -7608,7 +7706,7 @@ diag.add(c.diags, e.pos, "expression of type %s is not callable", type_name(&c.p
 			if aname != "" {
 				found := -1
 				for pi in 0 ..< len(pd.params) {
-					if pi < len(pd.param_names) && pd.param_names[pi] == aname {
+					if pi < len(pd.param_names) && named_param_matches(pd.param_names[pi], aname) {
 						found = pi
 						break
 					}
@@ -7759,7 +7857,7 @@ diag.add(c.diags, e.pos, "procedure expects %d argument(s), got %d", len(pd.para
 		target := -1
 		if aname != "" {
 			for pi in 0 ..< len(pd.params) {
-				if pi < len(pd.param_names) && pd.param_names[pi] == aname {
+				if pi < len(pd.param_names) && named_param_matches(pd.param_names[pi], aname) {
 					target = pi
 					break
 				}
@@ -8189,6 +8287,19 @@ generic_int_type :: proc(tt: ^types.Table, constraint: string) -> types.ID {
 
 @(private)
 eval_generic_value_arg :: proc(tt: ^types.Table, ta: ^ast.Type_Expr, diags: ^diag.List) -> (val: int, at: types.ID, ok: bool) {
+	if ta.kind == .Polymorphic {
+		if iv, ok_i := types.lookup_int_subst(tt, ta.name); ok_i {
+			return iv, types.INT, true
+		}
+		dbuf_p := make([]u8, 1 + len(ta.name))
+		dbuf_p[0] = '$'
+		copy(dbuf_p[1:], ta.name)
+		iv2, ok_i2 := types.lookup_int_subst(tt, string(dbuf_p))
+		delete(dbuf_p)
+		if ok_i2 {
+			return iv2, types.INT, true
+		}
+	}
 	if ta.kind == .Named {
 		name := ta.name
 		if iv, ok_i := types.lookup_int_subst(tt, name); ok_i {
@@ -17478,7 +17589,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				if ak == .Pointer && arg.kind == .Local && arg.local >= 0 && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref {
 					pte := types.elem_of(&c.program.types, arg.type)
 					pk := types.kind_of(&c.program.types, pte)
-					if pk == .Slice || pk == .Dynamic || pk == .String || pk == .Map || (pk == .Soa && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, pte)).soa_kind == 3) {
+					if pk == .Slice || pk == .Dynamic || pk == .String || pk == .CString || pk == .Map || (pk == .Soa && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, pte)).soa_kind == 3) {
 						arg_deref := new_expr(c)
 						arg_deref.kind = .Deref
 						arg_deref.pos = arg.pos
@@ -17488,7 +17599,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 						ak = pk
 					}
 				}
-				ok_arg = ak == .Slice || ak == .Dynamic || ak == .String || ak == .Map || (ak == .Soa && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type)).soa_kind == 3)
+				ok_arg = ak == .Slice || ak == .Dynamic || ak == .String || ak == .CString || ak == .Map || (ak == .Soa && types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type)).soa_kind == 3)
 			} else {
 				ok_arg = ak == .Pointer || ak == .Multi_Pointer
 			}
@@ -19579,7 +19690,7 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 			if aname != "" {
 				found := -1
 				for pi in 0 ..< param_count {
-					if callee.locals[pi].name == aname {
+					if named_param_matches(callee.locals[pi].name, aname) {
 						found = pi
 						break
 					}

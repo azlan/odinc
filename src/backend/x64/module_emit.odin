@@ -8450,7 +8450,7 @@ emit_free_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	mov_m64_r64(e, .RBP, -i32(zero_temp), .R10)
 	done_l := new_label(p)
 	invoke_l := new_label(p)
-	if arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr {
+	if arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString {
 		emit_expr(p, expr.left)
 		ptr_temp := alloc_temp(p, 8)
 		mov_m64_r64(e, .RBP, -i32(ptr_temp), .RAX)
