@@ -505,6 +505,59 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			inner_mt.mat_row_major = text_of(file, simd_tok) == "row_major"
 			return inner_mt, true
 		}
+		if text_of(file, simd_tok) == "soa" {
+			if _, lb_ok := expect(p, .LBracket); !lb_ok {
+				return nil, false
+			}
+			skind: u8 = 1
+			sn: int = 0
+			sn_name: string = ""
+			sn_expr: ^ast.Expr = nil
+			if peek(p).kind == .RBracket {
+				advance(p)
+				skind = 2
+			} else if peek(p).kind == .Ident && text_of(file, peek(p)) == "dynamic" {
+				advance(p)
+				if peek(p).kind == .Semicolon {
+					advance(p)
+					skind = 4
+					dv, dn, de, dok := parse_matrix_dim(p, file)
+					if !dok {
+						return nil, false
+					}
+					sn = dv
+					sn_name = dn
+					sn_expr = de
+				} else {
+					skind = 3
+				}
+				if _, rb_ok := expect(p, .RBracket); !rb_ok {
+					return nil, false
+				}
+			} else {
+				dv2, dn2, de2, dok2 := parse_matrix_dim(p, file)
+				if !dok2 {
+					return nil, false
+				}
+				sn = dv2
+				sn_name = dn2
+				sn_expr = de2
+				if _, rb_ok := expect(p, .RBracket); !rb_ok {
+					return nil, false
+				}
+			}
+			selem, selem_ok := parse_type_expr(p, file)
+			if !selem_ok {
+				return nil, false
+			}
+			node := new_type_expr(p, .Soa, tok.pos)
+			node.elem = selem
+			node.soa_kind = skind
+			node.array_len = sn
+			node.array_len_name = sn_name
+			node.array_len_expr = sn_expr
+			return node, true
+		}
 		if text_of(file, simd_tok) == "type" {
 			if peek(p).kind == .LParen {
 				advance(p)
@@ -1039,15 +1092,20 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		tok := advance(p)
 		if peek(p).kind == .Ident && text_of(file, peek(p)) == "dynamic" {
 			advance(p)
+			cap_v: int = 0
+			cap_name: string = ""
+			cap_expr: ^ast.Expr = nil
+			is_fixed_dyn := false
 			if peek(p).kind == .Semicolon {
 				advance(p)
-				// Fixed-capacity dynamic: [dynamic; N]T — length parsed for syntax; treated as [dynamic]T.
-				if peek(p).kind == .Int_Lit || peek(p).kind == .Ident || peek(p).kind == .Dollar {
-					if peek(p).kind == .Dollar {
-						advance(p)
-					}
-					advance(p)
+				is_fixed_dyn = true
+				cv, cn, ce, cok := parse_matrix_dim(p, file)
+				if !cok {
+					return nil, false
 				}
+				cap_v = cv
+				cap_name = cn
+				cap_expr = ce
 			}
 			if _, close_ok := expect(p, .RBracket); !close_ok {
 				return nil, false
@@ -1058,6 +1116,10 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			}
 			node := new_type_expr(p, .Dynamic, tok.pos)
 			node.elem = elem
+			node.dyn_fixed = is_fixed_dyn
+			node.array_len = cap_v
+			node.array_len_name = cap_name
+			node.array_len_expr = cap_expr
 			return node, true
 		}
 		if peek(p).kind == .Caret {
@@ -2345,6 +2407,12 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 			advance(p)
 			is_subtype_field = true
 		}
+		is_soa_split_field := false
+		for peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "soa_split" {
+			advance(p)
+			advance(p)
+			is_soa_split_field = true
+		}
 		skip_directives(p, file)
 		using_field := false
 		if peek(p).kind == .Kw_Using {
@@ -2384,6 +2452,9 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 				return nil, 0, false
 			}
 			field_tag = string(tag_bytes)
+		}
+		if is_soa_split_field && field_tag == "" {
+			field_tag = "soa_split"
 		}
 		for nt in names {
 			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, tag = field_tag, type_expr = te, is_using = using_field, is_subtype = is_subtype_field})
@@ -7676,6 +7747,34 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 					node.arg_names[0] = "keyed"
 				}
 				return node, true
+			}
+			if dir_name == "soa" {
+				te_soa, te_soa_ok := parse_type_expr(p, file)
+				if !te_soa_ok {
+					return nil, false
+				}
+				if peek(p).kind != .LBrace {
+					type_node := alloc_expr(p)
+					type_node.kind = .Int_Literal
+					type_node.pos = te_soa.pos
+					type_node.type_expr = te_soa
+					return type_node, true
+				}
+				args_soa, keys_soa, has_keys_soa, args_soa_ok := parse_array_literal_args(p, file)
+				if !args_soa_ok {
+					return nil, false
+				}
+				node_soa := alloc_expr(p)
+				node_soa.kind = .Array_Literal
+				node_soa.pos = start_tok.pos
+				node_soa.type_expr = te_soa
+				node_soa.args = args_soa
+				node_soa.key_exprs = keys_soa
+				if has_keys_soa {
+					node_soa.arg_names = make([]string, 1)
+					node_soa.arg_names[0] = "keyed"
+				}
+				return node_soa, true
 			}
 			if dir_name == "row_major" || dir_name == "column_major" {
 				te_rm, te_rm_ok := parse_type_expr(p, file)
