@@ -271,6 +271,10 @@ Const_Env :: struct {
 	enum_member_values: map[string]u64,
 	enum_member_counts: map[string]int,
 	expected_type: types.ID,
+	ast_file: ^ast.File,
+	locals: map[string]Const_Value,
+	call_depth: int,
+	allow_proc_calls: bool,
 }
 
 @(private)
@@ -587,6 +591,17 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 	}
 	if named_id := types.find_named(tt, name); named_id != types.INVALID {
 		return named_id, true
+	}
+	// Imported polymorphic type names are mangled (__pkg15$E) while
+	// substitutions are registered under the plain poly name (E).
+	if idx_dollar_tid := strings.index_byte(name, '$'); idx_dollar_tid >= 0 {
+		seg_tid := name[idx_dollar_tid + 1:]
+		if idx2_tid := strings.index_byte(seg_tid, '$'); idx2_tid >= 0 {
+			seg_tid = seg_tid[:idx2_tid]
+		}
+		if sid2, sok2 := types.lookup_subst(tt, seg_tid); sok2 {
+			return sid2, true
+		}
 	}
 	if len(name) > 2 && name[len(name) - 1] == 'e' {
 		c_prev := name[len(name) - 2]
@@ -1530,6 +1545,239 @@ hash_directive_const_bytes :: proc(env: ^Const_Env, e: ^ast.Expr) -> ([]u8, bool
 	return nil, false
 }
 
+@(private)
+const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const_Value, returned: bool, ok: bool) {
+	for stmt in stmts {
+		if stmt == nil {
+			continue
+		}
+		#partial switch stmt.kind {
+		case .Var_Decl:
+			if len(stmt.names) > 1 {
+				if len(stmt.exprs) != len(stmt.names) {
+					return {}, false, false
+				}
+				for nexpr, ni in stmt.exprs {
+					nv, nv_ok := const_eval_expr(env, nexpr, false)
+					if !nv_ok {
+						return {}, false, false
+					}
+					env.locals[stmt.names[ni]] = nv
+				}
+			} else {
+				decl_name := stmt.name
+				if len(stmt.names) == 1 {
+					decl_name = stmt.names[0]
+				}
+				if decl_name == "" || stmt.expr == nil {
+					if decl_name != "" {
+						env.locals[decl_name] = Const_Value{type = types.INT}
+					}
+					continue
+				}
+				nv2, nv2_ok := const_eval_expr(env, stmt.expr, false)
+				if !nv2_ok {
+					return {}, false, false
+				}
+				env.locals[decl_name] = nv2
+			}
+		case .Assign:
+			if stmt.lhs == nil || stmt.lhs.kind != .Ident || stmt.expr == nil {
+				return {}, false, false
+			}
+			nv3, nv3_ok := const_eval_expr(env, stmt.expr, false)
+			if !nv3_ok {
+				return {}, false, false
+			}
+			env.locals[stmt.lhs.name] = nv3
+		case .If, .When:
+			if stmt.init != nil {
+				iv_init, iret_init, init_ok := const_exec_stmts(env, []^ast.Stmt{stmt.init})
+				if iret_init {
+					return iv_init, true, true
+				}
+				if !init_ok {
+					return {}, false, false
+				}
+			}
+			cv_if, cv_if_ok := const_eval_expr(env, stmt.cond, false)
+			if !cv_if_ok || cv_if.type != types.BOOL {
+				return {}, false, false
+			}
+			branch_if := stmt.body if cv_if.bool_value else stmt.else_body
+			rv_if, rret_if, rok_if := const_exec_stmts(env, branch_if)
+			if !rok_if {
+				return {}, false, false
+			}
+			if rret_if {
+				return rv_if, true, true
+			}
+		case .Block:
+			rv_b, rret_b, rok_b := const_exec_stmts(env, stmt.body)
+			if !rok_b {
+				return {}, false, false
+			}
+			if rret_b {
+				return rv_b, true, true
+			}
+		case .Return:
+			if stmt.exprs != nil && len(stmt.exprs) > 0 {
+				rv_r, rv_r_ok := const_eval_expr(env, stmt.exprs[0], false)
+				if !rv_r_ok {
+					return {}, false, false
+				}
+				return rv_r, true, true
+			}
+			if stmt.expr != nil {
+				rv_r2, rv_r2_ok := const_eval_expr(env, stmt.expr, false)
+				if !rv_r2_ok {
+					return {}, false, false
+				}
+				return rv_r2, true, true
+			}
+			return Const_Value{type = types.INT}, true, true
+		case .Expr:
+			if stmt.expr != nil {
+				_, _ = const_eval_expr(env, stmt.expr, false)
+			}
+		case .Using:
+			continue
+		case:
+			return {}, false, false
+		}
+	}
+	return {}, false, true
+}
+
+@(private)
+// Evaluate a call to a plain (non-generic, non-foreign) procedure by
+// interpreting its body with constant arguments. This mirrors Odin's
+// compile-time procedure call evaluation (used e.g. by math.inf_f64
+// in global slice initializers). Failures are silent: probing
+// contexts must not leak diagnostics, and enclosing contexts report
+// non-constant expressions themselves.
+const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
+	if !env.allow_proc_calls || env.ast_file == nil || env.call_depth >= 32 {
+		return {}, false
+	}
+	callee_pc := e.name
+	if callee_pc == "" && e.left != nil {
+		callee_pc = e.left.name
+	}
+	if callee_pc == "" {
+		return {}, false
+	}
+	apd_pc: ^ast.Proc = nil
+	for &cand_pc in env.ast_file.procs {
+		if cand_pc.name == callee_pc {
+			apd_pc = &cand_pc
+			break
+		}
+	}
+	if apd_pc == nil {
+		base_pc := call_base_name(callee_pc)
+		for &cand_pc2 in env.ast_file.procs {
+			if call_base_name(cand_pc2.name) == base_pc && len(cand_pc2.poly_names) == 0 {
+				apd_pc = &cand_pc2
+				break
+			}
+		}
+	}
+	if apd_pc == nil || apd_pc.is_foreign || !apd_pc.contextless || len(apd_pc.poly_names) > 0 || len(apd_pc.enclosing_poly_names) > 0 {
+		return {}, false
+	}
+	saved_nd_pc := len(env.diags.items)
+	defer resize(&env.diags.items, saved_nd_pc)
+	if env.locals == nil {
+		env.locals = make(map[string]Const_Value)
+	}
+	saved_locals_pc := make(map[string]Const_Value, len(env.locals))
+	for lk_pc, lv_pc in env.locals {
+		saved_locals_pc[lk_pc] = lv_pc
+	}
+	defer {
+		clear(&env.locals)
+		for lk2_pc, lv2_pc in saved_locals_pc {
+			env.locals[lk2_pc] = lv2_pc
+		}
+		delete(saved_locals_pc)
+	}
+	// Evaluate arguments in the caller scope before binding params.
+	arg_vals_pc := make([]Const_Value, len(e.args))
+	defer delete(arg_vals_pc)
+	arg_ok_pc := make([]bool, len(e.args))
+	defer delete(arg_ok_pc)
+	for av_e_pc, av_i_pc in e.args {
+		av_v_pc, av_ok_pc := const_eval_expr(env, av_e_pc, false)
+		arg_vals_pc[av_i_pc] = av_v_pc
+		arg_ok_pc[av_i_pc] = av_ok_pc
+	}
+	param_arg_pc := make([]int, len(apd_pc.params))
+	defer delete(param_arg_pc)
+	for pi_pc in 0 ..< len(param_arg_pc) {
+		param_arg_pc[pi_pc] = -1
+	}
+	pos_cursor_pc := 0
+	for ai_pc in 0 ..< len(e.args) {
+		an_pc := ""
+		if ai_pc < len(e.arg_names) {
+			an_pc = e.arg_names[ai_pc]
+		}
+		if an_pc != "" {
+			for prm_pc, pi2_pc in apd_pc.params {
+				if prm_pc.name == an_pc {
+					param_arg_pc[pi2_pc] = ai_pc
+					break
+				}
+			}
+		} else {
+			for pos_cursor_pc < len(apd_pc.params) && param_arg_pc[pos_cursor_pc] >= 0 {
+				pos_cursor_pc += 1
+			}
+			if pos_cursor_pc < len(apd_pc.params) {
+				// Skip $-poly and variadic params positionally.
+				for pos_cursor_pc < len(apd_pc.params) && (len(apd_pc.params[pos_cursor_pc].name) > 0 && apd_pc.params[pos_cursor_pc].name[0] == '$') {
+					pos_cursor_pc += 1
+				}
+				if pos_cursor_pc < len(apd_pc.params) {
+					param_arg_pc[pos_cursor_pc] = ai_pc
+					pos_cursor_pc += 1
+				}
+			}
+		}
+	}
+	env.call_depth += 1
+	defer env.call_depth -= 1
+	for prm_pc2, pi3_pc in apd_pc.params {
+		if prm_pc2.name == "" || prm_pc2.name == "context" || (len(prm_pc2.name) > 0 && prm_pc2.name[0] == '$') {
+			continue
+		}
+		if prm_pc2.variadic {
+			return {}, false
+		}
+		ai3_pc := param_arg_pc[pi3_pc]
+		if ai3_pc >= 0 {
+			if !arg_ok_pc[ai3_pc] {
+				return {}, false
+			}
+			env.locals[prm_pc2.name] = arg_vals_pc[ai3_pc]
+		} else if prm_pc2.default_expr != nil {
+			dv_pc, dv_ok_pc := const_eval_expr(env, prm_pc2.default_expr, false)
+			if !dv_ok_pc {
+				return {}, false
+			}
+			env.locals[prm_pc2.name] = dv_pc
+		} else {
+			return {}, false
+		}
+	}
+	rv_pc, rret_pc, rok_pc := const_exec_stmts(env, apd_pc.body)
+	if !rok_pc || !rret_pc {
+		return {}, false
+	}
+	return rv_pc, true
+}
+
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	if e.kind == .Set_Literal && env.expected_type != types.INVALID {
 		ek_sl := types.kind_of(env.tt, env.expected_type)
@@ -1584,6 +1832,11 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		return {}, false
 
 	case .Ident:
+		if env.locals != nil {
+			if lv_loc, lv_loc_ok := env.locals[e.name]; lv_loc_ok {
+				return lv_loc, true
+			}
+		}
 		{
 			if cval_bstr, ok_bstr := make_builtin_string_const(env, e.name, e.pos); ok_bstr {
 				return cval_bstr, true
@@ -2870,6 +3123,88 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			// evaluation) must not leak this diagnostic; legitimate
 			// uses are diagnosed by the enclosing const context.
 			return {}, false
+		}
+		if (ce_cb == "count_ones" || ce_cb == "count_zeros" || ce_cb == "count_leading_zeros" || ce_cb == "count_trailing_zeros") && len(e.args) == 1 {
+			av_cnt, av_cnt_ok := const_eval_expr(env, e.args[0], false)
+			if !av_cnt_ok {
+				if cv_cnt, cv_cnt_ok := cheap_const_u64(env, e.args[0], 0); cv_cnt_ok {
+					av_cnt = Const_Value{type = types.INT, int_value = cv_cnt}
+					av_cnt_ok = true
+				}
+			}
+			if av_cnt_ok && types.is_integer(env.tt, av_cnt.type) {
+				bw_cnt := types.size_of(env.tt, av_cnt.type) * 8
+				if bw_cnt <= 0 { bw_cnt = 64 }
+				lo_cnt := av_cnt.int_value
+				hi_cnt := av_cnt.int_hi
+				if bw_cnt < 64 {
+					mask_cnt := (u64(1) << uint(bw_cnt)) - 1
+					lo_cnt &= mask_cnt
+					hi_cnt = 0
+				}
+				pop64 :: proc(v: u64) -> u64 {
+					r: u64 = 0
+					vv := v
+					for vv != 0 {
+						vv &= vv - 1
+						r += 1
+					}
+					return r
+				}
+				res_cnt: u64 = 0
+				if ce_cb == "count_ones" {
+					res_cnt = pop64(lo_cnt) + pop64(hi_cnt)
+				} else if ce_cb == "count_zeros" {
+					res_cnt = u64(bw_cnt) - (pop64(lo_cnt) + pop64(hi_cnt))
+				} else if ce_cb == "count_leading_zeros" {
+					if bw_cnt > 64 && hi_cnt != 0 {
+						lz_hi: u64 = 0
+						vv_hi := hi_cnt
+						for vv_hi != 0 && (vv_hi & (u64(1) << 63)) == 0 {
+							vv_hi <<= 1
+							lz_hi += 1
+						}
+						res_cnt = lz_hi
+					} else if lo_cnt != 0 || hi_cnt != 0 {
+						v_lz := lo_cnt
+						free_lz := bw_cnt
+						if bw_cnt > 64 {
+							v_lz = hi_cnt
+							free_lz = bw_cnt - 64
+						}
+						for (v_lz & (u64(1) << uint(free_lz - 1))) == 0 {
+							v_lz <<= 1
+							res_cnt += 1
+						}
+					} else {
+						res_cnt = u64(bw_cnt)
+					}
+				} else {
+					if hi_cnt != 0 || lo_cnt != 0 {
+						if hi_cnt != 0 {
+							v_tz := hi_cnt
+							for (v_tz & 1) == 0 {
+								v_tz >>= 1
+								res_cnt += 1
+							}
+							res_cnt += 64
+						} else {
+							v_tz2 := lo_cnt
+							for (v_tz2 & 1) == 0 {
+								v_tz2 >>= 1
+								res_cnt += 1
+							}
+						}
+					} else {
+						res_cnt = u64(bw_cnt)
+					}
+				}
+				return Const_Value{type = av_cnt.type, int_value = res_cnt, int_wide = res_cnt > 0x7fffffffffffffff}, true
+			}
+			return {}, false
+		}
+		if cv_pc, cv_pc_ok := const_eval_proc_call(env, e); cv_pc_ok {
+			return cv_pc, true
 		}
 		// Probing contexts (decls/array-length evaluation) use empty
 		// envs and must not leak this diagnostic; genuine const
@@ -5299,7 +5634,12 @@ type_expr_uses_poly :: proc(te: ^ast.Type_Expr, poly_names: []string) -> bool {
 		return false
 	}
 	if te.kind == .Polymorphic {
-		return true
+		for n in poly_names {
+			if n == te.name {
+				return true
+			}
+		}
+		return false
 	}
 	if te.kind == .Named {
 		for n in poly_names {
@@ -5309,10 +5649,18 @@ type_expr_uses_poly :: proc(te: ^ast.Type_Expr, poly_names: []string) -> bool {
 		}
 	}
 	if len(te.array_len_name) > 1 && te.array_len_name[0] == '$' {
-		return true
+		for n in poly_names {
+			if n == te.array_len_name[1:] {
+				return true
+			}
+		}
 	}
 	if len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
-		return true
+		for n in poly_names {
+			if n == te.bitset_underlying[1:] {
+				return true
+			}
+		}
 	}
 	for ta in te.type_args {
 		if type_expr_uses_poly(ta, poly_names) { return true }
@@ -7846,6 +8194,37 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 				}
 			}
 		}
+		if (callee_name_e2 == "count_ones" || callee_name_e2 == "count_zeros" || callee_name_e2 == "count_leading_zeros" || callee_name_e2 == "count_trailing_zeros") && len(e.args) == 1 {
+			av_e2, av_e2_ok := eval_array_len_expr2(tt, e.args[0], consts)
+			if !av_e2_ok {
+				return 0, false
+			}
+			pop_e2: int = 0
+			for vv_e2 := u64(av_e2); vv_e2 != 0; {
+				vv_e2 &= vv_e2 - 1
+				pop_e2 += 1
+			}
+			if callee_name_e2 == "count_ones" { return pop_e2, true }
+			if callee_name_e2 == "count_zeros" { return 64 - pop_e2, true }
+			if callee_name_e2 == "count_leading_zeros" {
+				if av_e2 == 0 { return 64, true }
+				lz_e2: int = 0
+				vv2_e2 := u64(av_e2)
+				for (vv2_e2 & (u64(1) << 63)) == 0 {
+					vv2_e2 <<= 1
+					lz_e2 += 1
+				}
+				return lz_e2, true
+			}
+			if av_e2 == 0 { return 64, true }
+			tz_e2: int = 0
+			vv3_e2 := u64(av_e2)
+			for (vv3_e2 & 1) == 0 {
+				vv3_e2 >>= 1
+									tz_e2 += 1
+			}
+			return tz_e2, true
+		}
 		if (callee_name_e2 == "min" || callee_name_e2 == "max" || callee_name_e2 == "__builtin$min" || callee_name_e2 == "__builtin$max") && len(e.args) >= 1 {
 			mm_val, mm_ok := eval_array_len_expr2(tt, e.args[0], consts)
 			if !mm_ok {
@@ -9722,6 +10101,9 @@ cheap_const_u64 :: proc(env: ^Const_Env, e: ^ast.Expr, depth: int) -> (u64, bool
 		if env == nil {
 			return 0, false
 		}
+		if iv_ch, iv_ch_ok := types.lookup_int_subst(env.tt, e.name); iv_ch_ok {
+			return u64(iv_ch), true
+		}
 		if find_nested_override(env, e.name) != nil {
 			return 0, false
 		}
@@ -9740,6 +10122,37 @@ cheap_const_u64 :: proc(env: ^Const_Env, e: ^ast.Expr, depth: int) -> (u64, bool
 	case .Call:
 		if len(e.args) == 1 {
 			cb_ch := call_base_name(e.name)
+			if cb_ch == "count_ones" || cb_ch == "count_zeros" || cb_ch == "count_leading_zeros" || cb_ch == "count_trailing_zeros" {
+				av_ch2, av_ok_ch2 := cheap_const_u64(env, e.args[0], depth + 1)
+				if !av_ok_ch2 {
+					return 0, false
+				}
+				pop_ch := u64(0)
+				for vv_ch := av_ch2; vv_ch != 0; {
+					vv_ch &= vv_ch - 1
+					pop_ch += 1
+				}
+				if cb_ch == "count_ones" { return pop_ch, true }
+				if cb_ch == "count_zeros" { return 64 - pop_ch, true }
+				if cb_ch == "count_leading_zeros" {
+					if av_ch2 == 0 { return 64, true }
+					lz_ch: u64 = 0
+					vv2_ch := av_ch2
+					for (vv2_ch & (u64(1) << 63)) == 0 {
+						vv2_ch <<= 1
+						lz_ch += 1
+					}
+					return lz_ch, true
+				}
+				if av_ch2 == 0 { return 64, true }
+				tz_ch: u64 = 0
+				vv3_ch := av_ch2
+				for (vv3_ch & 1) == 0 {
+					vv3_ch >>= 1
+					tz_ch += 1
+				}
+				return tz_ch, true
+			}
 			if cb_ch == "constant_log2" || cb_ch == "log2" {
 				av_ch, av_ok_ch := cheap_const_u64(env, e.args[0], depth + 1)
 				if !av_ok_ch || av_ch == 0 {
@@ -10297,6 +10710,16 @@ simd_broadcast_coerce :: proc(c: ^Checker, ex: ^checked.Expr, simd_ty: types.ID)
 	elem_bc := types.elem_of(&c.program.types, simd_ty)
 	if elem_bc == types.INVALID {
 		return false
+	}
+	if ex.kind == .Int_Literal && types.is_float(&c.program.types, elem_bc) {
+		ex.kind = .Float_Literal
+		ex.type = elem_bc
+		ex.float_value = f64(i64(ex.int_value))
+		ex.int_value = 0
+		ex.int_hi = 0
+		ex.left = nil
+		ex.right = nil
+		ex.args = nil
 	}
 	if ex.kind == .Float_Literal && types.is_integer(&c.program.types, elem_bc) {
 		fv_bc := ex.float_value
@@ -11131,14 +11554,14 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		out.left = left
 		switch e.unary_op {
 		case .Complement:
-			is_simd_comp := types.is_simd(&c.program.types, left.type) && (types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.kind_of(&c.program.types, types.elem_of(&c.program.types, left.type)) == .Bool)
+			is_simd_comp := (types.is_simd(&c.program.types, left.type) || types.kind_of(&c.program.types, left.type) == .Array) && (types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.kind_of(&c.program.types, types.elem_of(&c.program.types, left.type)) == .Bool)
 			if !types.is_integer(&c.program.types, left.type) && types.kind_of(&c.program.types, left.type) != .Bit_Set && !is_simd_comp {
 				diag.add(c.diags, e.pos, "unary '~' requires an integer or bit_set operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
 			out.type = left.type
 		case .Neg:
-			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) && !(types.is_simd(&c.program.types, left.type) && (types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)))) {
+			if !types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !types.is_complex(&c.program.types, left.type) && !((types.is_simd(&c.program.types, left.type) || types.kind_of(&c.program.types, left.type) == .Array) && (types.is_float(&c.program.types, types.elem_of(&c.program.types, left.type)) || types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type)))) {
 				diag.add(c.diags, e.pos, "unary '-' requires an integer or float operand, got %s", type_name(&c.program.types, left.type))
 				return nil
 			}
@@ -11701,10 +12124,10 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 		}
 		// #simd op scalar broadcasts the scalar operand (Odin semantics).
 		#partial switch e.binary_op {
-		case .Add, .Sub, .Mul, .Quo, .And, .Or, .Xor, .AndNot, .Eq, .Ne:
-			if types.is_simd(&c.program.types, left.type) && left.type != right.type {
+		case .Add, .Sub, .Mul, .Quo, .Rem, .Mod, .And, .Or, .Xor, .AndNot, .Eq, .Ne:
+			if (types.is_simd(&c.program.types, left.type) || types.kind_of(&c.program.types, left.type) == .Array) && left.type != right.type {
 				simd_broadcast_coerce(c, right, left.type)
-			} else if types.is_simd(&c.program.types, right.type) && left.type != right.type {
+			} else if (types.is_simd(&c.program.types, right.type) || types.kind_of(&c.program.types, right.type) == .Array) && left.type != right.type {
 				simd_broadcast_coerce(c, left, right.type)
 			}
 		}
@@ -11728,10 +12151,12 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			is_complex_op := types.is_complex(&c.program.types, left.type) && left.type == right.type
 			simd_elem := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
 			is_simd_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && (types.is_float(&c.program.types, simd_elem) || (e.binary_op != .Quo && types.is_integer(&c.program.types, simd_elem)))
+			arr_elem_ao := types.elem_of(&c.program.types, left.type) if types.kind_of(&c.program.types, left.type) == .Array else types.INVALID
+			is_array_op := types.kind_of(&c.program.types, left.type) == .Array && left.type == right.type && (types.is_float(&c.program.types, arr_elem_ao) || types.is_integer(&c.program.types, arr_elem_ao))
 			is_ptr_diff := e.binary_op == .Sub && (types.kind_of(&c.program.types, left.type) == .Pointer || types.kind_of(&c.program.types, left.type) == .Multi_Pointer) && left.type == right.type
 			if is_ptr_diff {
 				out.type = types.INT
-			} else if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op && !is_simd_op && !is_bitset_add) {
+			} else if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_string_add && !is_complex_op && !is_simd_op && !is_array_op && !is_bitset_add) {
 diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -11746,7 +12171,8 @@ diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float ope
 			}
 			out.type = left.type
 		case .Mod:
-			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type)) {
+			is_array_mod := types.kind_of(&c.program.types, left.type) == .Array && left.type == right.type && types.is_integer(&c.program.types, types.elem_of(&c.program.types, left.type))
+			if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && !is_array_mod) {
 				diag.add(c.diags, e.pos, "operator requires matching numeric operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -11756,7 +12182,9 @@ diag.add(c.diags, e.pos, "operator requires 'int' operands or matching float ope
 			is_bitset_op := types.kind_of(&c.program.types, left.type) == .Bit_Set && left.type == right.type && e.binary_op != .Rem
 			simd_elem2 := types.elem_of(&c.program.types, left.type) if types.is_simd(&c.program.types, left.type) else types.INVALID
 			is_simd_bit_op := types.is_simd(&c.program.types, left.type) && left.type == right.type && e.binary_op != .Rem && (types.is_integer(&c.program.types, simd_elem2) || (types.kind_of(&c.program.types, simd_elem2) == .Bool && (e.binary_op == .And || e.binary_op == .Or)))
-			if !is_bool_bit_op && !is_bitset_op && !is_simd_bit_op && (left.type != right.type || !types.is_integer(&c.program.types, left.type)) {
+			arr_elem_bit := types.elem_of(&c.program.types, left.type) if types.kind_of(&c.program.types, left.type) == .Array else types.INVALID
+			is_array_bit_op := types.kind_of(&c.program.types, left.type) == .Array && left.type == right.type && ((e.binary_op == .Rem && types.is_integer(&c.program.types, arr_elem_bit)) || (e.binary_op != .Rem && (types.is_integer(&c.program.types, arr_elem_bit) || (types.kind_of(&c.program.types, arr_elem_bit) == .Bool && (e.binary_op == .And || e.binary_op == .Or)))))
+			if !is_bool_bit_op && !is_bitset_op && !is_simd_bit_op && !is_array_bit_op && (left.type != right.type || !types.is_integer(&c.program.types, left.type)) {
 diag.add(c.diags, e.pos, "operator requires 'int' operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 				return nil
 			}
@@ -11906,7 +12334,7 @@ diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.p
 				if left.type != right.type && left_kind == .Procedure && types.kind_of(&c.program.types, right.type) == .Procedure {
 					coerce_expr(c, right, left.type)
 				}
-				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && (left_kind != .F16 && left_kind != .F32 && left_kind != .F64) && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256) {
+				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && (left_kind != .F16 && left_kind != .F32 && left_kind != .F64) && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Array && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256) {
 diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
 				}
@@ -14187,9 +14615,18 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					skip_infer_lit := false
 					arg_is_lit_ternary := checked_args[arg_cursor].kind == .Ternary && checked_args[arg_cursor].right != nil && checked_args[arg_cursor].low != nil && is_const_int_expr(checked_args[arg_cursor].right) && is_const_int_expr(checked_args[arg_cursor].low)
 					if checked_args[arg_cursor].kind == .Int_Literal || checked_args[arg_cursor].kind == .Float_Literal || is_const_int_expr(checked_args[arg_cursor]) || arg_is_lit_ternary {
-						for bnd_lit in bounds {
-							if bnd_lit != types.INVALID { skip_infer_lit = true }
+						// Only skip when this param's poly params are all
+						// already bound (another param's bound must not
+						// suppress inference for a different poly param).
+						used_any_skip := false
+						all_bound_skip := true
+						for pn_skip, pi_skip in tmpl.poly_names {
+							if type_expr_uses_poly(param.type_expr, []string{pn_skip}) {
+								used_any_skip = true
+								if bounds[pi_skip] == types.INVALID { all_bound_skip = false }
+							}
 						}
+						if used_any_skip && all_bound_skip { skip_infer_lit = true }
 					}
 					if !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds) {
 						// Literal args that conflict with an already-bound
@@ -14567,6 +15004,10 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 						continue
 					}
 					sc := arg_compat_score(c, checked_args[i], want_arg)
+					if sc == 1 && i < len(e.args) && e.args[i].kind == .Float_Literal && types.is_float(&c.program.types, want_arg) {
+						// Untyped float literal syntax adapts to any float param.
+						sc = 0
+					}
 					if sc < 0 {
 						ok_cand = false
 						break
@@ -15664,6 +16105,24 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out.bool_value = target_feature_present(feat_ce)
 				return out
 			}
+		}
+		if callee_index < 0 && (call_cb == "constant_log2" || call_cb == "log2") && len(e.args) == 1 {
+			if c.const_env != nil {
+				saved_cl2 := len(c.diags.items)
+				cv_cl2, cv_cl2_ok := const_eval_expr(c.const_env, e, false)
+				resize(&c.diags.items, saved_cl2)
+				if cv_cl2_ok && types.is_integer(&c.program.types, cv_cl2.type) {
+					out := new_expr(c)
+					out.kind = .Int_Literal
+					out.type = cv_cl2.type
+					out.pos = e.pos
+					out.int_value = cv_cl2.int_value
+					out.int_hi = cv_cl2.int_hi
+					return out
+				}
+			}
+			diag.add(c.diags, e.pos, "'%s' requires a compile-time constant argument", call_cb)
+			return nil
 		}
 		if callee_index < 0 && (call_cb == "overflow_add" || call_cb == "overflow_sub" || call_cb == "overflow_mul") {
 			if len(e.args) != 2 {
@@ -18522,12 +18981,14 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 				rhs.args = nil
 				s.expr = rhs
 			}
-			if types.is_simd(&c.program.types, lhs.type) && lhs.type != rhs.type {
+			if (types.is_simd(&c.program.types, lhs.type) || types.kind_of(&c.program.types, lhs.type) == .Array) && lhs.type != rhs.type {
 				simd_broadcast_coerce(c, rhs, lhs.type)
 			}
 			is_arithmetic_op := stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo
 			simd_elem3 := types.elem_of(&c.program.types, lhs.type) if types.is_simd(&c.program.types, lhs.type) else types.INVALID
 			is_simd_compound := types.is_simd(&c.program.types, lhs.type) && lhs.type == rhs.type && ((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && (types.is_float(&c.program.types, simd_elem3) || types.is_integer(&c.program.types, simd_elem3)) || (stmt.assign_op == .Quo && types.is_float(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot) && types.is_integer(&c.program.types, simd_elem3)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, simd_elem3) == .Bool))
+			arr_elem_cp := types.elem_of(&c.program.types, lhs.type) if types.kind_of(&c.program.types, lhs.type) == .Array else types.INVALID
+			is_array_compound := types.kind_of(&c.program.types, lhs.type) == .Array && lhs.type == rhs.type && (((stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul || stmt.assign_op == .Quo) && (types.is_float(&c.program.types, arr_elem_cp) || types.is_integer(&c.program.types, arr_elem_cp))) || ((stmt.assign_op == .Rem || stmt.assign_op == .Mod) && types.is_integer(&c.program.types, arr_elem_cp)) || ((stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot) && types.is_integer(&c.program.types, arr_elem_cp)) || ((stmt.assign_op == .And || stmt.assign_op == .Or) && types.kind_of(&c.program.types, arr_elem_cp) == .Bool))
 			if types.is_integer(&c.program.types, lhs.type) && rhs.kind == .Float_Literal {
 				fv_ca := rhs.float_value
 				iv_ca := i64(fv_ca)
@@ -18547,7 +19008,7 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 					rhs.args = nil
 				}
 			}
-			valid_operand := (lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr || stmt.assign_op == .And || stmt.assign_op == .Or)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound)) || ((stmt.assign_op == .Shl || stmt.assign_op == .Shr) && types.is_integer(&c.program.types, lhs.type) && types.is_integer(&c.program.types, rhs.type))
+			valid_operand := (lhs.type == rhs.type && ((lhs.type == types.BOOL && rhs.type == types.BOOL && (stmt.assign_op == .LAnd || stmt.assign_op == .LOr || stmt.assign_op == .And || stmt.assign_op == .Or)) || types.is_integer(&c.program.types, lhs.type) || (is_arithmetic_op && types.is_float(&c.program.types, lhs.type)) || (types.kind_of(&c.program.types, lhs.type) == .Bit_Set && (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .And || stmt.assign_op == .Or || stmt.assign_op == .Xor || stmt.assign_op == .AndNot)) || is_simd_compound || is_array_compound)) || ((stmt.assign_op == .Shl || stmt.assign_op == .Shr) && types.is_integer(&c.program.types, lhs.type) && types.is_integer(&c.program.types, rhs.type))
 			if !valid_operand {
 diag.add(c.diags, stmt.pos, "compound assignment requires 'int' operands, got %s and %s", type_name(&c.program.types, lhs.type), type_name(&c.program.types, rhs.type))
 				return nil, false
@@ -20964,6 +21425,7 @@ types.add_alias(&program.types, cd.name, tid)
 	const_env: Const_Env
 	const_env.diags = diags
 	const_env.tt = &program.types
+	const_env.ast_file = file
 	defer delete(const_env.entries)
 	defer if const_env.entry_index != nil { delete(const_env.entry_index) }
 	defer {
@@ -21015,6 +21477,8 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 
 	{
+		const_env.allow_proc_calls = true
+		defer const_env.allow_proc_calls = false
 		const_env.global_consts = make(map[string]Const_Value)
 		for pass_g in 0 ..< 2 {
 			for &gd in file.globals {
@@ -21534,6 +21998,8 @@ types.add_alias(&program.types, cd.name, tid)
 	// Package-level variables. Collect all declared names/types first so pointer
 	// and slice initializers can refer to globals declared later in the file.
 	const_env.program = &program
+	const_env.allow_proc_calls = true
+	defer const_env.allow_proc_calls = false
 	global_valid := true
 	program.global_index = make(map[string]int)
 	for &gd in file.globals {
@@ -21686,7 +22152,15 @@ types.add_alias(&program.types, cd.name, tid)
 		case .Struct, .Array, .Simd, .Bit_Set:
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
+			nd_agg := len(diags.items)
 			if !const_eval_aggregate_into(&const_env, gd.expr, g.type, buf, 0, &g.inits) {
+				if len(diags.items) == nd_agg {
+					if expr_has_proc_call(gd.expr, &program) {
+						diag.add(diags, gd.pos, "procedure calls are not allowed in constant expressions")
+					} else {
+						diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+					}
+				}
 				delete(buf)
 				global_valid = false
 				continue
@@ -21730,7 +22204,15 @@ types.add_alias(&program.types, cd.name, tid)
 		case .Union:
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
+			nd_agg := len(diags.items)
 			if !const_eval_aggregate_into(&const_env, gd.expr, g.type, buf, 0, &g.inits) {
+				if len(diags.items) == nd_agg {
+					if expr_has_proc_call(gd.expr, &program) {
+						diag.add(diags, gd.pos, "procedure calls are not allowed in constant expressions")
+					} else {
+						diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+					}
+				}
 				delete(buf)
 				global_valid = false
 				continue
@@ -21775,7 +22257,15 @@ types.add_alias(&program.types, cd.name, tid)
 				arr_sl_t := types.add_array(&program.types, elem_sl, len(gd.expr.args))
 				buf_sl := make([]u8, types.size_of(&program.types, arr_sl_t))
 				lit_inits := make([dynamic]checked.Global_Init, 0, 4)
+				nd_slice_g := len(diags.items)
 				if !const_eval_aggregate_into(&const_env, gd.expr, arr_sl_t, buf_sl, 0, &lit_inits) {
+					if len(diags.items) == nd_slice_g {
+						if expr_has_proc_call(gd.expr, &program) {
+							diag.add(diags, gd.pos, "procedure calls are not allowed in constant expressions")
+						} else {
+							diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+						}
+					}
 					delete(buf_sl)
 					delete(lit_inits)
 					global_valid = false
