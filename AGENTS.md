@@ -4,6 +4,8 @@
 >
 > **Goal:** an independent Odin compiler, written in Odin, that compiles Odin source directly to native x86-64 machine code and executables without LLVM, an external assembler, or a C compiler. **Compile-and-link speed is the primary feature.** Quality of generated code is secondary. Long-term codegen end goal: own QBE-class optimizing backend (M8).
 >
+> **Main purpose — fast code iteration:** `odinc` exists to make the edit → build → run loop as fast as possible (seconds-to-milliseconds feedback while developing). It is **not** the production/release compiler: final release/production binaries are built with the official Odin compiler (LLVM). Therefore runtime performance/size of `odinc`-generated code is not the optimization target — compile-and-link latency, incremental rebuilds, and behavioral correctness (so iteration is trustworthy) are. Do not trade compile speed for generated-code quality; when in doubt, keep the direct emitter simple and fast.
+>
 > **Session objective:** able to handle all Odin's standard library, then real incremental compilation implementation.
 >
 > Reference compiler for language semantics: official Odin `dev-2026-12:2666f9c85` (source/tests at `/home/server/code/Odin`). Oracle for behavior, not a code-generation model.
@@ -29,7 +31,7 @@ Testing: `./tests/run.sh`, differential conformance vs oracle (accept/reject + e
 
 ## Non-negotiable constraints
 
-- **No LLVM.** Not at build time, not at run time, not as an optional first backend.
+- **No LLVM in `odinc`.** Not at build time, not at run time, not as an optional first backend. (Production/release builds are explicitly out of `odinc`'s scope — those use the official Odin compiler with LLVM; see Goal.)
 - **No external assembler or C compiler in the normal pipeline.** No per-compilation toolchain subprocesses. `PATH=/nonexistent odinc build ...` must succeed (static and dynamic).
 - **Linux x86-64 first.** Windows x64 / ARM64 only after real programs + self-hosting.
 - **Unmodified official runtime/core.** Do not build a parallel stdlib. Tiny embedded startup stub only until official runtime works.
