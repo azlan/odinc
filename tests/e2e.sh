@@ -5049,6 +5049,33 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run when_branch_local_const_collision 42 'package main
+Enum :: enum { A, B, C }
+Bits :: distinct bit_set[Enum; u8]
+pick :: proc() -> int {
+	when ODIN_ARCH == .arm64 || ODIN_ARCH == .arm32 {
+		value :: 11
+	} else when ODIN_ARCH == .amd64 || ODIN_ARCH == .i386 {
+		value :: 22
+	} else {
+		value :: 33
+	}
+	return value
+}
+pick_bits :: proc() -> bool {
+	when ODIN_ARCH == .amd64 {
+		flags :: Bits{.B}
+	} else {
+		flags :: Bits{.A}
+	}
+	return flags == Bits{.B}
+}
+main :: proc() -> int {
+	if pick() != 22 { return 1 }
+	if !pick_bits() { return 2 }
+	return 42
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

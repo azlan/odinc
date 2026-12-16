@@ -4297,6 +4297,74 @@ context_local_type_for_proc :: proc(tt: ^types.Table, proc_name: string, has_inc
 }
 
 
+@(private)
+activate_when_nested_overrides :: proc(c: ^Checker) {
+	if c.const_env == nil {
+		return
+	}
+	tt := &c.program.types
+		for &grp_g in c.const_env.when_nested_groups {
+			selected_g: ^ast.Const_Decl = nil
+			for cand_g in grp_g.candidates {
+				if cand_g.when_cond == nil {
+					selected_g = cand_g
+					break
+				}
+				scratch_cg: diag.List
+				env_cg := c.const_env^
+				env_cg.diags = &scratch_cg
+				cv_g, cv_g_ok := const_eval_expr(&env_cg, cand_g.when_cond, false)
+				diag.destroy(&scratch_cg)
+				if cv_g_ok && cv_g.type == types.BOOL {
+					taken_g := cv_g.bool_value != cand_g.when_neg
+					if taken_g {
+						selected_g = cand_g
+						break
+					}
+				}
+			}
+			if selected_g != nil {
+				append(&c.const_env.nested_overrides, Nested_Override{name = grp_g.gname, decl = selected_g})
+				saved_nd_g := len(c.diags.items)
+				scratch_g: diag.List
+				env_g := c.const_env^
+				env_g.diags = &scratch_g
+				selected_tid := types.INVALID
+				if tid_g, tid_g_ok := const_decl_type_id(tt, selected_g, &scratch_g, &env_g); tid_g_ok && tid_g != types.INVALID {
+					selected_tid = tid_g
+					if tt.aliases == nil {
+						tt.aliases = make(map[string]int)
+					}
+					tt.aliases[grp_g.gname] = int(tid_g)
+				}
+				if selected_tid == types.INVALID {
+					if cv_ig, cv_ig_ok := const_eval_expr(&env_g, selected_g.expr, false); cv_ig_ok {
+						if types.is_integer(tt, cv_ig.type) {
+							if tt.array_len_consts == nil {
+								tt.array_len_consts = make(map[string]int)
+							}
+							tt.array_len_consts[grp_g.gname] = int(cv_ig.int_value)
+							append(&tt.int_subst_names, grp_g.gname)
+							append(&tt.int_subst_types, cv_ig.type)
+							append(&tt.int_subst_values, int(cv_ig.int_value))
+						} else if cv_ig.type == types.BOOL {
+							append(&tt.int_subst_names, grp_g.gname)
+							append(&tt.int_subst_types, types.BOOL)
+							append(&tt.int_subst_values, 1 if cv_ig.bool_value else 0)
+						} else if cv_ig.type == types.TYPEID {
+							if tt.aliases == nil {
+								tt.aliases = make(map[string]int)
+							}
+							tt.aliases[grp_g.gname] = int(types.ID(cv_ig.int_value))
+						}
+					}
+				}
+				diag.destroy(&scratch_g)
+				resize(&c.diags.items, saved_nd_g)
+			}
+		}
+}
+
 instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_bounds_in: []Int_Bound) -> (int, bool) {
 	if c.instantiations != nil {
 		for ins in c.instantiations^ {
@@ -4521,66 +4589,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.ok = true
 	if c.const_env != nil {
 		// Select when-branch nested declarations for this instantiation.
-		for &grp_g in c.const_env.when_nested_groups {
-			selected_g: ^ast.Const_Decl = nil
-			for cand_g in grp_g.candidates {
-				if cand_g.when_cond == nil {
-					selected_g = cand_g
-					break
-				}
-				scratch_cg: diag.List
-				env_cg := c.const_env^
-				env_cg.diags = &scratch_cg
-				cv_g, cv_g_ok := const_eval_expr(&env_cg, cand_g.when_cond, false)
-				diag.destroy(&scratch_cg)
-				if cv_g_ok && cv_g.type == types.BOOL {
-					taken_g := cv_g.bool_value != cand_g.when_neg
-					if taken_g {
-						selected_g = cand_g
-						break
-					}
-				}
-			}
-			if selected_g != nil {
-				append(&c.const_env.nested_overrides, Nested_Override{name = grp_g.gname, decl = selected_g})
-				saved_nd_g := len(c.diags.items)
-				scratch_g: diag.List
-				env_g := c.const_env^
-				env_g.diags = &scratch_g
-				selected_tid := types.INVALID
-				if tid_g, tid_g_ok := const_decl_type_id(tt, selected_g, &scratch_g, &env_g); tid_g_ok && tid_g != types.INVALID {
-					selected_tid = tid_g
-					if tt.aliases == nil {
-						tt.aliases = make(map[string]int)
-					}
-					tt.aliases[grp_g.gname] = int(tid_g)
-				}
-				if selected_tid == types.INVALID {
-					if cv_ig, cv_ig_ok := const_eval_expr(&env_g, selected_g.expr, false); cv_ig_ok {
-						if types.is_integer(tt, cv_ig.type) {
-							if tt.array_len_consts == nil {
-								tt.array_len_consts = make(map[string]int)
-							}
-							tt.array_len_consts[grp_g.gname] = int(cv_ig.int_value)
-							append(&tt.int_subst_names, grp_g.gname)
-							append(&tt.int_subst_types, cv_ig.type)
-							append(&tt.int_subst_values, int(cv_ig.int_value))
-						} else if cv_ig.type == types.BOOL {
-							append(&tt.int_subst_names, grp_g.gname)
-							append(&tt.int_subst_types, types.BOOL)
-							append(&tt.int_subst_values, 1 if cv_ig.bool_value else 0)
-						} else if cv_ig.type == types.TYPEID {
-							if tt.aliases == nil {
-								tt.aliases = make(map[string]int)
-							}
-							tt.aliases[grp_g.gname] = int(types.ID(cv_ig.int_value))
-						}
-					}
-				}
-				diag.destroy(&scratch_g)
-				resize(&c.diags.items, saved_nd_g)
-			}
-		}
+		activate_when_nested_overrides(c)
 		// Resolve unconditional nested consts (type aliases, integer/bool constants).
 		for &entry_nc, ei_nc in c.const_env.entries {
 			if !is_nested_decl_name(entry_nc.decl.name) || entry_nc.decl.when_cond != nil {
@@ -7741,6 +7750,61 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id: types.ID, name: string,
 }
 
 @(private)
+checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Const_Value) -> ^checked.Expr {
+	out := new_expr(c)
+	out.pos = pos
+	out.type = v.type
+	if v.bytes != nil {
+		decoded_ac := decode_const_value_expr(c, v.type, v.bytes, 0)
+		decoded_ac.pos = pos
+		return decoded_ac
+	}
+	if types.is_enum(&c.program.types, v.type) {
+		out.kind = .Int_Literal
+		out.int_value = v.int_value
+	} else if types.kind_of(&c.program.types, v.type) == .Bit_Set {
+		out.kind = .Int_Literal
+		out.int_value = v.int_value
+	} else if types.is_integer(&c.program.types, v.type) || v.type == types.TYPEID {
+		if v.type == types.INT && !v.int_wide && i64(v.int_value) < 0 {
+			left := new_expr(c)
+			left.kind = .Int_Literal
+			left.type = types.INT
+			left.pos = pos
+			left.int_value = 0 - v.int_value
+			out.kind = .Unary
+			out.unary_op = .Neg
+			out.left = left
+		} else {
+			out.kind = .Int_Literal
+			out.int_value = v.int_value
+			out.int_hi = v.int_hi
+		}
+	} else if types.kind_of(&c.program.types, v.type) == .Procedure {
+		out.kind = .Proc_Value
+		out.callee = int(v.int_value)
+	} else {
+		switch v.type {
+		case types.F32, types.F64:
+			out.kind = .Float_Literal
+			out.float_value = v.float_value
+		case types.BOOL:
+			out.kind = .Bool_Literal
+			out.bool_value = v.bool_value
+		case types.CSTRING, types.STRING:
+			bytes := make([]u8, len(v.string_bytes))
+			copy(bytes, v.string_bytes)
+			out.kind = .String_Literal
+			out.string_bytes = bytes
+		case:
+			diag.add(c.diags, pos, "constant '%s' has no value", name)
+			return nil
+		}
+	}
+	return out
+}
+
+@(private)
 check_expr :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> ^checked.Expr {
 	return check_expr_impl(c, e, allow_i64_min_magnitude, false)
 }
@@ -7968,6 +8032,16 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		if c.const_env != nil {
 			if ov_decl := find_nested_override(c.const_env, e.name); ov_decl != nil && ov_decl.expr != nil && !(ov_decl.expr.kind == .Ident && ov_decl.expr.name == e.name) {
 				saved_exp_ov := c.expected_type
+				saved_nd_ov := len(c.diags.items)
+				if cv_ov, cv_ov_ok := const_eval_expr(c.const_env, ov_decl.expr, false); cv_ov_ok {
+					resize(&c.diags.items, saved_nd_ov)
+					if out_ov_const := checked_expr_from_const_value(c, e.pos, e.name, cv_ov); out_ov_const != nil {
+						c.expected_type = saved_exp_ov
+						return out_ov_const
+					}
+				} else {
+					resize(&c.diags.items, saved_nd_ov)
+				}
 				out_ov := check_expr(c, ov_decl.expr, false)
 				c.expected_type = saved_exp_ov
 				if out_ov != nil {
@@ -7980,60 +8054,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					return nil
 				}
 				if c.const_env.entries[ci].state == .Resolved {
-				v := c.const_env.entries[ci].value
-				out := new_expr(c)
-				out.pos = e.pos
-				out.type = v.type
-				if v.bytes != nil {
-					decoded_ac := decode_const_value_expr(c, v.type, v.bytes, 0)
-					decoded_ac.pos = e.pos
-					return decoded_ac
-				}
-				if types.is_enum(&c.program.types, v.type) {
-					out.kind = .Int_Literal
-					out.int_value = v.int_value
-				} else if types.kind_of(&c.program.types, v.type) == .Bit_Set {
-					out.kind = .Int_Literal
-					out.int_value = v.int_value
-				} else if types.is_integer(&c.program.types, v.type) || v.type == types.TYPEID {
-					if v.type == types.INT && !v.int_wide && i64(v.int_value) < 0 {
-						// Preserve negative integer constants as unary negation of a
-						// positive literal so narrowing coercion can range-check them.
-						left := new_expr(c)
-						left.kind = .Int_Literal
-						left.type = types.INT
-						left.pos = e.pos
-						left.int_value = 0 - v.int_value
-						out.kind = .Unary
-						out.unary_op = .Neg
-						out.left = left
-					} else {
-						out.kind = .Int_Literal
-						out.int_value = v.int_value
-						out.int_hi = v.int_hi
-					}
-				} else if types.kind_of(&c.program.types, v.type) == .Procedure {
-					out.kind = .Proc_Value
-					out.callee = int(v.int_value)
-				} else {
-					switch v.type {
-					case types.F32, types.F64:
-						out.kind = .Float_Literal
-						out.float_value = v.float_value
-					case types.BOOL:
-						out.kind = .Bool_Literal
-						out.bool_value = v.bool_value
-					case types.CSTRING, types.STRING:
-						bytes := make([]u8, len(v.string_bytes))
-						copy(bytes, v.string_bytes)
-						out.kind = .String_Literal
-						out.string_bytes = bytes
-					case:
-						diag.add(c.diags, e.pos, "constant '%s' has no value", e.name)
-						return nil
-					}
-				}
-				return out
+					v := c.const_env.entries[ci].value
+					return checked_expr_from_const_value(c, e.pos, e.name, v)
 				}
 			}
 		}
@@ -17692,6 +17714,11 @@ types.add_alias(&program.types, cd.name, tid)
 		c.loop_depth = 0
 		c.break_depth = 0
 		c.ok = true
+		saved_over_proc := 0
+		if c.const_env != nil {
+			saved_over_proc = len(c.const_env.nested_overrides)
+			activate_when_nested_overrides(&c)
+		}
 
 		scopes_push(&c.scopes)
 		for pi in 0 ..< c.procedure.param_count {
@@ -17721,6 +17748,9 @@ types.add_alias(&program.types, cd.name, tid)
 			append(&c.procedure.stmts, cs)
 		}
 
+		if c.const_env != nil {
+			resize(&c.const_env.nested_overrides, saved_over_proc)
+		}
 		if apd.is_asm {
 			all_named := len(c.procedure.returns) > 0
 			for r in c.procedure.returns {
