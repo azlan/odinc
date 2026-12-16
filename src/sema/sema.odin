@@ -15648,7 +15648,24 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		target: types.ID = types.INVALID
 		target_ok := false
 		if e.type_expr == nil {
-			if types.kind_of(&c.program.types, base.type) == .Union {
+			if types.kind_of(&c.program.types, base.type) == .Union && c.expected_type != types.INVALID {
+				exp_ta := c.expected_type
+				for types.is_distinct(&c.program.types, exp_ta) {
+					exp_ta = types.elem_of(&c.program.types, exp_ta)
+				}
+				for v_opt2 in types.union_data(&c.program.types, base.type).variants {
+					v_opt2_base := v_opt2
+					for types.is_distinct(&c.program.types, v_opt2_base) {
+						v_opt2_base = types.elem_of(&c.program.types, v_opt2_base)
+					}
+					if v_opt2 == c.expected_type || v_opt2_base == exp_ta {
+						target = v_opt2
+						target_ok = true
+						break
+					}
+				}
+			}
+			if types.kind_of(&c.program.types, base.type) == .Union && !target_ok {
 				for v_opt in types.union_data(&c.program.types, base.type).variants {
 					if v_opt != types.VOID && v_opt != types.INVALID {
 						if target == types.INVALID {
@@ -21243,7 +21260,12 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 				single_ast = stmt.exprs[0]
 			}
 			if single_ast.kind == .Call || single_ast.kind == .Type_Assert {
+				saved_exp_ta := c.expected_type
+				if single_ast.kind == .Type_Assert {
+					c.expected_type = returns[0].type
+				}
 				ce := check_expr_impl(c, single_ast, false, true)
+				c.expected_type = saved_exp_ta
 				if ce == nil {
 					return nil, false
 				}
