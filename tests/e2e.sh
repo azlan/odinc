@@ -5657,6 +5657,136 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run thread_local_isolation 42 'package main
+import "core:thread"
+@(thread_local)
+tls_val: int = 7
+main :: proc() -> int {
+	if tls_val != 7 { return 1 }
+	tls_val = 42
+	thr := thread.create_and_start_with_poly_data(0, proc(_: int) {
+		if tls_val != 0 { tls_val = -1 }
+		tls_val = 99
+	}, context)
+	thread.join(thr)
+	thread.destroy(thr)
+	if tls_val != 42 { return 2 }
+	return 42
+}'
+
+build_and_run type_intrinsic_conversions 42 'package main
+import "base:intrinsics"
+g :: #force_inline proc "contextless" (v: $T) -> (u: intrinsics.type_integer_to_unsigned(T)) where intrinsics.type_is_integer(T) {
+	if v < 0 { return intrinsics.type_integer_to_unsigned(T)(~v) }
+	return intrinsics.type_integer_to_unsigned(T)(v)
+}
+f :: proc(x: int) -> uint { return intrinsics.type_integer_to_unsigned(int)(x) }
+main :: proc() -> int {
+	if f(-5) != u64(18446744073709551611) { return 1 }
+	if g(i32(-3)) != u32(2) { return 2 }
+	if g(i32(7)) != u32(7) { return 3 }
+	v4: intrinsics.type_integer_to_unsigned(i32) = 7
+	if v4 != u32(7) { return 4 }
+	Meters :: distinct int
+	v5: intrinsics.type_base_type(Meters) = 9
+	if v5 != 9 { return 5 }
+	return 42
+}'
+
+build_and_run group_spread_args 42 'package main
+enc8 :: proc(w: int, v: u8, m: int = 0) -> int { return 8 }
+enc16 :: proc(w: int, v: u16, m: int = 0) -> int { return 16 }
+enc32 :: proc(w: int, v: u32, m: int = 0) -> int { return 32 }
+enc64 :: proc(w: int, v: u64, m: int = 0) -> int { return 64 }
+enc :: proc{enc8, enc16, enc32, enc64}
+pair32 :: proc(x: i32) -> (u32, int) { return u32(x), 7 }
+pair64 :: proc(x: i64) -> (u64, int) { return u64(x), 9 }
+conv1 :: proc(err: bool) -> int { return 1 }
+conv_p2 :: proc(v: $T, v2: $T2, err: bool) -> (T, T2, int) { return v, v2, 2 }
+conv :: proc{conv1, conv_p2}
+src :: proc() -> (int, string, bool) { return 3, "x", true }
+main :: proc() -> int {
+	if enc(1, pair32(-3)) != 32 { return 1 }
+	if enc(1, pair64(-3)) != 64 { return 2 }
+	if enc(1, u8(5)) != 8 { return 3 }
+	a, b, c := conv(src())
+	if a != 3 || b != "x" || c != 2 { return 4 }
+	if conv(true) != 1 { return 5 }
+	return 42
+}'
+
+build_and_run arrow_proc_field 42 'package main
+Impl :: struct { f: Proc }
+Proc :: #type proc(self: ^Impl, x: int) -> int
+fn :: proc(_: ^Impl, x: int) -> int { return x * 10 }
+main :: proc() -> int {
+	i := Impl{fn}
+	if i->f(3) != 30 { return 1 }
+	p := &i
+	if p->f(4) != 40 { return 2 }
+	return 42
+}'
+
+build_and_run float_lit_generic_fit 42 'package main
+divmod2 :: proc "contextless" (x, y: $T, loc := #caller_location) -> (a: T, r: T) {
+	a = x / y
+	r = x % y
+	return a, r
+}
+main :: proc() -> int {
+	a1, b1 := divmod2(i64(10), 1e9)
+	if a1 != 0 || b1 != 10 { return 1 }
+	a2, b2 := divmod2(i64(100000), 3600)
+	if a2 != 27 || b2 != 2800 { return 2 }
+	return 42
+}'
+
+build_and_run assert_named_loc 42 'package main
+chk :: proc(ok: bool, loc := #caller_location) {
+	assert(ok, loc = loc)
+}
+main :: proc() -> int {
+	chk(true)
+	return 42
+}'
+
+build_and_run static_capture_siblings 42 'package main
+cbs: [dynamic]proc()
+main :: proc() -> int {
+	{
+		@static ran: bool
+		ran = false
+		cb :: proc() { ran = true }
+		append(&cbs, cb)
+	}
+	{
+		@static ran: bool
+		ran = false
+		cb2 :: proc() { ran = false }
+		append(&cbs, cb2)
+	}
+	// first callback must set first block ran; check via calling in order
+	// with a fresh pair mirroring exec_urgent shape:
+	@static outer: int
+	outer = 0
+	{
+		@static n: int
+		n = 0
+		inc :: proc() { n += 1 }
+		inc()
+		if n != 1 { return 1 }
+	}
+	{
+		@static n: int
+		n = 100
+		inc2 :: proc() { n += 1 }
+		inc2()
+		if n != 101 { return 2 }
+	}
+	return 42
+}'
+
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
@@ -5925,6 +6055,7 @@ else
 	cat "$TMP/bst_build.err" >&2
 	fail=$((fail + 1))
 fi
+
 
 # Frontend check of the example must stay under 150 ms wall clock
 # (baseline for the -o:minimal-built compiler binary).

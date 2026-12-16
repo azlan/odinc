@@ -7071,6 +7071,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				call_node.left = node
 				call_node.args = new_args
 				call_node.arg_names = new_names
+				call_node.arrow_call = true
 				base = call_node
 				continue
 			}

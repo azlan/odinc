@@ -77,6 +77,7 @@ Expr :: struct {
 	args: []^Expr,
 	key_exprs: []^Expr,
 	arg_names: []string,
+	arrow_call: bool,
 	call_loc: ^Call_Loc,
 }
 

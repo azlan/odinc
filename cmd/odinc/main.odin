@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:sys/linux"
 import "../../src/driver"
 import "core:strings"
 import "../../src/spike"
@@ -25,6 +26,12 @@ print_usage :: proc() {
 }
 
 main :: proc() {
+	// The checker's call/instantiation recursion uses very large frames;
+	// give the process a deep stack so self-hosting large sources is safe.
+	when ODIN_OS == .Linux {
+		rl := linux.RLimit{cur = 256 * 1024 * 1024, max = 256 * 1024 * 1024}
+		_ = linux.setrlimit(.STACK, &rl)
+	}
 	args := os.args
 	if len(args) < 2 {
 		print_usage()
