@@ -5367,6 +5367,12 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	if dst == .Slice && src == .Array {
 		temp_off := alloc_temp(p, 16)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		if types.info_of(tt, expr.left.type).array_len == 0 {
+			// Empty slice literals have a nil data pointer in Odin
+			// (deleting/freeing them is a no-op, unlike a slice of a
+			// zero-length array variable).
+			xor_r32_r32(e, .RAX, .RAX)
+		}
 		mov_m64_r64(e, .RCX, 0, .RAX)
 		mov_r64_imm64(e, .RAX, u64(types.info_of(tt, expr.left.type).array_len))
 		mov_m64_r64(e, .RCX, 8, .RAX)
