@@ -1200,7 +1200,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	if peek(p).kind == .Kw_Struct {
 		tok := advance(p)
-		raw_union := parse_struct_directives(p, file)
+		raw_union, packed_anon := parse_struct_directives(p, file)
 		if _, lb_ok := expect(p, .LBrace); !lb_ok {
 			return nil, false
 		}
@@ -1211,6 +1211,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node := new_type_expr(p, .Anonymous_Struct, tok.pos)
 		node.anon_fields = fields
 		node.struct_raw_union = raw_union
+		node.struct_packed = packed_anon
 		return node, true
 	}
 	if peek(p).kind == .Kw_Enum {
@@ -2387,7 +2388,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 		sd.poly_constraints = poly_constraints_sp[:]
 	}
 	skip_where_clauses(p, file)
-	sd.is_raw_union = parse_struct_directives(p, file)
+	sd.is_raw_union, sd.is_packed = parse_struct_directives(p, file)
 	if _, lb_ok := expect(p, .LBrace); !lb_ok {
 		return sd, false
 	}
@@ -4488,12 +4489,15 @@ skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
 }
 
 @(private)
-parse_struct_directives :: proc(p: ^Parser, file: ^source.File) -> (raw_union: bool) {
+parse_struct_directives :: proc(p: ^Parser, file: ^source.File) -> (raw_union: bool, packed: bool) {
 	for peek(p).kind == .Hash {
 		advance(p)
 		if peek(p).kind == .Ident {
 			if text_of(file, peek(p)) == "raw_union" {
 				raw_union = true
+			}
+			if text_of(file, peek(p)) == "packed" {
+				packed = true
 			}
 			advance(p)
 		} else {

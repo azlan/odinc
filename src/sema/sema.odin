@@ -7301,6 +7301,9 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			if info_size > raw_size {
 				raw_size = info_size
 			}
+		} else if sd.is_packed {
+			field_offset = offset
+			offset += info_size
 		} else {
 			offset = align_up_int(offset, info_align)
 			field_offset = offset
@@ -7310,6 +7313,10 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	}
 
 	size := align_up_int(raw_size if sd.is_raw_union else offset, max_align)
+	if sd.is_packed && !sd.is_raw_union {
+		size = offset
+		max_align = 1
+	}
 	data = types.struct_data(env.tt, id)
 	clear(&data.fields)
 	for nf in new_fields {
@@ -7319,6 +7326,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	data.align = max_align
 	data.complete = true
 	data.is_raw_union = sd.is_raw_union
+	data.is_packed = sd.is_packed
 	info := types.info_of(env.tt, id)
 	info.size = size
 	info.align = max_align
@@ -7758,6 +7766,9 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			if finfo_size > raw_size {
 				raw_size = finfo_size
 			}
+		} else if tmpl.is_packed {
+			field_offset = offset
+			offset += finfo_size
 		} else {
 			offset = align_up_int(offset, finfo_align)
 			field_offset = offset
@@ -7779,11 +7790,16 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		return types.INVALID, false
 	}
 	size := align_up_int(raw_size if tmpl.is_raw_union else offset, max_align)
+	if tmpl.is_packed && !tmpl.is_raw_union {
+		size = offset
+		max_align = 1
+	}
 	data = types.struct_data(tt, id)
 	data.size = size
 	data.align = max_align
 	data.complete = true
 	data.is_raw_union = tmpl.is_raw_union
+	data.is_packed = tmpl.is_packed
 	info := types.info_of(tt, id)
 	info.size = size
 	info.align = max_align
@@ -9040,6 +9056,9 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				if finfo_size > raw_size {
 					raw_size = finfo_size
 				}
+			} else if te.struct_packed {
+				field_offset = offset
+				offset += finfo_size
 			} else {
 				offset = align_up_int(offset, finfo_align)
 				field_offset = offset
@@ -9052,11 +9071,16 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return types.INVALID, false
 		}
 		size := align_up_int(raw_size if te.struct_raw_union else offset, max_align)
+		if te.struct_packed && !te.struct_raw_union {
+			size = offset
+			max_align = 1
+		}
 		data = types.struct_data(tt, id)
 		data.size = size
 		data.align = max_align
 		data.complete = true
 		data.is_raw_union = te.struct_raw_union
+		data.is_packed = te.struct_packed
 		info := types.info_of(tt, id)
 		info.size = size
 		info.align = max_align
@@ -10197,6 +10221,20 @@ string_enc_mismatch :: proc(tt: ^types.Table, a: types.ID, b: types.ID) -> bool 
 }
 
 @(private)
+// int_literal_fits_type for wrapped two's-complement const results:
+// a negative i64 result stored in u64 must also be accepted for
+// signed wants it fits (e.g. -2*60*60 computed in u64 wrapping).
+const_int_value_fits :: proc(tt: ^types.Table, v: u64, want: types.ID) -> bool {
+	if int_literal_fits_type(tt, v, want) {
+		return true
+	}
+	if i64(v) < 0 {
+		mag := u64(0) - v
+		return negative_literal_fits_type128(tt, mag, 0, want)
+	}
+	return false
+}
+
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	if expr.kind == .Int_Literal && expr.type == types.INT && want == types.INT && !int_literal_fits_type(&c.program.types, expr.int_value, want) {
 		diag.add(c.diags, expr.pos, "integer literal is out of range for 'int'")
@@ -10369,7 +10407,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		if is_const_int_expr(expr.right) && is_const_int_expr(expr.low) {
 			rv_t, rv_tok := checked_const_int_value(expr.right)
 			lv_t, lv_tok := checked_const_int_value(expr.low)
-			if rv_tok && lv_tok && int_literal_fits_type(tt, rv_t, want) && int_literal_fits_type(tt, lv_t, want) {
+			if rv_tok && lv_tok && const_int_value_fits(tt, rv_t, want) && const_int_value_fits(tt, lv_t, want) {
 				expr.type = want
 				return true
 			}
@@ -10381,7 +10419,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 				expr.type = want
 				return true
 			}
-		} else if cv2, cv_ok2 := checked_const_int_value(expr); cv_ok2 && int_literal_fits_type(tt, cv2, want) {
+		} else if cv2, cv_ok2 := checked_const_int_value(expr); cv_ok2 && const_int_value_fits(tt, cv2, want) {
 			expr.type = want
 			return true
 		}
@@ -17538,6 +17576,27 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 				}
 			}
 		}
+		if callee_index < 0 {
+			// Runtime builtin procs are mangled __pkgN$<name> with a low
+			// package index; prefer the lowest-index base-name match.
+			best_pkg_bi := 1 << 30
+			for proc_bi, pi_bi in c.program.procs {
+				if call_base_name(proc_bi.name) != call_base_name(e.name) {
+					continue
+				}
+				pkg_num_bi := 1 << 30
+				if len(proc_bi.name) > 6 && proc_bi.name[:5] == "__pkg" {
+					pkg_num_bi = 0
+					for ci_bi := 6; ci_bi < len(proc_bi.name) && proc_bi.name[ci_bi] >= '0' && proc_bi.name[ci_bi] <= '9'; ci_bi += 1 {
+						pkg_num_bi = pkg_num_bi * 10 + int(proc_bi.name[ci_bi] - '0')
+					}
+				}
+				if pkg_num_bi < best_pkg_bi {
+					best_pkg_bi = pkg_num_bi
+					callee_index = pi_bi
+				}
+			}
+		}
 		if callee_index < 0 && (e.name == "__builtin$x86_cpuid" || e.name == "__builtin$x86_xgetbv" || e.name == "__builtin$read_cycle_counter" || e.name == "__builtin$valgrind_client_request") {
 			callee_index = ensure_stub_proc(c, e.name)
 		}
@@ -17824,6 +17883,7 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 			if out.args[pi] == nil {
 				saved_exp_def := c.expected_type
 				c.expected_type = callee.locals[pi].type
+				convert_brace_literal(c, callee.defaults[pi], callee.locals[pi].type)
 				default_checked := check_expr(c, callee.defaults[pi], false)
 				c.expected_type = saved_exp_def
 				if default_checked == nil {
@@ -20939,7 +20999,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			for f, fi in sd.fields {
 				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using, tag = f.tag}
 			}
-			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
+			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
 			continue
 		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)

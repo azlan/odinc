@@ -110,6 +110,7 @@ Struct_Data :: struct {
 	align: int,
 	complete: bool,
 	is_raw_union: bool,
+	is_packed: bool,
 }
 
 Generic_Field :: struct {
@@ -122,6 +123,7 @@ Generic_Field :: struct {
 Generic_Struct_Info :: struct {
 	name: string,
 	is_raw_union: bool,
+	is_packed: bool,
 	poly_names: []string,
 	poly_defaults: []^ast.Expr,
 	poly_constraints: []string,
