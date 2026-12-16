@@ -1138,7 +1138,19 @@ scan_source_meta :: proc(text: string, names: ^map[string]bool, imports: ^[dynam
 		in_dq := false
 		in_sq := false
 		{
-			k := 0
+			// Seed quote state from the prefix before j (it contains no
+			// '/' or '`'). Start at the first quote via memchr; lines
+			// without quotes in the prefix skip the scan entirely.
+			k := j
+			if fq := memchr(rawptr(base + uintptr(line_start)), '"', j); fq != nil {
+				k = int(uintptr(fq) - base) - line_start
+			}
+			if fq2 := memchr(rawptr(base + uintptr(line_start)), 39, j); fq2 != nil {
+				q_off2 := int(uintptr(fq2) - base) - line_start
+				if q_off2 < k {
+					k = q_off2
+				}
+			}
 			for k < j {
 				c := line[k]
 				if in_dq {
