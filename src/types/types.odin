@@ -76,6 +76,7 @@ Field :: struct {
 Proc_Data :: struct {
 	params: [dynamic]ID,
 	returns: [dynamic]ID,
+	param_names: []string,
 	is_variadic: bool,
 	is_contextless: bool,
 	variadic_elem: ID,
@@ -780,7 +781,7 @@ is_proc_type :: proc(t: ^Table, id: ID) -> bool {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Procedure
 }
 
-add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false, variadic_elem: ID = INVALID, variadic_index: int = -1) -> ID {
+add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false, variadic_elem: ID = INVALID, variadic_index: int = -1, param_names: []string = nil) -> ID {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		if t.infos[i].kind != .Procedure {
 			continue
@@ -798,6 +799,11 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 			if pd.returns[j] != v { same = false; break }
 		}
 		if same {
+			if len(pd.param_names) == 0 && len(param_names) > 0 {
+				names_copy := make([]string, len(param_names))
+				copy(names_copy, param_names)
+				pd.param_names = names_copy
+			}
 			return ID(i)
 		}
 	}
@@ -806,6 +812,11 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 	pd_copy.variadic_elem = variadic_elem
 	pd_copy.variadic_index = variadic_index
 	pd_copy.is_contextless = is_contextless
+	if len(param_names) > 0 {
+		names_copy := make([]string, len(param_names))
+		copy(names_copy, param_names)
+		pd_copy.param_names = names_copy
+	}
 	for v in params { append(&pd_copy.params, v) }
 	for v in returns { append(&pd_copy.returns, v) }
 	append(&t.proc_types, pd_copy)

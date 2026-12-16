@@ -217,6 +217,8 @@ Distinct_Decl :: struct {
 	pos: int,
 }
 
+Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In_Out_By_Ptr }
+
 Proc :: struct {
 	name: string,
 	name_pos: int,
@@ -245,6 +247,8 @@ Proc :: struct {
 	asm_ins: []Asm_Map,
 	asm_outs: []Asm_Map,
 	poly_names: []string,
+	deferred_kind: Deferred_Proc_Kind,
+	deferred_name: string,
 }
 
 Asm_Map :: struct {

@@ -1759,6 +1759,28 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 				if mangled, ok := lookup_decl(pkg, pd.name, pd.private_file, fi); ok {
 					pd.name = mangled
 				}
+				if pd.deferred_name != "" {
+					dn := pd.deferred_name
+					if dot_dn := strings.index_byte(dn, '.'); dot_dn > 0 {
+						alias_dn := dn[:dot_dn]
+						member_dn := dn[dot_dn+1:]
+						if tidx_dn, alias_ok_dn := aliases_for_file(ctx, i, fi)[alias_dn]; alias_ok_dn {
+							if mag_dn, ok_dn := ctx.packages[tidx_dn].symbols[member_dn]; ok_dn {
+								pd.deferred_name = mag_dn
+							}
+						}
+					} else {
+						if pkg.scoped_names != nil && pkg.scoped_names[dn] {
+							if mag_dn, ok_dn := pkg.symbols[scoped_symbol_key(dn, fi)]; ok_dn {
+								pd.deferred_name = mag_dn
+							} else if mag_dn2, ok_dn2 := pkg.symbols[dn]; ok_dn2 {
+								pd.deferred_name = mag_dn2
+							}
+						} else if mag_dn, ok_dn := pkg.symbols[dn]; ok_dn {
+							pd.deferred_name = mag_dn
+						}
+					}
+				}
 			}
 			for &pgd in f.proc_groups {
 				if mangled, ok := lookup_decl(pkg, pgd.name, pgd.private_file, fi); ok {

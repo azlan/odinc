@@ -111,7 +111,7 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 		return false
 	}
 
-	program, checked_ok := sema.check(ast_file, &diags, false, show_timings)
+	program, checked_ok := sema.check(ast_file, &diags, true, show_timings, true)
 	if !checked_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {

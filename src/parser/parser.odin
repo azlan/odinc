@@ -40,6 +40,8 @@ Parser :: struct {
 	cur_when_neg: bool,
 	pending_optional_ok: bool,
 	pending_link_name: string,
+	pending_deferred_kind: ast.Deferred_Proc_Kind,
+	pending_deferred_name: string,
 	cur_proc_name: string,
 	nested_procs: [dynamic]ast.Proc,
 	nested_groups: [dynamic]ast.Proc_Group_Decl,
@@ -97,6 +99,36 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			if tok.kind == .RParen { depth -= 1 }
 			if tok.kind == .Ident && depth == 1 && (text_of(file, tok) == "static" || text_of(file, tok) == "thread_local") {
 				p.pending_is_static = true
+			}
+			if tok.kind == .Ident && depth == 1 {
+				tkname := text_of(file, tok)
+				dk: ast.Deferred_Proc_Kind = .None
+				switch tkname {
+				case "deferred_in": dk = .In
+				case "deferred_out": dk = .Out
+				case "deferred_in_out": dk = .In_Out
+				case "deferred_in_by_ptr": dk = .In_By_Ptr
+				case "deferred_out_by_ptr": dk = .Out_By_Ptr
+				case "deferred_in_out_by_ptr": dk = .In_Out_By_Ptr
+				}
+				if dk != .None && peek(p).kind == .Assign {
+					advance(p) // '='
+					if peek(p).kind == .Ident {
+						nm_tok := advance(p)
+						nm_buf := make([dynamic]u8, 0, 16)
+						nm_text := text_of(file, nm_tok)
+						for chi in 0 ..< len(nm_text) { append(&nm_buf, nm_text[chi]) }
+						for peek(p).kind == .Dot && peek_next(p).kind == .Ident {
+							advance(p) // '.'
+							part_tok := advance(p)
+							append(&nm_buf, '.')
+							part_text := text_of(file, part_tok)
+							for chi in 0 ..< len(part_text) { append(&nm_buf, part_text[chi]) }
+						}
+						p.pending_deferred_kind = dk
+						p.pending_deferred_name = string(nm_buf[:])
+					}
+				}
 			}
 			if tok.kind == .Ident && depth == 1 && first_ident {
 				first_ident = false
@@ -4162,6 +4194,10 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	pd.name = text_of(file, name_tok)
 	pd.name_pos = name_tok.pos
 	pd.pos = name_tok.pos
+	pd.deferred_kind = p.pending_deferred_kind
+	pd.deferred_name = p.pending_deferred_name
+	p.pending_deferred_kind = .None
+	p.pending_deferred_name = ""
 
 	if _, ok := expect(p, .Colon_Colon); !ok {
 		return pd, false
@@ -6846,6 +6882,62 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	case .LParen:
 		{
 			type_end := scan_type_tokens(p, file, p.at + 1)
+			paren_obvious_type := false
+			if p.at + 1 < len(p.tokens) {
+				fk_pt := p.tokens[p.at + 1].kind
+				#partial switch fk_pt {
+				case .Caret, .LBracket, .Kw_Proc, .Kw_Struct, .Kw_Enum, .Kw_Union, .Kw_Distinct, .Hash, .Dollar:
+					paren_obvious_type = true
+				case .Ident:
+					tn_pt := text_of(file, p.tokens[p.at + 1])
+					switch tn_pt {
+					case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "uint", "uintptr", "byte", "rune", "bool", "string", "cstring", "f32", "f64", "complex64", "complex128", "typeid", "any", "rawptr", "context", "Context", "Source_Code_Location", "never", "map", "bit_set":
+						paren_obvious_type = true
+					case:
+						if len(tn_pt) > 0 && tn_pt[0] >= 'A' && tn_pt[0] <= 'Z' {
+							paren_obvious_type = true
+						} else if p.at + 3 < len(p.tokens) && p.tokens[p.at + 2].kind == .Dot && p.tokens[p.at + 3].kind == .Ident {
+							tn2_pt := text_of(file, p.tokens[p.at + 3])
+							if len(tn2_pt) > 0 && tn2_pt[0] >= 'A' && tn2_pt[0] <= 'Z' {
+								paren_obvious_type = true
+							}
+						}
+					}
+				}
+			}
+			if paren_obvious_type && type_end + 1 < len(p.tokens) && p.tokens[type_end].kind == .RParen && p.tokens[type_end + 1].kind == .LBrace && p.tokens[type_end].line == p.tokens[type_end + 1].line {
+				paren_lit_start := tok.pos
+				advance(p) // '('
+				te_pl, te_pl_ok := parse_type_expr(p, file)
+				if !te_pl_ok {
+					return nil, false
+				}
+				if _, close_pl_ok := expect(p, .RParen); !close_pl_ok {
+					return nil, false
+				}
+				use_array_args := te_pl.kind == .Array || te_pl.kind == .Slice || te_pl.kind == .Dynamic || te_pl.kind == .Bit_Set || te_pl.kind == .Simd || te_pl.kind == .Map
+				node_pl := alloc_expr(p)
+				node_pl.pos = paren_lit_start
+				node_pl.type_expr = te_pl
+				if use_array_args {
+					pl_args, pl_keys, _, pl_ok := parse_array_literal_args(p, file)
+					if !pl_ok {
+						return nil, false
+					}
+					node_pl.kind = .Array_Literal
+					node_pl.args = pl_args
+					node_pl.key_exprs = pl_keys
+				} else {
+					pl_args, pl_names, pl_ok := parse_struct_literal_fields(p, file)
+					if !pl_ok {
+						return nil, false
+					}
+					node_pl.kind = .Struct_Literal
+					node_pl.args = pl_args
+					node_pl.arg_names = pl_names
+				}
+				return node_pl, true
+			}
 			is_cast := false
 			if type_end + 1 < len(p.tokens) && p.tokens[type_end].kind == .RParen {
 				first_kind := p.tokens[p.at + 1].kind

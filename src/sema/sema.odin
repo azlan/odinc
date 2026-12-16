@@ -1044,10 +1044,10 @@ find_nested_override :: proc(env: ^Const_Env, name: string) -> ^ast.Const_Decl {
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	if e.kind == .Set_Literal && env.expected_type != types.INVALID {
 		ek_sl := types.kind_of(env.tt, env.expected_type)
-		if ek_sl == .Struct || ek_sl == .Array {
+		if ek_sl == .Struct || ek_sl == .Array || ek_sl == .Bit_Set {
 			copy_sl := new(ast.Expr)
 			copy_sl^ = e^
-			copy_sl.kind = .Struct_Literal if ek_sl == .Struct else .Array_Literal
+			copy_sl.kind = .Struct_Literal if (ek_sl == .Struct || ek_sl == .Bit_Set) else .Array_Literal
 			return const_eval_expr(env, copy_sl, allow_i64_min_magnitude)
 		}
 	}
@@ -2689,7 +2689,7 @@ write_const_value_bytes :: proc(tt: ^types.Table, dst: []u8, off: int, v: Const_
 		}
 		return true
 	}
-	if types.is_integer(tt, v.type) || v.type == types.TYPEID || k == .Pointer || k == .Multi_Pointer || k == .Rawptr || k == .CString || k == .Procedure {
+	if types.is_integer(tt, v.type) || v.type == types.TYPEID || k == .Pointer || k == .Multi_Pointer || k == .Rawptr || k == .CString || k == .Procedure || k == .Bit_Set {
 		write_le_int(dst, off, size, v.int_value)
 		return true
 	}
@@ -3733,6 +3733,7 @@ Reach_State :: struct {
 	needed: []bool,
 	queue: [dynamic]int,
 	ast_of_proc: []int,
+	prog: ^checked.Program,
 }
 
 @(private)
@@ -3744,6 +3745,12 @@ reach_mark_proc :: proc(st: ^Reach_State, checked_idx: int) {
 	if ai >= 0 && ai < len(st.needed) && !st.needed[ai] {
 		st.needed[ai] = true
 		append(&st.queue, ai)
+	}
+	if st.prog != nil && checked_idx < len(st.prog.procs) {
+		cp_dp := &st.prog.procs[checked_idx]
+		if cp_dp.deferred_kind != .None && cp_dp.deferred_proc > 0 && cp_dp.deferred_proc != checked_idx && cp_dp.deferred_proc < len(st.ast_of_proc) {
+			reach_mark_proc(st, cp_dp.deferred_proc)
+		}
 	}
 }
 
@@ -5049,7 +5056,11 @@ proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) 
 	for r in cp.returns {
 		append(&returns, r.type)
 	}
-	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic, !cp.has_context, cp.variadic_elem, cp.variadic_index)
+	pnames := make([]string, cp.param_count)
+	for i in 0 ..< cp.param_count {
+		pnames[i] = cp.locals[i].name
+	}
+	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic, !cp.has_context, cp.variadic_elem, cp.variadic_index, pnames)
 }
 
 @(private)
@@ -5377,12 +5388,6 @@ diag.add(c.diags, e.pos, "expression of type %s is not callable", type_name(&c.p
 		return nil
 	}
 	pd := types.proc_data(&c.program.types, callee_expr.type)
-	for n in e.arg_names {
-		if n != "" {
-			diag.add(c.diags, e.pos, "named arguments are not supported for indirect calls yet")
-			return nil
-		}
-	}
 	if pd.variadic_index >= 0 {
 		if pd.variadic_index != len(pd.params) - 1 {
 			diag.add(c.diags, e.pos, "indirect variadic calls with parameters after the variadic parameter are not supported yet")
@@ -5404,20 +5409,68 @@ diag.add(c.diags, e.pos, "expression of type %s is not callable", type_name(&c.p
 		out.args = make([]^checked.Expr, len(pd.params))
 		pack_extras := make([dynamic]^checked.Expr, 0, 4)
 		defer delete(pack_extras)
+		filled := make([]bool, fixed_count)
+		defer delete(filled)
+		next_pos := 0
 		spread_ai := -1
-		pos_index := 0
+		has_variadic_value := false
+		slice_type := types.add_slice(&c.program.types, pd.variadic_elem)
 		for arg, ai in e.args {
+			aname := ""
+			if ai < len(e.arg_names) {
+				aname = e.arg_names[ai]
+			}
 			if arg.kind == .Spread {
-				if spread_ai >= 0 || len(pack_extras) > 0 || pos_index != fixed_count {
+				if aname != "" || spread_ai >= 0 || has_variadic_value || len(pack_extras) > 0 {
 					diag.add(c.diags, arg.pos, "a variadic call can have only one spread argument and no other variadic arguments")
 					return nil
 				}
 				spread_ai = ai
 				continue
 			}
+			target_fixed := -1
+			target_variadic := false
+			if aname != "" {
+				found := -1
+				for pi in 0 ..< len(pd.params) {
+					if pi < len(pd.param_names) && pd.param_names[pi] == aname {
+						found = pi
+						break
+					}
+				}
+				if found < 0 {
+					diag.add(c.diags, arg.pos, "unknown named argument '%s'", aname)
+					return nil
+				}
+				if found == pd.variadic_index {
+					if has_variadic_value || spread_ai >= 0 || len(pack_extras) > 0 {
+						diag.add(c.diags, arg.pos, "a variadic call can have only one spread argument and no other variadic arguments")
+						return nil
+					}
+					target_variadic = true
+				} else {
+					if filled[found] {
+						diag.add(c.diags, arg.pos, "duplicate argument for parameter '%s'", aname)
+						return nil
+					}
+					target_fixed = found
+					filled[found] = true
+				}
+			} else {
+				for next_pos < fixed_count && filled[next_pos] {
+					next_pos += 1
+				}
+				if next_pos < fixed_count {
+					target_fixed = next_pos
+					filled[next_pos] = true
+					next_pos += 1
+				}
+			}
 			saved_exp_ic := c.expected_type
-			if pos_index < len(pd.params) {
-				c.expected_type = pd.params[pos_index]
+			if target_variadic {
+				c.expected_type = slice_type
+			} else if target_fixed >= 0 {
+				c.expected_type = pd.params[target_fixed]
 			} else if pd.variadic_elem != types.INVALID {
 				c.expected_type = pd.variadic_elem
 			}
@@ -5426,16 +5479,24 @@ diag.add(c.diags, e.pos, "expression of type %s is not callable", type_name(&c.p
 			if checked_arg == nil {
 				return nil
 			}
-			if pos_index < fixed_count {
-				if !coerce_expr(c, checked_arg, pd.params[pos_index]) {
-diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[pos_index]))
+			if target_variadic {
+				if !coerce_expr(c, checked_arg, slice_type) {
+					diag.add(c.diags, arg.pos, "variadic argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, slice_type))
 					return nil
 				}
-				out.args[pos_index] = checked_arg
-				pos_index += 1
+				out.args[pd.variadic_index] = checked_arg
+				has_variadic_value = true
 				continue
 			}
-			if spread_ai >= 0 {
+			if target_fixed >= 0 {
+				if !coerce_expr(c, checked_arg, pd.params[target_fixed]) {
+					diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[target_fixed]))
+					return nil
+				}
+				out.args[target_fixed] = checked_arg
+				continue
+			}
+			if spread_ai >= 0 || has_variadic_value {
 				diag.add(c.diags, arg.pos, "a variadic call can have only one spread argument and no other variadic arguments")
 				return nil
 			}
@@ -5445,35 +5506,38 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", ai + 1, type_
 			}
 			append(&pack_extras, checked_arg)
 		}
-		if pos_index < fixed_count {
-			diag.add(c.diags, e.pos, "procedure expects at least %d argument(s), got %d", fixed_count, len(e.args))
-			return nil
+		for pi in 0 ..< fixed_count {
+			if !filled[pi] {
+				diag.add(c.diags, e.pos, "procedure expects at least %d argument(s), got %d", fixed_count, len(e.args))
+				return nil
+			}
 		}
-		slice_type := types.add_slice(&c.program.types, pd.variadic_elem)
-		if spread_ai >= 0 {
-			inner := check_expr(c, e.args[spread_ai].left, false)
-			if inner == nil {
-				return nil
+		if !has_variadic_value {
+			if spread_ai >= 0 {
+				inner := check_expr(c, e.args[spread_ai].left, false)
+				if inner == nil {
+					return nil
+				}
+				inner_kind := types.kind_of(&c.program.types, inner.type)
+				if (inner_kind != .Slice && inner_kind != .Dynamic && inner_kind != .Array) || types.elem_of(&c.program.types, inner.type) != pd.variadic_elem {
+					diag.add(c.diags, e.args[spread_ai].pos, "spread argument does not match variadic element type %s", type_name(&c.program.types, slice_type))
+					return nil
+				}
+				spread_node := new_expr(c)
+				spread_node.kind = .Spread
+				spread_node.pos = e.args[spread_ai].pos
+				spread_node.type = slice_type
+				spread_node.left = inner
+				out.args[pd.variadic_index] = spread_node
+			} else {
+				pack_node := new_expr(c)
+				pack_node.kind = .Variadic_Pack
+				pack_node.pos = e.pos
+				pack_node.type = slice_type
+				pack_node.args = make([]^checked.Expr, len(pack_extras))
+				copy(pack_node.args, pack_extras[:])
+				out.args[pd.variadic_index] = pack_node
 			}
-			inner_kind := types.kind_of(&c.program.types, inner.type)
-			if (inner_kind != .Slice && inner_kind != .Dynamic && inner_kind != .Array) || types.elem_of(&c.program.types, inner.type) != pd.variadic_elem {
-				diag.add(c.diags, e.args[spread_ai].pos, "spread argument does not match variadic element type %s", type_name(&c.program.types, slice_type))
-				return nil
-			}
-			spread_node := new_expr(c)
-			spread_node.kind = .Spread
-			spread_node.pos = e.args[spread_ai].pos
-			spread_node.type = slice_type
-			spread_node.left = inner
-			out.args[pd.variadic_index] = spread_node
-		} else {
-			pack_node := new_expr(c)
-			pack_node.kind = .Variadic_Pack
-			pack_node.pos = e.pos
-			pack_node.type = slice_type
-			pack_node.args = make([]^checked.Expr, len(pack_extras))
-			copy(pack_node.args, pack_extras[:])
-			out.args[pd.variadic_index] = pack_node
 		}
 		if len(pd.returns) > 1 && !allow_multi {
 			diag.add(c.diags, e.pos, "procedure returns %d values; cannot use multiple return values as a single expression", len(pd.returns))
@@ -5502,13 +5566,56 @@ diag.add(c.diags, e.pos, "procedure expects %d argument(s), got %d", len(pd.para
 	} else {
 		out.type = types.INVALID
 	}
-	if len(pd.params) > 0 {
-		out.args = make([]^checked.Expr, len(pd.params))
+	out_args_n := len(pd.params)
+	if len(e.args) > out_args_n {
+		out_args_n = len(e.args)
 	}
+	if out_args_n > 0 {
+		out.args = make([]^checked.Expr, out_args_n)
+	}
+	filled_ni := make([]bool, len(pd.params))
+	defer delete(filled_ni)
+	next_pos_ni := 0
 	for arg, i in e.args {
+		aname := ""
+		if i < len(e.arg_names) {
+			aname = e.arg_names[i]
+		}
+		target := -1
+		if aname != "" {
+			for pi in 0 ..< len(pd.params) {
+				if pi < len(pd.param_names) && pd.param_names[pi] == aname {
+					target = pi
+					break
+				}
+			}
+			if target < 0 {
+				diag.add(c.diags, arg.pos, "unknown named argument '%s'", aname)
+				return nil
+			}
+			if filled_ni[target] {
+				diag.add(c.diags, arg.pos, "duplicate argument for parameter '%s'", aname)
+				return nil
+			}
+			filled_ni[target] = true
+		} else {
+			for next_pos_ni < len(pd.params) && filled_ni[next_pos_ni] {
+				next_pos_ni += 1
+			}
+			if next_pos_ni < len(pd.params) {
+				target = next_pos_ni
+				filled_ni[target] = true
+				next_pos_ni += 1
+			} else if pd.is_variadic {
+				target = i
+			} else {
+				diag.add(c.diags, e.pos, "procedure expects %d argument(s), got %d", len(pd.params), len(e.args))
+				return nil
+			}
+		}
 		saved_exp_ic2 := c.expected_type
-		if i < len(pd.params) {
-			c.expected_type = pd.params[i]
+		if target < len(pd.params) {
+			c.expected_type = pd.params[target]
 		} else if pd.variadic_elem != types.INVALID {
 			c.expected_type = pd.variadic_elem
 		}
@@ -5517,12 +5624,12 @@ diag.add(c.diags, e.pos, "procedure expects %d argument(s), got %d", len(pd.para
 		if checked_arg == nil {
 			return nil
 		}
-		if i < len(pd.params) {
-			if !coerce_expr(c, checked_arg, pd.params[i]) {
-diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[i]))
+		if target < len(pd.params) {
+			if !coerce_expr(c, checked_arg, pd.params[target]) {
+diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.params[target]))
 				return nil
 			}
-			out.args[i] = checked_arg
+			out.args[target] = checked_arg
 			continue
 		}
 		if checked_arg.type == types.VOID || checked_arg.type == types.INVALID {
@@ -5537,9 +5644,12 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 			diag.add(c.diags, arg.pos, "variadic argument %d has type %s; variadic arguments must be scalars or pointers", i + 1, type_name(&c.program.types, checked_arg.type))
 			return nil
 		}
-		out.args[i] = checked_arg
+		out.args[target] = checked_arg
 	}
-	for fi_fill in len(e.args) ..< len(pd.params) {
+	for fi_fill in 0 ..< len(pd.params) {
+		if out.args[fi_fill] != nil {
+			continue
+		}
 		fill_t := pd.params[fi_fill]
 		fill_expr := new_expr(c)
 		fill_expr.pos = e.pos
@@ -7358,7 +7468,11 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				append(&return_ids, rt)
 			}
 		}
-		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless, variadic_elem, variadic_index), true
+		param_names := make([]string, len(te.proc_params))
+		for pp, ppi in te.proc_params {
+			param_names[ppi] = pp.name
+		}
+		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless, variadic_elem, variadic_index, param_names), true
 	}
 	if te.kind == .Pointer {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
@@ -7761,6 +7875,28 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			expr.type = want
 			expr.args = lanes
 			return true
+		}
+	}
+	if types.kind_of(&c.program.types, want) == .Array && expr.kind != .Array_Literal && expr.kind != .Struct_Literal && expr.kind != .Set_Literal && expr.kind != .Nil_Literal {
+		wi_arr := types.info_of(&c.program.types, want)
+		ek_arr := types.kind_of(&c.program.types, expr.type)
+		if expr.type == wi_arr.elem || types.is_integer(&c.program.types, wi_arr.elem) && expr.kind == .Int_Literal && expr.type == types.INT || wi_arr.elem == types.RUNE && expr.type == types.RUNE || wi_arr.elem == types.BOOL && ek_arr == .Bool || (types.is_float(&c.program.types, wi_arr.elem) && (expr.kind == .Float_Literal || types.is_float(&c.program.types, expr.type))) {
+			if wi_arr.array_len > 0 {
+				lanes_arr := make([]^checked.Expr, wi_arr.array_len)
+				for li_arr in 0 ..< wi_arr.array_len {
+					cp_arr := new_expr(c)
+					cp_arr^ = expr^
+					cp_arr.pos = expr.pos
+					if !coerce_expr(c, cp_arr, wi_arr.elem) {
+						return false
+					}
+					lanes_arr[li_arr] = cp_arr
+				}
+				expr.kind = .Array_Literal
+				expr.type = want
+				expr.args = lanes_arr
+				return true
+			}
 		}
 	}
 	if types.kind_of(&c.program.types, want) == .Struct && expr.kind == .Struct_Literal && len(expr.args) == 0 {
@@ -8544,6 +8680,8 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					rec_idx_v := len(c.alias_records) - 1
 					param_ids_v := make([dynamic]types.ID, 0, 4)
 					defer delete(param_ids_v)
+					param_names_v := make([dynamic]string, 0, 4)
+					defer delete(param_names_v)
 					for &pp_v in tmpl_v.decl.params {
 						if len(pp_v.name) > 0 && pp_v.name[0] == '$' { continue }
 						if pp_v.type_expr != nil {
@@ -8554,6 +8692,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 						} else {
 							append(&param_ids_v, types.INT)
 						}
+						append(&param_names_v, pp_v.name)
 					}
 					ret_ids_v := make([dynamic]types.ID, 0, 2)
 					defer delete(ret_ids_v)
@@ -8582,7 +8721,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 							}
 						}
 					}
-					proc_type_v := types.add_proc_type(&c.program.types, param_ids_v[:], ret_ids_v[:], is_variadic_v, true, variadic_elem_v, variadic_index_v)
+					proc_type_v := types.add_proc_type(&c.program.types, param_ids_v[:], ret_ids_v[:], is_variadic_v, true, variadic_elem_v, variadic_index_v, param_names_v[:])
 					out := new_expr(c)
 					out.kind = .Proc_Value
 					out.pos = e.pos
@@ -8972,6 +9111,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			if is_const_int_expr(expr) {
 				return true
 			}
+			if expr.kind == .Ternary && expr.right != nil && expr.low != nil && is_const_int_expr(expr.right) && is_const_int_expr(expr.low) {
+				return true
+			}
 			_, _, is_neg := negative_int_literal_magnitude(expr)
 			if is_neg { return true }
 			if types.is_enum(&c.program.types, expr.type) || types.kind_of(&c.program.types, expr.type) == .Bit_Set { return false }
@@ -9267,7 +9409,9 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 		if operand == nil {
 			return nil
 		}
-		if !is_lvalue(operand) && operand.kind != .Array_Literal && operand.kind != .Struct_Literal && operand.kind != .Set_Literal && operand.kind != .Type_Assert {
+		operand_kind_ao := types.kind_of(&c.program.types, operand.type)
+		allow_zero_addr := operand.kind == .Nil_Literal && (operand_kind_ao == .Dynamic || operand_kind_ao == .Slice || operand_kind_ao == .String || operand_kind_ao == .Map || operand_kind_ao == .Union || operand_kind_ao == .Any)
+		if !is_lvalue(operand) && operand.kind != .Array_Literal && operand.kind != .Struct_Literal && operand.kind != .Set_Literal && operand.kind != .Type_Assert && !allow_zero_addr {
 diag.add(c.diags, e.pos, "cannot take the address of this expression")
 			return nil
 		}
@@ -9887,24 +10031,9 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			struct_id = types.find_named(&c.program.types, e.name)
 		}
 		if struct_id != types.INVALID && len(e.args) == 0 && types.kind_of(&c.program.types, struct_id) != .Struct && types.kind_of(&c.program.types, struct_id) != .Bit_Set {
-			zk := types.kind_of(&c.program.types, struct_id)
 			zout := new_expr(c)
 			zout.pos = e.pos
-			zout.type = struct_id
-			if zk == .Array || zk == .Simd {
-				zout.kind = .Array_Literal
-				return zout
-			}
-			if zk == .F32 || zk == .F64 {
-				zout.kind = .Float_Literal
-				return zout
-			}
-			if zk == .Bool {
-				zout.kind = .Bool_Literal
-				return zout
-			}
-			zout.kind = .Int_Literal
-			zout.int_value = 0
+			fill_zero_value_expr(c, zout, struct_id)
 			return zout
 		}
 		if struct_id != types.INVALID && (types.kind_of(&c.program.types, struct_id) == .Simd || types.kind_of(&c.program.types, struct_id) == .Array) {
@@ -10232,6 +10361,16 @@ diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 			}
 		}
 		arr_id_base := strip_distinct_id(&c.program.types, arr_id)
+		if types.kind_of(&c.program.types, arr_id_base) == .Dynamic {
+			if len(e.args) == 0 {
+				dyn_zero := new_expr(c)
+				dyn_zero.pos = e.pos
+				fill_zero_value_expr(c, dyn_zero, arr_id)
+				return dyn_zero
+			}
+			diag.add(c.diags, e.pos, "dynamic array literals must be empty")
+			return nil
+		}
 		is_slice_lit := types.kind_of(&c.program.types, arr_id_base) == .Slice
 		slice_lit_type: types.ID = types.INVALID
 		if is_slice_lit {
@@ -11281,6 +11420,23 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 		}
 		if !generic_resolved && group_members == nil {
 			callee_index = find_proc(c.program, e.name)
+			if callee_index >= 0 && handled_intrinsic && e.left == nil && (call_cb == "delete" || call_cb == "free") && len(e.args) >= 1 {
+				saved_nd_del := len(c.diags.items)
+				probe_del := check_expr(c, e.args[0], false)
+				resize(&c.diags.items, saved_nd_del)
+				if probe_del != nil {
+					pk_del := types.kind_of(&c.program.types, probe_del.type)
+					builtin_del_ok := false
+					if call_cb == "delete" {
+						builtin_del_ok = pk_del == .Slice || pk_del == .Dynamic || pk_del == .String || pk_del == .Map
+					} else {
+						builtin_del_ok = pk_del == .Pointer || pk_del == .Multi_Pointer
+					}
+					if builtin_del_ok {
+						callee_index = -1
+					}
+				}
+			}
 			if callee_index < 0 {
 				if call_has_dollar && !call_is_builtin && !is_intrinsic_base_name(call_cb) {
 					if c.program.proc_base_index != nil {
@@ -16595,7 +16751,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool) -> []bool {
 		}
 		r.group_base_head[base_g] = i
 	}
-	if file.uses_map && r.runtime_prefix != "" {
+	if r.runtime_prefix != "" {
 		map_roots := [?]string{
 			"__dynamic_map_get",
 			"__dynamic_map_set_without_hash",
@@ -16653,6 +16809,9 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool) -> []bool {
 		if apd.is_foreign {
 			continue
 		}
+		if apd.deferred_kind != .None && apd.deferred_name != "" {
+			ast_reach_mark_name(&r, apd.deferred_name)
+		}
 		for &param in apd.params {
 			ast_reach_expr(&r, param.default_expr)
 		}
@@ -16675,16 +16834,16 @@ Session :: struct {
 	reachable_only: bool,
 }
 
-check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, nil)
+check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies)
 }
 
 check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, session)
+	return check_impl(file, diags, reachable_only, show_timings, session, false)
 }
 
 @(private)
-check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil) -> (program: checked.Program, ok: bool) {
+check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false) -> (program: checked.Program, ok: bool) {
 	if file.package_name != "main" {
 		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
 		return {}, false
@@ -17543,6 +17702,8 @@ types.add_alias(&program.types, cd.name, tid)
 		cp: checked.Procedure
 		tmp_c.procedure = &cp
 		cp.name = apd.name
+		cp.deferred_kind = checked.Deferred_Proc_Kind(apd.deferred_kind)
+		cp.deferred_name = apd.deferred_name
 		cp.is_foreign = apd.is_foreign
 		cp.is_stub = apd.is_stub
 		cp.is_init = apd.is_init
@@ -17713,6 +17874,16 @@ types.add_alias(&program.types, cd.name, tid)
 		register_proc_index(&program, apd.name, sig_idx)
 	}
 
+	for &cp_def in program.procs {
+		if cp_def.deferred_kind != .None && cp_def.deferred_name != "" {
+			if di_def := find_proc(&program, cp_def.deferred_name); di_def >= 0 {
+				cp_def.deferred_proc = di_def
+			} else {
+				diag.add(diags, file.package_pos, "deferred procedure '%s' for '%s' not found", cp_def.deferred_name, cp_def.name)
+				valid = false
+			}
+		}
+	}
 	if !has_main {
 		diag.add(diags, file.package_pos, "no 'main' procedure found")
 		valid = false
@@ -18186,6 +18357,7 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 	}
 	reach: Reach_State
+	reach.prog = &program
 	reach.needed = make([]bool, len(file.procs))
 	reach.ast_of_proc = make([]int, len(program.procs))
 	for i_aop in 0 ..< len(reach.ast_of_proc) {
@@ -18214,7 +18386,7 @@ types.add_alias(&program.types, cd.name, tid)
 			seed_ctx_root = true
 		}
 		seed_map_root := false
-		if file.uses_map && proc_index_of_apd[i_root] >= 0 {
+		if proc_index_of_apd[i_root] >= 0 {
 			base_name_root := call_base_name(apd_r.name)
 			for mr_root in map_reach_roots {
 				if base_name_root == mr_root {
@@ -18320,6 +18492,9 @@ types.add_alias(&program.types, cd.name, tid)
 			continue
 		}
 		if proc_index_of_apd[i] < 0 {
+			continue
+		}
+		if skip_imported_bodies && len(apd.name) >= 5 && apd.name[:5] == "__pkg" && apd.deferred_kind == .None {
 			continue
 		}
 		c.procedure = &program.procs[proc_index_of_apd[i]]
@@ -18429,11 +18604,24 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.kind == .Ident {
 			is_group_alias := false
-			for &grp in proc_groups {
-				if grp.name == const_env.entries[i].decl.expr.name || find_generic_template(&tmp_c, const_env.entries[i].decl.expr.name) >= 0 {
+			cur_alias := const_env.entries[i].decl.expr.name
+			for hop_alias in 0 ..< 8 {
+				if is_builtin_name(cur_alias) || find_proc(&program, cur_alias) >= 0 || find_generic_template(&tmp_c, cur_alias) >= 0 {
 					is_group_alias = true
 					break
 				}
+				for &grp in proc_groups {
+					if grp.name == cur_alias || same_pkg_base_name(grp.name, cur_alias) {
+						is_group_alias = true
+						break
+					}
+				}
+				if is_group_alias { break }
+				ci_alias := find_const(&const_env, cur_alias)
+				if ci_alias < 0 { break }
+				decl_alias := const_env.entries[ci_alias].decl
+				if decl_alias == nil || decl_alias.expr == nil || decl_alias.expr.kind != .Ident { break }
+				cur_alias = decl_alias.expr.name
 			}
 			if is_group_alias {
 				continue

@@ -1169,6 +1169,26 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 	}
 
+	if !is_indirect && callee_proc != nil && callee_proc.deferred_kind == .In && callee_proc.deferred_proc >= 0 && callee_proc.deferred_proc < len(p.m.program.procs) {
+		target_dp := &p.m.program.procs[callee_proc.deferred_proc]
+		dp_argc := len(stage_offsets)
+		if target_dp.param_count < dp_argc {
+			dp_argc = target_dp.param_count
+		}
+		dp_args := make([]^checked.Expr, dp_argc)
+		for dpi in 0 ..< dp_argc {
+			dp_args[dpi] = frame_temp_expr(target_dp.locals[dpi].type, stage_offsets[dpi])
+		}
+		dp_call := new(checked.Expr)
+		dp_call.kind = .Call
+		dp_call.callee = callee_proc.deferred_proc
+		dp_call.type = target_dp.return_type if len(target_dp.returns) == 1 else types.VOID
+		dp_call.args = dp_args
+		dp_stmt := new(checked.Stmt)
+		dp_stmt.kind = .Defer
+		dp_stmt.expr = dp_call
+		append(&p.defers, dp_stmt)
+	}
 	total_stack := layout.stack_bytes
 	if (p.stack_depth + total_stack) % 16 != 0 {
 		total_stack += 8
@@ -2034,7 +2054,17 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Array_Literal, .Struct_Literal, .Set_Literal:
 		emit_expr(p, expr)
 
-	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
+	case .Frame_Temp:
+		lea_r64_m64(e, .RAX, .RBP, -i32(expr.int_value))
+
+	case .Nil_Literal:
+		nil_size := types.size_of(&p.m.program.types, expr.type)
+		if nil_size < 8 { nil_size = 8 }
+		nil_temp := alloc_temp(p, nil_size)
+		emit_zero_bytes_at_rbp(p, -i32(nil_temp), nil_size)
+		lea_r64_m64(e, .RAX, .RBP, -i32(nil_temp))
+
+	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Swizzle, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
 	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info:
 		unreachable()
 	}
@@ -4428,24 +4458,235 @@ emit_mmap_alloc :: proc(p: ^Proc_Builder, size_reg: Reg) {
 }
 
 @(private)
+Allocator_Backend_Info :: struct {
+	available:      bool,
+	alloc_field_off: int,
+	proc_off:       int,
+	data_off:       int,
+	proc_type:      types.ID,
+	loc_type:       types.ID,
+	loc_size:       int,
+	ret_data_off:   int,
+	ret_err_off:    int,
+	param_types:    []types.ID,
+}
+
+@(private)
+frame_temp_expr :: proc(type_id: types.ID, temp_off: int) -> ^checked.Expr {
+	ex := new(checked.Expr)
+	ex.kind = .Frame_Temp
+	ex.type = type_id
+	ex.int_value = u64(temp_off)
+	return ex
+}
+
+@(private)
+int_literal_expr :: proc(type_id: types.ID, value: u64) -> ^checked.Expr {
+	ex := new(checked.Expr)
+	ex.kind = .Int_Literal
+	ex.type = type_id
+	ex.int_value = value
+	return ex
+}
+
+@(private)
+nil_literal_expr :: proc(type_id: types.ID) -> ^checked.Expr {
+	ex := new(checked.Expr)
+	ex.kind = .Nil_Literal
+	ex.type = type_id
+	return ex
+}
+
+@(private)
+get_allocator_backend_info :: proc(p: ^Proc_Builder) -> Allocator_Backend_Info {
+	info := Allocator_Backend_Info{}
+	tt := &p.m.program.types
+	if p.procedure == nil || p.procedure.context_local < 0 {
+		return info
+	}
+	ctx_id := types.find_runtime_context(tt)
+	if ctx_id == types.INVALID {
+		return info
+	}
+	ctx_local_type := p.procedure.locals[p.procedure.context_local].type
+	ctx_ltk := types.kind_of(tt, ctx_local_type)
+	if ctx_ltk != .Struct && ctx_ltk != .Context {
+		return info
+	}
+	ctx_data := types.struct_data(tt, ctx_id)
+	alloc_field_off := -1
+	alloc_type: types.ID = types.INVALID
+	for f in ctx_data.fields {
+		if f.name == "allocator" {
+			alloc_field_off = f.offset
+			alloc_type = f.type
+			break
+		}
+	}
+	if alloc_field_off < 0 || alloc_type == types.INVALID {
+		return info
+	}
+	alloc_data := types.struct_data(tt, alloc_type)
+	proc_off := -1
+	data_off := -1
+	proc_type: types.ID = types.INVALID
+	for f in alloc_data.fields {
+		if f.name == "procedure" {
+			proc_off = f.offset
+			proc_type = f.type
+		} else if f.name == "data" {
+			data_off = f.offset
+		}
+	}
+	if proc_off < 0 || data_off < 0 || types.kind_of(tt, proc_type) != .Procedure {
+		return info
+	}
+	pd := types.proc_data(tt, proc_type)
+	if len(pd.params) < 6 || len(pd.returns) < 2 {
+		return info
+	}
+	info.available = true
+	info.alloc_field_off = alloc_field_off
+	info.proc_off = proc_off
+	info.data_off = data_off
+	info.proc_type = proc_type
+	info.param_types = pd.params[:]
+	if len(pd.params) >= 7 {
+		info.loc_type = pd.params[6]
+		info.loc_size = types.size_of(tt, info.loc_type)
+	}
+	cursor := 0
+	info.ret_data_off = return_slot_offset(tt, pd.returns[0], &cursor)
+	info.ret_err_off = return_slot_offset(tt, pd.returns[1], &cursor)
+	return info
+}
+
+@(private)
+emit_context_ptr_to_reg :: proc(p: ^Proc_Builder, dst: Reg) {
+	e := &p.m.e
+	ctx_local := p.procedure.context_local
+	ctx_type := p.procedure.locals[ctx_local].type
+	if types.kind_of(&p.m.program.types, ctx_type) == .Struct {
+		lea_r64_m64(e, dst, .RBP, local_disp_of(p, ctx_local))
+	} else {
+		mov_r64_m64(e, dst, .RBP, local_disp_of(p, ctx_local))
+	}
+}
+
+@(private)
+emit_context_allocator_to_temps :: proc(p: ^Proc_Builder, info: Allocator_Backend_Info, proc_temp, data_temp: int) {
+	e := &p.m.e
+	emit_context_ptr_to_reg(p, .RAX)
+	lea_r64_m64(e, .RCX, .RAX, i32(info.alloc_field_off))
+	mov_r64_m64(e, .RDX, .RCX, i32(info.proc_off))
+	mov_m64_r64(e, .RBP, -i32(proc_temp), .RDX)
+	mov_r64_m64(e, .RDX, .RCX, i32(info.data_off))
+	mov_m64_r64(e, .RBP, -i32(data_temp), .RDX)
+}
+
+@(private)
+emit_allocator_invoke_temps :: proc(p: ^Proc_Builder, info: Allocator_Backend_Info, mode: u64, size_temp, align_temp, old_ptr_temp, old_size_temp, proc_temp, data_temp: int) -> (res_data_temp: int, res_len_temp: int, ok: bool) {
+	if !info.available || len(info.param_types) < 6 {
+		return 0, 0, false
+	}
+	e := &p.m.e
+	loc_slot := info.loc_size
+	if loc_slot < 8 {
+		loc_slot = 8
+	}
+	loc_temp := alloc_temp(p, loc_slot)
+	emit_zero_bytes_at_rbp(p, -i32(loc_temp), loc_slot)
+	args_buf: [8]^checked.Expr
+	argc := 0
+	args_buf[argc] = frame_temp_expr(info.param_types[0], data_temp)
+	argc += 1
+	args_buf[argc] = int_literal_expr(info.param_types[1], mode)
+	argc += 1
+	args_buf[argc] = frame_temp_expr(info.param_types[2], size_temp)
+	argc += 1
+	args_buf[argc] = frame_temp_expr(info.param_types[3], align_temp)
+	argc += 1
+	if old_ptr_temp >= 0 {
+		args_buf[argc] = frame_temp_expr(info.param_types[4], old_ptr_temp)
+	} else {
+		args_buf[argc] = nil_literal_expr(info.param_types[4])
+	}
+	argc += 1
+	args_buf[argc] = frame_temp_expr(info.param_types[5], old_size_temp)
+	argc += 1
+	if len(info.param_types) >= 7 {
+		args_buf[argc] = frame_temp_expr(info.param_types[6], loc_temp)
+		argc += 1
+	}
+	call := new(checked.Expr)
+	call.kind = .Call
+	call.callee = -1
+	call.left = frame_temp_expr(info.proc_type, proc_temp)
+	call.args = args_buf[:argc]
+	ret_buf := emit_call(p, call)
+	res_data_temp = alloc_temp(p, 8)
+	res_len_temp = alloc_temp(p, 8)
+	lea_r64_m64(e, .RAX, .RBP, -i32(ret_buf) + i32(info.ret_data_off))
+	mov_r64_m64(e, .RCX, .RAX, 0)
+	mov_m64_r64(e, .RBP, -i32(res_data_temp), .RCX)
+	mov_r64_m64(e, .RCX, .RAX, 8)
+	mov_m64_r64(e, .RBP, -i32(res_len_temp), .RCX)
+	ok = true
+	return
+}
+
+@(private)
+emit_allocator_invoke_context :: proc(p: ^Proc_Builder, mode: u64, size_temp, align_temp, old_ptr_temp, old_size_temp: int) -> (res_data_temp: int, res_len_temp: int, ok: bool) {
+	info := get_allocator_backend_info(p)
+	if !info.available {
+		return 0, 0, false
+	}
+	proc_temp := alloc_temp(p, 8)
+	data_temp := alloc_temp(p, 8)
+	emit_context_allocator_to_temps(p, info, proc_temp, data_temp)
+	return emit_allocator_invoke_temps(p, info, mode, size_temp, align_temp, old_ptr_temp, old_size_temp, proc_temp, data_temp)
+}
+
+@(private)
+emit_store_context_allocator_to_disp :: proc(p: ^Proc_Builder, info: Allocator_Backend_Info, disp: i32, allocator_field_off: int) {
+	e := &p.m.e
+	emit_context_ptr_to_reg(p, .RAX)
+	lea_r64_m64(e, .RCX, .RAX, i32(info.alloc_field_off))
+	mov_r64_m64(e, .RDX, .RCX, i32(info.proc_off))
+	mov_m64_r64(e, .RBP, disp + i32(allocator_field_off + info.proc_off), .RDX)
+	mov_r64_m64(e, .RDX, .RCX, i32(info.data_off))
+	mov_m64_r64(e, .RBP, disp + i32(allocator_field_off + info.data_off), .RDX)
+}
+
+@(private)
 emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
-	if types.kind_of(tt, expr.type) == .Map {
-		temp_off := alloc_temp(p, 32)
-		emit_zero_bytes_at_rbp(p, -i32(temp_off), 32)
-		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-		return
-	}
+	alloc_info := get_allocator_backend_info(p)
 	make_base := expr.type
 	for types.is_distinct(tt, make_base) {
 		make_base = types.elem_of(tt, make_base)
 	}
-	is_dynamic := types.kind_of(tt, make_base) == .Dynamic
-	header_size := 24 if is_dynamic else 16
-	elem_size := types.size_of(tt, types.elem_of(tt, make_base))
+	make_kind := types.kind_of(tt, make_base)
+	if make_kind == .Map {
+		temp_off := alloc_temp(p, 32)
+		emit_zero_bytes_at_rbp(p, -i32(temp_off), 32)
+		if alloc_info.available {
+			emit_store_context_allocator_to_disp(p, alloc_info, -i32(temp_off), 16)
+		}
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		return
+	}
+	is_dynamic := make_kind == .Dynamic
+	header_size := 40 if is_dynamic else 16
+	elem_type := types.elem_of(tt, make_base)
+	elem_size := types.size_of(tt, elem_type)
+	if elem_size < 1 {
+		elem_size = 1
+	}
 	temp_off := alloc_temp(p, header_size)
 	base := -i32(temp_off)
+	emit_zero_bytes_at_rbp(p, base, header_size)
 	if expr.left != nil {
 		emit_expr(p, expr.left)
 	} else {
@@ -4468,9 +4709,34 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	test_r64_r64(e, .RCX, .RCX)
 	have_data := new_label(p)
 	emit_jcc(p, .E, have_data)
-	emit_mmap_alloc(p, .RCX)
+	if alloc_info.available {
+		size_temp := alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(size_temp), .RCX)
+		align_temp := alloc_temp(p, 8)
+		align_val := types.align_of(tt, elem_type)
+		if align_val < 1 {
+			align_val = 1
+		}
+		mov_r64_imm64(e, .R10, u64(align_val))
+		mov_m64_r64(e, .RBP, -i32(align_temp), .R10)
+		old_size_temp := alloc_temp(p, 8)
+		xor_r32_r32(e, .R10, .R10)
+		mov_m64_r64(e, .RBP, -i32(old_size_temp), .R10)
+		res_data, _, ok_alloc := emit_allocator_invoke_context(p, 0, size_temp, align_temp, -1, old_size_temp)
+		if ok_alloc {
+			mov_r64_m64(e, .RAX, .RBP, -i32(res_data))
+		} else {
+			mov_r64_m64(e, .RCX, .RBP, -i32(size_temp))
+			emit_mmap_alloc(p, .RCX)
+		}
+	} else {
+		emit_mmap_alloc(p, .RCX)
+	}
 	mov_m64_r64(e, .RBP, base, .RAX)
 	bind_label(p, have_data)
+	if is_dynamic && alloc_info.available {
+		emit_store_context_allocator_to_disp(p, alloc_info, base, 24)
+	}
 	lea_r64_m64(e, .RAX, .RBP, base)
 }
 
@@ -4478,12 +4744,130 @@ emit_make_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 emit_new_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
-	size := types.size_of(tt, types.elem_of(tt, expr.type))
+	elem_type := types.elem_of(tt, expr.type)
+	size := types.size_of(tt, elem_type)
 	if size < 1 {
 		size = 1
 	}
+	alloc_info := get_allocator_backend_info(p)
+	if alloc_info.available {
+		size_temp := alloc_temp(p, 8)
+		mov_r64_imm64(e, .RAX, u64(size))
+		mov_m64_r64(e, .RBP, -i32(size_temp), .RAX)
+		align_temp := alloc_temp(p, 8)
+		align_val := types.align_of(tt, elem_type)
+		if align_val < 1 {
+			align_val = 1
+		}
+		mov_r64_imm64(e, .RAX, u64(align_val))
+		mov_m64_r64(e, .RBP, -i32(align_temp), .RAX)
+		old_size_temp := alloc_temp(p, 8)
+		xor_r32_r32(e, .RAX, .RAX)
+		mov_m64_r64(e, .RBP, -i32(old_size_temp), .RAX)
+		res_data, _, ok_alloc := emit_allocator_invoke_context(p, 0, size_temp, align_temp, -1, old_size_temp)
+		if ok_alloc {
+			mov_r64_m64(e, .RAX, .RBP, -i32(res_data))
+			return
+		}
+	}
 	mov_r64_imm64(e, .RCX, u64(size))
 	emit_mmap_alloc(p, .RCX)
+}
+
+@(private)
+emit_free_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	arg_kind := types.kind_of(tt, expr.left.type)
+	info := get_allocator_backend_info(p)
+	if info.available && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .Slice || arg_kind == .String || arg_kind == .Dynamic || arg_kind == .Map) {
+		zero_temp := alloc_temp(p, 8)
+		xor_r32_r32(e, .R10, .R10)
+		mov_m64_r64(e, .RBP, -i32(zero_temp), .R10)
+		done_l := new_label(p)
+		if arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr {
+			emit_expr(p, expr.left)
+			ptr_temp := alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(ptr_temp), .RAX)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, done_l)
+			emit_allocator_invoke_context(p, 1, zero_temp, zero_temp, ptr_temp, zero_temp)
+			emit_jmp(p, done_l)
+			bind_label(p, done_l)
+		} else {
+			emit_expr(p, expr.left)
+			hdr_temp := alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(hdr_temp), .RAX)
+			ptr_temp := alloc_temp(p, 8)
+			old_size_temp := alloc_temp(p, 8)
+			proc_temp := alloc_temp(p, 8)
+			data_temp := alloc_temp(p, 8)
+			if arg_kind == .Dynamic {
+				mov_r64_m64(e, .RCX, .RAX, 0)
+				mov_m64_r64(e, .RBP, -i32(ptr_temp), .RCX)
+				base_dyn := expr.left.type
+				for types.is_distinct(tt, base_dyn) { base_dyn = types.elem_of(tt, base_dyn) }
+				elem_size := types.size_of(tt, types.elem_of(tt, base_dyn))
+				if elem_size < 1 { elem_size = 1 }
+				mov_r64_m64(e, .RDX, .RAX, 16)
+				mov_r64_imm64(e, .R10, u64(elem_size))
+				imul_r64_r64(e, .RDX, .R10)
+				mov_m64_r64(e, .RBP, -i32(old_size_temp), .RDX)
+				mov_r64_m64(e, .RDX, .RAX, i32(24 + info.proc_off))
+				mov_m64_r64(e, .RBP, -i32(proc_temp), .RDX)
+				mov_r64_m64(e, .RDX, .RAX, i32(24 + info.data_off))
+				mov_m64_r64(e, .RBP, -i32(data_temp), .RDX)
+				mov_r64_m64(e, .RDX, .RBP, -i32(proc_temp))
+				test_r64_r64(e, .RDX, .RDX)
+				has_proc_l := new_label(p)
+				emit_jcc(p, .NE, has_proc_l)
+				emit_context_allocator_to_temps(p, info, proc_temp, data_temp)
+				bind_label(p, has_proc_l)
+			} else if arg_kind == .Slice || arg_kind == .String {
+				mov_r64_m64(e, .RCX, .RAX, 0)
+				mov_m64_r64(e, .RBP, -i32(ptr_temp), .RCX)
+				old_size_val := 1
+				if arg_kind == .Slice {
+					old_size_val = types.size_of(tt, types.elem_of(tt, expr.left.type))
+					if old_size_val < 1 { old_size_val = 1 }
+				}
+				mov_r64_m64(e, .RDX, .RAX, 8)
+				if old_size_val != 1 {
+					mov_r64_imm64(e, .R10, u64(old_size_val))
+					imul_r64_r64(e, .RDX, .R10)
+				}
+				mov_m64_r64(e, .RBP, -i32(old_size_temp), .RDX)
+				emit_context_allocator_to_temps(p, info, proc_temp, data_temp)
+			} else {
+				// Map: data pointer has log2 capacity in the low six bits.
+				mov_r64_m64(e, .RCX, .RAX, 0)
+				mov_r64_imm64(e, .RDX, ~u64(63))
+				and_r64_r64(e, .RCX, .RDX)
+				mov_m64_r64(e, .RBP, -i32(ptr_temp), .RCX)
+				mov_r64_imm64(e, .RDX, 0)
+				mov_m64_r64(e, .RBP, -i32(old_size_temp), .RDX)
+				mov_r64_m64(e, .RDX, .RAX, i32(16 + info.proc_off))
+				mov_m64_r64(e, .RBP, -i32(proc_temp), .RDX)
+				mov_r64_m64(e, .RDX, .RAX, i32(16 + info.data_off))
+				mov_m64_r64(e, .RBP, -i32(data_temp), .RDX)
+				mov_r64_m64(e, .RDX, .RBP, -i32(proc_temp))
+				test_r64_r64(e, .RDX, .RDX)
+				has_proc_map_l := new_label(p)
+				emit_jcc(p, .NE, has_proc_map_l)
+				emit_context_allocator_to_temps(p, info, proc_temp, data_temp)
+				bind_label(p, has_proc_map_l)
+			}
+			mov_r64_m64(e, .RCX, .RBP, -i32(ptr_temp))
+			test_r64_r64(e, .RCX, .RCX)
+			emit_jcc(p, .E, done_l)
+			emit_allocator_invoke_temps(p, info, 1, zero_temp, zero_temp, ptr_temp, old_size_temp, proc_temp, data_temp)
+			emit_jmp(p, done_l)
+			bind_label(p, done_l)
+		}
+	} else {
+		emit_expr(p, expr.left)
+	}
+	xor_r32_r32(e, .RAX, .RAX)
 }
 
 @(private)
@@ -4548,29 +4932,96 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	emit_jmp(p, grow_loop)
 	bind_label(p, grow_done)
 	mov_m64_r64(e, .RBP, -i32(newcap_temp), .RAX)
-	mov_r64_imm64(e, .RCX, u64(elem_size))
-	imul_r64_r64(e, .RAX, .RCX)
-	mov_r64_r64(e, .RSI, .RAX)
-	mov_r32_imm32(e, .RDI, 0)
-	mov_r32_imm32(e, .RDX, 3)
-	mov_r64_imm64(e, .R10, 0x22)
-	mov_r64_imm64(e, .R8, ~u64(0))
-	mov_r32_imm32(e, .R9, 0)
-	mov_r64_imm64(e, .RAX, 9)
-	syscall(e)
-	mov_m64_r64(e, .RBP, -i32(buf_temp), .RAX)
-	mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
-	mov_r64_m64(e, .RDX, .R9, 8)
-	mov_r64_imm64(e, .RAX, u64(elem_size))
-	imul_r64_r64(e, .RDX, .RAX)
-	mov_r64_m64(e, .RAX, .R9, 0)
-	mov_r64_m64(e, .RCX, .RBP, -i32(buf_temp))
-	emit_runtime_byte_copy(p)
-	mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
-	mov_r64_m64(e, .RAX, .RBP, -i32(buf_temp))
-	mov_m64_r64(e, .R9, 0, .RAX)
-	mov_r64_m64(e, .RAX, .RBP, -i32(newcap_temp))
-	mov_m64_r64(e, .R9, 16, .RAX)
+	alloc_info := get_allocator_backend_info(p)
+	if alloc_info.available {
+		size_temp := alloc_temp(p, 8)
+		align_temp := alloc_temp(p, 8)
+		old_size_temp := alloc_temp(p, 8)
+		old_ptr_temp := alloc_temp(p, 8)
+		proc_temp := alloc_temp(p, 8)
+		data_temp := alloc_temp(p, 8)
+		zero_temp := alloc_temp(p, 8)
+		mov_r64_imm64(e, .RCX, u64(elem_size))
+		imul_r64_r64(e, .RAX, .RCX)
+		mov_m64_r64(e, .RBP, -i32(size_temp), .RAX)
+		align_val := types.align_of(tt, elem_type)
+		if align_val < 1 { align_val = 1 }
+		mov_r64_imm64(e, .R10, u64(align_val))
+		mov_m64_r64(e, .RBP, -i32(align_temp), .R10)
+		xor_r32_r32(e, .R10, .R10)
+		mov_m64_r64(e, .RBP, -i32(zero_temp), .R10)
+		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
+		mov_r64_m64(e, .RAX, .R9, 0)
+		mov_m64_r64(e, .RBP, -i32(old_ptr_temp), .RAX)
+		mov_r64_m64(e, .RDX, .R9, 8)
+		mov_r64_imm64(e, .R10, u64(elem_size))
+		imul_r64_r64(e, .RDX, .R10)
+		mov_m64_r64(e, .RBP, -i32(old_size_temp), .RDX)
+		mov_r64_m64(e, .RAX, .R9, i32(24 + alloc_info.proc_off))
+		mov_m64_r64(e, .RBP, -i32(proc_temp), .RAX)
+		mov_r64_m64(e, .RAX, .R9, i32(24 + alloc_info.data_off))
+		mov_m64_r64(e, .RBP, -i32(data_temp), .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(proc_temp))
+		test_r64_r64(e, .RAX, .RAX)
+		has_proc_l := new_label(p)
+		emit_jcc(p, .NE, has_proc_l)
+		emit_context_allocator_to_temps(p, alloc_info, proc_temp, data_temp)
+		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
+		mov_r64_m64(e, .RAX, .RBP, -i32(proc_temp))
+		mov_m64_r64(e, .R9, i32(24 + alloc_info.proc_off), .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(data_temp))
+		mov_m64_r64(e, .R9, i32(24 + alloc_info.data_off), .RAX)
+		bind_label(p, has_proc_l)
+		res_new, _, ok_new := emit_allocator_invoke_temps(p, alloc_info, 0, size_temp, align_temp, -1, zero_temp, proc_temp, data_temp)
+		if ok_new {
+			mov_r64_m64(e, .RAX, .RBP, -i32(res_new))
+			mov_m64_r64(e, .RBP, -i32(buf_temp), .RAX)
+		}
+		// Copy the old elements into the new buffer.
+		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
+		mov_r64_m64(e, .RDX, .R9, 8)
+		mov_r64_imm64(e, .RAX, u64(elem_size))
+		imul_r64_r64(e, .RDX, .RAX)
+		mov_r64_m64(e, .RAX, .R9, 0)
+		mov_r64_m64(e, .RCX, .RBP, -i32(buf_temp))
+		emit_runtime_byte_copy(p)
+		// Free the old buffer if present, using the same allocator.
+		mov_r64_m64(e, .RAX, .RBP, -i32(old_ptr_temp))
+		test_r64_r64(e, .RAX, .RAX)
+		skip_free_l := new_label(p)
+		emit_jcc(p, .E, skip_free_l)
+		emit_allocator_invoke_temps(p, alloc_info, 1, zero_temp, zero_temp, old_ptr_temp, old_size_temp, proc_temp, data_temp)
+		bind_label(p, skip_free_l)
+		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
+		mov_r64_m64(e, .RAX, .RBP, -i32(buf_temp))
+		mov_m64_r64(e, .R9, 0, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(newcap_temp))
+		mov_m64_r64(e, .R9, 16, .RAX)
+	} else {
+		mov_r64_imm64(e, .RCX, u64(elem_size))
+		imul_r64_r64(e, .RAX, .RCX)
+		mov_r64_r64(e, .RSI, .RAX)
+		mov_r32_imm32(e, .RDI, 0)
+		mov_r32_imm32(e, .RDX, 3)
+		mov_r64_imm64(e, .R10, 0x22)
+		mov_r64_imm64(e, .R8, ~u64(0))
+		mov_r32_imm32(e, .R9, 0)
+		mov_r64_imm64(e, .RAX, 9)
+		syscall(e)
+		mov_m64_r64(e, .RBP, -i32(buf_temp), .RAX)
+		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
+		mov_r64_m64(e, .RDX, .R9, 8)
+		mov_r64_imm64(e, .RAX, u64(elem_size))
+		imul_r64_r64(e, .RDX, .RAX)
+		mov_r64_m64(e, .RAX, .R9, 0)
+		mov_r64_m64(e, .RCX, .RBP, -i32(buf_temp))
+		emit_runtime_byte_copy(p)
+		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
+		mov_r64_m64(e, .RAX, .RBP, -i32(buf_temp))
+		mov_m64_r64(e, .R9, 0, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(newcap_temp))
+		mov_m64_r64(e, .R9, 16, .RAX)
+	}
 	bind_label(p, skip_grow)
 	if is_spread {
 		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
@@ -5583,6 +6034,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		}
 
+	case .Frame_Temp:
+		emit_load_value_from_rbp(p, expr.type, -i32(expr.int_value))
+
 	case .Local:
 		local_kind := types.kind_of(&p.m.program.types, expr.type)
 		if is_aggregate_type(p, expr.type) {
@@ -5696,7 +6150,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		{
 			{
 				sk_sl := types.kind_of(&p.m.program.types, expr.type)
-				if sk_sl == .Slice || sk_sl == .String || sk_sl == .Dynamic || sk_sl == .Array || sk_sl == .Struct || sk_sl == .Simd {
+				if sk_sl == .Slice || sk_sl == .String || sk_sl == .Dynamic || sk_sl == .Array || sk_sl == .Struct || sk_sl == .Simd || sk_sl == .Map || sk_sl == .Union || sk_sl == .Any || sk_sl == .Context {
 					temp_off_sl := alloc_temp(p, types.size_of(&p.m.program.types, expr.type))
 					emit_zero_bytes_at_rbp(p, -i32(temp_off_sl), types.size_of(&p.m.program.types, expr.type))
 					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_sl))
@@ -5784,8 +6238,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_new_expr(p, expr)
 
 	case .Free:
-		emit_expr(p, expr.left)
-		xor_r32_r32(e, .RAX, .RAX)
+		emit_free_expr(p, expr)
 
 	case .Caller_Location:
 		emit_caller_location_expr(p, expr)
@@ -6133,13 +6586,13 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					case 2:
 						cmp_r64_r64(e, .RAX, .RCX)
 						jge_keep := new_label(p)
-						emit_jcc(p, .GE, jge_keep)
+						if is_signed_int_kind(ek) { emit_jcc(p, .LE, jge_keep) } else { emit_jcc(p, .BE, jge_keep) }
 						mov_r64_r64(e, .RAX, .RCX)
 						bind_label(p, jge_keep)
 					case 3:
 						cmp_r64_r64(e, .RAX, .RCX)
 						jle_keep := new_label(p)
-						emit_jcc(p, .LE, jle_keep)
+						if is_signed_int_kind(ek) { emit_jcc(p, .GE, jle_keep) } else { emit_jcc(p, .AE, jle_keep) }
 						mov_r64_r64(e, .RAX, .RCX)
 						bind_label(p, jle_keep)
 					case 4: and_r64_r64(e, .RAX, .RCX)
@@ -7744,8 +8197,9 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	case .If:
 		else_label := new_label(p)
 		after_label := new_label(p)
+		if_mark := len(p.defers)
 		if stmt.label != "" {
-			append(&p.loops, Loop_Target{break_label = after_label, continue_label = -1, defer_mark = len(p.defers), is_switch = true, label = stmt.label})
+			append(&p.loops, Loop_Target{break_label = after_label, continue_label = -1, defer_mark = if_mark, is_switch = true, label = stmt.label})
 		}
 		emit_expr(p, stmt.cond)
 		test_r64_r64(e, .RAX, .RAX)
@@ -7768,6 +8222,7 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		} else {
 			bind_label(p, else_label)
 		}
+		emit_and_pop_defers(p, if_mark)
 		if stmt.label != "" {
 			resize(&p.loops, len(p.loops) - 1)
 			bind_label(p, after_label)
@@ -9706,9 +10161,16 @@ mark_reachable_proc :: proc(program: ^checked.Program, reach: []bool, work: ^[dy
 	if idx < 0 || idx >= len(reach) {
 		return
 	}
-	if !reach[idx] {
+	was_needed := reach[idx]
+	if !was_needed {
 		reach[idx] = true
 		append(work, idx)
+	}
+	if program != nil && idx < len(program.procs) {
+		cp_dp := &program.procs[idx]
+		if cp_dp.deferred_kind != .None && cp_dp.deferred_proc > 0 && cp_dp.deferred_proc != idx && cp_dp.deferred_proc < len(reach) && !reach[cp_dp.deferred_proc] {
+			mark_reachable_proc(program, reach, work, cp_dp.deferred_proc)
+		}
 	}
 }
 
