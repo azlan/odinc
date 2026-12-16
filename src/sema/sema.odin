@@ -904,6 +904,44 @@ is_comparable_type :: proc(tt: ^types.Table, id: types.ID, depth: int = 0) -> bo
 }
 
 @(private)
+type_is_comparable_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: int) -> bool {
+	if depth > 16 {
+		return true
+	}
+	tid := tid_in
+	for types.is_distinct(tt, tid) {
+		tid = types.elem_of(tt, tid)
+	}
+	if types.is_enum(tt, tid) {
+		return true
+	}
+	k := types.kind_of(tt, tid)
+	#partial switch k {
+	case .Bool, .F16, .F32, .F64, .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256, .String, .CString, .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .Typeid, .Bit_Set:
+		return true
+	case .Array, .Simd:
+		return type_is_comparable_rec(tt, types.elem_of(tt, tid), depth + 1)
+	case .Struct:
+		for fld_c in types.struct_data(tt, tid).fields {
+			if !type_is_comparable_rec(tt, fld_c.type, depth + 1) {
+				return false
+			}
+		}
+		return true
+	case .Union:
+		for var_c in types.union_data(tt, tid).variants {
+			if !type_is_comparable_rec(tt, var_c, depth + 1) {
+				return false
+			}
+		}
+		return true
+	case .Slice, .Dynamic, .Map, .Any, .Context, .Invalid, .Void:
+		return false
+	}
+	return types.is_integer(tt, tid)
+}
+
+@(private)
 type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> bool {
 	tid := tid_in
 	for types.is_distinct(tt, tid) {
@@ -949,7 +987,7 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 	case "type_is_endian_big": return false
 	case "type_is_indexable": return k == .Array || k == .Slice || k == .String || k == .Dynamic || k == .Pointer || k == .Multi_Pointer
 	case "type_is_sliceable": return k == .Array || k == .Slice || k == .String || k == .Dynamic
-	case "type_is_comparable": return k != .Union && k != .Map && k != .Any && k != .Context
+	case "type_is_comparable": return type_is_comparable_rec(tt, tid_in, 0)
 	case "type_is_simple_compare", "type_is_nearly_simple_compare": return k != .Union && k != .Map && k != .Any && k != .Context
 	case "type_is_dereferenceable": return k == .Pointer || k == .Multi_Pointer || k == .Rawptr || k == .CString || k == .Slice || k == .String || k == .Dynamic
 	case "type_is_valid_map_key": return k != .Union && k != .Map && k != .Any && k != .Slice && k != .Dynamic && k != .Procedure && k != .Context
@@ -9425,6 +9463,18 @@ fill_zero_value_expr :: proc(c: ^Checker, out: ^checked.Expr, tid: types.ID) {
 		}
 	case .Bool:
 		out.kind = .Bool_Literal
+	case .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256:
+		out.kind = .Complex_Construct
+		elem_cx := types.elem_of(tt, base_tid)
+		esize_cx := types.size_of(tt, elem_cx)
+		ncomp_cx := types.size_of(tt, base_tid) / esize_cx if esize_cx > 0 else 2
+		out.args = make([]^checked.Expr, ncomp_cx)
+		for ci_cx in 0 ..< ncomp_cx {
+			child_cx := new_expr(c)
+			child_cx.pos = out.pos
+			out.args[ci_cx] = child_cx
+			fill_zero_value_expr(c, child_cx, elem_cx)
+		}
 	case .F16, .F32, .F64:
 		out.kind = .Float_Literal
 	case .Pointer, .Multi_Pointer, .CString, .Procedure, .Rawptr, .String, .Slice, .Any, .Union, .Dynamic, .Map:
@@ -12509,6 +12559,10 @@ diag.add(c.diags, arg.pos, "set elements must have the same type, got %s and %s"
 					out.type = c.expected_type
 					return out
 				}
+				// Any other expected type (pointer, proc, float, any, ...):
+				// `{}` is its zero value (e.g. `return {}, .Err` for ^T).
+				fill_zero_value_expr(c, out, c.expected_type)
+				return out
 			}
 			out.type = types.INVALID
 			return out
@@ -14058,14 +14112,53 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						infer_arg_type = types.elem_of(&c.program.types, infer_arg_type)
 					}
 					skip_infer_lit := false
-					if checked_args[arg_cursor].kind == .Int_Literal || checked_args[arg_cursor].kind == .Float_Literal || is_const_int_expr(checked_args[arg_cursor]) {
+					arg_is_lit_ternary := checked_args[arg_cursor].kind == .Ternary && checked_args[arg_cursor].right != nil && checked_args[arg_cursor].low != nil && is_const_int_expr(checked_args[arg_cursor].right) && is_const_int_expr(checked_args[arg_cursor].low)
+					if checked_args[arg_cursor].kind == .Int_Literal || checked_args[arg_cursor].kind == .Float_Literal || is_const_int_expr(checked_args[arg_cursor]) || arg_is_lit_ternary {
 						for bnd_lit in bounds {
 							if bnd_lit != types.INVALID { skip_infer_lit = true }
 						}
 					}
 					if !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds) {
-						infer_ok = false
-						break
+						// Literal args that conflict with an already-bound
+						// poly type can still be valid via coercion (e.g. a
+						// string literal boxed into a union $T, or a string
+						// passed where []$E was inferred from another arg).
+						// Accept if every poly param used by this param type
+						// is already bound; arg checking will coerce/verify.
+						lit_kind_ok := checked_args[arg_cursor].kind == .String_Literal || checked_args[arg_cursor].kind == .Bool_Literal || checked_args[arg_cursor].kind == .Nil_Literal || checked_args[arg_cursor].kind == .Ternary
+						if lit_kind_ok {
+							// Only for union-bound poly params (literal boxing
+							// into a union variant); other conflicts must reject
+							// this candidate so overload resolution can proceed.
+							bound_is_union_lit := false
+							for pn_u, pi_u in tmpl.poly_names {
+								if bounds[pi_u] != types.INVALID && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, bounds[pi_u])) == .Union {
+									bound_is_union_lit = true
+								}
+							}
+							if !bound_is_union_lit {
+								lit_kind_ok = false
+							}
+						}
+						all_used_bound := lit_kind_ok
+						if lit_kind_ok {
+							used_any_lit := false
+							for pn_lit, pi_lit in tmpl.poly_names {
+								if type_expr_uses_poly(param.type_expr, []string{pn_lit}) {
+									used_any_lit = true
+									if bounds[pi_lit] == types.INVALID {
+										all_used_bound = false
+									}
+								}
+							}
+							if !used_any_lit {
+								all_used_bound = false
+							}
+						}
+						if !all_used_bound {
+							infer_ok = false
+							break
+						}
 					}
 					arg_cursor += 1
 				}
