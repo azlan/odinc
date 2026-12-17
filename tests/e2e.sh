@@ -5119,6 +5119,99 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run inline_asm_registers 42 'package main
+sum_to :: asm(n: u64) -> (r: u64) [n = %rcx, r = %rax] {
+	xor r, r
+	test n, n
+	jz .done
+.loop:
+	add r, n
+	dec n
+	jnz .loop
+.done:
+}
+double :: asm(n: u64) -> (r: u64) [n -> r] {
+	add r, r
+}
+scratch_view :: asm(a, b: u64) -> (r: u64) [a = %rax, b = %rcx, s: u64, sd: u32 = s, r = %rdx] {
+	xor sd, sd
+	mov s, a
+	add s, b
+	mov r, s
+}
+store_off :: asm(p: ^u64, v: u64) [p = %rdi, v = %rax] {
+	mov [p + 8], v
+}
+load_at :: asm(p: [^]u64, $i: int) -> (r: u64) [p = %rdi, i = %rcx, r = %rax] {
+	mov r, [p + $i*8]
+}
+main :: proc() -> int {
+	if sum_to(5) != 15 { return 1 }
+	if double(21) != 42 { return 2 }
+	if scratch_view(20, 22) != 42 { return 3 }
+	pair := [2]u64{0, 0}
+	store_off(raw_data(pair[:]), 7)
+	if pair[1] != 7 { return 4 }
+	if load_at(raw_data(pair[:]), 1) != 7 { return 5 }
+	return 42
+}'
+
+build_and_run inline_asm_rdtsc_cpuid 42 'package main
+stamp :: asm() -> (lo, hi: u64) [lo = %rax, hi = %rdx] {
+	rdtsc
+}
+cpu :: asm(leaf: u32) -> (a, b, c, d: u32) [
+	leaf = %eax, a = %eax, b = %ebx, c = %ecx, d = %edx,
+] {
+	cpuid
+}
+main :: proc() -> int {
+	lo, hi := stamp()
+	if lo == 0 && hi == 0 { return 1 }
+	a, b, c, d := cpu(0)
+	if a == 0 { return 2 }
+	vendor := [3]u32{b, d, c}
+	for word in vendor {
+		if word == 0 { return 3 }
+		for shift in 0 ..< 4 {
+			ch := u8(word >> (8 * u32(shift)))
+			if ch < 0x20 || ch > 0x7E { return 4 }
+		}
+	}
+	return 42
+}'
+
+build_and_run_output inline_asm_syscall_write 42 "hi" 'package main
+write :: asm(fd, buf: u64, n: u64) -> (r: u64) [
+	fd = %rdi, buf = %rsi, n = %rdx, r = %rax,
+] {
+	mov %rax, 1
+	syscall
+}
+main :: proc() -> int {
+	msg := "hi\n"
+	if write(1, u64(uintptr(raw_data(msg))), u64(len(msg))) != 3 { return 1 }
+	return 42
+}'
+
+build_and_run inline_asm_atomics 42 'package main
+fetch_add :: asm(p: ^u64, v: u64) -> (old: u64) [p = %rdi, v = %rax, old = %rax] {
+	lock xadd [p], v
+}
+cas :: asm(p: ^u64, old, new: u64) -> (prev: u64) [
+	p = %rdi, old = %rax, new = %rcx, prev = %rax,
+] {
+	lock cmpxchg [p], new
+}
+main :: proc() -> int {
+	x: u64 = 0
+	if fetch_add(&x, 5) != 0 || x != 5 { return 1 }
+	if fetch_add(&x, 3) != 5 || x != 8 { return 2 }
+	if cas(&x, 8, 11) != 8 || x != 11 { return 3 }
+	if cas(&x, 8, 12) != 11 || x != 11 { return 4 }
+	return 42
+}'
+
 build_and_run simd_intrinsics_atomics 42 'package main
 main :: proc() -> int {
     a := #simd[4]i32{1,2,3,4}
