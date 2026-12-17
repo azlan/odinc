@@ -345,7 +345,7 @@ lower_binary :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	return e
 }
 
-binary_op_from_kind :: proc(k: Kind) -> (ast.Binary_Op, bool) {
+binary_op_from_kind :: #force_inline proc(k: Kind) -> (ast.Binary_Op, bool) {
 	#partial switch k {
 	case .Token_Add:    return .Add, true
 	case .Token_Sub:    return .Sub, true
@@ -373,7 +373,7 @@ binary_op_from_kind :: proc(k: Kind) -> (ast.Binary_Op, bool) {
 	return .Add, false
 }
 
-assign_op_from_kind :: proc(k: Kind) -> (ast.Assign_Op, bool) {
+assign_op_from_kind :: #force_inline proc(k: Kind) -> (ast.Assign_Op, bool) {
 	#partial switch k {
 	case .Token_Eq:       return .Set, true
 	case .Token_AddEq:    return .Add, true
@@ -425,7 +425,7 @@ lower_arrow_call :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	}
 	e.args = args[:]
 	if cl := new_call_loc_node(l); cl != nil {
-		line, col := source.location(l.src, n.begin)
+		line, col := source.line_index_position(&l.line_index, n.begin)
 		cl.file = l.src.path
 		cl.line = line
 		cl.col = col
@@ -507,7 +507,7 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 	}
 	e.arrow_call = arrow
 	if cl := new_call_loc_node(l); cl != nil {
-		line, col := source.location(l.src, loc_pos)
+		line, col := source.line_index_position(&l.line_index, loc_pos)
 		cl.file = l.src.path
 		cl.line = line
 		cl.col = col
@@ -669,7 +669,7 @@ lower_load_directive :: proc(l: ^Lower, args: []^Node) -> ^ast.Expr {
 }
 
 // has_keyword_at checks whether the source at `pos` starts with `keyword`.
-has_keyword_at :: proc(l: ^Lower, pos: int, keyword: string) -> bool {
+has_keyword_at :: #force_inline proc(l: ^Lower, pos: int, keyword: string) -> bool {
 	if pos < 0 || pos + len(keyword) > len(l.src.text) {
 		return false
 	}
@@ -678,7 +678,7 @@ has_keyword_at :: proc(l: ^Lower, pos: int, keyword: string) -> bool {
 
 // is_type_only_node lists node kinds that can only be types (never ordinary
 // expression operands) for the `where`-clause marker conversion.
-is_type_only_node :: proc(n: ^Node) -> bool {
+is_type_only_node :: #force_inline proc(n: ^Node) -> bool {
 	if n == nil {
 		return false
 	}
@@ -694,7 +694,7 @@ is_type_only_node :: proc(n: ^Node) -> bool {
 
 // is_obvious_cast_type mirrors the production parser's cast disambiguation for
 // `(Type)(expr)`.
-is_obvious_cast_type :: proc(l: ^Lower, n: ^Node) -> bool {
+is_obvious_cast_type :: #force_inline proc(l: ^Lower, n: ^Node) -> bool {
 	if n == nil {
 		return false
 	}

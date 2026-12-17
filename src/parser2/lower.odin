@@ -82,6 +82,10 @@ Lower :: struct {
 	// Inside a `where` clause: type-shaped operands become the special
 	// `__type_expr` identifier, as in parse_primary's where handling.
 	in_where:                  bool,
+	// O(1) offset -> line/column lookups for the many call-location nodes.
+	line_index:                source.Line_Index,
+	// Cached `#+feature dynamic-literals` bit (per-node check otherwise).
+	dyn_literal_ok:            bool,
 
 	// Counter used for the production parser's desugared range loops and
 	// hoisted procedure literals. Seeded per file like nested_counter.
@@ -109,7 +113,7 @@ Lower :: struct {
 // ---------------------------------------------------------------------------
 // Allocation helpers
 
-new_expr_node :: proc(l: ^Lower) -> ^ast.Expr {
+new_expr_node :: #force_inline proc(l: ^Lower) -> ^ast.Expr #no_bounds_check {
 	if l.expr_idx >= len(l.expr_cur) {
 		chunk := make([]ast.Expr, 128)
 		l.expr_cur = chunk
@@ -122,11 +126,11 @@ new_expr_node :: proc(l: ^Lower) -> ^ast.Expr {
 	// applies to every expression. The file tags are parsed by parser2 itself
 	// (the lexer2 stream carries them as FileTag tokens), not by the production
 	// lexer, so read the feature from the parser2 File.
-	l.expr_cur[idx].dyn_literal_ok = .Dynamic_Literals in l.p2.feature_flags
+	l.expr_cur[idx].dyn_literal_ok = l.dyn_literal_ok
 	return &l.expr_cur[idx]
 }
 
-new_stmt_node :: proc(l: ^Lower) -> ^ast.Stmt {
+new_stmt_node :: #force_inline proc(l: ^Lower) -> ^ast.Stmt #no_bounds_check {
 	if l.stmt_idx >= len(l.stmt_cur) {
 		chunk := make([]ast.Stmt, 64)
 		l.stmt_cur = chunk
@@ -138,7 +142,7 @@ new_stmt_node :: proc(l: ^Lower) -> ^ast.Stmt {
 	return &l.stmt_cur[idx]
 }
 
-new_type_node :: proc(l: ^Lower) -> ^ast.Type_Expr {
+new_type_node :: #force_inline proc(l: ^Lower) -> ^ast.Type_Expr #no_bounds_check {
 	if l.type_idx >= len(l.type_cur) {
 		chunk := make([]ast.Type_Expr, 128)
 		l.type_cur = chunk
@@ -150,7 +154,7 @@ new_type_node :: proc(l: ^Lower) -> ^ast.Type_Expr {
 	return &l.type_cur[idx]
 }
 
-new_call_loc_node :: proc(l: ^Lower) -> ^ast.Call_Loc {
+new_call_loc_node :: #force_inline proc(l: ^Lower) -> ^ast.Call_Loc #no_bounds_check {
 	if l.call_loc_idx >= len(l.call_loc_cur) {
 		chunk := make([]ast.Call_Loc, 64)
 		l.call_loc_cur = chunk
@@ -190,7 +194,7 @@ decode_raw_string :: proc(l: ^Lower, raw: string) -> ([]u8, bool) {
 	return parser.lower_decode_string(&l.helper, &fake, tok)
 }
 
-text_at :: proc(l: ^Lower, n: ^Node) -> string {
+text_at :: #force_inline proc(l: ^Lower, n: ^Node) -> string {
 	if n == nil {
 		return ""
 	}
@@ -219,6 +223,9 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 	l.p2 = p2
 	l.src = src
 	l.diags = diags
+	l.dyn_literal_ok = .Dynamic_Literals in p2.feature_flags
+	l.line_index = source.line_index_make(src)
+	defer source.line_index_destroy(&l.line_index)
 	f := new(ast.File)
 	l.out = f
 
@@ -336,7 +343,7 @@ walk_file_decls :: proc(l: ^Lower, decls: []^Node, ctx: File_When) {
 	}
 }
 
-block_decls :: proc(n: ^Node) -> []^Node {
+block_decls :: #force_inline proc(n: ^Node) -> []^Node {
 	if n == nil {
 		return nil
 	}
@@ -1282,7 +1289,7 @@ poly_param_constraints :: proc(l: ^Lower, n: ^Node, constraints: ^[dynamic]strin
 }
 
 collect_struct_poly_names :: proc(l: ^Lower, sd: ^ast.Struct_Decl) {
-	extra := make([dynamic]string, 0, 4)
+	extra: [dynamic]string
 	for &f in sd.fields {
 		parser.lower_collect_type_poly_names(f.type_expr, &extra)
 	}
@@ -1292,7 +1299,7 @@ collect_struct_poly_names :: proc(l: ^Lower, sd: ^ast.Struct_Decl) {
 }
 
 collect_union_poly_names :: proc(l: ^Lower, ud: ^ast.Union_Decl) {
-	extra := make([dynamic]string, 0, 4)
+	extra: [dynamic]string
 	for v in ud.variants {
 		parser.lower_collect_type_poly_names(v, &extra)
 	}
