@@ -2739,7 +2739,7 @@ rewrite_all_files :: proc(ctx: ^Load_Context) {
 	}
 	n_workers := 1
 	if n_tasks > 1 {
-		n_workers = 4
+		n_workers = 8
 		if n_workers > n_tasks {
 			n_workers = n_tasks
 		}
