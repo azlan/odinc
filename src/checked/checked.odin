@@ -208,6 +208,8 @@ Global :: struct {
 	zero_initialized: bool,
 	is_const: bool,
 	is_thread_local: bool,
+	is_foreign: bool,
+	foreign_link_name: string,
 	pos: int,
 }
 
