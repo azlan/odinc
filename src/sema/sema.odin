@@ -18443,16 +18443,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 						}
 					}
-					infer_arg_type2 := infer_arg_type
-					if infer_arg_type == types.TYPEID {
-						av_tid := checked_args[arg_cursor]
-						if av_tid.kind == .Int_Literal {
-							infer_arg_type2 = types.ID(av_tid.int_value)
-						} else if av_tid.kind == .Type_Of && av_tid.left != nil && av_tid.left.type != types.INVALID {
-							infer_arg_type2 = av_tid.left.type
-						}
-					}
-					if !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type2, bounds, &int_bounds) {
+					if !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds) {
 						// Literal args that conflict with an already-bound
 						// poly type can still be valid via coercion (e.g. a
 						// string literal boxed into a union $T, or a string
