@@ -7333,6 +7333,45 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if p.at > 0 && tok.line != p.tokens[p.at - 1].line {
 			break
 		}
+		if tok.kind == .LBrace && base.kind == .Call && base.left != nil && (base.left.kind == .Ident || base.left.kind == .Field) && !p.suppress_struct_literal {
+			// Generic compound literal: Type(args){...}
+			callee_c := base.left
+			te_c := new_type_expr(p, .Named, callee_c.pos)
+			if callee_c.kind == .Field && callee_c.left != nil && callee_c.left.kind == .Ident {
+				te_c.pkg = callee_c.left.name
+				te_c.name = callee_c.name
+			} else if callee_c.kind == .Ident {
+				te_c.name = callee_c.name
+			}
+			te_c.type_args = make([]^ast.Type_Expr, len(base.args))
+			for arg_c, i_c in base.args {
+				if arg_c.type_expr != nil {
+					te_c.type_args[i_c] = arg_c.type_expr
+				} else if arg_c.kind == .Ident {
+					sub_c := new_type_expr(p, .Named, arg_c.pos)
+					sub_c.name = arg_c.name
+					te_c.type_args[i_c] = sub_c
+				} else {
+					sub_c := new_type_expr(p, .Expr_Arg, arg_c.pos)
+					sub_c.const_expr = arg_c
+					te_c.type_args[i_c] = sub_c
+				}
+			}
+			fields_c, names_c, keys_c, fields_ok_c := parse_struct_literal_fields(p, file)
+			if !fields_ok_c {
+				return nil, false
+			}
+			node_c := alloc_expr(p)
+			node_c.kind = .Struct_Literal
+			node_c.pos = callee_c.pos
+			node_c.name = te_c.name
+			node_c.type_expr = te_c
+			node_c.args = fields_c
+			node_c.arg_names = names_c
+			node_c.key_exprs = keys_c
+			base = node_c
+			continue
+		}
 		if tok.kind == .Caret {
 			advance(p)
 			node := alloc_expr(p)
@@ -8026,6 +8065,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.pos = tok.pos
 			node.int_value = tok.int_value
 			node.int_hi = tok.int_hi
+			node.int_overflow = tok.int_overflow
 		}
 		return node, true
 

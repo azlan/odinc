@@ -2268,6 +2268,13 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 			return Const_Value{type = types.TYPEID, int_value = u64(tid_ie)}, true
 		}
+		if e.int_overflow {
+			if env.expected_type != types.INVALID && types.is_float(env.tt, env.expected_type) {
+				return Const_Value{type = env.expected_type, float_value = const128_mag_to_f64(e.int_value, e.int_hi, false)}, true
+			}
+			diag.add(env.diags, e.pos, "integer literal overflows 128 bits")
+			return {}, false
+		}
 		return Const_Value{type = types.INT, int_value = e.int_value, int_hi = e.int_hi, int_wide = e.int_hi != 0 || e.int_value > (u64(1) << 63) - 1}, true
 
 	case .Load:
@@ -5532,7 +5539,10 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		return true
 
 	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .I128, .U128:
+		saved_exp_ag := env.expected_type
+		env.expected_type = expected
 		val, val_ok := const_eval_expr(env, e, false)
+		env.expected_type = saved_exp_ag
 		if !val_ok {
 			return false
 		}
@@ -6991,13 +7001,17 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		// A bare generic type name used as a constraint (e.g. `$A/Small_Array`)
 		// matches any instantiation of that generic type.
 		if len(te.type_args) == 0 {
+			at_ng := at
+			for types.is_distinct(&c.program.types, at_ng) {
+				at_ng = types.elem_of(&c.program.types, at_ng)
+			}
 			for &inst_ng in c.program.types.generic_insts {
-				if inst_ng.id == at && (inst_ng.name == te.name || same_base_name(inst_ng.name, te.name)) {
+				if inst_ng.id == at_ng && (inst_ng.name == te.name || same_base_name(inst_ng.name, te.name)) {
 					return true
 				}
 			}
 			for &uinst_ng in c.program.types.generic_union_insts {
-				if uinst_ng.id == at && (uinst_ng.name == te.name || same_base_name(uinst_ng.name, te.name)) {
+				if uinst_ng.id == at_ng && (uinst_ng.name == te.name || same_base_name(uinst_ng.name, te.name)) {
 					return true
 				}
 			}
@@ -14208,6 +14222,18 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			out_te.pos = e.pos
 			out_te.int_value = u64(tid_ce)
 			return out_te
+		}
+		if e.int_overflow {
+			if c.expected_type != types.INVALID && types.is_float(&c.program.types, c.expected_type) {
+				out_fl := new_expr(c)
+				out_fl.kind = .Float_Literal
+				out_fl.type = c.expected_type
+				out_fl.pos = e.pos
+				out_fl.float_value = const128_mag_to_f64(e.int_value, e.int_hi, false)
+				return out_fl
+			}
+			diag.add(c.diags, e.pos, "integer literal overflows 128 bits")
+			return nil
 		}
 		out := new_expr(c)
 		out.kind = .Int_Literal

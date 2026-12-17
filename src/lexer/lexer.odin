@@ -109,6 +109,7 @@ Token :: struct {
 	line: int,
 	int_value: u64,
 	int_hi: u64,
+	int_overflow: bool,
 	float_value: f64,
 	float_bits: u64,
 	float_ndigits: u8,
@@ -977,6 +978,7 @@ scan_int :: proc(l: ^Lexer) -> Token {
 	value := u128(0)
 	digits := 0
 	valid := true
+	int_overflow := false
 
 	imaginary := false
 	imag_component_i := 0
@@ -1003,11 +1005,11 @@ scan_int :: proc(l: ^Lexer) -> Token {
 		digits += 1
 		d128 := u128(d)
 		b128 := u128(base)
-		if value > (max_u128 - d128) / b128 {
-			if valid {
-				diag.add(l.diags, start, "integer literal overflows 128 bits")
-			}
-			valid = false
+		if int_overflow || value > (max_u128 - d128) / b128 {
+			// Keep a saturated value so the literal can still serve as a
+			// float bound; integer contexts reject it in sema.
+			int_overflow = true
+			value = max_u128
 			continue
 		}
 		value = value * b128 + d128
@@ -1026,6 +1028,7 @@ scan_int :: proc(l: ^Lexer) -> Token {
 		end = l.pos,
 		int_value = v64,
 		int_hi = hi64,
+		int_overflow = int_overflow,
 		imaginary = imaginary,
 		imag_component = imag_component_i,
 	}
