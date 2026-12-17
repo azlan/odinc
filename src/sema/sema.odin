@@ -7908,12 +7908,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				// fresh distinct id each time breaks type identity for
 				// arguments already checked against the previous id.
 				reuse_dn := false
-				if tt.aliases != nil {
-					if ex_dn, ex_ok := tt.aliases[dd_ns.name]; ex_ok {
-						ex_id := types.ID(ex_dn)
-						if types.is_distinct(tt, ex_id) && types.elem_of(tt, ex_id) == ut_dn {
-							reuse_dn = true
-						}
+				if ex_id := types.find_named_exact(tt, dd_ns.name); ex_id != types.INVALID {
+					if types.is_distinct(tt, ex_id) && types.elem_of(tt, ex_id) == ut_dn {
+						reuse_dn = true
 					}
 				}
 				if !reuse_dn {
@@ -7923,6 +7920,20 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 					}
 					tt.aliases[dd_ns.name] = int(dn_id)
 				}
+			}
+		}
+		for &bd_ns in c.ast_file.bit_sets {
+			if !is_nested_decl_name(bd_ns.name) {
+				continue
+			}
+			scratch_bn: diag.List
+			bt_ns, bt_ns_ok := resolve_type_expr(tt, bd_ns.type_expr, &scratch_bn, "bit_set type")
+			diag.destroy(&scratch_bn)
+			if bt_ns_ok && bt_ns != types.INVALID && types.kind_of(tt, bt_ns) == .Bit_Set {
+				if tt.aliases == nil {
+					tt.aliases = make(map[string]int)
+				}
+				tt.aliases[bd_ns.name] = int(bt_ns)
 			}
 		}
 	}
@@ -27150,6 +27161,20 @@ types.add_alias(&program.types, cd.name, tid)
 				continue
 			}
 			if !bs_done[i] {
+				// Nested bit_set declarations inside generic procedures may
+				// name a polymorphic underlying type that is only bound per
+				// instantiation; they are resolved in instantiate_template.
+				if is_nested_decl_name(bd.name) && bd.type_expr != nil && bd.type_expr.bitset_underlying != "" {
+					under_unresolved := true
+					if _, ok := types.lookup_subst(&program.types, bd.type_expr.bitset_underlying); ok {
+						under_unresolved = false
+					} else if _, ok2 := type_id_from_name(&program.types, bd.type_expr.bitset_underlying); ok2 {
+						under_unresolved = false
+					}
+					if under_unresolved {
+						continue
+					}
+				}
 				bt, bt_ok := resolve_type_expr(&program.types, bd.type_expr, diags, "bit_set type")
 				if !bt_ok || bt == types.INVALID || types.kind_of(&program.types, bt) != .Bit_Set {
 					valid = false
