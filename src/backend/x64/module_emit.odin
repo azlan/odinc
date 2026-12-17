@@ -17181,7 +17181,15 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	}
 
 	// Patch the prologue frame reservation now that aggregate temps are known.
-	patch_u32(&m.e, frame_imm_offset, u32(align_frame(pb.frame_used)))
+	// A realigned frame pointer sits below the original one, so the reservation
+	// (measured from the unaligned rsp) must also cover the alignment slack;
+	// otherwise temps allocated near frame_used fall below rsp and are
+	// clobbered by outgoing call arguments staged there.
+	frame_alloc := align_frame(pb.frame_used)
+	if aligned_frame {
+		frame_alloc = align_frame(pb.frame_used + max_local_align)
+	}
+	patch_u32(&m.e, frame_imm_offset, u32(frame_alloc))
 
 	delete(pb.labels)
 	delete(pb.jump_fixups)

@@ -1490,6 +1490,22 @@ f :: proc(a, b, c, d, e: int, p: P) -> int {
 }
 main :: proc() -> int { return f(1, 2, 3, 4, 5, P{20, 7}) }'
 
+build_and_run aligned_frame_staged_struct_arg 42 'package main
+Aligned :: struct #align(64) { v: [8]u64 }
+Big :: struct { a, b, c, d: u64 }
+consume :: proc(x: Big) -> u64 { return x.a ~ x.b ~ x.c ~ x.d }
+work :: proc() -> u64 {
+	al: Aligned
+	al.v[0] = 1
+	return consume(Big{0x11111111, 0x22222222, 0x33333333, 0x44444444})
+}
+main :: proc() -> int {
+	r := work()
+	want := u64(0x11111111) ~ 0x22222222 ~ 0x33333333 ~ 0x44444444
+	if r != want { return 1 }
+	return 42
+}'
+
 build_and_run aggregate_between_register_args 20 'package main
 P :: struct { a, b, c: int }
 f :: proc(x: int, p: P, y: int) -> int { return x + p.a + p.b + p.c + y }
