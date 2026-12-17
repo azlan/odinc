@@ -333,3 +333,33 @@ test_store_load_forward :: proc(t: ^testing.T) {
 	ret(&b, w)
 	testing.expect_value(t, store_load_forward(&fn, &tt), 2)
 }
+
+// Pointer arithmetic is not CSE-able across different offsets/strides: the
+// offset lives in the instruction's size/align fields, not in its operands.
+@(test)
+test_local_cse_keeps_distinct_pointer_math :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+	fn: Function
+	function_init(&fn, "cse_ptr")
+	defer function_destroy(&fn)
+	b: Builder
+	builder_init(&b, &tt, &fn)
+	entry := create_block(&b)
+	switch_block(&b, entry)
+	base := alloca(&b, types.INT)
+	ptr_type := types.add_pointer(&tt, types.INT)
+	p0 := field_ptr(&b, base, 0, ptr_type)
+	p1 := field_ptr(&b, base, 8, ptr_type)
+	p0_again := field_ptr(&b, base, 0, ptr_type)
+	_ = p1
+	ret(&b, p0_again)
+	// Only the identical field_ptr is unified: one instruction and one value
+	// fewer afterwards.
+	nvals := len(fn.values)
+	ninsts := len(fn.insts)
+	testing.expect_value(t, local_cse(&fn), 1)
+	testing.expect_value(t, len(fn.values), nvals - 1)
+	testing.expect_value(t, len(fn.insts), ninsts - 1)
+}

@@ -441,7 +441,11 @@ Cse_Key :: struct {
 	type: types.ID,
 	op:   u8,
 	n:    u8,
-	args: [3]Value_ID,
+	// Pointer arithmetic carries its stride/offset in size/align, and they
+	// are part of the identity of the instruction.
+	size:  i64,
+	align: i64,
+	args:  [3]Value_ID,
 }
 
 // cse_key classifies an instruction as CSE-able. Memory operations, phis,
@@ -457,7 +461,7 @@ cse_key :: proc(fn: ^Function, inst: ^Inst) -> (Cse_Key, bool) {
 	case:
 		return {}, false
 	}
-	k := Cse_Key{kind = inst.kind, type = inst.type, op = inst.op}
+	k := Cse_Key{kind = inst.kind, type = inst.type, op = inst.op, size = inst.size, align = inst.align}
 	args := inst_args(fn, inst)
 	if len(args) > 3 {
 		return {}, false
