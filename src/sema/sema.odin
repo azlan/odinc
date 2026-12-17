@@ -11566,9 +11566,24 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 		if te_gl == nil || te_gl.kind != .Array || te_gl.array_len_expr != nil {
 			continue
 		}
-		scratch_gl: diag.List
-		alen_gl, aok_gl := resolve_array_len(tt, te_gl, &scratch_gl)
-		diag.destroy(&scratch_gl)
+		alen_gl: int
+		aok_gl: bool
+		if te_gl.array_len_name == "?" {
+			// An unsized array takes its length from the initializer, which is
+			// the same count the global's type is created with. Without this,
+			// resolve_array_len reports 0 and `len(global)` folds to 0.
+			if gd_gl.expr != nil {
+				#partial switch gd_gl.expr.kind {
+				case .Array_Literal, .Set_Literal, .Struct_Literal:
+					alen_gl = len(gd_gl.expr.args)
+					aok_gl = true
+				}
+			}
+		} else {
+			scratch_gl: diag.List
+			alen_gl, aok_gl = resolve_array_len(tt, te_gl, &scratch_gl)
+			diag.destroy(&scratch_gl)
+		}
 		if !aok_gl || alen_gl < 0 {
 			continue
 		}

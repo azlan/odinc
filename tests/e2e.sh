@@ -985,6 +985,18 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run len_unsized_global_array 42 'package main
+g := [?]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+main :: proc() -> int {
+	if len(g) != 12 { return 1 }
+	if len(g)/3 != 4 { return 2 }
+	n := len(g)/4
+	if n != 3 { return 3 }
+	if len(g) - 3 != 9 { return 4 }
+	if len(g) + 3 != 15 { return 5 }
+	return 42
+}'
+
 build_and_run_output aggregate_string_globals 0 $'hi\nb' 'package main
 foreign import libc "system:c"
 foreign libc { puts :: proc(s: cstring) -> i32 --- }
