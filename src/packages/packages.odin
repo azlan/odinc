@@ -1405,6 +1405,15 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 		append(&ctx.packages[idx].pending, pf)
 	}
 	// Merge scanned names into the package-wide sets (deduplicated).
+	n_scan, n_type, n_value := 0, 0, 0
+	for &pfm in ctx.packages[idx].pending {
+		n_scan += len(pfm.scan_names)
+		n_type += len(pfm.scan_type_names)
+		n_value += len(pfm.scan_value_names)
+	}
+	reserve(&ctx.packages[idx].defined_names, n_scan)
+	reserve(&ctx.packages[idx].type_names, n_type)
+	reserve(&ctx.packages[idx].value_names, n_value)
 	for &pfm in ctx.packages[idx].pending {
 		for nm in pfm.scan_names {
 			ctx.packages[idx].defined_names[nm] = true
