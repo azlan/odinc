@@ -184,13 +184,11 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 		})
 	}
 
-	for &g in program.globals {
+	for &g, gidx in program.globals {
 		if types.package_index_of_name(g.name) != pkg {
 			continue
 		}
-		if len(g.inits) > 0 {
-			// Runtime init descriptors reference other globals by index and
-			// sometimes create backing globals; re-check those.
+		if program.dyn_globals[gidx] {
 			continue
 		}
 		gi: types.Interface_Global
@@ -210,6 +208,29 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 		if v, ok := program.const_values[g.name]; ok {
 			gi.has_const_value = true
 			gi.const_value = v
+		}
+		if len(g.inits) > 0 {
+			if !program.globals_covered[types.package_index_of_name(g.name)] {
+				continue
+			}
+			ok_inits := true
+			gi.inits = make([]types.Interface_Global_Init, len(g.inits))
+			for init, i in g.inits {
+				n, n_ok := global_init_to_interface(program, init)
+				if !n_ok {
+					for &done in gi.inits[:i] {
+						types.interface_global_init_destroy(&done)
+					}
+					delete(gi.inits)
+					gi.inits = nil
+					ok_inits = false
+					break
+				}
+				gi.inits[i] = n
+			}
+			if !ok_inits {
+				continue
+			}
 		}
 		append(&d.globals, gi)
 	}
@@ -245,6 +266,20 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 		members := make([]types.Interface_Group_Member, len(g.members))
 		copy(members, g.members)
 		append(&d.groups, types.Interface_Group{name = g.name, is_builtin_wrapper = g.is_builtin_wrapper, members = members})
+	}
+	for &gt in program.iface_generic_templates {
+		if types.package_index_of_name(gt.name) != pkg {
+			continue
+		}
+		poly := make([]string, len(gt.poly_names))
+		copy(poly, gt.poly_names)
+		append(&d.generic_templates, types.Interface_Generic_Template{name = gt.name, is_union = gt.is_union, poly_names = poly})
+	}
+	for &ginst in program.iface_generic_insts {
+		if types.package_index_of_name(ginst.template) != pkg {
+			continue
+		}
+		append(&d.generic_insts, ginst)
 	}
 
 	for name, v in program.types.const_array_lens {
@@ -399,7 +434,13 @@ proc_from_interface :: proc(rec: types.Interface_Proc, apd: ^ast.Proc) -> checke
 	if len(rec.defaults) > 0 {
 		cp.default_values = make([]checked.Default_Value, len(rec.defaults))
 		for d, i in rec.defaults {
-			cp.default_values[i] = checked.Default_Value{has = d.has, is_nil = d.is_nil, is_caller_loc = d.is_caller_loc, is_context = d.is_context, context_path = d.context_path, value = d.value}
+			context_path := d.context_path
+			if d.is_context {
+				// Owned by the checked procedure (the interface buffer may be
+				// freed before the program).
+				context_path = strings.clone(d.context_path)
+			}
+			cp.default_values[i] = checked.Default_Value{has = d.has, is_nil = d.is_nil, is_caller_loc = d.is_caller_loc, is_context = d.is_context, context_path = context_path, is_zero = d.is_zero, value = d.value}
 		}
 	}
 	return cp
@@ -633,6 +674,17 @@ interface_capture_defaults :: proc(program: ^checked.Program, env: ^Const_Env) {
 				vals[di] = checked.Default_Value{has = true, is_context = true, context_path = path}
 				continue
 			}
+			if d.kind == .Set_Literal && len(d.args) == 0 && di < len(cp.locals) {
+				// `{}` default: a zero literal if the parameter is a scalar
+				// set-like type (integer, enum or bit set).
+				pt := cp.locals[di].type
+				pk := types.kind_of(&program.types, pt)
+				is_scalar := pk == .Bit_Set || types.is_integer(&program.types, pt) || types.is_enum(&program.types, pt)
+				if is_scalar {
+					vals[di] = checked.Default_Value{has = true, is_zero = true}
+					continue
+				}
+			}
 			scratch: diag.List
 			env_c := env^
 			env_c.diags = &scratch
@@ -650,7 +702,7 @@ interface_capture_defaults :: proc(program: ^checked.Program, env: ^Const_Env) {
 					representable = cv.type == types.STRING || cv.type == types.CSTRING
 				case .F16, .F32, .F64:
 					representable = cv.type == types.F16 || cv.type == types.F32 || cv.type == types.F64
-				case .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128:
+				case .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128, .Bit_Set:
 				case:
 					representable = types.is_enum(&program.types, cv.type)
 				}
@@ -708,6 +760,193 @@ interface_capture_groups :: proc(program: ^checked.Program, groups: []Proc_Group
 			continue
 		}
 		append(&program.iface_groups, types.Interface_Group{name = g.name, is_builtin_wrapper = g.is_builtin_wrapper, members = members})
+	}
+}
+
+// is_backing_global_name recognizes the compiler-created arrays behind slice
+// literals and global slice initializers (they have no source declaration).
+@(private)
+is_backing_global_name :: proc(name: string) -> bool {
+	return strings.has_prefix(name, "__slice_data_")
+}
+
+// global_init_to_interface converts one checked runtime-init descriptor to
+// its portable form. Backing arrays are inlined (data and nested descriptors),
+// real targets are stored by name. ok=false when the descriptor cannot be
+// represented; the package then keeps its source.
+@(private)
+global_init_to_interface :: proc(program: ^checked.Program, it: checked.Global_Init) -> (out: types.Interface_Global_Init, ok: bool) {
+	out.kind = u8(it.kind)
+	out.offset = it.offset
+	out.length = it.length
+	out.target_offset = it.target_offset
+	out.bytes = it.bytes
+	switch it.kind {
+	case .String, .CString, .Slice_Literal:
+		return out, true
+	case .Proc_Value:
+		if it.target < 0 || it.target >= len(program.procs) {
+			return out, false
+		}
+		out.target_name = program.procs[it.target].name
+		return out, true
+	case .Pointer:
+		if it.target < 0 || it.target >= len(program.globals) {
+			return out, false
+		}
+		name := program.globals[it.target].name
+		if is_backing_global_name(name) {
+			// A pointer into a backing array: its array type cannot be
+			// derived from the descriptor alone.
+			return out, false
+		}
+		out.target_name = name
+		return out, true
+	case .Slice:
+		if it.target < 0 || it.target >= len(program.globals) {
+			return out, false
+		}
+		bg := &program.globals[it.target]
+		if !is_backing_global_name(bg.name) {
+			out.target_name = bg.name
+			return out, true
+		}
+		out.has_backing = true
+		out.backing_bytes = bg.aggregate_bytes
+		backing := make([]types.Interface_Global_Init, len(bg.inits))
+		for init, i in bg.inits {
+			n, n_ok := global_init_to_interface(program, init)
+			if !n_ok {
+				for &done in backing[:i] {
+					types.interface_global_init_destroy(&done)
+				}
+				delete(backing)
+				return out, false
+			}
+			backing[i] = n
+		}
+		out.backing_inits = backing
+		return out, true
+	}
+	return out, false
+}
+
+// interface_capture_globals marks, per package, whether every runtime-init
+// descriptor of its globals has a portable form. interface_decls_capture then
+// stores exactly those.
+interface_capture_globals :: proc(program: ^checked.Program) {
+	program.globals_covered = make(map[int]bool)
+	for &g in program.globals {
+		if p := types.package_index_of_name(g.name); p >= 0 {
+			program.globals_covered[p] = true
+		}
+	}
+	for &g, gi in program.globals {
+		p := types.package_index_of_name(g.name)
+		if p < 0 {
+			continue
+		}
+		if program.dyn_globals[gi] {
+			// The initializer is dynamic code replayed by the global-init
+			// wrapper; the interface cannot carry it.
+			program.globals_covered[p] = false
+			continue
+		}
+		if len(g.inits) == 0 {
+			continue
+		}
+		for init in g.inits {
+			n, ok := global_init_to_interface(program, init)
+			types.interface_global_init_destroy(&n)
+			if !ok {
+				program.globals_covered[p] = false
+				break
+			}
+		}
+	}
+}
+
+// generic_template_poly_names returns a generic struct/union template's
+// polymorphic parameter names, or nil when it is not known locally.
+@(private)
+generic_template_poly_names :: proc(tt: ^types.Table, name: string, is_union: bool) -> []string {
+	if is_union {
+		for &g in tt.generic_unions {
+			if g.name == name {
+				return g.poly_names
+			}
+		}
+	} else {
+		for &g in tt.generic_structs {
+			if g.name == name {
+				return g.poly_names
+			}
+		}
+	}
+	return nil
+}
+
+// interface_capture_generic_types records generic struct/union template
+// identities (names and poly parameter names) and their keyed
+// specializations. A specialization whose bounds have no portable key marks
+// its package not covered.
+interface_capture_generic_types :: proc(program: ^checked.Program) {
+	tt := &program.types
+	program.generic_types_covered = make(map[int]bool)
+	for &g in tt.generic_structs {
+		p := types.package_index_of_name(g.name)
+		if p < 0 {
+			continue
+		}
+		program.generic_types_covered[p] = true
+		poly := make([]string, len(g.poly_names))
+		copy(poly, g.poly_names)
+		append(&program.iface_generic_templates, types.Interface_Generic_Template{name = g.name, poly_names = poly})
+	}
+	for &g in tt.generic_unions {
+		p := types.package_index_of_name(g.name)
+		if p < 0 {
+			continue
+		}
+		program.generic_types_covered[p] = true
+		poly := make([]string, len(g.poly_names))
+		copy(poly, g.poly_names)
+		append(&program.iface_generic_templates, types.Interface_Generic_Template{name = g.name, is_union = true, poly_names = poly})
+	}
+	capture_one :: proc(program: ^checked.Program, name: string, bounds: []types.ID, int_bounds: []int, id: types.ID, in_progress: bool, is_union: bool) {
+		if in_progress {
+			return
+		}
+		p := types.package_index_of_name(name)
+		if p < 0 {
+			return
+		}
+		poly := generic_template_poly_names(&program.types, name, is_union)
+		ints := make([dynamic]types.Instantiation_Int_Bound, 0, len(int_bounds))
+		defer delete(ints)
+		for v, i in int_bounds {
+			if i < len(bounds) && bounds[i] != types.INVALID {
+				continue
+			}
+			bn := ""
+			if i < len(poly) {
+				bn = poly[i]
+			}
+			append(&ints, types.Instantiation_Int_Bound{name = bn, value = i64(v)})
+		}
+		key, ok := types.instantiation_key(&program.types, name, 0, bounds, ints[:], nil)
+		if !ok || id == types.INVALID {
+			delete(key)
+			program.generic_types_covered[p] = false
+			return
+		}
+		append(&program.iface_generic_insts, types.Interface_Generic_Inst{key = key, template = name, id = id})
+	}
+	for &inst in tt.generic_insts {
+		capture_one(program, inst.name, inst.bounds, inst.int_bounds, inst.id, inst.in_progress, false)
+	}
+	for &inst in tt.generic_union_insts {
+		capture_one(program, inst.name, inst.bounds, inst.int_bounds, inst.id, inst.in_progress, true)
 	}
 }
 
@@ -903,7 +1142,12 @@ interface_skippable_packages :: proc(
 		if p <= 0 {
 			continue
 		}
-		if _, ok := globals[gd.name]; !ok {
+		if _, ok := globals[gd.name]; ok {
+			continue
+		}
+		// Not imported yet: the record this run will store covers it when
+		// every runtime-init descriptor of the package is portable.
+		if !program.globals_covered[p] {
 			reject(&out, p)
 		}
 	}
@@ -937,12 +1181,20 @@ interface_skippable_packages :: proc(
 	}
 	for &sd in file.structs {
 		if len(sd.poly_names) > 0 {
-			reject(&out, types.package_index_of_name(sd.name))
+			// Generic struct/union templates are represented by their keyed
+			// specializations; all bounds must have portable keys.
+			p := types.package_index_of_name(sd.name)
+			if !program.generic_types_covered[p] {
+				reject(&out, p)
+			}
 		}
 	}
 	for &ud in file.unions {
 		if len(ud.poly_names) > 0 {
-			reject(&out, types.package_index_of_name(ud.name))
+			p := types.package_index_of_name(ud.name)
+			if !program.generic_types_covered[p] {
+				reject(&out, p)
+			}
 		}
 	}
 	for &sd in file.simd_types {
@@ -1002,19 +1254,23 @@ interface_skippable_packages :: proc(
 				has['c'] = true
 			}
 			for &gd in file.globals {
-				if types.package_index_of_name(gd.name) == p {
-					if _, ok := globals[gd.name]; !ok {
-						has['G'] = true
-					}
+				if types.package_index_of_name(gd.name) != p {
+					continue
+				}
+				if _, ok := globals[gd.name]; ok {
+					continue
+				}
+				if !program.globals_covered[p] {
+					has['G'] = true
 				}
 			}
 			for &sd in file.structs {
-				if types.package_index_of_name(sd.name) == p && len(sd.poly_names) > 0 {
+				if types.package_index_of_name(sd.name) == p && len(sd.poly_names) > 0 && !program.generic_types_covered[p] {
 					has['s'] = true
 				}
 			}
 			for &ud in file.unions {
-				if types.package_index_of_name(ud.name) == p && len(ud.poly_names) > 0 {
+				if types.package_index_of_name(ud.name) == p && len(ud.poly_names) > 0 && !program.generic_types_covered[p] {
 					has['s'] = true
 				}
 			}

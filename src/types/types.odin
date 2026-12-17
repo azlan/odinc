@@ -170,6 +170,11 @@ Table :: struct {
 	generic_unions: [dynamic]Generic_Union_Info,
 	generic_union_insts: [dynamic]Generic_Union_Instantiation,
 	generic_insts: [dynamic]Generic_Instantiation,
+	// Generic struct/union identities and specializations imported from
+	// package interfaces: the template AST stays in the producing process, so
+	// only names, parameter names and keyed results are available here.
+	iface_generic_templates: map[string]Generic_Template_Sig,
+	iface_generic_insts:     map[string]ID,
 	subst_names: [dynamic]string,
 	subst_ids: [dynamic]ID,
 	int_subst_names: [dynamic]string,
@@ -443,6 +448,25 @@ table_destroy :: proc(t: ^Table) {
 	}
 	if t.anon_union_ids != nil { delete(t.anon_union_ids) }
 	if t.anon_enum_ids != nil { delete(t.anon_enum_ids) }
+	if t.iface_generic_templates != nil {
+		for _, sig in t.iface_generic_templates {
+			for pn in sig.poly_names {
+				delete(pn)
+			}
+			delete(sig.poly_names)
+			delete(sig.name)
+		}
+		for key in t.iface_generic_templates {
+			delete(key)
+		}
+		delete(t.iface_generic_templates)
+	}
+	if t.iface_generic_insts != nil {
+		for key in t.iface_generic_insts {
+			delete(key)
+		}
+		delete(t.iface_generic_insts)
+	}
 	delete(t.int_subst_names)
 	delete(t.int_subst_types)
 	delete(t.int_subst_values)

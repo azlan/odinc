@@ -17,6 +17,8 @@
 
 package types
 
+import "core:strings"
+
 // Interface_Local mirrors checked.Local for the signature part of a procedure.
 Interface_Local :: struct {
 	name:    string,
@@ -43,6 +45,9 @@ Interface_Default :: struct {
 	// A call-site expression over the caller's context ("a.b" chain).
 	is_context:    bool,
 	context_path:  string,
+	// An empty set literal default (`{}`): replayed as a zero literal of the
+	// parameter type when that type is an integer, enum or bit set.
+	is_zero:       bool,
 	value:         Interface_Const_Value,
 }
 
@@ -112,8 +117,24 @@ Interface_Const :: struct {
 	value: Interface_Const_Value,
 }
 
+// Interface_Global_Init mirrors checked.Global_Init with portable targets:
+// globals and procedures are named, never indexed. A slice whose target is a
+// compiler-created backing array carries that array inline (its data and
+// nested descriptors) instead of naming it.
+Interface_Global_Init :: struct {
+	kind:          u8,
+	offset:        int,
+	bytes:         []u8,
+	target_name:   string,
+	target_offset: int,
+	length:        int,
+	has_backing:   bool,
+	backing_bytes: []u8,
+	backing_inits: []Interface_Global_Init,
+}
+
 // Interface_Global is one package global whose initialization can be replayed
-// from the stored values (no runtime init descriptors).
+// from the stored values (data bytes plus runtime init descriptors).
 Interface_Global :: struct {
 	name:              string,
 	type:              ID,
@@ -133,6 +154,8 @@ Interface_Global :: struct {
 	// sees the same value.
 	has_const_value: bool,
 	const_value:     Interface_Const_Value,
+	// Runtime initialization work (nested strings, pointers, slices).
+	inits:           []Interface_Global_Init,
 }
 
 // Interface_Group is one procedure group: its name, wrapper flag and the
@@ -179,6 +202,24 @@ Interface_Inst :: struct {
 	signature: Interface_Proc,
 }
 
+// Interface_Generic_Template is one generic struct/union template's identity:
+// the template AST is not carried, only the ordered polymorphic parameter
+// names needed to map explicit type arguments to bounds.
+Interface_Generic_Template :: struct {
+	name:       string,
+	is_union:   bool,
+	poly_names: []string,
+}
+
+// Interface_Generic_Inst is one generic struct/union specialization, keyed by
+// its canonical instantiation key. id references the already recorded type.
+Interface_Generic_Inst :: struct {
+	key:      string,
+	// The template the specialization belongs to (for per-package filtering).
+	template: string,
+	id:       ID,
+}
+
 // Interface_Decls is the declaration section of one package interface.
 // Strings and byte slices alias the input buffer on import; the caller copies
 // what must outlive it. Containers are owned and freed by
@@ -192,6 +233,8 @@ Interface_Decls :: struct {
 	global_array_lens: [dynamic]Interface_Int_Entry,
 	insts:             [dynamic]Interface_Inst,
 	groups:            [dynamic]Interface_Group,
+	generic_templates: [dynamic]Interface_Generic_Template,
+	generic_insts:     [dynamic]Interface_Generic_Inst,
 }
 
 // IFACE_SECTION_DECLS is the trailing-section id of the declaration payload.
@@ -206,6 +249,12 @@ interface_decls_destroy :: proc(d: ^Interface_Decls) {
 		delete(p.defaults)
 	}
 	delete(d.procs)
+	for &g in d.globals {
+		for &it in g.inits {
+			interface_global_init_destroy(&it)
+		}
+		delete(g.inits)
+	}
 	delete(d.globals)
 	delete(d.consts)
 	delete(d.shapes)
@@ -221,6 +270,11 @@ interface_decls_destroy :: proc(d: ^Interface_Decls) {
 		delete(g.members)
 	}
 	delete(d.groups)
+	for &gt in d.generic_templates {
+		delete(gt.poly_names)
+	}
+	delete(d.generic_templates)
+	delete(d.generic_insts)
 	d^ = {}
 }
 
@@ -262,6 +316,59 @@ er_f64 :: proc(r: ^Export_Reader) -> f64 {
 }
 
 @(private)
+iw_global_init :: proc(w: ^[dynamic]u8, it: Interface_Global_Init) {
+	ew_u8(w, it.kind)
+	ew_int(w, it.offset)
+	ew_bytes(w, it.bytes)
+	ew_string(w, it.target_name)
+	ew_int(w, it.target_offset)
+	ew_int(w, it.length)
+	ew_bool(w, it.has_backing)
+	if it.has_backing {
+		ew_bytes(w, it.backing_bytes)
+		ew_u32(w, u32(len(it.backing_inits)))
+		for &n in it.backing_inits {
+			iw_global_init(w, n)
+		}
+	}
+}
+
+@(private)
+ir_global_init :: proc(r: ^Export_Reader) -> Interface_Global_Init {
+	it: Interface_Global_Init
+	it.kind = er_u8(r)
+	it.offset = er_int(r)
+	it.bytes = er_bytes(r)
+	it.target_name = er_string(r)
+	it.target_offset = er_int(r)
+	it.length = er_int(r)
+	it.has_backing = er_bool(r)
+	if it.has_backing && r.err == .None {
+		it.backing_bytes = er_bytes(r)
+		n := er_count(r)
+		if r.err == .None {
+			it.backing_inits = make([]Interface_Global_Init, n)
+			for _, i in it.backing_inits {
+				if r.err != .None {
+					break
+				}
+				it.backing_inits[i] = ir_global_init(r)
+			}
+		}
+	}
+	return it
+}
+
+// interface_global_init_destroy frees the containers of one descriptor tree
+// (byte payloads alias the interface buffer and are not freed).
+interface_global_init_destroy :: proc(it: ^Interface_Global_Init) {
+	for &n in it.backing_inits {
+		interface_global_init_destroy(&n)
+	}
+	delete(it.backing_inits)
+	it^ = {}
+}
+
 iw_const_value :: proc(w: ^[dynamic]u8, t: ^Table, v: Interface_Const_Value, memo: ^Key_Memo) {
 	ew_ref(w, t, v.type, memo)
 	ew_u64(w, v.int_value)
@@ -365,7 +472,8 @@ iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc, memo: ^Key_Memo)
 		if d.is_context {
 			ew_string(w, d.context_path)
 		}
-		if d.has && !d.is_nil && !d.is_caller_loc && !d.is_context {
+		ew_bool(w, d.is_zero)
+		if d.has && !d.is_nil && !d.is_caller_loc && !d.is_context && !d.is_zero {
 			iw_const_value(w, t, d.value, memo)
 		}
 	}
@@ -452,7 +560,8 @@ ir_proc :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> (p: Interface_Proc,
 		if defaults[i].is_context {
 			defaults[i].context_path = er_string(r)
 		}
-		if defaults[i].has && !defaults[i].is_nil && !defaults[i].is_caller_loc && !defaults[i].is_context {
+		defaults[i].is_zero = er_bool(r)
+		if defaults[i].has && !defaults[i].is_nil && !defaults[i].is_caller_loc && !defaults[i].is_context && !defaults[i].is_zero {
 			defaults[i].value = ir_const_value(ii, r)
 		}
 	}
@@ -512,6 +621,10 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 		if g.has_const_value {
 			iw_const_value(&section, t, g.const_value, memo)
 		}
+		ew_u32(&section, u32(len(g.inits)))
+		for &it in g.inits {
+			iw_global_init(&section, it)
+		}
 	}
 	ew_u32(&section, u32(len(d.consts)))
 	for &cd in d.consts {
@@ -551,6 +664,21 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 			ew_bool(&section, m.is_template)
 			ew_string(&section, m.name)
 		}
+	}
+	ew_u32(&section, u32(len(d.generic_templates)))
+	for &gt in d.generic_templates {
+		ew_string(&section, gt.name)
+		ew_bool(&section, gt.is_union)
+		ew_u32(&section, u32(len(gt.poly_names)))
+		for pn in gt.poly_names {
+			ew_string(&section, pn)
+		}
+	}
+	ew_u32(&section, u32(len(d.generic_insts)))
+	for &ginst in d.generic_insts {
+		ew_string(&section, ginst.key)
+		ew_string(&section, ginst.template)
+		ew_ref(&section, t, ginst.id)
 	}
 
 	ew_u16(w, IFACE_SECTION_DECLS)
@@ -611,7 +739,21 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		if g.has_const_value {
 			g.const_value = ir_const_value(ii, sr)
 		}
-		if fail(ii, sr) { break }
+		n_inits := er_count(sr)
+		if !fail(ii, sr) {
+			g.inits = make([]Interface_Global_Init, n_inits)
+			for _, i in g.inits {
+				if fail(ii, sr) { break }
+				g.inits[i] = ir_global_init(sr)
+			}
+		}
+		if fail(ii, sr) {
+			for &it in g.inits {
+				interface_global_init_destroy(&it)
+			}
+			delete(g.inits)
+			break
+		}
 		append(&d.globals, g)
 	}
 	if fail(ii, sr) {
@@ -703,5 +845,85 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 	if fail(ii, sr) {
 		return d, false
 	}
+	n_gtemplates := er_count(sr)
+	for _ in 0 ..< n_gtemplates {
+		if fail(ii, sr) { break }
+		gt: Interface_Generic_Template
+		gt.name = er_string(sr)
+		gt.is_union = er_bool(sr)
+		n_poly := er_count(sr)
+		poly := make([]string, n_poly) if !fail(ii, sr) else nil
+		for _, i in poly {
+			if fail(ii, sr) { break }
+			poly[i] = er_string(sr)
+		}
+		if fail(ii, sr) {
+			delete(poly)
+			break
+		}
+		gt.poly_names = poly
+		append(&d.generic_templates, gt)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	n_ginsts := er_count(sr)
+	for _ in 0 ..< n_ginsts {
+		if fail(ii, sr) { break }
+		ginst: Interface_Generic_Inst
+		ginst.key = er_string(sr)
+		ginst.template = er_string(sr)
+		idref := er_ref(sr)
+		ginst.id = resolve_ref(ii, idref)
+		if fail(ii, sr) { break }
+		append(&d.generic_insts, ginst)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
 	return d, true
+}
+
+
+// ---------------------------------------------------------------------------
+// Generic struct/union lookup state imported from interfaces
+// ---------------------------------------------------------------------------
+
+// Generic_Template_Sig is one generic struct/union template known by name and
+// parameter list only (its AST lives in the producing process).
+Generic_Template_Sig :: struct {
+	name:       string,
+	is_union:   bool,
+	poly_names: []string,
+}
+
+// interface_apply_generic_types merges one interface's generic template
+// identities and specializations into t. Existing entries win: several
+// interfaces may describe the same template.
+interface_apply_generic_types :: proc(t: ^Table, d: ^Interface_Decls) {
+	if t.iface_generic_templates == nil {
+		t.iface_generic_templates = make(map[string]Generic_Template_Sig, len(d.generic_templates))
+	}
+	for &gt in d.generic_templates {
+		if _, exists := t.iface_generic_templates[gt.name]; exists {
+			continue
+		}
+		poly := make([]string, len(gt.poly_names))
+		for pn, i in gt.poly_names {
+			poly[i] = strings.clone(pn)
+		}
+		t.iface_generic_templates[strings.clone(gt.name)] = Generic_Template_Sig{
+			name       = strings.clone(gt.name),
+			is_union   = gt.is_union,
+			poly_names = poly,
+		}
+	}
+	if t.iface_generic_insts == nil {
+		t.iface_generic_insts = make(map[string]ID, len(d.generic_insts))
+	}
+	for &ginst in d.generic_insts {
+		if _, exists := t.iface_generic_insts[ginst.key]; !exists {
+			t.iface_generic_insts[strings.clone(ginst.key)] = ginst.id
+		}
+	}
 }

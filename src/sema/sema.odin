@@ -10422,6 +10422,81 @@ compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Str
 	return ok, complete
 }
 
+// interface_generic_lookup resolves `Name(args)` for a generic struct/union
+// whose template AST lives in another process: explicit arguments are mapped
+// onto the stored poly-name list, the canonical instantiation key is computed
+// and the stored specialization is returned. A miss (unsupported argument
+// form, string bound, unknown specialization) leaves the normal path in
+// charge, which reports the error and lets the driver retry with source.
+@(private)
+interface_generic_lookup :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> (id: types.ID, hit: bool) {
+	if len(tt.iface_generic_insts) == 0 {
+		return types.INVALID, false
+	}
+	sig: types.Generic_Template_Sig
+	found := false
+	if s, ok := tt.iface_generic_templates[te.name]; ok {
+		sig = s
+		found = true
+	} else {
+		for name, s in tt.iface_generic_templates {
+			if same_base_name(name, te.name) {
+				if found {
+					return types.INVALID, false // ambiguous
+				}
+				sig = s
+				found = true
+			}
+		}
+	}
+	if !found || len(te.type_args) != len(sig.poly_names) {
+		return types.INVALID, false
+	}
+	bounds := make([]types.ID, len(sig.poly_names))
+	defer delete(bounds)
+	ints := make([dynamic]types.Instantiation_Int_Bound, 0, len(sig.poly_names))
+	defer delete(ints)
+	for ta, i in te.type_args {
+		if ta.kind == .Expr_Arg && ta.const_expr != nil {
+			scratch: diag.List
+			tid, tid_ok := resolve_type_arg(tt, ta.const_expr, &scratch, "type argument")
+			diag.destroy(&scratch)
+			if tid_ok && tid != types.INVALID && tid != types.VOID {
+				bounds[i] = tid
+				continue
+			}
+			val, vt, vok := eval_generic_value_arg(tt, ta, nil)
+			if vok {
+				if types.is_integer(tt, vt) {
+					append(&ints, types.Instantiation_Int_Bound{name = sig.poly_names[i], value = i64(val)})
+					continue
+				}
+				if vt == types.TYPEID {
+					bounds[i] = types.ID(val)
+					continue
+				}
+			}
+			return types.INVALID, false
+		}
+		scratch_t: diag.List
+		bt, bt_ok := resolve_type_expr(tt, ta, &scratch_t, "type argument")
+		diag.destroy(&scratch_t)
+		if !bt_ok || bt == types.INVALID || bt == types.VOID {
+			return types.INVALID, false
+		}
+		bounds[i] = bt
+	}
+	key, ok := types.instantiation_key(tt, sig.name, 0, bounds, ints[:], nil)
+	defer delete(key)
+	if !ok {
+		return types.INVALID, false
+	}
+	if stored, exists := tt.iface_generic_insts[key]; exists {
+		return stored, true
+	}
+	return types.INVALID, false
+}
+
 instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, infer_from_substs: bool = false) -> (types.ID, bool) {
 	if call_base_name(te.name) == "type_elem_type" && len(te.type_args) == 1 {
 		inner_id, inner_ok := resolve_type_expr(tt, te.type_args[0], diags, "type_elem_type")
@@ -10703,6 +10778,12 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 				append(&name_buf, bn[j])
 			}
 		}
+	}
+	// A type with this exact instantiation name may already exist: an
+	// interface import materializes stored specializations before the AST
+	// pass runs. The name encodes the bounds, so it is the same type.
+	if existing := types.find_named_exact(tt, string(name_buf[:])); existing != types.INVALID {
+		return existing, true
 	}
 	id := types.add_struct_placeholder(tt, string(name_buf[:]))
 	inst_idx := len(tt.generic_insts)
@@ -11752,6 +11833,9 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 			append(&name_buf, bn[j])
 		}
 	}
+	if existing := types.find_named_exact(tt, string(name_buf[:])); existing != types.INVALID {
+		return existing, true
+	}
 	id := types.add_union_placeholder(tt, string(name_buf[:]))
 	inst_idx := len(tt.generic_union_insts)
 	bounds_copy := make([]types.ID, len(bounds))
@@ -12701,6 +12785,30 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 	}
 	if len(te.type_args) > 0 {
+		// No local template but a stored one: resolve the specialization by
+		// canonical instantiation key instead of rebuilding the type.
+		if len(tt.iface_generic_templates) > 0 {
+			has_local := false
+			for g in tt.generic_structs {
+				if g.name == te.name {
+					has_local = true
+					break
+				}
+			}
+			if !has_local {
+				for g in tt.generic_unions {
+					if g.name == te.name {
+						has_local = true
+						break
+					}
+				}
+			}
+			if !has_local {
+				if id_lk, hit_lk := interface_generic_lookup(tt, te); hit_lk {
+					return id_lk, true
+				}
+			}
+		}
 		is_union_name := false
 		for g in tt.generic_unions {
 			if g.name == te.name {
@@ -24492,6 +24600,12 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 							return nil
 						}
 						default_checked = ce
+					} else if dv.is_zero {
+						zn := new_expr(c)
+						zn.kind = .Int_Literal
+						zn.pos = e.pos
+						zn.type = callee.locals[pi].type
+						default_checked = zn
 					} else if dv.is_caller_loc {
 						dl := new_expr(c)
 						dl.kind = .Caller_Location
@@ -28216,6 +28330,90 @@ Package_Interfaces :: struct {
 	incomplete: bool,
 }
 
+// Pending_Global_Init is one imported runtime-init descriptor whose target is
+// still a name: it is resolved after every global and procedure exists.
+@(private)
+Pending_Global_Init :: struct {
+	global: int,
+	init:   int,
+	target: string,
+}
+
+// append_interface_global_inits replays a stored global's runtime init
+// descriptors into global g_index. Backing arrays are created inline; named
+// targets are resolved later by append_global_init_targets.
+@(private)
+append_interface_global_inits :: proc(program: ^checked.Program, g_index: int, list: []types.Interface_Global_Init, pending: ^[dynamic]Pending_Global_Init) {
+	for &it in list {
+		g := &program.globals[g_index]
+		ci := checked.Global_Init{
+			kind          = checked.Global_Init_Kind(it.kind),
+			offset        = it.offset,
+			target        = -1,
+			target_offset = it.target_offset,
+			length        = it.length,
+		}
+		if it.bytes != nil {
+			ci.bytes = make([]u8, len(it.bytes))
+			copy(ci.bytes, it.bytes)
+		}
+		if it.has_backing {
+			// The backing array of a slice literal: recreate it exactly like
+			// the AST path does, with its own nested descriptors.
+			elem := types.elem_of(&program.types, g.type)
+			arr := types.add_array(&program.types, elem, it.length)
+			backing_index := len(program.globals)
+			bg := checked.Global{
+				name = fmt.aprintf("__slice_data_%d", backing_index),
+				type = arr,
+			}
+			if it.backing_bytes != nil {
+				bg.aggregate_bytes = make([]u8, len(it.backing_bytes))
+				copy(bg.aggregate_bytes, it.backing_bytes)
+			}
+			append(&program.globals, bg)
+			ci.target = backing_index
+			g = &program.globals[g_index]
+			append(&g.inits, ci)
+			append_interface_global_inits(program, backing_index, it.backing_inits, pending)
+			continue
+		}
+		if it.target_name != "" {
+			append(pending, Pending_Global_Init{global = g_index, init = len(g.inits), target = it.target_name})
+		}
+		append(&g.inits, ci)
+	}
+}
+
+// append_global_init_targets resolves the names of imported descriptors to
+// local indices once every global and procedure exists. false means a target
+// was not materialized: the interface is incomplete.
+@(private)
+append_global_init_targets :: proc(program: ^checked.Program, pending: ^[dynamic]Pending_Global_Init) -> bool {
+	ok := true
+	for len(pending^) > 0 {
+		p := pending^[len(pending^) - 1]
+		resize(pending, len(pending^) - 1)
+		if p.global < 0 || p.global >= len(program.globals) {
+			ok = false
+			continue
+		}
+		g := &program.globals[p.global]
+		if p.init < 0 || p.init >= len(g.inits) {
+			ok = false
+			continue
+		}
+		if pi := find_proc(program, p.target); pi >= 0 {
+			g.inits[p.init].target = pi
+		} else if gidx := find_global(program, p.target); gidx >= 0 {
+			g.inits[p.init].target = gidx
+		} else {
+			ok = false
+		}
+	}
+	return ok
+}
+
 check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil) -> (program: checked.Program, ok: bool) {
 	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces)
 }
@@ -28263,6 +28461,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		delete(iface_consts)
 		delete(iface_apd)
 	}
+	// Imported global runtime-init descriptors whose target is still a name.
+	pending_ginits: [dynamic]Pending_Global_Init
+	defer delete(pending_ginits)
 	iface_active := interfaces != nil
 	if interfaces != nil {
 		pkg_order := make([dynamic]int, 0, len(interfaces.by_package))
@@ -28281,7 +28482,8 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		}
 		for pkg in pkg_order {
 			decls: types.Interface_Decls
-			if types.interface_import(&program.types, interfaces.by_package[pkg], &imported_enums, &decls, &real_index) != .None {
+			err_i := types.interface_import(&program.types, interfaces.by_package[pkg], &imported_enums, &decls, &real_index)
+			if err_i != .None {
 				// All-or-nothing: discard everything the interface path
 				// created (the table is the only state so far) and run the
 				// normal check path.
@@ -28312,6 +28514,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 				break
 			}
 			if apply_interface_decls(&program.types, &decls, &iface_procs, &iface_globals, &iface_consts) {
+				types.interface_apply_generic_types(&program.types, &decls)
 				append(&imported_decls, decls)
 			} else {
 				interfaces.incomplete = true
@@ -29915,6 +30118,9 @@ types.add_alias(&program.types, cd.name, tid)
 			glob_idx_gi := len(program.globals)
 			append(&program.globals, g_gi)
 			register_global_index(&program, gd.name, glob_idx_gi)
+			if len(rec_g.inits) > 0 {
+				append_interface_global_inits(&program, glob_idx_gi, rec_g.inits, &pending_ginits)
+			}
 			from_interface[gd_i] = true
 			continue
 		}
@@ -30076,6 +30282,10 @@ types.add_alias(&program.types, cd.name, tid)
 				// synthetic initialization procedure at startup before main.
 				append(&dyn_global_indices, i)
 				append(&dyn_global_exprs, gd.expr)
+				if program.dyn_globals == nil {
+					program.dyn_globals = make(map[int]bool)
+				}
+				program.dyn_globals[i] = true
 				g.zero_initialized = true
 				continue
 			}
@@ -30130,6 +30340,10 @@ types.add_alias(&program.types, cd.name, tid)
 			// global-init procedure.
 			append(&dyn_global_indices, i)
 			append(&dyn_global_exprs, gd.expr)
+			if program.dyn_globals == nil {
+				program.dyn_globals = make(map[int]bool)
+			}
+			program.dyn_globals[i] = true
 			g.zero_initialized = true
 			continue
 
@@ -30402,6 +30616,11 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 
 	sp("globals", &t_sp, show_timings)
+	if len(pending_ginits) > 0 {
+		if !append_global_init_targets(&program, &pending_ginits) && interfaces != nil {
+			interfaces.incomplete = true
+		}
+	}
 	// Check procedure bodies.
 	reserve(&program.procs, len(program.procs) + 4096)
 	proc_groups := make([dynamic]Proc_Group_Info, 0, len(file.proc_groups))
@@ -31023,6 +31242,8 @@ types.add_alias(&program.types, cd.name, tid)
 		interface_capture_const_values(&program, &const_env)
 		interface_capture_defaults(&program, cast(^Const_Env)rawptr(&const_env))
 		interface_capture_groups(&program, proc_groups[:], templates[:])
+		interface_capture_globals(&program)
+		interface_capture_generic_types(&program)
 		interface_capture_instantiations(&program, templates[:], instantiations[:])
 		program.iface_skippable = interface_skippable_packages(file, &program, iface_procs, iface_globals, iface_consts, templates[:], proc_groups[:], program.inst_covered, const_unresolved)
 	}

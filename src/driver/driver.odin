@@ -462,11 +462,20 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 		// A failure with pruned packages may be the missing interface data
 		// (abandoned import, uncovered declaration): retry with source.
 		if has_skips {
+			if dbg, dbg_ok := os.lookup_env("ODINC_DEBUG_SKIPPABLE", context.allocator); dbg_ok && dbg != "" {
+				fmt.eprintln("iface retry: check failed with pruned packages")
+				for di in diags.items {
+					fmt.eprintfln("  attempt diag: %s", di.message)
+				}
+			}
 			return .Retry
 		}
 		return .Failed
 	}
 	if has_skips && (iface_load.interfaces.abandoned || iface_load.interfaces.incomplete) {
+		if dbg, dbg_ok := os.lookup_env("ODINC_DEBUG_SKIPPABLE", context.allocator); dbg_ok && dbg != "" {
+			fmt.eprintfln("iface retry: abandoned=%v incomplete=%v", iface_load.interfaces.abandoned, iface_load.interfaces.incomplete)
+		}
 		return .Retry
 	}
 	if interfaces_on {

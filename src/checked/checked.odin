@@ -226,6 +226,8 @@ Global :: struct {
 // Program_Group aliases the interface group record; Program has a field named
 // `types`, which shadows the package inside its own declaration.
 Program_Group :: types.Interface_Group
+Program_Generic_Template :: types.Interface_Generic_Template
+Program_Generic_Inst :: types.Interface_Generic_Inst
 
 // Default_Value is one interface-provided default argument: a relocated
 // constant value, or a nil literal typed by the parameter.
@@ -236,6 +238,7 @@ Default_Value :: struct {
 	// A call-site expression over the caller's context ("a.b" chain).
 	is_context:    bool,
 	context_path:  string,
+	is_zero:       bool,
 	value:         types.Interface_Const_Value,
 }
 
@@ -285,6 +288,18 @@ Program :: struct {
 	// every group of the package was captured.
 	iface_groups:    [dynamic]Program_Group,
 	groups_covered:  map[int]bool,
+	// Globals whose initializer runs as dynamic code in the global-init
+	// wrapper (maps, calls): their runtime work is not representable in an
+	// interface, so their packages are not skippable.
+	dyn_globals:     map[int]bool,
+	// Package index -> every runtime-init descriptor of the package's globals
+	// has a portable form.
+	globals_covered: map[int]bool,
+	// Generic struct/union template identities and keyed specializations for
+	// the package interface (the template AST stays behind).
+	iface_generic_templates: [dynamic]Program_Generic_Template,
+	iface_generic_insts:     [dynamic]Program_Generic_Inst,
+	generic_types_covered:  map[int]bool,
 }
 
 destroy_procedure :: proc(p: ^Procedure) {
@@ -313,6 +328,11 @@ destroy_procedure :: proc(p: ^Procedure) {
 	delete(p.returns)
 	delete(p.locals)
 	delete(p.defaults)
+	for d in p.default_values {
+		if d.is_context {
+			delete(d.context_path)
+		}
+	}
 	delete(p.default_values)
 	delete(p.stmts)
 	p^ = Procedure{}
@@ -392,6 +412,20 @@ destroy_program :: proc(program: ^Program) {
 	delete(program.iface_groups)
 	if program.groups_covered != nil {
 		delete(program.groups_covered)
+	}
+	if program.dyn_globals != nil {
+		delete(program.dyn_globals)
+	}
+	if program.globals_covered != nil {
+		delete(program.globals_covered)
+	}
+	for &gt in program.iface_generic_templates {
+		delete(gt.poly_names)
+	}
+	delete(program.iface_generic_templates)
+	delete(program.iface_generic_insts)
+	if program.generic_types_covered != nil {
+		delete(program.generic_types_covered)
 	}
 	types.table_destroy(&program.types)
 	program^ = Program{}
