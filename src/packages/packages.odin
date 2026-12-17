@@ -2613,16 +2613,16 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^Fil
 		}
 	}
 
-	rewrite_type(ctx, pkg_index, s.type_expr, loc)
-	rewrite_expr(ctx, pkg_index, s.lhs, loc)
+	if s.type_expr != nil { rewrite_type(ctx, pkg_index, s.type_expr, loc) }
+	if s.lhs != nil { rewrite_expr(ctx, pkg_index, s.lhs, loc) }
 	for le in s.lhs_list {
 		rewrite_expr(ctx, pkg_index, le, loc)
 	}
-	rewrite_expr(ctx, pkg_index, s.expr, loc)
+	if s.expr != nil { rewrite_expr(ctx, pkg_index, s.expr, loc) }
 	for ee in s.exprs {
 		rewrite_expr(ctx, pkg_index, ee, loc)
 	}
-	rewrite_expr(ctx, pkg_index, s.cond, loc)
+	if s.cond != nil { rewrite_expr(ctx, pkg_index, s.cond, loc) }
 	for &cs in s.cases {
 		for v in cs.values {
 			rewrite_expr(ctx, pkg_index, v, loc)
@@ -2669,8 +2669,6 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 	if e == nil {
 		return
 	}
-
-	pkg := &ctx.packages[pkg_index]
 
 	#partial switch e.kind {
 	case .Ident:
@@ -2744,11 +2742,11 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 	for arg in e.args {
 		rewrite_expr(ctx, pkg_index, arg, loc)
 	}
-	rewrite_expr(ctx, pkg_index, e.left, loc)
-	rewrite_expr(ctx, pkg_index, e.right, loc)
-	rewrite_expr(ctx, pkg_index, e.low, loc)
-	rewrite_expr(ctx, pkg_index, e.high, loc)
-	rewrite_type(ctx, pkg_index, e.type_expr, loc)
+	if e.left != nil { rewrite_expr(ctx, pkg_index, e.left, loc) }
+	if e.right != nil { rewrite_expr(ctx, pkg_index, e.right, loc) }
+	if e.low != nil { rewrite_expr(ctx, pkg_index, e.low, loc) }
+	if e.high != nil { rewrite_expr(ctx, pkg_index, e.high, loc) }
+	if e.type_expr != nil { rewrite_type(ctx, pkg_index, e.type_expr, loc) }
 }
 
 @(private)
@@ -2841,8 +2839,8 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 		rewrite_type(ctx, pkg_index, ta, loc)
 	}
 	for &param in te.proc_params {
-		rewrite_type(ctx, pkg_index, param.type_expr, loc)
-		rewrite_expr(ctx, pkg_index, param.default_expr, loc)
+		if param.type_expr != nil { rewrite_type(ctx, pkg_index, param.type_expr, loc) }
+		if param.default_expr != nil { rewrite_expr(ctx, pkg_index, param.default_expr, loc) }
 	}
 	for &ret in te.proc_returns {
 		rewrite_type(ctx, pkg_index, ret.type_expr, loc)
@@ -2853,12 +2851,12 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	for tv in te.anon_variants {
 		rewrite_type(ctx, pkg_index, tv, loc)
 	}
-	rewrite_type(ctx, pkg_index, te.array_index_type, loc)
-	rewrite_expr(ctx, pkg_index, te.bitset_lower_expr, loc)
-	rewrite_expr(ctx, pkg_index, te.bitset_upper_expr, loc)
-	rewrite_expr(ctx, pkg_index, te.array_len_expr, loc)
-	rewrite_expr(ctx, pkg_index, te.mat_cols_expr, loc)
-	rewrite_expr(ctx, pkg_index, te.const_expr, loc)
+	if te.array_index_type != nil { rewrite_type(ctx, pkg_index, te.array_index_type, loc) }
+	if te.bitset_lower_expr != nil { rewrite_expr(ctx, pkg_index, te.bitset_lower_expr, loc) }
+	if te.bitset_upper_expr != nil { rewrite_expr(ctx, pkg_index, te.bitset_upper_expr, loc) }
+	if te.array_len_expr != nil { rewrite_expr(ctx, pkg_index, te.array_len_expr, loc) }
+	if te.mat_cols_expr != nil { rewrite_expr(ctx, pkg_index, te.mat_cols_expr, loc) }
+	if te.const_expr != nil { rewrite_expr(ctx, pkg_index, te.const_expr, loc) }
 }
 
 @(private)
