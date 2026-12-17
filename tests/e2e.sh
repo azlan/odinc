@@ -6257,6 +6257,21 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run pop_safe_multi_assign 0 'package main
+check :: proc($E: typeid) {
+	d: [dynamic]E
+	defer delete(d)
+	append(&d, E{11, 22})
+	popped, ok := pop_safe(&d)
+	if !ok || len(d) != 0 || popped.a != 11 || popped.b != 22 { panic("bad pop_safe") }
+	_, ok2 := pop_safe(&d)
+	if ok2 { panic("empty pop_safe ok") }
+}
+main :: proc() {
+	E :: struct { a: int, b: u8 }
+	check(E)
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

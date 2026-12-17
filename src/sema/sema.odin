@@ -23610,6 +23610,11 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 				rt_types = make([]types.ID, 2)
 				rt_types[0] = checked_call.type
 				rt_types[1] = types.RAWPTR if types.find_by_suffix(&c.program.types, "$Allocator_Error") == types.INVALID else types.find_by_suffix(&c.program.types, "$Allocator_Error")
+			} else if checked_call.kind == .Pop && checked_call.or_index == 1 {
+				callee_field = -9
+				rt_types = make([]types.ID, 2)
+				rt_types[0] = checked_call.type
+				rt_types[1] = types.BOOL
 			} else if checked_call.kind == .Atomic && checked_call.or_index == 6 {
 				callee_field = -6
 				rt_types = make([]types.ID, 2)
