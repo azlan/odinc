@@ -1,0 +1,1402 @@
+// EXPERIMENTAL: first slice of a direct port of the official Odin parser
+// (src/parser.cpp of the reference compiler, ~8085 lines of C++).
+//
+// This file ports the parser core (token machinery, diagnostics/recovery
+// helpers) and the expression grammar. The statement/declaration grammar lives
+// in decls.odin. Function names and control flow deliberately mirror the C++
+// original so later slices can be ported by diffing against parser.cpp.
+//
+// The port operates on our lexer tokens through the adapter in token.odin and
+// produces the generic AST in ast.odin. It is NOT wired into the default
+// pipeline: nothing in cmd/odinc imports this package.
+package parser2
+
+import "../diag"
+import "../source"
+
+MAX_NESTING_DEPTH :: 500
+
+// Parser merges the official AstFile parser state (curr/prev token, expr
+// level, context flags) with the parser driver state.
+Parser :: struct {
+	file:  ^source.File,
+	out:   ^File,
+	diags: ^diag.List,
+
+	tokens:     []Token,
+	curr_index: int,
+	curr_token: Token,
+	prev_token: Token,
+
+	error_count: int,
+	nesting_depth: int,
+	nesting_peak:  int,
+	nesting_error_reported: bool,
+
+	// Context flags, ported from AstFile: they change how ambiguities are
+	// resolved (newline sensitivity, range/in operators, type context, ...).
+	expr_level:     int,
+	allow_range:    bool,
+	allow_in_expr:  bool,
+	allow_newline:  bool,
+	allow_type:     bool,
+	in_foreign_block: bool,
+	curr_proc:      ^Node,
+
+	fix_prev_pos: int,
+	fix_count:    int,
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+
+syntax_error :: proc(p: ^Parser, tok: Token, format: string, args: ..any) {
+	p.error_count += 1
+	diag.add(p.diags, tok.pos, format, ..args)
+}
+
+syntax_error_at :: proc(p: ^Parser, pos: int, format: string, args: ..any) {
+	p.error_count += 1
+	diag.add(p.diags, pos, format, ..args)
+}
+
+// ---------------------------------------------------------------------------
+// Token machinery (port of parser.cpp's token helpers)
+
+token_pos_end :: proc(tok: Token) -> Token {
+	t := tok
+	t.pos = tok.end
+	return t
+}
+
+token_to_string :: proc(tok: Token) -> string {
+	if token_is_newline(tok) {
+		return "newline"
+	}
+	if s := token_string(tok.kind); s != "" {
+		return s
+	}
+	return tok.text
+}
+
+file_allow_newline :: proc(p: ^Parser) -> bool {
+	// The official version is `!strict_style`; we never run in strict style.
+	return true
+}
+
+ignore_newlines :: #force_inline proc(p: ^Parser) -> bool {
+	return p.expr_level > 0
+}
+
+next_token0 :: proc(p: ^Parser) -> bool {
+	if p.curr_token.kind == .Token_EOF {
+		syntax_error(p, p.curr_token, "Token is EOF")
+		return false
+	}
+	p.curr_index += 1
+	if p.curr_index >= len(p.tokens) {
+		p.curr_token = Token{kind = .Token_EOF}
+		return false
+	}
+	p.curr_token = p.tokens[p.curr_index]
+	return true
+}
+
+advance_token :: proc(p: ^Parser) -> Token {
+	prev := p.curr_token
+	p.prev_token = prev
+
+	ok := next_token0(p)
+	if ok && ignore_newlines(p) && token_is_newline(p.curr_token) {
+		advance_token(p)
+	}
+	return prev
+}
+
+peek_token_n :: proc(p: ^Parser, n: int) -> Token {
+	i := p.curr_index + 1
+	remaining := n
+	for i < len(p.tokens) {
+		tok := p.tokens[i]
+		if tok.kind == .Token_Comment {
+			i += 1
+			continue
+		}
+		if remaining == 0 {
+			return tok
+		}
+		remaining -= 1
+		if tok.kind == .Token_EOF {
+			return Token{}
+		}
+		i += 1
+	}
+	return Token{}
+}
+
+peek_token :: proc(p: ^Parser) -> Token {
+	return peek_token_n(p, 0)
+}
+
+peek_raw_token :: proc(p: ^Parser) -> Token {
+	if p.curr_index + 1 >= len(p.tokens) {
+		return p.curr_token
+	}
+	return p.tokens[p.curr_index+1]
+}
+
+skip_possible_newline :: proc(p: ^Parser) -> bool {
+	if token_is_newline(p.curr_token) {
+		advance_token(p)
+		return true
+	}
+	return false
+}
+
+skip_possible_newline_for_literal :: proc(p: ^Parser, ignore_strict_style := false) -> bool {
+	curr := p.curr_token
+	if token_is_newline(curr) {
+		next := peek_token(p)
+		if curr.line + 1 >= next.line {
+			#partial switch next.kind {
+			case .Token_OpenBrace, .Token_else, .Token_where:
+				advance_token(p)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+expect_token :: proc(p: ^Parser, kind: Kind) -> Token {
+	prev := p.curr_token
+	if prev.kind != kind {
+		c := token_string(kind)
+		pp := token_to_string(prev)
+		syntax_error(p, p.curr_token, "Expected '%s', got '%s'", c, pp)
+		if kind == .Token_Ident {
+			#partial switch prev.kind {
+			case .Token_context:
+				// Suggestion omitted (error_line port not needed for the slice).
+			case .Token_package:
+			}
+		}
+	}
+	if prev.kind != .Token_EOF {
+		advance_token(p)
+	}
+	return prev
+}
+
+expect_token_after :: proc(p: ^Parser, kind: Kind, msg: string) -> Token {
+	curr := p.curr_token
+	if curr.kind != kind {
+		pp := token_to_string(curr)
+		token := curr
+		if token_is_newline(curr) {
+			skip_possible_newline(p)
+		}
+		syntax_error(p, token, "Expected '%s' after %s, got '%s'", token_string(kind), msg, pp)
+	}
+	advance_token(p)
+	return curr
+}
+
+allow_token :: proc(p: ^Parser, kind: Kind) -> bool {
+	if p.curr_token.kind == kind {
+		advance_token(p)
+		return true
+	}
+	return false
+}
+
+expect_operator :: proc(p: ^Parser) -> Token {
+	prev := p.curr_token
+	if (prev.kind == .Token_in || prev.kind == .Token_not_in) && (p.expr_level >= 0 || p.allow_in_expr) {
+		// okay
+	} else if prev.kind == .Token_if || prev.kind == .Token_when {
+		// okay
+	} else if prev.kind == .Token_or_else || prev.kind == .Token_or_return ||
+	          prev.kind == .Token_or_break || prev.kind == .Token_or_continue {
+		// okay
+	} else if !token_is_operator(prev.kind) {
+		pp := token_to_string(prev)
+		syntax_error(p, prev, "Expected an operator, got '%s'", pp)
+	} else if !p.allow_range && is_token_range(prev.kind) {
+		pp := token_to_string(prev)
+		syntax_error(p, prev, "Expected an non-range operator, got '%s'", pp)
+	}
+	advance_token(p)
+	return prev
+}
+
+expect_closing :: proc(p: ^Parser, kind: Kind, ctx: string) -> Token {
+	if p.curr_token.kind != kind &&
+	   p.curr_token.kind == .Token_Semicolon &&
+	   (p.curr_token.text == "\n" || p.curr_token.kind == .Token_EOF) {
+		if p.allow_newline {
+			syntax_error(p, token_pos_end(p.prev_token), "Missing ',' before newline in %s", ctx)
+		}
+		advance_token(p)
+	}
+	return expect_token(p, kind)
+}
+
+expect_closing_brace_of_field_list :: proc(p: ^Parser) -> Token {
+	token := p.curr_token
+	if allow_token(p, .Token_CloseBrace) {
+		return token
+	}
+	ok := true
+	if p.allow_newline {
+		ok = !skip_possible_newline(p)
+	}
+	if ok && p.curr_token.kind == .Token_Semicolon {
+		pp := token_to_string(token)
+		syntax_error(p, token_pos_end(p.prev_token), "Expected a comma, got a %s", pp)
+		advance_token(p)
+	}
+	return expect_token(p, .Token_CloseBrace)
+}
+
+expect_semicolon :: proc(p: ^Parser) {
+	if allow_token(p, .Token_Semicolon) {
+		return
+	}
+	#partial switch p.curr_token.kind {
+	case .Token_CloseBrace, .Token_CloseParen:
+		if p.curr_token.line == p.prev_token.line {
+			return
+		}
+	case:
+	}
+	if p.curr_token.kind == .Token_EOF {
+		return
+	}
+	if p.curr_token.line == p.prev_token.line {
+		pp := token_to_string(p.curr_token)
+		syntax_error(p, token_pos_end(p.prev_token), "Expected ';', got %s", pp)
+		fix_advance_to_next_stmt(p)
+	}
+}
+
+// NOTE: ported from parser.cpp. Go to next statement to prevent numerous
+// error messages popping up.
+fix_advance_to_next_stmt :: proc(p: ^Parser) {
+	for {
+		t := p.curr_token
+		#partial switch t.kind {
+		case .Token_EOF, .Token_Semicolon:
+			return
+		case .Token_package, .Token_foreign, .Token_import,
+		     .Token_if, .Token_for, .Token_when, .Token_return, .Token_switch,
+		     .Token_defer, .Token_using,
+		     .Token_break, .Token_continue, .Token_fallthrough,
+		     .Token_Hash:
+			if t.pos == p.fix_prev_pos && p.fix_count < 8 {
+				p.fix_count += 1
+				return
+			}
+			if p.fix_prev_pos < t.pos {
+				p.fix_prev_pos = t.pos
+				p.fix_count = 0
+				return
+			}
+		}
+		if p.curr_token.kind == .Token_EOF {
+			return
+		}
+		advance_token(p)
+	}
+}
+
+allow_field_separator :: proc(p: ^Parser) -> bool {
+	token := p.curr_token
+	if allow_token(p, .Token_Comma) {
+		return true
+	}
+	if token.kind == .Token_Semicolon {
+		ok := false
+		if file_allow_newline(p) && token_is_newline(token) {
+			next := peek_token(p).kind
+			#partial switch next {
+			case .Token_CloseBrace, .Token_CloseParen:
+				ok = true
+			}
+		}
+		if !ok {
+			pp := token_to_string(token)
+			syntax_error(p, token_pos_end(p.prev_token), "Expected a comma, got a %s", pp)
+		}
+		advance_token(p)
+		return true
+	}
+	return false
+}
+
+parse_nesting_push :: proc(p: ^Parser) {
+	p.nesting_depth += 1
+	if p.nesting_depth > p.nesting_peak {
+		p.nesting_peak = p.nesting_depth
+	}
+	parse_check_nesting(p, p.nesting_depth, p.curr_token)
+}
+
+parse_nesting_pop :: proc(p: ^Parser) {
+	p.nesting_depth -= 1
+}
+
+parse_check_nesting :: proc(p: ^Parser, depth: int, token: Token) {
+	if depth > MAX_NESTING_DEPTH && !p.nesting_error_reported {
+		p.nesting_error_reported = true
+		syntax_error(p, token, "Code nested too deeply: the limit is %d levels. Break it apart into smaller pieces", MAX_NESTING_DEPTH)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Generic AST constructors (port of the ast_* helpers in parser.cpp)
+
+ast_bad_expr :: proc(p: ^Parser, begin: Token, end: Token) -> ^Node {
+	n := new_node(p.out, .Bad_Expr, begin.pos)
+	n.end = end.end
+	return n
+}
+
+ast_bad_stmt :: proc(p: ^Parser, begin: Token, end: Token) -> ^Node {
+	n := new_node(p.out, .Bad_Stmt, begin.pos)
+	n.end = end.end
+	return n
+}
+
+ast_bad_decl :: proc(p: ^Parser, begin: Token, end: Token) -> ^Node {
+	n := new_node(p.out, .Bad_Decl, begin.pos)
+	n.end = end.end
+	return n
+}
+
+ast_ident :: proc(p: ^Parser, token: Token) -> ^Node {
+	n := new_node(p.out, .Ident, token.pos)
+	n.text = token.text
+	n.end = token.end
+	return n
+}
+
+ast_basic_lit :: proc(p: ^Parser, token: Token) -> ^Node {
+	n := new_node(p.out, .Basic_Lit, token.pos)
+	n.text = token.text
+	n.end = token.end
+	return n
+}
+
+ast_implicit :: proc(p: ^Parser, token: Token) -> ^Node {
+	n := new_node(p.out, .Implicit, token.pos)
+	n.end = token.end
+	return n
+}
+
+ast_uninit :: proc(p: ^Parser, token: Token) -> ^Node {
+	n := new_node(p.out, .Uninit, token.pos)
+	n.end = token.end
+	return n
+}
+
+ast_poly_type :: proc(p: ^Parser, token: Token, type_: ^Node, specialization: ^Node) -> ^Node {
+	n := new_node(p.out, .Poly_Type, token.pos)
+	n.a = type_
+	n.b = specialization
+	return n
+}
+
+ast_unary_expr :: proc(p: ^Parser, op: Token, expr: ^Node) -> ^Node {
+	n := new_node(p.out, .Unary_Expr, op.pos)
+	n.op = op.kind
+	n.a = expr
+	return n
+}
+
+ast_binary_expr :: proc(p: ^Parser, op: Token, left: ^Node, right: ^Node) -> ^Node {
+	n := new_node(p.out, .Binary_Expr, op.pos)
+	n.op = op.kind
+	n.a = left
+	n.b = right
+	return n
+}
+
+ast_paren_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token) -> ^Node {
+	n := new_node(p.out, .Paren_Expr, open.pos)
+	n.a = expr
+	n.end = close.end
+	return n
+}
+
+ast_call_expr :: proc(p: ^Parser, proc_: ^Node, args: []^Node, open: Token, close: Token, ellipsis: Token) -> ^Node {
+	n := new_node(p.out, .Call_Expr, open.pos)
+	n.a = proc_
+	n.list = args
+	n.end = close.end
+	return n
+}
+
+ast_selector_expr :: proc(p: ^Parser, token: Token, expr: ^Node, selector: ^Node) -> ^Node {
+	n := new_node(p.out, .Selector_Expr, token.pos)
+	n.op = token.kind
+	n.a = expr
+	n.b = selector
+	return n
+}
+
+ast_selector_call_expr :: proc(p: ^Parser, token: Token, expr: ^Node, call: ^Node) -> ^Node {
+	n := new_node(p.out, .Selector_Call_Expr, token.pos)
+	n.a = expr
+	n.b = call
+	return n
+}
+
+ast_implicit_selector_expr :: proc(p: ^Parser, token: Token, selector: ^Node) -> ^Node {
+	n := new_node(p.out, .Selector_Expr, token.pos)
+	n.a = nil
+	n.b = selector
+	return n
+}
+
+ast_index_expr :: proc(p: ^Parser, expr: ^Node, index: ^Node, open: Token, close: Token) -> ^Node {
+	n := new_node(p.out, .Index_Expr, open.pos)
+	n.a = expr
+	n.b = index
+	n.end = close.end
+	return n
+}
+
+ast_slice_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token, interval: Token, low: ^Node, high: ^Node) -> ^Node {
+	n := new_node(p.out, .Slice_Expr, open.pos)
+	n.a = expr
+	n.b = low
+	n.c = high
+	n.op = interval.kind
+	n.end = close.end
+	return n
+}
+
+ast_matrix_index_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token, interval: Token, row: ^Node, column: ^Node) -> ^Node {
+	n := new_node(p.out, .Matrix_Index_Expr, open.pos)
+	n.a = expr
+	n.b = row
+	n.c = column
+	n.end = close.end
+	return n
+}
+
+ast_deref_expr :: proc(p: ^Parser, expr: ^Node, op: Token) -> ^Node {
+	n := new_node(p.out, .Deref_Expr, op.pos)
+	n.a = expr
+	n.op = op.kind
+	return n
+}
+
+ast_or_else_expr :: proc(p: ^Parser, x: ^Node, token: Token, y: ^Node) -> ^Node {
+	n := new_node(p.out, .Or_Else_Expr, token.pos)
+	n.a = x
+	n.b = y
+	return n
+}
+
+ast_or_return_expr :: proc(p: ^Parser, expr: ^Node, token: Token) -> ^Node {
+	n := new_node(p.out, .Or_Return_Expr, token.pos)
+	n.a = expr
+	return n
+}
+
+ast_or_branch_expr :: proc(p: ^Parser, expr: ^Node, token: Token, label: ^Node) -> ^Node {
+	n := new_node(p.out, .Or_Branch_Expr, token.pos)
+	n.op = token.kind
+	n.a = expr
+	n.b = label
+	return n
+}
+
+ast_type_assertion :: proc(p: ^Parser, expr: ^Node, dot: Token, type_: ^Node) -> ^Node {
+	n := new_node(p.out, .Type_Assertion, dot.pos)
+	n.a = expr
+	n.b = type_
+	return n
+}
+
+ast_type_cast :: proc(p: ^Parser, token: Token, type_: ^Node, expr: ^Node) -> ^Node {
+	n := new_node(p.out, .Type_Cast, token.pos)
+	n.a = type_
+	n.b = expr
+	return n
+}
+
+ast_auto_cast :: proc(p: ^Parser, token: Token, expr: ^Node) -> ^Node {
+	n := new_node(p.out, .Auto_Cast, token.pos)
+	n.a = expr
+	return n
+}
+
+ast_ternary_if_expr :: proc(p: ^Parser, x: ^Node, cond: ^Node, y: ^Node) -> ^Node {
+	n := new_node(p.out, .Ternary_If_Expr, cond.begin)
+	n.a = cond
+	n.b = x
+	n.c = y
+	return n
+}
+
+ast_ternary_when_expr :: proc(p: ^Parser, x: ^Node, cond: ^Node, y: ^Node) -> ^Node {
+	n := new_node(p.out, .Ternary_When_Expr, cond.begin)
+	n.a = cond
+	n.b = x
+	n.c = y
+	return n
+}
+
+ast_field_value :: proc(p: ^Parser, field: ^Node, value: ^Node, eq: Token) -> ^Node {
+	n := new_node(p.out, .Field_Value, field.begin)
+	n.a = field
+	n.b = value
+	return n
+}
+
+ast_field :: proc(p: ^Parser, names: []^Node, type_: ^Node, default_value: ^Node, flags: Field_Flags, tag: Token) -> ^Node {
+	begin := 0
+	if len(names) > 0 {
+		begin = names[0].begin
+	} else if type_ != nil {
+		begin = type_.begin
+	}
+	n := new_node(p.out, .Field, begin)
+	n.list = names
+	n.a = type_
+	n.b = default_value
+	n.flags = flags
+	n.text = tag.text
+	return n
+}
+
+ast_field_list :: proc(p: ^Parser, begin: Token, params: []^Node) -> ^Node {
+	n := new_node(p.out, .Field_List, begin.pos)
+	n.list = params
+	return n
+}
+
+ast_ellipsis :: proc(p: ^Parser, token: Token, expr: ^Node) -> ^Node {
+	n := new_node(p.out, .Ellipsis, token.pos)
+	n.a = expr
+	return n
+}
+
+ast_proc_type :: proc(p: ^Parser, proc_token: Token, params: ^Node, results: ^Node) -> ^Node {
+	n := new_node(p.out, .Proc_Type, proc_token.pos)
+	n.a = params
+	n.b = results
+	return n
+}
+
+ast_proc_lit :: proc(p: ^Parser, type_: ^Node, body: ^Node) -> ^Node {
+	n := new_node(p.out, .Proc_Lit, type_.begin)
+	n.a = type_
+	n.b = body
+	return n
+}
+
+ast_proc_group :: proc(p: ^Parser, token: Token, open: Token, close: Token, args: []^Node) -> ^Node {
+	n := new_node(p.out, .Proc_Group, token.pos)
+	n.list = args
+	n.end = close.end
+	return n
+}
+
+ast_pointer_type :: proc(p: ^Parser, token: Token, elem: ^Node) -> ^Node {
+	n := new_node(p.out, .Pointer_Type, token.pos)
+	n.a = elem
+	return n
+}
+
+ast_multi_pointer_type :: proc(p: ^Parser, token: Token, elem: ^Node) -> ^Node {
+	n := new_node(p.out, .Multi_Pointer_Type, token.pos)
+	n.a = elem
+	return n
+}
+
+ast_array_type :: proc(p: ^Parser, token: Token, count: ^Node, elem: ^Node) -> ^Node {
+	n := new_node(p.out, .Array_Type, token.pos)
+	n.a = count
+	n.b = elem
+	return n
+}
+
+ast_dynamic_array_type :: proc(p: ^Parser, token: Token, elem: ^Node) -> ^Node {
+	n := new_node(p.out, .Dynamic_Array_Type, token.pos)
+	n.a = elem
+	return n
+}
+
+ast_fixed_capacity_dynamic_array_type :: proc(p: ^Parser, token: Token, capacity: ^Node, elem: ^Node) -> ^Node {
+	n := new_node(p.out, .Fixed_Capacity_Dynamic_Array_Type, token.pos)
+	n.a = capacity
+	n.b = elem
+	return n
+}
+
+ast_map_type :: proc(p: ^Parser, token: Token, key: ^Node, value: ^Node) -> ^Node {
+	n := new_node(p.out, .Map_Type, token.pos)
+	n.a = key
+	n.b = value
+	return n
+}
+
+ast_struct_type :: proc(p: ^Parser, token: Token, fields: []^Node) -> ^Node {
+	n := new_node(p.out, .Struct_Type, token.pos)
+	n.list = fields
+	return n
+}
+
+ast_union_type :: proc(p: ^Parser, token: Token, variants: []^Node) -> ^Node {
+	n := new_node(p.out, .Union_Type, token.pos)
+	n.list = variants
+	return n
+}
+
+ast_enum_type :: proc(p: ^Parser, token: Token, base_type: ^Node, fields: []^Node) -> ^Node {
+	n := new_node(p.out, .Enum_Type, token.pos)
+	n.a = base_type
+	n.list = fields
+	return n
+}
+
+ast_bit_set_type :: proc(p: ^Parser, token: Token, elem: ^Node, underlying: ^Node) -> ^Node {
+	n := new_node(p.out, .Bit_Set_Type, token.pos)
+	n.a = elem
+	n.b = underlying
+	return n
+}
+
+ast_distinct_type :: proc(p: ^Parser, token: Token, type_: ^Node) -> ^Node {
+	n := new_node(p.out, .Distinct_Type, token.pos)
+	n.a = type_
+	return n
+}
+
+ast_typeid_type :: proc(p: ^Parser, token: Token, specialization: ^Node) -> ^Node {
+	n := new_node(p.out, .Typeid_Type, token.pos)
+	n.a = specialization
+	return n
+}
+
+ast_helper_type :: proc(p: ^Parser, token: Token, type_: ^Node) -> ^Node {
+	n := new_node(p.out, .Helper_Type, token.pos)
+	n.a = type_
+	return n
+}
+
+ast_basic_directive :: proc(p: ^Parser, token: Token, name: Token) -> ^Node {
+	n := new_node(p.out, .Basic_Directive, token.pos)
+	n.text = name.text
+	return n
+}
+
+ast_compound_lit :: proc(p: ^Parser, type_: ^Node, elems: []^Node, open: Token, close: Token) -> ^Node {
+	n := new_node(p.out, .Compound_Lit, open.pos)
+	n.a = type_
+	n.list = elems
+	n.end = close.end
+	return n
+}
+
+ast_enum_field_value :: proc(p: ^Parser, name: ^Node, value: ^Node) -> ^Node {
+	n := new_node(p.out, .Enum_Field_Value, name.begin)
+	n.a = name
+	n.b = value
+	return n
+}
+
+ast_expr_stmt :: proc(p: ^Parser, expr: ^Node) -> ^Node {
+	n := new_node(p.out, .Expr_Stmt, expr.begin)
+	n.a = expr
+	return n
+}
+
+ast_assign_stmt :: proc(p: ^Parser, op: Token, lhs: []^Node, rhs: []^Node) -> ^Node {
+	n := new_node(p.out, .Assign_Stmt, op.pos)
+	n.op = op.kind
+	n.list = lhs
+	n.list2 = rhs
+	return n
+}
+
+ast_block_stmt :: proc(p: ^Parser, stmts: []^Node, open: Token, close: Token) -> ^Node {
+	n := new_node(p.out, .Block_Stmt, open.pos)
+	n.list = stmts
+	n.end = close.end
+	return n
+}
+
+ast_if_stmt :: proc(p: ^Parser, token: Token, init: ^Node, cond: ^Node, body: ^Node, else_stmt: ^Node) -> ^Node {
+	n := new_node(p.out, .If_Stmt, token.pos)
+	n.a = init
+	n.b = cond
+	n.c = body
+	n.d = else_stmt
+	return n
+}
+
+ast_when_stmt :: proc(p: ^Parser, token: Token, cond: ^Node, body: ^Node, else_stmt: ^Node) -> ^Node {
+	n := new_node(p.out, .When_Stmt, token.pos)
+	n.a = cond
+	n.b = body
+	n.c = else_stmt
+	return n
+}
+
+ast_return_stmt :: proc(p: ^Parser, token: Token, results: []^Node) -> ^Node {
+	n := new_node(p.out, .Return_Stmt, token.pos)
+	n.list = results
+	return n
+}
+
+ast_for_stmt :: proc(p: ^Parser, token: Token, init: ^Node, cond: ^Node, post: ^Node, body: ^Node) -> ^Node {
+	n := new_node(p.out, .For_Stmt, token.pos)
+	n.a = init
+	n.b = cond
+	n.c = post
+	n.d = body
+	return n
+}
+
+ast_range_stmt :: proc(p: ^Parser, token: Token, init: ^Node, vals: []^Node, in_token: Token, expr: ^Node, body: ^Node) -> ^Node {
+	n := new_node(p.out, .Range_Stmt, token.pos)
+	n.a = init
+	n.list = vals
+	n.b = expr
+	n.c = body
+	n.op = in_token.kind
+	return n
+}
+
+ast_switch_stmt :: proc(p: ^Parser, token: Token, init: ^Node, tag: ^Node, body: ^Node) -> ^Node {
+	n := new_node(p.out, .Switch_Stmt, token.pos)
+	n.a = init
+	n.b = tag
+	n.c = body
+	return n
+}
+
+ast_case_clause :: proc(p: ^Parser, token: Token, list: []^Node, stmts: []^Node) -> ^Node {
+	n := new_node(p.out, .Case_Clause, token.pos)
+	n.list = list
+	n.list2 = stmts
+	return n
+}
+
+ast_defer_stmt :: proc(p: ^Parser, token: Token, stmt: ^Node) -> ^Node {
+	n := new_node(p.out, .Defer_Stmt, token.pos)
+	n.a = stmt
+	return n
+}
+
+ast_branch_stmt :: proc(p: ^Parser, token: Token, label: ^Node) -> ^Node {
+	n := new_node(p.out, .Branch_Stmt, token.pos)
+	n.op = token.kind
+	n.a = label
+	return n
+}
+
+ast_using_stmt :: proc(p: ^Parser, token: Token, list: []^Node) -> ^Node {
+	n := new_node(p.out, .Using_Stmt, token.pos)
+	n.list = list
+	return n
+}
+
+ast_empty_stmt :: proc(p: ^Parser, token: Token) -> ^Node {
+	return new_node(p.out, .Empty_Stmt, token.pos)
+}
+
+ast_package_decl :: proc(p: ^Parser, token: Token, name: Token) -> ^Node {
+	n := new_node(p.out, .Package_Decl, token.pos)
+	n.text = name.text
+	return n
+}
+
+ast_import_decl :: proc(p: ^Parser, token: Token, relpath: Token, import_name: Token) -> ^Node {
+	n := new_node(p.out, .Import_Decl, token.pos)
+	n.text = relpath.text
+	if import_name.kind == .Token_Ident {
+		n.a = ast_ident(p, import_name)
+	}
+	return n
+}
+
+ast_foreign_import_decl :: proc(p: ^Parser, token: Token, filepaths: []^Node, library_name: Token) -> ^Node {
+	n := new_node(p.out, .Foreign_Import_Decl, token.pos)
+	n.list = filepaths
+	n.text = library_name.text
+	return n
+}
+
+ast_foreign_block_decl :: proc(p: ^Parser, token: Token, foreign_library: ^Node, body: ^Node) -> ^Node {
+	n := new_node(p.out, .Foreign_Block_Decl, token.pos)
+	n.a = foreign_library
+	n.b = body
+	return n
+}
+
+ast_value_decl :: proc(p: ^Parser, names: []^Node, type_: ^Node, values: []^Node, is_mutable: bool) -> ^Node {
+	begin := 0
+	if len(names) > 0 {
+		begin = names[0].begin
+	}
+	n := new_node(p.out, .Value_Decl, begin)
+	n.list = names
+	n.a = type_
+	n.list2 = values
+	n.is_mutable = is_mutable
+	return n
+}
+
+ast_attribute :: proc(p: ^Parser, token: Token, open: Token, close: Token, elems: []^Node) -> ^Node {
+	n := new_node(p.out, .Attribute, token.pos)
+	n.list = elems
+	n.end = close.end
+	return n
+}
+
+// ---------------------------------------------------------------------------
+// Expression grammar (port of parser.cpp's parse_expr and friends)
+
+parse_ident :: proc(p: ^Parser, allow_poly_names := false) -> ^Node {
+	token := p.curr_token
+	if token.kind == .Token_Ident {
+		advance_token(p)
+		return ast_ident(p, token)
+	} else if allow_poly_names && token.kind == .Token_Dollar {
+		dollar := advance_token(p)
+		name := parse_ident(p)
+		if name != nil && name.kind == .Ident && name.text == "_" {
+			syntax_error(p, dollar, "Invalid polymorphic type definition with a blank identifier")
+		}
+		specialization: ^Node
+		if allow_token(p, .Token_Quo) {
+			specialization = parse_type(p)
+		}
+		return ast_poly_type(p, dollar, name, specialization)
+	}
+	syntax_error(p, token, "Expected an identifier, got '%s'", token_to_string(token))
+	advance_token(p)
+	return ast_ident(p, token)
+}
+
+parse_ident_list :: proc(p: ^Parser, allow_poly_names: bool) -> []^Node {
+	tmp := make([dynamic]^Node, 0, 8)
+	for {
+		name := parse_ident(p, allow_poly_names)
+		append(&tmp, name)
+		if p.curr_token.kind != .Token_Comma {
+			break
+		}
+		advance_token(p)
+	}
+	return finish_list(p.out, &tmp)
+}
+
+parse_value :: proc(p: ^Parser) -> ^Node {
+	prev_allow_range := p.allow_range
+	p.allow_range = true
+	value := parse_expr(p, false)
+	p.allow_range = prev_allow_range
+	return value
+}
+
+parse_element_list :: proc(p: ^Parser) -> []^Node {
+	tmp := make([dynamic]^Node, 0, 8)
+	for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
+		elem := parse_value(p)
+		if p.curr_token.kind == .Token_Eq {
+			eq := expect_token(p, .Token_Eq)
+			value := parse_value(p)
+			elem = ast_field_value(p, elem, value, eq)
+		}
+		append(&tmp, elem)
+		if !allow_field_separator(p) {
+			break
+		}
+	}
+	return finish_list(p.out, &tmp)
+}
+
+parse_literal_value :: proc(p: ^Parser, type_: ^Node) -> ^Node {
+	open := expect_token(p, .Token_OpenBrace)
+	expr_level := p.expr_level
+	p.expr_level = 0
+	elems: []^Node
+	if p.curr_token.kind != .Token_CloseBrace {
+		parse_nesting_push(p)
+		elems = parse_element_list(p)
+		parse_nesting_pop(p)
+	}
+	p.expr_level = expr_level
+	close := expect_closing(p, .Token_CloseBrace, "compound literal")
+	return ast_compound_lit(p, type_, elems, open, close)
+}
+
+is_literal_type :: proc(node: ^Node) -> bool {
+	if node == nil {
+		return false
+	}
+	node := unparen_expr(node)
+	if node == nil {
+		return false
+	}
+	#partial switch node.kind {
+	case .Bad_Expr, .Ident, .Selector_Expr, .Array_Type, .Struct_Type, .Union_Type,
+	     .Enum_Type, .Fixed_Capacity_Dynamic_Array_Type, .Dynamic_Array_Type,
+	     .Map_Type, .Bit_Set_Type, .Matrix_Type, .Call_Expr, .Multi_Pointer_Type:
+		return true
+	}
+	return false
+}
+
+unparen_expr :: proc(node: ^Node) -> ^Node {
+	n := node
+	for n != nil && n.kind == .Paren_Expr {
+		n = n.a
+	}
+	return n
+}
+
+parse_expect_operand :: proc(p: ^Parser, expr_in: ^Node, token: Token) -> ^Node {
+	expr := expr_in
+	if expr == nil {
+		syntax_error(p, token, "Expected an operand")
+		expr = ast_bad_expr(p, token, token)
+	}
+	return expr
+}
+
+parse_check_or_return :: proc(p: ^Parser, operand: ^Node, msg: string) {
+	if operand == nil {
+		return
+	}
+	#partial switch operand.kind {
+	case .Or_Return_Expr:
+		syntax_error(p, operand_token(p, operand), "'or_return' use within %s is not wrapped in parentheses (...)", msg)
+	case .Or_Branch_Expr:
+		syntax_error(p, operand_token(p, operand), "branch expression use within %s is not wrapped in parentheses (...)", msg)
+	}
+}
+
+operand_token :: proc(p: ^Parser, node: ^Node) -> Token {
+	return Token{kind = .Token_Invalid, pos = node.begin, end = node.begin, line = 0}
+}
+
+parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
+	args_tmp := make([dynamic]^Node, 0, 8)
+	open_paren, close_paren: Token
+	ellipsis: Token
+
+	prev_expr_level := p.expr_level
+	prev_allow_newline := p.allow_newline
+	p.expr_level = 0
+	p.allow_newline = file_allow_newline(p)
+
+	open_paren = expect_token(p, .Token_OpenParen)
+
+	seen_ellipsis := false
+	for p.curr_token.kind != .Token_CloseParen && p.curr_token.kind != .Token_EOF {
+		if p.curr_token.kind == .Token_Comma {
+			syntax_error(p, p.curr_token, "Expected an expression not ,")
+		} else if p.curr_token.kind == .Token_Eq {
+			syntax_error(p, p.curr_token, "Expected an expression not =")
+		}
+
+		prefix_ellipsis := false
+		if p.curr_token.kind == .Token_Ellipsis {
+			prefix_ellipsis = true
+			ellipsis = expect_token(p, .Token_Ellipsis)
+		}
+
+		arg := parse_expr(p, false)
+		if p.curr_token.kind == .Token_Eq {
+			eq := expect_token(p, .Token_Eq)
+			if prefix_ellipsis {
+				syntax_error(p, ellipsis, "'..' must be applied to value rather than the field name")
+			}
+			value := parse_value(p)
+			arg = ast_field_value(p, arg, value, eq)
+		} else if seen_ellipsis {
+			syntax_error(p, operand_token(p, arg), "Positional arguments are not allowed after '..'")
+		}
+		if arg != nil {
+			append(&args_tmp, arg)
+		}
+		if ellipsis.pos != 0 || ellipsis.line != 0 {
+			seen_ellipsis = true
+		}
+		if !allow_field_separator(p) {
+			break
+		}
+	}
+	p.allow_newline = prev_allow_newline
+	p.expr_level = prev_expr_level
+	close_paren = expect_closing(p, .Token_CloseParen, "argument list")
+
+	args := finish_list(p.out, &args_tmp)
+	call := ast_call_expr(p, operand, args, open_paren, close_paren, ellipsis)
+	o := unparen_expr(operand)
+	if o != nil && o.kind == .Selector_Expr && o.op == .Token_ArrowRight {
+		return ast_selector_call_expr(p, operand_token(p, o), o, call)
+	}
+	return call
+}
+
+parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
+	operand := operand_in
+	lhs := lhs_in
+	if operand == nil {
+		if p.allow_type {
+			return nil
+		}
+		begin := p.curr_token
+		syntax_error(p, begin, "Expected an operand")
+		fix_advance_to_next_stmt(p)
+		operand = ast_bad_expr(p, begin, p.curr_token)
+	}
+
+	chain_peak := p.nesting_peak
+	loop := true
+	for loop {
+		prev_operand := operand
+		p.nesting_peak = p.nesting_depth
+
+		#partial switch p.curr_token.kind {
+		case .Token_OpenParen:
+			parse_check_or_return(p, operand, "call expression")
+			operand = parse_call_expr(p, operand)
+
+		case .Token_Period:
+			token := advance_token(p)
+			#partial switch p.curr_token.kind {
+			case .Token_Ident:
+				parse_check_or_return(p, operand, "selector expression")
+				operand = ast_selector_expr(p, token, operand, parse_ident(p))
+			case .Token_OpenParen:
+				parse_check_or_return(p, operand, "type assertion")
+				expect_token(p, .Token_OpenParen)
+				type_ := parse_type(p)
+				expect_token(p, .Token_CloseParen)
+				operand = ast_type_assertion(p, operand, token, type_)
+			case .Token_Question:
+				parse_check_or_return(p, operand, ".? based type assertion")
+				question := expect_token(p, .Token_Question)
+				type_ := ast_unary_expr(p, question, nil)
+				operand = ast_type_assertion(p, operand, token, type_)
+			case:
+				syntax_error(p, p.curr_token, "Expected a selector")
+				advance_token(p)
+				operand = ast_bad_expr(p, token, p.curr_token)
+			}
+
+		case .Token_ArrowRight:
+			parse_check_or_return(p, operand, "-> based call expression")
+			token := advance_token(p)
+			operand = ast_selector_expr(p, token, operand, parse_ident(p))
+
+		case .Token_OpenBracket:
+			prev_allow_range := p.allow_range
+			p.allow_range = false
+
+			open, close, interval: Token
+			indices: [2]^Node
+			is_interval := false
+
+			p.expr_level += 1
+			open = expect_token(p, .Token_OpenBracket)
+
+			if p.curr_token.kind == .Token_CloseBracket {
+				syntax_error(p, p.curr_token, "Expected an operand, got ]")
+				close = expect_token(p, .Token_CloseBracket)
+				operand = ast_index_expr(p, operand, nil, open, close)
+				p.allow_range = prev_allow_range
+				continue
+			}
+
+			#partial switch p.curr_token.kind {
+			case .Token_Ellipsis, .Token_RangeFull, .Token_RangeHalf, .Token_Colon:
+				// Do not err yet.
+			case:
+				indices[0] = parse_expr(p, false)
+			}
+
+			#partial switch p.curr_token.kind {
+			case .Token_Ellipsis, .Token_RangeFull, .Token_RangeHalf:
+				syntax_error(p, p.curr_token, "Expected a colon, not a range")
+				interval = advance_token(p)
+				is_interval = true
+				if p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
+					indices[1] = parse_expr(p, false)
+				}
+			case .Token_Comma, .Token_Colon:
+				interval = advance_token(p)
+				is_interval = true
+				if p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
+					indices[1] = parse_expr(p, false)
+				}
+			case:
+			}
+
+			p.expr_level -= 1
+			close = expect_token(p, .Token_CloseBracket)
+
+			if is_interval {
+				if interval.kind == .Token_Comma {
+					if indices[0] == nil || indices[1] == nil {
+						syntax_error(p, open, "Matrix index expressions require both row and column indices")
+					}
+					parse_check_or_return(p, operand, "matrix index expression")
+					operand = ast_matrix_index_expr(p, operand, open, close, interval, indices[0], indices[1])
+				} else {
+					parse_check_or_return(p, operand, "slice expression")
+					operand = ast_slice_expr(p, operand, open, close, interval, indices[0], indices[1])
+				}
+			} else {
+				parse_check_or_return(p, operand, "index expression")
+				operand = ast_index_expr(p, operand, indices[0], open, close)
+			}
+			p.allow_range = prev_allow_range
+
+		case .Token_Pointer:
+			parse_check_or_return(p, operand, "dereference")
+			operand = ast_deref_expr(p, operand, expect_token(p, .Token_Pointer))
+
+		case .Token_or_return:
+			operand = ast_or_return_expr(p, operand, expect_token(p, .Token_or_return))
+
+		case .Token_or_break, .Token_or_continue:
+			token := advance_token(p)
+			label: ^Node
+			if p.curr_token.kind == .Token_Ident {
+				label = parse_ident(p)
+			}
+			operand = ast_or_branch_expr(p, operand, token, label)
+
+		case .Token_OpenBrace:
+			if !lhs && is_literal_type(operand) && p.expr_level >= 0 {
+				operand = parse_literal_value(p, operand)
+			} else {
+				loop = false
+			}
+
+		case .Token_Increment, .Token_Decrement:
+			if !lhs {
+				token := advance_token(p)
+				syntax_error(p, token, "Postfix '%s' operator is not supported", token.text)
+			} else {
+				loop = false
+			}
+
+		case:
+			loop = false
+		}
+
+		if operand != prev_operand {
+			if chain_peak+1 > p.nesting_peak {
+				chain_peak += 1
+			} else {
+				chain_peak = p.nesting_peak
+			}
+			parse_check_nesting(p, chain_peak, operand_token(p, operand))
+		}
+
+		lhs = false
+	}
+
+	p.nesting_peak = chain_peak
+	return operand
+}
+
+parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
+	parse_nesting_push(p)
+	defer parse_nesting_pop(p)
+
+	#partial switch p.curr_token.kind {
+	case .Token_transmute, .Token_cast:
+		token := advance_token(p)
+		expect_token(p, .Token_OpenParen)
+		type_ := parse_type(p)
+		expect_token(p, .Token_CloseParen)
+		expr := parse_unary_expr(p, lhs)
+		return ast_type_cast(p, token, type_, expr)
+
+	case .Token_auto_cast:
+		token := advance_token(p)
+		expr := parse_unary_expr(p, lhs)
+		return ast_auto_cast(p, token, expr)
+
+	case .Token_Add, .Token_Sub, .Token_Xor, .Token_And, .Token_Not, .Token_MulMul, .Token_Mul:
+		token := advance_token(p)
+		if token.kind == .Token_Not {
+			skip_possible_newline(p)
+		}
+		expr := parse_unary_expr(p, lhs)
+		return ast_unary_expr(p, token, expr)
+
+	case .Token_Increment, .Token_Decrement:
+		token := advance_token(p)
+		syntax_error(p, token, "Unary '%s' operator is not supported", token.text)
+		expr := parse_unary_expr(p, lhs)
+		return ast_unary_expr(p, token, expr)
+
+	case .Token_Period:
+		token := expect_token(p, .Token_Period)
+		ident := parse_ident(p)
+		return ast_implicit_selector_expr(p, token, ident)
+	}
+
+	outer_peak := p.nesting_peak
+	p.nesting_peak = p.nesting_depth
+
+	operand := parse_operand(p, lhs)
+	expr := parse_atom_expr(p, operand, lhs)
+
+	if outer_peak > p.nesting_peak {
+		p.nesting_peak = outer_peak
+	}
+	return expr
+}
+
+is_ast_range :: proc(expr: ^Node) -> bool {
+	if expr == nil {
+		return false
+	}
+	if expr.kind != .Binary_Expr {
+		return false
+	}
+	return is_token_range(expr.op)
+}
+
+token_precedence :: proc(p: ^Parser, t: Kind) -> int {
+	#partial switch t {
+	case .Token_Question, .Token_if, .Token_when, .Token_or_else:
+		return 1
+	case .Token_Ellipsis, .Token_RangeFull, .Token_RangeHalf:
+		if !p.allow_range {
+			return 0
+		}
+		return 2
+	case .Token_CmpOr:
+		return 3
+	case .Token_CmpAnd:
+		return 4
+	case .Token_CmpEq, .Token_NotEq, .Token_Lt, .Token_Gt, .Token_LtEq, .Token_GtEq:
+		return 5
+	case .Token_in, .Token_not_in:
+		if p.expr_level < 0 && !p.allow_in_expr {
+			return 0
+		}
+		return 6
+	case .Token_Add, .Token_Sub, .Token_Or, .Token_Xor:
+		return 6
+	case .Token_Mul, .Token_Quo, .Token_Mod, .Token_ModMod, .Token_And, .Token_AndNot, .Token_Shl, .Token_Shr:
+		return 7
+	}
+	return 0
+}
+
+parse_binary_expr :: proc(p: ^Parser, lhs_in: bool, prec_in: int) -> ^Node {
+	lhs := lhs_in
+	outer_peak := p.nesting_peak
+	p.nesting_peak = p.nesting_depth
+
+	expr := parse_unary_expr(p, lhs)
+	chain_peak := p.nesting_peak
+	for {
+		op := p.curr_token
+		op_prec := token_precedence(p, op.kind)
+		if op_prec < prec_in {
+			break
+		}
+		expect_operator(p)
+
+		p.nesting_depth += 1
+		p.nesting_peak = p.nesting_depth
+
+		if op.kind == .Token_Question {
+			cond := parse_expect_operand(p, expr, op)
+			x := parse_expr(p, lhs)
+			x = parse_expect_operand(p, x, p.curr_token)
+			expect_token(p, .Token_Colon)
+			y := parse_expr(p, lhs)
+			y = parse_expect_operand(p, y, p.curr_token)
+			expr = ast_ternary_if_expr(p, x, cond, y)
+		} else if op.kind == .Token_if || op.kind == .Token_when {
+			x := parse_expect_operand(p, expr, op)
+			cond := parse_expr(p, lhs)
+			cond = parse_expect_operand(p, cond, p.curr_token)
+			expect_token(p, .Token_else)
+			y := parse_expr(p, lhs)
+			y = parse_expect_operand(p, y, p.curr_token)
+			#partial switch op.kind {
+			case .Token_if:
+				expr = ast_ternary_if_expr(p, x, cond, y)
+			case .Token_when:
+				expr = ast_ternary_when_expr(p, x, cond, y)
+			case:
+			}
+		} else {
+			right := parse_binary_expr(p, false, op_prec + 1)
+			if right == nil {
+				syntax_error(p, op, "Expected expression on the right-hand side of the binary operator '%s'", op.text)
+			}
+			if op.kind == .Token_or_else {
+				expr = parse_expect_operand(p, expr, op)
+				expr = ast_or_else_expr(p, expr, op, right)
+			} else {
+				expr = ast_binary_expr(p, op, expr, right)
+			}
+		}
+
+		p.nesting_depth -= 1
+		if chain_peak+1 > p.nesting_peak {
+			chain_peak += 1
+		} else {
+			chain_peak = p.nesting_peak
+		}
+		parse_check_nesting(p, chain_peak, op)
+
+		lhs = false
+	}
+	if outer_peak > chain_peak {
+		p.nesting_peak = outer_peak
+	} else {
+		p.nesting_peak = chain_peak
+	}
+	return expr
+}
+
+parse_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
+	return parse_binary_expr(p, lhs, 1)
+}
+
+parse_expr_list :: proc(p: ^Parser, lhs: bool) -> []^Node {
+	allow_newline := p.allow_newline
+	p.allow_newline = file_allow_newline(p)
+
+	tmp := make([dynamic]^Node, 0, 8)
+	for {
+		e := parse_expr(p, lhs)
+		append(&tmp, e)
+		if p.curr_token.kind != .Token_Comma || p.curr_token.kind == .Token_EOF {
+			break
+		}
+		advance_token(p)
+	}
+	p.allow_newline = allow_newline
+	return finish_list(p.out, &tmp)
+}
+
+parse_lhs_expr_list :: proc(p: ^Parser) -> []^Node {
+	return parse_expr_list(p, true)
+}
+
+parse_rhs_expr_list :: proc(p: ^Parser) -> []^Node {
+	return parse_expr_list(p, false)
+}

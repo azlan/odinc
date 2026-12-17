@@ -1,0 +1,978 @@
+// EXPERIMENTAL: port of the official parser's statement/declaration grammar
+// and the file entry point (parse_stmt, parse_simple_stmt, parse_value_decl,
+// parse_if_stmt, parse_for_stmt, parse_switch_stmt, parse_file, ...).
+package parser2
+
+import "../diag"
+import "../lexer"
+import "../source"
+
+Stmt_Flag :: enum u8 {
+	In,
+	Label,
+}
+Stmt_Flags :: bit_set[Stmt_Flag]
+
+// convert_stmt_to_expr is used where the grammar allows either an expression
+// or a simple statement (if/for/switch headers).
+convert_stmt_to_expr :: proc(p: ^Parser, statement: ^Node, kind: string) -> ^Node {
+	if statement == nil {
+		return nil
+	}
+	#partial switch statement.kind {
+	case .Expr_Stmt:
+		return statement.a
+	case .Assign_Stmt:
+		return statement
+	case:
+		syntax_error(p, p.curr_token, "Expected '%s', found a statement.", kind)
+		return ast_bad_expr(p, p.curr_token, p.curr_token)
+	}
+}
+
+convert_stmt_to_body :: proc(p: ^Parser, stmt: ^Node) -> ^Node {
+	if stmt == nil {
+		return nil
+	}
+	#partial switch stmt.kind {
+	case .Block_Stmt:
+		return stmt
+	case:
+		open := p.prev_token
+		close := p.curr_token
+		tmp := make([dynamic]^Node, 0, 1)
+		append(&tmp, stmt)
+		return ast_block_stmt(p, finish_list(p.out, &tmp), open, close)
+	}
+}
+
+parse_body :: proc(p: ^Parser) -> ^Node {
+	prev_expr_level := p.expr_level
+	prev_allow_newline := p.allow_newline
+
+	p.expr_level = 0
+	open := expect_token(p, .Token_OpenBrace)
+	parse_nesting_push(p)
+	stmts := parse_stmt_list(p)
+	parse_nesting_pop(p)
+	close := expect_token(p, .Token_CloseBrace)
+
+	p.expr_level = prev_expr_level
+	p.allow_newline = prev_allow_newline
+	return ast_block_stmt(p, stmts, open, close)
+}
+
+parse_do_body :: proc(p: ^Parser, token: Token, msg: string) -> ^Node {
+	prev_expr_level := p.expr_level
+	prev_allow_newline := p.allow_newline
+	p.expr_level = 0
+	p.allow_newline = false
+	body := convert_stmt_to_body(p, parse_stmt(p))
+	if token.line != 0 && body != nil && body.begin != token.line {
+		// Line check is approximate in the slice (byte offsets vs lines).
+	}
+	p.expr_level = prev_expr_level
+	p.allow_newline = prev_allow_newline
+	return body
+}
+
+parse_control_statement_semicolon_separator :: proc(p: ^Parser) -> bool {
+	tok := peek_token(p)
+	if tok.kind != .Token_OpenBrace {
+		if p.curr_token.kind == .Token_Semicolon && p.curr_token.text != ";" {
+			syntax_error(p, token_pos_end(p.prev_token), "Expected ';', got newline")
+		}
+		return allow_token(p, .Token_Semicolon)
+	}
+	if p.curr_token.text == ";" {
+		return allow_token(p, .Token_Semicolon)
+	}
+	return false
+}
+
+parse_block_stmt :: proc(p: ^Parser, is_when: bool) -> ^Node {
+	skip_possible_newline_for_literal(p)
+	if !is_when && p.curr_proc == nil {
+		syntax_error(p, p.curr_token, "You cannot use a block statement in the file scope")
+		return ast_bad_stmt(p, p.curr_token, p.curr_token)
+	}
+	return parse_body(p)
+}
+
+parse_stmt_list :: proc(p: ^Parser) -> []^Node {
+	tmp := make([dynamic]^Node, 0, 16)
+	for p.curr_token.kind != .Token_case &&
+	    p.curr_token.kind != .Token_CloseBrace &&
+	    p.curr_token.kind != .Token_EOF {
+		stmt := parse_stmt(p)
+		if stmt != nil && stmt.kind != .Empty_Stmt {
+			append(&tmp, stmt)
+			if stmt.kind == .Expr_Stmt && stmt.a != nil && stmt.a.kind == .Proc_Lit {
+				syntax_error(p, p.curr_token, "Procedure literal evaluated but not used")
+			}
+		}
+	}
+	return finish_list(p.out, &tmp)
+}
+
+parse_if_stmt :: proc(p: ^Parser) -> ^Node {
+	if p.curr_proc == nil {
+		syntax_error(p, p.curr_token, "You cannot use an if statement in the file scope")
+		return ast_bad_stmt(p, p.curr_token, p.curr_token)
+	}
+
+	token := expect_token(p, .Token_if)
+	init: ^Node
+	cond: ^Node
+	body: ^Node
+	else_stmt: ^Node
+
+	prev_level := p.expr_level
+	p.expr_level = -1
+	prev_allow_in_expr := p.allow_in_expr
+	p.allow_in_expr = true
+
+	if allow_token(p, .Token_Semicolon) {
+		cond = parse_expr(p, false)
+	} else {
+		init = parse_simple_stmt(p, {})
+		if parse_control_statement_semicolon_separator(p) {
+			cond = parse_expr(p, false)
+		} else {
+			cond = convert_stmt_to_expr(p, init, "boolean expression")
+			init = nil
+		}
+	}
+
+	p.expr_level = prev_level
+	p.allow_in_expr = prev_allow_in_expr
+
+	if cond == nil {
+		syntax_error(p, p.curr_token, "Expected condition for if statement")
+	}
+
+	if allow_token(p, .Token_do) {
+		body = parse_do_body(p, token, "the if statement")
+	} else {
+		body = parse_block_stmt(p, false)
+	}
+
+	skip_possible_newline_for_literal(p)
+
+	if p.curr_token.kind == .Token_else {
+		expect_token(p, .Token_else)
+		#partial switch p.curr_token.kind {
+		case .Token_if:
+			parse_nesting_push(p)
+			else_stmt = parse_if_stmt(p)
+			parse_nesting_pop(p)
+		case .Token_OpenBrace:
+			else_stmt = parse_block_stmt(p, false)
+		case .Token_do:
+			expect_token(p, .Token_do)
+			else_stmt = parse_do_body(p, token, "'else'")
+		case:
+			syntax_error(p, p.curr_token, "Expected if statement block statement")
+			else_stmt = ast_bad_stmt(p, p.curr_token, peek_raw_token(p))
+		}
+	}
+
+	return ast_if_stmt(p, token, init, cond, body, else_stmt)
+}
+
+parse_when_stmt :: proc(p: ^Parser) -> ^Node {
+	token := expect_token(p, .Token_when)
+	cond: ^Node
+	body: ^Node
+	else_stmt: ^Node
+
+	prev_level := p.expr_level
+	p.expr_level = -1
+	prev_allow_in_expr := p.allow_in_expr
+	p.allow_in_expr = true
+
+	cond = parse_expr(p, false)
+
+	p.allow_in_expr = prev_allow_in_expr
+	p.expr_level = prev_level
+
+	if cond == nil {
+		syntax_error(p, p.curr_token, "Expected condition for when statement")
+	}
+
+	if allow_token(p, .Token_do) {
+		body = parse_do_body(p, token, "then when statement")
+	} else {
+		body = parse_block_stmt(p, true)
+	}
+
+	skip_possible_newline_for_literal(p)
+	if p.curr_token.kind == .Token_else {
+		expect_token(p, .Token_else)
+		#partial switch p.curr_token.kind {
+		case .Token_when:
+			parse_nesting_push(p)
+			else_stmt = parse_when_stmt(p)
+			parse_nesting_pop(p)
+		case .Token_OpenBrace:
+			else_stmt = parse_block_stmt(p, true)
+		case .Token_do:
+			expect_token(p, .Token_do)
+			else_stmt = parse_do_body(p, token, "'else'")
+		case:
+			syntax_error(p, p.curr_token, "Expected when statement block statement")
+			else_stmt = ast_bad_stmt(p, p.curr_token, peek_raw_token(p))
+		}
+	}
+
+	return ast_when_stmt(p, token, cond, body, else_stmt)
+}
+
+parse_return_stmt :: proc(p: ^Parser) -> ^Node {
+	token := expect_token(p, .Token_return)
+
+	if p.curr_proc == nil {
+		syntax_error(p, p.curr_token, "You cannot use a return statement in the file scope")
+		return ast_bad_stmt(p, token, p.curr_token)
+	}
+	if p.expr_level > 0 {
+		syntax_error(p, p.curr_token, "You cannot use a return statement within an expression")
+		return ast_bad_stmt(p, token, p.curr_token)
+	}
+
+	tmp := make([dynamic]^Node, 0, 4)
+	for p.curr_token.kind != .Token_Semicolon && p.curr_token.kind != .Token_CloseBrace {
+		arg := parse_expr(p, false)
+		append(&tmp, arg)
+		if p.curr_token.kind != .Token_Comma || p.curr_token.kind == .Token_EOF {
+			break
+		}
+		advance_token(p)
+	}
+	results := finish_list(p.out, &tmp)
+	expect_semicolon(p)
+	return ast_return_stmt(p, token, results)
+}
+
+parse_for_stmt :: proc(p: ^Parser) -> ^Node {
+	if p.curr_proc == nil {
+		syntax_error(p, p.curr_token, "You cannot use a for statement in the file scope")
+		return ast_bad_stmt(p, p.curr_token, p.curr_token)
+	}
+
+	token := expect_token(p, .Token_for)
+
+	init: ^Node
+	cond: ^Node
+	post: ^Node
+	body: ^Node
+	is_range := false
+
+	if p.curr_token.kind != .Token_OpenBrace && p.curr_token.kind != .Token_do {
+		prev_level := p.expr_level
+		p.expr_level = -1
+		// NOTE: the C++ original restores expr_level with a defer; this block
+		// is structured so the restore happens on every path instead of
+		// relying on Odin's if-scope defer semantics.
+		range_skip := false
+
+		if p.curr_token.kind == .Token_in {
+			in_token := expect_token(p, .Token_in)
+			syntax_error(p, in_token, "Prefer 'for _ in' over 'for in'")
+			prev_allow_range := p.allow_range
+			p.allow_range = true
+			rhs := parse_expr(p, false)
+			p.allow_range = prev_allow_range
+			if allow_token(p, .Token_do) {
+				body = parse_do_body(p, token, "the for statement")
+			} else {
+				body = parse_block_stmt(p, false)
+			}
+			p.expr_level = prev_level
+			empty: []^Node
+			return ast_range_stmt(p, token, init, empty, in_token, rhs, body)
+		}
+
+		if p.curr_token.kind != .Token_Semicolon {
+			cond = parse_simple_stmt(p, {.In})
+			if cond != nil && cond.kind == .Assign_Stmt && cond.op == .Token_in {
+				is_range = true
+			}
+		}
+
+		if !is_range && parse_control_statement_semicolon_separator(p) {
+			init = cond
+			cond = nil
+
+			if p.curr_token.kind == .Token_OpenBrace || p.curr_token.kind == .Token_do {
+				syntax_error(p, p.curr_token, "Expected ';', followed by a condition expression and post statement, or 'x in y' style loop")
+			} else if p.curr_token.kind != .Token_Semicolon {
+				if p.curr_token.kind == .Token_Ident {
+					next_token := peek_token(p)
+					if next_token.kind == .Token_in || next_token.kind == .Token_Comma {
+						cond = parse_simple_stmt(p, {.In})
+						if cond != nil && cond.kind == .Assign_Stmt && cond.op == .Token_in {
+							is_range = true
+						}
+						range_skip = true
+					}
+				}
+
+				if !range_skip {
+					cond = parse_simple_stmt(p, {})
+
+					if p.curr_token.text != ";" {
+						syntax_error(p, p.curr_token, "Expected ';', got %s", token_to_string(p.curr_token))
+					} else {
+						expect_token(p, .Token_Semicolon)
+					}
+
+					if p.curr_token.kind != .Token_OpenBrace && p.curr_token.kind != .Token_do {
+						post = parse_simple_stmt(p, {})
+					}
+				}
+			}
+		}
+		p.expr_level = prev_level
+	}
+
+	if allow_token(p, .Token_do) {
+		body = parse_do_body(p, token, "the for statement")
+	} else {
+		body = parse_block_stmt(p, false)
+	}
+
+	if is_range && cond != nil && cond.kind == .Assign_Stmt {
+		in_token := Token{kind = cond.op, pos = cond.begin, line = 0}
+		vals := cond.list
+		rhs: ^Node
+		if len(cond.list2) > 0 {
+			rhs = cond.list2[0]
+		}
+		return ast_range_stmt(p, token, init, vals, in_token, rhs, body)
+	}
+
+	cond = convert_stmt_to_expr(p, cond, "boolean expression")
+	if init != nil && cond == nil && post == nil {
+		syntax_error(p, p.curr_token, "'for init; ; {' without an explicit condition nor post statement is not allowed, please prefer something like 'for init; true; /**/{'")
+	}
+
+	return ast_for_stmt(p, token, init, cond, post, body)
+}
+
+parse_case_clause :: proc(p: ^Parser, is_type: bool) -> ^Node {
+	parse_nesting_push(p)
+	defer parse_nesting_pop(p)
+
+	token := p.curr_token
+	expect_token(p, .Token_case)
+	prev_allow_range := p.allow_range
+	prev_allow_in_expr := p.allow_in_expr
+	p.allow_range = !is_type
+	p.allow_in_expr = !is_type
+	list: []^Node
+	if p.curr_token.kind != .Token_Colon {
+		list = parse_rhs_expr_list(p)
+	}
+	p.allow_range = prev_allow_range
+	p.allow_in_expr = prev_allow_in_expr
+	expect_token(p, .Token_Colon)
+	stmts := parse_stmt_list(p)
+	return ast_case_clause(p, token, list, stmts)
+}
+
+parse_switch_stmt :: proc(p: ^Parser) -> ^Node {
+	if p.curr_proc == nil {
+		syntax_error(p, p.curr_token, "You cannot use a switch statement in the file scope")
+		return ast_bad_stmt(p, p.curr_token, p.curr_token)
+	}
+
+	token := expect_token(p, .Token_switch)
+	init: ^Node
+	tag: ^Node
+	is_type_switch := false
+	list_tmp := make([dynamic]^Node, 0, 8)
+
+	if p.curr_token.kind != .Token_OpenBrace {
+		prev_level := p.expr_level
+		p.expr_level = -1
+
+		if p.curr_token.kind == .Token_in {
+			in_token := expect_token(p, .Token_in)
+			syntax_error(p, in_token, "Prefer 'switch _ in' over 'switch in'")
+			lhs_tmp := make([dynamic]^Node, 0, 1)
+			rhs_tmp := make([dynamic]^Node, 0, 1)
+			blank_token := token
+			blank_token.kind = .Token_Ident
+			blank_token.text = "_"
+			append(&lhs_tmp, ast_ident(p, blank_token))
+			append(&rhs_tmp, parse_expr(p, true))
+			tag = ast_assign_stmt(p, token, finish_list(p.out, &lhs_tmp), finish_list(p.out, &rhs_tmp))
+			is_type_switch = true
+		} else {
+			tag = parse_simple_stmt(p, {.In})
+			if tag != nil && tag.kind == .Assign_Stmt && tag.op == .Token_in {
+				is_type_switch = true
+			} else if parse_control_statement_semicolon_separator(p) {
+				init = tag
+				tag = nil
+				if p.curr_token.kind != .Token_OpenBrace {
+					tag = parse_simple_stmt(p, {})
+				}
+			}
+		}
+		p.expr_level = prev_level
+	}
+	skip_possible_newline(p)
+	open := expect_token(p, .Token_OpenBrace)
+
+	parse_nesting_push(p)
+	for p.curr_token.kind == .Token_case {
+		append(&list_tmp, parse_case_clause(p, is_type_switch))
+	}
+	parse_nesting_pop(p)
+
+	close := expect_token(p, .Token_CloseBrace)
+	body := ast_block_stmt(p, finish_list(p.out, &list_tmp), open, close)
+
+	if is_type_switch {
+		n := new_node(p.out, .Type_Switch_Stmt, token.pos)
+		n.a = tag
+		n.c = body
+		return n
+	}
+	tag = convert_stmt_to_expr(p, tag, "switch expression")
+	return ast_switch_stmt(p, token, init, tag, body)
+}
+
+parse_defer_stmt :: proc(p: ^Parser) -> ^Node {
+	if p.curr_proc == nil {
+		syntax_error(p, p.curr_token, "You cannot use a defer statement in the file scope")
+		return ast_bad_stmt(p, p.curr_token, p.curr_token)
+	}
+
+	token := expect_token(p, .Token_defer)
+	stmt := parse_stmt(p)
+	if stmt != nil {
+		#partial switch stmt.kind {
+		case .Empty_Stmt:
+			syntax_error(p, token, "Empty statement after defer (e.g. ';')")
+		case .Defer_Stmt:
+			syntax_error(p, token, "You cannot defer a defer statement")
+			stmt = stmt.a
+		case .Return_Stmt:
+			syntax_error(p, token, "You cannot defer a return statement")
+		case:
+		}
+	}
+	return ast_defer_stmt(p, token, stmt)
+}
+
+parse_import_decl :: proc(p: ^Parser, kind: int) -> ^Node {
+	token := expect_token(p, .Token_import)
+	import_name: Token
+
+	#partial switch p.curr_token.kind {
+	case .Token_Ident:
+		import_name = advance_token(p)
+	case:
+		import_name.pos = p.curr_token.pos
+	}
+
+	file_path := expect_token_after(p, .Token_String, "import")
+
+	s: ^Node
+	if p.curr_proc != nil {
+		syntax_error(p, import_name, "Cannot use 'import' within a procedure. This must be done at the file scope")
+		s = ast_bad_decl(p, import_name, file_path)
+	} else {
+		s = ast_import_decl(p, token, file_path, import_name)
+	}
+
+	expect_semicolon(p)
+	return s
+}
+
+parse_foreign_block :: proc(p: ^Parser, token: Token) -> ^Node {
+	foreign_library: ^Node
+	if p.curr_token.kind == .Token_OpenBrace {
+		foreign_library = ast_ident(p, Token{kind = .Token_Ident, text = "_"})
+	} else {
+		foreign_library = parse_ident(p)
+	}
+
+	prev_in_foreign_block := p.in_foreign_block
+	p.in_foreign_block = true
+	// Restore at procedure exit (proc-scope defer, not if-scope).
+	defer {
+		p.in_foreign_block = prev_in_foreign_block
+	}
+
+	skip_possible_newline_for_literal(p)
+	open := expect_token(p, .Token_OpenBrace)
+
+	decls_tmp := make([dynamic]^Node, 0, 8)
+	for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
+		decl := parse_stmt(p)
+		if decl == nil {
+			continue
+		}
+		#partial switch decl.kind {
+		case .Empty_Stmt, .Bad_Stmt, .Bad_Decl:
+			// already reported
+		case .Value_Decl, .When_Stmt:
+			append(&decls_tmp, decl)
+		case:
+			syntax_error(p, p.curr_token, "Foreign blocks only allow procedure and variable declarations")
+		}
+	}
+
+	close := expect_token(p, .Token_CloseBrace)
+	body := ast_block_stmt(p, finish_list(p.out, &decls_tmp), open, close)
+	decl := ast_foreign_block_decl(p, token, foreign_library, body)
+	expect_semicolon(p)
+	return decl
+}
+
+parse_foreign_decl :: proc(p: ^Parser) -> ^Node {
+	token := expect_token(p, .Token_foreign)
+
+	#partial switch p.curr_token.kind {
+	case .Token_Ident, .Token_OpenBrace:
+		return parse_foreign_block(p, token)
+	case .Token_import:
+		expect_token(p, .Token_import)
+		lib_name: Token
+		#partial switch p.curr_token.kind {
+		case .Token_Ident:
+			lib_name = advance_token(p)
+		case:
+			lib_name.pos = token.pos
+		}
+
+		paths_tmp := make([dynamic]^Node, 0, 1)
+		if allow_token(p, .Token_OpenBrace) {
+			for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
+				path := parse_expr(p, false)
+				append(&paths_tmp, path)
+				if !allow_field_separator(p) {
+					break
+				}
+			}
+			expect_closing_brace_of_field_list(p)
+		} else {
+			path := expect_token(p, .Token_String)
+			append(&paths_tmp, ast_basic_lit(p, path))
+		}
+
+		s: ^Node
+		if len(paths_tmp) == 0 {
+			syntax_error(p, lib_name, "foreign import without any paths")
+			s = ast_bad_decl(p, lib_name, p.curr_token)
+		} else if p.curr_proc != nil {
+			syntax_error(p, lib_name, "You cannot use foreign import within a procedure. This must be done at the file scope")
+			s = ast_bad_decl(p, lib_name, p.curr_token)
+		} else {
+			s = ast_foreign_import_decl(p, token, finish_list(p.out, &paths_tmp), lib_name)
+		}
+		expect_semicolon(p)
+		return s
+	}
+
+	syntax_error(p, token, "Invalid foreign declaration")
+	return ast_bad_decl(p, token, p.curr_token)
+}
+
+parse_attribute :: proc(p: ^Parser, token: Token, open_kind: Kind, close_kind: Kind) -> ^Node {
+	elems_tmp := make([dynamic]^Node, 0, 4)
+	open: Token
+	close: Token
+
+	if p.curr_token.kind == .Token_Ident {
+		append(&elems_tmp, parse_ident(p))
+	} else {
+		open = expect_token(p, open_kind)
+		p.expr_level += 1
+		if p.curr_token.kind != close_kind {
+			for p.curr_token.kind != close_kind && p.curr_token.kind != .Token_EOF {
+				elem := parse_ident(p)
+				if p.curr_token.kind == .Token_Eq {
+					eq := expect_token(p, .Token_Eq)
+					value := parse_value(p)
+					elem = ast_field_value(p, elem, value, eq)
+				}
+				append(&elems_tmp, elem)
+				if !allow_field_separator(p) {
+					break
+				}
+			}
+		}
+		p.expr_level -= 1
+		close = expect_closing(p, close_kind, "attribute")
+	}
+	attribute := ast_attribute(p, token, open, close, finish_list(p.out, &elems_tmp))
+
+	skip_possible_newline(p)
+	decl := parse_stmt(p)
+	if decl != nil {
+		#partial switch decl.kind {
+		case .Value_Decl, .Foreign_Block_Decl, .Foreign_Import_Decl, .Import_Decl:
+			// Attribute accepted on these declaration kinds.
+		case:
+			syntax_error(p, p.curr_token, "Expected a value or foreign declaration after an attribute")
+			return ast_bad_stmt(p, token, p.curr_token)
+		}
+	}
+	attribute.a = decl
+	return attribute
+}
+
+parse_branch_stmt :: proc(p: ^Parser) -> ^Node {
+	token := advance_token(p)
+	label: ^Node
+	if token.kind != .Token_fallthrough && p.curr_token.kind == .Token_Ident {
+		label = parse_ident(p)
+	}
+	s := ast_branch_stmt(p, token, label)
+	expect_semicolon(p)
+	return s
+}
+
+parse_using_stmt :: proc(p: ^Parser) -> ^Node {
+	token := expect_token(p, .Token_using)
+	if p.curr_token.kind == .Token_import {
+		return parse_import_decl(p, 1)
+	}
+	list := parse_lhs_expr_list(p)
+	if len(list) == 0 {
+		syntax_error(p, token, "Illegal use of 'using' statement")
+		expect_semicolon(p)
+		return ast_bad_stmt(p, token, p.curr_token)
+	}
+	if p.curr_token.kind != .Token_Colon {
+		expect_semicolon(p)
+		return ast_using_stmt(p, token, list)
+	}
+	expect_token_after(p, .Token_Colon, "identifier list")
+	decl := parse_value_decl(p, list)
+	if decl != nil && decl.kind == .Value_Decl {
+		decl.flags += {.Using}
+		return decl
+	}
+	syntax_error(p, token, "Illegal use of 'using' statement")
+	return ast_bad_stmt(p, token, p.curr_token)
+}
+
+parse_stmt :: proc(p: ^Parser) -> ^Node {
+	parse_nesting_push(p)
+	defer parse_nesting_pop(p)
+
+	token := p.curr_token
+	#partial switch token.kind {
+	case .Token_context, .Token_proc, .Token_Ident,
+	     .Token_Integer, .Token_Float, .Token_Imag, .Token_Rune, .Token_String,
+	     .Token_OpenParen, .Token_Pointer, .Token_asm,
+	     .Token_Add, .Token_Sub, .Token_Xor, .Token_Not, .Token_And,
+	     .Token_Mul, .Token_Increment, .Token_Decrement:
+		s := parse_simple_stmt(p, {.Label})
+		expect_semicolon(p)
+		return s
+
+	case .Token_foreign:
+		return parse_foreign_decl(p)
+
+	case .Token_import:
+		return parse_import_decl(p, 0)
+
+	case .Token_if:
+		return parse_if_stmt(p)
+	case .Token_when:
+		return parse_when_stmt(p)
+	case .Token_for:
+		return parse_for_stmt(p)
+	case .Token_switch:
+		return parse_switch_stmt(p)
+	case .Token_defer:
+		return parse_defer_stmt(p)
+	case .Token_return:
+		return parse_return_stmt(p)
+
+	case .Token_break, .Token_continue, .Token_fallthrough:
+		return parse_branch_stmt(p)
+
+	case .Token_using:
+		return parse_using_stmt(p)
+
+	case .Token_At:
+		at := expect_token(p, .Token_At)
+		return parse_attribute(p, at, .Token_OpenParen, .Token_CloseParen)
+
+	case .Token_Hash:
+		hash_token := expect_token(p, .Token_Hash)
+		name := expect_token(p, .Token_Ident)
+		tag := name.text
+		s: ^Node
+		switch tag {
+		case "bounds_check", "no_bounds_check", "type_assert", "no_type_assert":
+			s = parse_stmt(p)
+			return s
+		case "partial":
+			s = parse_stmt(p)
+			if s != nil && (s.kind == .Switch_Stmt || s.kind == .Type_Switch_Stmt) {
+				// Marking is left to later slices; acceptance is what matters.
+			}
+			return s
+		case "assert", "panic":
+			t := ast_basic_directive(p, hash_token, name)
+			stmt := ast_expr_stmt(p, parse_call_expr(p, t))
+			expect_semicolon(p)
+			return stmt
+		case "unroll":
+			// #unroll for ... -- the loop itself is parsed normally.
+			return parse_stmt(p)
+		case "reverse":
+			s = parse_stmt(p)
+			return s
+		case:
+			syntax_error(p, hash_token, "Unknown tag directive used: '%s'", tag)
+			s = ast_bad_stmt(p, hash_token, p.curr_token)
+		}
+		fix_advance_to_next_stmt(p)
+		return s
+
+	case .Token_OpenBrace:
+		p.nesting_depth -= 1
+		block := parse_block_stmt(p, false)
+		p.nesting_depth += 1
+		return block
+
+	case .Token_Semicolon:
+		s := ast_empty_stmt(p, token)
+		expect_semicolon(p)
+		return s
+
+	case .Token_FileTag:
+		syntax_error(p, token, "Lines starting with #+ (file tags) are only allowed before the package line.")
+		return ast_bad_stmt(p, token, p.curr_token)
+
+	case .Token_else:
+		expect_token(p, .Token_else)
+		syntax_error(p, token, "'else' unattached to an 'if' statement")
+		#partial switch p.curr_token.kind {
+		case .Token_if:
+			return parse_if_stmt(p)
+		case .Token_when:
+			return parse_when_stmt(p)
+		case .Token_OpenBrace:
+			return parse_block_stmt(p, true)
+		case .Token_do:
+			expect_token(p, .Token_do)
+			return parse_do_body(p, Token{}, "the for statement")
+		case:
+			fix_advance_to_next_stmt(p)
+			return ast_bad_stmt(p, token, p.curr_token)
+		}
+	}
+
+	syntax_error(p, token, "Expected a statement, got '%s'", token_to_string(token))
+	fix_advance_to_next_stmt(p)
+	return ast_bad_stmt(p, token, p.curr_token)
+}
+
+parse_value_decl :: proc(p: ^Parser, names: []^Node) -> ^Node {
+	is_mutable := true
+	values: []^Node
+
+	type_ := parse_type_or_ident(p)
+
+	if p.curr_token.kind == .Token_Eq || p.curr_token.kind == .Token_Colon {
+		sep: Token
+		if !is_mutable {
+			sep = expect_token_after(p, .Token_Colon, "type")
+		} else {
+			sep = advance_token(p)
+			is_mutable = sep.kind != .Token_Colon
+		}
+		values = parse_rhs_expr_list(p)
+		if len(values) > len(names) {
+			syntax_error(p, p.curr_token, "Too many values on the right hand side of the declaration")
+		} else if len(values) < len(names) && !is_mutable {
+			syntax_error(p, p.curr_token, "All constant declarations must be defined")
+		} else if len(values) == 0 {
+			syntax_error(p, p.curr_token, "Expected an expression for this declaration")
+		}
+	}
+
+	if is_mutable {
+		if type_ == nil && len(values) == 0 {
+			syntax_error(p, p.curr_token, "Missing variable type or initialization")
+			return ast_bad_decl(p, p.curr_token, p.curr_token)
+		}
+	} else {
+		if type_ == nil && len(values) == 0 && len(names) > 0 {
+			syntax_error(p, p.curr_token, "Missing constant value")
+			return ast_bad_decl(p, p.curr_token, p.curr_token)
+		}
+	}
+
+	if p.expr_level >= 0 {
+		if p.curr_token.kind == .Token_CloseBrace && p.curr_token.line == p.prev_token.line {
+			// No semicolon needed before a closing brace on the same line.
+		} else {
+			expect_semicolon(p)
+		}
+	}
+
+	return ast_value_decl(p, names, type_, values, is_mutable)
+}
+
+parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
+	token := p.curr_token
+
+	lhs := parse_lhs_expr_list(p)
+	token = p.curr_token
+	#partial switch token.kind {
+	case .Token_Eq, .Token_AddEq, .Token_SubEq, .Token_MulEq, .Token_QuoEq,
+	     .Token_ModEq, .Token_ModModEq, .Token_AndEq, .Token_OrEq, .Token_XorEq,
+	     .Token_ShlEq, .Token_ShrEq, .Token_AndNotEq, .Token_CmpAndEq, .Token_CmpOrEq:
+		if p.curr_proc == nil {
+			syntax_error(p, p.curr_token, "You cannot use a simple statement in the file scope")
+			return ast_bad_stmt(p, p.curr_token, p.curr_token)
+		}
+		advance_token(p)
+		rhs := parse_rhs_expr_list(p)
+		if len(rhs) == 0 {
+			syntax_error(p, token, "No right-hand side in assignment statement.")
+			return ast_bad_stmt(p, token, p.curr_token)
+		}
+		return ast_assign_stmt(p, token, lhs, rhs)
+
+	case .Token_in:
+		if .In in flags {
+			allow_token(p, .Token_in)
+			prev_allow_range := p.allow_range
+			p.allow_range = true
+			expr := parse_expr(p, true)
+			p.allow_range = prev_allow_range
+
+			rhs_tmp := make([dynamic]^Node, 0, 1)
+			append(&rhs_tmp, expr)
+			return ast_assign_stmt(p, token, lhs, finish_list(p.out, &rhs_tmp))
+		}
+
+	case .Token_Colon:
+		expect_token_after(p, .Token_Colon, "identifier list")
+		// Labels (`name: for ...`) and `#partial`/`#reverse`/`#unroll`
+		// prefixes are handled by later slices; the declaration path below
+		// covers ordinary `x: T = v` and `x :: v`.
+		return parse_value_decl(p, lhs)
+	}
+
+	if len(lhs) > 1 {
+		syntax_error(p, token, "Expected 1 expression")
+		return ast_bad_stmt(p, token, p.curr_token)
+	}
+	if len(lhs) == 0 {
+		return ast_bad_stmt(p, token, p.curr_token)
+	}
+
+	#partial switch token.kind {
+	case .Token_Increment, .Token_Decrement:
+		advance_token(p)
+		syntax_error(p, token, "Postfix '%s' statement is not supported", token.text)
+	}
+
+	return ast_expr_stmt(p, lhs[0])
+}
+
+// ---------------------------------------------------------------------------
+// File entry point
+
+parse_file :: proc(p: ^Parser) -> bool {
+	if p.curr_token.kind == .Token_EOF {
+		return true
+	}
+
+	// Skip comments/file tags before the package declaration.
+	first_invalid_token: Token
+	first_invalid_token_set := false
+	for p.curr_token.kind != .Token_package && p.curr_token.kind != .Token_EOF {
+		if p.curr_token.kind == .Token_FileTag {
+			advance_token(p)
+		} else {
+			if !first_invalid_token_set {
+				first_invalid_token_set = true
+				first_invalid_token = p.curr_token
+			}
+			advance_token(p)
+		}
+	}
+
+	if p.curr_token.kind != .Token_package {
+		t := p.curr_token
+		if first_invalid_token_set {
+			t = first_invalid_token
+		}
+		syntax_error(p, t, "Expected a package declaration at the beginning of the file")
+		return false
+	}
+	if first_invalid_token_set {
+		syntax_error(p, first_invalid_token, "Expected only comments or lines starting with '#+' before the package declaration")
+		return false
+	}
+
+	package_token := expect_token(p, .Token_package)
+	if package_token.kind != .Token_package {
+		return false
+	}
+	package_name := expect_token_after(p, .Token_Ident, "package")
+	p.out.package_name = package_name.text
+	p.out.package_pos = package_token.pos
+
+	expect_semicolon(p)
+
+	decls_tmp := make([dynamic]^Node, 0, 32)
+	for p.curr_token.kind != .Token_EOF {
+		before := p.curr_index
+		stmt := parse_stmt(p)
+		if stmt != nil && stmt.kind != .Empty_Stmt {
+			append(&decls_tmp, stmt)
+			if stmt.kind == .Expr_Stmt && stmt.a != nil && stmt.a.kind == .Proc_Lit {
+				syntax_error(p, p.curr_token, "Procedure literal evaluated but not used")
+			}
+		}
+		if p.curr_index == before && p.curr_token.kind != .Token_EOF {
+			// Safety net: the official parser always makes progress through
+			// error recovery; never let the loop spin if a ported path does not.
+			advance_token(p)
+		}
+	}
+	p.out.decls = finish_list(p.out, &decls_tmp)
+
+	return p.error_count == 0
+}
+
+// parse_official is the experimental entry point. It mirrors the official
+// compiler's parse_file phase (parser.cpp) but is independent from our
+// production parser and is not used by the default pipeline.
+parse_official :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (result: File, ok: bool) {
+	result = File{}
+	adapted := adapt_tokens(file, tokens)
+	defer delete(adapted)
+
+	if len(adapted) == 0 {
+		return result, false
+	}
+
+	p := Parser{
+		file = file,
+		out = &result,
+		diags = diags,
+		tokens = adapted,
+		curr_token = adapted[0],
+		allow_newline = true,
+	}
+	ok = parse_file(&p)
+	result.error_count = p.error_count
+	return result, ok
+}

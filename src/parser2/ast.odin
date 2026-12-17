@@ -1,0 +1,228 @@
+// EXPERIMENTAL: a small, generic AST for the official-parser port.
+//
+// The official compiler's AST (src/ast.cpp) is a tagged union: every node is
+// one `Ast` struct whose `kind` decides which member of a giant union is
+// active. Our production parser instead builds a declaration-structured
+// `ast.File` directly.
+//
+// A faithful port needs the official shape, not ours: the parser's control
+// flow constantly inspects and rewrites generic nodes (`->kind == Ast_X`,
+// `x->YExpr.field = ...`). This file mirrors that shape with a single Node
+// struct and a Node_Kind tag, growing one kind at a time.
+package parser2
+
+Node_Kind :: enum u8 {
+	// Error nodes: the official parser keeps going after an error by
+	// producing these, which is why it can report many errors per file.
+	Bad_Expr,
+	Bad_Stmt,
+	Bad_Decl,
+
+	// Expressions
+	Ident,
+	Basic_Lit,
+	Implicit,
+	Uninit,
+	Poly_Type,
+	Unary_Expr,
+	Binary_Expr,
+	Paren_Expr,
+	Ternary_If_Expr,
+	Ternary_When_Expr,
+	Call_Expr,
+	Selector_Expr,
+	Selector_Call_Expr,
+	Index_Expr,
+	Slice_Expr,
+	Matrix_Index_Expr,
+	Deref_Expr,
+	Type_Assertion,
+	Or_Else_Expr,
+	Or_Return_Expr,
+	Or_Branch_Expr,
+	Type_Cast,
+	Auto_Cast,
+	Compound_Lit,
+	Ellipsis,
+
+	// Fields
+	Field_Value,
+	Field,
+	Field_List,
+
+	// Types
+	Proc_Type,
+	Proc_Lit,
+	Proc_Group,
+	Pointer_Type,
+	Multi_Pointer_Type,
+	Array_Type,
+	Dynamic_Array_Type,
+	Fixed_Capacity_Dynamic_Array_Type,
+	Map_Type,
+	Struct_Type,
+	Union_Type,
+	Enum_Type,
+	Bit_Set_Type,
+	Bit_Field_Type,
+	Matrix_Type,
+	Distinct_Type,
+	Typeid_Type,
+	Helper_Type,
+	Basic_Directive,
+
+	// Declarations
+	Package_Decl,
+	Import_Decl,
+	Foreign_Import_Decl,
+	Foreign_Block_Decl,
+	Value_Decl,
+	Attribute,
+	Enum_Field_Value,
+
+	// Statements
+	Expr_Stmt,
+	Assign_Stmt,
+	Return_Stmt,
+	If_Stmt,
+	When_Stmt,
+	For_Stmt,
+	Range_Stmt,
+	Switch_Stmt,
+	Type_Switch_Stmt,
+	Case_Clause,
+	Block_Stmt,
+	Defer_Stmt,
+	Branch_Stmt,
+	Using_Stmt,
+	Empty_Stmt,
+}
+
+// Field flags (official FieldFlag). Ellipsis/Tags/Results/Unknown/Invalid are
+// parser-internal in the reference compiler as well.
+Field_Flag :: enum u8 {
+	Ellipsis,
+	Using,
+	No_Alias,
+	No_Capture,
+	CVararg,
+	Const,
+	Any_Int,
+	Subtype,
+	Soa_Split,
+	By_Ptr,
+	No_Broadcast,
+	Tags,
+	Results,
+	Unknown,
+	Invalid,
+}
+Field_Flags :: bit_set[Field_Flag]
+
+FIELD_FLAG_SIGNATURE :: Field_Flags{.Ellipsis, .Using, .No_Alias, .CVararg, .Const, .Any_Int, .By_Ptr, .No_Broadcast, .No_Capture}
+FIELD_FLAG_STRUCT    :: Field_Flags{.Using, .Subtype, .Soa_Split, .Tags}
+
+// Node is the generic AST node. Not every field applies to every kind; the
+// port fills in the ones the official node of the same kind uses, with the
+// same meaning:
+//
+//	a, b, c, d  generic children (e.g. Binary_Expr: a=left, b=right)
+//	op         operator token kind
+//	text       identifier/literal/tag text
+//	list       first child list (call args, field names, statements, ...)
+//	list2      second child list (case bodies, RHS values, ...)
+//	begin/end  token byte offsets, for diagnostics
+Node :: struct {
+	kind:       Node_Kind,
+	op:         Kind,
+	text:       string,
+	begin:      int,
+	end:        int,
+	a:          ^Node,
+	b:          ^Node,
+	c:          ^Node,
+	d:          ^Node,
+	list:       []^Node,
+	list2:      []^Node,
+	flags:      Field_Flags,
+	is_mutable: bool,
+}
+
+// File is the port's output: a list of top-level declarations plus the arena
+// backing every Node and child list.
+File :: struct {
+	package_name: string,
+	package_pos:  int,
+	decls:        []^Node,
+	error_count:  int,
+	node_chunks:  [dynamic][]Node,
+	node_cur:     []Node,
+	node_idx:     int,
+	list_arrays:  [dynamic][]^Node,
+}
+
+alloc_node :: proc(f: ^File) -> ^Node {
+	if f.node_idx >= len(f.node_cur) {
+		chunk := make([]Node, 256)
+		f.node_cur = chunk
+		f.node_idx = 0
+		append(&f.node_chunks, chunk)
+	}
+	n := &f.node_cur[f.node_idx]
+	f.node_idx += 1
+	return n
+}
+
+new_node :: proc(f: ^File, kind: Node_Kind, begin: int) -> ^Node {
+	n := alloc_node(f)
+	n.kind = kind
+	n.begin = begin
+	n.end = begin
+	return n
+}
+
+// finish_list copies a temporary dynamic list into the file arena so the
+// resulting slice outlives the parser's scratch arrays.
+finish_list :: proc(f: ^File, tmp: ^[dynamic]^Node) -> []^Node {
+	result := make([]^Node, len(tmp^))
+	copy(result, tmp[:])
+	delete(tmp^)
+	append(&f.list_arrays, result)
+	return result
+}
+
+// finish_list_slice is finish_list for a plain slice that must be kept.
+keep_slice :: proc(f: ^File, s: []^Node) -> []^Node {
+	result := make([]^Node, len(s))
+	copy(result, s)
+	append(&f.list_arrays, result)
+	return result
+}
+
+file_init :: proc(f: ^File) {
+	f^ = File{}
+}
+
+destroy_file :: proc(f: ^File) {
+	if f == nil {
+		return
+	}
+	for chunk in f.node_chunks {
+		delete(chunk)
+	}
+	delete(f.node_chunks)
+	for list in f.list_arrays {
+		delete(list)
+	}
+	delete(f.list_arrays)
+	f^ = File{}
+}
+
+// token_of_node is a stand-in for the official `ast_token(node)` helper: it
+// produces a token positioned at the node for diagnostics.
+token_of_node :: proc(n: ^Node) -> Token {
+	if n == nil {
+		return Token{}
+	}
+	return Token{kind = .Token_Invalid, pos = n.begin, end = n.end}
+}
