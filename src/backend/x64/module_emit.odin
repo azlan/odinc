@@ -14986,25 +14986,42 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		}
 		return
 	case .F32, .F64:
-		// Aggregate equality compares float fields bitwise (NaN equals NaN).
+		// Float fields compare with IEEE semantics (element-wise `==`), so
+		// NaN is never equal and -0.0 equals 0.0.
 		mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
 		mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
 		if kind == .F32 {
 			mov_r32_m32(e, .RAX, .R8, 0)
+			movd_xmm_r32(e, .XMM0, .RAX)
 			mov_r32_m32(e, .RCX, .R9, 0)
+			movd_xmm_r32(e, .XMM1, .RCX)
+			ucomiss_xmm_xmm(e, .XMM0, .XMM1)
 		} else {
 			mov_r64_m64(e, .RAX, .R8, 0)
+			movq_xmm_r64(e, .XMM0, .RAX)
 			mov_r64_m64(e, .RCX, .R9, 0)
+			movq_xmm_r64(e, .XMM1, .RCX)
+			ucomisd_xmm_xmm(e, .XMM0, .XMM1)
 		}
-		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .P, ne_label)
 		emit_jcc(p, .NE, ne_label)
 		return
 	case .F16:
+		// Widen both halves to f32 and compare IEEE-style (the conversion
+		// helper clobbers r8-r11, so stash the right operand's bits).
 		mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
 		mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
 		movzx_r64_m16(e, .RAX, .R8, 0)
 		movzx_r64_m16(e, .RCX, .R9, 0)
-		cmp_r64_r64(e, .RAX, .RCX)
+		right_bits := alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(right_bits), .RCX)
+		emit_f16_to_f32_bits_rax(p)
+		movd_xmm_r32(e, .XMM0, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(right_bits))
+		emit_f16_to_f32_bits_rax(p)
+		movd_xmm_r32(e, .XMM1, .RAX)
+		ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+		emit_jcc(p, .P, ne_label)
 		emit_jcc(p, .NE, ne_label)
 		return
 	case .I128, .U128:
