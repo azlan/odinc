@@ -17096,14 +17096,35 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 		} else if e.name == "any" {
 			struct_id = types.ANY
 		} else {
-			struct_id = types.find_named(&c.program.types, e.name)
+			// Exact named type first, then an in-scope polymorphic
+			// substitution, and only then the suffix-based fallback for
+			// mangled references (which could otherwise pick an unrelated
+			// type that happens to share the base name).
+			struct_id = types.find_named_exact(&c.program.types, e.name)
 			if struct_id == types.INVALID {
 				if sid_sub, sub_ok := types.lookup_subst(&c.program.types, e.name); sub_ok {
 					struct_id = sid_sub
 				}
 			}
+			if struct_id == types.INVALID {
+				struct_id = types.find_named(&c.program.types, e.name)
+			}
 		}
 		if strings.contains(e.name, "m256") {
+		}
+		if struct_id != types.INVALID {
+			// `Alias{...}` where Alias names a slice or dynamic array is an
+			// array-style literal, not a struct literal.
+			sk_conv := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, struct_id))
+			if sk_conv == .Slice || sk_conv == .Dynamic {
+				copy_conv := new(ast.Expr)
+				copy_conv^ = e^
+				copy_conv.kind = .Array_Literal
+				saved_exp_conv := c.expected_type
+				out_conv := check_expr_impl(c, copy_conv, allow_i64_min_magnitude, allow_multi)
+				c.expected_type = saved_exp_conv
+				return out_conv
+			}
 		}
 		if struct_id != types.INVALID && types.kind_of(&c.program.types, struct_id) == .Map {
 			base_map_sl := strip_distinct_id(&c.program.types, struct_id)
