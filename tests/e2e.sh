@@ -5693,6 +5693,37 @@ main :: proc() {
 	expect_nested(vals)
 }'
 
+build_and_run generic_nested_wide_constants 0 'package main
+import "base:intrinsics"
+digit :: proc(x: $E, shift: uint) -> int {
+	when intrinsics.type_is_unsigned(E) {
+		K :: E
+	} else {
+		K :: intrinsics.type_integer_to_unsigned(E)
+	}
+	SIGN :: K(0) when intrinsics.type_is_unsigned(E) else K(1) << (8*size_of(K) - 1)
+	FLIP :: SIGN
+	return int(((K(x) ~ FLIP) >> shift) & 0xFF)
+}
+sign_mask :: proc($E: typeid) -> u128 {
+	K :: intrinsics.type_integer_to_unsigned(E)
+	SIGN :: K(0) when intrinsics.type_is_unsigned(E) else K(1) << (8*size_of(K) - 1)
+	return u128(SIGN)
+}
+main :: proc() -> int {
+	// A nested 128-bit constant in a generic proc keeps its high word.
+	if sign_mask(i128) != u128(1) << 127 { return 1 }
+	if sign_mask(i64) != u128(1) << 63 { return 2 }
+	if sign_mask(u128) != 0 { return 3 }
+	// Byte digits of the flipped keys, as the radix sort computes them.
+	if digit(i128(-1), 120) != 127 { return 4 }
+	if digit(i128(0), 120) != 128 { return 5 }
+	if digit(i128(1) << 100, 120) != 128 { return 6 }
+	if digit(u128(~u128(0)), 120) != 255 { return 7 }
+	if digit(u128(0), 120) != 0 { return 8 }
+	return 0
+}'
+
 build_and_run thread_local_isolation 42 'package main
 import "core:thread"
 @(thread_local)

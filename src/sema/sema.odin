@@ -7463,13 +7463,17 @@ activate_when_nested_overrides :: proc(c: ^Checker) {
 				if selected_tid == types.INVALID {
 					if cv_ig, cv_ig_ok := const_eval_expr(&env_g, selected_g.expr, false); cv_ig_ok {
 						if types.is_integer(tt, cv_ig.type) {
-							if tt.array_len_consts == nil {
-								tt.array_len_consts = make(map[string]int)
+							// int_subst holds one 64-bit word: values wider than
+							// that resolve from the decl expression instead.
+							if cv_ig.int_hi == 0 && !cv_ig.int_wide {
+								if tt.array_len_consts == nil {
+									tt.array_len_consts = make(map[string]int)
+								}
+								tt.array_len_consts[grp_g.gname] = int(cv_ig.int_value)
+								append(&tt.int_subst_names, grp_g.gname)
+								append(&tt.int_subst_types, cv_ig.type)
+								append(&tt.int_subst_values, int(cv_ig.int_value))
 							}
-							tt.array_len_consts[grp_g.gname] = int(cv_ig.int_value)
-							append(&tt.int_subst_names, grp_g.gname)
-							append(&tt.int_subst_types, cv_ig.type)
-							append(&tt.int_subst_values, int(cv_ig.int_value))
 						} else if cv_ig.type == types.BOOL {
 							append(&tt.int_subst_names, grp_g.gname)
 							append(&tt.int_subst_types, types.BOOL)
@@ -7837,13 +7841,17 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				cv_nc, cv_nc_ok := const_eval_expr(&env_nc, entry_nc.decl.expr, false)
 				if cv_nc_ok {
 					if types.is_integer(tt, cv_nc.type) {
-						if tt.array_len_consts == nil {
-							tt.array_len_consts = make(map[string]int)
+						// int_subst holds one 64-bit word: values wider than
+						// that resolve from the decl expression instead.
+						if cv_nc.int_hi == 0 && !cv_nc.int_wide {
+							if tt.array_len_consts == nil {
+								tt.array_len_consts = make(map[string]int)
+							}
+							tt.array_len_consts[entry_nc.decl.name] = int(cv_nc.int_value)
+							append(&tt.int_subst_names, entry_nc.decl.name)
+							append(&tt.int_subst_types, cv_nc.type)
+							append(&tt.int_subst_values, int(cv_nc.int_value))
 						}
-						tt.array_len_consts[entry_nc.decl.name] = int(cv_nc.int_value)
-						append(&tt.int_subst_names, entry_nc.decl.name)
-						append(&tt.int_subst_types, cv_nc.type)
-						append(&tt.int_subst_values, int(cv_nc.int_value))
 					} else if cv_nc.type == types.BOOL {
 						append(&tt.int_subst_names, entry_nc.decl.name)
 						append(&tt.int_subst_types, types.BOOL)
