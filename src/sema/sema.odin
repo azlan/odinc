@@ -6748,6 +6748,32 @@ has_runtime_template_base :: proc(c: ^Checker, name: string) -> bool {
 }
 
 @(private)
+where_expr_trusted :: proc(e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	#partial switch e.kind {
+	case .Bool_Literal, .Ident, .Int_Literal:
+		return true
+	case .Unary:
+		return where_expr_trusted(e.left)
+	case .Binary:
+		return where_expr_trusted(e.left) && where_expr_trusted(e.right)
+	case .Call:
+		cb := call_base_name(e.name)
+		if cb == "" && e.left != nil {
+			cb = call_base_name(e.left.name)
+		}
+		switch cb {
+		case "type_is_float", "type_is_integer", "type_is_complex", "type_is_quaternion", "type_is_boolean", "type_is_numeric", "type_is_number", "type_is_unsigned", "type_is_signed":
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+@(private)
 type_expr_uses_poly :: proc(te: ^ast.Type_Expr, poly_names: []string) -> bool {
 	if te == nil {
 		return false
@@ -12821,9 +12847,15 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		if wi_m.array_len > 0 {
 			lanes_m := make([]^checked.Expr, wi_m.array_len)
 			for i_m in 0 ..< wi_m.array_len {
+				is_diag := wi_m.mat_rows > 0 && i_m % wi_m.mat_rows == i_m / wi_m.mat_rows
 				cp_m := new_expr(c)
-				cp_m^ = expr^
-				cp_m.type = wi_m.elem
+				if is_diag {
+					cp_m^ = expr^
+					coerce_expr(c, cp_m, wi_m.elem)
+				} else {
+					cp_m.pos = expr.pos
+					fill_zero_value_expr(c, cp_m, wi_m.elem)
+				}
 				lanes_m[i_m] = cp_m
 			}
 			expr.kind = .Array_Literal
@@ -18801,7 +18833,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					resize(&c.program.types.int_subst_names, saved_in_w)
 					resize(&c.program.types.int_subst_types, saved_it_w)
 					resize(&c.program.types.int_subst_values, saved_iv_w)
-					if ok_w && cv_w.type == types.BOOL && !cv_w.bool_value {
+					if ok_w && cv_w.type == types.BOOL && !cv_w.bool_value && where_expr_trusted(tmpl.decl.where_expr) {
 						continue
 					}
 				}
@@ -22268,6 +22300,11 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 						return arg
 					}
 					if simd_broadcast_coerce(c, arg, target_type) {
+						return arg
+					}
+				}
+				if target_kind_str == .Matrix && arg_kind != .Matrix {
+					if coerce_expr(c, arg, target_type) {
 						return arg
 					}
 				}
