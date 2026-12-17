@@ -1,5 +1,13 @@
 package source
 
+// File_Tag is one `#+...` line consumed as trivia by the lexer. The text is a
+// slice into File.text (no allocation); `pos` is its byte offset.
+File_Tag :: struct {
+	text: string,
+	pos:  int,
+	line: int,
+}
+
 // File holds source text and a line-start table for diagnostics.
 File :: struct {
 	path: string,
@@ -8,6 +16,7 @@ File :: struct {
 	feature_dynamic_literals: bool,
 	feature_using_stmt: bool,
 	feature_private_file: bool,
+	file_tags: [dynamic]File_Tag,
 }
 
 file_init :: proc(f: ^File, path, text: string) {
@@ -30,6 +39,7 @@ ensure_line_starts :: proc(f: ^File) {
 
 file_destroy :: proc(f: ^File) {
 	delete(f.line_starts)
+	delete(f.file_tags)
 }
 
 // location converts a byte offset into 1-based line and column numbers.

@@ -305,6 +305,16 @@ skip_trivia :: proc(l: ^Lexer) #no_bounds_check {
 			}
 			if l.file != nil {
 				seg := text[line_start_file:l.pos]
+				// The official tokenizer ends a FileTag token at a comment
+				// (`/`); record the same text for parser2.
+				cut := len(seg)
+				for si in 0 ..< len(seg) {
+					if seg[si] == '/' {
+						cut = si
+						break
+					}
+				}
+				append(&l.file.file_tags, source.File_Tag{text = seg[:cut], pos = line_start_file, line = l.line})
 				feat := "dynamic-literals"
 				found_feat := false
 				if len(seg) >= len(feat) {
