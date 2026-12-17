@@ -1140,18 +1140,22 @@ scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dy
 		if in_block > 0 {
 			j := 0
 			for j < llen {
-				c := line[j]
-				if c == '/' && j + 1 < llen && line[j+1] == '*' {
+				f := memchr(rawptr(base + uintptr(line_start + j)), '*', llen - j)
+				if f == nil {
+					break
+				}
+				si := int(uintptr(f) - base) - line_start
+				if si > j && line[si - 1] == '/' {
 					in_block += 1
-					j += 2
+					j = si + 1
 					continue
 				}
-				if c == '*' && j + 1 < llen && line[j+1] == '/' {
+				if si + 1 < llen && line[si + 1] == '/' {
 					in_block -= 1
-					j += 2
+					j = si + 2
 					continue
 				}
-				j += 1
+				j = si + 1
 			}
 			continue
 		}

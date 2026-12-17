@@ -5,6 +5,11 @@ import "../diag"
 import "core:math"
 import "core:strconv"
 
+foreign import libc "system:c"
+foreign libc {
+	memchr :: proc(ptr: rawptr, value: i32, count: int) -> rawptr ---
+}
+
 Token_Kind :: enum u8 {
 	Invalid,
 	EOF,
@@ -373,21 +378,42 @@ skip_trivia :: proc(l: ^Lexer) #no_bounds_check {
 		}
 		if c == '/' && l.pos + 1 < len(text) && text[l.pos + 1] == '*' {
 			start := l.pos
-			l.pos += 2
+			base := uintptr(raw_data(text))
+			n := len(text)
+			pos := l.pos + 2
 			depth := 1
-			for l.pos < len(text) && depth > 0 {
-				if text[l.pos] == '\n' {
-					l.line += 1
-					l.pos += 1
-				} else if l.pos + 1 < len(text) && text[l.pos] == '/' && text[l.pos + 1] == '*' {
-					depth += 1
-					l.pos += 2
-				} else if l.pos + 1 < len(text) && text[l.pos] == '*' && text[l.pos + 1] == '/' {
-					depth -= 1
-					l.pos += 2
-				} else {
-					l.pos += 1
+			// Fast scan: jump between '*' bytes with memchr; a '*' opens a
+			// nested comment when preceded by an unconsumed '/', and closes
+			// one when followed by '/'. Newlines are counted afterwards over
+			// the whole comment span.
+			for pos < n && depth > 0 {
+				f := memchr(rawptr(base + uintptr(pos)), '*', n - pos)
+				if f == nil {
+					pos = n
+					break
 				}
+				si := int(uintptr(f) - base)
+				if si > pos && text[si - 1] == '/' {
+					depth += 1
+					pos = si + 1
+					continue
+				}
+				if si + 1 < n && text[si + 1] == '/' {
+					depth -= 1
+					pos = si + 2
+					continue
+				}
+				pos = si + 1
+			}
+			l.pos = pos
+			np := start
+			for np < pos {
+				f := memchr(rawptr(base + uintptr(np)), '\n', pos - np)
+				if f == nil {
+					break
+				}
+				l.line += 1
+				np = int(uintptr(f) - base) + 1
 			}
 			if depth > 0 {
 				diag.add(l.diags, start, "unterminated block comment")
@@ -1016,6 +1042,17 @@ scan_int :: proc(l: ^Lexer) -> Token {
 	}
 
 	max_u128 := ~u128(0)
+	b128 := u128(base)
+	// Digit counts up to this bound can never overflow 128 bits, so the
+	// (expensive) 128-bit division overflow check is only needed for the
+	// rare long literal.
+	safe_digits := 0
+	switch base {
+	case 10: safe_digits = 38
+	case 16: safe_digits = 31
+	case 8:  safe_digits = 42
+	case 2:  safe_digits = 127
+	}
 	value := u128(0)
 	digits := 0
 	valid := true
@@ -1044,16 +1081,17 @@ scan_int :: proc(l: ^Lexer) -> Token {
 			continue
 		}
 		digits += 1
-		d128 := u128(d)
-		b128 := u128(base)
-		if int_overflow || value > (max_u128 - d128) / b128 {
+		if int_overflow {
+			continue
+		}
+		if digits > safe_digits && value > (max_u128 - u128(d)) / b128 {
 			// Keep a saturated value so the literal can still serve as a
 			// float bound; integer contexts reject it in sema.
 			int_overflow = true
 			value = max_u128
 			continue
 		}
-		value = value * b128 + d128
+		value = value * b128 + u128(d)
 	}
 
 	if digits == 0 && valid {
