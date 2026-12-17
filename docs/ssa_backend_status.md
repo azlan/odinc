@@ -1,9 +1,11 @@
-# M8.3 status: SSA backend MIR, selection, linear-scan allocation
+# SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.3 complete for the scalar subset lowered by `src/ir/lower.odin`.
+Status: M8.4 complete for the scalar subset lowered by `src/ir/lower.odin`.
 Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`); the direct emitter stays
 the default backend. The register allocator is selectable with
-`-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference).
+`-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
+and the IR pass pipeline with `-ssa-passes:basic` (default) or
+`-ssa-passes:off` (the pre-pass reference, byte-identical to M8.3 output).
 
 ## What the SSA backend compiles today
 
@@ -45,6 +47,43 @@ ignores the context register).
 F16 arithmetic, bit sets, pairs (string/slice/any/i128), aggregates,
 defer/or-return, switches, foreign calls, multi-returns and anything else the
 IR lowering does not support fall back today.
+
+## IR passes (M8.4)
+
+`src/ir/mem2reg.odin`, `src/ir/simplify.odin`, `src/ir/passes.odin`. Opt-in with
+the SSA backend; the direct emitter is untouched.
+
+- **mem2reg / SSA construction**: promotes entry allocas whose address never
+  escapes (only used as the pointer operand of `Load`/`Store`) with the
+  sealed-block algorithm of Braun et al. (2013). Blocks are processed in RPO, a
+  block seals once every predecessor is processed, reads in unsealed blocks
+  create incomplete phis filled at seal time. Loads become the reaching value
+  and the alloca/load/store instructions are dropped. Address-taken locals
+  (`&x`, `is_ref`, soa/for-ref) stay in memory. `types.elem_of` gives the phi
+  type; no dominance-frontier precomputation.
+- **Constant folding**: in-place fold of integer/float arithmetic, compares,
+  extend/truncate/bitcast/int-float conversions, `Select` on a constant
+  condition and `Copy` of a constant. Division/remainder by a constant is not
+  folded (it can trap) and NaN float compares are left alone (unordered
+  semantics are architecture-specific). Sub-64-bit results are normalized
+  exactly like lowering does.
+- **Copy propagation**: union-find over `Copy` results and trivial `Phi`
+  results (one distinct incoming value, ignoring self references), then one
+  operand rewrite and removal of the dead copies/phis.
+- **Dead code elimination**: mark from side-effecting roots (`Store`, `Blit`,
+  `Mem_Zero`, `Call`) and terminators, walk operands and phi incoming values,
+  sweep unmarked pure instructions. `Alloca`/`Load`/arithmetic are pure.
+- **Block cleanup**: `Cond_Br` on a constant condition (or with identical
+  targets) becomes `Br`, removing the dead edge's phi incoming; a block is
+  merged into its only predecessor when that predecessor has no other
+  successor; unreachable blocks are removed (edges from them are dropped from
+  preds and phi lists first).
+
+The pipeline is fixed: mem2reg once, then at most 3 rounds of
+`const_fold -> copy_prop -> block_cleanup -> dce`, stopping when a round changes
+nothing. `ODINC_IR_VERIFY=1` runs the IR verifier after every pass;
+`ODINC_IR_DUMP=1` prints the textual IR after every pass. `-show-timings`
+reports the totals on a second `ssa passes:` line.
 
 ## Register allocation (M8.3)
 
@@ -124,6 +163,31 @@ as `folded reload(s)`.
   of the all-spilled overhead and beats the direct emitter here; these are
   not gates.
 
+### M8.4 evidence
+
+- **Differential**: the 26 interpreter cases build and run identically with
+  `-ssa-passes:basic` and `-ssa-passes:off` (both allocators compared against
+  the direct emitter and the interpreter; the test asserts it). With passes
+  off the emitted binaries are byte-identical to the M8.3 compiler for both
+  `-ssa-regalloc:linear` and `-ssa-regalloc:spill`, so the off mode is a true
+  reference.
+- **Allocation**: across the corpus, 300 vregs before the passes vs 114 after
+  (62% fewer), 0 spills with linear scan in both modes; the all-spilled
+  reference spills all 114. Smaller IR = less pressure on the allocator.
+- **Runtime** (best of 3/5): a 50M-iteration `x = x*3 + 7` loop takes 143 ms
+  without passes and 104 ms with them (direct emitter 278 ms); fib(30) is
+  12 ms with either (direct 16 ms) - call-bound code gains little, memory-bound
+  loop code gains ~27%.
+- **Verifier**: every pass run in the unit tests verifies the IR after each
+  pass (and `ODINC_IR_VERIFY=1` does it in the driver); all 26 cases and the
+  full stdlib-under-SSA run pass it.
+- **Full e2e under SSA with passes**: 482 passed, 4 failed - the three
+  incremental-daemon tests (the daemon is intentionally bypassed for SSA) and
+  the load-flaky bst timing gate.
+- **Full suite (default backend)**: 485 e2e passed; the bst timing gate is
+  load-flaky on shared machines (185-211 ms under load; the pre-change main
+  binary measures the same 181 ms on the same machine right now).
+
 ## Known gaps / next
 
 1. Interval splitting at spill points (Wimmer's second chance) instead of
@@ -133,8 +197,7 @@ as `folded reload(s)`.
    needs no constraint machinery.
 3. Pair legalization in selection (strings/slices/any) so pair intervals are
    exercised end to end.
-4. SSA construction and the simplify passes (mem2reg especially): today every
-   local is an alloca, so most long-lived values are addresses and linear scan
-   has little to do; mem2reg is the highest-value next step.
-5. Peepholes after allocation (redundant extension elimination, Cmp+Jcc
+4. Peepholes after allocation (redundant extension elimination, Cmp+Jcc
    fusion at the machine level) and a machine-level verifier for debug builds.
+5. Passes beyond the fixed list (local CSE, GVN, LICM, store-to-load forwarding)
+   only behind measurements; the current list is deliberately minimal.
