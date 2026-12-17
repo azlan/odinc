@@ -320,6 +320,9 @@ test_rejects_like_current_parser :: proc(t: ^testing.T) {
 		text: string,
 	}{
 		{"define", "package main\n\n#define X 1\n"},
+		{"define_call_like", "package main\n\n#define F(x) x\n"},
+		{"define_no_value", "package main\n\n#define\n"},
+		{"include", "package main\n\n#include \"foo\"\n"},
 		{"do_body_on_next_line", "package main\n\nmain :: proc() {\n\tif true do\n\t\tx := 1\n}\n"},
 		{"using_import", "package main\n\nmain :: proc() {\n\tusing import \"core:fmt\"\n}\n"},
 		{"partial_on_non_switch", "package main\n\nmain :: proc() {\n\t#partial for {\n\t}\n}\n"},

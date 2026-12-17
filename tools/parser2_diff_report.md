@@ -1,6 +1,6 @@
 # parser2 differential report
 
-Generated: 2026-12-17 13:40 UTC
+Generated: 2026-12-17 13:55 UTC
 
 Command:
 
@@ -16,24 +16,32 @@ oracle accept (check-clean) 1409
 oracle accept (check-errors, parse ok) 1081
 
 oracle vs parser2
-  accept/accept        2488  agree
+  accept/accept        2490  agree
   accept/reject           0  INCOMPLETE (parser2 rejects valid code)
   reject/accept           5  UNSOUND (parser2 accepts invalid code)
   reject/reject           3  agree
-  lexer rejects           5  (not attributable to parser2)
+  lexer rejects           3  (not attributable to parser2)
   parser2 crash           0
   oracle timeout          0
-  parser2 accept rate on oracle-accepted: 2488/2488 (100.0%)
+  parser2 accept rate on oracle-accepted: 2490/2490 (100.0%)
 
 oracle vs production parser (same corpus)
-  accept/accept        2380
+  accept/accept        2382
   accept/reject          33
   reject/accept           6
   reject/reject           0
   production crash       77
-  production accept rate on oracle-accepted: 2380/2413 (98.6%)
+  production accept rate on oracle-accepted: 2382/2415 (98.6%)
 
 top parser2 diagnostics on INCOMPLETE files (oracle accepts, parser2 rejects)
+
+top oracle diagnostics on UNSOUND files (oracle rejects, parser2 accepts)
+      2 Syntax Error: Invalid path: it contains a NUL byte 
+      1 Syntax Error: Path does not exist: helper 
+      1 Syntax Error: Path does not exist: ../alias 
+      1 Syntax Error: Path does not exist: ../PKG 
+
+UNSOUND files (oracle rejects, parser2 accepts)
 ```
 
 Corpus: 2501 files (repo corpus: 1, official sample: 2464).
