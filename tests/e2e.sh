@@ -5656,6 +5656,26 @@ main :: proc() -> int {
 	fmt.println("ok")
 	return 42
 }'
+build_and_run when_group_repeated_instantiation 0 'package main
+Kind :: enum { Ordered, Other }
+radix :: proc(a: []$E) { _ = a }
+partition :: proc(a: []$E) { _ = a }
+analyse :: proc(a: []$E, $KIND: Kind) {
+	RADIX :: KIND == .Ordered
+	when RADIX {
+		unordered :: radix
+	} else {
+		unordered :: partition
+	}
+	unordered(a)
+}
+main :: proc() {
+	x := []int{1}
+	analyse(x, .Ordered)
+	y := []string{"s"}
+	analyse(y, .Other)
+}
+'
 build_and_run generic_any_and_nested_struct 0 'package main
 expect_any :: proc(values: []$E, what: any) {
 	_ = what
