@@ -38,10 +38,10 @@ Regalloc_Mode :: enum u8 {
 // --- Allocatable register file ---
 
 @(private)
-GP_ALLOCATABLE := [?]Reg{.RSI, .RDI, .RBX, .R8, .R9, .R12, .R13, .R14, .R15}
+GP_ALLOCATABLE := [?]Reg{.RAX, .RCX, .RDX, .RSI, .RDI, .R8, .R9, .R10, .R11, .RBX, .R12, .R13, .R14, .R15}
 
 @(private)
-XMM_ALLOCATABLE := [?]Xmm{.XMM2, .XMM3, .XMM4, .XMM5, .XMM6, .XMM7, .XMM8, .XMM9, .XMM10, .XMM11, .XMM12, .XMM13, .XMM14}
+XMM_ALLOCATABLE := [?]Xmm{.XMM0, .XMM1, .XMM2, .XMM3, .XMM4, .XMM5, .XMM6, .XMM7, .XMM8, .XMM9, .XMM10, .XMM11, .XMM12, .XMM13, .XMM14, .XMM15}
 
 // Scratch registers are reserved from allocation: the encoder uses them inside
 // instruction sequences, and the parallel-move resolver breaks cycles with
@@ -53,7 +53,7 @@ PAR_SCRATCH_XMM :: Xmm.XMM15
 // call cannot use them (fixed ABI clobber points). All XMM registers are
 // caller-saved under SysV, so XMM values live across calls always spill.
 @(private)
-GP_CALLER_SAVED := [?]Reg{.RSI, .RDI, .R8, .R9}
+GP_CALLER_SAVED := [?]Reg{.RAX, .RCX, .RDX, .RSI, .RDI, .R8, .R9, .R10, .R11}
 
 @(private)
 GP_CALLEE_SAVED := [?]Reg{.RBX, .R12, .R13, .R14, .R15}
@@ -376,6 +376,95 @@ ra_build_liveness :: proc(fn: ^M_Function) -> Ra_Liveness {
 	return lv
 }
 
+// --- Scratch clobber points ---
+
+// Ra_Clobbers indexes, per physical register, the MIR instructions whose
+// encoding writes it as scratch (m_instr_scratch in ssa_encode). A segment may
+// never be assigned a register over a range that contains one of its clobber
+// points, which is what makes the encoder's fixed scratch usage safe with a
+// fully allocatable register file.
+@(private)
+Ra_Clobbers :: struct {
+	gp:  [16][dynamic]int, // instruction indices, ascending
+	xmm: [16][dynamic]int,
+}
+
+@(private)
+ra_clobbers_destroy :: proc(c: ^Ra_Clobbers) {
+	for &l in c.gp {
+		delete(l)
+	}
+	for &l in c.xmm {
+		delete(l)
+	}
+	c^ = Ra_Clobbers{}
+}
+
+@(private)
+ra_clobber_in_range :: proc(list: []int, lo, hi: int) -> bool {
+	if hi < lo {
+		return false
+	}
+	i, j := 0, len(list)
+	for i < j {
+		mid := (i + j) / 2
+		if list[mid] < lo {
+			i = mid + 1
+		} else {
+			j = mid
+		}
+	}
+	return i < len(list) && list[i] <= hi
+}
+
+// ra_seg_clobber_mask returns the registers clobbered by any instruction in
+// [start, end) (doubled positions).
+@(private)
+ra_seg_clobber_mask :: proc(c: ^Ra_Clobbers, start, end: int) -> (gp, xmm: u16) {
+	lo := start / 2
+	hi := (end - 1) / 2
+	if end <= start {
+		lo = start / 2
+		hi = lo
+	}
+	for r in 0 ..< 16 {
+		if ra_clobber_in_range(c.gp[r][:], lo, hi) {
+			gp |= u16(1) << u16(r)
+		}
+		if ra_clobber_in_range(c.xmm[r][:], lo, hi) {
+			xmm |= u16(1) << u16(r)
+		}
+	}
+	return
+}
+
+@(private)
+ra_build_clobbers :: proc(fn: ^M_Function) -> Ra_Clobbers {
+	c := Ra_Clobbers{}
+	for &inst, i in fn.insts {
+		gp, xmm := m_instr_scratch(&inst, fn.tt)
+		if inst.par != 0 {
+			// Move resolution may break a cycle through the scratch registers.
+			gp |= mgp(PAR_SCRATCH_GP)
+			xmm |= mxmm(PAR_SCRATCH_XMM)
+		}
+		if i == 0 {
+			// The prologue's parameter moves use rax/xmm0 as temporaries.
+			gp |= mgp(.RAX)
+			xmm |= mxmm(.XMM0)
+		}
+		for r in 0 ..< 16 {
+			if gp & (u16(1) << u16(r)) != 0 {
+				append(&c.gp[r], i)
+			}
+			if xmm & (u16(1) << u16(r)) != 0 {
+				append(&c.xmm[r], i)
+			}
+		}
+	}
+	return c
+}
+
 // --- Live intervals and segments ---
 
 @(private)
@@ -430,6 +519,8 @@ Ra_Seg :: struct {
 	remat_imm:    i64, // Remat only: the constant to materialize
 	remat_inst:   int, // >= 0: MIR instruction to re-emit when this segment gets a register
 	crossed_calls: int, // call clobber points inside [start, end)
+	gp_mask:      u16, // registers clobbered by the encoding inside [start, end)
+	xmm_mask:     u16,
 }
 
 @(private)
@@ -556,6 +647,12 @@ ra_loc_eq :: proc(a, b: M_Loc) -> bool {
 // be held by an active overlapping segment.
 @(private)
 ra_seg_reg_ok :: proc(reg: u8, kind: M_Loc_Kind, active: []int, segs: []Ra_Seg, cur: ^Ra_Seg) -> bool {
+	if kind == .GP && cur.gp_mask & (u16(1) << u16(reg)) != 0 {
+		return false
+	}
+	if kind == .XMM && cur.xmm_mask & (u16(1) << u16(reg)) != 0 {
+		return false
+	}
 	if cur.crossed_calls > 0 {
 		if kind == .XMM {
 			return false // every XMM register is caller-saved
@@ -886,6 +983,8 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 
 	lv := ra_build_liveness(fn)
 	defer ra_liveness_destroy(&lv)
+	clobbers := ra_build_clobbers(fn)
+	defer ra_clobbers_destroy(&clobbers)
 
 	// --- Intervals from the unit walk ---
 	intervals := make([]Ra_Interval, nv)
@@ -1108,10 +1207,12 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 			continue
 		}
 		si := len(segs)
+		gp_mask, xmm_mask := ra_seg_clobber_mask(&clobbers, intervals[v].start, intervals[v].end)
 		append(&segs, Ra_Seg{
 			vreg = v, start = intervals[v].start, end = intervals[v].end,
 			weight = intervals[v].weight, slot_id = -1, state = .Unhandled, next = -1,
 			remat_inst = -1, crossed_calls = intervals[v].crossed_calls,
+			gp_mask = gp_mask, xmm_mask = xmm_mask,
 		})
 		seg_head[v] = si
 		seg_last[v] = si
@@ -1201,7 +1302,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 				}
 			}
 			if victim >= 0 && segs[victim].start < segs[si].start && !ra_split_unsafe(&segs[victim], segs[si].start, lv.loops[:]) {
-				ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], victim, segs[si].start, allow_split)
+				ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], &clobbers, victim, segs[si].start, allow_split)
 				ra_release(segs[victim].loc, &gp_used, &xmm_used)
 				ra_active_remove(&active, victim)
 				continue
@@ -1305,7 +1406,7 @@ ra_split_unsafe :: proc(seg: ^Ra_Seg, p: int, loops: []Ra_Loop) -> bool {
 // spilled, and the remainder is re-queued for a second chance at a register.
 // Constants are rematerialized at every later use instead of being stored.
 @(private)
-ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, heap: ^Ra_Heap, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, call_positions: []int, vi: int, p: int, requeue: bool) {
+ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, heap: ^Ra_Heap, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, call_positions: []int, clobbers: ^Ra_Clobbers, vi: int, p: int, requeue: bool) {
 	v := segs[vi].vreg
 	end := segs[vi].end
 	u := ra_next_use(use_idx, v, p, end)
@@ -1347,11 +1448,13 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 	if iv.remat == .Addr && segs[vi].start > iv.start {
 		remat_inst = iv.remat_inst
 	}
+	gp_mask, xmm_mask := ra_seg_clobber_mask(clobbers, u, end)
 	ti := len(segs)
 	append(segs, Ra_Seg{
 		vreg = v, start = u, end = end, weight = weight, slot_id = -1, next = -1,
 		state = .Unhandled, remat_inst = remat_inst,
 		crossed_calls = ra_crossed_calls(call_positions, u, end),
+		gp_mask = gp_mask, xmm_mask = xmm_mask,
 	})
 	segs[seg_last[v]].next = ti
 	seg_last[v] = ti

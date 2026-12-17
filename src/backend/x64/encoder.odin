@@ -340,12 +340,18 @@ emit_mem_op :: proc(e: ^Emitter, opcode: u8, reg: Reg, base: Reg, disp: i32, wid
 	emit_mem_modrm(e, reg, base, disp)
 }
 
-// lea rax, [rip + disp32]; returns the offset of the 32-bit displacement.
-lea_rax_rip :: proc(e: ^Emitter) -> int {
-	append(&e.code, 0x48, 0x8D, 0x05)
+// lea reg, [rip + disp32]; returns the offset of the 32-bit displacement.
+lea_reg_rip :: proc(e: ^Emitter, dst: Reg) -> int {
+	emit_rex(e, true, dst, .RAX)
+	append(&e.code, 0x8D, ((u8(dst) & 0x07) << 3) | 0x05)
 	off := len(e.code)
 	emit_u32(e, 0)
 	return off
+}
+
+// lea rax, [rip + disp32]; returns the offset of the 32-bit displacement.
+lea_rax_rip :: proc(e: ^Emitter) -> int {
+	return lea_reg_rip(e, .RAX)
 }
 
 // mov dst, [rip + disp32]; returns the offset of the 32-bit displacement.

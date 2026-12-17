@@ -772,11 +772,15 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		#partial switch cls {
 		case .Pair_Int:
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 0), a = m_gp(.RAX)})
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 1), a = m_gp(.RDX)})
+			s.mir.next_par += 1
+			par := s.mir.next_par
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 0), a = m_gp(.RAX), par = par})
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 1), a = m_gp(.RDX), par = par})
 		case .Pair_Float:
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 0), a = m_xmm(.XMM0)})
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 1), a = m_xmm(.XMM1)})
+			s.mir.next_par += 1
+			par := s.mir.next_par
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 0), a = m_xmm(.XMM0), par = par})
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 1), a = m_xmm(.XMM1), par = par})
 		case .Float:
 			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_xmm(.XMM0)})
 		case:
@@ -898,11 +902,17 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 			#partial switch cls {
 			case .Pair_Int:
 				// SysV returns a 16-byte integer-class aggregate in rax:rdx.
-				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_gp(.RAX), a = m_vreg_word(v, 0)})
-				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_gp(.RDX), a = m_vreg_word(v, 1)})
+				// One parallel group: the source pair may hold rax and rdx
+				// crossed.
+				s.mir.next_par += 1
+				par := s.mir.next_par
+				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_gp(.RAX), a = m_vreg_word(v, 0), par = par})
+				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_gp(.RDX), a = m_vreg_word(v, 1), par = par})
 			case .Pair_Float:
-				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM0), a = m_vreg_word(v, 0)})
-				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM1), a = m_vreg_word(v, 1)})
+				s.mir.next_par += 1
+				par := s.mir.next_par
+				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM0), a = m_vreg_word(v, 0), par = par})
+				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM1), a = m_vreg_word(v, 1), par = par})
 			case .Float:
 				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM0), a = m_vreg(v)})
 			case:

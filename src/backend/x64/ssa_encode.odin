@@ -234,6 +234,143 @@ enc_store_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
 	}
 }
 
+// --- Scratch clobbers ---
+//
+// Every register except rsp/rbp can be allocated (see ssa_regalloc), so an
+// encoding sequence must never clobber a value that is live around it. This
+// function reports the registers one instruction writes as scratch; the
+// allocator treats them as fixed clobbers over the instruction's position, so
+// no live value - operand or bystander - can sit in them there. Explicit
+// operands of the instruction (an ABI destination register, rax for a return)
+// are not scratch: they are written on purpose.
+
+@(private)
+mgp :: proc(regs: ..Reg) -> u16 {
+	m: u16
+	for r in regs {
+		m |= u16(1) << u16(r)
+	}
+	return m
+}
+
+@(private)
+mxmm :: proc(regs: ..Xmm) -> u16 {
+	m: u16
+	for x in regs {
+		m |= u16(1) << u16(x)
+	}
+	return m
+}
+
+@(private)
+MASK_ALL_GP :: u16(0xffff)
+
+@(private)
+m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
+	kind := types.Kind.Invalid
+	if tt != nil {
+		kind = types.kind_of(tt, inst.type)
+	}
+	is_float := kind == .F32 || kind == .F64
+	#partial switch inst.op {
+	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call:
+		// No scratch (call clobbers are handled as call-crossing values).
+	case .Cmp:
+		gp = mgp(.RAX, .RCX)
+	case .UCmp:
+		xmm = mxmm(.XMM0, .XMM1)
+	case .Test, .Setcc, .Setcc_F:
+		gp = mgp(.RAX)
+	case .Mov:
+		if is_float {
+			if inst.dst.kind == .XMM {
+				if inst.a.kind == .Imm {
+					gp = mgp(.RAX) // materialize the immediate bits
+				}
+			} else {
+				xmm = mxmm(.XMM0)
+				if inst.a.kind == .Imm {
+					gp = mgp(.RAX)
+				}
+			}
+		} else if inst.dst.kind != .GP {
+			gp = mgp(.RAX)
+		}
+	case .Mov_Imm:
+		gp = mgp(.RAX)
+		if is_float {
+			xmm = mxmm(.XMM0)
+		}
+	case .Lea:
+		if inst.dst.kind != .GP {
+			gp = mgp(.RAX)
+		}
+	case .Alloca, .Global_Addr, .Proc_Addr:
+		if inst.dst.kind != .GP {
+			gp = mgp(.RAX)
+		}
+	case .Add, .Sub, .IMul, .And, .Or, .Xor:
+		if inst.dst.kind == .GP {
+			gp = mgp(.RCX) // accumulator is the destination
+		} else {
+			gp = mgp(.RAX, .RCX)
+		}
+	case .Div, .Rem:
+		gp = mgp(.RAX, .RDX, .RCX)
+	case .Shl, .Shr, .Sar:
+		gp = mgp(.RAX, .RCX)
+	case .Neg, .Not:
+		gp = mgp(.RAX)
+	case .Elem_Ptr:
+		gp = mgp(.RAX, .RCX, .RDX)
+	case .FAdd, .FSub, .FMul, .FDiv:
+		if inst.dst.kind == .XMM {
+			xmm = mxmm(.XMM1)
+		} else {
+			xmm = mxmm(.XMM0, .XMM1)
+		}
+	case .FNeg:
+		xmm = mxmm(.XMM0)
+		gp = mgp(.RAX, .RCX)
+	case .Ext, .Trunc, .Normalize:
+		gp = mgp(.RAX)
+	case .Bitcast_Int_Float, .SIToFP, .UIToFP:
+		gp = mgp(.RAX)
+		xmm = mxmm(.XMM0)
+		if inst.op == .UIToFP && tt != nil && types.kind_of(tt, inst.type2) == .U64 {
+			gp = mgp(.RAX, .RCX, .RDX) // halve-and-double sequence
+		}
+	case .Bitcast_Float_Int, .FPToSI, .FPToUI:
+		gp = mgp(.RAX)
+		xmm = mxmm(.XMM0)
+	case .FPExt, .FPTrunc:
+		xmm = mxmm(.XMM0)
+	case .Load:
+		gp = mgp(.RAX)
+		if is_float {
+			xmm = mxmm(.XMM0)
+		}
+		if tt != nil && types.info_of(tt, inst.type).endian != 0 {
+			gp = MASK_ALL_GP
+		}
+	case .Store:
+		gp = mgp(.R10, .RAX)
+		if is_float {
+			xmm = mxmm(.XMM0)
+		}
+		if tt != nil && types.info_of(tt, inst.type).endian != 0 {
+			gp = MASK_ALL_GP
+		}
+	case .Store_Stack:
+		if is_float {
+			xmm = mxmm(.XMM0)
+		} else {
+			gp = mgp(.RAX)
+		}
+	}
+	return
+}
+
 // --- Whole-function encoding ---
 
 @(private)
@@ -358,19 +495,28 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 
 	case .Lea:
+		// Accumulate in the destination when it is a register: no scratch.
+		acc := Reg.RAX
+		if inst.dst.kind == .GP {
+			acc = Reg(u8(inst.dst.id))
+		}
 		if inst.a.kind == .Frame {
-			lea_r64_m64(e, .RAX, .RBP, -inst.a.disp)
+			lea_r64_m64(e, acc, .RBP, -inst.a.disp)
 		} else {
-			enc_load_gp(s, inst.a, .RAX)
+			enc_load_gp(s, inst.a, acc)
 		}
 		if inst.imm != 0 {
-			lea_r64_m64(e, .RAX, .RAX, i32(inst.imm))
+			lea_r64_m64(e, acc, acc, i32(inst.imm))
 		}
-		enc_store_gp(s, inst.dst, .RAX)
+		enc_store_gp(s, inst.dst, acc)
 
 	case .Alloca:
-		lea_r64_m64(e, .RAX, .RBP, -i32(inst.imm))
-		enc_store_gp(s, inst.dst, .RAX)
+		if inst.dst.kind == .GP {
+			lea_r64_m64(e, Reg(u8(inst.dst.id)), .RBP, -i32(inst.imm))
+		} else {
+			lea_r64_m64(e, .RAX, .RBP, -i32(inst.imm))
+			enc_store_gp(s, inst.dst, .RAX)
+		}
 
 	case .Add, .Sub, .And, .Or, .Xor, .IMul:
 		// Accumulate directly in the destination register when it is one
@@ -673,16 +819,24 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		if gi < 0 || s.m.global_offsets == nil || gi >= len(s.m.global_offsets) {
 			panic("ssa: global index out of range")
 		}
-		off := lea_rax_rip(e)
+		reg := Reg.RAX
+		if inst.dst.kind == .GP {
+			reg = Reg(u8(inst.dst.id))
+		}
+		off := lea_reg_rip(e, reg)
 		append(&s.m.relocations, elf.Relocation{
 			offset = u64(off), kind = .PC32, target = .Data, addend = i64(s.m.global_offsets[gi]) - 4,
 		})
-		enc_store_gp(s, inst.dst, .RAX)
+		enc_store_gp(s, inst.dst, reg)
 
 	case .Proc_Addr:
-		off := lea_rax_rip(e)
+		reg := Reg.RAX
+		if inst.dst.kind == .GP {
+			reg = Reg(u8(inst.dst.id))
+		}
+		off := lea_reg_rip(e, reg)
 		append(&s.m.proc_value_fixups, Call_Fixup{disp_offset = off, callee = int(inst.imm)})
-		enc_store_gp(s, inst.dst, .RAX)
+		enc_store_gp(s, inst.dst, reg)
 
 	case .Load:
 		enc_load_gp(s, inst.a, .RAX)

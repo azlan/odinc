@@ -249,6 +249,32 @@ vr_check_linear :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string
 	vr_check_positions(fn, alloc, errs)
 	vr_check_loc_overlap(fn, alloc, errs)
 
+	// No live value may sit in a register that an instruction in its range
+	// writes as scratch.
+	clobbers := ra_build_clobbers(fn)
+	defer ra_clobbers_destroy(&clobbers)
+	for seg in alloc.segs {
+		if seg.state != .Active {
+			continue
+		}
+		gp_mask, xmm_mask := ra_seg_clobber_mask(&clobbers, seg.start, seg.end)
+		if seg.loc.kind == .GP {
+			if gp_mask & (u16(1) << u16(seg.loc.reg)) != 0 {
+				vr_push(errs, "v%d lives in scratch register %v over [%d,%d)", seg.vreg, Reg(seg.loc.reg), seg.start, seg.end)
+			}
+			if seg.loc.reg2 != 0 && gp_mask & (u16(1) << u16(seg.loc.reg2)) != 0 {
+				vr_push(errs, "v%d lives in scratch register %v over [%d,%d)", seg.vreg, Reg(seg.loc.reg2), seg.start, seg.end)
+			}
+		} else if seg.loc.kind == .XMM {
+			if xmm_mask & (u16(1) << u16(seg.loc.reg)) != 0 {
+				vr_push(errs, "v%d lives in scratch register xmm%d over [%d,%d)", seg.vreg, seg.loc.reg, seg.start, seg.end)
+			}
+			if seg.loc.reg2 != 0 && xmm_mask & (u16(1) << u16(seg.loc.reg2)) != 0 {
+				vr_push(errs, "v%d lives in scratch register xmm%d over [%d,%d)", seg.vreg, seg.loc.reg2, seg.start, seg.end)
+			}
+		}
+	}
+
 	// Every spill slot must sit inside the frame below rbp.
 	for seg in alloc.segs {
 		if seg.state != .Spilled {
