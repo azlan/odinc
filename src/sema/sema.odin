@@ -634,10 +634,7 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 }
 
 @(private)
-type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
-	if len(name) > 10 && name[:10] == "__builtin$" {
-		return type_id_from_name(tt, name[10:])
-	}
+builtin_type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 	switch name {
 	case "int":
 		return types.INT, true
@@ -656,113 +653,137 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 	case "intptr":
 		return types.INT, true
 	case "c_va_list":
-		if vid := types.find_named(tt, "c_va_list"); vid != types.INVALID {
-			return vid, true
-		}
-		if vid2 := types.find_named(tt, "__builtin$c_va_list"); vid2 != types.INVALID {
-			return vid2, true
-		}
-		return types.RAWPTR, true
+if vid := types.find_named(tt, "c_va_list"); vid != types.INVALID {
+	return vid, true
+}
+if vid2 := types.find_named(tt, "__builtin$c_va_list"); vid2 != types.INVALID {
+	return vid2, true
+}
+return types.RAWPTR, true
 	case "short":
-		return types.I16, true
+return types.I16, true
 	case "ushort":
-		return types.U16, true
+return types.U16, true
 	case "long":
-		return types.I64, true
+return types.I64, true
 	case "ulong":
-		return types.U64, true
+return types.U64, true
 	case "longlong":
-		return types.I64, true
+return types.I64, true
 	case "ulonglong":
-		return types.U64, true
+return types.U64, true
 	case "uchar":
-		return types.U8, true
+return types.U8, true
 	case "schar":
-		return types.I8, true
+return types.I8, true
 	case "char":
-		return types.U8, true
+return types.U8, true
 	case "size_t":
-		return types.U64, true
+return types.U64, true
 	case "ssize_t":
-		return types.INT, true
+return types.INT, true
 	case "wchar_t":
-		return types.U32, true
+return types.U32, true
 	case "float":
-		return types.F32, true
+return types.F32, true
 	case "double":
-		return types.F64, true
+return types.F64, true
 	case "ptrdiff_t":
-		return types.INT, true
+return types.INT, true
 	case "intptr_t":
-		return types.INT, true
+return types.INT, true
 	case "uintptr_t":
-		return types.U64, true
+return types.U64, true
 	case "int8_t":
-		return types.I8, true
+return types.I8, true
 	case "uint8_t":
-		return types.U8, true
+return types.U8, true
 	case "int16_t":
-		return types.I16, true
+return types.I16, true
 	case "uint16_t":
-		return types.U16, true
+return types.U16, true
 	case "int32_t":
-		return types.I32, true
+return types.I32, true
 	case "uint32_t":
-		return types.U32, true
+return types.U32, true
 	case "int64_t":
-		return types.I64, true
+return types.I64, true
 	case "uint64_t":
-		return types.U64, true
+return types.U64, true
 	case "f16":
-		return types.F16, true
+return types.F16, true
 	case "string16":
-		return types.STRING16, true
+return types.STRING16, true
 	case "cstring16":
-		return types.CSTRING16, true
+return types.CSTRING16, true
 	case "complex32":
-		return types.COMPLEX32, true
+return types.COMPLEX32, true
 	case "quaternion64":
-		return types.QUAT64, true
+return types.QUAT64, true
 	case "quaternion128":
-		return types.QUAT128, true
+return types.QUAT128, true
 	case "quaternion256":
-		return types.QUAT256, true
+return types.QUAT256, true
 	case "u8", "byte":
-		return types.U8, true
+return types.U8, true
 	case "u16":
-		return types.U16, true
+return types.U16, true
 	case "u32":
-		return types.U32, true
+return types.U32, true
 	case "u64", "uint", "uintptr":
-		return types.U64, true
+return types.U64, true
 	case "rune":
-		return types.RUNE, true
+return types.RUNE, true
 	case "f32":
-		return types.F32, true
+return types.F32, true
 	case "f64":
-		return types.F64, true
+return types.F64, true
 	case "complex64":
-		return types.COMPLEX64, true
+return types.COMPLEX64, true
 	case "complex128":
-		return types.COMPLEX128, true
+return types.COMPLEX128, true
 	case "typeid":
-		return types.TYPEID, true
+return types.TYPEID, true
 	case "any":
-		return types.ANY, true
+return types.ANY, true
 	case "rawptr":
-		return types.RAWPTR, true
+return types.RAWPTR, true
 	case "context", "Context":
-		return types.CONTEXT, true
+return types.CONTEXT, true
 	case "bool":
-		return types.BOOL, true
+return types.BOOL, true
 	case "cstring":
-		return types.CSTRING, true
+return types.CSTRING, true
 	case "string":
-		return types.STRING, true
+return types.STRING, true
 	case "Source_Code_Location":
-		return types.CALLER_LOCATION, true
+return types.CALLER_LOCATION, true
 	case "never", "nil":
-		return types.VOID, true
+return types.VOID, true
+	}
+	return types.INVALID, false
+}
+
+type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
+	if len(name) > 10 && name[:10] == "__builtin$" {
+		return type_id_from_name(tt, name[10:])
+	}
+	// The builtin-name switch below only has plain, short labels. Most calls
+	// pass mangled names (long, with '$'), which can never match: skip the
+	// whole comparison chain for those.
+	if len(name) <= 24 {
+		has_marker := false
+		for ci in 0 ..< len(name) {
+			if name[ci] == '$' || name[ci] == '.' {
+				has_marker = true
+				break
+			}
+		}
+		if !has_marker {
+			if id, ok := builtin_type_id_from_name(tt, name); ok {
+				return id, true
+			}
+		}
 	}
 	if sid, sok := types.lookup_subst(tt, name); sok {
 		return sid, true
@@ -788,10 +809,6 @@ type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
 				return tid, true
 			}
 		}
-	}
-	id := types.find_named(tt, name)
-	if id != types.INVALID {
-		return id, true
 	}
 	if len(name) > 0 && name[len(name) - 1] >= '0' && name[len(name) - 1] <= '9' {
 		// SIMD alias names like u32x4, f64x2, i8x16 (possibly mangled).
