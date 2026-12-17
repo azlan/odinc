@@ -350,20 +350,48 @@ digit_value :: #force_inline proc(c: u8) -> (value: u64, ok: bool) #no_bounds_ch
 }
 
 @(private)
+TRIVIA_CLASS := [256]u8{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 1, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+}
+
+@(private)
 skip_trivia :: #force_inline proc(l: ^Lexer) #no_bounds_check {
 	text := l.file.text
-	for l.pos < len(text) {
-		c := text[l.pos]
-		if c == ' ' || c == '\t' || c == '\r' {
-			l.pos += 1
-			continue
+	n := len(text)
+	for {
+		// Tight whitespace run: one table load and test per byte.
+		p := l.pos
+		for p < n {
+			cl := TRIVIA_CLASS[text[p]]
+			if cl == 0 {
+				break
+			}
+			if cl == 2 {
+				l.line += 1
+			}
+			p += 1
 		}
-		if c == '\n' {
-			l.line += 1
-			l.pos += 1
-			continue
+		l.pos = p
+		if p >= n {
+			return
 		}
-		if c == '#' && l.pos + 1 < len(text) && text[l.pos + 1] == '+' {
+		c := text[p]
+		if c == '#' && p + 1 < n && text[p + 1] == '+' {
 			line_start_file := l.pos
 			l.pos += 2
 			for l.pos < len(text) && text[l.pos] != '\n' {
@@ -408,18 +436,19 @@ skip_trivia :: #force_inline proc(l: ^Lexer) #no_bounds_check {
 			}
 			continue
 		}
-		if c == '\\' && l.pos + 1 < len(text) && (text[l.pos + 1] == '\n' || text[l.pos + 1] == '\r') {
-			l.pos += 1
+		if c == '\\' && p + 1 < n && (text[p + 1] == '\n' || text[p + 1] == '\r') {
+			l.pos = p + 1
 			continue
 		}
-		if c == '/' && l.pos + 1 < len(text) && text[l.pos + 1] == '/' {
-			l.pos += 2
-			for l.pos < len(text) && text[l.pos] != '\n' {
-				l.pos += 1
+		if c == '/' && p + 1 < n && text[p + 1] == '/' {
+			q := p + 2
+			for q < n && text[q] != '\n' {
+				q += 1
 			}
+			l.pos = q
 			continue
 		}
-		if c == '/' && l.pos + 1 < len(text) && text[l.pos + 1] == '*' {
+		if c == '/' && p + 1 < n && text[p + 1] == '*' {
 			start := l.pos
 			base := uintptr(raw_data(text))
 			n := len(text)
@@ -463,7 +492,7 @@ skip_trivia :: #force_inline proc(l: ^Lexer) #no_bounds_check {
 			}
 			continue
 		}
-		break
+		return
 	}
 }
 
