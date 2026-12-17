@@ -3188,7 +3188,7 @@ parse_enum_decl :: proc(p: ^Parser, file: ^source.File) -> (ed: ast.Enum_Decl, o
 }
 
 @(private)
-token_at :: proc(p: ^Parser, index: int) -> lexer.Token {
+token_at :: proc(p: ^Parser, index: int) -> lexer.Token #no_bounds_check {
 	if index >= len(p.tokens) {
 		return p.tokens[len(p.tokens) - 1]
 	}
@@ -3196,7 +3196,7 @@ token_at :: proc(p: ^Parser, index: int) -> lexer.Token {
 }
 
 @(private)
-scan_matching :: proc(p: ^Parser, start: int, open_kind, close_kind: lexer.Token_Kind) -> int {
+scan_matching :: proc(p: ^Parser, start: int, open_kind, close_kind: lexer.Token_Kind) -> int #no_bounds_check {
 	depth := 0
 	for i := start; i < len(p.tokens); i += 1 {
 		k := p.tokens[i].kind

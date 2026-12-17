@@ -604,7 +604,7 @@ find_const :: proc(env: ^Const_Env, name: string) -> int {
 // consts that share one (parser-mangled) name. Pick the nearest
 // preceding declaration; fall back to the first entry.
 @(private)
-find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int {
+find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds_check {
 	// Names without the parser's "$nested" disambiguation marker are
 	// unique in the env, so the index map hit is definitive.
 	if env.entry_index != nil && !strings.contains(name, "$nested") {

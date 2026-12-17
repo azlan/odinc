@@ -2016,7 +2016,7 @@ register_symbol_scoped :: proc(ctx: ^Load_Context, pkg_index: int, orig: string,
 }
 
 @(private)
-symbol_lookup :: proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (string, bool) {
+symbol_lookup :: proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (string, bool) #no_bounds_check {
 	if name == "_" {
 		return "", false
 	}
@@ -2997,7 +2997,7 @@ rewrite_all_files :: proc(ctx: ^Load_Context) {
 }
 
 @(private)
-merge_into_main :: proc(ctx: ^Load_Context) {
+merge_into_main :: proc(ctx: ^Load_Context) #no_bounds_check {
 	if len(ctx.missing_member_positions) > 0 {
 		ctx.main_file.missing_member_nodes = ctx.missing_member_positions[:]
 		ctx.missing_member_positions = nil
