@@ -211,6 +211,21 @@ is_terminator :: proc(kind: Inst_Kind) -> bool {
 	return false
 }
 
+// is_block_operand reports whether operand `arg_index` of `inst` is a block
+// target (stored as Value_ID(block)) rather than a value. Passes that rewrite
+// value operands must skip these.
+is_block_operand :: proc(inst: ^Inst, arg_index: int) -> bool {
+	#partial switch inst.kind {
+	case .Br:
+		return arg_index == 0
+	case .Cond_Br:
+		return arg_index >= 1
+	case .Switch:
+		return arg_index >= 1
+	}
+	return false
+}
+
 function_init :: proc(fn: ^Function, name: string) {
 	fn.name = name
 	fn.arena = arena.make()

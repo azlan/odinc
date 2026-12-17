@@ -283,19 +283,6 @@ check_stored_edges :: proc(errs: ^[dynamic]string, fn: ^Function, edges: []Cfg_E
 	}
 }
 
-@(private)
-is_block_operand :: proc(inst: ^Inst, arg_index: int) -> bool {
-	#partial switch inst.kind {
-	case .Br:
-		return arg_index == 0
-	case .Cond_Br:
-		return arg_index >= 1
-	case .Switch:
-		return arg_index >= 1
-	}
-	return false
-}
-
 // def_block_of maps a value to the block containing its definition.
 @(private)
 def_block_of :: proc(fn: ^Function, inst_block: []Block_ID, v: Value) -> Block_ID {
