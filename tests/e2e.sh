@@ -7417,6 +7417,44 @@ main :: proc() {
 	fmt.println(conj(q))
 }'
 
+# ^Struct -> ^#subtype-field coercion must load the field (like the value
+# coercion), for both zero and non-zero field offsets. The chan case is the
+# original bug: chan.close(&handle) operated on the handle struct itself.
+build_and_run subtype_pointer_coercion 0 'package main
+import "core:sync/chan"
+
+Inner :: struct {
+	v: int,
+}
+
+S :: struct {
+	x: int,
+	#subtype p: ^Inner,
+}
+
+Zero :: struct {
+	#subtype p: ^Inner,
+	y: int,
+}
+
+main :: proc() -> int {
+	inner := Inner{v = 1234}
+	s := S{x = 42, p = &inner}
+	q: ^Inner = &s
+	if q != s.p || q.v != 1234 { return 1 }
+
+	z := Zero{p = &inner, y = 7}
+	qz: ^Inner = &z
+	if qz != z.p || qz.v != 1234 { return 2 }
+
+	c, err := chan.create(chan.Chan(int), 1, context.allocator)
+	if err != nil { return 3 }
+	defer chan.destroy(c)
+	if !chan.close(&c) { return 4 }
+	if chan.close(c) { return 5 }
+	return 0
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

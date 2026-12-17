@@ -14103,7 +14103,9 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 	}
 	// #subtype pointer coercion: ^Struct -> ^Field where the struct has a
-	// single #subtype field of the destination type.
+	// single #subtype field of the destination type. The result is the *value*
+	// of that field (loaded through the pointer), not the address of the
+	// struct: `&s` converts to `s.p`, exactly like the value coercion above.
 	{
 		src_st_p := expr.type
 		for types.is_distinct(&c.program.types, src_st_p) {
@@ -14117,21 +14119,12 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 						saved_p := expr^
 						inner_p := new_expr(c)
 						inner_p^ = saved_p
-						if fld_p.offset == 0 {
-							expr.type = want
-						} else {
-							off_node_p := new_expr(c)
-							off_node_p.kind = .Int_Literal
-							off_node_p.type = types.INT
-							off_node_p.pos = expr.pos
-							off_node_p.int_value = u64(i64(fld_p.offset))
-							expr.kind = .Binary
-							expr.binary_op = .Add
-							expr.left = inner_p
-							expr.right = off_node_p
-							expr.args = nil
-							expr.type = want
-						}
+						expr.kind = .Field
+						expr.type = want
+						expr.left = inner_p
+						expr.right = nil
+						expr.args = nil
+						expr.field_offset = fld_p.offset
 						return true
 					}
 				}
