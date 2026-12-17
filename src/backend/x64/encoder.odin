@@ -165,6 +165,22 @@ neg_r64  :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 3, reg) }
 idiv_r64 :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 7, reg) }
 div_r64  :: proc(e: ^Emitter, reg: Reg) { emit_group3_b64(e, 6, reg) }
 
+// adc r64, imm32
+adc_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_alu_r64_imm32(e, 2, dst, imm)
+}
+
+// sbb r64, imm32
+sbb_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_alu_r64_imm32(e, 3, dst, imm)
+}
+
+// rcl r64, 1
+rcl_r64_1 :: proc(e: ^Emitter, reg: Reg) {
+	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)
+	append(&e.code, 0xD1, 0xC0 | (2 << 3) | (u8(reg) & 0x07))
+}
+
 // shl r64, imm8
 shl_r64_imm8 :: proc(e: ^Emitter, reg: Reg, count: u8) {
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)

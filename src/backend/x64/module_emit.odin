@@ -2906,7 +2906,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(nil_temp))
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Slice_Expr, .Len, .To_CString, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave, .Matrix_Transpose, .Matrix_Hadamard, .Matrix_Outer:
+	     .Slice_Expr, .Len, .To_CString, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave, .Matrix_Transpose, .Matrix_Hadamard, .Matrix_Outer, .Fixed_Point:
 		unreachable()
 	}
 }
@@ -11718,10 +11718,510 @@ emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Wide integer helpers for the fixed-point intrinsics.
+//
+// fixed_point_mul/div are defined at twice the operand width, so a 128-bit
+// operand needs a 256-bit intermediate. Values are kept in stack slots as
+// little-endian arrays of 64-bit limbs; RAX:RDX remains the normal expression
+// result convention at the boundaries.
+// ---------------------------------------------------------------------------
+
+@(private)
+wide_is_signed :: proc(kind: types.Kind) -> bool {
+	return kind == .Int || kind == .I8 || kind == .I16 || kind == .I32 || kind == .I64 || kind == .I128
+}
+
+// Store the value currently in RAX:RDX into a 4-limb slot, sign- or
+// zero-extending it to 256 bits.
+@(private)
+emit_wide_store_extended :: proc(p: ^Proc_Builder, slot: int, kind: types.Kind) {
+	e := &p.m.e
+	signed := wide_is_signed(kind)
+	emit_normalize_rax(e, kind)
+	if kind != .I128 && kind != .U128 {
+		if signed {
+			mov_r64_r64(e, .RDX, .RAX)
+			sar_r64_imm8(e, .RDX, 63)
+		} else {
+			xor_r32_r32(e, .RDX, .RDX)
+		}
+	}
+	mov_m64_r64(e, .RBP, -i32(slot), .RAX)
+	mov_m64_r64(e, .RBP, -i32(slot) + 8, .RDX)
+	if signed {
+		mov_r64_r64(e, .RAX, .RDX)
+		sar_r64_imm8(e, .RAX, 63)
+	} else {
+		xor_r32_r32(e, .RAX, .RAX)
+	}
+	mov_m64_r64(e, .RBP, -i32(slot) + 16, .RAX)
+	mov_m64_r64(e, .RBP, -i32(slot) + 24, .RAX)
+}
+
+@(private)
+emit_wide_copy :: proc(p: ^Proc_Builder, dst, src: int, nlimbs: int) {
+	e := &p.m.e
+	for k in 0 ..< nlimbs {
+		mov_r64_m64(e, .RAX, .RBP, -i32(src) + i32(8*k))
+		mov_m64_r64(e, .RBP, -i32(dst) + i32(8*k), .RAX)
+	}
+}
+
+@(private)
+emit_wide_zero :: proc(p: ^Proc_Builder, slot: int, nlimbs: int) {
+	e := &p.m.e
+	xor_r32_r32(e, .RAX, .RAX)
+	for k in 0 ..< nlimbs {
+		mov_m64_r64(e, .RBP, -i32(slot) + i32(8*k), .RAX)
+	}
+}
+
+@(private)
+emit_wide_store_const :: proc(p: ^Proc_Builder, slot: int, limbs: [4]u64) {
+	e := &p.m.e
+	for k in 0 ..< 4 {
+		mov_r64_imm64(e, .RAX, limbs[k])
+		mov_m64_r64(e, .RBP, -i32(slot) + i32(8*k), .RAX)
+	}
+}
+
+// out[0..3] = a[0..1] * b[0..1] (the exact 256-bit product of 128-bit values).
+@(private)
+emit_wide_mul_128 :: proc(p: ^Proc_Builder, a, b, out: int, signed: bool) {
+	e := &p.m.e
+	xor_r32_r32(e, .R9, .R9)
+	// i = 0
+	mov_r64_m64(e, .RAX, .RBP, -i32(a))
+	mov_r64_m64(e, .RCX, .RBP, -i32(b))
+	mul_r64(e, .RCX)
+	mov_m64_r64(e, .RBP, -i32(out), .RAX)
+	mov_r64_r64(e, .R8, .RDX)
+	// i = 0, j = 1
+	mov_r64_m64(e, .RAX, .RBP, -i32(a))
+	mov_r64_m64(e, .RCX, .RBP, -i32(b) + 8)
+	mul_r64(e, .RCX)
+	add_r64_r64(e, .RAX, .R8)
+	adc_r64_r64(e, .RDX, .R9)
+	mov_m64_r64(e, .RBP, -i32(out) + 8, .RAX)
+	mov_r64_r64(e, .R8, .RDX)
+	mov_m64_r64(e, .RBP, -i32(out) + 16, .R8)
+	// i = 1, j = 0 (the carry chain restarts for each row)
+	mov_r64_m64(e, .RAX, .RBP, -i32(a) + 8)
+	mov_r64_m64(e, .RCX, .RBP, -i32(b))
+	mul_r64(e, .RCX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(out) + 8)
+	add_r64_r64(e, .RAX, .RCX)
+	adc_r64_r64(e, .RDX, .R9)
+	mov_m64_r64(e, .RBP, -i32(out) + 8, .RAX)
+	mov_r64_r64(e, .R8, .RDX)
+	// i = 1, j = 1
+	mov_r64_m64(e, .RAX, .RBP, -i32(a) + 8)
+	mov_r64_m64(e, .RCX, .RBP, -i32(b) + 8)
+	mul_r64(e, .RCX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(out) + 16)
+	add_r64_r64(e, .RAX, .RCX)
+	adc_r64_r64(e, .RDX, .R9)
+	add_r64_r64(e, .RAX, .R8)
+	adc_r64_r64(e, .RDX, .R9)
+	mov_m64_r64(e, .RBP, -i32(out) + 16, .RAX)
+	mov_m64_r64(e, .RBP, -i32(out) + 24, .RDX)
+	// The operands above are 128-bit patterns, but the intrinsic operates on
+	// their signed 256-bit two's-complement extensions: a negative operand A
+	// is really A - 2^128, so the high half of the product loses B.
+	if signed {
+		emit_wide_mul_sign_fix(p, a, b, out)
+		emit_wide_mul_sign_fix(p, b, a, out)
+	}
+}
+
+@(private)
+emit_wide_mul_sign_fix :: proc(p: ^Proc_Builder, operand, other, out: int) {
+	e := &p.m.e
+	mov_r64_m64(e, .RAX, .RBP, -i32(operand) + 8)
+	skip_l := new_label(p)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .NS, skip_l)
+	mov_r64_m64(e, .RAX, .RBP, -i32(out) + 16)
+	mov_r64_m64(e, .RCX, .RBP, -i32(other))
+	sub_r64_r64(e, .RAX, .RCX)
+	mov_m64_r64(e, .RBP, -i32(out) + 16, .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(out) + 24)
+	mov_r64_m64(e, .RCX, .RBP, -i32(other) + 8)
+	sbb_r64_r64(e, .RAX, .RCX)
+	mov_m64_r64(e, .RBP, -i32(out) + 24, .RAX)
+	bind_label(p, skip_l)
+}
+
+// Shift a 4-limb slot right by a constant count (in place).
+@(private)
+emit_wide_shr_const :: proc(p: ^Proc_Builder, slot: int, shift: int, arithmetic: bool) {
+	e := &p.m.e
+	if shift <= 0 {
+		return
+	}
+	if shift >= 256 {
+		mov_r64_m64(e, .RAX, .RBP, -i32(slot) + 24)
+		if arithmetic {
+			sar_r64_imm8(e, .RAX, 63)
+		} else {
+			xor_r32_r32(e, .RAX, .RAX)
+		}
+		for k in 0 ..< 4 {
+			mov_m64_r64(e, .RBP, -i32(slot) + i32(8*k), .RAX)
+		}
+		return
+	}
+	if arithmetic {
+		mov_r64_m64(e, .R11, .RBP, -i32(slot) + 24)
+		sar_r64_imm8(e, .R11, 63)
+	}
+	ls := shift / 64
+	bs := shift % 64
+	for k in 0 ..< 4 {
+		src := k + ls
+		if src > 3 {
+			if arithmetic {
+				mov_m64_r64(e, .RBP, -i32(slot) + i32(8*k), .R11)
+			} else {
+				xor_r32_r32(e, .RAX, .RAX)
+				mov_m64_r64(e, .RBP, -i32(slot) + i32(8*k), .RAX)
+			}
+			continue
+		}
+		mov_r64_m64(e, .RAX, .RBP, -i32(slot) + i32(8*src))
+		if bs > 0 {
+			shr_r64_imm8(e, .RAX, u8(bs))
+			if src + 1 <= 3 {
+				mov_r64_m64(e, .RCX, .RBP, -i32(slot) + i32(8*(src+1)))
+			} else if arithmetic {
+				mov_r64_r64(e, .RCX, .R11)
+			} else {
+				xor_r32_r32(e, .RCX, .RCX)
+			}
+			shl_r64_imm8(e, .RCX, u8(64 - bs))
+			or_r64_r64(e, .RAX, .RCX)
+		}
+		mov_m64_r64(e, .RBP, -i32(slot) + i32(8*k), .RAX)
+	}
+}
+
+// Shift a 4-limb slot left by a constant count (in place).
+@(private)
+emit_wide_shl_const :: proc(p: ^Proc_Builder, slot: int, shift: int) {
+	e := &p.m.e
+	if shift <= 0 {
+		return
+	}
+	if shift >= 256 {
+		emit_wide_zero(p, slot, 4)
+		return
+	}
+	ls := shift / 64
+	bs := shift % 64
+	for k_rev in 0 ..< 4 {
+		k := 3 - k_rev
+		src := k - ls
+		if src < 0 {
+			xor_r32_r32(e, .RAX, .RAX)
+		} else {
+			mov_r64_m64(e, .RAX, .RBP, -i32(slot) + i32(8*src))
+			if bs > 0 {
+				shl_r64_imm8(e, .RAX, u8(bs))
+				if src - 1 >= 0 {
+					mov_r64_m64(e, .RCX, .RBP, -i32(slot) + i32(8*(src-1)))
+					shr_r64_imm8(e, .RCX, u8(64 - bs))
+					or_r64_r64(e, .RAX, .RCX)
+				}
+			}
+		}
+		mov_m64_r64(e, .RBP, -i32(slot) + i32(8*k), .RAX)
+	}
+}
+
+// Two's complement negation of a multi-limb slot (in place).
+@(private)
+emit_wide_neg_slot :: proc(p: ^Proc_Builder, slot: int, nlimbs: int) {
+	e := &p.m.e
+	mov_r32_imm32(e, .R9, 1)
+	for k in 0 ..< nlimbs {
+		mov_r64_m64(e, .RAX, .RBP, -i32(slot) + i32(8*k))
+		not_r64(e, .RAX)
+		add_r64_r64(e, .RAX, .R9)
+		mov_m64_r64(e, .RBP, -i32(slot) + i32(8*k), .RAX)
+		mov_r32_imm32(e, .R9, 0)
+		adc_r64_r64(e, .R9, .R9)
+	}
+}
+
+// Add one to a multi-limb slot (in place).
+@(private)
+emit_wide_add_one :: proc(p: ^Proc_Builder, slot: int, nlimbs: int) {
+	e := &p.m.e
+	mov_r64_m64(e, .RAX, .RBP, -i32(slot))
+	add_r64_imm32(e, .RAX, 1)
+	mov_m64_r64(e, .RBP, -i32(slot), .RAX)
+	for k in 1 ..< nlimbs {
+		mov_r64_m64(e, .RAX, .RBP, -i32(slot) + i32(8*k))
+		adc_r64_imm32(e, .RAX, 0)
+		mov_m64_r64(e, .RBP, -i32(slot) + i32(8*k), .RAX)
+	}
+}
+
+// Branch to less_l/greater_l when the 4-limb slot compares below/above a
+// constant; falls through on equality.
+@(private)
+emit_wide_cmp_const :: proc(p: ^Proc_Builder, slot: int, limbs: [4]u64, signed: bool, less_l, greater_l: int) {
+	e := &p.m.e
+	for k_rev in 0 ..< 4 {
+		k := 3 - k_rev
+		mov_r64_m64(e, .RAX, .RBP, -i32(slot) + i32(8*k))
+		mov_r64_imm64(e, .RCX, limbs[k])
+		cmp_r64_r64(e, .RAX, .RCX)
+		if signed && k == 3 {
+			emit_jcc(p, .L, less_l)
+			emit_jcc(p, .G, greater_l)
+		} else {
+			emit_jcc(p, .B, less_l)
+			emit_jcc(p, .A, greater_l)
+		}
+	}
+}
+
+@(private)
+wide_kind_bounds :: proc(tt: ^types.Table, type_id: types.ID) -> (max4, min4: [4]u64) {
+	kind := types.kind_of(tt, type_id)
+	w := int(types.integer_size(tt, type_id)) * 8
+	if wide_is_signed(kind) {
+		maxv: u128
+		if w >= 128 {
+			maxv = (u128(1) << 127) - 1
+		} else {
+			maxv = (u128(1) << uint(w-1)) - 1
+		}
+		minmag: u128
+		if w >= 128 {
+			minmag = u128(1) << 127
+		} else {
+			minmag = u128(1) << uint(w-1)
+		}
+		// Two's complement of the magnitude in the low 128 bits, sign in the rest.
+		minbits := 0 - minmag
+		max4 = [4]u64{u64(maxv), u64(maxv >> 64), 0, 0}
+		min4 = [4]u64{u64(minbits), u64(minbits >> 64), ~u64(0), ~u64(0)}
+	} else {
+		maxv: u128
+		if w >= 128 {
+			maxv = ~u128(0)
+		} else {
+			maxv = (u128(1) << uint(w)) - 1
+		}
+		max4 = [4]u64{u64(maxv), u64(maxv >> 64), 0, 0}
+		min4 = [4]u64{0, 0, 0, 0}
+	}
+	return
+}
+
+// Clamp a 4-limb slot (two's complement) to the value range of `type_id`.
+@(private)
+emit_wide_saturate :: proc(p: ^Proc_Builder, slot: int, type_id: types.ID) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	kind := types.kind_of(tt, type_id)
+	signed := wide_is_signed(kind)
+	max4, min4 := wide_kind_bounds(tt, type_id)
+	above_l := new_label(p)
+	below_l := new_label(p)
+	cmp_min_l := new_label(p)
+	done_l := new_label(p)
+	emit_wide_cmp_const(p, slot, max4, signed, cmp_min_l, above_l)
+	emit_jmp(p, done_l)
+	bind_label(p, cmp_min_l)
+	emit_wide_cmp_const(p, slot, min4, signed, below_l, done_l)
+	emit_jmp(p, done_l)
+	bind_label(p, above_l)
+	emit_wide_store_const(p, slot, max4)
+	emit_jmp(p, done_l)
+	bind_label(p, below_l)
+	emit_wide_store_const(p, slot, min4)
+	bind_label(p, done_l)
+}
+
+// Leave a 4-limb slot in the normal integer result registers (RAX:RDX for
+// 128-bit results, normalized RAX otherwise).
+@(private)
+emit_wide_to_result :: proc(p: ^Proc_Builder, slot: int, kind: types.Kind) {
+	e := &p.m.e
+	mov_r64_m64(e, .RAX, .RBP, -i32(slot))
+	if kind == .I128 || kind == .U128 {
+		mov_r64_m64(e, .RDX, .RBP, -i32(slot) + 8)
+	} else {
+		emit_normalize_rax(e, kind)
+	}
+}
+
+@(private)
+emit_fixed_point :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	kind := types.kind_of(tt, expr.type)
+	signed := wide_is_signed(kind)
+	is_div := (expr.or_index & 1) != 0
+	is_sat := (expr.or_index & 2) != 0
+	scale := int(expr.int_value)
+
+	a_slot := alloc_temp(p, 32)
+	b_slot := alloc_temp(p, 32)
+	w_slot := alloc_temp(p, 32)
+	q_slot := alloc_temp(p, 32)
+	r_slot := alloc_temp(p, 16)
+
+	emit_expr(p, expr.left)
+	emit_wide_store_extended(p, a_slot, kind)
+	emit_expr(p, expr.right)
+	emit_wide_store_extended(p, b_slot, kind)
+
+	if !is_div {
+		emit_wide_mul_128(p, a_slot, b_slot, w_slot, signed)
+		emit_wide_shr_const(p, w_slot, scale, signed)
+		if is_sat {
+			emit_wide_saturate(p, w_slot, expr.type)
+		}
+		emit_wide_to_result(p, w_slot, kind)
+		return
+	}
+
+	neg_slots := [2]int{alloc_temp(p, 8), alloc_temp(p, 8)}
+	neg_a := neg_slots[0]
+	neg_b := neg_slots[1]
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(neg_a), .RAX)
+	mov_m64_r64(e, .RBP, -i32(neg_b), .RAX)
+	if signed {
+		for operand, oi in ([2]int{a_slot, b_slot}) {
+			mov_r64_m64(e, .RAX, .RBP, -i32(operand) + 24)
+			shr_r64_imm8(e, .RAX, 63)
+			mov_m64_r64(e, .RBP, -i32(neg_slots[oi]), .RAX)
+			skip_l := new_label(p)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, skip_l)
+			emit_wide_neg_slot(p, operand, 4)
+			bind_label(p, skip_l)
+		}
+	}
+	// Numerator N = |a| << scale, divisor D = |b| (two limbs).
+	emit_wide_copy(p, w_slot, a_slot, 4)
+	emit_wide_shl_const(p, w_slot, scale)
+	emit_wide_zero(p, q_slot, 4)
+
+	// Division by zero faults like the hardware divide does.
+	mov_r64_m64(e, .RAX, .RBP, -i32(b_slot))
+	mov_r64_m64(e, .RCX, .RBP, -i32(b_slot) + 8)
+	or_r64_r64(e, .RAX, .RCX)
+	div_ok_l := new_label(p)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .NE, div_ok_l)
+	xor_r32_r32(e, .RDX, .RDX)
+	xor_r32_r32(e, .RCX, .RCX)
+	div_r64(e, .RCX)
+	bind_label(p, div_ok_l)
+
+	// Restoring division, one bit at a time: N (4 limbs) in RBX,R13,R14,R15,
+	// remainder R (129 bits) in R8,R9,R10, quotient Q in memory.
+	mov_r64_m64(e, .RBX, .RBP, -i32(w_slot))
+	mov_r64_m64(e, .R13, .RBP, -i32(w_slot) + 8)
+	mov_r64_m64(e, .R14, .RBP, -i32(w_slot) + 16)
+	mov_r64_m64(e, .R15, .RBP, -i32(w_slot) + 24)
+	xor_r32_r32(e, .R8, .R8)
+	xor_r32_r32(e, .R9, .R9)
+	xor_r32_r32(e, .R10, .R10)
+	mov_r32_imm32(e, .R11, 256)
+	loop_l := new_label(p)
+	do_sub_l := new_label(p)
+	no_sub_l := new_label(p)
+	shift_q_l := new_label(p)
+	bind_label(p, loop_l)
+	// N <<= 1; the top bit shifts into the remainder.
+	shl_r64_imm8(e, .RBX, 1)
+	rcl_r64_1(e, .R13)
+	rcl_r64_1(e, .R14)
+	rcl_r64_1(e, .R15)
+	// R = R << 1 | bit.
+	rcl_r64_1(e, .R8)
+	rcl_r64_1(e, .R9)
+	rcl_r64_1(e, .R10)
+	// if R >= D: R -= D, qbit = 1.
+	test_r64_r64(e, .R10, .R10)
+	emit_jcc(p, .NE, do_sub_l)
+	mov_r64_m64(e, .RCX, .RBP, -i32(b_slot) + 8)
+	cmp_r64_r64(e, .R9, .RCX)
+	emit_jcc(p, .A, do_sub_l)
+	emit_jcc(p, .B, no_sub_l)
+	mov_r64_m64(e, .RCX, .RBP, -i32(b_slot))
+	cmp_r64_r64(e, .R8, .RCX)
+	emit_jcc(p, .B, no_sub_l)
+	bind_label(p, do_sub_l)
+	mov_r64_m64(e, .RCX, .RBP, -i32(b_slot))
+	sub_r64_r64(e, .R8, .RCX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(b_slot) + 8)
+	sbb_r64_r64(e, .R9, .RCX)
+	sbb_r64_imm32(e, .R10, 0)
+	mov_r32_imm32(e, .RCX, 1)
+	emit_jmp(p, shift_q_l)
+	bind_label(p, no_sub_l)
+	xor_r32_r32(e, .RCX, .RCX)
+	bind_label(p, shift_q_l)
+	// Q = Q << 1 | qbit.
+	shr_r64_imm8(e, .RCX, 1)
+	for k in 0 ..< 4 {
+		mov_r64_m64(e, .RAX, .RBP, -i32(q_slot) + i32(8*k))
+		rcl_r64_1(e, .RAX)
+		mov_m64_r64(e, .RBP, -i32(q_slot) + i32(8*k), .RAX)
+	}
+	sub_r64_imm32(e, .R11, 1)
+	emit_jcc(p, .NE, loop_l)
+	mov_m64_r64(e, .RBP, -i32(r_slot), .R8)
+	mov_m64_r64(e, .RBP, -i32(r_slot) + 8, .R9)
+
+	// Floored quotient: truncation rounds up, one less when inexact and the
+	// signs differ.
+	no_corr_l := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(r_slot))
+	mov_r64_m64(e, .RCX, .RBP, -i32(r_slot) + 8)
+	or_r64_r64(e, .RAX, .RCX)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, no_corr_l)
+	mov_r64_m64(e, .RAX, .RBP, -i32(neg_a))
+	mov_r64_m64(e, .RCX, .RBP, -i32(neg_b))
+	xor_r64_r64(e, .RAX, .RCX)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, no_corr_l)
+	emit_wide_add_one(p, q_slot, 4)
+	bind_label(p, no_corr_l)
+
+	// Apply the quotient sign.
+	pos_l := new_label(p)
+	mov_r64_m64(e, .RAX, .RBP, -i32(neg_a))
+	mov_r64_m64(e, .RCX, .RBP, -i32(neg_b))
+	xor_r64_r64(e, .RAX, .RCX)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, pos_l)
+	emit_wide_neg_slot(p, q_slot, 4)
+	bind_label(p, pos_l)
+
+	if is_sat {
+		emit_wide_saturate(p, q_slot, expr.type)
+	}
+	emit_wide_to_result(p, q_slot, kind)
+}
+
 @(private)
 emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	switch expr.kind {
+	case .Fixed_Point:
+		emit_fixed_point(p, expr)
+
 	case .Int_Literal:
 		if expr.int_value == 0 {
 			xor_r32_r32(e, .RAX, .RAX)

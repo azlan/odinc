@@ -22318,6 +22318,58 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out
 		}
+		if callee_index < 0 && (call_cb == "fixed_point_mul" || call_cb == "fixed_point_div" || call_cb == "fixed_point_mul_sat" || call_cb == "fixed_point_div_sat") {
+			if len(e.args) != 3 {
+				diag.add(c.diags, e.pos, "'%s' expects exactly 3 arguments, got %d", e.name, len(e.args))
+				return nil
+			}
+			lhs_fp := check_expr(c, e.args[0], false)
+			if lhs_fp == nil {
+				return nil
+			}
+			if !types.is_integer(&c.program.types, lhs_fp.type) {
+				diag.add(c.diags, e.args[0].pos, "'%s' requires integer operands, got %s", e.name, type_name(&c.program.types, lhs_fp.type))
+				return nil
+			}
+			rhs_fp := check_expr(c, e.args[1], false)
+			if rhs_fp == nil {
+				return nil
+			}
+			if !coerce_expr(c, rhs_fp, lhs_fp.type) {
+				diag.add(c.diags, e.args[1].pos, "'%s' operands must have the same integer type, got %s and %s", e.name, type_name(&c.program.types, lhs_fp.type), type_name(&c.program.types, rhs_fp.type))
+				return nil
+			}
+			scale_fp := check_expr(c, e.args[2], false)
+			if scale_fp == nil {
+				return nil
+			}
+			scale_value_fp, scale_ok_fp := checked_const_int_value(scale_fp)
+			if !scale_ok_fp {
+				diag.add(c.diags, e.args[2].pos, "'%s' scale must be a constant integer", e.name)
+				return nil
+			}
+			width_fp := int(types.integer_size(&c.program.types, lhs_fp.type)) * 8
+			if scale_value_fp > u64(width_fp) {
+				diag.add(c.diags, e.args[2].pos, "scale for '%s' is larger than the base integer bit width, got %d, expected a maximum of %d", e.name, scale_value_fp, width_fp)
+				return nil
+			}
+			if scale_value_fp == u64(width_fp) && types.is_signed_integer(&c.program.types, lhs_fp.type) {
+				diag.add(c.diags, e.args[2].pos, "scale for '%s' must be less than the bit width of a signed integer, got %d, expected a maximum of %d", e.name, scale_value_fp, width_fp - 1)
+				return nil
+			}
+			out_fp := new_expr(c)
+			out_fp.kind = .Fixed_Point
+			out_fp.pos = e.pos
+			out_fp.left = lhs_fp
+			out_fp.right = rhs_fp
+			out_fp.type = lhs_fp.type
+			out_fp.int_value = scale_value_fp
+			op_idx_fp := 0
+			if call_cb == "fixed_point_div" || call_cb == "fixed_point_div_sat" { op_idx_fp |= 1 }
+			if call_cb == "fixed_point_mul_sat" || call_cb == "fixed_point_div_sat" { op_idx_fp |= 2 }
+			out_fp.or_index = op_idx_fp
+			return out_fp
+		}
 		if callee_index < 0 && call_cb == "complex" {
 			if len(e.args) != 2 {
 				diag.add(c.diags, e.pos, "'complex' expects exactly 2 arguments, got %d", len(e.args))
