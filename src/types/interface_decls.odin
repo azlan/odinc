@@ -678,7 +678,7 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 	for &ginst in d.generic_insts {
 		ew_string(&section, ginst.key)
 		ew_string(&section, ginst.template)
-		ew_ref(&section, t, ginst.id)
+		ew_ref(&section, t, ginst.id, memo)
 	}
 
 	ew_u16(w, IFACE_SECTION_DECLS)
