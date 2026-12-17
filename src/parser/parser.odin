@@ -824,6 +824,10 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				return nil, false
 			}
 			simd_len_name = fmt.aprintf("$%s", text_of(file, simd_len_tok))
+		} else if peek_kind(p) == .Question && peek_next_kind(p) == .RBracket {
+			// `#simd[?]T{...}`: length inferred from the literal.
+			skip(p)
+			simd_len_name = "?"
 		} else if peek_kind(p) == .Ident && peek_next_kind(p) == .RBracket {
 			simd_len_name = text_of(file, advance(p))
 		} else if peek_kind(p) == .Int_Lit && peek_next_kind(p) == .RBracket {
