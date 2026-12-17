@@ -1912,7 +1912,7 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 }
 
 @(private)
-is_local_decl_start :: proc(p: ^Parser) -> bool {
+is_local_decl_start :: proc(p: ^Parser) -> bool #no_bounds_check {
 	if peek_kind(p) != .Ident {
 		return false
 	}
@@ -3269,7 +3269,7 @@ scan_matching :: proc(p: ^Parser, start: int, open_kind, close_kind: lexer.Token
 }
 
 @(private)
-scan_type_tokens :: proc(p: ^Parser, file: ^source.File, start: int) -> int {
+scan_type_tokens :: proc(p: ^Parser, file: ^source.File, start: int) -> int #no_bounds_check {
 	i := start
 	if i >= len(p.tokens) {
 		return i
@@ -3390,7 +3390,7 @@ directives_lead_to_proc :: proc(p: ^Parser, start: int) -> bool {
 }
 
 @(private)
-looks_like_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> bool {
+looks_like_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> bool #no_bounds_check {
 	// At Ident; expect Ident :: proc ( ... ) [-> ...] followed by neither { nor ---.
 	i := p.at + 2
 	for i < len(p.tokens) && p.tokens[i].kind == .Hash {
@@ -4251,7 +4251,7 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 
 // Lookahead for grouped const decls: Ident (',' Ident)+ '::'
 @(private)
-grouped_const_ahead :: proc(p: ^Parser) -> bool {
+grouped_const_ahead :: proc(p: ^Parser) -> bool #no_bounds_check {
 	if p.at >= len(p.tokens) || p.tokens[p.at].kind != .Ident {
 		return false
 	}
@@ -5684,7 +5684,7 @@ rewrite_stmts_self_refs :: proc(stmts: []^ast.Stmt, from_name, to_name: string, 
 }
 
 @(private)
-typed_const_scan :: proc(p: ^Parser) -> bool {
+typed_const_scan :: proc(p: ^Parser) -> bool #no_bounds_check {
 	// tokens: Ident Colon Type... Colon  (second colon at depth 0)
 	depth := 0
 	for i := p.at + 2; i < len(p.tokens); i += 1 {
@@ -6488,7 +6488,7 @@ parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.
 }
 
 @(private)
-for_header_has_semicolon :: proc(p: ^Parser) -> bool {
+for_header_has_semicolon :: proc(p: ^Parser) -> bool #no_bounds_check {
 	depth := 0
 	for i := p.at; i < len(p.tokens); i += 1 {
 		kind := p.tokens[i].kind
@@ -6754,7 +6754,7 @@ make_int_lit_expr :: proc(p: ^Parser, v: u64, pos: int) -> ^ast.Expr {
 }
 
 @(private)
-parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.Stmt, bool) {
+parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.Stmt, bool) #no_bounds_check {
 	reverse_flag := p.stmt_reverse
 	p.stmt_reverse = false
 	s := new_stmt(p, .For, for_pos)
@@ -7263,7 +7263,7 @@ parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bo
 }
 
 @(private)
-parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
+parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_bounds_check {
 	tok := peek(p)
 	if tok.kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus {
 		skip(p)

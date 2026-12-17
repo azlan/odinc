@@ -27655,7 +27655,7 @@ ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 }
 
 @(private)
-compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil) -> []bool {
+compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil) -> []bool #no_bounds_check {
 	n := len(file.procs)
 	r := Ast_Reach{
 		file = file,

@@ -1181,7 +1181,7 @@ filename_suffix_excludes :: proc(path: string) -> bool {
 }
 
 @(private)
-build_directive_excludes :: proc(text: string) -> bool {
+build_directive_excludes :: proc(text: string) -> bool #no_bounds_check {
 	other_os := [?]string{"windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "haiku", "android", "ios", "js", "wasm", "uefi", "ps4", "ps5", "aix", "wasi", "emscripten", "bedrock", "hurd", "orca", "bsd", "freestanding"}
 	other_arch := [?]string{"arm64", "arm", "arm32", "i386", "wasm32", "wasm64", "riscv64", "riscv32", "ppc64le", "ppc64", "mips", "mips64", "s390x", "loong64"}
 	pos := 0
