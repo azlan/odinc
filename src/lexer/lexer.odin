@@ -931,7 +931,6 @@ scan_float :: proc(l: ^Lexer) -> Token {
 		buf: []u8
 		if has_underscore {
 			buf = make([]u8, len(raw))
-			defer delete(buf)
 			j := 0
 			for i in 0 ..< len(raw) {
 				if raw[i] != '_' {
@@ -942,6 +941,11 @@ scan_float :: proc(l: ^Lexer) -> Token {
 			cleaned = string(buf[:j])
 		}
 		value, ok = strconv.parse_f64(cleaned)
+		// The cleaned buffer must outlive parse_f64: deleting it inside the
+		// `if` above would leave `cleaned` dangling while it is parsed.
+		if has_underscore {
+			delete(buf)
+		}
 		if !ok {
 			diag.add(l.diags, start, "invalid floating-point literal")
 		}
