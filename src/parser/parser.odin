@@ -263,7 +263,18 @@ expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) #no_bo
 	}
 	// The message is built directly: fmt's format parsing dominates the cost
 	// of failed speculative expects, which are often discarded afterwards.
-	diag.add_message(p.diags, int(tok.pos), strings.concatenate({"expected ", lexer.token_kind_name(kind), ", got ", lexer.token_kind_name(tok.kind)}))
+	{
+		want := lexer.token_kind_name(kind)
+		got := lexer.token_kind_name(tok.kind)
+		prefix :: "expected "
+		mid :: ", got "
+		msg := make([]u8, len(prefix) + len(want) + len(mid) + len(got))
+		copy(msg, prefix)
+		copy(msg[len(prefix):], want)
+		copy(msg[len(prefix) + len(want):], mid)
+		copy(msg[len(prefix) + len(want) + len(mid):], got)
+		diag.add_message(p.diags, int(tok.pos), string(msg))
+	}
 	p.failed = true
 	return tok, false
 }
