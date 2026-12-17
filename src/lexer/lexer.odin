@@ -1158,6 +1158,30 @@ scan_float :: proc(l: ^Lexer) -> Token #no_bounds_check {
 scan_int :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
+
+	// Fast path: a plain decimal digit run of at most 18 digits (never
+	// overflows u64) that ends at a non-identifier byte. Anything with a
+	// base prefix, separator, imaginary suffix or a longer digit run falls
+	// through to the general scanner below.
+	{
+		p := l.pos
+		v := u64(0)
+		for p < len(text) {
+			d := text[p] - '0'
+			if d > 9 {
+				break
+			}
+			v = v * 10 + u64(d)
+			p += 1
+		}
+		if p - l.pos <= 18 && (p >= len(text) || !is_ident_continue(text[p])) {
+			l.pos = p
+			tok := Token{kind = .Int_Lit, pos = u32(start), end = u32(p)}
+			tok.num.int.value = v
+			return tok
+		}
+	}
+
 	base := u64(10)
 
 	if text[l.pos] == '0' && l.pos + 1 < len(text) {
