@@ -1,0 +1,517 @@
+package ir
+
+import "../ast"
+import "../checked"
+import "../diag"
+import "../lexer"
+import "../parser"
+import "../sema"
+import "../source"
+import "../types"
+import "core:fmt"
+import "core:os"
+import "core:testing"
+
+// End-to-end lowering tests: a small Odin program is checked by the real
+// frontend, lowered to IR, verified, and interpreted. When ODINC_BIN points at
+// a built compiler (tests/run.sh sets it), the same program is also compiled
+// and run with the direct emitter, and both exit values are compared.
+
+@(private)
+check_text :: proc(file: ^source.File, text: string, diags: ^diag.List) -> (checked.Program, bool) {
+	source.file_init(file, "test.odin", text)
+	tokens := lexer.lex_all(file, diags)
+	defer delete(tokens)
+	if len(diags.items) != 0 {
+		return {}, false
+	}
+	f, parsed := parser.parse(file, tokens, diags)
+	if !parsed {
+		return {}, false
+	}
+	defer ast.destroy_file(f)
+	return sema.check(f, diags)
+}
+
+@(private)
+find_main :: proc(program: ^checked.Program) -> int {
+	for &p, i in program.procs {
+		if p.name == "main" {
+			return i
+		}
+	}
+	return -1
+}
+
+// interp_source checks, lowers, verifies and interprets `text`. Returns the
+// interpreter's exit value (low 8 bits are the process exit status).
+@(private)
+interp_source :: proc(t: ^testing.T, name, text: string) -> (exit: u64, ok: bool) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	program, checked_ok := check_text(&file, text, &diags)
+	defer checked.destroy_program(&program)
+	if !checked_ok {
+		for d in diags.items {
+			testing.expectf(t, false, "%s: check failed: %s", name, d.message)
+		}
+		return 0, false
+	}
+
+	m: Lower_Module
+	lower_module_init(&m, &program)
+	defer lower_module_destroy(&m)
+	it: Interp
+	interp_init(&it, &m)
+	defer interp_destroy(&it)
+
+	res := interp_run_main(&it)
+	if !res.ok {
+		testing.expectf(t, false, "%s: interpreter failed: %s", name, res.err)
+		return 0, false
+	}
+	ok = true
+
+	// Everything lowered on the way must be valid SSA.
+	for &fn, i in m.functions {
+		if m.states[i] != .Lowered {
+			continue
+		}
+		errs := verify(&fn, m.tt)
+		for e in errs {
+			testing.expectf(t, false, "%s: verifier: %s", name, e)
+		}
+		destroy_errors(&errs)
+	}
+	return res.value, true
+}
+
+@(private)
+Interp_Case :: struct {
+	name: string,
+	text: string,
+	exit: u64,
+}
+
+@(private)
+INTERP_CASES := []Interp_Case{
+	{
+		"straight",
+		`package main
+main :: proc() -> int {
+	x := 40
+	y := 2
+	return x + y
+}`,
+		42,
+	},
+	{
+		"if_no_else",
+		`package main
+main :: proc() -> int {
+	x := 5
+	if x > 3 {
+		return 1
+	}
+	return 0
+}`,
+		1,
+	},
+	{
+		"if_else",
+		`package main
+main :: proc() -> int {
+	x := 1
+	if x > 3 {
+		return 1
+	} else {
+		return 2
+	}
+}`,
+		2,
+	},
+	{
+		"calls",
+		`package main
+add :: proc(a, b: int) -> int {
+	return a + b
+}
+mul :: proc(a, b: int) -> int {
+	return a * b
+}
+main :: proc() -> int {
+	return add(mul(3, 4), 30)
+}`,
+		42,
+	},
+	{
+		"fib_recursive",
+		`package main
+fib :: proc(n: int) -> int {
+	if n < 2 {
+		return n
+	}
+	return fib(n - 1) + fib(n - 2)
+}
+main :: proc() -> int {
+	return fib(10)
+}`,
+		55,
+	},
+	{
+		"compound_assign",
+		`package main
+main :: proc() -> int {
+	x := 1
+	x += 4
+	x *= 3
+	x -= 1
+	return x
+}`,
+		14,
+	},
+	{
+		"u8_wraps",
+		`package main
+main :: proc() -> int {
+	u: u8 = 200
+	u += 100
+	return int(u)
+}`,
+		44,
+	},
+	{
+		"f64_math",
+		`package main
+main :: proc() -> int {
+	x: f64 = 2.5
+	y := x * 4.0
+	return int(y)
+}`,
+		10,
+	},
+	{
+		"f32_math",
+		`package main
+main :: proc() -> int {
+	x: f32 = 1.5
+	y := x * 2
+	return int(y)
+}`,
+		3,
+	},
+	{
+		"named_result",
+		`package main
+f :: proc() -> (r: int) {
+	r = 7
+	return
+}
+main :: proc() -> int {
+	return f()
+}`,
+		7,
+	},
+	{
+		"short_circuit",
+		`package main
+main :: proc() -> int {
+	x := 0
+	if x != 0 && 10 / x > 1 {
+		return 1
+	}
+	if x == 0 || 10 / x > 1 {
+		return 2
+	}
+	return 3
+}`,
+		2,
+	},
+	{
+		"multi_assign_swap",
+		`package main
+main :: proc() -> int {
+	a, b := 3, 7
+	a, b = b, a
+	return a * 10 + b
+}`,
+		73,
+	},
+	{
+		"gcd",
+		`package main
+gcd :: proc(a, b: int) -> int {
+	if b == 0 {
+		return a
+	}
+	return gcd(b, a % b)
+}
+main :: proc() -> int {
+	return gcd(48, 36)
+}`,
+		12,
+	},
+	{
+		"global_scalar",
+		`package main
+g: int = 5
+main :: proc() -> int {
+	g += 2
+	return g
+}`,
+		7,
+	},
+	{
+		"pointer_param",
+		`package main
+inc :: proc(p: ^int) {
+	p^ += 1
+}
+main :: proc() -> int {
+	x := 5
+	inc(&x)
+	return x
+}`,
+		6,
+	},
+	{
+		"unsigned_shift",
+		`package main
+main :: proc() -> int {
+	x: u32 = 0xffff_ffff
+	x >>= 4
+	return int(x & 0xff)
+}`,
+		255,
+	},
+	{
+		"signed_shift",
+		`package main
+main :: proc() -> int {
+	x := -16
+	x >>= 2
+	return -x
+}`,
+		4,
+	},
+	{
+		"bool_logic",
+		`package main
+main :: proc() -> int {
+	a := true
+	b := false
+	if a && !b || b {
+		return 3
+	}
+	return 4
+}`,
+		3,
+	},
+}
+
+@(test)
+test_interp_scalar_cases :: proc(t: ^testing.T) {
+	for c in INTERP_CASES {
+		got, ok := interp_source(t, c.name, c.text)
+		if !ok {
+			continue
+		}
+		testing.expectf(t, got & 0xff == c.exit & 0xff, "%s: interpreted %d, want %d", c.name, got, c.exit)
+	}
+}
+
+@(test)
+test_lower_unsupported_cleanly :: proc(t: ^testing.T) {
+	cases := []struct {
+		name:   string,
+		text:   string,
+		needle: string,
+	}{
+		{
+			"string_local",
+			`package main
+main :: proc() -> int {
+	s := "hi"
+	return len(s)
+}`,
+			"unsupported",
+		},
+		{
+			"for_loop",
+			`package main
+main :: proc() -> int {
+	x := 0
+	for i := 0; i < 3; i += 1 {
+		x += i
+	}
+	return x
+}`,
+			"unsupported statement",
+		},
+		{
+			"defer_stmt",
+			`package main
+f :: proc() {}
+main :: proc() {
+	defer f()
+}`,
+			"unsupported statement",
+		},
+		{
+			"struct_literal",
+			`package main
+S :: struct { x: int }
+main :: proc() -> int {
+	s := S{1}
+	return s.x
+}`,
+			"unsupported",
+		},
+		{
+			"switch_stmt",
+			`package main
+main :: proc() -> int {
+	x := 2
+	switch x {
+	case 1:
+		return 1
+	case:
+		return 0
+	}
+}`,
+			"unsupported statement",
+		},
+		{
+			"foreign_call",
+			`package main
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+main :: proc() -> int {
+	puts("hi")
+	return 0
+}`,
+			"foreign",
+		},
+		{
+			"multi_return",
+			`package main
+f :: proc() -> (int, int) {
+	return 1, 2
+}
+main :: proc() -> int {
+	a, b := f()
+	return a + b
+}`,
+			"multi-value",
+		},
+	}
+
+	for c in cases {
+		file: source.File
+		diags: diag.List
+		program, checked_ok := check_text(&file, c.text, &diags)
+		testing.expectf(t, checked_ok, "%s: program does not check", c.name)
+		if checked_ok {
+			m: Lower_Module
+			lower_module_init(&m, &program)
+			mi := find_main(&program)
+			testing.expectf(t, mi >= 0, "%s: no main", c.name)
+			if mi >= 0 {
+				_, ok, reason := lower_module_proc(&m, mi)
+				testing.expectf(t, !ok, "%s: expected lowering to fail", c.name)
+				if !ok {
+					found := false
+					for i in 0 ..= len(reason) - len(c.needle) {
+						if i >= 0 && reason[i:i + len(c.needle)] == c.needle {
+							found = true
+							break
+						}
+					}
+					testing.expectf(t, found, "%s: reason %q does not contain %q", c.name, reason, c.needle)
+				}
+			}
+			lower_module_destroy(&m)
+		}
+		checked.destroy_program(&program)
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+}
+
+// run_command executes a process and returns its exit code and captured output.
+@(private)
+run_command :: proc(cmd: []string) -> (exit: int, stdout, stderr: []u8, ok: bool) {
+	state, out, err_out, err := os.process_exec(os.Process_Desc{command = cmd}, context.allocator)
+	if err != nil {
+		return -1, nil, nil, false
+	}
+	return state.exit_code, out, err_out, true
+}
+
+// test_interp_matches_direct_emitter compiles every case with the real
+// compiler and runs the binary, then compares its exit status with the
+// interpreted IR result. It needs ODINC_BIN (set by tests/run.sh) and is
+// skipped when running the package standalone.
+@(test)
+test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	tmp_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(tmp_root)
+
+	for c in INTERP_CASES {
+		interp_exit, iok := interp_source(t, c.name, c.text)
+		if !iok {
+			continue
+		}
+		dir := fmt.aprintf("%s/odinc_ir_%s", tmp_root, c.name)
+		defer delete(dir)
+		_ = os.remove_all(dir)
+		if dir_err := os.make_directory_all(dir); dir_err != nil {
+			testing.expectf(t, false, "%s: cannot create temp dir", c.name)
+			continue
+		}
+		src_path := fmt.aprintf("%s/main.odin", dir)
+		bin_path := fmt.aprintf("%s/main", dir)
+		defer delete(src_path)
+		defer delete(bin_path)
+		if write_err := os.write_entire_file(src_path, transmute([]u8)c.text); write_err != nil {
+			testing.expectf(t, false, "%s: cannot write source", c.name)
+			continue
+		}
+		build_exit, build_out, build_err, build_ok := run_command([]string{odinc, "build", src_path, "-o", bin_path})
+		if !build_ok || build_exit != 0 {
+			testing.expectf(t, false, "%s: odinc build failed (%d): %s", c.name, build_exit, build_err)
+			delete(build_out)
+			delete(build_err)
+			continue
+		}
+		delete(build_out)
+		delete(build_err)
+		run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+		if !run_ok {
+			testing.expectf(t, false, "%s: cannot run compiled binary", c.name)
+			continue
+		}
+		testing.expectf(t, u64(run_exit) == interp_exit & 0xff, "%s: direct emitter exit %d != interpreted %d", c.name, run_exit, interp_exit)
+		_ = run_out
+		_ = run_err
+		delete(run_out)
+		delete(run_err)
+		_ = os.remove_all(dir)
+	}
+}

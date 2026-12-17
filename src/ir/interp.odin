@@ -1,0 +1,610 @@
+package ir
+
+import "../checked"
+import "../types"
+import "core:fmt"
+
+// A tiny IR interpreter for the M8.1 subset.
+//
+// It executes lowered IR directly - walking the SSA form with u64/f64 register
+// values and a flat byte-addressed memory - so lowering can be validated
+// against the direct emitter's observable behavior before any codegen from the
+// IR exists. It is a test/debugging tool, not part of the compiler pipeline.
+//
+// Supported: Int/Float scalar values, integer and float arithmetic,
+// comparisons, scalar conversions, alloca/load/store, field/element pointers,
+// br/cond_br/ret/phi, and direct calls (including recursion).
+
+Reg :: struct {
+	class: Val_Class,
+	i:     u64,
+	f:     f64,
+}
+
+Interp :: struct {
+	m:            ^Lower_Module,
+	memory:       []u8,
+	global_addrs: []u64,
+	stack_base:   u64,
+	stack_top:    u64,
+	stack_limit:  u64,
+	steps:        u64,
+	max_steps:    u64,
+	call_depth:   int,
+	err_buf:      [256]u8,
+	err:          string, // aliases err_buf when set
+}
+
+Interp_Result :: struct {
+	ok:    bool,
+	value: u64,
+	err:   string,
+}
+
+INTERP_STACK_SIZE :: 1 << 20
+INTERP_GLOBAL_BASE :: u64(0x1000)
+INTERP_MAX_CALL_DEPTH :: 4096
+INTERP_DEFAULT_STEPS :: 10_000_000
+
+interp_init :: proc(it: ^Interp, m: ^Lower_Module) {
+	it.m = m
+	it.max_steps = INTERP_DEFAULT_STEPS
+	it.steps = it.max_steps
+	tt := m.tt
+	n := len(m.program.globals)
+	it.global_addrs = make([]u64, n)
+	cursor := INTERP_GLOBAL_BASE
+	for &g, i in m.program.globals {
+		align := u64(types.align_of(tt, g.type))
+		if align < 8 {
+			align = 8
+		}
+		cursor = align_up_u64(cursor, align)
+		it.global_addrs[i] = cursor
+		size := u64(types.size_of(tt, g.type))
+		if size < 8 {
+			size = 8
+		}
+		cursor += size
+	}
+	it.stack_base = align_up_u64(cursor, 16)
+	it.stack_limit = it.stack_base + INTERP_STACK_SIZE
+	it.stack_top = it.stack_base
+	it.memory = make([]u8, it.stack_limit)
+	for &g, i in m.program.globals {
+		interp_init_global(it, &g, it.global_addrs[i])
+	}
+}
+
+interp_destroy :: proc(it: ^Interp) {
+	delete(it.memory)
+	delete(it.global_addrs)
+	it^ = Interp{}
+}
+
+// interp_init_global writes a global's compile-time image into the
+// interpreter's memory. Globals whose initialization is deferred to runtime
+// (string/pointer/slice descriptors) start zeroed, matching their bytes before
+// the entry wrapper runs; the M8.1 lowering rejects programs that read them.
+@(private)
+interp_init_global :: proc(it: ^Interp, g: ^checked.Global, addr: u64) {
+	tt := it.m.tt
+	k := types.kind_of(tt, g.type)
+	size := types.size_of(tt, g.type)
+	if g.aggregate_bytes != nil {
+		copy(it.memory[int(addr):int(addr) + len(g.aggregate_bytes)], g.aggregate_bytes)
+		return
+	}
+	if len(g.inits) > 0 {
+		// Runtime-initialized descriptor (string/pointer/slice): the M8.1
+		// lowering rejects programs that read it, so leaving zeros is safe.
+		return
+	}
+	if is_float_scalar(k) {
+		if k == .F32 {
+			_ = mem_write_int(it, addr, 4, u64(transmute(u32)f32(g.float_value)))
+		} else {
+			_ = mem_write_int(it, addr, 8, transmute(u64)g.float_value)
+		}
+		return
+	}
+	if k == .String || k == .Slice || k == .Any || k == .Soa_Pointer {
+		return // zeroed descriptor
+	}
+	if k == .Bool {
+		_ = mem_write_int(it, addr, 1, g.bool_value ? 1 : 0)
+		return
+	}
+	if size <= 8 {
+		v := g.int_value
+		if types.info_of(tt, g.type).endian == 2 {
+			v = byte_swap(v, size)
+		}
+		_ = mem_write_int(it, addr, size, v)
+	}
+}
+
+@(private)
+align_up_u64 :: proc(v, a: u64) -> u64 {
+	if a <= 1 {
+		return v
+	}
+	return (v + a - 1) & ~(a - 1)
+}
+
+@(private)
+interp_error :: proc(it: ^Interp, format: string, args: ..any) {
+	if it.err != "" {
+		return
+	}
+	it.err = fmt.bprintf(it.err_buf[:], format, ..args)
+}
+
+// interp_run_main interprets the program's main procedure and returns its
+// exit value (the integer result, or 0 for a void main).
+interp_run_main :: proc(it: ^Interp) -> Interp_Result {
+	if it.m.main_index < 0 {
+		return Interp_Result{ok = false, err = "no main procedure"}
+	}
+	ret, ok := interp_exec_proc(it, it.m.main_index, nil)
+	if !ok {
+		err := it.err
+		if err == "" {
+			err = "interpretation failed"
+		}
+		return Interp_Result{ok = false, err = err}
+	}
+	value := ret.i
+	if ret.class == .Float {
+		value = u64(i64(ret.f))
+	}
+	return Interp_Result{ok = true, value = value}
+}
+
+@(private)
+interp_exec_proc :: proc(it: ^Interp, proc_index: int, args: []Reg) -> (ret: Reg, ok: bool) {
+	fn, lowered, reason := lower_module_proc(it.m, proc_index)
+	if !lowered {
+		name := "?"
+		if proc_index >= 0 && proc_index < len(it.m.program.procs) {
+			name = it.m.program.procs[proc_index].name
+		}
+		interp_error(it, "cannot lower %s: %s", name, reason)
+		return {}, false
+	}
+	if it.call_depth >= INTERP_MAX_CALL_DEPTH {
+		interp_error(it, "call depth exceeded in %s", fn.name)
+		return {}, false
+	}
+	it.call_depth += 1
+	defer it.call_depth -= 1
+	saved_top := it.stack_top
+	defer it.stack_top = saved_top
+
+	if len(fn.params) != len(args) {
+		interp_error(it, "%s: expected %d argument(s), got %d", fn.name, len(fn.params), len(args))
+		return {}, false
+	}
+	values := make([]Reg, len(fn.values))
+	defer delete(values)
+	for p, i in fn.params {
+		values[int(p)] = args[i]
+	}
+
+	block := Block_ID(0)
+	prev_block := INVALID_BLOCK
+	for {
+		if int(block) >= len(fn.blocks) {
+			interp_error(it, "%s: branch to invalid block %d", fn.name, u32(block))
+			return {}, false
+		}
+		b_idx := int(block)
+		blk := &fn.blocks[b_idx]
+
+		// Phi nodes: read every incoming value before writing any result, so
+		// the parallel copy semantics are preserved.
+		phi_ids: [dynamic]Value_ID
+		phi_vals: [dynamic]Reg
+		for inst_idx in blk.insts {
+			inst := &fn.insts[int(inst_idx)]
+			if inst.kind != .Phi {
+				break
+			}
+			incoming := inst_args(fn, inst)
+			preds := inst_phi_preds(fn, inst)
+			slot := -1
+			for p, i in preds {
+				if p == prev_block {
+					slot = i
+					break
+				}
+			}
+			if slot < 0 {
+				interp_error(it, "%s: phi %%%d has no incoming value for predecessor", fn.name, u32(inst.result))
+				delete(phi_ids)
+				delete(phi_vals)
+				return {}, false
+			}
+			append(&phi_ids, inst.result)
+			append(&phi_vals, values[int(incoming[slot])])
+		}
+		for id, i in phi_ids {
+			values[int(id)] = phi_vals[i]
+		}
+		delete(phi_ids)
+		delete(phi_vals)
+
+		terminated := false
+		for inst_idx in blk.insts {
+			inst := &fn.insts[int(inst_idx)]
+			if inst.kind == .Phi {
+				continue
+			}
+			if it.steps == 0 {
+				interp_error(it, "%s: step budget exhausted", fn.name)
+				return {}, false
+			}
+			it.steps -= 1
+			args := inst_args(fn, inst)
+
+			// Terminators.
+			#partial switch inst.kind {
+			case .Br:
+				prev_block = block
+				block = Block_ID(args[0])
+				terminated = true
+			case .Cond_Br:
+				cond := values[int(args[0])]
+				prev_block = block
+				block = Block_ID(args[cond.i != 0 ? 1 : 2])
+				terminated = true
+			case .Ret:
+				if len(args) == 0 {
+					return {}, true
+				}
+				r := values[int(args[0])]
+				if len(fn.return_types) == 1 && value_class(it.m.tt, fn.return_types[0]) == .Int {
+					r.i = normalize_int_bits(types.kind_of(it.m.tt, fn.return_types[0]), r.i)
+				}
+				return r, true
+			case .Unreachable:
+				interp_error(it, "%s: reached an unreachable block", fn.name)
+				return {}, false
+			}
+			if terminated {
+				break
+			}
+
+			r, eval_ok := interp_eval(it, fn, inst, values[:])
+			if !eval_ok {
+				return {}, false
+			}
+			if inst.result != INVALID_VALUE {
+				values[int(inst.result)] = r
+			}
+		}
+		if !terminated {
+			interp_error(it, "%s: block @b%d ended without a terminator", fn.name, b_idx)
+			return {}, false
+		}
+	}
+}
+
+@(private)
+interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (r: Reg, ok: bool) {
+	tt := it.m.tt
+	args := inst_args(fn, inst)
+	arg :: proc(values: []Reg, args: []Value_ID, i: int) -> Reg {
+		if i >= len(args) || int(args[i]) >= len(values) {
+			return Reg{}
+		}
+		return values[int(args[i])]
+	}
+	kind := types.kind_of(tt, inst.type)
+
+	#partial switch inst.kind {
+	case .Const_Int:
+		return Reg{class = value_class(tt, inst.type), i = inst.int_value}, true
+	case .Const_Float:
+		return Reg{class = .Float, f = inst.float_value}, true
+	case .Copy:
+		return arg(values, args, 0), true
+	case .Global_Addr:
+		return Reg{class = .Int, i = it.global_addrs[int(inst.int_value)]}, true
+	case .Proc_Addr:
+		return Reg{class = .Int, i = inst.int_value}, true
+	case .Add:
+		return reg_int(it, inst.type, arg(values, args, 0).i + arg(values, args, 1).i), true
+	case .Sub:
+		return reg_int(it, inst.type, arg(values, args, 0).i - arg(values, args, 1).i), true
+	case .Mul:
+		return reg_int(it, inst.type, arg(values, args, 0).i * arg(values, args, 1).i), true
+	case .SDiv:
+		a := i128(i64(arg(values, args, 0).i))
+		b := i128(i64(arg(values, args, 1).i))
+		if b == 0 {
+			interp_error(it, "%s: integer division by zero", fn.name)
+			return {}, false
+		}
+		return reg_int(it, inst.type, u64(a / b)), true
+	case .UDiv:
+		a := arg(values, args, 0).i
+		b := arg(values, args, 1).i
+		if b == 0 {
+			interp_error(it, "%s: integer division by zero", fn.name)
+			return {}, false
+		}
+		return reg_int(it, inst.type, a / b), true
+	case .SRem:
+		a := i128(i64(arg(values, args, 0).i))
+		b := i128(i64(arg(values, args, 1).i))
+		if b == 0 {
+			interp_error(it, "%s: integer remainder by zero", fn.name)
+			return {}, false
+		}
+		return reg_int(it, inst.type, u64(a % b)), true
+	case .URem:
+		a := arg(values, args, 0).i
+		b := arg(values, args, 1).i
+		if b == 0 {
+			interp_error(it, "%s: integer remainder by zero", fn.name)
+			return {}, false
+		}
+		return reg_int(it, inst.type, a % b), true
+	case .And:
+		return reg_int(it, inst.type, arg(values, args, 0).i & arg(values, args, 1).i), true
+	case .Or:
+		return reg_int(it, inst.type, arg(values, args, 0).i | arg(values, args, 1).i), true
+	case .Xor:
+		return reg_int(it, inst.type, arg(values, args, 0).i ~ arg(values, args, 1).i), true
+	case .Shl:
+		return reg_int(it, inst.type, arg(values, args, 0).i << (arg(values, args, 1).i & 63)), true
+	case .Shr:
+		return reg_int(it, inst.type, arg(values, args, 0).i >> (arg(values, args, 1).i & 63)), true
+	case .Sar:
+		return reg_int(it, inst.type, u64(i64(arg(values, args, 0).i) >> (arg(values, args, 1).i & 63))), true
+	case .Neg:
+		return reg_int(it, inst.type, 0 - arg(values, args, 0).i), true
+	case .Not:
+		return reg_int(it, inst.type, ~arg(values, args, 0).i), true
+	case .FAdd:
+		return reg_float(it, inst.type, arg(values, args, 0).f + arg(values, args, 1).f), true
+	case .FSub:
+		return reg_float(it, inst.type, arg(values, args, 0).f - arg(values, args, 1).f), true
+	case .FMul:
+		return reg_float(it, inst.type, arg(values, args, 0).f * arg(values, args, 1).f), true
+	case .FDiv:
+		return reg_float(it, inst.type, arg(values, args, 0).f / arg(values, args, 1).f), true
+	case .FNeg:
+		return reg_float(it, inst.type, -arg(values, args, 0).f), true
+	case .ICmp:
+		a := arg(values, args, 0).i
+		b := arg(values, args, 1).i
+		res: bool
+		#partial switch Cmp_Pred(inst.op) {
+		case .Eq: res = a == b
+		case .Ne: res = a != b
+		case .Lt: res = i64(a) < i64(b)
+		case .Le: res = i64(a) <= i64(b)
+		case .Gt: res = i64(a) > i64(b)
+		case .Ge: res = i64(a) >= i64(b)
+		case .Ult: res = a < b
+		case .Ule: res = a <= b
+		case .Ugt: res = a > b
+		case .Uge: res = a >= b
+		}
+		return Reg{class = .Int, i = res ? 1 : 0}, true
+	case .FCmp:
+		a := arg(values, args, 0).f
+		b := arg(values, args, 1).f
+		res: bool
+		#partial switch Cmp_Pred(inst.op) {
+		case .Eq: res = a == b
+		case .Ne: res = a != b
+		case .Lt: res = a < b
+		case .Le: res = a <= b
+		case .Gt: res = a > b
+		case .Ge: res = a >= b
+		}
+		return Reg{class = .Int, i = res ? 1 : 0}, true
+	case .Select:
+		cond := arg(values, args, 0)
+		if cond.i != 0 {
+			return arg(values, args, 1), true
+		}
+		return arg(values, args, 2), true
+	case .Ext, .Trunc:
+		k := types.kind_of(tt, inst.type)
+		return reg_int(it, inst.type, arg(values, args, 0).i), true
+	case .SIToFP:
+		return reg_float(it, inst.type, f64(i64(arg(values, args, 0).i))), true
+	case .UIToFP:
+		return reg_float(it, inst.type, f64(arg(values, args, 0).i)), true
+	case .FPToSI:
+		v := i64(arg(values, args, 0).f)
+		return reg_int(it, inst.type, u64(v)), true
+	case .FPToUI:
+		v := u64(i64(arg(values, args, 0).f))
+		return reg_int(it, inst.type, v), true
+	case .FPExt, .FPTrunc:
+		return reg_float(it, inst.type, arg(values, args, 0).f), true
+	case .Bitcast:
+		src := arg(values, args, 0)
+		if src.class == .Float {
+			if types.size_of(tt, inst.type) == 4 {
+				return Reg{class = value_class(tt, inst.type), i = u64(transmute(u32)f32(src.f))}, true
+			}
+			return Reg{class = value_class(tt, inst.type), i = transmute(u64)src.f}, true
+		}
+		if value_class(tt, inst.type) == .Float {
+			if types.size_of(tt, inst.type) == 4 {
+				return Reg{class = .Float, f = f64(transmute(f32)u32(src.i))}, true
+			}
+			return Reg{class = .Float, f = transmute(f64)src.i}, true
+		}
+		return Reg{class = value_class(tt, inst.type), i = src.i}, true
+	case .Alloca:
+		align := u64(inst.align)
+		if align == 0 {
+			align = 8
+		}
+		addr := align_up_u64(it.stack_top, align)
+		size := u64(inst.size)
+		if size == 0 {
+			size = 1
+		}
+		if addr + size > it.stack_limit {
+			interp_error(it, "%s: interpreter stack overflow", fn.name)
+			return {}, false
+		}
+		it.stack_top = addr + size
+		return Reg{class = .Int, i = addr}, true
+	case .Load:
+		addr := arg(values, args, 0).i
+		return interp_load(it, addr, inst.type)
+	case .Store:
+		addr := arg(values, args, 0).i
+		if !interp_store(it, addr, fn.values[int(args[1])].type, arg(values, args, 1)) {
+			return {}, false
+		}
+		return {}, true
+	case .Field_Ptr:
+		return Reg{class = .Int, i = arg(values, args, 0).i + u64(inst.size)}, true
+	case .Elem_Ptr:
+		base := arg(values, args, 0).i
+		idx := arg(values, args, 1).i
+		return Reg{class = .Int, i = base + idx * u64(inst.size) + u64(inst.align)}, true
+	case .Call:
+		callee := arg(values, args, 0)
+		callee_idx := -1
+		if int(inst.args_len) >= 1 && int(args[0]) < len(fn.values) {
+			def := fn.values[int(args[0])].inst
+			if def != max(u32) && int(def) < len(fn.insts) && fn.insts[int(def)].kind == .Proc_Addr {
+				callee_idx = int(fn.insts[int(def)].int_value)
+			}
+		}
+		if callee_idx < 0 {
+			interp_error(it, "%s: indirect call is not supported", fn.name)
+			return {}, false
+		}
+		call_args := make([]Reg, len(args) - 1)
+		defer delete(call_args)
+		for a, i in args[1:] {
+			call_args[i] = values[int(a)]
+		}
+		return interp_exec_proc(it, callee_idx, call_args)
+	}
+	interp_error(it, "%s: unsupported instruction %s", fn.name, inst.kind)
+	return {}, false
+}
+
+@(private)
+reg_int :: proc(it: ^Interp, type_id: types.ID, v: u64) -> Reg {
+	k := types.kind_of(it.m.tt, type_id)
+	return Reg{class = value_class(it.m.tt, type_id), i = normalize_int_bits(k, v)}
+}
+
+@(private)
+reg_float :: proc(it: ^Interp, type_id: types.ID, v: f64) -> Reg {
+	if types.kind_of(it.m.tt, type_id) == .F32 {
+		return Reg{class = .Float, f = f64(f32(v))}
+	}
+	return Reg{class = .Float, f = v}
+}
+
+@(private)
+mem_read_int :: proc(it: ^Interp, addr: u64, size: int) -> (v: u64, ok: bool) {
+	if size <= 0 || addr > u64(len(it.memory)) || u64(size) > u64(len(it.memory)) - addr {
+		interp_error(it, "invalid memory read at %#x (%d bytes)", addr, size)
+		return 0, false
+	}
+	for i in 0 ..< size {
+		v |= u64(it.memory[int(addr) + i]) << u64(8 * i)
+	}
+	return v, true
+}
+
+@(private)
+mem_write_int :: proc(it: ^Interp, addr: u64, size: int, v: u64) -> bool {
+	if size <= 0 || addr > u64(len(it.memory)) || u64(size) > u64(len(it.memory)) - addr {
+		interp_error(it, "invalid memory write at %#x (%d bytes)", addr, size)
+		return false
+	}
+	for i in 0 ..< size {
+		it.memory[int(addr) + i] = u8(v >> u64(8 * i))
+	}
+	return true
+}
+
+@(private)
+interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: bool) {
+	tt := it.m.tt
+	k := types.kind_of(tt, type_id)
+	cls := value_class(tt, type_id)
+	if cls == .Pair_Int || cls == .Pair_Float || cls == .Mem {
+		interp_error(it, "load of unsupported type class")
+		return {}, false
+	}
+	size := types.size_of(tt, type_id)
+	if k == .F32 {
+		v, read_ok := mem_read_int(it, addr, 4)
+		if !read_ok {
+			return {}, false
+		}
+		return Reg{class = .Float, f = f64(transmute(f32)u32(v))}, true
+	}
+	if k == .F64 {
+		v, read_ok := mem_read_int(it, addr, 8)
+		if !read_ok {
+			return {}, false
+		}
+		return Reg{class = .Float, f = transmute(f64)v}, true
+	}
+	v, read_ok := mem_read_int(it, addr, size)
+	if !read_ok {
+		return {}, false
+	}
+	if types.info_of(tt, type_id).endian == 2 {
+		v = byte_swap(v, size)
+	}
+	return Reg{class = cls, i = normalize_int_bits(k, v)}, true
+}
+
+@(private)
+interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool {
+	tt := it.m.tt
+	k := types.kind_of(tt, type_id)
+	cls := value_class(tt, type_id)
+	if cls == .Pair_Int || cls == .Pair_Float || cls == .Mem {
+		interp_error(it, "store of unsupported type class")
+		return false
+	}
+	size := types.size_of(tt, type_id)
+	if k == .F32 {
+		return mem_write_int(it, addr, 4, u64(transmute(u32)f32(r.f)))
+	}
+	if k == .F64 {
+		return mem_write_int(it, addr, 8, transmute(u64)r.f)
+	}
+	v := r.i
+	if types.info_of(tt, type_id).endian == 2 {
+		v = byte_swap(v, size)
+	}
+	return mem_write_int(it, addr, size, v)
+}
+
+@(private)
+byte_swap :: proc(v: u64, size: int) -> u64 {
+	if size == 2 {
+		return u64(u16(v << 8 | v >> 8))
+	}
+	if size == 4 {
+		return u64(u32(v << 24 | (v & 0xff00) << 8 | (v >> 8) & 0xff00 | v >> 24))
+	}
+	// 8 bytes (and the default): reverse all bytes.
+	res := u64(0)
+	for i in 0 ..< 8 {
+		res = res << 8 | (v >> u64(8 * i)) & 0xff
+	}
+	return res
+}

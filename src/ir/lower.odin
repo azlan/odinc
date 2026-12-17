@@ -1,0 +1,945 @@
+package ir
+
+import "../checked"
+import "../types"
+import "core:fmt"
+
+// Lowering from the checked tree to the IR (M8.1 subset).
+//
+// Covered: straight-line scalar code (integer/float/bool literals, scalar
+// locals via alloca/load/store, arithmetic/bitwise/comparison/unary ops,
+// assignments and compound assignments, simple multi-assignments), if/else,
+// direct calls with scalar arguments and at most one scalar result, scalar
+// returns including named results, and short-circuit && / ||.
+//
+// Anything else - aggregates, strings/slices/pairs, defer, or-return, loops,
+// switches, foreign calls, multi-returns - fails cleanly with a reason. The
+// caller (a future SSA backend driver) would fall back to the direct emitter.
+//
+// Lowered procedures are indexed by checked procedure index; each is lowered
+// lazily on first use, exactly like the compiler is demand-driven elsewhere.
+
+Lower_State :: enum u8 { Not_Lowered, Lowered, Failed }
+
+Lower_Module :: struct {
+	tt:         ^types.Table, // borrowed from program
+	program:    ^checked.Program,
+	functions:  []Function,
+	states:     []Lower_State,
+	reasons:    []string,
+	main_index: int,
+}
+
+lower_module_init :: proc(m: ^Lower_Module, program: ^checked.Program) {
+	m.tt = &program.types
+	m.program = program
+	m.functions = make([]Function, len(program.procs))
+	m.states = make([]Lower_State, len(program.procs))
+	m.reasons = make([]string, len(program.procs))
+	m.main_index = -1
+	for &p, i in program.procs {
+		if p.name == "main" {
+			m.main_index = i
+			break
+		}
+	}
+}
+
+lower_module_destroy :: proc(m: ^Lower_Module) {
+	for &fn, i in m.functions {
+		if m.states[i] != .Not_Lowered {
+			function_destroy(&fn)
+		}
+	}
+	for reason in m.reasons {
+		if reason != "" {
+			delete(reason)
+		}
+	}
+	delete(m.functions)
+	delete(m.states)
+	delete(m.reasons)
+	m^ = Lower_Module{}
+}
+
+// lower_module_proc lowers procedure `index` on demand and returns its IR.
+// The returned pointer is stable for the lifetime of the module.
+lower_module_proc :: proc(m: ^Lower_Module, index: int) -> (fn: ^Function, ok: bool, reason: string) {
+	if index < 0 || index >= len(m.functions) {
+		return nil, false, "no such procedure"
+	}
+	switch m.states[index] {
+	case .Lowered:
+		return &m.functions[index], true, ""
+	case .Failed:
+		return nil, false, m.reasons[index]
+	case .Not_Lowered:
+	}
+	ok2, reason2 := lower_procedure(m.tt, m.program, &m.program.procs[index], &m.functions[index])
+	if ok2 {
+		m.states[index] = .Lowered
+		return &m.functions[index], true, ""
+	}
+	if reason2 == "" {
+		reason2 = fmt.aprintf("lowering failed")
+	}
+	m.states[index] = .Failed
+	m.reasons[index] = reason2
+	return nil, false, reason2
+}
+
+@(private)
+Lowerer :: struct {
+	tt:         ^types.Table,
+	program:    ^checked.Program,
+	pd:         ^checked.Procedure,
+	b:          Builder,
+	fn:         ^Function,
+	entry:      Block_ID,
+	local_addr: []Value_ID, // alloca per checked local (INVALID = none/unsupported)
+	failed:     bool,
+	reason:     string, // owned (fmt.aprintf) when set
+	terminated: bool,   // current block already has its terminator
+}
+
+@(private)
+lower_fail :: proc(l: ^Lowerer, reason: string) {
+	if !l.failed {
+		l.failed = true
+		l.reason = fmt.aprintf("%s", reason)
+	}
+}
+
+@(private)
+lower_failf :: proc(l: ^Lowerer, format: string, args: ..any) {
+	if !l.failed {
+		l.failed = true
+		l.reason = fmt.aprintf(format, ..args)
+	}
+}
+
+// lower_procedure lowers one checked procedure into `fn` (initialized here).
+// Returns false with a reason when the procedure uses an unsupported construct.
+// The reason string is allocated and owned by the caller.
+lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checked.Procedure, fn: ^Function) -> (ok: bool, reason: string) {
+	function_init(fn, pd.name)
+
+	l: Lowerer
+	l.tt = tt
+	l.program = program
+	l.pd = pd
+	l.fn = fn
+	builder_init(&l.b, tt, fn)
+	l.local_addr = make([]Value_ID, len(pd.locals))
+	defer delete(l.local_addr)
+	for &a in l.local_addr {
+		a = INVALID_VALUE
+	}
+	if pd.is_foreign || pd.is_asm || pd.is_stub || pd.is_builtin_wrapper {
+		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
+	}
+	if len(pd.returns) > 1 {
+		return false, fmt.aprintf("multiple return values")
+	}
+	for r in pd.returns {
+		append(&fn.return_types, r.type)
+	}
+
+	entry := create_block(&l.b)
+	l.entry = entry
+	switch_block(&l.b, entry)
+
+	// One alloca per scalar local, all in the entry block so they dominate
+	// every use (mem2reg will promote them later). The implicit context local
+	// is not materialized: procedures that actually touch it are unsupported.
+	for &local, i in pd.locals {
+		if i == pd.context_local {
+			continue
+		}
+		cls := value_class(tt, local.type)
+		if cls == .Int || cls == .Float {
+			l.local_addr[i] = alloca(&l.b, local.type)
+		}
+	}
+
+	// Parameters become entry-block IR parameters, stored into their slots.
+	for pi in 0 ..< pd.param_count {
+		if l.local_addr[pi] == INVALID_VALUE {
+			lower_failf(&l, "parameter '%s' has unsupported type", pd.locals[pi].name)
+			break
+		}
+		p := add_param(&l.b, pd.locals[pi].type)
+		store(&l.b, l.local_addr[pi], p)
+	}
+
+	// Named results are ordinary locals zero-initialized on entry, matching
+	// the direct emitter.
+	for ri in pd.returns {
+		if l.failed {
+			break
+		}
+		if ri.local < 0 {
+			continue
+		}
+		if l.local_addr[ri.local] == INVALID_VALUE {
+			lower_failf(&l, "named result has unsupported type")
+			break
+		}
+		zero := zero_value(&l, ri.type)
+		if !l.failed {
+			store(&l.b, l.local_addr[ri.local], zero)
+		}
+	}
+
+	for stmt in pd.stmts {
+		if l.failed || l.terminated {
+			break
+		}
+		lower_stmt(&l, stmt)
+	}
+
+	if l.failed {
+		return false, l.reason
+	}
+	if !l.terminated {
+		if len(pd.returns) == 0 {
+			ret_void(&l.b)
+			l.terminated = true
+		} else {
+			return false, fmt.aprintf("procedure falls off the end")
+		}
+	}
+	return true, ""
+}
+
+@(private)
+zero_value :: proc(l: ^Lowerer, type_id: types.ID) -> Value_ID {
+	if value_class(l.tt, type_id) == .Float {
+		return const_float(&l.b, type_id, 0)
+	}
+	return const_int(&l.b, type_id, 0)
+}
+
+// local_slot returns the address of a checked local, checking that the local
+// is representable (scalar, not the implicit context).
+@(private)
+local_slot :: proc(l: ^Lowerer, index: int) -> Value_ID {
+	if index == l.pd.context_local {
+		lower_fail(l, "use of the implicit context local")
+		return INVALID_VALUE
+	}
+	if index < 0 || index >= len(l.local_addr) {
+		lower_failf(l, "local index %d out of range", index)
+		return INVALID_VALUE
+	}
+	if l.local_addr[index] == INVALID_VALUE {
+		lower_failf(l, "local '%s' has unsupported type", l.pd.locals[index].name)
+		return INVALID_VALUE
+	}
+	return l.local_addr[index]
+}
+
+@(private)
+lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	if l.failed || l.terminated {
+		return
+	}
+	#partial switch stmt.kind {
+	case .Init_Local:
+		local_type := l.pd.locals[stmt.local].type
+		addr := local_slot(l, stmt.local)
+		if l.failed {
+			return
+		}
+		if stmt.expr == nil {
+			v := zero_value(l, local_type)
+			store(&l.b, addr, v)
+		} else {
+			v := lower_expr(l, stmt.expr)
+			if l.failed {
+				return
+			}
+			store(&l.b, addr, v)
+		}
+
+	case .Init_Locals:
+		if len(stmt.exprs) == 0 {
+			for index in stmt.locals {
+				local_type := l.pd.locals[index].type
+				addr := local_slot(l, index)
+				if l.failed {
+					return
+				}
+				store(&l.b, addr, zero_value(l, local_type))
+			}
+		} else if len(stmt.exprs) == len(stmt.locals) {
+			for index, i in stmt.locals {
+				local_type := l.pd.locals[index].type
+				v := lower_expr(l, stmt.exprs[i])
+				if l.failed {
+					return
+				}
+				addr := local_slot(l, index)
+				if l.failed {
+					return
+				}
+				store(&l.b, addr, v)
+			}
+		} else {
+			lower_fail(l, "multi-value initialization")
+		}
+
+	case .Assign:
+		addr := lower_addr(l, stmt.lhs)
+		if l.failed {
+			return
+		}
+		if stmt.assign_op == .Set {
+			v := lower_expr(l, stmt.expr)
+			if l.failed {
+				return
+			}
+			store(&l.b, addr, v)
+		} else {
+			old := load(&l.b, addr, stmt.lhs.type)
+			rhs := lower_expr(l, stmt.expr)
+			if l.failed {
+				return
+			}
+			res := lower_compound(l, stmt.assign_op, stmt.lhs.type, old, rhs)
+			if l.failed {
+				return
+			}
+			store(&l.b, addr, res)
+		}
+
+	case .Multi_Assign:
+		if len(stmt.exprs) != len(stmt.lhs_list) {
+			lower_fail(l, "multi-return assignment")
+			return
+		}
+		// Evaluate target addresses once (left to right), then all right-hand
+		// values, then store - parallel-assignment semantics.
+		addrs := make([]Value_ID, len(stmt.lhs_list))
+		defer delete(addrs)
+		for lhs, i in stmt.lhs_list {
+			addrs[i] = lower_addr(l, lhs)
+			if l.failed {
+				return
+			}
+		}
+		vals := make([]Value_ID, len(stmt.exprs))
+		defer delete(vals)
+		for expr, i in stmt.exprs {
+			vals[i] = lower_expr(l, expr)
+			if l.failed {
+				return
+			}
+		}
+		for addr, i in addrs {
+			store(&l.b, addr, vals[i])
+		}
+
+	case .Return:
+		if len(l.pd.returns) == 0 {
+			ret_void(&l.b)
+		} else {
+			ri := &l.pd.returns[0]
+			if stmt.expr != nil {
+				v := lower_expr(l, stmt.expr)
+				if l.failed {
+					return
+				}
+				if ri.local >= 0 {
+					addr := local_slot(l, ri.local)
+					if l.failed {
+						return
+					}
+					store(&l.b, addr, v)
+					v = load(&l.b, addr, ri.type)
+				}
+				ret(&l.b, v)
+			} else {
+				if ri.local < 0 {
+					lower_fail(l, "missing return value")
+					return
+				}
+				addr := local_slot(l, ri.local)
+				if l.failed {
+					return
+				}
+				v := load(&l.b, addr, ri.type)
+				ret(&l.b, v)
+			}
+		}
+		l.terminated = true
+
+	case .Expr:
+		_ = lower_expr(l, stmt.expr)
+
+	case .If:
+		lower_if(l, stmt)
+
+	case .Block:
+		for s in stmt.body {
+			if l.failed || l.terminated {
+				break
+			}
+			lower_stmt(l, s)
+		}
+
+	case:
+		lower_failf(l, "unsupported statement: %s", stmt.kind)
+	}
+}
+
+@(private)
+lower_if :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	if stmt.init != nil {
+		lower_stmt(l, stmt.init)
+		if l.failed || l.terminated {
+			return
+		}
+	}
+	cond := lower_expr(l, stmt.cond)
+	if l.failed {
+		return
+	}
+	then_bb := create_block(&l.b)
+	else_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
+	cond_br(&l.b, cond, then_bb, else_bb)
+
+	switch_block(&l.b, then_bb)
+	l.terminated = false
+	for s in stmt.body {
+		if l.failed || l.terminated {
+			break
+		}
+		lower_stmt(l, s)
+	}
+	then_falls := !l.failed && !l.terminated
+	if then_falls {
+		br(&l.b, join_bb)
+	}
+
+	switch_block(&l.b, else_bb)
+	l.terminated = false
+	for s in stmt.else_body {
+		if l.failed || l.terminated {
+			break
+		}
+		lower_stmt(l, s)
+	}
+	else_falls := !l.failed && !l.terminated
+	if else_falls {
+		br(&l.b, join_bb)
+	}
+
+	if l.failed {
+		return
+	}
+	switch_block(&l.b, join_bb)
+	if then_falls || else_falls {
+		l.terminated = false
+	} else {
+		unreachable(&l.b)
+		l.terminated = true
+	}
+}
+
+@(private)
+lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if l.failed {
+		return INVALID_VALUE
+	}
+	if e == nil {
+		lower_fail(l, "missing expression")
+		return INVALID_VALUE
+	}
+	#partial switch e.kind {
+	case .Int_Literal:
+		if e.int_wide {
+			lower_fail(l, "128-bit integer literal")
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.type) != .Int {
+			lower_failf(l, "integer literal of unsupported type")
+			return INVALID_VALUE
+		}
+		return const_int(&l.b, e.type, normalize_int_bits(types.kind_of(l.tt, e.type), e.int_value))
+
+	case .Float_Literal:
+		if value_class(l.tt, e.type) != .Float {
+			lower_fail(l, "float literal of unsupported type")
+			return INVALID_VALUE
+		}
+		v := e.float_value
+		if types.kind_of(l.tt, e.type) == .F32 {
+			v = f64(f32(v))
+		}
+		return const_float(&l.b, e.type, v)
+
+	case .Bool_Literal:
+		return const_int(&l.b, e.type, e.bool_value ? 1 : 0)
+
+	case .Nil_Literal:
+		if value_class(l.tt, e.type) != .Int {
+			lower_fail(l, "nil of unsupported type")
+			return INVALID_VALUE
+		}
+		return const_int(&l.b, e.type, 0)
+
+	case .Local:
+		addr := local_slot(l, e.local)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return load(&l.b, addr, e.type)
+
+	case .Global:
+		if e.global < 0 || e.global >= len(l.program.globals) {
+			lower_fail(l, "global index out of range")
+			return INVALID_VALUE
+		}
+		g := &l.program.globals[e.global]
+		if g.is_foreign || g.is_thread_local {
+			lower_failf(l, "unsupported global '%s'", g.name)
+			return INVALID_VALUE
+		}
+		ptr := global_addr(&l.b, types.add_pointer(l.tt, g.type), e.global)
+		return load(&l.b, ptr, g.type)
+
+	case .Unary:
+		x := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return lower_unary(l, e, x)
+
+	case .Binary:
+		if e.binary_op == .LAnd || e.binary_op == .LOr {
+			return lower_short_circuit(l, e)
+		}
+		x := lower_expr(l, e.left)
+		y := lower_expr(l, e.right)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return lower_binary(l, e.binary_op, e.type, x, y)
+
+	case .Call:
+		return lower_call(l, e)
+
+	case .Conversion:
+		return lower_conversion(l, e)
+
+	case .Address_Of:
+		return lower_addr(l, e.left)
+
+	case .Deref:
+		p := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return load(&l.b, p, e.type)
+
+	case .Field:
+		addr := lower_addr(l, e)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return load(&l.b, addr, e.type)
+
+	case .Proc_Value:
+		if e.callee < 0 || value_class(l.tt, e.type) != .Int {
+			lower_fail(l, "unsupported procedure value")
+			return INVALID_VALUE
+		}
+		return proc_addr(&l.b, e.type, e.callee)
+
+	case .Transmute:
+		x := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		if types.size_of(l.tt, e.left.type) != types.size_of(l.tt, e.type) {
+			lower_fail(l, "transmute of different sizes")
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.type) != .Int && value_class(l.tt, e.type) != .Float {
+			lower_fail(l, "transmute of unsupported type")
+			return INVALID_VALUE
+		}
+		return convert(&l.b, .Bitcast, e.type, x)
+
+	case:
+		lower_failf(l, "unsupported expression: %s", e.kind)
+		return INVALID_VALUE
+	}
+}
+
+@(private)
+lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if l.failed {
+		return INVALID_VALUE
+	}
+	if e == nil {
+		lower_fail(l, "missing lvalue")
+		return INVALID_VALUE
+	}
+	#partial switch e.kind {
+	case .Local:
+		return local_slot(l, e.local)
+
+	case .Global:
+		if e.global < 0 || e.global >= len(l.program.globals) {
+			lower_fail(l, "global index out of range")
+			return INVALID_VALUE
+		}
+		g := &l.program.globals[e.global]
+		if g.is_foreign || g.is_thread_local {
+			lower_failf(l, "unsupported global '%s'", g.name)
+			return INVALID_VALUE
+		}
+		return global_addr(&l.b, types.add_pointer(l.tt, g.type), e.global)
+
+	case .Deref:
+		return lower_expr(l, e.left)
+
+	case .Field:
+		base := e.left
+		bk := types.kind_of(l.tt, base.type)
+		base_addr: Value_ID
+		if bk == .Pointer || bk == .Multi_Pointer || bk == .Rawptr {
+			base_addr = lower_expr(l, base)
+		} else {
+			base_addr = lower_addr(l, base)
+		}
+		if l.failed {
+			return INVALID_VALUE
+		}
+		ptr_type := types.add_pointer(l.tt, e.type)
+		return field_ptr(&l.b, base_addr, e.field_offset, ptr_type)
+
+	case .Index:
+		base := e.left
+		bk := types.kind_of(l.tt, base.type)
+		if bk != .Multi_Pointer {
+			lower_fail(l, "bounds-checked indexing")
+			return INVALID_VALUE
+		}
+		base_addr := lower_expr(l, base)
+		idx := lower_expr(l, e.right)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		stride := types.size_of(l.tt, e.type)
+		ptr_type := types.add_pointer(l.tt, e.type)
+		return elem_ptr(&l.b, base_addr, idx, stride, 0, ptr_type)
+
+	case:
+		lower_failf(l, "unsupported lvalue: %s", e.kind)
+		return INVALID_VALUE
+	}
+}
+
+// normalize_int_bits applies the storage-width normalization of the direct
+// emitter (sign- or zero-extension of sub-64-bit integer kinds).
+normalize_int_bits :: proc(k: types.Kind, v: u64) -> u64 {
+	#partial switch k {
+	case .I8:
+		return u64(i64(i8(v)))
+	case .I16:
+		return u64(i64(i16(v)))
+	case .I32:
+		return u64(i64(i32(v)))
+	case .U8, .Bool:
+		return u64(u8(v))
+	case .U16, .F16:
+		return u64(u16(v))
+	case .U32:
+		return u64(u32(v))
+	case:
+		return v
+	}
+}
+
+@(private)
+is_float_scalar :: proc(k: types.Kind) -> bool {
+	return k == .F32 || k == .F64
+}
+
+// is_int_rep is true for types represented by one integer word.
+@(private)
+is_int_rep :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	k := types.kind_of(tt, id)
+	#partial switch k {
+	case .Invalid, .Void, .F32, .F64, .Complex64, .Complex128, .Struct, .Array, .Union, .String, .Slice, .Any, .Dynamic, .Map, .Simd, .Matrix, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Soa_Pointer, .Context:
+		return false
+	case:
+		return true
+	}
+}
+
+@(private)
+lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID) -> Value_ID {
+	#partial switch e.unary_op {
+	case .Neg:
+		if is_float_scalar(types.kind_of(l.tt, e.type)) {
+			return unary(&l.b, .FNeg, e.type, x)
+		}
+		return unary(&l.b, .Neg, e.type, x)
+	case .Not:
+		if types.kind_of(l.tt, e.type) == .Bool {
+			one := const_int(&l.b, e.type, 1)
+			return binary(&l.b, .Xor, e.type, x, one)
+		}
+		return unary(&l.b, .Not, e.type, x)
+	case .Complement:
+		return unary(&l.b, .Not, e.type, x)
+	case:
+		lower_failf(l, "unsupported unary operator: %s", e.unary_op)
+		return INVALID_VALUE
+	}
+}
+
+@(private)
+cmp_pred :: proc(op: checked.Binary_Op, signed: bool) -> Cmp_Pred {
+	#partial switch op {
+	case .Eq: return .Eq
+	case .Ne: return .Ne
+	case .Lt: return signed ? .Lt : .Ult
+	case .Le: return signed ? .Le : .Ule
+	case .Gt: return signed ? .Gt : .Ugt
+	case .Ge: return signed ? .Ge : .Uge
+	}
+	return .Eq
+}
+
+@(private)
+lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, type_id: types.ID, x, y: Value_ID) -> Value_ID {
+	k := types.kind_of(l.tt, type_id)
+	signed := types.is_signed_integer(l.tt, type_id)
+	if is_float_scalar(k) {
+		#partial switch op {
+		case .Add: return binary(&l.b, .FAdd, type_id, x, y)
+		case .Sub: return binary(&l.b, .FSub, type_id, x, y)
+		case .Mul: return binary(&l.b, .FMul, type_id, x, y)
+		case .Quo: return binary(&l.b, .FDiv, type_id, x, y)
+		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+			return fcmp(&l.b, cmp_pred(op, true), x, y)
+		case:
+			lower_failf(l, "unsupported float binary operator: %s", op)
+			return INVALID_VALUE
+		}
+	}
+	#partial switch op {
+	case .Add: return binary(&l.b, .Add, type_id, x, y)
+	case .Sub: return binary(&l.b, .Sub, type_id, x, y)
+	case .Mul: return binary(&l.b, .Mul, type_id, x, y)
+	case .Quo: return binary(&l.b, signed ? .SDiv : .UDiv, type_id, x, y)
+	case .Rem, .Mod: return binary(&l.b, signed ? .SRem : .URem, type_id, x, y)
+	case .And: return binary(&l.b, .And, type_id, x, y)
+	case .Or: return binary(&l.b, .Or, type_id, x, y)
+	case .Xor: return binary(&l.b, .Xor, type_id, x, y)
+	case .AndNot:
+		not_y := unary(&l.b, .Not, type_id, y)
+		return binary(&l.b, .And, type_id, x, not_y)
+	case .Shl: return binary(&l.b, .Shl, type_id, x, y)
+	case .Shr: return binary(&l.b, signed ? .Sar : .Shr, type_id, x, y)
+	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+		return icmp(&l.b, cmp_pred(op, signed), type_id, x, y)
+	case:
+		lower_failf(l, "unsupported binary operator: %s", op)
+		return INVALID_VALUE
+	}
+}
+
+@(private)
+lower_compound :: proc(l: ^Lowerer, op: checked.Assign_Op, type_id: types.ID, x, y: Value_ID) -> Value_ID {
+	signed := types.is_signed_integer(l.tt, type_id)
+	is_float := is_float_scalar(types.kind_of(l.tt, type_id))
+	if is_float {
+		#partial switch op {
+		case .Add: return binary(&l.b, .FAdd, type_id, x, y)
+		case .Sub: return binary(&l.b, .FSub, type_id, x, y)
+		case .Mul: return binary(&l.b, .FMul, type_id, x, y)
+		case .Quo: return binary(&l.b, .FDiv, type_id, x, y)
+		case:
+			lower_failf(l, "unsupported float compound assignment: %s", op)
+			return INVALID_VALUE
+		}
+	}
+	#partial switch op {
+	case .Add: return binary(&l.b, .Add, type_id, x, y)
+	case .Sub: return binary(&l.b, .Sub, type_id, x, y)
+	case .Mul: return binary(&l.b, .Mul, type_id, x, y)
+	case .Quo: return binary(&l.b, signed ? .SDiv : .UDiv, type_id, x, y)
+	case .Rem, .Mod: return binary(&l.b, signed ? .SRem : .URem, type_id, x, y)
+	case .And: return binary(&l.b, .And, type_id, x, y)
+	case .Or: return binary(&l.b, .Or, type_id, x, y)
+	case .Xor: return binary(&l.b, .Xor, type_id, x, y)
+	case .AndNot:
+		not_y := unary(&l.b, .Not, type_id, y)
+		return binary(&l.b, .And, type_id, x, not_y)
+	case .Shl: return binary(&l.b, .Shl, type_id, x, y)
+	case .Shr: return binary(&l.b, signed ? .Sar : .Shr, type_id, x, y)
+	case:
+		lower_failf(l, "unsupported compound assignment: %s", op)
+		return INVALID_VALUE
+	}
+}
+
+// lower_short_circuit lowers `a && b` / `a || b` into branches and a phi.
+@(private)
+lower_short_circuit :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	left := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	join := create_block(&l.b)
+	result := INVALID_VALUE
+	if e.binary_op == .LAnd {
+		rhs_bb := create_block(&l.b)
+		false_bb := create_block(&l.b)
+		cond_br(&l.b, left, rhs_bb, false_bb)
+
+		switch_block(&l.b, rhs_bb)
+		l.terminated = false
+		right := lower_expr(l, e.right)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		rhs_end := l.b.current
+		br(&l.b, join)
+
+		switch_block(&l.b, false_bb)
+		l.terminated = false
+		false_v := const_int(&l.b, e.type, 0)
+		br(&l.b, join)
+
+		switch_block(&l.b, join)
+		l.terminated = false
+		result = phi(&l.b, e.type, []Value_ID{right, false_v}, []Block_ID{rhs_end, false_bb})
+	} else {
+		true_bb := create_block(&l.b)
+		rhs_bb := create_block(&l.b)
+		cond_br(&l.b, left, true_bb, rhs_bb)
+
+		switch_block(&l.b, true_bb)
+		l.terminated = false
+		true_v := const_int(&l.b, e.type, 1)
+		br(&l.b, join)
+
+		switch_block(&l.b, rhs_bb)
+		l.terminated = false
+		right := lower_expr(l, e.right)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		rhs_end := l.b.current
+		br(&l.b, join)
+
+		switch_block(&l.b, join)
+		l.terminated = false
+		result = phi(&l.b, e.type, []Value_ID{true_v, right}, []Block_ID{true_bb, rhs_end})
+	}
+	return result
+}
+
+@(private)
+lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if e.callee < 0 || e.callee >= len(l.program.procs) {
+		lower_fail(l, "indirect call")
+		return INVALID_VALUE
+	}
+	callee := &l.program.procs[e.callee]
+	if callee.is_foreign {
+		lower_failf(l, "foreign call to '%s'", callee.name)
+		return INVALID_VALUE
+	}
+	if len(callee.returns) > 1 {
+		lower_failf(l, "call to '%s' with multiple results", callee.name)
+		return INVALID_VALUE
+	}
+	args := make([]Value_ID, len(e.args))
+	defer delete(args)
+	for a, i in e.args {
+		if a.kind == .Spread || a.kind == .Variadic_Pack {
+			lower_fail(l, "variadic call argument")
+			return INVALID_VALUE
+		}
+		args[i] = lower_expr(l, a)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	param_types := make([]types.ID, callee.param_count)
+	defer delete(param_types)
+	for i in 0 ..< callee.param_count {
+		param_types[i] = callee.locals[i].type
+	}
+	ret_types := make([]types.ID, len(callee.returns))
+	defer delete(ret_types)
+	for r, i in callee.returns {
+		ret_types[i] = r.type
+	}
+	ptype := types.add_proc_type(l.tt, param_types, ret_types, callee.is_variadic, !callee.has_context)
+	callee_v := proc_addr(&l.b, ptype, e.callee)
+	ret_type := e.type
+	if types.kind_of(l.tt, ret_type) == .Void {
+		ret_type = types.INVALID
+	}
+	return call(&l.b, callee_v, args, ret_type)
+}
+
+@(private)
+lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	x := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	src := e.left.type
+	dst := e.type
+	if src == dst {
+		return x
+	}
+	sk := types.kind_of(l.tt, src)
+	dk := types.kind_of(l.tt, dst)
+	ssz := types.size_of(l.tt, src)
+	dsz := types.size_of(l.tt, dst)
+	if is_float_scalar(sk) {
+		if is_float_scalar(dk) {
+			if dsz > ssz {
+				return convert(&l.b, .FPExt, dst, x)
+			} else if dsz < ssz {
+				return convert(&l.b, .FPTrunc, dst, x)
+			}
+			return convert(&l.b, .Bitcast, dst, x)
+		}
+		if is_int_rep(l.tt, dst) {
+			if types.is_signed_integer(l.tt, dst) {
+				return convert(&l.b, .FPToSI, dst, x)
+			}
+			return convert(&l.b, .FPToUI, dst, x)
+		}
+		lower_fail(l, "unsupported float conversion")
+		return INVALID_VALUE
+	}
+	if is_float_scalar(dk) {
+		if types.is_signed_integer(l.tt, src) {
+			return convert(&l.b, .SIToFP, dst, x)
+		}
+		return convert(&l.b, .UIToFP, dst, x)
+	}
+	if is_int_rep(l.tt, src) && is_int_rep(l.tt, dst) {
+		if dsz < ssz {
+			return convert(&l.b, .Trunc, dst, x)
+		}
+		op: u8 = types.is_signed_integer(l.tt, src) ? 1 : 0
+		return convert(&l.b, .Ext, dst, x, op)
+	}
+	lower_fail(l, "unsupported conversion")
+	return INVALID_VALUE
+}

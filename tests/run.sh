@@ -22,7 +22,7 @@ unit_logs=()
 for pkg in "${packages[@]}"; do
 	log="$TMP/logs/unit_${pkg//\//_}.log"
 	echo "-- $pkg" > "$log"
-	( "$ODIN" test "$ROOT/$pkg" ) >>"$log" 2>&1 &
+	( ODINC_BIN="$ROOT/bin/odinc" "$ODIN" test "$ROOT/$pkg" ) >>"$log" 2>&1 &
 	unit_pids+=("$!")
 	unit_logs+=("$log")
 done
