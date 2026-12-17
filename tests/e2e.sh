@@ -6664,6 +6664,28 @@ main :: proc() {
 	check(E)
 }'
 
+# pop_safe returns (value, ok): the ok slot sits after the value rounded up
+# to 8 bytes, and it must not be read from the value's own bytes. A #packed
+# element of size 9 puts its (zero) second byte at offset 8, which used to be
+# read as the ok flag, so a successful pop reported false.
+build_and_run pop_safe_multi_assign_narrow_elem 0 'package main
+P :: struct #packed { a: u8, b: u64 }
+check :: proc($E: typeid, mk: proc(i: int) -> E) {
+	d: [dynamic]E
+	defer delete(d)
+	append(&d, mk(5))
+	dp, dok := pop_safe(&d)
+	if !dok || len(d) != 0 || dp != mk(5) { panic("bad pop_safe") }
+	soa: #soa[dynamic]E
+	defer delete(soa)
+	append(&soa, mk(6))
+	sp, sok := pop_safe(&soa)
+	if !sok || len(soa) != 0 || sp != mk(6) { panic("bad soa pop_safe") }
+}
+main :: proc() {
+	check(P, proc(i: int) -> P { return {u8(i), 0} })
+}'
+
 # raw_data on a by-reference loop variable must see through the reference
 # (the loop var is stored as a pointer internally).
 build_and_run_output raw_data_on_by_reference_loop_var 0 $'true\ntrue' 'package main

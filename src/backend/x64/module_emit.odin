@@ -14036,6 +14036,9 @@ call_return_type_at :: proc(p: ^Proc_Builder, e: ^checked.Expr, index: int) -> t
 	if e.kind == .Overflow_Op {
 		return e.type if index == 0 else types.BOOL
 	}
+	if e.kind == .Pop && e.or_index == 1 {
+		return e.type if index == 0 else types.BOOL
+	}
 	if e.kind == .Simd_Deinterleave {
 		return types.add_simd(&p.m.program.types, types.elem_of(&p.m.program.types, e.left.type), types.info_of(&p.m.program.types, e.left.type).array_len / e.or_index)
 	}
