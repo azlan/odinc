@@ -1,0 +1,479 @@
+// Declaration-level package interface payload (docs/export_data_design.md,
+// S5): procedure signatures, globals, value constants and the small
+// package-scoped maps that the declaration passes fill in.
+//
+// The type payload (package_interface.odin) makes a cached package's named
+// types exist; this payload makes their declarations exist too, so the
+// signature/const/global passes can skip real sema work instead of only
+// recreating types.
+//
+// It is a trailing section of the same blob, so old readers skip it and a
+// package whose declarations cannot be represented simply omits them (the
+// checker then re-checks those declarations normally).
+//
+// Same rules as the rest of the format: deterministic order, bound-checked
+// reads, no raw table IDs (type references go through Ref: builtin ID or
+// canonical key).
+
+package types
+
+// Interface_Local mirrors checked.Local for the signature part of a procedure.
+Interface_Local :: struct {
+	name:    string,
+	type:    ID,
+	any_int: bool,
+	is_ref:  bool,
+}
+
+// Interface_Return mirrors checked.Return_Info (the AST default expression is
+// re-linked from the retained AST by the checker).
+Interface_Return :: struct {
+	type:  ID,
+	name:  string,
+	local: int,
+}
+
+// Interface_Proc is one package procedure's checked signature. Body state is
+// not part of it: the interface covers the front end, and the checker never
+// re-checks an interface-provided body in check mode.
+Interface_Proc :: struct {
+	name:               string,
+	is_variadic:        bool,
+	is_foreign:         bool,
+	is_never:           bool,
+	optional_ok:        bool,
+	is_stub:            bool,
+	is_builtin_wrapper: bool,
+	is_init:            bool,
+	is_fini:            bool,
+	is_asm:             bool,
+	no_bounds_check:    bool,
+	has_context:        bool,
+	context_local:      int,
+	variadic_index:     int,
+	variadic_elem:      ID,
+	return_type:        ID,
+	param_count:        int,
+	body_local_base:    int,
+	deferred_kind:      u8,
+	deferred_name:      string,
+	foreign_link_name:  string,
+	locals:             []Interface_Local,
+	returns:            []Interface_Return,
+}
+
+// Interface_Const_Value mirrors sema.Const_Value.
+Interface_Const_Value :: struct {
+	type:         ID,
+	int_value:    u64,
+	int_hi:       u64,
+	int_wide:     bool,
+	bool_value:   bool,
+	float_value:  f64,
+	imag_value:   f64,
+	j_value:      f64,
+	k_value:      f64,
+	string_bytes: []u8,
+	bytes:        []u8,
+}
+
+// Interface_Const is one resolved top-level constant.
+Interface_Const :: struct {
+	name:  string,
+	value: Interface_Const_Value,
+}
+
+// Interface_Global is one package global whose initialization can be replayed
+// from the stored values (no runtime init descriptors).
+Interface_Global :: struct {
+	name:              string,
+	type:              ID,
+	int_value:         u64,
+	float_value:       f64,
+	imag_value:        f64,
+	bool_value:        bool,
+	string_bytes:      []u8,
+	aggregate_bytes:   []u8,
+	zero_initialized:  bool,
+	is_const:          bool,
+	is_thread_local:   bool,
+	is_foreign:        bool,
+	foreign_link_name: string,
+	// The constant value of the initializer when the normal pass recorded one
+	// (const_env.global_consts), so constant folding of other declarations
+	// sees the same value.
+	has_const_value: bool,
+	const_value:     Interface_Const_Value,
+}
+
+// Interface_Shape is one anon_struct_shapes entry: the shape key is
+// canonical (field types are canonical keys, not local IDs) and id is the
+// struct it interned.
+Interface_Shape :: struct {
+	key: string,
+	id:  ID,
+}
+
+Interface_Int_Entry :: struct {
+	name:  string,
+	value: int,
+}
+
+// Interface_Decls is the declaration section of one package interface.
+// Strings and byte slices alias the input buffer on import; the caller copies
+// what must outlive it. Containers are owned and freed by
+// interface_decls_destroy.
+Interface_Decls :: struct {
+	procs:             [dynamic]Interface_Proc,
+	globals:           [dynamic]Interface_Global,
+	consts:            [dynamic]Interface_Const,
+	shapes:            [dynamic]Interface_Shape,
+	const_array_lens:  [dynamic]Interface_Int_Entry,
+	global_array_lens: [dynamic]Interface_Int_Entry,
+}
+
+// IFACE_SECTION_DECLS is the trailing-section id of the declaration payload.
+IFACE_SECTION_DECLS :: u16(1)
+
+// interface_decls_destroy frees the containers the reader allocated. Strings
+// and byte payloads alias the interface buffer and are not freed.
+interface_decls_destroy :: proc(d: ^Interface_Decls) {
+	for &p in d.procs {
+		delete(p.locals)
+		delete(p.returns)
+	}
+	delete(d.procs)
+	delete(d.globals)
+	delete(d.consts)
+	delete(d.shapes)
+	delete(d.const_array_lens)
+	delete(d.global_array_lens)
+	d^ = {}
+}
+
+// ---------------------------------------------------------------------------
+// Writer helpers
+// ---------------------------------------------------------------------------
+
+@(private)
+ew_bytes :: proc(w: ^[dynamic]u8, b: []u8) {
+	ew_u32(w, u32(len(b)))
+	for v in b {
+		ew_u8(w, v)
+	}
+}
+
+@(private)
+er_bytes :: proc(r: ^Export_Reader) -> []u8 {
+	n := er_count(r)
+	if r.err != .None {
+		return nil
+	}
+	if n > len(r.data) - r.pos {
+		r.err = .Truncated
+		return nil
+	}
+	out := r.data[r.pos:r.pos + n]
+	r.pos += n
+	return out
+}
+
+@(private)
+ew_f64 :: proc(w: ^[dynamic]u8, v: f64) {
+	ew_u64(w, transmute(u64)v)
+}
+
+@(private)
+er_f64 :: proc(r: ^Export_Reader) -> f64 {
+	return transmute(f64)er_u64(r)
+}
+
+@(private)
+iw_const_value :: proc(w: ^[dynamic]u8, t: ^Table, v: Interface_Const_Value) {
+	ew_ref(w, t, v.type)
+	ew_u64(w, v.int_value)
+	ew_u64(w, v.int_hi)
+	ew_bool(w, v.int_wide)
+	ew_bool(w, v.bool_value)
+	ew_f64(w, v.float_value)
+	ew_f64(w, v.imag_value)
+	ew_f64(w, v.j_value)
+	ew_f64(w, v.k_value)
+	ew_bytes(w, v.string_bytes)
+	ew_bytes(w, v.bytes)
+}
+
+@(private)
+ir_const_value :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> Interface_Const_Value {
+	v: Interface_Const_Value
+	ref := er_ref(r)
+	if r.err != .None {
+		return v
+	}
+	v.type = resolve_ref(ii, ref)
+	v.int_value = er_u64(r)
+	v.int_hi = er_u64(r)
+	v.int_wide = er_bool(r)
+	v.bool_value = er_bool(r)
+	v.float_value = er_f64(r)
+	v.imag_value = er_f64(r)
+	v.j_value = er_f64(r)
+	v.k_value = er_f64(r)
+	v.string_bytes = er_bytes(r)
+	v.bytes = er_bytes(r)
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// Section write / read
+// ---------------------------------------------------------------------------
+
+// interface_decls_write appends the declaration section (header + payload).
+@(private)
+interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls) {
+	section: [dynamic]u8
+	defer delete(section)
+	ew_u32(&section, u32(len(d.procs)))
+	for &p in d.procs {
+		ew_string(&section, p.name)
+		ew_bool(&section, p.is_variadic)
+		ew_bool(&section, p.is_foreign)
+		ew_bool(&section, p.is_never)
+		ew_bool(&section, p.optional_ok)
+		ew_bool(&section, p.is_stub)
+		ew_bool(&section, p.is_builtin_wrapper)
+		ew_bool(&section, p.is_init)
+		ew_bool(&section, p.is_fini)
+		ew_bool(&section, p.is_asm)
+		ew_bool(&section, p.no_bounds_check)
+		ew_bool(&section, p.has_context)
+		ew_int(&section, p.context_local)
+		ew_int(&section, p.variadic_index)
+		ew_ref(&section, t, p.variadic_elem)
+		ew_ref(&section, t, p.return_type)
+		ew_int(&section, p.param_count)
+		ew_int(&section, p.body_local_base)
+		ew_u8(&section, p.deferred_kind)
+		ew_string(&section, p.deferred_name)
+		ew_string(&section, p.foreign_link_name)
+		ew_u32(&section, u32(len(p.locals)))
+		for l in p.locals {
+			ew_string(&section, l.name)
+			ew_ref(&section, t, l.type)
+			ew_bool(&section, l.any_int)
+			ew_bool(&section, l.is_ref)
+		}
+		ew_u32(&section, u32(len(p.returns)))
+		for ret in p.returns {
+			ew_ref(&section, t, ret.type)
+			ew_string(&section, ret.name)
+			ew_int(&section, ret.local)
+		}
+	}
+	ew_u32(&section, u32(len(d.globals)))
+	for &g in d.globals {
+		ew_string(&section, g.name)
+		ew_ref(&section, t, g.type)
+		ew_u64(&section, g.int_value)
+		ew_f64(&section, g.float_value)
+		ew_f64(&section, g.imag_value)
+		ew_bool(&section, g.bool_value)
+		ew_bytes(&section, g.string_bytes)
+		ew_bytes(&section, g.aggregate_bytes)
+		ew_bool(&section, g.zero_initialized)
+		ew_bool(&section, g.is_const)
+		ew_bool(&section, g.is_thread_local)
+		ew_bool(&section, g.is_foreign)
+		ew_string(&section, g.foreign_link_name)
+		ew_bool(&section, g.has_const_value)
+		if g.has_const_value {
+			iw_const_value(&section, t, g.const_value)
+		}
+	}
+	ew_u32(&section, u32(len(d.consts)))
+	for &cd in d.consts {
+		ew_string(&section, cd.name)
+		iw_const_value(&section, t, cd.value)
+	}
+	ew_u32(&section, u32(len(d.shapes)))
+	for s in d.shapes {
+		ew_string(&section, s.key)
+		ew_ref(&section, t, s.id)
+	}
+	ew_u32(&section, u32(len(d.const_array_lens)))
+	for e in d.const_array_lens {
+		ew_string(&section, e.name)
+		ew_int(&section, e.value)
+	}
+	ew_u32(&section, u32(len(d.global_array_lens)))
+	for e in d.global_array_lens {
+		ew_string(&section, e.name)
+		ew_int(&section, e.value)
+	}
+
+	ew_u16(w, IFACE_SECTION_DECLS)
+	ew_u32(w, u32(len(section)))
+	for b in section {
+		append(w, b)
+	}
+}
+
+// interface_decls_read parses one declaration section. All type references
+// resolve against ii (the interface being imported) so records inside the
+// section may reference each other and the target table.
+@(private)
+interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: int) -> (d: Interface_Decls, ok: bool) {
+	if length < 0 || length > len(r.data) - r.pos {
+		r.err = .Truncated
+		return d, false
+	}
+	sub: Export_Reader
+	sub.data = r.data[r.pos:r.pos + length]
+	r.pos += length
+	sr := &sub
+	fail :: proc(ii: ^Interface_Import, sr: ^Export_Reader) -> bool {
+		return ii.err != .None || sr.err != .None
+	}
+
+	n_procs := er_count(sr)
+	for _ in 0 ..< n_procs {
+		if fail(ii, sr) { break }
+		p: Interface_Proc
+		p.name = er_string(sr)
+		p.is_variadic = er_bool(sr)
+		p.is_foreign = er_bool(sr)
+		p.is_never = er_bool(sr)
+		p.optional_ok = er_bool(sr)
+		p.is_stub = er_bool(sr)
+		p.is_builtin_wrapper = er_bool(sr)
+		p.is_init = er_bool(sr)
+		p.is_fini = er_bool(sr)
+		p.is_asm = er_bool(sr)
+		p.no_bounds_check = er_bool(sr)
+		p.has_context = er_bool(sr)
+		p.context_local = er_int(sr)
+		p.variadic_index = er_int(sr)
+		va := er_ref(sr)
+		rt := er_ref(sr)
+		p.param_count = er_int(sr)
+		p.body_local_base = er_int(sr)
+		p.deferred_kind = er_u8(sr)
+		p.deferred_name = er_string(sr)
+		p.foreign_link_name = er_string(sr)
+		n_locals := er_count(sr)
+		locals := make([]Interface_Local, n_locals) if !fail(ii, sr) else nil
+		for _, i in locals {
+			if fail(ii, sr) { break }
+			locals[i].name = er_string(sr)
+			lref := er_ref(sr)
+			locals[i].type = resolve_ref(ii, lref)
+			locals[i].any_int = er_bool(sr)
+			locals[i].is_ref = er_bool(sr)
+		}
+		n_returns := er_count(sr)
+		returns := make([]Interface_Return, n_returns) if !fail(ii, sr) else nil
+		for _, i in returns {
+			if fail(ii, sr) { break }
+			rref := er_ref(sr)
+			returns[i].type = resolve_ref(ii, rref)
+			returns[i].name = er_string(sr)
+			returns[i].local = er_int(sr)
+		}
+		if fail(ii, sr) {
+			delete(locals)
+			delete(returns)
+			break
+		}
+		p.variadic_elem = resolve_ref(ii, va)
+		p.return_type = resolve_ref(ii, rt)
+		if fail(ii, sr) {
+			delete(locals)
+			delete(returns)
+			break
+		}
+		p.locals = locals
+		p.returns = returns
+		append(&d.procs, p)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	n_globals := er_count(sr)
+	for _ in 0 ..< n_globals {
+		if fail(ii, sr) { break }
+		g: Interface_Global
+		g.name = er_string(sr)
+		tref := er_ref(sr)
+		g.type = resolve_ref(ii, tref)
+		g.int_value = er_u64(sr)
+		g.float_value = er_f64(sr)
+		g.imag_value = er_f64(sr)
+		g.bool_value = er_bool(sr)
+		g.string_bytes = er_bytes(sr)
+		g.aggregate_bytes = er_bytes(sr)
+		g.zero_initialized = er_bool(sr)
+		g.is_const = er_bool(sr)
+		g.is_thread_local = er_bool(sr)
+		g.is_foreign = er_bool(sr)
+		g.foreign_link_name = er_string(sr)
+		g.has_const_value = er_bool(sr)
+		if g.has_const_value {
+			g.const_value = ir_const_value(ii, sr)
+		}
+		if fail(ii, sr) { break }
+		append(&d.globals, g)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	n_consts := er_count(sr)
+	for _ in 0 ..< n_consts {
+		if fail(ii, sr) { break }
+		cd: Interface_Const
+		cd.name = er_string(sr)
+		cd.value = ir_const_value(ii, sr)
+		if fail(ii, sr) { break }
+		append(&d.consts, cd)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	n_shapes := er_count(sr)
+	for _ in 0 ..< n_shapes {
+		if fail(ii, sr) { break }
+		shape: Interface_Shape
+		shape.key = er_string(sr)
+		sref := er_ref(sr)
+		shape.id = resolve_ref(ii, sref)
+		if fail(ii, sr) { break }
+		append(&d.shapes, shape)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	n_cal := er_count(sr)
+	for _ in 0 ..< n_cal {
+		if fail(ii, sr) { break }
+		e: Interface_Int_Entry
+		e.name = er_string(sr)
+		e.value = er_int(sr)
+		if fail(ii, sr) { break }
+		append(&d.const_array_lens, e)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	n_gal := er_count(sr)
+	for _ in 0 ..< n_gal {
+		if fail(ii, sr) { break }
+		e: Interface_Int_Entry
+		e.name = er_string(sr)
+		e.value = er_int(sr)
+		if fail(ii, sr) { break }
+		append(&d.global_array_lens, e)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	return d, true
+}

@@ -137,3 +137,129 @@ test_interface_enum_payload :: proc(t: ^testing.T) {
 		testing.expect_value(t, out[0].members[1].value, u64(7))
 	}
 }
+
+// The declaration payload (procedure signatures, globals, constants, shapes)
+// survives the interface round trip with every type reference relocated.
+@(test)
+test_interface_decl_payload :: proc(t: ^testing.T) {
+	tt: Table
+	table_init(&tt)
+	defer table_destroy(&tt)
+	foo := add_struct_placeholder(&tt, "Foo")
+	sd := struct_data(&tt, foo)
+	append(&sd.fields, Field{name = "n", type = INT, offset = 0})
+	sd.size = 8
+	sd.align = 8
+	sd.complete = true
+	info_of(&tt, foo).size = 8
+	info_of(&tt, foo).align = 8
+	foo_ptr := add_pointer(&tt, foo)
+	color := add_enum(&tt, "Color", U8)
+
+	decls: Interface_Decls
+	append(&decls.procs, Interface_Proc{
+		name = "p",
+		param_count = 2,
+		return_type = color,
+		variadic_elem = foo,
+		variadic_index = 1,
+		is_variadic = true,
+		has_context = true,
+		context_local = 2,
+		body_local_base = 3,
+		locals = []Interface_Local{
+			{name = "x", type = foo},
+			{name = "y", type = foo_ptr, any_int = true},
+			{name = "context", type = RAWPTR},
+		},
+		returns = []Interface_Return{{type = color, name = "ok", local = 3}},
+	})
+	append(&decls.globals, Interface_Global{
+		name = "g",
+		type = foo_ptr,
+		int_value = 7,
+		zero_initialized = true,
+		has_const_value = true,
+		const_value = Interface_Const_Value{type = foo, int_value = 9},
+	})
+	append(&decls.consts, Interface_Const{
+		name = "K",
+		value = Interface_Const_Value{type = foo, int_value = 11, string_bytes = transmute([]u8)string("hi")},
+	})
+	append(&decls.shapes, Interface_Shape{key = "S|false|false|n:b:1;", id = foo})
+	append(&decls.const_array_lens, Interface_Int_Entry{name = "K", value = 3})
+
+	keep := make([]bool, len(tt.infos))
+	defer delete(keep)
+	for i in 0 ..< len(keep) {
+		keep[i] = true
+	}
+	data, err := interface_export(&tt, keep, nil, &decls)
+	defer delete(data)
+	interface_decls_destroy(&decls)
+	testing.expect_value(t, err, Export_Error.None)
+
+	dst: Table
+	table_init(&dst)
+	defer table_destroy(&dst)
+	out: Interface_Decls
+	defer interface_decls_destroy(&out)
+	testing.expect_value(t, interface_import(&dst, data, nil, &out), Export_Error.None)
+
+	foo2 := find_named_exact(&dst, "Foo")
+	testing.expect(t, foo2 != INVALID)
+	testing.expect_value(t, len(out.procs), 1)
+	if len(out.procs) == 1 {
+		p := out.procs[0]
+		testing.expect_value(t, p.name, "p")
+		testing.expect_value(t, p.param_count, 2)
+		testing.expect_value(t, p.locals[0].type, foo2)
+		testing.expect_value(t, p.locals[1].type, add_pointer(&dst, foo2))
+		testing.expect(t, p.locals[1].any_int)
+		testing.expect_value(t, p.context_local, 2)
+		testing.expect_value(t, p.body_local_base, 3)
+		testing.expect(t, p.is_variadic)
+		testing.expect(t, p.has_context)
+		testing.expect_value(t, p.variadic_elem, foo2)
+		testing.expect_value(t, p.variadic_index, 1)
+		testing.expect_value(t, len(p.returns), 1)
+		testing.expect_value(t, p.returns[0].name, "ok")
+	}
+	testing.expect_value(t, len(out.globals), 1)
+	if len(out.globals) == 1 {
+		g := out.globals[0]
+		testing.expect_value(t, g.name, "g")
+		testing.expect_value(t, g.type, add_pointer(&dst, foo2))
+		testing.expect_value(t, g.int_value, u64(7))
+		testing.expect(t, g.zero_initialized)
+		testing.expect(t, g.has_const_value)
+		testing.expect_value(t, g.const_value.type, foo2)
+		testing.expect_value(t, g.const_value.int_value, u64(9))
+	}
+	testing.expect_value(t, len(out.consts), 1)
+	if len(out.consts) == 1 {
+		testing.expect_value(t, out.consts[0].name, "K")
+		testing.expect_value(t, out.consts[0].value.int_value, u64(11))
+		testing.expect_value(t, string(out.consts[0].value.string_bytes), "hi")
+	}
+	testing.expect_value(t, len(out.shapes), 1)
+	if len(out.shapes) == 1 {
+		testing.expect_value(t, out.shapes[0].key, "S|false|false|n:b:1;")
+		testing.expect_value(t, out.shapes[0].id, foo2)
+	}
+	testing.expect_value(t, len(out.const_array_lens), 1)
+	if len(out.const_array_lens) == 1 {
+		testing.expect_value(t, out.const_array_lens[0].value, 3)
+	}
+
+	// Corrupting the declaration section must be rejected, not half-applied.
+	for cut in ([]int{len(data) - 1, len(data) - 7}) {
+		bad_dst: Table
+		table_init(&bad_dst)
+		bad: Interface_Decls
+		res := interface_import(&bad_dst, data[:cut], nil, &bad)
+		testing.expectf(t, res != Export_Error.None, "declaration payload truncated at %d accepted", cut)
+		interface_decls_destroy(&bad)
+		table_destroy(&bad_dst)
+	}
+}

@@ -23,7 +23,7 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 
-INTERFACE_FORMAT_VERSION :: u16(2)
+INTERFACE_FORMAT_VERSION :: u16(4)
 INTERFACE_FLAG_DELTA :: u16(1)
 
 @(private)
@@ -275,15 +275,31 @@ ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID) {
 	}
 }
 
+// entry_belongs_to_pkg filters a map key by its flattened package prefix:
+// entries that clearly belong to another package are dropped when exporting
+// package pkg, entries with no package prefix (bare suffixes, builtin names)
+// are kept. This keeps one package's interface from carrying another's state.
+@(private)
+entry_belongs_to_pkg :: proc(name: string, pkg: int) -> bool {
+	if pkg < 0 {
+		return true
+	}
+	origin := package_index_of_name(name)
+	return origin < 0 || origin == pkg
+}
+
 // ew_name_map writes the entries whose type belongs to the interface (or to
 // the builtin prefix), so one package's interface does not carry another's
 // names.
 @(private)
-ew_name_map :: proc(w: ^[dynamic]u8, t: ^Table, m: map[string]ID, keep: []bool) {
+ew_name_map :: proc(w: ^[dynamic]u8, t: ^Table, m: map[string]ID, keep: []bool, pkg: int = -1) {
 	keys := make([dynamic]string, 0, len(m))
 	defer delete(keys)
 	builtin := builtin_prefix().infos
 	for k, v in m {
+		if !entry_belongs_to_pkg(k, pkg) {
+			continue
+		}
 		if int(v) < builtin {
 			append(&keys, k)
 		} else if int(v) < len(keep) && keep[v] {
@@ -299,19 +315,16 @@ ew_name_map :: proc(w: ^[dynamic]u8, t: ^Table, m: map[string]ID, keep: []bool) 
 }
 
 @(private)
-ew_int_map :: proc(w: ^[dynamic]u8, m: map[string]int) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]string, len(m))
+ew_int_map :: proc(w: ^[dynamic]u8, m: map[string]int, pkg: int = -1) {
+	keys := make([dynamic]string, 0, len(m))
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		if entry_belongs_to_pkg(k, pkg) {
+			append(&keys, k)
+		}
 	}
-	slice.sort(keys)
+	slice.sort(keys[:])
+	ew_u32(w, u32(len(keys)))
 	for k in keys {
 		ew_string(w, k)
 		ew_int(w, m[k])
@@ -319,19 +332,16 @@ ew_int_map :: proc(w: ^[dynamic]u8, m: map[string]int) {
 }
 
 @(private)
-ew_string_map :: proc(w: ^[dynamic]u8, m: map[string]string) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]string, len(m))
+ew_string_map :: proc(w: ^[dynamic]u8, m: map[string]string, pkg: int = -1) {
+	keys := make([dynamic]string, 0, len(m))
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		if entry_belongs_to_pkg(k, pkg) {
+			append(&keys, k)
+		}
 	}
-	slice.sort(keys)
+	slice.sort(keys[:])
+	ew_u32(w, u32(len(keys)))
 	for k in keys {
 		ew_string(w, k)
 		ew_string(w, m[k])
@@ -339,19 +349,16 @@ ew_string_map :: proc(w: ^[dynamic]u8, m: map[string]string) {
 }
 
 @(private)
-ew_u64_map :: proc(w: ^[dynamic]u8, m: map[string]u64) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]string, len(m))
+ew_u64_map :: proc(w: ^[dynamic]u8, m: map[string]u64, pkg: int = -1) {
+	keys := make([dynamic]string, 0, len(m))
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		if entry_belongs_to_pkg(k, pkg) {
+			append(&keys, k)
+		}
 	}
-	slice.sort(keys)
+	slice.sort(keys[:])
+	ew_u32(w, u32(len(keys)))
 	for k in keys {
 		ew_string(w, k)
 		ew_u64(w, m[k])
@@ -362,8 +369,10 @@ ew_u64_map :: proc(w: ^[dynamic]u8, m: map[string]u64) {
 // ID) plus the package's name and constant tables. Builtin types are not
 // written; references to them are stable IDs. Generic struct/union templates
 // are AST-backed and not part of the type-table interface (instantiations are
-// ordinary records); they are documented as an S3 item.
-interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil) -> (data: []u8, err: Export_Error) {
+// ordinary records); they are documented as an S3 item. When pkg is given, the
+// declaration-level maps are filtered to entries belonging to that package,
+// and decls (when non-nil) is appended as a trailing section.
+interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil, decls: ^Interface_Decls = nil, pkg: int = -1) -> (data: []u8, err: Export_Error) {
 	w: [dynamic]u8
 	for b in EXPORT_MAGIC {
 		append(&w, b)
@@ -380,12 +389,21 @@ interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil)
 	ew_u32(&w, u32(count))
 	for i in 0 ..< len(t.infos) {
 		if i < len(keep) && keep[i] {
+			// Byte length of the record, so an importer that already has the
+			// type can skip its payload without parsing it.
+			len_pos := len(w)
+			ew_u32(&w, 0)
 			ew_record(&w, t, ID(i))
+			rec_len := u32(len(w) - len_pos - 4)
+			w[len_pos + 0] = u8(rec_len)
+			w[len_pos + 1] = u8(rec_len >> 8)
+			w[len_pos + 2] = u8(rec_len >> 16)
+			w[len_pos + 3] = u8(rec_len >> 24)
 		}
 	}
 
-	ew_name_map(&w, t, t.aliases, keep)
-	ew_name_map(&w, t, t.named_ids, keep)
+	ew_name_map(&w, t, t.aliases, keep, pkg)
+	ew_name_map(&w, t, t.named_ids, keep, pkg)
 
 	kept_enums := 0
 	for e in enums {
@@ -406,9 +424,15 @@ interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil)
 		}
 	}
 
-	ew_int_map(&w, t.array_len_consts)
-	ew_string_map(&w, t.string_consts)
-	ew_u64_map(&w, t.enum_member_values)
+	// array_len_consts is deliberately not carried: recomputing it from the
+	// retained AST (eval_array_len_consts) costs a few ms, while inserting the
+	// whole program's ~48k entries on import costs several times that. The
+	// interface only carries what the AST cannot cheaply reproduce.
+	ew_string_map(&w, t.string_consts, pkg)
+	ew_u64_map(&w, t.enum_member_values, pkg)
+	if decls != nil {
+		interface_decls_write(&w, t, decls)
+	}
 	return w[:], .None
 }
 
@@ -418,18 +442,23 @@ interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil)
 
 @(private)
 Interface_Import :: struct {
-	t:            ^Table,
-	staged:       map[string]Record,
-	materialized: map[string]ID,
-	visiting:     map[string]bool,
-	index:        map[string]ID,
-	err:          Export_Error,
+	t:               ^Table,
+	staged:          map[string]Record,
+	materialized:    map[string]ID,
+	visiting:        map[string]bool,
+	index:           map[string]ID,
+	err:             Export_Error,
+	// Aggregate payloads are patched after every record has a placeholder or
+	// an ID: a struct field may point back at the struct (through a pointer),
+	// which must not be treated as an unanchored cycle.
+	pending_structs: [dynamic]string,
+	pending_unions:  [dynamic]string,
 }
 
 @(private)
-er_record :: proc(r: ^Export_Reader) -> Record {
+er_record_payload :: proc(r: ^Export_Reader, key: string) -> Record {
 	rec: Record
-	rec.key = er_string(r)
+	rec.key = key
 	k := er_u8(r)
 	if r.err != .None {
 		return rec
@@ -708,26 +737,13 @@ materialize_record :: proc(ii: ^Interface_Import, rec: ^Record) -> ID {
 			id = add_struct_placeholder(t, placeholder)
 			ii.materialized[rec.key] = id
 			sd := struct_data(t, id)
-			for f in rec.payload.fields {
-				ft := resolve_ref(ii, f.type)
-				if ii.err != .None {
-					return id
-				}
-				append(&sd.fields, Field{
-					name       = strings.clone(f.name),
-					type       = ft,
-					offset     = f.offset,
-					is_using   = f.is_using,
-					is_subtype = f.is_subtype,
-					tag        = strings.clone(f.tag),
-				})
-			}
 			sd.size = rec.payload.size
 			sd.align = rec.payload.align
 			sd.complete = rec.payload.complete
 			sd.is_raw_union = rec.payload.is_raw_union
 			sd.is_packed = rec.payload.is_packed
 			sd.align_override = rec.payload.align_override
+			append(&ii.pending_structs, rec.key)
 		case .Union:
 			placeholder := name
 			if !named {
@@ -736,13 +752,6 @@ materialize_record :: proc(ii: ^Interface_Import, rec: ^Record) -> ID {
 			id = add_union_placeholder(t, placeholder)
 			ii.materialized[rec.key] = id
 			ud := union_data(t, id)
-			for v in rec.payload.variants {
-				vt := resolve_ref(ii, v)
-				if ii.err != .None {
-					return id
-				}
-				append(&ud.variants, vt)
-			}
 			ud.size = rec.payload.size
 			ud.align = rec.payload.align
 			ud.data_size = rec.payload.data_size
@@ -751,6 +760,7 @@ materialize_record :: proc(ii: ^Interface_Import, rec: ^Record) -> ID {
 			ud.no_nil = rec.payload.no_nil
 			ud.shared_nil = rec.payload.shared_nil
 			ud.complete = rec.payload.complete
+			append(&ii.pending_unions, rec.key)
 		}
 	}
 	if id == INVALID || ii.err != .None {
@@ -783,9 +793,60 @@ materialize_record :: proc(ii: ^Interface_Import, rec: ^Record) -> ID {
 	return id
 }
 
+// patch_pending_aggregates fills the fields/variants of struct and union
+// placeholders after every record has an ID. Resolving a field may materialize
+// more records (whose aggregates are appended to the same lists) and may grow
+// the struct/union tables, so the data pointer is re-fetched per entry.
 @(private)
-merge_interface_name_map :: proc(ii: ^Interface_Import, dst: ^map[string]ID, r: ^Export_Reader) -> bool {
-	n := er_count(r)
+patch_pending_aggregates :: proc(ii: ^Interface_Import) {
+	for len(ii.pending_structs) > 0 || len(ii.pending_unions) > 0 {
+		if len(ii.pending_structs) > 0 {
+			key := ii.pending_structs[len(ii.pending_structs) - 1]
+			resize(&ii.pending_structs, len(ii.pending_structs) - 1)
+			id, id_ok := ii.materialized[key]
+			rec, rec_ok := ii.staged[key]
+			if !id_ok || !rec_ok {
+				ii.err = .Corrupt
+				return
+			}
+			for f in rec.payload.fields {
+				ft := resolve_ref(ii, f.type)
+				if ii.err != .None {
+					return
+				}
+				sd := struct_data(ii.t, id)
+				append(&sd.fields, Field{
+					name       = strings.clone(f.name),
+					type       = ft,
+					offset     = f.offset,
+					is_using   = f.is_using,
+					is_subtype = f.is_subtype,
+					tag        = strings.clone(f.tag),
+				})
+			}
+		} else {
+			key := ii.pending_unions[len(ii.pending_unions) - 1]
+			resize(&ii.pending_unions, len(ii.pending_unions) - 1)
+			id, id_ok := ii.materialized[key]
+			rec, rec_ok := ii.staged[key]
+			if !id_ok || !rec_ok {
+				ii.err = .Corrupt
+				return
+			}
+			for v in rec.payload.variants {
+				vt := resolve_ref(ii, v)
+				if ii.err != .None {
+					return
+				}
+				ud := union_data(ii.t, id)
+				append(&ud.variants, vt)
+			}
+		}
+	}
+}
+
+@(private)
+merge_interface_name_map :: proc(ii: ^Interface_Import, dst: ^map[string]ID, r: ^Export_Reader) -> bool {	n := er_count(r)
 	if r.err != .None {
 		return false
 	}
@@ -820,7 +881,12 @@ merge_interface_name_map :: proc(ii: ^Interface_Import, dst: ^map[string]ID, r: 
 // interface_import merges an interface into t. Existing types are reused by
 // canonical key; missing ones are created through the normal constructors.
 // On failure the table may be partially modified and should be discarded.
-interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_Enum = nil) -> Export_Error {
+// decls_out, when given, receives the declaration payload of the section (the
+// caller destroys it with interface_decls_destroy). shared_index, when given,
+// is a caller-owned canonical-key index reused across imports of the same
+// table (the per-package rebuild is O(table) and dominates multi-package
+// imports); it is extended, not replaced.
+interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_Enum = nil, decls_out: ^Interface_Decls = nil, shared_index: ^map[string]ID = nil) -> Export_Error {
 	if len(data) < EXPORT_HEADER_SIZE {
 		return .Truncated
 	}
@@ -854,30 +920,60 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 		delete(ii.staged)
 		delete(ii.materialized)
 		delete(ii.visiting)
+		delete(ii.pending_structs)
+		delete(ii.pending_unions)
 	}
 	n := er_count(&r)
 	if er_failed(&r) {
 		return r.err
 	}
 	for _ in 0 ..< n {
-		rec := er_record(&r)
+		rec_len := int(er_u32(&r))
+		if r.err != .None {
+			return r.err
+		}
+		if rec_len < 0 || rec_len > len(r.data) - r.pos {
+			return .Truncated
+		}
+		rec_start := r.pos
+		key := er_string(&r)
+		if r.err != .None {
+			return r.err
+		}
+		if _, exists := ii.staged[key]; exists {
+			r.pos = rec_start + rec_len
+			continue
+		}
+		if _, exists := ii.index[key]; exists {
+			// The type is already in the target table: the payload would be
+			// re-resolved to the same ID.
+			r.pos = rec_start + rec_len
+			continue
+		}
+		rec := er_record_payload(&r, key)
 		if er_failed(&r) {
 			record_destroy(&rec)
 			return r.err
 		}
-		if _, exists := ii.staged[rec.key]; exists {
+		if r.pos != rec_start + rec_len {
 			record_destroy(&rec)
-			continue
+			return .Corrupt
 		}
 		ii.staged[rec.key] = rec
 	}
 
-	ii.index = build_key_index(t)
+	if shared_index != nil {
+		ii.index = shared_index^
+	} else {
+		ii.index = build_key_index(t)
+	}
 	defer {
-		for k in ii.index {
-			delete(k)
+		if shared_index == nil {
+			for k in ii.index {
+				delete(k)
+			}
+			delete(ii.index)
 		}
-		delete(ii.index)
 	}
 
 	for key in ii.staged {
@@ -885,6 +981,10 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 		if ii.err != .None {
 			return ii.err
 		}
+	}
+	patch_pending_aggregates(&ii)
+	if ii.err != .None {
+		return ii.err
 	}
 
 	// Name and constant tables.
@@ -932,24 +1032,6 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 		}
 	}
 
-	n_array_lens := er_count(&r)
-	if r.err != .None {
-		return r.err
-	}
-	for _ in 0 ..< n_array_lens {
-		k := er_string(&r)
-		v := er_int(&r)
-		if er_failed(&r) {
-			return r.err
-		}
-		if existing, ok := t.array_len_consts[k]; ok {
-			if existing != v {
-				return .Prefix_Mismatch
-			}
-		} else {
-			t.array_len_consts[strings.clone(k)] = v
-		}
-	}
 	n_strings := er_count(&r)
 	if r.err != .None {
 		return r.err
@@ -965,7 +1047,7 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 				return .Prefix_Mismatch
 			}
 		} else {
-			t.string_consts[strings.clone(k)] = strings.clone(v)
+			t.string_consts[k] = v
 		}
 	}
 	n_enum_values := er_count(&r)
@@ -983,19 +1065,28 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 				return .Prefix_Mismatch
 			}
 		} else {
-			key := import_enum_key(t, k)
-			t.enum_member_values[key] = v
+			t.enum_member_values[k] = v
 		}
 	}
 	if r.err != .None {
 		return r.err
 	}
-	// Trailing sections are skipped for forward compatibility.
+	if shared_index != nil {
+		// Own the keys: the interface buffer may be freed before the index.
+		for k, v in ii.materialized {
+			if _, exists := shared_index^[k]; !exists {
+				shared_index^[strings.clone(k)] = v
+			}
+		}
+	}
+	// Trailing sections are skipped for forward compatibility, except the
+	// declaration payload when the caller asked for it.
+	decls_seen := false
 	for r.pos < len(data) {
 		if len(data) - r.pos < EXPORT_SECTION_HEADER_SIZE {
 			return .Truncated
 		}
-		_ = er_u16(&r)
+		id := er_u16(&r)
 		length := int(er_u32(&r))
 		if r.err != .None {
 			return r.err
@@ -1003,7 +1094,17 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 		if length < 0 || length > len(data) - r.pos {
 			return .Truncated
 		}
-		r.pos += length
+		if decls_out != nil && id == IFACE_SECTION_DECLS && !decls_seen {
+			decls_seen = true
+			parsed, ok := interface_decls_read(&ii, &r, length)
+			if !ok {
+				interface_decls_destroy(&parsed)
+				return ii.err if ii.err != .None else r.err
+			}
+			decls_out^ = parsed
+		} else {
+			r.pos += length
+		}
 	}
 	return .None
 }
@@ -1024,52 +1125,69 @@ package_interface_nodes :: proc(t: ^Table, pkg: int, include_dependencies: bool)
 	if !include_dependencies {
 		return keep
 	}
-	// Close over references. Builtins are always resolvable and need no node.
-	work := make([dynamic]ID, 0)
-	defer delete(work)
+	roots := make([dynamic]ID, 0)
+	defer delete(roots)
 	for i in 0 ..< len(t.infos) {
+		if keep[i] {
+			append(&roots, ID(i))
+		}
+	}
+	package_interface_close_over(t, keep, roots[:])
+	return keep
+}
+
+// package_interface_close_over extends keep over every type referenced from a
+// kept type or from roots (declaration payload references). Builtins are
+// always resolvable and need no node.
+package_interface_close_over :: proc(t: ^Table, keep: []bool, roots: []ID) {
+	// Work list seeded with the current selection plus the extra roots.
+	work := make([dynamic]ID, 0, len(roots) + 16)
+	defer delete(work)
+	for i in 0 ..< len(keep) {
 		if keep[i] {
 			append(&work, ID(i))
 		}
 	}
+	add_root :: proc(keep: []bool, work: ^[dynamic]ID, child: ID, builtin: int) {
+		if child == INVALID || int(child) < builtin || int(child) >= len(keep) {
+			return
+		}
+		if !keep[child] {
+			keep[child] = true
+			append(work, child)
+		}
+	}
 	builtin := builtin_prefix().infos
+	for r in roots {
+		add_root(keep, &work, r, builtin)
+	}
 	for len(work) > 0 {
 		id := work[len(work) - 1]
 		resize(&work, len(work) - 1)
 		info := info_of(t, id)
-		add :: proc(keep: []bool, work: ^[dynamic]ID, child: ID, builtin: int) {
-			if child == INVALID || int(child) < builtin || int(child) >= len(keep) {
-				return
-			}
-			if !keep[child] {
-				keep[child] = true
-				append(work, child)
-			}
-		}
-		add(keep, &work, info.elem, builtin)
-		add(keep, &work, info.key_elem, builtin)
-		add(keep, &work, info.map_entry, builtin)
+		add_root(keep, &work, info.elem, builtin)
+		add_root(keep, &work, info.key_elem, builtin)
+		add_root(keep, &work, info.map_entry, builtin)
 		#partial switch info.kind {
 		case .Struct:
 			if info.struct_index >= 0 && info.struct_index < len(t.structs) {
 				for f in t.structs[info.struct_index].fields {
-					add(keep, &work, f.type, builtin)
+					add_root(keep, &work, f.type, builtin)
 				}
 			}
 		case .Union:
 			if info.union_index >= 0 && info.union_index < len(t.unions) {
 				for v in t.unions[info.union_index].variants {
-					add(keep, &work, v, builtin)
+					add_root(keep, &work, v, builtin)
 				}
 			}
 		case .Procedure:
 			if info.proc_index >= 0 && info.proc_index < len(t.proc_types) {
 				pd := &t.proc_types[info.proc_index]
-				for v in pd.params { add(keep, &work, v, builtin) }
-				for v in pd.returns { add(keep, &work, v, builtin) }
-				add(keep, &work, pd.variadic_elem, builtin)
+				for v in pd.params { add_root(keep, &work, v, builtin) }
+				for v in pd.returns { add_root(keep, &work, v, builtin) }
+				add_root(keep, &work, pd.variadic_elem, builtin)
 			}
 		}
 	}
-	return keep
 }

@@ -49,6 +49,10 @@ is_generated_type_name :: proc(name: string) -> bool {
 memo_nominal :: proc(t: ^Table, memo: ^Key_Memo) -> []string {
 	if !memo.nominal_ready {
 		names := make([]string, len(t.infos))
+		// Declared names first: they are what the AST refers to (`find_named_exact`),
+		// so a named type's anchor must be its declaring name, not an alias
+		// another package happens to expose. Aliases are only a fallback for
+		// types registered without a name.
 		if t.named_ids != nil {
 			for name, id in t.named_ids {
 				if id < 0 || int(id) >= len(names) || is_generated_type_name(name) {
@@ -64,7 +68,7 @@ memo_nominal :: proc(t: ^Table, memo: ^Key_Memo) -> []string {
 				if id < 0 || int(id) >= len(names) || is_generated_type_name(name) {
 					continue
 				}
-				if names[id] == "" || name < names[id] {
+				if names[id] == "" {
 					names[id] = name
 				}
 			}

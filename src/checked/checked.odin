@@ -216,6 +216,10 @@ Global :: struct {
 	pos: int,
 }
 
+// Aliases the exported constant value; Program has a field named `types`, which
+// shadows the package inside its own declaration.
+Program_Const_Value :: types.Interface_Const_Value
+
 Program :: struct {
 	types: types.Table,
 	enum_names: map[int][]string,
@@ -228,6 +232,13 @@ Program :: struct {
 	global_index: map[string]int,
 	global_init_procs: [dynamic]int,
 	foreign_lib_specs: [dynamic]string,
+	// Resolved constant values (and constant-evaluated globals) by declaration
+	// name, captured at the end of a check for the package interface cache.
+	// Filled only when the interface cache is enabled; nil otherwise.
+	const_values: map[string]Program_Const_Value,
+	// Owned byte payloads referenced by const_values (the sema const
+	// environment that produced them is freed when the check returns).
+	const_value_bytes: [dynamic][]u8,
 }
 
 destroy_procedure :: proc(p: ^Procedure) {
@@ -289,6 +300,13 @@ destroy_program :: proc(program: ^Program) {
 		delete(spec)
 	}
 	delete(program.foreign_lib_specs)
+	if program.const_values != nil {
+		delete(program.const_values)
+	}
+	for b in program.const_value_bytes {
+		delete(b)
+	}
+	delete(program.const_value_bytes)
 	types.table_destroy(&program.types)
 	program^ = Program{}
 }
