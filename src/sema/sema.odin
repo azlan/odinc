@@ -607,7 +607,7 @@ find_const :: proc(env: ^Const_Env, name: string) -> int {
 find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds_check {
 	// Names without the parser's "$nested" disambiguation marker are
 	// unique in the env, so the index map hit is definitive.
-	if env.entry_index != nil && !strings.contains(name, "$nested") {
+	if env.entry_index != nil && !strings_contains(name, "$nested") {
 		if idx, ok := env.entry_index[name]; ok {
 			if const_entry_active(env, idx) {
 				return idx
@@ -2536,7 +2536,7 @@ intrinsic_alias_base :: proc(env: ^Const_Env, name: string, pos: int) -> string 
 	cur := name
 	cur_pos := pos
 	for _ in 0 ..< 16 {
-		if strings.contains(cur, "$nested") {
+		if strings_contains(cur, "$nested") {
 			cacheable = false
 		}
 		idx := find_const_at(env, cur, cur_pos)
@@ -10019,7 +10019,7 @@ build_nested_indexes :: proc(env: ^Const_Env) -> (nested_plain_entries: [dynamic
 }
 
 is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
-	if strings.contains(name, "__odinc_nested_") {
+	if strings_contains(name, "__odinc_nested_") {
 		return true
 	}
 	for ci := 0; ci + 7 <= len(name); ci += 1 {
@@ -12683,7 +12683,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		// the type arguments from the substitutions in scope. Restricted to
 		// nested declarations to avoid speculative instantiation of unrelated
 		// generic types.
-		if strings.contains(te.name, "$nested") {
+		if strings_contains(te.name, "$nested") {
 			gi_gs := generic_struct_index_by_name(tt, te.name)
 			if gi_gs >= 0 {
 				g := &tt.generic_structs[gi_gs]
@@ -18185,7 +18185,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 		return out
 
 	case .Struct_Literal:
-		if strings.contains(type_name(&c.program.types, c.expected_type), "Endpoint") {
+		if strings_contains(type_name(&c.program.types, c.expected_type), "Endpoint") {
 		}
 		if e.type_expr == nil && c.expected_type != types.INVALID {
 			ek_sc := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type))
@@ -18231,7 +18231,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 				struct_id = types.find_named(&c.program.types, e.name)
 			}
 		}
-		if strings.contains(e.name, "m256") {
+		if strings_contains(e.name, "m256") {
 		}
 		if struct_id != types.INVALID {
 			// `Alias{...}` where Alias names a slice or dynamic array is an
@@ -19694,7 +19694,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								scratch_e: diag.List
 								if rid_e, rid_e_ok := resolve_type_expr(&c.program.types, param_e.type_expr, &scratch_e, "parameter type"); rid_e_ok {
 									arg_expected_gt[ai_gt2] = rid_e
-								} else if strings.contains(e.name, "dial_poly") {
+								} else if strings_contains(e.name, "dial_poly") {
 								}
 								diag.destroy(&scratch_e)
 								resize(&c.program.types.subst_names, saved_sn_pb)
@@ -19722,7 +19722,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							ca = sp_node
 						}
 					} else {
-						if strings.contains(e.name, "bind") {
+						if strings_contains(e.name, "bind") {
 						}
 						saved_exp_gt := c.expected_type
 						if i < len(arg_expected_gt) { c.expected_type = arg_expected_gt[i] }
@@ -22856,7 +22856,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			// can themselves be implicit selectors (enum values).
 			n_order_atom := 0
 			if strings.has_suffix(call_cb, "_explicit") {
-				n_order_atom = 2 if strings.contains(call_cb, "compare_exchange") else 1
+				n_order_atom = 2 if strings_contains(call_cb, "compare_exchange") else 1
 			}
 			for a, ai in e.args[1:] {
 				if ai >= len(e.args) - 1 - n_order_atom && a.kind == .Implicit_Selector && ord_id_atom != types.INVALID {
@@ -25221,7 +25221,7 @@ convert_brace_literal :: proc(c: ^Checker, e: ^ast.Expr, target: types.ID) {
 	}
 	if c.procedure != nil && c.procedure.name == "__pkg37$udp_zero_byte_send_recv" {
 	}
-	if strings.contains(type_name(&c.program.types, target), "Endpoint") {
+	if strings_contains(type_name(&c.program.types, target), "Endpoint") {
 	}
 	if e == nil || target == types.INVALID {
 		return
@@ -27564,27 +27564,35 @@ strings_contains :: proc(haystack, needle: string) -> bool #no_bounds_check {
 	if nlen == 0 {
 		return true
 	}
-	hlen := len(haystack)
-	if nlen > hlen {
+	if nlen > len(haystack) {
 		return false
 	}
 	first := needle[0]
-	limit := hlen - nlen
-	for i in 0 ..= limit {
-		if haystack[i] == first {
-			ok := true
-			for j in 1 ..< nlen {
-				if haystack[i + j] != needle[j] {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return true
+	// Jump between candidate first bytes with memchr (via index_byte) instead
+	// of testing every position: needles here are name fragments whose first
+	// byte is rare in the haystack.
+	rest := haystack
+	for {
+		i := strings.index_byte(rest, first)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i:]
+		if len(rest) < nlen {
+			return false
+		}
+		ok := true
+		for j in 1 ..< nlen {
+			if rest[j] != needle[j] {
+				ok = false
+				break
 			}
 		}
+		if ok {
+			return true
+		}
+		rest = rest[1:]
 	}
-	return false
 }
 
 @(private)
