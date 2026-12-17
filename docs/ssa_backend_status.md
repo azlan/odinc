@@ -236,9 +236,10 @@ as `folded reload(s)`.
 - **Differential**: the 26 interpreter cases build and run identically with
   `-backend:ssa` under `-ssa-regalloc:linear` and `-ssa-regalloc:spill`
   (compared against the direct emitter and the interpreter), including with
-  `ODINC_SSA_VERIFY=1`. Six pair programs (`string`/slice parameters, pair
-  locals, pair copies, a pair crossing a call, a pair under call pressure that
-  spills to a 16-byte slot, two pair parameters at once) build and run
+  `ODINC_SSA_VERIFY=1`. Seven pair programs (`string`/slice parameters, pair
+  locals, pair copies, a pair crossing a call, a pair carried around a loop
+  back edge, a pair under call pressure that spills to a 16-byte slot, two
+  pair parameters at once) build and run
   identically under both allocators; the pair path is asserted non-vacuous
   (`2-word value(s)` > 0).
 - **Fuzzing**: 160 randomly generated programs (arithmetic, calls, loops,

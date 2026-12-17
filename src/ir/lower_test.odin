@@ -822,6 +822,20 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		"pair_loop_carried",
+		`package main
+count :: proc(s: string) -> int {
+	n := 0
+	for i in 0 ..< 5 {
+		n += len(s)
+	}
+	return n
+}
+main :: proc() -> int {
+	return count("hello")
+}`,
+	},
+	{
 		"pair_call_pressure",
 		`package main
 helper :: proc() -> int {
