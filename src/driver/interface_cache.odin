@@ -185,8 +185,13 @@ interface_save :: proc(keys: []packages.Fingerprint, program: ^checked.Program) 
 			continue
 		}
 		keep := types.package_interface_nodes(&program.types, i, true)
+		decls := sema.interface_decls_capture(program, i, keep)
+		roots := sema.interface_decls_type_roots(&decls)
+		types.package_interface_close_over(&program.types, keep, roots[:])
+		delete(roots)
 		enums := interface_enums(program)
-		data, err := types.interface_export(&program.types, keep, enums)
+		data, err := types.interface_export(&program.types, keep, enums, &decls, i)
+		types.interface_decls_destroy(&decls)
 		delete(keep)
 		for &e in enums {
 			// Enum member names are borrowed from the checked program.

@@ -220,9 +220,13 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	iface_load: Interface_Load
 	iface_ptr: ^sema.Package_Interfaces
 	if interfaces_on {
+		t_il0 := time.tick_now()
 		iface_keys := interface_keys(&loaded, compiler_fingerprint())
 		iface_load = interface_load(iface_keys)
 		iface_ptr = &iface_load.interfaces
+		if show_timings {
+			fmt.eprintfln("timings: interface load %.1f ms (%d hit)", time.duration_milliseconds(time.tick_diff(t_il0, time.tick_now())), iface_load.hits)
+		}
 	}
 	defer if interfaces_on {
 		interface_load_destroy(&iface_load)
