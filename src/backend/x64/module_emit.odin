@@ -125,6 +125,7 @@ Proc_Builder :: struct {
 	local_offsets: []int,
 	frame_used: int,
 	frame_imm_offset: int,
+	aligned_frame: bool,
 	sret_offset: int,
 	is_multi_return: bool,
 	no_bounds_check: bool,
@@ -816,7 +817,11 @@ pop_reg :: proc(p: ^Proc_Builder, reg: Reg) {
 
 @(private)
 emit_epilogue :: proc(p: ^Proc_Builder) {
-	mov_r64_r64(&p.m.e, .RSP, .RBP)
+	if p.aligned_frame {
+		mov_r64_m64(&p.m.e, .RSP, .RBP, -8)
+	} else {
+		mov_r64_r64(&p.m.e, .RSP, .RBP)
+	}
 	pop_r64(&p.m.e, .RBP)
 	ret(&p.m.e)
 }
@@ -16184,12 +16189,34 @@ find_context_init_proc :: proc(tt: ^types.Table, program: ^checked.Program, ctx_
 @(private)
 emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^checked.Procedure) {
 	offsets[index] = len(m.e.code)
+	multi_return := len(pd.returns) > 1
 
 	// Lay out locals using type sizes/alignment, rounding each slot up to an
 	// 8-byte frame allocation so rbp-relative offsets stay aligned.
+	max_local_align := 1
+	for local in pd.locals {
+		alignment := types.align_of(&m.program.types, local.type)
+		if alignment > max_local_align {
+			max_local_align = alignment
+		}
+	}
+	param_types := make([]types.ID, pd.param_count)
+	defer delete(param_types)
+	for pi in 0 ..< pd.param_count {
+		param_types[pi] = pd.locals[pi].type
+	}
+	layout := classify_arguments(&m.program.types, pd.return_type, multi_return, param_types, pd.has_context)
+	defer delete(layout.locations)
+
+	// With no stack-passed arguments, rbp can be realigned for over-aligned
+	// locals; the original frame pointer is kept in a reserved slot.
+	aligned_frame := max_local_align > 16 && layout.stack_bytes == 0
 	local_offsets := make([]int, len(pd.locals))
 	defer delete(local_offsets)
 	frame_used := 0
+	if aligned_frame {
+		frame_used = 16
+	}
 	for &local, i in pd.locals {
 		alignment := types.align_of(&m.program.types, local.type)
 		if alignment < 8 {
@@ -16207,7 +16234,6 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 	// Large aggregate returns use a hidden result pointer in rdi, saved in a
 	// dedicated frame slot for return statements. Multiple returns use a hidden
 	// result-buffer pointer in rdi occupying the first integer argument slot.
-	multi_return := len(pd.returns) > 1
 	ret_kind := types.kind_of(&m.program.types, pd.return_type)
 	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa) && types.size_of(&m.program.types, pd.return_type) > 16
 	sret_offset := 0
@@ -16233,7 +16259,14 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 
 	push_r64(&m.e, .RBP)
 	mov_r64_r64(&m.e, .RBP, .RSP)
+	if aligned_frame {
+		mov_r64_r64(&m.e, .RAX, .RBP)
+		and_r64_imm32(&m.e, .RBP, u32(~u64(max_local_align - 1)))
+	}
 	frame_imm_offset := sub_rsp_imm32_fixed(&m.e)
+	if aligned_frame {
+		mov_m64_r64(&m.e, .RBP, -8, .RAX)
+	}
 	if uses_sret {
 		mov_m64_r64(&m.e, .RBP, -i32(sret_offset), .RDI)
 	}
@@ -16262,13 +16295,6 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		}
 	}
 
-	param_types := make([]types.ID, pd.param_count)
-	defer delete(param_types)
-	for pi in 0 ..< pd.param_count {
-		param_types[pi] = pd.locals[pi].type
-	}
-	layout := classify_arguments(&m.program.types, pd.return_type, multi_return, param_types, pd.has_context)
-	defer delete(layout.locations)
 	tmp_pb := Proc_Builder{m = m}
 	for loc, pi in layout.locations {
 		if loc.kind != .Register {
@@ -16402,6 +16428,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		local_offsets = local_offsets,
 		frame_used = frame_used,
 		frame_imm_offset = frame_imm_offset,
+		aligned_frame = aligned_frame,
 		sret_offset = sret_offset,
 		is_multi_return = multi_return,
 		no_bounds_check = pd.no_bounds_check,
