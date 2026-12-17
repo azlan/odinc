@@ -345,6 +345,8 @@ dump_stmt :: proc(d: ^Dump, s: ^ast.Stmt, indent: int) {
 	#partial switch s.kind {
 	case .Var_Decl:
 		w(d, " %s", s.name)
+		if s.is_static { w(d, " static") }
+		if s.is_thread_local { w(d, " thread_local") }
 		if s.names != nil { w(d, " names=%v", s.names) }
 		if s.type_expr != nil {
 			w(d, ": ")
@@ -497,6 +499,7 @@ dump_ast_file :: proc(f: ^ast.File) -> string {
 	for cd in f.consts {
 		w(&d, "const %s", cd.name)
 		if cd.private_file { w(&d, " private") }
+		if cd.is_poly_nested { w(&d, " poly_nested") }
 		if cd.when_cond != nil {
 			w(&d, " when ")
 			dump_expr(&d, cd.when_cond)

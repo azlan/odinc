@@ -12,16 +12,20 @@ import "../parser"
 import "core:fmt"
 
 // lower_proc_lit converts a parser2 Proc_Lit node into ast.Proc.
-lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl := true) -> ast.Proc {
+lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl := true, self_name := "", keep_enclosing_name := false) -> ast.Proc {
 	pd := ast.Proc{
 		name = name,
 		name_pos = name_pos,
 		pos = name_pos,
 	}
 	saved_proc_name := l.cur_proc_name
-	l.cur_proc_name = name
+	if !keep_enclosing_name {
+		l.cur_proc_name = self_name if self_name != "" else name
+	}
 	if is_decl {
 		pd.private_file = take_private(l)
+		pd.foreign_link_name = l.pending_link_name
+		l.pending_link_name = ""
 		pd.is_test = l.pending_is_test
 		pd.is_init = l.pending_is_init
 		pd.is_fini = l.pending_is_fini
@@ -60,11 +64,14 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 				pd.variadic = true
 			}
 		}
-		#partial switch type_node.cc {
-		case .Contextless:
+		// Only the explicit "contextless"/"c" convention strings are
+		// represented in the production AST; other conventions (system,
+		// stdcall, ...) leave both fields unset there.
+		conv := proc_convention_text(l, type_node.begin)
+		if conv == "contextless" || conv == "c" {
 			pd.contextless = true
-		case .CDecl:
-			pd.contextless = true
+		}
+		if conv == "c" {
 			pd.c_conv = true
 		}
 		if type_node.tags & (PROC_TAG_OPTIONAL_OK | PROC_TAG_OPTIONAL_ALLOCATOR_ERROR) != 0 {
@@ -133,7 +140,29 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 	resize(&l.helper.poly_scope, saved_scope)
 	l.cur_proc_name = saved_proc_name
 	pd.body = body
+	if n.b != nil {
+		pd.end_pos = n.b.end
+	}
 	return pd
+}
+
+// proc_convention_text reads the calling-convention string after `proc`.
+proc_convention_text :: proc(l: ^Lower, proc_pos: int) -> string {
+	i := proc_pos + len("proc")
+	for i < len(l.src.text) && (l.src.text[i] == ' ' || l.src.text[i] == '\t' || l.src.text[i] == '\n' || l.src.text[i] == '\r') {
+		i += 1
+	}
+	if i >= len(l.src.text) || l.src.text[i] != '"' {
+		return ""
+	}
+	j := i + 1
+	for j < len(l.src.text) && l.src.text[j] != '"' {
+		if l.src.text[j] == '\\' {
+			j += 1
+		}
+		j += 1
+	}
+	return l.src.text[i + 1:j]
 }
 
 // results_parenthesized recovers whether a result list came from `-> ( ... )`.
@@ -145,13 +174,33 @@ results_parenthesized :: proc(l: ^Lower, results_node: ^Node, first: ast.Param) 
 	}
 	pos := results_node.begin
 	if len(results_node.list) > 0 && results_node.list[0] != nil {
-		pos = results_node.list[0].begin
+		pos = leftmost_node_pos(results_node.list[0])
 	}
 	i := pos - 1
 	for i >= 0 && (l.src.text[i] == ' ' || l.src.text[i] == '\t' || l.src.text[i] == '\n' || l.src.text[i] == '\r') {
 		i -= 1
 	}
 	return i >= 0 && l.src.text[i] == '('
+}
+
+// leftmost_node_pos is the position of the first token of a node. Composite
+// nodes record the operator token, so descend the left spine.
+leftmost_node_pos :: proc(n: ^Node) -> int {
+	x := n
+	for x != nil {
+		#partial switch x.kind {
+		case .Field, .Selector_Expr, .Index_Expr, .Call_Expr, .Binary_Expr, .Paren_Expr, .Matrix_Index_Expr, .Slice_Expr, .Deref_Expr:
+			if x.a != nil {
+				x = x.a
+				continue
+			}
+		}
+		break
+	}
+	if x == nil {
+		return 0
+	}
+	return x.begin
 }
 
 // lower_asm_decl converts a file-scope `name :: asm(...) [...] { ... }`
@@ -369,12 +418,20 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	if v == nil {
 		return nested_const_marker(l, n, 1)
 	}
+	if v.kind == .Array_Type || v.kind == .Ternary_When_Expr {
+		if sd, is_simd := lower_simd_decl_value(l, name_node, n.list2[0]); is_simd {
+			sd.private_file = take_private(l)
+			idx := len(l.helper.nested_simd_types)
+			append(&l.helper.nested_simd_types, sd)
+			return marker(l, name_node.begin, 7, idx, 1)
+		}
+	}
 
 	#partial switch v.kind {
 	case .Proc_Lit:
 		l.helper.nested_counter += 1
 		mangled := fmt.aprintf("__odinc_nested_%d_%s", l.helper.nested_counter, name_node.text)
-		pd := lower_proc_lit(l, v, mangled, name_node.begin)
+		pd := lower_proc_lit(l, v, mangled, name_node.begin, true, name_node.text)
 		pd.parent_proc_name = l.cur_proc_name
 		param_shadow := false
 		for prm in pd.params {
@@ -403,7 +460,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = name_node.begin,
 			pos = name_node.begin,
-			private_file = private_file_value(l),
+			private_file = take_private(l),
 			is_builtin_wrapper = l.pending_is_builtin,
 		}
 		members := make([dynamic]string, 0, len(v.list))
@@ -425,13 +482,27 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = name_node.begin,
 			pos = name_node.begin,
-			private_file = private_file_value(l),
-			fields = lower_field_params(l, v.list),
+			private_file = take_private(l),
 		}
 		sd.is_raw_union = v.tags & 1 != 0
 		sd.is_packed = v.tags & 2 != 0
+		declared_s := poly_param_names(l, v.a)
+		saved_ps := len(l.helper.poly_scope)
+		for pn in declared_s {
+			append(&l.helper.poly_scope, pn)
+		}
+		sd.fields = lower_field_params(l, v.list)
+		resize(&l.helper.poly_scope, saved_ps)
+		for &fld in sd.fields {
+			parser.lower_fixup_bare_poly_te(fld.type_expr, declared_s[:])
+		}
+		if len(declared_s) > 0 {
+			sd.poly_names = declared_s[:]
+		}
 		collect_struct_poly_names(l, &sd)
-		parser.lower_inject_struct_poly(&sd)
+		if len(sd.poly_names) > 0 {
+			parser.lower_inject_struct_poly(&sd)
+		}
 		idx := len(l.helper.nested_structs)
 		append(&l.helper.nested_structs, sd)
 		return marker(l, name_node.begin, 2, idx, 1)
@@ -441,7 +512,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = name_node.begin,
 			pos = name_node.begin,
-			private_file = private_file_value(l),
+			private_file = take_private(l),
 			underlying = lower_type(l, v.a),
 		}
 		fields := make([dynamic]ast.Enum_Field, 0, len(v.list))
@@ -501,7 +572,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = name_node.begin,
 			pos = name_node.begin,
-			private_file = private_file_value(l),
+			private_file = take_private(l),
 			underlying = lower_type(l, v.a),
 		}
 		idx := len(l.helper.nested_distincts)
@@ -513,7 +584,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = name_node.begin,
 			pos = name_node.begin,
-			private_file = private_file_value(l),
+			private_file = take_private(l),
 			type_expr = lower_type(l, v),
 		}
 		idx := len(l.helper.nested_bit_sets)
@@ -525,7 +596,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = name_node.begin,
 			pos = name_node.begin,
-			private_file = private_file_value(l),
+			private_file = take_private(l),
 			fields = lower_bit_field_params(l, v.list),
 		}
 		idx := len(l.helper.nested_structs)
@@ -533,14 +604,8 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		return marker(l, name_node.begin, 2, idx, 1)
 
 	case .Array_Type:
-		if v.d != nil && v.d.kind == .Basic_Directive && v.d.text == "simd" {
-			sd := ast.Simd_Decl{
-				name = name_node.text,
-				name_pos = name_node.begin,
-				pos = name_node.begin,
-				private_file = private_file_value(l),
-				type_expr = lower_type(l, v),
-			}
+		if sd, is_simd := lower_simd_decl_value(l, name_node, n.list2[0]); is_simd {
+			sd.private_file = take_private(l)
 			idx := len(l.helper.nested_simd_types)
 			append(&l.helper.nested_simd_types, sd)
 			return marker(l, name_node.begin, 7, idx, 1)
@@ -566,7 +631,7 @@ nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = name_node.begin,
 			pos = name_node.begin,
-			private_file = private_file_value(l),
+			private_file = take_private(l),
 			when_cond = l.when_cond,
 			when_neg = l.when_neg,
 		}
@@ -633,7 +698,9 @@ lower_nested_foreign_block :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 				continue
 			}
 			if entry.kind == .Value_Decl {
-				lower_foreign_value(l, entry)
+				lower_foreign_value(l, entry, &l.helper.nested_procs, &l.helper.nested_globals)
+			} else if entry.kind == .When_Stmt {
+				walk_foreign_when(l, entry, File_When{included = true, consts_included = true}, &l.helper.nested_procs, &l.helper.nested_globals)
 			}
 		}
 	}

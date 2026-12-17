@@ -97,6 +97,12 @@ run_file :: proc(mode: string, path: string) {
 		f2, p2_ok := parser2.parse_official(&file, tokens, &diags)
 		ok = p2_ok
 		msg = first_diag(&file, &diags)
+		if p2_ok && f2.is_ignored {
+			// The file is excluded for this target; the real pipeline never
+			// parses it, so there is nothing to compare.
+			parser2.destroy_file(&f2)
+			os.exit(3)
+		}
 		if p2_ok {
 			defined := make(map[string]bool)
 			depth := 0

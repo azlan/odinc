@@ -482,7 +482,7 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 			return special
 		}
 	}
-	if callee != nil && callee.kind == .Paren_Expr && is_type_shaped(callee.a) && callee.a != nil && callee.a.kind != .Ident && len(n.list) == 1 {
+	if callee != nil && callee.kind == .Paren_Expr && callee.a != nil && is_obvious_cast_type(l, callee.a) && len(n.list) == 1 {
 		// `(^T)(x)` / `([N]T)(x)`: the production parser reads a parenthesized
 		// obvious type followed by an expression as a cast.
 		ce := new_expr_node(l)
@@ -693,6 +693,31 @@ is_type_only_node :: proc(n: ^Node) -> bool {
 	return false
 }
 
+// is_obvious_cast_type mirrors the production parser's cast disambiguation for
+// `(Type)(expr)`.
+is_obvious_cast_type :: proc(l: ^Lower, n: ^Node) -> bool {
+	if n == nil {
+		return false
+	}
+	if n.kind == .Ident {
+		name := n.text
+		switch name {
+		case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "uint", "uintptr", "byte", "rune", "bool", "string", "cstring", "f32", "f64", "complex64", "complex128", "typeid", "any", "rawptr", "context", "Context", "Source_Code_Location", "never", "map", "bit_set":
+			return true
+		}
+		if len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z' {
+			if l.helper.type_names != nil && l.helper.type_names[name] {
+				return true
+			}
+			if l.helper.value_names == nil || !l.helper.value_names[name] {
+				return true
+			}
+		}
+		return false
+	}
+	return is_type_shaped(n)
+}
+
 // is_type_shaped reports whether a parser2 node can be read as a type
 // expression, matching the production parser's first-argument probe for
 // intrinsics.
@@ -701,14 +726,15 @@ is_type_shaped :: proc(n: ^Node) -> bool {
 		return false
 	}
 	#partial switch n.kind {
-	case .Ident, .Poly_Type, .Pointer_Type, .Multi_Pointer_Type,
+	case .Ident, .Poly_Type, .Implicit_Selector_Expr, .Pointer_Type, .Multi_Pointer_Type,
 	     .Array_Type, .Dynamic_Array_Type, .Fixed_Capacity_Dynamic_Array_Type,
 	     .Map_Type, .Matrix_Type, .Struct_Type, .Union_Type, .Enum_Type,
 	     .Bit_Set_Type, .Bit_Field_Type, .Proc_Type, .Typeid_Type, .Helper_Type:
 		return true
 	case .Selector_Expr:
-		// `x.y` is a type only when x is (e.g. pkg.Type); `lit.field` is not.
-		return is_type_shaped(n.a) && n.b != nil && n.b.kind == .Ident
+		// `pkg.Type` is a type; `a.b.c` is not, because the production type
+		// probe stops after the first dot and then backtracks to an expression.
+		return n.a != nil && n.a.kind == .Ident && n.b != nil && n.b.kind == .Ident
 	case .Call_Expr:
 		// The production intrinsic probe parses `Name(args)` as a type
 		// whenever it starts with an identifier; argument shapes only decide
@@ -732,6 +758,22 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		e.kind = .String_Literal
 		bytes := make([]u8, len(l.src.path))
 		copy(bytes, l.src.path)
+		e.string_bytes = bytes
+		append(&l.owned_bytes, bytes)
+	case "directory":
+		e.kind = .String_Literal
+		last_slash := -1
+		for i in 0 ..< len(l.src.path) {
+			if l.src.path[i] == '/' {
+				last_slash = i
+			}
+		}
+		dir_str := "."
+		if last_slash > 0 {
+			dir_str = l.src.path[:last_slash]
+		}
+		bytes := make([]u8, len(dir_str))
+		copy(bytes, dir_str)
 		e.string_bytes = bytes
 		append(&l.owned_bytes, bytes)
 	case "procedure":
@@ -788,9 +830,32 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	e := new_expr_node(l)
 	e.pos = n.begin
+	force_array := l.force_array_lit
+	l.force_array_lit = false
 
 	type_node := unparen(n.a)
 	if type_node == nil {
+		// `{.A = x, ...}` is array-literal style (production's special path).
+		if len(n.list) > 0 && n.list[0] != nil && n.list[0].kind == .Field_Value && n.list[0].a != nil && n.list[0].a.kind == .Implicit_Selector_Expr {
+			e.kind = .Array_Literal
+			args := make([dynamic]^ast.Expr, 0, len(n.list))
+			keys := make([dynamic]^ast.Expr, 0, len(n.list))
+			for elem in n.list {
+				if elem == nil {
+					continue
+				}
+				if elem.kind == .Field_Value {
+					append(&args, lower_expr(l, elem.b))
+					append(&keys, lower_expr(l, elem.a))
+				} else {
+					append(&args, lower_expr(l, elem))
+					append(&keys, nil)
+				}
+			}
+			e.args = args[:]
+			e.key_exprs = keys[:]
+			return e
+		}
 		// Untyped { ... }: struct literal when keyed by name, otherwise a set
 		// literal (production parse_primary).
 		args := make([dynamic]^ast.Expr, 0, len(n.list))
@@ -877,7 +942,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		}
 	}
 
-	if l.force_array_lit && !is_array_like && type_kind != .Struct_Type && type_kind != .Union_Type && type_kind != .Enum_Type && type_kind != .Map_Type {
+	if force_array && !is_array_like && type_kind != .Struct_Type && type_kind != .Union_Type && type_kind != .Enum_Type && type_kind != .Map_Type {
 		// parse_const speculatively parses a type before `{...}` and builds an
 		// Array_Literal with that type, even for named types.
 		is_array_like = true
@@ -889,7 +954,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		args, keys, has_keys := lower_array_literal_elems(l, n.list)
 		e.args = args
 		e.key_exprs = keys
-		if has_keys && !l.force_array_lit {
+		if has_keys && !force_array {
 			e.arg_names = make([]string, 1)
 			e.arg_names[0] = "keyed"
 		}
@@ -1064,8 +1129,8 @@ lower_proc_literal_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	for i in 0 ..< len(l.src.path) {
 		path_hash = path_hash * 33 + u64(l.src.path[i])
 	}
-	mangled := make_ident_name(l, "__odinc_literal_%d_%d", path_hash, l.helper.nested_counter)
-	pd := lower_proc_lit(l, n, mangled, n.begin, false)
+	mangled := fmt.aprintf("__odinc_literal_%d_%d", path_hash, l.helper.nested_counter)
+	pd := lower_proc_lit(l, n, mangled, n.begin, false, "", true)
 	pd.parent_proc_name = l.cur_proc_name
 	append(&l.helper.nested_procs, pd)
 
@@ -1074,8 +1139,4 @@ lower_proc_literal_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	e.name = mangled
 	e.pos = n.begin
 	return e
-}
-
-make_ident_name :: proc(l: ^Lower, format: string, args: ..any) -> string {
-	return fmt.aprintf(format, ..args)
 }

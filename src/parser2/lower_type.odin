@@ -89,7 +89,6 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		te.elem = lower_type(l, n.a)
 		if n.d != nil && n.d.kind == .Basic_Directive && n.d.text == "soa" {
 			te.kind = .Soa
-			te.soa_kind = 1
 			te.soa_ptr = true
 		}
 
@@ -113,7 +112,8 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 				lower_array_count(l, n.a, te, false)
 			case "soa":
 				te.kind = .Soa
-				te.soa_kind = 1
+				// 1 = fixed [N], 2 = slice [] (mirrors parse_type_expr).
+				te.soa_kind = n.a == nil ? 2 : 1
 				lower_array_count(l, n.a, te, false)
 			}
 		}
@@ -249,7 +249,8 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			never.pos = n.begin
 			te.proc_returns[0] = ast.Param{type_expr = never}
 		}
-		te.proc_contextless = n.cc == .Contextless || n.cc == .CDecl
+		conv := proc_convention_text(l, n.begin)
+		te.proc_contextless = conv == "contextless" || conv == "c"
 		parser.lower_fixup_bare_poly_params(te.proc_params, te.proc_returns, nil, l.helper.poly_scope[:])
 
 	case .Typeid_Type:
@@ -316,8 +317,17 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		if len(n.list) > 0 {
 			args := make([dynamic]^ast.Type_Expr, 0, len(n.list))
 			for a in n.list {
-				arg := lower_type(l, a)
-				if arg != nil {
+				if is_type_shaped(a) {
+					arg := lower_type(l, a)
+					if arg != nil {
+						append(&args, arg)
+					}
+				} else {
+					// Value argument (e.g. `Fixed(i8, 8)`): Expr_Arg.
+					arg := new_type_node(l)
+					arg.kind = .Expr_Arg
+					arg.pos = a.begin
+					arg.const_expr = lower_expr(l, a)
 					append(&args, arg)
 				}
 			}
@@ -421,6 +431,13 @@ lower_array_count :: proc(l: ^Lower, n: ^Node, te: ^ast.Type_Expr, is_cols: bool
 	if expr == nil {
 		return
 	}
+	if expr.kind == .Ternary && expr.left != nil && parser.lower_when_safe(&l.helper, expr.left) {
+		if parser.lower_when_value(&l.helper, expr.left) {
+			expr = expr.right
+		} else {
+			expr = expr.low
+		}
+	}
 	if v, ok := parser_const_int(l, expr); ok {
 		if is_cols {
 			te.mat_cols = v
@@ -509,20 +526,23 @@ lower_field_params :: proc(l: ^Lower, fields: []^Node, signature := false) -> []
 				continue
 			}
 			param_name := name_node.text
+			if signature && param_name == "_" {
+				// Official synthesizes `_` for bare types in a signature; an
+				// explicitly written `_` is a real (blank) parameter name.
+				explicit := name_node.begin < len(l.src.text) && l.src.text[name_node.begin] == '_' && (f.a == nil || name_node.begin != f.a.begin)
+				if !explicit {
+					param_name = ""
+				}
+			}
 			// `#any_int a` in a signature: parser2 leaves it as an unnamed
 			// field of type `a`; the production AST is `a: int` with any_int.
-			if .Any_Int in f.flags && param_name == "_" && def == nil && f.a != nil && f.a.kind == .Ident {
+			if .Any_Int in f.flags && name_node.text == "_" && def == nil && f.a != nil && f.a.kind == .Ident {
 				int_te := new_type_node(l)
 				int_te.kind = .Named
 				int_te.name = "int"
 				int_te.pos = f.a.begin
 				append(&params, ast.Param{name = f.a.text, name_pos = f.a.begin, type_expr = int_te, any_int = true})
 				continue
-			}
-			if signature && param_name == "_" {
-				// Official: `_` in a procedure signature means unnamed; the
-				// production AST uses "".
-				param_name = ""
 			}
 			param := ast.Param{
 				name = param_name,

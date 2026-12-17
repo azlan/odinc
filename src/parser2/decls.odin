@@ -6,6 +6,7 @@ package parser2
 import "../diag"
 import "../lexer"
 import "../source"
+import "core:strings"
 
 Stmt_Flag :: enum u8 {
 	In,
@@ -1229,6 +1230,9 @@ parse_official :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.L
 		curr_token = adapted[0],
 		allow_newline = true,
 		build_ctx = default_build_context(),
+		// The official parser knows the runtime package by its Package kind;
+		// our packages are identified by path.
+		package_is_runtime = strings.contains(file.path, "/base/runtime/"),
 	}
 	ok = parse_file(&p)
 	result.error_count = p.error_count

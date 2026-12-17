@@ -22,10 +22,15 @@ import "core:fmt"
 // File_When is the file-scope `when` inclusion state, mirroring the production
 // parser's When_Frame stack.
 File_When :: struct {
-	included:   bool,      // append non-const declarations
-	consts_only: bool,     // deferred else branch: keep constants, drop the rest
-	when_cond:  ^ast.Expr,  // tag recorded on constants (deferred whens)
-	when_neg:   bool,
+	// Whether non-constant declarations are appended: true only if every
+	// enclosing `when` frame included this branch.
+	included:        bool,
+	// Whether constant declarations are appended. A deferred else branch
+	// (keep_consts_only in the production parser) keeps constants even though
+	// its other declarations are dropped.
+	consts_included: bool,
+	when_cond:       ^ast.Expr, // tag recorded on constants (deferred whens)
+	when_neg:        bool,
 }
 
 // Lower is the lowering driver state. The embedded `helper` is a production
@@ -114,6 +119,9 @@ new_expr_node :: proc(l: ^Lower) -> ^ast.Expr {
 	}
 	idx := l.expr_idx
 	l.expr_idx += 1
+	// Mirrors the production alloc_expr: the file's dynamic-literals feature
+	// applies to every expression.
+	l.expr_cur[idx].dyn_literal_ok = l.src.feature_dynamic_literals
 	return &l.expr_cur[idx]
 }
 
@@ -246,7 +254,7 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, tokens: []le
 		f.package_pos = idx
 	}
 
-	ctx := File_When{included = true}
+	ctx := File_When{included = true, consts_included = true}
 	walk_file_decls(&l, p2.decls, ctx)
 
 	// Hoisted nested declarations are appended after the top-level ones, in
@@ -345,6 +353,16 @@ walk_file_decl :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 	if n == nil {
 		return
 	}
+	// File-scope `when` tags stay active inside procedure bodies, exactly like
+	// the production parser's cur_when_cond state.
+	saved_wc := l.when_cond
+	saved_wn := l.when_neg
+	l.when_cond = ctx.when_cond
+	l.when_neg = ctx.when_neg
+	defer {
+		l.when_cond = saved_wc
+		l.when_neg = saved_wn
+	}
 	if len(n.attributes) > 0 {
 		process_attributes(l, n.attributes)
 	}
@@ -395,23 +413,20 @@ walk_file_when :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 	body := block_decls(n.b)
 
 	if safe {
-		if ctx.included && val {
-			walk_file_decls(l, body, ctx)
-		} else {
-			excluded := ctx
-			excluded.included = false
-			walk_file_decls(l, body, excluded)
-		}
+		body_ctx := ctx
+		body_ctx.included = ctx.included && val
+		body_ctx.consts_included = ctx.consts_included && body_ctx.included
+		walk_file_decls(l, body, body_ctx)
 		walk_file_else(l, n.c, ctx, val)
 		return
 	}
 
-	// Deferred: keep both branches. The first branch tags its constants with
-	// the condition; the else branch keeps constants only, tagged with the
-	// (possibly accumulated) negated condition.
+	// Deferred: the first branch is kept when the parent is included; the
+	// else branch keeps its constants. Constants are tagged with the
+	// condition for sema.
 	first := ctx
 	first.included = ctx.included
-	first.consts_only = false
+	first.consts_included = ctx.consts_included && ctx.included
 	first.when_cond = cond
 	first.when_neg = false
 	walk_file_decls(l, body, first)
@@ -434,31 +449,22 @@ walk_file_deferred_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, accum: ^ast
 		and_node.binary_op = .LAnd
 		and_node.left = not_node
 		and_node.right = inner_cond
-		// The nested when's own condition decides the branch; the tag for
-		// constants is `!(previous) && inner`.
+
+		// This else-when is governed by a keep-constants frame whose
+		// `included` state is false (the first branch was taken for the
+		// purposes of the chain).
 		next := ctx
-		next.consts_only = true
+		next.included = false
+		next.consts_included = ctx.consts_included
 		next.when_cond = and_node
 		next.when_neg = false
-		safe := parser.lower_when_safe(&l.helper, inner_cond)
-		val := parser.lower_when_value(&l.helper, inner_cond)
-		body := block_decls(n.b)
-		if safe {
-			if ctx.included && val {
-				walk_file_decls(l, body, next)
-			} else {
-				excluded := next
-				excluded.included = false
-				walk_file_decls(l, body, excluded)
-			}
-		} else {
-			walk_file_decls(l, body, next)
-		}
+		walk_file_decls(l, block_decls(n.b), next)
 		walk_file_deferred_else(l, n.c, ctx, and_node)
 		return
 	}
 	plain := ctx
-	plain.consts_only = true
+	plain.included = false
+	plain.consts_included = ctx.consts_included
 	plain.when_cond = accum
 	plain.when_neg = true
 	walk_file_decls(l, block_decls(n), plain)
@@ -472,30 +478,28 @@ walk_file_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, first_taken: bool) {
 		cond := lower_expr(l, n.a)
 		safe := parser.lower_when_safe(&l.helper, cond)
 		val := parser.lower_when_value(&l.helper, cond)
-		body := block_decls(n.b)
+		parent_included := ctx.included && !first_taken
 		if safe {
-			if ctx.included && !first_taken && val {
-				walk_file_decls(l, body, ctx)
-			} else {
-				excluded := ctx
-				excluded.included = false
-				walk_file_decls(l, body, excluded)
-			}
+			body_ctx := ctx
+			body_ctx.included = parent_included && val
+			body_ctx.consts_included = ctx.consts_included && body_ctx.included
+			walk_file_decls(l, block_decls(n.b), body_ctx)
 			walk_file_else(l, n.c, ctx, first_taken || val)
 		} else {
-			walk_file_decls(l, body, ctx)
-			walk_file_else(l, n.c, ctx, true)
+			first := ctx
+			first.included = parent_included
+			first.consts_included = ctx.consts_included && parent_included
+			first.when_cond = cond
+			first.when_neg = false
+			walk_file_decls(l, block_decls(n.b), first)
+			walk_file_deferred_else(l, n.c, ctx, cond)
 		}
 		return
 	}
-	body := block_decls(n)
-	if ctx.included && !first_taken {
-		walk_file_decls(l, body, ctx)
-	} else {
-		excluded := ctx
-		excluded.included = false
-		walk_file_decls(l, body, excluded)
-	}
+	body_ctx := ctx
+	body_ctx.included = ctx.included && !first_taken
+	body_ctx.consts_included = ctx.consts_included && body_ctx.included
+	walk_file_decls(l, block_decls(n), body_ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -544,8 +548,14 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 					l.pending_private_file = true
 				}
 			case "link_name":
-				if value != nil && value.kind == .Basic_Lit {
-					if bytes, ok := decode_raw_string(l, value.text); ok {
+				// The official parser takes the next token after `=`, so
+				// `link_name="x" + SUFFIX` records just "x".
+				lit := value
+				if lit != nil && lit.kind == .Binary_Expr {
+					lit = lit.a
+				}
+				if lit != nil && lit.kind == .Basic_Lit {
+					if bytes, ok := decode_raw_string(l, lit.text); ok {
 						l.pending_link_name = string(bytes)
 					}
 				}
@@ -663,35 +673,47 @@ lower_foreign_block :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 				continue
 			}
 			if entry.kind == .When_Stmt {
-				walk_foreign_when(l, entry, ctx)
+				walk_foreign_when(l, entry, ctx, &l.procs, &l.globals)
 				continue
 			}
 			if entry.kind == .Value_Decl {
-				lower_foreign_value(l, entry)
+				lower_foreign_value(l, entry, &l.procs, &l.globals)
 			}
 		}
 	}
 	l.foreign_alias = saved
 }
 
-walk_foreign_when :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
-	cond := lower_expr(l, n.a)
-	val := parser.lower_when_value(&l.helper, cond)
-	body := block_decls(n.b)
-	if val {
-		if n.b != nil && n.b.kind == .Block_Stmt {
-			for entry in body {
-				if entry != nil && entry.kind == .Value_Decl {
-					lower_foreign_value(l, entry)
-				}
+walk_foreign_when :: proc(l: ^Lower, n: ^Node, ctx: File_When, procs: ^[dynamic]ast.Proc, globals: ^[dynamic]ast.Global_Decl) {
+	if n == nil {
+		return
+	}
+	if n.kind == .Block_Stmt {
+		for entry in n.list {
+			if entry == nil {
+				continue
+			}
+			if entry.kind == .When_Stmt {
+				walk_foreign_when(l, entry, ctx, procs, globals)
+			} else if entry.kind == .Value_Decl {
+				lower_foreign_value(l, entry, procs, globals)
 			}
 		}
-	} else if n.c != nil {
-		walk_foreign_when(l, n.c, ctx)
+		return
+	}
+	if n.kind != .When_Stmt {
+		return
+	}
+	cond := lower_expr(l, n.a)
+	val := parser.lower_when_value(&l.helper, cond)
+	if val {
+		walk_foreign_when(l, n.b, ctx, procs, globals)
+	} else {
+		walk_foreign_when(l, n.c, ctx, procs, globals)
 	}
 }
 
-lower_foreign_value :: proc(l: ^Lower, n: ^Node) {
+lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, globals: ^[dynamic]ast.Global_Decl) {
 	if len(n.attributes) > 0 {
 		process_attributes(l, n.attributes)
 	}
@@ -716,7 +738,7 @@ lower_foreign_value :: proc(l: ^Lower, n: ^Node) {
 		if len(n.list2) > 0 {
 			gd.expr = lower_expr(l, n.list2[0])
 		}
-		append(&l.globals, gd)
+		append(globals, gd)
 	} else if len(n.list2) > 0 {
 		v := n.list2[0]
 		if v.kind == .Proc_Lit {
@@ -726,8 +748,7 @@ lower_foreign_value :: proc(l: ^Lower, n: ^Node) {
 			pd.is_test = false
 			pd.is_init = false
 			pd.is_fini = false
-			pd.foreign_link_name = l.pending_link_name
-			append(&l.procs, pd)
+			append(procs, pd)
 		}
 	}
 	reset_pending(l)
@@ -743,7 +764,7 @@ lower_file_value_decl :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 	if n.kind != .Value_Decl {
 		return
 	}
-	if !ctx.included && !ctx.consts_only {
+	if !ctx.included && !ctx.consts_included {
 		// Still evaluate constant expressions for `when` bookkeeping.
 		lower_file_value_decl_impl(l, n, false, ctx)
 		return
@@ -751,7 +772,50 @@ lower_file_value_decl :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 	lower_file_value_decl_impl(l, n, ctx.included, ctx)
 }
 
+// Nested_Snapshot records the hoisted-declaration list lengths so an excluded
+// (or constants-only) `when` branch can discard what it hoisted, like the
+// production parser resizing its lists at the closing brace.
+Nested_Snapshot :: struct {
+	procs, groups, consts, structs, enums, unions, distincts, globals, bit_sets, simds: int,
+}
+
+snapshot_nested :: proc(l: ^Lower) -> Nested_Snapshot {
+	return Nested_Snapshot{
+		procs = len(l.helper.nested_procs),
+		groups = len(l.helper.nested_groups),
+		consts = len(l.helper.nested_consts),
+		structs = len(l.helper.nested_structs),
+		enums = len(l.helper.nested_enums),
+		unions = len(l.helper.nested_unions),
+		distincts = len(l.helper.nested_distincts),
+		globals = len(l.helper.nested_globals),
+		bit_sets = len(l.helper.nested_bit_sets),
+		simds = len(l.helper.nested_simd_types),
+	}
+}
+
+restore_nested :: proc(l: ^Lower, snap: Nested_Snapshot, keep_consts: bool) {
+	resize(&l.helper.nested_procs, snap.procs)
+	resize(&l.helper.nested_groups, snap.groups)
+	resize(&l.helper.nested_bit_sets, snap.bit_sets)
+	resize(&l.helper.nested_simd_types, snap.simds)
+	if !keep_consts {
+		resize(&l.helper.nested_consts, snap.consts)
+	}
+	resize(&l.helper.nested_structs, snap.structs)
+	resize(&l.helper.nested_enums, snap.enums)
+	resize(&l.helper.nested_unions, snap.unions)
+	resize(&l.helper.nested_distincts, snap.distincts)
+	resize(&l.helper.nested_globals, snap.globals)
+}
+
 lower_file_value_decl_impl :: proc(l: ^Lower, n: ^Node, emit: bool, ctx: File_When) {
+	snap_n := snapshot_nested(l)
+	defer if !emit && !ctx.consts_included {
+		restore_nested(l, snap_n, false)
+	} else if !emit {
+		restore_nested(l, snap_n, true)
+	}
 	names := n.list
 	if len(names) == 0 {
 		return
@@ -759,7 +823,7 @@ lower_file_value_decl_impl :: proc(l: ^Lower, n: ^Node, emit: bool, ctx: File_Wh
 	// A deferred else branch keeps constants only; every other declaration
 	// kind is dropped (the production parser resizes those lists at the
 	// closing brace).
-	allow_other := emit && !ctx.consts_only
+	allow_other := emit
 
 	if n.is_mutable {
 		lower_global_decl(l, n, allow_other)
@@ -872,6 +936,16 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	// `#type` is transparent: the production parser classifies the inner type.
 	for v != nil && v.kind == .Helper_Type && v.text != "relative" {
 		v = unparen(v.a)
+	}
+	// `Name :: #simd[..]T [when C else U]` is a simd type declaration.
+	if v != nil && (v.kind == .Array_Type || v.kind == .Ternary_When_Expr) {
+		if sd, is_simd := lower_simd_decl_value(l, name_node, value); is_simd {
+			sd.private_file = take_private(l)
+			if emit {
+				append(&l.simd_types, sd)
+			}
+			return
+		}
 	}
 
 	#partial switch v.kind {
@@ -1043,14 +1117,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		}
 		return
 	case .Array_Type:
-		if v.d != nil && v.d.kind == .Basic_Directive && v.d.text == "simd" {
-			sd := ast.Simd_Decl{
-				name = name,
-				name_pos = name_pos,
-				pos = name_pos,
-				type_expr = lower_type(l, v),
-				private_file = take_private(l),
-			}
+		if sd, is_simd := lower_simd_decl_value(l, name_node, value); is_simd {
+			sd.private_file = take_private(l)
 			if emit {
 				append(&l.simd_types, sd)
 			}
@@ -1059,7 +1127,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	}
 
 	// Plain constant (including type aliases like `MyInt :: int`).
-	lower_const_one(l, name_node, value, nil, emit || ctx.consts_only, ctx)
+	lower_const_one(l, name_node, value, nil, ctx.consts_included, ctx)
 }
 
 lower_const_one :: proc(l: ^Lower, name_node: ^Node, value: ^Node, type_node: ^Node, emit: bool, ctx: File_When) {
@@ -1101,6 +1169,40 @@ lower_const_one :: proc(l: ^Lower, name_node: ^Node, value: ^Node, type_node: ^N
 			l.helper.const_ints[cd.name] = cv
 		}
 	}
+}
+
+// lower_simd_decl_value recognises `Name :: #simd[..]T [when C else U]`,
+// mirroring parse_simd_decl (including its parse-time branch selection).
+lower_simd_decl_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node) -> (sd: ast.Simd_Decl, ok: bool) {
+	v := unparen(value)
+	when_cond: ^ast.Expr = nil
+	when_else: ^ast.Type_Expr = nil
+	if v != nil && v.kind == .Ternary_When_Expr {
+		cond := lower_expr(l, v.a)
+		if parser.lower_when_safe(&l.helper, cond) {
+			if parser.lower_when_value(&l.helper, cond) {
+				v = unparen(v.b)
+			} else {
+				v = unparen(v.c)
+			}
+		} else {
+			when_cond = cond
+			when_else = lower_type(l, v.c)
+			v = unparen(v.b)
+		}
+	}
+	if v == nil || v.kind != .Array_Type || v.d == nil || v.d.kind != .Basic_Directive || v.d.text != "simd" {
+		return sd, false
+	}
+	sd = ast.Simd_Decl{
+		name = name_node.text,
+		name_pos = name_node.begin,
+		pos = name_node.begin,
+		type_expr = lower_type(l, v),
+		when_cond = when_cond,
+		when_else = when_else,
+	}
+	return sd, true
 }
 
 append_variant :: proc(l: ^Lower, list: ^[dynamic]^ast.Type_Expr, n: ^Node) {
