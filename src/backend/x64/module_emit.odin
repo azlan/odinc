@@ -1883,6 +1883,7 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	lab_alloc := new_label(&pb)
 	lab_found := new_label(&pb)
 	lab_fallback := new_label(&pb)
+	lab_fb_template := new_label(&pb)
 	lab_unlock := new_label(&pb)
 	push_r64(e, .RBX)
 	push_r64(e, .R12)
@@ -1907,7 +1908,7 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	mov_r64_r64(e, .R14, .RAX)
 	xor_r32_r32(e, .RCX, .RCX)
 	bind_label(&pb, lab_scan)
-	mov_r64_imm64(e, .RDX, 256)
+	mov_r64_imm64(e, .RDX, 8192)
 	cmp_r64_r64(e, .RCX, .RDX)
 	emit_jcc(&pb, .GE, lab_fallback)
 	mov_r64_r64(e, .RDX, .RCX)
@@ -1948,8 +1949,30 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 	append(&e.code, 0xF3, 0xA4) // rep movsb
 	emit_jmp(&pb, lab_unlock)
 	bind_label(&pb, lab_fallback)
+	// Registry full: allocate a private (unregistered) block rather than
+	// sharing the template, so threads cannot corrupt each other's TLS.
+	xor_r32_r32(e, .RDI, .RDI)
+	mov_r32_imm32(e, .RSI, u32(m.tls_block_size))
+	mov_r32_imm32(e, .RDX, 3)
+	mov_r64_imm64(e, .R10, 0x22)
+	mov_r64_imm64(e, .R8, 0xFFFF_FFFF_FFFF_FFFF)
+	xor_r32_r32(e, .R9, .R9)
+	mov_r32_imm32(e, .RAX, 9)
+	syscall(e)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(&pb, .S, lab_fb_template)
+	mov_r64_r64(e, .R15, .RAX)
 	fb_off := lea_rax_rip(e)
 	append(&m.relocations, elf.Relocation{offset = u64(fb_off), kind = .PC32, target = .Data, addend = i64(m.tls_template_off) - 4})
+	mov_r64_r64(e, .RSI, .RAX)
+	mov_r64_r64(e, .RDI, .R15)
+	mov_r64_imm64(e, .RCX, u64(m.tls_template_size))
+	append(&e.code, 0xFC)    // cld
+	append(&e.code, 0xF3, 0xA4) // rep movsb
+	emit_jmp(&pb, lab_unlock)
+	bind_label(&pb, lab_fb_template)
+	fb_tpl_off := lea_rax_rip(e)
+	append(&m.relocations, elf.Relocation{offset = u64(fb_tpl_off), kind = .PC32, target = .Data, addend = i64(m.tls_template_off) - 4})
 	mov_r64_r64(e, .R15, .RAX)
 	emit_jmp(&pb, lab_unlock)
 	bind_label(&pb, lab_found)
@@ -1999,6 +2022,26 @@ emit_tls_addr :: proc(p: ^Proc_Builder, global_index: int) {
 
 @(private)
 emit_global_addr_to_rax :: proc(p: ^Proc_Builder, global_index: int) {
+	if p.m.program.globals[global_index].is_foreign {
+		// Address of an imported data symbol: load it from its GOT slot.
+		g_fg := &p.m.program.globals[global_index]
+		sym_fg := g_fg.foreign_link_name
+		if sym_fg == "" {
+			sym_fg = g_fg.name
+		}
+		sym_fg = foreign_symbol_name(sym_fg)
+		append(&p.m.e.code, 0x48, 0x8B, 0x05) // mov rax, [rip+disp32]
+		off_fg := len(p.m.e.code)
+		emit_u32(&p.m.e, 0)
+		append(&p.m.relocations, elf.Relocation{
+			offset = u64(off_fg),
+			kind = .GOTPCREL,
+			target = .Symbol,
+			symbol = sym_fg,
+			addend = -4,
+		})
+		return
+	}
 	if p.m.program.globals[global_index].is_thread_local {
 		emit_tls_addr(p, global_index)
 		return
@@ -11493,6 +11536,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			} else if is_float_kind(global_kind) {
 				emit_load_typed_float(p, expr.type, .RAX, 0)
 			}
+		} else if p.m.program.globals[expr.global].is_foreign {
+			emit_global_addr_to_rax(p, expr.global)
+			mov_r64_m64(e, .RAX, .RAX, 0)
 		} else if p.m.program.globals[expr.global].is_thread_local {
 			emit_tls_addr(p, expr.global)
 			mov_r64_m64(e, .RAX, .RAX, 0)
@@ -14226,7 +14272,15 @@ emit_union_case_compare :: proc(p: ^Proc_Builder, tag_disp: i32, union_type: typ
 		cmp_r64_r64(e, .RAX, .RCX)
 		next_label := new_label(p)
 		emit_jcc(p, .NE, next_label)
-		mov_r64_m64(e, .RCX, .RBP, tag_disp)
+		if udata.data_size == 1 {
+			movzx_r64_m8(e, .RCX, .RBP, tag_disp)
+		} else if udata.data_size == 2 {
+			movzx_r64_m16(e, .RCX, .RBP, tag_disp)
+		} else if udata.data_size == 4 {
+			movzx_r64_m32(e, .RCX, .RBP, tag_disp)
+		} else {
+			mov_r64_m64(e, .RCX, .RBP, tag_disp)
+		}
 		emit_expr(p, value.left)
 		cmp_r64_r64(e, .RAX, .RCX)
 		emit_jcc(p, .E, body_label)
@@ -17501,7 +17555,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	}
 	m.global_offsets = global_offsets
 	for &g, i in program.globals {
-		if !m.reachable_globals[i] {
+		if !m.reachable_globals[i] || g.is_foreign {
 			continue
 		}
 		size := types.size_of(&program.types, g.type)
@@ -17579,7 +17633,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		tls_cur := 0
 		tls_any := false
 		for &g_tls, i_tls in program.globals {
-			if !g_tls.is_thread_local || !m.reachable_globals[i_tls] {
+			if !g_tls.is_thread_local || !m.reachable_globals[i_tls] || g_tls.is_foreign {
 				continue
 			}
 			tls_any = true
@@ -17653,7 +17707,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 				append(&m.data, 0)
 			}
 			m.tls_registry_off = len(m.data)
-			for _ in 0 ..< 4096 {
+			for _ in 0 ..< 131072 {
 				append(&m.data, 0)
 			}
 			m.tls_lock_off = len(m.data)

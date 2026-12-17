@@ -6,7 +6,7 @@ package elf
 
 Section_Kind :: enum { Undefined, Text, Rodata, Data, Bss }
 Reloc_Target :: enum { Text, Rodata, Data, Bss, Symbol }
-Reloc_Kind :: enum u32 { Abs64 = 1, PC32 = 2, PLT32 = 4 }
+Reloc_Kind :: enum u32 { Abs64 = 1, PC32 = 2, PLT32 = 4, GOTPCREL = 9 }
 Symbol_Binding :: enum u8 { Local = 0, Global = 1 }
 Symbol_Type :: enum u8 { NoType = 0, Object = 1, Func = 2, Section = 3 }
 

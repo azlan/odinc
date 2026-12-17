@@ -2061,9 +2061,24 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 		}
 	}
 
-	for &cd in f.consts {
-		rewrite_type(ctx, pkg_index, cd.type_expr, loc)
-		rewrite_expr(ctx, pkg_index, cd.expr, loc)
+	{
+		// Shared when conditions (one per branch) must be rewritten once.
+		seen_when_conds := make([dynamic]^ast.Expr, 0, 4)
+		defer delete(seen_when_conds)
+		for &cd in f.consts {
+			rewrite_type(ctx, pkg_index, cd.type_expr, loc)
+			rewrite_expr(ctx, pkg_index, cd.expr, loc)
+			if cd.when_cond != nil {
+				seen := false
+				for sc in seen_when_conds {
+					if sc == cd.when_cond { seen = true; break }
+				}
+				if !seen {
+					append(&seen_when_conds, cd.when_cond)
+					rewrite_expr(ctx, pkg_index, cd.when_cond, loc)
+				}
+			}
+		}
 	}
 
 	for &gd in f.globals {
@@ -2570,9 +2585,23 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 			rewrite_stmt(&tmp_ctx, 0, stmt, loc)
 		}
 	}
-	for &cd in f.consts {
-		if cd.type_expr != nil { rewrite_type(&tmp_ctx, 0, cd.type_expr, loc) }
-		if cd.expr != nil { incremental_rewrite_expr(&tmp_ctx, cd.expr, loc) }
+	{
+		seen_when_conds := make([dynamic]^ast.Expr, 0, 4)
+		defer delete(seen_when_conds)
+		for &cd in f.consts {
+			if cd.type_expr != nil { rewrite_type(&tmp_ctx, 0, cd.type_expr, loc) }
+			if cd.expr != nil { incremental_rewrite_expr(&tmp_ctx, cd.expr, loc) }
+			if cd.when_cond != nil {
+				seen := false
+				for sc in seen_when_conds {
+					if sc == cd.when_cond { seen = true; break }
+				}
+				if !seen {
+					append(&seen_when_conds, cd.when_cond)
+					incremental_rewrite_expr(&tmp_ctx, cd.when_cond, loc)
+				}
+			}
+		}
 	}
 	for &gd in f.globals {
 		if gd.type_expr != nil { rewrite_type(&tmp_ctx, 0, gd.type_expr, loc) }

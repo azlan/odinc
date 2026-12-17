@@ -181,6 +181,8 @@ Const_Entry :: struct {
 	state: Const_State,
 	value: Const_Value,
 	fail_count: int,
+	when_checked: bool,
+	when_active: bool,
 }
 
 @(private)
@@ -411,9 +413,68 @@ mangled_orig_name :: proc(name: string) -> string {
 	return name
 }
 
+// Whether a const entry's when-branch is the active one. Entries without a
+// condition are always active; unevaluable conditions default to active.
+const_entry_active :: proc(env: ^Const_Env, idx: int) -> bool {
+	if idx < 0 || idx >= len(env.entries) {
+		return true
+	}
+	if env.entries[idx].decl.when_cond == nil {
+		return true
+	}
+	if env.entries[idx].when_checked {
+		return env.entries[idx].when_active
+	}
+	if env.call_depth > 16 {
+		return true
+	}
+	when_cond_c := env.entries[idx].decl.when_cond
+	when_neg_c := env.entries[idx].decl.when_neg
+	env.entries[idx].when_checked = true
+	env.entries[idx].when_active = true
+	saved_diags_c := env.diags
+	scratch_c: diag.List
+	env.diags = &scratch_c
+	env.call_depth += 1
+	cv_c, cv_ok_c := const_eval_expr(env, when_cond_c, false)
+	env.call_depth -= 1
+	env.diags = saved_diags_c
+	diag.destroy(&scratch_c)
+	bv_c := false
+	bv_ok_c := false
+	if cv_ok_c && cv_c.type == types.BOOL {
+		bv_c = cv_c.bool_value
+		bv_ok_c = true
+	} else if bv2_c, bv2_ok_c := eval_bool_expr2(env.tt, when_cond_c, nil); bv2_ok_c {
+		bv_c = bv2_c
+		bv_ok_c = true
+	}
+	if bv_ok_c && idx >= 0 && idx < len(env.entries) {
+		env.entries[idx].when_active = bv_c ~ when_neg_c
+		return env.entries[idx].when_active
+	}
+	return true
+}
+
+// First active entry with this name, or -1.
+find_const_active :: proc(env: ^Const_Env, name: string) -> int {
+	for i in 0 ..< len(env.entries) {
+		if env.entries[i].decl.name == name && const_entry_active(env, i) {
+			return i
+		}
+	}
+	return -1
+}
+
 find_const :: proc(env: ^Const_Env, name: string) -> int {
 	if env.entry_index != nil {
 		if idx, ok := env.entry_index[name]; ok {
+			if const_entry_active(env, idx) {
+				return idx
+			}
+			if act := find_const_active(env, name); act >= 0 {
+				return act
+			}
 			return idx
 		}
 		return -1
@@ -435,6 +496,12 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int {
 	// unique in the env, so the index map hit is definitive.
 	if env.entry_index != nil && !strings.contains(name, "$nested") {
 		if idx, ok := env.entry_index[name]; ok {
+			if const_entry_active(env, idx) {
+				return idx
+			}
+			if act := find_const_active(env, name); act >= 0 {
+				return act
+			}
 			return idx
 		}
 		return -1
@@ -9714,6 +9781,9 @@ eval_array_len_expr :: proc(e: ^ast.Expr, consts: ^map[string]int) -> (int, bool
 	case .Char_Literal:
 		return int(e.int_value), true
 	case .Ident:
+		if consts == nil {
+			return 0, false
+		}
 		v, ok := consts^[e.name]
 		return v, ok
 	case .Unary:
@@ -25714,6 +25784,12 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		}
 	}
 	for &cd in file.consts {
+		if cd.when_cond != nil {
+			// When-guarded consts may share a name across branches; the
+			// active one is selected at const resolution.
+			names[cd.name] = true
+			continue
+		}
 		if !register_top_name(&names, cd.name, cd.name_pos, diags) {
 			valid = false
 		}
@@ -27025,12 +27101,24 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		glob_idx_top := len(program.globals)
+		eff_foreign := gd.is_foreign
+		if eff_foreign && gd.foreign_lib_alias != "" {
+			eff_foreign = false
+			for fl_gd in file.foreign_libs {
+				if fl_gd.alias == gd.foreign_lib_alias {
+					eff_foreign = true
+					break
+				}
+			}
+		}
 		append(&program.globals, checked.Global{
 			name = gd.name,
 			type = t,
 			zero_initialized = gd.expr == nil,
 			is_const = gd.is_const,
 			is_thread_local = gd.is_thread_local,
+			is_foreign = eff_foreign,
+			foreign_link_name = gd.foreign_link_name,
 			pos = gd.pos,
 		})
 		register_global_index(&program, gd.name, glob_idx_top)
@@ -27782,6 +27870,9 @@ types.add_alias(&program.types, cd.name, tid)
 	sp("bodies", &t_sp, show_timings)
 	// Ensure unused constant declarations are still validated.
 	for i in 0 ..< len(const_env.entries) {
+		if !const_entry_active(&const_env, i) {
+			continue
+		}
 		saved_nd := len(diags.items)
 		if const_env.entries[i].decl.name == "_" || (len(const_env.entries[i].decl.name) >= 2 && const_env.entries[i].decl.name[len(const_env.entries[i].decl.name)-2:] == "$_") || mangled_orig_name(const_env.entries[i].decl.name) == "_" {
 			continue

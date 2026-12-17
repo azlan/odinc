@@ -133,6 +133,26 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	}
 	import_count := len(imports)
 
+	// Imported data symbols (foreign variables), accessed via GOT slots.
+	data_imports := make([dynamic]string)
+	defer delete(data_imports)
+	for rel in image.relocations {
+		if rel.target != .Symbol || rel.kind != .GOTPCREL {
+			continue
+		}
+		found := false
+		for name in data_imports {
+			if name == rel.symbol {
+				found = true
+				break
+			}
+		}
+		if !found {
+			append(&data_imports, rel.symbol)
+		}
+	}
+	data_count := len(data_imports)
+
 	// Needed libraries: libc first, then additional libraries in order, deduped.
 	needed := make([dynamic]string)
 	defer delete(needed)
@@ -164,19 +184,22 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	for name, i in needed {
 		needed_name_offs[i] = dynstr_add(&dynstr, name)
 	}
-	import_name_offs := make([]u32, import_count)
+	import_name_offs := make([]u32, import_count + data_count)
 	defer delete(import_name_offs)
 	for name, i in imports {
 		import_name_offs[i] = dynstr_add(&dynstr, name)
 	}
+	for name, i in data_imports {
+		import_name_offs[import_count + i] = dynstr_add(&dynstr, name)
+	}
 
-	dynsym_count := 1 + import_count
+	dynsym_count := 1 + import_count + data_count
 	dynsym_size := dynsym_count * 24
 	nbucket := dynsym_count
 	nchain := dynsym_count
 	hash_size := (2 + nbucket + nchain) * 4
-	rela_size := import_count * 24
-	got_size := 24 + import_count * 8 // 3 reserved lazy-binding slots, then our slots
+	rela_size := (import_count + data_count) * 24
+	got_size := 24 + (import_count + data_count) * 8 // 3 reserved lazy-binding slots, then our slots
 	dynamic_entries := needed_count + 16
 	dynamic_size := dynamic_entries * 16
 	plt_size := import_count * 16
@@ -259,6 +282,15 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 		d_put_u64(buf, entry + 8, 0)
 		d_put_u64(buf, entry + 16, 0)
 	}
+	for j in 0 ..< data_count {
+		entry := dynsym_off + (1 + import_count + j) * 24
+		d_put_u32(buf, entry + 0, import_name_offs[import_count + j])
+		buf[entry + 4] = 0x11 // STB_GLOBAL | STT_OBJECT
+		buf[entry + 5] = 0
+		d_put_u16(buf, entry + 6, 0) // SHN_UNDEF
+		d_put_u64(buf, entry + 8, 0)
+		d_put_u64(buf, entry + 16, 0)
+	}
 
 	// SysV hash table.
 	d_put_u32(buf, hash_off + 0, u32(nbucket))
@@ -277,6 +309,14 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 		d_put_u32(buf, chains_off + symidx * 4, u32(cur))
 		d_put_u32(buf, bucket_off, u32(symidx))
 	}
+	for name, j in data_imports {
+		symidx := 1 + import_count + j
+		b := int(elf_hash(name) % u32(nbucket))
+		bucket_off := buckets_off + b * 4
+		cur := int(u32(buf[bucket_off + 0]) | (u32(buf[bucket_off + 1]) << 8) | (u32(buf[bucket_off + 2]) << 16) | (u32(buf[bucket_off + 3]) << 24))
+		d_put_u32(buf, chains_off + symidx * 4, u32(cur))
+		d_put_u32(buf, bucket_off, u32(symidx))
+	}
 
 	// GOT slots + JUMP_SLOT relocations.
 	for i in 0 ..< import_count {
@@ -286,6 +326,14 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 		d_put_u64(buf, rela + 8, (u64(i + 1) << 32) | 7) // R_X86_64_JUMP_SLOT
 		d_put_u64(buf, rela + 16, 0)
 	}
+	// GOT slots + GLOB_DAT relocations for imported data symbols.
+	for j in 0 ..< data_count {
+		slot_vaddr := dyn_vaddr(got_off + 24 + (import_count + j) * 8)
+		rela := rela_off + (import_count + j) * 24
+		d_put_u64(buf, rela + 0, slot_vaddr)
+		d_put_u64(buf, rela + 8, (u64(1 + import_count + j) << 32) | 6) // R_X86_64_GLOB_DAT
+		d_put_u64(buf, rela + 16, 0)
+	}
 
 	// Dynamic section.
 	dyn_off := dynamic_off
@@ -293,7 +341,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	for name_off in needed_name_offs {
 		dyn_add_entry(buf, dyn_off, &dyn_idx, 1, u64(name_off))              // DT_NEEDED
 	}
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 2, u64(rela_size))                 // DT_PLTRELSZ
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 2, u64(import_count * 24))          // DT_PLTRELSZ
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 3, dyn_vaddr(got_off))              // DT_PLTGOT
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 4, dyn_vaddr(hash_off))             // DT_HASH
 	dyn_add_entry(buf, dyn_off, &dyn_idx, 5, dyn_vaddr(dynstr_off))           // DT_STRTAB
@@ -382,6 +430,23 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 		}
 		p := i64(dyn_vaddr(text_off + int(rel.offset)))
 		s := i64(0)
+		if rel.kind == .GOTPCREL && rel.target == .Symbol {
+			data_idx := -1
+			for name, j in data_imports {
+				if name == rel.symbol {
+					data_idx = j
+					break
+				}
+			}
+			if data_idx < 0 {
+				delete(buf)
+				return nil, .Unsupported_Relocation
+			}
+			s = i64(dyn_vaddr(got_off + 24 + (import_count + data_idx) * 8))
+			value := s + rel.addend - p
+			d_put_u32(buf, text_off + int(rel.offset), u32(i32(value)))
+			continue
+		}
 		#partial switch rel.target {
 		case .Text:
 			s = i64(dyn_vaddr(text_off))

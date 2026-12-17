@@ -45,6 +45,7 @@ Parser :: struct {
 	file_private_all: bool,
 	cur_when_cond: ^ast.Expr,
 	cur_when_neg: bool,
+	cur_foreign_lib_alias: string,
 	pending_optional_ok: bool,
 	pending_no_bounds_check: bool,
 	pending_link_name: string,
@@ -431,7 +432,8 @@ when_cond_parse_time_safe :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 			if n == e.name { return false }
 		}
 		switch e.name {
-		case "ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_NO_RTTI", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_CALLING_CONVENTION", "true", "false":
+		case "ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_NO_RTTI", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_CALLING_CONVENTION", "true", "false",
+			"ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_TEST", "__ODIN_INTERNAL_BY_REFERENCE":
 			return true
 		}
 		if p.const_ints != nil {
@@ -442,6 +444,18 @@ when_cond_parse_time_safe :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 	case .Unary:
 		return when_cond_parse_time_safe(p, e.left)
 	case .Binary:
+		if e.binary_op == .Eq || e.binary_op == .Ne {
+			_, lok := when_operand_key(p, e.left)
+			_, rok := when_operand_key(p, e.right)
+			if lok && rok {
+				return true
+			}
+			// Fall through to operand recursion for builtin comparisons
+			// whose keys eval_when_cond also understands.
+		}
+		if e.binary_op != .LAnd && e.binary_op != .LOr && e.binary_op != .Eq && e.binary_op != .Ne {
+			return false
+		}
 		return when_cond_parse_time_safe(p, e.left) && when_cond_parse_time_safe(p, e.right)
 	case .Call:
 		for a in e.args {
@@ -453,6 +467,9 @@ when_cond_parse_time_safe :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 	case .Bool_Literal, .Int_Literal, .Char_Literal, .Nil_Literal:
 		return true
 	case .Field:
+		if _, known := parser_when_field_bool(e); known {
+			return true
+		}
 		return when_cond_parse_time_safe(p, e.left)
 	case .Implicit_Selector:
 		return true
@@ -2017,6 +2034,12 @@ When_Frame :: struct {
 	parent_included: bool,
 	branch_taken: bool,
 	included: bool,
+	cond: ^ast.Expr,
+	cond_neg: bool,
+	deferred: bool,
+	keep_consts_only: bool,
+	prev_cond: ^ast.Expr,
+	prev_neg: bool,
 }
 
 @(private)
@@ -2349,8 +2372,11 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			if !cond_ok {
 				break
 			}
+			safe_when := when_cond_parse_time_safe(&p, cond_expr)
 			cond_val := eval_when_cond(&p, cond_expr)
-			ast.destroy_expr(cond_expr)
+			if safe_when {
+				ast.destroy_expr(cond_expr)
+			}
 			if _, lb_ok := expect(&p, .LBrace); !lb_ok {
 				break
 			}
@@ -2362,8 +2388,21 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			frame: When_Frame
 			frame.saved = [22]int{len(procs), len(consts), len(globals), len(structs), len(enums), len(distincts), len(proc_types), len(proc_groups), len(unions), len(bit_sets), len(simd_types), len(foreign_libs), len(imports), len(p.nested_procs), len(p.nested_consts), len(p.nested_structs), len(p.nested_enums), len(p.nested_unions), len(p.nested_distincts), len(p.nested_bit_sets), len(p.nested_simd_types), len(p.nested_groups)}
 			frame.parent_included = parent_included
-			frame.branch_taken = included_now
-			frame.included = included_now
+			frame.prev_cond = p.cur_when_cond
+			frame.prev_neg = p.cur_when_neg
+			if safe_when {
+				frame.branch_taken = included_now
+				frame.included = included_now
+			} else {
+				// Defer to sema: keep both branches, tag decls with the
+				// recorded condition (consts select via when_cond there).
+				frame.deferred = true
+				frame.cond = cond_expr
+				frame.branch_taken = true
+				frame.included = parent_included
+				p.cur_when_cond = cond_expr
+				p.cur_when_neg = false
+			}
 			append(&p.when_frames, frame)
 			continue
 		}
@@ -2371,7 +2410,30 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			advance(&p)
 			frame := p.when_frames[len(p.when_frames) - 1]
 			resize(&p.when_frames, len(p.when_frames) - 1)
-			if !frame.included {
+			if frame.keep_consts_only {
+				// Deferred else-branch: discard non-const decls (first branch
+				// wins as before) but keep consts from both branches.
+				resize(&procs, frame.saved[0])
+				resize(&globals, frame.saved[2])
+				resize(&structs, frame.saved[3])
+				resize(&enums, frame.saved[4])
+				resize(&distincts, frame.saved[5])
+				resize(&proc_types, frame.saved[6])
+				resize(&proc_groups, frame.saved[7])
+				resize(&unions, frame.saved[8])
+				resize(&bit_sets, frame.saved[9])
+				resize(&simd_types, frame.saved[10])
+				resize(&foreign_libs, frame.saved[11])
+				resize(&imports, frame.saved[12])
+				resize(&p.nested_procs, frame.saved[13])
+				resize(&p.nested_structs, frame.saved[15])
+				resize(&p.nested_enums, frame.saved[16])
+				resize(&p.nested_unions, frame.saved[17])
+				resize(&p.nested_distincts, frame.saved[18])
+				resize(&p.nested_bit_sets, frame.saved[19])
+				resize(&p.nested_simd_types, frame.saved[20])
+				resize(&p.nested_groups, frame.saved[21])
+			} else if !frame.included {
 				resize(&procs, frame.saved[0])
 				resize(&consts, frame.saved[1])
 				resize(&globals, frame.saved[2])
@@ -2395,18 +2457,41 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				resize(&p.nested_simd_types, frame.saved[20])
 				resize(&p.nested_groups, frame.saved[21])
 			}
+			p.cur_when_cond = frame.prev_cond
+			p.cur_when_neg = frame.prev_neg
 			if peek(&p).kind == .Kw_Else {
 				advance(&p)
 				branch_included := frame.parent_included && !frame.branch_taken
+				else_cond: ^ast.Expr = nil
+				else_deferred := frame.deferred
+				else_neg := true
 				if peek(&p).kind == .Kw_When {
 					advance(&p)
 					cond_expr, cond_ok := parse_condition(&p, file)
 					if !cond_ok {
 						break
 					}
-					cond_val := eval_when_cond(&p, cond_expr)
-					ast.destroy_expr(cond_expr)
-					branch_included = branch_included && cond_val
+					if frame.deferred {
+						not_node: ^ast.Expr = alloc_expr(&p)
+						not_node.kind = .Unary
+						not_node.unary_op = .Not
+						not_node.left = frame.cond
+						and_node: ^ast.Expr = alloc_expr(&p)
+						and_node.kind = .Binary
+						and_node.binary_op = .LAnd
+						and_node.left = not_node
+						and_node.right = cond_expr
+						else_cond = and_node
+						else_neg = false
+						branch_included = frame.parent_included
+					} else {
+						cond_val := eval_when_cond(&p, cond_expr)
+						ast.destroy_expr(cond_expr)
+						branch_included = branch_included && cond_val
+					}
+				} else if frame.deferred {
+					else_cond = frame.cond
+					branch_included = frame.parent_included
 				}
 				if _, lb_ok := expect(&p, .LBrace); !lb_ok {
 					break
@@ -2416,6 +2501,18 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				new_frame.parent_included = frame.parent_included
 				new_frame.branch_taken = frame.branch_taken || branch_included
 				new_frame.included = branch_included
+				new_frame.prev_cond = frame.prev_cond
+				new_frame.prev_neg = frame.prev_neg
+				if else_deferred {
+					new_frame.deferred = true
+					new_frame.cond = else_cond
+					new_frame.cond_neg = else_neg
+					new_frame.keep_consts_only = true
+					new_frame.included = branch_included
+					new_frame.branch_taken = true
+					p.cur_when_cond = else_cond
+					p.cur_when_neg = else_neg
+				}
 				append(&p.when_frames, new_frame)
 			}
 			continue
@@ -2457,12 +2554,15 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			advance(&p)
 			if peek(&p).kind == .LBrace {
 				advance(&p)
+				saved_fla := p.cur_foreign_lib_alias
+				p.cur_foreign_lib_alias = ""
 				for peek(&p).kind != .RBrace && peek(&p).kind != .EOF {
 					handled, entry_ok := parse_one_foreign_entry(&p, file, &procs, &globals)
 					if !entry_ok || !handled {
 						break
 					}
 				}
+				p.cur_foreign_lib_alias = saved_fla
 				if p.failed {
 					break
 				}
@@ -2543,12 +2643,15 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			if _, brace_ok := expect(&p, .LBrace); !brace_ok {
 				break
 			}
+			saved_fla := p.cur_foreign_lib_alias
+			p.cur_foreign_lib_alias = text_of(file, kind_tok)
 			for peek(&p).kind != .RBrace && peek(&p).kind != .EOF {
 				handled, entry_ok := parse_one_foreign_entry(&p, file, &procs, &globals)
 				if !entry_ok || !handled {
 					break
 				}
 			}
+			p.cur_foreign_lib_alias = saved_fla
 			if p.failed {
 				break
 			}
@@ -3783,6 +3886,10 @@ skip_foreign_block_body :: proc(p: ^Parser) -> bool {
 parse_foreign_var :: proc(p: ^Parser, file: ^source.File, gd: ^ast.Global_Decl) -> bool {
 	name_tok := advance(p)
 	gd.name = text_of(file, name_tok)
+	gd.is_foreign = true
+	gd.foreign_link_name = p.pending_link_name if p.pending_link_name != "" else gd.name
+	gd.foreign_lib_alias = p.cur_foreign_lib_alias
+	p.pending_link_name = ""
 	gd.name_pos = name_tok.pos
 	gd.pos = name_tok.pos
 	if _, colon_ok := expect(p, .Colon); !colon_ok {

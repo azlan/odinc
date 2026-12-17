@@ -207,6 +207,14 @@ emit_and_link :: proc(program: ^checked.Program, show_timings: bool) -> (image: 
 			break
 		}
 	}
+	if !has_foreign {
+		for &gl in program.globals {
+			if gl.is_foreign {
+				has_foreign = true
+				break
+			}
+		}
+	}
 
 	module: x64.Emitted_Module
 	if !has_foreign {
