@@ -7473,6 +7473,45 @@ main :: proc() -> int {
 	return pick(x, 1.0/3.0)
 }'
 
+# Regression: a typed float constant scores exactly against its own type
+# (no implicit conversion to the other float overloads), while an untyped
+# float constant still adapts to the parameter type but prefers f64.
+build_and_run typed_float_const_overload 0 'package main
+
+pick3 :: proc{a, b, c}
+a :: proc(x: f16) -> int { return 1 }
+b :: proc(x: f32) -> int { return 2 }
+c :: proc(x: f64) -> int { return 3 }
+
+K64 :: f64(1)
+K32 :: f32(1)
+UNTYPED :: 1.5
+
+pick2 :: proc{d, e}
+d :: proc(x: f16, y: f16) -> int { return 1 }
+e :: proc(x: f64, y: f64) -> int { return 2 }
+
+main :: proc() -> int {
+	if pick3(K64) != 3 { return 1 }
+	if pick3(K32) != 2 { return 2 }
+	if pick3(UNTYPED) != 3 { return 3 }
+	x: f16
+	if pick2(x, 1.0/3.0) != 1 { return 4 }
+	return 0
+}'
+
+# Regression: a typed f64 constant selects the f64 math overload (the
+# merged official core:math suite fails to build on sin(math.INF_F64)).
+build_and_run math_sin_inf_constant 0 'package main
+
+import "core:math"
+
+main :: proc() -> int {
+	if !math.is_nan(math.sin(math.INF_F64)) { return 1 }
+	if math.exp(math.INF_F64) != math.INF_F64 { return 2 }
+	return 0
+}'
+
 # Regression: $M/matrix[R, C]$T infers element and dimensions.
 build_and_run matrix_poly_inference 12 'package main
 

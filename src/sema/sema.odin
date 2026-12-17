@@ -15434,12 +15434,20 @@ is_b8_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
 }
 
 // Untyped float constant expressions: float (or int) literals, references to
-// unshadowed constants, and arithmetic on them. They adapt to any float
-// parameter, so overload scoring must not treat their default f64 type as an
-// exact match (e.g. math.pow(p, 1.0/3.0) with p: f16 must pick pow_f16).
+// untyped constants, and arithmetic on them. They adapt to any float
+// parameter, but their default f64 type stays the preferred match during
+// overload resolution (e.g. math.pow(p, 1.0/3.0) with p: f16 still picks
+// pow_f16 because p matches f16 exactly, while sin(1.0) picks sin_f64).
+// A reference to a *typed* constant (K :: f64(1), or math.INF_F64) is not
+// untyped: its declared type must score exactly.
 @(private)
 ast_is_untyped_float_const :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
-	if e == nil {
+	return ast_is_untyped_float_const_depth(c, e, 0)
+}
+
+@(private)
+ast_is_untyped_float_const_depth :: proc(c: ^Checker, e: ^ast.Expr, depth: int) -> bool {
+	if e == nil || depth > 32 {
 		return false
 	}
 	#partial switch e.kind {
@@ -15449,16 +15457,25 @@ ast_is_untyped_float_const :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
 		if c == nil || scopes_lookup(&c.scopes, e.name) >= 0 {
 			return false
 		}
-		if c.const_env != nil && find_const(c.const_env, e.name) >= 0 {
-			return true
+		if c.const_env == nil {
+			return false
 		}
-		return false
+		ci := find_const(c.const_env, e.name)
+		if ci < 0 {
+			return false
+		}
+		entry := &c.const_env.entries[ci]
+		if entry.decl == nil || entry.decl.type_expr != nil {
+			// Explicitly typed constant (`K :: f64 = ...`).
+			return false
+		}
+		return ast_is_untyped_float_const_depth(c, entry.decl.expr, depth + 1)
 	case .Unary:
-		return e.unary_op != .Not && ast_is_untyped_float_const(c, e.left)
+		return e.unary_op != .Not && ast_is_untyped_float_const_depth(c, e.left, depth + 1)
 	case .Binary:
 		#partial switch e.binary_op {
 		case .Add, .Sub, .Mul, .Quo:
-			return ast_is_untyped_float_const(c, e.left) && ast_is_untyped_float_const(c, e.right)
+			return ast_is_untyped_float_const_depth(c, e.left, depth + 1) && ast_is_untyped_float_const_depth(c, e.right, depth + 1)
 		}
 		return false
 	}
@@ -21041,15 +21058,23 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 							resize(&c.diags.items, saved_nd_rc)
 						}
 					}
-					if sc == 1 && i < len(e.args) && e.args[i].kind == .Float_Literal && types.is_float(&c.program.types, want_arg) {
-						// Untyped float literal syntax adapts to any float param.
-						sc = 0
-					}
-					if sc > 0 && i < len(e.args) && types.is_float(&c.program.types, want_arg) && ast_is_untyped_float_const(c, e.args[i]) {
-						// Untyped float constant expressions adapt to any
-						// float param too; their default f64 type must not
-						// count as an exact match.
-						sc = 0
+					if sc > 0 && i < len(e.args) && types.is_float(&c.program.types, want_arg) && types.is_float(&c.program.types, score_args[si_s].type) {
+						if ast_is_untyped_float_const(c, e.args[i]) {
+							// Untyped float constant expressions adapt to any
+							// float parameter, but keep their default f64 type
+							// as the preferred match: cap the adaptation at the
+							// plain-literal score instead of tying every float
+							// overload (sin(1.0) picks sin_f64, while
+							// pick(f16_value, 1.0/3.0) still picks the f16 one).
+							if want_arg != types.F64 {
+								sc = 1
+							}
+						} else {
+							// A typed value does not implicitly convert between
+							// distinct float types (f32 -> f64, f64 -> f32,
+							// f16 -> f32, ...), exactly like a direct call.
+							sc = -1
+						}
 					}
 					if sc < 0 {
 						ok_cand = false
