@@ -6767,6 +6767,122 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10d. Editing a top-level constant rebuilds incrementally through the daemon
+# and matches a full build byte for byte.
+cat > "$INC_DIR/const_edit.odin" <<'EOF'
+package main
+
+VALUE :: 3
+OTHER :: VALUE + 2
+
+main :: proc() -> int {
+	return VALUE + OTHER
+}
+EOF
+if inc_build build "$INC_DIR/const_edit.odin" -o "$INC_DIR/const_edit_prog" >"$TMP/inc10d.out" 2>"$TMP/inc10d.err" &&
+   inc_run_exit "$INC_DIR/const_edit_prog" 8; then
+	sed -i 's/VALUE :: 3/VALUE :: 40/' "$INC_DIR/const_edit.odin"
+	if inc_build build -show-timings "$INC_DIR/const_edit.odin" -o "$INC_DIR/const_edit_prog" >"$TMP/inc10d2.out" 2>"$TMP/inc10d2.err" &&
+	   inc_run_exit "$INC_DIR/const_edit_prog" 82 &&
+	   grep -q "timings:   incremental" "$TMP/inc10d2.err" &&
+	   ! grep -q "timings: sema" "$TMP/inc10d2.err"; then
+		env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/const_edit.odin" -o "$INC_DIR/const_edit_full" >/dev/null 2>&1
+		if cmp -s "$INC_DIR/const_edit_prog" "$INC_DIR/const_edit_full"; then
+			echo "ok   incremental_const_edit_matches_full_build"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_const_edit_matches_full_build: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_const_edit_matches_full_build: daemon path not used or wrong result" >&2
+		cat "$TMP/inc10d2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_const_edit_matches_full_build: initial build failed" >&2
+	cat "$TMP/inc10d.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 10e. A constant used in a when condition falls back to a full rebuild (the
+# session keeps instantiations from the previously checked branch) and still
+# matches a full build byte for byte.
+cat > "$INC_DIR/const_when.odin" <<'EOF'
+package main
+
+LIMIT :: 3
+
+main :: proc() -> int {
+	when LIMIT > 2 {
+		return 1
+	} else {
+		return 2
+	}
+}
+EOF
+if inc_build build "$INC_DIR/const_when.odin" -o "$INC_DIR/const_when_prog" >"$TMP/inc10e.out" 2>"$TMP/inc10e.err" &&
+   inc_run_exit "$INC_DIR/const_when_prog" 1; then
+	sed -i 's/LIMIT :: 3/LIMIT :: 1/' "$INC_DIR/const_when.odin"
+	if inc_build build -show-timings "$INC_DIR/const_when.odin" -o "$INC_DIR/const_when_prog" >"$TMP/inc10e2.out" 2>"$TMP/inc10e2.err" &&
+	   inc_run_exit "$INC_DIR/const_when_prog" 2 &&
+	   ! grep -q "timings:   incremental" "$TMP/inc10e2.err"; then
+		env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/const_when.odin" -o "$INC_DIR/const_when_full" >/dev/null 2>&1
+		if cmp -s "$INC_DIR/const_when_prog" "$INC_DIR/const_when_full"; then
+			echo "ok   incremental_const_when_falls_back_and_matches"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_const_when_falls_back_and_matches: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_const_when_falls_back_and_matches: expected full rebuild with correct result" >&2
+		cat "$TMP/inc10e2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_const_when_falls_back_and_matches: initial build failed" >&2
+	cat "$TMP/inc10e.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 10f. A constant used as an array length cannot be replayed byte for byte
+# (the session's type table keeps the old array type); it falls back instead.
+cat > "$INC_DIR/const_array.odin" <<'EOF'
+package main
+
+COUNT :: 2
+
+main :: proc() -> int {
+	xs: [COUNT]int
+	return len(xs)
+}
+EOF
+if inc_build build "$INC_DIR/const_array.odin" -o "$INC_DIR/const_array_prog" >"$TMP/inc10f.out" 2>"$TMP/inc10f.err" &&
+   inc_run_exit "$INC_DIR/const_array_prog" 2; then
+	sed -i 's/COUNT :: 2/COUNT :: 4/' "$INC_DIR/const_array.odin"
+	if inc_build build -show-timings "$INC_DIR/const_array.odin" -o "$INC_DIR/const_array_prog" >"$TMP/inc10f2.out" 2>"$TMP/inc10f2.err" &&
+	   inc_run_exit "$INC_DIR/const_array_prog" 4 &&
+	   ! grep -q "timings:   incremental" "$TMP/inc10f2.err"; then
+		env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/const_array.odin" -o "$INC_DIR/const_array_full" >/dev/null 2>&1
+		if cmp -s "$INC_DIR/const_array_prog" "$INC_DIR/const_array_full"; then
+			echo "ok   incremental_const_array_len_falls_back_and_matches"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_const_array_len_falls_back_and_matches: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_const_array_len_falls_back_and_matches: expected full rebuild with correct result" >&2
+		cat "$TMP/inc10f2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_const_array_len_falls_back_and_matches: initial build failed" >&2
+	cat "$TMP/inc10f.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 10. ODINC_NO_CACHE=1 bypasses the manifest and content cache.
 if env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_nocache" >"$TMP/inc10.out" 2>"$TMP/inc10.err" &&
    ! grep -q "timings: cache hit" "$TMP/inc10.err" &&
