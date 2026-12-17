@@ -6680,6 +6680,50 @@ main :: proc() -> int {
 	return int(sum_diag(m))
 }'
 
+# Regression: intrinsics.transpose on matrices (both layouts), 2-D arrays and
+# rank-1 arrays.
+build_and_run_output matrix_intrinsic_transpose 0 $'1 4 2 5 3 6\n1 3 5 2 4 6\n1 4 3 6\n[7, 8, 9]' 'package main
+
+import "core:fmt"
+import "base:intrinsics"
+
+main :: proc() {
+	m := matrix[2, 3]f32{1, 2, 3, 4, 5, 6}
+	t := intrinsics.transpose(m)
+	fmt.println(t[0, 0], t[0, 1], t[1, 0], t[1, 1], t[2, 0], t[2, 1])
+	rm := #row_major matrix[3, 2]f64{1, 2, 3, 4, 5, 6}
+	rt := intrinsics.transpose(rm)
+	fmt.println(rt[0, 0], rt[0, 1], rt[0, 2], rt[1, 0], rt[1, 1], rt[1, 2])
+	a := [2][3]i32{{1, 2, 3}, {4, 5, 6}}
+	at := intrinsics.transpose(a)
+	fmt.println(at[0][0], at[0][1], at[2][0], at[2][1])
+	v := [3]int{7, 8, 9}
+	fmt.println(intrinsics.transpose(v))
+}'
+
+# Regression: intrinsics.hadamard_product / outer_product / matrix_flatten over
+# f32, f16 and integer elements; flatten follows matrix storage order.
+build_and_run_output matrix_intrinsic_hadamard_outer_flatten 0 $'1 36 16\n10 20 30 20 40 60\n[1, 4, 2, 5, 3, 6]\n[1, 2, 3, 4, 5, 6]\n2.25 4 9 20.25\n[10, 18, 28]' 'package main
+
+import "core:fmt"
+import "base:intrinsics"
+
+main :: proc() {
+	m := matrix[2, 3]f32{1, 2, 3, 4, 5, 6}
+	h := intrinsics.hadamard_product(m, m)
+	fmt.println(h[0, 0], h[1, 2], h[1, 0])
+	o := intrinsics.outer_product([2]f32{1, 2}, [3]f32{10, 20, 30})
+	fmt.println(o[0, 0], o[0, 1], o[0, 2], o[1, 0], o[1, 1], o[1, 2])
+	f := intrinsics.matrix_flatten(m)
+	fmt.println(f)
+	fr := intrinsics.matrix_flatten(#row_major matrix[2, 3]f32{1, 2, 3, 4, 5, 6})
+	fmt.println(fr)
+	h16 := intrinsics.hadamard_product(matrix[2, 2]f16{1.5, 2, 3, 4.5}, matrix[2, 2]f16{1.5, 2, 3, 4.5})
+	fmt.println(h16[0, 0], h16[0, 1], h16[1, 0], h16[1, 1])
+	ha := intrinsics.hadamard_product([3]i32{2, 3, 4}, [3]i32{5, 6, 7})
+	fmt.println(ha)
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
