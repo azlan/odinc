@@ -500,6 +500,13 @@ import cost is dominated by rebuilding a canonical-key index per imported packag
 (O(packages * table)), not by interface bytes; a shared key index across imports is the
 prerequisite for that direction.
 
+S6 attempt note (negative/inconclusive): a shared canonical-key index across all
+interface imports (one `build_key_index` instead of one per package) was implemented and
+measured on bst: baseline 370-458 ms vs interfaced 367-781 ms on a heavily loaded
+machine (warm medians ~390 vs ~487 ms). No win, so it was reverted. With only type
+declarations skipped, the saved index work is below the noise floor; the declaration
+payload must land before another store-side measurement is meaningful.
+
 Remaining for S5: declaration-level interface payload (procedure signatures, globals,
 value constants), per-package filtering of constant maps, per-package (dependency-only,
 not closure) interface bodies to cut the 26-package bst interface from ~6.9 MB, canonical
