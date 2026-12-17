@@ -10415,24 +10415,45 @@ emit_lock_xadd_mem_rcx :: proc(e: ^Emitter, src: Reg, opcode: u8) {
 }
 
 @(private)
-emit_lock_xadd_rcx :: proc(e: ^Emitter, src: Reg, wide: bool = true) {
+emit_lock_xadd_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
 	append(&e.code, 0xF0)
-	emit_rex_bits(e, wide, false, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x0F, 0xC1, 0x01 | ((u8(src) & 0x07) << 3))
+	if asz == 2 {
+		append(&e.code, 0x66)
+	}
+	emit_rex_bits(e, asz >= 8, false, false, (u8(src) & 0x08) != 0)
+	if asz == 1 {
+		append(&e.code, 0x0F, 0xC0, 0x01 | ((u8(src) & 0x07) << 3))
+	} else {
+		append(&e.code, 0x0F, 0xC1, 0x01 | ((u8(src) & 0x07) << 3))
+	}
 }
 
 @(private)
-emit_lock_xchg_mem_rcx :: proc(e: ^Emitter, src: Reg, wide: bool = true) {
+emit_lock_xchg_mem_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
 	append(&e.code, 0xF0)
-	emit_rex_bits(e, wide, false, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x87, 0x01 | ((u8(src) & 0x07) << 3))
+	if asz == 2 {
+		append(&e.code, 0x66)
+	}
+	emit_rex_bits(e, asz >= 8, false, false, (u8(src) & 0x08) != 0)
+	if asz == 1 {
+		append(&e.code, 0x86, 0x01 | ((u8(src) & 0x07) << 3))
+	} else {
+		append(&e.code, 0x87, 0x01 | ((u8(src) & 0x07) << 3))
+	}
 }
 
 @(private)
-emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg, wide: bool = true) {
+emit_lock_cmpxchg_mem_rcx :: proc(e: ^Emitter, src: Reg, asz: int = 8) {
 	append(&e.code, 0xF0)
-	emit_rex_bits(e, wide, false, false, (u8(src) & 0x08) != 0)
-	append(&e.code, 0x0F, 0xB1, 0x01 | ((u8(src) & 0x07) << 3))
+	if asz == 2 {
+		append(&e.code, 0x66)
+	}
+	emit_rex_bits(e, asz >= 8, false, false, (u8(src) & 0x08) != 0)
+	if asz == 1 {
+		append(&e.code, 0x0F, 0xB0, 0x01 | ((u8(src) & 0x07) << 3))
+	} else {
+		append(&e.code, 0x0F, 0xB1, 0x01 | ((u8(src) & 0x07) << 3))
+	}
 }
 
 @(private)
@@ -12340,24 +12361,24 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					emit_expr(p, expr.args[0])
 					pop_reg(p, .RDX)
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
-					emit_lock_cmpxchg_mem_rcx(e, .RDX, wide_at)
+					emit_lock_cmpxchg_mem_rcx(e, .RDX, asz_at)
 					emit_bool_from_flags(e, .E)
 				}
 			case 5:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
-					emit_lock_xchg_mem_rcx(e, .RAX, wide_at)
+					emit_lock_xchg_mem_rcx(e, .RAX, asz_at)
 				}
 			case 0, 1, 2, 3, 4:
 				if len(expr.args) > 0 {
 					emit_expr(p, expr.args[0])
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					switch expr.or_index {
-					case 0: emit_lock_xadd_rcx(e, .RAX, wide_at)
+					case 0: emit_lock_xadd_rcx(e, .RAX, asz_at)
 					case 1:
 						neg_r64(e, .RAX)
-						emit_lock_xadd_rcx(e, .RAX, wide_at)
+						emit_lock_xadd_rcx(e, .RAX, asz_at)
 					case 2, 3, 4:
 						// lock or/and/xor don't return the old value; use a CAS loop.
 						mov_r64_r64(e, .R8, .RAX)
@@ -12372,7 +12393,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						} else {
 							xor_r64_r64(e, .RDX, .R8)
 						}
-						emit_lock_cmpxchg_mem_rcx(e, .RDX, wide_at)
+						emit_lock_cmpxchg_mem_rcx(e, .RDX, asz_at)
 						emit_jcc(p, .NE, loop_at)
 					}
 				}
@@ -13727,7 +13748,7 @@ emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int 
 		emit_expr(p, call.args[0])
 		pop_reg(p, .RDX)
 		mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at2))
-		emit_lock_cmpxchg_mem_rcx(e, .RDX, types.size_of(tt, types.elem_of(tt, call.left.type)) >= 8)
+		emit_lock_cmpxchg_mem_rcx(e, .RDX, types.size_of(tt, types.elem_of(tt, call.left.type)))
 		emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot))
 		emit_bool_from_flags(e, .E)
 		mov_m64_r64(e, .RBP, -i32(buf_off) + i32(bool_slot), .RAX)
