@@ -27810,6 +27810,13 @@ types.add_alias(&program.types, cd.name, tid)
 		defer delete(ast_needed)
 	}
 	sp("ast_reach", &t_sp, show_timings)
+	// Presize the by-name proc indexes now that the total is known: they are
+	// filled one entry at a time below and would otherwise rehash repeatedly.
+	if program.proc_first_by_name == nil {
+		program.proc_first_by_name = make(map[string]int, len(file.procs))
+		program.proc_count_by_name = make(map[string]int, len(file.procs))
+		program.proc_base_index = make(map[string]int, len(file.procs))
+	}
 	for &apd, apd_index in file.procs {
 		if is_template[apd_index] {
 			continue
@@ -28774,12 +28781,15 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		if apd.parent_proc_name != "" && parent_statics_registry != nil {
 			parent_key := ""
+			// Build the "$name" needle once instead of once per registry entry.
+			parent_needle := fmt.aprintf("$%s", apd.parent_proc_name)
+			defer delete(parent_needle)
 			for kk in parent_statics_registry {
 				if kk == apd.parent_proc_name {
 					parent_key = kk
 					break
 				}
-				if len(kk) > len(apd.parent_proc_name) && kk[len(kk) - len(apd.parent_proc_name) - 1:] == fmt.aprintf("$%s", apd.parent_proc_name) {
+				if len(kk) > len(apd.parent_proc_name) && kk[len(kk) - len(apd.parent_proc_name) - 1:] == parent_needle {
 					parent_key = kk
 					break
 				}
