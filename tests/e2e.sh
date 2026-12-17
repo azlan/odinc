@@ -6584,6 +6584,102 @@ main :: proc() {
 	fmt.println(y, u64(y >> 64))
 }'
 
+# Regression: array lengths of file-private globals must not alias the
+# literal counts of other file-private declarations ($fileN suffix).
+build_and_run array_len_file_private_global 77 'package main
+
+E :: enum { A, B, C }
+
+@(private="file")
+SETS :: bit_set[E]{.A, .B}
+
+@(private="file", rodata)
+grid := [7]f64{1, 2, 3, 4, 5, 6, 7}
+
+@(private="file")
+Row :: struct {
+	tag: E,
+	want: [len(grid)]f64,
+}
+
+@(private="file", rodata)
+rows := [?]Row{
+	{.A, {1, 2, 3, 4, 5, 6, 7}},
+}
+
+main :: proc() -> int {
+	return len(rows[0].want) * 10 + int(rows[0].want[6])
+}'
+
+# Regression: f16le/f16be are distinct from f16 and from each other.
+build_and_run f16_endian_types 5 'package main
+
+a :: proc(x: f16) -> int { return 1 }
+b :: proc(x: f16le) -> int { return 2 }
+
+main :: proc() -> int {
+	y: f16le
+	z: f16be = 3
+	return b(y) + int(z)
+}'
+
+# Regression: matrices pass and return by value like other aggregates.
+build_and_run matrix_by_value_abi 14 'package main
+
+take :: proc(m: matrix[2, 2]f32) -> f32 {
+	return m[0, 0] + m[0, 1] + m[1, 0] + m[1, 1]
+}
+
+give :: proc() -> matrix[2, 2]f64 {
+	return matrix[2, 2]f64{1, 2, 3, 4}
+}
+
+main :: proc() -> int {
+	m := matrix[2, 2]f32{1, 2, 3, 4}
+	return int(take(m)) + int(give()[1, 1])
+}'
+
+# Regression: a generic proc value adapts to the expected procedure type.
+build_and_run generic_proc_value_in_field 9 'package main
+
+sq :: proc(x: $T) -> T {
+	return x * x
+}
+
+P :: struct {
+	f: proc(f64) -> f64,
+}
+
+main :: proc() -> int {
+	p := P{sq}
+	return int(p.f(3))
+}'
+
+# Regression: untyped float constant expressions adapt to the parameter type
+# instead of forcing their default f64 type during overload resolution.
+build_and_run untyped_float_const_overload 1 'package main
+
+pick :: proc{a, b}
+a :: proc(x: f16, y: f16) -> int { return 1 }
+b :: proc(x: f64, y: f64) -> int { return 2 }
+
+main :: proc() -> int {
+	x: f16
+	return pick(x, 1.0/3.0)
+}'
+
+# Regression: $M/matrix[R, C]$T infers element and dimensions.
+build_and_run matrix_poly_inference 12 'package main
+
+sum_diag :: proc(x: $M/matrix[2, 2]$T) -> T {
+	return x[0, 0] + x[1, 1]
+}
+
+main :: proc() -> int {
+	m := matrix[2, 2]f32{5, 0, 0, 7}
+	return int(sum_diag(m))
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
