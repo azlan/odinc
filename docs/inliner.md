@@ -80,11 +80,42 @@ copies); the compiler built with inlining runs measurably faster, which is the
 point: odinc's own hot helpers (`peek`, `advance`, slice/math helpers) stop
 being real calls in self-hosted builds.
 
+## Hoisting experiment (implemented, measured, reverted)
+
+Hoisting parameter initializers to the enclosing statement was implemented so
+calls in conditions, short-circuit left operands and arguments could inline
+too: when the call is evaluated unconditionally and everything evaluated
+before it in the statement is side-effect free, the inlined body is emitted
+before the statement and the call is replaced by its result temporary.
+Conditional operands (`&&`/`||` right sides, ternary branches, `or_else`
+right), repeated contexts (`for` condition/post, switch case values) and
+statements with an init scope were excluded.
+
+Measured with `perf stat -e instructions:u` against main (which already has
+the previous inliner):
+
+| workload | before | after | delta |
+|---|---|---|---|
+| `odinc check bst.odin` | 1,317.95 M | 1,318.14 M | +0.01% |
+| core:slice check | 74.41 G | 74.98 G | +0.77% |
+| self-hosted compiler checking bst | 4,541.1 M | 4,545.4 M | +0.09% |
+| self-hosted compiler checking odinc | 27.623 G | 27.809 G | +0.67% |
+| self-hosted compiler building odinc | 35.308 G | 35.316 G | +0.02% |
+
+Check cost goes up and the self-host numbers do not improve, so the slice was
+reverted. The reason is that each hoist adds a temporary, a parameter
+initializer and an extra copy at the use site, while the replaced call is
+cheap; the -2.8% self-host win of the original inliner came from tiny
+single-expression helpers, which are already covered. `inline_eval_order` in
+`tests/e2e.sh` stays as a semantics regression (it must hold with or without
+hoisting).
+
 ## What further inlining would need
 
-- Splicing at arbitrary expression positions (hoisting parameter
-  initializers to the enclosing statement) to cover calls in conditions,
-  short-circuit operands, and arguments.
+- A hoisting variant that pays off: hoist only when the inlined body is
+  cheaper than the call sequence it replaces (cost model on the copied body
+  and the argument setup), or hoist into conditions only. The measured
+  version did not clear that bar.
 - Labelled-block returns are already backend-supported; extending copy to
   reference/static locals and named results needs those locals to be
   remapped with their semantics (not just their index).

@@ -435,6 +435,67 @@ main :: proc() -> int {
 	return r + x
 }'
 
+# Evaluation order around inlined calls: calls in conditions, short-circuit
+# left operands and arguments are evaluated once and in order; conditional
+# operands and repeated conditions are never evaluated early. (Covers both the
+# call fallback and any future hoisting.)
+build_and_run inline_eval_order 42 'package main
+next_gt :: #force_inline proc(p: ^int, n: int) -> bool {
+	v := p^
+	p^ += 1
+	return v > n
+}
+always :: #force_inline proc(p: ^int) -> bool {
+	p^ += 1
+	return true
+}
+id2 :: #force_inline proc(x: int) -> int {
+	y := x * 2
+	return y
+}
+sum3 :: proc(a, b, c: int) -> int {
+	return a + b + c
+}
+step :: #force_inline proc(p: ^int) -> int {
+	p^ += 1
+	return p^
+}
+main :: proc() -> int {
+	x := 0
+	if next_gt(&x, 3) && next_gt(&x, 3) {
+		return 1
+	}
+	if x != 1 {
+		return 2
+	}
+	if next_gt(&x, 0) && next_gt(&x, 0) {
+		if x != 3 {
+			return 3
+		}
+	} else {
+		return 4
+	}
+	count := 0
+	if false && always(&count) {
+		return 5
+	}
+	if count != 0 {
+		return 6
+	}
+	if sum3(id2(1), 2, 3) != 7 {
+		return 8
+	}
+	i := 0
+	iters := 0
+	for step(&i) < 3 {
+		iters += 1
+	}
+	if iters != 2 || i != 3 {
+		return 9
+	}
+	return 42
+}'
+
 expect_reject undeclared "undeclared identifier" 'package main
 main :: proc() -> int {
 	return missing
