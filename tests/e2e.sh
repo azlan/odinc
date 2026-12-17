@@ -281,6 +281,9 @@ main :: proc() { puts("dyn-no-tools") }' > "$TMP/$name.odin"
 }
 
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
+# Same case, compiled through the experimental parser2 frontend.
+_e2e_build_and_run_parser2() { ODINC_PARSER=parser2 _e2e_build_and_run "$@"; }
+build_and_run_parser2() { e2e_run_async _e2e_build_and_run_parser2 "$@"; }
 expect_reject() { e2e_run_async _e2e_expect_reject "$@"; }
 build_and_run_output() { e2e_run_async _e2e_build_and_run_output "$@"; }
 build_and_run_with_binary_needle() { e2e_run_async _e2e_build_and_run_with_binary_needle "$@"; }
@@ -4187,6 +4190,78 @@ main :: proc() -> int {
 	p.x = N
 	p.y = 2
 	if p.x + p.y != 42 { return 1 }
+	return 42
+}'
+
+build_and_run nested_when_alias_forward_dep 42 'package main
+Shared :: struct($N: int, $W: typeid) { words: [N]W }
+items :: proc(a, s: []$E, left: int) -> int { return left }
+rotate :: proc(a, s: []$E, left: int) -> int {
+	r := 0
+	when size_of(E) == 8 {
+		Item :: Shared(size_of(E)/size_of(W), W)
+		r = items(transmute([]Item)a, transmute([]Item)s, left)
+	} else {
+		r = items(a, s, left)
+	}
+	when size_of(E) == 8 {
+		W :: u64
+	} else {
+		W :: u8
+	}
+	return r + 40
+}
+main :: proc() -> int {
+	a := []u64{1, 2}
+	s := []u64{3, 4}
+	if rotate(a, s, 2) != 42 { return 1 }
+	return 42
+}'
+
+build_and_run nested_when_alias_string_const 42 'package main
+Pair :: struct($N: int) { pad: [N]u8 }
+pick :: proc(a: []$E) -> int {
+	when size_of(E) == 8 {
+		S :: "hello"
+	} else {
+		S :: "hi"
+	}
+	x := 0
+	when size_of(E) == 8 {
+		Item :: Pair(len(S))
+		v: Item
+		x = len(v.pad)
+	}
+	return x + 37
+}
+main :: proc() -> int {
+	a := []u64{1}
+	if pick(a) != 42 { return 1 }
+	return 42
+}'
+
+build_and_run_parser2 nested_when_alias_parser2 42 'package main
+Shared :: struct($N: int, $W: typeid) { words: [N]W }
+items :: proc(a, s: []$E, left: int) -> int { return left }
+rotate :: proc(a, s: []$E, left: int) -> int {
+	when size_of(E) == 8 {
+		W :: u64
+	} else {
+		W :: u8
+	}
+	r := 0
+	when align_of(W) == align_of(E) {
+		Item :: Shared(size_of(E)/size_of(W), W)
+		r = items(transmute([]Item)a, transmute([]Item)s, left)
+	} else {
+		r = items(a, s, left)
+	}
+	return r + 40
+}
+main :: proc() -> int {
+	a := []u64{1, 2}
+	s := []u64{3, 4}
+	if rotate(a, s, 2) != 42 { return 1 }
 	return 42
 }'
 

@@ -342,6 +342,32 @@ Nested_Override :: struct {
 	decl: ^ast.Const_Decl,
 }
 
+// active_const_env is the constant environment of the declaration being
+// resolved. Type resolution has no Const_Env parameter, but nested constants
+// inside generic procedures still need one: helpers that build a throwaway
+// environment seed it from here (see seed_const_env).
+@(private)
+active_const_env: ^Const_Env
+
+@(private)
+seed_const_env :: proc(tt: ^types.Table, diags: ^diag.List) -> Const_Env {
+	env := Const_Env{tt = tt, diags = diags}
+	if active_const_env != nil {
+		env.entries = active_const_env.entries
+		env.entry_index = active_const_env.entry_index
+		env.entry_indices_by_name = active_const_env.entry_indices_by_name
+		env.nested_overrides = active_const_env.nested_overrides
+		env.nested_override_index = active_const_env.nested_override_index
+		env.global_consts = active_const_env.global_consts
+		env.program = active_const_env.program
+		env.enums = active_const_env.enums
+		env.ast_file = active_const_env.ast_file
+		env.locals = active_const_env.locals
+		env.allow_proc_calls = active_const_env.allow_proc_calls
+	}
+	return env
+}
+
 @(private)
 When_Nested_Group :: struct {
 	gname: string,
@@ -1159,6 +1185,11 @@ simd_effective_type_expr :: proc(sd: ^ast.Simd_Decl, env: ^Const_Env, nested_bas
 }
 
 const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.List, env: ^Const_Env = nil) -> (types.ID, bool) {
+	saved_active_env := active_const_env
+	if env != nil {
+		active_const_env = env
+	}
+	defer active_const_env = saved_active_env
 	e := cd.expr
 	if e == nil {
 		return types.INVALID, false
@@ -7798,67 +7829,120 @@ activate_when_nested_overrides :: proc(c: ^Checker) {
 	if c.const_env == nil {
 		return
 	}
-	tt := &c.program.types
-		for &grp_g in c.const_env.when_nested_groups {
-			selected_g: ^ast.Const_Decl = nil
-			for cand_g in grp_g.candidates {
-				if cand_g.when_cond == nil {
-					selected_g = cand_g
-					break
-				}
-				scratch_cg: diag.List
-				env_cg := c.const_env^
-				env_cg.diags = &scratch_cg
-				cv_g, cv_g_ok := const_eval_expr(&env_cg, cand_g.when_cond, false)
-				diag.destroy(&scratch_cg)
-				if cv_g_ok && cv_g.type == types.BOOL {
-					taken_g := cv_g.bool_value != cand_g.when_neg
-					if taken_g {
+	groups := c.const_env.when_nested_groups
+	if len(groups) == 0 {
+		return
+	}
+	// Select one branch per when-group and resolve its value. Groups are
+	// declared in source order, but a branch condition or value may reference
+	// a nested constant from a group further down (constants are
+	// order-independent in Odin), so retry unresolved groups until a pass
+	// makes no progress.
+	selected := make([]^ast.Const_Decl, len(groups))
+	settled := make([]bool, len(groups))
+	resolved := make([]bool, len(groups))
+	defer delete(selected)
+	defer delete(settled)
+	defer delete(resolved)
+	for {
+		progress := false
+		for &grp_g, gi in groups {
+			if !settled[gi] {
+				selected_g: ^ast.Const_Decl = nil
+				undecided_g := false
+				for cand_g in grp_g.candidates {
+					if cand_g.when_cond == nil {
 						selected_g = cand_g
 						break
 					}
+					scratch_cg: diag.List
+					env_cg := c.const_env^
+					env_cg.diags = &scratch_cg
+					cv_g, cv_g_ok := const_eval_expr(&env_cg, cand_g.when_cond, false)
+					diag.destroy(&scratch_cg)
+					if cv_g_ok && cv_g.type == types.BOOL {
+						taken_g := cv_g.bool_value != cand_g.when_neg
+						if taken_g {
+							selected_g = cand_g
+							break
+						}
+					} else {
+						// A later branch must not win while this one is
+						// still unknown: branches are first-match.
+						undecided_g = true
+						break
+					}
+				}
+				if selected_g != nil {
+					selected[gi] = selected_g
+					push_nested_override(c.const_env, grp_g.gname, selected_g)
+					settled[gi] = true
+					progress = true
+				} else if !undecided_g {
+					settled[gi] = true
+					progress = true
 				}
 			}
-			if selected_g != nil {
-				push_nested_override(c.const_env, grp_g.gname, selected_g)
-				saved_nd_g := len(c.diags.items)
-				scratch_g: diag.List
-				env_g := c.const_env^
-				env_g.diags = &scratch_g
-				selected_tid := types.INVALID
-				if tid_g, tid_g_ok := const_decl_type_id(tt, selected_g, &scratch_g, &env_g); tid_g_ok && tid_g != types.INVALID {
-					selected_tid = tid_g
-					if tt.aliases == nil {
-						tt.aliases = make(map[string]int)
-					}
-					tt.aliases[grp_g.gname] = int(tid_g)
-				}
-				if selected_tid == types.INVALID {
-					if cv_ig, cv_ig_ok := const_eval_expr(&env_g, selected_g.expr, false); cv_ig_ok {
-						if types.is_integer(tt, cv_ig.type) {
-							// int_subst holds one 64-bit word: values wider than
-							// that resolve from the decl expression instead.
-							if cv_ig.int_hi == 0 && !cv_ig.int_wide {
-								if tt.array_len_consts == nil {
-									tt.array_len_consts = make(map[string]int)
-								}
-								tt.array_len_consts[grp_g.gname] = int(cv_ig.int_value)
-								types.push_int_subst(tt, grp_g.gname, cv_ig.type, int(cv_ig.int_value))
-							}
-						} else if cv_ig.type == types.BOOL {
-							types.push_int_subst(tt, grp_g.gname, types.BOOL, 1 if cv_ig.bool_value else 0)
-						} else if cv_ig.type == types.TYPEID {
-							if tt.aliases == nil {
-								tt.aliases = make(map[string]int)
-							}
-							tt.aliases[grp_g.gname] = int(types.ID(cv_ig.int_value))
-						}
-					}
-				}
-				diag.destroy(&scratch_g)
-				resize(&c.diags.items, saved_nd_g)
+			if selected[gi] == nil || resolved[gi] {
+				continue
+			}
+			if resolve_when_nested_value(c, grp_g.gname, selected[gi]) {
+				resolved[gi] = true
+				progress = true
 			}
 		}
+		if !progress {
+			break
+		}
+	}
+}
+
+// resolve_when_nested_value registers a selected when-branch declaration as
+// the active type alias or constant value. Returns false when the declaration
+// still depends on something not resolved yet (a retry may succeed).
+@(private)
+resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_Decl) -> bool {
+	tt := &c.program.types
+	saved_nd_g := len(c.diags.items)
+	scratch_g: diag.List
+	env_g := c.const_env^
+	env_g.diags = &scratch_g
+	defer {
+		diag.destroy(&scratch_g)
+		resize(&c.diags.items, saved_nd_g)
+	}
+	if tid_g, tid_g_ok := const_decl_type_id(tt, decl, &scratch_g, &env_g); tid_g_ok && tid_g != types.INVALID {
+		if tt.aliases == nil {
+			tt.aliases = make(map[string]int)
+		}
+		tt.aliases[gname] = int(tid_g)
+		return true
+	}
+	if decl.expr == nil {
+		return true
+	}
+	if cv_ig, cv_ig_ok := const_eval_expr(&env_g, decl.expr, false); cv_ig_ok {
+		if types.is_integer(tt, cv_ig.type) {
+			// int_subst holds one 64-bit word: values wider than
+			// that resolve from the decl expression instead.
+			if cv_ig.int_hi == 0 && !cv_ig.int_wide {
+				if tt.array_len_consts == nil {
+					tt.array_len_consts = make(map[string]int)
+				}
+				tt.array_len_consts[gname] = int(cv_ig.int_value)
+				types.push_int_subst(tt, gname, cv_ig.type, int(cv_ig.int_value))
+			}
+		} else if cv_ig.type == types.BOOL {
+			types.push_int_subst(tt, gname, types.BOOL, 1 if cv_ig.bool_value else 0)
+		} else if cv_ig.type == types.TYPEID {
+			if tt.aliases == nil {
+				tt.aliases = make(map[string]int)
+			}
+			tt.aliases[gname] = int(types.ID(cv_ig.int_value))
+		}
+		return true
+	}
+	return false
 }
 
 @(private)
@@ -10151,7 +10235,7 @@ eval_generic_value_arg :: proc(tt: ^types.Table, ta: ^ast.Type_Expr, diags: ^dia
 			return v, types.INT, true
 		}
 		saved := len(diags.items)
-		env := Const_Env{tt = tt, diags = diags}
+		env := seed_const_env(tt, diags)
 		cv, cv_ok := const_eval_expr(&env, ta.const_expr, false)
 		if cv_ok && types.is_integer(tt, cv.type) {
 			return int(cv.int_value), cv.type, true
@@ -10458,7 +10542,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		}
 		diag.destroy(&scratch_gs2)
 		scratch_gs3: diag.List
-		env_gs3 := Const_Env{tt = tt, diags = &scratch_gs3}
+		env_gs3 := seed_const_env(tt, &scratch_gs3)
 		cv_gs3, cv_gs3_ok := const_eval_expr(&env_gs3, def_gs, false)
 		diag.destroy(&scratch_gs3)
 		if !cv_gs3_ok {
@@ -11248,7 +11332,7 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		{
 			saved_diags := len(diags.items)
-			env := Const_Env{tt = tt, diags = diags}
+			env := seed_const_env(tt, diags)
 			cv, cv_ok := const_eval_expr(&env, te.array_len_expr, false)
 			if cv_ok && types.is_integer(tt, cv.type) {
 				resize(&diags.items, saved_diags)
@@ -11381,7 +11465,7 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 			}
 			if cd.when_cond != nil {
 				scratch_al: diag.List
-				env_al := Const_Env{tt = tt, diags = &scratch_al}
+				env_al := seed_const_env(tt, &scratch_al)
 				cv_al, cv_al_ok := const_eval_expr(&env_al, cd.when_cond, false)
 				diag.destroy(&scratch_al)
 				if !cv_al_ok || cv_al.type != types.BOOL || cv_al.bool_value == cd.when_neg {
@@ -11969,7 +12053,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 	}
 	if te.kind == .Bit_Set {
 		if te.bitset_lower_expr != nil && te.bitset_upper_expr != nil {
-			env_bs := Const_Env{tt = tt, diags = diags}
+			env_bs := seed_const_env(tt, diags)
 			saved_d_bs := len(diags.items)
 			lower_cv, lower_ok := const_eval_expr(&env_bs, te.bitset_lower_expr, false)
 			if !lower_ok {
@@ -12295,7 +12379,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 		}
 		id := types.add_enum(tt, string(gen_buf2[:]), underlying)
-		env := Const_Env{tt = tt, diags = diags}
+		env := seed_const_env(tt, diags)
 		members_dyn := make([dynamic]types.Anon_Enum_Member, 0, len(te.anon_members))
 		next_value: u64 = 0
 		for &mf in te.anon_members {
