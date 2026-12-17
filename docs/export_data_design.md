@@ -1,9 +1,9 @@
 # Per-package checked interface cache ("Odin export data")
 
-Design note plus working slices. Status: **S3 partially implemented** - the
-type-declaration skip path is wired into sema behind an off-by-default parameter and
-differentially validated on a real stdlib package. The default pipeline is unchanged;
-the new code is only reached from tests and `tools/export_diff`. Background and ranking: `docs/go_compiler_lessons.md` (rank 1). Go
+Design note plus working slices. Status: **S4 partially implemented** - the
+type-declaration skip path, a driver-level keyed interface store and its suite test
+exist, all off by default. The default pipeline is unchanged; the new code is only
+reached from tests, `tools/export_diff` and `ODINC_INTERFACE_CACHE=1`. Background and ranking: `docs/go_compiler_lessons.md` (rank 1). Go
 reference: `cmd/compile/internal/noder/{writer,reader,linker}.go`, `internal/pkgbits`,
 `cmd/go/internal/work` (action IDs).
 
@@ -367,6 +367,7 @@ emission replay is the natural partner.
 | **S1 (done)** | merge-capable importer: canonical keys, relocation, named-type reuse, patch pass | import A then B where B references A's type: one shared ID, idempotent, no prefix requirement |
 | **S2 (done)** | canonical type keys, package-origin inference, key-based package interface format, real stdlib capture | interface of one stdlib package imports into a fresh table and every type matches up to ID relocation; idempotent |
 | **S3 (partial)** | sema skip path for prechecked package interfaces behind an off-by-default parameter; differential harness | differential green on one stdlib package; proc/const/global payload and driver/cache integration remain |
+| **S4 (partial)** | driver-level keyed interface store (`ODINC_INTERFACE_CACHE=1`), per-package content fingerprints and dependency-composed keys, all-or-nothing import | store populated and reused; bst check measured; declaration payload (procs/globals/consts) still missing, so no latency win yet |
 | S4 | generics: template AST retention, specialization warm start, hash-keyed instantiation cache | generic-heavy programs match |
 | S5 | driver integration: per-package keys, manifest validation, daemon reuse, emission cache | warm build latency win, invalidation tests |
 
@@ -468,8 +469,32 @@ Remaining for the full S3 acceptance:
    in `load_program`, and replace the all-or-nothing validation stamp.
 4. Measure the latency win on bst and core:slice once the driver uses it.
 
-**Recommended next slice (S4).** Driver-level interface store: keyed, persisted and
-validated like the existing whole-program cache, still read-only unless the differential
-harness is green for the full stdlib suite. This is also where the present
-`anon_struct_shapes` limitation (its key embeds local type IDs) and the 2 helper-type
-duplicates seen in the differential should be addressed.
+## 13. S4 delivered
+
+- `packages.Loaded.packages`: per-package resolved path, content fingerprint (path +
+  included flag + bytes, the same data the whole-program fingerprint hashes) and direct
+  import indices, in discovery order.
+- `src/driver/interface_cache.odin`: `interface_keys` composes each package key as
+  `H(compiler fingerprint, package content fingerprint, interface keys of direct
+  imports)` in dependency order; `interface_load` reads content-addressed blobs
+  (`<cache>/iface/<key>.bin`, header binds magic+key+payload length); `interface_save`
+  captures and stores a package interface after a successful check, only when absent.
+  Enabled by `ODINC_INTERFACE_CACHE=1` in cache-enabled builds, off by default.
+- `check_file` loads the interfaces into `sema.check` and saves them after a clean
+  check. The import is all-or-nothing: every interface is first materialized into a
+  scratch table, and the real table is only touched if all of them resolve, so a
+  failed interface can never leave a partial type that name lookup mistakes for a
+  complete declaration.
+- `tests/run.sh` stores and reloads interfaces for a small stdlib import when
+  `ODIN_ROOT` is set.
+
+Measured on bst (median of interleaved runs, warm caches): baseline ~144 ms,
+interface-enabled ~150 ms. No win yet - only type declarations are skipped and importing
+the interfaces costs about what it saves. The store is the prerequisite for the
+declaration payload, which is where the latency win lives.
+
+Remaining for S5: declaration-level interface payload (procedure signatures, globals,
+value constants), per-package filtering of constant maps, per-package (dependency-only,
+not closure) interface bodies to cut the 26-package bst interface from ~6.9 MB, canonical
+shape keys for `anon_struct_shapes`, and a core:slice latency measurement before the
+validation stamp is retired.
