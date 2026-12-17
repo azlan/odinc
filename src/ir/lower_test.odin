@@ -857,6 +857,45 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		"pair_index",
+		`package main
+first :: proc(s: string) -> int {
+	if len(s) == 0 {
+		return -1
+	}
+	return int(s[0])
+}
+sum :: proc(xs: []int) -> int {
+	t := 0
+	for i in 0 ..< len(xs) {
+		t += xs[i]
+	}
+	return t
+}
+set_first :: proc(xs: []int) {
+	xs[0] = 42
+}
+main :: proc() -> int {
+	arr := [3]int{1, 2, 3}
+	set_first(arr[:])
+	return first("A") + sum(arr[:])
+}`,
+	},
+	{
+		"pair_i128_compare",
+		`package main
+lt :: #force_no_inline proc(a, b: i128) -> bool { return a < b }
+ge :: #force_no_inline proc(a, b: i128) -> bool { return a >= b }
+main :: proc() -> int {
+	a: i128 = -5
+	b: i128 = 3
+	if lt(a, b) && ge(b, a) && !lt(b, a) {
+		return 1
+	}
+	return 0
+}`,
+	},
+	{
 		"pair_i128_arith",
 		`package main
 wide :: proc(a: i128, b: i128) -> i128 {

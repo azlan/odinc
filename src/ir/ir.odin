@@ -112,6 +112,7 @@ Inst_Kind :: enum u8 {
 	Switch,
 	Ret,
 	Unreachable,
+	Trap, // op = Trap_Reason: runtime check failed
 }
 
 Cmp_Pred :: enum u8 {
@@ -205,7 +206,7 @@ value_class :: proc(tt: ^types.Table, id: types.ID) -> Val_Class {
 
 is_terminator :: proc(kind: Inst_Kind) -> bool {
 	#partial switch kind {
-	case .Br, .Cond_Br, .Switch, .Ret, .Unreachable:
+	case .Br, .Cond_Br, .Switch, .Ret, .Unreachable, .Trap:
 		return true
 	}
 	return false
@@ -486,6 +487,15 @@ field_ptr :: proc(b: ^Builder, base: Value_ID, offset: int, ptr_type: types.ID) 
 elem_ptr :: proc(b: ^Builder, base, index: Value_ID, stride, offset: int, ptr_type: types.ID) -> Value_ID {
 	start, n := push_operands(b, []Value_ID{base, index})
 	return append_inst(b, Inst{kind = .Elem_Ptr, type = ptr_type, args_start = start, args_len = n, size = i64(stride), align = i64(offset)})
+}
+
+// Trap_Reason selects the runtime diagnostic of a Trap instruction.
+Trap_Reason :: enum u8 {
+	Bounds, // index out of bounds
+}
+
+trap :: proc(b: ^Builder, reason: Trap_Reason) {
+	_ = append_inst(b, Inst{kind = .Trap, op = u8(reason)})
 }
 
 unreachable :: proc(b: ^Builder) {

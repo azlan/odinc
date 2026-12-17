@@ -82,6 +82,7 @@ M_Op :: enum u8 {
 	// Calls and returns.
 	Call, // imm = callee procedure index
 	Ret,  // jump to the shared epilogue
+	Trap, // call the shared bounds-failure helper, then ud2
 	Ud2,
 }
 
@@ -228,6 +229,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Store_Stack: return "store_stack"
 	case .Call: return "call"
 	case .Ret: return "ret"
+	case .Trap: return "trap"
 	case .Ud2: return "ud2"
 	}
 	return "?"

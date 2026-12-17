@@ -889,6 +889,13 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Ret:
 		enc_jmp(s, s.fn.epilogue)
 
+	case .Trap:
+		// Same shared bounds-failure helper as the direct emitter: the call is
+		// patched to the module's helper, which writes the diagnostic and exits.
+		off := call_rel32(e)
+		append(&s.m.bounds_fixups, Bounds_Fixup{disp_offset = off})
+		ud2(e)
+
 	case .Ud2:
 		ud2(e)
 

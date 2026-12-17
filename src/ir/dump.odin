@@ -215,6 +215,8 @@ dump_inst :: proc(buf: ^strings.Builder, fn: ^Function, inst: ^Inst) {
 		}
 	case .Unreachable:
 		fmt.sbprintf(buf, "unreachable")
+	case .Trap:
+		fmt.sbprintf(buf, "trap")
 	case .Switch:
 		fmt.sbprintf(buf, "switch %%%d", u32(args[0]))
 		for a in args[1:] {

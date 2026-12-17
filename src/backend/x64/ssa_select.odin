@@ -942,6 +942,9 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 	case .Unreachable:
 		m_emit(s.mir, M_Instr{op = .Ud2})
 
+	case .Trap:
+		m_emit(s.mir, M_Instr{op = .Trap})
+
 	case:
 		sel_fail(s, "unsupported terminator")
 	}
@@ -994,10 +997,6 @@ sel_pair_addsub :: proc(s: ^Sel, inst: ^ir.Inst) {
 @(private)
 sel_pair_icmp :: proc(s: ^Sel, inst: ^ir.Inst) {
 	pred := ir.Cmp_Pred(inst.op)
-	if pred != .Eq && pred != .Ne {
-		sel_fail(s, "ordered comparison of a 2-word value")
-		return
-	}
 	// The legalized sequence ends with and/or, which clobbers the compare
 	// flags: the branch must test the materialized boolean.
 	s.fused[int(inst.result)] = false
@@ -1008,14 +1007,46 @@ sel_pair_icmp :: proc(s: ^Sel, inst: ^ir.Inst) {
 	if s.failed {
 		return
 	}
-	e0 := m_new_vreg(s.mir, .Int, types.BOOL)
-	e1 := m_new_vreg(s.mir, .Int, types.BOOL)
-	wp := pred == .Eq ? ir.Cmp_Pred.Eq : ir.Cmp_Pred.Ne
-	m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg_word(a, 0), b = m_vreg_word(b, 0)})
-	m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(e0), op2 = u8(wp)})
+	if pred == .Eq || pred == .Ne {
+		e0 := m_new_vreg(s.mir, .Int, types.BOOL)
+		e1 := m_new_vreg(s.mir, .Int, types.BOOL)
+		wp := pred == .Eq ? ir.Cmp_Pred.Eq : ir.Cmp_Pred.Ne
+		m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg_word(a, 0), b = m_vreg_word(b, 0)})
+		m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(e0), op2 = u8(wp)})
+		m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg_word(a, 1), b = m_vreg_word(b, 1)})
+		m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(e1), op2 = u8(wp)})
+		m_emit(s.mir, M_Instr{op = pred == .Eq ? .And : .Or, type = types.BOOL, dst = m_vreg(v), a = m_vreg(e0), b = m_vreg(e1)})
+		return
+	}
+	// Ordered: compare the high words first, then the low words only when the
+	// high words are equal. The high comparison follows the signedness of the
+	// value; the low word is always compared unsigned (lexicographic order on
+	// two's-complement words).
+	signed := false
+	#partial switch ir.Cmp_Pred(inst.op) {
+	case .Lt, .Le, .Gt, .Ge:
+		signed = true
+	}
+	hi_pred: ir.Cmp_Pred
+	lo_pred: ir.Cmp_Pred
+	#partial switch pred {
+	case .Lt, .Le:
+		hi_pred = signed ? .Lt : .Ult
+		lo_pred = pred == .Lt ? .Ult : .Ule
+	case .Gt, .Ge:
+		hi_pred = signed ? .Gt : .Ugt
+		lo_pred = pred == .Gt ? .Ugt : .Uge
+	}
+	eh := m_new_vreg(s.mir, .Int, types.BOOL)
+	ee := m_new_vreg(s.mir, .Int, types.BOOL)
+	el := m_new_vreg(s.mir, .Int, types.BOOL)
 	m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg_word(a, 1), b = m_vreg_word(b, 1)})
-	m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(e1), op2 = u8(wp)})
-	m_emit(s.mir, M_Instr{op = pred == .Eq ? .And : .Or, type = types.BOOL, dst = m_vreg(v), a = m_vreg(e0), b = m_vreg(e1)})
+	m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(eh), op2 = u8(hi_pred)})
+	m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(ee), op2 = u8(ir.Cmp_Pred.Eq)})
+	m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg_word(a, 0), b = m_vreg_word(b, 0)})
+	m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(el), op2 = u8(lo_pred)})
+	m_emit(s.mir, M_Instr{op = .And, type = types.BOOL, dst = m_vreg(ee), a = m_vreg(ee), b = m_vreg(el)})
+	m_emit(s.mir, M_Instr{op = .Or, type = types.BOOL, dst = m_vreg(v), a = m_vreg(eh), b = m_vreg(ee)})
 }
 
 // sel_pair_bin applies a word-wise binary operation (bitwise) to both words.

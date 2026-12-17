@@ -270,6 +270,9 @@ interp_exec_proc :: proc(it: ^Interp, proc_index: int, args: []Reg) -> (ret: Reg
 			case .Unreachable:
 				interp_error(it, "%s: reached an unreachable block", fn.name)
 				return {}, false
+			case .Trap:
+				interp_error(it, "%s: trap (bounds check failed)", fn.name)
+				return {}, false
 			}
 			if terminated {
 				break

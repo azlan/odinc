@@ -572,6 +572,10 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		if len(args) != 0 {
 			verr(errs, "%s: takes no operands", ctx)
 		}
+	case .Trap:
+		if len(args) != 0 {
+			verr(errs, "%s: takes no operands", ctx)
+		}
 	case .Call:
 		if len(args) < 1 {
 			verr(errs, "%s: missing callee operand", ctx)

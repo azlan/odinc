@@ -643,6 +643,13 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return load(&l.b, p, e.type)
 
+	case .Index:
+		addr := lower_addr(l, e)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return load(&l.b, addr, e.type)
+
 	case .Field:
 		addr := lower_addr(l, e)
 		if l.failed {
@@ -688,6 +695,32 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_failf(l, "unsupported expression: %s", e.kind)
 		return INVALID_VALUE
 	}
+}
+
+// lower_pair_index_addr indexes a 2-word value (string/slice): an unsigned
+// bounds check against the length word, a trap block on failure, then the
+// element address from the data word.
+@(private)
+lower_pair_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base := lower_expr(l, e.left)
+	idx := lower_expr(l, e.right)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	idx_int := convert_value(l, idx, e.right.type, types.INT)
+	length := pair_hi(&l.b, types.INT, base)
+	cond := icmp(&l.b, .Ult, types.BOOL, idx_int, length)
+	ok_block := create_block(&l.b)
+	trap_block := create_block(&l.b)
+	cond_br(&l.b, cond, ok_block, trap_block)
+	switch_block(&l.b, trap_block)
+	trap(&l.b, .Bounds)
+	switch_block(&l.b, ok_block)
+	l.terminated = false
+	ptr_type := types.add_pointer(l.tt, e.type)
+	data := pair_lo(&l.b, ptr_type, base)
+	stride := types.size_of(l.tt, e.type)
+	return elem_ptr(&l.b, data, idx_int, stride, 0, ptr_type)
 }
 
 @(private)
@@ -736,6 +769,9 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Index:
 		base := e.left
 		bk := types.kind_of(l.tt, base.type)
+		if value_class(l.tt, base.type) == .Pair_Int {
+			return lower_pair_index_addr(l, e)
+		}
 		if bk != .Multi_Pointer {
 			lower_fail(l, "bounds-checked indexing")
 			return INVALID_VALUE
