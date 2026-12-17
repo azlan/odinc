@@ -7054,6 +7054,11 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		if resolved == at {
 			return true
 		}
+		// A named proc alias and its underlying proc type share the same
+		// Proc_Data but have distinct type ids; accept them for inference.
+		if types.kind_of(&c.program.types, resolved) == .Procedure && types.kind_of(&c.program.types, at) == .Procedure && types.info_of(&c.program.types, resolved).proc_index == types.info_of(&c.program.types, at).proc_index {
+			return true
+		}
 		// `any` parameters box any argument value.
 		if types.kind_of(&c.program.types, resolved) == .Any {
 			return true
