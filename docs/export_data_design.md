@@ -863,3 +863,124 @@ resolves both calls from stored specializations and does not retry).
    pattern); today the key is storage identity and diagnostics, and matching is
    exact-signature over stored specializations.
 
+## 17. S8: closing the remaining declaration gaps (constants, defaults, groups)
+
+With generics representable, the next bst package still failed on other
+declaration payload gaps. This slice closes the cheap ones in the order the
+measurements suggested: constants, default arguments, procedure groups.
+
+### 17.1 Constants
+
+Two changes, no new payload:
+
+- **When-guarded constants are captured from their active branch.**
+  `interface_capture_const_values` now selects the active entry with the same
+  `const_entry_active` the checker uses, first branch wins like `find_const`.
+  The importing process has no AST to re-evaluate the condition, and the
+  interface key already covers the platform/defines it depends on. The shell
+  synthesized on import is a plain declaration, so the stored value applies.
+- **Unresolved constants are tolerated, not rejected.** The checker's
+  validation deliberately leaves procedure/builtin aliases, addresses, generic
+  shims and group aliases unresolved (they are not values). An interface-only
+  package has no AST expression for them, so the validation now skips a shell
+  that is still `.Unresolved` (an *attempted* resolution that failed is still
+  an error). The skippability gate uses the same criterion: a constant is
+  covered when the payload has it, an alias has it, it is nested in a generic
+  body, or its active entry is unresolved.
+
+A use of such a constant from a parsed body fails to resolve and the driver
+retries with source; nothing is silently substituted.
+
+### 17.2 Default arguments
+
+`Interface_Proc.defaults` (parallel to the parameter list) carries one record
+per parameter:
+
+- a constant `Interface_Const_Value`, replayed as a checked literal by
+  `checked_expr_from_const_value` (integers, enums, exact builtin
+  bool/float/string);
+- a nil literal (typed by the parameter);
+- `#caller_location` (filled from the call site exactly like the AST path);
+- a `context.<field chain>` path, replayed as a field access over the caller's
+  context local.
+
+`proc_has_default` is the single "can this argument be omitted" predicate, used
+by overload scoring, required-count computation and the call argument mapping.
+A default that is none of the forms above (e.g. a reference to another
+parameter) marks the package not covered, so it keeps its source.
+
+### 17.3 Procedure groups
+
+`Interface_Group` carries a group's name, wrapper flag and member list. A
+member is either a plain procedure name or a template name:
+
+- a plain member resolves with `find_proc`;
+- a template member is re-linked with `find_generic_template` when this run has
+  the template, otherwise the specializations stored for that template are
+  attached as plain members and the group becomes *strict* (every argument
+  must match exactly, because a coercion could otherwise pick a different
+  overload than inference would).
+
+A group with no resolvable member, or a missing plain member, makes the
+interface incomplete and the driver retries. Groups are rebuilt before
+`group_by_name` is populated, so the call path sees them like AST groups.
+
+### 17.4 Result
+
+bst, one check per process, warm whole-program cache, store on:
+
+| package payload state | packages skippable |
+| --- | ---: |
+| before this slice (generics only) | 2 |
+| + constants | 3 |
+| + defaults | 12 |
+| + groups | 16 |
+
+The remaining 12 rejected packages need runtime-initialized globals (6),
+defaults that are not replayable (4), or generic struct/union templates (4);
+most overlap.
+
+### 17.5 Latency
+
+bst check, 16 interleaved rounds, warm cache, load average ~7 on 8 cores
+(best/median of total ms):
+
+| configuration | best | median |
+| --- | ---: | ---: |
+| store off (validation stamp only) | 182 | 216 |
+| store on (16 packages pruned) | 141 | 178 |
+
+18-22% off the best/median. A quieter run (load ~4, 14 rounds) of the same
+configuration measured 150/158 vs 130/136 (14%), so the ratio is stable while
+absolute numbers track machine load. The interface import (~30 ms) is now
+smaller than the parse/discovery/sema work the pruned packages save.
+
+### 17.6 Dump differential
+
+`ODINC_DUMP_PROGRAM` with pruning vs no pruning, bst, warm cache: 223 global
+lines identical; 2638 labels present in both dumps agree exactly (three
+anonymous-enum keys differ only in how many duplicate entries the table
+holds); the rest is presence only: 49 procs exist only in the pruned run
+(interface declarations the warm AST run no longer reaches) and 40 procs plus
+9 anonymous enum types exist only in the AST run (reached through a pruned
+package's body graph, or created while checking skipped instantiation
+bodies).
+
+Exact set identity is not achievable while bodies are skipped: the interface
+carries declarations, not the body-level reach closure, and an instantiation
+body creates anonymous types that no stored declaration references. On a
+controlled program whose whole import graph is covered by its interface
+(one generic package), the dumps are byte-identical (80 lines).
+
+### 17.7 Remaining
+
+- **Runtime-initialized globals** (`G`): `Global_Init` descriptors reference
+  globals by index and are consumed by the backend; carrying them needs
+  name-based relocation and a defined initialization order (imported globals
+  are appended in interface order, not declaration order). Not implemented.
+- **Generic struct/union templates** (`s`): the type expression needs the
+  template's poly names to map explicit type arguments to bounds; the
+  instantiated records exist. Not implemented.
+- Defaults that are not constants or context expressions.
+
+
