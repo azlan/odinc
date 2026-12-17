@@ -6564,6 +6564,26 @@ main :: proc() {
 	fmt.println(abs(z) > 1e300, abs(tz) > 2e-300, abs(complex(3, 4)))
 }'
 
+build_and_run_output bitset_iteration_lower_bound_and_wide_constants 0 $'2 6\n170141183460469231731687303715884105728 9223372036854775808 0\n85070591730234615865843651857942052864 4611686018427387904' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	s := bit_set[1 ..= 5]{1, 5}
+	sum := 0
+	count := 0
+	for v in s {
+		sum += v
+		count += 1
+	}
+	fmt.println(count, sum)
+
+	x := u128(1 << 127)
+	fmt.println(x, u64(x >> 64), u64(x))
+	y := i128(1 << 126)
+	fmt.println(y, u64(y >> 64))
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

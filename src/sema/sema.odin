@@ -1719,6 +1719,51 @@ const_from_u128 :: proc(type_id: types.ID, v: u128, wide: bool = false) -> Const
 	return Const_Value{type = type_id, int_value = u64(v), int_hi = u64(v >> 64), int_wide = wide}
 }
 
+// Fold a constant integer conversion such as `u128(1 << 127)` into a typed
+// integer literal when the exact 128-bit value fits the target type. Without
+// this the operand would be evaluated with machine-width `int` semantics at
+// run time, losing the high 64 bits.
+@(private)
+fold_const_int_conversion :: proc(c: ^Checker, arg: ^checked.Expr, target: types.ID) -> bool {
+	lo, hi, neg, ok := checked_const_int_value128(arg)
+	if !ok {
+		return false
+	}
+	tt := &c.program.types
+	mag := (u128(hi) << 64) | u128(lo)
+	bits := 0 - mag if neg else mag
+	size := types.size_of(tt, target)
+	if size < 16 {
+		nbits := uint(size * 8)
+		if types.is_signed_integer(tt, target) {
+			if neg {
+				if mag > (u128(1) << (nbits - 1)) { return false }
+			} else if mag >= (u128(1) << (nbits - 1)) {
+				return false
+			}
+		} else {
+			if neg || mag >= (u128(1) << nbits) { return false }
+		}
+	} else if types.is_signed_integer(tt, target) {
+		if neg {
+			if mag > (u128(1) << 127) { return false }
+		} else if mag >= (u128(1) << 127) {
+			return false
+		}
+	} else if neg {
+		return false
+	}
+	arg.kind = .Int_Literal
+	arg.type = target
+	arg.int_value = u64(bits)
+	arg.int_hi = u64(bits >> 64) if size >= 16 else 0
+	arg.int_wide = arg.int_hi != 0 || arg.int_value > (u64(1) << 63) - 1
+	arg.left = nil
+	arg.right = nil
+	arg.args = nil
+	return true
+}
+
 @(private)
 const_small_value_is_negative :: proc(tt: ^types.Table, v: Const_Value) -> bool {
 	if !types.is_signed_integer(tt, v.type) {
@@ -3696,9 +3741,11 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			value: f64
 			if (arg_kind == .F16 || arg_kind == .F32 || arg_kind == .F64) {
 				value = arg_val.float_value
+			} else if arg_val.int_wide {
+				value = arg_val.float_value if arg_val.float_value != 0 else const_wide_to_f64(arg_val, wide_literal_neg(e.args[0]))
 			} else if types.is_signed_integer(env.tt, arg_val.type) {
 				value = f64(i64(arg_val.int_value))
-			} else if arg_val.int_wide || arg_val.type == types.U64 {
+			} else if arg_val.type == types.U64 {
 				value = f64(arg_val.int_value)
 			} else {
 				value = f64(i64(arg_val.int_value))
@@ -4222,7 +4269,11 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 			if (ak == .F16 || ak == .F32 || ak == .F64) {
 				fv = operand.float_value
 			} else if types.is_integer_kind(ak) {
-				fv = f64(i64(operand.int_value))
+				if operand.int_wide {
+					fv = operand.float_value if operand.float_value != 0 else const_wide_to_f64(operand, wide_literal_neg(e.left))
+				} else {
+					fv = f64(i64(operand.int_value))
+				}
 			} else {
 				diag.add(env.diags, e.pos, "cannot cast constant to %s", type_name(env.tt, target))
 				return {}, false
@@ -22836,6 +22887,11 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 						return arg
 					}
 				}
+				if types.is_integer(&c.program.types, target_type) && is_const_int_expr(arg) {
+					if fold_const_int_conversion(c, arg, target_type) {
+						return arg
+					}
+				}
 				arg_kind := types.kind_of(&c.program.types, arg.type)
 				if types.kind_of(&c.program.types, target_type) == .Union {
 					if coerce_expr(c, arg, target_type) {
@@ -25458,21 +25514,35 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				post_bs.assign_op = .Add
 				post_bs.lhs = synth_ident(idx_name_bs, pos)
 				post_bs.expr = synth_int(1, pos)
-				make_cast_bs :: proc(elem_name_bs: string, idx_name_bs2: string, pos_bs2: int) -> ^ast.Expr {
+				make_cast_bs :: proc(elem_name_bs: string, idx_name_bs2: string, lower_bs2: i64, pos_bs2: int) -> ^ast.Expr {
+					arg_bs := synth_ident(idx_name_bs2, pos_bs2)
+					if lower_bs2 != 0 {
+						// The loop index is a bit position; the element value is
+						// index + lower bound (bit_set `in` subtracts the lower
+						// bound before testing the bit).
+						add_arg_bs := new(ast.Expr)
+						add_arg_bs.kind = .Binary
+						add_arg_bs.pos = pos_bs2
+						add_arg_bs.binary_op = .Add
+						add_arg_bs.left = arg_bs
+						add_arg_bs.right = synth_int(u64(lower_bs2), pos_bs2)
+						arg_bs = add_arg_bs
+					}
 					cast_bs := new(ast.Expr)
 					cast_bs.kind = .Call
 					cast_bs.pos = pos_bs2
 					cast_bs.name = elem_name_bs
 					cast_bs.args = make([]^ast.Expr, 1)
-					cast_bs.args[0] = synth_ident(idx_name_bs2, pos_bs2)
+					cast_bs.args[0] = arg_bs
 					return cast_bs
 				}
 				elem_name_bs := type_name(&c.program.types, elem_bs)
+				lower_bs := types.info_of(&c.program.types, bs_type_1).bitset_lower
 				mem_bs := new(ast.Expr)
 				mem_bs.kind = .Binary
 				mem_bs.pos = pos
 				mem_bs.binary_op = .Not_In
-				mem_bs.left = make_cast_bs(elem_name_bs, idx_name_bs, pos)
+				mem_bs.left = make_cast_bs(elem_name_bs, idx_name_bs, lower_bs, pos)
 				mem_bs.right = synth_ident(iter_name_bs, pos)
 				skip_bs := synth_stmt(.If, pos)
 				skip_bs.cond = mem_bs
@@ -25494,7 +25564,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				value_decl_bs := synth_stmt(.Var_Decl, stmt.name_positions[0])
 				value_decl_bs.name = stmt.names[0]
 				value_decl_bs.name_pos = stmt.name_positions[0]
-				value_decl_bs.expr = make_cast_bs(elem_name_bs, idx_name_bs, pos)
+				value_decl_bs.expr = make_cast_bs(elem_name_bs, idx_name_bs, lower_bs, pos)
 				loop_body_bs[lbi_bs] = value_decl_bs
 				lbi_bs += 1
 				loop_body_bs[lbi_bs] = skip_bs
