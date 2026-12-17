@@ -543,6 +543,10 @@ main :: proc() -> int {
 
 @(test)
 test_check_variadic_errors :: proc(t: ^testing.T) {
+	// NOTE: the type-mismatch cases use a '..int' variadic. With '..any'
+	// (as in test_check_variadic_foreign_calls) the official compiler
+	// accepts string/struct/array/slice arguments, since every type is
+	// assignable to 'any'; only a concrete element type rejects them.
 	cases := []struct {
 		text: string,
 		needle: string,
@@ -558,7 +562,7 @@ main :: proc() {
 		{`package main
 foreign import libc "system:c"
 foreign libc {
-	printf :: proc(format: cstring, args: ..any) -> i32 ---
+	printf :: proc(format: cstring, args: ..int) -> i32 ---
 }
 main :: proc() {
 	s := "hi"
@@ -567,7 +571,7 @@ main :: proc() {
 		{`package main
 foreign import libc "system:c"
 foreign libc {
-	printf :: proc(format: cstring, args: ..any) -> i32 ---
+	printf :: proc(format: cstring, args: ..int) -> i32 ---
 }
 S :: struct { x: int }
 main :: proc() {
@@ -577,7 +581,7 @@ main :: proc() {
 		{`package main
 foreign import libc "system:c"
 foreign libc {
-	printf :: proc(format: cstring, args: ..any) -> i32 ---
+	printf :: proc(format: cstring, args: ..int) -> i32 ---
 }
 main :: proc() {
 	a := [2]int{1, 2}
@@ -586,7 +590,7 @@ main :: proc() {
 		{`package main
 foreign import libc "system:c"
 foreign libc {
-	printf :: proc(format: cstring, args: ..any) -> i32 ---
+	printf :: proc(format: cstring, args: ..int) -> i32 ---
 }
 main :: proc() {
 	a := [2]int{1, 2}
