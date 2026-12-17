@@ -131,6 +131,124 @@ add :: proc(a, b: int) -> (sum: int) {
 	return
 }
 `,
+		// S2: matrix and bit_field types, matrix directives.
+		`package sample
+
+Mat    :: matrix[2, 3]f32
+RowMat :: #row_major matrix[4, 4]f64
+ColMat :: #column_major matrix[4, 4]f64
+
+Flags :: bit_field u8 {
+	eligible: bool | 1,
+	kind:     u8   | 3,
+	tagged:   u8   | 4 ` + "`json:\"tagged\"`" + `,
+}
+`,
+		// S2: #simd / #soa / #sparse directives and bit_set ranges.
+		`package sample
+
+Vec4  :: #simd[4]f32
+Soa   :: #soa[4]int
+SoaP  :: #soa ^int
+Bits  :: bit_set[0..<8; u8]
+Enums :: #sparse [Enum]int
+Enum  :: enum { A, B, C }
+`,
+		// S2: proc types/literals/groups, tags, conventions, where clauses.
+		`package sample
+
+Op    :: proc "contextless" (x: int) -> (y: int)
+Group :: proc { one, two }
+one   :: proc(x: int) {}
+two   :: proc(x: f64) {}
+
+poly :: proc($T: typeid) -> T where T == int {
+	return 0
+}
+
+tagged :: proc() #no_bounds_check {
+}
+
+lit :: proc(x: int) -> int {
+	f := proc(y: int) -> int { return y }
+	return #force_inline f(x)
+}
+`,
+		// S2: selectors, implicit selectors, type assertions, matrix index.
+		`package sample
+
+S :: struct { x: int }
+
+f :: proc(p: ^S, v: any, m: matrix[2, 2]f32) {
+	_ = p.x
+	_ = v.(int)
+	_ = v.?(int)
+	_ = .x
+	_ = m[0, 1]
+	_ = p->x
+}
+`,
+		// S2: field prefixes.
+		`package sample
+
+Inner :: struct { y: int }
+
+Outer :: struct {
+	using inner: Inner,
+	#subtype     a: int,
+	#soa_split   b: [4]int,
+}
+
+Alias :: proc(#no_alias ptr: ^int, args: ..any) {}
+`,
+		// S2/S3: inlining directives, proc tags, labels and explicit semicolons.
+		`package sample
+
+g :: proc() -> int { return 1 }
+
+f :: proc(a: []int) {
+	#no_bounds_check {
+		_ = a[0]
+	}
+	#force_inline g()
+	x := #force_inline g()
+	_ = x
+
+	for i := 0; ; i += 1 {
+		if i > 3 { break }
+	}
+	loop: for j in 0..<3 {
+		continue loop
+	}
+	out: {
+		break out
+	}
+	a1 := 1; a2 := 2; _ = a1 + a2
+	defer g()
+}
+`,
+		// S2: asm group and asm template.
+		`package sample
+
+f :: proc(x: u64) -> u64 {
+	y: u64
+	asm {
+		y,
+	}
+	asm(x: u64) -> (r: u64) [#volatile] {
+		nop
+	}
+	return y
+}
+`,
+		// S2: struct tags (including a multi-line raw string tag).
+		`package sample
+
+S :: struct {
+	x: int ` + "`args:\"pos=1\" usage:\"\n\tmulti-line documentation\n\"`" + `,
+	y: int,
+}
+`,
 	}
 
 	for sample, i in samples {
@@ -140,6 +258,11 @@ add :: proc(a, b: int) -> (sum: int) {
 		current_ok := current_parser_accepts(&file, sample)
 		testing.expectf(t, official_ok == current_ok,
 			"sample %d: acceptance mismatch (port=%v, current parser=%v)", i, official_ok, current_ok)
+		if !official_ok {
+			for item in diags.items {
+				testing.expectf(t, false, "sample %d: port diagnostic: %s", i, item.message)
+			}
+		}
 		testing.expect(t, current_ok)
 		destroy_file(&f)
 		diag.destroy(&diags)
@@ -167,8 +290,10 @@ test_rejects_malformed_files :: proc(t: ^testing.T) {
 // also fully parses src/types/types.odin and src/parser/parser.odin; the
 // smaller, more stable files are pinned here so ordinary edits elsewhere do
 // not make this experimental test flaky.)
-AST_SOURCE   :: #load("../ast/ast.odin")
-LEXER_SOURCE :: #load("../lexer/lexer.odin")
+AST_SOURCE    :: #load("../ast/ast.odin")
+LEXER_SOURCE  :: #load("../lexer/lexer.odin")
+DIAG_SOURCE   :: #load("../diag/diag.odin")
+SOURCE_SOURCE :: #load("../source/source.odin")
 
 @(test)
 test_parses_own_sources :: proc(t: ^testing.T) {
@@ -178,6 +303,8 @@ test_parses_own_sources :: proc(t: ^testing.T) {
 	}{
 		{"src/ast/ast.odin", string(AST_SOURCE)},
 		{"src/lexer/lexer.odin", string(LEXER_SOURCE)},
+		{"src/diag/diag.odin", string(DIAG_SOURCE)},
+		{"src/source/source.odin", string(SOURCE_SOURCE)},
 	}
 	for entry in files {
 		file: source.File

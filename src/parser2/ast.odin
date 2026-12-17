@@ -31,6 +31,7 @@ Node_Kind :: enum u8 {
 	Ternary_When_Expr,
 	Call_Expr,
 	Selector_Expr,
+	Implicit_Selector_Expr,
 	Selector_Call_Expr,
 	Index_Expr,
 	Slice_Expr,
@@ -49,11 +50,23 @@ Node_Kind :: enum u8 {
 	Field_Value,
 	Field,
 	Field_List,
+	Bit_Field_Field,
 
 	// Types
 	Proc_Type,
 	Proc_Lit,
 	Proc_Group,
+	Asm_Group_Expr,
+	Asm_Template,
+	Asm_Instruction,
+	Asm_Directive,
+	Asm_Label_Decl,
+	Asm_Register,
+	Asm_Register_Group,
+	Asm_Memory_Operand,
+	Asm_Memory_Term,
+	Asm_Spec,
+	Asm_Clobber,
 	Pointer_Type,
 	Multi_Pointer_Type,
 	Array_Type,
@@ -83,6 +96,7 @@ Node_Kind :: enum u8 {
 	// Statements
 	Expr_Stmt,
 	Assign_Stmt,
+	Label_Decl,
 	Return_Stmt,
 	If_Stmt,
 	When_Stmt,
@@ -128,24 +142,40 @@ FIELD_FLAG_STRUCT    :: Field_Flags{.Using, .Subtype, .Soa_Split, .Tags}
 //
 //	a, b, c, d  generic children (e.g. Binary_Expr: a=left, b=right)
 //	op         operator token kind
+//	op2        second operator token kind (asm memory terms: `*`, `<<`, `>>`)
 //	text       identifier/literal/tag text
 //	list       first child list (call args, field names, statements, ...)
 //	list2      second child list (case bodies, RHS values, ...)
+//	list3      third child list (asm template instructions)
 //	begin/end  token byte offsets, for diagnostics
+//
+// The payload fields below `list3` mirror optional members of the official
+// `Ast` union (ProcType/ProcLit tags, calling convention, where clauses, state
+// flags, ...). Nodes of other kinds leave them zero.
 Node :: struct {
-	kind:       Node_Kind,
-	op:         Kind,
-	text:       string,
-	begin:      int,
-	end:        int,
-	a:          ^Node,
-	b:          ^Node,
-	c:          ^Node,
-	d:          ^Node,
-	list:       []^Node,
-	list2:      []^Node,
-	flags:      Field_Flags,
-	is_mutable: bool,
+	kind:        Node_Kind,
+	op:          Kind,
+	op2:         Kind,
+	text:        string,
+	begin:       int,
+	end:         int,
+	a:           ^Node,
+	b:           ^Node,
+	c:           ^Node,
+	d:           ^Node,
+	list:        []^Node,
+	list2:       []^Node,
+	list3:       []^Node,
+	attributes:  []^Node,
+	label:       ^Node,
+	flags:       Field_Flags,
+	is_mutable:  bool,
+	cc:          Proc_Calling_Convention,
+	tags:        u64,
+	state_flags: u32,
+	where_token: Token,
+	is_generic:  bool,
+	diverging:   bool,
 }
 
 // File is the port's output: a list of top-level declarations plus the arena

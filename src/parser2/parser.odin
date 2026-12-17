@@ -270,6 +270,9 @@ expect_semicolon :: proc(p: ^Parser) {
 		}
 	case:
 	}
+	if p.prev_token.kind == .Token_Semicolon {
+		return
+	}
 	if p.curr_token.kind == .Token_EOF {
 		return
 	}
@@ -453,8 +456,7 @@ ast_selector_call_expr :: proc(p: ^Parser, token: Token, expr: ^Node, call: ^Nod
 }
 
 ast_implicit_selector_expr :: proc(p: ^Parser, token: Token, selector: ^Node) -> ^Node {
-	n := new_node(p.out, .Selector_Expr, token.pos)
-	n.a = nil
+	n := new_node(p.out, .Implicit_Selector_Expr, token.pos)
 	n.b = selector
 	return n
 }
@@ -592,10 +594,13 @@ ast_proc_type :: proc(p: ^Parser, proc_token: Token, params: ^Node, results: ^No
 	return n
 }
 
-ast_proc_lit :: proc(p: ^Parser, type_: ^Node, body: ^Node) -> ^Node {
+ast_proc_lit :: proc(p: ^Parser, type_: ^Node, body: ^Node, tags: u64, where_token: Token, where_clauses: []^Node) -> ^Node {
 	n := new_node(p.out, .Proc_Lit, type_.begin)
 	n.a = type_
 	n.b = body
+	n.tags = tags
+	n.where_token = where_token
+	n.list2 = where_clauses
 	return n
 }
 
@@ -603,6 +608,95 @@ ast_proc_group :: proc(p: ^Parser, token: Token, open: Token, close: Token, args
 	n := new_node(p.out, .Proc_Group, token.pos)
 	n.list = args
 	n.end = close.end
+	return n
+}
+
+ast_asm_group :: proc(p: ^Parser, token: Token, open: Token, close: Token, args: []^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Group_Expr, token.pos)
+	n.list = args
+	n.end = close.end
+	return n
+}
+
+ast_asm_template :: proc(p: ^Parser, token: Token, signature: ^Node, specs: []^Node, clobbers: []^Node, instructions: []^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Template, token.pos)
+	n.a = signature
+	n.list = specs
+	n.list2 = clobbers
+	n.list3 = instructions
+	n.end = p.prev_token.end
+	return n
+}
+
+ast_asm_register :: proc(p: ^Parser, token: Token, name: Token, flag: Token) -> ^Node {
+	n := new_node(p.out, .Asm_Register, token.pos)
+	n.text = name.text
+	n.op = flag.kind
+	n.end = name.end
+	return n
+}
+
+ast_asm_label_decl :: proc(p: ^Parser, token: Token, name: ^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Label_Decl, token.pos)
+	n.a = name
+	return n
+}
+
+ast_asm_memory_term :: proc(p: ^Parser, op: Token, operand: ^Node, scale_op: Token, scale: ^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Memory_Term, op.pos)
+	n.op = op.kind
+	n.op2 = scale_op.kind
+	n.a = operand
+	n.b = scale
+	return n
+}
+
+ast_asm_memory_operand :: proc(p: ^Parser, open: Token, segment_override: ^Node, terms: []^Node, close: Token, type_: ^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Memory_Operand, open.pos)
+	n.a = segment_override
+	n.list = terms
+	n.b = type_
+	n.end = close.end
+	return n
+}
+
+ast_asm_register_group :: proc(p: ^Parser, open: Token, registers: []^Node, range_token: Token, close: Token, type_: ^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Register_Group, open.pos)
+	n.list = registers
+	n.op = range_token.kind
+	n.b = type_
+	n.end = close.end
+	return n
+}
+
+ast_asm_instruction :: proc(p: ^Parser, name: ^Node, operands: []^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Instruction, name.begin)
+	n.a = name
+	n.list = operands
+	return n
+}
+
+ast_asm_directive :: proc(p: ^Parser, token: Token, name: Token, operands: []^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Directive, token.pos)
+	n.text = name.text
+	n.list = operands
+	return n
+}
+
+ast_asm_spec :: proc(p: ^Parser, name: ^Node, tied_name: ^Node, type_: ^Node, value: ^Node, directives: []^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Spec, name.begin)
+	n.a = name
+	n.b = tied_name
+	n.c = type_
+	n.d = value
+	n.list = directives
+	return n
+}
+
+ast_asm_clobber :: proc(p: ^Parser, token: Token, name: Token, value: ^Node) -> ^Node {
+	n := new_node(p.out, .Asm_Clobber, token.pos)
+	n.text = name.text
+	n.a = value
 	return n
 }
 
@@ -645,15 +739,44 @@ ast_map_type :: proc(p: ^Parser, token: Token, key: ^Node, value: ^Node) -> ^Nod
 	return n
 }
 
-ast_struct_type :: proc(p: ^Parser, token: Token, fields: []^Node) -> ^Node {
-	n := new_node(p.out, .Struct_Type, token.pos)
-	n.list = fields
+ast_matrix_type :: proc(p: ^Parser, token: Token, row_count: ^Node, column_count: ^Node, elem: ^Node) -> ^Node {
+	n := new_node(p.out, .Matrix_Type, token.pos)
+	n.a = row_count
+	n.b = column_count
+	n.c = elem
 	return n
 }
 
-ast_union_type :: proc(p: ^Parser, token: Token, variants: []^Node) -> ^Node {
+ast_bit_field_type :: proc(p: ^Parser, token: Token, backing_type: ^Node, fields: []^Node, close: Token) -> ^Node {
+	n := new_node(p.out, .Bit_Field_Type, token.pos)
+	n.a = backing_type
+	n.list = fields
+	n.end = close.end
+	return n
+}
+
+ast_bit_field_field :: proc(p: ^Parser, name: ^Node, type_: ^Node, bit_size: ^Node, tag: Token) -> ^Node {
+	n := new_node(p.out, .Bit_Field_Field, name.begin)
+	n.a = name
+	n.b = type_
+	n.c = bit_size
+	n.text = tag.text
+	return n
+}
+
+ast_struct_type :: proc(p: ^Parser, token: Token, fields: []^Node, where_token: Token, where_clauses: []^Node) -> ^Node {
+	n := new_node(p.out, .Struct_Type, token.pos)
+	n.list = fields
+	n.where_token = where_token
+	n.list2 = where_clauses
+	return n
+}
+
+ast_union_type :: proc(p: ^Parser, token: Token, variants: []^Node, where_token: Token, where_clauses: []^Node) -> ^Node {
 	n := new_node(p.out, .Union_Type, token.pos)
 	n.list = variants
+	n.where_token = where_token
+	n.list2 = where_clauses
 	return n
 }
 
@@ -808,7 +931,15 @@ ast_using_stmt :: proc(p: ^Parser, token: Token, list: []^Node) -> ^Node {
 }
 
 ast_empty_stmt :: proc(p: ^Parser, token: Token) -> ^Node {
-	return new_node(p.out, .Empty_Stmt, token.pos)
+	n := new_node(p.out, .Empty_Stmt, token.pos)
+	n.text = token.text
+	return n
+}
+
+ast_label_decl :: proc(p: ^Parser, token: Token, name: ^Node) -> ^Node {
+	n := new_node(p.out, .Label_Decl, token.pos)
+	n.a = name
+	return n
 }
 
 ast_package_decl :: proc(p: ^Parser, token: Token, name: Token) -> ^Node {

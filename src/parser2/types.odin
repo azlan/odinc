@@ -79,13 +79,20 @@ parse_tag_expr :: proc(p: ^Parser) -> ^Node {
 	return n
 }
 
-PROC_TAG_BOUNDS_CHECK    :: 1 << 0
+PROC_TAG_BOUNDS_CHECK    :: u64(1 << 0)
 PROC_TAG_NO_BOUNDS_CHECK :: u64(1 << 1)
-PROC_TAG_TYPE_ASSERT     :: 1 << 2
-PROC_TAG_NO_TYPE_ASSERT  :: 1 << 3
+PROC_TAG_TYPE_ASSERT     :: u64(1 << 2)
+PROC_TAG_NO_TYPE_ASSERT  :: u64(1 << 3)
 PROC_TAG_REQUIRE_RESULTS :: u64(1 << 4)
-PROC_TAG_OPTIONAL_OK     :: 1 << 5
+PROC_TAG_OPTIONAL_OK     :: u64(1 << 5)
 PROC_TAG_OPTIONAL_ALLOCATOR_ERROR :: u64(1 << 6)
+
+// State flags mirror the official StateFlag_* bits stored on statements and
+// blocks (parser.hpp). They are produced by #bounds_check style directives.
+STATE_FLAG_BOUNDS_CHECK    :: u32(1 << 0)
+STATE_FLAG_NO_BOUNDS_CHECK :: u32(1 << 1)
+STATE_FLAG_TYPE_ASSERT     :: u32(1 << 2)
+STATE_FLAG_NO_TYPE_ASSERT  :: u32(1 << 3)
 
 parse_proc_tags :: proc(p: ^Parser, tags: ^u64) {
 	for p.curr_token.kind == .Token_Hash {
@@ -118,11 +125,99 @@ parse_inlining_or_tailing_operand :: proc(p: ^Parser, token: Token) -> ^Node {
 	if expr == nil {
 		return parse_expect_operand(p, expr, p.curr_token)
 	}
-	if expr.kind != .Proc_Lit && expr.kind != .Call_Expr {
+	e := strip_or_return_expr(expr)
+	if e == nil {
+		return expr
+	}
+	if e.kind != .Proc_Lit && e.kind != .Call_Expr {
 		syntax_error(p, token_of_node(expr), "%s must be followed by a procedure literal or call", token.text)
 		return ast_bad_expr(p, token, p.curr_token)
 	}
+	if token.kind == .Token_Ident {
+		switch token.text {
+		case "force_inline", "force_no_inline":
+			// The inlining kind is stored on the literal/call by the official
+			// parser; the conflict check ("Cannot apply both ...") needs that
+			// storage, which this port does not carry yet.
+		case "must_tail":
+			if e.kind == .Proc_Lit {
+				syntax_error(p, token_of_node(expr), "'#must_call' can only be applied to a procedure call, not the procedure literal")
+			}
+		}
+	}
 	return expr
+}
+
+strip_or_return_expr :: proc(expr_in: ^Node) -> ^Node {
+	expr := expr_in
+	for expr != nil {
+		#partial switch expr.kind {
+		case .Or_Return_Expr, .Or_Branch_Expr, .Paren_Expr:
+			expr = expr.a
+		case:
+			return expr
+		}
+	}
+	return expr
+}
+
+// parse_check_directive_for_statement ports the official helper that attaches
+// #bounds_check / #no_bounds_check / #type_assert / #no_type_assert to a
+// statement or block.
+parse_check_directive_for_statement :: proc(p: ^Parser, s_in: ^Node, tag_token: Token, state_flag: u32) -> ^Node {
+	s := s_in
+	name := tag_token.text
+
+	if s == nil {
+		syntax_error(p, tag_token, "Invalid operand for #%s", name)
+		return nil
+	}
+
+	if s.kind == .Empty_Stmt {
+		if s.text == "\n" {
+			syntax_error(p, tag_token, "#%s cannot be followed by a newline", name)
+		} else {
+			syntax_error(p, tag_token, "#%s cannot be applied to an empty statement ';'", name)
+		}
+	}
+
+	if s.state_flags & state_flag != 0 {
+		syntax_error(p, tag_token, "#%s has been applied multiple times", name)
+	}
+	s.state_flags |= state_flag
+
+	switch state_flag {
+	case STATE_FLAG_BOUNDS_CHECK:
+		if s.state_flags & STATE_FLAG_NO_BOUNDS_CHECK != 0 {
+			syntax_error(p, tag_token, "#bounds_check and #no_bounds_check cannot be applied together")
+		}
+	case STATE_FLAG_NO_BOUNDS_CHECK:
+		if s.state_flags & STATE_FLAG_BOUNDS_CHECK != 0 {
+			syntax_error(p, tag_token, "#bounds_check and #no_bounds_check cannot be applied together")
+		}
+	case STATE_FLAG_TYPE_ASSERT:
+		if s.state_flags & STATE_FLAG_NO_TYPE_ASSERT != 0 {
+			syntax_error(p, tag_token, "#type_assert and #no_type_assert cannot be applied together")
+		}
+	case STATE_FLAG_NO_TYPE_ASSERT:
+		if s.state_flags & STATE_FLAG_TYPE_ASSERT != 0 {
+			syntax_error(p, tag_token, "#type_assert and #no_type_assert cannot be applied together")
+		}
+	}
+
+	#partial switch s.kind {
+	case .Block_Stmt, .If_Stmt, .When_Stmt, .For_Stmt, .Range_Stmt, .Switch_Stmt,
+	     .Type_Switch_Stmt, .Return_Stmt, .Defer_Stmt, .Assign_Stmt:
+		// Okay
+	case .Value_Decl:
+		if !s.is_mutable {
+			syntax_error(p, tag_token, "#%s may only be applied to a variable declaration, and not a constant value declaration", name)
+		}
+	case:
+		syntax_error(p, tag_token, "#%s may only be applied to the following statements: '{}', 'if', 'when', 'for', 'switch', 'return', 'defer', assignment, variable declaration", name)
+	}
+
+	return s
 }
 
 // parse_operand is the "prefix" half of the expression grammar: it handles the
@@ -178,30 +273,45 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		switch name.text {
 		case "type":
 			return ast_helper_type(p, token, parse_type(p))
+
 		case "simd":
 			tag := ast_basic_directive(p, token, name)
 			original_type := parse_type(p)
 			type_ := unparen_expr(original_type)
-			if type_ != nil && type_.kind == .Array_Type {
-				_ = tag
-			} else if type_ != nil {
-				syntax_error(p, token, "Expected a fixed array type after #%s", name.text)
+			if type_ == nil || type_.kind != .Array_Type {
+				syntax_error(p, type_ == nil ? token : token_of_node(type_), "Expected a fixed array type after #%s", name.text)
+			} else {
+				type_.d = tag
 			}
 			return original_type
-		case "soa", "sparse":
+
+		case "soa":
 			tag := ast_basic_directive(p, token, name)
 			original_type := parse_type(p)
 			type_ := unparen_expr(original_type)
-			if type_ == nil {
-				syntax_error(p, token, "Expected a type after #%s", name.text)
+			ok := false
+			if type_ != nil {
+				#partial switch type_.kind {
+				case .Array_Type, .Dynamic_Array_Type, .Pointer_Type, .Fixed_Capacity_Dynamic_Array_Type:
+					ok = true
+					type_.d = tag
+				}
 			}
-			_ = tag
+			if !ok {
+				syntax_error(p, type_ == nil ? token : token_of_node(type_), "Expected an array or pointer type after #%s", name.text)
+			}
 			return original_type
+
 		case "row_major", "column_major":
 			original_type := parse_type(p)
+			type_ := unparen_expr(original_type)
+			if type_ != nil && type_.kind == .Matrix_Type {
+				type_.text = name.text
+			} else {
+				syntax_error(p, type_ == nil ? token : token_of_node(type_), "Expected a matrix type after #%s", name.text)
+			}
 			return original_type
-		case "force_inline", "force_no_inline", "must_tail":
-			return parse_inlining_or_tailing_operand(p, name)
+
 		case "partial":
 			tag := ast_basic_directive(p, token, name)
 			original_expr := parse_expr(p, lhs)
@@ -211,11 +321,51 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 				return ast_bad_expr(p, token, name)
 			}
 			if expr.kind == .Compound_Lit {
-				_ = tag
+				expr.d = tag
 			} else {
-				syntax_error(p, name, "Expected a compound literal after #%s", name.text)
+				syntax_error(p, token_of_node(expr), "Expected a compound literal after #%s", name.text)
 			}
 			return original_expr
+
+		case "sparse":
+			tag := ast_basic_directive(p, token, name)
+			original_type := parse_type(p)
+			type_ := unparen_expr(original_type)
+			if type_ != nil && type_.kind == .Array_Type {
+				type_.d = tag
+			} else {
+				syntax_error(p, type_ == nil ? token : token_of_node(type_), "Expected an enumerated array type after #%s", name.text)
+			}
+			return original_type
+
+		case "bounds_check", "no_bounds_check", "type_assert", "no_type_assert":
+			operand := parse_expr(p, lhs)
+			state_flag: u32
+			switch name.text {
+			case "bounds_check":    state_flag = STATE_FLAG_BOUNDS_CHECK
+			case "no_bounds_check": state_flag = STATE_FLAG_NO_BOUNDS_CHECK
+			case "type_assert":     state_flag = STATE_FLAG_TYPE_ASSERT
+			case "no_type_assert":  state_flag = STATE_FLAG_NO_TYPE_ASSERT
+			}
+			return parse_check_directive_for_statement(p, operand, name, state_flag)
+
+		case "relative":
+			tag := ast_basic_directive(p, token, name)
+			if p.curr_token.kind != .Token_OpenParen {
+				syntax_error(p, token_of_node(tag), "expected #relative(<integer type>) <type>")
+			} else {
+				tag = parse_call_expr(p, tag)
+			}
+			type_ := parse_type(p)
+			syntax_error(p, token_of_node(tag), "#relative types have now been removed in favour of \"core:relative\"")
+			rel := ast_helper_type(p, token, type_)
+			rel.text = "relative"
+			rel.a = tag
+			rel.b = type_
+			return rel
+
+		case "force_inline", "force_no_inline", "must_tail":
+			return parse_inlining_or_tailing_operand(p, name)
 		}
 		return ast_basic_directive(p, token, name)
 
@@ -247,21 +397,24 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 
 		type_ := parse_proc_type(p, token)
 		where_token: Token
+		where_clauses: []^Node
 
 		skip_possible_newline_for_literal(p)
 		if p.curr_token.kind == .Token_where {
 			where_token = expect_token(p, .Token_where)
 			prev_level := p.expr_level
 			p.expr_level = -1
-			_ = parse_rhs_expr_list(p)
+			where_clauses = parse_rhs_expr_list(p)
 			p.expr_level = prev_level
 		}
 
 		tags: u64
 		parse_proc_tags(p, &tags)
 		if tags & PROC_TAG_REQUIRE_RESULTS != 0 {
+			syntax_error(p, p.curr_token, "#require_results has now been replaced as an attribute @(require_results) on the declaration")
 			tags &= ~PROC_TAG_REQUIRE_RESULTS
 		}
+		type_.tags = tags
 
 		if p.allow_type && p.expr_level < 0 {
 			if tags != 0 {
@@ -275,20 +428,37 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 
 		skip_possible_newline_for_literal(p, where_token.kind == .Token_where)
 		if allow_token(p, .Token_Uninit) {
-			return ast_proc_lit(p, type_, nil)
+			if where_token.kind != .Token_Invalid {
+				syntax_error(p, where_token, "'where' clauses are not allowed on procedure literals without a defined body (replaced with ---)")
+			}
+			return ast_proc_lit(p, type_, nil, tags, where_token, where_clauses)
 		} else if p.curr_token.kind == .Token_OpenBrace {
 			curr_proc := p.curr_proc
 			p.curr_proc = type_
 			body := parse_body(p)
 			p.curr_proc = curr_proc
-			return ast_proc_lit(p, type_, body)
+
+			// Apply the tags directly to the body rather than the type.
+			if tags & PROC_TAG_NO_BOUNDS_CHECK != 0 {
+				body.state_flags |= STATE_FLAG_NO_BOUNDS_CHECK
+			}
+			if tags & PROC_TAG_BOUNDS_CHECK != 0 {
+				body.state_flags |= STATE_FLAG_BOUNDS_CHECK
+			}
+			if tags & PROC_TAG_NO_TYPE_ASSERT != 0 {
+				body.state_flags |= STATE_FLAG_NO_TYPE_ASSERT
+			}
+			if tags & PROC_TAG_TYPE_ASSERT != 0 {
+				body.state_flags |= STATE_FLAG_TYPE_ASSERT
+			}
+			return ast_proc_lit(p, type_, body, tags, where_token, where_clauses)
 		} else if allow_token(p, .Token_do) {
 			curr_proc := p.curr_proc
 			p.curr_proc = type_
-			body := parse_stmt(p)
+			body := convert_stmt_to_body(p, parse_stmt(p))
 			p.curr_proc = curr_proc
-			syntax_error(p, token, "'do' for procedure bodies is not allowed, prefer {}")
-			_ = body
+			syntax_error(p, body == nil ? token : token_of_node(body), "'do' for procedure bodies is not allowed, prefer {}")
+			return ast_proc_lit(p, type_, body, tags, where_token, where_clauses)
 		}
 
 		if tags != 0 {
@@ -364,16 +534,81 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		value := parse_type(p)
 		return ast_map_type(p, token, key, value)
 
+	case .Token_matrix:
+		token := expect_token(p, .Token_matrix)
+		expect_token_after(p, .Token_OpenBracket, "matrix")
+		row_count := parse_expr(p, true)
+		expect_token(p, .Token_Comma)
+		column_count := parse_expr(p, true)
+		expect_token(p, .Token_CloseBracket)
+		elem := parse_type(p)
+		return ast_matrix_type(p, token, row_count, column_count, elem)
+
+	case .Token_bit_field:
+		token := expect_token(p, .Token_bit_field)
+		prev_level := p.expr_level
+		p.expr_level = -1
+
+		backing_type := parse_type_or_ident(p)
+		if backing_type == nil {
+			bt := advance_token(p)
+			syntax_error(p, bt, "Expected a backing type for a 'bit_field'")
+			backing_type = ast_bad_expr(p, bt, p.curr_token)
+		}
+
+		skip_possible_newline_for_literal(p)
+		_ = expect_token_after(p, .Token_OpenBrace, "bit_field")
+
+		fields_tmp := make([dynamic]^Node, 0, 8)
+		for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
+			name := parse_ident(p)
+			err_once := false
+			for allow_token(p, .Token_Comma) {
+				dummy_name := parse_ident(p)
+				if !err_once {
+					syntax_error(p, token_of_node(dummy_name), "'bit_field' fields do not support multiple names per field")
+					err_once = true
+				}
+			}
+			expect_token(p, .Token_Colon)
+			type_ := parse_type(p)
+			expect_token(p, .Token_Or)
+			bit_size := parse_expr(p, true)
+
+			tag: Token
+			if p.curr_token.kind == .Token_String {
+				tag = expect_token(p, .Token_String)
+			}
+			append(&fields_tmp, ast_bit_field_field(p, name, type_, bit_size, tag))
+			if !allow_field_separator(p) {
+				break
+			}
+		}
+
+		close := expect_closing_brace_of_field_list(p)
+		p.expr_level = prev_level
+		return ast_bit_field_type(p, token, backing_type, finish_list(p.out, &fields_tmp), close)
+
 	case .Token_struct:
 		token := expect_token(p, .Token_struct)
+		polymorphic_params: ^Node
+		is_packed := false
+		is_all_or_none := false
+		is_raw_union := false
+		is_simple := false
+		has_align := false
+		has_min_field_align := false
+		has_max_field_align := false
+
 		if allow_token(p, .Token_OpenParen) {
 			param_count: int
-			polymorphic_params := parse_field_list(p, &param_count, {}, .Token_CloseParen, true, true)
+			polymorphic_params = parse_field_list(p, &param_count, {}, .Token_CloseParen, true, true)
 			if param_count == 0 {
-				syntax_error(p, token, "Expected at least 1 polymorphic parameter")
-				_ = polymorphic_params
+				syntax_error(p, token_of_node(polymorphic_params), "Expected at least 1 polymorphic parameter")
+				polymorphic_params = nil
 			}
 			expect_token_after(p, .Token_CloseParen, "parameter list")
+			check_polymorphic_params_for_type(p, polymorphic_params, token)
 		}
 
 		prev_level := p.expr_level
@@ -381,22 +616,70 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		for allow_token(p, .Token_Hash) {
 			tag := expect_token_after(p, .Token_Ident, "#")
 			switch tag.text {
-			case "packed", "raw_union", "simple", "all_or_none":
-				// Layout flags are recorded by later slices; accepted here.
-			case "align", "min_field_align", "max_field_align":
+			case "packed":
+				if is_packed {
+					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
+				}
+				is_packed = true
+			case "all_or_none":
+				if is_all_or_none {
+					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
+				}
+				is_all_or_none = true
+			case "align":
+				if has_align {
+					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
+				}
+				has_align = true
 				_ = parse_expr(p, true)
+			case "field_align":
+				if has_min_field_align {
+					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
+				}
+				has_min_field_align = true
+				_ = parse_expr(p, true)
+			case "min_field_align":
+				if has_min_field_align {
+					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
+				}
+				has_min_field_align = true
+				_ = parse_expr(p, true)
+			case "max_field_align":
+				if has_max_field_align {
+					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
+				}
+				has_max_field_align = true
+				_ = parse_expr(p, true)
+			case "raw_union":
+				if is_raw_union {
+					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
+				}
+				is_raw_union = true
+			case "simple":
+				if is_simple {
+					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
+				}
+				is_simple = true
 			case:
 				syntax_error(p, tag, "Invalid struct tag '#%s'", tag.text)
 			}
 		}
 		p.expr_level = prev_level
 
+		if is_raw_union && is_all_or_none {
+			is_all_or_none = false
+			syntax_error(p, token, "'#raw_union' cannot also be '#all_or_none'")
+		}
+
+		where_token: Token
+		where_clauses: []^Node
+
 		skip_possible_newline_for_literal(p)
 		if p.curr_token.kind == .Token_where {
-			expect_token(p, .Token_where)
+			where_token = expect_token(p, .Token_where)
 			prev := p.expr_level
 			p.expr_level = -1
-			_ = parse_rhs_expr_list(p)
+			where_clauses = parse_rhs_expr_list(p)
 			p.expr_level = prev
 		}
 		skip_possible_newline_for_literal(p)
@@ -408,38 +691,83 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		if fields != nil && fields.kind == .Field_List {
 			field_list = fields.list
 		}
-		return ast_struct_type(p, token, field_list)
+		parser_check_polymorphic_record_parameters(p, polymorphic_params)
+		n := ast_struct_type(p, token, field_list, where_token, where_clauses)
+		n.a = polymorphic_params
+		return n
 
 	case .Token_union:
 		token := expect_token(p, .Token_union)
+		polymorphic_params: ^Node
+		has_align := false
+		no_nil := false
+		shared_nil := false
+		maybe := false
+
 		if allow_token(p, .Token_OpenParen) {
 			param_count: int
-			_ = parse_field_list(p, &param_count, {}, .Token_CloseParen, true, true)
+			polymorphic_params = parse_field_list(p, &param_count, {}, .Token_CloseParen, true, true)
+			if param_count == 0 {
+				syntax_error(p, token_of_node(polymorphic_params), "Expected at least 1 polymorphic parametric")
+				polymorphic_params = nil
+			}
 			expect_token_after(p, .Token_CloseParen, "parameter list")
+			check_polymorphic_params_for_type(p, polymorphic_params, token)
 		}
 		for allow_token(p, .Token_Hash) {
 			tag := expect_token_after(p, .Token_Ident, "#")
 			switch tag.text {
-			case "no_nil", "shared_nil", "maybe":
 			case "align":
+				if has_align {
+					syntax_error(p, tag, "Duplicate union tag '#%s'", tag.text)
+				}
+				has_align = true
 				_ = parse_expr(p, true)
+			case "no_nil":
+				if no_nil {
+					syntax_error(p, tag, "Duplicate union tag '#%s'", tag.text)
+				}
+				no_nil = true
+			case "shared_nil":
+				if shared_nil {
+					syntax_error(p, tag, "Duplicate union tag '#%s'", tag.text)
+				}
+				shared_nil = true
+			case "maybe":
+				if maybe {
+					syntax_error(p, tag, "Duplicate union tag '#%s'", tag.text)
+				}
+				maybe = true
 			case:
 				syntax_error(p, tag, "Invalid union tag '#%s'", tag.text)
 			}
 		}
+
+		if no_nil && shared_nil {
+			syntax_error(p, p.curr_token, "#shared_nil and #no_nil cannot be applied together")
+		}
+		if maybe {
+			syntax_error(p, p.curr_token, "#maybe functionality has now been merged with standard 'union' functionality")
+		}
+
 		skip_possible_newline_for_literal(p)
+		where_token: Token
+		where_clauses: []^Node
 		if p.curr_token.kind == .Token_where {
-			expect_token(p, .Token_where)
+			where_token = expect_token(p, .Token_where)
 			prev := p.expr_level
 			p.expr_level = -1
-			_ = parse_rhs_expr_list(p)
+			where_clauses = parse_rhs_expr_list(p)
 			p.expr_level = prev
 		}
 		skip_possible_newline_for_literal(p)
 		expect_token_after(p, .Token_OpenBrace, "union")
 		variants := parse_union_variant_list(p)
 		expect_closing_brace_of_field_list(p)
-		return ast_union_type(p, token, variants)
+		parser_check_polymorphic_record_parameters(p, polymorphic_params)
+		n := ast_union_type(p, token, variants, where_token, where_clauses)
+		n.a = polymorphic_params
+		return n
 
 	case .Token_enum:
 		token := expect_token(p, .Token_enum)
@@ -475,6 +803,31 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		}
 		expect_token(p, .Token_CloseBracket)
 		return ast_bit_set_type(p, token, elem, underlying)
+
+	case .Token_asm:
+		if peek_token(p).kind == .Token_OpenBrace {
+			token := expect_token(p, .Token_asm)
+			open := expect_token(p, .Token_OpenBrace)
+			args_tmp := make([dynamic]^Node, 0, 8)
+			for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
+				elem := parse_expr(p, false)
+				if p.curr_token.kind == .Token_where {
+					where_tok := expect_token(p, .Token_where)
+					cond := parse_expr(p, false)
+					elem = ast_binary_expr(p, where_tok, elem, cond)
+				}
+				append(&args_tmp, elem)
+				if !allow_field_separator(p) {
+					break
+				}
+			}
+			close := expect_token(p, .Token_CloseBrace)
+			if len(args_tmp) == 0 {
+				syntax_error(p, token, "Expected a least 1 argument in an asm group")
+			}
+			return ast_asm_group(p, token, open, close, finish_list(p.out, &args_tmp))
+		}
+		return parse_asm_template(p)
 	}
 	return nil
 }
@@ -608,15 +961,26 @@ parse_proc_type :: proc(p: ^Parser, proc_token: Token) -> ^Node {
 	}
 	p.expr_level -= 1
 	expect_token_after(p, .Token_CloseParen, "parameter list")
-	results := parse_results(p)
-	return ast_proc_type(p, proc_token, params, results)
+	diverging := false
+	results := parse_results(p, &diverging)
+	type_ := ast_proc_type(p, proc_token, params, results)
+	type_.cc = cc
+	type_.is_generic = is_field_list_generic(params, true)
+	if !type_.is_generic && results != nil {
+		type_.is_generic = is_field_list_generic(results, false)
+	}
+	type_.diverging = diverging
+	return type_
 }
 
-parse_results :: proc(p: ^Parser) -> ^Node {
+parse_results :: proc(p: ^Parser, diverging: ^bool) -> ^Node {
 	if !allow_token(p, .Token_ArrowRight) {
 		return nil
 	}
 	if allow_token(p, .Token_Not) {
+		if diverging != nil {
+			diverging^ = true
+		}
 		return nil
 	}
 	prev_level := p.expr_level
@@ -644,68 +1008,166 @@ parse_struct_field_list :: proc(p: ^Parser, name_count: ^int) -> ^Node {
 	return parse_field_list(p, name_count, FIELD_FLAG_STRUCT, .Token_CloseBrace, false, false)
 }
 
+// Field prefix mapping table (official parse_field_prefix_mappings).
+Field_Prefix :: struct {
+	name: string,
+	flag: Field_Flag,
+}
+
+FIELD_PREFIXES :: [?]Field_Prefix{
+	{"using",        .Using},
+	{"no_alias",     .No_Alias},
+	{"no_capture",   .No_Capture},
+	{"c_vararg",     .CVararg},
+	{"const",        .Const},
+	{"any_int",      .Any_Int},
+	{"subtype",      .Subtype},
+	{"soa_split",    .Soa_Split},
+	{"by_ptr",       .By_Ptr},
+	{"no_broadcast", .No_Broadcast},
+}
+
+field_prefix_index :: proc(flag: Field_Flag) -> int {
+	for m, i in FIELD_PREFIXES {
+		if m.flag == flag {
+			return i
+		}
+	}
+	return -1
+}
+
 // parse_field_prefixes handles `using` and `#name` field prefixes (official
 // parse_field_prefixes / is_token_field_prefix).
 parse_field_prefixes :: proc(p: ^Parser, allowed_flags: Field_Flags) -> Field_Flags {
-	flags: Field_Flags
+	counts: [len(FIELD_PREFIXES)]int
+
 	loop: for {
 		#partial switch p.curr_token.kind {
+		case .Token_EOF:
+			break loop
 		case .Token_using:
+			counts[field_prefix_index(.Using)] += 1
 			advance_token(p)
-			flags += {.Using}
 		case .Token_Hash:
 			next := peek_token(p)
 			if next.kind == .Token_Ident {
-				switch next.text {
-				case "simd", "type", "row_major", "column_major", "sparse", "soa":
-					break loop
+				#partial switch next.kind {
+				case:
+					switch next.text {
+					case "simd", "type", "row_major", "column_major", "sparse", "soa":
+						break loop
+					}
 				}
 			}
 			advance_token(p) // '#'
+			flag: Field_Flag
+			found := false
 			if p.curr_token.kind == .Token_Ident {
-				switch p.curr_token.text {
-				case "no_alias":     flags += {.No_Alias}
-				case "no_capture":   flags += {.No_Capture}
-				case "c_vararg":     flags += {.CVararg}
-				case "const":        flags += {.Const}
-				case "any_int":      flags += {.Any_Int}
-				case "subtype":      flags += {.Subtype}
-				case "soa_split":    flags += {.Soa_Split}
-				case "by_ptr":       flags += {.By_Ptr}
-				case "no_broadcast": flags += {.No_Broadcast}
-				case:
-					syntax_error(p, p.curr_token, "Unknown field prefix '#%s'", p.curr_token.text)
+				for m in FIELD_PREFIXES {
+					if m.name == p.curr_token.text {
+						flag = m.flag
+						found = true
+						break
+					}
 				}
-				advance_token(p)
-			} else {
-				break loop
 			}
+			if !found {
+				syntax_error(p, p.curr_token, "Unknown prefix kind '#%s'", p.curr_token.text)
+				advance_token(p)
+				continue
+			}
+			counts[field_prefix_index(flag)] += 1
+			advance_token(p)
 		case:
 			break loop
 		}
 	}
+
+	field_flags: Field_Flags
+	for m, i in FIELD_PREFIXES {
+		count := counts[i]
+		if count > 0 {
+			field_flags += {m.flag}
+			if count != 1 {
+				prefix := ""
+				if m.flag != .Using {
+					prefix = "#"
+				}
+				syntax_error(p, p.curr_token, "Multiple '%s%s' in this field list", prefix, m.name)
+			}
+		}
+	}
 	_ = allowed_flags
+	return field_flags
+}
+
+// check_field_prefixes rejects prefixes that are not allowed in this field
+// list (official check_field_prefixes).
+check_field_prefixes :: proc(p: ^Parser, name_count: int, allowed_flags: Field_Flags, set_flags: Field_Flags) -> Field_Flags {
+	flags := set_flags
+	for m in FIELD_PREFIXES {
+		if m.flag not_in flags {
+			continue
+		}
+		err := false
+		if m.flag == .Using && name_count > 1 {
+			err = true
+			syntax_error(p, p.curr_token, "Cannot apply 'using' to more than one of the same type")
+		}
+		if m.flag not_in allowed_flags {
+			err = true
+			prefix := ""
+			if m.flag != .Using {
+				prefix = "#"
+			}
+			syntax_error(p, p.curr_token, "'%s%s' is not allowed within this field list", prefix, m.name)
+		}
+		if err {
+			flags -= {m.flag}
+		}
+	}
 	return flags
 }
 
-convert_to_ident_list :: proc(p: ^Parser, list: []Field_Item, allow_poly_names: bool) -> []^Node {
+convert_to_ident_list :: proc(p: ^Parser, list: []Field_Item, ignore_flags: bool, allow_poly_names: bool) -> []^Node {
 	tmp := make([dynamic]^Node, 0, len(list))
+	i := 0
 	for item in list {
-		node := unparen_expr(item.node)
-		if node == nil {
+		if !ignore_flags {
+			if i != 0 {
+				syntax_error(p, token_of_node(item.node), "Illegal use of prefixes in parameter list")
+			}
+		}
+		ident := item.node
+		if ident == nil {
 			continue
 		}
-		#partial switch node.kind {
-		case .Ident:
-			append(&tmp, node)
+		#partial switch ident.kind {
+		case .Ident, .Bad_Expr:
+			// keep
+		case .Implicit:
+			syntax_error(p, token_of_node(ident), "Expected an identifier, '%s' which is a keyword", ident.text)
+			ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = ident.begin, end = ident.end})
 		case .Poly_Type:
-			if !allow_poly_names {
-				syntax_error(p, p.curr_token, "Expected a non-polymorphic identifier")
+			if allow_poly_names {
+				if ident.b == nil {
+					// keep
+				} else {
+					syntax_error(p, token_of_node(ident), "Expected a polymorphic identifier without any specialization")
+					syntax_error(p, token_of_node(ident), "Expected an identifier")
+					ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = ident.begin, end = ident.end})
+				}
+			} else {
+				syntax_error(p, token_of_node(ident), "Expected a non-polymorphic identifier")
+				syntax_error(p, token_of_node(ident), "Expected an identifier")
+				ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = ident.begin, end = ident.end})
 			}
-			append(&tmp, node)
 		case:
-			syntax_error(p, p.curr_token, "Expected an identifier, got a non-identifier expression")
+			syntax_error(p, token_of_node(ident), "Expected an identifier")
+			ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = ident.begin, end = ident.end})
 		}
+		append(&tmp, ident)
+		i += 1
 	}
 	return finish_list(p.out, &tmp)
 }
@@ -722,13 +1184,13 @@ check_procedure_name_list :: proc(p: ^Parser, names: []^Node) -> bool {
 			if name.kind == .Poly_Type {
 				any_polymorphic_names = true
 			} else {
-				syntax_error(p, p.curr_token, "Mixture of polymorphic and non-polymorphic identifiers")
+				syntax_error(p, token_of_node(name), "Mixture of polymorphic and non-polymorphic identifiers")
 				return any_polymorphic_names
 			}
 		} else {
 			if name.kind == .Poly_Type {
 				any_polymorphic_names = true
-				syntax_error(p, p.curr_token, "Mixture of polymorphic and non-polymorphic identifiers")
+				syntax_error(p, token_of_node(name), "Mixture of polymorphic and non-polymorphic identifiers")
 				return any_polymorphic_names
 			}
 		}
@@ -752,7 +1214,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 	total_name_count := 0
 	allow_ellipsis := .Ellipsis in allowed_flags
 	seen_ellipsis := false
-	is_signature := allowed_flags & FIELD_FLAG_SIGNATURE == FIELD_FLAG_SIGNATURE
+	is_signature := FIELD_FLAG_SIGNATURE & allowed_flags == FIELD_FLAG_SIGNATURE
 
 	for p.curr_token.kind != follow &&
 	    p.curr_token.kind != .Token_Colon &&
@@ -765,7 +1227,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 			}
 			seen_ellipsis = true
 		} else if seen_ellipsis {
-			syntax_error(p, p.curr_token, "Extra parameter after ellipsis")
+			syntax_error(p, token_of_node(param), "Extra parameter after ellipsis")
 		}
 		append(&list, Field_Item{node = param, flags = flags})
 		if !allow_field_separator(p) {
@@ -777,15 +1239,17 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 		// proc(Type, Type, Type): every item is an unnamed type.
 		for item in list {
 			type_ := item.node
-			token := Token{kind = .Token_Ident, text = "_", pos = item.node.begin, end = item.node.begin}
+			token := Token{kind = .Token_Ident, text = "_", pos = type_.begin, end = type_.begin}
 			if .Results in allowed_flags {
+				// Make this nothing and not `_`.
 				token.text = ""
 			}
 			names_tmp := make([dynamic]^Node, 0, 1)
 			append(&names_tmp, ast_ident(p, token))
 			names := finish_list(p.out, &names_tmp)
+			flags := check_field_prefixes(p, len(list), allowed_flags, item.flags)
 			tag: Token
-			param := ast_field(p, names, item.node, nil, item.flags, tag)
+			param := ast_field(p, names, type_, nil, flags, tag)
 			append(&params_tmp, param)
 		}
 		if name_count != nil {
@@ -798,15 +1262,16 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 	if p.prev_token.kind == .Token_Comma {
 		syntax_error(p, p.prev_token, "Trailing comma before a colon is not allowed")
 	}
-	names := convert_to_ident_list(p, list[:], allow_poly_names)
+	names := convert_to_ident_list(p, list[:], true, allow_poly_names)
 	if len(names) == 0 {
 		syntax_error(p, p.curr_token, "Empty field declaration")
 	}
-	_ = check_procedure_name_list(p, names)
+	any_polymorphic_names := check_procedure_name_list(p, names)
 	set_flags: Field_Flags
 	if len(list) > 0 {
 		set_flags = list[0].flags
 	}
+	set_flags = check_field_prefixes(p, len(names), allowed_flags, set_flags)
 	total_name_count += len(names)
 
 	type_: ^Node
@@ -819,7 +1284,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 		tt := unparen_expr(type_)
 		if tt == nil {
 			syntax_error(p, p.prev_token, "Invalid type expression in field list")
-		} else if is_signature && tt.kind == .Typeid_Type && tt.a != nil {
+		} else if is_signature && !any_polymorphic_names && tt.kind == .Typeid_Type && tt.a != nil {
 			syntax_error(p, token_of_node(type_), "Specialization of typeid is not allowed without polymorphic names")
 		}
 	}
@@ -839,7 +1304,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 		syntax_error(p, p.curr_token, "Default parameters can only be applied to single values")
 	}
 	if allowed_flags == FIELD_FLAG_STRUCT && default_value != nil {
-		syntax_error(p, p.curr_token, "Default parameters are not allowed for structs")
+		syntax_error(p, token_of_node(default_value), "Default parameters are not allowed for structs")
 		default_value = nil
 	}
 
@@ -881,7 +1346,8 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 			syntax_error(p, p.curr_token, "Empty field declaration")
 			break
 		}
-		_ = check_procedure_name_list(p, names2)
+		any_polymorphic_names2 := check_procedure_name_list(p, names2)
+		set_flags2 = check_field_prefixes(p, len(names2), allowed_flags, set_flags2)
 		total_name_count += len(names2)
 
 		type2: ^Node
@@ -890,7 +1356,8 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 		if p.curr_token.kind != .Token_Eq {
 			type2 = parse_var_type(p, allow_ellipsis, allow_typeid_token)
 			tt := unparen_expr(type2)
-			if is_signature && tt != nil && tt.kind == .Typeid_Type && tt.a != nil {
+			if is_signature && !any_polymorphic_names2 &&
+			   tt != nil && tt.kind == .Typeid_Type && tt.a != nil {
 				syntax_error(p, token_of_node(type2), "Specialization of typeid is not allowed without polymorphic names")
 			}
 		}
@@ -936,4 +1403,523 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 		name_count^ = total_name_count
 	}
 	return ast_field_list(p, start_token, finish_list(p.out, &params_tmp))
+}
+
+// ---------------------------------------------------------------------------
+// Inline assembly (port of parser.cpp's parse_asm_* family)
+
+parse_asm_register :: proc(p: ^Parser) -> ^Node {
+	token := expect_token(p, .Token_Mod)
+	name := expect_token(p, .Token_Ident)
+	flag: Token
+	if allow_token(p, .Token_Period) {
+		flag = expect_token_after(p, .Token_Ident, "register name and period for the flag")
+	}
+	return ast_asm_register(p, token, name, flag)
+}
+
+asm_operand_is_shiftable :: proc(operand: ^Node) -> bool {
+	if operand == nil {
+		return false
+	}
+	#partial switch operand.kind {
+	case .Asm_Register, .Ident:
+		return true
+	}
+	return false
+}
+
+parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
+	operand: ^Node
+	#partial switch p.curr_token.kind {
+	case .Token_Period:
+		token := expect_token(p, .Token_Period)
+		name := parse_ident(p)
+		return ast_asm_label_decl(p, token, name)
+
+	case .Token_Ident:
+		operand = parse_ident(p)
+		if p.curr_token.kind == .Token_Period {
+			// NOTE: an entity from another package, e.g. `call libc.strlen`
+			token := expect_token(p, .Token_Period)
+			selector := parse_ident(p)
+			operand = ast_selector_expr(p, token, operand, selector)
+		}
+
+	case .Token_Mod:
+		operand = parse_asm_register(p)
+
+	case .Token_Integer, .Token_Float, .Token_Rune:
+		return ast_basic_lit(p, advance_token(p))
+
+	case .Token_Add, .Token_Sub, .Token_Xor:
+		token := advance_token(p)
+		op := parse_asm_operand(p, false)
+		return ast_unary_expr(p, token, op)
+
+	case .Token_OpenParen:
+		return parse_expr(p, false)
+
+	case .Token_Hash:
+		_ = expect_token(p, .Token_Hash)
+		name := expect_token(p, .Token_Ident)
+		if name.text == "pre" || name.text == "post" {
+			operand = parse_asm_operand(p, allow_memory_operand)
+			if operand == nil || operand.kind != .Asm_Memory_Operand {
+				syntax_error(p, name, "Expected an asm memory operand after #%s", name.text)
+			} else {
+				operand.text = name.text
+			}
+		}
+
+	case .Token_OpenBracket:
+		if allow_memory_operand {
+			open := expect_token(p, .Token_OpenBracket)
+			segment_override: ^Node
+
+			base := parse_asm_operand(p, false)
+
+			if allow_token(p, .Token_Colon) {
+				// [segment: ...]
+				segment_override = base
+				if segment_override != nil && segment_override.kind != .Asm_Register {
+					syntax_error(p, token_of_node(segment_override), "Expected an asm register as the segment override")
+				}
+				base = parse_asm_operand(p, false)
+			}
+
+			terms_tmp := make([dynamic]^Node, 0, 4)
+			op := Token{kind = .Token_Add}
+
+			for base != nil ||
+			    (p.curr_token.kind != .Token_EOF &&
+			     p.curr_token.kind != .Token_Semicolon &&
+			     p.curr_token.kind != .Token_CloseBracket) {
+				term_operand: ^Node
+				scale: ^Node
+				scale_op: Token
+
+				if base != nil {
+					term_operand = base
+					base = nil
+				} else {
+					term_operand = parse_asm_operand(p, false)
+				}
+				if allow_token(p, .Token_Mul) ||
+				   allow_token(p, .Token_Shl) ||
+				   allow_token(p, .Token_Shr) {
+					scale_op = p.prev_token
+					scale = parse_asm_operand(p, false)
+				}
+				append(&terms_tmp, ast_asm_memory_term(p, op, term_operand, scale_op, scale))
+				if allow_token(p, .Token_Add) || allow_token(p, .Token_Sub) {
+					op = p.prev_token
+					continue
+				}
+				break
+			}
+
+			close := expect_token(p, .Token_CloseBracket)
+			type_: ^Node
+
+			// [...]:type
+			if allow_token(p, .Token_Colon) {
+				type_ = parse_type(p)
+			}
+			return ast_asm_memory_operand(p, open, segment_override, finish_list(p.out, &terms_tmp), close, type_)
+		}
+
+	case .Token_OpenBrace:
+		if allow_memory_operand {
+			open := expect_token(p, .Token_OpenBrace)
+			registers_tmp := make([dynamic]^Node, 0, 4)
+			type_: ^Node
+
+			first_reg := parse_asm_operand(p, false)
+			range_token: Token
+			#partial switch p.curr_token.kind {
+			case .Token_RangeHalf, .Token_RangeFull:
+				range_token = advance_token(p)
+				second_reg := parse_asm_operand(p, false)
+				append(&registers_tmp, first_reg)
+				append(&registers_tmp, second_reg)
+				if allow_token(p, .Token_Comma) {
+					// allow for trailing comma
+				}
+			case:
+				if allow_token(p, .Token_Comma) {
+					// allow for trailing comma
+				}
+				for p.curr_token.kind != .Token_CloseBrace &&
+				    p.curr_token.kind != .Token_EOF {
+					reg := parse_asm_operand(p, false)
+					append(&registers_tmp, reg)
+					if !allow_token(p, .Token_Comma) {
+						break
+					}
+				}
+			}
+			close := expect_token(p, .Token_CloseBrace)
+			if allow_token(p, .Token_Colon) {
+				type_ = parse_type(p)
+			}
+			return ast_asm_register_group(p, open, finish_list(p.out, &registers_tmp), range_token, close, type_)
+		}
+	}
+
+	if operand == nil {
+		syntax_error(p, p.curr_token, "Invalid asm operand, found '%s'", p.curr_token.text)
+		advance_token(p)
+		return operand
+	}
+
+	if p.curr_token.kind == .Token_OpenBracket {
+		p.expr_level += 1
+		open := expect_token(p, .Token_OpenBracket)
+		index := parse_asm_operand(p, false)
+		close := expect_token(p, .Token_CloseBracket)
+		p.expr_level -= 1
+		operand = ast_index_expr(p, operand, index, open, close)
+	}
+
+	if allow_memory_operand && asm_operand_is_shiftable(operand) {
+		#partial switch p.curr_token.kind {
+		case .Token_Mul, .Token_Shl, .Token_Shr:
+			op := advance_token(p)
+			amount := parse_asm_operand(p, false)
+			operand = ast_binary_expr(p, op, operand, amount)
+		}
+	}
+
+	return operand
+}
+
+parse_asm_operands :: proc(p: ^Parser) -> []^Node {
+	operands_tmp := make([dynamic]^Node, 0, 4)
+
+	for p.curr_token.kind != .Token_Semicolon &&
+	    p.curr_token.kind != .Token_CloseBrace &&
+	    p.curr_token.kind != .Token_EOF {
+		operand := parse_asm_operand(p, true)
+		if operand != nil {
+			append(&operands_tmp, operand)
+		}
+		if !allow_token(p, .Token_Comma) {
+			break
+		}
+	}
+
+	allow_token(p, .Token_Semicolon)
+	return finish_list(p.out, &operands_tmp)
+}
+
+parse_asm_ident :: proc(p: ^Parser, allow_poly_names := false) -> ^Node {
+	token := p.curr_token
+	if token.kind == .Token_Ident {
+		advance_token(p)
+	} else if token_is_keyword(token.kind) {
+		advance_token(p)
+	} else {
+		token.text = "_"
+		_ = expect_token(p, .Token_Ident)
+	}
+	_ = allow_poly_names
+	return ast_ident(p, token)
+}
+
+parse_asm_instruction :: proc(p: ^Parser) -> ^Node {
+	if allow_token(p, .Token_Semicolon) {
+		return nil
+	}
+
+	if p.curr_token.kind == .Token_Ident || token_is_keyword(p.curr_token.kind) {
+		// NOTE: not all keywords have a semicolon inserted after ending a line,
+		// e.g. a bare `in`. Its operands start on its line, as they would after
+		// an identifier.
+		is_keyword := p.curr_token.kind != .Token_Ident
+		name := parse_asm_ident(p)
+
+		operands: []^Node
+		if !is_keyword || p.curr_token.line == p.prev_token.line {
+			operands = parse_asm_operands(p)
+		}
+		return ast_asm_instruction(p, name, operands)
+	}
+
+	#partial switch p.curr_token.kind {
+	case .Token_Period:
+		token := expect_token(p, .Token_Period)
+		name := parse_ident(p)
+		expect_token(p, .Token_Colon)
+		return ast_asm_label_decl(p, token, name)
+	case .Token_Hash:
+		token := expect_token(p, .Token_Hash)
+		name := expect_token(p, .Token_Ident)
+		operands := parse_asm_operands(p)
+		return ast_asm_directive(p, token, name, operands)
+	}
+
+	syntax_error(p, p.curr_token, "Expected an asm instruction, got '%s'", p.curr_token.text)
+	advance_token(p)
+	return nil
+}
+
+parse_asm_spec :: proc(p: ^Parser) -> ^Node {
+	name := parse_ident(p)
+	tied_name: ^Node
+	type_: ^Node
+	value: ^Node
+
+	if allow_token(p, .Token_ArrowRight) {
+		tied_name = parse_ident(p)
+	}
+	if allow_token(p, .Token_Colon) {
+		type_ = parse_type(p)
+	}
+	if allow_token(p, .Token_Eq) {
+		if p.curr_token.kind == .Token_Ident {
+			value = parse_ident(p)
+		} else if p.curr_token.kind == .Token_Mod {
+			value = parse_asm_register(p)
+		} else {
+			syntax_error(p, p.curr_token, "Expected a register or scratch parameter")
+			_ = parse_expr(p, true)
+		}
+	}
+
+	if tied_name != nil {
+		if type_ != nil {
+			syntax_error(p, p.curr_token, "An asm specification for tied values cannot declare a type")
+		}
+	} else if type_ == nil && value == nil {
+		syntax_error(p, p.curr_token, "An asm specification must specify at least either a type or a value if the value is not tied")
+	}
+
+	directives_tmp := make([dynamic]^Node, 0, 2)
+	for p.curr_token.kind == .Token_Hash {
+		token := expect_token(p, .Token_Hash)
+		dir_name := expect_token_after(p, .Token_Ident, "hash for directive")
+		if dir_name.kind == .Token_Ident {
+			append(&directives_tmp, ast_basic_directive(p, token, dir_name))
+		}
+	}
+
+	return ast_asm_spec(p, name, tied_name, type_, value, finish_list(p.out, &directives_tmp))
+}
+
+parse_asm_signature :: proc(p: ^Parser, asm_token: Token) -> ^Node {
+	expect_token(p, .Token_OpenParen)
+	p.expr_level += 1
+	params := parse_field_list(p, nil, FIELD_FLAG_SIGNATURE, .Token_CloseParen, false, true)
+	if file_allow_newline(p) {
+		skip_possible_newline(p)
+	}
+	p.expr_level -= 1
+	expect_token_after(p, .Token_CloseParen, "asm template parameter list")
+	diverging := false
+	results := parse_results(p, &diverging)
+
+	is_generic := is_field_list_generic(params, true)
+	if !is_generic && results != nil {
+		is_generic = is_field_list_generic(results, false)
+	}
+
+	type_ := ast_proc_type(p, asm_token, params, results)
+	type_.cc = .InlineAsm
+	type_.is_generic = is_generic
+	type_.diverging = diverging
+	return type_
+}
+
+parse_asm_template :: proc(p: ^Parser) -> ^Node {
+	token := expect_token(p, .Token_asm)
+	signature := parse_asm_signature(p, token)
+
+	specs: []^Node
+	clobbers: []^Node
+
+	if file_allow_newline(p) {
+		skip_possible_newline(p)
+	}
+
+	if p.curr_token.kind == .Token_OpenBracket {
+		specs_tmp := make([dynamic]^Node, 0, 4)
+		clobbers_tmp := make([dynamic]^Node, 0, 4)
+
+		_ = expect_token(p, .Token_OpenBracket)
+		for p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
+			spec: ^Node
+			if p.curr_token.kind == .Token_Ident {
+				spec = parse_asm_spec(p)
+			} else if p.curr_token.kind == .Token_Hash {
+				hash := expect_token(p, .Token_Hash)
+				name := expect_token(p, .Token_Ident)
+				switch name.text {
+				case "volatile", "align_stack", "pure":
+					append(&clobbers_tmp, ast_asm_clobber(p, hash, name, nil))
+				case "clobber", "preserve":
+					value := parse_asm_operand(p, false)
+					append(&clobbers_tmp, ast_asm_clobber(p, hash, name, value))
+				case:
+					syntax_error(p, name, "Expected #clobber, #preserve, #volatile, #align_stack, or #pure, got '%s'", name.text)
+				}
+			} else {
+				syntax_error(p, p.curr_token, "Expected am asm specification which begins with a identifier, got '%s'", p.curr_token.text)
+				advance_token(p)
+			}
+			if spec != nil {
+				append(&specs_tmp, spec)
+			}
+			if !allow_token(p, .Token_Comma) {
+				break
+			}
+		}
+		_ = expect_token(p, .Token_CloseBracket)
+		if file_allow_newline(p) {
+			skip_possible_newline(p)
+		}
+		specs = finish_list(p.out, &specs_tmp)
+		clobbers = finish_list(p.out, &clobbers_tmp)
+	}
+
+	instructions: []^Node
+	if !allow_token(p, .Token_OpenBrace) {
+		syntax_error(p, p.curr_token, "Expected a body for an asm template")
+		advance_token(p)
+	} else {
+		instructions_tmp := make([dynamic]^Node, 0, 8)
+		for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
+			instruction := parse_asm_instruction(p)
+			if instruction != nil {
+				append(&instructions_tmp, instruction)
+			}
+		}
+		_ = expect_token(p, .Token_CloseBrace)
+		instructions = finish_list(p.out, &instructions_tmp)
+	}
+
+	return ast_asm_template(p, token, signature, specs, clobbers, instructions)
+}
+
+// ---------------------------------------------------------------------------
+// Polymorphic parameter helpers (port of is_ast_generic / is_field_list_generic
+// / check_polymorphic_params_for_type / parser_check_polymorphic_record_parameters)
+
+is_ast_generic :: proc(a: ^Node) -> bool {
+	if a == nil {
+		return false
+	}
+	#partial switch a.kind {
+	case .Typeid_Type:
+		return a.a != nil
+	case .Poly_Type:
+		return true
+	case .Proc_Type:
+		return a.is_generic
+	case .Pointer_Type, .Multi_Pointer_Type:
+		return is_ast_generic(a.a)
+	case .Array_Type:
+		return is_ast_generic(a.b) || is_ast_generic(a.a)
+	case .Dynamic_Array_Type:
+		return is_ast_generic(a.a)
+	case .Fixed_Capacity_Dynamic_Array_Type:
+		return is_ast_generic(a.b) || is_ast_generic(a.a)
+	case .Bit_Set_Type:
+		return is_ast_generic(a.a)
+	case .Map_Type:
+		return is_ast_generic(a.a) || is_ast_generic(a.b)
+	case .Matrix_Type:
+		return is_ast_generic(a.a) || is_ast_generic(a.b) || is_ast_generic(a.c)
+	}
+	return false
+}
+
+is_field_list_generic :: proc(field_list: ^Node, check_names: bool) -> bool {
+	if field_list == nil || field_list.kind != .Field_List {
+		return false
+	}
+	for param in field_list.list {
+		if param == nil || param.kind != .Field {
+			continue
+		}
+		if is_ast_generic(param.a) {
+			return true
+		}
+		if !check_names || param.a == nil {
+			continue
+		}
+		for name in param.list {
+			if name != nil && name.kind == .Poly_Type {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+check_polymorphic_params_for_type :: proc(p: ^Parser, polymorphic_params: ^Node, token: Token) {
+	if polymorphic_params == nil {
+		return
+	}
+	if polymorphic_params.kind != .Field_List {
+		return
+	}
+	for field in polymorphic_params.list {
+		if field == nil || field.kind != .Field {
+			continue
+		}
+		if len(field.list) == 0 {
+			continue
+		}
+		first_kind := field.list[0].kind
+		for name in field.list {
+			if name == nil {
+				continue
+			}
+			if name.kind != first_kind {
+				syntax_error(p, token_of_node(name), "Mixture of polymorphic names using both $ and not for %s parameters", token.text)
+				return
+			}
+		}
+	}
+}
+
+parser_check_polymorphic_record_parameters :: proc(p: ^Parser, polymorphic_params: ^Node) {
+	if polymorphic_params == nil {
+		return
+	}
+	if polymorphic_params.kind != .Field_List {
+		return
+	}
+
+	Prefix :: enum { Unknown, Dollar, Bare }
+	prefix := Prefix.Unknown
+
+	for field in polymorphic_params.list {
+		if field == nil || field.kind != .Field {
+			continue
+		}
+		for name in field.list {
+			if name == nil {
+				continue
+			}
+			error := false
+			if name.kind == .Ident {
+				switch prefix {
+				case .Unknown: prefix = .Bare
+				case .Dollar:  error = true
+				case .Bare:
+				}
+			} else if name.kind == .Poly_Type {
+				switch prefix {
+				case .Unknown: prefix = .Dollar
+				case .Dollar:
+				case .Bare:    error = true
+				}
+			}
+			if error {
+				syntax_error(p, token_of_node(name), "Mixture of polymorphic $ names and normal identifiers are not allowed within record parameters")
+			}
+		}
+	}
 }

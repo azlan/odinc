@@ -305,22 +305,25 @@ parse_for_stmt :: proc(p: ^Parser) -> ^Node {
 			cond = nil
 
 			if p.curr_token.kind == .Token_OpenBrace || p.curr_token.kind == .Token_do {
-				syntax_error(p, p.curr_token, "Expected ';', followed by a condition expression and post statement, or 'x in y' style loop")
-			} else if p.curr_token.kind != .Token_Semicolon {
-				if p.curr_token.kind == .Token_Ident {
-					next_token := peek_token(p)
-					if next_token.kind == .Token_in || next_token.kind == .Token_Comma {
-						cond = parse_simple_stmt(p, {.In})
-						if cond != nil && cond.kind == .Assign_Stmt && cond.op == .Token_in {
-							is_range = true
+				syntax_error(p, p.curr_token, "Expected ';', followed by a condition expression and post statement, or 'x in y' style loop, got %s", token_to_string(p.curr_token))
+			} else {
+				if p.curr_token.kind != .Token_Semicolon {
+					if p.curr_token.kind == .Token_Ident {
+						next_token := peek_token(p)
+						if next_token.kind == .Token_in || next_token.kind == .Token_Comma {
+							cond = parse_simple_stmt(p, {.In})
+							if cond != nil && cond.kind == .Assign_Stmt && cond.op == .Token_in {
+								is_range = true
+							}
+							range_skip = true
 						}
-						range_skip = true
+					}
+					if !range_skip {
+						cond = parse_simple_stmt(p, {})
 					}
 				}
 
 				if !range_skip {
-					cond = parse_simple_stmt(p, {})
-
 					if p.curr_token.text != ";" {
 						syntax_error(p, p.curr_token, "Expected ';', got %s", token_to_string(p.curr_token))
 					} else {
@@ -617,14 +620,17 @@ parse_attribute :: proc(p: ^Parser, token: Token, open_kind: Kind, close_kind: K
 	if decl != nil {
 		#partial switch decl.kind {
 		case .Value_Decl, .Foreign_Block_Decl, .Foreign_Import_Decl, .Import_Decl:
-			// Attribute accepted on these declaration kinds.
+			attrs := make([]^Node, len(decl.attributes) + 1)
+			copy(attrs, decl.attributes)
+			attrs[len(decl.attributes)] = attribute
+			append(&p.out.list_arrays, attrs)
+			decl.attributes = attrs
 		case:
-			syntax_error(p, p.curr_token, "Expected a value or foreign declaration after an attribute")
+			syntax_error(p, token_of_node(decl), "Expected a value or foreign declaration after an attribute")
 			return ast_bad_stmt(p, token, p.curr_token)
 		}
 	}
-	attribute.a = decl
-	return attribute
+	return decl
 }
 
 parse_branch_stmt :: proc(p: ^Parser) -> ^Node {
@@ -636,6 +642,56 @@ parse_branch_stmt :: proc(p: ^Parser) -> ^Node {
 	s := ast_branch_stmt(p, token, label)
 	expect_semicolon(p)
 	return s
+}
+
+// parse_unrolled_for_loop ports the official `#unroll[(args)] for` handling.
+parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
+	args_tmp := make([dynamic]^Node, 0, 4)
+	if allow_token(p, .Token_OpenParen) {
+		p.expr_level += 1
+		if p.curr_token.kind == .Token_CloseParen {
+			syntax_error(p, p.curr_token, "#unroll expected at least 1 argument, got 0")
+		} else {
+			for p.curr_token.kind != .Token_CloseParen && p.curr_token.kind != .Token_EOF {
+				arg := parse_value(p)
+				if p.curr_token.kind == .Token_Eq {
+					eq := expect_token(p, .Token_Eq)
+					if arg != nil && arg.kind != .Ident {
+						syntax_error(p, token_of_node(arg), "Expected an identifier for 'key=value'")
+					}
+					value := parse_value(p)
+					arg = ast_field_value(p, arg, value, eq)
+				}
+				append(&args_tmp, arg)
+				if !allow_field_separator(p) {
+					break
+				}
+			}
+		}
+		p.expr_level -= 1
+		_ = expect_closing(p, .Token_CloseParen, "#unroll")
+	}
+
+	if p.curr_token.kind != .Token_for {
+		expect_token(p, .Token_for)
+		return ast_bad_stmt(p, unroll_token, p.curr_token)
+	}
+
+	loop := parse_for_stmt(p)
+	if loop != nil {
+		#partial switch loop.kind {
+		case .Range_Stmt:
+			// unroll token/args are not stored by this port yet
+		case .For_Stmt:
+			if len(args_tmp) == 0 {
+				syntax_error(p, unroll_token, "#unroll without a count can only be applied to a 'for in' statement")
+				delete(args_tmp)
+				return ast_bad_stmt(p, unroll_token, p.prev_token)
+			}
+		}
+	}
+	delete(args_tmp)
+	return loop
 }
 
 parse_using_stmt :: proc(p: ^Parser) -> ^Node {
@@ -713,13 +769,29 @@ parse_stmt :: proc(p: ^Parser) -> ^Node {
 		tag := name.text
 		s: ^Node
 		switch tag {
-		case "bounds_check", "no_bounds_check", "type_assert", "no_type_assert":
+		case "bounds_check":
 			s = parse_stmt(p)
-			return s
+			return parse_check_directive_for_statement(p, s, name, STATE_FLAG_BOUNDS_CHECK)
+		case "no_bounds_check":
+			s = parse_stmt(p)
+			return parse_check_directive_for_statement(p, s, name, STATE_FLAG_NO_BOUNDS_CHECK)
+		case "type_assert":
+			s = parse_stmt(p)
+			return parse_check_directive_for_statement(p, s, name, STATE_FLAG_TYPE_ASSERT)
+		case "no_type_assert":
+			s = parse_stmt(p)
+			return parse_check_directive_for_statement(p, s, name, STATE_FLAG_NO_TYPE_ASSERT)
 		case "partial":
 			s = parse_stmt(p)
-			if s != nil && (s.kind == .Switch_Stmt || s.kind == .Type_Switch_Stmt) {
-				// Marking is left to later slices; acceptance is what matters.
+			if s != nil {
+				#partial switch s.kind {
+				case .Switch_Stmt, .Type_Switch_Stmt:
+					// The partial flag is not stored by this port yet.
+				case .Empty_Stmt:
+					return parse_check_directive_for_statement(p, s, name, 0)
+				case:
+					syntax_error(p, hash_token, "#partial can only be applied to a switch statement")
+				}
 			}
 			return s
 		case "assert", "panic":
@@ -727,12 +799,24 @@ parse_stmt :: proc(p: ^Parser) -> ^Node {
 			stmt := ast_expr_stmt(p, parse_call_expr(p, t))
 			expect_semicolon(p)
 			return stmt
+		case "force_inline", "force_no_inline", "must_tail":
+			expr := parse_inlining_or_tailing_operand(p, name)
+			stmt := ast_expr_stmt(p, expr)
+			expect_semicolon(p)
+			return stmt
 		case "unroll":
-			// #unroll for ... -- the loop itself is parsed normally.
-			return parse_stmt(p)
+			return parse_unrolled_for_loop(p, name)
 		case "reverse":
-			s = parse_stmt(p)
-			return s
+			for_stmt := parse_stmt(p)
+			if for_stmt != nil && for_stmt.kind == .Range_Stmt {
+				// The reverse flag is not stored by this port yet.
+			} else {
+				syntax_error(p, hash_token, "#reverse can only be applied to a 'for in' statement")
+			}
+			return for_stmt
+		case "include":
+			syntax_error(p, hash_token, "#include is not a valid import declaration kind. Did you mean 'import'?")
+			s = ast_bad_stmt(p, hash_token, p.curr_token)
 		case:
 			syntax_error(p, hash_token, "Unknown tag directive used: '%s'", tag)
 			s = ast_bad_stmt(p, hash_token, p.curr_token)
@@ -862,9 +946,61 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
 
 	case .Token_Colon:
 		expect_token_after(p, .Token_Colon, "identifier list")
-		// Labels (`name: for ...`) and `#partial`/`#reverse`/`#unroll`
-		// prefixes are handled by later slices; the declaration path below
-		// covers ordinary `x: T = v` and `x :: v`.
+		if .Label in flags && len(lhs) == 1 {
+			is_partial := false
+			is_reverse := false
+			is_unroll := false
+			partial_token: Token
+			if p.curr_token.kind == .Token_Hash {
+				// NOTE: purely for error messages
+				name := peek_token_n(p, 0)
+				if name.kind == .Token_Ident && name.text == "partial" && peek_token_n(p, 1).kind == .Token_switch {
+					partial_token = expect_token(p, .Token_Hash)
+					expect_token(p, .Token_Ident)
+					is_partial = true
+				} else if name.kind == .Token_Ident && name.text == "reverse" && peek_token_n(p, 1).kind == .Token_for {
+					partial_token = expect_token(p, .Token_Hash)
+					expect_token(p, .Token_Ident)
+					is_reverse = true
+				} else if name.kind == .Token_Ident && name.text == "unroll" {
+					is_unroll = true
+				}
+			}
+			// `parse_stmt` takes `#unroll(...) for` whole, with its arguments.
+			stmt_kind := is_unroll ? Kind.Token_for : p.curr_token.kind
+			#partial switch stmt_kind {
+			case .Token_OpenBrace, .Token_if, .Token_for, .Token_switch:
+				name_node := lhs[0]
+				label := ast_label_decl(p, token_of_node(name_node), name_node)
+				stmt := parse_stmt(p)
+				if stmt != nil {
+					#partial switch stmt.kind {
+					case .Block_Stmt, .If_Stmt, .For_Stmt, .Range_Stmt, .Switch_Stmt, .Type_Switch_Stmt:
+						stmt.label = label
+					case .Bad_Stmt:
+						// its error has been reported
+					case:
+						syntax_error(p, token, "Labels can only be applied to a loop or switch statement")
+					}
+					if is_partial {
+						#partial switch stmt.kind {
+						case .Switch_Stmt, .Type_Switch_Stmt:
+							// The partial flag is not stored by this port yet.
+						case:
+							syntax_error(p, partial_token, "Incorrect use of directive, use '%s: #partial switch'", name_node.text)
+						}
+					} else if is_reverse {
+						#partial switch stmt.kind {
+						case .Range_Stmt:
+							// The reverse flag is not stored by this port yet.
+						case:
+							syntax_error(p, token, "#reverse can only be applied to a 'for in' statement")
+						}
+					}
+				}
+				return stmt
+			}
+		}
 		return parse_value_decl(p, lhs)
 	}
 

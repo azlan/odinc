@@ -467,6 +467,32 @@ map_lexer_kind :: proc(kind: lexer.Token_Kind, text: string) -> Kind {
 	return .Token_Invalid
 }
 
+// has_significant_newline reports whether text[from:to] contains a newline
+// that is not escaped by a trailing backslash (`\` line continuation). The
+// lexer consumes escaped newlines as trivia, so the adapter must not insert a
+// semicolon for them.
+has_significant_newline :: proc(text: string, from: int, to: int) -> bool {
+	i := from
+	for i < to {
+		c := text[i]
+		if c == '\\' && i + 1 < to {
+			j := i + 1
+			if text[j] == '\r' {
+				j += 1
+			}
+			if j < to && text[j] == '\n' {
+				i = j + 1
+				continue
+			}
+		}
+		if c == '\n' {
+			return true
+		}
+		i += 1
+	}
+	return false
+}
+
 // adapt_tokens converts our lexer output into the official token stream:
 // keyword classification, `::`/`:=` splitting, `..<`/`..=`/`---` merging,
 // `#+` file tags, and newline-to-semicolon insertion.
@@ -539,6 +565,23 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 		i += 1
 	}
 
+	// Token start lines: lexer.Token.line is the line at the *end* of the
+	// token for multi-line tokens (e.g. raw strings), while semicolon
+	// insertion must compare against where the next token *starts*.
+	start_lines := make([]int, len(raw))
+	start_line := 1
+	scan := 0
+	for t, i in raw {
+		for scan < t.pos && scan < len(file.text) {
+			if file.text[scan] == '\n' {
+				start_line += 1
+			}
+			scan += 1
+		}
+		start_lines[i] = start_line
+	}
+	defer delete(start_lines)
+
 	out := make([dynamic]Token, 0, len(raw) + len(raw) / 8 + 8)
 	for t, idx in raw {
 		append(&out, t)
@@ -546,10 +589,10 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 		next_line := 0
 		next_is_eof := false
 		if has_next {
-			next_line = raw[idx+1].line
+			next_line = start_lines[idx+1]
 			next_is_eof = raw[idx+1].kind == .Token_EOF
 		}
-		if inserts_semicolon(t.kind) && (!has_next || next_is_eof || next_line > t.line) {
+		if inserts_semicolon(t.kind) && (!has_next || next_is_eof || (next_line > t.line && has_significant_newline(file.text, t.end, has_next ? raw[idx+1].pos : len(file.text)))) {
 			append(&out, Token{kind = .Token_Semicolon, text = "\n", pos = t.end, end = t.end, line = t.line})
 		}
 	}
