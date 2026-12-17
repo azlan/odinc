@@ -2857,6 +2857,11 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Array_Literal, .Struct_Literal, .Set_Literal, .Map_Literal, .Dynamic_Literal, .Simd_Permute, .Simd_Round, .Fused_Mul_Add, .Load_Data, .Reserve_Soa, .Soa_Pointer_Make:
 		emit_expr(p, expr)
 
+	case .Conversion:
+		// Address of a literal conversion (e.g. `&Bytes{...}`): aggregate
+		// conversions leave the address of their result temporary in RAX.
+		emit_expr(p, expr)
+
 	case .Frame_Temp:
 		lea_r64_m64(e, .RAX, .RBP, -i32(expr.int_value))
 
@@ -2868,7 +2873,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(nil_temp))
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Slice_Expr, .Len, .To_CString, .Conversion, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave:
+	     .Slice_Expr, .Len, .To_CString, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave:
 		unreachable()
 	}
 }

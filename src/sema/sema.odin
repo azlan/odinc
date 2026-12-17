@@ -16045,7 +16045,17 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 		}
 		operand_kind_ao := types.kind_of(&c.program.types, operand.type)
 		allow_zero_addr := operand.kind == .Nil_Literal && (operand_kind_ao == .Dynamic || operand_kind_ao == .Slice || operand_kind_ao == .String || operand_kind_ao == .Map || operand_kind_ao == .Union || operand_kind_ao == .Any)
-		if !is_lvalue(operand) && operand.kind != .Array_Literal && operand.kind != .Struct_Literal && operand.kind != .Set_Literal && operand.kind != .Type_Assert && !allow_zero_addr {
+		allow_conv_addr := false
+		if operand.kind == .Conversion && operand.left != nil {
+			#partial switch operand.left.kind {
+			case .Array_Literal, .Struct_Literal, .Dynamic_Literal, .Map_Literal, .Set_Literal:
+				#partial switch operand_kind_ao {
+				case .Slice, .Dynamic, .Array, .String, .Struct, .Union, .Map, .Any:
+					allow_conv_addr = true
+				}
+			}
+		}
+		if !is_lvalue(operand) && operand.kind != .Array_Literal && operand.kind != .Struct_Literal && operand.kind != .Set_Literal && operand.kind != .Type_Assert && !allow_zero_addr && !allow_conv_addr {
 diag.add(c.diags, e.pos, "cannot take the address of this expression")
 			return nil
 		}
@@ -17352,9 +17362,23 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 				}
 				diag.destroy(&scratch_al)
 			} else if c.expected_type != types.INVALID {
-				ek_al := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type))
-				if ek_al == .Struct || ek_al == .Map || ek_al == .Bit_Set || ek_al == .Union {
-					convert_kind = c.expected_type
+				// A brace literal whose name already resolves to an array-like
+				// type is an array-style literal; the expected type must not
+				// turn it into a struct literal.
+				named_arr_al := false
+				if e.name != "" {
+					if nid_al0 := types.find_named(&c.program.types, e.name); nid_al0 != types.INVALID {
+						nk0_al := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, nid_al0))
+						if nk0_al == .Array || nk0_al == .Slice || nk0_al == .Dynamic || nk0_al == .Simd || nk0_al == .Matrix || nk0_al == .Soa {
+							named_arr_al = true
+						}
+					}
+				}
+				if !named_arr_al {
+					ek_al := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type))
+					if ek_al == .Struct || ek_al == .Map || ek_al == .Bit_Set || ek_al == .Union {
+						convert_kind = c.expected_type
+					}
 				}
 			}
 			if convert_kind != types.INVALID {
