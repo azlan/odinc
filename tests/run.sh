@@ -68,6 +68,14 @@ e2e_rc=0
 wait "$e2e_pid" || e2e_rc=$?
 cat "$TMP/logs/e2e.log"
 
+echo "== export data differential =="
+if [[ -n "${ODIN_ROOT:-}" ]]; then
+	"$ODIN" build "$ROOT/tools/export_diff" -out:"$TMP/export_diff" -o:minimal
+	"$TMP/export_diff"
+else
+	echo "skipped (ODIN_ROOT not set)"
+fi
+
 if (( unit_failed != 0 || spike_rc != 0 || e2e_rc != 0 )); then
 	exit 1
 fi
