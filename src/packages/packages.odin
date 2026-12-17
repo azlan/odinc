@@ -468,7 +468,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	}
 	main_dir := strings.clone(os.dir(main_abs), context.allocator)
 	if main_text_scan, main_text_ok := fast_read_file(main_path); main_text_ok {
-		if strings.contains(string(main_text_scan), "map[") {
+		if contains_map_bracket(main_text_scan) {
 			ctx.needs_runtime = true
 		}
 		delete(main_text_scan)
@@ -1596,6 +1596,34 @@ scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dy
 	}
 }
 
+// contains_map_bracket reports whether `data` contains "map[". This replaces
+// strings.contains on whole file texts: the Rabin-Karp scan costs ~15
+// instructions per byte over every byte of every loaded file (measured 9% of
+// a bst check), while memchr jumps between 'm' bytes with SIMD.
+@(private)
+contains_map_bracket :: proc(data: []u8) -> bool #no_bounds_check {
+	n := len(data)
+	if n < 4 {
+		return false
+	}
+	base := uintptr(raw_data(data))
+	pos := 0
+	limit := n - 3
+	for pos < limit {
+		f := memchr(rawptr(base + uintptr(pos)), 'm', limit - pos)
+		if f == nil {
+			return false
+		}
+		i := int(uintptr(f) - base)
+		b := transmute([^]u8)(rawptr(base + uintptr(i)))
+		if b[1] == 'a' && b[2] == 'p' && b[3] == '[' {
+			return true
+		}
+		pos = i + 1
+	}
+	return false
+}
+
 @(private)
 fast_read_file :: proc(path: string) -> ([]u8, bool) {
 	cpath := make([]u8, len(path) + 1)
@@ -1656,11 +1684,11 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 			}
 			return false
 		}
-		if !strings.contains(file_path, "/core/") && !strings.contains(file_path, "/base/") && !strings.contains(file_path, "/vendor/") && strings.contains(string(data), "map[") {
-			ctx.needs_runtime = true
-		}
-		if strings.contains(string(data), "map[") {
+		if contains_map_bracket(data) {
 			ctx.packages[idx].needs_runtime = true
+			if !strings.contains(file_path, "/core/") && !strings.contains(file_path, "/base/") && !strings.contains(file_path, "/vendor/") {
+				ctx.needs_runtime = true
+			}
 		}
 		append(&ctx.loaded.texts, data)
 		loc := new(File_Loc)
