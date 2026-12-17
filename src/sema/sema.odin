@@ -2,6 +2,7 @@ package sema
 
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:time"
 import "../ast"
@@ -27251,8 +27252,16 @@ Session :: struct {
 	reachable_only: bool,
 }
 
-check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out)
+// Package_Interfaces holds prechecked package interfaces keyed by flattened
+// package index ("__pkgN$"). Passing it to check() enables the skip path:
+// declarations whose types the interface already provides are not recreated.
+// Nil (the default) keeps the normal pipeline.
+Package_Interfaces :: struct {
+	by_package: map[int][]u8,
+}
+
+check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces)
 }
 
 check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session) -> (program: checked.Program, ok: bool) {
@@ -27261,13 +27270,35 @@ check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: b
 
 @(private)
 
-check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil) -> (program: checked.Program, ok: bool) {
+check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil) -> (program: checked.Program, ok: bool) {
 	if file.package_name != "main" {
 		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
 		return {}, false
 	}
 
 	types.table_init(&program.types)
+	// Prechecked package interfaces: import them before any declaration is
+	// collected, so every later phase can reuse the existing types. A failed
+	// import leaves partial (valid) types behind and simply means fewer
+	// declarations are skipped; correctness never depends on it.
+	imported_enums: [dynamic]types.Interface_Enum
+	defer {
+		for &e in imported_enums {
+			types.interface_enum_destroy(&e)
+		}
+		delete(imported_enums)
+	}
+	if interfaces != nil {
+		pkg_order := make([dynamic]int, 0, len(interfaces.by_package))
+		defer delete(pkg_order)
+		for pkg in interfaces.by_package {
+			append(&pkg_order, pkg)
+		}
+		slice.sort(pkg_order[:])
+		for pkg in pkg_order {
+			_ = types.interface_import(&program.types, interfaces.by_package[pkg], &imported_enums)
+		}
+	}
 	t_sem0 := time.tick_now()
 	t_sp := time.tick_now()
 	sp :: proc(label: string, prev: ^time.Tick, enabled: bool) {
@@ -27390,6 +27421,13 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 				continue
 			}
 		}
+		if interfaces != nil && len(sd.poly_names) == 0 {
+			if id := types.find_named_exact(&program.types, sd.name); id != types.INVALID {
+				struct_ids[i] = id
+				struct_states[i] = .Done
+				continue
+			}
+		}
 		if len(sd.poly_names) > 0 {
 			struct_ids[i] = types.INVALID
 			gfields := make([]types.Generic_Field, len(sd.fields))
@@ -27406,6 +27444,13 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	union_states := make([]Struct_Layout_State, len(file.unions))
 	defer delete(union_states)
 	for &ud, i in file.unions {
+		if interfaces != nil && len(ud.poly_names) == 0 {
+			if id := types.find_named_exact(&program.types, ud.name); id != types.INVALID {
+				union_ids[i] = id
+				union_states[i] = .Done
+				continue
+			}
+		}
 		if len(ud.poly_names) > 0 {
 			union_ids[i] = types.INVALID
 			append(&program.types.generic_unions, types.Generic_Union_Info{name = ud.name, poly_names = ud.poly_names, no_nil = ud.no_nil, shared_nil = ud.shared_nil, variants = ud.variants})
@@ -27434,6 +27479,8 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	}
 	enum_ids := make([]types.ID, len(file.enums))
 	defer delete(enum_ids)
+	prechecked_enum := make([]bool, len(file.enums))
+	defer delete(prechecked_enum)
 	{
 		enum_done := make([]bool, len(file.enums))
 		defer delete(enum_done)
@@ -27445,6 +27492,34 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		defer delete(simd_done)
 		pt_done := make([]bool, len(file.proc_types))
 		defer delete(pt_done)
+		if interfaces != nil {
+			for &ed, i in file.enums {
+				if id := types.find_named_exact(&program.types, ed.name); id != types.INVALID {
+					enum_ids[i] = id
+					prechecked_enum[i] = true
+				}
+			}
+			for &dd, i in file.distincts {
+				if types.find_named_exact(&program.types, dd.name) != types.INVALID {
+					distinct_done[i] = true
+				}
+			}
+			for &ptd, i in file.proc_types {
+				if types.find_named_exact(&program.types, ptd.name) != types.INVALID {
+					pt_done[i] = true
+				}
+			}
+			for &bd, i in file.bit_sets {
+				if types.find_named_exact(&program.types, bd.name) != types.INVALID {
+					bs_done[i] = true
+				}
+			}
+			for &sdd, i in file.simd_types {
+				if types.find_named_exact(&program.types, sdd.name) != types.INVALID {
+					simd_done[i] = true
+				}
+			}
+		}
 		total_pending := len(file.enums) + len(file.distincts) + len(file.bit_sets) + len(file.simd_types) + len(file.proc_types)
 	for pass in 0 ..< total_pending + 1 {
 			progress := false
@@ -28157,7 +28232,34 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		delete(enum_infos)
 	}
+	// Enums prechecked from an interface: their member list comes from the
+	// interface instead of the (retained) AST.
+	for ie in imported_enums {
+		if find_enum_info(&enum_infos, ie.id) != nil {
+			continue
+		}
+		ei := Enum_Info{id = ie.id}
+		for m in ie.members {
+			append(&ei.members, Enum_Member_Info{name = strings.clone(m.name), value = m.value})
+		}
+		append(&enum_infos, ei)
+		if program.enum_names == nil {
+			program.enum_names = make(map[int][]string)
+			program.enum_values = make(map[int][]u64)
+		}
+		names := make([]string, len(ie.members))
+		values := make([]u64, len(ie.members))
+		for m, mi in ie.members {
+			names[mi] = strings.clone(m.name)
+			values[mi] = m.value
+		}
+		program.enum_names[int(ie.id)] = names
+		program.enum_values[int(ie.id)] = values
+	}
 	for &ed, i in file.enums {
+		if prechecked_enum[i] {
+			continue
+		}
 		ei := Enum_Info{id = enum_ids[i]}
 		next_value: i64 = 0
 		for &ef in ed.fields {
