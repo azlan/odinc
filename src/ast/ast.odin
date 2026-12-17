@@ -371,10 +371,10 @@ destroy_expr :: proc(e: ^Expr) {
 	}
 	delete(e.args)
 	delete(e.arg_names)
-	destroy_expr(e.left)
-	destroy_expr(e.right)
-	destroy_expr(e.low)
-	destroy_expr(e.high)
+	if e.left != nil { destroy_expr(e.left) }
+	if e.right != nil { destroy_expr(e.right) }
+	if e.low != nil { destroy_expr(e.low) }
+	if e.high != nil { destroy_expr(e.high) }
 }
 
 destroy_stmts :: proc(stmts: []^Stmt) {

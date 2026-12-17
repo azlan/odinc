@@ -7724,9 +7724,10 @@ ast_expr_uses_context :: proc(e: ^ast.Expr) -> bool {
 	if e.kind == .Field && e.left != nil && e.left.kind == .Ident && e.left.name == "context" {
 		return true
 	}
-	if ast_expr_uses_context(e.left) || ast_expr_uses_context(e.right) || ast_expr_uses_context(e.low) || ast_expr_uses_context(e.high) {
-		return true
-	}
+	if e.left != nil && ast_expr_uses_context(e.left) { return true }
+	if e.right != nil && ast_expr_uses_context(e.right) { return true }
+	if e.low != nil && ast_expr_uses_context(e.low) { return true }
+	if e.high != nil && ast_expr_uses_context(e.high) { return true }
 	for a in e.args {
 		if ast_expr_uses_context(a) {
 			return true
@@ -7872,9 +7873,8 @@ ast_body_mutates_context :: proc(body: []^ast.Stmt) -> bool {
 				return true
 			}
 		}
-		if ast_body_mutates_context(st.body) || ast_body_mutates_context(st.else_body) {
-			return true
-		}
+		if len(st.body) > 0 && ast_body_mutates_context(st.body) { return true }
+		if len(st.else_body) > 0 && ast_body_mutates_context(st.else_body) { return true }
 		if st.init != nil && ast_body_mutates_context([]^ast.Stmt{st.init}) {
 			return true
 		}
@@ -27649,10 +27649,10 @@ expr_has_proc_call :: proc(e: ^ast.Expr, program: ^checked.Program) -> bool {
 			}
 		}
 	}
-	if expr_has_proc_call(e.left, program) { return true }
-	if expr_has_proc_call(e.right, program) { return true }
-	if expr_has_proc_call(e.low, program) { return true }
-	if expr_has_proc_call(e.high, program) { return true }
+	if e.left != nil && expr_has_proc_call(e.left, program) { return true }
+	if e.right != nil && expr_has_proc_call(e.right, program) { return true }
+	if e.low != nil && expr_has_proc_call(e.low, program) { return true }
+	if e.high != nil && expr_has_proc_call(e.high, program) { return true }
 	for a in e.args {
 		if expr_has_proc_call(a, program) { return true }
 	}
