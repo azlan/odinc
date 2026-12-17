@@ -205,12 +205,24 @@ Enum_Info :: struct {
 }
 
 @(private)
+last_enum_info_list: ^[dynamic]Enum_Info
+@(private)
+last_enum_info_id: types.ID
+@(private)
+last_enum_info_idx: int
+
 find_enum_info :: proc(enums: ^[dynamic]Enum_Info, id: types.ID) -> ^Enum_Info {
 	if enums == nil {
 		return nil
 	}
-	for &e in enums^ {
+	if last_enum_info_list == enums && last_enum_info_id == id && last_enum_info_idx >= 0 && last_enum_info_idx < len(enums^) && enums^[last_enum_info_idx].id == id {
+		return &enums^[last_enum_info_idx]
+	}
+	for &e, i in enums^ {
 		if e.id == id {
+			last_enum_info_list = enums
+			last_enum_info_id = id
+			last_enum_info_idx = i
 			return &e
 		}
 	}
@@ -1055,7 +1067,7 @@ merged_union_type :: proc(tt: ^types.Table, u_id, v_id: types.ID, diags: ^diag.L
 
 @(private)
 // Effective type expression for a simd decl with a deferred when-branch.
-simd_effective_type_expr :: proc(sd: ^ast.Simd_Decl, env: ^Const_Env) -> (^ast.Type_Expr, bool) {
+simd_effective_type_expr :: proc(sd: ^ast.Simd_Decl, env: ^Const_Env, nested_base_index: map[string]int) -> (^ast.Type_Expr, bool) {
 	if sd.when_cond == nil {
 		return sd.type_expr, true
 	}
@@ -1069,18 +1081,32 @@ simd_effective_type_expr :: proc(sd: ^ast.Simd_Decl, env: ^Const_Env) -> (^ast.T
 	// their plain names (not rewritten to mangled form); resolve those by
 	// base name against the env entries.
 	if sd.when_cond.kind == .Ident {
-		for entry_h in env.entries {
-			if base_h, ok_h := nested_base_name(entry_h.decl.name); ok_h && base_h == sd.when_cond.name && entry_h.decl.expr != nil {
-				cv_h, cv_h_ok := const_eval_expr(&env_c, entry_h.decl.expr, false)
-				if cv_h_ok && cv_h.type == types.BOOL {
-					diag.destroy(&scratch)
-					return sd.type_expr if cv_h.bool_value else sd.when_else, true
+		ei_h := -1
+		if nested_base_index != nil {
+			if v_h, ok_h := nested_base_index[sd.when_cond.name]; ok_h {
+				ei_h = v_h
+			}
+		} else {
+			for entry_h, i_h in env.entries {
+				if entry_h.decl.expr == nil {
+					continue
 				}
-				if bv_h, bv_h_ok := eval_bool_expr2(env.tt, entry_h.decl.expr, nil); bv_h_ok {
-					diag.destroy(&scratch)
-					return sd.type_expr if bv_h else sd.when_else, true
+				if base_h, ok_h := nested_base_name(entry_h.decl.name); ok_h && base_h == sd.when_cond.name {
+					ei_h = i_h
+					break
 				}
-				break
+			}
+		}
+		if ei_h >= 0 {
+			entry_h := &env.entries[ei_h]
+			cv_h, cv_h_ok := const_eval_expr(&env_c, entry_h.decl.expr, false)
+			if cv_h_ok && cv_h.type == types.BOOL {
+				diag.destroy(&scratch)
+				return sd.type_expr if cv_h.bool_value else sd.when_else, true
+			}
+			if bv_h, bv_h_ok := eval_bool_expr2(env.tt, entry_h.decl.expr, nil); bv_h_ok {
+				diag.destroy(&scratch)
+				return sd.type_expr if bv_h else sd.when_else, true
 			}
 		}
 	}
@@ -6394,6 +6420,14 @@ Checker :: struct {
 	// Precomputed indexes for the per-instantiation nested-const pass.
 	nested_plain_entries: []int,
 	when_group_index: map[string]int,
+	nested_base_index: map[string]int,
+	// Exact (template, bounds, int/string bounds) -> instantiation index.
+	inst_index: map[string]int,
+	inst_key: [dynamic]u8,
+	// Nested type declarations of the main file, filtered once per check.
+	nested_simd_types: [dynamic]^ast.Simd_Decl,
+	nested_distincts:  [dynamic]^ast.Distinct_Decl,
+	nested_bit_sets:   [dynamic]^ast.Bit_Set_Decl,
 }
 
 @(private)
@@ -7648,42 +7682,64 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker) {
 }
 
 
+@(private)
+inst_key_encode :: proc(c: ^Checker, tidx: int, bounds: []types.ID, int_bounds: []Int_Bound, string_bounds: []String_Bound) -> string {
+	resize(&c.inst_key, 0)
+	inst_key_u64(c, u64(tidx))
+	inst_key_u64(c, u64(len(bounds)))
+	for b in bounds {
+		inst_key_u64(c, u64(b))
+	}
+	inst_key_u64(c, u64(len(int_bounds)))
+	for ib in int_bounds {
+		inst_key_str(c, ib.name)
+		inst_key_u64(c, u64(i64(ib.value)))
+	}
+	inst_key_u64(c, u64(len(string_bounds)))
+	for sb in string_bounds {
+		inst_key_str(c, sb.name)
+		inst_key_str(c, sb.value)
+	}
+	return string(c.inst_key[:])
+}
+
+@(private)
+inst_key_u64 :: proc(c: ^Checker, v: u64) {
+	for i in 0 ..< 8 {
+		append(&c.inst_key, u8(v >> uint(8 * i)))
+	}
+}
+
+@(private)
+inst_key_str :: proc(c: ^Checker, s: string) {
+	inst_key_u64(c, u64(len(s)))
+	for i in 0 ..< len(s) {
+		append(&c.inst_key, s[i])
+	}
+}
+
+@(private)
+inst_key_own :: proc(c: ^Checker, key: string) -> string {
+	bytes := make([]u8, len(key))
+	copy(bytes, key)
+	return string(bytes)
+}
+
+
 instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_bounds_in: []Int_Bound, string_bounds_in: []String_Bound = nil) -> (int, bool) {
 	if c.instantiations != nil {
-		for ins in c.instantiations^ {
-			if ins.template != tidx || len(ins.bounds) != len(bounds_in) {
-				continue
-			}
-			same := true
-			for b, i in bounds_in {
-				if ins.bounds[i] != b {
-					same = false
-					break
+		if c.inst_index == nil {
+			c.inst_index = make(map[string]int, len(c.instantiations^))
+			for &ins_b, ii_b in c.instantiations^ {
+				key_b := inst_key_encode(c, ins_b.template, ins_b.bounds, ins_b.int_bounds, ins_b.string_bounds)
+				if _, exists_b := c.inst_index[key_b]; !exists_b {
+					c.inst_index[inst_key_own(c, key_b)] = ii_b
 				}
 			}
-			if same && len(ins.int_bounds) == len(int_bounds_in) {
-				for ib, ibi in int_bounds_in {
-					if ins.int_bounds[ibi].name != ib.name || ins.int_bounds[ibi].value != ib.value {
-						same = false
-						break
-					}
-				}
-			} else if same {
-				same = false
-			}
-			if same && len(ins.string_bounds) == len(string_bounds_in) {
-				for sb, sbi in string_bounds_in {
-					if ins.string_bounds[sbi].name != sb.name || ins.string_bounds[sbi].value != sb.value {
-						same = false
-						break
-					}
-				}
-			} else if same {
-				same = false
-			}
-			if same {
-				return ins.proc_index, true
-			}
+		}
+		key := inst_key_encode(c, tidx, bounds_in, int_bounds_in, string_bounds_in)
+		if ii, ok := c.inst_index[key]; ok && ii < len(c.instantiations^) {
+			return c.instantiations^[ii].proc_index, true
 		}
 	}
 	tmpl := &c.templates^[tidx]
@@ -7943,6 +7999,10 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	string_bounds_copy := make([]String_Bound, len(string_bounds_in))
 	copy(string_bounds_copy, string_bounds_in)
 	append(c.instantiations, Instantiation{template = tidx, bounds = bounds_copy, int_bounds = int_bounds_copy, string_bounds = string_bounds_copy, proc_index = new_idx})
+	if c.inst_index != nil {
+		key_inst := inst_key_encode(c, tidx, bounds_in, int_bounds_in, string_bounds_in)
+		c.inst_index[inst_key_own(c, key_inst)] = len(c.instantiations^) - 1
+	}
 	saved_scopes := c.scopes
 	saved_loop := c.loop_depth
 	saved_break := c.break_depth
@@ -7966,11 +8026,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	}
 	// Resolve nested type declarations that depend on this instantiation's substitutions.
 	if c.ast_file != nil {
-		for &sd_ns in c.ast_file.simd_types {
-			if !is_nested_decl_name(sd_ns.name) {
-				continue
-			}
-			eff_sd_ns, eff_ok_ns := simd_effective_type_expr(&sd_ns, c.const_env)
+		for sd_ns in c.nested_simd_types {
+			eff_sd_ns, eff_ok_ns := simd_effective_type_expr(sd_ns, c.const_env, c.nested_base_index)
 			if !eff_ok_ns {
 				continue
 			}
@@ -7984,10 +8041,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				tt.aliases[sd_ns.name] = int(tid_ns)
 			}
 		}
-		for &dd_ns in c.ast_file.distincts {
-			if !is_nested_decl_name(dd_ns.name) {
-				continue
-			}
+		for dd_ns in c.nested_distincts {
 			scratch_dn: diag.List
 			ut_dn, ut_dn_ok := resolve_type_expr(tt, dd_ns.underlying, &scratch_dn, "distinct type")
 			diag.destroy(&scratch_dn)
@@ -8011,10 +8065,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				}
 			}
 		}
-		for &bd_ns in c.ast_file.bit_sets {
-			if !is_nested_decl_name(bd_ns.name) {
-				continue
-			}
+		for bd_ns in c.nested_bit_sets {
 			scratch_bn: diag.List
 			bt_ns, bt_ns_ok := resolve_type_expr(tt, bd_ns.type_expr, &scratch_bn, "bit_set type")
 			diag.destroy(&scratch_bn)
@@ -9279,16 +9330,47 @@ nested_base_name :: proc(name: string) -> (string, bool) #no_bounds_check {
 }
 
 @(private)
-build_nested_indexes :: proc(env: ^Const_Env) -> (nested_plain_entries: [dynamic]int, when_group_index: map[string]int) {
+collect_nested_type_decls :: proc(file: ^ast.File, simds: ^[dynamic]^ast.Simd_Decl, dists: ^[dynamic]^ast.Distinct_Decl, bits: ^[dynamic]^ast.Bit_Set_Decl) {
+	if file == nil {
+		return
+	}
+	for &sd in file.simd_types {
+		if is_nested_decl_name(sd.name) {
+			append(simds, &sd)
+		}
+	}
+	for &dd in file.distincts {
+		if is_nested_decl_name(dd.name) {
+			append(dists, &dd)
+		}
+	}
+	for &bd in file.bit_sets {
+		if is_nested_decl_name(bd.name) {
+			append(bits, &bd)
+		}
+	}
+}
+
+@(private)
+build_nested_indexes :: proc(env: ^Const_Env) -> (nested_plain_entries: [dynamic]int, when_group_index: map[string]int, nested_base_index: map[string]int) {
 	when_group_index = make(map[string]int, len(env.when_nested_groups))
 	for &grp, gi in env.when_nested_groups {
 		if _, exists := when_group_index[grp.gname]; !exists {
 			when_group_index[grp.gname] = gi
 		}
 	}
+	nested_base_index = make(map[string]int, len(env.entries))
 	for &entry, ei in env.entries {
 		if entry.decl.when_cond == nil && is_nested_decl_name(entry.decl.name) {
 			append(&nested_plain_entries, ei)
+		}
+		if entry.decl.expr == nil {
+			continue
+		}
+		if base, base_ok := nested_base_name(entry.decl.name); base_ok {
+			if _, exists_b := nested_base_index[base]; !exists_b {
+				nested_base_index[base] = ei
+			}
 		}
 	}
 	return
@@ -27252,7 +27334,7 @@ types.add_alias(&program.types, cd.name, tid)
 				if simd_done[i] {
 					continue
 				}
-				eff_sd, eff_ok := simd_effective_type_expr(&sd, &when_env)
+				eff_sd, eff_ok := simd_effective_type_expr(&sd, &when_env, nil)
 				if !eff_ok {
 					continue
 				}
@@ -27356,7 +27438,7 @@ types.add_alias(&program.types, cd.name, tid)
 				continue
 			}
 			if !simd_done[i] {
-				eff_sd, eff_ok := simd_effective_type_expr(&sd, &when_env)
+				eff_sd, eff_ok := simd_effective_type_expr(&sd, &when_env, nil)
 				if !eff_ok {
 					valid = false
 					continue
@@ -27759,9 +27841,19 @@ types.add_alias(&program.types, cd.name, tid)
 			append(&const_env.when_nested_groups[found_grp].candidates, entry_ng.decl)
 		}
 	}
-	nested_plain_entries, when_group_index := build_nested_indexes(&const_env)
+	nested_plain_entries, when_group_index, nested_base_index := build_nested_indexes(&const_env)
 	defer delete(nested_plain_entries)
 	defer delete(when_group_index)
+	defer delete(nested_base_index)
+	nested_simd_types: [dynamic]^ast.Simd_Decl
+	nested_distincts: [dynamic]^ast.Distinct_Decl
+	nested_bit_sets: [dynamic]^ast.Bit_Set_Decl
+	collect_nested_type_decls(file, &nested_simd_types, &nested_distincts, &nested_bit_sets)
+	defer {
+		delete(nested_simd_types)
+		delete(nested_distincts)
+		delete(nested_bit_sets)
+	}
 
 	{
 		const_env.allow_proc_calls = true
@@ -27990,7 +28082,7 @@ types.add_alias(&program.types, cd.name, tid)
 		proc_index_of_apd[i] = -1
 	}
 	has_main := false
-	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index}
+	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets}
 	is_template := make([]bool, len(file.procs))
 	defer delete(is_template)
 	for &apd, apd_index in file.procs {
@@ -28886,7 +28978,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets}
 	c.group_by_name = make(map[string]int)
 	c.group_by_base = make(map[string]int)
 	for &g_ix, gi_ix in proc_groups {
@@ -29212,6 +29304,8 @@ types.add_alias(&program.types, cd.name, tid)
 	if c.template_by_base != nil { delete(c.template_by_base) }
 	if c.group_by_name != nil { delete(c.group_by_name) }
 	if c.group_by_base != nil { delete(c.group_by_base) }
+	if c.inst_index != nil { delete(c.inst_index) }
+	delete(c.inst_key)
 	if tmp_c.template_index != nil { delete(tmp_c.template_index) }
 	if tmp_c.template_by_base != nil { delete(tmp_c.template_by_base) }
 	if !valid {
@@ -29289,9 +29383,19 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 	s.const_env.program = &s.program
 	s.const_env.enums = &s.enum_infos
 	c: Checker
-	nested_plain_entries, when_group_index := build_nested_indexes(&s.const_env)
+	nested_plain_entries, when_group_index, nested_base_index := build_nested_indexes(&s.const_env)
 	defer delete(nested_plain_entries)
 	defer delete(when_group_index)
+	defer delete(nested_base_index)
+	nested_simd_types: [dynamic]^ast.Simd_Decl
+	nested_distincts: [dynamic]^ast.Distinct_Decl
+	nested_bit_sets: [dynamic]^ast.Bit_Set_Decl
+	collect_nested_type_decls(s.file, &nested_simd_types, &nested_distincts, &nested_bit_sets)
+	defer {
+		delete(nested_simd_types)
+		delete(nested_distincts)
+		delete(nested_bit_sets)
+	}
 	c = Checker{
 		program = &s.program,
 		const_env = &s.const_env,
@@ -29305,12 +29409,18 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		ast_file = s.file,
 		nested_plain_entries = nested_plain_entries[:],
 		when_group_index = when_group_index,
+		nested_base_index = nested_base_index,
+		nested_simd_types = nested_simd_types,
+		nested_distincts = nested_distincts,
+		nested_bit_sets = nested_bit_sets,
 	}
 	defer {
 		if c.template_index != nil { delete(c.template_index) }
 		if c.template_by_base != nil { delete(c.template_by_base) }
 		if c.group_by_name != nil { delete(c.group_by_name) }
 		if c.group_by_base != nil { delete(c.group_by_base) }
+		if c.inst_index != nil { delete(c.inst_index) }
+		delete(c.inst_key)
 		delete(c.alias_templates)
 	}
 	c.group_by_name = make(map[string]int)
