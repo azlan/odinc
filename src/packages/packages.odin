@@ -2632,7 +2632,7 @@ target_is_empty :: proc(target: ^Package) -> bool {
 }
 
 @(private)
-rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^File_Loc) {
+rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^File_Loc) #no_bounds_check {
 	if e == nil {
 		return
 	}
