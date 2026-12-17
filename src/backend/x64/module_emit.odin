@@ -10237,6 +10237,16 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 			emit_jcc(p, .NE, append_error_label)
 			mov_r64_m64(e, .RAX, .RBP, -i32(res_rsz))
 			mov_m64_r64(e, .RBP, -i32(buf_temp), .RAX)
+			test_r64_r64(e, .RAX, .RAX)
+			got_rsz_buf_l := new_label(p)
+			emit_jcc(p, .NE, got_rsz_buf_l)
+			mov_r64_m64(e, .RCX, .RBP, -i32(size_temp))
+			test_r64_r64(e, .RCX, .RCX)
+			emit_jcc(p, .E, got_rsz_buf_l)
+			mov_r64_imm64(e, .RAX, 1) // Allocator_Error.Out_Of_Memory
+			emit_store_value_at_rbp(p, err_type_ap, -i32(err_temp))
+			emit_jmp(p, append_error_label)
+			bind_label(p, got_rsz_buf_l)
 			emit_jmp(p, resize_done_l)
 		}
 		bind_label(p, alloc_path_l)
@@ -10249,6 +10259,17 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 			emit_jcc(p, .NE, append_error_label)
 			mov_r64_m64(e, .RAX, .RBP, -i32(res_new))
 			mov_m64_r64(e, .RBP, -i32(buf_temp), .RAX)
+			// nil data with no error but non-zero size => Out_Of_Memory (e.g. mem.nil_allocator).
+			test_r64_r64(e, .RAX, .RAX)
+			got_buf_l := new_label(p)
+			emit_jcc(p, .NE, got_buf_l)
+			mov_r64_m64(e, .RCX, .RBP, -i32(size_temp))
+			test_r64_r64(e, .RCX, .RCX)
+			emit_jcc(p, .E, got_buf_l)
+			mov_r64_imm64(e, .RAX, 1) // Allocator_Error.Out_Of_Memory
+			emit_store_value_at_rbp(p, err_type_ap, -i32(err_temp))
+			emit_jmp(p, append_error_label)
+			bind_label(p, got_buf_l)
 		}
 		// Copy the old elements into the new buffer.
 		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
