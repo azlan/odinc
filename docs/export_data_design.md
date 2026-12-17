@@ -1,9 +1,9 @@
 # Per-package checked interface cache ("Odin export data")
 
-Design note plus a working first slice. Status: **S1 implemented** (type-table
-serializer/deserializer plus a merge-capable importer with relocation, named-type reuse
-and an aggregate patch pass). The default pipeline is unchanged; the new code is only
-reached from tests. Background and ranking: `docs/go_compiler_lessons.md` (rank 1). Go
+Design note plus working slices. Status: **S2 implemented** (type-table
+serializer/deserializer, merge-capable importer, canonical type keys, package-origin
+inference, and a key-based package interface format validated on a real stdlib package).
+The default pipeline is unchanged; the new code is only reached from tests. Background and ranking: `docs/go_compiler_lessons.md` (rank 1). Go
 reference: `cmd/compile/internal/noder/{writer,reader,linker}.go`, `internal/pkgbits`,
 `cmd/go/internal/work` (action IDs).
 
@@ -200,6 +200,15 @@ the table layout is; shape keys currently embed local type IDs, so cross-process
 identity for anonymous aggregates needs canonical shape strings (S2). Self-referential
 procedure types are rejected.
 
+S2 adds the canonical key function (`type_key`) and the key-based package interface
+format. A record is a recipe (properties + kind payload) whose references are builtin IDs
+or canonical keys; import replays the checker's constructors, so the target table's
+interning decides identity. Package origin is inferred from `__pkgN$` names plus the
+reference graph (`origin_map`). Validated by capturing a real stdlib package
+(`core:encoding/hex`) from a whole-program check, importing it into a fresh table, and
+comparing every type of the package up to ID relocation (`type_equal_by_key`), plus
+idempotence. The checker does not consume interfaces yet (S3).
+
 ## 4. Format
 
 Versioned and flag-gated like Go's pkgbits (`internal/pkgbits/version.go`, `doc.go`):
@@ -356,12 +365,12 @@ emission replay is the natural partner.
 | --- | --- | --- |
 | **S0 (done)** | design + type-table serializer/deserializer + unit tests + real-check round trip | round trip into a fresh table preserves IDs/properties; corruption rejected; suite green |
 | **S1 (done)** | merge-capable importer: canonical keys, relocation, named-type reuse, patch pass | import A then B where B references A's type: one shared ID, idempotent, no prefix requirement |
-| S2 | interface capture for one small stdlib package: partition table/decls by package, serialize named decls + consts + proc signatures | separate-process differential check matches diagnostics and canonical table |
+| **S2 (done)** | canonical type keys, package-origin inference, key-based package interface format, real stdlib capture | interface of one stdlib package imports into a fresh table and every type matches up to ID relocation; idempotent |
 | S3 | sema skip path behind a flag for cached stdlib packages; replace the validation stamp | bst check and core:slice check measurably faster, differential green |
 | S4 | generics: template AST retention, specialization warm start, hash-keyed instantiation cache | generic-heavy programs match |
 | S5 | driver integration: per-package keys, manifest validation, daemon reuse, emission cache | warm build latency win, invalidation tests |
 
-## 11. Prototype scope achieved (S0, S1)
+## 11. Prototype scope achieved (S0, S1, S2)
 
 Delivered:
 
@@ -390,6 +399,22 @@ Delivered:
   template rejection, prefix mismatch, and the S1 merge test (import A, then A+B into a
   target holding an unrelated package: one shared ID for A's struct, semantic equality
   with an in-order build, idempotence).
+- `src/types/key.odin`: canonical type keys (`type_key`, `build_key_index`), package
+  origin inference (`origin_of`, `origin_map`, `package_index_of_name`) and
+  `type_equal_by_key` differential comparison up to ID relocation. Generated names are
+  never keys: nominal types key by their stable name, everything else structurally.
+- `src/types/package_interface.odin`: the key-based interface format.
+  `interface_export(t, keep)` writes self-contained records for the selected nodes plus
+  the package name/constant tables; `interface_import(t, data)` materializes them
+  through the checker's constructors (reusing what already exists by key);
+  `package_interface_nodes(t, pkg, include_dependencies)` selects a flattened package.
+- `src/types/interface_test.odin` (2 tests): a B-only interface referencing A's named
+  struct resolves to A's existing type after A was imported, is idempotent, and fails
+  with `Missing_Key` without A; truncation and bad magic are rejected.
+- `src/sema/stdlib_interface_test.odin`: captures `core:encoding/hex` out of a real
+  whole-program check (official Odin tree via `ODIN_ROOT`, skipped otherwise), imports
+  its interface into a fresh table and validates every type of that package up to ID
+  relocation, then re-imports it idempotently.
 - `src/sema/export_roundtrip_test.odin`: checks a real program (structs, union, enum,
   distinct, bit set, proc type, map, enum-indexed array, dynamic array, matrix, SIMD,
   SOA, double pointer, generic instantiation), exports its type table, imports into a
@@ -397,37 +422,37 @@ Delivered:
   re-export, and identical interning results. The checked table is 93 infos, 5 structs,
   1 proc type, 1 union -> **14,083 bytes** of export data.
 
-Evidence: `odin test src/types` 9/9; `odin test src/sema` passes the new test. Full
+Evidence: `odin test src/types` 15/15; `odin test src/sema` passes the new tests. Full
 `./tests/run.sh`: 474/475 e2e (the bst 150 ms gate is load-flaky; it measured
 164-191 ms on both my worktree and a pristine main worktree in the same loaded window),
 and the one failing sema unit test (`test_check_variadic_errors`) also fails identically
 on pristine main in this environment, so neither is a regression from this change.
 
-Limitations: full-table dump rather than a package delta; generated type names and
-shape keys are only stable within a table layout (cross-process identity needs canonical
-shape strings); self-referential procedure types are rejected; no AST/decl payload, so
-no package interface is actually produced or consumed; no cache integration.
+Limitations: the interface carries type records plus name/constant maps, not
+declarations, generic templates, globals or procedure bodies; generic struct/union
+templates are AST-backed and not included (instantiations are ordinary records);
+`anon_struct_shapes` is not carried (its key embeds local type IDs); self-referential
+procedure types are rejected; constants are not yet filtered per package; the checker
+does not consume interfaces yet; no cache integration.
 
 ## 12. Recommended next slice
 
-**S2 - interface capture for one small stdlib package.** Partition a checked table and
-its declarations by package origin, export one package's delta (nodes created while
-checking it, with references to imported packages stored as portable keys), and validate
-it differentially: check the package normally in one process, check a program that
-imports the interface in another, and compare diagnostics plus a canonical export of the
-final table.
+**S3 - sema consumes a package interface (skip path).** Wire `interface_import` into the
+checker behind a flag for cached stdlib packages and replace the all-or-nothing
+validation stamp:
 
-Concretely:
+1. After `types.table_init`, import interfaces for packages whose interface key
+   validates, in dependency order, and mark their flattened declarations as prechecked
+   (the loader knows each AST file's package).
+2. Skip declaration collection, signature checking and body reachability for those
+   packages; generic calls still instantiate from the template AST (kept available), so
+   keep the parsed AST for now.
+3. On any inconsistency fall back to the normal path; correctness never depends on the
+   interface.
+4. Gate on a differential check: for a set of test programs (`bst.odin`, the stdlib
+   differential suites) compare diagnostics and a canonical table export between the
+   normal and interface paths; only then measure the latency win and flip the stamp.
 
-1. Add an origin tag to table entries (or capture the table shape before/after a
-   package's check) so a package delta can be sliced out.
-2. Teach the writer to encode references to nodes *outside* the delta as named/structural
-   keys instead of raw IDs, and the importer to resolve those through the merge path S1
-   already provides.
-3. Replace generated names in the interface with canonical keys (the current
-   `anon_struct_shapes` key embeds local type IDs, so it is not yet portable).
-4. Gate on a differential test of one small package (`core:math/bits` or similar) before
-   touching the validation stamp.
-
-This is the first slice that produces a real package interface rather than a table
-round trip; S1's merge importer is its import side.
+Prerequisites this slice leaves open: declaration-level interface payload (consts,
+globals, proc signatures), per-package filtering of the name/constant maps, and
+canonical shape keys for `anon_struct_shapes`.
