@@ -6762,6 +6762,23 @@ main :: proc() {
 	fmt.println(h == 1)
 }'
 
+# Regression: conj over arrays and matrices conjugates each complex or
+# quaternion element (used by linalg.hermitian_adjoint).
+build_and_run_output conj_aggregate_elements 0 $'matrix[1-2i, 3+4i]\nmatrix[1-2i, 3+4i; -5-6i, 7+8i]\n[1-2i, -3+4i, 0-5i]\n[1-2i-3j-4k, -1-5i-0j+2k]' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	c := matrix[1, 2]complex64{1 + 2i, 3 - 4i}
+	fmt.println(conj(c))
+	d := matrix[2, 2]complex128{complex(1, 2), complex(3, -4), complex(-5, 6), complex(7, -8)}
+	fmt.println(conj(d))
+	a := [3]complex64{1 + 2i, complex(-3, -4), 5i}
+	fmt.println(conj(a))
+	q := [2]quaternion128{quaternion(w=1, x=2, y=3, z=4), quaternion(w=-1, x=5, y=0, z=-2)}
+	fmt.println(conj(q))
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="

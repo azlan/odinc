@@ -6285,6 +6285,56 @@ emit_f16_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, size, elem_s
 	}
 }
 
+// Negate the sign bit of a 2/4/8-byte float component at base+off.
+@(private)
+emit_flip_sign_bit :: proc(e: ^Emitter, base: Reg, off: i32, comp_size: int) {
+	switch comp_size {
+	case 2:
+		movzx_r64_m16(e, .RCX, base, off)
+		mov_r32_imm32(e, .RDX, 0x8000)
+		xor_r64_r64(e, .RCX, .RDX)
+		mov_m16_r64(e, base, off, .RCX)
+	case 4:
+		mov_r32_m32(e, .RCX, base, off)
+		mov_r32_imm32(e, .RDX, 0x80000000)
+		xor_r32_r32(e, .RCX, .RDX)
+		mov_m32_r64(e, base, off, .RCX)
+	case 8:
+		mov_r64_m64(e, .RCX, base, off)
+		mov_r64_imm64(e, .RDX, 0x8000000000000000)
+		xor_r64_r64(e, .RCX, .RDX)
+		mov_m64_r64(e, base, off, .RCX)
+	case:
+	}
+}
+
+// Conjugate every complex/quaternion leaf stored under base+off.
+@(private)
+emit_conj_parts :: proc(p: ^Proc_Builder, base: Reg, off: i32, type_id: types.ID) {
+	tt := &p.m.program.types
+	t := strip_distinct_mat(tt, type_id)
+	#partial switch types.kind_of(tt, t) {
+	case .Complex64, .Complex128:
+		comp := types.size_of(tt, types.elem_of(tt, t))
+		emit_flip_sign_bit(&p.m.e, base, off + i32(comp), comp)
+	case .Quaternion64, .Quaternion128, .Quaternion256:
+		comp := types.size_of(tt, types.elem_of(tt, t))
+		for part in 0 ..< 3 {
+			emit_flip_sign_bit(&p.m.e, base, off + i32(part * comp), comp)
+		}
+	case .Array, .Matrix, .Simd:
+		info := types.info_of(tt, t)
+		esize := types.size_of(tt, info.elem)
+		if esize > 0 {
+			count := types.size_of(tt, t) / esize
+			for i in 0 ..< count {
+				emit_conj_parts(p, base, off + i32(i * esize), info.elem)
+			}
+		}
+	case:
+	}
+}
+
 // Lane-wise elementwise arithmetic over two array buffers (also used
 // for compound assignment in place).
 @(private)
@@ -13045,6 +13095,18 @@ case .Complex_Construct:
 	case .Unary:
 		emit_expr(p, expr.left)
 		switch expr.unary_op {
+		case .Conj:
+			// Conjugate an aggregate (array/matrix of complex or quaternion
+			// elements): copy it, then negate the sign bit of every imaginary
+			// component. Complex stores [re, im]; quaternions store
+			// [i, j, k, real].
+			tt_cj := &p.m.program.types
+			size_cj := types.size_of(tt_cj, expr.type)
+			temp_cj := alloc_temp(p, size_cj)
+			lea_r64_m64(e, .RCX, .RBP, -i32(temp_cj))
+			emit_copy_bytes(e, size_cj)
+			emit_conj_parts(p, .RBP, -i32(temp_cj), expr.type)
+			lea_r64_m64(e, .RAX, .RBP, -i32(temp_cj))
 		case .Complement:
 			if types.is_simd(&p.m.program.types, expr.type) || types.kind_of(&p.m.program.types, expr.type) == .Array {
 				tt := &p.m.program.types

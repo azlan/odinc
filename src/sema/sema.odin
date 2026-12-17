@@ -20870,6 +20870,29 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				deref_arg.type = types.elem_of(&c.program.types, arg.type)
 				arg = deref_arg
 			}
+			arg_base_cj := strip_distinct_id(&c.program.types, arg.type)
+			arg_kind_cj := types.kind_of(&c.program.types, arg_base_cj)
+			if arg_kind_cj == .Array || arg_kind_cj == .Matrix || arg_kind_cj == .Simd {
+				// Arrays and matrices of complex/quaternion elements are
+				// conjugated element-wise by the backend.
+				core_cj := arg_base_cj
+				for {
+					k_cj := types.kind_of(&c.program.types, core_cj)
+					if k_cj != .Array && k_cj != .Matrix && k_cj != .Simd { break }
+					core_cj = types.elem_of(&c.program.types, core_cj)
+				}
+				if types.is_complex(&c.program.types, core_cj) || types.is_quaternion(&c.program.types, core_cj) {
+					out_cj := new_expr(c)
+					out_cj.kind = .Unary
+					out_cj.unary_op = .Conj
+					out_cj.pos = e.pos
+					out_cj.left = arg
+					out_cj.type = arg.type
+					return out_cj
+				}
+				diag.add(c.diags, e.pos, "'conj' requires a complex or quaternion argument, got %s", type_name(&c.program.types, arg.type))
+				return nil
+			}
 			ncomp_cj := 0
 			if types.is_complex(&c.program.types, arg.type) {
 				ncomp_cj = 2
