@@ -2,6 +2,7 @@ package driver
 
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:time"
 import "base:runtime"
@@ -16,6 +17,7 @@ import "../ast"
 import "../sema"
 import "../packages"
 import "../checked"
+import "../types"
 import ir "../ir"
 import x64 "../backend/x64"
 import linker "../linker"
@@ -153,8 +155,74 @@ find_interpreter :: proc() -> string {
 }
 
 
+// dump_program writes a canonical text summary of a checked program (types by
+// canonical key, procedures, globals) for differential runs. Debug aid only:
+// enabled by ODINC_DUMP_PROGRAM=<path>.
+@(private)
+dump_program :: proc(path: string, program: ^checked.Program) {
+	b: strings.Builder
+	strings.builder_init(&b)
+	defer strings.builder_destroy(&b)
+
+	keys := make([dynamic]string, 0, len(program.types.infos))
+	defer delete(keys)
+	for id in 0 ..< len(program.types.infos) {
+		append(&keys, types.type_key(&program.types, types.ID(id)))
+	}
+	slice.sort(keys[:])
+	for k in keys {
+		fmt.sbprintf(&b, "type %s\n", k)
+	}
+
+	proc_names := make([dynamic]string, 0, len(program.procs))
+	defer delete(proc_names)
+	for &p in program.procs {
+		append(&proc_names, p.name)
+	}
+	slice.sort(proc_names[:])
+	for name in proc_names {
+		for &p in program.procs {
+			if p.name != name { continue }
+			fmt.sbprintf(&b, "proc %s foreign=%v ctx=%v ret=%s", name, p.is_foreign, p.has_context, types.type_key(&program.types, p.return_type))
+			for l in p.locals {
+				fmt.sbprintf(&b, " local %s:%s", l.name, types.type_key(&program.types, l.type))
+			}
+			for r in p.returns {
+				fmt.sbprintf(&b, " ret %s:%s", r.name, types.type_key(&program.types, r.type))
+			}
+			fmt.sbprintf(&b, "\n")
+			break
+		}
+	}
+
+	global_names := make([dynamic]string, 0, len(program.globals))
+	defer delete(global_names)
+	for &g in program.globals {
+		append(&global_names, g.name)
+	}
+	slice.sort(global_names[:])
+	for name in global_names {
+		for &g in program.globals {
+			if g.name != name { continue }
+			fmt.sbprintf(&b, "global %s type=%s int=%d bool=%v zero=%v const=%v foreign=%v\n", name, types.type_key(&program.types, g.type), g.int_value, g.bool_value, g.zero_initialized, g.is_const, g.is_foreign)
+			break
+		}
+	}
+	_ = os.write_entire_file(path, transmute([]u8)strings.to_string(b))
+}
+
+// Check_Attempt is the outcome of one check attempt: succeed, give up, or
+// retry with all packages parsed (the interface-only path was not sufficient).
+@(private)
+Check_Attempt :: enum {
+	Ok,
+	Retry,
+	Failed,
+}
+
 // check_file runs lexing, parsing, package loading, and semantic checking
-// without generating code or linking.
+// without generating code or linking. When the interface cache prunes package
+// sources, a failed or incomplete interface falls back to one full re-check.
 check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	sema.set_test_mode(false)
 	t_all := time.tick_now()
@@ -171,58 +239,113 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	src.file_init(&file, src_path, text)
 	defer src.file_destroy(&file)
 
-	diags: diag.List
-	defer diag.destroy(&diags)
-
 	// parser2 over lexer2 does not consume the production lexer's token
 	// stream; skip that pass entirely instead of lexing the file twice.
 	tokens: []lexer.Token
 	if parser_choice != .Parser2 || parser2_legacy_lexer {
-		tokens = lexer.lex_all(&file, &diags)
+		lex_diags: diag.List
+		tokens = lexer.lex_all(&file, &lex_diags)
+		if len(lex_diags.items) > 0 {
+			report_diagnostics(&file, &lex_diags)
+			diag.destroy(&lex_diags)
+			delete(tokens)
+			return false
+		}
+		diag.destroy(&lex_diags)
 	}
 	defer delete(tokens)
-	if len(diags.items) > 0 {
-		report_diagnostics(&file, &diags)
-		return false
-	}
 
-	t_parse0 := time.tick_now()
-	ast_file, parsed := parse_main_file(&file, tokens, &diags)
-	if show_timings {
-		fmt.eprintfln("timings: parse (%s) %.1f ms", parser_choice_name(), time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
-	}
-	if !parsed {
-		report_diagnostics(&file, &diags)
-		if len(diags.items) == 0 {
-			fmt.eprintln("odinc: parse failed without a diagnostic")
+	force_full := false
+	for _ in 0 ..< 2 {
+		diags: diag.List
+		t_parse0 := time.tick_now()
+		ast_file, parsed := parse_main_file(&file, tokens, &diags)
+		if show_timings {
+			fmt.eprintfln("timings: parse (%s) %.1f ms", parser_choice_name(), time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
 		}
-		return false
+		if !parsed {
+			report_diagnostics(&file, &diags)
+			if len(diags.items) == 0 {
+				fmt.eprintln("odinc: parse failed without a diagnostic")
+			}
+			diag.destroy(&diags)
+			return false
+		}
+		res := check_file_attempt(src_path, ast_file, &file, &diags, show_timings, force_full)
+		switch res {
+		case .Ok:
+			diag.destroy(&diags)
+			return true
+		case .Retry:
+			diag.destroy(&diags)
+			force_full = true
+		case .Failed:
+			report_diagnostics(&file, &diags)
+			if len(diags.items) == 0 {
+				fmt.eprintln("odinc: semantic check failed without a diagnostic")
+			}
+			diag.destroy(&diags)
+			return false
+		}
 	}
+	return false
+}
 
+@(private)
+check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.File, diags: ^diag.List, show_timings: bool, force_full: bool) -> Check_Attempt {
 	cache_on := !cache_disabled()
+	interfaces_on := cache_on && interface_cache_enabled()
+
+	// Package pruning: a package whose manifest validates is served from its
+	// interface and its files are never read. force_full disables it for the
+	// retry after an insufficient interface.
+	pruner_state: Interface_Pruner
+	pruner: packages.Package_Pruner
+	if interfaces_on && !force_full {
+		pruner_state.dir = cache_dir()
+		pruner_state.compiler_fp = compiler_fingerprint()
+		pruner = packages.Package_Pruner{user_data = &pruner_state, try_prune = interface_prune_try}
+	}
+	defer interface_pruner_destroy(&pruner_state)
+
 	imports_fp := packages.Fingerprint{}
 	fp_ptr: ^packages.Fingerprint = nil
 	if cache_on {
 		fp_ptr = &imports_fp
 	}
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, packages.Fingerprint_Precheck{}, packages.Fingerprint{}, fp_ptr)
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, diags, show_timings, packages.Fingerprint_Precheck{}, packages.Fingerprint{}, fp_ptr, nil, nil, pruner)
 	if !loaded_ok {
-		report_diagnostics(&file, &diags)
-		if len(diags.items) == 0 {
-			fmt.eprintln("odinc: package loading failed without a diagnostic")
-		}
-		return false
+		return .Failed
 	}
 
 	// Package interfaces (off by default). Interfaces are pure cache: a miss
 	// or any inconsistency leaves the normal path in charge.
-	interfaces_on := cache_on && interface_cache_enabled()
 	iface_load: Interface_Load
 	iface_ptr: ^sema.Package_Interfaces
+	has_skips := false
 	if interfaces_on {
 		t_il0 := time.tick_now()
 		iface_keys := interface_keys(&loaded, compiler_fingerprint())
 		iface_load = interface_load(iface_keys)
+		iface_load.interfaces.skipped = make(map[int]bool)
+		for p, i in loaded.packages {
+			if p.skipped {
+				iface_load.interfaces.skipped[i] = true
+				has_skips = true
+			}
+		}
+		if has_skips {
+			// Every pruned package must have its interface; a missing blob
+			// (cache trimmed, dependency changed) means the retry.
+			for i in 0 ..< len(iface_load.keys) {
+				if !iface_load.interfaces.skipped[i] {
+					continue
+				}
+				if _, hit := iface_load.interfaces.by_package[i]; !hit {
+					return .Retry
+				}
+			}
+		}
 		iface_ptr = &iface_load.interfaces
 		if show_timings {
 			fmt.eprintfln("timings: interface load %.1f ms (%d hit)", time.duration_milliseconds(time.tick_diff(t_il0, time.tick_now())), iface_load.hits)
@@ -240,7 +363,20 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	validation_path := ""
 	if cache_on {
 		compiler_fp := compiler_fingerprint()
-		validation_key := packages.combine_fingerprints(compiler_fp, loaded.imports_fp)
+		// Key the validation stamp on the per-package identity, not the raw
+		// import fingerprint: a package served from its interface contributes
+		// its stored content fingerprint, so pruned and parsed runs share the
+		// same stamp.
+		imports_identity := packages.fingerprint_new()
+		for p, i in loaded.packages {
+			if i == 0 {
+				continue
+			}
+			packages.fingerprint_add_u64(&imports_identity, u64(i))
+			packages.fingerprint_add_u64(&imports_identity, p.fp.a)
+			packages.fingerprint_add_u64(&imports_identity, p.fp.b)
+		}
+		validation_key := packages.combine_fingerprints(compiler_fp, imports_identity)
 		validation_path = keyed_path(cache_dir(), validation_key, ".val")
 		if data, read_err := os.read_entire_file(validation_path, context.allocator); read_err == nil {
 			prefix := "odinc-check-v1\n"
@@ -271,19 +407,39 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 		skip_stdlib_bodies = false
 	}
 
-	program, checked_ok := sema.check(ast_file, &diags, true, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib, iface_ptr)
-	if interfaces_on && checked_ok {
+	program, checked_ok := sema.check(ast_file, diags, true, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib, iface_ptr)
+	if !checked_ok {
+		// A failure with pruned packages may be the missing interface data
+		// (abandoned import, uncovered declaration): retry with source.
+		if has_skips {
+			return .Retry
+		}
+		return .Failed
+	}
+	if has_skips && (iface_load.interfaces.abandoned || iface_load.interfaces.incomplete) {
+		return .Retry
+	}
+	if interfaces_on {
 		saved := interface_save(iface_load.keys, &program)
 		if show_timings {
 			fmt.eprintfln("timings: interface cache %d hit, %d saved", iface_load.hits, saved)
 		}
-	}
-	if !checked_ok {
-		report_diagnostics(&file, &diags)
-		if len(diags.items) == 0 {
-			fmt.eprintln("odinc: semantic check failed without a diagnostic")
+		// Manifests make the blobs usable at discovery time. Only packages
+		// whose interface is complete enough to replace their AST get one.
+		if program.iface_skippable != nil {
+			for i in 1 ..< len(loaded.packages) {
+				if !program.iface_skippable[i] {
+					continue
+				}
+				ipath := iface_path(cache_dir(), iface_load.keys[i])
+				exists := os.exists(ipath)
+				delete(ipath)
+				if !exists {
+					continue
+				}
+				interface_manifest_write(cache_dir(), compiler_fingerprint(), i, &loaded.packages[i])
+			}
 		}
-		return false
 	}
 	if cache_on {
 		changed := !validation_loaded
@@ -313,7 +469,10 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 			delete(buf)
 		}
 	}
-	return true
+	if dump_path, dump_ok := os.lookup_env("ODINC_DUMP_PROGRAM", context.allocator); dump_ok && dump_path != "" {
+		dump_program(dump_path, &program)
+	}
+	return .Ok
 }
 
 @(private)
