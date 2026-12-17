@@ -463,8 +463,17 @@ table_destroy :: proc(t: ^Table) {
 	t^ = Table{}
 }
 
+@(private)
+info_of_out_of_range :: #force_no_inline proc(id: ID, count: int) -> ! {
+	panic("type id out of range")
+}
+
 info_of :: #force_inline proc(t: ^Table, id: ID) -> ^Info #no_bounds_check {
-	assert(id >= 0 && id < ID(len(t.infos)))
+	// Same check as an assert, but the failure path is out of line: the hot
+	// path is one unsigned compare instead of a call to runtime.assert.
+	if uint(id) >= uint(len(t.infos)) {
+		info_of_out_of_range(id, len(t.infos))
+	}
 	return &t.infos[id]
 }
 
