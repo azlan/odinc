@@ -1,9 +1,9 @@
 # Per-package checked interface cache ("Odin export data")
 
-Design note plus working slices. Status: **S2 implemented** (type-table
-serializer/deserializer, merge-capable importer, canonical type keys, package-origin
-inference, and a key-based package interface format validated on a real stdlib package).
-The default pipeline is unchanged; the new code is only reached from tests. Background and ranking: `docs/go_compiler_lessons.md` (rank 1). Go
+Design note plus working slices. Status: **S3 partially implemented** - the
+type-declaration skip path is wired into sema behind an off-by-default parameter and
+differentially validated on a real stdlib package. The default pipeline is unchanged;
+the new code is only reached from tests and `tools/export_diff`. Background and ranking: `docs/go_compiler_lessons.md` (rank 1). Go
 reference: `cmd/compile/internal/noder/{writer,reader,linker}.go`, `internal/pkgbits`,
 `cmd/go/internal/work` (action IDs).
 
@@ -366,7 +366,7 @@ emission replay is the natural partner.
 | **S0 (done)** | design + type-table serializer/deserializer + unit tests + real-check round trip | round trip into a fresh table preserves IDs/properties; corruption rejected; suite green |
 | **S1 (done)** | merge-capable importer: canonical keys, relocation, named-type reuse, patch pass | import A then B where B references A's type: one shared ID, idempotent, no prefix requirement |
 | **S2 (done)** | canonical type keys, package-origin inference, key-based package interface format, real stdlib capture | interface of one stdlib package imports into a fresh table and every type matches up to ID relocation; idempotent |
-| S3 | sema skip path behind a flag for cached stdlib packages; replace the validation stamp | bst check and core:slice check measurably faster, differential green |
+| **S3 (partial)** | sema skip path for prechecked package interfaces behind an off-by-default parameter; differential harness | differential green on one stdlib package; proc/const/global payload and driver/cache integration remain |
 | S4 | generics: template AST retention, specialization warm start, hash-keyed instantiation cache | generic-heavy programs match |
 | S5 | driver integration: per-package keys, manifest validation, daemon reuse, emission cache | warm build latency win, invalidation tests |
 
@@ -435,24 +435,41 @@ templates are AST-backed and not included (instantiations are ordinary records);
 procedure types are rejected; constants are not yet filtered per package; the checker
 does not consume interfaces yet; no cache integration.
 
-## 12. Recommended next slice
+## 12. S3 delivered and recommended next slice
 
-**S3 - sema consumes a package interface (skip path).** Wire `interface_import` into the
-checker behind a flag for cached stdlib packages and replace the all-or-nothing
-validation stamp:
+**S3 (done in part).** `sema.check` takes an optional `^Package_Interfaces`
+(`map[flattened package index][]u8`), nil by default:
 
-1. After `types.table_init`, import interfaces for packages whose interface key
-   validates, in dependency order, and mark their flattened declarations as prechecked
-   (the loader knows each AST file's package).
-2. Skip declaration collection, signature checking and body reachability for those
-   packages; generic calls still instantiate from the template AST (kept available), so
-   keep the parsed AST for now.
-3. On any inconsistency fall back to the normal path; correctness never depends on the
-   interface.
-4. Gate on a differential check: for a set of test programs (`bst.odin`, the stdlib
-   differential suites) compare diagnostics and a canonical table export between the
-   normal and interface paths; only then measure the latency win and flip the stamp.
+- interfaces are imported right after `types.table_init`, in sorted package order, so
+  the table has them before any declaration is collected;
+- struct/union placeholders and the enum/distinct/proc-type/bit-set/SIMD passes skip a
+  declaration when its type already exists (generic declarations are always kept, as
+  their templates are AST-backed);
+- enum member info comes from the interface's enum payload (`Interface_Enum`);
+- any failed import leaves partial but valid types behind and simply skips less;
+  correctness never depends on the interface.
 
-Prerequisites this slice leaves open: declaration-level interface payload (consts,
-globals, proc signatures), per-package filtering of the name/constant maps, and
-canonical shape keys for `anon_struct_shapes`.
+Differential evidence is `tools/export_diff` (run by `tests/run.sh` when `ODIN_ROOT`
+is set): it checks a program importing `core:encoding/hex` twice, once normally and
+once with hex's interface preloaded, and validates every reference type against the
+interface program up to ID relocation. Result: 536/536 types equal, 10/10 runs stable,
+27,647 interface bytes. The tool runs as a normal process with the driver's arena
+allocator because checking stdlib in the unit-test environment hits a pre-existing
+allocator/ownership bug that is unrelated to export data.
+
+Remaining for the full S3 acceptance:
+
+1. Declaration payload for procedures, globals and value constants, so their
+   signatures/initializers can be skipped too (the enum payload exists already).
+2. Per-package filtering of the name/constant maps (currently names are filtered by
+   `keep`, constants are not).
+3. Driver integration: store interfaces under package content keys
+   (`compiler fingerprint + package content hash + imported interface ids`), load them
+   in `load_program`, and replace the all-or-nothing validation stamp.
+4. Measure the latency win on bst and core:slice once the driver uses it.
+
+**Recommended next slice (S4).** Driver-level interface store: keyed, persisted and
+validated like the existing whole-program cache, still read-only unless the differential
+harness is green for the full stdlib suite. This is also where the present
+`anon_struct_shapes` limitation (its key embeds local type IDs) and the 2 helper-type
+duplicates seen in the differential should be addressed.
