@@ -18,6 +18,29 @@ List :: struct {
 }
 
 add :: proc(list: ^List, pos: int, format: string, args: ..any) {
+	// Fast paths for the common message shapes: formatting machinery costs
+	// thousands of instructions per call and most diagnostics are a literal
+	// or a single string argument.
+	if len(args) == 0 {
+		if strings.index_byte(format, '%') < 0 {
+			append(&list.items, Item{pos = pos, message = strings.clone(format, context.allocator)})
+			return
+		}
+	} else if len(args) == 1 {
+		if s, ok := args[0].(string); ok {
+			verb := strings.index(format, "%s")
+			if verb >= 0 && strings.index_byte(format[verb + 2:], '%') < 0 {
+				prefix := format[:verb]
+				suffix := format[verb + 2:]
+				buf := make([]u8, len(prefix) + len(s) + len(suffix), context.allocator)
+				copy(buf, prefix)
+				copy(buf[len(prefix):], s)
+				copy(buf[len(prefix) + len(s):], suffix)
+				append(&list.items, Item{pos = pos, message = string(buf)})
+				return
+			}
+		}
+	}
 	append(&list.items, Item{pos = pos, message = fmt.aprintf(format, ..args)})
 }
 

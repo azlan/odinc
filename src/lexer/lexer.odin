@@ -240,7 +240,9 @@ Lexer :: struct {
 lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_check {
 	l := Lexer{file = file, diags = diags, line = 1}
 	text_len := len(file.text)
-	cap := text_len / 4 + 32
+	// Odin source averages ~1 token per 40 bytes; /16 leaves 2-3x headroom
+	// while keeping the zeroed token buffer small (it grows by doubling).
+	cap := text_len / 16 + 32
 	if cap < 32 {
 		cap = 32
 	}

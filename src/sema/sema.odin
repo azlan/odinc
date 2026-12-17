@@ -216,19 +216,78 @@ last_enum_info_id: types.ID
 @(private)
 last_enum_info_idx: int
 
+// Incremental ID -> position index over the enum list currently being
+// checked. Positions below `indexed` are reflected in `by_id` (first
+// occurrence wins, matching the linear scan); the tail is scanned linearly
+// and flushed when it grows past ENUM_INFO_SCAN.
+@(private)
+Enum_Info_Index :: struct {
+	list: ^[dynamic]Enum_Info,
+	indexed: int,
+	by_id: map[types.ID]int,
+}
+
+@(private)
+enum_info_index: Enum_Info_Index
+
+@(private)
+ENUM_INFO_SCAN :: 8
+
+@(private)
+reset_enum_info_cache :: proc() {
+	last_enum_info_list = nil
+	last_enum_info_idx = -1
+	if enum_info_index.by_id != nil {
+		delete(enum_info_index.by_id)
+	}
+	enum_info_index = {}
+}
+
 find_enum_info :: proc(enums: ^[dynamic]Enum_Info, id: types.ID) -> ^Enum_Info {
 	if enums == nil {
 		return nil
 	}
-	if last_enum_info_list == enums && last_enum_info_id == id && last_enum_info_idx >= 0 && last_enum_info_idx < len(enums^) && enums^[last_enum_info_idx].id == id {
+	n := len(enums^)
+	if n == 0 {
+		return nil
+	}
+	if last_enum_info_list == enums && last_enum_info_id == id && last_enum_info_idx >= 0 && last_enum_info_idx < n && enums^[last_enum_info_idx].id == id {
 		return &enums^[last_enum_info_idx]
 	}
-	for &e, i in enums^ {
-		if e.id == id {
+	ix := &enum_info_index
+	if ix.list != enums || ix.indexed > n {
+		ix.list = enums
+		ix.indexed = 0
+		if ix.by_id != nil {
+			delete(ix.by_id)
+			ix.by_id = nil
+		}
+	}
+	if n - ix.indexed > ENUM_INFO_SCAN {
+		if ix.by_id == nil {
+			ix.by_id = make(map[types.ID]int, n)
+		}
+		for i in ix.indexed ..< n {
+			if _, exists := ix.by_id[enums^[i].id]; !exists {
+				ix.by_id[enums^[i].id] = i
+			}
+		}
+		ix.indexed = n
+	}
+	for i := ix.indexed; i < n; i += 1 {
+		if enums^[i].id == id {
 			last_enum_info_list = enums
 			last_enum_info_id = id
 			last_enum_info_idx = i
-			return &e
+			return &enums^[i]
+		}
+	}
+	if ix.by_id != nil {
+		if p, ok := ix.by_id[id]; ok && p >= 0 && p < ix.indexed && enums^[p].id == id {
+			last_enum_info_list = enums
+			last_enum_info_id = id
+			last_enum_info_idx = p
+			return &enums^[p]
 		}
 	}
 	return nil
@@ -745,131 +804,175 @@ conversion_target :: proc(name: string) -> (types.ID, bool) {
 
 @(private)
 builtin_type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
-	switch name {
-	case "int":
-		return types.INT, true
-	case "i8":
-		return types.I8, true
-	case "i16":
-		return types.I16, true
-	case "i32":
-		return types.I32, true
-	case "i64":
-		return types.I64, true
-	case "i128":
-		return types.I128, true
-	case "u128":
-		return types.U128, true
-	case "intptr":
-		return types.INT, true
-	case "c_va_list":
-if vid := types.find_named(tt, "c_va_list"); vid != types.INVALID {
-	return vid, true
-}
-if vid2 := types.find_named(tt, "__builtin$c_va_list"); vid2 != types.INVALID {
-	return vid2, true
-}
-return types.RAWPTR, true
-	case "short":
-return types.I16, true
-	case "ushort":
-return types.U16, true
-	case "long":
-return types.I64, true
-	case "ulong":
-return types.U64, true
-	case "longlong":
-return types.I64, true
-	case "ulonglong":
-return types.U64, true
-	case "uchar":
-return types.U8, true
-	case "schar":
-return types.I8, true
-	case "char":
-return types.U8, true
-	case "size_t":
-return types.U64, true
-	case "ssize_t":
-return types.INT, true
-	case "wchar_t":
-return types.U32, true
-	case "float":
-return types.F32, true
-	case "double":
-return types.F64, true
-	case "ptrdiff_t":
-return types.INT, true
-	case "intptr_t":
-return types.INT, true
-	case "uintptr_t":
-return types.U64, true
-	case "int8_t":
-return types.I8, true
-	case "uint8_t":
-return types.U8, true
-	case "int16_t":
-return types.I16, true
-	case "uint16_t":
-return types.U16, true
-	case "int32_t":
-return types.I32, true
-	case "uint32_t":
-return types.U32, true
-	case "int64_t":
-return types.I64, true
-	case "uint64_t":
-return types.U64, true
-	case "f16":
-return types.F16, true
-	case "string16":
-return types.STRING16, true
-	case "cstring16":
-return types.CSTRING16, true
-	case "complex32":
-return types.COMPLEX32, true
-	case "quaternion64":
-return types.QUAT64, true
-	case "quaternion128":
-return types.QUAT128, true
-	case "quaternion256":
-return types.QUAT256, true
-	case "u8", "byte":
-return types.U8, true
-	case "u16":
-return types.U16, true
-	case "u32":
-return types.U32, true
-	case "u64", "uint", "uintptr":
-return types.U64, true
-	case "rune":
-return types.RUNE, true
-	case "f32":
-return types.F32, true
-	case "f64":
-return types.F64, true
-	case "complex64":
-return types.COMPLEX64, true
-	case "complex128":
-return types.COMPLEX128, true
-	case "typeid":
-return types.TYPEID, true
-	case "any":
-return types.ANY, true
-	case "rawptr":
-return types.RAWPTR, true
-	case "context", "Context":
-return types.CONTEXT, true
-	case "bool":
-return types.BOOL, true
-	case "cstring":
-return types.CSTRING, true
-	case "string":
-return types.STRING, true
-	case "Source_Code_Location":
-return types.CALLER_LOCATION, true
-	case "never", "nil":
-return types.VOID, true
+	// Dispatch on length first: a flat string switch compiles to a linear
+	// comparison chain, and the builtin name set spans ~20 lengths. Within a
+	// length the chains are short, and common names are listed first.
+	switch len(name) {
+	case 2:
+		switch name {
+		case "i8":
+			return types.I8, true
+		case "u8":
+			return types.U8, true
+		}
+	case 3:
+		switch name {
+		case "int":
+			return types.INT, true
+		case "i32":
+			return types.I32, true
+		case "u32":
+			return types.U32, true
+		case "i64":
+			return types.I64, true
+		case "u64":
+			return types.U64, true
+		case "f32":
+			return types.F32, true
+		case "f64":
+			return types.F64, true
+		case "i16":
+			return types.I16, true
+		case "u16":
+			return types.U16, true
+		case "f16":
+			return types.F16, true
+		case "any":
+			return types.ANY, true
+		case "nil":
+			return types.VOID, true
+		}
+	case 4:
+		switch name {
+		case "bool":
+			return types.BOOL, true
+		case "rune":
+			return types.RUNE, true
+		case "byte":
+			return types.U8, true
+		case "uint":
+			return types.U64, true
+		case "long":
+			return types.I64, true
+		case "char":
+			return types.U8, true
+		case "i128":
+			return types.I128, true
+		case "u128":
+			return types.U128, true
+		}
+	case 5:
+		switch name {
+		case "float":
+			return types.F32, true
+		case "short":
+			return types.I16, true
+		case "ulong":
+			return types.U64, true
+		case "uchar":
+			return types.U8, true
+		case "schar":
+			return types.I8, true
+		case "never":
+			return types.VOID, true
+		}
+	case 6:
+		switch name {
+		case "string":
+			return types.STRING, true
+		case "intptr":
+			return types.INT, true
+		case "rawptr":
+			return types.RAWPTR, true
+		case "typeid":
+			return types.TYPEID, true
+		case "double":
+			return types.F64, true
+		case "ushort":
+			return types.U16, true
+		case "size_t":
+			return types.U64, true
+		case "int8_t":
+			return types.I8, true
+		}
+	case 7:
+		switch name {
+		case "cstring":
+			return types.CSTRING, true
+		case "context", "Context":
+			return types.CONTEXT, true
+		case "uintptr":
+			return types.U64, true
+		case "ssize_t":
+			return types.INT, true
+		case "wchar_t":
+			return types.U32, true
+		case "uint8_t":
+			return types.U8, true
+		case "int16_t":
+			return types.I16, true
+		case "int32_t":
+			return types.I32, true
+		case "int64_t":
+			return types.I64, true
+		}
+	case 8:
+		switch name {
+		case "string16":
+			return types.STRING16, true
+		case "longlong":
+			return types.I64, true
+		case "intptr_t":
+			return types.INT, true
+		case "uint16_t":
+			return types.U16, true
+		case "uint32_t":
+			return types.U32, true
+		case "uint64_t":
+			return types.U64, true
+		}
+	case 9:
+		switch name {
+		case "c_va_list":
+			if vid := types.find_named(tt, "c_va_list"); vid != types.INVALID {
+				return vid, true
+			}
+			if vid2 := types.find_named(tt, "__builtin$c_va_list"); vid2 != types.INVALID {
+				return vid2, true
+			}
+			return types.RAWPTR, true
+		case "ulonglong":
+			return types.U64, true
+		case "ptrdiff_t":
+			return types.INT, true
+		case "uintptr_t":
+			return types.U64, true
+		case "cstring16":
+			return types.CSTRING16, true
+		case "complex32":
+			return types.COMPLEX32, true
+		case "complex64":
+			return types.COMPLEX64, true
+		}
+	case 10:
+		if name == "complex128" {
+			return types.COMPLEX128, true
+		}
+	case 12:
+		if name == "quaternion64" {
+			return types.QUAT64, true
+		}
+	case 13:
+		switch name {
+		case "quaternion128":
+			return types.QUAT128, true
+		case "quaternion256":
+			return types.QUAT256, true
+		}
+	case 20:
+		if name == "Source_Code_Location" {
+			return types.CALLER_LOCATION, true
+		}
 	}
 	return types.INVALID, false
 }
@@ -29498,6 +29601,7 @@ types.add_alias(&program.types, cd.name, tid)
 			delete(ei.members)
 		}
 		delete(enum_infos)
+		reset_enum_info_cache()
 	}
 	// Enums prechecked from an interface: their member list comes from the
 	// interface instead of the (retained) AST.

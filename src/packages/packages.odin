@@ -2252,7 +2252,36 @@ append_file_owned_bytes :: proc(f: ^ast.File, buf: []u8) {
 
 @(private)
 scoped_symbol_key :: proc(name: string, file_idx: int) -> string {
-	return fmt.aprintf("%s\x01%d", name, file_idx)
+	// name + 0x01 + decimal file index, without the fmt machinery.
+	fi := file_idx
+	digits := 1
+	if fi < 0 {
+		fi = -fi
+	}
+	for d := fi; d >= 10; d /= 10 {
+		digits += 1
+	}
+	sign := 0
+	if file_idx < 0 {
+		sign = 1
+	}
+	buf := make([]u8, len(name) + 1 + sign + digits)
+	copy(buf, name)
+	buf[len(name)] = 0x01
+	i := len(buf)
+	d := fi
+	for d >= 10 {
+		i -= 1
+		buf[i] = u8('0' + d % 10)
+		d /= 10
+	}
+	i -= 1
+	buf[i] = u8('0' + d)
+	if sign == 1 {
+		i -= 1
+		buf[i] = '-'
+	}
+	return string(buf)
 }
 
 @(private)
@@ -2748,7 +2777,11 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^Fil
 
 @(private)
 builtin_member_name :: proc(member: string) -> string {
-	return fmt.aprintf("__builtin$%s", member)
+	prefix :: "__builtin$"
+	buf := make([]u8, len(prefix) + len(member))
+	copy(buf, prefix)
+	copy(buf[len(prefix):], member)
+	return string(buf)
 }
 
 @(private)
