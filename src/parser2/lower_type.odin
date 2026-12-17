@@ -251,6 +251,9 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		}
 		conv := proc_convention_text(l, n.begin)
 		te.proc_contextless = conv == "contextless" || conv == "c"
+		// No skip when poly_scope is empty: the parameter list itself can
+		// introduce names (`proc($T: type, x: T)`), which the fixup resolves
+		// for later parameters.
 		parser.lower_fixup_bare_poly_params(te.proc_params, te.proc_returns, nil, l.helper.poly_scope[:])
 
 	case .Typeid_Type:
@@ -353,7 +356,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 	return te
 }
 
-unparen :: proc(n: ^Node) -> ^Node {
+unparen :: #force_inline proc(n: ^Node) -> ^Node {
 	x := n
 	for x != nil && x.kind == .Paren_Expr {
 		x = x.a
@@ -361,7 +364,7 @@ unparen :: proc(n: ^Node) -> ^Node {
 	return x
 }
 
-is_range_op :: proc(k: Kind) -> bool {
+is_range_op :: #force_inline proc(k: Kind) -> bool {
 	return k == .Token_Ellipsis || k == .Token_RangeFull || k == .Token_RangeHalf
 }
 
@@ -595,6 +598,6 @@ lower_bit_field_params :: proc(l: ^Lower, fields: []^Node) -> []ast.Param {
 
 // parser_const_int folds a lowered constant expression with the production
 // parser's evaluator.
-parser_const_int :: proc(l: ^Lower, e: ^ast.Expr) -> (int, bool) {
+parser_const_int :: #force_inline proc(l: ^Lower, e: ^ast.Expr) -> (int, bool) {
 	return parser.lower_eval_const_int(&l.helper, e)
 }

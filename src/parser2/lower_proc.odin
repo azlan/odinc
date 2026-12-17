@@ -96,7 +96,11 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 
 	poly := parser.lower_proc_poly_names(pd.params, pd.returns, pd.return_type)
 	pd.poly_names = poly[:]
-	parser.lower_fixup_bare_poly_params(pd.params, pd.returns, pd.return_type, l.helper.poly_scope[:])
+	// The fixup only rewrites bare references to names it was introduced to;
+	// with no polymorphic names anywhere it is a no-op walk of every type.
+	if len(pd.poly_names) > 0 || len(l.helper.poly_scope) > 0 {
+		parser.lower_fixup_bare_poly_params(pd.params, pd.returns, pd.return_type, l.helper.poly_scope[:])
+	}
 
 	pd.enclosing_poly_names = make([]string, len(l.helper.poly_scope))
 	copy(pd.enclosing_poly_names, l.helper.poly_scope[:])
@@ -141,7 +145,20 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 			nc.is_poly_nested = true
 		}
 	}
-	parser.lower_mangle_nested(&l.helper, body, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs)
+	// The mangling pass only has work when the body actually declared nested
+	// declarations: with no new entries every marker list is empty and the
+	// alias hoist finds nothing. Most procedure bodies are in that case, and
+	// the pass walks every statement, so skip it entirely.
+	if len(l.helper.nested_consts) != snap_consts ||
+	   len(l.helper.nested_structs) != snap_structs ||
+	   len(l.helper.nested_enums) != snap_enums ||
+	   len(l.helper.nested_unions) != snap_unions ||
+	   len(l.helper.nested_distincts) != snap_distincts ||
+	   len(l.helper.nested_bit_sets) != snap_bit_sets ||
+	   len(l.helper.nested_simd_types) != snap_simds ||
+	   len(l.helper.nested_procs) != snap_procs {
+		parser.lower_mangle_nested(&l.helper, body, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs)
+	}
 
 	resize(&l.helper.poly_scope, saved_scope)
 	l.cur_proc_name = saved_proc_name
@@ -174,7 +191,7 @@ proc_convention_text :: proc(l: ^Lower, proc_pos: int) -> string {
 // results_parenthesized recovers whether a result list came from `-> ( ... )`.
 // parser2 does not keep the parentheses, but the first result starts right
 // after the opening one, so scanning backwards over whitespace is exact.
-results_parenthesized :: proc(l: ^Lower, results_node: ^Node, first: ast.Param) -> bool {
+results_parenthesized :: #force_inline proc(l: ^Lower, results_node: ^Node, first: ast.Param) -> bool {
 	if first.name != "" || first.default_expr != nil {
 		return true
 	}
@@ -191,7 +208,7 @@ results_parenthesized :: proc(l: ^Lower, results_node: ^Node, first: ast.Param) 
 
 // leftmost_node_pos is the position of the first token of a node. Composite
 // nodes record the operator token, so descend the left spine.
-leftmost_node_pos :: proc(n: ^Node) -> int {
+leftmost_node_pos :: #force_inline proc(n: ^Node) -> int {
 	x := n
 	for x != nil {
 		#partial switch x.kind {
