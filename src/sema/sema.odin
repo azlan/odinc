@@ -21301,14 +21301,12 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				}
 				comp_args[idx_q] = ca_q
 			}
-			is64_q := false
-			for ca2 in comp_args {
-				if ca2 != nil && types.kind_of(&c.program.types, ca2.type) == .F64 { is64_q = true }
-			}
 			out := new_expr(c)
 			out.kind = .Complex_Construct
 			out.pos = e.pos
-			out.type = types.QUAT256 if is64_q else types.QUAT128
+			// Quaternion compound literals default to the widest type; an
+			// expected quaternion type (or later coercion) narrows them.
+			out.type = types.QUAT256
 			out.type = c.expected_type if (types.kind_of(&c.program.types, c.expected_type) == .Quaternion64 || types.kind_of(&c.program.types, c.expected_type) == .Quaternion128 || types.kind_of(&c.program.types, c.expected_type) == .Quaternion256) else out.type
 			{
 				elem_q := types.elem_of(&c.program.types, out.type)
