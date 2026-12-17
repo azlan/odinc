@@ -221,6 +221,11 @@ Table :: struct {
 	// after a resize are harmless.
 	int_subst_index: map[string]int,
 	subst_index:     map[string]int,
+	// Longest key ever pushed into the substitution stacks (conservative:
+	// never shrinks). Names longer than this cannot be in the stack, so the
+	// map probe - and hashing the whole name - is skipped.
+	int_subst_max_len: int,
+	subst_max_len:     int,
 }
 
 table_init :: proc(t: ^Table) {
@@ -1773,6 +1778,9 @@ lookup_subst :: proc(t: ^Table, name: string) -> (ID, bool) {
 
 @(private)
 subst_pos :: proc(t: ^Table, name: string) -> int {
+	if len(name) > t.subst_max_len {
+		return -1
+	}
 	// The stack is LIFO: the newest entries are the likely hits, and a few
 	// string compares are much cheaper than hashing a mangled name.
 	short := len(t.subst_names)
@@ -1811,6 +1819,9 @@ subst_pos :: proc(t: ^Table, name: string) -> int {
 push_subst :: proc(t: ^Table, name: string, id: ID) {
 	append(&t.subst_names, name)
 	append(&t.subst_ids, id)
+	if len(name) > t.subst_max_len {
+		t.subst_max_len = len(name)
+	}
 	if t.subst_index == nil {
 		t.subst_index = make(map[string]int)
 	}
@@ -1849,6 +1860,9 @@ lookup_int_subst :: #force_inline proc(t: ^Table, name: string) -> (int, bool) #
 // falls back to the scan.
 @(private)
 int_subst_pos :: proc(t: ^Table, name: string) -> int #no_bounds_check {
+	if len(name) > t.int_subst_max_len {
+		return -1
+	}
 	// The stack is LIFO: the newest entries are the likely hits, and a few
 	// string compares are much cheaper than hashing a mangled name.
 	short := len(t.int_subst_names)
@@ -1915,6 +1929,9 @@ push_int_subst :: proc(t: ^Table, name: string, type_id: ID, value: int) {
 	append(&t.int_subst_names, name)
 	append(&t.int_subst_types, type_id)
 	append(&t.int_subst_values, value)
+	if len(name) > t.int_subst_max_len {
+		t.int_subst_max_len = len(name)
+	}
 	if t.int_subst_index == nil {
 		t.int_subst_index = make(map[string]int)
 	}

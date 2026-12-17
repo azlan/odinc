@@ -274,20 +274,20 @@ find_enum_info :: proc(enums: ^[dynamic]Enum_Info, id: types.ID) -> ^Enum_Info {
 		}
 		ix.indexed = n
 	}
-	for i := ix.indexed; i < n; i += 1 {
-		if enums^[i].id == id {
-			last_enum_info_list = enums
-			last_enum_info_id = id
-			last_enum_info_idx = i
-			return &enums^[i]
-		}
-	}
 	if ix.by_id != nil {
 		if p, ok := ix.by_id[id]; ok && p >= 0 && p < ix.indexed && enums^[p].id == id {
 			last_enum_info_list = enums
 			last_enum_info_id = id
 			last_enum_info_idx = p
 			return &enums^[p]
+		}
+	}
+	for i := ix.indexed; i < n; i += 1 {
+		if enums^[i].id == id {
+			last_enum_info_list = enums
+			last_enum_info_id = id
+			last_enum_info_idx = i
+			return &enums^[i]
 		}
 	}
 	return nil
