@@ -4626,6 +4626,18 @@ rewrite_stmts_ref_name :: proc(stmts: []^ast.Stmt, from_name, to_name: string, s
 
 @(private)
 mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs: int) {
+	// Nothing to mangle (and no nested-proc aliases to hoist) when parsing the
+	// body introduced no nested declarations at all: skip the whole walk.
+	if len(p.nested_consts) == snap_consts &&
+	   len(p.nested_structs) == snap_structs &&
+	   len(p.nested_enums) == snap_enums &&
+	   len(p.nested_unions) == snap_unions &&
+	   len(p.nested_distincts) == snap_distincts &&
+	   len(p.nested_bit_sets) == snap_bit_sets &&
+	   len(p.nested_simd_types) == snap_simds &&
+	   len(p.nested_procs) == snap_procs {
+		return
+	}
 	apply :: proc(p2: ^Parser, body: []^ast.Stmt, from_name, to_name: string) {
 		for bs in body {
 			rewrite_stmt_ref_name(bs, from_name, to_name)

@@ -115,10 +115,11 @@ fingerprint_add_bytes :: proc(fp: ^Fingerprint, data: []u8) {
 	ptr := uintptr(raw_data(data))
 	for i + 8 <= n {
 		w := (cast(^u64)(rawptr(ptr + uintptr(i))))^
+		// Two independent multiply+xor chains: no rotation keeps the
+		// per-word instruction count at five, and mix64 below restores the
+		// avalanche the rotations used to provide.
 		h1 = (h1 ~ w) * 0x9E3779B185EBCA87
-		h1 = (h1 << 31) | (h1 >> 33)
 		h2 = (h2 + w) * 0xC2B2AE3D27D4EB4F
-		h2 = (h2 << 29) | (h2 >> 35)
 		i += 8
 	}
 	if i < n {
@@ -1303,7 +1304,19 @@ skip_import_space :: proc(text: string, p_in: int) -> int #no_bounds_check {
 }
 
 // Scans top-level package import declarations without a full parse.
+@(private)
+meta_total: int
+@(private)
+meta_calls: int
+
+@(private)
+meta_dump :: proc() {
+	fmt.eprintfln("META: %d calls, %d bytes", meta_calls, meta_total)
+}
+
 scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dynamic]string, value_names: ^[dynamic]string, imports: ^[dynamic]Scanned_Import) #no_bounds_check {
+	meta_calls += 1
+	meta_total += len(text)
 	n := len(text)
 	base := uintptr(raw_data(text))
 	pos := 0
@@ -2342,6 +2355,25 @@ register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) {
 build_symbols :: proc(ctx: ^Load_Context) {
 	for i in 1 ..< len(ctx.packages) {
 		ctx.packages[i].prefix = fmt.aprintf("__pkg%d$", i)
+	}
+
+	// Size each package's symbol table up front: it receives one entry per
+	// declaration, and growing from nil rehashes the whole table repeatedly.
+	for i := 0; i < len(ctx.packages); i += 1 {
+		pkg := &ctx.packages[i]
+		if pkg.symbols != nil {
+			continue
+		}
+		total := 0
+		for f in pkg.files {
+			if f == nil {
+				continue
+			}
+			total += len(f.procs) + len(f.proc_groups) + len(f.consts) + len(f.globals) +
+				len(f.structs) + len(f.enums) + len(f.distincts) + len(f.proc_types) +
+				len(f.unions) + len(f.bit_sets) + len(f.simd_types)
+		}
+		pkg.symbols = make(map[string]string, total + total / 4)
 	}
 
 	for i := 0; i < len(ctx.packages); i += 1 {
