@@ -38,6 +38,7 @@ SSA_State :: struct {
 	optimized:   []bool,
 	pass_failed: []bool, // the pipeline produced invalid IR (debug verification only)
 	verify_ir:   bool,
+	verify_alloc: bool,
 	emitted:     int,
 	fell_back:   int,
 	vregs:       int,
@@ -45,6 +46,10 @@ SSA_State :: struct {
 	in_regs:     int,
 	folds:       int,
 	coalesced:   int,
+	splits:      int,
+	remat:       int,
+	pair_regs:   int,
+	peeps:       int,
 	promoted:    int,
 	folded_const: int,
 	unified:     int,
@@ -62,6 +67,7 @@ ssa_state_init :: proc(m: ^Module_Builder) {
 	m.ssa.optimized = make([]bool, len(m.program.procs))
 	m.ssa.pass_failed = make([]bool, len(m.program.procs))
 	m.ssa.verify_ir = os.get_env("ODINC_IR_VERIFY", context.temp_allocator) != ""
+	m.ssa.verify_alloc = os.get_env("ODINC_SSA_VERIFY", context.temp_allocator) != ""
 	m.ssa.ready = true
 }
 
@@ -196,12 +202,16 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
 		m_function_dump(&mir, "pre-alloc")
 	}
-	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc)
+	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc, m.ssa.verify_alloc)
 	defer m_alloc_destroy(&alloc)
 	m.ssa.vregs += alloc.vregs
 	m.ssa.spilled += alloc.spilled
 	m.ssa.in_regs += alloc.in_regs
 	m.ssa.coalesced += alloc.coalesced
+	m.ssa.splits += alloc.splits
+	m.ssa.remat += alloc.remat
+	m.ssa.pair_regs += alloc.pair_regs
+	m.ssa.peeps += alloc.peeps
 
 	offsets[index] = len(m.e.code)
 	e := &m.e
@@ -228,20 +238,27 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			slot := alloc.slots[int(v)]
 			type_id := pd.locals[i].type
 			kind := types.kind_of(tt, type_id)
+			words := 1
+			if ra_vreg_words(&mir, int(v)) == 2 {
+				words = 2
+			}
 			if loc.kind == .Stack {
-				disp := 16 + i32(loc.stack_offset)
-				if kind == .F32 {
-					movss_xmm_m32(e, .XMM0, .RBP, disp)
-					movss_m32_xmm(e, .RBP, -slot, .XMM0)
-				} else if kind == .F64 {
-					movsd_xmm_m64(e, .XMM0, .RBP, disp)
-					movsd_m64_xmm(e, .RBP, -slot, .XMM0)
-				} else if is_int_scalar_kind(kind) {
-					emit_load_int_from_mem(e, kind, .RBP, disp)
-					mov_m64_r64(e, .RBP, -slot, .RAX)
-				} else {
-					mov_r64_m64(e, .RAX, .RBP, disp)
-					mov_m64_r64(e, .RBP, -slot, .RAX)
+				for w in 0 ..< words {
+					disp := 16 + i32(loc.stack_offset) + i32(8 * w)
+					word_slot := slot - i32(8 * w)
+					if kind == .F32 {
+						movss_xmm_m32(e, .XMM0, .RBP, disp)
+						movss_m32_xmm(e, .RBP, -word_slot, .XMM0)
+					} else if kind == .F64 {
+						movsd_xmm_m64(e, .XMM0, .RBP, disp)
+						movsd_m64_xmm(e, .RBP, -word_slot, .XMM0)
+					} else if is_int_scalar_kind(kind) {
+						emit_load_int_from_mem(e, kind, .RBP, disp)
+						mov_m64_r64(e, .RBP, -word_slot, .RAX)
+					} else {
+						mov_r64_m64(e, .RAX, .RBP, disp)
+						mov_m64_r64(e, .RBP, -word_slot, .RAX)
+					}
 				}
 			} else if loc.float_reg {
 				if kind == .F32 {
@@ -250,13 +267,16 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 					movsd_m64_xmm(e, .RBP, -slot, Xmm(u8(loc.reg_start)))
 				}
 			} else {
-				reg := ARG_REGS[loc.word_reg[0]]
-				if is_int_scalar_kind(kind) {
-					mov_r64_r64(e, .RAX, reg)
-					emit_normalize_rax(e, kind)
-					mov_m64_r64(e, .RBP, -slot, .RAX)
-				} else {
-					mov_m64_r64(e, .RBP, -slot, reg)
+				for w in 0 ..< words {
+					reg := ARG_REGS[loc.word_reg[w]]
+					word_slot := slot - i32(8 * w)
+					if is_int_scalar_kind(kind) {
+						mov_r64_r64(e, .RAX, reg)
+						emit_normalize_rax(e, kind)
+						mov_m64_r64(e, .RBP, -word_slot, .RAX)
+					} else {
+						mov_m64_r64(e, .RBP, -word_slot, reg)
+					}
 				}
 			}
 		}
@@ -274,16 +294,18 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	return true
 }
 
-// loc_operand converts an allocated location to a MIR operand.
+// loc_operand converts an allocated location to a MIR operand. `word` selects
+// one machine word of a 2-word value (second register or the upper half of the
+// 16-byte slot).
 @(private)
-loc_operand :: proc(l: M_Loc) -> M_Operand {
+loc_operand :: proc(l: M_Loc, word: int = 0) -> M_Operand {
 	switch l.kind {
 	case .GP:
-		return m_gp(Reg(l.reg))
+		return m_gp(Reg(word == 0 ? l.reg : l.reg2))
 	case .XMM:
-		return m_xmm(Xmm(l.reg))
+		return m_xmm(Xmm(word == 0 ? l.reg : l.reg2))
 	case .Slot:
-		return m_frame(int(l.slot))
+		return m_frame(int(l.slot) - 8 * word)
 	case .None:
 	}
 	return M_Operand{}
@@ -365,6 +387,7 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 		loc:  Arg_Location,
 		dst:  M_Operand,
 		kind: types.Kind,
+		word: int,
 	}
 	stack_params := make([dynamic]Stack_Param)
 	defer delete(stack_params)
@@ -374,15 +397,23 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 			break
 		}
 		v := mir.params[i]
-		dst := loc_operand(alloc.locs[int(v)])
+		vl := alloc.locs[int(v)]
 		type_id := pd.locals[i].type
 		kind := types.kind_of(tt, type_id)
+		words := 1
+		if ra_vreg_words(mir, int(v)) == 2 {
+			words = 2
+		}
 		if loc.kind == .Stack {
-			append(&stack_params, Stack_Param{loc = loc, dst = dst, kind = kind})
+			for w in 0 ..< words {
+				append(&stack_params, Stack_Param{loc = loc, dst = loc_operand(vl, w), kind = kind, word = w})
+			}
 		} else if loc.float_reg {
-			append(&moves, M_Move{dst = dst, src = m_xmm(Xmm(u8(loc.reg_start))), type_id = type_id})
+			append(&moves, M_Move{dst = loc_operand(vl), src = m_xmm(Xmm(u8(loc.reg_start))), type_id = type_id})
 		} else {
-			append(&moves, M_Move{dst = dst, src = m_gp(ARG_REGS[loc.word_reg[0]]), type_id = type_id})
+			for w in 0 ..< words {
+				append(&moves, M_Move{dst = loc_operand(vl, w), src = m_gp(ARG_REGS[loc.word_reg[w]]), type_id = type_id})
+			}
 		}
 	}
 	resolved := resolve_moves(moves[:])
@@ -392,7 +423,7 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 	delete(resolved)
 
 	for sp in stack_params {
-		disp := 16 + i32(sp.loc.stack_offset)
+		disp := 16 + i32(sp.loc.stack_offset) + i32(8 * sp.word)
 		if sp.kind == .F32 {
 			movss_xmm_m32(e, .XMM0, .RBP, disp)
 			if sp.dst.kind == .XMM {

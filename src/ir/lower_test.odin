@@ -556,6 +556,9 @@ Ssa_Stats :: struct {
 	vregs:     int,
 	spilled:   int,
 	in_regs:   int,
+	splits:    int,
+	remat:     int,
+	pair_regs: int,
 }
 
 @(private)
@@ -595,6 +598,34 @@ parse_ssa_stats :: proc(text: string) -> Ssa_Stats {
 		return st
 	}
 	st.in_regs = parse_leading_int(rest[:q])
+	rest = rest[q + len(" in register(s), "):]
+	q = index_of(rest, " folded reload(s)")
+	if q < 0 {
+		return st
+	}
+	rest = rest[q + len(" folded reload(s), "):]
+	q = index_of(rest, " coalesced move(s)")
+	if q < 0 {
+		return st
+	}
+	rest = rest[q + len(" coalesced move(s), "):]
+	q = index_of(rest, " split(s)")
+	if q < 0 {
+		return st
+	}
+	st.splits = parse_leading_int(rest[:q])
+	rest = rest[q + len(" split(s), "):]
+	q = index_of(rest, " remat use(s)")
+	if q < 0 {
+		return st
+	}
+	st.remat = parse_leading_int(rest[:q])
+	rest = rest[q + len(" remat use(s), "):]
+	q = index_of(rest, " 2-word value(s)")
+	if q < 0 {
+		return st
+	}
+	st.pair_regs = parse_leading_int(rest[:q])
 	return st
 }
 
@@ -725,6 +756,185 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 	testing.expectf(t, total_spilled[spill_passes] > 0, "spill reference allocated nothing")
 	testing.expectf(t, total_spilled[linear_passes] < total_spilled[spill_passes], "linear scan spilled %d vreg(s), reference %d: no allocation improvement", total_spilled[linear_passes], total_spilled[spill_passes])
 	testing.expectf(t, total_in_regs[linear_passes] > 0, "linear scan kept no value in a register")
+}
+
+
+// PAIR_CASES are whole programs whose SSA procedures exchange 2-word values
+// (string/slice/any). `main` itself usually falls back to the direct emitter
+// (it builds the literals), which is the intended mixed-backend path: direct
+// code calls SSA procedures with pair arguments. Every case must agree with
+// the direct emitter under both allocators, and the linear scan must really
+// allocate pair values (two registers or a 16-byte slot), not just fall back.
+@(private)
+PAIR_CASES := []struct {
+	name: string,
+	text: string,
+}{
+	{
+		"pair_param_len",
+		`package main
+str_len :: proc(s: string) -> int {
+	return len(s)
+}
+main :: proc() -> int {
+	return str_len("hello")
+}`,
+	},
+	{
+		"pair_local_copy",
+		`package main
+str_len :: proc(s: string) -> int {
+	t := s
+	u := t
+	return len(u)
+}
+main :: proc() -> int {
+	return str_len("abcdef")
+}`,
+	},
+	{
+		"pair_call_crossing",
+		`package main
+helper :: proc() -> int {
+	return 1
+}
+str_span :: proc(s: string) -> int {
+	a := len(s)
+	k := helper()
+	return a + k + len(s)
+}
+main :: proc() -> int {
+	return str_span("hello")
+}`,
+	},
+	{
+		"pair_slice_param",
+		`package main
+slice_len :: proc(xs: []int) -> int {
+	return len(xs)
+}
+via_slice :: proc() -> int {
+	arr := [3]int{7, 8, 9}
+	return slice_len(arr[:])
+}
+main :: proc() -> int {
+	return via_slice()
+}`,
+	},
+	{
+		"pair_call_pressure",
+		`package main
+helper :: proc() -> int {
+	return 1
+}
+cross3 :: proc(a: string, b: string, c: string) -> int {
+	k := helper()
+	return len(a) + len(b) + len(c) + k
+}
+main :: proc() -> int {
+	return cross3("ab", "cde", "fghi")
+}`,
+	},
+	{
+		"pair_two_params",
+		`package main
+both :: proc(a: string, b: string) -> int {
+	return len(a) * 10 + len(b)
+}
+main :: proc() -> int {
+	return both("hi", "three")
+}`,
+	},
+}
+
+@(test)
+test_pair_values_differential :: proc(t: ^testing.T) {
+	odinc := os.get_env("ODINC_BIN", context.allocator)
+	if odinc == "" {
+		return
+	}
+	defer delete(odinc)
+	if !os.exists(odinc) {
+		return
+	}
+	tmp_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		testing.expect(t, false, "no temp directory")
+		return
+	}
+	defer delete(tmp_root)
+
+	Config :: struct {
+		name: string,
+		ra:   string,
+	}
+	configs := []Config{{"linear", "linear"}, {"spill", "spill"}}
+	pair_total := 0
+
+	for c in PAIR_CASES {
+		dir := fmt.aprintf("%s/odinc_pair_%s", tmp_root, c.name)
+		defer delete(dir)
+		_ = os.remove_all(dir)
+		if dir_err := os.make_directory_all(dir); dir_err != nil {
+			testing.expectf(t, false, "%s: cannot create temp dir", c.name)
+			continue
+		}
+		src_path := fmt.aprintf("%s/main.odin", dir)
+		bin_path := fmt.aprintf("%s/main", dir)
+		defer delete(src_path)
+		defer delete(bin_path)
+		if write_err := os.write_entire_file(src_path, transmute([]u8)c.text); write_err != nil {
+			testing.expectf(t, false, "%s: cannot write source", c.name)
+			continue
+		}
+		build_exit, build_out, build_err, build_ok := run_command([]string{odinc, "build", src_path, "-o", bin_path})
+		if !build_ok || build_exit != 0 {
+			testing.expectf(t, false, "%s: odinc build failed (%d): %s", c.name, build_exit, build_err)
+			delete(build_out)
+			delete(build_err)
+			continue
+		}
+		delete(build_out)
+		delete(build_err)
+		run_exit, run_out, run_err, run_ok := run_command([]string{bin_path})
+		if !run_ok {
+			testing.expectf(t, false, "%s: cannot run compiled binary", c.name)
+			continue
+		}
+		delete(run_out)
+		delete(run_err)
+
+		for cfg in configs {
+			ssa_bin := fmt.aprintf("%s/main_ssa_%s", dir, cfg.name)
+			defer delete(ssa_bin)
+			ra_flag := fmt.aprintf("-ssa-regalloc:%s", cfg.ra)
+			defer delete(ra_flag)
+			ssa_exit, ssa_out, ssa_err, ssa_ok := run_command([]string{odinc, "build", src_path, "-o", ssa_bin, "-backend:ssa", ra_flag, "-show-timings", "-no-cache"})
+			if !ssa_ok || ssa_exit != 0 {
+				testing.expectf(t, false, "%s (%s): odinc build -backend:ssa failed (%d): %s", c.name, cfg.name, ssa_exit, ssa_err)
+				delete(ssa_out)
+				delete(ssa_err)
+				continue
+			}
+			delete(ssa_out)
+			ssa_stats := parse_ssa_stats(string(ssa_err))
+			delete(ssa_err)
+			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure", c.name, cfg.name)
+			pair_total += ssa_stats.pair_regs
+			ssa_run_exit, ssa_run_out, ssa_run_err, ssa_run_ok := run_command([]string{ssa_bin})
+			if !ssa_run_ok {
+				testing.expectf(t, false, "%s (%s): cannot run SSA-compiled binary", c.name, cfg.name)
+				continue
+			}
+			testing.expectf(t, ssa_run_exit == run_exit, "%s (%s): ssa backend exit %d != direct emitter exit %d", c.name, cfg.name, ssa_run_exit, run_exit)
+			delete(ssa_run_out)
+			delete(ssa_run_err)
+		}
+		_ = os.remove_all(dir)
+	}
+	// The pair path is non-vacuous: 2-word values really were allocated to
+	// register pairs (the reference allocator counts none).
+	testing.expectf(t, pair_total > 0, "no 2-word value was allocated to registers")
 }
 
 // index_of returns the byte offset of `needle` in `text`, or -1.

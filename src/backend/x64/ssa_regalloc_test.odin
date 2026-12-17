@@ -197,6 +197,92 @@ test_linear_pair_words :: proc(t: ^testing.T) {
 	testing.expect_value(t, alloc.pair_regs, 1)
 }
 
+// --- Machine verifier ---
+
+// build_pressure_fn emits a function that forces spills and splits: 20 values
+// live at once across a call, plus a 2-word value and a loop back edge.
+@(private)
+build_pressure_fn :: proc(fn: ^M_Function) {
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(fn)
+	}
+	pair := tv(fn, .Pair_Int)
+	loop := tv(fn)
+	m_emit(fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(loop), imm = 0})
+	m_emit(fn, M_Instr{op = .Label, imm = 1})
+	for v, i in vals {
+		m_emit(fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(v), imm = i64(i)})
+	}
+	m_emit(fn, M_Instr{op = .Call})
+	m_emit(fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(pair), imm = 0})
+	for v in vals {
+		m_emit(fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[0]), a = m_vreg(vals[0]), b = m_vreg(v)})
+	}
+	m_emit(fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(loop), a = m_vreg(loop), b = m_vreg(pair)})
+	m_emit(fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(fn, M_Instr{op = .Ret})
+}
+
+@(test)
+test_verifier_accepts_real_allocation :: proc(t: ^testing.T) {
+	// allocate_mir with verify=true aborts on any verifier error, so reaching
+	// the end of each iteration is the assertion.
+	for mode in ([]Regalloc_Mode{.Linear, .Spill}) {
+		fn: M_Function
+		build_pressure_fn(&fn)
+		alloc := allocate_mir(&fn, 0, mode, true)
+		testing.expectf(t, alloc.vregs > 0, "%v: no vregs allocated", mode)
+		m_alloc_destroy(&alloc)
+		m_function_destroy(&fn)
+	}
+}
+
+@(test)
+test_verifier_rejects_register_overlap :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	a := tv(&fn)
+	b := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(a), imm = 1})
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(b), imm = 2})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(a), a = m_vreg(a), b = m_vreg(b)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	// Hand-made allocation: both values live over the add in the same register.
+	alloc := M_Alloc{mode = .Linear, frame_size = 16}
+	defer m_alloc_destroy(&alloc)
+	alloc.locs = make([]M_Loc, 2)
+	alloc.locs[0] = M_Loc{kind = .GP, reg = u8(Reg.RSI)}
+	alloc.locs[1] = M_Loc{kind = .GP, reg = u8(Reg.RSI)}
+	alloc.seg_head = make([]int, 2)
+	alloc.segs = make([]Ra_Seg, 2)
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 1, end = 5, state = .Active, loc = alloc.locs[0], next = -1}
+	alloc.segs[1] = Ra_Seg{vreg = 1, start = 3, end = 4, state = .Active, loc = alloc.locs[1], next = -1}
+	alloc.seg_head[0] = 0
+	alloc.seg_head[1] = 1
+
+	errs := verify_allocation(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	found := false
+	for e in errs {
+		if len(e) > 0 && index_of_substr(e, "both live") {
+			found = true
+		}
+	}
+	testing.expect(t, found, "verifier accepted two live values in one register")
+}
+
+@(private)
+index_of_substr :: proc(text, needle: string) -> bool {
+	for i in 0 ..= len(text) - len(needle) {
+		if i >= 0 && text[i:i + len(needle)] == needle {
+			return true
+		}
+	}
+	return false
+}
+
 // --- Parallel moves ---
 
 // simulate_moves runs the resolved move list on a register file and returns

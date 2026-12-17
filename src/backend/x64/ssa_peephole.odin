@@ -1,0 +1,211 @@
+package x64
+
+import ir "../../ir"
+import types "../../types"
+
+// Cheap machine-level peepholes run after allocation and rewriting (M8.5).
+//
+// The selector already fuses a compare that directly feeds a branch, but after
+// allocation there are still two kinds of waste this pass removes:
+//
+//   - a `Normalize` of a value that is already in canonical form (the same
+//     sign/zero extension was just performed, or the type needs none);
+//   - the boolean materialization of a compare (`Setcc`) followed by `Test` +
+//     `Jcc` of the very same register: `Test` only re-derives flags that
+//     `Setcc` never clobbered, so the branch can use the compare's own
+//     condition.
+//
+// Every rewrite is local and conservative: a peephole only fires when the
+// intervening instructions provably cannot have changed the facts it relies on.
+// Only the linear-scan output is touched; the all-spilled reference stays
+// byte-identical to M8.2.
+
+@(private)
+m_op_writes_flags :: proc(op: M_Op) -> bool {
+	#partial switch op {
+	case .Cmp, .UCmp, .Test, .Add, .Sub, .IMul, .Div, .Rem, .And, .Or, .Xor, .Shl, .Shr, .Sar, .Neg, .Not, .Call:
+		return true
+	}
+	return false
+}
+
+@(private)
+kind_bit_width :: proc(k: types.Kind) -> int {
+	#partial switch k {
+	case .Bool, .U8, .I8:
+		return 8
+	case .U16, .I16, .F16:
+		return 16
+	case .U32, .I32:
+		return 32
+	}
+	return 64
+}
+
+@(private)
+kind_is_signed :: proc(k: types.Kind) -> bool {
+	return k == .Int || k == .I8 || k == .I16 || k == .I32 || k == .I64
+}
+
+// Ext_Fact records that the value in a GP register is known to be the
+// sign/zero extension of its low `width` bits.
+@(private)
+Ext_Fact :: struct {
+	valid:  bool,
+	width:  int,
+	signed: bool,
+}
+
+@(private)
+fact_from_kind :: proc(k: types.Kind) -> Ext_Fact {
+	return Ext_Fact{valid = true, width = kind_bit_width(k), signed = kind_is_signed(k)}
+}
+
+@(private)
+ra_allocatable_gp :: proc(r: Reg) -> bool {
+	for a in GP_ALLOCATABLE {
+		if a == r {
+			return true
+		}
+	}
+	return false
+}
+
+// Only allocatable registers keep facts: the encoder's scratch registers are
+// rewritten implicitly by many instruction sequences.
+@(private)
+set_fact :: proc(facts: ^[16]Ext_Fact, r: Reg, f: Ext_Fact) {
+	if ra_allocatable_gp(r) {
+		facts[r] = f
+	}
+}
+
+// ra_peephole_normalize removes Normalize instructions whose extension is
+// already guaranteed by a preceding Ext/Normalize/Mov on the same register.
+@(private)
+ra_peephole_normalize :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table) {
+	facts: [16]Ext_Fact
+	out := make([dynamic]M_Instr, 0, len(fn.insts))
+	defer delete(fn.insts)
+	for &inst in fn.insts {
+		has_dst := inst.dst.kind == .GP
+		dst_reg := Reg(inst.dst.id)
+		#partial switch inst.op {
+		case .Mov:
+			if has_dst {
+				if inst.a.kind == .GP {
+					set_fact(&facts, dst_reg, facts[inst.a.id])
+				} else {
+					set_fact(&facts, dst_reg, Ext_Fact{})
+				}
+			}
+		case .Ext:
+			if has_dst {
+				// enc_inst normalizes to the destination kind after the extend.
+				set_fact(&facts, dst_reg, fact_from_kind(types.kind_of(tt, inst.type)))
+			}
+		case .Normalize:
+			kind := types.kind_of(tt, inst.type)
+			redundant := !ra_needs_normalize(kind)
+			if !redundant && inst.a.kind == .GP && ra_allocatable_gp(Reg(inst.a.id)) {
+				f := facts[inst.a.id]
+				if f.valid && f.width >= kind_bit_width(kind) && f.signed == kind_is_signed(kind) {
+					redundant = true
+				}
+			}
+			if redundant {
+				if has_dst && inst.a.kind == .GP && inst.dst.id == inst.a.id {
+					alloc.peeps += 1
+					continue
+				}
+				// The value itself is canonical; only the copy is still needed.
+				inst.op = .Mov
+				if has_dst {
+					if inst.a.kind == .GP {
+						set_fact(&facts, dst_reg, facts[inst.a.id])
+					} else {
+						set_fact(&facts, dst_reg, Ext_Fact{})
+					}
+				}
+				append(&out, inst)
+				continue
+			}
+			if has_dst {
+				set_fact(&facts, dst_reg, fact_from_kind(kind))
+			}
+		case:
+			if has_dst {
+				set_fact(&facts, dst_reg, Ext_Fact{})
+			}
+			if inst.op == .Call {
+				for &f in facts {
+					f = Ext_Fact{}
+				}
+			}
+		}
+		append(&out, inst)
+	}
+	fn.insts = out
+}
+
+// ra_peephole_cmp_jcc drops the `Test` between a materialized compare and its
+// branch: `Cmp; Setcc d; ...; Test d; Jcc Ne` becomes
+// `Cmp; Setcc d; ...; Jcc <pred>`, since Setcc does not modify flags.
+@(private)
+ra_peephole_cmp_jcc :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
+	remove := make([]bool, len(fn.insts))
+	defer delete(remove)
+	pending_valid := false
+	pending_pred := ir.Cmp_Pred.Ne
+	pending_dst := Reg.RAX
+	i := 0
+	for i < len(fn.insts) {
+		inst := &fn.insts[i]
+		if inst.op == .Cmp && i + 1 < len(fn.insts) && fn.insts[i + 1].op == .Setcc {
+			sc := &fn.insts[i + 1]
+			if sc.dst.kind == .GP {
+				pending_valid = true
+				pending_pred = ir.Cmp_Pred(sc.op2)
+				pending_dst = Reg(sc.dst.id)
+			} else {
+				pending_valid = false
+			}
+			i += 2
+			continue
+		}
+		if inst.op == .Test && pending_valid && i + 1 < len(fn.insts) && fn.insts[i + 1].op == .Jcc && fn.insts[i + 1].op2 == u8(ir.Cmp_Pred.Ne) && inst.a.kind == .GP && Reg(inst.a.id) == pending_dst {
+			remove[i] = true
+			fn.insts[i + 1].op2 = u8(pending_pred)
+			alloc.peeps += 1
+			pending_valid = false
+			i += 2
+			continue
+		}
+		if m_op_writes_flags(inst.op) {
+			pending_valid = false
+		}
+		// Any write to the materialized boolean invalidates the pattern.
+		if pending_valid && inst.dst.kind == .GP && Reg(inst.dst.id) == pending_dst {
+			pending_valid = false
+		}
+		i += 1
+	}
+	out := make([dynamic]M_Instr, 0, len(fn.insts))
+	defer delete(fn.insts)
+	for &inst, k in fn.insts {
+		if remove[k] {
+			continue
+		}
+		append(&out, inst)
+	}
+	fn.insts = out
+}
+
+// ra_peepholes runs the post-allocation cleanups on the rewritten MIR.
+@(private)
+ra_peepholes :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table) {
+	if tt != nil {
+		ra_peephole_normalize(fn, alloc, tt)
+	}
+	ra_peephole_cmp_jcc(fn, alloc)
+}

@@ -49,6 +49,7 @@ sel_fail :: proc(s: ^Sel, reason: string) {
 // instruction list, which the caller discards.
 select_function :: proc(m: ^Module_Builder, fn: ^ir.Function, mir: ^M_Function) -> (ok: bool, reason: string) {
 	s := Sel{m = m, fn = fn, mir = mir, tt = &m.program.types}
+	mir.tt = &m.program.types
 	s.vreg_of = make([]VReg, len(fn.values))
 	defer delete(s.vreg_of)
 	for &v in s.vreg_of {
@@ -164,7 +165,7 @@ sel_class :: proc(s: ^Sel, type_id: types.ID) -> (ir.Val_Class, bool) {
 		return .Invalid, false
 	}
 	cls := ir.value_class(s.tt, type_id)
-	return cls, cls == .Int || cls == .Float
+	return cls, cls == .Int || cls == .Float || cls == .Pair_Int
 }
 
 @(private)
@@ -189,6 +190,17 @@ sel_vreg :: proc(s: ^Sel, value: ir.Value_ID) -> VReg {
 	v := m_new_vreg(s.mir, cls, info.type)
 	s.vreg_of[vi] = v
 	return v
+}
+
+// sel_pair_operand reports whether a value is a 2-word value: instructions
+// that are not explicitly pair-aware must fail rather than silently use one
+// word of it.
+@(private)
+sel_pair_operand :: proc(s: ^Sel, v: ir.Value_ID) -> bool {
+	if int(v) >= len(s.fn.values) {
+		return false
+	}
+	return ir.value_class(s.tt, s.fn.values[int(v)].type) == .Pair_Int
 }
 
 @(private)
@@ -236,6 +248,10 @@ sel_arith_type_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
 @(private)
 sel_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 	args := ir.inst_args(s.fn, inst)
+	if ir.value_class(s.tt, inst.type) == .Pair_Int || ir.value_class(s.tt, s.fn.values[int(args[0])].type) == .Pair_Int || ir.value_class(s.tt, s.fn.values[int(args[1])].type) == .Pair_Int {
+		sel_fail(s, "arithmetic on a 2-word value")
+		return
+	}
 	if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) || !sel_arith_type_ok(s, s.fn.values[int(args[1])].type) {
 		sel_fail(s, "unsupported arithmetic type")
 		return
@@ -252,6 +268,10 @@ sel_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 @(private)
 sel_un :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 	args := ir.inst_args(s.fn, inst)
+	if ir.value_class(s.tt, inst.type) == .Pair_Int || ir.value_class(s.tt, s.fn.values[int(args[0])].type) == .Pair_Int {
+		sel_fail(s, "unary operation on a 2-word value")
+		return
+	}
 	if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
 		sel_fail(s, "unsupported unary type")
 		return
@@ -271,6 +291,16 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	case .Const_Int:
 		v := sel_vreg(s, inst.result)
 		if s.failed {
+			return
+		}
+		if ir.value_class(s.tt, inst.type) == .Pair_Int {
+			if inst.int_value != 0 {
+				sel_fail(s, "non-zero 2-word constant")
+				return
+			}
+			for w in 0 ..< 2 {
+				m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg_word(v, w), imm = 0})
+			}
 			return
 		}
 		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = inst.type, dst = m_vreg(v), imm = i64(inst.int_value)})
@@ -296,7 +326,11 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = inst.type, dst = m_vreg(v)})
 
 	case .Copy:
-		sel_un(s, inst, .Mov)
+		if ir.value_class(s.tt, inst.type) == .Pair_Int {
+			sel_pair_mov(s, inst.result, args[0])
+		} else {
+			sel_un(s, inst, .Mov)
+		}
 
 	case .Add:   sel_bin(s, inst, .Add)
 	case .Sub:   sel_bin(s, inst, .Sub)
@@ -326,6 +360,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	case .FNeg: sel_un(s, inst, .FNeg)
 
 	case .ICmp:
+		if sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
+			sel_fail(s, "comparison of a 2-word value")
+			return
+		}
 		if !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
 			sel_fail(s, "comparison of unsupported type")
 			return
@@ -342,6 +380,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 
 	case .FCmp:
+		if sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
+			sel_fail(s, "comparison of a 2-word value")
+			return
+		}
 		if !sel_is_float(s, s.fn.values[int(args[0])].type) {
 			sel_fail(s, "float comparison of unsupported type")
 			return
@@ -356,6 +398,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Setcc_F, type = inst.type, dst = m_vreg(v), op2 = inst.op})
 
 	case .Ext:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
+			sel_fail(s, "extend of a 2-word value")
+			return
+		}
 		if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
 			sel_fail(s, "unsupported extend")
 			return
@@ -368,6 +414,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Ext, type = inst.type, type2 = s.fn.values[int(args[0])].type, dst = m_vreg(v), a = m_vreg(a), op2 = inst.op & 1})
 
 	case .Trunc:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
+			sel_fail(s, "truncate of a 2-word value")
+			return
+		}
 		if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
 			sel_fail(s, "unsupported truncate")
 			return
@@ -380,6 +430,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Trunc, type = inst.type, dst = m_vreg(v), a = m_vreg(a)})
 
 	case .Bitcast:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
+			sel_fail(s, "bitcast of a 2-word value")
+			return
+		}
 		if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
 			sel_fail(s, "unsupported bitcast")
 			return
@@ -400,6 +454,18 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = op, type = inst.type, type2 = src_type, dst = m_vreg(v), a = m_vreg(a)})
 
+	case .Pair_Lo, .Pair_Hi:
+		v := sel_vreg(s, inst.result)
+		x := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		word := 0
+		if inst.kind == .Pair_Hi {
+			word = 1
+		}
+		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg_word(x, word)})
+
 	case .SIToFP: sel_un(s, inst, .SIToFP)
 	case .UIToFP: sel_un(s, inst, .UIToFP)
 	case .FPToSI: sel_un(s, inst, .FPToSI)
@@ -419,9 +485,17 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Alloca, type = inst.type, dst = m_vreg(v), size = inst.size, align = inst.align})
 
 	case .Load:
+		if sel_pair_operand(s, args[0]) {
+			sel_fail(s, "load through a 2-word address")
+			return
+		}
 		v := sel_vreg(s, inst.result)
 		p := sel_vreg(s, args[0])
 		if s.failed {
+			return
+		}
+		if ir.value_class(s.tt, inst.type) == .Pair_Int {
+			sel_pair_load(s, v, p, s.fn.values[int(args[0])].type)
 			return
 		}
 		if !sel_mem_kind_ok(s, inst.type) {
@@ -431,12 +505,20 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(p)})
 
 	case .Store:
+		if sel_pair_operand(s, args[0]) {
+			sel_fail(s, "store through a 2-word address")
+			return
+		}
 		p := sel_vreg(s, args[0])
 		val := sel_vreg(s, args[1])
 		if s.failed {
 			return
 		}
 		vt := s.fn.values[int(args[1])].type
+		if ir.value_class(s.tt, vt) == .Pair_Int {
+			sel_pair_store(s, p, val, s.fn.values[int(args[0])].type)
+			return
+		}
 		if !sel_mem_kind_ok(s, vt) {
 			sel_fail(s, "store of unsupported type")
 			return
@@ -444,6 +526,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Store, type = vt, a = m_vreg(p), b = m_vreg(val)})
 
 	case .Field_Ptr:
+		if sel_pair_operand(s, args[0]) {
+			sel_fail(s, "field pointer on a 2-word value")
+			return
+		}
 		v := sel_vreg(s, inst.result)
 		base := sel_vreg(s, args[0])
 		if s.failed {
@@ -456,6 +542,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 
 	case .Elem_Ptr:
+		if sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
+			sel_fail(s, "element pointer on a 2-word value")
+			return
+		}
 		v := sel_vreg(s, inst.result)
 		base := sel_vreg(s, args[0])
 		idx := sel_vreg(s, args[1])
@@ -503,6 +593,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Proc_Addr, type = inst.type, dst = m_vreg(v), imm = i64(inst.int_value)})
 
 	case .Select:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[1]) || sel_pair_operand(s, args[2]) {
+			sel_fail(s, "select of a 2-word value")
+			return
+		}
 		v := sel_vreg(s, inst.result)
 		cond := sel_vreg(s, args[0])
 		x := sel_vreg(s, args[1])
@@ -632,7 +726,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		cls, ok := sel_class(s, inst.type)
-		if !ok {
+		if !ok || cls == .Pair_Int {
 			sel_fail(s, "call result of unsupported type")
 			return
 		}
@@ -692,7 +786,13 @@ sel_phi_copies :: proc(s: ^Sel, from, to: ir.Block_ID, edge: int) {
 				par = s.mir.next_par
 				has_par = true
 			}
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(dst), a = m_vreg(src), par = par})
+			if ir.value_class(s.tt, inst.type) == .Pair_Int {
+				for w in 0 ..< 2 {
+					m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(dst, w), a = m_vreg_word(src, w), par = par})
+				}
+			} else {
+				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(dst), a = m_vreg(src), par = par})
+			}
 			break
 		}
 	}
@@ -744,6 +844,10 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 		if len(args) == 1 {
 			t := s.fn.values[int(args[0])].type
 			cls := ir.value_class(s.tt, t)
+			if cls == .Pair_Int {
+				sel_fail(s, "return of a 2-word value")
+				return
+			}
 			v := sel_vreg(s, args[0])
 			if s.failed {
 				return
@@ -766,4 +870,51 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 	case:
 		sel_fail(s, "unsupported terminator")
 	}
+}
+
+// --- 2-word (pair) legalization ---
+//
+// The MIR operand model is one machine word per operand, so a 2-word value is
+// legalized into one instruction per word: both words belong to the same vreg
+// and therefore to one pair live interval (two registers or a 16-byte slot),
+// which is what exercises pair allocation end to end.
+
+@(private)
+sel_pair_mov :: proc(s: ^Sel, dst, src: ir.Value_ID) {
+	d := sel_vreg(s, dst)
+	x := sel_vreg(s, src)
+	if s.failed {
+		return
+	}
+	s.mir.next_par += 1
+	par := s.mir.next_par
+	type_id := s.fn.values[int(dst)].type
+	// One parallel-move group: both words are read before either is written,
+	// so crossed register assignments resolve correctly.
+	for w in 0 ..< 2 {
+		m_emit(s.mir, M_Instr{op = .Mov, type = type_id, dst = m_vreg_word(d, w), a = m_vreg_word(x, w), par = par})
+	}
+}
+
+@(private)
+sel_pair_load :: proc(s: ^Sel, dst: VReg, addr: VReg, addr_type: types.ID) {
+	// Two address temporaries: the first word's destination may reuse the
+	// address register (their intervals do not overlap), so the second word
+	// must read an address that is still live.
+	lo := m_new_vreg(s.mir, .Int, addr_type)
+	hi := m_new_vreg(s.mir, .Int, addr_type)
+	m_emit(s.mir, M_Instr{op = .Mov, type = addr_type, dst = m_vreg(lo), a = m_vreg(addr)})
+	m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(hi), a = m_vreg(lo), imm = 8})
+	m_emit(s.mir, M_Instr{op = .Load, type = types.INT, dst = m_vreg_word(dst, 0), a = m_vreg(lo)})
+	m_emit(s.mir, M_Instr{op = .Load, type = types.INT, dst = m_vreg_word(dst, 1), a = m_vreg(hi)})
+}
+
+@(private)
+sel_pair_store :: proc(s: ^Sel, addr: VReg, val: VReg, addr_type: types.ID) {
+	lo := m_new_vreg(s.mir, .Int, addr_type)
+	hi := m_new_vreg(s.mir, .Int, addr_type)
+	m_emit(s.mir, M_Instr{op = .Mov, type = addr_type, dst = m_vreg(lo), a = m_vreg(addr)})
+	m_emit(s.mir, M_Instr{op = .Lea, type = addr_type, dst = m_vreg(hi), a = m_vreg(lo), imm = 8})
+	m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(lo), b = m_vreg_word(val, 0)})
+	m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(hi), b = m_vreg_word(val, 1)})
 }

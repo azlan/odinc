@@ -109,9 +109,11 @@ cond_of_fpred :: proc(pred: ir.Cmp_Pred) -> Condition {
 // --- Operand moves ---
 
 @(private)
-enc_slot_disp :: proc(s: ^M_Encoder, v: u32) -> i32 {
+enc_slot_disp :: proc(s: ^M_Encoder, v: u32, word: u8 = 0) -> i32 {
 	assert(int(v) < len(s.slots), "MIR vreg has no slot")
-	return -s.slots[int(v)]
+	// Slots grow downwards; the second word of a 2-word value sits 8 bytes
+	// above the first.
+	return -(s.slots[int(v)] - i32(8 * word))
 }
 
 @(private)
@@ -128,7 +130,7 @@ enc_load_gp :: proc(s: ^M_Encoder, op: M_Operand, reg: Reg) {
 	e := &s.m.e
 	switch op.kind {
 	case .VReg:
-		mov_r64_m64(e, reg, .RBP, enc_slot_disp(s, op.id))
+		mov_r64_m64(e, reg, .RBP, enc_slot_disp(s, op.id, op.word))
 	case .GP:
 		if Reg(op.id) != reg {
 			mov_r64_r64(e, reg, Reg(op.id))
@@ -149,7 +151,7 @@ enc_store_gp :: proc(s: ^M_Encoder, op: M_Operand, reg: Reg) {
 	e := &s.m.e
 	switch op.kind {
 	case .VReg:
-		mov_m64_r64(e, .RBP, enc_slot_disp(s, op.id), reg)
+		mov_m64_r64(e, .RBP, enc_slot_disp(s, op.id, op.word), reg)
 	case .GP:
 		if Reg(op.id) != reg {
 			mov_r64_r64(e, Reg(op.id), reg)
@@ -168,7 +170,7 @@ enc_load_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
 	e := &s.m.e
 	switch op.kind {
 	case .VReg:
-		disp := enc_slot_disp(s, op.id)
+		disp := enc_slot_disp(s, op.id, op.word)
 		if is_f32 {
 			movss_xmm_m32(e, xmm, .RBP, disp)
 		} else {
@@ -204,7 +206,7 @@ enc_store_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
 	e := &s.m.e
 	switch op.kind {
 	case .VReg:
-		disp := enc_slot_disp(s, op.id)
+		disp := enc_slot_disp(s, op.id, op.word)
 		if is_f32 {
 			movss_m32_xmm(e, .RBP, disp, xmm)
 		} else {

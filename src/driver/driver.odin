@@ -350,7 +350,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 	if !has_foreign {
 		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats, backend, regalloc, passes)
 		if show_timings && backend == .SSA {
-			fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct, %d vreg(s), %d spilled, %d in register(s), %d folded reload(s), %d coalesced move(s)", module.ssa_procs, module.ssa_fallbacks, module.ssa_vregs, module.ssa_spilled, module.ssa_in_regs, module.ssa_folds, module.ssa_coalesced)
+			fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct, %d vreg(s), %d spilled, %d in register(s), %d folded reload(s), %d coalesced move(s), %d split(s), %d remat use(s), %d 2-word value(s), %d peep(s)", module.ssa_procs, module.ssa_fallbacks, module.ssa_vregs, module.ssa_spilled, module.ssa_in_regs, module.ssa_folds, module.ssa_coalesced, module.ssa_splits, module.ssa_remat, module.ssa_pair_regs, module.ssa_peeps)
 			fmt.eprintfln("timings: ssa passes: %d alloca(s) promoted, %d const fold(s), %d copy/phi unified, %d inst(s) eliminated, %d block(s) removed", module.ssa_promoted, module.ssa_folded, module.ssa_unified, module.ssa_eliminated, module.ssa_blocks)
 		}
 		defer delete(module.text)
@@ -382,7 +382,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 		if show_timings {
 			fmt.eprintfln("timings: emit %.1f ms", time.duration_milliseconds(time.tick_diff(t_emit0, time.tick_now())))
 			if backend == .SSA {
-				fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct, %d vreg(s), %d spilled, %d in register(s), %d folded reload(s), %d coalesced move(s)", module.ssa_procs, module.ssa_fallbacks, module.ssa_vregs, module.ssa_spilled, module.ssa_in_regs, module.ssa_folds, module.ssa_coalesced)
+				fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct, %d vreg(s), %d spilled, %d in register(s), %d folded reload(s), %d coalesced move(s), %d split(s), %d remat use(s), %d 2-word value(s), %d peep(s)", module.ssa_procs, module.ssa_fallbacks, module.ssa_vregs, module.ssa_spilled, module.ssa_in_regs, module.ssa_folds, module.ssa_coalesced, module.ssa_splits, module.ssa_remat, module.ssa_pair_regs, module.ssa_peeps)
 				fmt.eprintfln("timings: ssa passes: %d alloca(s) promoted, %d const fold(s), %d copy/phi unified, %d inst(s) eliminated, %d block(s) removed", module.ssa_promoted, module.ssa_folded, module.ssa_unified, module.ssa_eliminated, module.ssa_blocks)
 			}
 		}

@@ -84,8 +84,13 @@ M_Loc :: struct {
 M_Alloc :: struct {
 	mode:       Regalloc_Mode,
 	slots:      []i32,   // .Spill: per vreg positive distance below rbp
-	locs:       []M_Loc, // .Linear: per vreg location
+	locs:       []M_Loc, // per vreg: the location of its first segment
 	frame_size: int,
+	// .Linear: the segment chain of every vreg after splitting (the machine
+	// verifier and the rewrite consume it). segs is ordered by creation;
+	// seg_head[v] is the first segment of vreg v, linked through Ra_Seg.next.
+	segs:      []Ra_Seg,
+	seg_head:  []int,
 	// Callee-saved GP registers used by the function, with the frame distance
 	// of their save slot (prologue stores, epilogue restores).
 	saved_gp:    [5]Reg,
@@ -100,11 +105,16 @@ M_Alloc :: struct {
 	call_crossing: int,
 	coalesced:     int,
 	folds:         int,
+	splits:        int, // intervals split for a second chance at a register
+	remat:         int, // uses served by rematerialization instead of a reload
+	peeps:         int, // post-allocation peephole rewrites
 }
 
 m_alloc_destroy :: proc(alloc: ^M_Alloc) {
 	delete(alloc.slots)
 	delete(alloc.locs)
+	delete(alloc.segs)
+	delete(alloc.seg_head)
 	alloc^ = M_Alloc{}
 }
 
@@ -352,7 +362,14 @@ ra_build_liveness :: proc(fn: ^M_Function) -> Ra_Liveness {
 	return lv
 }
 
-// --- Live intervals ---
+// --- Live intervals and segments ---
+
+@(private)
+Remat_Kind :: enum u8 {
+	None,
+	Const, // defined by Mov_Imm: every use becomes an immediate
+	Addr,  // defined by Alloca/Global_Addr/Proc_Addr: re-emit instead of reload
+}
 
 @(private)
 Ra_Interval :: struct {
@@ -362,32 +379,389 @@ Ra_Interval :: struct {
 	weight:        f64,
 	hint:          int, // vreg to coalesce with, or -1
 	words:         u8,
-	loc:           M_Loc,
-	slot_id:       int,
-	spilled:       bool,
 	crossed_calls: int,
-	active:        bool,
+	remat:         Remat_Kind,
+	remat_inst:    int, // MIR index of the defining instruction (remat template)
+	remat_imm:     i64, // constant value for Remat_Kind.Const
+	loop_carried:  bool, // extended across a back edge: splitting is unsafe
 }
 
 @(private)
 Ra_Slot :: struct {
 	size: int,
-	end:  int, // last position of the interval assigned to it
+	end:  int, // last position of the segment assigned to it
 }
 
 @(private)
-ra_key_vreg :: proc(key, nv: int) -> int { return key % nv }
+Ra_Seg_State :: enum u8 {
+	Unhandled, // queued for allocation
+	Active,    // holds a register
+	Spilled,   // lives in a stack slot
+	Remat,     // constant: every use is materialized as an immediate
+}
+
+// Ra_Seg is one contiguous range of one virtual register with one location.
+// Splitting replaces a range by a chain of segments; the head keeps the
+// original register assignment for the positions before the split point.
+@(private)
+Ra_Seg :: struct {
+	vreg:       int,
+	start:      int, // doubled position, [start, end)
+	end:        int,
+	weight:     f64,
+	loc:        M_Loc,
+	slot_id:    int,
+	state:      Ra_Seg_State,
+	next:       int, // next segment of the same vreg in time order, -1 at the end
+	remat_imm:    i64, // Remat only: the constant to materialize
+	remat_inst:   int, // >= 0: MIR instruction to re-emit when this segment gets a register
+	crossed_calls: int, // call clobber points inside [start, end)
+}
+
+@(private)
+Ra_Use_Index :: struct {
+	positions: []int, // per vreg, sorted doubled use positions
+	offset:    []int, // per vreg start into positions
+	count:     []int, // per vreg number of uses
+}
+
+@(private)
+ra_use_index_destroy :: proc(u: ^Ra_Use_Index) {
+	delete(u.positions)
+	delete(u.offset)
+	delete(u.count)
+	u^ = Ra_Use_Index{}
+}
+
+// ra_next_use returns the first use position of vreg `v` in [from, limit), or
+// `limit` when there is none.
+@(private)
+ra_next_use :: proc(u: ^Ra_Use_Index, v: int, from: int, limit: int) -> int {
+	for i in u.offset[v] ..< u.offset[v] + u.count[v] {
+		p := u.positions[i]
+		if p < from {
+			continue
+		}
+		if p >= limit {
+			return limit
+		}
+		return p
+	}
+	return limit
+}
+
+// Ra_Heap is a binary min-heap of segment indices ordered by (start, index):
+// deterministic and O(log n) for the split tails pushed during allocation.
+@(private)
+Ra_Heap :: struct {
+	items: [dynamic]int,
+}
+
+@(private)
+ra_heap_less :: proc(segs: []Ra_Seg, a, b: int) -> bool {
+	if segs[a].start != segs[b].start {
+		return segs[a].start < segs[b].start
+	}
+	return a < b
+}
+
+@(private)
+ra_heap_push :: proc(h: ^Ra_Heap, segs: []Ra_Seg, si: int) {
+	append(&h.items, si)
+	i := len(h.items) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !ra_heap_less(segs, h.items[i], h.items[parent]) {
+			break
+		}
+		h.items[i], h.items[parent] = h.items[parent], h.items[i]
+		i = parent
+	}
+}
+
+@(private)
+ra_heap_pop :: proc(h: ^Ra_Heap, segs: []Ra_Seg) -> int {
+	top := h.items[0]
+	last := pop(&h.items)
+	if len(h.items) > 0 {
+		h.items[0] = last
+		i := 0
+		for {
+			l := 2 * i + 1
+			r := l + 1
+			small := i
+			if l < len(h.items) && ra_heap_less(segs, h.items[l], h.items[small]) {
+				small = l
+			}
+			if r < len(h.items) && ra_heap_less(segs, h.items[r], h.items[small]) {
+				small = r
+			}
+			if small == i {
+				break
+			}
+			h.items[i], h.items[small] = h.items[small], h.items[i]
+			i = small
+		}
+	}
+	return top
+}
+
+// --- Bank and location helpers ---
+
+@(private)
+ra_vreg_words :: proc(fn: ^M_Function, v: int) -> u8 {
+	class := fn.vregs[v].class
+	if class == .Pair_Int || class == .Pair_Float {
+		return 2
+	}
+	return 1
+}
+
+@(private)
+ra_vreg_is_float :: proc(fn: ^M_Function, v: int) -> bool {
+	class := fn.vregs[v].class
+	return class == .Float || class == .Pair_Float
+}
+
+@(private)
+ra_loc_eq :: proc(a, b: M_Loc) -> bool {
+	if a.kind != b.kind {
+		return false
+	}
+	#partial switch a.kind {
+	case .GP, .XMM:
+		return a.reg == b.reg && a.reg2 == b.reg2
+	case .Slot:
+		return a.slot == b.slot
+	}
+	return true
+}
+
+// ra_seg_reg_ok reports whether `reg` can be assigned to segment `cur` in the
+// given bank: it must respect call clobber points (fixed ABI intervals) and not
+// be held by an active overlapping segment.
+@(private)
+ra_seg_reg_ok :: proc(reg: u8, kind: M_Loc_Kind, active: []int, segs: []Ra_Seg, cur: ^Ra_Seg) -> bool {
+	if cur.crossed_calls > 0 {
+		if kind == .XMM {
+			return false // every XMM register is caller-saved
+		}
+		if kind == .GP && ra_gp_caller_saved(Reg(reg)) {
+			return false
+		}
+	}
+	for ai in active {
+		s := &segs[ai]
+		if s.loc.kind != kind {
+			continue
+		}
+		if s.loc.reg == reg || s.loc.reg2 == reg {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+ra_seg_loc_ok :: proc(loc: M_Loc, active: []int, segs: []Ra_Seg, cur: ^Ra_Seg) -> bool {
+	if !ra_seg_reg_ok(loc.reg, loc.kind, active, segs, cur) {
+		return false
+	}
+	if loc.reg2 != 0 && !ra_seg_reg_ok(loc.reg2, loc.kind, active, segs, cur) {
+		return false
+	}
+	return true
+}
+
+@(private)
+ra_active_insert :: proc(active: ^[dynamic]int, idx: int, segs: []Ra_Seg) {
+	end := segs[idx].end
+	i := 0
+	for i < len(active^) && segs[active[i]].end <= end {
+		i += 1
+	}
+	inject_at(active, i, idx)
+}
+
+@(private)
+ra_active_remove :: proc(active: ^[dynamic]int, idx: int) {
+	for i in 0 ..< len(active^) {
+		if active[i] == idx {
+			ordered_remove(active, i)
+			return
+		}
+	}
+}
+
+@(private)
+ra_claim :: proc(loc: M_Loc, gp_used, xmm_used: ^[16]bool) {
+	if loc.kind == .GP {
+		gp_used[loc.reg] = true
+		if loc.reg2 != 0 {
+			gp_used[loc.reg2] = true
+		}
+	} else if loc.kind == .XMM {
+		xmm_used[loc.reg] = true
+		if loc.reg2 != 0 {
+			xmm_used[loc.reg2] = true
+		}
+	}
+}
+
+@(private)
+ra_release :: proc(loc: M_Loc, gp_used, xmm_used: ^[16]bool) {
+	if loc.kind == .GP {
+		gp_used[loc.reg] = false
+		if loc.reg2 != 0 {
+			gp_used[loc.reg2] = false
+		}
+	} else if loc.kind == .XMM {
+		xmm_used[loc.reg] = false
+		if loc.reg2 != 0 {
+			xmm_used[loc.reg2] = false
+		}
+	}
+}
+
+// ra_crossed_calls counts the call clobber points inside [start, end).
+@(private)
+ra_crossed_calls :: proc(call_positions: []int, start, end: int) -> int {
+	n := 0
+	for p in call_positions {
+		if start < 2 * p + 2 && 2 * p < end {
+			n += 1
+		}
+	}
+	return n
+}
+
+// ra_spill_seg assigns segment `seg` a stack slot (reusing a slot whose
+// previous occupant ended before this segment starts).
+@(private)
+ra_spill_seg :: proc(fn: ^M_Function, seg: ^Ra_Seg, slot_list: ^[dynamic]Ra_Slot) {
+	seg.state = .Spilled
+	seg.loc = M_Loc{kind = .Slot}
+	size := int(ra_vreg_words(fn, seg.vreg)) * 8
+	for &sl, si in slot_list {
+		if sl.size >= size && sl.end < seg.start {
+			sl.end = seg.end
+			seg.slot_id = si
+			return
+		}
+	}
+	append(slot_list, Ra_Slot{size = size, end = seg.end})
+	seg.slot_id = len(slot_list^) - 1
+}
+
+// ra_find_partner picks the second register of a 2-word segment.
+@(private)
+ra_find_partner :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, first: u8) -> u8 {
+	if ra_vreg_is_float(fn, cur.vreg) {
+		for x in XMM_ALLOCATABLE {
+			if xmm_used[x] || u8(x) == first {
+				continue
+			}
+			if ra_seg_reg_ok(u8(x), .XMM, active, segs, cur) {
+				return u8(x)
+			}
+		}
+	} else {
+		for r in GP_ALLOCATABLE {
+			if gp_used[r] || u8(r) == first {
+				continue
+			}
+			if ra_seg_reg_ok(u8(r), .GP, active, segs, cur) {
+				return u8(r)
+			}
+		}
+	}
+	return 0
+}
+
+// ra_pick_regs assigns registers to `cur`: the coalescing hint first (only for
+// a vreg's first segment), then any free register of the right bank, then a
+// partner register for 2-word values.
+@(private)
+ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Seg, gp_used, xmm_used: ^[16]bool, hint: M_Loc, has_hint: bool) -> (M_Loc, bool) {
+	is_float := ra_vreg_is_float(fn, cur.vreg)
+	words := int(ra_vreg_words(fn, cur.vreg))
+	picked := M_Loc{}
+	if has_hint {
+		bank_ok := (is_float && hint.kind == .XMM) || (!is_float && hint.kind == .GP)
+		if bank_ok && ra_seg_loc_ok(hint, active, segs, cur) {
+			picked = M_Loc{kind = hint.kind, reg = hint.reg}
+			if words == 2 {
+				picked.reg2 = ra_find_partner(fn, cur, active, segs, gp_used, xmm_used, picked.reg)
+				if picked.reg2 == 0 {
+					picked = M_Loc{}
+				}
+			}
+			if picked.kind != .None {
+				return picked, true
+			}
+		}
+	}
+	if is_float {
+		for x in XMM_ALLOCATABLE {
+			if xmm_used[x] {
+				continue
+			}
+			if ra_seg_reg_ok(u8(x), .XMM, active, segs, cur) {
+				picked = M_Loc{kind = .XMM, reg = u8(x)}
+				break
+			}
+		}
+	} else {
+		for r in GP_ALLOCATABLE {
+			if gp_used[r] {
+				continue
+			}
+			if ra_seg_reg_ok(u8(r), .GP, active, segs, cur) {
+				picked = M_Loc{kind = .GP, reg = u8(r)}
+				break
+			}
+		}
+	}
+	if picked.kind == .None {
+		return M_Loc{}, false
+	}
+	if words == 2 {
+		picked.reg2 = ra_find_partner(fn, cur, active, segs, gp_used, xmm_used, picked.reg)
+		if picked.reg2 == 0 {
+			return M_Loc{}, false
+		}
+	}
+	return picked, true
+}
 
 // --- Driver ---
 
 // allocate_mir allocates every virtual register of `fn`: all-spilled in .Spill
 // mode, linear scan in .Linear mode. `outgoing` is the outgoing call-argument
 // area size; it is reserved at the bottom of the frame.
-allocate_mir :: proc(fn: ^M_Function, outgoing: int, mode: Regalloc_Mode = .Linear) -> M_Alloc {
+allocate_mir :: proc(fn: ^M_Function, outgoing: int, mode: Regalloc_Mode = .Linear, verify := false) -> M_Alloc {
 	if mode == .Spill {
-		return ra_allocate_spill(fn, outgoing)
+		alloc := ra_allocate_spill(fn, outgoing)
+		if verify {
+			ra_verify_or_panic(fn, &alloc)
+		}
+		return alloc
 	}
-	return ra_allocate_linear(fn, outgoing)
+	return ra_allocate_linear(fn, outgoing, verify)
+}
+
+// ra_verify_or_panic runs the machine-level verifier and aborts on failure.
+// Debug only: tests and ODINC_SSA_VERIFY=1 reach it.
+@(private)
+ra_verify_or_panic :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
+	errs := verify_allocation(fn, alloc)
+	defer verify_errors_destroy(&errs)
+	if len(errs) > 0 {
+		for e in errs {
+			fmt.eprintfln("ssa verifier: %s", e)
+		}
+		panic("SSA machine verification failed")
+	}
 }
 
 // ra_allocate_spill is the M8.2 reference allocator: one frame slot per vreg.
@@ -399,7 +773,8 @@ ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 	alloc.vregs = len(fn.vregs)
 	used := 0
 	for &slot, i in alloc.slots {
-		used = align_up_int(used + 8, 8)
+		words := int(ra_vreg_words(fn, i))
+		used = align_up_int(used + words * 8, 8)
 		slot = i32(used)
 		alloc.locs[i] = M_Loc{kind = .Slot, slot = slot}
 	}
@@ -423,98 +798,26 @@ ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 	return alloc
 }
 
-@(private)
-ra_vreg_words :: proc(fn: ^M_Function, v: int) -> u8 {
-	class := fn.vregs[v].class
-	if class == .Pair_Int || class == .Pair_Float {
-		return 2
+// ra_remat_kind classifies a value's definition for rematerialization.@(private)
+ra_remat_kind :: proc(fn: ^M_Function, v: int, def_inst: int) -> (Remat_Kind, i64) {
+	if def_inst < 0 || ra_vreg_words(fn, v) != 1 {
+		return .None, 0
 	}
-	return 1
-}
-
-@(private)
-ra_vreg_is_float :: proc(fn: ^M_Function, v: int) -> bool {
-	class := fn.vregs[v].class
-	return class == .Float || class == .Pair_Float
-}
-
-// ra_reg_ok reports whether `reg` can be assigned to interval `cur` in the
-// given bank: it must respect call clobber points (fixed ABI intervals) and not
-// be held by an active overlapping interval.
-@(private)
-ra_reg_ok :: proc(reg: u8, kind: M_Loc_Kind, intervals: []Ra_Interval, active: []int, cur: ^Ra_Interval) -> bool {
-	if cur.crossed_calls > 0 {
-		if kind == .XMM {
-			return false // every XMM register is caller-saved
+	inst := &fn.insts[def_inst]
+	#partial switch inst.op {
+	case .Mov_Imm:
+		// Only constants the encoder materializes in one short instruction.
+		if u64(inst.imm) <= 0xffff_ffff {
+			return .Const, inst.imm
 		}
-		if kind == .GP && ra_gp_caller_saved(Reg(reg)) {
-			return false
-		}
+	case .Alloca, .Global_Addr, .Proc_Addr:
+		return .Addr, 0
 	}
-	for ai in active {
-		iv := &intervals[ai]
-		if iv.loc.kind != kind {
-			continue
-		}
-		if iv.loc.reg == reg || iv.loc.reg2 == reg {
-			return false
-		}
-	}
-	return true
+	return .None, 0
 }
 
 @(private)
-ra_loc_ok :: proc(loc: M_Loc, intervals: []Ra_Interval, active: []int, cur: ^Ra_Interval) -> bool {
-	if !ra_reg_ok(loc.reg, loc.kind, intervals, active, cur) {
-		return false
-	}
-	if loc.reg2 != 0 && !ra_reg_ok(loc.reg2, loc.kind, intervals, active, cur) {
-		return false
-	}
-	return true
-}
-
-@(private)
-ra_active_insert :: proc(active: ^[dynamic]int, idx: int, intervals: []Ra_Interval) {
-	end := intervals[idx].end
-	i := 0
-	for i < len(active^) && intervals[active[i]].end <= end {
-		i += 1
-	}
-	inject_at(active, i, idx)
-}
-
-@(private)
-ra_active_remove :: proc(active: ^[dynamic]int, idx: int) {
-	for i in 0 ..< len(active^) {
-		if active[i] == idx {
-			ordered_remove(active, i)
-			return
-		}
-	}
-}
-
-// ra_spill assigns interval `iv` a spill slot (reusing a slot whose previous
-// occupant ended before this interval starts).
-@(private)
-ra_spill :: proc(iv: ^Ra_Interval, slot_list: ^[dynamic]Ra_Slot) {
-	iv.spilled = true
-	iv.active = false
-	iv.loc = M_Loc{kind = .Slot}
-	size := int(iv.words) * 8
-	for &sl, si in slot_list {
-		if sl.size >= size && sl.end < iv.start {
-			sl.end = iv.end
-			iv.slot_id = si
-			return
-		}
-	}
-	append(slot_list, Ra_Slot{size = size, end = iv.end})
-	iv.slot_id = len(slot_list^) - 1
-}
-
-@(private)
-ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
+ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M_Alloc {
 	alloc := M_Alloc{mode = .Linear}
 	nv := len(fn.vregs)
 	alloc.vregs = nv
@@ -536,13 +839,25 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 	present := make([]bool, nv)
 	defer delete(present)
 	for &iv, i in intervals {
-		iv = Ra_Interval{vreg = i, start = max(int), end = -1, hint = -1, slot_id = -1, words = ra_vreg_words(fn, i)}
+		iv = Ra_Interval{vreg = i, start = max(int), end = -1, hint = -1, remat_inst = -1, words = ra_vreg_words(fn, i)}
+	}
+	// Use positions per vreg (sorted): needed for split points and weights.
+	raw_use_vreg := make([dynamic]int)
+	raw_use_pos := make([dynamic]int)
+	defer {
+		delete(raw_use_vreg)
+		delete(raw_use_pos)
 	}
 	uses := make([dynamic]int)
 	defs := make([dynamic]int)
 	defer {
 		delete(uses)
 		delete(defs)
+	}
+	def_inst := make([]int, nv)
+	defer delete(def_inst)
+	for &d in def_inst {
+		d = -1
 	}
 	it := Ra_Unit_Iter{insts = fn.insts[:]}
 	for {
@@ -565,6 +880,8 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 				iv.start = 2 * pos
 			}
 			iv.weight += w
+			append(&raw_use_vreg, u)
+			append(&raw_use_pos, 2 * pos)
 		}
 		for d in defs {
 			iv := &intervals[d]
@@ -581,7 +898,34 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 			if def_pos > iv.end {
 				iv.end = def_pos
 			}
+			if def_inst[d] < 0 {
+				def_inst[d] = pos
+			}
 		}
+	}
+	// Bucket the uses by vreg, preserving the walk order.
+	use_idx := Ra_Use_Index{
+		offset = make([]int, nv + 1),
+		count  = make([]int, nv),
+	}
+	defer ra_use_index_destroy(&use_idx)
+	for u in raw_use_vreg {
+		use_idx.count[u] += 1
+	}
+	total := 0
+	for v in 0 ..< nv {
+		use_idx.offset[v] = total
+		total += use_idx.count[v]
+	}
+	use_idx.offset[nv] = total
+	use_idx.positions = make([]int, total)
+	fill := make([]int, nv)
+	defer delete(fill)
+	copy(fill, use_idx.offset[:nv])
+	for i in 0 ..< len(raw_use_vreg) {
+		u := raw_use_vreg[i]
+		use_idx.positions[fill[u]] = raw_use_pos[i]
+		fill[u] += 1
 	}
 
 	// Entry parameters are defined by the prologue, before the body.
@@ -608,6 +952,10 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 				if !ra_bits_has(lv.live_in[s * lv.words:][:lv.words], v) {
 					continue
 				}
+				// A value live at the target of a back edge flows around the
+				// loop: splitting it at a later position would leave the next
+				// iteration reading a clobbered register.
+				intervals[v].loop_carried = true
 				end := 2 * lv.blocks[bi].last + 1
 				if intervals[v].end < end {
 					intervals[v].end = end
@@ -625,6 +973,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 			}
 			if intervals[v].start > 2 * lv.blocks[bi].first {
 				intervals[v].start = 2 * lv.blocks[bi].first
+				intervals[v].loop_carried = true
 			}
 		}
 	}
@@ -634,7 +983,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 		}
 	}
 
-	// --- Fixed ABI clobber points (calls) ---
+	// --- Call clobber points ---
 	call_positions := make([dynamic]int)
 	defer delete(call_positions)
 	for &inst, i in fn.insts {
@@ -642,21 +991,21 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 			append(&call_positions, i)
 		}
 	}
-	for &iv in intervals {
-		crossed := 0
-		for p in call_positions {
-			// The call clobber occupies both halves of the doubled position.
-			if iv.start < 2 * p + 2 && 2 * p < iv.end {
-				crossed += 1
-			}
+
+	// --- Rematerialization candidates, call crossing, move hints ---
+	for v in 0 ..< nv {
+		if !present[v] {
+			continue
 		}
-		iv.crossed_calls = crossed
-		if crossed > 0 {
+		kind, imm := ra_remat_kind(fn, v, def_inst[v])
+		intervals[v].remat = kind
+		intervals[v].remat_imm = imm
+		intervals[v].remat_inst = def_inst[v]
+		intervals[v].crossed_calls = ra_crossed_calls(call_positions[:], intervals[v].start, intervals[v].end)
+		if intervals[v].crossed_calls > 0 {
 			alloc.call_crossing += 1
 		}
 	}
-
-	// --- Move hints (coalescing) ---
 	hint_of := make([]int, nv)
 	defer delete(hint_of)
 	for &h in hint_of {
@@ -679,25 +1028,6 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 		}
 	}
 
-	// --- Linear scan ---
-	// Intervals are visited by start position; keys pack (start, vreg) so a
-	// plain integer sort is deterministic without closures.
-	keys := make([dynamic]int, 0, nv)
-	defer delete(keys)
-	for v in 0 ..< nv {
-		if present[v] {
-			append(&keys, intervals[v].start * nv + v)
-		}
-	}
-	slice.sort(keys[:])
-
-	active := make([dynamic]int) // interval indices, sorted by end
-	defer delete(active)
-	gp_used := [16]bool{}
-	xmm_used := [16]bool{}
-	slot_list := make([dynamic]Ra_Slot)
-	defer delete(slot_list)
-
 	// Spill weights: uses normalized by interval length, with a bonus for
 	// values crossing calls (they can only live in callee-saved registers or
 	// slots, so evicting them is expensive).
@@ -709,188 +1039,141 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 		}
 	}
 
-	for ki := 0; ki < len(keys); ki += 1 {
-		idx := ra_key_vreg(keys[ki], nv)
-		cur := &intervals[idx]
-		for len(active) > 0 && intervals[active[0]].end <= cur.start {
-			removed := active[0]
-			iv := &intervals[removed]
-			iv.active = false
-			if iv.loc.kind == .GP {
-				gp_used[iv.loc.reg] = false
-				if iv.loc.reg2 != 0 {
-					gp_used[iv.loc.reg2] = false
-				}
-			} else if iv.loc.kind == .XMM {
-				xmm_used[iv.loc.reg] = false
-				if iv.loc.reg2 != 0 {
-					xmm_used[iv.loc.reg2] = false
-				}
-			}
+	// --- Segments: one per present vreg, split during the scan ---
+	segs := make([dynamic]Ra_Seg, 0, nv)
+	seg_head := make([]int, nv)
+	seg_last := make([]int, nv)
+	defer {
+		delete(segs)
+		delete(seg_head)
+		delete(seg_last)
+	}
+	for v in 0 ..< nv {
+		seg_head[v] = -1
+		seg_last[v] = -1
+	}
+	heap := Ra_Heap{}
+	defer delete(heap.items)
+	for v in 0 ..< nv {
+		if !present[v] {
+			continue
+		}
+		si := len(segs)
+		append(&segs, Ra_Seg{
+			vreg = v, start = intervals[v].start, end = intervals[v].end,
+			weight = intervals[v].weight, slot_id = -1, state = .Unhandled, next = -1,
+			remat_inst = -1, crossed_calls = intervals[v].crossed_calls,
+		})
+		seg_head[v] = si
+		seg_last[v] = si
+		ra_heap_push(&heap, segs[:], si)
+	}
+
+	// Benchmarking aid: ODINC_SSA_NOSPLIT disables interval splitting so the
+	// whole-interval spilling of M8.4 can be measured against it. Correctness
+	// never depends on it.
+	allow_split := os.get_env("ODINC_SSA_NOSPLIT", context.temp_allocator) == ""
+	active := make([dynamic]int) // segment indices, sorted by end
+	defer delete(active)
+	gp_used := [16]bool{}
+	xmm_used := [16]bool{}
+	slot_list := make([dynamic]Ra_Slot)
+	defer delete(slot_list)
+
+	for len(heap.items) > 0 {
+		si := ra_heap_pop(&heap, segs[:])
+		if segs[si].state != .Unhandled {
+			continue
+		}
+		// A constant split tail never needs storage: every use is an immediate.
+		if segs[si].remat_inst >= 0 && intervals[segs[si].vreg].remat == .Const {
+			segs[si].state = .Remat
+			segs[si].remat_imm = intervals[segs[si].vreg].remat_imm
+			segs[si].loc = M_Loc{}
+			alloc.remat += 1
+			continue
+		}
+		// Expire segments that end before this one starts.
+		for len(active) > 0 && segs[active[0]].end <= segs[si].start {
+			old := active[0]
+			ra_release(segs[old].loc, &gp_used, &xmm_used)
 			ordered_remove(&active, 0)
 		}
-
-		is_float := ra_vreg_is_float(fn, idx)
-		words := int(cur.words)
-		picked := M_Loc{}
-		found := false
-
-		// Hint first (move coalescing), then registers of the right bank.
-		if cur.hint >= 0 {
-			h := intervals[cur.hint].loc
-			if !intervals[cur.hint].spilled && h.kind != .None {
-				bank_ok := (is_float && h.kind == .XMM) || (!is_float && h.kind == .GP)
-				if bank_ok && ra_loc_ok(h, intervals, active[:], cur) {
-					picked = M_Loc{kind = h.kind, reg = h.reg}
-					found = true
-					if words == 2 {
-						// The hint only covers the first word; find a partner.
-						if is_float {
-							for x in XMM_ALLOCATABLE {
-								if xmm_used[x] || u8(x) == picked.reg {
-									continue
-								}
-								if ra_reg_ok(u8(x), .XMM, intervals, active[:], cur) {
-									picked.reg2 = u8(x)
-									break
-								}
-							}
-						} else {
-							for r in GP_ALLOCATABLE {
-								if gp_used[r] || u8(r) == picked.reg {
-									continue
-								}
-								if ra_reg_ok(u8(r), .GP, intervals, active[:], cur) {
-									picked.reg2 = u8(r)
-									break
-								}
-							}
-						}
-						if picked.reg2 == 0 {
-							found = false
-							picked = M_Loc{}
-						}
-					}
+		hint := M_Loc{}
+		has_hint := false
+		{
+			iv := &intervals[segs[si].vreg]
+			if iv.hint >= 0 && segs[si].start == iv.start && seg_head[iv.hint] >= 0 {
+				// The hint is the value a move reads: look at its location just
+				// before the current position (it may expire exactly here).
+				hint_pos := segs[si].start - 1
+				if hint_pos < 0 {
+					hint_pos = 0
+				}
+				hs := ra_seg_seek(segs[:], seg_head[iv.hint], hint_pos)
+				if hs >= 0 && segs[hs].state != .Spilled && segs[hs].state != .Remat && segs[hs].loc.kind != .None {
+					hint = segs[hs].loc
+					has_hint = true
 				}
 			}
 		}
-		if !found {
-			if is_float {
-				for x in XMM_ALLOCATABLE {
-					if xmm_used[x] {
-						continue
-					}
-					if ra_reg_ok(u8(x), .XMM, intervals, active[:], cur) {
-						picked = M_Loc{kind = .XMM, reg = u8(x)}
-						found = true
-						break
-					}
+		for {
+			loc, ok := ra_pick_regs(fn, &segs[si], active[:], segs[:], &gp_used, &xmm_used, hint, has_hint)
+			if ok {
+				segs[si].loc = loc
+				segs[si].state = .Active
+				ra_claim(loc, &gp_used, &xmm_used)
+				if ra_vreg_words(fn, segs[si].vreg) == 2 {
+					alloc.pair_regs += 1
 				}
-			} else {
-				for r in GP_ALLOCATABLE {
-					if gp_used[r] {
-						continue
-					}
-					if ra_reg_ok(u8(r), .GP, intervals, active[:], cur) {
-						picked = M_Loc{kind = .GP, reg = u8(r)}
-						found = true
-						break
-					}
+				alloc.in_regs += 1
+				ra_active_insert(&active, si, segs[:])
+				break
+			}
+			if intervals[segs[si].vreg].remat == .Const {
+				// Rematerialize instead of evicting or spilling: every use
+				// becomes an immediate and the defining move is dropped by
+				// the rewrite.
+				segs[si].state = .Remat
+				segs[si].remat_imm = intervals[segs[si].vreg].remat_imm
+				segs[si].loc = M_Loc{}
+				alloc.remat += 1
+				break
+			}
+			// Evict the active segment with the lowest weight when it is
+			// cheaper than spilling the current one.
+			// Lowest weight wins (strictly: equal weights keep the incumbent).
+			victim := -1
+			victim_weight := segs[si].weight
+			for ai in active {
+				if intervals[segs[ai].vreg].loop_carried {
+					continue // cannot be split safely: never evict it
+				}
+				if segs[ai].weight < victim_weight {
+					victim_weight = segs[ai].weight
+					victim = ai
 				}
 			}
-			if found && words == 2 {
-				picked.reg2 = 0
-				if is_float {
-					for x in XMM_ALLOCATABLE {
-						if xmm_used[x] || u8(x) == picked.reg {
-							continue
-						}
-						if ra_reg_ok(u8(x), .XMM, intervals, active[:], cur) {
-							picked.reg2 = u8(x)
-							break
-						}
-					}
-				} else {
-					for r in GP_ALLOCATABLE {
-						if gp_used[r] || u8(r) == picked.reg {
-							continue
-						}
-						if ra_reg_ok(u8(r), .GP, intervals, active[:], cur) {
-							picked.reg2 = u8(r)
-							break
-						}
-					}
-				}
-				if picked.reg2 == 0 {
-					found = false
-					picked = M_Loc{}
-				}
+			if victim >= 0 && segs[victim].start < segs[si].start {
+				ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], victim, segs[si].start, allow_split)
+				ra_release(segs[victim].loc, &gp_used, &xmm_used)
+				ra_active_remove(&active, victim)
+				continue
 			}
-		}
-
-		if found {
-			cur.loc = picked
-			cur.active = true
-			if picked.kind == .GP {
-				gp_used[picked.reg] = true
-				if picked.reg2 != 0 {
-					gp_used[picked.reg2] = true
-				}
-			} else if picked.kind == .XMM {
-				xmm_used[picked.reg] = true
-				if picked.reg2 != 0 {
-					xmm_used[picked.reg2] = true
-				}
-			}
-			if words == 2 {
-				alloc.pair_regs += 1
-			}
-			alloc.in_regs += 1
-			ra_active_insert(&active, idx, intervals)
-			continue
-		}
-
-		// No register: evict the active interval with the lowest weight when
-		// it is cheaper than spilling the current one.
-		victim := -1
-		victim_weight := cur.weight
-		for ai in active {
-			if intervals[ai].weight < victim_weight {
-				victim_weight = intervals[ai].weight
-				victim = ai
-			}
-		}
-		if victim >= 0 {
-			v := &intervals[victim]
-			if v.loc.kind == .GP {
-				gp_used[v.loc.reg] = false
-				if v.loc.reg2 != 0 {
-					gp_used[v.loc.reg2] = false
-				}
-			} else if v.loc.kind == .XMM {
-				xmm_used[v.loc.reg] = false
-				if v.loc.reg2 != 0 {
-					xmm_used[v.loc.reg2] = false
-				}
-			}
-			ra_active_remove(&active, victim)
-			ra_spill(v, &slot_list)
+			ra_spill_seg(fn, &segs[si], &slot_list)
 			alloc.spilled += 1
-			ki -= 1 // reprocess the current interval with the freed register
-			continue
+			break
 		}
-		ra_spill(cur, &slot_list)
-		alloc.spilled += 1
 	}
 
 	// --- Callee-saved registers used by the final assignment ---
 	for r in GP_CALLEE_SAVED {
 		used := false
-		for &iv in intervals {
-			if iv.spilled || iv.loc.kind != .GP {
+		for s in segs {
+			if s.loc.kind != .GP {
 				continue
 			}
-			if iv.loc.reg == u8(r) || iv.loc.reg2 == u8(r) {
+			if s.loc.reg == u8(r) || s.loc.reg2 == u8(r) {
 				used = true
 				break
 			}
@@ -905,23 +1188,114 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 	slot_offs := make([]i32, len(slot_list))
 	defer delete(slot_offs)
 	ra_layout_frame(fn, &alloc, slot_list[:], slot_offs, outgoing)
-	for &iv in intervals {
-		if iv.spilled {
-			alloc.locs[iv.vreg] = M_Loc{kind = .Slot, slot = slot_offs[iv.slot_id]}
-		} else if iv.loc.kind != .None {
-			alloc.locs[iv.vreg] = iv.loc
+	for &s in segs {
+		if s.state == .Spilled {
+			s.loc = M_Loc{kind = .Slot, slot = slot_offs[s.slot_id]}
 		}
 	}
+	for v in 0 ..< nv {
+		if seg_head[v] >= 0 {
+			alloc.locs[v] = segs[seg_head[v]].loc
+		}
+	}
+	alloc.segs = make([]Ra_Seg, len(segs))
+	copy(alloc.segs, segs[:])
+	alloc.seg_head = make([]int, nv)
+	copy(alloc.seg_head, seg_head)
 
+	if verify {
+		ra_verify_or_panic(fn, &alloc)
+	}
 	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
-		for &iv in intervals {
-			fmt.eprintf("interval v%d [%d,%d) w=%.2f calls=%d loc=%v reg=%d spill=%v\n", iv.vreg, iv.start, iv.end, iv.weight, iv.crossed_calls, iv.loc.kind, iv.loc.reg, iv.spilled)
+		for s, i in segs {
+			fmt.eprintf("seg %d v%d [%d,%d) state=%v reg=%d reg2=%d slot=%d\n", i, s.vreg, s.start, s.end, s.state, s.loc.reg, s.loc.reg2, s.loc.slot)
 		}
 	}
 	ra_rewrite(fn, &alloc)
+	ra_peepholes(fn, &alloc, fn.tt)
+	if verify {
+		errs := verify_rewritten(fn)
+		defer verify_errors_destroy(&errs)
+		if len(errs) > 0 {
+			for e in errs {
+				fmt.eprintfln("ssa verifier: %s", e)
+			}
+			panic("SSA machine verification failed after rewrite")
+		}
+	}
 	return alloc
 }
 
+// ra_seg_seek returns the segment of a chain covering position `pos` (or -1).
+@(private)
+ra_seg_seek :: proc(segs: []Ra_Seg, head: int, pos: int, inclusive_end := false) -> int {
+	s := head
+	for s >= 0 && (segs[s].end < pos || (segs[s].end == pos && !inclusive_end)) {
+		s = segs[s].next
+	}
+	if s >= 0 && segs[s].start <= pos {
+		return s
+	}
+	return -1
+}
+
+// ra_split_victim cuts the active segment `vi` at position `p`: the head keeps
+// its register for the positions before `p`, the gap up to the next use is
+// spilled, and the remainder is re-queued for a second chance at a register.
+// Constants are rematerialized at every later use instead of being stored.
+@(private)
+ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, heap: ^Ra_Heap, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, call_positions: []int, vi: int, p: int, requeue: bool) {
+	v := segs[vi].vreg
+	end := segs[vi].end
+	u := ra_next_use(use_idx, v, p, end)
+	segs[vi].end = p
+	alloc.splits += 1
+	if u >= end {
+		return
+	}
+	if !requeue {
+		// No second chance: the rest of the range simply lives in the slot.
+		ti := len(segs)
+		append(segs, Ra_Seg{vreg = v, start = p, end = end, slot_id = -1, next = -1, state = .Spilled, remat_inst = -1})
+		segs[seg_last[v]].next = ti
+		seg_last[v] = ti
+		ra_spill_seg(fn, &segs[ti], slot_list)
+		return
+	}
+	iv := &intervals[v]
+	if iv.remat == .Const && segs[vi].start > iv.start {
+		ti := len(segs)
+		append(segs, Ra_Seg{
+			vreg = v, start = u, end = end, slot_id = -1, next = -1,
+			state = .Remat, remat_imm = iv.remat_imm, remat_inst = iv.remat_inst,
+		})
+		segs[seg_last[v]].next = ti
+		seg_last[v] = ti
+		return
+	}
+	if u > p {
+		// The value is saved right after the split and reloaded at the next use.
+		ti := len(segs)
+		append(segs, Ra_Seg{vreg = v, start = p, end = u, slot_id = -1, next = -1, state = .Spilled, remat_inst = -1})
+		segs[seg_last[v]].next = ti
+		seg_last[v] = ti
+		ra_spill_seg(fn, &segs[ti], slot_list)
+	}
+	weight := segs[vi].weight * f64(end - u) / f64(end - segs[vi].start + 1)
+	remat_inst := -1
+	if iv.remat == .Addr && segs[vi].start > iv.start {
+		remat_inst = iv.remat_inst
+	}
+	ti := len(segs)
+	append(segs, Ra_Seg{
+		vreg = v, start = u, end = end, weight = weight, slot_id = -1, next = -1,
+		state = .Unhandled, remat_inst = remat_inst,
+		crossed_calls = ra_crossed_calls(call_positions, u, end),
+	})
+	segs[seg_last[v]].next = ti
+	seg_last[v] = ti
+	ra_heap_push(heap, segs[:], ti)
+}
 // ra_layout_frame assigns frame offsets: callee-saved save area, spill slots,
 // alloca objects, then the outgoing call area at the bottom. All distances are
 // below rbp.
@@ -975,7 +1349,7 @@ ra_operand_eq :: proc(a, b: M_Operand) -> bool {
 	case .Frame, .Stack:
 		return a.disp == b.disp
 	case .VReg, .GP, .XMM:
-		return a.id == b.id
+		return a.id == b.id && a.word == b.word
 	}
 	return false
 }
@@ -1055,33 +1429,142 @@ resolve_moves :: proc(moves: []M_Move) -> [dynamic]M_Move {
 	}
 	return out
 }
+// --- Rewrite ---
 
-// ra_operand maps one MIR operand to its allocated location.
+// Ra_Boundary is one location change of a vreg between consecutive segments:
+// a store, a reload, a register move, or a re-emitted definition (remat).
 @(private)
-ra_operand :: proc(op: M_Operand, alloc: ^M_Alloc) -> M_Operand {
+Ra_Boundary :: struct {
+	inst:       int, // emit before this MIR instruction
+	vreg:       int,
+	from:       M_Loc,
+	to:         M_Loc,
+	words:      u8,
+	type_id:    types.ID,
+	remat_inst: int, // >= 0: re-emit this MIR instruction with dst = to
+}
+
+@(private)
+ra_boundary_cmp :: proc(a, b: Ra_Boundary) -> bool {
+	if a.inst != b.inst {
+		return a.inst < b.inst
+	}
+	return a.vreg < b.vreg
+}
+
+// ra_map_operand resolves one vreg operand at doubled position `pos` to its
+// segment's location (or to an immediate for a rematerialized constant).
+@(private)
+ra_map_operand :: proc(alloc: ^M_Alloc, op: M_Operand, pos: int, is_def := false) -> M_Operand {
 	if op.kind != .VReg {
 		return op
 	}
-	loc := alloc.locs[int(op.id)]
-	switch loc.kind {
+	s := ra_seg_seek(alloc.segs, alloc.seg_head[int(op.id)], pos, is_def)
+	if s < 0 {
+		return op
+	}
+	seg := &alloc.segs[s]
+	if seg.state == .Remat {
+		return M_Operand{kind = .Imm, imm = seg.remat_imm}
+	}
+	w := int(op.word)
+	switch seg.loc.kind {
 	case .GP:
-		return m_gp(Reg(loc.reg))
+		return m_gp(Reg(w == 0 ? seg.loc.reg : seg.loc.reg2))
 	case .XMM:
-		return m_xmm(Xmm(loc.reg))
+		return m_xmm(Xmm(w == 0 ? seg.loc.reg : seg.loc.reg2))
 	case .Slot:
-		return m_frame(int(loc.slot))
+		return m_frame(int(seg.loc.slot) - 8 * w)
 	case .None:
 	}
 	return op
 }
 
-// ra_rewrite maps every vreg operand to its location and expands parallel-move
+@(private)
+ra_emit_boundary :: proc(fn: ^M_Function, out: ^[dynamic]M_Instr, b: Ra_Boundary) {
+	if b.remat_inst >= 0 {
+		tmpl := fn.insts[b.remat_inst]
+		tmpl.dst = m_gp(Reg(b.to.reg))
+		tmpl.a = M_Operand{}
+		tmpl.b = M_Operand{}
+		tmpl.par = 0
+		append(out, tmpl)
+		return
+	}
+	from := b.from
+	to := b.to
+	moves := make([dynamic]M_Move, 0, 2)
+	defer delete(moves)
+	for w in 0 ..< int(b.words) {
+		fw := from
+		tw := to
+		if b.words > 1 {
+			#partial switch from.kind {
+			case .GP: fw = M_Loc{kind = .GP, reg = w == 0 ? from.reg : from.reg2}
+			case .XMM: fw = M_Loc{kind = .XMM, reg = w == 0 ? from.reg : from.reg2}
+			case .Slot: fw = M_Loc{kind = .Slot, slot = from.slot - i32(8 * w)}
+			case .None:
+			}
+			#partial switch to.kind {
+			case .GP: tw = M_Loc{kind = .GP, reg = w == 0 ? to.reg : to.reg2}
+			case .XMM: tw = M_Loc{kind = .XMM, reg = w == 0 ? to.reg : to.reg2}
+			case .Slot: tw = M_Loc{kind = .Slot, slot = to.slot - i32(8 * w)}
+			case .None:
+			}
+		}
+		dst := loc_operand(tw)
+		src := loc_operand(fw)
+		if ra_operand_eq(dst, src) {
+			continue
+		}
+		append(&moves, M_Move{dst = dst, src = src, type_id = b.type_id})
+	}
+	if len(moves) == 0 {
+		return
+	}
+	resolved := resolve_moves(moves[:])
+	for mv in resolved {
+		append(out, M_Instr{op = .Mov, type = mv.type_id, dst = mv.dst, a = mv.src})
+	}
+	delete(resolved)
+}
+
+// ra_rewrite maps every vreg operand to the location of its segment at that
+// position, inserts the moves between segments, and expands parallel-move
 // groups into ordered sequential moves.
 @(private)
 ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
+	boundaries := make([dynamic]Ra_Boundary)
+	defer delete(boundaries)
+	for v in 0 ..< len(alloc.seg_head) {
+		s := alloc.seg_head[v]
+		for s >= 0 && alloc.segs[s].next >= 0 {
+			n := alloc.segs[s].next
+			a := alloc.segs[s]
+			b := alloc.segs[n]
+			if b.state != .Remat && !ra_loc_eq(a.loc, b.loc) {
+				bd := Ra_Boundary{
+					inst = b.start / 2, vreg = v, from = a.loc, to = b.loc,
+					words = ra_vreg_words(fn, v), type_id = fn.vregs[v].type, remat_inst = -1,
+				}
+				if b.remat_inst >= 0 && b.state == .Active {
+					bd.remat_inst = b.remat_inst
+				}
+				append(&boundaries, bd)
+			}
+			s = n
+		}
+	}
+	slice.sort_by(boundaries[:], ra_boundary_cmp)
+
 	out := make([dynamic]M_Instr, 0, len(fn.insts))
+	bi := 0
 	i := 0
 	for i < len(fn.insts) {
+		for bi < len(boundaries) && boundaries[bi].inst <= i {
+			ra_emit_boundary(fn, &out, boundaries[bi])
+			bi += 1
+		}
 		inst := fn.insts[i]
 		if inst.par != 0 {
 			j := i
@@ -1090,8 +1573,8 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 			}
 			moves := make([]M_Move, j - i)
 			for k in i ..< j {
-				dst := ra_operand(fn.insts[k].dst, alloc)
-				src := ra_operand(fn.insts[k].a, alloc)
+				dst := ra_map_operand(alloc, fn.insts[k].dst, 2 * i, true)
+				src := ra_map_operand(alloc, fn.insts[k].a, 2 * i)
 				if ra_operand_eq(dst, src) {
 					alloc.coalesced += 1
 				}
@@ -1109,9 +1592,18 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 			i = j
 			continue
 		}
-		inst.dst = ra_operand(inst.dst, alloc)
-		inst.a = ra_operand(inst.a, alloc)
-		inst.b = ra_operand(inst.b, alloc)
+		if inst.dst.kind == .VReg {
+			ds := ra_seg_seek(alloc.segs, alloc.seg_head[int(inst.dst.id)], 2 * i + 1, true)
+			if ds >= 0 && alloc.segs[ds].state == .Remat {
+				// The value has no storage: all uses are immediates, so the
+				// defining instruction is dead.
+				i += 1
+				continue
+			}
+		}
+		inst.dst = ra_map_operand(alloc, inst.dst, 2 * i + 1, true)
+		inst.a = ra_map_operand(alloc, inst.a, 2 * i)
+		inst.b = ra_map_operand(alloc, inst.b, 2 * i)
 		if inst.op == .Mov && ra_operand_eq(inst.dst, inst.a) {
 			alloc.coalesced += 1
 			i += 1

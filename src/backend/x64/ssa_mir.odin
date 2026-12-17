@@ -92,6 +92,11 @@ M_Operand_Kind :: enum u8 { None, VReg, GP, XMM, Frame, Stack, Imm }
 M_Operand :: struct {
 	kind: M_Operand_Kind,
 	id:   u32, // vreg id or physical register number
+	// Which machine word of a 2-word value this operand names (0 or 1).
+	// Selection legalizes 2-word operations into one MIR instruction per
+	// word; the allocator resolves word 1 to the vreg's second register (or
+	// the second half of its 16-byte spill slot).
+	word: u8,
 	disp: i32,
 	imm:  i64,
 }
@@ -117,6 +122,7 @@ M_Instr :: struct {
 }
 
 M_Function :: struct {
+	tt:         ^types.Table, // borrowed: the module's type table (nil in hand-built tests)
 	insts:      [dynamic]M_Instr,
 	vregs:      [dynamic]VReg_Info,
 	params:     [dynamic]VReg, // vreg of each IR entry parameter, in order
@@ -138,6 +144,9 @@ m_function_destroy :: proc(f: ^M_Function) {
 // --- Operand constructors ---
 
 m_vreg :: proc(v: VReg) -> M_Operand { return M_Operand{kind = .VReg, id = u32(v)} }
+m_vreg_word :: proc(v: VReg, word: int) -> M_Operand {
+	return M_Operand{kind = .VReg, id = u32(v), word = u8(word)}
+}
 m_gp :: proc(r: Reg) -> M_Operand { return M_Operand{kind = .GP, id = u32(r)} }
 m_xmm :: proc(x: Xmm) -> M_Operand { return M_Operand{kind = .XMM, id = u32(x)} }
 m_frame :: proc(off: int) -> M_Operand { return M_Operand{kind = .Frame, disp = i32(off)} }
@@ -227,7 +236,11 @@ m_operand_dump :: proc(op: M_Operand) {
 	case .None:
 		fmt.eprint("-")
 	case .VReg:
-		fmt.eprintf("v%d", op.id)
+		if op.word != 0 {
+			fmt.eprintf("v%d.%d", op.id, op.word)
+		} else {
+			fmt.eprintf("v%d", op.id)
+		}
 	case .GP:
 		fmt.eprintf("gp%d", op.id)
 	case .XMM:
