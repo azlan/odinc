@@ -2,7 +2,8 @@
 
 Research note. No compiler pipeline code was changed; this document is the deliverable.
 
-- Go reference: go1.23.2 sources at `/usr/local/go` (GOROOT).
+- Go reference: go1.23.2 sources at `/usr/local/go` (GOROOT) for the original study;
+  re-checked against go1.27.5 on 2026-12-18 (section 6).
 - odinc reference: `main` at `89f3f0a` (worktree `/tmp/opencode/wt_go`).
 
 Where this document says "GOROOT", paths are relative to `/usr/local/go/src`. Where it says
@@ -476,6 +477,114 @@ Go's latency discipline:
    for itself.
 5. Keep the direct emitter as the default until differential tests prove equivalence;
    this matches the backend policy in `AGENTS.md`.
+
+---
+
+## 6. Go 1.27.5 re-check (2026-12-18)
+
+The installed toolchain moved from go1.23.2 to go1.27.5 (`/usr/local/go/VERSION`,
+built 2026-12-04). I re-read the same areas. The overall story is unchanged -
+independence, export data, content-addressed caching, bounded optimization - so the
+analysis above stands. This section is only the delta. Line numbers in the body and
+Appendix A refer to the 1.23.2 tree; 1.27.5 locations are given here.
+
+### 6.1 Export data / unified IR
+
+- The bitstream carries an explicit version with per-field feature flags:
+  `internal/pkgbits.Version` V0-V5 (`internal/pkgbits/version.go`); the compiler
+  currently writes `pkgbits.V5` (`noder/unified.go:27-29`). The header is
+  `version [flags] sectionEnds elementEnds` (`internal/pkgbits/doc.go:12-15`).
+- What the versions added: V1 the flags word; V2 removal of legacy fields plus type
+  parameter names for aliases; V3 compact composite-literal encoding; V4 generic
+  methods as standalone function objects; V5 method-order preservation
+  (`internal/pkgbits/version.go:13-50`).
+- Lazy reading is unchanged (`noder/reader.go:38-44`), export data is still mmapped
+  (`noder/import.go`, `readExportData`), and the unified IR linker still produces
+  self-contained export files (`noder/linker.go:35-45`).
+- For odinc: this is a design requirement for rank 1, not a reason to reorder. A
+  checked-interface cache must be versioned with feature flags from day one, exactly
+  like pkgbits, so the format can evolve without wholesale invalidation.
+
+### 6.2 Generics
+
+- Still shape-based: shaped vs non-shaped dictionaries (`noder/reader.go:163-190`),
+  `Shapify` now exported (`noder/reader.go:959`) and used by `walk`
+  (`walk/expr.go:777-778`), plus an `exprReshape` unified-IR code that reshapes
+  expressions between shaped and concrete types (`noder/codes.go:64`,
+  `reader.go:2556`, `writer.go:1941`).
+- The shaping strategy itself is unchanged (same TODO on more aggressive shaping,
+  `noder/reader.go:992-997`).
+- For odinc: rank 3 (hash-keyed instantiation dedup) stands. Go keeps investing in
+  sharing generic work; odinc still specializes per instantiation.
+
+### 6.3 Optimization pipeline
+
+- SSA passes grew from 51 to 60 (`ssa/compile.go:457-520`). New in the default list:
+  `divisible`, `divmod` (`ssa/opt.go:12,16`), `middle opt`, `known bits`
+  (`ssa/known_bits.go:157`), `pair` (arm64 only, `ssa/pair.go:16`), `loop invariant`
+  (`ssa/licm.go`). SIMD-gated: `cpufeatures`, `rewrite tern`. The structure is
+  unchanged: fixed ordered list, required/optional flags, no cross-pass fixpoint.
+- Four optimization packages did not exist in 1.23.2: `bloop` (range-over-func
+  keep-alive, 2025), `slice` (stack allocation for slice backing stores, 2025),
+  `deadlocals` (2024), `midway` (SIMD dependency analysis, 2026). Pipeline order in
+  `gc/main.go:254-296`: bloop, interleaved devirtualize+inline, wrappers, deadlocals,
+  escape (once), slice. Under the SIMD experiment, `midway` can force a second
+  type-check when it rewrites (`noder/irgen.go:184-200`).
+- Inlining budgets are unchanged (80 nodes, call cost 57, 5000-node big function / 20)
+  with one addition, closure-called-once cost (`inline/inl.go:50-60`). Escape analysis
+  and regalloc are unchanged in design (`gc/main.go:294`, `escape/escape.go:24-45`,
+  `ssa/regalloc.go:1-30`).
+- For odinc: the `src/ir` guidance is unchanged but stronger. Go now runs 60 bounded
+  whole-function passes; the discipline is fixed order and bounded work, not a small
+  number of passes.
+
+### 6.4 Build parallelism and caching
+
+- Backend concurrency changed from a static per-process `min(4, GOMAXPROCS)` to a
+  global token pool shared by all `-p` compile actions (`work/gc.go:184-255`,
+  `work/init.go:63`). With `-p == 1` one compile gets up to `GOMAXPROCS`; with many
+  packages the total is capped near the old worst case
+  (`2*GOMAXPROCS + min(4,GOMAXPROCS)*BuildP` tokens).
+- `compileFunctions` drains a mutex-protected queue and appends closures as they are
+  discovered (`gc/compile.go:135-192`); still longest-first, still function-level.
+- The action-ID/build-cache core is unchanged (`work/exec.go:264`,
+  `work/buildid.go:436`, salted SHA256 in `cache/hash.go:25-55`, 5-day mtime trim in
+  `cache/cache.go:341-353`). New: an external cache-helper protocol, `GOCACHEPROG`
+  (`cache/prog.go`, `cacheprog/cacheprog.go`, `cache/default.go:57-58`). Executable
+  caching is now explicit and opt-in (`cache.PutExecutable`,
+  `work/buildid.go:756-770`, used by `go run`/`go tool`).
+- Package parallelism is unchanged (`work/exec.go:76-261`, `cfg/cfg.go:87`).
+- For odinc: rank 6 is strengthened - if emission is parallelized, use a global
+  concurrency budget rather than a per-compile cap. `GOCACHEPROG` is a possible future
+  front end for our whole-program cache; executable caching is something our cache
+  already does.
+
+### 6.5 Linker
+
+- Still parallel section writing (`link/internal/ld/asmb.go:45-67`, `writeParallel` at
+  `link/internal/ld/data.go:1171`) and dead-code flooding. No structural change that
+  affects our notes.
+
+### 6.6 Re-validated recommendations
+
+Rank 1 - per-package checked interface cache - still stands, and the re-check
+strengthens it: export data remains the package boundary, and its format has evolved
+through five versions, so a versioned checked-interface cache is the right long-term
+design. Ranks 2-5 and 7 are unchanged. Rank 6 is strengthened by the token-pool design.
+
+| Item | go1.23.2 (body above) | go1.27.5 |
+| --- | --- | --- |
+| `Builder.Do` | `work/exec.go:72` | `work/exec.go:76` |
+| `buildActionID` | `work/exec.go:237` | `work/exec.go:264` |
+| compile `importcfg` | `work/exec.go:831-845` | `work/exec.go:867-890` |
+| `useCache` | `work/buildid.go:429` | `work/buildid.go:436` |
+| `-p` default | `cfg/cfg.go:82` | `cfg/cfg.go:87` |
+| single `conf.Check` | `noder/irgen.go:95` | `noder/irgen.go:100` |
+| concurrent file parse | `noder/noder.go:27-76` | `noder/noder.go:27-60` |
+| SSA pass list | `ssa/compile.go:457-510` | `ssa/compile.go:457-520` |
+| inline constants | `inline/inl.go:48-56` | `inline/inl.go:50-60` |
+| escape call site | `gc/main.go:259` | `gc/main.go:294` |
+| `writeParallel` | `link/internal/ld/data.go:1119` | `link/internal/ld/data.go:1171` |
 
 ---
 
