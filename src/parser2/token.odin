@@ -175,159 +175,193 @@ token_string :: proc(kind: Kind) -> string {
 // official_keyword classifies an identifier's text the way the official
 // tokenizer does. Our lexer only knows a subset of Odin's keywords, so the
 // adapter recovers the rest from the text.
+//
+// The dispatch is on the first byte: most identifiers leave after one switch,
+// and each group only compares against the keywords sharing that byte (string
+// equality checks the length first, so at most one memcmp per group usually).
 official_keyword :: proc(text: string) -> Kind {
-	switch text {
-	case "import":      return .Token_import
-	case "foreign":     return .Token_foreign
-	case "package":     return .Token_package
-	case "typeid":      return .Token_typeid
-	case "when":        return .Token_when
-	case "where":       return .Token_where
-	case "if":          return .Token_if
-	case "else":        return .Token_else
-	case "for":         return .Token_for
-	case "switch":      return .Token_switch
-	case "in":          return .Token_in
-	case "not_in":      return .Token_not_in
-	case "do":          return .Token_do
-	case "case":        return .Token_case
-	case "break":       return .Token_break
-	case "continue":    return .Token_continue
-	case "fallthrough": return .Token_fallthrough
-	case "defer":       return .Token_defer
-	case "return":      return .Token_return
-	case "proc":        return .Token_proc
-	case "struct":      return .Token_struct
-	case "union":       return .Token_union
-	case "enum":        return .Token_enum
-	case "bit_set":     return .Token_bit_set
-	case "bit_field":   return .Token_bit_field
-	case "map":         return .Token_map
-	case "dynamic":     return .Token_dynamic
-	case "auto_cast":   return .Token_auto_cast
-	case "cast":        return .Token_cast
-	case "transmute":   return .Token_transmute
-	case "distinct":    return .Token_distinct
-	case "using":       return .Token_using
-	case "context":     return .Token_context
-	case "or_else":     return .Token_or_else
-	case "or_return":   return .Token_or_return
-	case "or_break":    return .Token_or_break
-	case "or_continue": return .Token_or_continue
-	case "asm":         return .Token_asm
-	case "matrix":      return .Token_matrix
+	if len(text) == 0 {
+		return .Token_Ident
+	}
+	switch text[0] {
+	case 'a':
+		if text == "asm" { return .Token_asm }
+		if text == "auto_cast" { return .Token_auto_cast }
+	case 'b':
+		if text == "break" { return .Token_break }
+		if text == "bit_set" { return .Token_bit_set }
+		if text == "bit_field" { return .Token_bit_field }
+	case 'c':
+		if text == "case" { return .Token_case }
+		if text == "cast" { return .Token_cast }
+		if text == "continue" { return .Token_continue }
+		if text == "context" { return .Token_context }
+	case 'd':
+		if text == "do" { return .Token_do }
+		if text == "defer" { return .Token_defer }
+		if text == "dynamic" { return .Token_dynamic }
+		if text == "distinct" { return .Token_distinct }
+	case 'e':
+		if text == "else" { return .Token_else }
+		if text == "enum" { return .Token_enum }
+	case 'f':
+		if text == "for" { return .Token_for }
+		if text == "foreign" { return .Token_foreign }
+		if text == "fallthrough" { return .Token_fallthrough }
+	case 'i':
+		if text == "if" { return .Token_if }
+		if text == "in" { return .Token_in }
+		if text == "import" { return .Token_import }
+	case 'm':
+		if text == "map" { return .Token_map }
+		if text == "matrix" { return .Token_matrix }
+	case 'n':
+		if text == "not_in" { return .Token_not_in }
+	case 'o':
+		if text == "or_else" { return .Token_or_else }
+		if text == "or_break" { return .Token_or_break }
+		if text == "or_return" { return .Token_or_return }
+		if text == "or_continue" { return .Token_or_continue }
+	case 'p':
+		if text == "proc" { return .Token_proc }
+		if text == "package" { return .Token_package }
+	case 'r':
+		if text == "return" { return .Token_return }
+	case 's':
+		if text == "switch" { return .Token_switch }
+		if text == "struct" { return .Token_struct }
+	case 't':
+		if text == "typeid" { return .Token_typeid }
+		if text == "transmute" { return .Token_transmute }
+	case 'u':
+		if text == "union" { return .Token_union }
+		if text == "using" { return .Token_using }
+	case 'w':
+		if text == "when" { return .Token_when }
+		if text == "where" { return .Token_where }
 	}
 	return .Token_Ident
 }
 
-// inserts_semicolon mirrors the official tokenizer's `semicolon_check` switch:
+// SEMICOLON_AFTER mirrors the official tokenizer's `semicolon_check` switch:
 // after these tokens a newline becomes a semicolon.
-inserts_semicolon :: proc(kind: Kind) -> bool {
-	#partial switch kind {
-	case .Token_Ident, .Token_context, .Token_typeid,
-	     .Token_break, .Token_continue, .Token_fallthrough, .Token_return,
-	     .Token_or_return, .Token_or_break, .Token_or_continue,
-	     .Token_Integer, .Token_Float, .Token_Imag, .Token_Rune, .Token_String,
-	     .Token_Uninit, .Token_Question, .Token_Pointer,
-	     .Token_CloseParen, .Token_CloseBracket, .Token_CloseBrace,
-	     .Token_Increment, .Token_Decrement, .Token_Not:
-		return true
-	}
-	return false
+SEMICOLON_AFTER :: bit_set[Kind]{
+	.Token_Ident, .Token_context, .Token_typeid,
+	.Token_break, .Token_continue, .Token_fallthrough, .Token_return,
+	.Token_or_return, .Token_or_break, .Token_or_continue,
+	.Token_Integer, .Token_Float, .Token_Imag, .Token_Rune, .Token_String,
+	.Token_Uninit, .Token_Question, .Token_Pointer,
+	.Token_CloseParen, .Token_CloseBracket, .Token_CloseBrace,
+	.Token_Increment, .Token_Decrement, .Token_Not,
 }
 
-map_lexer_kind :: proc(kind: lexer.Token_Kind, text: string) -> Kind {
+inserts_semicolon :: #force_inline proc(kind: Kind) -> bool {
+	return kind in SEMICOLON_AFTER
+}
+
+// LEXER_KIND_TO_KIND maps the production lexer's token kinds to the official
+// tokenizer's, for every kind that maps one-to-one. Identifiers (which need
+// keyword classification) and the split `::`/`:=` are handled in
+// map_lexer_kind before the table is consulted.
+LEXER_KIND_TO_KIND := [lexer.Token_Kind]Kind{
+	.Invalid                    = .Token_Invalid,
+	.EOF                        = .Token_EOF,
+	.Ident                      = .Token_Ident, // classified by official_keyword
+	.Int_Lit                    = .Token_Integer,
+	.Float_Lit                  = .Token_Float,
+	.Char_Lit                   = .Token_Rune,
+	.String_Lit                 = .Token_String,
+	.Kw_Package                 = .Token_package,
+	.Kw_Proc                    = .Token_proc,
+	.Kw_Return                  = .Token_return,
+	.Kw_If                      = .Token_if,
+	.Kw_Else                    = .Token_else,
+	.Kw_For                     = .Token_for,
+	.Kw_Break                   = .Token_break,
+	.Kw_Continue                = .Token_continue,
+	.Kw_Defer                   = .Token_defer,
+	.Kw_Switch                  = .Token_switch,
+	.Kw_Case                    = .Token_case,
+	.Kw_True                    = .Token_Ident,
+	.Kw_False                   = .Token_Ident,
+	.Kw_Nil                     = .Token_Ident,
+	.Kw_Struct                  = .Token_struct,
+	.Kw_Enum                    = .Token_enum,
+	.Kw_Distinct                = .Token_distinct,
+	.Kw_Using                   = .Token_using,
+	.Kw_When                    = .Token_when,
+	.Kw_Union                   = .Token_union,
+	.Kw_In                      = .Token_in,
+	.Kw_Not_In                  = .Token_not_in,
+	.Kw_Fallthrough             = .Token_fallthrough,
+	.Hash                       = .Token_Hash,
+	.Dollar                     = .Token_Dollar,
+	.At                         = .Token_At,
+	.Question                   = .Token_Question,
+	.LParen                     = .Token_OpenParen,
+	.RParen                     = .Token_CloseParen,
+	.LBrace                     = .Token_OpenBrace,
+	.RBrace                     = .Token_CloseBrace,
+	.LBracket                   = .Token_OpenBracket,
+	.RBracket                   = .Token_CloseBracket,
+	.Comma                      = .Token_Comma,
+	.Dot                        = .Token_Period,
+	.Dot_Dot                    = .Token_Ellipsis,
+	.Semicolon                  = .Token_Semicolon,
+	.Colon                      = .Token_Colon,
+	.Arrow                      = .Token_ArrowRight,
+	.Assign                     = .Token_Eq,
+	.Plus                       = .Token_Add,
+	.Minus                      = .Token_Sub,
+	.Star                       = .Token_Mul,
+	.Slash                      = .Token_Quo,
+	.Percent                    = .Token_Mod,
+	.Amp                        = .Token_And,
+	.Pipe                       = .Token_Or,
+	.Caret                      = .Token_Pointer,
+	.Bang                       = .Token_Not,
+	.Tilde                      = .Token_Xor,
+	.Eq                         = .Token_CmpEq,
+	.Ne                         = .Token_NotEq,
+	.Lt                         = .Token_Lt,
+	.Le                         = .Token_LtEq,
+	.Gt                         = .Token_Gt,
+	.Ge                         = .Token_GtEq,
+	.AndAnd                     = .Token_CmpAnd,
+	.OrOr                       = .Token_CmpOr,
+	.Plus_Equals                = .Token_AddEq,
+	.Minus_Equals               = .Token_SubEq,
+	.Star_Equals                = .Token_MulEq,
+	.Slash_Equals               = .Token_QuoEq,
+	.Percent_Equals             = .Token_ModEq,
+	.Amp_Equals                 = .Token_AndEq,
+	.Pipe_Equals                = .Token_OrEq,
+	.Caret_Equals               = .Token_XorEq,
+	.Amp_Tilde                  = .Token_AndNot,
+	.Amp_Tilde_Equals           = .Token_AndNotEq,
+	.Tilde_Equals               = .Token_XorEq,
+	.Lt_Lt                      = .Token_Shl,
+	.Gt_Gt                      = .Token_Shr,
+	.Lt_Lt_Equals               = .Token_ShlEq,
+	.Gt_Gt_Equals               = .Token_ShrEq,
+	.AndAnd_Equals              = .Token_CmpAndEq,
+	.OrOr_Equals                = .Token_CmpOrEq,
+	.Percent_Percent            = .Token_ModMod,
+	.Percent_Percent_Equals     = .Token_ModModEq,
+	.Colon_Colon                = .Token_Colon, // split into two tokens by the adapter
+	.Colon_Equals               = .Token_Colon, // split into ':' '=' by the adapter
+}
+
+map_lexer_kind :: #force_inline proc(kind: lexer.Token_Kind, text: string) -> Kind {
 	#partial switch kind {
-	case .Invalid:               return .Token_Invalid
-	case .EOF:                   return .Token_EOF
-	case .Ident:                 return official_keyword(text)
-	case .Int_Lit:               return .Token_Integer
-	case .Float_Lit:             return .Token_Float
-	case .Char_Lit:              return .Token_Rune
-	case .String_Lit:            return .Token_String
-	case .Kw_Package:            return .Token_package
-	case .Kw_Proc:               return .Token_proc
-	case .Kw_Return:             return .Token_return
-	case .Kw_If:                 return .Token_if
-	case .Kw_Else:               return .Token_else
-	case .Kw_For:                return .Token_for
-	case .Kw_Break:              return .Token_break
-	case .Kw_Continue:           return .Token_continue
-	case .Kw_Defer:              return .Token_defer
-	case .Kw_Switch:             return .Token_switch
-	case .Kw_Case:               return .Token_case
-	case .Kw_True, .Kw_False, .Kw_Nil:
-		// The official tokenizer has no true/false/nil keywords: they are
-		// identifiers resolved later.
-		return .Token_Ident
-	case .Kw_Struct:             return .Token_struct
-	case .Kw_Enum:               return .Token_enum
-	case .Kw_Distinct:           return .Token_distinct
-	case .Kw_Using:              return .Token_using
-	case .Kw_When:               return .Token_when
-	case .Kw_Union:              return .Token_union
-	case .Kw_In:                 return .Token_in
-	case .Kw_Not_In:             return .Token_not_in
-	case .Kw_Fallthrough:        return .Token_fallthrough
-	case .Hash:                  return .Token_Hash
-	case .Dollar:                return .Token_Dollar
-	case .At:                    return .Token_At
-	case .Question:              return .Token_Question
-	case .LParen:                return .Token_OpenParen
-	case .RParen:                return .Token_CloseParen
-	case .LBrace:                return .Token_OpenBrace
-	case .RBrace:                return .Token_CloseBrace
-	case .LBracket:              return .Token_OpenBracket
-	case .RBracket:              return .Token_CloseBracket
-	case .Comma:                 return .Token_Comma
-	case .Dot:                   return .Token_Period
-	case .Dot_Dot:               return .Token_Ellipsis
-	case .Semicolon:             return .Token_Semicolon
-	case .Colon:                 return .Token_Colon
-	case .Arrow:                 return .Token_ArrowRight
-	case .Assign:                return .Token_Eq
-	case .Plus:                  return .Token_Add
-	case .Minus:                 return .Token_Sub
-	case .Star:                  return .Token_Mul
-	case .Slash:                 return .Token_Quo
-	case .Percent:               return .Token_Mod
-	case .Amp:                   return .Token_And
-	case .Pipe:                  return .Token_Or
-	case .Caret:                 return .Token_Pointer
-	case .Bang:                  return .Token_Not
-	case .Tilde:                 return .Token_Xor
-	case .Eq:                    return .Token_CmpEq
-	case .Ne:                    return .Token_NotEq
-	case .Lt:                    return .Token_Lt
-	case .Le:                    return .Token_LtEq
-	case .Gt:                    return .Token_Gt
-	case .Ge:                    return .Token_GtEq
-	case .AndAnd:                return .Token_CmpAnd
-	case .OrOr:                  return .Token_CmpOr
-	case .Plus_Equals:           return .Token_AddEq
-	case .Minus_Equals:          return .Token_SubEq
-	case .Star_Equals:           return .Token_MulEq
-	case .Slash_Equals:          return .Token_QuoEq
-	case .Percent_Equals:        return .Token_ModEq
-	case .Amp_Equals:            return .Token_AndEq
-	case .Pipe_Equals:           return .Token_OrEq
-	case .Caret_Equals:          return .Token_XorEq
-	case .Amp_Tilde:             return .Token_AndNot
-	case .Amp_Tilde_Equals:      return .Token_AndNotEq
-	case .Tilde_Equals:          return .Token_XorEq
-	case .Lt_Lt:                 return .Token_Shl
-	case .Gt_Gt:                 return .Token_Shr
-	case .Lt_Lt_Equals:          return .Token_ShlEq
-	case .Gt_Gt_Equals:          return .Token_ShrEq
-	case .AndAnd_Equals:         return .Token_CmpAndEq
-	case .OrOr_Equals:           return .Token_CmpOrEq
-	case .Percent_Percent:       return .Token_ModMod
-	case .Percent_Percent_Equals: return .Token_ModModEq
+	case .Ident:
+		return official_keyword(text)
 	case .Colon_Colon, .Colon_Equals:
 		// Expanded by the adapter into two tokens.
 		return .Token_Colon
+	case:
+		return LEXER_KIND_TO_KIND[kind]
 	}
-	return .Token_Invalid
 }
 
 // has_significant_newline reports whether text[from:to] contains a newline
@@ -356,6 +390,38 @@ has_significant_newline :: proc(text: string, from: int, to: int) -> bool {
 	return false
 }
 
+// adapt_push appends tok to the buffer, growing it when full. Using a plain
+// slice index instead of [dynamic] append keeps the hot path to a capacity
+// check and a store (append_elem is a generic call that showed up hot in
+// profiles of this adapter).
+@(private)
+adapt_push :: #force_inline proc(buf: ^[]Token, n: ^int, tok: Token) {
+	if n^ >= len(buf^) {
+		old := buf^
+		grown := make([]Token, 2 * len(old))
+		copy(grown, old)
+		delete(old)
+		buf^ = grown
+	}
+	buf^[n^] = tok
+	n^ += 1
+}
+
+// adapt_flush pushes next into the stream, first emitting the newline
+// semicolon owed by the previously pushed token (if any). next_line is the
+// line where next *starts*.
+@(private)
+adapt_flush :: #force_inline proc(buf: ^[]Token, n: ^int, pending: ^Token, has_pending: ^bool, next: Token, next_line: int, text: string) {
+	if has_pending^ && inserts_semicolon(pending.kind) {
+		if next.kind == .Token_EOF || (next_line > pending.line && has_significant_newline(text, pending.end, next.pos)) {
+			adapt_push(buf, n, Token{kind = .Token_Semicolon, text = "\n", pos = pending.end, end = pending.end, line = pending.line})
+		}
+	}
+	adapt_push(buf, n, next)
+	pending^ = next
+	has_pending^ = true
+}
+
 // adapt_tokens converts our lexer output into the official token stream:
 // keyword classification, `::`/`:=` splitting, `..<`/`..=`/`---` merging,
 // `#+` file tags, and newline-to-semicolon insertion.
@@ -363,18 +429,34 @@ has_significant_newline :: proc(text: string, from: int, to: int) -> bool {
 // The returned slice is allocated with the context allocator; the caller owns
 // it (`delete`).
 adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
-	raw := make([dynamic]Token, 0, len(tokens) + len(tokens) / 4 + 16)
+	buf := make([]Token, len(tokens) + len(tokens) / 4 + 16)
+	n := 0
+
+	// Semicolon insertion needs the line where the *next* token starts (our
+	// lexer's Token.line is the line at the token's end), so start lines are
+	// tracked while streaming instead of in a second pass.
+	scan := 0
+	start_line := 1
+
+	pending: Token
+	has_pending := false
 
 	i := 0
 	for i < len(tokens) {
 		lt := tokens[i]
+		for scan < lt.pos && scan < len(file.text) {
+			if file.text[scan] == '\n' {
+				start_line += 1
+			}
+			scan += 1
+		}
 		text := file.text[lt.pos:lt.end]
 
 		// `---` (uninitialized value) is one token officially.
 		if lt.kind == .Minus && i + 2 < len(tokens) &&
 		   tokens[i+1].kind == .Minus && tokens[i+2].kind == .Minus &&
 		   tokens[i+1].pos == lt.end && tokens[i+2].pos == tokens[i+1].end {
-			append(&raw, Token{kind = .Token_Uninit, text = file.text[lt.pos:tokens[i+2].end], pos = lt.pos, end = tokens[i+2].end, line = lt.line})
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Uninit, text = file.text[lt.pos:tokens[i+2].end], pos = lt.pos, end = tokens[i+2].end, line = lt.line}, start_line, file.text)
 			i += 3
 			continue
 		}
@@ -388,12 +470,12 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 					if nt.kind == .Assign {
 						kind = .Token_RangeFull
 					}
-					append(&raw, Token{kind = kind, text = file.text[lt.pos:nt.end], pos = lt.pos, end = nt.end, line = lt.line})
+					adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = kind, text = file.text[lt.pos:nt.end], pos = lt.pos, end = nt.end, line = lt.line}, start_line, file.text)
 					i += 2
 					continue
 				}
 			}
-			append(&raw, Token{kind = .Token_Ellipsis, text = text, pos = lt.pos, end = lt.end, line = lt.line})
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Ellipsis, text = text, pos = lt.pos, end = lt.end, line = lt.line}, start_line, file.text)
 			i += 1
 			continue
 		}
@@ -401,7 +483,7 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 		// `#+...` at the start of a line is a file tag token officially.
 		if lt.kind == .Hash && i + 1 < len(tokens) &&
 		   tokens[i+1].kind == .Plus && tokens[i+1].pos == lt.end {
-			at_line_start := len(raw) == 0 || raw[len(raw)-1].line < lt.line
+			at_line_start := n == 0 || buf[n-1].line < lt.line
 			if at_line_start {
 				j := i + 1
 				end := tokens[j].end
@@ -409,7 +491,7 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 					j += 1
 					end = tokens[j].end
 				}
-				append(&raw, Token{kind = .Token_FileTag, text = file.text[lt.pos:end], pos = lt.pos, end = end, line = lt.line})
+				adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_FileTag, text = file.text[lt.pos:end], pos = lt.pos, end = end, line = lt.line}, start_line, file.text)
 				i = j + 1
 				continue
 			}
@@ -417,53 +499,21 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 
 		#partial switch lt.kind {
 		case .Colon_Colon:
-			append(&raw, Token{kind = .Token_Colon, text = ":", pos = lt.pos, end = lt.pos + 1, line = lt.line})
-			append(&raw, Token{kind = .Token_Colon, text = ":", pos = lt.pos + 1, end = lt.end, line = lt.line})
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Colon, text = ":", pos = lt.pos, end = lt.pos + 1, line = lt.line}, start_line, file.text)
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Colon, text = ":", pos = lt.pos + 1, end = lt.end, line = lt.line}, start_line, file.text)
 		case .Colon_Equals:
-			append(&raw, Token{kind = .Token_Colon, text = ":", pos = lt.pos, end = lt.pos + 1, line = lt.line})
-			append(&raw, Token{kind = .Token_Eq, text = "=", pos = lt.pos + 1, end = lt.end, line = lt.line})
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Colon, text = ":", pos = lt.pos, end = lt.pos + 1, line = lt.line}, start_line, file.text)
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Eq, text = "=", pos = lt.pos + 1, end = lt.end, line = lt.line}, start_line, file.text)
 		case:
-			append(&raw, Token{kind = map_lexer_kind(lt.kind, text), text = text, pos = lt.pos, end = lt.end, line = lt.line})
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = map_lexer_kind(lt.kind, text), text = text, pos = lt.pos, end = lt.end, line = lt.line}, start_line, file.text)
 		}
 		i += 1
 	}
 
-	// Token start lines: lexer.Token.line is the line at the *end* of the
-	// token for multi-line tokens (e.g. raw strings), while semicolon
-	// insertion must compare against where the next token *starts*.
-	start_lines := make([]int, len(raw))
-	start_line := 1
-	scan := 0
-	for t, i in raw {
-		for scan < t.pos && scan < len(file.text) {
-			if file.text[scan] == '\n' {
-				start_line += 1
-			}
-			scan += 1
-		}
-		start_lines[i] = start_line
+	// Trailing semicolon when the stream has no EOF token to trigger it.
+	if has_pending && inserts_semicolon(pending.kind) {
+		adapt_push(&buf, &n, Token{kind = .Token_Semicolon, text = "\n", pos = pending.end, end = pending.end, line = pending.line})
 	}
-	defer delete(start_lines)
 
-	out := make([dynamic]Token, 0, len(raw) + len(raw) / 8 + 8)
-	for t, idx in raw {
-		// Emit the official start line (lexer.Token.line is the end line for
-		// multi-line tokens); semicolon insertion below still uses the end
-		// line, which is where the newline actually is.
-		out_tok := t
-		out_tok.line = start_lines[idx]
-		append(&out, out_tok)
-		has_next := idx + 1 < len(raw)
-		next_line := 0
-		next_is_eof := false
-		if has_next {
-			next_line = start_lines[idx+1]
-			next_is_eof = raw[idx+1].kind == .Token_EOF
-		}
-		if inserts_semicolon(t.kind) && (!has_next || next_is_eof || (next_line > t.line && has_significant_newline(file.text, t.end, has_next ? raw[idx+1].pos : len(file.text)))) {
-			append(&out, Token{kind = .Token_Semicolon, text = "\n", pos = t.end, end = t.end, line = t.line})
-		}
-	}
-	delete(raw)
-	return out[:]
+	return buf[:n]
 }
