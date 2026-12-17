@@ -512,3 +512,111 @@ value constants), per-package filtering of constant maps, per-package (dependenc
 not closure) interface bodies to cut the 26-package bst interface from ~6.9 MB, canonical
 shape keys for `anon_struct_shapes`, and a core:slice latency measurement before the
 validation stamp is retired.
+
+## 14. S5 delivered: declaration payload
+
+The interface now carries the declaration-level payload, so a cached package
+skips real sema work instead of only recreating types.
+
+Format (INTERFACE_FORMAT_VERSION 4, trailing section `IFACE_SECTION_DECLS`):
+
+- one record per top-level procedure of the package: name, flags (foreign,
+  variadic, context/context-local, never, optional-ok, stub, builtin wrapper,
+  init/fini, asm, no-bounds-check), deferred kind/name, foreign link name,
+  return type, parameter count, body local base, and the local/return lists
+  (names, types via canonical-key refs, any-int flags);
+- one record per global whose initializer has no runtime init descriptors:
+  type, scalar/string/aggregate payload, zero-initialized and const/thread-local/
+  foreign flags, and the constant value the normal pass recorded (so constant
+  folding of other declarations sees the same `global_consts` entry);
+- one record per resolved value constant (`Const_Value`: type, 128-bit integer,
+  bool/float/imaginary payload, string and aggregate bytes);
+- `anon_struct_shapes` entries (their key is now canonical: field types are
+  canonical keys instead of local IDs) and the `const_array_lens` /
+  `global_array_lens` maps, filtered to the package.
+
+Unsupported declarations are simply omitted (asm procs with register maps,
+globals with runtime init descriptors, constants that are type aliases):
+the normal AST path re-checks them. Type references of the payload are added
+as roots of the type selection (`package_interface_close_over`), so a
+parameter type that no kept named type references is still in the blob.
+
+Driver: `interface_save` captures the payload into the same content-addressed
+blob. `check_file` passes the blobs to `sema.check`, which imports them before
+any declaration pass.
+
+Import and all-or-nothing: the probe table was removed. It cost a second full
+import (about half the total interface overhead) to guarantee that a failure
+never leaves partial types. Instead the import runs directly on the real table
+(the only state that exists at that point) and, on any failure, the table is
+destroyed and re-initialized, the imported declarations/enums/index are
+dropped, and the check continues on the normal path. Same guarantee, one pass.
+
+### 14.1 Negative and positive sub-results
+
+- **Self-referential types rejected the whole import (fixed).** Every
+  interface was discarded because `core:runtime`'s `Type_Info` graph contains
+  pointer->struct cycles: the key importer resolved struct fields inline, so a
+  pointer re-entered while still being materialized was reported as a cycle.
+  The fix is the patch pass the S1 design already described: struct/union
+  placeholders are created first, their fields/variants are filled afterwards
+  (`patch_pending_aggregates`). This is why the earlier S4/S6 measurements saw
+  no win: no interface was ever applied.
+- **`array_len_consts` import is negative (dropped).** Inserting the whole
+  program's entries (48,347 across 26 packages) into the table costs ~20 ms,
+  while recomputing them from the retained AST (`eval_array_len_consts`) costs
+  ~5 ms. The map is no longer carried; `string_consts` (89 entries) and
+  `enum_member_values` (0; enums travel in the enum payload) stay.
+- **The canonical key must prefer the declared name over aliases.** After
+  per-package name filtering, a type whose lexicographically smallest alias
+  came from another package keyed as that alias; materializing it registered
+  the wrong name and the declaring package's AST lookup missed, creating a
+  duplicate named type. `memo_nominal` now uses `named_ids` first and aliases
+  only as a fallback.
+- **Per-package filtering** of aliases/named ids and constant maps drops
+  entries whose `__pkgN$` prefix belongs to another package (entries without a
+  prefix stay).
+
+### 14.2 Measured cost/benefit
+
+bst check, best of 6 interleaved runs per phase, load average ~5.2 (the
+machine is shared; absolute numbers are inflated by load, deltas are per-phase
+minimums):
+
+| phase | baseline ms | interface ms |
+| --- | ---: | ---: |
+| interface import (probe+real before this work) | - | 61 (27 probe + 34 import) |
+| interface import (after patch pass + shared index) | - | 41 |
+| interface import (final: no probe, no array_len map) | - | 20.6 |
+| sema layout | 14.0 | 1.9 |
+| sema const_eval | 11.5 | 6.4 |
+| sema globals | 5.3 | 0.5 |
+| sema decls | 7.5 | 2.9 |
+| sema signatures | 3.5 | 2.0 |
+| sema array_lengths + array_lens | 8.1 | 6.5 |
+| sema enums | 1.5 | 0.9 |
+| sema proc_prep | 1.8 | 1.3 |
+| sema placeholders | 0.6 | 0.2 |
+| **total** | **165.7** | **156.4** |
+
+Net: about 9 ms (5-6%) on bst at that load, from ~30 ms of sema work saved
+minus ~21 ms of interface import (2.2 ms of blob loading is on top and included
+in the total). On a loaded machine the import and the saved work scale
+together, so the ratio is the stable number: the import costs about two
+thirds of what it saves. Further wins need the import itself to get cheaper or
+the payload to cover more phases (array-length consts recompute, templates,
+`ast_reach`), and the big one - removing parse/discover work for interfaced
+packages - which is outside this slice.
+
+Differential: `tools/export_diff` now captures the declaration payload and
+compares, up to ID relocation, every type, procedure signature, global,
+captured constant value, folded array length, enum member value and anonymous
+struct shape of `core:encoding/hex` (538 types, 2 procs, 2 globals, 2 consts,
+5 map entries) and `core:fmt` (1732 types, 80 procs, 5 globals, 8 consts,
+14 map entries; 83,042 interface bytes) between a normal check and a check
+with that package's interface preloaded.
+
+Remaining: template AST retention/specialization, dependence-only (not
+closure) interface bodies, an emission/package object cache so `build` can
+benefit, and retiring the validation stamp for `check` once the payload covers
+the remaining phases.
