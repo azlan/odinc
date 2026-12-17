@@ -312,7 +312,7 @@ as `folded reload(s)`.
   across `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the direct emitter,
   with `ODINC_SSA_VERIFY=1`. An out-of-bounds pair index prints the same
   diagnostic and exits with the same code as the direct emitter.
-- **Fuzzing**: 200 programs with the verifier: 0 disagreements.
+- **Fuzzing**: 150 programs with the verifier: 0 disagreements.
 - **Self-host**: odinc compiles itself with `-backend:ssa` (140 procs SSA,
   3881 vregs, 30 spilled after GVN; 6325 vregs/97 spilled without passes) and
   the resulting compiler builds and runs programs correctly and passes the
