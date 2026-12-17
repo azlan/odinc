@@ -8150,6 +8150,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	cp.name = mangled_name
 	cp.is_builtin_wrapper = decl.is_builtin_wrapper
 	cp.no_bounds_check = decl.no_bounds_check
+	cp.force_inline = decl.force_inline
+	cp.force_no_inline = decl.force_no_inline
 	cp.is_variadic = decl.variadic
 	cp.optional_ok = decl.optional_ok
 	if !cp.optional_ok {

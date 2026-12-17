@@ -1,0 +1,98 @@
+# Checked-tree inliner
+
+`src/sema/inline.odin` runs once at the end of a full semantic check, after
+every reachable procedure body exists. It honors `#force_inline`,
+`#force_no_inline`, and automatically inlines tiny single-expression
+procedures. It is skipped for session (incremental) checks; see below.
+
+## What is inlined
+
+Two shapes, both at the checked-tree level:
+
+1. **Expression inlining** - the call is replaced by the callee's return
+   expression when the callee's whole body is a single `return expr`.
+   - every argument must be side-effect free (literals, locals, globals,
+     fields, indexes, derefs, address-of, unary/binary/conversion/len/cap,
+     ternary of pure operands, ...), so substituting it for a parameter is
+     observationally identical to evaluating it once at the call: a pure
+     expression may be duplicated or dropped;
+   - every argument's checked type must already equal the parameter type;
+   - `#force_inline` callees are considered up to `INLINE_FORCE_MAX_NODES`
+     (200) expression nodes; all other callees only up to
+     `INLINE_AUTO_MAX_NODES` (12).
+
+2. **Statement splicing** - only for explicit `#force_inline`. When the call
+   is the whole RHS of an `Expr`, `Init_Local`, or `Assign` (`.Set`, lhs local
+   or global) statement, the callee body is copied into the caller:
+   - every callee local gets a fresh caller local; parameters are initialized
+     from the arguments in declaration order (arguments evaluate exactly
+     once, preserving side-effect order);
+   - `return` becomes an assignment to a result temporary followed by a
+     labeled `break` out of a wrapping block (the label contains `$`, which
+     cannot appear in a user identifier).
+
+## What is never inlined
+
+- `#force_no_inline` callees (always wins), foreign procedures, asm bodies,
+  stubs, builtin wrappers, and compiler-intrinsic stubs (`__builtin$...`,
+  `c_va_*`): their bodies are placeholders only the backend knows how to
+  emit, and C varargs intrinsics depend on the frame owning the `#c_vararg`
+  parameter.
+- Variadic callees, `#optional_ok` callees, `init`/`fini`/deferred
+  procedures, `never`-returning procedures, multi-return callees.
+- Named-result procedures for statement splicing (the return local is live
+  across the body); a bare `return` of a named result is also rejected by
+  expression inlining because it references a local above the parameters.
+- Bodies using `defer`, `or_return`/`or_break`/`or_continue`, or-actions,
+  labels (or labeled break/continue), reference/static/SOA-view locals,
+  context locals, or frame-dependent expressions (`alloca`, frame temps,
+  `#reserve_soa`).
+- Calls whose callee is the procedure being checked (no recursive
+  self-inlining). Replacement trees are never re-walked, so mutual recursion
+  expands at most one level.
+- Calls whose result is used in a multi-value context, or whose arguments
+  are not pure (shape 1) / not a statement RHS (shape 2).
+
+## Incremental checks
+
+Inlining is disabled when a `Session` is passed to the checker. The
+incremental daemon rechecks individual procedure bodies and replays cached
+emission; a caller that had inlined an edited callee would keep a stale copy.
+Enabling it there requires recording per-procedure inline dependencies in the
+session and widening the recheck set transitively (and falling back to a full
+rebuild when an inliner is a generic instantiation).
+
+## Measurements
+
+Instruction counts from `perf stat` on this machine (load-independent; wall
+times are load-flaky on a shared box):
+
+| workload | before | after | delta |
+|---|---|---|---|
+| `odinc check tests/src/bst.odin` (odinc built by official Odin) | 1,483.6 M | 1,484.9 M | +0.08% |
+| `odinc check` of the official core:slice test (17 s class) | 73.21 G | 74.24 G | +1.4% |
+| self-hosted compiler checking bst | 4,876.5 M | 4,741.7 M | -2.8% |
+| self-hosted compiler building odinc | 35.22 G | 35.01 G | -0.6% |
+| compiled bst binary | 1,409,001 | 1,403,801 | -0.37% |
+
+The pass costs about 1% of a check (the walk over the checked tree plus body
+copies); the compiler built with inlining runs measurably faster, which is the
+point: odinc's own hot helpers (`peek`, `advance`, slice/math helpers) stop
+being real calls in self-hosted builds.
+
+## What further inlining would need
+
+- Splicing at arbitrary expression positions (hoisting parameter
+  initializers to the enclosing statement) to cover calls in conditions,
+  short-circuit operands, and arguments.
+- Labelled-block returns are already backend-supported; extending copy to
+  reference/static locals and named results needs those locals to be
+  remapped with their semantics (not just their index).
+- Automatic statement inlining was prototyped (48-node budget) and reverted:
+  it duplicates whole bodies at every call site and exposed a non-idempotence
+  in the SSA backend's mem2reg on pointer-copy locals (`src/ir` idempotence
+  test). It needs a fixed-point mem2reg (or a cost model that excludes such
+  shapes) before it can be enabled.
+- Incremental support: inline dependency tracking in the session (see above).
+- Proc literals tagged at the directive prefix (`x := #force_inline proc() {}`)
+  are not recorded by the production parser; only declarations are.

@@ -112,15 +112,130 @@ main :: proc() -> int {
 	mi := proc_index(&program, "main")
 	testing.expect(t, mi >= 0)
 	main_p := &program.procs[mi]
-	// sq(3): force-inlined into a literal multiply.
-	testing.expect_value(t, main_p.stmts[0].expr.kind, checked.Expr_Kind.Binary)
+	// sq(3): force-inlined, so no call to sq survives.
+	sq_i := proc_index(&program, "sq")
+	testing.expect(t, sq_i >= 0 && !stmts_have_call(main_p.stmts[:], sq_i), "sq call was not inlined")
 	// no(5): #force_no_inline keeps the call.
-	testing.expect_value(t, main_p.stmts[1].expr.kind, checked.Expr_Kind.Call)
-	// idcall(bump(&a)): the argument has side effects, so the call stays.
-	testing.expect_value(t, main_p.stmts[2].expr.kind, checked.Expr_Kind.Call)
+	no_i := proc_index(&program, "no")
+	testing.expect(t, no_i >= 0 && stmts_have_call(main_p.stmts[:], no_i), "force_no_inline call was inlined")
 	// named(5): a bare return of a named result is never inlined.
-	testing.expect_value(t, main_p.stmts[3].expr.kind, checked.Expr_Kind.Call)
-	testing.expect_value(t, len(main_p.stmts), 5)
+	named_i := proc_index(&program, "named")
+	testing.expect(t, named_i >= 0 && stmts_have_call(main_p.stmts[:], named_i), "named-result call was inlined")
+}
+
+@(private)
+stmts_have_call :: proc(stmts: []^checked.Stmt, callee: int) -> bool {
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		if expr_has_call(s.lhs, callee) || expr_has_call(s.expr, callee) || expr_has_call(s.cond, callee) || expr_has_call(s.switch_base, callee) {
+			return true
+		}
+		for e in s.lhs_list {
+			if expr_has_call(e, callee) {
+				return true
+			}
+		}
+		for e in s.exprs {
+			if expr_has_call(e, callee) {
+				return true
+			}
+		}
+		if stmts_have_call({s.init} if s.init != nil else nil, callee) || stmts_have_call({s.post} if s.post != nil else nil, callee) {
+			return true
+		}
+		if stmts_have_call(s.body, callee) || stmts_have_call(s.else_body, callee) {
+			return true
+		}
+		for cs in s.cases {
+			if stmts_have_call(cs.body, callee) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private)
+expr_has_call :: proc(e: ^checked.Expr, callee: int) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Call && e.callee == callee {
+		return true
+	}
+	if expr_has_call(e.left, callee) || expr_has_call(e.right, callee) || expr_has_call(e.low, callee) || expr_has_call(e.high, callee) {
+		return true
+	}
+	for a in e.args {
+		if expr_has_call(a, callee) {
+			return true
+		}
+	}
+	return false
+}
+
+@(test)
+test_inline_statement_body :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+inc :: #force_inline proc(p: ^int) {
+	p^ += 1
+}
+clamp :: #force_inline proc(p: ^int, hi: int) -> int {
+	if p^ < hi {
+		return p^ + 1
+	}
+	return hi
+}
+deferred :: #force_inline proc(p: ^int) -> int {
+	defer p^ += 1
+	return p^
+}
+main :: proc() {
+	x := 0
+	inc(&x)
+	y := clamp(&x, 10)
+	z := deferred(&x)
+	_ = y
+	_ = z
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	main_p := &program.procs[mi]
+	// inc(&x) is spliced as: parameter init, then the increment.
+	testing.expect_value(t, main_p.stmts[0].kind, checked.Stmt_Kind.Init_Local)
+	testing.expect_value(t, main_p.stmts[1].kind, checked.Stmt_Kind.Init_Local)
+	testing.expect_value(t, main_p.stmts[2].kind, checked.Stmt_Kind.Assign)
+	// clamp(&x, 10): a body with a return inside `if` needs the wrapper block.
+	found_wrapper := false
+	for s in main_p.stmts {
+		if s.kind == checked.Stmt_Kind.Block && s.label != "" {
+			found_wrapper = true
+			break
+		}
+	}
+	testing.expect(t, found_wrapper, "expected an inlined wrapper block")
+	// deferred(&x): a body with `defer` is never inlined.
+	found_call := false
+	for s in main_p.stmts {
+		if s.expr != nil && s.expr.kind == checked.Expr_Kind.Call {
+			found_call = true
+			break
+		}
+	}
+	testing.expect(t, found_call, "expected the deferred call to remain")
 }
 
 @(test)

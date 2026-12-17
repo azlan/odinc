@@ -354,6 +354,87 @@ main :: proc() -> int {
 	x := 100
 }'
 
+# Inlining: #force_inline is honored, #force_no_inline is not, and arguments
+# with side effects still evaluate exactly once.
+build_and_run inline_force 42 'package main
+twice :: #force_inline proc(x: int) -> int {
+	return x + x
+}
+main :: proc() -> int {
+	return twice(21)
+}'
+
+build_and_run inline_side_effect_once 12 'package main
+bump :: proc(c: ^int) -> int {
+	c^ += 1
+	return c^
+}
+twice :: #force_inline proc(x: int) -> int {
+	return x + x
+}
+main :: proc() -> int {
+	n := 0
+	r := twice(bump(&n))
+	return r + n * 10
+}'
+
+build_and_run inline_named_return 7 'package main
+add1 :: #force_inline proc(x: int) -> (r: int) {
+	r = x + 1
+	return
+}
+main :: proc() -> int {
+	return add1(6)
+}'
+
+build_and_run inline_no_inline 3 'package main
+sub :: #force_no_inline proc(x: int) -> int {
+	return x - 1
+}
+main :: proc() -> int {
+	return sub(4)
+}'
+
+build_and_run inline_stmt_body 18 'package main
+advance :: #force_inline proc(p: ^int) -> int {
+	tok := p^
+	if tok < 100 {
+		p^ += 1
+	}
+	return tok
+}
+main :: proc() -> int {
+	x := 5
+	a := advance(&x)
+	b := advance(&x)
+	return a + b + x
+}'
+
+build_and_run inline_loop_return 100 'package main
+first_big :: #force_inline proc(xs: []int) -> int {
+	for x in xs {
+		if x > 10 {
+			return x
+		}
+	}
+	return -1
+}
+main :: proc() -> int {
+	xs := [4]int{1, 2, 100, 4}
+	return first_big(xs[:])
+}'
+
+build_and_run inline_defer 7 'package main
+f :: #force_inline proc(p: ^int) -> int {
+	defer p^ += 1
+	return p^ * 2
+}
+main :: proc() -> int {
+	x := 2
+	r := f(&x)
+	return r + x
+}'
+
 expect_reject undeclared "undeclared identifier" 'package main
 main :: proc() -> int {
 	return missing

@@ -1,27 +1,47 @@
 package sema
 
+import "core:strings"
+
 import "../checked"
 import "../types"
 
 // Checked-tree inliner.
 //
-// Scope is deliberately small: a call is replaced by the callee's return
-// expression when the callee's whole body is a single `return expr` and every
-// argument is a side-effect-free value expression. Substituting pure
-// arguments is observationally identical to evaluating them once at the call
-// (a pure expression can be duplicated or dropped), so no temporaries or
-// statement splicing are needed. Anything outside that shape is left as a
-// real call.
+// Two shapes are handled, both at the checked-tree level after all bodies
+// have been checked:
+//
+//  1. Expression inlining: a call is replaced by the callee's return
+//     expression when the callee's whole body is a single `return expr` and
+//     every argument is a side-effect-free value expression. Substituting pure
+//     arguments is observationally identical to evaluating them once at the
+//     call (a pure expression can be duplicated or dropped).
+//  2. Statement splicing (only for explicit #force_inline): when the call is
+//     the whole RHS of an expression/assignment statement, the callee body is
+//     copied into the caller with renumbered locals, parameters initialized
+//     from the arguments (once, in order), and returns rewritten to a result
+//     assignment plus a labeled break.
 //
 // #force_inline procedures are always considered; other procedures are only
-// inlined when the return expression is tiny (INLINE_AUTO_MAX_NODES), which
-// keeps code growth bounded. #force_no_inline always wins.
+// inlined for shape 1 and only when the return expression is tiny
+// (INLINE_AUTO_MAX_NODES). #force_no_inline always wins. Anything outside
+// these shapes is left as a real call.
 
 INLINE_AUTO_MAX_NODES :: 12
 INLINE_FORCE_MAX_NODES :: 200
 // Hard cap on inlined calls per procedure, so a pathological nesting cannot
 // expand a body without bound.
 INLINE_MAX_PER_PROC :: 512
+
+// Compiler-intrinsic stub procedures (`__builtin$...`) have placeholder bodies
+// that only the backend knows how to emit; inlining them would silently drop
+// the intrinsic. C varargs intrinsics additionally depend on the frame that
+// owns the #c_vararg parameter.
+inline_callee_is_intrinsic :: proc(name: string) -> bool {
+	if strings.has_prefix(name, "__builtin$") {
+		return true
+	}
+	return strings.has_prefix(call_base_name(name), "c_va_")
+}
 
 // Node count of a checked expression tree (shared DAG nodes counted per use,
 // which is what code growth sees).
@@ -143,7 +163,7 @@ inline_try_call :: proc(c: ^Checker, call: ^checked.Expr, caller: int, budget: ^
 		return nil
 	}
 	callee := &c.program.procs[pi]
-	if callee.force_no_inline || callee.is_foreign || callee.is_asm || callee.is_stub || callee.is_builtin_wrapper {
+	if callee.force_no_inline || callee.is_foreign || callee.is_asm || callee.is_stub || callee.is_builtin_wrapper || inline_callee_is_intrinsic(callee.name) {
 		return nil
 	}
 	// Context itself is not a reason to reject: the implicit context local sits
@@ -162,6 +182,9 @@ inline_try_call :: proc(c: ^Checker, call: ^checked.Expr, caller: int, budget: ^
 		return nil
 	}
 	if !inline_expr_self_contained(ret.expr, callee.param_count) {
+		return nil
+	}
+	if !inline_expr_valid(c.program, callee, ret.expr) {
 		return nil
 	}
 	if call.args == nil || len(call.args) < callee.param_count {
@@ -251,6 +274,499 @@ inline_walk_stmt :: proc(c: ^Checker, s: ^checked.Stmt, caller: int, budget: ^in
 	}
 }
 
+// --- Statement inlining ----------------------------------------------------
+//
+// When a call is the whole RHS of an expression/assignment statement, the
+// callee body can be spliced into the caller: parameters become fresh caller
+// locals initialized from the arguments (evaluated once, in order), every
+// callee local is renumbered, and `return` becomes an assignment to a result
+// temporary followed by a labeled break out of a wrapping block. The wrapper
+// label contains '$', which cannot appear in a user identifier, so it can
+// never collide with source labels.
+
+// Fixed wrapper label: nested wrappers with the same label are harmless
+// because a labeled break resolves to the innermost matching target.
+INLINE_WRAPPER_LABEL :: "__odinc_inline$"
+
+INLINE_MAX_NODES :: 20000
+
+Inline_State :: struct {
+	c:          ^Checker,
+	caller:     int,
+	calls_left: int,
+	nodes_left: int,
+}
+
+// Validates that a callee body can be copied into another procedure. The copy
+// itself is then infallible.
+inline_body_valid :: proc(prog: ^checked.Program, callee: ^checked.Procedure, stmts: []^checked.Stmt, depth: int) -> bool {
+	if depth > 64 {
+		return false
+	}
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		#partial switch s.kind {
+		case .Defer, .Soa_Merge:
+			return false
+		}
+		if s.or_action != 0 || s.label != "" {
+			return false
+		}
+		if s.kind == .Return && s.exprs != nil {
+			return false
+		}
+		if (s.kind == .Break || s.kind == .Continue) && s.label != "" {
+			return false
+		}
+		if !inline_expr_valid(prog, callee, s.lhs) || !inline_expr_valid(prog, callee, s.expr) || !inline_expr_valid(prog, callee, s.cond) || !inline_expr_valid(prog, callee, s.switch_base) {
+			return false
+		}
+		for e in s.lhs_list {
+			if !inline_expr_valid(prog, callee, e) {
+				return false
+			}
+		}
+		for e in s.exprs {
+			if !inline_expr_valid(prog, callee, e) {
+				return false
+			}
+		}
+		if s.init != nil && !inline_body_valid(prog, callee, {s.init}, depth + 1) {
+			return false
+		}
+		if s.post != nil && !inline_body_valid(prog, callee, {s.post}, depth + 1) {
+			return false
+		}
+		if !inline_body_valid(prog, callee, s.body, depth + 1) || !inline_body_valid(prog, callee, s.else_body, depth + 1) {
+			return false
+		}
+		for cs in s.cases {
+			for v in cs.values {
+				if !inline_expr_valid(prog, callee, v) {
+					return false
+				}
+			}
+			if !inline_body_valid(prog, callee, cs.body, depth + 1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+inline_expr_valid :: proc(prog: ^checked.Program, callee: ^checked.Procedure, e: ^checked.Expr) -> bool {
+	if e == nil {
+		return true
+	}
+	#partial switch e.kind {
+	case .Local:
+		if e.local == callee.context_local {
+			return false
+		}
+		if e.local < 0 || e.local >= len(callee.locals) {
+			return false
+		}
+	case .Call:
+		// C varargs intrinsics are tied to the frame of the procedure that
+		// owns the #c_vararg parameter; moving them into another frame
+		// corrupts the argument save area.
+		if e.callee >= 0 && e.callee < len(prog.procs) {
+			bn := call_base_name(prog.procs[e.callee].name)
+			if strings.has_prefix(bn, "c_va_") {
+				return false
+			}
+		}
+	case .Or_Return, .Or_Break, .Or_Continue, .Multi_Result, .Variadic_Pack, .Spread, .Frame_Temp, .Alloca, .Reserve_Soa:
+		return false
+	}
+	if !inline_expr_valid(prog, callee, e.left) || !inline_expr_valid(prog, callee, e.right) || !inline_expr_valid(prog, callee, e.low) || !inline_expr_valid(prog, callee, e.high) {
+		return false
+	}
+	for a in e.args {
+		if !inline_expr_valid(prog, callee, a) {
+			return false
+		}
+	}
+	return true
+}
+
+inline_stmt_has_return :: proc(stmts: []^checked.Stmt) -> bool {
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		if s.kind == .Return {
+			return true
+		}
+		if inline_stmt_has_return({s.init} if s.init != nil else nil) || inline_stmt_has_return({s.post} if s.post != nil else nil) {
+			return true
+		}
+		if inline_stmt_has_return(s.body) || inline_stmt_has_return(s.else_body) {
+			return true
+		}
+		for cs in s.cases {
+			if inline_stmt_has_return(cs.body) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Deep-copies an expression into the caller, renumbering locals through
+// `remap`. Assumes inline_body_valid has accepted the source.
+inline_copy_expr :: proc(st: ^Inline_State, e: ^checked.Expr, remap: []int) -> ^checked.Expr {
+	if e == nil {
+		return nil
+	}
+	st.nodes_left -= 1
+	if e.kind == .Local {
+		out := new_expr(st.c)
+		out^ = e^
+		out.local = remap[e.local]
+		return out
+	}
+	out := new_expr(st.c)
+	out^ = e^
+	if out.kind == .String_Literal && out.string_bytes != nil {
+		bytes := make([]u8, len(out.string_bytes))
+		copy(bytes, out.string_bytes)
+		out.string_bytes = bytes
+	}
+	out.left = inline_copy_expr(st, e.left, remap)
+	out.right = inline_copy_expr(st, e.right, remap)
+	out.low = inline_copy_expr(st, e.low, remap)
+	out.high = inline_copy_expr(st, e.high, remap)
+	if e.args != nil {
+		args := make([]^checked.Expr, len(e.args))
+		for a, i in e.args {
+			args[i] = inline_copy_expr(st, a, remap)
+		}
+		out.args = args
+	}
+	return out
+}
+
+inline_copy_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt, remap: []int, ret_temp: int) -> ^checked.Stmt {
+	st.nodes_left -= 1
+	ns := new_stmt(st.c, s.kind, s.pos)
+	ns.no_bounds_check = s.no_bounds_check
+	ns.assign_op = s.assign_op
+	ns.iter_ref = s.iter_ref
+	ns.key_ref = s.key_ref
+	ns.is_type_switch = s.is_type_switch
+	ns.or_err_index = s.or_err_index
+	ns.or_label = s.or_label
+	if s.local >= 0 {
+		ns.local = remap[s.local]
+	}
+	if s.key_local >= 0 {
+		ns.key_local = remap[s.key_local]
+	}
+	if s.value_local >= 0 {
+		ns.value_local = remap[s.value_local]
+	}
+	ns.lhs = inline_copy_expr(st, s.lhs, remap)
+	ns.expr = inline_copy_expr(st, s.expr, remap)
+	ns.cond = inline_copy_expr(st, s.cond, remap)
+	ns.switch_base = inline_copy_expr(st, s.switch_base, remap)
+	if s.lhs_list != nil {
+		ns.lhs_list = make([]^checked.Expr, len(s.lhs_list))
+		for e, i in s.lhs_list {
+			ns.lhs_list[i] = inline_copy_expr(st, e, remap)
+		}
+	}
+	if s.exprs != nil {
+		ns.exprs = make([]^checked.Expr, len(s.exprs))
+		for e, i in s.exprs {
+			ns.exprs[i] = inline_copy_expr(st, e, remap)
+		}
+	}
+	if s.locals != nil {
+		ns.locals = make([]int, len(s.locals))
+		for l, i in s.locals {
+			ns.locals[i] = remap[l]
+		}
+	}
+	if s.init != nil {
+		ns.init = inline_copy_stmt(st, s.init, remap, ret_temp)
+	}
+	if s.post != nil {
+		ns.post = inline_copy_stmt(st, s.post, remap, ret_temp)
+	}
+	if s.body != nil {
+		ns.body = inline_copy_stmt_list(st, s.body, remap, ret_temp)
+	}
+	if s.else_body != nil {
+		ns.else_body = inline_copy_stmt_list(st, s.else_body, remap, ret_temp)
+	}
+	if s.cases != nil {
+		ns.cases = make([]checked.Switch_Case, len(s.cases))
+		for cs, i in s.cases {
+			ns.cases[i].pos = cs.pos
+			ns.cases[i].is_default = cs.is_default
+			ns.cases[i].bound_type = cs.bound_type
+			ns.cases[i].bound_ref = cs.bound_ref
+			ns.cases[i].has_fallthrough = cs.has_fallthrough
+			if cs.bound_local >= 0 {
+				ns.cases[i].bound_local = remap[cs.bound_local]
+			}
+			if cs.values != nil {
+				ns.cases[i].values = make([]^checked.Expr, len(cs.values))
+				for v, vi in cs.values {
+					ns.cases[i].values[vi] = inline_copy_expr(st, v, remap)
+				}
+			}
+			if cs.body != nil {
+				ns.cases[i].body = inline_copy_stmt_list(st, cs.body, remap, ret_temp)
+			}
+		}
+	}
+	return ns
+}
+
+inline_copy_stmt_list :: proc(st: ^Inline_State, stmts: []^checked.Stmt, remap: []int, ret_temp: int) -> []^checked.Stmt {
+	if stmts == nil {
+		return nil
+	}
+	out := make([dynamic]^checked.Stmt, 0, len(stmts))
+	for s in stmts {
+		if s.kind == .Return {
+			st.nodes_left -= 1
+			if ret_temp >= 0 {
+				ns := new_stmt(st.c, .Assign, s.pos)
+				ns.assign_op = .Set
+				ns.lhs = new_expr(st.c)
+				ns.lhs.kind = .Local
+				ns.lhs.type = st.c.procedure.locals[ret_temp].type
+				ns.lhs.local = ret_temp
+				ns.expr = inline_copy_expr(st, s.expr, remap)
+				append(&out, ns)
+			}
+			br := new_stmt(st.c, .Break, s.pos)
+			br.label = INLINE_WRAPPER_LABEL
+			append(&out, br)
+			continue
+		}
+		append(&out, inline_copy_stmt(st, s, remap, ret_temp))
+	}
+	return out[:]
+}
+
+// Attempts to splice the callee body of `s.expr` in place of the statement.
+// Returns the replacement statement list when successful.
+inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checked.Stmt, ok: bool) {
+	if st.calls_left <= 0 || st.nodes_left <= 0 {
+		return nil, false
+	}
+	call := s.expr
+	if call == nil || call.kind != .Call || call.left != nil || call.single_optional {
+		return nil, false
+	}
+	#partial switch s.kind {
+	case .Expr:
+	case .Init_Local:
+		if s.local < 0 {
+			return nil, false
+		}
+	case .Assign:
+		if s.assign_op != .Set || s.lhs == nil || (s.lhs.kind != .Local && s.lhs.kind != .Global) {
+			return nil, false
+		}
+	case:
+		return nil, false
+	}
+	pi := call.callee
+	if pi < 0 || pi >= len(st.c.program.procs) || pi == st.caller {
+		return nil, false
+	}
+	callee := &st.c.program.procs[pi]
+	if callee.force_no_inline || callee.is_foreign || callee.is_asm || callee.is_stub || callee.is_builtin_wrapper || inline_callee_is_intrinsic(callee.name) {
+		return nil, false
+	}
+	if callee.is_variadic || callee.optional_ok || callee.is_init || callee.is_fini || callee.is_never || callee.deferred_kind != .None {
+		return nil, false
+	}
+	if len(callee.returns) > 1 {
+		return nil, false
+	}
+	if len(callee.returns) == 1 && callee.returns[0].local >= 0 {
+		// Named results need the return local to be live across the body.
+		return nil, false
+	}
+	if len(callee.static_globals) > 0 {
+		return nil, false
+	}
+	if call.args == nil && callee.param_count > 0 {
+		return nil, false
+	}
+	for i in 0 ..< callee.param_count {
+		if call.args[i] == nil {
+			return nil, false
+		}
+	}
+	// Reference/static/SOA-view locals carry checker-level meaning that a
+	// plain caller local would not reproduce.
+	for loc in callee.locals {
+		if loc.is_ref || loc.is_static || loc.is_soa_for_ref {
+			return nil, false
+		}
+	}
+	// Statement splicing is only done for explicit #force_inline requests:
+	// it duplicates whole bodies, and automatic expansion of every small
+	// multi-statement helper bloats code without a clear compile-time win.
+	// Automatic inlining still covers single-return expressions.
+	if !callee.force_inline {
+		return nil, false
+	}
+	if !inline_body_valid(st.c.program, callee, callee.stmts[:], 0) {
+		return nil, false
+	}
+	st.calls_left -= 1
+
+	// Allocate caller locals for every callee local, initializing parameters
+	// from the arguments in declaration order (arguments evaluate once).
+	remap := make([]int, len(callee.locals))
+	defer delete(remap)
+	prefix := make([dynamic]^checked.Stmt, 0, callee.param_count)
+	defer delete(prefix)
+	for i in 0 ..< len(callee.locals) {
+		loc := callee.locals[i]
+		if i == callee.context_local {
+			remap[i] = -1
+			continue
+		}
+		ni := len(st.c.procedure.locals)
+		append(&st.c.procedure.locals, checked.Local{name = loc.name, type = loc.type, pos = loc.pos, any_int = loc.any_int})
+		remap[i] = ni
+		if i < callee.param_count {
+			pst := new_stmt(st.c, .Init_Local, s.pos)
+			pst.local = ni
+			pst.expr = call.args[i]
+			append(&prefix, pst)
+		}
+	}
+	ret_temp := -1
+	if len(callee.returns) == 1 {
+		ret_temp = len(st.c.procedure.locals)
+		append(&st.c.procedure.locals, checked.Local{name = "", type = callee.returns[0].type, pos = s.pos})
+	}
+	has_return := inline_stmt_has_return(callee.stmts[:])
+	body := inline_copy_stmt_list(st, callee.stmts[:], remap, ret_temp)
+
+	out := make([dynamic]^checked.Stmt, 0, len(prefix) + len(body) + 2)
+	for ps in prefix {
+		append(&out, ps)
+	}
+	if has_return || ret_temp >= 0 {
+		wrapper := new_stmt(st.c, .Block, s.pos)
+		wrapper.label = INLINE_WRAPPER_LABEL
+		wrapper.body = body
+		append(&out, wrapper)
+	} else {
+		for bs in body {
+			append(&out, bs)
+		}
+		delete(body)
+	}
+	if ret_temp >= 0 {
+		tmp := new_expr(st.c)
+		tmp.kind = .Local
+		tmp.type = st.c.procedure.locals[ret_temp].type
+		tmp.local = ret_temp
+		#partial switch s.kind {
+		case .Expr:
+			// Result is unused; nothing to assign.
+		case .Init_Local:
+			fs := new_stmt(st.c, .Init_Local, s.pos)
+			fs.local = s.local
+			fs.expr = tmp
+			fs.no_bounds_check = s.no_bounds_check
+			append(&out, fs)
+		case .Assign:
+			fs := new_stmt(st.c, .Assign, s.pos)
+			fs.assign_op = .Set
+			fs.lhs = s.lhs
+			fs.expr = tmp
+			fs.no_bounds_check = s.no_bounds_check
+			append(&out, fs)
+		}
+	}
+	return out[:], true
+}
+
+// Rewrites a statement list, splicing inlined callee bodies where possible.
+// The returned slice may be the input slice, or a newly allocated one (the
+// caller owns and frees the old one in that case).
+inline_stmt_list :: proc(st: ^Inline_State, stmts: []^checked.Stmt) -> []^checked.Stmt {
+	if stmts == nil {
+		return nil
+	}
+	out: [dynamic]^checked.Stmt
+	using_out := false
+	for s, i in stmts {
+		if s == nil {
+			if using_out {
+				append(&out, s)
+			}
+			continue
+		}
+		// Deferred bodies run later at scope exit; splicing statements there
+		// buys nothing and makes defer bookkeeping harder to reason about.
+		if s.kind == .Defer {
+			if using_out {
+				append(&out, s)
+			}
+			continue
+		}
+		// Recurse into nested statement lists first.
+		if s.body != nil {
+			nb := inline_stmt_list(st, s.body)
+			if raw_data(nb) != raw_data(s.body) {
+				delete(s.body)
+				s.body = nb
+			}
+		}
+		if s.else_body != nil {
+			nb := inline_stmt_list(st, s.else_body)
+			if raw_data(nb) != raw_data(s.else_body) {
+				delete(s.else_body)
+				s.else_body = nb
+			}
+		}
+		for ci in 0 ..< len(s.cases) {
+			nb := inline_stmt_list(st, s.cases[ci].body)
+			if raw_data(nb) != raw_data(s.cases[ci].body) {
+				delete(s.cases[ci].body)
+				s.cases[ci].body = nb
+			}
+		}
+		if repl, ok := inline_try_stmt(st, s); ok {
+			if !using_out {
+				out = make([dynamic]^checked.Stmt, 0, len(stmts) + 4)
+				for prev in stmts[:i] {
+					append(&out, prev)
+				}
+				using_out = true
+			}
+			for r in repl {
+				append(&out, r)
+			}
+			delete(repl)
+			continue
+		}
+		if using_out {
+			append(&out, s)
+		}
+	}
+	if !using_out {
+		return stmts
+	}
+	return out[:]
+}
+
 // Runs the inliner over every checked procedure. Must run after all bodies
 // have been checked: a call can only be inlined once its callee's checked
 // body exists.
@@ -264,6 +780,21 @@ inline_pass :: proc(c: ^Checker) {
 		budget := INLINE_MAX_PER_PROC
 		for s in p.stmts {
 			inline_walk_stmt(c, s, pi, &budget)
+		}
+		st: Inline_State
+		st.c = c
+		st.caller = pi
+		st.calls_left = INLINE_MAX_PER_PROC
+		st.nodes_left = INLINE_MAX_NODES
+		rewritten := inline_stmt_list(&st, p.stmts[:])
+		if raw_data(rewritten) != raw_data(p.stmts[:]) {
+			new_stmts := make([dynamic]^checked.Stmt, 0, len(rewritten))
+			for s in rewritten {
+				append(&new_stmts, s)
+			}
+			delete(rewritten)
+			delete(p.stmts)
+			p.stmts = new_stmts
 		}
 	}
 	c.procedure = nil
