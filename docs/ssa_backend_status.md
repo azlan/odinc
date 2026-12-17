@@ -1,8 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.8 complete for the subset lowered by `src/ir/lower.odin` (scalars
+Status: M8.9 complete for the subset lowered by `src/ir/lower.odin` (scalars
 plus 2-word string/slice/any/complex128/i128 values, their ABI words and
-returns, with the full register file allocatable and GVN in the pass list).
+returns, with the full register file allocatable, GVN and dominator-scoped
+store forwarding in the pass list, switch statements, string literals and
+multi-return calls).
 Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`); the direct emitter stays
 the default backend. The register allocator is selectable with
 `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
@@ -28,12 +30,17 @@ Covered operations (one-word `Int` and `Float` value classes):
 - scalar conversions: extend/truncate, bitcast int<->float, int<->float,
   f32<->f64;
 - `Alloca`, `Load`, `Store`, `Field_Ptr`, `Elem_Ptr` (base + index*stride +
-  offset), `Global_Addr`, `Proc_Addr`;
+  offset), `Global_Addr`, `Proc_Addr`, and `Const_Str` (the selector emits a
+  `Rodata_Addr` MIR op whose bytes are appended to `.rodata` at encode time);
 - direct calls with the shared SysV classifier (`classify_arguments`):
   register and stack arguments, integer and SSE banks, context slot, one
-  scalar result;
+  scalar result, and multi-return calls through the hidden result-buffer
+  pointer (the callee stores each result at `ir.multi_return_slot_offset` and
+  returns void; `:=`, `=` and `return f()` forms are lowered);
 - `Br`, `Cond_Br`, `Ret`, `Unreachable`; phis become edge copies with
-  trampolines for conditional edges.
+  trampolines for conditional edges;
+- `Switch` lowering (integer, enum, string and boolean tags, range cases,
+  default, `fallthrough`, non-ref bindings) as a compare-and-branch chain.
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -49,8 +56,8 @@ that might use its context. Direct code may call SSA procedures (the SSA side
 ignores the context register).
 
 F16 arithmetic, bit sets, pair arithmetic (i128 add), pair indexing, aggregates,
-defer/or-return, switches, foreign calls, multi-returns and anything else the
-IR lowering does not support fall back today.
+defer/or-return, type switches, foreign calls, or-return multi-calls and
+anything else the IR lowering does not support fall back today.
 
 ## IR passes (M8.4)
 
@@ -74,15 +81,25 @@ the SSA backend; the direct emitter is untouched.
 - **Copy propagation**: union-find over `Copy` results and trivial `Phi`
   results (one distinct incoming value, ignoring self references), then one
   operand rewrite and removal of the dead copies/phis.
-- **GVN (M8.8, was block-local CSE in M8.6)**: value numbering over pure
+- **GVN (M8.8, dominator cost M8.9)**: value numbering over pure
   instructions (keyed by kind, type, sub-opcode, pointer-math payload and
   operands) carried along the dominator tree with a scoped table, so repeats
   in dominated blocks are unified too and sibling branches never see each
   other. Memory operations, allocas, phis and calls are excluded; the
-  duplicate is replaced by its canonical value and dropped.
-- **Store-to-load forwarding (M8.6)**: a load of an address stored to earlier
-  in the same block becomes the stored value, provided no other memory write
-  (store, blit, zero, call) happened in between and the type is not endian.
+  duplicate is replaced by its canonical value and dropped. M8.9 computes the
+  dominator tree with the iterative Cooper et al. algorithm over RPO (the
+  verifier's own computation) and walks it with an explicit stack, replacing
+  the bitset fixpoint and per-block child rescans: near-linear in
+  blocks/edges, and it also fixed an idom bug on long block chains.
+- **Store-to-load forwarding (M8.6, dominator-scoped M8.9)**: a load of an
+  address stored to earlier becomes the stored value. The (address -> value)
+  map is carried along the dominator tree, so a store in a dominating block
+  forwards into dominated blocks while siblings never see it. Aliasing rules
+  keep it sound: a store through an address not provably disjoint
+  (different alloca/global roots or non-overlapping constant offsets)
+  invalidates tracked entries, blit/zero/call clear the map, loop headers
+  drop inherited entries (the back edge may rewrite memory), and endian
+  types are skipped.
 - **Dead code elimination**: mark from side-effecting roots (`Store`, `Blit`,
   `Mem_Zero`, `Call`) and terminators, walk operands and phi incoming values,
   sweep unmarked pure instructions. `Alloca`/`Load`/arithmetic are pure.
@@ -304,6 +321,44 @@ as `folded reload(s)`.
   77 ms, SSA+spill 104 ms. Linear scan recovers roughly a quarter to a third
   of the all-spilled overhead and beats the direct emitter here; these are
   not gates.
+
+### M8.9 evidence
+
+- **Differential**: the 28 interpreter cases and 19 pair programs agree
+  across `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the direct emitter
+  with `ODINC_SSA_VERIFY=1`; every interpreter case is fully SSA-emitted
+  (zero fallbacks). New: `switch_int` (ranges, default, fallthrough),
+  `pair_string_switch` (string tags), `pair_string_literal` (literal data and
+  length through calls), `multi_return_int` (buffer + `:=`/`return f()`),
+  `multi_return_pair` (string result in a multi-return).
+- **Fuzzing**: 160 random programs (4 seeds) in the lowered subset (ints,
+  strings, switches, loops, calls, multi-returns), each built with the
+  verifier under both allocators: 320 SSA builds, 0 disagreements with the
+  direct emitter.
+- **Self-host**: odinc compiles itself with `-backend:ssa` (287 procs SSA,
+  13955 vregs, 250 spilled, 73 splits after the pass pipeline). The resulting
+  compiler builds, but a **linear-scan + passes miscompile remains open**: it
+  can parse simple files yet fails on `main :: proc() -> int` with a bounds
+  check, so the `src/ir` corpus does not pass under the SSA-built compiler
+  yet. `-ssa-regalloc:spill` self-hosts correctly and `-ssa-passes:off` with
+  linear scan is also correct, which isolates the interaction to linear scan
+  after the passes. Bisection over commits: the first bad commit is the
+  switch/string-literal lowering; disabling string-literal lowering in any
+  one of 43 SSA string-using procedures masks it; the peepholes, move hints
+  and splitting were ruled out individually; the IR verifier reports
+  nothing for the affected procedures.
+- **Instruction counts** (retired user instructions, unchanged from M8.8):
+
+  | program | SSA linear | SSA spill | direct emitter |
+  |---|---|---|---|
+  | fib(30) | 75.4M | 90.2M | 90.2M |
+  | call-heavy loop | 400M | 740M | 920M |
+  | 20-value loop body | 338M | 670M | 732M |
+  | 20-value straight line | 136 | 233 | 273 |
+
+- **Full e2e under `ODINC_BACKEND=ssa`**: 518 passed, 4 failed - the three
+  incremental-daemon tests (the daemon is intentionally bypassed for SSA) and
+  the load-flaky bst timing gate.
 
 ### M8.8 evidence
 
