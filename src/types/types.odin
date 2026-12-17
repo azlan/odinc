@@ -178,6 +178,9 @@ Table :: struct {
 	string_subst_names: [dynamic]string,
 	string_subst_values: [dynamic]string,
 	infos: [dynamic]Info,
+	// Info ids of kind .Procedure, in creation order: interning scans only
+	// these instead of the whole type table.
+	proc_infos: [dynamic]ID,
 	structs: [dynamic]Struct_Data,
 	proc_types: [dynamic]Proc_Data,
 	unions: [dynamic]Union_Data,
@@ -209,6 +212,7 @@ Table :: struct {
 	// name -> last appended position; validated on read, so stale entries
 	// after a resize are harmless.
 	int_subst_index: map[string]int,
+	subst_index:     map[string]int,
 }
 
 table_init :: proc(t: ^Table) {
@@ -993,6 +997,7 @@ add_named_proc_type :: proc(t: ^Table, name: string, proc_id: ID) -> ID {
 		proc_index = pinfo.proc_index,
 	})
 	_id := ID(len(t.infos) - 1)
+	append(&t.proc_infos, _id)
 	if owned_name != "proc" {
 		register_named_type(t, owned_name, _id)
 	}
@@ -1014,10 +1019,7 @@ is_proc_type :: proc(t: ^Table, id: ID) -> bool {
 }
 
 add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false, variadic_elem: ID = INVALID, variadic_index: int = -1, param_names: []string = nil) -> ID {
-	for i in FIRST_DYNAMIC ..< len(t.infos) {
-		if t.infos[i].kind != .Procedure {
-			continue
-		}
+	for i in t.proc_infos {
 		pd := &t.proc_types[t.infos[i].proc_index]
 		if pd.is_variadic != is_variadic || pd.is_contextless != is_contextless || pd.variadic_elem != variadic_elem || pd.variadic_index != variadic_index || len(pd.params) != len(params) || len(pd.returns) != len(returns) {
 			continue
@@ -1060,7 +1062,9 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 		owns_name = false,
 		proc_index = len(t.proc_types) - 1,
 	})
-	return ID(len(t.infos) - 1)
+	_id := ID(len(t.infos) - 1)
+	append(&t.proc_infos, _id)
+	return _id
 }
 
 is_union :: proc(t: ^Table, id: ID) -> bool {
@@ -1720,12 +1724,56 @@ lookup_string_subst :: proc(t: ^Table, name: string) -> (string, bool) {
 }
 
 lookup_subst :: proc(t: ^Table, name: string) -> (ID, bool) {
-	for i := len(t.subst_names) - 1; i >= 0; i -= 1 {
-		if t.subst_names[i] == name {
-			return t.subst_ids[i], true
-		}
+	if p := subst_pos(t, name); p >= 0 {
+		return t.subst_ids[p], true
 	}
 	return INVALID, false
+}
+
+@(private)
+subst_pos :: proc(t: ^Table, name: string) -> int {
+	// The stack is LIFO: the newest entries are the likely hits, and a few
+	// string compares are much cheaper than hashing a mangled name.
+	short := len(t.subst_names)
+	if short > 4 { short = 4 }
+	for k in 1 ..= short {
+		i := len(t.subst_names) - k
+		if t.subst_names[i] == name {
+			return i
+		}
+	}
+	if t.subst_index == nil {
+		if len(t.subst_names) == 0 {
+			return -1
+		}
+		t.subst_index = make(map[string]int, len(t.subst_names))
+		for n, i in t.subst_names {
+			t.subst_index[n] = i
+		}
+	}
+	if p, ok := t.subst_index[name]; ok {
+		if p >= 0 && p < len(t.subst_names) && t.subst_names[p] == name {
+			return p
+		}
+	} else {
+		return -1
+	}
+	for i := len(t.subst_names) - 1; i >= 0; i -= 1 {
+		if t.subst_names[i] == name {
+			t.subst_index[name] = i
+			return i
+		}
+	}
+	return -1
+}
+
+push_subst :: proc(t: ^Table, name: string, id: ID) {
+	append(&t.subst_names, name)
+	append(&t.subst_ids, id)
+	if t.subst_index == nil {
+		t.subst_index = make(map[string]int)
+	}
+	t.subst_index[name] = len(t.subst_names) - 1
 }
 
 lookup_int_subst :: proc(t: ^Table, name: string) -> (int, bool) {
@@ -1760,6 +1808,16 @@ lookup_int_subst :: proc(t: ^Table, name: string) -> (int, bool) {
 // falls back to the scan.
 @(private)
 int_subst_pos :: proc(t: ^Table, name: string) -> int {
+	// The stack is LIFO: the newest entries are the likely hits, and a few
+	// string compares are much cheaper than hashing a mangled name.
+	short := len(t.int_subst_names)
+	if short > 4 { short = 4 }
+	for k in 1 ..= short {
+		i := len(t.int_subst_names) - k
+		if t.int_subst_names[i] == name {
+			return i
+		}
+	}
 	if t.int_subst_index == nil {
 		if len(t.int_subst_names) == 0 {
 			return -1
@@ -1808,6 +1866,11 @@ int_subst_type_pos :: proc(t: ^Table, name: string) -> int {
 }
 
 push_int_subst :: proc(t: ^Table, name: string, type_id: ID, value: int) {
+	// Redundant shadowing entry: lookups already see this value and type,
+	// so pushing it again is unobservable and only makes the stack longer.
+	if p := int_subst_pos(t, name); p >= 0 && t.int_subst_values[p] == value && p < len(t.int_subst_types) && t.int_subst_types[p] == type_id {
+		return
+	}
 	append(&t.int_subst_names, name)
 	append(&t.int_subst_types, type_id)
 	append(&t.int_subst_values, value)
@@ -1839,6 +1902,21 @@ lookup_int_subst_type :: proc(t: ^Table, name: string) -> (ID, bool) {
 		}
 	}
 	return INVALID, false
+}
+
+// One probe for callers that need both the value and its annotated type.
+lookup_int_subst_value_type :: proc(t: ^Table, name: string) -> (value: int, type_id: ID, ok: bool) {
+	p := int_subst_pos(t, name)
+	if p < 0 {
+		return 0, INVALID, false
+	}
+	value = t.int_subst_values[p]
+	if p < len(t.int_subst_types) {
+		type_id = t.int_subst_types[p]
+	} else if p2 := int_subst_type_pos(t, name); p2 >= 0 {
+		type_id = t.int_subst_types[p2]
+	}
+	return value, type_id, true
 }
 
 struct_data :: proc(t: ^Table, id: ID) -> ^Struct_Data {

@@ -2480,22 +2480,26 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				{"__ODIN_INTERNAL_BY_REFERENCE", "bool", 0},
 				{"ODIN_DEBUG", "bool", 0},
 			}
-			for bc in builtin_consts {
-				if e.name == bc.name {
-					tid := types.BOOL if bc.type_name == "bool" else types.find_named(env.tt, bc.type_name)
-					if tid != types.INVALID {
-						bcv := bc.value
-						if bc.name == "ODIN_TEST" && test_mode_active {
-							bcv = 1
+			// Every builtin name starts with 'O', 'N' or '_' (ODIN_*,
+			// NO_DEFAULT_TEMP_ALLOCATOR, __ODIN_*): skip the table otherwise.
+			if len(e.name) > 0 && (e.name[0] == 'O' || e.name[0] == 'N' || e.name[0] == '_') {
+				for bc in builtin_consts {
+					if e.name == bc.name {
+						tid := types.BOOL if bc.type_name == "bool" else types.find_named(env.tt, bc.type_name)
+						if tid != types.INVALID {
+							bcv := bc.value
+							if bc.name == "ODIN_TEST" && test_mode_active {
+								bcv = 1
+							}
+							return Const_Value{type = tid, int_value = bcv}, true
 						}
-						return Const_Value{type = tid, int_value = bcv}, true
 					}
 				}
 			}
 		}
-		if iv, iv_ok := types.lookup_int_subst(env.tt, e.name); iv_ok {
+		if iv, at3, iv_ok := types.lookup_int_subst_value_type(env.tt, e.name); iv_ok {
 			itype_ce := types.INT
-			if at3, at3_ok := types.lookup_int_subst_type(env.tt, e.name); at3_ok {
+			if at3 != types.INVALID {
 				itype_ce = at3
 			}
 			if itype_ce == types.BOOL {
@@ -2507,9 +2511,9 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			dbuf := make([]u8, 1 + len(e.name))
 			dbuf[0] = '$'
 			copy(dbuf[1:], e.name)
-			iv2, iv2_ok := types.lookup_int_subst(env.tt, string(dbuf))
+			iv2, at_ce2, iv2_ok := types.lookup_int_subst_value_type(env.tt, string(dbuf))
 			itype_ce2 := types.INT
-			if at_ce2, at_ce2_ok := types.lookup_int_subst_type(env.tt, string(dbuf)); at_ce2_ok {
+			if at_ce2 != types.INVALID {
 				itype_ce2 = at_ce2
 			}
 			delete(dbuf)
@@ -7709,8 +7713,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		if bounds_in[i] == types.INVALID {
 			continue
 		}
-		append(&tt.subst_names, n)
-		append(&tt.subst_ids, bounds_in[i])
+		types.push_subst(tt, n, bounds_in[i])
 	}
 	saved_str_names_len := len(tt.string_subst_names)
 	saved_str_values_len := len(tt.string_subst_values)
@@ -9978,8 +9981,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		if has_int[i] {
 			types.push_int_subst(tt, n, int_types[i], int_bounds[i])
 		} else {
-			append(&tt.subst_names, n)
-			append(&tt.subst_ids, bounds[i])
+			types.push_subst(tt, n, bounds[i])
 		}
 	}
 	{
@@ -10970,8 +10972,7 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 	saved_names_len := len(tt.subst_names)
 	saved_ids_len := len(tt.subst_ids)
 	for n, i in tmpl.poly_names {
-		append(&tt.subst_names, n)
-		append(&tt.subst_ids, bounds[i])
+		types.push_subst(tt, n, bounds[i])
 	}
 	data := types.union_data(tt, id)
 	max_size := 0
@@ -14609,12 +14610,12 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 		}
 
-		if iv, iv_ok := types.lookup_int_subst(&c.program.types, e.name); iv_ok {
+		if iv, at2, iv_ok := types.lookup_int_subst_value_type(&c.program.types, e.name); iv_ok {
 			out := new_expr(c)
 			out.kind = .Int_Literal
 			out.pos = e.pos
 			out.type = types.INT
-			if at2, at2_ok := types.lookup_int_subst_type(&c.program.types, e.name); at2_ok {
+			if at2 != types.INVALID {
 				out.type = at2
 			}
 			if out.type == types.BOOL {
@@ -14641,15 +14642,14 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			dbuf := make([]u8, 1 + len(e.name))
 			dbuf[0] = '$'
 			copy(dbuf[1:], e.name)
-			iv2, iv2_ok := types.lookup_int_subst(&c.program.types, string(dbuf))
-			at4, at4_ok := types.lookup_int_subst_type(&c.program.types, string(dbuf))
+			iv2, at4, iv2_ok := types.lookup_int_subst_value_type(&c.program.types, string(dbuf))
 			delete(dbuf)
 			if iv2_ok {
 				out := new_expr(c)
 				out.kind = .Int_Literal
 				out.pos = e.pos
 				out.type = types.INT
-				if at4_ok {
+				if at4 != types.INVALID {
 					out.type = at4
 				}
 				if out.type == types.BOOL {
@@ -19297,8 +19297,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					saved_iv_w := len(c.program.types.int_subst_values)
 					for n_w, i_w in tmpl.poly_names {
 						if bounds[i_w] != types.INVALID {
-							append(&c.program.types.subst_names, n_w)
-							append(&c.program.types.subst_ids, bounds[i_w])
+							types.push_subst(&c.program.types, n_w, bounds[i_w])
 						}
 					}
 					for ib_w in int_bounds {
