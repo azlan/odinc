@@ -11188,7 +11188,14 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			nbits_bs := int(upper_i - lower_i + 1)
 			bs_under_bs: types.ID = types.INVALID
 			if te.bitset_underlying != "" {
-				ut, ut_ok := type_id_from_name(tt, te.bitset_underlying)
+				ut: types.ID = types.INVALID
+				ut_ok := false
+				if sub_u, sub_ok := types.lookup_subst(tt, te.bitset_underlying); sub_ok {
+					ut = sub_u
+					ut_ok = true
+				} else {
+					ut, ut_ok = type_id_from_name(tt, te.bitset_underlying)
+				}
 				if !ut_ok && len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
 					ut, ut_ok = types.lookup_subst(tt, te.bitset_underlying[1:])
 				}
@@ -11229,7 +11236,14 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		}
 		bs_under2: types.ID = types.INVALID
 		if te.bitset_underlying != "" {
-			ut, ut_ok := type_id_from_name(tt, te.bitset_underlying)
+			ut: types.ID = types.INVALID
+			ut_ok := false
+			if sub_u, sub_ok := types.lookup_subst(tt, te.bitset_underlying); sub_ok {
+				ut = sub_u
+				ut_ok = true
+			} else {
+				ut, ut_ok = type_id_from_name(tt, te.bitset_underlying)
+			}
 			if !ut_ok && len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
 				ut, ut_ok = types.lookup_subst(tt, te.bitset_underlying[1:])
 			}
@@ -17994,6 +18008,45 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		handled_intrinsic := e.left == nil && !user_named_callee && (call_cb == "append" || call_cb == "pop" || call_cb == "pop_safe" || call_cb == "clear" || call_cb == "len" || call_cb == "cap" || call_cb == "make" || call_cb == "make_slice" || call_cb == "new" || call_cb == "delete" || call_cb == "free")
 		callee_index := -1
 		generic_resolved := false
+		spread_member_fixed := false
+		// A spread call to a proc group selects the unique variadic member
+		// (with no fixed parameters) whose element type matches the spread.
+		if e.left == nil {
+			spread_sel := -1
+			for a_ss, ai_ss in e.args {
+				if a_ss.kind == .Spread {
+					spread_sel = ai_ss
+					break
+				}
+			}
+			if spread_sel >= 0 && len(e.args) == 1 {
+				if gi_ss := find_proc_group_index(c, e.name, call_has_dollar); gi_ss >= 0 {
+					saved_ss := len(c.diags.items)
+					inner_ss := check_expr(c, e.args[spread_sel].left, false)
+					if inner_ss != nil {
+						ik_ss := types.kind_of(&c.program.types, inner_ss.type)
+						if ik_ss == .Slice || ik_ss == .Dynamic || ik_ss == .Array {
+							elem_ss := types.elem_of(&c.program.types, inner_ss.type)
+							match_ss := -1
+							count_ss := 0
+							for m_ss in c.proc_groups^[gi_ss].members {
+								if m_ss < 0 { continue }
+								cp_ss := &c.program.procs[m_ss]
+								if cp_ss.variadic_index == 0 && cp_ss.variadic_elem == elem_ss {
+									match_ss = m_ss
+									count_ss += 1
+								}
+							}
+							if count_ss == 1 {
+								callee_index = match_ss
+								spread_member_fixed = true
+							}
+						}
+					}
+					resize(&c.diags.items, saved_ss)
+				}
+			}
+		}
 		has_group_templates := false
 		if gidx_gt := find_proc_group_index(c, e.name, call_has_dollar); gidx_gt >= 0 {
 			for gm in c.proc_groups^[gidx_gt].members {
@@ -18002,7 +18055,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				}
 			}
 		}
-		if e.left == nil && !call_is_builtin && !handled_intrinsic && (find_generic_template(c, e.name) >= 0 || has_group_templates || (find_proc(c.program, e.name) < 0 && has_runtime_template_base(c, e.name))) {
+		if e.left == nil && callee_index < 0 && !call_is_builtin && !handled_intrinsic && (find_generic_template(c, e.name) >= 0 || has_group_templates || (find_proc(c.program, e.name) < 0 && has_runtime_template_base(c, e.name))) {
 			// Try each same-name template (or proc-group template member); first successful inference wins.
 			best_tidx := -1
 			best_bounds: []types.ID = nil
@@ -19065,7 +19118,7 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 		if group_members != nil && len(group_members) > 0 && callee_index < 0 && group_members[0] >= 0 {
 			callee_index = group_members[0]
 		}
-		if !generic_resolved && (group_members != nil || (callee_index >= 0 && count_procs_named(c.program, e.name) > 1)) {
+		if !spread_member_fixed && !generic_resolved && (group_members != nil || (callee_index >= 0 && count_procs_named(c.program, e.name) > 1)) {
 			// Overload resolution: score candidates against checked arguments.
 			checked_args := make([]^checked.Expr, len(e.args))
 			defer delete(checked_args)

@@ -8174,7 +8174,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			if !te_ok {
 				return nil, false
 			}
-			if peek(p).kind == .LBrace && !p.suppress_struct_literal {
+			if peek(p).kind == .LBrace && !p.suppress_struct_literal && p.tokens[p.at-1].line == peek(p).line {
 				if text_of(file, name_tok) == "map" {
 					lit_args_m, lit_names_m, lit_keys_m, lit_ok_m := parse_struct_literal_fields(p, file)
 					if !lit_ok_m {
@@ -8891,7 +8891,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !te_ok {
 			return nil, false
 		}
-		if peek(p).kind != .LBrace {
+		if peek(p).kind != .LBrace || p.tokens[p.at-1].line != peek(p).line {
 			type_node := alloc_expr(p)
 			type_node.kind = .Int_Literal
 			type_node.pos = te.pos
@@ -8915,7 +8915,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !te_ok {
 			return nil, false
 		}
-		if peek(p).kind != .LBrace {
+		if peek(p).kind != .LBrace || p.tokens[p.at-1].line != peek(p).line {
 			type_node := alloc_expr(p)
 			type_node.kind = .Int_Literal
 			type_node.pos = te.pos
