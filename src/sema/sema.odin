@@ -7042,11 +7042,6 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		if types.kind_of(&c.program.types, resolved) == .Any {
 			return true
 		}
-		// Procedure types with the same signature (e.g. an alias proc type and
-		// its underlying type) are interchangeable for inference.
-		if types.kind_of(&c.program.types, resolved) == .Procedure && types.kind_of(&c.program.types, at) == .Procedure && same_proc_signature(&c.program.types, resolved, at) {
-			return true
-		}
 		// Literal-friendly coercions are accepted here and rechecked by the
 		// normal call argument coercion against the concrete signature.
 		if at == types.INT && (types.is_integer(&c.program.types, resolved) || types.is_float(&c.program.types, resolved)) {
@@ -11144,7 +11139,39 @@ try_scoped_array_len :: proc(c: ^Checker, te: ^ast.Type_Expr) {
 	}
 }
 
+// Cached name -> generic struct index (exact and base-name keys), rebuilt when
+// the generic struct list grows.
 @(private)
+generic_struct_index_by_name :: proc(tt: ^types.Table, name: string) -> int {
+	if len(tt.generic_structs) == 0 {
+		return -1
+	}
+	if tt.generic_struct_lookup == nil || tt.generic_struct_lookup_n != len(tt.generic_structs) {
+		if tt.generic_struct_lookup != nil {
+			delete(tt.generic_struct_lookup)
+		}
+		tt.generic_struct_lookup = make(map[string]int)
+		for &g, i in tt.generic_structs {
+			if _, exists := tt.generic_struct_lookup[g.name]; !exists {
+				tt.generic_struct_lookup[g.name] = i
+			}
+		}
+		for &g, i in tt.generic_structs {
+			bn := call_base_name(g.name)
+			if bn != g.name {
+				if _, exists := tt.generic_struct_lookup[bn]; !exists {
+					tt.generic_struct_lookup[bn] = i
+				}
+			}
+		}
+		tt.generic_struct_lookup_n = len(tt.generic_structs)
+	}
+	if idx, ok := tt.generic_struct_lookup[name]; ok {
+		return idx
+	}
+	return -1
+}
+
 resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, label: string) -> (types.ID, bool) {
 	if te == nil {
 		return types.VOID, true
@@ -11713,10 +11740,14 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		return types.add_dynamic(tt, elem), true
 	}
 	if te.kind == .Named && len(te.type_args) == 0 {
-		// A bare generic type name inside an active instantiation: infer the
-		// type arguments from the substitutions in scope.
-		for g, i in tt.generic_structs {
-			if g.name == te.name || same_base_name(g.name, te.name) {
+		// A bare nested generic type name inside an active instantiation: infer
+		// the type arguments from the substitutions in scope. Restricted to
+		// nested declarations to avoid speculative instantiation of unrelated
+		// generic types.
+		if strings.contains(te.name, "$nested") {
+			gi_gs := generic_struct_index_by_name(tt, te.name)
+			if gi_gs >= 0 {
+				g := &tt.generic_structs[gi_gs]
 				any_bound := false
 				for pn in g.poly_names {
 					if _, ok := types.lookup_subst(tt, pn); ok { any_bound = true; break }
@@ -11727,7 +11758,6 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 					te2.type_args = nil
 					return instantiate_generic_struct(tt, &te2, diags, true)
 				}
-				break
 			}
 		}
 	}

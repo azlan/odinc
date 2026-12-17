@@ -165,6 +165,8 @@ Generic_Instantiation :: struct {
 
 Table :: struct {
 	generic_structs: [dynamic]Generic_Struct_Info,
+	generic_struct_lookup: map[string]int,
+	generic_struct_lookup_n: int,
 	generic_unions: [dynamic]Generic_Union_Info,
 	generic_union_insts: [dynamic]Generic_Union_Instantiation,
 	generic_insts: [dynamic]Generic_Instantiation,
