@@ -16099,7 +16099,11 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 					}
 					if mat_side_ok {
 						minfo_ok2 := types.info_of(&c.program.types, mat_id_ok)
-						if !coerce_expr(c, scalar_ex, minfo_ok2.elem) {
+						mat_side_type := left.type if lk_m == .Matrix else right.type
+						// A scalar operand initializes a square matrix on its
+						// diagonal (the rest is zero), so `m + 1` adds 1 only to
+						// the diagonal, matching the reference compiler.
+						if !coerce_expr(c, scalar_ex, mat_side_type) {
 							diag.add(c.diags, e.pos, "matrix scalar operand has type %s, expected %s", type_name(&c.program.types, scalar_ex.type), type_name(&c.program.types, minfo_ok2.elem))
 							return nil
 						}
@@ -16109,7 +16113,7 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 						mout.binary_op = checked.Binary_Op(e.binary_op)
 						mout.left = left
 						mout.right = right
-						mout.type = left.type if lk_m == .Matrix else right.type
+						mout.type = mat_side_type
 						return mout
 					}
 					diag.add(c.diags, e.pos, "Mismatched types in binary matrix expression, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
@@ -16202,6 +16206,33 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 						mout.right = right
 						mout.type = types.BOOL
 						return mout
+					}
+					// matrix == scalar: the scalar initializes a square matrix
+					// on its diagonal, then the matrices are compared.
+					eq_mat_id: types.ID = types.INVALID
+					eq_scalar: ^checked.Expr = nil
+					if lk_m == .Matrix && rk_m != .Matrix {
+						eq_mat_id = lb_m
+						eq_scalar = right
+					} else if rk_m == .Matrix && lk_m != .Matrix {
+						eq_mat_id = rb_m
+						eq_scalar = left
+					}
+					if eq_mat_id != types.INVALID {
+						minfo_eq := types.info_of(&c.program.types, eq_mat_id)
+						if minfo_eq.mat_rows == minfo_eq.mat_cols && mat_elem_ok(c, eq_scalar, minfo_eq.elem) {
+							mat_side_type_eq := left.type if lk_m == .Matrix else right.type
+							if coerce_expr(c, eq_scalar, mat_side_type_eq) {
+								mout := new_expr(c)
+								mout.kind = .Binary
+								mout.pos = e.pos
+								mout.binary_op = checked.Binary_Op(e.binary_op)
+								mout.left = left
+								mout.right = right
+								mout.type = types.BOOL
+								return mout
+							}
+						}
 					}
 					diag.add(c.diags, e.pos, "Cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil

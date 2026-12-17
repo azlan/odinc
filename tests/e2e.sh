@@ -6743,6 +6743,25 @@ main :: proc() {
 	fmt.println(v * w)
 }'
 
+# Regression: a scalar operand of a square matrix is a diagonal matrix
+# initialization, so m + 1 only touches the diagonal and m == 1 compares
+# against the identity.
+build_and_run_output matrix_scalar_diagonal_ops_and_equality 0 $'matrix[2, 2; 3, 5]\nmatrix[0, -2; -3, -3]\nfalse\nfalse\ntrue\ntrue' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	m := matrix[2, 2]f32{1, 2, 3, 4}
+	fmt.println(m + 1)
+	fmt.println(1 - m)
+	fmt.println(m == 1)
+	fmt.println(m == matrix[2, 2]f32{2, 2, 3, 5})
+	n := matrix[1, 1]f32{1}
+	fmt.println(n == 1)
+	h := matrix[2, 2]f16{1, 0, 0, 1}
+	fmt.println(h == 1)
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
