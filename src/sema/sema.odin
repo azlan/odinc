@@ -355,6 +355,10 @@ Const_Env :: struct {
 	enum_member_counts: map[string]int,
 	expected_type: types.ID,
 	ast_file: ^ast.File,
+	// Indexes over ast_file.procs, rebuilt when the file changes.
+	ast_proc_by_name:          map[string]int,
+	ast_proc_by_base_nonpoly:  map[string]int,
+	ast_proc_index_file:       ^ast.File,
 	locals: map[string]Const_Value,
 	call_depth: int,
 	allow_proc_calls: bool,
@@ -2199,19 +2203,32 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 		return {}, false
 	}
 	apd_pc: ^ast.Proc = nil
-	for &cand_pc in env.ast_file.procs {
-		if cand_pc.name == callee_pc {
-			apd_pc = &cand_pc
-			break
+	if env.ast_proc_index_file != env.ast_file {
+		if env.ast_proc_by_name != nil { delete(env.ast_proc_by_name) }
+		if env.ast_proc_by_base_nonpoly != nil { delete(env.ast_proc_by_base_nonpoly) }
+		env.ast_proc_by_name = make(map[string]int, len(env.ast_file.procs))
+		env.ast_proc_by_base_nonpoly = make(map[string]int, len(env.ast_file.procs))
+		for &cand_pc, cand_i in env.ast_file.procs {
+			if _, exists_pc := env.ast_proc_by_name[cand_pc.name]; !exists_pc {
+				env.ast_proc_by_name[cand_pc.name] = cand_i
+			}
+			if len(cand_pc.poly_names) > 0 {
+				continue
+			}
+			base_cand_pc := call_base_name(cand_pc.name)
+			if _, exists_b := env.ast_proc_by_base_nonpoly[base_cand_pc]; !exists_b {
+				env.ast_proc_by_base_nonpoly[base_cand_pc] = cand_i
+			}
 		}
+		env.ast_proc_index_file = env.ast_file
+	}
+	if pi_pc, ok_pc := env.ast_proc_by_name[callee_pc]; ok_pc {
+		apd_pc = &env.ast_file.procs[pi_pc]
 	}
 	if apd_pc == nil {
 		base_pc := call_base_name(callee_pc)
-		for &cand_pc2 in env.ast_file.procs {
-			if call_base_name(cand_pc2.name) == base_pc && len(cand_pc2.poly_names) == 0 {
-				apd_pc = &cand_pc2
-				break
-			}
+		if pi_pc2, ok_pc2 := env.ast_proc_by_base_nonpoly[base_pc]; ok_pc2 {
+			apd_pc = &env.ast_file.procs[pi_pc2]
 		}
 	}
 	if apd_pc == nil || apd_pc.is_foreign || !apd_pc.contextless || len(apd_pc.poly_names) > 0 || len(apd_pc.enclosing_poly_names) > 0 {
@@ -6389,30 +6406,28 @@ is_intrinsic_base_name :: proc(name: string) -> bool {
 }
 
 same_base_name :: proc(a, b: string) -> bool #no_bounds_check {
-	ia := 0
-	for i := len(a) - 1; i >= 0; i -= 1 {
-		if a[i] == '$' {
-			ia = i + 1
-			break
-		}
-	}
-	ib := 0
-	for i := len(b) - 1; i >= 0; i -= 1 {
-		if b[i] == '$' {
-			ib = i + 1
-			break
-		}
-	}
-	la := len(a) - ia
-	if la != len(b) - ib {
-		return false
-	}
-	for k in 0 ..< la {
-		if a[ia + k] != b[ib + k] {
+	// Compare from the end: the base name is the suffix after the last '$',
+	// so a mismatch usually shows up before either scan reaches a separator.
+	i := len(a)
+	j := len(b)
+	for i > 0 && j > 0 {
+		if a[i - 1] != b[j - 1] {
 			return false
 		}
+		if a[i - 1] == '$' {
+			// Both strings hit their separator at the same suffix offset.
+			return true
+		}
+		i -= 1
+		j -= 1
 	}
-	return true
+	if i == 0 && j == 0 {
+		return true
+	}
+	if i == 0 {
+		return b[j - 1] == '$'
+	}
+	return a[i - 1] == '$'
 }
 
 @(private)
