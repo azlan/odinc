@@ -5360,6 +5360,124 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run int128_wide_edge_ops 42 'package main
+
+main :: proc() -> int {
+	maxv: u128 = max(u128)
+	minv: i128 = min(i128)
+	if maxv + 1 != 0 { return 1 }
+	if minv - 1 != max(i128) { return 2 }
+	if maxv * maxv != 1 { return 3 }
+	if (maxv / 3) * 3 + maxv % 3 != maxv { return 4 }
+	if maxv % 3 != 0 { return 5 }
+	if minv + max(i128) != -1 { return 6 }
+	q := minv / 7
+	r := minv % 7
+	if q * 7 + r != minv || r > 0 { return 7 }
+	if minv %% 7 < 0 || minv %% 7 >= 7 { return 8 }
+	if !(minv < max(i128)) || !(maxv > 0) { return 9 }
+	if minv >= 0 || maxv <= 0 { return 10 }
+	one: u128 = 1
+	if one << 127 != u128(minv) { return 11 }
+	if (one << 127) >> 127 != 1 { return 12 }
+	if minv >> 127 != -1 { return 13 }
+	if minv >> 1 != -(i128(1) << 126) { return 14 }
+	if (one << 64) * (one << 64) != 0 { return 15 }
+	hi := u128(max(u64))
+	if hi * hi >> 64 != u128(max(u64) - 1) { return 16 }
+	v: i128 = minv
+	v += 5
+	v -= 5
+	if v != minv { return 17 }
+	if i128(maxv) != -1 { return 18 }
+	if i128(minv) != minv { return 19 }
+	w := i128(123456789012345678901234567890)
+	w *= w
+	if w != 76266579520188412339172150609060107332 { return 20 }
+	if u128(0xffffffffffffffff) + u128(0xffffffffffffffff) != u128(0x1fffffffffffffffe) { return 21 }
+	if u128(0xffffffffffffffff) + 1 != one << 64 { return 22 }
+	lo: u128 = 0x123456789abcdef0fedcba9876543210
+	if lo >> 64 != 0x123456789abcdef0 || lo & 0xffffffffffffffff != 0xfedcba9876543210 { return 23 }
+	if lo ~ lo != 0 || lo | 0 != lo { return 24 }
+	if -lo != ~lo + 1 { return 25 }
+	if abs(minv) != minv { return 26 }
+	vmin := min(minv, i128(5))
+	if vmin != minv { return 27 }
+	vmax := max(maxv, u128(5))
+	if vmax != maxv { return 28 }
+	return 42
+}'
+
+build_and_run fixed_point_intrinsics 42 'package main
+
+import "base:intrinsics"
+
+main :: proc() -> int {
+	if intrinsics.fixed_point_mul(i64(-7), i64(3), 0) != -21 { return 1 }
+	if intrinsics.fixed_point_div(i64(-7), i64(2), 0) != -4 { return 2 }
+	if intrinsics.fixed_point_mul_sat(max(i64), i64(2), 0) != max(i64) { return 3 }
+	if intrinsics.fixed_point_div_sat(u64(7), u64(2), 0) != 3 { return 4 }
+	if intrinsics.fixed_point_div_sat(i32(1 << 29), i32(3 << 28), 31) != 1431655765 { return 5 }
+	if intrinsics.fixed_point_div_sat(u32(max(u32) - 3), u32(1 << 31), 32) != max(u32) { return 6 }
+	if intrinsics.fixed_point_mul_sat(u64(5 << 61), u64(566489329403328680), 61) != 2832446647016643400 { return 7 }
+	if intrinsics.fixed_point_div(i128(3) << 64, i128(5) << 63, 64) != 22136092888451461939 { return 8 }
+	if intrinsics.fixed_point_div(-(i128(7) << 64), i128(3) << 64, 64) != -43042402838655620438 { return 9 }
+	if intrinsics.fixed_point_div_sat(min(i128), i128(-1), 64) != max(i128) { return 10 }
+	if intrinsics.fixed_point_div(u128(3) << 64, u128(5) << 63, 64) != 22136092888451461939 { return 11 }
+	if intrinsics.fixed_point_mul(i128(-3) << 63, i128(5) << 63, 64) != -(i128(15) << 62) { return 12 }
+	if intrinsics.fixed_point_mul_sat(u128(max(u128)), u128(max(u128)), 0) != max(u128) { return 13 }
+	if intrinsics.fixed_point_mul_sat(i8(-127), i8(127), 0) != min(i8) { return 14 }
+	if intrinsics.fixed_point_mul_sat(u8(255), u8(2), 0) != max(u8) { return 15 }
+	if intrinsics.fixed_point_mul(i32(-3), i32(5), 4) != -1 { return 16 }
+	if intrinsics.fixed_point_div(i32(7), i32(2), 4) != 56 { return 17 }
+	if intrinsics.fixed_point_mul(u128(max(u128)), u128(2), 1) != max(u128) { return 18 }
+	if intrinsics.fixed_point_div(i128(min(i128)), i128(1), 1) != 0 { return 19 }
+	return 42
+}'
+
+build_and_run wide_negative_constants 42 'package main
+
+take :: proc(x: i128) -> i128 { return x }
+poly :: proc($T: typeid, v: T) -> i128 { return i128(v) }
+
+main :: proc() -> int {
+	a: i128 = -(1<<100 + 1<<47 + 1)
+	if a != -(i128(1)<<100 + i128(1)<<47 + 1) { return 1 }
+	if take(-(1<<100)) != -(i128(1)<<100) { return 2 }
+	if poly(i128, -(1<<100)) != -(i128(1)<<100) { return 3 }
+	f := f64(1<<127 + 1<<74 + 1)
+	if f <= 0 { return 4 }
+	return 42
+}'
+
+build_and_run generic_local_array_len 42 'package main
+
+len_of :: proc($T: typeid) -> int {
+	buf: [3 + 8*size_of(T)]byte
+	return len(buf)
+}
+
+main :: proc() -> int {
+	if len_of(u64) != 67 { return 1 }
+	if len_of(u128) != 131 { return 2 }
+	if len_of(u16) != 19 { return 3 }
+	if len_of(u64) != 67 { return 4 }
+	return 42
+}'
+
+expect_reject wide_neg_needs_context "out of range" 'package main
+main :: proc() {
+	x := -(1<<100)
+	_ = x
+}'
+
+expect_reject multi_decl_wide_literal "out of range" 'package main
+main :: proc() {
+	a, b := 1<<100, 2
+	_ = a
+	_ = b
+}'
+
 build_and_run simd_lane_shifts 42 'package main
 main :: proc() -> int {
 	a := #simd[4]u32{1, 2, 3, 4}
