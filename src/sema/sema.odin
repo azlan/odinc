@@ -191,6 +191,10 @@ Const_Entry :: struct {
 	fail_count: int,
 	when_checked: bool,
 	when_active: bool,
+	// Cached base name of the builtin intrinsic this constant aliases
+	// (IS_FLOAT :: intrinsics.type_is_float -> "type_is_float"), so
+	// repeated where-clause evaluation resolves a chain once.
+	intrinsic_base: string,
 }
 
 @(private)
@@ -2481,6 +2485,76 @@ string_arg_value :: proc(tt: ^types.Table, e: ^ast.Expr) -> (string, bool) {
 	return "", false
 }
 
+// Follow a callee name through chains of constant aliases to the base name of
+// the builtin intrinsic it ultimately names: with
+//   IS_FLOAT :: intrinsics.type_is_float
+// a call `IS_FLOAT(T)` must const-evaluate exactly like `type_is_float(T)`.
+// Only AST aliases are followed (no const evaluation), and the resolved base
+// is cached on every visited const entry, so repeated where-clause evaluation
+// costs at most one map lookup per alias chain. Names that are not aliases
+// return `call_base_name(name)` unchanged.
+@(private)
+intrinsic_alias_base :: proc(env: ^Const_Env, name: string, pos: int) -> string {
+	res := call_base_name(name)
+	if env == nil || env.entries == nil || is_builtin_name(name) {
+		return res
+	}
+	visited: [16]int
+	nvis := 0
+	cacheable := true
+	cur := name
+	cur_pos := pos
+	for _ in 0 ..< 16 {
+		if strings.contains(cur, "$nested") {
+			cacheable = false
+		}
+		idx := find_const_at(env, cur, cur_pos)
+		if idx < 0 {
+			break
+		}
+		entry := &env.entries[idx]
+		if cacheable && entry.intrinsic_base != "" {
+			res = entry.intrinsic_base
+			break
+		}
+		expr := entry.decl.expr
+		if expr == nil || expr.kind != .Ident {
+			break
+		}
+		if cacheable {
+			visited[nvis] = idx
+			nvis += 1
+		}
+		cur = expr.name
+		cur_pos = expr.pos
+		res = call_base_name(cur)
+	}
+	if cacheable {
+		for i in 0 ..< nvis {
+			env.entries[visited[i]].intrinsic_base = res
+		}
+	}
+	return res
+}
+
+@(private)
+// Resolve a type argument that may itself be a constant expression: a direct
+// type name resolves through resolve_type_arg; failing that, the expression is
+// const-evaluated so aliases of type intrinsics
+// (ELEM_TYPE :: intrinsics.type_elem_type; ELEM_TYPE(T)) yield a TYPEID.
+resolve_type_arg_const :: proc(env: ^Const_Env, e: ^ast.Expr, intrinsic: string) -> (types.ID, bool) {
+	saved := len(env.diags.items)
+	if id, ok := resolve_type_arg(env.tt, e, env.diags, intrinsic); ok {
+		return id, true
+	}
+	resize(&env.diags.items, saved)
+	if cv, cv_ok := const_eval_expr(env, e, false); cv_ok && cv.type == types.TYPEID {
+		return types.ID(cv.int_value), true
+	}
+	resize(&env.diags.items, saved)
+	return resolve_type_arg(env.tt, e, env.diags, intrinsic)
+}
+
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	if e.kind == .Set_Literal && env.expected_type != types.INVALID {
 		ek_sl := types.kind_of(env.tt, env.expected_type)
@@ -3559,7 +3633,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		if e.name == "" && e.left != nil {
 			e.name = e.left.name
 		}
-		ce_cb := call_base_name(e.name)
+		// A callee that is a constant alias of a builtin intrinsic is
+		// evaluated as that intrinsic (IS_FLOAT(T) == type_is_float(T)).
+		ce_cb := intrinsic_alias_base(env, e.name, e.pos)
 		if (ce_cb == "len" || ce_cb == "cap") && len(e.args) == 1 {
 			arg_ln := e.args[0]
 			callee_ln := ""
@@ -3946,7 +4022,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			return Const_Value{type = types.BOOL, bool_value = types.size_of(env.tt, ti_lf) <= 16}, true
 		}
 		if (len(ce_cb) >= 8 && ce_cb[:8] == "type_is_") && len(e.args) == 1 {
-			ti_id, ti_ok := resolve_type_arg(env.tt, e.args[0], env.diags, "type_is")
+			ti_id, ti_ok := resolve_type_arg_const(env, e.args[0], "type_is")
 			if !ti_ok {
 				return {}, false
 			}
@@ -7047,7 +7123,7 @@ has_runtime_template_base :: proc(c: ^Checker, name: string) -> bool {
 }
 
 @(private)
-where_expr_trusted :: proc(e: ^ast.Expr) -> bool {
+where_expr_trusted :: proc(e: ^ast.Expr, env: ^Const_Env) -> bool {
 	if e == nil {
 		return false
 	}
@@ -7055,16 +7131,20 @@ where_expr_trusted :: proc(e: ^ast.Expr) -> bool {
 	case .Bool_Literal, .Ident, .Int_Literal:
 		return true
 	case .Unary:
-		return where_expr_trusted(e.left)
+		return where_expr_trusted(e.left, env)
 	case .Binary:
-		return where_expr_trusted(e.left) && where_expr_trusted(e.right)
+		return where_expr_trusted(e.left, env) && where_expr_trusted(e.right, env)
 	case .Call:
-		cb := call_base_name(e.name)
-		if cb == "" && e.left != nil {
-			cb = call_base_name(e.left.name)
+		callee_wt := e.name
+		if callee_wt == "" && e.left != nil {
+			callee_wt = e.left.name
+		}
+		cb := call_base_name(callee_wt)
+		if env != nil {
+			cb = intrinsic_alias_base(env, callee_wt, e.pos)
 		}
 		switch cb {
-		case "type_is_float", "type_is_integer", "type_is_complex", "type_is_quaternion", "type_is_boolean", "type_is_numeric", "type_is_number", "type_is_unsigned", "type_is_signed":
+		case "type_is_float", "type_is_integer", "type_is_complex", "type_is_quaternion", "type_is_boolean", "type_is_numeric", "type_is_number", "type_is_unsigned", "type_is_signed", "type_is_array":
 			return true
 		}
 		return false
@@ -19964,7 +20044,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					resize(&c.program.types.int_subst_names, saved_in_w)
 					resize(&c.program.types.int_subst_types, saved_it_w)
 					resize(&c.program.types.int_subst_values, saved_iv_w)
-					if ok_w && cv_w.type == types.BOOL && !cv_w.bool_value && where_expr_trusted(tmpl.decl.where_expr) {
+					if ok_w && cv_w.type == types.BOOL && !cv_w.bool_value && where_expr_trusted(tmpl.decl.where_expr, &env_w) {
 						continue
 					}
 				}
