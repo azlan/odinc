@@ -25212,7 +25212,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				diag.add(c.diags, stmt.pos, "expression has no value")
 			}
 			return nil, false
-		} else if expr.type == types.INT && expr.kind == .Int_Literal {
+		} else if expr.type == types.INT && is_const_int_expr(expr) {
 			if !coerce_expr(c, expr, types.INT) {
 				return nil, false
 			}
