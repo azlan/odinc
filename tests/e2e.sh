@@ -6521,6 +6521,24 @@ main :: proc() {
 	fmt.println(sv * sw)
 }'
 
+build_and_run_output matrix_by_value_arguments_and_returns 0 $'1 -2 0.5 0\n1065353216 -1073741824 1056964608 0' 'package main
+
+import "core:fmt"
+
+M2 :: matrix[2, 2]f32
+I2 :: matrix[2, 2]i32
+
+mat_id :: proc(m: M2) -> M2 { return m }
+mat_bits :: proc(m: M2) -> I2 { return transmute(I2)m }
+
+main :: proc() {
+	m := M2{1, -2, 0.5, 0}
+	n := mat_id(m)
+	fmt.println(n[0, 0], n[0, 1], n[1, 0], n[1, 1])
+	b := mat_bits(m)
+	fmt.println(b[0, 0], b[0, 1], b[1, 0], b[1, 1])
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
