@@ -1785,42 +1785,90 @@ hash_directive_value :: proc(algo: string, data: []u8) -> (u64, bool) {
 			h = (h ~ u64(x)) * 1099511628211
 		}
 		return h, true
+	case "crc32":
+		h: u32 = 0xFFFFFFFF
+		for x in data {
+			h = h ~ u32(x)
+			for _ in 0..<8 {
+				h = (h >> 1) ~ (u32(0xEDB88320) & (u32(0) - (h & 1)))
+			}
+		}
+		return u64(~h), true
 	case "murmur32":
 		h: u32 = 0x9747b28c
-		n := len(data)
-		i := 0
-		for i + 4 <= n {
-			k: u32 = u32(data[i]) | u32(data[i+1]) << 8 | u32(data[i+2]) << 16 | u32(data[i+3]) << 24
+		nblocks := len(data) / 4
+		for i in 0..<nblocks {
+			k := u32(data[i*4]) | (u32(data[i*4+1]) << 8) | (u32(data[i*4+2]) << 16) | (u32(data[i*4+3]) << 24)
 			k *= 0xcc9e2d51
 			k = (k << 15) | (k >> 17)
 			k *= 0x1b873593
 			h = h ~ k
-			h = (h << 13) | (h >> 19)
+			h = ((h << 13) | (h >> 19))
 			h = h * 5 + 0xe6546b64
-			i += 4
 		}
-		k2: u32 = 0
-		switch n - i {
-		case 3:
-			k2 = k2 ~ (u32(data[i+2]) << 16)
-			fallthrough
-		case 2:
-			k2 = k2 ~ (u32(data[i+1]) << 8)
-			fallthrough
-		case 1:
-			k2 = k2 ~ u32(data[i])
-			k2 *= 0xcc9e2d51
-			k2 = (k2 << 15) | (k2 >> 17)
-			k2 *= 0x1b873593
-			h = h ~ k2
+		tail := data[nblocks*4:]
+		k1: u32 = 0
+		if len(tail) == 3 {
+			k1 = k1 ~ (u32(tail[2]) << 16)
+			k1 = k1 ~ (u32(tail[1]) << 8)
+			k1 = k1 ~ u32(tail[0])
+			k1 *= 0xcc9e2d51
+			k1 = (k1 << 15) | (k1 >> 17)
+			k1 *= 0x1b873593
+			h = h ~ k1
+		} else if len(tail) == 2 {
+			k1 = k1 ~ (u32(tail[1]) << 8)
+			k1 = k1 ~ u32(tail[0])
+			k1 *= 0xcc9e2d51
+			k1 = (k1 << 15) | (k1 >> 17)
+			k1 *= 0x1b873593
+			h = h ~ k1
+		} else if len(tail) == 1 {
+			k1 = k1 ~ u32(tail[0])
+			k1 *= 0xcc9e2d51
+			k1 = (k1 << 15) | (k1 >> 17)
+			k1 *= 0x1b873593
+			h = h ~ k1
 		}
-		h = h ~ u32(n)
+		h = h ~ u32(len(data))
 		h = h ~ (h >> 16)
 		h *= 0x85ebca6b
 		h = h ~ (h >> 13)
 		h *= 0xc2b2ae35
 		h = h ~ (h >> 16)
 		return u64(h), true
+	case "murmur64":
+		seed: u64 = 0x9747b28c
+		m: u64 = 0xc6a4a7935bd1e995
+		r: u64 = 47
+		h: u64 = seed ~ (u64(len(data)) * m)
+		nblocks := len(data) / 8
+		for i in 0..<nblocks {
+			k: u64 = u64(data[i*8]) | (u64(data[i*8+1]) << 8) | (u64(data[i*8+2]) << 16) | (u64(data[i*8+3]) << 24) | (u64(data[i*8+4]) << 32) | (u64(data[i*8+5]) << 40) | (u64(data[i*8+6]) << 48) | (u64(data[i*8+7]) << 56)
+			k *= m
+			k = k ~ (k >> r)
+			k *= m
+			h = h ~ k
+			h *= m
+		}
+		tail := data[nblocks*8:]
+		rem := len(tail)
+		if rem > 0 {
+			tail_k: u64 = 0
+			if rem >= 7 { tail_k = tail_k ~ (u64(tail[6]) << 48) }
+			if rem >= 6 { tail_k = tail_k ~ (u64(tail[5]) << 40) }
+			if rem >= 5 { tail_k = tail_k ~ (u64(tail[4]) << 32) }
+			if rem >= 4 { tail_k = tail_k ~ (u64(tail[3]) << 24) }
+			if rem >= 3 { tail_k = tail_k ~ (u64(tail[2]) << 16) }
+			if rem >= 2 { tail_k = tail_k ~ (u64(tail[1]) << 8) }
+			if rem >= 1 { tail_k = tail_k ~ u64(tail[0]) }
+			h = h ~ tail_k
+			h *= m
+		}
+		h = h ~ (h >> r)
+		h *= m
+		h = h ~ (h >> r)
+		return h, true
 	}
 	return 0, false
 }
