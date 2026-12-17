@@ -18228,6 +18228,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 							raw_pc := sorted_raw_args[arg_cursor]
 							proc_name_pc := raw_pc.name
+							if aval_pc.kind == .Proc_Value && aval_pc.callee >= 0 && aval_pc.callee < len(c.program.procs) {
+								proc_name_pc = c.program.procs[aval_pc.callee].name
+							}
 							if proc_name_pc != "" {
 								sb_exists_pc := false
 								for sb_pc in string_bounds { if sb_pc.name == param.name { sb_exists_pc = true } }
