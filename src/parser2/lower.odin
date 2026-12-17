@@ -93,6 +93,9 @@ Lower :: struct {
 	// Set when lowering itself reports a diagnostic that must fail the parse
 	// (the same inputs the production parser rejects).
 	failed: bool,
+	// Deferred bodies (lazy.odin): the per-file lazy state shared by every
+	// body of this file.
+	lazy: ^Lazy_File,
 
 	procs:       [dynamic]ast.Proc,
 	consts:      [dynamic]ast.Const_Decl,
@@ -225,17 +228,26 @@ text_at :: #force_inline proc(l: ^Lower, n: ^Node) -> string {
 // lower_file converts a parsed parser2 File into the production ast.File.
 // `defined_names`, `type_names`, `value_names` and `nested_seed` mirror the
 // inputs of parser.parse_with_defined so both frontends see the same
-// per-(package,file) environment.
-lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil) -> (result: ^ast.File, ok: bool) {
+// per-(package,file) environment. When `lazy` is given, procedure bodies that
+// were kept as token spans (lazy.odin) are recorded there instead of being
+// lowered.
+lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil, lazy: ^Lazy_File = nil) -> (result: ^ast.File, ok: bool) {
 	l: Lower
 	l.p2 = p2
 	l.src = src
 	l.diags = diags
+	l.lazy = lazy
 	l.dyn_literal_ok = .Dynamic_Literals in p2.feature_flags
 	l.line_index = source.line_index_make(src)
 	defer source.line_index_destroy(&l.line_index)
 	f := new(ast.File)
 	l.out = f
+	if lazy != nil {
+		lazy.defined_names = defined_names
+		lazy.type_names = type_names
+		lazy.value_names = value_names
+		lazy.dyn_literal_ok = l.dyn_literal_ok
+	}
 
 	l.helper.diags = diags
 	l.helper.defined_names = defined_names
@@ -248,6 +260,9 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 	// File-level `#+private file`: parser2 records it while parsing the tags
 	// (the production lexer no longer runs on this path to set src.feature_*).
 	l.private_file = .Private_File in p2.flags
+	if lazy != nil {
+		lazy.private_file = l.private_file
+	}
 
 	f.package_name = p2.package_name
 	// parser2 records the position of the `package` keyword; the production

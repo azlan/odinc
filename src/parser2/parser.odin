@@ -53,6 +53,10 @@ Parser :: struct {
 	// package; a loader would set this. Standalone file parsing leaves it false.
 	package_is_runtime: bool,
 
+	// lazy_bodies defers procedure bodies that the checker may never reach
+	// (see lazy.odin). Off for standalone parsing and nested re-parses.
+	lazy_bodies: bool,
+
 	fix_prev_pos: int,
 	fix_count:    int,
 }

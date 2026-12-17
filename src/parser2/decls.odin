@@ -1211,9 +1211,10 @@ parse_file :: proc(p: ^Parser) -> bool {
 // production parser and is not used by the default pipeline.
 //
 // `tokens` is the official-shaped stream produced by lexer2 (comments, file
-// tags and newline semicolons included).
-parse_official :: proc(file: ^source.File, tokens: []lexer2.Token, diags: ^diag.List) -> (result: File, ok: bool) {
-	return parse_official_token_stream(file, tokens, diags)
+// tags and newline semicolons included). When `lazy` is set, procedure bodies
+// the checker may never reach are kept as token spans (see lazy.odin).
+parse_official :: proc(file: ^source.File, tokens: []lexer2.Token, diags: ^diag.List, lazy := false) -> (result: File, ok: bool) {
+	return parse_official_token_stream(file, tokens, diags, lazy)
 }
 
 // parse_official_adapted is the legacy path: adapt the production lexer's
@@ -1222,11 +1223,11 @@ parse_official :: proc(file: ^source.File, tokens: []lexer2.Token, diags: ^diag.
 parse_official_adapted :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (result: File, ok: bool) {
 	adapted := adapt_tokens(file, tokens)
 	defer delete(adapted)
-	return parse_official_token_stream(file, adapted, diags)
+	return parse_official_token_stream(file, adapted, diags, false)
 }
 
 @(private)
-parse_official_token_stream :: proc(file: ^source.File, tokens: []Token, diags: ^diag.List) -> (result: File, ok: bool) {
+parse_official_token_stream :: proc(file: ^source.File, tokens: []Token, diags: ^diag.List, lazy: bool) -> (result: File, ok: bool) {
 	result = File{}
 
 	if len(tokens) == 0 {
@@ -1244,6 +1245,7 @@ parse_official_token_stream :: proc(file: ^source.File, tokens: []Token, diags: 
 		// The official parser knows the runtime package by its Package kind;
 		// our packages are identified by path.
 		package_is_runtime = strings.contains(file.path, "/base/runtime/"),
+		lazy_bodies = lazy,
 	}
 	ok = parse_file(&p)
 	result.error_count = p.error_count

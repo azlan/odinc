@@ -180,6 +180,9 @@ Node :: struct {
 	is_reverse:  bool,
 	inlining:    Proc_Inlining,
 	tailing:     Proc_Tailing,
+	// Set on a procedure body whose statements were not parsed eagerly (the
+	// token span was skipped instead). See lazy.odin.
+	is_deferred: bool,
 }
 
 // File is the port's output: a list of top-level declarations plus the arena
@@ -199,6 +202,12 @@ File :: struct {
 	node_cur:     []Node,
 	node_idx:     int,
 	list_arrays:  [dynamic][]^Node,
+	// Deferred procedure bodies, in source order (see lazy.odin). A body node
+	// with is_deferred has its index here.
+	lazy_bodies:  [dynamic]^Lazy_Body,
+	deferred:     map[^Node]int,
+	// Statistics: procedure bodies seen, of which deferred.
+	proc_bodies:  int,
 }
 
 alloc_node :: proc(f: ^File) -> ^Node {
@@ -255,6 +264,8 @@ destroy_file :: proc(f: ^File) {
 		delete(list)
 	}
 	delete(f.list_arrays)
+	delete(f.lazy_bodies)
+	delete(f.deferred)
 	f^ = File{}
 }
 

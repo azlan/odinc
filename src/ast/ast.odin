@@ -1,5 +1,7 @@
 package ast
 
+import "../diag"
+
 Unary_Op :: enum u8 { Neg, Not, Complement }
 Binary_Op :: enum u8 { Add, Sub, Mul, Quo, Rem, And, Or, Xor, Eq, Ne, Lt, Le, Gt, Ge, LAnd, LOr, In, AndNot, Shl, Shr, Not_In, Mod }
 Assign_Op :: enum u8 { Set, Add, Sub, Mul, Quo, Rem, And, Or, Xor, AndNot, Shl, Shr, LAnd, LOr, Mod }
@@ -273,6 +275,23 @@ Distinct_Decl :: struct {
 
 Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In_Out_By_Ptr }
 
+// Lazy_Body_Hook defers a procedure body until the checker reaches it.
+//
+// It is produced only by the experimental parser2 frontend: the body of a
+// procedure that the initial reachability roots do not need is kept as a
+// token span, and the checker asks for it through `fetch` before it scans the
+// body. `ctx` is the frontend's per-file state and `id` selects the body
+// inside it; both are opaque to the checker. `fetch` lowers the body into
+// file.procs[proc_index] and returns false when the deferred body failed to
+// parse or lower (diagnostics are appended to `diags`).
+Lazy_Body_Fetch :: proc(ctx: rawptr, file: ^File, proc_index: int, id: int, diags: ^diag.List) -> bool
+
+Lazy_Body_Hook :: struct {
+	ctx:   rawptr,
+	id:    int,
+	fetch: Lazy_Body_Fetch,
+}
+
 Proc :: struct {
 	name: string,
 	name_pos: int,
@@ -312,6 +331,9 @@ Proc :: struct {
 	poly_names: []string,
 	deferred_kind: Deferred_Proc_Kind,
 	deferred_name: string,
+	// Deferred body (experimental parser2 frontend): zero when the body was
+	// parsed eagerly. See Lazy_Body_Hook.
+	lazy: Lazy_Body_Hook,
 }
 
 Asm_Map :: struct {

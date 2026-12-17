@@ -129,6 +129,37 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		}
 	}
 
+	// Deferred body (lazy.odin): record the lowering environment and let the
+	// checker parse and lower the body when it reaches the procedure. The
+	// token scan that deferred it guarantees the body has no nested
+	// declarations, `when` branches or counter-consuming constructs, so
+	// nothing below this point would have run anyway.
+	if n.b != nil && n.b.is_deferred {
+		if l.lazy == nil {
+			panic("parser2: deferred body without lazy lowering state")
+		}
+		id := l.p2.deferred[n.b]
+		lb := l.p2.lazy_bodies[id]
+		lb.lower = Lazy_Lower{
+			when_cond       = l.when_cond,
+			when_neg        = l.when_neg,
+			cur_proc_name   = l.cur_proc_name,
+			in_where        = l.in_where,
+			force_array_lit = l.force_array_lit,
+			poly_scope      = make([]string, len(l.helper.poly_scope)),
+			const_ints      = l.helper.const_ints,
+			nested_counter  = l.helper.nested_counter,
+			range_counter   = l.range_counter,
+		}
+		copy(lb.lower.poly_scope, l.helper.poly_scope[:])
+		pd.lazy = ast.Lazy_Body_Hook{ctx = l.lazy, id = id, fetch = lazy_fetch}
+		pd.body = nil
+		pd.end_pos = n.b.end
+		resize(&l.helper.poly_scope, saved_scope)
+		l.cur_proc_name = saved_proc_name
+		return pd
+	}
+
 	snap_consts := len(l.helper.nested_consts)
 	snap_structs := len(l.helper.nested_structs)
 	snap_enums := len(l.helper.nested_enums)

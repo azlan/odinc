@@ -467,9 +467,19 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			}
 			return ast_proc_lit(p, type_, nil, tags, where_token, where_clauses)
 		} else if p.curr_token.kind == .Token_OpenBrace {
+			p.out.proc_bodies += 1
 			curr_proc := p.curr_proc
 			p.curr_proc = type_
-			body := parse_body(p)
+			body: ^Node
+			// File-scope bodies that the checker may never reach can be kept
+			// as a token span (lazy.odin). Generic procedures are instantiated
+			// later from their template body, so they always parse eagerly.
+			if p.lazy_bodies && curr_proc == nil && !type_.is_generic && !p.in_foreign_block {
+				body = parse_body_lazy(p)
+			}
+			if body == nil {
+				body = parse_body(p)
+			}
 			p.curr_proc = curr_proc
 
 			// Apply the tags directly to the body rather than the type.
