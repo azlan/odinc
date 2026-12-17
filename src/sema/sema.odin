@@ -9796,6 +9796,10 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 			diag.add(c.diags, arg.pos, "variadic argument %d has type %s; variadic arguments must be scalars or pointers", i + 1, type_name(&c.program.types, checked_arg.type))
 			return nil
 		}
+		if pd.variadic_elem != types.ANY && pd.variadic_elem != types.INVALID && !coerce_expr(c, checked_arg, pd.variadic_elem) {
+			diag.add(c.diags, arg.pos, "variadic argument %d has type %s, expected %s", i + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.variadic_elem))
+			return nil
+		}
 		out.args[target] = checked_arg
 	}
 	for fi_fill in 0 ..< len(pd.params) {
@@ -24351,6 +24355,10 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 			arg_kind := types.kind_of(&c.program.types, checked_arg.type)
 			if callee.variadic_elem != types.ANY && !types.is_integer(&c.program.types, checked_arg.type) && arg_kind != .Bool && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr && !(callee.is_foreign && (arg_kind == .Bit_Set || arg_kind == .Procedure)) {
 				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s; variadic arguments must be scalars or pointers", ai + 1, e.name, type_name(&c.program.types, checked_arg.type))
+				return nil
+			}
+			if callee.variadic_elem != types.ANY && callee.variadic_elem != types.INVALID && !coerce_expr(c, checked_arg, callee.variadic_elem) {
+				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s, expected %s", ai + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, callee.variadic_elem))
 				return nil
 			}
 			out.args[ti] = checked_arg
