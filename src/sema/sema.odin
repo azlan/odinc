@@ -11979,6 +11979,13 @@ eval_array_len_scoped :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 @(private)
 try_scoped_array_len :: proc(c: ^Checker, te: ^ast.Type_Expr) {
 	if te != nil && te.kind == .Array && te.array_len_expr != nil {
+		// Writing the length back into the (shared) type expression is only
+		// safe when it cannot differ between generic instantiations; a
+		// polymorphic length (e.g. [size_of($T)]u8) is re-evaluated per
+		// instantiation by resolve_array_len.
+		if expr_has_poly_ref(te.array_len_expr) {
+			return
+		}
 		if v, vok := eval_array_len_scoped(c, te.array_len_expr); vok {
 			te.array_len = v
 			te.array_len_expr = nil
