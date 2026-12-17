@@ -6483,6 +6483,44 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				if is_f64 { addsd_xmm_xmm(e, .XMM0, .XMM1) } else { addss_xmm_xmm(e, .XMM0, .XMM1) }
 				emit_store_complex_part(e, is_f64, .R10, i32(off + part_size), .XMM0)
 			}
+		} else if ek == .F16 {
+			// No scalar f16 arithmetic on x86-64: widen both lanes to f32,
+			// operate, and round back. The conversion helpers clobber R8-R11,
+			// so the matrix and destination bases are spilled.
+			mbase := alloc_temp(p, 8)
+			dbase := alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(mbase), mat_off_base)
+			mov_m64_r64(e, .RBP, -i32(dbase), .R10)
+			for off := 0; off < result_size; off += elem_size {
+				if scalar_left {
+					movzx_r64_m16(e, .RAX, .RBP, -i32(scalar_off))
+					emit_f16_to_f32_bits_rax(p)
+					movd_xmm_r32(e, .XMM0, .RAX)
+					mov_r64_m64(e, .RAX, .RBP, -i32(mbase))
+					movzx_r64_m16(e, .RAX, .RAX, i32(off))
+					emit_f16_to_f32_bits_rax(p)
+					movd_xmm_r32(e, .XMM1, .RAX)
+				} else {
+					mov_r64_m64(e, .RAX, .RBP, -i32(mbase))
+					movzx_r64_m16(e, .RAX, .RAX, i32(off))
+					emit_f16_to_f32_bits_rax(p)
+					movd_xmm_r32(e, .XMM0, .RAX)
+					movzx_r64_m16(e, .RAX, .RBP, -i32(scalar_off))
+					emit_f16_to_f32_bits_rax(p)
+					movd_xmm_r32(e, .XMM1, .RAX)
+				}
+				#partial switch op {
+				case .Add: addss_xmm_xmm(e, .XMM0, .XMM1)
+				case .Sub: subss_xmm_xmm(e, .XMM0, .XMM1)
+				case .Mul: mulss_xmm_xmm(e, .XMM0, .XMM1)
+				case .Quo: divss_xmm_xmm(e, .XMM0, .XMM1)
+				case:
+				}
+				movd_r32_xmm(e, .RAX, .XMM0)
+				emit_f32_to_f16_bits_rax(p)
+				mov_r64_m64(e, .RCX, .RBP, -i32(dbase))
+				mov_m16_r64(e, .RCX, i32(off), .RAX)
+			}
 		} else if is_float_elem || is_cplx_elem {
 			step := part_size if is_cplx_elem else elem_size
 			for off := 0; off < result_size; off += step {
@@ -6562,6 +6600,19 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			t2 = alloc_temp(p, 8)
 			t3 = alloc_temp(p, 8)
 		}
+		// f16 lanes go through f32; the conversion helpers clobber R8-R11, so
+		// the operand bases live in stack slots for the whole product.
+		f16_l := 0
+		f16_r := 0
+		f16_d := 0
+		if ek == .F16 {
+			f16_l = alloc_temp(p, 8)
+			f16_r = alloc_temp(p, 8)
+			f16_d = alloc_temp(p, 8)
+			mov_m64_r64(e, .RBP, -i32(f16_l), .R8)
+			mov_m64_r64(e, .RBP, -i32(f16_r), .R9)
+			mov_m64_r64(e, .RBP, -i32(f16_d), .R10)
+		}
 		for r in 0 ..< rows_r {
 			for c in 0 ..< cols_r {
 				ooff := mat_storage_off(oinfo, elem_size, r, c) if lk == .Matrix && rk == .Matrix else (i32(r * elem_size) if lk == .Matrix else i32(c * elem_size))
@@ -6616,6 +6667,32 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 						emit_load_complex_part(e, is_f64, .XMM0, .R10, ooff + i32(part_size))
 						if is_f64 { addsd_xmm_xmm(e, .XMM0, .XMM1) } else { addss_xmm_xmm(e, .XMM0, .XMM1) }
 						emit_store_complex_part(e, is_f64, .R10, ooff + i32(part_size), .XMM0)
+					} else if ek == .F16 {
+						// acc = acc + widen(a) * widen(b), rounded to f16 once.
+						mov_r64_m64(e, .RAX, .RBP, -i32(f16_l))
+						movzx_r64_m16(e, .RAX, .RAX, aoff)
+						emit_f16_to_f32_bits_rax(p)
+						movd_xmm_r32(e, .XMM0, .RAX)
+						mov_r64_m64(e, .RAX, .RBP, -i32(f16_r))
+						movzx_r64_m16(e, .RAX, .RAX, boff)
+						emit_f16_to_f32_bits_rax(p)
+						movd_xmm_r32(e, .XMM1, .RAX)
+						mulss_xmm_xmm(e, .XMM0, .XMM1)
+						// Round the product to f16 before accumulating: the
+						// reference performs half-precision mul and add.
+						movd_r32_xmm(e, .RAX, .XMM0)
+						emit_f32_to_f16_bits_rax(p)
+						emit_f16_to_f32_bits_rax(p)
+						movd_xmm_r32(e, .XMM0, .RAX)
+						mov_r64_m64(e, .RCX, .RBP, -i32(f16_d))
+						movzx_r64_m16(e, .RAX, .RCX, ooff)
+						emit_f16_to_f32_bits_rax(p)
+						movd_xmm_r32(e, .XMM1, .RAX)
+						addss_xmm_xmm(e, .XMM0, .XMM1)
+						movd_r32_xmm(e, .RAX, .XMM0)
+						emit_f32_to_f16_bits_rax(p)
+						mov_r64_m64(e, .RCX, .RBP, -i32(f16_d))
+						mov_m16_r64(e, .RCX, ooff, .RAX)
 					} else {
 						simd_lane_load(e, ek, .RAX, .R8, aoff)
 						simd_lane_load(e, ek, .RCX, .R9, boff)
@@ -6634,7 +6711,9 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	// Elementwise Add/Sub with matching layouts (same stripped type).
 	part_size := 8 if is_f64 else 4
-	if is_float_elem {
+	if ek == .F16 {
+		emit_f16_arith_mem(p, op, result_size, elem_size, .R8, .R9, .R10)
+	} else if is_float_elem {
 		for off := 0; off < result_size; off += elem_size {
 			emit_load_complex_part(e, is_f64, .XMM0, .R8, i32(off))
 			emit_load_complex_part(e, is_f64, .XMM1, .R9, i32(off))

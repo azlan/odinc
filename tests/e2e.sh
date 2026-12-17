@@ -6724,6 +6724,25 @@ main :: proc() {
 	fmt.println(ha)
 }'
 
+# Regression: f16 matrix arithmetic went through the integer lane path
+# (half bit patterns added/multiplied as integers). Elementwise add/sub,
+# matmul and matrix-scalar multiply must widen to f32 per lane.
+build_and_run_output matrix_f16_arithmetic 0 $'matrix[6, 8; 10, 12]\nmatrix[-4, -4; -4, -4]\nmatrix[19, 22; 43, 50]\nmatrix[2, 4; 6, 8]\nmatrix[58, 64; 139, 154]' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	a := matrix[2, 2]f16{1, 2, 3, 4}
+	b := matrix[2, 2]f16{5, 6, 7, 8}
+	fmt.println(a + b)
+	fmt.println(a - b)
+	fmt.println(a * b)
+	fmt.println(a * 2)
+	v := matrix[2, 3]f16{1, 2, 3, 4, 5, 6}
+	w := matrix[3, 2]f16{7, 8, 9, 10, 11, 12}
+	fmt.println(v * w)
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
