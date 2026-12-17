@@ -1255,6 +1255,21 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		or_r64_r64(e, .RAX, .RCX)
 		return 0
 	}
+	if callee_proc != nil && callee_proc.name == "__builtin$c_va_start" {
+		emit_c_va_start(p, call_expr)
+		return 0
+	}
+	if callee_proc != nil && callee_proc.name == "__builtin$c_va_copy" {
+		emit_c_va_copy(p, call_expr)
+		return 0
+	}
+	if callee_proc != nil && callee_proc.name == "__builtin$c_va_arg" {
+		emit_c_va_arg(p, call_expr)
+		return 0
+	}
+	if callee_proc != nil && callee_proc.name == "__builtin$c_va_end" {
+		return 0
+	}
 
 	arg_types := make([]types.ID, len(args))
 	defer delete(arg_types)
@@ -4733,6 +4748,452 @@ emit_cstring_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	bind_label(p, end)
 }
 
+// Fabricate a SysV va_list from the materialized #c_vararg slice of an Odin
+// "c" procedure: register save area (6 GP + 8 XMM slots) plus overflow area.
+@(private)
+emit_c_va_start :: proc(p: ^Proc_Builder, call: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	list_slot := alloc_temp(p, 8)
+	data_slot := alloc_temp(p, 8)
+	len_slot := alloc_temp(p, 8)
+	block_slot := alloc_temp(p, 8)
+	i_slot := alloc_temp(p, 8)
+	gp_slot := alloc_temp(p, 8)
+	fp_slot := alloc_temp(p, 8)
+	ov_slot := alloc_temp(p, 8)
+	eptr_slot := alloc_temp(p, 8)
+	tid_slot := alloc_temp(p, 8)
+	vptr_slot := alloc_temp(p, 8)
+	dst_slot := alloc_temp(p, 8)
+	src_slot := vptr_slot
+	emit_expr(p, call.args[0])
+	mov_m64_r64(e, .RBP, -i32(list_slot), .RAX)
+	emit_expr(p, call.args[1])
+	mov_r64_m64(e, .RCX, .RAX, 0)
+	mov_m64_r64(e, .RBP, -i32(data_slot), .RCX)
+	mov_r64_m64(e, .RCX, .RAX, 8)
+	mov_m64_r64(e, .RBP, -i32(len_slot), .RCX)
+	elem_t := types.elem_of(tt, strip_distinct_mat(tt, call.args[1].type))
+	esz := types.size_of(tt, elem_t)
+	if esz < 1 { esz = 1 }
+	is_any := types.kind_of(tt, strip_distinct_mat(tt, elem_t)) == .Any
+	// Block: 176-byte register save area + overflow slots (16 per arg max).
+	mov_r64_m64(e, .RCX, .RBP, -i32(len_slot))
+	shl_r64_imm8(e, .RCX, 4)
+	add_r64_imm32(e, .RCX, 176)
+	emit_mmap_alloc(p, .RCX)
+	mov_m64_r64(e, .RBP, -i32(block_slot), .RAX)
+	gpu0 := call.or_index & 0xffff
+	fpu0 := (call.or_index >> 16) & 0xffff
+	mov_r32_imm32(e, .RAX, u32(gpu0))
+	mov_m64_r64(e, .RBP, -i32(gp_slot), .RAX)
+	mov_r32_imm32(e, .RAX, u32(fpu0))
+	mov_m64_r64(e, .RBP, -i32(fp_slot), .RAX)
+	xor_r32_r32(e, .RAX, .RAX)
+	mov_m64_r64(e, .RBP, -i32(ov_slot), .RAX)
+	mov_m64_r64(e, .RBP, -i32(i_slot), .RAX)
+
+	loop_l := new_label(p)
+	done_l := new_label(p)
+	next_l := new_label(p)
+	ov_l := new_label(p)
+	float16_l := new_label(p)
+	float32_l := new_label(p)
+	float64_l := new_label(p)
+	pair_l := new_label(p)
+
+	// Static path classification for concrete element types.
+	path_kind := 0 // 0 gp1, 1 gp2, 2 f16, 3 f32, 4 f64, 5 ov, 6 any-dispatch
+	ov_copy_n := 16
+	if is_any {
+		path_kind = 6
+	} else {
+		ek := types.kind_of(tt, strip_distinct_mat(tt, elem_t))
+		#partial switch ek {
+		case .F16: path_kind = 2
+		case .F32: path_kind = 3
+		case .F64: path_kind = 4
+		case .String, .Slice, .Any, .Dynamic, .Map, .Soa_Pointer:
+			path_kind = 1
+		case .Struct, .Array, .Union, .Matrix, .Simd, .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256, .Soa:
+			path_kind = 5
+			ov_copy_n = esz
+		case:
+			path_kind = 0
+		}
+		src_slot = eptr_slot
+	}
+
+	emit_va_ov_copy :: proc(p2: ^Proc_Builder, block_slot2, ov_slot2, src_slot2, dst_slot2: int, copy_n2, stride2: int) {
+		e2 := &p2.m.e
+		mov_r64_m64(e2, .RCX, .RBP, -i32(block_slot2))
+		add_r64_imm32(e2, .RCX, 176)
+		mov_r64_m64(e2, .RDX, .RBP, -i32(ov_slot2))
+		add_r64_r64(e2, .RCX, .RDX)
+		mov_m64_r64(e2, .RBP, -i32(dst_slot2), .RCX)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(src_slot2))
+		mov_r64_m64(e2, .RCX, .RBP, -i32(dst_slot2))
+		emit_copy_bytes(e2, copy_n2)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(ov_slot2))
+		add_r64_imm32(e2, .RAX, u32(stride2))
+		mov_m64_r64(e2, .RBP, -i32(ov_slot2), .RAX)
+	}
+	emit_va_gp1 :: proc(p2: ^Proc_Builder, block_slot2, gp_slot2, ov_slot2, src_slot2, dst_slot2, next_l2: int) {
+		e2 := &p2.m.e
+		ov1_l := new_label(p2)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(gp_slot2))
+		cmp_r64_imm32(e2, .RAX, 6)
+		emit_jcc(p2, .AE, ov1_l)
+		mov_r64_m64(e2, .RCX, .RBP, -i32(block_slot2))
+		mov_r64_m64(e2, .RDX, .RBP, -i32(gp_slot2))
+		shl_r64_imm8(e2, .RDX, 3)
+		add_r64_r64(e2, .RCX, .RDX)
+		mov_m64_r64(e2, .RBP, -i32(dst_slot2), .RCX)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(src_slot2))
+		mov_r64_m64(e2, .RCX, .RBP, -i32(dst_slot2))
+		emit_copy_bytes(e2, 8)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(gp_slot2))
+		add_r64_imm32(e2, .RAX, 1)
+		mov_m64_r64(e2, .RBP, -i32(gp_slot2), .RAX)
+		emit_jmp(p2, next_l2)
+		bind_label(p2, ov1_l)
+		emit_va_ov_copy(p2, block_slot2, ov_slot2, src_slot2, dst_slot2, 8, 8)
+		emit_jmp(p2, next_l2)
+	}
+	emit_va_gp2 :: proc(p2: ^Proc_Builder, block_slot2, gp_slot2, ov_slot2, src_slot2, dst_slot2, next_l2: int) {
+		e2 := &p2.m.e
+		ov2_l := new_label(p2)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(gp_slot2))
+		add_r64_imm32(e2, .RAX, 2)
+		cmp_r64_imm32(e2, .RAX, 6)
+		emit_jcc(p2, .A, ov2_l)
+		mov_r64_m64(e2, .RCX, .RBP, -i32(block_slot2))
+		mov_r64_m64(e2, .RDX, .RBP, -i32(gp_slot2))
+		shl_r64_imm8(e2, .RDX, 3)
+		add_r64_r64(e2, .RCX, .RDX)
+		mov_m64_r64(e2, .RBP, -i32(dst_slot2), .RCX)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(src_slot2))
+		mov_r64_m64(e2, .RCX, .RBP, -i32(dst_slot2))
+		emit_copy_bytes(e2, 16)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(gp_slot2))
+		add_r64_imm32(e2, .RAX, 2)
+		mov_m64_r64(e2, .RBP, -i32(gp_slot2), .RAX)
+		emit_jmp(p2, next_l2)
+		bind_label(p2, ov2_l)
+		emit_va_ov_copy(p2, block_slot2, ov_slot2, src_slot2, dst_slot2, 16, 16)
+		emit_jmp(p2, next_l2)
+	}
+	emit_va_float :: proc(p2: ^Proc_Builder, block_slot2, fp_slot2, ov_slot2, src_slot2, dst_slot2, next_l2: int, fkind: int) {
+		e2 := &p2.m.e
+		ovf_l := new_label(p2)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(fp_slot2))
+		cmp_r64_imm32(e2, .RAX, 8)
+		emit_jcc(p2, .AE, ovf_l)
+		mov_r64_m64(e2, .RCX, .RBP, -i32(block_slot2))
+		mov_r64_m64(e2, .RDX, .RBP, -i32(fp_slot2))
+		shl_r64_imm8(e2, .RDX, 4)
+		add_r64_r64(e2, .RCX, .RDX)
+		add_r64_imm32(e2, .RCX, 48)
+		mov_m64_r64(e2, .RBP, -i32(dst_slot2), .RCX)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(src_slot2))
+		if fkind == 4 {
+			movsd_xmm_m64(e2, .XMM0, .RAX, 0)
+		} else if fkind == 3 {
+			movss_xmm_m32(e2, .XMM0, .RAX, 0)
+			cvtss2sd_xmm_xmm(e2, .XMM0, .XMM0)
+		} else {
+			movzx_r64_m16(e2, .RAX, .RAX, 0)
+			emit_f16_to_f32_bits_rax(p2)
+			movd_xmm_r32(e2, .XMM0, .RAX)
+			cvtss2sd_xmm_xmm(e2, .XMM0, .XMM0)
+		}
+		mov_r64_m64(e2, .RCX, .RBP, -i32(dst_slot2))
+		movsd_m64_xmm(e2, .RCX, 0, .XMM0)
+		mov_r64_m64(e2, .RAX, .RBP, -i32(fp_slot2))
+		add_r64_imm32(e2, .RAX, 1)
+		mov_m64_r64(e2, .RBP, -i32(fp_slot2), .RAX)
+		emit_jmp(p2, next_l2)
+		bind_label(p2, ovf_l)
+		emit_va_ov_copy(p2, block_slot2, ov_slot2, src_slot2, dst_slot2, 8, 8)
+		emit_jmp(p2, next_l2)
+	}
+
+	bind_label(p, loop_l)
+	mov_r64_m64(e, .RAX, .RBP, -i32(i_slot))
+	mov_r64_m64(e, .RCX, .RBP, -i32(len_slot))
+	cmp_r64_r64(e, .RAX, .RCX)
+	emit_jcc(p, .AE, done_l)
+	// eptr = data + i*esz
+	mov_r64_m64(e, .RAX, .RBP, -i32(data_slot))
+	mov_r64_m64(e, .RCX, .RBP, -i32(i_slot))
+	mov_r64_imm64(e, .RDX, u64(esz))
+	imul_r64_r64(e, .RCX, .RDX)
+	add_r64_r64(e, .RAX, .RCX)
+	mov_m64_r64(e, .RBP, -i32(eptr_slot), .RAX)
+	if is_any {
+		// Internal `any` layout is {data@0, id@8}.
+		mov_r64_m64(e, .RAX, .RBP, -i32(eptr_slot))
+		mov_r64_m64(e, .RAX, .RAX, 8)
+		mov_m64_r64(e, .RBP, -i32(tid_slot), .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(eptr_slot))
+		mov_r64_m64(e, .RAX, .RAX, 0)
+		mov_m64_r64(e, .RBP, -i32(vptr_slot), .RAX)
+		for id_chk in 0 ..< len(tt.infos) {
+			kk := types.kind_of(tt, types.ID(id_chk))
+			lbl_chk: int
+			#partial switch kk {
+			case .F16: lbl_chk = float16_l
+			case .F32: lbl_chk = float32_l
+			case .F64: lbl_chk = float64_l
+			case .String, .Slice: lbl_chk = pair_l
+			case .Struct, .Array, .Union, .Matrix, .Simd, .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256:
+				if types.size_of(tt, types.ID(id_chk)) > 8 { lbl_chk = ov_l }
+			case:
+				continue
+			}
+			if lbl_chk == 0 { continue }
+			mov_r64_m64(e, .RAX, .RBP, -i32(tid_slot))
+			cmp_r64_imm32(e, .RAX, u32(id_chk))
+			emit_jcc(p, .E, lbl_chk)
+		}
+		// Default: one GP slot.
+		emit_va_gp1(p, block_slot, gp_slot, ov_slot, src_slot, dst_slot, next_l)
+		bind_label(p, float16_l)
+		emit_va_float(p, block_slot, fp_slot, ov_slot, src_slot, dst_slot, next_l, 2)
+		bind_label(p, float32_l)
+		emit_va_float(p, block_slot, fp_slot, ov_slot, src_slot, dst_slot, next_l, 3)
+		bind_label(p, float64_l)
+		emit_va_float(p, block_slot, fp_slot, ov_slot, src_slot, dst_slot, next_l, 4)
+		bind_label(p, pair_l)
+		emit_va_gp2(p, block_slot, gp_slot, ov_slot, src_slot, dst_slot, next_l)
+	} else {
+		switch path_kind {
+		case 0:
+			emit_va_gp1(p, block_slot, gp_slot, ov_slot, src_slot, dst_slot, next_l)
+		case 1:
+			emit_va_gp2(p, block_slot, gp_slot, ov_slot, src_slot, dst_slot, next_l)
+		case 2:
+			emit_va_float(p, block_slot, fp_slot, ov_slot, src_slot, dst_slot, next_l, 2)
+		case 3:
+			emit_va_float(p, block_slot, fp_slot, ov_slot, src_slot, dst_slot, next_l, 3)
+		case 4:
+			emit_va_float(p, block_slot, fp_slot, ov_slot, src_slot, dst_slot, next_l, 4)
+		case:
+			emit_jmp(p, ov_l)
+		}
+	}
+	bind_label(p, ov_l)
+	mov_r64_m64(e, .RCX, .RBP, -i32(block_slot))
+	add_r64_imm32(e, .RCX, 176)
+	mov_r64_m64(e, .RDX, .RBP, -i32(ov_slot))
+	add_r64_r64(e, .RCX, .RDX)
+	mov_m64_r64(e, .RBP, -i32(dst_slot), .RCX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(src_slot))
+	mov_r64_m64(e, .RCX, .RBP, -i32(dst_slot))
+	emit_copy_bytes(e, ov_copy_n)
+	mov_r64_m64(e, .RAX, .RBP, -i32(ov_slot))
+	add_r64_imm32(e, .RAX, u32((ov_copy_n + 7) / 8 * 8))
+	mov_m64_r64(e, .RBP, -i32(ov_slot), .RAX)
+	bind_label(p, next_l)
+	mov_r64_m64(e, .RAX, .RBP, -i32(i_slot))
+	add_r64_imm32(e, .RAX, 1)
+	mov_m64_r64(e, .RBP, -i32(i_slot), .RAX)
+	emit_jmp(p, loop_l)
+	bind_label(p, done_l)
+	// Write the va_list fields.
+	mov_r64_m64(e, .RAX, .RBP, -i32(list_slot))
+	mov_r64_imm64(e, .RCX, u64(gpu0 * 8))
+	mov_m32_r64(e, .RAX, 0, .RCX)
+	mov_r64_imm64(e, .RCX, u64(48 + fpu0 * 16))
+	mov_m32_r64(e, .RAX, 4, .RCX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(block_slot))
+	add_r64_imm32(e, .RCX, 176)
+	mov_m64_r64(e, .RAX, 8, .RCX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(block_slot))
+	mov_m64_r64(e, .RAX, 16, .RCX)
+}
+
+@(private)
+emit_c_va_copy :: proc(p: ^Proc_Builder, call: ^checked.Expr) {
+	e := &p.m.e
+	src_slot := alloc_temp(p, 8)
+	emit_expr(p, call.args[1])
+	mov_m64_r64(e, .RBP, -i32(src_slot), .RAX)
+	emit_expr(p, call.args[0])
+	mov_r64_r64(e, .RCX, .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(src_slot))
+	emit_copy_bytes(e, 24)
+}
+
+@(private)
+emit_c_va_arg :: proc(p: ^Proc_Builder, call: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	tid := strip_distinct_mat(tt, call.type)
+	tk := types.kind_of(tt, tid)
+	tsize := types.size_of(tt, tid)
+	list_slot := alloc_temp(p, 8)
+	gpo_slot := alloc_temp(p, 8)
+	fpo_slot := alloc_temp(p, 8)
+	ovp_slot := alloc_temp(p, 8)
+	regp_slot := alloc_temp(p, 8)
+	addr_slot := alloc_temp(p, 8)
+	emit_expr(p, call.args[0])
+	mov_m64_r64(e, .RBP, -i32(list_slot), .RAX)
+	movzx_r64_m32(e, .RCX, .RAX, 0)
+	mov_m64_r64(e, .RBP, -i32(gpo_slot), .RCX)
+	movzx_r64_m32(e, .RCX, .RAX, 4)
+	mov_m64_r64(e, .RBP, -i32(fpo_slot), .RCX)
+	mov_r64_m64(e, .RCX, .RAX, 8)
+	mov_m64_r64(e, .RBP, -i32(ovp_slot), .RCX)
+	mov_r64_m64(e, .RCX, .RAX, 16)
+	mov_m64_r64(e, .RBP, -i32(regp_slot), .RCX)
+	done_l := new_label(p)
+	ov_l := new_label(p)
+	is_float := tk == .F16 || tk == .F32 || tk == .F64
+	is_pair := tk == .String || tk == .Slice || tk == .Any || tk == .Dynamic || tk == .Map || tk == .Soa_Pointer
+	if is_float {
+		mov_r64_m64(e, .RAX, .RBP, -i32(fpo_slot))
+		cmp_r64_imm32(e, .RAX, 176)
+		emit_jcc(p, .AE, ov_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(regp_slot))
+		mov_r64_m64(e, .RCX, .RBP, -i32(fpo_slot))
+		add_r64_r64(e, .RAX, .RCX)
+		if tk == .F64 {
+			movsd_xmm_m64(e, .XMM0, .RAX, 0)
+		} else {
+			movsd_xmm_m64(e, .XMM0, .RAX, 0)
+			if tk == .F32 {
+				cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
+			} else {
+				cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
+				movd_r32_xmm(e, .RAX, .XMM0)
+				emit_f32_to_f16_bits_rax(p)
+			}
+		}
+		mov_r64_m64(e, .RAX, .RBP, -i32(fpo_slot))
+		add_r64_imm32(e, .RAX, 16)
+		mov_m64_r64(e, .RBP, -i32(fpo_slot), .RAX)
+		emit_jmp(p, done_l)
+		bind_label(p, ov_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(ovp_slot))
+		if tk == .F64 {
+			movsd_xmm_m64(e, .XMM0, .RAX, 0)
+		} else {
+			movsd_xmm_m64(e, .XMM0, .RAX, 0)
+			if tk == .F32 {
+				cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
+			} else {
+				cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
+				movd_r32_xmm(e, .RAX, .XMM0)
+				emit_f32_to_f16_bits_rax(p)
+			}
+		}
+		mov_r64_m64(e, .RAX, .RBP, -i32(ovp_slot))
+		add_r64_imm32(e, .RAX, 8)
+		mov_m64_r64(e, .RBP, -i32(ovp_slot), .RAX)
+		emit_jmp(p, done_l)
+	} else if is_pair || tsize > 8 {
+		copy_n := tsize
+		if copy_n < 1 { copy_n = 1 }
+		temp_off := alloc_temp(p, copy_n if copy_n > 8 else 8)
+		// GP path requires room for the value's eightbytes.
+		mov_r64_m64(e, .RAX, .RBP, -i32(gpo_slot))
+		add_r64_imm32(e, .RAX, u32(copy_n))
+		cmp_r64_imm32(e, .RAX, 48)
+		emit_jcc(p, .A, ov_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(regp_slot))
+		mov_r64_m64(e, .RCX, .RBP, -i32(gpo_slot))
+		add_r64_r64(e, .RAX, .RCX)
+		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		emit_copy_bytes(e, copy_n)
+		mov_r64_m64(e, .RAX, .RBP, -i32(gpo_slot))
+		add_r64_imm32(e, .RAX, u32((copy_n + 7) / 8 * 8))
+		mov_m64_r64(e, .RBP, -i32(gpo_slot), .RAX)
+		emit_jmp(p, done_l)
+		bind_label(p, ov_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(ovp_slot))
+		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+		emit_copy_bytes(e, copy_n)
+		mov_r64_m64(e, .RAX, .RBP, -i32(ovp_slot))
+		add_r64_imm32(e, .RAX, u32((copy_n + 7) / 8 * 8))
+		mov_m64_r64(e, .RBP, -i32(ovp_slot), .RAX)
+		bind_label(p, done_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(list_slot))
+		mov_r64_m64(e, .RCX, .RBP, -i32(gpo_slot))
+		mov_m32_r64(e, .RAX, 0, .RCX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(fpo_slot))
+		mov_m32_r64(e, .RAX, 4, .RCX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(ovp_slot))
+		mov_m64_r64(e, .RAX, 8, .RCX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(regp_slot))
+		mov_m64_r64(e, .RAX, 16, .RCX)
+		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+		return
+	} else {
+		// Single GP eightbyte.
+		mov_r64_m64(e, .RAX, .RBP, -i32(gpo_slot))
+		cmp_r64_imm32(e, .RAX, 48)
+		emit_jcc(p, .AE, ov_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(regp_slot))
+		mov_r64_m64(e, .RCX, .RBP, -i32(gpo_slot))
+		add_r64_r64(e, .RAX, .RCX)
+		#partial switch tk {
+		case .I8: movsx_r64_m8(e, .RAX, .RAX, 0)
+		case .U8, .Bool: movzx_r64_m8(e, .RAX, .RAX, 0)
+		case .I16: movsx_r64_m16(e, .RAX, .RAX, 0)
+		case .U16: movzx_r64_m16(e, .RAX, .RAX, 0)
+		case .I32, .Int:
+			if tk == .I32 || types.size_of(tt, tid) == 4 {
+				movsxd_r64_m32(e, .RAX, .RAX, 0)
+			} else {
+				mov_r64_m64(e, .RAX, .RAX, 0)
+			}
+		case .U32: movzx_r64_m32(e, .RAX, .RAX, 0)
+		case:
+			mov_r64_m64(e, .RAX, .RAX, 0)
+		}
+		mov_r64_m64(e, .RCX, .RBP, -i32(gpo_slot))
+		add_r64_imm32(e, .RCX, 8)
+		mov_m64_r64(e, .RBP, -i32(gpo_slot), .RCX)
+		emit_jmp(p, done_l)
+		bind_label(p, ov_l)
+		mov_r64_m64(e, .RAX, .RBP, -i32(ovp_slot))
+		#partial switch tk {
+		case .I8: movsx_r64_m8(e, .RAX, .RAX, 0)
+		case .U8, .Bool: movzx_r64_m8(e, .RAX, .RAX, 0)
+		case .I16: movsx_r64_m16(e, .RAX, .RAX, 0)
+		case .U16: movzx_r64_m16(e, .RAX, .RAX, 0)
+		case .I32, .Int:
+			if tk == .I32 || types.size_of(tt, tid) == 4 {
+				movsxd_r64_m32(e, .RAX, .RAX, 0)
+			} else {
+				mov_r64_m64(e, .RAX, .RAX, 0)
+			}
+		case .U32: movzx_r64_m32(e, .RAX, .RAX, 0)
+		case:
+			mov_r64_m64(e, .RAX, .RAX, 0)
+		}
+		mov_r64_m64(e, .RCX, .RBP, -i32(ovp_slot))
+		add_r64_imm32(e, .RCX, 8)
+		mov_m64_r64(e, .RBP, -i32(ovp_slot), .RCX)
+		bind_label(p, done_l)
+	}
+	// Store offsets back.
+	mov_r64_r64(e, .R8, .RAX)
+	mov_r64_m64(e, .RAX, .RBP, -i32(list_slot))
+	mov_r64_m64(e, .RCX, .RBP, -i32(gpo_slot))
+	mov_m32_r64(e, .RAX, 0, .RCX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(fpo_slot))
+	mov_m32_r64(e, .RAX, 4, .RCX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(ovp_slot))
+	mov_m64_r64(e, .RAX, 8, .RCX)
+	mov_r64_m64(e, .RCX, .RBP, -i32(regp_slot))
+	mov_m64_r64(e, .RAX, 16, .RCX)
+	mov_r64_r64(e, .RAX, .R8)
+}
+
 @(private)
 emit_f16_to_f32_bits_rax :: proc(p: ^Proc_Builder) {
 	e := &p.m.e
@@ -7504,9 +7965,11 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(dst_temp_q))
 		return
 	}
-	if types.is_complex(tt, expr.type) && types.is_complex(tt, expr.left.type) && (types.kind_of(tt, types.elem_of(tt, expr.type)) == .F16 || types.kind_of(tt, types.elem_of(tt, expr.left.type)) == .F16) {
-		dst_elem_c := types.elem_of(tt, expr.type)
-		src_elem_c := types.elem_of(tt, expr.left.type)
+	dst_elem_cx := types.elem_of(tt, strip_distinct_mat(tt, expr.type)) if types.is_complex(tt, expr.type) else types.INVALID
+	src_elem_cx := types.elem_of(tt, strip_distinct_mat(tt, expr.left.type)) if types.is_complex(tt, expr.left.type) else types.INVALID
+	if types.is_complex(tt, expr.type) && types.is_complex(tt, expr.left.type) && (types.kind_of(tt, dst_elem_cx) == .F16 || types.kind_of(tt, src_elem_cx) == .F16) {
+		dst_elem_c := dst_elem_cx
+		src_elem_c := src_elem_cx
 		temp_cc := alloc_temp(p, types.size_of(tt, expr.type))
 		addr_cc := alloc_temp(p, 8)
 		mov_m64_r64(e, .RBP, -i32(addr_cc), .RAX)
@@ -7557,7 +8020,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		return
 	}
-	if types.is_complex(tt, expr.type) && types.kind_of(tt, types.elem_of(tt, expr.type)) == .F16 {
+	if types.is_complex(tt, expr.type) && types.kind_of(tt, dst_elem_cx) == .F16 {
 		temp_nc := alloc_temp(p, 4)
 		if src == .F32 || src == .F64 {
 			if src == .F64 { cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0) }
@@ -10580,8 +11043,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Component:
 		emit_expr(p, expr.left)
 		{
-			comp_kind := types.kind_of(&p.m.program.types, types.elem_of(&p.m.program.types, expr.left.type))
-			comp_size := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, expr.left.type))
+			comp_kind := types.kind_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)))
+			comp_size := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)))
 			comp_idx := expr.or_index
 			if types.is_quaternion(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)) {
 				comp_idx = 3 if comp_idx == 0 else comp_idx - 1

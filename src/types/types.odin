@@ -300,6 +300,30 @@ table_init :: proc(t: ^Table) {
 	register_named_type(t, "cstring16", CSTRING16)
 	append(&t.infos, Info{kind = .Complex64, size = 4, align = 2, elem = F16, name = "complex32"})
 	register_named_type(t, "complex32", COMPLEX32)
+	{
+		// SysV __va_list_tag used by intrinsics.c_va_list. (After all fixed
+		// builtin IDs above so their numbering is preserved.)
+		vl := add_struct_placeholder(t, "c_va_list")
+		vdata := struct_data(t, vl)
+		vdata.fields = make([dynamic]Field, 0, 4)
+		append(&vdata.fields, Field{name = "gp_offset", type = U32, offset = 0})
+		append(&vdata.fields, Field{name = "fp_offset", type = U32, offset = 4})
+		append(&vdata.fields, Field{name = "overflow_arg_area", type = RAWPTR, offset = 8})
+		append(&vdata.fields, Field{name = "reg_save_area", type = RAWPTR, offset = 16})
+		vdata.size = 24
+		vdata.align = 8
+		vdata.complete = true
+		vinfo := info_of(t, vl)
+		vinfo.size = 24
+		vinfo.align = 8
+		if t.aliases == nil {
+			t.aliases = make(map[string]ID)
+		}
+		key_vl := make([]u8, len("__builtin$c_va_list"))
+		copy(key_vl, "__builtin$c_va_list")
+		t.aliases[string(key_vl)] = vl
+		register_suffix_name(t, string(key_vl), vl)
+	}
 	add_endian_type :: proc(t2: ^Table, name: string, underlying: ID, endian: u8) {
 		uinfo := info_of(t2, underlying)
 		name_copy := make([]u8, len(name))
