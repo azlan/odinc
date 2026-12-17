@@ -1,7 +1,8 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.6 complete for the subset lowered by `src/ir/lower.odin` (scalars
-plus 2-word string/slice/any/complex128 values, their ABI words and returns).
+Status: M8.7 complete for the subset lowered by `src/ir/lower.odin` (scalars
+plus 2-word string/slice/any/complex128/i128 values, their ABI words and
+returns, with the full register file allocatable).
 Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`); the direct emitter stays
 the default backend. The register allocator is selectable with
 `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
@@ -110,9 +111,9 @@ reports the totals on a second `ssa passes:` line.
   may coalesce with its source). Loop extension across back edges plus a
   backward extension for values live-in to a block but defined later in
   layout order (loop-carried values and phi results).
-- **Banks**: GP and XMM. The encoder's scratch registers are reserved
-  (`rax rcx rdx r10 r11`, `xmm0 xmm1 xmm15`), leaving 9 GP and 13 SSE
-  registers allocatable. rsp/rbp are reserved.
+- **Banks**: GP and XMM. As of M8.7 every register except rsp/rbp is
+  allocatable (14 GP, 16 SSE); the encoder's scratch usage is modeled as fixed
+  clobber points (see the M8.7 section).
 - **Fixed ABI intervals**: calls are clobber points occupying both halves of
   their position for every caller-saved register. A value whose interval
   covers a call can only take a callee-saved GP register (all XMM registers
@@ -210,6 +211,48 @@ all-spilled reference stays byte-identical):
 - re-fusing a materialized compare with its branch: `Cmp; Setcc d; Test d;
   Jcc Ne` becomes `Cmp; Setcc d; Jcc <pred>` (`Setcc` does not modify flags).
 
+### Register allocation (M8.7): the full register file
+
+The encoder sequences use fixed scratch registers, so those registers used to
+be reserved outright (9 of 14 GP, 13 of 16 SSE). Since M8.7:
+
+- `m_instr_scratch` (in `ssa_encode.odin`, next to the encodings it describes)
+  reports exactly which registers each instruction's sequence writes as
+  scratch, depending on the operand shape (e.g. an integer ALU op with a
+  register destination only clobbers rcx, because it accumulates in the
+  destination).
+- The allocator indexes those clobber points per register and computes a
+  clobber mask for every live range; a register cannot be assigned across a
+  point where it is clobbered - the same fixed-interval mechanism as call
+  clobbers. Operands are live at their instruction, so a sequence never finds
+  an operand (or a bystander) in its way.
+- `Lea`, `Alloca`, `Global_Addr` and `Proc_Addr` accumulate directly in a GP
+  destination register instead of staging through rax, removing a common
+  clobber. Parallel-move groups clobber r11/xmm15 (cycle breaking) and the
+  first instruction reserves rax/xmm0 for the prologue's parameter moves.
+- The machine verifier checks that no live value sits in a scratch register
+  over its range.
+- The legacy registers are tried first, so low-pressure code keeps the M8.6
+  assignments; the recovered ones are used under pressure.
+
+Spills fall on the pressure benchmarks (20-value loop 14 -> 11 spilled, 85 in
+registers; 20-value straight line 12 -> 9). The instruction-count effect is
+mixed: fib and the call-heavy loop are unchanged, the 20-value loop body is
+~4% higher (more values kept across the loop body trade folded memory
+operands for extra moves). Tuning that trade-off is future work.
+
+### Loop-carried splitting: why the conservative rule stays
+
+A value live at a loop header flows around the back edge. Splitting it at a
+position `p` inside the loop keeps the head `[start, p)` in its register for
+the *next* iteration's reads before `p`, so the register must stay reserved
+from the latch to `p` - i.e. across the whole loop - and a restore move has to
+run at the latch. The head never frees its register, and the tail needs a
+second location on top; with this backend's folded reloads (a spilled use is
+often free) that is a net loss. Splits at/before the header or after the latch
+are allowed and cover the useful cases; inside-loop splits stay rejected
+(`ra_split_unsafe`, unit-tested).
+
 ### Encoder support
 
 `src/backend/x64/ssa_encode.odin` keeps using fixed scratch registers, which
@@ -244,6 +287,30 @@ as `folded reload(s)`.
   77 ms, SSA+spill 104 ms. Linear scan recovers roughly a quarter to a third
   of the all-spilled overhead and beats the direct emitter here; these are
   not gates.
+
+### M8.7 evidence
+
+- **Differential**: the 26 interpreter cases and 12 pair programs (including
+  i128 arithmetic/equality and complex128) agree across
+  `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the direct emitter, with
+  `ODINC_SSA_VERIFY=1`.
+- **Fuzzing**: 200 random programs with the full register file and the
+  verifier: 0 disagreements.
+- **Self-host**: odinc compiles itself with `-backend:ssa` (55 procs SSA,
+  2672 fallback, 775 vregs, 0 spilled) and the resulting compiler builds and
+  runs programs correctly and passes the whole `src/ir` differential corpus
+  as `ODINC_BIN`.
+- **Full suite**: 510 e2e passed, 1 failed (the load-flaky bst timing gate);
+  the only unit failure is the pre-existing `sema.test_check_variadic_errors`.
+
+Retired user instructions (`perf stat -e instructions:u`):
+
+| program | SSA linear | SSA spill | direct emitter |
+|---|---|---|---|
+| fib(30) | 86.2M | 90.2M | 90.2M |
+| call-heavy loop | 560M | 740M | 920M |
+| 20-value loop body | 428M | 670M | 732M |
+| 20-value straight line | 191 | 233 | 273 |
 
 ### M8.6 evidence
 
