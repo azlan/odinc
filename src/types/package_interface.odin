@@ -86,6 +86,22 @@ Field_Record :: struct {
 	tag:        string,
 }
 
+// Interface_Enum is one enum's member list, carried because skipping an enum
+// declaration also removes the sema-level enum info used for member lookup and
+// bit_set sizing. Owned by the receiver (names are cloned).
+Interface_Enum :: struct {
+	id:      ID,
+	members: []Anon_Enum_Member,
+}
+
+interface_enum_destroy :: proc(e: ^Interface_Enum) {
+	for &m in e.members {
+		delete(m.name)
+	}
+	delete(e.members)
+	e^ = {}
+}
+
 // ---------------------------------------------------------------------------
 // Reference writing / reading
 // ---------------------------------------------------------------------------
@@ -347,7 +363,7 @@ ew_u64_map :: proc(w: ^[dynamic]u8, m: map[string]u64) {
 // written; references to them are stable IDs. Generic struct/union templates
 // are AST-backed and not part of the type-table interface (instantiations are
 // ordinary records); they are documented as an S3 item.
-interface_export :: proc(t: ^Table, keep: []bool) -> (data: []u8, err: Export_Error) {
+interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil) -> (data: []u8, err: Export_Error) {
 	w: [dynamic]u8
 	for b in EXPORT_MAGIC {
 		append(&w, b)
@@ -370,6 +386,26 @@ interface_export :: proc(t: ^Table, keep: []bool) -> (data: []u8, err: Export_Er
 
 	ew_name_map(&w, t, t.aliases, keep)
 	ew_name_map(&w, t, t.named_ids, keep)
+
+	kept_enums := 0
+	for e in enums {
+		if e.id > 0 && int(e.id) < len(keep) && keep[e.id] {
+			kept_enums += 1
+		}
+	}
+	ew_u32(&w, u32(kept_enums))
+	for e in enums {
+		if !(e.id > 0 && int(e.id) < len(keep) && keep[e.id]) {
+			continue
+		}
+		ew_ref(&w, t, e.id)
+		ew_u32(&w, u32(len(e.members)))
+		for m in e.members {
+			ew_string(&w, m.name)
+			ew_u64(&w, m.value)
+		}
+	}
+
 	ew_int_map(&w, t.array_len_consts)
 	ew_string_map(&w, t.string_consts)
 	ew_u64_map(&w, t.enum_member_values)
@@ -784,7 +820,7 @@ merge_interface_name_map :: proc(ii: ^Interface_Import, dst: ^map[string]ID, r: 
 // interface_import merges an interface into t. Existing types are reused by
 // canonical key; missing ones are created through the normal constructors.
 // On failure the table may be partially modified and should be discarded.
-interface_import :: proc(t: ^Table, data: []u8) -> Export_Error {
+interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_Enum = nil) -> Export_Error {
 	if len(data) < EXPORT_HEADER_SIZE {
 		return .Truncated
 	}
@@ -857,6 +893,43 @@ interface_import :: proc(t: ^Table, data: []u8) -> Export_Error {
 	}
 	if !merge_interface_name_map(&ii, &t.named_ids, &r) {
 		return ii.err if ii.err != .None else .Prefix_Mismatch
+	}
+
+	n_enums := er_count(&r)
+	if r.err != .None {
+		return r.err
+	}
+	for _ in 0 ..< n_enums {
+		enum_ref := er_ref(&r)
+		n_members := er_count(&r)
+		members := make([dynamic]Anon_Enum_Member, 0, n_members)
+		for _ in 0 ..< n_members {
+			m: Anon_Enum_Member
+			m.name = er_string(&r)
+			m.value = er_u64(&r)
+			if r.err != .None {
+				break
+			}
+			append(&members, m)
+		}
+		if r.err != .None {
+			delete(members)
+			return r.err
+		}
+		enum_id := resolve_ref(&ii, enum_ref)
+		if ii.err != .None {
+			delete(members)
+			return ii.err
+		}
+		for &m in members {
+			m.name = strings.clone(m.name)
+		}
+		if enums_out != nil {
+			append(enums_out, Interface_Enum{id = enum_id, members = members[:]})
+		} else {
+			for &m in members { delete(m.name) }
+			delete(members)
+		}
 	}
 
 	n_array_lens := er_count(&r)

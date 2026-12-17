@@ -96,3 +96,44 @@ test_interface_rejects_bad_input :: proc(t: ^testing.T) {
 		table_destroy(&fresh)
 	}
 }
+
+// Enum member payloads survive the interface round trip (member lookup and
+// bit_set sizing need them after a skipped enum declaration).
+@(test)
+test_interface_enum_payload :: proc(t: ^testing.T) {
+	tt: Table
+	table_init(&tt)
+	defer table_destroy(&tt)
+	color := add_enum(&tt, "Color", U8)
+	info_of(&tt, color).array_len = 8
+
+	keep := make([]bool, len(tt.infos))
+	defer delete(keep)
+	for i in 0 ..< len(keep) {
+		keep[i] = true
+	}
+	enums := []Interface_Enum{{
+		id = color,
+		members = []Anon_Enum_Member{{name = "Red", value = 0}, {name = "Green", value = 7}},
+	}}
+	data, err := interface_export(&tt, keep, enums)
+	defer delete(data)
+	testing.expect_value(t, err, Export_Error.None)
+
+	dst: Table
+	table_init(&dst)
+	defer table_destroy(&dst)
+	out: [dynamic]Interface_Enum
+	defer {
+		for &e in out { interface_enum_destroy(&e) }
+		delete(out)
+	}
+	testing.expect_value(t, interface_import(&dst, data, &out), Export_Error.None)
+	testing.expect_value(t, len(out), 1)
+	if len(out) == 1 {
+		testing.expect_value(t, out[0].id, color)
+		testing.expect_value(t, len(out[0].members), 2)
+		testing.expect_value(t, out[0].members[1].name, "Green")
+		testing.expect_value(t, out[0].members[1].value, u64(7))
+	}
+}
