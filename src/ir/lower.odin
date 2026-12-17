@@ -166,9 +166,9 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 			continue
 		}
 		cls := value_class(tt, local.type)
-		// Pair locals (string/slice/any) are 16-byte memory objects; the
-		// selector legalizes their loads/stores word by word.
-		if cls == .Int || cls == .Float || cls == .Pair_Int {
+		// Pair locals (string/slice/any/complex128) are 16-byte memory objects;
+		// the selector legalizes their loads/stores word by word.
+		if cls == .Int || cls == .Float || cls == .Pair_Int || cls == .Pair_Float {
 			l.local_addr[i] = alloca(&l.b, local.type)
 		}
 	}

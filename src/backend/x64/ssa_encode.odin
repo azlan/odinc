@@ -323,7 +323,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Mov:
-		if kind == .F32 || kind == .F64 {
+		if kind == .F32 || kind == .F64 || inst.a.kind == .XMM || inst.dst.kind == .XMM {
 			// Load straight into the destination XMM when it is physical:
 			// staging through XMM0 would clobber an earlier argument move.
 			if inst.dst.kind == .XMM {

@@ -729,8 +729,8 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 			}
 			delete(ssa_out)
 			ssa_stats := parse_ssa_stats(string(ssa_err))
+			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure: %s", c.name, cfg.name, ssa_err)
 			delete(ssa_err)
-			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure", c.name, cfg.name)
 			testing.expectf(t, ssa_stats.fell_back == 0, "%s (%s): ssa backend fell back %d time(s)", c.name, cfg.name, ssa_stats.fell_back)
 			total_vregs[ci] += ssa_stats.vregs
 			total_spilled[ci] += ssa_stats.spilled
@@ -773,7 +773,7 @@ PAIR_CASES := []struct {
 	{
 		"pair_param_len",
 		`package main
-str_len :: proc(s: string) -> int {
+str_len :: #force_no_inline proc(s: string) -> int {
 	return len(s)
 }
 main :: proc() -> int {
@@ -783,7 +783,7 @@ main :: proc() -> int {
 	{
 		"pair_local_copy",
 		`package main
-str_len :: proc(s: string) -> int {
+str_len :: #force_no_inline proc(s: string) -> int {
 	t := s
 	u := t
 	return len(u)
@@ -798,7 +798,7 @@ main :: proc() -> int {
 helper :: proc() -> int {
 	return 1
 }
-str_span :: proc(s: string) -> int {
+str_span :: #force_no_inline proc(s: string) -> int {
 	a := len(s)
 	k := helper()
 	return a + k + len(s)
@@ -810,7 +810,7 @@ main :: proc() -> int {
 	{
 		"pair_slice_param",
 		`package main
-slice_len :: proc(xs: []int) -> int {
+slice_len :: #force_no_inline proc(xs: []int) -> int {
 	return len(xs)
 }
 via_slice :: proc() -> int {
@@ -824,7 +824,7 @@ main :: proc() -> int {
 	{
 		"pair_loop_carried",
 		`package main
-count :: proc(s: string) -> int {
+count :: #force_no_inline proc(s: string) -> int {
 	n := 0
 	for i in 0 ..< 5 {
 		n += len(s)
@@ -836,12 +836,44 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		"pair_return_and_call",
+		`package main
+first :: proc(s: string) -> string {
+	return s
+}
+twice :: proc(s: string) -> string {
+	t := first(s)
+	return t
+}
+str_len :: proc(s: string) -> int {
+	return len(s)
+}
+via_call :: proc(s: string) -> int {
+	t := twice(s)
+	return str_len(t)
+}
+main :: proc() -> int {
+	return via_call("hello")
+}`,
+	},
+	{
+		"pair_complex128",
+		`package main
+identc :: #force_no_inline proc(a: complex128) -> complex128 {
+	return a
+}
+main :: proc() -> int {
+	c := identc(3 + 4i)
+	return int(real(c))
+}`,
+	},
+	{
 		"pair_call_pressure",
 		`package main
 helper :: proc() -> int {
 	return 1
 }
-cross3 :: proc(a: string, b: string, c: string) -> int {
+cross3 :: #force_no_inline proc(a: string, b: string, c: string) -> int {
 	k := helper()
 	return len(a) + len(b) + len(c) + k
 }
@@ -852,7 +884,7 @@ main :: proc() -> int {
 	{
 		"pair_two_params",
 		`package main
-both :: proc(a: string, b: string) -> int {
+both :: #force_no_inline proc(a: string, b: string) -> int {
 	return len(a) * 10 + len(b)
 }
 main :: proc() -> int {
@@ -932,8 +964,8 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 			}
 			delete(ssa_out)
 			ssa_stats := parse_ssa_stats(string(ssa_err))
+			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure: %s", c.name, cfg.name, ssa_err)
 			delete(ssa_err)
-			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure", c.name, cfg.name)
 			pair_total += ssa_stats.pair_regs
 			ssa_run_exit, ssa_run_out, ssa_run_err, ssa_run_ok := run_command([]string{ssa_bin})
 			if !ssa_run_ok {

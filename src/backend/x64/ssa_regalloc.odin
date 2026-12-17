@@ -157,6 +157,15 @@ Ra_Block :: struct {
 	last:  int, // last MIR instruction index (inclusive)
 }
 
+// Ra_Loop is one natural loop in instruction positions: every block from the
+// header to the latch. Used to keep splits out of the back edge (a value live
+// at the header must keep one location for the whole loop).
+@(private)
+Ra_Loop :: struct {
+	header:    int, // doubled position of the header block's first instruction
+	latch_end: int, // doubled position after the latch block's last instruction
+}
+
 @(private)
 Ra_Liveness :: struct {
 	nvreg:      int,
@@ -167,6 +176,7 @@ Ra_Liveness :: struct {
 	live_in:    []u64,   // blocks x words
 	live_out:   []u64,   // blocks x words
 	loop_depth: []int,   // per block, from back edges (weight heuristic)
+	loops:      [dynamic]Ra_Loop,
 }
 
 @(private)
@@ -180,6 +190,7 @@ ra_liveness_destroy :: proc(lv: ^Ra_Liveness) {
 	delete(lv.live_in)
 	delete(lv.live_out)
 	delete(lv.loop_depth)
+	delete(lv.loops)
 }
 
 // Ra_Unit_Iter walks MIR instruction units: a single instruction or one whole
@@ -345,15 +356,18 @@ ra_build_liveness :: proc(fn: ^M_Function) -> Ra_Liveness {
 		}
 	}
 
-	// Loop depth heuristic: every back edge (a successor at or before the block
-	// in layout order) adds one level to the blocks it spans. Used for spill
-	// weights only; correctness never depends on it.
+	// Loop ranges and depth: every back edge (a successor at or before the
+	// block in layout order) spans one natural loop [header, latch].
 	lv.loop_depth = make([]int, nblocks)
 	for b in 0 ..< nblocks {
 		for s in lv.succs[b] {
 			if s > b {
 				continue
 			}
+			append(&lv.loops, Ra_Loop{
+				header = 2 * lv.blocks[s].first,
+				latch_end = 2 * lv.blocks[b].last + 1,
+			})
 			for k in s ..= b {
 				lv.loop_depth[k] += 1
 			}
@@ -952,10 +966,6 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 				if !ra_bits_has(lv.live_in[s * lv.words:][:lv.words], v) {
 					continue
 				}
-				// A value live at the target of a back edge flows around the
-				// loop: splitting it at a later position would leave the next
-				// iteration reading a clobbered register.
-				intervals[v].loop_carried = true
 				end := 2 * lv.blocks[bi].last + 1
 				if intervals[v].end < end {
 					intervals[v].end = end
@@ -973,7 +983,6 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 			}
 			if intervals[v].start > 2 * lv.blocks[bi].first {
 				intervals[v].start = 2 * lv.blocks[bi].first
-				intervals[v].loop_carried = true
 			}
 		}
 	}
@@ -1146,15 +1155,12 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 			victim := -1
 			victim_weight := segs[si].weight
 			for ai in active {
-				if intervals[segs[ai].vreg].loop_carried {
-					continue // cannot be split safely: never evict it
-				}
 				if segs[ai].weight < victim_weight {
 					victim_weight = segs[ai].weight
 					victim = ai
 				}
 			}
-			if victim >= 0 && segs[victim].start < segs[si].start {
+			if victim >= 0 && segs[victim].start < segs[si].start && !ra_split_unsafe(&segs[victim], segs[si].start, lv.loops[:]) {
 				ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], victim, segs[si].start, allow_split)
 				ra_release(segs[victim].loc, &gp_used, &xmm_used)
 				ra_active_remove(&active, victim)
@@ -1237,6 +1243,21 @@ ra_seg_seek :: proc(segs: []Ra_Seg, head: int, pos: int, inclusive_end := false)
 		return s
 	}
 	return -1
+}
+
+// ra_split_unsafe reports whether splitting `seg` at position `p` would break
+// the back edge. A value live at a loop header keeps flowing around the loop:
+// after the back edge the next iteration reads positions before `p`, which
+// would map to the head's (clobbered) register. Splits at or before the header,
+// or after the latch, are safe - the whole loop stays in one part.
+@(private)
+ra_split_unsafe :: proc(seg: ^Ra_Seg, p: int, loops: []Ra_Loop) -> bool {
+	for lp in loops {
+		if p > lp.header && p <= lp.latch_end && seg.start <= lp.header {
+			return true
+		}
+	}
+	return false
 }
 
 // ra_split_victim cuts the active segment `vi` at position `p`: the head keeps

@@ -197,6 +197,60 @@ test_linear_pair_words :: proc(t: ^testing.T) {
 	testing.expect_value(t, alloc.pair_regs, 1)
 }
 
+// --- Loop-aware splitting ---
+
+// A value live at a loop header must keep one location across the whole loop
+// (the next iteration reads positions before any split point), so it is never
+// split inside it - even under pressure that splits other values.
+@(test)
+test_loop_carried_value_never_splits_inside_loop :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	carried := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(carried), imm = 1})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	vals: [20]VReg
+	for i in 0 ..< 20 {
+		vals[i] = tv(&fn)
+	}
+	for v, i in vals {
+		m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(v), imm = i64(i)})
+	}
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[0]), a = m_vreg(vals[0]), b = m_vreg(carried)})
+	for v in vals {
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[0]), a = m_vreg(vals[0]), b = m_vreg(v)})
+	}
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	count := 0
+	s := alloc.seg_head[int(carried)]
+	for s >= 0 {
+		count += 1
+		s = alloc.segs[s].next
+	}
+	testing.expect_value(t, count, 1)
+}
+
+// The split-point rule around loops: a value live at the header may only be
+// split at or before the header or after the latch; a value defined inside the
+// loop body is redefined every iteration and can split anywhere.
+@(test)
+test_split_point_loop_rule :: proc(t: ^testing.T) {
+	loops := []Ra_Loop{{header = 10, latch_end = 40}}
+	spanning := Ra_Seg{start = 4, end = 50}
+	testing.expect(t, ra_split_unsafe(&spanning, 20, loops), "split inside a spanned loop accepted")
+	testing.expect(t, ra_split_unsafe(&spanning, 40, loops), "split at the latch accepted")
+	testing.expect(t, !ra_split_unsafe(&spanning, 10, loops), "split at the loop header rejected")
+	testing.expect(t, !ra_split_unsafe(&spanning, 8, loops), "split before the loop rejected")
+	testing.expect(t, !ra_split_unsafe(&spanning, 41, loops), "split after the loop rejected")
+	inside := Ra_Seg{start = 15, end = 50}
+	testing.expect(t, !ra_split_unsafe(&inside, 20, loops), "split of a loop-local value rejected")
+}
+
 // --- Machine verifier ---
 
 // build_pressure_fn emits a function that forces spills and splits: 20 values

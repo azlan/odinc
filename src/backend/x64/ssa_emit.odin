@@ -3,6 +3,7 @@ package x64
 import ir "../../ir"
 import types "../../types"
 import checked "../../checked"
+import "core:fmt"
 import "core:os"
 
 // M8.2: per-procedure SSA backend driver.
@@ -172,20 +173,30 @@ ssa_plan :: proc(m: ^Module_Builder) {
 @(private)
 emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bool {
 	ssa_plan(m)
+	debug := os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != ""
 	if index < 0 || index >= len(m.ssa.proc_state) || m.ssa.proc_state[index] != .Ok {
 		m.ssa.fell_back += 1
+		if debug {
+			fmt.eprintfln("ssa fallback: %s (plan)", m.program.procs[index].name)
+		}
 		return false
 	}
-	fn, lowered, _ := ssa_function(m, index)
+	fn, lowered, reason := ssa_function(m, index)
 	if !lowered {
 		m.ssa.fell_back += 1
+		if debug {
+			fmt.eprintfln("ssa fallback: %s (lower: %s)", m.program.procs[index].name, reason)
+		}
 		return false
 	}
 	mir: M_Function
 	defer m_function_destroy(&mir)
-	sel_ok, _ := select_function(m, fn, &mir)
+	sel_ok, sel_reason := select_function(m, fn, &mir)
 	if !sel_ok {
 		m.ssa.fell_back += 1
+		if debug {
+			fmt.eprintfln("ssa fallback: %s (select: %s)", m.program.procs[index].name, sel_reason)
+		}
 		return false
 	}
 	pd := &m.program.procs[index]
@@ -268,8 +279,12 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 				}
 			} else {
 				for w in 0 ..< words {
-					reg := ARG_REGS[loc.word_reg[w]]
 					word_slot := slot - i32(8 * w)
+					if loc.word_is_float[w] {
+						movsd_m64_xmm(e, .RBP, -word_slot, Xmm(u8(loc.word_reg[w])))
+						continue
+					}
+					reg := ARG_REGS[loc.word_reg[w]]
 					if is_int_scalar_kind(kind) {
 						mov_r64_r64(e, .RAX, reg)
 						emit_normalize_rax(e, kind)
@@ -327,7 +342,7 @@ ra_needs_normalize :: proc(kind: types.Kind) -> bool {
 emit_mach_move :: proc(m: ^Module_Builder, dst, src: M_Operand, type_id: types.ID) {
 	e := &m.e
 	kind := types.kind_of(&m.program.types, type_id)
-	if kind == .F32 || kind == .F64 {
+	if kind == .F32 || kind == .F64 || src.kind == .XMM || dst.kind == .XMM {
 		is_f32 := kind == .F32
 		src_x := Xmm(u8(src.id))
 		#partial switch dst.kind {
@@ -412,7 +427,11 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 			append(&moves, M_Move{dst = loc_operand(vl), src = m_xmm(Xmm(u8(loc.reg_start))), type_id = type_id})
 		} else {
 			for w in 0 ..< words {
-				append(&moves, M_Move{dst = loc_operand(vl, w), src = m_gp(ARG_REGS[loc.word_reg[w]]), type_id = type_id})
+				src := m_gp(ARG_REGS[loc.word_reg[w]])
+				if loc.word_is_float[w] {
+					src = m_xmm(Xmm(u8(loc.word_reg[w])))
+				}
+				append(&moves, M_Move{dst = loc_operand(vl, w), src = src, type_id = type_id})
 			}
 		}
 	}
