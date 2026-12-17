@@ -833,6 +833,22 @@ main :: proc() {
 	}
 }'
 
+build_and_run_output nil_cstring_len_and_conversion 0 "0 true 0 true" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() {
+	s: cstring = nil
+	n := len(s)
+	str := string(s)
+	if n == 0 && len(str) == 0 && str == "" {
+		puts("0 true 0 true")
+	}
+}'
+
 build_and_run_output foreign_strcmp 0 "same" 'package main
 
 foreign import libc "system:c"

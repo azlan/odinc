@@ -7938,6 +7938,8 @@ emit_string_transcode :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		xor_r32_r32(e, .RCX, .RCX)
 		cl_done := new_label(p)
 		cl_loop := new_label(p)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, cl_done)
 		bind_label(p, cl_loop)
 		mov_r64_m64(e, .R8, .RBP, -i32(t_ptr))
 		mov_r64_m64(e, .R9, .RBP, -i32(t_ptr) + 0)
@@ -8402,6 +8404,8 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		done_label := new_label(p)
 		loop_label := new_label(p)
 		xor_r32_r32(e, .RDX, .RDX)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, done_label)
 		bind_label(p, loop_label)
 		src_u16_sc := types.info_of(tt, expr.left.type).string_encoding == 1
 		if src_u16_sc {
@@ -12759,6 +12763,8 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			done_label := new_label(p)
 			loop_label := new_label(p)
 			xor_r32_r32(e, .RCX, .RCX)
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, done_label)
 			bind_label(p, loop_label)
 			if is_u16_len {
 				movzx_r64_m16(e, .RDX, .RAX, 0)
@@ -16567,6 +16573,9 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			mov_m64_r64(e, .RBP, -i32(len_temp), .RAX)
 			strlen_loop_l := new_label(p)
 			strlen_done_l := new_label(p)
+			mov_r64_m64(e, .RAX, .RBP, -i32(ptr_temp))
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, strlen_done_l)
 			bind_label(p, strlen_loop_l)
 			mov_r64_m64(e, .R8, .RBP, -i32(ptr_temp))
 			mov_r64_m64(e, .R9, .RBP, -i32(len_temp))
