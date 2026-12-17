@@ -1125,8 +1125,42 @@ parse_file :: proc(p: ^Parser) -> bool {
 		return false
 	}
 	package_name := expect_token_after(p, .Token_Ident, "package")
+	if package_name.kind == .Token_Ident {
+		if package_name.text == "_" {
+			syntax_error(p, package_name, "Invalid package name '_'")
+		} else if !p.package_is_runtime && package_name.text == "runtime" {
+			syntax_error(p, package_name, "Use of reserved package name '%s'", package_name.text)
+		} else if package_name.text == "builtin" || package_name.text == "intrinsics" {
+			syntax_error(p, package_name, "Use of reserved package name '%s'", package_name.text)
+		}
+	}
 	p.out.package_name = package_name.text
 	p.out.package_pos = package_token.pos
+
+	// File tags are consumed as trivia by the lexer, which records them on the
+	// source file; replay them here in order (official parse_file processes the
+	// collected FileTag tokens after the package name).
+	last_tag_pos := -1
+	for tag in p.file.file_tags {
+		if tag.pos == last_tag_pos {
+			continue
+		}
+		last_tag_pos = tag.pos
+		tag_token := Token{kind = .Token_FileTag, text = tag.text, pos = tag.pos, end = tag.pos + len(tag.text), line = tag.line}
+		if tag.pos < package_token.pos {
+			text := tag.text
+			if len(text) >= 2 && text[0] == '#' && text[1] == '+' {
+				text = text[2:]
+			}
+			lc := tag_trim(text)
+			if !parse_file_tag(p, lc, tag_token) {
+				p.out.is_ignored = true
+				return p.error_count == 0
+			}
+		} else {
+			syntax_error(p, tag_token, "Lines starting with #+ (file tags) are only allowed before the package line.")
+		}
+	}
 
 	expect_semicolon(p)
 
@@ -1172,6 +1206,7 @@ parse_official :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.L
 		tokens = adapted,
 		curr_token = adapted[0],
 		allow_newline = true,
+		build_ctx = default_build_context(),
 	}
 	ok = parse_file(&p)
 	result.error_count = p.error_count

@@ -299,6 +299,42 @@ S :: struct {
 }
 
 @(test)
+test_file_tags :: proc(t: ^testing.T) {
+	cases := []struct {
+		text:    string,
+		ok:      bool,
+		ignored: bool,
+	}{
+		{"#+build linux\npackage main\n\nmain :: proc() {}\n", true, false},
+		{"#+build linux amd64\npackage main\n\nmain :: proc() {}\n", true, false},
+		{"#+build linux, windows amd64, darwin\npackage main\n", true, false},
+		{"#+build !windows\npackage main\n", true, false},
+		{"#+build windows\npackage main\n", true, true},
+		{"#+ignore\npackage main\n", true, true},
+		{"#+test\npackage main\n", true, true},
+		{"#+private file\n#+feature dynamic-literals\n#+vet !unused\n#+analysis escape\n#+lazy\npackage main\n", true, false},
+		{"#+buildlinux\npackage main\n", false, false},
+		{"#+unknown thing\npackage main\n", false, false},
+		{"#+vet bogus-flag\npackage main\n", false, false},
+		{"#+analysis bogus\npackage main\n", false, false},
+		{"#+feature bogus\npackage main\n", false, false},
+		{"#+build windows linux\npackage main\n", false, true},
+		{"#+build !\npackage main\n", false, false},
+		{"#+build foobar\npackage main\n", false, false},
+	}
+	for c, i in cases {
+		file: source.File
+		diags: diag.List
+		f, ok := parse_text(&file, c.text, &diags)
+		testing.expectf(t, ok == c.ok, "case %d: ok=%v expected %v (%d diagnostics)", i, ok, c.ok, len(diags.items))
+		testing.expectf(t, f.is_ignored == c.ignored, "case %d: ignored=%v expected %v", i, f.is_ignored, c.ignored)
+		destroy_file(&f)
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+}
+
+@(test)
 test_rejects_malformed_files :: proc(t: ^testing.T) {
 	file: source.File
 	defer source.file_destroy(&file)

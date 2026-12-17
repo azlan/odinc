@@ -189,6 +189,12 @@ File :: struct {
 	package_pos:  int,
 	decls:        []^Node,
 	error_count:  int,
+	// File-tag results (official AstFile flags/feature/vet/analysis fields).
+	flags:          File_Flags,
+	vet_flags:      Vet_Flags,
+	analysis_flags: Analysis_Flags,
+	feature_flags:  Feature_Flags,
+	is_ignored:     bool,
 	node_chunks:  [dynamic][]Node,
 	node_cur:     []Node,
 	node_idx:     int,

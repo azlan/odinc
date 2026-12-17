@@ -44,6 +44,12 @@ Parser :: struct {
 	in_when_statement: bool,
 	curr_proc:      ^Node,
 
+	// Small model of the official build context used by `#+` file tags.
+	build_ctx:          Build_Context,
+	// Official parse_file special-cases `package runtime` for the runtime
+	// package; a loader would set this. Standalone file parsing leaves it false.
+	package_is_runtime: bool,
+
 	fix_prev_pos: int,
 	fix_count:    int,
 }
