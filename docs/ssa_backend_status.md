@@ -1,7 +1,7 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.5 complete for the subset lowered by `src/ir/lower.odin` (scalars
-plus 2-word string/slice/any values).
+Status: M8.6 complete for the subset lowered by `src/ir/lower.odin` (scalars
+plus 2-word string/slice/any/complex128 values, their ABI words and returns).
 Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`); the direct emitter stays
 the default backend. The register allocator is selectable with
 `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
@@ -47,7 +47,7 @@ so this rule guarantees an SSA caller never calls a direct-emitted callee
 that might use its context. Direct code may call SSA procedures (the SSA side
 ignores the context register).
 
-F16 arithmetic, bit sets, pairs (string/slice/any/i128), aggregates,
+F16 arithmetic, bit sets, pair arithmetic (i128 add), pair indexing, aggregates,
 defer/or-return, switches, foreign calls, multi-returns and anything else the
 IR lowering does not support fall back today.
 
@@ -73,6 +73,13 @@ the SSA backend; the direct emitter is untouched.
 - **Copy propagation**: union-find over `Copy` results and trivial `Phi`
   results (one distinct incoming value, ignoring self references), then one
   operand rewrite and removal of the dead copies/phis.
+- **Local CSE (M8.6)**: block-local value numbering over pure instructions
+  (keyed by kind, type, sub-opcode, pointer-math payload and operands). Memory
+  operations, allocas, phis and calls are excluded; the duplicate is replaced
+  by its canonical value and dropped.
+- **Store-to-load forwarding (M8.6)**: a load of an address stored to earlier
+  in the same block becomes the stored value, provided no other memory write
+  (store, blit, zero, call) happened in between and the type is not endian.
 - **Dead code elimination**: mark from side-effecting roots (`Store`, `Blit`,
   `Mem_Zero`, `Call`) and terminators, walk operands and phi incoming values,
   sweep unmarked pure instructions. `Alloca`/`Load`/arithmetic are pure.
@@ -83,8 +90,8 @@ the SSA backend; the direct emitter is untouched.
   preds and phi lists first).
 
 The pipeline is fixed: mem2reg once, then at most 3 rounds of
-`const_fold -> copy_prop -> block_cleanup -> dce`, stopping when a round changes
-nothing. `ODINC_IR_VERIFY=1` runs the IR verifier after every pass;
+`const_fold -> copy_prop -> local_cse -> store_forward -> block_cleanup -> dce`,
+stopping when a round changes nothing. `ODINC_IR_VERIFY=1` runs the IR verifier after every pass;
 `ODINC_IR_DUMP=1` prints the textual IR after every pass. `-show-timings`
 reports the totals on a second `ssa passes:` line.
 
@@ -149,11 +156,17 @@ one location each (`M_Alloc.segs`, `seg_head`):
   `Proc_Addr` re-emit the definition into their new register instead of
   reloading the slot. Spill slots are still reused across non-overlapping
   segments (8/16 bytes).
-- **Loop-carried values are never split.** A value live at the target of a
-  back edge (or extended backwards because it is live-in to a block before its
-  definition in layout order) flows around the loop; splitting it would leave
-  the next iteration reading a clobbered register. This is a deliberate safety
-  restriction and the main limit of the current splitter.
+- **Splits respect the back edge.** A value live at a loop header is never
+  split *inside* that loop: after the back edge the next iteration reads
+  positions before the split point, which would map to the head's clobbered
+  register. Loop ranges come from the liveness back edges; splitting at or
+  before the header, or after the latch, stays allowed (the whole loop remains
+  in one part). A value defined inside the loop body is redefined every
+  iteration and can split anywhere.
+- **Boundary moves are one parallel copy.** All location changes starting at
+  one instruction are resolved together, so a reload cannot clobber a register
+  another reload still reads; rematerializations run after the moves that read
+  their destination.
 - Stats: `-show-timings` reports `N split(s), M remat use(s)`.
 
 ### 2-word values (M8.5)
@@ -162,15 +175,16 @@ one location each (`M_Alloc.segs`, `seg_head`):
 one MIR instruction per word so a pair vreg keeps a single interval with two
 registers (or a 16-byte slot), which is exercised end to end.
 
-- Covered: `string`/`[]T`/`any` parameters (GP words or stack), pair locals
-  (`Alloca`/`Load`/`Store`), pair copies and phi edges (one parallel-move
-  group per copy), `len()` (`Pair_Hi`), zero constants, prologue moves for
-  pair parameters, 16-byte pair spill slots, and word-wise call arguments when
-  the call is made from direct-emitted code.
-- Not covered yet (the procedure falls back to the direct emitter): 2-word
-  returns, 2-word call arguments *inside* SSA code, `complex128` (Pair_Float),
-  arithmetic/comparison/bitcast/index of a 2-word value, and string
-  concatenation or equality (runtime helpers).
+- Covered: `string`/`[]T`/`any`/`complex128` parameters (register words from
+  `word_is_float`/`word_reg`, or stack), pair locals (`Alloca`/`Load`/`Store`),
+  pair copies and phi edges (one parallel-move group per copy), `len()`
+  (`Pair_Hi`), zero constants, prologue moves for pair parameters, 16-byte pair
+  spill slots, 2-word returns (`rax:rdx` or `xmm0:xmm1`), 2-word call arguments
+  and results inside SSA code, pair bitcast between equal classes, and
+  word-wise bitwise operations.
+- Not covered yet (the procedure falls back to the direct emitter): pair
+  arithmetic that needs carries (`i128` add/sub), 2-word comparisons and
+  indexing, and string concatenation or equality (runtime helpers).
 
 ### Machine verifier (M8.5)
 
@@ -230,6 +244,48 @@ as `folded reload(s)`.
   77 ms, SSA+spill 104 ms. Linear scan recovers roughly a quarter to a third
   of the all-spilled overhead and beats the direct emitter here; these are
   not gates.
+
+### M8.6 evidence
+
+- **Differential**: the 26 interpreter cases plus 11 pair programs (pair
+  parameters, locals, copies, a pair crossing a call, a pair carried around a
+  loop, call pressure spilling a pair to a 16-byte slot, two pair parameters,
+  2-word return + 2-word call argument chains, `complex128` parameters and
+  returns) agree across `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the
+  direct emitter, with `ODINC_SSA_VERIFY=1` on.
+- **Fuzzing**: 320 randomly generated programs (three seeds, including the
+  new passes and CSE'd IR) agree with the direct emitter under both
+  allocators: 0 disagreements.
+- **Full e2e under SSA with the verifier**: 507 passed, 4 failed - the three
+  incremental-daemon tests (the daemon is intentionally bypassed for SSA) and
+  the load-flaky bst timing gate.
+- **Self-host**: odinc compiles itself with `-backend:ssa` (56 procs SSA,
+  2658 fallback, 28 peepholes) and the resulting compiler builds and runs
+  programs correctly (validated by running the `src/ir` differential corpus
+  with `ODINC_BIN` pointing at it).
+- **Pass measurements** on the self-host build: 222 local CSEs and 5
+  forwarded loads over the SSA-emitted procedures (1436 allocas promoted, 957
+  copy/phi unifications). The CSE key bug that first miscompiled the self-host
+  build (pointer math payloads) is fixed and pinned by a unit test.
+- **Reference allocator**: parallel-move groups are now resolved before slot
+  assignment; the all-spilled reference was emitting read-after-write groups
+  in program order and `-ssa-regalloc:spill` was wrong on loop-carried phi
+  swaps. It is now correct (and no longer byte-identical to M8.2 for such
+  groups: the old output was the bug).
+
+Retired user instructions (`perf stat -e instructions:u`) at M8.6, after
+main's inliner landed (so not directly comparable with the M8.5 table):
+
+| program | SSA linear | SSA spill | direct emitter |
+|---|---|---|---|
+| fib(30) | 86.2M | 90.2M | 90.2M |
+| call-heavy loop | 560M | 740M | 920M |
+| 20-value loop body | 410M | 670M | 732M |
+| 20-value straight line | 194 | 233 | 273 |
+
+Wall time (best of 7, shared machine under load): fib(30) 18 ms SSA
+(26 ms spill) vs 30 ms direct, call-heavy loop 54 ms (104 ms) vs 115 ms,
+20-value loop body 38 ms (86 ms) vs 76 ms.
 
 ### M8.5 evidence
 
@@ -302,13 +358,14 @@ existing linear scan.
 
 ## Known gaps / next
 
-1. Splitting around loop-carried values (needs per-range locations that respect
-   the back edge, e.g. extending the tail to the loop head) - today they are
-   never split.
-2. 2-word returns and 2-word call arguments inside SSA code; `Pair_Float`
-   (`complex128`) and pair arithmetic/bitcast/index.
-3. Fixed-register constraints for div/shift/setcc chains: today the encoder's
-   scratch registers are simply reserved, which costs a few registers but
-   needs no constraint machinery.
-4. More peepholes with measurements: store-to-load forwarding, local CSE, GVN,
-   LICM only behind benchmarks; the current list is deliberately minimal.
+1. Fixed-register constraints for div/shift/setcc chains: the encoder's scratch
+   registers are still reserved outright (9 of 14 GP registers allocatable).
+   Real fixed intervals plus an audited encoder would recover them; it is the
+   largest remaining allocator item.
+2. Splitting inside loops for values that are loop-carried needs per-range
+   locations that keep the header location alive across the back edge (a
+   restore move at the latch); today such splits are rejected.
+3. Pair arithmetic with carries (`i128`/`u128` add/sub), 2-word comparisons and
+   indexing; `Pair_Float` memory operations beyond load/store of 16 bytes.
+4. GVN, LICM or other global passes only behind measurements; the current
+   list is deliberately minimal.
