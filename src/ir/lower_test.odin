@@ -857,6 +857,29 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		"pair_i128_arith",
+		`package main
+wide :: proc(a: i128, b: i128) -> i128 {
+	c := a + b
+	d := c - b
+	e := d & 0xffff_ffff
+	f := e | 1
+	return f
+}
+eq :: proc(a, b: i128) -> bool {
+	return a == b
+}
+main :: proc() -> int {
+	x: i128 = 1000
+	y: i128 = 234
+	r := wide(x, y)
+	if eq(r, r) && !eq(r, x) {
+		return int(r) & 0x7f
+	}
+	return 0
+}`,
+	},
+	{
 		"pair_complex128",
 		`package main
 identc :: #force_no_inline proc(a: complex128) -> complex128 {

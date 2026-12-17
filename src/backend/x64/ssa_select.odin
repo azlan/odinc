@@ -334,8 +334,12 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			sel_un(s, inst, .Mov)
 		}
 
-	case .Add:   sel_bin(s, inst, .Add)
-	case .Sub:   sel_bin(s, inst, .Sub)
+	case .Add, .Sub:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
+			sel_pair_addsub(s, inst)
+			return
+		}
+		sel_bin(s, inst, inst.kind == .Add ? .Add : .Sub)
 	case .Mul:   sel_bin(s, inst, .IMul)
 	case .And, .Or, .Xor:
 		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
@@ -372,7 +376,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 
 	case .ICmp:
 		if sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
-			sel_fail(s, "comparison of a 2-word value")
+			sel_pair_icmp(s, inst)
 			return
 		}
 		if !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
@@ -470,6 +474,16 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			op = .Bitcast_Float_Int
 		}
 		m_emit(s.mir, M_Instr{op = op, type = inst.type, type2 = src_type, dst = m_vreg(v), a = m_vreg(a)})
+
+	case .Make_Pair:
+		v := sel_vreg(s, inst.result)
+		lo := sel_vreg(s, args[0])
+		hi := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg_word(v, 0), a = m_vreg(lo)})
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg_word(v, 1), a = m_vreg(hi)})
 
 	case .Pair_Lo, .Pair_Hi:
 		v := sel_vreg(s, inst.result)
@@ -955,6 +969,53 @@ sel_pair_mov :: proc(s: ^Sel, dst, src: ir.Value_ID) {
 	for w in 0 ..< 2 {
 		m_emit(s.mir, M_Instr{op = .Mov, type = type_id, dst = m_vreg_word(d, w), a = m_vreg_word(x, w), par = par})
 	}
+}
+
+// sel_pair_addsub legalizes a 2-word add/sub into a low-word Add/Sub (which
+// sets the carry/borrow) and a high-word Adc/Sbb. Nothing between the two may
+// write flags: the rewrite only inserts mov/lea, which do not.
+@(private)
+sel_pair_addsub :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	b := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	is_add := inst.kind == .Add
+	m_emit(s.mir, M_Instr{op = is_add ? .Add : .Sub, type = types.INT, dst = m_vreg_word(v, 0), a = m_vreg_word(a, 0), b = m_vreg_word(b, 0)})
+	m_emit(s.mir, M_Instr{op = is_add ? .Adc : .Sbb, type = types.INT, dst = m_vreg_word(v, 1), a = m_vreg_word(a, 1), b = m_vreg_word(b, 1)})
+}
+
+// sel_pair_icmp legalizes equality of 2-word values word by word: both words
+// must match (Eq) or either may differ (Ne). Ordered comparisons need a
+// high-word-first branch and fall back.
+@(private)
+sel_pair_icmp :: proc(s: ^Sel, inst: ^ir.Inst) {
+	pred := ir.Cmp_Pred(inst.op)
+	if pred != .Eq && pred != .Ne {
+		sel_fail(s, "ordered comparison of a 2-word value")
+		return
+	}
+	// The legalized sequence ends with and/or, which clobbers the compare
+	// flags: the branch must test the materialized boolean.
+	s.fused[int(inst.result)] = false
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	b := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	e0 := m_new_vreg(s.mir, .Int, types.BOOL)
+	e1 := m_new_vreg(s.mir, .Int, types.BOOL)
+	wp := pred == .Eq ? ir.Cmp_Pred.Eq : ir.Cmp_Pred.Ne
+	m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg_word(a, 0), b = m_vreg_word(b, 0)})
+	m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(e0), op2 = u8(wp)})
+	m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg_word(a, 1), b = m_vreg_word(b, 1)})
+	m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(e1), op2 = u8(wp)})
+	m_emit(s.mir, M_Instr{op = pred == .Eq ? .And : .Or, type = types.BOOL, dst = m_vreg(v), a = m_vreg(e0), b = m_vreg(e1)})
 }
 
 // sel_pair_bin applies a word-wise binary operation (bitwise) to both words.

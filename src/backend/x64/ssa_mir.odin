@@ -56,8 +56,9 @@ M_Op :: enum u8 {
 	Lea,     // dst = a + imm
 	Alloca,  // dst = frame address of the object; size/align; imm set by regalloc
 
-	// Integer ALU.
-	Add, Sub, IMul, Div, Rem, And, Or, Xor, Shl, Shr, Sar, Neg, Not,
+	// Integer ALU. Adc/Sbb consume the carry/borrow of the preceding Add/Sub
+	// (nothing between them may write flags): the high word of a 2-word add.
+	Add, Sub, Adc, Sbb, IMul, Div, Rem, And, Or, Xor, Shl, Shr, Sar, Neg, Not,
 	Elem_Ptr, // dst = a + b*size + align
 
 	// Float ALU.
@@ -190,6 +191,8 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Alloca: return "alloca"
 	case .Add: return "add"
 	case .Sub: return "sub"
+	case .Adc: return "adc"
+	case .Sbb: return "sbb"
 	case .IMul: return "imul"
 	case .Div: return "div"
 	case .Rem: return "rem"

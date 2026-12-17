@@ -423,6 +423,12 @@ copy_value :: proc(b: ^Builder, x: Value_ID) -> Value_ID {
 	return unary(b, .Copy, b.fn.values[int(x)].type, x)
 }
 
+// make_pair builds a 2-word value from its low and high words.
+make_pair :: proc(b: ^Builder, type: types.ID, lo, hi: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{lo, hi})
+	return append_inst(b, Inst{kind = .Make_Pair, type = type, args_start = start, args_len = n})
+}
+
 // pair_lo / pair_hi extract one machine word of a 2-word value.
 pair_lo :: proc(b: ^Builder, type: types.ID, x: Value_ID) -> Value_ID {
 	return unary(b, .Pair_Lo, type, x)

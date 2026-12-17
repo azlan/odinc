@@ -309,7 +309,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
-	case .Add, .Sub, .IMul, .And, .Or, .Xor:
+	case .Add, .Sub, .Adc, .Sbb, .IMul, .And, .Or, .Xor:
 		if inst.dst.kind == .GP {
 			gp = mgp(.RCX) // accumulator is the destination
 		} else {
@@ -518,7 +518,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			enc_store_gp(s, inst.dst, .RAX)
 		}
 
-	case .Add, .Sub, .And, .Or, .Xor, .IMul:
+	case .Add, .Sub, .Adc, .Sbb, .And, .Or, .Xor, .IMul:
 		// Accumulate directly in the destination register when it is one
 		// (2-address form), and fold a spilled second operand into the
 		// instruction's memory form instead of reloading it into rcx.
@@ -527,8 +527,8 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		if have_acc {
 			acc = Reg(u8(inst.dst.id))
 		}
-		commutative := inst.op != .Sub
-		fold := inst.b.kind == .Frame
+		commutative := inst.op != .Sub && inst.op != .Sbb
+		fold := inst.b.kind == .Frame && inst.op != .Adc && inst.op != .Sbb
 		swapped := false
 		if !fold && commutative && inst.a.kind == .Frame {
 			// The first operand is spilled: compute b into the accumulator and
@@ -564,6 +564,8 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			#partial switch inst.op {
 			case .Add:  add_r64_r64(e, acc, .RCX)
 			case .Sub:  sub_r64_r64(e, acc, .RCX)
+			case .Adc:  adc_r64_r64(e, acc, .RCX)
+			case .Sbb:  sbb_r64_r64(e, acc, .RCX)
 			case .And:  and_r64_r64(e, acc, .RCX)
 			case .Or:   or_r64_r64(e, acc, .RCX)
 			case .Xor:  xor_r64_r64(e, acc, .RCX)

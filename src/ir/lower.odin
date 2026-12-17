@@ -551,6 +551,12 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	#partial switch e.kind {
 	case .Int_Literal:
+		if value_class(l.tt, e.type) == .Pair_Int {
+			// 2-word literal: low word plus the high word sema computed.
+			lo := const_int(&l.b, types.U64, e.int_value)
+			hi := const_int(&l.b, types.U64, e.int_hi)
+			return make_pair(&l.b, e.type, lo, hi)
+		}
 		if e.int_wide {
 			lower_fail(l, "128-bit integer literal")
 			return INVALID_VALUE
@@ -1049,6 +1055,26 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	src := e.left.type
 	dst := e.type
 	if src == dst {
+		return x
+	}
+	sc := value_class(l.tt, src)
+	dc := value_class(l.tt, dst)
+	if sc == .Pair_Int && dc == .Int {
+		// 128 -> 64 bits: the low word.
+		return pair_lo(&l.b, dst, x)
+	}
+	if sc == .Int && dc == .Pair_Int {
+		// 64 -> 128 bits: sign- or zero-extend the high word.
+		hi: Value_ID
+		if types.is_signed_integer(l.tt, src) {
+			shift := const_int(&l.b, src, 63)
+			hi = binary(&l.b, .Sar, src, x, shift)
+		} else {
+			hi = const_int(&l.b, src, 0)
+		}
+		return make_pair(&l.b, dst, x, hi)
+	}
+	if sc == .Pair_Int && dc == .Pair_Int {
 		return x
 	}
 	sk := types.kind_of(l.tt, src)
