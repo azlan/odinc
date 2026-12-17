@@ -13095,10 +13095,11 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			for i in 0 ..< wi.array_len {
 				cp := new_expr(c)
 				cp^ = expr^
-				if cp.type != wi.elem && cp.kind != .Int_Literal && cp.kind != .Float_Literal && cp.kind != .Bool_Literal {
-					coerce_expr(c, cp, wi.elem)
+				if cp.type != wi.elem {
+					if !coerce_expr(c, cp, wi.elem) {
+						return false
+					}
 				}
-				cp.type = wi.elem if cp.kind == .Int_Literal || cp.kind == .Float_Literal || cp.kind == .Bool_Literal else cp.type
 				lanes[i] = cp
 			}
 			saved := expr^
