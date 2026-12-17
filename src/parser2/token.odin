@@ -1,164 +1,27 @@
-// EXPERIMENTAL: token adapter for the official-parser port.
+// EXPERIMENTAL: official-shaped token glue for the parser2 port.
 //
-// The official Odin parser (src/parser.cpp in the reference compiler) works on
-// a token stream that differs from ours in three important ways:
+// The official Odin parser (src/parser.cpp in the reference compiler) consumes
+// a token stream that differs from the production lexer's:
 //
 //   1. newlines become `Token_Semicolon` tokens (text "\n"),
 //   2. comments and `#+` file tags are real tokens,
 //   3. there is a single flat TokenKind enum with ~120 entries.
 //
-// Rather than changing our lexer (which the default pipeline depends on), this
-// package adapts `[]lexer.Token` into the official token stream shape. The
-// adapter is intentionally a one-way, allocation-local layer: it is thrown
-// away after parsing.
+// src/lexer2 now produces exactly that stream (the default parser2 path), and
+// this file aliases its token types for the ported parser. `adapt_tokens`, the
+// old converter from []lexer.Token, is kept as a reference/fallback
+// (-parser2-lexer:legacy).
 package parser2
 
 import "../lexer"
+import "../lexer2"
 import "../source"
 
-// TokenKind mirrors the official tokenizer's TokenKind list (src/tokenizer.cpp
-// TOKEN_KINDS) so the ported parser code can be compared line-by-line with the
-// C++ original. Range markers (_LiteralBegin, _OperatorBegin, ...) are kept
-// because the official parser uses gb_is_between on them.
-Kind :: enum u8 {
-	Token_Invalid,
-	Token_EOF,
-	Token_Comment,
-	Token_FileTag,
-
-	Token__LiteralBegin,
-	Token_Ident,
-	Token_Integer,
-	Token_Float,
-	Token_Imag,
-	Token_Rune,
-	Token_String,
-	Token__LiteralEnd,
-
-	Token__OperatorBegin,
-	Token_Eq,
-	Token_Not,
-	Token_Hash,
-	Token_At,
-	Token_Dollar,
-	Token_Pointer,
-	Token_Question,
-	Token_Add,
-	Token_Sub,
-	Token_Mul,
-	Token_Quo,
-	Token_Mod,
-	Token_ModMod,
-	Token_And,
-	Token_Or,
-	Token_Xor,
-	Token_AndNot,
-	Token_Shl,
-	Token_Shr,
-	Token_CmpAnd,
-	Token_CmpOr,
-	Token_MulMul,
-
-	Token__AssignOpBegin,
-	Token_AddEq,
-	Token_SubEq,
-	Token_MulEq,
-	Token_QuoEq,
-	Token_ModEq,
-	Token_ModModEq,
-	Token_AndEq,
-	Token_OrEq,
-	Token_XorEq,
-	Token_AndNotEq,
-	Token_ShlEq,
-	Token_ShrEq,
-	Token_CmpAndEq,
-	Token_CmpOrEq,
-	Token__AssignOpEnd,
-
-	Token_Increment,
-	Token_Decrement,
-	Token_ArrowRight,
-	Token_Uninit,
-
-	Token__ComparisonBegin,
-	Token_CmpEq,
-	Token_NotEq,
-	Token_Lt,
-	Token_Gt,
-	Token_LtEq,
-	Token_GtEq,
-	Token__ComparisonEnd,
-
-	Token_OpenParen,
-	Token_CloseParen,
-	Token_OpenBracket,
-	Token_CloseBracket,
-	Token_OpenBrace,
-	Token_CloseBrace,
-	Token_Colon,
-	Token_Semicolon,
-	Token_Period,
-	Token_Comma,
-	Token_Ellipsis,
-	Token_RangeFull,
-	Token_RangeHalf,
-	Token_BackSlash,
-	Token__OperatorEnd,
-
-	Token__KeywordBegin,
-	Token_import,
-	Token_foreign,
-	Token_package,
-	Token_typeid,
-	Token_when,
-	Token_where,
-	Token_if,
-	Token_else,
-	Token_for,
-	Token_switch,
-	Token_in,
-	Token_not_in,
-	Token_do,
-	Token_case,
-	Token_break,
-	Token_continue,
-	Token_fallthrough,
-	Token_defer,
-	Token_return,
-	Token_proc,
-	Token_struct,
-	Token_union,
-	Token_enum,
-	Token_bit_set,
-	Token_bit_field,
-	Token_map,
-	Token_dynamic,
-	Token_auto_cast,
-	Token_cast,
-	Token_transmute,
-	Token_distinct,
-	Token_using,
-	Token_context,
-	Token_or_else,
-	Token_or_return,
-	Token_or_break,
-	Token_or_continue,
-	Token_asm,
-	Token_matrix,
-	Token__KeywordEnd,
-	Token_Count,
-}
-
-// Token is the official Token shape reduced to what the parser reads:
-// kind, source text, and position (byte offset + line).
-Token :: struct {
-	kind: Kind,
-	text: string,
-	pos:  int,
-	end:  int,
-	line: int,
-}
+// Kind and Token are the official tokenizer shape, now produced directly by
+// lexer2. The adapter below is kept as a reference/fallback for the old
+// lexer-based path (`-parser2-lexer:legacy`).
+Kind  :: lexer2.Token_Kind
+Token :: lexer2.Token
 
 is_between :: #force_inline proc(x: Kind, lo: Kind, hi: Kind) -> bool {
 	return u8(x) > u8(lo) && u8(x) < u8(hi)
@@ -584,7 +447,12 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 
 	out := make([dynamic]Token, 0, len(raw) + len(raw) / 8 + 8)
 	for t, idx in raw {
-		append(&out, t)
+		// Emit the official start line (lexer.Token.line is the end line for
+		// multi-line tokens); semicolon insertion below still uses the end
+		// line, which is where the newline actually is.
+		out_tok := t
+		out_tok.line = start_lines[idx]
+		append(&out, out_tok)
 		has_next := idx + 1 < len(raw)
 		next_line := 0
 		next_is_eof := false

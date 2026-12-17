@@ -9,6 +9,7 @@ import src "../source"
 import arena "../arena"
 import "../diag"
 import "../lexer"
+import "../lexer2"
 import "../parser"
 import "../parser2"
 import "../ast"
@@ -28,9 +29,18 @@ Parser_Choice :: enum u8 {
 
 parser_choice: Parser_Choice = .Production
 
+// parser2_legacy_lexer selects the retired adapter over the production
+// lexer for parser2 instead of the lexer2 token stream (reference/fallback).
+parser2_legacy_lexer: bool
+
 set_parser_choice :: proc(choice: Parser_Choice) {
 	parser_choice = choice
 	packages.parser2_enabled = choice == .Parser2
+}
+
+set_parser2_legacy_lexer :: proc(legacy: bool) {
+	parser2_legacy_lexer = legacy
+	packages.parser2_legacy_lexer = legacy
 }
 
 parser_choice_name :: proc() -> string {
@@ -42,11 +52,30 @@ parse_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.Lis
 	if parser_choice != .Parser2 {
 		return parser.parse(file, tokens, diags)
 	}
-	p2file, p2ok := parser2.parse_official(file, tokens, diags)
+	if parser2_legacy_lexer {
+		// Reference/fallback: the retired adapter over the production lexer.
+		p2file, p2ok := parser2.parse_official_adapted(file, tokens, diags)
+		if !p2ok {
+			parser2.destroy_file(&p2file)
+			return nil, false
+		}
+		return lower_main_file(file, tokens, diags, &p2file)
+	}
+	// parser2 consumes the official-shaped lexer2 stream directly (comments
+	// and newline semicolons included); `tokens` is still needed by lowering
+	// for literal values.
+	l2tokens := lexer2.lex_all(file, diags)
+	defer delete(l2tokens)
+	p2file, p2ok := parser2.parse_official(file, l2tokens, diags)
 	if !p2ok {
 		parser2.destroy_file(&p2file)
 		return nil, false
 	}
+	return lower_main_file(file, tokens, diags, &p2file)
+}
+
+@(private)
+lower_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.List, p2file: ^parser2.File) -> (^ast.File, bool) {
 	// The production parser registers this file's top-level names for
 	// #defined() while parsing the main file; parser2's lowering needs the
 	// same environment.
@@ -65,8 +94,8 @@ parse_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.Lis
 	delete(tnames)
 	delete(vnames)
 	delete(imports)
-	result, ok := parser2.lower_file(&p2file, file, diags, tokens, defined_names, 0, type_names, value_names)
-	parser2.destroy_file(&p2file)
+	result, ok := parser2.lower_file(p2file, file, diags, tokens, defined_names, 0, type_names, value_names)
+	parser2.destroy_file(p2file)
 	return result, ok
 }
 

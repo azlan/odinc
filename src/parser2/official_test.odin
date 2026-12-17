@@ -12,6 +12,7 @@ import "core:testing"
 import "../ast"
 import "../diag"
 import "../lexer"
+import "../lexer2"
 import "../source"
 import our_parser "../parser"
 
@@ -22,7 +23,7 @@ BST_SOURCE :: #load("../../tests/src/bst.odin")
 @(private)
 parse_text :: proc(file: ^source.File, text: string, diags: ^diag.List) -> (File, bool) {
 	source.file_init(file, "test.odin", text)
-	tokens := lexer.lex_all(file, diags)
+	tokens := lexer2.lex_all(file, diags)
 	defer delete(tokens)
 	if len(diags.items) != 0 {
 		return File{}, false
@@ -87,6 +88,27 @@ test_parse_bst_file :: proc(t: ^testing.T) {
 	testing.expect_value(t, imports, 2)
 	testing.expect_value(t, structs, 2)
 	testing.expect_value(t, procs, 11)
+}
+
+@(test)
+test_adapter_fallback_parses :: proc(t: ^testing.T) {
+	// The retired adapter path stays available (-parser2-lexer:legacy); keep it
+	// honest against the same file as the lexer2 path.
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	source.file_init(&file, "test.odin", string(BST_SOURCE))
+	tokens := lexer.lex_all(&file, &diags)
+	defer delete(tokens)
+	testing.expect_value(t, len(diags.items), 0)
+
+	f, ok := parse_official_adapted(&file, tokens, &diags)
+	defer destroy_file(&f)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.package_name, "main")
+	testing.expect_value(t, len(f.decls), 15)
 }
 
 @(test)

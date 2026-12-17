@@ -20,6 +20,7 @@ import "core:os"
 import "../../src/ast"
 import "../../src/diag"
 import "../../src/lexer"
+import "../../src/lexer2"
 import "../../src/parser"
 import "../../src/parser2"
 import "../../src/source"
@@ -94,7 +95,9 @@ run_file :: proc(mode: string, path: string) {
 			ast.destroy_file(f)
 		}
 	case "lower":
-		f2, p2_ok := parser2.parse_official(&file, tokens, &diags)
+		l2tokens := lexer2.lex_all(&file, &diags)
+		defer delete(l2tokens)
+		f2, p2_ok := parser2.parse_official(&file, l2tokens, &diags)
 		ok = p2_ok
 		msg = first_diag(&file, &diags)
 		if p2_ok && f2.is_ignored {
@@ -122,7 +125,15 @@ run_file :: proc(mode: string, path: string) {
 		}
 		parser2.destroy_file(&f2)
 	case "parser2":
-		f, p2_ok := parser2.parse_official(&file, tokens, &diags)
+		l2tokens := lexer2.lex_all(&file, &diags)
+		defer delete(l2tokens)
+		f, p2_ok := parser2.parse_official(&file, l2tokens, &diags)
+		ok = p2_ok
+		msg = first_diag(&file, &diags)
+		parser2.destroy_file(&f)
+	case "parser2-adapter":
+		// Reference/fallback: the retired adapter over the production lexer.
+		f, p2_ok := parser2.parse_official_adapted(&file, tokens, &diags)
 		ok = p2_ok
 		msg = first_diag(&file, &diags)
 		parser2.destroy_file(&f)
@@ -148,7 +159,7 @@ main :: proc() {
 		os.exit(2)
 	}
 	mode := args[1]
-	if mode != "parser2" && mode != "production" && mode != "lower" && mode != "ast" {
+	if mode != "parser2" && mode != "parser2-adapter" && mode != "production" && mode != "lower" && mode != "ast" {
 		fmt.eprintfln("parser2_diff: unknown mode '%s'", mode)
 		os.exit(2)
 	}

@@ -117,8 +117,23 @@ advance_token :: proc(p: ^Parser) -> Token {
 	p.prev_token = prev
 
 	ok := next_token0(p)
-	if ok && ignore_newlines(p) && token_is_newline(p.curr_token) {
-		advance_token(p)
+	if ok {
+		#partial switch p.curr_token.kind {
+		case .Token_Comment:
+			// The official parser groups and records comments here
+			// (consume_comment_groups); our AST has no comment fields yet, so
+			// consume them like it does and keep only the token position.
+			for p.curr_token.kind == .Token_Comment {
+				next_token0(p)
+			}
+			if p.curr_token.kind == .Token_Semicolon && ignore_newlines(p) && p.curr_token.text == "\n" {
+				advance_token(p)
+			}
+		case .Token_Semicolon:
+			if ignore_newlines(p) && p.curr_token.text == "\n" {
+				advance_token(p)
+			}
+		}
 	}
 	return prev
 }

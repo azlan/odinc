@@ -10,6 +10,7 @@ import "core:time"
 import "../ast"
 import "../diag"
 import "../lexer"
+import "../lexer2"
 import "../parser"
 import "../parser2"
 import arena "../arena"
@@ -1678,6 +1679,10 @@ nested_seed_for_path :: proc(path: string, file_index: int) -> int {
 // process. Set by the driver from the CLI flag or ODINC_PARSER.
 parser2_enabled: bool
 
+// parser2_legacy_lexer makes parser2 use the retired adapter over the
+// production lexer instead of lexer2 (reference/fallback path).
+parser2_legacy_lexer: bool
+
 parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	pf := &pkg.pending[fi]
 	loc := pf.loc
@@ -1687,7 +1692,15 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	pf.lex_ok = len(pf.diags.items) == 0
 	if pf.lex_ok {
 		if parser2_enabled {
-			p2file, p2ok := parser2.parse_official(&src, tokens, &pf.diags)
+			p2file: parser2.File
+			p2ok: bool
+			if parser2_legacy_lexer {
+				p2file, p2ok = parser2.parse_official_adapted(&src, tokens, &pf.diags)
+			} else {
+				l2tokens := lexer2.lex_all(&src, &pf.diags)
+				p2file, p2ok = parser2.parse_official(&src, l2tokens, &pf.diags)
+				delete(l2tokens)
+			}
 			if p2ok {
 				pf.parsed, pf.parse_ok = parser2.lower_file(&p2file, &src, &pf.diags, tokens, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
 			}

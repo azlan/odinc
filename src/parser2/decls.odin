@@ -5,6 +5,7 @@ package parser2
 
 import "../diag"
 import "../lexer"
+import "../lexer2"
 import "../source"
 import "core:strings"
 
@@ -1118,8 +1119,13 @@ parse_file :: proc(p: ^Parser) -> bool {
 	// Skip comments/file tags before the package declaration.
 	first_invalid_token: Token
 	first_invalid_token_set := false
+	tags := make([dynamic]Token, 0, 8)
+	defer delete(tags)
 	for p.curr_token.kind != .Token_package && p.curr_token.kind != .Token_EOF {
-		if p.curr_token.kind == .Token_FileTag {
+		if p.curr_token.kind == .Token_Comment {
+			advance_token(p)
+		} else if p.curr_token.kind == .Token_FileTag {
+			append(&tags, p.curr_token)
 			advance_token(p)
 		} else {
 			if !first_invalid_token_set {
@@ -1160,28 +1166,18 @@ parse_file :: proc(p: ^Parser) -> bool {
 	p.out.package_name = package_name.text
 	p.out.package_pos = package_token.pos
 
-	// File tags are consumed as trivia by the lexer, which records them on the
-	// source file; replay them here in order (official parse_file processes the
-	// collected FileTag tokens after the package name).
-	last_tag_pos := -1
-	for tag in p.file.file_tags {
-		if tag.pos == last_tag_pos {
-			continue
+	// File tags are processed after the package declaration, like the official
+	// parser (they were collected from the token stream above; with the
+	// production lexer they arrive through the adapter as FileTag tokens too).
+	for tag_token in tags {
+		text := tag_token.text
+		if len(text) >= 2 && text[0] == '#' && text[1] == '+' {
+			text = text[2:]
 		}
-		last_tag_pos = tag.pos
-		tag_token := Token{kind = .Token_FileTag, text = tag.text, pos = tag.pos, end = tag.pos + len(tag.text), line = tag.line}
-		if tag.pos < package_token.pos {
-			text := tag.text
-			if len(text) >= 2 && text[0] == '#' && text[1] == '+' {
-				text = text[2:]
-			}
-			lc := tag_trim(text)
-			if !parse_file_tag(p, lc, tag_token) {
-				p.out.is_ignored = true
-				return p.error_count == 0
-			}
-		} else {
-			syntax_error(p, tag_token, "Lines starting with #+ (file tags) are only allowed before the package line.")
+		lc := tag_trim(text)
+		if !parse_file_tag(p, lc, tag_token) {
+			p.out.is_ignored = true
+			return p.error_count == 0
 		}
 	}
 
@@ -1213,12 +1209,27 @@ parse_file :: proc(p: ^Parser) -> bool {
 // parse_official is the experimental entry point. It mirrors the official
 // compiler's parse_file phase (parser.cpp) but is independent from our
 // production parser and is not used by the default pipeline.
-parse_official :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (result: File, ok: bool) {
-	result = File{}
+//
+// `tokens` is the official-shaped stream produced by lexer2 (comments, file
+// tags and newline semicolons included).
+parse_official :: proc(file: ^source.File, tokens: []lexer2.Token, diags: ^diag.List) -> (result: File, ok: bool) {
+	return parse_official_token_stream(file, tokens, diags)
+}
+
+// parse_official_adapted is the legacy path: adapt the production lexer's
+// token stream to the official shape first. Kept as a reference/fallback
+// while parser2 is experimental (see -parser2-lexer:legacy).
+parse_official_adapted :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (result: File, ok: bool) {
 	adapted := adapt_tokens(file, tokens)
 	defer delete(adapted)
+	return parse_official_token_stream(file, adapted, diags)
+}
 
-	if len(adapted) == 0 {
+@(private)
+parse_official_token_stream :: proc(file: ^source.File, tokens: []Token, diags: ^diag.List) -> (result: File, ok: bool) {
+	result = File{}
+
+	if len(tokens) == 0 {
 		return result, false
 	}
 
@@ -1226,8 +1237,8 @@ parse_official :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.L
 		file = file,
 		out = &result,
 		diags = diags,
-		tokens = adapted,
-		curr_token = adapted[0],
+		tokens = tokens,
+		curr_token = tokens[0],
 		allow_newline = true,
 		build_ctx = default_build_context(),
 		// The official parser knows the runtime package by its Package kind;

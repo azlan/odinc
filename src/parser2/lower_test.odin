@@ -6,6 +6,7 @@ import "core:testing"
 import "../ast"
 import "../diag"
 import "../lexer"
+import "../lexer2"
 import "../source"
 
 @(private)
@@ -19,7 +20,9 @@ lower_text :: proc(t: ^testing.T, text: string) -> (^ast.File, bool) {
 	if !testing.expect_value(t, len(diags.items), 0) {
 		return nil, false
 	}
-	p2, ok := parse_official(&file, tokens, &diags)
+	l2tokens := lexer2.lex_all(&file, &diags)
+	defer delete(l2tokens)
+	p2, ok := parse_official(&file, l2tokens, &diags)
 	defer destroy_file(&p2)
 	if !testing.expect(t, ok) {
 		for item in diags.items {

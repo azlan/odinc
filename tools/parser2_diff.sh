@@ -153,7 +153,7 @@ source_fingerprint() {
 		xargs -r stat -c '%n %s %Y' | sha256sum | cut -d' ' -f1
 }
 COMMON_PARSER_SOURCES=(
-	"$ROOT/src/lexer" "$ROOT/src/ast" "$ROOT/src/source" "$ROOT/src/diag"
+	"$ROOT/src/lexer" "$ROOT/src/lexer2" "$ROOT/src/ast" "$ROOT/src/source" "$ROOT/src/diag"
 	"$ROOT/tools/parser2_diff/main.odin"
 )
 FP_P2=$(source_fingerprint "${COMMON_PARSER_SOURCES[@]}" "$ROOT/src/parser2")
