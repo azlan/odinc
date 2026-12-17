@@ -221,13 +221,13 @@ new_node :: proc(f: ^File, kind: Node_Kind, begin: int) -> ^Node {
 	return n
 }
 
-// finish_list copies a temporary dynamic list into the file arena so the
-// resulting slice outlives the parser's scratch arrays.
+// finish_list hands the temporary list's backing memory to the file so the
+// resulting slice outlives the parser's scratch variables (no copy); the
+// file frees it at destroy_file.
 finish_list :: proc(f: ^File, tmp: ^[dynamic]^Node) -> []^Node {
-	result := make([]^Node, len(tmp^))
-	copy(result, tmp[:])
-	delete(tmp^)
+	result := tmp^[:]
 	append(&f.list_arrays, result)
+	tmp^ = {}
 	return result
 }
 
