@@ -40,6 +40,10 @@ minimized test; known failures are quarantined by name, never silently skipped.
 - **Correct before clever.** The direct stack emitter is the default and bootstrap/self-host fallback; an SSA backend (`-backend:ssa`, `src/ir`) must never gate stdlib parity or self-hosting until proven.
 - Prefer smaller logical commits.
 
+### Backend policy (two codegens)
+
+Keep both backends for now, with strict rules: (1) the checked tree is the single source of truth - language features are implemented once in sema, backends only handle checked-node kinds; (2) the direct TCC-style emitter is the reference: every feature must work there first and it stays the default; (3) the QBE-style SSA backend is enabled per program only when benchmarks show it wins on runtime without violating compile-speed budgets, and differential tests prove behavioral equivalence; (4) long term, if SSA reaches full parity at acceptable compile speed, retire the direct path to bootstrap-only duty instead of maintaining both forever.
+
 ## What "fast" means
 
 Optimize end-to-end wall time of `odinc build`/`check`: demand-driven analysis (only
