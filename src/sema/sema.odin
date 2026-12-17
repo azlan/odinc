@@ -5178,6 +5178,42 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 			out.args[fi] = decode_const_value_expr(c, field.type, bytes, off + field.offset)
 		}
 		return out
+	case .Union:
+		// A union constant must decode to the same shape normal union values
+		// use: nil for tag 0, a Conversion boxing the active variant otherwise.
+		// Decoding it as a raw integer loses the tag/payload split and makes
+		// the backend treat the value as a scalar (e.g. union equality then
+		// dereferences a null type-info).
+		udata := types.union_data(tt, type_id)
+		tag: u64 = 0
+		for i in 0 ..< udata.tag_size {
+			bi := off + udata.tag_offset + i
+			if bi < len(bytes) {
+				tag |= u64(bytes[bi]) << (8 * u32(i))
+			}
+		}
+		if tag == 0 && !udata.no_nil {
+			out.kind = .Nil_Literal
+			return out
+		}
+		vi := int(tag) - 1 if !udata.no_nil else int(tag)
+		if vi >= 0 && vi < len(udata.variants) {
+			variant := udata.variants[vi]
+			out.kind = .Conversion
+			out.left = decode_const_value_expr(c, variant, bytes, off)
+			return out
+		}
+		// Unrecognized tag: keep the raw integer image as a last resort.
+		size_u := types.size_of(tt, type_id)
+		val_u: u64 = 0
+		for i in 0 ..< size_u {
+			if off + i < len(bytes) {
+				val_u |= u64(bytes[off+i]) << (8*u32(i))
+			}
+		}
+		out.kind = .Int_Literal
+		out.int_value = val_u
+		return out
 	case .Bool:
 		out.kind = .Bool_Literal
 		out.bool_value = bytes[off] != 0
@@ -14988,6 +15024,12 @@ type_contains_const_ptr :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> 
 	case .Struct:
 		for fld in types.struct_data(tt, base).fields {
 			if type_contains_const_ptr(tt, fld.type, depth + 1) {
+				return true
+			}
+		}
+	case .Union:
+		for variant in types.union_data(tt, base).variants {
+			if type_contains_const_ptr(tt, variant, depth + 1) {
 				return true
 			}
 		}
