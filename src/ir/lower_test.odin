@@ -297,6 +297,112 @@ main :: proc() -> int {
 		4,
 	},
 	{
+		"u8_shift",
+		`package main
+main :: proc() -> int {
+	u: u8 = 3
+	u <<= 2
+	return int(u)
+}`,
+		12,
+	},
+	{
+		"signed_compare",
+		`package main
+main :: proc() -> int {
+	x := -1
+	if x < 0 {
+		return 1
+	}
+	return 0
+}`,
+		1,
+	},
+	{
+		"float_compare",
+		`package main
+main :: proc() -> int {
+	x: f64 = 1.5
+	if x < 2.0 {
+		return 1
+	}
+	return 0
+}`,
+		1,
+	},
+	{
+		"for_count",
+		`package main
+main :: proc() -> int {
+	x := 0
+	for i := 0; i < 5; i += 1 {
+		x += i
+	}
+	return x
+}`,
+		10,
+	},
+	{
+		"for_range",
+		`package main
+main :: proc() -> int {
+	x := 0
+	for i in 0..<5 {
+		x += i
+	}
+	for i in 1..=3 {
+		x += i
+	}
+	return x
+}`,
+		16,
+	},
+	{
+		"for_while",
+		`package main
+main :: proc() -> int {
+	x := 0
+	for x < 3 {
+		x += 1
+	}
+	return x
+}`,
+		3,
+	},
+	{
+		"for_break_continue",
+		`package main
+main :: proc() -> int {
+	x := 0
+	for i := 0; i < 10; i += 1 {
+		if i == 3 {
+			continue
+		}
+		if i == 6 {
+			break
+		}
+		x += i
+	}
+	return x
+}`,
+		12,
+	},
+	{
+		"for_infinite",
+		`package main
+main :: proc() -> int {
+	x := 0
+	for {
+		x += 1
+		if x == 4 {
+			break
+		}
+	}
+	return x
+}`,
+		4,
+	},
+	{
 		"bool_logic",
 		`package main
 main :: proc() -> int {
@@ -337,18 +443,6 @@ main :: proc() -> int {
 	return len(s)
 }`,
 			"unsupported",
-		},
-		{
-			"for_loop",
-			`package main
-main :: proc() -> int {
-	x := 0
-	for i := 0; i < 3; i += 1 {
-		x += i
-	}
-	return x
-}`,
-			"unsupported statement",
 		},
 		{
 			"defer_stmt",
@@ -514,4 +608,69 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 		delete(run_err)
 		_ = os.remove_all(dir)
 	}
+}
+
+// Golden dump of lowered IR for a small program: pins the lowering shape
+// (entry allocas, one slot per local, branch blocks, call sequence).
+@(test)
+test_lower_dump_golden :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	program, checked_ok := check_text(&file, `package main
+add :: proc(a, b: int) -> int {
+	return a + b
+}
+main :: proc() -> int {
+	x := 40
+	y := 2
+	if x > 3 {
+		return add(x, y)
+	}
+	return 0
+}`, &diags)
+	defer checked.destroy_program(&program)
+	testing.expect(t, checked_ok)
+	if !checked_ok {
+		return
+	}
+
+	m: Lower_Module
+	lower_module_init(&m, &program)
+	defer lower_module_destroy(&m)
+	mi := find_main(&program)
+	fn, lowered, reason := lower_module_proc(&m, mi)
+	testing.expectf(t, lowered, "lowering failed: %s", reason)
+	if !lowered {
+		return
+	}
+	got := dump_function(fn, &program.types)
+	defer delete(got)
+	want := `function $main() -> int {
+@entry:
+	%0 = alloca 8, align 8
+	%1 = alloca 8, align 8
+	%2 = const_int 40
+	store %0, %2
+	%3 = const_int 2
+	store %1, %3
+	%4 = load %0
+	%5 = const_int 3
+	%6 = icmp gt %4, %5
+	cond_br %6, @b1, @b2
+@b1:
+	%7 = load %0
+	%8 = load %1
+	%9 = proc_addr 0
+	%10 = call %9(%7, %8)
+	ret %10
+@b2:
+	br @b3
+@b3:
+	%11 = const_int 0
+	ret %11
+}
+`
+	testing.expect_value(t, got, want)
 }

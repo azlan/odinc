@@ -89,6 +89,13 @@ lower_module_proc :: proc(m: ^Lower_Module, index: int) -> (fn: ^Function, ok: b
 }
 
 @(private)
+Loop_Target :: struct {
+	break_bb:    Block_ID,
+	continue_bb: Block_ID,
+	label:       string,
+}
+
+@(private)
 Lowerer :: struct {
 	tt:         ^types.Table,
 	program:    ^checked.Program,
@@ -97,6 +104,7 @@ Lowerer :: struct {
 	fn:         ^Function,
 	entry:      Block_ID,
 	local_addr: []Value_ID, // alloca per checked local (INVALID = none/unsupported)
+	loops:      [dynamic]Loop_Target,
 	failed:     bool,
 	reason:     string, // owned (fmt.aprintf) when set
 	terminated: bool,   // current block already has its terminator
@@ -132,6 +140,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	builder_init(&l.b, tt, fn)
 	l.local_addr = make([]Value_ID, len(pd.locals))
 	defer delete(l.local_addr)
+	defer delete(l.loops)
 	for &a in l.local_addr {
 		a = INVALID_VALUE
 	}
@@ -388,6 +397,30 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			lower_stmt(l, s)
 		}
 
+	case .For:
+		lower_for(l, stmt)
+
+	case .Break, .Continue:
+		if len(l.loops) == 0 {
+			lower_fail(l, "break/continue outside a loop")
+			return
+		}
+		target := l.loops[len(l.loops) - 1]
+		if stmt.label != "" {
+			for ti := len(l.loops) - 1; ti >= 0; ti -= 1 {
+				if l.loops[ti].label == stmt.label {
+					target = l.loops[ti]
+					break
+				}
+			}
+		}
+		if stmt.kind == .Break {
+			br(&l.b, target.break_bb)
+		} else {
+			br(&l.b, target.continue_bb)
+		}
+		l.terminated = true
+
 	case:
 		lower_failf(l, "unsupported statement: %s", stmt.kind)
 	}
@@ -446,6 +479,63 @@ lower_if :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		unreachable(&l.b)
 		l.terminated = true
 	}
+}
+
+// lower_for lowers C-style, while and infinite loops (range loops are
+// desugared to C-style loops by the frontend). break/continue jump to the
+// exit/post blocks; there are no defers to unwind in the M8.1 subset.
+@(private)
+lower_for :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	if stmt.init != nil {
+		lower_stmt(l, stmt.init)
+		if l.failed || l.terminated {
+			return
+		}
+	}
+	header := create_block(&l.b)
+	body := create_block(&l.b)
+	post := create_block(&l.b)
+	exit := create_block(&l.b)
+	br(&l.b, header)
+	append(&l.loops, Loop_Target{break_bb = exit, continue_bb = post, label = stmt.label})
+
+	switch_block(&l.b, header)
+	l.terminated = false
+	if stmt.cond != nil {
+		cond := lower_expr(l, stmt.cond)
+		if l.failed {
+			pop(&l.loops)
+			return
+		}
+		cond_br(&l.b, cond, body, exit)
+	} else {
+		br(&l.b, body)
+	}
+
+	switch_block(&l.b, body)
+	l.terminated = false
+	for s in stmt.body {
+		if l.failed || l.terminated {
+			break
+		}
+		lower_stmt(l, s)
+	}
+	if !l.failed && !l.terminated {
+		br(&l.b, post)
+	}
+
+	switch_block(&l.b, post)
+	l.terminated = false
+	if stmt.post != nil {
+		lower_stmt(l, stmt.post)
+	}
+	if !l.failed && !l.terminated {
+		br(&l.b, header)
+	}
+
+	pop(&l.loops)
+	switch_block(&l.b, exit)
+	l.terminated = false
 }
 
 @(private)
@@ -526,7 +616,8 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
-		return lower_binary(l, e.binary_op, e.type, x, y)
+		// Signedness/kind come from the operands: comparison results are bool.
+		return lower_binary(l, e.binary_op, e.left.type, e.type, x, y)
 
 	case .Call:
 		return lower_call(l, e)
@@ -683,6 +774,43 @@ is_int_rep :: proc(tt: ^types.Table, id: types.ID) -> bool {
 }
 
 @(private)
+fn_operand_type :: proc(l: ^Lowerer, v: Value_ID) -> types.ID {
+	return l.fn.values[int(v)].type
+}
+
+// convert_value coerces a scalar value from one representation to another
+// (used for operands the frontend leaves with a different but compatible type,
+// such as shift counts).
+@(private)
+convert_value :: proc(l: ^Lowerer, v: Value_ID, from, to: types.ID) -> Value_ID {
+	if from == to {
+		return v
+	}
+	fk := types.kind_of(l.tt, from)
+	tk := types.kind_of(l.tt, to)
+	if is_float_scalar(fk) && is_float_scalar(tk) {
+		fsz := types.size_of(l.tt, from)
+		tsz := types.size_of(l.tt, to)
+		if tsz > fsz {
+			return convert(&l.b, .FPExt, to, v)
+		}
+		if tsz < fsz {
+			return convert(&l.b, .FPTrunc, to, v)
+		}
+		return v
+	}
+	if is_int_rep(l.tt, from) && is_int_rep(l.tt, to) {
+		if types.size_of(l.tt, to) < types.size_of(l.tt, from) {
+			return convert(&l.b, .Trunc, to, v)
+		}
+		op: u8 = types.is_signed_integer(l.tt, from) ? 1 : 0
+		return convert(&l.b, .Ext, to, v, op)
+	}
+	lower_fail(l, "incompatible operand types")
+	return INVALID_VALUE
+}
+
+@(private)
 lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID) -> Value_ID {
 	#partial switch e.unary_op {
 	case .Neg:
@@ -718,9 +846,9 @@ cmp_pred :: proc(op: checked.Binary_Op, signed: bool) -> Cmp_Pred {
 }
 
 @(private)
-lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, type_id: types.ID, x, y: Value_ID) -> Value_ID {
-	k := types.kind_of(l.tt, type_id)
-	signed := types.is_signed_integer(l.tt, type_id)
+lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x, y: Value_ID) -> Value_ID {
+	k := types.kind_of(l.tt, operand_type)
+	signed := types.is_signed_integer(l.tt, operand_type)
 	if is_float_scalar(k) {
 		#partial switch op {
 		case .Add: return binary(&l.b, .FAdd, type_id, x, y)
@@ -746,8 +874,12 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, type_id: types.ID, x, y
 	case .AndNot:
 		not_y := unary(&l.b, .Not, type_id, y)
 		return binary(&l.b, .And, type_id, x, not_y)
-	case .Shl: return binary(&l.b, .Shl, type_id, x, y)
-	case .Shr: return binary(&l.b, signed ? .Sar : .Shr, type_id, x, y)
+	case .Shl, .Shr:
+		y2 := convert_value(l, y, fn_operand_type(l, y), type_id)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return binary(&l.b, op == .Shl ? .Shl : (signed ? .Sar : .Shr), type_id, x, y2)
 	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 		return icmp(&l.b, cmp_pred(op, signed), type_id, x, y)
 	case:

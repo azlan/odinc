@@ -595,6 +595,9 @@ interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool 
 
 @(private)
 byte_swap :: proc(v: u64, size: int) -> u64 {
+	if size <= 1 {
+		return v
+	}
 	if size == 2 {
 		return u64(u16(v << 8 | v >> 8))
 	}
