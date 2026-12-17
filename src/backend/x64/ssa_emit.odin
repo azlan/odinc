@@ -54,6 +54,8 @@ SSA_State :: struct {
 	promoted:    int,
 	folded_const: int,
 	unified:     int,
+	cse:         int,
+	forwarded:   int,
 	eliminated:  int,
 	blocks_gone: int,
 }
@@ -104,6 +106,8 @@ ssa_function :: proc(m: ^Module_Builder, index: int) -> (fn: ^ir.Function, ok: b
 	m.ssa.promoted += stats.mem2reg_promoted
 	m.ssa.folded_const += stats.folded
 	m.ssa.unified += stats.unified
+	m.ssa.cse += stats.cse
+	m.ssa.forwarded += stats.forwarded
 	m.ssa.eliminated += stats.dce_removed
 	m.ssa.blocks_gone += stats.blocks_removed
 	if !pass_ok {

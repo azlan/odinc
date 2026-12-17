@@ -3,6 +3,7 @@ package ir
 import "../checked"
 import "../diag"
 import "../source"
+import "../types"
 import "core:testing"
 
 // Tests for the M8.4 pass pipeline: SSA construction (mem2reg) and the
@@ -284,4 +285,51 @@ main :: proc() -> int {
 		}
 	}
 	testing.expect(t, has_phi, "loop header has no phi after mem2reg")
+}
+
+// Local value numbering unifies repeated pure computations in one block.
+@(test)
+test_local_cse_unifies_duplicates :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+	fn: Function
+	function_init(&fn, "cse")
+	defer function_destroy(&fn)
+	b: Builder
+	builder_init(&b, &tt, &fn)
+	entry := create_block(&b)
+	switch_block(&b, entry)
+	slot := alloca(&b, types.INT)
+	x := load(&b, slot, types.INT)
+	y := add(&b, types.INT, x, x)
+	_ = add(&b, types.INT, x, x) // duplicate of y
+	ret(&b, y)
+	testing.expect_value(t, local_cse(&fn), 1)
+}
+
+// A load right after a store to the same address forwards the stored value;
+// an intervening call (or another store to the same address) updates or
+// clears the tracked value.
+@(test)
+test_store_load_forward :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+	fn: Function
+	function_init(&fn, "fwd")
+	defer function_destroy(&fn)
+	b: Builder
+	builder_init(&b, &tt, &fn)
+	entry := create_block(&b)
+	switch_block(&b, entry)
+	slot := alloca(&b, types.INT)
+	one := const_int(&b, types.INT, 1)
+	store(&b, slot, one)
+	_ = load(&b, slot, types.INT) // forwards `one`
+	two := const_int(&b, types.INT, 2)
+	store(&b, slot, two)
+	w := load(&b, slot, types.INT) // forwards `two`
+	ret(&b, w)
+	testing.expect_value(t, store_load_forward(&fn, &tt), 2)
 }

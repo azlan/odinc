@@ -24,6 +24,8 @@ Pass_Stats :: struct {
 	mem2reg_promoted: int,
 	folded:           int,
 	unified:          int,
+	cse:              int,
+	forwarded:        int,
 	dce_removed:      int,
 	blocks_removed:   int,
 	rounds:           int,
@@ -94,6 +96,22 @@ run_passes :: proc(fn: ^Function, tt: ^types.Table, mode: Pass_Mode = .Basic, ve
 		}
 		maybe_dump(fn, tt, "copy prop")
 		if verify_each && !verify_ok(fn, tt, "copy propagation") {
+			return stats, false
+		}
+		if n := local_cse(fn); n > 0 {
+			stats.cse += n
+			changed = true
+		}
+		maybe_dump(fn, tt, "local cse")
+		if verify_each && !verify_ok(fn, tt, "local CSE") {
+			return stats, false
+		}
+		if n := store_load_forward(fn, tt); n > 0 {
+			stats.forwarded += n
+			changed = true
+		}
+		maybe_dump(fn, tt, "store forwarding")
+		if verify_each && !verify_ok(fn, tt, "store-to-load forwarding") {
 			return stats, false
 		}
 		before := len(fn.blocks)

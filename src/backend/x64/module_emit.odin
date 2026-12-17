@@ -41,6 +41,8 @@ Emitted_Module :: struct {
 	ssa_promoted:   int,
 	ssa_folded:     int,
 	ssa_unified:    int,
+	ssa_cse:        int,
+	ssa_forwarded:  int,
 	ssa_eliminated: int,
 	ssa_blocks:     int,
 }
@@ -18989,6 +18991,8 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		ssa_promoted = m.ssa.promoted,
 		ssa_folded = m.ssa.folded_const,
 		ssa_unified = m.ssa.unified,
+		ssa_cse = m.ssa.cse,
+		ssa_forwarded = m.ssa.forwarded,
 		ssa_eliminated = m.ssa.eliminated,
 		ssa_blocks = m.ssa.blocks_gone,
 	}

@@ -430,6 +430,168 @@ copy_prop :: proc(fn: ^Function) -> int {
 	return unified
 }
 
+// --- Local value numbering (CSE) --------------------------------------------
+
+// Cse_Key identifies a pure instruction by everything that determines its
+// result: kind, type, sub-opcode and operands (canonicalized through the
+// replacement map before lookup).
+@(private)
+Cse_Key :: struct {
+	kind: Inst_Kind,
+	type: types.ID,
+	op:   u8,
+	n:    u8,
+	args: [3]Value_ID,
+}
+
+// cse_key classifies an instruction as CSE-able. Memory operations, phis,
+// allocas and calls are excluded: two loads may observe different memory and
+// two allocas are distinct objects.
+@(private)
+cse_key :: proc(fn: ^Function, inst: ^Inst) -> (Cse_Key, bool) {
+	#partial switch inst.kind {
+	case .Add, .Sub, .Mul, .SDiv, .UDiv, .SRem, .URem, .And, .Or, .Xor, .Shl, .Shr,
+	     .Sar, .Neg, .Not, .FAdd, .FSub, .FMul, .FDiv, .FNeg, .ICmp, .FCmp,
+	     .Ext, .Trunc, .Bitcast, .SIToFP, .UIToFP, .FPToSI, .FPToUI, .FPExt, .FPTrunc,
+	     .Field_Ptr, .Elem_Ptr, .Pair_Lo, .Pair_Hi, .Make_Pair, .Select:
+	case:
+		return {}, false
+	}
+	k := Cse_Key{kind = inst.kind, type = inst.type, op = inst.op}
+	args := inst_args(fn, inst)
+	if len(args) > 3 {
+		return {}, false
+	}
+	k.n = u8(len(args))
+	for a, i in args {
+		k.args[i] = a
+	}
+	return k, true
+}
+
+// apply_uf_rewrite rewrites every operand to its representative and drops the
+// pure instructions whose results were replaced.
+@(private)
+apply_uf_rewrite :: proc(fn: ^Function, parent: []Value_ID) {
+	for &inst in fn.insts {
+		args := inst_args(fn, &inst)
+		for a, ai in args {
+			if is_block_operand(&inst, ai) {
+				continue
+			}
+			args[ai] = uf_find(parent, a)
+		}
+	}
+	keep := make([]bool, len(fn.insts))
+	defer delete(keep)
+	for &inst, i in fn.insts {
+		keep[i] = true
+		if inst.result == INVALID_VALUE || is_dce_root(inst.kind) {
+			continue
+		}
+		if uf_find(parent, inst.result) != inst.result {
+			keep[i] = false
+		}
+	}
+	compact_insts(fn, keep)
+}
+
+// local_cse removes repeated pure computations inside one block. Returns the
+// number of values unified.
+local_cse :: proc(fn: ^Function) -> int {
+	parent := make([]Value_ID, len(fn.values))
+	defer delete(parent)
+	for &p, i in parent {
+		p = Value_ID(i)
+	}
+	unified := 0
+	for &blk in fn.blocks {
+		seen := make(map[Cse_Key]Value_ID)
+		for inst_idx in blk.insts {
+			inst := &fn.insts[int(inst_idx)]
+			if inst.result == INVALID_VALUE {
+				continue
+			}
+			key, ok := cse_key(fn, inst)
+			if !ok {
+				continue
+			}
+			for i in 0 ..< int(key.n) {
+				key.args[i] = uf_find(parent, key.args[i])
+			}
+			res := uf_find(parent, inst.result)
+			if prev, has := seen[key]; has {
+				prev_root := uf_find(parent, prev)
+				if res != prev_root {
+					parent[int(res)] = prev_root
+					unified += 1
+				}
+			} else {
+				seen[key] = res
+			}
+		}
+		delete(seen)
+	}
+	if unified == 0 {
+		return 0
+	}
+	apply_uf_rewrite(fn, parent)
+	return unified
+}
+
+// --- Store-to-load forwarding -----------------------------------------------
+
+// store_load_forward replaces a load by the value of an earlier store to the
+// very same address in the same block, when no other memory write (store,
+// blit, zero, call) can have happened in between. Endian types are skipped
+// (the load would byte-swap).
+store_load_forward :: proc(fn: ^Function, tt: ^types.Table) -> int {
+	parent := make([]Value_ID, len(fn.values))
+	defer delete(parent)
+	for &p, i in parent {
+		p = Value_ID(i)
+	}
+	forwarded := 0
+	for &blk in fn.blocks {
+		addr := INVALID_VALUE
+		val := INVALID_VALUE
+		valid := false
+		for inst_idx in blk.insts {
+			inst := &fn.insts[int(inst_idx)]
+			#partial switch inst.kind {
+			case .Store:
+				args := inst_args(fn, inst)
+				addr = uf_find(parent, args[0])
+				val = uf_find(parent, args[1])
+				valid = true
+			case .Load:
+				if !valid || inst.result == INVALID_VALUE {
+					continue
+				}
+				args := inst_args(fn, inst)
+				if uf_find(parent, args[0]) != addr {
+					continue
+				}
+				if fn.values[int(inst.result)].type != fn.values[int(val)].type {
+					continue
+				}
+				if types.info_of(tt, inst.type).endian != 0 {
+					continue
+				}
+				parent[int(inst.result)] = val
+				forwarded += 1
+			case .Blit, .Mem_Zero, .Call:
+				valid = false
+			}
+		}
+	}
+	if forwarded == 0 {
+		return 0
+	}
+	apply_uf_rewrite(fn, parent)
+	return forwarded
+}
+
 // --- Dead code elimination --------------------------------------------------
 
 @(private)

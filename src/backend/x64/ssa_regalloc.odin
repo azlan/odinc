@@ -778,9 +778,49 @@ ra_verify_or_panic :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	}
 }
 
+// ra_expand_groups resolves parallel-move groups into ordered sequential
+// moves at the vreg level (used by the all-spilled reference, whose operands
+// stay virtual). A group's moves must read all sources before writing any
+// destination: emitting them in program order is wrong whenever one move reads
+// a vreg another move writes (phi swaps, crossed copies).
+@(private)
+ra_expand_groups :: proc(fn: ^M_Function) {
+	out := make([dynamic]M_Instr, 0, len(fn.insts))
+	i := 0
+	for i < len(fn.insts) {
+		inst := fn.insts[i]
+		if inst.par == 0 {
+			append(&out, inst)
+			i += 1
+			continue
+		}
+		j := i
+		for j < len(fn.insts) && fn.insts[j].par == inst.par {
+			j += 1
+		}
+		moves := make([]M_Move, j - i)
+		for k in i ..< j {
+			moves[k - i] = M_Move{dst = fn.insts[k].dst, src = fn.insts[k].a, type_id = fn.insts[k].type}
+		}
+		resolved := resolve_moves(moves)
+		for mv in resolved {
+			if ra_operand_eq(mv.dst, mv.src) {
+				continue
+			}
+			append(&out, M_Instr{op = .Mov, type = mv.type_id, dst = mv.dst, a = mv.src})
+		}
+		delete(resolved)
+		delete(moves)
+		i = j
+	}
+	delete(fn.insts)
+	fn.insts = out
+}
+
 // ra_allocate_spill is the M8.2 reference allocator: one frame slot per vreg.
 @(private)
 ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
+	ra_expand_groups(fn)
 	alloc := M_Alloc{mode = .Spill}
 	alloc.slots = make([]i32, len(fn.vregs))
 	alloc.locs = make([]M_Loc, len(fn.vregs))
@@ -1501,21 +1541,13 @@ ra_map_operand :: proc(alloc: ^M_Alloc, op: M_Operand, pos: int, is_def := false
 	return op
 }
 
+// ra_boundary_moves appends the moves of one boundary to `moves`. A
+// rematerialization has no source operand (src.kind == .None): after the
+// parallel resolution it is emitted as the definition itself.
 @(private)
-ra_emit_boundary :: proc(fn: ^M_Function, out: ^[dynamic]M_Instr, b: Ra_Boundary) {
-	if b.remat_inst >= 0 {
-		tmpl := fn.insts[b.remat_inst]
-		tmpl.dst = m_gp(Reg(b.to.reg))
-		tmpl.a = M_Operand{}
-		tmpl.b = M_Operand{}
-		tmpl.par = 0
-		append(out, tmpl)
-		return
-	}
+ra_boundary_moves :: proc(fn: ^M_Function, moves: ^[dynamic]M_Move, b: Ra_Boundary) {
 	from := b.from
 	to := b.to
-	moves := make([dynamic]M_Move, 0, 2)
-	defer delete(moves)
 	for w in 0 ..< int(b.words) {
 		fw := from
 		tw := to
@@ -1535,19 +1567,56 @@ ra_emit_boundary :: proc(fn: ^M_Function, out: ^[dynamic]M_Instr, b: Ra_Boundary
 		}
 		dst := loc_operand(tw)
 		src := loc_operand(fw)
-		if ra_operand_eq(dst, src) {
+		remat := b.remat_inst >= 0 && w == 0
+		if remat {
+			src = M_Operand{kind = .None}
+		} else if ra_operand_eq(dst, src) {
 			continue
 		}
-		append(&moves, M_Move{dst = dst, src = src, type_id = b.type_id})
+		append(moves, M_Move{dst = dst, src = src, type_id = b.type_id})
 	}
-	if len(moves) == 0 {
-		return
+}
+
+// ra_emit_boundaries emits every boundary that starts at instruction `i` as
+// one parallel copy: a tail's reload must not clobber a register another tail
+// still has to read. Rematerializations run after the moves that read their
+// destination.
+@(private)
+ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_Instr, boundaries: []Ra_Boundary, bi: ^int, i: int) {
+	moves := make([dynamic]M_Move, 0, 4)
+	defer delete(moves)
+	Remat :: struct {
+		inst: int,
+		reg:  u8,
+	}
+	remats: [4]Remat
+	nremat := 0
+	for bi^ < len(boundaries) && boundaries[bi^].inst <= i {
+		b := boundaries[bi^]
+		before := len(moves)
+		ra_boundary_moves(fn, &moves, b)
+		if b.remat_inst >= 0 && len(moves) > before && nremat < len(remats) {
+			remats[nremat] = Remat{inst = b.remat_inst, reg = u8(b.to.reg)}
+			nremat += 1
+		}
+		bi^ += 1
 	}
 	resolved := resolve_moves(moves[:])
 	for mv in resolved {
+		if mv.src.kind == .None {
+			continue // rematerialization, emitted below
+		}
 		append(out, M_Instr{op = .Mov, type = mv.type_id, dst = mv.dst, a = mv.src})
 	}
 	delete(resolved)
+	for k in 0 ..< nremat {
+		tmpl := fn.insts[remats[k].inst]
+		tmpl.dst = m_gp(Reg(remats[k].reg))
+		tmpl.a = M_Operand{}
+		tmpl.b = M_Operand{}
+		tmpl.par = 0
+		append(out, tmpl)
+	}
 }
 
 // ra_rewrite maps every vreg operand to the location of its segment at that
@@ -1582,10 +1651,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	bi := 0
 	i := 0
 	for i < len(fn.insts) {
-		for bi < len(boundaries) && boundaries[bi].inst <= i {
-			ra_emit_boundary(fn, &out, boundaries[bi])
-			bi += 1
-		}
+		ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, i)
 		inst := fn.insts[i]
 		if inst.par != 0 {
 			j := i
