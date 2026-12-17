@@ -23,7 +23,12 @@ ODIN_ROOT=/home/server/code/Odin ODINC_NO_CACHE=1 ./tests/run.sh   # full suite;
 ./bin/odinc check <file.odin> [-show-timings]
 ODIN_ROOT=/home/server/code/Odin /home/server/code/Odin/odin build <file> -file -out:<bin>  # oracle
 GIT_SSH_COMMAND="ssh -i ~/.ssh/id_ecdsa_384 -o IdentitiesOnly=yes" git push origin main  # push (no ssh-agent here)
+perf record -g -F 999 ./bin/odinc check <file.odin>   # profiling allowed (perf_event_paranoid=1)
 ```
+
+`build.sh` produces the minimal binary the e2e gate measures. `-o:speed` builds are
+allowed for profiling, benchmarks and production use of the compiler
+(`odin build cmd/odinc -o:speed -out:...`).
 
 Perf targets (quiet machine, minimal binary): cold `hello` <100 ms, binary <500 KB,
 incremental `hello` edit <15 ms (met: ~15 ms server), `odinc check tests/src/bst.odin`
