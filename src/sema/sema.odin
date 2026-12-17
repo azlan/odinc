@@ -13253,6 +13253,18 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 				return true
 			}
 		}
+		probe_r := new_expr(c)
+		probe_r^ = expr.right^
+		probe_l := new_expr(c)
+		probe_l^ = expr.low^
+		saved_td := len(c.diags.items)
+		if coerce_expr(c, probe_r, want) && coerce_expr(c, probe_l, want) {
+			expr.right = probe_r
+			expr.low = probe_l
+			expr.type = want
+			return true
+		}
+		resize(&c.diags.items, saved_td)
 	}
 	if is_const_int_expr(expr) && types.is_integer(tt, want) && !(expr.kind == .Unary && expr.unary_op == .Neg && expr.left != nil && expr.left.kind == .Int_Literal) {
 		if expr.kind == .Int_Literal {
