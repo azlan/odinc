@@ -6823,11 +6823,6 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 			}
 
 			if peek_kind(p) == .Dot_Dot {
-				if iter_form == 2 {
-					fail(p, peek(p), "range loop supports a single loop variable")
-					ast.destroy_expr(iter_expr)
-					return nil, false
-				}
 				skip(p)
 				inclusive := false
 				if peek_kind(p) == .Lt {
@@ -6859,10 +6854,32 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				p.range_counter += 1
 				name_tok := first_tok
 				var_name := text_of(file, name_tok)
+				// `for v, i in a..<b` binds the range value and its 0-based
+				// index; the index is a second counter advanced by the loop's
+				// post statement (so `continue` still advances it).
+				idx_name := ""
+				if iter_form == 2 {
+					second_name := text_of(file, second_tok)
+					if second_name != "_" && second_name != var_name {
+						idx_name = second_name
+					}
+				}
 				if var_name == "_" {
 					var_name = fmt.aprintf("__range_var_%d", p.range_counter)
+					if idx_name == var_name {
+						idx_name = ""
+					}
 				}
 				end_name := fmt.aprintf("__range_end_%d", p.range_counter)
+
+				// i := 0 (range index counter for `for v, i in ...`)
+				idx_decl: ^ast.Stmt = nil
+				if idx_name != "" {
+					idx_decl = new_stmt(p, .Var_Decl, second_tok.pos)
+					idx_decl.name = idx_name
+					idx_decl.name_pos = second_tok.pos
+					idx_decl.expr = make_int_lit_expr(p, 0, second_tok.pos)
+				}
 
 				// __range_end := end_expr
 				end_decl := new_stmt(p, .Var_Decl, name_tok.pos)
@@ -6884,11 +6901,32 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				cond.left = make_ident_expr(p, var_name, name_tok.pos)
 				cond.right = make_ident_expr(p, end_name, name_tok.pos)
 
-				// i += 1
+				// i += 1, or `v, idx = v + 1, idx + 1` when an index is bound.
 				post := new_stmt(p, .Assign, name_tok.pos)
-				post.assign_op = .Add
-				post.lhs = make_ident_expr(p, var_name, name_tok.pos)
-				post.expr = make_int_lit_expr(p, 1, name_tok.pos)
+				if idx_name != "" {
+					post.lhs_list = make([]^ast.Expr, 2)
+					post.lhs_list[0] = make_ident_expr(p, var_name, name_tok.pos)
+					post.lhs_list[1] = make_ident_expr(p, idx_name, second_tok.pos)
+					post.exprs = make([]^ast.Expr, 2)
+					inc_v := alloc_expr(p)
+					inc_v.kind = .Binary
+					inc_v.binary_op = .Add
+					inc_v.pos = name_tok.pos
+					inc_v.left = make_ident_expr(p, var_name, name_tok.pos)
+					inc_v.right = make_int_lit_expr(p, 1, name_tok.pos)
+					post.exprs[0] = inc_v
+					inc_i := alloc_expr(p)
+					inc_i.kind = .Binary
+					inc_i.binary_op = .Add
+					inc_i.pos = second_tok.pos
+					inc_i.left = make_ident_expr(p, idx_name, second_tok.pos)
+					inc_i.right = make_int_lit_expr(p, 1, second_tok.pos)
+					post.exprs[1] = inc_i
+				} else {
+					post.assign_op = .Add
+					post.lhs = make_ident_expr(p, var_name, name_tok.pos)
+					post.expr = make_int_lit_expr(p, 1, name_tok.pos)
+				}
 
 				loop := new_stmt(p, .For, name_tok.pos)
 				loop.init = loop_init
@@ -6897,11 +6935,13 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				loop.body = body
 
 				block := new_stmt(p, .Block, name_tok.pos)
-				bl_count := 2
-				if init_for_iter != nil { bl_count = 3 }
-				bl := make([]^ast.Stmt, bl_count)
+				base_count := 2
+				if idx_decl != nil { base_count += 1 }
+				if init_for_iter != nil { base_count += 1 }
+				bl := make([]^ast.Stmt, base_count)
 				bl_off := 0
 				if init_for_iter != nil { bl[0] = init_for_iter; bl_off = 1 }
+				if idx_decl != nil { bl[bl_off] = idx_decl; bl_off += 1 }
 				bl[bl_off] = end_decl
 				bl[bl_off + 1] = loop
 				block.body = bl
