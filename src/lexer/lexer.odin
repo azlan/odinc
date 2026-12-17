@@ -630,7 +630,11 @@ scan_token :: #force_no_inline proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 	if is_ident_start(c) {
 		p := l.pos + 1
 		n := len(text)
-		for p < n && is_ident_continue(text[p]) {
+		// Two bytes per iteration: the loop overhead is half the per-byte cost.
+		for p + 1 < n && is_ident_continue(text[p]) && is_ident_continue(text[p + 1]) {
+			p += 2
+		}
+		if p < n && is_ident_continue(text[p]) {
 			p += 1
 		}
 		l.pos = p

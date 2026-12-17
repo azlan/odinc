@@ -2097,32 +2097,35 @@ push_nested_override :: proc(env: ^Const_Env, name: string, decl: ^ast.Const_Dec
 
 @(private)
 builtin_string_const :: proc(name: string) -> (string, bool) {
-	switch name {
-	case "ODIN_ROOT":
-		if root, ok := os.lookup_env("ODIN_ROOT", context.allocator); ok && root != "" {
-			if len(root) > 0 && root[len(root) - 1] == '/' {
-				return root, true
+	// Length-first dispatch: a flat string switch is a linear compare chain.
+	switch len(name) {
+	case 9:
+		if name == "ODIN_ROOT" {
+			if root, ok := os.lookup_env("ODIN_ROOT", context.allocator); ok && root != "" {
+				if len(root) > 0 && root[len(root) - 1] == '/' {
+					return root, true
+				}
+				with_slash := make([]u8, len(root) + 1)
+				copy(with_slash, root)
+				with_slash[len(root)] = '/'
+				return string(with_slash), true
 			}
-			with_slash := make([]u8, len(root) + 1)
-			copy(with_slash, root)
-			with_slash[len(root)] = '/'
-			return string(with_slash), true
+			return "", true
 		}
-		return "", true
-	case "ODIN_OS_STRING":
-		return "linux", true
-	case "ODIN_ARCH_STRING":
-		return "amd64", true
-	case "ODIN_ENDIAN_STRING":
-		return "little", true
-	case "ODIN_VERSION":
-		return "dev-2026-12", true
-	case "ODIN_VENDOR":
-		return "odinc", true
-	case "ODIN_MICROARCH_STRING":
-		return "x86-64", true
-	case "ODIN_BUILD_PROJECT_NAME":
-		return "", true
+	case 11:
+		if name == "ODIN_VENDOR" { return "odinc", true }
+	case 12:
+		if name == "ODIN_VERSION" { return "dev-2026-12", true }
+	case 14:
+		if name == "ODIN_OS_STRING" { return "linux", true }
+	case 16:
+		if name == "ODIN_ARCH_STRING" { return "amd64", true }
+	case 18:
+		if name == "ODIN_ENDIAN_STRING" { return "little", true }
+	case 21:
+		if name == "ODIN_MICROARCH_STRING" { return "x86-64", true }
+	case 23:
+		if name == "ODIN_BUILD_PROJECT_NAME" { return "", true }
 	}
 	return "", false
 }
@@ -7193,23 +7196,25 @@ find_generic_template :: proc(c: ^Checker, name: string) -> int {
 		return -1
 	}
 	if c.template_index == nil || c.template_index_count != len(c.templates^) {
+		// The list only grows during a check: index just the new tail
+		// instead of rebuilding both maps on every added template.
 		if c.template_index == nil {
-			c.template_index = make(map[string]int)
-		} else {
+			c.template_index = make(map[string]int, len(c.templates^))
+			c.template_by_base = make(map[string]int, len(c.templates^))
+		} else if c.template_index_count > len(c.templates^) {
 			clear(&c.template_index)
-		}
-		if c.template_by_base == nil {
-			c.template_by_base = make(map[string]int)
-		} else {
 			clear(&c.template_by_base)
+			c.template_index_count = 0
 		}
-		for t, i in c.templates^ {
+		from_t := c.template_index_count
+		for t, i in c.templates^[from_t:] {
+			idx_t := from_t + i
 			if _, exists := c.template_index[t.decl.name]; !exists {
-				c.template_index[t.decl.name] = i
+				c.template_index[t.decl.name] = idx_t
 			}
 			base_t := call_base_name(t.decl.name)
 			if _, exists_b := c.template_by_base[base_t]; !exists_b {
-				c.template_by_base[base_t] = i
+				c.template_by_base[base_t] = idx_t
 			}
 		}
 		c.template_index_count = len(c.templates^)
@@ -31025,8 +31030,8 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 	}
 	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets}
-	c.group_by_name = make(map[string]int)
-	c.group_by_base = make(map[string]int)
+	c.group_by_name = make(map[string]int, len(proc_groups))
+	c.group_by_base = make(map[string]int, len(proc_groups))
 	for &g_ix, gi_ix in proc_groups {
 		c.group_by_name[g_ix.name] = gi_ix
 		base_g_ix := call_base_name(g_ix.name)
@@ -31521,8 +31526,8 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		delete(c.inst_key)
 		delete(c.alias_templates)
 	}
-	c.group_by_name = make(map[string]int)
-	c.group_by_base = make(map[string]int)
+	c.group_by_name = make(map[string]int, len(s.proc_groups))
+	c.group_by_base = make(map[string]int, len(s.proc_groups))
 	for &g_ix, gi_ix in s.proc_groups {
 		c.group_by_name[g_ix.name] = gi_ix
 		base_g_ix := call_base_name(g_ix.name)
