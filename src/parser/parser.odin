@@ -3902,42 +3902,52 @@ parse_one_foreign_entry :: proc(p: ^Parser, file: ^source.File, procs: ^[dynamic
 		return false, true
 	}
 	if peek_kind(p) == .Kw_When {
-		skip(p)
-		cond_expr, cond_ok := parse_condition(p, file)
-		if !cond_ok {
-			return true, false
-		}
-		take_first := eval_when_cond(p, cond_expr)
-		ast.destroy_expr(cond_expr)
-		if lb_ok := expect_ok(p, .LBrace); !lb_ok {
-			return true, false
-		}
-		active := take_first
+		taken := false
 		for {
-			if active {
-				h2, ok2 := parse_one_foreign_entry(p, file, procs, globals)
-				if !ok2 {
-					return true, false
-				}
-				if !h2 {
+			skip(p) // 'when'
+			cond_expr, cond_ok := parse_condition(p, file)
+			if !cond_ok {
+				return true, false
+			}
+			take := eval_when_cond(p, cond_expr)
+			ast.destroy_expr(cond_expr)
+			if lb_ok := expect_ok(p, .LBrace); !lb_ok {
+				return true, false
+			}
+			active := take && !taken
+			if take {
+				taken = true
+			}
+			for {
+				if active {
+					h2, ok2 := parse_one_foreign_entry(p, file, procs, globals)
+					if !ok2 {
+						return true, false
+					}
+					if !h2 {
+						break
+					}
+				} else {
+					if !skip_foreign_block_body(p) {
+						return true, false
+					}
 					break
 				}
-			} else {
-				if !skip_foreign_block_body(p) {
-					return true, false
-				}
+			}
+			if rb_ok := expect_ok(p, .RBrace); !rb_ok {
+				return true, false
+			}
+			if peek_kind(p) != .Kw_Else {
 				break
 			}
-		}
-		if rb_ok := expect_ok(p, .RBrace); !rb_ok {
-			return true, false
-		}
-		if peek_kind(p) == .Kw_Else {
-			skip(p)
+			skip(p) // 'else'
+			if peek_kind(p) == .Kw_When {
+				continue
+			}
 			if lb2_ok := expect_ok(p, .LBrace); !lb2_ok {
 				return true, false
 			}
-			active2 := !take_first
+			active2 := !taken
 			for {
 				if active2 {
 					h3, ok3 := parse_one_foreign_entry(p, file, procs, globals)
@@ -3957,6 +3967,7 @@ parse_one_foreign_entry :: proc(p: ^Parser, file: ^source.File, procs: ^[dynamic
 			if rb2_ok := expect_ok(p, .RBrace); !rb2_ok {
 				return true, false
 			}
+			break
 		}
 		return true, true
 	}
@@ -6397,6 +6408,15 @@ parse_if_rest :: proc(p: ^Parser, file: ^source.File, if_pos: int) -> (^ast.Stmt
 		if peek_kind(p) == .Kw_If {
 			else_if_tok := advance(p)
 			nested, nested_ok := parse_if_rest(p, file, else_if_tok.pos)
+			if !nested_ok {
+				return nil, false
+			}
+			else_body := make([]^ast.Stmt, 1)
+			else_body[0] = nested
+			s.else_body = else_body
+		} else if peek_kind(p) == .Kw_When {
+			else_when_tok := advance(p)
+			nested, nested_ok := parse_when_rest(p, file, else_when_tok.pos)
 			if !nested_ok {
 				return nil, false
 			}
