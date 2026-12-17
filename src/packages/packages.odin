@@ -58,6 +58,9 @@ Pending_File :: struct {
 	loc:        ^File_Loc,
 	included:   bool,
 	imports:    [dynamic]Scanned_Import,
+	scan_names:       [dynamic]string,
+	scan_type_names:  [dynamic]string,
+	scan_value_names: [dynamic]string,
 	task_index: int,
 	parsed:     ^ast.File,
 	lex_ok:     bool,
@@ -1033,7 +1036,7 @@ skip_import_space :: proc(text: string, p_in: int) -> int #no_bounds_check {
 
 // Scans top-level package import declarations without a full parse.
 @(private)
-scan_source_meta :: proc(text: string, names: ^map[string]bool, type_names: ^map[string]bool, value_names: ^map[string]bool, imports: ^[dynamic]Scanned_Import) #no_bounds_check {
+scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dynamic]string, value_names: ^[dynamic]string, imports: ^[dynamic]Scanned_Import) #no_bounds_check {
 	n := len(text)
 	base := uintptr(raw_data(text))
 	pos := 0
@@ -1093,7 +1096,7 @@ scan_source_meta :: proc(text: string, names: ^map[string]bool, type_names: ^map
 				j += 1
 			}
 			if j + 1 < llen && line[j] == ':' && line[j + 1] == ':' {
-				names^[line[:i]] = true
+				append(names, line[:i])
 				// Classify the declaration for cast disambiguation: type names
 				// vs clear value names (consts/procs with literal RHS).
 				k := j + 2
@@ -1116,17 +1119,17 @@ scan_source_meta :: proc(text: string, names: ^map[string]bool, type_names: ^map
 					for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
 				}
 				if simd_dir {
-					type_names^[line[:i]] = true
+					append(type_names, line[:i])
 				} else if k < llen {
 					c1 := line[k]
 					if (c1 >= '0' && c1 <= '9') || c1 == '"' || c1 == '`' || c1 == '\'' || c1 == '(' || c1 == '-' || c1 == '!' || c1 == '~' {
-						value_names^[line[:i]] = true
+						append(value_names, line[:i])
 					} else if is_ident_start_char(c1) {
 						ws := k
 						for k < llen && is_ident_continue_char(line[k]) { k += 1 }
 						word := line[ws:k]
 						if word == "struct" || word == "enum" || word == "union" || word == "distinct" || word == "bit_set" || word == "bit_field" {
-							type_names^[line[:i]] = true
+							append(type_names, line[:i])
 						} else if word == "proc" {
 							has_brace := false
 							for k < llen {
@@ -1134,12 +1137,12 @@ scan_source_meta :: proc(text: string, names: ^map[string]bool, type_names: ^map
 								k += 1
 							}
 							if has_brace {
-								value_names^[line[:i]] = true
+								append(value_names, line[:i])
 							} else {
-								type_names^[line[:i]] = true
+								append(type_names, line[:i])
 							}
 						} else if word == "true" || word == "false" || word == "nil" {
-							value_names^[line[:i]] = true
+							append(value_names, line[:i])
 						}
 					}
 				}
@@ -1390,7 +1393,7 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 		pf.task_index = -1
 		if !build_directive_excludes(loc.text) && !filename_suffix_excludes(file_path) {
 			pf.included = true
-			scan_source_meta(loc.text, &ctx.packages[idx].defined_names, &ctx.packages[idx].type_names, &ctx.packages[idx].value_names, &pf.imports)
+			scan_source_meta(loc.text, &pf.scan_names, &pf.scan_type_names, &pf.scan_value_names, &pf.imports)
 		}
 		if ctx.do_fingerprint {
 			fingerprint_add_string(&ctx.fingerprint, loc.path)
@@ -1400,6 +1403,18 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 			fingerprint_add_bytes(&ctx.fingerprint, data)
 		}
 		append(&ctx.packages[idx].pending, pf)
+	}
+	// Merge scanned names into the package-wide sets (deduplicated).
+	for &pfm in ctx.packages[idx].pending {
+		for nm in pfm.scan_names {
+			ctx.packages[idx].defined_names[nm] = true
+		}
+		for nm in pfm.scan_type_names {
+			ctx.packages[idx].type_names[nm] = true
+		}
+		for nm in pfm.scan_value_names {
+			ctx.packages[idx].value_names[nm] = true
+		}
 	}
 	return true
 }
@@ -1691,6 +1706,9 @@ cleanup_pending_after :: proc(ctx: ^Load_Context, start_pi: int, start_fi: int) 
 		for fi in fi_start ..< len(ctx.packages[pi].pending) {
 			pf := &ctx.packages[pi].pending[fi]
 			diag.destroy(&pf.diags)
+			delete(pf.scan_names)
+			delete(pf.scan_type_names)
+			delete(pf.scan_value_names)
 			if pf.parsed != nil {
 				ast.destroy_file(pf.parsed)
 				pf.parsed = nil
