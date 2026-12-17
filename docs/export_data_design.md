@@ -721,3 +721,145 @@ with any generic template is conservatively excluded.
    skipped declarations side by side.
 6. Manifest pruning/trimming and a compiler-fingerprint sweep, like the
    whole-program cache.
+
+## 16. S7: portable instantiation cache (generic templates)
+
+Generic templates were the first blocker for package skipping: the interface
+carried reachable specializations as ordinary proc records (`X$0`) but no
+template, so an importer had no way to turn a call to `X` into `X$0`. This
+slice gives specializations a portable identity, stores them as such, and lets
+a pruned package resolve calls to them.
+
+### 16.1 Canonical instantiation key
+
+`types.instantiation_key` (`src/types/key.odin`, format marker `i1`) encodes:
+
+```
+i1|s<len>:<template name>|o<decl ordinal>
+  |b<count>| {x | t<len>:<canonical type key of the bound>}
+  |n<count>| {<len>:<int bound name>=<i64>}
+  |z<count>| {<len>:<string bound name>=<len>:<value>}
+```
+
+- **Template identity** is the flattened declaration name (`__pkgN$Name`,
+  which already carries the package) plus the ordinal of the declaration among
+  same-named templates (overloads). The flattened name is index-bound, like
+  every other name in the interface, and the store's key/manifest validation
+  pins the same package indices.
+- **Type bounds** are canonical type keys (the same function the type payload
+  uses), so a specialization has the same identity in two processes with
+  different table layouts. `x` marks a parameter bound by an int/string value
+  instead of a type.
+- **Int/string bounds** are sorted by name, so inference order does not leak
+  into the identity.
+- A bound whose key is not portable (a cycle with no nominal anchor, or an
+  unknown kind) makes `type_key_ok` fail; the specialization is *not* stored
+  and its package is marked not covered, so the package keeps its AST.
+
+### 16.2 Interface payload
+
+`Interface_Decls.insts` (`src/types/interface_decls.odin`, trailing part of
+`IFACE_SECTION_DECLS`, `INTERFACE_FORMAT_VERSION` 5) holds one record per
+specialization:
+
+```
+Interface_Inst { key: string, template: string, signature: Interface_Proc }
+```
+
+`signature` is the same proc record the declaration payload already writes for
+top-level procedures (locals, returns, variadic, context, flags), so a stored
+specialization is a complete callable signature. `template` is the template's
+flattened name; `key` is the canonical key above. The record's type references
+join `interface_decls_type_roots`, so the type payload is closed over them.
+
+Capture (`sema.interface_capture_instantiations`, enabled only when the
+interface cache is in play) walks the checker's `instantiations`, computes each
+key and records `proc index -> (key, template)` on `checked.Program`
+(`inst_keys`, `inst_templates`, `inst_covered`).
+
+### 16.2.1 Cycles and invalid bounds
+
+The key builder never recurses without an anchor: `type_key` stops at nominal
+types and reports `#cycle` (plus the non-portable flag) for a malformed cycle.
+Such a bound, an out-of-range bound ID, or an instantiation whose checked proc
+is gone simply skips the record and marks the template's package uncovered.
+Skipping is safe: the package is then not pruned, and a call into it is checked
+from its AST.
+
+### 16.3 Consuming a pruned package
+
+When a package is served from its interface (no AST), its stored
+specializations are attached to a synthetic procedure group named after the
+template (`sema` import step). The existing overload resolution then matches a
+call's checked argument types against the stored signatures. Rules:
+
+- **Exact matches only.** A stored specialization may be selected only when
+  every argument scores 0 (identical type, or a literal that adapts exactly).
+  Implicit conversions are rejected because full inference would have chosen a
+  different bound (e.g. a distinct type instead of its base) and the call
+  would silently mean something else. Rejected matches leave the call
+  unresolved, which fails the check, and the driver retries with every package
+  parsed - the existing fallback, so correctness never depends on the cache.
+- **Ambiguity is a miss.** Two specializations with the same parameter types
+  tie; the retry checks from source instead of guessing.
+- **Misses are misses.** A call with no matching specialization (new bounds,
+  new arity, explicit type arguments) fails the pruned attempt and retries with
+  source; nothing is silently mis-resolved.
+- Imported specializations are never used as a fallback when an argument
+  fails to check, and the first-member shortcut of a group skips them.
+
+### 16.4 Skippability gate
+
+`interface_skippable_packages` no longer rejects a package just for having
+templates or polymorphic procs. It rejects it when `inst_covered[p]` is false:
+some specialization of `p` could not be represented. Packages with templates
+but no instantiation are allowed; a call with new bounds is handled by the
+retry, not by a wrong answer.
+
+### 16.5 Measured result
+
+bst check, 10 interleaved rounds, whole-program cache warm in both
+configurations, machine at load average ~8-10 on 8 cores (best/median ms):
+
+| configuration | best | median |
+| --- | ---: | ---: |
+| store off | 164 | 172 |
+| store on (pruning) | 163 | 170 |
+
+No measurable win: on bst only `core:sys/valgrind` and `core:c` satisfy the
+gate even with generics allowed. The remaining blockers are the other payload
+gaps, not generics: missing constant/global records, default parameter
+expressions, proc groups and generic structs. The feature is exercised by a
+local generic package in `tests/run.sh` (second check prunes the package,
+resolves both calls from stored specializations and does not retry).
+
+### 16.6 Evidence
+
+- `types` unit tests: canonical key determinism across table layouts,
+  int/string bound order independence, distinct template/declaration/bound/
+  value -> distinct keys, `INVALID` bound marker, and the declaration payload
+  round trip now includes an instantiation record (18 tests).
+- `tools/export_diff`: OK for `core:encoding/hex` and `core:fmt`; every stored
+  specialization of `core:fmt` (6) is validated against the reference check
+  (key exists, signature equal up to ID relocation), and coverage is asserted
+  in the other direction (every reference specialization is stored).
+- Checked-program dump on bst (`ODINC_DUMP_PROGRAM`, store on, pruning vs no
+  pruning): 637 proc lines and 223 global lines identical; 1957 vs 1952 type
+  lines - the 5 differences are anonymous enums created only while checking
+  bodies of a pruned package in the AST run (they are not referenced by any
+  declaration). Instantiation procs are printed by canonical key, so the
+  global serial order does not leak into the comparison.
+- Retry: a call with bounds that were never specialized (new argument types)
+  fails the pruned attempt and succeeds on the retry with source.
+
+### 16.7 Remaining work
+
+1. The other payload gaps are now the limit: value constants and globals not
+   captured, default parameter expressions, proc groups, generic struct/union
+   templates. bst has at most one of these left per package, so no package
+   beyond valgrind/c becomes prunable until they land.
+2. Matching could use the canonical key directly if the call site could infer
+   bounds without the template (e.g. by serializing a template signature
+   pattern); today the key is storage identity and diagnostics, and matching is
+   exact-signature over stored specializations.
+

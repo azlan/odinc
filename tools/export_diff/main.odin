@@ -166,6 +166,7 @@ run_case :: proc(c: Case) -> bool {
 	keep := types.package_interface_nodes(&ref.program.types, ref.pkg, true)
 	defer delete(keep)
 	decls := sema.interface_decls_capture(&ref.program, ref.pkg, keep)
+	defer types.interface_decls_destroy(&decls)
 	roots := sema.interface_decls_type_roots(&decls)
 	types.package_interface_close_over(&ref.program.types, keep, roots[:])
 	delete(roots)
@@ -173,7 +174,6 @@ run_case :: proc(c: Case) -> bool {
 	defer destroy_enums(&enums)
 	data, err := types.interface_export(&ref.program.types, keep, enums[:], &decls, ref.pkg)
 	defer delete(data)
-	types.interface_decls_destroy(&decls)
 	if err != types.Export_Error.None {
 		fmt.eprintfln("export_diff: FAIL interface export: %v", err)
 		return false
@@ -350,11 +350,75 @@ run_case :: proc(c: Case) -> bool {
 		checked_maps += 1
 	}
 
+	// Generic specializations of the package: each captured record must carry
+	// the canonical key of a reference instantiation and the same checked
+	// signature (up to ID relocation).
+	ref_inst_by_key := make(map[string]int, len(ref.program.inst_keys))
+	defer delete(ref_inst_by_key)
+	for proc_index, key in ref.program.inst_keys {
+		if proc_index < 0 || proc_index >= len(ref.program.procs) {
+			continue
+		}
+		if types.package_index_of_name(ref.program.procs[proc_index].name) != ref.pkg {
+			continue
+		}
+		ref_inst_by_key[key] = proc_index
+	}
+	checked_insts := 0
+	for &inst in decls.insts {
+		pi, found := ref_inst_by_key[inst.key]
+		if !found {
+			fmt.eprintfln("export_diff: MISMATCH instantiation %s has no reference proc", inst.key)
+			mismatches += 1
+			continue
+		}
+		cp := &ref.program.procs[pi]
+		ok := inst.signature.param_count == cp.param_count && len(inst.signature.locals) == len(cp.locals) &&
+		      len(inst.signature.returns) == len(cp.returns) &&
+		      types.type_equal_by_key(&ref.program.types, inst.signature.return_type, &ref.program.types, cp.return_type)
+		if ok {
+			for l, li in inst.signature.locals {
+				if l.name != cp.locals[li].name || !types.type_equal_by_key(&ref.program.types, l.type, &ref.program.types, cp.locals[li].type) {
+					ok = false
+					break
+				}
+			}
+		}
+		if ok {
+			for r, ri in inst.signature.returns {
+				if r.name != cp.returns[ri].name || r.local != cp.returns[ri].local ||
+				   !types.type_equal_by_key(&ref.program.types, r.type, &ref.program.types, cp.returns[ri].type) {
+					ok = false
+					break
+				}
+			}
+		}
+		if !ok {
+			fmt.eprintfln("export_diff: MISMATCH instantiation %s signature", inst.key)
+			mismatches += 1
+		}
+		checked_insts += 1
+	}
+	// Coverage: every reference specialization of the package must be stored.
+	for key in ref_inst_by_key {
+		stored := false
+		for &inst in decls.insts {
+			if inst.key == key {
+				stored = true
+				break
+			}
+		}
+		if !stored {
+			fmt.eprintfln("export_diff: MISMATCH instantiation %s not captured", key)
+			mismatches += 1
+		}
+	}
+
 	if mismatches > 0 {
 		fmt.eprintfln("export_diff: FAIL %s: %d mismatch(es)", c.pkg, mismatches)
 		return false
 	}
-	fmt.printfln("export_diff: OK %s (%d types, %d procs, %d globals, %d consts, %d map entries validated; %d interface bytes)", c.pkg, len(ref.program.types.infos), checked_procs, checked_globals, checked_consts, checked_maps, len(data))
+	fmt.printfln("export_diff: OK %s (%d types, %d procs, %d globals, %d consts, %d map entries, %d specializations validated; %d interface bytes)", c.pkg, len(ref.program.types.infos), checked_procs, checked_globals, checked_consts, checked_maps, checked_insts, len(data))
 	return true
 }
 

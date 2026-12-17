@@ -124,6 +124,49 @@ EOF2
 		echo "interface cache test: store is empty" >&2
 		exit 1
 	fi
+	# A local package with generic procedures: the specialization payload must
+	# let the second check serve the package from its interface, resolve the
+	# calls from the stored specializations and not fall back to parsing.
+	mkdir -p "$CACHE_TMP/genpkg"
+	cat > "$CACHE_TMP/genpkg/gen.odin" <<'EOF3'
+package genpkg
+
+Pair :: struct {
+	a, b: int,
+}
+
+add :: proc(a, b: $T) -> T {
+	return a + b
+}
+
+scale :: proc(v: $T, by: int) -> T {
+	return v * T(by)
+}
+EOF3
+	cat > "$CACHE_TMP/gen_main.odin" <<'EOF4'
+package main
+
+import "genpkg"
+
+main :: proc() -> int {
+	return genpkg.add(1, 2) + genpkg.scale(3, 4)
+}
+EOF4
+	for run in 1 2; do
+		gen_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_CACHE" ODINC_INTERFACE_CACHE=1 "$ROOT/bin/odinc" check "$CACHE_TMP/gen_main.odin" -show-timings 2>&1)"
+		if [[ "$run" == 2 ]]; then
+			attempts="$(grep -c 'packages discover' <<<"$gen_out" || true)"
+			if [[ "$attempts" != 1 ]]; then
+				echo "generic interface test: expected one attempt, got $attempts (retry)" >&2
+				echo "$gen_out" >&2
+				exit 1
+			fi
+		fi
+	done
+	if ! find "$IFACE_CACHE/iface/m" -name '*.man' 2>/dev/null | grep -q .; then
+		echo "generic interface test: no manifest for the generic package" >&2
+		exit 1
+	fi
 	echo "interface cache: ok"
 fi
 rm -rf "$CACHE_TMP"
