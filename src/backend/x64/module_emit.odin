@@ -16705,8 +16705,8 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		if foff := ti_field_off(tt, variant_id, "name"); foff >= 0 {
 			short_name := ti_display_type_name(types.name_of(tt, tid))
 			str_off := len(m.data)
-			for b in short_name {
-				append(&m.data, u8(b))
+			for i_sn in 0 ..< len(short_name) {
+				append(&m.data, short_name[i_sn])
 			}
 			ti_put_slice(m, off + foff, str_off, len(short_name))
 		}
@@ -16721,8 +16721,8 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 			arr_off := ti_alloc_data(m, len(names) * 16, 8)
 			for nm, ni in names {
 				str_off := len(m.data)
-				for b in nm {
-					append(&m.data, u8(b))
+				for i_nm in 0 ..< len(nm) {
+					append(&m.data, nm[i_nm])
 				}
 				ti_put_slice(m, arr_off + ni * 16, str_off, len(nm))
 			}
@@ -16737,8 +16737,8 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 				arr_off := ti_alloc_data(m, len(ams) * 16, 8)
 				for am, ni in ams {
 					str_off := len(m.data)
-					for b in am.name {
-						append(&m.data, u8(b))
+					for i_am in 0 ..< len(am.name) {
+						append(&m.data, am.name[i_am])
 					}
 					ti_put_slice(m, arr_off + ni * 16, str_off, len(am.name))
 				}
@@ -16856,15 +16856,15 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		for f, fi in data.fields {
 			ti_put_ptr(m, types_off + fi * 8, ti_off_of(m, f.type, ti_struct))
 			str_off := len(m.data)
-			for b in f.name {
-				append(&m.data, u8(b))
+			for i_fn in 0 ..< len(f.name) {
+				append(&m.data, f.name[i_fn])
 			}
 			ti_put_slice(m, names_off + fi * 16, str_off, len(f.name))
 			ti_put_u64(m.data[:], offsets_off + fi * 8, u64(f.offset))
 			if len(f.tag) > 0 {
 				tag_off := len(m.data)
-				for b in f.tag {
-					append(&m.data, u8(b))
+				for i_ft in 0 ..< len(f.tag) {
+					append(&m.data, f.tag[i_ft])
 				}
 				ti_put_slice(m, tags_off + fi * 16, tag_off, len(f.tag))
 			}
