@@ -814,12 +814,12 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		append(&l.owned_bytes, bytes)
 	case "line", "column":
 		e.kind = .Int_Literal
-		line, col := source.location(l.src, n.begin)
+		line, col := source.line_index_position(&l.line_index, n.begin)
 		e.int_value = u64(line if n.text == "line" else col)
 	case "caller_location", "location":
 		e.kind = .Caller_Location
 		l.helper.has_caller_loc = true
-		line, col := source.location(l.src, n.begin)
+		line, col := source.line_index_position(&l.line_index, n.begin)
 		cl := new_call_loc_node(l)
 		cl.file = l.src.path
 		cl.line = line
