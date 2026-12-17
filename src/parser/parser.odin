@@ -261,7 +261,10 @@ expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) #no_bo
 		}
 		return tok, true
 	}
-	fail(p, tok, "expected %s, got %s", lexer.token_kind_name(kind), lexer.token_kind_name(tok.kind))
+	// The message is built directly: fmt's format parsing dominates the cost
+	// of failed speculative expects, which are often discarded afterwards.
+	diag.add_message(p.diags, tok.pos, strings.concatenate({"expected ", lexer.token_kind_name(kind), ", got ", lexer.token_kind_name(tok.kind)}))
+	p.failed = true
 	return tok, false
 }
 

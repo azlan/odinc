@@ -21,6 +21,10 @@ add :: proc(list: ^List, pos: int, format: string, args: ..any) {
 	append(&list.items, Item{pos = pos, message = fmt.aprintf(format, ..args)})
 }
 
+add_message :: proc(list: ^List, pos: int, message: string) {
+	append(&list.items, Item{pos = pos, message = message})
+}
+
 add_at :: proc(list: ^List, file: string, line, col: int, format: string, args: ..any) {
 	file_copy := ""
 	if file != "" {
