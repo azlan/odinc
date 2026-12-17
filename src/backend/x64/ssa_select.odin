@@ -50,6 +50,11 @@ sel_fail :: proc(s: ^Sel, reason: string) {
 select_function :: proc(m: ^Module_Builder, fn: ^ir.Function, mir: ^M_Function) -> (ok: bool, reason: string) {
 	s := Sel{m = m, fn = fn, mir = mir, tt = &m.program.types}
 	mir.tt = &m.program.types
+	// Block ids double as label ids: reserve them before any trampoline or
+	// select label is allocated, so the two id spaces cannot collide.
+	if u32(len(fn.blocks)) > mir.next_label {
+		mir.next_label = u32(len(fn.blocks))
+	}
 	s.vreg_of = make([]VReg, len(fn.values))
 	defer delete(s.vreg_of)
 	for &v in s.vreg_of {

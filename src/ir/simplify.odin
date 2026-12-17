@@ -430,7 +430,7 @@ copy_prop :: proc(fn: ^Function) -> int {
 	return unified
 }
 
-// --- Local value numbering (CSE) --------------------------------------------
+// --- Value numbering ----------------------------------------------------------
 
 // Cse_Key identifies a pure instruction by everything that determines its
 // result: kind, type, sub-opcode and operands (canonicalized through the
@@ -498,49 +498,6 @@ apply_uf_rewrite :: proc(fn: ^Function, parent: []Value_ID) {
 		}
 	}
 	compact_insts(fn, keep)
-}
-
-// local_cse removes repeated pure computations inside one block. Returns the
-// number of values unified.
-local_cse :: proc(fn: ^Function) -> int {
-	parent := make([]Value_ID, len(fn.values))
-	defer delete(parent)
-	for &p, i in parent {
-		p = Value_ID(i)
-	}
-	unified := 0
-	for &blk in fn.blocks {
-		seen := make(map[Cse_Key]Value_ID)
-		for inst_idx in blk.insts {
-			inst := &fn.insts[int(inst_idx)]
-			if inst.result == INVALID_VALUE {
-				continue
-			}
-			key, ok := cse_key(fn, inst)
-			if !ok {
-				continue
-			}
-			for i in 0 ..< int(key.n) {
-				key.args[i] = uf_find(parent, key.args[i])
-			}
-			res := uf_find(parent, inst.result)
-			if prev, has := seen[key]; has {
-				prev_root := uf_find(parent, prev)
-				if res != prev_root {
-					parent[int(res)] = prev_root
-					unified += 1
-				}
-			} else {
-				seen[key] = res
-			}
-		}
-		delete(seen)
-	}
-	if unified == 0 {
-		return 0
-	}
-	apply_uf_rewrite(fn, parent)
-	return unified
 }
 
 // --- Store-to-load forwarding -----------------------------------------------
@@ -823,4 +780,164 @@ block_cleanup :: proc(fn: ^Function) -> bool {
 		changed = true
 	}
 	return changed
+}
+
+// Global value numbering over the dominator tree (M8.8 experiment).
+//
+// A scoped hash table carries value numbers from a block into the blocks it
+// dominates: an expression repeated in a dominated block is replaced by the
+// first one. The scope is undone on the way out so sibling branches never see
+// each other's values.
+
+@(private)
+Dom_Set :: struct {
+	bits:  []u64,
+	words: int,
+}
+
+@(private)
+dom_has :: proc(d: Dom_Set, b, x: int) -> bool {
+	return d.bits[b * d.words + x / 64] & (u64(1) << u64(x % 64)) != 0
+}
+
+@(private)
+dom_set :: proc(d: Dom_Set, b, x: int) {
+	d.bits[b * d.words + x / 64] |= u64(1) << u64(x % 64)
+}
+
+// compute_immediate_dominators returns the immediate dominator of every block
+// (-1 for the entry).
+@(private)
+compute_immediate_dominators :: proc(fn: ^Function) -> []int {
+	n := len(fn.blocks)
+	words := (n + 63) / 64
+	bits := make([]u64, n * words)
+	d := Dom_Set{bits = bits, words = words}
+	for b in 0 ..< n {
+		for w in 0 ..< words {
+			bits[b * words + w] = ~u64(0)
+		}
+	}
+	dom_set(d, 0, 0)
+	for changed := true; changed; {
+		changed = false
+		for b in 1 ..< n {
+			acc := make([]u64, words)
+			defer delete(acc)
+			for w in 0 ..< words {
+				acc[w] = ~u64(0)
+			}
+			has_pred := false
+			for p in fn.blocks[b].preds {
+				has_pred = true
+				for w in 0 ..< words {
+					acc[w] &= bits[int(p) * words + w]
+				}
+			}
+			if !has_pred {
+				// Unreachable block: only itself, so it never joins the
+				// dominator tree of the entry.
+				for w in 0 ..< words {
+					acc[w] = 0
+				}
+			}
+			acc[b / 64] |= u64(1) << u64(b % 64)
+			for w in 0 ..< words {
+				if bits[b * words + w] != acc[w] {
+					bits[b * words + w] = acc[w]
+					changed = true
+				}
+			}
+		}
+	}
+	// Immediate dominator: the dominator with the largest dominator set.
+	idom := make([]int, n)
+	depth := make([]int, n)
+	for b in 0 ..< n {
+		cnt := 0
+		for x in 0 ..< n {
+			if dom_has(d, b, x) {
+				cnt += 1
+			}
+		}
+		depth[b] = cnt
+	}
+	idom[0] = -1
+	for b in 1 ..< n {
+		best := -1
+		for x in 0 ..< n {
+			if x == b || !dom_has(d, b, x) {
+				continue
+			}
+			if best < 0 || depth[x] > depth[best] {
+				best = x
+			}
+		}
+		idom[b] = best
+	}
+	delete(bits)
+	return idom
+}
+
+@(private)
+gvn_block :: proc(fn: ^Function, block: int, idom: []int, seen: ^map[Cse_Key]Value_ID, parent: []Value_ID, unified: ^int) {
+	inserted := make([dynamic]Cse_Key)
+	defer delete(inserted)
+	for inst_idx in fn.blocks[block].insts {
+		inst := &fn.insts[int(inst_idx)]
+		if inst.result == INVALID_VALUE {
+			continue
+		}
+		key, ok := cse_key(fn, inst)
+		if !ok {
+			continue
+		}
+		for i in 0 ..< int(key.n) {
+			key.args[i] = uf_find(parent, key.args[i])
+		}
+		res := uf_find(parent, inst.result)
+		if prev, has := seen[key]; has {
+			prev_root := uf_find(parent, prev)
+			if res != prev_root {
+				parent[int(res)] = prev_root
+				unified^ += 1
+			}
+		} else {
+			seen[key] = res
+			append(&inserted, key)
+		}
+	}
+	for c in 1 ..< len(fn.blocks) {
+		if idom[c] == block {
+			gvn_block(fn, c, idom, seen, parent, unified)
+		}
+	}
+	// Undo this block's insertions: siblings must not see them.
+	for k in inserted {
+		delete_key(seen, k)
+	}
+}
+
+// gvn performs dominator-scoped global value numbering. Returns the number of
+// unified values.
+gvn :: proc(fn: ^Function) -> int {
+	if len(fn.blocks) == 0 {
+		return 0
+	}
+	idom := compute_immediate_dominators(fn)
+	defer delete(idom)
+	parent := make([]Value_ID, len(fn.values))
+	defer delete(parent)
+	for &p, i in parent {
+		p = Value_ID(i)
+	}
+	seen := make(map[Cse_Key]Value_ID)
+	defer delete(seen)
+	unified := 0
+	gvn_block(fn, 0, idom, &seen, parent, &unified)
+	if unified == 0 {
+		return 0
+	}
+	apply_uf_rewrite(fn, parent)
+	return unified
 }

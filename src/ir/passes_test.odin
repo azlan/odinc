@@ -289,7 +289,7 @@ main :: proc() -> int {
 
 // Local value numbering unifies repeated pure computations in one block.
 @(test)
-test_local_cse_unifies_duplicates :: proc(t: ^testing.T) {
+test_gvn_unifies_duplicates :: proc(t: ^testing.T) {
 	tt: types.Table
 	types.table_init(&tt)
 	defer types.table_destroy(&tt)
@@ -305,7 +305,7 @@ test_local_cse_unifies_duplicates :: proc(t: ^testing.T) {
 	y := add(&b, types.INT, x, x)
 	_ = add(&b, types.INT, x, x) // duplicate of y
 	ret(&b, y)
-	testing.expect_value(t, local_cse(&fn), 1)
+	testing.expect_value(t, gvn(&fn), 1)
 }
 
 // A load right after a store to the same address forwards the stored value;
@@ -337,7 +337,7 @@ test_store_load_forward :: proc(t: ^testing.T) {
 // Pointer arithmetic is not CSE-able across different offsets/strides: the
 // offset lives in the instruction's size/align fields, not in its operands.
 @(test)
-test_local_cse_keeps_distinct_pointer_math :: proc(t: ^testing.T) {
+test_gvn_keeps_distinct_pointer_math :: proc(t: ^testing.T) {
 	tt: types.Table
 	types.table_init(&tt)
 	defer types.table_destroy(&tt)
@@ -359,7 +359,37 @@ test_local_cse_keeps_distinct_pointer_math :: proc(t: ^testing.T) {
 	// fewer afterwards.
 	nvals := len(fn.values)
 	ninsts := len(fn.insts)
-	testing.expect_value(t, local_cse(&fn), 1)
+	testing.expect_value(t, gvn(&fn), 1)
 	testing.expect_value(t, len(fn.values), nvals - 1)
 	testing.expect_value(t, len(fn.insts), ninsts - 1)
+}
+
+// GVN carries value numbers into dominated blocks, and only there: a sibling
+// branch must not reuse the other branch's values.
+@(test)
+test_gvn_across_dominated_blocks :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+	fn: Function
+	function_init(&fn, "gvn_dom")
+	defer function_destroy(&fn)
+	b: Builder
+	builder_init(&b, &tt, &fn)
+	entry := create_block(&b)
+	switch_block(&b, entry)
+	slot := alloca(&b, types.INT)
+	x := load(&b, slot, types.INT)
+	y := add(&b, types.INT, x, x)
+	then_block := create_block(&b)
+	else_block := create_block(&b)
+	cond := icmp(&b, .Gt, types.INT, y, x)
+	cond_br(&b, cond, then_block, else_block)
+	switch_block(&b, then_block)
+	_ = add(&b, types.INT, x, x) // same as y: unified (entry dominates)
+	ret(&b, y)
+	switch_block(&b, else_block)
+	_ = add(&b, types.INT, x, x) // sibling: cannot see the then-block's values
+	ret(&b, x)
+	testing.expect_value(t, gvn(&fn), 2)
 }

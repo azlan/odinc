@@ -98,12 +98,12 @@ run_passes :: proc(fn: ^Function, tt: ^types.Table, mode: Pass_Mode = .Basic, ve
 		if verify_each && !verify_ok(fn, tt, "copy propagation") {
 			return stats, false
 		}
-		if n := local_cse(fn); n > 0 {
+		if n := gvn(fn); n > 0 {
 			stats.cse += n
 			changed = true
 		}
-		maybe_dump(fn, tt, "local cse")
-		if verify_each && !verify_ok(fn, tt, "local CSE") {
+		maybe_dump(fn, tt, "gvn")
+		if verify_each && !verify_ok(fn, tt, "GVN") {
 			return stats, false
 		}
 		if n := store_load_forward(fn, tt); n > 0 {
