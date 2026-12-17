@@ -550,6 +550,11 @@ run_command :: proc(cmd: []string) -> (exit: int, stdout, stderr: []u8, ok: bool
 // compiler and runs the binary, then compares its exit status with the
 // interpreted IR result. It needs ODINC_BIN (set by tests/run.sh) and is
 // skipped when running the package standalone.
+//
+// The same 26 cases are also built with -backend:ssa: the SSA backend must
+// produce the identical exit status, and the timing report must show that the
+// SSA backend actually emitted at least one procedure (otherwise the
+// comparison would be vacuous).
 @(test)
 test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 	odinc := os.get_env("ODINC_BIN", context.allocator)
@@ -606,8 +611,73 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 		_ = run_err
 		delete(run_out)
 		delete(run_err)
+
+		// Same program through the SSA backend.
+		ssa_bin := fmt.aprintf("%s/main_ssa", dir)
+		defer delete(ssa_bin)
+		ssa_exit, ssa_out, ssa_err, ssa_ok := run_command([]string{odinc, "build", src_path, "-o", ssa_bin, "-backend:ssa", "-show-timings", "-no-cache"})
+		if !ssa_ok || ssa_exit != 0 {
+			testing.expectf(t, false, "%s: odinc build -backend:ssa failed (%d): %s", c.name, ssa_exit, ssa_err)
+			delete(ssa_out)
+			delete(ssa_err)
+			continue
+		}
+		delete(ssa_out)
+		ssa_stats := string(ssa_err)
+		emitted := 0
+		fell_back := 0
+		if at := index_of(ssa_stats, "ssa backend: "); at >= 0 {
+			rest := ssa_stats[at + len("ssa backend: "):]
+			if p := index_of(rest, " proc(s) emitted, "); p >= 0 {
+				emitted = parse_leading_int(rest[:p])
+				rest2 := rest[p + len(" proc(s) emitted, "):]
+				if q := index_of(rest2, " fell back"); q >= 0 {
+					fell_back = parse_leading_int(rest2[:q])
+				}
+			}
+		}
+		testing.expectf(t, emitted > 0, "%s: ssa backend emitted no procedure:\n%s", c.name, ssa_stats)
+		testing.expectf(t, fell_back == 0, "%s: ssa backend fell back %d time(s):\n%s", c.name, fell_back, ssa_stats)
+		ssa_run_exit, ssa_run_out, ssa_run_err, ssa_run_ok := run_command([]string{ssa_bin})
+		if !ssa_run_ok {
+			testing.expectf(t, false, "%s: cannot run SSA-compiled binary", c.name)
+			continue
+		}
+		testing.expectf(t, ssa_run_exit == run_exit, "%s: ssa backend exit %d != direct emitter exit %d (%d proc(s) emitted, %d fell back)", c.name, ssa_run_exit, run_exit, emitted, fell_back)
+		_ = ssa_run_out
+		_ = ssa_run_err
+		delete(ssa_run_out)
+		delete(ssa_run_err)
 		_ = os.remove_all(dir)
 	}
+}
+
+// index_of returns the byte offset of `needle` in `text`, or -1.
+@(private)
+index_of :: proc(text, needle: string) -> int {
+	if len(needle) == 0 || len(needle) > len(text) {
+		return -1
+	}
+	for i in 0 ..= len(text) - len(needle) {
+		if text[i:i + len(needle)] == needle {
+			return i
+		}
+	}
+	return -1
+}
+
+// parse_leading_int parses a decimal prefix of `text` (stops at the first
+// non-digit); returns 0 when there is no digit.
+@(private)
+parse_leading_int :: proc(text: string) -> int {
+	value := 0
+	for ch in text {
+		if ch < '0' || ch > '9' {
+			break
+		}
+		value = value * 10 + int(ch - '0')
+	}
+	return value
 }
 
 // Golden dump of lowered IR for a small program: pins the lowering shape
@@ -674,3 +744,5 @@ main :: proc() -> int {
 `
 	testing.expect_value(t, got, want)
 }
+
+
