@@ -46,7 +46,7 @@ is_generated_type_name :: proc(name: string) -> bool {
 }
 
 @(private)
-memo_nominal :: proc(t: ^Table, memo: ^Key_Memo) -> []string {
+memo_nominal :: #force_inline proc(t: ^Table, memo: ^Key_Memo) -> []string {
 	if !memo.nominal_ready {
 		names := make([]string, len(t.infos))
 		// Declared names first: they are what the AST refers to (`find_named_exact`),

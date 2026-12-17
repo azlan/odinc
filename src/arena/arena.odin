@@ -44,7 +44,7 @@ allocator :: proc(a: ^Arena) -> runtime.Allocator {
 }
 
 @(private)
-arena_alloc :: proc(a: ^Arena, size, alignment: int, zero: bool) -> rawptr #no_bounds_check {
+arena_alloc :: #force_inline proc(a: ^Arena, size, alignment: int, zero: bool) -> rawptr #no_bounds_check {
 	if size <= 0 {
 		return nil
 	}
