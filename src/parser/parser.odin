@@ -76,6 +76,7 @@ Parser :: struct {
 
 suppress_struct_literal: bool,
 	in_where_cond: bool,
+	has_caller_loc: bool,
 }
 
 	@(private)
@@ -2849,19 +2850,23 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 		append(&globals, ng2)
 	}
 	delete(p.nested_globals)
-	for &pr_fx in procs {
-		for bs_fx in pr_fx.body {
-			fixup_location_stmt(bs_fx, file, procs[:])
+	// The location fixup walks every parsed node; #caller_location/#location
+	// are rare, so skip the whole pass for files that never used them.
+	if p.has_caller_loc {
+		for &pr_fx in procs {
+			for bs_fx in pr_fx.body {
+				fixup_location_stmt(bs_fx, file, procs[:])
+			}
+			for &pm_fx in pr_fx.params {
+				fixup_location_expr(pm_fx.default_expr, file, procs[:])
+			}
 		}
-		for &pm_fx in pr_fx.params {
-			fixup_location_expr(pm_fx.default_expr, file, procs[:])
+		for &cd_fx in consts {
+			fixup_location_expr(cd_fx.expr, file, procs[:])
 		}
-	}
-	for &cd_fx in consts {
-		fixup_location_expr(cd_fx.expr, file, procs[:])
-	}
-	for &gd_fx in globals {
-		fixup_location_expr(gd_fx.expr, file, procs[:])
+		for &gd_fx in globals {
+			fixup_location_expr(gd_fx.expr, file, procs[:])
+		}
 	}
 	f.procs = procs[:]
 	f.consts = consts[:]
@@ -8722,6 +8727,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			loc_line3, loc_col3 := loc_from_tok(file, start_tok)
 			node := alloc_expr(p)
 			node.kind = .Caller_Location
+			p.has_caller_loc = true
 			node.pos = start_tok.pos
 			node.name = loc_arg_name if loc_arg_name != "" else p.cur_proc_name
 			node.pkg = loc_arg_name
@@ -8739,6 +8745,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			loc_line, loc_col := loc_from_tok(file, start_tok)
 			node := alloc_expr(p)
 			node.kind = .Caller_Location
+			p.has_caller_loc = true
 			node.pos = start_tok.pos
 			node.name = p.cur_proc_name
 			cl := alloc_call_loc(p)
