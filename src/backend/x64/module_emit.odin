@@ -14,12 +14,16 @@ FRAME_SLOT_SIZE :: 8
 FRAME_ALIGNMENT :: 16
 
 Emitted_Module :: struct {
-	text: []u8,
-	rodata: []u8,
-	data: []u8,
-	entry_offset: int,
-	symbols: []elf.Symbol,
-	relocations: []elf.Relocation,
+	text:          []u8,
+	rodata:        []u8,
+	data:          []u8,
+	entry_offset:  int,
+	symbols:       []elf.Symbol,
+	relocations:   []elf.Relocation,
+	// SSA backend statistics: procedures it emitted and procedures that fell
+	// back to the direct emitter. Zero when the direct backend was used.
+	ssa_procs:     int,
+	ssa_fallbacks: int,
 }
 
 @(private)
@@ -74,8 +78,10 @@ Direct_Call_Result :: struct {
 
 @(private)
 Module_Builder :: struct {
-	e: Emitter,
+	e:       Emitter,
 	program: ^checked.Program,
+	backend: Backend,
+	ssa:     SSA_State,
 	call_fixups: [dynamic]Call_Fixup,
 	proc_value_fixups: [dynamic]Call_Fixup,
 	helper_call_fixups: [dynamic]Call_Fixup,
@@ -17907,6 +17913,7 @@ module_builder_init :: proc(m: ^Module_Builder) {
 
 @(private)
 module_builder_deinit :: proc(m: ^Module_Builder) {
+	ssa_state_destroy(m)
 	delete(m.needed_ti_table)
 	delete(m.map_info_fixups)
 	delete(m.map_cell_fixups)
@@ -18338,5 +18345,14 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		sym_type = .Func,
 	}
 
-	return Emitted_Module{text = text, rodata = rodata, data = data, entry_offset = 0, symbols = symbols, relocations = relocs}
+	return Emitted_Module{
+		text = text,
+		rodata = rodata,
+		data = data,
+		entry_offset = 0,
+		symbols = symbols,
+		relocations = relocs,
+		ssa_procs = m.ssa.emitted,
+		ssa_fallbacks = m.ssa.fell_back,
+	}
 }

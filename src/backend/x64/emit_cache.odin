@@ -136,6 +136,12 @@ emit_one_proc :: proc(m: ^Module_Builder, offsets: []int, i: int) -> (start, end
 		end = len(m.e.code)
 		return
 	}
+	if m.backend == .SSA {
+		if emit_procedure_ssa(m, offsets, i) {
+			end = len(m.e.code)
+			return
+		}
+	}
 	emit_procedure(m, offsets, i, pd)
 	end = len(m.e.code)
 	return
@@ -153,6 +159,7 @@ Emit_Stats :: struct {
 Emit_Cache :: struct {
 	valid:         bool,
 	freestanding:  bool,
+	backend:       Backend,
 	proc_count:    int,
 	global_count:  int,
 	type_count:    int,
@@ -434,11 +441,11 @@ span_bytes_equal :: proc(live: []u8, now: Span, old: []u8, was: Span) -> bool {
 }
 
 @(private)
-cache_compatible :: proc(cache: ^Emit_Cache, program: ^checked.Program, freestanding: bool) -> bool {
+cache_compatible :: proc(cache: ^Emit_Cache, program: ^checked.Program, freestanding: bool, backend: Backend) -> bool {
 	if cache == nil || !cache.valid {
 		return false
 	}
-	if cache.freestanding != freestanding || !cache.helpers_empty {
+	if cache.freestanding != freestanding || cache.backend != backend || !cache.helpers_empty {
 		return false
 	}
 	if cache.proc_count != len(program.procs) || cache.global_count != len(program.globals) {
@@ -465,10 +472,11 @@ cache_compatible :: proc(cache: ^Emit_Cache, program: ^checked.Program, freestan
 @(private)
 module_builder_reset :: proc(m: ^Module_Builder) {
 	program := m.program
+	backend := m.backend
 	e := m.e
 	resize(&e.code, 0)
 	module_builder_deinit(m)
-	m^ = Module_Builder{program = program}
+	m^ = Module_Builder{program = program, backend = backend}
 	m.e = e
 	module_builder_init(m)
 }
@@ -477,8 +485,8 @@ module_builder_reset :: proc(m: ^Module_Builder) {
 // allows replaying cached procedure bytes and only `changed` procedures need
 // re-emission. Any incompatibility falls back to a full emit. The cache is
 // refreshed on every successful call and allocated with `cache_alloc`.
-emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache: ^Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^Emit_Stats = nil) -> Emitted_Module {
-	m := Module_Builder{program = program}
+emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache: ^Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^Emit_Stats = nil, backend: Backend = .Direct) -> Emitted_Module {
+	m := Module_Builder{program = program, backend = backend}
 	module_builder_init(&m)
 	defer module_builder_deinit(&m)
 	emitter_init(&m.e, 256)
@@ -487,7 +495,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	offsets := make([]int, proc_count)
 	defer delete(offsets)
 
-	if cache != nil && cache_compatible(cache, program, freestanding) {
+	if cache != nil && cache_compatible(cache, program, freestanding, backend) {
 		capture: Emit_Capture
 		capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
 		defer delete(capture.proc_ranges)
@@ -528,6 +536,7 @@ store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capt
 	program := m.program
 	cache.valid = true
 	cache.freestanding = freestanding
+	cache.backend = m.backend
 	cache.proc_count = len(program.procs)
 	cache.global_count = len(program.globals)
 	cache.type_count = len(program.types.infos)

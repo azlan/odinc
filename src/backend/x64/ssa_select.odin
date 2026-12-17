@@ -1,0 +1,757 @@
+package x64
+
+import ir "../../ir"
+import types "../../types"
+
+// M8.2: instruction selection from the typed SSA IR (src/ir) to MIR.
+//
+// The selector covers the scalar subset that src/ir/lower.odin already lowers:
+// one-word integers, booleans, pointers and floats, with alloca/load/store,
+// field and element pointers, globals, direct calls, branches, phis and
+// returns. Anything outside the subset fails cleanly (`ok = false`) so the
+// caller can fall back to the direct emitter for that procedure. Selection
+// never emits code: a failed selection leaves no trace.
+//
+// Patterns applied here:
+// - ICmp feeding a Cond_Br is fused: Cmp sets flags, Jcc consumes them, and no
+//   boolean is materialized (only when the compare has no other use).
+// - Elem_Ptr becomes one MIR instruction the encoder expands to
+//   base + index*stride + offset.
+// - Calls expand to ABI moves (classify_arguments), the Call pseudo-op, and
+//   result moves out of the ABI return registers.
+// - Phi nodes become copies on the incoming edges (edge trampolines split
+//   conditional edges so copies only run on their own edge).
+
+@(private)
+Sel :: struct {
+	m:         ^Module_Builder,
+	fn:        ^ir.Function,
+	mir:       ^M_Function,
+	tt:        ^types.Table,
+	vreg_of:   []VReg, // per IR value; INVALID_VREG when not materialized yet
+	use_count: []int,  // per IR value
+	fused:     []bool, // ICmp fused into the following Cond_Br
+	elided:    []bool, // Proc_Addr used only as a call callee: no code
+	failed:    bool,
+	reason:    string,
+}
+
+@(private)
+sel_fail :: proc(s: ^Sel, reason: string) {
+	if !s.failed {
+		s.failed = true
+		s.reason = reason
+	}
+}
+
+// select_function lowers `fn` into `mir`. Returns false (with a reason) when the
+// function uses a construct outside the M8.2 subset; `mir` may hold a partial
+// instruction list, which the caller discards.
+select_function :: proc(m: ^Module_Builder, fn: ^ir.Function, mir: ^M_Function) -> (ok: bool, reason: string) {
+	s := Sel{m = m, fn = fn, mir = mir, tt = &m.program.types}
+	s.vreg_of = make([]VReg, len(fn.values))
+	defer delete(s.vreg_of)
+	for &v in s.vreg_of {
+		v = INVALID_VREG
+	}
+	s.use_count = make([]int, len(fn.values))
+	defer delete(s.use_count)
+	s.fused = make([]bool, len(fn.values))
+	defer delete(s.fused)
+	s.elided = make([]bool, len(fn.values))
+	defer delete(s.elided)
+	sel_prepare(&s)
+
+	// Entry parameters are pre-defined values; give each one a vreg so the
+	// prologue can store incoming ABI locations into its slot.
+	for p in fn.params {
+		v := sel_vreg(&s, p)
+		if s.failed {
+			break
+		}
+		append(&mir.params, v)
+	}
+	for &blk, bi in fn.blocks {
+		if s.failed {
+			break
+		}
+		m_emit(mir, M_Instr{op = .Label, imm = i64(bi)})
+		for ii in 0 ..< len(blk.insts) {
+			inst := &fn.insts[int(blk.insts[ii])]
+			if inst.kind == .Phi {
+				_ = sel_vreg(&s, inst.result)
+				continue
+			}
+			if ir.is_terminator(inst.kind) {
+				sel_terminator(&s, ir.Block_ID(bi), inst)
+			} else {
+				sel_inst(&s, inst)
+			}
+			if s.failed {
+				break
+			}
+		}
+	}
+	if s.failed {
+		return false, s.reason
+	}
+	// The shared epilogue label is allocated after every block label (block
+	// ids double as label ids).
+	if u32(len(fn.blocks)) > mir.next_label {
+		mir.next_label = u32(len(fn.blocks))
+	}
+	mir.epilogue = m_new_label(mir)
+	return true, ""
+}
+
+@(private)
+sel_prepare :: proc(s: ^Sel) {
+	fn := s.fn
+	for ii in 0 ..< len(fn.insts) {
+		inst := &fn.insts[ii]
+		for a in ir.inst_args(fn, inst) {
+			if int(a) < len(s.use_count) {
+				s.use_count[int(a)] += 1
+			}
+		}
+	}
+	// Fused compares: an ICmp whose only use is the Cond_Br right after it in
+	// the same block. Flags survive exactly to that branch.
+	for &blk in fn.blocks {
+		if len(blk.insts) < 2 {
+			continue
+		}
+		for ii in 0 ..< len(blk.insts) - 1 {
+			inst := &fn.insts[int(blk.insts[ii])]
+			nxt := &fn.insts[int(blk.insts[ii + 1])]
+			if inst.kind != .ICmp || inst.result == ir.INVALID_VALUE || nxt.kind != .Cond_Br {
+				continue
+			}
+			nxt_args := ir.inst_args(fn, nxt)
+			if len(nxt_args) == 3 && nxt_args[0] == inst.result && s.use_count[int(inst.result)] == 1 {
+				s.fused[int(inst.result)] = true
+			}
+		}
+	}
+	// Elidable Proc_Addr: single use as a call callee. The Call encodes the
+	// callee index directly, so the address value needs no code.
+	for &blk in fn.blocks {
+		for inst_idx in blk.insts {
+			inst := &fn.insts[int(inst_idx)]
+			if inst.kind != .Call {
+				continue
+			}
+			args := ir.inst_args(fn, inst)
+			if len(args) == 0 {
+				continue
+			}
+			callee := args[0]
+			if int(callee) >= len(s.use_count) || s.use_count[int(callee)] != 1 {
+				continue
+			}
+			def := fn.values[int(callee)].inst
+			if def == max(u32) || fn.insts[int(def)].kind != .Proc_Addr {
+				continue
+			}
+			s.elided[int(callee)] = true
+		}
+	}
+}
+
+@(private)
+sel_class :: proc(s: ^Sel, type_id: types.ID) -> (ir.Val_Class, bool) {
+	if type_id == types.INVALID {
+		return .Invalid, false
+	}
+	cls := ir.value_class(s.tt, type_id)
+	return cls, cls == .Int || cls == .Float
+}
+
+@(private)
+sel_vreg :: proc(s: ^Sel, value: ir.Value_ID) -> VReg {
+	if s.failed {
+		return INVALID_VREG
+	}
+	vi := int(value)
+	if vi < 0 || vi >= len(s.vreg_of) {
+		sel_fail(s, "value index out of range")
+		return INVALID_VREG
+	}
+	if s.vreg_of[vi] != INVALID_VREG {
+		return s.vreg_of[vi]
+	}
+	info := s.fn.values[vi]
+	cls, ok := sel_class(s, info.type)
+	if !ok {
+		sel_fail(s, "value class not supported by the SSA backend")
+		return INVALID_VREG
+	}
+	v := m_new_vreg(s.mir, cls, info.type)
+	s.vreg_of[vi] = v
+	return v
+}
+
+@(private)
+sel_kind :: proc(s: ^Sel, type_id: types.ID) -> types.Kind {
+	return types.kind_of(s.tt, type_id)
+}
+
+@(private)
+sel_is_float :: proc(s: ^Sel, type_id: types.ID) -> bool {
+	k := sel_kind(s, type_id)
+	return k == .F32 || k == .F64
+}
+
+// sel_mem_kind_ok reports whether Load/Store can encode a value of this type:
+// one machine word, no bit-set masking, no aggregates. F16 is a raw 16-bit move
+// at memory boundaries, so it is allowed here.
+@(private)
+sel_mem_kind_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
+	k := sel_kind(s, type_id)
+	#partial switch k {
+	case .F32, .F64:
+		return true
+	case .Bool, .U8, .I8, .U16, .I16, .U32, .I32, .Int, .I64, .U64, .F16,
+	     .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .CString, .Typeid:
+		return true
+	}
+	return false
+}
+
+// sel_arith_type_ok reports whether arithmetic/comparison/conversion ops have
+// correct SSA semantics for this type. F16 needs legalization (its arithmetic
+// is float arithmetic, not integer arithmetic on the bits) and Bit_Set needs
+// range masking; both are outside M8.2 and fall back to the direct emitter.
+@(private)
+sel_arith_type_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
+	k := sel_kind(s, type_id)
+	if k == .F16 || k == .Bit_Set {
+		return false
+	}
+	return true
+}
+
+// --- Instruction selection ---
+
+@(private)
+sel_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
+	args := ir.inst_args(s.fn, inst)
+	if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) || !sel_arith_type_ok(s, s.fn.values[int(args[1])].type) {
+		sel_fail(s, "unsupported arithmetic type")
+		return
+	}
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	b := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	m_emit(s.mir, M_Instr{op = op, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b)})
+}
+
+@(private)
+sel_un :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
+	args := ir.inst_args(s.fn, inst)
+	if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
+		sel_fail(s, "unsupported unary type")
+		return
+	}
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	if s.failed {
+		return
+	}
+	m_emit(s.mir, M_Instr{op = op, type = inst.type, type2 = s.fn.values[int(args[0])].type, dst = m_vreg(v), a = m_vreg(a)})
+}
+
+@(private)
+sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	#partial switch inst.kind {
+	case .Const_Int:
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = inst.type, dst = m_vreg(v), imm = i64(inst.int_value)})
+
+	case .Const_Float:
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		bits: u64
+		if sel_kind(s, inst.type) == .F32 {
+			bits = u64(transmute(u32)f32(inst.float_value))
+		} else {
+			bits = transmute(u64)inst.float_value
+		}
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = inst.type, dst = m_vreg(v), imm = i64(bits)})
+
+	case .Undef:
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = inst.type, dst = m_vreg(v)})
+
+	case .Copy:
+		sel_un(s, inst, .Mov)
+
+	case .Add:   sel_bin(s, inst, .Add)
+	case .Sub:   sel_bin(s, inst, .Sub)
+	case .Mul:   sel_bin(s, inst, .IMul)
+	case .And:   sel_bin(s, inst, .And)
+	case .Or:    sel_bin(s, inst, .Or)
+	case .Xor:   sel_bin(s, inst, .Xor)
+	case .Shl:   sel_bin(s, inst, .Shl)
+	case .Shr:   sel_bin(s, inst, .Shr)
+	case .Sar:   sel_bin(s, inst, .Sar)
+	case .Neg:   sel_un(s, inst, .Neg)
+	case .Not:   sel_un(s, inst, .Not)
+
+	case .SDiv, .UDiv, .SRem, .URem:
+		signed := inst.kind == .SDiv || inst.kind == .SRem
+		op := M_Op.Div if inst.kind == .SDiv || inst.kind == .UDiv else M_Op.Rem
+		sel_bin(s, inst, op)
+		if s.failed {
+			return
+		}
+		s.mir.insts[len(s.mir.insts) - 1].op2 = u8(1) if signed else u8(0)
+
+	case .FAdd: sel_bin(s, inst, .FAdd)
+	case .FSub: sel_bin(s, inst, .FSub)
+	case .FMul: sel_bin(s, inst, .FMul)
+	case .FDiv: sel_bin(s, inst, .FDiv)
+	case .FNeg: sel_un(s, inst, .FNeg)
+
+	case .ICmp:
+		if !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
+			sel_fail(s, "comparison of unsupported type")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, args[0])
+		b := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Cmp, type = inst.type, a = m_vreg(a), b = m_vreg(b)})
+		if !s.fused[int(inst.result)] {
+			m_emit(s.mir, M_Instr{op = .Setcc, type = inst.type, dst = m_vreg(v), op2 = inst.op})
+		}
+
+	case .FCmp:
+		if !sel_is_float(s, s.fn.values[int(args[0])].type) {
+			sel_fail(s, "float comparison of unsupported type")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, args[0])
+		b := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .UCmp, type = s.fn.values[int(args[0])].type, a = m_vreg(a), b = m_vreg(b)})
+		m_emit(s.mir, M_Instr{op = .Setcc_F, type = inst.type, dst = m_vreg(v), op2 = inst.op})
+
+	case .Ext:
+		if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
+			sel_fail(s, "unsupported extend")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Ext, type = inst.type, type2 = s.fn.values[int(args[0])].type, dst = m_vreg(v), a = m_vreg(a), op2 = inst.op & 1})
+
+	case .Trunc:
+		if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
+			sel_fail(s, "unsupported truncate")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Trunc, type = inst.type, dst = m_vreg(v), a = m_vreg(a)})
+
+	case .Bitcast:
+		if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
+			sel_fail(s, "unsupported bitcast")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		src_type := s.fn.values[int(args[0])].type
+		src_cls, _ := sel_class(s, src_type)
+		dst_cls, _ := sel_class(s, inst.type)
+		op := M_Op.Mov
+		if src_cls == .Int && dst_cls == .Float {
+			op = .Bitcast_Int_Float
+		} else if src_cls == .Float && dst_cls == .Int {
+			op = .Bitcast_Float_Int
+		}
+		m_emit(s.mir, M_Instr{op = op, type = inst.type, type2 = src_type, dst = m_vreg(v), a = m_vreg(a)})
+
+	case .SIToFP: sel_un(s, inst, .SIToFP)
+	case .UIToFP: sel_un(s, inst, .UIToFP)
+	case .FPToSI: sel_un(s, inst, .FPToSI)
+	case .FPToUI: sel_un(s, inst, .FPToUI)
+	case .FPExt:  sel_un(s, inst, .FPExt)
+	case .FPTrunc: sel_un(s, inst, .FPTrunc)
+
+	case .Alloca:
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		if inst.align > 16 {
+			sel_fail(s, "over-aligned alloca")
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Alloca, type = inst.type, dst = m_vreg(v), size = inst.size, align = inst.align})
+
+	case .Load:
+		v := sel_vreg(s, inst.result)
+		p := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		if !sel_mem_kind_ok(s, inst.type) {
+			sel_fail(s, "load of unsupported type")
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(p)})
+
+	case .Store:
+		p := sel_vreg(s, args[0])
+		val := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		vt := s.fn.values[int(args[1])].type
+		if !sel_mem_kind_ok(s, vt) {
+			sel_fail(s, "store of unsupported type")
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Store, type = vt, a = m_vreg(p), b = m_vreg(val)})
+
+	case .Field_Ptr:
+		v := sel_vreg(s, inst.result)
+		base := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		if inst.size == 0 {
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg(base)})
+		} else {
+			m_emit(s.mir, M_Instr{op = .Lea, type = inst.type, dst = m_vreg(v), a = m_vreg(base), imm = inst.size})
+		}
+
+	case .Elem_Ptr:
+		v := sel_vreg(s, inst.result)
+		base := sel_vreg(s, args[0])
+		idx := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Elem_Ptr, type = inst.type, dst = m_vreg(v), a = m_vreg(base), b = m_vreg(idx), size = inst.size, align = inst.align})
+
+	case .Global_Addr:
+		gi := int(inst.int_value)
+		if gi < 0 || gi >= len(s.m.program.globals) {
+			sel_fail(s, "global index out of range")
+			return
+		}
+		// Emit-layout offsets are known before procedures are emitted; a
+		// negative offset means the global was not laid out (unreachable), in
+		// which case the direct emitter is the safe path.
+		if s.m.global_offsets != nil && (gi >= len(s.m.global_offsets) || s.m.global_offsets[gi] < 0) {
+			sel_fail(s, "global without an emit slot")
+			return
+		}
+		if s.m.program.globals[gi].is_thread_local {
+			sel_fail(s, "thread-local global")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Global_Addr, type = inst.type, dst = m_vreg(v), imm = i64(inst.int_value)})
+
+	case .Proc_Addr:
+		if s.elided[int(inst.result)] {
+			return
+		}
+		pi := int(inst.int_value)
+		if pi < 0 || pi >= len(s.m.program.procs) || s.m.program.procs[pi].is_foreign {
+			sel_fail(s, "unsupported procedure address")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Proc_Addr, type = inst.type, dst = m_vreg(v), imm = i64(inst.int_value)})
+
+	case .Select:
+		v := sel_vreg(s, inst.result)
+		cond := sel_vreg(s, args[0])
+		x := sel_vreg(s, args[1])
+		y := sel_vreg(s, args[2])
+		if s.failed {
+			return
+		}
+		then_l := m_new_label(s.mir)
+		done_l := m_new_label(s.mir)
+		m_emit(s.mir, M_Instr{op = .Test, type = inst.type, a = m_vreg(cond)})
+		m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(then_l), op2 = u8(ir.Cmp_Pred.Ne)})
+		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg(y)})
+		m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(done_l)})
+		m_emit(s.mir, M_Instr{op = .Label, imm = i64(then_l)})
+		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg(x)})
+		m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
+
+	case .Call:
+		sel_call(s, inst)
+
+	case:
+		sel_fail(s, "unsupported IR instruction")
+	}
+}
+
+@(private)
+sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	if len(args) < 1 {
+		sel_fail(s, "call without a callee")
+		return
+	}
+	callee_v := args[0]
+	def := s.fn.values[int(callee_v)].inst
+	if def == max(u32) {
+		sel_fail(s, "indirect call")
+		return
+	}
+	callee_inst := &s.fn.insts[int(def)]
+	if callee_inst.kind != .Proc_Addr {
+		sel_fail(s, "indirect call")
+		return
+	}
+	callee_idx := int(callee_inst.int_value)
+	if callee_idx < 0 || callee_idx >= len(s.m.program.procs) {
+		sel_fail(s, "callee index out of range")
+		return
+	}
+	callee := &s.m.program.procs[callee_idx]
+	if callee.is_foreign || callee.is_asm || callee.is_stub || callee.is_builtin_wrapper {
+		sel_fail(s, "call to unsupported procedure kind")
+		return
+	}
+	if len(callee.returns) > 1 {
+		sel_fail(s, "call with multiple results")
+		return
+	}
+	arg_count := len(args) - 1
+	if arg_count != callee.param_count {
+		sel_fail(s, "call argument count mismatch")
+		return
+	}
+	append(&s.mir.calls, callee_idx)
+
+	arg_types := make([]types.ID, arg_count)
+	defer delete(arg_types)
+	for i in 0 ..< arg_count {
+		arg_types[i] = callee.locals[i].type
+	}
+	layout := classify_arguments(s.tt, callee.return_type, false, arg_types, callee.has_context, false)
+	defer delete(layout.locations)
+	if layout.uses_sret || layout.uses_multi_out {
+		sel_fail(s, "call with hidden result pointer")
+		return
+	}
+	stack_total := align_up_int(layout.stack_bytes, 16)
+	if stack_total > s.mir.outgoing {
+		s.mir.outgoing = stack_total
+	}
+
+	// Stack-passed arguments first, so scratch registers used by their copies
+	// do not clobber incoming register arguments.
+	for loc, i in layout.locations {
+		if loc.kind != .Stack {
+			continue
+		}
+		av := sel_vreg(s, args[i + 1])
+		if s.failed {
+			return
+		}
+		if !sel_mem_kind_ok(s, arg_types[i]) {
+			sel_fail(s, "stack argument of unsupported type")
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Store_Stack, type = arg_types[i], a = m_stack(loc.stack_offset), b = m_vreg(av)})
+	}
+	for loc, i in layout.locations {
+		if loc.kind != .Register {
+			continue
+		}
+		av := sel_vreg(s, args[i + 1])
+		if s.failed {
+			return
+		}
+		if loc.float_reg {
+			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_xmm(Xmm(u8(loc.reg_start))), a = m_vreg(av)})
+		} else {
+			if loc.words != 1 {
+				sel_fail(s, "multi-word call argument")
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_gp(ARG_REGS[loc.word_reg[0]]), a = m_vreg(av)})
+		}
+	}
+	if layout.has_context {
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.CONTEXT, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_imm(0)})
+	}
+	m_emit(s.mir, M_Instr{op = .Call, imm = i64(callee_idx)})
+
+	if inst.result != ir.INVALID_VALUE {
+		rv := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		cls, ok := sel_class(s, inst.type)
+		if !ok {
+			sel_fail(s, "call result of unsupported type")
+			return
+		}
+		if cls == .Float {
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_xmm(.XMM0)})
+		} else {
+			m_emit(s.mir, M_Instr{op = .Normalize, type = inst.type, dst = m_vreg(rv), a = m_gp(.RAX)})
+		}
+	}
+}
+
+// --- Terminators ---
+
+@(private)
+sel_block_has_phi :: proc(s: ^Sel, block: ir.Block_ID) -> bool {
+	if int(block) >= len(s.fn.blocks) || len(s.fn.blocks[int(block)].insts) == 0 {
+		return false
+	}
+	first := s.fn.insts[int(s.fn.blocks[int(block)].insts[0])]
+	return first.kind == .Phi
+}
+
+// sel_phi_copies emits the moves for the phis of `to` on the edge from `from`.
+// `edge` distinguishes the two edges of a Cond_Br (0 = then, 1 = else) since a
+// block can be both targets.
+@(private)
+sel_phi_copies :: proc(s: ^Sel, from, to: ir.Block_ID, edge: int) {
+	if s.failed || int(to) >= len(s.fn.blocks) {
+		return
+	}
+	for inst_idx in s.fn.blocks[int(to)].insts {
+		inst := &s.fn.insts[int(inst_idx)]
+		if inst.kind != .Phi {
+			break
+		}
+		preds := ir.inst_phi_preds(s.fn, inst)
+		incoming := ir.inst_args(s.fn, inst)
+		occ := 0
+		for p, i in preds {
+			if p != from {
+				continue
+			}
+			if occ != edge {
+				occ += 1
+				continue
+			}
+			dst := sel_vreg(s, inst.result)
+			src := sel_vreg(s, incoming[i])
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(dst), a = m_vreg(src)})
+			break
+		}
+	}
+}
+
+@(private)
+sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	#partial switch inst.kind {
+	case .Br:
+		to := ir.Block_ID(args[0])
+		sel_phi_copies(s, from, to, 0)
+		m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(u32(to))})
+
+	case .Cond_Br:
+		cond := args[0]
+		then_b := ir.Block_ID(args[1])
+		else_b := ir.Block_ID(args[2])
+		need_t := sel_block_has_phi(s, then_b)
+		need_e := sel_block_has_phi(s, else_b)
+		pred := ir.Cmp_Pred.Ne
+		fused := s.fused[int(cond)]
+		if fused {
+			def := s.fn.values[int(cond)].inst
+			pred = ir.Cmp_Pred(s.fn.insts[int(def)].op)
+		} else {
+			cv := sel_vreg(s, cond)
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Test, a = m_vreg(cv)})
+		}
+		if !need_t && !need_e {
+			m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(u32(then_b)), op2 = u8(pred)})
+			m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(u32(else_b))})
+			return
+		}
+		t_edge := m_new_label(s.mir)
+		m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(t_edge), op2 = u8(pred)})
+		if need_e {
+			sel_phi_copies(s, from, else_b, 1)
+		}
+		m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(u32(else_b))})
+		m_emit(s.mir, M_Instr{op = .Label, imm = i64(t_edge)})
+		sel_phi_copies(s, from, then_b, 0)
+		m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(u32(then_b))})
+
+	case .Ret:
+		if len(args) == 1 {
+			t := s.fn.values[int(args[0])].type
+			cls := ir.value_class(s.tt, t)
+			v := sel_vreg(s, args[0])
+			if s.failed {
+				return
+			}
+			if cls == .Float {
+				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM0), a = m_vreg(v)})
+			} else {
+				rt := t
+				if len(s.fn.return_types) > 0 {
+					rt = s.fn.return_types[0]
+				}
+				m_emit(s.mir, M_Instr{op = .Normalize, type = rt, dst = m_gp(.RAX), a = m_vreg(v)})
+			}
+		}
+		m_emit(s.mir, M_Instr{op = .Ret})
+
+	case .Unreachable:
+		m_emit(s.mir, M_Instr{op = .Ud2})
+
+	case:
+		sel_fail(s, "unsupported terminator")
+	}
+}

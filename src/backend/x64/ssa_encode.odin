@@ -1,0 +1,675 @@
+package x64
+
+import ir "../../ir"
+import types "../../types"
+import elf "../../object/elf"
+
+// M8.2: encode MIR to machine code with the existing encoder primitives.
+//
+// With all-spilled allocation no value is live in a register across MIR
+// instructions, so every instruction may use the whole caller-saved register
+// file as scratch. The encoding of one MIR instruction is a short fixed
+// sequence: load sources into scratch registers, apply the operation, store the
+// destination back to its frame slot.
+//
+// Labels are resolved at the end of the function with relative displacements
+// patched into the emitted bytes. Calls and procedure/global addresses become
+// the same fixups and relocations the direct emitter uses, so the linker stage
+// is shared.
+
+@(private)
+M_Encoder :: struct {
+	m:      ^Module_Builder,
+	fn:     ^M_Function,
+	slots:  []i32,
+	labels: [dynamic]int, // -1 when unbound
+	fixups: [dynamic]Jump_Fixup,
+	tt:     ^types.Table,
+	tmp_pb: Proc_Builder, // for helper sequences that take a Proc_Builder
+}
+
+// --- Labels ---
+
+@(private)
+enc_new_label :: proc(s: ^M_Encoder) -> u32 {
+	append(&s.labels, -1)
+	return u32(len(s.labels) - 1)
+}
+
+@(private)
+enc_bind :: proc(s: ^M_Encoder, id: u32) {
+	for len(s.labels) <= int(id) {
+		append(&s.labels, -1)
+	}
+	assert(s.labels[int(id)] == -1, "MIR label bound twice")
+	s.labels[int(id)] = len(s.m.e.code)
+}
+
+@(private)
+enc_jmp :: proc(s: ^M_Encoder, id: u32) {
+	off := jmp_rel32(&s.m.e)
+	append(&s.fixups, Jump_Fixup{disp_offset = off, label = int(id)})
+}
+
+@(private)
+enc_jcc :: proc(s: ^M_Encoder, cond: Condition, id: u32) {
+	off := jcc_rel32(&s.m.e, cond)
+	append(&s.fixups, Jump_Fixup{disp_offset = off, label = int(id)})
+}
+
+@(private)
+enc_patch :: proc(s: ^M_Encoder) {
+	for fix in s.fixups {
+		assert(fix.label >= 0 && fix.label < len(s.labels), "MIR jump to unknown label")
+		label := s.labels[fix.label]
+		assert(label >= 0, "unbound MIR label")
+		diff := label - (fix.disp_offset + 4)
+		patch_u32(&s.m.e, fix.disp_offset, u32(i32(diff)))
+	}
+}
+
+@(private)
+cond_of_pred :: proc(pred: ir.Cmp_Pred) -> Condition {
+	switch pred {
+	case .Eq:  return .E
+	case .Ne:  return .NE
+	case .Lt:  return .L
+	case .Le:  return .LE
+	case .Gt:  return .G
+	case .Ge:  return .GE
+	case .Ult: return .B
+	case .Ule: return .BE
+	case .Ugt: return .A
+	case .Uge: return .AE
+	}
+	return .E
+}
+
+// cond_of_fpred maps a comparison predicate to the flag condition after
+// ucomis*, which sets CF/ZF/PF like an unsigned compare (the direct emitter
+// uses the same B/BE/A/AE conditions for float comparisons).
+@(private)
+cond_of_fpred :: proc(pred: ir.Cmp_Pred) -> Condition {
+	switch pred {
+	case .Eq:  return .E
+	case .Ne:  return .NE
+	case .Lt:  return .B
+	case .Le:  return .BE
+	case .Gt:  return .A
+	case .Ge:  return .AE
+	case .Ult: return .B
+	case .Ule: return .BE
+	case .Ugt: return .A
+	case .Uge: return .AE
+	}
+	return .E
+}
+
+// --- Operand moves ---
+
+@(private)
+enc_slot_disp :: proc(s: ^M_Encoder, v: u32) -> i32 {
+	assert(int(v) < len(s.slots), "MIR vreg has no slot")
+	return -s.slots[int(v)]
+}
+
+@(private)
+mov_imm_gp :: proc(e: ^Emitter, reg: Reg, imm: u64) {
+	if imm <= 0xffff_ffff {
+		mov_r32_imm32(e, reg, u32(imm))
+	} else {
+		mov_r64_imm64(e, reg, imm)
+	}
+}
+
+@(private)
+enc_load_gp :: proc(s: ^M_Encoder, op: M_Operand, reg: Reg) {
+	e := &s.m.e
+	switch op.kind {
+	case .VReg:
+		mov_r64_m64(e, reg, .RBP, enc_slot_disp(s, op.id))
+	case .GP:
+		if Reg(op.id) != reg {
+			mov_r64_r64(e, reg, Reg(op.id))
+		}
+	case .Frame:
+		mov_r64_m64(e, reg, .RBP, -op.disp)
+	case .Stack:
+		mov_r64_m64(e, reg, .RSP, op.disp)
+	case .Imm:
+		mov_imm_gp(e, reg, u64(op.imm))
+	case .XMM, .None:
+		panic("ssa: invalid GP operand")
+	}
+}
+
+@(private)
+enc_store_gp :: proc(s: ^M_Encoder, op: M_Operand, reg: Reg) {
+	e := &s.m.e
+	switch op.kind {
+	case .VReg:
+		mov_m64_r64(e, .RBP, enc_slot_disp(s, op.id), reg)
+	case .GP:
+		if Reg(op.id) != reg {
+			mov_r64_r64(e, Reg(op.id), reg)
+		}
+	case .Frame:
+		mov_m64_r64(e, .RBP, -op.disp, reg)
+	case .Stack:
+		mov_m64_r64(e, .RSP, op.disp, reg)
+	case .Imm, .XMM, .None:
+		panic("ssa: invalid GP destination")
+	}
+}
+
+@(private)
+enc_load_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
+	e := &s.m.e
+	switch op.kind {
+	case .VReg:
+		disp := enc_slot_disp(s, op.id)
+		if is_f32 {
+			movss_xmm_m32(e, xmm, .RBP, disp)
+		} else {
+			movsd_xmm_m64(e, xmm, .RBP, disp)
+		}
+	case .XMM:
+		if Xmm(op.id) != xmm {
+			movq_r64_xmm(e, .RAX, Xmm(op.id))
+			movq_xmm_r64(e, xmm, .RAX)
+		}
+	case .Frame:
+		if is_f32 {
+			movss_xmm_m32(e, xmm, .RBP, -op.disp)
+		} else {
+			movsd_xmm_m64(e, xmm, .RBP, -op.disp)
+		}
+	case .Stack:
+		if is_f32 {
+			movss_xmm_m32(e, xmm, .RSP, op.disp)
+		} else {
+			movsd_xmm_m64(e, xmm, .RSP, op.disp)
+		}
+	case .Imm:
+		mov_imm_gp(e, .RAX, u64(op.imm))
+		movq_xmm_r64(e, xmm, .RAX)
+	case .GP, .None:
+		panic("ssa: invalid XMM operand")
+	}
+}
+
+@(private)
+enc_store_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
+	e := &s.m.e
+	switch op.kind {
+	case .VReg:
+		disp := enc_slot_disp(s, op.id)
+		if is_f32 {
+			movss_m32_xmm(e, .RBP, disp, xmm)
+		} else {
+			movsd_m64_xmm(e, .RBP, disp, xmm)
+		}
+	case .XMM:
+		if Xmm(op.id) != xmm {
+			movq_r64_xmm(e, .RAX, xmm)
+			movq_xmm_r64(e, Xmm(op.id), .RAX)
+		}
+	case .Frame:
+		if is_f32 {
+			movss_m32_xmm(e, .RBP, -op.disp, xmm)
+		} else {
+			movsd_m64_xmm(e, .RBP, -op.disp, xmm)
+		}
+	case .Stack:
+		if is_f32 {
+			movss_m32_xmm(e, .RSP, op.disp, xmm)
+		} else {
+			movsd_m64_xmm(e, .RSP, op.disp, xmm)
+		}
+	case .GP, .Imm, .None:
+		panic("ssa: invalid XMM destination")
+	}
+}
+
+// --- Whole-function encoding ---
+
+@(private)
+encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: M_Alloc) {
+	s := M_Encoder{m = m, fn = fn, slots = alloc.slots, tt = &m.program.types}
+	s.tmp_pb = Proc_Builder{m = m}
+	defer delete(s.labels)
+	defer delete(s.fixups)
+	// Labels created during selection occupy 0..<fn.next_label; reserve them
+	// so labels created while encoding (helper sequences) get fresh ids.
+	for _ in 0 ..< fn.next_label {
+		append(&s.labels, -1)
+	}
+	for &inst in fn.insts {
+		enc_inst(&s, &inst)
+	}
+	enc_bind(&s, fn.epilogue)
+	mov_r64_r64(&m.e, .RSP, .RBP)
+	pop_r64(&m.e, .RBP)
+	ret(&m.e)
+	enc_patch(&s)
+}
+
+@(private)
+enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	kind := types.kind_of(s.tt, inst.type)
+	is_f32 := kind == .F32
+	switch inst.op {
+	case .Label:
+		enc_bind(s, u32(inst.imm))
+
+	case .Jmp:
+		enc_jmp(s, u32(inst.imm))
+
+	case .Jcc:
+		enc_jcc(s, cond_of_pred(ir.Cmp_Pred(inst.op2)), u32(inst.imm))
+
+	case .Cmp:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_load_gp(s, inst.b, .RCX)
+		cmp_r64_r64(e, .RAX, .RCX)
+
+	case .UCmp:
+		enc_load_xmm(s, inst.a, .XMM0, is_f32)
+		enc_load_xmm(s, inst.b, .XMM1, is_f32)
+		if is_f32 {
+			ucomiss_xmm_xmm(e, .XMM0, .XMM1)
+		} else {
+			ucomisd_xmm_xmm(e, .XMM0, .XMM1)
+		}
+
+	case .Test:
+		enc_load_gp(s, inst.a, .RAX)
+		test_r64_r64(e, .RAX, .RAX)
+
+	case .Setcc:
+		emit_bool_from_flags(e, cond_of_pred(ir.Cmp_Pred(inst.op2)))
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Setcc_F:
+		pred := ir.Cmp_Pred(inst.op2)
+		unordered := enc_new_label(s)
+		done := enc_new_label(s)
+		enc_jcc(s, .P, unordered)
+		emit_bool_from_flags(e, cond_of_fpred(pred))
+		enc_jmp(s, done)
+		enc_bind(s, unordered)
+		if pred == .Ne {
+			mov_r32_imm32(e, .RAX, 1)
+		} else {
+			xor_r32_r32(e, .RAX, .RAX)
+		}
+		enc_bind(s, done)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Mov:
+		if kind == .F32 || kind == .F64 {
+			// Load straight into the destination XMM when it is physical:
+			// staging through XMM0 would clobber an earlier argument move.
+			if inst.dst.kind == .XMM {
+				enc_load_xmm(s, inst.a, Xmm(u8(inst.dst.id)), is_f32)
+			} else {
+				enc_load_xmm(s, inst.a, .XMM0, is_f32)
+				enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+			}
+		} else {
+			if inst.dst.kind == .GP {
+				enc_load_gp(s, inst.a, Reg(u8(inst.dst.id)))
+			} else {
+				enc_load_gp(s, inst.a, .RAX)
+				enc_store_gp(s, inst.dst, .RAX)
+			}
+		}
+
+	case .Mov_Imm:
+		if kind == .F32 || kind == .F64 {
+			bits := u64(inst.imm)
+			if is_f32 {
+				mov_r32_imm32(e, .RAX, u32(bits))
+				movd_xmm_r32(e, .XMM0, .RAX)
+			} else {
+				mov_r64_imm64(e, .RAX, bits)
+				movq_xmm_r64(e, .XMM0, .RAX)
+			}
+			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+		} else {
+			mov_imm_gp(e, .RAX, u64(inst.imm))
+			enc_store_gp(s, inst.dst, .RAX)
+		}
+
+	case .Lea:
+		if inst.a.kind == .Frame {
+			lea_r64_m64(e, .RAX, .RBP, -inst.a.disp)
+		} else {
+			enc_load_gp(s, inst.a, .RAX)
+		}
+		if inst.imm != 0 {
+			lea_r64_m64(e, .RAX, .RAX, i32(inst.imm))
+		}
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Alloca:
+		lea_r64_m64(e, .RAX, .RBP, -i32(inst.imm))
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Add, .Sub, .And, .Or, .Xor, .IMul:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_load_gp(s, inst.b, .RCX)
+		#partial switch inst.op {
+		case .Add:  add_r64_r64(e, .RAX, .RCX)
+		case .Sub:  sub_r64_r64(e, .RAX, .RCX)
+		case .And:  and_r64_r64(e, .RAX, .RCX)
+		case .Or:   or_r64_r64(e, .RAX, .RCX)
+		case .Xor:  xor_r64_r64(e, .RAX, .RCX)
+		case .IMul: imul_r64_r64(e, .RAX, .RCX)
+		case: panic("ssa: bad ALU op")
+		}
+		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Div, .Rem:
+		if inst.b.kind == .GP && (Reg(inst.b.id) == .RAX || Reg(inst.b.id) == .RDX) {
+			panic("ssa: divisor in rax/rdx")
+		}
+		enc_load_gp(s, inst.a, .RAX)
+		if inst.op2 == 1 {
+			cqo(e)
+		} else {
+			xor_r32_r32(e, .RDX, .RDX)
+		}
+		enc_load_gp(s, inst.b, .RCX)
+		if inst.op2 == 1 {
+			idiv_r64(e, .RCX)
+		} else {
+			div_r64(e, .RCX)
+		}
+		if inst.op == .Rem {
+			mov_r64_r64(e, .RAX, .RDX)
+		}
+		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Shl, .Shr, .Sar:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_load_gp(s, inst.b, .RCX)
+		#partial switch inst.op {
+		case .Shl: shl_r64_cl(e, .RAX)
+		case .Shr: shr_r64_cl(e, .RAX)
+		case .Sar: sar_r64_cl(e, .RAX)
+		case: panic("ssa: bad shift op")
+		}
+		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Neg:
+		enc_load_gp(s, inst.a, .RAX)
+		neg_r64(e, .RAX)
+		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Not:
+		enc_load_gp(s, inst.a, .RAX)
+		not_r64(e, .RAX)
+		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Elem_Ptr:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_load_gp(s, inst.b, .RCX)
+		stride := inst.size
+		if stride != 1 {
+			if stride > 0 && (stride & (stride - 1)) == 0 {
+				shift: u8 = 0
+				t := stride
+				for t > 1 {
+					t >>= 1
+					shift += 1
+				}
+				shl_r64_imm8(e, .RCX, shift)
+			} else {
+				mov_r64_imm64(e, .RDX, u64(stride))
+				imul_r64_r64(e, .RCX, .RDX)
+			}
+		}
+		add_r64_r64(e, .RAX, .RCX)
+		if inst.align > 0 {
+			add_r64_imm32(e, .RAX, u32(inst.align))
+		} else if inst.align < 0 {
+			sub_r64_imm32(e, .RAX, u32(-inst.align))
+		}
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .FAdd, .FSub, .FMul, .FDiv:
+		enc_load_xmm(s, inst.a, .XMM0, is_f32)
+		enc_load_xmm(s, inst.b, .XMM1, is_f32)
+		if is_f32 {
+			#partial switch inst.op {
+			case .FAdd: addss_xmm_xmm(e, .XMM0, .XMM1)
+			case .FSub: subss_xmm_xmm(e, .XMM0, .XMM1)
+			case .FMul: mulss_xmm_xmm(e, .XMM0, .XMM1)
+			case .FDiv: divss_xmm_xmm(e, .XMM0, .XMM1)
+			case: panic("ssa: bad float op")
+			}
+		} else {
+			#partial switch inst.op {
+			case .FAdd: addsd_xmm_xmm(e, .XMM0, .XMM1)
+			case .FSub: subsd_xmm_xmm(e, .XMM0, .XMM1)
+			case .FMul: mulsd_xmm_xmm(e, .XMM0, .XMM1)
+			case .FDiv: divsd_xmm_xmm(e, .XMM0, .XMM1)
+			case: panic("ssa: bad float op")
+			}
+		}
+		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+
+	case .FNeg:
+		enc_load_xmm(s, inst.a, .XMM0, is_f32)
+		if is_f32 {
+			movd_r32_xmm(e, .RAX, .XMM0)
+			mov_r64_imm64(e, .RCX, 0x8000_0000)
+			xor_r64_r64(e, .RAX, .RCX)
+			movd_xmm_r32(e, .XMM0, .RAX)
+		} else {
+			movq_r64_xmm(e, .RAX, .XMM0)
+			mov_r64_imm64(e, .RCX, 0x8000_0000_0000_0000)
+			xor_r64_r64(e, .RAX, .RCX)
+			movq_xmm_r64(e, .XMM0, .RAX)
+		}
+		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+
+	case .Ext:
+		enc_load_gp(s, inst.a, .RAX)
+		src_kind := types.kind_of(s.tt, inst.type2)
+		if inst.op2 == 1 {
+			#partial switch src_kind {
+			case .I8:  movsx_r64_r8(e, .RAX, .RAX)
+			case .I16: movsx_r64_r16(e, .RAX, .RAX)
+			case .I32: movsxd_r64_r32(e, .RAX, .RAX)
+			}
+		} else {
+			#partial switch src_kind {
+			case .Bool, .U8: movzx_r64_r8(e, .RAX, .RAX)
+			case .U16, .F16: movzx_r64_r16(e, .RAX, .RAX)
+			case .U32: mov_r32_r32(e, .RAX, .RAX)
+			}
+		}
+		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Trunc:
+		enc_load_gp(s, inst.a, .RAX)
+		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Bitcast_Int_Float:
+		enc_load_gp(s, inst.a, .RAX)
+		if is_f32 {
+			movd_xmm_r32(e, .XMM0, .RAX)
+		} else {
+			movq_xmm_r64(e, .XMM0, .RAX)
+		}
+		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+
+	case .Bitcast_Float_Int:
+		src_f32 := types.kind_of(s.tt, inst.type2) == .F32
+		enc_load_xmm(s, inst.a, .XMM0, src_f32)
+		if src_f32 {
+			movd_r32_xmm(e, .RAX, .XMM0)
+		} else {
+			movq_r64_xmm(e, .RAX, .XMM0)
+		}
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .SIToFP:
+		enc_load_gp(s, inst.a, .RAX)
+		if is_f32 {
+			cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+		} else {
+			cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+		}
+		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+
+	case .UIToFP:
+		enc_load_gp(s, inst.a, .RAX)
+		if types.kind_of(s.tt, inst.type2) == .U64 {
+			enc_u64_to_float(s, is_f32)
+		} else if is_f32 {
+			cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+		} else {
+			cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+		}
+		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+
+	case .FPToSI, .FPToUI:
+		src_f32 := types.kind_of(s.tt, inst.type2) == .F32
+		enc_load_xmm(s, inst.a, .XMM0, src_f32)
+		if src_f32 {
+			cvttss2si_r64_xmm(e, .RAX, .XMM0)
+		} else {
+			cvttsd2si_r64_xmm(e, .RAX, .XMM0)
+		}
+		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .FPExt:
+		enc_load_xmm(s, inst.a, .XMM0, true)
+		cvtss2sd_xmm_xmm(e, .XMM0, .XMM0)
+		enc_store_xmm(s, inst.dst, .XMM0, false)
+
+	case .FPTrunc:
+		enc_load_xmm(s, inst.a, .XMM0, false)
+		cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0)
+		enc_store_xmm(s, inst.dst, .XMM0, true)
+
+	case .Normalize:
+		enc_load_gp(s, inst.a, .RAX)
+		emit_normalize_rax(e, kind)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Global_Addr:
+		gi := int(inst.imm)
+		if gi < 0 || s.m.global_offsets == nil || gi >= len(s.m.global_offsets) {
+			panic("ssa: global index out of range")
+		}
+		off := lea_rax_rip(e)
+		append(&s.m.relocations, elf.Relocation{
+			offset = u64(off), kind = .PC32, target = .Data, addend = i64(s.m.global_offsets[gi]) - 4,
+		})
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Proc_Addr:
+		off := lea_rax_rip(e)
+		append(&s.m.proc_value_fixups, Call_Fixup{disp_offset = off, callee = int(inst.imm)})
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Load:
+		enc_load_gp(s, inst.a, .RAX)
+		if kind == .F32 || kind == .F64 {
+			emit_load_float_at_reg(e, kind, .RAX, 0)
+			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+		} else {
+			#partial switch kind {
+			case .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .CString, .Typeid:
+				mov_r64_m64(e, .RAX, .RAX, 0)
+			case:
+				emit_load_int_from_mem(e, kind, .RAX, 0)
+			}
+			emit_endian_mem_swap(&s.tmp_pb, inst.type)
+			enc_store_gp(s, inst.dst, .RAX)
+		}
+
+	case .Store:
+		enc_load_gp(s, inst.a, .R10)
+		if kind == .F32 || kind == .F64 {
+			enc_load_xmm(s, inst.b, .XMM0, is_f32)
+			emit_store_float_at_reg(e, kind, .R10, 0)
+		} else {
+			enc_load_gp(s, inst.b, .RAX)
+			emit_endian_mem_swap(&s.tmp_pb, inst.type)
+			emit_store_int_reg_to_mem(e, kind, .R10, 0, .RAX)
+		}
+
+	case .Store_Stack:
+		disp := inst.a.disp
+		if kind == .F32 || kind == .F64 {
+			enc_load_xmm(s, inst.b, .XMM0, is_f32)
+			if is_f32 {
+				movss_m32_xmm(e, .RSP, disp, .XMM0)
+			} else {
+				movsd_m64_xmm(e, .RSP, disp, .XMM0)
+			}
+		} else {
+			enc_load_gp(s, inst.b, .RAX)
+			emit_endian_mem_swap(&s.tmp_pb, inst.type)
+			emit_store_int_reg_to_mem(e, kind, .RSP, disp, .RAX)
+		}
+
+	case .Call:
+		off := call_rel32(e)
+		append(&s.m.call_fixups, Call_Fixup{disp_offset = off, callee = int(inst.imm)})
+
+	case .Ret:
+		enc_jmp(s, s.fn.epilogue)
+
+	case .Ud2:
+		ud2(e)
+
+	case .Invalid:
+		panic("ssa: invalid MIR instruction")
+	}
+}
+
+// enc_u64_to_float converts RAX (unsigned 64-bit) to XMM0 as f32/f64 using the
+// same halve-and-double sequence as the direct emitter's emit_u64_to_float.
+@(private)
+enc_u64_to_float :: proc(s: ^M_Encoder, to_f32: bool) {
+	e := &s.m.e
+	done := enc_new_label(s)
+	end := enc_new_label(s)
+	test_r64_r64(e, .RAX, .RAX)
+	enc_jcc(s, .GE, done)
+	mov_r64_r64(e, .RCX, .RAX)
+	mov_r64_imm64(e, .RDX, 1)
+	and_r64_r64(e, .RCX, .RDX)
+	shr_r64_imm8(e, .RAX, 1)
+	or_r64_r64(e, .RAX, .RCX)
+	if to_f32 {
+		cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+		addss_xmm_xmm(e, .XMM0, .XMM0)
+	} else {
+		cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+		addsd_xmm_xmm(e, .XMM0, .XMM0)
+	}
+	enc_jmp(s, end)
+	enc_bind(s, done)
+	if to_f32 {
+		cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
+	} else {
+		cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
+	}
+	enc_bind(s, end)
+}
