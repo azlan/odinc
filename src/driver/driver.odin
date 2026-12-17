@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:time"
+import "base:runtime"
 import src "../source"
 import arena "../arena"
 import "../diag"
@@ -201,6 +202,18 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 
 @(private)
 emit_and_link :: proc(program: ^checked.Program, show_timings: bool) -> (image: []u8, ok: bool) {
+	return emit_and_link_impl(program, show_timings, nil, nil, context.allocator, nil)
+}
+
+// emit_and_link_cached is the daemon variant: it may replay cached procedure
+// bytes for everything except `changed` (checked procedure indices) and
+// refreshes `cache` using `cache_alloc` for its storage.
+emit_and_link_cached :: proc(program: ^checked.Program, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats) -> (image: []u8, ok: bool) {
+	return emit_and_link_impl(program, false, cache, changed, cache_alloc, stats)
+}
+
+@(private)
+emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats) -> (image: []u8, ok: bool) {
 	has_foreign := false
 	for &pd in program.procs {
 		if pd.is_foreign {
@@ -219,7 +232,7 @@ emit_and_link :: proc(program: ^checked.Program, show_timings: bool) -> (image: 
 
 	module: x64.Emitted_Module
 	if !has_foreign {
-		module = x64.emit_module(program, true)
+		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats)
 		defer delete(module.text)
 		defer delete(module.rodata)
 		defer delete(module.data)
@@ -245,7 +258,7 @@ emit_and_link :: proc(program: ^checked.Program, show_timings: bool) -> (image: 
 			return nil, false
 		}
 		t_emit0 := time.tick_now()
-		module = x64.emit_module(program, false)
+		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats)
 		if show_timings {
 			fmt.eprintfln("timings: emit %.1f ms", time.duration_milliseconds(time.tick_diff(t_emit0, time.tick_now())))
 		}

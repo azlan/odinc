@@ -6549,6 +6549,46 @@ else
 	fail=$((fail + 1))
 fi
 
+# 10c. A second edit in the same daemon replays cached emission for the
+# unchanged procedures; the result must match a full build byte for byte.
+cat > "$INC_DIR/replay.odin" <<'EOF'
+package main
+import "dep"
+helper :: proc(x: int) -> int {
+	return x * 2 + 1
+}
+main :: proc() -> int {
+	return helper(dep.value()) + 1
+}
+EOF
+if inc_build build "$INC_DIR/replay.odin" -o "$INC_DIR/replay_prog" >"$TMP/inc10c.out" 2>"$TMP/inc10c.err"; then
+	# First edit: the daemon re-checks and re-emits the changed procedure.
+	sed -i 's/return x \* 2 + 1/return x * 2 + 2/' "$INC_DIR/replay.odin"
+	inc_build build "$INC_DIR/replay.odin" -o "$INC_DIR/replay_prog" >"$TMP/inc10c2.out" 2>"$TMP/inc10c2.err"
+	# Second edit: emission of the unchanged procedures is replayed.
+	sed -i 's/return helper(dep.value()) + 1/return helper(dep.value()) + 2/' "$INC_DIR/replay.odin"
+	if inc_build build -show-timings "$INC_DIR/replay.odin" -o "$INC_DIR/replay_prog" >"$TMP/inc10c3.out" 2>"$TMP/inc10c3.err" &&
+	   grep -q "replayed" "$TMP/inc10c3.err" &&
+	   grep -q "timings: incremental" "$TMP/inc10c3.err"; then
+		env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build "$INC_DIR/replay.odin" -o "$INC_DIR/replay_full" >/dev/null 2>&1
+		if cmp -s "$INC_DIR/replay_prog" "$INC_DIR/replay_full"; then
+			echo "ok   incremental_emit_replay_matches_full_build"
+			pass=$((pass + 1))
+		else
+			echo "FAIL incremental_emit_replay_matches_full_build: binary differs from full build" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL incremental_emit_replay_matches_full_build: replay not reported" >&2
+		cat "$TMP/inc10c3.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL incremental_emit_replay_matches_full_build: initial build failed" >&2
+	cat "$TMP/inc10c.err" >&2
+	fail=$((fail + 1))
+fi
+
 # 10. ODINC_NO_CACHE=1 bypasses the manifest and content cache.
 if env ODINC_NO_CACHE=1 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" build -show-timings "$INC_DIR/main.odin" -o "$INC_DIR/prog_nocache" >"$TMP/inc10.out" 2>"$TMP/inc10.err" &&
    ! grep -q "timings: cache hit" "$TMP/inc10.err" &&

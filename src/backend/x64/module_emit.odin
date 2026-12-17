@@ -78,6 +78,7 @@ Module_Builder :: struct {
 	program: ^checked.Program,
 	call_fixups: [dynamic]Call_Fixup,
 	proc_value_fixups: [dynamic]Call_Fixup,
+	helper_call_fixups: [dynamic]Call_Fixup,
 	hasher_value_fixups: [dynamic]Hasher_Fixup,
 	bounds_fixups: [dynamic]Bounds_Fixup,
 	relocations: [dynamic]elf.Relocation,
@@ -93,6 +94,7 @@ Module_Builder :: struct {
 	hasher_offsets: map[types.ID]int,
 	equal_offsets: map[types.ID]int,
 	proc_by_base: map[string]int,
+	suffix_memo: map[string]types.ID,
 	hash_bytes_off: int,
 	eq_bytes_off: int,
 	hash_cstr_off: int,
@@ -109,6 +111,8 @@ Module_Builder :: struct {
 	tls_registry_off: int,
 	tls_lock_off: int,
 	tls_addr_off: int,
+	ti_data_start: int,
+	ti_region: Proc_Emit_Range,
 }
 
 @(private)
@@ -1763,11 +1767,14 @@ helper_patch_labels :: proc(m: ^Module_Builder, pb: ^Proc_Builder) {
 	}
 }
 
+// helper_call emits a call to already-emitted helper code. The displacement is
+// resolved in finish_module like other fixups so cached procedure bytes stay
+// valid when text is relaid out around them.
 @(private)
 helper_call :: proc(m: ^Module_Builder, target_off: int) {
 	off := call_rel32(&m.e)
 	if target_off >= 0 {
-		patch_u32(&m.e, off, u32(i32(target_off - (off + 4))))
+		append(&m.helper_call_fixups, Call_Fixup{disp_offset = off, callee = target_off})
 	}
 }
 
@@ -16722,22 +16729,23 @@ emit_finalize_map_fixups :: proc(m: ^Module_Builder) {
 }
 
 @(private)
-ti_variant_struct :: proc(tt: ^types.Table, tid: types.ID) -> types.ID {
+ti_variant_struct :: proc(m: ^Module_Builder, tid: types.ID) -> types.ID {
+	tt := &m.program.types
 	if types.is_rune(tt, tid) {
-		return types.find_by_suffix(tt, "$Type_Info_Rune")
+		return ti_suffix(m, "$Type_Info_Rune")
 	}
 	// Builtin bool-width types report the Boolean variant directly.
 	{
 		tn_vs := types.name_of(tt, tid)
 		if tn_vs == "b8" || tn_vs == "b16" || tn_vs == "b32" || tn_vs == "b64" {
-			return types.find_by_suffix(tt, "$Type_Info_Boolean")
+			return ti_suffix(m, "$Type_Info_Boolean")
 		}
 	}
 	if types.is_distinct(tt, tid) {
-		return types.find_by_suffix(tt, "$Type_Info_Named")
+		return ti_suffix(m, "$Type_Info_Named")
 	}
 	if types.is_enum(tt, tid) {
-		return types.find_by_suffix(tt, "$Type_Info_Enum")
+		return ti_suffix(m, "$Type_Info_Enum")
 	}
 	suffix := ""
 	#partial switch types.kind_of(tt, tid) {
@@ -16781,7 +16789,19 @@ ti_variant_struct :: proc(tt: ^types.Table, tid: types.ID) -> types.ID {
 			return cid
 		}
 	}
-	return types.find_by_suffix(tt, suffix)
+	return ti_suffix(m, suffix)
+}
+
+// ti_suffix memoizes builtin type lookups for the type-info phase: the suffix
+// scan is linear in the type table, and blob emission asks thousands of times.
+@(private)
+ti_suffix :: proc(m: ^Module_Builder, suffix: string) -> types.ID {
+	if id, ok := m.suffix_memo[suffix]; ok {
+		return id
+	}
+	id := types.find_by_suffix(&m.program.types, suffix)
+	m.suffix_memo[suffix] = id
+	return id
 }
 
 @(private)
@@ -16795,8 +16815,9 @@ ti_alloc_data :: proc(m: ^Module_Builder, size: int, align: int) -> int {
 		append(&m.data, 0)
 	}
 	off := len(m.data)
-	for _ in 0 ..< size {
-		append(&m.data, 0)
+	resize(&m.data, off + size)
+	for k in off ..< off + size {
+		m.data[k] = 0
 	}
 	return off
 }
@@ -16902,11 +16923,11 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		}
 	}
 	tt := &m.program.types
-	variant_id := ti_variant_struct(tt, tid)
+	variant_id := ti_variant_struct(m, tid)
 	is_distinct_named := types.is_distinct(tt, tid)
 	is_named_agg := !is_distinct_named && !force_base && ti_is_named_aggregate(tt, tid)
 	if is_named_agg {
-		if nid := types.find_by_suffix(tt, "$Type_Info_Named"); nid != types.INVALID {
+		if nid := ti_suffix(m, "$Type_Info_Named"); nid != types.INVALID {
 			variant_id = nid
 		}
 	}
@@ -17243,7 +17264,7 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 @(private)
 ti_make_params_blob :: proc(m: ^Module_Builder, ti_struct: types.ID, params: []types.ID) -> int {
 	tt := &m.program.types
-	params_struct := types.find_by_suffix(tt, "$Type_Info_Parameters")
+	params_struct := ti_suffix(m, "$Type_Info_Parameters")
 	if params_struct == types.INVALID {
 		return -1
 	}
@@ -17362,7 +17383,7 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 			mark_ti_closure(tt, tid_k, &m.needed_ti_table, &visited)
 		}
 	}
-	ti_struct := types.find_by_suffix(tt, "$Type_Info")
+	ti_struct := ti_suffix(m, "$Type_Info")
 	if len(m.ti_table_relocs) > 0 {
 		table_off := ti_alloc_data(m, len(tt.infos) * 8, 8)
 		for tid_i in 0 ..< len(tt.infos) {
@@ -17827,9 +17848,12 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 // wrapper) followed by every internal checked procedure in one .text image.
 // Foreign procedures emit no code; their calls become relocations.
 emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Module {
-	m := Module_Builder{program = program}
+	return emit_module_cached(program, freestanding, nil, nil, context.allocator)
+}
+
+@(private)
+module_builder_init :: proc(m: ^Module_Builder) {
 	m.needed_ti_table = make(map[types.ID]bool)
-	defer delete(m.needed_ti_table)
 	m.map_info_fixups = make([dynamic]Data_Reloc_Fixup)
 	m.map_cell_fixups = make([dynamic]Data_Reloc_Fixup)
 	m.map_info_offsets = make(map[types.ID]int)
@@ -17837,38 +17861,49 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	m.hasher_offsets = make(map[types.ID]int)
 	m.equal_offsets = make(map[types.ID]int)
 	m.proc_by_base = make(map[string]int)
+	m.suffix_memo = make(map[string]types.ID)
 	m.hash_bytes_off = -1
 	m.eq_bytes_off = -1
 	m.hash_cstr_off = -1
 	m.eq_cstr_off = -1
 	m.tls_addr_off = -1
-	defer {
-		delete(m.map_info_fixups)
-		delete(m.map_cell_fixups)
-		delete(m.map_info_offsets)
-		delete(m.map_cell_offsets)
-		delete(m.hasher_offsets)
-		delete(m.equal_offsets)
-		delete(m.proc_by_base)
-	}
-	m.reachable, m.reachable_globals = compute_reachable_procs(program, &m.needed_ti_table)
-	defer delete(m.reachable)
-	defer delete(m.reachable_globals)
-	emitter_init(&m.e, 256)
-	defer emitter_destroy(&m.e)
-	defer delete(m.call_fixups)
-	defer delete(m.proc_value_fixups)
-	defer delete(m.hasher_value_fixups)
-	defer delete(m.bounds_fixups)
-	defer delete(m.relocations)
-	defer delete(m.ti_fixups)
-	defer delete(m.rodata)
-	defer delete(m.data)
-	defer delete(m.tls_offsets)
+}
 
+@(private)
+module_builder_deinit :: proc(m: ^Module_Builder) {
+	delete(m.needed_ti_table)
+	delete(m.map_info_fixups)
+	delete(m.map_cell_fixups)
+	delete(m.map_info_offsets)
+	delete(m.map_cell_offsets)
+	delete(m.hasher_offsets)
+	delete(m.equal_offsets)
+	delete(m.proc_by_base)
+	delete(m.suffix_memo)
+	delete(m.reachable)
+	delete(m.reachable_globals)
+	delete(m.call_fixups)
+	delete(m.proc_value_fixups)
+	delete(m.helper_call_fixups)
+	delete(m.hasher_value_fixups)
+	delete(m.bounds_fixups)
+	delete(m.relocations)
+	delete(m.ti_fixups)
+	delete(m.ti_table_relocs)
+	delete(m.rodata)
+	delete(m.data)
+	delete(m.tls_offsets)
+}
+
+// emit_module_full emits the module from scratch: entry stub, every reachable
+// checked procedure, then the shared finalize in finish_module.
+@(private)
+emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool, capture: ^Emit_Capture) {
+	program := m.program
 	proc_count := len(program.procs)
-	offsets := make([]int, proc_count)
-	defer delete(offsets)
+	m.reachable, m.reachable_globals = compute_reachable_procs(program, &m.needed_ti_table)
+	entry_lens := emit_lens(m)
+	entry_start := len(m.e.code)
 
 	// Lay out package-level variables in .data using their exact size/alignment.
 	// CString globals get a zeroed slot here and are initialized by the entry
@@ -18055,7 +18090,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	if freestanding {
 		// Raw Linux _start entry: RSP is 16-byte aligned at process entry. Initialize
 		// globals, call odinc main, then exit with its result via SYS_exit.
-		emit_global_inits(&m, global_offsets)
+		emit_global_inits(m, global_offsets)
 		for gi_dyn in program.global_init_procs {
 			xor_r32_r32(&m.e, .RDI, .RDI)
 			ginit_off := call_rel32(&m.e)
@@ -18130,7 +18165,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 			}
 			break
 		}
-		emit_global_inits(&m, global_offsets)
+		emit_global_inits(m, global_offsets)
 		for gi_dyn in program.global_init_procs {
 			xor_r32_r32(&m.e, .RDI, .RDI)
 			ginit_off := call_rel32(&m.e)
@@ -18163,25 +18198,35 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 	}
 
 	if m.tls_block_size > 0 {
-		ensure_tls_addr_helper(&m)
+		ensure_tls_addr_helper(m)
+	}
+	if capture != nil {
+		capture.entry = emit_range(entry_start, len(m.e.code), entry_lens, emit_lens(m))
 	}
 
 	for i in 0 ..< proc_count {
 		if !m.reachable[i] {
 			continue
 		}
-		if program.procs[i].is_foreign {
-			if is_stub_runtime_foreign(&program.procs[i]) {
-				offsets[i] = len(m.e.code)
-				xor_r32_r32(&m.e, .RAX, .RAX)
-				xorps_xmm_xmm(&m.e, .XMM0, .XMM0)
-				ret(&m.e)
-			}
-			continue
+		if capture != nil {
+			plens := emit_lens(m)
+			pstart, pend := emit_one_proc(m, offsets, i)
+			capture.proc_ranges[i] = emit_range(pstart, pend, plens, emit_lens(m))
+		} else {
+			emit_one_proc(m, offsets, i)
 		}
-		emit_procedure(&m, offsets, i, &program.procs[i])
 	}
+	if capture != nil {
+		capture.helpers_empty = helpers_empty_now(m)
+	}
+}
 
+// finish_module patches call/label fixups, appends the shared runtime helpers
+// and the type-info blobs, and copies the sections out of the builder. When
+// `cache` holds an identical type-info result for this program shape the blob
+// emission is skipped and the cached data/relocation patches are re-applied.
+@(private)
+finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = nil) -> Emitted_Module {
 	for fix in m.call_fixups {
 		diff := offsets[fix.callee] - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
@@ -18191,7 +18236,7 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
 	for fix in m.hasher_value_fixups {
-		hoff := ensure_type_hasher(&m, fix.tid)
+		hoff := ensure_type_hasher(m, fix.tid)
 		diff := hoff - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
@@ -18224,8 +18269,19 @@ emit_module :: proc(program: ^checked.Program, freestanding: bool) -> Emitted_Mo
 		}
 	}
 
-	emit_type_info_blobs(&m)
-	emit_finalize_map_fixups(&m)
+	m.ti_data_start = len(m.data)
+	ti_start := len(m.e.code)
+	ti_lens := emit_lens(m)
+	if !replay_type_info(m, cache, ti_start) {
+		emit_type_info_blobs(m)
+		m.ti_region = emit_range(ti_start, len(m.e.code), ti_lens, emit_lens(m))
+	}
+	m.ti_region.data = Span{lo = m.ti_data_start, hi = len(m.data)}
+	emit_finalize_map_fixups(m)
+	for fix in m.helper_call_fixups {
+		diff := fix.callee - (fix.disp_offset + 4)
+		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
 
 	text := make([]u8, len(m.e.code))
 	copy(text, m.e.code[:])

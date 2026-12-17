@@ -11,6 +11,7 @@ import "../lexer"
 import "../packages"
 import "../parser"
 import "../sema"
+import x64 "../backend/x64"
 import src "../source"
 
 foreign import libc "system:c"
@@ -73,6 +74,8 @@ Incremental_State :: struct {
 	file_metas:      []File_Meta,
 	dir_metas:       []File_Meta,
 	build_count:     int,
+	emit_cache:      x64.Emit_Cache,
+	cache_arena:     arena.Arena,
 }
 
 capture_main_counts :: proc(f: ^ast.File) -> Main_Counts {
@@ -838,12 +841,27 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	req_ar := arena.make()
 	context.allocator = arena.allocator(&req_ar)
 	t_emit0 := time.tick_now()
-	image, emit_ok := emit_and_link(&state.session.program, false)
+	changed_procs := make([dynamic]int, 0, len(changed))
+	for ai in changed {
+		if ai >= 0 && ai < len(state.session.proc_index_of_apd) {
+			pi := state.session.proc_index_of_apd[ai]
+			if pi >= 0 {
+				append(&changed_procs, pi)
+			}
+		}
+	}
+	new_cache_ar := arena.make()
+	emit_stats: x64.Emit_Stats
+	image, emit_ok := emit_and_link_cached(&state.session.program, &state.emit_cache, changed_procs[:], arena.allocator(&new_cache_ar), &emit_stats)
 	if !emit_ok {
+		state.emit_cache = {}
+		arena.destroy(&new_cache_ar)
 		context.allocator = persistent_alloc
 		arena.destroy(&req_ar)
 		return incremental_fallback_reply(fd, state)
 	}
+	arena.destroy(&state.cache_arena)
+	state.cache_arena = new_cache_ar
 	t_emit := time.tick_now()
 	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All
 	if write_err := os.write_entire_file(out_path, image, perms); write_err != nil {
@@ -861,10 +879,14 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	msg := ""
 	if show_timings {
 		t_end := time.tick_now()
-		msg = fmt.aprintf("timings:   incremental parse %.1f ms\ntimings:   incremental sema %.1f ms\ntimings:   incremental emit+link %.1f ms\ntimings:   incremental write %.1f ms\ntimings: incremental server %.1f ms\n",
+		emit_note := ""
+		if emit_stats.replayed {
+			emit_note = fmt.aprintf(" (%d replayed, %d emitted)", emit_stats.procs_replayed, emit_stats.procs_emitted)
+		}
+		msg = fmt.aprintf("timings:   incremental parse %.1f ms\ntimings:   incremental sema %.1f ms\ntimings:   incremental emit+link %.1f ms%s\ntimings:   incremental write %.1f ms\ntimings: incremental server %.1f ms\n",
 			time.duration_milliseconds(time.tick_diff(t_start, t_parse)),
 			time.duration_milliseconds(time.tick_diff(t_parse, t_sema)),
-			time.duration_milliseconds(time.tick_diff(t_emit0, t_emit)),
+			time.duration_milliseconds(time.tick_diff(t_emit0, t_emit)), emit_note,
 			time.duration_milliseconds(time.tick_diff(t_emit, t_write)),
 			time.duration_milliseconds(time.tick_diff(t_start, t_end)))
 	}

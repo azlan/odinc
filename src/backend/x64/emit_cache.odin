@@ -1,0 +1,774 @@
+package x64
+
+import checked "../../checked"
+import types "../../types"
+import elf "../../object/elf"
+import "base:runtime"
+
+// Incremental module emission. The daemon keeps the last Emitted_Module's
+// sections plus a per-procedure index of where each procedure's bytes, fixups,
+// relocations and data contributions live. A later request that only changed
+// some procedure bodies replays the cached bytes for everything else and
+// re-emits just the changed procedures, then patches fixups as usual.
+//
+// The cache is only used when the checked program's shape matches the cached
+// one (same procedure/global/type counts, same reachable sets) and when the
+// previous emit needed no shared hash/equality/map helpers; anything else
+// falls back to a full emit, which also refreshes the cache.
+
+@(private)
+Span :: struct {
+	lo: int,
+	hi: int,
+}
+
+@(private)
+Map_Entry :: struct {
+	key: types.ID,
+	val: int,
+}
+
+@(private)
+Proc_Emit_Range :: struct {
+	valid:               bool,
+	start:               int,
+	end:                 int,
+	call_fixups:         Span,
+	proc_value_fixups:   Span,
+	helper_call_fixups:  Span,
+	hasher_value_fixups: Span,
+	bounds_fixups:       Span,
+	relocations:         Span,
+	ti_fixups:           Span,
+	ti_table_relocs:     Span,
+	map_info_fixups:     Span,
+	map_cell_fixups:     Span,
+	rodata:              Span,
+	data:                Span,
+}
+
+@(private)
+Emit_Lens :: struct {
+	call_fixups:         int,
+	proc_value_fixups:   int,
+	helper_call_fixups:  int,
+	hasher_value_fixups: int,
+	bounds_fixups:       int,
+	relocations:         int,
+	ti_fixups:           int,
+	ti_table_relocs:     int,
+	map_info_fixups:     int,
+	map_cell_fixups:     int,
+	rodata:              int,
+	data:                int,
+}
+
+@(private)
+Emit_Capture :: struct {
+	entry:         Proc_Emit_Range,
+	proc_ranges:   []Proc_Emit_Range,
+	helpers_empty: bool,
+}
+
+// helpers_empty_now reports whether procedure emission so far needed no shared
+// hash/equality/map helper code. Cached procedure bytes can only be replayed
+// while that holds: helper code lives inside the procedure ranges that
+// reference it and is patched into the bytes immediately.
+@(private)
+helpers_empty_now :: proc(m: ^Module_Builder) -> bool {
+	return len(m.hasher_offsets) == 0 && len(m.equal_offsets) == 0 && len(m.map_info_offsets) == 0 && len(m.map_cell_offsets) == 0 &&
+		m.hash_bytes_off < 0 && m.eq_bytes_off < 0 && m.hash_cstr_off < 0 && m.eq_cstr_off < 0
+}
+
+@(private)
+emit_lens :: proc(m: ^Module_Builder) -> Emit_Lens {
+	return Emit_Lens{
+		call_fixups = len(m.call_fixups),
+		proc_value_fixups = len(m.proc_value_fixups),
+		helper_call_fixups = len(m.helper_call_fixups),
+		hasher_value_fixups = len(m.hasher_value_fixups),
+		bounds_fixups = len(m.bounds_fixups),
+		relocations = len(m.relocations),
+		ti_fixups = len(m.ti_fixups),
+		ti_table_relocs = len(m.ti_table_relocs),
+		map_info_fixups = len(m.map_info_fixups),
+		map_cell_fixups = len(m.map_cell_fixups),
+		rodata = len(m.rodata),
+		data = len(m.data),
+	}
+}
+
+@(private)
+emit_range :: proc(start, end: int, before, after: Emit_Lens) -> Proc_Emit_Range {
+	return Proc_Emit_Range{
+		valid = true,
+		start = start,
+		end = end,
+		call_fixups = Span{lo = before.call_fixups, hi = after.call_fixups},
+		proc_value_fixups = Span{lo = before.proc_value_fixups, hi = after.proc_value_fixups},
+		helper_call_fixups = Span{lo = before.helper_call_fixups, hi = after.helper_call_fixups},
+		hasher_value_fixups = Span{lo = before.hasher_value_fixups, hi = after.hasher_value_fixups},
+		bounds_fixups = Span{lo = before.bounds_fixups, hi = after.bounds_fixups},
+		relocations = Span{lo = before.relocations, hi = after.relocations},
+		ti_fixups = Span{lo = before.ti_fixups, hi = after.ti_fixups},
+		ti_table_relocs = Span{lo = before.ti_table_relocs, hi = after.ti_table_relocs},
+		map_info_fixups = Span{lo = before.map_info_fixups, hi = after.map_info_fixups},
+		map_cell_fixups = Span{lo = before.map_cell_fixups, hi = after.map_cell_fixups},
+		rodata = Span{lo = before.rodata, hi = after.rodata},
+		data = Span{lo = before.data, hi = after.data},
+	}
+}
+
+// emit_one_proc emits procedure i (foreign stub bodies included) and returns
+// the text range it produced.
+@(private)
+emit_one_proc :: proc(m: ^Module_Builder, offsets: []int, i: int) -> (start, end: int) {
+	program := m.program
+	pd := &program.procs[i]
+	start = len(m.e.code)
+	if pd.is_foreign {
+		if is_stub_runtime_foreign(pd) {
+			offsets[i] = start
+			xor_r32_r32(&m.e, .RAX, .RAX)
+			xorps_xmm_xmm(&m.e, .XMM0, .XMM0)
+			ret(&m.e)
+		}
+		end = len(m.e.code)
+		return
+	}
+	emit_procedure(m, offsets, i, pd)
+	end = len(m.e.code)
+	return
+}
+
+// Emit_Stats reports how the last emit was produced.
+Emit_Stats :: struct {
+	replayed:       bool,
+	procs_replayed: int,
+	procs_emitted:  int,
+}
+
+// Emit_Cache owns the previous module's emitted state. It is filled by
+// emit_module_cached and must be zero-initialized before first use.
+Emit_Cache :: struct {
+	valid:         bool,
+	freestanding:  bool,
+	proc_count:    int,
+	global_count:  int,
+	type_count:    int,
+	types_fp:      u64,
+	helpers_empty: bool,
+	reach:           []bool,
+	reach_globals:   []bool,
+	needed_ti_keys:  []types.ID,
+	text:          []u8,
+	rodata:        []u8,
+	data:          []u8,
+	relocations:   []elf.Relocation,
+	offsets:       []int,
+	entry:         Proc_Emit_Range,
+	proc_ranges:   []Proc_Emit_Range,
+
+	call_fixups:         []Call_Fixup,
+	proc_value_fixups:   []Call_Fixup,
+	helper_call_fixups:  []Call_Fixup,
+	hasher_value_fixups: []Hasher_Fixup,
+	bounds_fixups:       []Bounds_Fixup,
+	ti_fixups:           []Ti_Fixup,
+	ti_table_relocs:     []int,
+	map_info_fixups:     []Data_Reloc_Fixup,
+	map_cell_fixups:     []Data_Reloc_Fixup,
+
+	ti_data_start:     int,
+	ti_addends:        []i64,
+	ti_table_addend:   i64,
+	ti_region:         Proc_Emit_Range,
+	hasher_entries:    []Map_Entry,
+	equal_entries:     []Map_Entry,
+	map_info_entries:  []Map_Entry,
+	map_cell_entries:  []Map_Entry,
+	hash_bytes_off:    int,
+	eq_bytes_off:      int,
+	hash_cstr_off:     int,
+	eq_cstr_off:       int,
+
+	global_offsets:    []int,
+	tls_offsets:       []int,
+	tls_template_off:  int,
+	tls_template_size: int,
+	tls_block_size:    int,
+	tls_registry_off:  int,
+	tls_lock_off:      int,
+	tls_addr_off:      int,
+}
+
+@(private)
+emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache, changed: []int, capture: ^Emit_Capture, stats: ^Emit_Stats) -> (image: Emitted_Module, ok: bool) {
+	program := m.program
+	proc_count := len(program.procs)
+
+	// Reachability must match the cached sets exactly: they decide the entry
+	// stub calls and which procedures have bytes in the image. Instead of
+	// re-walking the whole program, walk only the changed procedures and
+	// require that they reach nothing new.
+	m.reachable = make([]bool, proc_count)
+	copy(m.reachable, cache.reach)
+	m.reachable_globals = make([]bool, len(program.globals))
+	copy(m.reachable_globals, cache.reach_globals)
+	for tid in cache.needed_ti_keys {
+		m.needed_ti_table[tid] = true
+	}
+	{
+		probe := make([]bool, proc_count)
+		defer delete(probe)
+		copy(probe, cache.reach)
+		probe_g := make([]bool, len(program.globals))
+		defer delete(probe_g)
+		copy(probe_g, cache.reach_globals)
+		work := make([dynamic]int, 0, 8)
+		defer delete(work)
+		work_g := make([dynamic]int, 0, 8)
+		defer delete(work_g)
+		map_needs: Map_Op_Needs
+		for ci in changed {
+			if ci < 0 || ci >= proc_count || !cache.reach[ci] {
+				continue
+			}
+			pd := &program.procs[ci]
+			if pd.is_foreign {
+				continue
+			}
+			for st in pd.stmts {
+				collect_reach_stmt_backend(st, program, probe, &work, probe_g, &work_g, &m.needed_ti_table)
+				collect_map_op_needs_stmt(st, &program.types, &map_needs)
+			}
+		}
+		for i in 0 ..< proc_count {
+			if probe[i] != cache.reach[i] {
+				return {}, false
+			}
+		}
+		for i in 0 ..< len(probe_g) {
+			if probe_g[i] != cache.reach_globals[i] {
+				return {}, false
+			}
+		}
+		if map_needs.lookup || map_needs.set || map_needs.erase || map_needs.clear {
+			for &p_m, i_m in program.procs {
+				if p_m.is_foreign {
+					continue
+				}
+				base_m := p_m.name
+				for ci_m := len(base_m) - 1; ci_m >= 0; ci_m -= 1 {
+					if base_m[ci_m] == '$' {
+						base_m = base_m[ci_m + 1:]
+						break
+					}
+				}
+				want_m := false
+				switch base_m {
+				case "map_lookup_dynamic":
+					want_m = map_needs.lookup
+				case "__dynamic_map_set_without_hash":
+					want_m = map_needs.set
+				case "map_erase_dynamic":
+					want_m = map_needs.erase
+				case "map_clear_dynamic":
+					want_m = map_needs.clear
+				}
+				if want_m && !cache.reach[i_m] {
+					return {}, false
+				}
+			}
+		}
+	}
+
+	// Replay the entry stub (offset 0, so its fixups and relocations keep their
+	// absolute positions) and restore the module-level state it computed.
+	append(&m.e.code, ..cache.text[0:cache.entry.end])
+	append(&m.call_fixups, ..cache.call_fixups[cache.entry.call_fixups.lo:cache.entry.call_fixups.hi])
+	append(&m.proc_value_fixups, ..cache.proc_value_fixups[cache.entry.proc_value_fixups.lo:cache.entry.proc_value_fixups.hi])
+	append(&m.helper_call_fixups, ..cache.helper_call_fixups[cache.entry.helper_call_fixups.lo:cache.entry.helper_call_fixups.hi])
+	append(&m.hasher_value_fixups, ..cache.hasher_value_fixups[cache.entry.hasher_value_fixups.lo:cache.entry.hasher_value_fixups.hi])
+	append(&m.bounds_fixups, ..cache.bounds_fixups[cache.entry.bounds_fixups.lo:cache.entry.bounds_fixups.hi])
+	append(&m.relocations, ..cache.relocations[cache.entry.relocations.lo:cache.entry.relocations.hi])
+	for fix in cache.ti_fixups[cache.entry.ti_fixups.lo:cache.entry.ti_fixups.hi] {
+		append(&m.ti_fixups, fix)
+	}
+	for idx in cache.ti_table_relocs[cache.entry.ti_table_relocs.lo:cache.entry.ti_table_relocs.hi] {
+		append(&m.ti_table_relocs, idx)
+	}
+	append(&m.rodata, ..cache.rodata[cache.entry.rodata.lo:cache.entry.rodata.hi])
+	append(&m.data, ..cache.data[cache.entry.data.lo:cache.entry.data.hi])
+	m.global_offsets = cache.global_offsets
+	m.tls_offsets = make([]int, len(cache.tls_offsets))
+	copy(m.tls_offsets, cache.tls_offsets)
+	m.tls_template_off = cache.tls_template_off
+	m.tls_template_size = cache.tls_template_size
+	m.tls_block_size = cache.tls_block_size
+	m.tls_registry_off = cache.tls_registry_off
+	m.tls_lock_off = cache.tls_lock_off
+	m.tls_addr_off = cache.tls_addr_off
+
+	placed := make([]bool, proc_count)
+	defer delete(placed)
+	for i in 0 ..< proc_count {
+		if !m.reachable[i] {
+			continue
+		}
+		placed[i] = true
+		rr := cache.proc_ranges[i]
+		is_changed := false
+		for ci in changed {
+			if ci == i {
+				is_changed = true
+				break
+			}
+		}
+		if is_changed || !rr.valid {
+			if stats != nil { stats.procs_emitted += 1 }
+			lens := emit_lens(m)
+			start, end := emit_one_proc(m, offsets, i)
+			nr := emit_range(start, end, lens, emit_lens(m))
+			// A changed procedure may not move .data/.rodata contributions:
+			// later cached procedures reference those offsets. Without a cached
+			// range there is nothing to compare against, so any contribution
+			// forces a full emit.
+			if !rr.valid {
+				if nr.rodata.hi != nr.rodata.lo || nr.data.hi != nr.data.lo {
+					return {}, false
+				}
+			} else {
+				if !span_bytes_equal(m.rodata[:], nr.rodata, cache.rodata, rr.rodata) {
+					return {}, false
+				}
+				if !span_bytes_equal(m.data[:], nr.data, cache.data, rr.data) {
+					return {}, false
+				}
+			}
+			if capture != nil {
+				capture.proc_ranges[i] = nr
+			}
+			continue
+		}
+
+		// Replay the cached bytes and re-base every recorded offset.
+		if stats != nil { stats.procs_replayed += 1 }
+		offsets[i] = len(m.e.code)
+		delta := offsets[i] - rr.start
+		append(&m.e.code, ..cache.text[rr.start:rr.end])
+		m.call_fixups = append_fixups(m.call_fixups, cache.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi], delta)
+		m.proc_value_fixups = append_fixups(m.proc_value_fixups, cache.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi], delta)
+		for fix in cache.helper_call_fixups[rr.helper_call_fixups.lo:rr.helper_call_fixups.hi] {
+			target, target_ok := remap_replayed_target(cache, offsets, placed, fix.callee)
+			if !target_ok {
+				return {}, false
+			}
+			append(&m.helper_call_fixups, Call_Fixup{disp_offset = fix.disp_offset + delta, callee = target})
+		}
+		for fix in cache.hasher_value_fixups[rr.hasher_value_fixups.lo:rr.hasher_value_fixups.hi] {
+			append(&m.hasher_value_fixups, Hasher_Fixup{disp_offset = fix.disp_offset + delta, tid = fix.tid})
+		}
+		for fix in cache.bounds_fixups[rr.bounds_fixups.lo:rr.bounds_fixups.hi] {
+			append(&m.bounds_fixups, Bounds_Fixup{disp_offset = fix.disp_offset + delta})
+		}
+		reloc_new_base := len(m.relocations)
+		for rel in cache.relocations[rr.relocations.lo:rr.relocations.hi] {
+			r2 := rel
+			r2.offset = u64(int(rel.offset) + delta)
+			append(&m.relocations, r2)
+		}
+		for fix in cache.ti_fixups[rr.ti_fixups.lo:rr.ti_fixups.hi] {
+			append(&m.ti_fixups, Ti_Fixup{reloc_index = reloc_new_base + (fix.reloc_index - rr.relocations.lo), tid = fix.tid})
+		}
+		for idx in cache.ti_table_relocs[rr.ti_table_relocs.lo:rr.ti_table_relocs.hi] {
+			append(&m.ti_table_relocs, reloc_new_base + (idx - rr.relocations.lo))
+		}
+		for fix in cache.map_info_fixups[rr.map_info_fixups.lo:rr.map_info_fixups.hi] {
+			append(&m.map_info_fixups, Data_Reloc_Fixup{reloc_index = reloc_new_base + (fix.reloc_index - rr.relocations.lo), tid = fix.tid})
+		}
+		for fix in cache.map_cell_fixups[rr.map_cell_fixups.lo:rr.map_cell_fixups.hi] {
+			append(&m.map_cell_fixups, Data_Reloc_Fixup{reloc_index = reloc_new_base + (fix.reloc_index - rr.relocations.lo), tid = fix.tid})
+		}
+		append(&m.rodata, ..cache.rodata[rr.rodata.lo:rr.rodata.hi])
+		append(&m.data, ..cache.data[rr.data.lo:rr.data.hi])
+		if capture != nil {
+			// Store the live range: the next replay uses start to re-base this
+			// procedure's fixups against its new position.
+			live := rr
+			live.start = offsets[i]
+			live.end = offsets[i] + (rr.end - rr.start)
+			capture.proc_ranges[i] = live
+		}
+	}
+
+	capture.entry = cache.entry
+	capture.helpers_empty = helpers_empty_now(m)
+	if stats != nil {
+		stats.replayed = true
+	}
+	img := finish_module(m, offsets, cache)
+	return img, true
+}
+
+@(private)
+append_fixups :: proc(dst: [dynamic]Call_Fixup, src: []Call_Fixup, delta: int) -> [dynamic]Call_Fixup {
+	out := dst
+	for fix in src {
+		append(&out, Call_Fixup{disp_offset = fix.disp_offset + delta, callee = fix.callee})
+	}
+	return out
+}
+
+@(private)
+span_bytes_equal :: proc(live: []u8, now: Span, old: []u8, was: Span) -> bool {
+	if now.hi - now.lo != was.hi - was.lo {
+		return false
+	}
+	for k in 0 ..< now.hi - now.lo {
+		if live[now.lo + k] != old[was.lo + k] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+cache_compatible :: proc(cache: ^Emit_Cache, program: ^checked.Program, freestanding: bool) -> bool {
+	if cache == nil || !cache.valid {
+		return false
+	}
+	if cache.freestanding != freestanding || !cache.helpers_empty {
+		return false
+	}
+	if cache.proc_count != len(program.procs) || cache.global_count != len(program.globals) {
+		return false
+	}
+	if cache.type_count != len(program.types.infos) {
+		return false
+	}
+	if cache.types_fp != types_fingerprint(program) {
+		return false
+	}
+	if len(cache.offsets) != len(program.procs) || len(cache.proc_ranges) != len(program.procs) {
+		return false
+	}
+	if len(cache.global_offsets) != len(program.globals) || len(cache.tls_offsets) != len(program.globals) {
+		return false
+	}
+	if len(cache.reach) != len(program.procs) || len(cache.reach_globals) != len(program.globals) {
+		return false
+	}
+	return true
+}
+
+@(private)
+module_builder_reset :: proc(m: ^Module_Builder) {
+	program := m.program
+	e := m.e
+	resize(&e.code, 0)
+	module_builder_deinit(m)
+	m^ = Module_Builder{program = program}
+	m.e = e
+	module_builder_init(m)
+}
+
+// emit_module_cached emits the module, reusing `cache` when the program shape
+// allows replaying cached procedure bytes and only `changed` procedures need
+// re-emission. Any incompatibility falls back to a full emit. The cache is
+// refreshed on every successful call and allocated with `cache_alloc`.
+emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache: ^Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^Emit_Stats = nil) -> Emitted_Module {
+	m := Module_Builder{program = program}
+	module_builder_init(&m)
+	defer module_builder_deinit(&m)
+	emitter_init(&m.e, 256)
+	defer emitter_destroy(&m.e)
+	proc_count := len(program.procs)
+	offsets := make([]int, proc_count)
+	defer delete(offsets)
+
+	if cache != nil && cache_compatible(cache, program, freestanding) {
+		capture: Emit_Capture
+		capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
+		defer delete(capture.proc_ranges)
+		image, ok := emit_module_replay(&m, offsets, cache, changed, &capture, stats)
+		if ok {
+					old_alloc := context.allocator
+			context.allocator = cache_alloc
+			store_cache(cache, &m, offsets, &capture, freestanding)
+			context.allocator = old_alloc
+			return image
+		}
+		module_builder_reset(&m)
+	}
+
+	capture: Emit_Capture
+	capture_ptr: ^Emit_Capture = nil
+	if cache != nil {
+		capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
+		defer delete(capture.proc_ranges)
+		capture_ptr = &capture
+	}
+	if stats != nil {
+		stats.replayed = false
+	}
+	emit_module_full(&m, offsets, freestanding, capture_ptr)
+	image := finish_module(&m, offsets, nil)
+	if cache != nil {
+		old_alloc := context.allocator
+		context.allocator = cache_alloc
+		store_cache(cache, &m, offsets, &capture, freestanding)
+		context.allocator = old_alloc
+	}
+	return image
+}
+
+@(private)
+store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capture: ^Emit_Capture, freestanding: bool) {
+	program := m.program
+	cache.valid = true
+	cache.freestanding = freestanding
+	cache.proc_count = len(program.procs)
+	cache.global_count = len(program.globals)
+	cache.type_count = len(program.types.infos)
+	cache.types_fp = types_fingerprint(program)
+	cache.helpers_empty = capture.helpers_empty
+
+	cache.reach = make([]bool, len(m.reachable))
+	copy(cache.reach, m.reachable)
+	cache.reach_globals = make([]bool, len(m.reachable_globals))
+	copy(cache.reach_globals, m.reachable_globals)
+	cache.needed_ti_keys = make([]types.ID, len(m.needed_ti_table))
+	ni := 0
+	for tid in m.needed_ti_table {
+		cache.needed_ti_keys[ni] = tid
+		ni += 1
+	}
+
+	cache.text = make([]u8, len(m.e.code))
+	copy(cache.text, m.e.code[:])
+	cache.rodata = make([]u8, len(m.rodata))
+	copy(cache.rodata, m.rodata[:])
+	cache.data = make([]u8, len(m.data))
+	copy(cache.data, m.data[:])
+	cache.relocations = make([]elf.Relocation, len(m.relocations))
+	copy(cache.relocations, m.relocations[:])
+	for &rel in cache.relocations {
+		if len(rel.symbol) > 0 {
+			nm := make([]u8, len(rel.symbol))
+			copy(nm, rel.symbol)
+			rel.symbol = string(nm)
+		}
+	}
+	cache.offsets = make([]int, len(offsets))
+	copy(cache.offsets, offsets)
+	cache.entry = capture.entry
+	cache.proc_ranges = make([]Proc_Emit_Range, len(capture.proc_ranges))
+	copy(cache.proc_ranges, capture.proc_ranges)
+
+	cache.call_fixups = make([]Call_Fixup, len(m.call_fixups))
+	copy(cache.call_fixups, m.call_fixups[:])
+	cache.helper_call_fixups = make([]Call_Fixup, len(m.helper_call_fixups))
+	copy(cache.helper_call_fixups, m.helper_call_fixups[:])
+	cache.proc_value_fixups = make([]Call_Fixup, len(m.proc_value_fixups))
+	copy(cache.proc_value_fixups, m.proc_value_fixups[:])
+	cache.hasher_value_fixups = make([]Hasher_Fixup, len(m.hasher_value_fixups))
+	copy(cache.hasher_value_fixups, m.hasher_value_fixups[:])
+	cache.bounds_fixups = make([]Bounds_Fixup, len(m.bounds_fixups))
+	copy(cache.bounds_fixups, m.bounds_fixups[:])
+	cache.ti_fixups = make([]Ti_Fixup, len(m.ti_fixups))
+	copy(cache.ti_fixups, m.ti_fixups[:])
+	cache.ti_table_relocs = make([]int, len(m.ti_table_relocs))
+	copy(cache.ti_table_relocs, m.ti_table_relocs[:])
+	cache.map_info_fixups = make([]Data_Reloc_Fixup, len(m.map_info_fixups))
+	copy(cache.map_info_fixups, m.map_info_fixups[:])
+	cache.map_cell_fixups = make([]Data_Reloc_Fixup, len(m.map_cell_fixups))
+	copy(cache.map_cell_fixups, m.map_cell_fixups[:])
+
+	cache.ti_data_start = m.ti_data_start
+	cache.ti_region = m.ti_region
+	cache.hasher_entries = cache_map_entries(m.hasher_offsets)
+	cache.equal_entries = cache_map_entries(m.equal_offsets)
+	cache.map_info_entries = cache_map_entries(m.map_info_offsets)
+	cache.map_cell_entries = cache_map_entries(m.map_cell_offsets)
+	cache.hash_bytes_off = m.hash_bytes_off
+	cache.eq_bytes_off = m.eq_bytes_off
+	cache.hash_cstr_off = m.hash_cstr_off
+	cache.eq_cstr_off = m.eq_cstr_off
+	cache.ti_addends = make([]i64, len(m.ti_fixups))
+	for fix, k in m.ti_fixups {
+		cache.ti_addends[k] = m.relocations[fix.reloc_index].addend
+	}
+	cache.ti_table_addend = 0
+	if len(m.ti_table_relocs) > 0 {
+		cache.ti_table_addend = m.relocations[m.ti_table_relocs[0]].addend
+	}
+
+	cache.global_offsets = make([]int, len(m.global_offsets))
+	copy(cache.global_offsets, m.global_offsets)
+	cache.tls_offsets = make([]int, len(m.tls_offsets))
+	copy(cache.tls_offsets, m.tls_offsets)
+	cache.tls_template_off = m.tls_template_off
+	cache.tls_template_size = m.tls_template_size
+	cache.tls_block_size = m.tls_block_size
+	cache.tls_registry_off = m.tls_registry_off
+	cache.tls_lock_off = m.tls_lock_off
+	cache.tls_addr_off = m.tls_addr_off
+}
+
+
+// seed_text_map restores memoized helper offsets that point into the replayed
+// type-info text region, shifted by its delta. Entries past the region (text
+// emitted after it in the previous run) are dropped so they get re-emitted.
+@(private)
+seed_text_map :: proc(dst: ^map[types.ID]int, entries: []Map_Entry, reg_lo, reg_hi, delta: int) {
+	for e in entries {
+		if e.val >= reg_hi {
+			continue
+		}
+		dst^[e.key] = e.val + delta if e.val >= reg_lo else e.val
+	}
+}
+
+// seed_data_map restores memoized map-info data offsets. .data before the
+// type-info tail is replayed byte-identically, so offsets need no shift; ones
+// past the replayed tail are dropped.
+@(private)
+seed_data_map :: proc(dst: ^map[types.ID]int, entries: []Map_Entry, data_hi: int) {
+	for e in entries {
+		if e.val >= data_hi {
+			continue
+		}
+		dst^[e.key] = e.val
+	}
+}
+
+@(private)
+seed_text_scalar :: proc(dst: ^int, val, reg_lo, reg_hi, delta: int) {
+	if val < 0 || val >= reg_hi {
+		return
+	}
+	dst^ = val + delta if val >= reg_lo else val
+}
+
+// replay_type_info re-applies the previous type-info result when nothing that
+// determines it changed: the same requested type ids in the same order, the
+// same type-table relocations, and unchanged .data before the blobs. The
+// previous run's text, relocations, data tail and addend patches are reused.
+@(private)
+replay_type_info :: proc(m: ^Module_Builder, cache: ^Emit_Cache, ti_start: int) -> bool {
+	if cache == nil || !cache.valid {
+		return false
+	}
+	if len(cache.ti_addends) != len(m.ti_fixups) || len(cache.ti_table_relocs) != len(m.ti_table_relocs) {
+		return false
+	}
+	if len(m.data) != cache.ti_data_start {
+		return false
+	}
+	for fix, k in m.ti_fixups {
+		if cache.ti_fixups[k].tid != fix.tid {
+			return false
+		}
+	}
+	reg := cache.ti_region
+	delta := ti_start - reg.start
+	append(&m.e.code, ..cache.text[reg.start:reg.end])
+	reloc_new_base := len(m.relocations)
+	for rel in cache.relocations[reg.relocations.lo:reg.relocations.hi] {
+		r2 := rel
+		if r2.reloc_section == .Data {
+			if r2.target == .Text {
+				r2.addend += i64(delta)
+			}
+		} else {
+			r2.offset = u64(int(rel.offset) + delta)
+		}
+		append(&m.relocations, r2)
+	}
+	{
+		old_len := len(m.data)
+		resize(&m.data, reg.data.hi)
+		copy(m.data[old_len:], cache.data[old_len:reg.data.hi])
+	}
+	// Restore memoized helper offsets so the map-info finalize below finds
+	// them in the replayed text/data instead of re-emitting them.
+	seed_text_map(&m.hasher_offsets, cache.hasher_entries, reg.start, reg.end, delta)
+	seed_text_map(&m.equal_offsets, cache.equal_entries, reg.start, reg.end, delta)
+	seed_data_map(&m.map_info_offsets, cache.map_info_entries, reg.data.hi)
+	seed_data_map(&m.map_cell_offsets, cache.map_cell_entries, reg.data.hi)
+	seed_text_scalar(&m.hash_bytes_off, cache.hash_bytes_off, reg.start, reg.end, delta)
+	seed_text_scalar(&m.eq_bytes_off, cache.eq_bytes_off, reg.start, reg.end, delta)
+	seed_text_scalar(&m.hash_cstr_off, cache.hash_cstr_off, reg.start, reg.end, delta)
+	seed_text_scalar(&m.eq_cstr_off, cache.eq_cstr_off, reg.start, reg.end, delta)
+	for k in 0 ..< len(m.ti_fixups) {
+		m.relocations[m.ti_fixups[k].reloc_index].addend = cache.ti_addends[k]
+	}
+	for k in 0 ..< len(m.ti_table_relocs) {
+		m.relocations[m.ti_table_relocs[k]].addend = cache.ti_table_addend
+	}
+	m.ti_region = Proc_Emit_Range{
+		valid = true,
+		start = ti_start,
+		end = ti_start + (reg.end - reg.start),
+		relocations = Span{lo = reloc_new_base, hi = len(m.relocations)},
+		data = Span{lo = cache.ti_data_start, hi = reg.data.hi},
+	}
+	return true
+}
+
+@(private)
+cache_map_entries :: proc(src: map[types.ID]int) -> []Map_Entry {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]Map_Entry, len(src))
+	i := 0
+	for k, v in src {
+		out[i] = Map_Entry{key = k, val = v}
+		i += 1
+	}
+	return out
+}
+
+// types_fingerprint hashes the numeric shape of the type table. Reusing a
+// cached module is only sound while existing type entries are untouched; new
+// entries change the count, mutated entries change this hash.
+@(private)
+types_fingerprint :: proc(program: ^checked.Program) -> u64 {
+	h: u64 = 0xcbf29ce484222325
+	tt := &program.types
+	for i in 0 ..< len(tt.infos) {
+		info := tt.infos[i]
+		h = (h ~ u64(info.kind)) * 0x100000001b3
+		h = (h ~ u64(info.size)) * 0x100000001b3
+		h = (h ~ u64(info.align)) * 0x100000001b3
+		h = (h ~ u64(info.elem)) * 0x100000001b3
+		h = (h ~ u64(info.key_elem)) * 0x100000001b3
+		h = (h ~ u64(info.array_len)) * 0x100000001b3
+		h = (h ~ u64(info.enum_min_value)) * 0x100000001b3
+		h = (h ~ u64(info.endian)) * 0x100000001b3
+	}
+	return h
+}
+
+// remap_replayed_target maps a text offset from the cached layout to the
+// current one for a call target recorded by helper_call. Targets always point
+// at the entry stub or at an already replayed procedure.
+@(private)
+remap_replayed_target :: proc(cache: ^Emit_Cache, offsets: []int, placed: []bool, target: int) -> (int, bool) {
+	if target < cache.entry.end {
+		return target, true
+	}
+	for j in 0 ..< len(cache.proc_ranges) {
+		rr := cache.proc_ranges[j]
+		if !rr.valid || target < rr.start || target >= rr.end {
+			continue
+		}
+		if !placed[j] {
+			return 0, false
+		}
+		return offsets[j] + (target - rr.start), true
+	}
+	return 0, false
+}
