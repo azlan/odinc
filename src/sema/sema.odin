@@ -26309,12 +26309,12 @@ Ast_Reach :: struct {
 	group_next:    []int,
 	group_base_next: []int,
 	plain_bloom:   [1024]u64,
-	// Bloom over suffixes of names that exist under runtime_prefix, so the
-	// runtime-prefix retry path (by far the most common mark) rejects misses
-	// with one cheap hash instead of building a string and hashing it.
-	prefix_bloom:  [64]u64,
+	// Suffix -> full name for every name that exists under runtime_prefix.
+	// The runtime-prefix retry path is by far the most common mark, and almost
+	// every retry misses; this map both rejects misses cheaply (short key) and
+	// hands back the full name on a hit without rebuilding it.
+	prefix_names:  map[string]string,
 	runtime_prefix: string,
-	prefix_buf:    [256]u8,
 	work:          [dynamic]int,
 }
 
@@ -26347,38 +26347,18 @@ ast_reach_plain_maybe :: proc(r: ^Ast_Reach, name: string) -> bool #no_bounds_ch
 }
 
 @(private)
-ast_reach_add_prefix_bloom :: proc(r: ^Ast_Reach, suffix: string) {
-	if len(suffix) == 0 {
-		return
+ast_reach_add_prefix_name :: proc(r: ^Ast_Reach, full: string) {
+	suffix := full[len(r.runtime_prefix):]
+	if _, exists := r.prefix_names[suffix]; !exists {
+		r.prefix_names[suffix] = full
 	}
-	slot := ast_reach_bloom_slot(suffix) & 4095
-	r.prefix_bloom[slot >> 6] |= u64(1) << uint(slot & 63)
 }
 
-@(private)
-ast_reach_prefix_maybe :: proc(r: ^Ast_Reach, suffix: string) -> bool #no_bounds_check {
-	if len(suffix) == 0 {
-		return false
-	}
-	slot := ast_reach_bloom_slot(suffix) & 4095
-	return (r.prefix_bloom[slot >> 6] & (u64(1) << uint(slot & 63))) != 0
-}
-
-// Builds runtime_prefix+suffix into the scratch buffer (allocating only for
-// pathologically long names) and marks it.
+// Marks runtime_prefix+suffix if such a name exists.
 @(private)
 ast_reach_mark_prefixed :: proc(r: ^Ast_Reach, suffix: string) {
-	total := len(r.runtime_prefix) + len(suffix)
-	if total <= len(r.prefix_buf) {
-		copy(r.prefix_buf[:len(r.runtime_prefix)], transmute([]u8)r.runtime_prefix)
-		copy(r.prefix_buf[len(r.runtime_prefix):total], transmute([]u8)suffix)
-		ast_reach_mark_name(r, string(r.prefix_buf[:total]))
-	} else {
-		rp_buf := make([]u8, total)
-		copy(rp_buf[:len(r.runtime_prefix)], transmute([]u8)r.runtime_prefix)
-		copy(rp_buf[len(r.runtime_prefix):], transmute([]u8)suffix)
-		ast_reach_mark_name(r, string(rp_buf))
-		delete(rp_buf)
+	if full, ok := r.prefix_names[suffix]; ok {
+		ast_reach_mark_name(r, full)
 	}
 }
 
@@ -26393,10 +26373,7 @@ ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) {
 		}
 	}
 	if is_builtin_name(name) && r.runtime_prefix != "" {
-		base_b := call_base_name(name)
-		if ast_reach_prefix_maybe(r, base_b) {
-			ast_reach_mark_prefixed(r, base_b)
-		}
+		ast_reach_mark_prefixed(r, call_base_name(name))
 	}
 	e, found := r.heads[name]
 	hd := false
@@ -26439,9 +26416,7 @@ ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) {
 	}
 	if !hd && r.runtime_prefix != "" {
 		if !found || (e.proc_head < 0 && e.template_head < 0 && e.group_head < 0) {
-			if ast_reach_prefix_maybe(r, name) {
-				ast_reach_mark_prefixed(r, name)
-			}
+			ast_reach_mark_prefixed(r, name)
 		}
 	}
 }
@@ -26535,6 +26510,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 	}
 	defer delete(r.work)
 	defer delete(r.heads)
+	defer delete(r.prefix_names)
 	defer delete(r.proc_next)
 	defer delete(r.template_next)
 	defer delete(r.group_next)
@@ -26602,12 +26578,12 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		rp := r.runtime_prefix
 		for &p_pb in file.procs {
 			if len(p_pb.name) > len(rp) && p_pb.name[:len(rp)] == rp {
-				ast_reach_add_prefix_bloom(&r, p_pb.name[len(rp):])
+				ast_reach_add_prefix_name(&r, p_pb.name)
 			}
 		}
 		for &g_pb in file.proc_groups {
 			if len(g_pb.name) > len(rp) && g_pb.name[:len(rp)] == rp {
-				ast_reach_add_prefix_bloom(&r, g_pb.name[len(rp):])
+				ast_reach_add_prefix_name(&r, g_pb.name)
 			}
 		}
 		map_roots := [?]string{
