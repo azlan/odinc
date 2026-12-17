@@ -18059,9 +18059,11 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								if explicit_typeid {
 									consumes2 = true
 								} else if param2.type_expr != nil && param2.type_expr.kind == .Named {
-									if tid2x, tid2x_ok := type_id_from_name(&c.program.types, param2.type_expr.name); tid2x_ok && (types.is_integer(&c.program.types, tid2x) || types.is_enum(&c.program.types, tid2x) || tid2x == types.BOOL) {
+									if tid2x, tid2x_ok := type_id_from_name(&c.program.types, param2.type_expr.name); tid2x_ok && (types.is_integer(&c.program.types, tid2x) || types.is_enum(&c.program.types, tid2x) || tid2x == types.BOOL || tid2x == types.STRING) {
 										consumes2 = true
 									}
+								} else if param2.type_expr != nil && param2.type_expr.kind == .Procedure {
+									consumes2 = true
 								}
 							}
 							if consumes2 && slot2 < len(exp_checked_trial) {
@@ -18205,6 +18207,33 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 							if !already_sp {
 								append(&string_bounds, String_Bound{name = param.name, value = sval_sp})
+							}
+							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
+							arg_cursor += 1
+							continue
+						}
+						if param.type_expr != nil && param.type_expr.kind == .Procedure {
+							aval_pc := checked_args[arg_cursor]
+							if !infer_poly_from_type(c, tmpl, param.type_expr, aval_pc.type, bounds, &int_bounds) {
+								infer_ok = false
+								break
+							}
+							for pn_pc, pi_pc in tmpl.poly_names {
+								if pn_pc == param.name[1:] {
+									if bounds[pi_pc] == types.INVALID {
+										bounds[pi_pc] = aval_pc.type
+									}
+									break
+								}
+							}
+							raw_pc := sorted_raw_args[arg_cursor]
+							proc_name_pc := raw_pc.name
+							if proc_name_pc != "" {
+								sb_exists_pc := false
+								for sb_pc in string_bounds { if sb_pc.name == param.name { sb_exists_pc = true } }
+								if !sb_exists_pc {
+									append(&string_bounds, String_Bound{name = param.name, value = proc_name_pc})
+								}
 							}
 							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
