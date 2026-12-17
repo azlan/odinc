@@ -27832,6 +27832,16 @@ Session :: struct {
 // Nil (the default) keeps the normal pipeline.
 Package_Interfaces :: struct {
 	by_package: map[int][]u8,
+	// Packages whose AST was not parsed: their declarations must be
+	// synthesized from the interface payload.
+	skipped: map[int]bool,
+	// The all-or-nothing import was abandoned (one interface failed): any
+	// skipped package has no declarations at all and the caller must retry
+	// with its source.
+	abandoned: bool,
+	// At least one declaration payload could not be applied. Same retry
+	// requirement when packages were skipped.
+	incomplete: bool,
 }
 
 check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil) -> (program: checked.Program, ok: bool) {
@@ -27927,13 +27937,21 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 				delete(iface_apd)
 				iface_apd = nil
 				iface_active = false
+				interfaces.abandoned = true
 				break
 			}
 			if apply_interface_decls(&program.types, &decls, &iface_procs, &iface_globals, &iface_consts) {
 				append(&imported_decls, decls)
 			} else {
+				interfaces.incomplete = true
 				types.interface_decls_destroy(&decls)
 			}
+		}
+		// Packages whose AST was skipped get declaration shells so the
+		// existing interface skip paths see them, exactly as if they had been
+		// parsed: no source, no body, all checked state from the interface.
+		if iface_active {
+			synthesize_interface_ast(file, &program.types, iface_procs, iface_globals, iface_consts, interfaces.skipped)
 		}
 		if show_timings {
 			fmt.eprintfln("timings:   interface import %.1f ms%s", time.duration_milliseconds(time.tick_diff(t_if0, time.tick_now())), " (abandoned)" if !iface_active else "")
@@ -30410,6 +30428,7 @@ types.add_alias(&program.types, cd.name, tid)
 	// when interfaces are in play; the default pipeline pays nothing).
 	if iface_active {
 		interface_capture_const_values(&program, &const_env)
+		program.iface_skippable = interface_skippable_packages(file, &program, iface_procs, iface_globals, iface_consts, templates[:], proc_groups[:])
 	}
 
 	if c.template_index != nil { delete(c.template_index) }

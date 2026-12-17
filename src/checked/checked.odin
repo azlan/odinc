@@ -239,6 +239,10 @@ Program :: struct {
 	// Owned byte payloads referenced by const_values (the sema const
 	// environment that produced them is freed when the check returns).
 	const_value_bytes: [dynamic][]u8,
+	// Packages whose interface is complete enough to replace their AST in a
+	// later process (indexed by flattened package index). Filled only when the
+	// interface cache is enabled; nil otherwise.
+	iface_skippable: map[int]bool,
 }
 
 destroy_procedure :: proc(p: ^Procedure) {
@@ -307,6 +311,9 @@ destroy_program :: proc(program: ^Program) {
 		delete(b)
 	}
 	delete(program.const_value_bytes)
+	if program.iface_skippable != nil {
+		delete(program.iface_skippable)
+	}
 	types.table_destroy(&program.types)
 	program^ = Program{}
 }

@@ -376,3 +376,217 @@ interface_capture_const_values :: proc(program: ^checked.Program, env: ^Const_En
 		program.const_values[name] = own_const_value(program, v)
 	}
 }
+
+// synthesize_interface_ast appends declaration shells for packages whose AST
+// was not parsed. The shells carry only what the checker's interface skip
+// paths consume (names, parameter counts, flags); their types, signatures and
+// values come from the imported interface payload exactly as they do for a
+// parsed declaration. Names are already flattened/mangled, so the shells are
+// appended after package mangling and never rewritten.
+synthesize_interface_ast :: proc(
+	file: ^ast.File,
+	t: ^types.Table,
+	procs: map[string]types.Interface_Proc,
+	globals: map[string]types.Interface_Global,
+	consts: map[string]types.Interface_Const_Value,
+	skipped: map[int]bool,
+) {
+	if len(skipped) == 0 {
+		return
+	}
+	have_proc := make(map[string]bool, len(file.procs))
+	defer delete(have_proc)
+	for apd in file.procs {
+		have_proc[apd.name] = true
+	}
+	have_global := make(map[string]bool, len(file.globals))
+	defer delete(have_global)
+	for gd in file.globals {
+		have_global[gd.name] = true
+	}
+	have_const := make(map[string]bool, len(file.consts))
+	defer delete(have_const)
+	for cd in file.consts {
+		have_const[cd.name] = true
+	}
+
+	new_procs := make([dynamic]ast.Proc, 0, len(file.procs) + 16)
+	append(&new_procs, ..file.procs)
+	new_globals := make([dynamic]ast.Global_Decl, 0, len(file.globals) + 16)
+	append(&new_globals, ..file.globals)
+	new_consts := make([dynamic]ast.Const_Decl, 0, len(file.consts) + 16)
+	append(&new_consts, ..file.consts)
+	defer delete(new_procs)
+	defer delete(new_globals)
+	defer delete(new_consts)
+
+	for pkg in skipped {
+		for name, rec in procs {
+			if types.package_index_of_name(name) != pkg || have_proc[name] {
+				continue
+			}
+			apd: ast.Proc
+			apd.name = name
+			// The interface path compares the parameter count and reads
+			// default expressions positionally; this slice must match.
+			apd.params = make([]ast.Param, rec.param_count)
+			apd.is_init = rec.is_init
+			apd.is_fini = rec.is_fini
+			apd.is_foreign = rec.is_foreign
+			apd.is_stub = rec.is_stub
+			apd.is_asm = rec.is_asm
+			apd.no_bounds_check = rec.no_bounds_check
+			apd.contextless = !rec.has_context
+			append(&new_procs, apd)
+			have_proc[name] = true
+		}
+		for name in globals {
+			if types.package_index_of_name(name) != pkg || have_global[name] {
+				continue
+			}
+			append(&new_globals, ast.Global_Decl{name = name})
+			have_global[name] = true
+		}
+		for name in consts {
+			if types.package_index_of_name(name) != pkg || have_const[name] {
+				continue
+			}
+			// Global constant values are recorded under the global's name too;
+			// a constant shell must not duplicate another top-level name.
+			if have_global[name] || have_proc[name] {
+				continue
+			}
+			append(&new_consts, ast.Const_Decl{name = name})
+			have_const[name] = true
+		}
+		// Type aliases travel in the alias map, not the constant payload: a
+		// shell with the alias name lets the const pass resolve it from there.
+		for name in t.aliases {
+			if types.package_index_of_name(name) != pkg || have_const[name] {
+				continue
+			}
+			if have_global[name] || have_proc[name] {
+				continue
+			}
+			append(&new_consts, ast.Const_Decl{name = name})
+			have_const[name] = true
+		}
+	}
+	file.procs = new_procs[:]
+	file.globals = new_globals[:]
+	file.consts = new_consts[:]
+}
+
+// interface_skippable_packages decides which packages can be replaced by
+// their interface alone in a later process: every declaration the checker
+// would have built from their AST must be reconstructible from the interface
+// payload (or from an alias it carries), and nothing may require AST-backed
+// state (generic templates, proc groups, default parameter expressions).
+// Packages that fail simply keep being parsed; the interface still helps them
+// through the per-declaration skip path.
+interface_skippable_packages :: proc(
+	file: ^ast.File,
+	program: ^checked.Program,
+	procs: map[string]types.Interface_Proc,
+	globals: map[string]types.Interface_Global,
+	consts: map[string]types.Interface_Const_Value,
+	templates: []Generic_Template,
+	proc_groups: []Proc_Group_Info,
+) -> map[int]bool {
+	out := make(map[int]bool)
+	for &apd in file.procs {
+		if p := types.package_index_of_name(apd.name); p > 0 {
+			out[p] = true
+		}
+	}
+	for &gd in file.globals {
+		if p := types.package_index_of_name(gd.name); p > 0 {
+			out[p] = true
+		}
+	}
+	for &cd in file.consts {
+		if p := types.package_index_of_name(cd.name); p > 0 {
+			out[p] = true
+		}
+	}
+
+	reject :: proc(out: ^map[int]bool, p: int) {
+		if p > 0 {
+			out^[p] = false
+		}
+	}
+
+	for &t in templates {
+		reject(&out, types.package_index_of_name(t.decl.name))
+	}
+	for &g in proc_groups {
+		reject(&out, types.package_index_of_name(g.name))
+	}
+	for &apd in file.procs {
+		p := types.package_index_of_name(apd.name)
+		if p <= 0 {
+			continue
+		}
+		if len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0 {
+			reject(&out, p)
+		}
+		if len(apd.asm_ins) > 0 || len(apd.asm_outs) > 0 {
+			reject(&out, p)
+		}
+		for param in apd.params {
+			if param.default_expr != nil {
+				reject(&out, p)
+				break
+			}
+		}
+	}
+	for &gd in file.globals {
+		p := types.package_index_of_name(gd.name)
+		if p <= 0 {
+			continue
+		}
+		if _, ok := globals[gd.name]; !ok {
+			reject(&out, p)
+		}
+	}
+	for &cd in file.consts {
+		p := types.package_index_of_name(cd.name)
+		if p <= 0 {
+			continue
+		}
+		if cd.when_cond != nil {
+			reject(&out, p)
+			continue
+		}
+		if _, ok := consts[cd.name]; ok {
+			continue
+		}
+		if _, alias := types.lookup_alias(&program.types, cd.name); !alias {
+			reject(&out, p)
+		}
+	}
+	for &sd in file.structs {
+		if len(sd.poly_names) > 0 {
+			reject(&out, types.package_index_of_name(sd.name))
+		}
+	}
+	for &ud in file.unions {
+		if len(ud.poly_names) > 0 {
+			reject(&out, types.package_index_of_name(ud.name))
+		}
+	}
+	for &sd in file.simd_types {
+		if sd.when_cond != nil {
+			reject(&out, types.package_index_of_name(sd.name))
+		}
+	}
+
+	kept := make(map[int]bool)
+	for p, ok in out {
+		if ok {
+			kept[p] = true
+		}
+	}
+	delete(out)
+	return kept
+}
