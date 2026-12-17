@@ -412,6 +412,21 @@ destroy_file :: proc(f: ^File) {
 	if f == nil {
 		return
 	}
+	// Declarations whose expression nodes live in the parser's expression
+	// chunks must be destroyed before those chunks: destroy_expr reads the
+	// node (and its child pointers), so touching it after the chunk is freed
+	// is a use-after-free that later surfaces as heap corruption.
+	for &cd in f.consts {
+		destroy_expr(cd.expr)
+	}
+	for &gd in f.globals {
+		destroy_expr(gd.expr)
+	}
+	for &ed in f.enums {
+		for &ef in ed.fields {
+			destroy_expr(ef.value)
+		}
+	}
 	destroy_stmts(f.stmts_owned)
 	delete(f.stmts_owned)
 	for te in f.types_owned {
@@ -454,13 +469,7 @@ destroy_file :: proc(f: ^File) {
 		delete(pd.poly_names)
 	}
 	delete(f.procs)
-	for &cd in f.consts {
-		destroy_expr(cd.expr)
-	}
 	delete(f.consts)
-	for &gd in f.globals {
-		destroy_expr(gd.expr)
-	}
 	delete(f.globals)
 	for &sd in f.structs {
 		delete(sd.fields)
@@ -468,9 +477,6 @@ destroy_file :: proc(f: ^File) {
 	}
 	delete(f.structs)
 	for &ed in f.enums {
-		for &ef in ed.fields {
-			destroy_expr(ef.value)
-		}
 		delete(ed.fields)
 	}
 	delete(f.enums)
