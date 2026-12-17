@@ -1043,17 +1043,28 @@ scan_int :: proc(l: ^Lexer) -> Token {
 
 	max_u128 := ~u128(0)
 	b128 := u128(base)
-	// Digit counts up to this bound can never overflow 128 bits, so the
-	// (expensive) 128-bit division overflow check is only needed for the
-	// rare long literal.
+	// Digit counts up to these bounds can never overflow 64/128 bits, so the
+	// wide arithmetic and the (expensive) 128-bit division overflow check are
+	// only needed for the rare long literal.
 	safe_digits := 0
+	safe64 := 0
 	switch base {
-	case 10: safe_digits = 38
-	case 16: safe_digits = 31
-	case 8:  safe_digits = 42
-	case 2:  safe_digits = 127
+	case 10:
+		safe_digits = 38
+		safe64 = 19
+	case 16:
+		safe_digits = 31
+		safe64 = 15
+	case 8:
+		safe_digits = 42
+		safe64 = 20
+	case 2:
+		safe_digits = 127
+		safe64 = 62
 	}
 	value := u128(0)
+	value64: u64 = 0
+	wide := false
 	digits := 0
 	valid := true
 	int_overflow := false
@@ -1084,6 +1095,14 @@ scan_int :: proc(l: ^Lexer) -> Token {
 		if int_overflow {
 			continue
 		}
+		if !wide {
+			if digits <= safe64 {
+				value64 = value64 * base + d
+				continue
+			}
+			wide = true
+			value = u128(value64)
+		}
 		if digits > safe_digits && value > (max_u128 - u128(d)) / b128 {
 			// Keep a saturated value so the literal can still serve as a
 			// float bound; integer contexts reject it in sema.
@@ -1092,6 +1111,9 @@ scan_int :: proc(l: ^Lexer) -> Token {
 			continue
 		}
 		value = value * b128 + u128(d)
+	}
+	if !wide {
+		value = u128(value64)
 	}
 
 	if digits == 0 && valid {

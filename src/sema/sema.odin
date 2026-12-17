@@ -5311,7 +5311,7 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 }
 
 @(private)
-write_le_int :: proc(dst: []u8, offset, size: int, value: u64) {
+write_le_int :: proc(dst: []u8, offset, size: int, value: u64) #no_bounds_check {
 	if offset < 0 || size < 0 || offset + size > len(dst) {
 		return
 	}
@@ -11442,7 +11442,7 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 	changed := false
 	if tt.array_len_consts == nil {
-		tt.array_len_consts = make(map[string]int)
+		tt.array_len_consts = make(map[string]int, len(file.consts) * 2)
 	}
 	// Register literal string constants so env-less evaluators
 	// (eval_bool_expr2) can resolve has_target_feature(Ident) args.
@@ -11488,7 +11488,7 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 		}
 	}
 	if tt.const_array_lens == nil {
-		tt.const_array_lens = make(map[string]int)
+		tt.const_array_lens = make(map[string]int, len(file.consts) * 2)
 	}
 	for {
 		progress_al := false

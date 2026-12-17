@@ -463,7 +463,7 @@ table_destroy :: proc(t: ^Table) {
 	t^ = Table{}
 }
 
-info_of :: proc(t: ^Table, id: ID) -> ^Info {
+info_of :: proc(t: ^Table, id: ID) -> ^Info #no_bounds_check {
 	assert(id >= 0 && id < ID(len(t.infos)))
 	return &t.infos[id]
 }
@@ -476,7 +476,7 @@ name_of :: proc(t: ^Table, id: ID) -> string {
 	return info_of(t, id).name
 }
 
-size_of :: proc(t: ^Table, id: ID) -> int {
+size_of :: proc(t: ^Table, id: ID) -> int #no_bounds_check {
 	cur := id
 	for cur > 0 && cur < ID(len(t.infos)) && t.infos[cur].is_distinct {
 		next := t.infos[cur].elem
@@ -1815,7 +1815,7 @@ lookup_int_subst :: proc(t: ^Table, name: string) -> (int, bool) {
 // a validated hit is always the last occurrence and a stale entry just
 // falls back to the scan.
 @(private)
-int_subst_pos :: proc(t: ^Table, name: string) -> int {
+int_subst_pos :: proc(t: ^Table, name: string) -> int #no_bounds_check {
 	// The stack is LIFO: the newest entries are the likely hits, and a few
 	// string compares are much cheaper than hashing a mangled name.
 	short := len(t.int_subst_names)

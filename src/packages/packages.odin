@@ -259,6 +259,84 @@ File_Loc :: struct {
 }
 
 @(private)
+Type_Seen :: struct {
+	slots: []^ast.Type_Expr,
+	count: int,
+}
+
+@(private)
+type_seen_insert_no_grow :: proc(s: ^Type_Seen, p: ^ast.Type_Expr) #no_bounds_check {
+	mask := len(s.slots) - 1
+	i := int((u64(uintptr(p) >> 4) * 0x9E3779B97F4A7C15) >> 32) & mask
+	for {
+		q := s.slots[i]
+		if q == p {
+			return
+		}
+		if q == nil {
+			s.slots[i] = p
+			s.count += 1
+			return
+		}
+		i = (i + 1) & mask
+	}
+}
+
+@(private)
+type_seen_grow :: proc(s: ^Type_Seen, min_cap: int) {
+	cap := 16
+	for cap < min_cap * 2 {
+		cap *= 2
+	}
+	old := s.slots
+	s.slots = make([]^ast.Type_Expr, cap)
+	s.count = 0
+	for p in old {
+		if p != nil {
+			type_seen_insert_no_grow(s, p)
+		}
+	}
+	if old != nil {
+		delete(old)
+	}
+}
+
+@(private)
+type_seen_contains :: proc(s: ^Type_Seen, p: ^ast.Type_Expr) -> bool #no_bounds_check {
+	if len(s.slots) == 0 {
+		return false
+	}
+	mask := len(s.slots) - 1
+	i := int((u64(uintptr(p) >> 4) * 0x9E3779B97F4A7C15) >> 32) & mask
+	for {
+		q := s.slots[i]
+		if q == p {
+			return true
+		}
+		if q == nil {
+			return false
+		}
+		i = (i + 1) & mask
+	}
+}
+
+@(private)
+type_seen_add :: proc(s: ^Type_Seen, p: ^ast.Type_Expr) {
+	if (s.count + 1) * 4 > len(s.slots) * 3 {
+		type_seen_grow(s, s.count + 1)
+	}
+	type_seen_insert_no_grow(s, p)
+}
+
+@(private)
+type_seen_destroy :: proc(s: ^Type_Seen) {
+	if s.slots != nil {
+		delete(s.slots)
+	}
+	s^ = {}
+}
+
+@(private)
 Load_Context :: struct {
 	root_checked: bool,
 	root_found: bool,
@@ -269,7 +347,7 @@ Load_Context :: struct {
 	loaded:     ^Loaded,
 	diags:      ^diag.List,
 	main_file:  ^ast.File,
-	types_seen: map[^ast.Type_Expr]bool,
+	types_seen: Type_Seen,
 	rewrite_file_idx: int,
 	file_locs:  map[^ast.File]^File_Loc,
 	locs:       [dynamic]^File_Loc,
@@ -674,7 +752,7 @@ destroy_context :: proc(ctx: ^Load_Context) {
 		}
 		delete(ctx.spec_cache)
 	}
-	delete(ctx.types_seen)
+	type_seen_destroy(&ctx.types_seen)
 }
 
 @(private)
@@ -2437,10 +2515,10 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 	if te == nil {
 		return
 	}
-	if ctx.types_seen[te] {
+	if type_seen_contains(&ctx.types_seen, te) {
 		return
 	}
-	ctx.types_seen[te] = true
+	type_seen_add(&ctx.types_seen, te)
 
 	if te.pkg != "" && te.array_len_name != "" {
 		if target_idx, alias_ok := aliases_for_file(ctx, pkg_index)[te.pkg]; alias_ok {
@@ -2690,8 +2768,7 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 	tmp_ctx.diags = diags
 	tmp_ctx.ok = true
 	tmp_ctx.incremental_rc = rc
-	tmp_ctx.types_seen = make(map[^ast.Type_Expr]bool)
-	defer delete(tmp_ctx.types_seen)
+	defer type_seen_destroy(&tmp_ctx.types_seen)
 	tmp_ctx.packages = make([dynamic]Package, len(rc.packages))
 	for rp, i in rc.packages {
 		pkg := &tmp_ctx.packages[i]
@@ -2817,7 +2894,7 @@ Rewrite_Worker_Job :: struct {
 rewrite_worker_run :: proc(job: ^Rewrite_Worker_Job) {
 	wc := job.base_ctx^
 	wc.rewrite_file_idx = -1
-	wc.types_seen = make(map[^ast.Type_Expr]bool)
+
 	wc.missing_member_positions = nil
 	wc.ok = true
 	local_diags: diag.List
@@ -2830,7 +2907,7 @@ rewrite_worker_run :: proc(job: ^Rewrite_Worker_Job) {
 	st.ok = wc.ok
 	st.diags = local_diags
 	st.missing = wc.missing_member_positions
-	delete(wc.types_seen)
+	type_seen_destroy(&wc.types_seen)
 }
 
 @(private)
