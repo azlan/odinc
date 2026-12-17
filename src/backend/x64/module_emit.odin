@@ -7451,9 +7451,14 @@ quat_part_load :: proc(p: ^Proc_Builder, base: Reg, off: i32, elem_kind: types.K
 quat_part_store :: proc(p: ^Proc_Builder, base: Reg, off: i32, elem_kind: types.Kind) {
 	e := &p.m.e
 	if elem_kind == .F16 {
+		// The f32->f16 conversion clobbers most GPRs, including any register
+		// the caller passes as the base, so stash the base first.
+		base_slot := alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(base_slot), base)
 		movd_r32_xmm(e, .RAX, .XMM0)
 		emit_f32_to_f16_bits_rax(p)
-		mov_m16_r64(e, base, off, .RAX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(base_slot))
+		mov_m16_r64(e, .RCX, off, .RAX)
 	} else if elem_kind == .F64 {
 		emit_store_complex_part(e, true, base, off, .XMM0)
 	} else {
@@ -7512,6 +7517,14 @@ emit_quaternion_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	temp_off := alloc_temp(p, types.size_of(tt, expr.type))
 	emit_zero_bytes_at_rbp(p, -i32(temp_off), types.size_of(tt, expr.type))
 	lea_r64_m64(e, .R10, .RBP, -i32(temp_off))
+	// The f16 conversion helpers clobber R8-R11, so keep every base that is
+	// live across a quat_part_load/quat_part_store in a stack slot instead.
+	lbase_slot := alloc_temp(p, 8)
+	rbase_slot := alloc_temp(p, 8)
+	dst_slot := alloc_temp(p, 8)
+	if left_is_quat { mov_m64_r64(e, .RBP, -i32(lbase_slot), .R8) }
+	if right_is_quat { mov_m64_r64(e, .RBP, -i32(rbase_slot), .R9) }
+	mov_m64_r64(e, .RBP, -i32(dst_slot), .R10)
 	at := make([]int, 4)
 	bt := make([]int, 4)
 	for ti in 0 ..< 4 {
@@ -7524,6 +7537,7 @@ emit_quaternion_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	for logical in 0 ..< 4 {
 		sl := slot_of(logical)
 		if left_is_quat {
+			if elem_kind == .F16 { mov_r64_m64(e, .R8, .RBP, -i32(lbase_slot)) }
 			quat_part_load(p, .R8, i32(sl * comp_size), elem_kind)
 		} else if logical == 0 {
 			quat_part_load(p, .RBP, -i32(scalar_slot), elem_kind)
@@ -7533,6 +7547,7 @@ emit_quaternion_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 		quat_part_store(p, .RBP, -i32(at[logical]), elem_kind)
 		if right_is_quat {
+			if elem_kind == .F16 { mov_r64_m64(e, .R9, .RBP, -i32(rbase_slot)) }
 			quat_part_load(p, .R9, i32(sl * comp_size), elem_kind)
 		} else if logical == 0 {
 			quat_part_load(p, .RBP, -i32(scalar_slot), elem_kind)
@@ -7596,6 +7611,7 @@ emit_quaternion_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 			movq_r64_xmm(e, .RAX, .XMM1)
 			movq_xmm_r64(e, .XMM0, .RAX)
+			mov_r64_m64(e, .R10, .RBP, -i32(dst_slot))
 			quat_part_store(p, .R10, i32(slot_of(logical) * comp_size), elem_kind)
 		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
@@ -7635,6 +7651,7 @@ emit_quaternion_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			quat_part_store(p, .RBP, -i32(acc_t), elem_kind)
 		}
 		quat_part_load(p, .RBP, -i32(acc_t), elem_kind)
+		mov_r64_m64(e, .R10, .RBP, -i32(dst_slot))
 		quat_part_store(p, .R10, i32(slot_of(logical) * comp_size), elem_kind)
 	}
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
@@ -13143,9 +13160,12 @@ case .Complex_Construct:
 				comp_size_q := types.size_of(tt_q, types.elem_of(tt_q, strip_distinct_mat(tt_q, expr.left.type)))
 				size_q := types.size_of(tt_q, expr.left.type)
 				temp_off_q := alloc_temp(p, size_q)
-				mov_r64_r64(e, .R10, .RAX)
+				base_off_q := alloc_temp(p, 8)
+				mov_m64_r64(e, .RBP, -i32(base_off_q), .RAX)
 				for off_q in 0 ..< size_q {
 					if off_q % comp_size_q != 0 { continue }
+					// f16 conversion helpers clobber R10, so reload the base.
+					mov_r64_m64(e, .R10, .RBP, -i32(base_off_q))
 					quat_part_load(p, .R10, i32(off_q), elem_kind_q)
 					if elem_kind_q == .F64 {
 						movq_r64_xmm(e, .RAX, .XMM0)
@@ -13683,12 +13703,12 @@ case .Complex_Construct:
 			emit_array_binary(p, expr)
 			break
 		}
-		if left_kind == .F16 {
-			emit_f16_binary(p, expr)
-			break
-		}
 		if types.is_quaternion(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)) || types.is_quaternion(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.right.type)) {
 			emit_quaternion_binary(p, expr)
+			break
+		}
+		if left_kind == .F16 {
+			emit_f16_binary(p, expr)
 			break
 		}
 		if types.is_complex(&p.m.program.types, expr.left.type) {
