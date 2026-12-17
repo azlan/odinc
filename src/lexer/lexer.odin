@@ -565,11 +565,39 @@ set_token :: #force_inline proc(out: ^Token, kind: Token_Kind, start, end: int) 
 	out.end = end
 }
 
+// Punctuation that is always one token: the dispatch below can return it
+// without consulting any of the multi-character operator paths.
+@(private)
+SIMPLE_KIND := [256]Token_Kind{
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Hash, .Dollar, .Invalid, .Invalid, .Invalid, .LParen, .RParen, .Invalid, .Invalid, .Comma, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Semicolon, .Invalid, .Invalid, .Invalid, .Question,
+	.At, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .LBracket, .Invalid, .RBracket, .Caret, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .LBrace, .Invalid, .RBrace, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+}
+
 @(private)
 scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 	text := l.file.text
 	start := l.pos
 	c := text[l.pos]
+
+	if sk := SIMPLE_KIND[c]; sk != .Invalid {
+		l.pos = start + 1
+		set_token(out, sk, start, l.pos)
+		return
+	}
 
 	if is_ident_start(c) {
 		p := l.pos + 1
@@ -608,36 +636,10 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 		return
 	}
 
-	if c == '%' && l.pos + 2 < len(text) && text[l.pos + 1] == '%' && text[l.pos + 2] == '=' {
-		l.pos += 3
-		set_token(out, .Percent_Percent_Equals, start, l.pos)
-		return
-	}
-	if c == '%' && l.pos + 1 < len(text) && text[l.pos + 1] == '%' {
-		l.pos += 2
-		set_token(out, .Percent_Percent, start, l.pos)
-		return
-	}
-	if (c == '&' || c == '|') && l.pos + 2 < len(text) && text[l.pos + 1] == c && text[l.pos + 2] == '=' {
-		l.pos += 3
-		set_token(out, .AndAnd_Equals if c == '&' else .OrOr_Equals, start, l.pos)
-		return
-	}
-	if (c == '<' || c == '>') && l.pos + 2 < len(text) && text[l.pos + 1] == c && text[l.pos + 2] == '=' {
-		l.pos += 3
-		set_token(out, .Lt_Lt_Equals if c == '<' else .Gt_Gt_Equals, start, l.pos)
-		return
-	}
-	if c == '&' && l.pos + 2 < len(text) && text[l.pos + 1] == '~' && text[l.pos + 2] == '=' {
-		l.pos += 3
-		set_token(out, .Amp_Tilde_Equals, start, l.pos)
-		return
-	}
-
-	// Two-character operators.
-	if l.pos + 1 < len(text) {
-		next := text[l.pos + 1]
+	if start + 1 < len(text) {
+		next := text[start + 1]
 		two := Token_Kind.Invalid
+		three := Token_Kind.Invalid
 		switch c {
 		case ':':
 			if next == ':' { two = .Colon_Colon } else if next == '=' { two = .Colon_Equals }
@@ -648,13 +650,23 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 		case '!':
 			if next == '=' { two = .Ne }
 		case '<':
-			if next == '=' { two = .Le } else if next == '<' { two = .Lt_Lt }
+			if next == '=' { two = .Le } else if next == '<' {
+				if start + 2 < len(text) && text[start + 2] == '=' { three = .Lt_Lt_Equals } else { two = .Lt_Lt }
+			}
 		case '>':
-			if next == '=' { two = .Ge } else if next == '>' { two = .Gt_Gt }
+			if next == '=' { two = .Ge } else if next == '>' {
+				if start + 2 < len(text) && text[start + 2] == '=' { three = .Gt_Gt_Equals } else { two = .Gt_Gt }
+			}
 		case '&':
-			if next == '&' { two = .AndAnd } else if next == '=' { two = .Amp_Equals } else if next == '~' { two = .Amp_Tilde }
+			if next == '&' {
+				if start + 2 < len(text) && text[start + 2] == '=' { three = .AndAnd_Equals } else { two = .AndAnd }
+			} else if next == '=' { two = .Amp_Equals } else if next == '~' {
+				if start + 2 < len(text) && text[start + 2] == '=' { three = .Amp_Tilde_Equals } else { two = .Amp_Tilde }
+			}
 		case '|':
-			if next == '|' { two = .OrOr } else if next == '=' { two = .Pipe_Equals }
+			if next == '|' {
+				if start + 2 < len(text) && text[start + 2] == '=' { three = .OrOr_Equals } else { two = .OrOr }
+			} else if next == '=' { two = .Pipe_Equals }
 		case '+':
 			if next == '=' { two = .Plus_Equals }
 		case '*':
@@ -662,17 +674,21 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 		case '/':
 			if next == '=' { two = .Slash_Equals }
 		case '%':
-			if next == '=' { two = .Percent_Equals }
-		case '^':
-			// '^=' is not an operator in Odin: it is postfix deref
-			// followed by assign (x^ = v), so never merge the tokens.
+			if next == '%' {
+				if start + 2 < len(text) && text[start + 2] == '=' { three = .Percent_Percent_Equals } else { two = .Percent_Percent }
+			} else if next == '=' { two = .Percent_Equals }
 		case '~':
 			if next == '=' { two = .Tilde_Equals }
 		case '.':
 			if next == '.' { two = .Dot_Dot }
 		}
+		if three != .Invalid {
+			l.pos = start + 3
+			set_token(out, three, start, l.pos)
+			return
+		}
 		if two != .Invalid {
-			l.pos += 2
+			l.pos = start + 2
 			set_token(out, two, start, l.pos)
 			return
 		}
@@ -680,15 +696,7 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 
 	kind := Token_Kind.Invalid
 	switch c {
-	case '(': kind = .LParen
-	case ')': kind = .RParen
-	case '{': kind = .LBrace
-	case '}': kind = .RBrace
-	case '[': kind = .LBracket
-	case ']': kind = .RBracket
 	case '.': kind = .Dot
-	case ',': kind = .Comma
-	case ';': kind = .Semicolon
 	case ':': kind = .Colon
 	case '=': kind = .Assign
 	case '+': kind = .Plus
@@ -698,18 +706,13 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 	case '%': kind = .Percent
 	case '&': kind = .Amp
 	case '|': kind = .Pipe
-	case '^': kind = .Caret
 	case '!': kind = .Bang
 	case '~': kind = .Tilde
-	case '#': kind = .Hash
-	case '@': kind = .At
-	case '?': kind = .Question
-	case '$': kind = .Dollar
 	case '<': kind = .Lt
 	case '>': kind = .Gt
 	}
 
-	l.pos += 1
+	l.pos = start + 1
 	if kind == .Invalid {
 		diag.add(l.diags, start, "unexpected character %q", rune(c))
 		set_token(out, .Invalid, start, l.pos)
