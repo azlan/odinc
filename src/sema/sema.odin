@@ -6767,6 +6767,16 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 					bound_ok = true
 				} else {
 					bound_ok = poly_bound_matches(&c.program.types, bounds[i], at)
+					if !bound_ok {
+						b0 := strip_distinct_id(&c.program.types, bounds[i])
+						a0 := strip_distinct_id(&c.program.types, at)
+						if types.kind_of(&c.program.types, b0) == .Multi_Pointer && types.kind_of(&c.program.types, a0) == .Pointer && types.elem_of(&c.program.types, b0) == types.elem_of(&c.program.types, a0) {
+							bounds[i] = at
+							bound_ok = true
+						} else if types.kind_of(&c.program.types, b0) == .Pointer && types.kind_of(&c.program.types, a0) == .Multi_Pointer && types.elem_of(&c.program.types, b0) == types.elem_of(&c.program.types, a0) {
+							bound_ok = true
+						}
+					}
 				}
 				break
 			}
