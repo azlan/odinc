@@ -8365,6 +8365,248 @@ atomic_op_index :: proc(name: string) -> int {
 }
 
 @(private)
+matrix_intrinsic_name :: proc(name: string) -> bool {
+	switch name {
+	case "transpose", "outer_product", "hadamard_product", "matrix_flatten":
+		return true
+	}
+	return false
+}
+
+@(private)
+matrix_elem_is_valid :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	base := strip_distinct_id(tt, id)
+	return types.is_integer(tt, base) || types.is_float(tt, base) || types.is_complex(tt, base)
+}
+
+// Element types the hadamard/outer product emitters know how to multiply:
+// numeric scalars, plus arrays and SIMD vectors of them.
+@(private)
+elem_mul_supported :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	base := strip_distinct_id(tt, id)
+	k := types.kind_of(tt, base)
+	if k == .Array || k == .Simd {
+		return elem_mul_supported(tt, types.info_of(tt, base).elem)
+	}
+	return types.is_integer(tt, base) || types.is_float(tt, base) || types.is_complex(tt, base)
+}
+
+// Rank of a type for the matrix intrinsics: arrays count one, matrices two.
+@(private)
+matrix_intrinsic_rank :: proc(tt: ^types.Table, id: types.ID) -> int {
+	rank := 0
+	cur := strip_distinct_id(tt, id)
+	for {
+		k := types.kind_of(tt, cur)
+		if k == .Array {
+			rank += 1
+			cur = strip_distinct_id(tt, types.elem_of(tt, cur))
+		} else if k == .Matrix {
+			rank += 2
+			cur = strip_distinct_id(tt, types.elem_of(tt, cur))
+		} else {
+			return rank
+		}
+	}
+}
+
+@(private)
+check_matrix_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
+	name := call_base_name(e.name)
+	tt := &c.program.types
+	new_mat_expr :: proc(c2: ^Checker, kind: checked.Expr_Kind, type_id: types.ID) -> ^checked.Expr {
+		out := new_expr(c2)
+		out.kind = kind
+		out.type = type_id
+		return out
+	}
+	switch name {
+	case "transpose":
+		if len(e.args) != 1 {
+			diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+			c.ok = false
+			return nil
+		}
+		arg := check_expr(c, e.args[0], false)
+		if arg == nil {
+			c.ok = false
+			return nil
+		}
+		at := strip_distinct_id(tt, arg.type)
+		ak := types.kind_of(tt, at)
+		if ak == .Matrix {
+			info := types.info_of(tt, at)
+			if !matrix_elem_is_valid(tt, info.elem) {
+				diag.add(c.diags, e.pos, "'%s' expects a matrix or array with a base element type of an integer, float, or complex number, got %s", e.name, type_name(tt, info.elem))
+				c.ok = false
+				return nil
+			}
+			res := types.add_matrix(tt, info.elem, info.mat_cols, info.mat_rows, info.mat_row_major)
+			out := new_mat_expr(c, .Matrix_Transpose, res)
+			out.pos = e.pos
+			out.left = arg
+			return out
+		}
+		if ak == .Array {
+			rank := matrix_intrinsic_rank(tt, at)
+			if rank > 2 {
+				diag.add(c.diags, e.pos, "'%s' expects a matrix or array with a rank of 2, got %s of rank %d", e.name, type_name(tt, arg.type), rank)
+				c.ok = false
+				return nil
+			}
+			if rank < 2 {
+				// Rank-1 arrays are unchanged by a transpose.
+				return arg
+			}
+			ainfo := types.info_of(tt, at)
+			iinfo := types.info_of(tt, strip_distinct_id(tt, ainfo.elem))
+			if !matrix_elem_is_valid(tt, iinfo.elem) {
+				diag.add(c.diags, e.pos, "'%s' expects a matrix or array with a base element type of an integer, float, or complex number, got %s", e.name, type_name(tt, iinfo.elem))
+				c.ok = false
+				return nil
+			}
+			inner := types.add_array(tt, iinfo.elem, ainfo.array_len)
+			res := types.add_array(tt, inner, iinfo.array_len)
+			out := new_mat_expr(c, .Matrix_Transpose, res)
+			out.pos = e.pos
+			out.left = arg
+			return out
+		}
+		diag.add(c.diags, e.pos, "'%s' expects a matrix or array, got %s", e.name, type_name(tt, arg.type))
+		c.ok = false
+		return nil
+	case "outer_product":
+		if len(e.args) != 2 {
+			diag.add(c.diags, e.pos, "'%s' expects exactly 2 arguments, got %d", e.name, len(e.args))
+			c.ok = false
+			return nil
+		}
+		a := check_expr(c, e.args[0], false)
+		if a == nil {
+			c.ok = false
+			return nil
+		}
+		b := check_expr(c, e.args[1], false)
+		if b == nil {
+			c.ok = false
+			return nil
+		}
+		at := strip_distinct_id(tt, a.type)
+		bt := strip_distinct_id(tt, b.type)
+		if types.kind_of(tt, at) != .Array || types.kind_of(tt, bt) != .Array {
+			diag.add(c.diags, e.pos, "'%s' expects only arrays, got %s and %s", e.name, type_name(tt, a.type), type_name(tt, b.type))
+			c.ok = false
+			return nil
+		}
+		ainfo := types.info_of(tt, at)
+		binfo := types.info_of(tt, bt)
+		if ainfo.elem != binfo.elem {
+			diag.add(c.diags, e.pos, "'%s' mismatched element types, got %s vs %s", e.name, type_name(tt, ainfo.elem), type_name(tt, binfo.elem))
+			c.ok = false
+			return nil
+		}
+		if ainfo.array_len == 0 || binfo.array_len == 0 {
+			diag.add(c.diags, e.pos, "'%s' expects only arrays of non-zero length", e.name)
+			c.ok = false
+			return nil
+		}
+		if !matrix_elem_is_valid(tt, ainfo.elem) {
+			diag.add(c.diags, e.pos, "Matrix element types are limited to integers, floats, and complex, got %s", type_name(tt, ainfo.elem))
+			c.ok = false
+			return nil
+		}
+		res := types.add_matrix(tt, ainfo.elem, ainfo.array_len, binfo.array_len, false)
+		out := new_mat_expr(c, .Matrix_Outer, res)
+		out.pos = e.pos
+		out.args = make([]^checked.Expr, 2)
+		out.args[0] = a
+		out.args[1] = b
+		return out
+	case "hadamard_product":
+		if len(e.args) != 2 {
+			diag.add(c.diags, e.pos, "'%s' expects exactly 2 arguments, got %d", e.name, len(e.args))
+			c.ok = false
+			return nil
+		}
+		a := check_expr(c, e.args[0], false)
+		if a == nil {
+			c.ok = false
+			return nil
+		}
+		b := check_expr(c, e.args[1], false)
+		if b == nil {
+			c.ok = false
+			return nil
+		}
+		if a.type != b.type {
+			diag.add(c.diags, e.pos, "'%s' expects values of the same type, got %s and %s", e.name, type_name(tt, a.type), type_name(tt, b.type))
+			c.ok = false
+			return nil
+		}
+		at := strip_distinct_id(tt, a.type)
+		ak := types.kind_of(tt, at)
+		if ak == .Matrix {
+			if !elem_mul_supported(tt, types.info_of(tt, at).elem) {
+				diag.add(c.diags, e.pos, "'%s' expects elements limited to integers, floats, and complex", e.name)
+				c.ok = false
+				return nil
+			}
+			out := new_mat_expr(c, .Matrix_Hadamard, a.type)
+			out.pos = e.pos
+			out.left = a
+			out.right = b
+			return out
+		}
+		if ak == .Array {
+			if !elem_mul_supported(tt, types.info_of(tt, at).elem) {
+				diag.add(c.diags, e.pos, "'%s' expects numeric array elements, got %s", e.name, type_name(tt, types.info_of(tt, at).elem))
+				c.ok = false
+				return nil
+			}
+			out := new_mat_expr(c, .Matrix_Hadamard, a.type)
+			out.pos = e.pos
+			out.left = a
+			out.right = b
+			return out
+		}
+		diag.add(c.diags, e.pos, "'%s' expects matrix or array values, got %s and %s", e.name, type_name(tt, a.type), type_name(tt, b.type))
+		c.ok = false
+		return nil
+	case "matrix_flatten":
+		if len(e.args) != 1 {
+			diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+			c.ok = false
+			return nil
+		}
+		arg := check_expr(c, e.args[0], false)
+		if arg == nil {
+			c.ok = false
+			return nil
+		}
+		at := strip_distinct_id(tt, arg.type)
+		ak := types.kind_of(tt, at)
+		if ak == .Array {
+			// Arrays are already flat for this intrinsic.
+			return arg
+		}
+		if ak == .Matrix {
+			info := types.info_of(tt, at)
+			res := types.add_array(tt, info.elem, info.mat_rows * info.mat_cols)
+			// Flattening is a reinterpretation of the matrix storage, which has
+			// no padding.
+			out := new_mat_expr(c, .Transmute, res)
+			out.pos = e.pos
+			out.left = arg
+			return out
+		}
+		diag.add(c.diags, e.pos, "'%s' expects a matrix or array, got %s", e.name, type_name(tt, arg.type))
+		c.ok = false
+		return nil
+	}
+	return nil
+}
+
+@(private)
 check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 	name := call_base_name(e.name)
 	tt := &c.program.types
@@ -21883,6 +22125,15 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out_pf.pos = e.pos
 			out_pf.int_value = 0
 			return out_pf
+		}
+		if callee_index < 0 && !user_named_callee && matrix_intrinsic_name(call_cb) {
+			matx := check_matrix_intrinsic(c, e)
+			if matx != nil {
+				return matx
+			}
+			if c.ok == false {
+				return nil
+			}
 		}
 		if callee_index < 0 && strings_contains(call_cb, "simd_") {
 			simds := check_simd_intrinsic(c, e)

@@ -2891,7 +2891,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(nil_temp))
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Slice_Expr, .Len, .To_CString, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave:
+	     .Slice_Expr, .Len, .To_CString, .Assert, .Panic, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave, .Matrix_Transpose, .Matrix_Hadamard, .Matrix_Outer:
 		unreachable()
 	}
 }
@@ -6677,6 +6677,230 @@ emit_matrix_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 	}
 	lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+}
+
+@(private)
+emit_elem_move :: proc(e: ^Emitter, src: Reg, soff: i32, dst: Reg, doff: i32, size: int) {
+	off := 0
+	for off + 8 <= size {
+		mov_r64_m64(e, .R8, src, soff + i32(off))
+		mov_m64_r64(e, dst, doff + i32(off), .R8)
+		off += 8
+	}
+	for off + 4 <= size {
+		mov_r32_m32(e, .R8, src, soff + i32(off))
+		mov_m32_r64(e, dst, doff + i32(off), .R8)
+		off += 4
+	}
+	for off + 2 <= size {
+		movzx_r64_m16(e, .R8, src, soff + i32(off))
+		mov_m16_r64(e, dst, doff + i32(off), .R8)
+		off += 2
+	}
+	for off < size {
+		movzx_r32_m8(e, .R8, src, soff + i32(off))
+		mov_m8_r64(e, dst, doff + i32(off), .R8)
+		off += 1
+	}
+}
+
+// dst = lhs * rhs for one matrix/array element. The f16<->f32 conversion
+// helpers clobber the GPRs holding the buffer bases, so the bases are spilled
+// and reloaded around each step.
+@(private)
+emit_elem_mul :: proc(p: ^Proc_Builder, elem: types.ID, lb: Reg, lo: i32, rb: Reg, ro: i32, db: Reg, doff: i32) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	base := strip_distinct_mat(tt, elem)
+	ek := types.kind_of(tt, base)
+	esize := types.size_of(tt, elem)
+	l_s := alloc_temp(p, 8)
+	r_s := alloc_temp(p, 8)
+	d_s := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(l_s), lb)
+	mov_m64_r64(e, .RBP, -i32(r_s), rb)
+	mov_m64_r64(e, .RBP, -i32(d_s), db)
+	#partial switch ek {
+	case .F32, .F64:
+		is64 := ek == .F64
+		mov_r64_m64(e, .RAX, .RBP, -i32(l_s))
+		emit_load_complex_part(e, is64, .XMM0, .RAX, lo)
+		mov_r64_m64(e, .RAX, .RBP, -i32(r_s))
+		emit_load_complex_part(e, is64, .XMM1, .RAX, ro)
+		if is64 { mulsd_xmm_xmm(e, .XMM0, .XMM1) } else { mulss_xmm_xmm(e, .XMM0, .XMM1) }
+		mov_r64_m64(e, .RAX, .RBP, -i32(d_s))
+		emit_store_complex_part(e, is64, .RAX, doff, .XMM0)
+	case .F16:
+		mov_r64_m64(e, .RAX, .RBP, -i32(l_s))
+		movzx_r64_m16(e, .RAX, .RAX, lo)
+		emit_f16_to_f32_bits_rax(p)
+		movd_xmm_r32(e, .XMM0, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(r_s))
+		movzx_r64_m16(e, .RAX, .RAX, ro)
+		emit_f16_to_f32_bits_rax(p)
+		movd_xmm_r32(e, .XMM1, .RAX)
+		mulss_xmm_xmm(e, .XMM0, .XMM1)
+		movd_r32_xmm(e, .RAX, .XMM0)
+		emit_f32_to_f16_bits_rax(p)
+		mov_r64_m64(e, .RCX, .RBP, -i32(d_s))
+		mov_m16_r64(e, .RCX, doff, .RAX)
+	case .Complex64, .Complex128:
+		is128 := ek == .Complex128
+		part := 8 if is128 else 4
+		mov_r64_m64(e, .R8, .RBP, -i32(l_s))
+		mov_r64_m64(e, .R9, .RBP, -i32(r_s))
+		emit_load_complex_part(e, is128, .XMM0, .R8, lo)
+		emit_load_complex_part(e, is128, .XMM1, .R8, lo + i32(part))
+		emit_load_complex_part(e, is128, .XMM2, .R9, ro)
+		emit_load_complex_part(e, is128, .XMM3, .R9, ro + i32(part))
+		// re = are*bre - aim*bim
+		if is128 {
+			movsd_xmm_xmm(e, .XMM4, .XMM0)
+			movsd_xmm_xmm(e, .XMM5, .XMM1)
+			mulsd_xmm_xmm(e, .XMM4, .XMM2)
+			mulsd_xmm_xmm(e, .XMM5, .XMM3)
+			subsd_xmm_xmm(e, .XMM4, .XMM5)
+		} else {
+			movss_xmm_xmm(e, .XMM4, .XMM0)
+			movss_xmm_xmm(e, .XMM5, .XMM1)
+			mulss_xmm_xmm(e, .XMM4, .XMM2)
+			mulss_xmm_xmm(e, .XMM5, .XMM3)
+			subss_xmm_xmm(e, .XMM4, .XMM5)
+		}
+		mov_r64_m64(e, .R10, .RBP, -i32(d_s))
+		emit_store_complex_part(e, is128, .R10, doff, .XMM4)
+		// im = are*bim + aim*bre
+		if is128 {
+			mulsd_xmm_xmm(e, .XMM0, .XMM3)
+			mulsd_xmm_xmm(e, .XMM1, .XMM2)
+			addsd_xmm_xmm(e, .XMM0, .XMM1)
+		} else {
+			mulss_xmm_xmm(e, .XMM0, .XMM3)
+			mulss_xmm_xmm(e, .XMM1, .XMM2)
+			addss_xmm_xmm(e, .XMM0, .XMM1)
+		}
+		emit_store_complex_part(e, is128, .R10, doff + i32(part), .XMM0)
+	case .Array, .Simd:
+		einfo := types.info_of(tt, base)
+		sub := einfo.elem
+		ssz := types.size_of(tt, sub)
+		lanes := einfo.array_len
+		for k in 0 ..< lanes {
+			mov_r64_m64(e, .R8, .RBP, -i32(l_s))
+			mov_r64_m64(e, .R9, .RBP, -i32(r_s))
+			mov_r64_m64(e, .R10, .RBP, -i32(d_s))
+			emit_elem_mul(p, sub, .R8, lo + i32(k * ssz), .R9, ro + i32(k * ssz), .R10, doff + i32(k * ssz))
+		}
+	case:
+		if types.is_integer_kind(ek) {
+			mov_r64_m64(e, .R8, .RBP, -i32(l_s))
+			mov_r64_m64(e, .R9, .RBP, -i32(r_s))
+			simd_lane_load(e, ek, .RAX, .R8, lo)
+			simd_lane_load(e, ek, .RCX, .R9, ro)
+			imul_r64_r64(e, .RAX, .RCX)
+			emit_normalize_rax(e, ek)
+			mov_r64_m64(e, .R10, .RBP, -i32(d_s))
+			simd_lane_store(e, esize if esize < 8 else 8, .R10, doff, .RAX)
+		}
+	}
+}
+
+@(private)
+emit_matrix_transpose :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	src_t := strip_distinct_mat(tt, expr.left.type)
+	emit_expr(p, expr.left)
+	if types.kind_of(tt, src_t) == .Array {
+		ainfo := types.info_of(tt, src_t)
+		inner := strip_distinct_mat(tt, ainfo.elem)
+		if types.kind_of(tt, inner) != .Array {
+			return // rank-1 array: unchanged
+		}
+		iinfo := types.info_of(tt, inner)
+		esize := types.size_of(tt, iinfo.elem)
+		n := ainfo.array_len
+		m := iinfo.array_len
+		src_slot := alloc_temp(p, 8)
+		mov_m64_r64(e, .RBP, -i32(src_slot), .RAX)
+		dst_slot := alloc_temp(p, n * m * esize)
+		for i in 0 ..< n {
+			for j in 0 ..< m {
+				mov_r64_m64(e, .R9, .RBP, -i32(src_slot))
+				lea_r64_m64(e, .R10, .RBP, -i32(dst_slot))
+				emit_elem_move(e, .R9, i32((i * m + j) * esize), .R10, i32((j * n + i) * esize), esize)
+			}
+		}
+		lea_r64_m64(e, .RAX, .RBP, -i32(dst_slot))
+		return
+	}
+	sinfo := types.info_of(tt, src_t)
+	dinfo := types.info_of(tt, strip_distinct_mat(tt, expr.type))
+	esize := types.size_of(tt, sinfo.elem)
+	src_slot := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(src_slot), .RAX)
+	dst_slot := alloc_temp(p, types.size_of(tt, expr.type))
+	for i in 0 ..< sinfo.mat_rows {
+		for j in 0 ..< sinfo.mat_cols {
+			mov_r64_m64(e, .R9, .RBP, -i32(src_slot))
+			lea_r64_m64(e, .R10, .RBP, -i32(dst_slot))
+			soff := mat_storage_off(sinfo, esize, i, j)
+			doff := mat_storage_off(dinfo, esize, j, i)
+			emit_elem_move(e, .R9, soff, .R10, doff, esize)
+		}
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(dst_slot))
+}
+
+@(private)
+emit_hadamard_product :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	mt := strip_distinct_mat(tt, expr.type)
+	info := types.info_of(tt, mt)
+	esize := types.size_of(tt, info.elem)
+	size := types.size_of(tt, mt)
+	emit_expr(p, expr.left)
+	l_base := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(l_base), .RAX)
+	emit_expr(p, expr.right)
+	r_base := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(r_base), .RAX)
+	dst := alloc_temp(p, size)
+	for off := 0; off < size; off += esize {
+		// The f16 conversion helpers clobber r8/r9, so reload the bases.
+		mov_r64_m64(e, .R8, .RBP, -i32(l_base))
+		mov_r64_m64(e, .R9, .RBP, -i32(r_base))
+		emit_elem_mul(p, info.elem, .R8, i32(off), .R9, i32(off), .RBP, -i32(dst) + i32(off))
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(dst))
+}
+
+@(private)
+emit_matrix_outer :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	ainfo := types.info_of(tt, strip_distinct_mat(tt, expr.args[0].type))
+	binfo := types.info_of(tt, strip_distinct_mat(tt, expr.args[1].type))
+	info := types.info_of(tt, strip_distinct_mat(tt, expr.type))
+	esize := types.size_of(tt, info.elem)
+	emit_expr(p, expr.args[0])
+	a_base := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(a_base), .RAX)
+	emit_expr(p, expr.args[1])
+	b_base := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(b_base), .RAX)
+	dst := alloc_temp(p, types.size_of(tt, expr.type))
+	for i in 0 ..< ainfo.array_len {
+		for j in 0 ..< binfo.array_len {
+			// The f16 conversion helpers clobber r8/r9, so reload the bases.
+			mov_r64_m64(e, .R8, .RBP, -i32(a_base))
+			mov_r64_m64(e, .R9, .RBP, -i32(b_base))
+			doff := mat_storage_off(info, esize, i, j)
+			emit_elem_mul(p, info.elem, .R8, i32(i * esize), .R9, i32(j * esize), .RBP, -i32(dst) + doff)
+		}
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(dst))
 }
 
 emit_array_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
@@ -12415,6 +12639,15 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Fused_Mul_Add:
 		emit_fused_mul_add(p, expr)
+
+	case .Matrix_Transpose:
+		emit_matrix_transpose(p, expr)
+
+	case .Matrix_Hadamard:
+		emit_hadamard_product(p, expr)
+
+	case .Matrix_Outer:
+		emit_matrix_outer(p, expr)
 
 	case .Load_Data:
 		{
