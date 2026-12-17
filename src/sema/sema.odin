@@ -13806,16 +13806,23 @@ const_int_value_fits :: proc(tt: ^types.Table, v: u64, want: types.ID) -> bool {
 }
 
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
-	if expr.kind == .Int_Literal && expr.type == types.INT && want == types.INT {
-		fits_cv := false
-		if expr.int_wide {
-			fits_cv = int_literal_fits_type128(&c.program.types, expr.int_value, expr.int_hi, want)
-		} else {
-			fits_cv = const_int_value_fits(&c.program.types, expr.int_value, want)
-		}
-		if !fits_cv {
-			diag.add(c.diags, expr.pos, "integer literal is out of range for 'int'")
-			return false
+	if expr.type == types.INT && want == types.INT {
+		if expr.kind == .Int_Literal {
+			fits_cv := false
+			if expr.int_wide {
+				fits_cv = int_literal_fits_type128(&c.program.types, expr.int_value, expr.int_hi, want)
+			} else {
+				fits_cv = const_int_value_fits(&c.program.types, expr.int_value, want)
+			}
+			if !fits_cv {
+				diag.add(c.diags, expr.pos, "integer literal is out of range for 'int'")
+				return false
+			}
+		} else if mag_lo, mag_hi, is_neg := negative_int_literal_magnitude(expr); is_neg {
+			if !negative_literal_fits_type128(&c.program.types, mag_lo, mag_hi, want) {
+				diag.add(c.diags, expr.pos, "integer literal is out of range for 'int'")
+				return false
+			}
 		}
 	}
 	if expr.type == want {
@@ -15825,6 +15832,13 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				// -(1 << 127) is the i128 minimum and is representable even
 				// though the positive magnitude is not.
 				if left.int_value == 0 && left.int_hi == (u64(1) << 63) {
+					allow_wide_neg = true
+				}
+				// With no expected type the untyped constant remains untyped and
+				// the range check happens at the conversion to a concrete type
+				// (e.g. `foo(i128, -(1 << 100))` is valid, `x := -(1 << 100)` is
+				// not). Allow it when the negated value fits in 128 bits.
+				if c.expected_type == types.INVALID && left.int_hi < (u64(1) << 63) {
 					allow_wide_neg = true
 				}
 				if !allow_wide_neg && (left.int_hi != 0 || left.int_value > (u64(1) << 63)) {
@@ -25040,6 +25054,13 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 							diag.add(c.diags, stmt.pos, "expression has no value")
 						}
 						return nil, false
+					}
+					// An untyped integer constant takes its default type 'int'
+					// here, so it must fit (e.g. `a, b := 1 << 100, 2` is an error).
+					if !rhs.is_call_spread && i < len(rhs.exprs) && value_type == types.INT && is_const_int_expr(rhs.exprs[i]) {
+						if !coerce_expr(c, rhs.exprs[i], types.INT) {
+							return nil, false
+						}
 					}
 					local_types[i] = value_type
 				}
