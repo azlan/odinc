@@ -3049,12 +3049,11 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 		poly_constraints_sp := make([dynamic]string, 0, 2)
 		if peek_kind(p) != .RParen {
 			for {
-				if peek_kind(p) != .Dollar {
-					fail(p, peek(p), "expected '$' polymorphic parameter in struct declaration")
-					delete(poly_names)
-					return sd, false
+				// `$` is optional in struct polymorphic parameters
+				// (`struct(T: typeid)` is accepted like `struct($T: typeid)`).
+				if peek_kind(p) == .Dollar {
+					skip(p)
 				}
-				skip(p)
 				pname_tok, pname_ok := expect(p, .Ident)
 				if !pname_ok {
 					delete(poly_names)
@@ -3065,12 +3064,22 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 				default_expr_sp: ^ast.Expr = nil
 				if peek_kind(p) == .Colon {
 					skip(p)
-					constraint_tok_sp, constraint_ok := expect(p, .Ident)
-					if !constraint_ok {
-						delete(poly_names)
-						return sd, false
+					if peek_kind(p) == .Ident && (peek_next_kind(p) == .Comma || peek_next_kind(p) == .RParen || peek_next_kind(p) == .Assign) {
+						constraint_tok_sp := advance(p)
+						constraint_sp = text_of(file, constraint_tok_sp)
+					} else {
+						// Arbitrary type constraint, e.g. `[3]string` or
+						// `map[string]int`; keep the name for simple named
+						// types and otherwise leave the constraint open.
+						cte_sp, cte_sp_ok := parse_type_expr(p, file)
+						if !cte_sp_ok {
+							delete(poly_names)
+							return sd, false
+						}
+						if cte_sp.kind == .Named {
+							constraint_sp = cte_sp.name
+						}
 					}
-					constraint_sp = text_of(file, constraint_tok_sp)
 				}
 				append(&poly_constraints_sp, constraint_sp)
 				if peek_kind(p) == .Assign {
