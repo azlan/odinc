@@ -14,6 +14,13 @@ lower_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	if s == nil || n == nil {
 		return s
 	}
+	// #no_bounds_check is a statement state flag: it must land on the statement
+	// that is actually returned. Some statement kinds (e.g. a `:=` value
+	// declaration) are lowered into a freshly allocated statement, so applying
+	// the flag only inside lower_stmt_raw would silently drop it.
+	if n.state_flags & STATE_FLAG_NO_BOUNDS_CHECK != 0 {
+		s.no_bounds_check = true
+	}
 	// Labels are attached to the following loop/switch/block by parser2, the
 	// same way the production parser stores them on the statement.
 	if n.label != nil && n.label.kind == .Label_Decl && n.label.a != nil {
@@ -34,7 +41,6 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	}
 	s := new_stmt_node(l)
 	s.pos = n.begin
-	s.no_bounds_check = n.state_flags & STATE_FLAG_NO_BOUNDS_CHECK != 0
 
 	#partial switch n.kind {
 	case .Empty_Stmt, .Label_Decl, .Bad_Stmt, .Bad_Decl, .Case_Clause:

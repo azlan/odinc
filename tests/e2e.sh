@@ -4549,6 +4549,18 @@ foreign import lib {
 }
 main :: proc() -> int { return 42 }'
 
+# #no_bounds_check on a `:=` declaration is a statement state flag. The value
+# declaration is lowered into a fresh statement, so the flag used to be dropped
+# and the deliberate out-of-range pointer arithmetic below panicked.
+build_and_run_parser2 no_bounds_check_value_decl_parser2 42 'package main
+main :: proc() -> int {
+	a := [8]byte{}
+	off := 8
+	#no_bounds_check end := &a[off]
+	if uintptr(end) != uintptr(&a[0]) + 8 { return 1 }
+	return 42
+}'
+
 build_and_run never_returning 42 'package main
 die :: proc() -> ! {
 	panic("boom")

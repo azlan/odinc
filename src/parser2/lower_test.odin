@@ -123,6 +123,40 @@ test_lower_declarations :: proc(t: ^testing.T) {
 	testing.expect(t, nested_proc)
 }
 
+// #no_bounds_check is a statement state flag. A `:=` declaration is lowered
+// into a freshly allocated statement, so the flag has to be re-applied to the
+// returned node or it is silently dropped (and bounds checks stay enabled).
+@(test)
+test_lower_no_bounds_check_on_value_decl :: proc(t: ^testing.T) {
+	f, ok := lower_text(t, `package test
+
+main :: proc() {
+	a: [8]byte
+	off := 8
+	#no_bounds_check end := &a[off]
+	_ = end
+}
+`)
+	if !ok || f == nil {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	found := false
+	for pd in f.procs {
+		if pd.name != "main" {
+			continue
+		}
+		for s in pd.body {
+			if s.kind == .Var_Decl && s.name == "end" {
+				found = true
+				testing.expect(t, s.no_bounds_check)
+			}
+		}
+	}
+	testing.expect(t, found)
+}
+
 @(test)
 test_lower_struct_poly_constraints :: proc(t: ^testing.T) {
 	f, ok := lower_text(t, `package test
