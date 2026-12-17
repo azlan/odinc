@@ -1,11 +1,14 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.4 complete for the scalar subset lowered by `src/ir/lower.odin`.
+Status: M8.5 complete for the subset lowered by `src/ir/lower.odin` (scalars
+plus 2-word string/slice/any values).
 Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`); the direct emitter stays
 the default backend. The register allocator is selectable with
 `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
 and the IR pass pipeline with `-ssa-passes:basic` (default) or
 `-ssa-passes:off` (the pre-pass reference, byte-identical to M8.3 output).
+`ODINC_SSA_VERIFY=1` runs the machine-level allocation verifier, and
+`ODINC_SSA_NOSPLIT=1` disables second-chance splitting for A/B measurements.
 
 ## What the SSA backend compiles today
 
@@ -128,6 +131,71 @@ reports the totals on a second `ssa passes:` line.
 The reference allocator stays available with `-ssa-regalloc:spill`; its
 output is byte-identical to M8.2 (verified against the pre-change compiler).
 
+### Register allocation (M8.5): splitting and rematerialization
+
+Splitting turns a live interval into a chain of *segments* `[start, end)` with
+one location each (`M_Alloc.segs`, `seg_head`):
+
+- **Second chance (Wimmer).** Under pressure the allocator compares spill
+  weights. When an active segment is the cheapest victim, it is split at the
+  current position: the head keeps its register for the positions before the
+  split, the gap up to the next use is spilled, and the remainder is re-queued
+  so a register freed later can be reused (the reload happens at the next use,
+  not at the split point). The victim's register is handed to the interval that
+  needed it.
+- **Rematerialization.** Constants (`Mov_Imm`, 32-bit immediates) never take a
+  register under pressure: every use becomes an immediate and the defining
+  move is dropped by the rewrite. Split tails of `Alloca`/`Global_Addr`/
+  `Proc_Addr` re-emit the definition into their new register instead of
+  reloading the slot. Spill slots are still reused across non-overlapping
+  segments (8/16 bytes).
+- **Loop-carried values are never split.** A value live at the target of a
+  back edge (or extended backwards because it is live-in to a block before its
+  definition in layout order) flows around the loop; splitting it would leave
+  the next iteration reading a clobbered register. This is a deliberate safety
+  restriction and the main limit of the current splitter.
+- Stats: `-show-timings` reports `N split(s), M remat use(s)`.
+
+### 2-word values (M8.5)
+
+`M_Operand` carries a word index; selection legalizes 2-word operations into
+one MIR instruction per word so a pair vreg keeps a single interval with two
+registers (or a 16-byte slot), which is exercised end to end.
+
+- Covered: `string`/`[]T`/`any` parameters (GP words or stack), pair locals
+  (`Alloca`/`Load`/`Store`), pair copies and phi edges (one parallel-move
+  group per copy), `len()` (`Pair_Hi`), zero constants, prologue moves for
+  pair parameters, 16-byte pair spill slots, and word-wise call arguments when
+  the call is made from direct-emitted code.
+- Not covered yet (the procedure falls back to the direct emitter): 2-word
+  returns, 2-word call arguments *inside* SSA code, `complex128` (Pair_Float),
+  arithmetic/comparison/bitcast/index of a 2-word value, and string
+  concatenation or equality (runtime helpers).
+
+### Machine verifier (M8.5)
+
+`src/backend/x64/ssa_verify.odin`, run before the rewrite: segment chains are
+ordered and cover every use/def position; each location is a valid bank/word
+count (2 distinct registers of one bank for pairs, 8/16-byte slot otherwise);
+no two live values share a register or slot at any point (swept per location);
+call-crossing values use callee-saved GP registers only; every callee-saved
+register used is saved; slots and allocas stay inside the frame. A second check
+after the rewrite rejects leftover virtual registers or parallel-move groups.
+The x64 unit tests call it directly, and `ODINC_SSA_VERIFY=1` runs it in the
+driver (used for the full e2e run below).
+
+### Post-allocation peepholes (M8.5)
+
+`src/backend/x64/ssa_peephole.odin`, only on the linear-scan output (the
+all-spilled reference stays byte-identical):
+
+- redundant sign/zero extension elimination: a `Normalize` whose extension is
+  already guaranteed by a preceding `Ext`/`Normalize`/`Mov` on the same
+  register (tracked with per-register width/signedness facts) becomes a plain
+  move or disappears;
+- re-fusing a materialized compare with its branch: `Cmp; Setcc d; Test d;
+  Jcc Ne` becomes `Cmp; Setcc d; Jcc <pred>` (`Setcc` does not modify flags).
+
 ### Encoder support
 
 `src/backend/x64/ssa_encode.odin` keeps using fixed scratch registers, which
@@ -163,6 +231,49 @@ as `folded reload(s)`.
   of the all-spilled overhead and beats the direct emitter here; these are
   not gates.
 
+### M8.5 evidence
+
+- **Differential**: the 26 interpreter cases build and run identically with
+  `-backend:ssa` under `-ssa-regalloc:linear` and `-ssa-regalloc:spill`
+  (compared against the direct emitter and the interpreter), including with
+  `ODINC_SSA_VERIFY=1`. Six pair programs (`string`/slice parameters, pair
+  locals, pair copies, a pair crossing a call, a pair under call pressure that
+  spills to a 16-byte slot, two pair parameters at once) build and run
+  identically under both allocators; the pair path is asserted non-vacuous
+  (`2-word value(s)` > 0).
+- **Fuzzing**: 160 randomly generated programs (arithmetic, calls, loops,
+  branches, string helpers) compiled with the direct emitter and with SSA
+  under both allocators: identical exit codes, 0 disagreements (100 of them
+  with the machine verifier enabled).
+- **Full e2e under SSA with the verifier**: 489 passed, 4 failed - the three
+  incremental-daemon tests (the daemon is intentionally bypassed for SSA) and
+  the load-flaky bst timing gate.
+- **Self-host**: odinc compiles itself with `-backend:ssa` (85 procs SSA,
+  2716 fallback, 35 peepholes) and the resulting compiler builds and runs
+  programs correctly.
+- **Allocation**: across the benchmark set, constants are the main pressure
+  source: on a 20-value loop body 16 constant uses are rematerialized instead
+  of spilling (110 vregs, 14 spilled, 79 in registers); the pressure program
+  splits 12 intervals and rematerializes 12 uses with the same spill count as
+  M8.4.
+
+Retired user instructions (`perf stat -e instructions:u`, deterministic) for
+M8.4 vs M8.5 linear scan, same machine:
+
+| program | M8.4 SSA | M8.5 SSA | direct emitter |
+|---|---|---|---|
+| fib(30) | 91.5M | 86.2M | 90.2M |
+| call-heavy loop | 1000M | 1000M | 1600M |
+| 20-value loop body | 470M | 410M | 732M |
+| 20-value straight line | 182 | 194 | 273 |
+
+Wall time (best of 5, shared machine under load ~7): fib(30) 13-17 ms direct
+vs 13 ms SSA, the call-heavy loop 92 ms SSA vs 229 ms direct, the 20-value
+loop body 64 ms SSA vs 80 ms direct. These are not gates. Splitting itself is
+neutral on these programs (the backend folds reloads into memory operands, so
+spilling is cheap); the measured wins come from rematerialization and the
+existing linear scan.
+
 ### M8.4 evidence
 
 - **Differential**: the 26 interpreter cases build and run identically with
@@ -190,14 +301,13 @@ as `folded reload(s)`.
 
 ## Known gaps / next
 
-1. Interval splitting at spill points (Wimmer's second chance) instead of
-   whole-interval spilling; rematerialization of constants/addresses.
-2. Fixed-register constraints for div/shift/setcc chains: today the encoder's
+1. Splitting around loop-carried values (needs per-range locations that respect
+   the back edge, e.g. extending the tail to the loop head) - today they are
+   never split.
+2. 2-word returns and 2-word call arguments inside SSA code; `Pair_Float`
+   (`complex128`) and pair arithmetic/bitcast/index.
+3. Fixed-register constraints for div/shift/setcc chains: today the encoder's
    scratch registers are simply reserved, which costs a few registers but
    needs no constraint machinery.
-3. Pair legalization in selection (strings/slices/any) so pair intervals are
-   exercised end to end.
-4. Peepholes after allocation (redundant extension elimination, Cmp+Jcc
-   fusion at the machine level) and a machine-level verifier for debug builds.
-5. Passes beyond the fixed list (local CSE, GVN, LICM, store-to-load forwarding)
-   only behind measurements; the current list is deliberately minimal.
+4. More peepholes with measurements: store-to-load forwarding, local CSE, GVN,
+   LICM only behind benchmarks; the current list is deliberately minimal.
