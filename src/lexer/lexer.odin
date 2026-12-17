@@ -279,14 +279,56 @@ lex_literal_at :: proc(file: ^source.File, diags: ^diag.List, pos: int) -> Token
 	return tok
 }
 
+// Byte-class tables for the two hottest lexer scans. A table lookup is a
+// load and a test; the equivalent range comparisons are a dozen branches.
+@(private)
+IDENT_START := [256]bool{
+	false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+	false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+	false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+	false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+	false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, false, false, false, false, true,
+	false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, false, false, false, false, false,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+}
+
+@(private)
+IDENT_CONTINUE := [256]bool{
+	false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+	false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+	false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+	true, true, true, true, true, true, true, true, true, true, false, false, false, false, false, false,
+	false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, false, false, false, false, true,
+	false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, false, false, false, false, false,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+}
+
 @(private)
 is_ident_start :: #force_inline proc(c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+	return IDENT_START[c]
 }
 
 @(private)
 is_ident_continue :: #force_inline proc(c: u8) -> bool {
-	return is_ident_start(c) || (c >= '0' && c <= '9')
+	return IDENT_CONTINUE[c]
 }
 
 @(private)
@@ -501,12 +543,14 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 	c := text[l.pos]
 
 	if is_ident_start(c) {
-		l.pos += 1
-		for l.pos < len(text) && is_ident_continue(text[l.pos]) {
-			l.pos += 1
+		p := l.pos + 1
+		n := len(text)
+		for p < n && is_ident_continue(text[p]) {
+			p += 1
 		}
-		word := text[start:l.pos]
-		set_token(out, keyword_kind(word), start, l.pos)
+		l.pos = p
+		word := text[start:p]
+		set_token(out, keyword_kind(word), start, p)
 		return
 	}
 
