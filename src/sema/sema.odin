@@ -7024,6 +7024,15 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		if resolved == at {
 			return true
 		}
+		// `any` parameters box any argument value.
+		if types.kind_of(&c.program.types, resolved) == .Any {
+			return true
+		}
+		// Procedure types with the same signature (e.g. an alias proc type and
+		// its underlying type) are interchangeable for inference.
+		if types.kind_of(&c.program.types, resolved) == .Procedure && types.kind_of(&c.program.types, at) == .Procedure && same_proc_signature(&c.program.types, resolved, at) {
+			return true
+		}
 		// Literal-friendly coercions are accepted here and rechecked by the
 		// normal call argument coercion against the concrete signature.
 		if at == types.INT && (types.is_integer(&c.program.types, resolved) || types.is_float(&c.program.types, resolved)) {
@@ -9535,7 +9544,7 @@ compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Str
 	return ok, complete
 }
 
-instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (types.ID, bool) {
+instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, infer_from_substs: bool = false) -> (types.ID, bool) {
 	if call_base_name(te.name) == "type_elem_type" && len(te.type_args) == 1 {
 		inner_id, inner_ok := resolve_type_expr(tt, te.type_args[0], diags, "type_elem_type")
 		if !inner_ok {
@@ -9691,6 +9700,26 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		def_gs: ^ast.Expr = nil
 		if i < len(tmpl.poly_defaults) {
 			def_gs = tmpl.poly_defaults[i]
+		}
+		if infer_from_substs {
+			// Inside an active instantiation, a bare generic type name takes
+			// its arguments from the substitutions in scope (e.g. a nested
+			// struct Tagged($E) referenced as `Tagged` in the enclosing
+			// generic proc body).
+			pn_i := tmpl.poly_names[i]
+			if sid_i, sok_i := types.lookup_subst(tt, pn_i); sok_i {
+				bounds[i] = sid_i
+				continue
+			}
+			if iv_i, iok_i := types.lookup_int_subst(tt, pn_i); iok_i {
+				has_int[i] = true
+				int_bounds[i] = iv_i
+				it_i: types.ID = types.INT
+				if it_i2, it_ok_i := types.lookup_int_subst_type(tt, pn_i); it_ok_i { it_i = it_i2 }
+				int_types[i] = it_i
+				bounds[i] = types.INVALID
+				continue
+			}
 		}
 		if def_gs == nil {
 			diag.add(diags, te.pos, "generic type '%s' expects %d type argument(s), got %d", te.name, nparams, len(te.type_args))
@@ -11668,6 +11697,25 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			return types.add_fixed_dynamic(tt, elem, cap_f), true
 		}
 		return types.add_dynamic(tt, elem), true
+	}
+	if te.kind == .Named && len(te.type_args) == 0 {
+		// A bare generic type name inside an active instantiation: infer the
+		// type arguments from the substitutions in scope.
+		for g, i in tt.generic_structs {
+			if g.name == te.name || same_base_name(g.name, te.name) {
+				any_bound := false
+				for pn in g.poly_names {
+					if _, ok := types.lookup_subst(tt, pn); ok { any_bound = true; break }
+					if _, ok := types.lookup_int_subst(tt, pn); ok { any_bound = true; break }
+				}
+				if any_bound {
+					te2 := te^
+					te2.type_args = nil
+					return instantiate_generic_struct(tt, &te2, diags, true)
+				}
+				break
+			}
+		}
 	}
 	if len(te.type_args) > 0 {
 		is_union_name := false
@@ -17813,7 +17861,12 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 		return out
 
 	case .Call:
-		e := e
+		// Work on a copy: the AST is shared across generic instantiations, and
+		// callee-name rewriting below mutates e.name/e.left. Mutating the
+		// shared node would leak one instantiation's resolution into another.
+		e_ast := e
+		e_local := e_ast^
+		e := &e_local
 		c.pending_alias_tidx = -1
 		c.pending_alias_bounds = nil
 		c.pending_alias_ints = nil

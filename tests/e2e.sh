@@ -5656,6 +5656,22 @@ main :: proc() -> int {
 	fmt.println("ok")
 	return 42
 }'
+build_and_run generic_any_and_nested_struct 0 'package main
+expect_any :: proc(values: []$E, what: any) {
+	_ = what
+	_ = values
+}
+expect_nested :: proc(values: []$E) {
+	Tagged :: struct { key: E }
+	less :: proc(a, b: Tagged) -> bool { return a.key < b.key }
+	_ = less
+	_ = values
+}
+main :: proc() {
+	vals := []i8{1, 2}
+	expect_any(vals, "x")
+	expect_nested(vals)
+}'
 
 build_and_run thread_local_isolation 42 'package main
 import "core:thread"
