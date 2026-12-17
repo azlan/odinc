@@ -6162,6 +6162,65 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run c_va_list_format 42 'package main
+import "core:c/libc"
+format :: proc "c" (buf: []u8, fmt_str: cstring, #c_vararg args: ..any) -> libc.int {
+	list: libc.va_list
+	libc.va_start(&list, args)
+	defer libc.va_end(&list)
+	return libc.vsnprintf(raw_data(buf), libc.size_t(len(buf)), fmt_str, &list)
+}
+main :: proc() -> int {
+	buf: [128]u8
+	n := format(buf[:], "%d %s %.3f", i32(42), cstring("str"), f64(3.14159))
+	if n != 12 { return 1 }
+	if string(buf[:int(n)]) != "42 str 3.142" { return 2 }
+	n = format(buf[:], "%d %d %d %d %d %d %d %d", i32(1), i32(2), i32(3), i32(4), i32(5), i32(6), i32(7), i32(8))
+	if string(buf[:int(n)]) != "1 2 3 4 5 6 7 8" { return 3 }
+	return 42
+}'
+
+build_and_run complex_const_typing 42 'package main
+main :: proc() -> int {
+	c1 := complex(2, 3)
+	if typeid_of(type_of(c1)) != typeid_of(complex128) { return 1 }
+	a: f32 = 2
+	c2 := complex(a, a)
+	if typeid_of(type_of(c2)) != typeid_of(complex64) { return 2 }
+	CF :: distinct complex32
+	c3 := CF(complex(f32(2), f32(3)))
+	if f32(real(c3)) != 2 || f32(imag(c3)) != 3 { return 3 }
+	return 42
+}'
+
+build_and_run type_has_field_when 42 'package main
+import "base:intrinsics"
+S :: struct { x: int }
+T :: struct { y: int }
+pick :: proc($U: typeid) -> int {
+	when intrinsics.type_has_field(U, "x") {
+		return 1
+	}
+	return 2
+}
+main :: proc() -> int {
+	if pick(S) != 1 { return 1 }
+	if pick(T) != 2 { return 2 }
+	return 42
+}'
+
+build_and_run keyed_literal_using_guard 42 'package main
+main :: proc() -> int {
+	Inner :: struct { flags: int }
+	Outer :: struct {
+		tok: Inner,
+		flags: int,
+	}
+	o := Outer{flags = 7}
+	if o.flags != 7 || o.tok.flags != 0 { return 1 }
+	return 42
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
