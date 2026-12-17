@@ -1780,7 +1780,7 @@ triple_deindent :: proc(p: ^Parser, tok: lexer.Token, body: string) -> ([]u8, bo
 
 // decode_string_literal turns the raw token contents (including quotes) into bytes.
 // The returned buffer is owned by the caller.
-decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) -> ([]u8, bool) {
+decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) -> ([]u8, bool) #no_bounds_check {
 	raw: string = ""
 	is_triple := int(tok.end) - int(tok.pos) >= 6 && int(tok.pos) + 2 < len(file.text) && file.text[tok.pos + 1] == file.text[tok.pos] && file.text[tok.pos + 2] == file.text[tok.pos]
 	if is_triple {
@@ -7579,7 +7579,7 @@ clone_expr_deep :: proc(p: ^Parser, e: ^ast.Expr) -> ^ast.Expr {
 }
 
 @(private)
-parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
+parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_bounds_check {
 	base, base_ok := parse_primary(p, file)
 	if !base_ok {
 		return nil, false
@@ -8284,7 +8284,7 @@ parse_brace_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, b
 }
 
 @(private)
-parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
+parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_bounds_check {
 	tok := peek(p)
 	if p.in_where_cond {
 		is_where_type := false
