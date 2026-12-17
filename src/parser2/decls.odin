@@ -62,14 +62,22 @@ parse_body :: proc(p: ^Parser) -> ^Node {
 	return ast_block_stmt(p, stmts, open, close)
 }
 
+ast_on_same_line :: proc(p: ^Parser, x: Token, y: ^Node) -> bool {
+	if y == nil {
+		return false
+	}
+	y_line, _ := source.location(p.file, y.begin)
+	return x.line == y_line
+}
+
 parse_do_body :: proc(p: ^Parser, token: Token, msg: string) -> ^Node {
 	prev_expr_level := p.expr_level
 	prev_allow_newline := p.allow_newline
 	p.expr_level = 0
 	p.allow_newline = false
 	body := convert_stmt_to_body(p, parse_stmt(p))
-	if token.line != 0 && body != nil && body.begin != token.line {
-		// Line check is approximate in the slice (byte offsets vs lines).
+	if token.kind != .Token_Invalid && !ast_on_same_line(p, token, body) {
+		syntax_error(p, body == nil ? token : token_of_node(body), "The body of a 'do' must be on the same line as %s", msg)
 	}
 	p.expr_level = prev_expr_level
 	p.allow_newline = prev_allow_newline
@@ -160,7 +168,7 @@ parse_if_stmt :: proc(p: ^Parser) -> ^Node {
 	skip_possible_newline_for_literal(p)
 
 	if p.curr_token.kind == .Token_else {
-		expect_token(p, .Token_else)
+		else_token := expect_token(p, .Token_else)
 		#partial switch p.curr_token.kind {
 		case .Token_if:
 			parse_nesting_push(p)
@@ -170,7 +178,7 @@ parse_if_stmt :: proc(p: ^Parser) -> ^Node {
 			else_stmt = parse_block_stmt(p, false)
 		case .Token_do:
 			expect_token(p, .Token_do)
-			else_stmt = parse_do_body(p, token, "'else'")
+			else_stmt = parse_do_body(p, else_token, "'else'")
 		case:
 			syntax_error(p, p.curr_token, "Expected if statement block statement")
 			else_stmt = ast_bad_stmt(p, p.curr_token, peek_raw_token(p))
@@ -200,6 +208,8 @@ parse_when_stmt :: proc(p: ^Parser) -> ^Node {
 		syntax_error(p, p.curr_token, "Expected condition for when statement")
 	}
 
+	was_in_when_statement := p.in_when_statement
+	p.in_when_statement = true
 	if allow_token(p, .Token_do) {
 		body = parse_do_body(p, token, "then when statement")
 	} else {
@@ -208,7 +218,7 @@ parse_when_stmt :: proc(p: ^Parser) -> ^Node {
 
 	skip_possible_newline_for_literal(p)
 	if p.curr_token.kind == .Token_else {
-		expect_token(p, .Token_else)
+		else_token := expect_token(p, .Token_else)
 		#partial switch p.curr_token.kind {
 		case .Token_when:
 			parse_nesting_push(p)
@@ -218,12 +228,13 @@ parse_when_stmt :: proc(p: ^Parser) -> ^Node {
 			else_stmt = parse_block_stmt(p, true)
 		case .Token_do:
 			expect_token(p, .Token_do)
-			else_stmt = parse_do_body(p, token, "'else'")
+			else_stmt = parse_do_body(p, else_token, "'else'")
 		case:
 			syntax_error(p, p.curr_token, "Expected when statement block statement")
 			else_stmt = ast_bad_stmt(p, p.curr_token, peek_raw_token(p))
 		}
 	}
+	p.in_when_statement = was_in_when_statement
 
 	return ast_when_stmt(p, token, cond, body, else_stmt)
 }
@@ -492,6 +503,13 @@ parse_import_decl :: proc(p: ^Parser, kind: int) -> ^Node {
 		s = ast_import_decl(p, token, file_path, import_name)
 	}
 
+	if p.in_when_statement {
+		syntax_error(p, import_name, "Cannot use 'import' within a 'when' statement. Prefer using the file suffixes (e.g. foo_windows.odin) or '#+build' tags")
+	}
+	if kind != 0 {
+		syntax_error(p, import_name, "'using import' is not allowed, please use the import name explicitly")
+	}
+
 	expect_semicolon(p)
 	return s
 }
@@ -551,6 +569,9 @@ parse_foreign_decl :: proc(p: ^Parser) -> ^Node {
 			lib_name = advance_token(p)
 		case:
 			lib_name.pos = token.pos
+		}
+		if lib_name.kind == .Token_Ident && lib_name.text == "_" {
+			syntax_error(p, lib_name, "Illegal foreign import name: '_'")
 		}
 
 		paths_tmp := make([dynamic]^Node, 0, 1)
@@ -786,7 +807,10 @@ parse_stmt :: proc(p: ^Parser) -> ^Node {
 			if s != nil {
 				#partial switch s.kind {
 				case .Switch_Stmt, .Type_Switch_Stmt:
-					// The partial flag is not stored by this port yet.
+					if s.is_partial {
+						syntax_error(p, hash_token, "#partial already applied to a switch statement")
+					}
+					s.is_partial = true
 				case .Empty_Stmt:
 					return parse_check_directive_for_statement(p, s, name, 0)
 				case:
@@ -809,7 +833,10 @@ parse_stmt :: proc(p: ^Parser) -> ^Node {
 		case "reverse":
 			for_stmt := parse_stmt(p)
 			if for_stmt != nil && for_stmt.kind == .Range_Stmt {
-				// The reverse flag is not stored by this port yet.
+				if for_stmt.is_reverse {
+					syntax_error(p, hash_token, "#reverse already applied to a 'for in' statement")
+				}
+				for_stmt.is_reverse = true
 			} else {
 				syntax_error(p, hash_token, "#reverse can only be applied to a 'for in' statement")
 			}
@@ -817,6 +844,30 @@ parse_stmt :: proc(p: ^Parser) -> ^Node {
 		case "include":
 			syntax_error(p, hash_token, "#include is not a valid import declaration kind. Did you mean 'import'?")
 			s = ast_bad_stmt(p, hash_token, p.curr_token)
+		case "define":
+			s = ast_bad_stmt(p, hash_token, p.curr_token)
+			if name.line == p.curr_token.line {
+				call_like := false
+				macro_expr: ^Node
+				ident := p.curr_token
+				if allow_token(p, .Token_Ident) && name.line == p.curr_token.line {
+					if p.curr_token.kind == .Token_OpenParen && p.curr_token.pos == ident.pos + len(ident.text) {
+						call_like = true
+						_ = parse_call_expr(p, nil)
+					}
+					if name.line == p.curr_token.line && p.curr_token.kind != .Token_Semicolon {
+						macro_expr = parse_expr(p, false)
+					}
+				}
+				syntax_error(p, ident, "#define is not a valid declaration, Odin does not have a C-like preprocessor.")
+				if macro_expr == nil || call_like {
+					// Note: Odin does not support macros
+				} else {
+					// Suggestion: Did you mean '<ident> :: <expr>'?
+				}
+			} else {
+				syntax_error(p, hash_token, "#define is not a valid declaration, Odin does not have a C-like preprocessor.")
+			}
 		case:
 			syntax_error(p, hash_token, "Unknown tag directive used: '%s'", tag)
 			s = ast_bad_stmt(p, hash_token, p.curr_token)
@@ -985,14 +1036,20 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
 					if is_partial {
 						#partial switch stmt.kind {
 						case .Switch_Stmt, .Type_Switch_Stmt:
-							// The partial flag is not stored by this port yet.
+							if stmt.is_partial {
+								syntax_error(p, partial_token, "#partial already applied to a switch statement")
+							}
+							stmt.is_partial = true
 						case:
 							syntax_error(p, partial_token, "Incorrect use of directive, use '%s: #partial switch'", name_node.text)
 						}
 					} else if is_reverse {
 						#partial switch stmt.kind {
 						case .Range_Stmt:
-							// The reverse flag is not stored by this port yet.
+							if stmt.is_reverse {
+								syntax_error(p, token, "#reverse already applied to a 'for in' statement")
+							}
+							stmt.is_reverse = true
 						case:
 							syntax_error(p, token, "#reverse can only be applied to a 'for in' statement")
 						}

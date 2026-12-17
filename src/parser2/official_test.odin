@@ -241,6 +241,34 @@ f :: proc(x: u64) -> u64 {
 	return y
 }
 `,
+		// S4: switch/for flags, labels, do-bodies.
+		`package sample
+
+f :: proc(x: int) -> int {
+	switch x {
+	case 1:
+		return 1
+	case:
+		return 0
+	}
+}
+
+g :: proc(x: int) -> int {
+	#partial switch x {
+	case 1:
+		return 1
+	}
+	return 0
+}
+
+h :: proc(arr: []int) {
+	#reverse for v in arr {
+		_ = v
+	}
+	for i := 0; i < 3; i += 1 do arr[i] = i
+	if len(arr) > 0 do arr[0] = 1
+}
+`,
 		// S2: struct tags (including a multi-line raw string tag).
 		`package sample
 
@@ -283,6 +311,29 @@ test_rejects_malformed_files :: proc(t: ^testing.T) {
 	testing.expect(t, f.error_count > 0)
 	testing.expect(t, len(diags.items) > 0)
 	testing.expect(t, !current_parser_accepts(&file, "package main\n\nmain :: proc() {\n\tx :=\n}\n"))
+}
+
+@(test)
+test_rejects_like_current_parser :: proc(t: ^testing.T) {
+	cases := []struct {
+		name: string,
+		text: string,
+	}{
+		{"define", "package main\n\n#define X 1\n"},
+		{"do_body_on_next_line", "package main\n\nmain :: proc() {\n\tif true do\n\t\tx := 1\n}\n"},
+		{"using_import", "package main\n\nmain :: proc() {\n\tusing import \"core:fmt\"\n}\n"},
+		{"partial_on_non_switch", "package main\n\nmain :: proc() {\n\t#partial for {\n\t}\n}\n"},
+		{"reverse_on_non_range", "package main\n\nmain :: proc() {\n\t#reverse for x := 0; x < 2; x += 1 {\n\t}\n}\n"},
+	}
+	for c in cases {
+		file: source.File
+		defer source.file_destroy(&file)
+		diags: diag.List
+		defer diag.destroy(&diags)
+		f, official_ok := parse_text(&file, c.text, &diags)
+		testing.expectf(t, !official_ok, "%s: expected the port to reject", c.name)
+		destroy_file(&f)
+	}
 }
 
 // Our own sources are a good stress corpus: they use the same subset of Odin

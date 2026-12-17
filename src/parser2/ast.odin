@@ -176,6 +176,10 @@ Node :: struct {
 	where_token: Token,
 	is_generic:  bool,
 	diverging:   bool,
+	is_partial:  bool,
+	is_reverse:  bool,
+	inlining:    Proc_Inlining,
+	tailing:     Proc_Tailing,
 }
 
 // File is the port's output: a list of top-level declarations plus the arena

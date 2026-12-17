@@ -41,6 +41,7 @@ Parser :: struct {
 	allow_newline:  bool,
 	allow_type:     bool,
 	in_foreign_block: bool,
+	in_when_statement: bool,
 	curr_proc:      ^Node,
 
 	fix_prev_pos: int,

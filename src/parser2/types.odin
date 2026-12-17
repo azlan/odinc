@@ -29,6 +29,20 @@ Proc_Calling_Convention :: enum u8 {
 	Foreign_Block_Default,
 }
 
+// Ports of the official ProcInlining / ProcTailing enums, stored on procedure
+// literals and call expressions by #force_inline / #force_no_inline /
+// #must_tail.
+Proc_Inlining :: enum u8 {
+	None,
+	Inline,
+	No_Inline,
+}
+
+Proc_Tailing :: enum u8 {
+	None,
+	Must_Tail,
+}
+
 string_value_from_token :: proc(tok: Token) -> string {
 	if len(tok.text) >= 2 {
 		c := tok.text[0]
@@ -134,14 +148,34 @@ parse_inlining_or_tailing_operand :: proc(p: ^Parser, token: Token) -> ^Node {
 		return ast_bad_expr(p, token, p.curr_token)
 	}
 	if token.kind == .Token_Ident {
+		pi := Proc_Inlining.None
+		pt := Proc_Tailing.None
 		switch token.text {
-		case "force_inline", "force_no_inline":
-			// The inlining kind is stored on the literal/call by the official
-			// parser; the conflict check ("Cannot apply both ...") needs that
-			// storage, which this port does not carry yet.
-		case "must_tail":
+		case "force_inline":    pi = .Inline
+		case "force_no_inline": pi = .No_Inline
+		case "must_tail":       pt = .Must_Tail
+		}
+
+		if pi != .None {
+			if e.kind == .Proc_Lit {
+				if e.inlining != .None && e.inlining != pi {
+					syntax_error(p, token_of_node(expr), "Cannot apply both '#force_inline' and '#force_no_inline' to a procedure literal")
+				}
+				e.inlining = pi
+			} else if e.kind == .Call_Expr {
+				if e.inlining != .None && e.inlining != pi {
+					syntax_error(p, token_of_node(expr), "Cannot apply both '#force_inline' and '#force_no_inline' to a procedure call")
+				}
+				e.inlining = pi
+			}
+		}
+
+		if pt != .None {
 			if e.kind == .Proc_Lit {
 				syntax_error(p, token_of_node(expr), "'#must_call' can only be applied to a procedure call, not the procedure literal")
+				e.tailing = pt
+			} else if e.kind == .Call_Expr {
+				e.tailing = pt
 			}
 		}
 	}
