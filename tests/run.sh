@@ -124,15 +124,19 @@ EOF2
 		echo "interface cache test: store is empty" >&2
 		exit 1
 	fi
-	# A local package with generic procedures: the specialization payload must
-	# let the second check serve the package from its interface, resolve the
-	# calls from the stored specializations and not fall back to parsing.
+	# A local package with generic procedures and a generic struct: the stored
+	# specializations must let the second check serve the package from its
+	# interface, resolve the calls from them and not fall back to parsing.
 	mkdir -p "$CACHE_TMP/genpkg"
 	cat > "$CACHE_TMP/genpkg/gen.odin" <<'EOF3'
 package genpkg
 
 Pair :: struct {
 	a, b: int,
+}
+
+Box :: struct($T: typeid) {
+	v: T,
 }
 
 add :: proc(a, b: $T) -> T {
@@ -149,7 +153,8 @@ package main
 import "genpkg"
 
 main :: proc() -> int {
-	return genpkg.add(1, 2) + genpkg.scale(3, 4)
+	b: genpkg.Box(int) = {7}
+	return genpkg.add(1, 2) + genpkg.scale(3, 4) + b.v
 }
 EOF4
 	for run in 1 2; do

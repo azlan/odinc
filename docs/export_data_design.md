@@ -983,4 +983,113 @@ controlled program whose whole import graph is covered by its interface
   instantiated records exist. Not implemented.
 - Defaults that are not constants or context expressions.
 
+## 18. S9: globals, generic template lookups and the last defaults
+
+### 18.1 Runtime-initialized globals
+
+`Interface_Global.inits` carries the backend-level runtime init descriptors
+(`Global_Init`), with portable targets:
+
+- globals and procedures are stored by flattened name, resolved to local
+  indices after every declaration exists (a pending list patched at the end of
+  the globals pass);
+- string/cstring/slice-literal descriptors carry their bytes and length;
+- a slice whose target is a compiler-created backing array carries that array
+  inline (its data plus nested descriptors): the backing has no source
+  declaration, and inlining avoids inventing a portable name for it. The
+  importer recreates it exactly like the AST path (`__slice_data_<n>`) and
+  recurses into nested descriptors.
+
+Initialization order does not need to match the AST run: every descriptor
+writes an address/header into its own global (proc address, `&global + offset`,
+string data pointer), never reading another global's initialized value, and
+all descriptors run before `main`. The imported globals are appended in
+interface order, which is a different order from declaration order but
+observably equivalent; the checked-program dump comparison confirms the set
+of initialized globals is the same.
+
+Globals whose initializer runs as *dynamic code* (maps, calls) are a different
+mechanism (the `__odinc_global_init` wrapper built from checked statements).
+They are now recorded on the program (`dyn_globals`) and make their package
+non-skippable instead of being silently stored as zero-initialized - a latent
+wrong-code hazard of the previous slice.
+
+### 18.2 Generic struct/union templates
+
+The template AST is still not carried. The interface carries:
+
+- `Interface_Generic_Template {name, is_union, poly_names}`: the ordered
+  polymorphic parameter names, which is all that is needed to map explicit
+  type arguments to bounds;
+- `Interface_Generic_Inst {key, template, id}`: every completed
+  `generic_insts`/`generic_union_insts` entry, keyed by the same canonical
+  instantiation key (type bounds + int bounds named by the poly parameter).
+
+At a type-expression site `Foo(int, 3)` with no local template, the lookup
+tries each argument as a type, then as a value (integer -> int bound, typeid ->
+type bound), builds the key and returns the stored type. Defaults, string
+bounds and partially applied arguments are misses (the normal path reports the
+error and the driver retries with source).
+
+Two identity fixes were needed once interfaces could be loaded for parsed
+packages: `instantiate_generic_struct`/`_union` reuse an existing type with the
+same instantiation name (the name encodes the bounds) instead of creating a
+duplicate, and generic templates are only instantiated when the local template
+exists.
+
+### 18.3 Defaults
+
+Two more replayable forms: `#caller_location` (filled from the call site) and
+`context.<field chain>` (replayed as a field access over the caller's context
+local). `{}` empty-set defaults replay as a zero literal when the parameter is
+an integer, enum or bit set.
+
+### 18.4 Coverage and latency
+
+bst packages passing the gate: 2 (start of S8) -> 16 (S8) -> **22 of 30** after
+S9. The remaining rejections: `core:runtime` (asm procedures with register
+maps), one package with a non-replayable default, one with an unrepresentable
+global descriptor, and one with both.
+
+bst check, 16 interleaved rounds, warm cache, load average ~14 on 8 cores
+(best/median of total ms):
+
+| configuration | best | median |
+| --- | ---: | ---: |
+| store off (validation stamp only) | 186 | 203 |
+| store on (22 packages pruned) | 122 | 128 |
+
+About 37% off the median in this window; at a quieter load (~5) the same
+configuration measured 182/216 vs 141/178 (18-22%). Absolute numbers track
+machine load, the store-on side is less sensitive because it does less work,
+and the ratio grows with the number of pruned packages (16 -> 22).
+
+### 18.5 Evidence
+
+- `tools/export_diff`: OK for hex and fmt (6 specializations validated).
+- Unit tests: `src/types` 18/18, `src/sema` 36/36.
+- Controlled program with a generic struct (`Box($T, $N)`), a generic union
+  (`Maybe($T)`), a generic proc and a named struct: pruning vs no pruning
+  dumps byte-identical (84 lines), single attempt.
+- bst dump: 223 global lines identical; every shared label identical (only
+  duplicate anonymous-enum counts differ); presence delta remains because
+  instantiation bodies are skipped (see 17.6).
+- Full suite: e2e green except the load-flaky bst timing gate; interface cache
+  regression test passes with one attempt.
+
+### 18.6 Remaining
+
+1. Asm procedures with register maps (runtime).
+2. Non-replayable defaults (a default that is a value of a proc or aggregate
+   type, or references another parameter).
+3. Global descriptors with a pointer into a backing array.
+4. Generic conversions `Maybe(int)(x)` miss (the call path does not try the
+   type-expression lookup for a callee); declaration forms work.
+5. Enabling the store by default: the validation stamp would have to retire in
+   favour of per-package interfaces for *all* packages, i.e. gaps 1-4 and the
+   body-level reach closure (for dump identity) must close first. The
+   recommendation is to keep the store opt-in until runtime's asm procs and the
+   remaining default/global forms are representable.
+
+
 

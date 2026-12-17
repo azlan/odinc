@@ -181,6 +181,17 @@ test_interface_decl_payload :: proc(t: ^testing.T) {
 		zero_initialized = true,
 		has_const_value = true,
 		const_value = Interface_Const_Value{type = foo, int_value = 9},
+		inits = []Interface_Global_Init{
+			{kind = u8(1), offset = 8, bytes = transmute([]u8)string("hi"), length = 2},
+			{
+				kind = u8(3), offset = 16, target_offset = 4, length = 2, has_backing = true,
+				backing_bytes = transmute([]u8)string("abcd"),
+				backing_inits = []Interface_Global_Init{
+					{kind = u8(1), offset = 0, bytes = transmute([]u8)string("x"), length = 1},
+				},
+			},
+			{kind = u8(2), offset = 24, target_name = "g", target_offset = 8},
+		},
 	})
 	append(&decls.consts, Interface_Const{
 		name = "K",
@@ -188,6 +199,15 @@ test_interface_decl_payload :: proc(t: ^testing.T) {
 	})
 	append(&decls.shapes, Interface_Shape{key = "S|false|false|n:b:1;", id = foo})
 	append(&decls.const_array_lens, Interface_Int_Entry{name = "K", value = 3})
+	append(&decls.generic_templates, Interface_Generic_Template{
+		name = "Box",
+		poly_names = []string{"T", "N"},
+	})
+	append(&decls.generic_insts, Interface_Generic_Inst{
+		key = "i1|s3:Box|o0|b2|t3:n:Foo|t1:b|n2|3:N=3|z0|",
+		template = "Box",
+		id = foo,
+	})
 	append(&decls.insts, Interface_Inst{
 		key = "i1|s6:p|o0|b1|t3:n:Foo|n0|z0|",
 		template = "p",
@@ -246,6 +266,17 @@ test_interface_decl_payload :: proc(t: ^testing.T) {
 		testing.expect(t, g.has_const_value)
 		testing.expect_value(t, g.const_value.type, foo2)
 		testing.expect_value(t, g.const_value.int_value, u64(9))
+		testing.expect_value(t, len(g.inits), 3)
+		if len(g.inits) == 3 {
+			testing.expect_value(t, g.inits[0].offset, 8)
+			testing.expect_value(t, string(g.inits[0].bytes), "hi")
+			testing.expect_value(t, g.inits[1].target_offset, 4)
+			testing.expect(t, g.inits[1].has_backing)
+			testing.expect_value(t, string(g.inits[1].backing_bytes), "abcd")
+			testing.expect_value(t, len(g.inits[1].backing_inits), 1)
+			testing.expect_value(t, g.inits[2].target_name, "g")
+			testing.expect_value(t, g.inits[2].target_offset, 8)
+		}
 	}
 	testing.expect_value(t, len(out.consts), 1)
 	if len(out.consts) == 1 {
@@ -257,6 +288,20 @@ test_interface_decl_payload :: proc(t: ^testing.T) {
 	if len(out.shapes) == 1 {
 		testing.expect_value(t, out.shapes[0].key, "S|false|false|n:b:1;")
 		testing.expect_value(t, out.shapes[0].id, foo2)
+	}
+	testing.expect_value(t, len(out.generic_templates), 1)
+	if len(out.generic_templates) == 1 {
+		gt := out.generic_templates[0]
+		testing.expect_value(t, gt.name, "Box")
+		testing.expect(t, !gt.is_union)
+		testing.expect_value(t, len(gt.poly_names), 2)
+		testing.expect_value(t, gt.poly_names[0], "T")
+		testing.expect_value(t, gt.poly_names[1], "N")
+	}
+	testing.expect_value(t, len(out.generic_insts), 1)
+	if len(out.generic_insts) == 1 {
+		testing.expect_value(t, out.generic_insts[0].template, "Box")
+		testing.expect_value(t, out.generic_insts[0].id, foo2)
 	}
 	testing.expect_value(t, len(out.const_array_lens), 1)
 	if len(out.const_array_lens) == 1 {
