@@ -237,16 +237,15 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 		if l.pos >= len(file.text) {
 			break
 		}
-		tok := scan_token(&l)
-		tok.line = l.line
 		if n >= len(toks) {
 			nt := make([]Token, len(toks) * 2)
 			copy(nt, toks[:n])
 			toks = nt
 		}
-		toks[n] = tok
+		scan_token(&l, &toks[n])
+		toks[n].line = l.line
 		n += 1
-		if tok.kind == .Invalid {
+		if toks[n - 1].kind == .Invalid {
 			break
 		}
 	}
@@ -275,7 +274,9 @@ lex_literal_at :: proc(file: ^source.File, diags: ^diag.List, pos: int) -> Token
 		return Token{kind = .Invalid}
 	}
 	l := Lexer{file = file, diags = diags, pos = pos, line = 1}
-	return scan_token(&l)
+	tok: Token
+	scan_token(&l, &tok)
+	return tok
 }
 
 @(private)
@@ -484,7 +485,7 @@ keyword_kind :: #force_inline proc(word: string) -> Token_Kind #no_bounds_check 
 }
 
 @(private)
-scan_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
+scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 	text := l.file.text
 	start := l.pos
 	c := text[l.pos]
@@ -495,48 +496,59 @@ scan_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 			l.pos += 1
 		}
 		word := text[start:l.pos]
-		return Token{kind = keyword_kind(word), pos = start, end = l.pos}
+		out^ = Token{kind = keyword_kind(word), pos = start, end = l.pos}
+		return
 	}
 
 	if is_digit(c) {
-		return scan_number(l)
+		out^ = scan_number(l)
+		return
 	}
 
 	// Leading-dot float literals (.7): a dot followed by a digit can
 	// never start an implicit selector, so it is always a number.
 	if c == '.' && l.pos + 1 < len(text) && is_digit(text[l.pos + 1]) {
-		return scan_number(l)
+		out^ = scan_number(l)
+		return
 	}
 
 	if c == '`' {
-		return scan_raw_string(l)
+		out^ = scan_raw_string(l)
+		return
 	}
 	if c == '"' {
-		return scan_string(l)
+		out^ = scan_string(l)
+		return
 	}
 	if c == '\'' {
-		return scan_char(l)
+		out^ = scan_char(l)
+		return
 	}
 
 	if c == '%' && l.pos + 2 < len(text) && text[l.pos + 1] == '%' && text[l.pos + 2] == '=' {
 		l.pos += 3
-		return Token{kind = .Percent_Percent_Equals, pos = start, end = l.pos}
+		out^ = Token{kind = .Percent_Percent_Equals, pos = start, end = l.pos}
+		return
 	}
 	if c == '%' && l.pos + 1 < len(text) && text[l.pos + 1] == '%' {
 		l.pos += 2
-		return Token{kind = .Percent_Percent, pos = start, end = l.pos}
+		out^ = Token{kind = .Percent_Percent, pos = start, end = l.pos}
+		return
 	}
 	if (c == '&' || c == '|') && l.pos + 2 < len(text) && text[l.pos + 1] == c && text[l.pos + 2] == '=' {
 		l.pos += 3
-		return Token{kind = .AndAnd_Equals if c == '&' else .OrOr_Equals, pos = start, end = l.pos}
+		out^ = Token{kind = .AndAnd_Equals if c == '&' else .OrOr_Equals, pos = start, end = l.pos}
+		return
 	}
 	if (c == '<' || c == '>') && l.pos + 2 < len(text) && text[l.pos + 1] == c && text[l.pos + 2] == '=' {
 		l.pos += 3
-		return Token{kind = .Lt_Lt_Equals if c == '<' else .Gt_Gt_Equals, pos = start, end = l.pos}
+		out^ = Token{kind = .Lt_Lt_Equals if c == '<' else .Gt_Gt_Equals, pos = start, end = l.pos}
+		return
 	}
 	if c == '&' && l.pos + 2 < len(text) && text[l.pos + 1] == '~' && text[l.pos + 2] == '=' {
 		l.pos += 3
-		return Token{kind = .Amp_Tilde_Equals, pos = start, end = l.pos}
+		out^ = Token{kind = .Amp_Tilde_Equals, pos = start, end = l.pos}
+		return
 	}
 
 	// Two-character operators.
@@ -578,7 +590,8 @@ scan_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 		}
 		if two != .Invalid {
 			l.pos += 2
-			return Token{kind = two, pos = start, end = l.pos}
+			out^ = Token{kind = two, pos = start, end = l.pos}
+			return
 		}
 	}
 
@@ -616,9 +629,11 @@ scan_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	l.pos += 1
 	if kind == .Invalid {
 		diag.add(l.diags, start, "unexpected character %q", rune(c))
-		return Token{kind = .Invalid, pos = start, end = l.pos}
+		out^ = Token{kind = .Invalid, pos = start, end = l.pos}
+		return
 	}
-	return Token{kind = kind, pos = start, end = l.pos}
+	out^ = Token{kind = kind, pos = start, end = l.pos}
+	return
 }
 
 @(private)
