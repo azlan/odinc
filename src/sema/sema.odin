@@ -461,7 +461,7 @@ init_enum_member_maps :: proc(env: ^Const_Env) {
 }
 
 @(private)
-base_name_after_last_dollar :: proc(name: string) -> string {
+base_name_after_last_dollar :: #force_inline proc(name: string) -> string {
 	for ci := len(name) - 1; ci >= 0; ci -= 1 {
 		if name[ci] == '$' {
 			return name[ci + 1:]
@@ -476,7 +476,7 @@ base_name_after_last_dollar :: proc(name: string) -> string {
 // must never be stripped - every file-private declaration in file N would
 // alias to the same key.
 @(private)
-const_lookup_suffix :: proc(name: string) -> (string, bool) {
+const_lookup_suffix :: #force_inline proc(name: string) -> (string, bool) {
 	for ci := len(name) - 1; ci >= 0; ci -= 1 {
 		if name[ci] != '$' {
 			continue
@@ -500,7 +500,7 @@ const_lookup_suffix :: proc(name: string) -> (string, bool) {
 }
 
 @(private)
-mangled_orig_name :: proc(name: string) -> string {
+mangled_orig_name :: #force_inline proc(name: string) -> string {
 	for ci in 0 ..< len(name) {
 		if name[ci] == '$' {
 			rest_mo := name[ci + 1:]
@@ -517,7 +517,7 @@ mangled_orig_name :: proc(name: string) -> string {
 
 // Whether a const entry's when-branch is the active one. Entries without a
 // condition are always active; unevaluable conditions default to active.
-const_entry_active :: proc(env: ^Const_Env, idx: int) -> bool {
+const_entry_active :: #force_inline proc(env: ^Const_Env, idx: int) -> bool {
 	if idx < 0 || idx >= len(env.entries) {
 		return true
 	}
@@ -27163,7 +27163,7 @@ stmt_always_returns :: proc(s: ^checked.Stmt) -> bool {
 }
 
 @(private)
-has_dollar_name :: proc(s: string) -> bool #no_bounds_check {
+has_dollar_name :: #force_inline proc(s: string) -> bool #no_bounds_check {
 	for i in 0 ..< len(s) {
 		if s[i] == '$' {
 			return true

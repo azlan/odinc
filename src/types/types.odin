@@ -785,7 +785,7 @@ lookup_alias :: proc(t: ^Table, name: string) -> (ID, bool) {
 	return id, ok
 }
 
-is_enum :: proc(t: ^Table, id: ID) -> bool {
+is_enum :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].is_enum
 }
 
@@ -797,11 +797,11 @@ bitset_elem :: proc(t: ^Table, id: ID) -> ID {
 	return elem_of(t, cur)
 }
 
-is_distinct :: proc(t: ^Table, id: ID) -> bool {
+is_distinct :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].is_distinct
 }
 
-is_rune :: proc(t: ^Table, id: ID) -> bool {
+is_rune :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].is_rune
 }
 
@@ -1022,7 +1022,7 @@ proc_data :: proc(t: ^Table, id_in: ID) -> ^Proc_Data {
 	return &t.proc_types[info.proc_index]
 }
 
-is_proc_type :: proc(t: ^Table, id: ID) -> bool {
+is_proc_type :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Procedure
 }
 
@@ -1075,7 +1075,7 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 	return _id
 }
 
-is_union :: proc(t: ^Table, id: ID) -> bool {
+is_union :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Union
 }
 
@@ -1218,7 +1218,7 @@ type_has_nil :: proc(t: ^Table, id_in: ID) -> bool {
 	return false
 }
 
-is_bit_set :: proc(t: ^Table, id: ID) -> bool {
+is_bit_set :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Bit_Set
 }
 
@@ -1306,7 +1306,7 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: 
 	return _id
 }
 
-is_simd :: proc(t: ^Table, id: ID) -> bool {
+is_simd :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Simd
 }
 
@@ -1784,7 +1784,7 @@ push_subst :: proc(t: ^Table, name: string, id: ID) {
 	t.subst_index[name] = len(t.subst_names) - 1
 }
 
-lookup_int_subst :: #force_inline proc(t: ^Table, name: string) -> (int, bool) {
+lookup_int_subst :: #force_inline proc(t: ^Table, name: string) -> (int, bool) #no_bounds_check {
 	if p := int_subst_pos(t, name); p >= 0 {
 		return t.int_subst_values[p], true
 	}

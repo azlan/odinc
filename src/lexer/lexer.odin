@@ -943,7 +943,7 @@ scan_number :: proc(l: ^Lexer) -> Token #no_bounds_check {
 }
 
 @(private)
-scan_float :: proc(l: ^Lexer) -> Token {
+scan_float :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
 
@@ -1037,7 +1037,7 @@ scan_float :: proc(l: ^Lexer) -> Token {
 }
 
 @(private)
-scan_int :: proc(l: ^Lexer) -> Token {
+scan_int :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
 	base := u64(10)
