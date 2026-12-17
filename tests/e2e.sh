@@ -3963,6 +3963,32 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run simd_negative_literal_broadcast 42 'package main
+Lanes :: #simd[8]i32
+main :: proc() -> int {
+	v := #simd[8]i32{1, 2, 3, 4, 5, 6, 7, 8}
+	a := -22554 * v
+	aa := transmute([8]i32, a)
+	if aa[0] != -22554 || aa[7] != -180432 { return 1 }
+	b := v + -128
+	ba := transmute([8]i32, b)
+	if ba[0] != -127 || ba[7] != -120 { return 2 }
+	c := -128 + v
+	ca := transmute([8]i32, c)
+	if ca[0] != -127 || ca[7] != -120 { return 3 }
+	x: #simd[4]i32 = -3
+	xa := transmute([4]i32, x)
+	if xa[0] != -3 || xa[3] != -3 { return 4 }
+	y: Lanes = -7
+	ya := transmute([8]i32, y)
+	if ya[0] != -7 || ya[7] != -7 { return 5 }
+	u := #simd[8]i32{100, 200, 300, 400, 500, 600, 700, 800}
+	d := u - -1
+	da := transmute([8]i32, d)
+	if da[0] != 101 || da[7] != 801 { return 6 }
+	return 42
+}'
+
 build_and_run make_new_alloc 42 'package main
 P2 :: struct { x: int, y: int }
 main :: proc() -> int {

@@ -13950,8 +13950,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		if wi.array_len > 0 {
 			lanes := make([]^checked.Expr, wi.array_len)
 			for i in 0 ..< wi.array_len {
-				cp := new_expr(c)
-				cp^ = expr^
+				cp := clone_expr(c, expr)
 				if cp.type != wi.elem {
 					if !coerce_expr(c, cp, wi.elem) {
 						return false
@@ -13972,8 +13971,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		ek_arr := types.kind_of(&c.program.types, expr.type)
 		can_bcast_arr := expr.type == wi_arr.elem || (types.is_integer(&c.program.types, wi_arr.elem) && expr.kind == .Int_Literal && (expr.type == types.INT || expr.type == types.RUNE || expr.type == wi_arr.elem)) || wi_arr.elem == types.RUNE && expr.type == types.RUNE || wi_arr.elem == types.BOOL && ek_arr == .Bool || (types.is_float(&c.program.types, wi_arr.elem) && (expr.kind == .Float_Literal || types.is_float(&c.program.types, expr.type)))
 		if !can_bcast_arr && wi_arr.array_len > 0 {
-			probe_arr := new_expr(c)
-			probe_arr^ = expr^
+			probe_arr := clone_expr(c, expr)
 			saved_diag_arr := len(c.diags.items)
 			if coerce_expr(c, probe_arr, wi_arr.elem) && probe_arr.type == wi_arr.elem {
 				can_bcast_arr = true
@@ -13985,8 +13983,7 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			if wi_arr.array_len > 0 {
 				lanes_arr := make([]^checked.Expr, wi_arr.array_len)
 				for li_arr in 0 ..< wi_arr.array_len {
-					cp_arr := new_expr(c)
-					cp_arr^ = expr^
+					cp_arr := clone_expr(c, expr)
 					cp_arr.pos = expr.pos
 					if !coerce_expr(c, cp_arr, wi_arr.elem) {
 						return false
@@ -14620,9 +14617,33 @@ simd_scalar_can_broadcast :: proc(c: ^Checker, ex: ^checked.Expr, elem: types.ID
 	if !is_scalar(ek) || !is_scalar(kk) {
 		return false
 	}
-	probe := new_expr(c)
-	probe^ = ex^
+	// The probe must not mutate the original expression: coerce_expr retags
+	// sub-expressions in place (e.g. the operand of a negative literal), and a
+	// shallow copy would share those nodes with `ex`.
+	probe := clone_expr(c, ex)
 	return coerce_expr(c, probe, elem) && probe.type == elem
+}
+
+// Deep-copies an expression tree. Used for speculative coercions that must
+// leave the original nodes untouched.
+clone_expr :: proc(c: ^Checker, e: ^checked.Expr) -> ^checked.Expr {
+	if e == nil {
+		return nil
+	}
+	out := new_expr(c)
+	out^ = e^
+	out.left = clone_expr(c, e.left)
+	out.right = clone_expr(c, e.right)
+	out.low = clone_expr(c, e.low)
+	out.high = clone_expr(c, e.high)
+	if e.args != nil {
+		args := make([]^checked.Expr, len(e.args))
+		for a, i in e.args {
+			args[i] = clone_expr(c, a)
+		}
+		out.args = args
+	}
+	return out
 }
 
 simd_broadcast_coerce :: proc(c: ^Checker, ex: ^checked.Expr, simd_ty: types.ID) -> bool {
