@@ -14,7 +14,7 @@ package parser2
 import "../diag"
 import "../source"
 
-MAX_NESTING_DEPTH :: 500
+MAX_NESTING_DEPTH :: 100
 
 // Parser merges the official AstFile parser state (curr/prev token, expr
 // level, context flags) with the parser driver state.
