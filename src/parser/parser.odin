@@ -7899,11 +7899,7 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 		for {
 			entry_tok := peek(p)
 			if entry_tok.kind == .Ident && peek_next_kind(p) == .Assign {
-				if positional_seen {
-					fail(p, entry_tok, "cannot mix keyed and positional fields in struct literal")
-					cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
-					return nil, nil, nil, false
-				}
+				// Named fields may follow positional fields (`T{1, b = 2}`).
 				keyed_seen = true
 				key_tok := advance(p)
 				advance(p) // '='

@@ -14678,16 +14678,30 @@ struct_literal_keyed_rec :: proc(c: ^Checker, struct_id: types.ID, args: []^ast.
 	}
 	handled := make([]bool, len(args))
 	defer delete(handled)
+	// Positional arguments come first and map to fields in declaration order;
+	// named arguments after them are matched by name (`T{1, b = 2}`).
+	pos_count := 0
+	for ai_pc in 0 ..< len(args) {
+		key_pc := arg_names[ai_pc] if ai_pc < len(arg_names) else ""
+		if key_pc != "" {
+			break
+		}
+		pos_count += 1
+	}
 	for f, fi in data.fields {
 		direct_idx := -1
-		for a, ai in args {
-			if handled[ai] { continue }
-			key := arg_names[ai] if ai < len(arg_names) else ""
-			if key == f.name {
-				direct_idx = ai
-				break
+		if fi < pos_count {
+			direct_idx = fi
+		} else {
+			for a, ai in args {
+				if handled[ai] { continue }
+				key := arg_names[ai] if ai < len(arg_names) else ""
+				if key == f.name {
+					direct_idx = ai
+					break
+				}
+				_ = a
 			}
-			_ = a
 		}
 		if direct_idx >= 0 {
 			handled[direct_idx] = true
