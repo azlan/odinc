@@ -2,6 +2,7 @@ package lexer
 
 import "../source"
 import "../diag"
+import "core:math"
 import "core:strconv"
 
 Token_Kind :: enum u8 {
@@ -945,6 +946,11 @@ scan_float :: proc(l: ^Lexer) -> Token {
 		// `if` above would leave `cleaned` dangling while it is parsed.
 		if has_underscore {
 			delete(buf)
+		}
+		// The official tokenizer accepts overflow (strtod's ERANGE) as an
+		// infinity; only genuinely malformed literals are errors.
+		if !ok && math.is_inf(value) {
+			ok = true
 		}
 		if !ok {
 			diag.add(l.diags, start, "invalid floating-point literal")
