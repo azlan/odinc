@@ -6046,6 +6046,10 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 		return
 	}
 	elem_size := types.size_of(tt, elem)
+	if elem_kind == .F16 {
+		emit_f16_arith_mem(p, op, size, elem_size, left_base, right_base, dst_base)
+		return
+	}
 	for off := 0; off < size; off += elem_size {
 		simd_lane_load(e, elem_kind, .RAX, left_base, i32(off))
 		simd_lane_load(e, elem_kind, .RCX, right_base, i32(off))
@@ -6139,9 +6143,46 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 	}
 }
 
+// Element-wise f16 arithmetic for aggregate (array/SIMD) operands. x86-64 has
+// no scalar f16 arithmetic, so each lane is widened to f32, operated on, and
+// rounded back to f16, mirroring the scalar emit_f16_binary path.
 @(private)
+emit_f16_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, size, elem_size: int, left_base: Reg, right_base: Reg, dst_base: Reg) {
+	e := &p.m.e
+	// The f16<->f32 conversion helpers clobber the GPRs that hold the buffer
+	// bases (R8/R9/R10 and friends), so spill the bases to stack slots first.
+	l_off := alloc_temp(p, 8)
+	r_off := alloc_temp(p, 8)
+	d_off := alloc_temp(p, 8)
+	mov_m64_r64(e, .RBP, -i32(l_off), left_base)
+	mov_m64_r64(e, .RBP, -i32(r_off), right_base)
+	mov_m64_r64(e, .RBP, -i32(d_off), dst_base)
+	for off := 0; off < size; off += elem_size {
+		mov_r64_m64(e, .RAX, .RBP, -i32(l_off))
+		movzx_r64_m16(e, .RAX, .RAX, i32(off))
+		emit_f16_to_f32_bits_rax(p)
+		movd_xmm_r32(e, .XMM0, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(r_off))
+		movzx_r64_m16(e, .RAX, .RAX, i32(off))
+		emit_f16_to_f32_bits_rax(p)
+		movd_xmm_r32(e, .XMM1, .RAX)
+		#partial switch op {
+		case .Add: addss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Sub: subss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Mul: mulss_xmm_xmm(e, .XMM0, .XMM1)
+		case .Quo: divss_xmm_xmm(e, .XMM0, .XMM1)
+		case:
+		}
+		movd_r32_xmm(e, .RAX, .XMM0)
+		emit_f32_to_f16_bits_rax(p)
+		mov_r64_m64(e, .RCX, .RBP, -i32(d_off))
+		mov_m16_r64(e, .RCX, i32(off), .RAX)
+	}
+}
+
 // Lane-wise elementwise arithmetic over two array buffers (also used
 // for compound assignment in place).
+@(private)
 emit_array_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, arr_type: types.ID, left_base: Reg, right_base: Reg, dst_base: Reg) {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -6153,6 +6194,10 @@ emit_array_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, arr_type: 
 	elem_kind := types.kind_of(tt, elem)
 	elem_size := types.size_of(tt, elem)
 	size := types.size_of(tt, base_at)
+	if elem_kind == .F16 {
+		emit_f16_arith_mem(p, op, size, elem_size, left_base, right_base, dst_base)
+		return
+	}
 	if elem_kind == .F32 || elem_kind == .F64 {
 		is64 := elem_kind == .F64
 		for off := 0; off < size; off += elem_size {
@@ -7920,27 +7965,52 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_r64_m64(e, .R8, .RBP, -i32(addr_s))
 			src_off_s := i32(li_s * src_esize)
 			dst_off_s := i32(li_s * dst_esize)
-			src_is_float_s := src_kind_s == .F32 || src_kind_s == .F64
-			dst_is_float_s := dst_kind_s == .F32 || dst_kind_s == .F64
+			src_is_float_s := src_kind_s == .F32 || src_kind_s == .F64 || src_kind_s == .F16
+			dst_is_float_s := dst_kind_s == .F32 || dst_kind_s == .F64 || dst_kind_s == .F16
 			if src_is_float_s && dst_is_float_s {
-				emit_load_complex_part(e, src_kind_s == .F64, .XMM0, .R8, src_off_s)
-				if src_kind_s == .F64 && dst_kind_s == .F32 { cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0) }
+				if src_kind_s == .F16 {
+					movzx_r64_m16(e, .RAX, .R8, src_off_s)
+					emit_f16_to_f32_bits_rax(p)
+					movd_xmm_r32(e, .XMM0, .RAX)
+				} else {
+					emit_load_complex_part(e, src_kind_s == .F64, .XMM0, .R8, src_off_s)
+				}
+				if src_kind_s == .F64 && dst_kind_s != .F64 { cvtsd2ss_xmm_xmm(e, .XMM0, .XMM0) }
 				if src_kind_s == .F32 && dst_kind_s == .F64 { cvtss2sd_xmm_xmm(e, .XMM0, .XMM0) }
-				emit_store_complex_part(e, dst_kind_s == .F64, .RBP, -i32(temp_s) + dst_off_s, .XMM0)
+				if dst_kind_s == .F16 {
+					movd_r32_xmm(e, .RAX, .XMM0)
+					emit_f32_to_f16_bits_rax(p)
+					mov_m16_r64(e, .RBP, -i32(temp_s) + dst_off_s, .RAX)
+				} else {
+					emit_store_complex_part(e, dst_kind_s == .F64, .RBP, -i32(temp_s) + dst_off_s, .XMM0)
+				}
 			} else if dst_is_float_s {
 				simd_lane_load(e, src_kind_s, .RAX, .R8, src_off_s)
 				emit_normalize_rax(e, src_kind_s)
 				if src_kind_s == .U64 || src_kind_s == .Int {
-					emit_u64_to_float(p, dst_kind_s == .F32)
-				} else if dst_kind_s == .F32 {
+					emit_u64_to_float(p, dst_kind_s != .F64)
+				} else if dst_kind_s != .F64 {
 					cvtsi2ss_xmm_r64(e, .XMM0, .RAX)
 				} else {
 					cvtsi2sd_xmm_r64(e, .XMM0, .RAX)
 				}
-				emit_store_complex_part(e, dst_kind_s == .F64, .RBP, -i32(temp_s) + dst_off_s, .XMM0)
+				if dst_kind_s == .F16 {
+					movd_r32_xmm(e, .RAX, .XMM0)
+					emit_f32_to_f16_bits_rax(p)
+					mov_m16_r64(e, .RBP, -i32(temp_s) + dst_off_s, .RAX)
+				} else {
+					emit_store_complex_part(e, dst_kind_s == .F64, .RBP, -i32(temp_s) + dst_off_s, .XMM0)
+				}
 			} else if src_is_float_s {
-				emit_load_complex_part(e, src_kind_s == .F64, .XMM0, .R8, src_off_s)
-				if src_kind_s == .F32 { cvttss2si_r64_xmm(e, .RAX, .XMM0) } else { cvttsd2si_r64_xmm(e, .RAX, .XMM0) }
+				if src_kind_s == .F16 {
+					movzx_r64_m16(e, .RAX, .R8, src_off_s)
+					emit_f16_to_f32_bits_rax(p)
+					movd_xmm_r32(e, .XMM0, .RAX)
+					cvttss2si_r64_xmm(e, .RAX, .XMM0)
+				} else {
+					emit_load_complex_part(e, src_kind_s == .F64, .XMM0, .R8, src_off_s)
+					if src_kind_s == .F32 { cvttss2si_r64_xmm(e, .RAX, .XMM0) } else { cvttsd2si_r64_xmm(e, .RAX, .XMM0) }
+				}
 				emit_normalize_rax(e, dst_kind_s)
 				simd_lane_store(e, dst_esize, .RBP, -i32(temp_s) + dst_off_s, .RAX)
 			} else {

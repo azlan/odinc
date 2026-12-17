@@ -6498,6 +6498,29 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run_output f16_aggregate_arithmetic_and_conversions 0 $'[3.5, 4.25, 0.75, 2.5]\n[3, 4.5, -2.5, 1]\n[0.75, 1.125, -0.625, 0.25]\n[-1.25, -0.75, 1.25, -0.5]\n[-1.25, -0.75, 1.25, -0.5]\n<3.5, 4.25, 0.75, 2.5>\n<3, 4.5, -2.5, 1>' 'package main
+
+import "core:fmt"
+
+H4 :: [4]f16
+F4 :: [4]f32
+
+main :: proc() {
+	a := [4]f16{1.5, 2.25, -1.25, 0.5}
+	b := [4]f16{2, 2, 2, 2}
+	fmt.println(a + b)
+	fmt.println(a * b)
+	fmt.println(a / b)
+	d := [4]f64{-1.25, -0.75, 1.25, -0.5}
+	h := H4(d)
+	fmt.println(h)
+	fmt.println(F4(h))
+	sv := #simd [4]f16{1.5, 2.25, -1.25, 0.5}
+	sw := #simd [4]f16{2, 2, 2, 2}
+	fmt.println(sv + sw)
+	fmt.println(sv * sw)
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
