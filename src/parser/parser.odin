@@ -4755,6 +4755,49 @@ hoist_nested_aliases :: proc(list: []^ast.Stmt) {
 }
 
 @(private)
+inject_nested_struct_poly_params :: proc(sd: ^ast.Struct_Decl) {
+	extra := make([dynamic]string, 0, 2)
+	for &f in sd.fields {
+		collect_type_poly_names(f.type_expr, &extra)
+	}
+	if len(extra) == 0 { delete(extra); return }
+	merged := make([dynamic]string, 0, len(sd.poly_names) + len(extra))
+	for n in sd.poly_names { append(&merged, n) }
+	for n in extra {
+		found := false
+		for m in merged { if m == n { found = true; break } }
+		if !found { append(&merged, n) }
+	}
+	delete(extra)
+	if len(merged) > len(sd.poly_names) {
+		sd.poly_names = merged[:]
+	} else {
+		delete(merged)
+	}
+}
+
+@(private)
+inject_nested_union_poly_params :: proc(ud: ^ast.Union_Decl) {
+	extra := make([dynamic]string, 0, 2)
+	for v in ud.variants {
+		collect_type_poly_names(v, &extra)
+	}
+	if len(extra) == 0 { delete(extra); return }
+	merged := make([dynamic]string, 0, len(ud.poly_names) + len(extra))
+	for n in ud.poly_names { append(&merged, n) }
+	for n in extra {
+		found := false
+		for m in merged { if m == n { found = true; break } }
+		if !found { append(&merged, n) }
+	}
+	delete(extra)
+	if len(merged) > len(ud.poly_names) {
+		ud.poly_names = merged[:]
+	} else {
+		delete(merged)
+	}
+}
+
 collect_type_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
 	if te == nil {
 		return
@@ -5674,6 +5717,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		if third_kind == .Kw_Struct {
 			sd, sd_ok := parse_struct_decl(p, file)
 			if !sd_ok { return nil, false }
+			inject_nested_struct_poly_params(&sd)
 			marker_idx_sd := len(p.nested_structs)
 			append(&p.nested_structs, sd)
 			marker_sd := new_stmt(p, .Block, tok.pos)
@@ -5696,6 +5740,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		if third_kind == .Kw_Union {
 			ud, ud_ok := parse_union_decl(p, file)
 			if !ud_ok { return nil, false }
+			inject_nested_union_poly_params(&ud)
 			marker_idx_ud := len(p.nested_unions)
 			append(&p.nested_unions, ud)
 			marker_ud := new_stmt(p, .Block, tok.pos)
