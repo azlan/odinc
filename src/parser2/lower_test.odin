@@ -157,6 +157,42 @@ main :: proc() {
 	testing.expect(t, found)
 }
 
+// `using x := expr` carries the Using field flag on the value declaration.
+// The lowering rebuilds the statement, so the modifier must be copied over or
+// the promoted fields are not in scope.
+@(test)
+test_lower_using_on_local_decl :: proc(t: ^testing.T) {
+	f, ok := lower_text(t, `#+feature using-stmt
+package test
+
+S :: struct { x: int }
+
+main :: proc() {
+	s := S{41}
+	using v := s
+	_ = v
+}
+`)
+	if !ok || f == nil {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	found := false
+	for pd in f.procs {
+		if pd.name != "main" {
+			continue
+		}
+		for s in pd.body {
+			if s.kind == .Var_Decl && s.name == "v" {
+				found = true
+				testing.expect(t, s.is_using)
+			}
+		}
+	}
+	testing.expect(t, found)
+}
+
 @(test)
 test_lower_struct_poly_constraints :: proc(t: ^testing.T) {
 	f, ok := lower_text(t, `package test

@@ -4561,6 +4561,36 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Same flag on statements the lowering rebuilds as another shape: an `if` with
+# an init statement becomes a block wrapper and a range loop is desugared into
+# a block plus a for loop, so the flag must land on what lower_stmt returns.
+build_and_run_parser2 no_bounds_check_wrapped_stmt_parser2 42 'package main
+main :: proc() -> int {
+	a := [8]byte{}
+	off := 8
+	#no_bounds_check if p := &a[off]; p != nil {
+		_ = p
+	}
+	#no_bounds_check for i in 0..<1 {
+		_ = &a[off]
+		_ = i
+	}
+	return 42
+}'
+
+# `using x := expr` is a value declaration with the Using field flag. The
+# lowered statement is rebuilt, so the modifier used to be dropped and the
+# promoted field `x` was not in scope.
+build_and_run_parser2 using_stmt_local_decl_parser2 42 '#+feature using-stmt
+package main
+S :: struct { x: int }
+main :: proc() -> int {
+	s := S{42}
+	using v := s
+	_ = v
+	return x
+}'
+
 build_and_run never_returning 42 'package main
 die :: proc() -> ! {
 	panic("boom")
