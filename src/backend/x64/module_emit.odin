@@ -12867,6 +12867,48 @@ case .Complex_Construct:
 					}
 					break
 				}
+				if types.is_quaternion(&p.m.program.types, expr.left.type) {
+					// Mirrors base:runtime's abs_quaternion*: the Euclidean
+					// norm of the four components (no scaling).
+					ek_q := types.kind_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)))
+					if ek_q == .F64 {
+						movsd_xmm_m64(e, .XMM0, .RAX, 0)
+						mulsd_xmm_xmm(e, .XMM0, .XMM0)
+						for qoff in ([3]i32{8, 16, 24}) {
+							movsd_xmm_m64(e, .XMM1, .RAX, qoff)
+							mulsd_xmm_xmm(e, .XMM1, .XMM1)
+							addsd_xmm_xmm(e, .XMM0, .XMM1)
+						}
+						sqrtsd_xmm_xmm(e, .XMM0, .XMM0)
+					} else if ek_q == .F32 {
+						movss_xmm_m32(e, .XMM0, .RAX, 0)
+						mulss_xmm_xmm(e, .XMM0, .XMM0)
+						for qoff in ([3]i32{4, 8, 12}) {
+							movss_xmm_m32(e, .XMM1, .RAX, qoff)
+							mulss_xmm_xmm(e, .XMM1, .XMM1)
+							addss_xmm_xmm(e, .XMM0, .XMM1)
+						}
+						sqrtss_xmm_xmm(e, .XMM0, .XMM0)
+					} else if ek_q == .F16 {
+						qaddr := alloc_temp(p, 8)
+						mov_m64_r64(e, .RBP, -i32(qaddr), .RAX)
+						for qlane in 0 ..< 4 {
+							mov_r64_m64(e, .R8, .RBP, -i32(qaddr))
+							movzx_r64_m16(e, .RAX, .R8, i32(qlane * 2))
+							emit_f16_to_f32_bits_rax(p)
+							movd_xmm_r32(e, Xmm(u8(qlane)), .RAX)
+						}
+						mulss_xmm_xmm(e, .XMM0, .XMM0)
+						for qlane in 1 ..< 4 {
+							mulss_xmm_xmm(e, Xmm(u8(qlane)), Xmm(u8(qlane)))
+							addss_xmm_xmm(e, .XMM0, Xmm(u8(qlane)))
+						}
+						sqrtss_xmm_xmm(e, .XMM0, .XMM0)
+						movd_r32_xmm(e, .RAX, .XMM0)
+						emit_f32_to_f16_bits_rax(p)
+					}
+					break
+				}
 				if ak == .F32 {
 					movd_r32_xmm(e, .RAX, .XMM0)
 					mov_r32_imm32(e, .RCX, 0x7fffffff)

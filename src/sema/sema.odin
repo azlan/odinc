@@ -16720,10 +16720,12 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			if bk0 == .Quaternion64 || bk0 == .Quaternion128 || bk0 == .Quaternion256 {
 				comp_idx := -1
 				switch e.name {
-				case "w", "r": comp_idx = 0
-				case "x", "i": comp_idx = 1
-				case "y", "j": comp_idx = 2
-				case "z", "k": comp_idx = 3
+				// Storage order is {x, y, z, w} (w last), matching the
+				// quaternion constructor and the real/imag/jmag/kmag builtins.
+				case "w", "r": comp_idx = 3
+				case "x", "i": comp_idx = 0
+				case "y", "j": comp_idx = 1
+				case "z", "k": comp_idx = 2
 				}
 				if comp_idx >= 0 {
 					out := new_expr(c)

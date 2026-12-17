@@ -6539,6 +6539,17 @@ main :: proc() {
 	fmt.println(b[0, 0], b[0, 1], b[1, 0], b[1, 1])
 }'
 
+build_and_run_output quaternion_component_offsets_and_abs 0 $'3 4 0 0 5\n0 0 0 1 1' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	q := quaternion(w=3, x=4, y=0, z=0)
+	fmt.println(q.w, q.x, q.y, q.z, abs(q))
+	q2 := quaternion(w=0, x=0, y=0, z=1)
+	fmt.println(q2.w, q2.x, q2.y, q2.z, abs(q2))
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
