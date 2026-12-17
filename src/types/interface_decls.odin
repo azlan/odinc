@@ -33,6 +33,19 @@ Interface_Return :: struct {
 	local: int,
 }
 
+// Interface_Default is one captured default argument value: a constant
+// (relocated through the usual type references), a nil literal (typed by the
+// parameter at the call site) or #caller_location (filled from the call site).
+Interface_Default :: struct {
+	has:           bool,
+	is_nil:        bool,
+	is_caller_loc: bool,
+	// A call-site expression over the caller's context ("a.b" chain).
+	is_context:    bool,
+	context_path:  string,
+	value:         Interface_Const_Value,
+}
+
 // Interface_Proc is one package procedure's checked signature. Body state is
 // not part of it: the interface covers the front end, and the checker never
 // re-checks an interface-provided body in check mode.
@@ -60,6 +73,10 @@ Interface_Proc :: struct {
 	foreign_link_name:  string,
 	locals:             []Interface_Local,
 	returns:            []Interface_Return,
+	// Evaluated default arguments, parallel to the parameter list. An entry
+	// with has=false is a parameter without a default (or one the interface
+	// could not carry; such packages are not skippable).
+	defaults:           []Interface_Default,
 }
 
 // Interface_Const_Value mirrors sema.Const_Value.
@@ -106,6 +123,26 @@ Interface_Global :: struct {
 	const_value:     Interface_Const_Value,
 }
 
+// Interface_Group is one procedure group: its name, wrapper flag and the
+// flattened names of its members. A group with template members is not
+// captured (the template AST is not part of the interface).
+Interface_Group_Member :: struct {
+	// A template member is stored by name: the importer re-links it when the
+	// template exists locally, or attaches the stored specializations.
+	is_template: bool,
+	name:        string,
+}
+
+Interface_Group :: struct {
+	name:               string,
+	is_builtin_wrapper: bool,
+	// The group had template members that were not re-linked; every member
+	// must match exactly (a coercion could otherwise pick a different
+	// overload than inference would).
+	strict:             bool,
+	members:            []Interface_Group_Member,
+}
+
 // Interface_Shape is one anon_struct_shapes entry: the shape key is
 // canonical (field types are canonical keys, not local IDs) and id is the
 // struct it interned.
@@ -142,6 +179,7 @@ Interface_Decls :: struct {
 	const_array_lens:  [dynamic]Interface_Int_Entry,
 	global_array_lens: [dynamic]Interface_Int_Entry,
 	insts:             [dynamic]Interface_Inst,
+	groups:            [dynamic]Interface_Group,
 }
 
 // IFACE_SECTION_DECLS is the trailing-section id of the declaration payload.
@@ -153,6 +191,7 @@ interface_decls_destroy :: proc(d: ^Interface_Decls) {
 	for &p in d.procs {
 		delete(p.locals)
 		delete(p.returns)
+		delete(p.defaults)
 	}
 	delete(d.procs)
 	delete(d.globals)
@@ -163,8 +202,13 @@ interface_decls_destroy :: proc(d: ^Interface_Decls) {
 	for &inst in d.insts {
 		delete(inst.signature.locals)
 		delete(inst.signature.returns)
+		delete(inst.signature.defaults)
 	}
 	delete(d.insts)
+	for &g in d.groups {
+		delete(g.members)
+	}
+	delete(d.groups)
 	d^ = {}
 }
 
@@ -281,6 +325,19 @@ iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc) {
 		ew_string(w, ret.name)
 		ew_int(w, ret.local)
 	}
+	ew_u32(w, u32(len(p.defaults)))
+	for d in p.defaults {
+		ew_bool(w, d.has)
+		ew_bool(w, d.is_nil)
+		ew_bool(w, d.is_caller_loc)
+		ew_bool(w, d.is_context)
+		if d.is_context {
+			ew_string(w, d.context_path)
+		}
+		if d.has && !d.is_nil && !d.is_caller_loc && !d.is_context {
+			iw_const_value(w, t, d.value)
+		}
+	}
 }
 
 @(private)
@@ -328,11 +385,28 @@ ir_proc :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> (p: Interface_Proc,
 		returns[i].name = er_string(r)
 		returns[i].local = er_int(r)
 	}
+	n_defaults := er_count(r)
+	defaults := make([]Interface_Default, n_defaults) if !fail(ii, r) else nil
+	for _, i in defaults {
+		if fail(ii, r) { break }
+		defaults[i].has = er_bool(r)
+		defaults[i].is_nil = er_bool(r)
+		defaults[i].is_caller_loc = er_bool(r)
+		defaults[i].is_context = er_bool(r)
+		if defaults[i].is_context {
+			defaults[i].context_path = er_string(r)
+		}
+		if defaults[i].has && !defaults[i].is_nil && !defaults[i].is_caller_loc && !defaults[i].is_context {
+			defaults[i].value = ir_const_value(ii, r)
+		}
+	}
 	if fail(ii, r) {
 		delete(locals)
 		delete(returns)
+		delete(defaults)
 		return p, false
 	}
+	p.defaults = defaults
 	p.variadic_elem = resolve_ref(ii, va)
 	p.return_type = resolve_ref(ii, rt)
 	if fail(ii, r) {
@@ -401,6 +475,17 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls) {
 		ew_string(&section, inst.key)
 		ew_string(&section, inst.template)
 		iw_proc(&section, t, &inst.signature)
+	}
+	ew_u32(&section, u32(len(d.groups)))
+	for &g in d.groups {
+		ew_string(&section, g.name)
+		ew_bool(&section, g.is_builtin_wrapper)
+		ew_bool(&section, g.strict)
+		ew_u32(&section, u32(len(g.members)))
+		for m in g.members {
+			ew_bool(&section, m.is_template)
+			ew_string(&section, m.name)
+		}
 	}
 
 	ew_u16(w, IFACE_SECTION_DECLS)
@@ -525,6 +610,30 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		inst.signature, _ = ir_proc(ii, sr)
 		if fail(ii, sr) { break }
 		append(&d.insts, inst)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	n_groups := er_count(sr)
+	for _ in 0 ..< n_groups {
+		if fail(ii, sr) { break }
+		g: Interface_Group
+		g.name = er_string(sr)
+		g.is_builtin_wrapper = er_bool(sr)
+		g.strict = er_bool(sr)
+		n_members := er_count(sr)
+		members := make([]Interface_Group_Member, n_members) if !fail(ii, sr) else nil
+		for _, i in members {
+			if fail(ii, sr) { break }
+			members[i].is_template = er_bool(sr)
+			members[i].name = er_string(sr)
+		}
+		if fail(ii, sr) {
+			delete(members)
+			break
+		}
+		g.members = members
+		append(&d.groups, g)
 	}
 	if fail(ii, sr) {
 		return d, false

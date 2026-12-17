@@ -6825,6 +6825,15 @@ count_procs_named :: proc(program: ^checked.Program, name: string) -> int {
 }
 
 @(private)
+// proc_has_default reports whether parameter i can be omitted: an AST
+// default expression or an interface-provided evaluated default.
+proc_has_default :: proc(p: ^checked.Procedure, i: int) -> bool {
+	if i < len(p.defaults) && p.defaults[i] != nil {
+		return true
+	}
+	return p.default_values != nil && i < len(p.default_values) && p.default_values[i].has
+}
+
 arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int {
 	if arg.kind == .Local && arg.local >= 0 && c.procedure != nil && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref && types.kind_of(&c.program.types, arg.type) == .Pointer {
 		saved_ty_ac := arg.type
@@ -7785,6 +7794,33 @@ ast_expr_rooted_at_context :: proc(e: ^ast.Expr) -> bool {
 		return ast_expr_rooted_at_context(e.left)
 	}
 	return false
+}
+
+// context_field_path returns the field chain of an expression rooted at
+// `context` ("allocator" for context.allocator, "" for context itself), or
+// ok=false for forms a replay cannot reproduce (deref, index, address).
+// The returned path is owned by the caller.
+@(private)
+context_field_path :: proc(e: ^ast.Expr) -> (path: string, ok: bool) {
+	if e == nil {
+		return "", false
+	}
+	if e.kind == .Ident {
+		return "", e.name == "context"
+	}
+	if e.kind == .Field {
+		inner, inner_ok := context_field_path(e.left)
+		if !inner_ok {
+			return "", false
+		}
+		if inner == "" {
+			return fmt.aprintf("%s", e.name), true
+		}
+		joined := fmt.aprintf("%s.%s", inner, e.name)
+		delete(inner)
+		return joined, true
+	}
+	return "", false
 }
 
 @(private)
@@ -19448,7 +19484,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								}
 								if map_ok_ex {
 									for pi_ex in 0 ..< fixed_ex {
-										if !used_ex[pi_ex] && !(pi_ex < len(cand_ex.defaults) && cand_ex.defaults[pi_ex] != nil) { map_ok_ex = false; break }
+										if !used_ex[pi_ex] && !proc_has_default(cand_ex, pi_ex) { map_ok_ex = false; break }
 									}
 								}
 								exact_ex := map_ok_ex
@@ -20548,7 +20584,7 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 					cand_fb := &c.program.procs[mi_fb]
 					req_fb := 0
 					for pi_fb in 0 ..< cand_fb.param_count {
-						has_def_fb := pi_fb < len(cand_fb.defaults) && cand_fb.defaults[pi_fb] != nil
+						has_def_fb := proc_has_default(cand_fb, pi_fb)
 						if !has_def_fb { req_fb = pi_fb + 1 }
 					}
 					if cand_fb.is_variadic || (len(e.args) >= req_fb && len(e.args) <= cand_fb.param_count) {
@@ -20635,7 +20671,7 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 				}
 				required_count := 0
 				for pi2 in 0 ..< fixed_count {
-					has_def := pi2 < len(cand.defaults) && cand.defaults[pi2] != nil
+					has_def := proc_has_default(cand, pi2)
 					if !has_def {
 						required_count = pi2 + 1
 					}
@@ -20684,7 +20720,7 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 				}
 				if map_ok {
 					for pi_m in 0 ..< fixed_count {
-						if !used_p[pi_m] && !(pi_m < len(cand.defaults) && cand.defaults[pi_m] != nil) {
+						if !used_p[pi_m] && !proc_has_default(cand, pi_m) {
 							map_ok = false
 							break
 						}
@@ -24188,7 +24224,7 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 		}
 		for pi in 0 ..< param_count {
 			if !filled[pi] && pi != callee.variadic_index {
-				if pi >= len(callee.defaults) || callee.defaults[pi] == nil {
+				if !proc_has_default(callee, pi) {
 					diag.add(c.diags, e.pos, "procedure '%s' expects %d argument(s), got %d (missing '%s')", e.name, param_count, len(e.args), callee.locals[pi].name)
 					return nil
 				}
@@ -24392,6 +24428,109 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 		}
 		for pi in 0 ..< param_count {
 			if out.args[pi] == nil {
+				// Evaluated default from a package interface: no AST exists
+				// for it in this process.
+				if callee.default_values != nil && pi < len(callee.default_values) && callee.default_values[pi].has {
+					dv := callee.default_values[pi]
+					default_checked: ^checked.Expr
+					if dv.is_nil {
+						dn := new_expr(c)
+						dn.kind = .Nil_Literal
+						dn.pos = e.pos
+						dn.type = callee.locals[pi].type
+						default_checked = dn
+					} else if dv.is_context {
+						// context.<field chain>: the default is a call-site
+						// expression over the caller's context local.
+						ctx_local := c.procedure.context_local
+						if ctx_local < 0 || ctx_local >= len(c.procedure.locals) {
+							return nil
+						}
+						ce := new_expr(c)
+						ce.kind = .Local
+						ce.local = ctx_local
+						ce.type = c.procedure.locals[ctx_local].type
+						ce.pos = e.pos
+						rest := dv.context_path
+						for rest != "" {
+							fname := rest
+							if dot := strings.index_byte(rest, '.'); dot >= 0 {
+								fname = rest[:dot]
+								rest = rest[dot + 1:]
+							} else {
+								rest = ""
+							}
+							if types.kind_of(&c.program.types, ce.type) != .Struct {
+								ce = nil
+								break
+							}
+							sd := types.struct_data(&c.program.types, ce.type)
+							fi := -1
+							for f, i in sd.fields {
+								if f.name == fname {
+									fi = i
+									break
+								}
+							}
+							if fi < 0 {
+								ce = nil
+								break
+							}
+							fe := new_expr(c)
+							fe.kind = .Field
+							fe.left = ce
+							fe.field_offset = sd.fields[fi].offset
+							fe.type = sd.fields[fi].type
+							fe.pos = e.pos
+							ce = fe
+						}
+						if ce == nil {
+							return nil
+						}
+						default_checked = ce
+					} else if dv.is_caller_loc {
+						dl := new_expr(c)
+						dl.kind = .Caller_Location
+						dl.pos = e.pos
+						dl.type = callee.locals[pi].type
+						if e.call_loc != nil && e.call_loc.file != "" {
+							dl.string_bytes = make([]u8, len(e.call_loc.file))
+							copy(dl.string_bytes, e.call_loc.file)
+							dl.int_value = u64(e.call_loc.line)
+							dl.or_index = e.call_loc.col
+							dl.loc_proc = e.call_loc.proc_name
+						}
+						default_checked = dl
+					} else {
+						// Serialization round trips nil byte payloads as empty
+						// slices; the decoder distinguishes by length.
+						dv_bytes := dv.value.bytes
+						if len(dv_bytes) == 0 {
+							dv_bytes = nil
+						}
+						default_checked = checked_expr_from_const_value(c, e.pos, "", Const_Value{
+							type         = dv.value.type,
+							int_value    = dv.value.int_value,
+							int_hi       = dv.value.int_hi,
+							int_wide     = dv.value.int_wide,
+							bool_value   = dv.value.bool_value,
+							float_value  = dv.value.float_value,
+							imag_value   = dv.value.imag_value,
+							j_value      = dv.value.j_value,
+							k_value      = dv.value.k_value,
+							string_bytes = dv.value.string_bytes,
+							bytes        = dv_bytes,
+						})
+					}
+					if default_checked == nil || !coerce_expr(c, default_checked, callee.locals[pi].type) {
+						return nil
+					}
+					out.args[pi] = default_checked
+					continue
+				}
+				if pi >= len(callee.defaults) || callee.defaults[pi] == nil {
+					return nil
+				}
 				saved_exp_def := c.expected_type
 				c.expected_type = callee.locals[pi].type
 				convert_brace_literal(c, callee.defaults[pi], callee.locals[pi].type)
@@ -30322,6 +30461,98 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
+	// Procedure groups of interface-only packages: their member procedures
+	// were materialized above, so the group can be rebuilt by name. A member
+	// that is missing makes the interface incomplete (retry with source).
+	if iface_active && interfaces != nil && len(interfaces.skipped) > 0 {
+		for &d in imported_decls {
+			for &g in d.groups {
+				p := types.package_index_of_name(g.name)
+				if p < 0 || !interfaces.skipped[p] {
+					continue
+				}
+				ginfo := Proc_Group_Info{name = g.name, is_builtin_wrapper = g.is_builtin_wrapper}
+				ok := true
+				strict := false
+				for m in g.members {
+					if !m.is_template {
+						mi := find_proc(&program, m.name)
+						if mi < 0 {
+							ok = false
+							break
+						}
+						append(&ginfo.members, mi)
+						continue
+					}
+					// Template member: re-link it if this run has the template,
+					// otherwise attach the specializations stored for it.
+					ti := find_generic_template(&tmp_c, m.name)
+					if ti >= 0 {
+						append(&ginfo.members, -(ti + 1))
+						continue
+					}
+					strict = true
+					for pi, tn in program.inst_templates {
+						if tn != m.name || pi < 0 || pi >= len(program.procs) {
+							continue
+						}
+						dup_m := false
+						for mold in ginfo.members {
+							if mold == pi {
+								dup_m = true
+								break
+							}
+						}
+						if !dup_m {
+							append(&ginfo.members, pi)
+						}
+					}
+				}
+				if !ok {
+					delete(ginfo.members)
+					interfaces.incomplete = true
+					continue
+				}
+				if strict {
+					// A template member was replaced by its stored
+					// specializations: a coercion could pick a different
+					// overload than inference would, so require exact matches.
+					if program.inst_procs == nil {
+						program.inst_procs = make(map[int]bool)
+					}
+					for mi in ginfo.members {
+						if mi >= 0 {
+							program.inst_procs[mi] = true
+						}
+					}
+				}
+				merged := false
+				for &eg in proc_groups {
+					if eg.name != g.name {
+						continue
+					}
+					for mnew in ginfo.members {
+						dup := false
+						for mold in eg.members {
+							if mold == mnew {
+								dup = true
+								break
+							}
+						}
+						if !dup {
+							append(&eg.members, mnew)
+						}
+					}
+					delete(ginfo.members)
+					merged = true
+					break
+				}
+				if !merged {
+					append(&proc_groups, ginfo)
+				}
+			}
+		}
+	}
 	reach: Reach_State
 	reach.prog = &program
 	reach.needed = make([]bool, len(file.procs))
@@ -30643,6 +30874,14 @@ types.add_alias(&program.types, cd.name, tid)
 		if const_env.entries[i].state == .Resolved {
 			continue
 		}
+		// A declaration synthesized from a package interface has no AST
+		// expression: either the interface carried its value, or the producing
+		// run deliberately left it unresolved (procedure/builtin aliases,
+		// addresses, generic shims). Only an attempted-and-failed resolution
+		// is an error here; a shell that nobody needed stays unresolved.
+		if const_env.entries[i].decl.expr == nil && const_env.entries[i].state == .Unresolved {
+			continue
+		}
 		// Checked last: evaluating a when-condition is only needed for
 		// entries that still need validation.
 		if !const_entry_active(&const_env, i) {
@@ -30712,9 +30951,24 @@ types.add_alias(&program.types, cd.name, tid)
 	// Capture resolved constant values for the package interface cache (only
 	// when interfaces are in play; the default pipeline pays nothing).
 	if iface_active {
+		// Constants whose active entry stays unresolved after validation:
+		// procedure/type aliases, addresses and generic shims with no value.
+		const_unresolved := make(map[string]bool)
+		defer delete(const_unresolved)
+		for &e_cu in const_env.entries {
+			if e_cu.decl == nil || const_unresolved[e_cu.decl.name] {
+				continue
+			}
+			ci_cu := find_const(&const_env, e_cu.decl.name)
+			if ci_cu >= 0 && const_env.entries[ci_cu].state != .Resolved {
+				const_unresolved[e_cu.decl.name] = true
+			}
+		}
 		interface_capture_const_values(&program, &const_env)
+		interface_capture_defaults(&program, cast(^Const_Env)rawptr(&const_env))
+		interface_capture_groups(&program, proc_groups[:], templates[:])
 		interface_capture_instantiations(&program, templates[:], instantiations[:])
-		program.iface_skippable = interface_skippable_packages(file, &program, iface_procs, iface_globals, iface_consts, templates[:], proc_groups[:], program.inst_covered)
+		program.iface_skippable = interface_skippable_packages(file, &program, iface_procs, iface_globals, iface_consts, templates[:], proc_groups[:], program.inst_covered, const_unresolved)
 	}
 
 	if c.template_index != nil { delete(c.template_index) }

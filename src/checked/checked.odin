@@ -153,6 +153,9 @@ Procedure :: struct {
 	variadic_elem: types.ID,
 	// AST default expressions parallel to the leading parameter locals (nil = none).
 	defaults: [dynamic]^ast.Expr,
+	// Evaluated default arguments from a package interface, parallel to the
+	// parameter locals. Consulted when the AST default is absent.
+	default_values: []Default_Value,
 	context_local: int,
 	foreign_link_name: string,
 	is_asm: bool,
@@ -216,6 +219,22 @@ Global :: struct {
 	pos: int,
 }
 
+// Program_Group aliases the interface group record; Program has a field named
+// `types`, which shadows the package inside its own declaration.
+Program_Group :: types.Interface_Group
+
+// Default_Value is one interface-provided default argument: a relocated
+// constant value, or a nil literal typed by the parameter.
+Default_Value :: struct {
+	has:           bool,
+	is_nil:        bool,
+	is_caller_loc: bool,
+	// A call-site expression over the caller's context ("a.b" chain).
+	is_context:    bool,
+	context_path:  string,
+	value:         types.Interface_Const_Value,
+}
+
 // Aliases the exported constant value; Program has a field named `types`, which
 // shadows the package inside its own declaration.
 Program_Const_Value :: types.Interface_Const_Value
@@ -254,6 +273,14 @@ Program :: struct {
 	// Package index -> every specialization of that package's generic
 	// templates was captured (false when one had to be skipped).
 	inst_covered:   map[int]bool,
+	// Evaluated default arguments by checked-proc index (interface replay),
+	// and package index -> every default of the package could be captured.
+	default_values:    map[int][]Default_Value,
+	defaults_covered:  map[int]bool,
+	// Procedure groups captured for package interfaces, and package index ->
+	// every group of the package was captured.
+	iface_groups:    [dynamic]Program_Group,
+	groups_covered:  map[int]bool,
 }
 
 destroy_procedure :: proc(p: ^Procedure) {
@@ -282,6 +309,7 @@ destroy_procedure :: proc(p: ^Procedure) {
 	delete(p.returns)
 	delete(p.locals)
 	delete(p.defaults)
+	delete(p.default_values)
 	delete(p.stmts)
 	p^ = Procedure{}
 }
@@ -339,6 +367,27 @@ destroy_program :: proc(program: ^Program) {
 	}
 	if program.inst_covered != nil {
 		delete(program.inst_covered)
+	}
+	if program.default_values != nil {
+		for _, v in program.default_values {
+			for d in v {
+				if d.is_context {
+					delete(d.context_path)
+				}
+			}
+			delete(v)
+		}
+		delete(program.default_values)
+	}
+	if program.defaults_covered != nil {
+		delete(program.defaults_covered)
+	}
+	for &g in program.iface_groups {
+		delete(g.members)
+	}
+	delete(program.iface_groups)
+	if program.groups_covered != nil {
+		delete(program.groups_covered)
 	}
 	types.table_destroy(&program.types)
 	program^ = Program{}

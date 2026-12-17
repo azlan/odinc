@@ -12,10 +12,13 @@
 
 package sema
 
+import "core:fmt"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import "../ast"
 import "../checked"
+import "../diag"
 import "../types"
 
 // ---------------------------------------------------------------------------
@@ -92,12 +95,34 @@ Keyed_Proc :: struct {
 	index: int,
 }
 
+// interface_proc_record converts one checked procedure to its interface
+// record, including the evaluated defaults this run captured for it.
+@(private)
+interface_proc_record :: proc(program: ^checked.Program, proc_index: int) -> types.Interface_Proc {
+	p := interface_proc_from_checked(&program.procs[proc_index])
+	if dv, has := program.default_values[proc_index]; has {
+		defs := make([]types.Interface_Default, len(dv))
+		for d, i in dv {
+			defs[i] = types.Interface_Default{
+				has           = d.has,
+				is_nil        = d.is_nil,
+				is_caller_loc = d.is_caller_loc,
+				is_context    = d.is_context,
+				context_path  = d.context_path,
+				value         = d.value,
+			}
+		}
+		p.defaults = defs
+	}
+	return p
+}
+
 // interface_decls_capture builds one package's declaration payload from a
 // checked program. keep is the type selection of the same interface, used to
 // decide which anon-struct shapes are worth carrying.
 interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []bool) -> types.Interface_Decls {
 	d: types.Interface_Decls
-	for &cp in program.procs {
+	for &cp, pi in program.procs {
 		if types.package_index_of_name(cp.name) != pkg {
 			continue
 		}
@@ -105,7 +130,7 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 			// Register maps are body state; leave asm procs to the AST path.
 			continue
 		}
-		append(&d.procs, interface_proc_from_checked(&cp))
+		append(&d.procs, interface_proc_record(program, pi))
 	}
 
 	// Generic specializations: the interface carries the checked signature of
@@ -136,11 +161,10 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 			// owned here, and the stored interface already has the record.
 			continue
 		}
-		cp := &program.procs[kp.index]
 		append(&d.insts, types.Interface_Inst{
 			key      = kp.key,
 			template = tmpl,
-			signature = interface_proc_from_checked(cp),
+			signature = interface_proc_record(program, kp.index),
 		})
 	}
 
@@ -196,6 +220,15 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 	slice.sort(shape_keys[:])
 	for key in shape_keys {
 		append(&d.shapes, types.Interface_Shape{key = key, id = program.types.anon_struct_shapes[key]})
+	}
+
+	for &g in program.iface_groups {
+		if types.package_index_of_name(g.name) != pkg {
+			continue
+		}
+		members := make([]types.Interface_Group_Member, len(g.members))
+		copy(members, g.members)
+		append(&d.groups, types.Interface_Group{name = g.name, is_builtin_wrapper = g.is_builtin_wrapper, members = members})
 	}
 
 	for name, v in program.types.const_array_lens {
@@ -325,6 +358,14 @@ proc_from_interface :: proc(rec: types.Interface_Proc, apd: ^ast.Proc) -> checke
 	for &param in apd.params {
 		append(&cp.defaults, param.default_expr)
 	}
+	// Evaluated defaults from the interface: the AST default is absent for a
+	// package that was not parsed, but the call path can replay these.
+	if len(rec.defaults) > 0 {
+		cp.default_values = make([]checked.Default_Value, len(rec.defaults))
+		for d, i in rec.defaults {
+			cp.default_values[i] = checked.Default_Value{has = d.has, is_nil = d.is_nil, is_caller_loc = d.is_caller_loc, is_context = d.is_context, context_path = d.context_path, value = d.value}
+		}
+	}
 	return cp
 }
 
@@ -418,11 +459,25 @@ own_const_value :: proc(program: ^checked.Program, v: Const_Value) -> types.Inte
 // interface_capture_const_values records the resolved constant values of a
 // finished check on the program, so the driver can build package interfaces
 // after sema returns. Called only when the interface cache is enabled.
+// When-guarded constants are captured from their active branch: a package
+// served from its interface has no AST, so the branch cannot be re-evaluated
+// there (the interface key includes the platform and defines the branch
+// depends on).
 interface_capture_const_values :: proc(program: ^checked.Program, env: ^Const_Env) {
 	program.const_values = make(map[string]types.Interface_Const_Value)
-	for &e in env.entries {
-		if e.state != .Resolved || e.decl == nil || e.decl.when_cond != nil || e.decl.is_poly_nested {
+	for &e, ei in env.entries {
+		if e.state != .Resolved || e.decl == nil || e.decl.is_poly_nested {
 			continue
+		}
+		is_when := e.decl.when_cond != nil
+		if is_when {
+			if !const_entry_active(env, ei) {
+				continue
+			}
+			if _, exists := program.const_values[e.decl.name]; exists {
+				// First active branch wins, like find_const.
+				continue
+			}
 		}
 		if e.value.type == types.TYPEID {
 			// Type aliases travel in the alias map, and the payload value is a
@@ -505,6 +560,122 @@ interface_capture_instantiations :: proc(program: ^checked.Program, templates: [
 	}
 }
 
+// interface_capture_defaults records the evaluated default arguments of every
+// checked procedure, so a package interface can replay them without the AST.
+// A default that is not a portable constant (aggregate payload, procedure
+// value, typeid, caller location, reference to another parameter) marks its
+// package not covered: the package then keeps its source.
+interface_capture_defaults :: proc(program: ^checked.Program, env: ^Const_Env) {
+	program.default_values = make(map[int][]checked.Default_Value)
+	program.defaults_covered = make(map[int]bool)
+	for &cp in program.procs {
+		if p := types.package_index_of_name(cp.name); p >= 0 {
+			program.defaults_covered[p] = true
+		}
+	}
+	for &cp, pi in program.procs {
+		if len(cp.defaults) == 0 {
+			continue
+		}
+		vals := make([]checked.Default_Value, len(cp.defaults))
+		ok := true
+		for d, di in cp.defaults {
+			if d == nil {
+				continue
+			}
+			if d.kind == .Nil_Literal {
+				vals[di] = checked.Default_Value{has = true, is_nil = true}
+				continue
+			}
+			if d.kind == .Caller_Location {
+				// Filled from the call site, exactly like the AST path.
+				vals[di] = checked.Default_Value{has = true, is_caller_loc = true}
+				continue
+			}
+			if path, is_ctx := context_field_path(d); is_ctx {
+				// Replayed against the caller's context, exactly like the AST.
+				vals[di] = checked.Default_Value{has = true, is_context = true, context_path = path}
+				continue
+			}
+			scratch: diag.List
+			env_c := env^
+			env_c.diags = &scratch
+			cv, cv_ok := const_eval_expr(&env_c, d, false)
+			diag.destroy(&scratch)
+			// Only forms checked_expr_from_const_value can rebuild: exact
+			// bool/string/float builtins, integers (distinct included) and enums.
+			representable := cv_ok && cv.type != types.INVALID && cv.type != types.TYPEID && cv.bytes == nil
+			if representable {
+				k := types.kind_of(&program.types, cv.type)
+				#partial switch k {
+				case .Bool:
+					representable = cv.type == types.BOOL
+				case .String:
+					representable = cv.type == types.STRING || cv.type == types.CSTRING
+				case .F16, .F32, .F64:
+					representable = cv.type == types.F16 || cv.type == types.F32 || cv.type == types.F64
+				case .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128:
+				case:
+					representable = types.is_enum(&program.types, cv.type)
+				}
+			}
+			if !representable {
+				ok = false
+				break
+			}
+			vals[di] = checked.Default_Value{has = true, value = own_const_value(program, cv)}
+		}
+		if !ok {
+			if p := types.package_index_of_name(cp.name); p >= 0 {
+				program.defaults_covered[p] = false
+			}
+			delete(vals)
+			continue
+		}
+		program.default_values[pi] = vals
+	}
+}
+
+// interface_capture_groups records the procedure groups of every package so
+// the interface can rebuild them without the AST. A group with a template
+// member (or a member that is not a materialized procedure) marks its package
+// not covered; the package then keeps its source.
+interface_capture_groups :: proc(program: ^checked.Program, groups: []Proc_Group_Info, templates: []Generic_Template) {
+	program.groups_covered = make(map[int]bool)
+	for &g in groups {
+		if p := types.package_index_of_name(g.name); p >= 0 {
+			program.groups_covered[p] = true
+		}
+	}
+	for &g in groups {
+		p := types.package_index_of_name(g.name)
+		if p < 0 {
+			continue
+		}
+		members := make([]types.Interface_Group_Member, len(g.members))
+		for m, i in g.members {
+			if m >= 0 && m < len(program.procs) {
+				members[i] = types.Interface_Group_Member{name = program.procs[m].name}
+				continue
+			}
+			// Template member: stored by name. The importer re-links it when
+			// the template is local, or attaches its stored specializations.
+			ti := -m - 1
+			if ti < 0 || ti >= len(templates) {
+				delete(members)
+				program.groups_covered[p] = false
+				break
+			}
+			members[i] = types.Interface_Group_Member{is_template = true, name = templates[ti].decl.name}
+		}
+		if !program.groups_covered[p] {
+			continue
+		}
+		append(&program.iface_groups, types.Interface_Group{name = g.name, is_builtin_wrapper = g.is_builtin_wrapper, members = members})
+	}
+}
+
+// synthesize_interface_ast appends declaration shells for packages whose AST
 // was not parsed. The shells carry only what the checker's interface skip
 // paths consume (names, parameter counts, flags); their types, signatures and
 // values come from the imported interface payload exactly as they do for a
@@ -623,6 +794,10 @@ interface_skippable_packages :: proc(
 	templates: []Generic_Template,
 	proc_groups: []Proc_Group_Info,
 	inst_covered: map[int]bool,
+	// Names whose active constant entry the producing check left unresolved
+	// (procedure aliases, addresses, generic shims). They have no value to
+	// carry and no AST expression in an interface-only process.
+	const_unresolved: map[string]bool,
 ) -> map[int]bool {
 	out := make(map[int]bool)
 	for &apd in file.procs {
@@ -656,7 +831,12 @@ interface_skippable_packages :: proc(
 		}
 	}
 	for &g in proc_groups {
-		reject(&out, types.package_index_of_name(g.name))
+		p := types.package_index_of_name(g.name)
+		if p > 0 && !program.groups_covered[p] {
+			// A group with template members cannot be rebuilt from the
+			// interface: calls into it need the template for inference.
+			reject(&out, p)
+		}
 	}
 	for &apd in file.procs {
 		p := types.package_index_of_name(apd.name)
@@ -673,7 +853,11 @@ interface_skippable_packages :: proc(
 		}
 		for param in apd.params {
 			if param.default_expr != nil {
-				reject(&out, p)
+				// Defaults are replayed from their evaluated value; a default
+				// the interface could not carry keeps the package on the AST.
+				if !program.defaults_covered[p] {
+					reject(&out, p)
+				}
 				break
 			}
 		}
@@ -692,16 +876,28 @@ interface_skippable_packages :: proc(
 		if p <= 0 {
 			continue
 		}
-		if cd.when_cond != nil {
-			reject(&out, p)
-			continue
-		}
 		if _, ok := consts[cd.name]; ok {
 			continue
 		}
-		if _, alias := types.lookup_alias(&program.types, cd.name); !alias {
-			reject(&out, p)
+		if _, ok := program.const_values[cd.name]; ok {
+			continue
 		}
+		if _, alias := types.lookup_alias(&program.types, cd.name); alias {
+			continue
+		}
+		if cd.is_poly_nested {
+			// Nested in a generic body: only that body's AST can reference it,
+			// and the body is checked from its template or not at all.
+			continue
+		}
+		// A constant the producing check left unresolved (procedure/builtin
+		// aliases, addresses, generic shims) has no value to carry. The
+		// interface-only path has no AST expression for it, and the
+		// validation skips such shells; a real use fails and retries.
+		if const_unresolved[cd.name] {
+			continue
+		}
+		reject(&out, p)
 	}
 	for &sd in file.structs {
 		if len(sd.poly_names) > 0 {
@@ -723,6 +919,77 @@ interface_skippable_packages :: proc(
 	for p, ok in out {
 		if ok {
 			kept[p] = true
+		}
+	}
+	if dbg, dbg_ok := os.lookup_env("ODINC_DEBUG_SKIPPABLE", context.allocator); dbg_ok && dbg != "" {
+		// One line per rejected package: which payload gaps still keep it on
+		// the AST path (g group, d default, c constant, G global, s generic
+		// struct/union). Skippable packages are silent.
+		for p in out {
+			if p <= 0 || out[p] {
+				continue
+			}
+			has := make(map[u8]bool)
+			if !program.groups_covered[p] {
+				for &g in proc_groups {
+					if types.package_index_of_name(g.name) == p {
+						has['g'] = true
+						break
+					}
+				}
+			}
+			if !program.defaults_covered[p] {
+				for &apd in file.procs {
+					if types.package_index_of_name(apd.name) != p {
+						continue
+					}
+					for param in apd.params {
+						if param.default_expr != nil {
+							has['d'] = true
+							break
+						}
+					}
+					if has['d'] {
+						break
+					}
+				}
+			}
+			for &cd in file.consts {
+				if types.package_index_of_name(cd.name) != p {
+					continue
+				}
+				if _, ok := consts[cd.name]; ok { continue }
+				if _, ok := program.const_values[cd.name]; ok { continue }
+				if _, alias := types.lookup_alias(&program.types, cd.name); alias { continue }
+				if cd.is_poly_nested { continue }
+				if const_unresolved[cd.name] { continue }
+				has['c'] = true
+			}
+			for &gd in file.globals {
+				if types.package_index_of_name(gd.name) == p {
+					if _, ok := globals[gd.name]; !ok {
+						has['G'] = true
+					}
+				}
+			}
+			for &sd in file.structs {
+				if types.package_index_of_name(sd.name) == p && len(sd.poly_names) > 0 {
+					has['s'] = true
+				}
+			}
+			for &ud in file.unions {
+				if types.package_index_of_name(ud.name) == p && len(ud.poly_names) > 0 {
+					has['s'] = true
+				}
+			}
+			reasons := make([dynamic]u8, 0, 5)
+			for k in ([]u8{'g', 'd', 'c', 'G', 's'}) {
+				if has[k] {
+					append(&reasons, k)
+				}
+			}
+			fmt.eprintfln("iface skip pkg %d: %s", p, string(reasons[:]))
+			delete(reasons)
 		}
 	}
 
