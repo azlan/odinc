@@ -12157,6 +12157,21 @@ is_lvalue :: proc(e: ^checked.Expr) -> bool {
 }
 
 @(private)
+deref_ref_local :: proc(c: ^Checker, base: ^checked.Expr) -> ^checked.Expr {
+	// for-& loop variables (and other reference locals) are stored as
+	// pointers with is_ref set; expression uses see the referenced value.
+	if base != nil && base.kind == .Local && base.local >= 0 && base.local < len(c.procedure.locals) && c.procedure.locals[base.local].is_ref && types.kind_of(&c.program.types, base.type) == .Pointer {
+		d := new_expr(c)
+		d.kind = .Deref
+		d.pos = base.pos
+		d.left = base
+		d.type = types.elem_of(&c.program.types, base.type)
+		return d
+	}
+	return base
+}
+
+@(private)
 negative_int_literal_magnitude :: proc(expr: ^checked.Expr) -> (u64, u64, bool) {
 	if expr != nil && expr.kind == .Unary && expr.unary_op == .Neg && expr.left != nil &&
 		expr.left.kind == .Int_Literal && expr.left.type == types.INT {
@@ -25765,6 +25780,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			if base == nil {
 				return nil, false
 			}
+			base = deref_ref_local(c, base)
 			if base.type != types.ANY && types.kind_of(&c.program.types, base.type) != .Union {
 				diag.add(c.diags, stmt.expr.pos, "type switch requires an 'any' or union value, got %s", type_name(&c.program.types, base.type))
 				return nil, false
@@ -25783,6 +25799,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			if base == nil {
 				return nil, false
 			}
+			base = deref_ref_local(c, base)
 			if base.type != types.ANY && types.kind_of(&c.program.types, base.type) != .Union {
 				diag.add(c.diags, stmt.expr.pos, "type switch requires an 'any' or union value, got %s", type_name(&c.program.types, base.type))
 				return nil, false
