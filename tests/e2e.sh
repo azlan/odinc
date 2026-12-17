@@ -3723,6 +3723,20 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run bit_set_import_nested_alias_compare 42 'package main
+import "core:fmt"
+main :: proc() -> int {
+	Wide :: bit_set[0..<128]
+	S :: struct { set: Wide }
+	s: S
+	b: Wide
+	if b != s.set { return 1 }
+	s.set = {1}
+	if b == s.set { return 2 }
+	fmt.println("ok")
+	return 42
+}'
+
 PKG_BITSET="$TMP/pkg_bitset"
 mkdir -p "$PKG_BITSET/flags"
 cat > "$PKG_BITSET/flags/flags.odin" <<'EOF'

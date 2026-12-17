@@ -8526,6 +8526,12 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	// Resolve nested type declarations that depend on this instantiation's substitutions.
 	if c.ast_file != nil {
 		for sd_ns in c.nested_simd_types {
+			// Only nested declarations owned by this procedure: instantiating
+			// an unrelated proc must not resolve (and re-register) another
+			// proc's nested types against this instantiation's substitutions.
+			if sd_ns.pos < decl.pos || sd_ns.pos > decl.end_pos {
+				continue
+			}
 			eff_sd_ns, eff_ok_ns := simd_effective_type_expr(sd_ns, c.const_env, c.nested_base_index)
 			if !eff_ok_ns {
 				continue
@@ -8541,6 +8547,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			}
 		}
 		for dd_ns in c.nested_distincts {
+			if dd_ns.pos < decl.pos || dd_ns.pos > decl.end_pos {
+				continue
+			}
 			scratch_dn: diag.List
 			ut_dn, ut_dn_ok := resolve_type_expr(tt, dd_ns.underlying, &scratch_dn, "distinct type")
 			diag.destroy(&scratch_dn)
@@ -8565,6 +8574,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			}
 		}
 		for bd_ns in c.nested_bit_sets {
+			if bd_ns.pos < decl.pos || bd_ns.pos > decl.end_pos {
+				continue
+			}
 			scratch_bn: diag.List
 			bt_ns, bt_ns_ok := resolve_type_expr(tt, bd_ns.type_expr, &scratch_bn, "bit_set type")
 			diag.destroy(&scratch_bn)
