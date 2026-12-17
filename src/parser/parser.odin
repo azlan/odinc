@@ -2636,9 +2636,13 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				break
 			}
 			if text_of(file, kind_tok) == "import" {
-				alias_tok, alias_ok := expect(&p, .Ident)
-				if !alias_ok {
-					break
+				// The alias is optional: `foreign import "system:foo.lib"`.
+				alias_name := ""
+				alias_pos := kind_tok.pos
+				if peek_kind(&p) == .Ident {
+					alias_tok := advance(&p)
+					alias_name = text_of(file, alias_tok)
+					alias_pos = alias_tok.pos
 				}
 				if peek_kind(&p) == .LBrace {
 					skip(&p)
@@ -2657,9 +2661,9 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 						}
 						append(&p.owned_bytes, decoded2)
 						append(&foreign_libs, ast.Foreign_Lib{
-							alias = text_of(file, alias_tok),
+							alias = alias_name,
 							spec = string(decoded2),
-							pos = alias_tok.pos,
+							pos = alias_pos,
 						})
 						if peek_kind(&p) == .Comma {
 							skip(&p)
@@ -2680,9 +2684,9 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				}
 				append(&p.owned_bytes, decoded)
 				append(&foreign_libs, ast.Foreign_Lib{
-					alias = text_of(file, alias_tok),
+					alias = alias_name,
 					spec = string(decoded),
-					pos = alias_tok.pos,
+					pos = alias_pos,
 				})
 				continue
 			}
