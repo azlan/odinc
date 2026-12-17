@@ -3575,6 +3575,43 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run union_compare_empty_const 42 'package main
+U :: union { int, string }
+EMPTY :: U{}
+main :: proc() -> int {
+	u: U = "hi"
+	if u == EMPTY { return 1 }
+	if !(u != EMPTY) { return 2 }
+	e: U
+	if !(e == EMPTY) { return 3 }
+	if e != EMPTY { return 4 }
+	x: U = 7
+	if x == EMPTY { return 5 }
+	if !(x != EMPTY) { return 6 }
+	if u == e { return 7 }
+	if !(u != e) { return 8 }
+	return 42
+}'
+
+build_and_run union_compare_empty_const_shared_nil 42 'package main
+E :: enum u32 { A, B }
+F :: enum u64 { X, Y }
+U :: union #shared_nil { E, F }
+EMPTY :: U{}
+main :: proc() -> int {
+	u: U = F.Y
+	if u == EMPTY { return 1 }
+	if !(u != EMPTY) { return 2 }
+	if u == nil { return 3 }
+	if !(u != nil) { return 4 }
+	v: U = E.A
+	if v != EMPTY { return 5 }
+	if v != nil { return 6 }
+	if !(v == EMPTY) { return 7 }
+	if !(v == nil) { return 8 }
+	return 42
+}'
+
 build_and_run binding_type_switches 42 'package main
 U :: union { int, string }
 classify_any :: proc(a: any) -> int {
