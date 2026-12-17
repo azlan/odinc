@@ -206,6 +206,9 @@ Table :: struct {
 	anon_struct_shapes: map[string]ID,
 	anon_union_ids: map[uintptr]ID,
 	anon_enum_ids: map[uintptr]ID,
+	// name -> last appended position; validated on read, so stale entries
+	// after a resize are harmless.
+	int_subst_index: map[string]int,
 }
 
 table_init :: proc(t: ^Table) {
@@ -1726,28 +1729,24 @@ lookup_subst :: proc(t: ^Table, name: string) -> (ID, bool) {
 }
 
 lookup_int_subst :: proc(t: ^Table, name: string) -> (int, bool) {
-	for i := len(t.int_subst_names) - 1; i >= 0; i -= 1 {
-		if t.int_subst_names[i] == name {
-			return t.int_subst_values[i], true
-		}
+	if p := int_subst_pos(t, name); p >= 0 {
+		return t.int_subst_values[p], true
 	}
 	// Mangled references (__pkgN$NAME) match substitutions registered
 	// under the plain ($NAME) or bare (NAME) poly parameter name.
 	for i := len(name) - 1; i >= 0; i -= 1 {
 		if name[i] == '$' {
 			seg := name[i + 1:]
-			for j := len(t.int_subst_names) - 1; j >= 0; j -= 1 {
-				if t.int_subst_names[j] == seg {
-					return t.int_subst_values[j], true
-				}
+			if p := int_subst_pos(t, seg); p >= 0 {
+				return t.int_subst_values[p], true
 			}
 			dseg := make([]u8, 1 + len(seg))
 			dseg[0] = '$'
 			copy(dseg[1:], seg)
-			for j := len(t.int_subst_names) - 1; j >= 0; j -= 1 {
-				if t.int_subst_names[j] == string(dseg) {
-					return t.int_subst_values[j], true
-				}
+			p := int_subst_pos(t, string(dseg))
+			delete(dseg)
+			if p >= 0 {
+				return t.int_subst_values[p], true
 			}
 			break
 		}
@@ -1755,27 +1754,86 @@ lookup_int_subst :: proc(t: ^Table, name: string) -> (int, bool) {
 	return 0, false
 }
 
-lookup_int_subst_type :: proc(t: ^Table, name: string) -> (ID, bool) {
+// Position of the last entry named `name`, or -1. The index map is only a
+// hint: positions are immutable once appended and resizes only truncate, so
+// a validated hit is always the last occurrence and a stale entry just
+// falls back to the scan.
+@(private)
+int_subst_pos :: proc(t: ^Table, name: string) -> int {
+	if t.int_subst_index == nil {
+		if len(t.int_subst_names) == 0 {
+			return -1
+		}
+		// Build the full index once: every later append updates it, and
+		// truncating resizes only leave stale (validated-away) entries.
+		t.int_subst_index = make(map[string]int, len(t.int_subst_names))
+		for n, i in t.int_subst_names {
+			t.int_subst_index[n] = i
+		}
+	}
+	if p, ok := t.int_subst_index[name]; ok {
+		if p >= 0 && p < len(t.int_subst_names) && t.int_subst_names[p] == name {
+			return p
+		}
+		// Stale after a truncating resize: fall through to the scan.
+	} else {
+		// Every appended name is in the map, so a miss means absent.
+		return -1
+	}
+	for i := len(t.int_subst_names) - 1; i >= 0; i -= 1 {
+		if t.int_subst_names[i] == name {
+			t.int_subst_index[name] = i
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+int_subst_type_pos :: proc(t: ^Table, name: string) -> int {
+	p := int_subst_pos(t, name)
+	if p < 0 {
+		return -1
+	}
+	if p < len(t.int_subst_types) {
+		return p
+	}
+	// Lengths should stay parallel; keep the original skip semantics if not.
 	for i := len(t.int_subst_names) - 1; i >= 0; i -= 1 {
 		if t.int_subst_names[i] == name && i < len(t.int_subst_types) {
-			return t.int_subst_types[i], t.int_subst_types[i] != INVALID
+			return i
 		}
+	}
+	return -1
+}
+
+push_int_subst :: proc(t: ^Table, name: string, type_id: ID, value: int) {
+	append(&t.int_subst_names, name)
+	append(&t.int_subst_types, type_id)
+	append(&t.int_subst_values, value)
+	if t.int_subst_index == nil {
+		t.int_subst_index = make(map[string]int)
+	}
+	t.int_subst_index[name] = len(t.int_subst_names) - 1
+}
+
+lookup_int_subst_type :: proc(t: ^Table, name: string) -> (ID, bool) {
+	if p := int_subst_type_pos(t, name); p >= 0 {
+		return t.int_subst_types[p], t.int_subst_types[p] != INVALID
 	}
 	for i := len(name) - 1; i >= 0; i -= 1 {
 		if name[i] == '$' {
 			seg := name[i + 1:]
-			for j := len(t.int_subst_names) - 1; j >= 0; j -= 1 {
-				if t.int_subst_names[j] == seg && j < len(t.int_subst_types) {
-					return t.int_subst_types[j], t.int_subst_types[j] != INVALID
-				}
+			if p := int_subst_type_pos(t, seg); p >= 0 {
+				return t.int_subst_types[p], t.int_subst_types[p] != INVALID
 			}
 			dseg := make([]u8, 1 + len(seg))
 			dseg[0] = '$'
 			copy(dseg[1:], seg)
-			for j := len(t.int_subst_names) - 1; j >= 0; j -= 1 {
-				if t.int_subst_names[j] == string(dseg) && j < len(t.int_subst_types) {
-					return t.int_subst_types[j], t.int_subst_types[j] != INVALID
-				}
+			p := int_subst_type_pos(t, string(dseg))
+			delete(dseg)
+			if p >= 0 {
+				return t.int_subst_types[p], t.int_subst_types[p] != INVALID
 			}
 			break
 		}

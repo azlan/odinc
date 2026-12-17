@@ -335,8 +335,13 @@ When_Nested_Group :: struct {
 Const_Env :: struct {
 	entries: [dynamic]Const_Entry,
 	entry_index: map[string]int,
+	// All entry indices per declaration name, in entry order. $nested names
+	// repeat, and positional lookup must not rescan every entry.
+	entry_indices_by_name: map[string][]int,
 	when_nested_groups: [dynamic]When_Nested_Group,
 	nested_overrides: [dynamic]Nested_Override,
+	// name -> last appended override position; validated on read.
+	nested_override_index: map[string]int,
 	global_consts: map[string]Const_Value,
 	// Allocations produced while folding constant string concatenations.
 	owned_strings: [dynamic][]u8,
@@ -479,6 +484,17 @@ const_entry_active :: proc(env: ^Const_Env, idx: int) -> bool {
 
 // First active entry with this name, or -1.
 find_const_active :: proc(env: ^Const_Env, name: string) -> int {
+	if env.entry_indices_by_name != nil {
+		if idxs, ok := env.entry_indices_by_name[name]; ok {
+			for i in idxs {
+				if const_entry_active(env, i) {
+					return i
+				}
+			}
+			return -1
+		}
+		return -1
+	}
 	for i in 0 ..< len(env.entries) {
 		if env.entries[i].decl.name == name && const_entry_active(env, i) {
 			return i
@@ -524,6 +540,24 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int {
 				return act
 			}
 			return idx
+		}
+		return -1
+	}
+	if env.entry_indices_by_name != nil {
+		if idxs, ok := env.entry_indices_by_name[name]; ok {
+			best := -1
+			best_pos := -1
+			for i in idxs {
+				dp := env.entries[i].decl.pos
+				if dp <= pos && dp > best_pos {
+					best = i
+					best_pos = dp
+				}
+			}
+			if best >= 0 {
+				return best
+			}
+			return idxs[0]
 		}
 		return -1
 	}
@@ -1733,12 +1767,41 @@ find_nested_override :: proc(env: ^Const_Env, name: string) -> ^ast.Const_Decl {
 	if env == nil {
 		return nil
 	}
+	if env.nested_override_index == nil {
+		if len(env.nested_overrides) == 0 {
+			return nil
+		}
+		// Build the full index once: appends keep it current, truncating
+		// resizes only leave stale entries that validation rejects.
+		env.nested_override_index = make(map[string]int, len(env.nested_overrides))
+		for ov, i in env.nested_overrides {
+			env.nested_override_index[ov.name] = i
+		}
+	}
+	if p, ok := env.nested_override_index[name]; ok {
+		if p >= 0 && p < len(env.nested_overrides) && env.nested_overrides[p].name == name {
+			return env.nested_overrides[p].decl
+		}
+		// Stale after a truncating resize: fall through to the scan.
+	} else {
+		return nil
+	}
 	for i := len(env.nested_overrides) - 1; i >= 0; i -= 1 {
 		if env.nested_overrides[i].name == name {
+			env.nested_override_index[name] = i
 			return env.nested_overrides[i].decl
 		}
 	}
 	return nil
+}
+
+@(private)
+push_nested_override :: proc(env: ^Const_Env, name: string, decl: ^ast.Const_Decl) {
+	append(&env.nested_overrides, Nested_Override{name = name, decl = decl})
+	if env.nested_override_index == nil {
+		env.nested_override_index = make(map[string]int)
+	}
+	env.nested_override_index[name] = len(env.nested_overrides) - 1
 }
 
 @(private)
@@ -6307,6 +6370,9 @@ Checker :: struct {
 	pending_alias_ints: []Int_Bound,
 	runtime_prefix: string,
 	runtime_prefix_done: bool,
+	// Precomputed indexes for the per-instantiation nested-const pass.
+	nested_plain_entries: []int,
+	when_group_index: map[string]int,
 }
 
 @(private)
@@ -7471,7 +7537,7 @@ activate_when_nested_overrides :: proc(c: ^Checker) {
 				}
 			}
 			if selected_g != nil {
-				append(&c.const_env.nested_overrides, Nested_Override{name = grp_g.gname, decl = selected_g})
+				push_nested_override(c.const_env, grp_g.gname, selected_g)
 				saved_nd_g := len(c.diags.items)
 				scratch_g: diag.List
 				env_g := c.const_env^
@@ -7494,14 +7560,10 @@ activate_when_nested_overrides :: proc(c: ^Checker) {
 									tt.array_len_consts = make(map[string]int)
 								}
 								tt.array_len_consts[grp_g.gname] = int(cv_ig.int_value)
-								append(&tt.int_subst_names, grp_g.gname)
-								append(&tt.int_subst_types, cv_ig.type)
-								append(&tt.int_subst_values, int(cv_ig.int_value))
+								types.push_int_subst(tt, grp_g.gname, cv_ig.type, int(cv_ig.int_value))
 							}
 						} else if cv_ig.type == types.BOOL {
-							append(&tt.int_subst_names, grp_g.gname)
-							append(&tt.int_subst_types, types.BOOL)
-							append(&tt.int_subst_values, 1 if cv_ig.bool_value else 0)
+							types.push_int_subst(tt, grp_g.gname, types.BOOL, 1 if cv_ig.bool_value else 0)
 						} else if cv_ig.type == types.TYPEID {
 							if tt.aliases == nil {
 								tt.aliases = make(map[string]int)
@@ -7515,6 +7577,57 @@ activate_when_nested_overrides :: proc(c: ^Checker) {
 			}
 		}
 }
+
+@(private)
+resolve_nested_consts_for_instantiation :: proc(c: ^Checker) {
+	tt := &c.program.types
+	for ei_nc in c.nested_plain_entries {
+		entry_nc := &c.const_env.entries[ei_nc]
+		// Consts that belong to a when-group are selected by
+		// activate_when_nested_overrides; registering every branch
+		// candidate here would let the last branch win.
+		if _, is_when_group_member := c.when_group_index[entry_nc.decl.name]; is_when_group_member {
+			continue
+		}
+		push_nested_override(c.const_env, entry_nc.decl.name, entry_nc.decl)
+		saved_nd_nc := len(c.diags.items)
+		scratch_nc: diag.List
+		env_nc := c.const_env^
+		env_nc.diags = &scratch_nc
+		tid_nc, tid_nc_ok := const_decl_type_id(tt, entry_nc.decl, &scratch_nc, &env_nc)
+		if tid_nc_ok && tid_nc != types.INVALID {
+			if tt.aliases == nil {
+				tt.aliases = make(map[string]int)
+			}
+			tt.aliases[entry_nc.decl.name] = int(tid_nc)
+		} else if entry_nc.decl.expr != nil {
+			cv_nc, cv_nc_ok := const_eval_expr(&env_nc, entry_nc.decl.expr, false)
+			if cv_nc_ok {
+				if types.is_integer(tt, cv_nc.type) {
+					// int_subst holds one 64-bit word: values wider than
+					// that resolve from the decl expression instead.
+					if cv_nc.int_hi == 0 && !cv_nc.int_wide {
+						if tt.array_len_consts == nil {
+							tt.array_len_consts = make(map[string]int)
+						}
+						tt.array_len_consts[entry_nc.decl.name] = int(cv_nc.int_value)
+						types.push_int_subst(tt, entry_nc.decl.name, cv_nc.type, int(cv_nc.int_value))
+					}
+				} else if cv_nc.type == types.BOOL {
+					types.push_int_subst(tt, entry_nc.decl.name, types.BOOL, 1 if cv_nc.bool_value else 0)
+				} else if cv_nc.type == types.TYPEID {
+					if tt.aliases == nil {
+						tt.aliases = make(map[string]int)
+					}
+					tt.aliases[entry_nc.decl.name] = int(types.ID(cv_nc.int_value))
+				}
+			}
+		}
+		diag.destroy(&scratch_nc)
+		resize(&c.diags.items, saved_nd_nc)
+	}
+}
+
 
 instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_bounds_in: []Int_Bound, string_bounds_in: []String_Bound = nil) -> (int, bool) {
 	if c.instantiations != nil {
@@ -7643,9 +7756,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				annotated_t = et
 			}
 		}
-		append(&tt.int_subst_types, annotated_t)
-		append(&tt.int_subst_names, ib.name)
-		append(&tt.int_subst_values, ib.value)
+		types.push_int_subst(tt, ib.name, annotated_t, ib.value)
 	}
 	cp: checked.Procedure
 	cp.name = mangled_name
@@ -7833,64 +7944,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		// Select when-branch nested declarations for this instantiation.
 		activate_when_nested_overrides(c)
 		// Resolve unconditional nested consts (type aliases, integer/bool constants).
-		for &entry_nc, ei_nc in c.const_env.entries {
-			if !is_nested_decl_name(entry_nc.decl.name) || entry_nc.decl.when_cond != nil {
-				continue
-			}
-			// Consts that belong to a when-group are selected by
-			// activate_when_nested_overrides; registering every branch
-			// candidate here would let the last branch win.
-			is_when_group_member := false
-			for &grp_nc in c.const_env.when_nested_groups {
-				if grp_nc.gname == entry_nc.decl.name {
-					is_when_group_member = true
-					break
-				}
-			}
-			if is_when_group_member {
-				continue
-			}
-			append(&c.const_env.nested_overrides, Nested_Override{name = entry_nc.decl.name, decl = entry_nc.decl})
-			saved_nd_nc := len(c.diags.items)
-			scratch_nc: diag.List
-			env_nc := c.const_env^
-			env_nc.diags = &scratch_nc
-			tid_nc, tid_nc_ok := const_decl_type_id(tt, entry_nc.decl, &scratch_nc, &env_nc)
-			if tid_nc_ok && tid_nc != types.INVALID {
-				if tt.aliases == nil {
-					tt.aliases = make(map[string]int)
-				}
-				tt.aliases[entry_nc.decl.name] = int(tid_nc)
-			} else if entry_nc.decl.expr != nil {
-				cv_nc, cv_nc_ok := const_eval_expr(&env_nc, entry_nc.decl.expr, false)
-				if cv_nc_ok {
-					if types.is_integer(tt, cv_nc.type) {
-						// int_subst holds one 64-bit word: values wider than
-						// that resolve from the decl expression instead.
-						if cv_nc.int_hi == 0 && !cv_nc.int_wide {
-							if tt.array_len_consts == nil {
-								tt.array_len_consts = make(map[string]int)
-							}
-							tt.array_len_consts[entry_nc.decl.name] = int(cv_nc.int_value)
-							append(&tt.int_subst_names, entry_nc.decl.name)
-							append(&tt.int_subst_types, cv_nc.type)
-							append(&tt.int_subst_values, int(cv_nc.int_value))
-						}
-					} else if cv_nc.type == types.BOOL {
-						append(&tt.int_subst_names, entry_nc.decl.name)
-						append(&tt.int_subst_types, types.BOOL)
-						append(&tt.int_subst_values, 1 if cv_nc.bool_value else 0)
-					} else if cv_nc.type == types.TYPEID {
-						if tt.aliases == nil {
-							tt.aliases = make(map[string]int)
-						}
-						tt.aliases[entry_nc.decl.name] = int(types.ID(cv_nc.int_value))
-					}
-				}
-			}
-			diag.destroy(&scratch_nc)
-			resize(&c.diags.items, saved_nd_nc)
-		}
+		resolve_nested_consts_for_instantiation(c)
 	}
 	// Resolve nested type declarations that depend on this instantiation's substitutions.
 	if c.ast_file != nil {
@@ -9206,6 +9260,22 @@ nested_base_name :: proc(name: string) -> (string, bool) #no_bounds_check {
 	return name[first_dollar+1:nested_at], true
 }
 
+@(private)
+build_nested_indexes :: proc(env: ^Const_Env) -> (nested_plain_entries: [dynamic]int, when_group_index: map[string]int) {
+	when_group_index = make(map[string]int, len(env.when_nested_groups))
+	for &grp, gi in env.when_nested_groups {
+		if _, exists := when_group_index[grp.gname]; !exists {
+			when_group_index[grp.gname] = gi
+		}
+	}
+	for &entry, ei in env.entries {
+		if entry.decl.when_cond == nil && is_nested_decl_name(entry.decl.name) {
+			append(&nested_plain_entries, ei)
+		}
+	}
+	return
+}
+
 is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
 	if strings.contains(name, "__odinc_nested_") {
 		return true
@@ -9906,9 +9976,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	saved_int_values_gs := len(tt.int_subst_values)
 	for n, i in tmpl.poly_names {
 		if has_int[i] {
-			append(&tt.int_subst_names, n)
-			append(&tt.int_subst_types, int_types[i])
-			append(&tt.int_subst_values, int_bounds[i])
+			types.push_int_subst(tt, n, int_types[i], int_bounds[i])
 		} else {
 			append(&tt.subst_names, n)
 			append(&tt.subst_ids, bounds[i])
@@ -19234,9 +19302,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 					}
 					for ib_w in int_bounds {
-						append(&c.program.types.int_subst_names, ib_w.name)
-						append(&c.program.types.int_subst_types, types.INT)
-						append(&c.program.types.int_subst_values, ib_w.value)
+						types.push_int_subst(&c.program.types, ib_w.name, types.INT, ib_w.value)
 					}
 					scratch_w: diag.List
 					env_w: Const_Env
@@ -27515,9 +27581,7 @@ types.add_alias(&program.types, cd.name, tid)
 				append(&program.types.subst_names, n_sw)
 				append(&program.types.subst_ids, inst_sw.bounds[i_sw])
 			} else if i_sw < len(inst_sw.int_bounds) {
-				append(&program.types.int_subst_names, fmt.aprintf("$%s", n_sw))
-				append(&program.types.int_subst_types, types.INT)
-				append(&program.types.int_subst_values, inst_sw.int_bounds[i_sw])
+				types.push_int_subst(&program.types, fmt.aprintf("$%s", n_sw), types.INT, inst_sw.int_bounds[i_sw])
 			}
 		}
 		scratch_sw: diag.List
@@ -27623,6 +27687,12 @@ types.add_alias(&program.types, cd.name, tid)
 		delete(const_env.when_nested_groups)
 	}
 	defer {
+		for _, idxs_en in const_env.entry_indices_by_name {
+			delete(idxs_en)
+		}
+		delete(const_env.entry_indices_by_name)
+	}
+	defer {
 		for bytes in const_env.owned_strings {
 			delete(bytes)
 		}
@@ -27630,15 +27700,26 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 	const_env.entry_index = make(map[string]int, len(file.consts))
 	const_env.entries = make([dynamic]Const_Entry, 0, len(file.consts))
-	for &cd in file.consts {
-		entry_idx := len(const_env.entries)
-		if _, exists_ce := const_env.entry_index[cd.name]; !exists_ce {
-			const_env.entry_index[cd.name] = entry_idx
+	{
+		by_name := make(map[string][dynamic]int, len(file.consts))
+		defer delete(by_name)
+		for &cd in file.consts {
+			entry_idx := len(const_env.entries)
+			if _, exists_ce := const_env.entry_index[cd.name]; !exists_ce {
+				const_env.entry_index[cd.name] = entry_idx
+			}
+			list_bn := by_name[cd.name]
+			append(&list_bn, entry_idx)
+			by_name[cd.name] = list_bn
+			if aid, a_ok := types.lookup_alias(&program.types, cd.name); a_ok {
+				append(&const_env.entries, Const_Entry{decl = &cd, state = .Resolved, value = Const_Value{type = types.TYPEID, int_value = u64(aid)}})
+			} else {
+				append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
+			}
 		}
-		if aid, a_ok := types.lookup_alias(&program.types, cd.name); a_ok {
-			append(&const_env.entries, Const_Entry{decl = &cd, state = .Resolved, value = Const_Value{type = types.TYPEID, int_value = u64(aid)}})
-		} else {
-			append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
+		const_env.entry_indices_by_name = make(map[string][]int, len(by_name))
+		for k_bn, v_bn in by_name {
+			const_env.entry_indices_by_name[k_bn] = v_bn[:]
 		}
 	}
 	{
@@ -27664,6 +27745,9 @@ types.add_alias(&program.types, cd.name, tid)
 			append(&const_env.when_nested_groups[found_grp].candidates, entry_ng.decl)
 		}
 	}
+	nested_plain_entries, when_group_index := build_nested_indexes(&const_env)
+	defer delete(nested_plain_entries)
+	defer delete(when_group_index)
 
 	{
 		const_env.allow_proc_calls = true
@@ -27892,7 +27976,7 @@ types.add_alias(&program.types, cd.name, tid)
 		proc_index_of_apd[i] = -1
 	}
 	has_main := false
-	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file}
+	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index}
 	is_template := make([]bool, len(file.procs))
 	defer delete(is_template)
 	for &apd, apd_index in file.procs {
@@ -28788,7 +28872,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index}
 	c.group_by_name = make(map[string]int)
 	c.group_by_base = make(map[string]int)
 	for &g_ix, gi_ix in proc_groups {
@@ -29191,6 +29275,9 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 	s.const_env.program = &s.program
 	s.const_env.enums = &s.enum_infos
 	c: Checker
+	nested_plain_entries, when_group_index := build_nested_indexes(&s.const_env)
+	defer delete(nested_plain_entries)
+	defer delete(when_group_index)
 	c = Checker{
 		program = &s.program,
 		const_env = &s.const_env,
@@ -29202,6 +29289,8 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		ok = true,
 		file_globals = s.file.globals,
 		ast_file = s.file,
+		nested_plain_entries = nested_plain_entries[:],
+		when_group_index = when_group_index,
 	}
 	defer {
 		if c.template_index != nil { delete(c.template_index) }
