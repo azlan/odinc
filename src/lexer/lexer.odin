@@ -101,18 +101,21 @@ Token_Kind :: enum u8 {
 }
 
 Token :: struct {
+	// Packed flags first so the 8-byte-aligned fields below need no padding:
+	// the token is copied constantly in the lexer and parser, so its size is
+	// on the hot path.
 	kind: Token_Kind,
 	imaginary: bool,
-	imag_component: int,
+	int_overflow: bool,
+	float_ndigits: u8,
 	pos: int,
 	end: int,
 	line: int,
+	imag_component: int,
 	int_value: u64,
 	int_hi: u64,
-	int_overflow: bool,
-	float_value: f64,
 	float_bits: u64,
-	float_ndigits: u8,
+	float_value: f64,
 }
 
 token_kind_name :: proc(kind: Token_Kind) -> string {

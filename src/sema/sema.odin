@@ -26905,16 +26905,14 @@ types.add_alias(&program.types, cd.name, tid)
 					}
 				}
 			}
-			{
+			if program.types.enum_key_arena == nil {
 				arena_total := 1024
 				for &ed_pre in file.enums {
 					for &ef_pre in ed_pre.fields {
 						arena_total += len(ed_pre.name) + 1 + len(ef_pre.name)
 					}
 				}
-				if program.types.enum_key_arena == nil {
-					program.types.enum_key_arena = make([]u8, arena_total * 2 + 4096)
-				}
+				program.types.enum_key_arena = make([]u8, arena_total * 2 + 4096)
 			}
 			for &ed, i in file.enums {
 				if enum_done[i] {
@@ -28893,14 +28891,16 @@ types.add_alias(&program.types, cd.name, tid)
 	}
 	// Ensure unused constant declarations are still validated.
 	for i in 0 ..< len(const_env.entries) {
-		if !const_entry_active(&const_env, i) {
-			continue
-		}
 		if const_env.entries[i].decl.is_poly_nested {
 			continue
 		}
 		// Already resolved (and thus validated) earlier: nothing left to do.
 		if const_env.entries[i].state == .Resolved {
+			continue
+		}
+		// Checked last: evaluating a when-condition is only needed for
+		// entries that still need validation.
+		if !const_entry_active(&const_env, i) {
 			continue
 		}
 		saved_nd := len(diags.items)
