@@ -7193,7 +7193,7 @@ parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bo
 		return node, true
 	}
 
-	if tok.kind == .Minus || tok.kind == .Bang || tok.kind == .Tilde || tok.kind == .Amp {
+	if tok.kind == .Minus || tok.kind == .Bang || tok.kind == .Tilde || tok.kind == .Amp || tok.kind == .Star {
 		skip(p)
 		operand, operand_ok := parse_unary_no_postfix(p, file)
 		if !operand_ok {
@@ -7218,6 +7218,10 @@ parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bo
 			node.left = operand
 		case .Amp:
 						node.kind = .Address_Of
+			node.pos = tok.pos
+			node.left = operand
+		case .Star:
+						node.kind = .Deref
 			node.pos = tok.pos
 			node.left = operand
 		case:
@@ -7285,6 +7289,18 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 		node := alloc_expr(p)
 				node.kind = .Address_Of
+		node.pos = tok.pos
+		node.left = operand
+		return node, true
+	}
+	if tok.kind == .Star {
+		skip(p)
+		operand, operand_ok := parse_unary(p, file)
+		if !operand_ok {
+			return nil, false
+		}
+		node := alloc_expr(p)
+				node.kind = .Deref
 		node.pos = tok.pos
 		node.left = operand
 		return node, true
