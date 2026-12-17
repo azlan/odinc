@@ -685,6 +685,30 @@ interface_capture_defaults :: proc(program: ^checked.Program, env: ^Const_Env) {
 					continue
 				}
 			}
+			if d.kind == .Set_Literal && di < len(cp.locals) && types.kind_of(&program.types, cp.locals[di].type) == .Bit_Set {
+				// Bit set literal: const eval does not fold set literals, but
+				// the members are integer constants. OR them into the
+				// parameter's bit set type.
+				acc: u64 = 0
+				set_ok := true
+				for a in d.args {
+					scratch_s: diag.List
+					env_s := env^
+					env_s.diags = &scratch_s
+					env_s.expected_type = types.elem_of(&program.types, cp.locals[di].type)
+					cv_s, cv_s_ok := const_eval_expr(&env_s, a, false)
+					diag.destroy(&scratch_s)
+					if !cv_s_ok || !types.is_integer(&program.types, cv_s.type) {
+						set_ok = false
+						break
+					}
+					acc |= cv_s.int_value
+				}
+				if set_ok {
+					vals[di] = checked.Default_Value{has = true, value = types.Interface_Const_Value{type = cp.locals[di].type, int_value = acc}}
+					continue
+				}
+			}
 			scratch: diag.List
 			env_c := env^
 			env_c.diags = &scratch
@@ -1123,14 +1147,16 @@ interface_skippable_packages :: proc(
 				reject(&out, p)
 			}
 		}
-		if len(apd.asm_ins) > 0 || len(apd.asm_outs) > 0 {
-			reject(&out, p)
-		}
 		for param in apd.params {
 			if param.default_expr != nil {
-				// Defaults are replayed from their evaluated value; a default
-				// the interface could not carry keeps the package on the AST.
-				if !program.defaults_covered[p] {
+				// A template's defaults travel with its stored
+				// specializations; a call that misses retries. A plain
+				// procedure's default must have been captured.
+				is_template := len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0
+				// Only a materialized procedure can be called; an
+				// unreachable one (not in the program) has no default to
+				// replay, and a call would make it reachable (and retry).
+				if !is_template && find_proc(program, apd.name) >= 0 && !program.defaults_covered[p] {
 					reject(&out, p)
 				}
 				break
@@ -1199,7 +1225,15 @@ interface_skippable_packages :: proc(
 	}
 	for &sd in file.simd_types {
 		if sd.when_cond != nil {
-			reject(&out, types.package_index_of_name(sd.name))
+			// The active branch's type is in the interface payload; the
+			// importing process has no AST to re-select a branch, and the
+			// interface key pins the platform the selection depended on.
+			p := types.package_index_of_name(sd.name)
+			if _, covered := program.types.aliases[sd.name]; !covered {
+				if id_sd := types.find_named_exact(&program.types, sd.name); id_sd == types.INVALID {
+					reject(&out, p)
+				}
+			}
 		}
 	}
 
