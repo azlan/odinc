@@ -8707,7 +8707,9 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 						joined_ld := fmt.aprintf("%s/%s", file.path[:last_slash_ld], path_str_ld)
 						joined_bytes_ld := make([]u8, len(joined_ld))
 						copy(joined_bytes_ld, joined_ld)
-						append(&p.owned_bytes, joined_bytes_ld)
+						// The node owns its string bytes (destroy_expr frees
+						// them), so the old buffer must not stay owned twice.
+						delete(path_e.string_bytes)
 						path_e.string_bytes = joined_bytes_ld
 					}
 				}
@@ -8750,7 +8752,6 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.pos = start_tok.pos
 			dir_bytes := make([]u8, len(dir_str))
 			copy(dir_bytes, dir_str)
-			append(&p.owned_bytes, dir_bytes)
 			node.string_bytes = dir_bytes
 			return node, true
 		}
