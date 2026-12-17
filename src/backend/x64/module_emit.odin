@@ -10042,45 +10042,13 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 	spread_temp := 0
 	stage_temps := make([dynamic]int, 0, 4)
 	defer delete(stage_temps)
+	staged_temp := 0
+	spread_bytes_temp := 0
 	if is_spread {
 		emit_expr(p, expr.args[0])
 		spread_temp = alloc_temp(p, 16)
 		lea_r64_m64(e, .RCX, .RBP, -i32(spread_temp))
 		emit_copy_bytes(e, 16)
-		// Stage the source bytes: growth below may free the destination
-		// buffer, which may alias the source (append(&d, ..d[:])).
-		{
-			src_ptr_st := alloc_temp(p, 8)
-			mov_r64_m64(e, .RAX, .RBP, -i32(spread_temp))
-			mov_m64_r64(e, .RBP, -i32(src_ptr_st), .RAX)
-			bytes_st := alloc_temp(p, 8)
-			mov_r64_m64(e, .RAX, .RBP, -i32(spread_temp) + 8)
-			mov_r64_imm64(e, .RCX, u64(elem_size))
-			imul_r64_r64(e, .RAX, .RCX)
-			mov_m64_r64(e, .RBP, -i32(bytes_st), .RAX)
-			test_r64_r64(e, .RAX, .RAX)
-			skip_st := new_label(p)
-			emit_jcc(p, .E, skip_st)
-			mov_r64_r64(e, .RCX, .RAX)
-			emit_mmap_alloc(p, .RCX)
-			mov_m64_r64(e, .RBP, -i32(spread_temp), .RAX)
-			mov_r64_m64(e, .RCX, .RBP, -i32(spread_temp))
-			mov_r64_m64(e, .RAX, .RBP, -i32(src_ptr_st))
-			mov_r64_m64(e, .RDX, .RBP, -i32(bytes_st))
-			copy_loop_st := new_label(p)
-			copy_done_st := new_label(p)
-			bind_label(p, copy_loop_st)
-			test_r64_r64(e, .RDX, .RDX)
-			emit_jcc(p, .E, copy_done_st)
-			movzx_r32_m8(e, .R10, .RAX, 0)
-			mov_m8_r64(e, .RCX, 0, .R10)
-			add_r64_imm32(e, .RAX, 1)
-			add_r64_imm32(e, .RCX, 1)
-			sub_r64_imm32(e, .RDX, 1)
-			emit_jmp(p, copy_loop_st)
-			bind_label(p, copy_done_st)
-			bind_label(p, skip_st)
-		}
 	} else {
 		for arg in expr.args {
 			emit_expr(p, arg)
@@ -10176,6 +10144,58 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_m64_r64(e, .R9, len_off_fx, .RAX)
 		bind_label(p, fixed_done)
 		return err_temp
+	}
+	if is_spread {
+		// Stage the source bytes only if they alias the destination buffer:
+		// growth below may free that buffer (append(&d, ..d[:])).
+		staged_temp       = alloc_temp(p, 8)
+		spread_bytes_temp = alloc_temp(p, 8)
+		src_temp          := alloc_temp(p, 8)
+		xor_r32_r32(e, .RAX, .RAX)
+		mov_m64_r64(e, .RBP, -i32(staged_temp), .RAX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(spread_temp) + 8)
+		mov_r64_imm64(e, .R8, u64(elem_size))
+		imul_r64_r64(e, .RCX, .R8)
+		mov_m64_r64(e, .RBP, -i32(spread_bytes_temp), .RCX)
+		test_r64_r64(e, .RCX, .RCX)
+		no_stage := new_label(p)
+		emit_jcc(p, .E, no_stage)
+		mov_r64_m64(e, .R10, .RBP, -i32(header_temp))
+		mov_r64_m64(e, .RDX, .R10, 0)
+		mov_r64_m64(e, .R8, .R10, 16)
+		mov_r64_imm64(e, .R11, u64(elem_size))
+		imul_r64_r64(e, .R8, .R11)
+		add_r64_r64(e, .R8, .RDX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(spread_temp))
+		cmp_r64_r64(e, .RAX, .R8)
+		emit_jcc(p, .AE, no_stage)
+		add_r64_r64(e, .RCX, .RAX)
+		cmp_r64_r64(e, .RCX, .RDX)
+		emit_jcc(p, .BE, no_stage)
+		// The source overlaps the destination allocation: copy it aside.
+		mov_m64_r64(e, .RBP, -i32(src_temp), .RAX)
+		mov_r64_m64(e, .RCX, .RBP, -i32(spread_bytes_temp))
+		emit_mmap_alloc(p, .RCX)
+		mov_m64_r64(e, .RBP, -i32(staged_temp), .RAX)
+		mov_m64_r64(e, .RBP, -i32(spread_temp), .RAX)
+		mov_r64_r64(e, .RCX, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(src_temp))
+		mov_r64_m64(e, .RDX, .RBP, -i32(spread_bytes_temp))
+		copy_loop_st := new_label(p)
+		copy_done_st := new_label(p)
+		bind_label(p, copy_loop_st)
+		test_r64_r64(e, .RDX, .RDX)
+		emit_jcc(p, .E, copy_done_st)
+		movzx_r32_m8(e, .R10, .RAX, 0)
+		mov_m8_r64(e, .RCX, 0, .R10)
+		add_r64_imm32(e, .RAX, 1)
+		add_r64_imm32(e, .RCX, 1)
+		sub_r64_imm32(e, .RDX, 1)
+		emit_jmp(p, copy_loop_st)
+		bind_label(p, copy_done_st)
+		bind_label(p, no_stage)
+		mov_r64_m64(e, .R9, .RBP, -i32(header_temp))
+		mov_r64_m64(e, .R8, .RBP, -i32(count_temp))
 	}
 	mov_r64_m64(e, .RCX, .R9, 8)
 	add_r64_r64(e, .RCX, .R8)
@@ -10466,6 +10486,17 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_r64_m64(e, .RAX, .RBP, -i32(partial_temp))
 	}
 	bind_label(p, append_done_label)
+	if is_spread {
+		// Release the staged copy, if one was made.
+		no_unmap := new_label(p)
+		mov_r64_m64(e, .RDI, .RBP, -i32(staged_temp))
+		test_r64_r64(e, .RDI, .RDI)
+		emit_jcc(p, .E, no_unmap)
+		mov_r64_m64(e, .RSI, .RBP, -i32(spread_bytes_temp))
+		mov_r32_imm32(e, .RAX, 11) // SYS_munmap
+		syscall(e)
+		bind_label(p, no_unmap)
+	}
 	return err_temp
 }
 

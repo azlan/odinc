@@ -3568,6 +3568,49 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run spread_append_staging 42 'package main
+import "core:os"
+rss_kb :: proc() -> int {
+	statm, err := os.read_entire_file("/proc/self/statm", context.temp_allocator)
+	if err != nil { return -1 }
+	pages := 0
+	for c in statm {
+		if c == (u8)(32) { break }
+		pages = pages * 10 + int(c - (u8)(48))
+	}
+	return pages * 4
+}
+main :: proc() -> int {
+	// Spread append from the destination itself: growth moves the buffer,
+	// the source must survive it.
+	d: [dynamic]u8
+	for i in 0 ..< 100 {
+		append(&d, u8(i))
+	}
+	append(&d, ..d[:])
+	if len(d) != 200 { return 1 }
+	for i in 0 ..< 100 {
+		if d[i] != d[100 + i] { return 2 }
+	}
+	delete(d)
+
+	// Spread append from another slice must not stage a copy per call:
+	// 300k one-byte appends used to mmap a page each, past 1 GiB of RSS.
+	start := rss_kb()
+	out: [dynamic]u8
+	src := make([]u8, 4)
+	defer delete(src)
+	n := 1
+	for i in 0 ..< 300_000 {
+		append(&out, ..src[:n])
+	}
+	grew := rss_kb() - start
+	if len(out) != 300_000 { return 3 }
+	delete(out)
+	if grew > 262_144 { return 4 }
+	return 42
+}'
+
 build_and_run generic_procedures 42 'package main
 twice :: proc(x: $T) -> $T { return identity(x) }
 identity :: proc(x: $T) -> $T { return x }
