@@ -33,13 +33,22 @@ SSA_State :: struct {
 	ready:      bool, // lower is initialized
 	planned:    bool, // proc_state is computed
 	proc_state: []SSA_Proc_State,
-	emitted:    int,
-	fell_back:  int,
-	vregs:      int,
-	spilled:    int,
-	in_regs:    int,
-	folds:      int,
-	coalesced:  int,
+	// optimized[i]: the IR pass pipeline already ran on procedure i. The
+	// lowered function is cached, so the passes must run exactly once.
+	optimized:   []bool,
+	verify_ir:   bool,
+	emitted:     int,
+	fell_back:   int,
+	vregs:       int,
+	spilled:     int,
+	in_regs:     int,
+	folds:       int,
+	coalesced:   int,
+	promoted:    int,
+	folded_const: int,
+	unified:     int,
+	eliminated:  int,
+	blocks_gone: int,
 }
 
 @(private)
@@ -49,6 +58,8 @@ ssa_state_init :: proc(m: ^Module_Builder) {
 	}
 	ir.lower_module_init(&m.ssa.lower, m.program)
 	m.ssa.proc_state = make([]SSA_Proc_State, len(m.program.procs))
+	m.ssa.optimized = make([]bool, len(m.program.procs))
+	m.ssa.verify_ir = os.get_env("ODINC_IR_VERIFY", context.temp_allocator) != ""
 	m.ssa.ready = true
 }
 
@@ -59,7 +70,30 @@ ssa_state_destroy :: proc(m: ^Module_Builder) {
 	}
 	ir.lower_module_destroy(&m.ssa.lower)
 	delete(m.ssa.proc_state)
+	delete(m.ssa.optimized)
 	m.ssa = SSA_State{}
+}
+
+// ssa_function lowers procedure `index` and applies the fixed IR pass pipeline
+// (mem2reg + simplification) exactly once. The pipeline is skipped with
+// -ssa-passes:off, which keeps the pre-pass IR available as a reference mode.
+@(private)
+ssa_function :: proc(m: ^Module_Builder, index: int) -> (fn: ^ir.Function, ok: bool, reason: string) {
+	fn, ok, reason = ir.lower_module_proc(&m.ssa.lower, index)
+	if !ok || m.ssa.optimized[index] {
+		return
+	}
+	m.ssa.optimized[index] = true
+	stats, pass_ok := ir.run_passes(fn, &m.program.types, m.ssa_passes, m.ssa.verify_ir)
+	m.ssa.promoted += stats.mem2reg_promoted
+	m.ssa.folded_const += stats.folded
+	m.ssa.unified += stats.unified
+	m.ssa.eliminated += stats.dce_removed
+	m.ssa.blocks_gone += stats.blocks_removed
+	if !pass_ok {
+		return nil, false, "IR passes produced invalid IR"
+	}
+	return
 }
 
 // ssa_plan decides once per module which procedures the SSA backend emits.
@@ -83,7 +117,7 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		delete(calls)
 	}
 	for i in 0 ..< n {
-		fn, lowered, _ := ir.lower_module_proc(&m.ssa.lower, i)
+		fn, lowered, _ := ssa_function(m, i)
 		if !lowered {
 			continue
 		}
@@ -126,7 +160,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		m.ssa.fell_back += 1
 		return false
 	}
-	fn, lowered, _ := ir.lower_module_proc(&m.ssa.lower, index)
+	fn, lowered, _ := ssa_function(m, index)
 	if !lowered {
 		m.ssa.fell_back += 1
 		return false

@@ -603,12 +603,13 @@ parse_ssa_stats :: proc(text: string) -> Ssa_Stats {
 // interpreted IR result. It needs ODINC_BIN (set by tests/run.sh) and is
 // skipped when running the package standalone.
 //
-// The same 26 cases are also built with -backend:ssa twice, once per register
-// allocator (linear scan and the all-spilled reference). Both must produce the
-// identical exit status, every case must be fully SSA-emitted (zero
-// fallbacks), and linear scan must actually allocate: across the corpus it
-// spills strictly fewer virtual registers than the all-spilled reference and
-// leaves values in registers (otherwise the comparison would be vacuous).
+// The same 26 cases are also built with -backend:ssa under three
+// configurations: linear scan with and without the M8.4 IR passes, and the
+// all-spilled reference allocator. All must produce the identical exit status,
+// every case must be fully SSA-emitted (zero fallbacks), the passes must
+// actually shrink allocation (fewer vregs than the pre-pass reference, never
+// more spills), and linear scan must spill strictly fewer vregs than the
+// all-spilled reference while keeping values in registers.
 @(test)
 test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 	odinc := os.get_env("ODINC_BIN", context.allocator)
@@ -626,9 +627,22 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 	}
 	defer delete(tmp_root)
 
-	total_spilled := [2]int{}
-	total_in_regs := [2]int{}
-	modes := []string{"linear", "spill"}
+	Config :: struct {
+		name:   string,
+		ra:     string,
+		passes: string,
+	}
+	configs := []Config{
+		{"linear-passes", "linear", "basic"},
+		{"linear-no-passes", "linear", "off"},
+		{"spill-passes", "spill", "basic"},
+	}
+	total_vregs := make([]int, len(configs))
+	total_spilled := make([]int, len(configs))
+	total_in_regs := make([]int, len(configs))
+	defer delete(total_vregs)
+	defer delete(total_spilled)
+	defer delete(total_in_regs)
 
 	for c in INTERP_CASES {
 		interp_exit, iok := interp_source(t, c.name, c.text)
@@ -665,19 +679,19 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 			continue
 		}
 		testing.expectf(t, u64(run_exit) == interp_exit & 0xff, "%s: direct emitter exit %d != interpreted %d", c.name, run_exit, interp_exit)
-		_ = run_out
-		_ = run_err
 		delete(run_out)
 		delete(run_err)
 
-		for mode, mi in modes {
-			ssa_bin := fmt.aprintf("%s/main_ssa_%s", dir, mode)
+		for cfg, ci in configs {
+			ssa_bin := fmt.aprintf("%s/main_ssa_%s", dir, cfg.name)
 			defer delete(ssa_bin)
-			ra_flag := fmt.aprintf("-ssa-regalloc:%s", mode)
-			ssa_exit, ssa_out, ssa_err, ssa_ok := run_command([]string{odinc, "build", src_path, "-o", ssa_bin, "-backend:ssa", ra_flag, "-show-timings", "-no-cache"})
-			delete(ra_flag)
+			ra_flag := fmt.aprintf("-ssa-regalloc:%s", cfg.ra)
+			defer delete(ra_flag)
+			pass_flag := fmt.aprintf("-ssa-passes:%s", cfg.passes)
+			defer delete(pass_flag)
+			ssa_exit, ssa_out, ssa_err, ssa_ok := run_command([]string{odinc, "build", src_path, "-o", ssa_bin, "-backend:ssa", ra_flag, pass_flag, "-show-timings", "-no-cache"})
 			if !ssa_ok || ssa_exit != 0 {
-				testing.expectf(t, false, "%s (%s): odinc build -backend:ssa failed (%d): %s", c.name, mode, ssa_exit, ssa_err)
+				testing.expectf(t, false, "%s (%s): odinc build -backend:ssa failed (%d): %s", c.name, cfg.name, ssa_exit, ssa_err)
 				delete(ssa_out)
 				delete(ssa_err)
 				continue
@@ -685,29 +699,32 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 			delete(ssa_out)
 			ssa_stats := parse_ssa_stats(string(ssa_err))
 			delete(ssa_err)
-			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure", c.name, mode)
-			testing.expectf(t, ssa_stats.fell_back == 0, "%s (%s): ssa backend fell back %d time(s)", c.name, mode, ssa_stats.fell_back)
-			total_spilled[mi] += ssa_stats.spilled
-			total_in_regs[mi] += ssa_stats.in_regs
+			testing.expectf(t, ssa_stats.emitted > 0, "%s (%s): ssa backend emitted no procedure", c.name, cfg.name)
+			testing.expectf(t, ssa_stats.fell_back == 0, "%s (%s): ssa backend fell back %d time(s)", c.name, cfg.name, ssa_stats.fell_back)
+			total_vregs[ci] += ssa_stats.vregs
+			total_spilled[ci] += ssa_stats.spilled
+			total_in_regs[ci] += ssa_stats.in_regs
 			ssa_run_exit, ssa_run_out, ssa_run_err, ssa_run_ok := run_command([]string{ssa_bin})
 			if !ssa_run_ok {
-				testing.expectf(t, false, "%s (%s): cannot run SSA-compiled binary", c.name, mode)
+				testing.expectf(t, false, "%s (%s): cannot run SSA-compiled binary", c.name, cfg.name)
 				continue
 			}
-			testing.expectf(t, ssa_run_exit == run_exit, "%s (%s): ssa backend exit %d != direct emitter exit %d", c.name, mode, ssa_run_exit, run_exit)
-			_ = ssa_run_out
-			_ = ssa_run_err
+			testing.expectf(t, ssa_run_exit == run_exit, "%s (%s): ssa backend exit %d != direct emitter exit %d", c.name, cfg.name, ssa_run_exit, run_exit)
 			delete(ssa_run_out)
 			delete(ssa_run_err)
 		}
 		_ = os.remove_all(dir)
 	}
 
+	linear_passes, linear_off, spill_passes := 0, 1, 2
+	// Passes must shrink the value count without increasing spills.
+	testing.expectf(t, total_vregs[linear_passes] < total_vregs[linear_off], "passes did not reduce vregs: %d with, %d without", total_vregs[linear_passes], total_vregs[linear_off])
+	testing.expectf(t, total_spilled[linear_passes] <= total_spilled[linear_off], "passes increased spills: %d with, %d without", total_spilled[linear_passes], total_spilled[linear_off])
 	// Non-vacuous allocation: the all-spilled reference spills every vreg;
 	// linear scan must spill strictly fewer and keep values in registers.
-	testing.expectf(t, total_spilled[1] > 0, "spill reference allocated nothing")
-	testing.expectf(t, total_spilled[0] < total_spilled[1], "linear scan spilled %d vreg(s), reference %d: no allocation improvement", total_spilled[0], total_spilled[1])
-	testing.expectf(t, total_in_regs[0] > 0, "linear scan kept no value in a register")
+	testing.expectf(t, total_spilled[spill_passes] > 0, "spill reference allocated nothing")
+	testing.expectf(t, total_spilled[linear_passes] < total_spilled[spill_passes], "linear scan spilled %d vreg(s), reference %d: no allocation improvement", total_spilled[linear_passes], total_spilled[spill_passes])
+	testing.expectf(t, total_in_regs[linear_passes] > 0, "linear scan kept no value in a register")
 }
 
 // index_of returns the byte offset of `needle` in `text`, or -1.

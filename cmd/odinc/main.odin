@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:sys/linux"
 import "../../src/driver"
+import ir "../../src/ir"
 import "core:strings"
 import "../../src/spike"
 import x64 "../../src/backend/x64"
@@ -48,9 +49,9 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
-	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill] [-parser:parser2]")
+	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off] [-parser:parser2]")
 	fmt.println("  odinc check <file.odin> [-show-timings]")
-	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill]")
+	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
 }
 
@@ -91,6 +92,31 @@ parse_regalloc :: proc(arg: string, mode: ^x64.Regalloc_Mode) -> bool {
 	return false
 }
 
+// parse_passes consumes "-ssa-passes:basic" / "-ssa-passes:off": the IR
+// optimization pipeline (mem2reg + simplification) or the pre-pass reference
+// mode used for differential testing.
+parse_passes :: proc(arg: string, mode: ^ir.Pass_Mode) -> bool {
+	if arg == "-ssa-passes:basic" {
+		mode^ = .Basic
+		return true
+	}
+	if arg == "-ssa-passes:off" {
+		mode^ = .Off
+		return true
+	}
+	return false
+}
+
+// default_passes lets the test runner disable the IR passes through the
+// environment (ODINC_SSA_PASSES=off); the CLI flag overrides it.
+default_passes :: proc() -> ir.Pass_Mode {
+	value, ok := os.lookup_env("ODINC_SSA_PASSES", context.allocator)
+	if ok && value == "off" {
+		return .Off
+	}
+	return .Basic
+}
+
 // default_regalloc lets the test runner choose the allocator through the
 // environment (ODINC_SSA_REGALLOC=spill); the CLI flag overrides it.
 default_regalloc :: proc() -> x64.Regalloc_Mode {
@@ -129,6 +155,7 @@ main :: proc() {
 		no_cache := false
 		backend := default_backend()
 		regalloc := default_regalloc()
+		passes := default_passes()
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -148,6 +175,8 @@ main :: proc() {
 			} else if parse_backend(arg, &backend) {
 				i += 1
 			} else if parse_regalloc(arg, &regalloc) {
+				i += 1
+			} else if parse_passes(arg, &passes) {
 				i += 1
 			} else if apply_parser_arg(arg) {
 				i += 1
@@ -175,7 +204,7 @@ main :: proc() {
 		}
 		defer delete(data)
 
-		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache, backend, regalloc) {
+		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache, backend, regalloc, passes) {
 			os.exit(1)
 		}
 
@@ -186,6 +215,7 @@ main :: proc() {
 		no_cache := false
 		backend := default_backend()
 		regalloc := default_regalloc()
+		passes := default_passes()
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -205,6 +235,8 @@ main :: proc() {
 			} else if parse_backend(arg, &backend) {
 				i += 1
 			} else if parse_regalloc(arg, &regalloc) {
+				i += 1
+			} else if parse_passes(arg, &passes) {
 				i += 1
 			} else if apply_parser_arg(arg) {
 				i += 1
@@ -230,7 +262,7 @@ main :: proc() {
 			os.exit(1)
 		}
 		defer delete(data)
-		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache, backend, regalloc) {
+		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache, backend, regalloc, passes) {
 			os.exit(1)
 		}
 		{

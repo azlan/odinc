@@ -15,6 +15,7 @@ import "../ast"
 import "../sema"
 import "../packages"
 import "../checked"
+import ir "../ir"
 import x64 "../backend/x64"
 import linker "../linker"
 
@@ -257,19 +258,19 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 }
 
 @(private)
-emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear) -> (image: []u8, ok: bool) {
-	return emit_and_link_impl(program, show_timings, nil, nil, context.allocator, nil, backend, regalloc)
+emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic) -> (image: []u8, ok: bool) {
+	return emit_and_link_impl(program, show_timings, nil, nil, context.allocator, nil, backend, regalloc, passes)
 }
 
 // emit_and_link_cached is the daemon variant: it may replay cached procedure
 // bytes for everything except `changed` (checked procedure indices) and
 // refreshes `cache` using `cache_alloc` for its storage.
 emit_and_link_cached :: proc(program: ^checked.Program, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats) -> (image: []u8, ok: bool) {
-	return emit_and_link_impl(program, false, cache, changed, cache_alloc, stats, .Direct, .Linear)
+	return emit_and_link_impl(program, false, cache, changed, cache_alloc, stats, .Direct, .Linear, .Basic)
 }
 
 @(private)
-emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats, backend: x64.Backend, regalloc: x64.Regalloc_Mode) -> (image: []u8, ok: bool) {
+emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats, backend: x64.Backend, regalloc: x64.Regalloc_Mode, passes: ir.Pass_Mode) -> (image: []u8, ok: bool) {
 	has_foreign := false
 	for &pd in program.procs {
 		if pd.is_foreign {
@@ -288,9 +289,10 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 
 	module: x64.Emitted_Module
 	if !has_foreign {
-		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats, backend, regalloc)
+		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats, backend, regalloc, passes)
 		if show_timings && backend == .SSA {
 			fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct, %d vreg(s), %d spilled, %d in register(s), %d folded reload(s), %d coalesced move(s)", module.ssa_procs, module.ssa_fallbacks, module.ssa_vregs, module.ssa_spilled, module.ssa_in_regs, module.ssa_folds, module.ssa_coalesced)
+			fmt.eprintfln("timings: ssa passes: %d alloca(s) promoted, %d const fold(s), %d copy/phi unified, %d inst(s) eliminated, %d block(s) removed", module.ssa_promoted, module.ssa_folded, module.ssa_unified, module.ssa_eliminated, module.ssa_blocks)
 		}
 		defer delete(module.text)
 		defer delete(module.rodata)
@@ -317,11 +319,12 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 			return nil, false
 		}
 		t_emit0 := time.tick_now()
-		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats, backend, regalloc)
+		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats, backend, regalloc, passes)
 		if show_timings {
 			fmt.eprintfln("timings: emit %.1f ms", time.duration_milliseconds(time.tick_diff(t_emit0, time.tick_now())))
 			if backend == .SSA {
 				fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct, %d vreg(s), %d spilled, %d in register(s), %d folded reload(s), %d coalesced move(s)", module.ssa_procs, module.ssa_fallbacks, module.ssa_vregs, module.ssa_spilled, module.ssa_in_regs, module.ssa_folds, module.ssa_coalesced)
+				fmt.eprintfln("timings: ssa passes: %d alloca(s) promoted, %d const fold(s), %d copy/phi unified, %d inst(s) eliminated, %d block(s) removed", module.ssa_promoted, module.ssa_folded, module.ssa_unified, module.ssa_eliminated, module.ssa_blocks)
 			}
 		}
 		defer delete(module.text)
@@ -384,7 +387,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
-compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear) -> bool {
+compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic) -> bool {
 	sema.set_test_mode(test_mode)
 	t_total0 := time.tick_now()
 	ar := arena.make()
@@ -411,6 +414,10 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			ra_flag := [1]u8{u8(regalloc) + 1}
 			packages.fingerprint_add_bytes(&cc.context_key, ra_flag[:])
 			packages.fingerprint_add_bytes(&cc.seed_fp, ra_flag[:])
+			// The IR pass mode changes emitted code too.
+			pass_flag := [1]u8{u8(passes) + 1}
+			packages.fingerprint_add_bytes(&cc.context_key, pass_flag[:])
+			packages.fingerprint_add_bytes(&cc.seed_fp, pass_flag[:])
 		}
 		if cache_fast_hit(&cc) {
 			if show_timings {
@@ -573,7 +580,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 
 	t_emit0 := time.tick_now()
-	image, emit_ok := emit_and_link(&program, show_timings, backend, regalloc)
+	image, emit_ok := emit_and_link(&program, show_timings, backend, regalloc, passes)
 	if !emit_ok {
 		return false
 	}

@@ -3,6 +3,7 @@ package x64
 import checked "../../checked"
 import types "../../types"
 import elf "../../object/elf"
+import ir "../../ir"
 import "base:runtime"
 
 // Incremental module emission. The daemon keeps the last Emitted_Module's
@@ -485,8 +486,8 @@ module_builder_reset :: proc(m: ^Module_Builder) {
 // allows replaying cached procedure bytes and only `changed` procedures need
 // re-emission. Any incompatibility falls back to a full emit. The cache is
 // refreshed on every successful call and allocated with `cache_alloc`.
-emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache: ^Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^Emit_Stats = nil, backend: Backend = .Direct, regalloc: Regalloc_Mode = .Linear) -> Emitted_Module {
-	m := Module_Builder{program = program, backend = backend, ssa_regalloc = regalloc}
+emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache: ^Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^Emit_Stats = nil, backend: Backend = .Direct, regalloc: Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic) -> Emitted_Module {
+	m := Module_Builder{program = program, backend = backend, ssa_regalloc = regalloc, ssa_passes = passes}
 	module_builder_init(&m)
 	defer module_builder_deinit(&m)
 	emitter_init(&m.e, 256)

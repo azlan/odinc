@@ -3,6 +3,7 @@ package x64
 import checked "../../checked"
 import types "../../types"
 import elf "../../object/elf"
+import ir "../../ir"
 
 // Direct x86-64 code generation for checked procedures. There is no MIR or SSA:
 // checked nodes emit instructions immediately. Expression temporaries and call
@@ -31,6 +32,13 @@ Emitted_Module :: struct {
 	ssa_in_regs:   int,
 	ssa_folds:     int,
 	ssa_coalesced: int,
+	// IR pass totals (M8.4): allocas promoted by mem2reg, constants folded,
+	// copies/phis unified, instructions removed by DCE, blocks removed.
+	ssa_promoted:   int,
+	ssa_folded:     int,
+	ssa_unified:    int,
+	ssa_eliminated: int,
+	ssa_blocks:     int,
 }
 
 @(private)
@@ -89,6 +97,7 @@ Module_Builder :: struct {
 	program: ^checked.Program,
 	backend: Backend,
 	ssa_regalloc: Regalloc_Mode,
+	ssa_passes:   ir.Pass_Mode,
 	ssa:     SSA_State,
 	call_fixups: [dynamic]Call_Fixup,
 	proc_value_fixups: [dynamic]Call_Fixup,
@@ -18791,5 +18800,10 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		ssa_in_regs = m.ssa.in_regs,
 		ssa_folds = m.ssa.folds,
 		ssa_coalesced = m.ssa.coalesced,
+		ssa_promoted = m.ssa.promoted,
+		ssa_folded = m.ssa.folded_const,
+		ssa_unified = m.ssa.unified,
+		ssa_eliminated = m.ssa.eliminated,
+		ssa_blocks = m.ssa.blocks_gone,
 	}
 }
