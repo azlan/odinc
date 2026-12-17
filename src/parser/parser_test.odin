@@ -370,10 +370,6 @@ main :: proc() {
 }`,
 		`package main
 main :: proc() {
-	p := Point{1, x = 2}
-}`,
-		`package main
-main :: proc() {
 	a := [2]int{x = 1, 2}
 }`,
 	}
@@ -903,11 +899,6 @@ test_parse_collection_for_failure_cases :: proc(t: ^testing.T) {
 	cases := []string{
 		`package main
 main :: proc() {
-	for i, v in 0..<3 {
-	}
-}`,
-		`package main
-main :: proc() {
 	for v in {
 	}
 }`,
@@ -921,4 +912,362 @@ main :: proc() {
 		diag.destroy(&diags)
 		source.file_destroy(&file)
 	}
+}
+
+// --- Regression tests for constructs the production parser used to reject or
+// crash on when parsing the official Odin corpus. ---
+
+@(test)
+test_parse_foreign_import_without_alias :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+foreign import "system:m"
+foreign import env "odin_env"
+`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.foreign_libs), 2)
+	testing.expect_value(t, f.foreign_libs[0].alias, "")
+	testing.expect_value(t, f.foreign_libs[0].spec, "system:m")
+	testing.expect_value(t, f.foreign_libs[1].alias, "env")
+}
+
+@(test)
+test_parse_asm_declarations :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+global_asm :: asm($K: i64) -> (r: u64) [r = %rax, #clobber %rax] { mov r, K }
+main :: proc() {
+	local_asm :: asm() -> ! [ #preserve %rbx ] { xor %eax, %eax }
+	_ = local_asm
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	// global_asm, main, then the nested local_asm appended at the end.
+	testing.expect_value(t, len(f.procs), 3)
+	testing.expect(t, f.procs[0].is_asm)
+	testing.expect(t, f.procs[2].is_asm)
+}
+
+@(test)
+test_parse_struct_poly_params_without_dollar :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+Wrapper :: struct(T: typeid) { value: T }
+Strings :: struct($s: [3]string) {}
+`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.structs), 2)
+	testing.expect_value(t, len(f.structs[0].poly_names), 1)
+	testing.expect_value(t, f.structs[0].poly_names[0], "T")
+	testing.expect_value(t, f.structs[0].poly_constraints[0], "typeid")
+	testing.expect_value(t, f.structs[1].poly_names[0], "s")
+}
+
+@(test)
+test_parse_bit_set_array_backing :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+E :: enum { A, B }
+Set :: bit_set[E; [4]u64]
+Ranged :: bit_set[5..<130; [3]u64]
+`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.bit_sets), 2)
+	testing.expect_value(t, f.bit_sets[0].type_expr.array_len, 256)
+}
+
+@(test)
+test_parse_simd_dynamic_length :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	a := #simd[?]i32{1, 2, 3, 4}
+	_ = a
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+}
+
+@(test)
+test_parse_range_loop_two_vars :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	for v, i in 2..<5 {
+		_ = v + i
+	}
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	block := f.procs[0].body[0]
+	testing.expect_value(t, block.kind, ast.Stmt_Kind.Block)
+	// [index counter, end bound, for loop]
+	testing.expect_value(t, len(block.body), 3)
+	testing.expect_value(t, block.body[0].kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect_value(t, block.body[0].name, "i")
+	loop := block.body[2]
+	testing.expect_value(t, loop.kind, ast.Stmt_Kind.For)
+	testing.expect_value(t, loop.init.name, "v")
+	testing.expect_value(t, loop.post.kind, ast.Stmt_Kind.Assign)
+	testing.expect_value(t, len(loop.post.lhs_list), 2)
+	testing.expect_value(t, len(loop.post.exprs), 2)
+}
+
+@(test)
+test_parse_prefix_star_deref :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	arr := [2]int{1, 2}
+	_ = **arr
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	expr := f.procs[0].body[1].expr
+	testing.expect_value(t, expr.kind, ast.Expr_Kind.Deref)
+	testing.expect_value(t, expr.left.kind, ast.Expr_Kind.Deref)
+}
+
+@(test)
+test_parse_defer_proc_literal :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	x := 0
+	defer proc(n: ^int) {
+		n^ += 1
+	}(&x)
+	_ = x
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, f.procs[0].body[1].kind, ast.Stmt_Kind.Defer)
+}
+
+@(test)
+test_parse_using_declaration :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	file.feature_using_stmt = true
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+Foo :: struct { a: int }
+main :: proc() {
+	using g := Foo{a = 7}
+	_ = a
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	stmt := f.procs[0].body[0]
+	testing.expect_value(t, stmt.kind, ast.Stmt_Kind.Var_Decl)
+	testing.expect(t, stmt.is_using)
+}
+
+@(test)
+test_parse_mixed_struct_literal_fields :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+Pair :: struct { x: int, y: int }
+M :: Pair{1, y = 2}
+`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	e := f.consts[0].expr
+	testing.expect_value(t, e.kind, ast.Expr_Kind.Struct_Literal)
+	testing.expect_value(t, len(e.args), 2)
+	testing.expect_value(t, e.arg_names[0], "")
+	testing.expect_value(t, e.arg_names[1], "y")
+}
+
+@(test)
+test_parse_compound_literal_after_call :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+Foo :: struct($n: int) { number: int }
+F :: Foo(4){number = 1}
+`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	e := f.consts[0].expr
+	// Const initializers parse through the type-first path, which builds an
+	// aggregate literal carrying the instantiated type.
+	testing.expect_value(t, e.type_expr.name, "Foo")
+	testing.expect_value(t, len(e.type_expr.type_args), 1)
+	testing.expect_value(t, len(e.args), 1)
+	testing.expect_value(t, len(e.key_exprs), 1)
+}
+
+@(test)
+test_parse_else_when :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+COND :: true
+main :: proc() {
+	if COND {
+	} else when !COND {
+	}
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	if_stmt := f.procs[0].body[0]
+	testing.expect_value(t, if_stmt.kind, ast.Stmt_Kind.If)
+	testing.expect_value(t, len(if_stmt.else_body), 1)
+	testing.expect_value(t, if_stmt.else_body[0].kind, ast.Stmt_Kind.When)
+}
+
+// The parser used to free a procedure type's parameter buffer twice: once on
+// the error path and again from destroy_file.
+@(test)
+test_parse_proc_type_error_teardown :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	r: proc(x: int) -> (y: )
+	_ = r
+}`, &diags)
+	testing.expect(t, f == nil)
+	testing.expect(t, len(diags.items) > 0)
+}
+
+// #directory used to register its bytes both on the expression node and in the
+// file's owned_bytes list, so tearing the AST down freed them twice.
+@(test)
+test_destroy_file_directive_bytes_once :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+DIR :: #directory
+A :: "a" + "b"
+B :: "c" + "d"
+`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	ast.destroy_file(f)
+}
+
+// Constant expressions live in the parser's expression chunks; destroy_file
+// must free them before the chunks they point into.
+@(test)
+test_destroy_file_const_exprs_before_chunks :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+A :: "x" + "y"
+B :: "z" + "w"
+C :: A + B
+G: string = A
+E :: enum { M = 1, N = 2 }
+`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	ast.destroy_file(f)
 }

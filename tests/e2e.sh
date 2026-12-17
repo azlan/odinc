@@ -2416,9 +2416,9 @@ expect_reject keyed_duplicate_field "duplicate field" 'package main
 P :: struct { x: int }
 main :: proc() { p := P{x = 1, x = 2} }'
 
-expect_reject keyed_mixed_rejected "cannot mix keyed and positional" 'package main
+expect_reject keyed_then_positional_rejected "cannot mix keyed and positional" 'package main
 P :: struct { x, y: int }
-main :: proc() { p := P{1, y = 2} }'
+main :: proc() { p := P{x = 1, 2} }'
 
 build_and_run string_ordered_comparisons 42 'package main
 LT :: "ab" < "abc"
@@ -7544,6 +7544,114 @@ else
 	cat "$TMP/inc10.err" >&2
 	fail=$((fail + 1))
 fi
+
+# Parser robustness: constructs the production parser used to reject or crash
+# on (see docs/parser_corpus_robustness.md). Each case must compile and run.
+build_and_run range_two_vars 93 'package main
+main :: proc() -> int {
+	sum := 0
+	for v, i in 2..<5 {
+		sum += v * 10 + i
+	}
+	return sum
+}'
+
+build_and_run bitset_array_backing 5 'package main
+E :: enum { A, B, C }
+Set :: bit_set[E; [4]u64]
+main :: proc() -> int {
+	s: Set
+	s += {.A, .C}
+	return (int(.A in s) << 2) | (int(.B in s) << 1) | int(.C in s)
+}'
+
+build_and_run compound_literal_after_call 1 'package main
+Foo :: struct($n: int) { number: int }
+main :: proc() -> int {
+	f := Foo(4){number = 1}
+	return f.number
+}'
+
+build_and_run mixed_struct_literal 3 'package main
+Inner :: struct { a, b: int }
+Pair :: struct { x: int, using inner: Inner }
+main :: proc() -> int {
+	p := Pair{1, b = 2}
+	return p.x + p.b
+}'
+
+build_and_run using_declaration 7 'package main
+#+feature using-stmt
+Foo :: struct { a: int }
+main :: proc() -> int {
+	using g := Foo{a = 7}
+	return a
+}'
+
+build_and_run defer_proc_literal 7 'package main
+main :: proc() -> int {
+	total := 0
+	{
+		defer proc(n: ^int) {
+			n^ += 6
+		}(&total)
+		total += 1
+	}
+	return total
+}'
+
+build_and_run else_when 1 'package main
+COND :: true
+main :: proc() -> int {
+	if COND {
+		return 1
+	} else when !COND {
+		return 2
+	}
+	return 3
+}'
+
+build_and_run struct_poly_no_dollar 3 'package main
+Wrapper :: struct(T: typeid) { value: T }
+main :: proc() -> int {
+	w := Wrapper(int){value = 3}
+	return w.value
+}'
+
+build_and_run prefix_star_deref 5 'package main
+main :: proc() -> int {
+	inner := 5
+	p := &inner
+	q := &p
+	return **q
+}'
+
+build_and_run directory_const 1 'package main
+DIR :: #directory
+A :: "a" + "b"
+B :: "c" + "d"
+main :: proc() -> int {
+	if DIR == "" || A == "" || B == "" {
+		return 0
+	}
+	return 1
+}'
+
+build_and_run foreign_import_no_alias 0 'package main
+foreign import "system:m"
+main :: proc() -> int { return 0 }'
+
+build_and_run asm_local_proc 42 'package main
+main :: proc() -> int {
+	big :: asm() -> (r: u64) { mov r, 42; }
+	return int(big())
+}'
+
+build_and_run simd_dynamic_len 1 'package main
+main :: proc() -> int {
+	a := #simd[?]i32{1, 2, 3, 4}
+	return int(a.x)
+}'
 
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
