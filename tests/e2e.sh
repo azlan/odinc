@@ -6674,6 +6674,108 @@ main :: proc() {
 	fmt.println(q2.w, q2.x, q2.y, q2.z, abs(q2))
 }'
 
+# Regression: a negated integer literal is still an untyped literal when the
+# other operand of a complex expression is an imaginary literal.
+build_and_run_output complex_negative_int_plus_imaginary 0 '-5+6i -5-6i -5+6i' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	fmt.println(complex128(-5 + 6i), complex128(-5 + -6i), complex128(-5.0 + 6i))
+}'
+
+# Regression: scalar literals coerce to quaternions (real component only),
+# including as a ternary branch.
+build_and_run_output quaternion_scalar_literal_coercion 0 $'0+0i+0j+0k 1+0i+0j+0k 2+0i+0j+0k\n0+0i+0j+0k 2+0i+0j+0k' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	q0: quaternion128 = 0
+	q1: quaternion128 = 1
+	q2: quaternion128 = 2
+	fmt.println(q0, q1, q2)
+	t1 := 0 if true else q2
+	t2 := 0 if false else q2
+	fmt.println(t1, t2)
+}'
+
+# Regression: the quaternion `xyz` field (the imaginary part as [3]E) reads,
+# writes, and works through a pointer.
+build_and_run_output quaternion_xyz_field 0 $'[2, 3, 4] [3]f32\n[2, 3, 4]\n1+7i+8j+9k' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	q: quaternion128 = quaternion(w=1, x=2, y=3, z=4)
+	fmt.println(q.xyz, typeid_of(type_of(q.xyz)))
+	p := &q
+	fmt.println(p.xyz)
+	q.xyz = {7, 8, 9}
+	fmt.println(q)
+}'
+
+# Regression: f16 quaternion arithmetic must not lose the operand bases to
+# the f16<->f32 conversion helpers.
+build_and_run_output quaternion_f16_arithmetic 0 $'add 2+3i-1j+2k\nsub 1+1i-5j+6k\nmul 12.75+0.5i+9.5j+6k\ndiv -1.216+0.1621i-1.352j-0.2162k\nsmul 3+4i-6j+8k\nmuls 3+4i-6j+8k' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	a := quaternion64(quaternion(w=1.5, x=2, y=-3, z=4))
+	b := quaternion64(quaternion(w=0.5, x=1, y=2, z=-2))
+	fmt.println("add", a + b)
+	fmt.println("sub", a - b)
+	fmt.println("mul", a * b)
+	fmt.println("div", a / b)
+	fmt.println("smul", 2 * a)
+	fmt.println("muls", a * 2)
+}'
+
+# Regression: aggregate equality compares float fields with IEEE semantics
+# (NaN != NaN, -0.0 == 0.0), not bitwise.
+build_and_run_output aggregate_float_equality_ieee 0 $'false true\ntrue\ntrue\ntrue' 'package main
+
+import "core:fmt"
+import "core:math"
+
+S :: struct { x: f32, y: int }
+
+main :: proc() {
+	n := math.nan_f32()
+	a := [2]f32{n, 1}
+	b := [2]f32{n, 1}
+	fmt.println(a == b, a != b)
+	m1 := matrix[1, 1]f32{-0.0}
+	m2 := matrix[1, 1]f32{0.0}
+	fmt.println(m1 == m2)
+	s1 := S{-0.0, 1}
+	s2 := S{0.0, 1}
+	fmt.println(s1 == s2)
+	h1 := [2]f16{-0.0, 1}
+	h2 := [2]f16{0.0, 1}
+	fmt.println(h1 == h2)
+}'
+
+# Regression: linalg quaternion/vector helpers rely on `q.xyz` and on the
+# `cross` proc group resolving with quaternion and [3]E operands.
+build_and_run_output linalg_quaternion_vector_ops 0 $'true true\n2+0i+0j+0k' 'package main
+
+import "core:fmt"
+import "core:math/linalg"
+
+main :: proc() {
+	fwd := linalg.Vector3f64{1, 0, 0}
+	up := linalg.Vector3f64{0, 1, 0}
+	q := linalg.quaternion_from_forward_and_up(fwd, up)
+	v := linalg.quaternion_mul_vector3(q, linalg.Vector3f64{0, 0, -1})
+	u := linalg.quaternion_mul_vector3(q, linalg.Vector3f64{0, 1, 0})
+	fmt.println(linalg.dot(v, fwd) > 0.999999, linalg.dot(u, up) > 0.999999)
+	q1 := quaternion128(1)
+	q2 := quaternion128(2)
+	fmt.println(linalg.cross(q1, q2))
+}'
+
 build_and_run_output complex_abs_scales_to_avoid_overflow 0 'true true 5' 'package main
 
 import "core:fmt"
