@@ -7348,8 +7348,15 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		return true
 	}
 	if te.kind == .Named && len(te.type_args) > 0 {
+		// A distinct type over a generic instance (e.g. Fixed16_16 = distinct
+		// Fixed(i32, 16)) satisfies the constraint of its base instance; the
+		// poly names bind from the base instance's arguments.
+		at_base_gi := at
+		for types.is_distinct(&c.program.types, at_base_gi) {
+			at_base_gi = types.elem_of(&c.program.types, at_base_gi)
+		}
 		for &inst in c.program.types.generic_insts {
-			if (inst.name == te.name || same_base_name(inst.name, te.name)) && inst.id == at {
+			if (inst.name == te.name || same_base_name(inst.name, te.name)) && (inst.id == at || inst.id == at_base_gi) {
 				// The constraint may supply only a prefix of the type's
 				// parameters (e.g. Chan($T) for Chan($T, $D = .Both)).
 				for b, bi in inst.bounds {
@@ -19524,20 +19531,67 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 						}
 					}
+					// Pre-bind typeid-valued polymorphic params from their
+					// arguments so parameter types that use them can resolve to a
+					// concrete expected type (e.g. []Case(B) for
+					// `check(t, i8, 4, {...})`).
+					pre_names: [dynamic]string
+					pre_ids: [dynamic]types.ID
+					defer delete(pre_names)
+					defer delete(pre_ids)
+					for pi_pb in 0 ..< len(tmpl.decl.params) {
+						param_pb := tmpl.decl.params[pi_pb]
+						if len(param_pb.name) == 0 || param_pb.name[0] != '$' || param_pb.type_expr == nil || param_pb.type_expr.kind != .Named || param_pb.type_expr.name != "typeid" {
+							continue
+						}
+						arg_pb := -1
+						for ai_pb in 0 ..< len(e.args) {
+							if poa_gt[ai_pb] == pi_pb { arg_pb = ai_pb; break }
+						}
+						if arg_pb < 0 || arg_pb >= len(e.args) { continue }
+						scratch_pb: diag.List
+						if tid_pb, ok_pb := resolve_type_arg(&c.program.types, e.args[arg_pb], &scratch_pb, "typeid argument"); ok_pb {
+							append(&pre_names, param_pb.name[1:])
+							append(&pre_ids, tid_pb)
+						}
+						diag.destroy(&scratch_pb)
+					}
 					for ai_gt2 in 0 ..< len(e.args) {
 						pi_e := poa_gt[ai_gt2]
 						if pi_e < 0 || pi_e >= len(tmpl.decl.params) { continue }
 						param_e := tmpl.decl.params[pi_e]
 						if param_e.type_expr == nil && param_e.default_expr == nil { continue }
 						is_conc_e := param_e.type_expr == nil || !type_expr_uses_poly(param_e.type_expr, tmpl.poly_names[:])
-						if is_conc_e {
+						pre_ok_e := false
+						if !is_conc_e && param_e.type_expr != nil && len(pre_names) > 0 {
+							pre_ok_e = true
+							for pn_e in tmpl.poly_names {
+								if type_expr_uses_poly(param_e.type_expr, []string{pn_e}) {
+									found_pe := false
+									for pre_n in pre_names {
+										if pre_n == pn_e { found_pe = true; break }
+									}
+									if !found_pe { pre_ok_e = false; break }
+								}
+							}
+						}
+						if is_conc_e || pre_ok_e {
 							if param_e.type_expr != nil {
+								saved_sn_pb := len(c.program.types.subst_names)
+								saved_si_pb := len(c.program.types.subst_ids)
+								if pre_ok_e {
+									for pre_n, pre_i2 in pre_names {
+										types.push_subst(&c.program.types, pre_n, pre_ids[pre_i2])
+									}
+								}
 								scratch_e: diag.List
 								if rid_e, rid_e_ok := resolve_type_expr(&c.program.types, param_e.type_expr, &scratch_e, "parameter type"); rid_e_ok {
 									arg_expected_gt[ai_gt2] = rid_e
 								} else if strings.contains(e.name, "dial_poly") {
 								}
 								diag.destroy(&scratch_e)
+								resize(&c.program.types.subst_names, saved_sn_pb)
+								resize(&c.program.types.subst_ids, saved_si_pb)
 							} else {
 								def_ce_e := check_expr(c, param_e.default_expr, false)
 								if def_ce_e != nil && def_ce_e.type != types.INVALID {
