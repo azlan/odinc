@@ -7777,6 +7777,11 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	tt := &p.m.program.types
 	src := types.kind_of(tt, expr.left.type)
 	dst := types.kind_of(tt, expr.type)
+	// Procedure values (including distinct proc types) have the same
+	// representation; conversions between them are no-ops.
+	if src == .Procedure && dst == .Procedure {
+		return
+	}
 	if dst == .Union && expr.left.kind == .Nil_Literal && (expr.left.type == types.INVALID || expr.left.type == expr.type) {
 		udata := types.union_data(tt, expr.type)
 		temp_off := alloc_temp(p, udata.size)

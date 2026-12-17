@@ -7605,8 +7605,21 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	cp.has_context = !decl.contextless
 	sig_ok := true
 	for &param in decl.params {
-		if len(param.name) > 0 && param.name[0] == '$' {
-			continue
+		is_dollar_param := len(param.name) > 0 && param.name[0] == '$'
+		if is_dollar_param {
+			// A proc-typed $param whose argument was a runtime value (not a
+			// compile-time proc name) stays as a runtime parameter.
+			keep_runtime := false
+			if param.type_expr != nil && param.type_expr.kind == .Procedure {
+				consumed := false
+				for sb_k in string_bounds_in {
+					if sb_k.name == param.name { consumed = true; break }
+				}
+				keep_runtime = !consumed
+			}
+			if !keep_runtime {
+				continue
+			}
 		}
 		pt: types.ID = types.INVALID
 		pt_ok := true
@@ -7632,7 +7645,11 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			cp.variadic_index = len(cp.locals)
 			pt = types.add_slice(tt, pt)
 		}
-		append(&cp.locals, checked.Local{name = param.name, type = pt, pos = param.name_pos, any_int = param.any_int})
+		local_name := param.name
+		if is_dollar_param {
+			local_name = param.name[1:]
+		}
+		append(&cp.locals, checked.Local{name = local_name, type = pt, pos = param.name_pos, any_int = param.any_int})
 	}
 	cp.param_count = len(cp.locals)
 	if len(decl.returns) > 0 {
@@ -18664,19 +18681,20 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									break
 								}
 							}
-							raw_pc := sorted_raw_args[arg_cursor]
-							proc_name_pc := raw_pc.name
-							if aval_pc.kind == .Proc_Value && aval_pc.callee >= 0 && aval_pc.callee < len(c.program.procs) {
-								proc_name_pc = c.program.procs[aval_pc.callee].name
-							}
-							if proc_name_pc != "" {
-								sb_exists_pc := false
-								for sb_pc in string_bounds { if sb_pc.name == param.name { sb_exists_pc = true } }
-								if !sb_exists_pc {
-									append(&string_bounds, String_Bound{name = param.name, value = proc_name_pc})
+							if aval_pc.kind == .Proc_Value {
+								proc_name_pc := sorted_raw_args[arg_cursor].name
+								if aval_pc.callee >= 0 && aval_pc.callee < len(c.program.procs) {
+									proc_name_pc = c.program.procs[aval_pc.callee].name
 								}
+								if proc_name_pc != "" {
+									sb_exists_pc := false
+									for sb_pc in string_bounds { if sb_pc.name == param.name { sb_exists_pc = true } }
+									if !sb_exists_pc {
+										append(&string_bounds, String_Bound{name = param.name, value = proc_name_pc})
+									}
+								}
+								append(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							}
-							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
 							continue
 						}
