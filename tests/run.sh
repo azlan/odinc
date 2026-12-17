@@ -105,5 +105,26 @@ if [[ "$STATUS" -ne 9 ]]; then
 	echo "cache test: stale cache after edit, got exit $STATUS" >&2
 	exit 1
 fi
+if [[ -n "${ODIN_ROOT:-}" ]]; then
+	echo "== package interface store =="
+	IFACE_CACHE="$CACHE_TMP/iface-cache"
+	mkdir -p "$IFACE_CACHE"
+	cat > "$CACHE_TMP/imp.odin" <<'EOF2'
+package main
+import "core:encoding/hex"
+main :: proc() -> int {
+	b, _ := hex.decode_sequence("41")
+	return int(b)
+}
+EOF2
+	for run in 1 2; do
+		env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_CACHE" ODINC_INTERFACE_CACHE=1 "$ROOT/bin/odinc" check "$CACHE_TMP/imp.odin"
+	done
+	if ! find "$IFACE_CACHE/iface" -name '*.bin' 2>/dev/null | grep -q .; then
+		echo "interface cache test: store is empty" >&2
+		exit 1
+	fi
+	echo "interface cache: ok"
+fi
 rm -rf "$CACHE_TMP"
 echo "cache: ok"

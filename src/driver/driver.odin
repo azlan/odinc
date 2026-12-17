@@ -209,6 +209,20 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 		return false
 	}
 
+	// Package interfaces (off by default). Interfaces are pure cache: a miss
+	// or any inconsistency leaves the normal path in charge.
+	interfaces_on := cache_on && interface_cache_enabled()
+	iface_load: Interface_Load
+	iface_ptr: ^sema.Package_Interfaces
+	if interfaces_on {
+		iface_keys := interface_keys(&loaded, compiler_fingerprint())
+		iface_load = interface_load(iface_keys)
+		iface_ptr = &iface_load.interfaces
+	}
+	defer if interfaces_on {
+		interface_load_destroy(&iface_load)
+	}
+
 	validated_stdlib := make(map[string]bool)
 	defer delete(validated_stdlib)
 	checked_stdlib := make([dynamic]string)
@@ -247,7 +261,14 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	if cache_on && !validation_loaded {
 		skip_stdlib_bodies = false
 	}
-	program, checked_ok := sema.check(ast_file, &diags, true, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib)
+
+	program, checked_ok := sema.check(ast_file, &diags, true, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib, iface_ptr)
+	if interfaces_on && checked_ok {
+		saved := interface_save(iface_load.keys, &program)
+		if show_timings {
+			fmt.eprintfln("timings: interface cache %d hit, %d saved", iface_load.hits, saved)
+		}
+	}
 	if !checked_ok {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
