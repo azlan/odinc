@@ -29259,6 +29259,10 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		c.loop_depth = 0
 		c.break_depth = 0
 		c.ok = true
+		c.expected_type = types.INVALID
+		if c.const_env != nil {
+			c.const_env.expected_type = types.INVALID
+		}
 		delete(c.scopes.entries)
 		delete(c.scopes.marks)
 		delete(c.scopes.usings)
@@ -29342,4 +29346,81 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 	delete(c.scopes.using_marks)
 	s.const_env.diags = nil
 	return all_ok
+}
+
+@(private)
+invalidate_const_name_entries_int :: proc(m: ^map[string]int, names: map[string]bool) {
+	if m == nil || len(m^) == 0 {
+		return
+	}
+	doomed := make([dynamic]string, 0, 8)
+	defer delete(doomed)
+	for k in m^ {
+		if names[base_name_after_last_dollar(k)] {
+			append(&doomed, k)
+		}
+	}
+	for k in doomed {
+		delete_key(m, k)
+	}
+}
+
+@(private)
+invalidate_const_name_entries_string :: proc(m: ^map[string]string, names: map[string]bool) {
+	if m == nil || len(m^) == 0 {
+		return
+	}
+	doomed := make([dynamic]string, 0, 8)
+	defer delete(doomed)
+	for k in m^ {
+		if names[base_name_after_last_dollar(k)] {
+			append(&doomed, k)
+		}
+	}
+	for k in doomed {
+		delete_key(m, k)
+	}
+}
+
+// Applies edited constant declarations to a live session and drops every cache
+// derived from their values. `new_consts` is the session's leading main-file
+// constant list after the edit; `affected` indexes declarations whose cached
+// resolution (or a dependent's) must be recomputed. Returns false when the edit
+// would leave a stale type alias behind, in which case the caller must fall
+// back to a full rebuild.
+apply_session_const_edits :: proc(s: ^Session, new_consts: []ast.Const_Decl, affected: []int) -> bool {
+	if s == nil || s.file == nil || len(affected) == 0 || len(new_consts) > len(s.file.consts) {
+		return false
+	}
+	names := make(map[string]bool, len(affected) * 2)
+	defer delete(names)
+	for idx in affected {
+		if idx < 0 || idx >= len(new_consts) {
+			return false
+		}
+		names[new_consts[idx].name] = true
+	}
+	// A constant registered as a type alias caches its type ID in the type
+	// table; there is no safe way to replace that entry in place.
+	for name in names {
+		if _, is_alias := types.lookup_alias(&s.program.types, name); is_alias {
+			return false
+		}
+	}
+	// Update declarations in place: Const_Env entries point at these slots.
+	copy(s.file.consts[:len(new_consts)], new_consts)
+	for idx in affected {
+		entry := &s.const_env.entries[idx]
+		entry.state = .Unresolved
+		entry.value = {}
+		entry.fail_count = 0
+		entry.when_checked = false
+		entry.when_active = false
+	}
+	invalidate_const_name_entries_int(&s.program.types.array_len_consts, names)
+	invalidate_const_name_entries_int(&s.program.types.const_array_lens, names)
+	invalidate_const_name_entries_string(&s.program.types.string_consts, names)
+	s.const_env.expected_type = types.INVALID
+	eval_array_len_consts(s.file, &s.program.types)
+	return true
 }
