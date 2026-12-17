@@ -620,3 +620,104 @@ Remaining: template AST retention/specialization, dependence-only (not
 closure) interface bodies, an emission/package object cache so `build` can
 benefit, and retiring the validation stamp for `check` once the payload covers
 the remaining phases.
+
+## 15. S6: skipping read/scan/parse for interface-covered packages
+
+The store used to save only sema work: `load_program` read, scanned and parsed
+every package file before the driver could consult an interface. This slice
+moves the decision into discovery.
+
+### 15.1 What was built
+
+- **Per-package manifest** (`src/driver/interface_cache.odin`). Beside each
+  content-addressed blob, one file per resolved package path holds: compiler
+  fingerprint, flattened package index, package path/name, content
+  fingerprint, `needs_runtime`, direct imports (alias + resolved path/dir, in
+  discovery order), the full symbol table (original/scoped key -> flattened
+  name) and the candidate `.odin` file list with `statx` metadata. Validation
+  is the whole-program cache's trust model: magic/version/index/compiler
+  check, exact file-list match, one `statx` per file compared on
+  size/mtime/ctime/inode. A changed, added or removed file invalidates the
+  entry; nothing is re-hashed.
+- **Discovery/parse split** (`src/packages/packages.odin`). `discover_import`
+  now resolves the package and hands it to `discover_resolved_target`, which
+  asks an optional `Package_Pruner` before preparing files. On a manifest hit
+  the package is registered with the stored fingerprint, symbol table and
+  direct imports (recursively discovered in the stored order, which
+  reproduces the same flattened indices); its files are never opened. The
+  parse pool simply gets no jobs for it.
+- **Checker synthesis** (`src/sema/interface_decls.odin`). For a package
+  without AST, `synthesize_interface_ast` appends declaration shells (procs
+  with parameter counts and flags, globals, constants, alias names) so the
+  existing interface skip paths consume them exactly like parsed
+  declarations. Checked signatures, types and values still come from the
+  interface payload.
+- **Skippability gate.** `interface_skippable_packages` only allows a
+  package whose checker state is fully reconstructible: no generic
+  templates, no proc groups, no default parameter expressions, no asm
+  register maps, every global and constant covered (aliases via the alias
+  map), no generic struct/union/SIMD `when` declarations.
+  `checked.Program.iface_skippable` carries the result; the driver writes a
+  manifest only for those packages.
+- **Retry fallback** (`src/driver/driver.odin`). `check_file` now makes one
+  optimistic attempt and, when a pruned package's blob is missing or the
+  check fails/abandons an interface, re-parses the main file and runs a
+  second attempt with all packages parsed. Correctness never depends on the
+  manifest. The validation stamp is keyed on per-package identity instead of
+  the raw import fingerprint so pruned and parsed runs share it.
+
+### 15.2 Measured result
+
+bst check (`ODINC_INTERFACE_CACHE=1`), 8 interleaved rounds on a machine at
+load average ~10-30, best/median of total ms:
+
+| configuration | best | median |
+| --- | ---: | ---: |
+| store off | 191.8 | 208.8 |
+| store on, pruning | 199.8 | 231.4 |
+| store on, no manifests | 190.8 | 225.2 |
+
+The prune is not a measurable win on bst: only `core:sys/valgrind` and
+`core:c` satisfy the skippability gate (about 126 KB of source), which is
+roughly 1 ms of parse work, while the interface import itself costs 20-40 ms.
+The earlier documented 5-6% sema win is also inside this machine's noise.
+There is no regression (the default path is unchanged and the store stays off
+by default), but the parse-skip payoff requires covering more packages.
+
+Why coverage is low: on bst's 26 imported packages, ~20 have generic procs,
+~20 have default parameters and ~14 have proc groups, and the interface
+carries only the reachable specializations, not generic templates. A package
+with any generic template is conservatively excluded.
+
+### 15.3 Evidence
+
+- `tools/export_diff` differential: OK for `core:encoding/hex` (538 types, 2
+  procs, 2 globals, 2 consts) and `core:fmt` (1732 types, 80 procs, 5 globals,
+  8 consts) - unchanged by this slice.
+- Checked-program dump (`ODINC_DUMP_PROGRAM`) comparison on bst: pruning vs
+  no pruning is byte-identical (2803 canonical type/proc/global lines each).
+- Retry: deleting a pruned package's blob, or editing main to call a
+  previously unreachable procedure of an unchanged package, re-runs the check
+  with full parsing and succeeds.
+- Invalidation: adding a file to a pruned package makes the manifest reject
+  and the file is parsed (its syntax error is reported).
+- Full suite: unit tests as before (the known `test_check_variadic_errors`
+  failure), e2e 510/511 with only the load-flaky bst 150 ms gate failing.
+
+### 15.4 Remaining work
+
+1. **Generic templates** are the blocker. The interface needs either
+   serialized template AST (or retained source for lazy re-parse) or a
+   portable hash-keyed instantiation cache (template identity + bounds as
+   canonical type keys), so the same-program case resolves existing
+   specializations without the template.
+2. **Default parameter expressions**: carry their evaluated constant value
+   (or AST text) and teach the call site to use it instead of `check_expr`.
+3. **Proc groups**: a group payload (name, member names) plus group shells.
+4. **Per-package retry** instead of the all-or-nothing second attempt, so one
+   insufficient package does not throw away every other package's skip.
+5. **Per-file pruning**: a package could parse only the files containing
+   unsupported declarations; the interface already tolerates parsed and
+   skipped declarations side by side.
+6. Manifest pruning/trimming and a compiler-fingerprint sweep, like the
+   whole-program cache.
