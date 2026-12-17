@@ -40,9 +40,13 @@ Key_Memo :: struct {
 
 @(private)
 is_generated_type_name :: proc(name: string) -> bool {
+	// Called once per named type per key memo, so reject the common case
+	// with a few character tests before paying for a prefix compare.
+	if len(name) < 12 || name[0] != 'a' || name[1] != 'n' || name[2] != 'o' || name[3] != 'n' || name[4] != '_' {
+		return name == "map_entry"
+	}
 	return strings.has_prefix(name, "anon_struct_") ||
-	       strings.has_prefix(name, "anon_enum_") ||
-	       name == "map_entry"
+	       strings.has_prefix(name, "anon_enum_")
 }
 
 @(private)
