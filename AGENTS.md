@@ -61,14 +61,15 @@ arena allocation and slices over hash maps in hot paths, deterministic output.
 ## Current status (agent-maintained snapshot)
 
 - Direct x86-64 emitter, built-in static/dynamic linkers, whole-program cache, incremental daemon with per-proc recheck AND per-proc emission replay, and self-hosted stage builds working. Self-host fixed point = byte-identical stage1/stage2.
-- E2E suite green (465 cases). Differential stdlib suites oracle-matching: strings, csv, hex, base32, asn1(42), base64(41), varint, endian, entity(14), pem(21), hash, time, thread, sync, os, mem (69, matching), reflect, fmt, net, path/filepath, text/regex, text/scanner, testing, math(86), nbio(63), diff(83), http/server(80), odin(20), simd(4), flags(74), terminal/ansi(2), c/libc(4), archive/tar, archive/sevenz, json, ini, strconv, bytes, sort, uuid (oracle SIGILLs), crypto (oracle timeout), unicode.
-- core:slice: combined test file builds and runs PASSED 18/18, but takes ~5 min vs harness 240 s timeout - sema throughput is the blocker. Production parser corpus: 77 crashes / 33 rejects (harness per-file isolation).
-- Open bugs: compress gets SIGKILLed (memory; oracle also times out), encoding/hxa (missing upstream asset), encoding/xml (both binaries segfault). archive/zip now matches the oracle (shared test_corpus failures) after the spread-append staging fix.
-- Parser2 (experimental port of the official parser, `src/parser2`): 100% accept rate on the official corpus (2490/2490 oracle-accepted), 0 crashes; not wired into the pipeline. Differential harness: `tools/parser2_diff.sh`.
-- Incremental: daemon edit-rebuild verified (hello edit: 400 replayed / 1 emitted, server ~15 ms). Top-level const edits still fall back to a full rebuild.
+- E2E suite green (474 cases; the bst timing gate is load-flaky on shared machines). Differential stdlib suites oracle-matching: strings, csv, hex, base32, asn1(42), base64(41), varint, endian, entity(14), pem(21), hash, time, thread, sync, os, mem (69), reflect, fmt, net, path/filepath, text/regex, text/scanner, testing, math(86), nbio(63), diff(83), http/server(80), odin(20), simd(4), flags(74), terminal/ansi(2), c/libc(4), archive/tar, archive/sevenz, archive/zip, slice, json, ini, strconv, bytes, sort, uuid (oracle SIGILLs), crypto (oracle timeout), unicode, cbor(82), container(25).
+- core:slice PASSES the official suite within the harness timeout after the sema lookup-indexing work: check ~195 s -> ~46 s, full build ~62 s (was ~5 min).
+- Open bugs: compress (heap corruption `free(): invalid pointer` found; being isolated), encoding/hxa (missing upstream asset), encoding/xml (both binaries segfault identically).
+- Parser2 (experimental port of the official parser, `src/parser2`): 100% accept rate on the official corpus (2498/2498 oracle-accepted), 0 crashes, ~1.8-2x the production parser; not wired into the pipeline. Differential harness: `tools/parser2_diff.sh`.
+- Incremental: daemon edit-rebuild verified (~15 ms server; 400 replayed / 1 emitted) and top-level const edits now replay too (~23 ms vs ~640 ms full rebuild). Persistent cross-process cache still missing.
+- SSA backend (M8.2) compiles the scalar subset behind `-backend:ssa` with 26/26 differential cases identical; all-spilled allocation, linear scan next (`docs/ssa_backend_status.md`).
 - Checker port deferred by decision: `docs/sema2_port_assessment.md` (~45-70 slices to parity).
 
-**Next:** (1) parser2 S5 (`#+` file tags) + perf; (2) sema throughput for core:slice; (3) cbor/container/zip bugs; (4) incremental const edits and a persistent cross-process cache; keep `./tests/run.sh` and the self-host fixed point green.
+**Next:** (1) merge parser2 lowering + `-parser:parser2` flag when ready; (2) compress heap corruption; (3) M8.3 linear-scan regalloc; (4) persistent incremental state/export-data cache; keep `./tests/run.sh` and the self-host fixed point green.
 
 ## Layout
 
