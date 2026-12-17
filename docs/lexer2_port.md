@@ -96,11 +96,11 @@ twice. Retiring that is the main remaining integration step.
     (370 known old-lexer divergences: imaginary-suffix kinds, `**`, and the
     old lexer stopping at invalid escapes),
   - repo corpus: 68 files, 808,594 tokens, 0 mismatches.
-- `tools/parser2_diff.sh --full`: 2532 files, parser2 accepts 2521/2521
-  oracle-accepted files (100%) with 0 parser2 crashes. The 5 UNSOUND rows are
-  all `tests/issues/test_paths_*` files where the oracle rejects on import-path
-  resolution (NUL byte / missing path) and parser2 deliberately does not
-  resolve imports.
+- `tools/parser2_diff.sh --full`: 2532+ files after merging main, parser2
+  accepts 2526/2526 oracle-accepted files (100%) with 0 parser2 crashes. The 5
+  UNSOUND rows are all `tests/issues/test_paths_*` files where the oracle
+  rejects on import-path resolution (NUL byte / missing path) and parser2
+  deliberately does not resolve imports.
 
 ## Performance
 
