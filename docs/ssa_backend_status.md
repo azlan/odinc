@@ -1,8 +1,8 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.7 complete for the subset lowered by `src/ir/lower.odin` (scalars
+Status: M8.8 complete for the subset lowered by `src/ir/lower.odin` (scalars
 plus 2-word string/slice/any/complex128/i128 values, their ABI words and
-returns, with the full register file allocatable).
+returns, with the full register file allocatable and GVN in the pass list).
 Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`); the direct emitter stays
 the default backend. The register allocator is selectable with
 `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
@@ -74,10 +74,12 @@ the SSA backend; the direct emitter is untouched.
 - **Copy propagation**: union-find over `Copy` results and trivial `Phi`
   results (one distinct incoming value, ignoring self references), then one
   operand rewrite and removal of the dead copies/phis.
-- **Local CSE (M8.6)**: block-local value numbering over pure instructions
-  (keyed by kind, type, sub-opcode, pointer-math payload and operands). Memory
-  operations, allocas, phis and calls are excluded; the duplicate is replaced
-  by its canonical value and dropped.
+- **GVN (M8.8, was block-local CSE in M8.6)**: value numbering over pure
+  instructions (keyed by kind, type, sub-opcode, pointer-math payload and
+  operands) carried along the dominator tree with a scoped table, so repeats
+  in dominated blocks are unified too and sibling branches never see each
+  other. Memory operations, allocas, phis and calls are excluded; the
+  duplicate is replaced by its canonical value and dropped.
 - **Store-to-load forwarding (M8.6)**: a load of an address stored to earlier
   in the same block becomes the stored value, provided no other memory write
   (store, blit, zero, call) happened in between and the type is not endian.
@@ -91,7 +93,7 @@ the SSA backend; the direct emitter is untouched.
   preds and phi lists first).
 
 The pipeline is fixed: mem2reg once, then at most 3 rounds of
-`const_fold -> copy_prop -> local_cse -> store_forward -> block_cleanup -> dce`,
+`const_fold -> copy_prop -> gvn -> store_forward -> block_cleanup -> dce`,
 stopping when a round changes nothing. `ODINC_IR_VERIFY=1` runs the IR verifier after every pass;
 `ODINC_IR_DUMP=1` prints the textual IR after every pass. `-show-timings`
 reports the totals on a second `ssa passes:` line.
@@ -181,11 +183,14 @@ registers (or a 16-byte slot), which is exercised end to end.
   pair copies and phi edges (one parallel-move group per copy), `len()`
   (`Pair_Hi`), zero constants, prologue moves for pair parameters, 16-byte pair
   spill slots, 2-word returns (`rax:rdx` or `xmm0:xmm1`), 2-word call arguments
-  and results inside SSA code, pair bitcast between equal classes, and
-  word-wise bitwise operations.
-- Not covered yet (the procedure falls back to the direct emitter): pair
-  arithmetic that needs carries (`i128` add/sub), 2-word comparisons and
-  indexing, and string concatenation or equality (runtime helpers).
+  and results inside SSA code, pair bitcast between equal classes, word-wise
+  bitwise operations, 2-word add/sub with carry (`Adc`/`Sbb`), equality and
+  ordered comparisons (high word first, low word gated on equality), i128
+  literals/conversions, and indexing a string or slice (bounds check with a
+  `Trap`).
+- Not covered yet (the procedure falls back to the direct emitter): string
+  concatenation or equality (runtime helpers), slicing a pair, and 2-word
+  values in switches or multi-returns.
 
 ### Machine verifier (M8.5)
 
@@ -253,6 +258,18 @@ often free) that is a net loss. Splits at/before the header or after the latch
 are allowed and cover the useful cases; inside-loop splits stay rejected
 (`ra_split_unsafe`, unit-tested).
 
+### Spill-cost tuning (M8.8)
+
+This backend folds most reloads into memory operands, so a spilled value
+usually costs one store while keeping it in a register can cost moves:
+
+- a constant used once is always rematerialized (the use materializes the same
+  immediate with or without a register), freeing the register for something
+  that cannot fold;
+- eviction requires the victim to weigh at most half of the current interval,
+  because evicting for an equal trade adds boundary moves for a spill that
+  would have folded.
+
 ### Encoder support
 
 `src/backend/x64/ssa_encode.odin` keeps using fixed scratch registers, which
@@ -287,6 +304,36 @@ as `folded reload(s)`.
   77 ms, SSA+spill 104 ms. Linear scan recovers roughly a quarter to a third
   of the all-spilled overhead and beats the direct emitter here; these are
   not gates.
+
+### M8.8 evidence
+
+- **Differential**: the 26 interpreter cases and 14 pair programs (adding pair
+  indexing with a bounds trap and signed i128 ordered comparisons) agree
+  across `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the direct emitter,
+  with `ODINC_SSA_VERIFY=1`. An out-of-bounds pair index prints the same
+  diagnostic and exits with the same code as the direct emitter.
+- **Fuzzing**: 200 programs with the verifier: 0 disagreements.
+- **Self-host**: odinc compiles itself with `-backend:ssa` (140 procs SSA,
+  3881 vregs, 30 spilled after GVN; 6325 vregs/97 spilled without passes) and
+  the resulting compiler builds and runs programs correctly and passes the
+  whole `src/ir` differential corpus as `ODINC_BIN`.
+- **GVN measurement**: 590 CSEs vs 206 for block-local CSE on the self-host
+  build, with 2255 copy/phi unifications vs 772; this is the measurement that
+  justified the pass.
+- **Full suite**: 510 e2e passed, 1 failed (the load-flaky bst timing gate);
+  the only unit failure is the pre-existing `sema.test_check_variadic_errors`.
+
+Retired user instructions (`perf stat -e instructions:u`), M8.8 allocator:
+
+| program | SSA linear | SSA spill | direct emitter |
+|---|---|---|---|
+| fib(30) | 75.4M | 90.2M | 90.2M |
+| call-heavy loop | 400M | 740M | 920M |
+| 20-value loop body | 338M | 670M | 732M |
+| 20-value straight line | 136 | 233 | 273 |
+
+Against M8.7 (86.2M / 560M / 428M / 191) the cost model is a 13-29% reduction
+on the loop-shaped programs.
 
 ### M8.7 evidence
 

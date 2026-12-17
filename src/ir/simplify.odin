@@ -782,7 +782,7 @@ block_cleanup :: proc(fn: ^Function) -> bool {
 	return changed
 }
 
-// Global value numbering over the dominator tree (M8.8 experiment).
+// Global value numbering over the dominator tree.
 //
 // A scoped hash table carries value numbers from a block into the blocks it
 // dominates: an expression repeated in a dominated block is replaced by the
