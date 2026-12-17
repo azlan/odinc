@@ -290,7 +290,7 @@ ir_const_value :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> Interface_Co
 // ---------------------------------------------------------------------------
 
 @(private)
-iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc) {
+iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc, memo: ^Key_Memo) {
 	ew_string(w, p.name)
 	ew_bool(w, p.is_variadic)
 	ew_bool(w, p.is_foreign)
@@ -305,8 +305,8 @@ iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc) {
 	ew_bool(w, p.has_context)
 	ew_int(w, p.context_local)
 	ew_int(w, p.variadic_index)
-	ew_ref(w, t, p.variadic_elem)
-	ew_ref(w, t, p.return_type)
+	ew_ref(w, t, p.variadic_elem, memo)
+	ew_ref(w, t, p.return_type, memo)
 	ew_int(w, p.param_count)
 	ew_int(w, p.body_local_base)
 	ew_u8(w, p.deferred_kind)
@@ -315,13 +315,13 @@ iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc) {
 	ew_u32(w, u32(len(p.locals)))
 	for l in p.locals {
 		ew_string(w, l.name)
-		ew_ref(w, t, l.type)
+		ew_ref(w, t, l.type, memo)
 		ew_bool(w, l.any_int)
 		ew_bool(w, l.is_ref)
 	}
 	ew_u32(w, u32(len(p.returns)))
 	for ret in p.returns {
-		ew_ref(w, t, ret.type)
+		ew_ref(w, t, ret.type, memo)
 		ew_string(w, ret.name)
 		ew_int(w, ret.local)
 	}
@@ -335,7 +335,7 @@ iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc) {
 			ew_string(w, d.context_path)
 		}
 		if d.has && !d.is_nil && !d.is_caller_loc && !d.is_context {
-			iw_const_value(w, t, d.value)
+			iw_const_value(w, t, d.value, memo)
 		}
 	}
 }
@@ -426,7 +426,7 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 	defer delete(section)
 	ew_u32(&section, u32(len(d.procs)))
 	for &p in d.procs {
-		iw_proc(&section, t, &p)
+		iw_proc(&section, t, &p, memo)
 	}
 	ew_u32(&section, u32(len(d.globals)))
 	for &g in d.globals {
@@ -474,7 +474,7 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 	for &inst in d.insts {
 		ew_string(&section, inst.key)
 		ew_string(&section, inst.template)
-		iw_proc(&section, t, &inst.signature)
+		iw_proc(&section, t, &inst.signature, memo)
 	}
 	ew_u32(&section, u32(len(d.groups)))
 	for &g in d.groups {
