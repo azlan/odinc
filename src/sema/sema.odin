@@ -1398,6 +1398,27 @@ type_is_simple_compare_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: in
 }
 
 @(private)
+// `type_elem_type` semantics, matching the reference compiler: the element
+// type for pointer/array/slice/dynamic/simd, the float component for
+// complex/quaternion, and the type itself otherwise (scalars, structs,
+// matrices, ...). Distinct types keep their identity unless the underlying
+// type has a real element type.
+type_elem_type_of :: proc(tt: ^types.Table, id: types.ID) -> types.ID {
+	bt := id
+	for types.is_distinct(tt, bt) {
+		bt = types.elem_of(tt, bt)
+	}
+	k := types.kind_of(tt, bt)
+	#partial switch k {
+	case .Pointer, .Array, .Slice, .Dynamic, .Simd, .Complex64, .Complex128, .Quaternion64, .Quaternion128, .Quaternion256:
+		et := types.elem_of(tt, bt)
+		if et != types.INVALID {
+			return et
+		}
+	}
+	return id
+}
+
 type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> bool {
 	tid := tid_in
 	for types.is_distinct(tt, tid) {
@@ -1554,7 +1575,7 @@ resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intr
 			if !inner_ok {
 				return types.INVALID, false
 			}
-			return types.elem_of(tt, inner_id), true
+			return type_elem_type_of(tt, inner_id), true
 		}
 		if cb_ra == "type_integer_to_unsigned" || cb_ra == "type_unsigned_to_integer" || cb_ra == "type_base_type" || cb_ra == "type_core_type" || cb_ra == "type_bit_set_elem_type" {
 			if len(e.args) != 1 {
@@ -3856,7 +3877,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				return {}, false
 			}
 			if ce_cb == "type_elem_type" {
-				return Const_Value{type = types.TYPEID, int_value = u64(types.elem_of(env.tt, te_id))}, true
+				return Const_Value{type = types.TYPEID, int_value = u64(type_elem_type_of(env.tt, te_id))}, true
 			}
 			if ce_cb == "type_base_type" || ce_cb == "type_core_type" {
 				bid := te_id
@@ -10157,7 +10178,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		if !inner_ok {
 			return types.INVALID, false
 		}
-		return types.elem_of(tt, inner_id), true
+		return type_elem_type_of(tt, inner_id), true
 	}
 	{
 		base_titu := call_base_name(te.name)
