@@ -6131,7 +6131,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		}
 		return parse_assign_or_expr(p, file)
 
-	case .LParen, .Minus, .Bang, .Tilde, .Amp:
+	case .LParen, .Minus, .Bang, .Tilde, .Amp, .Star, .Kw_Proc:
 		return parse_assign_or_expr(p, file)
 	}
 
