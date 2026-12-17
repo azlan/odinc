@@ -197,6 +197,32 @@ test_linear_pair_words :: proc(t: ^testing.T) {
 	testing.expect_value(t, alloc.pair_regs, 1)
 }
 
+// The encoder's scratch registers are allocatable but never across an
+// instruction that clobbers them: operands and bystanders of a div stay out of
+// rax/rcx/rdx.
+@(test)
+test_scratch_registers_respected :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	a := tv(&fn)
+	b := tv(&fn)
+	q := tv(&fn)
+	r := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(a), imm = 7})
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(b), imm = 3})
+	m_emit(&fn, M_Instr{op = .Div, type = types.INT, dst = m_vreg(q), a = m_vreg(a), b = m_vreg(b)})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(r), a = m_vreg(a), b = m_vreg(q)})
+	m_emit(&fn, M_Instr{op = .Ret})
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+	for v in ([]VReg{a, b}) {
+		loc := alloc.locs[int(v)]
+		testing.expect_value(t, loc.kind, M_Loc_Kind.GP)
+		bad := Reg(loc.reg) == .RAX || Reg(loc.reg) == .RCX || Reg(loc.reg) == .RDX
+		testing.expectf(t, !bad, "v%d assigned to scratch register %v across div", v, Reg(loc.reg))
+	}
+}
+
 // --- Loop-aware splitting ---
 
 // A value live at a loop header must keep one location across the whole loop

@@ -38,10 +38,10 @@ Regalloc_Mode :: enum u8 {
 // --- Allocatable register file ---
 
 @(private)
-GP_ALLOCATABLE := [?]Reg{.RAX, .RCX, .RDX, .RSI, .RDI, .R8, .R9, .R10, .R11, .RBX, .R12, .R13, .R14, .R15}
+GP_ALLOCATABLE := [?]Reg{.RSI, .RDI, .R8, .R9, .RBX, .R12, .R13, .R14, .R15, .RAX, .RCX, .RDX, .R10, .R11}
 
 @(private)
-XMM_ALLOCATABLE := [?]Xmm{.XMM0, .XMM1, .XMM2, .XMM3, .XMM4, .XMM5, .XMM6, .XMM7, .XMM8, .XMM9, .XMM10, .XMM11, .XMM12, .XMM13, .XMM14, .XMM15}
+XMM_ALLOCATABLE := [?]Xmm{.XMM2, .XMM3, .XMM4, .XMM5, .XMM6, .XMM7, .XMM8, .XMM9, .XMM10, .XMM11, .XMM12, .XMM13, .XMM14, .XMM0, .XMM1, .XMM15}
 
 // Scratch registers are reserved from allocation: the encoder uses them inside
 // instruction sequences, and the parallel-move resolver breaks cycles with
