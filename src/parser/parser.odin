@@ -2296,10 +2296,10 @@ fixup_location_expr :: proc(e: ^ast.Expr, file: ^source.File, procs: []ast.Proc)
 			}
 		}
 	}
-	fixup_location_expr(e.left, file, procs)
-	fixup_location_expr(e.right, file, procs)
-	fixup_location_expr(e.low, file, procs)
-	fixup_location_expr(e.high, file, procs)
+	if e.left != nil { fixup_location_expr(e.left, file, procs) }
+	if e.right != nil { fixup_location_expr(e.right, file, procs) }
+	if e.low != nil { fixup_location_expr(e.low, file, procs) }
+	if e.high != nil { fixup_location_expr(e.high, file, procs) }
 	for a in e.args {
 		fixup_location_expr(a, file, procs)
 	}
