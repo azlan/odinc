@@ -958,6 +958,12 @@ parse_value_decl :: proc(p: ^Parser, names: []^Node) -> ^Node {
 		}
 	}
 
+	if p.curr_proc == nil {
+		if len(values) > 0 && len(names) != len(values) {
+			syntax_error(p, token_of_node(values[0]), "Expected %d expressions on the right hand side, got %d\n\tNote: Global declarations do not allow for multi-valued expressions", len(names), len(values))
+		}
+	}
+
 	return ast_value_decl(p, names, type_, values, is_mutable)
 }
 
@@ -1125,19 +1131,21 @@ parse_file :: proc(p: ^Parser) -> bool {
 	expect_semicolon(p)
 
 	decls_tmp := make([dynamic]^Node, 0, 32)
-	for p.curr_token.kind != .Token_EOF {
-		before := p.curr_index
-		stmt := parse_stmt(p)
-		if stmt != nil && stmt.kind != .Empty_Stmt {
-			append(&decls_tmp, stmt)
-			if stmt.kind == .Expr_Stmt && stmt.a != nil && stmt.a.kind == .Proc_Lit {
-				syntax_error(p, p.curr_token, "Procedure literal evaluated but not used")
+	if p.error_count == 0 {
+		for p.curr_token.kind != .Token_EOF {
+			before := p.curr_index
+			stmt := parse_stmt(p)
+			if stmt != nil && stmt.kind != .Empty_Stmt {
+				append(&decls_tmp, stmt)
+				if stmt.kind == .Expr_Stmt && stmt.a != nil && stmt.a.kind == .Proc_Lit {
+					syntax_error(p, p.curr_token, "Procedure literal evaluated but not used")
+				}
 			}
-		}
-		if p.curr_index == before && p.curr_token.kind != .Token_EOF {
-			// Safety net: the official parser always makes progress through
-			// error recovery; never let the loop spin if a ported path does not.
-			advance_token(p)
+			if p.curr_index == before && p.curr_token.kind != .Token_EOF {
+				// Safety net: the official parser always makes progress through
+				// error recovery; never let the loop spin if a ported path does not.
+				advance_token(p)
+			}
 		}
 	}
 	p.out.decls = finish_list(p.out, &decls_tmp)
