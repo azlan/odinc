@@ -4577,49 +4577,53 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		scope_stmt: ^ast.Stmt,
 		scope_stmts: []^ast.Stmt,
 		depth: int,
-		ancestors: [dynamic]uintptr,
+		// Ancestor scope keys are stored in one shared pool (off/len) instead
+		// of a per-marker dynamic array: the walk creates a marker for every
+		// nested declaration and the copies dominated its cost.
+		anc_off: int,
+		anc_len: int,
 	}
 	markers := make([dynamic]Marker, 0, 8)
 	defer delete(markers)
-	collect_stmts :: proc(p2: ^Parser, stmts: []^ast.Stmt, scope: Scope_Info, depth: int, ancestors: [dynamic]uintptr, markers: ^[dynamic]Marker) {
+	anc_pool := make([dynamic]uintptr, 0, 64)
+	defer delete(anc_pool)
+	ancestors := make([dynamic]uintptr, 0, 16)
+	defer delete(ancestors)
+	collect_stmts :: proc(p2: ^Parser, stmts: []^ast.Stmt, scope: Scope_Info, depth: int, ancestors: ^[dynamic]uintptr, markers: ^[dynamic]Marker, anc_pool: ^[dynamic]uintptr) {
 		for stmt in stmts {
 			if stmt.nested_kind != 0 {
 				for k in 0 ..< stmt.nested_count {
-					anc := make([dynamic]uintptr, 0, len(ancestors))
-					for a in ancestors { append(&anc, a) }
-					append(markers, Marker{kind = stmt.nested_kind, idx = stmt.nested_idx + k, scope_key = scope.key, scope_stmt = scope.stmt, scope_stmts = scope.stmts, depth = depth, ancestors = anc})
+					anc_off := len(anc_pool^)
+					append(anc_pool, ..ancestors[:])
+					append(markers, Marker{kind = stmt.nested_kind, idx = stmt.nested_idx + k, scope_key = scope.key, scope_stmt = scope.stmt, scope_stmts = scope.stmts, depth = depth, anc_off = anc_off, anc_len = len(ancestors^)})
 				}
 			}
-			collect_stmt(p2, stmt, scope, depth, ancestors, markers)
+			collect_stmt(p2, stmt, scope, depth, ancestors, markers, anc_pool)
 		}
 	}
-	collect_stmt :: proc(p2: ^Parser, stmt: ^ast.Stmt, scope: Scope_Info, depth: int, ancestors: [dynamic]uintptr, markers: ^[dynamic]Marker) {
+	collect_stmt :: proc(p2: ^Parser, stmt: ^ast.Stmt, scope: Scope_Info, depth: int, ancestors: ^[dynamic]uintptr, markers: ^[dynamic]Marker, anc_pool: ^[dynamic]uintptr) {
 		if stmt == nil { return }
 		if stmt.kind == .When {
-			collect_stmts(p2, stmt.body, scope, depth, ancestors, markers)
-			collect_stmts(p2, stmt.else_body, scope, depth, ancestors, markers)
-			if stmt.init != nil { collect_stmt(p2, stmt.init, scope, depth, ancestors, markers) }
-			if stmt.post != nil { collect_stmt(p2, stmt.post, scope, depth, ancestors, markers) }
+			collect_stmts(p2, stmt.body, scope, depth, ancestors, markers, anc_pool)
+			collect_stmts(p2, stmt.else_body, scope, depth, ancestors, markers, anc_pool)
+			if stmt.init != nil { collect_stmt(p2, stmt.init, scope, depth, ancestors, markers, anc_pool) }
+			if stmt.post != nil { collect_stmt(p2, stmt.post, scope, depth, ancestors, markers, anc_pool) }
 			return
 		}
-		child_anc := make([dynamic]uintptr, 0, len(ancestors) + 1)
-		defer delete(child_anc)
-		for a in ancestors { append(&child_anc, a) }
-		append(&child_anc, uintptr(rawptr(stmt)))
-		collect_stmts(p2, stmt.body, Scope_Info{key = uintptr(rawptr(stmt)), stmt = stmt}, depth + 1, child_anc, markers)
-		collect_stmts(p2, stmt.else_body, Scope_Info{key = uintptr(rawptr(stmt)), stmt = stmt}, depth + 1, child_anc, markers)
+		append(ancestors, uintptr(rawptr(stmt)))
+		collect_stmts(p2, stmt.body, Scope_Info{key = uintptr(rawptr(stmt)), stmt = stmt}, depth + 1, ancestors, markers, anc_pool)
+		collect_stmts(p2, stmt.else_body, Scope_Info{key = uintptr(rawptr(stmt)), stmt = stmt}, depth + 1, ancestors, markers, anc_pool)
 		for ci in 0 ..< len(stmt.cases) {
 			case_key := uintptr(rawptr(&stmt.cases[ci]))
-			case_anc := make([dynamic]uintptr, 0, len(child_anc) + 1)
-			for a in child_anc { append(&case_anc, a) }
-			append(&case_anc, case_key)
-			collect_stmts(p2, stmt.cases[ci].body, Scope_Info{key = case_key, stmts = stmt.cases[ci].body}, depth + 1, case_anc, markers)
-			delete(case_anc)
+			append(ancestors, case_key)
+			collect_stmts(p2, stmt.cases[ci].body, Scope_Info{key = case_key, stmts = stmt.cases[ci].body}, depth + 1, ancestors, markers, anc_pool)
+			pop(ancestors)
 		}
-		if stmt.init != nil { collect_stmt(p2, stmt.init, scope, depth, ancestors, markers) }
-		if stmt.post != nil { collect_stmt(p2, stmt.post, scope, depth, ancestors, markers) }
+		pop(ancestors)
+		if stmt.init != nil { collect_stmt(p2, stmt.init, scope, depth, ancestors, markers, anc_pool) }
+		if stmt.post != nil { collect_stmt(p2, stmt.post, scope, depth, ancestors, markers, anc_pool) }
 	}
-	collect_stmts(p, body, Scope_Info{}, 0, nil, &markers)
+	collect_stmts(p, body, Scope_Info{}, 0, &ancestors, &markers, &anc_pool)
 	// Process deepest/latest markers first so inner-scope renames win their subtree.
 	for i in 0 ..< len(markers) {
 		for j in i + 1 ..< len(markers) {
@@ -4708,8 +4712,8 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 				m2 := markers[mj]
 				in_scope := mk.scope_key == 0 || m2.scope_key == mk.scope_key
 				if !in_scope {
-					for anc in m2.ancestors {
-						if anc == mk.scope_key { in_scope = true; break }
+					for ai in m2.anc_off ..< m2.anc_off + m2.anc_len {
+						if anc_pool[ai] == mk.scope_key { in_scope = true; break }
 					}
 				}
 				if in_scope {
@@ -4731,9 +4735,6 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		} else {
 			set_decl_name(p, mk.kind, mk.idx, mangled)
 		}
-	}
-	for &mk2 in markers {
-		delete(mk2.ancestors)
 	}
 	// Sibling nested procs may call each other by their original names.
 	for ni in snap_procs ..< len(p.nested_procs) {
@@ -4920,7 +4921,9 @@ collect_type_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
 
 @(private)
 proc_poly_names_of :: proc(params: []ast.Param, returns: []ast.Param, return_type: ^ast.Type_Expr) -> [dynamic]string {
-	names := make([dynamic]string, 0, 4)
+	// Grow on first use: most procedures are not polymorphic and would pay
+	// for an empty allocation otherwise.
+	names: [dynamic]string
 	for &param in params {
 		collect_type_poly_names(param.type_expr, &names)
 		if len(param.name) > 1 && param.name[0] == '$' {
