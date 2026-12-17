@@ -4857,11 +4857,13 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	if try_lower_slice_const(env, entry) {
 		return true
 	}
+	declared_tid: types.ID = types.INVALID
 	saved_expected := env.expected_type
 	if entry.decl.type_expr != nil {
 		scratch_et: diag.List
 		if tid_exp, tid_exp_ok := resolve_type_expr(env.tt, entry.decl.type_expr, &scratch_et, "type"); tid_exp_ok {
 			env.expected_type = tid_exp
+			declared_tid = tid_exp
 		}
 		diag.destroy(&scratch_et)
 	}
@@ -4874,17 +4876,15 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 		entry.state = .Failed
 		return false
 	}
-	if entry.decl.type_expr != nil {
-		if tid_tc, tid_tc_ok := resolve_type_expr(env.tt, entry.decl.type_expr, env.diags, "type"); tid_tc_ok && tid_tc != types.INVALID && tid_tc != val.type {
-			if cv_tc, cv_tc_ok := const_int_to_type(env.tt, val, tid_tc); cv_tc_ok {
-				val = cv_tc
-			} else if types.kind_of(env.tt, tid_tc) == types.kind_of(env.tt, val.type) {
-				val.type = tid_tc
-			} else if types.is_float(env.tt, tid_tc) && (types.is_integer(env.tt, val.type) || types.is_float(env.tt, val.type)) {
-				val.type = tid_tc
-				if types.is_integer(env.tt, tid_tc) == false && val.float_value == 0 && !types.is_float(env.tt, val.type) {
-					val.float_value = f64(val.int_value)
-				}
+	if declared_tid != types.INVALID && declared_tid != val.type {
+		if cv_tc, cv_tc_ok := const_int_to_type(env.tt, val, declared_tid); cv_tc_ok {
+			val = cv_tc
+		} else if types.kind_of(env.tt, declared_tid) == types.kind_of(env.tt, val.type) {
+			val.type = declared_tid
+		} else if types.is_float(env.tt, declared_tid) && (types.is_integer(env.tt, val.type) || types.is_float(env.tt, val.type)) {
+			val.type = declared_tid
+			if types.is_integer(env.tt, declared_tid) == false && val.float_value == 0 && !types.is_float(env.tt, val.type) {
+				val.float_value = f64(val.int_value)
 			}
 		}
 	}
@@ -6811,6 +6811,11 @@ poly_bound_matches :: proc(tt: ^types.Table, bound, at: types.ID) -> bool {
 	if union_variant_match(tt, at, bound) { return true }
 	if bound == types.RAWPTR && (types.kind_of(tt, at) == .Pointer || types.kind_of(tt, at) == .Multi_Pointer) { return true }
 	if at == types.RAWPTR && (types.kind_of(tt, bound) == .Pointer || types.kind_of(tt, bound) == .Multi_Pointer) { return true }
+	bk_pm := types.kind_of(tt, bound)
+	ak_pm := types.kind_of(tt, at)
+	if (bk_pm == .Pointer || bk_pm == .Multi_Pointer) && (ak_pm == .Pointer || ak_pm == .Multi_Pointer) {
+		if types.elem_of(tt, bound) == types.elem_of(tt, at) { return true }
+	}
 	// Array broadcast: a value of the element type matches an array bound
 	// (the argument is coerced by broadcasting during arg checking).
 	bb := strip_distinct_id(tt, bound)
@@ -12836,6 +12841,42 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 					expr.args = nil
 					expr.field_offset = fld_st.offset
 					return true
+				}
+			}
+		}
+	}
+	// #subtype pointer coercion: ^Struct -> ^Field where the struct has a
+	// single #subtype field of the destination type.
+	{
+		src_st_p := expr.type
+		for types.is_distinct(&c.program.types, src_st_p) {
+			src_st_p = types.elem_of(&c.program.types, src_st_p)
+		}
+		if types.kind_of(&c.program.types, src_st_p) == .Pointer {
+			pointee_p := strip_distinct_id(&c.program.types, types.elem_of(&c.program.types, src_st_p))
+			if types.kind_of(&c.program.types, pointee_p) == .Struct {
+				for fld_p in types.struct_data(&c.program.types, pointee_p).fields {
+					if fld_p.is_subtype && fld_p.type == want {
+						saved_p := expr^
+						inner_p := new_expr(c)
+						inner_p^ = saved_p
+						if fld_p.offset == 0 {
+							expr.type = want
+						} else {
+							off_node_p := new_expr(c)
+							off_node_p.kind = .Int_Literal
+							off_node_p.type = types.INT
+							off_node_p.pos = expr.pos
+							off_node_p.int_value = u64(i64(fld_p.offset))
+							expr.kind = .Binary
+							expr.binary_op = .Add
+							expr.left = inner_p
+							expr.right = off_node_p
+							expr.args = nil
+							expr.type = want
+						}
+						return true
+					}
 				}
 			}
 		}
@@ -19218,7 +19259,18 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				diag.add(c.diags, e.pos, "'transmute' expects exactly 2 arguments, got %d", len(e.args))
 				return nil
 			}
-			target, target_ok := resolve_type_arg(&c.program.types, e.args[0], c.diags, "transmute")
+			target: types.ID = types.INVALID
+			target_ok := false
+			if e.args[0].type_expr != nil && e.args[0].type_expr.kind == .Type_Of_Expr && e.args[0].type_expr.array_len_expr != nil {
+				tof_val := check_expr(c, e.args[0].type_expr.array_len_expr, false)
+				if tof_val == nil {
+					return nil
+				}
+				target = tof_val.type
+				target_ok = true
+			} else {
+				target, target_ok = resolve_type_arg(&c.program.types, e.args[0], c.diags, "transmute")
+			}
 			if !target_ok {
 				return nil
 			}
@@ -19566,7 +19618,11 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 				diag.add(c.diags, e.pos, "'auto_cast' expects exactly 1 argument, got %d", len(e.args))
 				return nil
 			}
-			return check_expr(c, e.args[0], false)
+			inner_ac := check_expr(c, e.args[0], false)
+			if inner_ac != nil && c.expected_type != types.INVALID && inner_ac.type != c.expected_type {
+				coerce_expr(c, inner_ac, c.expected_type)
+			}
+			return inner_ac
 		}
 		if callee_index < 0 && call_cb == "make_slice" {
 			if len(e.args) < 2 {
@@ -27545,6 +27601,36 @@ types.add_alias(&program.types, cd.name, tid)
 			continue
 
 		case .Slice:
+			if gd.expr.kind == .Load {
+				cv_ld_g, cv_ld_g_ok := const_eval_expr(&const_env, gd.expr, false)
+				if cv_ld_g_ok {
+					data_ld_g := cv_ld_g.bytes
+					if data_ld_g == nil {
+						data_ld_g = cv_ld_g.string_bytes
+					}
+					elem_ld_g := types.elem_of(&program.types, g.type)
+					arr_ld_g := types.add_array(&program.types, elem_ld_g, len(data_ld_g))
+					buf_ld_g := make([]u8, types.size_of(&program.types, arr_ld_g))
+					if len(data_ld_g) > 0 {
+						copy(buf_ld_g, data_ld_g)
+					}
+					backing_ld_g := len(program.globals)
+					append(&program.globals, checked.Global{
+						name = fmt.aprintf("__slice_data_%d", backing_ld_g),
+						type = arr_ld_g,
+						aggregate_bytes = buf_ld_g,
+					})
+					g = &program.globals[i]
+					append(&g.inits, checked.Global_Init{
+						kind = .Slice,
+						offset = 0,
+						target = backing_ld_g,
+						target_offset = 0,
+						length = len(data_ld_g),
+					})
+					continue
+				}
+			}
 			if gd.expr.kind == .Array_Literal || gd.expr.kind == .Set_Literal {
 				elem_sl := types.elem_of(&program.types, g.type)
 				arr_sl_t := types.add_array(&program.types, elem_sl, len(gd.expr.args))

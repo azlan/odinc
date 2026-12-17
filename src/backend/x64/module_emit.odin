@@ -10235,6 +10235,17 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 			emit_jcc(p, .E, alloc_path_l)
 			test_r64_r64(e, .RAX, .RAX)
 			emit_jcc(p, .NE, append_error_label)
+			// A nil result for a non-zero request is a failed allocation even
+			// when the allocator reports no error.
+			resize_data_ok_l := new_label(p)
+			mov_r64_m64(e, .RAX, .RBP, -i32(size_temp))
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, resize_data_ok_l)
+			mov_r64_m64(e, .RAX, .RBP, -i32(res_rsz))
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .NE, resize_data_ok_l)
+			emit_jmp(p, append_error_label)
+			bind_label(p, resize_data_ok_l)
 			mov_r64_m64(e, .RAX, .RBP, -i32(res_rsz))
 			mov_m64_r64(e, .RBP, -i32(buf_temp), .RAX)
 			test_r64_r64(e, .RAX, .RAX)
@@ -10257,6 +10268,17 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 			emit_store_value_at_rbp(p, err_type_ap, -i32(err_temp))
 			test_r64_r64(e, .RAX, .RAX)
 			emit_jcc(p, .NE, append_error_label)
+			// A nil result for a non-zero request is a failed allocation even
+			// when the allocator reports no error.
+			alloc_data_ok_l := new_label(p)
+			mov_r64_m64(e, .RAX, .RBP, -i32(size_temp))
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .E, alloc_data_ok_l)
+			mov_r64_m64(e, .RAX, .RBP, -i32(res_new))
+			test_r64_r64(e, .RAX, .RAX)
+			emit_jcc(p, .NE, alloc_data_ok_l)
+			emit_jmp(p, append_error_label)
+			bind_label(p, alloc_data_ok_l)
 			mov_r64_m64(e, .RAX, .RBP, -i32(res_new))
 			mov_m64_r64(e, .RBP, -i32(buf_temp), .RAX)
 			// nil data with no error but non-zero size => Out_Of_Memory (e.g. mem.nil_allocator).
