@@ -485,6 +485,16 @@ keyword_kind :: #force_inline proc(word: string) -> Token_Kind #no_bounds_check 
 }
 
 @(private)
+set_token :: #force_inline proc(out: ^Token, kind: Token_Kind, start, end: int) {
+	// Only the fields that matter for non-literal tokens: a whole-struct
+	// assignment would memset the literal payload and memmove the entire
+	// Token for every token in the file.
+	out.kind = kind
+	out.pos = start
+	out.end = end
+}
+
+@(private)
 scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 	text := l.file.text
 	start := l.pos
@@ -496,7 +506,7 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 			l.pos += 1
 		}
 		word := text[start:l.pos]
-		out^ = Token{kind = keyword_kind(word), pos = start, end = l.pos}
+		set_token(out, keyword_kind(word), start, l.pos)
 		return
 	}
 
@@ -527,27 +537,27 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 
 	if c == '%' && l.pos + 2 < len(text) && text[l.pos + 1] == '%' && text[l.pos + 2] == '=' {
 		l.pos += 3
-		out^ = Token{kind = .Percent_Percent_Equals, pos = start, end = l.pos}
+		set_token(out, .Percent_Percent_Equals, start, l.pos)
 		return
 	}
 	if c == '%' && l.pos + 1 < len(text) && text[l.pos + 1] == '%' {
 		l.pos += 2
-		out^ = Token{kind = .Percent_Percent, pos = start, end = l.pos}
+		set_token(out, .Percent_Percent, start, l.pos)
 		return
 	}
 	if (c == '&' || c == '|') && l.pos + 2 < len(text) && text[l.pos + 1] == c && text[l.pos + 2] == '=' {
 		l.pos += 3
-		out^ = Token{kind = .AndAnd_Equals if c == '&' else .OrOr_Equals, pos = start, end = l.pos}
+		set_token(out, .AndAnd_Equals if c == '&' else .OrOr_Equals, start, l.pos)
 		return
 	}
 	if (c == '<' || c == '>') && l.pos + 2 < len(text) && text[l.pos + 1] == c && text[l.pos + 2] == '=' {
 		l.pos += 3
-		out^ = Token{kind = .Lt_Lt_Equals if c == '<' else .Gt_Gt_Equals, pos = start, end = l.pos}
+		set_token(out, .Lt_Lt_Equals if c == '<' else .Gt_Gt_Equals, start, l.pos)
 		return
 	}
 	if c == '&' && l.pos + 2 < len(text) && text[l.pos + 1] == '~' && text[l.pos + 2] == '=' {
 		l.pos += 3
-		out^ = Token{kind = .Amp_Tilde_Equals, pos = start, end = l.pos}
+		set_token(out, .Amp_Tilde_Equals, start, l.pos)
 		return
 	}
 
@@ -590,7 +600,7 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 		}
 		if two != .Invalid {
 			l.pos += 2
-			out^ = Token{kind = two, pos = start, end = l.pos}
+			set_token(out, two, start, l.pos)
 			return
 		}
 	}
@@ -629,10 +639,10 @@ scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 	l.pos += 1
 	if kind == .Invalid {
 		diag.add(l.diags, start, "unexpected character %q", rune(c))
-		out^ = Token{kind = .Invalid, pos = start, end = l.pos}
+		set_token(out, .Invalid, start, l.pos)
 		return
 	}
-	out^ = Token{kind = kind, pos = start, end = l.pos}
+	set_token(out, kind, start, l.pos)
 	return
 }
 
