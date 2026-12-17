@@ -885,31 +885,45 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		}
 		// Untyped { ... }: struct literal when keyed by name, otherwise a set
 		// literal (production parse_primary).
-		args := make([dynamic]^ast.Expr, 0, len(n.list))
-		names := make([dynamic]string, 0, len(n.list))
-		keys := make([dynamic]^ast.Expr, 0, len(n.list))
 		has_name := false
 		has_key := false
+		for elem in n.list {
+			if elem == nil || elem.kind != .Field_Value {
+				continue
+			}
+			if elem.a != nil && elem.a.kind == .Ident {
+				has_name = true
+			} else {
+				has_key = true
+			}
+		}
+		args := make([dynamic]^ast.Expr, 0, len(n.list))
+		names: [dynamic]string
+		keys: [dynamic]^ast.Expr
+		if has_name {
+			names = make([dynamic]string, 0, len(n.list))
+		}
+		if has_key {
+			keys = make([dynamic]^ast.Expr, 0, len(n.list))
+		}
 		for elem in n.list {
 			if elem == nil {
 				continue
 			}
 			if elem.kind == .Field_Value {
 				if elem.a != nil && elem.a.kind == .Ident {
-					has_name = true
 					append(&args, lower_expr(l, elem.b))
-					append(&names, elem.a.text)
-					append(&keys, nil)
+					if has_name { append(&names, elem.a.text) }
+					if has_key { append(&keys, nil) }
 				} else {
-					has_key = true
 					append(&args, lower_expr(l, elem.b))
-					append(&names, "")
-					append(&keys, lower_expr(l, elem.a))
+					if has_name { append(&names, "") }
+					if has_key { append(&keys, lower_expr(l, elem.a)) }
 				}
 			} else {
 				append(&args, lower_expr(l, elem))
-				append(&names, "")
-				append(&keys, nil)
+				if has_name { append(&names, "") }
+				if has_key { append(&keys, nil) }
 			}
 		}
 		if (has_name || has_key) && has_positional(n.list) {
@@ -919,16 +933,8 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		if has_name || has_key {
 			e.kind = .Struct_Literal
 			e.args = args[:]
-			if has_name {
-				e.arg_names = names[:]
-			} else {
-				delete(names)
-			}
-			if has_key {
-				e.key_exprs = keys[:]
-			} else {
-				delete(keys)
-			}
+			e.arg_names = names[:]
+			e.key_exprs = keys[:]
 		} else {
 			e.kind = .Set_Literal
 			e.args = args[:]
@@ -1002,31 +1008,48 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	} else {
 		e.type_expr = lower_type(l, type_node)
 	}
-	args := make([dynamic]^ast.Expr, 0, len(n.list))
-	names := make([dynamic]string, 0, len(n.list))
-	keys := make([dynamic]^ast.Expr, 0, len(n.list))
+	// Only allocate the name/key arrays the element list actually uses: a
+	// struct literal with named fields would otherwise allocate all three and
+	// drop two (a no-op free in the compiler arena).
 	has_name := false
 	has_key := false
+	for elem in n.list {
+		if elem == nil || elem.kind != .Field_Value {
+			continue
+		}
+		if elem.a != nil && elem.a.kind == .Ident {
+			has_name = true
+		} else {
+			has_key = true
+		}
+	}
+	args := make([dynamic]^ast.Expr, 0, len(n.list))
+	names: [dynamic]string
+	keys: [dynamic]^ast.Expr
+	if has_name {
+		names = make([dynamic]string, 0, len(n.list))
+	}
+	if has_key {
+		keys = make([dynamic]^ast.Expr, 0, len(n.list))
+	}
 	for elem in n.list {
 		if elem == nil {
 			continue
 		}
 		if elem.kind == .Field_Value {
 			if elem.a != nil && elem.a.kind == .Ident {
-				has_name = true
 				append(&args, lower_expr(l, elem.b))
-				append(&names, elem.a.text)
-				append(&keys, nil)
+				if has_name { append(&names, elem.a.text) }
+				if has_key { append(&keys, nil) }
 			} else {
-				has_key = true
 				append(&args, lower_expr(l, elem.b))
-				append(&names, "")
-				append(&keys, lower_expr(l, elem.a))
+				if has_name { append(&names, "") }
+				if has_key { append(&keys, lower_expr(l, elem.a)) }
 			}
 		} else {
 			append(&args, lower_expr(l, elem))
-			append(&names, "")
-			append(&keys, nil)
+			if has_name { append(&names, "") }
+			if has_key { append(&keys, nil) }
 		}
 	}
 	if (has_name || has_key) && has_positional(n.list) {
@@ -1034,18 +1057,8 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		l.failed = true
 	}
 	e.args = args[:]
-	if has_name {
-		e.arg_names = names[:]
-	} else {
-		delete(names)
-	}
-	if has_key {
-		e.key_exprs = keys[:]
-	} else {
-		delete(keys)
-	}
-	if e.name == "" && e.type_expr == nil {
-	}
+	e.arg_names = names[:]
+	e.key_exprs = keys[:]
 	return e
 }
 
