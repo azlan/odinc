@@ -1091,5 +1091,89 @@ and the ratio grows with the number of pruned packages (16 -> 22).
    recommendation is to keep the store opt-in until runtime's asm procs and the
    remaining default/global forms are representable.
 
+## 19. S10: asm procedures, more defaults, and a serialization fix
+
+### 19.1 Asm procedures
+
+The interface already carries a procedure's asm body, register maps and
+clobbers (main's asm frontend work), and the import path reconstructs them.
+What still blocked `core:runtime` was policy, not payload:
+
+- the capture loop skipped asm procedures with register maps;
+- the gate rejected any package with asm maps;
+- the gate rejected packages with `when`-guarded SIMD declarations (runtime has
+  them). The active branch's type is in the interface and the interface key
+  pins the platform, so the branch does not need to be re-selected.
+
+All three are now allowed when the payload covers the declaration. With that,
+`core:runtime` passes the gate and is served from its interface.
+
+### 19.2 A duplicate global-inits record (serialization fix)
+
+The merged tree wrote a global's runtime-init list twice while the reader read
+it once. Every package whose globals had descriptors was misread afterwards
+(observed as a bogus type reference in the shapes section of one package, which
+abandoned the whole interface import). The writer is fixed; the payload layout
+is unchanged (version 6 already covers it).
+
+### 19.3 Defaults
+
+- Bit-set literal defaults (`flags: Float_Flags = { .Plus }`) are folded member
+  by member with the bit set's element enum as the expected type, then stored
+  as one bit-set value.
+- Template defaults no longer block a package: the stored specializations
+  carry the evaluated defaults, and a call that misses retries.
+- Defaults of procedures that were not materialized (unreachable) no longer
+  block either; a call to one would make it reachable and retry.
+
+### 19.4 Result
+
+bst packages passing the gate: 22 (S9) -> **25 of 30**. The one remaining
+rejected package has a global whose initializer runs as dynamic code in the
+global-init wrapper (a map/call initializer); the wrapper is built from checked
+AST statements and is not representable in the interface.
+
+bst check, 16 interleaved rounds, warm cache, load average ~7.5 on 8 cores
+(best/median of total ms):
+
+| configuration | best | median |
+| --- | ---: | ---: |
+| store off (validation stamp only) | 189 | 237 |
+| store on (25 packages pruned) | 98 | 148 |
+
+About 37% off the median and 48% off the best; the same ratio held at 22
+packages (~37% median) and at 16 packages (~18-22%), so the win grows with
+coverage as expected.
+
+### 19.5 Evidence
+
+- Unit tests: `src/types` 18/18, `src/sema` 36/36.
+- `tools/export_diff`: OK for hex and fmt (6 specializations validated).
+- Controlled generic package (generic proc, generic struct, generic union):
+  second check prunes, resolves and does not retry.
+- bst dump, pruning vs no pruning: 223 global lines identical; all 2557
+  shared labels identical (3 anonymous-enum keys differ only in duplicate
+  count); the pruned program has every procedure of the AST run (482 extra
+  interface materializations) and lacks 130 body-local types created inside
+  skipped instantiation bodies.
+- Full suite: e2e green except the load-flaky bst timing gate.
+
+### 19.6 Recommendation on enabling by default
+
+Keep `ODINC_INTERFACE_CACHE` opt-in for now, but the win is real and large
+(~37% median on bst check). Retiring the validation stamp needs:
+
+1. the last dynamic-global package (or an accepted retry),
+2. body-level reach closure in the interface if dump identity is required,
+3. an emission/package object cache so `build` benefits too - pruning is
+   wired into `check` only, and `build` still needs procedure bodies,
+4. a corpus-wide differential (the suite runs with `ODINC_NO_CACHE=1`, so the
+   interface path is exercised by one targeted test only).
+
+The first two are small; the third is the real gate before making it default
+for builds. For `check` alone, enabling by default after (1) and (4) is
+reasonable.
+
+
 
 
