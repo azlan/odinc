@@ -5724,6 +5724,18 @@ main :: proc() -> int {
 	return 0
 }'
 
+build_and_run const_wide_conversion 0 'package main
+main :: proc() -> int {
+	// A wide INT literal converted to 128 bits is a non-negative magnitude:
+	// its low word must not sign-extend.
+	C :: (u128(0x123456789abcdef0) << 64) | u128(0xfedcba9876543210)
+	if u64(C >> 64) != 0x123456789abcdef0 { return 1 }
+	if u64(C) != 0xfedcba9876543210 { return 2 }
+	D :: u128(0xfedcba9876543210)
+	if u64(D >> 64) != 0 { return 3 }
+	return 0
+}'
+
 build_and_run thread_local_isolation 42 'package main
 import "core:thread"
 @(thread_local)

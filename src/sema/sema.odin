@@ -3557,7 +3557,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					converted = arg_val.int_value
 					if target_type == types.I128 || target_type == types.U128 {
 						converted_hi = arg_val.int_hi
-						if types.integer_size(env.tt, arg_val.type) < 16 && const_small_value_is_negative(env.tt, arg_val) {
+						// A wide INT literal is a non-negative magnitude above
+						// i64: its low word's sign bit must not sign-extend.
+						if types.integer_size(env.tt, arg_val.type) < 16 && !arg_val.int_wide && const_small_value_is_negative(env.tt, arg_val) {
 							converted_hi = ~u64(0)
 						}
 					}
