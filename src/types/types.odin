@@ -201,6 +201,7 @@ Table :: struct {
 	matrix_ids: map[string]ID,
 	map_ids: map[int]ID,
 	anon_struct_ids: map[uintptr]ID,
+	anon_struct_shapes: map[string]ID,
 	anon_union_ids: map[uintptr]ID,
 	anon_enum_ids: map[uintptr]ID,
 }
@@ -220,6 +221,7 @@ table_init :: proc(t: ^Table) {
 	t.simd_ids = make(map[int]ID)
 	t.map_ids = make(map[int]ID)
 	t.anon_struct_ids = make(map[uintptr]ID)
+	t.anon_struct_shapes = make(map[string]ID)
 	t.anon_union_ids = make(map[uintptr]ID)
 	t.anon_enum_ids = make(map[uintptr]ID)
 	append(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
@@ -416,6 +418,12 @@ table_destroy :: proc(t: ^Table) {
 	if t.matrix_ids != nil { delete(t.matrix_ids) }
 	if t.map_ids != nil { delete(t.map_ids) }
 	if t.anon_struct_ids != nil { delete(t.anon_struct_ids) }
+	if t.anon_struct_shapes != nil {
+		for key in t.anon_struct_shapes {
+			delete(key)
+		}
+		delete(t.anon_struct_shapes)
+	}
 	if t.anon_union_ids != nil { delete(t.anon_union_ids) }
 	if t.anon_enum_ids != nil { delete(t.anon_enum_ids) }
 	delete(t.int_subst_names)

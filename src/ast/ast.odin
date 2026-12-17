@@ -158,6 +158,9 @@ Const_Decl :: struct {
 	pos: int,
 	when_cond: ^Expr,
 	when_neg: bool,
+	// Nested declaration inside a procedure with polymorphic parameters;
+	// its type can only be resolved per instantiation.
+	is_poly_nested: bool,
 }
 
 Global_Decl :: struct {

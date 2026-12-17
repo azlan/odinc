@@ -1605,7 +1605,7 @@ const_int_op_needs_wide :: proc(op: ast.Binary_Op, left, right: Const_Value) -> 
 		res = la << uint(rb)
 	case: return false
 	}
-	return res > i128(max(u64)) || res < i128(min(i64))
+	return res > i128(max(i64)) || res < i128(min(i64))
 }
 
 const_to_u128 :: proc(v: Const_Value) -> u128 {
@@ -6483,6 +6483,16 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 	if types.kind_of(&c.program.types, arg.type) == .Pointer && types.kind_of(&c.program.types, want) == .Pointer && types.elem_of(&c.program.types, arg.type) == types.elem_of(&c.program.types, want) {
 		return 1
 	}
+	{
+		wb_bc := strip_distinct_id(&c.program.types, want)
+		wk_bc := types.kind_of(&c.program.types, wb_bc)
+		if wk_bc == .Array || wk_bc == .Simd {
+			eb_bc := types.elem_of(&c.program.types, wb_bc)
+			if arg.type == eb_bc { return 1 }
+			if arg.kind == .Int_Literal && types.is_integer(&c.program.types, eb_bc) { return 1 }
+			if arg.kind == .Float_Literal && types.is_float(&c.program.types, eb_bc) { return 1 }
+		}
+	}
 	if types.is_enum(&c.program.types, want) && arg.type != want && (types.is_integer(&c.program.types, arg.type) || types.is_float(&c.program.types, arg.type)) {
 		// Plain numeric variables do not implicitly convert to enum types
 		// (untyped literals are handled above).
@@ -6911,6 +6921,20 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		return false
 	}
 	if te.kind == .Named {
+		// A bare generic type name used as a constraint (e.g. `$A/Small_Array`)
+		// matches any instantiation of that generic type.
+		if len(te.type_args) == 0 {
+			for &inst_ng in c.program.types.generic_insts {
+				if inst_ng.id == at && (inst_ng.name == te.name || same_base_name(inst_ng.name, te.name)) {
+					return true
+				}
+			}
+			for &uinst_ng in c.program.types.generic_union_insts {
+				if uinst_ng.id == at && (uinst_ng.name == te.name || same_base_name(uinst_ng.name, te.name)) {
+					return true
+				}
+			}
+		}
 		// A concrete named type of the same spelling wins (e.g. testing.T in
 		// `t: ^T` alongside $T); bare-poly binding is the fallback for names
 		// that do not resolve to a concrete type.
@@ -8988,6 +9012,9 @@ nested_base_name :: proc(name: string) -> (string, bool) #no_bounds_check {
 }
 
 is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
+	if strings.contains(name, "__odinc_nested_") {
+		return true
+	}
 	for ci := 0; ci + 7 <= len(name); ci += 1 {
 		if name[ci] == '$' && name[ci+1] == 'n' && name[ci+2] == 'e' && name[ci+3] == 's' && name[ci+4] == 't' && name[ci+5] == 'e' && name[ci+6] == 'd' {
 			return true
@@ -9440,9 +9467,17 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	}
 	tmpl_idx := -1
 	for g, i in tt.generic_structs {
-		if g.name == te.name || same_base_name(g.name, te.name) {
+		if g.name == te.name {
 			tmpl_idx = i
 			break
+		}
+	}
+	if tmpl_idx < 0 {
+		for g, i in tt.generic_structs {
+			if same_base_name(g.name, te.name) {
+				tmpl_idx = i
+				break
+			}
 		}
 	}
 	if tmpl_idx < 0 {
@@ -9598,32 +9633,10 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			}
 		}
 		if same {
-			if inst.in_progress {
-				saved_sn_r := len(tt.subst_names)
-				saved_si_r := len(tt.subst_ids)
-				saved_isn_r := len(tt.int_subst_names)
-				saved_ist_r := len(tt.int_subst_types)
-				saved_isv_r := len(tt.int_subst_values)
-				for n_r, i_r in tmpl.poly_names {
-					if i_r < len(inst.bounds) && inst.bounds[i_r] != types.INVALID {
-						append(&tt.subst_names, n_r)
-						append(&tt.subst_ids, inst.bounds[i_r])
-					} else if i_r < len(inst.int_bounds) {
-						append(&tt.int_subst_names, fmt.aprintf("$%s", n_r))
-						append(&tt.int_subst_types, types.INT)
-						append(&tt.int_subst_values, inst.int_bounds[i_r])
-					}
-				}
-				scratch_r: diag.List
-				_, comp_r := compute_generic_struct_layout(tt, tmpl, inst.id, &scratch_r)
-				diag.destroy(&scratch_r)
-				resize(&tt.subst_names, saved_sn_r)
-				resize(&tt.subst_ids, saved_si_r)
-				resize(&tt.int_subst_names, saved_isn_r)
-				resize(&tt.int_subst_types, saved_ist_r)
-				resize(&tt.int_subst_values, saved_isv_r)
-				tt.generic_insts[gi].in_progress = !comp_r
-			}
+			// A recursive reference (normally through a pointer) while the
+			// layout is being computed must not re-enter layout computation.
+			// By-value self references are rejected by the field-type check
+			// in compute_generic_struct_layout.
 			return inst.id, true
 		}
 	}
@@ -9788,6 +9801,14 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 			}
 		}
 	case .Binary:
+		if ck != nil && ck.const_env != nil {
+			saved_bd := len(diags.items)
+			if cv_bd, cv_bd_ok := const_eval_expr(ck.const_env, e, false); cv_bd_ok && cv_bd.type != types.INVALID {
+				resize(&diags.items, saved_bd)
+				return cv_bd.type, true
+			}
+			resize(&diags.items, saved_bd)
+		}
 		if tt.array_len_consts != nil {
 			amap := tt.array_len_consts
 			if _, ok := eval_array_len_expr2(tt, e, &amap); ok {
@@ -9817,6 +9838,14 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 		}
 		if e.unary_op == .Neg && e.left != nil && e.left.kind == .Float_Literal {
 			return types.F64, true
+		}
+		if ck != nil && ck.const_env != nil {
+			saved_ud := len(diags.items)
+			if cv_ud, cv_ud_ok := const_eval_expr(ck.const_env, e, false); cv_ud_ok && cv_ud.type != types.INVALID {
+				resize(&diags.items, saved_ud)
+				return cv_ud.type, true
+			}
+			resize(&diags.items, saved_ud)
 		}
 		if tt.array_len_consts != nil {
 			amap := tt.array_len_consts
@@ -10477,6 +10506,9 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 	for {
 		pass_progress := false
 		for &cd in file.consts {
+			if cd.is_poly_nested {
+				continue
+			}
 			if _, already_al := tt.array_len_consts[cd.name]; already_al {
 				continue
 			}
@@ -10511,6 +10543,9 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 	for {
 		progress_al := false
 		for &cd_al in file.consts {
+			if cd_al.is_poly_nested {
+				continue
+			}
 			if _, already_al2 := tt.const_array_lens[cd_al.name]; already_al2 {
 				continue
 			}
@@ -10582,9 +10617,17 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (types.ID, bool) {
 	tmpl_idx := -1
 	for g, i in tt.generic_unions {
-		if g.name == te.name || same_base_name(g.name, te.name) {
+		if g.name == te.name {
 			tmpl_idx = i
 			break
+		}
+	}
+	if tmpl_idx < 0 {
+		for g, i in tt.generic_unions {
+			if same_base_name(g.name, te.name) {
+				tmpl_idx = i
+				break
+			}
 		}
 	}
 	if tmpl_idx < 0 {
@@ -11245,6 +11288,23 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		info := types.info_of(tt, id)
 		info.size = size
 		info.align = max_align
+		if all_complete {
+			shape_b := strings.builder_make()
+			fmt.sbprintf(&shape_b, "S|%v|%v|", te.struct_raw_union, te.struct_packed)
+			for fld_sh in data.fields {
+				fmt.sbprintf(&shape_b, "%s:%d:%v:%v:%s;", fld_sh.name, fld_sh.type, fld_sh.is_using, fld_sh.is_subtype, fld_sh.tag)
+			}
+			shape_key := strings.clone(strings.to_string(shape_b))
+			strings.builder_destroy(&shape_b)
+			if existing_sh, ok_sh := tt.anon_struct_shapes[shape_key]; ok_sh {
+				delete(shape_key)
+				if anon_cacheable_st {
+					tt.anon_struct_ids[anon_key_st] = existing_sh
+				}
+				return existing_sh, true
+			}
+			tt.anon_struct_shapes[shape_key] = id
+		}
 		if anon_cacheable_st && all_complete {
 			tt.anon_struct_ids[anon_key_st] = id
 		}
@@ -11467,10 +11527,23 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		return types.add_dynamic(tt, elem), true
 	}
 	if len(te.type_args) > 0 {
+		is_union_name := false
 		for g in tt.generic_unions {
-			if g.name == te.name || same_base_name(g.name, te.name) {
-				return instantiate_generic_union(tt, te, diags)
+			if g.name == te.name {
+				is_union_name = true
+				break
 			}
+		}
+		if !is_union_name {
+			for g in tt.generic_unions {
+				if same_base_name(g.name, te.name) {
+					is_union_name = true
+					break
+				}
+			}
+		}
+		if is_union_name {
+			return instantiate_generic_union(tt, te, diags)
 		}
 		return instantiate_generic_struct(tt, te, diags)
 	}
@@ -14781,7 +14854,9 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				if !coerce_expr(c, else_e, result_type) {
 					return nil
 				}
-			} else if (is_const_int_expr(then_e) || then_e.kind == .Float_Literal) && coerce_expr(c, then_e, else_e.type) {
+			} else if types.is_float(&c.program.types, then_e.type) && types.is_integer(&c.program.types, else_e.type) && coerce_expr(c, else_e, then_e.type) {
+				result_type = then_e.type
+			} else if ((is_const_int_expr(then_e) && types.is_integer(&c.program.types, then_e.type)) || then_e.kind == .Float_Literal) && coerce_expr(c, then_e, else_e.type) {
 				result_type = else_e.type
 			} else if saved_exp_t != types.INVALID && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, saved_exp_t)) == .Union && coerce_expr(c, then_e, saved_exp_t) && coerce_expr(c, else_e, saved_exp_t) {
 				result_type = saved_exp_t
@@ -15284,6 +15359,13 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				if !simd_broadcast_coerce(c, left, right.type) {
 					coerce_expr(c, left, right.type)
 				}
+			}
+		}
+		if left.type != right.type && types.is_float(&c.program.types, left.type) && types.is_float(&c.program.types, right.type) {
+			if _, rc_f := checked_const_float_value(c, right); rc_f {
+				coerce_expr(c, right, left.type)
+			} else if _, lc_f := checked_const_float_value(c, left); lc_f {
+				coerce_expr(c, left, right.type)
 			}
 		}
 		out := new_expr(c)
@@ -19620,7 +19702,14 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			}
 			inner_ac := check_expr(c, e.args[0], false)
 			if inner_ac != nil && c.expected_type != types.INVALID && inner_ac.type != c.expected_type {
-				coerce_expr(c, inner_ac, c.expected_type)
+				if !coerce_expr(c, inner_ac, c.expected_type) {
+					conv_ac := new_expr(c)
+					conv_ac.kind = .Conversion
+					conv_ac.type = c.expected_type
+					conv_ac.pos = e.pos
+					conv_ac.left = inner_ac
+					return conv_ac
+				}
 			}
 			return inner_ac
 		}
@@ -21855,7 +21944,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 			conv_base := call_cb
 			target_type, is_conversion := conversion_target(e.name)
 			if !is_conversion {
-				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd || types.kind_of(&c.program.types, tid) == .Struct || types.kind_of(&c.program.types, tid) == .String || types.kind_of(&c.program.types, tid) == .CString || types.kind_of(&c.program.types, tid) == .Slice) {
+				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd || types.kind_of(&c.program.types, tid) == .Struct || types.kind_of(&c.program.types, tid) == .String || types.kind_of(&c.program.types, tid) == .CString || types.kind_of(&c.program.types, tid) == .Slice || types.kind_of(&c.program.types, tid) == .Array || types.kind_of(&c.program.types, tid) == .Bit_Set || types.kind_of(&c.program.types, tid) == .Dynamic || types.kind_of(&c.program.types, tid) == .Map || types.kind_of(&c.program.types, tid) == .Quaternion64 || types.kind_of(&c.program.types, tid) == .Quaternion128 || types.kind_of(&c.program.types, tid) == .Quaternion256 || types.kind_of(&c.program.types, tid) == .Complex64 || types.kind_of(&c.program.types, tid) == .Complex128 || types.kind_of(&c.program.types, tid) == .Matrix) {
 					target_type = tid
 					is_conversion = true
 				}
@@ -21864,7 +21953,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 				target_type, is_conversion = conversion_target(conv_base)
 			}
 			if !is_conversion {
-				if tid2, tid2_ok := type_id_from_name(&c.program.types, conv_base); tid2_ok && (types.is_integer(&c.program.types, tid2) || types.is_float(&c.program.types, tid2) || types.kind_of(&c.program.types, tid2) == .Pointer || types.kind_of(&c.program.types, tid2) == .Rawptr || types.kind_of(&c.program.types, tid2) == .Simd || tid2 == types.BOOL) {
+				if tid2, tid2_ok := type_id_from_name(&c.program.types, conv_base); tid2_ok && (types.is_integer(&c.program.types, tid2) || types.is_float(&c.program.types, tid2) || types.kind_of(&c.program.types, tid2) == .Pointer || types.kind_of(&c.program.types, tid2) == .Rawptr || types.kind_of(&c.program.types, tid2) == .Simd || tid2 == types.BOOL || types.kind_of(&c.program.types, tid2) == .Array) {
 					target_type = tid2
 					is_conversion = true
 				}
@@ -22023,7 +22112,7 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 					out.left = arg
 					return out
 				}
-				if !types.is_integer_kind(arg_kind) && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Simd && types.kind_of(&c.program.types, target_type) == .Simd) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !((types.is_complex(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) || (types.is_quaternion(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type))) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && !(types.is_distinct(&c.program.types, target_type) && types.elem_of(&c.program.types, target_type) == arg.type) && arg.type != target_type {
+				if !types.is_integer_kind(arg_kind) && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .Typeid && arg_kind != .Context && !types.is_enum(&c.program.types, arg.type) && !types.is_distinct(&c.program.types, arg.type) && arg_kind != .Bit_Set && !(arg_kind == .Simd && types.kind_of(&c.program.types, target_type) == .Simd) && !(arg_kind == .Bool && types.is_integer_kind(types.kind_of(&c.program.types, target_type))) && !(types.is_integer_kind(types.kind_of(&c.program.types, target_type)) && (arg_kind == .Pointer || arg_kind == .Multi_Pointer || arg_kind == .Rawptr || arg_kind == .CString)) && !(types.is_complex(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type)) && !(types.is_quaternion(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) && !((types.is_complex(&c.program.types, arg.type) && types.is_quaternion(&c.program.types, target_type)) || (types.is_quaternion(&c.program.types, arg.type) && types.is_complex(&c.program.types, target_type))) && !(target_type == types.RAWPTR && arg_kind == .Procedure) && !(types.kind_of(&c.program.types, target_type) == .Bool && arg_kind == .Bool) && !(types.is_distinct(&c.program.types, target_type) && types.elem_of(&c.program.types, target_type) == arg.type) && !(arg_kind == .Array && target_kind_str == .Array) && arg.type != target_type {
 diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", e.name, type_name(&c.program.types, arg.type))
 					return nil
 				}
@@ -26150,6 +26239,12 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	sp("placeholders", &t_sp, show_timings)
 	alias_candidates := make([dynamic]int, 0, 64)
 	for &cd_ac, ci_ac in file.consts {
+		// Nested declarations inside generic procedures are resolved per
+		// instantiation (with the enclosing polymorphic substitutions), not
+		// during top-level declaration collection.
+		if cd_ac.is_poly_nested {
+			continue
+		}
 		if const_may_be_type_alias(cd_ac.expr) || is_generic_template_call(&program.types, cd_ac.expr) {
 			append(&alias_candidates, ci_ac)
 		}
@@ -26481,6 +26576,9 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			pending = false
 			for &cd2 in file.consts {
+				if cd2.is_poly_nested {
+					continue
+				}
 				if _, exists2 := program.types.array_len_consts[cd2.name]; !exists2 {
 					if v2, vok2 := eval_array_len_expr2(&program.types, cd2.expr, &program.types.array_len_consts); vok2 {
 						program.types.array_len_consts[cd2.name] = v2

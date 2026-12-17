@@ -7768,6 +7768,10 @@ emit_string_transcode :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 }
 
 @(private)
+lane_scalar_kind :: proc(k: types.Kind) -> bool {
+	return types.is_integer_kind(k) || k == .Bool || k == .F16 || k == .F32 || k == .F64
+}
+
 emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -7861,7 +7865,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 		return
 	}
-	if src == .Simd && dst == .Simd {
+	if (src == .Simd || src == .Array) && (dst == .Simd || dst == .Array) && lane_scalar_kind(types.kind_of(tt, types.elem_of(tt, expr.left.type))) && lane_scalar_kind(types.kind_of(tt, types.elem_of(tt, expr.type))) {
 		src_elem_s := types.elem_of(tt, expr.left.type)
 		dst_elem_s := types.elem_of(tt, expr.type)
 		if src_elem_s == dst_elem_s {

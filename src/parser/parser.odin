@@ -33,6 +33,7 @@ Parser :: struct {
 	range_counter: int,
 	iter_counter: int,
 	pending_is_test: bool,
+	pending_is_builtin: bool,
 	pending_is_init: bool,
 	pending_is_fini: bool,
 	pending_is_static: bool,
@@ -105,6 +106,9 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			if text_of(file, peek(p)) == "thread_local" {
 				p.pending_is_thread_local = true
 			}
+			if text_of(file, peek(p)) == "builtin" {
+				p.pending_is_builtin = true
+			}
 			advance(p)
 			continue
 		}
@@ -123,6 +127,9 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			}
 			if tok.kind == .Ident && depth == 1 && text_of(file, tok) == "thread_local" {
 				p.pending_is_thread_local = true
+			}
+			if tok.kind == .Ident && depth == 1 && text_of(file, tok) == "builtin" {
+				p.pending_is_builtin = true
 			}
 			if tok.kind == .Ident && depth == 1 {
 				tkname := text_of(file, tok)
@@ -3538,6 +3545,8 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 @(private)
 parse_proc_group :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Proc_Group_Decl, ok: bool) {
 	gd.private_file = private_file_value(p)
+	gd.is_builtin_wrapper = p.pending_is_builtin
+	p.pending_is_builtin = false
 	p.pending_private_file = false
 	p.pending_private_explicit = false
 	name_tok := advance(p)
@@ -5266,6 +5275,11 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 		delete(params)
 		return false
 	}
+	if len(p.poly_scope) > 0 {
+		for &nc_pn in p.nested_consts[snap_consts:] {
+			nc_pn.is_poly_nested = true
+		}
+	}
 	mangle_nested_decls(p, body, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs)
 	delete(p.poly_scope)
 	p.poly_scope = saved_poly_scope
@@ -5278,6 +5292,8 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 @(private)
 parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast.Proc, ok: bool) {
 	pd.private_file = private_file_value(p)
+	pd.is_builtin_wrapper = p.pending_is_builtin
+	p.pending_is_builtin = false
 	p.pending_private_file = false
 	p.pending_private_explicit = false
 	pd.foreign_link_name = p.pending_link_name
