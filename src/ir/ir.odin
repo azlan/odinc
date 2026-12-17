@@ -161,13 +161,16 @@ Block :: struct {
 
 Function :: struct {
 	name:     string,
-	params:   []Value_ID, // entry parameters, allocated by the caller
-	blocks:   [dynamic]Block,
-	insts:    [dynamic]Inst,
-	values:   [dynamic]Value,
-	operands: [dynamic]Value_ID,
-	phi_preds: [dynamic]Block_ID,
-	arena:    arena.Arena, // owns per-function data that outlives the builder
+	params:   [dynamic]Value_ID, // entry parameters
+	// Declared result types, parallel to Ret operands. May be empty when the
+	// function's returns are only known from its Ret instructions.
+	return_types: [dynamic]types.ID,
+	blocks:       [dynamic]Block,
+	insts:        [dynamic]Inst,
+	values:       [dynamic]Value,
+	operands:     [dynamic]Value_ID,
+	phi_preds:    [dynamic]Block_ID,
+	arena:        arena.Arena, // owns per-function data that outlives the builder
 }
 
 // value_class classifies a type into the representation the backend keeps it
@@ -224,9 +227,8 @@ function_destroy :: proc(fn: ^Function) {
 	delete(fn.values)
 	delete(fn.operands)
 	delete(fn.phi_preds)
-	if fn.params != nil {
-		delete(fn.params)
-	}
+	delete(fn.params)
+	delete(fn.return_types)
 	arena.destroy(&fn.arena)
 	fn^ = Function{}
 }
@@ -350,4 +352,112 @@ ret :: proc(b: ^Builder, value: Value_ID) {
 
 ret_void :: proc(b: ^Builder) {
 	_ = append_inst(b, Inst{kind = .Ret})
+}
+
+// --- Extended builder helpers (M8.1) ---
+
+// add_param declares an entry-block parameter. Parameters are pre-defined
+// values of the entry block (Value.inst == max(u32)); lowering maps checked
+// procedure parameters to them one-to-one.
+add_param :: proc(b: ^Builder, type: types.ID) -> Value_ID {
+	id := Value_ID(len(b.fn.values))
+	append(&b.fn.values, Value{inst = max(u32), type = type, class = value_class(b.tt, type)})
+	append(&b.fn.params, id)
+	return id
+}
+
+// add_return_type records a declared result type of the function.
+add_return_type :: proc(b: ^Builder, type: types.ID) {
+	append(&b.fn.return_types, type)
+}
+
+// alloca reserves an addressable object of `type` (frame slot). The result is a
+// pointer to `type`; the element type is recovered with types.elem_of.
+alloca :: proc(b: ^Builder, type: types.ID) -> Value_ID {
+	return append_inst(b, Inst{
+		kind = .Alloca,
+		type = types.add_pointer(b.tt, type),
+		size = i64(types.size_of(b.tt, type)),
+		align = i64(types.align_of(b.tt, type)),
+	})
+}
+
+load :: proc(b: ^Builder, ptr: Value_ID, type: types.ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{ptr})
+	return append_inst(b, Inst{kind = .Load, type = type, args_start = start, args_len = n})
+}
+
+store :: proc(b: ^Builder, ptr: Value_ID, value: Value_ID) {
+	start, n := push_operands(b, []Value_ID{ptr, value})
+	_ = append_inst(b, Inst{kind = .Store, args_start = start, args_len = n})
+}
+
+unary :: proc(b: ^Builder, kind: Inst_Kind, type: types.ID, x: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{x})
+	return append_inst(b, Inst{kind = kind, type = type, args_start = start, args_len = n})
+}
+
+// convert emits a conversion instruction; `op` carries the signedness flag for
+// Ext (1 = sign extend).
+convert :: proc(b: ^Builder, kind: Inst_Kind, type: types.ID, x: Value_ID, op: u8 = 0) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{x})
+	return append_inst(b, Inst{kind = kind, type = type, op = op, args_start = start, args_len = n})
+}
+
+copy_value :: proc(b: ^Builder, x: Value_ID) -> Value_ID {
+	return unary(b, .Copy, b.fn.values[int(x)].type, x)
+}
+
+fcmp :: proc(b: ^Builder, pred: Cmp_Pred, x, y: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{x, y})
+	return append_inst(b, Inst{kind = .FCmp, type = types.BOOL, op = u8(pred), args_start = start, args_len = n})
+}
+
+select_value :: proc(b: ^Builder, type: types.ID, cond, a, c: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{cond, a, c})
+	return append_inst(b, Inst{kind = .Select, type = type, args_start = start, args_len = n})
+}
+
+// phi adds a Phi to the current block. incoming and preds are parallel; preds
+// must list the same blocks as the block's predecessors, in order.
+phi :: proc(b: ^Builder, type: types.ID, incoming: []Value_ID, preds: []Block_ID) -> Value_ID {
+	assert(len(incoming) == len(preds))
+	start, n := push_operands(b, incoming)
+	pred_start := u32(len(b.fn.phi_preds))
+	append(&b.fn.phi_preds, ..preds)
+	return append_inst(b, Inst{kind = .Phi, type = type, args_start = start, args_len = n, preds_start = pred_start})
+}
+
+proc_addr :: proc(b: ^Builder, type: types.ID, proc_index: int) -> Value_ID {
+	return append_inst(b, Inst{kind = .Proc_Addr, type = type, int_value = u64(proc_index)})
+}
+
+global_addr :: proc(b: ^Builder, type: types.ID, global_index: int) -> Value_ID {
+	return append_inst(b, Inst{kind = .Global_Addr, type = type, int_value = u64(global_index)})
+}
+
+// call emits a Call. args[0] is the callee; the rest are the call arguments in
+// Odin order. ret_type is types.INVALID for void calls.
+call :: proc(b: ^Builder, callee: Value_ID, args: []Value_ID, ret_type: types.ID) -> Value_ID {
+	all := make([]Value_ID, len(args) + 1)
+	defer delete(all)
+	all[0] = callee
+	copy(all[1:], args)
+	start, n := push_operands(b, all)
+	return append_inst(b, Inst{kind = .Call, type = ret_type, args_start = start, args_len = n})
+}
+
+field_ptr :: proc(b: ^Builder, base: Value_ID, offset: int, ptr_type: types.ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{base})
+	return append_inst(b, Inst{kind = .Field_Ptr, type = ptr_type, args_start = start, args_len = n, size = i64(offset)})
+}
+
+// elem_ptr computes base + index*stride + offset.
+elem_ptr :: proc(b: ^Builder, base, index: Value_ID, stride, offset: int, ptr_type: types.ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{base, index})
+	return append_inst(b, Inst{kind = .Elem_Ptr, type = ptr_type, args_start = start, args_len = n, size = i64(stride), align = i64(offset)})
+}
+
+unreachable :: proc(b: ^Builder) {
+	_ = append_inst(b, Inst{kind = .Unreachable})
 }
