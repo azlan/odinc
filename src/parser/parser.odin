@@ -7577,7 +7577,9 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if base.kind == .Field && base.left != nil && base.left.kind == .Ident {
 			if tok.kind == .LBrace && !p.suppress_struct_literal {
 				pkg_name := base.left.name
-				free(base.left)
+				// NOTE: base.left is allocated from the parser's expression
+				// arena; it must not be freed individually here (doing so
+				// corrupted the heap).
 				base.left = nil
 				base.kind = .Struct_Literal
 				base.pkg = pkg_name
