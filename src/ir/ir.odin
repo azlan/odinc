@@ -423,6 +423,15 @@ copy_value :: proc(b: ^Builder, x: Value_ID) -> Value_ID {
 	return unary(b, .Copy, b.fn.values[int(x)].type, x)
 }
 
+// pair_lo / pair_hi extract one machine word of a 2-word value.
+pair_lo :: proc(b: ^Builder, type: types.ID, x: Value_ID) -> Value_ID {
+	return unary(b, .Pair_Lo, type, x)
+}
+
+pair_hi :: proc(b: ^Builder, type: types.ID, x: Value_ID) -> Value_ID {
+	return unary(b, .Pair_Hi, type, x)
+}
+
 fcmp :: proc(b: ^Builder, pred: Cmp_Pred, x, y: Value_ID) -> Value_ID {
 	start, n := push_operands(b, []Value_ID{x, y})
 	return append_inst(b, Inst{kind = .FCmp, type = types.BOOL, op = u8(pred), args_start = start, args_len = n})

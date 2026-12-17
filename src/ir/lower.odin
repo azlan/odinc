@@ -166,7 +166,9 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 			continue
 		}
 		cls := value_class(tt, local.type)
-		if cls == .Int || cls == .Float {
+		// Pair locals (string/slice/any) are 16-byte memory objects; the
+		// selector legalizes their loads/stores word by word.
+		if cls == .Int || cls == .Float || cls == .Pair_Int {
 			l.local_addr[i] = alloca(&l.b, local.type)
 		}
 	}
@@ -648,6 +650,18 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		return proc_addr(&l.b, e.type, e.callee)
+
+	case .Len:
+		x := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.left.type) == .Pair_Int {
+			// string/slice/any: the length is the second machine word.
+			return pair_hi(&l.b, e.type, x)
+		}
+		lower_fail(l, "len of unsupported type")
+		return INVALID_VALUE
 
 	case .Transmute:
 		x := lower_expr(l, e.left)
