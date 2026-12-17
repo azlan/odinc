@@ -198,7 +198,7 @@ decode_raw_string :: proc(l: ^Lower, raw: string) -> ([]u8, bool) {
 	}
 	fake: source.File
 	fake.text = raw
-	tok := lexer.Token{kind = .String_Lit, pos = 0, end = len(raw), line = 1}
+	tok := lexer.Token{kind = .String_Lit, pos = 0, end = u32(len(raw)), line = 1}
 	return parser.lower_decode_string(&l.helper, &fake, tok)
 }
 

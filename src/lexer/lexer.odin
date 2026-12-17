@@ -106,22 +106,35 @@ Token_Kind :: enum u8 {
 	Percent_Percent_Equals,
 }
 
+Token_Flags :: enum u8 {
+	Imaginary,
+	Int_Overflow,
+}
+
+// Literal payloads are mutually exclusive by token kind, so they share one
+// 16-byte raw union. Together with 32-bit positions this keeps Token at 32
+// bytes, small enough that copies are a few moves instead of a memmove call.
+Token_Num :: struct #raw_union {
+	int: struct {
+		value: u64,
+		hi: u64,
+	},
+	float: struct {
+		value: f64,
+		bits: u64,
+	},
+}
+
 Token :: struct {
-	// Packed flags first so the 8-byte-aligned fields below need no padding:
-	// the token is copied constantly in the lexer and parser, so its size is
-	// on the hot path.
+	// Packed flags first so the 4-byte-aligned positions below need no padding.
 	kind: Token_Kind,
-	imaginary: bool,
-	int_overflow: bool,
+	flags: bit_set[Token_Flags; u8],
 	float_ndigits: u8,
-	pos: int,
-	end: int,
-	line: int,
-	imag_component: int,
-	int_value: u64,
-	int_hi: u64,
-	float_bits: u64,
-	float_value: f64,
+	imag_component: u8,
+	pos: u32,
+	end: u32,
+	line: u32,
+	num: Token_Num,
 }
 
 token_kind_name :: proc(kind: Token_Kind) -> string {
@@ -245,7 +258,7 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 		}
 		tok := &toks[n]
 		scan_token(&l, tok)
-		tok.line = l.line
+		tok.line = u32(l.line)
 		n += 1
 		if tok.kind == .Invalid {
 			break
@@ -259,9 +272,9 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 	{
 		tok := &toks[n]
 		tok.kind = .EOF
-		tok.pos = l.pos
-		tok.end = l.pos
-		tok.line = l.line
+		tok.pos = u32(l.pos)
+		tok.end = u32(l.pos)
+		tok.line = u32(l.line)
 	}
 	n += 1
 	return toks[:n]
@@ -569,8 +582,13 @@ set_token :: #force_inline proc(out: ^Token, kind: Token_Kind, start, end: int) 
 	// assignment would memset the literal payload and memmove the entire
 	// Token for every token in the file.
 	out.kind = kind
-	out.pos = start
-	out.end = end
+	out.pos = u32(start)
+	out.end = u32(end)
+}
+
+@(private)
+tok_of :: #force_inline proc(kind: Token_Kind, start, end: int) -> Token {
+	return Token{kind = kind, pos = u32(start), end = u32(end)}
 }
 
 // Punctuation that is always one token: the dispatch below can return it
@@ -737,7 +755,7 @@ scan_char :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	l.pos += 1 // opening quote
 	if l.pos >= len(text) || text[l.pos] == '\n' {
 		diag.add(l.diags, start, "unterminated character literal")
-		return Token{kind = .Invalid, pos = start, end = l.pos}
+		return tok_of(.Invalid, start, l.pos)
 	}
 	value := u64(0)
 	c := text[l.pos]
@@ -745,7 +763,7 @@ scan_char :: proc(l: ^Lexer) -> Token #no_bounds_check {
 		l.pos += 1
 		if l.pos >= len(text) {
 			diag.add(l.diags, start, "unterminated character literal")
-			return Token{kind = .Invalid, pos = start, end = l.pos}
+			return tok_of(.Invalid, start, l.pos)
 		}
 		e := text[l.pos]
 		l.pos += 1
@@ -774,13 +792,13 @@ scan_char :: proc(l: ^Lexer) -> Token #no_bounds_check {
 		case 'x':
 			if l.pos + 1 >= len(text) {
 				diag.add(l.diags, start, "incomplete hex escape sequence")
-				return Token{kind = .Invalid, pos = start, end = l.pos}
+				return tok_of(.Invalid, start, l.pos)
 			}
 			hi, hi_ok := digit_value(text[l.pos])
 			lo, lo_ok := digit_value(text[l.pos + 1])
 			if !hi_ok || !lo_ok || hi >= 16 || lo >= 16 {
 				diag.add(l.diags, start, "invalid hex escape sequence")
-				return Token{kind = .Invalid, pos = start, end = l.pos}
+				return tok_of(.Invalid, start, l.pos)
 			}
 			value = (hi << 4) | lo
 			l.pos += 2
@@ -788,7 +806,7 @@ scan_char :: proc(l: ^Lexer) -> Token #no_bounds_check {
 			ndigits := 4 if e == 'u' else 8
 			if l.pos + ndigits > len(text) {
 				diag.add(l.diags, start, "incomplete unicode escape sequence")
-				return Token{kind = .Invalid, pos = start, end = l.pos}
+				return tok_of(.Invalid, start, l.pos)
 			}
 			cp: u64 = 0
 			valid := true
@@ -799,18 +817,18 @@ scan_char :: proc(l: ^Lexer) -> Token #no_bounds_check {
 			}
 			if !valid || cp > 0x10FFFF {
 				diag.add(l.diags, start, "invalid unicode escape sequence")
-				return Token{kind = .Invalid, pos = start, end = l.pos}
+				return tok_of(.Invalid, start, l.pos)
 			}
 			value = cp
 			l.pos += ndigits
 		case:
 			diag.add(l.diags, start, "unsupported escape sequence '\\%c'", rune(e))
-			return Token{kind = .Invalid, pos = start, end = l.pos}
+			return tok_of(.Invalid, start, l.pos)
 		}
 	} else {
 		if c == '\'' {
 			diag.add(l.diags, start, "empty character literal")
-			return Token{kind = .Invalid, pos = start, end = l.pos}
+			return tok_of(.Invalid, start, l.pos)
 		}
 		// Decode one UTF-8 rune (char literals are runes).
 		if c < 0x80 {
@@ -827,15 +845,15 @@ scan_char :: proc(l: ^Lexer) -> Token #no_bounds_check {
 			l.pos += 4
 		} else {
 			diag.add(l.diags, start, "invalid UTF-8 in character literal")
-			return Token{kind = .Invalid, pos = start, end = l.pos + 1}
+			return tok_of(.Invalid, start, l.pos + 1)
 		}
 	}
 	if l.pos >= len(text) || text[l.pos] != '\'' {
 		diag.add(l.diags, start, "unterminated character literal; expected closing quote")
-		return Token{kind = .Invalid, pos = start, end = l.pos}
+		return tok_of(.Invalid, start, l.pos)
 	}
 	l.pos += 1 // closing quote
-	return Token{kind = .Char_Lit, pos = start, end = l.pos, int_value = value}
+	return Token{kind = .Char_Lit, pos = u32(start), end = u32(l.pos), num = {int = {value = value}}}
 }
 
 @(private)
@@ -854,11 +872,11 @@ scan_raw_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 			}
 			if c == '`' && l.pos + 1 < len(text) && text[l.pos] == '`' && text[l.pos + 1] == '`' {
 				l.pos += 2
-				return Token{kind = .String_Lit, pos = start, end = l.pos}
+				return tok_of(.String_Lit, start, l.pos)
 			}
 		}
 		diag.add(l.diags, start, "unterminated raw string literal")
-		return Token{kind = .Invalid, pos = start, end = l.pos}
+		return tok_of(.Invalid, start, l.pos)
 	}
 	l.pos += 1 // opening backtick
 	for l.pos < len(text) {
@@ -867,12 +885,12 @@ scan_raw_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 		}
 		if text[l.pos] == '`' {
 			l.pos += 1
-			return Token{kind = .String_Lit, pos = start, end = l.pos}
+			return tok_of(.String_Lit, start, l.pos)
 		}
 		l.pos += 1
 	}
 	diag.add(l.diags, start, "unterminated raw string literal")
-	return Token{kind = .Invalid, pos = start, end = l.pos}
+	return tok_of(.Invalid, start, l.pos)
 }
 
 @(private)
@@ -901,11 +919,11 @@ scan_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 			}
 			if c == '"' && l.pos + 1 < len(text) && text[l.pos] == '"' && text[l.pos + 1] == '"' {
 				l.pos += 2
-				return Token{kind = .String_Lit, pos = start, end = l.pos}
+				return tok_of(.String_Lit, start, l.pos)
 			}
 		}
 		diag.add(l.diags, start, "unterminated string literal")
-		return Token{kind = .Invalid, pos = start, end = l.pos}
+		return tok_of(.Invalid, start, l.pos)
 	}
 	l.pos += 1 // opening quote
 	closed := false
@@ -932,9 +950,9 @@ scan_string :: proc(l: ^Lexer) -> Token #no_bounds_check {
 
 	if !closed {
 		diag.add(l.diags, start, "unterminated string literal")
-		return Token{kind = .Invalid, pos = start, end = l.pos}
+		return tok_of(.Invalid, start, l.pos)
 	}
-	return Token{kind = .String_Lit, pos = start, end = l.pos}
+	return tok_of(.String_Lit, start, l.pos)
 }
 
 @(private)
@@ -990,7 +1008,10 @@ scan_number :: proc(l: ^Lexer) -> Token #no_bounds_check {
 		} else {
 			fv = transmute(f64)bits
 		}
-		return Token{kind = .Float_Lit, pos = start_pos, end = l.pos, float_value = fv, float_bits = bits, float_ndigits = u8(ndigits)}
+		tok := Token{kind = .Float_Lit, pos = u32(start_pos), end = u32(l.pos), float_ndigits = u8(ndigits)}
+		tok.num.float.value = fv
+		tok.num.float.bits = bits
+		return tok
 	}
 
 	// Hex, octal and binary prefixes are always integer literals.
@@ -1120,14 +1141,17 @@ scan_float :: proc(l: ^Lexer) -> Token #no_bounds_check {
 		}
 	}
 
-	return Token{
+	tok := Token{
 		kind = .Float_Lit,
-		pos = start,
-		end = l.pos,
-		float_value = value if ok else 0,
-		imaginary = imaginary,
-		imag_component = imag_component_f,
+		pos = u32(start),
+		end = u32(l.pos),
+		imag_component = u8(imag_component_f),
 	}
+	tok.num.float.value = value if ok else 0
+	if imaginary {
+		tok.flags |= {.Imaginary}
+	}
+	return tok
 }
 
 @(private)
@@ -1232,14 +1256,19 @@ scan_int :: proc(l: ^Lexer) -> Token #no_bounds_check {
 
 	v64 := u64(value) if valid else 0
 	hi64 := u64(value >> 64) if valid else 0
-	return Token{
+	tok := Token{
 		kind = .Int_Lit,
-		pos = start,
-		end = l.pos,
-		int_value = v64,
-		int_hi = hi64,
-		int_overflow = int_overflow,
-		imaginary = imaginary,
-		imag_component = imag_component_i,
+		pos = u32(start),
+		end = u32(l.pos),
+		imag_component = u8(imag_component_i),
 	}
+	tok.num.int.value = v64
+	tok.num.int.hi = hi64
+	if int_overflow {
+		tok.flags |= {.Int_Overflow}
+	}
+	if imaginary {
+		tok.flags |= {.Imaginary}
+	}
+	return tok
 }

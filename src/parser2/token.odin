@@ -446,19 +446,19 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 	i := 0
 	for i < len(tokens) {
 		lt := tokens[i]
-		for scan < lt.pos && scan < len(file.text) {
+		for scan < int(lt.pos) && scan < len(file.text) {
 			if file.text[scan] == '\n' {
 				start_line += 1
 			}
 			scan += 1
 		}
-		text := file.text[lt.pos:lt.end]
+		text := file.text[int(lt.pos):int(lt.end)]
 
 		// `---` (uninitialized value) is one token officially.
 		if lt.kind == .Minus && i + 2 < len(tokens) &&
 		   tokens[i+1].kind == .Minus && tokens[i+2].kind == .Minus &&
-		   tokens[i+1].pos == lt.end && tokens[i+2].pos == tokens[i+1].end {
-			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Uninit, text = file.text[lt.pos:tokens[i+2].end], pos = lt.pos, end = tokens[i+2].end, line = lt.line}, start_line, file.text)
+		   int(tokens[i+1].pos) == int(lt.end) && int(tokens[i+2].pos) == int(tokens[i+1].end) {
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Uninit, text = file.text[int(lt.pos):int(tokens[i+2].end)], pos = int(lt.pos), end = int(tokens[i+2].end), line = int(lt.line)}, start_line, file.text)
 			i += 3
 			continue
 		}
@@ -467,33 +467,33 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 		if lt.kind == .Dot_Dot {
 			if i + 1 < len(tokens) {
 				nt := tokens[i+1]
-				if nt.pos == lt.end && (nt.kind == .Lt || nt.kind == .Assign) {
+				if int(nt.pos) == int(lt.end) && (nt.kind == .Lt || nt.kind == .Assign) {
 					kind := Kind.Token_RangeHalf
 					if nt.kind == .Assign {
 						kind = .Token_RangeFull
 					}
-					adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = kind, text = file.text[lt.pos:nt.end], pos = lt.pos, end = nt.end, line = lt.line}, start_line, file.text)
+					adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = kind, text = file.text[int(lt.pos):int(nt.end)], pos = int(lt.pos), end = int(nt.end), line = int(lt.line)}, start_line, file.text)
 					i += 2
 					continue
 				}
 			}
-			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Ellipsis, text = text, pos = lt.pos, end = lt.end, line = lt.line}, start_line, file.text)
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Ellipsis, text = text, pos = int(lt.pos), end = int(lt.end), line = int(lt.line)}, start_line, file.text)
 			i += 1
 			continue
 		}
 
 		// `#+...` at the start of a line is a file tag token officially.
 		if lt.kind == .Hash && i + 1 < len(tokens) &&
-		   tokens[i+1].kind == .Plus && tokens[i+1].pos == lt.end {
-			at_line_start := n == 0 || buf[n-1].line < lt.line
+		   tokens[i+1].kind == .Plus && int(tokens[i+1].pos) == int(lt.end) {
+			at_line_start := n == 0 || buf[n-1].line < int(lt.line)
 			if at_line_start {
 				j := i + 1
-				end := tokens[j].end
-				for j + 1 < len(tokens) && tokens[j+1].line == lt.line {
+				end := int(tokens[j].end)
+				for j + 1 < len(tokens) && int(tokens[j+1].line) == int(lt.line) {
 					j += 1
-					end = tokens[j].end
+					end = int(tokens[j].end)
 				}
-				adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_FileTag, text = file.text[lt.pos:end], pos = lt.pos, end = end, line = lt.line}, start_line, file.text)
+				adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_FileTag, text = file.text[int(lt.pos):end], pos = int(lt.pos), end = end, line = int(lt.line)}, start_line, file.text)
 				i = j + 1
 				continue
 			}
@@ -501,13 +501,13 @@ adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
 
 		#partial switch lt.kind {
 		case .Colon_Colon:
-			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Colon, text = ":", pos = lt.pos, end = lt.pos + 1, line = lt.line}, start_line, file.text)
-			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Colon, text = ":", pos = lt.pos + 1, end = lt.end, line = lt.line}, start_line, file.text)
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Colon, text = ":", pos = int(lt.pos), end = int(lt.pos) + 1, line = int(lt.line)}, start_line, file.text)
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Colon, text = ":", pos = int(lt.pos) + 1, end = int(lt.end), line = int(lt.line)}, start_line, file.text)
 		case .Colon_Equals:
-			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Colon, text = ":", pos = lt.pos, end = lt.pos + 1, line = lt.line}, start_line, file.text)
-			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Eq, text = "=", pos = lt.pos + 1, end = lt.end, line = lt.line}, start_line, file.text)
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Colon, text = ":", pos = int(lt.pos), end = int(lt.pos) + 1, line = int(lt.line)}, start_line, file.text)
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = .Token_Eq, text = "=", pos = int(lt.pos) + 1, end = int(lt.end), line = int(lt.line)}, start_line, file.text)
 		case:
-			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = map_lexer_kind(lt.kind, text), text = text, pos = lt.pos, end = lt.end, line = lt.line}, start_line, file.text)
+			adapt_flush(&buf, &n, &pending, &has_pending, Token{kind = map_lexer_kind(lt.kind, text), text = text, pos = int(lt.pos), end = int(lt.end), line = int(lt.line)}, start_line, file.text)
 		}
 		i += 1
 	}

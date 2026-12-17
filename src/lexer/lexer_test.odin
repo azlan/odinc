@@ -42,8 +42,8 @@ main :: proc() -> int {
 		}
 	}
 	testing.expect_value(t, tokens[2].kind, Token_Kind.Ident)
-	testing.expect_value(t, tokens[12].int_value, u64(0x10))
-	testing.expect_value(t, tokens[14].int_value, u64(2))
+	testing.expect_value(t, tokens[12].num.int.value, u64(0x10))
+	testing.expect_value(t, tokens[14].num.int.value, u64(2))
 }
 
 @(test)
@@ -64,7 +64,7 @@ test_lex_integer_bases :: proc(t: ^testing.T) {
 	for tok in tokens {
 		if tok.kind == .Int_Lit {
 			if idx < len(want) {
-				testing.expect_value(t, tok.int_value, want[idx])
+				testing.expect_value(t, tok.num.int.value, want[idx])
 			}
 			idx += 1
 		}
@@ -99,13 +99,13 @@ test_lex_float_literals :: proc(t: ^testing.T) {
 	}
 	want_values := []f64{1.5, 0.0, 123.0, 1000.0, 0.015, 20000.0}
 	for i in 0 ..< len(want_values) {
-		if !testing.expect(t, math.abs(tokens[i].float_value - want_values[i]) < 1e-9) {
+		if !testing.expect(t, math.abs(tokens[i].num.float.value - want_values[i]) < 1e-9) {
 			return
 		}
 	}
-	testing.expect_value(t, tokens[6].int_value, u64(42))
-	testing.expect_value(t, tokens[7].int_value, u64(255))
-	testing.expect_value(t, tokens[8].int_value, u64(1))
+	testing.expect_value(t, tokens[6].num.int.value, u64(42))
+	testing.expect_value(t, tokens[7].num.int.value, u64(255))
+	testing.expect_value(t, tokens[8].num.int.value, u64(1))
 }
 
 @(test)
@@ -293,16 +293,16 @@ K :: true
 		if tok.kind == .EOF {
 			break
 		}
-		one := lex_literal_at(&file, &diags, tok.pos)
+		one := lex_literal_at(&file, &diags, int(tok.pos))
 		testing.expect_value(t, one.kind, tok.kind)
 		testing.expect_value(t, one.end, tok.end)
-		testing.expect_value(t, one.int_value, tok.int_value)
-		testing.expect_value(t, one.int_hi, tok.int_hi)
-		testing.expect_value(t, one.int_overflow, tok.int_overflow)
-		testing.expect_value(t, one.float_value, tok.float_value)
-		testing.expect_value(t, one.float_bits, tok.float_bits)
+		testing.expect_value(t, one.num.int.value, tok.num.int.value)
+		testing.expect_value(t, one.num.int.hi, tok.num.int.hi)
+		testing.expect_value(t, one.flags & {.Int_Overflow} != {}, tok.flags & {.Int_Overflow} != {})
+		testing.expect_value(t, one.num.float.value, tok.num.float.value)
+		testing.expect_value(t, one.num.float.bits, tok.num.float.bits)
 		testing.expect_value(t, one.float_ndigits, tok.float_ndigits)
-		testing.expect_value(t, one.imaginary, tok.imaginary)
+		testing.expect_value(t, one.flags & {.Imaginary} != {}, tok.flags & {.Imaginary} != {})
 		testing.expect_value(t, one.imag_component, tok.imag_component)
 	}
 	testing.expect_value(t, len(diags.items), 0)

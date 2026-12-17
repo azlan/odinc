@@ -271,30 +271,30 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 	}
 	#partial switch tok.kind {
 	case .Int_Lit:
-		if tok.imaginary {
+		if .Imaginary in tok.flags {
 			e.kind = .Imaginary_Literal
-			e.float_value = f64(tok.int_value)
-			e.imag_component = tok.imag_component
+			e.float_value = f64(tok.num.int.value)
+			e.imag_component = int(tok.imag_component)
 		} else {
 			e.kind = .Int_Literal
-			e.int_value = tok.int_value
-			e.int_hi = tok.int_hi
-			e.int_overflow = tok.int_overflow
+			e.int_value = tok.num.int.value
+			e.int_hi = tok.num.int.hi
+			e.int_overflow = .Int_Overflow in tok.flags
 		}
 	case .Float_Lit:
-		if tok.imaginary {
+		if .Imaginary in tok.flags {
 			e.kind = .Imaginary_Literal
-			e.float_value = tok.float_value
-			e.imag_component = tok.imag_component
+			e.float_value = tok.num.float.value
+			e.imag_component = int(tok.imag_component)
 		} else {
 			e.kind = .Float_Literal
-			e.float_value = tok.float_value
-			e.float_bits = tok.float_bits
+			e.float_value = tok.num.float.value
+			e.float_bits = tok.num.float.bits
 			e.float_ndigits = tok.float_ndigits
 		}
 	case .Char_Lit:
 		e.kind = .Char_Literal
-		e.int_value = tok.int_value
+		e.int_value = tok.num.int.value
 	case .String_Lit:
 		e.kind = .String_Literal
 		if bytes, bytes_ok := parser.lower_decode_string(&l.helper, l.src, tok); bytes_ok {

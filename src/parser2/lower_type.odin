@@ -211,7 +211,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 				}
 			case .Basic_Lit:
 				if tok, ok := literal_token(l, n.b.begin); ok {
-					te.array_len = int(tok.int_value)
+					te.array_len = int(tok.num.int.value)
 				}
 			case .Selector_Expr:
 				if n.b.b != nil {
@@ -383,9 +383,9 @@ lower_array_count :: proc(l: ^Lower, n: ^Node, te: ^ast.Type_Expr, is_cols: bool
 	case .Basic_Lit:
 		if tok, ok := literal_token(l, x.begin); ok && tok.kind == .Int_Lit {
 			if is_cols {
-				te.mat_cols = int(tok.int_value)
+				te.mat_cols = int(tok.num.int.value)
 			} else {
-				te.array_len = int(tok.int_value)
+				te.array_len = int(tok.num.int.value)
 			}
 			return
 		}
