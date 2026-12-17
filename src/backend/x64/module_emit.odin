@@ -2117,6 +2117,9 @@ ensure_hash_cstr_helper :: proc(m: ^Module_Builder) -> int {
 	mov_r64_r64(e, .RAX, .RSI)
 	mov_r64_imm64(e, .R8, 0xcbf29ce484222325)
 	xor_r64_r64(e, .RAX, .R8)
+	// A nil cstring hashes as zero bytes (cstring_len(nil) == 0).
+	test_r64_r64(e, .RDI, .RDI)
+	emit_jcc(&pb, .E, done)
 	bind_label(&pb, loop)
 	movzx_r32_m8(e, .R9, .RDI, 0)
 	test_r64_r64(e, .R9, .R9)
@@ -2154,6 +2157,14 @@ ensure_eq_cstr_helper :: proc(m: ^Module_Builder) -> int {
 	eq := new_label(&pb)
 	neq := new_label(&pb)
 	// RDI=lhs cstring ptr, RSI=rhs cstring ptr
+	// Match the official cstring_eq: equal pointers are equal, and a nil
+	// pointer only equals another nil pointer (not a non-nil empty string).
+	cmp_r64_r64(e, .RDI, .RSI)
+	emit_jcc(&pb, .E, eq)
+	test_r64_r64(e, .RDI, .RDI)
+	emit_jcc(&pb, .E, neq)
+	test_r64_r64(e, .RSI, .RSI)
+	emit_jcc(&pb, .E, neq)
 	bind_label(&pb, loop)
 	movzx_r32_m8(e, .RAX, .RDI, 0)
 	movzx_r32_m8(e, .RCX, .RSI, 0)

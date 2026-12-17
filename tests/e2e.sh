@@ -849,6 +849,22 @@ main :: proc() {
 	}
 }'
 
+build_and_run cstring_map_nil_key 0 'package main
+
+import "core:os"
+
+main :: proc() {
+	m: map[cstring]int
+	m[nil] = 7
+	v, ok := m[nil]
+	if !ok { os.exit(1) }
+	if v != 7 { os.exit(2) }
+	if _, ok2 := m[cstring("missing")]; ok2 { os.exit(3) }
+	k: cstring = nil
+	delete_key(&m, k)
+	if _, ok3 := m[k]; ok3 { os.exit(4) }
+}'
+
 build_and_run_output foreign_strcmp 0 "same" 'package main
 
 foreign import libc "system:c"
