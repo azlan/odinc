@@ -1255,14 +1255,14 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			if peek_kind(p) == .LParen {
 				returns, returns_ok := parse_return_list_params(p, file)
 				if !returns_ok {
-					delete(params)
+					// node.proc_params aliases the params buffer and the node is
+					// tracked in owned_types, so destroy_file frees it later.
 					return nil, false
 				}
 				node.proc_returns = returns
 			} else {
 				rt_expr, rt_ok := parse_type_expr(p, file)
 				if !rt_ok {
-					delete(params)
 					return nil, false
 				}
 				rets := make([dynamic]ast.Param, 0, 1)
