@@ -2016,7 +2016,7 @@ register_symbol_scoped :: proc(ctx: ^Load_Context, pkg_index: int, orig: string,
 }
 
 @(private)
-symbol_lookup :: proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (string, bool) #no_bounds_check {
+symbol_lookup :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (string, bool) #no_bounds_check {
 	if name == "_" {
 		return "", false
 	}

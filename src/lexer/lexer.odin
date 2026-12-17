@@ -294,7 +294,7 @@ is_digit :: #force_inline proc(c: u8) -> bool {
 }
 
 @(private)
-digit_value :: proc(c: u8) -> (value: u64, ok: bool) #no_bounds_check {
+digit_value :: #force_inline proc(c: u8) -> (value: u64, ok: bool) #no_bounds_check {
 	switch {
 	case c >= '0' && c <= '9':
 		return u64(c - '0'), true
@@ -307,7 +307,7 @@ digit_value :: proc(c: u8) -> (value: u64, ok: bool) #no_bounds_check {
 }
 
 @(private)
-skip_trivia :: proc(l: ^Lexer) #no_bounds_check {
+skip_trivia :: #force_inline proc(l: ^Lexer) #no_bounds_check {
 	text := l.file.text
 	for l.pos < len(text) {
 		c := text[l.pos]
@@ -425,7 +425,7 @@ skip_trivia :: proc(l: ^Lexer) #no_bounds_check {
 }
 
 @(private)
-keyword_kind :: proc(word: string) -> Token_Kind #no_bounds_check {
+keyword_kind :: #force_inline proc(word: string) -> Token_Kind #no_bounds_check {
 	n := len(word)
 	switch n {
 	case 2:

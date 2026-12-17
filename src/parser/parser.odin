@@ -269,7 +269,7 @@ expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) #no_bo
 }
 
 @(private)
-expect_ok :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool #no_bounds_check {
+expect_ok :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool #no_bounds_check {
 	if p.tokens[p.at].kind == kind {
 		if p.at + 1 < len(p.tokens) {
 			p.at += 1
@@ -288,7 +288,7 @@ expect_opt :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.T
 }
 
 @(private)
-loc_from_tok :: proc(file: ^source.File, tok: lexer.Token) -> (line, col: int) #no_bounds_check {
+loc_from_tok :: #force_inline proc(file: ^source.File, tok: lexer.Token) -> (line, col: int) #no_bounds_check {
 	i := tok.pos
 	for i > 0 && file.text[i - 1] != '\n' {
 		i -= 1

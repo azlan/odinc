@@ -6723,7 +6723,7 @@ named_param_matches :: proc(local_name, aname: string) -> bool {
 	return false
 }
 
-call_base_name :: proc(name: string) -> string #no_bounds_check {
+call_base_name :: #force_inline proc(name: string) -> string #no_bounds_check {
 	for i := len(name) - 1; i >= 0; i -= 1 {
 		if name[i] == '$' {
 			return name[i + 1:]

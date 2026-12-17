@@ -463,12 +463,12 @@ table_destroy :: proc(t: ^Table) {
 	t^ = Table{}
 }
 
-info_of :: proc(t: ^Table, id: ID) -> ^Info #no_bounds_check {
+info_of :: #force_inline proc(t: ^Table, id: ID) -> ^Info #no_bounds_check {
 	assert(id >= 0 && id < ID(len(t.infos)))
 	return &t.infos[id]
 }
 
-kind_of :: proc(t: ^Table, id: ID) -> Kind {
+kind_of :: #force_inline proc(t: ^Table, id: ID) -> Kind {
 	return info_of(t, id).kind
 }
 
@@ -486,7 +486,7 @@ size_of :: proc(t: ^Table, id: ID) -> int #no_bounds_check {
 	if cur <= 0 || cur >= ID(len(t.infos)) {
 		return 0
 	}
-	info := t.infos[cur]
+	info := &t.infos[cur]
 	if info.kind == .Array {
 		return size_of(t, info.elem) * info.array_len
 	}
@@ -503,7 +503,7 @@ align_of :: proc(t: ^Table, id: ID) -> int {
 	if cur <= 0 || cur >= ID(len(t.infos)) {
 		return 1
 	}
-	info := t.infos[cur]
+	info := &t.infos[cur]
 	if info.kind == .Array {
 		return align_of(t, info.elem)
 	}
@@ -1401,7 +1401,7 @@ fixed_cap_len_offset :: proc(t: ^Table, elem: ID, cap: int) -> int {
 
 add_fixed_dynamic :: proc(t: ^Table, elem: ID, cap: int) -> ID {
 	for id in 0 ..< len(t.infos) {
-		info_f := t.infos[id]
+		info_f := &t.infos[id]
 		if info_f.kind == .Dynamic && info_f.is_fixed_cap && info_f.elem == elem && info_f.array_len == cap {
 			return ID(id)
 		}
@@ -1553,7 +1553,7 @@ soa_rebuild_fields :: proc(t: ^Table, id: ID) {
 
 add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
 	for id in 0 ..< len(t.infos) {
-		inf := t.infos[id]
+		inf := &t.infos[id]
 		if inf.kind == .Soa && inf.elem == elem && inf.soa_kind == soa_kind && inf.array_len == n {
 			if !t.structs[inf.struct_index].complete {
 				soa_rebuild_fields(t, ID(id))
@@ -1588,7 +1588,7 @@ add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
 
 add_soa_pointer :: proc(t: ^Table, soa_type: ID) -> ID {
 	for id in 0 ..< len(t.infos) {
-		inf := t.infos[id]
+		inf := &t.infos[id]
 		if inf.kind == .Soa_Pointer && inf.elem == soa_type {
 			return ID(id)
 		}
@@ -1784,7 +1784,7 @@ push_subst :: proc(t: ^Table, name: string, id: ID) {
 	t.subst_index[name] = len(t.subst_names) - 1
 }
 
-lookup_int_subst :: proc(t: ^Table, name: string) -> (int, bool) {
+lookup_int_subst :: #force_inline proc(t: ^Table, name: string) -> (int, bool) {
 	if p := int_subst_pos(t, name); p >= 0 {
 		return t.int_subst_values[p], true
 	}
