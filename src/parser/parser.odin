@@ -7538,15 +7538,19 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if p.at > 0 && tok.line != p.tokens[p.at - 1].line {
 			break
 		}
-		if tok.kind == .LBrace && base.kind == .Call && base.left != nil && (base.left.kind == .Ident || base.left.kind == .Field) && !p.suppress_struct_literal {
+		if tok.kind == .LBrace && base.kind == .Call && !p.suppress_struct_literal && ((base.left != nil && (base.left.kind == .Ident || base.left.kind == .Field)) || base.name != "") {
 			// Generic compound literal: Type(args){...}
 			callee_c := base.left
-			te_c := new_type_expr(p, .Named, callee_c.pos)
-			if callee_c.kind == .Field && callee_c.left != nil && callee_c.left.kind == .Ident {
-				te_c.pkg = callee_c.left.name
-				te_c.name = callee_c.name
-			} else if callee_c.kind == .Ident {
-				te_c.name = callee_c.name
+			te_c := new_type_expr(p, .Named, base.pos)
+			if callee_c != nil {
+				if callee_c.kind == .Field && callee_c.left != nil && callee_c.left.kind == .Ident {
+					te_c.pkg = callee_c.left.name
+					te_c.name = callee_c.name
+				} else if callee_c.kind == .Ident {
+					te_c.name = callee_c.name
+				}
+			} else {
+				te_c.name = base.name
 			}
 			te_c.type_args = make([]^ast.Type_Expr, len(base.args))
 			for arg_c, i_c in base.args {
@@ -7568,7 +7572,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			}
 			node_c := alloc_expr(p)
 			node_c.kind = .Struct_Literal
-			node_c.pos = callee_c.pos
+			node_c.pos = callee_c.pos if callee_c != nil else base.pos
 			node_c.name = te_c.name
 			node_c.type_expr = te_c
 			node_c.args = fields_c
