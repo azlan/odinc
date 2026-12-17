@@ -4522,10 +4522,10 @@ rewrite_expr_ref_name :: proc(e: ^ast.Expr, from_name, to_name: string) {
 	if (e.kind == .Ident || e.kind == .Call || e.kind == .Struct_Literal) && e.name == from_name {
 		e.name = to_name
 	}
-	rewrite_expr_ref_name(e.left, from_name, to_name)
-	rewrite_expr_ref_name(e.right, from_name, to_name)
-	rewrite_expr_ref_name(e.low, from_name, to_name)
-	rewrite_expr_ref_name(e.high, from_name, to_name)
+	if e.left != nil { rewrite_expr_ref_name(e.left, from_name, to_name) }
+	if e.right != nil { rewrite_expr_ref_name(e.right, from_name, to_name) }
+	if e.low != nil { rewrite_expr_ref_name(e.low, from_name, to_name) }
+	if e.high != nil { rewrite_expr_ref_name(e.high, from_name, to_name) }
 	for a in e.args {
 		rewrite_expr_ref_name(a, from_name, to_name)
 	}
