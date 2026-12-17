@@ -339,8 +339,9 @@ for idx in "${INDICES[@]}"; do
 	plex=0 prod=0 prodmsg="-"
 	IFS=$'\t' read -r ostatus omsg <"$TMP/oracle/$idx" || true
 	IFS=$'\t' read -r lex p2 p2msg _ <"$TMP/parser/$idx.parser2" || true
-	IFS=$'\t' read -r plex prod prodmsg _ <"$TMP/parser/$idx.production" || true
-	if [ "$USE_PRODUCTION" = 0 ]; then
+	if [ "$USE_PRODUCTION" = 1 ]; then
+		IFS=$'\t' read -r plex prod prodmsg _ <"$TMP/parser/$idx.production" || true
+	else
 		plex=2 prod=0 prodmsg="-"
 	fi
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
