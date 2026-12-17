@@ -187,7 +187,15 @@ literal_token :: proc(l: ^Lower, pos: int) -> (lexer.Token, bool) {
 // decode_raw_string decodes a raw Odin string token text (quotes included).
 // It re-uses the production parser's decoder on a synthetic file so escape
 // handling (including multi-line literals) stays identical.
+//
+// Only a quoted literal is decodable: callers also pass node text from
+// expressions (e.g. a `when` ternary used as a foreign import path), whose text
+// is empty. The decoder assumes at least the two delimiters and would slice
+// [1:-1] on an empty buffer, so reject anything that is not a quoted literal.
 decode_raw_string :: proc(l: ^Lower, raw: string) -> ([]u8, bool) {
+	if len(raw) < 2 || (raw[0] != '"' && raw[0] != '`') {
+		return nil, false
+	}
 	fake: source.File
 	fake.text = raw
 	tok := lexer.Token{kind = .String_Lit, pos = 0, end = len(raw), line = 1}
@@ -656,6 +664,10 @@ lower_foreign_import :: proc(l: ^Lower, n: ^Node) {
 			continue
 		}
 		spec := ""
+		// A path can also be a constant expression (e.g. `LIB when LIB != ""
+		// else "system:x"`), which has no literal text. ast.Foreign_Lib.spec
+		// is a plain string, so such paths are not decodable yet; skip them
+		// instead of decoding non-literal text.
 		if bytes, ok := decode_raw_string(l, path_node.text); ok {
 			spec = string(bytes)
 			append(&l.owned_bytes, bytes)

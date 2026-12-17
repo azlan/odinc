@@ -4445,6 +4445,15 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A foreign import path may be a constant expression (a when ternary), not only
+# a string literal: lowering must not decode its empty node text as a string.
+build_and_run_parser2 foreign_import_when_path_parser2 42 'package main
+foreign import lib {
+	"system:c",
+	"x" when true else "y",
+}
+main :: proc() -> int { return 42 }'
+
 build_and_run never_returning 42 'package main
 die :: proc() -> ! {
 	panic("boom")
