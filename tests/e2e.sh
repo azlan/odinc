@@ -6266,6 +6266,11 @@ check :: proc($E: typeid) {
 	if !ok || len(d) != 0 || popped.a != 11 || popped.b != 22 { panic("bad pop_safe") }
 	_, ok2 := pop_safe(&d)
 	if ok2 { panic("empty pop_safe ok") }
+	soa: #soa[dynamic]E
+	defer delete(soa)
+	append(&soa, E{33, 44})
+	sp, sok := pop_safe(&soa)
+	if !sok || len(soa) != 0 || sp.a != 33 || sp.b != 44 { panic("bad soa pop_safe") }
 }
 main :: proc() {
 	E :: struct { a: int, b: u8 }

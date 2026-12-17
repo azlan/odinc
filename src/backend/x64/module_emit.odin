@@ -13814,6 +13814,56 @@ emit_pop_safe_multi :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
 	cursor := 0
 	val_slot := return_slot_offset(tt, call.type, &cursor)
 	ok_slot := return_slot_offset(tt, types.BOOL, &cursor)
+	if types.kind_of(tt, strip_distinct_mat(tt, call.left.type)) == .Soa {
+		// #soa arrays keep their elements in per-field columns, so gather the
+		// last element like the single-value .Pop path instead of indexing a
+		// flat data pointer.
+		soa_id_ps := strip_distinct_mat(tt, call.left.type)
+		soa_info_ps := types.info_of(tt, soa_id_ps)
+		len_off_s: i32 = i32(types.soa_len_offset(tt, soa_id_ps))
+		if soa_info_ps.soa_kind == 4 {
+			len_off_s = i32(types.size_of(tt, soa_id_ps) - 8)
+		}
+		done_s := new_label(p)
+		emit_lvalue_addr(p, call.left)
+		mov_r64_m64(e, .RDX, .RAX, len_off_s)
+		test_r64_r64(e, .RDX, .RDX)
+		emit_jcc(p, .E, done_s)
+		len_node := new(checked.Expr)
+		len_node.kind = .Len
+		len_node.type = types.INT
+		len_node.pos = call.pos
+		len_node.left = call.left
+		one_node := new(checked.Expr)
+		one_node.kind = .Int_Literal
+		one_node.type = types.INT
+		one_node.pos = call.pos
+		one_node.int_value = 1
+		idx_node := new(checked.Expr)
+		idx_node.kind = .Binary
+		idx_node.binary_op = .Sub
+		idx_node.type = types.INT
+		idx_node.pos = call.pos
+		idx_node.left = len_node
+		idx_node.right = one_node
+		syn := new(checked.Expr)
+		syn.kind = .Index
+		syn.pos = call.pos
+		syn.left = call.left
+		syn.right = idx_node
+		syn.type = soa_info_ps.elem
+		emit_soa_gather(p, syn)
+		emit_load_at_rax(p, soa_info_ps.elem)
+		emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot))
+		emit_lvalue_addr(p, call.left)
+		mov_r64_m64(e, .RCX, .RAX, len_off_s)
+		sub_r64_imm32(e, .RCX, 1)
+		mov_m64_r64(e, .RAX, len_off_s, .RCX)
+		mov_r64_imm64(e, .RAX, 1)
+		emit_store_value_at_rbp(p, types.BOOL, -i32(buf_off) + i32(ok_slot))
+		bind_label(p, done_s)
+		return buf_off
+	}
 	elem_size := types.size_of(tt, call.type)
 	emit_lvalue_addr(p, call.left)
 	len_off_ps: i32 = 8
