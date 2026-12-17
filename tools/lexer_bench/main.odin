@@ -10,6 +10,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:time"
+import "core:sys/posix"
 
 import "../../src/diag"
 import "../../src/lexer"
@@ -61,15 +62,35 @@ run_once :: proc(m: Mode, file: ^source.File, diags: ^diag.List) -> int {
 	return 0
 }
 
-bench :: proc(m: Mode, file: ^source.File, iters: int) -> time.Duration {
-	best := time.Duration(max(i64))
+// cpu_now is the calling thread's CPU time: stable under load from other
+// processes, unlike wall clock.
+cpu_now :: proc() -> time.Duration {
+	ts: posix.timespec
+	posix.clock_gettime(.THREAD_CPUTIME_ID, &ts)
+	return time.Duration(ts.tv_sec) * time.Second + time.Duration(ts.tv_nsec)
+}
+
+Run_Time :: struct {
+	wall: time.Duration,
+	cpu:  time.Duration,
+}
+
+bench :: proc(m: Mode, file: ^source.File, iters: int) -> Run_Time {
+	best := Run_Time{wall = time.Duration(max(i64)), cpu = time.Duration(max(i64))}
 	for _ in 0 ..< iters {
 		diags: diag.List
-		start := time.tick_now()
+		c0 := cpu_now()
+		w0 := time.tick_now()
 		run_once(m, file, &diags)
-		elapsed := time.tick_diff(start, time.tick_now())
-		if elapsed < best {
-			best = elapsed
+		w1 := time.tick_now()
+		c1 := cpu_now()
+		wall := time.tick_diff(w0, w1)
+		cpu := c1 - c0
+		if wall < best.wall {
+			best.wall = wall
+		}
+		if cpu < best.cpu {
+			best.cpu = cpu
 		}
 		diag.destroy(&diags)
 	}
@@ -111,11 +132,11 @@ main :: proc() {
 	defer source.file_destroy(&file)
 
 	fmt.printf("corpus: %s (%d bytes), best of %d\n", path, len(data), iters)
-	fmt.printf("%-14s %10s %10s %10s\n", "pipeline", "ms", "MB/s", "tokens")
+	fmt.printf("%-14s %10s %10s %10s %10s\n", "pipeline", "wall ms", "cpu ms", "MB/s", "tokens")
 	mb := f64(len(data)) / (1024.0 * 1024.0)
 
 	modes := []Mode{.Lexer, .Lexer2, .Lexer_Adapter}
-	results := make([]time.Duration, len(modes))
+	results := make([]Run_Time, len(modes))
 	defer delete(results)
 	counts := make([]int, len(modes))
 	defer delete(counts)
@@ -126,23 +147,24 @@ main :: proc() {
 		results[i] = bench(m, &file, iters)
 	}
 
-	// Report lexer2 relative to the other two, plus the adapter overhead.
+	// MB/s is based on CPU time: this machine is shared, so wall clock varies.
 	for m, i in modes {
 		d := results[i]
-		ms := time.duration_milliseconds(d)
 		mbs := 0.0
-		if d > 0 {
-			mbs = mb / (f64(time.duration_nanoseconds(d)) / 1e9)
+		if d.cpu > 0 {
+			mbs = mb / (f64(time.duration_nanoseconds(d.cpu)) / 1e9)
 		}
-		fmt.printf("%-14s %10.3f %10.1f %10d\n", mode_name(m), ms, mbs, counts[i])
+		fmt.printf("%-14s %10.3f %10.3f %10.1f %10d\n",
+			mode_name(m), time.duration_milliseconds(d.wall),
+			time.duration_milliseconds(d.cpu), mbs, counts[i])
 	}
-	base := results[0]
+	base := results[0].cpu
 	for m, i in modes {
 		if i == 0 {
 			continue
 		}
-		rel := f64(results[i]) / f64(base) * 100.0
-		fmt.printf("%-14s %.1f%% of lexer time\n", mode_name(m), rel)
+		rel := f64(results[i].cpu) / f64(base) * 100.0
+		fmt.printf("%-14s %.1f%% of lexer CPU time\n", mode_name(m), rel)
 	}
 }
 
