@@ -11920,7 +11920,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		{
 			{
 				sk_sl := types.kind_of(&p.m.program.types, expr.type)
-				if sk_sl == .Slice || sk_sl == .String || sk_sl == .Dynamic || sk_sl == .Array || sk_sl == .Struct || sk_sl == .Simd || sk_sl == .Map || sk_sl == .Union || sk_sl == .Any || sk_sl == .Context {
+				if sk_sl == .Slice || sk_sl == .String || sk_sl == .Dynamic || sk_sl == .Array || sk_sl == .Matrix || sk_sl == .Struct || sk_sl == .Simd || sk_sl == .Map || sk_sl == .Union || sk_sl == .Any || sk_sl == .Context {
 					temp_off_sl := alloc_temp(p, types.size_of(&p.m.program.types, expr.type))
 					emit_zero_bytes_at_rbp(p, -i32(temp_off_sl), types.size_of(&p.m.program.types, expr.type))
 					lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_sl))

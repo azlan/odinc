@@ -186,6 +186,9 @@ Table :: struct {
 	unions: [dynamic]Union_Data,
 	array_len_consts: map[string]int,
 	const_array_lens: map[string]int,
+	// Array lengths of global variables, consulted only by len() folding:
+	// `len(global)` is constant but `[global]` is not a valid array length.
+	global_array_lens: map[string]int,
 	string_consts: map[string]string,
 	anon_enum_members: map[ID][]Anon_Enum_Member,
 	enum_member_values: map[string]u64,
@@ -367,8 +370,10 @@ table_init :: proc(t: ^Table) {
 	add_endian_type(t, "u64be", U64, 2)
 	add_endian_type(t, "i128be", I128, 2)
 	add_endian_type(t, "u128be", U128, 2)
+	add_endian_type(t, "f16le", F16, 1)
 	add_endian_type(t, "f32le", F32, 1)
 	add_endian_type(t, "f64le", F64, 1)
+	add_endian_type(t, "f16be", F16, 2)
 	add_endian_type(t, "f32be", F32, 2)
 	add_endian_type(t, "f64be", F64, 2)
 	add_enum(t, "Error_Pos_Style", INT)
@@ -405,6 +410,9 @@ table_destroy :: proc(t: ^Table) {
 	}
 	if t.const_array_lens != nil {
 		delete(t.const_array_lens)
+	}
+	if t.global_array_lens != nil {
+		delete(t.global_array_lens)
 	}
 	if t.string_consts != nil {
 		delete(t.string_consts)

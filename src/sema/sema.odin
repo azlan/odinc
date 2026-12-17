@@ -439,6 +439,35 @@ base_name_after_last_dollar :: proc(name: string) -> string {
 	return name
 }
 
+// Suffix of a mangled name after the package qualifier (`pkg$Name` -> `Name`),
+// used as a fallback key for the array-length maps. `Name$fileN` marks a
+// file-private declaration: `fileN` is a file index, not a qualifier, so it
+// must never be stripped - every file-private declaration in file N would
+// alias to the same key.
+@(private)
+const_lookup_suffix :: proc(name: string) -> (string, bool) {
+	for ci := len(name) - 1; ci >= 0; ci -= 1 {
+		if name[ci] != '$' {
+			continue
+		}
+		suffix := name[ci + 1:]
+		if len(suffix) > 4 && suffix[:4] == "file" {
+			digits_only := true
+			for ch in suffix[4:] {
+				if ch < '0' || ch > '9' {
+					digits_only = false
+					break
+				}
+			}
+			if digits_only {
+				return "", false
+			}
+		}
+		return suffix, true
+	}
+	return "", false
+}
+
 @(private)
 mangled_orig_name :: proc(name: string) -> string {
 	for ci in 0 ..< len(name) {
@@ -3525,6 +3554,16 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				if tid_ln_ok {
 					if fc_ln, fc_ln_ok := soa_elem_field_count(env.tt, tid_ln); fc_ln_ok {
 						return Const_Value{type = types.INT, int_value = u64(fc_ln)}, true
+					}
+				}
+			}
+			if arg_ln.kind == .Ident && env.tt.global_array_lens != nil {
+				if gv_ln, gv_ln_ok := env.tt.global_array_lens[arg_ln.name]; gv_ln_ok {
+					return Const_Value{type = types.INT, int_value = u64(gv_ln)}, true
+				}
+				if suffix_ln, suffix_ok_ln := const_lookup_suffix(arg_ln.name); suffix_ok_ln {
+					if gv2_ln, gv2_ln_ok := env.tt.global_array_lens[suffix_ln]; gv2_ln_ok {
+						return Const_Value{type = types.INT, int_value = u64(gv2_ln)}, true
 					}
 				}
 			}
@@ -7113,6 +7152,29 @@ poly_bound_matches :: proc(tt: ^types.Table, bound, at: types.ID) -> bool {
 	return false
 }
 
+// Binds or verifies one matrix dimension against the polymorphic bounds.
+@(private)
+infer_matrix_dim :: proc(int_bounds: ^[dynamic]Int_Bound, name: string, lit: int, actual: int) -> bool {
+	if name == "" || name == "?" {
+		return lit == 0 || lit == actual
+	}
+	if name[0] == '$' {
+		return bind_int_bound(int_bounds, name, actual)
+	}
+	if v, ok := find_int_bound(int_bounds[:], name); ok {
+		return v == actual
+	}
+	buf := make([]u8, 1 + len(name))
+	buf[0] = '$'
+	copy(buf[1:], name)
+	v2, ok2 := find_int_bound(int_bounds[:], string(buf))
+	delete(buf)
+	if ok2 {
+		return v2 == actual
+	}
+	return true
+}
+
 infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at_in: types.ID, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound) -> bool {
 	at := at_in
 	if at == types.CONTEXT {
@@ -7343,6 +7405,21 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 			return false
 		}
 		return infer_poly_from_type(c, tmpl, te.elem, sinfo_sc.elem, bounds, int_bounds)
+	case .Matrix:
+		if types.kind_of(&c.program.types, at_base) != .Matrix {
+			return false
+		}
+		minfo_mx := types.info_of(&c.program.types, at_base)
+		if !infer_poly_from_type(c, tmpl, te.elem, minfo_mx.elem, bounds, int_bounds) {
+			return false
+		}
+		if !infer_matrix_dim(int_bounds, te.array_len_name, te.array_len, minfo_mx.mat_rows) {
+			return false
+		}
+		if !infer_matrix_dim(int_bounds, te.mat_cols_name, te.mat_cols, minfo_mx.mat_cols) {
+			return false
+		}
+		return true
 	case .Array:
 		if types.kind_of(&c.program.types, at_base) != .Array {
 			return false
@@ -10571,6 +10648,16 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 					return gv_al, true
 				}
 			}
+			if arg_al.kind == .Ident && tt.global_array_lens != nil {
+				if gv_gl, gv_gl_ok := tt.global_array_lens[arg_al.name]; gv_gl_ok {
+					return gv_gl, true
+				}
+				if suffix_gl, suffix_ok_gl := const_lookup_suffix(arg_al.name); suffix_ok_gl {
+					if gv2_gl, gv2_gl_ok := tt.global_array_lens[suffix_gl]; gv2_gl_ok {
+						return gv2_gl, true
+					}
+				}
+			}
 			if arg_al.kind == .Ident && tt.const_array_lens != nil {
 				if lv_al, lv_ok_al := tt.const_array_lens[arg_al.name]; lv_ok_al {
 					return lv_al, true
@@ -10583,12 +10670,9 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 					return lv2_al, true
 				}
 				delete(dbuf2_al)
-				for ci2_al := len(arg_al.name) - 1; ci2_al >= 0; ci2_al -= 1 {
-					if arg_al.name[ci2_al] == '$' {
-						if lv3_al, lv3_ok_al := tt.const_array_lens[arg_al.name[ci2_al + 1:]]; lv3_ok_al {
-							return lv3_al, true
-						}
-						break
+				if suffix_al, suffix_ok_al := const_lookup_suffix(arg_al.name); suffix_ok_al {
+					if lv3_al, lv3_ok_al := tt.const_array_lens[suffix_al]; lv3_ok_al {
+						return lv3_al, true
 					}
 				}
 			}
@@ -10803,6 +10887,12 @@ find_array_len_enum :: proc(tt: ^types.Table, name: string) -> types.ID {
 resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (int, bool) {
 	if te.array_len_expr != nil {
 		if tt.array_len_consts == nil {
+			// The map is filled per package during the preamble, which can
+			// run after an early layout pass. Lengths that do not need it
+			// (len of a global array, enum lengths) still resolve.
+			if v, ok := eval_array_len_expr2(tt, te.array_len_expr, nil); ok {
+				return v, true
+			}
 			if !expr_has_poly_ref(te.array_len_expr) {
 				diag.add(diags, te.pos, "array length must be a compile-time constant")
 			}
@@ -10956,11 +11046,8 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 			}
 			if v, vok := eval_array_len_expr2(tt, cd.expr, &tt.array_len_consts); vok {
 				tt.array_len_consts[cd.name] = v
-				for ci := len(cd.name) - 1; ci >= 0; ci -= 1 {
-					if cd.name[ci] == '$' {
-						tt.array_len_consts[cd.name[ci + 1:]] = v
-						break
-					}
+				if suffix, suffix_ok := const_lookup_suffix(cd.name); suffix_ok {
+					tt.array_len_consts[suffix] = v
 				}
 				pass_progress = true
 				changed = true
@@ -11004,11 +11091,8 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 			}
 			if aok_al {
 				tt.const_array_lens[cd_al.name] = alen_al
-				for ci_al := len(cd_al.name) - 1; ci_al >= 0; ci_al -= 1 {
-					if cd_al.name[ci_al] == '$' {
-						tt.const_array_lens[cd_al.name[ci_al + 1:]] = alen_al
-						break
-					}
+				if suffix_al, suffix_ok_al := const_lookup_suffix(cd_al.name); suffix_ok_al {
+					tt.const_array_lens[suffix_al] = alen_al
 				}
 				progress_al = true
 				changed = true
@@ -11029,11 +11113,8 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 			}
 			if v, vok := eval_array_len_expr2(tt, gd_tc.expr, &tt.array_len_consts); vok {
 				tt.array_len_consts[gd_tc.name] = v
-				for ci := len(gd_tc.name) - 1; ci >= 0; ci -= 1 {
-					if gd_tc.name[ci] == '$' {
-						tt.array_len_consts[gd_tc.name[ci + 1:]] = v
-						break
-					}
+				if suffix, suffix_ok := const_lookup_suffix(gd_tc.name); suffix_ok {
+					tt.array_len_consts[suffix] = v
 				}
 				pass_progress = true
 				changed = true
@@ -11041,6 +11122,31 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 		}
 		if !pass_progress {
 			break
+		}
+	}
+	// Array lengths of global variables, so `len(global)` folds in type
+	// positions (struct fields are laid out before globals get their types).
+	// `[global]` must stay invalid, so these are not in array_len_consts.
+	if tt.global_array_lens == nil {
+		tt.global_array_lens = make(map[string]int)
+	}
+	for &gd_gl in file.globals {
+		te_gl := gd_gl.type_expr
+		if te_gl == nil && gd_gl.expr != nil && gd_gl.expr.kind == .Array_Literal {
+			te_gl = gd_gl.expr.type_expr
+		}
+		if te_gl == nil || te_gl.kind != .Array || te_gl.array_len_expr != nil {
+			continue
+		}
+		scratch_gl: diag.List
+		alen_gl, aok_gl := resolve_array_len(tt, te_gl, &scratch_gl)
+		diag.destroy(&scratch_gl)
+		if !aok_gl || alen_gl < 0 {
+			continue
+		}
+		tt.global_array_lens[gd_gl.name] = alen_gl
+		if suffix_gl, suffix_ok_gl := const_lookup_suffix(gd_gl.name); suffix_ok_gl {
+			tt.global_array_lens[suffix_gl] = alen_gl
 		}
 	}
 	return changed
@@ -11338,6 +11444,16 @@ eval_array_len_scoped :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 					return len(sv2_l), true
 				}
 				delete(dbuf_l)
+			}
+			if arg_l.kind == .Ident && c.program.types.global_array_lens != nil {
+				if gv_l, gv_l_ok := c.program.types.global_array_lens[arg_l.name]; gv_l_ok {
+					return gv_l, true
+				}
+				if suffix_l, suffix_ok_l := const_lookup_suffix(arg_l.name); suffix_ok_l {
+					if gv2_l, gv2_l_ok := c.program.types.global_array_lens[suffix_l]; gv2_l_ok {
+						return gv2_l, true
+					}
+				}
 			}
 			if arg_l.kind == .Ident && c.program.types.const_array_lens != nil {
 				if lv_l, lv_ok_l := c.program.types.const_array_lens[arg_l.name]; lv_ok_l {
@@ -12789,6 +12905,22 @@ checked_const_float_value :: proc(c: ^Checker, expr: ^checked.Expr) -> (f64, boo
 		return 0, false
 	}
 	return 0, false
+}
+
+// Untyped float constant expressions (literals, constant idents, arithmetic
+// on them) default to f64 but adapt to any float type, like Float_Literal.
+is_const_float_expr :: proc(c: ^Checker, expr: ^checked.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	if expr.kind == .Float_Literal {
+		return true
+	}
+	if expr.type != types.F64 {
+		return false
+	}
+	_, ok := checked_const_float_value(c, expr)
+	return ok
 }
 
 is_const_int_expr :: proc(expr: ^checked.Expr) -> bool {
@@ -14443,6 +14575,38 @@ is_b8_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
 	return name_b8 == "b8" || name_b8 == "b16" || name_b8 == "b32" || name_b8 == "b64"
 }
 
+// Untyped float constant expressions: float (or int) literals, references to
+// unshadowed constants, and arithmetic on them. They adapt to any float
+// parameter, so overload scoring must not treat their default f64 type as an
+// exact match (e.g. math.pow(p, 1.0/3.0) with p: f16 must pick pow_f16).
+@(private)
+ast_is_untyped_float_const :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	#partial switch e.kind {
+	case .Float_Literal, .Int_Literal, .Char_Literal:
+		return true
+	case .Ident:
+		if c == nil || scopes_lookup(&c.scopes, e.name) >= 0 {
+			return false
+		}
+		if c.const_env != nil && find_const(c.const_env, e.name) >= 0 {
+			return true
+		}
+		return false
+	case .Unary:
+		return e.unary_op != .Not && ast_is_untyped_float_const(c, e.left)
+	case .Binary:
+		#partial switch e.binary_op {
+		case .Add, .Sub, .Mul, .Quo:
+			return ast_is_untyped_float_const(c, e.left) && ast_is_untyped_float_const(c, e.right)
+		}
+		return false
+	}
+	return false
+}
+
 @(private)
 ast_is_untyped_int_const :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
 	if e == nil {
@@ -14939,6 +15103,44 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					}
 					if false {
 						bounds_ok_v = false
+					}
+				}
+				if partial_v && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type)) == .Procedure {
+					// A generic proc used as a value adapts to the expected
+					// procedure type: infer the remaining poly parameters from
+					// its parameter and return types.
+					exp_pd_v := types.proc_data(&c.program.types, c.expected_type)
+					for param_v, pi_v2 in tmpl_v.decl.params {
+						if pi_v2 >= len(exp_pd_v.params) || param_v.type_expr == nil {
+							continue
+						}
+						if !infer_poly_from_type(c, tmpl_v, param_v.type_expr, exp_pd_v.params[pi_v2], bounds_v, &int_bounds_v) {
+							break
+						}
+					}
+					if len(tmpl_v.decl.returns) == 1 && len(exp_pd_v.returns) > 0 && tmpl_v.decl.returns[0].type_expr != nil {
+						_ = infer_poly_from_type(c, tmpl_v, tmpl_v.decl.returns[0].type_expr, exp_pd_v.returns[0], bounds_v, &int_bounds_v)
+					}
+					partial_v = false
+					for pn_r, pi_r in tmpl_v.poly_names {
+						if decl_has_dollar_param(tmpl_v.decl, pn_r) {
+							partial_v = true
+							break
+						}
+						if bounds_v[pi_r] == types.INVALID {
+							_, ib_r := find_int_bound(int_bounds_v[:], pn_r)
+							if !ib_r {
+								dbuf_r := make([]u8, 1 + len(pn_r))
+								dbuf_r[0] = '$'
+								copy(dbuf_r[1:], pn_r)
+								_, ib_r2 := find_int_bound(int_bounds_v[:], string(dbuf_r))
+								delete(dbuf_r)
+								if !ib_r2 {
+									partial_v = true
+									break
+								}
+							}
+						}
 					}
 				}
 				if bounds_ok_v && partial_v {
@@ -19270,7 +19472,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					}
 					skip_infer_lit := false
 					arg_is_lit_ternary := checked_args[arg_cursor].kind == .Ternary && checked_args[arg_cursor].right != nil && checked_args[arg_cursor].low != nil && is_const_int_expr(checked_args[arg_cursor].right) && is_const_int_expr(checked_args[arg_cursor].low)
-					if checked_args[arg_cursor].kind == .Int_Literal || checked_args[arg_cursor].kind == .Float_Literal || is_const_int_expr(checked_args[arg_cursor]) || arg_is_lit_ternary {
+					if checked_args[arg_cursor].kind == .Int_Literal || checked_args[arg_cursor].kind == .Float_Literal || is_const_int_expr(checked_args[arg_cursor]) || is_const_float_expr(c, checked_args[arg_cursor]) || arg_is_lit_ternary {
 						// Only skip when this param's poly params are all
 						// already bound (another param's bound must not
 						// suppress inference for a different poly param).
@@ -19866,6 +20068,12 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 					}
 					if sc == 1 && i < len(e.args) && e.args[i].kind == .Float_Literal && types.is_float(&c.program.types, want_arg) {
 						// Untyped float literal syntax adapts to any float param.
+						sc = 0
+					}
+					if sc > 0 && i < len(e.args) && types.is_float(&c.program.types, want_arg) && ast_is_untyped_float_const(c, e.args[i]) {
+						// Untyped float constant expressions adapt to any
+						// float param too; their default f64 type must not
+						// count as an exact match.
 						sc = 0
 					}
 					if sc < 0 {
@@ -27537,11 +27745,8 @@ types.add_alias(&program.types, cd.name, tid)
 				if _, exists := program.types.array_len_consts[cd.name]; !exists {
 					if v, vok := eval_array_len_expr2(&program.types, cd.expr, &program.types.array_len_consts); vok {
 						program.types.array_len_consts[cd.name] = v
-						for ci := len(cd.name) - 1; ci >= 0; ci -= 1 {
-							if cd.name[ci] == '$' {
-								program.types.array_len_consts[cd.name[ci + 1:]] = v
-								break
-							}
+						if suffix, suffix_ok := const_lookup_suffix(cd.name); suffix_ok {
+							program.types.array_len_consts[suffix] = v
 						}
 						len_progress = true
 					}
@@ -27563,11 +27768,8 @@ types.add_alias(&program.types, cd.name, tid)
 				if _, exists2 := program.types.array_len_consts[cd2.name]; !exists2 {
 					if v2, vok2 := eval_array_len_expr2(&program.types, cd2.expr, &program.types.array_len_consts); vok2 {
 						program.types.array_len_consts[cd2.name] = v2
-						for ci2 := len(cd2.name) - 1; ci2 >= 0; ci2 -= 1 {
-							if cd2.name[ci2] == '$' {
-								program.types.array_len_consts[cd2.name[ci2 + 1:]] = v2
-								break
-							}
+						if suffix2, suffix_ok2 := const_lookup_suffix(cd2.name); suffix_ok2 {
+							program.types.array_len_consts[suffix2] = v2
 						}
 						pending = true
 					}
@@ -27684,11 +27886,8 @@ types.add_alias(&program.types, cd.name, tid)
 			if _, exists3 := program.types.array_len_consts[cd3.name]; !exists3 {
 				if v3, vok3 := eval_array_len_expr2(&program.types, cd3.expr, &program.types.array_len_consts); vok3 {
 					program.types.array_len_consts[cd3.name] = v3
-					for ci3 := len(cd3.name) - 1; ci3 >= 0; ci3 -= 1 {
-						if cd3.name[ci3] == '$' {
-							program.types.array_len_consts[cd3.name[ci3 + 1:]] = v3
-							break
-						}
+					if suffix3, suffix_ok3 := const_lookup_suffix(cd3.name); suffix_ok3 {
+						program.types.array_len_consts[suffix3] = v3
 					}
 				}
 			}
