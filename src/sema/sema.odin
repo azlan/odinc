@@ -1072,6 +1072,33 @@ strip_distinct_id :: proc(tt: ^types.Table, id: types.ID) -> types.ID {
 	return cur
 }
 
+// Two bit_set types denote the same type when they have the same element type,
+// cardinality and backing type. A bit_set declared with `::` is a named alias,
+// not a distinct type, so it stays comparable with the unnamed bit_set it
+// aliases (the reference compiler accepts that); distinct bit_sets do not.
+@(private)
+bit_set_types_identical :: proc(tt: ^types.Table, a, b: types.ID) -> bool {
+	if a == b {
+		return true
+	}
+	if a <= 0 || b <= 0 {
+		return false
+	}
+	if types.is_distinct(tt, a) || types.is_distinct(tt, b) {
+		return false
+	}
+	if types.kind_of(tt, a) != .Bit_Set || types.kind_of(tt, b) != .Bit_Set {
+		return false
+	}
+	ia := types.info_of(tt, a)
+	ib := types.info_of(tt, b)
+	return ia.elem == ib.elem &&
+		ia.array_len == ib.array_len &&
+		ia.bitset_lower == ib.bitset_lower &&
+		ia.bitset_upper == ib.bitset_upper &&
+		ia.key_elem == ib.key_elem
+}
+
 @(private)
 allocator_compatible_offset :: proc(tt: ^types.Table, tid, alloc_tid: types.ID, base: int = 0, depth: int = 0) -> (int, bool) {
 	if tid == alloc_tid {
@@ -17335,6 +17362,9 @@ diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.p
 				if left.type != right.type && left_kind == .Procedure && types.kind_of(&c.program.types, right.type) == .Procedure {
 					coerce_expr(c, right, left.type)
 				}
+				if left.type != right.type && bit_set_types_identical(&c.program.types, left.type, right.type) {
+					right.type = left.type
+				}
 				if left.type != right.type || (!types.is_integer(&c.program.types, left.type) && left_kind != .Bool && left_kind != .CString && left_kind != .Pointer && left_kind != .Multi_Pointer && left_kind != .String && (left_kind != .F16 && left_kind != .F32 && left_kind != .F64) && left_kind != .Procedure && left_kind != .Typeid && left_kind != .Rawptr && left_kind != .Any && left_kind != .Bit_Set && left_kind != .Context && left_kind != .Complex64 && left_kind != .Complex128 && left_kind != .Simd && left_kind != .Array && left_kind != .Union && left_kind != .Quaternion64 && left_kind != .Quaternion128 && left_kind != .Quaternion256 && !(left_kind == .Struct && type_is_comparable_rec(&c.program.types, left.type, 0))) {
 diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
@@ -17348,6 +17378,10 @@ diag.add(c.diags, e.pos, "cannot compare %s and %s for equality", type_name(&c.p
 			}
 			lk_oc := types.kind_of(&c.program.types, left.type)
 			rk_oc := types.kind_of(&c.program.types, right.type)
+			if left.type != right.type && bit_set_types_identical(&c.program.types, left.type, right.type) {
+				right.type = left.type
+				rk_oc = lk_oc
+			}
 			ptr_family_oc := (lk_oc == .Pointer || lk_oc == .Multi_Pointer || lk_oc == .Rawptr) && (rk_oc == .Pointer || rk_oc == .Multi_Pointer || rk_oc == .Rawptr)
 			if !ptr_family_oc && (left.type != right.type || (!types.is_integer(&c.program.types, left.type) && !types.is_float(&c.program.types, left.type) && lk_oc != .String && lk_oc != .CString && lk_oc != .Bit_Set && lk_oc != .Pointer && lk_oc != .Multi_Pointer && lk_oc != .Rawptr)) {
 diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching float operands, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))

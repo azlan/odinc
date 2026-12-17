@@ -3723,6 +3723,24 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run bit_set_named_alias_compare 42 'package main
+Wide :: bit_set[0..<128]
+S :: struct { set: Wide }
+Small :: bit_set[0..<8]
+SS :: struct { set: Small }
+main :: proc() -> int {
+	s: S
+	b: bit_set[0..<128]
+	if b != s.set { return 1 }
+	ss: SS
+	c: bit_set[0..<8]
+	c = {0, 7}
+	ss.set = {0}
+	if !(c > ss.set) { return 2 }
+	if c == ss.set { return 3 }
+	return 42
+}'
+
 build_and_run bit_set_import_nested_alias_compare 42 'package main
 import "core:fmt"
 main :: proc() -> int {
