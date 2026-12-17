@@ -77,8 +77,9 @@ test_linear_assigns_registers :: proc(t: ^testing.T) {
 	a := tv(&fn)
 	b := tv(&fn)
 	c := tv(&fn)
-	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(a), imm = 1})
-	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(b), imm = 2})
+	// Non-constant definitions: constants are rematerialized instead.
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(a), a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(b), a = m_gp(.RDI)})
 	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(c), a = m_vreg(a), b = m_vreg(b)})
 	m_emit(&fn, M_Instr{op = .Ret})
 
@@ -165,7 +166,9 @@ test_linear_move_hint :: proc(t: ^testing.T) {
 	defer m_function_destroy(&fn)
 	a := tv(&fn)
 	b := tv(&fn)
-	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(a), imm = 7})
+	// r8 is not the first allocatable register, so the first move is not a
+	// self-move and only the second one coalesces.
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(a), a = m_gp(.R8)})
 	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(b), a = m_vreg(a)})
 	m_emit(&fn, M_Instr{op = .Ret})
 
@@ -208,8 +211,8 @@ test_scratch_registers_respected :: proc(t: ^testing.T) {
 	b := tv(&fn)
 	q := tv(&fn)
 	r := tv(&fn)
-	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(a), imm = 7})
-	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(b), imm = 3})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(a), a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(b), a = m_gp(.RDI)})
 	m_emit(&fn, M_Instr{op = .Div, type = types.INT, dst = m_vreg(q), a = m_vreg(a), b = m_vreg(b)})
 	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(r), a = m_vreg(a), b = m_vreg(q)})
 	m_emit(&fn, M_Instr{op = .Ret})
@@ -275,6 +278,35 @@ test_split_point_loop_rule :: proc(t: ^testing.T) {
 	testing.expect(t, !ra_split_unsafe(&spanning, 41, loops), "split after the loop rejected")
 	inside := Ra_Seg{start = 15, end = 50}
 	testing.expect(t, !ra_split_unsafe(&inside, 20, loops), "split of a loop-local value rejected")
+}
+
+// A constant used once is rematerialized as an immediate instead of taking a
+// register: its defining move is dropped by the rewrite.
+@(test)
+test_linear_remat_single_use_const :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	c := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(c), imm = 5})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(out), a = m_vreg(c)})
+	m_emit(&fn, M_Instr{op = .Ret})
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+	testing.expect_value(t, alloc.segs[alloc.seg_head[int(c)]].state, Ra_Seg_State.Remat)
+
+	// Two uses: the register pays for itself and the constant is kept.
+	fn2: M_Function
+	defer m_function_destroy(&fn2)
+	c2 := tv(&fn2)
+	o2 := tv(&fn2)
+	m_emit(&fn2, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(c2), imm = 5})
+	m_emit(&fn2, M_Instr{op = .Add, type = types.INT, dst = m_vreg(o2), a = m_vreg(c2), b = m_vreg(c2)})
+	m_emit(&fn2, M_Instr{op = .Add, type = types.INT, dst = m_vreg(o2), a = m_vreg(o2), b = m_vreg(c2)})
+	m_emit(&fn2, M_Instr{op = .Ret})
+	alloc2 := allocate_mir(&fn2, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc2)
+	testing.expect_value(t, alloc2.segs[alloc2.seg_head[int(c2)]].state, Ra_Seg_State.Active)
 }
 
 // --- Machine verifier ---

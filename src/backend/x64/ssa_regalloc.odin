@@ -1206,6 +1206,21 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 		if !present[v] {
 			continue
 		}
+		// A constant used once is never cheaper in a register: the use
+		// materializes the immediate anyway, so rematerialize it and keep the
+		// register for something that cannot fold.
+		if intervals[v].remat == .Const && use_idx.count[v] <= 1 {
+			si := len(segs)
+			append(&segs, Ra_Seg{
+				vreg = v, start = intervals[v].start, end = intervals[v].end,
+				slot_id = -1, state = .Remat, next = -1, remat_inst = -1,
+				remat_imm = intervals[v].remat_imm,
+			})
+			seg_head[v] = si
+			seg_last[v] = si
+			alloc.remat += 1
+			continue
+		}
 		si := len(segs)
 		gp_mask, xmm_mask := ra_seg_clobber_mask(&clobbers, intervals[v].start, intervals[v].end)
 		append(&segs, Ra_Seg{
@@ -1290,11 +1305,12 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 				alloc.remat += 1
 				break
 			}
-			// Evict the active segment with the lowest weight when it is
-			// cheaper than spilling the current one.
-			// Lowest weight wins (strictly: equal weights keep the incumbent).
+			// Evict the active segment with the lowest weight, but only when
+			// it is clearly cheaper than spilling the current one: this
+			// backend folds most reloads into memory operands, so a spill costs
+			// about one store while an eviction adds boundary moves.
 			victim := -1
-			victim_weight := segs[si].weight
+			victim_weight := segs[si].weight / 2
 			for ai in active {
 				if segs[ai].weight < victim_weight {
 					victim_weight = segs[ai].weight
