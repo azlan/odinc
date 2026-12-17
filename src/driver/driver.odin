@@ -10,12 +10,64 @@ import arena "../arena"
 import "../diag"
 import "../lexer"
 import "../parser"
+import "../parser2"
 import "../ast"
 import "../sema"
 import "../packages"
 import "../checked"
 import x64 "../backend/x64"
 import linker "../linker"
+
+// Parser_Choice selects the frontend used for the main file and, through
+// packages.parser2_enabled, for every imported file.
+Parser_Choice :: enum u8 {
+	Production,
+	Parser2,
+}
+
+parser_choice: Parser_Choice = .Production
+
+set_parser_choice :: proc(choice: Parser_Choice) {
+	parser_choice = choice
+	packages.parser2_enabled = choice == .Parser2
+}
+
+parser_choice_name :: proc() -> string {
+	return "parser2" if parser_choice == .Parser2 else "production"
+}
+
+@(private)
+parse_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.List) -> (^ast.File, bool) {
+	if parser_choice != .Parser2 {
+		return parser.parse(file, tokens, diags)
+	}
+	p2file, p2ok := parser2.parse_official(file, tokens, diags)
+	if !p2ok {
+		parser2.destroy_file(&p2file)
+		return nil, false
+	}
+	// The production parser registers this file's top-level names for
+	// #defined() while parsing the main file; parser2's lowering needs the
+	// same environment.
+	defined_names := make(map[string]bool)
+	type_names := make(map[string]bool)
+	value_names := make(map[string]bool)
+	names := make([dynamic]string)
+	tnames := make([dynamic]string)
+	vnames := make([dynamic]string)
+	imports := make([dynamic]packages.Scanned_Import)
+	packages.scan_source_meta(file.text, &names, &tnames, &vnames, &imports)
+	for n in names { defined_names[n] = true }
+	for n in tnames { type_names[n] = true }
+	for n in vnames { value_names[n] = true }
+	delete(names)
+	delete(tnames)
+	delete(vnames)
+	delete(imports)
+	result, ok := parser2.lower_file(&p2file, file, diags, tokens, defined_names, 0, type_names, value_names)
+	parser2.destroy_file(&p2file)
+	return result, ok
+}
 
 @(private)
 report_diagnostics :: proc(file: ^src.File, diags: ^diag.List) {
@@ -99,7 +151,11 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 		return false
 	}
 
-	ast_file, parsed := parser.parse(&file, tokens, &diags)
+	t_parse0 := time.tick_now()
+	ast_file, parsed := parse_main_file(&file, tokens, &diags)
+	if show_timings {
+		fmt.eprintfln("timings: parse (%s) %.1f ms", parser_choice_name(), time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
+	}
 	if !parsed {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -392,7 +448,11 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		return false
 	}
 
-	ast_file, parsed := parser.parse(&file, tokens, &diags)
+	t_parse0 := time.tick_now()
+	ast_file, parsed := parse_main_file(&file, tokens, &diags)
+	if show_timings {
+		fmt.eprintfln("timings: parse (%s) %.1f ms", parser_choice_name(), time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
+	}
 	if !parsed {
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {

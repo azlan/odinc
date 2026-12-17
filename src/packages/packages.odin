@@ -11,6 +11,7 @@ import "../ast"
 import "../diag"
 import "../lexer"
 import "../parser"
+import "../parser2"
 import arena "../arena"
 import "../source"
 
@@ -1035,7 +1036,6 @@ skip_import_space :: proc(text: string, p_in: int) -> int #no_bounds_check {
 }
 
 // Scans top-level package import declarations without a full parse.
-@(private)
 scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dynamic]string, value_names: ^[dynamic]string, imports: ^[dynamic]Scanned_Import) #no_bounds_check {
 	n := len(text)
 	base := uintptr(raw_data(text))
@@ -1673,6 +1673,11 @@ nested_seed_for_path :: proc(path: string, file_index: int) -> int {
 	return int(h & 0x3fffffff) * 100000 + file_index * 1000
 }
 
+// parser2_enabled selects the experimental parser2 frontend (with lowering
+// to ast.File) instead of the production parser for every file parsed in this
+// process. Set by the driver from the CLI flag or ODINC_PARSER.
+parser2_enabled: bool
+
 parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	pf := &pkg.pending[fi]
 	loc := pf.loc
@@ -1681,10 +1686,18 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	tokens := lexer.lex_all(&src, &pf.diags)
 	pf.lex_ok = len(pf.diags.items) == 0
 	if pf.lex_ok {
-		parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
-		pf.parsed = parsed
-		pf.parse_ok = parse_ok
-		if !parse_ok && len(pf.diags.items) == 0 {
+		if parser2_enabled {
+			p2file, p2ok := parser2.parse_official(&src, tokens, &pf.diags)
+			if p2ok {
+				pf.parsed, pf.parse_ok = parser2.lower_file(&p2file, &src, &pf.diags, tokens, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
+			}
+			parser2.destroy_file(&p2file)
+		} else {
+			parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
+			pf.parsed = parsed
+			pf.parse_ok = parse_ok
+		}
+		if !pf.parse_ok && len(pf.diags.items) == 0 {
 			diag.add(&pf.diags, 0, "failed to parse imported file")
 		}
 	}

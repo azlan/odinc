@@ -15,12 +15,40 @@ foreign libc {
 	system :: proc(cmd: cstring) -> i32 ---
 }
 
+apply_parser_arg :: proc(arg: string) -> bool {
+	if !strings.has_prefix(arg, "-parser:") {
+		return false
+	}
+	name := arg[len("-parser:"):]
+	switch name {
+	case "parser2":
+		driver.set_parser_choice(.Parser2)
+	case "production", "default", "parser":
+		driver.set_parser_choice(.Production)
+	case:
+		fmt.eprintfln("odinc: unknown parser %q (expected parser2 or production)", name)
+		os.exit(2)
+	}
+	return true
+}
+
+apply_parser_env :: proc() {
+	if v, ok := os.lookup_env("ODINC_PARSER", context.allocator); ok && v != "" {
+		switch v {
+		case "parser2":
+			driver.set_parser_choice(.Parser2)
+		case "production", "default", "parser":
+			driver.set_parser_choice(.Production)
+		}
+	}
+}
+
 print_usage :: proc() {
 	fmt.println("odinc", VERSION)
 	fmt.println("usage:")
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
-	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct]")
+	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-parser:parser2]")
 	fmt.println("  odinc check <file.odin> [-show-timings]")
 	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
@@ -58,6 +86,7 @@ main :: proc() {
 		_ = linux.setrlimit(.STACK, &rl)
 	}
 	args := os.args
+	apply_parser_env()
 	if len(args) < 2 {
 		print_usage()
 		os.exit(2)
@@ -93,6 +122,8 @@ main :: proc() {
 				no_cache = true
 				i += 1
 			} else if parse_backend(arg, &backend) {
+				i += 1
+			} else if apply_parser_arg(arg) {
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
@@ -146,6 +177,8 @@ main :: proc() {
 				i += 1
 			} else if parse_backend(arg, &backend) {
 				i += 1
+			} else if apply_parser_arg(arg) {
+				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
 				os.exit(2)
@@ -189,6 +222,8 @@ main :: proc() {
 			arg := args[i]
 			if arg == "-show-timings" {
 				show_timings = true
+				i += 1
+			} else if apply_parser_arg(arg) {
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
