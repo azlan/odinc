@@ -262,3 +262,48 @@ test_lex_nil_keyword :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, token_kind_name(.Kw_Nil), "'nil'")
 }
+
+@(test)
+test_lex_literal_at_matches_full_pass :: proc(t: ^testing.T) {
+	// lex_literal_at re-scans a single token for parser2 lowering; it must
+	// produce exactly the token the full pass produced at that position.
+	text := `package test
+A :: 0x1F
+B :: 1_000
+C :: 1.5e3
+D :: 0h3F80
+E :: 'a'
+F :: '\n'
+G :: "hi\n"
+H :: ` + "`raw`" + `
+I :: 2i
+J :: 1.5j
+K :: true
+`
+	file: source.File
+	source.file_init(&file, "test.odin", text)
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	tokens := lex_all(&file, &diags)
+	defer delete(tokens)
+	testing.expect_value(t, len(diags.items), 0)
+
+	for tok in tokens {
+		if tok.kind == .EOF {
+			break
+		}
+		one := lex_literal_at(&file, &diags, tok.pos)
+		testing.expect_value(t, one.kind, tok.kind)
+		testing.expect_value(t, one.end, tok.end)
+		testing.expect_value(t, one.int_value, tok.int_value)
+		testing.expect_value(t, one.int_hi, tok.int_hi)
+		testing.expect_value(t, one.int_overflow, tok.int_overflow)
+		testing.expect_value(t, one.float_value, tok.float_value)
+		testing.expect_value(t, one.float_bits, tok.float_bits)
+		testing.expect_value(t, one.float_ndigits, tok.float_ndigits)
+		testing.expect_value(t, one.imaginary, tok.imaginary)
+		testing.expect_value(t, one.imag_component, tok.imag_component)
+	}
+	testing.expect_value(t, len(diags.items), 0)
+}

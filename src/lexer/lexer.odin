@@ -255,6 +255,24 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 	return toks[:n]
 }
 
+// lex_literal_at scans the single token starting at `pos`, exactly as a full
+// lex pass would, and returns it with the decoded value fields filled:
+// int_value/int_hi/int_overflow, float_value/float_bits/float_ndigits,
+// imaginary/imag_component, or the character value. Literal diagnostics (for
+// malformed literals) go to `diags` at their absolute source positions.
+//
+// parser2 lowering only receives source text from the official-shaped lexer2
+// stream, so it re-scans the individual literals it needs instead of paying for
+// a second full lex pass. Scanning is deterministic from a token start, so the
+// result matches the token the full pass produced at that position.
+lex_literal_at :: proc(file: ^source.File, diags: ^diag.List, pos: int) -> Token {
+	if file == nil || pos < 0 || pos >= len(file.text) {
+		return Token{kind = .Invalid}
+	}
+	l := Lexer{file = file, diags = diags, pos = pos, line = 1}
+	return scan_token(&l)
+}
+
 @(private)
 is_ident_start :: #force_inline proc(c: u8) -> bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
