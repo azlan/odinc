@@ -26,6 +26,9 @@ GIT_SSH_COMMAND="ssh -i ~/.ssh/id_ecdsa_384 -o IdentitiesOnly=yes" git push orig
 perf record -g -F 999 ./bin/odinc check <file.odin>   # profiling allowed (perf_event_paranoid=1)
 ```
 
+`/tmp` is a small shared tmpfs: for worktrees and big test runs use disk-backed paths
+(`/home/server/code/wt_*`) or `TMPDIR=/var/tmp` - a full `/tmp` looks like random test failures.
+
 `build.sh` produces the minimal binary the e2e gate measures. `-o:speed` builds are
 allowed for profiling, benchmarks and production use of the compiler
 (`odin build cmd/odinc -o:speed -out:...`).
