@@ -599,6 +599,10 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = .Store_Stack, type = arg_types[i], a = m_stack(loc.stack_offset), b = m_vreg(av)})
 	}
+	// Register arguments (and the context slot) are one parallel move: a
+	// source may already sit in another argument's destination register.
+	s.mir.next_par += 1
+	par := s.mir.next_par
 	for loc, i in layout.locations {
 		if loc.kind != .Register {
 			continue
@@ -608,17 +612,17 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		if loc.float_reg {
-			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_xmm(Xmm(u8(loc.reg_start))), a = m_vreg(av)})
+			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_xmm(Xmm(u8(loc.reg_start))), a = m_vreg(av), par = par})
 		} else {
 			if loc.words != 1 {
 				sel_fail(s, "multi-word call argument")
 				return
 			}
-			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_gp(ARG_REGS[loc.word_reg[0]]), a = m_vreg(av)})
+			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_gp(ARG_REGS[loc.word_reg[0]]), a = m_vreg(av), par = par})
 		}
 	}
 	if layout.has_context {
-		m_emit(s.mir, M_Instr{op = .Mov, type = types.CONTEXT, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_imm(0)})
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.CONTEXT, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_imm(0), par = par})
 	}
 	m_emit(s.mir, M_Instr{op = .Call, imm = i64(callee_idx)})
 
@@ -653,12 +657,15 @@ sel_block_has_phi :: proc(s: ^Sel, block: ir.Block_ID) -> bool {
 
 // sel_phi_copies emits the moves for the phis of `to` on the edge from `from`.
 // `edge` distinguishes the two edges of a Cond_Br (0 = then, 1 = else) since a
-// block can be both targets.
+// block can be both targets. All moves of one edge form a parallel-move group:
+// they must all read their sources before writing any destination.
 @(private)
 sel_phi_copies :: proc(s: ^Sel, from, to: ir.Block_ID, edge: int) {
 	if s.failed || int(to) >= len(s.fn.blocks) {
 		return
 	}
+	par: u32
+	has_par := false
 	for inst_idx in s.fn.blocks[int(to)].insts {
 		inst := &s.fn.insts[int(inst_idx)]
 		if inst.kind != .Phi {
@@ -680,7 +687,12 @@ sel_phi_copies :: proc(s: ^Sel, from, to: ir.Block_ID, edge: int) {
 			if s.failed {
 				return
 			}
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(dst), a = m_vreg(src)})
+			if !has_par {
+				s.mir.next_par += 1
+				par = s.mir.next_par
+				has_par = true
+			}
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(dst), a = m_vreg(src), par = par})
 			break
 		}
 	}

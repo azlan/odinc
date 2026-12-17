@@ -2,6 +2,7 @@ package x64
 
 import ir "../../ir"
 import types "../../types"
+import "core:fmt"
 
 // M8.2: machine IR for the SSA backend.
 //
@@ -106,6 +107,13 @@ M_Instr :: struct {
 	imm:   i64,
 	size:  i64,
 	align: i64,
+	// Parallel-move group id (0 = not in a group). Contiguous Mov instructions
+	// with the same non-zero `par` id are one parallel copy: every source is
+	// read before any destination is written. Linear-scan allocation resolves
+	// each group into ordered sequential moves (breaking cycles with a
+	// scratch register); all-spilled allocation can emit them in order
+	// because every vreg operand is a distinct memory slot.
+	par: u32,
 }
 
 M_Function :: struct {
@@ -114,6 +122,7 @@ M_Function :: struct {
 	params:     [dynamic]VReg, // vreg of each IR entry parameter, in order
 	calls:      [dynamic]int,  // callee procedure indices, in program order
 	next_label: u32,
+	next_par:   u32, // next parallel-move group id
 	epilogue:   u32, // label bound at the end of the function
 	outgoing:   int, // max aligned outgoing stack-argument bytes over all calls
 }
@@ -150,5 +159,109 @@ m_new_label :: proc(f: ^M_Function) -> u32 {
 
 m_emit :: proc(f: ^M_Function, inst: M_Instr) {
 	append(&f.insts, inst)
+}
+
+// --- Debug dump ---
+
+@(private)
+m_op_name :: proc(op: M_Op) -> string {
+	switch op {
+	case .Invalid: return "invalid"
+	case .Label: return "label"
+	case .Jmp: return "jmp"
+	case .Jcc: return "jcc"
+	case .Cmp: return "cmp"
+	case .UCmp: return "ucmp"
+	case .Test: return "test"
+	case .Setcc: return "setcc"
+	case .Setcc_F: return "setcc_f"
+	case .Mov: return "mov"
+	case .Mov_Imm: return "mov_imm"
+	case .Lea: return "lea"
+	case .Alloca: return "alloca"
+	case .Add: return "add"
+	case .Sub: return "sub"
+	case .IMul: return "imul"
+	case .Div: return "div"
+	case .Rem: return "rem"
+	case .And: return "and"
+	case .Or: return "or"
+	case .Xor: return "xor"
+	case .Shl: return "shl"
+	case .Shr: return "shr"
+	case .Sar: return "sar"
+	case .Neg: return "neg"
+	case .Not: return "not"
+	case .Elem_Ptr: return "elem_ptr"
+	case .FAdd: return "fadd"
+	case .FSub: return "fsub"
+	case .FMul: return "fmul"
+	case .FDiv: return "fdiv"
+	case .FNeg: return "fneg"
+	case .Ext: return "ext"
+	case .Trunc: return "trunc"
+	case .Bitcast_Int_Float: return "bitcast_i_f"
+	case .Bitcast_Float_Int: return "bitcast_f_i"
+	case .SIToFP: return "si_to_fp"
+	case .UIToFP: return "ui_to_fp"
+	case .FPToSI: return "fp_to_si"
+	case .FPToUI: return "fp_to_ui"
+	case .FPExt: return "fp_ext"
+	case .FPTrunc: return "fp_trunc"
+	case .Normalize: return "normalize"
+	case .Global_Addr: return "global_addr"
+	case .Proc_Addr: return "proc_addr"
+	case .Load: return "load"
+	case .Store: return "store"
+	case .Store_Stack: return "store_stack"
+	case .Call: return "call"
+	case .Ret: return "ret"
+	case .Ud2: return "ud2"
+	}
+	return "?"
+}
+
+@(private)
+m_operand_dump :: proc(op: M_Operand) {
+	switch op.kind {
+	case .None:
+		fmt.eprint("-")
+	case .VReg:
+		fmt.eprintf("v%d", op.id)
+	case .GP:
+		fmt.eprintf("gp%d", op.id)
+	case .XMM:
+		fmt.eprintf("xmm%d", op.id)
+	case .Frame:
+		fmt.eprintf("[rbp-%d]", op.disp)
+	case .Stack:
+		fmt.eprintf("[rsp+%d]", op.disp)
+	case .Imm:
+		fmt.eprintf("%d", op.imm)
+	}
+}
+
+// m_function_dump prints the MIR in a compact text form (debug aid, enabled
+// with ODINC_SSA_DUMP=1).
+m_function_dump :: proc(f: ^M_Function, tag: string) {
+	fmt.eprintf("--- MIR %s (%d insts, %d vregs) ---\n", tag, len(f.insts), len(f.vregs))
+	for &inst, i in f.insts {
+		fmt.eprintf("%3d %-12s ", i, m_op_name(inst.op))
+		m_operand_dump(inst.dst)
+		fmt.eprint(", ")
+		m_operand_dump(inst.a)
+		fmt.eprint(", ")
+		m_operand_dump(inst.b)
+		if inst.imm != 0 {
+			fmt.eprintf("  imm=%d", inst.imm)
+		}
+		if inst.size != 0 {
+			fmt.eprintf("  size=%d", inst.size)
+		}
+		if inst.par != 0 {
+			fmt.eprintf("  par=%d", inst.par)
+		}
+		fmt.eprint("\n")
+	}
 }
 
