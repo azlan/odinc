@@ -188,6 +188,17 @@ test_interface_decl_payload :: proc(t: ^testing.T) {
 	})
 	append(&decls.shapes, Interface_Shape{key = "S|false|false|n:b:1;", id = foo})
 	append(&decls.const_array_lens, Interface_Int_Entry{name = "K", value = 3})
+	append(&decls.insts, Interface_Inst{
+		key = "i1|s6:p|o0|b1|t3:n:Foo|n0|z0|",
+		template = "p",
+		signature = Interface_Proc{
+			name = "p$0",
+			param_count = 1,
+			return_type = color,
+			locals = []Interface_Local{{name = "x", type = foo}},
+			returns = []Interface_Return{{type = color, name = "ok", local = 1}},
+		},
+	})
 
 	keep := make([]bool, len(tt.infos))
 	defer delete(keep)
@@ -250,6 +261,16 @@ test_interface_decl_payload :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(out.const_array_lens), 1)
 	if len(out.const_array_lens) == 1 {
 		testing.expect_value(t, out.const_array_lens[0].value, 3)
+	}
+	testing.expect_value(t, len(out.insts), 1)
+	if len(out.insts) == 1 {
+		inst := out.insts[0]
+		testing.expect_value(t, inst.key, "i1|s6:p|o0|b1|t3:n:Foo|n0|z0|")
+		testing.expect_value(t, inst.template, "p")
+		testing.expect_value(t, inst.signature.name, "p$0")
+		testing.expect_value(t, inst.signature.param_count, 1)
+		testing.expect_value(t, inst.signature.locals[0].type, foo2)
+		testing.expect_value(t, inst.signature.return_type, find_named_exact(&dst, "Color"))
 	}
 
 	// Corrupting the declaration section must be rejected, not half-applied.

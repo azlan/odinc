@@ -119,6 +119,17 @@ Interface_Int_Entry :: struct {
 	value: int,
 }
 
+// Interface_Inst is one stored generic specialization: its canonical
+// instantiation key (src/types/key.odin), the template it belongs to and the
+// checked signature of the specialization. The key is the record's identity;
+// the template name lets an importer attach the specialization to the right
+// call name when the template AST is absent.
+Interface_Inst :: struct {
+	key:      string,
+	template: string,
+	signature: Interface_Proc,
+}
+
 // Interface_Decls is the declaration section of one package interface.
 // Strings and byte slices alias the input buffer on import; the caller copies
 // what must outlive it. Containers are owned and freed by
@@ -130,6 +141,7 @@ Interface_Decls :: struct {
 	shapes:            [dynamic]Interface_Shape,
 	const_array_lens:  [dynamic]Interface_Int_Entry,
 	global_array_lens: [dynamic]Interface_Int_Entry,
+	insts:             [dynamic]Interface_Inst,
 }
 
 // IFACE_SECTION_DECLS is the trailing-section id of the declaration payload.
@@ -148,6 +160,11 @@ interface_decls_destroy :: proc(d: ^Interface_Decls) {
 	delete(d.shapes)
 	delete(d.const_array_lens)
 	delete(d.global_array_lens)
+	for &inst in d.insts {
+		delete(inst.signature.locals)
+		delete(inst.signature.returns)
+	}
+	delete(d.insts)
 	d^ = {}
 }
 
@@ -228,6 +245,106 @@ ir_const_value :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> Interface_Co
 // Section write / read
 // ---------------------------------------------------------------------------
 
+@(private)
+iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc) {
+	ew_string(w, p.name)
+	ew_bool(w, p.is_variadic)
+	ew_bool(w, p.is_foreign)
+	ew_bool(w, p.is_never)
+	ew_bool(w, p.optional_ok)
+	ew_bool(w, p.is_stub)
+	ew_bool(w, p.is_builtin_wrapper)
+	ew_bool(w, p.is_init)
+	ew_bool(w, p.is_fini)
+	ew_bool(w, p.is_asm)
+	ew_bool(w, p.no_bounds_check)
+	ew_bool(w, p.has_context)
+	ew_int(w, p.context_local)
+	ew_int(w, p.variadic_index)
+	ew_ref(w, t, p.variadic_elem)
+	ew_ref(w, t, p.return_type)
+	ew_int(w, p.param_count)
+	ew_int(w, p.body_local_base)
+	ew_u8(w, p.deferred_kind)
+	ew_string(w, p.deferred_name)
+	ew_string(w, p.foreign_link_name)
+	ew_u32(w, u32(len(p.locals)))
+	for l in p.locals {
+		ew_string(w, l.name)
+		ew_ref(w, t, l.type)
+		ew_bool(w, l.any_int)
+		ew_bool(w, l.is_ref)
+	}
+	ew_u32(w, u32(len(p.returns)))
+	for ret in p.returns {
+		ew_ref(w, t, ret.type)
+		ew_string(w, ret.name)
+		ew_int(w, ret.local)
+	}
+}
+
+@(private)
+ir_proc :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> (p: Interface_Proc, ok: bool) {
+	fail :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> bool {
+		return ii.err != .None || r.err != .None
+	}
+	p.name = er_string(r)
+	p.is_variadic = er_bool(r)
+	p.is_foreign = er_bool(r)
+	p.is_never = er_bool(r)
+	p.optional_ok = er_bool(r)
+	p.is_stub = er_bool(r)
+	p.is_builtin_wrapper = er_bool(r)
+	p.is_init = er_bool(r)
+	p.is_fini = er_bool(r)
+	p.is_asm = er_bool(r)
+	p.no_bounds_check = er_bool(r)
+	p.has_context = er_bool(r)
+	p.context_local = er_int(r)
+	p.variadic_index = er_int(r)
+	va := er_ref(r)
+	rt := er_ref(r)
+	p.param_count = er_int(r)
+	p.body_local_base = er_int(r)
+	p.deferred_kind = er_u8(r)
+	p.deferred_name = er_string(r)
+	p.foreign_link_name = er_string(r)
+	n_locals := er_count(r)
+	locals := make([]Interface_Local, n_locals) if !fail(ii, r) else nil
+	for _, i in locals {
+		if fail(ii, r) { break }
+		locals[i].name = er_string(r)
+		lref := er_ref(r)
+		locals[i].type = resolve_ref(ii, lref)
+		locals[i].any_int = er_bool(r)
+		locals[i].is_ref = er_bool(r)
+	}
+	n_returns := er_count(r)
+	returns := make([]Interface_Return, n_returns) if !fail(ii, r) else nil
+	for _, i in returns {
+		if fail(ii, r) { break }
+		rref := er_ref(r)
+		returns[i].type = resolve_ref(ii, rref)
+		returns[i].name = er_string(r)
+		returns[i].local = er_int(r)
+	}
+	if fail(ii, r) {
+		delete(locals)
+		delete(returns)
+		return p, false
+	}
+	p.variadic_elem = resolve_ref(ii, va)
+	p.return_type = resolve_ref(ii, rt)
+	if fail(ii, r) {
+		delete(locals)
+		delete(returns)
+		return p, false
+	}
+	p.locals = locals
+	p.returns = returns
+	return p, true
+}
+
 // interface_decls_write appends the declaration section (header + payload).
 @(private)
 interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls) {
@@ -235,40 +352,7 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls) {
 	defer delete(section)
 	ew_u32(&section, u32(len(d.procs)))
 	for &p in d.procs {
-		ew_string(&section, p.name)
-		ew_bool(&section, p.is_variadic)
-		ew_bool(&section, p.is_foreign)
-		ew_bool(&section, p.is_never)
-		ew_bool(&section, p.optional_ok)
-		ew_bool(&section, p.is_stub)
-		ew_bool(&section, p.is_builtin_wrapper)
-		ew_bool(&section, p.is_init)
-		ew_bool(&section, p.is_fini)
-		ew_bool(&section, p.is_asm)
-		ew_bool(&section, p.no_bounds_check)
-		ew_bool(&section, p.has_context)
-		ew_int(&section, p.context_local)
-		ew_int(&section, p.variadic_index)
-		ew_ref(&section, t, p.variadic_elem)
-		ew_ref(&section, t, p.return_type)
-		ew_int(&section, p.param_count)
-		ew_int(&section, p.body_local_base)
-		ew_u8(&section, p.deferred_kind)
-		ew_string(&section, p.deferred_name)
-		ew_string(&section, p.foreign_link_name)
-		ew_u32(&section, u32(len(p.locals)))
-		for l in p.locals {
-			ew_string(&section, l.name)
-			ew_ref(&section, t, l.type)
-			ew_bool(&section, l.any_int)
-			ew_bool(&section, l.is_ref)
-		}
-		ew_u32(&section, u32(len(p.returns)))
-		for ret in p.returns {
-			ew_ref(&section, t, ret.type)
-			ew_string(&section, ret.name)
-			ew_int(&section, ret.local)
-		}
+		iw_proc(&section, t, &p)
 	}
 	ew_u32(&section, u32(len(d.globals)))
 	for &g in d.globals {
@@ -310,6 +394,14 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls) {
 		ew_string(&section, e.name)
 		ew_int(&section, e.value)
 	}
+	// Stored generic specializations last: they are the newest payload and a
+	// reader of an older interface simply never reaches them.
+	ew_u32(&section, u32(len(d.insts)))
+	for &inst in d.insts {
+		ew_string(&section, inst.key)
+		ew_string(&section, inst.template)
+		iw_proc(&section, t, &inst.signature)
+	}
 
 	ew_u16(w, IFACE_SECTION_DECLS)
 	ew_u32(w, u32(len(section)))
@@ -338,61 +430,10 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 	n_procs := er_count(sr)
 	for _ in 0 ..< n_procs {
 		if fail(ii, sr) { break }
-		p: Interface_Proc
-		p.name = er_string(sr)
-		p.is_variadic = er_bool(sr)
-		p.is_foreign = er_bool(sr)
-		p.is_never = er_bool(sr)
-		p.optional_ok = er_bool(sr)
-		p.is_stub = er_bool(sr)
-		p.is_builtin_wrapper = er_bool(sr)
-		p.is_init = er_bool(sr)
-		p.is_fini = er_bool(sr)
-		p.is_asm = er_bool(sr)
-		p.no_bounds_check = er_bool(sr)
-		p.has_context = er_bool(sr)
-		p.context_local = er_int(sr)
-		p.variadic_index = er_int(sr)
-		va := er_ref(sr)
-		rt := er_ref(sr)
-		p.param_count = er_int(sr)
-		p.body_local_base = er_int(sr)
-		p.deferred_kind = er_u8(sr)
-		p.deferred_name = er_string(sr)
-		p.foreign_link_name = er_string(sr)
-		n_locals := er_count(sr)
-		locals := make([]Interface_Local, n_locals) if !fail(ii, sr) else nil
-		for _, i in locals {
-			if fail(ii, sr) { break }
-			locals[i].name = er_string(sr)
-			lref := er_ref(sr)
-			locals[i].type = resolve_ref(ii, lref)
-			locals[i].any_int = er_bool(sr)
-			locals[i].is_ref = er_bool(sr)
-		}
-		n_returns := er_count(sr)
-		returns := make([]Interface_Return, n_returns) if !fail(ii, sr) else nil
-		for _, i in returns {
-			if fail(ii, sr) { break }
-			rref := er_ref(sr)
-			returns[i].type = resolve_ref(ii, rref)
-			returns[i].name = er_string(sr)
-			returns[i].local = er_int(sr)
-		}
-		if fail(ii, sr) {
-			delete(locals)
-			delete(returns)
+		p, p_ok := ir_proc(ii, sr)
+		if !p_ok {
 			break
 		}
-		p.variadic_elem = resolve_ref(ii, va)
-		p.return_type = resolve_ref(ii, rt)
-		if fail(ii, sr) {
-			delete(locals)
-			delete(returns)
-			break
-		}
-		p.locals = locals
-		p.returns = returns
 		append(&d.procs, p)
 	}
 	if fail(ii, sr) {
@@ -471,6 +512,19 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		e.value = er_int(sr)
 		if fail(ii, sr) { break }
 		append(&d.global_array_lens, e)
+	}
+	if fail(ii, sr) {
+		return d, false
+	}
+	n_insts := er_count(sr)
+	for _ in 0 ..< n_insts {
+		if fail(ii, sr) { break }
+		inst: Interface_Inst
+		inst.key = er_string(sr)
+		inst.template = er_string(sr)
+		inst.signature, _ = ir_proc(ii, sr)
+		if fail(ii, sr) { break }
+		append(&d.insts, inst)
 	}
 	if fail(ii, sr) {
 		return d, false

@@ -164,3 +164,58 @@ test_origin_of :: proc(t: ^testing.T) {
 	testing.expect_value(t, origin_of(&tt, add_pointer(&tt, foo)), 3)
 	testing.expect_value(t, origin_of(&tt, INT), -1)
 }
+
+@(test)
+test_instantiation_key :: proc(t: ^testing.T) {
+	a: Table
+	key_corpus(&a, 3)
+	defer table_destroy(&a)
+	b: Table
+	key_corpus(&b, 7)
+	defer table_destroy(&b)
+	_ = add_array(&b, U16, 4) // different table layout
+
+	foo_a := find_named_exact(&a, "Foo")
+	foo_b := find_named_exact(&b, "Foo")
+	sl_a := add_slice(&a, foo_a)
+	sl_b := add_slice(&b, foo_b)
+
+	ka, ka_ok := instantiation_key(&a, "__pkg3$foo", 0, []ID{sl_a, INT}, []Instantiation_Int_Bound{{"N", 4}}, []Instantiation_String_Bound{{"S", "abc"}})
+	defer delete(ka)
+	testing.expect(t, ka_ok)
+	kb, kb_ok := instantiation_key(&b, "__pkg3$foo", 0, []ID{sl_b, INT}, []Instantiation_Int_Bound{{"N", 4}}, []Instantiation_String_Bound{{"S", "abc"}})
+	defer delete(kb)
+	testing.expect(t, kb_ok)
+	// Same specialization in two differently laid out tables: same identity.
+	testing.expectf(t, ka == kb, "%q != %q", ka, kb)
+
+	// Int/string bound order does not matter (they are sorted).
+	k1, _ := instantiation_key(&a, "__pkg3$foo", 0, []ID{INT}, []Instantiation_Int_Bound{{"A", 1}, {"B", 2}}, nil)
+	defer delete(k1)
+	k2, _ := instantiation_key(&a, "__pkg3$foo", 0, []ID{INT}, []Instantiation_Int_Bound{{"B", 2}, {"A", 1}}, nil)
+	defer delete(k2)
+	testing.expect_value(t, k1, k2)
+
+	// Different template, declaration, bound or value: different identity.
+	k3, _ := instantiation_key(&a, "__pkg3$foo", 1, []ID{INT}, []Instantiation_Int_Bound{{"A", 1}, {"B", 2}}, nil)
+	defer delete(k3)
+	testing.expect(t, k3 != k1)
+	k4, _ := instantiation_key(&a, "__pkg3$foo", 0, []ID{F32}, []Instantiation_Int_Bound{{"A", 1}, {"B", 2}}, nil)
+	defer delete(k4)
+	testing.expect(t, k4 != k1)
+	k5, _ := instantiation_key(&a, "__pkg3$foo", 0, []ID{INT}, []Instantiation_Int_Bound{{"A", 1}, {"B", 3}}, nil)
+	defer delete(k5)
+	testing.expect(t, k5 != k1)
+	k6, _ := instantiation_key(&a, "__pkg3$bar", 0, []ID{INT}, []Instantiation_Int_Bound{{"A", 1}, {"B", 2}}, nil)
+	defer delete(k6)
+	testing.expect(t, k6 != k1)
+
+	// An INVALID type bound (the parameter was bound by an int/string value)
+	// is a stable marker, not an error.
+	k7, k7_ok := instantiation_key(&a, "__pkg3$foo", 0, []ID{INVALID}, []Instantiation_Int_Bound{{"N", 8}}, nil)
+	defer delete(k7)
+	testing.expect(t, k7_ok)
+	k8, _ := instantiation_key(&b, "__pkg3$foo", 0, []ID{INVALID}, []Instantiation_Int_Bound{{"N", 8}}, nil)
+	defer delete(k8)
+	testing.expect_value(t, k7, k8)
+}

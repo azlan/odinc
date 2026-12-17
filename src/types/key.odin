@@ -26,6 +26,7 @@
 package types
 
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 
 @(private)
@@ -36,6 +37,9 @@ Key_Memo :: struct {
 	// alias wins so keys do not depend on registration order).
 	nominal:       []string,
 	nominal_ready: bool,
+	// Set when a key could not be built portably: a cycle without a nominal
+	// anchor, or a kind the canonical format does not cover.
+	failed:        bool,
 }
 
 @(private)
@@ -107,6 +111,7 @@ key_of_memo :: proc(t: ^Table, id: ID, memo: ^Key_Memo) -> string {
 		return k
 	}
 	if memo.visiting[id] {
+		memo.failed = true
 		return "#cycle"
 	}
 	memo.visiting[id] = true
@@ -210,6 +215,7 @@ write_key :: proc(b: ^strings.Builder, t: ^Table, id: ID, info: Info, memo: ^Key
 			fmt.sbprintf(b, "di:%s", key_of_memo(t, info.elem, memo))
 		} else {
 			// Should not happen: every other kind is either builtin or nominal.
+			memo.failed = true
 			fmt.sbprintf(b, "o:%v:%s:%d:%d", info.kind, info.name, info.size, info.align)
 		}
 	}
@@ -221,6 +227,16 @@ type_key :: proc(t: ^Table, id: ID) -> string {
 	defer key_memo_destroy(&memo)
 	key := key_of_memo(t, id, &memo)
 	return strings.clone(key)
+}
+
+// type_key_ok is type_key plus a portability verdict: false when the key
+// embeds a non-portable marker (a cycle without a nominal anchor, or an
+// unknown kind). The caller owns the result even when ok is false.
+type_key_ok :: proc(t: ^Table, id: ID) -> (key: string, ok: bool) {
+	memo := key_memo_init(t)
+	defer key_memo_destroy(&memo)
+	key = strings.clone(key_of_memo(t, id, &memo))
+	return key, !memo.failed
 }
 
 // build_key_index maps every type's canonical key to its ID. First occurrence
@@ -473,4 +489,101 @@ type_equal_memo :: proc(ta: ^Table, a_id: ID, tb: ^Table, b_id: ID, memo: ^map[T
 	}
 	memo[pair] = ok
 	return ok
+}
+
+// ---------------------------------------------------------------------------
+// Generic instantiation identity
+// ---------------------------------------------------------------------------
+
+// Instantiation_Int_Bound / Instantiation_String_Bound are the portable form
+// of a `$N: int` / `$S: string` generic bound value. They are part of a
+// specialization's identity exactly like type bounds.
+Instantiation_Int_Bound :: struct {
+	name:  string,
+	value: i64,
+}
+
+Instantiation_String_Bound :: struct {
+	name:  string,
+	value: string,
+}
+
+// INSTANTIATION_KEY_FORMAT is the leading marker of instantiation keys. Bump
+// it whenever the encoding below changes: stored specializations are then
+// simply not matched instead of being misread.
+INSTANTIATION_KEY_FORMAT :: "i1"
+
+// instantiation_key is the portable identity of one generic specialization:
+//
+//   i1|s<len>:<template name>|o<ordinal>
+//     |b<count>|  {x|  or t<len>:<canonical type key>}
+//     |n<count>|  {<len>:<name>=<i64>}
+//     |z<count>|  {<len>:<name>=<len>:<value>}
+//
+// template_name is the flattened declaration name and decl_ordinal the index
+// of the declaration among same-named templates (overloads). Type bounds are
+// canonical type keys, so the identity survives a process boundary; `x` marks
+// a parameter bound by an int/string value instead of a type. Int and string
+// bounds are sorted by name so the key does not depend on inference order.
+//
+// ok is false when a bound type has no portable key (a cycle without a
+// nominal anchor or an unknown kind): the caller must not store that
+// specialization. The returned key is owned by the caller.
+instantiation_key :: proc(
+	t: ^Table,
+	template_name: string,
+	decl_ordinal: int,
+	bounds: []ID,
+	int_bounds: []Instantiation_Int_Bound,
+	string_bounds: []Instantiation_String_Bound,
+) -> (key: string, ok: bool) {
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	fmt.sbprintf(&b, "%s|s%d:%s|o%d|b%d|", INSTANTIATION_KEY_FORMAT, len(template_name), template_name, decl_ordinal, len(bounds))
+	any_failed := false
+	for id in bounds {
+		if id == INVALID {
+			fmt.sbprintf(&b, "x|")
+			continue
+		}
+		if int(id) < 0 || int(id) >= len(t.infos) {
+			return "", false
+		}
+		k, k_ok := type_key_ok(t, id)
+		defer delete(k)
+		if !k_ok {
+			any_failed = true
+		}
+		fmt.sbprintf(&b, "t%d:%s|", len(k), k)
+	}
+	ibs := make([]Instantiation_Int_Bound, len(int_bounds))
+	defer delete(ibs)
+	copy(ibs, int_bounds)
+	slice.sort_by(ibs, proc(a, b: Instantiation_Int_Bound) -> bool {
+		if a.name != b.name {
+			return a.name < b.name
+		}
+		return a.value < b.value
+	})
+	fmt.sbprintf(&b, "n%d|", len(ibs))
+	for ib in ibs {
+		fmt.sbprintf(&b, "%d:%s=%d|", len(ib.name), ib.name, ib.value)
+	}
+	sbs := make([]Instantiation_String_Bound, len(string_bounds))
+	defer delete(sbs)
+	copy(sbs, string_bounds)
+	slice.sort_by(sbs, proc(a, b: Instantiation_String_Bound) -> bool {
+		if a.name != b.name {
+			return a.name < b.name
+		}
+		return a.value < b.value
+	})
+	fmt.sbprintf(&b, "z%d|", len(sbs))
+	for sb in sbs {
+		fmt.sbprintf(&b, "%d:%s=%d:%s|", len(sb.name), sb.name, len(sb.value), sb.value)
+	}
+	if any_failed {
+		return strings.clone(strings.to_string(b)), false
+	}
+	return strings.clone(strings.to_string(b)), true
 }
