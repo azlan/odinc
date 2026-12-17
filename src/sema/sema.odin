@@ -13431,6 +13431,15 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		}
 		return false
 	}
+	if expr.kind == .Unary && expr.unary_op == .Neg && expr.left != nil && expr.left.kind == .Float_Literal && types.is_integer(tt, want) {
+		// `-25e8` in an integer context: the magnitude is an untyped float
+		// constant, so coerce it to the integer type and keep the negation.
+		if coerce_expr(c, expr.left, want) {
+			expr.type = want
+			return true
+		}
+		return false
+	}
 	if expr.kind == .Float_Literal && types.is_float(tt, want) {
 		expr.type = want
 		return true
