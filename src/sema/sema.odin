@@ -8754,6 +8754,19 @@ diag.add(c.diags, e.pos, "expression of type %s is not callable", type_name(&c.p
 				diag.add(c.diags, arg.pos, "a variadic call can have only one spread argument and no other variadic arguments")
 				return nil
 			}
+			if checked_arg.kind == .Nil_Literal && checked_arg.type == types.INVALID {
+				checked_arg.type = pd.variadic_elem if pd.variadic_elem != types.INVALID else types.RAWPTR
+			}
+			if types.kind_of(&c.program.types, pd.variadic_elem) == .CString && types.kind_of(&c.program.types, checked_arg.type) == .String {
+				saved_pv := checked_arg^
+				boxed_pv := new_expr(c)
+				boxed_pv^ = saved_pv
+				checked_arg.kind = .To_CString
+				checked_arg.type = pd.variadic_elem
+				checked_arg.left = boxed_pv
+				checked_arg.right = nil
+				checked_arg.args = nil
+			}
 			if !coerce_expr(c, checked_arg, pd.variadic_elem) {
 				diag.add(c.diags, arg.pos, "variadic argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.variadic_elem))
 				return nil
@@ -8908,14 +8921,28 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 			continue
 		}
 		if checked_arg.type == types.VOID || checked_arg.type == types.INVALID {
-			diag.add(c.diags, arg.pos, "variadic argument %d has no value", i + 1)
-			return nil
+			if checked_arg.kind == .Nil_Literal {
+				checked_arg.type = pd.variadic_elem if pd.variadic_elem != types.INVALID else types.RAWPTR
+			} else {
+				diag.add(c.diags, arg.pos, "variadic argument %d has no value", i + 1)
+				return nil
+			}
 		}
 		if checked_arg.kind == .String_Literal && checked_arg.type == types.STRING {
 			coerce_expr(c, checked_arg, types.CSTRING)
 		}
+		if types.kind_of(&c.program.types, pd.variadic_elem) == .CString && types.kind_of(&c.program.types, checked_arg.type) == .String {
+			saved_iv := checked_arg^
+			boxed_iv := new_expr(c)
+			boxed_iv^ = saved_iv
+			checked_arg.kind = .To_CString
+			checked_arg.type = pd.variadic_elem
+			checked_arg.left = boxed_iv
+			checked_arg.right = nil
+			checked_arg.args = nil
+		}
 		arg_kind := types.kind_of(&c.program.types, checked_arg.type)
-		if pd.variadic_elem != types.ANY && !types.is_integer_kind(arg_kind) && arg_kind != .Bool && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr && arg_kind != .Multi_Pointer && arg_kind != .Procedure {
+		if pd.variadic_elem != types.ANY && !types.is_integer(&c.program.types, checked_arg.type) && arg_kind != .Bool && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr && arg_kind != .Multi_Pointer && arg_kind != .Procedure && arg_kind != .Bit_Set {
 			diag.add(c.diags, arg.pos, "variadic argument %d has type %s; variadic arguments must be scalars or pointers", i + 1, type_name(&c.program.types, checked_arg.type))
 			return nil
 		}
@@ -22629,6 +22656,15 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 						checked_arg.left = boxed_ai
 						checked_arg.right = nil
 						checked_arg.args = nil
+					} else if callee.is_foreign && types.kind_of(&c.program.types, param_type) == .CString && types.kind_of(&c.program.types, checked_arg.type) == .String {
+						saved_cs := checked_arg^
+						boxed_cs := new_expr(c)
+						boxed_cs^ = saved_cs
+						checked_arg.kind = .To_CString
+						checked_arg.type = param_type
+						checked_arg.left = boxed_cs
+						checked_arg.right = nil
+						checked_arg.args = nil
 					} else {
 diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 1, e.name, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, param_type))
 						return nil
@@ -22638,14 +22674,28 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 				continue
 			}
 			if checked_arg.type == types.VOID || checked_arg.type == types.INVALID {
-				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has no value", ai + 1, e.name)
-				return nil
+				if checked_arg.kind == .Nil_Literal && callee.is_foreign {
+					checked_arg.type = callee.variadic_elem if callee.variadic_elem != types.INVALID else types.RAWPTR
+				} else {
+					diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has no value", ai + 1, e.name)
+					return nil
+				}
 			}
 			if checked_arg.kind == .String_Literal && checked_arg.type == types.STRING {
 				coerce_expr(c, checked_arg, types.CSTRING)
 			}
+			if callee.is_foreign && types.kind_of(&c.program.types, callee.variadic_elem) == .CString && types.kind_of(&c.program.types, checked_arg.type) == .String {
+				saved_cv := checked_arg^
+				boxed_cv := new_expr(c)
+				boxed_cv^ = saved_cv
+				checked_arg.kind = .To_CString
+				checked_arg.type = callee.variadic_elem
+				checked_arg.left = boxed_cv
+				checked_arg.right = nil
+				checked_arg.args = nil
+			}
 			arg_kind := types.kind_of(&c.program.types, checked_arg.type)
-			if callee.variadic_elem != types.ANY && !types.is_integer_kind(arg_kind) && arg_kind != .Bool && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr {
+			if callee.variadic_elem != types.ANY && !types.is_integer(&c.program.types, checked_arg.type) && arg_kind != .Bool && (arg_kind != .F16 && arg_kind != .F32 && arg_kind != .F64) && arg_kind != .CString && arg_kind != .Pointer && arg_kind != .Rawptr && !(callee.is_foreign && (arg_kind == .Bit_Set || arg_kind == .Procedure)) {
 				diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s; variadic arguments must be scalars or pointers", ai + 1, e.name, type_name(&c.program.types, checked_arg.type))
 				return nil
 			}
