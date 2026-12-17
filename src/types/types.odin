@@ -1208,6 +1208,9 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i
 		return id
 	}
 	size := (nbits + 7) / 8
+	if underlying != INVALID {
+		size = size_of(t, underlying)
+	}
 	if size < 1 {
 		size = size_of(t, elem)
 	}
@@ -1243,6 +1246,9 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: 
 	copy(name_copy, name)
 	owned_name := string(name_copy)
 	size := (nbits + 7) / 8
+	if underlying != INVALID {
+		size = size_of(t, underlying)
+	}
 	if size < 1 {
 		size = info_of(t, elem).size
 	}

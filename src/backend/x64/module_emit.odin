@@ -1570,7 +1570,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		movups_m128_xmm(e, .RCX, 0, .XMM0)
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
-	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 {
+	} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa {
 		size := types.size_of(tt, ret_type)
 		classes, words := classify_aggregate(tt, ret_type)
 		temp_off := alloc_temp(p, size)
@@ -8558,7 +8558,7 @@ emit_or_return_error :: proc(p: ^Proc_Builder, err_type: types.ID, err_index: in
 		emit_box_union_value(p, err_type, ret_type, err_temp_off)
 		boxed_ptr = true
 	}
-	is_agg_ret := ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256
+	is_agg_ret := ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa
 	if is_agg_ret {
 		if boxed_ptr {
 			// RAX already points at the boxed union temp.
@@ -14765,7 +14765,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				emit_defers_above(p, 0)
 				mov_r64_m64(e, .RAX, .RBP, -i32(temp_off))
 				mov_r64_m64(e, .RDX, .RBP, -i32(temp_off) + 8)
-			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 {
+			} else if ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa {
 				size := types.size_of(&p.m.program.types, p.return_type)
 				if size > 16 {
 					// Hidden result pointer was passed in rdi; copy into it before
@@ -16417,6 +16417,13 @@ ti_variant_struct :: proc(tt: ^types.Table, tid: types.ID) -> types.ID {
 	if types.is_rune(tt, tid) {
 		return types.find_by_suffix(tt, "$Type_Info_Rune")
 	}
+	// Builtin bool-width types report the Boolean variant directly.
+	{
+		tn_vs := types.name_of(tt, tid)
+		if tn_vs == "b8" || tn_vs == "b16" || tn_vs == "b32" || tn_vs == "b64" {
+			return types.find_by_suffix(tt, "$Type_Info_Boolean")
+		}
+	}
 	if types.is_distinct(tt, tid) {
 		return types.find_by_suffix(tt, "$Type_Info_Named")
 	}
@@ -16810,21 +16817,30 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		elem_tid := types.elem_of(tt, tid)
 		put_field_ptr(m, off, variant_id, "elem", ti_off_of(m, elem_tid, ti_struct))
 		bsz := types.size_of(tt, tid)
-		esz := types.size_of(tt, elem_tid)
 		bs_under_ti := types.info_of(tt, eff_tid).key_elem
 		if bs_under_ti != types.INVALID {
 			put_field_ptr(m, off, variant_id, "underlying", ti_off_of(m, bs_under_ti, ti_struct))
 			put_field_u8(m, off, variant_id, "explicit_underlying", 1)
-		} else if bsz != esz {
+		} else {
 			under_tid: types.ID = types.U64
-			switch bsz {
-			case 1: under_tid = types.U8
-			case 2: under_tid = types.U16
-			case 4: under_tid = types.U32
-			case 16: under_tid = types.U128
+			if types.info_of(tt, eff_tid).bitset_lower < 0 {
+				switch bsz {
+				case 1: under_tid = types.I8
+				case 2: under_tid = types.I16
+				case 4: under_tid = types.I32
+				case 8: under_tid = types.I64
+				case 16: under_tid = types.I128
+				}
+			} else {
+				switch bsz {
+				case 1: under_tid = types.U8
+				case 2: under_tid = types.U16
+				case 4: under_tid = types.U32
+				case 8: under_tid = types.U64
+				case 16: under_tid = types.U128
+				}
 			}
 			put_field_ptr(m, off, variant_id, "underlying", ti_off_of(m, under_tid, ti_struct))
-			put_field_u8(m, off, variant_id, "explicit_underlying", 1)
 		}
 		bsinfo_ti := types.info_of(tt, eff_tid)
 		put_field_u64(m, off, variant_id, "lower", u64(bsinfo_ti.bitset_lower))

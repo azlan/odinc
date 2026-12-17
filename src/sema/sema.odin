@@ -10968,10 +10968,9 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 					return types.INVALID, false
 				}
 				bs_under_bs = ut
-				nbits_bs = types.size_of(tt, ut) * 8
-				if lower_i > 0 {
-					lower_i = 0
-					upper_i = i64(nbits_bs) - 1
+				if lower_i < 0 {
+					diag.add(diags, te.pos, "bit_set does not allow a negative lower bound (%d) when an underlying type is set", lower_i)
+					return types.INVALID, false
 				}
 			}
 			if nbits_bs > 128 {
@@ -11010,12 +11009,21 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				return types.INVALID, false
 			}
 			bs_under2 = ut
-			nbits = types.size_of(tt, ut) * 8
 			// With an explicit underlying type, bit positions are
-			// absolute enum values (lower bound resets to 0).
+			// absolute enum values (lower bound resets to 0), but the
+			// TI lower/upper still report the enum range.
+			enum_max_bs := upper_bs
+			if !has_upper_bs {
+				enum_max_bs = lower_bs + i64(nbits) - 1
+			}
+			if types.is_enum(tt, elem) && enum_max_bs >= i64(types.size_of(tt, ut) * 8) {
+				diag.add(diags, te.pos, "bit_set range is greater than %d bits, %d bits are required (internally the lower bound was changed to 0 as an underlying type was set)", types.size_of(tt, ut) * 8, enum_max_bs + 1)
+				return types.INVALID, false
+			}
 			lower_bs = 0
-			upper_bs = i64(nbits) - 1
+			upper_bs = enum_max_bs
 			has_upper_bs = true
+			nbits = types.size_of(tt, ut) * 8
 		}
 		if te.array_len_name != "" {
 			total, total_ok := resolve_array_len(tt, te, diags)
@@ -13852,11 +13860,38 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			return out
 		}
 
+		// Mangled names embed the original after the first '$' (e.g.
+		// "__pkg0$name$file1" for file-private symbols, whose uses are
+		// rewritten while local decl names are not). Try both the
+		// segment after the first '$' and the legacy suffix. A plain-named
+		// local must not shadow a mangled global from ANOTHER package
+		// (e.g. local `stdout` vs os.stdout), but within the same package
+		// the rewrite ambiguity resolves to the local.
+		same_pkg_fb := true
 		{
-			// Mangled names embed the original after the first '$' (e.g.
-			// "__pkg0$name$file1" for file-private symbols, whose uses are
-			// rewritten while local decl names are not). Try both the
-			// segment after the first '$' and the legacy suffix.
+			pkg_prefix_of :: proc(nm: string) -> string {
+				if len(nm) > 6 && nm[:6] == "__pkg$" {
+					for ci_p in 6 ..< len(nm) {
+						if nm[ci_p] == '$' { return nm[:ci_p] }
+					}
+				}
+				if strings.has_prefix(nm, "__pkg") {
+					for ci_p in 5 ..< len(nm) {
+						if nm[ci_p] == '$' { return nm[:ci_p] }
+					}
+				}
+				return ""
+			}
+			ep_fb := pkg_prefix_of(e.name)
+			pp_fb := pkg_prefix_of(c.procedure.name) if c.procedure != nil else ""
+			if pp_fb == "" {
+				pp_fb = "__pkg0"
+			}
+			if ep_fb != "" && ep_fb != pp_fb {
+				same_pkg_fb = false
+			}
+		}
+		if same_pkg_fb || find_global(c.program, e.name) < 0 {
 			cand_names: [3]string
 			cand_count := 0
 			{
@@ -18289,6 +18324,25 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							}
 							if !bound_is_union_lit {
 								lit_kind_ok = false
+								// A literal that coerces to the bound type
+								// (e.g. bool -> b8, string -> cstring) also
+								// accepts this candidate.
+								used_count_lit := 0
+								for pn_lit3 in tmpl.poly_names {
+									if type_expr_uses_poly(param.type_expr, []string{pn_lit3}) { used_count_lit += 1 }
+								}
+								if used_count_lit == 1 {
+									saved_nd_lit := len(c.diags.items)
+									for pn_lit2, pi_lit2 in tmpl.poly_names {
+										if bounds[pi_lit2] != types.INVALID && type_expr_uses_poly(param.type_expr, []string{pn_lit2}) {
+											if coerce_expr(c, checked_args[arg_cursor], bounds[pi_lit2]) {
+												lit_kind_ok = true
+												break
+											}
+											resize(&c.diags.items, saved_nd_lit)
+										}
+									}
+								}
 							}
 						}
 						all_used_bound := lit_kind_ok
@@ -20410,9 +20464,12 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				if ce.kind == .Int_Literal && ce.type == types.TYPEID {
 					// Type name or typeid constant: compile-time type.
 					tid_arg = types.ID(ce.int_value)
-				} else {
+				} else if ce.type == types.TYPEID {
 					// Runtime typeid value: dynamic table lookup.
 					dyn_arg_ti = ce
+				} else {
+					// Regular value: use its static type.
+					tid_arg = ce.type
 				}
 			}
 			is_base_ti := call_cb == "type_info_base"
@@ -23445,7 +23502,7 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 		}
 		saved_expected3 := c.expected_type
 		lk_exp3 := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type))
-		c.expected_type = lhs.type if (stmt.assign_op == .Set || lk_exp3 == .Bit_Set || lk_exp3 == .Array || lk_exp3 == .Simd || lk_exp3 == .Matrix || lk_exp3 == .Struct || lk_exp3 == .Dynamic || lk_exp3 == .Soa) else types.INVALID
+		c.expected_type = lhs.type if (stmt.assign_op == .Set || lk_exp3 == .Bit_Set || lk_exp3 == .Array || lk_exp3 == .Simd || lk_exp3 == .Matrix || lk_exp3 == .Struct || lk_exp3 == .Dynamic || lk_exp3 == .Soa || types.is_integer(&c.program.types, lhs.type) || types.is_float(&c.program.types, lhs.type) || types.is_quaternion(&c.program.types, lhs.type)) else types.INVALID
 		convert_brace_literal(c, stmt.expr, lhs.type)
 		rhs := check_expr(c, stmt.expr, false)
 		c.expected_type = saved_expected3
