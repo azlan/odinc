@@ -35,6 +35,10 @@ parser_choice: Parser_Choice = .Production
 // lexer for parser2 instead of the lexer2 token stream (reference/fallback).
 parser2_legacy_lexer: bool
 
+// lazy_bodies defers procedure bodies to on-demand parsing under parser2
+// (see src/parser2/lazy.odin).
+lazy_bodies: bool
+
 set_parser_choice :: proc(choice: Parser_Choice) {
 	parser_choice = choice
 	packages.parser2_enabled = choice == .Parser2
@@ -43,6 +47,11 @@ set_parser_choice :: proc(choice: Parser_Choice) {
 set_parser2_legacy_lexer :: proc(legacy: bool) {
 	parser2_legacy_lexer = legacy
 	packages.parser2_legacy_lexer = legacy
+}
+
+set_lazy_bodies :: proc(enabled: bool) {
+	lazy_bodies = enabled
+	packages.lazy_bodies_enabled = enabled
 }
 
 parser_choice_name :: proc() -> string {
@@ -56,28 +65,41 @@ parse_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.Lis
 	}
 	if parser2_legacy_lexer {
 		// Reference/fallback: the retired adapter over the production lexer.
-		p2file, p2ok := parser2.parse_official_adapted(file, tokens, diags)
+		p2file := new(parser2.File)
+		p2ok: bool
+		p2file^, p2ok = parser2.parse_official_adapted(file, tokens, diags)
 		if !p2ok {
-			parser2.destroy_file(&p2file)
+			parser2.destroy_file(p2file)
+			free(p2file)
 			return nil, false
 		}
-		return lower_main_file(file, diags, &p2file)
+		return lower_main_file(file, diags, p2file)
 	}
 	// parser2 consumes the official-shaped lexer2 stream directly (comments
 	// and newline semicolons included). No production-lexer token stream is
 	// needed: lowering re-scans the individual literals it decodes.
 	l2tokens := lexer2.lex_all(file, diags)
-	defer delete(l2tokens)
-	p2file, p2ok := parser2.parse_official(file, l2tokens, diags)
+	retain_tokens := false
+	defer if !retain_tokens { delete(l2tokens) }
+	p2file := new(parser2.File)
+	p2ok: bool
+	p2file^, p2ok = parser2.parse_official(file, l2tokens, diags, lazy_bodies)
 	if !p2ok {
-		parser2.destroy_file(&p2file)
+		parser2.destroy_file(p2file)
+		free(p2file)
 		return nil, false
 	}
-	return lower_main_file(file, diags, &p2file)
+	lf: ^parser2.Lazy_File
+	if lazy_bodies && len(p2file.lazy_bodies) > 0 {
+		// Deferred bodies keep the token stream: they are parsed on demand.
+		lf = parser2.lazy_file_init(p2file, l2tokens, file^)
+		retain_tokens = true
+	}
+	return lower_main_file(file, diags, p2file, lf)
 }
 
 @(private)
-lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.File) -> (^ast.File, bool) {
+lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.File, lazy: ^parser2.Lazy_File = nil) -> (^ast.File, bool) {
 	// The production parser registers this file's top-level names for
 	// #defined() while parsing the main file; parser2's lowering needs the
 	// same environment.
@@ -96,8 +118,11 @@ lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.Fil
 	delete(tnames)
 	delete(vnames)
 	delete(imports)
-	result, ok := parser2.lower_file(p2file, file, diags, defined_names, 0, type_names, value_names)
-	parser2.destroy_file(p2file)
+	result, ok := parser2.lower_file(p2file, file, diags, defined_names, 0, type_names, value_names, lazy)
+	if lazy == nil {
+		parser2.destroy_file(p2file)
+		free(p2file)
+	}
 	return result, ok
 }
 
@@ -425,7 +450,14 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 		skip_stdlib_bodies = false
 	}
 
-	program, checked_ok := sema.check(ast_file, diags, true, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib, iface_ptr)
+	// Debug/verification knob: check every procedure instead of pruning to the
+	// reachable set (used to prove that deferred bodies lower identically).
+	reachable_only := true
+	if v, ok := os.lookup_env("ODINC_FULL_CHECK", context.allocator); ok && v != "" && v != "0" {
+		reachable_only = false
+	}
+
+	program, checked_ok := sema.check(ast_file, diags, reachable_only, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib, iface_ptr)
 	if !checked_ok {
 		// A failure with pruned packages may be the missing interface data
 		// (abandoned import, uncovered declaration): retry with source.

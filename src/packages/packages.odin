@@ -415,6 +415,13 @@ Load_Context :: struct {
 	main_file:  ^ast.File,
 	types_seen: Type_Seen,
 	rewrite_file_idx: int,
+	// incremental_rc is the retained rewriting context of the incremental
+	// daemon (nil in a normal check).
+	incremental_rc: ^Rewriting_Context,
+	// lazy_retained keeps the context alive after load_program returns: a
+	// deferred procedure body lowered during checking still needs the package
+	// tables to replay the name rewrite.
+	lazy_retained: bool,
 	file_locs:  map[^ast.File]^File_Loc,
 	locs:       [dynamic]^File_Loc,
 	missing_member_positions: [dynamic]int,
@@ -424,7 +431,6 @@ Load_Context :: struct {
 	pruner:   Package_Pruner,
 	fingerprint: Fingerprint,
 	do_fingerprint: bool,
-	incremental_rc: ^Rewriting_Context,
 	needs_runtime: bool,
 	ok:         bool,
 }
@@ -460,7 +466,8 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		do_fingerprint = do_fp,
 		ok        = true,
 	}
-	defer destroy_context(&ctx)
+	// A deferred body keeps the package tables alive for its late rewrite.
+	defer if !ctx.lazy_retained { destroy_context(&ctx) }
 
 	main_abs, abs_ok := make_abs_path(main_path)
 	if !abs_ok {
@@ -2066,6 +2073,10 @@ parser2_enabled: bool
 // production lexer instead of lexer2 (reference/fallback path).
 parser2_legacy_lexer: bool
 
+// lazy_bodies_enabled defers procedure bodies the checker may never reach to
+// on-demand parsing (see src/parser2/lazy.odin). Only meaningful with parser2.
+lazy_bodies_enabled: bool
+
 parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	pf := &pkg.pending[fi]
 	loc := pf.loc
@@ -2083,22 +2094,32 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	}
 	if pf.lex_ok {
 		if parser2_enabled {
-			p2file: parser2.File
+			p2file := new(parser2.File)
 			p2ok: bool
+			lf: ^parser2.Lazy_File
 			if parser2_legacy_lexer {
-				p2file, p2ok = parser2.parse_official_adapted(&src, tokens, &pf.diags)
+				p2file^, p2ok = parser2.parse_official_adapted(&src, tokens, &pf.diags)
 			} else {
 				l2tokens := lexer2.lex_all(&src, &pf.diags)
 				pf.lex_ok = len(pf.diags.items) == 0
 				if pf.lex_ok {
-					p2file, p2ok = parser2.parse_official(&src, l2tokens, &pf.diags)
+					p2file^, p2ok = parser2.parse_official(&src, l2tokens, &pf.diags, lazy_bodies_enabled)
 				}
-				delete(l2tokens)
+				if p2ok && lazy_bodies_enabled && len(p2file.lazy_bodies) > 0 {
+					// The retained token stream now belongs to the lazy state:
+					// deferred bodies are parsed from it after the pool is done.
+					lf = parser2.lazy_file_init(p2file, l2tokens, src)
+				} else {
+					delete(l2tokens)
+				}
 			}
 			if p2ok {
-				pf.parsed, pf.parse_ok = parser2.lower_file(&p2file, &src, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
+				pf.parsed, pf.parse_ok = parser2.lower_file(p2file, &src, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names, lf)
 			}
-			parser2.destroy_file(&p2file)
+			if lf == nil {
+				parser2.destroy_file(p2file)
+				free(p2file)
+			}
 		} else {
 			parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
 			pf.parsed = parsed
@@ -2491,6 +2512,82 @@ aliases_for_file :: proc(ctx: ^Load_Context, pkg_index: int, fi: int = -2) -> ma
 	return p.aliases
 }
 
+// Lazy body rewriting (experimental parser2 frontend): the flattening name
+// rewrite runs before the checker, but deferred bodies are lowered during
+// checking. The state below keeps what the late rewrite needs: the package
+// table (alive for the rest of the check), the file's position in it and the
+// source location for diagnostics.
+@(private)
+Lazy_Rewrite_State :: struct {
+	packages:       [dynamic]Package,
+	pkg_index:      int,
+	file_index:     int,
+	path:           string,
+	text:           string,
+	incremental_rc: ^Rewriting_Context,
+	// One dedupe set per file, like the eager rewrite pass (a fresh set per
+	// body turns the insert into a quadratic rehash).
+	types_seen:     Type_Seen,
+}
+
+@(private)
+lazy_rewrite_body :: proc(ctx_raw: rawptr, file: ^ast.File, proc_index: int, stmts: []^ast.Stmt, diags: ^diag.List) -> bool {
+	_, _ = file, proc_index
+	st := cast(^Lazy_Rewrite_State)ctx_raw
+	wc: Load_Context
+	wc.packages = st.packages
+	wc.rewrite_file_idx = st.file_index
+	wc.diags = diags
+	wc.ok = true
+	wc.incremental_rc = st.incremental_rc
+	wc.types_seen = st.types_seen
+	loc := File_Loc{path = st.path, text = st.text}
+	defer delete(loc.line_starts)
+	for s in stmts {
+		rewrite_stmt(&wc, st.pkg_index, s, &loc)
+	}
+	st.types_seen = wc.types_seen
+	// The checker consumes the merged file's missing-member list after the
+	// reachability pass; keep the late entries there.
+	if len(wc.missing_member_positions) > 0 {
+		old := file.missing_member_nodes
+		next := make([]int, len(old) + len(wc.missing_member_positions))
+		copy(next, old)
+		copy(next[len(old):], wc.missing_member_positions[:])
+		file.missing_member_nodes = next
+	}
+	delete(wc.missing_member_positions)
+	return wc.ok
+}
+
+// install_lazy_rewrite hooks the late rewrite into a file whose procedure
+// bodies were deferred by parser2.
+@(private)
+install_lazy_rewrite :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^File_Loc) {
+	lf: ^parser2.Lazy_File
+	for pd in f.procs {
+		if pd.lazy.ctx != nil {
+			lf = cast(^parser2.Lazy_File)pd.lazy.ctx
+			break
+		}
+	}
+	if lf == nil || lf.rewrite != nil {
+		return
+	}
+	st := new(Lazy_Rewrite_State)
+	st.packages = ctx.packages
+	st.pkg_index = pkg_index
+	st.file_index = ctx.rewrite_file_idx
+	if loc != nil {
+		st.path = strings.clone(loc.path, context.allocator)
+		st.text = loc.text
+	}
+	st.incremental_rc = ctx.incremental_rc
+	lf.rewrite_ctx = rawptr(st)
+	lf.rewrite = lazy_rewrite_body
+	ctx.lazy_retained = true
+}
+
 @(private)
 rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^File_Loc) {
 	if f == nil {
@@ -2503,6 +2600,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 			break
 		}
 	}
+	install_lazy_rewrite(ctx, pkg_index, f, loc)
 
 	for &pd in f.procs {
 		for &param in pd.params {
@@ -3119,6 +3217,8 @@ Rewrite_Worker_State :: struct {
 	ok:      bool,
 	diags:   diag.List,
 	missing: [dynamic]int,
+	// A deferred body needs the package tables after load_program returns.
+	lazy_retained: bool,
 }
 
 Rewrite_Worker_Job :: struct {
@@ -3146,6 +3246,7 @@ rewrite_worker_run :: proc(job: ^Rewrite_Worker_Job) {
 	st.ok = wc.ok
 	st.diags = local_diags
 	st.missing = wc.missing_member_positions
+	st.lazy_retained = wc.lazy_retained
 	type_seen_destroy(&wc.types_seen)
 }
 
@@ -3232,6 +3333,9 @@ rewrite_all_files :: proc(ctx: ^Load_Context) {
 			append(&ctx.missing_member_positions, mp)
 		}
 		delete(st.missing)
+		if st.lazy_retained {
+			ctx.lazy_retained = true
+		}
 	}
 }
 

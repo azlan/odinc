@@ -53,6 +53,25 @@ apply_parser2_lexer_arg :: proc(arg: string) -> bool {
 	return true
 }
 
+// apply_lazy_bodies_arg consumes "-lazy-bodies:on|off": under parser2, defer
+// procedure bodies the checker may never reach to on-demand parsing.
+apply_lazy_bodies_arg :: proc(arg: string) -> bool {
+	if !strings.has_prefix(arg, "-lazy-bodies:") {
+		return false
+	}
+	name := arg[len("-lazy-bodies:"):]
+	switch name {
+	case "on", "true", "yes":
+		driver.set_lazy_bodies(true)
+	case "off", "false", "no":
+		driver.set_lazy_bodies(false)
+	case:
+		fmt.eprintfln("odinc: unknown lazy-bodies value %q (expected on or off)", name)
+		os.exit(2)
+	}
+	return true
+}
+
 apply_parser_env :: proc() {
 	if v, ok := os.lookup_env("ODINC_PARSER", context.allocator); ok && v != "" {
 		switch v {
@@ -70,6 +89,14 @@ apply_parser_env :: proc() {
 			driver.set_parser2_legacy_lexer(false)
 		}
 	}
+	if v, ok := os.lookup_env("ODINC_LAZY_BODIES", context.allocator); ok && v != "" {
+		switch v {
+		case "on", "1", "true", "yes":
+			driver.set_lazy_bodies(true)
+		case "off", "0", "false", "no":
+			driver.set_lazy_bodies(false)
+		}
+	}
 }
 
 print_usage :: proc() {
@@ -77,7 +104,7 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
-	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off] [-parser:parser2] [-parser2-lexer:lexer2|legacy]")
+	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off] [-parser:parser2] [-parser2-lexer:lexer2|legacy] [-lazy-bodies:on|off]")
 	fmt.println("  odinc check <file.odin> [-show-timings]")
 	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
@@ -206,7 +233,7 @@ main :: proc() {
 				i += 1
 			} else if parse_passes(arg, &passes) {
 				i += 1
-			} else if apply_parser_arg(arg) || apply_parser2_lexer_arg(arg) {
+			} else if apply_parser_arg(arg) || apply_parser2_lexer_arg(arg) || apply_lazy_bodies_arg(arg) {
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
@@ -266,7 +293,7 @@ main :: proc() {
 				i += 1
 			} else if parse_passes(arg, &passes) {
 				i += 1
-			} else if apply_parser_arg(arg) || apply_parser2_lexer_arg(arg) {
+			} else if apply_parser_arg(arg) || apply_parser2_lexer_arg(arg) || apply_lazy_bodies_arg(arg) {
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
@@ -312,7 +339,7 @@ main :: proc() {
 			if arg == "-show-timings" {
 				show_timings = true
 				i += 1
-			} else if apply_parser_arg(arg) || apply_parser2_lexer_arg(arg) {
+			} else if apply_parser_arg(arg) || apply_parser2_lexer_arg(arg) || apply_lazy_bodies_arg(arg) {
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)

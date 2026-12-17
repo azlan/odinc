@@ -28020,7 +28020,7 @@ ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 }
 
 @(private)
-compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil) -> []bool #no_bounds_check {
+compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil, diags: ^diag.List = nil) -> []bool #no_bounds_check {
 	n := len(file.procs)
 	r := Ast_Reach{
 		file = file,
@@ -28162,6 +28162,13 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		apd := &file.procs[ai]
 		if apd.is_foreign {
 			continue
+		}
+		// Deferred body (experimental parser2 frontend): parse and lower it
+		// now that the checker has reached this procedure.
+		if apd.lazy.fetch != nil {
+			if !apd.lazy.fetch(apd.lazy.ctx, file, ai, apd.lazy.id, diags) {
+				return nil
+			}
 		}
 		if apd.deferred_kind != .None && apd.deferred_name != "" {
 			ast_reach_mark_name(&r, apd.deferred_name)
@@ -28423,8 +28430,10 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		return {}, false
 	}
 
-		if file.missing_member_nodes != nil {
+	missing_member_consumed := 0
+	if file.missing_member_nodes != nil {
 		for mmp in file.missing_member_nodes { append(&program.types.missing_member_positions, mmp) }
+		missing_member_consumed = len(file.missing_member_nodes)
 	}
 	sp("names", &t_sp, show_timings)
 	program.types.array_len_consts = make(map[string]int)
@@ -29554,7 +29563,12 @@ types.add_alias(&program.types, cd.name, tid)
 	sp("templates", &t_sp, show_timings)
 	ast_needed: []bool
 	if reachable_only {
-		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil)
+		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags)
+		if ast_needed == nil {
+			// A deferred procedure body failed to parse or lower; its
+			// diagnostics are already in `diags`.
+			return {}, false
+		}
 		defer delete(ast_needed)
 		// Interface-only packages are materialized completely: the interface
 		// contains exactly the declarations the producing check materialized,
@@ -29571,6 +29585,26 @@ types.add_alias(&program.types, cd.name, tid)
 				ast_needed[i] = true
 			}
 		}
+	} else {
+		// No pruning: every procedure is checked, so every deferred body
+		// must be materialized exactly like an eager parse would.
+		for &apd_f, i_f in file.procs {
+			if apd_f.lazy.fetch == nil {
+				continue
+			}
+			if !apd_f.lazy.fetch(apd_f.lazy.ctx, file, i_f, apd_f.lazy.id, diags) {
+				return {}, false
+			}
+		}
+	}
+	// A materialized body may have recorded missing package members (the
+	// flattening rewrite runs late for it); hand them to the checker before
+	// any expression is checked.
+	if missing_member_consumed < len(file.missing_member_nodes) {
+		for mmp in file.missing_member_nodes[missing_member_consumed:] {
+			append(&program.types.missing_member_positions, mmp)
+		}
+		missing_member_consumed = len(file.missing_member_nodes)
 	}
 	sp("ast_reach", &t_sp, show_timings)
 	// Presize the by-name proc indexes now that the total is known: they are
@@ -30706,6 +30740,13 @@ types.add_alias(&program.types, cd.name, tid)
 		if iface_apd != nil && iface_apd[i] {
 			// Signature (and body state) came from the package interface.
 			continue
+		}
+		// Defensive: a deferred body must exist before the checker reads it.
+		if apd.lazy.fetch != nil {
+			if !apd.lazy.fetch(apd.lazy.ctx, file, i, apd.lazy.id, diags) {
+				c.ok = false
+				continue
+			}
 		}
 		if skip_imported_bodies && apd.is_stdlib && apd.deferred_kind == .None {
 			if validated_stdlib == nil || validated_stdlib[apd.name] {
