@@ -91,6 +91,12 @@ builtin_prefix :: proc() -> Builtin_Prefix {
 	return builtin_prefix_cache
 }
 
+// builtin_type_count is the number of process-stable builtin type IDs (the
+// table_init prefix).
+builtin_type_count :: proc() -> int {
+	return builtin_prefix().infos
+}
+
 // ---------------------------------------------------------------------------
 // Staged reads
 // ---------------------------------------------------------------------------

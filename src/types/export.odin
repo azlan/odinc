@@ -50,6 +50,8 @@ Export_Error :: enum {
 	// The table holds state this format version cannot represent (generic
 	// struct/union templates, which are AST-backed).
 	Unsupported_State,
+	// A canonical key reference could not be resolved in the target table.
+	Missing_Key,
 }
 
 EXPORT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'D', '0', '1'}
