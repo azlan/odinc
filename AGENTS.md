@@ -22,6 +22,7 @@ Reference compiler for language semantics: official Odin `dev-2026-12:2666f9c85`
 ODIN_ROOT=/home/server/code/Odin ODINC_NO_CACHE=1 ./tests/run.sh   # full suite; must stay green
 ./bin/odinc check <file.odin> [-show-timings]
 ODIN_ROOT=/home/server/code/Odin /home/server/code/Odin/odin build <file> -file -out:<bin>  # oracle
+GIT_SSH_COMMAND="ssh -i ~/.ssh/id_ecdsa_384 -o IdentitiesOnly=yes" git push origin main  # push (no ssh-agent here)
 ```
 
 Perf targets (quiet machine, minimal binary): cold `hello` <100 ms, binary <500 KB,
