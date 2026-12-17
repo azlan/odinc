@@ -7831,9 +7831,10 @@ ast_expr_takes_context_addr :: proc(e: ^ast.Expr) -> bool {
 	if e.kind == .Address_Of && ast_expr_rooted_at_context(e.left) {
 		return true
 	}
-	if ast_expr_takes_context_addr(e.left) || ast_expr_takes_context_addr(e.right) || ast_expr_takes_context_addr(e.low) || ast_expr_takes_context_addr(e.high) {
-		return true
-	}
+	if e.left != nil && ast_expr_takes_context_addr(e.left) { return true }
+	if e.right != nil && ast_expr_takes_context_addr(e.right) { return true }
+	if e.low != nil && ast_expr_takes_context_addr(e.low) { return true }
+	if e.high != nil && ast_expr_takes_context_addr(e.high) { return true }
 	for a in e.args {
 		if ast_expr_takes_context_addr(a) {
 			return true
