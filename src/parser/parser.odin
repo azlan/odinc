@@ -89,9 +89,9 @@ private_file_value :: proc(p: ^Parser) -> bool {
 
 skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 	found_test := false
-	for peek(p).kind == .At {
-		advance(p)
-		if peek(p).kind == .Ident {
+	for peek_kind(p) == .At {
+		skip(p)
+		if peek_kind(p) == .Ident {
 			if text_of(file, peek(p)) == "test" {
 				found_test = true
 			}
@@ -110,16 +110,16 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			if text_of(file, peek(p)) == "builtin" {
 				p.pending_is_builtin = true
 			}
-			advance(p)
+			skip(p)
 			continue
 		}
-		if peek(p).kind != .LParen {
+		if peek_kind(p) != .LParen {
 			break
 		}
-		advance(p)
+		skip(p)
 		depth := 1
 		first_ident := true
-		for depth > 0 && peek(p).kind != .EOF {
+		for depth > 0 && peek_kind(p) != .EOF {
 			tok := advance(p)
 			if tok.kind == .LParen { depth += 1 }
 			if tok.kind == .RParen { depth -= 1 }
@@ -143,14 +143,14 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 				case "deferred_out_by_ptr": dk = .Out_By_Ptr
 				case "deferred_in_out_by_ptr": dk = .In_Out_By_Ptr
 				}
-				if dk != .None && peek(p).kind == .Assign {
+				if dk != .None && peek_kind(p) == .Assign {
 					advance(p) // '='
-					if peek(p).kind == .Ident {
+					if peek_kind(p) == .Ident {
 						nm_tok := advance(p)
 						nm_buf := make([dynamic]u8, 0, 16)
 						nm_text := text_of(file, nm_tok)
 						for chi in 0 ..< len(nm_text) { append(&nm_buf, nm_text[chi]) }
-						for peek(p).kind == .Dot && peek_next(p).kind == .Ident {
+						for peek_kind(p) == .Dot && peek_next_kind(p) == .Ident {
 							advance(p) // '.'
 							part_tok := advance(p)
 							append(&nm_buf, '.')
@@ -184,14 +184,14 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 				if text_of(file, tok) == "fini" {
 					p.pending_is_fini = true
 				}
-				if text_of(file, tok) == "private" && peek(p).kind == .Assign && peek_next(p).kind == .String_Lit {
+				if text_of(file, tok) == "private" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
 					p.pending_private_explicit = true
 					p.pending_private_value = text_of(file, peek_next(p)) == "\"file\""
 					if p.pending_private_value {
 						p.pending_private_file = true
 					}
 				}
-				if text_of(file, tok) == "link_name" && peek(p).kind == .Assign && peek_next(p).kind == .String_Lit {
+				if text_of(file, tok) == "link_name" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
 					raw_ln := text_of(file, peek_next(p))
 					if len(raw_ln) >= 2 {
 						p.pending_link_name = raw_ln[1:len(raw_ln)-1]
@@ -206,6 +206,19 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 @(private)
 peek :: #force_inline proc(p: ^Parser) -> lexer.Token #no_bounds_check {
 	return p.tokens[p.at]
+}
+
+@(private)
+peek_kind :: #force_inline proc(p: ^Parser) -> lexer.Token_Kind #no_bounds_check {
+	return p.tokens[p.at].kind
+}
+
+@(private)
+peek_next_kind :: #force_inline proc(p: ^Parser) -> lexer.Token_Kind #no_bounds_check {
+	if p.at + 1 < len(p.tokens) {
+		return p.tokens[p.at + 1].kind
+	}
+	return p.tokens[len(p.tokens) - 1].kind
 }
 
 @(private)
@@ -226,6 +239,13 @@ advance :: #force_inline proc(p: ^Parser) -> lexer.Token #no_bounds_check {
 }
 
 @(private)
+skip :: #force_inline proc(p: ^Parser) #no_bounds_check {
+	if p.at + 1 < len(p.tokens) {
+		p.at += 1
+	}
+}
+
+@(private)
 fail :: proc(p: ^Parser, tok: lexer.Token, format: string, args: ..any) {
 	diag.add(p.diags, tok.pos, format, ..args)
 	p.failed = true
@@ -233,17 +253,33 @@ fail :: proc(p: ^Parser, tok: lexer.Token, format: string, args: ..any) {
 
 @(private)
 expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) #no_bounds_check {
-	tok := peek(p)
+	// Manual inline of peek/advance: odinc does not inline (#force_inline is
+	// ignored), and expect is one of the hottest calls in the parser.
+	tok := p.tokens[p.at]
 	if tok.kind == kind {
-		return advance(p), true
+		if p.at + 1 < len(p.tokens) {
+			p.at += 1
+		}
+		return tok, true
 	}
 	fail(p, tok, "expected %s, got %s", lexer.token_kind_name(kind), lexer.token_kind_name(tok.kind))
 	return tok, false
 }
 
 @(private)
+expect_ok :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool #no_bounds_check {
+	if p.tokens[p.at].kind == kind {
+		if p.at + 1 < len(p.tokens) {
+			p.at += 1
+		}
+		return true
+	}
+	return false
+}
+
+@(private)
 expect_opt :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) #no_bounds_check {
-	if peek(p).kind == kind {
+	if peek_kind(p) == kind {
 		return advance(p), true
 	}
 	return {}, false
@@ -349,17 +385,17 @@ is_grouped_param_start :: proc(p: ^Parser) -> bool {
 
 @(private)
 parse_type_arg_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Type_Expr, bool) {
-	if _, open_ok := expect(p, .LParen); !open_ok {
+	if open_ok := expect_ok(p, .LParen); !open_ok {
 		return nil, false
 	}
 	args := make([dynamic]^ast.Type_Expr, 0, 2)
-	if peek(p).kind != .RParen {
+	if peek_kind(p) != .RParen {
 		for {
 			saved_at := p.at
 			saved_diags := len(p.diags.items)
 			saved_failed := p.failed
 			te, te_ok := parse_type_expr(p, file)
-			is_arg_ok := te_ok && (peek(p).kind == .Comma || peek(p).kind == .RParen)
+			is_arg_ok := te_ok && (peek_kind(p) == .Comma || peek_kind(p) == .RParen)
 			if !is_arg_ok {
 				p.at = saved_at
 				if len(p.diags.items) > saved_diags {
@@ -377,9 +413,9 @@ parse_type_arg_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Type_Expr
 			} else {
 				append(&args, te)
 			}
-			if peek(p).kind == .Comma {
-				advance(p)
-				if peek(p).kind == .RParen {
+			if peek_kind(p) == .Comma {
+				skip(p)
+				if peek_kind(p) == .RParen {
 					break
 				}
 				continue
@@ -387,7 +423,7 @@ parse_type_arg_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Type_Expr
 			break
 		}
 	}
-	if _, close_ok := expect(p, .RParen); !close_ok {
+	if close_ok := expect_ok(p, .RParen); !close_ok {
 		delete(args)
 		return nil, false
 	}
@@ -487,18 +523,18 @@ when_cond_parse_time_safe :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 
 @(private)
 parse_matrix_dim :: proc(p: ^Parser, file: ^source.File) -> (dim_len: int, dim_name: string, dim_expr: ^ast.Expr, ok: bool) {
-	if peek(p).kind == .Dollar {
-		advance(p)
+	if peek_kind(p) == .Dollar {
+		skip(p)
 		tok_mchk, tok_ok_mchk := expect(p, .Ident)
 		if !tok_ok_mchk {
 			return 0, "", nil, false
 		}
 		return 0, fmt.aprintf("$%s", text_of(file, tok_mchk)), nil, true
 	}
-	if peek(p).kind == .Ident && (peek_next(p).kind == .Comma || peek_next(p).kind == .RBracket) {
+	if peek_kind(p) == .Ident && (peek_next_kind(p) == .Comma || peek_next_kind(p) == .RBracket) {
 		return 0, text_of(file, advance(p)), nil, true
 	}
-	if peek(p).kind == .Int_Lit && (peek_next(p).kind == .Comma || peek_next(p).kind == .RBracket) {
+	if peek_kind(p) == .Int_Lit && (peek_next_kind(p) == .Comma || peek_next_kind(p) == .RBracket) {
 		len_tok_m := advance(p)
 		return int(len_tok_m.int_value), "", nil, true
 	}
@@ -580,22 +616,22 @@ fixup_bare_poly_params :: proc(params: []ast.Param, returns: []ast.Param, return
 }
 
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
-	if peek(p).kind == .Dot_Dot {
-		advance(p)
-		if peek(p).kind == .Dot {
-			advance(p)
+	if peek_kind(p) == .Dot_Dot {
+		skip(p)
+		if peek_kind(p) == .Dot {
+			skip(p)
 		}
 		node := new_type_expr(p, .Named, peek(p).pos)
 		node.name = "any"
 		return node, true
 	}
-	if peek(p).kind == .Bang {
+	if peek_kind(p) == .Bang {
 		tok := advance(p)
 		node := new_type_expr(p, .Named, tok.pos)
 		node.name = "never"
 		return node, true
 	}
-	if peek(p).kind == .Dot && peek_next(p).kind == .Ident {
+	if peek_kind(p) == .Dot && peek_next_kind(p) == .Ident {
 		dot_tok := advance(p)
 		member_tok := advance(p)
 		node := new_type_expr(p, .Named, dot_tok.pos)
@@ -605,7 +641,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.name = string(buf_is[:])
 		return node, true
 	}
-	if peek(p).kind == .Dollar {
+	if peek_kind(p) == .Dollar {
 		tok := advance(p)
 		name_tok, name_ok := expect(p, .Ident)
 		if !name_ok {
@@ -613,8 +649,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		}
 		node := new_type_expr(p, .Polymorphic, tok.pos)
 		node.name = text_of(file, name_tok)
-		if peek(p).kind == .Slash {
-			advance(p)
+		if peek_kind(p) == .Slash {
+			skip(p)
 			constraint_te, constraint_ok := parse_type_expr(p, file)
 			if !constraint_ok {
 				return nil, false
@@ -624,7 +660,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		}
 		return node, true
 	}
-	if peek(p).kind == .Hash {
+	if peek_kind(p) == .Hash {
 		tok := advance(p)
 		simd_tok, simd_ok := expect(p, .Ident)
 		if !simd_ok {
@@ -652,8 +688,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			return inner_mt, true
 		}
 		if text_of(file, simd_tok) == "soa" {
-			if peek(p).kind == .Caret {
-				advance(p)
+			if peek_kind(p) == .Caret {
+				skip(p)
 				selem_p, selem_p_ok := parse_type_expr(p, file)
 				if !selem_p_ok {
 					return nil, false
@@ -663,20 +699,20 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				node_p.soa_ptr = true
 				return node_p, true
 			}
-			if _, lb_ok := expect(p, .LBracket); !lb_ok {
+			if lb_ok := expect_ok(p, .LBracket); !lb_ok {
 				return nil, false
 			}
 			skind: u8 = 1
 			sn: int = 0
 			sn_name: string = ""
 			sn_expr: ^ast.Expr = nil
-			if peek(p).kind == .RBracket {
-				advance(p)
+			if peek_kind(p) == .RBracket {
+				skip(p)
 				skind = 2
-			} else if peek(p).kind == .Ident && text_of(file, peek(p)) == "dynamic" {
-				advance(p)
-				if peek(p).kind == .Semicolon {
-					advance(p)
+			} else if peek_kind(p) == .Ident && text_of(file, peek(p)) == "dynamic" {
+				skip(p)
+				if peek_kind(p) == .Semicolon {
+					skip(p)
 					skind = 4
 					dv, dn, de, dok := parse_matrix_dim(p, file)
 					if !dok {
@@ -688,7 +724,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				} else {
 					skind = 3
 				}
-				if _, rb_ok := expect(p, .RBracket); !rb_ok {
+				if rb_ok := expect_ok(p, .RBracket); !rb_ok {
 					return nil, false
 				}
 			} else {
@@ -699,7 +735,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				sn = dv2
 				sn_name = dn2
 				sn_expr = de2
-				if _, rb_ok := expect(p, .RBracket); !rb_ok {
+				if rb_ok := expect_ok(p, .RBracket); !rb_ok {
 					return nil, false
 				}
 			}
@@ -716,13 +752,13 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			return node, true
 		}
 		if text_of(file, simd_tok) == "type" {
-			if peek(p).kind == .LParen {
-				advance(p)
+			if peek_kind(p) == .LParen {
+				skip(p)
 				operand, operand_ok := parse_expr_nested(p, file)
 				if !operand_ok {
 					return nil, false
 				}
-				if _, close_ok := expect(p, .RParen); !close_ok {
+				if close_ok := expect_ok(p, .RParen); !close_ok {
 					ast.destroy_expr(operand)
 					return nil, false
 				}
@@ -734,9 +770,9 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			return parse_type_expr(p, file)
 		}
 		if text_of(file, simd_tok) != "simd" {
-			if peek(p).kind == .LParen {
+			if peek_kind(p) == .LParen {
 				depth := 0
-				for peek(p).kind != .EOF {
+				for peek_kind(p) != .EOF {
 					inner_tok := advance(p)
 					if inner_tok.kind == .LParen { depth += 1 }
 					if inner_tok.kind == .RParen {
@@ -751,25 +787,25 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			fail(p, simd_tok, "expected 'simd' after '#'")
 			return nil, false
 		}
-		if _, lb_ok := expect(p, .LBracket); !lb_ok {
+		if lb_ok := expect_ok(p, .LBracket); !lb_ok {
 			return nil, false
 		}
 		simd_len_name := ""
 		simd_len := 0
 		simd_len_expr: ^ast.Expr = nil
-		if peek(p).kind == .Dollar {
-			advance(p)
+		if peek_kind(p) == .Dollar {
+			skip(p)
 			simd_len_tok, simd_len_ok := expect(p, .Ident)
 			if !simd_len_ok {
 				return nil, false
 			}
 			simd_len_name = fmt.aprintf("$%s", text_of(file, simd_len_tok))
-		} else if peek(p).kind == .Ident && peek_next(p).kind == .RBracket {
+		} else if peek_kind(p) == .Ident && peek_next_kind(p) == .RBracket {
 			simd_len_name = text_of(file, advance(p))
-		} else if peek(p).kind == .Int_Lit && peek_next(p).kind == .RBracket {
+		} else if peek_kind(p) == .Int_Lit && peek_next_kind(p) == .RBracket {
 			len_tok := advance(p)
 			simd_len = int(len_tok.int_value)
-		} else if peek(p).kind != .RBracket {
+		} else if peek_kind(p) != .RBracket {
 			len_expr, len_expr_ok := parse_expr_nested(p, file)
 			if !len_expr_ok {
 				return nil, false
@@ -784,7 +820,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		} else {
 			/* empty */
 		}
-		if _, rb_ok := expect(p, .RBracket); !rb_ok {
+		if rb_ok := expect_ok(p, .RBracket); !rb_ok {
 			return nil, false
 		}
 		elem, elem_ok := parse_type_expr(p, file)
@@ -798,52 +834,52 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.array_len_expr = simd_len_expr
 		return node, true
 	}
-	if peek(p).kind == .LParen {
-		advance(p)
+	if peek_kind(p) == .LParen {
+		skip(p)
 		inner_te, inner_ok := parse_type_expr(p, file)
 		if !inner_ok {
 			return nil, false
 		}
-		if peek(p).kind == .Kw_When {
-			advance(p)
+		if peek_kind(p) == .Kw_When {
+			skip(p)
 			cond_expr, cond_ok := parse_condition(p, file)
 			if !cond_ok {
 				return nil, false
 			}
 			take_first := eval_when_cond(p, cond_expr)
 			ast.destroy_expr(cond_expr)
-			if _, else_ok := expect(p, .Kw_Else); !else_ok {
+			if else_ok := expect_ok(p, .Kw_Else); !else_ok {
 				return nil, false
 			}
 			else_te, else_ok := parse_type_expr(p, file)
 			if !else_ok {
 				return nil, false
 			}
-			if _, close_ok := expect(p, .RParen); !close_ok {
+			if close_ok := expect_ok(p, .RParen); !close_ok {
 				return nil, false
 			}
 			return inner_te if take_first else else_te, true
 		}
-		if _, close_ok := expect(p, .RParen); !close_ok {
+		if close_ok := expect_ok(p, .RParen); !close_ok {
 			return nil, false
 		}
 		return inner_te, true
 	}
-	if peek(p).kind == .Ident && text_of(file, peek(p)) == "matrix" && peek_next(p).kind == .LBracket {
+	if peek_kind(p) == .Ident && text_of(file, peek(p)) == "matrix" && peek_next_kind(p) == .LBracket {
 		tok := advance(p)
 		advance(p) // [
 		rows_v, rows_name, rows_expr, rows_ok := parse_matrix_dim(p, file)
 		if !rows_ok {
 			return nil, false
 		}
-		if _, comma_ok := expect(p, .Comma); !comma_ok {
+		if comma_ok := expect_ok(p, .Comma); !comma_ok {
 			return nil, false
 		}
 		cols_v, cols_name, cols_expr, cols_ok := parse_matrix_dim(p, file)
 		if !cols_ok {
 			return nil, false
 		}
-		if _, rb_ok := expect(p, .RBracket); !rb_ok {
+		if rb_ok := expect_ok(p, .RBracket); !rb_ok {
 			return nil, false
 		}
 		elem_mt, elem_mt_ok := parse_type_expr(p, file)
@@ -860,7 +896,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.mat_cols_expr = cols_expr
 		return node, true
 	}
-	if peek(p).kind == .Ident && text_of(file, peek(p)) == "bit_set" && peek_next(p).kind == .LBracket {
+	if peek_kind(p) == .Ident && text_of(file, peek(p)) == "bit_set" && peek_next_kind(p) == .LBracket {
 		tok := advance(p)
 		advance(p) // [
 		is_range_bs := false
@@ -889,17 +925,17 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			if !lower_ok {
 				return nil, false
 			}
-			if peek(p).kind != .Dot_Dot {
+			if peek_kind(p) != .Dot_Dot {
 				fail(p, peek(p), "expected '..<' or '..=' in bit_set range")
 				ast.destroy_expr(lower_expr)
 				return nil, false
 			}
 			advance(p) // '..'
 			inclusive_bs := false
-			if peek(p).kind == .Lt {
-				advance(p)
-			} else if peek(p).kind == .Assign {
-				advance(p)
+			if peek_kind(p) == .Lt {
+				skip(p)
+			} else if peek_kind(p) == .Assign {
+				skip(p)
 				inclusive_bs = true
 			} else {
 				fail(p, peek(p), "expected '..<' or '..=' in bit_set range")
@@ -915,24 +951,24 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			node.bitset_lower_expr = lower_expr
 			node.bitset_upper_expr = upper_expr
 			node.bitset_inclusive = inclusive_bs
-			if peek(p).kind == .Semicolon {
-				advance(p)
-				if peek(p).kind == .Dollar {
-					advance(p)
+			if peek_kind(p) == .Semicolon {
+				skip(p)
+				if peek_kind(p) == .Dollar {
+					skip(p)
 					under_tok, under_ok := expect(p, .Ident)
 					if !under_ok {
 						fail(p, peek(p), "expected bit_set underlying type name")
 						return nil, false
 					}
 					node.bitset_underlying = fmt.aprintf("$%s", text_of(file, under_tok))
-				} else if peek(p).kind == .Ident {
+				} else if peek_kind(p) == .Ident {
 					node.bitset_underlying = text_of(file, advance(p))
 				} else {
 					fail(p, peek(p), "expected bit_set underlying type name")
 					return nil, false
 				}
 			}
-			if _, close_ok := expect(p, .RBracket); !close_ok {
+			if close_ok := expect_ok(p, .RBracket); !close_ok {
 				return nil, false
 			}
 			return node, true
@@ -943,20 +979,20 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		}
 		nbits := 0
 		underlying_name: string = ""
-		if peek(p).kind == .Semicolon {
-			advance(p)
-			if peek(p).kind == .Dollar {
-				advance(p)
+		if peek_kind(p) == .Semicolon {
+			skip(p)
+			if peek_kind(p) == .Dollar {
+				skip(p)
 				under_tok2, under_ok2 := expect(p, .Ident)
 				if !under_ok2 {
 					fail(p, peek(p), "expected bit_set underlying type name")
 					return nil, false
 				}
 				underlying_name = fmt.aprintf("$%s", text_of(file, under_tok2))
-			} else if peek(p).kind == .Ident {
+			} else if peek_kind(p) == .Ident {
 				underlying_name = text_of(file, advance(p))
-				for peek(p).kind == .Dot && peek_next(p).kind == .Ident {
-					advance(p)
+				for peek_kind(p) == .Dot && peek_next_kind(p) == .Ident {
+					skip(p)
 					underlying_name = text_of(file, advance(p))
 				}
 			} else {
@@ -967,7 +1003,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				nbits = int(len_tok.int_value)
 			}
 		}
-		if _, close_ok := expect(p, .RBracket); !close_ok {
+		if close_ok := expect_ok(p, .RBracket); !close_ok {
 			return nil, false
 		}
 		node := new_type_expr(p, .Bit_Set, tok.pos)
@@ -976,14 +1012,14 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.bitset_underlying = underlying_name
 		return node, true
 	}
-	if peek(p).kind == .Ident && text_of(file, peek(p)) == "map" && peek_next(p).kind == .LBracket {
+	if peek_kind(p) == .Ident && text_of(file, peek(p)) == "map" && peek_next_kind(p) == .LBracket {
 		tok := advance(p)
 		advance(p) // [
 		key_elem, key_ok := parse_type_expr(p, file)
 		if !key_ok {
 			return nil, false
 		}
-		if _, close_ok := expect(p, .RBracket); !close_ok {
+		if close_ok := expect_ok(p, .RBracket); !close_ok {
 			return nil, false
 		}
 		elem, elem_ok := parse_type_expr(p, file)
@@ -995,10 +1031,10 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.elem = elem
 		return node, true
 	}
-	if peek(p).kind == .Kw_Proc {
+	if peek_kind(p) == .Kw_Proc {
 		tok := advance(p)
 		is_contextless := false
-		if peek(p).kind == .String_Lit {
+		if peek_kind(p) == .String_Lit {
 			conv_tok := advance(p)
 			decoded, decoded_ok := decode_string_literal(p, file, conv_tok)
 			if !decoded_ok {
@@ -1009,15 +1045,15 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			}
 			delete(decoded)
 		}
-		if _, open_ok := expect(p, .LParen); !open_ok {
+		if open_ok := expect_ok(p, .LParen); !open_ok {
 			return nil, false
 		}
 		params := make([dynamic]ast.Param, 0, 4)
 		is_variadic := false
-		if peek(p).kind != .RParen {
+		if peek_kind(p) != .RParen {
 			for {
 				skip_directives(p, file)
-				if peek(p).kind == .Dollar {
+				if peek_kind(p) == .Dollar {
 					dollar_names := make([dynamic]lexer.Token, 0, 2)
 					dollar_ok := true
 					for {
@@ -1028,8 +1064,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 							break
 						}
 						append(&dollar_names, pname_tok)
-						if peek(p).kind == .Comma && peek_next(p).kind == .Dollar {
-							advance(p)
+						if peek_kind(p) == .Comma && peek_next_kind(p) == .Dollar {
+							skip(p)
 							continue
 						}
 						break
@@ -1039,7 +1075,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 						delete(params)
 						return nil, false
 					}
-					if _, colon_ok := expect(p, .Colon); !colon_ok {
+					if colon_ok := expect_ok(p, .Colon); !colon_ok {
 						delete(dollar_names)
 						delete(params)
 						return nil, false
@@ -1050,8 +1086,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 						delete(params)
 						return nil, false
 					}
-					for peek(p).kind == .Slash {
-						advance(p)
+					for peek_kind(p) == .Slash {
+						skip(p)
 						next_te, next_ok := parse_type_expr(p, file)
 						if !next_ok {
 							delete(dollar_names)
@@ -1064,9 +1100,9 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 						append(&params, ast.Param{name = fmt.aprintf("$%s", text_of(file, dnt)), name_pos = dnt.pos, type_expr = constraint_te})
 					}
 					delete(dollar_names)
-					if peek(p).kind == .Comma {
-						advance(p)
-						if peek(p).kind == .RParen {
+					if peek_kind(p) == .Comma {
+						skip(p)
+						if peek_kind(p) == .RParen {
 							break
 						}
 						continue
@@ -1076,19 +1112,19 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				if is_grouped_param_start(p) {
 			names := make([dynamic]lexer.Token, 0, 2)
 					append(&names, advance(p))
-					for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
-						advance(p)
+					for peek_kind(p) == .Comma && peek_next_kind(p) == .Ident {
+						skip(p)
 						append(&names, advance(p))
 					}
-					if _, colon_ok := expect(p, .Colon); !colon_ok {
+					if colon_ok := expect_ok(p, .Colon); !colon_ok {
 						delete(names)
 						delete(params)
 						return nil, false
 					}
-					if peek(p).kind == .Dot_Dot {
-						advance(p)
-						if peek(p).kind == .Dot {
-							advance(p)
+					if peek_kind(p) == .Dot_Dot {
+						skip(p)
+						if peek_kind(p) == .Dot {
+							skip(p)
 							if len(names) != 1 {
 								fail(p, peek(p), "variadic parameter must have a single name")
 								delete(names)
@@ -1136,8 +1172,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 							return nil, false
 						}
 						default_expr: ^ast.Expr = nil
-						if peek(p).kind == .Assign {
-							advance(p)
+						if peek_kind(p) == .Assign {
+							skip(p)
 							dexpr, dexpr_ok := parse_expr(p, file)
 							if !dexpr_ok {
 								delete(names)
@@ -1153,7 +1189,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					}
 				} else {
 					pos := peek(p).pos
-					if peek(p).kind == .Ident && peek_next(p).kind == .Colon_Equals {
+					if peek_kind(p) == .Ident && peek_next_kind(p) == .Colon_Equals {
 						pname_tok2 := advance(p)
 						advance(p) // :=
 						dexpr4, dexpr4_ok := parse_expr(p, file)
@@ -1162,8 +1198,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 							return nil, false
 						}
 						append(&params, ast.Param{name = text_of(file, pname_tok2), name_pos = pname_tok2.pos, default_expr = dexpr4})
-					} else if peek(p).kind == .Dot_Dot {
-						advance(p)
+					} else if peek_kind(p) == .Dot_Dot {
+						skip(p)
 						if is_variadic {
 							fail(p, peek(p), "multiple variadic parameters are not allowed")
 							delete(params)
@@ -1183,8 +1219,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 							return nil, false
 						}
 						default_expr2: ^ast.Expr = nil
-						if peek(p).kind == .Assign {
-							advance(p)
+						if peek_kind(p) == .Assign {
+							skip(p)
 							dexpr2, dexpr2_ok := parse_expr(p, file)
 							if !dexpr2_ok {
 								delete(params)
@@ -1195,9 +1231,9 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 						append(&params, ast.Param{name = "", name_pos = pos, type_expr = type_expr, default_expr = default_expr2})
 					}
 				}
-				if peek(p).kind == .Comma {
-					advance(p)
-					if peek(p).kind == .RParen {
+				if peek_kind(p) == .Comma {
+					skip(p)
+					if peek_kind(p) == .RParen {
 						break
 					}
 					continue
@@ -1205,7 +1241,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				break
 			}
 		}
-		if _, close_ok := expect(p, .RParen); !close_ok {
+		if close_ok := expect_ok(p, .RParen); !close_ok {
 			delete(params)
 			return nil, false
 		}
@@ -1214,7 +1250,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.proc_variadic = is_variadic
 		node.proc_contextless = is_contextless
 		if _, arrow_ok := expect_opt(p, .Arrow); arrow_ok {
-			if peek(p).kind == .LParen {
+			if peek_kind(p) == .LParen {
 				returns, returns_ok := parse_return_list_params(p, file)
 				if !returns_ok {
 					delete(params)
@@ -1236,7 +1272,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		skip_where_clauses(p, file)
 		return node, true
 	}
-	if peek(p).kind == .Caret {
+	if peek_kind(p) == .Caret {
 		tok := advance(p)
 		elem, elem_ok := parse_type_expr(p, file)
 		if !elem_ok {
@@ -1246,16 +1282,16 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.elem = elem
 		return node, true
 	}
-	if peek(p).kind == .LBracket {
+	if peek_kind(p) == .LBracket {
 		tok := advance(p)
-		if peek(p).kind == .Ident && text_of(file, peek(p)) == "dynamic" {
-			advance(p)
+		if peek_kind(p) == .Ident && text_of(file, peek(p)) == "dynamic" {
+			skip(p)
 			cap_v: int = 0
 			cap_name: string = ""
 			cap_expr: ^ast.Expr = nil
 			is_fixed_dyn := false
-			if peek(p).kind == .Semicolon {
-				advance(p)
+			if peek_kind(p) == .Semicolon {
+				skip(p)
 				is_fixed_dyn = true
 				cv, cn, ce, cok := parse_matrix_dim(p, file)
 				if !cok {
@@ -1265,7 +1301,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				cap_name = cn
 				cap_expr = ce
 			}
-			if _, close_ok := expect(p, .RBracket); !close_ok {
+			if close_ok := expect_ok(p, .RBracket); !close_ok {
 				return nil, false
 			}
 			elem, elem_ok := parse_type_expr(p, file)
@@ -1280,9 +1316,9 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			node.array_len_expr = cap_expr
 			return node, true
 		}
-		if peek(p).kind == .Caret {
-			advance(p)
-			if _, close_ok := expect(p, .RBracket); !close_ok {
+		if peek_kind(p) == .Caret {
+			skip(p)
+			if close_ok := expect_ok(p, .RBracket); !close_ok {
 				return nil, false
 			}
 			elem, elem_ok := parse_type_expr(p, file)
@@ -1293,8 +1329,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			node.elem = elem
 			return node, true
 		}
-		if peek(p).kind == .RBracket {
-			advance(p)
+		if peek_kind(p) == .RBracket {
+			skip(p)
 			elem, elem_ok := parse_type_expr(p, file)
 			if !elem_ok {
 				return nil, false
@@ -1303,7 +1339,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			node.elem = elem
 			return node, true
 		}
-		if peek(p).kind == .Ident && peek_next(p).kind == .RBracket {
+		if peek_kind(p) == .Ident && peek_next_kind(p) == .RBracket {
 			name_tok := advance(p)
 			advance(p) // ]
 			elem, elem_ok := parse_type_expr(p, file)
@@ -1315,10 +1351,10 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			node.array_len_name = text_of(file, name_tok)
 			return node, true
 		}
-		if peek(p).kind == .Dollar && peek_next(p).kind == .Ident {
-			advance(p)
+		if peek_kind(p) == .Dollar && peek_next_kind(p) == .Ident {
+			skip(p)
 			len_name_tok := advance(p)
-			if _, close_ok := expect(p, .RBracket); !close_ok {
+			if close_ok := expect_ok(p, .RBracket); !close_ok {
 				return nil, false
 			}
 			elem, elem_ok := parse_type_expr(p, file)
@@ -1330,12 +1366,12 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			node.array_len_name = fmt.aprintf("$%s", text_of(file, len_name_tok))
 			return node, true
 		}
-		if peek(p).kind == .Kw_Enum {
+		if peek_kind(p) == .Kw_Enum {
 			idx_te, idx_te_ok := parse_type_expr(p, file)
 			if !idx_te_ok {
 				return nil, false
 			}
-			if _, close_ok := expect(p, .RBracket); !close_ok {
+			if close_ok := expect_ok(p, .RBracket); !close_ok {
 				return nil, false
 			}
 			elem, elem_ok := parse_type_expr(p, file)
@@ -1347,7 +1383,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			node.array_index_type = idx_te
 			return node, true
 		}
-		if peek(p).kind != .RBracket && peek(p).kind != .Question {
+		if peek_kind(p) != .RBracket && peek_kind(p) != .Question {
 			len_expr, len_expr_ok := parse_expr_nested(p, file)
 			if !len_expr_ok {
 				return nil, false
@@ -1359,7 +1395,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					len_expr = len_expr.low
 				}
 			}
-			if _, close_ok := expect(p, .RBracket); !close_ok {
+			if close_ok := expect_ok(p, .RBracket); !close_ok {
 				return nil, false
 			}
 			elem, elem_ok := parse_type_expr(p, file)
@@ -1380,9 +1416,9 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			}
 			return node, true
 		}
-		if peek(p).kind == .Question {
-			advance(p)
-			if _, close_ok := expect(p, .RBracket); !close_ok {
+		if peek_kind(p) == .Question {
+			skip(p)
+			if close_ok := expect_ok(p, .RBracket); !close_ok {
 				return nil, false
 			}
 			elem, elem_ok := parse_type_expr(p, file)
@@ -1402,7 +1438,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 			fail(p, len_tok, "array length must be between 1 and 2147483647")
 			return nil, false
 		}
-		if _, close_ok := expect(p, .RBracket); !close_ok {
+		if close_ok := expect_ok(p, .RBracket); !close_ok {
 			return nil, false
 		}
 		elem, elem_ok := parse_type_expr(p, file)
@@ -1414,25 +1450,25 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.array_len = int(len_tok.int_value)
 		return node, true
 	}
-	if peek(p).kind == .Ident && text_of(file, peek(p)) == "bit_field" {
+	if peek_kind(p) == .Ident && text_of(file, peek(p)) == "bit_field" {
 		tok2 := advance(p)
 		under_te, under_ok := parse_type_expr(p, file)
 		if !under_ok {
 			return nil, false
 		}
 		_ = under_te
-		if _, lb_ok := expect(p, .LBrace); !lb_ok {
+		if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 			return nil, false
 		}
 		fields2 := make([dynamic]ast.Param, 0, 8)
-		for peek(p).kind != .RBrace && peek(p).kind != .EOF {
+		for peek_kind(p) != .RBrace && peek_kind(p) != .EOF {
 			_ = skip_attributes(p, file)
 			fname_tok, fname_ok := expect(p, .Ident)
 			if !fname_ok {
 				delete(fields2)
 				return nil, false
 			}
-			if _, colon_ok := expect(p, .Colon); !colon_ok {
+			if colon_ok := expect_ok(p, .Colon); !colon_ok {
 				delete(fields2)
 				return nil, false
 			}
@@ -1441,24 +1477,24 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				delete(fields2)
 				return nil, false
 			}
-			if peek(p).kind == .Pipe {
-				advance(p)
-				if _, width_ok := expect(p, .Int_Lit); !width_ok {
+			if peek_kind(p) == .Pipe {
+				skip(p)
+				if width_ok := expect_ok(p, .Int_Lit); !width_ok {
 					// allow identifier widths too
-					if _, ident_ok := expect(p, .Ident); !ident_ok {
+					if ident_ok := expect_ok(p, .Ident); !ident_ok {
 						delete(fields2)
 						return nil, false
 					}
 				}
 			}
 			append(&fields2, ast.Param{name = text_of(file, fname_tok), name_pos = fname_tok.pos, type_expr = fte})
-			if peek(p).kind == .Comma {
-				advance(p)
+			if peek_kind(p) == .Comma {
+				skip(p)
 				continue
 			}
 			break
 		}
-		if _, rb_ok := expect(p, .RBrace); !rb_ok {
+		if rb_ok := expect_ok(p, .RBrace); !rb_ok {
 			delete(fields2)
 			return nil, false
 		}
@@ -1466,15 +1502,15 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.anon_fields = fields2[:]
 		return node, true
 	}
-	if peek(p).kind == .Kw_Union {
+	if peek_kind(p) == .Kw_Union {
 		tok := advance(p)
 		un_no_nil, un_shared_nil := parse_union_directives(p, file)
-		if _, lb_ok := expect(p, .LBrace); !lb_ok {
+		if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 			return nil, false
 		}
 		variants := make([dynamic]^ast.Type_Expr, 0, 4)
-		for peek(p).kind != .RBrace {
-			if peek(p).kind == .EOF {
+		for peek_kind(p) != .RBrace {
+			if peek_kind(p) == .EOF {
 				fail(p, peek(p), "unterminated anonymous union; expected '}'")
 				delete(variants)
 				return nil, false
@@ -1485,14 +1521,14 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				return nil, false
 			}
 			append(&variants, vte)
-			if peek(p).kind == .Comma {
-				advance(p)
-				if peek(p).kind == .RBrace { break }
+			if peek_kind(p) == .Comma {
+				skip(p)
+				if peek_kind(p) == .RBrace { break }
 				continue
 			}
 			break
 		}
-		if _, rb_ok := expect(p, .RBrace); !rb_ok {
+		if rb_ok := expect_ok(p, .RBrace); !rb_ok {
 			delete(variants)
 			return nil, false
 		}
@@ -1502,10 +1538,10 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.anon_variants = variants[:]
 		return node, true
 	}
-	if peek(p).kind == .Kw_Struct {
+	if peek_kind(p) == .Kw_Struct {
 		tok := advance(p)
 		raw_union, packed_anon, _ := parse_struct_directives(p, file)
-		if _, lb_ok := expect(p, .LBrace); !lb_ok {
+		if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 			return nil, false
 		}
 		fields, _, fields_ok := parse_struct_field_list(p, file)
@@ -1518,18 +1554,18 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		node.struct_packed = packed_anon
 		return node, true
 	}
-	if peek(p).kind == .Kw_Enum {
+	if peek_kind(p) == .Kw_Enum {
 		tok := advance(p)
 		skip_directives(p, file)
 		underlying_te: ^ast.Type_Expr = nil
-		if peek(p).kind != .LBrace {
+		if peek_kind(p) != .LBrace {
 			ute, ute_ok := parse_type_expr(p, file)
 			if !ute_ok {
 				return nil, false
 			}
 			underlying_te = ute
 		}
-		if _, lb_ok := expect(p, .LBrace); !lb_ok {
+		if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 			return nil, false
 		}
 		members, members_ok := parse_enum_member_list(p, file)
@@ -1547,13 +1583,13 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 	}
 	node := new_type_expr(p, .Named, tok.pos)
 	first_name := text_of(file, tok)
-	if first_name == "type_of" && peek(p).kind == .LParen {
-		advance(p)
+	if first_name == "type_of" && peek_kind(p) == .LParen {
+		skip(p)
 		operand, operand_ok := parse_expr_nested(p, file)
 		if !operand_ok {
 			return nil, false
 		}
-		if _, close_ok := expect(p, .RParen); !close_ok {
+		if close_ok := expect_ok(p, .RParen); !close_ok {
 			ast.destroy_expr(operand)
 			return nil, false
 		}
@@ -1562,15 +1598,15 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		tof_node.array_len_expr = operand
 		return tof_node, true
 	}
-	if peek(p).kind == .Dot {
-		advance(p)
+	if peek_kind(p) == .Dot {
+		skip(p)
 		member_tok, member_ok := expect(p, .Ident)
 		if !member_ok {
 			return nil, false
 		}
 		node.pkg = first_name
 		node.name = text_of(file, member_tok)
-		if peek(p).kind == .LParen {
+		if peek_kind(p) == .LParen {
 			type_args, ta_ok := parse_type_arg_list(p, file)
 			if !ta_ok {
 				return nil, false
@@ -1580,7 +1616,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		return node, true
 	}
 	node.name = first_name
-	if peek(p).kind == .LParen {
+	if peek_kind(p) == .LParen {
 		type_args, ta_ok := parse_type_arg_list(p, file)
 		if !ta_ok {
 			return nil, false
@@ -1834,7 +1870,7 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 
 @(private)
 is_local_decl_start :: proc(p: ^Parser) -> bool {
-	if peek(p).kind != .Ident {
+	if peek_kind(p) != .Ident {
 		return false
 	}
 	i := p.at + 1
@@ -1849,7 +1885,7 @@ is_local_decl_start :: proc(p: ^Parser) -> bool {
 
 @(private)
 is_named_return_group_start :: proc(p: ^Parser) -> bool {
-	if peek(p).kind != .Ident {
+	if peek_kind(p) != .Ident {
 		return false
 	}
 	i := p.at + 1
@@ -1861,19 +1897,19 @@ is_named_return_group_start :: proc(p: ^Parser) -> bool {
 
 @(private)
 parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param, bool) {
-	if _, open_ok := expect(p, .LParen); !open_ok {
+	if open_ok := expect_ok(p, .LParen); !open_ok {
 		return nil, false
 	}
 	params := make([dynamic]ast.Param, 0, 4)
-	if peek(p).kind == .RParen {
-		advance(p)
+	if peek_kind(p) == .RParen {
+		skip(p)
 		return params[:], true
 	}
 	for {
-		if peek(p).kind == .Dot_Dot {
-			advance(p)
-			if peek(p).kind == .Dot {
-				advance(p)
+		if peek_kind(p) == .Dot_Dot {
+			skip(p)
+			if peek_kind(p) == .Dot {
+				skip(p)
 			}
 			break
 		}
@@ -1881,13 +1917,13 @@ parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param
 			names := make([dynamic]lexer.Token, 0, 2)
 			first := advance(p)
 			append(&names, first)
-			for peek(p).kind == .Comma {
-				if peek_next(p).kind == .Ident {
-					advance(p)
+			for peek_kind(p) == .Comma {
+				if peek_next_kind(p) == .Ident {
+					skip(p)
 					append(&names, advance(p))
 					continue
 				}
-				if peek_next(p).kind == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at+2].kind == .Ident && text_of(file, p.tokens[p.at+2]) == "any_int" && p.tokens[p.at+3].kind == .Ident {
+				if peek_next_kind(p) == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at+2].kind == .Ident && text_of(file, p.tokens[p.at+2]) == "any_int" && p.tokens[p.at+3].kind == .Ident {
 					advance(p) // comma
 					skip_directives(p, file)
 					append(&names, advance(p))
@@ -1895,7 +1931,7 @@ parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param
 				}
 				break
 			}
-			if _, colon_ok := expect(p, .Colon); !colon_ok {
+			if colon_ok := expect_ok(p, .Colon); !colon_ok {
 				delete(names)
 				delete(params)
 				return nil, false
@@ -1907,8 +1943,8 @@ parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param
 				return nil, false
 			}
 			ret_default: ^ast.Expr = nil
-			if peek(p).kind == .Assign {
-				advance(p)
+			if peek_kind(p) == .Assign {
+				skip(p)
 				dexpr3, dexpr3_ok := parse_expr(p, file)
 				if !dexpr3_ok {
 					delete(names)
@@ -1935,16 +1971,16 @@ parse_return_list_params :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param
 			}
 			append(&params, ast.Param{name = "", name_pos = pos, type_expr = type_expr})
 		}
-		if peek(p).kind == .Comma {
-			advance(p)
-			if peek(p).kind == .RParen {
+		if peek_kind(p) == .Comma {
+			skip(p)
+			if peek_kind(p) == .RParen {
 				break
 			}
 			continue
 		}
 		break
 	}
-	if _, close_ok := expect(p, .RParen); !close_ok {
+	if close_ok := expect_ok(p, .RParen); !close_ok {
 		delete(params)
 		return nil, false
 	}
@@ -2373,9 +2409,9 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 	f.package_name = text_of(file, name_tok)
 	f.package_pos = name_tok.pos
 
-	for peek(&p).kind != .EOF {
-		if peek(&p).kind == .Kw_When {
-			advance(&p)
+	for peek_kind(&p) != .EOF {
+		if peek_kind(&p) == .Kw_When {
+			skip(&p)
 			cond_expr, cond_ok := parse_condition(&p, file)
 			if !cond_ok {
 				break
@@ -2414,8 +2450,8 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			append(&p.when_frames, frame)
 			continue
 		}
-		if peek(&p).kind == .RBrace && len(p.when_frames) > 0 {
-			advance(&p)
+		if peek_kind(&p) == .RBrace && len(p.when_frames) > 0 {
+			skip(&p)
 			frame := p.when_frames[len(p.when_frames) - 1]
 			resize(&p.when_frames, len(p.when_frames) - 1)
 			if frame.keep_consts_only {
@@ -2467,14 +2503,14 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			}
 			p.cur_when_cond = frame.prev_cond
 			p.cur_when_neg = frame.prev_neg
-			if peek(&p).kind == .Kw_Else {
-				advance(&p)
+			if peek_kind(&p) == .Kw_Else {
+				skip(&p)
 				branch_included := frame.parent_included && !frame.branch_taken
 				else_cond: ^ast.Expr = nil
 				else_deferred := frame.deferred
 				else_neg := true
-				if peek(&p).kind == .Kw_When {
-					advance(&p)
+				if peek_kind(&p) == .Kw_When {
+					skip(&p)
 					cond_expr, cond_ok := parse_condition(&p, file)
 					if !cond_ok {
 						break
@@ -2525,17 +2561,17 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			}
 			continue
 		}
-		if peek(&p).kind == .Semicolon {
-			advance(&p)
+		if peek_kind(&p) == .Semicolon {
+			skip(&p)
 			continue
 		}
 
 		// Package imports.
-		if peek(&p).kind == .Ident && text_of(file, peek(&p)) == "import" {
+		if peek_kind(&p) == .Ident && text_of(file, peek(&p)) == "import" {
 			import_tok := advance(&p)
 			alias := ""
 			import_pos := import_tok.pos
-			if peek(&p).kind == .Ident {
+			if peek_kind(&p) == .Ident {
 				alias_tok := advance(&p)
 				alias = text_of(file, alias_tok)
 				import_pos = alias_tok.pos
@@ -2558,13 +2594,13 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 		}
 
 		// Foreign library import and foreign procedure blocks.
-		if peek(&p).kind == .Ident && text_of(file, peek(&p)) == "foreign" {
-			advance(&p)
-			if peek(&p).kind == .LBrace {
-				advance(&p)
+		if peek_kind(&p) == .Ident && text_of(file, peek(&p)) == "foreign" {
+			skip(&p)
+			if peek_kind(&p) == .LBrace {
+				skip(&p)
 				saved_fla := p.cur_foreign_lib_alias
 				p.cur_foreign_lib_alias = ""
-				for peek(&p).kind != .RBrace && peek(&p).kind != .EOF {
+				for peek_kind(&p) != .RBrace && peek_kind(&p) != .EOF {
 					handled, entry_ok := parse_one_foreign_entry(&p, file, &procs, &globals)
 					if !entry_ok || !handled {
 						break
@@ -2579,7 +2615,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				}
 				continue
 			}
-			if peek(&p).kind == .String_Lit {
+			if peek_kind(&p) == .String_Lit {
 				spec_tok0 := advance(&p)
 				decoded0, decoded0_ok := decode_string_literal(&p, file, spec_tok0)
 				if !decoded0_ok {
@@ -2602,11 +2638,11 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				if !alias_ok {
 					break
 				}
-				if peek(&p).kind == .LBrace {
-					advance(&p)
-					for peek(&p).kind != .RBrace && peek(&p).kind != .EOF {
-						if peek(&p).kind == .Comma || peek(&p).kind == .Semicolon {
-							advance(&p)
+				if peek_kind(&p) == .LBrace {
+					skip(&p)
+					for peek_kind(&p) != .RBrace && peek_kind(&p) != .EOF {
+						if peek_kind(&p) == .Comma || peek_kind(&p) == .Semicolon {
+							skip(&p)
 							continue
 						}
 						spec_tok, spec_ok := expect(&p, .String_Lit)
@@ -2623,8 +2659,8 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 							spec = string(decoded2),
 							pos = alias_tok.pos,
 						})
-						if peek(&p).kind == .Comma {
-							advance(&p)
+						if peek_kind(&p) == .Comma {
+							skip(&p)
 						}
 					}
 					if _, close_ok := expect(&p, .RBrace); !close_ok {
@@ -2653,7 +2689,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			}
 			saved_fla := p.cur_foreign_lib_alias
 			p.cur_foreign_lib_alias = text_of(file, kind_tok)
-			for peek(&p).kind != .RBrace && peek(&p).kind != .EOF {
+			for peek_kind(&p) != .RBrace && peek_kind(&p) != .EOF {
 				handled, entry_ok := parse_one_foreign_entry(&p, file, &procs, &globals)
 				if !entry_ok || !handled {
 					break
@@ -2669,19 +2705,19 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			continue
 		}
 
-		if peek(&p).kind == .At {
+		if peek_kind(&p) == .At {
 			if skip_attributes(&p, file) {
 				p.pending_is_test = true
 			}
 			continue
 		}
 
-		if peek(&p).kind == .Hash {
+		if peek_kind(&p) == .Hash {
 			skip_directives(&p, file)
 			continue
 		}
 
-		if peek(&p).kind != .Ident && peek(&p).kind != .Kw_Nil && peek(&p).kind != .Kw_True && peek(&p).kind != .Kw_False {
+		if peek_kind(&p) != .Ident && peek_kind(&p) != .Kw_Nil && peek_kind(&p) != .Kw_True && peek_kind(&p) != .Kw_False {
 			fail(&p, peek(&p), "expected a top-level declaration")
 			break
 		}
@@ -2850,8 +2886,6 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 		append(&globals, ng2)
 	}
 	delete(p.nested_globals)
-	// The location fixup walks every parsed node; #caller_location/#location
-	// are rare, so skip the whole pass for files that never used them.
 	if p.has_caller_loc {
 		for &pr_fx in procs {
 			for bs_fx in pr_fx.body {
@@ -2893,10 +2927,10 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 
 @(private)
 expect_field_name :: proc(p: ^Parser, file: ^source.File) -> (lexer.Token, bool) {
-	if peek(p).kind == .Ident {
+	if peek_kind(p) == .Ident {
 		return expect(p, .Ident)
 	}
-	#partial switch peek(p).kind {
+	#partial switch peek_kind(p) {
 	case .Kw_Proc, .Kw_Struct, .Kw_Enum, .Kw_Union, .Kw_Distinct, .Kw_If, .Kw_Else, .Kw_For, .Kw_When, .Kw_Switch, .Kw_Case, .Kw_Return, .Kw_Break, .Kw_Continue, .Kw_Using, .Kw_Defer, .Kw_In:
 		return advance(p), true
 	}
@@ -2906,29 +2940,29 @@ expect_field_name :: proc(p: ^Parser, file: ^source.File) -> (lexer.Token, bool)
 @(private)
 parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param, int, bool) {
 	fields := make([dynamic]ast.Param, 0, 4)
-	for peek(p).kind != .RBrace {
-		if peek(p).kind == .EOF {
+	for peek_kind(p) != .RBrace {
+		if peek_kind(p) == .EOF {
 			fail(p, peek(p), "unterminated struct declaration; expected '}'")
 			delete(fields)
 			return nil, 0, false
 		}
 		_ = skip_attributes(p, file)
 		is_subtype_field := false
-		for peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "subtype" {
-			advance(p)
-			advance(p)
+		for peek_kind(p) == .Hash && peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "subtype" {
+			skip(p)
+			skip(p)
 			is_subtype_field = true
 		}
 		is_soa_split_field := false
-		for peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "soa_split" {
-			advance(p)
-			advance(p)
+		for peek_kind(p) == .Hash && peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "soa_split" {
+			skip(p)
+			skip(p)
 			is_soa_split_field = true
 		}
 		skip_directives(p, file)
 		using_field := false
-		if peek(p).kind == .Kw_Using {
-			advance(p)
+		if peek_kind(p) == .Kw_Using {
+			skip(p)
 			using_field = true
 		}
 		names := make([dynamic]lexer.Token, 0, 2)
@@ -2939,11 +2973,11 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 			return nil, 0, false
 		}
 		append(&names, first)
-		for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
-			advance(p)
+		for peek_kind(p) == .Comma && peek_next_kind(p) == .Ident {
+			skip(p)
 			append(&names, advance(p))
 		}
-		if _, colon_ok := expect(p, .Colon); !colon_ok {
+		if colon_ok := expect_ok(p, .Colon); !colon_ok {
 			delete(names)
 			delete(fields)
 			return nil, 0, false
@@ -2955,7 +2989,7 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 			return nil, 0, false
 		}
 		field_tag := ""
-		if peek(p).kind == .String_Lit {
+		if peek_kind(p) == .String_Lit {
 			tag_tok := advance(p)
 			tag_bytes, tag_ok := decode_string_literal(p, file, tag_tok)
 			if !tag_ok {
@@ -2972,8 +3006,8 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 			append(&fields, ast.Param{name = text_of(file, nt), name_pos = nt.pos, tag = field_tag, type_expr = te, is_using = using_field, is_subtype = is_subtype_field})
 		}
 		delete(names)
-		if peek(p).kind == .Comma {
-			advance(p)
+		if peek_kind(p) == .Comma {
+			skip(p)
 			continue
 		}
 		break
@@ -2996,25 +3030,25 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 	sd.name_pos = name_tok.pos
 	sd.pos = name_tok.pos
 
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok {
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok {
 		return sd, false
 	}
-	if _, kw_ok := expect(p, .Kw_Struct); !kw_ok {
+	if kw_ok := expect_ok(p, .Kw_Struct); !kw_ok {
 		return sd, false
 	}
-	if peek(p).kind == .LParen {
-		advance(p)
+	if peek_kind(p) == .LParen {
+		skip(p)
 		poly_names := make([dynamic]string, 0, 2)
 		poly_defaults_sp := make([dynamic]^ast.Expr, 0, 2)
 		poly_constraints_sp := make([dynamic]string, 0, 2)
-		if peek(p).kind != .RParen {
+		if peek_kind(p) != .RParen {
 			for {
-				if peek(p).kind != .Dollar {
+				if peek_kind(p) != .Dollar {
 					fail(p, peek(p), "expected '$' polymorphic parameter in struct declaration")
 					delete(poly_names)
 					return sd, false
 				}
-				advance(p)
+				skip(p)
 				pname_tok, pname_ok := expect(p, .Ident)
 				if !pname_ok {
 					delete(poly_names)
@@ -3023,8 +3057,8 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 				append(&poly_names, text_of(file, pname_tok))
 				constraint_sp := ""
 				default_expr_sp: ^ast.Expr = nil
-				if peek(p).kind == .Colon {
-					advance(p)
+				if peek_kind(p) == .Colon {
+					skip(p)
 					constraint_tok_sp, constraint_ok := expect(p, .Ident)
 					if !constraint_ok {
 						delete(poly_names)
@@ -3033,8 +3067,8 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 					constraint_sp = text_of(file, constraint_tok_sp)
 				}
 				append(&poly_constraints_sp, constraint_sp)
-				if peek(p).kind == .Assign {
-					advance(p)
+				if peek_kind(p) == .Assign {
+					skip(p)
 					dexpr_sp, dexpr_sp_ok := parse_expr_nested(p, file)
 					if !dexpr_sp_ok {
 						delete(poly_names)
@@ -3043,9 +3077,9 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 					default_expr_sp = dexpr_sp
 				}
 				append(&poly_defaults_sp, default_expr_sp)
-				if peek(p).kind == .Comma {
-					advance(p)
-					if peek(p).kind == .RParen {
+				if peek_kind(p) == .Comma {
+					skip(p)
+					if peek_kind(p) == .RParen {
 						break
 					}
 					continue
@@ -3053,7 +3087,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 				break
 			}
 		}
-		if _, close_ok := expect(p, .RParen); !close_ok {
+		if close_ok := expect_ok(p, .RParen); !close_ok {
 			delete(poly_names)
 			return sd, false
 		}
@@ -3063,7 +3097,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 	}
 	skip_where_clauses(p, file)
 	sd.is_raw_union, sd.is_packed, sd.align_expr = parse_struct_directives(p, file)
-	if _, lb_ok := expect(p, .LBrace); !lb_ok {
+	if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 		return sd, false
 	}
 
@@ -3089,8 +3123,8 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 @(private)
 parse_enum_member_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Enum_Field, bool) {
 	fields := make([dynamic]ast.Enum_Field, 0, 4)
-	for peek(p).kind != .RBrace {
-		if peek(p).kind == .EOF {
+	for peek_kind(p) != .RBrace {
+		if peek_kind(p) == .EOF {
 			fail(p, peek(p), "unterminated enum declaration; expected '}'")
 			delete(fields)
 			return nil, false
@@ -3101,8 +3135,8 @@ parse_enum_member_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Enum_Fi
 			return nil, false
 		}
 		ef := ast.Enum_Field{name = text_of(file, ft), name_pos = ft.pos, pos = ft.pos}
-		if peek(p).kind == .Assign {
-			advance(p)
+		if peek_kind(p) == .Assign {
+			skip(p)
 			val, val_ok := parse_expr_nested(p, file)
 			if !val_ok {
 				delete(fields)
@@ -3111,9 +3145,9 @@ parse_enum_member_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Enum_Fi
 			ef.value = val
 		}
 		append(&fields, ef)
-		if peek(p).kind == .Comma {
-			advance(p)
-			if peek(p).kind == .RBrace { break }
+		if peek_kind(p) == .Comma {
+			skip(p)
+			if peek_kind(p) == .RBrace { break }
 			continue
 		}
 		break
@@ -3135,14 +3169,14 @@ parse_enum_decl :: proc(p: ^Parser, file: ^source.File) -> (ed: ast.Enum_Decl, o
 	ed.name = text_of(file, name_tok)
 	ed.name_pos = name_tok.pos
 	ed.pos = name_tok.pos
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return ed, false }
-	if _, kw_ok := expect(p, .Kw_Enum); !kw_ok { return ed, false }
-	if peek(p).kind != .LBrace {
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok { return ed, false }
+	if kw_ok := expect_ok(p, .Kw_Enum); !kw_ok { return ed, false }
+	if peek_kind(p) != .LBrace {
 		ut, ut_ok := parse_type_expr(p, file)
 		if !ut_ok { return ed, false }
 		ed.underlying = ut
 	}
-	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ed, false }
+	if lb_ok := expect_ok(p, .LBrace); !lb_ok { return ed, false }
 	fields, fields_ok := parse_enum_member_list(p, file)
 	if !fields_ok {
 		return ed, false
@@ -3400,29 +3434,29 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 	pd.pos = name_tok.pos
 	pd.is_asm = true
 	pd.contextless = true
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return pd, false }
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok { return pd, false }
 	asm_tok, asm_ok := expect(p, .Ident)
 	if !asm_ok || text_of(file, asm_tok) != "asm" {
 		fail(p, asm_tok, "expected 'asm'")
 		return pd, false
 	}
-	if _, open_ok := expect(p, .LParen); !open_ok { return pd, false }
+	if open_ok := expect_ok(p, .LParen); !open_ok { return pd, false }
 	params := make([dynamic]ast.Param, 0, 4)
-	if peek(p).kind != .RParen {
+	if peek_kind(p) != .RParen {
 		for {
 			skip_directives(p, file)
-			if peek(p).kind == .RParen { break }
+			if peek_kind(p) == .RParen { break }
 			names := make([dynamic]lexer.Token, 0, 2)
 			ntok, ntok_ok := expect(p, .Ident)
 			if !ntok_ok { delete(params); delete(names); return pd, false }
 			append(&names, ntok)
-			for peek(p).kind == .Comma && peek_next(p).kind == .Ident && p.at + 3 < len(p.tokens) && (p.tokens[p.at + 3].kind == .Comma || p.tokens[p.at + 3].kind == .Colon || p.tokens[p.at + 3].kind == .RParen) {
-				advance(p)
+			for peek_kind(p) == .Comma && peek_next_kind(p) == .Ident && p.at + 3 < len(p.tokens) && (p.tokens[p.at + 3].kind == .Comma || p.tokens[p.at + 3].kind == .Colon || p.tokens[p.at + 3].kind == .RParen) {
+				skip(p)
 				append(&names, advance(p))
 			}
 			te: ^ast.Type_Expr = nil
-			if peek(p).kind == .Colon {
-				advance(p)
+			if peek_kind(p) == .Colon {
+				skip(p)
 				te2, te2_ok := parse_type_expr(p, file)
 				if !te2_ok { delete(params); delete(names); return pd, false }
 				te = te2
@@ -3435,18 +3469,18 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 				append(&params, ast.Param{name = text_of(file, nt), name_pos = nt.pos, type_expr = te})
 			}
 			delete(names)
-			if peek(p).kind == .Comma {
-				advance(p)
-				if peek(p).kind == .RParen { break }
+			if peek_kind(p) == .Comma {
+				skip(p)
+				if peek_kind(p) == .RParen { break }
 				continue
 			}
 			break
 		}
 	}
-	if _, close_ok := expect(p, .RParen); !close_ok { delete(params); return pd, false }
+	if close_ok := expect_ok(p, .RParen); !close_ok { delete(params); return pd, false }
 	pd.params = params[:]
 	if _, arrow_ok := expect_opt(p, .Arrow); arrow_ok {
-		if peek(p).kind == .LParen {
+		if peek_kind(p) == .LParen {
 			rets, rets_ok := parse_return_list_params(p, file)
 			if !rets_ok { return pd, false }
 			pd.returns = rets
@@ -3460,19 +3494,19 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 	skip_directives(p, file)
 	ins := make([dynamic]ast.Asm_Map, 0, 4)
 	outs := make([dynamic]ast.Asm_Map, 0, 4)
-	if peek(p).kind == .LBracket {
-		advance(p)
-		for peek(p).kind != .RBracket && peek(p).kind != .EOF {
-			if peek(p).kind == .Semicolon || peek(p).kind == .Comma {
-				advance(p)
+	if peek_kind(p) == .LBracket {
+		skip(p)
+		for peek_kind(p) != .RBracket && peek_kind(p) != .EOF {
+			if peek_kind(p) == .Semicolon || peek_kind(p) == .Comma {
+				skip(p)
 				continue
 			}
-			if peek(p).kind == .Hash {
-				advance(p)
-				if peek(p).kind == .Ident { advance(p) }
-				if peek(p).kind == .LParen {
+			if peek_kind(p) == .Hash {
+				skip(p)
+				if peek_kind(p) == .Ident { advance(p) }
+				if peek_kind(p) == .LParen {
 					depth := 0
-					for peek(p).kind != .EOF {
+					for peek_kind(p) != .EOF {
 						itok := advance(p)
 						if itok.kind == .LParen { depth += 1 }
 						if itok.kind == .RParen {
@@ -3488,15 +3522,15 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 			src_name := text_of(file, src_tok)
 			dst_name := src_name
 			has_arrow := false
-			if peek(p).kind == .Arrow {
-				advance(p)
+			if peek_kind(p) == .Arrow {
+				skip(p)
 				dst_tok, dst_ok := expect(p, .Ident)
 				if !dst_ok { delete(ins); delete(outs); return pd, false }
 				dst_name = text_of(file, dst_tok)
 				has_arrow = true
 			}
-			if _, eq_ok := expect(p, .Assign); !eq_ok { delete(ins); delete(outs); return pd, false }
-			if _, pct_ok := expect(p, .Percent); !pct_ok { delete(ins); delete(outs); return pd, false }
+			if eq_ok := expect_ok(p, .Assign); !eq_ok { delete(ins); delete(outs); return pd, false }
+			if pct_ok := expect_ok(p, .Percent); !pct_ok { delete(ins); delete(outs); return pd, false }
 			reg_tok, reg_ok := expect(p, .Ident)
 			if !reg_ok { delete(ins); delete(outs); return pd, false }
 			reg_text := fmt.aprintf("%%%s", text_of(file, reg_tok))
@@ -3514,33 +3548,33 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 					append(&ins, ast.Asm_Map{name = dst_name, reg = reg_text})
 				}
 			}
-			if peek(p).kind == .Comma {
-				advance(p)
+			if peek_kind(p) == .Comma {
+				skip(p)
 				continue
 			}
-			if peek(p).kind != .RBracket {
+			if peek_kind(p) != .RBracket {
 				break
 			}
 		}
-		if _, rb_ok := expect(p, .RBracket); !rb_ok { delete(ins); delete(outs); return pd, false }
+		if rb_ok := expect_ok(p, .RBracket); !rb_ok { delete(ins); delete(outs); return pd, false }
 	}
 	pd.asm_ins = ins[:]
 	pd.asm_outs = outs[:]
-	if _, lb_ok := expect(p, .LBrace); !lb_ok { return pd, false }
+	if lb_ok := expect_ok(p, .LBrace); !lb_ok { return pd, false }
 	body_start := peek(p).pos
 	depth := 1
-	for peek(p).kind != .EOF {
-		if peek(p).kind == .LBrace { depth += 1 }
-		if peek(p).kind == .RBrace {
+	for peek_kind(p) != .EOF {
+		if peek_kind(p) == .LBrace { depth += 1 }
+		if peek_kind(p) == .RBrace {
 			depth -= 1
 			if depth == 0 { break }
 		}
-		advance(p)
+		skip(p)
 	}
 	body_end := p.tokens[p.at - 1].end if p.at > 0 else body_start
-	if peek(p).kind == .RBrace {
+	if peek_kind(p) == .RBrace {
 		body_end = peek(p).pos
-		advance(p)
+		skip(p)
 	}
 	pd.asm_body = string(file.text[body_start:body_end])
 	pd.end_pos = body_end
@@ -3558,44 +3592,44 @@ parse_proc_group :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Proc_Group_
 	gd.name = text_of(file, name_tok)
 	gd.name_pos = name_tok.pos
 	gd.pos = name_tok.pos
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return gd, false }
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok { return gd, false }
 	skip_directives(p, file)
-	if _, proc_ok := expect(p, .Kw_Proc); !proc_ok { return gd, false }
-	if _, lb_ok := expect(p, .LBrace); !lb_ok { return gd, false }
+	if proc_ok := expect_ok(p, .Kw_Proc); !proc_ok { return gd, false }
+	if lb_ok := expect_ok(p, .LBrace); !lb_ok { return gd, false }
 	members := make([dynamic]string, 0, 4)
-	for peek(p).kind != .RBrace && peek(p).kind != .EOF {
+	for peek_kind(p) != .RBrace && peek_kind(p) != .EOF {
 		member_tok, member_ok := expect(p, .Ident)
 		if !member_ok {
 			delete(members)
 			return gd, false
 		}
 		member_name_pg := text_of(file, member_tok)
-		if peek(p).kind == .Dot && peek_next(p).kind == .Ident {
-			advance(p)
+		if peek_kind(p) == .Dot && peek_next_kind(p) == .Ident {
+			skip(p)
 			member_tok2 := advance(p)
 			member_name_pg = fmt.aprintf("%s.%s", member_name_pg, text_of(file, member_tok2))
 		}
 		append(&members, member_name_pg)
-		if peek(p).kind == .Ident && text_of(file, peek(p)) == "where" {
-			advance(p)
+		if peek_kind(p) == .Ident && text_of(file, peek(p)) == "where" {
+			skip(p)
 			depth := 0
-			for peek(p).kind != .EOF {
-				kk := peek(p).kind
+			for peek_kind(p) != .EOF {
+				kk := peek_kind(p)
 				if kk == .LParen || kk == .LBracket { depth += 1 }
 				if kk == .RParen || kk == .RBracket { depth -= 1 }
 				if depth == 0 && (kk == .Comma || kk == .RBrace) {
 					break
 				}
-				advance(p)
+				skip(p)
 			}
 		}
-		if peek(p).kind == .Comma {
-			advance(p)
+		if peek_kind(p) == .Comma {
+			skip(p)
 			continue
 		}
 		break
 	}
-	if _, rb_ok := expect(p, .RBrace); !rb_ok {
+	if rb_ok := expect_ok(p, .RBrace); !rb_ok {
 		delete(members)
 		return gd, false
 	}
@@ -3612,7 +3646,7 @@ parse_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> (ptd: ast.Proc_T
 	ptd.name = text_of(file, name_tok)
 	ptd.name_pos = name_tok.pos
 	ptd.pos = name_tok.pos
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return ptd, false }
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok { return ptd, false }
 	te, te_ok := parse_type_expr(p, file)
 	if !te_ok { return ptd, false }
 	ptd.type_expr = te
@@ -3628,35 +3662,35 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 	ud.name = text_of(file, name_tok)
 	ud.name_pos = name_tok.pos
 	ud.pos = name_tok.pos
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return ud, false }
-	if _, kw_ok := expect(p, .Kw_Union); !kw_ok { return ud, false }
-	if peek(p).kind == .LParen {
-		advance(p)
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok { return ud, false }
+	if kw_ok := expect_ok(p, .Kw_Union); !kw_ok { return ud, false }
+	if peek_kind(p) == .LParen {
+		skip(p)
 		poly_names := make([dynamic]string, 0, 2)
-		if peek(p).kind != .RParen {
+		if peek_kind(p) != .RParen {
 			for {
-				if peek(p).kind != .Dollar {
+				if peek_kind(p) != .Dollar {
 					fail(p, peek(p), "expected '$' polymorphic parameter in union declaration")
 					delete(poly_names)
 					return ud, false
 				}
-				advance(p)
+				skip(p)
 				pname_tok, pname_ok := expect(p, .Ident)
 				if !pname_ok {
 					delete(poly_names)
 					return ud, false
 				}
 				append(&poly_names, text_of(file, pname_tok))
-				if peek(p).kind == .Colon {
-					advance(p)
-					if _, constraint_ok := expect(p, .Ident); !constraint_ok {
+				if peek_kind(p) == .Colon {
+					skip(p)
+					if constraint_ok := expect_ok(p, .Ident); !constraint_ok {
 						delete(poly_names)
 						return ud, false
 					}
 				}
-				if peek(p).kind == .Comma {
-					advance(p)
-					if peek(p).kind == .RParen {
+				if peek_kind(p) == .Comma {
+					skip(p)
+					if peek_kind(p) == .RParen {
 						break
 					}
 					continue
@@ -3664,25 +3698,25 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 				break
 			}
 		}
-		if _, close_ok := expect(p, .RParen); !close_ok {
+		if close_ok := expect_ok(p, .RParen); !close_ok {
 			delete(poly_names)
 			return ud, false
 		}
 		ud.poly_names = poly_names[:]
 	}
 	ud.no_nil, ud.shared_nil = parse_union_directives(p, file)
-	if _, lb_ok := expect(p, .LBrace); !lb_ok { return ud, false }
+	if lb_ok := expect_ok(p, .LBrace); !lb_ok { return ud, false }
 	saved_poly_ud := len(p.poly_scope)
 	for pn_ud in ud.poly_names { append(&p.poly_scope, pn_ud) }
 	variants := make([dynamic]^ast.Type_Expr, 0, 4)
-	for peek(p).kind != .RBrace {
-		if peek(p).kind == .EOF {
+	for peek_kind(p) != .RBrace {
+		if peek_kind(p) == .EOF {
 			fail(p, peek(p), "unterminated union declaration; expected '}'")
 			delete(variants)
 			return ud, false
 		}
 		te: ^ast.Type_Expr
-		if peek(p).kind == .Kw_Nil {
+		if peek_kind(p) == .Kw_Nil {
 			nil_tok := advance(p)
 			te = new_type_expr(p, .Named, nil_tok.pos)
 			te.name = "nil"
@@ -3695,9 +3729,9 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 			}
 		}
 		append(&variants, te)
-		if peek(p).kind == .Comma {
-			advance(p)
-			if peek(p).kind == .RBrace { break }
+		if peek_kind(p) == .Comma {
+			skip(p)
+			if peek_kind(p) == .RBrace { break }
 			continue
 		}
 		break
@@ -3729,15 +3763,15 @@ parse_simd_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Simd_Decl, o
 	sd.name = text_of(file, name_tok)
 	sd.name_pos = name_tok.pos
 	sd.pos = name_tok.pos
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return sd, false }
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok { return sd, false }
 	te, te_ok := parse_type_expr(p, file)
 	if !te_ok { return sd, false }
 	sd.type_expr = te
-	if peek(p).kind == .Kw_When && p.at > 0 && peek(p).line == p.tokens[p.at - 1].line {
-		advance(p)
+	if peek_kind(p) == .Kw_When && p.at > 0 && peek(p).line == p.tokens[p.at - 1].line {
+		skip(p)
 		cond_expr, cond_ok := parse_condition(p, file)
 		if !cond_ok { return sd, false }
-		if _, else_ok := expect(p, .Kw_Else); !else_ok { return sd, false }
+		if else_ok := expect_ok(p, .Kw_Else); !else_ok { return sd, false }
 		else_te, else_ok := parse_type_expr(p, file)
 		if !else_ok { return sd, false }
 		if when_cond_parse_time_safe(p, cond_expr) {
@@ -3797,18 +3831,18 @@ simd_const_ahead :: proc(p: ^Parser, file: ^source.File) -> bool {
 parse_one_foreign_entry :: proc(p: ^Parser, file: ^source.File, procs: ^[dynamic]ast.Proc, globals: ^[dynamic]ast.Global_Decl) -> (handled: bool, ok: bool) {
 	_ = skip_attributes(p, file)
 	skip_directives(p, file)
-	if peek(p).kind == .RBrace || peek(p).kind == .EOF {
+	if peek_kind(p) == .RBrace || peek_kind(p) == .EOF {
 		return false, true
 	}
-	if peek(p).kind == .Kw_When {
-		advance(p)
+	if peek_kind(p) == .Kw_When {
+		skip(p)
 		cond_expr, cond_ok := parse_condition(p, file)
 		if !cond_ok {
 			return true, false
 		}
 		take_first := eval_when_cond(p, cond_expr)
 		ast.destroy_expr(cond_expr)
-		if _, lb_ok := expect(p, .LBrace); !lb_ok {
+		if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 			return true, false
 		}
 		active := take_first
@@ -3828,12 +3862,12 @@ parse_one_foreign_entry :: proc(p: ^Parser, file: ^source.File, procs: ^[dynamic
 				break
 			}
 		}
-		if _, rb_ok := expect(p, .RBrace); !rb_ok {
+		if rb_ok := expect_ok(p, .RBrace); !rb_ok {
 			return true, false
 		}
-		if peek(p).kind == .Kw_Else {
-			advance(p)
-			if _, lb2_ok := expect(p, .LBrace); !lb2_ok {
+		if peek_kind(p) == .Kw_Else {
+			skip(p)
+			if lb2_ok := expect_ok(p, .LBrace); !lb2_ok {
 				return true, false
 			}
 			active2 := !take_first
@@ -3853,13 +3887,13 @@ parse_one_foreign_entry :: proc(p: ^Parser, file: ^source.File, procs: ^[dynamic
 					break
 				}
 			}
-			if _, rb2_ok := expect(p, .RBrace); !rb2_ok {
+			if rb2_ok := expect_ok(p, .RBrace); !rb2_ok {
 				return true, false
 			}
 		}
 		return true, true
 	}
-	if peek(p).kind != .Ident {
+	if peek_kind(p) != .Ident {
 		fail(p, peek(p), "expected a foreign procedure declaration")
 		return true, false
 	}
@@ -3882,16 +3916,16 @@ parse_one_foreign_entry :: proc(p: ^Parser, file: ^source.File, procs: ^[dynamic
 @(private)
 skip_foreign_block_body :: proc(p: ^Parser) -> bool {
 	depth := 1
-	for peek(p).kind != .EOF {
-		if peek(p).kind == .LBrace {
+	for peek_kind(p) != .EOF {
+		if peek_kind(p) == .LBrace {
 			depth += 1
-		} else if peek(p).kind == .RBrace {
+		} else if peek_kind(p) == .RBrace {
 			depth -= 1
 			if depth == 0 {
 				return true
 			}
 		}
-		advance(p)
+		skip(p)
 	}
 	return false
 }
@@ -3906,7 +3940,7 @@ parse_foreign_var :: proc(p: ^Parser, file: ^source.File, gd: ^ast.Global_Decl) 
 	p.pending_link_name = ""
 	gd.name_pos = name_tok.pos
 	gd.pos = name_tok.pos
-	if _, colon_ok := expect(p, .Colon); !colon_ok {
+	if colon_ok := expect_ok(p, .Colon); !colon_ok {
 		return false
 	}
 	te, te_ok := parse_type_expr(p, file)
@@ -3914,8 +3948,8 @@ parse_foreign_var :: proc(p: ^Parser, file: ^source.File, gd: ^ast.Global_Decl) 
 		return false
 	}
 	gd.type_expr = te
-	if peek(p).kind == .Comma {
-		advance(p)
+	if peek_kind(p) == .Comma {
+		skip(p)
 	}
 	return true
 }
@@ -3923,7 +3957,7 @@ parse_foreign_var :: proc(p: ^Parser, file: ^source.File, gd: ^ast.Global_Decl) 
 @(private)
 is_foreign_var_ahead :: proc(p: ^Parser, file: ^source.File) -> bool {
 	_ = file
-	return peek(p).kind == .Ident && p.at + 1 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon
+	return peek_kind(p) == .Ident && p.at + 1 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon
 }
 
 @(private)
@@ -3932,7 +3966,7 @@ parse_bitfield_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_D
 	sd.name = text_of(file, name_tok)
 	sd.name_pos = name_tok.pos
 	sd.pos = name_tok.pos
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return sd, false }
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok { return sd, false }
 	te, te_ok := parse_type_expr(p, file)
 	if !te_ok { return sd, false }
 	if te.kind != .Anonymous_Struct {
@@ -3956,7 +3990,7 @@ parse_bit_set_decl :: proc(p: ^Parser, file: ^source.File) -> (bd: ast.Bit_Set_D
 	bd.name = text_of(file, name_tok)
 	bd.name_pos = name_tok.pos
 	bd.pos = name_tok.pos
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return bd, false }
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok { return bd, false }
 	te, te_ok := parse_type_expr(p, file)
 	if !te_ok { return bd, false }
 	bd.type_expr = te
@@ -3972,8 +4006,8 @@ parse_distinct_decl :: proc(p: ^Parser, file: ^source.File) -> (dd: ast.Distinct
 	dd.name = text_of(file, name_tok)
 	dd.name_pos = name_tok.pos
 	dd.pos = name_tok.pos
-	if _, cc_ok := expect(p, .Colon_Colon); !cc_ok { return dd, false }
-	if _, kw_ok := expect(p, .Kw_Distinct); !kw_ok { return dd, false }
+	if cc_ok := expect_ok(p, .Colon_Colon); !cc_ok { return dd, false }
+	if kw_ok := expect_ok(p, .Kw_Distinct); !kw_ok { return dd, false }
 	ut, ut_ok := parse_type_expr(p, file)
 	if !ut_ok { return dd, false }
 	dd.underlying = ut
@@ -4041,10 +4075,10 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 	cd.name = text_of(file, name_tok)
 	cd.name_pos = name_tok.pos
 	cd.pos = name_tok.pos
-	if _, colon_ok := expect(p, .Colon_Colon); !colon_ok {
+	if colon_ok := expect_ok(p, .Colon_Colon); !colon_ok {
 		return cd, false
 	}
-	if peek(p).kind == .Caret {
+	if peek_kind(p) == .Caret {
 		te, te_ok := parse_type_expr(p, file)
 		if !te_ok {
 			return cd, false
@@ -4064,7 +4098,7 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 		saved_failed := p.failed
 		saved_diags := len(p.diags.items)
 		te_c, te_c_ok := parse_type_expr(p, file)
-		if te_c_ok && peek(p).kind == .LBrace {
+		if te_c_ok && peek_kind(p) == .LBrace {
 			lit_args, lit_keys, lit_has_keys, lit_ok := parse_array_literal_args(p, file)
 			if lit_ok {
 				lit_node := alloc_expr(p)
@@ -4082,7 +4116,7 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 						if !is_bin || bprec < 1 {
 							break
 						}
-						advance(p)
+						skip(p)
 						right2, right2_ok := parse_binary(p, file, bprec + 1)
 						if !right2_ok {
 							tail_ok = false
@@ -4164,15 +4198,15 @@ parse_consts_group :: proc(p: ^Parser, file: ^source.File) -> (cds: []ast.Const_
 		return nil, false
 	}
 	append(&names, name_tok)
-	for peek(p).kind == .Comma {
-		advance(p)
+	for peek_kind(p) == .Comma {
+		skip(p)
 		name_tok2, name_ok2 := expect(p, .Ident)
 		if !name_ok2 {
 			return nil, false
 		}
 		append(&names, name_tok2)
 	}
-	if _, colon_ok := expect(p, .Colon_Colon); !colon_ok {
+	if colon_ok := expect_ok(p, .Colon_Colon); !colon_ok {
 		return nil, false
 	}
 	cds = make([]ast.Const_Decl, len(names))
@@ -4204,7 +4238,7 @@ parse_consts_group :: proc(p: ^Parser, file: ^source.File) -> (cds: []ast.Const_
 			p.const_ints[cd.name] = cv
 		}
 		if i + 1 < len(cds) {
-			if _, comma_ok := expect(p, .Comma); !comma_ok {
+			if comma_ok := expect_ok(p, .Comma); !comma_ok {
 				return nil, false
 			}
 		}
@@ -4221,8 +4255,8 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 	names := make([dynamic]lexer.Token, 0, 2)
 	defer delete(names)
 	append(&names, advance(p))
-	for peek(p).kind == .Comma {
-		advance(p)
+	for peek_kind(p) == .Comma {
+		skip(p)
 		name_tok, name_ok := expect(p, .Ident)
 		if !name_ok {
 			return nil, false
@@ -4233,9 +4267,9 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 	type_expr: ^ast.Type_Expr = nil
 	has_initializer := true
 	typed_const := false
-	#partial switch peek(p).kind {
+	#partial switch peek_kind(p) {
 	case .Colon:
-		advance(p)
+		skip(p)
 		te, te_ok := parse_type_expr(p, file)
 		if !te_ok {
 			return nil, false
@@ -4244,14 +4278,14 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 		// The initializer is optional for typed globals; when absent the global
 		// is zero-initialized. Do not consume the next declaration's token.
 		// `name: type: value` (second colon) is a typed constant; `=` is a variable.
-		if peek(p).kind != .Assign && peek(p).kind != .Colon {
+		if peek_kind(p) != .Assign && peek_kind(p) != .Colon {
 			has_initializer = false
 		} else {
-			typed_const = peek(p).kind == .Colon
-			advance(p)
+			typed_const = peek_kind(p) == .Colon
+			skip(p)
 		}
 	case .Colon_Equals:
-		advance(p)
+		skip(p)
 	case:
 		fail(p, peek(p), "expected ':', ':=', or ':' after top-level name")
 		return nil, false
@@ -4285,7 +4319,7 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 		}
 		gds[i].expr = expr
 		if i + 1 < len(gds) {
-			if _, comma_ok := expect(p, .Comma); !comma_ok {
+			if comma_ok := expect_ok(p, .Comma); !comma_ok {
 				return nil, false
 			}
 		}
@@ -4299,8 +4333,8 @@ skip_where_clauses :: proc(p: ^Parser, file: ^source.File) -> ^ast.Expr {
 	p.in_where_cond = true
 	defer p.in_where_cond = saved_in_where
 	result: ^ast.Expr = nil
-	for peek(p).kind == .Ident && text_of(file, peek(p)) == "where" {
-		advance(p)
+	for peek_kind(p) == .Ident && text_of(file, peek(p)) == "where" {
+		skip(p)
 		for {
 			cond, expr_ok := parse_condition(p, file)
 			if !expr_ok {
@@ -4317,8 +4351,8 @@ skip_where_clauses :: proc(p: ^Parser, file: ^source.File) -> ^ast.Expr {
 				joined.right = cond
 				result = joined
 			}
-			if peek(p).kind == .Comma {
-				advance(p)
+			if peek_kind(p) == .Comma {
+				skip(p)
 				continue
 			}
 			break
@@ -4329,7 +4363,7 @@ skip_where_clauses :: proc(p: ^Parser, file: ^source.File) -> ^ast.Expr {
 
 @(private)
 is_unnamed_param_ahead :: proc(p: ^Parser) -> bool {
-	if peek(p).kind != .Ident {
+	if peek_kind(p) != .Ident {
 		return false
 	}
 	j := p.at
@@ -4913,10 +4947,10 @@ proc_poly_names_of :: proc(params: []ast.Param, returns: []ast.Param, return_typ
 
 @(private)
 parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreign: bool) -> bool {
-	if _, ok := expect(p, .Kw_Proc); !ok {
+	if ok := expect_ok(p, .Kw_Proc); !ok {
 		return false
 	}
-	if peek(p).kind == .String_Lit {
+	if peek_kind(p) == .String_Lit {
 		conv_tok := advance(p)
 		decoded, decoded_ok := decode_string_literal(p, file, conv_tok)
 		if !decoded_ok {
@@ -4931,19 +4965,19 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 		}
 		delete(decoded)
 	}
-	if _, ok := expect(p, .LParen); !ok {
+	if ok := expect_ok(p, .LParen); !ok {
 		return false
 	}
 
 	params := make([dynamic]ast.Param, 0, 4)
-	if peek(p).kind != .RParen {
+	if peek_kind(p) != .RParen {
 		for {
 			any_int_param := false
-			if peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "any_int" {
+			if peek_kind(p) == .Hash && peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "any_int" {
 				any_int_param = true
 			}
 			skip_directives(p, file)
-			if peek(p).kind == .Dollar {
+			if peek_kind(p) == .Dollar {
 				dollar_names := make([dynamic]lexer.Token, 0, 2)
 				dollar_ok := true
 				for {
@@ -4954,8 +4988,8 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 						break
 					}
 					append(&dollar_names, pname_tok)
-					if peek(p).kind == .Comma && peek_next(p).kind == .Dollar {
-						advance(p)
+					if peek_kind(p) == .Comma && peek_next_kind(p) == .Dollar {
+						skip(p)
 						continue
 					}
 					break
@@ -4965,7 +4999,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 					delete(params)
 					return false
 				}
-				if _, colon_ok := expect(p, .Colon); !colon_ok {
+				if colon_ok := expect_ok(p, .Colon); !colon_ok {
 					delete(dollar_names)
 					delete(params)
 					return false
@@ -4976,8 +5010,8 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 					delete(params)
 					return false
 				}
-				for peek(p).kind == .Slash {
-					advance(p)
+				for peek_kind(p) == .Slash {
+					skip(p)
 					next_te, next_ok := parse_type_expr(p, file)
 					if !next_ok {
 						delete(dollar_names)
@@ -4990,25 +5024,25 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 					append(&params, ast.Param{name = fmt.aprintf("$%s", text_of(file, dnt)), name_pos = dnt.pos, type_expr = constraint_te})
 				}
 				delete(dollar_names)
-				if peek(p).kind == .Comma {
-					advance(p)
-					if peek(p).kind == .RParen {
+				if peek_kind(p) == .Comma {
+					skip(p)
+					if peek_kind(p) == .RParen {
 						break
 					}
 					continue
 				}
 				break
 			}
-			if !any_int_param && (peek(p).kind == .Caret || peek(p).kind == .LBracket || peek(p).kind == .Kw_Proc || peek(p).kind == .Kw_Struct || peek(p).kind == .Kw_Enum || peek(p).kind == .Kw_Union || peek(p).kind == .Kw_Distinct || peek(p).kind == .Hash || is_unnamed_param_ahead(p)) {
+			if !any_int_param && (peek_kind(p) == .Caret || peek_kind(p) == .LBracket || peek_kind(p) == .Kw_Proc || peek_kind(p) == .Kw_Struct || peek_kind(p) == .Kw_Enum || peek_kind(p) == .Kw_Union || peek_kind(p) == .Kw_Distinct || peek_kind(p) == .Hash || is_unnamed_param_ahead(p)) {
 				ute, ute_ok := parse_type_expr(p, file)
 				if !ute_ok {
 					delete(params)
 					return false
 				}
 				append(&params, ast.Param{name = "", name_pos = ute.pos, type_expr = ute})
-				if peek(p).kind == .Comma {
-					advance(p)
-					if peek(p).kind == .RParen {
+				if peek_kind(p) == .Comma {
+					skip(p)
+					if peek_kind(p) == .RParen {
 						break
 					}
 					continue
@@ -5016,8 +5050,8 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 				break
 			}
 			using_param := false
-			if peek(p).kind == .Kw_Using {
-				advance(p)
+			if peek_kind(p) == .Kw_Using {
+				skip(p)
 				if !p.allow_using_stmt {
 					fail(p, peek(p), "'using' has been disallowed as it is considered bad practice to use as a statement/procedure parameter outside of immediate refactoring")
 					delete(params)
@@ -5034,14 +5068,14 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 			}
 			append(&names, first)
 
-			for peek(p).kind == .Comma {
-				if peek_next(p).kind == .Ident {
-					advance(p)
+			for peek_kind(p) == .Comma {
+				if peek_next_kind(p) == .Ident {
+					skip(p)
 					append(&names, advance(p))
 					continue
 				}
-				if peek_next(p).kind == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at+2].kind == .Ident && text_of(file, p.tokens[p.at+2]) == "any_int" && p.tokens[p.at+3].kind == .Ident {
-					advance(p)
+				if peek_next_kind(p) == .Hash && p.at + 3 < len(p.tokens) && p.tokens[p.at+2].kind == .Ident && text_of(file, p.tokens[p.at+2]) == "any_int" && p.tokens[p.at+3].kind == .Ident {
+					skip(p)
 					skip_directives(p, file)
 					append(&names, advance(p))
 					continue
@@ -5049,24 +5083,24 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 				break
 			}
 
-			if any_int_param && peek(p).kind != .Colon && peek(p).kind != .Colon_Equals {
+			if any_int_param && peek_kind(p) != .Colon && peek_kind(p) != .Colon_Equals {
 				int_te := new_type_expr(p, .Named, peek(p).pos)
 				int_te.name = "int"
 				for nm_ai in names {
 					append(&params, ast.Param{name = text_of(file, nm_ai), name_pos = nm_ai.pos, type_expr = int_te, any_int = true})
 				}
 				delete(names)
-				if peek(p).kind == .Comma {
-					advance(p)
-					if peek(p).kind == .RParen {
+				if peek_kind(p) == .Comma {
+					skip(p)
+					if peek_kind(p) == .RParen {
 						break
 					}
 					continue
 				}
 				break
 			}
-			if peek(p).kind == .Colon_Equals {
-				advance(p)
+			if peek_kind(p) == .Colon_Equals {
+				skip(p)
 				if len(names) != 1 {
 					fail(p, peek(p), "multiple parameters cannot share a default value")
 					delete(names)
@@ -5082,15 +5116,15 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 				append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, default_expr = default_expr, any_int = any_int_param, is_using = using_param})
 				delete(names)
 			} else {
-				if _, colon_ok := expect(p, .Colon); !colon_ok {
+				if colon_ok := expect_ok(p, .Colon); !colon_ok {
 					delete(names)
 					delete(params)
 					return false
 				}
-				if peek(p).kind == .Dot_Dot {
-					advance(p)
-					if peek(p).kind == .Dot {
-						advance(p)
+				if peek_kind(p) == .Dot_Dot {
+					skip(p)
+					if peek_kind(p) == .Dot {
+						skip(p)
 						if len(names) != 1 {
 							fail(p, peek(p), "variadic parameter must have a single name")
 							delete(names)
@@ -5108,9 +5142,9 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 						pd.variadic = true
 						append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = any_te, variadic = true})
 						delete(names)
-						if peek(p).kind == .Comma {
-							advance(p)
-							if peek(p).kind == .RParen {
+						if peek_kind(p) == .Comma {
+							skip(p)
+							if peek_kind(p) == .RParen {
 								break
 							}
 							continue
@@ -5138,9 +5172,9 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 					pd.variadic = true
 					append(&params, ast.Param{name = text_of(file, names[0]), name_pos = names[0].pos, type_expr = variadic_elem, variadic = true})
 					delete(names)
-					if peek(p).kind == .Comma {
-						advance(p)
-						if peek(p).kind == .RParen {
+					if peek_kind(p) == .Comma {
+						skip(p)
+						if peek_kind(p) == .RParen {
 							break
 						}
 						continue
@@ -5154,8 +5188,8 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 					return false
 				}
 				default_expr: ^ast.Expr = nil
-				if peek(p).kind == .Assign {
-					advance(p)
+				if peek_kind(p) == .Assign {
+					skip(p)
 					if len(names) != 1 {
 						fail(p, peek(p), "multiple parameters cannot share a default value")
 						delete(names)
@@ -5183,9 +5217,9 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 				delete(names)
 			}
 
-			if peek(p).kind == .Comma {
-				advance(p)
-				if peek(p).kind == .RParen {
+			if peek_kind(p) == .Comma {
+				skip(p)
+				if peek_kind(p) == .RParen {
 					break
 				}
 				continue
@@ -5194,13 +5228,13 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 		}
 	}
 
-	if _, ok := expect(p, .RParen); !ok {
+	if ok := expect_ok(p, .RParen); !ok {
 		delete(params)
 		return false
 	}
 
 	if _, arrow_ok := expect_opt(p, .Arrow); arrow_ok {
-		if peek(p).kind == .LParen {
+		if peek_kind(p) == .LParen {
 			returns, returns_ok := parse_return_list_params(p, file)
 			if !returns_ok {
 				delete(params)
@@ -5231,11 +5265,11 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 	}
 
 	if is_foreign {
-		if _, ok := expect(p, .Minus); !ok {
+		if ok := expect_ok(p, .Minus); !ok {
 			delete(params)
 			return false
 		}
-		if _, ok := expect(p, .Minus); !ok {
+		if ok := expect_ok(p, .Minus); !ok {
 			delete(params)
 			return false
 		}
@@ -5250,9 +5284,9 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 		return true
 	}
 
-	if peek(p).kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus {
-		advance(p)
-		advance(p)
+	if peek_kind(p) == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus {
+		skip(p)
+		skip(p)
 		marker := advance(p)
 		pd.is_foreign = true
 		pd.is_stub = !is_foreign
@@ -5339,7 +5373,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	p.pending_deferred_kind = .None
 	p.pending_deferred_name = ""
 
-	if _, ok := expect(p, .Colon_Colon); !ok {
+	if ok := expect_ok(p, .Colon_Colon); !ok {
 		return pd, false
 	}
 	skip_directives(p, file)
@@ -5349,21 +5383,21 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 
 @(private)
 parse_block :: proc(p: ^Parser, file: ^source.File) -> (stmts: []^ast.Stmt, close_pos: int, ok: bool) {
-	if _, open_ok := expect(p, .LBrace); !open_ok {
+	if open_ok := expect_ok(p, .LBrace); !open_ok {
 		return nil, 0, false
 	}
 	list := make([dynamic]^ast.Stmt, 0, 8)
-	for peek(p).kind != .RBrace {
-		if peek(p).kind == .EOF {
+	for peek_kind(p) != .RBrace {
+		if peek_kind(p) == .EOF {
 			fail(p, peek(p), "unterminated block; expected '}'")
 			delete(list)
 			return nil, 0, false
 		}
-		if peek(p).kind == .Semicolon {
-			advance(p)
+		if peek_kind(p) == .Semicolon {
+			skip(p)
 			continue
 		}
-		nbc_stmt := peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "no_bounds_check"
+		nbc_stmt := peek_kind(p) == .Hash && peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "no_bounds_check"
 		stmt, stmt_ok := parse_stmt(p, file)
 		if !stmt_ok {
 			delete(list)
@@ -5382,9 +5416,9 @@ parse_block :: proc(p: ^Parser, file: ^source.File) -> (stmts: []^ast.Stmt, clos
 @(private)
 skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
 	seen_reverse := false
-	for peek(p).kind == .Hash {
-		advance(p)
-		if peek(p).kind == .Ident {
+	for peek_kind(p) == .Hash {
+		skip(p)
+		if peek_kind(p) == .Ident {
 			if text_of(file, peek(p)) == "reverse" {
 				seen_reverse = true
 			}
@@ -5394,13 +5428,13 @@ skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
 			if text_of(file, peek(p)) == "no_bounds_check" {
 				p.pending_no_bounds_check = true
 			}
-			advance(p)
+			skip(p)
 		} else {
 			break
 		}
-		if peek(p).kind == .LParen {
+		if peek_kind(p) == .LParen {
 			depth := 0
-			for peek(p).kind != .EOF {
+			for peek_kind(p) != .EOF {
 				tok := advance(p)
 				if tok.kind == .LParen { depth += 1 }
 				if tok.kind == .RParen {
@@ -5415,9 +5449,9 @@ skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
 
 @(private)
 parse_struct_directives :: proc(p: ^Parser, file: ^source.File) -> (raw_union: bool, packed: bool, align_expr: ^ast.Expr) {
-	for peek(p).kind == .Hash {
-		advance(p)
-		if peek(p).kind == .Ident {
+	for peek_kind(p) == .Hash {
+		skip(p)
+		if peek_kind(p) == .Ident {
 			dir_name_sd := text_of(file, peek(p))
 			if dir_name_sd == "raw_union" {
 				raw_union = true
@@ -5425,25 +5459,25 @@ parse_struct_directives :: proc(p: ^Parser, file: ^source.File) -> (raw_union: b
 			if dir_name_sd == "packed" {
 				packed = true
 			}
-			if dir_name_sd == "align" && peek_next(p).kind == .LParen {
-				advance(p)
-				advance(p)
+			if dir_name_sd == "align" && peek_next_kind(p) == .LParen {
+				skip(p)
+				skip(p)
 				ae_sd, ae_ok_sd := parse_expr_nested(p, file)
 				if ae_ok_sd {
 					align_expr = ae_sd
 				}
-				if _, rp_ok_sd := expect(p, .RParen); !rp_ok_sd {
+				if rp_ok_sd := expect_ok(p, .RParen); !rp_ok_sd {
 					align_expr = nil
 				}
 				continue
 			}
-			advance(p)
+			skip(p)
 		} else {
 			break
 		}
-		if peek(p).kind == .LParen {
+		if peek_kind(p) == .LParen {
 			depth := 0
-			for peek(p).kind != .EOF {
+			for peek_kind(p) != .EOF {
 				tok := advance(p)
 				if tok.kind == .LParen { depth += 1 }
 				if tok.kind == .RParen {
@@ -5458,19 +5492,19 @@ parse_struct_directives :: proc(p: ^Parser, file: ^source.File) -> (raw_union: b
 
 @(private)
 parse_union_directives :: proc(p: ^Parser, file: ^source.File) -> (no_nil, shared_nil: bool) {
-	for peek(p).kind == .Hash {
-		advance(p)
-		if peek(p).kind == .Ident {
+	for peek_kind(p) == .Hash {
+		skip(p)
+		if peek_kind(p) == .Ident {
 			name := text_of(file, peek(p))
 			if name == "no_nil" { no_nil = true }
 			if name == "shared_nil" { shared_nil = true }
-			advance(p)
+			skip(p)
 		} else {
 			break
 		}
-		if peek(p).kind == .LParen {
+		if peek_kind(p) == .LParen {
 			depth := 0
-			for peek(p).kind != .EOF {
+			for peek_kind(p) != .EOF {
 				tok := advance(p)
 				if tok.kind == .LParen { depth += 1 }
 				if tok.kind == .RParen {
@@ -5585,17 +5619,17 @@ typed_const_scan :: proc(p: ^Parser) -> bool {
 
 @(private)
 parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
-	if peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "panic" {
-		advance(p)
-		advance(p)
-		if _, open_ok := expect(p, .LParen); !open_ok {
+	if peek_kind(p) == .Hash && peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "panic" {
+		skip(p)
+		skip(p)
+		if open_ok := expect_ok(p, .LParen); !open_ok {
 			return nil, false
 		}
 		msg_expr, msg_ok := parse_expr_nested(p, file)
 		if !msg_ok {
 			return nil, false
 		}
-		if _, close_ok := expect(p, .RParen); !close_ok {
+		if close_ok := expect_ok(p, .RParen); !close_ok {
 			ast.destroy_expr(msg_expr)
 			return nil, false
 		}
@@ -5609,18 +5643,18 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	}
 
 
-	if peek(p).kind == .Hash && peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "assert" {
-		advance(p)
-		advance(p)
-		if _, open_ok := expect(p, .LParen); !open_ok {
+	if peek_kind(p) == .Hash && peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "assert" {
+		skip(p)
+		skip(p)
+		if open_ok := expect_ok(p, .LParen); !open_ok {
 			return nil, false
 		}
 		cond_expr, cond_ok := parse_expr_nested(p, file)
 		if !cond_ok {
 			return nil, false
 		}
-		if peek(p).kind == .Comma {
-			advance(p)
+		if peek_kind(p) == .Comma {
+			skip(p)
 			msg_expr, msg_ok := parse_expr_nested(p, file)
 			if !msg_ok {
 				ast.destroy_expr(cond_expr)
@@ -5628,7 +5662,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			}
 			ast.destroy_expr(msg_expr)
 		}
-		if _, close_ok := expect(p, .RParen); !close_ok {
+		if close_ok := expect_ok(p, .RParen); !close_ok {
 			ast.destroy_expr(cond_expr)
 			return nil, false
 		}
@@ -5661,7 +5695,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		saved_failed_pt := p.failed
 		saved_priv_pt := p.pending_private_file
 		ptd, ptd_ok := parse_proc_type_decl(p, file)
-		is_alias_pt := ptd_ok && peek(p).kind != .LBrace && peek(p).kind != .Minus && peek(p).kind != .Hash && !(peek(p).kind == .Ident && text_of(file, peek(p)) == "where")
+		is_alias_pt := ptd_ok && peek_kind(p) != .LBrace && peek_kind(p) != .Minus && peek_kind(p) != .Hash && !(peek_kind(p) == .Ident && text_of(file, peek(p)) == "where")
 		if is_alias_pt {
 			type_node_pt := alloc_expr(p)
 			type_node_pt.kind = .Int_Literal
@@ -5710,8 +5744,8 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		nt_tc := advance(p)
 		_, _ = expect(p, .Colon)
 		te_tc, te_ok_tc := parse_type_expr(p, file)
-		if te_ok_tc && peek(p).kind == .Colon {
-			advance(p)
+		if te_ok_tc && peek_kind(p) == .Colon {
+			skip(p)
 			val_tc, val_ok_tc := parse_expr_nested(p, file)
 			if !val_ok_tc { return nil, false }
 			cd_tc := ast.Const_Decl{name = text_of(file, nt_tc), name_pos = nt_tc.pos, pos = nt_tc.pos, expr = val_tc, type_expr = te_tc, when_cond = p.cur_when_cond, when_neg = p.cur_when_neg, private_file = p.pending_private_file}
@@ -5839,15 +5873,15 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		return marker_cd, true
 	}
 
-	if tok.kind == .Ident && text_of(file, tok) == "foreign" && (peek_next(p).kind == .LBrace || (peek_next(p).kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 2].kind == .LBrace)) {
-		advance(p)
-		if peek(p).kind == .Ident {
-			advance(p)
+	if tok.kind == .Ident && text_of(file, tok) == "foreign" && (peek_next_kind(p) == .LBrace || (peek_next_kind(p) == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 2].kind == .LBrace)) {
+		skip(p)
+		if peek_kind(p) == .Ident {
+			skip(p)
 		}
-		if _, fo_ok := expect(p, .LBrace); !fo_ok {
+		if fo_ok := expect_ok(p, .LBrace); !fo_ok {
 			return nil, false
 		}
-		for peek(p).kind != .RBrace && peek(p).kind != .EOF {
+		for peek_kind(p) != .RBrace && peek_kind(p) != .EOF {
 			handled, entry_ok := parse_one_foreign_entry(p, file, &p.nested_procs, &p.nested_globals)
 			if !entry_ok {
 				return nil, false
@@ -5856,7 +5890,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 				break
 			}
 		}
-		if _, close_ok := expect(p, .RBrace); !close_ok {
+		if close_ok := expect_ok(p, .RBrace); !close_ok {
 			return nil, false
 		}
 		return new_stmt(p, .Block, tok.pos), true
@@ -5897,7 +5931,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 
 	#partial switch tok.kind {
 	case .Kw_Return:
-		advance(p)
+		skip(p)
 		s := new_stmt(p, .Return, tok.pos)
 		next := peek(p)
 		has_value := next.kind != .RBrace && next.kind != .Semicolon && next.kind != .EOF && next.line == tok.line
@@ -5916,37 +5950,37 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		return s, true
 
 	case .Kw_If:
-		advance(p)
+		skip(p)
 		return parse_if_rest(p, file, tok.pos)
 
 	case .Kw_When:
-		advance(p)
+		skip(p)
 		return parse_when_rest(p, file, tok.pos)
 
 	case .Kw_For:
-		advance(p)
+		skip(p)
 		return parse_for_rest(p, file, tok.pos)
 
 	case .Kw_Switch:
-		advance(p)
+		skip(p)
 		return parse_switch_rest(p, file, tok.pos)
 
 	case .Kw_Break:
-		advance(p)
+		skip(p)
 		s := new_stmt(p, .Break, tok.pos)
-		if peek(p).kind == .Ident && peek(p).line == tok.line {
+		if peek_kind(p) == .Ident && peek(p).line == tok.line {
 			s.name = text_of(file, advance(p))
 		}
 		return s, true
 
 	case .Kw_Fallthrough:
-		advance(p)
+		skip(p)
 		return new_stmt(p, .Fallthrough, tok.pos), true
 
 	case .Kw_Continue:
-		advance(p)
+		skip(p)
 		s := new_stmt(p, .Continue, tok.pos)
-		if peek(p).kind == .Ident && peek(p).line == tok.line {
+		if peek_kind(p) == .Ident && peek(p).line == tok.line {
 			s.name = text_of(file, advance(p))
 		}
 		return s, true
@@ -5956,7 +5990,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			fail(p, tok, "'using' has been disallowed as it is considered bad practice to use as a statement/procedure parameter outside of immediate refactoring")
 			return nil, false
 		}
-		advance(p)
+		skip(p)
 		s := new_stmt(p, .Using, tok.pos)
 		expr, expr_ok := parse_expr_nested(p, file)
 		if !expr_ok {
@@ -5966,9 +6000,9 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		return s, true
 
 	case .Kw_Defer:
-		advance(p)
+		skip(p)
 		s := new_stmt(p, .Defer, tok.pos)
-		if peek(p).kind == .LBrace {
+		if peek_kind(p) == .LBrace {
 			body, _, body_ok := parse_block(p, file)
 			if !body_ok {
 				return nil, false
@@ -6021,11 +6055,11 @@ parse_comma_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, b
 			return nil, false
 		}
 		append(&exprs, expr)
-		if peek(p).kind == .Comma {
-			advance(p)
+		if peek_kind(p) == .Comma {
+			skip(p)
 			// Trailing comma before a terminator (e.g. `return x, }` in a
 			// when-branch) ends the list.
-			nk := peek(p).kind
+			nk := peek_kind(p)
 			if nk == .RBrace || nk == .Semicolon || nk == .EOF || nk == .RParen || nk == .RBracket {
 				break
 			}
@@ -6041,8 +6075,8 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	name_toks := make([dynamic]lexer.Token, 0, 2)
 	first_tok := advance(p)
 	append(&name_toks, first_tok)
-	for peek(p).kind == .Comma && peek_next(p).kind == .Ident {
-		advance(p)
+	for peek_kind(p) == .Comma && peek_next_kind(p) == .Ident {
+		skip(p)
 		append(&name_toks, advance(p))
 	}
 	s := new_stmt(p, .Var_Decl, first_tok.pos)
@@ -6065,13 +6099,13 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	}
 
 	has_initializer := true
-	#partial switch peek(p).kind {
+	#partial switch peek_kind(p) {
 	case .Colon_Equals:
-		advance(p)
+		skip(p)
 	case .Colon:
-		advance(p)
-		if peek(p).kind == .Assign {
-			advance(p)
+		skip(p)
+		if peek_kind(p) == .Assign {
+			skip(p)
 		} else {
 			te, te_ok := parse_type_expr(p, file)
 			if !te_ok {
@@ -6082,9 +6116,8 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		}
 		// Typed declarations may omit `= expr`; the local is then
 		// zero-initialized. Leave the next statement/line terminator alone.
-		if s.type_expr != nil && (peek(p).kind == .Assign || peek(p).kind == .Colon) {
-			advance(p)
-
+		if s.type_expr != nil && (peek_kind(p) == .Assign || peek_kind(p) == .Colon) {
+			skip(p)
 		} else if s.type_expr != nil {
 			has_initializer = false
 		}
@@ -6130,11 +6163,11 @@ parse_assign_or_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool
 		return nil, false
 	}
 
-	if peek(p).kind == .Comma {
+	if peek_kind(p) == .Comma {
 		lhs_list := make([dynamic]^ast.Expr, 0, 2)
 		append(&lhs_list, lhs)
-		for peek(p).kind == .Comma {
-			advance(p)
+		for peek_kind(p) == .Comma {
+			skip(p)
 			next_lhs, next_ok := parse_expr_nested(p, file)
 			if !next_ok {
 				for e in lhs_list {
@@ -6235,7 +6268,7 @@ parse_if_rest :: proc(p: ^Parser, file: ^source.File, if_pos: int) -> (^ast.Stmt
 		if !init_ok {
 			return nil, false
 		}
-		if _, semi_ok := expect(p, .Semicolon); !semi_ok {
+		if semi_ok := expect_ok(p, .Semicolon); !semi_ok {
 			return nil, false
 		}
 	}
@@ -6251,9 +6284,9 @@ parse_if_rest :: proc(p: ^Parser, file: ^source.File, if_pos: int) -> (^ast.Stmt
 	}
 	s.body = body
 
-	if peek(p).kind == .Kw_Else {
-		advance(p)
-		if peek(p).kind == .Kw_If {
+	if peek_kind(p) == .Kw_Else {
+		skip(p)
+		if peek_kind(p) == .Kw_If {
 			else_if_tok := advance(p)
 			nested, nested_ok := parse_if_rest(p, file, else_if_tok.pos)
 			if !nested_ok {
@@ -6292,9 +6325,9 @@ parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.
 		return nil, false
 	}
 	s.body = body
-	if peek(p).kind == .Kw_Else {
-		advance(p)
-		if peek(p).kind == .Kw_When {
+	if peek_kind(p) == .Kw_Else {
+		skip(p)
+		if peek_kind(p) == .Kw_When {
 			else_when_tok := advance(p)
 			p.cur_when_cond = cond
 			p.cur_when_neg = true
@@ -6356,15 +6389,15 @@ for_header_has_semicolon :: proc(p: ^Parser) -> bool {
 @(private)
 parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^ast.Stmt, bool) {
 	s := new_stmt(p, .Switch, switch_pos)
-	if peek(p).kind == .Amp && peek_next(p).kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 2].kind == .Kw_In {
-		advance(p)
+	if peek_kind(p) == .Amp && peek_next_kind(p) == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 2].kind == .Kw_In {
+		skip(p)
 		var_tok := advance(p)
 		advance(p) // in
 		s.iter_ref = true
 		s.switch_var = text_of(file, var_tok)
 		s.switch_var_pos = var_tok.pos
 	}
-	if peek(p).kind == .Ident && peek_next(p).kind == .Kw_In {
+	if peek_kind(p) == .Ident && peek_next_kind(p) == .Kw_In {
 		var_tok := advance(p)
 		advance(p) // in
 		s.switch_var = text_of(file, var_tok)
@@ -6377,30 +6410,30 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 		if !init_ok {
 			return nil, false
 		}
-		if _, semi_ok := expect(p, .Semicolon); !semi_ok {
+		if semi_ok := expect_ok(p, .Semicolon); !semi_ok {
 			return nil, false
 		}
 	}
-	if peek(p).kind != .LBrace {
+	if peek_kind(p) != .LBrace {
 		tag, tag_ok := parse_condition(p, file)
 		if !tag_ok {
 			return nil, false
 		}
 		s.expr = tag
 	}
-	if _, open_ok := expect(p, .LBrace); !open_ok {
+	if open_ok := expect_ok(p, .LBrace); !open_ok {
 		return nil, false
 	}
 
 	cases := make([dynamic]ast.Switch_Case, 0, 4)
-	for peek(p).kind != .RBrace {
-		if peek(p).kind == .EOF {
+	for peek_kind(p) != .RBrace {
+		if peek_kind(p) == .EOF {
 			fail(p, peek(p), "unterminated switch; expected '}'")
 			s.cases = cases[:]
 			return nil, false
 		}
-		if peek(p).kind == .Semicolon {
-			advance(p)
+		if peek_kind(p) == .Semicolon {
+			skip(p)
 			continue
 		}
 		case_tok := peek(p)
@@ -6409,25 +6442,24 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 			s.cases = cases[:]
 			return nil, false
 		}
-		advance(p)
-
+		skip(p)
 		values: []^ast.Expr = nil
-		is_default := peek(p).kind == .Colon
+		is_default := peek_kind(p) == .Colon
 		if !is_default {
 			is_type_values := s.switch_var != "" || (s.expr != nil && s.expr.kind == .Type_Assert && s.expr.type_switch)
 			if is_type_values {
 				list := make([dynamic]^ast.Expr, 0, 2)
 				list_ok := true
 				for {
-					if peek(p).kind == .Kw_Nil {
+					if peek_kind(p) == .Kw_Nil {
 						nil_tok := advance(p)
 						nil_node := alloc_expr(p)
 												nil_node.kind = .Nil_Literal
 						nil_node.pos = nil_tok.pos
 						append(&list, nil_node)
-						if peek(p).kind == .Comma {
-							advance(p)
-							if peek(p).kind == .Colon {
+						if peek_kind(p) == .Comma {
+							skip(p)
+							if peek_kind(p) == .Colon {
 								break
 							}
 							continue
@@ -6444,9 +6476,9 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 					type_node.pos = te.pos
 					type_node.type_expr = te
 					append(&list, type_node)
-					if peek(p).kind == .Comma {
-						advance(p)
-						if peek(p).kind == .Colon {
+					if peek_kind(p) == .Comma {
+						skip(p)
+						if peek_kind(p) == .Colon {
 							break
 						}
 						continue
@@ -6471,13 +6503,13 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 						list_ok = false
 						break
 					}
-					if peek(p).kind == .Dot_Dot {
-						advance(p)
+					if peek_kind(p) == .Dot_Dot {
+						skip(p)
 						inclusive := false
-						if peek(p).kind == .Lt {
-							advance(p)
-						} else if peek(p).kind == .Assign {
-							advance(p)
+						if peek_kind(p) == .Lt {
+							skip(p)
+						} else if peek_kind(p) == .Assign {
+							skip(p)
 							inclusive = true
 						} else {
 							fail(p, peek(p), "expected '..<' or '..=' in switch case range")
@@ -6501,9 +6533,9 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 					} else {
 						append(&list, lo_expr)
 					}
-					if peek(p).kind == .Comma {
-						advance(p)
-						if peek(p).kind == .Colon {
+					if peek_kind(p) == .Comma {
+						skip(p)
+						if peek_kind(p) == .Colon {
 							break
 						}
 						continue
@@ -6521,7 +6553,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 				values = list[:]
 			}
 		}
-		if _, colon_ok := expect(p, .Colon); !colon_ok {
+		if colon_ok := expect_ok(p, .Colon); !colon_ok {
 			for v in values {
 				ast.destroy_expr(v)
 			}
@@ -6532,14 +6564,14 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 
 		body := make([dynamic]^ast.Stmt, 0, 4)
 		body_ok := true
-		for peek(p).kind != .Kw_Case && peek(p).kind != .RBrace {
-			if peek(p).kind == .EOF {
+		for peek_kind(p) != .Kw_Case && peek_kind(p) != .RBrace {
+			if peek_kind(p) == .EOF {
 				fail(p, peek(p), "unterminated switch case; expected '}'")
 				body_ok = false
 				break
 			}
-			if peek(p).kind == .Semicolon {
-				advance(p)
+			if peek_kind(p) == .Semicolon {
+				skip(p)
 				continue
 			}
 			stmt, stmt_ok := parse_stmt(p, file)
@@ -6567,7 +6599,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 		s.cases = cases[:]
 	}
 
-	if _, close_ok := expect(p, .RBrace); !close_ok {
+	if close_ok := expect_ok(p, .RBrace); !close_ok {
 		s.cases = cases[:]
 		return nil, false
 	}
@@ -6600,7 +6632,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 	s := new_stmt(p, .For, for_pos)
 
 	// Infinite loop: for { ... }
-	if peek(p).kind == .LBrace {
+	if peek_kind(p) == .LBrace {
 		body, _, body_ok := parse_block(p, file)
 		if !body_ok {
 			return nil, false
@@ -6648,7 +6680,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				if !init_fi_ok {
 					return nil, false
 				}
-				if _, semi_fi_ok := expect(p, .Semicolon); !semi_fi_ok {
+				if semi_fi_ok := expect_ok(p, .Semicolon); !semi_fi_ok {
 					return nil, false
 				}
 				init_for_iter = init_fi
@@ -6656,19 +6688,19 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 		}
 	}
 	iter_ref := false
-	if peek(p).kind == .Amp && peek_next(p).kind == .Ident {
-		advance(p)
+	if peek_kind(p) == .Amp && peek_next_kind(p) == .Ident {
+		skip(p)
 		iter_ref = true
 	}
-	if peek(p).kind == .Ident {
+	if peek_kind(p) == .Ident {
 		iter_form := 0 // 1 = `v in`, 2 = `v, i in`
-		if peek_next(p).kind == .Kw_In {
+		if peek_next_kind(p) == .Kw_In {
 			iter_form = 1
-		} else if peek_next(p).kind == .Comma && p.at + 3 < len(p.tokens) &&
+		} else if peek_next_kind(p) == .Comma && p.at + 3 < len(p.tokens) &&
 			p.tokens[p.at + 2].kind == .Ident &&
 			p.tokens[p.at + 3].kind == .Kw_In {
 			iter_form = 2
-		} else if peek_next(p).kind == .Comma && p.at + 4 < len(p.tokens) &&
+		} else if peek_next_kind(p) == .Comma && p.at + 4 < len(p.tokens) &&
 			p.tokens[p.at + 2].kind == .Amp &&
 			p.tokens[p.at + 3].kind == .Ident &&
 			p.tokens[p.at + 4].kind == .Kw_In {
@@ -6681,8 +6713,8 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 			iter_ref2 := false
 			if iter_form == 2 {
 				advance(p) // ','
-				if peek(p).kind == .Amp {
-					advance(p)
+				if peek_kind(p) == .Amp {
+					skip(p)
 					iter_ref2 = true
 				}
 				second_tok = advance(p)
@@ -6693,18 +6725,18 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				return nil, false
 			}
 
-			if peek(p).kind == .Dot_Dot {
+			if peek_kind(p) == .Dot_Dot {
 				if iter_form == 2 {
 					fail(p, peek(p), "range loop supports a single loop variable")
 					ast.destroy_expr(iter_expr)
 					return nil, false
 				}
-				advance(p)
+				skip(p)
 				inclusive := false
-				if peek(p).kind == .Lt {
-					advance(p)
-				} else if peek(p).kind == .Assign {
-					advance(p)
+				if peek_kind(p) == .Lt {
+					skip(p)
+				} else if peek_kind(p) == .Assign {
+					skip(p)
 					inclusive = true
 				} else {
 					fail(p, peek(p), "expected '..<' or '..=' in range loop")
@@ -6779,7 +6811,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				return block, true
 			}
 
-			if peek(p).kind != .LBrace {
+			if peek_kind(p) != .LBrace {
 				fail(p, peek(p), "expected '..<', '..=', or '{' after loop expression")
 				ast.destroy_expr(iter_expr)
 				return nil, false
@@ -6820,7 +6852,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 
 	// C-style header: for init; cond; post { ... }
 	if for_header_has_semicolon(p) {
-		if peek(p).kind != .Semicolon {
+		if peek_kind(p) != .Semicolon {
 			init_stmt: ^ast.Stmt
 			init_ok: bool
 			if is_local_decl_start(p) {
@@ -6833,20 +6865,20 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 			}
 			s.init = init_stmt
 		}
-		if _, semi_ok := expect(p, .Semicolon); !semi_ok {
+		if semi_ok := expect_ok(p, .Semicolon); !semi_ok {
 			return nil, false
 		}
-		if peek(p).kind != .Semicolon {
+		if peek_kind(p) != .Semicolon {
 			cond, cond_ok := parse_condition(p, file)
 			if !cond_ok {
 				return nil, false
 			}
 			s.cond = cond
 		}
-		if _, semi_ok := expect(p, .Semicolon); !semi_ok {
+		if semi_ok := expect_ok(p, .Semicolon); !semi_ok {
 			return nil, false
 		}
-		if peek(p).kind != .LBrace {
+		if peek_kind(p) != .LBrace {
 			saved_suppress := p.suppress_struct_literal
 			p.suppress_struct_literal = true
 			post, post_ok := parse_assign_or_expr(p, file)
@@ -6908,14 +6940,20 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 		return nil, false
 	}
 
+	tok: lexer.Token
 	for {
-		tok := peek(p)
+		tok = peek(p)
+		#partial switch tok.kind {
+		case .RParen, .Comma, .RBrace, .Semicolon, .Colon, .LBrace, .EOF:
+			// Fast reject of the most common expression terminators without
+			// paying the is_binary_op call (nothing is inlined by odinc).
+			return left, true
+		}
 		op, prec, is_bin := is_binary_op(tok.kind)
 		if !is_bin || prec < min_prec {
 			break
 		}
-		advance(p)
-
+		skip(p)
 		right, right_ok := parse_binary(p, file, prec + 1)
 		if !right_ok {
 			ast.destroy_expr(left)
@@ -6930,13 +6968,13 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 		node.right = right
 		left = node
 	}
-	if min_prec == 1 && peek(p).kind == .Kw_When && p.at > 0 && peek(p).line == p.tokens[p.at - 1].line {
+	if min_prec == 1 && tok.kind == .Kw_When && p.at > 0 && p.tokens[p.at].line == p.tokens[p.at - 1].line {
 		when_tok := advance(p)
 		cond_expr, cond_ok := parse_condition(p, file)
 		if !cond_ok {
 			return nil, false
 		}
-		if _, else_ok := expect(p, .Kw_Else); !else_ok {
+		if else_ok := expect_ok(p, .Kw_Else); !else_ok {
 			ast.destroy_expr(cond_expr)
 			return nil, false
 		}
@@ -6954,13 +6992,13 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 		return node, true
 	}
 
-	if min_prec == 1 && peek(p).kind == .Kw_If && p.at > 0 && peek(p).line == p.tokens[p.at - 1].line {
+	if min_prec == 1 && tok.kind == .Kw_If && p.at > 0 && p.tokens[p.at].line == p.tokens[p.at - 1].line {
 		if_tok := advance(p)
 		cond_expr, cond_ok := parse_condition(p, file)
 		if !cond_ok {
 			return nil, false
 		}
-		if _, else_ok := expect(p, .Kw_Else); !else_ok {
+		if else_ok := expect_ok(p, .Kw_Else); !else_ok {
 			ast.destroy_expr(cond_expr)
 			return nil, false
 		}
@@ -6978,13 +7016,13 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 		return node, true
 	}
 
-	if min_prec == 1 && peek(p).kind == .Question {
+	if min_prec == 1 && tok.kind == .Question {
 		q_tok := advance(p)
 		then_expr, then_ok := parse_expr(p, file)
 		if !then_ok {
 			return nil, false
 		}
-		if _, colon_ok := expect(p, .Colon); !colon_ok {
+		if colon_ok := expect_ok(p, .Colon); !colon_ok {
 			ast.destroy_expr(then_expr)
 			return nil, false
 		}
@@ -7009,9 +7047,9 @@ parse_binary :: proc(p: ^Parser, file: ^source.File, min_prec: int) -> (^ast.Exp
 parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	tok := peek(p)
 	if tok.kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus {
-		advance(p)
-		advance(p)
-		advance(p)
+		skip(p)
+		skip(p)
+		skip(p)
 		node := alloc_expr(p)
 				node.kind = .Uninitialized
 		node.pos = tok.pos
@@ -7019,7 +7057,7 @@ parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bo
 	}
 
 	if tok.kind == .Minus || tok.kind == .Bang || tok.kind == .Tilde || tok.kind == .Amp {
-		advance(p)
+		skip(p)
 		operand, operand_ok := parse_unary_no_postfix(p, file)
 		if !operand_ok {
 			return nil, false
@@ -7056,9 +7094,9 @@ parse_unary_no_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bo
 parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	tok := peek(p)
 	if tok.kind == .Minus && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Minus && p.tokens[p.at + 2].kind == .Minus {
-		advance(p)
-		advance(p)
-		advance(p)
+		skip(p)
+		skip(p)
+		skip(p)
 		node := alloc_expr(p)
 				node.kind = .Uninitialized
 		node.pos = tok.pos
@@ -7066,11 +7104,11 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	}
 
 	if tok.kind == .Plus {
-		advance(p)
+		skip(p)
 		return parse_unary(p, file)
 	}
 	if tok.kind == .Minus || tok.kind == .Bang {
-		advance(p)
+		skip(p)
 		operand, operand_ok := parse_unary(p, file)
 		if !operand_ok {
 			return nil, false
@@ -7090,7 +7128,7 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 	}
 	if tok.kind == .Tilde {
-		advance(p)
+		skip(p)
 		operand, operand_ok := parse_unary(p, file)
 		if !operand_ok {
 			return nil, false
@@ -7103,7 +7141,7 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 	}
 	if tok.kind == .Amp {
-		advance(p)
+		skip(p)
 		operand, operand_ok := parse_unary(p, file)
 		if !operand_ok {
 			return nil, false
@@ -7119,13 +7157,13 @@ parse_unary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 @(private)
 parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: bool, is_transmute: bool) -> ([]^ast.Expr, []string, bool) {
-	if _, open_ok := expect(p, .LParen); !open_ok {
+	if open_ok := expect_ok(p, .LParen); !open_ok {
 		return nil, nil, false
 	}
 	args := make([dynamic]^ast.Expr, 0, 2)
 	names := make([dynamic]string, 0, 2)
-	if peek(p).kind != .RParen {
-		first_kind := peek(p).kind
+	if peek_kind(p) != .RParen {
+		first_kind := peek_kind(p)
 		if first_kind == .Ident || first_kind == .Caret || first_kind == .LBracket || first_kind == .Kw_Proc || first_kind == .Hash {
 			saved_at := p.at
 			saved_failed := p.failed
@@ -7133,7 +7171,7 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 			te, te_ok := parse_type_expr(p, file)
 			looks_like_expr := false
 			if te_ok {
-				#partial switch peek(p).kind {
+				#partial switch peek_kind(p) {
 				case .LBracket, .LParen, .Dot, .LBrace, .Caret, .Amp, .Minus, .Bang, .Tilde:
 					looks_like_expr = true
 				}
@@ -7175,13 +7213,13 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 		}
 		// Parse any remaining comma-separated expression arguments. Semantic
 		// checking reports arity errors for intrinsics.
-		for peek(p).kind == .Comma {
-			advance(p)
-			if peek(p).kind == .RParen {
+		for peek_kind(p) == .Comma {
+			skip(p)
+			if peek_kind(p) == .RParen {
 				break
 			}
 			arg_name2: string = ""
-			if peek(p).kind == .Ident && peek_next(p).kind == .Assign {
+			if peek_kind(p) == .Ident && peek_next_kind(p) == .Assign {
 				arg_name2 = text_of(file, advance(p))
 				advance(p) // '='
 			}
@@ -7197,7 +7235,7 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 			append(&args, arg)
 			append(&names, arg_name2)
 		}
-		if is_transmute && len(args) == 1 && peek(p).kind == .RParen {
+		if is_transmute && len(args) == 1 && peek_kind(p) == .RParen {
 			advance(p) // ')' after the type: transmute(T)operand form
 			operand, operand_ok := parse_unary(p, file)
 			if !operand_ok {
@@ -7213,7 +7251,7 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 			return args[:], names[:], true
 		}
 	}
-	if _, close_ok := expect(p, .RParen); !close_ok {
+	if close_ok := expect_ok(p, .RParen); !close_ok {
 		for a in args {
 			ast.destroy_expr(a)
 		}
@@ -7226,15 +7264,15 @@ parse_intrinsic_call_args :: proc(p: ^Parser, file: ^source.File, is_offset: boo
 
 @(private)
 parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []string, bool) {
-	if _, open_ok := expect(p, .LParen); !open_ok {
+	if open_ok := expect_ok(p, .LParen); !open_ok {
 		return nil, nil, false
 	}
 	args := make([dynamic]^ast.Expr, 0, 4)
 	names := make([dynamic]string, 0, 4)
-	if peek(p).kind != .RParen {
+	if peek_kind(p) != .RParen {
 		for {
 			arg_name: string = ""
-			if peek(p).kind == .Dot_Dot {
+			if peek_kind(p) == .Dot_Dot {
 				dot_tok := advance(p)
 				spread_inner, spread_ok := parse_expr_nested(p, file)
 				if !spread_ok {
@@ -7251,16 +7289,16 @@ parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []strin
 				spread_node.left = spread_inner
 				append(&args, spread_node)
 				append(&names, arg_name)
-				if peek(p).kind == .Comma {
-					advance(p)
-					if peek(p).kind == .RParen {
+				if peek_kind(p) == .Comma {
+					skip(p)
+					if peek_kind(p) == .RParen {
 						break
 					}
 					continue
 				}
 				break
 			}
-			if peek(p).kind == .Ident && peek_next(p).kind == .Assign {
+			if peek_kind(p) == .Ident && peek_next_kind(p) == .Assign {
 				arg_name = text_of(file, advance(p))
 				advance(p) // '='
 			}
@@ -7276,9 +7314,9 @@ parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []strin
 			append(&args, arg)
 			append(&names, arg_name)
 
-			if peek(p).kind == .Comma {
-				advance(p)
-				if peek(p).kind == .RParen {
+			if peek_kind(p) == .Comma {
+				skip(p)
+				if peek_kind(p) == .RParen {
 					break
 				}
 				continue
@@ -7286,7 +7324,7 @@ parse_call_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []strin
 			break
 		}
 	}
-	if _, close_ok := expect(p, .RParen); !close_ok {
+	if close_ok := expect_ok(p, .RParen); !close_ok {
 		for a in args {
 			ast.destroy_expr(a)
 		}
@@ -7333,8 +7371,6 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 	}
 	for {
 		tok := peek(p)
-		if tok.kind == .LParen {
-		}
 		if p.at > 0 && tok.line != p.tokens[p.at - 1].line {
 			break
 		}
@@ -7378,7 +7414,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			continue
 		}
 		if tok.kind == .Caret {
-			advance(p)
+			skip(p)
 			node := alloc_expr(p)
 						node.kind = .Deref
 			node.pos = tok.pos
@@ -7387,7 +7423,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			continue
 		}
 		if tok.kind == .Ident && text_of(file, tok) == "or_return" {
-			advance(p)
+			skip(p)
 			node := alloc_expr(p)
 						node.kind = .Or_Return
 			node.pos = tok.pos
@@ -7396,12 +7432,12 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			continue
 		}
 		if tok.kind == .Ident && text_of(file, tok) == "or_break" {
-			advance(p)
+			skip(p)
 			node := alloc_expr(p)
 						node.kind = .Or_Break
 			node.pos = tok.pos
 			node.left = base
-			if peek(p).kind == .Ident {
+			if peek_kind(p) == .Ident {
 				if peek(p).line == tok.line {
 					node.name = text_of(file, advance(p))
 				}
@@ -7410,12 +7446,12 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			continue
 		}
 		if tok.kind == .Ident && text_of(file, tok) == "or_continue" {
-			advance(p)
+			skip(p)
 			node := alloc_expr(p)
 						node.kind = .Or_Continue
 			node.pos = tok.pos
 			node.left = base
-			if peek(p).kind == .Ident {
+			if peek_kind(p) == .Ident {
 				if peek(p).line == tok.line {
 					node.name = text_of(file, advance(p))
 				}
@@ -7424,7 +7460,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			continue
 		}
 		if tok.kind == .Ident && text_of(file, tok) == "or_else" {
-			advance(p)
+			skip(p)
 			fallback, fallback_ok := parse_unary(p, file)
 			if !fallback_ok {
 				ast.destroy_expr(base)
@@ -7439,7 +7475,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			continue
 		}
 		if tok.kind == .Arrow {
-			advance(p)
+			skip(p)
 			field_tok2, field_ok2 := expect(p, .Ident)
 			if !field_ok2 {
 				ast.destroy_expr(base)
@@ -7450,7 +7486,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.pos = tok.pos
 			node.name = text_of(file, field_tok2)
 			node.left = base
-			if peek(p).kind == .LParen {
+			if peek_kind(p) == .LParen {
 				cargs, cnames, cargs_ok := parse_call_args(p, file)
 				if !cargs_ok {
 					ast.destroy_expr(base)
@@ -7475,9 +7511,9 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			continue
 		}
 		if tok.kind == .Dot {
-			advance(p)
-			if peek(p).kind == .Question {
-				advance(p)
+			skip(p)
+			if peek_kind(p) == .Question {
+				skip(p)
 				node := alloc_expr(p)
 								node.kind = .Type_Assert
 				node.pos = tok.pos
@@ -7485,11 +7521,11 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				base = node
 				continue
 			}
-			if peek(p).kind == .LParen {
-				advance(p)
-				if peek(p).kind == .Ident && text_of(file, peek(p)) == "type" && peek_next(p).kind == .RParen {
-					advance(p)
-					advance(p)
+			if peek_kind(p) == .LParen {
+				skip(p)
+				if peek_kind(p) == .Ident && text_of(file, peek(p)) == "type" && peek_next_kind(p) == .RParen {
+					skip(p)
+					skip(p)
 					node := alloc_expr(p)
 										node.kind = .Type_Assert
 					node.pos = tok.pos
@@ -7503,7 +7539,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 					ast.destroy_expr(base)
 					return nil, false
 				}
-				if _, close_ok := expect(p, .RParen); !close_ok {
+				if close_ok := expect_ok(p, .RParen); !close_ok {
 					ast.destroy_expr(base)
 					return nil, false
 				}
@@ -7517,10 +7553,10 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			}
 			field_tok: lexer.Token
 			field_ok := false
-			if peek(p).kind == .Ident {
+			if peek_kind(p) == .Ident {
 				field_tok, field_ok = expect(p, .Ident)
 			} else {
-				#partial switch peek(p).kind {
+				#partial switch peek_kind(p) {
 				case .Kw_Proc, .Kw_Struct, .Kw_Enum, .Kw_Union, .Kw_In, .Kw_For, .Kw_If, .Kw_Else, .Kw_Return, .Kw_Break, .Kw_Continue, .Kw_Using, .Kw_When, .Kw_Switch, .Kw_Case, .Kw_Defer, .Kw_Distinct:
 					field_tok = advance(p)
 					field_ok = true
@@ -7584,24 +7620,24 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			continue
 		}
 		if tok.kind == .LBracket {
-			advance(p)
+			skip(p)
 			low: ^ast.Expr = nil
 			high: ^ast.Expr = nil
-			if peek(p).kind != .Colon {
+			if peek_kind(p) != .Colon {
 				first, first_ok := parse_expr_nested(p, file)
 				if !first_ok {
 					ast.destroy_expr(base)
 					return nil, false
 				}
-				if peek(p).kind == .Comma {
-						advance(p)
+				if peek_kind(p) == .Comma {
+						skip(p)
 						second_idx, second_ok := parse_expr_nested(p, file)
 						if !second_ok {
 							ast.destroy_expr(base)
 							ast.destroy_expr(first)
 							return nil, false
 						}
-						if _, close_ok := expect(p, .RBracket); !close_ok {
+						if close_ok := expect_ok(p, .RBracket); !close_ok {
 							ast.destroy_expr(base)
 							ast.destroy_expr(first)
 							ast.destroy_expr(second_idx)
@@ -7617,8 +7653,8 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 						base = node
 						continue
 					}
-				if peek(p).kind != .Colon {
-					if _, close_ok := expect(p, .RBracket); !close_ok {
+				if peek_kind(p) != .Colon {
+					if close_ok := expect_ok(p, .RBracket); !close_ok {
 						ast.destroy_expr(base)
 						ast.destroy_expr(first)
 						return nil, false
@@ -7633,12 +7669,12 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				}
 				low = first
 			}
-			if _, colon_ok := expect(p, .Colon); !colon_ok {
+			if colon_ok := expect_ok(p, .Colon); !colon_ok {
 				ast.destroy_expr(base)
 				ast.destroy_expr(low)
 				return nil, false
 			}
-			if peek(p).kind != .RBracket {
+			if peek_kind(p) != .RBracket {
 				high_expr, high_ok := parse_expr_nested(p, file)
 				if !high_ok {
 					ast.destroy_expr(base)
@@ -7647,7 +7683,7 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				}
 				high = high_expr
 			}
-			if _, close_ok := expect(p, .RBracket); !close_ok {
+			if close_ok := expect_ok(p, .RBracket); !close_ok {
 				ast.destroy_expr(base)
 				ast.destroy_expr(low)
 				ast.destroy_expr(high)
@@ -7684,7 +7720,7 @@ cleanup_struct_literal_fields :: proc(args: ^[dynamic]^ast.Expr, arg_names: ^[dy
 
 @(private)
 parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []string, []^ast.Expr, bool) {
-	if _, lb_ok := expect(p, .LBrace); !lb_ok {
+	if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 		return nil, nil, nil, false
 	}
 	args := make([dynamic]^ast.Expr, 0, 4)
@@ -7693,10 +7729,10 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 	keyed_seen := false
 	positional_seen := false
 	has_expr_key := false
-	if peek(p).kind != .RBrace {
+	if peek_kind(p) != .RBrace {
 		for {
 			entry_tok := peek(p)
-			if entry_tok.kind == .Ident && peek_next(p).kind == .Assign {
+			if entry_tok.kind == .Ident && peek_next_kind(p) == .Assign {
 				if positional_seen {
 					fail(p, entry_tok, "cannot mix keyed and positional fields in struct literal")
 					cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
@@ -7719,7 +7755,7 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 					cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
 					return nil, nil, nil, false
 				}
-				if peek(p).kind == .Assign {
+				if peek_kind(p) == .Assign {
 					if positional_seen {
 						fail(p, peek(p), "cannot mix keyed and positional fields in struct literal")
 						ast.destroy_expr(first)
@@ -7751,9 +7787,9 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 					append(&key_exprs, nil)
 				}
 			}
-			if peek(p).kind == .Comma {
-				advance(p)
-				if peek(p).kind == .RBrace {
+			if peek_kind(p) == .Comma {
+				skip(p)
+				if peek_kind(p) == .RBrace {
 					break
 				}
 				continue
@@ -7761,7 +7797,7 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 			break
 		}
 	}
-	if _, rb_ok := expect(p, .RBrace); !rb_ok {
+	if rb_ok := expect_ok(p, .RBrace); !rb_ok {
 		cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
 		return nil, nil, nil, false
 	}
@@ -7779,7 +7815,7 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 
 @(private)
 parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []^ast.Expr, bool, bool) {
-	if _, lb_ok := expect(p, .LBrace); !lb_ok {
+	if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 		return nil, nil, false, false
 	}
 	args := make([dynamic]^ast.Expr, 0, 8)
@@ -7801,15 +7837,15 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 		delete(args2^)
 		delete(keys2^)
 	}
-	if peek(p).kind != .RBrace {
+	if peek_kind(p) != .RBrace {
 		for {
 			first, first_ok := parse_expr_nested(p, file)
 			if !first_ok {
 				fail_cleanup(p, &args, &key_exprs)
 				return nil, nil, false, false
 			}
-			is_range := peek(p).kind == .Dot_Dot
-			if is_range || peek(p).kind == .Assign {
+			is_range := peek_kind(p) == .Dot_Dot
+			if is_range || peek_kind(p) == .Assign {
 				if has_positional {
 					fail(p, peek(p), "mixture of keyed and positional elements in array literal is not allowed")
 					fail_cleanup(p, &args, &key_exprs)
@@ -7823,10 +7859,10 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 				inclusive := false
 				if is_range {
 					advance(p) // ..
-					if peek(p).kind == .Lt {
-						advance(p)
-					} else if peek(p).kind == .Assign {
-						advance(p)
+					if peek_kind(p) == .Lt {
+						skip(p)
+					} else if peek_kind(p) == .Assign {
+						skip(p)
 						inclusive = true
 					} else {
 						fail(p, peek(p), "expected '..<' or '..=' in array literal range")
@@ -7846,7 +7882,7 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 						hi += 1
 					}
 				}
-				if _, assign_ok := expect(p, .Assign); !assign_ok {
+				if assign_ok := expect_ok(p, .Assign); !assign_ok {
 					fail_cleanup(p, &args, &key_exprs)
 					return nil, nil, false, false
 				}
@@ -7924,9 +7960,9 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 				append(&args, first)
 				append(&key_exprs, nil)
 			}
-			if peek(p).kind == .Comma {
-				advance(p)
-				if peek(p).kind == .RBrace {
+			if peek_kind(p) == .Comma {
+				skip(p)
+				if peek_kind(p) == .RBrace {
 					break
 				}
 				continue
@@ -7934,7 +7970,7 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 			break
 		}
 	}
-	if _, rb_ok := expect(p, .RBrace); !rb_ok {
+	if rb_ok := expect_ok(p, .RBrace); !rb_ok {
 		fail_cleanup(p, &args, &key_exprs)
 		return nil, nil, false, false
 	}
@@ -7947,16 +7983,16 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 
 @(private)
 parse_brace_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []string, bool, bool) {
-	if _, lb_ok := expect(p, .LBrace); !lb_ok {
+	if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 		return nil, nil, false, false
 	}
 	args := make([dynamic]^ast.Expr, 0, 4)
 	names := make([dynamic]string, 0, 4)
 	has_keys := false
-	if peek(p).kind != .RBrace {
+	if peek_kind(p) != .RBrace {
 		for {
 			arg_name: string = ""
-			if peek(p).kind == .Ident && peek_next(p).kind == .Assign {
+			if peek_kind(p) == .Ident && peek_next_kind(p) == .Assign {
 				arg_name = text_of(file, advance(p))
 				advance(p) // '='
 				has_keys = true
@@ -7972,9 +8008,9 @@ parse_brace_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 			}
 			append(&args, arg)
 			append(&names, arg_name)
-			if peek(p).kind == .Comma {
-				advance(p)
-				if peek(p).kind == .RBrace {
+			if peek_kind(p) == .Comma {
+				skip(p)
+				if peek_kind(p) == .RBrace {
 					break
 				}
 				continue
@@ -7982,7 +8018,7 @@ parse_brace_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 			break
 		}
 	}
-	if _, rb_ok := expect(p, .RBrace); !rb_ok {
+	if rb_ok := expect_ok(p, .RBrace); !rb_ok {
 		for a in args {
 			ast.destroy_expr(a)
 		}
@@ -7995,11 +8031,11 @@ parse_brace_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 
 @(private)
 parse_brace_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, bool) {
-	if _, lb_ok := expect(p, .LBrace); !lb_ok {
+	if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 		return nil, false
 	}
 	args := make([dynamic]^ast.Expr, 0, 4)
-	if peek(p).kind != .RBrace {
+	if peek_kind(p) != .RBrace {
 		for {
 			arg, arg_ok := parse_expr_nested(p, file)
 			if !arg_ok {
@@ -8010,9 +8046,9 @@ parse_brace_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, b
 				return nil, false
 			}
 			append(&args, arg)
-			if peek(p).kind == .Comma {
-				advance(p)
-				if peek(p).kind == .RBrace {
+			if peek_kind(p) == .Comma {
+				skip(p)
+				if peek_kind(p) == .RBrace {
 					break
 				}
 				continue
@@ -8020,7 +8056,7 @@ parse_brace_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, b
 			break
 		}
 	}
-	if _, rb_ok := expect(p, .RBrace); !rb_ok {
+	if rb_ok := expect_ok(p, .RBrace); !rb_ok {
 		for a in args {
 			ast.destroy_expr(a)
 		}
@@ -8039,7 +8075,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		case .Caret, .LBracket, .Hash, .Kw_Proc, .Kw_Struct, .Kw_Enum, .Kw_Union, .Dollar:
 			is_where_type = true
 		}
-		if tok.kind == .Ident && (text_of(file, tok) == "map" || text_of(file, tok) == "bit_set" || text_of(file, tok) == "matrix") && peek_next(p).kind == .LBracket {
+		if tok.kind == .Ident && (text_of(file, tok) == "map" || text_of(file, tok) == "bit_set" || text_of(file, tok) == "matrix") && peek_next_kind(p) == .LBracket {
 			is_where_type = true
 		}
 		if is_where_type {
@@ -8058,7 +8094,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	#partial switch tok.kind {
 	case .Int_Lit:
-		advance(p)
+		skip(p)
 		node := alloc_expr(p)
 		if tok.imaginary {
 			node.kind = .Imaginary_Literal
@@ -8075,7 +8111,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 
 	case .Float_Lit:
-		advance(p)
+		skip(p)
 		node := alloc_expr(p)
 		if tok.imaginary {
 			node.kind = .Imaginary_Literal
@@ -8092,7 +8128,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 
 	case .Char_Lit:
-		advance(p)
+		skip(p)
 		node := alloc_expr(p)
 		node.kind = .Char_Literal
 		node.pos = tok.pos
@@ -8100,7 +8136,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 
 	case .Kw_True, .Kw_False:
-		advance(p)
+		skip(p)
 		node := alloc_expr(p)
 		node.kind = .Bool_Literal
 		node.pos = tok.pos
@@ -8108,14 +8144,14 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 
 	case .Kw_Nil:
-		advance(p)
+		skip(p)
 		node := alloc_expr(p)
 		node.kind = .Nil_Literal
 		node.pos = tok.pos
 		return node, true
 
 	case .String_Lit:
-		advance(p)
+		skip(p)
 		bytes, bytes_ok := decode_string_literal(p, file, tok)
 		if !bytes_ok {
 			return nil, false
@@ -8127,7 +8163,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		return node, true
 
 	case .Dot:
-		advance(p)
+		skip(p)
 		member_tok, member_ok := expect(p, .Ident)
 		if !member_ok {
 			return nil, false
@@ -8189,7 +8225,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			if !te_s_ok {
 				return nil, false
 			}
-			if peek(p).kind == .LBrace && !p.suppress_struct_literal {
+			if peek_kind(p) == .LBrace && !p.suppress_struct_literal {
 				lit_args, lit_names, lit_keys, lit_ok := parse_struct_literal_fields(p, file)
 				if !lit_ok {
 					return nil, false
@@ -8212,14 +8248,14 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .Ident:
 		name_tok := advance(p)
-		if (text_of(file, name_tok) == "map" || text_of(file, name_tok) == "bit_set" || text_of(file, name_tok) == "matrix") && peek(p).kind == .LBracket {
+		if (text_of(file, name_tok) == "map" || text_of(file, name_tok) == "bit_set" || text_of(file, name_tok) == "matrix") && peek_kind(p) == .LBracket {
 			// Rewind and parse as a type (map/bit_set type used as a value argument).
 			p.at -= 1
 			te, te_ok := parse_type_expr(p, file)
 			if !te_ok {
 				return nil, false
 			}
-			if peek(p).kind == .LBrace && !p.suppress_struct_literal && p.tokens[p.at-1].line == peek(p).line {
+			if peek_kind(p) == .LBrace && !p.suppress_struct_literal && p.tokens[p.at-1].line == peek(p).line {
 				if text_of(file, name_tok) == "map" {
 					lit_args_m, lit_names_m, lit_keys_m, lit_ok_m := parse_struct_literal_fields(p, file)
 					if !lit_ok_m {
@@ -8252,7 +8288,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			type_node.type_expr = te
 			return type_node, true
 		}
-		if peek(p).kind == .LBrace && !p.suppress_struct_literal && peek(p).line == name_tok.line {
+		if peek_kind(p) == .LBrace && !p.suppress_struct_literal && peek(p).line == name_tok.line {
 			if p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Dot && p.tokens[p.at + 2].kind == .Ident && p.tokens[p.at + 3].kind == .Assign {
 				args, keys, _, args_ok := parse_array_literal_args(p, file)
 				if !args_ok {
@@ -8281,7 +8317,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.key_exprs = key_exprs
 			return node, true
 		}
-		if peek(p).kind == .LParen {
+		if peek_kind(p) == .LParen {
 			close_idx := scan_matching(p, p.at, .LParen, .RParen)
 			first_arg_is_type := close_idx > p.at + 1 && (p.tokens[p.at + 1].kind == .Ident || p.tokens[p.at + 1].kind == .LBracket || p.tokens[p.at + 1].kind == .Caret || p.tokens[p.at + 1].kind == .Dollar || p.tokens[p.at + 1].kind == .Hash || p.tokens[p.at + 1].kind == .Kw_Proc)
 			if first_arg_is_type && close_idx + 1 < len(p.tokens) && p.tokens[close_idx + 1].kind == .LBrace && p.tokens[close_idx + 1].line == name_tok.line && !p.suppress_struct_literal {
@@ -8307,7 +8343,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				return node, true
 			}
 		}
-		if text_of(file, name_tok) == "auto_cast" && peek(p).kind != .LParen {
+		if text_of(file, name_tok) == "auto_cast" && peek_kind(p) != .LParen {
 			operand, operand_ok := parse_unary(p, file)
 			if !operand_ok {
 				return nil, false
@@ -8320,7 +8356,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.args[0] = operand
 			return node, true
 		}
-		if peek(p).kind != .LParen || peek(p).line != name_tok.line {
+		if peek_kind(p) != .LParen || peek(p).line != name_tok.line {
 			node := alloc_expr(p)
 			node.kind = .Ident
 			node.pos = name_tok.pos
@@ -8329,7 +8365,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		}
 
 		intrinsic_name := text_of(file, name_tok)
-		if intrinsic_name == "cast" && peek(p).kind == .LParen {
+		if intrinsic_name == "cast" && peek_kind(p) == .LParen {
 			advance(p) // '('
 			te, te_ok := parse_type_expr(p, file)
 			if !te_ok {
@@ -8337,17 +8373,17 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			}
 			operand: ^ast.Expr
 			operand_ok := false
-			if peek(p).kind == .Comma {
-				advance(p)
+			if peek_kind(p) == .Comma {
+				skip(p)
 				operand, operand_ok = parse_expr_nested(p, file)
 				if !operand_ok {
 					return nil, false
 				}
-				if _, close_ok := expect(p, .RParen); !close_ok {
+				if close_ok := expect_ok(p, .RParen); !close_ok {
 					return nil, false
 				}
 			} else {
-				if _, close_ok := expect(p, .RParen); !close_ok {
+				if close_ok := expect_ok(p, .RParen); !close_ok {
 					return nil, false
 				}
 				operand, operand_ok = parse_unary(p, file)
@@ -8427,7 +8463,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				if !te_pl_ok {
 					return nil, false
 				}
-				if _, close_pl_ok := expect(p, .RParen); !close_pl_ok {
+				if close_pl_ok := expect_ok(p, .RParen); !close_pl_ok {
 					return nil, false
 				}
 				use_array_args := te_pl.kind == .Array || te_pl.kind == .Slice || te_pl.kind == .Dynamic || te_pl.kind == .Bit_Set || te_pl.kind == .Simd || te_pl.kind == .Map
@@ -8489,7 +8525,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				if !te_ok {
 					return nil, false
 				}
-				if _, close_ok := expect(p, .RParen); !close_ok {
+				if close_ok := expect_ok(p, .RParen); !close_ok {
 					return nil, false
 				}
 				operand, operand_ok := parse_unary_no_postfix(p, file)
@@ -8504,12 +8540,12 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				return node, true
 			}
 		}
-		advance(p)
+		skip(p)
 		expr, expr_ok := parse_expr_nested(p, file)
 		if !expr_ok {
 			return nil, false
 		}
-		if _, close_ok := expect(p, .RParen); !close_ok {
+		if close_ok := expect_ok(p, .RParen); !close_ok {
 			ast.destroy_expr(expr)
 			return nil, false
 		}
@@ -8522,7 +8558,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			saved_at := p.at
 			saved_failed := p.failed
 			saved_ndiag := len(p.diags.items)
-			if te, te_ok := parse_type_expr(p, file); te_ok && te != nil && peek(p).kind != .LBrace {
+			if te, te_ok := parse_type_expr(p, file); te_ok && te != nil && peek_kind(p) != .LBrace {
 				type_node := alloc_expr(p)
 				type_node.kind = .Int_Literal
 				type_node.pos = tok.pos
@@ -8553,17 +8589,17 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	case .Hash:
 		start_tok := peek(p)
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "hash" {
-			advance(p)
-			advance(p)
-			if _, open_ok := expect(p, .LParen); !open_ok {
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "hash" {
+			skip(p)
+			skip(p)
+			if open_ok := expect_ok(p, .LParen); !open_ok {
 				return nil, false
 			}
 			value_expr, value_ok := parse_expr_nested(p, file)
 			if !value_ok {
 				return nil, false
 			}
-			if _, comma_ok := expect(p, .Comma); !comma_ok {
+			if comma_ok := expect_ok(p, .Comma); !comma_ok {
 				ast.destroy_expr(value_expr)
 				return nil, false
 			}
@@ -8577,7 +8613,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				ast.destroy_expr(value_expr)
 				return nil, false
 			}
-			if _, close_ok := expect(p, .RParen); !close_ok {
+			if close_ok := expect_ok(p, .RParen); !close_ok {
 				ast.destroy_expr(value_expr)
 				delete(algo_bytes)
 				return nil, false
@@ -8589,10 +8625,10 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.name = string(algo_bytes)
 			return node, true
 		}
-		if peek_next(p).kind == .Ident && (text_of(file, peek_next(p)) == "file" || text_of(file, peek_next(p)) == "line" || text_of(file, peek_next(p)) == "column" || text_of(file, peek_next(p)) == "procedure") {
+		if peek_next_kind(p) == .Ident && (text_of(file, peek_next(p)) == "file" || text_of(file, peek_next(p)) == "line" || text_of(file, peek_next(p)) == "column" || text_of(file, peek_next(p)) == "procedure") {
 			dir_kind_name := text_of(file, peek_next(p))
-			advance(p)
-			advance(p)
+			skip(p)
+			skip(p)
 			loc_line2, loc_col2 := loc_from_tok(file, start_tok)
 			node := alloc_expr(p)
 			if dir_kind_name == "file" || dir_kind_name == "procedure" {
@@ -8608,10 +8644,10 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.pos = start_tok.pos
 			return node, true
 		}
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "caller_expression" {
-			advance(p)
-			advance(p)
-			if _, open_ok := expect(p, .LParen); !open_ok {
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "caller_expression" {
+			skip(p)
+			skip(p)
+			if open_ok := expect_ok(p, .LParen); !open_ok {
 				return nil, false
 			}
 			expr_start := peek(p).pos
@@ -8620,7 +8656,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				return nil, false
 			}
 			expr_end := p.tokens[p.at - 1].end
-			if _, close_ok := expect(p, .RParen); !close_ok {
+			if close_ok := expect_ok(p, .RParen); !close_ok {
 				ast.destroy_expr(inner_expr)
 				return nil, false
 			}
@@ -8634,10 +8670,10 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.pos = start_tok.pos
 			return node, true
 		}
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "load" {
-			advance(p)
-			advance(p)
-			if _, open_ok := expect(p, .LParen); !open_ok {
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "load" {
+			skip(p)
+			skip(p)
+			if open_ok := expect_ok(p, .LParen); !open_ok {
 				return nil, false
 			}
 			path_e, path_ok := parse_expr_nested(p, file)
@@ -8665,25 +8701,25 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node_ld.pos = start_tok.pos
 			node_ld.args = make([]^ast.Expr, 1)
 			node_ld.args[0] = path_e
-			if peek(p).kind == .Comma {
-				advance(p)
+			if peek_kind(p) == .Comma {
+				skip(p)
 				te_ld, te_ld_ok := parse_type_expr(p, file)
 				if !te_ld_ok {
 					return nil, false
 				}
 				node_ld.type_expr = te_ld
 			}
-			if _, close_ok := expect(p, .RParen); !close_ok {
+			if close_ok := expect_ok(p, .RParen); !close_ok {
 				return nil, false
 			}
 			return node_ld, true
 		}
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "directory" {
-			advance(p)
-			advance(p)
-			if peek(p).kind == .LParen {
-				advance(p)
-				if _, close_ok := expect(p, .RParen); !close_ok {
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "directory" {
+			skip(p)
+			skip(p)
+			if peek_kind(p) == .LParen {
+				skip(p)
+				if close_ok := expect_ok(p, .RParen); !close_ok {
 					return nil, false
 				}
 			}
@@ -8702,13 +8738,13 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.string_bytes = dir_bytes
 			return node, true
 		}
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "location" {
-			advance(p)
-			advance(p)
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "location" {
+			skip(p)
+			skip(p)
 			loc_arg_name: string = ""
-			if peek(p).kind == .LParen {
-				advance(p)
-				if peek(p).kind != .RParen {
+			if peek_kind(p) == .LParen {
+				skip(p)
+				if peek_kind(p) != .RParen {
 					arg_e, arg_ok := parse_expr_nested(p, file)
 					if !arg_ok {
 						return nil, false
@@ -8720,7 +8756,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 					}
 					ast.destroy_expr(arg_e)
 				}
-				if _, close_ok := expect(p, .RParen); !close_ok {
+				if close_ok := expect_ok(p, .RParen); !close_ok {
 					return nil, false
 				}
 			}
@@ -8739,9 +8775,9 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.call_loc = cl
 			return node, true
 		}
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "caller_location" {
-			advance(p)
-			advance(p)
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "caller_location" {
+			skip(p)
+			skip(p)
 			loc_line, loc_col := loc_from_tok(file, start_tok)
 			node := alloc_expr(p)
 			node.kind = .Caller_Location
@@ -8756,10 +8792,10 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.call_loc = cl
 			return node, true
 		}
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "defined" {
-			advance(p)
-			advance(p)
-			if _, open_ok := expect(p, .LParen); !open_ok {
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "defined" {
+			skip(p)
+			skip(p)
+			if open_ok := expect_ok(p, .LParen); !open_ok {
 				return nil, false
 			}
 			name_tok_dn, name_ok := expect(p, .Ident)
@@ -8767,13 +8803,13 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				return nil, false
 			}
 			defined_bare_dn := text_of(file, name_tok_dn)
-			if peek(p).kind == .Dot {
-				advance(p)
+			if peek_kind(p) == .Dot {
+				skip(p)
 				if qual_tok_dn, qual_ok := expect(p, .Ident); qual_ok {
 					defined_bare_dn = text_of(file, qual_tok_dn)
 				}
 			}
-			if _, close_ok := expect(p, .RParen); !close_ok {
+			if close_ok := expect_ok(p, .RParen); !close_ok {
 				return nil, false
 			}
 			defined_val_dn := false
@@ -8786,9 +8822,9 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			node.bool_value = defined_val_dn
 			return node, true
 		}
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "type" {
-			advance(p)
-			advance(p)
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "type" {
+			skip(p)
+			skip(p)
 			te2, te2_ok := parse_type_expr(p, file)
 			if !te2_ok {
 				return nil, false
@@ -8799,37 +8835,37 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 			type_node2.type_expr = te2
 			return type_node2, true
 		}
-		if peek_next(p).kind == .Ident && text_of(file, peek_next(p)) == "config" {
-			advance(p)
-			advance(p)
-			if _, open_ok := expect(p, .LParen); !open_ok {
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)) == "config" {
+			skip(p)
+			skip(p)
+			if open_ok := expect_ok(p, .LParen); !open_ok {
 				return nil, false
 			}
-			if _, name_ok := expect(p, .Ident); !name_ok {
+			if name_ok := expect_ok(p, .Ident); !name_ok {
 				return nil, false
 			}
-			if peek(p).kind == .Comma {
-				advance(p)
+			if peek_kind(p) == .Comma {
+				skip(p)
 			}
 			default_expr, default_ok := parse_expr_nested(p, file)
 			_ = default_expr
-			if peek(p).kind == .Comma {
-				advance(p)
+			if peek_kind(p) == .Comma {
+				skip(p)
 			}
 			if !default_ok {
 				return nil, false
 			}
-			if _, close_ok := expect(p, .RParen); !close_ok {
+			if close_ok := expect_ok(p, .RParen); !close_ok {
 				ast.destroy_expr(default_expr)
 				return nil, false
 			}
 			return default_expr, true
 		}
-		if peek_next(p).kind == .Ident {
+		if peek_next_kind(p) == .Ident {
 			dir_name := text_of(file, peek_next(p))
 			if dir_name == "partial" {
-				advance(p)
-				advance(p)
+				skip(p)
+				skip(p)
 				return parse_expr_nested(p, file)
 			}
 			if dir_name == "sparse" {
@@ -8837,7 +8873,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				if !te_sp_ok {
 					return nil, false
 				}
-				if peek(p).kind != .LBrace {
+				if peek_kind(p) != .LBrace {
 					type_node := alloc_expr(p)
 					type_node.kind = .Int_Literal
 					type_node.pos = te_sp.pos
@@ -8865,7 +8901,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				if !te_soa_ok {
 					return nil, false
 				}
-				if peek(p).kind != .LBrace {
+				if peek_kind(p) != .LBrace {
 					type_node := alloc_expr(p)
 					type_node.kind = .Int_Literal
 					type_node.pos = te_soa.pos
@@ -8893,7 +8929,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				if !te_rm_ok {
 					return nil, false
 				}
-				if peek(p).kind != .LBrace {
+				if peek_kind(p) != .LBrace {
 					type_node := alloc_expr(p)
 					type_node.kind = .Int_Literal
 					type_node.pos = te_rm.pos
@@ -8917,15 +8953,15 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 				return node_rm, true
 			}
 			if dir_name != "simd" && dir_name != "type" {
-				advance(p)
-				advance(p)
-				if peek(p).kind == .LParen {
-					advance(p)
+				skip(p)
+				skip(p)
+				if peek_kind(p) == .LParen {
+					skip(p)
 					inner, inner_ok := parse_expr_nested(p, file)
 					if !inner_ok {
 						return nil, false
 					}
-					if _, close_ok := expect(p, .RParen); !close_ok {
+					if close_ok := expect_ok(p, .RParen); !close_ok {
 						ast.destroy_expr(inner)
 						return nil, false
 					}
@@ -8938,7 +8974,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !te_ok {
 			return nil, false
 		}
-		if peek(p).kind != .LBrace || p.tokens[p.at-1].line != peek(p).line {
+		if peek_kind(p) != .LBrace || p.tokens[p.at-1].line != peek(p).line {
 			type_node := alloc_expr(p)
 			type_node.kind = .Int_Literal
 			type_node.pos = te.pos
@@ -8962,7 +8998,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 		if !te_ok {
 			return nil, false
 		}
-		if peek(p).kind != .LBrace || p.tokens[p.at-1].line != peek(p).line {
+		if peek_kind(p) != .LBrace || p.tokens[p.at-1].line != peek(p).line {
 			type_node := alloc_expr(p)
 			type_node.kind = .Int_Literal
 			type_node.pos = te.pos
