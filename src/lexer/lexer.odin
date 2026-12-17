@@ -226,7 +226,8 @@ Lexer :: struct {
 
 lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_check {
 	l := Lexer{file = file, diags = diags, line = 1}
-	cap := len(file.text) / 4 + 32
+	text_len := len(file.text)
+	cap := text_len / 4 + 32
 	if cap < 32 {
 		cap = 32
 	}
@@ -234,7 +235,7 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 	n := 0
 	for {
 		skip_trivia(&l)
-		if l.pos >= len(file.text) {
+		if l.pos >= text_len {
 			break
 		}
 		if n >= len(toks) {
@@ -242,10 +243,11 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 			copy(nt, toks[:n])
 			toks = nt
 		}
-		scan_token(&l, &toks[n])
-		toks[n].line = l.line
+		tok := &toks[n]
+		scan_token(&l, tok)
+		tok.line = l.line
 		n += 1
-		if toks[n - 1].kind == .Invalid {
+		if tok.kind == .Invalid {
 			break
 		}
 	}
@@ -254,7 +256,13 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 		copy(nt, toks[:n])
 		toks = nt
 	}
-	toks[n] = Token{kind = .EOF, pos = l.pos, end = l.pos, line = l.line}
+	{
+		tok := &toks[n]
+		tok.kind = .EOF
+		tok.pos = l.pos
+		tok.end = l.pos
+		tok.line = l.line
+	}
 	n += 1
 	return toks[:n]
 }
