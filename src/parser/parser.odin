@@ -7,7 +7,6 @@ import "../diag"
 import "../lexer"
 import "../ast"
 
-@(private)
 Parser :: struct {
 	tokens: []lexer.Token,
 	at: int,
@@ -9045,4 +9044,72 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) {
 
 	fail(p, tok, "expected an expression")
 	return nil, false
+}
+
+// ---------------------------------------------------------------------------
+// Public hooks for the experimental parser2 lowering frontend.
+//
+// src/parser2 lowers the official-shaped AST into ast.File. Rather than
+// re-implementing the production parser's semantic layer, the lowering calls
+// these wrappers so both frontends share one implementation (nested-decl
+// mangling, parse-time `when` evaluation, polymorphic fixups, ...).
+
+lower_decode_string :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) -> ([]u8, bool) {
+	return decode_string_literal(p, file, tok)
+}
+
+lower_when_safe :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
+	return when_cond_parse_time_safe(p, e)
+}
+
+lower_when_value :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
+	return eval_when_cond(p, e)
+}
+
+lower_eval_const_int :: proc(p: ^Parser, e: ^ast.Expr) -> (int, bool) {
+	return eval_parser_const_int(p, e)
+}
+
+lower_mangle_nested :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs: int) {
+	mangle_nested_decls(p, body, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs)
+}
+
+lower_inject_struct_poly :: proc(sd: ^ast.Struct_Decl) {
+	inject_nested_struct_poly_params(sd)
+}
+
+lower_inject_union_poly :: proc(ud: ^ast.Union_Decl) {
+	inject_nested_union_poly_params(ud)
+}
+
+lower_collect_type_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
+	collect_type_poly_names(te, names)
+}
+
+lower_proc_poly_names :: proc(params: []ast.Param, returns: []ast.Param, return_type: ^ast.Type_Expr) -> [dynamic]string {
+	return proc_poly_names_of(params, returns, return_type)
+}
+
+lower_fixup_bare_poly_params :: proc(params: []ast.Param, returns: []ast.Param, return_type: ^ast.Type_Expr, base: []string) {
+	fixup_bare_poly_params(params, returns, return_type, base)
+}
+
+lower_fixup_bare_poly_te :: proc(te: ^ast.Type_Expr, introduced: []string) {
+	fixup_bare_poly_te(te, introduced)
+}
+
+lower_rewrite_stmts_self_refs :: proc(stmts: []^ast.Stmt, from_name, to_name: string, shadowed: bool) {
+	rewrite_stmts_self_refs(stmts, from_name, to_name, shadowed)
+}
+
+lower_rewrite_expr_ref_name :: proc(e: ^ast.Expr, from_name, to_name: string) {
+	rewrite_expr_ref_name(e, from_name, to_name)
+}
+
+lower_fixup_location_stmt :: proc(stmt: ^ast.Stmt, file: ^source.File, procs: []ast.Proc) {
+	fixup_location_stmt(stmt, file, procs)
+}
+
+lower_fixup_location_expr :: proc(e: ^ast.Expr, file: ^source.File, procs: []ast.Proc) {
+	fixup_location_expr(e, file, procs)
 }

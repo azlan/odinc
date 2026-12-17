@@ -85,6 +85,36 @@ run_file :: proc(mode: string, path: string) {
 	diags: diag.List
 	defer diag.destroy(&diags)
 	switch mode {
+	case "ast":
+		f, prod_ok := parser.parse(&file, tokens, &diags)
+		ok = prod_ok
+		msg = first_diag(&file, &diags)
+		if f != nil {
+			fmt.print(parser2.dump_ast_file(f))
+			ast.destroy_file(f)
+		}
+	case "lower":
+		f2, p2_ok := parser2.parse_official(&file, tokens, &diags)
+		ok = p2_ok
+		msg = first_diag(&file, &diags)
+		if p2_ok {
+			defined := make(map[string]bool)
+			depth := 0
+			for t, ti in tokens {
+				if t.kind == .LBrace { depth += 1 }
+				if t.kind == .RBrace { depth -= 1 }
+				if depth == 0 && t.kind == .Ident && ti + 1 < len(tokens) && tokens[ti + 1].kind == .Colon_Colon {
+					defined[file.text[t.pos:t.end]] = true
+				}
+			}
+			lf, lower_ok := parser2.lower_file(&f2, &file, &diags, tokens, defined)
+			ok = lower_ok
+			msg = first_diag(&file, &diags)
+			if lf != nil {
+				fmt.print(parser2.dump_ast_file(lf))
+			}
+		}
+		parser2.destroy_file(&f2)
 	case "parser2":
 		f, p2_ok := parser2.parse_official(&file, tokens, &diags)
 		ok = p2_ok
@@ -100,6 +130,9 @@ run_file :: proc(mode: string, path: string) {
 	}
 
 	fmt.printf("%d\t%d\t%s\t%s\n", b2i(lex_ok), b2i(ok), msg, path)
+	if (mode == "ast" || mode == "lower") && !ok {
+		os.exit(1)
+	}
 }
 
 main :: proc() {
@@ -109,7 +142,7 @@ main :: proc() {
 		os.exit(2)
 	}
 	mode := args[1]
-	if mode != "parser2" && mode != "production" {
+	if mode != "parser2" && mode != "production" && mode != "lower" && mode != "ast" {
 		fmt.eprintfln("parser2_diff: unknown mode '%s'", mode)
 		os.exit(2)
 	}

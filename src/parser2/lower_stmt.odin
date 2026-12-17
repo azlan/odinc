@@ -1,0 +1,484 @@
+// EXPERIMENTAL: statement lowering for the parser2 frontend.
+//
+// Mirrors the production parser's statement construction, including its
+// desugaring of range loops (`for i in a..<b`) into an end-bound temporary plus
+// a regular for loop, and `if`/`switch` init statements into a wrapping block.
+package parser2
+
+import "../ast"
+import "../diag"
+import "core:fmt"
+
+lower_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
+	s := lower_stmt_raw(l, n)
+	if s == nil || n == nil {
+		return s
+	}
+	// Labels are attached to the following loop/switch/block by parser2, the
+	// same way the production parser stores them on the statement.
+	if n.label != nil && n.label.kind == .Label_Decl && n.label.a != nil {
+		s.label = n.label.a.text
+		if s.kind == .Block && len(s.body) > 0 {
+			last := s.body[len(s.body) - 1]
+			if last.kind == .For || last.kind == .For_Iter {
+				last.label = s.label
+			}
+		}
+	}
+	return s
+}
+
+lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
+	if n == nil {
+		return nil
+	}
+	s := new_stmt_node(l)
+	s.pos = n.begin
+	s.no_bounds_check = n.state_flags & STATE_FLAG_NO_BOUNDS_CHECK != 0
+
+	#partial switch n.kind {
+	case .Empty_Stmt, .Label_Decl, .Bad_Stmt, .Bad_Decl, .Case_Clause:
+		return nil
+
+	case .Expr_Stmt:
+		inner := n.a
+		if inner != nil {
+			// The production parser only allows statements that start with a
+			// statement token; a bare literal is rejected immediately.
+			if tok, ok := literal_token(l, leftmost_pos(inner)); ok {
+				#partial switch tok.kind {
+				case .Int_Lit, .Float_Lit, .Char_Lit, .String_Lit, .Kw_True, .Kw_False, .Kw_Nil:
+					diag.add(l.diags, n.begin, "expected a statement")
+					l.failed = true
+					return nil
+				}
+			}
+		}
+		if inner != nil && inner.kind == .Call_Expr && inner.a != nil && inner.a.kind == .Basic_Directive {
+			switch inner.a.text {
+			case "assert":
+				return empty_marker(l, n.begin)
+			case "panic":
+				s.kind = .Expr
+				s.expr = lower_expr(l, inner)
+				return s
+			}
+		}
+		s.kind = .Expr
+		s.expr = lower_expr(l, inner)
+		return s
+
+	case .Assign_Stmt:
+		op, op_ok := assign_op_from_kind(n.op)
+		if !op_ok {
+			op = .Set
+		}
+		s.kind = .Assign
+		s.assign_op = op
+		if n.op == .Token_Eq {
+			if len(n.list) == 1 {
+				s.lhs = lower_expr(l, n.list[0])
+				if len(n.list2) == 1 {
+					s.expr = lower_expr(l, n.list2[0])
+				} else if len(n.list2) > 1 {
+					exprs := make([]^ast.Expr, len(n.list2))
+					for v, i in n.list2 {
+						exprs[i] = lower_expr(l, v)
+					}
+					s.exprs = exprs
+				}
+			} else {
+				lhs := make([]^ast.Expr, len(n.list))
+				for v, i in n.list {
+					lhs[i] = lower_expr(l, v)
+				}
+				s.lhs_list = lhs
+				exprs := make([]^ast.Expr, len(n.list2))
+				for v, i in n.list2 {
+					exprs[i] = lower_expr(l, v)
+				}
+				s.exprs = exprs
+			}
+			return s
+		}
+		if len(n.list) > 0 {
+			s.lhs = lower_expr(l, n.list[0])
+		}
+		if len(n.list2) > 0 {
+			s.expr = lower_expr(l, n.list2[0])
+		}
+		return s
+
+	case .Value_Decl:
+		return lower_nested_value_decl(l, n)
+
+	case .Foreign_Block_Decl:
+		return lower_nested_foreign_block(l, n)
+
+	case .Return_Stmt:
+		s.kind = .Return
+		if len(n.list) == 1 {
+			s.expr = lower_expr(l, n.list[0])
+		} else if len(n.list) > 1 {
+			exprs := make([]^ast.Expr, len(n.list))
+			for v, i in n.list {
+				exprs[i] = lower_expr(l, v)
+			}
+			s.exprs = exprs
+		}
+		return s
+
+	case .If_Stmt:
+		inner := new_stmt_node(l)
+		inner.kind = .If
+		inner.pos = n.begin
+		inner.cond = lower_expr(l, n.b)
+		inner.body = lower_block_stmts(l, n.c)
+		if n.d != nil {
+			if n.d.kind == .If_Stmt {
+				else_body := make([]^ast.Stmt, 1)
+				else_body[0] = lower_stmt(l, n.d)
+				inner.else_body = else_body
+			} else {
+				inner.else_body = lower_block_stmts(l, n.d)
+			}
+		}
+		if n.a != nil {
+			init := lower_stmt(l, n.a)
+			return wrap_init_block(l, init, inner, n.begin)
+		}
+		return inner
+
+	case .When_Stmt:
+		s.kind = .When
+		s.cond = lower_expr(l, n.a)
+		saved_cond := l.when_cond
+		saved_neg := l.when_neg
+		l.when_cond = s.cond
+		l.when_neg = false
+		s.body = lower_block_stmts(l, n.b)
+		l.when_cond = saved_cond
+		l.when_neg = saved_neg
+		if n.c != nil {
+			l.when_cond = s.cond
+			l.when_neg = true
+			if n.c.kind == .When_Stmt {
+				else_body := make([]^ast.Stmt, 1)
+				else_body[0] = lower_stmt(l, n.c)
+				s.else_body = else_body
+			} else {
+				s.else_body = lower_block_stmts(l, n.c)
+			}
+			l.when_cond = saved_cond
+			l.when_neg = saved_neg
+		}
+		return s
+
+	case .For_Stmt:
+		s.kind = .For
+		if n.a != nil {
+			s.init = lower_stmt(l, n.a)
+		}
+		if n.b != nil {
+			s.cond = lower_expr(l, n.b)
+		}
+		if n.c != nil {
+			s.post = lower_stmt(l, n.c)
+		}
+		s.body = lower_block_stmts(l, n.d)
+		return s
+
+	case .Range_Stmt:
+		return lower_range_stmt(l, n)
+
+	case .Switch_Stmt:
+		s.kind = .Switch
+		s.expr = lower_expr(l, n.b)
+		s.cases = lower_switch_cases(l, n.c, false)
+		if n.a != nil {
+			init := lower_stmt(l, n.a)
+			return wrap_init_block(l, init, s, n.begin)
+		}
+		return s
+
+	case .Type_Switch_Stmt:
+		s.kind = .Switch
+		if n.a != nil && n.a.kind == .Assign_Stmt {
+			if len(n.a.list) > 0 && n.a.list[0] != nil {
+				name_node := n.a.list[0]
+				if name_node.kind == .Unary_Expr && name_node.op == .Token_And {
+					s.iter_ref = true
+					if name_node.a != nil {
+						name_node = name_node.a
+					}
+				}
+				if name_node.kind == .Ident {
+					s.switch_var = name_node.text
+					s.switch_var_pos = name_node.begin
+				}
+			}
+			if len(n.a.list2) > 0 {
+				s.expr = lower_expr(l, n.a.list2[0])
+			}
+		}
+		s.cases = lower_switch_cases(l, n.c, true)
+		return s
+
+	case .Block_Stmt:
+		s.kind = .Block
+		s.body = lower_block_stmts(l, n)
+		return s
+
+	case .Defer_Stmt:
+		s.kind = .Defer
+		if n.a == nil {
+			return s
+		}
+		if n.a.kind == .Block_Stmt {
+			s.body = lower_block_stmts(l, n.a)
+		} else {
+			inner := lower_stmt(l, n.a)
+			if inner != nil {
+				body := make([]^ast.Stmt, 1)
+				body[0] = inner
+				s.body = body
+			}
+		}
+		return s
+
+	case .Branch_Stmt:
+		#partial switch n.op {
+		case .Token_break:
+			s.kind = .Break
+		case .Token_continue:
+			s.kind = .Continue
+		case .Token_fallthrough:
+			s.kind = .Fallthrough
+		case:
+			s.kind = .Break
+		}
+		if n.a != nil && n.a.kind == .Ident {
+			s.name = n.a.text
+		}
+		return s
+
+	case .Using_Stmt:
+		s.kind = .Using
+		if len(n.list) > 0 {
+			s.expr = lower_expr(l, n.list[0])
+		}
+		return s
+	}
+	return nil
+}
+
+// leftmost_pos returns the position of the first token of an expression: for
+// binary expressions parser2 records the operator position, so descend the
+// left spine.
+leftmost_pos :: proc(n: ^Node) -> int {
+	x := n
+	for x != nil {
+		#partial switch x.kind {
+		case .Binary_Expr:
+			x = x.a
+			continue
+		case .Paren_Expr:
+			x = x.a
+			continue
+		}
+		break
+	}
+	if x == nil {
+		return 0
+	}
+	return x.begin
+}
+
+wrap_init_block :: proc(l: ^Lower, init: ^ast.Stmt, inner: ^ast.Stmt, pos: int) -> ^ast.Stmt {
+	if init == nil {
+		return inner
+	}
+	block := new_stmt_node(l)
+	block.kind = .Block
+	block.pos = pos
+	body := make([]^ast.Stmt, 2)
+	body[0] = init
+	body[1] = inner
+	block.body = body
+	return block
+}
+
+// lower_switch_cases converts a switch body block to ast.Switch_Case entries.
+lower_switch_cases :: proc(l: ^Lower, body: ^Node, is_type_switch: bool) -> []ast.Switch_Case {
+	cases := make([dynamic]ast.Switch_Case, 0, 4)
+	if body == nil || body.kind != .Block_Stmt {
+		return cases[:]
+	}
+	for cc in body.list {
+		if cc == nil || cc.kind != .Case_Clause {
+			continue
+		}
+		sc := ast.Switch_Case{pos = cc.begin, is_default = len(cc.list) == 0}
+		values := make([dynamic]^ast.Expr, 0, len(cc.list))
+		for v in cc.list {
+			if v == nil {
+				continue
+			}
+			if is_type_switch {
+				if v.kind == .Ident && v.text == "nil" {
+					append(&values, lower_expr(l, v))
+					continue
+				}
+				if v.kind == .Basic_Lit {
+					if tok, ok := literal_token(l, v.begin); ok && tok.kind == .Kw_Nil {
+						append(&values, lower_expr(l, v))
+						continue
+					}
+				}
+				e := new_expr_node(l)
+				e.kind = .Int_Literal
+				e.pos = v.begin
+				e.type_expr = lower_type(l, v)
+				append(&values, e)
+			} else {
+				append(&values, lower_expr(l, v))
+			}
+		}
+		sc.values = values[:]
+		sc.body = lower_stmt_list(l, cc.list2)
+		append(&cases, sc)
+	}
+	return cases[:]
+}
+
+// lower_range_stmt handles both collection loops and range loops, reproducing
+// the production parser's desugaring of `for i in a..<b`.
+lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
+	init: ^ast.Stmt = nil
+	if n.a != nil {
+		init = lower_stmt(l, n.a)
+	}
+	body := lower_block_stmts(l, n.c)
+	rhs := n.b
+	if rhs != nil && rhs.kind == .Binary_Expr && is_range_op(rhs.op) {
+		iter_expr := lower_expr(l, rhs.a)
+		end_expr := lower_expr(l, rhs.b)
+		inclusive := rhs.op == .Token_RangeFull
+
+		l.range_counter += 1
+		var_name := ""
+		name_pos := n.begin
+		if len(n.list) > 0 && n.list[0] != nil {
+			name_pos = n.list[0].begin
+			if n.list[0].kind == .Ident {
+				var_name = n.list[0].text
+			}
+		}
+		if var_name == "" || var_name == "_" {
+			var_name = fmt.aprintf("__range_var_%d", l.range_counter)
+		}
+		end_name := fmt.aprintf("__range_end_%d", l.range_counter)
+
+		end_decl := new_stmt_node(l)
+		end_decl.kind = .Var_Decl
+		end_decl.pos = name_pos
+		end_decl.name = end_name
+		end_decl.name_pos = name_pos
+		end_decl.expr = end_expr
+
+		loop_init := new_stmt_node(l)
+		loop_init.kind = .Var_Decl
+		loop_init.pos = name_pos
+		loop_init.name = var_name
+		loop_init.name_pos = name_pos
+		loop_init.expr = iter_expr
+
+		cond := new_expr_node(l)
+		cond.kind = .Binary
+		cond.pos = name_pos
+		cond.binary_op = .Le if inclusive else .Lt
+		cond.left = ident_expr(l, var_name, name_pos)
+		cond.right = ident_expr(l, end_name, name_pos)
+
+		post := new_stmt_node(l)
+		post.kind = .Assign
+		post.pos = name_pos
+		post.assign_op = .Add
+		post.lhs = ident_expr(l, var_name, name_pos)
+		one := new_expr_node(l)
+		one.kind = .Int_Literal
+		one.pos = name_pos
+		one.int_value = 1
+		post.expr = one
+
+		loop := new_stmt_node(l)
+		loop.kind = .For
+		loop.pos = name_pos
+		loop.init = loop_init
+		loop.cond = cond
+		loop.post = post
+		loop.body = body
+
+		block := new_stmt_node(l)
+		block.kind = .Block
+		block.pos = name_pos
+		count := 2
+		if init != nil {
+			count = 3
+		}
+		bl := make([]^ast.Stmt, count)
+		off := 0
+		if init != nil {
+			bl[0] = init
+			off = 1
+		}
+		bl[off] = end_decl
+		bl[off + 1] = loop
+		block.body = bl
+		return block
+	}
+
+	s := new_stmt_node(l)
+	s.kind = .For_Iter
+	s.pos = n.begin
+	s.init = init
+	s.expr = lower_expr(l, rhs)
+	s.body = body
+	s.reverse = n.is_reverse
+	if len(n.list) > 0 {
+		names := make([]string, len(n.list))
+		positions := make([]int, len(n.list))
+		for v, i in n.list {
+			if v == nil {
+				continue
+			}
+			node := v
+			if node.kind == .Unary_Expr && node.op == .Token_And {
+				if i == 0 {
+					s.iter_ref = true
+				} else if i == 1 {
+					s.iter_ref2 = true
+				}
+				if node.a != nil {
+					node = node.a
+				}
+			}
+			if node.kind == .Ident {
+				names[i] = node.text
+				positions[i] = node.begin
+			}
+		}
+		s.names = names
+		s.name_positions = positions
+	}
+	return s
+}
+
+ident_expr :: proc(l: ^Lower, name: string, pos: int) -> ^ast.Expr {
+	e := new_expr_node(l)
+	e.kind = .Ident
+	e.name = name
+	e.pos = pos
+	return e
+}
+

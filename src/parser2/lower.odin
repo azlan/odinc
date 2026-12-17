@@ -1,0 +1,1180 @@
+// EXPERIMENTAL: lowering of the parser2 AST to the sema-facing ast.File.
+//
+// parser2 mirrors the official C++ parser's generic Node tree. The rest of
+// this compiler (src/packages, src/sema) consumes ast.File, the
+// declaration-structured output of the production parser. This file walks the
+// parser2 tree and builds the same ast.File the production parser would,
+// reusing the production parser's semantic helpers (src/parser) so the two
+// frontends cannot drift apart on nested-declaration mangling, parse-time
+// `when` evaluation, polymorphic fixups, and string decoding.
+//
+// Positions are byte offsets into the same source file in both ASTs, so every
+// node maps back to its original location without translation.
+package parser2
+
+import "../ast"
+import "../diag"
+import "../lexer"
+import "../parser"
+import "../source"
+import "core:fmt"
+
+// File_When is the file-scope `when` inclusion state, mirroring the production
+// parser's When_Frame stack.
+File_When :: struct {
+	included:   bool,      // append non-const declarations
+	consts_only: bool,     // deferred else branch: keep constants, drop the rest
+	when_cond:  ^ast.Expr,  // tag recorded on constants (deferred whens)
+	when_neg:   bool,
+}
+
+// Lower is the lowering driver state. The embedded `helper` is a production
+// Parser used purely as a workbench for shared helpers: its nested-declaration
+// lists, `when` evaluation maps and polymorphic scope are filled by the
+// lowering and consumed by src/parser's exported hook functions.
+Lower :: struct {
+	p2:     ^File,
+	src:    ^source.File,
+	diags:  ^diag.List,
+	out:    ^ast.File,
+	tokens: []lexer.Token,
+	helper: parser.Parser,
+
+	// ast node chunk allocators (ownership mirrors the production parser).
+	expr_chunks: [dynamic][]ast.Expr,
+	expr_cur:    []ast.Expr,
+	expr_idx:    int,
+	stmt_chunks: [dynamic][]ast.Stmt,
+	stmt_cur:    []ast.Stmt,
+	stmt_idx:    int,
+	type_chunks: [dynamic][]ast.Type_Expr,
+	type_cur:    []ast.Type_Expr,
+	type_idx:    int,
+	call_loc_chunks: [dynamic][]ast.Call_Loc,
+	call_loc_cur:    []ast.Call_Loc,
+	call_loc_idx:    int,
+
+	// Mirrors of the production parser's pending/current declaration state.
+	private_file:              bool,
+	pending_private_file:      bool,
+	pending_private_explicit:  bool,
+	pending_private_value:     bool,
+	pending_is_test:           bool,
+	pending_is_init:           bool,
+	pending_is_fini:           bool,
+	pending_is_static:         bool,
+	pending_is_thread_local:   bool,
+	pending_is_builtin:        bool,
+	pending_link_name:         string,
+	pending_deferred_kind:     ast.Deferred_Proc_Kind,
+	pending_deferred_name:     string,
+	foreign_alias:             string,
+	cur_proc_name:             string,
+	// Current `when` branch tag recorded on hoisted nested constants,
+	// mirroring the production parser's cur_when_cond/cur_when_neg.
+	when_cond:                 ^ast.Expr,
+	when_neg:                  bool,
+	force_array_lit:           bool,
+	// Inside a `where` clause: type-shaped operands become the special
+	// `__type_expr` identifier, as in parse_primary's where handling.
+	in_where:                  bool,
+
+	// Counter used for the production parser's desugared range loops and
+	// hoisted procedure literals. Seeded per file like nested_counter.
+	range_counter: int,
+	// Set when lowering itself reports a diagnostic that must fail the parse
+	// (the same inputs the production parser rejects).
+	failed: bool,
+
+	procs:       [dynamic]ast.Proc,
+	consts:      [dynamic]ast.Const_Decl,
+	globals:     [dynamic]ast.Global_Decl,
+	structs:     [dynamic]ast.Struct_Decl,
+	enums:       [dynamic]ast.Enum_Decl,
+	distincts:   [dynamic]ast.Distinct_Decl,
+	proc_types:  [dynamic]ast.Proc_Type_Decl,
+	proc_groups: [dynamic]ast.Proc_Group_Decl,
+	unions:      [dynamic]ast.Union_Decl,
+	bit_sets:    [dynamic]ast.Bit_Set_Decl,
+	simd_types:  [dynamic]ast.Simd_Decl,
+	foreign_libs: [dynamic]ast.Foreign_Lib,
+	imports:     [dynamic]ast.Import_Decl,
+	owned_bytes: [dynamic][]u8,
+}
+
+// ---------------------------------------------------------------------------
+// Allocation helpers
+
+new_expr_node :: proc(l: ^Lower) -> ^ast.Expr {
+	if l.expr_idx >= len(l.expr_cur) {
+		chunk := make([]ast.Expr, 128)
+		l.expr_cur = chunk
+		l.expr_idx = 0
+		append(&l.expr_chunks, chunk)
+	}
+	idx := l.expr_idx
+	l.expr_idx += 1
+	return &l.expr_cur[idx]
+}
+
+new_stmt_node :: proc(l: ^Lower) -> ^ast.Stmt {
+	if l.stmt_idx >= len(l.stmt_cur) {
+		chunk := make([]ast.Stmt, 64)
+		l.stmt_cur = chunk
+		l.stmt_idx = 0
+		append(&l.stmt_chunks, chunk)
+	}
+	idx := l.stmt_idx
+	l.stmt_idx += 1
+	return &l.stmt_cur[idx]
+}
+
+new_type_node :: proc(l: ^Lower) -> ^ast.Type_Expr {
+	if l.type_idx >= len(l.type_cur) {
+		chunk := make([]ast.Type_Expr, 128)
+		l.type_cur = chunk
+		l.type_idx = 0
+		append(&l.type_chunks, chunk)
+	}
+	idx := l.type_idx
+	l.type_idx += 1
+	return &l.type_cur[idx]
+}
+
+new_call_loc_node :: proc(l: ^Lower) -> ^ast.Call_Loc {
+	if l.call_loc_idx >= len(l.call_loc_cur) {
+		chunk := make([]ast.Call_Loc, 64)
+		l.call_loc_cur = chunk
+		l.call_loc_idx = 0
+		append(&l.call_loc_chunks, chunk)
+	}
+	idx := l.call_loc_idx
+	l.call_loc_idx += 1
+	return &l.call_loc_cur[idx]
+}
+
+// ---------------------------------------------------------------------------
+// Source / token helpers
+
+// literal_token returns the original lexer token starting at `pos`, so the
+// lowering can recover numeric literal values (parser2 nodes keep only text).
+literal_token :: proc(l: ^Lower, pos: int) -> (lexer.Token, bool) {
+	lo := 0
+	hi := len(l.tokens)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		t := l.tokens[mid]
+		if t.pos == pos {
+			return t, true
+		}
+		if t.pos < pos {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return {}, false
+}
+
+// decode_raw_string decodes a raw Odin string token text (quotes included).
+// It re-uses the production parser's decoder on a synthetic file so escape
+// handling (including multi-line literals) stays identical.
+decode_raw_string :: proc(l: ^Lower, raw: string) -> ([]u8, bool) {
+	fake: source.File
+	fake.text = raw
+	tok := lexer.Token{kind = .String_Lit, pos = 0, end = len(raw), line = 1}
+	return parser.lower_decode_string(&l.helper, &fake, tok)
+}
+
+text_at :: proc(l: ^Lower, n: ^Node) -> string {
+	if n == nil {
+		return ""
+	}
+	if n.text != "" {
+		return n.text
+	}
+	if n.begin < 0 || n.begin > len(l.src.text) {
+		return ""
+	}
+	end := n.end
+	if end <= n.begin || end > len(l.src.text) {
+		end = len(l.src.text)
+	}
+	return l.src.text[n.begin:end]
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+
+// lower_file converts a parsed parser2 File into the production ast.File.
+// `defined_names`, `type_names`, `value_names` and `nested_seed` mirror the
+// inputs of parser.parse_with_defined so both frontends see the same
+// per-(package,file) environment.
+lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, tokens: []lexer.Token, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil) -> (result: ^ast.File, ok: bool) {
+	l: Lower
+	l.p2 = p2
+	l.src = src
+	l.diags = diags
+	l.tokens = tokens
+	f := new(ast.File)
+	l.out = f
+
+	l.helper.diags = diags
+	l.helper.defined_names = defined_names
+	if l.helper.defined_names == nil {
+		l.helper.defined_names = make(map[string]bool)
+	}
+	l.helper.type_names = type_names
+	l.helper.value_names = value_names
+	l.helper.nested_counter = nested_seed
+	l.private_file = src.feature_private_file
+
+	f.package_name = p2.package_name
+	// parser2 records the position of the `package` keyword; the production
+	// parser records the package name token. Recover the name position.
+	{
+		pos := p2.package_pos
+		name_len := len(p2.package_name)
+		end := min(pos + len("package") + name_len + 8, len(src.text))
+		idx := pos
+		for idx < end {
+			if idx + name_len <= len(src.text) && src.text[idx:idx + name_len] == p2.package_name {
+				break
+			}
+			idx += 1
+		}
+		f.package_pos = idx
+	}
+
+	ctx := File_When{included = true}
+	walk_file_decls(&l, p2.decls, ctx)
+
+	// Hoisted nested declarations are appended after the top-level ones, in
+	// the same order as the production parser.
+	for np in l.helper.nested_procs {
+		append(&l.procs, np)
+	}
+	for ng in l.helper.nested_groups {
+		append(&l.proc_groups, ng)
+	}
+	for nc in l.helper.nested_consts {
+		append(&l.consts, nc)
+	}
+	for ns in l.helper.nested_structs {
+		append(&l.structs, ns)
+	}
+	for ne in l.helper.nested_enums {
+		append(&l.enums, ne)
+	}
+	for nu in l.helper.nested_unions {
+		append(&l.unions, nu)
+	}
+	for nd in l.helper.nested_distincts {
+		append(&l.distincts, nd)
+	}
+	for nb in l.helper.nested_bit_sets {
+		append(&l.bit_sets, nb)
+	}
+	for ns2 in l.helper.nested_simd_types {
+		append(&l.simd_types, ns2)
+	}
+	for ng2 in l.helper.nested_globals {
+		append(&l.globals, ng2)
+	}
+
+	if l.helper.has_caller_loc {
+		for &pr_fx in l.procs {
+			for bs_fx in pr_fx.body {
+				parser.lower_fixup_location_stmt(bs_fx, src, l.procs[:])
+			}
+			for &pm_fx in pr_fx.params {
+				parser.lower_fixup_location_expr(pm_fx.default_expr, src, l.procs[:])
+			}
+		}
+		for &cd_fx in l.consts {
+			parser.lower_fixup_location_expr(cd_fx.expr, src, l.procs[:])
+		}
+		for &gd_fx in l.globals {
+			parser.lower_fixup_location_expr(gd_fx.expr, src, l.procs[:])
+		}
+	}
+
+	f.procs = l.procs[:]
+	f.consts = l.consts[:]
+	f.globals = l.globals[:]
+	f.structs = l.structs[:]
+	f.enums = l.enums[:]
+	f.distincts = l.distincts[:]
+	f.proc_types = l.proc_types[:]
+	f.proc_groups = l.proc_groups[:]
+	f.unions = l.unions[:]
+	f.bit_sets = l.bit_sets[:]
+	f.simd_types = l.simd_types[:]
+	f.foreign_libs = l.foreign_libs[:]
+	f.imports = l.imports[:]
+	f.owned_bytes = l.owned_bytes[:]
+	f.expr_chunks = l.expr_chunks[:]
+	f.stmt_chunks = l.stmt_chunks[:]
+	f.type_chunks = l.type_chunks[:]
+	f.call_loc_chunks = l.call_loc_chunks[:]
+
+	return f, p2.error_count == 0 && !l.failed
+}
+
+// ---------------------------------------------------------------------------
+// File-scope declaration walking (package header, imports, foreign blocks,
+// `when` inclusion, top-level declarations)
+
+walk_file_decls :: proc(l: ^Lower, decls: []^Node, ctx: File_When) {
+	for n in decls {
+		walk_file_decl(l, n, ctx)
+	}
+}
+
+block_decls :: proc(n: ^Node) -> []^Node {
+	if n == nil {
+		return nil
+	}
+	if n.kind == .Block_Stmt {
+		return n.list
+	}
+	return nil
+}
+
+walk_file_decl :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
+	if n == nil {
+		return
+	}
+	if len(n.attributes) > 0 {
+		process_attributes(l, n.attributes)
+	}
+	#partial switch n.kind {
+	case .When_Stmt:
+		walk_file_when(l, n, ctx)
+	case .Import_Decl:
+		if ctx.included {
+			lower_import(l, n)
+		}
+		reset_pending(l)
+	case .Foreign_Import_Decl:
+		if ctx.included {
+			lower_foreign_import(l, n)
+		}
+		reset_pending(l)
+	case .Foreign_Block_Decl:
+		if ctx.included {
+			lower_foreign_block(l, n, ctx)
+		}
+		reset_pending(l)
+	case .Value_Decl:
+		lower_file_value_decl(l, n, ctx)
+		reset_pending(l)
+	case .Expr_Stmt:
+		// A bare expression at file scope: only `#assert(...)`-style
+		// directives reach here. Mirror the production parser, which drops
+		// #assert and keeps nothing else.
+		if ctx.included {
+			lower_file_expr_stmt(l, n)
+		}
+		reset_pending(l)
+	case .Empty_Stmt:
+	// Bad nodes already produced diagnostics.
+	case .Bad_Stmt, .Bad_Decl:
+	case:
+		if ctx.included {
+			lower_file_value_decl(l, n, ctx)
+		}
+		reset_pending(l)
+	}
+}
+
+walk_file_when :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
+	cond := lower_expr(l, n.a)
+	safe := parser.lower_when_safe(&l.helper, cond)
+	val := parser.lower_when_value(&l.helper, cond)
+	body := block_decls(n.b)
+
+	if safe {
+		if ctx.included && val {
+			walk_file_decls(l, body, ctx)
+		} else {
+			excluded := ctx
+			excluded.included = false
+			walk_file_decls(l, body, excluded)
+		}
+		walk_file_else(l, n.c, ctx, val)
+		return
+	}
+
+	// Deferred: keep both branches. The first branch tags its constants with
+	// the condition; the else branch keeps constants only, tagged with the
+	// (possibly accumulated) negated condition.
+	first := ctx
+	first.included = ctx.included
+	first.consts_only = false
+	first.when_cond = cond
+	first.when_neg = false
+	walk_file_decls(l, body, first)
+
+	walk_file_deferred_else(l, n.c, ctx, cond)
+}
+
+walk_file_deferred_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, accum: ^ast.Expr) {
+	if n == nil {
+		return
+	}
+	if n.kind == .When_Stmt {
+		inner_cond := lower_expr(l, n.a)
+		not_node := new_expr_node(l)
+		not_node.kind = .Unary
+		not_node.unary_op = .Not
+		not_node.left = accum
+		and_node := new_expr_node(l)
+		and_node.kind = .Binary
+		and_node.binary_op = .LAnd
+		and_node.left = not_node
+		and_node.right = inner_cond
+		// The nested when's own condition decides the branch; the tag for
+		// constants is `!(previous) && inner`.
+		next := ctx
+		next.consts_only = true
+		next.when_cond = and_node
+		next.when_neg = false
+		safe := parser.lower_when_safe(&l.helper, inner_cond)
+		val := parser.lower_when_value(&l.helper, inner_cond)
+		body := block_decls(n.b)
+		if safe {
+			if ctx.included && val {
+				walk_file_decls(l, body, next)
+			} else {
+				excluded := next
+				excluded.included = false
+				walk_file_decls(l, body, excluded)
+			}
+		} else {
+			walk_file_decls(l, body, next)
+		}
+		walk_file_deferred_else(l, n.c, ctx, and_node)
+		return
+	}
+	plain := ctx
+	plain.consts_only = true
+	plain.when_cond = accum
+	plain.when_neg = true
+	walk_file_decls(l, block_decls(n), plain)
+}
+
+walk_file_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, first_taken: bool) {
+	if n == nil {
+		return
+	}
+	if n.kind == .When_Stmt {
+		cond := lower_expr(l, n.a)
+		safe := parser.lower_when_safe(&l.helper, cond)
+		val := parser.lower_when_value(&l.helper, cond)
+		body := block_decls(n.b)
+		if safe {
+			if ctx.included && !first_taken && val {
+				walk_file_decls(l, body, ctx)
+			} else {
+				excluded := ctx
+				excluded.included = false
+				walk_file_decls(l, body, excluded)
+			}
+			walk_file_else(l, n.c, ctx, first_taken || val)
+		} else {
+			walk_file_decls(l, body, ctx)
+			walk_file_else(l, n.c, ctx, true)
+		}
+		return
+	}
+	body := block_decls(n)
+	if ctx.included && !first_taken {
+		walk_file_decls(l, body, ctx)
+	} else {
+		excluded := ctx
+		excluded.included = false
+		walk_file_decls(l, body, excluded)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Attributes
+
+process_attributes :: proc(l: ^Lower, attrs: []^Node) {
+	for attr in attrs {
+		if attr == nil {
+			continue
+		}
+		elems := attr.list
+		if attr.kind != .Attribute {
+			elems = []^Node{attr}
+		}
+		for elem in elems {
+			if elem == nil {
+				continue
+			}
+			if elem.kind == .Ident {
+				switch elem.text {
+				case "test":         l.pending_is_test = true
+				case "init":         l.pending_is_init = true
+				case "fini":         l.pending_is_fini = true
+				case "static":       l.pending_is_static = true
+				case "thread_local": l.pending_is_thread_local = true
+				case "builtin":      l.pending_is_builtin = true
+				}
+				continue
+			}
+			if elem.kind != .Field_Value || elem.a == nil {
+				continue
+			}
+			name := elem.a.text
+			value := elem.b
+			switch name {
+			case "private":
+				raw := ""
+				if value != nil && value.kind == .Basic_Lit {
+					if bytes, ok := decode_raw_string(l, value.text); ok {
+						raw = string(bytes)
+					}
+				}
+				l.pending_private_explicit = true
+				l.pending_private_value = raw == "file"
+				if l.pending_private_value {
+					l.pending_private_file = true
+				}
+			case "link_name":
+				if value != nil && value.kind == .Basic_Lit {
+					if bytes, ok := decode_raw_string(l, value.text); ok {
+						l.pending_link_name = string(bytes)
+					}
+				}
+			case "deferred_in", "deferred_out", "deferred_in_out", "deferred_in_by_ptr", "deferred_out_by_ptr", "deferred_in_out_by_ptr":
+				dk: ast.Deferred_Proc_Kind = .None
+				switch name {
+				case "deferred_in":             dk = .In
+				case "deferred_out":            dk = .Out
+				case "deferred_in_out":         dk = .In_Out
+				case "deferred_in_by_ptr":      dk = .In_By_Ptr
+				case "deferred_out_by_ptr":     dk = .Out_By_Ptr
+				case "deferred_in_out_by_ptr":  dk = .In_Out_By_Ptr
+				}
+				l.pending_deferred_kind = dk
+				l.pending_deferred_name = dotted_name(value)
+			}
+		}
+	}
+}
+
+dotted_name :: proc(n: ^Node) -> string {
+	if n == nil {
+		return ""
+	}
+	if n.kind == .Ident {
+		return n.text
+	}
+	if n.kind == .Selector_Expr && n.a != nil && n.b != nil {
+		return fmt.aprintf("%s.%s", n.a.text, n.b.text)
+	}
+	if n.kind == .Binary_Expr && n.op == .Token_where {
+		return dotted_name(n.a)
+	}
+	return ""
+}
+
+private_file_value :: proc(l: ^Lower) -> bool {
+	if l.pending_private_explicit {
+		return l.pending_private_value
+	}
+	return l.pending_private_file || l.private_file
+}
+
+// take_private consumes the pending @(private) state, like the production
+// parser's parse_* declaration helpers do.
+take_private :: proc(l: ^Lower) -> bool {
+	v := private_file_value(l)
+	l.pending_private_file = false
+	l.pending_private_explicit = false
+	l.pending_private_value = false
+	return v
+}
+
+reset_pending :: proc(l: ^Lower) {
+	l.pending_private_file = false
+	l.pending_private_explicit = false
+	l.pending_private_value = false
+	l.pending_is_test = false
+	l.pending_is_init = false
+	l.pending_is_fini = false
+	l.pending_is_static = false
+	l.pending_is_thread_local = false
+	l.pending_is_builtin = false
+	l.pending_link_name = ""
+	l.pending_deferred_kind = .None
+	l.pending_deferred_name = ""
+}
+
+// ---------------------------------------------------------------------------
+// Imports and foreign blocks
+
+lower_import :: proc(l: ^Lower, n: ^Node) {
+	path := ""
+	if bytes, ok := decode_raw_string(l, n.text); ok {
+		path = string(bytes)
+		append(&l.owned_bytes, bytes)
+	}
+	alias := ""
+	pos := n.begin
+	if n.a != nil {
+		alias = n.a.text
+		pos = n.a.begin
+	}
+	append(&l.imports, ast.Import_Decl{alias = alias, path = path, pos = pos})
+}
+
+lower_foreign_import :: proc(l: ^Lower, n: ^Node) {
+	alias := n.text
+	if alias == "_" {
+		alias = ""
+	}
+	for path_node in n.list {
+		if path_node == nil {
+			continue
+		}
+		spec := ""
+		if bytes, ok := decode_raw_string(l, path_node.text); ok {
+			spec = string(bytes)
+			append(&l.owned_bytes, bytes)
+		}
+		append(&l.foreign_libs, ast.Foreign_Lib{alias = alias, spec = spec, pos = path_node.begin})
+	}
+}
+
+lower_foreign_block :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
+	alias := ""
+	if n.a != nil && n.a.kind == .Ident && n.a.text != "_" {
+		alias = n.a.text
+	}
+	saved := l.foreign_alias
+	l.foreign_alias = alias
+	if n.b != nil && n.b.kind == .Block_Stmt {
+		for entry in n.b.list {
+			if entry == nil {
+				continue
+			}
+			if entry.kind == .When_Stmt {
+				walk_foreign_when(l, entry, ctx)
+				continue
+			}
+			if entry.kind == .Value_Decl {
+				lower_foreign_value(l, entry)
+			}
+		}
+	}
+	l.foreign_alias = saved
+}
+
+walk_foreign_when :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
+	cond := lower_expr(l, n.a)
+	val := parser.lower_when_value(&l.helper, cond)
+	body := block_decls(n.b)
+	if val {
+		if n.b != nil && n.b.kind == .Block_Stmt {
+			for entry in body {
+				if entry != nil && entry.kind == .Value_Decl {
+					lower_foreign_value(l, entry)
+				}
+			}
+		}
+	} else if n.c != nil {
+		walk_foreign_when(l, n.c, ctx)
+	}
+}
+
+lower_foreign_value :: proc(l: ^Lower, n: ^Node) {
+	if len(n.attributes) > 0 {
+		process_attributes(l, n.attributes)
+	}
+	names := n.list
+	if len(names) == 0 {
+		return
+	}
+	name := names[0].text
+	name_pos := names[0].begin
+	is_var := n.is_mutable && n.a != nil
+	if is_var {
+		gd := ast.Global_Decl{
+			name = name,
+			name_pos = name_pos,
+			pos = name_pos,
+			type_expr = lower_type(l, n.a),
+			is_foreign = true,
+			foreign_lib_alias = l.foreign_alias,
+			private_file = take_private(l),
+		}
+		gd.foreign_link_name = l.pending_link_name if l.pending_link_name != "" else name
+		if len(n.list2) > 0 {
+			gd.expr = lower_expr(l, n.list2[0])
+		}
+		append(&l.globals, gd)
+	} else if len(n.list2) > 0 {
+		v := n.list2[0]
+		if v.kind == .Proc_Lit {
+			pd := lower_proc_lit(l, v, name, name_pos)
+			pd.is_foreign = true
+			pd.is_stub = false
+			pd.is_test = false
+			pd.is_init = false
+			pd.is_fini = false
+			pd.foreign_link_name = l.pending_link_name
+			append(&l.procs, pd)
+		}
+	}
+	reset_pending(l)
+}
+
+// ---------------------------------------------------------------------------
+// File-scope value declarations
+
+lower_file_value_decl :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
+	if n == nil || n.kind == .Bad_Decl || n.kind == .Bad_Stmt {
+		return
+	}
+	if n.kind != .Value_Decl {
+		return
+	}
+	if !ctx.included && !ctx.consts_only {
+		// Still evaluate constant expressions for `when` bookkeeping.
+		lower_file_value_decl_impl(l, n, false, ctx)
+		return
+	}
+	lower_file_value_decl_impl(l, n, ctx.included, ctx)
+}
+
+lower_file_value_decl_impl :: proc(l: ^Lower, n: ^Node, emit: bool, ctx: File_When) {
+	names := n.list
+	if len(names) == 0 {
+		return
+	}
+	// A deferred else branch keeps constants only; every other declaration
+	// kind is dropped (the production parser resizes those lists at the
+	// closing brace).
+	allow_other := emit && !ctx.consts_only
+
+	if n.is_mutable {
+		lower_global_decl(l, n, allow_other)
+		return
+	}
+
+	// `name :: value` (a=nil) or typed constant `name: Type: value` (a!=nil).
+	if n.a != nil && len(n.list2) > 0 {
+		// `name: Type: value` is a typed constant *global* in the production
+		// parser (parse_global), not a constant declaration.
+		lower_global_decl(l, n, allow_other)
+		return
+	}
+	if n.a != nil && len(n.list2) == 0 {
+		lower_global_decl(l, n, allow_other)
+		return
+	}
+
+	if len(names) > 1 {
+		// Grouped constants: one expression per name.
+		for i in 0 ..< len(names) {
+			value: ^Node = nil
+			if i < len(n.list2) {
+				value = n.list2[i]
+			}
+			lower_const_one(l, names[i], value, nil, emit, ctx)
+		}
+		return
+	}
+	if len(n.list2) == 0 {
+		lower_const_one(l, names[0], nil, nil, emit, ctx)
+		return
+	}
+	value := n.list2[0]
+	lower_decl_with_value(l, names[0], value, allow_other, ctx)
+}
+
+
+lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
+	te: ^ast.Type_Expr = nil
+	if n.a != nil {
+		te = lower_type(l, n.a)
+	}
+	is_const := !n.is_mutable && n.a != nil && len(n.list2) > 0
+	private := private_file_value(l)
+	tls := l.pending_is_thread_local
+	for name_node, i in n.list {
+		if !emit {
+			// Bookkeeping only: constants can feed later `when` conditions.
+			if i < len(n.list2) {
+				ex := lower_expr(l, n.list2[i])
+				_ = ex
+			}
+			continue
+		}
+		gd := ast.Global_Decl{
+			name = name_node.text,
+			name_pos = name_node.begin,
+			pos = name_node.begin,
+			type_expr = te,
+			private_file = private,
+			is_const = is_const,
+			is_thread_local = tls,
+		}
+		if is_const && i < len(n.list2) {
+			gd.expr = lower_expr(l, n.list2[i])
+			if cv, ok := parser.lower_eval_const_int(&l.helper, gd.expr); ok {
+				if l.helper.const_ints == nil {
+					l.helper.const_ints = make(map[string]int)
+				}
+				l.helper.const_ints[gd.name] = cv
+			}
+		} else if len(n.list2) == 1 {
+			gd.expr = lower_expr(l, n.list2[0])
+		} else if i < len(n.list2) {
+			gd.expr = lower_expr(l, n.list2[i])
+		}
+		append(&l.globals, gd)
+	}
+}
+
+// const_prefix_is_compound mirrors the production parser's speculative
+// type-first parse of a constant value: it only builds an Array_Literal when
+// the value's prefix starts with a type followed by `{`.
+const_prefix_is_compound :: proc(l: ^Lower, n: ^Node) -> bool {
+	x := n
+	for x != nil {
+		#partial switch x.kind {
+		case .Paren_Expr:
+			x = x.a
+			continue
+		case .Binary_Expr:
+			x = x.a
+			continue
+		}
+		break
+	}
+	if x == nil || x.kind != .Compound_Lit {
+		return false
+	}
+	t := unparen(x.a)
+	return t != nil && is_type_shaped(t)
+}
+
+// lower_decl_with_value dispatches a single `name :: value` declaration.
+lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: bool, ctx: File_When) {
+	name := name_node.text
+	name_pos := name_node.begin
+	v := unparen(value)
+	// `#type` is transparent: the production parser classifies the inner type.
+	for v != nil && v.kind == .Helper_Type && v.text != "relative" {
+		v = unparen(v.a)
+	}
+
+	#partial switch v.kind {
+	case .Proc_Lit:
+		pd := lower_proc_lit(l, v, name, name_pos)
+		if emit {
+			append(&l.procs, pd)
+		}
+		return
+	case .Asm_Template:
+		pd := lower_asm_decl(l, name_node, v)
+		if emit {
+			append(&l.procs, pd)
+		}
+		return
+	case .Proc_Group:
+		gd := ast.Proc_Group_Decl{
+			name = name,
+			name_pos = name_pos,
+			pos = name_pos,
+			private_file = take_private(l),
+			is_builtin_wrapper = l.pending_is_builtin,
+		}
+		members := make([dynamic]string, 0, len(v.list))
+		for m in v.list {
+			if m == nil {
+				continue
+			}
+			mn := dotted_name(m)
+			if mn != "" {
+				append(&members, mn)
+			}
+		}
+		gd.members = members[:]
+		if emit {
+			append(&l.proc_groups, gd)
+		}
+		return
+	case .Proc_Type:
+		ptd := ast.Proc_Type_Decl{
+			name = name,
+			name_pos = name_pos,
+			pos = name_pos,
+			type_expr = lower_type(l, v),
+			private_file = take_private(l),
+		}
+		if emit {
+			append(&l.proc_types, ptd)
+		}
+		return
+	case .Struct_Type:
+		sd := ast.Struct_Decl{
+			name = name,
+			name_pos = name_pos,
+			pos = name_pos,
+			private_file = take_private(l),
+		}
+		sd.is_raw_union = v.tags & 1 != 0
+		sd.is_packed = v.tags & 2 != 0
+		declared := poly_param_names(l, v.a)
+		saved_ps := len(l.helper.poly_scope)
+		for pn in declared {
+			append(&l.helper.poly_scope, pn)
+		}
+		sd.fields = lower_field_params(l, v.list)
+		resize(&l.helper.poly_scope, saved_ps)
+		for &fld in sd.fields {
+			parser.lower_fixup_bare_poly_te(fld.type_expr, declared[:])
+		}
+		if len(declared) > 0 {
+			sd.poly_names = declared[:]
+		}
+		if emit {
+			append(&l.structs, sd)
+		}
+		return
+	case .Enum_Type:
+		ed := ast.Enum_Decl{
+			name = name,
+			name_pos = name_pos,
+			pos = name_pos,
+			private_file = take_private(l),
+			underlying = lower_type(l, v.a),
+		}
+		fields := make([dynamic]ast.Enum_Field, 0, len(v.list))
+		for m in v.list {
+			if m == nil || m.kind != .Enum_Field_Value {
+				continue
+			}
+			ef := ast.Enum_Field{pos = m.begin}
+			if m.a != nil {
+				ef.name = m.a.text
+				ef.name_pos = m.a.begin
+			}
+			if m.b != nil {
+				ef.value = lower_expr(l, m.b)
+			}
+			append(&fields, ef)
+		}
+		ed.fields = fields[:]
+		if emit {
+			append(&l.enums, ed)
+		}
+		return
+	case .Union_Type:
+		ud := ast.Union_Decl{
+			name = name,
+			name_pos = name_pos,
+			pos = name_pos,
+			private_file = take_private(l),
+			no_nil = v.tags & 1 != 0,
+			shared_nil = v.tags & 2 != 0,
+		}
+		declared_u := poly_param_names(l, v.a)
+		saved_pu := len(l.helper.poly_scope)
+		for pn in declared_u {
+			append(&l.helper.poly_scope, pn)
+		}
+		variants := make([dynamic]^ast.Type_Expr, 0, len(v.list))
+		for tv in v.list {
+			append_variant(l, &variants, tv)
+		}
+		resize(&l.helper.poly_scope, saved_pu)
+		ud.variants = variants[:]
+		for tv in ud.variants {
+			parser.lower_fixup_bare_poly_te(tv, declared_u[:])
+		}
+		if len(declared_u) > 0 {
+			ud.poly_names = declared_u[:]
+		}
+		if emit {
+			append(&l.unions, ud)
+		}
+		return
+	case .Distinct_Type:
+		dd := ast.Distinct_Decl{
+			name = name,
+			name_pos = name_pos,
+			pos = name_pos,
+			underlying = lower_type(l, v.a),
+			private_file = take_private(l),
+		}
+		if emit {
+			append(&l.distincts, dd)
+		}
+		return
+	case .Bit_Set_Type:
+		bd := ast.Bit_Set_Decl{
+			name = name,
+			name_pos = name_pos,
+			pos = name_pos,
+			type_expr = lower_type(l, v),
+			private_file = take_private(l),
+		}
+		if emit {
+			append(&l.bit_sets, bd)
+		}
+		return
+	case .Bit_Field_Type:
+		sd := ast.Struct_Decl{
+			name = name,
+			name_pos = name_pos,
+			pos = name_pos,
+			private_file = take_private(l),
+			fields = lower_bit_field_params(l, v.list),
+		}
+		if emit {
+			append(&l.structs, sd)
+		}
+		return
+	case .Array_Type:
+		if v.d != nil && v.d.kind == .Basic_Directive && v.d.text == "simd" {
+			sd := ast.Simd_Decl{
+				name = name,
+				name_pos = name_pos,
+				pos = name_pos,
+				type_expr = lower_type(l, v),
+				private_file = take_private(l),
+			}
+			if emit {
+				append(&l.simd_types, sd)
+			}
+			return
+		}
+	}
+
+	// Plain constant (including type aliases like `MyInt :: int`).
+	lower_const_one(l, name_node, value, nil, emit || ctx.consts_only, ctx)
+}
+
+lower_const_one :: proc(l: ^Lower, name_node: ^Node, value: ^Node, type_node: ^Node, emit: bool, ctx: File_When) {
+	cd := ast.Const_Decl{
+		name = name_node.text,
+		name_pos = name_node.begin,
+		pos = name_node.begin,
+		private_file = take_private(l),
+		when_cond = ctx.when_cond,
+		when_neg = ctx.when_neg,
+	}
+	if type_node != nil {
+		cd.type_expr = lower_type(l, type_node)
+	}
+	if value != nil {
+		saved_force := l.force_array_lit
+		l.force_array_lit = const_prefix_is_compound(l, value)
+		cd.expr = lower_expr(l, value)
+		l.force_array_lit = saved_force
+		// Parse-time ternary selection, mirroring parse_const.
+		if cd.expr != nil && cd.expr.kind == .Ternary && cd.expr.left != nil {
+			if parser.lower_when_safe(&l.helper, cd.expr.left) {
+				if parser.lower_when_value(&l.helper, cd.expr.left) {
+					cd.expr = cd.expr.right
+				} else {
+					cd.expr = cd.expr.low
+				}
+			}
+		}
+	}
+	if emit {
+		append(&l.consts, cd)
+	}
+	if cd.expr != nil {
+		if cv, ok := parser.lower_eval_const_int(&l.helper, cd.expr); ok {
+			if l.helper.const_ints == nil {
+				l.helper.const_ints = make(map[string]int)
+			}
+			l.helper.const_ints[cd.name] = cv
+		}
+	}
+}
+
+append_variant :: proc(l: ^Lower, list: ^[dynamic]^ast.Type_Expr, n: ^Node) {
+	// A `Type when Cond else Other` union variant is selected at parse time by
+	// the production parser; parser2 keeps it as a Ternary_When_Expr.
+	if n != nil && n.kind == .Ternary_When_Expr {
+		cond := lower_expr(l, n.a)
+		if parser.lower_when_safe(&l.helper, cond) {
+			if parser.lower_when_value(&l.helper, cond) {
+				append_variant(l, list, n.b)
+			} else {
+				append_variant(l, list, n.c)
+			}
+			return
+		}
+	}
+	te := lower_type(l, n)
+	if te != nil {
+		append(list, te)
+	}
+}
+
+// poly_param_names extracts `$T` names from a polymorphic parameter Field_List.
+poly_param_names :: proc(l: ^Lower, n: ^Node) -> [dynamic]string {
+	names := make([dynamic]string, 0, 4)
+	if n == nil || n.kind != .Field_List {
+		return names
+	}
+	for f in n.list {
+		if f == nil || f.kind != .Field {
+			continue
+		}
+		for name_node in f.list {
+			if name_node != nil && name_node.kind == .Poly_Type && name_node.a != nil {
+				append(&names, name_node.a.text)
+			}
+		}
+	}
+	return names
+}
+
+collect_struct_poly_names :: proc(l: ^Lower, sd: ^ast.Struct_Decl) {
+	extra := make([dynamic]string, 0, 4)
+	for &f in sd.fields {
+		parser.lower_collect_type_poly_names(f.type_expr, &extra)
+	}
+	if len(extra) > 0 {
+		sd.poly_names = extra[:]
+	}
+}
+
+collect_union_poly_names :: proc(l: ^Lower, ud: ^ast.Union_Decl) {
+	extra := make([dynamic]string, 0, 4)
+	for v in ud.variants {
+		parser.lower_collect_type_poly_names(v, &extra)
+	}
+	if len(extra) > 0 {
+		ud.poly_names = extra[:]
+	}
+}
+
+// lower_file_expr_stmt drops file-scope `#assert(...)` expressions like the
+// production parser.
+lower_file_expr_stmt :: proc(l: ^Lower, n: ^Node) {
+	if n.a != nil && n.a.kind == .Call_Expr && n.a.a != nil && n.a.a.kind == .Basic_Directive {
+		switch n.a.a.text {
+		case "assert":
+			return
+		case "panic":
+			st := new_stmt_node(l)
+			st.kind = .Expr
+			st.pos = n.begin
+			st.expr = lower_expr(l, n.a)
+			return
+		}
+	}
+}

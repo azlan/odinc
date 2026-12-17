@@ -1,0 +1,642 @@
+// EXPERIMENTAL: procedure lowering and nested-declaration hoisting for the
+// parser2 frontend.
+//
+// The production parser hoists declarations found inside procedure bodies to
+// file scope while mangling their names, then rewrites references. parser2
+// keeps them as ordinary statements; this file reproduces the hoisting by
+// reusing the production parser's mangling pass (parser.lower_mangle_nested).
+package parser2
+
+import "../ast"
+import "../parser"
+import "core:fmt"
+
+// lower_proc_lit converts a parser2 Proc_Lit node into ast.Proc.
+lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl := true) -> ast.Proc {
+	pd := ast.Proc{
+		name = name,
+		name_pos = name_pos,
+		pos = name_pos,
+	}
+	saved_proc_name := l.cur_proc_name
+	l.cur_proc_name = name
+	if is_decl {
+		pd.private_file = take_private(l)
+		pd.is_test = l.pending_is_test
+		pd.is_init = l.pending_is_init
+		pd.is_fini = l.pending_is_fini
+		pd.deferred_kind = l.pending_deferred_kind
+		pd.deferred_name = l.pending_deferred_name
+		l.pending_is_test = false
+		l.pending_is_init = false
+		l.pending_is_fini = false
+		l.pending_deferred_kind = .None
+		l.pending_deferred_name = ""
+	}
+
+	type_node := n.a
+	if type_node != nil && type_node.kind == .Proc_Type {
+		params := lower_field_list_node(l, type_node.a, true)
+		pd.params = params
+		if type_node.b != nil {
+			results := lower_field_list_node(l, type_node.b, true)
+			if len(results) == 1 && results[0].name == "" && results[0].default_expr == nil && !results_parenthesized(l, type_node.b, results[0]) {
+				pd.return_type = results[0].type_expr
+			} else {
+				pd.returns = results
+			}
+		}
+		if type_node.diverging {
+			// `-> !` is `-> never` in the production AST (parse_results only
+			// records the diverging flag in parser2).
+			te := new_type_node(l)
+			te.kind = .Named
+			te.name = "never"
+			te.pos = type_node.begin
+			pd.return_type = te
+		}
+		for pr in params {
+			if pr.variadic {
+				pd.variadic = true
+			}
+		}
+		#partial switch type_node.cc {
+		case .Contextless:
+			pd.contextless = true
+		case .CDecl:
+			pd.contextless = true
+			pd.c_conv = true
+		}
+		if type_node.tags & (PROC_TAG_OPTIONAL_OK | PROC_TAG_OPTIONAL_ALLOCATOR_ERROR) != 0 {
+			pd.optional_ok = true
+		}
+		if type_node.tags & PROC_TAG_NO_BOUNDS_CHECK != 0 {
+			pd.no_bounds_check = true
+		}
+		if n.tags & (PROC_TAG_OPTIONAL_OK | PROC_TAG_OPTIONAL_ALLOCATOR_ERROR) != 0 {
+			pd.optional_ok = true
+		}
+		if n.tags & PROC_TAG_NO_BOUNDS_CHECK != 0 {
+			pd.no_bounds_check = true
+		}
+	}
+
+	poly := parser.lower_proc_poly_names(pd.params, pd.returns, pd.return_type)
+	pd.poly_names = poly[:]
+	parser.lower_fixup_bare_poly_params(pd.params, pd.returns, pd.return_type, l.helper.poly_scope[:])
+
+	pd.enclosing_poly_names = make([]string, len(l.helper.poly_scope))
+	copy(pd.enclosing_poly_names, l.helper.poly_scope[:])
+
+	pd.where_expr = lower_where_clauses(l, n.list2)
+
+	if n.b == nil {
+		// `proc(...) ---`: an uninitialized procedure declaration.
+		pd.is_foreign = true
+		pd.is_stub = true
+		l.cur_proc_name = saved_proc_name
+		return pd
+	}
+
+	saved_scope := len(l.helper.poly_scope)
+	for pn in pd.poly_names {
+		found := false
+		for existing in l.helper.poly_scope {
+			if existing == pn {
+				found = true
+				break
+			}
+		}
+		if !found {
+			append(&l.helper.poly_scope, pn)
+		}
+	}
+
+	snap_consts := len(l.helper.nested_consts)
+	snap_structs := len(l.helper.nested_structs)
+	snap_enums := len(l.helper.nested_enums)
+	snap_unions := len(l.helper.nested_unions)
+	snap_distincts := len(l.helper.nested_distincts)
+	snap_bit_sets := len(l.helper.nested_bit_sets)
+	snap_simds := len(l.helper.nested_simd_types)
+	snap_procs := len(l.helper.nested_procs)
+
+	body := lower_block_stmts(l, n.b)
+
+	if len(l.helper.poly_scope) > 0 {
+		for &nc in l.helper.nested_consts[snap_consts:] {
+			nc.is_poly_nested = true
+		}
+	}
+	parser.lower_mangle_nested(&l.helper, body, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs)
+
+	resize(&l.helper.poly_scope, saved_scope)
+	l.cur_proc_name = saved_proc_name
+	pd.body = body
+	return pd
+}
+
+// results_parenthesized recovers whether a result list came from `-> ( ... )`.
+// parser2 does not keep the parentheses, but the first result starts right
+// after the opening one, so scanning backwards over whitespace is exact.
+results_parenthesized :: proc(l: ^Lower, results_node: ^Node, first: ast.Param) -> bool {
+	if first.name != "" || first.default_expr != nil {
+		return true
+	}
+	pos := results_node.begin
+	if len(results_node.list) > 0 && results_node.list[0] != nil {
+		pos = results_node.list[0].begin
+	}
+	i := pos - 1
+	for i >= 0 && (l.src.text[i] == ' ' || l.src.text[i] == '\t' || l.src.text[i] == '\n' || l.src.text[i] == '\r') {
+		i -= 1
+	}
+	return i >= 0 && l.src.text[i] == '('
+}
+
+// lower_asm_decl converts a file-scope `name :: asm(...) [...] { ... }`
+// declaration, mirroring parse_asm_decl.
+lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
+	pd := ast.Proc{
+		name = name_node.text,
+		name_pos = name_node.begin,
+		pos = name_node.begin,
+		is_asm = true,
+		contextless = true,
+		private_file = take_private(l),
+	}
+	sig := v.a
+	if sig != nil && sig.kind == .Proc_Type {
+		if sig.a != nil {
+			pd.params = lower_field_list_node(l, sig.a, true)
+			// The production asm parser types a name uintptr unless the very
+			// next token after it is ':' (so `a, b: T` types a as uintptr).
+			for &prm in pd.params {
+				declared := false
+				if prm.name != "" {
+					i := prm.name_pos + len(prm.name)
+					for i < len(l.src.text) && (l.src.text[i] == ' ' || l.src.text[i] == '\t') {
+						i += 1
+					}
+					declared = i < len(l.src.text) && l.src.text[i] == ':'
+				}
+				if !declared {
+					te := new_type_node(l)
+					te.kind = .Named
+					te.name = "uintptr"
+					te.pos = prm.name_pos
+					prm.type_expr = te
+				}
+			}
+		}
+		if sig.b != nil {
+			results := lower_field_list_node(l, sig.b, true)
+			if len(results) == 1 && results[0].name == "" {
+				pd.return_type = results[0].type_expr
+			} else {
+				pd.returns = results
+			}
+		}
+	}
+	ins := make([dynamic]ast.Asm_Map, 0, 4)
+	outs := make([dynamic]ast.Asm_Map, 0, 4)
+	for spec in v.list {
+		if spec == nil || spec.kind != .Asm_Spec || spec.a == nil {
+			continue
+		}
+		sname := spec.a.text
+		tied := ""
+		if spec.b != nil {
+			tied = spec.b.text
+		}
+		reg := ""
+		if spec.d != nil {
+			if spec.d.kind == .Asm_Register {
+				reg = fmt.aprintf("%%%s", spec.d.text)
+			} else if spec.d.kind == .Ident {
+				reg = fmt.aprintf("%%%s", spec.d.text)
+			}
+		}
+		if tied != "" {
+			if reg != "" {
+				append(&ins, ast.Asm_Map{name = sname, reg = reg})
+				append(&outs, ast.Asm_Map{name = tied, reg = reg})
+			}
+		} else if reg != "" {
+			is_result := false
+			for r in pd.returns {
+				if r.name == sname {
+					is_result = true
+					break
+				}
+			}
+			if is_result {
+				append(&outs, ast.Asm_Map{name = sname, reg = reg})
+			} else {
+				append(&ins, ast.Asm_Map{name = sname, reg = reg})
+			}
+		}
+	}
+	pd.asm_ins = ins[:]
+	pd.asm_outs = outs[:]
+	pd.asm_body = v.text
+	pd.end_pos = v.end
+	return pd
+}
+
+// lower_where_clauses joins `where` clause expressions with `&&`, matching the
+// production parser's skip_where_clauses.
+lower_where_clauses :: proc(l: ^Lower, clauses: []^Node) -> ^ast.Expr {
+	saved_where := l.in_where
+	l.in_where = true
+	defer l.in_where = saved_where
+	result: ^ast.Expr = nil
+	for c in clauses {
+		cond := lower_expr(l, c)
+		if cond == nil {
+			continue
+		}
+		if result == nil {
+			result = cond
+		} else {
+			joined := new_expr_node(l)
+			joined.kind = .Binary
+			joined.binary_op = .LAnd
+			joined.pos = cond.pos
+			joined.left = result
+			joined.right = cond
+			result = joined
+		}
+	}
+	return result
+}
+
+// lower_block_stmts lowers a parser2 Block_Stmt node to a statement list.
+lower_block_stmts :: proc(l: ^Lower, n: ^Node) -> []^ast.Stmt {
+	if n == nil {
+		return nil
+	}
+	list: []^Node
+	if n.kind == .Block_Stmt {
+		list = n.list
+	} else {
+		return nil
+	}
+	return lower_stmt_list(l, list)
+}
+
+lower_stmt_list :: proc(l: ^Lower, list: []^Node) -> []^ast.Stmt {
+	stmts := make([dynamic]^ast.Stmt, 0, len(list))
+	for n in list {
+		s := lower_stmt(l, n)
+		if s != nil {
+			append(&stmts, s)
+		}
+	}
+	return stmts[:]
+}
+
+// lower_local_decl converts a local variable declaration Value_Decl.
+lower_local_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
+	s := new_stmt_node(l)
+	s.kind = .Var_Decl
+	if len(n.list) > 0 {
+		s.pos = n.list[0].begin
+	}
+	s.is_static = l.pending_is_static
+	s.is_thread_local = l.pending_is_thread_local
+	l.pending_is_static = false
+	l.pending_is_thread_local = false
+	if len(n.list) == 1 {
+		s.name = n.list[0].text
+		s.name_pos = n.list[0].begin
+	} else if len(n.list) > 1 {
+		names := make([]string, len(n.list))
+		positions := make([]int, len(n.list))
+		for name_node, i in n.list {
+			names[i] = name_node.text
+			positions[i] = name_node.begin
+		}
+		s.names = names
+		s.name_positions = positions
+	}
+	if n.a != nil {
+		s.type_expr = lower_type(l, n.a)
+	}
+	if len(n.list2) == 1 {
+		s.expr = lower_expr(l, n.list2[0])
+	} else if len(n.list2) > 1 {
+		exprs := make([]^ast.Expr, len(n.list2))
+		for v, i in n.list2 {
+			exprs[i] = lower_expr(l, v)
+		}
+		s.exprs = exprs
+	}
+	return s
+}
+
+// lower_nested_value_decl hoists a declaration found in a procedure body,
+// returning the marker statement the production parser leaves behind.
+lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
+	if len(n.attributes) > 0 {
+		process_attributes(l, n.attributes)
+	}
+	if n.is_mutable {
+		return lower_local_decl(l, n)
+	}
+	names := n.list
+	if len(names) == 0 {
+		return nil
+	}
+	name_node := names[0]
+
+	// `name: Type: value` typed constant.
+	if n.a != nil && len(n.list2) > 0 {
+		return nested_const_marker(l, n, 1)
+	}
+	if n.a != nil && len(n.list2) == 0 {
+		// A local declaration with a type but no initializer is mutable in
+		// practice; keep it local.
+		return lower_local_decl(l, n)
+	}
+	if len(names) > 1 {
+		return nested_const_marker(l, n, len(names))
+	}
+	if len(n.list2) == 0 {
+		return nested_const_marker(l, n, 1)
+	}
+	v := unparen(n.list2[0])
+	if v == nil {
+		return nested_const_marker(l, n, 1)
+	}
+
+	#partial switch v.kind {
+	case .Proc_Lit:
+		l.helper.nested_counter += 1
+		mangled := fmt.aprintf("__odinc_nested_%d_%s", l.helper.nested_counter, name_node.text)
+		pd := lower_proc_lit(l, v, mangled, name_node.begin)
+		pd.parent_proc_name = l.cur_proc_name
+		param_shadow := false
+		for prm in pd.params {
+			if prm.name == name_node.text {
+				param_shadow = true
+				break
+			}
+		}
+		parser.lower_rewrite_stmts_self_refs(pd.body, name_node.text, mangled, param_shadow)
+		append(&l.helper.nested_procs, pd)
+
+		s := new_stmt_node(l)
+		s.kind = .Var_Decl
+		s.pos = name_node.begin
+		s.name = name_node.text
+		s.name_pos = name_node.begin
+		alias := new_expr_node(l)
+		alias.kind = .Ident
+		alias.name = mangled
+		alias.pos = name_node.begin
+		s.expr = alias
+		return s
+
+	case .Proc_Group:
+		gd := ast.Proc_Group_Decl{
+			name = name_node.text,
+			name_pos = name_node.begin,
+			pos = name_node.begin,
+			private_file = private_file_value(l),
+			is_builtin_wrapper = l.pending_is_builtin,
+		}
+		members := make([dynamic]string, 0, len(v.list))
+		for m in v.list {
+			if m == nil {
+				continue
+			}
+			mn := dotted_name(m)
+			if mn != "" {
+				append(&members, mn)
+			}
+		}
+		gd.members = members[:]
+		append(&l.helper.nested_groups, gd)
+		return empty_marker(l, name_node.begin)
+
+	case .Struct_Type:
+		sd := ast.Struct_Decl{
+			name = name_node.text,
+			name_pos = name_node.begin,
+			pos = name_node.begin,
+			private_file = private_file_value(l),
+			fields = lower_field_params(l, v.list),
+		}
+		sd.is_raw_union = v.tags & 1 != 0
+		sd.is_packed = v.tags & 2 != 0
+		collect_struct_poly_names(l, &sd)
+		parser.lower_inject_struct_poly(&sd)
+		idx := len(l.helper.nested_structs)
+		append(&l.helper.nested_structs, sd)
+		return marker(l, name_node.begin, 2, idx, 1)
+
+	case .Enum_Type:
+		ed := ast.Enum_Decl{
+			name = name_node.text,
+			name_pos = name_node.begin,
+			pos = name_node.begin,
+			private_file = private_file_value(l),
+			underlying = lower_type(l, v.a),
+		}
+		fields := make([dynamic]ast.Enum_Field, 0, len(v.list))
+		for m in v.list {
+			if m == nil || m.kind != .Enum_Field_Value {
+				continue
+			}
+			ef := ast.Enum_Field{pos = m.begin}
+			if m.a != nil {
+				ef.name = m.a.text
+				ef.name_pos = m.a.begin
+			}
+			if m.b != nil {
+				ef.value = lower_expr(l, m.b)
+			}
+			append(&fields, ef)
+		}
+		ed.fields = fields[:]
+		idx := len(l.helper.nested_enums)
+		append(&l.helper.nested_enums, ed)
+		return marker(l, name_node.begin, 3, idx, 1)
+
+	case .Union_Type:
+		ud := ast.Union_Decl{
+			name = name_node.text,
+			name_pos = name_node.begin,
+			pos = name_node.begin,
+			private_file = take_private(l),
+			no_nil = v.tags & 1 != 0,
+			shared_nil = v.tags & 2 != 0,
+		}
+		declared_u := poly_param_names(l, v.a)
+		saved_pu := len(l.helper.poly_scope)
+		for pn in declared_u {
+			append(&l.helper.poly_scope, pn)
+		}
+		variants := make([dynamic]^ast.Type_Expr, 0, len(v.list))
+		for tv in v.list {
+			append_variant(l, &variants, tv)
+		}
+		resize(&l.helper.poly_scope, saved_pu)
+		ud.variants = variants[:]
+		for tv in ud.variants {
+			parser.lower_fixup_bare_poly_te(tv, declared_u[:])
+		}
+		if len(declared_u) > 0 {
+			ud.poly_names = declared_u[:]
+		}
+		collect_union_poly_names(l, &ud)
+		parser.lower_inject_union_poly(&ud)
+		idx := len(l.helper.nested_unions)
+		append(&l.helper.nested_unions, ud)
+		return marker(l, name_node.begin, 4, idx, 1)
+
+	case .Distinct_Type:
+		dd := ast.Distinct_Decl{
+			name = name_node.text,
+			name_pos = name_node.begin,
+			pos = name_node.begin,
+			private_file = private_file_value(l),
+			underlying = lower_type(l, v.a),
+		}
+		idx := len(l.helper.nested_distincts)
+		append(&l.helper.nested_distincts, dd)
+		return marker(l, name_node.begin, 5, idx, 1)
+
+	case .Bit_Set_Type:
+		bd := ast.Bit_Set_Decl{
+			name = name_node.text,
+			name_pos = name_node.begin,
+			pos = name_node.begin,
+			private_file = private_file_value(l),
+			type_expr = lower_type(l, v),
+		}
+		idx := len(l.helper.nested_bit_sets)
+		append(&l.helper.nested_bit_sets, bd)
+		return marker(l, name_node.begin, 6, idx, 1)
+
+	case .Bit_Field_Type:
+		sd := ast.Struct_Decl{
+			name = name_node.text,
+			name_pos = name_node.begin,
+			pos = name_node.begin,
+			private_file = private_file_value(l),
+			fields = lower_bit_field_params(l, v.list),
+		}
+		idx := len(l.helper.nested_structs)
+		append(&l.helper.nested_structs, sd)
+		return marker(l, name_node.begin, 2, idx, 1)
+
+	case .Array_Type:
+		if v.d != nil && v.d.kind == .Basic_Directive && v.d.text == "simd" {
+			sd := ast.Simd_Decl{
+				name = name_node.text,
+				name_pos = name_node.begin,
+				pos = name_node.begin,
+				private_file = private_file_value(l),
+				type_expr = lower_type(l, v),
+			}
+			idx := len(l.helper.nested_simd_types)
+			append(&l.helper.nested_simd_types, sd)
+			return marker(l, name_node.begin, 7, idx, 1)
+		}
+	}
+
+	return nested_const_marker(l, n, 1)
+}
+
+// nested_const_marker hoists constants (and proc-type aliases) into the
+// production parser's nested constant list.
+nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
+	idx := len(l.helper.nested_consts)
+	for i in 0 ..< count {
+		name_node: ^Node = nil
+		if i < len(n.list) {
+			name_node = n.list[i]
+		}
+		if name_node == nil {
+			break
+		}
+		cd := ast.Const_Decl{
+			name = name_node.text,
+			name_pos = name_node.begin,
+			pos = name_node.begin,
+			private_file = private_file_value(l),
+			when_cond = l.when_cond,
+			when_neg = l.when_neg,
+		}
+		if n.a != nil {
+			cd.type_expr = lower_type(l, n.a)
+		}
+		if i < len(n.list2) {
+			saved_force := l.force_array_lit
+			l.force_array_lit = const_prefix_is_compound(l, n.list2[i])
+			cd.expr = lower_expr(l, n.list2[i])
+			l.force_array_lit = saved_force
+			if cd.expr != nil && cd.expr.kind == .Ternary && cd.expr.left != nil {
+				if parser.lower_when_safe(&l.helper, cd.expr.left) {
+					if parser.lower_when_value(&l.helper, cd.expr.left) {
+						cd.expr = cd.expr.right
+					} else {
+						cd.expr = cd.expr.low
+					}
+				}
+			}
+		}
+		if cd.expr != nil {
+			if cv, ok := parser.lower_eval_const_int(&l.helper, cd.expr); ok {
+				if l.helper.const_ints == nil {
+					l.helper.const_ints = make(map[string]int)
+				}
+				l.helper.const_ints[cd.name] = cv
+			}
+		}
+		append(&l.helper.nested_consts, cd)
+	}
+	return marker(l, n.list[0].begin, 1, idx, count)
+}
+
+marker :: proc(l: ^Lower, pos: int, kind: u8, idx: int, count: int) -> ^ast.Stmt {
+	s := new_stmt_node(l)
+	s.kind = .Block
+	s.pos = pos
+	s.nested_kind = kind
+	s.nested_idx = idx
+	s.nested_count = count
+	return s
+}
+
+empty_marker :: proc(l: ^Lower, pos: int) -> ^ast.Stmt {
+	s := new_stmt_node(l)
+	s.kind = .Block
+	s.pos = pos
+	return s
+}
+
+// lower_nested_foreign_block processes a foreign block inside a procedure body,
+// hoisting its entries into the nested procedure/global lists.
+lower_nested_foreign_block :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
+	alias := ""
+	if n.a != nil && n.a.kind == .Ident && n.a.text != "_" {
+		alias = n.a.text
+	}
+	saved := l.foreign_alias
+	l.foreign_alias = alias
+	if n.b != nil && n.b.kind == .Block_Stmt {
+		for entry in n.b.list {
+			if entry == nil {
+				continue
+			}
+			if entry.kind == .Value_Decl {
+				lower_foreign_value(l, entry)
+			}
+		}
+	}
+	l.foreign_alias = saved
+	return empty_marker(l, n.begin)
+}
