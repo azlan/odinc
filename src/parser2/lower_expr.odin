@@ -298,8 +298,9 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 	case .String_Lit:
 		e.kind = .String_Literal
 		if bytes, bytes_ok := parser.lower_decode_string(&l.helper, l.src, tok); bytes_ok {
+			// ast.destroy_expr frees string_bytes; do not register the same
+			// buffer in owned_bytes or ast.destroy_file frees it twice.
 			e.string_bytes = bytes
-			append(&l.owned_bytes, bytes)
 		}
 	case .Kw_True:
 		e.kind = .Bool_Literal
@@ -684,7 +685,7 @@ lower_load_directive :: proc(l: ^Lower, args: []^Node) -> ^ast.Expr {
 				}
 				bytes := joined[:]
 				path.string_bytes = bytes
-				append(&l.owned_bytes, bytes)
+				// Owned by the expression (destroy_expr), not the file.
 			}
 		}
 	}
@@ -786,7 +787,6 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		bytes := make([]u8, len(l.src.path))
 		copy(bytes, l.src.path)
 		e.string_bytes = bytes
-		append(&l.owned_bytes, bytes)
 	case "directory":
 		e.kind = .String_Literal
 		last_slash := -1
@@ -802,13 +802,11 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		bytes := make([]u8, len(dir_str))
 		copy(bytes, dir_str)
 		e.string_bytes = bytes
-		append(&l.owned_bytes, bytes)
 	case "procedure":
 		e.kind = .String_Literal
 		bytes := make([]u8, len(l.cur_proc_name))
 		copy(bytes, l.cur_proc_name)
 		e.string_bytes = bytes
-		append(&l.owned_bytes, bytes)
 	case "line", "column":
 		e.kind = .Int_Literal
 		line, col := source.line_index_position(&l.line_index, n.begin)
@@ -844,7 +842,6 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		bytes := make([]u8, len(text))
 		copy(bytes, text)
 		e.string_bytes = bytes
-		append(&l.owned_bytes, bytes)
 	case:
 		e.kind = .Ident
 		e.name = fmt.aprintf("#%s", n.text)

@@ -182,3 +182,63 @@ test_lower_positions_map_to_source :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// String literal payloads have exactly one owner: the ast.Expr holding them
+// (ast.destroy_expr frees string_bytes). Registering the same buffer in
+// ast.File.owned_bytes as well made ast.destroy_file free it twice, which
+// aborted with "free(): invalid size" on large real files once the parser2
+// tree had been destroyed.
+@(test)
+test_lower_string_literal_owned_once :: proc(t: ^testing.T) {
+	f, ok := lower_text(t, `package test
+
+GREETING :: "hello"
+message :: "world"
+
+main :: proc() -> string {
+	return "body"
+}
+`)
+	if !ok || f == nil {
+		return
+	}
+	// The invariant behind the abort: a literal's bytes are owned by the expr
+	// (destroy_expr) and must not also appear in the file's ownership list.
+	for cd in f.consts {
+		if cd.expr == nil || cd.expr.kind != .String_Literal || cd.expr.string_bytes == nil {
+			continue
+		}
+		for bytes in f.owned_bytes {
+			testing.expect(t, raw_data(bytes) != raw_data(cd.expr.string_bytes))
+		}
+	}
+	// lower_text has already destroyed the parser2 tree; destroying the
+	// lowered file must free every payload exactly once.
+	ast.destroy_file(f)
+}
+
+// A foreign import path can be an arbitrary constant expression (e.g. a
+// `when` ternary), not only a string literal. Its node text is empty, which
+// used to slice [1:-1] in the string decoder and crash.
+@(test)
+test_lower_foreign_import_expression_path :: proc(t: ^testing.T) {
+	f, ok := lower_text(t, `package test
+
+foreign import lib {
+	"system:c",
+	"x" when true else "y",
+}
+
+main :: proc() {}
+`)
+	if !ok || f == nil {
+		return
+	}
+	defer ast.destroy_file(f)
+	// The plain literal path is kept; the expression path is not decodable
+	// into a library spec yet, but it must not crash.
+	testing.expect(t, len(f.foreign_libs) >= 1)
+	if len(f.foreign_libs) >= 1 {
+		testing.expect_value(t, f.foreign_libs[0].spec, "system:c")
+	}
+}
