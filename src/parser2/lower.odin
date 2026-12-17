@@ -1017,6 +1017,11 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		}
 		if len(declared) > 0 {
 			sd.poly_names = declared[:]
+			constraints := make([dynamic]string, 0, len(declared))
+			defaults := make([dynamic]^ast.Expr, 0, len(declared))
+			poly_param_constraints(l, v.a, &constraints, &defaults)
+			sd.poly_constraints = constraints[:]
+			sd.poly_defaults = defaults[:]
 		}
 		if emit {
 			append(&l.structs, sd)
@@ -1242,6 +1247,41 @@ poly_param_names :: proc(l: ^Lower, n: ^Node) -> [dynamic]string {
 		}
 	}
 	return names
+}
+
+// poly_param_constraints collects the constraint name (`int`, `typeid`, ...)
+// and default expression of every parameter in a polymorphic Field_List, in
+// the same order as poly_param_names. The production parser records these on
+// the declaration; sema uses them to tell value parameters from type ones.
+poly_param_constraints :: proc(l: ^Lower, n: ^Node, constraints: ^[dynamic]string, defaults: ^[dynamic]^ast.Expr) {
+	if n == nil || n.kind != .Field_List {
+		return
+	}
+	for f in n.list {
+		if f == nil || f.kind != .Field {
+			continue
+		}
+		for name_node in f.list {
+			if name_node == nil || name_node.kind != .Poly_Type || name_node.a == nil {
+				continue
+			}
+			constraint := ""
+			if f.a != nil {
+				#partial switch f.a.kind {
+				case .Ident:
+					constraint = f.a.text
+				case .Typeid_Type:
+					constraint = "typeid"
+				}
+			}
+			append(constraints, constraint)
+			def: ^ast.Expr = nil
+			if f.b != nil {
+				def = lower_expr(l, f.b)
+			}
+			append(defaults, def)
+		}
+	}
 }
 
 collect_struct_poly_names :: proc(l: ^Lower, sd: ^ast.Struct_Decl) {

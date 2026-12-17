@@ -130,6 +130,43 @@ test_lower_declarations :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_lower_struct_poly_constraints :: proc(t: ^testing.T) {
+	f, ok := lower_text(t, `package test
+
+Shared :: struct($N: int, $W: typeid, $D: int = 4) {
+	words: [N]W,
+}
+
+main :: proc() {}
+`)
+	if !ok || f == nil {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	found := false
+	for sd in f.structs {
+		if sd.name != "Shared" {
+			continue
+		}
+		found = true
+		testing.expect_value(t, len(sd.poly_names), 3)
+		testing.expect_value(t, len(sd.poly_constraints), 3)
+		if len(sd.poly_constraints) == 3 {
+			testing.expect_value(t, sd.poly_constraints[0], "int")
+			testing.expect_value(t, sd.poly_constraints[1], "typeid")
+			testing.expect_value(t, sd.poly_constraints[2], "int")
+		}
+		testing.expect_value(t, len(sd.poly_defaults), 3)
+		if len(sd.poly_defaults) == 3 {
+			testing.expect(t, sd.poly_defaults[0] == nil)
+			testing.expect(t, sd.poly_defaults[2] != nil)
+		}
+	}
+	testing.expect(t, found)
+}
+
+@(test)
 test_lower_positions_map_to_source :: proc(t: ^testing.T) {
 	f, ok := lower_text(t, LOWER_TEST_SOURCE)
 	if !ok || f == nil {

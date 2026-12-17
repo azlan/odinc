@@ -498,6 +498,11 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		if len(declared_s) > 0 {
 			sd.poly_names = declared_s[:]
+			constraints_s := make([dynamic]string, 0, len(declared_s))
+			defaults_s := make([dynamic]^ast.Expr, 0, len(declared_s))
+			poly_param_constraints(l, v.a, &constraints_s, &defaults_s)
+			sd.poly_constraints = constraints_s[:]
+			sd.poly_defaults = defaults_s[:]
 		}
 		collect_struct_poly_names(l, &sd)
 		if len(sd.poly_names) > 0 {
