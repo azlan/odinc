@@ -74,6 +74,7 @@ M_Op :: enum u8 {
 
 	// Memory and addresses.
 	Global_Addr, // dst = address of global `imm` (relocation against .Data)
+	Rodata_Addr, // dst = address of string literal `imm` (index into strings)
 	Proc_Addr,   // dst = address of procedure `imm` (proc_value fixup)
 	Load,        // dst = *[a]; type = loaded type
 	Store,       // *[a] = b; type = stored type
@@ -129,6 +130,7 @@ M_Function :: struct {
 	vregs:      [dynamic]VReg_Info,
 	params:     [dynamic]VReg, // vreg of each IR entry parameter, in order
 	calls:      [dynamic]int,  // callee procedure indices, in program order
+	strings:    [dynamic][]u8, // string literal bytes, by Rodata_Addr index
 	next_label: u32,
 	next_par:   u32, // next parallel-move group id
 	epilogue:   u32, // label bound at the end of the function
@@ -140,6 +142,7 @@ m_function_destroy :: proc(f: ^M_Function) {
 	delete(f.vregs)
 	delete(f.params)
 	delete(f.calls)
+	delete(f.strings)
 	f^ = M_Function{}
 }
 
@@ -223,6 +226,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .FPTrunc: return "fp_trunc"
 	case .Normalize: return "normalize"
 	case .Global_Addr: return "global_addr"
+	case .Rodata_Addr: return "rodata_addr"
 	case .Proc_Addr: return "proc_addr"
 	case .Load: return "load"
 	case .Store: return "store"

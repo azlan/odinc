@@ -146,6 +146,9 @@ Inst :: struct {
 	// Static layout facts: alloca size, blit size, field offset, ...
 	size:  i64,
 	align: i64,
+	// Const_Str only: the literal bytes (borrowed from the checked tree;
+	// the Function does not own them).
+	bytes: []u8,
 }
 
 Value :: struct {
@@ -326,6 +329,12 @@ const_int :: proc(b: ^Builder, type: types.ID, value: u64) -> Value_ID {
 
 const_float :: proc(b: ^Builder, type: types.ID, value: f64) -> Value_ID {
 	return append_inst(b, Inst{kind = .Const_Float, type = type, float_value = value})
+}
+
+// const_str creates a string/cstring literal value. `bytes` is borrowed and
+// must outlive the function (checked-tree string bytes do).
+const_str :: proc(b: ^Builder, type: types.ID, bytes: []u8) -> Value_ID {
+	return append_inst(b, Inst{kind = .Const_Str, type = type, bytes = bytes})
 }
 
 binary :: proc(b: ^Builder, kind: Inst_Kind, type: types.ID, x, y: Value_ID) -> Value_ID {

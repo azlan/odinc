@@ -305,7 +305,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
-	case .Alloca, .Global_Addr, .Proc_Addr:
+	case .Alloca, .Global_Addr, .Proc_Addr, .Rodata_Addr:
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
@@ -828,6 +828,28 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		off := lea_reg_rip(e, reg)
 		append(&s.m.relocations, elf.Relocation{
 			offset = u64(off), kind = .PC32, target = .Data, addend = i64(s.m.global_offsets[gi]) - 4,
+		})
+		enc_store_gp(s, inst.dst, reg)
+
+	case .Rodata_Addr:
+		// Emitted at encode time (selection runs during planning too, so
+		// appending to .rodata there would duplicate bytes).
+		bytes := s.fn.strings[int(inst.imm)]
+		str_off := len(s.m.rodata)
+		for b in bytes {
+			append(&s.m.rodata, b)
+		}
+		append(&s.m.rodata, 0)
+		if types.info_of(&s.m.program.types, inst.type).string_encoding == 1 {
+			append(&s.m.rodata, 0)
+		}
+		reg := Reg.RAX
+		if inst.dst.kind == .GP {
+			reg = Reg(u8(inst.dst.id))
+		}
+		off := lea_reg_rip(e, reg)
+		append(&s.m.relocations, elf.Relocation{
+			offset = u64(off), kind = .PC32, target = .Rodata, addend = i64(str_off) - 4,
 		})
 		enc_store_gp(s, inst.dst, reg)
 

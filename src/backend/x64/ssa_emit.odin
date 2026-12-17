@@ -138,12 +138,18 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		delete(calls)
 	}
 	for i in 0 ..< n {
-		fn, lowered, _ := ssa_function(m, i)
+		fn, lowered, lower_reason := ssa_function(m, i)
 		if !lowered {
+			if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+				fmt.eprintfln("ssa lower failed: %s (%s)", m.program.procs[i].name, lower_reason)
+			}
 			continue
 		}
 		mir: M_Function
-		sel_ok, _ := select_function(m, fn, &mir)
+		sel_ok, sel_reason := select_function(m, fn, &mir)
+		if !sel_ok && os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+			fmt.eprintfln("ssa select failed: %s (%s)", m.program.procs[i].name, sel_reason)
+		}
 		if sel_ok {
 			states[i] = .Ok
 			calls[i] = make([]int, len(mir.calls))

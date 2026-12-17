@@ -415,6 +415,29 @@ main :: proc() -> int {
 }`,
 		3,
 	},
+	{
+		"switch_int",
+		`package main
+f :: proc(x: int) -> int {
+	r := 0
+	switch x {
+	case 1:
+		r += 10
+		fallthrough
+	case 2:
+		r += 100
+	case 3..<6:
+		r += 1000
+	case:
+		r += 10000
+	}
+	return r
+}
+main :: proc() -> int {
+	return f(1) + f(3) + f(9)
+}`,
+		11110 % 256,
+	},
 }
 
 @(test)
@@ -436,15 +459,6 @@ test_lower_unsupported_cleanly :: proc(t: ^testing.T) {
 		needle: string,
 	}{
 		{
-			"string_local",
-			`package main
-main :: proc() -> int {
-	s := "hi"
-	return len(s)
-}`,
-			"unsupported",
-		},
-		{
 			"defer_stmt",
 			`package main
 f :: proc() {}
@@ -464,18 +478,18 @@ main :: proc() -> int {
 			"unsupported",
 		},
 		{
-			"switch_stmt",
+			"type_switch",
 			`package main
 main :: proc() -> int {
-	x := 2
-	switch x {
-	case 1:
-		return 1
+	x: any = 1
+	switch v in x.(type) {
+	case int:
+		return v
 	case:
 		return 0
 	}
 }`,
-			"unsupported statement",
+			"type switch",
 		},
 		{
 			"foreign_call",
@@ -951,6 +965,105 @@ both :: #force_no_inline proc(a: string, b: string) -> int {
 }
 main :: proc() -> int {
 	return both("hi", "three")
+}`,
+	},
+	{
+		"pair_string_eq",
+		// Distinct buffers with equal contents must compare equal: this is
+		// content equality through the eq-bytes helper, not word equality.
+		`package main
+eqs :: #force_no_inline proc(a, b: string) -> bool { return a == b }
+nes :: #force_no_inline proc(a, b: string) -> bool { return a != b }
+main :: proc() -> int {
+	a := [5]u8{'h', 'e', 'l', 'l', 'o'}
+	b := [5]u8{'h', 'e', 'l', 'l', 'o'}
+	c := [5]u8{'h', 'e', 'l', 'l', 'x'}
+	sa := transmute(string)a[:]
+	sb := transmute(string)b[:]
+	sc := transmute(string)c[:]
+	r := 0
+	if eqs(sa, sb) { r += 1 }
+	if nes(sa, sc) { r += 2 }
+	if eqs(sa, "hello") { r += 4 }
+	if nes(sa, "hell") { r += 8 }
+	return r
+}`,
+	},
+	{
+		"pair_string_slice",
+		`package main
+f :: #force_no_inline proc(s: string) -> int {
+	t := s[1:3]
+	u := s[3:]
+	v := s[:2]
+	w := s[2:2]
+	return len(t) * 100 + len(u) * 10 + len(v) + len(w) + int(t[0]) + int(u[0])
+}
+main :: proc() -> int {
+	return f("hello")
+}`,
+	},
+	{
+		"pair_slice_slice",
+		`package main
+f :: #force_no_inline proc(xs: []int) -> int {
+	t := xs[1:3]
+	return len(t) * 100 + t[0] + t[1]
+}
+g :: #force_no_inline proc(xs: []int) -> int {
+	return xs[2] + len(xs[3:])
+}
+main :: proc() -> int {
+	arr := [4]int{10, 20, 30, 40}
+	return f(arr[:]) + g(arr[:])
+}`,
+	},
+	{
+		"pair_bitset128",
+		`package main
+BS :: bit_set[0 ..< 128]
+union_bs :: #force_no_inline proc(a, b: BS) -> BS { return a + b }
+diff_bs :: #force_no_inline proc(a, b: BS) -> BS { return a - b }
+main :: proc() -> int {
+	r := union_bs({1, 70}, {2, 70})
+	d := diff_bs({1, 70}, {1})
+	n := 0
+	if 1 in r { n += 1 }
+	if 2 in r { n += 2 }
+	if 70 in r { n += 4 }
+	if 70 in d { n += 8 }
+	if 1 in d { n += 16 }
+	return n
+}`,
+	},
+	{
+		"pair_string_switch",
+		`package main
+f :: #force_no_inline proc(s: string) -> int {
+	switch s {
+	case "a":
+		return 1
+	case "bb", "cc":
+		return 2
+	case:
+		return 3
+	}
+}
+main :: proc() -> int {
+	return f("a") + f("bb") + f("cc") + f("zz")
+}`,
+	},
+	{
+		"pair_string_literal",
+		`package main
+lit :: #force_no_inline proc() -> string { return "hello" }
+ident :: #force_no_inline proc(s: string) -> string { return s }
+eqs :: #force_no_inline proc(a, b: string) -> bool { return a == b }
+main :: proc() -> int {
+	r := len(lit()) * 10 + len(ident("abc"))
+	if eqs(lit(), "hello") { r += 100 }
+	if eqs(ident("xy"), "hello") { r += 1000 }
+	return r % 251
 }`,
 	},
 }

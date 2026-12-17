@@ -325,6 +325,24 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = inst.type, dst = m_vreg(v), imm = i64(bits)})
 
+	case .Const_Str:
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		str_idx := i64(len(s.mir.strings))
+		append(&s.mir.strings, inst.bytes)
+		m_emit(s.mir, M_Instr{op = .Rodata_Addr, type = inst.type, dst = m_vreg_word(v, 0), imm = str_idx})
+		if ir.value_class(s.tt, inst.type) == .Pair_Int {
+			elem := types.elem_of(s.tt, inst.type)
+			esize := types.size_of(s.tt, elem)
+			if esize <= 0 {
+				sel_fail(s, "string literal of zero-sized element")
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg_word(v, 1), imm = i64(len(inst.bytes) / esize)})
+		}
+
 	case .Undef:
 		v := sel_vreg(s, inst.result)
 		if s.failed {
@@ -729,10 +747,9 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		for w in 0 ..< words {
-			wt := arg_types[i]
-			if words > 1 {
-				wt = s.fn.values[int(args[i + 1])].type
-			}
+			// Each word of a 2-word stack argument is a plain machine word:
+			// the pair type itself is not a memory-encodable kind.
+			wt := words > 1 ? types.INT : arg_types[i]
 			if !sel_mem_kind_ok(s, wt) && words == 1 {
 				sel_fail(s, "stack argument of unsupported type")
 				return

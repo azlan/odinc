@@ -105,6 +105,9 @@ Lowerer :: struct {
 	entry:      Block_ID,
 	local_addr: []Value_ID, // alloca per checked local (INVALID = none/unsupported)
 	loops:      [dynamic]Loop_Target,
+	// Fallthrough target of the case body currently being lowered
+	// (INVALID_BLOCK outside a switch case).
+	fallthrough_bb: Block_ID,
 	failed:     bool,
 	reason:     string, // owned (fmt.aprintf) when set
 	terminated: bool,   // current block already has its terminator
@@ -402,6 +405,17 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	case .For:
 		lower_for(l, stmt)
 
+	case .Switch:
+		lower_switch(l, stmt)
+
+	case .Fallthrough:
+		if l.fallthrough_bb == INVALID_BLOCK {
+			lower_fail(l, "fallthrough outside a switch case")
+			return
+		}
+		br(&l.b, l.fallthrough_bb)
+		l.terminated = true
+
 	case .Break, .Continue:
 		if len(l.loops) == 0 {
 			lower_fail(l, "break/continue outside a loop")
@@ -416,11 +430,12 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 			}
 		}
-		if stmt.kind == .Break {
-			br(&l.b, target.break_bb)
-		} else {
-			br(&l.b, target.continue_bb)
+		dest := target.break_bb if stmt.kind == .Break else target.continue_bb
+		if dest == INVALID_BLOCK {
+			lower_fail(l, "break/continue without a target")
+			return
 		}
+		br(&l.b, dest)
 		l.terminated = true
 
 	case:
@@ -540,6 +555,170 @@ lower_for :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	l.terminated = false
 }
 
+// lower_switch lowers a switch as a chain of compare-and-branch blocks to the
+// case bodies (in source order), falling through to the default body or the
+// exit block. Range cases lower to two compares. The switch is pushed as a
+// break target whose continue target is the enclosing loop's, so break and
+// continue keep their Odin meanings inside cases. Type switches and
+// reference bindings fall back.
+@(private)
+lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	if stmt.is_type_switch {
+		lower_fail(l, "type switch")
+		return
+	}
+	if stmt.init != nil {
+		lower_stmt(l, stmt.init)
+		if l.failed || l.terminated {
+			return
+		}
+	}
+	for c in stmt.cases {
+		if c.bound_local >= 0 && c.bound_ref {
+			lower_fail(l, "switch with reference binding")
+			return
+		}
+	}
+	has_tag := stmt.expr != nil
+	tag := INVALID_VALUE
+	tag_type := types.INVALID
+	if has_tag {
+		tag = lower_expr(l, stmt.expr)
+		if l.failed {
+			return
+		}
+		tag_type = stmt.expr.type
+	}
+	exit_bb := create_block(&l.b)
+	body_bbs := make([]Block_ID, len(stmt.cases))
+	defer delete(body_bbs)
+	default_idx := -1
+	for _, ci in stmt.cases {
+		body_bbs[ci] = create_block(&l.b)
+		if stmt.cases[ci].is_default {
+			default_idx = ci
+		}
+	}
+	signed_tag := has_tag && types.is_signed_integer(l.tt, tag_type)
+	for ci in 0 ..< len(stmt.cases) {
+		c := &stmt.cases[ci]
+		if c.is_default {
+			continue
+		}
+		for v in c.values {
+			next_bb := create_block(&l.b)
+			if has_tag && v.kind == .Range_Expr {
+				hi_bb := create_block(&l.b)
+				lo_raw := lower_expr(l, v.left)
+				if l.failed {
+					return
+				}
+				lo := convert_value(l, lo_raw, v.left.type, tag_type)
+				if l.failed {
+					return
+				}
+				ge := icmp(&l.b, signed_tag ? .Ge : .Uge, types.BOOL, tag, lo)
+				cond_br(&l.b, ge, hi_bb, next_bb)
+				switch_block(&l.b, hi_bb)
+				l.terminated = false
+				hi_raw := lower_expr(l, v.right)
+				if l.failed {
+					return
+				}
+				hi := convert_value(l, hi_raw, v.right.type, tag_type)
+				if l.failed {
+					return
+				}
+				hi_pred: Cmp_Pred = v.or_index == 1 ? (signed_tag ? .Le : .Ule) : (signed_tag ? .Lt : .Ult)
+				le := icmp(&l.b, hi_pred, types.BOOL, tag, hi)
+				cond_br(&l.b, le, body_bbs[ci], next_bb)
+			} else if has_tag {
+				val_raw := lower_expr(l, v)
+				if l.failed {
+					return
+				}
+				val := convert_value(l, val_raw, v.type, tag_type)
+				if l.failed {
+					return
+				}
+				cond := lower_binary(l, .Eq, tag_type, types.BOOL, tag, val)
+				if l.failed {
+					return
+				}
+				cond_br(&l.b, cond, body_bbs[ci], next_bb)
+			} else {
+				cond := lower_expr(l, v)
+				if l.failed {
+					return
+				}
+				cond_br(&l.b, cond, body_bbs[ci], next_bb)
+			}
+			switch_block(&l.b, next_bb)
+			l.terminated = false
+		}
+	}
+	if default_idx >= 0 {
+		br(&l.b, body_bbs[default_idx])
+	} else {
+		br(&l.b, exit_bb)
+	}
+
+	outer_continue := INVALID_BLOCK
+	if len(l.loops) > 0 {
+		outer_continue = l.loops[len(l.loops) - 1].continue_bb
+	}
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label})
+	saved_fallthrough := l.fallthrough_bb
+	for ci in 0 ..< len(stmt.cases) {
+		c := &stmt.cases[ci]
+		switch_block(&l.b, body_bbs[ci])
+		l.terminated = false
+		l.fallthrough_bb = ci + 1 < len(stmt.cases) ? body_bbs[ci + 1] : exit_bb
+		if c.bound_local >= 0 {
+			if !has_tag || c.bound_type != tag_type {
+				lower_fail(l, "switch binding of unsupported type")
+				break
+			}
+			addr := local_slot(l, c.bound_local)
+			if l.failed {
+				break
+			}
+			store(&l.b, addr, tag)
+		}
+		for s in c.body {
+			if l.failed || l.terminated {
+				break
+			}
+			lower_stmt(l, s)
+		}
+		if l.failed {
+			break
+		}
+		if !l.terminated {
+			if c.has_fallthrough {
+				br(&l.b, l.fallthrough_bb)
+			} else {
+				br(&l.b, exit_bb)
+			}
+		}
+	}
+	pop(&l.loops)
+	l.fallthrough_bb = saved_fallthrough
+	if l.failed {
+		return
+	}
+	switch_block(&l.b, exit_bb)
+	if len(l.fn.blocks[int(exit_bb)].preds) == 0 {
+		// No edge reaches the exit (every case returns and there is a
+		// default): the block is dead, like an if/else whose arms both
+		// return.
+		unreachable(&l.b)
+		l.terminated = true
+	} else {
+		l.terminated = false
+	}
+}
+
 @(private)
 lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
@@ -580,6 +759,14 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Bool_Literal:
 		return const_int(&l.b, e.type, e.bool_value ? 1 : 0)
+
+	case .String_Literal:
+		k := types.kind_of(l.tt, e.type)
+		if k != .String && k != .CString {
+			lower_fail(l, "string literal of unsupported type")
+			return INVALID_VALUE
+		}
+		return const_str(&l.b, e.type, e.string_bytes)
 
 	case .Nil_Literal:
 		if value_class(l.tt, e.type) != .Int {

@@ -116,6 +116,8 @@ dump_inst :: proc(buf: ^strings.Builder, fn: ^Function, inst: ^Inst) {
 		fmt.sbprintf(buf, "const_int %d", i64(inst.int_value))
 	case .Const_Float:
 		fmt.sbprintf(buf, "const_float %v", inst.float_value)
+	case .Const_Str:
+		fmt.sbprintf(buf, "const_str %q", string(inst.bytes))
 	case .Global_Addr:
 		fmt.sbprintf(buf, "global_addr %d", inst.int_value)
 	case .Proc_Addr:
