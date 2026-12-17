@@ -1,0 +1,400 @@
+# Per-package checked interface cache ("Odin export data")
+
+Design note plus a working first slice. Status: **S0 implemented** (type-table
+serializer/deserializer with round-trip tests). The default pipeline is unchanged; the
+new code is only reached from tests. Background and ranking: `docs/go_compiler_lessons.md`
+(rank 1). Go reference: `cmd/compile/internal/noder/{writer,reader,linker}.go`,
+`internal/pkgbits`, `cmd/go/internal/work` (action IDs).
+
+## 0. Summary
+
+Today every fresh `odinc check`/`build` process re-reads, re-parses and re-checks every
+imported package from source. The existing whole-program cache only helps exact repeats,
+and the stdlib validation stamp (`src/driver/driver.odin:126-199`) only prunes *bodies*
+that were validated once, all-or-nothing per import graph.
+
+The target is Go-style export data: each package P is checked once and its checked
+surface is serialized, keyed by content, and loaded by importers instead of P's source.
+This document specifies what P's interface must contain, how type identity survives a
+process boundary, the format, keying, invalidation, how the checker consumes it, the
+risks, and the slice plan. Section 11 records what S0 actually delivered.
+
+## 1. Problem and constraints
+
+Measured shape (from `docs/go_compiler_lessons.md`): bst check ~126-140 ms of which
+discover ~25-30 ms, parse ~22-26 ms wall, sema ~48-55 ms; core:slice's combined test check
+was ~5 min, now ~16 s after sema lookup work. Every one of those numbers is paid again by
+every process that imports the same stdlib package.
+
+Odin-specific constraints that make this harder than Go:
+
+- **Flattening.** `packages.load_program` merges all imported files into one `ast.File`
+  and mangles top-level names as `__pkgN$Name` (`src/packages/packages.odin:275-449`,
+  `1872`). There is no package boundary left inside sema.
+- **Per-specialization generics.** A generic proc is checked again per
+  `(template, bounds, int/string bounds)` from its AST body (`instantiate_generic`,
+  `src/sema/sema.odin:7729`). An interface
+  that drops template bodies cannot specialize.
+- **AST-driven checking.** Const values, array lengths, `when` conditions, default
+  parameter values, struct layout and anonymous types all come from AST nodes.
+- **Global interning table.** `types.Table` assigns append-only integer IDs and keeps
+  per-kind interning maps (`src/types/types.odin:166-216`); an ID is meaningful only in
+  one process.
+- **Whole-program cache only.** `context_key` = compiler fingerprint + main path + flags,
+  validated over file stats (`src/driver/cache.odin:177-215`, `266-350`). One changed file
+  invalidates everything.
+- `tests/run.sh` sets `ODINC_NO_CACHE=1`, so the test harness gets no interface cache for
+  free; it needs a read-only interface store or prebuilt interfaces.
+
+## 2. What a package interface must contain
+
+An interface is the complete checked surface of one package: everything a later process
+needs to resolve names, types, constants, globals and calls into P without reading P's
+source.
+
+| Category | Contents | Why |
+| --- | --- | --- |
+| Identity | canonical package path, package name, ordered file list with per-file content hash and `included` flag, import alias maps (file-scoped), platform/build-tag state | cache key, diagnostics, name resolution |
+| Named types | every top-level type declaration: struct, enum, union, distinct, bit_set, SIMD, matrix, proc type. Fully qualified original name; kind; size/align; fields with names, types, offsets, tags, `using`/`subtype`; enum members and values; union variants and tag layout; bit-set element/range/underlying; distinct base; SOA shape | layout, member selection, conversions |
+| Type table delta | every `types.Table` entry P created: `Info` rows, `Struct_Data`, `Proc_Data`, `Union_Data`, and the interning/alias maps that let importers re-find them | type identity across packages |
+| Constants | name -> `Const_Value` (type ID, integer/float/bool/string/aggregate payload), including untyped values and the active `when` branch | const eval, array lengths |
+| Globals | name -> type, `is_const`, thread-local, foreign link name, initializer form, init proc order | codegen, init order |
+| Procedures | name -> signature (params with names/defaults, returns, variadic, contextless, foreign, never), plus body availability (see below) | calls, proc values, reachability |
+| Proc groups | group name and members | overload resolution |
+| Generic templates | template identity, polymorphic parameter names, defaults and constraints, and enough body representation to specialize | generic calls |
+| Foreign libs | `foreign import` specs | linking |
+| Init/fini | the list and order of `@(init)`/`@(fini)` procs | program behavior |
+| Misc | anon enum members, `missing_member_positions` (only if AST is cached), enum info tables | diagnostics, member lookup |
+
+**Exported vs file-visible vs private.** Top-level names in Odin are package-scoped: any
+file of P sees all top-level declarations of P (subject to `@(private)`/`@(private="file")`
+for *other* packages). Downstream packages only need P's exported surface, but:
+
+- exported generic templates may call private helpers, so any private declaration
+  reachable from an exported template must be in the interface (or the template body
+  must be re-checked with P's private scope available);
+- `@(init)`/`@(fini)` procs are private by nature but run, so they are part of the
+  interface;
+- constants used in array lengths or `when` conditions can be private and still leak
+  into exported layouts.
+
+The safe first rule is: **include every top-level declaration of P**, with a visibility
+tag. Size is not the problem (an interface is kilobytes); missing a declaration is.
+
+**Body forms for procedures.** Three options, in increasing order of complexity:
+
+1. *Signature only* for non-generic procs. Bodies are not needed downstream unless the
+   proc is generic (specialization re-checks the body) or the backend must emit it.
+2. *Template AST* (serialized AST or the cached AST) for generic procs. This is the
+   minimum for correctness with per-specialization checking.
+3. *Pre-instantiated checked bodies* for the specializations P already produced, as a
+   warm-start cache. This is rank 3 of the Go lessons (hash-keyed instantiation) and can
+   come later.
+
+For `odinc check`, option 1+2 is enough. For `odinc build`, emission still needs bodies
+or a per-package object/emission cache; the interface alone speeds the front end.
+
+## 3. Type identity across processes
+
+### 3.1 The problem
+
+`types.ID` is an index into an append-only per-program table. `table_init` produces a
+deterministic builtin prefix (same compiler => same prefix), so IDs below that prefix
+are process-stable. Every ID created while checking packages is not: it depends on what
+else was checked before it, in what order.
+
+Storing raw IDs in an interface and pasting them into another process's table would
+alias unrelated types. The interface must store *portable references*.
+
+### 3.2 Canonical type keys
+
+Every type gets a canonical key, computed recursively and memoized per ID:
+
+```
+named      n:<package-path>#<DeclName>          (anchor; includes instantiations)
+pointer    p:<k(elem)>
+multi      mp:<k(elem)>
+slice      sl:<k(elem)>
+dynamic    dy:<k(elem)>                         (+ fixed-cap: dy:<cap>:<k(elem)>)
+array      ar:<len>:<k(elem)>                   (+ <sparse>/enum index: ars:...)
+enum-array ae:<k(index-enum)>:<k(elem)>
+map        mp2:<k(key)>:<k(value)>
+bit-set    bs:<k(elem)>:<lo>:<hi>:<k(underlying)>
+simd       si:<lanes>:<k(elem)>
+matrix     mx:<rows>:<cols>:<row-major>:<k(elem)>
+proc       pr:<k(p0),...>-><k(r0),...>:<variadic>:<contextless>
+struct     st:<field name>:<k(type)>@<offset>,... ;<size>/<align>
+union      un:<k(v0),...>:<no-nil>:<shared-nil>
+distinct   di:<k(base)>   (named distincts use their named key)
+soa        soa:<kind>:<n>:<k(elem)>
+```
+
+Two properties make this terminate and stay unambiguous:
+
+- **Named types are anchors.** Recursion stops at any type registered by a
+  fully-qualified name, so `Node` containing `^Node` is `n:...#Node` -> struct fields
+  reference `p:n:...#Node` and never unfold `Node` again.
+- **Anonymous recursive types are inexpressible in Odin source** without a named
+  declaration in the cycle, so every cycle contains an anchor.
+
+The key is used for identity, not equality of spelling: two structurally identical
+anonymous types produce the same key, which is exactly what the existing in-process
+interning maps already enforce (`pointer_ids`, `array_ids`, `slice_ids`, ...).
+
+### 3.2.1 Names are program-local
+
+The flattened program renames `foo.Bar` to `__pkgN$Bar`, where N is import discovery
+order. Interfaces must store the *original* package path and declaration name; the
+importer maps them to whatever `__pkgM$` prefix the current program assigned. Likewise
+the interface's own internal name strings are stored unmangled and re-mangled (or kept
+verbatim with an alias) on import. Prototype v0 sidesteps this by importing into a table
+built by the same process's `table_init` and requiring the target to be a prefix, but
+the format must not depend on `__pkgN$` staying stable.
+
+### 3.3 Import algorithm (target design)
+
+For an interface of P loaded into a table that already contains other packages:
+
+1. **Read nodes** into a staging array. Node references are interface-local indices;
+   scalar values and names are copied.
+2. **Anchor pass.** For each named node, look up the fully-qualified name in the local
+   `named_ids`/`aliases` (after mapping P's package path to the local prefix). If found,
+   `remap[node] = local_id` and the node's payload is skipped (it must match; verify in
+   debug builds). Named nodes are ordered by dependency (a struct field may name a type
+   declared later, so this is a worklist, not a single pass).
+3. **Materialize pass.** For each remaining node in dependency order, compute its
+   canonical key from already-remapped children and look it up in the matching interning
+   map. Hit: `remap[node] = existing`. Miss: call the same `add_*` constructor the
+   checker uses, so the local interning maps stay authoritative, then record the new ID.
+4. **Patch pass.** Aggregate placeholders are created early and patched late (the
+   checker already does this: `add_struct_placeholder` then fill `Struct_Data`). After
+   all nodes are materialized, rewrite every stored ID in field/variant/param lists
+   through `remap`.
+5. **Register maps.** Merge alias/name maps, constant maps, and enum member values.
+6. **Verify.** Re-export the imported state and compare it with the input bytes
+   (canonical format); mismatch means a bad interface, not a bad check.
+
+This is what makes two packages that both import `foo` converge on the same local ID for
+`foo.Bar`, which is the whole point.
+
+### 3.4 What S0 proves
+
+S0 implements steps 1-5 in the degenerate case: the target table must already be a
+prefix of the exported state (a fresh `table_init` table is the builtin prefix), so the
+remap is the identity and no canonical-key pass is needed. It proves the format carries
+every piece of table state faithfully and that IDs, interning maps and names come back
+identical. Merge/dedup is S1.
+
+## 4. Format
+
+Versioned and flag-gated like Go's pkgbits (`internal/pkgbits/version.go`, `doc.go`):
+
+```
+header   magic[8] "ODINXD01"
+         u16 format_version
+         u16 flags                     // feature flags for core-payload fields
+core     infos                         u32 count + rows
+         structs / proc_types / unions u32 count + rows
+         proc_infos                    u32 count + ids
+         maps                          u32 count + sorted entries, one group per map
+         enum member values            u32 count + (string,u64), keys copied into arena
+         anon enum members             u32 count + (id, members)
+         missing_member_positions      u32 count + ints
+sections repeated (u16 id, u32 byte length, payload) until EOF
+```
+
+Rules:
+
+- **Little-endian, fixed-width** in v0 (`u8/u16/u32/u64`, `bool` = 0/1, ID = u32,
+  string = u32 length + bytes). v1 should move to uvarint/zigzag for IDs and counts.
+- **Deterministic:** every map is sorted (numeric for ID keys, lexicographic for string
+  keys) before writing. No pointers, addresses, mtimes or iteration order leak into the
+  bytes. This makes the output usable as a content key and lets tests assert byte
+  equality.
+- **Flags gate fields, sections gate additions.** An unknown flag bit is rejected
+  (`Unsupported_Flags`); an unknown trailing section is skipped. Bump the version for
+  incompatible layout changes, add a flag/section for compatible ones.
+- **Self-describing counts are bound-checked** against the remaining input before any
+  allocation (`er_count`), so a corrupt file cannot request a huge allocation.
+- **Future:** a string table (dedup of the many repeated type names), element offsets
+  for lazy random access (the Go reader instantiates objects on demand and mmaps the
+  file), and a checksum section. v0 reads linearly and does not mmap.
+
+Format inventory in v0: `Info` (all 25 semantic fields), `Struct_Data`/`Field`,
+`Proc_Data`, `Union_Data`, `proc_infos`, and the 19 persistent maps. Not serialized:
+
+- `generic_structs`/`generic_unions` (AST-backed; `export_table` returns
+  `Unsupported_State` when present) - they belong to the AST part of the interface;
+- substitution stacks and their indexes (per-check state, empty at rest);
+- `generic_insts`/`generic_union_insts`/`generic_struct_lookup` (per-session caches);
+- `anon_struct_ids`/`anon_union_ids`/`anon_enum_ids` (keyed by AST pointer; the
+  string-keyed `anon_struct_shapes` map *is* serialized, as it is the stable identity);
+- `enum_key_arena` (rebuilt from the member-value keys on import).
+
+## 5. Cache keying
+
+Per-package action ID, in the spirit of Go's `buildActionID`:
+
+```
+interface_key(P) = H(
+    compiler_fingerprint,          // includes format version
+    package_path,                  // resolved absolute directory/file
+    for each file of P in deterministic order:
+        file_path, included_flag, content_bytes
+    for each direct import Q: interface_key(Q)   // transitive by composition
+    check-affecting flags (target OS/arch, defines, test mode)
+)
+```
+
+Notes:
+
+- This is the same information `packages.load_program` already accumulates into
+  `ctx.fingerprint` (path + included flag + contents, `packages.odin:1413-1419`), but
+  scoped per package instead of whole-program, and composed with dependency keys
+  instead of the main file text.
+- The compiler fingerprint today is stat-based (`size, mtime, inode` of
+  `/proc/self/exe`, `cache.odin:156-174`). That is cheap but can miss a rebuilt binary
+  with identical stats; a content hash (or embedded build ID) is the robust version.
+  It is a global invalidation knob, so over-invalidating is safe.
+- Storage is content-addressed: `key -> blob` under `ODINC_CACHE_DIR`, with a manifest
+  of stat metadata per key (same trick as `cache.odin:266-350`) so a warm lookup costs
+  one stat per file, not a re-hash.
+- Unlike the whole-program `context_key`, the package key does **not** include the main
+  file path or main text: stdlib interfaces are shared by every program.
+
+## 6. Invalidation
+
+| Change | Effect |
+| --- | --- |
+| Compiler rebuilt/changed | compiler fingerprint changes -> every interface key changes |
+| File of P edited/added/removed | P's key changes; every dependent's key changes transitively (imported key is an input) |
+| `when`/build-tag/platform change | per-file `included` flags and platform flags are in the key |
+| `ODIN_ROOT`/collection roots change | resolved package paths change -> different keys |
+| Dependency interface changes | propagated by key composition, no global flush |
+| Corrupt/partial blob | magic/version/flags/length checks reject it; fall back to source check |
+| Stale manifest entry | stat validation fails; blob is ignored (and may be trimmed by mtime like the existing cache) |
+
+No manual invalidation and no version-wide flushes beyond the compiler fingerprint.
+
+## 7. How sema consumes it (skip-check path)
+
+Pragmatic staged path, keeping the flattened AST:
+
+1. `packages.load_program` resolves imports as today, but for each package with a valid
+   interface it records `(package index -> interface blob)` instead of parsing/merging
+   that package's files. (Parsing is lazy already: files are queued and parsed by the
+   pool; an interface hit removes jobs from the pool.)
+2. In `check_impl`, after `types.table_init`, import interfaces in dependency order.
+   This populates the type table, names, const values, globals and proc signatures
+   exactly as if the declarations had been checked.
+3. Declaration-collection loops skip declarations whose owning package has an
+   imported interface. The loops are already per-decl; the new part is a package-origin
+   marker on each decl (the loader knows which package each AST file came from).
+4. Reachability seeds stay the same (`main`, `@(init)`, `@(fini)`, default context).
+   Calls into an interfaced package resolve against imported signatures and never
+   enqueue bodies. Generic calls still instantiate from the template AST, which means
+   either keeping P's parsed AST available for templates or serializing the template
+   AST into the interface.
+5. On any inconsistency (missing name, type mismatch, version/flag mismatch), abandon
+   the interface for that package and run the normal check path. Correctness never
+   depends on the cache being right; only speed does.
+
+The end state (Go-style) removes flattening for interfaced packages entirely: sema
+checks the main package against interface-provided scopes. That is a much larger change
+and is not required for the first wins.
+
+For `build`, interfaces speed the front end; code emission for imported procs still
+needs bodies or a package-level object cache. The incremental daemon's per-proc
+emission replay is the natural partner.
+
+## 8. Correctness strategy
+
+- **Differential gate.** For every package, run the normal check and the
+  interface-driven check in separate processes; compare diagnostics exactly and compare a
+  canonical summary of the checked program (type-table export plus per-proc checked
+  statement counts/names). Any divergence fails the gate.
+- **Producer only from success.** An interface is written only from a check with zero
+  diagnostics, into a temp file renamed atomically.
+- **Self-validation.** Re-export imported state and compare bytes (already done in the
+  S0 sema test). In debug builds, verify reused named types structurally.
+- **Corpus.** The official Odin test sources and the stdlib differential suites already
+  exercised by the project; they cover the weird corners (when, private, generics,
+  foreign).
+
+## 9. Risks
+
+| Risk | Why it bites | Mitigation |
+| --- | --- | --- |
+| Semantic drift | when-conditions, file-scoped imports, private decls reachable from templates, proc groups, init order | include everything; differential gate; conservative fallback |
+| Type identity bugs | duplicate types, wrong dedup, named vs anonymous mismatch | canonical-key audit; idempotence `export(import(export)) == export`; merge tests with two packages; compare IDs |
+| Generics need AST bodies | specialization re-checks templates | carry template AST (serialized or cached parse) before claiming generic packages are cached |
+| Diagnostics/positions | interface-only import has no source positions | keep positions AST-relative and only use them when the AST is cached, or map through a position table |
+| Memory ownership | imported strings must outlive the input buffer | copy on import (S0 test overwrites the buffer to prove it) |
+| Cache poisoning | a bad interface silently changes semantics | content-addressed key + checksum + self-validation + fallback |
+| Complexity creep in sema | many skip points across a 29k-line checker | flag-gated, staged, default path untouched until differential green |
+| ODINC_NO_CACHE in the suite | tests get no benefit | read-only interface store or prebuilt interfaces for the harness |
+| Side-table coupling | `struct_index`/`proc_index`/`union_index` must line up | import materializes side tables exactly (S0 does) |
+
+## 10. Slice plan
+
+| Slice | Scope | Acceptance |
+| --- | --- | --- |
+| **S0 (this)** | design + type-table serializer/deserializer + unit tests + real-check round trip | round trip into a fresh table preserves IDs/properties; corruption rejected; suite green |
+| S1 | merge-capable importer: canonical keys, relocation, named-type reuse, patch pass | import A then B where B references A's type: one shared ID, idempotent, no prefix requirement |
+| S2 | interface capture for one small stdlib package: partition table/decls by package, serialize named decls + consts + proc signatures | separate-process differential check matches diagnostics and canonical table |
+| S3 | sema skip path behind a flag for cached stdlib packages; replace the validation stamp | bst check and core:slice check measurably faster, differential green |
+| S4 | generics: template AST retention, specialization warm start, hash-keyed instantiation cache | generic-heavy programs match |
+| S5 | driver integration: per-package keys, manifest validation, daemon reuse, emission cache | warm build latency win, invalidation tests |
+
+## 11. Prototype scope achieved (S0)
+
+Delivered:
+
+- `src/types/export.odin`
+  - `export_table(t: ^Table) -> ([]u8, Export_Error)`
+  - `import_table(t: ^Table, data: []u8) -> Export_Error`
+  - `table_semantically_equal(a, b: ^Table) -> bool`
+  - `Export_Error` enum with explicit failure classes; `EXPORT_FORMAT_VERSION`,
+    `EXPORT_MAGIC`, flag/section constants.
+  - Serializes every persistent part of the table listed in section 4; deterministic
+    (sorted maps); bound-checked reads; unknown trailing sections skipped; imported
+    strings copied; enum-key arena rebuilt.
+  - Import contract: the target must be a prefix of the exported state. A fresh
+    `table_init` table satisfies it, importing twice is idempotent, and a target with
+    unrelated types is rejected with `Prefix_Mismatch`.
+- `src/types/export_test.odin` (8 tests, wired into `tests/run.sh`):
+  corpus round trip over every composite kind and map, ID/interning spot checks,
+  determinism, ownership (overwrite the input buffer after import), idempotence,
+  corruption/truncation/version/flag rejection, unknown-section skipping, generic
+  template rejection, prefix mismatch.
+- `src/sema/export_roundtrip_test.odin`: checks a real program (structs, union, enum,
+  distinct, bit set, proc type, map, enum-indexed array, dynamic array, matrix, SIMD,
+  SOA, double pointer, generic instantiation), exports its type table, imports into a
+  fresh table and asserts semantic equality, identical ID count, byte-identical
+  re-export, and identical interning results. The checked table is 93 infos, 5 structs,
+  1 proc type, 1 union -> **14,083 bytes** of export data.
+
+Evidence: `odin test src/types` 8/8; `odin test src/sema` passes the new test. Full
+`./tests/run.sh`: 474/475 e2e (the bst 150 ms gate is load-flaky; it measured
+164-191 ms on both my worktree and a pristine main worktree in the same loaded window),
+and the one failing sema unit test (`test_check_variadic_errors`) also fails identically
+on pristine main in this environment, so neither is a regression from this change.
+
+Limitations (by design for S0): full-table dump rather than a package delta; importer
+requires a prefix (no merge/dedup yet); no AST/decl payload, so no package interface is
+actually produced or consumed; no cache integration.
+
+## 12. Recommended next slice
+
+**S1 - merge-capable importer.** Implement the canonical-key pass from section 3.3 and
+a patch pass for aggregates, then test:
+
+1. export package A (a named struct plus composites over it),
+2. export package B whose types reference A's named struct,
+3. import A, then B into one fresh table,
+4. assert `foo.Bar` has exactly one ID, `table_semantically_equal` against a table
+   built by checking both in order, and idempotence of a second import.
+
+This removes the prefix restriction and is the prerequisite for any real per-package
+interface. It also forces the canonical-key grammar to be written down and tested,
+which is where identity bugs would otherwise hide.
