@@ -293,6 +293,10 @@ Proc :: struct {
 	foreign_link_name: string,
 	is_asm: bool,
 	no_bounds_check: bool,
+	// #force_inline / #force_no_inline tags. The inliner is best-effort:
+	// force_inline requests inlining, force_no_inline forbids even automatic.
+	force_inline: bool,
+	force_no_inline: bool,
 	enclosing_poly_names: []string,
 	parent_proc_name: string,
 	private_file: bool,

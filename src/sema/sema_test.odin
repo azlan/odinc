@@ -66,8 +66,61 @@ main :: proc() -> int {
 	testing.expect_value(t, len(main_p.locals), 3) // x, y, context
 	testing.expect_value(t, len(main_p.stmts), 4)
 	testing.expect_value(t, main_p.stmts[2].kind, checked.Stmt_Kind.Assign)
-	testing.expect_value(t, main_p.stmts[2].expr.kind, checked.Expr_Kind.Call)
+	// `add` is a tiny single-return procedure, so the automatic inliner
+	// replaces the call with `x + y`.
+	testing.expect_value(t, main_p.stmts[2].expr.kind, checked.Expr_Kind.Binary)
 	testing.expect_value(t, main_p.stmts[3].expr.kind, checked.Expr_Kind.Local)
+}
+
+@(test)
+test_inline_checked_tree :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+sq :: #force_inline proc(x: int) -> int {
+	return x * x
+}
+no :: #force_no_inline proc(x: int) -> int {
+	return x - 1
+}
+idcall :: proc(x: int) -> int {
+	return x
+}
+bump :: proc(c: ^int) -> int {
+	c^ += 1
+	return c^
+}
+named :: #force_inline proc(x: int) -> (r: int) {
+	return
+}
+main :: proc() -> int {
+	a := sq(3)
+	b := no(5)
+	c := idcall(bump(&a))
+	d := named(5)
+	return a + b + c + d
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	main_p := &program.procs[mi]
+	// sq(3): force-inlined into a literal multiply.
+	testing.expect_value(t, main_p.stmts[0].expr.kind, checked.Expr_Kind.Binary)
+	// no(5): #force_no_inline keeps the call.
+	testing.expect_value(t, main_p.stmts[1].expr.kind, checked.Expr_Kind.Call)
+	// idcall(bump(&a)): the argument has side effects, so the call stays.
+	testing.expect_value(t, main_p.stmts[2].expr.kind, checked.Expr_Kind.Call)
+	// named(5): a bare return of a named result is never inlined.
+	testing.expect_value(t, main_p.stmts[3].expr.kind, checked.Expr_Kind.Call)
+	testing.expect_value(t, len(main_p.stmts), 5)
 }
 
 @(test)

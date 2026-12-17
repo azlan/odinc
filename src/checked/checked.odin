@@ -157,6 +157,9 @@ Procedure :: struct {
 	foreign_link_name: string,
 	is_asm: bool,
 	no_bounds_check: bool,
+	// #force_inline / #force_no_inline tags from the declaration.
+	force_inline: bool,
+	force_no_inline: bool,
 	asm_body: string,
 	asm_ins: [dynamic]Asm_Map,
 	asm_outs: [dynamic]Asm_Map,

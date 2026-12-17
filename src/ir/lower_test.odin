@@ -763,8 +763,9 @@ test_lower_dump_golden :: proc(t: ^testing.T) {
 	defer source.file_destroy(&file)
 	diags: diag.List
 	defer diag.destroy(&diags)
+	// #force_no_inline: this golden exercises call lowering, not the inliner.
 	program, checked_ok := check_text(&file, `package main
-add :: proc(a, b: int) -> int {
+add :: #force_no_inline proc(a, b: int) -> int {
 	return a + b
 }
 main :: proc() -> int {

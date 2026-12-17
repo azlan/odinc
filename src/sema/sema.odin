@@ -29086,6 +29086,8 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.is_fini = apd.is_fini
 		cp.is_asm = apd.is_asm
 		cp.no_bounds_check = apd.no_bounds_check
+		cp.force_inline = apd.force_inline
+		cp.force_no_inline = apd.force_no_inline
 		cp.asm_body = apd.asm_body
 		for am in apd.asm_ins {
 			append(&cp.asm_ins, checked.Asm_Map{name = am.name, reg = am.reg})
@@ -30136,6 +30138,14 @@ types.add_alias(&program.types, cd.name, tid)
 	delete(c.scopes.using_marks)
 	delete(c.alias_templates)
 	delete(c.proc_aliases)
+
+	// Checked-tree inlining. Session checks are skipped: the incremental
+	// recheck replays a single procedure body, and a caller that inlined an
+	// edited callee would keep a stale copy, so inlining waits until inline
+	// dependencies are tracked by the session.
+	if session_out == nil && valid {
+		inline_pass(&c)
+	}
 
 	sp("bodies", &t_sp, show_timings)
 	// Sets used by the unused-const validation below, so the per-entry checks

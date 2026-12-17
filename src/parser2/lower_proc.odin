@@ -86,6 +86,12 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		if n.tags & PROC_TAG_NO_BOUNDS_CHECK != 0 {
 			pd.no_bounds_check = true
 		}
+		if n.inlining == .Inline {
+			pd.force_inline = true
+		}
+		if n.inlining == .No_Inline {
+			pd.force_no_inline = true
+		}
 	}
 
 	poly := parser.lower_proc_poly_names(pd.params, pd.returns, pd.return_type)

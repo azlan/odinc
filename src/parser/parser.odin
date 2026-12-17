@@ -5253,7 +5253,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 	fixup_bare_poly_params(params[:], pd.returns, pd.return_type, p.poly_scope[:])
 
 	pd.where_expr = skip_where_clauses(p, file)
-	skip_directives(p, file)
+	skip_directives(p, file, pd)
 	if p.pending_optional_ok {
 		pd.optional_ok = true
 		p.pending_optional_ok = false
@@ -5375,7 +5375,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	if ok := expect_ok(p, .Colon_Colon); !ok {
 		return pd, false
 	}
-	skip_directives(p, file)
+	skip_directives(p, file, &pd)
 	ok_tail := parse_proc_tail(p, file, &pd, is_foreign)
 	return pd, ok_tail
 }
@@ -5413,19 +5413,28 @@ parse_block :: proc(p: ^Parser, file: ^source.File) -> (stmts: []^ast.Stmt, clos
 }
 
 @(private)
-skip_directives :: proc(p: ^Parser, file: ^source.File) -> bool {
+skip_directives :: proc(p: ^Parser, file: ^source.File, proc_out: ^ast.Proc = nil) -> bool {
 	seen_reverse := false
 	for peek_kind(p) == .Hash {
 		skip(p)
 		if peek_kind(p) == .Ident {
-			if text_of(file, peek(p)) == "reverse" {
+			dir_name_sd := text_of(file, peek(p))
+			if dir_name_sd == "reverse" {
 				seen_reverse = true
 			}
-			if text_of(file, peek(p)) == "optional_ok" || text_of(file, peek(p)) == "optional_allocator_error" {
+			if dir_name_sd == "optional_ok" || dir_name_sd == "optional_allocator_error" {
 				p.pending_optional_ok = true
 			}
-			if text_of(file, peek(p)) == "no_bounds_check" {
+			if dir_name_sd == "no_bounds_check" {
 				p.pending_no_bounds_check = true
+			}
+			if proc_out != nil {
+				if dir_name_sd == "force_inline" {
+					proc_out.force_inline = true
+				}
+				if dir_name_sd == "force_no_inline" {
+					proc_out.force_no_inline = true
+				}
 			}
 			skip(p)
 		} else {
