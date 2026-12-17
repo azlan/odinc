@@ -6550,6 +6550,20 @@ main :: proc() {
 	fmt.println(q2.w, q2.x, q2.y, q2.z, abs(q2))
 }'
 
+build_and_run_output complex_abs_scales_to_avoid_overflow 0 'true true 5' 'package main
+
+import "core:fmt"
+
+main :: proc() {
+	re := f64(1e300)
+	im := f64(1e299)
+	z := complex(re, im)
+	tre := f64(1e-300)
+	tim := f64(2e-300)
+	tz := complex(tre, tim)
+	fmt.println(abs(z) > 1e300, abs(tz) > 2e-300, abs(complex(3, 4)))
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
