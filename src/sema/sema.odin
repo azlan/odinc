@@ -3438,7 +3438,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		if !conv_is {
 			if tid, tid_ok := type_id_from_name(env.tt, e.name); tid_ok {
 				tk_ce0 := types.kind_of(env.tt, tid)
-				if types.is_integer(env.tt, tid) || types.is_float(env.tt, tid) || tk_ce0 == .String || tk_ce0 == .CString || tk_ce0 == .Pointer || tk_ce0 == .Multi_Pointer || tk_ce0 == .Rawptr {
+				if types.is_integer(env.tt, tid) || types.is_float(env.tt, tid) || tk_ce0 == .String || tk_ce0 == .CString || tk_ce0 == .Pointer || tk_ce0 == .Multi_Pointer || tk_ce0 == .Rawptr || tk_ce0 == .Matrix || tk_ce0 == .Quaternion64 || tk_ce0 == .Quaternion128 || tk_ce0 == .Quaternion256 || tk_ce0 == .Complex64 || tk_ce0 == .Complex128 || tk_ce0 == .Bool {
 					conv_target = tid
 					conv_is = true
 				}
@@ -3488,6 +3488,31 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				arg_kind = .Int
 			}
 			target_kind := types.kind_of(env.tt, target_type)
+			if target_kind == .Matrix {
+				minfo_mx := types.info_of(env.tt, target_type)
+				if minfo_mx.mat_rows == minfo_mx.mat_cols && minfo_mx.mat_rows > 0 {
+					buf_mx := make([]u8, types.size_of(env.tt, target_type))
+					esize_mx := types.size_of(env.tt, minfo_mx.elem)
+					for r_mx in 0 ..< minfo_mx.mat_rows {
+						ev_mx := Const_Value{type = minfo_mx.elem}
+						if types.is_float(env.tt, minfo_mx.elem) {
+							if types.is_integer(env.tt, arg_val.type) {
+								ev_mx.float_value = f64(arg_val.int_value) if types.is_unsigned_integer(env.tt, arg_val.type) else f64(i64(arg_val.int_value))
+							} else {
+								ev_mx.float_value = arg_val.float_value
+							}
+						} else {
+							ev_mx.int_value = arg_val.int_value
+						}
+						off_mx := r_mx * (minfo_mx.mat_rows + 1) * esize_mx
+						if !write_const_value_bytes(env.tt, buf_mx, off_mx, ev_mx, esize_mx) {
+							delete(buf_mx)
+							return {}, false
+						}
+					}
+					return Const_Value{type = target_type, bytes = buf_mx}, true
+				}
+			}
 			if (target_kind == .Pointer || target_kind == .Multi_Pointer || target_kind == .Rawptr) && types.is_integer(env.tt, arg_val.type) {
 				return Const_Value{type = target_type, int_value = arg_val.int_value}, true
 			}
@@ -13460,6 +13485,10 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 			} else if pass_u == 1 && expr.kind == .Float_Literal && types.is_float(tt, variant) {
 				expr.type = variant
 				matched = true
+			} else if pass_u == 1 && types.is_float(tt, variant) && (expr.kind == .Int_Literal || is_const_int_expr(expr)) {
+				if coerce_expr(c, expr, variant) {
+					matched = true
+				}
 			} else if pass_u == 1 && expr.kind == .String_Literal && (variant == types.STRING || variant == types.CSTRING) {
 				expr.type = variant
 				matched = true
@@ -13912,6 +13941,24 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 	} else if types.kind_of(&c.program.types, v.type) == .Procedure {
 		out.kind = .Proc_Value
 		out.callee = int(v.int_value)
+	} else if types.is_quaternion(&c.program.types, v.type) || types.is_complex(&c.program.types, v.type) {
+		out.kind = .Complex_Construct
+		elem_cv := types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, v.type))
+		ncomp_cv := 4 if types.is_quaternion(&c.program.types, v.type) else 2
+		out.args = make([]^checked.Expr, ncomp_cv)
+		for ci_cv in 0 ..< ncomp_cv {
+			arg_cv := new_expr(c)
+			arg_cv.kind = .Float_Literal
+			arg_cv.type = elem_cv
+			arg_cv.pos = pos
+			switch ci_cv {
+			case 0: arg_cv.float_value = v.float_value
+			case 1: arg_cv.float_value = v.imag_value
+			case 2: arg_cv.float_value = v.j_value
+			case 3: arg_cv.float_value = v.k_value
+			}
+			out.args[ci_cv] = arg_cv
+		}
 	} else {
 		switch v.type {
 		case types.F16, types.F32, types.F64:
@@ -19762,6 +19809,59 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			out.left = arg
 			out.or_index = 0 if call_cb == "real" else 1 if call_cb == "imag" else 2 if call_cb == "jmag" else 3
 			out.type = types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type))
+			return out
+		}
+		if callee_index < 0 && call_cb == "conj" {
+			if len(e.args) != 1 {
+				diag.add(c.diags, e.pos, "'conj' expects exactly 1 argument, got %d", len(e.args))
+				return nil
+			}
+			arg := check_expr(c, e.args[0], false)
+			if arg == nil {
+				return nil
+			}
+			if arg.kind == .Local && arg.local >= 0 && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref && types.kind_of(&c.program.types, arg.type) == .Pointer {
+				deref_arg := new_expr(c)
+				deref_arg.kind = .Deref
+				deref_arg.pos = arg.pos
+				deref_arg.left = arg
+				deref_arg.type = types.elem_of(&c.program.types, arg.type)
+				arg = deref_arg
+			}
+			ncomp_cj := 0
+			if types.is_complex(&c.program.types, arg.type) {
+				ncomp_cj = 2
+			} else if types.is_quaternion(&c.program.types, arg.type) {
+				ncomp_cj = 4
+			} else {
+				diag.add(c.diags, e.pos, "'conj' requires a complex or quaternion argument, got %s", type_name(&c.program.types, arg.type))
+				return nil
+			}
+			elem_cj := types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, arg.type))
+			out := new_expr(c)
+			out.kind = .Complex_Construct
+			out.pos = e.pos
+			out.type = arg.type
+			out.args = make([]^checked.Expr, ncomp_cj)
+			for ci_cj in 0 ..< ncomp_cj {
+				comp_cj := new_expr(c)
+				comp_cj.kind = .Component
+				comp_cj.pos = e.pos
+				comp_cj.left = arg
+				comp_cj.or_index = ci_cj
+				comp_cj.type = elem_cj
+				if ci_cj == 0 {
+					out.args[ci_cj] = comp_cj
+				} else {
+					neg_cj := new_expr(c)
+					neg_cj.kind = .Unary
+					neg_cj.unary_op = .Neg
+					neg_cj.pos = e.pos
+					neg_cj.type = elem_cj
+					neg_cj.left = comp_cj
+					out.args[ci_cj] = neg_cj
+				}
+			}
 			return out
 		}
 		if callee_index < 0 && call_cb == "make" {
