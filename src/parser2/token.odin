@@ -429,7 +429,9 @@ adapt_flush :: #force_inline proc(buf: ^[]Token, n: ^int, pending: ^Token, has_p
 // The returned slice is allocated with the context allocator; the caller owns
 // it (`delete`).
 adapt_tokens :: proc(file: ^source.File, tokens: []lexer.Token) -> []Token {
-	buf := make([]Token, len(tokens) + len(tokens) / 4 + 16)
+	// The buffer is fully overwritten up to the returned length, so the
+	// zeroing make() would do is wasted work on multi-megabyte files.
+	buf := non_zero_make([]Token, len(tokens) + len(tokens) / 4 + 16)
 	n := 0
 
 	// Semicolon insertion needs the line where the *next* token starts (our
