@@ -278,3 +278,118 @@ test_import_rejects_prefix_mismatch :: proc(t: ^testing.T) {
 	info_of(&dst, U8).size = 99
 	testing.expect_value(t, import_table(&dst, data), Export_Error.Prefix_Mismatch)
 }
+
+// ---------------------------------------------------------------------------
+// S1: merge imports (relocation, named reuse, idempotence)
+// ---------------------------------------------------------------------------
+
+@(private)
+build_pkg_x :: proc(t: ^Table) {
+	x := add_struct_placeholder(t, "X")
+	sd := struct_data(t, x)
+	append(&sd.fields, Field{name = "s", type = add_slice(t, U8), offset = 0})
+	sd.size = 16
+	sd.align = 8
+	sd.complete = true
+	info_of(t, x).size = 16
+	info_of(t, x).align = 8
+	_ = add_array(t, F64, 2)
+}
+
+@(private)
+build_pkg_a :: proc(t: ^Table) {
+	foo := add_struct_placeholder(t, "Foo")
+	sd := struct_data(t, foo)
+	append(&sd.fields, Field{name = "x", type = INT, offset = 0})
+	sd.size = 8
+	sd.align = 8
+	sd.complete = true
+	info_of(t, foo).size = 8
+	info_of(t, foo).align = 8
+	_ = add_slice(t, foo)
+	_ = add_pointer(t, foo)
+}
+
+@(private)
+build_pkg_b :: proc(t: ^Table) {
+	foo := find_named_exact(t, "Foo")
+	assert(foo != INVALID)
+	bar := add_struct_placeholder(t, "Bar")
+	sd := struct_data(t, bar)
+	append(&sd.fields, Field{name = "foo", type = foo, offset = 0})
+	append(&sd.fields, Field{name = "p", type = add_pointer(t, foo), offset = 8})
+	sd.size = 16
+	sd.align = 8
+	sd.complete = true
+	info_of(t, bar).size = 16
+	info_of(t, bar).align = 8
+	pt := add_proc_type(t, []ID{foo}, []ID{add_pointer(t, foo)}, false)
+	_ = add_named_proc_type(t, "Foo_Cb", pt)
+}
+
+@(test)
+test_import_merge_relocates_and_reuses :: proc(t: ^testing.T) {
+	a: Table
+	table_init(&a)
+	defer table_destroy(&a)
+	build_pkg_a(&a)
+	data_a, err_a := export_table(&a)
+	defer delete(data_a)
+	testing.expect_value(t, err_a, Export_Error.None)
+
+	ab: Table
+	table_init(&ab)
+	defer table_destroy(&ab)
+	build_pkg_a(&ab)
+	build_pkg_b(&ab)
+	data_ab, err_ab := export_table(&ab)
+	defer delete(data_ab)
+	testing.expect_value(t, err_ab, Export_Error.None)
+
+	// The target already holds an unrelated package X and A, so A's IDs are
+	// relocated relative to the AB interface.
+	merged: Table
+	table_init(&merged)
+	defer table_destroy(&merged)
+	build_pkg_x(&merged)
+	testing.expect_value(t, import_table(&merged, data_a), Export_Error.None)
+	foo_before := find_named_exact(&merged, "Foo")
+	testing.expect(t, foo_before != INVALID)
+
+	testing.expect_value(t, import_table(&merged, data_ab), Export_Error.None)
+	foo_after := find_named_exact(&merged, "Foo")
+	// Single shared identity: B's reference resolved to A's existing type.
+	testing.expect_value(t, foo_after, foo_before)
+	bar := find_named_exact(&merged, "Bar")
+	testing.expect(t, bar != INVALID)
+	testing.expect_value(t, struct_data(&merged, bar).fields[0].type, foo_before)
+	testing.expect_value(t, struct_data(&merged, bar).fields[1].type, add_pointer(&merged, foo_before))
+	cb := find_named_exact(&merged, "Foo_Cb")
+	testing.expect(t, cb != INVALID)
+	if cb != INVALID {
+		// The procedure signature is relocated to the shared Foo as well.
+		cb_info := info_of(&merged, cb)
+		cb_pd := &merged.proc_types[cb_info.proc_index]
+		testing.expect_value(t, cb_pd.params[0], foo_before)
+		testing.expect_value(t, cb_pd.returns[0], add_pointer(&merged, foo_before))
+	}
+
+	// Same result as building X, A, B in order in one table.
+	reference: Table
+	table_init(&reference)
+	defer table_destroy(&reference)
+	build_pkg_x(&reference)
+	build_pkg_a(&reference)
+	build_pkg_b(&reference)
+	testing.expect(t, table_semantically_equal(&merged, &reference))
+
+	// Importing the same interface again changes nothing.
+	infos_before := len(merged.infos)
+	structs_before := len(merged.structs)
+	procs_before := len(merged.proc_types)
+	testing.expect_value(t, import_table(&merged, data_ab), Export_Error.None)
+	testing.expect_value(t, len(merged.infos), infos_before)
+	testing.expect_value(t, len(merged.structs), structs_before)
+	testing.expect_value(t, len(merged.proc_types), procs_before)
+	testing.expect(t, table_semantically_equal(&merged, &reference))
+}
