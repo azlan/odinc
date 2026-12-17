@@ -115,19 +115,16 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	// Imported symbols: index 0 is always __libc_start_main for the entry stub.
 	imports := make([dynamic]string)
 	defer delete(imports)
+	import_idx := make(map[string]int)
+	defer delete(import_idx)
+	import_idx["__libc_start_main"] = 0
 	append(&imports, "__libc_start_main")
 	for rel in image.relocations {
 		if rel.target != .Symbol {
 			continue
 		}
-		found := false
-		for name in imports {
-			if name == rel.symbol {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, found := import_idx[rel.symbol]; !found {
+			import_idx[rel.symbol] = len(imports)
 			append(&imports, rel.symbol)
 		}
 	}
@@ -136,18 +133,14 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	// Imported data symbols (foreign variables), accessed via GOT slots.
 	data_imports := make([dynamic]string)
 	defer delete(data_imports)
+	data_import_idx := make(map[string]int)
+	defer delete(data_import_idx)
 	for rel in image.relocations {
 		if rel.target != .Symbol || rel.kind != .GOTPCREL {
 			continue
 		}
-		found := false
-		for name in data_imports {
-			if name == rel.symbol {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, found := data_import_idx[rel.symbol]; !found {
+			data_import_idx[rel.symbol] = len(data_imports)
 			append(&data_imports, rel.symbol)
 		}
 	}
@@ -401,15 +394,9 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	d_put_u32(buf, start_off + 28, u32(i32(call_disp)))
 
 	// Copy module text/rodata/data.
-	for i in 0 ..< text_len {
-		buf[text_off + i] = image.text[i]
-	}
-	for i in 0 ..< rodata_len {
-		buf[rodata_off + i] = image.rodata[i]
-	}
-	for i in 0 ..< data_len {
-		buf[data_off + i] = image.data[i]
-	}
+	copy(buf[text_off:text_off + text_len], image.text)
+	copy(buf[rodata_off:rodata_off + rodata_len], image.rodata)
+	copy(buf[data_off:data_off + data_len], image.data)
 
 	// Resolve module relocations into the text/data copies.
 	for rel in image.relocations {
@@ -431,12 +418,9 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 		p := i64(dyn_vaddr(text_off + int(rel.offset)))
 		s := i64(0)
 		if rel.kind == .GOTPCREL && rel.target == .Symbol {
-			data_idx := -1
-			for name, j in data_imports {
-				if name == rel.symbol {
-					data_idx = j
-					break
-				}
+			data_idx, found_di := data_import_idx[rel.symbol]
+			if !found_di {
+				data_idx = -1
 			}
 			if data_idx < 0 {
 				delete(buf)
@@ -455,18 +439,15 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 		case .Data:
 			s = i64(dyn_vaddr(data_off))
 		case .Symbol:
-			import_idx := -1
-			for name, i in imports {
-				if name == rel.symbol {
-					import_idx = i
-					break
-				}
+			imp_pos, found_imp := import_idx[rel.symbol]
+			if !found_imp {
+				imp_pos = -1
 			}
-			if import_idx < 0 {
+			if imp_pos < 0 {
 				delete(buf)
 				return nil, .Unsupported_Relocation
 			}
-			s = i64(dyn_vaddr(plt_off + import_idx * 16))
+			s = i64(dyn_vaddr(plt_off + imp_pos * 16))
 		case .Bss:
 			delete(buf)
 			return nil, .Unsupported_Relocation
