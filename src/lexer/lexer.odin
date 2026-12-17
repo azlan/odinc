@@ -614,7 +614,7 @@ SIMPLE_KIND := [256]Token_Kind{
 }
 
 @(private)
-scan_token :: proc(l: ^Lexer, out: ^Token) #no_bounds_check {
+scan_token :: #force_inline proc(l: ^Lexer, out: ^Token) #no_bounds_check {
 	text := l.file.text
 	start := l.pos
 	c := text[l.pos]
