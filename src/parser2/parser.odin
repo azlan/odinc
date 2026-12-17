@@ -40,6 +40,9 @@ Parser :: struct {
 	allow_in_expr:  bool,
 	allow_newline:  bool,
 	allow_type:     bool,
+	// Set while parsing the RHS of `x in expr` headers: a type-shaped operand
+	// followed by `{` is a literal there even though expr_level is -1.
+	allow_unambiguous_literal: bool,
 	in_foreign_block: bool,
 	in_when_statement: bool,
 	curr_proc:      ^Node,
@@ -1093,6 +1096,23 @@ is_literal_type :: proc(node: ^Node) -> bool {
 	return false
 }
 
+// is_unambiguous_literal_type reports type forms that cannot be confused with
+// a block statement (`[]int{...}`, `map[K]V{...}`, `struct{...}{...}`), unlike a
+// bare identifier. Used where expr_level is -1 (for/switch headers) but the
+// iterable/value is still an expression.
+is_unambiguous_literal_type :: proc(node: ^Node) -> bool {
+	if node == nil {
+		return false
+	}
+	#partial switch node.kind {
+	case .Array_Type, .Dynamic_Array_Type, .Fixed_Capacity_Dynamic_Array_Type,
+	     .Map_Type, .Bit_Set_Type, .Matrix_Type, .Struct_Type, .Union_Type,
+	     .Enum_Type, .Proc_Type, .Multi_Pointer_Type:
+		return true
+	}
+	return false
+}
+
 unparen_expr :: proc(node: ^Node) -> ^Node {
 	n := node
 	for n != nil && n.kind == .Paren_Expr {
@@ -1104,7 +1124,7 @@ unparen_expr :: proc(node: ^Node) -> ^Node {
 parse_expect_operand :: proc(p: ^Parser, expr_in: ^Node, token: Token) -> ^Node {
 	expr := expr_in
 	if expr == nil {
-		syntax_error(p, token, "Expected an operand")
+		syntax_error(p, token, "expected an expression")
 		expr = ast_bad_expr(p, token, token)
 	}
 	return expr
@@ -1153,6 +1173,9 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 		}
 
 		arg := parse_expr(p, false)
+		if prefix_ellipsis && arg != nil {
+			arg = ast_ellipsis(p, ellipsis, arg)
+		}
 		if p.curr_token.kind == .Token_Eq {
 			eq := expect_token(p, .Token_Eq)
 			if prefix_ellipsis {
@@ -1194,7 +1217,7 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			return nil
 		}
 		begin := p.curr_token
-		syntax_error(p, begin, "Expected an operand")
+		syntax_error(p, begin, "expected an expression")
 		fix_advance_to_next_stmt(p)
 		operand = ast_bad_expr(p, begin, p.curr_token)
 	}
@@ -1317,7 +1340,7 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			operand = ast_or_branch_expr(p, operand, token, label)
 
 		case .Token_OpenBrace:
-			if !lhs && is_literal_type(operand) && p.expr_level >= 0 {
+			if !lhs && is_literal_type(operand) && (p.expr_level >= 0 || (p.allow_unambiguous_literal && is_unambiguous_literal_type(operand))) {
 				operand = parse_literal_value(p, operand)
 			} else {
 				loop = false
@@ -1359,6 +1382,13 @@ parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		token := advance_token(p)
 		expect_token(p, .Token_OpenParen)
 		type_ := parse_type(p)
+		// `transmute(T, x)` / `cast(T, x)` comma form (odinc accepts both;
+		// the official parser only has the prefix form).
+		if allow_token(p, .Token_Comma) {
+			expr := parse_expr(p, false)
+			expect_token(p, .Token_CloseParen)
+			return ast_type_cast(p, token, type_, expr)
+		}
 		expect_token(p, .Token_CloseParen)
 		expr := parse_unary_expr(p, lhs)
 		parse_nesting_pop(p)

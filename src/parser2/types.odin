@@ -143,7 +143,7 @@ parse_inlining_or_tailing_operand :: proc(p: ^Parser, token: Token) -> ^Node {
 	if e == nil {
 		return expr
 	}
-	if e.kind != .Proc_Lit && e.kind != .Call_Expr {
+	if e.kind != .Proc_Lit && e.kind != .Call_Expr && e.kind != .Proc_Type {
 		syntax_error(p, token_of_node(expr), "%s must be followed by a procedure literal or call", token.text)
 		return ast_bad_expr(p, token, p.curr_token)
 	}
@@ -728,6 +728,10 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		parser_check_polymorphic_record_parameters(p, polymorphic_params)
 		n := ast_struct_type(p, token, field_list, where_token, where_clauses)
 		n.a = polymorphic_params
+		// Keep the directives the official AST stores on the StructType node:
+		// the lowering maps them to ast.Type_Expr.struct_raw_union/struct_packed.
+		if is_raw_union { n.tags |= 1 }
+		if is_packed { n.tags |= 2 }
 		return n
 
 	case .Token_union:
@@ -801,6 +805,9 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		parser_check_polymorphic_record_parameters(p, polymorphic_params)
 		n := ast_union_type(p, token, variants, where_token, where_clauses)
 		n.a = polymorphic_params
+		// See the struct case above: bits consumed by the lowering.
+		if no_nil { n.tags |= 1 }
+		if shared_nil { n.tags |= 2 }
 		return n
 
 	case .Token_enum:
@@ -1037,6 +1044,29 @@ parse_results :: proc(p: ^Parser, diverging: ^bool) -> ^Node {
 	return list
 }
 
+// skip_field_attributes consumes `@(...)`/`@name` attributes attached to a
+// field entry (e.g. `@(align=8) x: int`).
+skip_field_attributes :: proc(p: ^Parser) {
+	for p.curr_token.kind == .Token_At {
+		advance_token(p)
+		if p.curr_token.kind == .Token_Ident {
+			advance_token(p)
+			continue
+		}
+		if p.curr_token.kind == .Token_OpenParen {
+			depth := 0
+			for p.curr_token.kind != .Token_EOF {
+				tok := advance_token(p)
+				if tok.kind == .Token_OpenParen { depth += 1 }
+				if tok.kind == .Token_CloseParen {
+					depth -= 1
+					if depth == 0 { break }
+				}
+			}
+		}
+	}
+}
+
 parse_struct_field_list :: proc(p: ^Parser, name_count: ^int) -> ^Node {
 	return parse_field_list(p, name_count, FIELD_FLAG_STRUCT, .Token_CloseBrace, false, false)
 }
@@ -1252,6 +1282,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 	for p.curr_token.kind != follow &&
 	    p.curr_token.kind != .Token_Colon &&
 	    p.curr_token.kind != .Token_EOF {
+		skip_field_attributes(p)
 		flags := parse_field_prefixes(p, allowed_flags)
 		param := parse_var_type(p, allow_ellipsis, allow_typeid_token)
 		if param != nil && param.kind == .Ellipsis {
@@ -1372,6 +1403,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 	for p.curr_token.kind != follow &&
 	    p.curr_token.kind != .Token_EOF &&
 	    p.curr_token.kind != .Token_Semicolon {
+		skip_field_attributes(p)
 		set_flags2 := parse_field_prefixes(p, allowed_flags)
 		tag2: Token
 		names2 := parse_ident_list(p, allow_poly_names)
@@ -1816,10 +1848,13 @@ parse_asm_template :: proc(p: ^Parser) -> ^Node {
 	}
 
 	instructions: []^Node
-	if !allow_token(p, .Token_OpenBrace) {
+	body_open: Token
+	body_close: Token
+	if p.curr_token.kind != .Token_OpenBrace {
 		syntax_error(p, p.curr_token, "Expected a body for an asm template")
 		advance_token(p)
 	} else {
+		body_open = expect_token(p, .Token_OpenBrace)
 		instructions_tmp := make([dynamic]^Node, 0, 8)
 		for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 			instruction := parse_asm_instruction(p)
@@ -1827,11 +1862,18 @@ parse_asm_template :: proc(p: ^Parser) -> ^Node {
 				append(&instructions_tmp, instruction)
 			}
 		}
-		_ = expect_token(p, .Token_CloseBrace)
+		body_close = expect_token(p, .Token_CloseBrace)
 		instructions = finish_list(p.out, &instructions_tmp)
 	}
 
-	return ast_asm_template(p, token, signature, specs, clobbers, instructions)
+	n := ast_asm_template(p, token, signature, specs, clobbers, instructions)
+	// The lowering needs the raw body text (the backend emits it verbatim)
+	// and the template's full extent.
+	if body_close.pos > body_open.end {
+		n.text = p.file.text[body_open.end:body_close.pos]
+		n.end = body_close.end
+	}
+	return n
 }
 
 // ---------------------------------------------------------------------------

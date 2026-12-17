@@ -291,8 +291,11 @@ parse_for_stmt :: proc(p: ^Parser) -> ^Node {
 			in_token := expect_token(p, .Token_in)
 			syntax_error(p, in_token, "Prefer 'for _ in' over 'for in'")
 			prev_allow_range := p.allow_range
+			prev_ual := p.allow_unambiguous_literal
 			p.allow_range = true
+			p.allow_unambiguous_literal = true
 			rhs := parse_expr(p, false)
+			p.allow_unambiguous_literal = prev_ual
 			p.allow_range = prev_allow_range
 			if allow_token(p, .Token_do) {
 				body = parse_do_body(p, token, "the for statement")
@@ -538,6 +541,8 @@ parse_foreign_block :: proc(p: ^Parser, token: Token) -> ^Node {
 		if decl == nil {
 			continue
 		}
+		// Foreign entries may be comma separated.
+		allow_token(p, .Token_Comma)
 		#partial switch decl.kind {
 		case .Empty_Stmt, .Bad_Stmt, .Bad_Decl:
 			// already reported
@@ -830,6 +835,11 @@ parse_stmt_inner :: proc(p: ^Parser) -> ^Node {
 			expect_semicolon(p)
 			return stmt
 		case "force_inline", "force_no_inline", "must_tail":
+			if token_is_newline(p.curr_token) {
+				// Standalone directive line: it applies to the next declaration
+				// and is dropped, like the production parser's skip_directives.
+				return ast_empty_stmt(p, hash_token)
+			}
 			expr := parse_inlining_or_tailing_operand(p, name)
 			stmt := ast_expr_stmt(p, expr)
 			expect_semicolon(p)
@@ -959,6 +969,9 @@ parse_value_decl :: proc(p: ^Parser, names: []^Node) -> ^Node {
 	if p.expr_level >= 0 {
 		if p.curr_token.kind == .Token_CloseBrace && p.curr_token.line == p.prev_token.line {
 			// No semicolon needed before a closing brace on the same line.
+		} else if p.in_foreign_block && p.curr_token.kind == .Token_Comma {
+			// Foreign variable declarations may be comma separated.
+			advance_token(p)
 		} else {
 			expect_semicolon(p)
 		}
@@ -998,8 +1011,11 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
 		if .In in flags {
 			allow_token(p, .Token_in)
 			prev_allow_range := p.allow_range
+			prev_ual := p.allow_unambiguous_literal
 			p.allow_range = true
-			expr := parse_expr(p, true)
+			p.allow_unambiguous_literal = true
+			expr := parse_expr(p, false)
+			p.allow_unambiguous_literal = prev_ual
 			p.allow_range = prev_allow_range
 
 			rhs_tmp := make([dynamic]^Node, 0, 1)
