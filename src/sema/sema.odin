@@ -23502,7 +23502,16 @@ if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ide
 		}
 		saved_expected3 := c.expected_type
 		lk_exp3 := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, lhs.type))
-		c.expected_type = lhs.type if (stmt.assign_op == .Set || lk_exp3 == .Bit_Set || lk_exp3 == .Array || lk_exp3 == .Simd || lk_exp3 == .Matrix || lk_exp3 == .Struct || lk_exp3 == .Dynamic || lk_exp3 == .Soa || types.is_integer(&c.program.types, lhs.type) || types.is_float(&c.program.types, lhs.type) || types.is_quaternion(&c.program.types, lhs.type)) else types.INVALID
+		rhs_needs_ctx := stmt.assign_op == .Set || lk_exp3 == .Bit_Set || lk_exp3 == .Array || lk_exp3 == .Simd || lk_exp3 == .Matrix || lk_exp3 == .Struct || lk_exp3 == .Dynamic || lk_exp3 == .Soa
+		if !rhs_needs_ctx && (types.is_integer(&c.program.types, lhs.type) || types.is_float(&c.program.types, lhs.type) || types.is_quaternion(&c.program.types, lhs.type)) {
+			// Propagate expected type for non-literal RHS (e.g. shifts whose
+			// left operand is an untyped constant) but keep plain literal
+			// increments/coercions on the existing specialized path.
+			if stmt.expr.kind != .Int_Literal && stmt.expr.kind != .Float_Literal {
+				rhs_needs_ctx = true
+			}
+		}
+		c.expected_type = lhs.type if rhs_needs_ctx else types.INVALID
 		convert_brace_literal(c, stmt.expr, lhs.type)
 		rhs := check_expr(c, stmt.expr, false)
 		c.expected_type = saved_expected3
