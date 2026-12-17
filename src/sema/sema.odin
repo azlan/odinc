@@ -21558,6 +21558,20 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			if arg == nil {
 				return nil
 			}
+			// By-reference variables (`for &x in coll`) are stored as pointers:
+			// raw_data sees through the reference to the underlying value.
+			if arg.kind == .Local && arg.local >= 0 && arg.local < len(c.procedure.locals) && c.procedure.locals[arg.local].is_ref && types.kind_of(&c.program.types, arg.type) == .Pointer {
+				elem_rd := types.elem_of(&c.program.types, arg.type)
+				ek_rd := types.kind_of(&c.program.types, elem_rd)
+				if ek_rd == .Slice || ek_rd == .String || ek_rd == .Dynamic || ek_rd == .Map || ek_rd == .CString || ek_rd == .Multi_Pointer {
+					deref_rd := new_expr(c)
+					deref_rd.kind = .Deref
+					deref_rd.pos = arg.pos
+					deref_rd.left = arg
+					deref_rd.type = elem_rd
+					arg = deref_rd
+				}
+			}
 			ak := types.kind_of(&c.program.types, arg.type)
 			res_type: types.ID = types.RAWPTR
 			#partial switch ak {

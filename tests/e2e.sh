@@ -6363,6 +6363,30 @@ main :: proc() {
 	check(E)
 }'
 
+# raw_data on a by-reference loop variable must see through the reference
+# (the loop var is stored as a pointer internally).
+build_and_run_output raw_data_on_by_reference_loop_var 0 $'true\ntrue' 'package main
+import "core:fmt"
+main :: proc() {
+	arr := [3][]byte{{1, 2}, {3}, {}}
+	ok := true
+	for &d, i in arr {
+		if raw_data(d) != raw_data(arr[i]) {
+			ok = false
+		}
+	}
+	fmt.println(ok)
+
+	strs := [2]string{"ab", "c"}
+	ok2 := true
+	for &s, i in strs {
+		if raw_data(s) != raw_data(strs[i]) {
+			ok2 = false
+		}
+	}
+	fmt.println(ok2)
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
