@@ -328,6 +328,8 @@ Proc :: struct {
 	asm_body: string,
 	asm_ins: []Asm_Map,
 	asm_outs: []Asm_Map,
+	// Register names listed by `#clobber` in the asm constraint list.
+	asm_clobbers: []string,
 	poly_names: []string,
 	deferred_kind: Deferred_Proc_Kind,
 	deferred_name: string,
@@ -338,7 +340,14 @@ Proc :: struct {
 
 Asm_Map :: struct {
 	name: string,
+	// Explicit register name (`%rax`) from `name = %reg`, or "" when the
+	// register is chosen by the backend.
 	reg: string,
+	// For an in-out constraint (`a -> r`) the name on the other side.
+	pair: string,
+	// Scratch operand declared as `name: Type`: assigned a register but
+	// neither loaded from a parameter nor stored to a result.
+	is_scratch: bool,
 }
 
 Foreign_Lib :: struct {

@@ -303,6 +303,7 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 	}
 	ins := make([dynamic]ast.Asm_Map, 0, 4)
 	outs := make([dynamic]ast.Asm_Map, 0, 4)
+	clobbers := make([dynamic]string, 0, 4)
 	for spec in v.list {
 		if spec == nil || spec.kind != .Asm_Spec || spec.a == nil {
 			continue
@@ -317,14 +318,15 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 			if spec.d.kind == .Asm_Register {
 				reg = fmt.aprintf("%%%s", spec.d.text)
 			} else if spec.d.kind == .Ident {
-				reg = fmt.aprintf("%%%s", spec.d.text)
+				reg = spec.d.text
 			}
 		}
 		if tied != "" {
-			if reg != "" {
-				append(&ins, ast.Asm_Map{name = sname, reg = reg})
-				append(&outs, ast.Asm_Map{name = tied, reg = reg})
-			}
+			append(&ins, ast.Asm_Map{name = sname, reg = reg, pair = tied})
+			append(&outs, ast.Asm_Map{name = tied, reg = reg, pair = sname})
+		} else if spec.c != nil {
+			// Scratch declaration or register view: `[s: u64]`, `[sd: u32 = s]`.
+			append(&ins, ast.Asm_Map{name = sname, reg = reg, is_scratch = true})
 		} else if reg != "" {
 			is_result := false
 			for r in pd.returns {
@@ -340,8 +342,22 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 			}
 		}
 	}
+	for spec in v.list2 {
+		if spec == nil || spec.kind != .Asm_Clobber || spec.text != "clobber" {
+			continue
+		}
+		if spec.a == nil {
+			continue
+		}
+		if spec.a.kind == .Asm_Register {
+			append(&clobbers, fmt.aprintf("%%%s", spec.a.text))
+		} else {
+			append(&clobbers, spec.a.text)
+		}
+	}
 	pd.asm_ins = ins[:]
 	pd.asm_outs = outs[:]
+	pd.asm_clobbers = clobbers[:]
 	pd.asm_body = v.text
 	pd.end_pos = v.end
 	return pd

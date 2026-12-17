@@ -49,6 +49,14 @@ Interface_Default :: struct {
 // Interface_Proc is one package procedure's checked signature. Body state is
 // not part of it: the interface covers the front end, and the checker never
 // re-checks an interface-provided body in check mode.
+// Interface_Asm_Map mirrors checked.Asm_Map for asm procedure constraints.
+Interface_Asm_Map :: struct {
+	name:       string,
+	reg:        string,
+	pair:       string,
+	is_scratch: bool,
+}
+
 Interface_Proc :: struct {
 	name:               string,
 	is_variadic:        bool,
@@ -71,6 +79,10 @@ Interface_Proc :: struct {
 	deferred_kind:      u8,
 	deferred_name:      string,
 	foreign_link_name:  string,
+	asm_body:           string,
+	asm_ins:            []Interface_Asm_Map,
+	asm_outs:           []Interface_Asm_Map,
+	asm_clobbers:       []string,
 	locals:             []Interface_Local,
 	returns:            []Interface_Return,
 	// Evaluated default arguments, parallel to the parameter list. An entry
@@ -312,6 +324,25 @@ iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc, memo: ^Key_Memo)
 	ew_u8(w, p.deferred_kind)
 	ew_string(w, p.deferred_name)
 	ew_string(w, p.foreign_link_name)
+	ew_string(w, p.asm_body)
+	ew_u32(w, u32(len(p.asm_ins)))
+	for am in p.asm_ins {
+		ew_string(w, am.name)
+		ew_string(w, am.reg)
+		ew_string(w, am.pair)
+		ew_bool(w, am.is_scratch)
+	}
+	ew_u32(w, u32(len(p.asm_outs)))
+	for am in p.asm_outs {
+		ew_string(w, am.name)
+		ew_string(w, am.reg)
+		ew_string(w, am.pair)
+		ew_bool(w, am.is_scratch)
+	}
+	ew_u32(w, u32(len(p.asm_clobbers)))
+	for c in p.asm_clobbers {
+		ew_string(w, c)
+	}
 	ew_u32(w, u32(len(p.locals)))
 	for l in p.locals {
 		ew_string(w, l.name)
@@ -366,6 +397,31 @@ ir_proc :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> (p: Interface_Proc,
 	p.deferred_kind = er_u8(r)
 	p.deferred_name = er_string(r)
 	p.foreign_link_name = er_string(r)
+	p.asm_body = er_string(r)
+	n_asm_ins := er_count(r)
+	asm_ins := make([]Interface_Asm_Map, n_asm_ins) if !fail(ii, r) else nil
+	for _, i in asm_ins {
+		if fail(ii, r) { break }
+		asm_ins[i].name = er_string(r)
+		asm_ins[i].reg = er_string(r)
+		asm_ins[i].pair = er_string(r)
+		asm_ins[i].is_scratch = er_bool(r)
+	}
+	n_asm_outs := er_count(r)
+	asm_outs := make([]Interface_Asm_Map, n_asm_outs) if !fail(ii, r) else nil
+	for _, i in asm_outs {
+		if fail(ii, r) { break }
+		asm_outs[i].name = er_string(r)
+		asm_outs[i].reg = er_string(r)
+		asm_outs[i].pair = er_string(r)
+		asm_outs[i].is_scratch = er_bool(r)
+	}
+	n_asm_clobbers := er_count(r)
+	asm_clobbers := make([]string, n_asm_clobbers) if !fail(ii, r) else nil
+	for _, i in asm_clobbers {
+		if fail(ii, r) { break }
+		asm_clobbers[i] = er_string(r)
+	}
 	n_locals := er_count(r)
 	locals := make([]Interface_Local, n_locals) if !fail(ii, r) else nil
 	for _, i in locals {
@@ -404,6 +460,9 @@ ir_proc :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> (p: Interface_Proc,
 		delete(locals)
 		delete(returns)
 		delete(defaults)
+		delete(asm_ins)
+		delete(asm_outs)
+		delete(asm_clobbers)
 		return p, false
 	}
 	p.defaults = defaults
@@ -412,10 +471,16 @@ ir_proc :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> (p: Interface_Proc,
 	if fail(ii, r) {
 		delete(locals)
 		delete(returns)
+		delete(asm_ins)
+		delete(asm_outs)
+		delete(asm_clobbers)
 		return p, false
 	}
 	p.locals = locals
 	p.returns = returns
+	p.asm_ins = asm_ins
+	p.asm_outs = asm_outs
+	p.asm_clobbers = asm_clobbers
 	return p, true
 }
 

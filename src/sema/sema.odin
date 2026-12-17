@@ -29652,10 +29652,13 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.force_no_inline = apd.force_no_inline
 		cp.asm_body = apd.asm_body
 		for am in apd.asm_ins {
-			append(&cp.asm_ins, checked.Asm_Map{name = am.name, reg = am.reg})
+			append(&cp.asm_ins, checked.Asm_Map{name = am.name, reg = am.reg, pair = am.pair, is_scratch = am.is_scratch})
 		}
 		for am in apd.asm_outs {
-			append(&cp.asm_outs, checked.Asm_Map{name = am.name, reg = am.reg})
+			append(&cp.asm_outs, checked.Asm_Map{name = am.name, reg = am.reg, pair = am.pair, is_scratch = am.is_scratch})
+		}
+		for cname in apd.asm_clobbers {
+			append(&cp.asm_clobbers, cname)
 		}
 		cp.is_variadic = apd.variadic
 		cp.context_local = -1

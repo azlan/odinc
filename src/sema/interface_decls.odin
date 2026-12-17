@@ -76,6 +76,26 @@ interface_proc_from_checked :: proc(cp: ^checked.Procedure) -> types.Interface_P
 	p.deferred_kind = u8(cp.deferred_kind)
 	p.deferred_name = cp.deferred_name
 	p.foreign_link_name = cp.foreign_link_name
+	p.asm_body = cp.asm_body
+	if len(cp.asm_ins) > 0 {
+		ins := make([]types.Interface_Asm_Map, len(cp.asm_ins))
+		for m, i in cp.asm_ins {
+			ins[i] = types.Interface_Asm_Map{name = m.name, reg = m.reg, pair = m.pair, is_scratch = m.is_scratch}
+		}
+		p.asm_ins = ins
+	}
+	if len(cp.asm_outs) > 0 {
+		outs := make([]types.Interface_Asm_Map, len(cp.asm_outs))
+		for m, i in cp.asm_outs {
+			outs[i] = types.Interface_Asm_Map{name = m.name, reg = m.reg, pair = m.pair, is_scratch = m.is_scratch}
+		}
+		p.asm_outs = outs
+	}
+	if len(cp.asm_clobbers) > 0 {
+		clobbers := make([]string, len(cp.asm_clobbers))
+		copy(clobbers, cp.asm_clobbers[:])
+		p.asm_clobbers = clobbers
+	}
 	locals := make([]types.Interface_Local, len(cp.locals))
 	for l, i in cp.locals {
 		locals[i] = types.Interface_Local{name = l.name, type = l.type, any_int = l.any_int, is_ref = l.is_ref}
@@ -124,10 +144,6 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 	d: types.Interface_Decls
 	for &cp, pi in program.procs {
 		if types.package_index_of_name(cp.name) != pkg {
-			continue
-		}
-		if cp.is_asm && (len(cp.asm_ins) > 0 || len(cp.asm_outs) > 0) {
-			// Register maps are body state; leave asm procs to the AST path.
 			continue
 		}
 		append(&d.procs, interface_proc_record(program, pi))
@@ -349,6 +365,26 @@ proc_from_interface :: proc(rec: types.Interface_Proc, apd: ^ast.Proc) -> checke
 	cp.deferred_kind = checked.Deferred_Proc_Kind(rec.deferred_kind)
 	cp.deferred_name = strings.clone(rec.deferred_name)
 	cp.foreign_link_name = strings.clone(rec.foreign_link_name)
+	cp.asm_body = strings.clone(rec.asm_body)
+	for m in rec.asm_ins {
+		append(&cp.asm_ins, checked.Asm_Map{
+			name = strings.clone(m.name),
+			reg = strings.clone(m.reg),
+			pair = strings.clone(m.pair),
+			is_scratch = m.is_scratch,
+		})
+	}
+	for m in rec.asm_outs {
+		append(&cp.asm_outs, checked.Asm_Map{
+			name = strings.clone(m.name),
+			reg = strings.clone(m.reg),
+			pair = strings.clone(m.pair),
+			is_scratch = m.is_scratch,
+		})
+	}
+	for c in rec.asm_clobbers {
+		append(&cp.asm_clobbers, strings.clone(c))
+	}
 	for l in rec.locals {
 		append(&cp.locals, checked.Local{name = strings.clone(l.name), type = l.type, any_int = l.any_int, is_ref = l.is_ref})
 	}

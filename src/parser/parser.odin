@@ -3569,6 +3569,7 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 	skip_directives(p, file)
 	ins := make([dynamic]ast.Asm_Map, 0, 4)
 	outs := make([dynamic]ast.Asm_Map, 0, 4)
+	clobbers := make([dynamic]string, 0, 4)
 	if peek_kind(p) == .LBracket {
 		skip(p)
 		for peek_kind(p) != .RBracket && peek_kind(p) != .EOF {
@@ -3578,11 +3579,20 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 			}
 			if peek_kind(p) == .Hash {
 				skip(p)
-				if peek_kind(p) == .Ident { advance(p) }
+				directive := ""
+				if peek_kind(p) == .Ident { directive = text_of(file, advance(p)) }
 				if peek_kind(p) == .Percent {
 					// Register-named directive: `#clobber %rax`, `#preserve %rbx`.
 					skip(p)
-					if peek_kind(p) == .Ident { advance(p) }
+					if peek_kind(p) == .Ident {
+						reg_name := text_of(file, advance(p))
+						if directive == "clobber" {
+							append(&clobbers, fmt.aprintf("%%%s", reg_name))
+						}
+					}
+				} else if directive == "clobber" && peek_kind(p) == .Ident {
+					// Non-register clobber names: `#clobber memory`, `#clobber flags`.
+					append(&clobbers, text_of(file, advance(p)))
 				}
 				if peek_kind(p) == .LParen {
 					depth := 0
@@ -3598,34 +3608,53 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 				continue
 			}
 			src_tok, src_ok := expect(p, .Ident)
-			if !src_ok { delete(ins); delete(outs); return pd, false }
+			if !src_ok { delete(ins); delete(outs); delete(clobbers); return pd, false }
 			src_name := text_of(file, src_tok)
-			dst_name := src_name
-			has_arrow := false
+			dst_name := ""
 			if peek_kind(p) == .Arrow {
 				skip(p)
 				dst_tok, dst_ok := expect(p, .Ident)
-				if !dst_ok { delete(ins); delete(outs); return pd, false }
+				if !dst_ok { delete(ins); delete(outs); delete(clobbers); return pd, false }
 				dst_name = text_of(file, dst_tok)
-				has_arrow = true
 			}
-			if eq_ok := expect_ok(p, .Assign); !eq_ok { delete(ins); delete(outs); return pd, false }
-			if pct_ok := expect_ok(p, .Percent); !pct_ok { delete(ins); delete(outs); return pd, false }
-			reg_tok, reg_ok := expect(p, .Ident)
-			if !reg_ok { delete(ins); delete(outs); return pd, false }
-			reg_text := fmt.aprintf("%%%s", text_of(file, reg_tok))
-			if has_arrow {
-				append(&ins, ast.Asm_Map{name = src_name, reg = reg_text})
-				append(&outs, ast.Asm_Map{name = dst_name, reg = reg_text})
-			} else {
+			is_scratch := false
+			if peek_kind(p) == .Colon {
+				// Scratch declaration or register view: `[s: u64]`, `[sd: u32 = s]`.
+				skip(p)
+				if _, te_ok := parse_type_expr(p, file); !te_ok {
+					delete(ins); delete(outs); delete(clobbers); return pd, false
+				}
+				is_scratch = true
+			}
+			reg_text := ""
+			if peek_kind(p) == .Assign {
+				skip(p)
+				if peek_kind(p) == .Percent {
+					skip(p)
+					reg_tok, reg_ok := expect(p, .Ident)
+					if !reg_ok { delete(ins); delete(outs); delete(clobbers); return pd, false }
+					reg_text = fmt.aprintf("%%%s", text_of(file, reg_tok))
+				} else if peek_kind(p) == .Ident {
+					// Register view (`sd: u32 = s`): alias the named operand.
+					reg_text = text_of(file, advance(p))
+				} else {
+					delete(ins); delete(outs); delete(clobbers); return pd, false
+				}
+			}
+			if is_scratch {
+				append(&ins, ast.Asm_Map{name = src_name, reg = reg_text, is_scratch = true})
+			} else if dst_name != "" {
+				append(&ins, ast.Asm_Map{name = src_name, reg = reg_text, pair = dst_name})
+				append(&outs, ast.Asm_Map{name = dst_name, reg = reg_text, pair = src_name})
+			} else if reg_text != "" {
 				is_result := false
 				for r in pd.returns {
-					if r.name == dst_name { is_result = true }
+					if r.name == src_name { is_result = true }
 				}
 				if is_result {
-					append(&outs, ast.Asm_Map{name = dst_name, reg = reg_text})
+					append(&outs, ast.Asm_Map{name = src_name, reg = reg_text})
 				} else {
-					append(&ins, ast.Asm_Map{name = dst_name, reg = reg_text})
+					append(&ins, ast.Asm_Map{name = src_name, reg = reg_text})
 				}
 			}
 			if peek_kind(p) == .Comma {
@@ -3636,10 +3665,11 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 				break
 			}
 		}
-		if rb_ok := expect_ok(p, .RBracket); !rb_ok { delete(ins); delete(outs); return pd, false }
+		if rb_ok := expect_ok(p, .RBracket); !rb_ok { delete(ins); delete(outs); delete(clobbers); return pd, false }
 	}
 	pd.asm_ins = ins[:]
 	pd.asm_outs = outs[:]
+	pd.asm_clobbers = clobbers[:]
 	if lb_ok := expect_ok(p, .LBrace); !lb_ok { return pd, false }
 	body_start := peek(p).pos
 	depth := 1

@@ -302,6 +302,8 @@ hash_asm_maps :: proc(fp: ^packages.Fingerprint, maps: []ast.Asm_Map) {
 	for m in maps {
 		hash_str(fp, m.name)
 		hash_str(fp, m.reg)
+		hash_str(fp, m.pair)
+		hash_bool(fp, m.is_scratch)
 	}
 }
 
@@ -330,6 +332,10 @@ hash_proc_skeleton :: proc(fp: ^packages.Fingerprint, p: ast.Proc) {
 	hash_str(fp, p.asm_body)
 	hash_asm_maps(fp, p.asm_ins)
 	hash_asm_maps(fp, p.asm_outs)
+	hash_int(fp, len(p.asm_clobbers))
+	for c in p.asm_clobbers {
+		hash_str(fp, c)
+	}
 	hash_int(fp, len(p.poly_names))
 	for n in p.poly_names {
 		hash_str(fp, n)

@@ -124,6 +124,8 @@ Return_Info :: struct {
 Asm_Map :: struct {
 	name: string,
 	reg: string,
+	pair: string,
+	is_scratch: bool,
 }
 
 Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In_Out_By_Ptr }
@@ -166,6 +168,8 @@ Procedure :: struct {
 	asm_body: string,
 	asm_ins: [dynamic]Asm_Map,
 	asm_outs: [dynamic]Asm_Map,
+	// Register names from `#clobber` constraints.
+	asm_clobbers: [dynamic]string,
 	locals: [dynamic]Local,
 	// Local index -> global index for @static locals in this procedure.
 	static_globals: map[int]int,
