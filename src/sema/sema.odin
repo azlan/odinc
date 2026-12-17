@@ -7607,10 +7607,13 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	for &param in decl.params {
 		is_dollar_param := len(param.name) > 0 && param.name[0] == '$'
 		if is_dollar_param {
-			// A proc-typed $param whose argument was a runtime value (not a
-			// compile-time proc name) stays as a runtime parameter.
+			// A bare $T type parameter, or a proc-typed $param whose argument
+			// was a runtime value (not a compile-time proc name), stays as a
+			// runtime parameter.
 			keep_runtime := false
-			if param.type_expr != nil && param.type_expr.kind == .Procedure {
+			if param.type_expr == nil {
+				keep_runtime = true
+			} else if param.type_expr.kind == .Procedure {
 				consumed := false
 				for sb_k in string_bounds_in {
 					if sb_k.name == param.name { consumed = true; break }
@@ -7627,6 +7630,12 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			pt, pt_ok = resolve_type_expr(tt, param.type_expr, c.diags, "parameter type")
 		} else if param.default_expr != nil {
 			pt, pt_ok = infer_default_param_type(tt, param.default_expr, c.diags, param.name_pos, param.name, c.program, c)
+		} else if is_dollar_param {
+			if b_dp, b_dp_ok := types.lookup_subst(tt, param.name[1:]); b_dp_ok {
+				pt = b_dp
+			} else {
+				pt_ok = false
+			}
 		}
 		append(&cp.defaults, param.default_expr)
 		if !pt_ok || pt == types.INVALID || pt == types.VOID {
@@ -18519,6 +18528,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									}
 								} else if param2.type_expr != nil && param2.type_expr.kind == .Procedure {
 									consumes2 = true
+								} else if param2.type_expr == nil {
+									consumes2 = true
 								}
 							}
 							if consumes2 && slot2 < len(exp_checked_trial) {
@@ -18549,6 +18560,21 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						continue
 					}
 					if len(param.name) > 0 && param.name[0] == '$' {
+						if !explicit_typeid && param.type_expr == nil && arg_cursor < len(checked_args) {
+							aval_t := checked_args[arg_cursor]
+							if aval_t.type != types.INVALID {
+								for pn_t, pi_t in tmpl.poly_names {
+									if pn_t == param.name[1:] {
+										if bounds[pi_t] == types.INVALID {
+											bounds[pi_t] = aval_t.type
+										}
+										break
+									}
+								}
+							}
+							arg_cursor += 1
+							continue
+						}
 						if explicit_typeid && arg_cursor < len(e.args) {
 							scratch_t2: diag.List
 							bound_tid2, bound_ok2 := resolve_type_arg(&c.program.types, sorted_raw_args[arg_cursor], &scratch_t2, "typeid argument")
