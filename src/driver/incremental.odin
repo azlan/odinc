@@ -64,6 +64,7 @@ Incremental_State :: struct {
 	main_abs:        string,
 	main_counts:     Main_Counts,
 	skel_hash:       packages.Fingerprint,
+	skel_base_hash:  packages.Fingerprint,
 	body_hashes:     []packages.Fingerprint,
 	imports_fp:      packages.Fingerprint,
 	compiler_fp:     packages.Fingerprint,
@@ -76,6 +77,12 @@ Incremental_State :: struct {
 	build_count:     int,
 	emit_cache:      x64.Emit_Cache,
 	cache_arena:     arena.Arena,
+	// Program table sizes when the daemon started. Replaying a constant edit
+	// is only byte-faithful when re-checking adds no entries to these tables
+	// (a fresh check would not have the stale ones).
+	guard_proc_count:   int,
+	guard_type_count:   int,
+	guard_global_count: int,
 }
 
 capture_main_counts :: proc(f: ^ast.File) -> Main_Counts {
@@ -149,15 +156,29 @@ hash_type_expr_opt :: proc(fp: ^packages.Fingerprint, te: ^ast.Type_Expr) {
 	hash_bool(fp, te.proc_contextless)
 	hash_bool(fp, te.union_no_nil)
 	hash_bool(fp, te.union_shared_nil)
+	hash_bool(fp, te.struct_raw_union)
+	hash_bool(fp, te.struct_packed)
+	hash_bool(fp, te.is_sparse)
+	hash_bool(fp, te.bitset_inclusive)
+	hash_bool(fp, te.mat_row_major)
+	hash_bool(fp, te.dyn_fixed)
+	hash_u64(fp, u64(te.soa_kind))
+	hash_bool(fp, te.soa_ptr)
 	hash_type_expr_opt(fp, te.elem)
 	hash_type_expr_opt(fp, te.key_elem)
 	hash_int(fp, te.array_len)
+	hash_type_expr_opt(fp, te.array_index_type)
 	hash_expr_opt(fp, te.array_len_expr)
 	hash_expr_opt(fp, te.const_expr)
 	hash_str(fp, te.pkg)
 	hash_str(fp, te.name)
 	hash_str(fp, te.array_len_name)
 	hash_str(fp, te.bitset_underlying)
+	hash_expr_opt(fp, te.bitset_lower_expr)
+	hash_expr_opt(fp, te.bitset_upper_expr)
+	hash_expr_opt(fp, te.mat_cols_expr)
+	hash_str(fp, te.mat_cols_name)
+	hash_int(fp, te.mat_cols)
 	hash_params(fp, te.anon_fields)
 	hash_int(fp, len(te.anon_members))
 	for m in te.anon_members {
@@ -190,7 +211,10 @@ hash_expr_opt :: proc(fp: ^packages.Fingerprint, e: ^ast.Expr) {
 	hash_u64(fp, u64(e.unary_op))
 	hash_u64(fp, u64(e.binary_op))
 	hash_u64(fp, e.int_value)
+	hash_u64(fp, e.int_hi)
+	hash_bool(fp, e.int_overflow)
 	hash_u64(fp, transmute(u64)e.float_value)
+	hash_bool(fp, e.arrow_call)
 	hash_expr_opt(fp, e.left)
 	hash_expr_opt(fp, e.right)
 	hash_expr_opt(fp, e.low)
@@ -313,6 +337,18 @@ hash_proc_skeleton :: proc(fp: ^packages.Fingerprint, p: ast.Proc) {
 }
 
 hash_file_skeleton :: proc(f: ^ast.File, counts: Main_Counts) -> packages.Fingerprint {
+	return hash_file_skeleton_impl(f, counts, true)
+}
+
+// Skeleton hash with constant values (expressions and declared types) left
+// out. A change between two base hashes means something other than a constant
+// value changed, which the incremental server cannot replay.
+hash_file_skeleton_base :: proc(f: ^ast.File, counts: Main_Counts) -> packages.Fingerprint {
+	return hash_file_skeleton_impl(f, counts, false)
+}
+
+@(private)
+hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const_values: bool) -> packages.Fingerprint {
 	fp := packages.fingerprint_new()
 	if f == nil {
 		return fp
@@ -347,7 +383,10 @@ hash_file_skeleton :: proc(f: ^ast.File, counts: Main_Counts) -> packages.Finger
 		c := f.consts[i]
 		hash_str(&fp, c.name)
 		hash_bool(&fp, c.private_file)
-		hash_expr_opt(&fp, c.expr)
+		if include_const_values {
+			hash_expr_opt(&fp, c.expr)
+			hash_type_expr_opt(&fp, c.type_expr)
+		}
 		hash_expr_opt(&fp, c.when_cond)
 		hash_bool(&fp, c.when_neg)
 	}
@@ -464,10 +503,429 @@ counts_equal :: proc(f: ^ast.File, c: Main_Counts) -> bool {
 	       len(f.imports) == c.imports
 }
 
+@(private)
+hash_const_decl :: proc(c: ast.Const_Decl) -> packages.Fingerprint {
+	fp := packages.fingerprint_new()
+	hash_str(&fp, c.name)
+	hash_bool(&fp, c.private_file)
+	hash_bool(&fp, c.is_poly_nested)
+	hash_expr_opt(&fp, c.expr)
+	hash_type_expr_opt(&fp, c.type_expr)
+	hash_expr_opt(&fp, c.when_cond)
+	hash_bool(&fp, c.when_neg)
+	return fp
+}
+
+// Name_Sink collects identifiers that may refer to a constant while walking an
+// expression or type expression, and notes whether a procedure call appears.
+@(private)
+Name_Sink :: struct {
+	names: ^map[string]bool,
+	call:  bool,
+}
+
+@(private)
+collect_expr_names :: proc(e: ^ast.Expr, sink: ^Name_Sink) {
+	if e == nil {
+		return
+	}
+	if e.kind == .Call {
+		sink.call = true
+	}
+	#partial switch e.kind {
+	case .Ident, .Implicit_Selector, .Call:
+		if e.name != "" && sink.names != nil {
+			sink.names[e.name] = true
+		}
+	}
+	collect_expr_names(e.left, sink)
+	collect_expr_names(e.right, sink)
+	collect_expr_names(e.low, sink)
+	collect_expr_names(e.high, sink)
+	collect_type_expr_names(e.type_expr, sink)
+	for a in e.args {
+		collect_expr_names(a, sink)
+	}
+	for a in e.key_exprs {
+		collect_expr_names(a, sink)
+	}
+}
+
+@(private)
+collect_param_names :: proc(p: ast.Param, sink: ^Name_Sink) {
+	collect_type_expr_names(p.type_expr, sink)
+	collect_expr_names(p.default_expr, sink)
+}
+
+@(private)
+collect_type_expr_names :: proc(te: ^ast.Type_Expr, sink: ^Name_Sink) {
+	if te == nil {
+		return
+	}
+	if sink.names != nil {
+		if te.name != "" { sink.names[te.name] = true }
+		if te.array_len_name != "" { sink.names[te.array_len_name] = true }
+		if te.bitset_underlying != "" { sink.names[te.bitset_underlying] = true }
+		if te.mat_cols_name != "" { sink.names[te.mat_cols_name] = true }
+	}
+	collect_type_expr_names(te.elem, sink)
+	collect_type_expr_names(te.key_elem, sink)
+	collect_type_expr_names(te.array_index_type, sink)
+	collect_expr_names(te.array_len_expr, sink)
+	collect_expr_names(te.const_expr, sink)
+	collect_expr_names(te.bitset_lower_expr, sink)
+	collect_expr_names(te.bitset_upper_expr, sink)
+	collect_expr_names(te.mat_cols_expr, sink)
+	for p in te.anon_fields {
+		collect_param_names(p, sink)
+	}
+	for m in te.anon_members {
+		collect_expr_names(m.value, sink)
+	}
+	for v in te.anon_variants {
+		collect_type_expr_names(v, sink)
+	}
+	for p in te.proc_params {
+		collect_param_names(p, sink)
+	}
+	for p in te.proc_returns {
+		collect_param_names(p, sink)
+	}
+	for a in te.type_args {
+		collect_type_expr_names(a, sink)
+	}
+}
+
+@(private)
+Const_Dep :: struct {
+	from: string,
+	to:   string,
+}
+
+@(private)
+same_poly_name :: proc(a, b: string) -> bool {
+	if a == b {
+		return true
+	}
+	if len(a) == len(b) + 1 && a[0] == '$' && a[1:] == b {
+		return true
+	}
+	if len(b) == len(a) + 1 && b[0] == '$' && b[1:] == a {
+		return true
+	}
+	return false
+}
+
+// Reports whether `name` is a polymorphic parameter name anywhere in the
+// program's generic declarations.
+@(private)
+poly_name_in_use :: proc(state: ^Incremental_State, name: string) -> bool {
+	for &t in state.session.templates {
+		for pn in t.poly_names {
+			if same_poly_name(pn, name) {
+				return true
+			}
+		}
+	}
+	tt := &state.session.program.types
+	for &g in tt.generic_structs {
+		for pn in g.poly_names {
+			if same_poly_name(pn, name) {
+				return true
+			}
+		}
+	}
+	for &g in tt.generic_unions {
+		for pn in g.poly_names {
+			if same_poly_name(pn, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// collect_when_cond_names gathers constant names used by `when` conditions,
+// including when statements nested in any statement body.
+@(private)
+collect_when_cond_names :: proc(s: ^ast.Stmt, names: ^map[string]bool) {
+	if s == nil {
+		return
+	}
+	if s.kind == .When {
+		sink := Name_Sink{names = names}
+		collect_expr_names(s.cond, &sink)
+	}
+	collect_when_cond_names(s.init, names)
+	collect_when_cond_names(s.post, names)
+	for b in s.body {
+		collect_when_cond_names(b, names)
+	}
+	for b in s.else_body {
+		collect_when_cond_names(b, names)
+	}
+	for c in s.cases {
+		for b in c.body {
+			collect_when_cond_names(b, names)
+		}
+	}
+}
+
+// collect_stmt_names gathers every identifier that may name a constant from a
+// statement tree.
+@(private)
+collect_stmt_names :: proc(s: ^ast.Stmt, names: ^map[string]bool) {
+	if s == nil {
+		return
+	}
+	sink := Name_Sink{names = names}
+	collect_type_expr_names(s.type_expr, &sink)
+	collect_expr_names(s.lhs, &sink)
+	collect_expr_names(s.expr, &sink)
+	collect_expr_names(s.cond, &sink)
+	for e in s.lhs_list {
+		collect_expr_names(e, &sink)
+	}
+	for e in s.exprs {
+		collect_expr_names(e, &sink)
+	}
+	collect_stmt_names(s.init, names)
+	collect_stmt_names(s.post, names)
+	for b in s.body {
+		collect_stmt_names(b, names)
+	}
+	for b in s.else_body {
+		collect_stmt_names(b, names)
+	}
+	for c in s.cases {
+		for v in c.values {
+			collect_expr_names(v, &sink)
+		}
+		for b in c.body {
+			collect_stmt_names(b, names)
+		}
+	}
+}
+
+@(private)
+proc_is_generic_template :: proc(p: ast.Proc) -> bool {
+	return len(p.poly_names) > 0 || len(p.enclosing_poly_names) > 0
+}
+
+// Decides whether a constant-value-only edit can be replayed on the live
+// session. Returns the constant indices whose cached resolution must be
+// dropped and the AST procedure indices that must be re-checked, or ok=false
+// when the edit touches state the session cannot rebuild in place (type-level
+// constant uses, aliases, generic constructs).
+plan_const_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File) -> (affected: []int, recheck: []int, ok: bool) {
+	counts := state.main_counts
+	s := &state.session
+	changed := make([dynamic]int, 0, 4)
+	defer delete(changed)
+	for i in 0 ..< counts.consts {
+		if !fingerprints_equal(hash_const_decl(s.file.consts[i]), hash_const_decl(new_ast.consts[i])) {
+			append(&changed, i)
+		}
+	}
+	if len(changed) == 0 {
+		return nil, nil, false
+	}
+	changed_names := make(map[string]bool, len(changed))
+	defer delete(changed_names)
+	for i in changed {
+		if new_ast.consts[i].is_poly_nested || s.file.consts[i].is_poly_nested {
+			return nil, nil, false
+		}
+		changed_names[new_ast.consts[i].name] = true
+	}
+	// A constant whose name collides with a polymorphic parameter name can be
+	// picked up by the global name-keyed constant maps while generic stdlib
+	// code is checked, leaving baseline-only instantiations behind. Rebuild.
+	for n in changed_names {
+		if poly_name_in_use(state, n) {
+			return nil, nil, false
+		}
+	}
+	// Dependency edges between main-file constants (from -> to means from's
+	// value may depend on to).
+	deps := make([dynamic]Const_Dep, 0, 16)
+	defer delete(deps)
+	call_names := make(map[string]bool, 4)
+	defer delete(call_names)
+	for i in 0 ..< counts.consts {
+		cd := &new_ast.consts[i]
+		refs := make(map[string]bool, 8)
+		sink := Name_Sink{names = &refs}
+		collect_expr_names(cd.expr, &sink)
+		collect_type_expr_names(cd.type_expr, &sink)
+		collect_expr_names(cd.when_cond, &sink)
+		if sink.call {
+			call_names[cd.name] = true
+		}
+		for r in refs {
+			if r != cd.name {
+				append(&deps, Const_Dep{from = cd.name, to = r})
+			}
+		}
+		delete(refs)
+	}
+	// Reverse closure: constants whose cached values must be dropped. A const
+	// calling a procedure may read any constant from that procedure, so its
+	// value is treated as potentially changed too.
+	affected_names := make(map[string]bool, counts.consts)
+	defer delete(affected_names)
+	for n in changed_names { affected_names[n] = true }
+	for n in call_names { affected_names[n] = true }
+	for progress := true; progress; {
+		progress = false
+		for d in deps {
+			if affected_names[d.from] || !affected_names[d.to] {
+				continue
+			}
+			affected_names[d.from] = true
+			progress = true
+		}
+	}
+	// A `when` condition selecting a different branch changes which code was
+	// checked. The session keeps types/instantiations from the previously
+	// checked branch, so the result could not match a full build byte for
+	// byte; rebuild instead.
+	when_names := make(map[string]bool, 16)
+	defer delete(when_names)
+	for i in 0 ..< counts.procs {
+		for st in new_ast.procs[i].body {
+			collect_when_cond_names(st, &when_names)
+		}
+	}
+	for n in when_names {
+		if affected_names[n] {
+			return nil, nil, false
+		}
+	}
+	// Non-body contexts (signatures, globals, type declarations, when
+	// conditions) embed checked values. If a changed constant reaches one,
+	// only a full rebuild is safe.
+	seeds := make(map[string]bool, 32)
+	defer delete(seeds)
+	sink_seed := Name_Sink{names = &seeds}
+	for i in 0 ..< counts.procs {
+		p := new_ast.procs[i]
+		for param in p.params { collect_param_names(param, &sink_seed) }
+		collect_type_expr_names(p.return_type, &sink_seed)
+		for r in p.returns { collect_param_names(r, &sink_seed) }
+		collect_expr_names(p.where_expr, &sink_seed)
+	}
+	for i in 0 ..< counts.globals {
+		g := new_ast.globals[i]
+		collect_type_expr_names(g.type_expr, &sink_seed)
+		collect_expr_names(g.expr, &sink_seed)
+	}
+	for i in 0 ..< counts.structs {
+		sd := new_ast.structs[i]
+		collect_expr_names(sd.align_expr, &sink_seed)
+		for d in sd.poly_defaults { collect_expr_names(d, &sink_seed) }
+		for fld in sd.fields { collect_param_names(fld, &sink_seed) }
+	}
+	for i in 0 ..< counts.enums {
+		ed := new_ast.enums[i]
+		collect_type_expr_names(ed.underlying, &sink_seed)
+		for fld in ed.fields { collect_expr_names(fld.value, &sink_seed) }
+	}
+	for i in 0 ..< counts.distincts {
+		collect_type_expr_names(new_ast.distincts[i].underlying, &sink_seed)
+	}
+	for i in 0 ..< counts.proc_types {
+		collect_type_expr_names(new_ast.proc_types[i].type_expr, &sink_seed)
+	}
+	for i in 0 ..< counts.unions {
+		for v in new_ast.unions[i].variants { collect_type_expr_names(v, &sink_seed) }
+	}
+	for i in 0 ..< counts.bit_sets {
+		collect_type_expr_names(new_ast.bit_sets[i].type_expr, &sink_seed)
+	}
+	for i in 0 ..< counts.simd_types {
+		sd := new_ast.simd_types[i]
+		collect_type_expr_names(sd.type_expr, &sink_seed)
+		collect_expr_names(sd.when_cond, &sink_seed)
+		collect_type_expr_names(sd.when_else, &sink_seed)
+	}
+	for i in 0 ..< counts.consts {
+		collect_expr_names(new_ast.consts[i].when_cond, &sink_seed)
+	}
+	// Forward closure from the seed names through constant dependencies.
+	seen := make(map[string]bool, len(seeds))
+	defer delete(seen)
+	work := make([dynamic]string, 0, len(seeds))
+	defer delete(work)
+	for n in seeds {
+		seen[n] = true
+		append(&work, n)
+	}
+	for len(work) > 0 {
+		n := work[len(work) - 1]
+		resize(&work, len(work) - 1)
+		if changed_names[n] || call_names[n] {
+			return nil, nil, false
+		}
+		for d in deps {
+			if d.from == n && !seen[d.to] {
+				seen[d.to] = true
+				append(&work, d.to)
+			}
+		}
+	}
+	n_affected := 0
+	for i in 0 ..< counts.consts {
+		if affected_names[new_ast.consts[i].name] {
+			n_affected += 1
+		}
+	}
+	if n_affected == 0 {
+		return nil, nil, false
+	}
+	affected = make([]int, n_affected)
+	k := 0
+	for i in 0 ..< counts.consts {
+		if affected_names[new_ast.consts[i].name] {
+			affected[k] = i
+			k += 1
+		}
+	}
+	// Ordinary procedures are always re-checked. Generic templates are only
+	// re-checked when they mention an affected constant: their concrete
+	// instantiations live in the program, so a template mentioning the
+	// constant cannot be replayed and recheck_session_procs rejects it.
+	recheck_dyn := make([dynamic]int, 0, counts.procs)
+	for i in 0 ..< counts.procs {
+		p := &new_ast.procs[i]
+		include := true
+		if proc_is_generic_template(p^) {
+			body_names := make(map[string]bool, 16)
+			for st in p.body {
+				collect_stmt_names(st, &body_names)
+			}
+			include = false
+			for n in body_names {
+				if affected_names[n] {
+					include = true
+					break
+				}
+			}
+			delete(body_names)
+		}
+		if include {
+			append(&recheck_dyn, i)
+		}
+	}
+	recheck = recheck_dyn[:]
+	return affected, recheck, true
+}
+
 // Prepares baseline hashes and metadata in state after a full build.
 incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File, counts: Main_Counts, imports_fp: packages.Fingerprint, compiler_fp: packages.Fingerprint, manifest_paths: packages.Manifest_Paths, test_mode: bool, cache_dir_path, abs_src: string) {
 	state.main_counts = counts
 	state.skel_hash = hash_file_skeleton(file, counts)
+	state.skel_base_hash = hash_file_skeleton_base(file, counts)
 	state.body_hashes = make([]packages.Fingerprint, counts.procs)
 	for i in 0 ..< counts.procs {
 		state.body_hashes[i] = hash_proc_body(file, i)
@@ -479,6 +937,9 @@ incremental_finalize_baseline :: proc(state: ^Incremental_State, file: ^ast.File
 	state.main_abs = abs_src
 	state.sock_path = incremental_socket_path(cache_dir_path, abs_src, test_mode, compiler_fp)
 	state.persistent_alloc = context.allocator
+	state.guard_proc_count = len(state.session.program.procs)
+	state.guard_type_count = len(state.session.program.types.infos)
+	state.guard_global_count = len(state.session.program.globals)
 	state.file_metas = make([]File_Meta, len(manifest_paths.files))
 	for path, i in manifest_paths.files {
 		meta, ok := fast_stat(path)
@@ -811,9 +1272,6 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		return incremental_fallback_reply(fd, state)
 	}
 	new_skel := hash_file_skeleton(new_ast, state.main_counts)
-	if !fingerprints_equal(new_skel, state.skel_hash) {
-		return incremental_fallback_reply(fd, state)
-	}
 	new_hashes := make([]packages.Fingerprint, state.main_counts.procs)
 	changed := make([dynamic]int, 0, 4)
 	for i in 0 ..< state.main_counts.procs {
@@ -830,10 +1288,54 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		}
 	}
 	state.body_hashes = new_hashes
+	const_path := false
+	if !fingerprints_equal(new_skel, state.skel_hash) {
+		// Not a plain body edit. If the skeleton except constant values is
+		// unchanged, the edit only touched constant declarations; replaying it
+		// requires rebuilding every cached value derived from them.
+		new_base := hash_file_skeleton_base(new_ast, state.main_counts)
+		if !fingerprints_equal(new_base, state.skel_base_hash) {
+			return incremental_fallback_reply(fd, state)
+		}
+		affected, dep_recheck, const_ok := plan_const_edits(state, new_ast)
+		if !const_ok {
+			return incremental_fallback_reply(fd, state)
+		}
+		if !sema.apply_session_const_edits(&state.session, new_ast.consts[:state.main_counts.consts], affected[:]) {
+			return incremental_fallback_reply(fd, state)
+		}
+		state.skel_hash = new_skel
+		const_path = true
+		// Re-check every ordinary procedure, plus the generic templates that
+		// mention an affected constant (recheck_session_procs rejects those).
+		recheck_set := make([]bool, state.main_counts.procs)
+		for i in changed {
+			recheck_set[i] = true
+		}
+		for i in dep_recheck {
+			recheck_set[i] = true
+		}
+		resize(&changed, 0)
+		for i in 0 ..< state.main_counts.procs {
+			if recheck_set[i] {
+				append(&changed, i)
+			}
+		}
+	}
 	// Since the new AST and its source text live in the persistent arena, they
 	// remain valid for future incremental requests.
 	if !sema.recheck_session_procs(&state.session, changed[:], &diags) {
 		return incremental_fallback_reply(fd, state)
+	}
+	if const_path {
+		// Re-checking may have appended types/procedures that a fresh check of
+		// the edited source would never have created. Replaying then could not
+		// reproduce a full build byte for byte, so rebuild instead.
+		if len(state.session.program.procs) != state.guard_proc_count ||
+		   len(state.session.program.types.infos) != state.guard_type_count ||
+		   len(state.session.program.globals) != state.guard_global_count {
+			return incremental_fallback_reply(fd, state)
+		}
 	}
 	t_sema := time.tick_now()
 
