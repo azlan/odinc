@@ -107,7 +107,7 @@ interface_enum_destroy :: proc(e: ^Interface_Enum) {
 // ---------------------------------------------------------------------------
 
 @(private)
-ew_ref :: proc(w: ^[dynamic]u8, t: ^Table, id: ID) {
+ew_ref :: proc(w: ^[dynamic]u8, t: ^Table, id: ID, memo: ^Key_Memo) {
 	if id == INVALID {
 		ew_u8(w, u8(Ref_Kind.ID))
 		ew_u32(w, 0)
@@ -118,10 +118,8 @@ ew_ref :: proc(w: ^[dynamic]u8, t: ^Table, id: ID) {
 		ew_u32(w, u32(id))
 		return
 	}
-	key := type_key(t, id)
-	defer delete(key)
 	ew_u8(w, u8(Ref_Kind.Key))
-	ew_string(w, key)
+	ew_string(w, key_of_memo(t, id, memo))
 }
 
 @(private)
@@ -203,15 +201,13 @@ er_info_scalars :: proc(r: ^Export_Reader) -> Info {
 }
 
 @(private)
-ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID) {
+ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID, memo: ^Key_Memo) {
 	info := info_of(t, id)
-	key := type_key(t, id)
-	defer delete(key)
-	ew_string(w, key)
+	ew_string(w, key_of_memo(t, id, memo))
 	ew_u8(w, u8(info.kind))
 	ew_info_scalars(w, info^)
-	ew_ref(w, t, info.elem)
-	ew_ref(w, t, info.key_elem)
+	ew_ref(w, t, info.elem, memo)
+	ew_ref(w, t, info.key_elem, memo)
 	payload_kind: u8 = 0
 	#partial switch info.kind {
 	case .Struct:
@@ -228,7 +224,7 @@ ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID) {
 		ew_u32(w, u32(len(sd.fields)))
 		for f in sd.fields {
 			ew_string(w, f.name)
-			ew_ref(w, t, f.type)
+			ew_ref(w, t, f.type, memo)
 			ew_int(w, f.offset)
 			ew_bool(w, f.is_using)
 			ew_bool(w, f.is_subtype)
@@ -244,7 +240,7 @@ ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID) {
 		ud := &t.unions[info.union_index]
 		ew_u32(w, u32(len(ud.variants)))
 		for v in ud.variants {
-			ew_ref(w, t, v)
+			ew_ref(w, t, v, memo)
 		}
 		ew_int(w, ud.size)
 		ew_int(w, ud.align)
@@ -258,11 +254,11 @@ ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID) {
 		pd := &t.proc_types[info.proc_index]
 		ew_u32(w, u32(len(pd.params)))
 		for v in pd.params {
-			ew_ref(w, t, v)
+			ew_ref(w, t, v, memo)
 		}
 		ew_u32(w, u32(len(pd.returns)))
 		for v in pd.returns {
-			ew_ref(w, t, v)
+			ew_ref(w, t, v, memo)
 		}
 		ew_u32(w, u32(len(pd.param_names)))
 		for s in pd.param_names {
@@ -270,7 +266,7 @@ ew_record :: proc(w: ^[dynamic]u8, t: ^Table, id: ID) {
 		}
 		ew_bool(w, pd.is_variadic)
 		ew_bool(w, pd.is_contextless)
-		ew_ref(w, t, pd.variadic_elem)
+		ew_ref(w, t, pd.variadic_elem, memo)
 		ew_int(w, pd.variadic_index)
 	}
 }
@@ -292,7 +288,7 @@ entry_belongs_to_pkg :: proc(name: string, pkg: int) -> bool {
 // the builtin prefix), so one package's interface does not carry another's
 // names.
 @(private)
-ew_name_map :: proc(w: ^[dynamic]u8, t: ^Table, m: map[string]ID, keep: []bool, pkg: int = -1) {
+ew_name_map :: proc(w: ^[dynamic]u8, t: ^Table, m: map[string]ID, keep: []bool, memo: ^Key_Memo, pkg: int = -1) {
 	keys := make([dynamic]string, 0, len(m))
 	defer delete(keys)
 	builtin := builtin_prefix().infos
@@ -310,7 +306,7 @@ ew_name_map :: proc(w: ^[dynamic]u8, t: ^Table, m: map[string]ID, keep: []bool, 
 	ew_u32(w, u32(len(keys)))
 	for k in keys {
 		ew_string(w, k)
-		ew_ref(w, t, m[k])
+		ew_ref(w, t, m[k], memo)
 	}
 }
 
@@ -373,6 +369,10 @@ ew_u64_map :: proc(w: ^[dynamic]u8, m: map[string]u64, pkg: int = -1) {
 // declaration-level maps are filtered to entries belonging to that package,
 // and decls (when non-nil) is appended as a trailing section.
 interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil, decls: ^Interface_Decls = nil, pkg: int = -1) -> (data: []u8, err: Export_Error) {
+	// One key memo for the whole export: type_key's per-call memo rebuilds
+	// the nominal-name index over every named/alias entry for every type.
+	key_memo := key_memo_init(t)
+	defer key_memo_destroy(&key_memo)
 	w: [dynamic]u8
 	for b in EXPORT_MAGIC {
 		append(&w, b)
@@ -393,7 +393,7 @@ interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil,
 			// type can skip its payload without parsing it.
 			len_pos := len(w)
 			ew_u32(&w, 0)
-			ew_record(&w, t, ID(i))
+			ew_record(&w, t, ID(i), &key_memo)
 			rec_len := u32(len(w) - len_pos - 4)
 			w[len_pos + 0] = u8(rec_len)
 			w[len_pos + 1] = u8(rec_len >> 8)
@@ -402,8 +402,8 @@ interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil,
 		}
 	}
 
-	ew_name_map(&w, t, t.aliases, keep, pkg)
-	ew_name_map(&w, t, t.named_ids, keep, pkg)
+	ew_name_map(&w, t, t.aliases, keep, &key_memo, pkg)
+	ew_name_map(&w, t, t.named_ids, keep, &key_memo, pkg)
 
 	kept_enums := 0
 	for e in enums {
@@ -416,7 +416,7 @@ interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil,
 		if !(e.id > 0 && int(e.id) < len(keep) && keep[e.id]) {
 			continue
 		}
-		ew_ref(&w, t, e.id)
+		ew_ref(&w, t, e.id, &key_memo)
 		ew_u32(&w, u32(len(e.members)))
 		for m in e.members {
 			ew_string(&w, m.name)
@@ -431,7 +431,7 @@ interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil,
 	ew_string_map(&w, t.string_consts, pkg)
 	ew_u64_map(&w, t.enum_member_values, pkg)
 	if decls != nil {
-		interface_decls_write(&w, t, decls)
+		interface_decls_write(&w, t, decls, &key_memo)
 	}
 	return w[:], .None
 }

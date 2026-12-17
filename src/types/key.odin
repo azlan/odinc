@@ -29,7 +29,11 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 
-@(private)
+// Key_Memo caches canonical keys and nominal names for one Table snapshot.
+// Callers that need many keys for the same table (interface export, struct
+// shape interning) share one memo instead of paying a fresh memo_nominal
+// scan of every named/alias entry per type_key call. The table must not be
+// mutated while a memo is in use; cached strings are owned by the memo.
 Key_Memo :: struct {
 	keys:          map[ID]string,
 	visiting:      map[ID]bool,
@@ -87,7 +91,6 @@ memo_nominal :: #force_inline proc(t: ^Table, memo: ^Key_Memo) -> []string {
 	return memo.nominal
 }
 
-@(private)
 key_memo_init :: proc(t: ^Table) -> Key_Memo {
 	memo: Key_Memo
 	memo.keys = make(map[ID]string)
@@ -95,7 +98,6 @@ key_memo_init :: proc(t: ^Table) -> Key_Memo {
 	return memo
 }
 
-@(private)
 key_memo_destroy :: proc(memo: ^Key_Memo) {
 	for _, k in memo.keys {
 		delete(k)
@@ -105,7 +107,6 @@ key_memo_destroy :: proc(memo: ^Key_Memo) {
 	delete(memo.nominal)
 }
 
-@(private)
 key_of_memo :: proc(t: ^Table, id: ID, memo: ^Key_Memo) -> string {
 	if k, ok := memo.keys[id]; ok {
 		return k

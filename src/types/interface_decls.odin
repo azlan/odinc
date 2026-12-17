@@ -250,8 +250,8 @@ er_f64 :: proc(r: ^Export_Reader) -> f64 {
 }
 
 @(private)
-iw_const_value :: proc(w: ^[dynamic]u8, t: ^Table, v: Interface_Const_Value) {
-	ew_ref(w, t, v.type)
+iw_const_value :: proc(w: ^[dynamic]u8, t: ^Table, v: Interface_Const_Value, memo: ^Key_Memo) {
+	ew_ref(w, t, v.type, memo)
 	ew_u64(w, v.int_value)
 	ew_u64(w, v.int_hi)
 	ew_bool(w, v.int_wide)
@@ -421,7 +421,7 @@ ir_proc :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> (p: Interface_Proc,
 
 // interface_decls_write appends the declaration section (header + payload).
 @(private)
-interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls) {
+interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, memo: ^Key_Memo) {
 	section: [dynamic]u8
 	defer delete(section)
 	ew_u32(&section, u32(len(d.procs)))
@@ -431,7 +431,7 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls) {
 	ew_u32(&section, u32(len(d.globals)))
 	for &g in d.globals {
 		ew_string(&section, g.name)
-		ew_ref(&section, t, g.type)
+		ew_ref(&section, t, g.type, memo)
 		ew_u64(&section, g.int_value)
 		ew_f64(&section, g.float_value)
 		ew_f64(&section, g.imag_value)
@@ -445,18 +445,18 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls) {
 		ew_string(&section, g.foreign_link_name)
 		ew_bool(&section, g.has_const_value)
 		if g.has_const_value {
-			iw_const_value(&section, t, g.const_value)
+			iw_const_value(&section, t, g.const_value, memo)
 		}
 	}
 	ew_u32(&section, u32(len(d.consts)))
 	for &cd in d.consts {
 		ew_string(&section, cd.name)
-		iw_const_value(&section, t, cd.value)
+		iw_const_value(&section, t, cd.value, memo)
 	}
 	ew_u32(&section, u32(len(d.shapes)))
 	for s in d.shapes {
 		ew_string(&section, s.key)
-		ew_ref(&section, t, s.id)
+		ew_ref(&section, t, s.id, memo)
 	}
 	ew_u32(&section, u32(len(d.const_array_lens)))
 	for e in d.const_array_lens {

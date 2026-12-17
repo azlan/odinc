@@ -12434,14 +12434,17 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		if all_complete {
 			shape_b := strings.builder_make()
 			fmt.sbprintf(&shape_b, "S|%v|%v|", te.struct_raw_union, te.struct_packed)
+			// One key memo for all fields: type_key's per-call memo rescans
+			// every named/alias entry for every field.
+			key_memo_sh := types.key_memo_init(tt)
 			for fld_sh in data.fields {
 				// Canonical key, not the local type ID: the shape must
 				// identify the same struct across processes so an imported
 				// interface can intern it.
-				fkey_sh := types.type_key(tt, fld_sh.type)
+				fkey_sh := types.key_of_memo(tt, fld_sh.type, &key_memo_sh)
 				fmt.sbprintf(&shape_b, "%s:%s:%v:%v:%s;", fld_sh.name, fkey_sh, fld_sh.is_using, fld_sh.is_subtype, fld_sh.tag)
-				delete(fkey_sh)
 			}
+			types.key_memo_destroy(&key_memo_sh)
 			shape_key := strings.clone(strings.to_string(shape_b))
 			strings.builder_destroy(&shape_b)
 			if existing_sh, ok_sh := tt.anon_struct_shapes[shape_key]; ok_sh {
