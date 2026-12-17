@@ -4828,6 +4828,43 @@ main :: proc() -> int {
     return 42
 }'
 
+build_and_run where_alias_intrinsics 42 'package main
+import "base:intrinsics"
+IS_ARRAY :: intrinsics.type_is_array
+IS_FLOAT :: intrinsics.type_is_float
+IS_FLOAT_CHAIN :: IS_FLOAT
+ELEM_TYPE :: intrinsics.type_elem_type
+
+scalar_dot :: proc(a, b: $T) -> T where IS_FLOAT(T), !IS_ARRAY(T) { return a * b }
+vector_dot :: proc(a, b: $T/[$N]$E) -> E where IS_FLOAT_CHAIN(E) {
+	c: E
+	for i in 0 ..< N { c += a[i] * b[i] }
+	return c
+}
+dot :: proc{scalar_dot, vector_dot}
+
+elem_is_float :: proc(x: $T) -> bool {
+	when IS_FLOAT(ELEM_TYPE(T)) { return true }
+	return false
+}
+describe :: proc(x: $T) -> int {
+	when IS_ARRAY(T) { return 1 } else when IS_FLOAT_CHAIN(T) { return 2 } else { return 3 }
+}
+main :: proc() -> int {
+	v := [3]f32{1, 2, 3}
+	if dot(v, v) != 14 { return 1 }
+	if dot(f32(2), f32(3)) != 6 { return 2 }
+	if !elem_is_float(v) || !elem_is_float(f32(0)) || elem_is_float([3]int{}) { return 3 }
+	if describe(v) != 1 || describe(f32(0)) != 2 || describe(1) != 3 { return 4 }
+	return 42
+}'
+
+expect_reject where_alias_reject "cannot infer polymorphic" 'package main
+import "base:intrinsics"
+IS_FLOAT :: intrinsics.type_is_float
+only_float :: proc(x: $T) -> int where IS_FLOAT(T) { return 0 }
+main :: proc() -> int { return only_float(1) }'
+
 build_and_run overflow_intrinsics 42 'package main
 main :: proc() -> int {
     a: i32 = 2000000000
