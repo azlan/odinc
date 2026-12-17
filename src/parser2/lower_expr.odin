@@ -231,10 +231,41 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	return e
 }
 
+// plain_int_literal decodes a bare decimal integer that cannot overflow
+// u64/i64. It exists to skip a full production-lexer re-scan (with its u128
+// arithmetic) for the overwhelmingly common literal; anything with a prefix,
+// separator, suffix, fraction or exponent returns false and goes through the
+// lexer exactly as before.
+plain_int_literal :: #force_inline proc(text: string) -> (u64, bool) #no_bounds_check {
+	n := len(text)
+	if n == 0 || n > 18 {
+		return 0, false
+	}
+	if text[0] == '0' && n > 1 {
+		return 0, false
+	}
+	v := u64(0)
+	for i in 0 ..< n {
+		c := text[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v * 10 + u64(c - '0')
+	}
+	return v, true
+}
+
 // lower_basic_lit classifies a literal node using the original lexer token
 // (parser2 nodes keep only the source text).
 lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 	e.pos = n.begin
+	if text := text_at(l, n); text != "" {
+		if v, is_plain := plain_int_literal(text); is_plain {
+			e.kind = .Int_Literal
+			e.int_value = v
+			return
+		}
+	}
 	tok, ok := literal_token(l, n.begin)
 	if !ok {
 		e.kind = .Ident
