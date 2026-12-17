@@ -493,6 +493,13 @@ interface-enabled ~150 ms. No win yet - only type declarations are skipped and i
 the interfaces costs about what it saves. The store is the prerequisite for the
 declaration payload, which is where the latency win lives.
 
+S5 attempt note (negative result): storing dependency-only bodies (instead of each
+package's reference closure) and importing in dependency order was tried and measured at
+261-295 ms warm on bst versus ~150 ms for the closure form, so it was reverted. The
+import cost is dominated by rebuilding a canonical-key index per imported package
+(O(packages * table)), not by interface bytes; a shared key index across imports is the
+prerequisite for that direction.
+
 Remaining for S5: declaration-level interface payload (procedure signatures, globals,
 value constants), per-package filtering of constant maps, per-package (dependency-only,
 not closure) interface bodies to cut the 26-package bst interface from ~6.9 MB, canonical
