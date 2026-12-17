@@ -25245,6 +25245,18 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 			}
 			c.alias_templates[index] = c.alias_records[expr.or_index]
 		}
+		if stmt.is_using {
+			// `using x := expr` promotes x's fields for the rest of the scope.
+			using_ty := expr.type
+			if types.kind_of(&c.program.types, using_ty) == .Pointer {
+				using_ty = types.elem_of(&c.program.types, using_ty)
+			}
+			if types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, using_ty)) != .Struct {
+				diag.add(c.diags, stmt.pos, "'using' requires a struct or pointer to struct value, got %s", type_name(&c.program.types, expr.type))
+				return nil, false
+			}
+			append(&c.scopes.usings, expr)
+		}
 		s := new_stmt(c, .Init_Local, stmt.pos)
 		s.local = index
 		s.expr = expr

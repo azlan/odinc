@@ -6088,6 +6088,17 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			return nil, false
 		}
 		skip(p)
+		if is_local_decl_start(p) {
+			// `using x := expr` / `using x: T = expr`: a declaration with the
+			// using modifier, so the binding and the field promotion both
+			// live in the enclosing scope.
+			vd, vd_ok := parse_local_decl(p, file)
+			if !vd_ok {
+				return nil, false
+			}
+			vd.is_using = true
+			return vd, true
+		}
 		s := new_stmt(p, .Using, tok.pos)
 		expr, expr_ok := parse_expr_nested(p, file)
 		if !expr_ok {

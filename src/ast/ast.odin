@@ -96,6 +96,10 @@ Stmt :: struct {
 	assign_op: Assign_Op,
 	is_static: bool,
 	is_thread_local: bool,
+	// `using x := expr`: declare x and bring its fields into scope for the
+	// remainder of the enclosing block (a declaration modifier, not a
+	// standalone using statement).
+	is_using: bool,
 	nested_kind: u8,
 	nested_idx: int,
 	nested_count: int,
