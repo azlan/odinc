@@ -11561,6 +11561,11 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 		tt.global_array_lens = make(map[string]int)
 	}
 	for &gd_gl in file.globals {
+		if _, pre_gl := tt.global_array_lens[gd_gl.name]; pre_gl {
+			// Already known (a package interface supplied it): the global's
+			// type expression does not need re-resolution here.
+			continue
+		}
 		te_gl := gd_gl.type_expr
 		if te_gl == nil && gd_gl.expr != nil && gd_gl.expr.kind == .Array_Literal {
 			te_gl = gd_gl.expr.type_expr
@@ -12340,7 +12345,12 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			shape_b := strings.builder_make()
 			fmt.sbprintf(&shape_b, "S|%v|%v|", te.struct_raw_union, te.struct_packed)
 			for fld_sh in data.fields {
-				fmt.sbprintf(&shape_b, "%s:%d:%v:%v:%s;", fld_sh.name, fld_sh.type, fld_sh.is_using, fld_sh.is_subtype, fld_sh.tag)
+				// Canonical key, not the local type ID: the shape must
+				// identify the same struct across processes so an imported
+				// interface can intern it.
+				fkey_sh := types.type_key(tt, fld_sh.type)
+				fmt.sbprintf(&shape_b, "%s:%s:%v:%v:%s;", fld_sh.name, fkey_sh, fld_sh.is_using, fld_sh.is_subtype, fld_sh.tag)
+				delete(fkey_sh)
 			}
 			shape_key := strings.clone(strings.to_string(shape_b))
 			strings.builder_destroy(&shape_b)
@@ -27828,6 +27838,24 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		}
 		delete(imported_enums)
 	}
+	// Declaration payload of the imported interfaces (procs/globals/consts by
+	// name), valid only while iface_active: a failed import discards it.
+	iface_procs: map[string]types.Interface_Proc
+	iface_globals: map[string]types.Interface_Global
+	iface_consts: map[string]types.Interface_Const_Value
+	iface_apd: []bool
+	imported_decls: [dynamic]types.Interface_Decls
+	defer {
+		for &d in imported_decls {
+			types.interface_decls_destroy(&d)
+		}
+		delete(imported_decls)
+		delete(iface_procs)
+		delete(iface_globals)
+		delete(iface_consts)
+		delete(iface_apd)
+	}
+	iface_active := interfaces != nil
 	if interfaces != nil {
 		pkg_order := make([dynamic]int, 0, len(interfaces.by_package))
 		defer delete(pkg_order)
@@ -27835,25 +27863,55 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			append(&pkg_order, pkg)
 		}
 		slice.sort(pkg_order[:])
-		probe: types.Table
-		types.table_init(&probe)
-		probe_enums: [dynamic]types.Interface_Enum
-		all_ok := true
+		t_if0 := time.tick_now()
+		iface_apd = make([]bool, len(file.procs))
+		real_index: map[string]types.ID
+		defer {
+			for k_ri in real_index {
+				delete(k_ri)
+			}
+			delete(real_index)
+		}
 		for pkg in pkg_order {
-			if types.interface_import(&probe, interfaces.by_package[pkg], &probe_enums) != .None {
-				all_ok = false
+			decls: types.Interface_Decls
+			if types.interface_import(&program.types, interfaces.by_package[pkg], &imported_enums, &decls, &real_index) != .None {
+				// All-or-nothing: discard everything the interface path
+				// created (the table is the only state so far) and run the
+				// normal check path.
+				types.table_destroy(&program.types)
+				types.table_init(&program.types)
+				for &e in imported_enums {
+					types.interface_enum_destroy(&e)
+				}
+				clear(&imported_enums)
+				for &d in imported_decls {
+					types.interface_decls_destroy(&d)
+				}
+				clear(&imported_decls)
+				for k_ri in real_index {
+					delete(k_ri)
+				}
+				clear(&real_index)
+				delete(iface_procs)
+				iface_procs = nil
+				delete(iface_globals)
+				iface_globals = nil
+				delete(iface_consts)
+				iface_consts = nil
+				delete(iface_apd)
+				iface_apd = nil
+				iface_active = false
 				break
 			}
-		}
-		types.table_destroy(&probe)
-		for &e in probe_enums {
-			types.interface_enum_destroy(&e)
-		}
-		delete(probe_enums)
-		if all_ok {
-			for pkg in pkg_order {
-				_ = types.interface_import(&program.types, interfaces.by_package[pkg], &imported_enums)
+			if apply_interface_decls(&program.types, &decls, &iface_procs, &iface_globals, &iface_consts) {
+				append(&imported_decls, decls)
+			} else {
+				types.interface_decls_destroy(&decls)
 			}
+		}
+		if show_timings {
+			fmt.eprintfln("timings:   interface import %.1f ms%s", time.duration_milliseconds(time.tick_diff(t_if0, time.tick_now())), " (abandoned)" if !iface_active else "")
+			fmt.eprintfln("timings:   interface decls: %d procs, %d globals, %d consts", len(iface_procs), len(iface_globals), len(iface_consts))
 		}
 	}
 	t_sem0 := time.tick_now()
@@ -27978,7 +28036,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 				continue
 			}
 		}
-		if interfaces != nil && len(sd.poly_names) == 0 {
+		if iface_active && len(sd.poly_names) == 0 {
 			if id := types.find_named_exact(&program.types, sd.name); id != types.INVALID {
 				struct_ids[i] = id
 				struct_states[i] = .Done
@@ -28001,7 +28059,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	union_states := make([]Struct_Layout_State, len(file.unions))
 	defer delete(union_states)
 	for &ud, i in file.unions {
-		if interfaces != nil && len(ud.poly_names) == 0 {
+		if iface_active && len(ud.poly_names) == 0 {
 			if id := types.find_named_exact(&program.types, ud.name); id != types.INVALID {
 				union_ids[i] = id
 				union_states[i] = .Done
@@ -28049,7 +28107,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		defer delete(simd_done)
 		pt_done := make([]bool, len(file.proc_types))
 		defer delete(pt_done)
-		if interfaces != nil {
+		if iface_active {
 			for &ed, i in file.enums {
 				if id := types.find_named_exact(&program.types, ed.name); id != types.INVALID {
 					enum_ids[i] = id
@@ -28721,6 +28779,21 @@ types.add_alias(&program.types, cd.name, tid)
 			const_env.entry_indices_by_name[k_bn] = v_bn[:]
 		}
 	}
+	// Constants supplied by a package interface: mark them resolved so the
+	// validation, array-length and body passes never re-evaluate them.
+	// When-guarded entries are left alone (their active branch depends on the
+	// local when evaluation).
+	if len(iface_consts) > 0 {
+		for &entry_ic in const_env.entries {
+			if entry_ic.state != .Unresolved || entry_ic.decl.when_cond != nil || entry_ic.decl.is_poly_nested {
+				continue
+			}
+			if v_ic, ok_ic := iface_consts[entry_ic.decl.name]; ok_ic {
+				entry_ic.state = .Resolved
+				entry_ic.value = const_value_from_interface(&const_env, v_ic)
+			}
+		}
+	}
 	{
 		for &entry_ng in const_env.entries {
 			if entry_ng.decl.when_cond == nil {
@@ -28762,12 +28835,26 @@ types.add_alias(&program.types, cd.name, tid)
 		const_env.allow_proc_calls = true
 		defer const_env.allow_proc_calls = false
 		const_env.global_consts = make(map[string]Const_Value)
+		// Interface-provided globals come with their already evaluated
+		// constant value (if any), so the pass below does not redo them.
+		if len(iface_globals) > 0 {
+			for name_ig, g_ig in iface_globals {
+				if g_ig.has_const_value {
+					const_env.global_consts[name_ig] = const_value_from_interface(&const_env, g_ig.const_value)
+				}
+			}
+		}
 		for pass_g in 0 ..< 2 {
 			for &gd in file.globals {
 				if gd.expr == nil {
 					continue
 				}
 				if _, exists_g := const_env.global_consts[gd.name]; exists_g {
+					continue
+				}
+				if _, from_iface := iface_globals[gd.name]; from_iface {
+					// The interface already carries this global's final
+					// value (or none): re-evaluating could only repeat it.
 					continue
 				}
 				saved_gd := len(const_env.diags.items)
@@ -29074,6 +29161,19 @@ types.add_alias(&program.types, cd.name, tid)
 		if reachable_only && !ast_needed[apd_index] {
 			continue
 		}
+		if rec_pi, ok_pi := iface_procs[apd.name]; ok_pi && rec_pi.param_count == len(apd.params) {
+			// Signature from the package interface: identical locals,
+			// returns and flags, so calls resolve exactly as usual.
+			cp_pi := proc_from_interface(rec_pi, &apd)
+			sig_pi := len(program.procs)
+			proc_index_of_apd[apd_index] = sig_pi
+			append(&program.procs, cp_pi)
+			register_proc_index(&program, apd.name, sig_pi)
+			if iface_apd != nil {
+				iface_apd[apd_index] = true
+			}
+			continue
+		}
 
 		cp: checked.Procedure
 		tmp_c.procedure = &cp
@@ -29321,7 +29421,40 @@ types.add_alias(&program.types, cd.name, tid)
 	defer const_env.allow_proc_calls = false
 	global_valid := true
 	program.global_index = make(map[string]int)
-	for &gd in file.globals {
+	from_interface := make([]bool, len(file.globals))
+	defer delete(from_interface)
+	for &gd, gd_i in file.globals {
+		if rec_g, ok_g := iface_globals[gd.name]; ok_g {
+			// Global from the package interface: type and constant payload
+			// are replayed, the initializer is not re-evaluated.
+			g_gi := checked.Global{
+				name = gd.name,
+				type = rec_g.type,
+				int_value = rec_g.int_value,
+				float_value = rec_g.float_value,
+				imag_value = rec_g.imag_value,
+				bool_value = rec_g.bool_value,
+				zero_initialized = rec_g.zero_initialized,
+				is_const = rec_g.is_const,
+				is_thread_local = rec_g.is_thread_local,
+				is_foreign = rec_g.is_foreign,
+				foreign_link_name = strings.clone(rec_g.foreign_link_name),
+				pos = gd.pos,
+			}
+			if rec_g.string_bytes != nil {
+				g_gi.string_bytes = make([]u8, len(rec_g.string_bytes))
+				copy(g_gi.string_bytes, rec_g.string_bytes)
+			}
+			if rec_g.aggregate_bytes != nil {
+				g_gi.aggregate_bytes = make([]u8, len(rec_g.aggregate_bytes))
+				copy(g_gi.aggregate_bytes, rec_g.aggregate_bytes)
+			}
+			glob_idx_gi := len(program.globals)
+			append(&program.globals, g_gi)
+			register_global_index(&program, gd.name, glob_idx_gi)
+			from_interface[gd_i] = true
+			continue
+		}
 		t := types.INVALID
 		if gd.type_expr != nil {
 			rt, rt_ok := resolve_type_expr(&program.types, gd.type_expr, diags, "global type")
@@ -29382,7 +29515,7 @@ types.add_alias(&program.types, cd.name, tid)
 	for {
 		changed := false
 		for &gd, i in file.globals {
-			if inferred[i] || gd.type_expr != nil {
+			if inferred[i] || gd.type_expr != nil || from_interface[i] {
 				continue
 			}
 			if gd.expr == nil {
@@ -29436,6 +29569,9 @@ types.add_alias(&program.types, cd.name, tid)
 	dyn_global_exprs: [dynamic]^ast.Expr
 	defer delete(dyn_global_exprs)
 	for &gd, i in file.globals {
+		if from_interface[i] {
+			continue
+		}
 		g := &program.globals[i]
 		if g.type == types.INVALID {
 			global_valid = false
@@ -29995,6 +30131,10 @@ types.add_alias(&program.types, cd.name, tid)
 		if proc_index_of_apd[i] < 0 {
 			continue
 		}
+		if iface_apd != nil && iface_apd[i] {
+			// Signature (and body state) came from the package interface.
+			continue
+		}
 		if skip_imported_bodies && apd.is_stdlib && apd.deferred_kind == .None {
 			if validated_stdlib == nil || validated_stdlib[apd.name] {
 				continue
@@ -30238,6 +30378,12 @@ types.add_alias(&program.types, cd.name, tid)
 				valid = false
 			}
 		}
+	}
+
+	// Capture resolved constant values for the package interface cache (only
+	// when interfaces are in play; the default pipeline pays nothing).
+	if iface_active {
+		interface_capture_const_values(&program, &const_env)
 	}
 
 	if c.template_index != nil { delete(c.template_index) }
