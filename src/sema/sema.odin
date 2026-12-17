@@ -387,9 +387,13 @@ init_enum_member_maps :: proc(env: ^Const_Env) {
 	if env == nil || env.enums == nil {
 		return
 	}
-	env.enum_member_types = make(map[string]types.ID)
-	env.enum_member_values = make(map[string]u64)
-	env.enum_member_counts = make(map[string]int)
+	member_total := 0
+	for &en in env.enums^ {
+		member_total += len(en.members)
+	}
+	env.enum_member_types = make(map[string]types.ID, member_total)
+	env.enum_member_values = make(map[string]u64, member_total)
+	env.enum_member_counts = make(map[string]int, member_total)
 	for &en in env.enums^ {
 		for m in en.members {
 			if existing, exists := env.enum_member_counts[m.name]; exists {
@@ -26283,20 +26287,34 @@ ensure_stub_proc :: proc(c: ^Checker, name: string) -> int {
 }
 
 @(private)
+Ast_Reach_Entry :: struct {
+	// Linked-list heads into proc_next / template_next / group_next /
+	// group_base_next; -1 when the name has no entry of that kind. One map
+	// lookup covers all four kinds instead of four separate hashes.
+	proc_head:       int,
+	template_head:   int,
+	group_head:      int,
+	group_base_head: int,
+	has_dollar:      bool,
+}
+
+@(private)
 Ast_Reach :: struct {
 	file:          ^ast.File,
 	is_template:   []bool,
 	needed:        []bool,
-	proc_head:     map[string]int,
+	heads:         map[string]Ast_Reach_Entry,
 	proc_next:     []int,
-	template_head: map[string]int,
 	template_next: []int,
-	group_head:    map[string]int,
 	group_next:    []int,
-	group_base_head: map[string]int,
 	group_base_next: []int,
-	plain_bloom:   [64]u64,
+	plain_bloom:   [1024]u64,
+	// Bloom over suffixes of names that exist under runtime_prefix, so the
+	// runtime-prefix retry path (by far the most common mark) rejects misses
+	// with one cheap hash instead of building a string and hashing it.
+	prefix_bloom:  [64]u64,
 	runtime_prefix: string,
+	prefix_buf:    [256]u8,
 	work:          [dynamic]int,
 }
 
@@ -26307,7 +26325,7 @@ ast_reach_bloom_slot :: proc(name: string) -> u32 #no_bounds_check {
 	if n > 1 {
 		h += u32(name[n - 1]) * 13
 	}
-	return h & 4095
+	return h
 }
 
 @(private)
@@ -26315,7 +26333,7 @@ ast_reach_add_plain_bloom :: proc(r: ^Ast_Reach, name: string) {
 	if len(name) == 0 || (len(name) > 5 && name[0] == '_' && name[1] == '_' && name[2] == 'p') {
 		return
 	}
-	slot := ast_reach_bloom_slot(name)
+	slot := ast_reach_bloom_slot(name) & 65535
 	r.plain_bloom[slot >> 6] |= u64(1) << uint(slot & 63)
 }
 
@@ -26324,8 +26342,44 @@ ast_reach_plain_maybe :: proc(r: ^Ast_Reach, name: string) -> bool #no_bounds_ch
 	if len(name) == 0 {
 		return false
 	}
-	slot := ast_reach_bloom_slot(name)
+	slot := ast_reach_bloom_slot(name) & 65535
 	return (r.plain_bloom[slot >> 6] & (u64(1) << uint(slot & 63))) != 0
+}
+
+@(private)
+ast_reach_add_prefix_bloom :: proc(r: ^Ast_Reach, suffix: string) {
+	if len(suffix) == 0 {
+		return
+	}
+	slot := ast_reach_bloom_slot(suffix) & 4095
+	r.prefix_bloom[slot >> 6] |= u64(1) << uint(slot & 63)
+}
+
+@(private)
+ast_reach_prefix_maybe :: proc(r: ^Ast_Reach, suffix: string) -> bool #no_bounds_check {
+	if len(suffix) == 0 {
+		return false
+	}
+	slot := ast_reach_bloom_slot(suffix) & 4095
+	return (r.prefix_bloom[slot >> 6] & (u64(1) << uint(slot & 63))) != 0
+}
+
+// Builds runtime_prefix+suffix into the scratch buffer (allocating only for
+// pathologically long names) and marks it.
+@(private)
+ast_reach_mark_prefixed :: proc(r: ^Ast_Reach, suffix: string) {
+	total := len(r.runtime_prefix) + len(suffix)
+	if total <= len(r.prefix_buf) {
+		copy(r.prefix_buf[:len(r.runtime_prefix)], transmute([]u8)r.runtime_prefix)
+		copy(r.prefix_buf[len(r.runtime_prefix):total], transmute([]u8)suffix)
+		ast_reach_mark_name(r, string(r.prefix_buf[:total]))
+	} else {
+		rp_buf := make([]u8, total)
+		copy(rp_buf[:len(r.runtime_prefix)], transmute([]u8)r.runtime_prefix)
+		copy(rp_buf[len(r.runtime_prefix):], transmute([]u8)suffix)
+		ast_reach_mark_name(r, string(rp_buf))
+		delete(rp_buf)
+	}
 }
 
 @(private)
@@ -26340,54 +26394,54 @@ ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) {
 	}
 	if is_builtin_name(name) && r.runtime_prefix != "" {
 		base_b := call_base_name(name)
-		rp_buf := make([]u8, len(r.runtime_prefix) + len(base_b))
-		copy(rp_buf[:len(r.runtime_prefix)], transmute([]u8)r.runtime_prefix)
-		copy(rp_buf[len(r.runtime_prefix):], transmute([]u8)base_b)
-		ast_reach_mark_name(r, string(rp_buf))
-		delete(rp_buf)
-	}
-	if gi, gok := r.group_head[name]; gok {
-		for idx := gi; idx >= 0; idx = r.group_next[idx] {
-			for member in r.file.proc_groups[idx].members {
-				ast_reach_mark_name(r, member)
-			}
+		if ast_reach_prefix_maybe(r, base_b) {
+			ast_reach_mark_prefixed(r, base_b)
 		}
 	}
-	if !has_dollar_name(name) {
-		if gi, gok := r.group_base_head[name]; gok {
-			for idx := gi; idx >= 0; idx = r.group_base_next[idx] {
+	e, found := r.heads[name]
+	hd := false
+	if found {
+		hd = e.has_dollar
+	} else if r.runtime_prefix != "" {
+		hd = has_dollar_name(name)
+	}
+	if found {
+		if e.group_head >= 0 {
+			for idx := e.group_head; idx >= 0; idx = r.group_next[idx] {
 				for member in r.file.proc_groups[idx].members {
 					ast_reach_mark_name(r, member)
 				}
 			}
 		}
-	}
-	if pi, pok := r.proc_head[name]; pok {
-		for idx := pi; idx >= 0; idx = r.proc_next[idx] {
-			if !r.needed[idx] {
-				r.needed[idx] = true
-				append(&r.work, idx)
+		if !hd && e.group_base_head >= 0 {
+			for idx := e.group_base_head; idx >= 0; idx = r.group_base_next[idx] {
+				for member in r.file.proc_groups[idx].members {
+					ast_reach_mark_name(r, member)
+				}
+			}
+		}
+		if e.proc_head >= 0 {
+			for idx := e.proc_head; idx >= 0; idx = r.proc_next[idx] {
+				if !r.needed[idx] {
+					r.needed[idx] = true
+					append(&r.work, idx)
+				}
+			}
+		}
+		if e.template_head >= 0 {
+			for idx := e.template_head; idx >= 0; idx = r.template_next[idx] {
+				if !r.needed[idx] {
+					r.needed[idx] = true
+					append(&r.work, idx)
+				}
 			}
 		}
 	}
-	if ti, tok := r.template_head[name]; tok {
-		for idx := ti; idx >= 0; idx = r.template_next[idx] {
-			if !r.needed[idx] {
-				r.needed[idx] = true
-				append(&r.work, idx)
+	if !hd && r.runtime_prefix != "" {
+		if !found || (e.proc_head < 0 && e.template_head < 0 && e.group_head < 0) {
+			if ast_reach_prefix_maybe(r, name) {
+				ast_reach_mark_prefixed(r, name)
 			}
-		}
-	}
-	if !has_dollar_name(name) && r.runtime_prefix != "" {
-		_, hp := r.proc_head[name]
-		_, ht := r.template_head[name]
-		_, hg := r.group_head[name]
-		if !hp && !ht && !hg {
-			rp_buf := make([]u8, len(r.runtime_prefix) + len(name))
-			copy(rp_buf[:len(r.runtime_prefix)], transmute([]u8)r.runtime_prefix)
-			copy(rp_buf[len(r.runtime_prefix):], transmute([]u8)name)
-			ast_reach_mark_name(r, string(rp_buf))
-			delete(rp_buf)
 		}
 	}
 }
@@ -26417,10 +26471,12 @@ ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 		}
 	case:
 	}
-	ast_reach_expr(r, e.left)
-	ast_reach_expr(r, e.right)
-	ast_reach_expr(r, e.low)
-	ast_reach_expr(r, e.high)
+	// Guard the common nil children here: most nodes have only one or two
+	// non-nil operands, so this avoids 3-4 calls per visited node.
+	if e.left != nil { ast_reach_expr(r, e.left) }
+	if e.right != nil { ast_reach_expr(r, e.right) }
+	if e.low != nil { ast_reach_expr(r, e.low) }
+	if e.high != nil { ast_reach_expr(r, e.high) }
 	for a in e.args {
 		ast_reach_expr(r, a)
 	}
@@ -26437,17 +26493,17 @@ ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 	if st == nil {
 		return
 	}
-	ast_reach_expr(r, st.lhs)
+	if st.lhs != nil { ast_reach_expr(r, st.lhs) }
 	for le in st.lhs_list {
 		ast_reach_expr(r, le)
 	}
-	ast_reach_expr(r, st.expr)
+	if st.expr != nil { ast_reach_expr(r, st.expr) }
 	for ee in st.exprs {
 		ast_reach_expr(r, ee)
 	}
-	ast_reach_expr(r, st.cond)
-	ast_reach_stmt(r, st.init)
-	ast_reach_stmt(r, st.post)
+	if st.cond != nil { ast_reach_expr(r, st.cond) }
+	if st.init != nil { ast_reach_stmt(r, st.init) }
+	if st.post != nil { ast_reach_stmt(r, st.post) }
 	for ch in st.body {
 		ast_reach_stmt(r, ch)
 	}
@@ -26471,46 +26527,38 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		file = file,
 		is_template = is_template,
 		needed = make([]bool, n),
-		proc_head = make(map[string]int),
+		heads = make(map[string]Ast_Reach_Entry, n + len(file.proc_groups)),
 		proc_next = make([]int, n),
-		template_head = make(map[string]int),
 		template_next = make([]int, n),
-		group_head = make(map[string]int),
 		group_next = make([]int, len(file.proc_groups)),
-		group_base_head = make(map[string]int),
 		group_base_next = make([]int, len(file.proc_groups)),
 	}
 	defer delete(r.work)
-	defer delete(r.proc_head)
+	defer delete(r.heads)
 	defer delete(r.proc_next)
-	defer delete(r.template_head)
 	defer delete(r.template_next)
-	defer delete(r.group_head)
 	defer delete(r.group_next)
-	defer delete(r.group_base_head)
 	defer delete(r.group_base_next)
 	for i in 0 ..< n {
 		r.proc_next[i] = -1
 		r.template_next[i] = -1
 		apd := &file.procs[i]
+		e, exists := r.heads[apd.name]
+		if !exists {
+			e = Ast_Reach_Entry{proc_head = -1, template_head = -1, group_head = -1, group_base_head = -1}
+		}
+		e.has_dollar = has_dollar_name(apd.name)
 		if is_template[i] {
-			if head, exists := r.template_head[apd.name]; exists {
-				r.template_next[i] = head
-			}
-			r.template_head[apd.name] = i
-			ast_reach_add_plain_bloom(&r, apd.name)
-			if has_dollar_name(apd.name) {
-				ast_reach_add_plain_bloom(&r, call_base_name(apd.name))
-			}
+			r.template_next[i] = e.template_head
+			e.template_head = i
 		} else {
-			if head, exists := r.proc_head[apd.name]; exists {
-				r.proc_next[i] = head
-			}
-			r.proc_head[apd.name] = i
-			ast_reach_add_plain_bloom(&r, apd.name)
-			if has_dollar_name(apd.name) {
-				ast_reach_add_plain_bloom(&r, call_base_name(apd.name))
-			}
+			r.proc_next[i] = e.proc_head
+			e.proc_head = i
+		}
+		r.heads[apd.name] = e
+		ast_reach_add_plain_bloom(&r, apd.name)
+		if has_dollar_name(apd.name) {
+			ast_reach_add_plain_bloom(&r, call_base_name(apd.name))
 		}
 	}
 	for &p_rp in file.procs {
@@ -26530,19 +26578,38 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		r.group_next[i] = -1
 		r.group_base_next[i] = -1
 		name := file.proc_groups[i].name
-		if head, exists := r.group_head[name]; exists {
-			r.group_next[i] = head
+		e, exists := r.heads[name]
+		if !exists {
+			e = Ast_Reach_Entry{proc_head = -1, template_head = -1, group_head = -1, group_base_head = -1}
 		}
-		r.group_head[name] = i
+		r.group_next[i] = e.group_head
+		e.group_head = i
+		r.heads[name] = e
 		ast_reach_add_plain_bloom(&r, name)
 		base_g := call_base_name(name)
 		ast_reach_add_plain_bloom(&r, base_g)
-		if head_b, exists_b := r.group_base_head[base_g]; exists_b {
-			r.group_base_next[i] = head_b
+		eb, exists_b := r.heads[base_g]
+		if !exists_b {
+			eb = Ast_Reach_Entry{proc_head = -1, template_head = -1, group_head = -1, group_base_head = -1}
 		}
-		r.group_base_head[base_g] = i
+		r.group_base_next[i] = eb.group_base_head
+		eb.group_base_head = i
+		r.heads[base_g] = eb
 	}
 	if r.runtime_prefix != "" {
+		// The prefix retry only succeeds for suffix names that actually exist
+		// under runtime_prefix; bloom those so misses cost one cheap hash.
+		rp := r.runtime_prefix
+		for &p_pb in file.procs {
+			if len(p_pb.name) > len(rp) && p_pb.name[:len(rp)] == rp {
+				ast_reach_add_prefix_bloom(&r, p_pb.name[len(rp):])
+			}
+		}
+		for &g_pb in file.proc_groups {
+			if len(g_pb.name) > len(rp) && g_pb.name[:len(rp)] == rp {
+				ast_reach_add_prefix_bloom(&r, g_pb.name[len(rp):])
+			}
+		}
 		map_roots := [?]string{
 			"__dynamic_map_get",
 			"__dynamic_map_set_without_hash",
@@ -26552,11 +26619,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			"map_reserve_dynamic",
 		}
 		for mr in map_roots {
-			mr_buf := make([]u8, len(r.runtime_prefix) + len(mr))
-			copy(mr_buf[:len(r.runtime_prefix)], transmute([]u8)r.runtime_prefix)
-			copy(mr_buf[len(r.runtime_prefix):], transmute([]u8)mr)
-			ast_reach_mark_name(&r, string(mr_buf))
-			delete(mr_buf)
+			ast_reach_mark_prefixed(&r, mr)
 		}
 	}
 	for i in 0 ..< n {
@@ -26657,6 +26720,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	when_env: Const_Env
 	when_env.diags = diags
 	when_env.tt = &program.types
+	when_env.entries = make([dynamic]Const_Entry, 0, len(file.consts))
 	defer delete(when_env.entries)
 	for &cd2 in file.consts {
 		append(&when_env.entries, Const_Entry{decl = &cd2, state = .Unresolved})
@@ -26669,7 +26733,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	valid := true
 
 	// Top-level names are unique across procedures, constants, and globals.
-	names := make(map[string]bool)
+	// Presize: the map holds one entry per top-level declaration, and growth
+	// rehashes every long mangled name.
+	names := make(map[string]bool, len(file.procs) + len(file.consts) + len(file.globals) + len(file.structs) + len(file.enums) + len(file.distincts) + len(file.proc_types) + len(file.bit_sets) + len(file.simd_types) + len(file.unions))
 	defer delete(names)
 	main_count := 0
 	for &apd in file.procs {
@@ -27170,6 +27236,8 @@ types.add_alias(&program.types, cd.name, tid)
 		union_state = union_states,
 		diags = diags,
 	}
+	eval_ran := false
+	consts_len_after_eval := -1
 	for {
 		done_before := 0
 		for i in 0 ..< len(file.structs) {
@@ -27201,11 +27269,18 @@ types.add_alias(&program.types, cd.name, tid)
 				union_states[i] = .Unresolved
 			}
 		}
-		consts_changed := eval_array_len_consts(file, &program.types)
 		done_after := 0
 		for i in 0 ..< len(file.structs) {
 			if struct_states[i] == .Done { done_after += 1 }
 		}
+		if eval_ran && done_after == done_before && len(program.types.array_len_consts) == consts_len_after_eval {
+			// Nothing the deterministic const evaluator could observe changed
+			// since its last run, so re-running it cannot resolve anything new.
+			break
+		}
+		consts_changed := eval_array_len_consts(file, &program.types)
+		eval_ran = true
+		consts_len_after_eval = len(program.types.array_len_consts)
 		if !consts_changed && done_after == done_before {
 			break
 		}
@@ -27423,7 +27498,8 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		delete(const_env.owned_strings)
 	}
-	const_env.entry_index = make(map[string]int)
+	const_env.entry_index = make(map[string]int, len(file.consts))
+	const_env.entries = make([dynamic]Const_Entry, 0, len(file.consts))
 	for &cd in file.consts {
 		entry_idx := len(const_env.entries)
 		if _, exists_ce := const_env.entry_index[cd.name]; !exists_ce {
