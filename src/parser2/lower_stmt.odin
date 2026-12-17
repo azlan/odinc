@@ -275,7 +275,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 // leftmost_pos returns the position of the first token of an expression: for
 // binary expressions parser2 records the operator position, so descend the
 // left spine.
-leftmost_pos :: proc(n: ^Node) -> int {
+leftmost_pos :: #force_inline proc(n: ^Node) -> int {
 	x := n
 	for x != nil {
 		#partial switch x.kind {
@@ -474,7 +474,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	return s
 }
 
-ident_expr :: proc(l: ^Lower, name: string, pos: int) -> ^ast.Expr {
+ident_expr :: #force_inline proc(l: ^Lower, name: string, pos: int) -> ^ast.Expr {
 	e := new_expr_node(l)
 	e.kind = .Ident
 	e.name = name
