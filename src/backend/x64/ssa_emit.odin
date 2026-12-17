@@ -2,6 +2,8 @@ package x64
 
 import ir "../../ir"
 import types "../../types"
+import checked "../../checked"
+import "core:os"
 
 // M8.2: per-procedure SSA backend driver.
 //
@@ -33,6 +35,11 @@ SSA_State :: struct {
 	proc_state: []SSA_Proc_State,
 	emitted:    int,
 	fell_back:  int,
+	vregs:      int,
+	spilled:    int,
+	in_regs:    int,
+	folds:      int,
+	coalesced:  int,
 }
 
 @(private)
@@ -142,8 +149,15 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	defer delete(layout.locations)
 	assert(!layout.uses_sret && !layout.uses_multi_out, "ssa: hidden result pointer in selected proc")
 
-	alloc := allocate_mir(&mir, mir.outgoing)
-	defer delete(alloc.slots)
+	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
+		m_function_dump(&mir, "pre-alloc")
+	}
+	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc)
+	defer m_alloc_destroy(&alloc)
+	m.ssa.vregs += alloc.vregs
+	m.ssa.spilled += alloc.spilled
+	m.ssa.in_regs += alloc.in_regs
+	m.ssa.coalesced += alloc.coalesced
 
 	offsets[index] = len(m.e.code)
 	e := &m.e
@@ -152,51 +166,217 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	if alloc.frame_size > 0 {
 		sub_r64_imm32(e, .RSP, u32(alloc.frame_size))
 	}
+	// Save callee-saved registers the allocator used (restored in the
+	// epilogue) before any parameter move can overwrite them.
+	for i in 0 ..< alloc.saved_count {
+		mov_m64_r64(e, .RBP, -alloc.saved_disp[i], alloc.saved_gp[i])
+	}
 
-	// Store incoming ABI locations into parameter slots. Values are kept in
-	// canonical 64-bit form in slots, so narrow integers are normalized first.
+	if alloc.mode == .Spill {
+		// Reference allocator: every vreg lives in a frame slot. Store incoming
+		// ABI locations into parameter slots. Values are kept in canonical
+		// 64-bit form in slots, so narrow integers are normalized first.
+		for loc, i in layout.locations {
+			if i >= len(mir.params) {
+				break
+			}
+			v := mir.params[i]
+			slot := alloc.slots[int(v)]
+			type_id := pd.locals[i].type
+			kind := types.kind_of(tt, type_id)
+			if loc.kind == .Stack {
+				disp := 16 + i32(loc.stack_offset)
+				if kind == .F32 {
+					movss_xmm_m32(e, .XMM0, .RBP, disp)
+					movss_m32_xmm(e, .RBP, -slot, .XMM0)
+				} else if kind == .F64 {
+					movsd_xmm_m64(e, .XMM0, .RBP, disp)
+					movsd_m64_xmm(e, .RBP, -slot, .XMM0)
+				} else if is_int_scalar_kind(kind) {
+					emit_load_int_from_mem(e, kind, .RBP, disp)
+					mov_m64_r64(e, .RBP, -slot, .RAX)
+				} else {
+					mov_r64_m64(e, .RAX, .RBP, disp)
+					mov_m64_r64(e, .RBP, -slot, .RAX)
+				}
+			} else if loc.float_reg {
+				if kind == .F32 {
+					movss_m32_xmm(e, .RBP, -slot, Xmm(u8(loc.reg_start)))
+				} else {
+					movsd_m64_xmm(e, .RBP, -slot, Xmm(u8(loc.reg_start)))
+				}
+			} else {
+				reg := ARG_REGS[loc.word_reg[0]]
+				if is_int_scalar_kind(kind) {
+					mov_r64_r64(e, .RAX, reg)
+					emit_normalize_rax(e, kind)
+					mov_m64_r64(e, .RBP, -slot, .RAX)
+				} else {
+					mov_m64_r64(e, .RBP, -slot, reg)
+				}
+			}
+		}
+	} else {
+		emit_param_moves_linear(m, &mir, &alloc, layout, pd, tt)
+	}
+
+	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
+		m_function_dump(&mir, "post-alloc")
+	}
+
+	encode_mir(m, &mir, &alloc)
+	m.ssa.folds += alloc.folds
+	m.ssa.emitted += 1
+	return true
+}
+
+// loc_operand converts an allocated location to a MIR operand.
+@(private)
+loc_operand :: proc(l: M_Loc) -> M_Operand {
+	switch l.kind {
+	case .GP:
+		return m_gp(Reg(l.reg))
+	case .XMM:
+		return m_xmm(Xmm(l.reg))
+	case .Slot:
+		return m_frame(int(l.slot))
+	case .None:
+	}
+	return M_Operand{}
+}
+
+// ra_needs_normalize: narrow integer kinds must be sign/zero-extended to the
+// canonical 64-bit register form when they enter a location.
+@(private)
+ra_needs_normalize :: proc(kind: types.Kind) -> bool {
+	#partial switch kind {
+	case .Bool, .U8, .I8, .U16, .I16, .U32, .I32, .F16:
+		return true
+	}
+	return false
+}
+
+// emit_mach_move emits one machine-level move between allocated locations.
+@(private)
+emit_mach_move :: proc(m: ^Module_Builder, dst, src: M_Operand, type_id: types.ID) {
+	e := &m.e
+	kind := types.kind_of(&m.program.types, type_id)
+	if kind == .F32 || kind == .F64 {
+		is_f32 := kind == .F32
+		src_x := Xmm(u8(src.id))
+		#partial switch dst.kind {
+		case .XMM:
+			dst_x := Xmm(u8(dst.id))
+			if dst_x != src_x {
+				if is_f32 {
+					movss_xmm_xmm(e, dst_x, src_x)
+				} else {
+					movsd_xmm_xmm(e, dst_x, src_x)
+				}
+			}
+		case .Frame:
+			if is_f32 {
+				movss_m32_xmm(e, .RBP, -dst.disp, src_x)
+			} else {
+				movsd_m64_xmm(e, .RBP, -dst.disp, src_x)
+			}
+		case:
+			panic("ssa: invalid float parameter destination")
+		}
+		return
+	}
+	#partial switch dst.kind {
+	case .GP:
+		dreg := Reg(u8(dst.id))
+		sreg := Reg(u8(src.id))
+		if dreg != sreg {
+			mov_r64_r64(e, dreg, sreg)
+		}
+		if ra_needs_normalize(kind) {
+			emit_normalize_reg(e, kind, dreg)
+		}
+	case .Frame:
+		if ra_needs_normalize(kind) {
+			mov_r64_r64(e, .RAX, Reg(u8(src.id)))
+			emit_normalize_rax(e, kind)
+			mov_m64_r64(e, .RBP, -dst.disp, .RAX)
+		} else {
+			mov_m64_r64(e, .RBP, -dst.disp, Reg(u8(src.id)))
+		}
+	case:
+		panic("ssa: invalid integer parameter destination")
+	}
+}
+
+// emit_param_moves_linear materializes entry parameters with the linear-scan
+// allocation: register parameters are one parallel copy from the ABI
+// registers to their assigned locations (registers or spill slots), then stack
+// parameters are loaded (they never read ABI registers).
+@(private)
+emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_Alloc, layout: Call_Layout, pd: ^checked.Procedure, tt: ^types.Table) {
+	e := &m.e
+	moves := make([dynamic]M_Move)
+	defer delete(moves)
+	Stack_Param :: struct {
+		loc:  Arg_Location,
+		dst:  M_Operand,
+		kind: types.Kind,
+	}
+	stack_params := make([dynamic]Stack_Param)
+	defer delete(stack_params)
+
 	for loc, i in layout.locations {
 		if i >= len(mir.params) {
 			break
 		}
 		v := mir.params[i]
-		slot := alloc.slots[int(v)]
+		dst := loc_operand(alloc.locs[int(v)])
 		type_id := pd.locals[i].type
 		kind := types.kind_of(tt, type_id)
 		if loc.kind == .Stack {
-			disp := 16 + i32(loc.stack_offset)
-			if kind == .F32 {
-				movss_xmm_m32(e, .XMM0, .RBP, disp)
-				movss_m32_xmm(e, .RBP, -slot, .XMM0)
-			} else if kind == .F64 {
-				movsd_xmm_m64(e, .XMM0, .RBP, disp)
-				movsd_m64_xmm(e, .RBP, -slot, .XMM0)
-			} else if is_int_scalar_kind(kind) {
-				emit_load_int_from_mem(e, kind, .RBP, disp)
-				mov_m64_r64(e, .RBP, -slot, .RAX)
-			} else {
-				mov_r64_m64(e, .RAX, .RBP, disp)
-				mov_m64_r64(e, .RBP, -slot, .RAX)
-			}
+			append(&stack_params, Stack_Param{loc = loc, dst = dst, kind = kind})
 		} else if loc.float_reg {
-			if kind == .F32 {
-				movss_m32_xmm(e, .RBP, -slot, Xmm(u8(loc.reg_start)))
+			append(&moves, M_Move{dst = dst, src = m_xmm(Xmm(u8(loc.reg_start))), type_id = type_id})
+		} else {
+			append(&moves, M_Move{dst = dst, src = m_gp(ARG_REGS[loc.word_reg[0]]), type_id = type_id})
+		}
+	}
+	resolved := resolve_moves(moves[:])
+	for mv in resolved {
+		emit_mach_move(m, mv.dst, mv.src, mv.type_id)
+	}
+	delete(resolved)
+
+	for sp in stack_params {
+		disp := 16 + i32(sp.loc.stack_offset)
+		if sp.kind == .F32 {
+			movss_xmm_m32(e, .XMM0, .RBP, disp)
+			if sp.dst.kind == .XMM {
+				movss_xmm_xmm(e, Xmm(u8(sp.dst.id)), .XMM0)
 			} else {
-				movsd_m64_xmm(e, .RBP, -slot, Xmm(u8(loc.reg_start)))
+				movss_m32_xmm(e, .RBP, -sp.dst.disp, .XMM0)
+			}
+		} else if sp.kind == .F64 {
+			movsd_xmm_m64(e, .XMM0, .RBP, disp)
+			if sp.dst.kind == .XMM {
+				movsd_xmm_xmm(e, Xmm(u8(sp.dst.id)), .XMM0)
+			} else {
+				movsd_m64_xmm(e, .RBP, -sp.dst.disp, .XMM0)
+			}
+		} else if is_int_scalar_kind(sp.kind) {
+			emit_load_int_from_mem(e, sp.kind, .RBP, disp)
+			if sp.dst.kind == .GP {
+				mov_r64_r64(e, Reg(u8(sp.dst.id)), .RAX)
+			} else {
+				mov_m64_r64(e, .RBP, -sp.dst.disp, .RAX)
 			}
 		} else {
-			reg := ARG_REGS[loc.word_reg[0]]
-			if is_int_scalar_kind(kind) {
-				mov_r64_r64(e, .RAX, reg)
-				emit_normalize_rax(e, kind)
-				mov_m64_r64(e, .RBP, -slot, .RAX)
+			mov_r64_m64(e, .RAX, .RBP, disp)
+			if sp.dst.kind == .GP {
+				mov_r64_r64(e, Reg(u8(sp.dst.id)), .RAX)
 			} else {
-				mov_m64_r64(e, .RBP, -slot, reg)
+				mov_m64_r64(e, .RBP, -sp.dst.disp, .RAX)
 			}
 		}
 	}
-
-	encode_mir(m, &mir, alloc)
-	m.ssa.emitted += 1
-	return true
 }

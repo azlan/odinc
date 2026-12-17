@@ -48,9 +48,9 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
-	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-parser:parser2]")
+	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill] [-parser:parser2]")
 	fmt.println("  odinc check <file.odin> [-show-timings]")
-	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct]")
+	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
 }
 
@@ -76,6 +76,29 @@ default_backend :: proc() -> x64.Backend {
 		return .SSA
 	}
 	return .Direct
+}
+
+// parse_regalloc consumes "-ssa-regalloc:linear" / "-ssa-regalloc:spill".
+parse_regalloc :: proc(arg: string, mode: ^x64.Regalloc_Mode) -> bool {
+	if arg == "-ssa-regalloc:linear" {
+		mode^ = .Linear
+		return true
+	}
+	if arg == "-ssa-regalloc:spill" {
+		mode^ = .Spill
+		return true
+	}
+	return false
+}
+
+// default_regalloc lets the test runner choose the allocator through the
+// environment (ODINC_SSA_REGALLOC=spill); the CLI flag overrides it.
+default_regalloc :: proc() -> x64.Regalloc_Mode {
+	value, ok := os.lookup_env("ODINC_SSA_REGALLOC", context.allocator)
+	if ok && value == "spill" {
+		return .Spill
+	}
+	return .Linear
 }
 
 main :: proc() {
@@ -105,6 +128,7 @@ main :: proc() {
 		show_timings := false
 		no_cache := false
 		backend := default_backend()
+		regalloc := default_regalloc()
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -122,6 +146,8 @@ main :: proc() {
 				no_cache = true
 				i += 1
 			} else if parse_backend(arg, &backend) {
+				i += 1
+			} else if parse_regalloc(arg, &regalloc) {
 				i += 1
 			} else if apply_parser_arg(arg) {
 				i += 1
@@ -149,7 +175,7 @@ main :: proc() {
 		}
 		defer delete(data)
 
-		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache, backend) {
+		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache, backend, regalloc) {
 			os.exit(1)
 		}
 
@@ -159,6 +185,7 @@ main :: proc() {
 		show_timings := false
 		no_cache := false
 		backend := default_backend()
+		regalloc := default_regalloc()
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -176,6 +203,8 @@ main :: proc() {
 				no_cache = true
 				i += 1
 			} else if parse_backend(arg, &backend) {
+				i += 1
+			} else if parse_regalloc(arg, &regalloc) {
 				i += 1
 			} else if apply_parser_arg(arg) {
 				i += 1
@@ -201,7 +230,7 @@ main :: proc() {
 			os.exit(1)
 		}
 		defer delete(data)
-		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache, backend) {
+		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache, backend, regalloc) {
 			os.exit(1)
 		}
 		{

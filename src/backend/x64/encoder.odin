@@ -386,6 +386,25 @@ cmp_r64_m64 :: proc(e: ^Emitter, base: Reg, disp: i32, src: Reg) {
 	emit_mem_op(e, 0x39, src, base, disp, true)
 }
 
+// cmp r64, [base + disp] (3B /r): computes reg - memory, matching cmp reg, reg.
+cmp_reg_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_mem_op(e, 0x3B, dst, base, disp, true)
+}
+
+// ALU r64, [base + disp] forms (reg is the accumulator / destination).
+add_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) { emit_mem_op(e, 0x03, dst, base, disp, true) }
+sub_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) { emit_mem_op(e, 0x2B, dst, base, disp, true) }
+and_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) { emit_mem_op(e, 0x23, dst, base, disp, true) }
+or_r64_m64  :: proc(e: ^Emitter, dst, base: Reg, disp: i32) { emit_mem_op(e, 0x0B, dst, base, disp, true) }
+xor_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) { emit_mem_op(e, 0x33, dst, base, disp, true) }
+
+// imul r64, [base + disp] (0F AF /r).
+imul_r64_m64 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
+	emit_rex(e, true, dst, base)
+	append(&e.code, 0x0F, 0xAF)
+	emit_mem_modrm(e, dst, base, disp)
+}
+
 // movzx r32, byte [base + disp]
 movzx_r32_m8 :: proc(e: ^Emitter, dst, base: Reg, disp: i32) {
 	emit_rex(e, false, dst, base)
@@ -536,6 +555,20 @@ addss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x58, u
 subss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5C, u8(dst), u8(src), false) }
 mulss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x59, u8(dst), u8(src), false) }
 divss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x5E, u8(dst), u8(src), false) }
+
+// movss/movsd register-to-register (the 0F 10 load form with mod=11).
+movss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x10, u8(dst), u8(src), false) }
+movsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x10, u8(dst), u8(src), false) }
+
+// SSE arithmetic with a memory source [base + disp] (second operand).
+addsd_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF2, 0x58, u8(dst), base, disp, false) }
+subsd_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF2, 0x5C, u8(dst), base, disp, false) }
+mulsd_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF2, 0x59, u8(dst), base, disp, false) }
+divsd_xmm_m64 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF2, 0x5E, u8(dst), base, disp, false) }
+addss_xmm_m32 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF3, 0x58, u8(dst), base, disp, false) }
+subss_xmm_m32 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF3, 0x5C, u8(dst), base, disp, false) }
+mulss_xmm_m32 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF3, 0x59, u8(dst), base, disp, false) }
+divss_xmm_m32 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF3, 0x5E, u8(dst), base, disp, false) }
 sqrtsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x51, u8(dst), u8(src), false) }
 sqrtss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x51, u8(dst), u8(src), false) }
 

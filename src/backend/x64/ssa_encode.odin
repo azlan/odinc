@@ -26,6 +26,7 @@ M_Encoder :: struct {
 	fixups: [dynamic]Jump_Fixup,
 	tt:     ^types.Table,
 	tmp_pb: Proc_Builder, // for helper sequences that take a Proc_Builder
+	folds:  int,          // reloads folded into memory operands
 }
 
 // --- Labels ---
@@ -234,7 +235,7 @@ enc_store_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
 // --- Whole-function encoding ---
 
 @(private)
-encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: M_Alloc) {
+encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 	s := M_Encoder{m = m, fn = fn, slots = alloc.slots, tt = &m.program.types}
 	s.tmp_pb = Proc_Builder{m = m}
 	defer delete(s.labels)
@@ -248,10 +249,16 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: M_Alloc) {
 		enc_inst(&s, &inst)
 	}
 	enc_bind(&s, fn.epilogue)
+	// Restore callee-saved registers the allocator used, then tear down the
+	// frame. rbp is still valid here; every Ret jumps to this label.
+	for i in 0 ..< alloc.saved_count {
+		mov_r64_m64(&m.e, alloc.saved_gp[i], .RBP, -alloc.saved_disp[i])
+	}
 	mov_r64_r64(&m.e, .RSP, .RBP)
 	pop_r64(&m.e, .RBP)
 	ret(&m.e)
 	enc_patch(&s)
+	alloc.folds += s.folds
 }
 
 @(private)
@@ -271,8 +278,14 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Cmp:
 		enc_load_gp(s, inst.a, .RAX)
-		enc_load_gp(s, inst.b, .RCX)
-		cmp_r64_r64(e, .RAX, .RCX)
+		if inst.b.kind == .Frame {
+			// Fold the reload of the second operand into the compare.
+			cmp_reg_r64_m64(e, .RAX, .RBP, -inst.b.disp)
+			s.folds += 1
+		} else {
+			enc_load_gp(s, inst.b, .RCX)
+			cmp_r64_r64(e, .RAX, .RCX)
+		}
 
 	case .UCmp:
 		enc_load_xmm(s, inst.a, .XMM0, is_f32)
@@ -358,19 +371,59 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Add, .Sub, .And, .Or, .Xor, .IMul:
-		enc_load_gp(s, inst.a, .RAX)
-		enc_load_gp(s, inst.b, .RCX)
-		#partial switch inst.op {
-		case .Add:  add_r64_r64(e, .RAX, .RCX)
-		case .Sub:  sub_r64_r64(e, .RAX, .RCX)
-		case .And:  and_r64_r64(e, .RAX, .RCX)
-		case .Or:   or_r64_r64(e, .RAX, .RCX)
-		case .Xor:  xor_r64_r64(e, .RAX, .RCX)
-		case .IMul: imul_r64_r64(e, .RAX, .RCX)
-		case: panic("ssa: bad ALU op")
+		// Accumulate directly in the destination register when it is one
+		// (2-address form), and fold a spilled second operand into the
+		// instruction's memory form instead of reloading it into rcx.
+		acc := Reg.RAX
+		have_acc := inst.dst.kind == .GP
+		if have_acc {
+			acc = Reg(u8(inst.dst.id))
 		}
-		emit_normalize_rax(e, kind)
-		enc_store_gp(s, inst.dst, .RAX)
+		commutative := inst.op != .Sub
+		fold := inst.b.kind == .Frame
+		swapped := false
+		if !fold && commutative && inst.a.kind == .Frame {
+			// The first operand is spilled: compute b into the accumulator and
+			// fold the reload of a into the (commutative) memory form.
+			fold = true
+			swapped = true
+		}
+		if fold {
+			enc_load_gp(s, swapped ? inst.b : inst.a, acc)
+		} else if have_acc {
+			// Load b first: it may live in the accumulator's register.
+			enc_load_gp(s, inst.b, .RCX)
+			enc_load_gp(s, inst.a, acc)
+		} else {
+			enc_load_gp(s, inst.a, acc)
+			enc_load_gp(s, inst.b, .RCX)
+		}
+		if fold {
+			mem := inst.b
+			if swapped {
+				mem = inst.a
+			}
+			#partial switch inst.op {
+			case .Add:  add_r64_m64(e, acc, .RBP, -mem.disp)
+			case .Sub:  sub_r64_m64(e, acc, .RBP, -mem.disp)
+			case .And:  and_r64_m64(e, acc, .RBP, -mem.disp)
+			case .Or:   or_r64_m64(e, acc, .RBP, -mem.disp)
+			case .Xor:  xor_r64_m64(e, acc, .RBP, -mem.disp)
+			case .IMul: imul_r64_m64(e, acc, .RBP, -mem.disp)
+			}
+			s.folds += 1
+		} else {
+			#partial switch inst.op {
+			case .Add:  add_r64_r64(e, acc, .RCX)
+			case .Sub:  sub_r64_r64(e, acc, .RCX)
+			case .And:  and_r64_r64(e, acc, .RCX)
+			case .Or:   or_r64_r64(e, acc, .RCX)
+			case .Xor:  xor_r64_r64(e, acc, .RCX)
+			case .IMul: imul_r64_r64(e, acc, .RCX)
+			}
+		}
+		emit_normalize_reg(e, kind, acc)
+		enc_store_gp(s, inst.dst, acc)
 
 	case .Div, .Rem:
 		if inst.b.kind == .GP && (Reg(inst.b.id) == .RAX || Reg(inst.b.id) == .RDX) {
@@ -445,26 +498,69 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .FAdd, .FSub, .FMul, .FDiv:
-		enc_load_xmm(s, inst.a, .XMM0, is_f32)
-		enc_load_xmm(s, inst.b, .XMM1, is_f32)
-		if is_f32 {
-			#partial switch inst.op {
-			case .FAdd: addss_xmm_xmm(e, .XMM0, .XMM1)
-			case .FSub: subss_xmm_xmm(e, .XMM0, .XMM1)
-			case .FMul: mulss_xmm_xmm(e, .XMM0, .XMM1)
-			case .FDiv: divss_xmm_xmm(e, .XMM0, .XMM1)
-			case: panic("ssa: bad float op")
-			}
+		// Same shape as the integer ALU case: accumulate in the destination
+		// XMM register when there is one, and fold a spilled operand into the
+		// SSE memory form (for commutative ops either side can be folded).
+		acc := Xmm.XMM0
+		have_acc := inst.dst.kind == .XMM
+		if have_acc {
+			acc = Xmm(u8(inst.dst.id))
+		}
+		commutative := inst.op == .FAdd || inst.op == .FMul
+		fold := inst.b.kind == .Frame
+		swapped := false
+		if !fold && commutative && inst.a.kind == .Frame {
+			fold = true
+			swapped = true
+		}
+		if fold {
+			enc_load_xmm(s, swapped ? inst.b : inst.a, acc, is_f32)
+		} else if have_acc {
+			enc_load_xmm(s, inst.b, .XMM1, is_f32)
+			enc_load_xmm(s, inst.a, acc, is_f32)
 		} else {
-			#partial switch inst.op {
-			case .FAdd: addsd_xmm_xmm(e, .XMM0, .XMM1)
-			case .FSub: subsd_xmm_xmm(e, .XMM0, .XMM1)
-			case .FMul: mulsd_xmm_xmm(e, .XMM0, .XMM1)
-			case .FDiv: divsd_xmm_xmm(e, .XMM0, .XMM1)
-			case: panic("ssa: bad float op")
+			enc_load_xmm(s, inst.a, acc, is_f32)
+			enc_load_xmm(s, inst.b, .XMM1, is_f32)
+		}
+		if fold {
+			mem := inst.b
+			if swapped {
+				mem = inst.a
+			}
+			if is_f32 {
+				#partial switch inst.op {
+				case .FAdd: addss_xmm_m32(e, acc, .RBP, -mem.disp)
+				case .FSub: subss_xmm_m32(e, acc, .RBP, -mem.disp)
+				case .FMul: mulss_xmm_m32(e, acc, .RBP, -mem.disp)
+				case .FDiv: divss_xmm_m32(e, acc, .RBP, -mem.disp)
+				}
+			} else {
+				#partial switch inst.op {
+				case .FAdd: addsd_xmm_m64(e, acc, .RBP, -mem.disp)
+				case .FSub: subsd_xmm_m64(e, acc, .RBP, -mem.disp)
+				case .FMul: mulsd_xmm_m64(e, acc, .RBP, -mem.disp)
+				case .FDiv: divsd_xmm_m64(e, acc, .RBP, -mem.disp)
+				}
+			}
+			s.folds += 1
+		} else {
+			if is_f32 {
+				#partial switch inst.op {
+				case .FAdd: addss_xmm_xmm(e, acc, .XMM1)
+				case .FSub: subss_xmm_xmm(e, acc, .XMM1)
+				case .FMul: mulss_xmm_xmm(e, acc, .XMM1)
+				case .FDiv: divss_xmm_xmm(e, acc, .XMM1)
+				}
+			} else {
+				#partial switch inst.op {
+				case .FAdd: addsd_xmm_xmm(e, acc, .XMM1)
+				case .FSub: subsd_xmm_xmm(e, acc, .XMM1)
+				case .FMul: mulsd_xmm_xmm(e, acc, .XMM1)
+				case .FDiv: divsd_xmm_xmm(e, acc, .XMM1)
+				}
 			}
 		}
-		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+		enc_store_xmm(s, inst.dst, acc, is_f32)
 
 	case .FNeg:
 		enc_load_xmm(s, inst.a, .XMM0, is_f32)

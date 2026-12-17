@@ -1,24 +1,42 @@
 package x64
 
+import ir "../../ir"
+import types "../../types"
 import "core:testing"
 
-// The all-spilled allocator is the only part of the M8.2 SSA backend that can
-// be tested without a checked program: MIR is plain data and frames are pure
-// layout arithmetic. Selection and encoding are covered end-to-end by the
-// 26-case differential test in src/ir/lower_test.odin.
+// Allocation is the part of the SSA backend that can be tested without a
+// checked program: MIR is plain data and frames are pure layout arithmetic.
+// Selection and encoding are covered end-to-end by the 26-case differential
+// test in src/ir/lower_test.odin, which runs both allocators.
+
+@(private)
+tv :: proc(fn: ^M_Function, class: ir.Val_Class = .Int) -> VReg {
+	type_id := types.INT
+	if class == .Float || class == .Pair_Float {
+		type_id = types.F64
+	}
+	return m_new_vreg(fn, class, type_id)
+}
+
+@(private)
+t_reg :: proc(alloc: ^M_Alloc, v: VReg) -> Reg {
+	return Reg(alloc.locs[int(v)].reg)
+}
+
+// --- Reference (all-spilled) allocator ---
 
 @(test)
-test_allocate_mir_slots_and_frame :: proc(t: ^testing.T) {
+test_allocate_mir_spill_slots_and_frame :: proc(t: ^testing.T) {
 	fn: M_Function
 	defer m_function_destroy(&fn)
 	for _ in 0 ..< 3 {
-		_ = m_new_vreg(&fn, .Int, 0)
+		_ = tv(&fn)
 	}
 	m_emit(&fn, M_Instr{op = .Alloca, size = 12, align = 4})
 	m_emit(&fn, M_Instr{op = .Alloca, size = 16, align = 16})
 
-	alloc := allocate_mir(&fn, 32)
-	defer delete(alloc.slots)
+	alloc := allocate_mir(&fn, 32, .Spill)
+	defer m_alloc_destroy(&alloc)
 
 	// Every vreg has its own 8-byte slot, 8-byte aligned.
 	testing.expect_value(t, len(alloc.slots), 3)
@@ -42,8 +60,205 @@ test_allocate_mir_slots_and_frame :: proc(t: ^testing.T) {
 test_allocate_mir_empty :: proc(t: ^testing.T) {
 	fn: M_Function
 	defer m_function_destroy(&fn)
-	alloc := allocate_mir(&fn, 0)
-	defer delete(alloc.slots)
-	testing.expect_value(t, len(alloc.slots), 0)
-	testing.expect_value(t, alloc.frame_size, 0)
+	for mode in ([]Regalloc_Mode{.Spill, .Linear}) {
+		alloc := allocate_mir(&fn, 0, mode)
+		testing.expect_value(t, len(alloc.locs), 0)
+		testing.expect_value(t, alloc.frame_size, 0)
+		m_alloc_destroy(&alloc)
+	}
+}
+
+// --- Linear scan ---
+
+@(test)
+test_linear_assigns_registers :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	a := tv(&fn)
+	b := tv(&fn)
+	c := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(a), imm = 1})
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(b), imm = 2})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(c), a = m_vreg(a), b = m_vreg(b)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear)
+	defer m_alloc_destroy(&alloc)
+
+	// Real allocation: nothing spilled, everything in a GP register.
+	testing.expect_value(t, alloc.spilled, 0)
+	testing.expect_value(t, alloc.in_regs, 3)
+	for v in ([]VReg{a, b, c}) {
+		testing.expect_value(t, alloc.locs[int(v)].kind, M_Loc_Kind.GP)
+	}
+	// a and b are simultaneously live at the add: different registers.
+	testing.expect(t, t_reg(&alloc, a) != t_reg(&alloc, b))
+	// The result c may reuse a or b's register after the add.
+	testing.expect(t, t_reg(&alloc, c) != t_reg(&alloc, b) || t_reg(&alloc, b) != t_reg(&alloc, a))
+}
+
+@(test)
+test_linear_call_clobber :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	p := tv(&fn)
+	q := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(p), imm = 1})
+	m_emit(&fn, M_Instr{op = .Call})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(q), a = m_vreg(p), b = m_vreg(p)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear)
+	defer m_alloc_destroy(&alloc)
+
+	testing.expect_value(t, alloc.call_crossing, 1)
+	loc := alloc.locs[int(p)]
+	if loc.kind == .GP {
+		// A value live across a call must be in a callee-saved register.
+		testing.expect(t, !ra_gp_caller_saved(Reg(loc.reg)), "call-crossing value in caller-saved register")
+	} else {
+		// Spilling is also valid when no callee-saved register is available.
+		testing.expect_value(t, loc.kind, M_Loc_Kind.Slot)
+	}
+	// The allocator must have declared the callee-saved register it used.
+	if loc.kind == .GP {
+		found := false
+		for i in 0 ..< alloc.saved_count {
+			if u8(alloc.saved_gp[i]) == loc.reg {
+				found = true
+			}
+		}
+		testing.expect(t, found, "callee-saved register not saved")
+	}
+}
+
+@(test)
+test_linear_loop_extension :: proc(t: ^testing.T) {
+	// A value defined before a loop and used inside it stays live across the
+	// back edge, so it must not share a register with a short-lived value
+	// defined later in the loop body.
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	carried := tv(&fn)
+	temp := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(carried), imm = 1})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(carried), b = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(temp), imm = 2})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(temp)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear)
+	defer m_alloc_destroy(&alloc)
+
+	testing.expect_value(t, alloc.spilled, 0)
+	testing.expect(t, t_reg(&alloc, carried) != t_reg(&alloc, temp), "loop-carried value shares a register with a later value")
+}
+
+// Hint-based coalescing: a move whose source is already assigned reuses the
+// source register when it is free.
+@(test)
+test_linear_move_hint :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	a := tv(&fn)
+	b := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(a), imm = 7})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(b), a = m_vreg(a)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear)
+	defer m_alloc_destroy(&alloc)
+
+	testing.expect_value(t, alloc.locs[int(b)].kind, M_Loc_Kind.GP)
+	testing.expect_value(t, alloc.locs[int(b)].reg, alloc.locs[int(a)].reg)
+	// The copy became a self-move and was dropped.
+	testing.expect_value(t, alloc.coalesced, 1)
+}
+
+@(test)
+test_linear_pair_words :: proc(t: ^testing.T) {
+	// 2-word values get two registers from the same bank (the M8.3 encoder
+	// subset has no pair operations yet, but the allocator handles them).
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	p := tv(&fn, .Pair_Int)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(p), imm = 0})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear)
+	defer m_alloc_destroy(&alloc)
+
+	loc := alloc.locs[int(p)]
+	testing.expect_value(t, loc.kind, M_Loc_Kind.GP)
+	testing.expect(t, loc.reg2 != 0 && loc.reg2 != loc.reg, "pair value did not get two registers")
+	testing.expect_value(t, alloc.pair_regs, 1)
+}
+
+// --- Parallel moves ---
+
+// simulate_moves runs the resolved move list on a register file and returns
+// the final contents, so tests check parallel-copy semantics rather than one
+// particular legal ordering.
+@(private)
+simulate_moves :: proc(res: []M_Move, initial: [16]int) -> [16]int {
+	regs := initial
+	for mv in res {
+		regs[int(mv.dst.id)] = regs[int(mv.src.id)]
+	}
+	return regs
+}
+
+@(test)
+test_resolve_moves_cycle :: proc(t: ^testing.T) {
+	// RDI <-> RSI swap: a cycle that must go through the scratch register.
+	moves := []M_Move{
+		{dst = m_gp(.RDI), src = m_gp(.RSI)},
+		{dst = m_gp(.RSI), src = m_gp(.RDI)},
+	}
+	res := resolve_moves(moves)
+	defer delete(res)
+
+	initial: [16]int
+	initial[int(Reg.RDI)] = 1
+	initial[int(Reg.RSI)] = 2
+	got := simulate_moves(res[:], initial)
+	testing.expect_value(t, got[int(Reg.RDI)], 2)
+	testing.expect_value(t, got[int(Reg.RSI)], 1)
+}
+
+@(test)
+test_resolve_moves_order :: proc(t: ^testing.T) {
+	// RDI <- RSI and RSI <- RAX: the read of RSI must happen before RSI is
+	// overwritten, whatever the emitted order is.
+	moves := []M_Move{
+		{dst = m_gp(.RDI), src = m_gp(.RSI)},
+		{dst = m_gp(.RSI), src = m_gp(.RAX)},
+	}
+	res := resolve_moves(moves)
+	defer delete(res)
+
+	initial: [16]int
+	initial[int(Reg.RDI)] = 1
+	initial[int(Reg.RSI)] = 2
+	initial[int(Reg.RAX)] = 3
+	got := simulate_moves(res[:], initial)
+	testing.expect_value(t, got[int(Reg.RDI)], 2)
+	testing.expect_value(t, got[int(Reg.RSI)], 3)
+}
+
+@(test)
+test_resolve_moves_self :: proc(t: ^testing.T) {
+	moves := []M_Move{
+		{dst = m_gp(.RDI), src = m_gp(.RDI)},
+		{dst = m_gp(.RSI), src = m_gp(.RDX)},
+	}
+	res := resolve_moves(moves)
+	defer delete(res)
+	testing.expect_value(t, len(res), 1)
+	if len(res) == 1 {
+		testing.expect_value(t, Reg(res[0].dst.id), Reg.RSI)
+	}
 }

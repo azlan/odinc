@@ -20,10 +20,17 @@ Emitted_Module :: struct {
 	entry_offset:  int,
 	symbols:       []elf.Symbol,
 	relocations:   []elf.Relocation,
-	// SSA backend statistics: procedures it emitted and procedures that fell
-	// back to the direct emitter. Zero when the direct backend was used.
+	// SSA backend statistics: procedures it emitted, procedures that fell
+	// back to the direct emitter, and virtual-register allocation totals
+	// (vregs, spilled vregs, vregs in registers). Zero when the direct backend
+	// was used.
 	ssa_procs:     int,
 	ssa_fallbacks: int,
+	ssa_vregs:     int,
+	ssa_spilled:   int,
+	ssa_in_regs:   int,
+	ssa_folds:     int,
+	ssa_coalesced: int,
 }
 
 @(private)
@@ -81,6 +88,7 @@ Module_Builder :: struct {
 	e:       Emitter,
 	program: ^checked.Program,
 	backend: Backend,
+	ssa_regalloc: Regalloc_Mode,
 	ssa:     SSA_State,
 	call_fixups: [dynamic]Call_Fixup,
 	proc_value_fixups: [dynamic]Call_Fixup,
@@ -245,25 +253,29 @@ is_signed_int_kind :: proc(k: types.Kind) -> bool {
 
 // Canonical scalar register representation: signed fixed-width integers are
 // sign-extended to 64 bits and unsigned ones are zero-extended to 64 bits.
-@(private)
-emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
+emit_normalize_reg :: proc(e: ^Emitter, kind: types.Kind, reg: Reg) {
 	switch kind {
 	case .I8:
-		movsx_r64_r8(e, .RAX, .RAX)
+		movsx_r64_r8(e, reg, reg)
 	case .I16:
-		movsx_r64_r16(e, .RAX, .RAX)
+		movsx_r64_r16(e, reg, reg)
 	case .I32:
-		movsxd_r64_r32(e, .RAX, .RAX)
+		movsxd_r64_r32(e, reg, reg)
 	case .U8, .Bool:
-		movzx_r64_r8(e, .RAX, .RAX)
+		movzx_r64_r8(e, reg, reg)
 	case .U16, .F16:
-		movzx_r64_r16(e, .RAX, .RAX)
+		movzx_r64_r16(e, reg, reg)
 	case .U32:
-		mov_r32_r32(e, .RAX, .RAX)
+		mov_r32_r32(e, reg, reg)
 	case .Int, .I64, .U64, .Typeid, .Rawptr, .I128, .U128:
 		// Already represented in a full 64-bit register word (i128/u128 stub: low 64 bits only).
 	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
 	}
+}
+
+@(private)
+emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
+	emit_normalize_reg(e, kind, .RAX)
 }
 
 @(private)
@@ -18541,5 +18553,10 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		relocations = relocs,
 		ssa_procs = m.ssa.emitted,
 		ssa_fallbacks = m.ssa.fell_back,
+		ssa_vregs = m.ssa.vregs,
+		ssa_spilled = m.ssa.spilled,
+		ssa_in_regs = m.ssa.in_regs,
+		ssa_folds = m.ssa.folds,
+		ssa_coalesced = m.ssa.coalesced,
 	}
 }
