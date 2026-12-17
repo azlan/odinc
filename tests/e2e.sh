@@ -1506,6 +1506,16 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run ternary_typed_branch_keeps_type 42 'package main
+main :: proc() -> int {
+	p: [dynamic]u8
+	defer delete(p)
+	append(&p, u8(1) if true else 0)
+	append(&p, u8(2) if false else 0)
+	if len(p) != 2 || p[0] != 1 || p[1] != 0 { return 1 }
+	return 42
+}'
+
 build_and_run aggregate_between_register_args 20 'package main
 P :: struct { a, b, c: int }
 f :: proc(x: int, p: P, y: int) -> int { return x + p.a + p.b + p.c + y }

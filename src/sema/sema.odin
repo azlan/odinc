@@ -16179,7 +16179,7 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				}
 			} else if types.is_float(&c.program.types, then_e.type) && types.is_integer(&c.program.types, else_e.type) && coerce_expr(c, else_e, then_e.type) {
 				result_type = then_e.type
-			} else if ((is_const_int_expr(then_e) && types.is_integer(&c.program.types, then_e.type)) || then_e.kind == .Float_Literal) && coerce_expr(c, then_e, else_e.type) {
+			} else if ((is_const_int_expr(then_e) && (then_e.type == types.INT || then_e.type == types.RUNE)) || then_e.kind == .Float_Literal) && coerce_expr(c, then_e, else_e.type) {
 				result_type = else_e.type
 			} else if saved_exp_t != types.INVALID && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, saved_exp_t)) == .Union && coerce_expr(c, then_e, saved_exp_t) && coerce_expr(c, else_e, saved_exp_t) {
 				result_type = saved_exp_t
