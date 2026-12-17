@@ -36,6 +36,7 @@ SSA_State :: struct {
 	// optimized[i]: the IR pass pipeline already ran on procedure i. The
 	// lowered function is cached, so the passes must run exactly once.
 	optimized:   []bool,
+	pass_failed: []bool, // the pipeline produced invalid IR (debug verification only)
 	verify_ir:   bool,
 	emitted:     int,
 	fell_back:   int,
@@ -59,6 +60,7 @@ ssa_state_init :: proc(m: ^Module_Builder) {
 	ir.lower_module_init(&m.ssa.lower, m.program)
 	m.ssa.proc_state = make([]SSA_Proc_State, len(m.program.procs))
 	m.ssa.optimized = make([]bool, len(m.program.procs))
+	m.ssa.pass_failed = make([]bool, len(m.program.procs))
 	m.ssa.verify_ir = os.get_env("ODINC_IR_VERIFY", context.temp_allocator) != ""
 	m.ssa.ready = true
 }
@@ -71,6 +73,7 @@ ssa_state_destroy :: proc(m: ^Module_Builder) {
 	ir.lower_module_destroy(&m.ssa.lower)
 	delete(m.ssa.proc_state)
 	delete(m.ssa.optimized)
+	delete(m.ssa.pass_failed)
 	m.ssa = SSA_State{}
 }
 
@@ -80,7 +83,13 @@ ssa_state_destroy :: proc(m: ^Module_Builder) {
 @(private)
 ssa_function :: proc(m: ^Module_Builder, index: int) -> (fn: ^ir.Function, ok: bool, reason: string) {
 	fn, ok, reason = ir.lower_module_proc(&m.ssa.lower, index)
-	if !ok || m.ssa.optimized[index] {
+	if !ok {
+		return
+	}
+	if m.ssa.pass_failed[index] {
+		return nil, false, "IR passes produced invalid IR"
+	}
+	if m.ssa.optimized[index] {
 		return
 	}
 	m.ssa.optimized[index] = true
@@ -91,6 +100,7 @@ ssa_function :: proc(m: ^Module_Builder, index: int) -> (fn: ^ir.Function, ok: b
 	m.ssa.eliminated += stats.dce_removed
 	m.ssa.blocks_gone += stats.blocks_removed
 	if !pass_ok {
+		m.ssa.pass_failed[index] = true
 		return nil, false, "IR passes produced invalid IR"
 	}
 	return
