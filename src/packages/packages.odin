@@ -2600,7 +2600,9 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 			break
 		}
 	}
-	install_lazy_rewrite(ctx, pkg_index, f, loc)
+	if lazy_bodies_enabled {
+		install_lazy_rewrite(ctx, pkg_index, f, loc)
+	}
 
 	for &pd in f.procs {
 		for &param in pd.params {
