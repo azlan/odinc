@@ -582,8 +582,8 @@ fixup_bare_poly_te :: proc(te: ^ast.Type_Expr, introduced: []string) {
 			}
 		}
 	}
-	fixup_bare_poly_te(te.elem, introduced)
-	fixup_bare_poly_te(te.key_elem, introduced)
+	if te.elem != nil { fixup_bare_poly_te(te.elem, introduced) }
+	if te.key_elem != nil { fixup_bare_poly_te(te.key_elem, introduced) }
 	fixup_bare_poly_te(te.array_index_type, introduced)
 	for ta in te.type_args {
 		fixup_bare_poly_te(ta, introduced)
@@ -2313,11 +2313,11 @@ fixup_location_stmt :: proc(stmt: ^ast.Stmt, file: ^source.File, procs: []ast.Pr
 	if stmt == nil {
 		return
 	}
-	fixup_location_expr(stmt.lhs, file, procs)
+	if stmt.lhs != nil { fixup_location_expr(stmt.lhs, file, procs) }
 	for le in stmt.lhs_list {
 		fixup_location_expr(le, file, procs)
 	}
-	fixup_location_expr(stmt.expr, file, procs)
+	if stmt.expr != nil { fixup_location_expr(stmt.expr, file, procs) }
 	for ee in stmt.exprs {
 		fixup_location_expr(ee, file, procs)
 	}
@@ -4992,8 +4992,8 @@ collect_type_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
 			append(names, te.bitset_underlying[1:])
 		}
 	}
-	collect_type_poly_names(te.elem, names)
-	collect_type_poly_names(te.key_elem, names)
+	if te.elem != nil { collect_type_poly_names(te.elem, names) }
+	if te.key_elem != nil { collect_type_poly_names(te.key_elem, names) }
 	for ta in te.type_args {
 		collect_type_poly_names(ta, names)
 	}
