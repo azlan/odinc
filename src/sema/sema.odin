@@ -14063,6 +14063,25 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 			}
 		}
 		if sv_subst, sv_subst_ok := types.lookup_string_subst(&c.program.types, e.name); sv_subst_ok {
+			pi_sub := find_proc(c.program, sv_subst)
+			if pi_sub < 0 {
+				// Fallback: try to resolve by base/suffixed name.
+				for _pi_scan in 0 ..< len(c.program.procs) {
+					pn_scan := c.program.procs[_pi_scan].name
+					if pn_scan == sv_subst || strings.has_suffix(pn_scan, fmt.aprintf("$%s", sv_subst)) || strings.has_suffix(pn_scan, fmt.aprintf("%%%s", sv_subst)) {
+						pi_sub = _pi_scan
+						break
+					}
+				}
+			}
+			if pi_sub >= 0 {
+				out := new_expr(c)
+				out.kind = .Proc_Value
+				out.pos = e.pos
+				out.callee = pi_sub
+				out.type = proc_type_id_for_checked_proc(&c.program.types, &c.program.procs[pi_sub])
+				return out
+			}
 			out := new_expr(c)
 			out.kind = .String_Literal
 			out.pos = e.pos
