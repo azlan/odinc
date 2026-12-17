@@ -3453,6 +3453,9 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 			skip_directives(p, file)
 			if peek_kind(p) == .RParen { break }
 			names := make([dynamic]lexer.Token, 0, 2)
+			if peek_kind(p) == .Dollar {
+				skip(p) // polymorphic asm parameter: `asm($K: i64)`
+			}
 			ntok, ntok_ok := expect(p, .Ident)
 			if !ntok_ok { delete(params); delete(names); return pd, false }
 			append(&names, ntok)
@@ -3490,6 +3493,9 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 			rets, rets_ok := parse_return_list_params(p, file)
 			if !rets_ok { return pd, false }
 			pd.returns = rets
+		} else if peek_kind(p) == .Bang {
+			// `-> !` marks a diverging asm procedure: no result value.
+			skip(p)
 		} else {
 			rt, rt_ok := parse_type_expr(p, file)
 			if !rt_ok { return pd, false }
@@ -3510,6 +3516,11 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 			if peek_kind(p) == .Hash {
 				skip(p)
 				if peek_kind(p) == .Ident { advance(p) }
+				if peek_kind(p) == .Percent {
+					// Register-named directive: `#clobber %rax`, `#preserve %rbx`.
+					skip(p)
+					if peek_kind(p) == .Ident { advance(p) }
+				}
 				if peek_kind(p) == .LParen {
 					depth := 0
 					for peek_kind(p) != .EOF {
@@ -5702,6 +5713,24 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		}
 		append(&p.nested_groups, pgd)
 		return new_stmt(p, .Block, tok.pos), true
+	}
+	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon && p.tokens[p.at + 2].kind == .Ident && text_of(file, p.tokens[p.at + 2]) == "asm" {
+		// Local asm procedure: `name :: asm(...) -> (...) [constraints] { ... }`.
+		nested_pd, nested_ok := parse_asm_decl(p, file)
+		if !nested_ok {
+			return nil, false
+		}
+		p.nested_counter += 1
+		orig_name := nested_pd.name
+		mangled_name := fmt.aprintf("__odinc_nested_%d_%s", p.nested_counter, orig_name)
+		nested_pd.name = mangled_name
+		nested_pd.parent_proc_name = p.cur_proc_name
+		append(&p.nested_procs, nested_pd)
+		s := new_stmt(p, .Var_Decl, nested_pd.pos)
+		s.name = orig_name
+		s.name_pos = nested_pd.name_pos
+		s.expr = make_ident_expr(p, mangled_name, nested_pd.pos)
+		return s, true
 	}
 	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon && (p.tokens[p.at + 2].kind == .Kw_Proc || (p.tokens[p.at + 2].kind == .Hash && directives_lead_to_proc(p, p.at + 2))) {
 		// Could be a nested proc-type alias (`Convert :: proc(...) -> T`
