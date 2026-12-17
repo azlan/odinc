@@ -50,6 +50,7 @@ sel_fail :: proc(s: ^Sel, reason: string) {
 select_function :: proc(m: ^Module_Builder, fn: ^ir.Function, mir: ^M_Function) -> (ok: bool, reason: string) {
 	s := Sel{m = m, fn = fn, mir = mir, tt = &m.program.types}
 	mir.tt = &m.program.types
+	mir.hidden_out = INVALID_VREG
 	// Block ids double as label ids: reserve them before any trampoline or
 	// select label is allocated, so the two id spaces cannot collide.
 	if u32(len(fn.blocks)) > mir.next_label {
@@ -69,11 +70,17 @@ select_function :: proc(m: ^Module_Builder, fn: ^ir.Function, mir: ^M_Function) 
 	sel_prepare(&s)
 
 	// Entry parameters are pre-defined values; give each one a vreg so the
-	// prologue can store incoming ABI locations into its slot.
+	// prologue can store incoming ABI locations into its slot. The hidden
+	// result-buffer pointer of a multi-return procedure is not part of the
+	// declared parameter ABI list.
 	for p in fn.params {
 		v := sel_vreg(&s, p)
 		if s.failed {
 			break
+		}
+		if fn.multi_out != ir.INVALID_VALUE && p == fn.multi_out {
+			mir.hidden_out = v
+			continue
 		}
 		append(&mir.params, v)
 	}
@@ -684,6 +691,12 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		return
 	}
 	callee_v := args[0]
+	// A multi-return call passes its hidden result buffer as args[1] (op = 1).
+	has_out := inst.op == 1
+	arg_base := 1
+	if has_out {
+		arg_base = 2
+	}
 	def := s.fn.values[int(callee_v)].inst
 	if def == max(u32) {
 		sel_fail(s, "indirect call")
@@ -704,11 +717,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		sel_fail(s, "call to unsupported procedure kind")
 		return
 	}
-	if len(callee.returns) > 1 {
+	if len(callee.returns) > 1 && !has_out {
 		sel_fail(s, "call with multiple results")
 		return
 	}
-	arg_count := len(args) - 1
+	arg_count := len(args) - arg_base
 	if arg_count != callee.param_count {
 		sel_fail(s, "call argument count mismatch")
 		return
@@ -720,9 +733,9 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	for i in 0 ..< arg_count {
 		arg_types[i] = callee.locals[i].type
 	}
-	layout := classify_arguments(s.tt, callee.return_type, false, arg_types, callee.has_context, false)
+	layout := classify_arguments(s.tt, callee.return_type, has_out, arg_types, callee.has_context, false)
 	defer delete(layout.locations)
-	if layout.uses_sret || layout.uses_multi_out {
+	if layout.uses_sret || (layout.uses_multi_out && !has_out) {
 		sel_fail(s, "call with hidden result pointer")
 		return
 	}
@@ -737,7 +750,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if loc.kind != .Stack {
 			continue
 		}
-		av := sel_vreg(s, args[i + 1])
+		av := sel_vreg(s, args[arg_base + i])
 		if s.failed {
 			return
 		}
@@ -765,7 +778,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if loc.kind != .Register {
 			continue
 		}
-		av := sel_vreg(s, args[i + 1])
+		av := sel_vreg(s, args[arg_base + i])
 		if s.failed {
 			return
 		}
@@ -790,6 +803,15 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 				m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_gp(ARG_REGS[loc.word_reg[w]]), a = m_vreg_word(av, w), par = par})
 			}
 		}
+	}
+	if has_out {
+		// Hidden result buffer, in the first argument register like the
+		// direct emitter's multi-return ABI.
+		out_v := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[0]), a = m_vreg_word(out_v, 0), par = par})
 	}
 	if layout.has_context {
 		m_emit(s.mir, M_Instr{op = .Mov, type = types.CONTEXT, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_imm(0), par = par})

@@ -129,6 +129,10 @@ M_Function :: struct {
 	insts:      [dynamic]M_Instr,
 	vregs:      [dynamic]VReg_Info,
 	params:     [dynamic]VReg, // vreg of each IR entry parameter, in order
+	// Hidden result-buffer pointer of a multi-return procedure (INVALID_VREG
+	// otherwise): it arrives in the first argument register and is not part
+	// of `params`.
+	hidden_out: VReg,
 	calls:      [dynamic]int,  // callee procedure indices, in program order
 	strings:    [dynamic][]u8, // string literal bytes, by Rodata_Addr index
 	next_label: u32,

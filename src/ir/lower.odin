@@ -104,6 +104,9 @@ Lowerer :: struct {
 	fn:         ^Function,
 	entry:      Block_ID,
 	local_addr: []Value_ID, // alloca per checked local (INVALID = none/unsupported)
+	// Hidden result-buffer pointer of a multi-return procedure (INVALID for
+	// the ordinary single-result ABI).
+	multi_out: Value_ID,
 	loops:      [dynamic]Loop_Target,
 	// Fallthrough target of the case body currently being lowered
 	// (INVALID_BLOCK outside a switch case).
@@ -147,14 +150,28 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	for &a in l.local_addr {
 		a = INVALID_VALUE
 	}
+	l.multi_out = INVALID_VALUE
 	if pd.is_foreign || pd.is_asm || pd.is_stub || pd.is_builtin_wrapper {
 		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
 	}
-	if len(pd.returns) > 1 {
-		return false, fmt.aprintf("multiple return values")
-	}
-	for r in pd.returns {
-		append(&fn.return_types, r.type)
+	multi := len(pd.returns) > 1
+	if multi {
+		// Multi-return procedures take their result buffer as a hidden first
+		// argument and return void.
+		for r in pd.returns {
+			cls := value_class(tt, r.type)
+			#partial switch cls {
+			case .Int, .Float, .Pair_Int, .Pair_Float:
+			case:
+				return false, fmt.aprintf("multi-return of unsupported type")
+			}
+		}
+		l.multi_out = add_param(&l.b, types.RAWPTR)
+		fn.multi_out = l.multi_out
+	} else {
+		for r in pd.returns {
+			append(&fn.return_types, r.type)
+		}
 	}
 
 	entry := create_block(&l.b)
@@ -286,6 +303,37 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 				store(&l.b, addr, zero_value(l, local_type))
 			}
+		} else if len(stmt.exprs) == 1 && is_multi_call_expr(l, stmt.exprs[0]) {
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_fail(l, "multi-return initialization with or-return")
+				return
+			}
+			buf := lower_multi_call(l, stmt.exprs[0])
+			if l.failed {
+				return
+			}
+			returns := l.program.procs[stmt.exprs[0].callee].returns
+			if len(stmt.locals) != len(returns) {
+				lower_fail(l, "multi-return initialization count mismatch")
+				return
+			}
+			cursor := 0
+			for index, i in stmt.locals {
+				ret_type := returns[i].type
+				off := multi_return_slot_offset(l.tt, ret_type, &cursor)
+				local_type := l.pd.locals[index].type
+				if local_type != ret_type {
+					lower_fail(l, "multi-return initialization type mismatch")
+					return
+				}
+				addr := local_slot(l, index)
+				if l.failed {
+					return
+				}
+				src := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, ret_type))
+				v := load(&l.b, src, ret_type)
+				store(&l.b, addr, v)
+			}
 		} else if len(stmt.exprs) == len(stmt.locals) {
 			for index, i in stmt.locals {
 				local_type := l.pd.locals[index].type
@@ -328,10 +376,6 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 
 	case .Multi_Assign:
-		if len(stmt.exprs) != len(stmt.lhs_list) {
-			lower_fail(l, "multi-return assignment")
-			return
-		}
 		// Evaluate target addresses once (left to right), then all right-hand
 		// values, then store - parallel-assignment semantics.
 		addrs := make([]Value_ID, len(stmt.lhs_list))
@@ -341,6 +385,38 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			if l.failed {
 				return
 			}
+		}
+		if len(stmt.exprs) == 1 && is_multi_call_expr(l, stmt.exprs[0]) {
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				lower_fail(l, "multi-return assignment with or-return")
+				return
+			}
+			buf := lower_multi_call(l, stmt.exprs[0])
+			if l.failed {
+				return
+			}
+			returns := l.program.procs[stmt.exprs[0].callee].returns
+			if len(addrs) != len(returns) {
+				lower_fail(l, "multi-return assignment count mismatch")
+				return
+			}
+			cursor := 0
+			for addr, i in addrs {
+				ret_type := returns[i].type
+				off := multi_return_slot_offset(l.tt, ret_type, &cursor)
+				if stmt.lhs_list[i].type != ret_type {
+					lower_fail(l, "multi-return assignment type mismatch")
+					return
+				}
+				src := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, ret_type))
+				v := load(&l.b, src, ret_type)
+				store(&l.b, addr, v)
+			}
+			return
+		}
+		if len(stmt.exprs) != len(stmt.lhs_list) {
+			lower_fail(l, "multi-return assignment")
+			return
 		}
 		vals := make([]Value_ID, len(stmt.exprs))
 		defer delete(vals)
@@ -355,7 +431,13 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 
 	case .Return:
-		if len(l.pd.returns) == 0 {
+		if l.multi_out != INVALID_VALUE {
+			lower_multi_return(l, stmt)
+			if !l.failed {
+				ret_void(&l.b)
+				l.terminated = true
+			}
+		} else if len(l.pd.returns) == 0 {
 			ret_void(&l.b)
 		} else {
 			ri := &l.pd.returns[0]
@@ -1267,6 +1349,136 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		ret_type = types.INVALID
 	}
 	return call(&l.b, callee_v, args, ret_type)
+}
+
+// is_multi_call_expr reports whether `e` is a direct call to a procedure with
+// more than one result (the only multi-return form the IR lowers).
+@(private)
+is_multi_call_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> bool {
+	if e.kind != .Call || e.callee < 0 || e.callee >= len(l.program.procs) {
+		return false
+	}
+	return len(l.program.procs[e.callee].returns) > 1
+}
+
+// lower_multi_call lowers a call with multiple results and returns the address
+// of its result buffer. The buffer slots follow multi_return_slot_offset, the
+// layout the direct emitter uses too.
+@(private)
+lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if l.failed {
+		return INVALID_VALUE
+	}
+	if e.callee < 0 || e.callee >= len(l.program.procs) {
+		lower_fail(l, "indirect multi-return call")
+		return INVALID_VALUE
+	}
+	callee := &l.program.procs[e.callee]
+	if callee.is_foreign {
+		lower_failf(l, "foreign call to '%s'", callee.name)
+		return INVALID_VALUE
+	}
+	if len(callee.returns) < 2 {
+		lower_fail(l, "multi-return call with fewer than two results")
+		return INVALID_VALUE
+	}
+	for r in callee.returns {
+		#partial switch value_class(l.tt, r.type) {
+		case .Int, .Float, .Pair_Int, .Pair_Float:
+		case:
+			lower_fail(l, "multi-return call with unsupported result type")
+			return INVALID_VALUE
+		}
+	}
+	args := make([]Value_ID, len(e.args))
+	defer delete(args)
+	for a, i in e.args {
+		if a.kind == .Spread || a.kind == .Variadic_Pack {
+			lower_fail(l, "variadic call argument")
+			return INVALID_VALUE
+		}
+		args[i] = lower_expr(l, a)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	param_types := make([]types.ID, callee.param_count)
+	defer delete(param_types)
+	for i in 0 ..< callee.param_count {
+		param_types[i] = callee.locals[i].type
+	}
+	ret_types := make([]types.ID, len(callee.returns))
+	defer delete(ret_types)
+	for r, i in callee.returns {
+		ret_types[i] = r.type
+	}
+	ptype := types.add_proc_type(l.tt, param_types, ret_types, callee.is_variadic, !callee.has_context)
+	callee_v := proc_addr(&l.b, ptype, e.callee)
+	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
+	call_multi(&l.b, callee_v, args, buf)
+	return buf
+}
+
+// lower_multi_return stores every result of `stmt` into the procedure's hidden
+// result buffer.
+@(private)
+lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	returns := l.pd.returns
+	if len(stmt.exprs) == 1 && is_multi_call_expr(l, stmt.exprs[0]) {
+		buf := lower_multi_call(l, stmt.exprs[0])
+		if l.failed {
+			return
+		}
+		cursor := 0
+		for r in returns {
+			off := multi_return_slot_offset(l.tt, r.type, &cursor)
+			src := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, r.type))
+			v := load(&l.b, src, r.type)
+			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
+			store(&l.b, dst, v)
+		}
+		return
+	}
+	if len(stmt.exprs) == 0 {
+		cursor := 0
+		for r in returns {
+			off := multi_return_slot_offset(l.tt, r.type, &cursor)
+			if r.local < 0 {
+				lower_fail(l, "missing return value")
+				return
+			}
+			addr := local_slot(l, r.local)
+			if l.failed {
+				return
+			}
+			v := load(&l.b, addr, r.type)
+			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
+			store(&l.b, dst, v)
+		}
+		return
+	}
+	if len(stmt.exprs) != len(returns) {
+		lower_fail(l, "multi-return expression count mismatch")
+		return
+	}
+	vals := make([]Value_ID, len(returns))
+	defer delete(vals)
+	for e, i in stmt.exprs {
+		vals[i] = lower_expr(l, e)
+		if l.failed {
+			return
+		}
+	}
+	cursor := 0
+	for r, i in returns {
+		off := multi_return_slot_offset(l.tt, r.type, &cursor)
+		if l.fn.values[int(vals[i])].type != r.type {
+			lower_fail(l, "multi-return value type mismatch")
+			return
+		}
+		dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
+		store(&l.b, dst, vals[i])
+	}
 }
 
 @(private)

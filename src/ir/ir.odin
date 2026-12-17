@@ -166,6 +166,10 @@ Block :: struct {
 Function :: struct {
 	name:     string,
 	params:   [dynamic]Value_ID, // entry parameters
+	// Hidden result-buffer pointer of a multi-return procedure: the first
+	// entry parameter, or INVALID_VALUE. Multi-return procedures return with
+	// a void Ret after storing each result into the buffer.
+	multi_out: Value_ID,
 	// Declared result types, parallel to Ret operands. May be empty when the
 	// function's returns are only known from its Ret instructions.
 	return_types: [dynamic]types.ID,
@@ -278,6 +282,7 @@ builder_init :: proc(b: ^Builder, tt: ^types.Table, fn: ^Function) {
 	b.tt = tt
 	b.fn = fn
 	b.current = INVALID_BLOCK
+	b.fn.multi_out = INVALID_VALUE
 }
 
 create_block :: proc(b: ^Builder) -> Block_ID {
@@ -485,6 +490,69 @@ call :: proc(b: ^Builder, callee: Value_ID, args: []Value_ID, ret_type: types.ID
 	copy(all[1:], args)
 	start, n := push_operands(b, all)
 	return append_inst(b, Inst{kind = .Call, type = ret_type, args_start = start, args_len = n})
+}
+
+// call_multi emits a Call to a procedure with multiple results. out_ptr is the
+// address of the result buffer: it is passed as the callee's hidden first
+// argument (op = 1 tells selection), and each result lives at its
+// multi_return_slot_offset. The instruction has no result; the caller loads
+// the slots it needs.
+call_multi :: proc(b: ^Builder, callee: Value_ID, args: []Value_ID, out_ptr: Value_ID) {
+	all := make([]Value_ID, len(args) + 2)
+	defer delete(all)
+	all[0] = callee
+	all[1] = out_ptr
+	copy(all[2:], args)
+	start, n := push_operands(b, all)
+	_ = append_inst(b, Inst{kind = .Call, op = 1, args_start = start, args_len = n})
+}
+
+// --- Multi-return result buffers ---
+
+// multi_return_slot_offset returns the offset of one result in the hidden
+// result buffer of a multi-return call and advances the cursor: each result
+// starts at an 8-byte aligned offset, string/slice slots occupy 16 bytes and
+// aggregates their exact size rounded up for slot spacing. The direct x86-64
+// emitter lays out the same buffer (it delegates here), so SSA and direct
+// procedures interoperate across a call boundary.
+multi_return_slot_offset :: proc(tt: ^types.Table, type_id: types.ID, cursor: ^int) -> int {
+	size := types.size_of(tt, type_id)
+	align := types.align_of(tt, type_id)
+	if align < 8 {
+		align = 8
+	}
+	cursor^ = (cursor^ + align - 1) / align * align
+	off := cursor^
+	step := (size + 7) / 8 * 8
+	if step < 8 {
+		step = 8
+	}
+	cursor^ = off + step
+	return off
+}
+
+// multi_return_buffer_size is the frame size of a multi-return result buffer
+// for the given result types.
+multi_return_buffer_size :: proc(tt: ^types.Table, return_types: []types.ID) -> int {
+	cursor := 0
+	for t in return_types {
+		multi_return_slot_offset(tt, t, &cursor)
+	}
+	return (cursor + 7) / 8 * 8
+}
+
+// alloca_raw reserves `size` addressable bytes (no Odin type of that size
+// exists for a heterogeneous result buffer). The result has type ^u8; slots
+// are addressed with field_ptr carrying their own pointer type.
+alloca_raw :: proc(b: ^Builder, size, align: int) -> Value_ID {
+	sz := max(size, 1)
+	al := max(align, 1)
+	return append_inst(b, Inst{
+		kind = .Alloca,
+		type = types.add_pointer(b.tt, types.U8),
+		size = i64(sz),
+		align = i64(al),
+	})
 }
 
 field_ptr :: proc(b: ^Builder, base: Value_ID, offset: int, ptr_type: types.ID) -> Value_ID {

@@ -1094,6 +1094,18 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 			intervals[int(p)].end = 0
 		}
 	}
+	// The hidden result-buffer pointer is an entry parameter too, moved out of
+	// the first argument register by the prologue.
+	if fn.hidden_out != INVALID_VREG && int(fn.hidden_out) < nv {
+		h := int(fn.hidden_out)
+		present[h] = true
+		if intervals[h].start > 0 {
+			intervals[h].start = 0
+		}
+		if intervals[h].end < 0 {
+			intervals[h].end = 0
+		}
+	}
 
 	// --- Loop extension ---
 	for bi := len(lv.blocks) - 1; bi >= 0; bi -= 1 {

@@ -438,6 +438,22 @@ main :: proc() -> int {
 }`,
 		11110 % 256,
 	},
+	{
+		"multi_return_int",
+		`package main
+divmod :: #force_no_inline proc(a, b: int) -> (int, int) {
+	return a / b, a % b
+}
+chain :: #force_no_inline proc(x: int) -> (int, int) {
+	return divmod(x, 7)
+}
+main :: proc() -> int {
+	q, r := divmod(100, 7)
+	a, b := chain(23)
+	return q + r*10 + a*2 + b*3
+}`,
+		46,
+	},
 }
 
 @(test)
@@ -505,16 +521,17 @@ main :: proc() -> int {
 			"foreign",
 		},
 		{
-			"multi_return",
+			"multi_return_aggregate",
 			`package main
-f :: proc() -> (int, int) {
-	return 1, 2
+S :: struct { x: int }
+f :: proc() -> (int, S) {
+	return 1, S{2}
 }
 main :: proc() -> int {
 	a, b := f()
-	return a + b
+	return a + b.x
 }`,
-			"multi-value",
+			"multi-return",
 		},
 	}
 
@@ -1064,6 +1081,24 @@ main :: proc() -> int {
 	if eqs(lit(), "hello") { r += 100 }
 	if eqs(ident("xy"), "hello") { r += 1000 }
 	return r % 251
+}`,
+	},
+	{
+		"multi_return_pair",
+		`package main
+split :: #force_no_inline proc(n: int) -> (string, int) {
+	if n > 5 {
+		return "big", n - 5
+	}
+	return "small", n
+}
+main :: proc() -> int {
+	s, k := split(9)
+	t, j := split(2)
+	r := k * 10 + j
+	if len(s) == 3 { r += 100 }
+	if len(t) == 5 { r += 1000 }
+	return r
 }`,
 	},
 }

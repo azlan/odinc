@@ -216,9 +216,11 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	for pi in 0 ..< pd.param_count {
 		param_types[pi] = pd.locals[pi].type
 	}
-	layout := classify_arguments(tt, pd.return_type, false, param_types, pd.has_context, false)
+	has_multi := mir.hidden_out != INVALID_VREG
+	layout := classify_arguments(tt, pd.return_type, has_multi, param_types, pd.has_context, false)
 	defer delete(layout.locations)
-	assert(!layout.uses_sret && !layout.uses_multi_out, "ssa: hidden result pointer in selected proc")
+	assert(!layout.uses_sret, "ssa: sret in selected proc")
+	assert(layout.uses_multi_out == has_multi, "ssa: hidden result pointer mismatch")
 
 	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
 		m_function_dump(&mir, "pre-alloc")
@@ -304,6 +306,10 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 					}
 				}
 			}
+		}
+		if has_multi {
+			slot := alloc.slots[int(mir.hidden_out)]
+			mov_m64_r64(e, .RBP, -slot, ARG_REGS[0])
 		}
 	} else {
 		emit_param_moves_linear(m, &mir, &alloc, layout, pd, tt)
@@ -444,6 +450,13 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 				append(&moves, M_Move{dst = loc_operand(vl, w), src = src, type_id = type_id})
 			}
 		}
+	}
+	// The hidden multi-return buffer pointer is an entry parameter too: it
+	// arrives in the first argument register and must move in the same
+	// parallel group as the declared parameters (their sources may sit in its
+	// destination register and vice versa).
+	if mir.hidden_out != INVALID_VREG {
+		append(&moves, M_Move{dst = loc_operand(alloc.locs[int(mir.hidden_out)]), src = m_gp(ARG_REGS[0]), type_id = types.RAWPTR})
 	}
 	resolved := resolve_moves(moves[:])
 	for mv in resolved {

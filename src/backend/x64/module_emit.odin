@@ -197,24 +197,12 @@ alloc_temp :: proc(p: ^Proc_Builder, size: int) -> int {
 	return p.frame_used
 }
 
-// Layout slots for the internal multi-return output buffer. Each result starts
-// at an 8-byte aligned offset; string/slice occupy 16 bytes and aggregates
-// occupy their exact byte size rounded up for slot spacing.
+// Layout slots for the internal multi-return output buffer. Shared with the
+// SSA lowering (ir.multi_return_slot_offset) so both backends agree on the
+// buffer layout across a call boundary.
 @(private)
 return_slot_offset :: proc(tt: ^types.Table, type_id: types.ID, cursor: ^int) -> int {
-	size := types.size_of(tt, type_id)
-	align := types.align_of(tt, type_id)
-	if align < 8 {
-		align = 8
-	}
-	cursor^ = align_up_int(cursor^, align)
-	off := cursor^
-	step := align_up_int(size, 8)
-	if step < 8 {
-		step = 8
-	}
-	cursor^ = off + step
-	return off
+	return ir.multi_return_slot_offset(tt, type_id, cursor)
 }
 
 @(private)
