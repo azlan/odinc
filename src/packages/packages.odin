@@ -1042,6 +1042,13 @@ scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dy
 	pos := 0
 	in_block := 0
 	in_raw := false
+	// Incremental positions of the next '/' and '`' at or after the current
+	// line. Maintained across lines so the per-line search is skipped for
+	// lines without them (amortized one memchr per occurrence, not per line).
+	next_slash := n
+	next_tick := n
+	if f := memchr(rawptr(base), '/', n); f != nil { next_slash = int(uintptr(f) - base) }
+	if f := memchr(rawptr(base), '`', n); f != nil { next_tick = int(uintptr(f) - base) }
 	for pos < n {
 		line_start := pos
 		nl := memchr(rawptr(base + uintptr(pos)), 10, n - pos)
@@ -1208,23 +1215,31 @@ scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dy
 				}
 			}
 		}
-		slash_found := memchr(rawptr(base + uintptr(line_start)), '/', llen)
-		tick_found := memchr(rawptr(base + uintptr(line_start)), '`', llen)
-		if slash_found == nil && tick_found == nil {
-			continue
+		for next_slash < line_start {
+			f := memchr(rawptr(base + uintptr(next_slash + 1)), '/', n - next_slash - 1)
+			next_slash = n
+			if f != nil { next_slash = int(uintptr(f) - base) }
+		}
+		for next_tick < line_start {
+			f := memchr(rawptr(base + uintptr(next_tick + 1)), '`', n - next_tick - 1)
+			next_tick = n
+			if f != nil { next_tick = int(uintptr(f) - base) }
 		}
 		// Start the state scan at the first special char; prefix bytes are
 		// ordinary code (no quotes/comments can start earlier than the
 		// first quote/slash/backtick, handled by seeding state below).
 		j := llen
-		if slash_found != nil {
-			j = int(uintptr(slash_found) - base) - line_start
+		if next_slash < line_end {
+			j = next_slash - line_start
 		}
-		if tick_found != nil {
-			tk_off := int(uintptr(tick_found) - base) - line_start
+		if next_tick < line_end {
+			tk_off := next_tick - line_start
 			if tk_off < j {
 				j = tk_off
 			}
+		}
+		if j == llen {
+			continue
 		}
 		in_dq := false
 		in_sq := false

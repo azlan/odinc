@@ -409,6 +409,16 @@ init_enum_member_maps :: proc(env: ^Const_Env) {
 }
 
 @(private)
+base_name_after_last_dollar :: proc(name: string) -> string {
+	for ci := len(name) - 1; ci >= 0; ci -= 1 {
+		if name[ci] == '$' {
+			return name[ci + 1:]
+		}
+	}
+	return name
+}
+
+@(private)
 mangled_orig_name :: proc(name: string) -> string {
 	for ci in 0 ..< len(name) {
 		if name[ci] == '$' {
@@ -28866,12 +28876,31 @@ types.add_alias(&program.types, cd.name, tid)
 	delete(c.proc_aliases)
 
 	sp("bodies", &t_sp, show_timings)
+	// Sets used by the unused-const validation below, so the per-entry checks
+	// are map lookups instead of linear scans over all generic types/groups.
+	generic_type_bases := make(map[string]bool, len(program.types.generic_structs) + len(program.types.generic_unions))
+	defer delete(generic_type_bases)
+	for &gu_ub in program.types.generic_unions {
+		generic_type_bases[base_name_after_last_dollar(gu_ub.name)] = true
+	}
+	for &gs_ub in program.types.generic_structs {
+		generic_type_bases[base_name_after_last_dollar(gs_ub.name)] = true
+	}
+	proc_group_bases := make(map[string]bool, len(proc_groups))
+	defer delete(proc_group_bases)
+	for &grp_ub in proc_groups {
+		proc_group_bases[base_name_after_last_dollar(grp_ub.name)] = true
+	}
 	// Ensure unused constant declarations are still validated.
 	for i in 0 ..< len(const_env.entries) {
 		if !const_entry_active(&const_env, i) {
 			continue
 		}
 		if const_env.entries[i].decl.is_poly_nested {
+			continue
+		}
+		// Already resolved (and thus validated) earlier: nothing left to do.
+		if const_env.entries[i].state == .Resolved {
 			continue
 		}
 		saved_nd := len(diags.items)
@@ -28896,11 +28925,8 @@ types.add_alias(&program.types, cd.name, tid)
 					is_group_alias = true
 					break
 				}
-				for &grp in proc_groups {
-					if grp.name == cur_alias || same_pkg_base_name(grp.name, cur_alias) {
-						is_group_alias = true
-						break
-					}
+				if proc_group_bases[base_name_after_last_dollar(cur_alias)] {
+					is_group_alias = true
 				}
 				if is_group_alias { break }
 				ci_alias := find_const(&const_env, cur_alias)
@@ -28916,16 +28942,9 @@ types.add_alias(&program.types, cd.name, tid)
 		// Generic type alias shims (e.g. re-exported Maybe($T)) are not
 		// value constants; do not validate them as such.
 		{
-			is_generic_type_alias := false
-			for &gu in program.types.generic_unions {
-				if same_base_name(gu.name, const_env.entries[i].decl.name) { is_generic_type_alias = true; break }
-				if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.name != "" && same_base_name(gu.name, const_env.entries[i].decl.expr.name) { is_generic_type_alias = true; break }
-			}
-			if !is_generic_type_alias {
-				for &gs in program.types.generic_structs {
-					if same_base_name(gs.name, const_env.entries[i].decl.name) { is_generic_type_alias = true; break }
-					if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.name != "" && same_base_name(gs.name, const_env.entries[i].decl.expr.name) { is_generic_type_alias = true; break }
-				}
+			is_generic_type_alias := generic_type_bases[base_name_after_last_dollar(const_env.entries[i].decl.name)]
+			if !is_generic_type_alias && const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.name != "" {
+				is_generic_type_alias = generic_type_bases[base_name_after_last_dollar(const_env.entries[i].decl.expr.name)]
 			}
 			if is_generic_type_alias { continue }
 		}
