@@ -73,6 +73,7 @@ find_interpreter :: proc() -> string {
 // check_file runs lexing, parsing, package loading, and semantic checking
 // without generating code or linking.
 check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
+	sema.set_test_mode(false)
 	t_all := time.tick_now()
 	defer if show_timings {
 		fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_all, time.tick_now())))
@@ -309,6 +310,7 @@ emit_and_link :: proc(program: ^checked.Program, show_timings: bool) -> (image: 
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
 compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true) -> bool {
+	sema.set_test_mode(test_mode)
 	t_total0 := time.tick_now()
 	ar := arena.make()
 	old_alloc := context.allocator

@@ -276,6 +276,7 @@ Proc :: struct {
 	// Parenthesized return list: `-> (a, b: int)`, `-> (int, string)`, etc.
 	// Legacy single `-> T` continues to populate return_type.
 	returns: []Param,
+	where_expr: ^Expr,
 	variadic: bool,
 	body: []^Stmt,
 	pos: int,

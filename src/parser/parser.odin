@@ -440,7 +440,7 @@ when_cond_parse_time_safe :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 		}
 		switch e.name {
 		case "ODIN_ARCH", "ODIN_OS", "ODIN_ENDIAN", "ODIN_NO_RTTI", "ODIN_PLATFORM_SUBTARGET", "ODIN_DEFAULT_CALLING_CONVENTION", "true", "false",
-			"ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_TEST", "__ODIN_INTERNAL_BY_REFERENCE":
+			"ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "__ODIN_INTERNAL_BY_REFERENCE":
 			return true
 		}
 		if p.const_ints != nil {
@@ -4289,15 +4289,28 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 }
 
 @(private)
-skip_where_clauses :: proc(p: ^Parser, file: ^source.File) {
+skip_where_clauses :: proc(p: ^Parser, file: ^source.File) -> ^ast.Expr {
 	saved_in_where := p.in_where_cond
 	p.in_where_cond = true
 	defer p.in_where_cond = saved_in_where
+	result: ^ast.Expr = nil
 	for peek(p).kind == .Ident && text_of(file, peek(p)) == "where" {
 		advance(p)
 		for {
-			if _, expr_ok := parse_condition(p, file); !expr_ok {
-				return
+			cond, expr_ok := parse_condition(p, file)
+			if !expr_ok {
+				return result
+			}
+			if result == nil {
+				result = cond
+			} else {
+				joined := alloc_expr(p)
+				joined.kind = .Binary
+				joined.binary_op = .LAnd
+				joined.pos = cond.pos
+				joined.left = result
+				joined.right = cond
+				result = joined
 			}
 			if peek(p).kind == .Comma {
 				advance(p)
@@ -4306,6 +4319,7 @@ skip_where_clauses :: proc(p: ^Parser, file: ^source.File) {
 			break
 		}
 	}
+	return result
 }
 
 @(private)
@@ -5200,7 +5214,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 	pd.poly_names = proc_poly_names_of(params[:], pd.returns, pd.return_type)[:]
 	fixup_bare_poly_params(params[:], pd.returns, pd.return_type, p.poly_scope[:])
 
-	skip_where_clauses(p, file)
+	pd.where_expr = skip_where_clauses(p, file)
 	skip_directives(p, file)
 	if p.pending_optional_ok {
 		pd.optional_ok = true

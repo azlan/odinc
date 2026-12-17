@@ -12655,6 +12655,25 @@ case .Complex_Construct:
 		case .Abs:
 			{
 				ak := types.kind_of(&p.m.program.types, expr.left.type)
+				if types.is_complex(&p.m.program.types, expr.left.type) {
+					ek_abs := types.kind_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.left.type)))
+					if ek_abs == .F64 {
+						movsd_xmm_m64(e, .XMM0, .RAX, 0)
+						movsd_xmm_m64(e, .XMM1, .RAX, 8)
+						mulsd_xmm_xmm(e, .XMM0, .XMM0)
+						mulsd_xmm_xmm(e, .XMM1, .XMM1)
+						addsd_xmm_xmm(e, .XMM0, .XMM1)
+						sqrtsd_xmm_xmm(e, .XMM0, .XMM0)
+					} else if ek_abs == .F32 {
+						movss_xmm_m32(e, .XMM0, .RAX, 0)
+						movss_xmm_m32(e, .XMM1, .RAX, 4)
+						mulss_xmm_xmm(e, .XMM0, .XMM0)
+						mulss_xmm_xmm(e, .XMM1, .XMM1)
+						addss_xmm_xmm(e, .XMM0, .XMM1)
+						sqrtss_xmm_xmm(e, .XMM0, .XMM0)
+					}
+					break
+				}
 				if ak == .F32 {
 					movd_r32_xmm(e, .RAX, .XMM0)
 					mov_r32_imm32(e, .RCX, 0x7fffffff)
@@ -13707,7 +13726,54 @@ emit_deinterleave_multi :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
 	return buf_di
 }
 
+@(private)
+emit_pop_safe_multi :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
+	e := &p.m.e
+	tt := &p.m.program.types
+	rets := make([dynamic]checked.Return_Info, 0, 2)
+	defer delete(rets)
+	append(&rets, checked.Return_Info{type = call.type, local = -1})
+	append(&rets, checked.Return_Info{type = types.BOOL, local = -1})
+	buf_size := return_buffer_size(tt, rets[:])
+	buf_off := alloc_temp(p, buf_size)
+	emit_zero_bytes_at_rbp(p, -i32(buf_off), buf_size)
+	cursor := 0
+	val_slot := return_slot_offset(tt, call.type, &cursor)
+	ok_slot := return_slot_offset(tt, types.BOOL, &cursor)
+	elem_size := types.size_of(tt, call.type)
+	emit_lvalue_addr(p, call.left)
+	len_off_ps: i32 = 8
+	is_fixed_ps := types.kind_of(tt, call.left.type) == .Dynamic && types.info_of(tt, call.left.type).is_fixed_cap
+	if is_fixed_ps {
+		len_off_ps = i32(types.fixed_cap_len_offset(tt, call.type, types.info_of(tt, call.left.type).array_len))
+	}
+	mov_r64_m64(e, .RDX, .RAX, len_off_ps)
+	test_r64_r64(e, .RDX, .RDX)
+	done_ps := new_label(p)
+	emit_jcc(p, .E, done_ps)
+	sub_r64_imm32(e, .RDX, 1)
+	mov_m64_r64(e, .RAX, len_off_ps, .RDX)
+	if !is_fixed_ps {
+		mov_r64_m64(e, .RCX, .RAX, 0)
+	} else {
+		mov_r64_r64(e, .RCX, .RAX)
+	}
+	mov_r64_imm64(e, .RAX, u64(elem_size))
+	imul_r64_r64(e, .RDX, .RAX)
+	add_r64_r64(e, .RCX, .RDX)
+	mov_r64_r64(e, .RAX, .RCX)
+	emit_load_at_rax(p, call.type)
+	emit_store_value_at_rbp(p, call.type, -i32(buf_off) + i32(val_slot))
+	mov_r64_imm64(e, .RAX, 1)
+	emit_store_value_at_rbp(p, types.BOOL, -i32(buf_off) + i32(ok_slot))
+	bind_label(p, done_ps)
+	return buf_off
+}
+
 emit_multi_call_or_assert :: proc(p: ^Proc_Builder, call: ^checked.Expr) -> int {
+	if call.kind == .Pop && call.or_index == 1 {
+		return emit_pop_safe_multi(p, call)
+	}
 	if call.kind == .Append {
 		e := &p.m.e
 		tt := &p.m.program.types
@@ -13909,6 +13975,9 @@ stmt_multi_call :: proc(p: ^Proc_Builder, exprs: []^checked.Expr) -> bool {
 		return true
 	}
 	if e.kind == .Append {
+		return true
+	}
+	if e.kind == .Pop && e.or_index == 1 {
 		return true
 	}
 	if e.kind != .Call {
@@ -14215,7 +14284,33 @@ emit_deep_eq_depth :: proc(p: ^Proc_Builder, type_id: types.ID, ltemp, rtemp, ne
 		cmp_r64_r64(e, .RAX, .RCX)
 		emit_jcc(p, .NE, ne_label)
 		return
-	case .Pointer, .Multi_Pointer, .Rawptr, .CString, .Procedure, .Typeid:
+	case .CString:
+		// C strings compare by content, not by address.
+		is_u16_cs := types.info_of(tt, base_tid).string_encoding == 1
+		mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
+		mov_r64_m64(e, .R8, .R8, 0)
+		mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
+		mov_r64_m64(e, .R9, .R9, 0)
+		cs_loop := new_label(p)
+		cs_done := new_label(p)
+		bind_label(p, cs_loop)
+		if is_u16_cs {
+			movzx_r64_m16(e, .RAX, .R8, 0)
+			movzx_r64_m16(e, .RCX, .R9, 0)
+		} else {
+			movzx_r32_m8(e, .RAX, .R8, 0)
+			movzx_r32_m8(e, .RCX, .R9, 0)
+		}
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(p, .NE, ne_label)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .E, cs_done)
+		add_r64_imm32(e, .R8, 2 if is_u16_cs else 1)
+		add_r64_imm32(e, .R9, 2 if is_u16_cs else 1)
+		emit_jmp(p, cs_loop)
+		bind_label(p, cs_done)
+		return
+	case .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .Typeid:
 		mov_r64_m64(e, .R8, .RBP, -i32(ltemp))
 		mov_r64_m64(e, .R9, .RBP, -i32(rtemp))
 		mov_r64_m64(e, .RAX, .R8, 0)

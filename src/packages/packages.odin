@@ -2056,6 +2056,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 		for &ret in pd.returns {
 			rewrite_type(ctx, pkg_index, ret.type_expr, loc)
 		}
+		rewrite_expr(ctx, pkg_index, pd.where_expr, loc)
 		for stmt in pd.body {
 			rewrite_stmt(ctx, pkg_index, stmt, loc)
 		}
@@ -2579,6 +2580,7 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 		for &ret in pd.returns {
 			if ret.type_expr != nil { rewrite_type(&tmp_ctx, 0, ret.type_expr, loc) }
 		}
+		if pd.where_expr != nil { incremental_rewrite_expr(&tmp_ctx, pd.where_expr, loc) }
 		for stmt in pd.body {
 			// Reuse rewrite_stmt by temporarily routing through it; it uses ctx.packages[0]
 			// and symbol_lookup, which reads the copied main package symbols.
