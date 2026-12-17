@@ -27684,9 +27684,11 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 
 	types.table_init(&program.types)
 	// Prechecked package interfaces: import them before any declaration is
-	// collected, so every later phase can reuse the existing types. A failed
-	// import leaves partial (valid) types behind and simply means fewer
-	// declarations are skipped; correctness never depends on it.
+	// collected, so every later phase can reuse the existing types. The import
+	// is all-or-nothing: every interface is first materialized into a scratch
+	// table, and only if all of them resolve is the real table touched. A
+	// failed import therefore leaves no partial types that a name lookup could
+	// mistake for a complete declaration; correctness never depends on it.
 	imported_enums: [dynamic]types.Interface_Enum
 	defer {
 		for &e in imported_enums {
@@ -27701,8 +27703,25 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			append(&pkg_order, pkg)
 		}
 		slice.sort(pkg_order[:])
+		probe: types.Table
+		types.table_init(&probe)
+		probe_enums: [dynamic]types.Interface_Enum
+		all_ok := true
 		for pkg in pkg_order {
-			_ = types.interface_import(&program.types, interfaces.by_package[pkg], &imported_enums)
+			if types.interface_import(&probe, interfaces.by_package[pkg], &probe_enums) != .None {
+				all_ok = false
+				break
+			}
+		}
+		types.table_destroy(&probe)
+		for &e in probe_enums {
+			types.interface_enum_destroy(&e)
+		}
+		delete(probe_enums)
+		if all_ok {
+			for pkg in pkg_order {
+				_ = types.interface_import(&program.types, interfaces.by_package[pkg], &imported_enums)
+			}
 		}
 	}
 	t_sem0 := time.tick_now()
