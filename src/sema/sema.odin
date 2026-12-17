@@ -20452,7 +20452,14 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			callee_index = -1
 		}
 		if group_members != nil && len(group_members) > 0 && callee_index < 0 && group_members[0] >= 0 {
-			callee_index = group_members[0]
+			// Prefer a real member: an interface specialization must only win
+			// by exact matching below, never by being first in the group.
+			for m_seed in group_members {
+				if m_seed >= 0 && !c.program.inst_procs[m_seed] {
+					callee_index = m_seed
+					break
+				}
+			}
 		}
 		if !spread_member_fixed && !generic_resolved && (group_members != nil || (callee_index >= 0 && count_procs_named(c.program, e.name) > 1)) {
 			// Overload resolution: score candidates against checked arguments.
@@ -20498,7 +20505,7 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			if !args_ok && group_members != nil {
 				best_fb_score := -1
 				for mi_fb in group_members {
-					if mi_fb < 0 { continue }
+					if mi_fb < 0 || c.program.inst_procs[mi_fb] { continue }
 					cand_fb := &c.program.procs[mi_fb]
 					req_fb := 0
 					for pi_fb in 0 ..< cand_fb.param_count {
@@ -20704,6 +20711,15 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 						sc = 0
 					}
 					if sc < 0 {
+						ok_cand = false
+						break
+					}
+					if c.program.inst_procs[ci] && sc != 0 {
+						// A stored interface specialization may only be
+						// selected by an exact match: implicit conversions
+						// could pick a different specialization than the full
+						// generic inference would, so they fall back to the
+						// AST retry instead.
 						ok_cand = false
 						break
 					}
@@ -28055,7 +28071,6 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		}
 		slice.sort(pkg_order[:])
 		t_if0 := time.tick_now()
-		iface_apd = make([]bool, len(file.procs))
 		real_index: map[string]types.ID
 		defer {
 			for k_ri in real_index {
@@ -28107,6 +28122,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		// parsed: no source, no body, all checked state from the interface.
 		if iface_active {
 			synthesize_interface_ast(file, &program.types, iface_procs, iface_globals, iface_consts, interfaces.skipped)
+			// Shells for skipped declarations were appended to file.procs;
+			// size the per-declaration marker after them.
+			iface_apd = make([]bool, len(file.procs))
 		}
 		if show_timings {
 			fmt.eprintfln("timings:   interface import %.1f ms%s", time.duration_milliseconds(time.tick_diff(t_if0, time.tick_now())), " (abandoned)" if !iface_active else "")
@@ -29344,6 +29362,21 @@ types.add_alias(&program.types, cd.name, tid)
 	if reachable_only {
 		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil)
 		defer delete(ast_needed)
+		// Interface-only packages are materialized completely: the interface
+		// contains exactly the declarations the producing check materialized,
+		// and the reach pass cannot see calls that only exist inside a pruned
+		// package's body graph (nor calls to stored generic specializations,
+		// which are reached by signature, never by their mangled name).
+		// Bodies of interface-backed declarations are never checked.
+		for &apd, i in file.procs {
+			p := types.package_index_of_name(apd.name)
+			if p <= 0 || interfaces == nil || !interfaces.skipped[p] {
+				continue
+			}
+			if _, is_iface := iface_procs[apd.name]; is_iface {
+				ast_needed[i] = true
+			}
+		}
 	}
 	sp("ast_reach", &t_sp, show_timings)
 	// Presize the by-name proc indexes now that the total is known: they are
@@ -30192,6 +30225,60 @@ types.add_alias(&program.types, cd.name, tid)
 			delete(ginfo.members)
 		}
 	}
+	// Generic specializations of interface-only packages: with no template AST
+	// there is nothing to infer bounds from, so each stored specialization
+	// joins a synthetic procedure group under the template's call name. The
+	// existing overload resolution then matches a call's checked argument types
+	// against the stored signatures; a call with no exact match stays an error
+	// and the driver retries the check with every package parsed.
+	if iface_active && interfaces != nil && len(interfaces.skipped) > 0 {
+		for &d in imported_decls {
+			for &inst in d.insts {
+				p := types.package_index_of_name(inst.template)
+				if p < 0 || !interfaces.skipped[p] {
+					continue
+				}
+				pi := find_proc(&program, inst.signature.name)
+				if pi < 0 {
+					// The specialization's procedure was not materialized from
+					// the declaration payload: the interface is incomplete.
+					interfaces.incomplete = true
+					continue
+				}
+				if program.inst_procs == nil {
+					program.inst_procs = make(map[int]bool)
+				}
+				program.inst_procs[pi] = true
+				if program.inst_keys == nil {
+					program.inst_keys = make(map[int]string)
+				}
+				if _, exists := program.inst_keys[pi]; !exists {
+					program.inst_keys[pi] = strings.clone(inst.key)
+				}
+				gi := -1
+				for &g, gidx in proc_groups {
+					if g.name == inst.template {
+						gi = gidx
+						break
+					}
+				}
+				if gi < 0 {
+					append(&proc_groups, Proc_Group_Info{name = inst.template})
+					gi = len(proc_groups) - 1
+				}
+				dup := false
+				for m in proc_groups[gi].members {
+					if m == pi {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					append(&proc_groups[gi].members, pi)
+				}
+			}
+		}
+	}
 	reach: Reach_State
 	reach.prog = &program
 	reach.needed = make([]bool, len(file.procs))
@@ -30583,7 +30670,8 @@ types.add_alias(&program.types, cd.name, tid)
 	// when interfaces are in play; the default pipeline pays nothing).
 	if iface_active {
 		interface_capture_const_values(&program, &const_env)
-		program.iface_skippable = interface_skippable_packages(file, &program, iface_procs, iface_globals, iface_consts, templates[:], proc_groups[:])
+		interface_capture_instantiations(&program, templates[:], instantiations[:])
+		program.iface_skippable = interface_skippable_packages(file, &program, iface_procs, iface_globals, iface_consts, templates[:], proc_groups[:], program.inst_covered)
 	}
 
 	if c.template_index != nil { delete(c.template_index) }

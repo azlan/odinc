@@ -243,6 +243,17 @@ Program :: struct {
 	// later process (indexed by flattened package index). Filled only when the
 	// interface cache is enabled; nil otherwise.
 	iface_skippable: map[int]bool,
+	// Generic instantiation identity, filled only when the interface cache is
+	// enabled: checked-proc index -> canonical instantiation key and the
+	// template name the specialization belongs to.
+	inst_keys:      map[int]string,
+	inst_templates: map[int]string,
+	// Checked-proc indices that were materialized from an imported interface
+	// instantiation record (their bodies were checked in another process).
+	inst_procs:     map[int]bool,
+	// Package index -> every specialization of that package's generic
+	// templates was captured (false when one had to be skipped).
+	inst_covered:   map[int]bool,
 }
 
 destroy_procedure :: proc(p: ^Procedure) {
@@ -313,6 +324,21 @@ destroy_program :: proc(program: ^Program) {
 	delete(program.const_value_bytes)
 	if program.iface_skippable != nil {
 		delete(program.iface_skippable)
+	}
+	if program.inst_keys != nil {
+		for _, k in program.inst_keys {
+			delete(k)
+		}
+		delete(program.inst_keys)
+	}
+	if program.inst_templates != nil {
+		delete(program.inst_templates)
+	}
+	if program.inst_procs != nil {
+		delete(program.inst_procs)
+	}
+	if program.inst_covered != nil {
+		delete(program.inst_covered)
 	}
 	types.table_destroy(&program.types)
 	program^ = Program{}

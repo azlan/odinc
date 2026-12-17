@@ -47,6 +47,51 @@ decl_name_in_pkg :: proc(name: string, pkg: int) -> bool {
 	return origin < 0 || origin == pkg
 }
 
+// interface_proc_from_checked converts one checked procedure signature to
+// its interface record. The name and local names are borrowed from the checked
+// program; the caller owns the local/return slices.
+interface_proc_from_checked :: proc(cp: ^checked.Procedure) -> types.Interface_Proc {
+	p: types.Interface_Proc
+	p.name = cp.name
+	p.is_variadic = cp.is_variadic
+	p.is_foreign = cp.is_foreign
+	p.is_never = cp.is_never
+	p.optional_ok = cp.optional_ok
+	p.is_stub = cp.is_stub
+	p.is_builtin_wrapper = cp.is_builtin_wrapper
+	p.is_init = cp.is_init
+	p.is_fini = cp.is_fini
+	p.is_asm = cp.is_asm
+	p.no_bounds_check = cp.no_bounds_check
+	p.has_context = cp.has_context
+	p.context_local = cp.context_local
+	p.variadic_index = cp.variadic_index
+	p.variadic_elem = cp.variadic_elem
+	p.return_type = cp.return_type
+	p.param_count = cp.param_count
+	p.body_local_base = cp.body_local_base
+	p.deferred_kind = u8(cp.deferred_kind)
+	p.deferred_name = cp.deferred_name
+	p.foreign_link_name = cp.foreign_link_name
+	locals := make([]types.Interface_Local, len(cp.locals))
+	for l, i in cp.locals {
+		locals[i] = types.Interface_Local{name = l.name, type = l.type, any_int = l.any_int, is_ref = l.is_ref}
+	}
+	p.locals = locals
+	returns := make([]types.Interface_Return, len(cp.returns))
+	for r, i in cp.returns {
+		returns[i] = types.Interface_Return{type = r.type, name = r.name, local = r.local}
+	}
+	p.returns = returns
+	return p
+}
+
+@(private)
+Keyed_Proc :: struct {
+	key:   string,
+	index: int,
+}
+
 // interface_decls_capture builds one package's declaration payload from a
 // checked program. keep is the type selection of the same interface, used to
 // decide which anon-struct shapes are worth carrying.
@@ -60,39 +105,43 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 			// Register maps are body state; leave asm procs to the AST path.
 			continue
 		}
-		p: types.Interface_Proc
-		p.name = cp.name
-		p.is_variadic = cp.is_variadic
-		p.is_foreign = cp.is_foreign
-		p.is_never = cp.is_never
-		p.optional_ok = cp.optional_ok
-		p.is_stub = cp.is_stub
-		p.is_builtin_wrapper = cp.is_builtin_wrapper
-		p.is_init = cp.is_init
-		p.is_fini = cp.is_fini
-		p.is_asm = cp.is_asm
-		p.no_bounds_check = cp.no_bounds_check
-		p.has_context = cp.has_context
-		p.context_local = cp.context_local
-		p.variadic_index = cp.variadic_index
-		p.variadic_elem = cp.variadic_elem
-		p.return_type = cp.return_type
-		p.param_count = cp.param_count
-		p.body_local_base = cp.body_local_base
-		p.deferred_kind = u8(cp.deferred_kind)
-		p.deferred_name = cp.deferred_name
-		p.foreign_link_name = cp.foreign_link_name
-		locals := make([]types.Interface_Local, len(cp.locals))
-		for l, i in cp.locals {
-			locals[i] = types.Interface_Local{name = l.name, type = l.type, any_int = l.any_int, is_ref = l.is_ref}
+		append(&d.procs, interface_proc_from_checked(&cp))
+	}
+
+	// Generic specializations: the interface carries the checked signature of
+	// every instantiation whose template belongs to this package, keyed by the
+	// portable instantiation key. The template AST itself is not carried.
+	keyed := make([dynamic]Keyed_Proc, 0, len(program.inst_keys))
+	defer delete(keyed)
+	for proc_index, key in program.inst_keys {
+		if proc_index < 0 || proc_index >= len(program.procs) {
+			continue
 		}
-		p.locals = locals
-		returns := make([]types.Interface_Return, len(cp.returns))
-		for r, i in cp.returns {
-			returns[i] = types.Interface_Return{type = r.type, name = r.name, local = r.local}
+		if types.package_index_of_name(program.procs[proc_index].name) != pkg {
+			continue
 		}
-		p.returns = returns
-		append(&d.procs, p)
+		append(&keyed, Keyed_Proc{key = key, index = proc_index})
+	}
+	slice.sort_by(keyed[:], proc(a, b: Keyed_Proc) -> bool {
+		if a.key != b.key {
+			return a.key < b.key
+		}
+		return a.index < b.index
+	})
+	for kp in keyed {
+		tmpl := program.inst_templates[kp.index]
+		if tmpl == "" {
+			// A specialization imported from another interface (materialized
+			// in this run, not created by it): its template identity is not
+			// owned here, and the stored interface already has the record.
+			continue
+		}
+		cp := &program.procs[kp.index]
+		append(&d.insts, types.Interface_Inst{
+			key      = kp.key,
+			template = tmpl,
+			signature = interface_proc_from_checked(cp),
+		})
 	}
 
 	for &g in program.globals {
@@ -195,6 +244,16 @@ interface_decls_type_roots :: proc(d: ^types.Interface_Decls) -> [dynamic]types.
 	}
 	for s in d.shapes {
 		append_root(&roots, s.id)
+	}
+	for &inst in d.insts {
+		for l in inst.signature.locals {
+			append_root(&roots, l.type)
+		}
+		for r in inst.signature.returns {
+			append_root(&roots, r.type)
+		}
+		append_root(&roots, inst.signature.variadic_elem)
+		append_root(&roots, inst.signature.return_type)
 	}
 	return roots
 }
@@ -377,7 +436,75 @@ interface_capture_const_values :: proc(program: ^checked.Program, env: ^Const_En
 	}
 }
 
-// synthesize_interface_ast appends declaration shells for packages whose AST
+// interface_capture_instantiations records the portable identity of every
+// generic specialization on the program. Filled only when the interface cache
+// is enabled, next to the constant values. A specialization whose bounds have
+// no portable key marks its package as not covered, so the skippability gate
+// keeps that package on the AST path.
+interface_capture_instantiations :: proc(program: ^checked.Program, templates: []Generic_Template, insts: []Instantiation) {
+	if program.inst_keys == nil {
+		program.inst_keys = make(map[int]string)
+	}
+	if program.inst_templates == nil {
+		program.inst_templates = make(map[int]string)
+	}
+	if program.inst_covered == nil {
+		program.inst_covered = make(map[int]bool)
+	}
+	for &tmpl in templates {
+		if p := types.package_index_of_name(tmpl.decl.name); p >= 0 {
+			program.inst_covered[p] = true
+		}
+	}
+	seen_keys := make(map[string]bool, len(insts))
+	defer delete(seen_keys)
+	for &ins in insts {
+		if ins.template < 0 || ins.template >= len(templates) {
+			continue
+		}
+		tmpl_name := templates[ins.template].decl.name
+		p := types.package_index_of_name(tmpl_name)
+		if p >= 0 {
+			if _, exists := program.inst_covered[p]; !exists {
+				program.inst_covered[p] = true
+			}
+		}
+		// Declaration identity: the ordinal among same-named templates. The
+		// template array order is file order (deterministic per package), and
+		// mangled names already carry the package, so this survives a process.
+		ordinal := 0
+		for &t2, i2 in templates {
+			if i2 >= ins.template {
+				break
+			}
+			if t2.decl.name == tmpl_name {
+				ordinal += 1
+			}
+		}
+		ints := make([]types.Instantiation_Int_Bound, len(ins.int_bounds))
+		for ib, i in ins.int_bounds {
+			ints[i] = types.Instantiation_Int_Bound{name = ib.name, value = i64(ib.value)}
+		}
+		strs := make([]types.Instantiation_String_Bound, len(ins.string_bounds))
+		for sb, i in ins.string_bounds {
+			strs[i] = types.Instantiation_String_Bound{name = sb.name, value = sb.value}
+		}
+		key, ok := types.instantiation_key(&program.types, tmpl_name, ordinal, ins.bounds, ints, strs)
+		delete(ints)
+		delete(strs)
+		if !ok || ins.proc_index < 0 || ins.proc_index >= len(program.procs) || seen_keys[key] {
+			delete(key)
+			if !ok && p >= 0 {
+				program.inst_covered[p] = false
+			}
+			continue
+		}
+		seen_keys[key] = true
+		program.inst_keys[ins.proc_index] = key
+		program.inst_templates[ins.proc_index] = tmpl_name
+	}
+}
+
 // was not parsed. The shells carry only what the checker's interface skip
 // paths consume (names, parameter counts, flags); their types, signatures and
 // values come from the imported interface payload exactly as they do for a
@@ -481,7 +608,10 @@ synthesize_interface_ast :: proc(
 // their interface alone in a later process: every declaration the checker
 // would have built from their AST must be reconstructible from the interface
 // payload (or from an alias it carries), and nothing may require AST-backed
-// state (generic templates, proc groups, default parameter expressions).
+// state (proc groups, default parameter expressions). Generic procedures are
+// allowed when their instantiated specializations were all captured: the
+// interface carries the checked specialization per canonical instantiation
+// key, and a call that cannot be matched falls back to the AST retry.
 // Packages that fail simply keep being parsed; the interface still helps them
 // through the per-declaration skip path.
 interface_skippable_packages :: proc(
@@ -492,6 +622,7 @@ interface_skippable_packages :: proc(
 	consts: map[string]types.Interface_Const_Value,
 	templates: []Generic_Template,
 	proc_groups: []Proc_Group_Info,
+	inst_covered: map[int]bool,
 ) -> map[int]bool {
 	out := make(map[int]bool)
 	for &apd in file.procs {
@@ -517,7 +648,12 @@ interface_skippable_packages :: proc(
 	}
 
 	for &t in templates {
-		reject(&out, types.package_index_of_name(t.decl.name))
+		p := types.package_index_of_name(t.decl.name)
+		// A template is representable when every specialization it produced
+		// was captured into the interface's instantiation payload.
+		if !inst_covered[p] {
+			reject(&out, p)
+		}
 	}
 	for &g in proc_groups {
 		reject(&out, types.package_index_of_name(g.name))
@@ -528,7 +664,9 @@ interface_skippable_packages :: proc(
 			continue
 		}
 		if len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0 {
-			reject(&out, p)
+			if !inst_covered[p] {
+				reject(&out, p)
+			}
 		}
 		if len(apd.asm_ins) > 0 || len(apd.asm_outs) > 0 {
 			reject(&out, p)
@@ -587,6 +725,7 @@ interface_skippable_packages :: proc(
 			kept[p] = true
 		}
 	}
+
 	delete(out)
 	return kept
 }
