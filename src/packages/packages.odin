@@ -172,6 +172,26 @@ Loaded :: struct {
 	texts: [dynamic][]u8,
 	// Fingerprint of the imported file graph only (excluding seed/main text).
 	imports_fp: Fingerprint,
+	// Per-package identity for the package interface store: resolved path,
+	// content fingerprint and direct imports (indices into this list), in
+	// discovery order (index 0 is the main package).
+	packages: [dynamic]Loaded_Package,
+}
+
+Loaded_Package :: struct {
+	// Owned copy of the resolved package path.
+	path: string,
+	fp:   Fingerprint,
+	deps: [dynamic]int,
+}
+
+destroy_loaded_packages :: proc(l: ^Loaded) {
+	for &p in l.packages {
+		delete(p.path)
+		delete(p.deps)
+	}
+	delete(l.packages)
+	l.packages = nil
 }
 
 @(private)
@@ -215,6 +235,9 @@ Package :: struct {
 	value_names:       map[string]bool,
 	import_parent_loc: ^File_Loc,
 	import_parent_pos: int,
+	// Content fingerprint of this package's files (path + included flag +
+	// bytes), accumulated while they are read.
+	fp: Fingerprint,
 	is_stdlib: bool,
 }
 
@@ -269,6 +292,7 @@ destroy_loaded :: proc(l: ^Loaded) {
 		delete(bytes)
 	}
 	delete(l.texts)
+	destroy_loaded_packages(l)
 }
 
 // Mutates main_file in place: recursively loads imports, flattens all imported
@@ -447,7 +471,45 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	if rewrite_out != nil {
 		capture_rewriting_context(&ctx, rewrite_out)
 	}
+	capture_loaded_packages(&ctx)
 	return loaded, true
+}
+
+// capture_loaded_packages records the per-package identity used by the
+// package interface store: resolved path, content fingerprint and direct
+// imports. Only needed when fingerprinting was requested.
+@(private)
+capture_loaded_packages :: proc(ctx: ^Load_Context) {
+	if ctx.loaded == nil || !ctx.do_fingerprint {
+		return
+	}
+	out := make([dynamic]Loaded_Package, len(ctx.packages))
+	for i in 0 ..< len(ctx.packages) {
+		pkg := &ctx.packages[i]
+		lp := &out[i]
+		lp.path = strings.clone(pkg.path, context.allocator)
+		lp.fp = pkg.fp
+		deps := make([dynamic]int, 0, 8)
+		seen := make(map[int]bool)
+		for _, target in pkg.aliases {
+			if target > 0 && target < len(ctx.packages) && !seen[target] {
+				seen[target] = true
+				append(&deps, target)
+			}
+		}
+		for fa in pkg.file_aliases {
+			for _, target in fa {
+				if target > 0 && target < len(ctx.packages) && !seen[target] {
+					seen[target] = true
+					append(&deps, target)
+				}
+			}
+		}
+		delete(seen)
+		slice.sort(deps[:])
+		lp.deps = deps
+	}
+	ctx.loaded.packages = out
 }
 
 @(private)
@@ -1417,6 +1479,9 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 			flag[0] = 1 if pf.included else 0
 			fingerprint_add_bytes(&ctx.fingerprint, flag[:])
 			fingerprint_add_bytes(&ctx.fingerprint, data)
+			fingerprint_add_string(&ctx.packages[idx].fp, loc.path)
+			fingerprint_add_bytes(&ctx.packages[idx].fp, flag[:])
+			fingerprint_add_bytes(&ctx.packages[idx].fp, data)
 		}
 		append(&ctx.packages[idx].pending, pf)
 	}
