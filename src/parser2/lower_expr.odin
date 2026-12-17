@@ -26,12 +26,30 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		e.type_expr = lower_type(l, n)
 		return e
 	}
+	// Kinds lowered by a dedicated routine return their own node: dispatch
+	// them before allocating the generic one so no expression node is wasted.
+	#partial switch n.kind {
+	case .Bad_Expr:
+		return nil
+	case .Unary_Expr:
+		return lower_unary(l, n)
+	case .Binary_Expr:
+		return lower_binary(l, n)
+	case .Call_Expr:
+		return lower_call(l, n, false)
+	case .Selector_Call_Expr:
+		return lower_arrow_call(l, n)
+	case .Compound_Lit:
+		return lower_compound_lit(l, n)
+	case .Proc_Lit:
+		return lower_proc_literal_expr(l, n)
+	case .Basic_Directive:
+		return lower_basic_directive(l, n, nil)
+	}
 	e := new_expr_node(l)
 	e.pos = n.begin
 
 	#partial switch n.kind {
-	case .Bad_Expr:
-		return nil
 
 	case .Ident:
 		// parser2 has no true/false/nil keywords: the official tokenizer keeps
@@ -74,12 +92,6 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		e.kind = .Ident
 		e.name = "_"
 
-	case .Unary_Expr:
-		return lower_unary(l, n)
-
-	case .Binary_Expr:
-		return lower_binary(l, n)
-
 	case .Ternary_If_Expr:
 		e.kind = .Ternary
 		e.left = lower_expr(l, n.a)
@@ -91,12 +103,6 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		e.left = lower_expr(l, n.a)
 		e.right = lower_expr(l, n.b)
 		e.low = lower_expr(l, n.c)
-
-	case .Call_Expr:
-		return lower_call(l, n, false)
-
-	case .Selector_Call_Expr:
-		return lower_arrow_call(l, n)
 
 	case .Selector_Expr:
 		e.kind = .Field
@@ -200,22 +206,13 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 			e.args[0] = operand
 		}
 
-	case .Compound_Lit:
-		return lower_compound_lit(l, n)
-
 	case .Ellipsis:
 		e.kind = .Spread
 		e.left = lower_expr(l, n.a)
 
-	case .Proc_Lit:
-		return lower_proc_literal_expr(l, n)
-
 	case .Proc_Group:
 		e.kind = .Ident
 		e.name = "_"
-
-	case .Basic_Directive:
-		return lower_basic_directive(l, n, nil)
 
 	case:
 		// Types and other type-shaped nodes used as values.
