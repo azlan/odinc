@@ -271,13 +271,17 @@ test_loop_carried_value_never_splits_inside_loop :: proc(t: ^testing.T) {
 test_split_point_loop_rule :: proc(t: ^testing.T) {
 	loops := []Ra_Loop{{header = 10, latch_end = 40}}
 	spanning := Ra_Seg{start = 4, end = 50}
-	testing.expect(t, ra_split_unsafe(&spanning, 20, loops), "split inside a spanned loop accepted")
-	testing.expect(t, ra_split_unsafe(&spanning, 40, loops), "split at the latch accepted")
-	testing.expect(t, !ra_split_unsafe(&spanning, 10, loops), "split at the loop header rejected")
-	testing.expect(t, !ra_split_unsafe(&spanning, 8, loops), "split before the loop rejected")
-	testing.expect(t, !ra_split_unsafe(&spanning, 41, loops), "split after the loop rejected")
+	testing.expect(t, ra_split_unsafe(spanning.start, 20, loops), "split inside a spanned loop accepted")
+	testing.expect(t, ra_split_unsafe(spanning.start, 40, loops), "split at the latch accepted")
+	testing.expect(t, !ra_split_unsafe(spanning.start, 10, loops), "split at the loop header rejected")
+	testing.expect(t, !ra_split_unsafe(spanning.start, 8, loops), "split before the loop rejected")
+	testing.expect(t, !ra_split_unsafe(spanning.start, 41, loops), "split after the loop rejected")
 	inside := Ra_Seg{start = 15, end = 50}
-	testing.expect(t, !ra_split_unsafe(&inside, 20, loops), "split of a loop-local value rejected")
+	testing.expect(t, !ra_split_unsafe(inside.start, 20, loops), "split of a loop-local value rejected")
+	// A split tail that starts at a use inside the loop still belongs to a
+	// loop-carried value: its interval starts at the header or before.
+	tail := Ra_Seg{start = 20, end = 50}
+	testing.expect(t, ra_split_unsafe(spanning.start, 30, loops), "split of a loop-carried tail accepted")
 }
 
 // A constant used once is rematerialized as an immediate instead of taking a

@@ -1329,7 +1329,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 					victim = ai
 				}
 			}
-			if victim >= 0 && segs[victim].start < segs[si].start && !ra_split_unsafe(&segs[victim], segs[si].start, lv.loops[:]) {
+			if victim >= 0 && segs[victim].start < segs[si].start && !ra_split_unsafe(intervals[segs[victim].vreg].start, segs[si].start, lv.loops[:]) {
 				ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], &clobbers, victim, segs[si].start, allow_split)
 				ra_release(segs[victim].loc, &gp_used, &xmm_used)
 				ra_active_remove(&active, victim)
@@ -1414,15 +1414,21 @@ ra_seg_seek :: proc(segs: []Ra_Seg, head: int, pos: int, inclusive_end := false)
 	return -1
 }
 
-// ra_split_unsafe reports whether splitting `seg` at position `p` would break
-// the back edge. A value live at a loop header keeps flowing around the loop:
-// after the back edge the next iteration reads positions before `p`, which
-// would map to the head's (clobbered) register. Splits at or before the header,
-// or after the latch, are safe - the whole loop stays in one part.
+// ra_split_unsafe reports whether splitting a segment of a value whose
+// interval starts at `iv_start` at position `p` would break the back edge. A
+// value live at a loop header keeps flowing around the loop: after the back
+// edge the next iteration reads positions before `p`, which would map to the
+// head's (clobbered) register. Splits at or before the header, or after the
+// latch, are safe - the whole loop stays in one part.
+//
+// The loop-carried property belongs to the value's interval, not to the
+// current segment: an earlier allowed split (at the header) leaves a tail that
+// starts at a use inside the loop, and splitting that tail would strand the
+// back-edge definition outside every segment.
 @(private)
-ra_split_unsafe :: proc(seg: ^Ra_Seg, p: int, loops: []Ra_Loop) -> bool {
+ra_split_unsafe :: proc(iv_start: int, p: int, loops: []Ra_Loop) -> bool {
 	for lp in loops {
-		if p > lp.header && p <= lp.latch_end && seg.start <= lp.header {
+		if p > lp.header && p <= lp.latch_end && iv_start <= lp.header {
 			return true
 		}
 	}
