@@ -167,6 +167,47 @@ Manifest_Paths :: struct {
 	dirs:  [dynamic]string,
 }
 
+// Prune_Dep is one direct import of a pruned package: the alias as written in
+// its source and the resolved package path/dir it points at.
+Prune_Dep :: struct {
+	alias: string,
+	path:  string,
+	dir:   string,
+}
+
+// Prune_Symbol is one entry of a package's symbol table (original top-level
+// name, or a scoped "name\x01file" key, to its flattened name).
+Prune_Symbol :: struct {
+	key:     string,
+	mangled: string,
+}
+
+@(private)
+Prune_Dep_Pair :: struct {
+	target: int,
+	alias:  string,
+}
+
+// Prune_Package is the metadata a validated interface manifest supplies in
+// place of reading and parsing a package's files.
+Prune_Package :: struct {
+	name:          string,
+	fp:            Fingerprint,
+	needs_runtime: bool,
+	deps:          []Prune_Dep,
+	symbols:       []Prune_Symbol,
+}
+
+// Package_Pruner lets the driver skip read/scan/parse for a package whose
+// interface is valid. try_prune is called during discovery with the resolved
+// package path and its candidate .odin files; returning false keeps the normal
+// path. Returned strings are owned by user_data and must stay valid until
+// load_program returns.
+Package_Pruner :: struct {
+	user_data: rawptr,
+	try_prune: proc(user_data: rawptr, index: int, path: string, files: []string) -> (Prune_Package, bool),
+}
+
 Loaded :: struct {
 	// Owned source byte buffers for imported files (the main text is borrowed).
 	texts: [dynamic][]u8,
@@ -183,12 +224,29 @@ Loaded_Package :: struct {
 	path: string,
 	fp:   Fingerprint,
 	deps: [dynamic]int,
+	// True when this package's AST was not parsed (its interface covers it).
+	skipped: bool,
+	// Everything the interface manifest needs to re-establish this package in
+	// a later process without reading its files: package name, candidate file
+	// list, symbol table and direct imports with their aliases.
+	name:          string,
+	files:         [dynamic]string,
+	symbols:       [dynamic]Prune_Symbol,
+	dep_info:      [dynamic]Prune_Dep,
+	needs_runtime: bool,
 }
 
 destroy_loaded_packages :: proc(l: ^Loaded) {
 	for &p in l.packages {
 		delete(p.path)
 		delete(p.deps)
+		delete(p.name)
+		for f in p.files { delete(f) }
+		delete(p.files)
+		for s in p.symbols { delete(s.key); delete(s.mangled) }
+		delete(p.symbols)
+		for d in p.dep_info { delete(d.alias); delete(d.path); delete(d.dir) }
+		delete(p.dep_info)
 	}
 	delete(l.packages)
 	l.packages = nil
@@ -239,6 +297,14 @@ Package :: struct {
 	// bytes), accumulated while they are read.
 	fp: Fingerprint,
 	is_stdlib: bool,
+	// The AST of this package is not parsed (its interface covers it).
+	skip_parse: bool,
+	// Candidate .odin files of a pruned package (owned; see prune_files).
+	prune_files: [dynamic]string,
+	// Package name of a pruned package (owned).
+	name: string,
+	// This package's source mentions "map[", so the runtime is needed.
+	needs_runtime: bool,
 }
 
 @(private)
@@ -355,6 +421,7 @@ Load_Context :: struct {
 	owned_mangle_bytes: [dynamic][]u8,
 	parse_pool: ^Parse_Pool,
 	manifest: ^Manifest_Paths,
+	pruner:   Package_Pruner,
 	fingerprint: Fingerprint,
 	do_fingerprint: bool,
 	incremental_rc: ^Rewriting_Context,
@@ -376,7 +443,7 @@ destroy_loaded :: proc(l: ^Loaded) {
 // Mutates main_file in place: recursively loads imports, flattens all imported
 // declarations into main_file with mangled top-level names, rewrites qualified
 // and unqualified references, and moves ownership lists into main_file.
-load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil, manifest_paths: ^Manifest_Paths = nil, rewrite_out: ^Rewriting_Context = nil) -> (loaded: Loaded, ok: bool) {
+load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List, show_timings: bool = false, precheck := Fingerprint_Precheck{}, seed_fp := Fingerprint{}, fingerprint_out: ^Fingerprint = nil, manifest_paths: ^Manifest_Paths = nil, rewrite_out: ^Rewriting_Context = nil, pruner := Package_Pruner{}) -> (loaded: Loaded, ok: bool) {
 	if main_file == nil {
 		diag.add(diags, 0, "cannot load packages for a missing main file")
 		return loaded, false
@@ -387,7 +454,8 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		loaded    = &loaded,
 		diags     = diags,
 		main_file = main_file,
-		manifest = manifest_paths,
+		manifest  = manifest_paths,
+		pruner    = pruner,
 		fingerprint = fingerprint_new(),
 		do_fingerprint = do_fp,
 		ok        = true,
@@ -567,6 +635,50 @@ capture_loaded_packages :: proc(ctx: ^Load_Context) {
 		lp := &out[i]
 		lp.path = strings.clone(pkg.path, context.allocator)
 		lp.fp = pkg.fp
+		lp.skipped = pkg.skip_parse
+		lp.needs_runtime = pkg.needs_runtime
+		if pkg.skip_parse {
+			lp.name = strings.clone(pkg.name, context.allocator)
+			for f in pkg.prune_files {
+				append(&lp.files, strings.clone(f, context.allocator))
+			}
+		} else {
+			for &pf in pkg.pending {
+				if pf.loc != nil {
+					append(&lp.files, strings.clone(pf.loc.path, context.allocator))
+				}
+			}
+			if len(pkg.files) > 0 && pkg.files[0] != nil {
+				lp.name = strings.clone(pkg.files[0].package_name, context.allocator)
+			}
+		}
+		for k, v in pkg.symbols {
+			append(&lp.symbols, Prune_Symbol{key = strings.clone(k, context.allocator), mangled = strings.clone(v, context.allocator)})
+		}
+		// Direct imports in discovery order: replaying them in this order
+		// reproduces the same package indices later (each dependency's
+		// subtree is contiguous in a depth-first discovery).
+		dep_pairs := make([dynamic]Prune_Dep_Pair, 0, len(pkg.aliases))
+		defer delete(dep_pairs)
+		for alias, target in pkg.aliases {
+			if target < 0 || target >= len(ctx.packages) {
+				continue
+			}
+			append(&dep_pairs, Prune_Dep_Pair{target = target, alias = alias})
+		}
+		slice.sort_by(dep_pairs[:], proc(a, b: Prune_Dep_Pair) -> bool {
+			if a.target != b.target {
+				return a.target < b.target
+			}
+			return a.alias < b.alias
+		})
+		for d in dep_pairs {
+			append(&lp.dep_info, Prune_Dep{
+				alias = strings.clone(d.alias, context.allocator),
+				path  = strings.clone(ctx.packages[d.target].path, context.allocator),
+				dir   = strings.clone(ctx.packages[d.target].dir, context.allocator),
+			})
+		}
 		deps := make([dynamic]int, 0, 8)
 		seen := make(map[int]bool)
 		for _, target in pkg.aliases {
@@ -731,6 +843,13 @@ destroy_context :: proc(ctx: ^Load_Context) {
 		if pkg.dir != "" {
 			delete(pkg.dir)
 		}
+		if pkg.name != "" {
+			delete(pkg.name)
+		}
+		for f in pkg.prune_files {
+			delete(f)
+		}
+		delete(pkg.prune_files)
 		delete(pkg.files)
 		delete(pkg.aliases)
 		delete(pkg.symbols)
@@ -1540,6 +1659,9 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 		if !strings.contains(file_path, "/core/") && !strings.contains(file_path, "/base/") && !strings.contains(file_path, "/vendor/") && strings.contains(string(data), "map[") {
 			ctx.needs_runtime = true
 		}
+		if strings.contains(string(data), "map[") {
+			ctx.packages[idx].needs_runtime = true
+		}
 		append(&ctx.loaded.texts, data)
 		loc := new(File_Loc)
 		loc.path = file_path
@@ -1745,7 +1867,44 @@ discover_import :: proc(ctx: ^Load_Context, parent_idx: int, import_path: string
 			ctx.spec_cache[strings.clone(import_path, context.allocator)] = strings.clone(target.key, context.allocator)
 		}
 	}
+	return discover_resolved_target(ctx, &target, parent_loc, pos, import_path, cacheable)
+}
 
+// discover_absolute continues discovery of an already resolved dependency of a
+// pruned package: its import spec is gone, but the resolved path is exact.
+@(private)
+discover_absolute :: proc(ctx: ^Load_Context, path, dir: string, parent_loc: ^File_Loc, pos: int) -> (int, bool) {
+	if existing_idx, exists := ctx.by_path[path]; exists {
+		state := ctx.packages[existing_idx].state
+		if state == .InProgress {
+			add_at_loc(ctx, parent_loc, pos, "import cycle detected involving '%s'", path)
+			return existing_idx, false
+		}
+		if state == .Failed {
+			return existing_idx, false
+		}
+		return existing_idx, true
+	}
+	target, resolve_ok := resolve_import_target(ctx, parent_loc, dir, path, pos)
+	if !resolve_ok {
+		return 0, false
+	}
+	defer destroy_resolved_target(&target)
+	is_stdlib := false
+	if root, root_ok := collection_root(ctx); root_ok {
+		if strings.has_prefix(path, root) {
+			rest := path[len(root):]
+			is_stdlib = strings.has_prefix(rest, "/core") || strings.has_prefix(rest, "/base")
+		}
+	}
+	return discover_resolved_target(ctx, &target, parent_loc, pos, path, is_stdlib)
+}
+
+// discover_resolved_target registers one resolved package and either prepares
+// its files for parsing or, when the interface pruner accepts it, records the
+// metadata a validated interface manifest supplies. Consumes target.
+@(private)
+discover_resolved_target :: proc(ctx: ^Load_Context, target: ^Resolved_Target, parent_loc: ^File_Loc, pos: int, import_path: string, is_stdlib: bool) -> (int, bool) {
 	target_path := target.key
 	if existing_idx, exists := ctx.by_path[target_path]; exists {
 		state := ctx.packages[existing_idx].state
@@ -1770,7 +1929,7 @@ discover_import :: proc(ctx: ^Load_Context, parent_idx: int, import_path: string
 	append(&ctx.packages, Package{
 		path  = key_copy,
 		dir   = dir_copy,
-		is_stdlib = cacheable,
+		is_stdlib = is_stdlib,
 		files = nil,
 		state = .InProgress,
 	})
@@ -1779,6 +1938,55 @@ discover_import :: proc(ctx: ^Load_Context, parent_idx: int, import_path: string
 	if strings.has_suffix(target_path, "/base/builtin") {
 		ctx.packages[idx].state = .Done
 		return idx, true
+	}
+
+	if ctx.pruner.try_prune != nil {
+		if pr, pr_ok := ctx.pruner.try_prune(ctx.pruner.user_data, idx, target_path, files_copy[:]); pr_ok {
+			// Fill only metadata that cannot reallocate ctx.packages, then
+			// recurse (the package pointer would be invalidated by growth).
+			{
+				pkg := &ctx.packages[idx]
+				pkg.skip_parse = true
+				pkg.fp = pr.fp
+				pkg.prune_files = files_copy
+				pkg.name = strings.clone(pr.name, context.allocator)
+				pkg.needs_runtime = pr.needs_runtime
+				if pr.needs_runtime {
+					ctx.needs_runtime = true
+				}
+				if pkg.symbols == nil {
+					pkg.symbols = make(map[string]string, len(pr.symbols))
+				}
+				for s in pr.symbols {
+					k := strings.clone(s.key, context.allocator)
+					v := strings.clone(s.mangled, context.allocator)
+					pkg.symbols[k] = v
+				}
+				if pkg.aliases == nil {
+					pkg.aliases = make(map[string]int)
+				}
+			}
+			dep_aliases := make([dynamic][2]string, 0, len(pr.deps))
+			defer delete(dep_aliases)
+			dep_indices := make([dynamic]int, 0, len(pr.deps))
+			defer delete(dep_indices)
+			for d in pr.deps {
+				dep_idx, dep_ok := discover_absolute(ctx, d.path, d.dir, parent_loc, pos)
+				if !dep_ok {
+					ctx.packages[idx].state = .Failed
+					return idx, false
+				}
+				append(&dep_aliases, [2]string{d.alias, d.path})
+				append(&dep_indices, dep_idx)
+			}
+			pkg := &ctx.packages[idx]
+			for a, ai in dep_aliases {
+				alias := strings.clone(a[0], context.allocator)
+				pkg.aliases[alias] = dep_indices[ai]
+			}
+			pkg.state = .Done
+			return idx, true
+		}
 	}
 
 	if !prepare_package_files(ctx, idx, files_copy, parent_loc, pos, import_path) {
