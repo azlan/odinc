@@ -48,6 +48,7 @@ minimized test; known failures are quarantined by name, never silently skipped.
 - **Unmodified official runtime/core.** No parallel stdlib.
 - **Correct before clever.** The direct stack emitter is the default and bootstrap/self-host fallback; an SSA backend (`-backend:ssa`, `src/ir`) must never gate stdlib parity or self-hosting until proven.
 - Prefer smaller logical commits.
+- Keep independent work queued: launch parallel workstreams (subagents in their own worktrees) without waiting to be asked, and merge/verify them as they report.
 - If a tool or permission is needed (perf, network, credentials, an installed binary), always ask the user instead of assuming it is unavailable or silently working around it.
 
 ### Backend policy (two codegens)
