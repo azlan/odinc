@@ -617,6 +617,28 @@ fixup_bare_poly_params :: proc(params: []ast.Param, returns: []ast.Param, return
 	delete(introduced)
 }
 
+@(private)
+type_bit_width :: proc(te: ^ast.Type_Expr) -> int {
+	if te == nil {
+		return 8
+	}
+	if te.kind == .Named {
+		switch te.name {
+		case "u8", "i8", "byte", "bool", "b8":
+			return 8
+		case "u16", "i16", "b16":
+			return 16
+		case "u32", "i32", "f32", "rune", "b32":
+			return 32
+		case "u64", "i64", "f64", "uint", "uintptr", "int", "b64":
+			return 64
+		case "u128", "i128":
+			return 128
+		}
+	}
+	return 8
+}
+
 parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool) {
 	if peek_kind(p) == .Dot_Dot {
 		skip(p)
@@ -965,9 +987,15 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					node.bitset_underlying = fmt.aprintf("$%s", text_of(file, under_tok))
 				} else if peek_kind(p) == .Ident {
 					node.bitset_underlying = text_of(file, advance(p))
+				} else if peek_kind(p) == .Int_Lit {
+					skip(p)
 				} else {
-					fail(p, peek(p), "expected bit_set underlying type name")
-					return nil, false
+					// Array-backed range set: `bit_set[lo..<hi; [N]u64]`.
+					back_te, back_ok := parse_type_expr(p, file)
+					if !back_ok {
+						return nil, false
+					}
+					_ = back_te
 				}
 			}
 			if close_ok := expect_ok(p, .RBracket); !close_ok {
@@ -997,12 +1025,21 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					skip(p)
 					underlying_name = text_of(file, advance(p))
 				}
+			} else if peek_kind(p) == .Int_Lit {
+				len_tok := advance(p)
+				nbits = int(len_tok.int_value)
 			} else {
-				len_tok, len_ok := expect(p, .Int_Lit)
-				if !len_ok {
+				// Array-backed bit set: `bit_set[Elem; [N]u64]`. The backing
+				// array type determines the bit capacity.
+				back_te, back_ok := parse_type_expr(p, file)
+				if !back_ok {
 					return nil, false
 				}
-				nbits = int(len_tok.int_value)
+				if back_te.kind == .Array && back_te.array_len > 0 {
+					nbits = back_te.array_len * type_bit_width(back_te.elem)
+				} else if back_te.kind == .Named {
+					nbits = type_bit_width(back_te)
+				}
 			}
 		}
 		if close_ok := expect_ok(p, .RBracket); !close_ok {
