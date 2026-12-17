@@ -289,11 +289,24 @@ expect_opt :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.T
 
 @(private)
 loc_from_tok :: #force_inline proc(file: ^source.File, tok: lexer.Token) -> (line, col: int) #no_bounds_check {
-	i := tok.pos
-	for i > 0 && file.text[i - 1] != '\n' {
+	text := file.text
+	i := int(tok.pos)
+	// Skip whole words with no newline: the scalar scan averages half a
+	// source line per call. The has-zero mask has no false negatives, so a
+	// zero mask proves the word is newline-free; otherwise fall back to the
+	// scalar scan for the last few bytes.
+	for i >= 8 {
+		w := (^u64)(rawptr(uintptr(raw_data(text)) + uintptr(i - 8)))^
+		x := w ~ 0x0A0A0A0A0A0A0A0A
+		if ((x - 0x0101010101010101) & ~x & 0x8080808080808080) != 0 {
+			break
+		}
+		i -= 8
+	}
+	for i > 0 && text[i - 1] != '\n' {
 		i -= 1
 	}
-	return int(tok.line), int(tok.pos - i + 1)
+	return int(tok.line), int(tok.pos) - i + 1
 }
 
 @(private)
