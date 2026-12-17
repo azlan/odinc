@@ -1,0 +1,286 @@
+package ir
+
+import "../checked"
+import "../diag"
+import "../source"
+import "core:testing"
+
+// Tests for the M8.4 pass pipeline: SSA construction (mem2reg) and the
+// simplification passes. Every pass run is verified (verify_each), and the
+// optimized IR is executed by the interpreter and compared with the same
+// program before the passes, so a pass that changes behavior fails.
+
+// run_interp interprets the program, lowering every reachable procedure into
+// the module cache.
+@(private)
+run_interp :: proc(t: ^testing.T, name: string, m: ^Lower_Module) -> (exit: u64, ok: bool) {
+	it: Interp
+	interp_init(&it, m)
+	defer interp_destroy(&it)
+	res := interp_run_main(&it)
+	if !res.ok {
+		testing.expectf(t, false, "%s: interpreter failed: %s", name, res.err)
+		return 0, false
+	}
+	return res.value, true
+}
+
+@(private)
+verify_module :: proc(t: ^testing.T, name: string, m: ^Lower_Module) {
+	for &fn, i in m.functions {
+		if m.states[i] != .Lowered {
+			continue
+		}
+		errs := verify(&fn, m.tt)
+		for e in errs {
+			testing.expectf(t, false, "%s: verifier: %s", name, e)
+			delete(e)
+		}
+		delete(errs)
+	}
+}
+
+@(test)
+test_passes_preserve_interp_results :: proc(t: ^testing.T) {
+	for c in INTERP_CASES {
+		file: source.File
+		diags: diag.List
+		program, checked_ok := check_text(&file, c.text, &diags)
+		if !checked_ok {
+			testing.expectf(t, false, "%s: program does not check", c.name)
+		} else {
+			m: Lower_Module
+			lower_module_init(&m, &program)
+			before, ran := run_interp(t, c.name, &m)
+			if ran {
+				for &fn, i in m.functions {
+					if m.states[i] != .Lowered {
+						continue
+					}
+					_, ok := run_passes(&fn, m.tt, .Basic, true)
+					testing.expectf(t, ok, "%s: pass pipeline failed on %s", c.name, fn.name)
+				}
+				verify_module(t, c.name, &m)
+				after, reran := run_interp(t, c.name, &m)
+				if reran {
+					testing.expectf(t, (after & 0xff) == (before & 0xff), "%s: passes changed the result %d -> %d", c.name, before, after)
+				}
+			}
+			lower_module_destroy(&m)
+		}
+		checked.destroy_program(&program)
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+}
+
+// Golden dump after the pass pipeline: the entry allocas and their loads/stores
+// are gone, the if/else join is a phi, and constants are folded through the
+// promoted values.
+@(test)
+test_passes_dump_golden :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	program, checked_ok := check_text(&file, `package main
+add :: proc(a, b: int) -> int {
+	return a + b
+}
+main :: proc() -> int {
+	x := 40
+	y := 2
+	if x > 3 {
+		return add(x, y)
+	}
+	return 0
+}`, &diags)
+	defer checked.destroy_program(&program)
+	testing.expect(t, checked_ok)
+	if !checked_ok {
+		return
+	}
+
+	m: Lower_Module
+	lower_module_init(&m, &program)
+	defer lower_module_destroy(&m)
+	mi := find_main(&program)
+	fn, lowered, reason := lower_module_proc(&m, mi)
+	testing.expectf(t, lowered, "lowering failed: %s", reason)
+	if !lowered {
+		return
+	}
+	_, ok := run_passes(fn, m.tt, .Basic, true)
+	testing.expect(t, ok)
+	got := dump_function(fn, &program.types)
+	defer delete(got)
+	want := `function $main() -> int {
+@entry:
+	%0 = const_int 40
+	%1 = const_int 2
+	%2 = proc_addr 0
+	%3 = call %2(%0, %1)
+	ret %3
+}
+`
+	testing.expect_value(t, got, want)
+}
+
+// Address-taken locals must stay in memory: mem2reg only promotes allocas whose
+// address never escapes.
+@(test)
+test_passes_keep_escaping_alloca :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	program, checked_ok := check_text(&file, `package main
+inc :: proc(p: ^int) {
+	p^ += 1
+}
+main :: proc() -> int {
+	x := 5
+	inc(&x)
+	return x
+}`, &diags)
+	defer checked.destroy_program(&program)
+	testing.expect(t, checked_ok)
+	if !checked_ok {
+		return
+	}
+	m: Lower_Module
+	lower_module_init(&m, &program)
+	defer lower_module_destroy(&m)
+	mi := find_main(&program)
+	fn, lowered, reason := lower_module_proc(&m, mi)
+	testing.expectf(t, lowered, "lowering failed: %s", reason)
+	if !lowered {
+		return
+	}
+	_, ok := run_passes(fn, m.tt, .Basic, true)
+	testing.expect(t, ok)
+	text := dump_function(fn, &program.types)
+	defer delete(text)
+	found := false
+	for i in 0 ..= len(text) - len("alloca") {
+		if text[i:i + len("alloca")] == "alloca" {
+			found = true
+			break
+		}
+	}
+	testing.expect(t, found, "escaping alloca was promoted away")
+}
+
+// The pipeline is a fixed point on its own output for the corpus (running it
+// again changes nothing).
+@(test)
+test_passes_idempotent :: proc(t: ^testing.T) {
+	for c in INTERP_CASES {
+		file: source.File
+		diags: diag.List
+		program, checked_ok := check_text(&file, c.text, &diags)
+		if !checked_ok {
+			testing.expectf(t, false, "%s: program does not check", c.name)
+		} else {
+			m: Lower_Module
+			lower_module_init(&m, &program)
+			_, _ = run_interp(t, c.name, &m)
+			for &fn, i in m.functions {
+				if m.states[i] != .Lowered {
+					continue
+				}
+				_, ok := run_passes(&fn, m.tt, .Basic, true)
+				testing.expectf(t, ok, "%s: pass pipeline failed on %s", c.name, fn.name)
+				first := dump_function(&fn, m.tt)
+				defer delete(first)
+				stats, ok2 := run_passes(&fn, m.tt, .Basic, true)
+				testing.expectf(t, ok2, "%s: second pipeline failed on %s", c.name, fn.name)
+				testing.expectf(t, stats.mem2reg_promoted == 0, "%s: second mem2reg promoted %d alloca(s) in %s", c.name, stats.mem2reg_promoted, fn.name)
+				testing.expectf(t, stats.folded == 0 && stats.unified == 0 && stats.dce_removed == 0 && stats.blocks_removed == 0, "%s: second pipeline still simplified %s", c.name, fn.name)
+				second := dump_function(&fn, m.tt)
+				defer delete(second)
+				testing.expectf(t, first == second, "%s: pipeline is not idempotent on %s", c.name, fn.name)
+			}
+			lower_module_destroy(&m)
+		}
+		checked.destroy_program(&program)
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+}
+
+// Off mode is the reference: it must leave the lowered function untouched.
+@(test)
+test_passes_off_is_noop :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	program, checked_ok := check_text(&file, INTERP_CASES[0].text, &diags)
+	defer checked.destroy_program(&program)
+	testing.expect(t, checked_ok)
+	if !checked_ok {
+		return
+	}
+	m: Lower_Module
+	lower_module_init(&m, &program)
+	defer lower_module_destroy(&m)
+	fn, lowered, _ := lower_module_proc(&m, find_main(&program))
+	testing.expect(t, lowered)
+	if !lowered {
+		return
+	}
+	before := dump_function(fn, &program.types)
+	defer delete(before)
+	stats, ok := run_passes(fn, m.tt, .Off, true)
+	testing.expect(t, ok)
+	testing.expect_value(t, stats.mem2reg_promoted, 0)
+	after := dump_function(fn, &program.types)
+	defer delete(after)
+	testing.expect_value(t, after, before)
+}
+
+// Sanity check for the helper the golden dump relies on: the pass pipeline
+// actually shrinks the IR of a loop with a promoted induction variable.
+@(test)
+test_mem2reg_promotes_loop_variable :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	program, checked_ok := check_text(&file, `package main
+main :: proc() -> int {
+	x := 0
+	for i := 0; i < 5; i += 1 {
+		x += i
+	}
+	return x
+}`, &diags)
+	defer checked.destroy_program(&program)
+	testing.expect(t, checked_ok)
+	if !checked_ok {
+		return
+	}
+	m: Lower_Module
+	lower_module_init(&m, &program)
+	defer lower_module_destroy(&m)
+	fn, lowered, _ := lower_module_proc(&m, find_main(&program))
+	testing.expect(t, lowered)
+	if !lowered {
+		return
+	}
+	insts_before := len(fn.insts)
+	stats, ok := run_passes(fn, m.tt, .Basic, true)
+	testing.expect(t, ok)
+	testing.expect(t, stats.mem2reg_promoted >= 2, "expected x and i to be promoted")
+	testing.expect(t, len(fn.insts) < insts_before, "passes did not shrink the IR")
+	// The loop header must carry a phi for the induction variable.
+	has_phi := false
+	for idx in fn.blocks[1].insts {
+		if fn.insts[int(idx)].kind == .Phi {
+			has_phi = true
+			break
+		}
+	}
+	testing.expect(t, has_phi, "loop header has no phi after mem2reg")
+}
