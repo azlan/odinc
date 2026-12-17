@@ -251,7 +251,7 @@ parse_return_stmt :: proc(p: ^Parser) -> ^Node {
 		return ast_bad_stmt(p, token, p.curr_token)
 	}
 
-	tmp := make([dynamic]^Node, 0, 4)
+	tmp := make([dynamic]^Node, 0, 8)
 	for p.curr_token.kind != .Token_Semicolon && p.curr_token.kind != .Token_CloseBrace {
 		arg := parse_expr(p, false)
 		append(&tmp, arg)
@@ -608,7 +608,7 @@ parse_foreign_decl :: proc(p: ^Parser) -> ^Node {
 }
 
 parse_attribute :: proc(p: ^Parser, token: Token, open_kind: Kind, close_kind: Kind) -> ^Node {
-	elems_tmp := make([dynamic]^Node, 0, 4)
+	elems_tmp := make([dynamic]^Node, 0, 8)
 	open: Token
 	close: Token
 
@@ -667,7 +667,7 @@ parse_branch_stmt :: proc(p: ^Parser) -> ^Node {
 
 // parse_unrolled_for_loop ports the official `#unroll[(args)] for` handling.
 parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
-	args_tmp := make([dynamic]^Node, 0, 4)
+	args_tmp := make([dynamic]^Node, 0, 8)
 	if allow_token(p, .Token_OpenParen) {
 		p.expr_level += 1
 		if p.curr_token.kind == .Token_CloseParen {
@@ -740,10 +740,16 @@ parse_using_stmt :: proc(p: ^Parser) -> ^Node {
 	return ast_bad_stmt(p, token, p.curr_token)
 }
 
+// parse_stmt wraps parse_stmt_inner so the nesting bookkeeping needs no defer
+// (which costs a deferred-call record per statement in this hot path).
 parse_stmt :: proc(p: ^Parser) -> ^Node {
 	parse_nesting_push(p)
-	defer parse_nesting_pop(p)
+	s := parse_stmt_inner(p)
+	parse_nesting_pop(p)
+	return s
+}
 
+parse_stmt_inner :: proc(p: ^Parser) -> ^Node {
 	token := p.curr_token
 	#partial switch token.kind {
 	case .Token_context, .Token_proc, .Token_Ident,

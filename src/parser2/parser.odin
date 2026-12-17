@@ -344,7 +344,7 @@ allow_field_separator :: proc(p: ^Parser) -> bool {
 	return false
 }
 
-parse_nesting_push :: proc(p: ^Parser) {
+parse_nesting_push :: #force_inline proc(p: ^Parser) {
 	p.nesting_depth += 1
 	if p.nesting_depth > p.nesting_peak {
 		p.nesting_peak = p.nesting_depth
@@ -352,7 +352,7 @@ parse_nesting_push :: proc(p: ^Parser) {
 	parse_check_nesting(p, p.nesting_depth, p.curr_token)
 }
 
-parse_nesting_pop :: proc(p: ^Parser) {
+parse_nesting_pop :: #force_inline proc(p: ^Parser) {
 	p.nesting_depth -= 1
 }
 
@@ -1353,7 +1353,6 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 
 parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
 	parse_nesting_push(p)
-	defer parse_nesting_pop(p)
 
 	#partial switch p.curr_token.kind {
 	case .Token_transmute, .Token_cast:
@@ -1362,11 +1361,13 @@ parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		type_ := parse_type(p)
 		expect_token(p, .Token_CloseParen)
 		expr := parse_unary_expr(p, lhs)
+		parse_nesting_pop(p)
 		return ast_type_cast(p, token, type_, expr)
 
 	case .Token_auto_cast:
 		token := advance_token(p)
 		expr := parse_unary_expr(p, lhs)
+		parse_nesting_pop(p)
 		return ast_auto_cast(p, token, expr)
 
 	case .Token_Add, .Token_Sub, .Token_Xor, .Token_And, .Token_Not, .Token_MulMul, .Token_Mul:
@@ -1375,17 +1376,20 @@ parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			skip_possible_newline(p)
 		}
 		expr := parse_unary_expr(p, lhs)
+		parse_nesting_pop(p)
 		return ast_unary_expr(p, token, expr)
 
 	case .Token_Increment, .Token_Decrement:
 		token := advance_token(p)
 		syntax_error(p, token, "Unary '%s' operator is not supported", token.text)
 		expr := parse_unary_expr(p, lhs)
+		parse_nesting_pop(p)
 		return ast_unary_expr(p, token, expr)
 
 	case .Token_Period:
 		token := expect_token(p, .Token_Period)
 		ident := parse_ident(p)
+		parse_nesting_pop(p)
 		return ast_implicit_selector_expr(p, token, ident)
 	}
 
@@ -1398,6 +1402,7 @@ parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
 	if outer_peak > p.nesting_peak {
 		p.nesting_peak = outer_peak
 	}
+	parse_nesting_pop(p)
 	return expr
 }
 

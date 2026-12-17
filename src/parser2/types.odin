@@ -926,16 +926,11 @@ parse_type :: proc(p: ^Parser) -> ^Node {
 parse_type_or_ident :: proc(p: ^Parser) -> ^Node {
 	prev_allow_type := p.allow_type
 	prev_expr_level := p.expr_level
-	defer {
-		p.allow_type = prev_allow_type
-		p.expr_level = prev_expr_level
-	}
 
 	p.allow_type = true
 	p.expr_level = -1
 
 	parse_nesting_push(p)
-	defer parse_nesting_pop(p)
 
 	outer_peak := p.nesting_peak
 	p.nesting_peak = p.nesting_depth
@@ -947,6 +942,10 @@ parse_type_or_ident :: proc(p: ^Parser) -> ^Node {
 	if outer_peak > p.nesting_peak {
 		p.nesting_peak = outer_peak
 	}
+
+	parse_nesting_pop(p)
+	p.allow_type = prev_allow_type
+	p.expr_level = prev_expr_level
 	return type_
 }
 
@@ -1522,7 +1521,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 				base = parse_asm_operand(p, false)
 			}
 
-			terms_tmp := make([dynamic]^Node, 0, 4)
+			terms_tmp := make([dynamic]^Node, 0, 8)
 			op := Token{kind = .Token_Add}
 
 			for base != nil ||
@@ -1566,7 +1565,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 	case .Token_OpenBrace:
 		if allow_memory_operand {
 			open := expect_token(p, .Token_OpenBrace)
-			registers_tmp := make([dynamic]^Node, 0, 4)
+			registers_tmp := make([dynamic]^Node, 0, 8)
 			type_: ^Node
 
 			first_reg := parse_asm_operand(p, false)
@@ -1629,7 +1628,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 }
 
 parse_asm_operands :: proc(p: ^Parser) -> []^Node {
-	operands_tmp := make([dynamic]^Node, 0, 4)
+	operands_tmp := make([dynamic]^Node, 0, 8)
 
 	for p.curr_token.kind != .Token_Semicolon &&
 	    p.curr_token.kind != .Token_CloseBrace &&
@@ -1777,8 +1776,8 @@ parse_asm_template :: proc(p: ^Parser) -> ^Node {
 	}
 
 	if p.curr_token.kind == .Token_OpenBracket {
-		specs_tmp := make([dynamic]^Node, 0, 4)
-		clobbers_tmp := make([dynamic]^Node, 0, 4)
+		specs_tmp := make([dynamic]^Node, 0, 8)
+		clobbers_tmp := make([dynamic]^Node, 0, 8)
 
 		_ = expect_token(p, .Token_OpenBracket)
 		for p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
