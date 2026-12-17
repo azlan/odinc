@@ -14402,6 +14402,19 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 		expr.type = want
 		return true
 	}
+	// Scalar constants convert to quaternions by filling the real component
+	// (the same rule the quaternion(...) constructor uses).
+	if types.is_quaternion(tt, want) && (expr.kind == .Int_Literal || expr.kind == .Float_Literal || is_const_int_expr(expr)) {
+		elem_q := types.elem_of(tt, strip_distinct_id(tt, want))
+		real_q := new_expr(c)
+		real_q^ = expr^
+		if !coerce_expr(c, real_q, elem_q) {
+			return false
+		}
+		fill_zero_value_expr(c, expr, want)
+		expr.args[0] = real_q
+		return true
+	}
 	if types.is_complex(tt, want) && types.is_complex(tt, expr.type) && want != expr.type {
 		saved_cx := expr^
 		boxed_cx := new_expr(c)
@@ -16579,9 +16592,16 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			}
 		}
 		// Numeric literals coerce to complex when the other operand is complex.
-		if types.is_complex(&c.program.types, left.type) && (right.kind == .Int_Literal || right.kind == .Float_Literal || right.kind == .Imaginary_Literal) {
+		// A negated literal (`-5 + 6i`) is still an untyped literal.
+		is_neg_num_lit :: proc(ex: ^checked.Expr) -> bool {
+			return ex.kind == .Unary && ex.unary_op == .Neg && ex.left != nil && (ex.left.kind == .Int_Literal || ex.left.kind == .Float_Literal)
+		}
+		is_num_lit :: proc(ex: ^checked.Expr) -> bool {
+			return ex.kind == .Int_Literal || ex.kind == .Float_Literal || ex.kind == .Imaginary_Literal
+		}
+		if types.is_complex(&c.program.types, left.type) && (is_num_lit(right) || is_neg_num_lit(right)) {
 			coerce_expr(c, right, left.type)
-		} else if types.is_complex(&c.program.types, right.type) && (left.kind == .Int_Literal || left.kind == .Float_Literal || left.kind == .Imaginary_Literal) {
+		} else if types.is_complex(&c.program.types, right.type) && (is_num_lit(left) || is_neg_num_lit(left)) {
 			coerce_expr(c, left, right.type)
 		}
 		// Untyped float literals with integral values adapt to an integer operand.
@@ -17445,6 +17465,17 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 				// Fall through to the normal field error below if not a valid swizzle.
 			}
 			if bk0 == .Quaternion64 || bk0 == .Quaternion128 || bk0 == .Quaternion256 {
+				// The official compiler exposes the imaginary part as the
+				// `xyz` field (a [3]E array over the contiguous x, y, z storage).
+				if e.name == "xyz" {
+					out := new_expr(c)
+					out.kind = .Field
+					out.pos = e.pos
+					out.left = base
+					out.field_offset = 0
+					out.type = types.add_array(&c.program.types, types.elem_of(&c.program.types, base.type), 3)
+					return out
+				}
 				comp_idx := -1
 				switch e.name {
 				// Storage order is {x, y, z, w} (w last), matching the
