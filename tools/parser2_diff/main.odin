@@ -116,7 +116,7 @@ run_file :: proc(mode: string, path: string) {
 					defined[file.text[t.pos:t.end]] = true
 				}
 			}
-			lf, lower_ok := parser2.lower_file(&f2, &file, &diags, tokens, defined)
+			lf, lower_ok := parser2.lower_file(&f2, &file, &diags, defined)
 			ok = lower_ok
 			msg = first_diag(&file, &diags)
 			if lf != nil {

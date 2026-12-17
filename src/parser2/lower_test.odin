@@ -5,7 +5,6 @@ import "core:testing"
 
 import "../ast"
 import "../diag"
-import "../lexer"
 import "../lexer2"
 import "../source"
 
@@ -15,11 +14,6 @@ lower_text :: proc(t: ^testing.T, text: string) -> (^ast.File, bool) {
 	source.file_init(&file, "test.odin", text)
 	diags: diag.List
 	defer diag.destroy(&diags)
-	tokens := lexer.lex_all(&file, &diags)
-	defer delete(tokens)
-	if !testing.expect_value(t, len(diags.items), 0) {
-		return nil, false
-	}
 	l2tokens := lexer2.lex_all(&file, &diags)
 	defer delete(l2tokens)
 	p2, ok := parse_official(&file, l2tokens, &diags)
@@ -30,7 +24,7 @@ lower_text :: proc(t: ^testing.T, text: string) -> (^ast.File, bool) {
 		}
 		return nil, false
 	}
-	f, lower_ok := lower_file(&p2, &file, &diags, tokens, nil)
+	f, lower_ok := lower_file(&p2, &file, &diags, nil)
 	if !testing.expect(t, lower_ok) {
 		for item in diags.items {
 			testing.expectf(t, false, "lowering diagnostic: %s", item.message)

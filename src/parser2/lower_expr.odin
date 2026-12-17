@@ -7,7 +7,6 @@
 package parser2
 
 import "../ast"
-import "../lexer"
 import "../parser"
 import "../diag"
 import "../source"

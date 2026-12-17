@@ -1753,8 +1753,16 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	loc := pf.loc
 	src: source.File
 	source.file_init(&src, loc.path, loc.text)
-	tokens := lexer.lex_all(&src, &pf.diags)
-	pf.lex_ok = len(pf.diags.items) == 0
+	// parser2 over lexer2 does not consume the production lexer's token
+	// stream; skip that pass entirely instead of lexing the file twice.
+	use_lexer2 := parser2_enabled && !parser2_legacy_lexer
+	tokens: []lexer.Token
+	if use_lexer2 {
+		pf.lex_ok = true
+	} else {
+		tokens = lexer.lex_all(&src, &pf.diags)
+		pf.lex_ok = len(pf.diags.items) == 0
+	}
 	if pf.lex_ok {
 		if parser2_enabled {
 			p2file: parser2.File
@@ -1763,11 +1771,14 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 				p2file, p2ok = parser2.parse_official_adapted(&src, tokens, &pf.diags)
 			} else {
 				l2tokens := lexer2.lex_all(&src, &pf.diags)
-				p2file, p2ok = parser2.parse_official(&src, l2tokens, &pf.diags)
+				pf.lex_ok = len(pf.diags.items) == 0
+				if pf.lex_ok {
+					p2file, p2ok = parser2.parse_official(&src, l2tokens, &pf.diags)
+				}
 				delete(l2tokens)
 			}
 			if p2ok {
-				pf.parsed, pf.parse_ok = parser2.lower_file(&p2file, &src, &pf.diags, tokens, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
+				pf.parsed, pf.parse_ok = parser2.lower_file(&p2file, &src, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
 			}
 			parser2.destroy_file(&p2file)
 		} else {

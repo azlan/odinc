@@ -59,11 +59,11 @@ parse_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.Lis
 			parser2.destroy_file(&p2file)
 			return nil, false
 		}
-		return lower_main_file(file, tokens, diags, &p2file)
+		return lower_main_file(file, diags, &p2file)
 	}
 	// parser2 consumes the official-shaped lexer2 stream directly (comments
-	// and newline semicolons included); `tokens` is still needed by lowering
-	// for literal values.
+	// and newline semicolons included). No production-lexer token stream is
+	// needed: lowering re-scans the individual literals it decodes.
 	l2tokens := lexer2.lex_all(file, diags)
 	defer delete(l2tokens)
 	p2file, p2ok := parser2.parse_official(file, l2tokens, diags)
@@ -71,11 +71,11 @@ parse_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.Lis
 		parser2.destroy_file(&p2file)
 		return nil, false
 	}
-	return lower_main_file(file, tokens, diags, &p2file)
+	return lower_main_file(file, diags, &p2file)
 }
 
 @(private)
-lower_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.List, p2file: ^parser2.File) -> (^ast.File, bool) {
+lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.File) -> (^ast.File, bool) {
 	// The production parser registers this file's top-level names for
 	// #defined() while parsing the main file; parser2's lowering needs the
 	// same environment.
@@ -94,7 +94,7 @@ lower_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.Lis
 	delete(tnames)
 	delete(vnames)
 	delete(imports)
-	result, ok := parser2.lower_file(p2file, file, diags, tokens, defined_names, 0, type_names, value_names)
+	result, ok := parser2.lower_file(p2file, file, diags, defined_names, 0, type_names, value_names)
 	parser2.destroy_file(p2file)
 	return result, ok
 }
@@ -174,7 +174,12 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	diags: diag.List
 	defer diag.destroy(&diags)
 
-	tokens := lexer.lex_all(&file, &diags)
+	// parser2 over lexer2 does not consume the production lexer's token
+	// stream; skip that pass entirely instead of lexing the file twice.
+	tokens: []lexer.Token
+	if parser_choice != .Parser2 || parser2_legacy_lexer {
+		tokens = lexer.lex_all(&file, &diags)
+	}
 	defer delete(tokens)
 	if len(diags.items) > 0 {
 		report_diagnostics(&file, &diags)
@@ -503,7 +508,12 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	diags: diag.List
 	defer diag.destroy(&diags)
 
-	tokens := lexer.lex_all(&file, &diags)
+	// parser2 over lexer2 does not consume the production lexer's token
+	// stream; skip that pass entirely instead of lexing the file twice.
+	tokens: []lexer.Token
+	if parser_choice != .Parser2 || parser2_legacy_lexer {
+		tokens = lexer.lex_all(&file, &diags)
+	}
 	defer delete(tokens)
 	if len(diags.items) > 0 {
 		report_diagnostics(&file, &diags)

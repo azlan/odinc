@@ -42,7 +42,6 @@ Lower :: struct {
 	src:    ^source.File,
 	diags:  ^diag.List,
 	out:    ^ast.File,
-	tokens: []lexer.Token,
 	helper: parser.Parser,
 
 	// ast node chunk allocators (ownership mirrors the production parser).
@@ -120,8 +119,10 @@ new_expr_node :: proc(l: ^Lower) -> ^ast.Expr {
 	idx := l.expr_idx
 	l.expr_idx += 1
 	// Mirrors the production alloc_expr: the file's dynamic-literals feature
-	// applies to every expression.
-	l.expr_cur[idx].dyn_literal_ok = l.src.feature_dynamic_literals
+	// applies to every expression. The file tags are parsed by parser2 itself
+	// (the lexer2 stream carries them as FileTag tokens), not by the production
+	// lexer, so read the feature from the parser2 File.
+	l.expr_cur[idx].dyn_literal_ok = .Dynamic_Literals in l.p2.feature_flags
 	return &l.expr_cur[idx]
 }
 
@@ -164,24 +165,19 @@ new_call_loc_node :: proc(l: ^Lower) -> ^ast.Call_Loc {
 // ---------------------------------------------------------------------------
 // Source / token helpers
 
-// literal_token returns the original lexer token starting at `pos`, so the
+// literal_token returns the production lexer token starting at `pos`, so the
 // lowering can recover numeric literal values (parser2 nodes keep only text).
+// The parser2 path does not retain a second, production-lexer token stream:
+// re-scan the single token from the source text instead. Scanning is
+// deterministic from a token start, so this is the token a full pass would
+// have produced at `pos`, at the cost of one literal, not one file. The
+// re-scan's literal diagnostics are forwarded so malformed literals keep the
+// production frontend's wording.
 literal_token :: proc(l: ^Lower, pos: int) -> (lexer.Token, bool) {
-	lo := 0
-	hi := len(l.tokens)
-	for lo < hi {
-		mid := lo + (hi - lo) / 2
-		t := l.tokens[mid]
-		if t.pos == pos {
-			return t, true
-		}
-		if t.pos < pos {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+	if pos < 0 || pos >= len(l.src.text) {
+		return {}, false
 	}
-	return {}, false
+	return lexer.lex_literal_at(l.src, l.diags, pos), true
 }
 
 // decode_raw_string decodes a raw Odin string token text (quotes included).
@@ -218,12 +214,11 @@ text_at :: proc(l: ^Lower, n: ^Node) -> string {
 // `defined_names`, `type_names`, `value_names` and `nested_seed` mirror the
 // inputs of parser.parse_with_defined so both frontends see the same
 // per-(package,file) environment.
-lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, tokens: []lexer.Token, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil) -> (result: ^ast.File, ok: bool) {
+lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil) -> (result: ^ast.File, ok: bool) {
 	l: Lower
 	l.p2 = p2
 	l.src = src
 	l.diags = diags
-	l.tokens = tokens
 	f := new(ast.File)
 	l.out = f
 
@@ -235,7 +230,9 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, tokens: []le
 	l.helper.type_names = type_names
 	l.helper.value_names = value_names
 	l.helper.nested_counter = nested_seed
-	l.private_file = src.feature_private_file
+	// File-level `#+private file`: parser2 records it while parsing the tags
+	// (the production lexer no longer runs on this path to set src.feature_*).
+	l.private_file = .Private_File in p2.flags
 
 	f.package_name = p2.package_name
 	// parser2 records the position of the `package` keyword; the production
