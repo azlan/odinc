@@ -450,22 +450,6 @@ destroy_file :: proc(f: ^File) {
 		delete(te.type_args)
 	}
 	delete(f.types_owned)
-	for chunk in f.expr_chunks {
-		delete(chunk)
-	}
-	delete(f.expr_chunks)
-	for chunk in f.stmt_chunks {
-		delete(chunk)
-	}
-	delete(f.stmt_chunks)
-	for chunk in f.type_chunks {
-		delete(chunk)
-	}
-	delete(f.type_chunks)
-	for chunk in f.call_loc_chunks {
-		delete(chunk)
-	}
-	delete(f.call_loc_chunks)
 	for &pd in f.procs {
 		delete(pd.params)
 		delete(pd.returns)
@@ -496,5 +480,23 @@ destroy_file :: proc(f: ^File) {
 		delete(bytes)
 	}
 	delete(f.owned_bytes)
+	// Node chunks are freed last: the destroy_expr/destroy_stmts walks above
+	// read nodes allocated from them (consts, globals, enum values, ...).
+	for chunk in f.expr_chunks {
+		delete(chunk)
+	}
+	delete(f.expr_chunks)
+	for chunk in f.stmt_chunks {
+		delete(chunk)
+	}
+	delete(f.stmt_chunks)
+	for chunk in f.type_chunks {
+		delete(chunk)
+	}
+	delete(f.type_chunks)
+	for chunk in f.call_loc_chunks {
+		delete(chunk)
+	}
+	delete(f.call_loc_chunks)
 	free(f)
 }
