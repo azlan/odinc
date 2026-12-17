@@ -201,19 +201,19 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 }
 
 @(private)
-emit_and_link :: proc(program: ^checked.Program, show_timings: bool) -> (image: []u8, ok: bool) {
-	return emit_and_link_impl(program, show_timings, nil, nil, context.allocator, nil)
+emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x64.Backend = .Direct) -> (image: []u8, ok: bool) {
+	return emit_and_link_impl(program, show_timings, nil, nil, context.allocator, nil, backend)
 }
 
 // emit_and_link_cached is the daemon variant: it may replay cached procedure
 // bytes for everything except `changed` (checked procedure indices) and
 // refreshes `cache` using `cache_alloc` for its storage.
 emit_and_link_cached :: proc(program: ^checked.Program, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats) -> (image: []u8, ok: bool) {
-	return emit_and_link_impl(program, false, cache, changed, cache_alloc, stats)
+	return emit_and_link_impl(program, false, cache, changed, cache_alloc, stats, .Direct)
 }
 
 @(private)
-emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats) -> (image: []u8, ok: bool) {
+emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats, backend: x64.Backend) -> (image: []u8, ok: bool) {
 	has_foreign := false
 	for &pd in program.procs {
 		if pd.is_foreign {
@@ -232,7 +232,10 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 
 	module: x64.Emitted_Module
 	if !has_foreign {
-		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats)
+		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats, backend)
+		if show_timings && backend == .SSA {
+			fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct", module.ssa_procs, module.ssa_fallbacks)
+		}
 		defer delete(module.text)
 		defer delete(module.rodata)
 		defer delete(module.data)
@@ -258,9 +261,12 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 			return nil, false
 		}
 		t_emit0 := time.tick_now()
-		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats)
+		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats, backend)
 		if show_timings {
 			fmt.eprintfln("timings: emit %.1f ms", time.duration_milliseconds(time.tick_diff(t_emit0, time.tick_now())))
+			if backend == .SSA {
+				fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct", module.ssa_procs, module.ssa_fallbacks)
+			}
 		}
 		defer delete(module.text)
 		defer delete(module.rodata)
@@ -322,7 +328,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
-compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true) -> bool {
+compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct) -> bool {
 	sema.set_test_mode(test_mode)
 	t_total0 := time.tick_now()
 	ar := arena.make()
@@ -338,6 +344,13 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	abs_src := src_path
 	if cache_on {
 		cache_prepare_context(&cc, src_path, text, test_mode)
+		if backend == .SSA {
+			// The backend choice is part of the cache identity: cached images
+			// and incremental state are never shared between backends.
+			ssa_flag := [1]u8{2}
+			packages.fingerprint_add_bytes(&cc.context_key, ssa_flag[:])
+			packages.fingerprint_add_bytes(&cc.seed_fp, ssa_flag[:])
+		}
 		if cache_fast_hit(&cc) {
 			if show_timings {
 				fmt.eprintfln("timings: cache hit")
@@ -348,19 +361,21 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		if a, a_err := os.get_absolute_path(src_path, context.allocator); a_err == nil && len(a) > 0 {
 			abs_src = a
 		}
-		inc_res, inc_msg := incremental_try_client(out_path, src_path, abs_src, test_mode, show_timings, cc.compiler_fp)
-		if inc_res == .Ok {
-			if len(inc_msg) > 0 {
-				fmt.eprint(inc_msg)
+		if backend == .Direct {
+			inc_res, inc_msg := incremental_try_client(out_path, src_path, abs_src, test_mode, show_timings, cc.compiler_fp)
+			if inc_res == .Ok {
+				if len(inc_msg) > 0 {
+					fmt.eprint(inc_msg)
+				}
+				if show_timings {
+					fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
+				}
+				return true
 			}
-			if show_timings {
-				fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
-			}
-			return true
 		}
 	}
 	inc_state: ^Incremental_State = nil
-	if cache_on {
+	if cache_on && backend == .Direct {
 		inc_state = new(Incremental_State)
 	}
 	file: src.File
@@ -405,7 +420,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		fp_ptr = &cc.key
 	}
 	rewrite_out: ^packages.Rewriting_Context = nil
-	if cache_on {
+	if cache_on && inc_state != nil {
 		rewrite_out = &inc_state.rewriting
 	}
 	t_load0 := time.tick_now()
@@ -493,7 +508,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 
 	t_emit0 := time.tick_now()
-	image, emit_ok := emit_and_link(&program, show_timings)
+	image, emit_ok := emit_and_link(&program, show_timings, backend)
 	if !emit_ok {
 		return false
 	}

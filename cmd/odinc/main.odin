@@ -6,6 +6,7 @@ import "core:sys/linux"
 import "../../src/driver"
 import "core:strings"
 import "../../src/spike"
+import x64 "../../src/backend/x64"
 
 VERSION :: "0.0.0-dev"
 
@@ -19,10 +20,34 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
-	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache]")
+	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct]")
 	fmt.println("  odinc check <file.odin> [-show-timings]")
-	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache]")
+	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
+}
+
+// parse_backend consumes "-backend:direct" / "-backend:ssa" and reports
+// whether the argument was one of them.
+parse_backend :: proc(arg: string, backend: ^x64.Backend) -> bool {
+	if arg == "-backend:ssa" {
+		backend^ = .SSA
+		return true
+	}
+	if arg == "-backend:direct" {
+		backend^ = .Direct
+		return true
+	}
+	return false
+}
+
+// default_backend lets the e2e runner select a backend through the
+// environment (ODINC_BACKEND=ssa); the CLI flag overrides it.
+default_backend :: proc() -> x64.Backend {
+	value, ok := os.lookup_env("ODINC_BACKEND", context.allocator)
+	if ok && value == "ssa" {
+		return .SSA
+	}
+	return .Direct
 }
 
 main :: proc() {
@@ -50,6 +75,7 @@ main :: proc() {
 		out_path := "a.out"
 		show_timings := false
 		no_cache := false
+		backend := default_backend()
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -65,6 +91,8 @@ main :: proc() {
 				i += 1
 			} else if arg == "-no-cache" {
 				no_cache = true
+				i += 1
+			} else if parse_backend(arg, &backend) {
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
@@ -90,7 +118,7 @@ main :: proc() {
 		}
 		defer delete(data)
 
-		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache) {
+		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache, backend) {
 			os.exit(1)
 		}
 
@@ -99,6 +127,7 @@ main :: proc() {
 		out_path := "odinc_test_bin"
 		show_timings := false
 		no_cache := false
+		backend := default_backend()
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -114,6 +143,8 @@ main :: proc() {
 				i += 1
 			} else if arg == "-no-cache" {
 				no_cache = true
+				i += 1
+			} else if parse_backend(arg, &backend) {
 				i += 1
 			} else if len(arg) > 0 && arg[0] == '-' {
 				fmt.eprintfln("odinc: unknown option %q", arg)
@@ -137,7 +168,7 @@ main :: proc() {
 			os.exit(1)
 		}
 		defer delete(data)
-		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache) {
+		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache, backend) {
 			os.exit(1)
 		}
 		{
