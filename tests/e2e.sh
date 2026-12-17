@@ -6387,6 +6387,117 @@ main :: proc() {
 	fmt.println(ok2)
 }'
 
+# Regressions: nested declarations and generic inference gaps found while
+# building the official stdlib test suites (encoding/cbor, container).
+build_and_run cbor_generic_bitset_underlying 3 'package main
+check :: proc($Backing: typeid) -> int {
+	Flag :: enum { First = 0, Second = 9, Last = 12 }
+	Flags :: bit_set[Flag; Backing]
+	v := Flags{.First, .Second, .Last}
+	if .Second in v { return 1 }
+	return 0
+}
+main :: proc() -> int {
+	return check(u16) + check(u32) + check(u64)
+}'
+
+build_and_run cbor_slice_alias_literal_addr 42 'package main
+Bytes :: []byte
+Text :: string
+Value :: union {
+	^Bytes,
+	^Text,
+	int,
+}
+Holder :: struct {
+	value: Value,
+}
+main :: proc() -> int {
+	b := &Bytes{1, 2, 3}
+	if b^[0] + b^[1] + b^[2] != 6 { return 1 }
+	h := Holder{value = &Bytes{7, 8}}
+	if bl, ok := h.value.(^Bytes); ok {
+		if len(bl^) != 2 || bl^[1] != 8 { return 2 }
+	} else {
+		return 3
+	}
+	t := &Text{}
+	if len(t^) != 0 { return 4 }
+	return 42
+}'
+
+build_and_run cbor_simd_broadcast_literal 42 'package main
+S :: struct { vec: #simd[4]f64 }
+main :: proc() -> int {
+	s := S{vec = 2}
+	sa := transmute([4]f64)s.vec
+	if sa[0] != 2.0 || sa[3] != 2.0 { return 1 }
+	v: #simd[4]f32 = 3
+	va := transmute([4]f32)v
+	if va[3] != 3.0 { return 2 }
+	w: #simd[4]int = 5
+	wa := transmute([4]int)w
+	if wa[2] != 5 { return 3 }
+	return 42
+}'
+
+build_and_run cbor_unary_float_const_to_int 42 'package main
+Case :: struct { data: string, nsec: i64, valid: bool }
+main :: proc() -> int {
+	cases := [?]Case{
+		{"a", 1363896240 * 1e9, true},
+		{"b", -25e8, true},
+	}
+	if cases[1].nsec != -2500000000 { return 1 }
+	if cases[0].nsec != 1363896240000000000 { return 2 }
+	return 42
+}'
+
+build_and_run cbor_quaternion_literal_wide 42 'package main
+main :: proc() -> int {
+	q := quaternion(w = 1, x = 2, y = 3, z = 4)
+	if size_of(q) != 32 { return 1 }
+	r: quaternion256 = q
+	if size_of(r) != 32 { return 2 }
+	return 42
+}'
+
+build_and_run cbor_ref_switch_union 42 'package main
+Value :: union {
+	string,
+	int,
+}
+main :: proc() -> int {
+	arr := []Value{"hi", 7}
+	total := 0
+	for &c in arr {
+		switch &v in c {
+		case string:
+			total += len(v)
+		case int:
+			total += v
+		}
+	}
+	if total != 9 { return 1 }
+	return 42
+}'
+
+build_and_run container_nested_distinct_union 42 'package main
+identity :: proc($T: typeid, v: T) -> T { return v }
+main :: proc() -> int {
+	D :: distinct string
+	U :: union { D, int }
+	n := identity(int, 3)
+	if n != 3 { return 9 }
+	x: U = D("hi")
+	if d, ok := x.(D); ok {
+		if string(d) != "hi" { return 1 }
+	} else {
+		return 2
+	}
+	return 42
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
