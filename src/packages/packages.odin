@@ -2625,6 +2625,11 @@ builtin_member_name :: proc(member: string) -> string {
 
 @(private)
 target_is_empty :: proc(target: ^Package) -> bool {
+	// A package served from its interface has no files but is not empty: its
+	// symbol table comes from the stored manifest.
+	if target.skip_parse {
+		return false
+	}
 	if len(target.files) == 0 {
 		return true
 	}

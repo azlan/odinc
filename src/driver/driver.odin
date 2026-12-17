@@ -176,13 +176,31 @@ dump_program :: proc(path: string, program: ^checked.Program) {
 
 	proc_names := make([dynamic]string, 0, len(program.procs))
 	defer delete(proc_names)
-	for &p in program.procs {
-		append(&proc_names, p.name)
+	for &p, i in program.procs {
+		// A generic specialization is identified by its canonical
+		// instantiation key: the serial suffix in its name (and therefore the
+		// name itself) depends on the global instantiation order, which a run
+		// that imports specializations from an interface does not reproduce.
+		if key, has_key := program.inst_keys[i]; has_key {
+			append(&proc_names, key)
+		} else {
+			append(&proc_names, p.name)
+		}
 	}
 	slice.sort(proc_names[:])
+	printed := make(map[string]bool, len(proc_names))
+	defer delete(printed)
 	for name in proc_names {
-		for &p in program.procs {
-			if p.name != name { continue }
+		if printed[name] {
+			continue
+		}
+		printed[name] = true
+		for &p, i in program.procs {
+			label := p.name
+			if key, has_key := program.inst_keys[i]; has_key {
+				label = key
+			}
+			if label != name { continue }
 			fmt.sbprintf(&b, "proc %s foreign=%v ctx=%v ret=%s", name, p.is_foreign, p.has_context, types.type_key(&program.types, p.return_type))
 			for l in p.locals {
 				fmt.sbprintf(&b, " local %s:%s", l.name, types.type_key(&program.types, l.type))
