@@ -3138,12 +3138,23 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		{
 			// Brace literals against aggregate expected types (slice/array/
 			// struct fields) are aggregate literals, not bit_sets.
-			if env.expected_type != types.INVALID {
-				ek_sl2 := types.kind_of(env.tt, strip_distinct_id(env.tt, env.expected_type))
+			expected_agg := env.expected_type
+			if expected_agg == types.INVALID && e.type_expr != nil {
+				scratch_agg: diag.List
+				if te_id, te_ok := resolve_type_expr(env.tt, e.type_expr, &scratch_agg, "literal type"); te_ok {
+					ek_te := types.kind_of(env.tt, strip_distinct_id(env.tt, te_id))
+					if ek_te == .Slice || ek_te == .Array || ek_te == .Struct || ek_te == .Matrix || ek_te == .Soa {
+						expected_agg = te_id
+					}
+				}
+				diag.destroy(&scratch_agg)
+			}
+			if expected_agg != types.INVALID {
+				ek_sl2 := types.kind_of(env.tt, strip_distinct_id(env.tt, expected_agg))
 				if ek_sl2 == .Slice || ek_sl2 == .Array || ek_sl2 == .Struct || ek_sl2 == .Matrix || ek_sl2 == .Soa {
-					target_sl2 := env.expected_type
+					target_sl2 := expected_agg
 					if ek_sl2 == .Slice {
-						target_sl2 = types.add_array(env.tt, types.elem_of(env.tt, strip_distinct_id(env.tt, env.expected_type)), len(e.args))
+						target_sl2 = types.add_array(env.tt, types.elem_of(env.tt, strip_distinct_id(env.tt, expected_agg)), len(e.args))
 					}
 					buf_sl2 := make([]u8, types.size_of(env.tt, target_sl2))
 					inits_sl2: [dynamic]checked.Global_Init
@@ -3152,7 +3163,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 							if ni_sl2.bytes != nil { delete(ni_sl2.bytes) }
 						}
 						delete(inits_sl2)
-						return Const_Value{type = env.expected_type, bytes = buf_sl2}, true
+						return Const_Value{type = expected_agg, bytes = buf_sl2}, true
 					}
 					for &ni_sl3 in inits_sl2 {
 						if ni_sl3.bytes != nil { delete(ni_sl3.bytes) }
@@ -4798,7 +4809,16 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	if try_lower_slice_const(env, entry) {
 		return true
 	}
+	saved_expected := env.expected_type
+	if entry.decl.type_expr != nil {
+		scratch_et: diag.List
+		if tid_exp, tid_exp_ok := resolve_type_expr(env.tt, entry.decl.type_expr, &scratch_et, "type"); tid_exp_ok {
+			env.expected_type = tid_exp
+		}
+		diag.destroy(&scratch_et)
+	}
 	val, val_ok := const_eval_expr(env, entry.decl.expr, false)
+	env.expected_type = saved_expected
 	if !val_ok {
 		if is_retry {
 			resize(&env.diags.items, saved_nd_retry)
