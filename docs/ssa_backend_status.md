@@ -1,6 +1,6 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.10 complete for the subset lowered by `src/ir/lower.odin` (scalars
+Status: M8.11 complete for the subset lowered by `src/ir/lower.odin` (scalars
 plus 2-word string/slice/any/complex128/i128 values, their ABI words and
 returns, with the full register file allocatable, GVN and dominator-scoped
 store forwarding in the pass list, switch statements, string literals and
@@ -10,8 +10,11 @@ the default backend. The register allocator is selectable with
 `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
 and the IR pass pipeline with `-ssa-passes:basic` (default) or
 `-ssa-passes:off` (the pre-pass reference, byte-identical to M8.3 output).
-`ODINC_SSA_VERIFY=1` runs the machine-level allocation verifier, and
-`ODINC_SSA_NOSPLIT=1` disables second-chance splitting for A/B measurements.
+`ODINC_SSA_VERIFY=1` runs the machine-level allocation verifier,
+`ODINC_SSA_NOSPLIT=1` disables second-chance splitting for A/B measurements,
+and `ODINC_SSA_ONLY`/`ODINC_SSA_SKIP` (comma-separated procedure-name
+substrings) narrow which procedures the SSA backend emits, for bisecting a
+miscompile.
 
 ## What the SSA backend compiles today
 
@@ -216,8 +219,8 @@ registers (or a 16-byte slot), which is exercised end to end.
   literals/conversions, and indexing a string or slice (bounds check with a
   `Trap`).
 - Not covered yet (the procedure falls back to the direct emitter): string
-  concatenation or equality (runtime helpers), slicing a pair, and 2-word
-  values in switches or multi-returns.
+  concatenation, string/slice/complex comparison (contents, not words),
+  slicing a pair, and 2-word values in switches or multi-returns.
 
 ### Machine verifier (M8.5)
 
@@ -242,6 +245,15 @@ all-spilled reference stays byte-identical):
   move or disappears;
 - re-fusing a materialized compare with its branch: `Cmp; Setcc d; Test d;
   Jcc Ne` becomes `Cmp; Setcc d; Jcc <pred>` (`Setcc` does not modify flags).
+
+Both peepholes keep their facts along straight-line code only: a `Label`
+starts a block that other predecessors can jump to, so the extension facts and
+the pending compare are reset there (M8.11). `Adc`/`Sbb` count as flag writers
+too, since the 2-word add/sub legalization puts them right after the
+flags-setting low word. The rewrite also keeps the old instruction slice alive
+until it is done: `defer delete(fn.insts)` after `fn.insts = out` frees the new
+slice (Odin evaluates deferred operands at scope exit), which left every
+linear-scan procedure reading freed MIR (M8.11).
 
 ### Register allocation (M8.7): the full register file
 
@@ -331,6 +343,46 @@ as `folded reload(s)`.
   77 ms, SSA+spill 104 ms. Linear scan recovers roughly a quarter to a third
   of the all-spilled overhead and beats the direct emitter here; these are
   not gates.
+
+### M8.11 evidence
+
+The M8.10 finding "the SSA-built compiler crashes compiling programs that
+import core:fmt" reproduced at this HEAD for both allocators and both pass
+modes, so it was not mem2reg-exposed. The root cause is in the post-allocation
+peepholes (linear scan only, which is why `-ssa-regalloc:spill` looked clean):
+
+- `ra_peephole_normalize` and `ra_peephole_cmp_jcc` installed their rewritten
+  instruction slice and then freed it: `defer delete(fn.insts)` reads
+  `fn.insts` at scope exit, after `fn.insts = out`. Every linear-scan
+  procedure was encoded from freed memory; whether the stale bytes were
+  still intact was a matter of allocation luck, so symptoms moved between
+  builds (wrong type errors in sema, then wrong casts).
+- The same two passes carried per-register facts and the pending
+  compare/branch across `Label`s, where another predecessor can enter with
+  different flags or a different extension state.
+
+Evidence: `odinc build cmd/odinc/main.odin -backend:ssa` (linear scan, passes
+on) now produces a compiler that builds and runs fmt-importing programs
+(`fmt.println` prints and exits 0); it also self-hosts (an SSA-built compiler
+building itself with `-backend:ssa`) and the second generation passes the
+`src/ir` differential corpus with the same results as the baseline binary.
+`ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1` on the self-host build report no
+allocation failures and no verifier failure after mem2reg. A mem2reg-only
+pipeline (temporary local switch, not committed) also passes the whole e2e
+suite apart from the pre-existing failures below, so no mem2reg defect is
+currently reproducible.
+
+Also in this round: string/slice/complex comparisons fall back to the direct
+emitter again (the 2-word `ICmp` compares the data pointer and length, not the
+contents - a string equality in a `#force_inline` helper had made every
+keyword in `src/lexer` compare as an identifier), and the production parser no
+longer reads a `(` on the next line as a type argument list (`x: Token`
+followed by a parenthesized statement used to parse as `Token(...)`).
+
+Remaining, pre-existing on main and not from this round: `pair_bitset128`
+under SSA (exit 11 vs 15), a variadic-call segfault under SSA
+(`internal_variadic_procedures`), the incremental-daemon tests under SSA (the
+daemon is intentionally bypassed), and the load-flaky bst timing gate.
 
 ### M8.9 evidence
 
