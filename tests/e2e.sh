@@ -6591,6 +6591,51 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run mem_copy_block_and_tail 42 'package main
+import "base:intrinsics"
+
+main :: proc() -> int {
+	// Sizes around the 8-byte block boundary, with unaligned destinations.
+	for size in 0 ..= 40 {
+		for shift in 0 ..= 7 {
+			src := make([]byte, size + 8)
+			defer delete(src)
+			dst := make([]byte, size + 16)
+			defer delete(dst)
+			for i in 0 ..< len(src) { src[i] = byte(i * 37 + 11) }
+			for i in 0 ..< len(dst) { dst[i] = 0xAA }
+			intrinsics.mem_copy(raw_data(dst[shift:]), raw_data(src), size)
+			for i in 0 ..< size {
+				if dst[shift + i] != src[i] { return 1 }
+			}
+			if shift > 0 && dst[shift - 1] != 0xAA { return 2 }
+			if shift + size < len(dst) && dst[shift + size] != 0xAA { return 3 }
+		}
+	}
+	// Overlapping mem_move must behave like memmove in both directions.
+	buf := make([]byte, 64)
+	defer delete(buf)
+	for dir in 0 ..< 2 {
+		for i in 0 ..< len(buf) { buf[i] = byte(i) }
+		if dir == 0 {
+			intrinsics.mem_move(raw_data(buf), raw_data(buf[8:]), 32)
+			for i in 0 ..< 32 { if buf[i] != byte(i + 8) { return 4 } }
+		} else {
+			intrinsics.mem_move(raw_data(buf[8:]), raw_data(buf), 32)
+			for i in 0 ..< 32 { if buf[8 + i] != byte(i) { return 5 } }
+		}
+	}
+	// A large copy exercises the block loop.
+	big_src := make([]byte, 100_000)
+	defer delete(big_src)
+	big_dst := make([]byte, 100_000)
+	defer delete(big_dst)
+	for i in 0 ..< len(big_src) { big_src[i] = byte(i * 131 + i / 7) }
+	intrinsics.mem_copy(raw_data(big_dst), raw_data(big_src), len(big_src))
+	for i in 0 ..< len(big_dst) { if big_dst[i] != big_src[i] { return 6 } }
+	return 42
+}'
+
 build_and_run type_intrinsic_conversions 42 'package main
 import "base:intrinsics"
 g :: #force_inline proc "contextless" (v: $T) -> (u: intrinsics.type_integer_to_unsigned(T)) where intrinsics.type_is_integer(T) {

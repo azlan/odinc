@@ -655,6 +655,9 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 			relocations = module.relocations,
 			interpreter = interp,
 			libraries = extra_libs[:],
+			tls_template_off = module.tls_template_off,
+			tls_template_size = module.tls_template_size,
+			tls_align = module.tls_align,
 		})
 		if dynamic_err != .None {
 			fmt.eprintfln("odinc: dynamic link failed: %v", dynamic_err)

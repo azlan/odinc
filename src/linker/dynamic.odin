@@ -18,6 +18,10 @@ Dynamic_Image :: struct {
 	relocations: []elf.Relocation,
 	interpreter: string,
 	libraries: []string,
+	// Thread-local storage initialization image, laid out inside `data`.
+	tls_template_off:  int,
+	tls_template_size: int,
+	tls_align:         int,
 }
 
 Dynamic_Error :: enum {
@@ -199,7 +203,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	start_stub_size := 33
 
 	// Layout: everything lives in one RWX PT_LOAD mapped at DYNAMIC_BASE.
-	interp_off := 64 + 4 * 56 // ELF header + 4 program headers
+	interp_off := 64 + 5 * 56 // ELF header + 5 program headers
 	interp_len := len(image.interpreter) + 1
 	dynstr_off := d_align(interp_off + interp_len, 8)
 	dynsym_off := d_align(dynstr_off + len(dynstr), 8)
@@ -213,7 +217,11 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	text_len := len(image.text)
 	rodata_off := d_align(text_off + text_len, 16)
 	rodata_len := len(image.rodata)
-	data_off := d_align(rodata_off + rodata_len, 16)
+	data_align := 16
+	if image.tls_align > data_align {
+		data_align = image.tls_align
+	}
+	data_off := d_align(rodata_off + rodata_len, data_align)
 	data_len := len(image.data)
 	total := data_off + data_len
 	if total < int(PAGE_SIZE_U64) {
@@ -239,7 +247,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	d_put_u32(buf, 48, 0)
 	d_put_u16(buf, 52, 64)
 	d_put_u16(buf, 54, 56)
-	d_put_u16(buf, 56, 4)
+	d_put_u16(buf, 56, 5)
 	d_put_u16(buf, 58, 0)
 	d_put_u16(buf, 60, 0)
 	d_put_u16(buf, 62, 0)
@@ -251,6 +259,15 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	write_phdr(buf, ph, 3, 4, u64(interp_off), dyn_vaddr(interp_off), u64(interp_len), u64(interp_len), 1) // PT_INTERP
 	ph += 56
 	write_phdr(buf, ph, 2, 6, u64(dynamic_off), dyn_vaddr(dynamic_off), u64(dynamic_size), u64(dynamic_size), 8) // PT_DYNAMIC
+	ph += 56
+	if image.tls_template_size > 0 {
+		align := max(image.tls_align, 1)
+		tls_off := data_off + image.tls_template_off
+		tls_memsz := (image.tls_template_size + align - 1) / align * align
+		write_phdr(buf, ph, 7, 4, u64(tls_off), dyn_vaddr(tls_off), u64(image.tls_template_size), u64(tls_memsz), u64(align)) // PT_TLS
+	} else {
+		write_phdr(buf, ph, 0, 0, 0, 0, 0, 0, 0) // PT_NULL
+	}
 	ph += 56
 	write_phdr(buf, ph, 0x6474E551, 6, 0, 0, 0, 0, 0x10) // PT_GNU_STACK RW
 

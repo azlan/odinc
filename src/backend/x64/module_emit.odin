@@ -21,6 +21,11 @@ Emitted_Module :: struct {
 	entry_offset:  int,
 	symbols:       []elf.Symbol,
 	relocations:   []elf.Relocation,
+	// Thread-local storage image (offset into .data) and its alignment, for
+	// the PT_TLS segment of dynamically linked executables.
+	tls_template_off:  int,
+	tls_template_size: int,
+	tls_align:         int,
 	// SSA backend statistics: procedures it emitted, procedures that fell
 	// back to the direct emitter, and virtual-register allocation totals
 	// (vregs, spilled vregs, vregs in registers). Zero when the direct backend
@@ -137,9 +142,14 @@ Module_Builder :: struct {
 	tls_template_off: int,
 	tls_template_size: int,
 	tls_block_size: int,
+	tls_align: int,
 	tls_registry_off: int,
 	tls_lock_off: int,
 	tls_addr_off: int,
+	// When true the output has no ELF loader, so thread-local globals go
+	// through the mmap-based registry helper. Dynamic executables get a
+	// PT_TLS segment instead and access TLS directly off the thread pointer.
+	freestanding: bool,
 	ti_data_start: int,
 	ti_region: Proc_Emit_Range,
 }
@@ -2104,6 +2114,15 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 @(private)
 emit_tls_addr :: proc(p: ^Proc_Builder, global_index: int) {
 	e := &p.m.e
+	if !p.m.freestanding {
+		// Dynamic executable: the loader places this module's PT_TLS block
+		// immediately below the thread pointer, so a thread-local address is
+		// a single fs-relative load at a link-time offset.
+		disp := i32(p.m.tls_offsets[global_index] - align_up_int(p.m.tls_template_size, p.m.tls_align))
+		append(&e.code, 0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0) // mov rax, fs:[0]
+		lea_r64_m64(e, .RAX, .RAX, disp)
+		return
+	}
 	push_r64(e, .RCX)
 	push_r64(e, .RSI)
 	push_r64(e, .RDX)
@@ -9298,12 +9317,49 @@ emit_abort_with_message :: proc(p: ^Proc_Builder, bytes: []u8) {
 	ud2(e)
 }
 
+// Copy RDX bytes from [RAX] to [RCX], forwards. Large copies use `rep movsb`
+// (ERMS/FSRM turn it into wide block moves in hardware); medium ones copy
+// eight bytes per iteration; the tail is byte-wise. This is the variable-size
+// memory primitive behind copy/mem_copy/mem_move, append growth and aggregate
+// assignment, so it must not degrade to one byte per iteration. Post-state
+// matches the old byte loop: RAX/RCX advanced by the size, RDX zero, R8 used
+// (plus RSI/RDI/RCX on the `rep movsb` path).
 @(private)
 emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 	e := &p.m.e
-	loop_label := new_label(p)
+	word_loop := new_label(p)
+	tail_label := new_label(p)
 	done_label := new_label(p)
-	bind_label(p, loop_label)
+	small_label := new_label(p)
+	cmp_r64_imm32(e, .RDX, 128)
+	emit_jcc(p, .B, small_label)
+	// rep movsb: RSI/RDI are caller-saved scratch in emitted code, but save
+	// them anyway so this stays a drop-in replacement for the byte loop.
+	push_r64(e, .RSI)
+	push_r64(e, .RDI)
+	mov_r64_r64(e, .RSI, .RAX)
+	mov_r64_r64(e, .RDI, .RCX)
+	mov_r64_r64(e, .RCX, .RDX)
+	append(&e.code, 0xFC)    // cld
+	append(&e.code, 0xF3, 0xA4) // rep movsb
+	mov_r64_r64(e, .RAX, .RSI)
+	mov_r64_r64(e, .RCX, .RDI)
+	xor_r32_r32(e, .RDX, .RDX)
+	pop_r64(e, .RDI)
+	pop_r64(e, .RSI)
+	emit_jmp(p, done_label)
+	bind_label(p, small_label)
+	cmp_r64_imm32(e, .RDX, 8)
+	emit_jcc(p, .B, tail_label)
+	bind_label(p, word_loop)
+	mov_r64_m64(e, .R8, .RAX, 0)
+	mov_m64_r64(e, .RCX, 0, .R8)
+	add_r64_imm32(e, .RAX, 8)
+	add_r64_imm32(e, .RCX, 8)
+	sub_r64_imm32(e, .RDX, 8)
+	cmp_r64_imm32(e, .RDX, 8)
+	emit_jcc(p, .AE, word_loop)
+	bind_label(p, tail_label)
 	test_r64_r64(e, .RDX, .RDX)
 	emit_jcc(p, .E, done_label)
 	movzx_r32_m8(e, .R8, .RAX, 0)
@@ -9311,7 +9367,7 @@ emit_runtime_byte_copy :: proc(p: ^Proc_Builder) {
 	add_r64_imm32(e, .RAX, 1)
 	add_r64_imm32(e, .RCX, 1)
 	sub_r64_imm32(e, .RDX, 1)
-	emit_jmp(p, loop_label)
+	emit_jmp(p, tail_label)
 	bind_label(p, done_label)
 }
 
@@ -18942,6 +18998,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 @(private)
 emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool, capture: ^Emit_Capture) {
 	program := m.program
+	m.freestanding = freestanding
 	proc_count := len(program.procs)
 	m.reachable, m.reachable_globals = compute_reachable_procs(program, &m.needed_ti_table)
 	entry_lens := emit_lens(m)
@@ -19024,7 +19081,9 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 	}
 
 	// Thread-local globals are not used from .data: each thread gets a block
-	// (see ensure_tls_addr_helper) copied from this template.
+	// copied from this template. Dynamic executables expose it as PT_TLS and
+	// access it off the thread pointer (see emit_tls_addr); freestanding ones
+	// keep the mmap-based registry helper (see ensure_tls_addr_helper).
 	m.tls_offsets = make([]int, len(program.globals))
 	for i_tls_init in 0 ..< len(m.tls_offsets) {
 		m.tls_offsets[i_tls_init] = -1
@@ -19034,6 +19093,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		defer delete(tls_template)
 		tls_cur := 0
 		tls_any := false
+		tls_align := 1
 		for &g_tls, i_tls in program.globals {
 			if !g_tls.is_thread_local || !m.reachable_globals[i_tls] || g_tls.is_foreign {
 				continue
@@ -19043,6 +19103,9 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			al_tls := types.align_of(&program.types, g_tls.type)
 			if al_tls < 1 {
 				al_tls = 1
+			}
+			if al_tls > tls_align {
+				tls_align = al_tls
 			}
 			off_tls := align_up_int(tls_cur, al_tls)
 			for len(tls_template) < off_tls {
@@ -19097,7 +19160,8 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			tls_cur = off_tls + sz_tls
 		}
 		if tls_any {
-			for len(m.data) % 8 != 0 {
+			m.tls_align = tls_align
+			for len(m.data) % tls_align != 0 {
 				append(&m.data, 0)
 			}
 			m.tls_template_off = len(m.data)
@@ -19105,18 +19169,20 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 				append(&m.data, b_tls)
 			}
 			m.tls_template_size = len(tls_template)
-			for len(m.data) % 8 != 0 {
-				append(&m.data, 0)
+			if freestanding {
+				for len(m.data) % 8 != 0 {
+					append(&m.data, 0)
+				}
+				m.tls_registry_off = len(m.data)
+				for _ in 0 ..< 131072 {
+					append(&m.data, 0)
+				}
+				m.tls_lock_off = len(m.data)
+				for _ in 0 ..< 8 {
+					append(&m.data, 0)
+				}
+				m.tls_block_size = align_up_int(max(tls_cur, 1), 4096)
 			}
-			m.tls_registry_off = len(m.data)
-			for _ in 0 ..< 131072 {
-				append(&m.data, 0)
-			}
-			m.tls_lock_off = len(m.data)
-			for _ in 0 ..< 8 {
-				append(&m.data, 0)
-			}
-			m.tls_block_size = align_up_int(max(tls_cur, 1), 4096)
 		}
 	}
 
@@ -19351,6 +19417,9 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		entry_offset = 0,
 		symbols = symbols,
 		relocations = relocs,
+		tls_template_off = m.tls_template_off,
+		tls_template_size = m.tls_template_size,
+		tls_align = m.tls_align,
 		ssa_procs = m.ssa.emitted,
 		ssa_fallbacks = m.ssa.fell_back,
 		ssa_vregs = m.ssa.vregs,

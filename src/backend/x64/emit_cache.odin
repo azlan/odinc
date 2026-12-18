@@ -208,6 +208,7 @@ Emit_Cache :: struct {
 	tls_template_off:  int,
 	tls_template_size: int,
 	tls_block_size:    int,
+	tls_align:         int,
 	tls_registry_off:  int,
 	tls_lock_off:      int,
 	tls_addr_off:      int,
@@ -317,6 +318,7 @@ emit_module_replay :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cach
 	m.tls_template_off = cache.tls_template_off
 	m.tls_template_size = cache.tls_template_size
 	m.tls_block_size = cache.tls_block_size
+	m.tls_align = cache.tls_align
 	m.tls_registry_off = cache.tls_registry_off
 	m.tls_lock_off = cache.tls_lock_off
 	m.tls_addr_off = cache.tls_addr_off
@@ -642,6 +644,7 @@ store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capt
 	cache.tls_template_off = m.tls_template_off
 	cache.tls_template_size = m.tls_template_size
 	cache.tls_block_size = m.tls_block_size
+	cache.tls_align = m.tls_align
 	cache.tls_registry_off = m.tls_registry_off
 	cache.tls_lock_off = m.tls_lock_off
 	cache.tls_addr_off = m.tls_addr_off
