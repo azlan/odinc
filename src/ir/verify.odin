@@ -641,7 +641,7 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 				break
 			}
 		}
-	case .Proc_Addr, .Global_Addr, .Map_Info:
+	case .Proc_Addr, .Global_Addr, .Map_Info, .Type_Info:
 		if len(args) != 0 {
 			verr(errs, "%s: takes no operands", ctx)
 		}

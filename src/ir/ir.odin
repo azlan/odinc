@@ -45,7 +45,8 @@ Inst_Kind :: enum u8 {
 	Const_Str,
 	Global_Addr,
 	Proc_Addr,
-	Map_Info, // address of the runtime map info for the map type in int_value
+	Map_Info,  // address of the runtime map info for the map type in int_value
+	Type_Info, // address of the runtime type info for the type in int_value
 	Undef,
 	Phi,
 	Copy,
@@ -506,6 +507,11 @@ proc_addr :: proc(b: ^Builder, type: types.ID, proc_index: int) -> Value_ID {
 // (the backend patches it like a procedure address).
 map_info :: proc(b: ^Builder, type: types.ID, map_type: types.ID) -> Value_ID {
 	return append_inst(b, Inst{kind = .Map_Info, type = type, int_value = u64(map_type)})
+}
+
+// type_info materializes the address of the runtime type info for `tid`.
+type_info :: proc(b: ^Builder, type: types.ID, tid: types.ID) -> Value_ID {
+	return append_inst(b, Inst{kind = .Type_Info, type = type, int_value = u64(tid)})
 }
 
 global_addr :: proc(b: ^Builder, type: types.ID, global_index: int) -> Value_ID {

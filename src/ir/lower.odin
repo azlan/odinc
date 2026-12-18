@@ -2008,6 +2008,16 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Caller_Location:
 		return lower_caller_location(l, e)
 
+	case .Type_Info_Of:
+		// The static type info address is patched like a procedure address.
+		// The dynamic form (a runtime typeid indexing the type table) is not
+		// lowered.
+		if e.dyn_ti {
+			lower_fail(l, "type_info_of of a runtime type id")
+			return INVALID_VALUE
+		}
+		return type_info(&l.b, types.RAWPTR, types.ID(e.int_value))
+
 	case .Raw_Data:
 		// raw_data(x): the data word of a slice/string/dynamic array, or the
 		// address of an array (and the pointer itself for pointer operands),

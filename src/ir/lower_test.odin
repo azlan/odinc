@@ -2134,6 +2134,25 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Static type_info_of: a MIR fixup patched like a procedure address.
+		"type_info_of",
+		`package main
+import "base:runtime"
+info_size :: #force_no_inline proc(ti: ^runtime.Type_Info) -> int {
+	return ti.size
+}
+info_align :: #force_no_inline proc(ti: ^runtime.Type_Info) -> int {
+	return ti.align
+}
+main :: proc() -> int {
+	if info_size((^runtime.Type_Info)(type_info_of(int))) != 8 { return 1 }
+	if info_size((^runtime.Type_Info)(type_info_of([4]u8))) != 4 { return 2 }
+	if info_align((^runtime.Type_Info)(type_info_of(f64))) != 8 { return 3 }
+	if info_align((^runtime.Type_Info)(type_info_of(u8))) != 1 { return 4 }
+	return 42
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {
