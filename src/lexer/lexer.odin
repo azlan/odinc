@@ -1195,29 +1195,61 @@ scan_float :: proc(l: ^Lexer) -> Token #no_bounds_check {
 scan_int :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	text := l.file.text
 	start := l.pos
+	n := len(text)
 
-	// Fast path: a plain decimal digit run of at most 18 digits (never
-	// overflows u64) that ends at a non-identifier byte. Anything with a
-	// base prefix, separator, imaginary suffix or a longer digit run falls
-	// through to the general scanner below.
-	{
-		p := l.pos
-		v := u64(0)
-		for p < len(text) {
+	// Fast path: a short digit run in a supported base that cannot overflow
+	// u64 and ends at a non-identifier byte. Most literals in real code hit
+	// this; the general scanner (wide values, separators, suffixes, invalid
+	// digits) lives in its own proc so this path keeps a small frame.
+	p := start
+	base := u64(10)
+	max_digits := 18
+	if text[p] == '0' && p + 1 < n {
+		switch text[p + 1] {
+		case 'x', 'X':
+			base, max_digits, p = 16, 15, p + 2
+		case 'o', 'O':
+			base, max_digits, p = 8, 20, p + 2
+		case 'b', 'B':
+			base, max_digits, p = 2, 62, p + 2
+		}
+	}
+	v := u64(0)
+	nd := 0
+	if base == 10 {
+		for p < n {
 			d := text[p] - '0'
 			if d > 9 {
 				break
 			}
 			v = v * 10 + u64(d)
 			p += 1
+			nd += 1
 		}
-		if p - l.pos <= 18 && (p >= len(text) || !is_ident_continue(text[p])) {
-			l.pos = p
-			tok := Token{kind = .Int_Lit, pos = u32(start), end = u32(p)}
-			tok.num.int.value = v
-			return tok
+	} else {
+		for p < n && nd < max_digits {
+			d, d_ok := digit_value(text[p])
+			if !d_ok || d >= base {
+				break
+			}
+			v = v * base + d
+			p += 1
+			nd += 1
 		}
 	}
+	if nd > 0 && nd <= max_digits && (p >= n || !is_ident_continue(text[p])) {
+		l.pos = p
+		tok := Token{kind = .Int_Lit, pos = u32(start), end = u32(p)}
+		tok.num.int.value = v
+		return tok
+	}
+
+	return scan_int_general(l, start)
+}
+
+@(private)
+scan_int_general :: proc(l: ^Lexer, start: int) -> Token #no_bounds_check {
+	text := l.file.text
 
 	base := u64(10)
 
