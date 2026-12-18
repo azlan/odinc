@@ -8013,6 +8013,94 @@ main :: proc() {
 	defer do return
 }'
 
+build_and_run if_do_nested_if 0 'package main
+main :: proc() -> int {
+	x := 0
+	if true do if false do x = 1
+	return x
+}'
+
+build_and_run if_do_for 2 'package main
+main :: proc() -> int {
+	x := 0
+	if true do for i := 0; i < 2; i += 1 { x += 1 }
+	return x
+}'
+
+build_and_run if_do_switch 1 'package main
+main :: proc() -> int {
+	x := 0
+	if true do switch x { case 0: x = 1 }
+	return x
+}'
+
+build_and_run for_inclusive_range_do 6 'package main
+main :: proc() -> int {
+	x := 0
+	for i in 0..=3 do x += i
+	return x
+}'
+
+build_and_run when_file_scope_do_semi_else 2 'package main
+when false do FOO :: 1; else { FOO :: 2 }
+main :: proc() -> int {
+	return FOO
+}'
+
+build_and_run when_file_scope_do_nested 2 'package main
+when true do when false { FOO :: 1 } else { FOO :: 2 }
+main :: proc() -> int {
+	return FOO
+}'
+
+build_and_run when_file_scope_do_proc 0 'package main
+when true do foo :: proc() {}
+main :: proc() { foo() }'
+
+build_and_run one_line_do_rbrace 0 'package main
+main :: proc() { if true do return }'
+
+build_and_run if_do_defer 0 'package main
+main :: proc() {
+	if true do defer noop()
+}
+noop :: proc() {}'
+
+expect_reject for_do_block_body 'expected a normal statement' 'package main
+main :: proc() {
+	for do { }
+}'
+
+expect_reject when_do_block_body 'expected a normal statement' 'package main
+main :: proc() {
+	when true do { }
+}'
+
+expect_reject switch_do "got 'do'" 'package main
+main :: proc() {
+	x := 0
+	switch x do {
+	case 0: x = 1
+	}
+	_ = x
+}'
+
+expect_reject top_level_do "got 'do'" 'package main
+do x := 1'
+
+expect_reject when_file_scope_do_else_same_line "expected ';'" 'package main
+when false do FOO :: 1 else { FOO :: 2 }
+main :: proc() { _ = FOO }'
+
+expect_reject when_file_scope_do_body_next_line 'same line' 'package main
+when true do
+FOO :: 1
+main :: proc() { _ = FOO }'
+
+expect_reject when_file_scope_do_block 'block statement in the file scope' 'package main
+when true do { }
+main :: proc() {}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
