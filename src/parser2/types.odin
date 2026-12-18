@@ -641,6 +641,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		is_raw_union := false
 		is_simple := false
 		has_align := false
+		align_expr: ^Node
 		has_min_field_align := false
 		has_max_field_align := false
 
@@ -675,7 +676,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
 				}
 				has_align = true
-				_ = parse_expr(p, true)
+				align_expr = parse_expr(p, true)
 			case "field_align":
 				if has_min_field_align {
 					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
@@ -738,6 +739,9 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		parser_check_polymorphic_record_parameters(p, polymorphic_params)
 		n := ast_struct_type(p, token, field_list, where_token, where_clauses)
 		n.a = polymorphic_params
+		// d holds the `#align` expression: the lowering maps it to
+		// ast.Struct_Decl.align_expr for `Name :: struct #align(N) {..}`.
+		n.d = align_expr
 		// Keep the directives the official AST stores on the StructType node:
 		// the lowering maps them to ast.Type_Expr.struct_raw_union/struct_packed.
 		if is_raw_union { n.tags |= 1 }

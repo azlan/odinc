@@ -4710,6 +4710,21 @@ main :: proc() -> int {
 	return x
 }'
 
+# `#align` on a struct declaration is a Struct_Decl tag whose value is an
+# expression. parser2 parsed it and dropped the node, so the type kept 8-byte
+# alignment: [2]T stride was 144 instead of 192, for top-level and for local
+# type declarations alike.
+build_and_run_parser2 struct_align_parser2 42 'package main
+Backing :: struct #align(64) { _: [16]byte, data: [128]byte }
+main :: proc() -> int {
+	arr: [2]Backing
+	if uintptr(&arr[1]) - uintptr(&arr[0]) != 192 { return 1 }
+	Local :: struct #align(64) { _: [16]byte, data: [128]byte }
+	larr: [2]Local
+	if uintptr(&larr[1]) - uintptr(&larr[0]) != 192 { return 2 }
+	return 42
+}'
+
 build_and_run never_returning 42 'package main
 die :: proc() -> ! {
 	panic("boom")

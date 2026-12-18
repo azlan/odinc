@@ -566,6 +566,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		sd.is_raw_union = v.tags & 1 != 0
 		sd.is_packed = v.tags & 2 != 0
+		sd.align_expr = lower_expr(l, v.d)
 		declared_s := poly_param_names(l, v.a)
 		saved_ps := len(l.helper.poly_scope)
 		for pn in declared_s {
