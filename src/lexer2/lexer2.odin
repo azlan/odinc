@@ -1597,8 +1597,14 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 								out_ptr = out_ptr + size_of(Token)
 								continue lex_loop
 							} else {
-								kind = .Token_Comment
-								next_p = q
+								curr = q
+								token.kind = .Token_Comment
+								token.pos = u32(tok_pos)
+								token.line = u32(tok_line)
+								token.end = u32(q)
+								token.text = text[tok_pos:q]
+								out_ptr = out_ptr + size_of(Token)
+								continue lex_loop
 							}
 						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '+' {
 							t.curr = curr
@@ -1655,8 +1661,14 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 									out_ptr = out_ptr + size_of(Token)
 									continue lex_loop
 								} else {
-									kind = .Token_Comment
-									next_p = q
+									curr = q
+									token.kind = .Token_Comment
+									token.pos = u32(tok_pos)
+									token.line = u32(tok_line)
+									token.end = u32(q)
+									token.text = text[tok_pos:q]
+									out_ptr = out_ptr + size_of(Token)
+									continue lex_loop
 								}
 							} else if b0 == '*' {
 								t.curr = curr
@@ -1757,9 +1769,15 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 						}
 						next_p = p
 					case:
-						kind = .Token_Invalid
 						tokenizer_err_at(t, int(tok_pos), "Illegal character: %c (%d)", rune(b0), rune(b0))
-						next_p = curr + 1
+						curr = curr + 1
+						token.kind = .Token_Invalid
+						token.pos = u32(tok_pos)
+						token.line = u32(tok_line)
+						token.end = u32(curr)
+						token.text = transmute(string)Raw_String{data = cast([^]u8)(base_text + uintptr(tok_pos)), len = 1}
+						out_ptr = out_ptr + size_of(Token)
+						continue lex_loop
 					}
 				}
 			}
@@ -1774,9 +1792,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 		(cast(^u64)(taddr + 16))^ = u64(u32(tok_pos)) | (u64(u32(curr)) << 32)
 		(cast(^u64)(taddr + 24))^ = u64(tok_line) | (u64(u8(kind)) << 32)
 		v := (cast(^u8)(semi_addr + uintptr(u8(kind))))^
-		if v != 2 {
-			insert_semicolon = v == 1
-		}
+		insert_semicolon = v == 1
 		out_ptr = out_ptr + size_of(Token)
 	}
 	t.curr = curr
