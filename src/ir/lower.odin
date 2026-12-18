@@ -1887,9 +1887,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					return convert(&l.b, .Bitcast, e.type, x)
 				}
 			}
-			if dc == sc && (dc == .Pair_Int || dc == .Pair_Float) {
-				// Same register representation: the bits are already right.
-				return x
+			if dc == sc {
+				if dc == .Pair_Int {
+					// Same words, retyped (returns check the IR value type).
+					return unary(&l.b, .Copy, e.type, x)
+				}
+				if dc == .Pair_Float {
+					// Same register representation: the bits are already right.
+					return x
+				}
 			}
 			lower_fail(l, "transmute of unsupported type")
 			return INVALID_VALUE
@@ -3599,8 +3605,8 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 			continue
 		}
-		if l.fn.values[int(vals[i])].type != r.type {
-			lower_fail(l, "multi-return value type mismatch")
+		if vt := l.fn.values[int(vals[i])].type; vt != r.type {
+			lower_failf(l, "multi-return value type mismatch (%s vs %s, expr %s)", types.name_of(l.tt, vt), types.name_of(l.tt, r.type), stmt.exprs[i].kind)
 			return
 		}
 		dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
@@ -3757,7 +3763,9 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return make_pair(&l.b, dst, x, hi)
 	}
 	if sc == .Pair_Int && dc == .Pair_Int {
-		return x
+		// Same machine representation ({data, len}): retype the words so the
+		// IR value carries the target type (returns check it).
+		return unary(&l.b, .Copy, dst, x)
 	}
 	sk := types.kind_of(l.tt, src)
 	dk := types.kind_of(l.tt, dst)
