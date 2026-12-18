@@ -114,6 +114,10 @@ Lowerer :: struct {
 	// Fallthrough target of the case body currently being lowered
 	// (INVALID_BLOCK outside a switch case).
 	fallthrough_bb: Block_ID,
+	// The procedure (or an enclosing statement) carries #no_bounds_check:
+	// indexing and slicing must not emit trap blocks, matching the direct
+	// emitter.
+	no_bounds_check: bool,
 	failed:     bool,
 	reason:     string, // owned (fmt.aprintf) when set
 	terminated: bool,   // current block already has its terminator
@@ -154,6 +158,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		a = INVALID_VALUE
 	}
 	l.multi_out = INVALID_VALUE
+	l.no_bounds_check = pd.no_bounds_check
 	if pd.is_foreign || pd.is_asm || pd.is_stub || pd.is_builtin_wrapper {
 		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
 	}
@@ -290,6 +295,11 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	if l.failed || l.terminated {
 		return
 	}
+	nbc := stmt.no_bounds_check && !l.no_bounds_check
+	if nbc {
+		l.no_bounds_check = true
+	}
+	defer if nbc { l.no_bounds_check = false }
 	#partial switch stmt.kind {
 	case .Init_Local:
 		local_type := l.pd.locals[stmt.local].type
@@ -1132,16 +1142,18 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 	}
-	low_ok := icmp(&l.b, .Ule, types.BOOL, low, high)
-	high_ok := icmp(&l.b, .Ule, types.BOOL, high, length)
-	ok := binary(&l.b, .And, types.BOOL, low_ok, high_ok)
-	ok_block := create_block(&l.b)
-	trap_block := create_block(&l.b)
-	cond_br(&l.b, ok, ok_block, trap_block)
-	switch_block(&l.b, trap_block)
-	trap(&l.b, .Bounds)
-	switch_block(&l.b, ok_block)
-	l.terminated = false
+	if !l.no_bounds_check {
+		low_ok := icmp(&l.b, .Ule, types.BOOL, low, high)
+		high_ok := icmp(&l.b, .Ule, types.BOOL, high, length)
+		ok := binary(&l.b, .And, types.BOOL, low_ok, high_ok)
+		ok_block := create_block(&l.b)
+		trap_block := create_block(&l.b)
+		cond_br(&l.b, ok, ok_block, trap_block)
+		switch_block(&l.b, trap_block)
+		trap(&l.b, .Bounds)
+		switch_block(&l.b, ok_block)
+		l.terminated = false
+	}
 	elem := types.elem_of(l.tt, base_ty)
 	ptr_type := types.add_pointer(l.tt, elem)
 	data := pair_lo(&l.b, ptr_type, base)
@@ -1162,6 +1174,12 @@ lower_pair_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 	}
 	idx_int := convert_value(l, idx, e.right.type, types.INT)
+	ptr_type := types.add_pointer(l.tt, e.type)
+	data := pair_lo(&l.b, ptr_type, base)
+	stride := types.size_of(l.tt, e.type)
+	if l.no_bounds_check {
+		return elem_ptr(&l.b, data, idx_int, stride, 0, ptr_type)
+	}
 	length := pair_hi(&l.b, types.INT, base)
 	cond := icmp(&l.b, .Ult, types.BOOL, idx_int, length)
 	ok_block := create_block(&l.b)
@@ -1171,9 +1189,6 @@ lower_pair_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	trap(&l.b, .Bounds)
 	switch_block(&l.b, ok_block)
 	l.terminated = false
-	ptr_type := types.add_pointer(l.tt, e.type)
-	data := pair_lo(&l.b, ptr_type, base)
-	stride := types.size_of(l.tt, e.type)
 	return elem_ptr(&l.b, data, idx_int, stride, 0, ptr_type)
 }
 
