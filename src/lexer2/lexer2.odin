@@ -1085,20 +1085,71 @@ scan_string_token :: proc(t: ^Lexer, token: ^Token, quote: rune) #no_bounds_chec
 	finish_token(t, token)
 }
 
+// zero_byte_mask returns 0x80 in every byte of w that is zero and 0 in every
+// other byte. The usual (w - 0x0101..) & ~w & 0x8080.. formula reports a false
+// positive for a 0x01 byte right after a zero byte (the borrow propagates);
+// this variant computes each byte independently: for a zero byte
+// (0 & 0x7f) + 0x7f = 0x7f, so the complement has the high bit set; for any
+// other byte the OR with w | 0x7f covers the high bit.
+@(private)
+zero_byte_mask :: #force_inline proc(w: u64) -> u64 {
+	t := (w & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f
+	return ~(t | w | 0x7f7f7f7f7f7f7f7f)
+}
+
 // scan_block_comment_token expects t at the `*` of the opening `/*`.
 // The comment is scanned as bytes: nesting only depends on '*' and '/', which
 // are never UTF-8 continuation bytes, and newlines are counted on the way.
+// Ordinary comment text is consumed eight bytes at a time (a word with no
+// '*', '/', NUL, non-ASCII byte or newline is one iteration); 21% of the bytes
+// of a stdlib-heavy program are block comments, so the byte loop is hot.
 @(private)
 scan_block_comment_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	text := t.file.text
 	n := len(text)
+	base := uintptr(raw_data(text))
 	i := t.read_curr
 	line_count := t.line_count
+	Z8:     u64 = 0x0101010101010101
+	H8:     u64 = 0x8080808080808080
+	STAR8:  u64 = Z8 * 0x2a
+	SLASH8: u64 = Z8 * 0x2f
+	NL8:    u64 = Z8 * 0x0a
 	for depth := 1; depth > 0; {
-		for i < n {
+		scan: for {
+			for i + 8 <= n {
+				w := (cast(^u64)(base + uintptr(i)))^
+				special := zero_byte_mask(w ~ STAR8) | zero_byte_mask(w ~ SLASH8) | (w & H8) | zero_byte_mask(w)
+				m_nl := zero_byte_mask(w ~ NL8)
+				if special != 0 {
+					// Offset of the first special byte: shift the (nonzero)
+					// mask down byte by byte. Special bytes are rare.
+					off := 0
+					for special & 0xff == 0 {
+						special >>= 8
+						off += 1
+					}
+					// Count the newlines strictly before it: one iteration
+					// per set bit, and newlines are sparse.
+					c := m_nl & ((u64(1) << uint(off * 8)) - 1)
+					for c != 0 {
+						line_count += 1
+						c &= c - 1
+					}
+					i += off
+					break
+				}
+				for c := m_nl; c != 0; c &= c - 1 {
+					line_count += 1
+				}
+				i += 8
+			}
+			if i >= n {
+				break scan
+			}
 			b := text[i]
 			if b == '*' || b == '/' {
-				break
+				break scan
 			}
 			if b - 1 >= 0x7f {
 				// NUL or a non-ASCII byte: let the rune decoder validate it
