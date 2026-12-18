@@ -771,7 +771,26 @@ nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
 		}
 		append(&l.helper.nested_consts, cd)
 	}
-	return marker(l, int(n.list[0].begin), 1, idx, count)
+	m := marker(l, int(n.list[0].begin), 1, idx, count)
+	// Keep the declared names on the marker: the statement list only holds
+	// the marker, so sema's unused-declaration diagnostic needs them here
+	// (mirrors the production parser's nested-const markers).
+	if count == 1 {
+		m.name = n.list[0].text
+		m.name_pos = int(n.list[0].begin)
+	} else if count > 1 {
+		names := make([]string, count)
+		positions := make([]int, count)
+		for i in 0 ..< count {
+			if i < len(n.list) && n.list[i] != nil {
+				names[i] = n.list[i].text
+				positions[i] = int(n.list[i].begin)
+			}
+		}
+		m.names = names
+		m.name_positions = positions
+	}
+	return m
 }
 
 marker :: proc(l: ^Lower, pos: int, kind: u8, idx: int, count: int) -> ^ast.Stmt {
