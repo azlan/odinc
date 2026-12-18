@@ -456,9 +456,18 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		if fn.values[int(inst.result)].class != .Float {
 			verr(errs, "%s: result type must be a float scalar", ctx)
 		}
-	case .Copy, .Bitcast:
+	case .Copy:
 		if need_args(errs, ctx, len(args), 1) && arg_type(fn, args[0]) != inst.type {
 			verr(errs, "%s: operand type %d does not match result type %d", ctx, arg_type(fn, args[0]), inst.type)
+		}
+	case .Bitcast:
+		// A bitcast reinterprets the same bytes: the operand must have the
+		// result's size, not its type (int <-> float, bit_set <-> integer).
+		if need_args(errs, ctx, len(args), 1) {
+			src := arg_type(fn, args[0])
+			if types.size_of(tt, src) != types.size_of(tt, inst.type) {
+				verr(errs, "%s: bitcast operand size %d does not match result size %d", ctx, types.size_of(tt, src), types.size_of(tt, inst.type))
+			}
 		}
 	case .Phi:
 		for a in args {

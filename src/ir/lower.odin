@@ -2074,8 +2074,9 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		elem := types.elem_of(l.tt, base_ty)
-		data_ptr := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, elem))
-		data = load(&l.b, data_ptr, types.add_pointer(l.tt, elem))
+		ep := types.add_pointer(l.tt, elem)
+		data_ptr := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, ep))
+		data = load(&l.b, data_ptr, ep)
 		len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
 		length = load(&l.b, len_ptr, types.INT)
 	} else if is_array {
@@ -2146,15 +2147,18 @@ lower_bit_set_index :: proc(l: ^Lowerer, elem_expr: ^checked.Expr, set_ty: types
 	if l.failed {
 		return INVALID_VALUE
 	}
-	idx = convert_value(l, idx, elem_expr.type, types.INT)
+	// The index stays an unsigned 64-bit word: shifts require operands that
+	// match the result type, and a negative element wraps just like the
+	// direct emitter's subtraction in a 64-bit register.
+	idx = convert_value(l, idx, elem_expr.type, types.U64)
 	if l.failed {
 		return INVALID_VALUE
 	}
 	bound := types.info_of(l.tt, set_ty).bitset_lower
 	if bound > 0 {
-		idx = binary(&l.b, .Sub, types.INT, idx, const_int(&l.b, types.INT, u64(bound)))
+		idx = binary(&l.b, .Sub, types.U64, idx, const_int(&l.b, types.U64, u64(bound)))
 	} else if bound < 0 {
-		idx = binary(&l.b, .Add, types.INT, idx, const_int(&l.b, types.INT, u64(-bound)))
+		idx = binary(&l.b, .Add, types.U64, idx, const_int(&l.b, types.U64, u64(-bound)))
 	}
 	return idx
 }
@@ -2178,18 +2182,25 @@ lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if size == 16 {
 		lo := pair_lo(&l.b, types.U64, set)
 		hi := pair_hi(&l.b, types.U64, set)
-		is_hi := icmp(&l.b, .Uge, types.BOOL, idx, const_int(&l.b, types.INT, 64))
+		is_hi := icmp(&l.b, .Uge, types.BOOL, idx, const_int(&l.b, types.U64, 64))
 		word = select_value(&l.b, types.U64, is_hi, hi, lo)
-		idx = binary(&l.b, .And, types.INT, idx, const_int(&l.b, types.INT, 63))
+		idx = binary(&l.b, .And, types.U64, idx, const_int(&l.b, types.U64, 63))
 	} else if size <= 8 {
 		// A small set is an integer word: reinterpret it (selection emits a
-		// move plus a normalize to the storage width).
+		// move plus a normalize to the storage width) and widen to u64 so the
+		// shift/mask operands all share the result type.
 		storage := bit_set_storage_type(size)
-		if fn_operand_type(l, set) == storage {
-			word = set
-		} else {
-			word = convert(&l.b, .Bitcast, storage, set)
+		w := set
+		if fn_operand_type(l, set) != storage {
+			w = convert(&l.b, .Bitcast, storage, set)
 		}
+		if storage != types.U64 {
+			w = convert_value(l, w, storage, types.U64)
+			if l.failed {
+				return INVALID_VALUE
+			}
+		}
+		word = w
 	} else {
 		lower_failf(l, "membership test of %d-byte bit set", size)
 		return INVALID_VALUE
@@ -2221,13 +2232,15 @@ lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			mask := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), idx)
 			acc = binary(&l.b, .Or, types.U64, acc, mask)
 		}
-		// The value is the set's storage integer (a store then writes exactly
-		// the set's bytes); `in` reinterprets it back.
+		// Narrow to the set's storage width, then carry the value as the set
+		// type itself: a store then writes exactly the set's bytes and `in`
+		// reinterprets it back.
 		storage := bit_set_storage_type(size)
+		word := acc
 		if storage != types.U64 {
-			return convert(&l.b, .Trunc, storage, acc)
+			word = convert(&l.b, .Trunc, storage, acc)
 		}
-		return acc
+		return convert(&l.b, .Bitcast, e.type, word)
 	}
 	if size != 16 {
 		lower_failf(l, "unsupported set literal (%d-byte bit set)", size)
@@ -2242,7 +2255,7 @@ lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
-		is_hi := icmp(&l.b, .Uge, types.BOOL, idx, const_int(&l.b, types.INT, 64))
+		is_hi := icmp(&l.b, .Uge, types.BOOL, idx, const_int(&l.b, types.U64, 64))
 		hi_bb := create_block(&l.b)
 		lo_bb := create_block(&l.b)
 		join_bb := create_block(&l.b)
@@ -2250,7 +2263,7 @@ lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		switch_block(&l.b, hi_bb)
 		l.terminated = false
 		{
-			shift := binary(&l.b, .And, types.INT, idx, const_int(&l.b, types.INT, 63))
+			shift := binary(&l.b, .And, types.U64, idx, const_int(&l.b, types.U64, 63))
 			mask := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), shift)
 			w := load(&l.b, hi_ptr, types.U64)
 			store(&l.b, hi_ptr, binary(&l.b, .Or, types.U64, w, mask))
@@ -2390,7 +2403,7 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			}
 			elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, base.type))
 			ptr_ty := types.add_pointer(l.tt, elem)
-			data_ptr := field_ptr(&l.b, hdr, 0, ptr_ty)
+			data_ptr := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, ptr_ty))
 			data := load(&l.b, data_ptr, ptr_ty)
 			len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
 			length := load(&l.b, len_ptr, types.INT)
