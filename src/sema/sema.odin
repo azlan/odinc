@@ -424,9 +424,16 @@ Nested_Override :: struct {
 @(private)
 active_const_env: ^Const_Env
 
+// AST file of the check currently running (or of the incremental session).
+// Type resolution can ask for a constant environment without being inside a
+// constant declaration; attaching the file lets #run in those positions find
+// the procedure it must execute.
+@(private)
+active_ast_file: ^ast.File
+
 @(private)
 seed_const_env :: proc(tt: ^types.Table, diags: ^diag.List) -> Const_Env {
-	env := Const_Env{tt = tt, diags = diags}
+	env := Const_Env{tt = tt, diags = diags, ast_file = active_ast_file}
 	if active_const_env != nil {
 		env.entries = active_const_env.entries
 		env.entry_index = active_const_env.entry_index
@@ -436,7 +443,9 @@ seed_const_env :: proc(tt: ^types.Table, diags: ^diag.List) -> Const_Env {
 		env.global_consts = active_const_env.global_consts
 		env.program = active_const_env.program
 		env.enums = active_const_env.enums
-		env.ast_file = active_const_env.ast_file
+		if active_const_env.ast_file != nil {
+			env.ast_file = active_const_env.ast_file
+		}
 		env.locals = active_const_env.locals
 		env.allow_proc_calls = active_const_env.allow_proc_calls
 	}
@@ -504,10 +513,16 @@ Const_Env :: struct {
 	// Name of the single named result of the procedure being interpreted, so
 	// a bare `return` yields its current value.
 	named_result: string,
+	// Values of the last multi-value return (`return a, b`), consumed by
+	// multi-assignment and by multi-value #run.
+	multi_ret: [dynamic]Const_Value,
 	// #run may execute procedures that carry an implicit context parameter as
 	// long as their body never uses it. Ordinary const evaluation stays
 	// restricted to explicitly #contextless procedures.
 	allow_implicit_context_calls: bool,
+	// #run may call generic procedures when every polymorphic parameter is
+	// supplied explicitly (no inference yet).
+	allow_generic_calls: bool,
 }
 
 @(private)
@@ -2538,16 +2553,38 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 		#partial switch stmt.kind {
 		case .Var_Decl:
 			if len(stmt.names) > 1 {
-				if len(stmt.exprs) != len(stmt.names) {
-					return {}, .Normal, false
+				// A multi-name declaration has either one expression (a
+				// multi-return call, kept in `expr`) or one expression per
+				// name (`exprs`).
+				single_mv: ^ast.Expr = stmt.expr
+				if single_mv == nil && len(stmt.exprs) == 1 {
+					single_mv = stmt.exprs[0]
 				}
-				for nexpr, ni in stmt.exprs {
-					nv, nv_ok := const_eval_expr(env, nexpr, false)
-					if !nv_ok {
+				if single_mv != nil {
+					vals_mv, vals_mv_ok := const_eval_call_multi(env, single_mv)
+					if !vals_mv_ok || len(vals_mv) != len(stmt.names) {
+						delete(vals_mv)
 						return {}, .Normal, false
 					}
-					if !const_local_store(env, stmt.names[ni], nv) {
+					for v_mv, ni_mv in vals_mv {
+						if !const_local_store(env, stmt.names[ni_mv], v_mv) {
+							delete(vals_mv)
+							return {}, .Normal, false
+						}
+					}
+					delete(vals_mv)
+				} else {
+					if len(stmt.exprs) != len(stmt.names) {
 						return {}, .Normal, false
+					}
+					for nexpr, ni in stmt.exprs {
+						nv, nv_ok := const_eval_expr(env, nexpr, false)
+						if !nv_ok {
+							return {}, .Normal, false
+						}
+						if !const_local_store(env, stmt.names[ni], nv) {
+							return {}, .Normal, false
+						}
 					}
 				}
 			} else {
@@ -2574,26 +2611,41 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 			}
 		case .Assign:
 			if len(stmt.lhs_list) > 0 {
-				if len(stmt.exprs) != len(stmt.lhs_list) {
-					return {}, .Normal, false
-				}
-				// Evaluate every right-hand side before storing, so
-				// `a, b = b, a+b` swaps with the old values.
-				vals := make([]Const_Value, len(stmt.exprs))
-				defer delete(vals)
-				for nexpr, ni in stmt.exprs {
-					nv, nv_ok := const_eval_expr(env, nexpr, false)
-					if !nv_ok {
+				if len(stmt.exprs) == 1 {
+					vals_ma, vals_ma_ok := const_eval_call_multi(env, stmt.exprs[0])
+					if !vals_ma_ok || len(vals_ma) != len(stmt.lhs_list) {
+						delete(vals_ma)
 						return {}, .Normal, false
 					}
-					vals[ni] = nv
-				}
-				for tgt, ti in stmt.lhs_list {
-					if tgt == nil || tgt.kind != .Ident {
+					for tgt_ma, ti_ma in stmt.lhs_list {
+						if tgt_ma == nil || tgt_ma.kind != .Ident || !const_local_store(env, tgt_ma.name, vals_ma[ti_ma]) {
+							delete(vals_ma)
+							return {}, .Normal, false
+						}
+					}
+					delete(vals_ma)
+				} else {
+					if len(stmt.exprs) != len(stmt.lhs_list) {
 						return {}, .Normal, false
 					}
-					if !const_local_store(env, tgt.name, vals[ti]) {
-						return {}, .Normal, false
+					// Evaluate every right-hand side before storing, so
+					// `a, b = b, a+b` swaps with the old values.
+					vals := make([]Const_Value, len(stmt.exprs))
+					defer delete(vals)
+					for nexpr, ni in stmt.exprs {
+						nv, nv_ok := const_eval_expr(env, nexpr, false)
+						if !nv_ok {
+							return {}, .Normal, false
+						}
+						vals[ni] = nv
+					}
+					for tgt, ti in stmt.lhs_list {
+						if tgt == nil || tgt.kind != .Ident {
+							return {}, .Normal, false
+						}
+						if !const_local_store(env, tgt.name, vals[ti]) {
+							return {}, .Normal, false
+						}
 					}
 				}
 			} else {
@@ -2757,12 +2809,20 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 				return rv_b, rctl_b, true
 			}
 		case .Return:
+			clear(&env.multi_ret)
 			if stmt.exprs != nil && len(stmt.exprs) > 0 {
-				rv_r, rv_r_ok := const_eval_expr(env, stmt.exprs[0], false)
-				if !rv_r_ok {
-					return {}, .Normal, false
+				first_r: Const_Value
+				for ex_r, xi_r in stmt.exprs {
+					rv_r, rv_r_ok := const_eval_expr(env, ex_r, false)
+					if !rv_r_ok {
+						return {}, .Normal, false
+					}
+					if xi_r == 0 {
+						first_r = rv_r
+					}
+					append(&env.multi_ret, rv_r)
 				}
-				return rv_r, .Return, true
+				return first_r, .Return, true
 			}
 			if stmt.expr != nil {
 				rv_r2, rv_r2_ok := const_eval_expr(env, stmt.expr, false)
@@ -2856,7 +2916,7 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 		return {}, false
 	}
 	apd_pc := const_env_find_ast_proc(env, callee_pc)
-	if apd_pc == nil || apd_pc.is_foreign || len(apd_pc.poly_names) > 0 || len(apd_pc.enclosing_poly_names) > 0 {
+	if apd_pc == nil || apd_pc.is_foreign || len(apd_pc.enclosing_poly_names) > 0 {
 		return {}, false
 	}
 	if !apd_pc.contextless {
@@ -2864,9 +2924,39 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 			return {}, false
 		}
 	}
+	generic_mark_pc: Const_Subst_Mark
+	is_generic_pc := len(apd_pc.poly_names) > 0
+	if is_generic_pc {
+		if !env.allow_generic_calls {
+			return {}, false
+		}
+		generic_mark_pc = const_run_mark_substs(env.tt)
+		if !const_run_bind_generics(env, apd_pc, e) {
+			const_run_restore_substs(env.tt, generic_mark_pc)
+			return {}, false
+		}
+	}
+	defer if is_generic_pc { const_run_restore_substs(env.tt, generic_mark_pc) }
 	saved_nd_pc := len(env.diags.items)
 	if !env.keep_proc_call_diags {
 		defer resize(&env.diags.items, saved_nd_pc)
+	}
+	ret_pc, multi_pc, ok_pc := const_eval_proc_execute(env, apd_pc, e)
+	delete(multi_pc)
+	return ret_pc, ok_pc
+}
+
+@(private)
+// Runs one procedure body for the constant interpreter: binds arguments and
+// defaults to parameters, executes the statements, and returns the result.
+// `multi_pc` is an owned copy of the return values when the body returned more
+// than one (`return a, b`), nil otherwise.
+const_eval_proc_execute :: proc(env: ^Const_Env, apd_pc: ^ast.Proc, e: ^ast.Expr) -> (ret_pc: Const_Value, multi_pc: []Const_Value, ok_pc: bool) {
+	saved_multi_pc := env.multi_ret
+	env.multi_ret = nil
+	defer {
+		delete(env.multi_ret)
+		env.multi_ret = saved_multi_pc
 	}
 	if env.locals == nil {
 		env.locals = make(map[string]Const_Value)
@@ -2903,38 +2993,16 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 		arg_vals_pc[av_i_pc] = av_v_pc
 		arg_ok_pc[av_i_pc] = av_ok_pc
 	}
+	arg_param_pc := const_run_map_args(apd_pc, e)
+	defer delete(arg_param_pc)
 	param_arg_pc := make([]int, len(apd_pc.params))
 	defer delete(param_arg_pc)
-	for pi_pc in 0 ..< len(param_arg_pc) {
-		param_arg_pc[pi_pc] = -1
+	for &pa_pc in param_arg_pc {
+		pa_pc = -1
 	}
-	pos_cursor_pc := 0
-	for ai_pc in 0 ..< len(e.args) {
-		an_pc := ""
-		if ai_pc < len(e.arg_names) {
-			an_pc = e.arg_names[ai_pc]
-		}
-		if an_pc != "" {
-			for prm_pc, pi2_pc in apd_pc.params {
-				if prm_pc.name == an_pc {
-					param_arg_pc[pi2_pc] = ai_pc
-					break
-				}
-			}
-		} else {
-			for pos_cursor_pc < len(apd_pc.params) && param_arg_pc[pos_cursor_pc] >= 0 {
-				pos_cursor_pc += 1
-			}
-			if pos_cursor_pc < len(apd_pc.params) {
-				// Skip $-poly and variadic params positionally.
-				for pos_cursor_pc < len(apd_pc.params) && (len(apd_pc.params[pos_cursor_pc].name) > 0 && apd_pc.params[pos_cursor_pc].name[0] == '$') {
-					pos_cursor_pc += 1
-				}
-				if pos_cursor_pc < len(apd_pc.params) {
-					param_arg_pc[pos_cursor_pc] = ai_pc
-					pos_cursor_pc += 1
-				}
-			}
+	for ap_pc, ai_pc in arg_param_pc {
+		if ap_pc >= 0 && ap_pc < len(param_arg_pc) {
+			param_arg_pc[ap_pc] = ai_pc
 		}
 	}
 	env.call_depth += 1
@@ -2944,27 +3012,27 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 			continue
 		}
 		if prm_pc2.variadic {
-			return {}, false
+			return {}, nil, false
 		}
 		const_local_declare_type(env, prm_pc2.name, prm_pc2.type_expr)
 		ai3_pc := param_arg_pc[pi3_pc]
 		if ai3_pc >= 0 {
 			if !arg_ok_pc[ai3_pc] {
-				return {}, false
+				return {}, nil, false
 			}
 			if !const_local_store(env, prm_pc2.name, arg_vals_pc[ai3_pc]) {
-				return {}, false
+				return {}, nil, false
 			}
 		} else if prm_pc2.default_expr != nil {
 			dv_pc, dv_ok_pc := const_eval_expr(env, prm_pc2.default_expr, false)
 			if !dv_ok_pc {
-				return {}, false
+				return {}, nil, false
 			}
 			if !const_local_store(env, prm_pc2.name, dv_pc) {
-				return {}, false
+				return {}, nil, false
 			}
 		} else {
-			return {}, false
+			return {}, nil, false
 		}
 	}
 	saved_named_pc := env.named_result
@@ -2979,9 +3047,13 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 	defer env.named_result = saved_named_pc
 	rv_pc, rctl_pc, rok_pc := const_exec_stmts(env, apd_pc.body)
 	if !rok_pc || rctl_pc != .Return {
-		return {}, false
+		return {}, nil, false
 	}
-	return rv_pc, true
+	if len(env.multi_ret) > 1 {
+		multi_pc = make([]Const_Value, len(env.multi_ret))
+		copy(multi_pc, env.multi_ret[:])
+	}
+	return rv_pc, multi_pc, true
 }
 
 // Maximum statements/loop iterations executed by one #run evaluation. The
@@ -2997,7 +3069,7 @@ const_run_scalar_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
 	}
 	k := types.kind_of(tt, id)
 	#partial switch k {
-	case .Bool, .Int, .I8, .I16, .I32, .I64, .U8, .U16, .U32, .U64, .I128, .U128, .F16, .F32, .F64:
+	case .Bool, .Int, .I8, .I16, .I32, .I64, .U8, .U16, .U32, .U64, .I128, .U128, .F16, .F32, .F64, .Typeid:
 		return true
 	}
 	return types.is_enum(tt, id)
@@ -3033,6 +3105,337 @@ const_run_execute :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool, 
 }
 
 @(private)
+Const_Run_Saved :: struct {
+	allow:         bool,
+	max_steps:     int,
+	steps_used:    int,
+	keep_diags:    bool,
+	implicit_ctx:  bool,
+	forbid_globals: bool,
+	generic_calls: bool,
+}
+
+@(private)
+// Apply #run's execution settings for the duration of one evaluation.
+const_run_enter :: proc(env: ^Const_Env) -> Const_Run_Saved {
+	saved := Const_Run_Saved{
+		allow          = env.allow_proc_calls,
+		max_steps      = env.max_run_steps,
+		steps_used     = env.run_steps_used,
+		keep_diags     = env.keep_proc_call_diags,
+		implicit_ctx   = env.allow_implicit_context_calls,
+		forbid_globals = env.forbid_globals,
+		generic_calls  = env.allow_generic_calls,
+	}
+	env.allow_proc_calls = true
+	env.max_run_steps = RUN_MAX_STEPS
+	env.run_steps_used = 0
+	env.keep_proc_call_diags = true
+	env.allow_implicit_context_calls = true
+	env.forbid_globals = true
+	env.allow_generic_calls = true
+	return saved
+}
+
+@(private)
+const_run_leave :: proc(env: ^Const_Env, saved: Const_Run_Saved) {
+	env.allow_proc_calls = saved.allow
+	env.max_run_steps = saved.max_steps
+	env.run_steps_used = saved.steps_used
+	env.keep_proc_call_diags = saved.keep_diags
+	env.allow_implicit_context_calls = saved.implicit_ctx
+	env.forbid_globals = saved.forbid_globals
+	env.allow_generic_calls = saved.generic_calls
+}
+
+@(private)
+// Map each call argument to its parameter index (positional or named). The
+// returned slice is owned by the caller.
+const_run_map_args :: proc(apd: ^ast.Proc, e: ^ast.Expr) -> []int {
+	param_of_arg := make([]int, len(e.args))
+	for &pa in param_of_arg {
+		pa = -1
+	}
+	// Polymorphic parameters are passed positionally when the call supplies
+	// enough arguments to cover them explicitly (`id(int, 3)`), and are
+	// otherwise inferred and skipped (`id(3)`).
+	with_defaults := 0
+	for prm in apd.params {
+		if prm.default_expr != nil {
+			with_defaults += 1
+		}
+	}
+	map_poly := len(e.args) >= len(apd.params) - with_defaults
+	pos_cursor := 0
+	for ai in 0 ..< len(e.args) {
+		an := ""
+		if ai < len(e.arg_names) {
+			an = e.arg_names[ai]
+		}
+		if an != "" {
+			for prm_na, pi_na in apd.params {
+				if prm_na.name == an {
+					param_of_arg[ai] = pi_na
+					break
+				}
+			}
+		} else {
+			for pos_cursor < len(apd.params) {
+				taken := false
+				for other in param_of_arg {
+					if other == pos_cursor { taken = true; break }
+				}
+				if !taken { break }
+				pos_cursor += 1
+			}
+			if !map_poly {
+				for pos_cursor < len(apd.params) && len(apd.params[pos_cursor].name) > 0 && apd.params[pos_cursor].name[0] == '$' {
+					pos_cursor += 1
+				}
+			}
+			if pos_cursor < len(apd.params) {
+				param_of_arg[ai] = pos_cursor
+				pos_cursor += 1
+			}
+		}
+	}
+	return param_of_arg
+}
+
+@(private)
+Const_Subst_Mark :: struct {
+	names:      int,
+	ids:        int,
+	int_names:  int,
+	int_types:  int,
+	int_values: int,
+	str_names:  int,
+	str_values: int,
+}
+
+@(private)
+const_run_mark_substs :: proc(tt: ^types.Table) -> Const_Subst_Mark {
+	return Const_Subst_Mark{
+		names      = len(tt.subst_names),
+		ids        = len(tt.subst_ids),
+		int_names  = len(tt.int_subst_names),
+		int_types  = len(tt.int_subst_types),
+		int_values = len(tt.int_subst_values),
+		str_names  = len(tt.string_subst_names),
+		str_values = len(tt.string_subst_values),
+	}
+}
+
+@(private)
+const_run_restore_substs :: proc(tt: ^types.Table, mark: Const_Subst_Mark) {
+	resize(&tt.subst_names, mark.names)
+	resize(&tt.subst_ids, mark.ids)
+	resize(&tt.int_subst_names, mark.int_names)
+	resize(&tt.int_subst_types, mark.int_types)
+	resize(&tt.int_subst_values, mark.int_values)
+	resize(&tt.string_subst_names, mark.str_names)
+	resize(&tt.string_subst_values, mark.str_values)
+}
+
+@(private)
+// Bind the polymorphic parameters of a generic #run callee from the call's
+// arguments (type, integer and string parameters), by pushing the same
+// substitution stacks the checker uses for an instantiation. The caller
+// restores the stacks with const_run_restore_substs.
+const_run_bind_generics :: proc(env: ^Const_Env, apd: ^ast.Proc, e: ^ast.Expr) -> bool {
+	param_of_arg := const_run_map_args(apd, e)
+	defer delete(param_of_arg)
+	for prm, pi in apd.params {
+		if len(prm.name) == 0 || prm.name[0] != '$' {
+			continue
+		}
+		bare := prm.name[1:]
+		ai := -1
+		for pa, arg_i in param_of_arg {
+			if pa == pi {
+				ai = arg_i
+				break
+			}
+		}
+		if ai < 0 {
+			diag.add(env.diags, e.pos, "'#run' cannot infer polymorphic parameter '%s'", prm.name)
+			return false
+		}
+		saved_nd := len(env.diags.items)
+		av, av_ok := const_eval_expr(env, e.args[ai], false)
+		if !av_ok {
+			resize(&env.diags.items, saved_nd)
+			diag.add(env.diags, e.args[ai].pos, "'#run' polymorphic argument '%s' must be a compile-time constant", prm.name)
+			return false
+		}
+		if av.type == types.TYPEID {
+			types.push_subst(env.tt, bare, types.ID(av.int_value))
+		} else if types.is_integer(env.tt, av.type) {
+			val := int(av.int_value)
+			if types.is_signed_integer(env.tt, av.type) {
+				val = int(i64(av.int_value))
+			}
+			types.push_int_subst(env.tt, bare, av.type, val)
+		} else if av.type == types.STRING {
+			append(&env.tt.string_subst_names, bare)
+			append(&env.tt.string_subst_values, string(av.string_bytes))
+		} else {
+			diag.add(env.diags, e.args[ai].pos, "'#run' polymorphic argument '%s' has unsupported type %s", prm.name, type_name(env.tt, av.type))
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+// Score how well a procedure matches a call for procedure-group selection.
+// Lower is better; ok=false means the call cannot bind to it at all.
+const_run_group_score :: proc(env: ^Const_Env, apd: ^ast.Proc, e: ^ast.Expr) -> (score: int, ok: bool) {
+	if apd.is_foreign || apd.variadic {
+		return 0, false
+	}
+	param_of_arg := const_run_map_args(apd, e)
+	defer delete(param_of_arg)
+	used := make([]bool, len(apd.params))
+	defer delete(used)
+	for a, ai in e.args {
+		pi := param_of_arg[ai]
+		if pi < 0 || pi >= len(apd.params) {
+			return 0, false
+		}
+		used[pi] = true
+		prm := apd.params[pi]
+		if len(prm.name) > 0 && prm.name[0] == '$' {
+			// Polymorphic argument: typeid/int/string arguments are checked
+			// when the parameters are bound.
+			continue
+		}
+		if prm.type_expr == nil {
+			score += 1
+			continue
+		}
+		scratch: diag.List
+		ptid, pt_ok := resolve_type_expr(env.tt, prm.type_expr, &scratch, "parameter type")
+		diag.destroy(&scratch)
+		if !pt_ok || ptid == types.INVALID {
+			score += 1
+			continue
+		}
+		av, av_ok := const_eval_expr(env, a, false)
+		if !av_ok {
+			return 0, false
+		}
+		if av.type == ptid {
+			continue
+		}
+		if _, conv_ok := const_run_convert(env.tt, av, ptid); !conv_ok {
+			return 0, false
+		}
+		if types.is_integer(env.tt, av.type) && types.is_integer(env.tt, ptid) {
+			score += 1
+		} else if types.is_float(env.tt, ptid) {
+			score += 2 if types.is_float(env.tt, av.type) else 3
+		} else {
+			score += 2
+		}
+	}
+	for prm, pi in apd.params {
+		if used[pi] || prm.default_expr != nil {
+			continue
+		}
+		if len(prm.name) > 0 && prm.name[0] == '$' {
+			continue
+		}
+		return 0, false
+	}
+	return score, true
+}
+
+@(private)
+// Select the unique best member of a procedure group for a #run call.
+const_run_select_group_member :: proc(env: ^Const_Env, callee: string, e: ^ast.Expr) -> (member: ^ast.Proc, found_group: bool, unique: bool) {
+	if env.ast_file == nil {
+		return nil, false, false
+	}
+	base := call_base_name(callee)
+	group: ^ast.Proc_Group_Decl = nil
+	groups := 0
+	for &pg in env.ast_file.proc_groups {
+		if call_base_name(pg.name) == base {
+			group = &pg
+			groups += 1
+		}
+	}
+	if group == nil {
+		return nil, false, false
+	}
+	if groups > 1 {
+		return nil, true, false // several groups share the base
+	}
+	best: ^ast.Proc = nil
+	best_score := max(int)
+	ambiguous := false
+	for m in group.members {
+		cand := const_env_find_ast_proc(env, m)
+		if cand == nil {
+			continue
+		}
+		score, ok := const_run_group_score(env, cand, e)
+		if !ok {
+			continue
+		}
+		if score < best_score {
+			best_score = score
+			best = cand
+			ambiguous = false
+		} else if score == best_score {
+			ambiguous = true
+		}
+	}
+	if best == nil || ambiguous {
+		return nil, true, false
+	}
+	return best, true, true
+}
+
+@(private)
+// Validate a #run callee. `allow_multi` admits procedures returning several
+// values (multi-assignment context).
+const_run_check_callee :: proc(env: ^Const_Env, pos: int, callee: string, apd: ^ast.Proc, allow_multi: bool, generics_bound: bool = false) -> bool {
+	if apd.is_foreign {
+		diag.add(env.diags, pos, "'#run' cannot execute foreign procedure '%s'", callee)
+		return false
+	}
+	if !generics_bound && (len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0) {
+		diag.add(env.diags, pos, "'#run' cannot execute generic procedure '%s'", callee)
+		return false
+	}
+	if !apd.contextless && ast_body_uses_context(apd.body) {
+		diag.add(env.diags, pos, "'#run' procedure '%s' uses the runtime context", callee)
+		return false
+	}
+	if apd.variadic {
+		diag.add(env.diags, pos, "'#run' cannot execute variadic procedure '%s'", callee)
+		return false
+	}
+	if apd.where_expr != nil {
+		diag.add(env.diags, pos, "'#run' cannot execute procedure '%s' with a 'where' clause", callee)
+		return false
+	}
+	if !allow_multi {
+		if len(apd.returns) > 1 {
+			diag.add(env.diags, pos, "'#run' procedure '%s' returns multiple values", callee)
+			return false
+		}
+		if apd.return_type == nil && len(apd.returns) == 0 {
+			diag.add(env.diags, pos, "'#run' procedure '%s' returns no value", callee)
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
 // #run f(args): execute the procedure at compile time and use its scalar
 // result as a constant. This runs the constant-expression procedure
 // interpreter (const_eval_proc_call) with procedure calls explicitly allowed,
@@ -3050,18 +3453,21 @@ const_eval_run :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
 		diag.add(env.diags, e.pos, "'#run' expects a call to a named procedure")
 		return {}, false
 	}
-	saved_forbid := env.forbid_globals
-	env.forbid_globals = true
-	defer env.forbid_globals = saved_forbid
+	run_saved := const_run_enter(env)
+	defer const_run_leave(env, run_saved)
 	apd := const_env_find_ast_proc(env, callee)
-	if apd != nil && apd.name != callee && env.ast_file != nil {
-		// The name only matched an overload set's base: never pick a member
-		// arbitrarily.
-		for pg in env.ast_file.proc_groups {
-			if call_base_name(pg.name) == call_base_name(callee) {
-				diag.add(env.diags, e.pos, "'#run' cannot execute procedure group '%s' (overloaded procedures are not supported)", call_base_name(callee))
+	group_selected := false
+	if env.ast_file != nil && (apd == nil || apd.name != callee) {
+		// The name may be an overload set's base: select the unique best
+		// member instead of picking one arbitrarily.
+		selected, found_group, unique := const_run_select_group_member(env, callee, e)
+		if found_group {
+			if !unique {
+				diag.add(env.diags, e.pos, "'#run' cannot execute procedure group '%s' (no unique matching overload)", call_base_name(callee))
 				return {}, false
 			}
+			apd = selected
+			group_selected = true
 		}
 	}
 	if apd == nil {
@@ -3078,88 +3484,54 @@ const_eval_run :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
 			return cv_p, true
 		}
 		resize(&env.diags.items, probe_diags)
-		base_r := call_base_name(callee)
-		is_group := false
-		if env.ast_file != nil {
-			for pg in env.ast_file.proc_groups {
-				if call_base_name(pg.name) == base_r {
-					is_group = true
-					break
-				}
-			}
+		diag.add(env.diags, e.pos, "'#run' cannot find procedure '%s'", callee)
+		return {}, false
+	}
+	// Generic callees: bind their polymorphic parameters from the arguments
+	// (the checker's substitution stacks carry them while the body runs).
+	generics_bound := false
+	subst_mark: Const_Subst_Mark
+	if len(apd.poly_names) > 0 {
+		if len(apd.enclosing_poly_names) > 0 {
+			diag.add(env.diags, e.pos, "'#run' cannot execute generic procedure '%s' (enclosing polymorphic parameters)", callee)
+			return {}, false
 		}
-		if is_group {
-			diag.add(env.diags, e.pos, "'#run' cannot execute procedure group '%s' (overloaded procedures are not supported)", base_r)
-		} else {
-			diag.add(env.diags, e.pos, "'#run' cannot find procedure '%s'", callee)
+		subst_mark = const_run_mark_substs(env.tt)
+		generics_bound = true
+	}
+	defer if generics_bound { const_run_restore_substs(env.tt, subst_mark) }
+	if generics_bound && !const_run_bind_generics(env, apd, e) {
+		return {}, false
+	}
+	if !const_run_check_callee(env, e.pos, callee, apd, false, generics_bound) {
+		return {}, false
+	}
+	// A #run reached without a constant environment (type resolution has no
+	// Const_Env of its own) still needs to resolve constants referenced by
+	// its arguments and body. Install a temporary entry table over the AST
+	// file's constants for the duration of the evaluation.
+	saved_entries := env.entries
+	saved_entry_index := env.entry_index
+	saved_entry_indices_by_name := env.entry_indices_by_name
+	entries_swapped := false
+	if len(env.entries) == 0 && env.ast_file != nil && len(env.ast_file.consts) > 0 {
+		tmp_entries := make([dynamic]Const_Entry, 0, len(env.ast_file.consts))
+		for &cd_tmp in env.ast_file.consts {
+			append(&tmp_entries, Const_Entry{decl = &cd_tmp})
 		}
-		return {}, false
+		env.entries = tmp_entries
+		env.entry_index = nil
+		env.entry_indices_by_name = nil
+		entries_swapped = true
 	}
-	if apd.is_foreign {
-		diag.add(env.diags, e.pos, "'#run' cannot execute foreign procedure '%s'", callee)
-		return {}, false
+	defer if entries_swapped {
+		delete(env.entries)
+		env.entries = saved_entries
+		env.entry_index = saved_entry_index
+		env.entry_indices_by_name = saved_entry_indices_by_name
 	}
-	if len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0 {
-		diag.add(env.diags, e.pos, "'#run' cannot execute generic procedure '%s'", callee)
-		return {}, false
-	}
-	if !apd.contextless && ast_body_uses_context(apd.body) {
-		diag.add(env.diags, e.pos, "'#run' procedure '%s' uses the runtime context", callee)
-		return {}, false
-	}
-	if apd.variadic {
-		diag.add(env.diags, e.pos, "'#run' cannot execute variadic procedure '%s'", callee)
-		return {}, false
-	}
-	if apd.where_expr != nil {
-		diag.add(env.diags, e.pos, "'#run' cannot execute procedure '%s' with a 'where' clause", callee)
-		return {}, false
-	}
-	if len(apd.returns) > 1 {
-		diag.add(env.diags, e.pos, "'#run' procedure '%s' returns multiple values", callee)
-		return {}, false
-	}
-	if apd.return_type == nil && len(apd.returns) == 0 {
-		diag.add(env.diags, e.pos, "'#run' procedure '%s' returns no value", callee)
-		return {}, false
-	}
-	// Map each argument to its parameter (positional or named), exactly like
-	// the const-proc interpreter binds them, so argument types can be checked.
-	param_of_arg := make([]int, len(e.args))
+	param_of_arg := const_run_map_args(apd, e)
 	defer delete(param_of_arg)
-	for &pa in param_of_arg {
-		pa = -1
-	}
-	{
-		pos_cursor := 0
-		for ai in 0 ..< len(e.args) {
-			an := ""
-			if ai < len(e.arg_names) {
-				an = e.arg_names[ai]
-			}
-			if an != "" {
-				for prm_na, pi_na in apd.params {
-					if prm_na.name == an {
-						param_of_arg[ai] = pi_na
-						break
-					}
-				}
-			} else {
-				for pos_cursor < len(apd.params) {
-					taken := false
-					for other in param_of_arg {
-						if other == pos_cursor { taken = true; break }
-					}
-					if !taken { break }
-					pos_cursor += 1
-				}
-				if pos_cursor < len(apd.params) {
-					param_of_arg[ai] = pos_cursor
-					pos_cursor += 1
-				}
-			}
-		}
-	}
 	for a, ai in e.args {
 		saved_nd := len(env.diags.items)
 		av, aok := const_eval_expr(env, a, false)
@@ -3185,7 +3557,17 @@ const_eval_run :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
 			}
 		}
 	}
-	cv, cv_ok, diags_before := const_run_execute(env, e)
+	cv: Const_Value
+	cv_ok := false
+	diags_before := len(env.diags.items)
+	if generics_bound || group_selected {
+		ret_g, multi_g, ok_g := const_eval_proc_execute(env, apd, e)
+		delete(multi_g)
+		cv = ret_g
+		cv_ok = ok_g
+	} else {
+		cv, cv_ok, diags_before = const_run_execute(env, e)
+	}
 	if !cv_ok {
 		if len(env.diags.items) == diags_before {
 			diag.add(env.diags, e.pos, "'#run' could not execute '%s' at compile time (unsupported construct, recursion limit, or step budget)", callee)
@@ -3255,6 +3637,126 @@ const_run_convert :: proc(tt: ^types.Table, v: Const_Value, target: types.ID) ->
 		return v, true
 	}
 	return {}, false
+}
+
+@(private)
+// Multi-value form of #run (`a, b := #run f()`): one converted value per
+// declared result. The returned slice is owned by the caller.
+const_eval_run_multi :: proc(env: ^Const_Env, e: ^ast.Expr) -> ([]Const_Value, bool) {
+	if e.kind != .Call {
+		diag.add(env.diags, e.pos, "'#run' expects a procedure call")
+		return nil, false
+	}
+	callee := e.name
+	if callee == "" && e.left != nil && e.left.kind == .Ident {
+		callee = e.left.name
+	}
+	if callee == "" {
+		diag.add(env.diags, e.pos, "'#run' expects a call to a named procedure")
+		return nil, false
+	}
+	apd := const_env_find_ast_proc(env, callee)
+	if apd == nil {
+		diag.add(env.diags, e.pos, "'#run' cannot find procedure '%s'", callee)
+		return nil, false
+	}
+	if !const_run_check_callee(env, e.pos, callee, apd, true) {
+		return nil, false
+	}
+	if len(apd.returns) == 0 && apd.return_type == nil {
+		diag.add(env.diags, e.pos, "'#run' procedure '%s' returns no value", callee)
+		return nil, false
+	}
+	saved_forbid := env.forbid_globals
+	env.forbid_globals = true
+	defer env.forbid_globals = saved_forbid
+	saved_allow := env.allow_proc_calls
+	saved_max := env.max_run_steps
+	saved_used := env.run_steps_used
+	saved_keep := env.keep_proc_call_diags
+	saved_implicit := env.allow_implicit_context_calls
+	env.allow_proc_calls = true
+	env.max_run_steps = RUN_MAX_STEPS
+	env.run_steps_used = 0
+	env.keep_proc_call_diags = true
+	env.allow_implicit_context_calls = true
+	diags_before := len(env.diags.items)
+	ret, multi, exec_ok := const_eval_proc_execute(env, apd, e)
+	env.allow_proc_calls = saved_allow
+	env.max_run_steps = saved_max
+	env.run_steps_used = saved_used
+	env.keep_proc_call_diags = saved_keep
+	env.allow_implicit_context_calls = saved_implicit
+	if !exec_ok {
+		delete(multi)
+		if len(env.diags.items) == diags_before {
+			diag.add(env.diags, e.pos, "'#run' could not execute '%s' at compile time (unsupported construct, recursion limit, or step budget)", callee)
+		}
+		return nil, false
+	}
+	vals := multi
+	if vals == nil {
+		vals = make([]Const_Value, 1)
+		vals[0] = ret
+	}
+	for v, i in vals {
+		te: ^ast.Type_Expr = nil
+		if i < len(apd.returns) {
+			te = apd.returns[i].type_expr
+		} else if i == 0 {
+			te = apd.return_type
+		}
+		if te != nil {
+			scratch_rm: diag.List
+			tid, tid_ok := resolve_type_expr(env.tt, te, &scratch_rm, "return type")
+			diag.destroy(&scratch_rm)
+			if tid_ok && tid != types.INVALID {
+				if conv, conv_ok := const_run_convert(env.tt, v, tid); conv_ok {
+					vals[i] = conv
+				} else {
+					diag.add(env.diags, e.pos, "'#run' procedure '%s' result %d returned %s, expected %s", callee, i + 1, type_name(env.tt, v.type), type_name(env.tt, tid))
+					delete(vals)
+					return nil, false
+				}
+			}
+		}
+		if !const_run_scalar_type(env.tt, vals[i].type) {
+			diag.add(env.diags, e.pos, "'#run' result %d type %s is not supported (expected an integer, float, bool, or enum)", i + 1, type_name(env.tt, vals[i].type))
+			delete(vals)
+			return nil, false
+		}
+	}
+	return vals, true
+}
+
+@(private)
+// Evaluate a call in a multi-assignment position inside an interpreted body.
+// The returned slice is owned by the caller.
+const_eval_call_multi :: proc(env: ^Const_Env, e: ^ast.Expr) -> ([]Const_Value, bool) {
+	if e == nil || e.kind != .Call {
+		return nil, false
+	}
+	if e.is_run {
+		return const_eval_run_multi(env, e)
+	}
+	callee := e.name
+	if callee == "" && e.left != nil && e.left.kind == .Ident {
+		callee = e.left.name
+	}
+	apd := const_env_find_ast_proc(env, callee)
+	if apd == nil || apd.is_foreign || len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0 {
+		return nil, false
+	}
+	ret, multi, exec_ok := const_eval_proc_execute(env, apd, e)
+	if !exec_ok {
+		return nil, false
+	}
+	if multi != nil {
+		return multi, true
+	}
+	out := make([]Const_Value, 1)
+	out[0] = ret
+	return out, true
 }
 
 @(private)
@@ -16458,17 +16960,9 @@ callee_name_is_substed :: proc(c: ^Checker, name: string) -> bool {
 }
 
 @(private)
-check_run_directive :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
-	if c.const_env == nil {
-		diag.add(c.diags, e.pos, "'#run' is not allowed in this context")
-		return nil
-	}
-	cv, cv_ok := const_eval_run(c.const_env, e)
-	if !cv_ok {
-		return nil
-	}
+checked_literal_from_const :: proc(c: ^Checker, pos: int, cv: Const_Value) -> ^checked.Expr {
 	out := new_expr(c)
-	out.pos = e.pos
+	out.pos = pos
 	out.type = cv.type
 	k := types.kind_of(&c.program.types, cv.type)
 	#partial switch k {
@@ -16485,6 +16979,38 @@ check_run_directive :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		out.int_wide = cv.int_wide
 	}
 	return out
+}
+
+check_run_directive :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
+	if c.const_env == nil {
+		diag.add(c.diags, e.pos, "'#run' is not allowed in this context")
+		return nil
+	}
+	cv, cv_ok := const_eval_run(c.const_env, e)
+	if !cv_ok {
+		return nil
+	}
+	return checked_literal_from_const(c, e.pos, cv)
+}
+
+@(private)
+// Multi-value #run in a multi-assignment (`a, b := #run f()`): one checked
+// literal per declared result.
+check_run_directive_multi :: proc(c: ^Checker, e: ^ast.Expr) -> ([]^checked.Expr, bool) {
+	if c.const_env == nil {
+		diag.add(c.diags, e.pos, "'#run' is not allowed in this context")
+		return nil, false
+	}
+	vals, vals_ok := const_eval_run_multi(c.const_env, e)
+	if !vals_ok {
+		return nil, false
+	}
+	defer delete(vals)
+	exprs := make([]^checked.Expr, len(vals))
+	for v, i in vals {
+		exprs[i] = checked_literal_from_const(c, e.pos, v)
+	}
+	return exprs, true
 }
 
 @(private)
@@ -26182,6 +26708,17 @@ check_multi_rhs :: proc(c: ^Checker, ast_exprs: []^ast.Expr, single: ^ast.Expr, 
 		diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got none", label, count)
 		return {}, false
 	}
+	if len(ast_list) == 1 && ast_list[0].is_run {
+		exprs_mr, mr_ok := check_run_directive_multi(c, ast_list[0])
+		if !mr_ok {
+			return {}, false
+		}
+		if len(exprs_mr) != count {
+			diag.add(c.diags, pos, "%s mismatch: expected %d value(s), got %d", label, count, len(exprs_mr))
+			return {}, false
+		}
+		return Multi_RHS{exprs = exprs_mr}, true
+	}
 	if len(ast_list) == 1 && ast_list[0].kind == .Address_Of && ast_list[0].left != nil {
 		addr_ast := ast_list[0]
 		inner_ast := addr_ast.left
@@ -27427,6 +27964,26 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 			single_ast := stmt.expr
 			if single_ast == nil {
 				single_ast = stmt.exprs[0]
+			}
+			if single_ast.is_run {
+				// `return #run f()` forwarding a multi-value result.
+				run_exprs, run_ok := check_run_directive_multi(c, single_ast)
+				if !run_ok {
+					return nil, false
+				}
+				if len(run_exprs) != nret {
+					diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), #run produced %d", nret, len(run_exprs))
+					return nil, false
+				}
+				for re, ri_r in run_exprs {
+					if !coerce_expr(c, re, returns[ri_r].type) {
+						diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, re.type), type_name(&c.program.types, returns[ri_r].type))
+						return nil, false
+					}
+				}
+				s_run := new_stmt(c, .Return, stmt.pos)
+				s_run.exprs = run_exprs
+				return s_run, true
 			}
 			if c.procedure.optional_ok && single_ast.kind != .Call && single_ast.kind != .Type_Assert {
 				convert_brace_literal(c, single_ast, returns[0].type)
@@ -29618,6 +30175,9 @@ check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: b
 @(private)
 
 check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil) -> (program: checked.Program, ok: bool) #no_bounds_check {
+	saved_active_file := active_ast_file
+	active_ast_file = file
+	defer active_ast_file = saved_active_file
 	if file.package_name != "main" {
 		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
 		return {}, false
@@ -30052,7 +30612,7 @@ types.add_alias(&program.types, cd.name, tid)
 								val_reg = -i64(ef_reg.value.left.int_value)
 							} else {
 									scratch_reg: diag.List
-									env_reg := Const_Env{tt = &program.types, diags = &scratch_reg}
+									env_reg := Const_Env{tt = &program.types, diags = &scratch_reg, ast_file = file}
 									cv_reg, cv_reg_ok := const_eval_expr(&env_reg, ef_reg.value, false)
 									diag.destroy(&scratch_reg)
 									if cv_reg_ok {
@@ -32549,6 +33109,9 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 	if s == nil || s.file == nil {
 		return false
 	}
+	saved_active_file := active_ast_file
+	active_ast_file = s.file
+	defer active_ast_file = saved_active_file
 	s.const_env.diags = diags
 	s.const_env.tt = &s.program.types
 	s.const_env.program = &s.program
