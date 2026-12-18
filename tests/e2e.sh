@@ -5537,6 +5537,34 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run shift_wide_amount 42 'package main
+main :: proc() -> int {
+	n := u64(256)
+	if (u8(1) << n) != 0 { return 1 }
+	if (u8(0x80) >> n) != 0 { return 2 }
+	if (i8(-128) >> n) != -1 { return 3 }
+	n = 1 << 32
+	if (u32(1) << n) != 0 { return 4 }
+	if (i32(-8) >> n) != -1 { return 5 }
+	if (i64(-128) >> u64(64)) != -1 { return 6 }
+	n = 7
+	if (u8(1) << n) != 0x80 { return 7 }
+	if (i8(-128) >> n) != -1 { return 8 }
+	if (u8(0x80) >> n) != 1 { return 9 }
+	return 42
+}'
+
+build_and_run soa_slice_global_literal 42 'package main
+P :: struct { x, y: f32 }
+g := #soa[]P{0 = {1, 2}, 3 = {9, 10}}
+main :: proc() -> int {
+	if len(g) != 4 { return 1 }
+	if g[0].x != 1 || g[0].y != 2 { return 2 }
+	if g[3].x != 9 || g[3].y != 10 { return 3 }
+	if g[1].x != 0 { return 4 }
+	return 42
+}'
+
 build_and_run directive_procedures 42 'package main
 #force_inline
 top :: proc(x: int) -> int { return x + 1 }
@@ -7955,6 +7983,57 @@ main :: proc() -> int {
 	if conv(42, int) != 42 { return 1 }
 	if T("x") != "x" { return 2 }
 	if T("a", "b", nil) != "b" { return 3 }
+	return 42
+}'
+
+build_and_run poly_file_private_template_base 42 'package main
+@(private="file") Either :: union($T: typeid) { T }
+@(private="file") Pair :: struct($T: typeid, $U: typeid) { t: T, u: U }
+@(private="file") Either_Node :: Either(int)
+@(private="file") Pair_Node :: Pair(int, int)
+Node :: struct { pair: Pair_Node }
+main :: proc() -> int {
+	n: Node
+	n.pair = {1, 2}
+	if n.pair.u != 2 { return 1 }
+	return 42
+}'
+
+build_and_run generic_template_alias 42 'package main
+Box :: struct($T: typeid) { element: T }
+Alias :: Box
+A :: Alias(int)
+B :: Box(int)
+main :: proc() -> int {
+	a: A
+	b: B
+	b.element = 7
+	a = b
+	if a.element != 7 { return 1 }
+	return 42
+}'
+
+build_and_run intrinsics_unroll_tail_type 42 'package main
+import "base:intrinsics"
+S :: struct { tail: intrinsics.Unroll_Tail }
+main :: proc() -> int {
+	s: S
+	s.tail = .None
+	if s.tail != .None { return 1 }
+	return 42
+}'
+
+build_and_run type_proc_return_type 42 'package main
+import "base:intrinsics"
+Ret :: intrinsics.type_proc_return_type(proc(x: int) -> u32, 0)
+Param :: intrinsics.type_proc_parameter_type(proc(x: i16) -> u32, 0)
+S :: struct { r: Ret, p: Param }
+main :: proc() -> int {
+	s: S
+	s.r = 5
+	s.p = -3
+	if s.r != 5 { return 1 }
+	if s.p != -3 { return 2 }
 	return 42
 }'
 

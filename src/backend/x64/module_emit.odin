@@ -304,6 +304,37 @@ emit_normalize_rax :: proc(e: ^Emitter, kind: types.Kind) {
 	emit_normalize_reg(e, kind, .RAX)
 }
 
+// emit_shift_checked emits a variable-count shift of RAX by CL with the
+// official semantics: a count >= the operand's bit width yields 0 (or the
+// sign fill for a signed right shift). x86 masks the count to 5/6 bits, so
+// without the check `u8(1) << 256` would shift by 0.
+@(private)
+emit_shift_checked :: proc(p: ^Proc_Builder, kind: types.Kind, is_left: bool) {
+	e := &p.m.e
+	signed := is_signed_int_kind(kind)
+	ok_l := new_label(p)
+	done_l := new_label(p)
+	cmp_r64_imm32(e, .RCX, u32(kind_bit_width(kind)))
+	emit_jcc(p, .B, ok_l)
+	if !is_left && signed {
+		// RAX is sign extended for the kind, so shifting by 63 is the fill.
+		mov_r64_imm64(e, .RCX, 63)
+		sar_r64_cl(e, .RAX)
+	} else {
+		xor_r32_r32(e, .RAX, .RAX)
+	}
+	emit_jmp(p, done_l)
+	bind_label(p, ok_l)
+	if is_left {
+		shl_r64_cl(e, .RAX)
+	} else if signed {
+		sar_r64_cl(e, .RAX)
+	} else {
+		shr_r64_cl(e, .RAX)
+	}
+	bind_label(p, done_l)
+}
+
 @(private)
 emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i32) {
 	switch kind {
@@ -3110,46 +3141,10 @@ emit_compound_op :: proc(p: ^Proc_Builder, op: checked.Assign_Op, kind: types.Ki
 		and_r64_r64(e, .RAX, .RCX)
 		emit_normalize_rax(e, kind)
 	case .Shl:
-		if kind == .Int || kind == .I64 || kind == .U64 {
-			shl_ok_l := new_label(p)
-			shl_done_l := new_label(p)
-			cmp_r64_imm32(e, .RCX, 64)
-			emit_jcc(p, .B, shl_ok_l)
-			xor_r32_r32(e, .RAX, .RAX)
-			emit_jmp(p, shl_done_l)
-			bind_label(p, shl_ok_l)
-			shl_r64_cl(e, .RAX)
-			bind_label(p, shl_done_l)
-		} else {
-			shl_r64_cl(e, .RAX)
-		}
+		emit_shift_checked(p, kind, true)
 		emit_normalize_rax(e, kind)
 	case .Shr:
-		if kind == .Int || kind == .I64 || kind == .U64 {
-			shr_ok_l := new_label(p)
-			shr_done_l := new_label(p)
-			cmp_r64_imm32(e, .RCX, 64)
-			emit_jcc(p, .B, shr_ok_l)
-			if signed {
-				mov_r64_r64(e, .RAX, .RCX)
-				mov_r64_imm64(e, .RCX, 63)
-				sar_r64_cl(e, .RAX)
-			} else {
-				xor_r32_r32(e, .RAX, .RAX)
-			}
-			emit_jmp(p, shr_done_l)
-			bind_label(p, shr_ok_l)
-			if signed {
-				sar_r64_cl(e, .RAX)
-			} else {
-				shr_r64_cl(e, .RAX)
-			}
-			bind_label(p, shr_done_l)
-		} else if signed {
-			sar_r64_cl(e, .RAX)
-		} else {
-			shr_r64_cl(e, .RAX)
-		}
+		emit_shift_checked(p, kind, false)
 		emit_normalize_rax(e, kind)
 	case .LAnd:
 		and_r64_r64(e, .RAX, .RCX)
@@ -6324,41 +6319,13 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 		case .Or: or_r64_r64(e, .RAX, .RCX)
 		case .Xor: xor_r64_r64(e, .RAX, .RCX)
 		case .Shl:
-			if elem_kind == .Int || elem_kind == .I64 || elem_kind == .U64 {
-				shl_ok_s := new_label(p)
-				shl_done_s := new_label(p)
-				cmp_r64_imm32(e, .RCX, 64)
-				emit_jcc(p, .B, shl_ok_s)
-				xor_r32_r32(e, .RAX, .RAX)
-				emit_jmp(p, shl_done_s)
-				bind_label(p, shl_ok_s)
-				shl_r64_cl(e, .RAX)
-				bind_label(p, shl_done_s)
-			} else {
-				shl_r64_cl(e, .RAX)
-			}
+			emit_shift_checked(p, elem_kind, true)
 			if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
 		case .Shr:
-			if elem_kind == .Int || elem_kind == .I64 || elem_kind == .U64 {
-				shr_ok_s := new_label(p)
-				shr_done_s := new_label(p)
-				cmp_r64_imm32(e, .RCX, 64)
-				emit_jcc(p, .B, shr_ok_s)
-				if is_signed_int_kind(elem_kind) {
-					mov_r64_imm64(e, .RCX, 63)
-					sar_r64_cl(e, .RAX)
-				} else {
-					xor_r32_r32(e, .RAX, .RAX)
-				}
-				emit_jmp(p, shr_done_s)
-				bind_label(p, shr_ok_s)
-				if is_signed_int_kind(elem_kind) {
-					sar_r64_cl(e, .RAX)
-				} else {
-					shr_r64_cl(e, .RAX)
-				}
-				bind_label(p, shr_done_s)
-			} else if is_signed_int_kind(elem_kind) {
+			// A lane load may be zero extended: sign extend a signed
+			// narrow element first so the shift (and its sign fill) sees
+			// the true value.
+			if is_signed_int_kind(elem_kind) {
 				#partial switch elem_kind {
 				case .I8:
 					movsx_r64_r8(e, .RAX, .RAX)
@@ -6367,10 +6334,8 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 				case .I32:
 					movsxd_r64_r32(e, .RAX, .RAX)
 				}
-				sar_r64_cl(e, .RAX)
-			} else {
-				shr_r64_cl(e, .RAX)
 			}
+			emit_shift_checked(p, elem_kind, false)
 			if is_int_scalar_kind(elem_kind) { emit_normalize_rax(e, elem_kind) }
 		case .Min, .Max:
 			{
@@ -14713,45 +14678,10 @@ case .Complex_Construct:
 				xor_r64_r64(e, .RAX, .RCX)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Shl:
-				if left_kind == .Int || left_kind == .I64 || left_kind == .U64 {
-					shl_ok_b := new_label(p)
-					shl_done_b := new_label(p)
-					cmp_r64_imm32(e, .RCX, 64)
-					emit_jcc(p, .B, shl_ok_b)
-					xor_r32_r32(e, .RAX, .RAX)
-					emit_jmp(p, shl_done_b)
-					bind_label(p, shl_ok_b)
-					shl_r64_cl(e, .RAX)
-					bind_label(p, shl_done_b)
-				} else {
-					shl_r64_cl(e, .RAX)
-				}
+				emit_shift_checked(p, left_kind, true)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Shr:
-				if left_kind == .Int || left_kind == .I64 || left_kind == .U64 {
-					shr_ok_b := new_label(p)
-					shr_done_b := new_label(p)
-					cmp_r64_imm32(e, .RCX, 64)
-					emit_jcc(p, .B, shr_ok_b)
-					if int_signed {
-						mov_r64_imm64(e, .RCX, 63)
-						sar_r64_cl(e, .RAX)
-					} else {
-						xor_r32_r32(e, .RAX, .RAX)
-					}
-					emit_jmp(p, shr_done_b)
-					bind_label(p, shr_ok_b)
-					if int_signed {
-						sar_r64_cl(e, .RAX)
-					} else {
-						shr_r64_cl(e, .RAX)
-					}
-					bind_label(p, shr_done_b)
-				} else if int_signed {
-					sar_r64_cl(e, .RAX)
-				} else {
-					shr_r64_cl(e, .RAX)
-				}
+				emit_shift_checked(p, left_kind, false)
 				if is_int_scalar_kind(left_kind) { emit_normalize_rax(e, left_kind) }
 			case .Not_In:
 				unreachable()
@@ -18733,6 +18663,29 @@ emit_global_inits :: proc(m: ^Module_Builder, global_offsets: []int) {
 					offset = u64(len_off), kind = .PC32, target = .Data,
 					addend = i64(global_offsets[i] + init.offset + 8) - 4,
 				})
+
+			case .Soa_Slice:
+				// #soa slice header: one pointer per column, then the length.
+				back_g := &m.program.globals[init.target]
+				bdata := types.struct_data(&m.program.types, strip_distinct_mat(&m.program.types, back_g.type))
+				for col_b, ci_b in bdata.fields {
+					lea_off_b := lea_rax_rip(&m.e)
+					append(&m.relocations, elf.Relocation{
+						offset = u64(lea_off_b), kind = .PC32, target = .Data,
+						addend = i64(global_offsets[init.target] + col_b.offset) - 4,
+					})
+					store_off_b := mov_rip_m64_r64(&m.e, .RAX)
+					append(&m.relocations, elf.Relocation{
+						offset = u64(store_off_b), kind = .PC32, target = .Data,
+						addend = i64(global_offsets[i] + init.offset + ci_b * 8) - 4,
+					})
+				}
+				mov_r64_imm64(&m.e, .RCX, u64(init.length))
+				len_off_b := mov_rip_m64_r64(&m.e, .RCX)
+				append(&m.relocations, elf.Relocation{
+					offset = u64(len_off_b), kind = .PC32, target = .Data,
+					addend = i64(global_offsets[i] + init.offset + len(bdata.fields) * 8) - 4,
+				})
 			}
 		}
 	}
@@ -18966,7 +18919,7 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 				#partial switch init.kind {
 				case .Proc_Value:
 					mark_reachable_proc(program, reach, &work, init.target)
-				case .Pointer, .Slice:
+				case .Pointer, .Slice, .Soa_Slice:
 					mark_reachable_global(program, reach_g, &work_g, init.target)
 				}
 			}

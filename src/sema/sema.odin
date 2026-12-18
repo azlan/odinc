@@ -1354,6 +1354,11 @@ is_generic_template_call :: proc(tt: ^types.Table, e: ^ast.Expr) -> bool {
 	if callee == "" {
 		return false
 	}
+	if tt.generic_template_aliases != nil {
+		if _, is_alias := tt.generic_template_aliases[callee]; is_alias {
+			return true
+		}
+	}
 	for g in tt.generic_structs {
 		if g.name == callee || same_base_name(g.name, callee) {
 			return true
@@ -1393,7 +1398,7 @@ const_may_be_type_alias :: proc(e: ^ast.Expr) -> bool {
 			cb = call_base_name(e.left.name)
 		}
 		switch cb {
-		case "type_integer_to_unsigned", "type_unsigned_to_integer", "type_base_type", "type_core_type", "type_bit_set_elem_type", "type_elem_type", "type_merge":
+		case "type_integer_to_unsigned", "type_unsigned_to_integer", "type_base_type", "type_core_type", "type_bit_set_elem_type", "type_elem_type", "type_merge", "type_proc_return_type", "type_proc_parameter_type":
 			return true
 		}
 		return false
@@ -1587,7 +1592,7 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 			}
 			return merged_union_type(tt, u_tm, v_tm, diags, e.pos)
 		}
-		if cb_ct == "type_integer_to_unsigned" || cb_ct == "type_unsigned_to_integer" || cb_ct == "type_base_type" || cb_ct == "type_core_type" || cb_ct == "type_bit_set_elem_type" || cb_ct == "type_elem_type" {
+		if cb_ct == "type_integer_to_unsigned" || cb_ct == "type_unsigned_to_integer" || cb_ct == "type_base_type" || cb_ct == "type_core_type" || cb_ct == "type_bit_set_elem_type" || cb_ct == "type_elem_type" || cb_ct == "type_proc_return_type" || cb_ct == "type_proc_parameter_type" {
 			if tid_cb, ok_cb := resolve_type_arg(tt, e, diags, "type alias"); ok_cb && tid_cb != types.INVALID {
 				return tid_cb, true
 			}
@@ -1606,6 +1611,11 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 					is_generic_tmpl_ct = true
 					break
 				}
+			}
+		}
+		if !is_generic_tmpl_ct && tt.generic_template_aliases != nil {
+			if _, is_alias_ct := tt.generic_template_aliases[callee_name_ct]; is_alias_ct {
+				is_generic_tmpl_ct = true
 			}
 		}
 		if callee_name_ct != "" && is_generic_tmpl_ct {
@@ -1949,6 +1959,26 @@ resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intr
 				return types.INVALID, false
 			}
 			return type_elem_type_of(tt, inner_id), true
+		}
+		if (cb_ra == "type_proc_return_type" || cb_ra == "type_proc_parameter_type") && len(e.args) == 2 {
+			pt_id, pt_ok := resolve_type_arg(tt, e.args[0], diags, intrinsic)
+			if !pt_ok || pt_id == types.INVALID || types.kind_of(tt, pt_id) != .Procedure {
+				return types.INVALID, false
+			}
+			pd := types.proc_data(tt, pt_id)
+			count := len(pd.returns)
+			if cb_ra == "type_proc_parameter_type" {
+				count = len(pd.params)
+			}
+			ta_idx := ast.Type_Expr{kind = .Expr_Arg, pos = e.args[1].pos, const_expr = e.args[1]}
+			idx, _, idx_ok := eval_generic_value_arg(tt, &ta_idx, diags)
+			if !idx_ok || idx < 0 || idx >= count {
+				return types.INVALID, false
+			}
+			if cb_ra == "type_proc_return_type" {
+				return pd.returns[idx], true
+			}
+			return pd.params[idx], true
 		}
 		if cb_ra == "type_integer_to_unsigned" || cb_ra == "type_unsigned_to_integer" || cb_ra == "type_base_type" || cb_ra == "type_core_type" || cb_ra == "type_bit_set_elem_type" {
 			if len(e.args) != 1 {
@@ -6836,11 +6866,23 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 	scratch: diag.List
 	slice_t, slice_ok := resolve_type_expr(env.tt, e.type_expr, &scratch, "slice constant")
 	diag.destroy(&scratch)
-	if !slice_ok || types.kind_of(env.tt, slice_t) != .Slice {
+	if !slice_ok {
 		return false
 	}
-	elem_t := types.elem_of(env.tt, slice_t)
-	arr_t := types.add_array(env.tt, elem_t, len(e.args))
+	slice_kind := types.kind_of(env.tt, slice_t)
+	is_soa_slice := slice_kind == .Soa && types.info_of(env.tt, strip_distinct_id(env.tt, slice_t)).soa_kind == 2
+	if slice_kind != .Slice && !is_soa_slice {
+		return false
+	}
+	elem_t: types.ID
+	arr_t: types.ID
+	if is_soa_slice {
+		elem_t = types.info_of(env.tt, strip_distinct_id(env.tt, slice_t)).elem
+		arr_t = types.add_soa(env.tt, elem_t, 1, len(e.args))
+	} else {
+		elem_t = types.elem_of(env.tt, slice_t)
+		arr_t = types.add_array(env.tt, elem_t, len(e.args))
+	}
 	buf := make([]u8, types.size_of(env.tt, arr_t))
 	inits := make([dynamic]checked.Global_Init, 0, 4)
 	if !const_eval_aggregate_into(env, e, arr_t, buf, 0, &inits) {
@@ -6859,7 +6901,7 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 	backing_gi := gi
 	slice_inits := make([dynamic]checked.Global_Init, 0, 1)
 	append_fast(&slice_inits, checked.Global_Init{
-		kind = .Slice,
+		kind = .Soa_Slice if is_soa_slice else .Slice,
 		offset = 0,
 		target = backing_gi,
 		target_offset = 0,
@@ -8514,28 +8556,60 @@ is_intrinsic_base_name :: proc(name: string) -> bool {
 }
 
 same_base_name :: proc(a, b: string) -> bool #no_bounds_check {
-	// Compare from the end: the base name is the suffix after the last '$',
-	// so a mismatch usually shows up before either scan reaches a separator.
+	// Mangled names are '$'-separated segments (`__pkg0$Foo$file1`,
+	// `Foo$T=int`): a package prefix before the base name and suffixes
+	// (file id, instantiation args) after it. Match segment by segment from
+	// the end, requiring every compared segment to be equal; when one name
+	// runs out of segments the other one may still have a prefix left.
+	// Comparing only the last segment would equate `Foo$file0` with
+	// `Bar$file0` (both end in the same file suffix).
 	i := len(a)
 	j := len(b)
-	for i > 0 && j > 0 {
-		if a[i - 1] != b[j - 1] {
-			return false
+	for {
+		for i > 0 && j > 0 {
+			if a[i - 1] != b[j - 1] {
+				return false
+			}
+			if a[i - 1] == '$' {
+				i -= 1
+				j -= 1
+				break
+			}
+			i -= 1
+			j -= 1
 		}
-		if a[i - 1] == '$' {
-			// Both strings hit their separator at the same suffix offset.
+		if i == 0 && j == 0 {
 			return true
 		}
-		i -= 1
-		j -= 1
+		if i == 0 || j == 0 {
+			// One name is exhausted: the other may only have a prefix
+			// (package or file scope) left, not another base segment.
+			rest, at := b, j
+			if j == 0 {
+				rest, at = a, i
+			}
+			return at > 0 && rest[at - 1] == '$'
+		}
 	}
-	if i == 0 && j == 0 {
-		return true
+}
+
+// canonical_template_name follows `Alias :: Template` chains recorded in
+// generic_template_aliases, so every spelling of a template resolves to the
+// template's own name (and therefore to one instantiation identity).
+@(private)
+canonical_template_name :: proc(tt: ^types.Table, name: string) -> string {
+	if tt.generic_template_aliases == nil {
+		return name
 	}
-	if i == 0 {
-		return b[j - 1] == '$'
+	cur := name
+	for _ in 0 ..< 32 {
+		next, ok := tt.generic_template_aliases[cur]
+		if !ok || next == cur {
+			break
+		}
+		cur = next
 	}
-	return a[i - 1] == '$'
+	return cur
 }
 
 @(private)
@@ -12572,16 +12646,17 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			return types.INVALID, false
 		}
 	}
+	tmpl_name_gs := canonical_template_name(tt, te.name)
 	tmpl_idx := -1
 	for g, i in tt.generic_structs {
-		if g.name == te.name {
+		if g.name == tmpl_name_gs {
 			tmpl_idx = i
 			break
 		}
 	}
 	if tmpl_idx < 0 {
 		for g, i in tt.generic_structs {
-			if same_base_name(g.name, te.name) {
+			if same_base_name(g.name, tmpl_name_gs) {
 				tmpl_idx = i
 				break
 			}
@@ -12749,7 +12824,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	}
 	for gi in 0 ..< len(tt.generic_insts) {
 		inst := &tt.generic_insts[gi]
-		if inst.name != te.name || len(inst.bounds) != nparams || len(inst.int_bounds) != nparams {
+		if inst.name != tmpl_name_gs || len(inst.bounds) != nparams || len(inst.int_bounds) != nparams {
 			continue
 		}
 		same := true
@@ -12767,10 +12842,10 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			return inst.id, true
 		}
 	}
-	name_buf := make([dynamic]u8, 0, len(te.name) + 16)
+	name_buf := make([dynamic]u8, 0, len(tmpl_name_gs) + 16)
 	defer delete(name_buf)
-	for i in 0 ..< len(te.name) {
-		append_fast(&name_buf, te.name[i])
+	for i in 0 ..< len(tmpl_name_gs) {
+		append_fast(&name_buf, tmpl_name_gs[i])
 	}
 	append_fast(&name_buf, '$')
 	for i in 0 ..< nparams {
@@ -13971,16 +14046,17 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 
 @(private)
 instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (types.ID, bool) {
+	tmpl_name_gu := canonical_template_name(tt, te.name)
 	tmpl_idx := -1
 	for g, i in tt.generic_unions {
-		if g.name == te.name {
+		if g.name == tmpl_name_gu {
 			tmpl_idx = i
 			break
 		}
 	}
 	if tmpl_idx < 0 {
 		for g, i in tt.generic_unions {
-			if same_base_name(g.name, te.name) {
+			if same_base_name(g.name, tmpl_name_gu) {
 				tmpl_idx = i
 				break
 			}
@@ -14006,7 +14082,7 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 	}
 	for gi in 0 ..< len(tt.generic_union_insts) {
 		inst := &tt.generic_union_insts[gi]
-		if inst.name != te.name || len(inst.bounds) != len(bounds) {
+		if inst.name != tmpl_name_gu || len(inst.bounds) != len(bounds) {
 			continue
 		}
 		same := true
@@ -14020,10 +14096,10 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 			return inst.id, true
 		}
 	}
-	name_buf := make([dynamic]u8, 0, len(te.name) + 16)
+	name_buf := make([dynamic]u8, 0, len(tmpl_name_gu) + 16)
 	defer delete(name_buf)
-	for i in 0 ..< len(te.name) {
-		append_fast(&name_buf, te.name[i])
+	for i in 0 ..< len(tmpl_name_gu) {
+		append_fast(&name_buf, tmpl_name_gu[i])
 	}
 	append_fast(&name_buf, '$')
 	for b, i in bounds {
@@ -15005,6 +15081,30 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 		}
 	}
+	{
+		// Proc-type reflection intrinsics used in type position, e.g.
+		// `Return :: intrinsics.type_proc_return_type(proc() -> T, 0)`.
+		base_ptri := call_base_name(te.name)
+		if len(te.type_args) == 2 && (base_ptri == "type_proc_return_type" || base_ptri == "type_proc_parameter_type") {
+			pt_id, pt_ok := resolve_type_expr(tt, te.type_args[0], diags, base_ptri)
+			if !pt_ok || pt_id == types.INVALID || types.kind_of(tt, pt_id) != .Procedure {
+				return types.INVALID, false
+			}
+			pd := types.proc_data(tt, pt_id)
+			count := len(pd.returns)
+			if base_ptri == "type_proc_parameter_type" {
+				count = len(pd.params)
+			}
+			idx, _, idx_ok := eval_generic_value_arg(tt, te.type_args[1], diags)
+			if !idx_ok || idx < 0 || idx >= count {
+				return types.INVALID, false
+			}
+			if base_ptri == "type_proc_return_type" {
+				return pd.returns[idx], true
+			}
+			return pd.params[idx], true
+		}
+	}
 	if len(te.type_args) > 0 {
 		// No local template but a stored one: resolve the specialization by
 		// canonical instantiation key instead of rebuilding the type.
@@ -15031,15 +15131,16 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 		}
 		is_union_name := false
+		tmpl_name_ru := canonical_template_name(tt, te.name)
 		for g in tt.generic_unions {
-			if g.name == te.name {
+			if g.name == tmpl_name_ru {
 				is_union_name = true
 				break
 			}
 		}
 		if !is_union_name {
 			for g in tt.generic_unions {
-				if same_base_name(g.name, te.name) {
+				if same_base_name(g.name, tmpl_name_ru) {
 					is_union_name = true
 					break
 				}
@@ -31835,6 +31936,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		append_builtin_enum(&enum_infos, &program.types, "Odin_Sanitizer_Flag", []string{"Address", "Memory", "Thread"})
 		append_builtin_enum(&enum_infos, &program.types, "Calling_Convention", []string{"None", "C", "Std", "Fast", "This_Call", "Vectorcall"})
 		append_builtin_enum(&enum_infos, &program.types, "Atomic_Memory_Order", []string{"Relaxed", "Consume", "Acquire", "Release", "Acq_Rel", "Seq_Cst"})
+		append_builtin_enum(&enum_infos, &program.types, "Unroll_Tail", []string{"Loop", "Unrolled", "None"})
 		append_builtin_enum(&enum_infos, &program.types, "Futex_Operation", []string{"Wait", "Wake"})
 	}
 	when_env: Const_Env
@@ -32008,6 +32110,47 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			continue
 		}
 		union_ids[i] = types.add_union_placeholder(&program.types, ud.name)
+	}
+	// `Alias :: Box` where Box is a generic struct/union template: record the
+	// alias so `Alias(args)` instantiates Box (same type identity, the
+	// official compiler treats the alias as transparent). Chains
+	// (`A :: B; B :: Box`) resolve to a fixpoint.
+	{
+		changed_ga := true
+		for changed_ga {
+			changed_ga = false
+			for &cd_ga in file.consts {
+				if cd_ga.is_poly_nested || cd_ga.expr == nil || cd_ga.expr.kind != .Ident {
+					continue
+				}
+				if cd_ga.when_cond != nil && !const_decl_branch_active(&when_env, cd_ga) {
+					continue
+				}
+				if _, exists_ga := program.types.generic_template_aliases[cd_ga.name]; exists_ga {
+					continue
+				}
+				target_ga := canonical_template_name(&program.types, cd_ga.expr.name)
+				if target_ga == cd_ga.name {
+					continue
+				}
+				found_ga := false
+				for g in program.types.generic_structs {
+					if g.name == target_ga { found_ga = true; break }
+				}
+				if !found_ga {
+					for g in program.types.generic_unions {
+						if g.name == target_ga { found_ga = true; break }
+					}
+				}
+				if !found_ga {
+					continue
+				}
+				// The table owns its keys (freed in table_destroy), so clone
+				// the AST name; the target stays owned by the template info.
+				program.types.generic_template_aliases[strings.clone(cd_ga.name)] = target_ga
+				changed_ga = true
+			}
+		}
 	}
 	sp("placeholders", &t_sp, show_timings)
 	alias_candidates := make([dynamic]int, 0, 64)
@@ -33595,7 +33738,44 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		#partial switch kind {
-		case .Struct, .Array, .Simd, .Bit_Set, .Matrix, .Quaternion64, .Quaternion128, .Quaternion256, .Soa:
+		case .Soa:
+			// An #soa slice global stores a 24-byte header over a fixed SOA
+			// backing array: lower it like a plain slice literal instead of
+			// writing element columns into the header itself.
+			soa_info_g2 := types.info_of(&program.types, strip_distinct_id(&program.types, g.type))
+			if soa_info_g2.soa_kind == 2 && (gd.expr.kind == .Array_Literal || gd.expr.kind == .Set_Literal) {
+				arr_sl_t := types.add_soa(&program.types, soa_info_g2.elem, 1, len(gd.expr.args))
+				buf_sl := make([]u8, types.size_of(&program.types, arr_sl_t))
+				lit_inits := make([dynamic]checked.Global_Init, 0, 4)
+				nd_slice_g := len(diags.items)
+				if !const_eval_aggregate_into(&const_env, gd.expr, arr_sl_t, buf_sl, 0, &lit_inits) {
+					if len(diags.items) == nd_slice_g {
+						diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+					}
+					delete(buf_sl)
+					delete(lit_inits)
+					global_valid = false
+					continue
+				}
+				backing_gi_sl := len(program.globals)
+				append_fast(&program.globals, checked.Global{
+					name = fmt.aprintf("__soa_slice_data_%d", backing_gi_sl),
+					type = arr_sl_t,
+					aggregate_bytes = buf_sl,
+					inits = lit_inits,
+				})
+				g = &program.globals[i]
+				append_fast(&g.inits, checked.Global_Init{
+					kind = .Soa_Slice,
+					offset = 0,
+					target = backing_gi_sl,
+					target_offset = 0,
+					length = len(gd.expr.args),
+				})
+				continue
+			}
+			fallthrough
+		case .Struct, .Array, .Simd, .Bit_Set, .Matrix, .Quaternion64, .Quaternion128, .Quaternion256:
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)

@@ -193,7 +193,7 @@ Procedure :: struct {
 	exprs: [dynamic]^Expr,
 }
 
-Global_Init_Kind :: enum { String, CString, Pointer, Slice, Proc_Value, Slice_Literal }
+Global_Init_Kind :: enum { String, CString, Pointer, Slice, Proc_Value, Slice_Literal, Soa_Slice }
 
 // Runtime initialization work for a global that cannot be represented purely by
 // bytes in .data (string/cstring leaves, pointers to globals, and slices over

@@ -860,6 +860,10 @@ global_init_to_interface :: proc(program: ^checked.Program, it: checked.Global_I
 		}
 		out.backing_inits = backing
 		return out, true
+	case .Soa_Slice:
+		// The backing is a fixed SOA array whose column pointers are
+		// recomputed at link/emit time; keep the package on source.
+		return out, false
 	}
 	return out, false
 }

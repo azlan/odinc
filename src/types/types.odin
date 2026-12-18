@@ -221,6 +221,10 @@ Table :: struct {
 	enum_key_used: int,
 	missing_member_positions: [dynamic]int,
 	aliases: map[string]ID,
+	// `Alias :: Box` where Box is a generic struct/union template: the alias
+	// name maps to the canonical template name so instantiations through the
+	// alias share the template's type identity (`Alias(int) == Box(int)`).
+	generic_template_aliases: map[string]string,
 	named_ids: map[string]ID,
 	suffix_ids: map[string]ID,
 	// Cached nominal-name-per-ID snapshot shared by Key_Memo instances;
@@ -418,6 +422,7 @@ table_init :: proc(t: ^Table) {
 	add_distinct(t, "b32", U32)
 	add_distinct(t, "b64", U64)
 	add_enum(t, "Atomic_Memory_Order", INT)
+	add_enum(t, "Unroll_Tail", INT)
 	add_enum(t, "Futex_Operation", INT)
 }
 
@@ -456,6 +461,12 @@ table_destroy :: proc(t: ^Table) {
 			delete(alias_name)
 		}
 		delete(t.aliases)
+	}
+	if t.generic_template_aliases != nil {
+		for name in t.generic_template_aliases {
+			delete(name)
+		}
+		delete(t.generic_template_aliases)
 	}
 	invalidate_nominal_names(t)
 	if t.named_ids != nil { delete(t.named_ids) }
