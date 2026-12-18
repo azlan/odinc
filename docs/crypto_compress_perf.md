@@ -303,6 +303,42 @@ inline multi-return helpers (the call/frame overhead is now the majority of
 their cost), then SIMD locals (`_dq_round_simd128`, `gctr_hw`) and the
 register allocator.
 
+## Phase 2 results (2026-12-19): multi-return helper inlining
+
+`sema/inline.odin` now splices calls that produce several results instead
+of leaving them as calls:
+
+- the handled statement forms are `Multi_Assign` and `Init_Locals` (the
+  checker desugars `a, b := f()` into the latter);
+- one caller temp per result; every `return` in the callee body becomes
+  assignments to those temps plus a labeled break out of a wrapper block
+  (bare returns of named results are already desugared by the checker);
+- the callee body is copied with its locals renumbered (existing machinery).
+- Multi-return splicing is limited to straight-line callee bodies. Without
+  that restriction an experimental revision did not self-host: the stage-1
+  compiler segfaulted checking itself (invalid read in sema, a corrupted
+  parameter). The trigger was a `#force_inline` multi-return helper
+  containing a loop (`const_lookup_suffix`, which was never spliced before),
+  so returns inside loops are unsupported for now.
+- Automatic splicing (no `#force_inline`) applies to tiny helpers only
+  (`INLINE_AUTO_STMT_MAX_NODES = 64` nodes), e.g. `math/bits.add_u64` (22
+  nodes) and `mul_u64` (18).
+
+| | crypto suite (instructions) | det bench | binary |
+| --- | ---: | ---: | ---: |
+| phase 1 final | 1430.9 G (N=4) | 13,853.7 M | 4.99 MB |
+| phase 2 | **981.5 G (N=2, +-0.02%)** | **13,470.6 M** | 5.72 MB |
+
+The suite drops **31.4%** and the deterministic bench 2.8%; the binary grows
+14.8% (inlined copies). `add_u64` disappears from the det program entirely
+(17 call sites inlined) and `mul_u64` keeps 2 of 14; in the crypto program 3
+and 4 call sites remain. Compile time for the merged crypto program: 0.99 s
+(was 0.82 s).
+
+Remaining gap to the oracle: **981.5 / 308.6 = 3.2x** instructions (was 5.4x
+before phase 1). Verified: official crypto output differential identical
+(0 failing tests), self-host fixed point byte-identical.
+
 ## Workstreams, ranked by expected payoff
 
 *Phase 0 re-ranks these: SSA reaches only ~25% of executed instructions and is
