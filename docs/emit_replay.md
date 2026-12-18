@@ -285,6 +285,12 @@ not yet airtight (a replayed procedure can depend on a procedure that is
 neither reachable nor named by its record), and that reach seeding alone is not
 the fix.
 
+The corpus differential is `tools/emit_replay_diff.py`
+(`ODIN_ROOT=<tree> python3 tools/emit_replay_diff.py [suite ...]`). Its
+`sys/posix` case is the regression for the hole: with the reach-pass seeding
+re-applied the pruned executable SIGILLs, so the invariant work can be
+validated against it before the seeding is attempted again.
+
 What still misses are procedures the checker creates on demand and no stored
 record can name: `bounds_check_error_loc` (created while lowering a
 bounds-checked index), generated TLS globals such as
