@@ -28884,6 +28884,37 @@ const_eval_quiet :: proc(c: ^Checker, e: ^ast.Expr, expected: types.ID) -> (val:
 	return val, ok
 }
 
+// unroll_tail_from_const_chain follows a constant's declaration to the member
+// it names: `tail=.None` and `tail=LOCAL_TAIL` with `LOCAL_TAIL :: .None` both
+// end at an implicit selector (the constant evaluator has no Field case).
+@(private)
+unroll_tail_from_const_chain :: proc(c: ^Checker, e: ^ast.Expr, depth: int) -> (ast.Unroll_Tail, bool) {
+	if e == nil || depth > 4 {
+		return .Loop, false
+	}
+	if e.kind == .Implicit_Selector || e.kind == .Field {
+		return unroll_tail_member(e.name)
+	}
+	if e.kind == .Ident && c.const_env != nil {
+		if ov := find_nested_override(c.const_env, e.name); ov != nil && ov.expr != nil {
+			return unroll_tail_from_const_chain(c, ov.expr, depth + 1)
+		}
+		if ci := find_const(c.const_env, e.name); ci >= 0 {
+			entry := &c.const_env.entries[ci]
+			if resolve_const(c.const_env, ci) {
+				tail_id := types.find_named(&c.program.types, "Unroll_Tail")
+				if tail_id != types.INVALID && entry.value.type == tail_id && !entry.value.int_wide && entry.value.int_value <= 2 {
+					return ast.Unroll_Tail(u8(entry.value.int_value)), true
+				}
+			}
+			if entry.decl != nil && entry.decl.expr != nil {
+				return unroll_tail_from_const_chain(c, entry.decl.expr, depth + 1)
+			}
+		}
+	}
+	return .Loop, false
+}
+
 @(private)
 unroll_tail_member :: proc(name: string) -> (ast.Unroll_Tail, bool) {
 	switch name {
@@ -28938,6 +28969,8 @@ resolve_unroll_args :: proc(c: ^Checker, stmt: ^ast.Stmt) -> Unroll_Info {
 			val, val_ok := const_eval_quiet(c, e, tail_id)
 			if val_ok && tail_id != types.INVALID && val.type == tail_id && !val.int_wide && val.int_value <= 2 {
 				u.tail = ast.Unroll_Tail(u8(val.int_value))
+			} else if tail, tail_ok := unroll_tail_from_const_chain(c, e, 0); tail_ok {
+				u.tail = tail
 			} else {
 				diag.add(c.diags, e.pos, "expected a constant of type 'intrinsics.Unroll_Tail' for 'tail', i.e. '.Loop', '.Unrolled', or '.None'")
 				u.ok = false

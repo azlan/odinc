@@ -4940,6 +4940,11 @@ rewrite_stmt_ref_name :: proc(stmt: ^ast.Stmt, from_name, to_name: string, shado
 	for ee in stmt.exprs {
 		rewrite_expr_ref_name(ee, from_name, to_name)
 	}
+	// #unroll arguments (parser2 lowering) hold expressions like any other
+	// statement field and can name a nested constant.
+	for arg in stmt.unroll_args {
+		rewrite_expr_ref_name(arg.expr, from_name, to_name)
+	}
 	if stmt.cond != nil { rewrite_expr_ref_name(stmt.cond, from_name, to_name) }
 	if stmt.init != nil { rewrite_stmt_ref_name(stmt.init, from_name, to_name) }
 	if stmt.post != nil { rewrite_stmt_ref_name(stmt.post, from_name, to_name) }
@@ -6163,6 +6168,11 @@ rewrite_stmt_self_refs :: proc(stmt: ^ast.Stmt, from_name, to_name: string, shad
 	rewrite_expr_self_refs(stmt.expr, from_name, to_name)
 	for e in stmt.exprs {
 		rewrite_expr_self_refs(e, from_name, to_name)
+	}
+	// #unroll arguments (parser2 lowering) hold expressions like any other
+	// statement field and can name a nested constant.
+	for arg in stmt.unroll_args {
+		rewrite_expr_self_refs(arg.expr, from_name, to_name)
 	}
 	rewrite_expr_self_refs(stmt.cond, from_name, to_name)
 	rewrite_stmt_self_refs(stmt.init, from_name, to_name)
