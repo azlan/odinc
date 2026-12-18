@@ -28913,48 +28913,6 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 					return nil, false
 				}
 			}
-			if single_ast.kind == .Index {
-				// `return m[k]` from a procedure returning (V, bool): a map
-				// index provides the value and the found flag, like the
-				// assignment form `v, ok := m[k]`.
-				probe := check_expr(c, single_ast, false)
-				if probe == nil {
-					return nil, false
-				}
-				if probe.kind == .Index && probe.left != nil {
-					probe_map_type := probe.left.type
-					if types.kind_of(&c.program.types, probe_map_type) == .Pointer {
-						probe_map_type = types.elem_of(&c.program.types, probe_map_type)
-					}
-					if types.kind_of(&c.program.types, probe_map_type) == .Map {
-						if nret != 2 {
-							diag.add(c.diags, stmt.pos, "return count mismatch: map index provides 2 values, got %d", nret)
-							return nil, false
-						}
-						ok_probe := new_expr(c)
-						ok_probe.kind = .Index
-						ok_probe.pos = probe.pos
-						ok_probe.left = probe.left
-						ok_probe.right = probe.right
-						ok_probe.type = types.BOOL
-						ok_probe.or_index = 1
-						if !coerce_expr(c, probe, returns[0].type) {
-							diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, probe.type), type_name(&c.program.types, returns[0].type))
-							return nil, false
-						}
-						if !coerce_expr(c, ok_probe, returns[1].type) {
-							diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, ok_probe.type), type_name(&c.program.types, returns[1].type))
-							return nil, false
-						}
-						exprs := make([]^checked.Expr, 2)
-						exprs[0] = probe
-						exprs[1] = ok_probe
-						s := new_stmt(c, .Return, stmt.pos)
-						s.exprs = exprs
-						return s, true
-					}
-				}
-			}
 			diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), got 1", nret)
 			return nil, false
 		}
