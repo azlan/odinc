@@ -1171,7 +1171,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 			if new_cap < 32 {
 				new_cap = 32
 			}
-			grown := make([]Token, new_cap)
+			grown := non_zero_make([]Token, new_cap)
 			copy(grown, out_slice[:old_count])
 			out_slice = grown
 			out_base = uintptr(raw_data(grown))
@@ -1792,9 +1792,10 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 	if cap < 32 {
 		cap = 32
 	}
-	tokens := make([]Token, cap)
-	scan := make([]u8, len(file.text) + 1)
+	tokens := non_zero_make([]Token, cap)
+	scan := non_zero_make([]u8, len(file.text) + 1)
 	copy(scan, file.text)
+	scan[len(file.text)] = 0
 	res := lex_tokens(&t, tokens, scan, 0)
 	delete(scan)
 	return res
