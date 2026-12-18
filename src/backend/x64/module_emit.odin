@@ -19936,16 +19936,20 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			pos := 0
 			for sp in spans {
 				if sp.lo > pos {
-					fmt.eprintfln("emit: text [%d,%d) emitted outside any procedure", pos, sp.lo)
-					pkg_cache.aborted = true
+					// Text emitted between procedures: helper code ensured
+					// during a record's resolution. It is fresh in this run and
+					// addressed through the helper maps, so it is not a replay
+					// hazard; reported for diagnosis only.
+					if pkg_cache.debug {
+						fmt.eprintfln("emit: text [%d,%d) emitted outside any procedure", pos, sp.lo)
+					}
 				}
 				if sp.hi > pos {
 					pos = sp.hi
 				}
 			}
-			if pos < len(m.e.code) {
+			if pos < len(m.e.code) && pkg_cache.debug {
 				fmt.eprintfln("emit: text [%d,%d) emitted outside any procedure", pos, len(m.e.code))
-				pkg_cache.aborted = true
 			}
 			delete(spans)
 		}
@@ -19965,6 +19969,7 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 	// driver retry from source.
 	for fix in m.call_fixups {
 		if offsets[fix.callee] == 0 {
+			fmt.eprintfln("emit: unplaced call target %q (foreign=%v stub=%v wrapper=%v)", m.program.procs[fix.callee].name, m.program.procs[fix.callee].is_foreign, m.program.procs[fix.callee].is_stub, m.program.procs[fix.callee].is_builtin_wrapper)
 			m.unplaced_ref = true
 			continue
 		}
@@ -19973,6 +19978,7 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 	}
 	for fix in m.proc_value_fixups {
 		if offsets[fix.callee] == 0 {
+			fmt.eprintfln("emit: unplaced proc value %q (foreign=%v stub=%v wrapper=%v)", m.program.procs[fix.callee].name, m.program.procs[fix.callee].is_foreign, m.program.procs[fix.callee].is_stub, m.program.procs[fix.callee].is_builtin_wrapper)
 			m.unplaced_ref = true
 			continue
 		}

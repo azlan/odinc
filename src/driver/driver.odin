@@ -842,7 +842,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
-compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, llvm_mode: Llvm_Mode = .Off, prune: bool = true) -> bool {
+compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, llvm_mode: Llvm_Mode = .Off, prune: bool = true, use_pkg_cache: bool = true) -> bool {
 	sema.set_test_mode(test_mode)
 	parser2.set_test_mode(test_mode)
 	t_total0 := time.tick_now()
@@ -1026,7 +1026,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	// emission format and backend flags; the backend adds a program-shape
 	// gate of its own before replaying anything. Its identity for generic
 	// specializations is the portable instantiation key, captured below.
-	pkg_emit_on := cache_on && backend == .Direct && package_emit_cache_enabled()
+	pkg_emit_on := use_pkg_cache && cache_on && backend == .Direct && package_emit_cache_enabled()
 	if pkg_emit_on {
 		iface_keys := interface_keys(&loaded, compiler_fingerprint())
 		defer delete(iface_keys)
@@ -1063,7 +1063,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 					continue
 				}
 				if _, hit := iface_load.interfaces.by_package[i]; !hit {
-					return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
+					return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
 				}
 			}
 		}
@@ -1201,7 +1201,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 					fmt.eprintfln("  attempt diag: %s (pos %d file %q)", di.message, di.pos, di.file)
 				}
 			}
-			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
+			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
 		}
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
@@ -1213,7 +1213,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" {
 			fmt.eprintfln("build interface: abandoned=%v incomplete=%v, retrying", iface_load.interfaces.abandoned, iface_load.interfaces.incomplete)
 		}
-		return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
+		return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
 	}
 	if prune_on {
 		// Populate the store from builds too, exactly like `check` does.
@@ -1314,7 +1314,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			if v, dbg := os.lookup_env("ODINC_PKG_EMIT_DEBUG", context.allocator); dbg && v != "" && v != "0" {
 				fmt.eprintfln("build interface: emission replay miss at %q, retrying from source", pkg_cache.abort_name)
 			}
-			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
+			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
 		}
 		return false
 	}
