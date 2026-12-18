@@ -112,7 +112,7 @@ package main
 foreign { f :: proc() -> (u64, u32) --- }
 main :: proc() { a, b := f(); _ = a; _ = b }
 
-// 3. `any` global initializer (test_global_any.odin)
+// 3. `any` global initializer (test_global_any.odin) - FIXED (round 9)
 package main
 g: any = 1
 main :: proc() {}

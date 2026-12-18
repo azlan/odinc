@@ -34185,6 +34185,70 @@ types.add_alias(&program.types, cd.name, tid)
 			g.zero_initialized = true
 			continue
 
+		case .Any:
+			// any = {data, typeid}: back the value with an anonymous global
+			// and point the header at it.
+			if gd.expr.kind == .Nil_Literal {
+				g.zero_initialized = true
+				continue
+			}
+			val_tid, val_ok := infer_global_type(&const_env, gd.expr)
+			if !val_ok || val_tid == types.INVALID || val_tid == types.VOID {
+				global_valid = false
+				continue
+			}
+			val_size := types.size_of(&program.types, val_tid)
+			buf_v := make([]u8, val_size)
+			local_v_inits: [dynamic]checked.Global_Init
+			if !const_eval_aggregate_into(&const_env, gd.expr, val_tid, buf_v, 0, &local_v_inits) {
+				delete(buf_v)
+				delete(local_v_inits)
+				global_valid = false
+				continue
+			}
+			backing_gi := len(program.globals)
+			back_g := checked.Global{
+				name = fmt.aprintf("__any_data_%d", backing_gi),
+				type = val_tid,
+				aggregate_bytes = buf_v,
+				inits = local_v_inits,
+			}
+			// Scalar values are written from their native fields, not the raw
+			// byte image.
+			vkind_bg := types.kind_of(&program.types, val_tid)
+			if types.is_integer_kind(vkind_bg) {
+				iv_bg: u64 = 0
+				for bi_bg in 0 ..< val_size {
+					if bi_bg < 8 { iv_bg |= u64(buf_v[bi_bg]) << (8 * u32(bi_bg)) }
+				}
+				back_g.int_value = iv_bg
+			} else if vkind_bg == .Bool {
+				back_g.bool_value = buf_v[0] != 0
+			} else if vkind_bg == .F32 || vkind_bg == .F64 {
+				if val_size == 4 {
+					bits32: u32 = 0
+					for bi_bg in 0 ..< 4 { bits32 |= u32(buf_v[bi_bg]) << (8 * u32(bi_bg)) }
+					back_g.float_value = f64(transmute(f32)bits32)
+				} else {
+					bits64: u64 = 0
+					for bi_bg in 0 ..< 8 { bits64 |= u64(buf_v[bi_bg]) << (8 * u32(bi_bg)) }
+					back_g.float_value = transmute(f64)bits64
+				}
+			}
+			append_fast(&program.globals, back_g)
+			g = &program.globals[i]
+			g.aggregate_bytes = make([]u8, types.size_of(&program.types, g.type))
+			if len(g.aggregate_bytes) >= 16 {
+				write_le_int(g.aggregate_bytes, 8, 8, u64(val_tid))
+			}
+			append_fast(&g.inits, checked.Global_Init{
+				kind = .Pointer,
+				offset = 0,
+				target = backing_gi,
+				target_offset = 0,
+			})
+			continue
+
 		case .Union:
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)

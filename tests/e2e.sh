@@ -5852,6 +5852,15 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run any_global_init 42 'package main
+g: any = 1
+s: any = "hi"
+main :: proc() -> int {
+	if v, ok := g.(int); !ok || v != 1 { return 1 }
+	if v, ok := s.(string); !ok || v != "hi" { return 2 }
+	return 42
+}'
+
 build_and_run fixed_cap_dynamic_of_union 42 'package main
 A0 :: [dynamic; 8]int
 A1 :: union { A0 }
