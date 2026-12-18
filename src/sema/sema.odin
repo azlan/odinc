@@ -1,5 +1,6 @@
 package sema
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -12,6 +13,21 @@ import "../types"
 
 @(private)
 test_mode_active: bool
+
+// append_fast is append() without the runtime call on the common path (see
+// parser.append_fast): store into the backing array while capacity remains,
+// fall back to append() on growth.
+@(private)
+append_fast :: #force_inline proc(arr: ^[dynamic]$T, v: T) #no_bounds_check {
+	raw := (^runtime.Raw_Dynamic_Array)(arr)
+	if raw.len < raw.cap {
+		data := transmute([^]T)raw.data
+		data[raw.len] = v
+		raw.len += 1
+	} else {
+		append(arr, v)
+	}
+}
 
 set_test_mode :: proc(active: bool) {
 	test_mode_active = active
@@ -9839,7 +9855,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				pt_ok = false
 			}
 		}
-		append(&cp.defaults, param.default_expr)
+		append_fast(&cp.defaults, param.default_expr)
 		if !pt_ok || pt == types.INVALID || pt == types.VOID {
 			sig_ok = false
 			pt = types.INVALID
@@ -9860,7 +9876,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		if is_dollar_param {
 			local_name = param.name[1:]
 		}
-		append(&cp.locals, checked.Local{name = local_name, type = pt, pos = param.name_pos, any_int = param.any_int})
+		append_fast(&cp.locals, checked.Local{name = local_name, type = pt, pos = param.name_pos, any_int = param.any_int})
 	}
 	cp.param_count = len(cp.locals)
 	if len(decl.returns) > 0 {
@@ -9886,7 +9902,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 					}
 				}
 				local_index = len(cp.locals)
-				append(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
+				append_fast(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
 			}
 			append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index, default_expr = rp.default_expr})
 		}
@@ -9939,11 +9955,11 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			cp.has_context = false
 		} else {
 			cp.context_local = len(cp.locals)
-			append(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&c.program.types, mangled_name, true, decl.body), pos = decl.name_pos})
+			append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&c.program.types, mangled_name, true, decl.body), pos = decl.name_pos})
 		}
 	} else if !decl.is_foreign && decl.contextless && ast_body_uses_context(decl.body) {
 		cp.context_local = len(cp.locals)
-		append(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&c.program.types, mangled_name, false, decl.body), pos = decl.name_pos})
+		append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&c.program.types, mangled_name, false, decl.body), pos = decl.name_pos})
 	}
 	cp.body_local_base = len(cp.locals)
 	new_idx := len(c.program.procs)
@@ -11761,7 +11777,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	data.align_override = eval_align_expr(env.const_env, sd.align_expr) if !sd.is_packed else 0
 	clear(&data.fields)
 	for nf in new_fields {
-		append(&data.fields, nf)
+		append_fast(&data.fields, nf)
 	}
 	data.size = size
 	data.align = max_align
@@ -12026,7 +12042,7 @@ compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Str
 			offset += finfo_size
 		}
 		data = types.struct_data(tt, id)
-		append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
+		append_fast(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
 	}
 	if !tmpl.is_packed && tmpl.align_val > max_align {
 		max_align = tmpl.align_val
@@ -14168,7 +14184,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				offset += finfo_size
 			}
 			data = types.struct_data(tt, id)
-			append(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
+			append_fast(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
 		}
 		if !ok {
 			return types.INVALID, false
@@ -29838,9 +29854,9 @@ make_stub_proc :: proc(program2: ^checked.Program, tt2: ^types.Table, name: stri
 	param_names := [4]string{"a", "b", "c", "d"}
 	for pt, pi3 in param_types {
 		if pi3 == variadic_index {
-			append(&cp.locals, checked.Local{name = param_names[pi3], type = types.add_slice(tt2, pt), pos = 0})
+			append_fast(&cp.locals, checked.Local{name = param_names[pi3], type = types.add_slice(tt2, pt), pos = 0})
 		} else {
-			append(&cp.locals, checked.Local{name = param_names[pi3], type = pt, pos = 0})
+			append_fast(&cp.locals, checked.Local{name = param_names[pi3], type = pt, pos = 0})
 		}
 	}
 	cp.param_count = len(cp.locals)
@@ -30609,7 +30625,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	when_env.entries = make([dynamic]Const_Entry, 0, len(file.consts))
 	defer delete(when_env.entries)
 	for &cd2 in file.consts {
-		append(&when_env.entries, Const_Entry{decl = &cd2, state = .Unresolved})
+		append_fast(&when_env.entries, Const_Entry{decl = &cd2, state = .Unresolved})
 	}
 	for &fl in file.foreign_libs {
 		bytes := make([]u8, len(fl.spec))
@@ -30923,7 +30939,7 @@ types.add_alias(&program.types, cd.name, tid)
 							if !have_ev || val_reg > max_ev { max_ev = val_reg }
 							have_ev = true
 							append(&prev_names_reg, ef_reg.name)
-							append(&prev_vals_reg, val_reg)
+							append_fast(&prev_vals_reg, val_reg)
 							program.types.enum_member_values[enum_member_key(&program.types, ed.name, ef_reg.name)] = u64(val_reg)
 							next_val_reg = val_reg + 1
 						}
@@ -31448,12 +31464,12 @@ types.add_alias(&program.types, cd.name, tid)
 				const_env.entry_index[cd.name] = entry_idx
 			}
 			list_bn := by_name[cd.name]
-			append(&list_bn, entry_idx)
+			append_fast(&list_bn, entry_idx)
 			by_name[cd.name] = list_bn
 			if aid, a_ok := types.lookup_alias(&program.types, cd.name); a_ok {
-				append(&const_env.entries, Const_Entry{decl = &cd, state = .Resolved, value = Const_Value{type = types.TYPEID, int_value = u64(aid)}})
+				append_fast(&const_env.entries, Const_Entry{decl = &cd, state = .Resolved, value = Const_Value{type = types.TYPEID, int_value = u64(aid)}})
 			} else {
-				append(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
+				append_fast(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
 			}
 		}
 		const_env.entry_indices_by_name = make(map[string][]int, len(by_name))
@@ -31567,7 +31583,7 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		ei := Enum_Info{id = ie.id}
 		for m in ie.members {
-			append(&ei.members, Enum_Member_Info{name = strings.clone(m.name), value = m.value})
+			append_fast(&ei.members, Enum_Member_Info{name = strings.clone(m.name), value = m.value})
 		}
 		append(&enum_infos, ei)
 		if program.enum_names == nil {
@@ -31617,7 +31633,7 @@ types.add_alias(&program.types, cd.name, tid)
 							}
 						}
 						if found_prev2 {
-							append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
+							append_fast(&ei.members, Enum_Member_Info{name = ef.name, value = val})
 							continue
 						}
 					}
@@ -31634,7 +31650,7 @@ types.add_alias(&program.types, cd.name, tid)
 					}
 				}
 				if found_prev3 {
-					append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
+					append_fast(&ei.members, Enum_Member_Info{name = ef.name, value = val})
 					continue
 				}
 			}
@@ -31649,7 +31665,7 @@ types.add_alias(&program.types, cd.name, tid)
 					}
 				}
 				if found_prev {
-					append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
+					append_fast(&ei.members, Enum_Member_Info{name = ef.name, value = val})
 					continue
 				}
 			}
@@ -31695,7 +31711,7 @@ types.add_alias(&program.types, cd.name, tid)
 			} else {
 				val = u64(next_value)
 			}
-			append(&ei.members, Enum_Member_Info{name = ef.name, value = val})
+			append_fast(&ei.members, Enum_Member_Info{name = ef.name, value = val})
 			next_value += 1
 		}
 		{
@@ -31754,7 +31770,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			ei := Enum_Info{id = id}
 			for m, mi in members {
-				append(&ei.members, Enum_Member_Info{name = m, value = u64(mi)})
+				append_fast(&ei.members, Enum_Member_Info{name = m, value = u64(mi)})
 			}
 			append(enum_infos, ei)
 		}
@@ -31901,7 +31917,7 @@ types.add_alias(&program.types, cd.name, tid)
 			cp_pi := proc_from_interface(rec_pi, &apd)
 			sig_pi := len(program.procs)
 			proc_index_of_apd[apd_index] = sig_pi
-			append(&program.procs, cp_pi)
+			append_fast(&program.procs, cp_pi)
 			register_proc_index(&program, apd.name, sig_pi)
 			if iface_apd != nil {
 				iface_apd[apd_index] = true
@@ -31955,7 +31971,7 @@ types.add_alias(&program.types, cd.name, tid)
 					valid = false
 				}
 			}
-			append(&cp.defaults, param.default_expr)
+			append_fast(&cp.defaults, param.default_expr)
 			if !ptype_ok {
 				valid = false
 				ptype = types.INVALID
@@ -31976,7 +31992,7 @@ types.add_alias(&program.types, cd.name, tid)
 				cp.variadic_index = len(cp.locals)
 				ptype = types.add_slice(&program.types, ptype)
 			}
-			append(&cp.locals, checked.Local{name = param.name, type = ptype, pos = param.name_pos, any_int = param.any_int})
+			append_fast(&cp.locals, checked.Local{name = param.name, type = ptype, pos = param.name_pos, any_int = param.any_int})
 		}
 		cp.param_count = len(cp.locals)
 
@@ -32003,7 +32019,7 @@ types.add_alias(&program.types, cd.name, tid)
 						}
 					}
 					local_index = len(cp.locals)
-					append(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
+					append_fast(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
 				}
 				append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index, default_expr = rp.default_expr})
 			}
@@ -32079,16 +32095,16 @@ types.add_alias(&program.types, cd.name, tid)
 				cp.has_context = false
 			} else {
 				cp.context_local = len(cp.locals)
-				append(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&program.types, apd.name, true, apd.body), pos = apd.name_pos})
+				append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&program.types, apd.name, true, apd.body), pos = apd.name_pos})
 			}
 		} else if !apd.is_foreign && apd.contextless && ast_body_uses_context(apd.body) {
 			cp.context_local = len(cp.locals)
-			append(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&program.types, apd.name, false, apd.body), pos = apd.name_pos})
+			append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&program.types, apd.name, false, apd.body), pos = apd.name_pos})
 		}
 		cp.body_local_base = len(cp.locals)
 		sig_idx := len(program.procs)
 		proc_index_of_apd[apd_index] = sig_idx
-		append(&program.procs, cp)
+		append_fast(&program.procs, cp)
 		register_proc_index(&program, apd.name, sig_idx)
 	}
 
@@ -32975,7 +32991,7 @@ types.add_alias(&program.types, cd.name, tid)
 		dyn_cp.variadic_elem = types.INVALID
 		append(&dyn_cp.locals, checked.Local{name = "context", type = context_storage_type(&program.types), pos = 0})
 		dyn_idx := len(program.procs)
-		append(&program.procs, dyn_cp)
+		append_fast(&program.procs, dyn_cp)
 		c.procedure = &program.procs[dyn_idx]
 		c.procedure_index = dyn_idx
 		c.scopes = Scopes{}
