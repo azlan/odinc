@@ -9590,6 +9590,7 @@ resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_D
 			tt.aliases = make(map[string]int)
 		}
 		tt.aliases[gname] = int(tid_g)
+		types.invalidate_nominal_names(tt)
 		return true
 	}
 	if decl.expr == nil {
@@ -9613,6 +9614,7 @@ resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_D
 				tt.aliases = make(map[string]int)
 			}
 			tt.aliases[gname] = int(types.ID(cv_ig.int_value))
+			types.invalidate_nominal_names(tt)
 		}
 		return true
 	}
@@ -9642,6 +9644,7 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc) {
 				tt.aliases = make(map[string]int)
 			}
 			tt.aliases[entry_nc.decl.name] = int(tid_nc)
+			types.invalidate_nominal_names(tt)
 		} else if entry_nc.decl.expr != nil {
 			cv_nc, cv_nc_ok := const_eval_expr(&env_nc, entry_nc.decl.expr, false)
 			if cv_nc_ok {
@@ -9662,6 +9665,7 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc) {
 						tt.aliases = make(map[string]int)
 					}
 					tt.aliases[entry_nc.decl.name] = int(types.ID(cv_nc.int_value))
+					types.invalidate_nominal_names(tt)
 				}
 			}
 		}
@@ -10038,6 +10042,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 					tt.aliases = make(map[string]int)
 				}
 				tt.aliases[sd_ns.name] = int(tid_ns)
+				types.invalidate_nominal_names(tt)
 			}
 		}
 		for dd_ns in c.nested_distincts {
@@ -10064,6 +10069,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 						tt.aliases = make(map[string]int)
 					}
 					tt.aliases[dd_ns.name] = int(dn_id)
+					types.invalidate_nominal_names(tt)
 				}
 			}
 		}
@@ -10079,6 +10085,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 					tt.aliases = make(map[string]int)
 				}
 				tt.aliases[bd_ns.name] = int(bt_ns)
+				types.invalidate_nominal_names(tt)
 			}
 		}
 	}

@@ -79,6 +79,11 @@ is_alias_name :: proc(t: ^Table, id: ID, name: string) -> bool {
 @(private)
 memo_nominal :: #force_inline proc(t: ^Table, memo: ^Key_Memo) -> []string {
 	if !memo.nominal_ready {
+		if t.nominal_valid {
+			memo.nominal = t.nominal_cache
+			memo.nominal_ready = true
+			return memo.nominal
+		}
 		names := make([]string, len(t.infos))
 		// Declared names first: they are what the AST refers to (`find_named_exact`),
 		// so a named type's anchor must be its declaring name, not an alias
@@ -104,6 +109,8 @@ memo_nominal :: #force_inline proc(t: ^Table, memo: ^Key_Memo) -> []string {
 				}
 			}
 		}
+		t.nominal_cache = names
+		t.nominal_valid = true
 		memo.nominal = names
 		memo.nominal_ready = true
 	}
@@ -123,7 +130,6 @@ key_memo_destroy :: proc(memo: ^Key_Memo) {
 	}
 	delete(memo.keys)
 	delete(memo.visiting)
-	delete(memo.nominal)
 }
 
 key_of_memo :: proc(t: ^Table, id: ID, memo: ^Key_Memo) -> string {

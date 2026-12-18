@@ -998,6 +998,7 @@ import_merge_maps :: proc(st: ^Import_State) -> bool {
 	m := &st.data.maps
 	if !merge_map_string_id(&t.aliases, m.aliases, st.remap) { return false }
 	if !merge_map_string_id(&t.named_ids, m.named_ids, st.remap) { return false }
+	invalidate_nominal_names(t)
 	if !merge_map_string_id(&t.suffix_ids, m.suffix_ids, st.remap) { return false }
 	if !merge_map_string_id(&t.anon_struct_shapes, m.anon_struct_shapes, st.remap) { return false }
 	if !merge_map_string_int(&t.array_len_consts, m.array_len_consts) { return false }

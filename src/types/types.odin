@@ -218,6 +218,10 @@ Table :: struct {
 	aliases: map[string]ID,
 	named_ids: map[string]ID,
 	suffix_ids: map[string]ID,
+	// Cached nominal-name-per-ID snapshot shared by Key_Memo instances;
+	// invalidated whenever aliases or named_ids are modified.
+	nominal_cache: []string,
+	nominal_valid: bool,
 	pointer_ids: map[ID]ID,
 	multi_pointer_ids: map[ID]ID,
 	slice_ids: map[ID]ID,
@@ -448,6 +452,7 @@ table_destroy :: proc(t: ^Table) {
 		}
 		delete(t.aliases)
 	}
+	invalidate_nominal_names(t)
 	if t.named_ids != nil { delete(t.named_ids) }
 	if t.suffix_ids != nil { delete(t.suffix_ids) }
 	if t.pointer_ids != nil { delete(t.pointer_ids) }
@@ -764,12 +769,21 @@ register_suffix_name :: proc(t: ^Table, name: string, id: ID) {
 	}
 }
 
+invalidate_nominal_names :: #force_inline proc(t: ^Table) {
+	if t.nominal_valid {
+		delete(t.nominal_cache)
+		t.nominal_cache = nil
+		t.nominal_valid = false
+	}
+}
+
 register_named_type :: proc(t: ^Table, name: string, id: ID) {
 	if t.named_ids == nil {
 		t.named_ids = make(map[string]ID)
 	}
 	if _, exists := t.named_ids[name]; !exists {
 		t.named_ids[name] = id
+		invalidate_nominal_names(t)
 	}
 	register_suffix_name(t, name, id)
 }
@@ -831,6 +845,7 @@ add_alias :: proc(t: ^Table, name: string, id: ID) {
 	name_copy := make([]u8, len(name))
 	copy(name_copy, name)
 	t.aliases[string(name_copy)] = id
+	invalidate_nominal_names(t)
 	register_suffix_name(t, string(name_copy), id)
 }
 
