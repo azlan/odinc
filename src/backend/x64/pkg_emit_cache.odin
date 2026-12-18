@@ -770,6 +770,50 @@ pkg_reject :: proc(name, why: string) -> bool {
 	return false
 }
 
+// pkg_proc_calls_accounted proves that every call in the procedure's emitted
+// text is either an internal branch or covered by a fixup the replay re-bases
+// (call, proc value, helper, hasher, bounds). A call with a baked displacement
+// would keep pointing at the old layout after replay.
+@(private)
+pkg_proc_calls_accounted :: proc(m: ^Module_Builder, rr: Proc_Emit_Range) -> (ok: bool, at: int) {
+	covered := make(map[int]bool, 8)
+	defer delete(covered)
+	add := proc(cov: ^map[int]bool, f: Call_Fixup) {
+		cov[f.disp_offset] = true
+	}
+	for f in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
+		add(&covered, f)
+	}
+	for f in m.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi] {
+		add(&covered, f)
+	}
+	for f in m.helper_call_fixups[rr.helper_call_fixups.lo:rr.helper_call_fixups.hi] {
+		add(&covered, f)
+	}
+	for f in m.hasher_value_fixups[rr.hasher_value_fixups.lo:rr.hasher_value_fixups.hi] {
+		covered[f.disp_offset] = true
+	}
+	for f in m.bounds_fixups[rr.bounds_fixups.lo:rr.bounds_fixups.hi] {
+		covered[f.disp_offset] = true
+	}
+	code := m.e.code[rr.start:rr.end]
+	for k in 0 ..< len(code) - 4 {
+		if code[k] != 0xe8 {
+			continue
+		}
+		rel := i32(u32(code[k+1]) | u32(code[k+2]) << 8 | u32(code[k+3]) << 16 | u32(code[k+4]) << 24)
+		target := k + 5 + int(rel)
+		if target >= 0 && target < len(code) {
+			// Internal branch (nested body or local label).
+			continue
+		}
+		if !covered[rr.start + k + 1] {
+			return false, rr.start + k
+		}
+	}
+	return true, 0
+}
+
 // pkg_proc_cacheable decides whether one emitted procedure may be stored.
 @(private)
 pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> bool {
@@ -801,6 +845,9 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 	// offset maps. Replaying the procedure would drop it.
 	if pkg_proc_emitted_helpers(m, rr) {
 		return pkg_reject(pd.name, "emitted a shared helper inside its range")
+	}
+	if calls_ok, at := pkg_proc_calls_accounted(m, rr); !calls_ok {
+		return pkg_reject(pd.name, fmt.tprintf("call at text %d has no replay fixup", at))
 	}
 	// Helper references are stored by canonical type key and re-ensured at
 	// replay; only a type without a portable key blocks the record.

@@ -19104,21 +19104,36 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 		}
 		expanded[i] = true
 		progress = true
+		// Closure proof: a record that is about to be replayed must have every
+		// transitive dependency present and reachable. Anything missing aborts
+		// the whole attempt (the driver retries from source) instead of
+		// patching a call into a stub.
 		_, rec := pkg_record_of(c, program, i)
 		if rec == nil {
-			// The strict replay invariant aborts emission for this procedure.
-			continue
+			c.aborted = true
+			c.abort_name = program.procs[i].name
+			return progress
 		}
 		for fix in rec.call_fixups {
 			idx, ok := pkg_identity_lookup(c, program, fix)
-			if ok && !reach[idx] {
+			if !ok {
+				c.aborted = true
+				c.abort_name = fix.callee
+				return progress
+			}
+			if !reach[idx] {
 				reach[idx] = true
 				append(work, idx)
 			}
 		}
 		for fix in rec.proc_value_fixups {
 			idx, ok := pkg_identity_lookup(c, program, fix)
-			if ok && !reach[idx] {
+			if !ok {
+				c.aborted = true
+				c.abort_name = fix.callee
+				return progress
+			}
+			if !reach[idx] {
 				reach[idx] = true
 				append(work, idx)
 			}
@@ -19128,7 +19143,12 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 				continue
 			}
 			gi, ok := pkg_lookup_global(c, program, rel.global)
-			if ok && !reach_g[gi] {
+			if !ok {
+				c.aborted = true
+				c.abort_name = rel.global
+				return progress
+			}
+			if !reach_g[gi] {
 				reach_g[gi] = true
 				append(work_g, gi)
 			}

@@ -31511,7 +31511,7 @@ ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 }
 
 @(private)
-compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil, diags: ^diag.List = nil) -> []bool #no_bounds_check {
+compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_validated: map[string]bool = nil, diags: ^diag.List = nil, extra_reach: []string = nil) -> []bool #no_bounds_check {
 	n := len(file.procs)
 	r := Ast_Reach{
 		file = file,
@@ -31629,6 +31629,12 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 				append_fast(&r.work, i)
 			}
 		}
+	}
+	// Extra reachability seeds from outside the AST: the driver passes the
+	// callees of replayed procedures, because a pruned body graph cannot be
+	// walked but its stored records name what it reaches.
+	for n in extra_reach {
+		ast_reach_mark_name(&r, n)
 	}
 	for &cd in file.consts {
 		ast_reach_expr(&r, cd.expr)
@@ -33276,7 +33282,7 @@ types.add_alias(&program.types, cd.name, tid)
 	sp("templates", &t_sp, show_timings)
 	ast_needed: []bool
 	if reachable_only {
-		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags)
+		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, extra_reach)
 		if ast_needed == nil {
 			// A deferred procedure body failed to parse or lower; its
 			// diagnostics are already in `diags`.
@@ -34408,23 +34414,6 @@ types.add_alias(&program.types, cd.name, tid)
 		"map_erase_dynamic",
 		"map_clear_dynamic",
 		"map_reserve_dynamic",
-	}
-	// Extra reachability seeds from outside the AST (the driver passes the
-	// callees of replayed procedures: a pruned body graph cannot be walked,
-	// but its stored records name what it reaches).
-	if len(extra_reach) > 0 {
-		wanted := make(map[string]bool, len(extra_reach))
-		defer delete(wanted)
-		for n in extra_reach {
-			wanted[n] = true
-		}
-		for &apd_x, i_x in file.procs {
-			if !wanted[apd_x.name] || reach.needed[i_x] {
-				continue
-			}
-			reach.needed[i_x] = true
-			append_fast(&reach.queue, i_x)
-		}
 	}
 	for i_root in 0 ..< len(file.procs) {
 		apd_r := &file.procs[i_root]
