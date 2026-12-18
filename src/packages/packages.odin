@@ -3394,6 +3394,10 @@ Rewrite_Worker_Job :: struct {
 rewrite_worker_run :: proc(job: ^Rewrite_Worker_Job) {
 	wc := job.base_ctx^
 	wc.rewrite_file_idx = -1
+	// Private memo per worker: the context copy shares the base cache
+	// pointer, and concurrent unsynchronized writes to it would race.
+	wc.sym_cache = new([1024]Sym_Cache)
+	defer free(wc.sym_cache)
 
 	wc.missing_member_positions = nil
 	wc.ok = true
