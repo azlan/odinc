@@ -468,7 +468,7 @@ tokenizer_err_at :: proc(t: ^Lexer, pos: int, format: string, args: ..any) {
 }
 
 @(private)
-advance_to_next_rune_slow :: proc(t: ^Lexer) {
+advance_to_next_rune_slow :: proc(t: ^Lexer) #no_bounds_check {
 	text := t.file.text
 	if t.read_curr < t.end {
 		t.curr = t.read_curr
@@ -496,7 +496,7 @@ advance_to_next_rune_slow :: proc(t: ^Lexer) {
 }
 
 @(private)
-advance_to_next_rune :: #force_inline proc(t: ^Lexer) {
+advance_to_next_rune :: #force_inline proc(t: ^Lexer) #no_bounds_check {
 	if t.curr_rune == '\n' {
 		t.column_minus_one = -1
 		t.line_count += 1
@@ -517,7 +517,7 @@ advance_to_next_rune :: #force_inline proc(t: ^Lexer) {
 // skip_ascii_to skips over the characters before `p`, which are ASCII and not
 // newlines, as advance_to_next_rune would do one at a time.
 @(private)
-tokenizer_skip_ascii_to :: #force_inline proc(t: ^Lexer, p: int) {
+tokenizer_skip_ascii_to :: #force_inline proc(t: ^Lexer, p: int) #no_bounds_check {
 	if p > t.read_curr {
 		t.column_minus_one += p - t.read_curr
 		t.curr = p - 1
@@ -567,7 +567,7 @@ scan_mantissa :: proc(t: ^Lexer, base: int, force_base: bool) {
 }
 
 @(private)
-peek_byte :: #force_inline proc(t: ^Lexer, offset: int = 0) -> u8 {
+peek_byte :: #force_inline proc(t: ^Lexer, offset: int = 0) -> u8 #no_bounds_check {
 	if t.read_curr + offset < t.end {
 		return t.file.text[t.read_curr + offset]
 	}
@@ -777,7 +777,7 @@ scan_escape :: proc(t: ^Lexer) -> bool {
 }
 
 @(private)
-tokenizer_skip_line :: #force_inline proc(t: ^Lexer) {
+tokenizer_skip_line :: #force_inline proc(t: ^Lexer) #no_bounds_check {
 	text := t.file.text
 	for t.curr_rune != '\n' && t.curr_rune != RUNE_EOF {
 		p := t.read_curr
@@ -790,7 +790,7 @@ tokenizer_skip_line :: #force_inline proc(t: ^Lexer) {
 }
 
 @(private)
-tokenizer_skip_spaces :: #force_inline proc(t: ^Lexer) {
+tokenizer_skip_spaces :: #force_inline proc(t: ^Lexer) #no_bounds_check {
 	text := t.file.text
 	p := t.read_curr
 	for p < t.end && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r') {
@@ -863,14 +863,14 @@ semicolon_check :: #force_inline proc(t: ^Lexer, token: ^Token) {
 
 // finish_token sets the source span and applies semicolon insertion.
 @(private)
-finish_token :: #force_inline proc(t: ^Lexer, token: ^Token) {
+finish_token :: #force_inline proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	token.text = t.file.text[token.pos:t.curr]
 	token.end = t.curr
 	semicolon_check(t, token)
 }
 
 @(private)
-tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) {
+tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	text := t.file.text
 	tokenizer_skip_whitespace(t, t.insert_semicolon)
 
@@ -1307,7 +1307,7 @@ lex_file :: proc(file: ^source.File) -> (tokens: []Token, diags: diag.List) {
 
 // lex_all is lex_file with an existing diagnostic list, for pipelines that
 // already collect diagnostics: lexer errors are appended to `diags`.
-lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token {
+lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_check {
 	init_keyword_hash_table()
 
 	t: Lexer
