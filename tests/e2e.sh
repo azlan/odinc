@@ -528,6 +528,83 @@ ODIN_EOF
 	pass=$((pass + 1))
 }
 
+# Stack-argument layout of the C ABI: each stack argument is aligned to its
+# natural alignment (16 for an aggregate holding __int128, 64 for an
+# over-aligned struct), and a 16-byte struct whose second eightbyte is pure
+# padding consumes only one register. The C functions return the trailing
+# f64 argument, so a wrong layout shows up as a wrong value.
+abi_stack_layout() {
+	local name="abi_stack_layout"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+typedef struct { __int128 a[1]; } wide16;
+typedef struct __attribute__((aligned(64))) { signed char a; int b; } aln64t;
+typedef struct __attribute__((aligned(16))) { signed char a; int b; } aln16t;
+
+double wide_ex(long a,long b,long c,long d,long e,long f,long o,
+               double g,double h,double i,double j,double k,double l,double m,double n,
+               wide16 s, double next) {
+	(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)o;
+	(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;(void)s;
+	return next;
+}
+double aln64_ex(long a,long b,long c,long d,long e,long f,long o,
+                double g,double h,double i,double j,double k,double l,double m,double n,
+                aln64t s, double next) {
+	(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)o;
+	(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;(void)s;
+	return next;
+}
+int aln16_chk(aln16t s) { return (s.a == 3 && s.b == 10) ? 0 : 1; }
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+Wide16 :: struct { a: [1]i128 }
+Aln64 :: struct #align(64) { a: i8, b: i32 }
+Aln16 :: struct #align(16) { a: i8, b: i32 }
+
+foreign import cobj "$name.o"
+
+foreign cobj {
+	wide_ex :: proc(a,b,c,d,e,f,o: i64, g,h,i,j,k,l,m,n: f64, s: Wide16, next: f64) -> f64 ---
+	aln64_ex :: proc(a,b,c,d,e,f,o: i64, g,h,i,j,k,l,m,n: f64, s: Aln64, next: f64) -> f64 ---
+	aln16_chk :: proc(s: Aln16) -> i32 ---
+}
+
+main :: proc() -> int {
+	if wide_ex(1,2,3,4,5,6,7, 1,2,3,4,5,6,7,8, Wide16{a = {3}}, 7) != 7 { return 1 }
+	if aln64_ex(1,2,3,4,5,6,7, 1,2,3,4,5,6,7,8, Aln64{a = 3, b = 10}, 7) != 7 { return 2 }
+	if aln16_chk(Aln16{a = 3, b = 10}) != 0 { return 3 }
+	return 0
+}
+ODIN_EOF
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (stack argument alignment and NO_CLASS eightbytes)"
+	pass=$((pass + 1))
+}
+
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
 
 # Optional LLVM backend: build through -backend:llvm when clang is available.
@@ -2085,6 +2162,7 @@ dynamic_build_without_tools
 export_c_callback
 export_c_data
 f16_c_abi
+abi_stack_layout
 build_and_run string_len_local 5 'package main
 main :: proc() -> int { s := "hello"; return len(s) }'
 
