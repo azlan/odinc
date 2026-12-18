@@ -2630,6 +2630,20 @@ main :: proc() {
 	defer puts("B")
 }'
 
+build_and_run_output defer_in_when_is_proc_scoped 0 $'body\nafter\ninner\ndefer' 'package main
+foreign import libc "system:c"
+foreign libc { puts :: proc(s: cstring) -> i32 --- }
+main :: proc() {
+	when true {
+		defer puts("defer")
+		puts("body")
+		when ODIN_OS == .Linux {
+			defer puts("inner")
+		}
+	}
+	puts("after")
+}'
+
 build_and_run defer_return_value 43 'package main
 counter: int = 0
 bump :: proc() { counter += 1 }

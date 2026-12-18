@@ -16643,7 +16643,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		for s in stmt.body {
 			emit_stmt(p, s)
 		}
-		emit_and_pop_defers(p, mark)
+		// `when` blocks are compile-time only and open no scope: their defers
+		// stay registered for the enclosing scope.
+		if !stmt.no_defer_scope {
+			emit_and_pop_defers(p, mark)
+		}
 		if stmt.label != "" {
 			resize(&p.loops, len(p.loops) - 1)
 			bind_label(p, block_end)

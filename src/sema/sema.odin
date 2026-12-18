@@ -28988,6 +28988,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		}
 		s := new_stmt(c, .Block, stmt.pos)
 		s.body = body
+		// `when` is not a lexical scope: a defer inside the branch belongs to
+		// the enclosing scope (official compiler runs it at procedure exit).
+		s.no_defer_scope = true
 		return s, true
 
 	case .If:

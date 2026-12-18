@@ -64,6 +64,10 @@ Stmt :: struct {
 	kind: Stmt_Kind,
 	pos: int,
 	no_bounds_check: bool,
+	// A `when` branch lowered to a Block: `when` is compile-time only and is
+	// not a lexical scope, so a defer inside it belongs to the enclosing
+	// scope and must not be emitted when the block falls through.
+	no_defer_scope: bool,
 	local: int,
 	// Multiple newly declared locals for Init_Locals.
 	locals: []int,

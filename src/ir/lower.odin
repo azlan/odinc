@@ -910,7 +910,9 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 		if l.terminated {
 			truncate_defers(l, mark)
-		} else {
+		} else if !stmt.no_defer_scope {
+			// A `when` block opens no scope: its defers stay registered for
+			// the enclosing scope.
 			emit_and_pop_defers(l, mark)
 		}
 
