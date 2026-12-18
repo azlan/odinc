@@ -212,7 +212,7 @@ List_Arena :: struct {
 	used:   int,
 }
 
-list_arena_alloc :: proc(a: ^List_Arena, size_in: int) -> rawptr #no_bounds_check {
+list_arena_alloc :: #force_inline proc(a: ^List_Arena, size_in: int) -> rawptr #no_bounds_check {
 	size := (size_in + 15) &~ 15
 	if a.used + size > len(a.cur) {
 		n := max(size, 64 * 1024)
