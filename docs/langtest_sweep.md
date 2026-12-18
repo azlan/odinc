@@ -129,14 +129,14 @@ package main
 s: string16 = "hi"
 main :: proc() {}
 
-// 5. union field broadcast in a global aggregate (test_union_compound_lit.odin)
+// 5. union field broadcast in a global aggregate (test_union_compound_lit.odin) - FIXED (round 12)
 package main
 U :: union { [4]int, string }
 S :: struct { u: U }
 g := S{u = 1}
 main :: proc() {}
 
-// 6. union constant conversion as a global initializer (test_union_const.odin)
+// 6. union constant conversion as a global initializer (test_union_const.odin) - FIXED (round 12)
 package main
 U :: union { string, int }
 G := U(int(3))

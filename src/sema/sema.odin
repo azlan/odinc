@@ -7617,6 +7617,18 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 
 	case .Array, .Matrix:
 		if e.kind != .Array_Literal && e.kind != .Set_Literal && e.kind != .Struct_Literal {
+			// Scalar broadcast into an array (e.g. a union variant picked
+			// from 'u = 1' where u: union { [4]int, string }).
+			info_br := types.info_of(env.tt, strip_distinct_id(env.tt, expected))
+			if info_br.array_len > 0 && info_br.elem != types.INVALID && !types.is_aggregate(env.tt, info_br.elem) {
+				elem_br_sz := types.size_of(env.tt, info_br.elem)
+				for i_br in 0 ..< info_br.array_len {
+					if !const_eval_aggregate_into(env, e, info_br.elem, dst, base + i_br * elem_br_sz, inits) {
+						return false
+					}
+				}
+				return true
+			}
 			diag.add(env.diags, e.pos, "aggregate global initializer must be an %s literal", type_name(env.tt, expected))
 			return false
 		}
@@ -8101,6 +8113,13 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				// Empty {} zero-initializes the union (tag 0).
 				return true
 			}
+			if e.kind == .Call && len(e.args) == 1 {
+				// U(value): a conversion to this union is "box the value".
+				callee_t := types.find_named(env.tt, e.name)
+				if callee_t != types.INVALID && strip_distinct_id(env.tt, callee_t) == strip_distinct_id(env.tt, expected) {
+					return const_eval_aggregate_into(env, e.args[0], expected, dst, base, inits)
+				}
+			}
 			variant := types.INVALID
 			if e.kind == .Address_Of {
 				_, _, pt, pt_ok := eval_pointer_address(env, e)
@@ -8160,6 +8179,13 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 							} else if types.is_float(env.tt, v) {
 								variant = v
 								break
+							} else if types.kind_of(env.tt, strip_distinct_id(env.tt, v)) == .Array {
+								// The scalar broadcasts into an integer array variant.
+								ae := types.elem_of(env.tt, strip_distinct_id(env.tt, v))
+								if types.is_integer(env.tt, ae) || types.is_float(env.tt, ae) {
+									variant = v
+									break
+								}
 							}
 						}
 					} else if val.type == types.F64 {

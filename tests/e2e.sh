@@ -5861,6 +5861,20 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run union_global_broadcast_and_conversion 42 'package main
+U :: union { [4]int, string }
+S :: struct { u: U }
+g := S{u = 1}
+V :: union { string, int }
+G := V(int(3))
+main :: proc() -> int {
+	av, aok := g.u.([4]int)
+	if !aok || av[0] != 1 || av[3] != 1 { return 1 }
+	bv, bok := G.(int)
+	if !bok || bv != 3 { return 2 }
+	return 42
+}'
+
 build_and_run fixed_cap_dynamic_of_union 42 'package main
 A0 :: [dynamic; 8]int
 A1 :: union { A0 }
