@@ -1,9 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.30 complete (the type-info memory blow-up is pinned further: it
-happens inside one type's emission with the memo still tiny, it occurs with
-the narrow rule too and in the main worktree's own compiler, so it is a
-regression in main rather than the wider rule; not fixed). Opt-in via
+Status: M8.31 complete (the force_base expansion of type info is memoized as
+hardening, but the 14 GB is not a ti_alloc cycle: the SSA-built compiler builds
+about twice the type table of the direct one before dying inside a single
+type's fill - a downstream symptom of the miscompile, still not fixed).
+Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +555,36 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.31 evidence
+
+**The force_base path is memoized** (`ti_base_offsets`): the base blob of a
+named aggregate is emitted at most once and the entry is inserted before the
+fields are filled, so a recursive type graph cannot expand without bound
+through it. This is hardening: it did not change the measured peak.
+
+**The 14 GB is not a ti_alloc cycle.** With the memo print still on, the
+direct build finishes its type-info emission with its last miss at tid 3366
+(data ~1 MB), while the SSA-built compiler reaches tid 6310 (data 1.6 MB)
+with every miss a new sequential tid and a healthy memo. So the SSA-built
+compiler's sema produces about twice as many types as the direct one's -
+a behavioral difference caused by the miscompile - and the 12 GB is consumed
+inside one procedure type's fill, after its last logged `ti_alloc` (the
+params array is 3 entries, the blob 72 bytes). The process is OOM-killed with
+the data buffer still at 1.6 MB, i.e. the allocation that explodes is neither
+a type-info blob nor a params array.
+
+**State kept**: the narrow call-graph rule; the memo guard.
+
+Evidence:
+
+- **Memory**: 14 GB OOM (data ~1.6 MB, memo ~6310 entries); direct build
+  0.96 GB.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite on the final tree; `src/ir` 32/32 with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
 
 ### M8.30 evidence
 

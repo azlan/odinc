@@ -124,6 +124,9 @@ Module_Builder :: struct {
 	ti_table_relocs: [dynamic]int,
 	ti_table_off: int,
 	ti_offsets: map[types.ID]int,
+	// Base (non-named) blobs emitted for named aggregates by the force_base
+	// path: memoized so a recursive type graph terminates (see ti_alloc).
+	ti_base_offsets: map[types.ID]int,
 	needed_ti_table: map[types.ID]bool,
 	map_info_fixups: [dynamic]Data_Reloc_Fixup,
 	map_cell_fixups: [dynamic]Data_Reloc_Fixup,
@@ -18036,7 +18039,15 @@ ti_is_named_aggregate :: proc(tt: ^types.Table, tid: types.ID) -> bool {
 
 @(private)
 ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_base: bool = false) -> int {
-	if !force_base {
+	if force_base {
+		// The base blob of a named aggregate is memoized too: a type that
+		// refers back to itself through its base variant would otherwise
+		// expand without bound (the entry is inserted before the fields are
+		// filled, so the recursive reference resolves to the final offset).
+		if base, done := m.ti_base_offsets[tid]; done {
+			return base
+		}
+	} else {
 		if existing, found := m.ti_offsets[tid]; found {
 			return existing
 		}
@@ -18064,7 +18075,9 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		return -1
 	}
 	off := ti_alloc_data(m, blob_size, blob_align)
-	if !force_base {
+	if force_base {
+		m.ti_base_offsets[tid] = off
+	} else {
 		m.ti_offsets[tid] = off
 	}
 	// Header fields.
@@ -18483,9 +18496,12 @@ emit_type_info_blobs :: proc(m: ^Module_Builder) {
 		return
 	}
 	m.ti_offsets = make(map[types.ID]int)
+	m.ti_base_offsets = make(map[types.ID]int)
 	defer {
 		delete(m.ti_offsets)
 		m.ti_offsets = nil
+		delete(m.ti_base_offsets)
+		m.ti_base_offsets = nil
 	}
 	tt := &m.program.types
 	// Expand the type table to all types reachable through type info blobs so
