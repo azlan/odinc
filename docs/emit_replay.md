@@ -276,6 +276,15 @@ is only reachable through a pruned body is checked instead of absent
 (`__pkg8$decode_rune_in_string` no longer misses). Checking every parsed body
 instead measured 241 ms and still failed, so reachable-only checking stays.
 
+An attempt to also seed the AST reach pass (`compute_ast_reachable`, the pass
+that decides body materialization) instead of the later validation pass was
+reverted: the 53-suite differential then diverged on `sys/posix` - the pruned
+executable was missing `__pkg10$div_u32`/`div_u64` and died with SIGILL while
+no strict-replay abort fired. That is evidence that the strict invariant is
+not yet airtight (a replayed procedure can depend on a procedure that is
+neither reachable nor named by its record), and that reach seeding alone is not
+the fix.
+
 What still misses are procedures the checker creates on demand and no stored
 record can name: `bounds_check_error_loc` (created while lowering a
 bounds-checked index), generated TLS globals such as
