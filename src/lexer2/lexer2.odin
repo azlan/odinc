@@ -1440,69 +1440,59 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 					case '.':
 						kind = .Token_Period
 						p := curr + 1
-						if p < end {
-							b0 := (cast(^u8)(scan_base + uintptr(p)))^
-							if b0 == '.' {
-								kind = .Token_Ellipsis
+						b0 := (cast(^u8)(scan_base + uintptr(p)))^
+						if b0 == '.' {
+							kind = .Token_Ellipsis
+							p = p + 1
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '<' {
+								kind = .Token_RangeHalf
 								p = p + 1
-								if p < end {
-									if (cast(^u8)(scan_base + uintptr(p)))^ == '<' {
-										kind = .Token_RangeHalf
-										p = p + 1
-									} else if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-										kind = .Token_RangeFull
-										p = p + 1
-									}
-								}
-								next_p = p
-							} else if b0 >= '0' && b0 <= '9' {
-								t.curr = curr
-								t.read_curr = curr + 1
-								t.curr_rune = rune(b0)
-								t.line_count = line_count
-								t.insert_semicolon = insert_semicolon
-								advance_to_next_rune(t)
-								scan_number_to_token(t, token, true)
-								finish_token(t, token)
-								curr = t.curr
-								line_count = t.line_count
-								insert_semicolon = t.insert_semicolon
-								out_ptr = out_ptr + size_of(Token)
-								continue lex_loop
-							} else {
-								next_p = p
+							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+								kind = .Token_RangeFull
+								p = p + 1
 							}
+							next_p = p
+						} else if b0 >= '0' && b0 <= '9' {
+							t.curr = curr
+							t.read_curr = curr + 1
+							t.curr_rune = rune(b0)
+							t.line_count = line_count
+							t.insert_semicolon = insert_semicolon
+							advance_to_next_rune(t)
+							scan_number_to_token(t, token, true)
+							finish_token(t, token)
+							curr = t.curr
+							line_count = t.line_count
+							insert_semicolon = t.insert_semicolon
+							out_ptr = out_ptr + size_of(Token)
+							continue lex_loop
 						} else {
 							next_p = p
 						}
 					case '%':
 						kind = .Token_Mod
 						p := curr + 1
-						if p < end {
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+							kind = .Token_ModEq
+							p = p + 1
+						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '%' {
+							kind = .Token_ModMod
+							p = p + 1
 							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-								kind = .Token_ModEq
+								kind = .Token_ModModEq
 								p = p + 1
-							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '%' {
-								kind = .Token_ModMod
-								p = p + 1
-								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-									kind = .Token_ModModEq
-									p = p + 1
-								}
 							}
 						}
 						next_p = p
 					case '*':
 						kind = .Token_Mul
 						p := curr + 1
-						if p < end {
-							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-								kind = .Token_MulEq
-								p = p + 1
-							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '*' {
-								kind = .Token_MulMul
-								p = p + 1
-							}
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+							kind = .Token_MulEq
+							p = p + 1
+						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '*' {
+							kind = .Token_MulMul
+							p = p + 1
 						}
 						next_p = p
 					case '=':
@@ -1532,34 +1522,30 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 					case '+':
 						kind = .Token_Add
 						p := curr + 1
-						if p < end {
-							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-								kind = .Token_AddEq
-								p = p + 1
-							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '+' {
-								kind = .Token_Increment
-								p = p + 1
-							}
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+							kind = .Token_AddEq
+							p = p + 1
+						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '+' {
+							kind = .Token_Increment
+							p = p + 1
 						}
 						next_p = p
 					case '-':
 						kind = .Token_Sub
 						p := curr + 1
-						if p < end {
-							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-								kind = .Token_SubEq
-								p = p + 1
-							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '-' {
-								kind = .Token_Decrement
-								p = p + 1
-								if (cast(^u8)(scan_base + uintptr(p)))^ == '-' {
-									kind = .Token_Uninit
-									p = p + 1
-								}
-							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '>' {
-								kind = .Token_ArrowRight
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+							kind = .Token_SubEq
+							p = p + 1
+						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '-' {
+							kind = .Token_Decrement
+							p = p + 1
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '-' {
+								kind = .Token_Uninit
 								p = p + 1
 							}
+						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '>' {
+							kind = .Token_ArrowRight
+							p = p + 1
 						}
 						next_p = p
 					case '#':
@@ -1622,48 +1608,21 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 					case '/':
 						kind = .Token_Quo
 						p := curr + 1
-						if p < end {
-							b0 := (cast(^u8)(scan_base + uintptr(p)))^
-							if b0 == '=' {
-								kind = .Token_QuoEq
-								p = p + 1
-								next_p = p
-							} else if b0 == '/' {
-								q := p + 1
-								for {
-									bb := (cast(^u8)(scan_base + uintptr(q)))^
-									if bb == '\n' || bb == 0 || bb >= 0x80 {
-										break
-									}
-									q = q + 1
+						b0 := (cast(^u8)(scan_base + uintptr(p)))^
+						if b0 == '=' {
+							kind = .Token_QuoEq
+							p = p + 1
+							next_p = p
+						} else if b0 == '/' {
+							q := p + 1
+							for {
+								bb := (cast(^u8)(scan_base + uintptr(q)))^
+								if bb == '\n' || bb == 0 || bb >= 0x80 {
+									break
 								}
-								if q < end && ((cast(^u8)(scan_base + uintptr(q)))^ == 0 || (cast(^u8)(scan_base + uintptr(q)))^ >= 0x80) {
-									t.curr = curr
-									t.read_curr = curr + 1
-									t.curr_rune = rune(b0)
-									t.line_count = line_count
-									t.insert_semicolon = insert_semicolon
-									advance_to_next_rune(t)
-									token.kind = .Token_Comment
-									token.pos = u32(tok_pos)
-									token.line = u32(tok_line)
-									scan_line_comment_token(t, token)
-									curr = t.curr
-									line_count = t.line_count
-									insert_semicolon = t.insert_semicolon
-									out_ptr = out_ptr + size_of(Token)
-									continue lex_loop
-								} else {
-									curr = q
-									token.kind = .Token_Comment
-									token.pos = u32(tok_pos)
-									token.line = u32(tok_line)
-									token.end = u32(q)
-									token.text = text[tok_pos:q]
-									out_ptr = out_ptr + size_of(Token)
-									continue lex_loop
-								}
-							} else if b0 == '*' {
+								q = q + 1
+							}
+							if q < end && ((cast(^u8)(scan_base + uintptr(q)))^ == 0 || (cast(^u8)(scan_base + uintptr(q)))^ >= 0x80) {
 								t.curr = curr
 								t.read_curr = curr + 1
 								t.curr_rune = rune(b0)
@@ -1673,91 +1632,106 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 								token.kind = .Token_Comment
 								token.pos = u32(tok_pos)
 								token.line = u32(tok_line)
-								scan_block_comment_token(t, token)
+								scan_line_comment_token(t, token)
 								curr = t.curr
 								line_count = t.line_count
 								insert_semicolon = t.insert_semicolon
 								out_ptr = out_ptr + size_of(Token)
 								continue lex_loop
 							} else {
-								next_p = p
+								curr = q
+								token.kind = .Token_Comment
+								token.pos = u32(tok_pos)
+								token.line = u32(tok_line)
+								token.end = u32(q)
+								token.text = text[tok_pos:q]
+								out_ptr = out_ptr + size_of(Token)
+								continue lex_loop
 							}
+						} else if b0 == '*' {
+							t.curr = curr
+							t.read_curr = curr + 1
+							t.curr_rune = rune(b0)
+							t.line_count = line_count
+							t.insert_semicolon = insert_semicolon
+							advance_to_next_rune(t)
+							token.kind = .Token_Comment
+							token.pos = u32(tok_pos)
+							token.line = u32(tok_line)
+							scan_block_comment_token(t, token)
+							curr = t.curr
+							line_count = t.line_count
+							insert_semicolon = t.insert_semicolon
+							out_ptr = out_ptr + size_of(Token)
+							continue lex_loop
 						} else {
 							next_p = p
 						}
 					case '<':
 						kind = .Token_Lt
 						p := curr + 1
-						if p < end {
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+							kind = .Token_LtEq
+							p = p + 1
+						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '<' {
+							kind = .Token_Shl
+							p = p + 1
 							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-								kind = .Token_LtEq
+								kind = .Token_ShlEq
 								p = p + 1
-							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '<' {
-								kind = .Token_Shl
-								p = p + 1
-								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-									kind = .Token_ShlEq
-									p = p + 1
-								}
 							}
 						}
 						next_p = p
 					case '>':
 						kind = .Token_Gt
 						p := curr + 1
-						if p < end {
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+							kind = .Token_GtEq
+							p = p + 1
+						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '>' {
+							kind = .Token_Shr
+							p = p + 1
 							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-								kind = .Token_GtEq
+								kind = .Token_ShrEq
 								p = p + 1
-							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '>' {
-								kind = .Token_Shr
-								p = p + 1
-								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-									kind = .Token_ShrEq
-									p = p + 1
-								}
 							}
 						}
 						next_p = p
 					case '&':
 						kind = .Token_And
 						p := curr + 1
-						if p < end {
-							b0 := (cast(^u8)(scan_base + uintptr(p)))^
-							if b0 == '~' {
-								kind = .Token_AndNot
+						b0 := (cast(^u8)(scan_base + uintptr(p)))^
+						if b0 == '~' {
+							kind = .Token_AndNot
+							p = p + 1
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+								kind = .Token_AndNotEq
 								p = p + 1
-								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-									kind = .Token_AndNotEq
-									p = p + 1
-								}
-							} else if b0 == '=' {
-								kind = .Token_AndEq
+							}
+						} else if b0 == '=' {
+							kind = .Token_AndEq
+							p = p + 1
+						} else if b0 == '&' {
+							kind = .Token_CmpAnd
+							p = p + 1
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+								kind = .Token_CmpAndEq
 								p = p + 1
-							} else if b0 == '&' {
-								kind = .Token_CmpAnd
-								p = p + 1
-								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-									kind = .Token_CmpAndEq
-									p = p + 1
-								}
 							}
 						}
 						next_p = p
 					case '|':
 						kind = .Token_Or
 						p := curr + 1
-						if p < end {
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
+							kind = .Token_OrEq
+							p = p + 1
+						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '|' {
+							kind = .Token_CmpOr
+							p = p + 1
 							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-								kind = .Token_OrEq
+								kind = .Token_CmpOrEq
 								p = p + 1
-							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '|' {
-								kind = .Token_CmpOr
-								p = p + 1
-								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
-									kind = .Token_CmpOrEq
-									p = p + 1
-								}
 							}
 						}
 						next_p = p
