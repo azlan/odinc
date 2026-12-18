@@ -14364,6 +14364,25 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 	if te == nil {
 		return types.VOID, true
 	}
+	if te.when_cond != nil {
+		// Deferred `T when cond else U`: the parser kept both branches
+		// because it could not evaluate the condition itself. `te` itself is
+		// the then branch.
+		if bv_wc, ok_wc := eval_bool_expr2(tt, te.when_cond, &tt.array_len_consts); ok_wc {
+			if bv_wc {
+				then_wc := te^
+				then_wc.when_cond = nil
+				then_wc.when_else = nil
+				return resolve_type_expr(tt, &then_wc, diags, label)
+			}
+			if te.when_else == nil {
+				diag.add(diags, te.pos, "missing 'else' branch for 'when' %s", label)
+				return types.INVALID, false
+			}
+			return resolve_type_expr(tt, te.when_else, diags, label)
+		}
+		// Still unknown: keep the parser's historical first-branch choice.
+	}
 	if te.kind == .Polymorphic {
 		if sid, sok := types.lookup_subst(tt, te.name); sok {
 			return sid, true

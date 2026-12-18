@@ -44,6 +44,11 @@ Type_Expr :: struct {
 	proc_params: []Param,
 	proc_returns: []Param,
 	type_args: []^Type_Expr,
+	// Deferred `T when cond else U` selection (a condition the parser cannot
+	// evaluate). `elem` holds the then-branch, `when_else` the else-branch;
+	// sema picks one against the constant environment.
+	when_cond: ^Expr,
+	when_else: ^Type_Expr,
 }
 
 Call_Loc :: struct {

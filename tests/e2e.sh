@@ -3693,6 +3693,25 @@ main :: proc() -> int {
 	return x
 }'
 
+# A `when` in a type position whose condition the parser cannot evaluate (a
+# constant declared in another file, or here just a named boolean constant)
+# must be resolved by sema. The inactive branch may reference declarations that
+# do not exist on this platform (vendor:miniaudio's wasapi fields).
+build_and_run when_type_expr_deferred_condition 42 'package main
+SUPPORT_WASAPI :: ODIN_OS == .Windows
+when SUPPORT_WASAPI {
+	Win :: struct { x: int }
+}
+S :: struct {
+	a: int,
+	b: (struct { w: Win } when SUPPORT_WASAPI else [4]u8),
+}
+main :: proc() -> int {
+	s: S
+	if size_of(s.b) != 4 { return 1 }
+	return 42
+}'
+
 expect_reject when_non_constant "not a compile-time constant" 'package main
 main :: proc() -> int {
 	x := 1

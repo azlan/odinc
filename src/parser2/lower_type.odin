@@ -62,6 +62,18 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 	case .Paren_Expr:
 		if n.a != nil && n.a.kind == .Ternary_When_Expr {
 			cond := lower_expr(l, n.a.a)
+			if !parser.lower_when_safe(&l.helper, cond) {
+				// The parser cannot evaluate the condition (e.g. a constant
+				// declared in another file): keep both branches for sema
+				// instead of defaulting to the first one.
+				then_te := lower_type(l, n.a.b)
+				else_te := lower_type(l, n.a.c)
+				if then_te != nil {
+					then_te.when_cond = cond
+					then_te.when_else = else_te
+				}
+				return then_te
+			}
 			if parser.lower_when_value(&l.helper, cond) {
 				return lower_type(l, n.a.b)
 			}
@@ -78,6 +90,15 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		// `T when cond else U` in a type position: the production parser
 		// selects the branch with the parse-time evaluator.
 		cond := lower_expr(l, n.a)
+		if !parser.lower_when_safe(&l.helper, cond) {
+			then_te := lower_type(l, n.b)
+			else_te := lower_type(l, n.c)
+			if then_te != nil {
+				then_te.when_cond = cond
+				then_te.when_else = else_te
+			}
+			return then_te
+		}
 		if parser.lower_when_value(&l.helper, cond) {
 			return lower_type(l, n.b)
 		}

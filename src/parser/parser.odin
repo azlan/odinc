@@ -2349,6 +2349,14 @@ eval_when_cond :: proc(p: ^Parser, e: ^ast.Expr) -> bool {
 		case "ODIN_NO_RTTI", "ODIN_DEBUG", "__ODIN_LLVM_F16_SUPPORTED", "NO_DEFAULT_TEMP_ALLOCATOR", "ODIN_NO_CRT", "ODIN_BEDROCK", "ODIN_VALGRIND_SUPPORT", "ODIN_NO_BOUNDS_CHECK", "ODIN_NO_TYPE_ASSERT", "ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "ODIN_DEFAULT_TO_NIL_ALLOCATOR", "ODIN_TEST", "__ODIN_INTERNAL_BY_REFERENCE":
 			return false
 		}
+		// A constant the parser has already evaluated (when_cond_parse_time_safe
+		// only defers to this evaluator for those): use its value instead of
+		// assuming the branch is taken.
+		if p.const_ints != nil {
+			if v, ok := p.const_ints[e.name]; ok {
+				return v != 0
+			}
+		}
 		return true
 	case .Field:
 		if v, ok := parser_when_field_bool(e); ok {
