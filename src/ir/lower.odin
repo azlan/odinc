@@ -392,9 +392,9 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 			if receives {
 				blit(&l.b, ctx_addr, l.ctx_param, i64(ctx_size))
 			} else if init_idx := find_context_init(&l, ctx_ty); init_idx >= 0 {
-				ret_types := []types.ID{ctx_ty}
-				ptype := types.add_proc_type(tt, []types.ID{}, ret_types, false, !l.program.procs[init_idx].has_context)
-				callee_v := proc_addr(&l.b, ptype, init_idx)
+				// The address word needs no synthesized procedure type:
+				// callers read the Proc_Addr instruction, not its type.
+				callee_v := proc_addr(&l.b, types.RAWPTR, init_idx)
 				call_multi(&l.b, callee_v, nil, ctx_addr)
 			} else {
 				mem_zero(&l.b, ctx_addr, i64(ctx_size))
@@ -3933,8 +3933,7 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	for r, i in callee.returns {
 		ret_types[i] = r.type
 	}
-	ptype := types.add_proc_type(l.tt, param_types, ret_types, callee.is_variadic, !callee.has_context)
-	callee_v := proc_addr(&l.b, ptype, e.callee)
+	callee_v := proc_addr(&l.b, types.RAWPTR, e.callee)
 	if len(callee.returns) == 1 && proc_type_uses_sret(l.tt, callee.returns[0].type) {
 		// Sret call: the result arrives in a caller buffer passed as the
 		// hidden first argument; the buffer address is the result value.
@@ -4079,8 +4078,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	for r, i in callee.returns {
 		ret_types[i] = r.type
 	}
-	ptype := types.add_proc_type(l.tt, param_types, ret_types, callee.is_variadic, !callee.has_context)
-	callee_v := proc_addr(&l.b, ptype, e.callee)
+	callee_v := proc_addr(&l.b, types.RAWPTR, e.callee)
 	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
 	call_multi(&l.b, callee_v, args, buf)
 	return buf
@@ -4258,8 +4256,7 @@ call_helper :: proc(l: ^Lowerer, callee_idx: int, args: []Value_ID) -> (buf: Val
 	for r, i in callee.returns {
 		ret_types[i] = r.type
 	}
-	ptype := types.add_proc_type(l.tt, param_types, ret_types, callee.is_variadic, !callee.has_context)
-	callee_v := proc_addr(&l.b, ptype, callee_idx)
+	callee_v := proc_addr(&l.b, types.RAWPTR, callee_idx)
 	call_args := args
 	with_ctx: [24]Value_ID
 	if callee.has_context {

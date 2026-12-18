@@ -1,9 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.33 complete (the 14 GB type-info peak is not caused by SSA-emitted
-procedure code: a build with the whole current emit list skipped still peaks
-at ~14 GB while the pure direct build is 0.96 GB, so it is SSA-plan state
-interacting with the type-info emission; root cause still open). Opt-in via
+Status: M8.34 complete (the 14 GB type-info peak is fixed: the SSA lowering
+synthesized procedure types for every call, inflating the type table to
+almost twice the direct build's, and type-info emission expands every entry.
+Function addresses are plain pointer words now; the self-host chain works
+again). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +555,45 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.34 evidence
+
+**Root cause of the 14 GB peak: synthesized procedure types.** Comparing the
+type-info emission state between a direct build and an all-skipped SSA build
+(one that skips every SSA-emitted procedure, so no SSA code is in the
+binary): `tt.infos` is 6350 in the SSA-path build vs 3383 in the direct one,
+while `needed_ti_table` (80), the closure (172) and the table relocations
+(17) are identical. The inflation comes from the SSA lowering calling
+`types.add_proc_type` for every call site to type its `Proc_Addr` value -
+the direct emitter never synthesizes those - and every distinct signature
+adds a type-table entry that the type-info emission then expands.
+
+**Fix.** A `Proc_Addr` value only needs a pointer-sized word: the selector
+reads the `Proc_Addr` instruction for the callee index and never the value's
+type. Lowering now uses `types.RAWPTR`. Effect on the all-skipped build:
+13.99 GB -> 2.94 GB peak RSS, `tt.infos` 6350 -> 4807 (the direct build is
+3383; the rest are other lowering-created types such as alloca pointers,
+which mostly intern to existing entries). The full narrow-rule SSA build now
+completes (previously OOM-killed), and the self-host chain works again:
+gen1 builds gen2 with `-backend:ssa` and gen2 passes the `src/ir` corpus
+(32/32).
+
+The wider call-graph rule is unchanged and still blocked by the allocator
+miscompile (a wide-rule gen1 segfaults while building gen2).
+
+Evidence:
+
+- **Memory**: all-skipped SSA build 13.99 GB -> 2.94 GB; direct 0.96 GB; the
+  narrow-rule SSA build completes.
+- **Self-host**: gen1 -> gen2 -> `src/ir` 32/32 (16 MB stack).
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite: e2e 735 passed, 1 failed - the load-flaky
+  bst timing gate (210 ms under load); fuzz 300/0. Full e2e under
+  `ODINC_BACKEND=ssa`: 724 passed, 12 failed - all of them incremental-daemon,
+  emit-replay or interface-cache tests, which are bypassed under the SSA
+  backend.
 
 ### M8.33 evidence
 
