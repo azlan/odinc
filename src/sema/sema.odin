@@ -7935,7 +7935,17 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		return true
 
 	case .Pointer, .Multi_Pointer:
-		target, target_offset, ptr_type, ptr_ok := eval_pointer_address(env, e)
+		target: int
+		target_offset: int
+		ptr_type: types.ID
+		ptr_ok: bool
+		// &Compound_Literal (an anonymous global) first, then the plain
+		// address-of-a-global form.
+		if pt, pto, pty, phandled, pok := eval_pointer_literal_address(env, e); phandled {
+			target, target_offset, ptr_type, ptr_ok = pt, pto, pty, pok
+		} else {
+			target, target_offset, ptr_type, ptr_ok = eval_pointer_address(env, e)
+		}
 		if !ptr_ok {
 			return false
 		}
@@ -25785,7 +25795,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return nil
 			}
 		}
-		if callee_index < 0 && (call_cb == "unaligned_load" || call_cb == "volatile_load") {
+		if callee_index < 0 && (call_cb == "unaligned_load" || call_cb == "volatile_load" || call_cb == "non_temporal_load") {
 			if len(e.args) != 1 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
 				return nil
@@ -25805,7 +25815,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			out.type = types.elem_of(&c.program.types, arg.type)
 			return out
 		}
-		if callee_index < 0 && (call_cb == "unaligned_store" || call_cb == "volatile_store") {
+		if callee_index < 0 && (call_cb == "unaligned_store" || call_cb == "volatile_store" || call_cb == "non_temporal_store") {
 			if len(e.args) != 2 {
 				diag.add(c.diags, e.pos, "'%s' expects exactly 2 arguments, got %d", e.name, len(e.args))
 				return nil

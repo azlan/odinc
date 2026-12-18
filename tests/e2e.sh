@@ -5565,6 +5565,15 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run global_address_of_literal_field 42 'package main
+Inner :: struct { field: i64 }
+Outer :: struct { inner: ^Inner, _: int }
+g := Outer{inner = &Inner{field = 7}}
+main :: proc() -> int {
+	if g.inner.field != 7 { return 1 }
+	return 42
+}'
+
 build_and_run directive_procedures 42 'package main
 #force_inline
 top :: proc(x: int) -> int { return x + 1 }

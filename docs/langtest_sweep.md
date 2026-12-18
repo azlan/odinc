@@ -1,0 +1,425 @@
+# Language-conformance sweep: official tests beyond `core`
+
+Official checkout: `/home/server/code/Odin` at `210bf08f5` (reference semantics
+only). odinc built from this tree with `./build.sh`. Method: each official test
+directory is merged into one `package main` program by
+`tools/mk_official_test.py` (platform `#+build` filtering, `when` platform
+guards, attribute-aware name deconfliction, synthesized `main` calling every
+`@(test)` proc, or `MERGE_NO_MAIN=1` for directories with their own `main`).
+The same merged source is built by odinc and by the oracle and the outputs are
+compared, so a result is never a difference in driver behavior. `tests/abi`
+uses the official `run.sh` corpus generator instead (it needs clang).
+
+## Suite summary
+
+| suite | classification | detail |
+| --- | --- | --- |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After the fixes below, 12 residual errors in 6 files plus 3 files that still do not build (table below); the remaining subset does not yet build end to end, so no pass count is quoted. |
+| `tests/issues` | **mixed** | 284 directories processed: 81 PASS, 73 PASS (both reject), 65 OUR_BUILD_FAIL, 40 ORACLE_FAIL (odinc accepts what the oracle rejects), 17 DIFF, 8 SKIP. Full table at the end. |
+| `tests/parapoly` | **OUR_BUILD_FAIL** | 23 tests; 49 errors. Clusters: polymorphic parameter defaults (`pp_def_*`), `$T` inside anonymous struct/union parameter types used across nested type expressions, inference through `[dynamic]$E`, `[$N]$T` fixed-vs-enumerated array ambiguity, `#sparse` array arguments, `PP_Vec($T,$N)` specializations. |
+| `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
+| `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
+
+## Fixed in this sweep (commit `dae2c51`)
+
+Every fix has an e2e regression under `tests/src` inline cases in `tests/e2e.sh`.
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 1 | file-private `Either :: union($T)` and `Pair :: struct($T,$U)` in one file, then `Pair(int,int)` | `same_base_name` compared only the last `$` segment; `Either$file0` and `Pair$file0` both end in `$file0`, so the struct call was routed to the union template | compare every shared `$` segment from the end |
+| 2 | `S :: struct { tail: intrinsics.Unroll_Tail }` | `base:intrinsics` is an empty package, so its types must be pre-registered in the type table; `Unroll_Tail` was missing | register the enum and its members (`Loop`, `Unrolled`, `None`) |
+| 3 | `Box :: struct($T: typeid){...}; Alias :: Box; A :: Alias(int)` | a const aliasing a generic template was not recognized; `Alias(int)` never reached instantiation, and identity would have diverged from `Box(int)` | record template aliases in `types.Table`, canonicalize the template name before lookup and instantiation |
+| 4 | `Return :: intrinsics.type_proc_return_type(proc() -> T, 0)` | the intrinsic was not implemented in type position at all | implement `type_proc_return_type` / `type_proc_parameter_type` in `resolve_type_arg` and `resolve_type_expr` |
+| 5 | `n := u64(256); u8(1) << n` | narrow shift kinds only used `CL` (masked by the CPU); 64-bit signed `>>` overflow returned the sign of the *count* | shared `emit_shift_checked`: counts >= bit width give 0 or the sign fill for every width |
+| 6 | `g := #soa[]P{1023 = {9, 10}}` | an `#soa` slice global was initialized as if the 24-byte header were the element storage; keyed literals with a large index wrote past it (compiler bounds panic) | lower the literal into a fixed SOA backing array and a new `Soa_Slice` init descriptor (one pointer per column, then the length) |
+| 7 | `Outer{inner = &Inner{...}}` as a global | address-of-compound-literal was only recognized for top-level pointer globals, not for a pointer field inside an aggregate initializer | try `eval_pointer_literal_address` first in the aggregate `.Pointer` case |
+| 8 | `intrinsics.non_temporal_load/store` | not implemented | lower to ordinary deref/assign (same as `volatile_*`) |
+
+Also fixed in the merge harness (`tools/mk_official_test.py`, commit `a455ef8`):
+proper `#+build` boolean evaluation for linux/amd64, attribute-aware top-level
+renaming, dropping `#+private` file tags, and `MERGE_NO_MAIN=1`.
+
+## Remaining divergences with minimized repros
+
+### tests/internal (all verified against this odinc; the oracle accepts each)
+
+```odin
+// 1. type_of(value) in a nested procedure's signature (test_signature_scope.odin)
+package main
+main :: proc() {
+	n := 1
+	next := proc(x: type_of(n)) -> (y: type_of(n)) { return x }
+	_ = next
+}
+
+// 2. foreign procedures with multiple return values (test_simd_x86.odin, llvm.x86.rdtscp)
+package main
+foreign { f :: proc() -> (u64, u32) --- }
+main :: proc() { a, b := f(); _ = a; _ = b }
+
+// 3. `any` global initializer (test_global_any.odin)
+package main
+g: any = 1
+main :: proc() {}
+
+// 4. string16 global initializer (test_string16.odin)
+package main
+s: string16 = "hi"
+main :: proc() {}
+
+// 5. union field broadcast in a global aggregate (test_union_compound_lit.odin)
+package main
+U :: union { [4]int, string }
+S :: struct { u: U }
+g := S{u = 1}
+main :: proc() {}
+
+// 6. union constant conversion as a global initializer (test_union_const.odin)
+package main
+U :: union { string, int }
+G := U(int(3))
+main :: proc() {}
+
+// 7. #soa <-> array constant casts (test_soa_conversions.odin)
+package main
+P :: struct { x, y: f32 }
+g := (#soa[2]P)([2]P{{1, 2}, {3, 4}})
+main :: proc() {}
+
+// 8. asm template whose body/spec names a constant depending on the template
+//    itself (test_asm_deferred.odin); odinc reports "unknown generic type 'f'"
+//    or, merged, "semantic check failed without a diagnostic"
+package main
+K :: size_of(f(0))
+f :: asm(a: u64) -> (r: u64) [a -> r] { add r, K }
+main :: proc() {}
+
+// 9. #unroll with the extra `lane` loop variable (test_unroll.odin)
+package main
+import "base:intrinsics"
+main :: proc() {
+	s := []int{1, 2, 3}
+	#unroll(2) for _, i, lane in s { _ = i; _ = lane }
+}
+```
+
+### tests/issues
+
+17 DIFF entries (same table as below): runtime crashes or failing tests where
+the oracle passes. Notable, all in `/var/tmp/langtest/issues_work/<dir>`
+(regenerated by copying the official dir and merging):
+
+- `test_issue_4584` (matrix adjugate), `test_issue_7089`, `test_issue_7566`,
+  `test_issue_equal_proc_dependencies`, `test_issue_statics_across_modules`,
+  `test_issue_asm_call_clobbers`, `test_issue_asm_named_register_clobbers`:
+  odinc-compiled binary dies with SIGILL/SIGSEGV (exit 132/139).
+- `test_issue_7781` (wide shift counts) - fixed by this sweep (now PASS).
+- `test_issue_7853` (cstring/utf16 ranges, constant tags), `test_issue_7889`
+  (swizzle of swizzle, SOA swizzle), `test_issue_8152` (array-backed bit_set
+  iteration: "index out of bounds"), `test_issue_swizzle_multi_assign`,
+  `test_issue_asm_written_inputs`: odinc test failures (exit 1).
+- `test_issue_udivmod128_zero_divisor`: both crash (odinc 136 vs oracle 132).
+- `test_issue_8819`, `test_paths_prefix_map`: oracle crashes/needs special
+  flags; not an odinc defect.
+
+### tests/parapoly
+
+Build fails; the errors are grouped by feature in the suite summary above. The
+package's own header documents that it is not part of official CI.
+
+### tests/abi
+
+- Corpus: `@(export)` (and exported globals) is unimplemented, so C cannot call
+  back into Odin. The 229 generated tests cannot link.
+- `com.odin`: builds, but `odin_calls_cpp` reports 16 failed checks and the
+  process segfaults afterwards (C++ `this`/method ABI).
+
+## Full tests/issues table
+
+Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
+`check` = build only), classification, first diagnostic.
+
+| test_issue_1202_errors | prog | PASS(both reject) | -  |
+| test_issue_1202 | prog | PASS | exit 0 |
+| test_issue_1592 | test | PASS | exit 0 |
+| test_issue_1730 | test | PASS | exit 0 |
+| test_issue_1847 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_1847/src/merged.odin:153:20: error: undeclared identifier 'twos' |
+| test_issue_1909 | prog | PASS(both reject) | -  |
+| test_issue_1942_errors | prog | PASS(both reject) | -  |
+| test_issue_1942 | test | PASS | exit 0 |
+| test_issue_2039 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_2039/src/merged.odin:41:29: error: struct 'Foo_Again' has no field 'get' |
+| test_issue_2042_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_2042_errors/src/merged.odin(9:1) Error: Overloaded procedure 'dup_1' has the same type as another procedure in the proc |
+| test_issue_2042 | test | PASS | exit 0 |
+| test_issue_2056 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_2056/src/merged.odin:15:23: error: cannot cast f32 to matrix |
+| test_issue_2113 | prog | PASS | exit 0 |
+| test_issue_2123_errors | prog | PASS(both reject) | -  |
+| test_issue_2123 | test | PASS | exit 0 |
+| test_issue_2135_errors | prog | PASS(both reject) | -  |
+| test_issue_2135 | prog | PASS(both reject) | -  |
+| test_issue_2221_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_2221_errors/src/merged.odin(10:7) Error: 'transmute' cannot be applied to a '#load' without an explicit type, as the '# |
+| test_issue_2221 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_2221/src/merged.odin:11:14: error: '#load' slice target must be []byte, got []u32 |
+| test_issue_2320 | test | PASS | exit 0 |
+| test_issue_2395 | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_2395/src/merged.odin(24:17) Error: A union with #no_nil must have at least 2 variants  |
+| test_issue_2466 | test | PASS | exit 0 |
+| test_issue_2527_errors | prog | PASS(both reject) | -  |
+| test_issue_2527 | prog | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_2527/src/merged.odin:19:38: error: unknown struct type 'T' |
+| test_issue_2538 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_2538/src/merged.odin:137:10: error: map key has type bit_set, expected [2]f32 |
+| test_issue_2595_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_2595_errors/src/merged.odin(9:20) Error: A type parameter may not have a default value  |
+| test_issue_2602 | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_2602/src/merged.odin(10:15) Error: 'type' is already declared in 'struct {type: int, using a: ^A}', through 'using' fro |
+| test_issue_2615 | test | PASS | exit 0 |
+| test_issue_2637 | test | PASS | exit 0 |
+| test_issue_2666 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_2666/src/merged.odin:22:9: error: package 'testing' has no member 'error' |
+| test_issue_2678 | prog | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_2678/src/merged.odin:23:22: error: aggregate global initializers of type rawptr are not supported yet |
+| test_issue_2694 | test | PASS | exit 0 |
+| test_issue_2959_errors | prog | PASS(both reject) | -  |
+| test_issue_2959 | prog | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_2959/src/merged.odin:21:9: error: procedure 'group' expects 3 argument(s), got 2 (missing 'y') |
+| test_issue_2975 | prog | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_2975/src/merged.odin:23:18: error: type_of requires a type name |
+| test_issue_3435 | test | PASS | exit 0 |
+| test_issue_3443 | prog | PASS(both reject) | -  |
+| test_issue_3973 | prog | PASS(both reject) | -  |
+| test_issue_3973_valid | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_3973_valid/src/merged.odin:65:30: error: cannot initialize Tile with value of type Tile_Ground |
+| test_issue_4137 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_4137/src/merged.odin:29:14: error: cannot initialize A with value of type B |
+| test_issue_4210 | test | PASS | exit 0 |
+| test_issue_4273 | - | SKIP | no top-level .odin files |
+| test_issue_4364 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_4364/src/merged.odin:19:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_issue_4578 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_4578/src/merged.odin:50:22: error: cannot infer polymorphic type arguments for '__pkg31$expect_value' |
+| test_issue_4584 | test | DIFF | exit odinc=132 oracle=0 |
+| test_issue_5024 | prog | PASS(both reject) | -  |
+| test_issue_5043 | prog | PASS | exit 0 |
+| test_issue_5097-2 | prog | PASS | exit 0 |
+| test_issue_5097 | prog | PASS | exit 0 |
+| test_issue_5105_5569 | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_5105_5569/src/merged.odin(27:6) Error: Procedure calls that have an associated deferred procedure are not allowed withi |
+| test_issue_5265 | prog | PASS | exit 0 |
+| test_issue_5318 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_5318/src/merged.odin:24:42: error: 'f' conversion requires a numeric argument, got ^int |
+| test_issue_5335 | prog | PASS(both reject) | -  |
+| test_issue_5573 | prog | PASS(both reject) | -  |
+| test_issue_5640 | test | PASS(both reject) | -  |
+| test_issue_5699 | test | PASS | exit 0 |
+| test_issue_6068 | test | PASS | exit 0 |
+| test_issue_6165 | test | PASS | exit 0 |
+| test_issue_6240 | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_6240/src/merged.odin(14:33) Error: Undeclared name: asdf  |
+| test_issue_6302 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_6302/src/merged.odin:17:15: error: Mismatched types in binary matrix expression, got [2]matrix and matrix |
+| test_issue_6344 | test | PASS | exit 0 |
+| test_issue_6396 | test | PASS | exit 0 |
+| test_issue_6401 | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_6401/src/merged.odin(10:12) Error:  |
+| test_issue_6419 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_6419/src/merged.odin:18:35: error: cannot infer type of parameter 'undo_proc' from its default value; add an explicit t |
+| test_issue_6484 | check | OUR_BUILD_FAIL |  |
+| test_issue_6594 | prog | PASS(both reject) | -  |
+| test_issue_6621 | prog | PASS(both reject) | -  |
+| test_issue_6753 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_6753/src/merged.odin:31:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_issue_6809_6816 | test | PASS(both reject) | -  |
+| test_issue_6853 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_6853/src/merged.odin:21:11: error: struct 'test_s$nested6' expects 5 field(s), got 4 |
+| test_issue_6874 | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_6874/src/merged.odin(23:10) Error: The element variable 'v' cannot be made addressable  |
+| test_issue_6951_5214 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_6951_5214/src/merged.odin:17:48: error: procedure 'apply' expects 2 argument(s), got 1 (missing 'f') |
+| test_issue_6979 | check | PASS | exit 0 |
+| test_issue_7008 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7008/src/merged.odin:33:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_issue_7010 | test | PASS(both reject) | -  |
+| test_issue_7012 | check | PASS | exit 0 |
+| test_issue_7037 | prog | PASS | exit 0 |
+| test_issue_7073-1 | prog | PASS(both reject) | -  |
+| test_issue_7089 | test | DIFF | exit odinc=139 oracle=0 |
+| test_issue_7108 | prog | PASS(both reject) | -  |
+| test_issue_7120_7699 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7120_7699/src/merged.odin:56:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_issue_7167 | prog | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7167/src/merged.odin:14:26: error: procedure '__pkg31$join' returns 2 values; cannot use multiple return values as a si |
+| test_issue_7188 | prog | PASS | exit 0 |
+| test_issue_7199 | prog | PASS(both reject) | -  |
+| test_issue_7260 | check | PASS | exit 0 |
+| test_issue_7304 | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_7304/src/merged.odin(10:24) Error: 9223372036854775808 is not representable by int  |
+| test_issue_7316 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7316/src/merged.odin:33:45: error: undeclared procedure 'foo_update' |
+| test_issue_7336 | test | PASS | exit 0 |
+| test_issue_7356 | test | PASS | exit 0 |
+| test_issue_7421_tagged_duplicate | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_7421_tagged_duplicate/src/merged.odin(14:7) Error: Duplicate case 'false'  |
+| test_issue_7421 | test | PASS | exit 0 |
+| test_issue_7429 | prog | PASS | exit 0 |
+| test_issue_7430 | test | PASS | exit 0 |
+| test_issue_7433 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7433/src/merged.odin:30:15: error: aggregate global initializer must be a A literal |
+| test_issue_7442 | prog | SKIP | all files filtered for linux/amd64 |
+| test_issue_7477_7506 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7477_7506/src/merged.odin:16:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_issue_7482 | prog | PASS | exit 0 |
+| test_issue_7490 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7490/src/merged.odin:88:35: error: argument 1 to '__builtin$concatenate' has type [2][dynamic]int, expected []string |
+| test_issue_7502_cycle | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_7502_cycle/src/merged.odin(9:45) Error: 'where' clause evaluated to false:  |
+| test_issue_7502 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7502/src/merged.odin:18:15: error: generic type 'Array$nested1' expects 1 type argument(s), got 2 |
+| test_issue_7547 | test | SKIP | all files filtered for linux/amd64 |
+| test_issue_7560 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7560/src/merged.odin:14:15: error: array literal requires an array type, got matrix |
+| test_issue_7562 | prog | SKIP | all files filtered for linux/amd64 |
+| test_issue_7564 | prog | OUR_BUILD_FAIL |  |
+| test_issue_7566 | test | DIFF | exit odinc=132 oracle=0 |
+| test_issue_7587 | test | PASS | exit 0 |
+| test_issue_7596 | prog | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7596/src/merged.odin:19:21: error: cannot initialize union 'U' with this value |
+| test_issue_7598_all_entities_checked | prog | PASS(both reject) | -  |
+| test_issue_7598 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7598/src/merged.odin:212:11: error: 'i25_1' is not a compile-time constant |
+| test_issue_7662 | prog | PASS | exit 0 |
+| test_issue_7689 | prog | PASS | exit 0 |
+| test_issue_7700 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7700/src/merged.odin:39:22: error: cannot infer polymorphic type arguments for '__pkg31$expect_value' |
+| test_issue_7708_mismatch | prog | PASS(both reject) | -  |
+| test_issue_7708 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7708/src/merged.odin:50:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_issue_7763 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7763/src/merged.odin:149:31: error: cannot infer polymorphic type arguments for '__pkg29$equal' |
+| test_issue_7774 | test | OUR_BUILD_FAIL | odinc: link error: undefined reference to 'atexit' |
+| test_issue_7779 | test | PASS | exit 0 |
+| test_issue_7781 | test | DIFF | exit odinc=1 oracle=0 |
+| test_issue_7798 | prog | OUR_BUILD_FAIL | odinc: link error: undefined reference to 'A_link_name' |
+| test_issue_7817 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7817/src/merged.odin:50:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_issue_7822 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7822/src/merged.odin:34:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_issue_7853 | test | DIFF | exit odinc=1 oracle=0 |
+| test_issue_7875_7471 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7875_7471/src/merged.odin:113:6: error: set elements must be enum or integer values, got matrix |
+| test_issue_7889 | test | DIFF | exit odinc=1 oracle=0 |
+| test_issue_7938 | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_7938/src/merged.odin(23:1) Error: Missing return statement at the end of the procedure 'or_else_fallback'  |
+| test_issue_7947 | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_7947/src/merged.odin(10:10) Error: Unspecialized polymorphic procedure literal  |
+| test_issue_7975_7976_mismatch | prog | PASS(both reject) | -  |
+| test_issue_7975_7976 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_7975_7976/src/merged.odin:15:14: error: 'min' argument 2 has type f64, expected int |
+| test_issue_7980 | prog | PASS(both reject) | -  |
+| test_issue_7990 | prog | PASS(both reject) | -  |
+| test_issue_8072 | test | PASS | exit 0 |
+| test_issue_8074 | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_8074/src/merged.odin(21:10) Error: 'return' cannot be used within a defer statement  |
+| test_issue_8097 | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_8097/src/merged.odin(24:7) Error: Invalid use of a polymorphic type 'proc($T: typeid)' in a type switch case  |
+| test_issue_8102 | test | PASS | exit 0 |
+| test_issue_8152 | test | DIFF | exit odinc=1 oracle=0 |
+| test_issue_8156 | prog | PASS | exit 0 |
+| test_issue_8177 | prog | OUR_BUILD_FAIL |  |
+| test_issue_8188 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_8188/src/merged.odin:69:22: error: cannot infer polymorphic type arguments for '__pkg2$expect_value' |
+| test_issue_8194 | test | PASS | exit 0 |
+| test_issue_8258 | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_8258/src/merged.odin(17:4) Error: @(test) procedures must be declared at the file scope  |
+| test_issue_8294 | prog | PASS(both reject) | -  |
+| test_issue_829 | test | PASS | exit 0 |
+| test_issue_8455 | prog | PASS(both reject) | -  |
+| test_issue_8513_errors | prog | PASS(both reject) | -  |
+| test_issue_8513 | test | PASS | exit 0 |
+| test_issue_8554 | check | PASS | exit 0 |
+| test_issue_8555 | check | PASS | exit 0 |
+| test_issue_8557 | prog | PASS(both reject) | -  |
+| test_issue_8703_missing | check | PASS | exit 0 |
+| test_issue_8703 | prog | PASS(both reject) | -  |
+| test_issue_8719 | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_8719/src/merged.odin(16:1) Error: @(test) procedures require a name  |
+| test_issue_8729_in_only | prog | PASS | exit 0 |
+| test_issue_8729 | prog | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_8729/src/merged.odin:14:8: error: Operator is not allowed with matrix types, got mat2 and map[mat2]mat3 |
+| test_issue_8741 | prog | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_8741/src/merged.odin:37:18: error: 'max' argument 2 has type f32, expected int |
+| test_issue_8819_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_8819_errors/src/merged.odin(24:2) Error: Unreachable defer statement due to diverging procedure call at the end of the  |
+| test_issue_8819 | prog | DIFF | exit odinc=1 oracle=132 |
+| test_issue_ambiguous_union_literal | prog | PASS(both reject) | -  |
+| test_issue_any_constant_conversion | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_any_constant_conversion/src/merged.odin:52:19: error: undeclared procedure 'any' |
+| test_issue_array_conversion_parens | prog | PASS(both reject) | -  |
+| test_issue_asm_accumulator_forms | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_accumulator_forms/src/merged.odin(16:2) Error: 'add' takes no implicit accumulator; write the register as an operan |
+| test_issue_asm_align_stack | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_align_stack/src/merged.odin(14:2) Error: This 'asm' template must declare #align_stack as it pushes onto the stack  |
+| test_issue_asm_baseless_errors | prog | PASS | exit 0 |
+| test_issue_asm_baseless_riscv | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_baseless_riscv/src/merged.odin(13:23) Error: 'asm' output parameter 'r' is not assigned on all paths through this t |
+| test_issue_asm_call_clobbers | test | DIFF | exit odinc=132 oracle=0 |
+| test_issue_asm_call_flow | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_call_flow/src/merged.odin(59:1) Error: This 'asm' template is declared diverging (-> !) but a reachable path can fa |
+| test_issue_asm_call_targets | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_call_targets/src/merged.odin(41:7) Error: 'f' uses the Odin calling convention, whose hidden 'context' argument an  |
+| test_issue_asm_clobber_pinned_output | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_clobber_pinned_output/src/merged.odin(11:34) Error: 'asm' output 'r' is pinned to %rax, which '#clobber' also names |
+| test_issue_asm_deferred_errors | prog | PASS(both reject) | -  |
+| test_issue_asm_doc_category | check | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_doc_category/src/merged.odin:22:18: error: unsupported type 'asm { doc_asm_32, doc_asm_64 }' |
+| test_issue_asm_keyword_mnemonic | prog | DIFF | exit odinc=132 oracle=139 |
+| test_issue_asm_named_register_clobbers | test | DIFF | exit odinc=132 oracle=0 |
+| test_issue_asm_pinned_clobbers | test | PASS | exit 0 |
+| test_issue_asm_shift_cl_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_shift_cl_errors/src/merged.odin(16:2) Error: 'shr' operands nearly matched the expected encoding forms  |
+| test_issue_asm_target_features | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_target_features/src/merged.odin(17:15) Error: Called inline 'asm' template enables target feature 'avx', which must |
+| test_issue_asm_writeback_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_writeback_errors/src/merged.odin(16:2) Error: Unknown mnemonic for this target platform: stlr  |
+| test_issue_asm_written_inputs | test | DIFF | exit odinc=1 oracle=0 |
+| test_issue_atomic_access | check | PASS | exit 0 |
+| test_issue_atomic_errors | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_atomic_errors/src/merged.odin(14:50) Error: 'read_only' is @(rodata), which faults when written, as 'atomic_store' does |
+| test_issue_atomic_orderings | check | PASS | exit 0 |
+| test_issue_avx512_vector_abi | test | PASS(both reject) | -  |
+| test_issue_bit_field_tag_identity | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_bit_field_tag_identity/src/merged.odin(14:7) Error: Cannot assign value 'b2' of type 'bit_field u8 {x: u8 | 4 }' to 'bi |
+| test_issue_bool_comparison_truthiness | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_bool_comparison_truthiness/src/merged.odin:50:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_val |
+| test_issue_bool_to_be_conversion | test | PASS | exit 0 |
+| test_issue_const_array_broadcast | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_const_array_broadcast/src/merged.odin:33:42: error: aggregate global initializer must be an [8]Item$file0 literal |
+| test_issue_cstring_hasher_no_crt | prog | SKIP | all files filtered for linux/amd64 |
+| test_issue_decl_order | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_decl_order/src/merged.odin:86:8: error: 'lib_' is not a compile-time constant |
+| test_issue_define_config_errors | check | PASS | exit 0 |
+| test_issue_define_config | test | PASS | exit 1 |
+| test_issue_disabled_proc_value | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_disabled_proc_value/src/merged.odin:18:25: error: 'assert' is not a compile-time constant |
+| test_issue_distinct_constraint | test | PASS | exit 0 |
+| test_issue_dwarf_nocall | prog | PASS | exit 0 |
+| test_issue_ellipsis_type_call | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_ellipsis_type_call/src/merged.odin(20:5) Error: Too few polymorphic type arguments, expected 1, got 0  |
+| test_issue_equal_proc_dependencies | test | DIFF | exit odinc=139 oracle=0 |
+| test_issue_escape_cleared_stores | check | PASS | exit 0 |
+| test_issue_escape_deferred_procs | check | PASS | exit 0 |
+| test_issue_escape_diagnostics | check | PASS | exit 0 |
+| test_issue_escape_nested_calls | check | PASS | exit 0 |
+| test_issue_escape_out_of_range | check | PASS(both reject) | -  |
+| test_issue_escape_stored_field | check | PASS | exit 0 |
+| test_issue_escape_union_loop | check | PASS | exit 0 |
+| test_issue_escape_variadic | check | PASS | exit 0 |
+| test_issue_fast_isel_lowering | test | PASS | exit 0 |
+| test_issue_fixed_point_scale | prog | PASS(both reject) | -  |
+| test_issue_foreign_import_attributes | check | PASS | exit 0 |
+| test_issue_foreign_redeclaration | check | OUR_BUILD_FAIL |  |
+| test_issue_foreign_redeclaration_mismatch | check | PASS(both reject) | -  |
+| test_issue_global_address_of_literal | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_global_address_of_literal/src/merged.odin:27:22: error: pointer global initializer must be the address of a global vari |
+| test_issue_global_proc_lits | test | PASS | exit 0 |
+| test_issue_global_when_cycle_accepted | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_global_when_cycle_accepted/src/merged.odin:50:1: error: argument 1 to '__pkg2$copy_slice_raw' has type [^]u8, expected  |
+| test_issue_global_when_cycle_ambiguous | check | PASS(both reject) | -  |
+| test_issue_global_when_cycle | check | PASS(both reject) | -  |
+| test_issue_global_when_order | test | PASS | exit 0 |
+| test_issue_global_when_shadowing | check | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_global_when_shadowing/src/merged.odin:23:1: error: cannot return value of type u64 from procedure returning u32 |
+| test_issue_imaginary_literal | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_imaginary_literal/src/merged.odin(16:24) Syntax Error: Invalid imaginary literal  |
+| test_issue_inferred_default_overflow | check | PASS(both reject) | -  |
+| test_issue_integer_literal_exponent | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_integer_literal_exponent/src/merged.odin(13:12) Syntax Error: Invalid integer literal  |
+| test_issue_invalid_tests_only | test | PASS(both reject) | -  |
+| test_issue_loaded_pointer_alignment | test | PASS | exit 0 |
+| test_issue_max_simd_align | test | PASS | exit 0 |
+| test_issue_missing_operand_type | check | PASS(both reject) | -  |
+| test_issue_nesting_limit | prog | PASS(both reject) | -  |
+| test_issue_objc_class_method_calls | prog | PASS(both reject) | -  |
+| test_issue_objc_deferred_import | check | PASS(both reject) | -  |
+| test_issue_objc_import_missing_selector | check | PASS(both reject) | -  |
+| test_issue_omitted_field_union | test | OUR_BUILD_FAIL |  |
+| test_issue_or_branch_postfix | check | PASS(both reject) | -  |
+| test_issue_packed_field_by_value | test | PASS | exit 0 |
+| test_issue_paren_poly_callee | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_paren_poly_callee/src/merged.odin:20:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_issue_poly_proc_dollar_param | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_poly_proc_dollar_param/src/merged.odin:142:2: error: cannot initialize 'f' of type proc with value of type proc |
+| test_issue_poly_proc_value | prog | PASS(both reject) | -  |
+| test_issue_poly_record_unspecialized_field | prog | PASS(both reject) | -  |
+| test_issue_poly_recursion_limit | prog | PASS(both reject) | -  |
+| test_issue_poly_recursion_limit_record | prog | PASS(both reject) | -  |
+| test_issue_poly_using_subtype | test | PASS | exit 0 |
+| test_issue_poly_variadic_errors | prog | PASS(both reject) | -  |
+| test_issue_proc_constant_instantiation | test | PASS | exit 0 |
+| test_issue_procedure_of_specialized | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_procedure_of_specialized/src/merged.odin:31:12: error: type_of requires a type name |
+| test_issue_soa_column_escape | prog | PASS(both reject) | -  |
+| test_issue_soa_column_not_addressable | prog | PASS(both reject) | -  |
+| test_issue_soa_conversion_errors | prog | PASS(both reject) | -  |
+| test_issue_soa_dynamic_literal | prog | PASS(both reject) | -  |
+| test_issue_soa_field_unroll | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_soa_field_unroll/src/merged.odin(16:19) Error: Cannot iterate over 'array.x' of type '[]f32' in an '#unroll for' statem |
+| test_issue_soa_no_rtti | check | PASS | exit 0 |
+| test_issue_soa_of_soa | prog | PASS(both reject) | -  |
+| test_issue_soa_slice_escape | prog | PASS(both reject) | -  |
+| test_issue_soa_split_address | prog | PASS(both reject) | -  |
+| test_issue_soa_split_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_soa_split_errors/src/merged.odin(21:13) Error: '#soa_split' cannot be applied to the field 'a' of type 'f32', expected  |
+| test_issue_split_globals | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_split_globals/src/merged.odin:16:18: error: operator requires 'int' operands, got int and <invalid> |
+| test_issue_statics_across_modules | test | DIFF | exit odinc=139 oracle=0 |
+| test_issue_swizzle_multi_assign | test | DIFF | exit odinc=1 oracle=0 |
+| test_issue_sysv_abi | test | PASS(both reject) | -  |
+| test_issue_sysv_wide_vectors | test | PASS(both reject) | -  |
+| test_issue_type_info_variant_shim_duplicate | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_type_info_variant_shim_duplicate/src/merged.odin(16:7) Error: Duplicate type case 'runtime.Type_Info_Struct'  |
+| test_issue_type_info_variant_shim | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_type_info_variant_shim/src/merged.odin:122:18: error: cannot type assert anon_union_11 to __pkg1$Type_Info_Struct: not  |
+| test_issue_udivmod128_zero_divisor | test | DIFF | exit odinc=136 oracle=132 |
+| test_issue_wasi_wasm64p32_target | prog | PASS(both reject) | -  |
+| test_issue_wasm_c_vectors | prog | PASS(both reject) | -  |
+| test_issue_wasm_union_i128 | prog | PASS | exit 0 |
+| test_issue_weak_read_only | test | PASS(both reject) | -  |
+| test_issue_win64_wide_vector_args | test | PASS(both reject) | -  |
+| test_lifetime_markers | test | PASS | exit 0 |
+| test_paths_debug | prog | PASS | exit 0 |
+| test_paths_deps | prog | PASS | exit 0 |
+| test_paths_directives | check | PASS(both reject) | -  |
+| test_paths_identity | - | SKIP | no top-level .odin files |
+| test_paths_load_directory_subdirs | check | OUR_BUILD_FAIL |  |
+| test_paths_needed | - | SKIP | no top-level .odin files |
+| test_paths_prefix_map | prog | DIFF | exit odinc=1 oracle=132 |
+| test_paths_quoting | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_paths_quoting/src/merged.odin(12:1) Error: Compile time assertion: S == "a\"b\""  |
+| test_paths_resource | prog | PASS(both reject) | -  |
+| test_paths_sandbox | - | SKIP | no top-level .odin files |
+| test_paths_tempfiles | prog | PASS | exit 0 |
+| test_pr_6470 | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_pr_6470/src/merged.odin:76:22: error: cannot infer polymorphic type arguments for '__pkg1$expect_value' |
+| test_pr_7848 | test | PASS | exit 1 |
+| test_range_snapshot | test | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_range_snapshot/src/merged.odin:944:9: error: undeclared identifier 'lane' |
+| test_signature_scope | prog | PASS(both reject) | -  |
+| test_unroll_by_ref_errors | prog | PASS(both reject) | -  |
+| test_unroll_enum_no_rtti | check | PASS | exit 0 |
+| test_unroll_for_stmt_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_unroll_for_stmt_errors/src/merged.odin(10:10) Error: #unroll(4) can only be applied to a 'for in' statement, other 'for' stat |
+| test_unroll_lane_errors | prog | PASS(both reject) | -  |
+| test_unroll_missing_return | prog | PASS(both reject) | -  |
+| test_unroll_soa_errors | prog | PASS(both reject) | -  |
+| test_unroll_string_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_unroll_string_errors/src/merged.odin(12:19) Error: Cannot iterate over 'cstring("ab")' of type 'cstring' in an '#unroll for'  |
+| test_unroll_tail_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_unroll_tail_errors/src/merged.odin(19:10) Error: 'tail' needs an unroll count before it, e.g. '#unroll(4, tail=.Unrolled)'  |
