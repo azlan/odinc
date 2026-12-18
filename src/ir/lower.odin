@@ -2244,13 +2244,48 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	base_kind := types.kind_of(l.tt, base_ty)
 	is_array := base_kind == .Array || (base_kind == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, base_ty)) == .Array)
-	if base_kind != .String && base_kind != .Slice && base_kind != .Dynamic && !is_array {
+	is_mp := base_kind == .Multi_Pointer
+	if base_kind != .String && base_kind != .Slice && base_kind != .Dynamic && !is_array && !is_mp {
 		lower_failf(l, "slice of unsupported type")
 		return INVALID_VALUE
 	}
+	if is_mp && e.high == nil && types.kind_of(l.tt, e.type) != .Slice && types.kind_of(l.tt, e.type) != .Dynamic {
+		// p[lo:] of a multi-pointer stays a pointer (no length is known).
+		base := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		low := const_int(&l.b, types.INT, 0)
+		if e.low != nil {
+			low = lower_expr(l, e.low)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			low = convert_value(l, low, e.low.type, types.INT)
+			if l.failed {
+				return INVALID_VALUE
+			}
+		}
+		stride := types.size_of(l.tt, types.elem_of(l.tt, base_ty))
+		ptr_ty := types.add_pointer(l.tt, types.elem_of(l.tt, base_ty))
+		v := elem_ptr(&l.b, base, low, stride, 0, ptr_ty)
+		if e.type != ptr_ty {
+			// The result type is a multi-pointer/rawptr: same word.
+			return convert(&l.b, .Bitcast, e.type, v)
+		}
+		return v
+	}
 	data: Value_ID
 	length: Value_ID
-	if base_kind == .Dynamic {
+	if is_mp {
+		// No length is known: the high-bound check uses the pointer's maximum
+		// representable length, like the direct emitter.
+		data = lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		length = const_int(&l.b, types.INT, 0x7fff_ffff_ffff_ffff)
+	} else if base_kind == .Dynamic {
 		// A dynamic array header is {data, len, cap}; slicing reads the first
 		// two fields.
 		hdr := lower_expr(l, e.left)

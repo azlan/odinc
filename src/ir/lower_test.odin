@@ -2084,6 +2084,28 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Slicing a multi-pointer: p[lo:hi] builds a slice with an unknown
+		// length, p[lo:] stays a pointer.
+		"multi_pointer_slice",
+		`package main
+slice_from :: #force_no_inline proc(p: [^]u8, n: int) -> []u8 {
+	return p[:n]
+}
+offset_from :: #force_no_inline proc(p: [^]int, lo: int) -> [^]int {
+	return p[lo:]
+}
+main :: proc() -> int {
+	buf: [16]u8
+	s := slice_from(raw_data(buf), 4)
+	if len(s) != 4 { return 1 }
+	if &s[0] != &buf[0] { return 2 }
+	nums := [4]int{1, 2, 3, 4}
+	q := offset_from(raw_data(nums), 2)
+	if q[0] != 3 { return 3 }
+	return 42
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {
