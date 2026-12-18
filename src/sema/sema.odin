@@ -9623,6 +9623,23 @@ activate_when_nested_overrides :: proc(c: ^Checker, decl: ^ast.Proc = nil) {
 			if gi < len(group_pkgs) && !pkg_visible(decl_pkg, group_pkgs[gi]) {
 				continue
 			}
+			// Proc-local groups ("...$nestedN") belong only to the procedure
+			// whose source range contains their declarations: their names
+			// carry no package prefix, so pkg_visible cannot scope them, and
+			// activating them for another procedure would evaluate the
+			// conditions with that procedure's polymorphic substitutions.
+			if decl != nil && decl.end_pos > decl.pos && is_nested_decl_name(grp_g.gname) {
+				owned_g := false
+				for cand_g in grp_g.candidates {
+					if cand_g.pos >= decl.pos && cand_g.pos < decl.end_pos {
+						owned_g = true
+						break
+					}
+				}
+				if !owned_g {
+					continue
+				}
+			}
 			if !settled[gi] {
 				selected_g: ^ast.Const_Decl = nil
 				undecided_g := false
@@ -9723,17 +9740,88 @@ resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_D
 	return false
 }
 
+// Nested_Resolve_Mode splits nested-constant resolution around when-group
+// activation: a constant that depends on a group member must wait until the
+// group's active branch has been selected.
 @(private)
-resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc) {
+Nested_Resolve_Mode :: enum u8 { All, Without_Group_Deps, Only_Group_Deps }
+
+// expr_references_names reports whether any identifier in `e` is a key of
+// `names`.
+@(private)
+expr_references_names :: proc(e: ^ast.Expr, names: map[string]bool, depth := 0) -> bool {
+	if e == nil || depth > 64 {
+		return false
+	}
+	if e.kind == .Ident {
+		return names[e.name]
+	}
+	if expr_references_names(e.left, names, depth + 1) { return true }
+	if expr_references_names(e.right, names, depth + 1) { return true }
+	if expr_references_names(e.low, names, depth + 1) { return true }
+	if expr_references_names(e.high, names, depth + 1) { return true }
+	for a in e.args {
+		if expr_references_names(a, names, depth + 1) { return true }
+	}
+	for a in e.key_exprs {
+		if expr_references_names(a, names, depth + 1) { return true }
+	}
+	return false
+}
+
+@(private)
+resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc, mode := Nested_Resolve_Mode.All) {
 	tt := &c.program.types
 	decl_pkg := pkg_number(decl.name)
 	entry_pkgs, _ := nested_pkgs(c)
-	for ei_nc in c.nested_plain_entries {
-		entry_nc := &c.const_env.entries[ei_nc]
-		// Nested declarations are package-private: entries of another
-		// package can never be referenced from this procedure's body.
-		if ei_nc < len(entry_pkgs) && !pkg_visible(decl_pkg, entry_pkgs[ei_nc]) {
+
+	// Entries owned by this procedure. Nested declarations are
+	// package-private, and a proc-local one belongs only to the procedure
+	// whose source range contains it (its name carries no package prefix, so
+	// pkg_visible cannot scope it).
+	owned := make([dynamic]int, 0, 16)
+	defer delete(owned)
+	for ei_own in c.nested_plain_entries {
+		if ei_own < len(entry_pkgs) && !pkg_visible(decl_pkg, entry_pkgs[ei_own]) {
 			continue
+		}
+		cd_own := c.const_env.entries[ei_own].decl
+		if decl.end_pos > decl.pos && (cd_own.pos < decl.pos || cd_own.pos >= decl.end_pos) {
+			continue
+		}
+		append_fast(&owned, ei_own)
+	}
+
+	// Names that cannot be resolved before the when groups are activated: a
+	// group member itself, or anything transitively derived from one
+	// (`MSIZE1 :: MSIZE+1`, `ESIZE :: FSIZE-MSIZE1`). The first resolve pass
+	// only handles the rest, the second runs after activation.
+	group_dep := make(map[string]bool, len(c.const_env.when_nested_groups))
+	defer delete(group_dep)
+	for &grp_gn in c.const_env.when_nested_groups {
+		group_dep[grp_gn.gname] = true
+	}
+	if mode != .All {
+		for changed := true; changed; {
+			changed = false
+			for ei_dep in owned {
+				cd_dep := c.const_env.entries[ei_dep].decl
+				if group_dep[cd_dep.name] || cd_dep.expr == nil {
+					continue
+				}
+				if expr_references_names(cd_dep.expr, group_dep) {
+					group_dep[cd_dep.name] = true
+					changed = true
+				}
+			}
+		}
+	}
+	for ei_nc in owned {
+		entry_nc := &c.const_env.entries[ei_nc]
+		if mode != .All {
+			is_dep := group_dep[entry_nc.decl.name]
+			if mode == .Without_Group_Deps && is_dep { continue }
+			if mode == .Only_Group_Deps && !is_dep { continue }
 		}
 		push_nested_override(c.const_env, entry_nc.decl.name, entry_nc.decl)
 		saved_nd_nc := len(c.diags.items)
@@ -10118,10 +10206,12 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.expected_type = types.INVALID
 	c.ok = true
 	if c.const_env != nil {
-		// Select when-branch nested declarations for this instantiation.
+		// Order matters: independent nested consts first (a when condition may
+		// use one, e.g. `FSIZE :: 8*size_of(T)`), then select the active branch
+		// of each when group, then the consts derived from a selected branch.
+		resolve_nested_consts_for_instantiation(c, decl, .Without_Group_Deps)
 		activate_when_nested_overrides(c, decl)
-		// Resolve unconditional nested consts (type aliases, integer/bool constants).
-		resolve_nested_consts_for_instantiation(c, decl)
+		resolve_nested_consts_for_instantiation(c, decl, .Only_Group_Deps)
 	}
 	// Resolve nested type declarations that depend on this instantiation's substitutions.
 	if c.ast_file != nil {

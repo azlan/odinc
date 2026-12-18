@@ -7139,6 +7139,27 @@ main :: proc() {
 	analyse(y, .Other)
 }
 '
+build_and_run when_group_derived_const_instantiation 42 'package main
+import "core:os"
+c_for :: proc($T: typeid) -> int {
+	FSIZE :: 8 * size_of(T)
+	when FSIZE == 16 {
+		MSIZE :: 10
+	} else when FSIZE == 32 {
+		MSIZE :: 23
+	} else when FSIZE == 64 {
+		MSIZE :: 52
+	}
+	MSIZE1 :: MSIZE + 1
+	return MSIZE1
+}
+main :: proc() {
+	if c_for(f16) != 11 { os.exit(1) }
+	if c_for(f32) != 24 { os.exit(2) }
+	if c_for(f64) != 53 { os.exit(3) }
+	os.exit(42)
+}
+'
 build_and_run indirect_call_default_arg 42 'package main
 import "core:os"
 f :: proc(x: ^int, allocator := context.allocator) -> int {
