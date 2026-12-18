@@ -13071,13 +13071,9 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 		if iv_sub, iv_sub_ok := types.lookup_int_subst(tt, e.name); iv_sub_ok {
 			return iv_sub, true
 		}
-		{
-			nb := make([]u8, 1 + len(e.name))
-			nb[0] = '$'
-			copy(nb[1:], e.name)
-			iv_sub2, iv_sub2_ok := types.lookup_int_subst(tt, string(nb))
-			delete(nb)
-			if iv_sub2_ok {
+		if 1 + len(e.name) <= tt.int_subst_max_len {
+			dbuf_sub: [64]u8
+			if iv_sub2, iv_sub2_ok := types.lookup_dollar_int(tt, e.name, dbuf_sub[:]); iv_sub2_ok {
 				return iv_sub2, true
 			}
 		}
