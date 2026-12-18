@@ -325,7 +325,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
-	case .Alloca, .Global_Addr, .Proc_Addr, .Rodata_Addr:
+	case .Alloca, .Global_Addr, .Proc_Addr, .Rodata_Addr, .Map_Info_Addr:
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
@@ -878,6 +878,18 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		append(&s.m.relocations, elf.Relocation{
 			offset = u64(off), kind = .PC32, target = .Data, addend = i64(s.m.global_offsets[gi]) - 4,
 		})
+		enc_store_gp(s, inst.dst, reg)
+
+	case .Map_Info_Addr:
+		reg := Reg.RAX
+		if inst.dst.kind == .GP {
+			reg = Reg(u8(inst.dst.id))
+		}
+		off := lea_reg_rip(e, reg)
+		append(&s.m.relocations, elf.Relocation{
+			offset = u64(off), kind = .PC32, target = .Data, addend = 0,
+		})
+		append(&s.m.map_info_fixups, Data_Reloc_Fixup{reloc_index = len(s.m.relocations) - 1, tid = types.ID(inst.imm)})
 		enc_store_gp(s, inst.dst, reg)
 
 	case .Rodata_Addr:

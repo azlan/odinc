@@ -2,6 +2,7 @@ package x64
 
 import ir "../../ir"
 import types "../../types"
+import "core:fmt"
 
 // M8.2: instruction selection from the typed SSA IR (src/ir) to MIR.
 //
@@ -406,6 +407,13 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			bits = transmute(u64)inst.float_value
 		}
 		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = inst.type, dst = m_vreg(v), imm = i64(bits)})
+
+	case .Map_Info:
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Map_Info_Addr, dst = m_vreg(v), imm = i64(inst.int_value)})
 
 	case .Const_Str:
 		v := sel_vreg(s, inst.result)
@@ -872,8 +880,8 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		return
 	}
 	callee := &s.m.program.procs[callee_idx]
-	if callee.is_foreign || callee.is_asm || callee.is_stub || callee.is_builtin_wrapper {
-		sel_fail(s, "call to unsupported procedure kind")
+	if callee.is_foreign || callee.is_asm || callee.is_stub {
+		sel_fail(s, fmt.aprintf("call to unsupported procedure kind (%s)", callee.name))
 		return
 	}
 	if len(callee.returns) > 1 && !has_out {

@@ -2106,6 +2106,34 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Map operations: index read, membership, insert, delete_key, len and
+		// clear, through the runtime helpers and the packed-cell layout.
+		"map_ops",
+		`package main
+get :: #force_no_inline proc(m: map[int]int, k: int) -> int {
+	return m[k]
+}
+has :: #force_no_inline proc(m: map[int]int, k: int) -> bool {
+	return k in m
+}
+main :: proc() -> int {
+	m: map[int]int
+	m[3] = 30
+	m[4] = 40
+	if get(m, 3) != 30 { return 1 }
+	if get(m, 5) != 0 { return 2 }
+	if !has(m, 4) { return 3 }
+	if has(m, 5) { return 4 }
+	if len(m) != 2 { return 5 }
+	_, _ = delete_key(&m, 3)
+	if has(m, 3) { return 6 }
+	if len(m) != 1 { return 7 }
+	clear(&m)
+	if len(m) != 0 { return 8 }
+	return 42
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {

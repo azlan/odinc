@@ -74,8 +74,9 @@ M_Op :: enum u8 {
 	Normalize, // dst = a normalized to the storage width of type
 
 	// Memory and addresses.
-	Global_Addr, // dst = address of global `imm` (relocation against .Data)
-	Rodata_Addr, // dst = address of string literal `imm` (index into strings)
+	Global_Addr,   // dst = address of global `imm` (relocation against .Data)
+	Rodata_Addr,   // dst = address of string literal `imm` (index into strings)
+	Map_Info_Addr, // dst = address of map info `imm` (a types.ID, patched fixup)
 	Proc_Addr,   // dst = address of procedure `imm` (proc_value fixup)
 	Load,        // dst = *[a]; type = loaded type
 	Store,       // *[a] = b; type = stored type
@@ -241,6 +242,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Normalize: return "normalize"
 	case .Global_Addr: return "global_addr"
 	case .Rodata_Addr: return "rodata_addr"
+	case .Map_Info_Addr: return "map_info_addr"
 	case .Proc_Addr: return "proc_addr"
 	case .Load: return "load"
 	case .Store: return "store"

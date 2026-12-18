@@ -638,6 +638,14 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 
 	case .Assign:
+		if stmt.lhs != nil && stmt.lhs.kind == .Index && is_map_type(l, stmt.lhs.left.type) {
+			if stmt.assign_op != .Set {
+				lower_fail(l, "compound assignment to a map element")
+				return
+			}
+			_ = lower_map_insert(l, stmt.lhs, stmt.expr)
+			return
+		}
 		addr := lower_addr(l, stmt.lhs)
 		if l.failed {
 			return
@@ -1823,6 +1831,13 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return lower_short_circuit(l, e)
 		}
 		if e.binary_op == .In || e.binary_op == .Not_In {
+			if is_map_type(l, e.right.type) {
+				v := lower_map_in(l, e)
+				if l.failed {
+					return INVALID_VALUE
+				}
+				return invert_bool_if(l, v, e.binary_op == .Not_In)
+			}
 			if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.right.type)) == .Bit_Set {
 				v := lower_bit_set_in(l, e)
 				if l.failed {
@@ -1899,6 +1914,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return load(&l.b, p, e.type)
 
 	case .Index:
+		if is_map_type(l, e.left.type) {
+			return lower_map_index_value(l, e)
+		}
 		addr := lower_addr(l, e)
 		if l.failed {
 			return INVALID_VALUE
@@ -1937,6 +1955,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if left_kind == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, e.left.type)) == .Array {
 			return const_int(&l.b, e.type, u64(types.info_of(l.tt, types.elem_of(l.tt, e.left.type)).array_len))
 		}
+		if left_kind == .Map {
+			// The map handle points at the runtime header: len is field 1.
+			h := lower_expr(l, e.left)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			len_ptr := field_ptr(&l.b, h, 8, types.add_pointer(l.tt, types.INT))
+			return load(&l.b, len_ptr, e.type)
+		}
 		if left_kind == .Dynamic {
 			// Dynamic array header {data, len, cap}: len is the second field.
 			hdr := lower_expr(l, e.left)
@@ -1962,6 +1989,18 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Set_Literal:
 		return lower_set_literal(l, e)
+
+	case .Clear:
+		if e.or_index == 1 {
+			_ = lower_map_delete(l, e)
+			return INVALID_VALUE
+		}
+		if is_map_type(l, e.left.type) {
+			_ = lower_map_clear(l, e.left)
+			return INVALID_VALUE
+		}
+		lower_failf(l, "unsupported clear")
+		return INVALID_VALUE
 
 	case .Syscall:
 		return lower_syscall(l, e)
@@ -2661,6 +2700,9 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Index:
 		base := e.left
 		bk := types.kind_of(l.tt, base.type)
+		if is_map_type(l, base.type) {
+			return lower_map_index_addr(l, e)
+		}
 		if value_class(l.tt, base.type) == .Pair_Int {
 			return lower_pair_index_addr(l, e)
 		}
@@ -3966,6 +4008,389 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
 		store(&l.b, dst, vals[i])
 	}
+}
+
+// --- Maps ---
+//
+// A map value is a handle to a runtime Raw_Map header. Operations copy the
+// header, call the runtime helper and compute the packed-cell address exactly
+// like the direct emitter, so both backends lay out the same map.
+
+@(private)
+map_base_type :: proc(l: ^Lowerer, ty: types.ID) -> types.ID {
+	t := ty
+	if types.kind_of(l.tt, t) == .Pointer {
+		t = types.elem_of(l.tt, t)
+	}
+	for types.is_distinct(l.tt, t) {
+		t = types.elem_of(l.tt, t)
+	}
+	return t
+}
+
+@(private)
+is_map_type :: proc(l: ^Lowerer, ty: types.ID) -> bool {
+	return types.kind_of(l.tt, map_base_type(l, ty)) == .Map
+}
+
+// find_proc_by_base finds a procedure by its base name (the part after the
+// last '$'), the same key the direct emitter uses.
+@(private)
+find_proc_by_base :: proc(l: ^Lowerer, base: string) -> int {
+	for &p, i in l.program.procs {
+		nm := p.name
+		for ci := len(nm) - 1; ci >= 0; ci -= 1 {
+			if nm[ci] == '$' {
+				nm = nm[ci + 1:]
+				break
+			}
+		}
+		if nm == base {
+			return i
+		}
+	}
+	return -1
+}
+
+// call_helper emits a call to procedure `callee_idx` with explicit argument
+// values. Multi-result helpers return the address of their result buffer;
+// single-result ones return the result (INVALID for void).
+@(private)
+call_helper :: proc(l: ^Lowerer, callee_idx: int, args: []Value_ID) -> (buf: Value_ID, ret: Value_ID) {
+	callee := &l.program.procs[callee_idx]
+	param_types := make([]types.ID, callee.param_count)
+	defer delete(param_types)
+	for i in 0 ..< callee.param_count {
+		param_types[i] = callee.locals[i].type
+	}
+	ret_types := make([]types.ID, len(callee.returns))
+	defer delete(ret_types)
+	for r, i in callee.returns {
+		ret_types[i] = r.type
+	}
+	ptype := types.add_proc_type(l.tt, param_types, ret_types, callee.is_variadic, !callee.has_context)
+	callee_v := proc_addr(&l.b, ptype, callee_idx)
+	if len(callee.returns) > 1 {
+		buf = alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
+		call_multi(&l.b, callee_v, args, buf)
+		return buf, INVALID_VALUE
+	}
+	ret_type := types.INVALID
+	if len(callee.returns) == 1 {
+		ret_type = callee.returns[0].type
+	}
+	return INVALID_VALUE, call(&l.b, callee_v, args, ret_type)
+}
+
+// store_arg writes a value into a typed temp local the way the checked type
+// requires (blit for memory objects).
+@(private)
+store_typed :: proc(l: ^Lowerer, addr: Value_ID, v: Value_ID, ty: types.ID) {
+	if value_class(l.tt, ty) == .Mem {
+		blit(&l.b, addr, v, i64(types.size_of(l.tt, ty)))
+	} else {
+		store(&l.b, addr, v)
+	}
+}
+
+// typed_temp allocates a padded, typed frame object for a value of `ty`.
+@(private)
+typed_temp :: proc(l: ^Lowerer, ty: types.ID) -> Value_ID {
+	size := max(types.size_of(l.tt, ty), 1)
+	sz := (size + 7) &~ 7
+	return append_inst(&l.b, Inst{
+		kind = .Alloca,
+		type = types.add_pointer(l.tt, ty),
+		size = i64(sz),
+		align = i64(max(types.align_of(l.tt, ty), 8)),
+	})
+}
+
+// lower_map_elem_offset mirrors the direct emitter's packed-cell offset:
+// idx*elem_size + (idx/epc)*padding.
+@(private)
+lower_map_elem_offset :: proc(l: ^Lowerer, idx: Value_ID, elem_size, epc, cell_size: int) -> Value_ID {
+	if epc <= 1 {
+		return binary(&l.b, .Mul, types.U64, idx, const_int(&l.b, types.U64, u64(cell_size)))
+	}
+	padding := cell_size - epc * elem_size
+	if padding == 0 {
+		return binary(&l.b, .Mul, types.U64, idx, const_int(&l.b, types.U64, u64(elem_size)))
+	}
+	q := binary(&l.b, .UDiv, types.U64, idx, const_int(&l.b, types.U64, u64(epc)))
+	q = binary(&l.b, .Mul, types.U64, q, const_int(&l.b, types.U64, u64(padding)))
+	p := binary(&l.b, .Mul, types.U64, idx, const_int(&l.b, types.U64, u64(elem_size)))
+	return binary(&l.b, .Add, types.U64, q, p)
+}
+
+// map_cell_params mirrors the direct emitter: elements per 64-byte cell and
+// the cell size for an element type.
+@(private)
+map_cell_params :: proc(l: ^Lowerer, tid: types.ID) -> (elem_size, epc, cell_size: int) {
+	elem_size = types.size_of(l.tt, tid)
+	epc = 1
+	if elem_size > 0 && elem_size < 64 {
+		epc = 64 / elem_size
+	}
+	cell_size = (epc * elem_size + 63) / 64 * 64
+	if cell_size < 64 {
+		cell_size = 64
+	}
+	return
+}
+
+// Map_Lookup is the result of a map key lookup: the copied header, the key
+// temp, the match condition and (when the key matched) the address of the
+// value.
+@(private)
+Map_Lookup :: struct {
+	raw_map: Value_ID,
+	key:     Value_ID,
+	found:   Value_ID,
+	value:   Value_ID,
+}
+
+@(private)
+lower_map_lookup :: proc(l: ^Lowerer, map_expr, key_expr: ^checked.Expr) -> (r: Map_Lookup, ok: bool) {
+	tt := l.tt
+	base_map := map_base_type(l, map_expr.type)
+	if types.kind_of(tt, base_map) != .Map {
+		lower_fail(l, "map operation on a non-map type")
+		return {}, false
+	}
+	minfo := types.info_of(tt, base_map)
+	key_type := minfo.key_elem
+	value_type := minfo.elem
+	lookup := find_proc_by_base(l, "map_lookup_dynamic")
+	if lookup < 0 {
+		lower_fail(l, "unsupported map operation (lookup helper not found)")
+		return {}, false
+	}
+	callee := &l.program.procs[lookup]
+	if callee.param_count < 3 || len(callee.returns) < 2 {
+		lower_fail(l, "map lookup helper signature")
+		return {}, false
+	}
+	raw_ty := callee.locals[0].type
+	raw_size := types.size_of(tt, raw_ty)
+	if raw_size < 1 {
+		raw_size = 32
+	}
+	if raw_size > 256 {
+		lower_fail(l, "map header too large")
+		return {}, false
+	}
+	// Key temp, evaluated first (the direct emitter's order is key, map).
+	r.key = typed_temp(l, key_type)
+	kv := lower_expr(l, key_expr)
+	if l.failed {
+		return {}, false
+	}
+	store_typed(l, r.key, kv, key_type)
+	// The raw header copy the helper takes by value.
+	handle := lower_expr(l, map_expr)
+	if l.failed {
+		return {}, false
+	}
+	r.raw_map = typed_temp(l, raw_ty)
+	blit(&l.b, r.raw_map, handle, i64(raw_size))
+	info := map_info(&l.b, types.RAWPTR, base_map)
+	buf, _ := call_helper(l, lookup, []Value_ID{r.raw_map, info, r.key})
+	if l.failed {
+		return {}, false
+	}
+	cursor := 0
+	idx_off := multi_return_slot_offset(tt, callee.returns[0].type, &cursor)
+	ok_off := multi_return_slot_offset(tt, callee.returns[1].type, &cursor)
+	idx := slot_value(l, buf, idx_off, callee.returns[0].type)
+	r.found = slot_value(l, buf, ok_off, callee.returns[1].type)
+
+	// Value address: base = data + (hash & ~63) + (1 << (hash & 63)), then the
+	// key and value offsets inside the packed cell.
+	hash_ptr := field_ptr(&l.b, r.raw_map, 0, types.add_pointer(tt, types.U64))
+	hash := load(&l.b, hash_ptr, types.U64)
+	keep := binary(&l.b, .And, types.U64, hash, const_int(&l.b, types.U64, ~u64(63)))
+	low := binary(&l.b, .And, types.U64, hash, const_int(&l.b, types.U64, 63))
+	bit := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), low)
+	key_size, key_epc, key_cell := map_cell_params(l, key_type)
+	key_off := lower_map_elem_offset(l, bit, key_size, key_epc, key_cell)
+	base := binary(&l.b, .Add, types.U64, keep, key_off)
+	val_size, val_epc, val_cell := map_cell_params(l, value_type)
+	val_off := lower_map_elem_offset(l, idx, val_size, val_epc, val_cell)
+	addr := binary(&l.b, .Add, types.U64, base, val_off)
+	r.value = addr
+	return r, true
+}
+
+// lower_guarded_load loads a value from `addr` when `cond` holds and yields the
+// zero value otherwise (the payload is never read on the false edge).
+@(private)
+lower_guarded_load :: proc(l: ^Lowerer, cond: Value_ID, addr: Value_ID, ty: types.ID) -> Value_ID {
+	val_bb := create_block(&l.b)
+	zero_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
+	cond_br(&l.b, cond, val_bb, zero_bb)
+	switch_block(&l.b, val_bb)
+	l.terminated = false
+	hot: Value_ID
+	if value_class(l.tt, ty) == .Mem {
+		hot = payload_ptr(l, addr, ty)
+	} else {
+		hot = load(&l.b, payload_ptr(l, addr, ty), ty)
+	}
+	hot_end := l.b.current
+	br(&l.b, join_bb)
+	switch_block(&l.b, zero_bb)
+	l.terminated = false
+	cold: Value_ID
+	if value_class(l.tt, ty) == .Mem {
+		cold = zero_mem_value(l, ty)
+	} else {
+		cold = zero_value(l, ty)
+	}
+	cold_end := l.b.current
+	br(&l.b, join_bb)
+	switch_block(&l.b, join_bb)
+	l.terminated = false
+	return phi(&l.b, ty, []Value_ID{hot, cold}, []Block_ID{hot_end, cold_end})
+}
+
+// lower_map_index_value lowers the value form `m[k]`: the value when the key is
+// present, the zero value otherwise.
+@(private)
+lower_map_index_value :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	r, ok := lower_map_lookup(l, e.left, e.right)
+	if !ok {
+		return INVALID_VALUE
+	}
+	return lower_guarded_load(l, r.found, r.value, e.type)
+}
+
+// lower_map_index_found lowers `k in m` / `k not_in m`.
+@(private)
+lower_map_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	r, ok := lower_map_lookup(l, e.right, e.left)
+	if !ok {
+		return INVALID_VALUE
+	}
+	return r.found
+}
+
+// lower_map_index_addr lowers `&m[k]`: the value address when present, zero
+// otherwise (the direct emitter's behavior).
+@(private)
+lower_map_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	r, ok := lower_map_lookup(l, e.left, e.right)
+	if !ok {
+		return INVALID_VALUE
+	}
+	missing := const_int(&l.b, types.U64, 0)
+	val_bb := create_block(&l.b)
+	miss_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
+	cond_br(&l.b, r.found, val_bb, miss_bb)
+	switch_block(&l.b, val_bb)
+	l.terminated = false
+	br(&l.b, join_bb)
+	val_end := l.b.current
+	switch_block(&l.b, miss_bb)
+	l.terminated = false
+	br(&l.b, join_bb)
+	miss_end := l.b.current
+	switch_block(&l.b, join_bb)
+	l.terminated = false
+	return phi(&l.b, types.RAWPTR, []Value_ID{r.value, missing}, []Block_ID{val_end, miss_end})
+}
+
+// lower_map_insert lowers `m[k] = v` through the set helper.
+@(private)
+lower_map_insert :: proc(l: ^Lowerer, lhs: ^checked.Expr, rhs: ^checked.Expr) -> bool {
+	tt := l.tt
+	base_map := map_base_type(l, lhs.left.type)
+	if types.kind_of(tt, base_map) != .Map {
+		return false
+	}
+	minfo := types.info_of(tt, base_map)
+	setter := find_proc_by_base(l, "__dynamic_map_set_without_hash")
+	if setter < 0 {
+		lower_fail(l, "map set helper not found")
+		return false
+	}
+	// Evaluation order mirrors the direct emitter: map, key, value.
+	map_v := lower_expr(l, lhs.left)
+	if l.failed {
+		return false
+	}
+	key_addr := typed_temp(l, minfo.key_elem)
+	kv := lower_expr(l, lhs.right)
+	if l.failed {
+		return false
+	}
+	store_typed(l, key_addr, kv, minfo.key_elem)
+	val_addr := typed_temp(l, minfo.elem)
+	vv := lower_expr(l, rhs)
+	if l.failed {
+		return false
+	}
+	store_typed(l, val_addr, vv, minfo.elem)
+	info := map_info(&l.b, types.RAWPTR, base_map)
+	loc := typed_temp(l, types.CALLER_LOCATION)
+	mem_zero(&l.b, loc, i64((types.size_of(tt, types.CALLER_LOCATION) + 7) &~ 7))
+	_, _ = call_helper(l, setter, []Value_ID{map_v, info, key_addr, val_addr, loc})
+	return !l.failed
+}
+
+// lower_map_delete lowers `delete(m, k)` (a Clear with or_index 1).
+@(private)
+lower_map_delete :: proc(l: ^Lowerer, e: ^checked.Expr) -> bool {
+	if len(e.args) < 1 {
+		lower_fail(l, "delete without a key")
+		return false
+	}
+	base_map := map_base_type(l, e.left.type)
+	if types.kind_of(l.tt, base_map) != .Map {
+		return false
+	}
+	minfo := types.info_of(l.tt, base_map)
+	eraser := find_proc_by_base(l, "map_erase_dynamic")
+	if eraser < 0 {
+		lower_fail(l, "map erase helper not found")
+		return false
+	}
+	key_addr := typed_temp(l, minfo.key_elem)
+	kv := lower_expr(l, e.args[0])
+	if l.failed {
+		return false
+	}
+	store_typed(l, key_addr, kv, minfo.key_elem)
+	map_v := lower_expr(l, e.left)
+	if l.failed {
+		return false
+	}
+	info := map_info(&l.b, types.RAWPTR, base_map)
+	_, _ = call_helper(l, eraser, []Value_ID{map_v, info, key_addr})
+	return !l.failed
+}
+
+// lower_map_clear lowers `clear(m)`.
+@(private)
+lower_map_clear :: proc(l: ^Lowerer, map_expr: ^checked.Expr) -> bool {
+	base_map := map_base_type(l, map_expr.type)
+	if types.kind_of(l.tt, base_map) != .Map {
+		return false
+	}
+	clearer := find_proc_by_base(l, "map_clear_dynamic")
+	if clearer < 0 {
+		lower_fail(l, "map clear helper not found")
+		return false
+	}
+	map_v := lower_expr(l, map_expr)
+	if l.failed {
+		return false
+	}
+	info := map_info(&l.b, types.RAWPTR, base_map)
+	_, _ = call_helper(l, clearer, []Value_ID{map_v, info})
+	return !l.failed
 }
 
 // --- any boxing, type tags and type assertions ---
