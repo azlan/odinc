@@ -1125,13 +1125,12 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 	out_cap := len(out_slice)
 	out_ptr := out_base
 	cap_end := out_base + uintptr(out_cap) * size_of(Token)
-	stop_ptr := cap_end
-	if max_tokens > 0 {
-		stop_ptr = out_base + uintptr(max_tokens) * size_of(Token)
-	}
 
 	lex_loop: for {
 		if out_ptr >= cap_end {
+			if max_tokens > 0 {
+				break lex_loop
+			}
 			old_count := int((out_ptr - out_base) / size_of(Token))
 			new_cap := out_cap * 2
 			if new_cap < 32 {
@@ -1167,10 +1166,6 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 		tok_line := line_count
 		kind := Token_Kind.Token_Invalid
 		next_p := curr
-		override := false
-		override_text := ""
-		override_end := u32(0)
-		prefinished := false
 
 		c := RUNE_EOF
 		width := 0
@@ -1225,8 +1220,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 					curr = t.curr
 					line_count = t.line_count
 					insert_semicolon = t.insert_semicolon
-					kind = token.kind
-					prefinished = true
+					out_ptr = out_ptr + size_of(Token)
+					continue lex_loop
 				} else {
 					kind = .Token_Ident
 					n := q - tok_pos
@@ -1271,22 +1266,31 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 				curr = t.curr
 				line_count = t.line_count
 				insert_semicolon = t.insert_semicolon
-				kind = token.kind
-				prefinished = true
+				out_ptr = out_ptr + size_of(Token)
+				continue lex_loop
 			}
 		} else if c == RUNE_EOF {
 			if insert_semicolon {
-				kind = .Token_Semicolon
-				override = true
-				override_text = "\n"
-				override_end = u32(tok_pos)
+				token.kind = .Token_Semicolon
+				token.pos = u32(tok_pos)
+				token.line = u32(tok_line)
+				token.text = "\n"
+				token.end = u32(tok_pos)
+				insert_semicolon = false
+				out_ptr = out_ptr + size_of(Token)
+				if max_tokens > 0 {
+					break lex_loop
+				}
+				continue lex_loop
 			} else {
-				kind = .Token_EOF
-				override = true
-				override_text = ""
-				override_end = u32(tok_pos)
+				token.kind = .Token_EOF
+				token.pos = u32(tok_pos)
+				token.line = u32(tok_line)
+				token.text = ""
+				token.end = u32(tok_pos)
+				out_ptr = out_ptr + size_of(Token)
+				break lex_loop
 			}
-			next_p = curr
 		} else if c >= 0 && c < 0x80 {
 			b := u8(c)
 			if b >= '0' && b <= '9' {
@@ -1300,8 +1304,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 				curr = t.curr
 				line_count = t.line_count
 				insert_semicolon = t.insert_semicolon
-				kind = token.kind
-				prefinished = true
+				out_ptr = out_ptr + size_of(Token)
+				continue lex_loop
 			} else {
 				sk := SINGLE_CHAR_KIND_PTR[b]
 				if sk != .Token_Invalid {
@@ -1310,12 +1314,16 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 				} else {
 					switch b {
 					case '\n':
-						kind = .Token_Semicolon
-						override = true
-						override_text = "\n"
-						override_end = u32(tok_pos + 1)
 						line_count = line_count + 1
-						next_p = curr + 1
+						curr = curr + 1
+						token.kind = .Token_Semicolon
+						token.pos = u32(tok_pos)
+						token.line = u32(tok_line)
+						token.text = "\n"
+						token.end = u32(tok_pos + 1)
+						insert_semicolon = false
+						out_ptr = out_ptr + size_of(Token)
+						continue lex_loop
 					case '\\':
 						t.curr = curr + 1
 						t.line_count = line_count
@@ -1329,8 +1337,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						curr = t.curr
 						line_count = t.line_count
 						insert_semicolon = t.insert_semicolon
-						kind = token.kind
-						prefinished = true
+						out_ptr = out_ptr + size_of(Token)
+						continue lex_loop
 					case '\'':
 						t.curr = curr
 						t.read_curr = curr + 1
@@ -1345,8 +1353,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						curr = t.curr
 						line_count = t.line_count
 						insert_semicolon = t.insert_semicolon
-						kind = token.kind
-						prefinished = true
+						out_ptr = out_ptr + size_of(Token)
+						continue lex_loop
 					case '`', '"':
 						t.curr = curr
 						t.read_curr = curr + 1
@@ -1361,8 +1369,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						curr = t.curr
 						line_count = t.line_count
 						insert_semicolon = t.insert_semicolon
-						kind = token.kind
-						prefinished = true
+						out_ptr = out_ptr + size_of(Token)
+						continue lex_loop
 					case '.':
 						kind = .Token_Period
 						p := curr + 1
@@ -1393,8 +1401,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 								curr = t.curr
 								line_count = t.line_count
 								insert_semicolon = t.insert_semicolon
-								kind = token.kind
-								prefinished = true
+								out_ptr = out_ptr + size_of(Token)
+								continue lex_loop
 							} else {
 								next_p = p
 							}
@@ -1513,8 +1521,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 								curr = t.curr
 								line_count = t.line_count
 								insert_semicolon = t.insert_semicolon
-								kind = token.kind
-								prefinished = true
+								out_ptr = out_ptr + size_of(Token)
+								continue lex_loop
 							} else {
 								kind = .Token_Comment
 								next_p = q
@@ -1533,8 +1541,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 							curr = t.curr
 							line_count = t.line_count
 							insert_semicolon = t.insert_semicolon
-							kind = token.kind
-							prefinished = true
+							out_ptr = out_ptr + size_of(Token)
+							continue lex_loop
 						} else {
 							kind = .Token_Hash
 							next_p = p
@@ -1571,8 +1579,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 									curr = t.curr
 									line_count = t.line_count
 									insert_semicolon = t.insert_semicolon
-									kind = token.kind
-									prefinished = true
+									out_ptr = out_ptr + size_of(Token)
+									continue lex_loop
 								} else {
 									kind = .Token_Comment
 									next_p = q
@@ -1591,8 +1599,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 								curr = t.curr
 								line_count = t.line_count
 								insert_semicolon = t.insert_semicolon
-								kind = token.kind
-								prefinished = true
+								out_ptr = out_ptr + size_of(Token)
+								continue lex_loop
 							} else {
 								next_p = p
 							}
@@ -1690,31 +1698,17 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 			next_p = curr + width
 		}
 
-		if !prefinished {
-			curr = next_p
-			token.kind = kind
-			token.pos = u32(tok_pos)
-			token.line = u32(tok_line)
-			if override {
-				token.text = override_text
-				token.end = override_end
-			} else {
-				token.text = text[tok_pos:curr]
-				token.end = u32(curr)
-			}
-			v := SEMICOLON_AFTER_PTR[u8(kind)]
-			if v != 2 {
-				insert_semicolon = v == 1
-			}
+		curr = next_p
+		token.kind = kind
+		token.pos = u32(tok_pos)
+		token.line = u32(tok_line)
+		token.end = u32(curr)
+		token.text = text[tok_pos:curr]
+		v := SEMICOLON_AFTER_PTR[u8(kind)]
+		if v != 2 {
+			insert_semicolon = v == 1
 		}
-
 		out_ptr = out_ptr + size_of(Token)
-		if max_tokens > 0 && out_ptr >= stop_ptr {
-			break lex_loop
-		}
-		if kind == .Token_EOF {
-			break lex_loop
-		}
 	}
 	t.curr = curr
 	t.line_count = line_count
