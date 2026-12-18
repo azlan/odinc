@@ -454,6 +454,88 @@ main :: proc() -> int {
 }`,
 		46,
 	},
+	{
+		"ternary",
+		`package main
+pick :: #force_no_inline proc(x: int) -> int {
+	return x > 0 ? 1 : 2
+}
+main :: proc() -> int {
+	a := 3 > 2 ? 10 : 20
+	b := 1 > 2 ? 30 : 40
+	return a + b + pick(-1)
+}`,
+		52,
+	},
+	{
+		"min_max",
+		`package main
+clamp :: #force_no_inline proc(x, lo, hi: int) -> int {
+	return min(max(x, lo), hi)
+}
+main :: proc() -> int {
+	return clamp(9, 2, 5) * 10 + clamp(-3, 2, 5) + min(7, 1, 4)
+}`,
+		53,
+	},
+	{
+		"nil_pointer",
+		`package main
+is_nil :: #force_no_inline proc(p: rawptr) -> bool {
+	return p == nil
+}
+main :: proc() -> int {
+	p: rawptr = nil
+	if is_nil(p) {
+		return 7
+	}
+	return 3
+}`,
+		7,
+	},
+	{
+		"wide_literal",
+		`package main
+take :: #force_no_inline proc(x: u64) -> int {
+	return int(x >> 60)
+}
+main :: proc() -> int {
+	x: u64 = 0xabcc77118461cefd
+	return take(x)
+}`,
+		10,
+	},
+	{
+		"labeled_block_break",
+		`package main
+main :: proc() -> int {
+	r := 1
+	outer: {
+		if r > 0 {
+			break outer
+		}
+		r = 9
+	}
+	return r
+}`,
+		1,
+	},
+	{
+		// f is inlined by the frontend: its early return becomes a break out of
+		// a labeled wrapper block (lowered as a break target).
+		"inlined_early_return",
+		`package main
+f :: proc(x: int) -> int {
+	if x > 5 {
+		return 1
+	}
+	return 2
+}
+main :: proc() -> int {
+	return f(9) * 10 + f(2)
+}`,
+		12,
+	},
 }
 
 @(test)
@@ -1190,6 +1272,57 @@ main :: proc() -> int {
 	if len(s) == 3 { r += 100 }
 	if len(t) == 5 { r += 1000 }
 	return r
+}`,
+	},
+	{
+		// nil for a 2-word value (any) is a zero pair; the nil test compares both
+		// words.
+		"pair_nil",
+		`package main
+is_nil :: #force_no_inline proc(a: any) -> bool {
+	return a == nil
+}
+main :: proc() -> int {
+	a: any = nil
+	if is_nil(a) {
+		return 7
+	}
+	return 3
+}`,
+	},
+	{
+		// Ternary with 2-word arms joins them with a phi.
+		"pair_ternary",
+		`package main
+pick :: #force_no_inline proc(n: int) -> string {
+	s := n > 0 ? "positive" : "negative"
+	return s
+}
+main :: proc() -> int {
+	return len(pick(1)) * 10 + len(pick(-1))
+}`,
+	},
+	{
+		// Variadic pack: the extra arguments are stored into an alloca-backed
+		// array and passed as a {data, len} slice.
+		"pair_variadic_pack",
+		`package main
+sum :: #force_no_inline proc(xs: ..int) -> int {
+	r := 0
+	for v in xs {
+		r += v
+	}
+	return r
+}
+join :: #force_no_inline proc(xs: ..string) -> int {
+	r := 0
+	for s in xs {
+		r += len(s)
+	}
+	return r
+}
+main :: proc() -> int {
+	return sum(1, 2, 3, 4) + join("ab", "cde")
 }`,
 	},
 }

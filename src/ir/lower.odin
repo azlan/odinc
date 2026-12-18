@@ -93,6 +93,9 @@ Loop_Target :: struct {
 	break_bb:    Block_ID,
 	continue_bb: Block_ID,
 	label:       string,
+	// A break-only target (switch, labeled block/if): an unlabeled `continue`
+	// skips it (it has no continue target of its own).
+	is_break_only: bool,
 }
 
 @(private)
@@ -233,7 +236,19 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		return false, l.reason
 	}
 	if !l.terminated {
-		if len(pd.returns) == 0 {
+		if len(pd.stmts) == 0 && l.multi_out == INVALID_VALUE && (len(pd.returns) == 0 || value_class(tt, pd.returns[0].type) == .Int || value_class(tt, pd.returns[0].type) == .Float || value_class(tt, pd.returns[0].type) == .Pair_Int || value_class(tt, pd.returns[0].type) == .Pair_Float) {
+			// A body can be empty when the frontend pruned it (stdlib procedures
+			// already validated in an earlier run): the procedure is still
+			// emitted but never called, so a zero result keeps it deterministic
+			// instead of forcing the whole call graph back to the direct
+			// emitter.
+			if len(pd.returns) == 0 {
+				ret_void(&l.b)
+			} else {
+				ret(&l.b, zero_value(&l, pd.returns[0].type))
+			}
+			l.terminated = true
+		} else if len(pd.returns) == 0 {
 			ret_void(&l.b)
 			l.terminated = true
 		} else {
@@ -477,6 +492,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		lower_if(l, stmt)
 
 	case .Block:
+		if stmt.label != "" {
+			lower_labeled_block(l, stmt)
+			return
+		}
 		for s in stmt.body {
 			if l.failed || l.terminated {
 				break
@@ -503,15 +522,32 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			lower_fail(l, "break/continue outside a loop")
 			return
 		}
-		target := l.loops[len(l.loops) - 1]
+		// Mirrors the direct emitter: a labeled target is searched innermost
+		// first, an unlabeled `break` takes the innermost target of any kind,
+		// and an unlabeled `continue` skips break-only targets (switch,
+		// labeled block/if).
+		idx := len(l.loops) - 1
 		if stmt.label != "" {
-			for ti := len(l.loops) - 1; ti >= 0; ti -= 1 {
-				if l.loops[ti].label == stmt.label {
-					target = l.loops[ti]
+			idx = -1
+			for i := len(l.loops) - 1; i >= 0; i -= 1 {
+				if stmt.kind == .Continue && l.loops[i].is_break_only {
+					continue
+				}
+				if l.loops[i].label == stmt.label {
+					idx = i
 					break
 				}
 			}
+		} else if stmt.kind == .Continue {
+			for idx >= 0 && l.loops[idx].is_break_only {
+				idx -= 1
+			}
 		}
+		if idx < 0 {
+			lower_fail(l, "break/continue without a target")
+			return
+		}
+		target := l.loops[idx]
 		dest := target.break_bb if stmt.kind == .Break else target.continue_bb
 		if dest == INVALID_BLOCK {
 			lower_fail(l, "break/continue without a target")
@@ -533,8 +569,22 @@ lower_if :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			return
 		}
 	}
+	// A labeled if is a break target for `break label` (the inliner emits
+	// labeled blocks, but user code can label an if too).
+	exit_bb := INVALID_BLOCK
+	if stmt.label != "" {
+		exit_bb = create_block(&l.b)
+		outer_continue := INVALID_BLOCK
+		if len(l.loops) > 0 {
+			outer_continue = l.loops[len(l.loops) - 1].continue_bb
+		}
+		append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true})
+	}
 	cond := lower_expr(l, stmt.cond)
 	if l.failed {
+		if exit_bb != INVALID_BLOCK {
+			pop(&l.loops)
+		}
 		return
 	}
 	then_bb := create_block(&l.b)
@@ -569,14 +619,65 @@ lower_if :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	}
 
 	if l.failed {
+		if exit_bb != INVALID_BLOCK {
+			pop(&l.loops)
+		}
 		return
 	}
 	switch_block(&l.b, join_bb)
-	if then_falls || else_falls {
-		l.terminated = false
-	} else {
+	// Breaks out of the if target exit_bb, so the join is dead only when no
+	// arm falls through and no break landed there.
+	if len(l.fn.blocks[int(join_bb)].preds) == 0 {
 		unreachable(&l.b)
 		l.terminated = true
+	} else {
+		l.terminated = false
+	}
+	if exit_bb != INVALID_BLOCK {
+		pop(&l.loops)
+		if !l.terminated {
+			br(&l.b, exit_bb)
+		}
+		switch_block(&l.b, exit_bb)
+		if len(l.fn.blocks[int(exit_bb)].preds) == 0 {
+			unreachable(&l.b)
+			l.terminated = true
+		} else {
+			l.terminated = false
+		}
+	}
+}
+
+// lower_labeled_block lowers `label: { ... }`: the block is a break target
+// (the inliner wraps a spliced callee body this way, turning its returns into
+// `break __odinc_inline$`).
+@(private)
+lower_labeled_block :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	exit_bb := create_block(&l.b)
+	outer_continue := INVALID_BLOCK
+	if len(l.loops) > 0 {
+		outer_continue = l.loops[len(l.loops) - 1].continue_bb
+	}
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true})
+	for s in stmt.body {
+		if l.failed || l.terminated {
+			break
+		}
+		lower_stmt(l, s)
+	}
+	pop(&l.loops)
+	if l.failed {
+		return
+	}
+	if !l.terminated {
+		br(&l.b, exit_bb)
+	}
+	switch_block(&l.b, exit_bb)
+	if len(l.fn.blocks[int(exit_bb)].preds) == 0 {
+		unreachable(&l.b)
+		l.terminated = true
+	} else {
+		l.terminated = false
 	}
 }
 
@@ -749,7 +850,7 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	if len(l.loops) > 0 {
 		outer_continue = l.loops[len(l.loops) - 1].continue_bb
 	}
-	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label})
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true})
 	saved_fallthrough := l.fallthrough_bb
 	for ci in 0 ..< len(stmt.cases) {
 		c := &stmt.cases[ci]
@@ -818,14 +919,14 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			hi := const_int(&l.b, types.U64, e.int_hi)
 			return make_pair(&l.b, e.type, lo, hi)
 		}
-		if e.int_wide {
-			lower_fail(l, "128-bit integer literal")
-			return INVALID_VALUE
-		}
 		if value_class(l.tt, e.type) != .Int {
 			lower_failf(l, "integer literal of unsupported type")
 			return INVALID_VALUE
 		}
+		// One-word types keep the low 64 bits even when the folded constant is
+		// wide (a value above i64 max, or a negative folded through 128-bit
+		// arithmetic): the direct emitter's immediate is a u64 too, and
+		// normalize_int_bits handles the narrow kinds.
 		return const_int(&l.b, e.type, normalize_int_bits(types.kind_of(l.tt, e.type), e.int_value))
 
 	case .Float_Literal:
@@ -851,11 +952,18 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return const_str(&l.b, e.type, e.string_bytes)
 
 	case .Nil_Literal:
-		if value_class(l.tt, e.type) != .Int {
-			lower_fail(l, "nil of unsupported type")
-			return INVALID_VALUE
+		cls := value_class(l.tt, e.type)
+		#partial switch cls {
+		case .Int:
+			return const_int(&l.b, e.type, 0)
+		case .Pair_Int:
+			// nil for a 2-word value (any, string, slice) is both words zero.
+			lo := const_int(&l.b, types.U64, 0)
+			hi := const_int(&l.b, types.U64, 0)
+			return make_pair(&l.b, e.type, lo, hi)
 		}
-		return const_int(&l.b, e.type, 0)
+		lower_fail(l, "nil of unsupported type")
+		return INVALID_VALUE
 
 	case .Local:
 		addr := local_slot(l, e.local)
@@ -895,6 +1003,12 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		// Signedness/kind come from the operands: comparison results are bool.
 		return lower_binary(l, e.binary_op, e.left.type, e.type, x, y)
+
+	case .Ternary:
+		return lower_ternary(l, e)
+
+	case .Min_Max:
+		return lower_min_max(l, e)
 
 	case .Call:
 		return lower_call(l, e)
@@ -1377,6 +1491,107 @@ lower_short_circuit :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return result
 }
 
+// lower_ternary lowers `cond ? a : b` into two blocks joined by a phi, so only
+// the taken arm is evaluated (either arm may have side effects).
+@(private)
+lower_ternary :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	cond := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	then_bb := create_block(&l.b)
+	else_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
+	cond_br(&l.b, cond, then_bb, else_bb)
+
+	switch_block(&l.b, then_bb)
+	l.terminated = false
+	then_v := lower_expr(l, e.right)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	then_end := l.b.current
+	br(&l.b, join_bb)
+
+	switch_block(&l.b, else_bb)
+	l.terminated = false
+	else_v := lower_expr(l, e.low)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	else_end := l.b.current
+	br(&l.b, join_bb)
+
+	switch_block(&l.b, join_bb)
+	l.terminated = false
+	return phi(&l.b, e.type, []Value_ID{then_v, else_v}, []Block_ID{then_end, else_end})
+}
+
+// lower_min_max lowers the `min(a, b, ...)` / `max(a, b, ...)` builtin
+// (or_index 1 selects max). Arguments are evaluated left to right; each
+// comparison keeps the running best on a NaN (unordered) result, matching the
+// direct emitter's ucomis + jp sequence.
+@(private)
+lower_min_max :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if len(e.args) == 0 {
+		lower_fail(l, "min/max without arguments")
+		return INVALID_VALUE
+	}
+	is_max := e.or_index == 1
+	best := lower_expr(l, e.args[0])
+	if l.failed {
+		return INVALID_VALUE
+	}
+	for i in 1 ..< len(e.args) {
+		v := lower_expr(l, e.args[i])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		best = lower_min_max_step(l, e, best, v, is_max)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	return best
+}
+
+@(private)
+lower_min_max_step :: proc(l: ^Lowerer, e: ^checked.Expr, best, v: Value_ID, is_max: bool) -> Value_ID {
+	cls := value_class(l.tt, e.type)
+	if cls == .Float {
+		pred := is_max ? Cmp_Pred.Gt : Cmp_Pred.Lt
+		// v <pred> best: false on unordered, so a NaN keeps the running best.
+		cond := fcmp(&l.b, pred, v, best)
+		return select_value(&l.b, e.type, cond, v, best)
+	}
+	signed := types.is_signed_integer(l.tt, e.type)
+	pred: Cmp_Pred
+	if is_max {
+		pred = signed ? .Gt : .Ugt
+	} else {
+		pred = signed ? .Lt : .Ult
+	}
+	if cls == .Pair_Int {
+		// Select only handles one-word values: join the arms with a phi.
+		cond := icmp(&l.b, pred, types.BOOL, v, best)
+		then_bb := create_block(&l.b)
+		else_bb := create_block(&l.b)
+		join_bb := create_block(&l.b)
+		cond_br(&l.b, cond, then_bb, else_bb)
+		switch_block(&l.b, then_bb)
+		l.terminated = false
+		br(&l.b, join_bb)
+		switch_block(&l.b, else_bb)
+		l.terminated = false
+		br(&l.b, join_bb)
+		switch_block(&l.b, join_bb)
+		l.terminated = false
+		return phi(&l.b, e.type, []Value_ID{v, best}, []Block_ID{then_bb, else_bb})
+	}
+	cond := icmp(&l.b, pred, types.BOOL, v, best)
+	return select_value(&l.b, e.type, cond, v, best)
+}
+
 @(private)
 lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if e.callee < 0 || e.callee >= len(l.program.procs) {
@@ -1395,11 +1610,7 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	args := make([]Value_ID, len(e.args))
 	defer delete(args)
 	for a, i in e.args {
-		if a.kind == .Spread || a.kind == .Variadic_Pack {
-			lower_fail(l, "variadic call argument")
-			return INVALID_VALUE
-		}
-		args[i] = lower_expr(l, a)
+		args[i] = lower_arg(l, a)
 		if l.failed {
 			return INVALID_VALUE
 		}
@@ -1421,6 +1632,47 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		ret_type = types.INVALID
 	}
 	return call(&l.b, callee_v, args, ret_type)
+}
+
+// lower_arg lowers one call argument, materializing the variadic list.
+@(private)
+lower_arg :: proc(l: ^Lowerer, a: ^checked.Expr) -> Value_ID {
+	#partial switch a.kind {
+	case .Variadic_Pack:
+		return lower_variadic_pack(l, a)
+	case .Spread:
+		// Spreading an existing slice passes it as the variadic parameter
+		// unchanged; fixed arrays would need a {data, len} pair from memory.
+		ik := types.kind_of(l.tt, a.left.type)
+		if ik != .Slice && ik != .Dynamic {
+			lower_fail(l, "spread of unsupported type")
+			return INVALID_VALUE
+		}
+		return lower_expr(l, a.left)
+	}
+	return lower_expr(l, a)
+}
+
+// lower_variadic_pack builds the slice for `f(a, b, c)` on a variadic
+// parameter: an alloca-backed array of the extra arguments plus its length.
+@(private)
+lower_variadic_pack :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	elem := types.elem_of(l.tt, e.type)
+	esize := types.size_of(l.tt, elem)
+	ealign := types.align_of(l.tt, elem)
+	buf := alloca_raw(&l.b, len(e.args) * esize, ealign)
+	ptr_type := types.add_pointer(l.tt, elem)
+	for extra, i in e.args {
+		v := lower_expr(l, extra)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		idx := const_int(&l.b, types.INT, u64(i))
+		addr := elem_ptr(&l.b, buf, idx, esize, 0, ptr_type)
+		store(&l.b, addr, v)
+	}
+	length := const_int(&l.b, types.INT, u64(len(e.args)))
+	return make_pair(&l.b, e.type, buf, length)
 }
 
 // is_multi_call_expr reports whether `e` is a direct call to a procedure with
@@ -1465,11 +1717,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	args := make([]Value_ID, len(e.args))
 	defer delete(args)
 	for a, i in e.args {
-		if a.kind == .Spread || a.kind == .Variadic_Pack {
-			lower_fail(l, "variadic call argument")
-			return INVALID_VALUE
-		}
-		args[i] = lower_expr(l, a)
+		args[i] = lower_arg(l, a)
 		if l.failed {
 			return INVALID_VALUE
 		}
