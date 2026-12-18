@@ -1196,7 +1196,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 			if b > 32 {
 				break
 			}
-			if b == ' ' || b == '\t' || b == '\r' {
+			if b == ' ' || b == '\t' {
 				curr = curr + 1
 				continue
 			}
@@ -1205,6 +1205,10 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 					break
 				}
 				line_count = line_count + 1
+				curr = curr + 1
+				continue
+			}
+			if b == '\r' {
 				curr = curr + 1
 				continue
 			}
@@ -1217,7 +1221,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 		next_p := curr
 
 		b0 := (cast(^u8)(scan_base + uintptr(curr)))^
-		if b0 == 0 || b0 >= 0x80 {
+		if u32(b0) - 1 >= 127 {
 			if curr >= end {
 				if insert_semicolon {
 					token.kind = .Token_Semicolon
@@ -1287,11 +1291,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 
 		if (cast(^u8)(ident_start_addr + uintptr(b0)))^ != 0 {
 				qp := scan_base + uintptr(curr + 1)
-				for {
-					bb := (cast(^u8)qp)^
-					if (cast(^u8)(ident_cont_addr + uintptr(bb)))^ == 0 {
-						break
-					}
+				for (cast(^u8)(ident_cont_addr + uintptr((cast(^u8)qp)^)))^ != 0 {
 					qp = qp + 1
 				}
 				q := int(qp - scan_base)
@@ -1786,13 +1786,12 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 		// end u32, line u32, kind u8 + 3 padding bytes. Store it as four
 		// 64-bit words to avoid four lvalue-address field writes and a
 		// bounds-checked slice construction.
-		taddr := uintptr(token)
+		taddr := out_ptr
 		(cast(^u64)taddr)^ = u64(base_text + uintptr(tok_pos))
 		(cast(^u64)(taddr + 8))^ = u64(curr - tok_pos)
 		(cast(^u64)(taddr + 16))^ = u64(u32(tok_pos)) | (u64(u32(curr)) << 32)
 		(cast(^u64)(taddr + 24))^ = u64(tok_line) | (u64(u8(kind)) << 32)
-		v := (cast(^u8)(semi_addr + uintptr(u8(kind))))^
-		insert_semicolon = v == 1
+		insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(kind))))^ == 1
 		out_ptr = out_ptr + size_of(Token)
 	}
 	t.curr = curr
