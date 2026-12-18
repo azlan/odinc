@@ -23,6 +23,21 @@ stack_tokens :: #force_inline proc(buf: []lexer.Token) -> [dynamic]lexer.Token {
 	return res
 }
 
+// append_fast is append() without the runtime call on the common path: the
+// parser appends hundreds of thousands of nodes per check, and the
+// append_elem wrapper + _append_elem pair costs more than the store.
+@(private)
+append_fast :: #force_inline proc(arr: ^[dynamic]$T, v: T) #no_bounds_check {
+	raw := (^runtime.Raw_Dynamic_Array)(arr)
+	if raw.len < raw.cap {
+		data := transmute([^]T)raw.data
+		data[raw.len] = v
+		raw.len += 1
+	} else {
+		append(arr, v)
+	}
+}
+
 Parser :: struct {
 	tokens: []lexer.Token,
 	at: int,
@@ -411,7 +426,7 @@ new_stmt :: proc(p: ^Parser, kind: ast.Stmt_Kind, pos: int) -> ^ast.Stmt #no_bou
 	s := alloc_stmt_node(p)
 	s.kind = kind
 	s.pos = pos
-	append(&p.owned_stmts, s)
+	append_fast(&p.owned_stmts, s)
 	return s
 }
 
@@ -420,7 +435,7 @@ new_type_expr :: proc(p: ^Parser, kind: ast.Type_Expr_Kind, pos: int) -> ^ast.Ty
 	te := alloc_type_node(p)
 	te.kind = kind
 	te.pos = pos
-	append(&p.owned_types, te)
+	append_fast(&p.owned_types, te)
 	return te
 }
 
@@ -2387,6 +2402,10 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 
 parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil) -> (result: ^ast.File, ok: bool) {
 	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals, allow_using_stmt = file.feature_using_stmt, file_private_all = file.feature_private_file, type_names = type_names, value_names = value_names}
+	// Presize the ownership lists from the token count: a file's stmt/type
+	// counts track its tokens, and doubling growth recopies them all.
+	reserve(&p.owned_stmts, len(tokens) / 16 + 16)
+	reserve(&p.owned_types, len(tokens) / 16 + 16)
 	if lazy_bodies_enabled {
 		p.lazy = lazy_create()
 	}
