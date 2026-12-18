@@ -629,10 +629,21 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 
 	is_intrinsic := false
 	if callee != nil && callee.kind == .Ident {
-		switch callee.text {
-		case "transmute", "make", "make_slice", "new", "typeid_of", "size_of", "align_of", "offset_of":
-			is_intrinsic = !l.helper.defined_names[callee.text]
-		case:
+		// Length-first dispatch: most identifier calls are not intrinsics,
+		// and a string switch would still cost a string_eq call per
+		// length-matching candidate; here at most two compares run.
+		name := callee.text
+		is_intrinsic_name := false
+		switch len(name) {
+		case 3: is_intrinsic_name = name == "new"
+		case 4: is_intrinsic_name = name == "make"
+		case 7: is_intrinsic_name = name == "size_of"
+		case 8: is_intrinsic_name = name == "align_of" || name == "offset_of"
+		case 9: is_intrinsic_name = name == "transmute" || name == "typeid_of"
+		case 10: is_intrinsic_name = name == "make_slice"
+		}
+		if is_intrinsic_name {
+			is_intrinsic = !l.helper.defined_names[name]
 		}
 	}
 	// arg_names is only materialized once a named argument (or an
