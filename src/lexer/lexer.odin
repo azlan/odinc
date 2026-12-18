@@ -283,6 +283,18 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 			toks = nt
 		}
 		tok := &toks[n]
+		// Always-single-character punctuation is the most common token; emit
+		// it here instead of paying the no-inline scan_token call for it.
+		c := text[l.pos]
+		if sk := SIMPLE_KIND[c]; sk != .Invalid {
+			tok.kind = sk
+			tok.pos = u32(l.pos)
+			tok.end = u32(l.pos + 1)
+			tok.line = u32(l.line)
+			l.pos += 1
+			n += 1
+			continue
+		}
 		scan_token(&l, tok)
 		tok.line = u32(l.line)
 		n += 1
