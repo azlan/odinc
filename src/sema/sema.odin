@@ -480,7 +480,7 @@ Const_Env :: struct {
 	entry_index: map[string]int,
 	// All entry indices per declaration name, in entry order. $nested names
 	// repeat, and positional lookup must not rescan every entry.
-	entry_indices_by_name: map[string][]int,
+	entry_indices_by_name: map[string][dynamic]int,
 	when_nested_groups: [dynamic]When_Nested_Group,
 	nested_overrides: [dynamic]Nested_Override,
 	// name -> last appended override position; validated on read.
@@ -32255,7 +32255,6 @@ types.add_alias(&program.types, cd.name, tid)
 	const_env.entries = make([dynamic]Const_Entry, 0, len(file.consts))
 	{
 		by_name := make(map[string][dynamic]int, len(file.consts))
-		defer delete(by_name)
 		for &cd in file.consts {
 			entry_idx := len(const_env.entries)
 			if _, exists_ce := const_env.entry_index[cd.name]; !exists_ce {
@@ -32270,10 +32269,9 @@ types.add_alias(&program.types, cd.name, tid)
 				append_fast(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
 			}
 		}
-		const_env.entry_indices_by_name = make(map[string][]int, len(by_name))
-		for k_bn, v_bn in by_name {
-			const_env.entry_indices_by_name[k_bn] = v_bn[:]
-		}
+		// Adopt the per-name lists directly: copying them into a second
+		// map[string][]int doubled the map inserts for every const name.
+		const_env.entry_indices_by_name = by_name
 	}
 	// Constants supplied by a package interface: mark them resolved so the
 	// validation, array-length and body passes never re-evaluate them.
