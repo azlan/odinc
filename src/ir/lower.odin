@@ -1269,6 +1269,15 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		}
 		return binary(&l.b, op == .Shl ? .Shl : (signed ? .Sar : .Shr), type_id, x, y2)
 	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+		// Strings and slices compare by contents (and complex values by
+		// numeric value), which a 2-word ICmp cannot express: it compares the
+		// data pointer and length. Those comparisons fall back to the direct
+		// emitter until a content-equality helper is lowered.
+		#partial switch k {
+		case .String, .Slice, .Complex128:
+			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
+			return INVALID_VALUE
+		}
 		return icmp(&l.b, cmp_pred(op, signed), type_id, x, y)
 	case:
 		lower_failf(l, "unsupported binary operator: %s", op)

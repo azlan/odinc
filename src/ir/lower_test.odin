@@ -533,6 +533,20 @@ main :: proc() -> int {
 }`,
 			"multi-return",
 		},
+		{
+			// String equality needs content comparison, which the 2-word ICmp
+			// (data pointer + length) does not implement: it must fall back
+			// instead of comparing words.
+			"string_equality",
+			`package main
+main :: proc() -> int {
+	a: string = "a"
+	b: string = "b"
+	if a == b { return 1 }
+	return 0
+}`,
+			"comparison of string values",
+		},
 	}
 
 	for c in cases {
