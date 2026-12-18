@@ -30217,6 +30217,7 @@ Ast_Reach :: struct {
 	group_next:    []int,
 	group_base_next: []int,
 	plain_bloom:   [1024]u64,
+	prefix_bloom:  [64]u64,
 	heads_cache:   [512]Ast_Reach_Cache_Entry,
 	// Suffix -> full name for every name that exists under runtime_prefix.
 	// The runtime-prefix retry path is by far the most common mark, and almost
@@ -30256,16 +30257,32 @@ ast_reach_plain_maybe :: proc(r: ^Ast_Reach, name: string) -> bool #no_bounds_ch
 }
 
 @(private)
+ast_reach_prefix_maybe :: proc(r: ^Ast_Reach, suffix: string) -> bool #no_bounds_check {
+	if len(suffix) == 0 {
+		return false
+	}
+	slot := ast_reach_bloom_slot(suffix) & 4095
+	return (r.prefix_bloom[slot >> 6] & (u64(1) << uint(slot & 63))) != 0
+}
+
+@(private)
 ast_reach_add_prefix_name :: proc(r: ^Ast_Reach, full: string) {
 	suffix := full[len(r.runtime_prefix):]
 	if _, exists := r.prefix_names[suffix]; !exists {
 		r.prefix_names[suffix] = full
+	}
+	if len(suffix) > 0 {
+		slot := ast_reach_bloom_slot(suffix) & 4095
+		r.prefix_bloom[slot >> 6] |= u64(1) << uint(slot & 63)
 	}
 }
 
 // Marks runtime_prefix+suffix if such a name exists.
 @(private)
 ast_reach_mark_prefixed :: proc(r: ^Ast_Reach, suffix: string) {
+	if !ast_reach_prefix_maybe(r, suffix) {
+		return
+	}
 	if full, ok := r.prefix_names[suffix]; ok {
 		ast_reach_mark_name(r, full)
 	}
