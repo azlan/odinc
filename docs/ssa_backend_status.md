@@ -1,9 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.21 complete (the builtin-wrapper miscompile is narrowed to the
-map index `idx, ok :=` pair but not isolated, so wrapper calls stay rejected
-and those map operations remain fallbacks; M8.20 added static
-`type_info_of`, `len` of maps, bool conversions and nil header comparison).
+Status: M8.22 complete (the builtin-wrapper miscompile is fixed: the map
+index pair form `v, ok := m[k]` lowered the ok slot as a second value lookup,
+so `ok` received the map value. Wrapper calls are allowed again and map
+indexing, membership, insertion, deletion and clearing emit).
 Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
@@ -109,6 +109,9 @@ Covered operations (one-word `Int` and `Float` value classes):
   pointer);
 - bit-set comparisons with Odin's semantics: bit equality for `==`/`!=`,
   subset/superset (`(x &~ y) == 0`) for the orderings, word by word;
+- map operations: `m[k]` (value and address forms), the `v, ok := m[k]`
+  pair, `k in m`, `m[k] = v`, `delete_key`, `clear` and `len`, through the
+  runtime helpers with the packed-cell address math of the direct emitter;
 - static `type_info_of(T)` as a patched Type_Info address, `len` of maps,
   bool <-> integer conversions through the one-byte representation, and nil
   comparison of map/dynamic-array headers (their data word).
@@ -131,21 +134,17 @@ lowering.
 
 F16 arithmetic, bit-set masking beyond the integer-view forms, dynamic type
 info (a runtime type id), foreign calls, atomics, append/make/free/new,
-or-else, `for` over strings, indirect calls, map operations other than `len`
-(see below), builtin stub (`__builtin$*`) and simd/matrix procedures, and
+or-else, `for` over strings, indirect calls, map literals, builtin stub
+(`__builtin$*`) and simd/matrix procedures, and
 anything else the IR lowering does not support fall back today. Aggregate
 hashing is not covered either; matrix/quaternion/simd equality is outside
 the subset.
 
-Map indexing, membership, insertion, deletion and clearing lower (through
+Map indexing, membership, insertion, deletion and clearing lower through
 `map_lookup_dynamic`/`__dynamic_map_set_without_hash`/`map_erase_dynamic`/
 `map_clear_dynamic` and a Map_Info reference patched like a procedure
-address), but those runtime helpers are builtin wrapper procedures, and
-allowing SSA procedures to call builtin wrappers makes the SSA-built
-compiler miscompile its own frontend (the self-check reports bogus type
-errors; rejecting the wrapper calls restores it). The root cause is not
-isolated, so the wrapper calls stay rejected and those map operations fall
-back per procedure. `len(m)` reads the header directly and is lowered.
+address; those runtime helpers are builtin wrapper procedures, which SSA
+procedures may call. `len(m)` reads the header directly.
 
 ## IR passes (M8.4)
 
@@ -551,6 +550,63 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.22 evidence
+
+**Root cause: `or_index` on a map index result.** For the pair form
+`v, ok := m[k]` the checked tree gives the second local an `Index`
+expression with `or_index == 1`, and lowering ignored `or_index`, lowering it
+as a second *value* lookup. `ok` therefore received the map value: a nonzero
+value looked true and a zero value false. That explains every observation of
+M8.21: `m[k]` and `_, ok := m[k]` looked correct (their tested values were
+nonzero), the failure was layout-sensitive (it depended on whether the value
+happened to be zero and on how the pair was split), the MIR was individually
+correct (each lookup was right - only which slot fed the second local was
+wrong), and the compiler's map-heavy frontend was the only program large
+enough to be corrupted reliably. The minimal repro:
+
+```odin
+find :: #force_no_inline proc(m: map[string]int, name: string) -> int {
+	if id, ok := m[name]; ok { return id }
+	return -1
+}
+main :: proc() -> int {
+	m: map[string]int
+	m["a"] = 0
+	m["b"] = 5
+	return find(m, "a") // direct: 0, SSA before the fix: -1
+}
+```
+
+`lower_expr`'s `.Index` now returns the lookup's found flag when
+`or_index == 1`. With that, the builtin-wrapper allowance is safe and is
+re-enabled: the SSA-built compiler checks its own source cleanly, gen1 builds
+gen2 with `-backend:ssa`, and gen2 passes the `src/ir` corpus. Map indexing,
+the pair form, membership, insertion, `delete_key`, `clear` and `len` now
+emit.
+
+Evidence:
+
+- **Differential**: `src/ir` 32 test functions pass with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 56 unit tests
+  pass. The pair-form repros (`w1`-`w5`, `bignamed`) now agree with the
+  direct emitter under both allocators.
+- **Fuzz**: 300 random scalar programs (seed 42) agree across
+  direct/linear/spill (0 disagreements).
+- **Self-host**: gen1 (SSA-built) builds gen2 with `-backend:ssa`; gen2
+  passes the whole `src/ir` corpus (32/32) as `ODINC_BIN` (16 MB stack).
+- **Coverage**: bst build under `-backend:ssa`: 140 emitted / 304 fell back
+  (M8.21: 120 / 324). Self-host odinc build: 990 emitted / 2660 fell back
+  (M8.21: 884 / 2702), 73679 vregs linear (2335 spilled, 52607 in
+  registers, 327 splits).
+- **Instructions**: unchanged this round (no allocator change):
+  pressure_loop 210.0M, fib30 75.39M, call_heavy 180.0M, pressure_straight
+  156.
+- **Suites**: full default suite: all unit packages green, e2e 694 passed,
+  1 failed - the load-flaky bst timing gate (313 ms under the parallel
+  load). Full e2e under `ODINC_BACKEND=ssa`: 691 passed, 4 failed - the
+  incremental-daemon tests (intentionally bypassed under SSA) and the same
+  bst timing gate (173 ms under load).
 
 ### M8.21 evidence
 
