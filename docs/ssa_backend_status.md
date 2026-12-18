@@ -1,15 +1,11 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.13 complete for the subset lowered by `src/ir/lower.odin` (scalars
-plus 2-word string/slice/any/complex128/i128 values, their ABI words and
-returns, with the full register file allocatable, GVN and dominator-scoped
-store forwarding in the pass list, switch statements, string literals,
-multi-return calls, ternary/min-max expressions, variadic packs and labeled
-block break targets; the self-hosted compiler passes the `src/ir` corpus).
-Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`); the direct emitter stays
-the default backend. The register allocator is selectable with
-`-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
-and the IR pass pipeline with `-ssa-passes:basic` (default) or
+Status: M8.14 complete for the allocator audit (a real split hole found and
+fixed, plus an independent liveness oracle in the verifier); the M8.13 subset
+still stands for lowering. Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`);
+the direct emitter stays the default backend. The register allocator is
+selectable with `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the
+M8.2 reference), and the IR pass pipeline with `-ssa-passes:basic` (default) or
 `-ssa-passes:off` (the pre-pass reference, byte-identical to M8.3 output).
 `ODINC_SSA_VERIFY=1` runs the machine-level allocation verifier,
 `ODINC_SSA_NOSPLIT=1` disables second-chance splitting for A/B measurements,
@@ -205,13 +201,16 @@ one location each (`M_Alloc.segs`, `seg_head`):
   *interval* start (pinned to the header by the live-in extension), not the
   current segment's start: a split tail begins at a use and would otherwise
   look loop-local.
-- **Splits stay within a block (M8.10).** The head's value is stored to the
-  spill slot at the split point and reloaded at the next use; a path that
-  reaches the use without executing the store would read stale slot contents
-  (the bug behind the self-host miscompile). The split is declined when the
-  store and the first reload are not in the same block (jumps only target
-  block starts, so straight-line code between them cannot be entered in the
-  middle) and the interval that needed the register is spilled instead.
+- **Splits stay within a block (M8.10), and the store must dominate every read
+  (M8.14).** The head's value is stored to the spill slot at the split point
+  and reloaded at the next use; a path that reaches the use without executing
+  the store would read stale slot contents (the bug behind the self-host
+  miscompile). The split is declined when the store and the first reload are
+  not in the same block (jumps only target block starts, so straight-line code
+  between them cannot be entered in the middle), and also when any later read
+  of the tail is in a block the store does not dominate - the same-block check
+  alone is vacuous when the next use is the split point's own group source.
+  The interval that needed the register is spilled instead.
 - **Boundary moves are one parallel copy.** All location changes starting at
   one instruction are resolved together, so a reload cannot clobber a register
   another reload still reads; rematerializations run after the moves that read
@@ -401,6 +400,93 @@ tests under SSA (the daemon is intentionally bypassed), and the load-flaky bst
 timing gate. `pair_bitset128` was re-checked at this HEAD: direct, linear and
 spill all exit 15, so the earlier exit 11 vs 15 observation is not
 reproducible (see M8.12).
+
+### M8.14 evidence
+
+**Allocator audit (liveness and slot reuse).** The machine verifier
+(`src/backend/x64/ssa_verify.odin`) got three invariants that are computed from
+the MIR CFG instead of from the allocator's own intervals:
+
+- *true-liveness coverage*: at every unit boundary, every vreg in the dataflow
+  live set is covered by one of its segments and no two live vregs share a
+  location word. The per-instruction live sets are recomputed with exact CFG
+  semantics (a `Jcc` has both edges; a `Jmp`/`Ret` in the middle of a block
+  does not fall through), so an interval construction that
+  under-approximates liveness is caught even though the interval overlap sweep
+  would accept it.
+- *boundary dominance*: every use is dominated by the last location-changing
+  boundary before it (a reload may not read a slot whose store is not
+  guaranteed to have executed).
+- *def at a boundary*: a def at a position where a segment ends and the next
+  starts must map to the starting segment. `ra_map_operand` prefers the ending
+  segment for defs (inclusive end); if that happened, the new value would be
+  written to the old location while the boundary moves copy the old value
+  forward.
+
+The true-liveness oracle found no under-approximation on the self-host build
+(after accepting one half-open back-edge boundary: a loop-carried value's
+interval ends exactly at the latch boundary and is still read at the header,
+which the same segment covers). The boundary-dominance check found a real
+hole:
+
+- `ra_split_victim`'s same-block rule compared the store position with the
+  *first use at or after* it. When that use is the split point's own
+  parallel-move source (`u == p`), the comparison is vacuous. The spill tail
+  then spans the value's whole remaining interval, and a later read in a block
+  the store does not dominate reads the slot before it has been written.
+- Concrete case (self-host, `target_os_from_string`): the string parameter
+  `v0` is split at a phi-copy group; the tail lives in a slot from the group
+  on; a `Jcc` target block reads `v0` from the slot on a path that never
+  executes the store. The interval overlap sweep accepts it (the ranges do
+  not overlap), and the SSA-built compiler later corrupts a string pointer.
+- Fix: splits compute dominators (Cooper-Harvey-Kennedy over reverse
+  postorder, on demand, cached in `Ra_Liveness`) and decline a split when any
+  read of the tail is not dominated by the store block.
+
+Evidence:
+
+- 54 x64 unit tests pass, including a new one that hand-builds an allocation
+  with an undominated spill store and asserts the verifier rejects it.
+- `ODINC_SSA_VERIFY=1` on the full self-host build reports no allocation
+  failures; the same run fails on the pre-fix tree at `target_os_from_string`
+  (`v0 use ... is not dominated by its last boundary`).
+- The SSA-built compiler no longer segfaults in the parser's string-compare
+  loop. Rebuilding itself with `-backend:ssa` now ends with the same
+  `odinc: index out of bounds` that an SSA compiler built from main produces:
+  the SSA self-host already fails at main (independent of this round), and
+  the string-pointer corruption is gone.
+- Allocation stats on the self-host build: splits 11 -> 8, spilled 142 ->
+  152 (the three declined splits spill instead); 288 procs emitted, 3141
+  fell back, 11538 vregs, 7222 in registers.
+- Full suite (default backend): every unit package green except the
+  pre-existing `src/ir` pair differential failure for `pair_string_eq` (string
+  equality is not lowered, so that program has no SSA-emitted procedure to
+  assert on - it fails the same way at main), and e2e 652 passed with the
+  load-flaky bst timing gate the only failure (184 ms under load). The full
+  e2e under `ODINC_BACKEND=ssa` is 647 passed, 6 failed: the three
+  incremental-daemon tests (bypassed under SSA), the bst timing gate,
+  `internal_variadic_procedures` and `crc32_hw_matches_bitwise` (both
+  pre-existing SSA segfaults, also at main).
+
+Negative results (kept so the next round does not repeat them): with string
+equality lowered, the SSA self-host miscompile persisted with each of
+splitting, rematerialization, move hints, slot reuse, peepholes, folded
+reloads, the recovered M8.7 registers, 2-word register pairs, and even with
+every value spilled - and it also reproduces with the reference all-spilled
+allocator. That matrix is what ruled out liveness and slot reuse and pointed
+at the store-dominance rule.
+
+**String equality** stays on the direct emitter. With the allocator fixed the
+byte-loop lowering (recovered from 492da7c) was re-tested and still
+miscompiles the SSA-built compiler: it segfaults building
+`pair_i128_compare` under both `-ssa-regalloc:linear` and
+`-ssa-regalloc:spill`, while the build without the lowering succeeds under
+both. Since the reference allocator also fails, the remaining problem is not
+the linear allocator's liveness/slot handling (a lowering or shared-backend
+issue); a helper-call lowering is the documented alternative.
+
+**Aggregate ABI** was not attempted this round: the audit took the round.
+It remains the largest gap (by-value parameters, sret, blit/mem-zero).
 
 ### M8.13 evidence
 
@@ -692,17 +778,20 @@ existing linear scan.
    sret returns), no blit/mem-zero instruction in selection, no aggregate
    literals or equality. An address-only prototype (aggregate locals, array
    indexing, `a[:]`, `len`) is described in the M8.13 section: it works
-   differentially but miscompiles the SSA self-host, so it needs the
-   allocator investigation below first.
+   differentially but miscompiles the SSA self-host. The M8.14 audit fixed the
+   undominated spill store that the string-equality shape exposed; retrying
+   the prototype on the fixed allocator is the next step.
 2. String/slice content equality and ordering: string equality was
    implemented as an IR byte loop and reverted after it exposed a latent
-   linear-scan miscompile in the self-host (see M8.13). A helper call to the
-   existing eq-bytes helper, or the same loop after the allocator bug is
-   fixed, are the options.
-3. The linear allocator's liveness/slot reuse deserves a targeted audit: two
-   independent IR-shape changes (string-equality loop, aggregate addresses)
-   each passed the machine verifier and every differential case yet broke the
-   SSA self-host under `-ssa-passes:basic -ssa-regalloc:linear` only.
+   linear-scan miscompile in the self-host (see M8.13). The M8.14 audit fixed
+   that hole, but the byte loop still miscompiles the SSA-built compiler under
+   the reference allocator too, so a helper call to the existing eq-bytes
+   helper is the remaining option (see M8.14).
+3. The SSA self-host: the compiler built with `-backend:ssa` still fails to
+   rebuild itself (`odinc: index out of bounds`), and it does so at main too -
+   not an allocation issue. The M8.14 allocator audit is otherwise closed: the
+   verifier now checks true-liveness coverage, boundary dominance and
+   def-at-boundary mapping on every allocation.
 4. More statement/expression lowering: `defer` (with cleanup chains),
    or-return/or-else, type switches, assert/panic, set/struct literals,
    append/make/free/new, syscalls, atomics, `raw_data`, `count_*zeros`, `abs`.
