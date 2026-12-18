@@ -371,6 +371,115 @@ vr_check_boundary_dominance :: proc(fn: ^M_Function, alloc: ^M_Alloc, lv: ^Ra_Li
 	}
 }
 
+// vr_check_slot_defs is a definite-assignment analysis over the frame slots:
+// every read of a slot word must be preceded by a write of that word on every
+// path. Liveness alone cannot see a read of a stale slot (the value's segment
+// may claim it is stored when the storing instruction is on another path), so
+// this checks the value flow itself.
+@(private)
+vr_check_slot_defs :: proc(fn: ^M_Function, lv: ^Ra_Liveness, errs: ^[dynamic]string) {
+	max_disp := 0
+	for &inst in fn.insts {
+		for op in ([2]M_Operand{inst.a, inst.b}) {
+			if op.kind == .Frame && int(op.disp) > max_disp {
+				max_disp = int(op.disp)
+			}
+		}
+	}
+	nwords := max_disp / 8 + 1
+	if nwords <= 1 || len(lv.blocks) == 0 {
+		return
+	}
+	words := (nwords + 63) / 64
+	nb := len(lv.blocks)
+	// in/out of the must-analysis; uninitialized blocks start at "all written"
+	// (top) and are lowered by the intersection over predecessors.
+	in_sets := make([]u64, nb * words)
+	out_sets := make([]u64, nb * words)
+	defer {
+		delete(in_sets)
+		delete(out_sets)
+	}
+	for b in 0 ..< nb {
+		for w in 0 ..< words {
+			out_sets[b * words + w] = ~u64(0)
+		}
+	}
+	// Entry block starts empty.
+	entry := 0
+	for w in 0 ..< words {
+		out_sets[entry * words + w] = 0
+	}
+	preds := make([]int, nb + 1)
+	defer delete(preds)
+	for targets, _ in lv.succs {
+		for sb in targets {
+			if sb >= 0 && sb < nb {
+				preds[sb + 1] += 1
+			}
+		}
+	}
+	for i in 1 ..< len(preds) {
+		preds[i] += preds[i - 1]
+	}
+	pred_flat := make([]int, preds[nb])
+	defer delete(pred_flat)
+	{
+		fill := make([]int, nb)
+		defer delete(fill)
+		copy(fill, preds[:nb])
+		for targets, pb in lv.succs {
+			for sb in targets {
+				if sb >= 0 && sb < nb {
+					pred_flat[fill[sb]] = pb
+					fill[sb] += 1
+				}
+			}
+		}
+	}
+	changed := true
+	for changed {
+		changed = false
+		for b in 0 ..< nb {
+			if b != entry {
+				for w in 0 ..< words {
+					in_sets[b * words + w] = ~u64(0)
+				}
+				for pi in preds[b] ..< preds[b + 1] {
+					pb := pred_flat[pi]
+					for w in 0 ..< words {
+						in_sets[b * words + w] &= out_sets[pb * words + w]
+					}
+				}
+			}
+			acc := make([]u64, words, context.temp_allocator)
+			copy(acc, in_sets[b * words:][:words])
+			for idx in lv.blocks[b].first ..= lv.blocks[b].last {
+				inst := &fn.insts[idx]
+				for op in ([2]M_Operand{inst.a, inst.b}) {
+					if op.kind != .Frame {
+						continue
+					}
+					si := int(op.disp) / 8
+					if acc[si / 64] & (u64(1) << u64(si % 64)) == 0 {
+						vr_push(errs, "slot -%d read at instruction %d before it is written on some path", op.disp, idx)
+					}
+				}
+				if inst.dst.kind == .Frame {
+					si := int(inst.dst.disp) / 8
+					acc[si / 64] |= u64(1) << u64(si % 64)
+				}
+			}
+			for w in 0 ..< words {
+				if out_sets[b * words + w] != acc[w] {
+					out_sets[b * words + w] = acc[w]
+					changed = true
+				}
+			}
+		}
+	}
+}
+
 // vr_check_true_liveness recomputes liveness from the CFG and checks every
 // unit boundary against the allocation (see vr_check_live_set). The allocator's
 // segments are an interval approximation; this is the independent oracle.
@@ -544,6 +653,7 @@ vr_check_linear :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string
 		lv := ra_build_liveness(fn)
 		defer ra_liveness_destroy(&lv)
 		vr_check_boundary_dominance(fn, alloc, &lv, errs)
+		vr_check_slot_defs(fn, &lv, errs)
 	}
 
 	// No live value may sit in a register that an instruction in its range

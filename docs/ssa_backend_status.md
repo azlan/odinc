@@ -1,10 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.43 complete (the diff tool now aligns op sequences and compares
-operand shapes, which shows the all-spilled dump prints virtual registers
-while the linear one prints locations - so cross-allocator shape diffing
-needs the allocator's own vreg->location map; the skeleton layer stays the
-working invariant and still matches). Opt-in via
+Status: M8.45 complete (a definite-assignment verifier for frame slots is
+clean across the IR corpus and the whole compiler build under both call-graph
+rules: every slot read is preceded by a write on every path, so the bad value
+is a wrong value written, not a missing slot write - the remaining concrete
+hypothesis is a permuted word in an aggregate argument temp). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +555,56 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.45 evidence
+
+**A definite-assignment verifier for frame slots** (`vr_check_slot_defs`,
+under `ODINC_SSA_VERIFY`): a forward must-analysis over the CFG checks that
+every read of a slot word is preceded by a write of that word on every path
+- the property liveness alone cannot express.
+
+Results:
+
+| build | result |
+|---|---|
+| `src/ir` corpus (both allocators) | clean |
+| whole compiler, narrow rule | clean |
+| whole compiler, wider rule | clean |
+
+So no slot is read before it is written: the garbage in `[rbp-0x98]` is a
+*wrong value written*, not a missing write - consistent with the earlier
+store log (the entry store writes the incoming argument). The remaining
+concrete hypothesis is that an aggregate argument temp is loaded with
+permuted words before being stored to the outgoing stack area (the skeleton
+diff checks the store offsets, not the sources).
+
+Not fixed.
+
+**State kept**: the slot-definite-assignment verifier, the segment dump, the
+tooling, the bool cast fixes, the call-graph debug dump, the narrow
+call-graph rule and `ODINC_PARSE_WORKERS`.
+
+### M8.44 evidence
+
+New `ODINC_SSA_DUMP_SEGS` (with `ODINC_SSA_DUMP_PROC`) prints, for every MIR
+instruction and vreg operand, the covering segment's range, state and
+location - the join point with the all-spilled dump.
+
+On `ast_asm_register_group` (wider rule) every operand position is covered;
+the only uncovered uses are `Remat` constants (v14/v16/v18, segments ending
+before the use) which is benign by design: the rewrite replaces their uses
+with immediates, and the machine verifier skips Remat segments for the same
+reason. No bank/word anomaly was found either (a 2-word value's two words
+always agree in state and bank).
+
+So the per-position segment chain of the parser suspects is consistent; the
+miscompile is either in a procedure not yet examined or in a detail this
+comparison cannot express (e.g. a boundary move whose source is wrong while
+remaining self-consistent). Not fixed.
+
+**State kept**: the segment dump, the tooling, the bool cast fixes, the
+slot-overlap assertion, the call-graph debug dump, the narrow call-graph
+rule and `ODINC_PARSE_WORKERS`.
 
 ### M8.43 evidence
 
