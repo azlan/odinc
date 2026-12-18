@@ -295,6 +295,24 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 			n += 1
 			continue
 		}
+		if is_ident_start(c) {
+			p := l.pos + 1
+			// Two bytes per iteration: the loop overhead is half the per-byte cost.
+			for p + 1 < text_len && is_ident_continue(text[p]) && is_ident_continue(text[p + 1]) {
+				p += 2
+			}
+			if p < text_len && is_ident_continue(text[p]) {
+				p += 1
+			}
+			word := text[l.pos:p]
+			tok.kind = keyword_kind(word)
+			tok.pos = u32(l.pos)
+			tok.end = u32(p)
+			tok.line = u32(l.line)
+			l.pos = p
+			n += 1
+			continue
+		}
 		scan_token(&l, tok)
 		tok.line = u32(l.line)
 		n += 1
