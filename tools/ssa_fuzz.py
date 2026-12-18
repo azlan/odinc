@@ -37,7 +37,7 @@ def gen_expr(rng, depth=0):
         return f"max({gen_expr(rng, depth + 1)}, {gen_expr(rng, depth + 1)})"
     if kind == 8:
         return f"({gen_expr(rng, depth + 1)} < {gen_expr(rng, depth + 1)} ? {gen_expr(rng, depth + 1)} : {gen_expr(rng, depth + 1)})"
-    return f"({gen_expr(rng, depth + 1)} > 0 ? {gen_expr(rng, depth + 1)} : -{gen_expr(rng, depth + 1)})"
+    return f"({gen_expr(rng, depth + 1)} > 0 ? {gen_expr(rng, depth + 1)} : -({gen_expr(rng, depth + 1)}))"
 
 
 def gen_proc(rng, idx, n):

@@ -1,9 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.18 complete (union/any type switches and assertions with payload
-binding, any boxing, syscalls, #caller_location, array-to-slice and
-multi-pointer slicing, dead loop exits; the inliner's phantom switch bindings
-are worked around). Opt-in via
+Status: M8.19 complete (an SSA procedure may call context-free direct
+procedures, which widened coverage and exposed several latent lowering bugs -
+now fixed: bit-set subset comparisons, aggregate arithmetic rejection,
+builtin calls, pointer conversions, pair zero values and typed temps. The
+inliner's phantom switch bindings are fixed in sema). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -105,7 +106,9 @@ Covered operations (one-word `Int` and `Float` value classes):
   registers as one parallel group, and `#caller_location`;
 - array-to-slice conversions (`[]T{a, b}`, `arr[:]` in conversion form) and
   slicing multi-pointers (`p[lo:hi]` with an unknown length, `p[lo:]` as a
-  pointer).
+  pointer);
+- bit-set comparisons with Odin's semantics: bit equality for `==`/`!=`,
+  subset/superset (`(x &~ y) == 0`) for the orderings, word by word.
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -114,11 +117,14 @@ count is printed with `-show-timings` as
 ## Per-procedure fallback policy
 
 A procedure is emitted by the SSA backend only when it lowers, selects, and
-*every procedure it calls* is also SSA-emittable (greatest fixpoint over the
-call graph, recursion allowed). SSA procedures do not carry a context value,
-so this rule guarantees an SSA caller never calls a direct-emitted callee
-that might use its context. Direct code may call SSA procedures (the SSA side
-ignores the context register).
+*every procedure it calls* is either SSA-emittable or takes no context
+(`has_context == false`; greatest fixpoint over the call graph, recursion
+allowed). SSA procedures do not carry a context value, so this rule
+guarantees an SSA caller never calls a direct-emitted callee that might use
+its context; a context-free direct callee manages its own calls, foreign
+ones included. Direct code may call SSA procedures (the SSA side ignores the
+context register). Foreign procedures themselves are still rejected by
+lowering.
 
 F16 arithmetic, bit-set masking beyond the integer-view forms, type info,
 foreign calls, atomics, append/make/free/new, or-else, `for` over strings,
@@ -531,6 +537,64 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.19 evidence
+
+**Context-free callees.** The call-graph fixpoint now accepts a non-SSA
+callee when `has_context` is false (see the fallback policy above), instead
+of demoting every caller. This is the sound form of the original rule and it
+is what widened the emitted set. bst: 98 -> 112 emitted; self-host: 807 ->
+849. The wider set exposed latent lowering bugs, each fixed in
+`aedc591`:
+
+- bit-set ordering compared the backing words numerically, so `S{.c} >=
+  S{.a, .b}` was true; it now uses Odin's subset semantics (bit equality for
+  `==`/`!=`, `(x &~ y) == 0` for the orderings), word by word.
+- Aggregate operands in arithmetic (array/scalar division in linalg's
+  `vector_normalize`) were lowered as scalar operations on addresses; they
+  now fail lowering and fall back to the direct emitter's element-wise path.
+- Calls to `__builtin$*` procedures were emitted as their zero stub bodies
+  (`c_va_start` made `vsnprintf` read a garbage va_list); they now fall back
+  - the direct emitter expands them inline.
+- Pair zero values were one-word `Const_Int`s, nil/union/pruned-return temps
+  were `^u8` allocas and pointer conversions used `Ext`; they are
+  `Make_Pair`s, typed allocas and `Bitcast`s now, and a sema-retyped local
+  load loads the declared type and reinterprets, so the IR verifier's
+  pointee rule holds.
+- The verifier names types in its messages and dumps the offending function.
+
+**Sema inliner.** `inline_copy_stmt` left a case's `bound_local` at its zero
+value for cases without a binding, so every inlined switch case claimed to
+bind local 0 (the SSA lowering defended against it and the direct emitter
+wrote the tag through it). It is -1 unless the case really binds, with a
+sema test (`39d23f9`).
+
+**Maps, make/append/free/new.** Not lowered. The map operations need the map
+info reference (a fixup like type info) plus calls into the map runtime, and
+`make`/`append`/`free`/`new` are the direct emitter's large inline sequences;
+both remain clean per-procedure fallbacks. The context-free callee rule means
+a future helper call would no longer demote its caller by itself.
+
+Evidence:
+
+- **Differential**: `src/ir` 32 test functions pass with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 56 unit tests
+  and `src/sema` 40 tests (including the new inliner test) pass.
+- **Fuzz**: 300 random scalar programs (seed 42) agree across
+  direct/linear/spill after fixing the generator to stop emitting `--x`
+  (invalid Odin, rejected by every configuration).
+- **Self-host**: the gen1/gen2 chain passes the whole `src/ir` corpus
+  (32/32) as `ODINC_BIN` (16 MB stack, see the known limits).
+- **Coverage**: bst build under `-backend:ssa`: 112 emitted / 332 fell back
+  (M8.18: 98 / 346). Self-host odinc build: 849 emitted / 2704 fell back
+  (M8.18: 807 / 2737), 55502 vregs linear (1552 spilled, 38978 in
+  registers, 207 splits).
+- **Instructions**: unchanged this round (no allocator change): pressure_loop
+  210.0M, fib30 75.39M, call_heavy 180.0M, pressure_straight 156.
+- **Suites**: full default suite: all unit packages green, e2e 676 passed, 1
+  failed - the load-flaky bst timing gate (235 ms under the parallel load).
+  Full e2e under `ODINC_BACKEND=ssa`: 674 passed, 3 failed - only the
+  incremental-daemon tests, intentionally bypassed under SSA.
 
 ### M8.18 evidence
 
@@ -1102,7 +1166,8 @@ existing linear scan.
    reduce IR size on large programs.
 3. More statement/expression lowering: or-else, type info, append/make/free/
    new (their runtime helpers are not SSA-emittable yet), atomics, `for` over
-   strings, indirect calls, `component`.
+   strings, indirect calls, `component`, and the inline-only builtins the
+   direct emitter expands at the call site (e.g. `c_va_start`).
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply.
