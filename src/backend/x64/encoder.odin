@@ -320,6 +320,13 @@ emit_bool_from_flags :: proc(e: ^Emitter, cond: Condition) {
 	append(&e.code, 0x0F, 0xB6, 0xC0)            // movzx eax, al
 }
 
+// Materialize the condition flags into r11, zero-extended to 64 bits. Used
+// where rax already holds a result that must survive.
+emit_bool_from_flags_r11 :: proc(e: ^Emitter, cond: Condition) {
+	append(&e.code, 0x41, 0x0F, 0x90 + u8(cond), 0xC3) // setcc r11b
+	append(&e.code, 0x4D, 0x0F, 0xB6, 0xDB)            // movzx r11, r11b
+}
+
 // call rel32; returns the offset of the 32-bit displacement for patching.
 call_rel32 :: proc(e: ^Emitter) -> int {
 	append(&e.code, 0xE8)

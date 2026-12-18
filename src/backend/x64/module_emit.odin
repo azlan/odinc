@@ -15239,11 +15239,16 @@ emit_overflow_compute :: proc(p: ^Proc_Builder, call: ^checked.Expr, want_flag: 
 	emit_expr(p, call.args[1])
 	mov_r64_r64(e, .RCX, .RAX)
 	pop_reg(p, .RAX)
-	mov_r64_r64(e, .R8, .RAX)
-	mov_r64_r64(e, .R9, .RCX)
-	xor_r32_r32(e, .R11, .R11)
 	bw := types.size_of(tt, call.type) * 8
 	unsigned_mul64 := want_flag && call.or_index == 2 && bw >= 64 && !is_signed_int_kind(tk)
+	// For unsigned 64-bit add/sub the overflow flag is exactly CF, so setb
+	// materializes it without a compare, a branch or the r8/r9/r10 saves.
+	fast_carry := want_flag && bw == 64 && is_int_scalar_kind(tk) && !is_signed_int_kind(tk) && (call.or_index == 0 || call.or_index == 1)
+	if !fast_carry {
+		mov_r64_r64(e, .R8, .RAX)
+		mov_r64_r64(e, .R9, .RCX)
+		xor_r32_r32(e, .R11, .R11)
+	}
 	switch call.or_index {
 	case 0: add_r64_r64(e, .RAX, .RCX)
 	case 1: sub_r64_r64(e, .RAX, .RCX)
@@ -15253,6 +15258,11 @@ emit_overflow_compute :: proc(p: ^Proc_Builder, call: ^checked.Expr, want_flag: 
 		} else {
 			imul_r64_r64(e, .RAX, .RCX)
 		}
+	}
+	if fast_carry {
+		// CF holds the carry/borrow of the add/sub just emitted.
+		emit_bool_from_flags_r11(e, .B)
+		return
 	}
 	mov_r64_r64(e, .R10, .RAX)
 	if want_flag {
@@ -16353,15 +16363,16 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		// pre-call evaluation and no address temps: the results are stored
 		// straight into the local after the call. Union boxing still needs
 		// the result buffer, so it keeps the general path.
-		direct := false
-		if is_multi {
+		direct := true
+		for lhs in stmt.lhs_list {
+			if lhs.kind != .Local {
+				direct = false
+				break
+			}
+		}
+		if direct && is_multi {
 			call := stmt.exprs[0]
-			direct = true
 			for lhs, i in stmt.lhs_list {
-				if lhs.kind != .Local {
-					direct = false
-					break
-				}
 				ret_type := call_return_type_at(p, call, i)
 				if ret_type != lhs.type && types.kind_of(tt, lhs.type) == .Union {
 					direct = false
@@ -16385,22 +16396,34 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		}
 		if is_multi {
 			call := stmt.exprs[0]
-			res_off := emit_multi_call_or_assert(p, call)
-			if stmt.or_err_index >= 0 || stmt.or_action != 0 { emit_multi_or_return_check(p, call, res_off, stmt.or_err_index, stmt.or_action, stmt.or_label) }
-			cursor := 0
-			for i in 0 ..< len(stmt.lhs_list) {
-				ret_type := call_return_type_at(p, call, i)
-				src_off := return_slot_offset(tt, ret_type, &cursor)
-				target_type := stmt.lhs_list[i].type
-				if ret_type != target_type && types.kind_of(tt, target_type) == .Union {
-					emit_box_union_value(p, ret_type, target_type, res_off - src_off)
-				} else {
-					emit_load_value_from_rbp(p, target_type, -i32(res_off) + i32(src_off))
-				}
-				if direct {
-					emit_store_value_at_rbp(p, target_type, local_disp_of(p, stmt.lhs_list[i].local))
-				} else {
-					emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
+			// A multi-return overflow intrinsic assigned to two plain locals
+			// needs no result buffer at all: compute leaves the value in
+			// rax(:rdx) and the overflow flag in r11.
+			if direct && call.kind == .Overflow_Op && n == 2 &&
+			   stmt.or_err_index < 0 && stmt.or_action == 0 &&
+			   stmt.lhs_list[0].type == call.type && stmt.lhs_list[1].type == types.BOOL {
+				emit_overflow_compute(p, call, true)
+				emit_store_value_at_rbp(p, stmt.lhs_list[0].type, local_disp_of(p, stmt.lhs_list[0].local))
+				mov_r64_r64(e, .RAX, .R11)
+				emit_store_value_at_rbp(p, stmt.lhs_list[1].type, local_disp_of(p, stmt.lhs_list[1].local))
+			} else {
+				res_off := emit_multi_call_or_assert(p, call)
+				if stmt.or_err_index >= 0 || stmt.or_action != 0 { emit_multi_or_return_check(p, call, res_off, stmt.or_err_index, stmt.or_action, stmt.or_label) }
+				cursor := 0
+				for i in 0 ..< len(stmt.lhs_list) {
+					ret_type := call_return_type_at(p, call, i)
+					src_off := return_slot_offset(tt, ret_type, &cursor)
+					target_type := stmt.lhs_list[i].type
+					if ret_type != target_type && types.kind_of(tt, target_type) == .Union {
+						emit_box_union_value(p, ret_type, target_type, res_off - src_off)
+					} else {
+						emit_load_value_from_rbp(p, target_type, -i32(res_off) + i32(src_off))
+					}
+					if direct {
+						emit_store_value_at_rbp(p, target_type, local_disp_of(p, stmt.lhs_list[i].local))
+					} else {
+						emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
+					}
 				}
 			}
 		} else {
