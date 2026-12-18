@@ -437,6 +437,11 @@ Load_Context :: struct {
 	pruner:   Package_Pruner,
 	fingerprint: Fingerprint,
 	do_fingerprint: bool,
+	// sym_cache memoizes symbol_lookup during the rewrite walk: names repeat
+	// heavily per file and the map probe is far more expensive than a
+	// direct-mapped compare. Entries are keyed by (package, file) so a stale
+	// entry can never be returned across files.
+	sym_cache: [1024]Sym_Cache,
 	needs_runtime: bool,
 	ok:         bool,
 }
@@ -2347,6 +2352,46 @@ symbol_lookup :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: st
 }
 
 @(private)
+Sym_Cache :: struct {
+	name:    string,
+	mangled: string,
+	pkg:     i32,
+	file:    i32,
+	ok:      bool,
+	valid:   bool,
+}
+
+@(private)
+sym_cache_index :: #force_inline proc(name: string) -> int #no_bounds_check {
+	n := len(name)
+	h := u32(n) * 2654435761
+	if n == 0 {
+		return int(h & 1023)
+	}
+	h ~= u32(name[0]) * 2246822519
+	h ~= u32(name[n-1]) * 3266489917
+	h = h ~ (h >> 15)
+	return int(h & 1023)
+}
+
+// symbol_lookup_cached is symbol_lookup with a direct-mapped memo. The
+// symbol tables are stable while rewriting, so a hit for the same
+// (package, file, name) is exact; a miss falls back to the real lookup.
+@(private)
+symbol_lookup_cached :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (string, bool) #no_bounds_check {
+	if name == "_" {
+		return "", false
+	}
+	e := &ctx.sym_cache[sym_cache_index(name)]
+	if e.valid && e.pkg == i32(pkg_index) && e.file == i32(ctx.rewrite_file_idx) && e.name == name {
+		return e.mangled, e.ok
+	}
+	v, ok := symbol_lookup(ctx, pkg_index, name)
+	e^ = Sym_Cache{name = name, mangled = v, pkg = i32(pkg_index), file = i32(ctx.rewrite_file_idx), ok = ok, valid = true}
+	return v, ok
+}
+
+@(private)
 register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) #no_bounds_check {
 	if orig == "" {
 		return
@@ -2759,7 +2804,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 		}
 		for &cstr_sd in sd.poly_constraints {
 			if cstr_sd != "" {
-				if mangled_sd, ok_sd := symbol_lookup(ctx, pkg_index, cstr_sd); ok_sd {
+				if mangled_sd, ok_sd := symbol_lookup_cached(ctx, pkg_index, cstr_sd); ok_sd {
 					cstr_sd = mangled_sd
 				}
 			}
@@ -2877,7 +2922,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 
 	#partial switch e.kind {
 	case .Ident:
-		if mangled, ok := symbol_lookup(ctx, pkg_index, e.name); ok {
+		if mangled, ok := symbol_lookup_cached(ctx, pkg_index, e.name); ok {
 			e.name = mangled
 		}
 
@@ -2938,7 +2983,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 				ctx.ok = false
 			}
 		} else {
-			if mangled, ok := symbol_lookup(ctx, pkg_index, e.name); ok {
+			if mangled, ok := symbol_lookup_cached(ctx, pkg_index, e.name); ok {
 				e.name = mangled
 			}
 		}
@@ -2974,12 +3019,12 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 		te.pkg = ""
 	}
 	if te.array_len_name != "" && te.array_len_name != "?" && !strings.has_prefix(te.array_len_name, "$") {
-		if mangled, ok := symbol_lookup(ctx, pkg_index, te.array_len_name); ok {
+		if mangled, ok := symbol_lookup_cached(ctx, pkg_index, te.array_len_name); ok {
 			te.array_len_name = mangled
 		}
 	}
 	if te.bitset_underlying != "" && !strings.has_prefix(te.bitset_underlying, "__builtin$") && !strings.has_prefix(te.bitset_underlying, "$") {
-		if mangled, ok := symbol_lookup(ctx, pkg_index, te.bitset_underlying); ok {
+		if mangled, ok := symbol_lookup_cached(ctx, pkg_index, te.bitset_underlying); ok {
 			te.bitset_underlying = mangled
 		}
 	}
@@ -3005,7 +3050,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 				// misparsed as a type; leave for the checker to resolve.
 			}
 		} else {
-			if mangled, ok := symbol_lookup(ctx, pkg_index, te.name); ok {
+			if mangled, ok := symbol_lookup_cached(ctx, pkg_index, te.name); ok {
 				te.name = mangled
 			}
 		}
@@ -3019,7 +3064,7 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 		for key_depth_rw in 0 ..< 6 {
 			if key_te_rw == nil { break }
 			if key_te_rw.kind == .Named && key_te_rw.pkg == "" {
-				if mangled_rw, ok_rw := symbol_lookup(ctx, pkg_index, key_te_rw.name); ok_rw {
+				if mangled_rw, ok_rw := symbol_lookup_cached(ctx, pkg_index, key_te_rw.name); ok_rw {
 					key_te_rw.name = mangled_rw
 				}
 				break

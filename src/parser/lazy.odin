@@ -98,6 +98,14 @@ lazy_release_all :: proc() {
 	clear(&lazy_files)
 }
 
+// UNSAFE_KINDS carry parse-time side effects outside the body (nested
+// declaration hoisting, branch selection, directive state) or state that the
+// deferred parse could not reproduce.
+@(private)
+UNSAFE_KINDS := bit_set[lexer.Token_Kind]{
+	.Colon_Colon, .Kw_Proc, .Kw_When, .Kw_Struct, .Kw_Enum, .Kw_Union, .Kw_Distinct, .Kw_Using, .Hash, .At,
+}
+
 // lazy_body_span returns the index of the closing brace matching the opening
 // brace at open_index and whether the body is safe to defer. Braces are
 // balanced in the token stream (braces inside strings and comments belong to
@@ -105,24 +113,28 @@ lazy_release_all :: proc() {
 lazy_body_span :: proc(file: ^source.File, tokens: []lexer.Token, open_index: int) -> (close_index: int, safe: bool) {
 	depth := 0
 	for i in open_index ..< len(tokens) {
-		tok := tokens[i]
-		#partial switch tok.kind {
-		case .LBrace:
+		kind := tokens[i].kind
+		if kind == .LBrace {
 			depth += 1
-		case .RBrace:
+			continue
+		}
+		if kind == .RBrace {
 			depth -= 1
 			if depth == 0 {
 				return i, true
 			}
-		case .Colon_Colon, .Kw_Proc, .Kw_When, .Kw_Struct, .Kw_Enum, .Kw_Union, .Kw_Distinct, .Kw_Using, .Hash, .At:
-			// Parse-time side effects outside the body (nested declaration
-			// hoisting, branch selection, directive state) or state that the
-			// deferred parse could not reproduce.
+			continue
+		}
+		if kind in UNSAFE_KINDS {
 			return 0, false
-		case .Ident:
-			nm := text_of(file, tok)
-			if nm == "foreign" || nm == "import" {
-				return 0, false
+		}
+		if kind == .Ident {
+			ln := int(tokens[i].end) - int(tokens[i].pos)
+			if ln == 7 || ln == 6 {
+				nm := text_of(file, tokens[i])
+				if nm == "foreign" || nm == "import" {
+					return 0, false
+				}
 			}
 		}
 	}
