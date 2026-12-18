@@ -2885,20 +2885,34 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			return Const_Value{type = itype_ce, int_value = wrap_int_value(env.tt, itype_ce, u64(iv))}, true
 		}
 		{
-			dbuf := make([]u8, 1 + len(e.name))
-			dbuf[0] = '$'
-			copy(dbuf[1:], e.name)
-			iv2, at_ce2, iv2_ok := types.lookup_int_subst_value_type(env.tt, string(dbuf))
-			itype_ce2 := types.INT
-			if at_ce2 != types.INVALID {
-				itype_ce2 = at_ce2
-			}
-			delete(dbuf)
-			if iv2_ok {
-				if itype_ce2 == types.BOOL {
-					return Const_Value{type = types.BOOL, bool_value = iv2 != 0, int_value = u64(iv2)}, true
+			// Probe "$name" as well, without a heap allocation for ordinary
+			// names (the stack is often empty, in which case skip entirely).
+			if len(env.tt.int_subst_names) > 0 {
+				stack_buf: [128]u8
+				heap_buf: []u8
+				dbuf: []u8
+				if len(e.name) < len(stack_buf) {
+					dbuf = stack_buf[:1 + len(e.name)]
+				} else {
+					heap_buf = make([]u8, 1 + len(e.name))
+					dbuf = heap_buf
 				}
-				return Const_Value{type = itype_ce2, int_value = wrap_int_value(env.tt, itype_ce2, u64(iv2))}, true
+				dbuf[0] = '$'
+				copy(dbuf[1:], e.name)
+				iv2, at_ce2, iv2_ok := types.lookup_int_subst_value_type(env.tt, string(dbuf))
+				itype_ce2 := types.INT
+				if at_ce2 != types.INVALID {
+					itype_ce2 = at_ce2
+				}
+				if heap_buf != nil {
+					delete(heap_buf)
+				}
+				if iv2_ok {
+					if itype_ce2 == types.BOOL {
+						return Const_Value{type = types.BOOL, bool_value = iv2 != 0, int_value = u64(iv2)}, true
+					}
+					return Const_Value{type = itype_ce2, int_value = wrap_int_value(env.tt, itype_ce2, u64(iv2))}, true
+				}
 			}
 		}
 		if sid_ce, sid_ce_ok := types.lookup_subst(env.tt, e.name); sid_ce_ok {
