@@ -1012,30 +1012,77 @@ scan_rune_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 
 @(private)
 scan_string_token :: proc(t: ^Lexer, token: ^Token, quote: rune) #no_bounds_check {
-	if quote == '"' {
-		// Python-style triple-quoted string literal `"""..."""`.
-		if t.curr_rune == '"' && peek_byte(t, 0) == '"' {
-			advance_to_next_rune(t) // consume the second opening `"`
-			advance_to_next_rune(t) // consume the third opening `"`
-			for {
-				r := t.curr_rune
-				if r < 0 {
-					tokenizer_err(t, "Triple-quote multi-line string literal not terminated")
-					break
-				}
-				advance_to_next_rune(t)
-				if r == quote && t.curr_rune == '"' && peek_byte(t, 0) == '"' {
-					advance_to_next_rune(t) // consume the second closing `"`
-					advance_to_next_rune(t) // consume the third closing `"`
-					break
-				}
-				if r == '\\' {
-					scan_escape(t)
-				}
+	// Python-style triple-quoted string literal: an opening quote repeated
+	// three times. Consumed here so the body scan and the rune machine below
+	// only deal with the body.
+	triple := false
+	if t.curr_rune == quote && peek_byte(t, 0) == u8(quote) {
+		triple = true
+		advance_to_next_rune(t) // consume the second opening quote
+		advance_to_next_rune(t) // consume the third opening quote
+	}
+
+	// Fast path: plain ASCII body bytes are consumed in a byte loop. The rune
+	// machine below would otherwise pay one non-inlined advance_to_next_rune
+	// call per byte. The loop stops at the first byte that needs the machine
+	// (quote, escape, newline in a " string, NUL, non-ASCII, EOF) and syncs the
+	// tokenizer state exactly as if the machine had walked the consumed bytes.
+	if t.curr_rune >= 0 && t.curr_rune < 0x80 {
+		text := t.file.text
+		n := t.end
+		i := t.curr
+		line_count := t.line_count
+		for i < n {
+			b := text[i]
+			if b == u8(quote) || b == 0 || b >= 0x80 {
+				break
 			}
-			finish_token(t, token)
-			return
+			if b == '\\' && quote == '"' {
+				break
+			}
+			if b == '\n' {
+				if quote == '"' && !triple {
+					break
+				}
+				line_count = line_count + 1
+			}
+			i = i + 1
 		}
+		t.line_count = line_count
+		if i >= n {
+			t.curr = n
+			t.read_curr = n
+			t.curr_rune = RUNE_EOF
+		} else if text[i] >= 0x80 || text[i] == 0 {
+			// Let advance_to_next_rune_slow decode (and validate) this byte.
+			t.curr = i
+			t.read_curr = i
+			t.curr_rune = RUNE_INVALID
+		} else {
+			t.curr = i
+			t.read_curr = i + 1
+			t.curr_rune = rune(text[i])
+		}
+	}
+
+	if triple {
+		for {
+			r := t.curr_rune
+			if r < 0 {
+				tokenizer_err(t, "Triple-quote multi-line string literal not terminated")
+				break
+			}
+			advance_to_next_rune(t)
+			if r == quote && t.curr_rune == quote && peek_byte(t, 0) == u8(quote) {
+				advance_to_next_rune(t) // consume the second closing quote
+				advance_to_next_rune(t) // consume the third closing quote
+				break
+			}
+			if r == '\\' && quote == '"' {
+				scan_escape(t)
+			}
+		}
+	} else if quote == '"' {
 		for {
 			r := t.curr_rune
 			if r == '\n' || r < 0 {
@@ -1051,25 +1098,6 @@ scan_string_token :: proc(t: ^Lexer, token: ^Token, quote: rune) #no_bounds_chec
 			}
 		}
 	} else {
-		if t.curr_rune == '`' && peek_byte(t, 0) == '`' {
-			advance_to_next_rune(t) // consume the second opening ```
-			advance_to_next_rune(t) // consume the third opening ```
-			for {
-				r := t.curr_rune
-				if r < 0 {
-					tokenizer_err(t, "Triple-quote multi-line string literal not terminated")
-					break
-				}
-				advance_to_next_rune(t)
-				if r == quote && t.curr_rune == '`' && peek_byte(t, 0) == '`' {
-					advance_to_next_rune(t) // consume the second closing ```
-					advance_to_next_rune(t) // consume the third closing ```
-					break
-				}
-			}
-			finish_token(t, token)
-			return
-		}
 		for {
 			r := t.curr_rune
 			if r < 0 {
