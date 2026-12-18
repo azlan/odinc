@@ -169,7 +169,8 @@ resolve_foreign_lib :: proc(spec: string) -> string {
 	if strings.has_prefix(spec, "system:") {
 		name := spec[7:]
 		if !strings.contains(name, "/") && !strings.contains(name, ".so") {
-			return ""
+			// system:X -> libX.so (e.g. system:X11 -> libX11.so)
+			return fmt.aprintf("lib%s.so", name)
 		}
 	}
 	return spec

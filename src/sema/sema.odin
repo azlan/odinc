@@ -32703,16 +32703,6 @@ types.add_alias(&program.types, cd.name, tid)
 			diag.add(diags, pos, "foreign procedures with multiple return values are not supported yet")
 			valid = false
 		}
-		if apd.is_foreign && len(cp.returns) == 1 && cp.returns[0].type == types.BOOL {
-			pos := apd.pos
-			if apd.return_type != nil {
-				pos = apd.return_type.pos
-			} else if len(apd.returns) > 0 {
-				pos = apd.returns[0].name_pos
-			}
-			diag.add(diags, pos, "foreign procedures returning 'bool' are not supported yet")
-			valid = false
-		}
 
 		if apd.name == "main" {
 			if apd.is_foreign {
