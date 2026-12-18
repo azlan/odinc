@@ -7790,9 +7790,21 @@ rec :: proc(n: int) -> (int, int) {
 	x, y := rec(n - 1)
 	return y, x + y
 }
+count_digits :: #force_inline proc(s: string) -> (int, bool) {
+	n := 0
+	for ch in s {
+		if ch < '0' || ch > '9' { return n, false }
+		n += 1
+	}
+	return n, true
+}
 main :: proc() -> int {
 	a, b := pair(2)
 	if a != 20 || !b { return 1 }
+	cd_n, cd_ok := count_digits("123")
+	if cd_n != 3 || !cd_ok { return 6 }
+	cd_m, cd_ok2 := count_digits("12a")
+	if cd_m != 2 || cd_ok2 { return 7 }
 	c, d := pair(9)
 	if c != -1 || d { return 2 }
 	e, f := named(true)

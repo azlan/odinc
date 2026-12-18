@@ -515,21 +515,18 @@ inline_copy_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt, remap: []int, ret_
 	st.nodes_left -= 1
 	ns := new_stmt(st.c, s.kind, s.pos)
 	ns.no_bounds_check = s.no_bounds_check
+	ns.no_defer_scope = s.no_defer_scope
 	ns.assign_op = s.assign_op
 	ns.iter_ref = s.iter_ref
 	ns.key_ref = s.key_ref
 	ns.is_type_switch = s.is_type_switch
 	ns.or_err_index = s.or_err_index
 	ns.or_label = s.or_label
-	if s.local >= 0 {
-		ns.local = remap[s.local]
-	}
-	if s.key_local >= 0 {
-		ns.key_local = remap[s.key_local]
-	}
-	if s.value_local >= 0 {
-		ns.value_local = remap[s.value_local]
-	}
+	// Absent locals are -1, not 0: leaving the zero value would make the
+	// backend treat local 0 as a real loop/key/value binding.
+	ns.local = s.local >= 0 ? remap[s.local] : -1
+	ns.key_local = s.key_local >= 0 ? remap[s.key_local] : -1
+	ns.value_local = s.value_local >= 0 ? remap[s.value_local] : -1
 	ns.lhs = inline_copy_expr(st, s.lhs, remap)
 	ns.expr = inline_copy_expr(st, s.expr, remap)
 	ns.cond = inline_copy_expr(st, s.cond, remap)
