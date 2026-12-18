@@ -1820,11 +1820,9 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 		}
 		if !has_nl {
 			if quote_td == '`' {
-				out_td2 := make([dynamic]u8, 0, len(body_td))
-				for bi2_td in 0 ..< len(body_td) {
-					append(&out_td2, body_td[bi2_td])
-				}
-				return out_td2[:], true
+				out_td2 := make([]u8, len(body_td))
+				copy(out_td2, body_td)
+				return out_td2, true
 			}
 			raw = body_td
 		} else {
@@ -1839,20 +1837,22 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 		}
 	} else if int(tok.pos) < len(file.text) && file.text[tok.pos] == '`' {
 		raw = file.text[tok.pos + 1:tok.end - 1]
-		out := make([dynamic]u8, 0, len(raw))
-		for bi in 0 ..< len(raw) {
-			append(&out, raw[bi])
-		}
-		return out[:], true
+		out := make([]u8, len(raw))
+		copy(out, raw)
+		return out, true
 	} else {
 		raw = file.text[tok.pos + 1:tok.end - 1]
 	}
-	out := make([dynamic]u8, 0, len(raw))
+	// Decode into one presized buffer: an append per byte costs an order of
+	// magnitude more than a store (escapes never expand past the raw length).
+	out := make([]u8, len(raw))
+	oi := 0
 	i := 0
 	for i < len(raw) {
 		c := raw[i]
 		if c != '\\' {
-			append(&out, c)
+			out[oi] = c
+			oi += 1
 			i += 1
 			continue
 		}
@@ -1865,17 +1865,17 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 		e := raw[i]
 		i += 1
 		switch e {
-		case 'n':  append(&out, '\n')
-		case 'r':  append(&out, '\r')
-		case 't':  append(&out, '\t')
-		case '\\': append(&out, '\\')
-		case '"': append(&out, '"')
-		case '\'': append(&out, '\'')
-		case 'a':  append(&out, 7)
-		case 'b':  append(&out, 8)
-		case 'f':  append(&out, 12)
-		case 'v':  append(&out, 11)
-		case 'e':  append(&out, 27)
+		case 'n':  out[oi] = '\n'; oi += 1
+		case 'r':  out[oi] = '\r'; oi += 1
+		case 't':  out[oi] = '\t'; oi += 1
+		case '\\': out[oi] = '\\'; oi += 1
+		case '"': out[oi] = '"'; oi += 1
+		case '\'': out[oi] = '\''; oi += 1
+		case 'a':  out[oi] = 7; oi += 1
+		case 'b':  out[oi] = 8; oi += 1
+		case 'f':  out[oi] = 12; oi += 1
+		case 'v':  out[oi] = 11; oi += 1
+		case 'e':  out[oi] = 27; oi += 1
 		case '0', '1', '2', '3', '4', '5', '6', '7':
 			ov: u32 = u32(e - '0')
 			for d in 0 ..< 2 {
@@ -1886,7 +1886,8 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 					break
 				}
 			}
-			append(&out, u8(ov))
+			out[oi] = u8(ov)
+			oi += 1
 		case 'x':
 			if i + 1 >= len(raw) {
 				fail(p, tok, "incomplete hex escape sequence")
@@ -1900,7 +1901,8 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 				delete(out)
 				return nil, false
 			}
-			append(&out, u8((hi << 4) | lo))
+			out[oi] = u8((hi << 4) | lo)
+			oi += 1
 			i += 2
 		case 'u', 'U':
 			ndigits := 4 if e == 'u' else 8
@@ -1923,13 +1925,19 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 			}
 			i += ndigits
 			if cp < 0x80 {
-				append(&out, u8(cp))
+				out[oi] = u8(cp); oi += 1
 			} else if cp < 0x800 {
-				append(&out, u8(0xC0 | (cp >> 6)), u8(0x80 | (cp & 0x3F)))
+				out[oi] = u8(0xC0 | (cp >> 6)); oi += 1
+				out[oi] = u8(0x80 | (cp & 0x3F)); oi += 1
 			} else if cp < 0x10000 {
-				append(&out, u8(0xE0 | (cp >> 12)), u8(0x80 | ((cp >> 6) & 0x3F)), u8(0x80 | (cp & 0x3F)))
+				out[oi] = u8(0xE0 | (cp >> 12)); oi += 1
+				out[oi] = u8(0x80 | ((cp >> 6) & 0x3F)); oi += 1
+				out[oi] = u8(0x80 | (cp & 0x3F)); oi += 1
 			} else {
-				append(&out, u8(0xF0 | (cp >> 18)), u8(0x80 | ((cp >> 12) & 0x3F)), u8(0x80 | ((cp >> 6) & 0x3F)), u8(0x80 | (cp & 0x3F)))
+				out[oi] = u8(0xF0 | (cp >> 18)); oi += 1
+				out[oi] = u8(0x80 | ((cp >> 12) & 0x3F)); oi += 1
+				out[oi] = u8(0x80 | ((cp >> 6) & 0x3F)); oi += 1
+				out[oi] = u8(0x80 | (cp & 0x3F)); oi += 1
 			}
 		case:
 			fail(p, tok, "unsupported escape sequence '\\%c'", rune(e))
@@ -1937,7 +1945,7 @@ decode_string_literal :: proc(p: ^Parser, file: ^source.File, tok: lexer.Token) 
 			return nil, false
 		}
 	}
-	return out[:], true
+	return out[:oi], true
 }
 
 @(private)
@@ -4634,6 +4642,30 @@ rewrite_stmts_ref_name :: proc(stmts: []^ast.Stmt, from_name, to_name: string, s
 }
 
 @(private)
+nested_mangled_name :: proc(orig: string, counter: int) -> string {
+	// Same text as fmt.aprintf("%s$nested%d", orig, counter) without fmt's
+	// runtime format parsing: this runs once per nested declaration.
+	digits := 1
+	v := counter
+	for v >= 10 {
+		v /= 10
+		digits += 1
+	}
+	suffix :: "$nested"
+	buf := make([]u8, len(orig) + len(suffix) + digits)
+	copy(buf, orig)
+	copy(buf[len(orig):], suffix)
+	i := len(buf)
+	v = counter
+	for _ in 0 ..< digits {
+		i -= 1
+		buf[i] = u8('0' + v % 10)
+		v /= 10
+	}
+	return string(buf)
+}
+
+@(private)
 mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs: int) {
 	// Nothing to mangle (and no nested-proc aliases to hoist) when parsing the
 	// body introduced no nested declarations at all: skip the whole walk.
@@ -4835,7 +4867,7 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 		mangled := reuse_mangled
 		if mangled == "" {
 			p.nested_counter += 1
-			mangled = fmt.aprintf("%s$nested%d", orig, p.nested_counter)
+			mangled = nested_mangled_name(orig, p.nested_counter)
 			set_decl_name(p, mk.kind, mk.idx, mangled)
 			append(&processed, Processed_Entry{scope_key = mk.scope_key, orig = orig, mangled = mangled})
 			// Body references: scope subtree (or whole body for root scope).
