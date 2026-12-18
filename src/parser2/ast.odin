@@ -197,7 +197,7 @@ Slice_Repr :: struct {
 
 // single_list hands back a one-element child list without going through the
 // Node_List growable bookkeeping.
-single_list :: proc(f: ^File, n: ^Node) -> []^Node {
+single_list :: #force_inline proc(f: ^File, n: ^Node) -> []^Node {
 	data := ([^]^Node)(list_arena_alloc(&f.list_arena, size_of(^Node)))
 	data[0] = n
 	return transmute([]^Node)Slice_Repr{data = data, len = 1}
@@ -313,7 +313,7 @@ alloc_node :: #force_inline proc(f: ^File) -> ^Node #no_bounds_check {
 	return n
 }
 
-new_node :: proc(f: ^File, kind: Node_Kind, begin: u32) -> ^Node {
+new_node :: #force_inline proc(f: ^File, kind: Node_Kind, begin: u32) -> ^Node {
 	n := alloc_node(f)
 	n.kind = kind
 	n.begin = begin

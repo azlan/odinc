@@ -134,7 +134,7 @@ next_token0 :: #force_inline proc(p: ^Parser) -> bool #no_bounds_check {
 // expressions go to the cold loop below, which mirrors one level of the
 // original recursive advance_token (updating prev_index exactly like the
 // recursive call did).
-advance_token :: proc(p: ^Parser) -> int #no_bounds_check {
+advance_token :: #force_inline proc(p: ^Parser) -> int #no_bounds_check {
 	prev := p.curr_index
 	p.prev_index = prev
 
@@ -318,7 +318,7 @@ expect_token_after :: proc(p: ^Parser, kind: Kind, msg: string) -> Token {
 	return curr
 }
 
-allow_token :: proc(p: ^Parser, kind: Kind) -> bool {
+allow_token :: #force_inline proc(p: ^Parser, kind: Kind) -> bool {
 	if p.curr_token.kind == kind {
 		advance_token(p)
 		return true
@@ -1577,7 +1577,7 @@ is_ast_range :: proc(expr: ^Node) -> bool {
 	return is_token_range(expr.op)
 }
 
-token_precedence :: proc(p: ^Parser, t: Kind) -> int {
+token_precedence :: #force_inline proc(p: ^Parser, t: Kind) -> int {
 	#partial switch t {
 	case .Token_Question, .Token_if, .Token_when, .Token_or_else:
 		return 1
