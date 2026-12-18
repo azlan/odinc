@@ -205,8 +205,19 @@ Entries live in `<ODINC_CACHE_DIR>/pkgobj/`.
 1. **Helper code.** Helper *references* are cached by canonical type key and
    resolved by the normal finalize passes at replay (map info, map cells,
    hashers). Procedures that emitted the helper code itself inside their range
-   are still rejected (the helper would be duplicated); a per-helper content
-   record is the next step.
+   are still rejected: their text blob contains the helper's already-patched
+   bytes, so a replay would either duplicate it (a different layout than a
+   normal build) or drop it (the map-returns-0 bug).
+   A per-helper content record needs format v6 with *segmented* text: the
+   helper events (canonical type key, offset in the record) interleaved with
+   the text segments. At replay each helper is materialized in place only when
+   it does not exist yet - if it already exists the record must be a miss,
+   because the segment offsets would no longer match a normal build. The
+   helper's identity is its canonical type key closure, not a hash of its
+   patched bytes (those embed sub-helper displacements that depend on layout).
+   Measured before investing: bst rejects no procedure for this reason (its
+   122 rejections are no-text stubs), so the win is limited to programs where
+   a storable procedure is the first user of a helper.
    TLS layout identity is still entry-wide (a canonical name-sorted layout is
    in place, but the reachable TLS global set can still differ).
 2. **Specializations.** Done: records and call fixups use the portable
