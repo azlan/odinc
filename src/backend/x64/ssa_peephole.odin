@@ -23,7 +23,7 @@ import types "../../types"
 @(private)
 m_op_writes_flags :: proc(op: M_Op) -> bool {
 	#partial switch op {
-	case .Cmp, .UCmp, .Test, .Add, .Sub, .IMul, .Div, .Rem, .And, .Or, .Xor, .Shl, .Shr, .Sar, .Neg, .Not, .Call:
+	case .Cmp, .UCmp, .Test, .Add, .Sub, .Adc, .Sbb, .IMul, .Div, .Rem, .And, .Or, .Xor, .Shl, .Shr, .Sar, .Neg, .Not, .Call:
 		return true
 	}
 	return false
@@ -85,12 +85,19 @@ set_fact :: proc(facts: ^[16]Ext_Fact, r: Reg, f: Ext_Fact) {
 @(private)
 ra_peephole_normalize :: proc(fn: ^M_Function, alloc: ^M_Alloc, tt: ^types.Table) {
 	facts: [16]Ext_Fact
-	out := make([dynamic]M_Instr, 0, len(fn.insts))
-	defer delete(fn.insts)
+	old := fn.insts
+	out := make([dynamic]M_Instr, 0, len(old))
+	defer delete(old)
 	for &inst in fn.insts {
 		has_dst := inst.dst.kind == .GP
 		dst_reg := Reg(inst.dst.id)
 		#partial switch inst.op {
+		case .Label:
+			// A label starts a block that other predecessors can jump to:
+			// facts established on the linear path before it do not hold.
+			for &f in facts {
+				f = Ext_Fact{}
+			}
 		case .Mov:
 			if has_dst {
 				if inst.a.kind == .GP {
@@ -161,6 +168,12 @@ ra_peephole_cmp_jcc :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	i := 0
 	for i < len(fn.insts) {
 		inst := &fn.insts[i]
+		if inst.op == .Label {
+			// The flags at a label are not known: another predecessor may
+			// reach it, so the compare that set them is not necessarily the
+			// one that produced the materialized boolean.
+			pending_valid = false
+		}
 		if inst.op == .Cmp && i + 1 < len(fn.insts) && fn.insts[i + 1].op == .Setcc {
 			sc := &fn.insts[i + 1]
 			if sc.dst.kind == .GP {
@@ -190,9 +203,10 @@ ra_peephole_cmp_jcc :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 		}
 		i += 1
 	}
-	out := make([dynamic]M_Instr, 0, len(fn.insts))
-	defer delete(fn.insts)
-	for &inst, k in fn.insts {
+	old := fn.insts
+	out := make([dynamic]M_Instr, 0, len(old))
+	defer delete(old)
+	for &inst, k in old {
 		if remove[k] {
 			continue
 		}
