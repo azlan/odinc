@@ -11627,6 +11627,41 @@ emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind
 }
 
 @(private)
+emit_bitset_compare :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	// Bit set ordering is subset/superset, not numeric compare: `<=` is
+	// (lhs &~ rhs) == {}, `>=` is (rhs &~ lhs) == {}, and the strict forms
+	// additionally require lhs != rhs. Inputs are in RAX (lhs) and RCX (rhs).
+	e := &p.m.e
+	op := expr.binary_op
+	strict := op == .Lt || op == .Gt
+	subset := op == .Lt || op == .Le
+	false_l := new_label(p)
+	done_l := new_label(p)
+	// The strict inequality is checked first: the subset/superset computation
+	// below overwrites RCX.
+	if strict {
+		mov_r64_r64(e, .RDX, .RAX)
+		xor_r64_r64(e, .RDX, .RCX)
+		test_r64_r64(e, .RDX, .RDX)
+		emit_jcc(p, .E, false_l)
+	}
+	if subset {
+		not_r64(e, .RCX)
+		and_r64_r64(e, .RAX, .RCX)
+	} else {
+		not_r64(e, .RAX)
+		and_r64_r64(e, .RAX, .RCX)
+	}
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .NE, false_l)
+	mov_r32_imm32(e, .RAX, 1)
+	emit_jmp(p, done_l)
+	bind_label(p, false_l)
+	xor_r32_r32(e, .RAX, .RAX)
+	bind_label(p, done_l)
+}
+
+@(private)
 emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
 	tt128 := &p.m.program.types
@@ -14494,6 +14529,10 @@ case .Complex_Construct:
 			case .Not_In:
 				unreachable()
 			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+				if left_kind == .Bit_Set && expr.binary_op != .Eq && expr.binary_op != .Ne {
+					emit_bitset_compare(p, expr)
+					break
+				}
 				cmp_r64_r64(e, .RAX, .RCX)
 				cond: Condition
 				#partial switch expr.binary_op {

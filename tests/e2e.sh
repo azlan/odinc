@@ -8254,6 +8254,50 @@ main :: proc() -> int {
 	return int(a.x)
 }'
 
+# Bit set ordering compares by subset/superset, not by the backing bits.
+build_and_run bitset_subset_compare 0 'package main
+
+import "core:os"
+
+F :: enum u64 { a, b, c, d }
+S :: distinct bit_set[F; u64]
+
+main :: proc() {
+	x := S{.c}
+	y := S{.a, .b}
+	z := S{.a, .b, .c}
+	empty := S{}
+	// Subset/superset, not numeric comparison of the backing bits.
+	if x >= y { os.exit(1) }
+	if y >= x { os.exit(2) }
+	if x <= y { os.exit(3) }
+	if !(z >= x) { os.exit(4) }
+	if !(x <= z) { os.exit(5) }
+	if x > z { os.exit(6) }
+	if !(z > x) { os.exit(7) }
+	if x < y { os.exit(8) }
+	if !(empty <= x) { os.exit(9) }
+	if !(x >= empty) { os.exit(10) }
+	if !(empty < x) { os.exit(11) }
+	if !(x > empty) { os.exit(12) }
+	if empty < empty { os.exit(13) }
+	if !(empty <= empty) { os.exit(14) }
+	if x > x { os.exit(15) }
+	if !(x >= x) { os.exit(16) }
+	if !(x <= x) { os.exit(17) }
+	CONST_CHECK()
+}
+
+// Constant-folded comparisons must use the same subset/superset rules.
+CONST_CHECK :: proc() {
+	if (S{.c}) >= (S{.a, .b}) { os.exit(20) }
+	if !((S{.a, .b, .c}) >= (S{.c})) { os.exit(21) }
+	if (S{.c}) <= (S{.a, .b}) { os.exit(22) }
+	if !((S{.c}) <= (S{.a, .b, .c})) { os.exit(23) }
+	if (S{}) < (S{}) { os.exit(24) }
+	if !((S{}) < (S{.a})) { os.exit(25) }
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if "$ODIN_BIN" build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
