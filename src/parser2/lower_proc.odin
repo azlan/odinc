@@ -535,6 +535,28 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		s.expr = alias
 		return s
 
+	case .Asm_Template:
+		// Local asm procedure: hoist like a nested proc literal, leaving
+		// a Var_Decl alias behind (mirrors the production parser).
+		l.helper.nested_counter += 1
+		mangled := fmt.aprintf("__odinc_nested_%d_%s", l.helper.nested_counter, name_node.text)
+		pd := lower_asm_decl(l, name_node, v)
+		pd.name = mangled
+		pd.parent_proc_name = l.cur_proc_name
+		append(&l.helper.nested_procs, pd)
+
+		s := new_stmt_node(l)
+		s.kind = .Var_Decl
+		s.pos = int(name_node.begin)
+		s.name = name_node.text
+		s.name_pos = int(name_node.begin)
+		alias := new_expr_node(l)
+		alias.kind = .Ident
+		alias.name = mangled
+		alias.pos = int(name_node.begin)
+		s.expr = alias
+		return s
+
 	case .Proc_Group:
 		gd := ast.Proc_Group_Decl{
 			name = name_node.text,
