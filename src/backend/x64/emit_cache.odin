@@ -545,6 +545,10 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	}
 	image := finish_module(&m, offsets, nil)
 	dump_sym_map(program, offsets)
+	if image.failed {
+		// Never cache an aborted module: a later replay would reuse it.
+		return image
+	}
 	if pkg_cache != nil {
 		pkg_cache.save_offsets = offsets
 		saved := pkg_emit_cache_save(pkg_cache, &m, capture_ptr)

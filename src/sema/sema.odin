@@ -32976,8 +32976,69 @@ check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: b
 	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts, extra_reach)
 }
 
+// resolve_asm_body_consts records the constants named by an asm template's
+// body text so the emitter can encode them as immediate operands. The body is
+// opaque text, so names are collected lexically; the emitter still gives
+// registers and declared bindings priority over a constant of the same name.
 @(private)
+resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, body: string, pos: int) {
+	if c.const_env == nil || proc_index < 0 || proc_index >= len(c.program.procs) {
+		return
+	}
+	found: [dynamic]checked.Asm_Const
+	defer delete(found)
+	seen := make(map[string]bool, 8)
+	defer delete(seen)
+	i := 0
+	for i < len(body) {
+		ch := body[i]
+		is_start := ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		if !is_start {
+			i += 1
+			continue
+		}
+		j := i + 1
+		for j < len(body) {
+			cj := body[j]
+			if cj == '_' || cj == '$' || (cj >= 'a' && cj <= 'z') || (cj >= 'A' && cj <= 'Z') || (cj >= '0' && cj <= '9') {
+				j += 1
+			} else {
+				break
+			}
+		}
+		tok := body[i:j]
+		i = j
+		if seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		ci := find_const_at(c.const_env, tok, pos)
+		if ci < 0 || !resolve_const(c.const_env, ci) {
+			continue
+		}
+		v := c.const_env.entries[ci].value
+		value: i64
+		kind := types.kind_of(&c.program.types, v.type)
+		if kind == .Bool {
+			value = 1 if v.bool_value else 0
+		} else if types.is_integer(&c.program.types, v.type) || types.is_enum(&c.program.types, v.type) {
+			value = i64(v.int_value)
+		} else {
+			continue
+		}
+		append(&found, checked.Asm_Const{name = strings.clone(tok), value = value})
+	}
+	// Resolving constants may have grown program.procs: re-fetch the entry
+	// instead of keeping a pointer across those appends.
+	p := &c.program.procs[proc_index]
+	for ac in p.asm_consts {
+		delete(ac.name)
+	}
+	clear(&p.asm_consts)
+	append(&p.asm_consts, ..found[:])
+}
 
+@(private)
 check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil) -> (program: checked.Program, ok: bool) #no_bounds_check {
 	saved_active_file := active_ast_file
 	active_ast_file = file
@@ -35927,6 +35988,9 @@ types.add_alias(&program.types, cd.name, tid)
 		resize(&program.types.int_subst_types, saved_ist_len)
 		resize(&program.types.int_subst_values, saved_isv_len)
 		if apd.is_asm {
+			// The body text is opaque to the checker, but constants named in
+			// it are immediate operands at emission.
+			resolve_asm_body_consts(&c, proc_index_of_apd[i], apd.asm_body, apd.pos)
 			all_named := len(c.procedure.returns) > 0
 			for r in c.procedure.returns {
 				if r.name == "" {

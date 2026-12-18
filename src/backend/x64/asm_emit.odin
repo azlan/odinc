@@ -13,6 +13,8 @@ package x64
 // emits UD2 so unsupported code faults loudly instead of silently running the
 // wrong instruction.
 
+import "core:fmt"
+
 import checked "../../checked"
 import types "../../types"
 
@@ -85,6 +87,8 @@ Asm_State :: struct {
 	bindings: [dynamic]Asm_Binding,
 	labels: [dynamic]Asm_Label,
 	fixups: [dynamic]Asm_Fixup,
+	// Compile-time constants named in the body, as immediate operands.
+	consts: []checked.Asm_Const,
 }
 
 // ---------------------------------------------------------------------------
@@ -427,10 +431,30 @@ asm_alu_info :: proc(mnemonic: string) -> (Asm_Alu, bool) {
 	return {}, false
 }
 
+// asm_imm_out_of_range reports an immediate that does not fit the field of
+// the encoding form (already matched by the operand shapes). The module is
+// marked invalid so no binary is produced from the aborted encoding.
+@(private)
+asm_imm_out_of_range :: proc(s: ^Asm_State, mnemonic: string, operand_index, bits: int, imm: i64) {
+	mag := u64(imm)
+	if imm < 0 {
+		mag = u64(0) - mag
+	}
+	nbits := 1
+	for v := mag; v > 1; v >>= 1 {
+		nbits += 1
+	}
+	if imm < 0 {
+		nbits += 1
+	}
+	fmt.eprintfln("error: '%s' operand-%d is a %d-bit immediate value, but the value %d does not fit in the %d-bit immediate this form encodes", mnemonic, operand_index, nbits, imm, bits)
+	s.p.m.asm_error = true
+}
+
 // asm_emit_binop handles the two-operand integer forms shared by mov and the
 // ALU group. `width` is the operand size in bytes.
 @(private)
-asm_emit_alu :: proc(s: ^Asm_State, info: Asm_Alu, dst, src: Asm_Operand) {
+asm_emit_alu :: proc(s: ^Asm_State, mnemonic: string, info: Asm_Alu, dst, src: Asm_Operand) {
 	width := asm_pick_width([]Asm_Operand{dst, src})
 	w8 := u8(0) if width == 1 else u8(1)
 	if dst.kind == .Reg && asm_is_rm(src) {
@@ -442,24 +466,25 @@ asm_emit_alu :: proc(s: ^Asm_State, info: Asm_Alu, dst, src: Asm_Operand) {
 	} else if dst.kind == .Mem && src.kind == .Reg {
 		asm_emit_rm(s, width, u8(src.reg), dst, info.rr + w8)
 	} else if asm_is_rm(dst) && src.kind == .Imm {
-		asm_emit_alu_imm(s, info.ext, dst, src.imm, width, false)
+		asm_emit_alu_imm(s, mnemonic, info.ext, dst, src.imm, width, false)
 	} else {
 		asm_fail(s)
 	}
 }
 
 @(private)
-asm_emit_alu_imm :: proc(s: ^Asm_State, ext: u8, dst: Asm_Operand, imm: i64, width: u8, is_test: bool) {
+asm_emit_alu_imm :: proc(s: ^Asm_State, mnemonic: string, ext: u8, dst: Asm_Operand, imm: i64, width: u8, is_test: bool) {
 	e := s.e
 	if width == 8 && !(imm >= -2147483648 && imm <= 2147483647) {
-		// The immediate forms sign-extend imm32; materialize wide constants.
-		scratch := asm_scratch_reg(s)
-		mov_r64_imm64(e, scratch, u64(imm))
-		if is_test {
-			asm_emit_rm(s, width, u8(scratch), dst, 0x85)
-		} else {
-			asm_emit_rm(s, width, u8(scratch), dst, 0x01 + ext * 8)
-		}
+		// The immediate forms sign-extend imm32: a wider value has no
+		// encoding for this form.
+		asm_imm_out_of_range(s, mnemonic, 1, 32, imm)
+		asm_fail(s)
+		return
+	}
+	if width == 4 && !(imm >= -2147483648 && imm <= 4294967295) {
+		asm_imm_out_of_range(s, mnemonic, 1, 32, imm)
+		asm_fail(s)
 		return
 	}
 	op_imm8 := u8(0x83)
@@ -482,23 +507,6 @@ asm_emit_alu_imm :: proc(s: ^Asm_State, ext: u8, dst: Asm_Operand, imm: i64, wid
 	}
 }
 
-@(private)
-asm_scratch_reg :: proc(s: ^Asm_State) -> Reg {
-	candidates := [4]Reg{.R11, .R10, .RAX, .RCX}
-	for c in candidates {
-		used := false
-		for b in s.bindings {
-			if b.reg == c {
-				used = true
-				break
-			}
-		}
-		if !used {
-			return c
-		}
-	}
-	return .R11
-}
 
 @(private)
 asm_emit_unary :: proc(s: ^Asm_State, ext: u8, op: Asm_Operand) {
@@ -507,12 +515,17 @@ asm_emit_unary :: proc(s: ^Asm_State, ext: u8, op: Asm_Operand) {
 }
 
 @(private)
-asm_emit_shift :: proc(s: ^Asm_State, ext: u8, op: Asm_Operand, count: Asm_Operand) {
+asm_emit_shift :: proc(s: ^Asm_State, mnemonic: string, ext: u8, op: Asm_Operand, count: Asm_Operand) {
 	width := op.width if op.width != 0 else u8(8)
 	rex_op := u8(0xD0) + (1 if width != 1 else 0)
 	rex_op_cl := u8(0xD2) + (1 if width != 1 else 0)
 	rex_op_imm := u8(0xC0) + (1 if width != 1 else 0)
 	if count.kind == .Imm {
+		if !(count.imm >= 0 && count.imm <= 255) {
+			asm_imm_out_of_range(s, mnemonic, 1, 8, count.imm)
+			asm_fail(s)
+			return
+		}
 		if count.imm == 1 {
 			asm_emit_rm(s, width, ext, op, rex_op)
 		} else {
@@ -691,6 +704,11 @@ asm_parse_operand :: proc(s: ^Asm_State, text_in: string) -> Asm_Operand {
 	if v, ok := asm_parse_char(text); ok {
 		return Asm_Operand{kind = .Imm, imm = v}
 	}
+	for ac in s.consts {
+		if ac.name == text {
+			return Asm_Operand{kind = .Imm, imm = ac.value}
+		}
+	}
 	return {}
 }
 
@@ -863,7 +881,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 
 	if info, ok := asm_alu_info(mnemonic); ok {
 		if len(ops) == 2 {
-			asm_emit_alu(s, info, ops[0], ops[1])
+			asm_emit_alu(s, mnemonic, info, ops[0], ops[1])
 		} else {
 			asm_fail(s)
 		}
@@ -948,7 +966,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 			asm_emit_rm(s, width, u8(ops[1].reg), ops[0], 0x84 + (1 if width != 1 else 0))
 		} else if asm_is_rm(ops[0]) && ops[1].kind == .Imm {
 			width := asm_pick_width(ops[:])
-			asm_emit_alu_imm(s, 0, ops[0], ops[1].imm, width, true)
+			asm_emit_alu_imm(s, "test", 0, ops[0], ops[1].imm, width, true)
 		} else {
 			asm_fail(s)
 		}
@@ -1016,7 +1034,7 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		case "shr": ext = 5
 		case "sar": ext = 7
 		}
-		asm_emit_shift(s, ext, ops[0], ops[1])
+		asm_emit_shift(s, mnemonic, ext, ops[0], ops[1])
 	case "push":
 		if len(ops) != 1 { asm_fail(s); return }
 		if ops[0].kind == .Reg {
@@ -1401,9 +1419,9 @@ asm_emit_mov :: proc(s: ^Asm_State, ops: []Asm_Operand) {
 		}
 	} else if dst.kind == .Mem && src.kind == .Imm {
 		if width == 8 && !(src.imm >= -2147483648 && src.imm <= 2147483647) {
-			scratch := asm_scratch_reg(s)
-			mov_r64_imm64(e, scratch, u64(src.imm))
-			asm_emit_rm(s, 8, u8(scratch), dst, 0x89)
+			// mov r/m64, imm32 sign-extends; there is no wider immediate form.
+			asm_imm_out_of_range(s, "mov", 1, 32, src.imm)
+			asm_fail(s)
 			return
 		}
 		asm_emit_rm(s, width, 0, dst, 0xC6 + (1 if width != 1 else 0))
@@ -1702,6 +1720,7 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 		p = p,
 		e = &p.m.e,
 		tt = &p.m.program.types,
+		consts = pd.asm_consts[:],
 	}
 	defer delete(s.bindings)
 	defer delete(s.labels)

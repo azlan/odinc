@@ -130,6 +130,9 @@ Module_Builder :: struct {
 	// Set when a patched reference targets an unplaced procedure: the
 	// emitted module is invalid and must not be used.
 	unplaced_ref: bool,
+	// Set when an asm operand could not be encoded (the reason was already
+	// reported to stderr): the emitted module is invalid.
+	asm_error: bool,
 	// Calls into the middle of another procedure's text, from replayed
 	// records: the target is offsets[owner] + intra.
 	relative_calls: [dynamic]Relative_Call,
@@ -20003,7 +20006,7 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		target := offsets[rc.owner] + rc.intra
 		patch_u32(&m.e, rc.disp_offset, u32(i32(target - (rc.disp_offset + 4))))
 	}
-	if m.unplaced_ref {
+	if m.unplaced_ref || m.asm_error {
 		return Emitted_Module{failed = true}
 	}
 	for fix in m.hasher_value_fixups {

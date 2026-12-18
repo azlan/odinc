@@ -140,6 +140,13 @@ Asm_Map :: struct {
 	view_type: types.ID,
 }
 
+// A compile-time constant usable as an operand in an asm body. The emitter
+// resolves a body name to this value only after registers and bindings.
+Asm_Const :: struct {
+	name: string,
+	value: i64,
+}
+
 Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In_Out_By_Ptr }
 
 Procedure :: struct {
@@ -192,6 +199,8 @@ Procedure :: struct {
 	asm_outs: [dynamic]Asm_Map,
 	// Register names from `#clobber` constraints.
 	asm_clobbers: [dynamic]string,
+	// Constants named by the asm body, resolved to immediates by the emitter.
+	asm_consts: [dynamic]Asm_Const,
 	locals: [dynamic]Local,
 	// Local index -> global index for @static locals in this procedure.
 	static_globals: map[int]int,
@@ -363,6 +372,10 @@ destroy_procedure :: proc(p: ^Procedure) {
 		}
 	}
 	delete(p.default_values)
+	for ac in p.asm_consts {
+		delete(ac.name)
+	}
+	delete(p.asm_consts)
 	delete(p.stmts)
 	p^ = Procedure{}
 }

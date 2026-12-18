@@ -5974,6 +5974,35 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Constants named in an asm body resolve to immediate operands at emission.
+build_and_run asm_const_immediate 42 'package main
+K :: 8
+KNEG :: -1
+KU32 :: u32(5)
+f :: asm(a: u64) -> (r: u64) [a -> r] { add r, K }
+fneg :: asm(a: u64) -> (r: u64) [a -> r] { add r, KNEG }
+fu32 :: asm(a: u64) -> (r: u64) [a -> r] { add r, KU32 }
+main :: proc() -> int {
+	if f(1) != 9 { return 1 }
+	if fneg(1) != 0 { return 2 }
+	if fu32(1) != 6 { return 3 }
+	return 42
+}'
+
+build_and_run asm_const_shift_count 42 'package main
+K :: 3
+f :: asm(a: u64) -> (r: u64) [a -> r] { mov r, a; shr r, K }
+main :: proc() -> int {
+	if f(80) != 10 { return 1 }
+	return 42
+}'
+
+# A constant that does not fit the immediate field is rejected like the oracle.
+expect_reject asm_const_imm32_overflow "does not fit in the 32-bit immediate" 'package main
+KBIG :: u64(0x1_0000_0000)
+f :: asm(a: u64) -> (r: u64) [a -> r] { add r, KBIG }
+main :: proc() { _ = f }'
+
 build_and_run distinct_quaternion_conversion 42 'package main
 Q :: distinct quaternion128
 main :: proc() -> int {

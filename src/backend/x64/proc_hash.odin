@@ -235,6 +235,11 @@ proc_content_hash :: proc(p: ^checked.Procedure) -> Proc_Hash {
 	for c in p.asm_clobbers {
 		hs_str(&h, c)
 	}
+	hs_u64(&h, u64(len(p.asm_consts)))
+	for ac in p.asm_consts {
+		hs_str(&h, ac.name)
+		hs_u64(&h, u64(ac.value))
+	}
 	hs_u64(&h, u64(len(p.locals)))
 	for l in p.locals {
 		hs_bool(&h, l.is_ref)
