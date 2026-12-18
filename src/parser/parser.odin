@@ -4817,18 +4817,61 @@ rewrite_stmt_ref_name :: proc(stmt: ^ast.Stmt, from_name, to_name: string, shado
 	if stmt == nil || shadowed {
 		return
 	}
-	rewrite_type_ref_name(stmt.type_expr, from_name, to_name)
-	rewrite_expr_ref_name(stmt.lhs, from_name, to_name)
+	#partial switch stmt.kind {
+	case .Break, .Continue, .Fallthrough:
+		return
+	case .Expr:
+		if stmt.expr != nil { rewrite_expr_ref_name(stmt.expr, from_name, to_name) }
+		return
+	case .Return:
+		if stmt.expr != nil { rewrite_expr_ref_name(stmt.expr, from_name, to_name) }
+		for ee in stmt.exprs {
+			rewrite_expr_ref_name(ee, from_name, to_name)
+		}
+		return
+	case .Var_Decl:
+		if stmt.type_expr != nil { rewrite_type_ref_name(stmt.type_expr, from_name, to_name) }
+		if stmt.expr != nil { rewrite_expr_ref_name(stmt.expr, from_name, to_name) }
+		for ee in stmt.exprs {
+			rewrite_expr_ref_name(ee, from_name, to_name)
+		}
+		return
+	case .Assign:
+		if stmt.lhs != nil { rewrite_expr_ref_name(stmt.lhs, from_name, to_name) }
+		for le in stmt.lhs_list {
+			rewrite_expr_ref_name(le, from_name, to_name)
+		}
+		if stmt.expr != nil { rewrite_expr_ref_name(stmt.expr, from_name, to_name) }
+		for ee in stmt.exprs {
+			rewrite_expr_ref_name(ee, from_name, to_name)
+		}
+		return
+	case .Using:
+		if stmt.expr != nil { rewrite_expr_ref_name(stmt.expr, from_name, to_name) }
+		return
+	case .Defer, .Block:
+		rewrite_stmts_ref_name(stmt.body, from_name, to_name, shadowed)
+		return
+	case .If:
+		if stmt.cond != nil { rewrite_expr_ref_name(stmt.cond, from_name, to_name) }
+		if stmt.init != nil { rewrite_stmt_ref_name(stmt.init, from_name, to_name) }
+		if stmt.post != nil { rewrite_stmt_ref_name(stmt.post, from_name, to_name) }
+		rewrite_stmts_ref_name(stmt.body, from_name, to_name, shadowed)
+		rewrite_stmts_ref_name(stmt.else_body, from_name, to_name, shadowed)
+		return
+	}
+	if stmt.type_expr != nil { rewrite_type_ref_name(stmt.type_expr, from_name, to_name) }
+	if stmt.lhs != nil { rewrite_expr_ref_name(stmt.lhs, from_name, to_name) }
 	for le in stmt.lhs_list {
 		rewrite_expr_ref_name(le, from_name, to_name)
 	}
-	rewrite_expr_ref_name(stmt.expr, from_name, to_name)
+	if stmt.expr != nil { rewrite_expr_ref_name(stmt.expr, from_name, to_name) }
 	for ee in stmt.exprs {
 		rewrite_expr_ref_name(ee, from_name, to_name)
 	}
-	rewrite_expr_ref_name(stmt.cond, from_name, to_name)
-	rewrite_stmt_ref_name(stmt.init, from_name, to_name)
-	rewrite_stmt_ref_name(stmt.post, from_name, to_name)
+	if stmt.cond != nil { rewrite_expr_ref_name(stmt.cond, from_name, to_name) }
+	if stmt.init != nil { rewrite_stmt_ref_name(stmt.init, from_name, to_name) }
+	if stmt.post != nil { rewrite_stmt_ref_name(stmt.post, from_name, to_name) }
 	body_shadow_rn := shadowed
 	if stmt.kind == .For_Iter {
 		for n in stmt.names {
