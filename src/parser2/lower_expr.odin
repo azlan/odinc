@@ -138,7 +138,7 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		e.right = lower_expr(l, n.b)
 		col := lower_expr(l, n.c)
 		if col != nil {
-			e.args = make([]^ast.Expr, 1)
+			e.args = root_slice(^ast.Expr, l, 1)
 			e.args[0] = col
 		}
 
@@ -198,7 +198,7 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 			type_node.pos = int(n.a.begin if n.a != nil else n.begin)
 			type_node.type_expr = te
 			expr := lower_expr(l, n.b)
-			e.args = make([]^ast.Expr, 2)
+			e.args = root_slice(^ast.Expr, l, 2)
 			e.args[0] = type_node
 			e.args[1] = expr
 		} else {
@@ -212,7 +212,7 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		e.name = "auto_cast"
 		operand := lower_expr(l, n.a)
 		if operand != nil {
-			e.args = make([]^ast.Expr, 1)
+			e.args = root_slice(^ast.Expr, l, 1)
 			e.args[0] = operand
 		}
 
@@ -462,19 +462,22 @@ lower_arrow_call :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	e.kind = .Call
 	e.arrow_call = true
 	e.left = lower_expr(l, selector)
-	args := make([dynamic]^ast.Expr, 0, len(call_node.list) + 1)
-	append(&args, clone_expr(l, lower_expr(l, selector.a)))
+	args := root_slice(^ast.Expr, l, len(call_node.list) + 1)
+	argc := 0
+	args[argc] = clone_expr(l, lower_expr(l, selector.a))
+	argc += 1
 	for a in call_node.list {
 		if a == nil {
 			continue
 		}
 		if a.kind == .Field_Value {
-			append(&args, lower_expr(l, a.b))
+			args[argc] = lower_expr(l, a.b)
 		} else {
-			append(&args, lower_expr(l, a))
+			args[argc] = lower_expr(l, a)
 		}
+		argc += 1
 	}
-	e.args = args[:]
+	e.args = args[:argc]
 	if cl := new_call_loc_node(l); cl != nil {
 		line, col := source.line_index_position(&l.line_index, int(n.begin))
 		cl.file = l.src.path
@@ -495,17 +498,17 @@ clone_expr :: proc(l: ^Lower, e: ^ast.Expr) -> ^ast.Expr {
 	out := new_expr_node(l)
 	out^ = e^
 	if e.args != nil {
-		out.args = make([]^ast.Expr, len(e.args))
+		out.args = root_slice(^ast.Expr, l, len(e.args))
 		for a, i in e.args {
 			out.args[i] = clone_expr(l, a)
 		}
 	}
 	if e.arg_names != nil {
-		out.arg_names = make([]string, len(e.arg_names))
+		out.arg_names = root_slice(string, l, len(e.arg_names))
 		copy(out.arg_names, e.arg_names)
 	}
 	if e.key_exprs != nil {
-		out.key_exprs = make([]^ast.Expr, len(e.key_exprs))
+		out.key_exprs = arena_slice(^ast.Expr, l, len(e.key_exprs))
 		for k, i in e.key_exprs {
 			out.key_exprs[i] = clone_expr(l, k)
 		}
@@ -574,24 +577,36 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 		case:
 		}
 	}
-	args := make([dynamic]^ast.Expr, 0, len(n.list))
-	// arg_names is only materialized once a named argument appears; sema
-	// treats a missing entry as "", so an all-unnamed call keeps it nil.
-	names: [dynamic]string
+	// arg_names is only materialized once a named argument (or an
+	// intrinsic type argument) appears; sema treats a missing entry as
+	// "", so an all-unnamed call keeps it nil. Pre-scan for that trigger
+	// so both slices can be allocated exact-size up front.
+	want_names := false
+	for a, ai in n.list {
+		if a == nil {
+			continue
+		}
+		if a.kind == .Field_Value || (is_intrinsic && ai == 0 && is_type_shaped(a)) {
+			want_names = true
+			break
+		}
+	}
+	args := root_slice(^ast.Expr, l, len(n.list))
+	names: []string
+	if want_names {
+		names = root_slice(string, l, len(n.list))
+	}
+	argc := 0
 	for a, ai in n.list {
 		if a == nil {
 			continue
 		}
 		if a.kind == .Field_Value {
-			append(&args, lower_expr(l, a.b))
-			name := ""
-			if a.a != nil {
-				name = a.a.text
+			args[argc] = lower_expr(l, a.b)
+			if want_names && a.a != nil {
+				names[argc] = a.a.text
 			}
-			if names == nil {
-				names = make([dynamic]string, len(args) - 1)
-			}
-			append(&names, name)
+			argc += 1
 			continue
 		}
 		// Intrinsics take their first argument as a type when it looks like
@@ -602,30 +617,23 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 			type_node.kind = .Int_Literal
 			type_node.pos = int(a.begin)
 			type_node.type_expr = te
-			append(&args, type_node)
-			append(&names, "")
+			args[argc] = type_node
+			argc += 1
 			continue
 		}
-		append(&args, lower_expr(l, a))
-		if names != nil {
-			append(&names, "")
-		}
+		args[argc] = lower_expr(l, a)
+		argc += 1
 	}
-	if names != nil {
-		for len(names) < len(args) {
-			append(&names, "")
-		}
+	e.args = args[:argc]
+	if want_names {
+		e.arg_names = names[:argc]
 	}
-	e.args = args[:]
-	e.arg_names = names[:]
 	return e
 }
 
 // lower_basic_directive_call handles intrinsic directives in call position.
-lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args_in: []^Node) -> ^ast.Expr {
+lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args: []^Node) -> ^ast.Expr {
 	name := callee.text
-	args := make([]^Node, len(args_in))
-	copy(args, args_in)
 
 	switch name {
 	case "assert":
@@ -732,7 +740,7 @@ lower_load_directive :: proc(l: ^Lower, args: []^Node) -> ^ast.Expr {
 			}
 		}
 	}
-	e.args = make([]^ast.Expr, 1)
+	e.args = root_slice(^ast.Expr, l, 1)
 	e.args[0] = path
 	if len(args) > 1 {
 		e.type_expr = lower_type(l, args[1])
@@ -827,9 +835,7 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 	switch n.text {
 	case "file":
 		e.kind = .String_Literal
-		bytes := make([]u8, len(l.src.path))
-		copy(bytes, l.src.path)
-		e.string_bytes = bytes
+		e.string_bytes = root_bytes(l, l.src.path)
 	case "directory":
 		e.kind = .String_Literal
 		last_slash := -1
@@ -842,14 +848,10 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		if last_slash > 0 {
 			dir_str = l.src.path[:last_slash]
 		}
-		bytes := make([]u8, len(dir_str))
-		copy(bytes, dir_str)
-		e.string_bytes = bytes
+		e.string_bytes = root_bytes(l, dir_str)
 	case "procedure":
 		e.kind = .String_Literal
-		bytes := make([]u8, len(l.cur_proc_name))
-		copy(bytes, l.cur_proc_name)
-		e.string_bytes = bytes
+		e.string_bytes = root_bytes(l, l.cur_proc_name)
 	case "line", "column":
 		e.kind = .Int_Literal
 		line, col := source.line_index_position(&l.line_index, int(n.begin))
@@ -882,9 +884,7 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 				text = l.src.text[int(start):int(start)]
 			}
 		}
-		bytes := make([]u8, len(text))
-		copy(bytes, text)
-		e.string_bytes = bytes
+		e.string_bytes = root_bytes(l, text)
 	case:
 		e.kind = .Ident
 		e.name = fmt.aprintf("#%s", n.text)
@@ -905,22 +905,24 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		// `{.A = x, ...}` is array-literal style (production's special path).
 		if len(n.list) > 0 && n.list[0] != nil && n.list[0].kind == .Field_Value && n.list[0].a != nil && n.list[0].a.kind == .Implicit_Selector_Expr {
 			e.kind = .Array_Literal
-			args := make([dynamic]^ast.Expr, 0, len(n.list))
-			keys := make([dynamic]^ast.Expr, 0, len(n.list))
+			args := root_slice(^ast.Expr, l, len(n.list))
+			keys := arena_slice(^ast.Expr, l, len(n.list))
+			argc := 0
 			for elem in n.list {
 				if elem == nil {
 					continue
 				}
 				if elem.kind == .Field_Value {
-					append(&args, lower_expr(l, elem.b))
-					append(&keys, lower_expr(l, elem.a))
+					args[argc] = lower_expr(l, elem.b)
+					keys[argc] = lower_expr(l, elem.a)
 				} else {
-					append(&args, lower_expr(l, elem))
-					append(&keys, nil)
+					args[argc] = lower_expr(l, elem)
+					keys[argc] = nil
 				}
+				argc += 1
 			}
-			e.args = args[:]
-			e.key_exprs = keys[:]
+			e.args = args[:argc]
+			e.key_exprs = keys[:argc]
 			return e
 		}
 		// Untyped { ... }: struct literal when keyed by name, otherwise a set
@@ -937,34 +939,36 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 				has_key = true
 			}
 		}
-		args := make([dynamic]^ast.Expr, 0, len(n.list))
-		names: [dynamic]string
-		keys: [dynamic]^ast.Expr
+		args := root_slice(^ast.Expr, l, len(n.list))
+		names: []string
+		keys: []^ast.Expr
 		if has_name {
-			names = make([dynamic]string, 0, len(n.list))
+			names = root_slice(string, l, len(n.list))
 		}
 		if has_key {
-			keys = make([dynamic]^ast.Expr, 0, len(n.list))
+			keys = arena_slice(^ast.Expr, l, len(n.list))
 		}
+		argc := 0
 		for elem in n.list {
 			if elem == nil {
 				continue
 			}
 			if elem.kind == .Field_Value {
 				if elem.a != nil && elem.a.kind == .Ident {
-					append(&args, lower_expr(l, elem.b))
-					if has_name { append(&names, elem.a.text) }
-					if has_key { append(&keys, nil) }
+					args[argc] = lower_expr(l, elem.b)
+					if has_name { names[argc] = elem.a.text }
+					if has_key { keys[argc] = nil }
 				} else {
-					append(&args, lower_expr(l, elem.b))
-					if has_name { append(&names, "") }
-					if has_key { append(&keys, lower_expr(l, elem.a)) }
+					args[argc] = lower_expr(l, elem.b)
+					if has_name { names[argc] = "" }
+					if has_key { keys[argc] = lower_expr(l, elem.a) }
 				}
 			} else {
-				append(&args, lower_expr(l, elem))
-				if has_name { append(&names, "") }
-				if has_key { append(&keys, nil) }
+				args[argc] = lower_expr(l, elem)
+				if has_name { names[argc] = "" }
+				if has_key { keys[argc] = nil }
 			}
+			argc += 1
 		}
 		if bad := struct_literal_mix_error(n.list); bad != nil {
 			diag.add(l.diags, int(bad.begin), "cannot mix keyed and positional fields in struct literal")
@@ -972,14 +976,12 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		}
 		if has_name || has_key {
 			e.kind = .Struct_Literal
-			e.args = args[:]
-			e.arg_names = names[:]
-			e.key_exprs = keys[:]
+			e.args = args[:argc]
+			if has_name { e.arg_names = names[:argc] }
+			if has_key { e.key_exprs = keys[:argc] }
 		} else {
 			e.kind = .Set_Literal
-			e.args = args[:]
-			delete(names)
-			delete(keys)
+			e.args = args[:argc]
 		}
 		return e
 	}
@@ -1028,7 +1030,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		e.args = args
 		e.key_exprs = keys
 		if has_keys && !force_array {
-			e.arg_names = make([]string, 1)
+			e.arg_names = root_slice(string, l, 1)
 			e.arg_names[0] = "keyed"
 		}
 		return e
@@ -1063,42 +1065,44 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 			has_key = true
 		}
 	}
-	args := make([dynamic]^ast.Expr, 0, len(n.list))
-	names: [dynamic]string
-	keys: [dynamic]^ast.Expr
+	args := root_slice(^ast.Expr, l, len(n.list))
+	names: []string
+	keys: []^ast.Expr
 	if has_name {
-		names = make([dynamic]string, 0, len(n.list))
+		names = root_slice(string, l, len(n.list))
 	}
 	if has_key {
-		keys = make([dynamic]^ast.Expr, 0, len(n.list))
+		keys = arena_slice(^ast.Expr, l, len(n.list))
 	}
+	argc := 0
 	for elem in n.list {
 		if elem == nil {
 			continue
 		}
 		if elem.kind == .Field_Value {
 			if elem.a != nil && elem.a.kind == .Ident {
-				append(&args, lower_expr(l, elem.b))
-				if has_name { append(&names, elem.a.text) }
-				if has_key { append(&keys, nil) }
+				args[argc] = lower_expr(l, elem.b)
+				if has_name { names[argc] = elem.a.text }
+				if has_key { keys[argc] = nil }
 			} else {
-				append(&args, lower_expr(l, elem.b))
-				if has_name { append(&names, "") }
-				if has_key { append(&keys, lower_expr(l, elem.a)) }
+				args[argc] = lower_expr(l, elem.b)
+				if has_name { names[argc] = "" }
+				if has_key { keys[argc] = lower_expr(l, elem.a) }
 			}
 		} else {
-			append(&args, lower_expr(l, elem))
-			if has_name { append(&names, "") }
-			if has_key { append(&keys, nil) }
+			args[argc] = lower_expr(l, elem)
+			if has_name { names[argc] = "" }
+			if has_key { keys[argc] = nil }
 		}
+		argc += 1
 	}
 	if bad := struct_literal_mix_error(n.list); bad != nil {
 		diag.add(l.diags, int(bad.begin), "cannot mix keyed and positional fields in struct literal")
 		l.failed = true
 	}
-	e.args = args[:]
-	e.arg_names = names[:]
-	e.key_exprs = keys[:]
+	e.args = args[:argc]
+	if has_name { e.arg_names = names[:argc] }
+	if has_key { e.key_exprs = keys[:argc] }
 	return e
 }
 

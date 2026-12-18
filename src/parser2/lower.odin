@@ -796,7 +796,7 @@ lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, glob
 		}
 		gd.foreign_link_name = l.pending_link_name if l.pending_link_name != "" else name
 		if len(n.list2) > 0 {
-			gd.expr = lower_expr(l, n.list2[0])
+			gd.expr = lower_expr_heaproot(l, n.list2[0])
 		}
 		append(globals, gd)
 	} else if len(n.list2) > 0 {
@@ -934,7 +934,7 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 		if !emit {
 			// Bookkeeping only: constants can feed later `when` conditions.
 			if i < len(n.list2) {
-				ex := lower_expr(l, n.list2[i])
+				ex := lower_expr_heaproot(l, n.list2[i])
 				_ = ex
 			}
 			continue
@@ -949,7 +949,7 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 			is_thread_local = tls,
 		}
 		if is_const && i < len(n.list2) {
-			gd.expr = lower_expr(l, n.list2[i])
+			gd.expr = lower_expr_heaproot(l, n.list2[i])
 			if cv, ok := parser.lower_eval_const_int(&l.helper, gd.expr); ok {
 				if l.helper.const_ints == nil {
 					l.helper.const_ints = make(map[string]int)
@@ -957,9 +957,9 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 				l.helper.const_ints[gd.name] = cv
 			}
 		} else if len(n.list2) == 1 {
-			gd.expr = lower_expr(l, n.list2[0])
+			gd.expr = lower_expr_heaproot(l, n.list2[0])
 		} else if i < len(n.list2) {
-			gd.expr = lower_expr(l, n.list2[i])
+			gd.expr = lower_expr_heaproot(l, n.list2[i])
 		}
 		append(&l.globals, gd)
 	}
@@ -1107,7 +1107,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 				ef.name_pos = int(m.a.begin)
 			}
 			if m.b != nil {
-				ef.value = lower_expr(l, m.b)
+				ef.value = lower_expr_heaproot(l, m.b)
 			}
 			append(&fields, ef)
 		}
@@ -1211,7 +1211,7 @@ lower_const_one :: proc(l: ^Lower, name_node: ^Node, value: ^Node, type_node: ^N
 	if value != nil {
 		saved_force := l.force_array_lit
 		l.force_array_lit = const_prefix_is_compound(l, value)
-		cd.expr = lower_expr(l, value)
+		cd.expr = lower_expr_heaproot(l, value)
 		l.force_array_lit = saved_force
 		// Parse-time ternary selection, mirroring parse_const.
 		if cd.expr != nil && cd.expr.kind == .Ternary && cd.expr.left != nil {

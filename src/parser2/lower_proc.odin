@@ -13,6 +13,12 @@ import "core:fmt"
 
 // lower_proc_lit converts a parser2 Proc_Lit node into ast.Proc.
 lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl := true, self_name := "", keep_enclosing_name := false) -> ast.Proc {
+	// A hoisted procedure is its own root: its body's slices are interior
+	// (never freed by destroy_expr), even when the literal textually sits
+	// inside a const/global initializer being lowered as a heap root.
+	saved_heap_depth := l.heap_expr_depth
+	l.heap_expr_depth = 0
+	defer l.heap_expr_depth = saved_heap_depth
 	pd := ast.Proc{
 		name = name,
 		name_pos = name_pos,
@@ -649,7 +655,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 				ef.name_pos = int(m.a.begin)
 			}
 			if m.b != nil {
-				ef.value = lower_expr(l, m.b)
+				ef.value = lower_expr_heaproot(l, m.b)
 			}
 			append(&fields, ef)
 		}
@@ -764,7 +770,7 @@ nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
 		if i < len(n.list2) {
 			saved_force := l.force_array_lit
 			l.force_array_lit = const_prefix_is_compound(l, n.list2[i])
-			cd.expr = lower_expr(l, n.list2[i])
+			cd.expr = lower_expr_heaproot(l, n.list2[i])
 			l.force_array_lit = saved_force
 			if cd.expr != nil && cd.expr.kind == .Ternary && cd.expr.left != nil {
 				if parser.lower_when_safe(&l.helper, cd.expr.left) {

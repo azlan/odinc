@@ -100,6 +100,20 @@ root_slice :: #force_inline proc($T: typeid, l: ^Lower, n: int) -> []T {
 	return arena_slice(T, l, n)
 }
 
+// root_bytes copies s into a fresh allocation with the same ownership
+// rule as root_slice: heap under a destroy_expr-owned root (the caller
+// owns the bytes as Expr.string_bytes), arena everywhere else.
+root_bytes :: #force_inline proc(l: ^Lower, s: string) -> []u8 {
+	if l.heap_expr_depth > 0 {
+		bytes := make([]u8, len(s))
+		copy(bytes, s)
+		return bytes
+	}
+	bytes := arena_bytes(l, len(s))
+	copy(bytes, s)
+	return bytes
+}
+
 // lower_expr_heaproot lowers n as a destroy_expr-owned root (a const,
 // global or enum-field initializer): args slices in its subtree stay
 // heap-allocated. See root_slice.
