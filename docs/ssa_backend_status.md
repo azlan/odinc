@@ -1,10 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.36 complete (the crash is not thread-dependent - it reproduces
-single-threaded via the new ODINC_PARSE_WORKERS switch - but the aggregate
-parameter prologue copies correctly for the suspected procedure, and return
-address attribution is unreliable because direct procs interleave with SSA
-ones; still not fixed). Opt-in via
+Status: M8.37 complete (the crash is pinned to one call: `new_node` from
+`ast_asm_register_group` with a valid kind argument, yet the callee reads
+garbage from that argument's frame slot at its first read - a frame-slot
+collision or liveness issue; still not fixed). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +554,34 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.37 evidence
+
+- The crashing call is `ast_asm_register_group` -> `new_node` at file offset
+  `0x4793c7`: `mov $0x1d,%edx` (a valid node kind) is immediately before it,
+  and its return address is `0x8793cc`.
+- In the callee (`new_node`, entry `0x38cef3`), `%rdx` is stored to
+  `[rbp-0x98]` at entry (`0x38cfeb`) and read once for the cell/allocator
+  work (`0x38d078`). A store-breakpoint log over the whole run shows the
+  crashing invocation reads `0x7ffff7780b67` there - a library-region
+  address - although the call site passed 29 and no other store to that
+  slot exists in the callee's window.
+- That inconsistency points at a frame-slot collision (two vregs sharing a
+  slot while both are live) or an allocator liveness error rather than a bad
+  argument value; the machine verifier's occupancy sweep does not flag it.
+- Not fixed.
+
+**State kept**: the narrow call-graph rule and `ODINC_PARSE_WORKERS`.
+
+Evidence:
+
+- **Memory**: narrow-rule SSA compiler build completes; all-skipped build
+  2.94 GB; direct 0.96 GB.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite: e2e 739 passed, 1 failed - the load-flaky
+  bst timing gate (435 ms under the parallel load); fuzz 300/0.
 
 ### M8.36 evidence
 
