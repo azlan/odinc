@@ -1385,8 +1385,10 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 
 		tok_pos := curr
 		tok_line := line_count
-		kind := Token_Kind.Token_Invalid
-		next_p := curr
+		// Every path that reaches the common token write sets both; Odin
+		// zero-initializes, so no explicit initialization is needed here.
+		kind: Token_Kind
+		next_p: int
 		if u32(b0) - 1 >= 127 {
 			if curr >= end {
 				if insert_semicolon {
