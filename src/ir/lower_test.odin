@@ -1039,11 +1039,14 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 	if !os.exists(odinc) {
 		return
 	}
-	tmp_root, tmp_err := os.temp_directory(context.allocator)
+	base_root, tmp_err := os.temp_directory(context.allocator)
 	if tmp_err != nil {
 		testing.expect(t, false, "no temp directory")
 		return
 	}
+	// Session-unique root: concurrent test runs must not share paths.
+	tmp_root := fmt.aprintf("%s/odinc_test_%d", base_root, os.get_pid())
+	delete(base_root)
 	defer delete(tmp_root)
 
 	Config :: struct {
@@ -1809,11 +1812,14 @@ test_pair_values_differential :: proc(t: ^testing.T) {
 	if !os.exists(odinc) {
 		return
 	}
-	tmp_root, tmp_err := os.temp_directory(context.allocator)
+	base_root, tmp_err := os.temp_directory(context.allocator)
 	if tmp_err != nil {
 		testing.expect(t, false, "no temp directory")
 		return
 	}
+	// Session-unique root: concurrent test runs must not share paths.
+	tmp_root := fmt.aprintf("%s/odinc_test_%d", base_root, os.get_pid())
+	delete(base_root)
 	defer delete(tmp_root)
 
 	Config :: struct {
