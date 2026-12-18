@@ -1335,6 +1335,110 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 	return call
 }
 
+// parse_selector_suffix handles the `.` postfix of parse_atom_expr: field
+// selectors, type assertions `.(T)` and `.?(T)`.
+parse_selector_suffix :: proc(p: ^Parser, operand: ^Node) -> ^Node {
+	// Pointer into the token stream: the token is never copied.
+	token := &p.tokens[advance_token(p)]
+	#partial switch p.curr_token.kind {
+	case .Token_Ident:
+		parse_check_or_return(p, operand, "selector expression")
+		return ast_selector_expr(p, token, operand, parse_ident(p))
+	case .Token_OpenParen:
+		parse_check_or_return(p, operand, "type assertion")
+		expect_token_only(p, .Token_OpenParen)
+		type_ := parse_type(p)
+		expect_token_only(p, .Token_CloseParen)
+		return ast_type_assertion(p, operand, token, type_)
+	case .Token_Question:
+		parse_check_or_return(p, operand, ".? based type assertion")
+		question := expect_token_ptr(p, .Token_Question)
+		type_ := ast_unary_expr(p, question, nil)
+		return ast_type_assertion(p, operand, token, type_)
+	case:
+		syntax_error(p, p.curr_token, "Expected a selector")
+		advance_token(p)
+		return ast_bad_expr(p, token^, p.curr_token)
+	}
+}
+
+// parse_arrow_suffix handles the `->` postfix of parse_atom_expr.
+parse_arrow_suffix :: proc(p: ^Parser, operand: ^Node) -> ^Node {
+	parse_check_or_return(p, operand, "-> based call expression")
+	token := &p.tokens[advance_token(p)]
+	return ast_selector_expr(p, token, operand, parse_ident(p))
+}
+
+// parse_index_or_slice handles the `[` postfix of parse_atom_expr: index,
+// slice and matrix-index expressions. It returns the new operand and whether
+// the caller should skip the rest of the loop iteration (the empty-bracket
+// error path did `continue` when it lived inline).
+parse_index_or_slice :: proc(p: ^Parser, operand_in: ^Node) -> (operand: ^Node, skip: bool) {
+	operand = operand_in
+	prev_allow_range := p.allow_range
+	p.allow_range = false
+
+	indices: [2]^Node
+	is_interval := false
+	interval_kind: Kind
+
+	p.expr_level += 1
+	open := expect_token_ptr(p, .Token_OpenBracket)
+
+	if p.curr_token.kind == .Token_CloseBracket {
+		syntax_error(p, p.curr_token, "Expected an operand, got ]")
+		close := expect_token_ptr(p, .Token_CloseBracket)
+		operand = ast_index_expr(p, operand, nil, open, close)
+		p.allow_range = prev_allow_range
+		return operand, true
+	}
+
+	#partial switch p.curr_token.kind {
+	case .Token_Ellipsis, .Token_RangeFull, .Token_RangeHalf, .Token_Colon:
+		// Do not err yet.
+	case:
+		indices[0] = parse_expr(p, false)
+	}
+
+	#partial switch p.curr_token.kind {
+	case .Token_Ellipsis, .Token_RangeFull, .Token_RangeHalf:
+		syntax_error(p, p.curr_token, "Expected a colon, not a range")
+		interval_kind = p.tokens[advance_token(p)].kind
+		is_interval = true
+		if p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
+			indices[1] = parse_expr(p, false)
+		}
+	case .Token_Comma, .Token_Colon:
+		interval_kind = p.tokens[advance_token(p)].kind
+		is_interval = true
+		if p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
+			indices[1] = parse_expr(p, false)
+		}
+	case:
+	}
+
+	p.expr_level -= 1
+	close := expect_token_ptr(p, .Token_CloseBracket)
+
+	if is_interval {
+		if interval_kind == .Token_Comma {
+			if indices[0] == nil || indices[1] == nil {
+				syntax_error(p, open^, "Matrix index expressions require both row and column indices")
+			}
+			parse_check_or_return(p, operand, "matrix index expression")
+			operand = ast_matrix_index_expr(p, operand, open^, close^, indices[0], indices[1])
+		} else {
+			parse_check_or_return(p, operand, "slice expression")
+			operand = ast_slice_expr(p, operand, open^, close^, interval_kind, indices[0], indices[1])
+		}
+	} else {
+		parse_check_or_return(p, operand, "index expression")
+		operand = ast_index_expr(p, operand, indices[0], open, close)
+	}
+	p.allow_range = prev_allow_range
+	return operand, false
+}
+
 parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 	operand := operand_in
 	lhs := lhs_in
@@ -1360,96 +1464,17 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			operand = parse_call_expr(p, operand)
 
 		case .Token_Period:
-			// Pointer into the token stream: the token is never copied.
-			token := &p.tokens[advance_token(p)]
-			#partial switch p.curr_token.kind {
-			case .Token_Ident:
-				parse_check_or_return(p, operand, "selector expression")
-				operand = ast_selector_expr(p, token, operand, parse_ident(p))
-			case .Token_OpenParen:
-				parse_check_or_return(p, operand, "type assertion")
-				expect_token_only(p, .Token_OpenParen)
-				type_ := parse_type(p)
-				expect_token_only(p, .Token_CloseParen)
-				operand = ast_type_assertion(p, operand, token, type_)
-			case .Token_Question:
-				parse_check_or_return(p, operand, ".? based type assertion")
-				question := expect_token_ptr(p, .Token_Question)
-				type_ := ast_unary_expr(p, question, nil)
-				operand = ast_type_assertion(p, operand, token, type_)
-			case:
-				syntax_error(p, p.curr_token, "Expected a selector")
-				advance_token(p)
-				operand = ast_bad_expr(p, token^, p.curr_token)
-			}
+			operand = parse_selector_suffix(p, operand)
 
 		case .Token_ArrowRight:
-			parse_check_or_return(p, operand, "-> based call expression")
-			token := &p.tokens[advance_token(p)]
-			operand = ast_selector_expr(p, token, operand, parse_ident(p))
+			operand = parse_arrow_suffix(p, operand)
 
 		case .Token_OpenBracket:
-			prev_allow_range := p.allow_range
-			p.allow_range = false
-
-			indices: [2]^Node
-			is_interval := false
-			interval_kind: Kind
-
-			p.expr_level += 1
-			open := expect_token_ptr(p, .Token_OpenBracket)
-
-			if p.curr_token.kind == .Token_CloseBracket {
-				syntax_error(p, p.curr_token, "Expected an operand, got ]")
-				close := expect_token_ptr(p, .Token_CloseBracket)
-				operand = ast_index_expr(p, operand, nil, open, close)
-				p.allow_range = prev_allow_range
+			new_operand, skip := parse_index_or_slice(p, operand)
+			operand = new_operand
+			if skip {
 				continue
 			}
-
-			#partial switch p.curr_token.kind {
-			case .Token_Ellipsis, .Token_RangeFull, .Token_RangeHalf, .Token_Colon:
-				// Do not err yet.
-			case:
-				indices[0] = parse_expr(p, false)
-			}
-
-			#partial switch p.curr_token.kind {
-			case .Token_Ellipsis, .Token_RangeFull, .Token_RangeHalf:
-				syntax_error(p, p.curr_token, "Expected a colon, not a range")
-				interval_kind = p.tokens[advance_token(p)].kind
-				is_interval = true
-				if p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
-					indices[1] = parse_expr(p, false)
-				}
-			case .Token_Comma, .Token_Colon:
-				interval_kind = p.tokens[advance_token(p)].kind
-				is_interval = true
-				if p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
-					indices[1] = parse_expr(p, false)
-				}
-			case:
-			}
-
-			p.expr_level -= 1
-			close := expect_token_ptr(p, .Token_CloseBracket)
-
-			if is_interval {
-				if interval_kind == .Token_Comma {
-					if indices[0] == nil || indices[1] == nil {
-						syntax_error(p, open^, "Matrix index expressions require both row and column indices")
-					}
-					parse_check_or_return(p, operand, "matrix index expression")
-					operand = ast_matrix_index_expr(p, operand, open^, close^, indices[0], indices[1])
-				} else {
-					parse_check_or_return(p, operand, "slice expression")
-					operand = ast_slice_expr(p, operand, open^, close^, interval_kind, indices[0], indices[1])
-				}
-			} else {
-				parse_check_or_return(p, operand, "index expression")
-				operand = ast_index_expr(p, operand, indices[0], open, close)
-			}
-			p.allow_range = prev_allow_range
 
 		case .Token_Pointer:
 			parse_check_or_return(p, operand, "dereference")
