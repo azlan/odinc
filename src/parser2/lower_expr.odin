@@ -63,16 +63,29 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	case .Ident:
 		// parser2 has no true/false/nil keywords: the official tokenizer keeps
 		// them as identifiers. The production AST has dedicated literals.
-		switch n.text {
-		case "true":
-			e.kind = .Bool_Literal
-			e.bool_value = true
-		case "false":
-			e.kind = .Bool_Literal
-			e.bool_value = false
-		case "nil":
-			e.kind = .Nil_Literal
-		case:
+		// Length-first dispatch so non-keyword identifiers (the common
+		// case) cost one integer compare instead of up to three
+		// string_eq calls.
+		is_ident := true
+		switch len(n.text) {
+		case 3:
+			if n.text == "nil" {
+				e.kind = .Nil_Literal
+				is_ident = false
+			}
+		case 4:
+			if n.text == "true" {
+				e.kind = .Bool_Literal
+				e.bool_value = true
+				is_ident = false
+			}
+		case 5:
+			if n.text == "false" {
+				e.kind = .Bool_Literal
+				is_ident = false
+			}
+		}
+		if is_ident {
 			e.kind = .Ident
 			e.name = n.text
 		}
