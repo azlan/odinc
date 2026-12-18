@@ -223,13 +223,12 @@ ssa_plan :: proc(m: ^Module_Builder) {
 				if states[c] == .Ok {
 					continue
 				}
-				// A direct callee may still be called when it needs no
-				// context. Handing an SSA procedure's context to a
-				// context-taking callee is implemented in the lowering, but
-				// the wider set exposes a linear-scan live-range bug (see
-				// docs/ssa_backend_status.md M8.24), so the rule stays
-				// narrow until that is fixed.
-				if m.program.procs[c].has_context {
+				// A callee that needs a context is callable when this
+				// procedure has one to hand it: the lowering passes the
+				// address of the caller's context local. Only a contextless
+				// procedure demotes. The linear-scan bugs the wider set
+				// exposed are fixed (docs/ssa_backend_status.md M8.52).
+				if m.program.procs[c].has_context && !m.program.procs[i].has_context {
 					states[i] = .No
 					changed = true
 					break
