@@ -227,7 +227,14 @@ dump_program :: proc(path: string, program: ^checked.Program) {
 			}
 			if label != name { continue }
 			fmt.sbprintf(&b, "proc %s foreign=%v ctx=%v ret=%s", name, p.is_foreign, p.has_context, types.type_key(&program.types, p.return_type))
-			for l in p.locals {
+			// Signature locals only: body locals are per-check state (they
+			// depend on which bodies a run checked) and would make the dump
+			// non-deterministic between equivalent runs.
+			local_count := len(p.locals)
+			if p.body_local_base < local_count {
+				local_count = p.body_local_base
+			}
+			for l in p.locals[:local_count] {
 				fmt.sbprintf(&b, " local %s:%s", l.name, types.type_key(&program.types, l.type))
 			}
 			for r in p.returns {
@@ -337,14 +344,16 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 @(private)
 check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.File, diags: ^diag.List, show_timings: bool, force_full: bool) -> Check_Attempt {
 	cache_on := !cache_disabled()
-	interfaces_on := cache_on && interface_cache_enabled()
+	// force_full is the retry after a failed interface-assisted check: it must
+	// be a plain source check, so interfaces are not imported then either.
+	interfaces_on := cache_on && interface_cache_enabled() && !force_full
 
 	// Package pruning: a package whose manifest validates is served from its
 	// interface and its files are never read. force_full disables it for the
 	// retry after an insufficient interface.
 	pruner_state: Interface_Pruner
 	pruner: packages.Package_Pruner
-	if interfaces_on && !force_full {
+	if interfaces_on {
 		pruner_state.dir = cache_dir()
 		pruner_state.compiler_fp = compiler_fingerprint()
 		pruner = packages.Package_Pruner{user_data = &pruner_state, try_prune = interface_prune_try}
@@ -361,9 +370,10 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 		return .Failed
 	}
 
-	// Package interfaces (off by default). Interfaces are pure cache: a miss
-	// or any inconsistency leaves the normal path in charge.
+	// Package interfaces. Interfaces are pure cache: a miss or any
+	// inconsistency leaves the normal path in charge.
 	iface_load: Interface_Load
+	defer interface_load_destroy(&iface_load)
 	iface_ptr: ^sema.Package_Interfaces
 	has_skips := false
 	if interfaces_on {
@@ -393,9 +403,6 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 		if show_timings {
 			fmt.eprintfln("timings: interface load %.1f ms (%d hit)", time.duration_milliseconds(time.tick_diff(t_il0, time.tick_now())), iface_load.hits)
 		}
-	}
-	defer if interfaces_on {
-		interface_load_destroy(&iface_load)
 	}
 
 	validated_stdlib := make(map[string]bool)
@@ -459,9 +466,10 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 
 	program, checked_ok := sema.check(ast_file, diags, reachable_only, show_timings, skip_stdlib_bodies, validated_stdlib, &checked_stdlib, iface_ptr)
 	if !checked_ok {
-		// A failure with pruned packages may be the missing interface data
-		// (abandoned import, uncovered declaration): retry with source.
-		if has_skips {
+		// A failure with interfaces in play may be missing interface data
+		// (abandoned import, uncovered declaration) or a conflict between
+		// imported state and parsed source: retry once from source only.
+		if has_skips || iface_load.hits > 0 {
 			if dbg, dbg_ok := os.lookup_env("ODINC_DEBUG_SKIPPABLE", context.allocator); dbg_ok && dbg != "" {
 				fmt.eprintln("iface retry: check failed with pruned packages")
 				for di in diags.items {
