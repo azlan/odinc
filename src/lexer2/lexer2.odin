@@ -1790,6 +1790,21 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 							next_p = p
 						} else if b0 == '/' {
 							q := p + 1
+							// Comment text eight bytes at a time up to the first
+							// newline, NUL or non-ASCII byte (the tail loop below
+							// covers the rest and the sentinel).
+							for q + 8 <= end {
+								w := (cast(^u64)(scan_base + uintptr(q)))^
+								special := zero_byte_mask(w ~ 0x0a0a0a0a0a0a0a0a) | zero_byte_mask(w) | (w & 0x8080808080808080)
+								if special != 0 {
+									for special & 0xff == 0 {
+										special >>= 8
+										q = q + 1
+									}
+									break
+								}
+								q = q + 8
+							}
 							for {
 								bb := (cast(^u8)(scan_base + uintptr(q)))^
 								if bb == '\n' || bb == 0 || bb >= 0x80 {
