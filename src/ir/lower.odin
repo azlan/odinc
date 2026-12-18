@@ -126,6 +126,9 @@ Lowerer :: struct {
 	failed:     bool,
 	reason:     string, // owned (fmt.aprintf) when set
 	terminated: bool,   // current block already has its terminator
+	// Entry parameter carrying the incoming context pointer (^Context) when
+	// the procedure ABI passes one; INVALID otherwise.
+	ctx_param: Value_ID,
 }
 
 @(private)
@@ -305,11 +308,8 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 
 	// One alloca per scalar local, all in the entry block so they dominate
 	// every use (mem2reg will promote them later). The implicit context local
-	// is not materialized: procedures that actually touch it are unsupported.
+	// is materialized too: context-using callees receive its address.
 	for &local, i in pd.locals {
-		if i == pd.context_local {
-			continue
-		}
 		cls := value_class(tt, local.type)
 		// Pair locals (string/slice/any/complex128) are 16-byte memory objects;
 		// the selector legalizes their loads/stores word by word. Aggregate
@@ -348,6 +348,48 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		p := add_param(&l.b, pd.locals[pi].type)
 		append(&fn.param_dsts, INVALID_VALUE)
 		store(&l.b, l.local_addr[pi], p)
+	}
+
+	// The implicit context: the ABI passes a pointer to the caller's context
+	// (copied in, as Odin's context is a value), or the procedure initializes
+	// its own (main/global init, contextless procedures).
+	if pd.context_local >= 0 {
+		ctx_ty := pd.locals[pd.context_local].type
+		ctx_size := types.size_of(tt, ctx_ty)
+		ctx_addr := l.local_addr[pd.context_local]
+		// A struct context is passed by pointer and copied by the callee; a
+		// pointer context (the runtime's `^Context`) is passed as its value.
+		ctx_is_struct := types.kind_of(tt, ctx_ty) == .Struct
+		receives := pd.has_context && pd.name != "main" && pd.name != "__odinc_global_init"
+		if receives {
+			pt := ctx_is_struct ? types.add_pointer(tt, ctx_ty) : types.RAWPTR
+			l.ctx_param = add_param(&l.b, pt)
+			append(&fn.param_dsts, INVALID_VALUE)
+			fn.context_param = l.ctx_param
+		}
+		if ctx_addr == INVALID_VALUE {
+			lower_fail(&l, "context local of unsupported type")
+		} else if ctx_is_struct {
+			if receives {
+				blit(&l.b, ctx_addr, l.ctx_param, i64(ctx_size))
+			} else if init_idx := find_context_init(&l, ctx_ty); init_idx >= 0 {
+				ret_types := []types.ID{ctx_ty}
+				ptype := types.add_proc_type(tt, []types.ID{}, ret_types, false, !l.program.procs[init_idx].has_context)
+				callee_v := proc_addr(&l.b, ptype, init_idx)
+				call_multi(&l.b, callee_v, nil, ctx_addr)
+			} else {
+				mem_zero(&l.b, ctx_addr, i64(ctx_size))
+			}
+		} else {
+			// A pointer-sized context: the direct emitter stores one word (the
+			// incoming ABI register, or zero at the entry points).
+			word := field_ptr(&l.b, ctx_addr, 0, types.add_pointer(tt, types.RAWPTR))
+			if receives {
+				store(&l.b, word, l.ctx_param)
+			} else {
+				store(&l.b, word, const_int(&l.b, types.RAWPTR, 0))
+			}
+		}
 	}
 
 	// Named results are ordinary locals zero-initialized on entry, matching
@@ -457,10 +499,6 @@ zero_value :: proc(l: ^Lowerer, type_id: types.ID) -> Value_ID {
 // is representable (scalar, not the implicit context).
 @(private)
 local_slot :: proc(l: ^Lowerer, index: int) -> Value_ID {
-	if index == l.pd.context_local {
-		lower_fail(l, "use of the implicit context local")
-		return INVALID_VALUE
-	}
 	if index < 0 || index >= len(l.local_addr) {
 		lower_failf(l, "local index %d out of range", index)
 		return INVALID_VALUE
@@ -470,6 +508,33 @@ local_slot :: proc(l: ^Lowerer, index: int) -> Value_ID {
 		return INVALID_VALUE
 	}
 	return l.local_addr[index]
+}
+
+// context_addr returns the address of this procedure's context local, or
+// INVALID when it has none.
+@(private)
+context_addr :: proc(l: ^Lowerer) -> Value_ID {
+	if l.pd.context_local < 0 || l.pd.context_local >= len(l.local_addr) {
+		return INVALID_VALUE
+	}
+	return l.local_addr[l.pd.context_local]
+}
+
+// context_value returns the context argument to pass to a callee: the address
+// of a struct context (copied by the callee) or the value of a pointer context.
+@(private)
+context_value :: proc(l: ^Lowerer) -> Value_ID {
+	a := context_addr(l)
+	if a == INVALID_VALUE {
+		return INVALID_VALUE
+	}
+	ty := l.pd.locals[l.pd.context_local].type
+	if types.kind_of(l.tt, ty) == .Struct {
+		return a
+	}
+	// A pointer-sized context: read its first word.
+	word := field_ptr(&l.b, a, 0, types.add_pointer(l.tt, types.U64))
+	return load(&l.b, word, types.U64)
 }
 
 // store_local_value writes `v` into local `index` (a blit for memory objects).
@@ -3188,6 +3253,24 @@ bit_set_storage_type :: proc(size: int) -> types.ID {
 	return types.U64
 }
 
+// find_context_init finds the runtime procedure that builds a default
+// context value (the direct emitter's find_context_init_proc).
+@(private)
+find_context_init :: proc(l: ^Lowerer, ctx_ty: types.ID) -> int {
+	for &p, i in l.program.procs {
+		if p.is_foreign || p.has_context || p.param_count != 0 || len(p.returns) != 1 {
+			continue
+		}
+		if p.returns[0].type != ctx_ty {
+			continue
+		}
+		if len(p.name) >= 15 && p.name[len(p.name) - 15:] == "default_context" {
+			return i
+		}
+	}
+	return -1
+}
+
 @(private)
 resolve_distinct_type :: proc(tt: ^types.Table, ty: types.ID) -> types.ID {
 	t := ty
@@ -3799,13 +3882,27 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_failf(l, "call to '%s' with multiple results", callee.name)
 		return INVALID_VALUE
 	}
-	args := make([]Value_ID, len(e.args))
+	n_args := len(e.args)
+	if callee.has_context {
+		n_args += 1
+	}
+	args := make([]Value_ID, n_args)
 	defer delete(args)
 	for a, i in e.args {
 		args[i] = lower_arg(l, a)
 		if l.failed {
 			return INVALID_VALUE
 		}
+	}
+	if callee.has_context {
+		// The context is passed as the address of the caller's context local
+		// (the callee copies it); the selector places it in the ABI register.
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_failf(l, "call to '%s' needs a context this procedure has none for", callee.name)
+			return INVALID_VALUE
+		}
+		args[len(e.args)] = ctx
 	}
 	param_types := make([]types.ID, callee.param_count)
 	defer delete(param_types)
@@ -3933,13 +4030,25 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 	}
-	args := make([]Value_ID, len(e.args))
+	n_args := len(e.args)
+	if callee.has_context {
+		n_args += 1
+	}
+	args := make([]Value_ID, n_args)
 	defer delete(args)
 	for a, i in e.args {
 		args[i] = lower_arg(l, a)
 		if l.failed {
 			return INVALID_VALUE
 		}
+	}
+	if callee.has_context {
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_failf(l, "call to '%s' needs a context this procedure has none for", callee.name)
+			return INVALID_VALUE
+		}
+		args[len(e.args)] = ctx
 	}
 	param_types := make([]types.ID, callee.param_count)
 	defer delete(param_types)
@@ -4132,16 +4241,28 @@ call_helper :: proc(l: ^Lowerer, callee_idx: int, args: []Value_ID) -> (buf: Val
 	}
 	ptype := types.add_proc_type(l.tt, param_types, ret_types, callee.is_variadic, !callee.has_context)
 	callee_v := proc_addr(&l.b, ptype, callee_idx)
+	call_args := args
+	with_ctx: [24]Value_ID
+	if callee.has_context {
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_failf(l, "call to '%s' needs a context this procedure has none for", callee.name)
+			return INVALID_VALUE, INVALID_VALUE
+		}
+		copy(with_ctx[:], args)
+		with_ctx[len(args)] = ctx
+		call_args = with_ctx[:len(args) + 1]
+	}
 	if len(callee.returns) > 1 {
 		buf = alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
-		call_multi(&l.b, callee_v, args, buf)
+		call_multi(&l.b, callee_v, call_args, buf)
 		return buf, INVALID_VALUE
 	}
 	ret_type := types.INVALID
 	if len(callee.returns) == 1 {
 		ret_type = callee.returns[0].type
 	}
-	return INVALID_VALUE, call(&l.b, callee_v, args, ret_type)
+	return INVALID_VALUE, call(&l.b, callee_v, call_args, ret_type)
 }
 
 // store_arg writes a value into a typed temp local the way the checked type

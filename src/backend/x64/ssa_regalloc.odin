@@ -1011,6 +1011,11 @@ ra_verify_or_panic :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 		for e in errs {
 			fmt.eprintfln("ssa verifier: %s", e)
 		}
+		// The function and its segment chain make the failure debuggable.
+		m_function_dump(fn, "verifier failure")
+		for s, i in alloc.segs {
+			fmt.eprintf("seg %d v%d [%d,%d) state=%v reg=%d reg2=%d slot=%d\n", i, s.vreg, s.start, s.end, s.state, s.loc.reg, s.loc.reg2, s.loc.slot)
+		}
 		panic("SSA machine verification failed")
 	}
 }

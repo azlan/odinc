@@ -2402,25 +2402,31 @@ main :: proc() -> int {
 @entry:
 	%0 = alloca 8, align 8
 	%1 = alloca 8, align 8
-	%2 = const_int 40
-	store %0, %2
-	%3 = const_int 2
-	store %1, %3
-	%4 = load %0
-	%5 = const_int 3
-	%6 = icmp gt %4, %5
-	cond_br %6, @b1, @b2
+	%2 = alloca 8, align 8
+	%3 = field_ptr %0, offset 0
+	%4 = const_int 0
+	store %3, %4
+	%5 = const_int 40
+	store %1, %5
+	%6 = const_int 2
+	store %2, %6
+	%7 = load %1
+	%8 = const_int 3
+	%9 = icmp gt %7, %8
+	cond_br %9, @b1, @b2
 @b1:
-	%7 = load %0
-	%8 = load %1
-	%9 = proc_addr 0
-	%10 = call %9(%7, %8)
-	ret %10
+	%10 = load %1
+	%11 = load %2
+	%12 = field_ptr %0, offset 0
+	%13 = load %12
+	%14 = proc_addr 0
+	%15 = call %14(%10, %11, %13)
+	ret %15
 @b2:
 	br @b3
 @b3:
-	%11 = const_int 0
-	ret %11
+	%16 = const_int 0
+	ret %16
 }
 `
 	testing.expect_value(t, got, want)

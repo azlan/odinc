@@ -52,6 +52,7 @@ select_function :: proc(m: ^Module_Builder, fn: ^ir.Function, mir: ^M_Function) 
 	s := Sel{m = m, fn = fn, mir = mir, tt = &m.program.types}
 	mir.tt = &m.program.types
 	mir.hidden_out = INVALID_VREG
+	mir.context_param = INVALID_VREG
 	// Block ids double as label ids: reserve them before any trampoline or
 	// select label is allocated, so the two id spaces cannot collide.
 	if u32(len(fn.blocks)) > mir.next_label {
@@ -81,6 +82,10 @@ select_function :: proc(m: ^Module_Builder, fn: ^ir.Function, mir: ^M_Function) 
 		}
 		if fn.multi_out != ir.INVALID_VALUE && p == fn.multi_out {
 			mir.hidden_out = v
+			continue
+		}
+		if fn.context_param != ir.INVALID_VALUE && p == fn.context_param {
+			mir.context_param = v
 			continue
 		}
 		append(&mir.params, v)
@@ -704,7 +709,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		if !sel_mem_kind_ok(s, vt) {
-			sel_fail(s, "store of unsupported type")
+			sel_fail(s, fmt.aprintf("store of unsupported type (%s)", types.name_of(s.tt, vt)))
 			return
 		}
 		m_emit(s.mir, M_Instr{op = .Store, type = vt, a = m_vreg(p), b = m_vreg(val)})
@@ -895,7 +900,10 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		sel_fail(s, "call with multiple results")
 		return
 	}
-	arg_count := len(args) - arg_base
+	// A context-taking callee gets one extra IR argument at the end: the
+	// address of the caller's context local.
+	has_ctx := callee.has_context
+	arg_count := len(args) - arg_base - (1 if has_ctx else 0)
 	if arg_count != callee.param_count {
 		sel_fail(s, "call argument count mismatch")
 		return
@@ -1043,7 +1051,12 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[0]), a = m_vreg_word(out_v, 0), par = par})
 	}
 	if layout.has_context {
-		m_emit(s.mir, M_Instr{op = .Mov, type = types.CONTEXT, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_imm(0), par = par})
+		// The callee copies the context from the address we pass.
+		ctx_v := sel_vreg(s, args[len(args) - 1])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.RAWPTR, dst = m_gp(ARG_REGS[layout.context_reg]), a = m_vreg(ctx_v), par = par})
 	}
 	m_emit(s.mir, M_Instr{op = .Call, imm = i64(callee_idx)})
 

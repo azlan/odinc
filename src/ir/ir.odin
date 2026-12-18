@@ -183,6 +183,10 @@ Function :: struct {
 	// entry parameter, or INVALID_VALUE. Multi-return procedures return with
 	// a void Ret after storing each result into the buffer.
 	multi_out: Value_ID,
+	// Entry parameter carrying the incoming context pointer (^Context) when
+	// the ABI passes one, or INVALID_VALUE. Calls to context-using callees
+	// pass the address of this procedure's context local.
+	context_param: Value_ID,
 	// Declared result types, parallel to Ret operands. May be empty when the
 	// function's returns are only known from its Ret instructions.
 	return_types: [dynamic]types.ID,
@@ -297,6 +301,7 @@ builder_init :: proc(b: ^Builder, tt: ^types.Table, fn: ^Function) {
 	b.fn = fn
 	b.current = INVALID_BLOCK
 	b.fn.multi_out = INVALID_VALUE
+	b.fn.context_param = INVALID_VALUE
 }
 
 create_block :: proc(b: ^Builder) -> Block_ID {

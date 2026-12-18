@@ -199,6 +199,12 @@ ssa_plan :: proc(m: ^Module_Builder) {
 				if states[c] == .Ok {
 					continue
 				}
+				// A direct callee may still be called when it needs no
+				// context. Handing an SSA procedure's context to a
+				// context-taking callee is implemented in the lowering, but
+				// the wider set exposes a linear-scan live-range bug (see
+				// docs/ssa_backend_status.md M8.24), so the rule stays
+				// narrow until that is fixed.
 				if m.program.procs[c].has_context {
 					states[i] = .No
 					changed = true
@@ -413,6 +419,10 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		if has_multi {
 			slot := alloc.slots[int(mir.hidden_out)]
 			mov_m64_r64(e, .RBP, -slot, ARG_REGS[0])
+		}
+		if mir.context_param != INVALID_VREG {
+			slot := alloc.slots[int(mir.context_param)]
+			mov_m64_r64(e, .RBP, -slot, ARG_REGS[layout.context_reg])
 		}
 	} else {
 		emit_param_moves_linear(m, &mir, &alloc, layout, pd, tt)
@@ -646,6 +656,12 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 	// destination register and vice versa).
 	if mir.hidden_out != INVALID_VREG {
 		append(&moves, M_Move{dst = loc_operand(alloc.locs[int(mir.hidden_out)]), src = m_gp(ARG_REGS[0]), type_id = types.RAWPTR})
+	}
+	if mir.context_param != INVALID_VREG {
+		// A dead context parameter (all uses optimized away) has no location.
+		if loc := alloc.locs[int(mir.context_param)]; loc.kind != .None {
+			append(&moves, M_Move{dst = loc_operand(loc), src = m_gp(ARG_REGS[layout.context_reg]), type_id = types.RAWPTR})
+		}
 	}
 	resolved := resolve_moves(moves[:], m_frame(int(alloc.scratch_off)))
 	for mv in resolved {

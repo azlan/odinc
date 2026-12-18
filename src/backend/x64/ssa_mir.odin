@@ -142,6 +142,10 @@ M_Function :: struct {
 	// otherwise): it arrives in the first argument register and is not part
 	// of `params`.
 	hidden_out: VReg,
+	// Entry parameter carrying the incoming context pointer (INVALID_VREG
+	// otherwise): it arrives in the layout's context register and is not part
+	// of `params`.
+	context_param: VReg,
 	calls:      [dynamic]int,  // callee procedure indices, in program order
 	strings:    [dynamic][]u8, // string literal bytes, by Rodata_Addr index
 	next_label: u32,

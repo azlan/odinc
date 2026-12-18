@@ -118,11 +118,17 @@ main :: proc() -> int {
 	defer delete(got)
 	want := `function $main() -> int {
 @entry:
-	%0 = const_int 40
-	%1 = const_int 2
-	%2 = proc_addr 0
-	%3 = call %2(%0, %1)
-	ret %3
+	%0 = alloca 8, align 8
+	%1 = field_ptr %0, offset 0
+	%2 = const_int 0
+	store %1, %2
+	%3 = const_int 40
+	%4 = const_int 2
+	%5 = field_ptr %0, offset 0
+	%6 = load %5
+	%7 = proc_addr 0
+	%8 = call %7(%3, %4, %6)
+	ret %8
 }
 `
 	testing.expect_value(t, got, want)

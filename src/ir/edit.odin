@@ -215,6 +215,11 @@ compact_insts :: proc(fn: ^Function, keep: []bool) {
 	for &p in fn.params {
 		p = val_map[int(p)]
 	}
+	// The context parameter is not part of `params`'s ABI list but is one of
+	// the entry values, so it follows the same remapping.
+	if fn.context_param != INVALID_VALUE && int(fn.context_param) < len(val_map) {
+		fn.context_param = val_map[int(fn.context_param)]
+	}
 	for &d in fn.param_dsts {
 		if d != INVALID_VALUE && int(d) < len(val_map) {
 			d = val_map[int(d)]
