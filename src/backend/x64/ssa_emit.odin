@@ -157,6 +157,22 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		}
 		m_function_destroy(&mir)
 	}
+	// ODINC_SSA_ONLY / ODINC_SSA_SKIP (comma-separated name substrings) narrow
+	// the plan for bisecting a miscompile: the fixpoint below demotes every
+	// caller of a removed procedure, so the emitted set stays sound.
+	only := os.get_env("ODINC_SSA_ONLY", context.temp_allocator)
+	skip := os.get_env("ODINC_SSA_SKIP", context.temp_allocator)
+	if only != "" || skip != "" {
+		for i in 0 ..< n {
+			name := m.program.procs[i].name
+			if only != "" && !name_in_list(only, name) {
+				states[i] = .No
+			}
+			if skip != "" && name_in_list(skip, name) {
+				states[i] = .No
+			}
+		}
+	}
 	changed := true
 	for changed {
 		changed = false
@@ -174,6 +190,45 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		}
 	}
 	m.ssa.proc_state = states
+}
+
+// name_in_list reports whether any comma-separated substring of `list` occurs
+// in `name`.
+@(private)
+name_in_list :: proc(list: string, name: string) -> bool {
+	start := 0
+	for i in 0 ..< len(list) {
+		if list[i] != ',' {
+			continue
+		}
+		part := list[start:i]
+		if len(part) > 0 && contains_substring(name, part) {
+			return true
+		}
+		start = i + 1
+	}
+	part := list[start:]
+	return len(part) > 0 && contains_substring(name, part)
+}
+
+@(private)
+contains_substring :: proc(haystack: string, needle: string) -> bool {
+	if len(needle) > len(haystack) {
+		return false
+	}
+	for i in 0 ..= len(haystack) - len(needle) {
+		match := true
+		for j in 0 ..< len(needle) {
+			if haystack[i + j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 // emit_procedure_ssa emits procedure `index` with the SSA backend. Returns
@@ -208,6 +263,9 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			fmt.eprintfln("ssa fallback: %s (select: %s)", m.program.procs[index].name, sel_reason)
 		}
 		return false
+	}
+	if debug {
+		fmt.eprintfln("ssa emit: %s", m.program.procs[index].name)
 	}
 	pd := &m.program.procs[index]
 	tt := &m.program.types
