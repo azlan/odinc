@@ -1062,6 +1062,10 @@ sel_pair_icmp :: proc(s: ^Sel, inst: ^ir.Inst) {
 		sel_string_icmp(s, inst, pred)
 		return
 	}
+	if sel_kind(s, s.fn.values[int(args[0])].type) == .Bit_Set && pred != .Eq && pred != .Ne {
+		sel_pair_bitset_icmp(s, inst, pred)
+		return
+	}
 	v := sel_vreg(s, inst.result)
 	a := sel_vreg(s, args[0])
 	b := sel_vreg(s, args[1])
@@ -1210,6 +1214,56 @@ sel_pair_andnot :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Not, type = types.INT, dst = m_vreg(t), a = m_vreg_word(b, w)})
 		m_emit(s.mir, M_Instr{op = .And, type = types.INT, dst = m_vreg_word(v, w), a = m_vreg_word(a, w), b = m_vreg(t)})
 	}
+}
+
+// sel_pair_bitset_icmp compares 2-word bit sets as sets, not as numbers:
+// `<=`/`<` are subset (a &~ b == {}), `>=`/`>` are superset (b &~ a == {}),
+// and the strict forms also require a != b. The IR lowers bit-set ordering to
+// the unsigned predicates, but the signed spellings are accepted too.
+@(private)
+sel_pair_bitset_icmp :: proc(s: ^Sel, inst: ^ir.Inst, pred: ir.Cmp_Pred) {
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	b := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	subset := pred == .Lt || pred == .Le || pred == .Ult || pred == .Ule
+	strict := pred == .Lt || pred == .Gt || pred == .Ult || pred == .Ugt
+	lhs, rhs := a, b
+	if !subset {
+		lhs, rhs = b, a
+	}
+	// (lhs &~ rhs) == {} over both words.
+	d: [2]VReg
+	for w in 0 ..< 2 {
+		n := m_new_vreg(s.mir, .Int, types.INT)
+		m_emit(s.mir, M_Instr{op = .Not, type = types.INT, dst = m_vreg(n), a = m_vreg_word(rhs, w)})
+		d[w] = m_new_vreg(s.mir, .Int, types.INT)
+		m_emit(s.mir, M_Instr{op = .And, type = types.INT, dst = m_vreg(d[w]), a = m_vreg_word(lhs, w), b = m_vreg(n)})
+	}
+	dz := m_new_vreg(s.mir, .Int, types.INT)
+	m_emit(s.mir, M_Instr{op = .Or, type = types.INT, dst = m_vreg(dz), a = m_vreg(d[0]), b = m_vreg(d[1])})
+	sub := m_new_vreg(s.mir, .Int, types.BOOL)
+	m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg(dz), b = m_imm(0)})
+	m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(sub), op2 = u8(ir.Cmp_Pred.Eq)})
+	if !strict {
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.BOOL, dst = m_vreg(v), a = m_vreg(sub)})
+		return
+	}
+	// Strict forms: also a != b.
+	diff: [2]VReg
+	for w in 0 ..< 2 {
+		diff[w] = m_new_vreg(s.mir, .Int, types.INT)
+		m_emit(s.mir, M_Instr{op = .Xor, type = types.INT, dst = m_vreg(diff[w]), a = m_vreg_word(a, w), b = m_vreg_word(b, w)})
+	}
+	xz := m_new_vreg(s.mir, .Int, types.INT)
+	m_emit(s.mir, M_Instr{op = .Or, type = types.INT, dst = m_vreg(xz), a = m_vreg(diff[0]), b = m_vreg(diff[1])})
+	neq := m_new_vreg(s.mir, .Int, types.BOOL)
+	m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg(xz), b = m_imm(0)})
+	m_emit(s.mir, M_Instr{op = .Setcc, type = types.BOOL, dst = m_vreg(neq), op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(s.mir, M_Instr{op = .And, type = types.BOOL, dst = m_vreg(v), a = m_vreg(sub), b = m_vreg(neq)})
 }
 
 @(private)
