@@ -5951,19 +5951,20 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				buf_ac := make([]u8, types.size_of(env.tt, arr_type_ac))
 				defer delete(buf_ac)
 				stride_ac := types.size_of(env.tt, info_ac.elem)
-				pos_ac := 0
+				is_mat_ac := types.kind_of(env.tt, strip_distinct_id(env.tt, arr_type_ac)) == .Matrix
 				ok_ac := true
+				covered_ac := make([dynamic]Key_Index_Range, 0, len(e.args))
+				defer delete(covered_ac)
 				for arg_ac, i_ac in e.args {
 					if arg_ac == nil {
-						pos_ac = i_ac + 1
 						continue
 					}
-					idx_ac := pos_ac
+					idx_ac := i_ac
+					hi_ac := i_ac + 1
+					is_range_ac := false
+					op_ac := "..<"
 					if i_ac < len(e.key_exprs) && e.key_exprs[i_ac] != nil {
-						if e.key_exprs[i_ac].kind == .Range_Expr {
-							ok_ac = false
-							break
-						}
+						kexpr_ac := e.key_exprs[i_ac]
 						saved_exp_key := env.expected_type
 						key_enum_t := info_ac.key_elem
 						if key_enum_t == types.INVALID || !types.is_enum(env.tt, key_enum_t) {
@@ -5980,33 +5981,82 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 							env.expected_type = key_enum_t
 							key_min_off_ac = types.info_of(env.tt, key_enum_t).enum_min_value
 						}
-						kv_ac, kv_ac_ok := const_eval_expr(env, e.key_exprs[i_ac], false)
-						env.expected_type = saved_exp_key
-						if !kv_ac_ok {
-							ok_ac = false
-							break
+						if kexpr_ac.kind == .Range_Expr {
+							is_range_ac = true
+							op_ac = "..=" if kexpr_ac.assert_ok else "..<"
+							lo_cv_ac, lo_cv_ok := const_eval_expr(env, kexpr_ac.left, false)
+							hi_cv_ac, hi_cv_ok := const_eval_expr(env, kexpr_ac.right, false)
+							env.expected_type = saved_exp_key
+							if !lo_cv_ok || !hi_cv_ok {
+								ok_ac = false
+								break
+							}
+							idx_ac = int(i64(lo_cv_ac.int_value) - key_min_off_ac)
+							hi_ac = int(i64(hi_cv_ac.int_value) - key_min_off_ac)
+							if kexpr_ac.assert_ok {
+								hi_ac += 1
+							}
+						} else {
+							kv_ac, kv_ac_ok := const_eval_expr(env, kexpr_ac, false)
+							env.expected_type = saved_exp_key
+							if !kv_ac_ok {
+								ok_ac = false
+								break
+							}
+							// Designator indices are storage slots: an enum keyed
+							// array is offset by the enum's minimum value (the
+							// checker path does the same).
+							idx_ac = int(i64(kv_ac.int_value) - key_min_off_ac)
+							hi_ac = idx_ac + 1
 						}
-						// Designator indices are storage slots: an enum keyed
-						// array is offset by the enum's minimum value (the
-						// checker path does the same).
-						idx_ac = int(i64(kv_ac.int_value) - key_min_off_ac)
 					}
-					if idx_ac < 0 || idx_ac >= info_ac.array_len {
+					if is_range_ac && hi_ac <= idx_ac {
+						diag.add(env.diags, e.pos, "invalid interval range")
 						ok_ac = false
 						break
 					}
-					pos_ac = idx_ac + 1
+					if is_range_ac {
+						if !key_index_add_range(&covered_ac, i64(idx_ac), i64(hi_ac - 1)) {
+							diag.add(env.diags, e.pos, "overlapping field range index %d %s %d for array literal", idx_ac, op_ac, hi_ac - 1)
+							ok_ac = false
+							break
+						}
+					}
+					if idx_ac < 0 || idx_ac >= info_ac.array_len {
+						diag.add(env.diags, e.pos, "index %d is out of bounds (0..<%d) for array literal", idx_ac, info_ac.array_len)
+						ok_ac = false
+						break
+					}
+					if hi_ac > info_ac.array_len {
+						diag.add(env.diags, e.pos, "index %d is out of bounds (0..<%d) for array literal", hi_ac - 1, info_ac.array_len)
+						ok_ac = false
+						break
+					}
+					if !is_range_ac && !key_index_add_index(&covered_ac, i64(idx_ac)) {
+						diag.add(env.diags, e.pos, "duplicate field index %d for array literal", idx_ac)
+						ok_ac = false
+						break
+					}
 					saved_exp_ac := env.expected_type
 					env.expected_type = info_ac.elem
 					av_ac, av_ac_ok := const_eval_expr(env, arg_ac, false)
 					env.expected_type = saved_exp_ac
-					sidx_ac := idx_ac
-					if types.kind_of(env.tt, strip_distinct_id(env.tt, arr_type_ac)) == .Matrix && info_ac.mat_cols > 0 {
-						sidx_ac = idx_ac if info_ac.mat_row_major else (idx_ac % info_ac.mat_cols) * info_ac.mat_rows + idx_ac / info_ac.mat_cols
-					}
 					if av_ac_ok { av_ac = const_value_coerce_scalar(env.tt, av_ac, info_ac.elem) }
-					if !av_ac_ok || !write_const_value_bytes(env.tt, buf_ac, sidx_ac*stride_ac, av_ac, stride_ac) {
+					if !av_ac_ok {
 						ok_ac = false
+						break
+					}
+					for slot_ac := idx_ac; slot_ac < hi_ac; slot_ac += 1 {
+						sidx_ac := slot_ac
+						if is_mat_ac && info_ac.mat_cols > 0 {
+							sidx_ac = slot_ac if info_ac.mat_row_major else (slot_ac % info_ac.mat_cols) * info_ac.mat_rows + slot_ac / info_ac.mat_cols
+						}
+						if !write_const_value_bytes(env.tt, buf_ac, sidx_ac*stride_ac, av_ac, stride_ac) {
+							ok_ac = false
+							break
+						}
+					}
+					if !ok_ac {
 						break
 					}
 				}
@@ -6073,13 +6123,8 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			bid_base := strip_distinct_id(env.tt, bid)
 			info_lit := types.info_of(env.tt, bid_base)
 			is_mat_lit_ce := types.kind_of(env.tt, bid_base) == .Matrix
-			count_lit := info_lit.array_len if types.kind_of(env.tt, bid_base) == .Array || is_mat_lit_ce else len(e.args)
-			arr_lit_t := bid if types.kind_of(env.tt, bid_base) == .Array || is_mat_lit_ce else types.add_array(env.tt, info_lit.elem, count_lit)
-			buf_lit := make([]u8, types.size_of(env.tt, arr_lit_t))
-			defer delete(buf_lit)
-			stride_lit := types.size_of(env.tt, info_lit.elem)
-			pos_lit := 0
-			ok_lit := true
+			is_slice_lit_ce := types.kind_of(env.tt, bid_base) == .Slice
+			count_lit := info_lit.array_len if types.kind_of(env.tt, bid_base) == .Array || is_mat_lit_ce else -1
 			key_enum_lit := info_lit.key_elem
 			key_min_off_lit: i64 = 0
 			if key_enum_lit != types.INVALID && types.is_enum(env.tt, key_enum_lit) {
@@ -6087,42 +6132,132 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			} else {
 				key_enum_lit = types.INVALID
 			}
+			los_lit := make([dynamic]int, 0, len(e.args))
+			defer delete(los_lit)
+			his_lit := make([dynamic]int, 0, len(e.args))
+			defer delete(his_lit)
+			covered_lit := make([dynamic]Key_Index_Range, 0, len(e.args))
+			defer delete(covered_lit)
+			max_hi_lit := 0
+			ok_lit := true
 			for arg_lit, i_lit in e.args {
-				if arg_lit == nil { pos_lit = i_lit + 1; continue }
-				idx_lit := pos_lit
-				if i_lit < len(e.key_exprs) && e.key_exprs[i_lit] != nil {
+				if arg_lit == nil { continue }
+				idx_lit := i_lit
+				hi_lit := i_lit + 1
+				is_range_lit := false
+				op_lit := "..<"
+				kexpr_lit: ^ast.Expr = nil
+				if i_lit < len(e.key_exprs) {
+					kexpr_lit = e.key_exprs[i_lit]
+				}
+				synth_lit: ast.Expr
+				if kexpr_lit == nil && i_lit < len(e.arg_names) && e.arg_names[i_lit] != "" {
+					synth_lit = ast.Expr{kind = .Ident, pos = arg_lit.pos, name = e.arg_names[i_lit]}
+					kexpr_lit = &synth_lit
+				}
+				if kexpr_lit != nil {
 					saved_exp_key_lit := env.expected_type
 					if key_enum_lit != types.INVALID { env.expected_type = key_enum_lit }
-					kv_lit, kv_lit_ok := const_eval_expr(env, e.key_exprs[i_lit], false)
-					env.expected_type = saved_exp_key_lit
-					if !kv_lit_ok { ok_lit = false; break }
-					// Enum-keyed arrays are indexed from the enum's minimum
-					// value, as in the checker path.
-					idx_lit = int(i64(kv_lit.int_value) - key_min_off_lit)
+					if kexpr_lit.kind == .Range_Expr {
+						is_range_lit = true
+						op_lit = "..=" if kexpr_lit.assert_ok else "..<"
+						lo_cv_lit, lo_cv_ok := const_eval_expr(env, kexpr_lit.left, false)
+						hi_cv_lit, hi_cv_ok := const_eval_expr(env, kexpr_lit.right, false)
+						env.expected_type = saved_exp_key_lit
+						if !lo_cv_ok || !hi_cv_ok { ok_lit = false; break }
+						idx_lit = int(i64(lo_cv_lit.int_value) - key_min_off_lit)
+						hi_lit = int(i64(hi_cv_lit.int_value) - key_min_off_lit)
+						if kexpr_lit.assert_ok {
+							hi_lit += 1
+						}
+					} else {
+						kv_lit, kv_lit_ok := const_eval_expr(env, kexpr_lit, false)
+						env.expected_type = saved_exp_key_lit
+						if !kv_lit_ok { ok_lit = false; break }
+						// Enum-keyed arrays are indexed from the enum's minimum
+						// value, as in the checker path.
+						idx_lit = int(i64(kv_lit.int_value) - key_min_off_lit)
+						hi_lit = idx_lit + 1
+					}
 				}
-				if idx_lit < 0 || idx_lit >= count_lit {
+				append(&los_lit, idx_lit)
+				append(&his_lit, hi_lit)
+				err_pos_lit := kexpr_lit.pos if kexpr_lit != nil else arg_lit.pos
+				if is_range_lit && hi_lit <= idx_lit {
+					diag.add(env.diags, err_pos_lit, "invalid interval range")
 					ok_lit = false
 					break
 				}
-				saved_exp_lit := env.expected_type
-				env.expected_type = info_lit.elem
-				av_lit, av_lit_ok := const_eval_expr(env, arg_lit, false)
-				env.expected_type = saved_exp_lit
-				slot_lit_ce := idx_lit
-				if is_mat_lit_ce && info_lit.mat_cols > 0 {
-					slot_lit_ce = idx_lit if info_lit.mat_row_major else (idx_lit % info_lit.mat_cols) * info_lit.mat_rows + idx_lit / info_lit.mat_cols
+				if is_range_lit {
+					if !key_index_add_range(&covered_lit, i64(idx_lit), i64(hi_lit - 1)) {
+						diag.add(env.diags, err_pos_lit, "overlapping field range index %d %s %d for array literal", idx_lit, op_lit, hi_lit - 1)
+						ok_lit = false
+						break
+					}
+					if count_lit >= 0 && (idx_lit < 0 || idx_lit >= count_lit) {
+						diag.add(env.diags, err_pos_lit, "index %d is out of bounds (0..<%d) for array literal", idx_lit, count_lit)
+						ok_lit = false
+						break
+					}
+					if count_lit >= 0 && hi_lit - 1 != idx_lit && (hi_lit - 1 < 0 || hi_lit - 1 >= count_lit) {
+						diag.add(env.diags, err_pos_lit, "index %d is out of bounds (0..<%d) for array literal", hi_lit - 1, count_lit)
+						ok_lit = false
+						break
+					}
+				} else {
+					if count_lit >= 0 && (idx_lit < 0 || idx_lit >= count_lit) {
+						diag.add(env.diags, err_pos_lit, "index %d is out of bounds (0..<%d) for array literal", idx_lit, count_lit)
+						ok_lit = false
+						break
+					}
+					if !key_index_add_index(&covered_lit, i64(idx_lit)) {
+						diag.add(env.diags, err_pos_lit, "duplicate field index %d for array literal", idx_lit)
+						ok_lit = false
+						break
+					}
 				}
-				if av_lit_ok { av_lit = const_value_coerce_scalar(env.tt, av_lit, info_lit.elem) }
-				if !av_lit_ok || !write_const_value_bytes(env.tt, buf_lit, slot_lit_ce * stride_lit, av_lit, stride_lit) {
-					ok_lit = false
-					break
+				if hi_lit > max_hi_lit {
+					max_hi_lit = hi_lit
 				}
-				pos_lit = idx_lit + 1
 			}
 			if ok_lit {
-				out_lit := make([]u8, len(buf_lit))
-				copy(out_lit, buf_lit)
-				return Const_Value{type = bid, bytes = out_lit}, true
+				if is_slice_lit_ce {
+					count_lit = max(int(len(e.args)), max_hi_lit)
+				}
+				arr_lit_t := bid if types.kind_of(env.tt, bid_base) == .Array || is_mat_lit_ce else types.add_array(env.tt, info_lit.elem, count_lit)
+				buf_lit := make([]u8, types.size_of(env.tt, arr_lit_t))
+				defer delete(buf_lit)
+				stride_lit := types.size_of(env.tt, info_lit.elem)
+				for arg_lit, i_lit in e.args {
+					if arg_lit == nil { continue }
+					saved_exp_lit := env.expected_type
+					env.expected_type = info_lit.elem
+					av_lit, av_lit_ok := const_eval_expr(env, arg_lit, false)
+					env.expected_type = saved_exp_lit
+					if av_lit_ok { av_lit = const_value_coerce_scalar(env.tt, av_lit, info_lit.elem) }
+					if !av_lit_ok {
+						ok_lit = false
+						break
+					}
+					for slot_lit := los_lit[i_lit]; slot_lit < his_lit[i_lit]; slot_lit += 1 {
+						slot_lit_ce := slot_lit
+						if is_mat_lit_ce && info_lit.mat_cols > 0 {
+							slot_lit_ce = slot_lit if info_lit.mat_row_major else (slot_lit % info_lit.mat_cols) * info_lit.mat_rows + slot_lit / info_lit.mat_cols
+						}
+						if !write_const_value_bytes(env.tt, buf_lit, slot_lit_ce * stride_lit, av_lit, stride_lit) {
+							ok_lit = false
+							break
+						}
+					}
+					if !ok_lit {
+						break
+					}
+				}
+				if ok_lit {
+					out_lit := make([]u8, len(buf_lit))
+					copy(out_lit, buf_lit)
+					return Const_Value{type = bid, bytes = out_lit}, true
+				}
 			}
 		}
 		if bid != types.INVALID && types.kind_of(env.tt, bid) == .Simd {
@@ -7230,11 +7365,14 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			key_min_off_c = types.info_of(env.tt, info.key_elem).enum_min_value
 		}
 		if has_symbolic {
-			sym_pos := 0
+			covered_c := make([dynamic]Key_Index_Range, 0, len(e.args))
+			defer delete(covered_c)
 			for arg, i in e.args {
 				kexpr := e.key_exprs[i] if i < len(e.key_exprs) else nil
-				lo := sym_pos
-				hi := sym_pos + 1
+				// Compacted prefix entries sit at their own slot; every entry
+				// after the first designator carries a key expr.
+				lo := i
+				hi := i + 1
 				if kexpr != nil && kexpr.kind == .Range_Expr {
 					lo_cv, lo_ok := const_eval_expr(env, kexpr.left, false)
 					hi_cv, hi_ok := const_eval_expr(env, kexpr.right, false)
@@ -7300,12 +7438,27 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 					lo = int(i64(kv.int_value) - key_min_off_c)
 					hi = lo + 1
 				}
-				sym_pos = hi
 				if arg == nil {
 					continue
 				}
-				if lo < 0 || hi > info.array_len {
-					diag.add(env.diags, e.pos, "array literal index out of bounds")
+				is_range_c := kexpr != nil && kexpr.kind == .Range_Expr
+				if is_range_c {
+					if !key_index_add_range(&covered_c, i64(lo), i64(hi - 1)) {
+						op_c := "..=" if kexpr.assert_ok else "..<"
+						diag.add(env.diags, kexpr.pos, "overlapping field range index %d %s %d for array literal", lo, op_c, hi - 1)
+						return false
+					}
+				}
+				if lo < 0 || lo >= info.array_len {
+					diag.add(env.diags, e.pos, "index %d is out of bounds (0..<%d) for array literal", lo, info.array_len)
+					return false
+				}
+				if is_range_c && hi - 1 != lo && (hi - 1 < 0 || hi - 1 >= info.array_len) {
+					diag.add(env.diags, e.pos, "index %d is out of bounds (0..<%d) for array literal", hi - 1, info.array_len)
+					return false
+				}
+				if !is_range_c && !key_index_add_index(&covered_c, i64(lo)) {
+					diag.add(env.diags, e.pos, "duplicate field index %d for array literal", lo)
 					return false
 				}
 				for slot := lo; slot < hi; slot += 1 {
@@ -17036,6 +17189,245 @@ check_run_directive_multi :: proc(c: ^Checker, e: ^ast.Expr) -> ([]^checked.Expr
 	return exprs, true
 }
 
+// Inclusive [lo, hi] index interval covered by an aggregate literal
+// designator. Mirrors the reference checker's range cache: an index inside an
+// existing interval is a duplicate, a range intersecting one is an overlap.
+@(private)
+Key_Index_Range :: struct {
+	lo: i64,
+	hi: i64,
+}
+
+@(private)
+key_index_add_index :: proc(ranges: ^[dynamic]Key_Index_Range, index: i64) -> bool {
+	for v in ranges^ {
+		if v.lo <= index && index <= v.hi {
+			return false
+		}
+	}
+	append(ranges, Key_Index_Range{lo = index, hi = index})
+	return true
+}
+
+@(private)
+key_index_add_range :: proc(ranges: ^[dynamic]Key_Index_Range, lo, hi: i64) -> bool {
+	for &v in ranges^ {
+		if hi < v.lo { continue }
+		if lo > v.hi { continue }
+		if v.hi < hi { v.hi = hi }
+		if lo < v.lo { v.lo = lo }
+		return false
+	}
+	append(ranges, Key_Index_Range{lo = lo, hi = hi})
+	return true
+}
+
+// Check a keyed array/simd/matrix literal. arr_id may be types.INVALID when
+// the length is inferred from the designators; elem must be resolved.
+// use_arg_names treats arg_names[i] as a designator (brace literals such as
+// Arr{ K = 1 } keep identifier keys in arg_names rather than key_exprs).
+@(private)
+check_keyed_array_literal :: proc(c: ^Checker, e: ^ast.Expr, elem: types.ID, arr_id: types.ID, use_arg_names: bool) -> ^checked.Expr {
+	tt := &c.program.types
+	declared_n := -1
+	key_enum_t := types.INVALID
+	if arr_id != types.INVALID {
+		info := types.info_of(tt, strip_distinct_id(tt, arr_id))
+		declared_n = info.array_len
+		if info.key_elem != types.INVALID && types.is_enum(tt, info.key_elem) {
+			key_enum_t = info.key_elem
+		}
+	}
+	if key_enum_t == types.INVALID && e.type_expr != nil && e.type_expr.array_len_name != "" {
+		if ke := find_array_len_enum(tt, e.type_expr.array_len_name); ke != types.INVALID {
+			key_enum_t = ke
+		}
+	}
+	key_min_off: i64 = 0
+	if key_enum_t != types.INVALID {
+		key_min_off = types.info_of(tt, key_enum_t).enum_min_value
+	}
+
+	los := make([dynamic]int, 0, len(e.args))
+	defer delete(los)
+	his := make([dynamic]int, 0, len(e.args))
+	defer delete(his)
+	covered := make([dynamic]Key_Index_Range, 0, len(e.args))
+	defer delete(covered)
+	max_hi := 0
+	for arg, i in e.args {
+		kexpr: ^ast.Expr = nil
+		if i < len(e.key_exprs) {
+			kexpr = e.key_exprs[i]
+		}
+		synth_key: ast.Expr
+		if kexpr == nil && use_arg_names && i < len(e.arg_names) && e.arg_names[i] != "" {
+			synth_key = ast.Expr{kind = .Ident, pos = arg.pos, name = e.arg_names[i]}
+			kexpr = &synth_key
+		}
+		lo := i
+		hi := i + 1
+		is_range := false
+		op_text := "..<"
+		if kexpr != nil {
+			if kexpr.kind == .Range_Expr {
+				is_range = true
+				op_text = "..=" if kexpr.assert_ok else "..<"
+				saved_exp_k := c.const_env.expected_type
+				if key_enum_t != types.INVALID { c.const_env.expected_type = key_enum_t }
+				lo_cv, lo_cok := const_eval_expr(c.const_env, kexpr.left, false)
+				hi_cv, hi_cok := const_eval_expr(c.const_env, kexpr.right, false)
+				c.const_env.expected_type = saved_exp_k
+				if !lo_cok || !hi_cok {
+					return nil
+				}
+				lo = int(i64(lo_cv.int_value) - key_min_off)
+				hi = int(i64(hi_cv.int_value) - key_min_off)
+				if kexpr.assert_ok {
+					hi += 1
+				}
+			} else if kexpr.kind == .Implicit_Selector {
+				eid := key_enum_t
+				if eid == types.INVALID && e.type_expr != nil && e.type_expr.array_len_name != "" {
+					eid = types.find_named(tt, e.type_expr.array_len_name)
+					if eid == types.INVALID {
+						suf_buf := make([]u8, 1 + len(e.type_expr.array_len_name))
+						suf_buf[0] = '$'
+						copy(suf_buf[1:], e.type_expr.array_len_name)
+						for ci2 in 0 ..< len(tt.infos) {
+							cand_name := tt.infos[ci2].name
+							if len(cand_name) >= len(suf_buf) && cand_name[len(cand_name) - len(suf_buf):] == string(suf_buf) && types.is_enum(tt, types.ID(ci2)) {
+								eid = types.ID(ci2)
+								if _, mv_ok2 := find_enum_member(tt, c.enums, eid, kexpr.name); mv_ok2 {
+									break
+								}
+							}
+						}
+						delete(suf_buf)
+					}
+				}
+				kv_found := false
+				kv_val: u64 = 0
+				if eid != types.INVALID && c.enums != nil {
+					if mv, mv_ok := find_enum_member(tt, c.enums, eid, kexpr.name); mv_ok {
+						kv_found = true
+						kv_val = mv
+					}
+				}
+				if !kv_found {
+					if c.enums != nil {
+						matches_k := 0
+						for &en_k in c.enums^ {
+							if mv_k, mv_k_ok := find_enum_member(tt, c.enums, en_k.id, kexpr.name); mv_k_ok {
+								matches_k += 1
+								kv_val = mv_k
+							}
+						}
+						if matches_k == 1 { kv_found = true }
+					}
+				}
+				if !kv_found {
+					diag.add(c.diags, kexpr.pos, "cannot resolve implicit selector '.%s'", kexpr.name)
+					return nil
+				}
+				lo = int(i64(kv_val) - key_min_off)
+				hi = lo + 1
+			} else {
+				saved_exp_k2 := c.const_env.expected_type
+				if key_enum_t != types.INVALID { c.const_env.expected_type = key_enum_t }
+				kv, kv_ok := const_eval_expr(c.const_env, kexpr, false)
+				c.const_env.expected_type = saved_exp_k2
+				if !kv_ok {
+					return nil
+				}
+				lo = int(i64(kv.int_value) - key_min_off)
+				hi = lo + 1
+			}
+		}
+		if arg == nil {
+			append(&los, lo)
+			append(&his, hi)
+			continue
+		}
+		err_pos := kexpr.pos if kexpr != nil else arg.pos
+		if is_range && hi <= lo {
+			diag.add(c.diags, err_pos, "invalid interval range")
+			return nil
+		}
+		if is_range {
+			if !key_index_add_range(&covered, i64(lo), i64(hi - 1)) {
+				diag.add(c.diags, err_pos, "overlapping field range index %d %s %d for array literal", lo, op_text, hi - 1)
+				return nil
+			}
+			if declared_n >= 0 && (lo < 0 || lo >= declared_n) {
+				diag.add(c.diags, err_pos, "index %d is out of bounds (0..<%d) for array literal", lo, declared_n)
+				return nil
+			}
+			if declared_n >= 0 && hi - 1 != lo && (hi - 1 < 0 || hi - 1 >= declared_n) {
+				diag.add(c.diags, err_pos, "index %d is out of bounds (0..<%d) for array literal", hi - 1, declared_n)
+				return nil
+			}
+		} else {
+			if declared_n >= 0 && (lo < 0 || lo >= declared_n) {
+				diag.add(c.diags, err_pos, "index %d is out of bounds (0..<%d) for array literal", lo, declared_n)
+				return nil
+			}
+			if !key_index_add_index(&covered, i64(lo)) {
+				diag.add(c.diags, err_pos, "duplicate field index %d for array literal", lo)
+				return nil
+			}
+		}
+		append(&los, lo)
+		append(&his, hi)
+		if hi > max_hi {
+			max_hi = hi
+		}
+	}
+
+	n := declared_n
+	out_arr_id := arr_id
+	if n < 0 {
+		n = max_hi if max_hi > 0 else 0
+		out_arr_id = types.add_array(tt, elem, n)
+	}
+	out := new_expr(c)
+	out.kind = .Array_Literal
+	out.pos = e.pos
+	out.type = out_arr_id
+	if n > 0 {
+		out.args = make([]^checked.Expr, n)
+	}
+	is_mat := types.kind_of(tt, strip_distinct_id(tt, out_arr_id)) == .Matrix
+	mat_info := types.info_of(tt, strip_distinct_id(tt, out_arr_id))
+	for arg, i in e.args {
+		if arg == nil {
+			continue
+		}
+		convert_brace_literal(c, arg, elem)
+		saved_exp_al := c.expected_type
+		c.expected_type = elem
+		ca := check_expr(c, arg, false)
+		c.expected_type = saved_exp_al
+		if ca == nil {
+			return nil
+		}
+		if !coerce_expr(c, ca, elem) {
+			diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", i + 1, type_name(tt, ca.type), type_name(tt, elem))
+			return nil
+		}
+		for slot := los[i]; slot < his[i]; slot += 1 {
+			stored := slot
+			if is_mat && mat_info.mat_cols > 0 && !mat_info.mat_row_major {
+				stored = (slot % mat_info.mat_cols) * mat_info.mat_rows + slot / mat_info.mat_cols
+			}
+			if stored >= 0 && stored < n {
+				out.args[stored] = ca
+			}
+		}
+	}
+	return out
+}
+
 @(private)
 check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool, allow_multi: bool) -> ^checked.Expr {
 	if e.is_run {
@@ -20070,6 +20462,11 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			return zout
 		}
 		if struct_id != types.INVALID && (types.kind_of(&c.program.types, struct_id) == .Simd || types.kind_of(&c.program.types, struct_id) == .Array || types.kind_of(&c.program.types, struct_id) == .Matrix || types.kind_of(&c.program.types, struct_id) == .Soa) {
+			base_struct_lit := strip_distinct_id(&c.program.types, struct_id)
+			elem_id_lit := types.info_of(&c.program.types, base_struct_lit).elem
+			if (e.key_exprs != nil || e.arg_names != nil) && types.kind_of(&c.program.types, base_struct_lit) != .Soa {
+				return check_keyed_array_literal(c, e, elem_id_lit, struct_id, true)
+			}
 			out := new_expr(c)
 			out.kind = .Array_Literal
 			out.pos = e.pos
@@ -20077,8 +20474,6 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			if len(e.args) > 0 {
 				out.args = make([]^checked.Expr, len(e.args))
 			}
-			base_struct_lit := strip_distinct_id(&c.program.types, struct_id)
-			elem_id_lit := types.info_of(&c.program.types, base_struct_lit).elem
 			mat_lit_info := types.info_of(&c.program.types, base_struct_lit)
 			is_mat_lit := types.kind_of(&c.program.types, base_struct_lit) == .Matrix
 			saved_exp2 := c.expected_type
@@ -20328,137 +20723,18 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 				diag.add(c.diags, e.pos, "keyed array literal requires a known array type")
 				return nil
 			}
-			los := make([dynamic]int, 0, len(e.args))
-			defer delete(los)
-			his := make([dynamic]int, 0, len(e.args))
-			defer delete(his)
-			key_enum_t: types.ID = types.INVALID
-			if expected_arr_id2 != types.INVALID {
-				exp_base_ke := strip_distinct_id(&c.program.types, expected_arr_id2)
-				if types.kind_of(&c.program.types, exp_base_ke) == .Array || types.kind_of(&c.program.types, exp_base_ke) == .Simd {
-					ke := types.info_of(&c.program.types, exp_base_ke).key_elem
-					if ke != types.INVALID && types.is_enum(&c.program.types, ke) {
-						key_enum_t = ke
-					}
-				}
-			}
-			if key_enum_t == types.INVALID && e.type_expr != nil && e.type_expr.array_len_name != "" {
-				if ke2 := find_array_len_enum(&c.program.types, e.type_expr.array_len_name); ke2 != types.INVALID {
-					key_enum_t = ke2
-				}
-			}
-			key_min_off: i64 = 0
-			if key_enum_t != types.INVALID {
-				key_min_off = types.info_of(&c.program.types, key_enum_t).enum_min_value
-			}
-			sym_pos := 0
-			sym_ok := true
-			for kexpr, ki in e.key_exprs {
-				_ = ki
-				if kexpr == nil {
-					append(&los, sym_pos)
-					append(&his, sym_pos + 1)
-					sym_pos += 1
-					continue
-				}
-				if kexpr.kind == .Range_Expr {
-					saved_exp_k := c.const_env.expected_type
-					if key_enum_t != types.INVALID { c.const_env.expected_type = key_enum_t }
-					lo_cv, lo_cok := const_eval_expr(c.const_env, kexpr.left, false)
-					hi_cv, hi_cok := const_eval_expr(c.const_env, kexpr.right, false)
-					c.const_env.expected_type = saved_exp_k
-					if !lo_cok || !hi_cok {
-						sym_ok = false
-						break
-					}
-					lo_v := int(i64(lo_cv.int_value) - key_min_off)
-					hi_v := int(i64(hi_cv.int_value) - key_min_off)
-					if kexpr.assert_ok {
-						hi_v += 1
-					}
-					append(&los, lo_v)
-					append(&his, hi_v)
-					sym_pos = hi_v
-				} else {
-					saved_exp_k2 := c.const_env.expected_type
-					if key_enum_t != types.INVALID { c.const_env.expected_type = key_enum_t }
-					kv, kv_ok := const_eval_expr(c.const_env, kexpr, false)
-					c.const_env.expected_type = saved_exp_k2
-					if !kv_ok {
-						sym_ok = false
-						break
-					}
-					idx_v := int(i64(kv.int_value) - key_min_off)
-					append(&los, idx_v)
-					append(&his, idx_v + 1)
-					sym_pos = idx_v + 1
-				}
-			}
-			if !sym_ok {
-				return nil
-			}
-			sym_n := sym_pos
-			declared_n := -1
-			if expected_arr_id2 != types.INVALID {
-				dn := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, expected_arr_id2)).array_len
-				declared_n = dn
-				sym_n = dn
-			} else if e.type_expr != nil && e.type_expr.kind == .Array && e.type_expr.array_len_name != "?" {
+			if expected_arr_id2 == types.INVALID && e.type_expr != nil && e.type_expr.kind == .Array && e.type_expr.array_len_name != "?" {
 				dn, dn_ok := resolve_array_len(&c.program.types, e.type_expr, c.diags)
 				if !dn_ok {
 					return nil
 				}
-				declared_n = dn
-				sym_n = dn
-			} else {
-				for hi_v in his {
-					if hi_v > sym_n {
-						sym_n = hi_v
-					}
+				if arr_res3, arr_ok3 := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "array type"); arr_ok3 {
+					expected_arr_id2 = arr_res3
+				} else {
+					expected_arr_id2 = types.add_array(&c.program.types, elem_id2, dn)
 				}
 			}
-			arr_id2 := expected_arr_id2 if expected_arr_id2 != types.INVALID else types.add_array(&c.program.types, elem_id2, sym_n)
-			for li in los {
-				if li < 0 {
-					diag.add(c.diags, e.pos, "array literal index out of bounds")
-					return nil
-				}
-			}
-			for hi_v in his {
-				if hi_v > sym_n {
-					diag.add(c.diags, e.pos, "array literal index out of bounds")
-					return nil
-				}
-			}
-			_ = declared_n
-			out2 := new_expr(c)
-			out2.kind = .Array_Literal
-			out2.pos = e.pos
-			out2.type = arr_id2
-			if sym_n > 0 {
-				out2.args = make([]^checked.Expr, sym_n)
-			}
-			for arg, i in e.args {
-				if arg == nil {
-					continue
-				}
-				convert_brace_literal(c, arg, elem_id2)
-				saved_exp_al := c.expected_type
-				c.expected_type = elem_id2
-				ca := check_expr(c, arg, false)
-				c.expected_type = saved_exp_al
-				if ca == nil {
-					return nil
-				}
-				if !coerce_expr(c, ca, elem_id2) {
-					diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", i + 1, type_name(&c.program.types, ca.type), type_name(&c.program.types, elem_id2))
-					return nil
-				}
-				for slot := los[i]; slot < his[i]; slot += 1 {
-					out2.args[slot] = ca
-				}
-			}
-			return out2
+			return check_keyed_array_literal(c, e, elem_id2, expected_arr_id2, false)
 		}
 		arr_id: types.ID = types.INVALID
 		arr_ok := true
