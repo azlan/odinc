@@ -69,4 +69,9 @@ destroy :: proc(list: ^List) {
 		}
 	}
 	delete(list.items)
+	// Reset the header: the allocation is freed, and callers reuse the list
+	// (the check retry destroys and re-fills the same List). Leaving the old
+	// length behind would keep stale diagnostics visible and make the next
+	// append write through a dangling pointer.
+	list^ = {}
 }
