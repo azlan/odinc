@@ -1086,29 +1086,66 @@ scan_string_token :: proc(t: ^Lexer, token: ^Token, quote: rune) #no_bounds_chec
 }
 
 // scan_block_comment_token expects t at the `*` of the opening `/*`.
+// The comment is scanned as bytes: nesting only depends on '*' and '/', which
+// are never UTF-8 continuation bytes, and newlines are counted on the way.
 @(private)
 scan_block_comment_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
-	advance_to_next_rune(t)
-	for comment_scope := 1; comment_scope > 0; {
-		if t.curr_rune == RUNE_EOF {
-			tokenizer_err(t, "Multi-line comment not terminated")
-			break
-		} else if t.curr_rune == '/' {
-			advance_to_next_rune(t)
-			if t.curr_rune == '*' {
-				advance_to_next_rune(t)
-				comment_scope = comment_scope + 1
+	text := t.file.text
+	n := len(text)
+	i := t.read_curr
+	line_count := t.line_count
+	for depth := 1; depth > 0; {
+		for i < n {
+			b := text[i]
+			if b == '*' || b == '/' {
+				break
 			}
-		} else if t.curr_rune == '*' {
-			advance_to_next_rune(t)
-			if t.curr_rune == '/' {
-				advance_to_next_rune(t)
-				comment_scope -= 1
+			if b - 1 >= 0x7f {
+				// NUL or a non-ASCII byte: let the rune decoder validate it
+				// (and report NUL / bad UTF-8) exactly like the rune loop did.
+				t.curr = i
+				t.read_curr = i
+				t.line_count = line_count
+				advance_to_next_rune_slow(t)
+				i = t.read_curr
+				line_count = t.line_count
+				continue
+			}
+			if b == '\n' {
+				line_count = line_count + 1
+			}
+			i = i + 1
+		}
+		if i >= n {
+			t.curr = n
+			t.read_curr = n
+			t.curr_rune = RUNE_EOF
+			t.line_count = line_count
+			tokenizer_err(t, "Multi-line comment not terminated")
+			finish_token(t, token)
+			return
+		}
+		if text[i] == '/' {
+			if i + 1 < n && text[i + 1] == '*' {
+				depth = depth + 1
+				i = i + 2
+			} else {
+				i = i + 1
 			}
 		} else {
-			advance_to_next_rune(t)
+			if i + 1 < n && text[i + 1] == '/' {
+				depth = depth - 1
+				i = i + 2
+			} else {
+				i = i + 1
+			}
 		}
 	}
+	t.curr = i
+	t.read_curr = i
+	t.curr_rune = RUNE_EOF
+	t.line_count = line_count
+	advance_to_next_rune(t)
 	finish_token(t, token)
 }
 
