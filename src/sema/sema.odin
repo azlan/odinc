@@ -13491,7 +13491,7 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 	// Register literal string constants so env-less evaluators
 	// (eval_bool_expr2) can resolve has_target_feature(Ident) args.
 	if tt.string_consts == nil {
-		tt.string_consts = make(map[string]string)
+		tt.string_consts = make(map[string]string, len(file.consts))
 	}
 	for &cd_sc in file.consts {
 		if cd_sc.expr != nil && cd_sc.expr.kind == .String_Literal && cd_sc.when_cond == nil {
@@ -13644,7 +13644,7 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 	// positions (struct fields are laid out before globals get their types).
 	// `[global]` must stay invalid, so these are not in array_len_consts.
 	if tt.global_array_lens == nil {
-		tt.global_array_lens = make(map[string]int)
+		tt.global_array_lens = make(map[string]int, len(file.globals))
 	}
 	for &gd_gl in file.globals {
 		if _, pre_gl := tt.global_array_lens[gd_gl.name]; pre_gl {
@@ -14089,7 +14089,7 @@ generic_struct_index_by_name :: proc(tt: ^types.Table, name: string) -> int {
 		if tt.generic_struct_lookup != nil {
 			delete(tt.generic_struct_lookup)
 		}
-		tt.generic_struct_lookup = make(map[string]int)
+		tt.generic_struct_lookup = make(map[string]int, len(tt.generic_structs))
 		for &g, i in tt.generic_structs {
 			if _, exists := tt.generic_struct_lookup[g.name]; !exists {
 				tt.generic_struct_lookup[g.name] = i
@@ -31681,7 +31681,9 @@ types.add_alias(&program.types, cd.name, tid)
 					enum_done[i] = true
 					progress = true
 					if program.types.enum_member_values == nil {
-						program.types.enum_member_values = make(map[string]u64)
+						member_total_em := 0
+						for &ed_em in file.enums { member_total_em += len(ed_em.fields) }
+						program.types.enum_member_values = make(map[string]u64, member_total_em)
 					}
 					{
 						next_val_reg: i64 = 0
