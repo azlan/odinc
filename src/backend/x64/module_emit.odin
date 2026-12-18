@@ -4734,6 +4734,12 @@ emit_any_equality :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 @(private)
 emit_string_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
+	tt := &p.m.program.types
+	// string16 lengths count u16 code units, so the loop must load and step
+	// by the element type; comparing bytes against an element count would
+	// only inspect half of each string.
+	is_u16 := types.info_of(tt, strip_distinct_mat(tt, expr.left.type)).string_encoding == 1
+	step: i32 = 2 if is_u16 else 1
 
 	emit_expr(p, expr.left)
 	push_rax(p)
@@ -4758,13 +4764,18 @@ emit_string_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	emit_jcc(p, .E, left_exhausted)
 	test_r64_r64(e, .RDX, .RDX)
 	emit_jcc(p, .E, greater)
-	movzx_r32_m8(e, .RAX, .R9, 0)
-	movzx_r32_m8(e, .R11, .R8, 0)
+	if is_u16 {
+		movzx_r64_m16(e, .RAX, .R9, 0)
+		movzx_r64_m16(e, .R11, .R8, 0)
+	} else {
+		movzx_r32_m8(e, .RAX, .R9, 0)
+		movzx_r32_m8(e, .R11, .R8, 0)
+	}
 	cmp_r64_r64(e, .RAX, .R11)
 	emit_jcc(p, .B, less)
 	emit_jcc(p, .A, greater)
-	add_r64_imm32(e, .R9, 1)
-	add_r64_imm32(e, .R8, 1)
+	add_r64_imm32(e, .R9, u32(step))
+	add_r64_imm32(e, .R8, u32(step))
 	sub_r64_imm32(e, .RCX, 1)
 	sub_r64_imm32(e, .RDX, 1)
 	emit_jmp(p, loop_label)
