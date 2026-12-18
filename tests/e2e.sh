@@ -5216,62 +5216,157 @@ main :: proc() -> int {
 }'
 
 expect_reject keyed_array_duplicate_symbolic "duplicate field index 1" 'package main
+expect_reject keyed_array_duplicate_symbolic "Duplicate field index 1" 'package main
 K :: 1
 main :: proc() {
 	a := [3]int{ K = 5, 1 = 7 }
 	_ = a
 }'
 
-expect_reject keyed_array_duplicate_numeric "duplicate field index 1" 'package main
+expect_reject keyed_array_duplicate_numeric "Duplicate field index 1" 'package main
 main :: proc() {
 	a := [3]int{ 1 = 5, 1 = 7 }
 	_ = a
 }'
 
-expect_reject keyed_array_duplicate_enum "duplicate field index 1" 'package main
+expect_reject keyed_array_duplicate_enum "Duplicate field index 1" 'package main
 E :: enum { A, B, C }
 main :: proc() {
 	a := [3]int{ E.B = 5, 1 = 7 }
 	_ = a
 }'
 
-expect_reject keyed_array_range_then_index "duplicate field index 1" 'package main
+expect_reject keyed_array_range_then_index "Duplicate field index 1" 'package main
 main :: proc() {
 	a := [3]int{ 0..<2 = 5, 1 = 7 }
 	_ = a
 }'
 
-expect_reject keyed_array_overlapping_ranges "overlapping field range index 1 ..< 2" 'package main
+expect_reject keyed_array_overlapping_ranges "Overlapping field range index 1 ..< 2" 'package main
 main :: proc() {
 	a := [3]int{ 0..<2 = 5, 1..<3 = 7 }
 	_ = a
 }'
 
-expect_reject keyed_array_range_overlaps_index "overlapping field range index 0 ..< 1" 'package main
+expect_reject keyed_array_range_overlaps_index "Overlapping field range index 0 ..< 1" 'package main
 main :: proc() {
 	a := [3]int{ 0 = 5, 0..<2 = 7 }
 	_ = a
 }'
 
-expect_reject keyed_array_named_duplicate "duplicate field index 0" 'package main
+expect_reject keyed_array_named_duplicate "Duplicate field index 0" 'package main
 Arr :: [3]int
 main :: proc() {
 	a := Arr{ 0 = 1, 0 = 2 }
 	_ = a
 }'
 
-expect_reject keyed_array_global_duplicate "duplicate field index 1" 'package main
+expect_reject keyed_array_global_duplicate "Duplicate field index 1" 'package main
 K :: 1
 G :: [3]int{ K = 5, K = 7 }
 main :: proc() {
 	_ = G
 }'
 
-expect_reject keyed_array_designator_out_of_bounds "index 3 is out of bounds (0..<3)" 'package main
+expect_reject keyed_array_designator_out_of_bounds "Index 3 is out of bounds (0..<3)" 'package main
 E :: enum { A, B, C }
 main :: proc() {
 	a := [3]int{ E.B = 5, 3 = 7 }
 	_ = a
+}'
+
+expect_reject keyed_array_numeric_out_of_bounds "Index 5 is out of bounds (0..<4) for array literal" 'package main
+main :: proc() {
+	a := [4]int{ 5 = 1 }
+	_ = a
+}'
+
+expect_reject keyed_array_implicit_len_duplicate "Duplicate field index 0 for array literal" 'package main
+main :: proc() {
+	a := [?]int{ 0 = 1, 0 = 2 }
+	_ = a
+}'
+
+# Enum-keyed array literals report the designator as written (not the resolved
+# storage slot) and bound it by the enum's first/last member names, matching
+# the reference compiler.
+expect_reject keyed_array_enum_duplicate ":4:24: error: Duplicate field index .A for enumerated array literal" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [E]int{ .A = 1, .A = 2 }
+	_ = a
+}'
+
+expect_reject keyed_array_enum_duplicate_qualified "Duplicate field index E.A for enumerated array literal" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [E]int{ .A = 1, E.A = 2 }
+	_ = a
+}'
+
+expect_reject keyed_array_enum_duplicate_cast "Duplicate field index E(0) for enumerated array literal" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [E]int{ .A = 1, E(0) = 2 }
+	_ = a
+}'
+
+expect_reject keyed_array_enum_out_of_bounds ":4:23: error: Index E(42) is out of bounds (A .. C) for enumerated array literal" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [E]int{ .A = 1, E(42) = 2 }
+	_ = a
+}'
+
+expect_reject keyed_array_enum_range_overlap "Overlapping field range index .A ..= .C for enumerated array literal" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [E]int{ .A ..= .B = 1, .A ..= .C = 2 }
+	_ = a
+}'
+
+expect_reject keyed_array_enum_range_out_of_bounds "Index E(42) is out of bounds (A .. C) for enumerated array literal" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [E]int{ .A ..= E(42) = 1 }
+	_ = a
+}'
+
+expect_reject keyed_array_enum_numeric_key "Expected a constant enum of type 'E' as an array field" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [E]int{ .A = 1, 0 = 2 }
+	_ = a
+}'
+
+expect_reject keyed_array_enum_missing_cases "Unhandled enumerated array cases:" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [E]int{ .A = 1 }
+	_ = a
+}'
+
+expect_reject keyed_array_enum_missing_case "Unhandled enumerated array case: C" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [E]int{ .A = 1, .B = 2 }
+	_ = a
+}'
+
+expect_reject keyed_array_implicit_selector_without_type "Cannot determine type for implicit selector expression '.A'" 'package main
+main :: proc() {
+	a := [3]int{ .A = 1 }
+	_ = a
+}'
+
+build_and_run keyed_array_enum_partial_and_ranges 42 'package main
+E :: enum { A, B, C }
+main :: proc() -> int {
+	x := #partial [E]int{ .B = 5 }
+	if x[.A] != 0 || x[.B] != 5 { return 1 }
+	y := [E]int{ .A ..= .C = 7 }
+	if y[.A] != 7 || y[.C] != 7 { return 2 }
+	return 42
 }'
 
 build_and_run dollar_type_params 42 'package main
@@ -5371,9 +5466,9 @@ main :: proc() -> int {
 build_and_run symbolic_array_keys 42 'package main
 E :: enum int { A = 3, B = 7 }
 tbl := [16]int{
-	.EB = 0,
-	.A = 40,
-	.B = 2,
+	E2.EB = 0,
+	E.A = 40,
+	E.B = 2,
 }
 E2 :: enum int { EB = 0 }
 main :: proc() -> int {
@@ -6717,9 +6812,9 @@ putm :: proc(m: ^map[string]int, k: string, v: int) {
 GCS: [2]string = {"alpha", "beta"}
 main :: proc() -> int {
 	// sparse / partial / enumerated arrays with offset enum
-	sp := #sparse [E]int{.C = 3}
+	sp := #partial #sparse [E]int{.C = 3}
 	if sp[.A] != 0 || sp[.B] != 0 || sp[.C] != 3 { return 1 }
-	fu := [E]int{1, 2, 3}
+	fu := [E]int{.A = 1, .B = 2, .C = 3}
 	if fu[.A] != 1 || fu[.C] != 3 { return 2 }
 	pa := #partial [E]int{.B = 9}
 	if pa[.B] != 9 || pa[.A] != 0 { return 3 }
