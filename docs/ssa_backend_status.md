@@ -1,10 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.34 complete (the 14 GB type-info peak is fixed: the SSA lowering
-synthesized procedure types for every call, inflating the type table to
-almost twice the direct build's, and type-info emission expands every entry.
-Function addresses are plain pointer words now; the self-host chain works
-again). Opt-in via
+Status: M8.35 complete (the wide-rule gen1 now builds and fits in memory, but
+it still miscompiles - small corpus programs crash it - and the corrupted
+slot could not be pinned: hardware watchpoints do not survive the worker
+threads' non-reproducible stacks). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +554,37 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.35 evidence
+
+With M8.34's memory fix, a wide-rule gen1 builds and runs, so the chase was
+retried:
+
+- The `src/ir` corpus run with gen1 as `ODINC_BIN` fails on four small
+  programs (`map_index_pair`, `map_ops`, `type_info_of`,
+  `bool_conversions_map_nil`): gen1 itself segfaults while compiling them.
+- A hardware watchpoint on the corrupted slot (gdb, ASLR off) is defeated by
+  the worker threads: the crashing thread's stack address is not
+  reproducible enough across runs, and the watch fires on unrelated writers
+  in another run's layout. A single-threaded build (patching the parse pool)
+  was attempted for determinism but the patch does not build cleanly and was
+  reverted.
+- No fix; the wide rule stays off.
+
+**State kept**: M8.34's pointer-word fix and the narrow call-graph rule.
+
+Evidence:
+
+- **Memory**: narrow-rule SSA compiler build completes; all-skipped build
+  2.94 GB; direct 0.96 GB.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite (unchanged tree since M8.34): e2e 735
+  passed, 1 failed - the load-flaky bst gate; fuzz 300/0; SSA e2e 724
+  passed, 12 failed - all incremental-daemon, emit-replay or interface-cache
+  tests, bypassed under the SSA backend; `src/ir` 32/32 with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
 
 ### M8.34 evidence
 
