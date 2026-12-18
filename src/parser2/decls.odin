@@ -73,7 +73,7 @@ ast_on_same_line :: proc(p: ^Parser, x: Token, y: ^Node) -> bool {
 	if y == nil {
 		return false
 	}
-	y_line, _ := source.location(p.file, y.begin)
+	y_line, _ := source.location(p.file, int(y.begin))
 	return int(x.line) == y_line
 }
 

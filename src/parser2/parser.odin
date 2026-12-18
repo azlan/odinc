@@ -412,45 +412,45 @@ parse_check_nesting :: proc(p: ^Parser, depth: int, token: Token) {
 
 ast_bad_expr :: proc(p: ^Parser, begin: Token, end: Token) -> ^Node {
 	n := new_node(p.out, .Bad_Expr, begin.pos)
-	n.end = int(end.end)
+	n.end = end.end
 	return n
 }
 
 ast_bad_stmt :: proc(p: ^Parser, begin: Token, end: Token) -> ^Node {
 	n := new_node(p.out, .Bad_Stmt, begin.pos)
-	n.end = int(end.end)
+	n.end = end.end
 	return n
 }
 
 ast_bad_decl :: proc(p: ^Parser, begin: Token, end: Token) -> ^Node {
 	n := new_node(p.out, .Bad_Decl, begin.pos)
-	n.end = int(end.end)
+	n.end = end.end
 	return n
 }
 
 ast_ident :: proc(p: ^Parser, token: Token) -> ^Node {
 	n := new_node(p.out, .Ident, token.pos)
 	n.text = token.text
-	n.end = int(token.end)
+	n.end = token.end
 	return n
 }
 
 ast_basic_lit :: proc(p: ^Parser, token: Token) -> ^Node {
 	n := new_node(p.out, .Basic_Lit, token.pos)
 	n.text = token.text
-	n.end = int(token.end)
+	n.end = token.end
 	return n
 }
 
 ast_implicit :: proc(p: ^Parser, token: Token) -> ^Node {
 	n := new_node(p.out, .Implicit, token.pos)
-	n.end = int(token.end)
+	n.end = token.end
 	return n
 }
 
 ast_uninit :: proc(p: ^Parser, token: Token) -> ^Node {
 	n := new_node(p.out, .Uninit, token.pos)
-	n.end = int(token.end)
+	n.end = token.end
 	return n
 }
 
@@ -479,7 +479,7 @@ ast_binary_expr :: proc(p: ^Parser, op: Token, left: ^Node, right: ^Node) -> ^No
 ast_paren_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token) -> ^Node {
 	n := new_node(p.out, .Paren_Expr, open.pos)
 	n.a = expr
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -487,7 +487,7 @@ ast_call_expr :: proc(p: ^Parser, proc_: ^Node, args: []^Node, open: Token, clos
 	n := new_node(p.out, .Call_Expr, open.pos)
 	n.a = proc_
 	n.list = args
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -516,7 +516,7 @@ ast_index_expr :: proc(p: ^Parser, expr: ^Node, index: ^Node, open: Token, close
 	n := new_node(p.out, .Index_Expr, open.pos)
 	n.a = expr
 	n.b = index
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -526,7 +526,7 @@ ast_slice_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token, inter
 	n.b = low
 	n.c = high
 	n.op = interval.kind
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -535,7 +535,7 @@ ast_matrix_index_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token
 	n.a = expr
 	n.b = row
 	n.c = column
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -611,13 +611,13 @@ ast_field_value :: proc(p: ^Parser, field: ^Node, value: ^Node, eq: Token) -> ^N
 }
 
 ast_field :: proc(p: ^Parser, names: []^Node, type_: ^Node, default_value: ^Node, flags: Field_Flags, tag: Token) -> ^Node {
-	begin := 0
+	begin: u32 = 0
 	if len(names) > 0 {
 		begin = names[0].begin
 	} else if type_ != nil {
 		begin = type_.begin
 	}
-	n := new_node(p.out, .Field, u32(begin))
+	n := new_node(p.out, .Field, begin)
 	n.list = names
 	n.a = type_
 	n.b = default_value
@@ -657,14 +657,14 @@ ast_proc_lit :: proc(p: ^Parser, type_: ^Node, body: ^Node, tags: u32, where_tok
 ast_proc_group :: proc(p: ^Parser, token: Token, open: Token, close: Token, args: []^Node) -> ^Node {
 	n := new_node(p.out, .Proc_Group, token.pos)
 	n.list = args
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
 ast_asm_group :: proc(p: ^Parser, token: Token, open: Token, close: Token, args: []^Node) -> ^Node {
 	n := new_node(p.out, .Asm_Group_Expr, token.pos)
 	n.list = args
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -673,7 +673,7 @@ ast_asm_template :: proc(p: ^Parser, token: Token, signature: ^Node, specs: []^N
 	n.a = signature
 	n.list = specs
 	n.list2 = clobbers
-	n.end = int(p.tokens[p.prev_index].end)
+	n.end = p.tokens[p.prev_index].end
 	return n
 }
 
@@ -681,7 +681,7 @@ ast_asm_register :: proc(p: ^Parser, token: Token, name: Token, flag: Token) -> 
 	n := new_node(p.out, .Asm_Register, token.pos)
 	n.text = name.text
 	n.op = flag.kind
-	n.end = int(name.end)
+	n.end = name.end
 	return n
 }
 
@@ -704,7 +704,7 @@ ast_asm_memory_operand :: proc(p: ^Parser, open: Token, segment_override: ^Node,
 	n.a = segment_override
 	n.list = terms
 	n.b = type_
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -713,7 +713,7 @@ ast_asm_register_group :: proc(p: ^Parser, open: Token, registers: []^Node, rang
 	n.list = registers
 	n.op = range_token.kind
 	n.b = type_
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -799,7 +799,7 @@ ast_bit_field_type :: proc(p: ^Parser, token: Token, backing_type: ^Node, fields
 	n := new_node(p.out, .Bit_Field_Type, token.pos)
 	n.a = backing_type
 	n.list = fields
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -868,7 +868,7 @@ ast_compound_lit :: proc(p: ^Parser, type_: ^Node, elems: []^Node, open: Token, 
 	n := new_node(p.out, .Compound_Lit, open.pos)
 	n.a = type_
 	n.list = elems
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -896,7 +896,7 @@ ast_assign_stmt :: proc(p: ^Parser, op: Token, lhs: []^Node, rhs: []^Node) -> ^N
 ast_block_stmt :: proc(p: ^Parser, stmts: []^Node, open: Token, close: Token) -> ^Node {
 	n := new_node(p.out, .Block_Stmt, open.pos)
 	n.list = stmts
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 
@@ -1018,11 +1018,11 @@ ast_foreign_block_decl :: proc(p: ^Parser, token: Token, foreign_library: ^Node,
 }
 
 ast_value_decl :: proc(p: ^Parser, names: []^Node, type_: ^Node, values: []^Node, is_mutable: bool) -> ^Node {
-	begin := 0
+	begin: u32 = 0
 	if len(names) > 0 {
 		begin = names[0].begin
 	}
-	n := new_node(p.out, .Value_Decl, u32(begin))
+	n := new_node(p.out, .Value_Decl, begin)
 	n.list = names
 	n.a = type_
 	n.list2 = values
@@ -1033,7 +1033,7 @@ ast_value_decl :: proc(p: ^Parser, names: []^Node, type_: ^Node, values: []^Node
 ast_attribute :: proc(p: ^Parser, token: Token, open: Token, close: Token, elems: []^Node) -> ^Node {
 	n := new_node(p.out, .Attribute, token.pos)
 	n.list = elems
-	n.end = int(close.end)
+	n.end = close.end
 	return n
 }
 

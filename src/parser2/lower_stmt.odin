@@ -40,7 +40,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		return nil
 	}
 	s := new_stmt_node(l)
-	s.pos = n.begin
+	s.pos = int(n.begin)
 
 	#partial switch n.kind {
 	case .Empty_Stmt, .Label_Decl, .Bad_Stmt, .Bad_Decl, .Case_Clause:
@@ -54,7 +54,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			if tok, ok := literal_token(l, leftmost_pos(inner)); ok {
 				#partial switch tok.kind {
 				case .Int_Lit, .Float_Lit, .Char_Lit, .String_Lit, .Kw_True, .Kw_False, .Kw_Nil:
-					diag.add(l.diags, n.begin, "expected a statement")
+					diag.add(l.diags, int(n.begin), "expected a statement")
 					l.failed = true
 					return nil
 				}
@@ -63,7 +63,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if inner != nil && inner.kind == .Call_Expr && inner.a != nil && inner.a.kind == .Basic_Directive {
 			switch inner.a.text {
 			case "assert":
-				return empty_marker(l, n.begin)
+				return empty_marker(l, int(n.begin))
 			case "panic":
 				s.kind = .Expr
 				s.expr = lower_expr(l, inner)
@@ -137,7 +137,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	case .If_Stmt:
 		inner := new_stmt_node(l)
 		inner.kind = .If
-		inner.pos = n.begin
+		inner.pos = int(n.begin)
 		inner.cond = lower_expr(l, n.b)
 		inner.body = lower_block_stmts(l, n.c)
 		if n.d != nil {
@@ -151,7 +151,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		if n.a != nil {
 			init := lower_stmt(l, n.a)
-			return wrap_init_block(l, init, inner, n.begin)
+			return wrap_init_block(l, init, inner, int(n.begin))
 		}
 		return inner
 
@@ -203,7 +203,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		s.cases = lower_switch_cases(l, n.c, false)
 		if n.a != nil {
 			init := lower_stmt(l, n.a)
-			return wrap_init_block(l, init, s, n.begin)
+			return wrap_init_block(l, init, s, int(n.begin))
 		}
 		return s
 
@@ -220,7 +220,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 				}
 				if name_node.kind == .Ident {
 					s.switch_var = name_node.text
-					s.switch_var_pos = name_node.begin
+					s.switch_var_pos = int(name_node.begin)
 				}
 			}
 			if len(n.a.list2) > 0 {
@@ -297,7 +297,7 @@ leftmost_pos :: #force_inline proc(n: ^Node) -> int {
 	if x == nil {
 		return 0
 	}
-	return x.begin
+	return int(x.begin)
 }
 
 wrap_init_block :: proc(l: ^Lower, init: ^ast.Stmt, inner: ^ast.Stmt, pos: int) -> ^ast.Stmt {
@@ -324,7 +324,7 @@ lower_switch_cases :: proc(l: ^Lower, body: ^Node, is_type_switch: bool) -> []as
 		if cc == nil || cc.kind != .Case_Clause {
 			continue
 		}
-		sc := ast.Switch_Case{pos = cc.begin, is_default = len(cc.list) == 0}
+		sc := ast.Switch_Case{pos = int(cc.begin), is_default = len(cc.list) == 0}
 		values := make([dynamic]^ast.Expr, 0, len(cc.list))
 		for v in cc.list {
 			if v == nil {
@@ -336,14 +336,14 @@ lower_switch_cases :: proc(l: ^Lower, body: ^Node, is_type_switch: bool) -> []as
 					continue
 				}
 				if v.kind == .Basic_Lit {
-					if tok, ok := literal_token(l, v.begin); ok && tok.kind == .Kw_Nil {
+					if tok, ok := literal_token(l, int(v.begin)); ok && tok.kind == .Kw_Nil {
 						append(&values, lower_expr(l, v))
 						continue
 					}
 				}
 				e := new_expr_node(l)
 				e.kind = .Int_Literal
-				e.pos = v.begin
+				e.pos = int(v.begin)
 				e.type_expr = lower_type(l, v)
 				append(&values, e)
 			} else {
@@ -387,39 +387,39 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 
 		end_decl := new_stmt_node(l)
 		end_decl.kind = .Var_Decl
-		end_decl.pos = name_pos
+		end_decl.pos = int(name_pos)
 		end_decl.name = end_name
-		end_decl.name_pos = name_pos
+		end_decl.name_pos = int(name_pos)
 		end_decl.expr = end_expr
 
 		loop_init := new_stmt_node(l)
 		loop_init.kind = .Var_Decl
-		loop_init.pos = name_pos
+		loop_init.pos = int(name_pos)
 		loop_init.name = var_name
-		loop_init.name_pos = name_pos
+		loop_init.name_pos = int(name_pos)
 		loop_init.expr = iter_expr
 
 		cond := new_expr_node(l)
 		cond.kind = .Binary
-		cond.pos = name_pos
+		cond.pos = int(name_pos)
 		cond.binary_op = .Le if inclusive else .Lt
-		cond.left = ident_expr(l, var_name, name_pos)
-		cond.right = ident_expr(l, end_name, name_pos)
+		cond.left = ident_expr(l, var_name, int(name_pos))
+		cond.right = ident_expr(l, end_name, int(name_pos))
 
 		post := new_stmt_node(l)
 		post.kind = .Assign
-		post.pos = name_pos
+		post.pos = int(name_pos)
 		post.assign_op = .Add
-		post.lhs = ident_expr(l, var_name, name_pos)
+		post.lhs = ident_expr(l, var_name, int(name_pos))
 		one := new_expr_node(l)
 		one.kind = .Int_Literal
-		one.pos = name_pos
+		one.pos = int(name_pos)
 		one.int_value = 1
 		post.expr = one
 
 		loop := new_stmt_node(l)
 		loop.kind = .For
-		loop.pos = name_pos
+		loop.pos = int(name_pos)
 		loop.init = loop_init
 		loop.cond = cond
 		loop.post = post
@@ -427,7 +427,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 
 		block := new_stmt_node(l)
 		block.kind = .Block
-		block.pos = name_pos
+		block.pos = int(name_pos)
 		count := 2
 		if init != nil {
 			count = 3
@@ -446,7 +446,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 
 	s := new_stmt_node(l)
 	s.kind = .For_Iter
-	s.pos = n.begin
+	s.pos = int(n.begin)
 	s.init = init
 	s.expr = lower_expr(l, rhs)
 	s.body = body
@@ -471,7 +471,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			}
 			if node.kind == .Ident {
 				names[i] = node.text
-				positions[i] = node.begin
+				positions[i] = int(node.begin)
 			}
 		}
 		s.names = names

@@ -16,7 +16,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		return nil
 	}
 	te := new_type_node(l)
-	te.pos = n.begin
+	te.pos = int(n.begin)
 
 	#partial switch n.kind {
 	case .Bad_Expr:
@@ -179,10 +179,10 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			if m == nil || m.kind != .Enum_Field_Value {
 				continue
 			}
-			ef := ast.Enum_Field{pos = m.begin}
+			ef := ast.Enum_Field{pos = int(m.begin)}
 			if m.a != nil {
 				ef.name = m.a.text
-				ef.name_pos = m.a.begin
+				ef.name_pos = int(m.a.begin)
 			}
 			if m.b != nil {
 				ef.value = lower_expr(l, m.b)
@@ -210,7 +210,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 					te.bitset_underlying = fmt.aprintf("$%s", n.b.a.text)
 				}
 			case .Basic_Lit:
-				if tok, ok := literal_token(l, n.b.begin); ok {
+				if tok, ok := literal_token(l, int(n.b.begin)); ok {
 					te.array_len = int(tok.num.int.value)
 				}
 			case .Selector_Expr:
@@ -246,10 +246,10 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			never := new_type_node(l)
 			never.kind = .Named
 			never.name = "never"
-			never.pos = n.begin
+			never.pos = int(n.begin)
 			te.proc_returns[0] = ast.Param{type_expr = never}
 		}
-		conv := proc_convention_text(l, n.begin)
+		conv := proc_convention_text(l, int(n.begin))
 		te.proc_contextless = conv == "contextless" || conv == "c"
 		// No skip when poly_scope is empty: the parameter list itself can
 		// introduce names (`proc($T: type, x: T)`), which the fixup resolves
@@ -329,7 +329,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 					// Value argument (e.g. `Fixed(i8, 8)`): Expr_Arg.
 					arg := new_type_node(l)
 					arg.kind = .Expr_Arg
-					arg.pos = a.begin
+					arg.pos = int(a.begin)
 					arg.const_expr = lower_expr(l, a)
 					append(&args, arg)
 				}
@@ -381,7 +381,7 @@ lower_array_count :: proc(l: ^Lower, n: ^Node, te: ^ast.Type_Expr, is_cols: bool
 	}
 	#partial switch x.kind {
 	case .Basic_Lit:
-		if tok, ok := literal_token(l, x.begin); ok && tok.kind == .Int_Lit {
+		if tok, ok := literal_token(l, int(x.begin)); ok && tok.kind == .Int_Lit {
 			if is_cols {
 				te.mat_cols = int(tok.num.int.value)
 			} else {
@@ -514,7 +514,7 @@ lower_field_params :: proc(l: ^Lower, fields: []^Node, signature := false) -> []
 		if len(f.list) == 0 {
 			param := ast.Param{
 				name = "",
-				name_pos = f.begin,
+				name_pos = int(f.begin),
 				type_expr = te,
 				default_expr = def,
 				tag = tag,
@@ -534,7 +534,7 @@ lower_field_params :: proc(l: ^Lower, fields: []^Node, signature := false) -> []
 			if signature && param_name == "_" {
 				// Official synthesizes `_` for bare types in a signature; an
 				// explicitly written `_` is a real (blank) parameter name.
-				explicit := name_node.begin < len(l.src.text) && l.src.text[name_node.begin] == '_' && (f.a == nil || name_node.begin != f.a.begin)
+				explicit := int(name_node.begin) < len(l.src.text) && l.src.text[int(name_node.begin)] == '_' && (f.a == nil || name_node.begin != f.a.begin)
 				if !explicit {
 					param_name = ""
 				}
@@ -545,13 +545,13 @@ lower_field_params :: proc(l: ^Lower, fields: []^Node, signature := false) -> []
 				int_te := new_type_node(l)
 				int_te.kind = .Named
 				int_te.name = "int"
-				int_te.pos = f.a.begin
-				append(&params, ast.Param{name = f.a.text, name_pos = f.a.begin, type_expr = int_te, any_int = true})
+				int_te.pos = int(f.a.begin)
+				append(&params, ast.Param{name = f.a.text, name_pos = int(f.a.begin), type_expr = int_te, any_int = true})
 				continue
 			}
 			param := ast.Param{
 				name = param_name,
-				name_pos = name_node.begin,
+				name_pos = int(name_node.begin),
 				type_expr = te,
 				default_expr = def,
 				tag = tag,
@@ -584,7 +584,7 @@ lower_bit_field_params :: proc(l: ^Lower, fields: []^Node) -> []ast.Param {
 		param: ast.Param
 		if f.a != nil {
 			param.name = f.a.text
-			param.name_pos = f.a.begin
+			param.name_pos = int(f.a.begin)
 		}
 		param.type_expr = lower_type(l, f.b)
 		if f.text != "" {

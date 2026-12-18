@@ -1885,7 +1885,7 @@ parse_asm_template :: proc(p: ^Parser) -> ^Node {
 	// and the template's full extent.
 	if body_close.pos > body_open.end {
 		n.text = p.file.text[int(body_open.end):int(body_close.pos)]
-		n.end = int(body_close.end)
+		n.end = body_close.end
 	}
 	return n
 }

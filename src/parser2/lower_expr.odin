@@ -20,7 +20,7 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		// `where T == ^u64`: the production parser marks type operands with
 		// the synthetic `__type_expr` identifier.
 		e := new_expr_node(l)
-		e.pos = n.begin
+		e.pos = int(n.begin)
 		e.kind = .Ident
 		e.name = "__type_expr"
 		e.type_expr = lower_type(l, n)
@@ -47,7 +47,7 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		return lower_basic_directive(l, n, nil)
 	}
 	e := new_expr_node(l)
-	e.pos = n.begin
+	e.pos = int(n.begin)
 
 	#partial switch n.kind {
 
@@ -179,13 +179,13 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		// parser2 does not record which keyword introduced the cast; the
 		// source does. The production AST represents `transmute(T)x` as the
 		// intrinsic call `transmute(T, x)` and `cast(T)x` as a Cast node.
-		if has_keyword_at(l, n.begin, "transmute") {
+		if has_keyword_at(l, int(n.begin), "transmute") {
 			e.kind = .Call
 			e.name = "transmute"
 			te := lower_type(l, n.a)
 			type_node := new_expr_node(l)
 			type_node.kind = .Int_Literal
-			type_node.pos = n.a.begin if n.a != nil else n.begin
+			type_node.pos = int(n.a.begin if n.a != nil else n.begin)
 			type_node.type_expr = te
 			expr := lower_expr(l, n.b)
 			e.args = make([]^ast.Expr, 2)
@@ -255,7 +255,7 @@ plain_int_literal :: #force_inline proc(text: string) -> (u64, bool) #no_bounds_
 // lower_basic_lit classifies a literal node using the original lexer token
 // (parser2 nodes keep only the source text).
 lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
-	e.pos = n.begin
+	e.pos = int(n.begin)
 	if text := text_at(l, n); text != "" {
 		if v, is_plain := plain_int_literal(text); is_plain {
 			e.kind = .Int_Literal
@@ -263,7 +263,7 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 			return
 		}
 	}
-	tok, ok := literal_token(l, n.begin)
+	tok, ok := literal_token(l, int(n.begin))
 	if !ok {
 		e.kind = .Ident
 		e.name = n.text
@@ -326,7 +326,7 @@ lower_unary :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		return operand
 	case .Token_Sub, .Token_Not, .Token_Xor:
 		e := new_expr_node(l)
-		e.pos = n.begin
+		e.pos = int(n.begin)
 		e.kind = .Unary
 		#partial switch n.op {
 		case .Token_Sub: e.unary_op = .Neg
@@ -337,13 +337,13 @@ lower_unary :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		return e
 	case .Token_And:
 		e := new_expr_node(l)
-		e.pos = n.begin
+		e.pos = int(n.begin)
 		e.kind = .Address_Of
 		e.left = operand
 		return e
 	case .Token_Mul, .Token_MulMul:
 		e := new_expr_node(l)
-		e.pos = n.begin
+		e.pos = int(n.begin)
 		e.kind = .Deref
 		e.left = operand
 		return e
@@ -355,7 +355,7 @@ lower_binary :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	left := lower_expr(l, n.a)
 	right := lower_expr(l, n.b)
 	e := new_expr_node(l)
-	e.pos = n.begin
+	e.pos = int(n.begin)
 	if is_range_op(n.op) {
 		e.kind = .Range_Expr
 		e.left = left
@@ -436,7 +436,7 @@ lower_arrow_call :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		return lower_call(l, call_node, true)
 	}
 	e := new_expr_node(l)
-	e.pos = n.begin
+	e.pos = int(n.begin)
 	e.kind = .Call
 	e.arrow_call = true
 	e.left = lower_expr(l, selector)
@@ -454,7 +454,7 @@ lower_arrow_call :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	}
 	e.args = args[:]
 	if cl := new_call_loc_node(l); cl != nil {
-		line, col := source.line_index_position(&l.line_index, n.begin)
+		line, col := source.line_index_position(&l.line_index, int(n.begin))
 		cl.file = l.src.path
 		cl.line = line
 		cl.col = col
@@ -514,14 +514,14 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 		// `(^T)(x)` / `([N]T)(x)`: the production parser reads a parenthesized
 		// obvious type followed by an expression as a cast.
 		ce := new_expr_node(l)
-		ce.pos = n.begin
+		ce.pos = int(n.begin)
 		ce.kind = .Cast
 		ce.type_expr = lower_type(l, callee.a)
 		ce.left = lower_expr(l, n.list[0])
 		return ce
 	}
 	e := new_expr_node(l)
-	e.pos = n.begin
+	e.pos = int(n.begin)
 	e.kind = .Call
 	loc_pos := n.begin
 	if callee != nil && callee.kind == .Ident {
@@ -529,14 +529,14 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 		// parse_primary); postfix calls keep it in `left`. The production
 		// call location for these points at the callee identifier.
 		e.name = callee.text
-		e.pos = callee.begin
+		e.pos = int(callee.begin)
 		loc_pos = callee.begin
 	} else {
 		e.left = lower_expr(l, callee)
 	}
 	e.arrow_call = arrow
 	if cl := new_call_loc_node(l); cl != nil {
-		line, col := source.line_index_position(&l.line_index, loc_pos)
+		line, col := source.line_index_position(&l.line_index, int(loc_pos))
 		cl.file = l.src.path
 		cl.line = line
 		cl.col = col
@@ -578,7 +578,7 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 			te := lower_type(l, a)
 			type_node := new_expr_node(l)
 			type_node.kind = .Int_Literal
-			type_node.pos = a.begin
+			type_node.pos = int(a.begin)
 			type_node.type_expr = te
 			append(&args, type_node)
 			append(&names, "")
@@ -610,7 +610,7 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args_in: []^Node) -
 		return nil
 	case "panic":
 		e := new_expr_node(l)
-		e.pos = callee.begin
+		e.pos = int(callee.begin)
 		e.kind = .Panic
 		if len(args) > 0 {
 			e.left = lower_expr(l, args[0])
@@ -618,7 +618,7 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args_in: []^Node) -
 		return e
 	case "defined":
 		e := new_expr_node(l)
-		e.pos = callee.begin
+		e.pos = int(callee.begin)
 		e.kind = .Bool_Literal
 		e.bool_value = false
 		if len(args) > 0 && args[0] != nil {
@@ -649,7 +649,7 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args_in: []^Node) -
 		return nil
 	case "hash":
 		e := new_expr_node(l)
-		e.pos = callee.begin
+		e.pos = int(callee.begin)
 		e.kind = .Hash_Directive
 		if len(args) > 0 {
 			e.left = lower_expr(l, args[0])
@@ -663,7 +663,7 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args_in: []^Node) -
 		return e
 	case "type":
 		e := new_expr_node(l)
-		e.pos = callee.begin
+		e.pos = int(callee.begin)
 		e.kind = .Int_Literal
 		if len(args) > 0 {
 			e.type_expr = lower_type(l, args[0])
@@ -679,7 +679,7 @@ lower_load_directive :: proc(l: ^Lower, args: []^Node) -> ^ast.Expr {
 	e := new_expr_node(l)
 	e.pos = 0
 	if len(args) > 0 {
-		e.pos = args[0].begin
+		e.pos = int(args[0].begin)
 	}
 	e.kind = .Load
 	if len(args) == 0 {
@@ -801,7 +801,7 @@ is_type_shaped :: proc(n: ^Node) -> bool {
 // lower_basic_directive handles standalone `#name` expressions.
 lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 	e := new_expr_node(l)
-	e.pos = n.begin
+	e.pos = int(n.begin)
 	switch n.text {
 	case "file":
 		e.kind = .String_Literal
@@ -830,12 +830,12 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		e.string_bytes = bytes
 	case "line", "column":
 		e.kind = .Int_Literal
-		line, col := source.line_index_position(&l.line_index, n.begin)
+		line, col := source.line_index_position(&l.line_index, int(n.begin))
 		e.int_value = u64(line if n.text == "line" else col)
 	case "caller_location", "location":
 		e.kind = .Caller_Location
 		l.helper.has_caller_loc = true
-		line, col := source.line_index_position(&l.line_index, n.begin)
+		line, col := source.line_index_position(&l.line_index, int(n.begin))
 		cl := new_call_loc_node(l)
 		cl.file = l.src.path
 		cl.line = line
@@ -854,10 +854,10 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		if len(args) > 0 && args[0] != nil {
 			start := args[0].begin
 			end := args[0].end
-			if end > start && end <= len(l.src.text) {
-				text = l.src.text[start:end]
-			} else if start < len(l.src.text) {
-				text = l.src.text[start:start]
+			if end > start && end <= u32(len(l.src.text)) {
+				text = l.src.text[int(start):int(end)]
+			} else if start < u32(len(l.src.text)) {
+				text = l.src.text[int(start):int(start)]
 			}
 		}
 		bytes := make([]u8, len(text))
@@ -874,7 +874,7 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 // AST's literal forms (Array_Literal / Struct_Literal / Set_Literal).
 lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	e := new_expr_node(l)
-	e.pos = n.begin
+	e.pos = int(n.begin)
 	force_array := l.force_array_lit
 	l.force_array_lit = false
 
@@ -945,7 +945,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 			}
 		}
 		if (has_name || has_key) && has_positional(n.list) {
-			diag.add(l.diags, n.begin, "cannot mix keyed and positional fields in struct literal")
+			diag.add(l.diags, int(n.begin), "cannot mix keyed and positional fields in struct literal")
 			l.failed = true
 		}
 		if has_name || has_key {
@@ -1071,7 +1071,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		}
 	}
 	if (has_name || has_key) && has_positional(n.list) {
-		diag.add(l.diags, n.begin, "cannot mix keyed and positional fields in struct literal")
+		diag.add(l.diags, int(n.begin), "cannot mix keyed and positional fields in struct literal")
 		l.failed = true
 	}
 	e.args = args[:]
@@ -1141,7 +1141,7 @@ lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node) -> ([]^ast.Expr, []
 				has_symbolic = true
 				key := new_expr_node(l)
 				key.kind = .Range_Expr
-				key.pos = key_node.begin
+				key.pos = int(key_node.begin)
 				key.left = lo_expr
 				key.right = hi_expr
 				key.assert_ok = key_node.op == .Token_RangeFull
@@ -1188,13 +1188,13 @@ lower_proc_literal_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		path_hash = path_hash * 33 + u64(l.src.path[i])
 	}
 	mangled := fmt.aprintf("__odinc_literal_%d_%d", path_hash, l.helper.nested_counter)
-	pd := lower_proc_lit(l, n, mangled, n.begin, false, "", true)
+	pd := lower_proc_lit(l, n, mangled, int(n.begin), false, "", true)
 	pd.parent_proc_name = l.cur_proc_name
 	append(&l.helper.nested_procs, pd)
 
 	e := new_expr_node(l)
 	e.kind = .Ident
 	e.name = mangled
-	e.pos = n.begin
+	e.pos = int(n.begin)
 	return e
 }

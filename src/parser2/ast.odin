@@ -158,8 +158,10 @@ Node :: struct {
 	kind:        Node_Kind,
 	op:          Kind,
 	text:        string,
-	begin:       int,
-	end:         int,
+	// Byte offsets in the source, like the tokens they come from: u32 keeps
+	// the span in 8 bytes instead of 16.
+	begin:       u32,
+	end:         u32,
 	a:           ^Node,
 	b:           ^Node,
 	c:           ^Node,
@@ -298,8 +300,8 @@ alloc_node :: #force_inline proc(f: ^File) -> ^Node #no_bounds_check {
 new_node :: proc(f: ^File, kind: Node_Kind, begin: u32) -> ^Node {
 	n := alloc_node(f)
 	n.kind = kind
-	n.begin = int(begin)
-	n.end = int(begin)
+	n.begin = begin
+	n.end = begin
 	return n
 }
 

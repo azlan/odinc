@@ -212,14 +212,14 @@ text_at :: #force_inline proc(l: ^Lower, n: ^Node) -> string {
 	if n.text != "" {
 		return n.text
 	}
-	if n.begin < 0 || n.begin > len(l.src.text) {
+	if n.begin > u32(len(l.src.text)) {
 		return ""
 	}
 	end := n.end
-	if end <= n.begin || end > len(l.src.text) {
-		end = len(l.src.text)
+	if end <= n.begin || end > u32(len(l.src.text)) {
+		end = u32(len(l.src.text))
 	}
-	return l.src.text[n.begin:end]
+	return l.src.text[int(n.begin):int(end)]
 }
 
 // ---------------------------------------------------------------------------
@@ -666,7 +666,7 @@ lower_import :: proc(l: ^Lower, n: ^Node) {
 		alias = n.a.text
 		pos = n.a.begin
 	}
-	append(&l.imports, ast.Import_Decl{alias = alias, path = path, pos = pos})
+	append(&l.imports, ast.Import_Decl{alias = alias, path = path, pos = int(pos)})
 }
 
 lower_foreign_import :: proc(l: ^Lower, n: ^Node) {
@@ -687,7 +687,7 @@ lower_foreign_import :: proc(l: ^Lower, n: ^Node) {
 			spec = string(bytes)
 			append(&l.owned_bytes, bytes)
 		}
-		append(&l.foreign_libs, ast.Foreign_Lib{alias = alias, spec = spec, pos = path_node.begin})
+		append(&l.foreign_libs, ast.Foreign_Lib{alias = alias, spec = spec, pos = int(path_node.begin)})
 	}
 }
 
@@ -758,8 +758,8 @@ lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, glob
 	if is_var {
 		gd := ast.Global_Decl{
 			name = name,
-			name_pos = name_pos,
-			pos = name_pos,
+			name_pos = int(name_pos),
+			pos = int(name_pos),
 			type_expr = lower_type(l, n.a),
 			is_foreign = true,
 			foreign_lib_alias = l.foreign_alias,
@@ -773,7 +773,7 @@ lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, glob
 	} else if len(n.list2) > 0 {
 		v := n.list2[0]
 		if v.kind == .Proc_Lit {
-			pd := lower_proc_lit(l, v, name, name_pos)
+			pd := lower_proc_lit(l, v, name, int(name_pos))
 			pd.is_foreign = true
 			pd.is_stub = false
 			pd.is_test = false
@@ -912,8 +912,8 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 		}
 		gd := ast.Global_Decl{
 			name = name_node.text,
-			name_pos = name_node.begin,
-			pos = name_node.begin,
+			name_pos = int(name_node.begin),
+			pos = int(name_node.begin),
 			type_expr = te,
 			private_file = private,
 			is_const = is_const,
@@ -981,7 +981,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 
 	#partial switch v.kind {
 	case .Proc_Lit:
-		pd := lower_proc_lit(l, v, name, name_pos)
+		pd := lower_proc_lit(l, v, name, int(name_pos))
 		if emit {
 			append(&l.procs, pd)
 		}
@@ -995,8 +995,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	case .Proc_Group:
 		gd := ast.Proc_Group_Decl{
 			name = name,
-			name_pos = name_pos,
-			pos = name_pos,
+			name_pos = int(name_pos),
+			pos = int(name_pos),
 			private_file = take_private(l),
 			is_builtin_wrapper = l.pending_is_builtin,
 		}
@@ -1018,8 +1018,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	case .Proc_Type:
 		ptd := ast.Proc_Type_Decl{
 			name = name,
-			name_pos = name_pos,
-			pos = name_pos,
+			name_pos = int(name_pos),
+			pos = int(name_pos),
 			type_expr = lower_type(l, v),
 			private_file = take_private(l),
 		}
@@ -1030,8 +1030,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	case .Struct_Type:
 		sd := ast.Struct_Decl{
 			name = name,
-			name_pos = name_pos,
-			pos = name_pos,
+			name_pos = int(name_pos),
+			pos = int(name_pos),
 			private_file = take_private(l),
 		}
 		sd.is_raw_union = v.tags & 1 != 0
@@ -1062,8 +1062,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	case .Enum_Type:
 		ed := ast.Enum_Decl{
 			name = name,
-			name_pos = name_pos,
-			pos = name_pos,
+			name_pos = int(name_pos),
+			pos = int(name_pos),
 			private_file = take_private(l),
 			underlying = lower_type(l, v.a),
 		}
@@ -1072,10 +1072,10 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			if m == nil || m.kind != .Enum_Field_Value {
 				continue
 			}
-			ef := ast.Enum_Field{pos = m.begin}
+			ef := ast.Enum_Field{pos = int(m.begin)}
 			if m.a != nil {
 				ef.name = m.a.text
-				ef.name_pos = m.a.begin
+				ef.name_pos = int(m.a.begin)
 			}
 			if m.b != nil {
 				ef.value = lower_expr(l, m.b)
@@ -1090,8 +1090,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	case .Union_Type:
 		ud := ast.Union_Decl{
 			name = name,
-			name_pos = name_pos,
-			pos = name_pos,
+			name_pos = int(name_pos),
+			pos = int(name_pos),
 			private_file = take_private(l),
 			no_nil = v.tags & 1 != 0,
 			shared_nil = v.tags & 2 != 0,
@@ -1120,8 +1120,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	case .Distinct_Type:
 		dd := ast.Distinct_Decl{
 			name = name,
-			name_pos = name_pos,
-			pos = name_pos,
+			name_pos = int(name_pos),
+			pos = int(name_pos),
 			underlying = lower_type(l, v.a),
 			private_file = take_private(l),
 		}
@@ -1132,8 +1132,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	case .Bit_Set_Type:
 		bd := ast.Bit_Set_Decl{
 			name = name,
-			name_pos = name_pos,
-			pos = name_pos,
+			name_pos = int(name_pos),
+			pos = int(name_pos),
 			type_expr = lower_type(l, v),
 			private_file = take_private(l),
 		}
@@ -1144,8 +1144,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	case .Bit_Field_Type:
 		sd := ast.Struct_Decl{
 			name = name,
-			name_pos = name_pos,
-			pos = name_pos,
+			name_pos = int(name_pos),
+			pos = int(name_pos),
 			private_file = take_private(l),
 			fields = lower_bit_field_params(l, v.list),
 		}
@@ -1170,8 +1170,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 lower_const_one :: proc(l: ^Lower, name_node: ^Node, value: ^Node, type_node: ^Node, emit: bool, ctx: File_When) {
 	cd := ast.Const_Decl{
 		name = name_node.text,
-		name_pos = name_node.begin,
-		pos = name_node.begin,
+		name_pos = int(name_node.begin),
+		pos = int(name_node.begin),
 		private_file = take_private(l),
 		when_cond = ctx.when_cond,
 		when_neg = ctx.when_neg,
@@ -1233,8 +1233,8 @@ lower_simd_decl_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node) -> (sd:
 	}
 	sd = ast.Simd_Decl{
 		name = name_node.text,
-		name_pos = name_node.begin,
-		pos = name_node.begin,
+		name_pos = int(name_node.begin),
+		pos = int(name_node.begin),
 		type_expr = lower_type(l, v),
 		when_cond = when_cond,
 		when_else = when_else,
@@ -1346,7 +1346,7 @@ lower_file_expr_stmt :: proc(l: ^Lower, n: ^Node) {
 		case "panic":
 			st := new_stmt_node(l)
 			st.kind = .Expr
-			st.pos = n.begin
+			st.pos = int(n.begin)
 			st.expr = lower_expr(l, n.a)
 			return
 		}
