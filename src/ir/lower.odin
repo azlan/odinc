@@ -1931,6 +1931,14 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Index:
 		if is_map_type(l, e.left.type) {
+			if e.or_index == 1 {
+				// The second result of `v, ok := m[k]` is the found flag.
+				r, ok := lower_map_lookup(l, e.left, e.right)
+				if !ok {
+					return INVALID_VALUE
+				}
+				return r.found
+			}
 			return lower_map_index_value(l, e)
 		}
 		addr := lower_addr(l, e)
