@@ -25,13 +25,29 @@ file_init :: proc(f: ^File, path, text: string) {
 }
 
 @(private)
-ensure_line_starts :: proc(f: ^File) {
+ensure_line_starts :: proc(f: ^File) #no_bounds_check {
 	if len(f.line_starts) > 0 || len(f.text) == 0 {
 		return
 	}
 	append(&f.line_starts, 0)
-	for i in 0 ..< len(f.text) {
-		if f.text[i] == '\n' {
+	bytes := transmute([]u8)f.text
+	n := len(bytes)
+	i := 0
+	// Scan eight bytes at a time: a zero byte in `word ~ 0x0A...` (haszero)
+	// marks a newline, and newlines are rare, so the exact re-scan of the
+	// eight-byte window is cheap. This runs over every source file once.
+	for ; i + 8 <= n; i += 8 {
+		word := (cast(^u64)&bytes[i])^ ~ 0x0A0A0A0A0A0A0A0A
+		if ((word - 0x0101010101010101) & (~word) & 0x8080808080808080) != 0 {
+			for j in 0 ..< 8 {
+				if bytes[i + j] == '\n' {
+					append(&f.line_starts, i + j + 1)
+				}
+			}
+		}
+	}
+	for ; i < n; i += 1 {
+		if bytes[i] == '\n' {
 			append(&f.line_starts, i + 1)
 		}
 	}
