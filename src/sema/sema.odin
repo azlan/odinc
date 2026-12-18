@@ -19307,10 +19307,12 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				}
 			}
 		}
-		if tk == .Bool && types.is_integer_kind(ak) && ast_is_untyped_int_const(c, e.left) {
-			// The oracle rejects an untyped integer constant as a bool source:
-			// there is no untyped representation at run time.
-			diag.add(c.diags, e.pos, "Cannot cast '%d' as '%s' from 'untyped integer'", i64(operand.int_value), type_name(&c.program.types, target))
+		if tk == .Bool && types.is_integer_kind(ak) && (ast_is_untyped_int_const(c, e.left) || operand.kind == .Int_Literal) {
+			// No constant integer converts to bool (the oracle: "cannot be
+			// represented as the type 'bool'"); a variable does, through the
+			// run-time nonzero test.
+			from := ast_is_untyped_int_const(c, e.left) ? "untyped integer" : type_name(&c.program.types, operand.type)
+			diag.add(c.diags, e.pos, "Cannot cast '%d' as '%s' from '%s'", i64(operand.int_value), type_name(&c.program.types, target), from)
 			return nil
 		}
 		if (ak == .Bool && (types.is_integer_kind(tk) || tk == .Bool)) || (tk == .Bool && types.is_integer_kind(ak)) {
@@ -27129,10 +27131,11 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 						return arg
 					}
 				}
-				if target_kind_str == .Bool && types.is_integer_kind(arg_kind) && ast_is_untyped_int_const(c, e.args[0]) {
-					// The oracle rejects an untyped integer constant as a bool
-					// source: there is no untyped representation at run time.
-					diag.add(c.diags, e.pos, "Cannot cast '%d' as '%s' from 'untyped integer'", i64(arg.int_value), type_name(&c.program.types, target_type))
+				if target_kind_str == .Bool && types.is_integer_kind(arg_kind) && (ast_is_untyped_int_const(c, e.args[0]) || arg.kind == .Int_Literal) {
+					// No constant integer converts to bool; a variable does,
+					// through the run-time nonzero test.
+					from := ast_is_untyped_int_const(c, e.args[0]) ? "untyped integer" : type_name(&c.program.types, arg.type)
+					diag.add(c.diags, e.pos, "Cannot cast '%d' as '%s' from '%s'", i64(arg.int_value), type_name(&c.program.types, target_type), from)
 					return nil
 				}
 				out := new_expr(c)
