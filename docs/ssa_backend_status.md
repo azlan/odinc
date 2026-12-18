@@ -532,6 +532,61 @@ Evidence:
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
 
+### M8.18 evidence
+
+**Union/any type switches and assertions.** The type switch tag is the
+union's tag field (widened to u64) or the `any` header's type id; sema
+already resolves each case to a tag literal, so the chain is an integer
+compare per case. Binding copies the payload (blit for memory objects,
+address for ref bindings, whole header/union for the default). Type
+assertions are the same tag compare plus a payload access, in the aborting
+form and as the `v, ok :=` slot pair (the value slot is a branch and phi so
+the payload is only read when the tag matches); `any` conversions build the
+real `{data, type id}` header (addressable sources alias their address).
+
+**Syscalls** are a new IR instruction: the number and up to six arguments
+move into rax/rdi/rsi/rdx/r10/r8/r9 as one parallel group, the encoder emits
+`syscall`, and the scratch model declares every ABI register so values live
+across it are never assigned there. **#caller_location** builds the
+CALLER_LOCATION struct from rodata strings and constants. **Array-to-slice
+conversions** (`[]T{a, b}`) and **multi-pointer slicing** (`p[lo:hi]` with
+an unknown length, `p[lo:]` as a pointer) lower too.
+
+Two checked-tree findings along the way: the inliner leaves a case's
+`bound_local` at zero (not -1) when the case has no binding, so the SSA
+lowering treats an invalid bound type as no binding; and `switch` exits of
+infinite loops (no predecessors) are dead blocks.
+
+Evidence:
+
+- **Differential**: `src/ir` 32 test functions pass with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; new pair cases
+  `type_switch_assert` (union/any switches, payload binding, both assertion
+  forms, any boxing), `syscall_basic` (mmap/munmap/getpid through
+  `core:sys/linux`), `caller_location`, `multi_pointer_slice`,
+  `array_to_slice`. `src/backend/x64` 56 unit tests pass.
+- **Fuzz**: 300 random scalar programs (seed 42) agree across
+  direct/linear/spill (0 disagreements).
+- **Self-host**: `bin/odinc` builds odinc with `-backend:ssa` (gen1), gen1
+  builds itself with `-backend:ssa` (gen2), gen2 passes the whole `src/ir`
+  corpus (32/32) as `ODINC_BIN`. The SSA-built compiler needs a larger
+  stack for this input: it segfaults at the default 8 MB and completes at
+  16 MB (measured with `ulimit -s`; 32 and 128 MB also pass). SSA frames are
+  larger than direct ones and the compiler recurses deeply.
+- **Coverage**: bst build under `-backend:ssa`: 98 emitted / 346 fell back
+  (M8.17: 77 / 367). Self-host odinc build: 807 emitted / 2737 fell back
+  (M8.17: 747 / 2777), 54709 vregs linear (1548 spilled, 38377 in
+  registers, 207 splits).
+- **Suites**: full default suite: all unit packages green, e2e 675 passed,
+  2 failed - the load-flaky bst timing gate (269 ms under the parallel test
+  load) and one transient `atomic_selector_args` compile error
+  (`could not read imported file 'base:runtime'`) that compiles and runs
+  (exit 42) standalone. Full e2e under `ODINC_BACKEND=ssa`: 674 passed, 3
+  failed - only the incremental-daemon tests, intentionally bypassed under
+  SSA.
+- **Instructions**: unchanged this round (pressure_loop stays at 210.0M,
+  fib30 75.39M, call_heavy 180.0M; pressure_straight 156).
+
 ### M8.17 evidence
 
 **Split tails stay spilled.** The second chance (re-queueing a split tail so
@@ -1036,20 +1091,23 @@ existing linear scan.
 
 ## Known gaps / next
 
-1. Aggregate coverage is partial: no aggregate hashing, no map/dynamic
-   aggregate values beyond address passing, union payload access/type
-   switches and matrix/quaternion/simd equality fall back, and Blit/Mem_Zero
-   unrolling caps at 256 bytes. Bit-set values are only lowered up to 16
-   bytes; a one-word set can flow through `in` and literals but its own
-   load/store is outside the SSA subset.
+1. Aggregate coverage is partial: no aggregate hashing, no map operations
+   (indexing, membership, literals) or map/dynamic aggregate values beyond
+   address passing, matrix/quaternion/simd equality falls back, and
+   Blit/Mem_Zero unrolling caps at 256 bytes. Bit-set values are only
+   lowered up to 16 bytes; a one-word set can flow through `in` and literals
+   but its own load/store is outside the SSA subset.
 2. String/slice ordering/content compare is an IR loop per site; a shared
    emitted helper (like the direct emitter's ensure_type_equal helpers) would
    reduce IR size on large programs.
-3. More statement/expression lowering: or-else, type switches/type asserts,
-   type info, append/make/free/new, syscalls, atomics, `for` over strings,
-   indirect calls, `component`.
-4. Splitting inside loops for values that are loop-carried needs per-range
+3. More statement/expression lowering: or-else, type info, append/make/free/
+   new (their runtime helpers are not SSA-emittable yet), atomics, `for` over
+   strings, indirect calls, `component`.
+4. The SSA-built compiler needs about twice the default stack to compile
+   itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
+   compiler recurses deeply.
+5. Splitting inside loops for values that are loop-carried needs per-range
    locations that keep the header location alive across the back edge (a
    restore move at the latch); today such splits are rejected.
-5. GVN, LICM or other global passes only behind measurements; the current
+6. GVN, LICM or other global passes only behind measurements; the current
    list is deliberately minimal.
