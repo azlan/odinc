@@ -256,7 +256,7 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 		// continuations and file tags still go through the full scanner.
 		{
 			p := l.pos
-			for p < text_len {
+			for p != text_len {
 				cl := TRIVIA_CLASS[text[p]]
 				if cl == 0 {
 					break
@@ -423,7 +423,7 @@ skip_trivia :: #force_inline proc(l: ^Lexer) #no_bounds_check {
 	for {
 		// Tight whitespace run: one table load and test per byte.
 		p := l.pos
-		for p < n {
+		for p != n {
 			cl := TRIVIA_CLASS[text[p]]
 			if cl == 0 {
 				break
