@@ -215,6 +215,20 @@ Still required before the interface store can be enabled for builds:
    behavior (and, where the reachable set matches, bytes) rather than assume
    identical output.
 
+A first integration attempt implemented 1-4 and was measured, then reverted:
+the pruning attempt itself is correct (a fully covered local package prunes,
+replays and matches a normal build byte for byte; an uncovered one retries from
+source), but the e2e sequence was not stable - the same build sometimes stored
+a stub record for a pruned procedure. Two real defects were found and fixed on
+the way (they stay in `src/backend/x64/pkg_emit_cache.odin`): a procedure that
+emitted shared helper code *inside* its own range was cacheable (the helper is
+patched immediately and never appears in a fixup list), and the interface-body
+skip (`iface_apd`) applies to procedures of *parsed* packages whenever their
+interface blob is loaded, which for \`check\` only loses diagnostics (the
+interface was produced by a successful check) but for codegen would emit empty
+bodies. Pruning for builds needs that body-skip scoped to skipped packages and
+a stable end-to-end differential before it is enabled.
+
 The per-procedure hashing here is deliberately orthogonal to that step: it
 decides reuse from exactly what emission consumes, so it stays correct when the
 front end starts importing interfaces.

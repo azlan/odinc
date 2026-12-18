@@ -312,6 +312,45 @@ EOF9
 		echo "package emission cache: specialization replay differs from a normal build" >&2
 		exit 1
 	fi
+	# A procedure that emitted shared helper code inside its own range (map
+	# operations) must not be stored: the helper is patched immediately and is
+	# not visible as a fixup, so replaying the procedure would drop it and
+	# silently miscompile the map access.
+	mkdir -p "$CACHE_TMP/mappkg"
+	cat > "$CACHE_TMP/mappkg/map.odin" <<'EOF10'
+package mappkg
+
+lookup :: proc(k: int) -> int {
+	m := map[int]int{1 = 2, 3 = 4}
+	return m[k]
+}
+EOF10
+	cat > "$CACHE_TMP/map_main.odin" <<'EOF11'
+package main
+
+import "mappkg"
+import "core:fmt"
+
+main :: proc() -> int {
+	fmt.println(mappkg.lookup(3))
+	return mappkg.lookup(3)
+}
+EOF11
+	MAP_SEED="$CACHE_TMP/map-seed"
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_NO_INCREMENTAL=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_seed_bin"
+	sed -i 's/return mappkg.lookup(3)$/return mappkg.lookup(3) + 1/' "$CACHE_TMP/map_main.odin"
+	map_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_PKG_EMIT_DEBUG=1 ODINC_NO_INCREMENTAL=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_bin" 2>&1)"
+	if grep -qE 'replayed "__pkg[0-9]+\$lookup"' <<<"$map_out"; then
+		echo "package emission cache: replayed a procedure with in-range helper code: $map_out" >&2
+		exit 1
+	fi
+	"$CACHE_TMP/map_bin" >/dev/null 2>&1
+	if [[ $? -ne 5 ]]; then
+		echo "package emission cache: map-using procedure miscompiled after replay" >&2
+		exit 1
+	fi
 	echo "package emission cache: ok"
 fi
 

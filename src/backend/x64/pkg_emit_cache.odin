@@ -149,6 +149,8 @@ Pkg_Emit_Cache :: struct {
 	// Procedures replayed that are generic specializations (identified by
 	// their instantiation key). Reported by ODINC_PKG_EMIT_DEBUG.
 	spec_replayed: int,
+	// ODINC_PKG_EMIT_DEBUG: print why a replay was refused.
+	debug: bool,
 	// Lazily built relocation indexes for the program being emitted.
 	proc_names:       map[string]int,
 	proc_names_ready: bool,
@@ -191,6 +193,9 @@ pkg_emit_cache_prepare :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, fr
 	}
 	c.freestanding = freestanding
 	c.backend = backend
+	if v, ok := os.lookup_env("ODINC_PKG_EMIT_DEBUG", context.allocator); ok && v != "" && v != "0" {
+		c.debug = true
+	}
 	c.replayed = make([]bool, len(program.procs))
 	c.pkg_replayed = make([]bool, len(c.keys))
 	c.ready = true
@@ -615,6 +620,36 @@ pkg_tls_fp :: proc(m: ^Module_Builder) -> u64 {
 	return h
 }
 
+// pkg_proc_emitted_helpers reports whether any shared helper was emitted
+// inside this procedure's contribution: hash/equality routines, map info or
+// map cells. Code helpers live in the text range, map info and cells in the
+// procedure's data contribution.
+@(private)
+pkg_proc_emitted_helpers :: proc(m: ^Module_Builder, rr: Proc_Emit_Range) -> bool {
+	in_text :: proc(off: int, rr: Proc_Emit_Range) -> bool {
+		return off >= rr.start && off < rr.end
+	}
+	in_data :: proc(off: int, rr: Proc_Emit_Range) -> bool {
+		return off >= rr.data.lo && off < rr.data.hi
+	}
+	for _, off in m.hasher_offsets {
+		if in_text(off, rr) { return true }
+	}
+	for _, off in m.equal_offsets {
+		if in_text(off, rr) { return true }
+	}
+	for _, off in m.map_info_offsets {
+		if in_data(off, rr) { return true }
+	}
+	for _, off in m.map_cell_offsets {
+		if in_data(off, rr) { return true }
+	}
+	for off in ([]int{m.hash_bytes_off, m.eq_bytes_off, m.hash_cstr_off, m.eq_cstr_off}) {
+		if off >= 0 && in_text(off, rr) { return true }
+	}
+	return false
+}
+
 // pkg_proc_cacheable decides whether one emitted procedure may be stored.
 @(private)
 pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> bool {
@@ -639,6 +674,12 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 		}
 	}
 	if rr.helper_call_fixups.hi > rr.helper_call_fixups.lo {
+		return false
+	}
+	// Shared helper code emitted *inside* this procedure's range is not a
+	// fixup: it is patched immediately and only recorded in the builder's
+	// offset maps. Replaying the procedure would drop it.
+	if pkg_proc_emitted_helpers(m, rr) {
 		return false
 	}
 	if rr.hasher_value_fixups.hi > rr.hasher_value_fixups.lo {
@@ -689,12 +730,13 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 	return true
 }
 
-// pkg_resolve_proc finds a procedure by name (first occurrence wins).
+// pkg_lookup_proc finds a procedure by name (first occurrence wins), without
+// requiring it to be reachable; pkg_resolve_proc adds the reachability check.
 @(private)
-pkg_resolve_proc :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string) -> (int, bool) {
+pkg_lookup_proc :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, name: string) -> (int, bool) {
 	if !c.proc_names_ready {
-		c.proc_names = make(map[string]int, len(m.program.procs))
-		for &pd, i in m.program.procs {
+		c.proc_names = make(map[string]int, len(program.procs))
+		for &pd, i in program.procs {
 			if _, dup := c.proc_names[pd.name]; !dup {
 				c.proc_names[pd.name] = i
 			}
@@ -702,19 +744,29 @@ pkg_resolve_proc :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string) -
 		c.proc_names_ready = true
 	}
 	idx, ok := c.proc_names[name]
-	if !ok || idx < 0 || idx >= len(m.reachable) || !m.reachable[idx] {
+	if !ok || idx < 0 || idx >= len(program.procs) {
 		return 0, false
 	}
 	return idx, true
 }
 
-// pkg_resolve_inst finds a generic specialization by its portable
-// instantiation key (first occurrence wins).
 @(private)
-pkg_resolve_inst :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, key: string) -> (int, bool) {
+pkg_resolve_proc :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string) -> (int, bool) {
+	idx, ok := pkg_lookup_proc(c, m.program, name)
+	if !ok || idx >= len(m.reachable) || !m.reachable[idx] {
+		return 0, false
+	}
+	return idx, true
+}
+
+// pkg_lookup_inst finds a generic specialization by its portable
+// instantiation key (first occurrence wins), without requiring reachability;
+// pkg_resolve_inst adds the reachability check.
+@(private)
+pkg_lookup_inst :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, key: string) -> (int, bool) {
 	if !c.inst_procs_ready {
-		c.inst_procs = make(map[string]int, len(m.program.inst_keys))
-		for pi, k in m.program.inst_keys {
+		c.inst_procs = make(map[string]int, len(program.inst_keys))
+		for pi, k in program.inst_keys {
 			if _, dup := c.inst_procs[k]; !dup {
 				c.inst_procs[k] = pi
 			}
@@ -722,17 +774,27 @@ pkg_resolve_inst :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, key: string) ->
 		c.inst_procs_ready = true
 	}
 	idx, ok := c.inst_procs[key]
-	if !ok || idx < 0 || idx >= len(m.reachable) || !m.reachable[idx] {
+	if !ok || idx < 0 || idx >= len(program.procs) {
 		return 0, false
 	}
 	return idx, true
 }
 
 @(private)
-pkg_resolve_global :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string) -> (int, bool) {
+pkg_resolve_inst :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, key: string) -> (int, bool) {
+	idx, ok := pkg_lookup_inst(c, m.program, key)
+	if !ok || idx >= len(m.reachable) || !m.reachable[idx] {
+		return 0, false
+	}
+	return idx, true
+}
+
+// pkg_lookup_global finds a global by name (first occurrence wins).
+@(private)
+pkg_lookup_global :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, name: string) -> (int, bool) {
 	if !c.globals_ready {
-		c.globals_by_name = make(map[string]int, len(m.program.globals))
-		for &g, i in m.program.globals {
+		c.globals_by_name = make(map[string]int, len(program.globals))
+		for &g, i in program.globals {
 			if _, dup := c.globals_by_name[g.name]; !dup {
 				c.globals_by_name[g.name] = i
 			}
@@ -740,20 +802,34 @@ pkg_resolve_global :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string)
 		c.globals_ready = true
 	}
 	idx, ok := c.globals_by_name[name]
-	if !ok || idx < 0 || idx >= len(m.global_offsets) || m.global_offsets[idx] < 0 {
+	if !ok || idx < 0 || idx >= len(program.globals) {
 		return 0, false
 	}
 	return idx, true
 }
 
 @(private)
-pkg_resolve_type :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, key: string) -> (types.ID, bool) {
+pkg_resolve_global :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string) -> (int, bool) {
+	idx, ok := pkg_lookup_global(c, m.program, name)
+	if !ok || idx >= len(m.global_offsets) || m.global_offsets[idx] < 0 {
+		return 0, false
+	}
+	return idx, true
+}
+
+@(private)
+pkg_lookup_type :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, key: string) -> (types.ID, bool) {
 	if !c.type_keys_ready {
-		c.type_keys = types.build_key_index(&m.program.types)
+		c.type_keys = types.build_key_index(&program.types)
 		c.type_keys_ready = true
 	}
 	id, ok := c.type_keys[key]
 	return id, ok
+}
+
+@(private)
+pkg_resolve_type :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, key: string) -> (types.ID, bool) {
+	return pkg_lookup_type(c, m.program, key)
 }
 
 // pkg_emit_try_replay splices a cached procedure at the current text position.
@@ -783,6 +859,7 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 		ri, found = e.by_name[pd.name]
 	}
 	if !found {
+		if c.debug { fmt.eprintfln("pkg emit: no record for %q", pd.name) }
 		return false
 	}
 	rec := &e.records[ri]
@@ -791,6 +868,7 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	// in its instructions without a relocation.
 	if rec.uses_tls && !e.tls_ok {
 		if pkg_tls_fp(m) != e.tls_fp {
+			if c.debug { fmt.eprintfln("pkg emit: TLS layout differs for %q", pd.name) }
 			return false
 		}
 		e.tls_ok = true
@@ -800,30 +878,36 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	for fix in rec.call_fixups {
 		if fix.inst {
 			if _, ok := pkg_resolve_inst(c, m, fix.callee); !ok {
+				if c.debug { fmt.eprintfln("pkg emit: unresolved call target (inst) %q in %q", fix.callee, pd.name) }
 				return false
 			}
 		} else if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
+			if c.debug { fmt.eprintfln("pkg emit: unresolved call target %q in %q", fix.callee, pd.name) }
 			return false
 		}
 	}
 	for fix in rec.proc_value_fixups {
 		if fix.inst {
 			if _, ok := pkg_resolve_inst(c, m, fix.callee); !ok {
+				if c.debug { fmt.eprintfln("pkg emit: unresolved proc value (inst) %q in %q", fix.callee, pd.name) }
 				return false
 			}
 		} else if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
+			if c.debug { fmt.eprintfln("pkg emit: unresolved proc value %q in %q", fix.callee, pd.name) }
 			return false
 		}
 	}
 	for rel in rec.relocations {
 		if rel.class == PKG_REL_GLOBAL {
 			if _, ok := pkg_resolve_global(c, m, rel.global); !ok {
+				if c.debug { fmt.eprintfln("pkg emit: unresolved global %q in %q", rel.global, pd.name) }
 				return false
 			}
 		}
 	}
 	for fix in rec.ti_fixups {
 		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
+			if c.debug { fmt.eprintfln("pkg emit: unresolved type %q in %q", fix.key, pd.name) }
 			return false
 		}
 	}
@@ -914,6 +998,9 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	}
 	c.replayed[i] = true
 	c.pkg_replayed[p] = true
+	if c.debug {
+		fmt.eprintfln("pkg emit: replayed %q (%d bytes, %d call fixups, %d relocations)", pd.name, len(rec.text), len(rec.call_fixups), len(rec.relocations))
+	}
 	if rec.inst_key != "" {
 		c.spec_replayed += 1
 	}
@@ -960,6 +1047,9 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 		}
 		rr := capture.proc_ranges[i]
 		if !pkg_proc_cacheable(m, i, rr) {
+			if c.debug {
+				fmt.eprintfln("pkg emit: not storing %q (text %d..%d)", m.program.procs[i].name, rr.start, rr.end)
+			}
 			continue
 		}
 		pw_string(&w, m.program.procs[i].name)
@@ -968,6 +1058,9 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 			inst = m.program.inst_keys[i]
 		}
 		pw_string(&w, inst)
+		if c.debug {
+			fmt.eprintfln("pkg emit: storing %q (%d bytes, inst %v)", m.program.procs[i].name, rr.end - rr.start, inst != "")
+		}
 		pw_i64(&w, i64(rr.start))
 		pw_u8(&w, 1 if capture.proc_tls != nil && capture.proc_tls[i] else 0)
 		pw_bytes(&w, m.e.code[rr.start:rr.end])

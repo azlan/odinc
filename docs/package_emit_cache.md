@@ -112,7 +112,11 @@ checked body and the package identity:
   the same bounds to its own procedure index;
 - it emitted no shared helper code inside its range: no helper-call, hasher,
   map-info or map-cell fixups (those helpers are lazily emitted into the text
-  and shared between procedures);
+  and shared between procedures), and no helper offset (hash/equality routine,
+  map info, map cell, byte/cstring hasher) falls inside its text range. The
+  second part matters because a helper emitted *inside* a procedure is patched
+  immediately and never appears as a fixup, so the fixup lists alone would
+  accept the procedure and replay it without the helper;
 - no `.text`/`.bss` relocation target;
 - no call to a generic specialization without a portable instantiation key
   (same reason as above; the callee would be resolved by a name that is not
