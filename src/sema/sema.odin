@@ -5969,8 +5969,9 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 				stride_ac := types.size_of(env.tt, info_ac.elem)
 				is_mat_ac := types.kind_of(env.tt, strip_distinct_id(env.tt, arr_type_ac)) == .Matrix
 				ok_ac := true
-				covered_ac := make([dynamic]Key_Index_Range, 0, len(e.args))
-				defer delete(covered_ac)
+				has_des_ac := literal_has_designators(e)
+				covered_ac := key_index_cache_make(len(e.args) if has_des_ac else 0)
+				defer key_index_cache_destroy(&covered_ac)
 				for arg_ac, i_ac in e.args {
 					if arg_ac == nil {
 						continue
@@ -6032,7 +6033,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						break
 					}
 					if is_range_ac {
-						if !key_index_add_range(&covered_ac, i64(idx_ac), i64(hi_ac - 1)) {
+						if has_des_ac && !key_index_add_range(&covered_ac, i64(idx_ac), i64(hi_ac - 1)) {
 							diag.add(env.diags, e.pos, "overlapping field range index %d %s %d for array literal", idx_ac, op_ac, hi_ac - 1)
 							ok_ac = false
 							break
@@ -6048,7 +6049,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						ok_ac = false
 						break
 					}
-					if !is_range_ac && !key_index_add_index(&covered_ac, i64(idx_ac)) {
+					if has_des_ac && !is_range_ac && !key_index_add_index(&covered_ac, i64(idx_ac)) {
 						diag.add(env.diags, e.pos, "duplicate field index %d for array literal", idx_ac)
 						ok_ac = false
 						break
@@ -6152,8 +6153,9 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			defer delete(los_lit)
 			his_lit := make([dynamic]int, 0, len(e.args))
 			defer delete(his_lit)
-			covered_lit := make([dynamic]Key_Index_Range, 0, len(e.args))
-			defer delete(covered_lit)
+			has_des_lit := literal_has_designators(e)
+			covered_lit := key_index_cache_make(len(e.args) if has_des_lit else 0)
+			defer key_index_cache_destroy(&covered_lit)
 			max_hi_lit := 0
 			ok_lit := true
 			for arg_lit, i_lit in e.args {
@@ -6205,7 +6207,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 					break
 				}
 				if is_range_lit {
-					if !key_index_add_range(&covered_lit, i64(idx_lit), i64(hi_lit - 1)) {
+					if has_des_lit && !key_index_add_range(&covered_lit, i64(idx_lit), i64(hi_lit - 1)) {
 						diag.add(env.diags, err_pos_lit, "overlapping field range index %d %s %d for array literal", idx_lit, op_lit, hi_lit - 1)
 						ok_lit = false
 						break
@@ -6226,7 +6228,7 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						ok_lit = false
 						break
 					}
-					if !key_index_add_index(&covered_lit, i64(idx_lit)) {
+					if has_des_lit && !key_index_add_index(&covered_lit, i64(idx_lit)) {
 						diag.add(env.diags, err_pos_lit, "duplicate field index %d for array literal", idx_lit)
 						ok_lit = false
 						break
@@ -7381,8 +7383,8 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			key_min_off_c = types.info_of(env.tt, info.key_elem).enum_min_value
 		}
 		if has_symbolic {
-			covered_c := make([dynamic]Key_Index_Range, 0, len(e.args))
-			defer delete(covered_c)
+			covered_c := key_index_cache_make(len(e.args))
+			defer key_index_cache_destroy(&covered_c)
 			for arg, i in e.args {
 				kexpr := e.key_exprs[i] if i < len(e.key_exprs) else nil
 				// Compacted prefix entries sit at their own slot; every entry
@@ -17244,28 +17246,77 @@ Key_Index_Range :: struct {
 	hi: i64,
 }
 
+// Covered-index set for an aggregate literal, plus the highest covered index.
+// Designators are almost always in increasing order, so max_hi turns the
+// common case into an O(1) append instead of a scan over every interval.
 @(private)
-key_index_add_index :: proc(ranges: ^[dynamic]Key_Index_Range, index: i64) -> bool {
-	for v in ranges^ {
+Key_Index_Cache :: struct {
+	ranges: [dynamic]Key_Index_Range,
+	max_hi: i64,
+}
+
+@(private)
+key_index_cache_make :: proc(cap: int) -> Key_Index_Cache {
+	return Key_Index_Cache{ranges = make([dynamic]Key_Index_Range, 0, cap), max_hi = -1}
+}
+
+@(private)
+key_index_cache_destroy :: proc(cache: ^Key_Index_Cache) {
+	delete(cache.ranges)
+}
+
+@(private)
+key_index_add_index :: proc(cache: ^Key_Index_Cache, index: i64) -> bool {
+	if index > cache.max_hi {
+		cache.max_hi = index
+		append(&cache.ranges, Key_Index_Range{lo = index, hi = index})
+		return true
+	}
+	for v in cache.ranges {
 		if v.lo <= index && index <= v.hi {
 			return false
 		}
 	}
-	append(ranges, Key_Index_Range{lo = index, hi = index})
+	append(&cache.ranges, Key_Index_Range{lo = index, hi = index})
 	return true
 }
 
 @(private)
-key_index_add_range :: proc(ranges: ^[dynamic]Key_Index_Range, lo, hi: i64) -> bool {
-	for &v in ranges^ {
+key_index_add_range :: proc(cache: ^Key_Index_Cache, lo, hi: i64) -> bool {
+	if lo > cache.max_hi {
+		cache.max_hi = hi
+		append(&cache.ranges, Key_Index_Range{lo = lo, hi = hi})
+		return true
+	}
+	for &v in cache.ranges {
 		if hi < v.lo { continue }
 		if lo > v.hi { continue }
 		if v.hi < hi { v.hi = hi }
 		if lo < v.lo { v.lo = lo }
+		if hi > cache.max_hi { cache.max_hi = hi }
 		return false
 	}
-	append(ranges, Key_Index_Range{lo = lo, hi = hi})
+	if hi > cache.max_hi { cache.max_hi = hi }
+	append(&cache.ranges, Key_Index_Range{lo = lo, hi = hi})
 	return true
+}
+
+// Whether any element of an aggregate literal carries a designator. Without
+// one every element sits at its own position, so the covered-index bookkeeping
+// (and its diagnostics) can be skipped entirely.
+@(private)
+literal_has_designators :: proc(e: ^ast.Expr) -> bool {
+	for k in e.key_exprs {
+		if k != nil {
+			return true
+		}
+	}
+	for n in e.arg_names {
+		if n != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Check a keyed array/simd/matrix literal. arr_id may be types.INVALID when
@@ -17298,8 +17349,9 @@ check_keyed_array_literal :: proc(c: ^Checker, e: ^ast.Expr, elem: types.ID, arr
 	defer delete(los)
 	his := make([dynamic]int, 0, len(e.args))
 	defer delete(his)
-	covered := make([dynamic]Key_Index_Range, 0, len(e.args))
-	defer delete(covered)
+	has_des := literal_has_designators(e)
+	covered := key_index_cache_make(len(e.args) if has_des else 0)
+	defer key_index_cache_destroy(&covered)
 	max_hi := 0
 	for arg, i in e.args {
 		kexpr: ^ast.Expr = nil
@@ -17401,7 +17453,7 @@ check_keyed_array_literal :: proc(c: ^Checker, e: ^ast.Expr, elem: types.ID, arr
 			return nil
 		}
 		if is_range {
-			if !key_index_add_range(&covered, i64(lo), i64(hi - 1)) {
+			if has_des && !key_index_add_range(&covered, i64(lo), i64(hi - 1)) {
 				diag.add(c.diags, err_pos, "overlapping field range index %d %s %d for array literal", lo, op_text, hi - 1)
 				return nil
 			}
@@ -17418,7 +17470,7 @@ check_keyed_array_literal :: proc(c: ^Checker, e: ^ast.Expr, elem: types.ID, arr
 				diag.add(c.diags, err_pos, "index %d is out of bounds (0..<%d) for array literal", lo, declared_n)
 				return nil
 			}
-			if !key_index_add_index(&covered, i64(lo)) {
+			if has_des && !key_index_add_index(&covered, i64(lo)) {
 				diag.add(c.diags, err_pos, "duplicate field index %d for array literal", lo)
 				return nil
 			}
