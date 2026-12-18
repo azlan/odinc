@@ -440,8 +440,10 @@ Load_Context :: struct {
 	// sym_cache memoizes symbol_lookup during the rewrite walk: names repeat
 	// heavily per file and the map probe is far more expensive than a
 	// direct-mapped compare. Entries are keyed by (package, file) so a stale
-	// entry can never be returned across files.
-	sym_cache: [1024]Sym_Cache,
+	// entry can never be returned across files. Heap-allocated: Load_Context
+	// values are built per rewritten body, and the table must not be zeroed
+	// with them.
+	sym_cache: ^[1024]Sym_Cache,
 	needs_runtime: bool,
 	ok:         bool,
 }
@@ -492,6 +494,10 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		delete(main_text_scan)
 	}
 
+	ctx.sym_cache = new([1024]Sym_Cache)
+	// Deferred bodies keep the rewrite state (and this cache) alive past
+	// load_program, exactly like the package tables.
+	defer if !ctx.lazy_retained { free(ctx.sym_cache) }
 	reserve(&ctx.packages, 512)
 	main_files: [dynamic]^ast.File
 	append(&main_files, main_file)
@@ -2379,8 +2385,8 @@ sym_cache_index :: #force_inline proc(name: string) -> int #no_bounds_check {
 // (package, file, name) is exact; a miss falls back to the real lookup.
 @(private)
 symbol_lookup_cached :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: string) -> (string, bool) #no_bounds_check {
-	if name == "_" {
-		return "", false
+	if name == "_" || ctx.sym_cache == nil {
+		return symbol_lookup(ctx, pkg_index, name)
 	}
 	e := &ctx.sym_cache[sym_cache_index(name)]
 	if e.valid && e.pkg == i32(pkg_index) && e.file == i32(ctx.rewrite_file_idx) && e.name == name {
@@ -2663,6 +2669,7 @@ Lazy_Rewrite_State :: struct {
 	// One dedupe set per file, like the eager rewrite pass (a fresh set per
 	// body turns the insert into a quadratic rehash).
 	types_seen:     Type_Seen,
+	sym_cache:      ^[1024]Sym_Cache,
 }
 
 @(private)
@@ -2676,6 +2683,7 @@ lazy_rewrite_body :: proc(ctx_raw: rawptr, file: ^ast.File, proc_index: int, stm
 	wc.ok = true
 	wc.incremental_rc = st.incremental_rc
 	wc.types_seen = st.types_seen
+	wc.sym_cache = st.sym_cache
 	loc := File_Loc{path = st.path, text = st.text}
 	defer delete(loc.line_starts)
 	for s in stmts {
@@ -2708,6 +2716,7 @@ install_lazy_rewrite :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, l
 		st.text = loc.text
 	}
 	st.incremental_rc = ctx.incremental_rc
+	st.sym_cache = ctx.sym_cache
 	if parser2_enabled {
 		lf: ^parser2.Lazy_File
 		for pd in f.procs {
