@@ -8325,6 +8325,58 @@ CONST_CHECK :: proc() {
 	if !((S{}) < (S{.a})) { os.exit(25) }
 }'
 
+# A 128-bit bit set is a 2-word value: ordering must still be subset/superset
+# over the whole value, not a numeric compare of the limbs (or of the low word
+# only, which made {64} < {63} true because both low words are empty).
+build_and_run bitset128_subset_compare 0 'package main
+
+import "core:os"
+
+BS :: bit_set[0..<128]
+BA :: bit_set[0..<128; [2]u64]
+BD :: distinct bit_set[0..<128]
+
+packed :: proc(a, b: BS) -> int {
+	r := 0
+	if a < b  { r |= 1 }
+	if a <= b { r |= 2 }
+	if a > b  { r |= 4 }
+	if a >= b { r |= 8 }
+	if a == b { r |= 16 }
+	return r
+}
+
+main :: proc() {
+	if packed(BS{64}, BS{63}) != 0 { os.exit(1) }
+	if packed(BS{63}, BS{64}) != 0 { os.exit(2) }
+	if packed(BS{64}, BS{}) != (4|8) { os.exit(3) }
+	if packed(BS{}, BS{64}) != (1|2) { os.exit(4) }
+	if packed(BS{64, 65}, BS{64, 66}) != 0 { os.exit(5) }
+	if packed(BS{64, 65}, BS{64}) != (4|8) { os.exit(6) }
+	if packed(BS{64}, BS{64}) != (2|8|16) { os.exit(7) }
+	if packed(BS{}, BS{}) != (2|8|16) { os.exit(8) }
+	if packed(BS{0, 64, 127}, BS{0, 64}) != (4|8) { os.exit(9) }
+	if packed(BS{0, 64}, BS{0, 64, 127}) != (1|2) { os.exit(10) }
+	if packed(BS{0}, BS{64}) != 0 { os.exit(11) }
+	if packed(BS{64}, BS{0}) != 0 { os.exit(12) }
+	if packed(BS{0, 63}, BS{64}) != 0 { os.exit(13) }
+	// The same rules for an explicit array backing.
+	if (BA{64}) < (BA{63}) { os.exit(14) }
+	if (BA{64}) >= (BA{0}) { os.exit(15) }
+	if !((BA{0, 64}) >= (BA{64})) { os.exit(16) }
+	// Runtime values through the 16-byte parameter ABI.
+	x := BS{64}
+	y := BS{63}
+	if x < y { os.exit(17) }
+	if x >= y { os.exit(18) }
+	if !(x > BS{}) { os.exit(19) }
+	if !(BS{} < x) { os.exit(20) }
+	// Distinct bit sets take the same path.
+	da := BD{64}
+	if da < (BD{63}) { os.exit(21) }
+	if !(BD{0, 64} >= da) { os.exit(22) }
+}'
+
 # CPU feature detection: cpuid/xgetbv lower to real instructions, and
 # feature bits whose hardware path would execute a stubbed llvm.x86
 # intrinsic are masked off so the fallback paths stay selected.

@@ -11574,6 +11574,54 @@ emit_bitset128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_bool_from_flags(e, .E if expr.binary_op == .Eq else .NE)
 		return
 	}
+	if expr.binary_op == .Lt || expr.binary_op == .Le || expr.binary_op == .Gt || expr.binary_op == .Ge {
+		// Bit set ordering is subset/superset over the whole value, not a
+		// numeric compare of the limbs: `<=` is (lhs &~ rhs) == {}, `>=` is
+		// (rhs &~ lhs) == {}, and the strict forms additionally require
+		// lhs != rhs. The scalar path below only ever sees the low word, so a
+		// 128-bit set must be handled here where both limbs are in slots.
+		strict := expr.binary_op == .Lt || expr.binary_op == .Gt
+		subset := expr.binary_op == .Lt || expr.binary_op == .Le
+		false_l := new_label(p)
+		done_l := new_label(p)
+		mov_r64_m64(e, .RAX, .RBP, -i32(t1))
+		mov_r64_m64(e, .RDX, .RBP, -i32(t1) + 8)
+		mov_r64_m64(e, .RCX, .RBP, -i32(t2))
+		mov_r64_m64(e, .R8, .RBP, -i32(t2) + 8)
+		if strict {
+			// Inequality is checked first: the subset/superset computation
+			// below overwrites RCX and R8.
+			mov_r64_r64(e, .R9, .RAX)
+			xor_r64_r64(e, .R9, .RCX)
+			mov_r64_r64(e, .R10, .RDX)
+			xor_r64_r64(e, .R10, .R8)
+			or_r64_r64(e, .R9, .R10)
+			test_r64_r64(e, .R9, .R9)
+			emit_jcc(p, .E, false_l)
+		}
+		if subset {
+			not_r64(e, .RCX)
+			not_r64(e, .R8)
+			and_r64_r64(e, .RAX, .RCX)
+			and_r64_r64(e, .RDX, .R8)
+		} else {
+			not_r64(e, .RAX)
+			not_r64(e, .RDX)
+			and_r64_r64(e, .RCX, .RAX)
+			and_r64_r64(e, .R8, .RDX)
+			mov_r64_r64(e, .RAX, .RCX)
+			mov_r64_r64(e, .RDX, .R8)
+		}
+		or_r64_r64(e, .RAX, .RDX)
+		test_r64_r64(e, .RAX, .RAX)
+		emit_jcc(p, .NE, false_l)
+		mov_r32_imm32(e, .RAX, 1)
+		emit_jmp(p, done_l)
+		bind_label(p, false_l)
+		xor_r32_r32(e, .RAX, .RAX)
+		bind_label(p, done_l)
+		return
+	}
 	for half in 0 ..< 2 {
 		off := i32(half * 8)
 		mov_r64_m64(e, .RAX, .RBP, -i32(t1) + off)
@@ -14339,7 +14387,8 @@ case .Complex_Construct:
 		}
 		if (left_kind == .Bit_Set && types.size_of(&p.m.program.types, expr.left.type) == 16) || (types.kind_of(&p.m.program.types, expr.right.type) == .Bit_Set && types.size_of(&p.m.program.types, expr.right.type) == 16) {
 			bsop := expr.binary_op
-			if bsop == .Add || bsop == .Sub || bsop == .And || bsop == .Or || bsop == .Xor || bsop == .AndNot || bsop == .Eq || bsop == .Ne {
+			if bsop == .Add || bsop == .Sub || bsop == .And || bsop == .Or || bsop == .Xor || bsop == .AndNot || bsop == .Eq || bsop == .Ne ||
+			   bsop == .Lt || bsop == .Le || bsop == .Gt || bsop == .Ge {
 				emit_bitset128_binary(p, expr)
 				return
 			}
