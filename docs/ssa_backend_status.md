@@ -1,10 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.19 complete (an SSA procedure may call context-free direct
-procedures, which widened coverage and exposed several latent lowering bugs -
-now fixed: bit-set subset comparisons, aggregate arithmetic rejection,
-builtin calls, pointer conversions, pair zero values and typed temps. The
-inliner's phantom switch bindings are fixed in sema). Opt-in via
+Status: M8.20 complete (static `type_info_of` through a patched MIR fixup,
+`len` of maps, bool conversions, nil comparison of map/dynamic headers; map
+lookup/insert/delete/clear lower but still fall back because they must call
+builtin wrapper procedures, and allowing those calls miscompiles the
+compiler). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -108,7 +108,10 @@ Covered operations (one-word `Int` and `Float` value classes):
   slicing multi-pointers (`p[lo:hi]` with an unknown length, `p[lo:]` as a
   pointer);
 - bit-set comparisons with Odin's semantics: bit equality for `==`/`!=`,
-  subset/superset (`(x &~ y) == 0`) for the orderings, word by word.
+  subset/superset (`(x &~ y) == 0`) for the orderings, word by word;
+- static `type_info_of(T)` as a patched Type_Info address, `len` of maps,
+  bool <-> integer conversions through the one-byte representation, and nil
+  comparison of map/dynamic-array headers (their data word).
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -126,12 +129,23 @@ ones included. Direct code may call SSA procedures (the SSA side ignores the
 context register). Foreign procedures themselves are still rejected by
 lowering.
 
-F16 arithmetic, bit-set masking beyond the integer-view forms, type info,
-foreign calls, atomics, append/make/free/new, or-else, `for` over strings,
-indirect calls, map operations, builtin stub (`__builtin$*`) and simd/matrix
-procedures, and anything else the IR lowering does not support fall back
-today. Aggregate hashing and map values are not covered either;
-matrix/quaternion/simd equality is outside the subset.
+F16 arithmetic, bit-set masking beyond the integer-view forms, dynamic type
+info (a runtime type id), foreign calls, atomics, append/make/free/new,
+or-else, `for` over strings, indirect calls, map operations other than `len`
+(see below), builtin stub (`__builtin$*`) and simd/matrix procedures, and
+anything else the IR lowering does not support fall back today. Aggregate
+hashing is not covered either; matrix/quaternion/simd equality is outside
+the subset.
+
+Map indexing, membership, insertion, deletion and clearing lower (through
+`map_lookup_dynamic`/`__dynamic_map_set_without_hash`/`map_erase_dynamic`/
+`map_clear_dynamic` and a Map_Info reference patched like a procedure
+address), but those runtime helpers are builtin wrapper procedures, and
+allowing SSA procedures to call builtin wrappers makes the SSA-built
+compiler miscompile its own frontend (the self-check reports bogus type
+errors; rejecting the wrapper calls restores it). The root cause is not
+isolated, so the wrapper calls stay rejected and those map operations fall
+back per procedure. `len(m)` reads the header directly and is lowered.
 
 ## IR passes (M8.4)
 
@@ -537,6 +551,55 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.20 evidence
+
+**Type info.** A static `type_info_of(T)` becomes a `Type_Info` IR value
+selected as a new `Type_Info_Addr` MIR op: a RIP-relative `lea` whose
+relocation joins the existing `ti_fixups`, patched after the type info blobs
+are emitted (and replayed with the package range by the emit caches, exactly
+like a procedure address). The dynamic form (a runtime type id indexing the
+table) still falls back.
+
+**Maps.** A Map_Info IR value and MIR `Map_Info_Addr` op materialize the map
+info address through the existing map-info fixups; `m[k]`, `k in m`,
+`m[k] = v`, `delete_key`, `clear` and `len` lower with the direct emitter's
+packed-cell address math. `len(m)` reads the header and is lowered. The other
+operations call runtime helpers that are builtin wrapper procedures: making
+those calls legal in SSA broke the SSA-built compiler itself (the self-check
+reported bogus type errors such as "array length must be a compile-time
+constant"; rejecting the wrapper calls restores it, and a package/commit
+bisect put the failure at the wrapper allowance, with no invalid memory
+access under valgrind). The root cause is not isolated, so wrapper calls stay
+rejected and those map operations are per-procedure fallbacks.
+
+**bool and nil headers.** `bool` converts through its one-byte integer
+representation (bitcast to u8 then extend), and a map or dynamic array
+compares with `nil` through its header's data word.
+
+**make/append/free/new** stay documented per-procedure fallbacks: they are
+the direct emitter's inline allocator sequences rather than a helper call.
+
+Evidence:
+
+- **Differential**: `src/ir` 32 test functions pass with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; new pair cases `map_ops`,
+  `type_info_of`, `bool_conversions_map_nil`.
+- **Fuzz**: 300 random scalar programs (seed 42) agree across
+  direct/linear/spill (0 disagreements).
+- **Self-host**: the gen1/gen2 chain passes the whole `src/ir` corpus
+  (32/32) as `ODINC_BIN` (16 MB stack).
+- **Coverage**: bst build under `-backend:ssa`: 120 emitted / 324 fell back
+  (M8.19: 112 / 332). Self-host odinc build: 884 emitted / 2702 fell back
+  (M8.19: 849 / 2704), 58519 vregs linear (1692 spilled, 41112 in
+  registers, 227 splits).
+- **Instructions**: unchanged this round (no allocator change):
+  pressure_loop 210.0M, fib30 75.39M, call_heavy 180.0M, pressure_straight
+  156.
+- **Suites**: full default suite: all unit packages green, e2e 689 passed,
+  1 failed - the load-flaky bst timing gate (237 ms under the parallel
+  load). Full e2e under `ODINC_BACKEND=ssa`: 687 passed, 3 failed - only
+  the incremental-daemon tests, intentionally bypassed under SSA.
 
 ### M8.19 evidence
 
@@ -1156,18 +1219,20 @@ existing linear scan.
 ## Known gaps / next
 
 1. Aggregate coverage is partial: no aggregate hashing, no map operations
-   (indexing, membership, literals) or map/dynamic aggregate values beyond
-   address passing, matrix/quaternion/simd equality falls back, and
-   Blit/Mem_Zero unrolling caps at 256 bytes. Bit-set values are only
-   lowered up to 16 bytes; a one-word set can flow through `in` and literals
-   but its own load/store is outside the SSA subset.
+   beyond `len` (see the builtin-wrapper finding above), no map literals or
+   map/dynamic aggregate values beyond address passing,
+   matrix/quaternion/simd equality falls back, and Blit/Mem_Zero unrolling
+   caps at 256 bytes. Bit-set values are only lowered up to 16 bytes; a
+   one-word set can flow through `in` and literals but its own load/store is
+   outside the SSA subset.
 2. String/slice ordering/content compare is an IR loop per site; a shared
    emitted helper (like the direct emitter's ensure_type_equal helpers) would
    reduce IR size on large programs.
-3. More statement/expression lowering: or-else, type info, append/make/free/
-   new (their runtime helpers are not SSA-emittable yet), atomics, `for` over
-   strings, indirect calls, `component`, and the inline-only builtins the
-   direct emitter expands at the call site (e.g. `c_va_start`).
+3. More statement/expression lowering: or-else, dynamic type info, append/
+   make/free/new (their runtime helpers are not SSA-emittable yet), atomics,
+   `for` over strings, indirect calls, `component`, and the inline-only
+   builtins the direct emitter expands at the call site (e.g.
+   `c_va_start`).
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply.

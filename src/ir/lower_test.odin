@@ -2110,6 +2110,9 @@ main :: proc() -> int {
 		// clear, through the runtime helpers and the packed-cell layout.
 		"map_ops",
 		`package main
+map_len :: #force_no_inline proc(m: map[int]int) -> int {
+	return len(m)
+}
 get :: #force_no_inline proc(m: map[int]int, k: int) -> int {
 	return m[k]
 }
@@ -2124,7 +2127,7 @@ main :: proc() -> int {
 	if get(m, 5) != 0 { return 2 }
 	if !has(m, 4) { return 3 }
 	if has(m, 5) { return 4 }
-	if len(m) != 2 { return 5 }
+	if map_len(m) != 2 { return 5 }
 	_, _ = delete_key(&m, 3)
 	if has(m, 3) { return 6 }
 	if len(m) != 1 { return 7 }
