@@ -248,8 +248,32 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 	}
 	toks := make([]Token, cap)
 	n := 0
+	text := file.text
 	for {
-		skip_trivia(&l)
+		// Fast trivia path: consume a plain whitespace run right here. The
+		// common token is preceded only by spaces/tabs/newlines, and a call
+		// to skip_trivia costs more than the run itself; comments, line
+		// continuations and file tags still go through the full scanner.
+		{
+			p := l.pos
+			for p < text_len {
+				cl := TRIVIA_CLASS[text[p]]
+				if cl == 0 {
+					break
+				}
+				if cl == 2 {
+					l.line += 1
+				}
+				p += 1
+			}
+			l.pos = p
+			if p < text_len {
+				c := text[p]
+				if c == '/' || c == '#' || c == '\\' {
+					skip_trivia(&l)
+				}
+			}
+		}
 		if l.pos >= text_len {
 			break
 		}
@@ -464,9 +488,16 @@ skip_trivia :: #force_inline proc(l: ^Lexer) #no_bounds_check {
 			continue
 		}
 		if c == '/' && p + 1 < n && text[p + 1] == '/' {
+			// Skip the comment text with memchr: a byte loop here costs a
+			// load/compare/increment per comment byte, and comments are a
+			// large share of stdlib source.
 			q := p + 2
-			for q < n && text[q] != '\n' {
-				q += 1
+			if q < n {
+				if f := memchr(rawptr(uintptr(raw_data(text)) + uintptr(q)), 10, n - q); f != nil {
+					q = int(uintptr(f) - uintptr(raw_data(text)))
+				} else {
+					q = n
+				}
 			}
 			l.pos = q
 			continue
