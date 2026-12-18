@@ -194,8 +194,10 @@ incomplete (section 8.3).
    `Pkg_Emit_Cache.aborted`, `Emitted_Module.failed` propagates, and no image
    is produced - an empty body can never be emitted.
 3. **One retry from source.** A failed or abandoned pruned check, or an
-   aborted emission, re-runs `compile_and_link` once with `prune = false`. The
-   retry cannot prune, so it cannot loop.
+   aborted emission, re-runs `compile_and_link` once with `prune = false` and
+   the package emission cache disabled. The retry cannot prune, so it cannot
+   loop, and it is a plain build: replaying records into an attempt that
+   already failed once could fail again with no retry left.
 4. **Image cache separation.** A marker is folded into the whole-program
    context and content keys of a prunable run, so a pruned image lives in its
    own key space and a full build can never be served one.
@@ -249,7 +251,11 @@ instead of ~108, but the attempt is then discarded for one of two reasons:
 
 The retry re-checks from source, so the build is slightly slower than without
 pruning (209 ms vs ~190 ms in the same window, hello 186.8 vs 178.5) while the
-saved work is real (~50 ms of sema). A small fully covered program prunes,
+saved work is real (~50 ms of sema). After the store coverage grew, an
+interleaved re-measurement is parity rather than a win: bst 192-199 ms pruned
+vs 194-199 ms plain, hello 207-216 vs 219-229 - the pruned check saves
+~35-40 ms of sema but pays ~20 ms of interface load and still retries on an
+emission miss. A small fully covered program prunes,
 replays and matches a normal build byte for byte.
 
 Progress since (docs/iface_payload_manifest.md): specialization records are

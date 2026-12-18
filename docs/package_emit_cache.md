@@ -74,6 +74,11 @@ embed it, exactly as for interfaces. Two programs that import the same package
 at the same flattened index with the same dependencies share entries; a
 different import order does not.
 
+Because entries are shared, they are not first-writer-wins: a later build
+merges its new records into the existing blob by procedure identity (old
+records are copied verbatim, the header count is updated), so one early
+program with a small reachable set cannot fix a package's coverage forever.
+
 There is no shape fingerprint in the key (v1 had one). Everything a record
 embeds from the rest of the program is symbolic and resolved at replay, so a
 different program can reuse entries.
@@ -83,6 +88,7 @@ different program can reuse entries.
 | reference | stored as | resolved at replay |
 | --- | --- | --- |
 | call / proc-value fixup | callee procedure name, or portable instantiation key for a generic specialization | name/key -> procedure index (must be reachable) |
+| call into the middle of a procedure (nested body, local entry) | owner identity + offset inside the owner's text | owner must have been replayed unchanged; patched as owner start + offset |
 | type-info fixup | canonical type key (`types.type_key`) | key index of the emitting table |
 | map info / map cell data fixup | canonical type key | key validated at replay; helper materialized by the finalize passes |
 | hasher dispatch fixup | canonical type key | key validated at replay; hasher materialized by the finalize passes |
