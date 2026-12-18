@@ -3913,6 +3913,43 @@ resolve_type_arg_const :: proc(env: ^Const_Env, e: ^ast.Expr, intrinsic: string)
 	return resolve_type_arg(env.tt, e, env.diags, intrinsic)
 }
 
+@(private)
+Builtin_Const_Def :: struct {
+	name:      string,
+	type_name: string,
+	value:     u64,
+}
+
+// Platform constant table for const_eval_expr's .Ident case. File scope so the
+// table is not rebuilt on the stack for every identifier evaluated.
+@(private)
+builtin_const_defs := [24]Builtin_Const_Def{
+	{"ODIN_ARCH", "Odin_Arch", 1},
+	{"ODIN_OS", "Odin_OS", 3},
+	{"ODIN_ENDIAN", "Odin_Endian", 0},
+	{"ODIN_PLATFORM_SUBTARGET", "Odin_Platform_Subtarget", 0},
+	{"ODIN_DEFAULT_TO_NIL_ALLOCATOR", "bool", 0},
+	{"ODIN_BEDROCK", "bool", 0},
+	{"ODIN_NO_CRT", "bool", 0},
+	{"ODIN_USE_SEPARATE_MODULES", "bool", 0},
+	{"ODIN_NO_ENTRY_POINT", "bool", 0},
+	{"__ODIN_LLVM_F16_SUPPORTED", "bool", 0},
+	{"ODIN_NO_RTTI", "bool", 0},
+	{"ODIN_DISABLE_ASSERT", "bool", 0},
+	{"ODIN_ERROR_POS_STYLE", "Error_Pos_Style", 0},
+	{"ODIN_OPTIMIZATION_MODE", "Odin_Optimization_Mode", 0},
+	{"ODIN_BUILD_MODE", "Odin_Build_Mode", 0},
+	{"NO_DEFAULT_TEMP_ALLOCATOR", "bool", 0},
+	{"ODIN_SANITIZER_FLAGS", "Odin_Sanitizer_Flags", 0},
+	{"ODIN_VALGRIND_SUPPORT", "bool", 0},
+	{"ODIN_NO_BOUNDS_CHECK", "bool", 0},
+	{"ODIN_NO_TYPE_ASSERT", "bool", 0},
+	{"ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "bool", 0},
+	{"ODIN_TEST", "bool", 0},
+	{"__ODIN_INTERNAL_BY_REFERENCE", "bool", 0},
+	{"ODIN_DEBUG", "bool", 0},
+}
+
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	if e.is_run && e.kind != .Call {
 		diag.add(env.diags, e.pos, "'#run' expects a procedure call")
@@ -4029,45 +4066,15 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			if cval_bstr, ok_bstr := make_builtin_string_const(env, e.name, e.pos); ok_bstr {
 				return cval_bstr, true
 			}
-			builtin_consts := [24]struct {
-				name: string,
-				type_name: string,
-				value: u64,
-			}{
-				{"ODIN_ARCH", "Odin_Arch", 1},
-				{"ODIN_OS", "Odin_OS", 3},
-				{"ODIN_ENDIAN", "Odin_Endian", 0},
-				{"ODIN_PLATFORM_SUBTARGET", "Odin_Platform_Subtarget", 0},
-				{"ODIN_DEFAULT_TO_NIL_ALLOCATOR", "bool", 0},
-				{"ODIN_BEDROCK", "bool", 0},
-				{"ODIN_NO_CRT", "bool", 0},
-				{"ODIN_USE_SEPARATE_MODULES", "bool", 0},
-				{"ODIN_NO_ENTRY_POINT", "bool", 0},
-				{"__ODIN_LLVM_F16_SUPPORTED", "bool", 0},
-				{"ODIN_NO_RTTI", "bool", 0},
-				{"ODIN_DISABLE_ASSERT", "bool", 0},
-				{"ODIN_ERROR_POS_STYLE", "Error_Pos_Style", 0},
-				{"ODIN_OPTIMIZATION_MODE", "Odin_Optimization_Mode", 0},
-				{"ODIN_BUILD_MODE", "Odin_Build_Mode", 0},
-				{"NO_DEFAULT_TEMP_ALLOCATOR", "bool", 0},
-				{"ODIN_SANITIZER_FLAGS", "Odin_Sanitizer_Flags", 0},
-				{"ODIN_VALGRIND_SUPPORT", "bool", 0},
-				{"ODIN_NO_BOUNDS_CHECK", "bool", 0},
-				{"ODIN_NO_TYPE_ASSERT", "bool", 0},
-				{"ODIN_DEFAULT_TO_PANIC_ALLOCATOR", "bool", 0},
-				{"ODIN_TEST", "bool", 0},
-				{"__ODIN_INTERNAL_BY_REFERENCE", "bool", 0},
-				{"ODIN_DEBUG", "bool", 0},
-			}
 			// Every builtin name starts with 'O', 'N' or '_' (ODIN_*,
 			// NO_DEFAULT_TEMP_ALLOCATOR, __ODIN_*): skip the table otherwise.
 			if len(e.name) > 0 && (e.name[0] == 'O' || e.name[0] == 'N' || e.name[0] == '_') {
-				for bc in builtin_consts {
+				for bc in builtin_const_defs {
 					if e.name == bc.name {
 						tid := types.BOOL if bc.type_name == "bool" else types.find_named(env.tt, bc.type_name)
 						if tid != types.INVALID {
 							bcv := bc.value
-							if bc.name == "ODIN_TEST" && test_mode_active {
+							if e.name == "ODIN_TEST" && test_mode_active {
 								bcv = 1
 							}
 							return Const_Value{type = tid, int_value = bcv}, true
