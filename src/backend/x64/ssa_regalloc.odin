@@ -1403,7 +1403,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 	}
 
 	// Benchmarking aid: ODINC_SSA_NOSPLIT disables interval splitting so the
-	// whole-interval spilling of M8.4 can be measured against it. Correctness
+	// whole-segment eviction path can be measured against it. Correctness
 	// never depends on it.
 	allow_split := os.get_env("ODINC_SSA_NOSPLIT", context.temp_allocator) == ""
 	active := make([dynamic]int) // segment indices, sorted by end
@@ -1486,8 +1486,8 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 				}
 			}
 			if victim >= 0 && segs[victim].start < segs[si].start {
-				can_split := !ra_split_unsafe(intervals[segs[victim].vreg].start, segs[si].start, lv.loops[:])
-				if can_split && ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], &clobbers, victim, segs[si].start, allow_split, &lv) {
+				can_split := allow_split && !ra_split_unsafe(intervals[segs[victim].vreg].start, segs[si].start, lv.loops[:])
+				if can_split && ra_split_victim(fn, &segs, seg_last, &slot_list, &alloc, &use_idx, intervals[:], &lv, victim, segs[si].start) {
 					ra_release(segs[victim].loc, &gp_used, &xmm_used)
 					ra_active_remove(&active, victim)
 					continue
@@ -1620,9 +1620,16 @@ ra_tail_dominated :: proc(use_idx: ^Ra_Use_Index, v, lo, hi: int, lv: ^Ra_Livene
 }
 
 // ra_split_victim cuts the active segment `vi` at position `p`: the head keeps
-// its register for the positions before `p`, the gap up to the next use is
-// spilled, and the remainder is re-queued for a second chance at a register.
-// Constants are rematerialized at every later use instead of being stored.
+// its register for the positions before `p` and the remainder of the range
+// lives in the segment's slot. Constants are rematerialized at every later use
+// instead of being stored.
+//
+// The remainder is deliberately not re-queued for a second chance at a
+// register: the tail's short segments then need a restore move at the loop
+// latch, which measured worse than the folded reloads a plain spill gets
+// (pressure_loop 244M vs 210M retired instructions; fib and call_heavy
+// unchanged, pressure_straight 182 vs 156).
+//
 // Returns false (leaving the segment untouched) when the split would separate
 // the spill store from a reload: the store at `p` must dominate every read of
 // the tail. The first reload must be on one straight-line path (same block),
@@ -1630,7 +1637,7 @@ ra_tail_dominated :: proc(use_idx: ^Ra_Use_Index, v, lo, hi: int, lv: ^Ra_Livene
 // the slot held before - a loop header reached without passing the store is
 // the usual case.
 @(private)
-ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, heap: ^Ra_Heap, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, call_positions: []int, clobbers: ^Ra_Clobbers, vi: int, p: int, requeue: bool, lv: ^Ra_Liveness) -> bool {
+ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, lv: ^Ra_Liveness, vi: int, p: int) -> bool {
 	v := segs[vi].vreg
 	end := segs[vi].end
 	iv := &intervals[v]
@@ -1649,15 +1656,6 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 	if u >= end {
 		return true
 	}
-	if !requeue {
-		// No second chance: the rest of the range simply lives in the slot.
-		ti := len(segs)
-		append(segs, Ra_Seg{vreg = v, start = p, end = end, slot_id = -1, next = -1, state = .Spilled, remat_inst = -1})
-		segs[seg_last[v]].next = ti
-		seg_last[v] = ti
-		ra_spill_seg(fn, &segs[ti], slot_list)
-		return true
-	}
 	if iv.remat == .Const && segs[vi].start > iv.start {
 		ti := len(segs)
 		append(segs, Ra_Seg{
@@ -1668,30 +1666,12 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 		seg_last[v] = ti
 		return true
 	}
-	if u > p {
-		// The value is saved right after the split and reloaded at the next use.
-		ti := len(segs)
-		append(segs, Ra_Seg{vreg = v, start = p, end = u, slot_id = -1, next = -1, state = .Spilled, remat_inst = -1})
-		segs[seg_last[v]].next = ti
-		seg_last[v] = ti
-		ra_spill_seg(fn, &segs[ti], slot_list)
-	}
-	weight := segs[vi].weight * f64(end - u) / f64(end - segs[vi].start + 1)
-	remat_inst := -1
-	if iv.remat == .Addr && segs[vi].start > iv.start {
-		remat_inst = iv.remat_inst
-	}
-	gp_mask, xmm_mask := ra_seg_clobber_mask(clobbers, u, end)
+	// The rest of the range simply lives in the slot.
 	ti := len(segs)
-	append(segs, Ra_Seg{
-		vreg = v, start = u, end = end, weight = weight, slot_id = -1, next = -1,
-		state = .Unhandled, remat_inst = remat_inst,
-		crossed_calls = ra_crossed_calls(call_positions, u, end),
-		gp_mask = gp_mask, xmm_mask = xmm_mask,
-	})
+	append(segs, Ra_Seg{vreg = v, start = p, end = end, slot_id = -1, next = -1, state = .Spilled, remat_inst = -1})
 	segs[seg_last[v]].next = ti
 	seg_last[v] = ti
-	ra_heap_push(heap, segs[:], ti)
+	ra_spill_seg(fn, &segs[ti], slot_list)
 	return true
 }
 // ra_layout_frame assigns frame offsets: callee-saved save area, spill slots,
