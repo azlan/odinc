@@ -16451,7 +16451,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					}
 				} else {
 					emit_load_value_from_rbp(p, lhs.type, -i32(result_off) + i32(off))
-					emit_store_value_via_ptr_slot(p, lhs.type, -i32(lhs_slots_off) + i32(i * 8), 0)
+					if direct {
+						emit_store_value_at_rbp(p, lhs.type, local_disp_of(p, lhs.local))
+					} else {
+						emit_store_value_via_ptr_slot(p, lhs.type, -i32(lhs_slots_off) + i32(i * 8), 0)
+					}
 				}
 			}
 		}
@@ -16716,6 +16720,19 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			bind_label(p, skip_label)
 			mov_r64_m64(e, .RCX, .RBP, -i32(assign_b_off))
 			mov_m8_r64(e, .RCX, 0, .RAX)
+		} else if stmt.lhs.kind == .Local && stmt.assign_op == .Set {
+			// A simple local target is a static frame slot: skip the address
+			// temp and store the value directly.
+			emit_expr(p, stmt.expr)
+			lhs_kind_l := types.kind_of(&p.m.program.types, stmt.lhs.type)
+			dst_l := local_disp_of(p, stmt.lhs.local)
+			if lhs_kind_l == .Bit_Set {
+				emit_store_bitset_to_mem(p, stmt.lhs.type, .RBP, dst_l)
+			} else if is_int_scalar_kind(lhs_kind_l) {
+				emit_store_int_result_to_mem(p, stmt.lhs.type, .RBP, dst_l)
+			} else {
+				mov_m64_r64(e, .RBP, dst_l, .RAX)
+			}
 		} else {
 			assign_s_off := alloc_temp(p, 8)
 			emit_lvalue_addr(p, stmt.lhs)

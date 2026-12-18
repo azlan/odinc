@@ -7339,6 +7339,27 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run multi_assign_lvalues 42 'package main
+import "base:intrinsics"
+Vec :: struct { x: u64, y: bool }
+main :: proc() -> int {
+	a := u64(0xffff_ffff_ffff_ffff)
+	s, c := intrinsics.overflow_add(a, u64(1))
+	if s != 0 || !c { return 1 }
+	v: Vec
+	v.x, v.y = intrinsics.overflow_add(a, u64(2))
+	if v.x != 1 || !v.y { return 2 }
+	arr: [2]u64
+	flags: [2]bool
+	i := 1
+	arr[i], flags[0] = intrinsics.overflow_add(u64(7), u64(8))
+	if arr[1] != 15 || flags[0] { return 3 }
+	p, q := u64(1), u64(2)
+	p, q = q, p
+	if p != 2 || q != 1 { return 4 }
+	return 42
+}'
+
 build_and_run intrinsic_bit_counts 42 'package main
 import "base:intrinsics"
 main :: proc() -> int {
