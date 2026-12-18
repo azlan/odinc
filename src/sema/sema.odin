@@ -20279,6 +20279,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						for ei3 in 0 ..< len(exp_orig_trial) {
 							new_orig_t[ei3] = exp_orig_trial[ei3]
 						}
+						// sorted_orig_args is freed by the defer at scope exit,
+						// which sees its final value: free the old buffer before
+						// rebinding or it leaks.
+						delete(sorted_orig_args)
 						sorted_orig_args = new_orig_t
 						slot2 := 0
 						for param2, pi2 in tmpl.decl.params {
