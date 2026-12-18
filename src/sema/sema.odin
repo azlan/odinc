@@ -30106,6 +30106,27 @@ Ast_Reach_Entry :: struct {
 	has_dollar:      bool,
 }
 
+// Direct-mapped memo for the immutable heads map during the marking walk:
+// bloom-passing names repeat heavily across bodies, and a string compare
+// beats a hash + probe.
+@(private)
+Ast_Reach_Cache_Entry :: struct {
+	name:  string,
+	e:     Ast_Reach_Entry,
+	found: bool,
+	valid: bool,
+}
+
+@(private)
+ast_reach_cache_index :: #force_inline proc(name: string) -> int #no_bounds_check {
+	n := len(name)
+	h := u32(n) * 2654435761
+	h ~= u32(name[0]) * 2246822519
+	h ~= u32(name[n - 1]) * 3266489917
+	h = h ~ (h >> 15)
+	return int(h & 511)
+}
+
 @(private)
 Ast_Reach :: struct {
 	file:          ^ast.File,
@@ -30117,6 +30138,7 @@ Ast_Reach :: struct {
 	group_next:    []int,
 	group_base_next: []int,
 	plain_bloom:   [1024]u64,
+	heads_cache:   [512]Ast_Reach_Cache_Entry,
 	// Suffix -> full name for every name that exists under runtime_prefix.
 	// The runtime-prefix retry path is by far the most common mark, and almost
 	// every retry misses; this map both rejects misses cheaply (short key) and
@@ -30183,7 +30205,16 @@ ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) #no_bounds_check {
 	if is_builtin_name(name) && r.runtime_prefix != "" {
 		ast_reach_mark_prefixed(r, call_base_name(name))
 	}
-	e, found := r.heads[name]
+	ce := &r.heads_cache[ast_reach_cache_index(name)]
+	e: Ast_Reach_Entry
+	found := false
+	if ce.valid && ce.name == name {
+		e = ce.e
+		found = ce.found
+	} else {
+		e, found = r.heads[name]
+		ce^ = Ast_Reach_Cache_Entry{name = name, e = e, found = found, valid = true}
+	}
 	hd := false
 	if found {
 		hd = e.has_dollar
