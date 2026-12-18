@@ -351,11 +351,23 @@ lower_unary :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		e.kind = .Address_Of
 		e.left = operand
 		return e
-	case .Token_Mul, .Token_MulMul:
+	case .Token_Mul:
 		e := new_expr_node(l)
 		e.pos = int(n.begin)
 		e.kind = .Deref
 		e.left = operand
+		return e
+	case .Token_MulMul:
+		// lexer2 emits `**` as one token; the production lexer splits it,
+		// so `**q` is two prefix dereferences there.
+		inner := new_expr_node(l)
+		inner.pos = int(n.begin)
+		inner.kind = .Deref
+		inner.left = operand
+		e := new_expr_node(l)
+		e.pos = int(n.begin)
+		e.kind = .Deref
+		e.left = inner
 		return e
 	}
 	return operand
