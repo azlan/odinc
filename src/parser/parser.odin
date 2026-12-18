@@ -7996,57 +7996,60 @@ parse_postfix :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 			base = node
 			continue
 		}
-		if tok^.kind == .Ident && text_of(file, tok^) == "or_return" {
-			skip(p)
-			node := alloc_expr(p)
-						node.kind = .Or_Return
-			node.pos = int(tok.pos)
-			node.left = base
-			base = node
-			continue
-		}
-		if tok^.kind == .Ident && text_of(file, tok^) == "or_break" {
-			skip(p)
-			node := alloc_expr(p)
-						node.kind = .Or_Break
-			node.pos = int(tok.pos)
-			node.left = base
-			if peek_kind(p) == .Ident {
-				if peek(p).line == tok.line {
-					node.name = text_of(file, advance(p))
+		if tok^.kind == .Ident {
+			word := text_of(file, tok^)
+			if len(word) >= 3 && word[0] == 'o' && word[1] == 'r' && word[2] == '_' {
+				switch word {
+				case "or_return":
+					skip(p)
+					node := alloc_expr(p)
+					node.kind = .Or_Return
+					node.pos = int(tok.pos)
+					node.left = base
+					base = node
+					continue
+				case "or_break":
+					skip(p)
+					node := alloc_expr(p)
+					node.kind = .Or_Break
+					node.pos = int(tok.pos)
+					node.left = base
+					if peek_kind(p) == .Ident {
+						if peek(p).line == tok.line {
+							node.name = text_of(file, advance(p))
+						}
+					}
+					base = node
+					continue
+				case "or_continue":
+					skip(p)
+					node := alloc_expr(p)
+					node.kind = .Or_Continue
+					node.pos = int(tok.pos)
+					node.left = base
+					if peek_kind(p) == .Ident {
+						if peek(p).line == tok.line {
+							node.name = text_of(file, advance(p))
+						}
+					}
+					base = node
+					continue
+				case "or_else":
+					skip(p)
+					fallback, fallback_ok := parse_unary(p, file)
+					if !fallback_ok {
+						ast.destroy_expr(base)
+						return nil, false
+					}
+					node := alloc_expr(p)
+					node.kind = .Or_Else
+					node.pos = int(tok.pos)
+					node.left = base
+					node.right = fallback
+					base = node
+					continue
 				}
 			}
-			base = node
-			continue
-		}
-		if tok^.kind == .Ident && text_of(file, tok^) == "or_continue" {
-			skip(p)
-			node := alloc_expr(p)
-						node.kind = .Or_Continue
-			node.pos = int(tok.pos)
-			node.left = base
-			if peek_kind(p) == .Ident {
-				if peek(p).line == tok.line {
-					node.name = text_of(file, advance(p))
-				}
-			}
-			base = node
-			continue
-		}
-		if tok^.kind == .Ident && text_of(file, tok^) == "or_else" {
-			skip(p)
-			fallback, fallback_ok := parse_unary(p, file)
-			if !fallback_ok {
-				ast.destroy_expr(base)
-				return nil, false
-			}
-			node := alloc_expr(p)
-						node.kind = .Or_Else
-			node.pos = int(tok.pos)
-			node.left = base
-			node.right = fallback
-			base = node
-			continue
 		}
 		if tok.kind == .Arrow {
 			skip(p)
@@ -8831,7 +8834,8 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 
 	case .Ident:
 		name_tok := advance(p)
-		if (text_of(file, name_tok) == "map" || text_of(file, name_tok) == "bit_set" || text_of(file, name_tok) == "matrix") && peek_kind(p) == .LBracket {
+		nm := text_of(file, name_tok)
+		if peek_kind(p) == .LBracket && (nm == "map" || nm == "bit_set" || nm == "matrix") {
 			// Rewind and parse as a type (map/bit_set type used as a value argument).
 			p.at -= 1
 			te, te_ok := parse_type_expr(p, file)
@@ -8839,7 +8843,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 				return nil, false
 			}
 			if peek_kind(p) == .LBrace && !p.suppress_struct_literal && p.tokens[p.at-1].line == peek(p).line {
-				if text_of(file, name_tok) == "map" {
+				if nm == "map" {
 					lit_args_m, lit_names_m, lit_keys_m, lit_ok_m := parse_struct_literal_fields(p, file)
 					if !lit_ok_m {
 						return nil, false
@@ -8926,7 +8930,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 				return node, true
 			}
 		}
-		if text_of(file, name_tok) == "auto_cast" && peek_kind(p) != .LParen {
+		if nm == "auto_cast" && peek_kind(p) != .LParen {
 			operand, operand_ok := parse_unary(p, file)
 			if !operand_ok {
 				return nil, false
@@ -8947,7 +8951,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 			return node, true
 		}
 
-		intrinsic_name := text_of(file, name_tok)
+		intrinsic_name := nm
 		if intrinsic_name == "cast" && peek_kind(p) == .LParen {
 			advance(p) // '('
 			te, te_ok := parse_type_expr(p, file)
