@@ -48,7 +48,7 @@ Check_Result :: struct {
 	apd_names: map[string]bool,
 }
 
-run_check :: proc(text, path: string, interfaces: ^sema.Package_Interfaces, probe: string) -> (res: Check_Result) {
+run_check :: proc(text, path: string, interfaces: ^sema.Package_Interfaces, probe: string, skip_imported_bodies := false) -> (res: Check_Result) {
 	res.pkg = -1
 	file: source.File
 	source.file_init(&file, path, text)
@@ -77,7 +77,7 @@ run_check :: proc(text, path: string, interfaces: ^sema.Package_Interfaces, prob
 	for apd in f.procs {
 		res.apd_names[apd.name] = true
 	}
-	res.program, res.ok = sema.check(f, &diags, true, false, false, nil, nil, interfaces)
+	res.program, res.ok = sema.check(f, &diags, true, false, skip_imported_bodies, nil, nil, interfaces)
 	if !res.ok {
 		for d in diags.items {
 			fmt.eprintfln("export_diff: diag: %s", d.message)
@@ -189,7 +189,11 @@ run_case :: proc(c: Case) -> bool {
 	interfaces: sema.Package_Interfaces
 	defer delete(interfaces.by_package)
 	interfaces.by_package[ref.pkg] = data
-	iface := run_check(text, path, &interfaces, c.probe)
+	// Same program with the skip path enabled. Imported bodies are skipped:
+	// the interface alone must recreate the package's checked surface, and
+	// checking the bodies anyway would make the signature comparison below
+	// read per-check body locals as interface locals.
+	iface := run_check(text, path, &interfaces, c.probe, true)
 	defer checked.destroy_program(&iface.program)
 	defer delete(iface.apd_names)
 	if !iface.ok {
