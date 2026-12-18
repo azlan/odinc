@@ -12551,7 +12551,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			mov_r64_imm64(e, .RAX, expr.int_value)
 		}
 		lit_kind := types.kind_of(&p.m.program.types, expr.type)
-		if lit_kind == .I128 || lit_kind == .U128 {
+		if lit_kind == .I128 || lit_kind == .U128 || (lit_kind == .Bit_Set && types.size_of(&p.m.program.types, expr.type) == 16) {
 			if expr.int_hi == 0 {
 				xor_r32_r32(e, .RDX, .RDX)
 			} else {

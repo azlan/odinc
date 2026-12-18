@@ -1940,6 +1940,23 @@ const_from_u128 :: proc(type_id: types.ID, v: u128, wide: bool = false) -> Const
 	return Const_Value{type = type_id, int_value = u64(v), int_hi = u64(v >> 64), int_wide = wide}
 }
 
+// A bit_set constant is stored as a 128-bit value in int_value/int_hi, bit i
+// of the set at bit i of the pair. Returns the masks for the set's declared
+// width so operations keep bits outside the set clear in both words.
+@(private)
+bitset_const_mask :: proc(tt: ^types.Table, id: types.ID) -> (lo: u64, hi: u64) {
+	nbits := types.info_of(tt, strip_distinct_id(tt, id)).array_len
+	lo = ~u64(0)
+	hi = ~u64(0)
+	if nbits < 64 {
+		lo = (u64(1) << uint(nbits)) - 1
+		hi = 0
+	} else if nbits < 128 {
+		hi = (u64(1) << uint(nbits - 64)) - 1
+	}
+	return
+}
+
 // Fold a constant integer conversion such as `u128(1 << 127)` into a typed
 // integer literal when the exact 128-bit value fits the target type. Without
 // this the operand would be evaluated with machine-width `int` semantics at
@@ -3027,6 +3044,10 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 				}
 				return Const_Value{type = left.type, int_value = ~left.int_value}, true
 			}
+			if types.kind_of(env.tt, strip_distinct_id(env.tt, left.type)) == .Bit_Set {
+				lo_m, hi_m := bitset_const_mask(env.tt, left.type)
+				return Const_Value{type = left.type, int_value = ~left.int_value & lo_m, int_hi = ~left.int_hi & hi_m}, true
+			}
 			diag.add(env.diags, e.pos, "unary '~' requires an integer operand in a constant expression")
 			return {}, false
 		case .Neg:
@@ -3244,30 +3265,43 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 		left_bs_c := strip_distinct_id(env.tt, left.type)
 		right_bs_c := strip_distinct_id(env.tt, right.type)
 		if types.kind_of(env.tt, left_bs_c) == .Bit_Set && types.kind_of(env.tt, right_bs_c) == .Bit_Set && types.bitset_elem(env.tt, left_bs_c) == types.bitset_elem(env.tt, right_bs_c) && types.info_of(env.tt, left_bs_c).bitset_lower == types.info_of(env.tt, right_bs_c).bitset_lower && (e.binary_op == .Or || e.binary_op == .And || e.binary_op == .Xor || e.binary_op == .Add || e.binary_op == .Sub) {
-			nbits := types.info_of(env.tt, left_bs_c).array_len
-			mask: u64 = ~u64(0)
-			if nbits < 64 {
-				mask = (u64(1) << uint(nbits)) - 1
+			// Both words of the 128-bit constant participate: a bit_set can be
+			// up to 128 bits wide, so operating on int_value alone dropped
+			// every element at bit index >= 64.
+			lo_mask, hi_mask := bitset_const_mask(env.tt, left.type)
+			res_lo, res_hi: u64
+			#partial switch e.binary_op {
+			case .Or, .Add:
+				res_lo = left.int_value | right.int_value
+				res_hi = left.int_hi | right.int_hi
+			case .And:
+				res_lo = left.int_value & right.int_value
+				res_hi = left.int_hi & right.int_hi
+			case .Sub:
+				res_lo = left.int_value &~ right.int_value
+				res_hi = left.int_hi &~ right.int_hi
+			case .Xor:
+				res_lo = left.int_value ~ right.int_value
+				res_hi = left.int_hi ~ right.int_hi
 			}
-			res: u64
-			if e.binary_op == .Or || e.binary_op == .Add {
-				res = left.int_value | right.int_value
-			} else if e.binary_op == .And {
-				res = left.int_value & right.int_value
-			} else if e.binary_op == .Sub {
-				res = left.int_value & ~right.int_value
-			} else {
-				res = left.int_value ~ right.int_value
-			}
-			return Const_Value{type = left.type, int_value = res & mask}, true
+			return Const_Value{type = left.type, int_value = res_lo & lo_mask, int_hi = res_hi & hi_mask}, true
 		}
-		if e.binary_op == .In && types.kind_of(env.tt, right.type) == .Bit_Set {
+		if (e.binary_op == .In || e.binary_op == .Not_In) && types.kind_of(env.tt, strip_distinct_id(env.tt, right.type)) == .Bit_Set {
 			lower_in := types.info_of(env.tt, right.type).bitset_lower
 			bit_in := i64(left.int_value) - lower_in
-			if bit_in < 0 || bit_in >= 64 || types.size_of(env.tt, right.type)*8 <= int(bit_in) {
-				return Const_Value{type = types.BOOL, bool_value = false}, true
+			nbits_in := types.info_of(env.tt, right.type).array_len
+			found_in := false
+			if bit_in >= 0 && bit_in < i64(nbits_in) {
+				if bit_in < 64 {
+					found_in = ((right.int_value >> uint(bit_in)) & 1) == 1
+				} else {
+					found_in = ((right.int_hi >> uint(bit_in - 64)) & 1) == 1
+				}
 			}
-			return Const_Value{type = types.BOOL, bool_value = ((right.int_value >> uint(bit_in)) & 1) == 1}, true
+			if e.binary_op == .Not_In {
+				found_in = !found_in
+			}
+			return Const_Value{type = types.BOOL, bool_value = found_in}, true
 		}
 		if types.is_quaternion(env.tt, left.type) || types.is_quaternion(env.tt, right.type) {
 			quat_comps :: proc(tt2: ^types.Table, v: Const_Value) -> ([4]f64, bool) {
@@ -3598,15 +3632,19 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			return {}, false
 		case .Eq, .Ne:
 			if (left.type == types.INVALID && types.kind_of(env.tt, right.type) == .Bit_Set) || (right.type == types.INVALID && types.kind_of(env.tt, left.type) == .Bit_Set) {
-				other_v := right.int_value if left.type == types.INVALID else left.int_value
-				return Const_Value{type = types.BOOL, bool_value = (other_v == 0) == (e.binary_op == .Eq)}, true
+				other := right if left.type == types.INVALID else left
+				is_zero := other.int_value == 0 && other.int_hi == 0
+				return Const_Value{type = types.BOOL, bool_value = is_zero == (e.binary_op == .Eq)}, true
 			}
-			if left.type != right.type || (!types.is_integer(env.tt, left.type) && left.type != types.BOOL && left.type != types.STRING && !types.is_float(env.tt, left.type) && left.type != types.TYPEID) {
+			is_bitset_eq := types.kind_of(env.tt, strip_distinct_id(env.tt, left.type)) == .Bit_Set && bit_set_types_identical(env.tt, left.type, right.type)
+			if !is_bitset_eq && (left.type != right.type || (!types.is_integer(env.tt, left.type) && left.type != types.BOOL && left.type != types.STRING && !types.is_float(env.tt, left.type) && left.type != types.TYPEID)) {
 				diag.add(env.diags, e.pos, "cannot compare %s and %s for equality in a constant expression", type_name(env.tt, left.type), type_name(env.tt, right.type))
 				return {}, false
 			}
 			equal := false
-			if types.is_float(env.tt, left.type) {
+			if is_bitset_eq {
+				equal = left.int_value == right.int_value && left.int_hi == right.int_hi
+			} else if types.is_float(env.tt, left.type) {
 				equal = left.float_value == right.float_value
 			} else if types.is_integer(env.tt, left.type) || left.type == types.TYPEID {
 				equal = left.int_value == right.int_value && left.int_hi == right.int_hi
@@ -3626,6 +3664,22 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			return Const_Value{type = types.BOOL, bool_value = equal if e.binary_op == .Eq else !equal}, true
 
 		case .Lt, .Le, .Gt, .Ge:
+			if types.kind_of(env.tt, strip_distinct_id(env.tt, left.type)) == .Bit_Set && bit_set_types_identical(env.tt, left.type, right.type) {
+				// Bit set ordering is subset/superset, matching the runtime
+				// path: `<=` is (lhs &~ rhs) == {}, `>=` the reverse, and the
+				// strict forms additionally require lhs != rhs.
+				equal := left.int_value == right.int_value && left.int_hi == right.int_hi
+				subset := (left.int_value &~ right.int_value) == 0 && (left.int_hi &~ right.int_hi) == 0
+				superset := (right.int_value &~ left.int_value) == 0 && (right.int_hi &~ left.int_hi) == 0
+				bs_result := false
+				#partial switch e.binary_op {
+				case .Lt: bs_result = subset && !equal
+				case .Le: bs_result = subset
+				case .Gt: bs_result = superset && !equal
+				case .Ge: bs_result = superset
+				}
+				return Const_Value{type = types.BOOL, bool_value = bs_result}, true
+			}
 			if left.type != right.type || (!types.is_integer(env.tt, left.type) && !types.is_float(env.tt, left.type) && left.type != types.STRING) {
 				diag.add(env.diags, e.pos, "ordered comparison requires matching integer operands or matching float operands, got %s and %s", type_name(env.tt, left.type), type_name(env.tt, right.type))
 				return {}, false
@@ -15486,6 +15540,7 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 	} else if types.kind_of(&c.program.types, v.type) == .Bit_Set {
 		out.kind = .Int_Literal
 		out.int_value = v.int_value
+		out.int_hi = v.int_hi
 	} else if types.is_integer(&c.program.types, v.type) || v.type == types.TYPEID {
 		if v.type == types.INT && !v.int_wide && i64(v.int_value) < 0 {
 			left := new_expr(c)

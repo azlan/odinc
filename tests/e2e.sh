@@ -8615,6 +8615,76 @@ main :: proc() {
 	if !(BD{0, 64} >= da) { os.exit(22) }
 }'
 
+# Constant bit_set expressions: comparisons use subset/superset semantics,
+# | & ^ + - and `in` cover both words of a 128-bit set (widths 8/64/128,
+# enum-backed and integer-backed), matching the oracle.
+build_and_run_output bitset_const_exprs 0 $'true true true true true false\ntrue true true true true true false\n131 128 0 130 129 5 253\n9223372036854775811 9223372036854775808\n170141183460469231750134047789593657345 170141183460469231731687303715884105728 0 18446744073709551617 18446744073709551616 18446744073709551616\ntrue true false true false true true true true\n170141183460469231750134047789593657344 true true false' 'package main
+
+import "core:fmt"
+
+S :: enum {a, b, c}
+SS :: bit_set[S]
+B8 :: bit_set[0..<8]
+B64 :: bit_set[0..<64]
+BS :: bit_set[0..<128]
+RANGE :: bit_set[5..=9]
+
+// Constant bit_set comparisons fold with subset/superset semantics, exactly
+// like the runtime path.
+C_EQ :: SS{.a, .b} == SS{.b, .a}
+C_NE :: SS{.a} != SS{.b}
+C_LT :: SS{.a} < SS{.a, .b}
+C_LE :: SS{.a, .b} <= SS{.a, .b}
+C_GT :: SS{.a, .b} > SS{.a}
+C_GE :: SS{.c} >= SS{.a, .b}
+W_EQ :: BS{0, 64} == BS{64, 0}
+W_NE :: BS{64} != BS{0, 64}
+W_LT :: BS{64} < BS{0, 64}
+W_GT :: BS{64, 0} > BS{64}
+W_LE :: BS{127} <= BS{0, 127}
+W_GE :: BS{0, 127} >= BS{127}
+W_ZERO :: BS{64} == {}
+
+// Constant | & ^ + - keep both words of a 128-bit bit_set.
+O8 :: B8{1, 7} | B8{0}
+A8 :: (B8{1, 7} | B8{0}) & B8{7}
+X8 :: B8{1} ~ B8{1}
+P8 :: B8{1} + B8{7}
+M8 :: (B8{1, 7} | B8{0}) - B8{1}
+O64 :: B64{0, 63} | B64{1}
+A64 :: (B64{0, 63} | B64{1}) & B64{63}
+O128 :: BS{64, 127} | BS{0}
+A128 :: (BS{64, 127} | BS{0}) & BS{127}
+X128 :: BS{64} ~ BS{64}
+P128 :: BS{64} + BS{0}
+M128 :: (BS{64} | BS{0}) - BS{0}
+REUSE :: O128 & BS{64}
+EOR :: SS{.c} | SS{.a}
+ENOT :: ~B8{1}
+
+// Constant in/not_in looks at bit indexes >= 64.
+IN1 :: 64 in BS{64}
+IN2 :: 127 in BS{127}
+IN3 :: 63 in BS{64}
+IN4 :: 7 in B8{7}
+IN5 :: 0 in B8{7}
+IN6 :: 9 in RANGE{9}
+IN7 :: 5 in RANGE{5}
+IN8 :: S.c in SS{.c}
+IN9 :: 63 not_in BS{64}
+
+main :: proc() {
+	fmt.println(C_EQ, C_NE, C_LT, C_LE, C_GT, C_GE)
+	fmt.println(W_EQ, W_NE, W_LT, W_GT, W_LE, W_GE, W_ZERO)
+	fmt.println(transmute(u8)O8, transmute(u8)A8, transmute(u8)X8, transmute(u8)P8, transmute(u8)M8, transmute(u8)EOR, transmute(u8)ENOT)
+	fmt.println(transmute(u64)O64, transmute(u64)A64)
+	fmt.println(transmute(u128)O128, transmute(u128)A128, transmute(u128)X128, transmute(u128)P128, transmute(u128)M128, transmute(u128)REUSE)
+	fmt.println(IN1, IN2, IN3, IN4, IN5, IN6, IN7, IN8, IN9)
+	// The same 128-bit literal built at run time.
+	rt := BS{64, 127}
+	fmt.println(transmute(u128)rt, 64 in rt, 127 in rt, 63 in rt)
+}'
+
 # CPU feature detection: cpuid/xgetbv lower to real instructions, and
 # feature bits whose hardware path would execute a stubbed llvm.x86
 # intrinsic are masked off so the fallback paths stay selected.
