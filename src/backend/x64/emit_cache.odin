@@ -491,7 +491,7 @@ module_builder_reset :: proc(m: ^Module_Builder) {
 // allows replaying cached procedure bytes and only `changed` procedures need
 // re-emission. Any incompatibility falls back to a full emit. The cache is
 // refreshed on every successful call and allocated with `cache_alloc`.
-emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache: ^Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^Emit_Stats = nil, backend: Backend = .Direct, regalloc: Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic) -> Emitted_Module {
+emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache: ^Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^Emit_Stats = nil, backend: Backend = .Direct, regalloc: Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, pkg_cache: ^Pkg_Emit_Cache = nil) -> Emitted_Module {
 	m := Module_Builder{program = program, backend = backend, ssa_regalloc = regalloc, ssa_passes = passes}
 	module_builder_init(&m)
 	defer module_builder_deinit(&m)
@@ -500,6 +500,9 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	proc_count := len(program.procs)
 	offsets := make([]int, proc_count)
 	defer delete(offsets)
+	if pkg_cache != nil {
+		pkg_emit_cache_prepare(pkg_cache, program, freestanding, backend)
+	}
 
 	if cache != nil && cache_compatible(cache, program, freestanding, backend) {
 		capture: Emit_Capture
@@ -519,7 +522,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 
 	capture: Emit_Capture
 	capture_ptr: ^Emit_Capture = nil
-	if cache != nil {
+	if cache != nil || pkg_cache != nil {
 		capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
 		defer delete(capture.proc_ranges)
 		capture_ptr = &capture
@@ -527,9 +530,21 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	if stats != nil {
 		stats.replayed = false
 	}
-	emit_module_full(&m, offsets, freestanding, capture_ptr)
+	emit_module_full(&m, offsets, freestanding, capture_ptr, pkg_cache)
 	image := finish_module(&m, offsets, nil)
 	dump_sym_map(program, offsets)
+	if pkg_cache != nil {
+		saved := pkg_emit_cache_save(pkg_cache, &m, capture_ptr)
+		if v, ok := os.lookup_env("ODINC_PKG_EMIT_DEBUG", context.allocator); ok && v != "" && v != "0" {
+			replayed := 0
+			for r in pkg_cache.replayed {
+				if r {
+					replayed += 1
+				}
+			}
+			fmt.eprintfln("pkg emit cache: %d proc(s) replayed, %d package(s) saved", replayed, saved)
+		}
+	}
 	if cache != nil {
 		old_alloc := context.allocator
 		context.allocator = cache_alloc

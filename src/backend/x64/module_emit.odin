@@ -18996,7 +18996,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 // emit_module_full emits the module from scratch: entry stub, every reachable
 // checked procedure, then the shared finalize in finish_module.
 @(private)
-emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool, capture: ^Emit_Capture) {
+emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool, capture: ^Emit_Capture, pkg_cache: ^Pkg_Emit_Cache = nil) {
 	program := m.program
 	m.freestanding = freestanding
 	proc_count := len(program.procs)
@@ -19314,6 +19314,11 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 
 	for i in 0 ..< proc_count {
 		if !m.reachable[i] {
+			continue
+		}
+		// A cached package procedure is spliced back byte for byte; its
+		// fixups are re-based by the text delta (see pkg_emit_cache.odin).
+		if pkg_cache != nil && pkg_emit_try_replay(m, offsets, i, capture, pkg_cache) {
 			continue
 		}
 		if capture != nil {
