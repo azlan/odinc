@@ -1,9 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.48 complete (the expect_token call layout is RDI=buffer, RSI=context,
-RDX=p, RCX=kind, and the observed register group realizes it exactly - so the
-call setup is correct and the corrupt Token comes from the parser state;
-no fix yet). Opt-in via
+Status: M8.49 complete (mapping the crash's frames with the verified address
+base puts the caller in ast_field_value, independently confirming the M8.26
+bisect's first hit, while the earlier parse_asm_operand/expect_token chain is
+not reached in this repro; no fix yet). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +554,28 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.49 evidence
+
+- The address mapping was verified: module offset 0 is the ELF entry
+  (0x4011e0 for this build), so an emitted procedure's code address is
+  `entry + module_offset`.
+- At the crash (`mip.odin`, single-threaded, ASLR off): `[rsp]` is a return
+  address into the faulting function and `[rbp+8]` is its caller. The caller
+  maps to `ast_field_value` (SSA-emitted, 142 bytes into its span) -
+  independently confirming the M8.26 prefix bisect's first hit.
+- The breakpoint at the `expect_token` call site in `parse_asm_operand` (MIR
+  1148, computed through the offsets log) is **not reached** before the
+  crash in this repro, so that chain attribution (M8.46-48) is not
+  corroborated: the crash path goes through `ast_field_value`.
+- The faulting function lies in the `single_list`..`token_of_node` region,
+  where direct procedures interleave with SSA ones, so its exact name is not
+  established from the emit list alone.
+- Not fixed.
+
+**State kept**: the layout dump, the slot-definite-assignment verifier, the
+segment dump, the tooling, the bool cast fixes, the call-graph debug dump,
+the narrow call-graph rule and `ODINC_PARSE_WORKERS`.
 
 ### M8.48 evidence
 
