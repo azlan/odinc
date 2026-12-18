@@ -172,6 +172,8 @@ Procedure :: struct {
 	context_local: int,
 	foreign_link_name: string,
 	is_asm: bool,
+	// `proc "naked"`: the body owns the frame and the return.
+	is_naked: bool,
 	no_bounds_check: bool,
 	// #force_inline / #force_no_inline tags from the declaration.
 	force_inline: bool,

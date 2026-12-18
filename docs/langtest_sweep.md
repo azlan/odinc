@@ -15,7 +15,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | suite | classification | detail |
 | --- | --- | --- |
 | `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After the fixes below, 12 residual errors in 6 files plus 3 files that still do not build (table below); the remaining subset does not yet build end to end, so no pass count is quoted. |
-| `tests/issues` | **mixed** | 284 directories processed: 81 PASS, 73 PASS (both reject), 65 OUR_BUILD_FAIL, 40 ORACLE_FAIL (odinc accepts what the oracle rejects), 17 DIFF, 8 SKIP. Full table at the end. |
+| `tests/issues` | **mixed** | 284 directories processed: 84 PASS, 73 PASS (both reject), 65 OUR_BUILD_FAIL, 40 ORACLE_FAIL (odinc accepts what the oracle rejects), 14 DIFF, 8 SKIP. Full table at the end (the table is the first sweep's snapshot; `test_issue_asm_named_register_clobbers`, `test_issue_asm_call_clobbers` and `test_issue_asm_keyword_mnemonic` are PASS now). |
 | `tests/parapoly` | **OUR_BUILD_FAIL** | 23 tests; 49 errors. Clusters: polymorphic parameter defaults (`pp_def_*`), `$T` inside anonymous struct/union parameter types used across nested type expressions, inference through `[dynamic]$E`, `[$N]$T` fixed-vs-enumerated array ambiguity, `#sparse` array arguments, `PP_Vec($T,$N)` specializations. |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -34,6 +34,14 @@ Every fix has an e2e regression under `tests/src` inline cases in `tests/e2e.sh`
 | 6 | `g := #soa[]P{1023 = {9, 10}}` | an `#soa` slice global was initialized as if the 24-byte header were the element storage; keyed literals with a large index wrote past it (compiler bounds panic) | lower the literal into a fixed SOA backing array and a new `Soa_Slice` init descriptor (one pointer per column, then the length) |
 | 7 | `Outer{inner = &Inner{...}}` as a global | address-of-compound-literal was only recognized for top-level pointer globals, not for a pointer field inside an aggregate initializer | try `eval_pointer_literal_address` first in the aggregate `.Pointer` case |
 | 8 | `intrinsics.non_temporal_load/store` | not implemented | lower to ordinary deref/assign (same as `volatile_*`) |
+
+Second round (asm and clobbers):
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 9 | `xorps %xmm1, %xmm1` in an `asm` body | the encoder had XMM operands and `movaps` but no `xorps`; unknown instructions emit `ud2`, so the binary died with SIGILL | encode `xorps`/`xorpd` |
+| 10 | `proc "naked" ()` | `"naked"` was parsed but dropped, so the backend emitted a full prologue/epilogue; the body's asm `ret` then returned to a stack address (SIGSEGV) | `Proc.naked` -> `checked.Procedure.is_naked`; the backend emits the body with no prologue, no parameter spill and no epilogue, and inlines zero-arg asm template calls so their `ret` returns from the naked proc |
+| 11 | bare `in` in an asm body (`test_issue_asm_keyword_mnemonic`) | `in`/`out` were unsupported and encoded as `ud2` | encode `in`/`out` (implicit accumulator from pinned registers, `dx`/imm port, explicit forms); the binary now segfaults on the privileged port exactly like the oracle |
 
 Also fixed in the merge harness (`tools/mk_official_test.py`, commit `a455ef8`):
 proper `#+build` boolean evaluation for linux/amd64, attribute-aware top-level
@@ -111,8 +119,7 @@ the oracle passes. Notable, all in `/var/tmp/langtest/issues_work/<dir>`
 
 - `test_issue_4584` (matrix adjugate), `test_issue_7089`, `test_issue_7566`,
   `test_issue_equal_proc_dependencies`, `test_issue_statics_across_modules`,
-  `test_issue_asm_call_clobbers`, `test_issue_asm_named_register_clobbers`:
-  odinc-compiled binary dies with SIGILL/SIGSEGV (exit 132/139).
+  (asm clobber cases are fixed; the rest remain).
 - `test_issue_7781` (wide shift counts) - fixed by this sweep (now PASS).
 - `test_issue_7853` (cstring/utf16 ranges, constant tags), `test_issue_7889`
   (swizzle of swizzle, SOA swizzle), `test_issue_8152` (array-backed bit_set
@@ -302,14 +309,14 @@ Columns: directory, driver mode (`prog` = own main, `test` = @(test) procs,
 | test_issue_asm_align_stack | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_align_stack/src/merged.odin(14:2) Error: This 'asm' template must declare #align_stack as it pushes onto the stack  |
 | test_issue_asm_baseless_errors | prog | PASS | exit 0 |
 | test_issue_asm_baseless_riscv | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_baseless_riscv/src/merged.odin(13:23) Error: 'asm' output parameter 'r' is not assigned on all paths through this t |
-| test_issue_asm_call_clobbers | test | DIFF | exit odinc=132 oracle=0 |
+| test_issue_asm_call_clobbers | test | PASS | (fixed in the second round) |
 | test_issue_asm_call_flow | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_call_flow/src/merged.odin(59:1) Error: This 'asm' template is declared diverging (-> !) but a reachable path can fa |
 | test_issue_asm_call_targets | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_call_targets/src/merged.odin(41:7) Error: 'f' uses the Odin calling convention, whose hidden 'context' argument an  |
 | test_issue_asm_clobber_pinned_output | check | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_clobber_pinned_output/src/merged.odin(11:34) Error: 'asm' output 'r' is pinned to %rax, which '#clobber' also names |
 | test_issue_asm_deferred_errors | prog | PASS(both reject) | -  |
 | test_issue_asm_doc_category | check | OUR_BUILD_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_doc_category/src/merged.odin:22:18: error: unsupported type 'asm { doc_asm_32, doc_asm_64 }' |
-| test_issue_asm_keyword_mnemonic | prog | DIFF | exit odinc=132 oracle=139 |
-| test_issue_asm_named_register_clobbers | test | DIFF | exit odinc=132 oracle=0 |
+| test_issue_asm_keyword_mnemonic | prog | PASS | (fixed in the second round) |
+| test_issue_asm_named_register_clobbers | test | PASS | (fixed in the second round) |
 | test_issue_asm_pinned_clobbers | test | PASS | exit 0 |
 | test_issue_asm_shift_cl_errors | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_shift_cl_errors/src/merged.odin(16:2) Error: 'shr' operands nearly matched the expected encoding forms  |
 | test_issue_asm_target_features | prog | ORACLE_FAIL | /var/tmp/langtest/issues_work/test_issue_asm_target_features/src/merged.odin(17:15) Error: Called inline 'asm' template enables target feature 'avx', which must |

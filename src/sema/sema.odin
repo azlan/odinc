@@ -33345,6 +33345,7 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.is_init = apd.is_init
 		cp.is_fini = apd.is_fini
 		cp.is_asm = apd.is_asm
+		cp.is_naked = apd.naked
 		cp.no_bounds_check = apd.no_bounds_check
 		cp.force_inline = apd.force_inline
 		cp.force_no_inline = apd.force_no_inline

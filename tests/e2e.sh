@@ -5620,6 +5620,56 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run asm_xorps_encoding 42 'package main
+zero_xmm :: asm() [#volatile] { xorps %xmm1, %xmm1; xorps %xmm8, %xmm8 }
+main :: proc() -> int {
+	zero_xmm()
+	return 42
+}'
+
+build_and_run asm_named_register_clobbers 42 'package main
+trash :: asm() [#volatile] {
+	mov %r8,  0
+	mov %r9,  0
+	mov %r10, 0
+	mov %r12, 0
+	mov %r13, 0
+	mov %r14, 0
+	mov %r15, 0
+	xorps %xmm1, %xmm1
+	xorps %xmm8, %xmm8
+}
+mix :: #force_no_inline proc(s: u64) -> (before, after: u64) {
+	a := s * 0x9e37_79b9_7f4a_7c15
+	b := a ~ (a >> 29)
+	c := b * 0xbf58_476d_1ce4_e5b9
+	d := c ~ (c >> 32)
+	before = a + b + c + d
+	trash()
+	after = a ~ b ~ c ~ d
+	return
+}
+main :: proc() -> int {
+	before, after := mix(12345)
+	a := u64(12345) * 0x9e37_79b9_7f4a_7c15
+	b := a ~ (a >> 29)
+	c := b * 0xbf58_476d_1ce4_e5b9
+	d := c ~ (c >> 32)
+	if before != a + b + c + d { return 1 }
+	if after != a ~ b ~ c ~ d { return 2 }
+	return 42
+}'
+
+build_and_run asm_naked_proc 42 'package main
+naked_ret :: proc "naked" () {
+	do_ret :: asm() -> ! [#volatile] { ret }
+	do_ret()
+}
+main :: proc() -> int {
+	naked_ret()
+	return 42
+}'
+
 build_and_run directive_procedures 42 'package main
 #force_inline
 top :: proc(x: int) -> int { return x + 1 }

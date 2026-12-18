@@ -363,6 +363,8 @@ Proc :: struct {
 	optional_ok: bool,
 	contextless: bool,
 	c_conv: bool,
+	// `proc "naked"`: no compiler-generated prologue or epilogue.
+	naked: bool,
 	foreign_link_name: string,
 	is_asm: bool,
 	no_bounds_check: bool,

@@ -17390,6 +17390,51 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		}
 	}
 
+	if pd.is_naked {
+		// `proc "naked"`: no prologue, no parameter spill, no epilogue. The
+		// body (normally an asm template) owns the frame and the return.
+		pb := Proc_Builder{
+			m = m,
+			procedure = pd,
+			return_type = pd.return_type,
+			local_offsets = local_offsets,
+			frame_used = frame_used,
+			is_multi_return = multi_return,
+			no_bounds_check = pd.no_bounds_check,
+			out_ptr_offset = out_ptr_offset,
+			return_offsets = return_offsets,
+		}
+		for stmt in pd.stmts {
+			// A naked body is the frame and the return: a call to a plain asm
+			// template is emitted in place (its `ret` then returns from this
+			// procedure, matching the reference compiler's inlined templates).
+			if stmt.kind == .Expr && stmt.expr != nil && stmt.expr.kind == .Call {
+				ce := stmt.expr
+				if ce.callee >= 0 && ce.callee < len(m.program.procs) {
+					ce_pd := &m.program.procs[ce.callee]
+					if ce_pd.is_asm && ce_pd.param_count == 0 && len(ce_pd.returns) == 0 {
+						asm_emit_procedure(&pb, ce_pd, local_offsets)
+						continue
+					}
+				}
+			}
+			emit_stmt(&pb, stmt)
+		}
+		for fix in pb.jump_fixups {
+			label := pb.labels[fix.label]
+			assert(label.bound)
+			diff := label.offset - (fix.disp_offset + 4)
+			patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+		}
+		delete(pb.labels)
+		delete(pb.jump_fixups)
+		delete(pb.loops)
+		delete(pb.defers)
+		if pb.multi_results != nil {
+			delete(pb.multi_results)
+		}
+		return
+	}
 	push_r64(&m.e, .RBP)
 	mov_r64_r64(&m.e, .RBP, .RSP)
 	if aligned_frame {

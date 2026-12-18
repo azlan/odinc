@@ -86,6 +86,9 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		if conv == "c" {
 			pd.c_conv = true
 		}
+		if conv == "naked" {
+			pd.naked = true
+		}
 		if type_node.tags & (PROC_TAG_OPTIONAL_OK | PROC_TAG_OPTIONAL_ALLOCATOR_ERROR) != 0 {
 			pd.optional_ok = true
 		}

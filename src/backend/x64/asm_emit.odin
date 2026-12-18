@@ -873,6 +873,74 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 	switch mnemonic {
 	case "mov":
 		asm_emit_mov(s, ops)
+	case "in", "out":
+		// Port I/O. With no operands the accumulator/port come from the
+		// template's pinned registers (e.g. `[port = %dx, r = %al]`); the
+		// explicit `in al, dx` / `out dx, eax` / `in al, 0x60` forms are
+		// parsed directly.
+		acc_width: u8 = 1
+		for b in s.bindings {
+			if b.reg == .RAX && !b.is_xmm && b.width != 0 {
+				acc_width = b.width
+			}
+		}
+		if len(ops) == 0 {
+			if mnemonic == "in" {
+				asm_put(e, 0xEC if acc_width == 1 else 0xED)
+			} else {
+				asm_put(e, 0xEE if acc_width == 1 else 0xEF)
+			}
+			return
+		}
+		if len(ops) == 2 && ops[0].kind == .Reg && ops[1].kind == .Reg {
+			// in acc, dx  |  out dx, acc
+			acc, port := ops[0], ops[1]
+			if mnemonic == "out" {
+				acc, port = ops[1], ops[0]
+			}
+			if port.reg != .RDX {
+				asm_fail(s)
+				return
+			}
+			w := acc.width
+			if w == 2 {
+				asm_put(e, 0x66)
+			}
+			if mnemonic == "in" {
+				asm_put(e, 0xEC if w == 1 else 0xED)
+			} else {
+				asm_put(e, 0xEE if w == 1 else 0xEF)
+			}
+			return
+		}
+		if len(ops) == 2 && ops[0].kind == .Reg && ops[1].kind == .Imm {
+			// in acc, imm8  |  out imm8, acc
+			acc, port := ops[0], ops[1]
+			if mnemonic == "out" {
+				acc, port = ops[1], ops[0]
+			}
+			w := acc.width
+			if w == 2 {
+				asm_put(e, 0x66)
+			}
+			if mnemonic == "in" {
+				asm_put(e, 0xE4 if w == 1 else 0xE5, u8(port.imm))
+			} else {
+				asm_put(e, 0xE6 if w == 1 else 0xE7, u8(port.imm))
+			}
+			return
+		}
+		asm_fail(s)
+	case "xorps", "xorpd":
+		if len(ops) != 2 || ops[0].kind != .Reg || !ops[0].is_xmm || ops[1].kind != .Reg || !ops[1].is_xmm {
+			asm_fail(s)
+			return
+		}
+		if mnemonic == "xorpd" {
+			asm_put(e, 0x66)
+		}
+		asm_rex(s, false, (u8(ops[0].xmm) & 8) != 0, false, (u8(ops[1].xmm) & 8) != 0, false)
+		asm_put(e, 0x0F, 0x57, 0xC0 | ((u8(ops[0].xmm) & 7) << 3) | (u8(ops[1].xmm) & 7))
 	case "test":
 		if len(ops) != 2 { asm_fail(s); return }
 		if asm_is_rm(ops[0]) && ops[1].kind == .Reg {
