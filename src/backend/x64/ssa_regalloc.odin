@@ -1295,6 +1295,36 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 			}
 		}
 	}
+	// It is also live at the branch that reaches the block: the edge copy that
+	// (re)defines it sits in the successor, so a value live-in to a branch
+	// target must be covered from the branch position itself.
+	{
+		label_block := make(map[u32]int)
+		defer delete(label_block)
+		for b in 0 ..< len(lv.blocks) {
+			fi := lv.blocks[b].first
+			if fn.insts[fi].op == .Label {
+				label_block[u32(fn.insts[fi].imm)] = b
+			}
+		}
+		for &inst, q in fn.insts {
+			#partial switch inst.op {
+			case .Jcc, .Jmp:
+				t, found := label_block[u32(inst.imm)]
+				if !found {
+					continue
+				}
+				for v in 0 ..< nv {
+					if !ra_bits_has(lv.live_in[t * lv.words:][:lv.words], v) {
+						continue
+					}
+					if intervals[v].start > 2 * q {
+						intervals[v].start = 2 * q
+					}
+				}
+			}
+		}
+	}
 	for &iv in intervals {
 		if iv.end < iv.start {
 			iv.end = iv.start

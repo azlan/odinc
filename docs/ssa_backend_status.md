@@ -1,9 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.24 complete (the SSA lowering now materializes the implicit
-context and passes it to context-taking callees, so context expressions
-lower; the call-graph rule for context-taking callees stays narrow because
-the wider set exposes a linear-scan live-range bug - see M8.24). Opt-in via
+Status: M8.25 complete (the linear-scan live-range gap the verifier reported
+is fixed - a value live-in to a branch target is now covered from the branch
+- but the wider call-graph rule still fails on a second, semantic linear-scan
+bug, so the rule stays narrow; context support also costs on call-heavy code,
+see M8.25). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +555,53 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.25 evidence
+
+**Live-range fix.** The verifier's case (`v230 is live at 1143 but no
+segment covers it`, `sema.type_id_from_name`): a value live-in to a branch
+target must be covered from the branch position itself, because the edge
+copy that (re)defines it sits in the successor block. The interval
+construction extended a start only to the target block's first instruction,
+which lies after the branch when the branch is in the middle of a block.
+The start now also extends to every `Jcc`/`Jmp` whose target block has the
+value live-in. With that, a whole compiler build under
+`ODINC_SSA_VERIFY=1` passes with the wider rule enabled, and the fix costs
+almost nothing on the micros (the extension stops at the branch, not the
+block start; pressure_straight 156 -> 160 instructions, the rest unchanged).
+
+**The wider rule still fails.** With the rule enabled, gen1 now builds gen2,
+but gen1 panics while compiling: `is_integer_negative: Unknown integer size`
+(a strconv panic from a wrong bit size) - a second, semantic linear-scan bug.
+`-ssa-regalloc:spill` passes the whole chain, `ODINC_SSA_NOSPLIT=1`
+segfaults instead, and the machine verifier is clean, so the fault is a
+semantic allocation detail that the existing checks do not model. The rule
+stays at "callee needs no context".
+
+**Context cost.** Context support itself regresses call-heavy code: fib30
+75.39M -> 95.59M retired instructions (direct emitter 68.7M), because every
+callee copies its 112-byte context in its prologue. A read-only context
+could alias the caller's copy instead of copying it (the context is only
+written if the body assigns to it) - recorded as next work, not done here.
+
+Evidence:
+
+- **Differential**: `src/ir` 32 test functions pass with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 58 unit tests
+  pass.
+- **Verifier**: `ODINC_SSA_VERIFY=1 ./bin/odinc build cmd/odinc/main.odin
+  -backend:ssa` is clean with the wider rule enabled (it panicked at v230
+  before the fix).
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664 (the
+  wider rule would give bst 215 and self-host 2302 once the remaining
+  allocator bug is fixed).
+- **Instructions**: fib30 95.59M (the context regression), pressure_loop
+  210.0M, call_heavy 180.0M, pressure_straight 160.
+- **Suites**: full default suite: unit packages green, e2e 707 passed, 1
+  failed - the load-flaky bst timing gate (289 ms under the parallel load).
+  Full e2e under `ODINC_BACKEND=ssa`: 701 passed, 7 failed - the
+  incremental-daemon and emit-replay tests (intentionally bypassed under
+  SSA) and the same bst gate (224 ms). Fuzz 300/0.
 
 ### M8.24 evidence
 
