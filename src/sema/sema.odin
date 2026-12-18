@@ -32812,13 +32812,32 @@ types.add_alias(&program.types, cd.name, tid)
 				if sz_lu := types.size_of(&program.types, var_lu); sz_lu > max_sz_lu { max_sz_lu = sz_lu }
 				if al_lu := types.align_of(&program.types, var_lu); al_lu > max_al_lu { max_al_lu = al_lu }
 			}
-			if types.size_of(&program.types, types.ID(uid_lu)) == 1 && max_sz_lu > 0 {
+			old_sz_lu := types.size_of(&program.types, types.ID(uid_lu))
+			types.finalize_union_layout(&program.types, types.ID(uid_lu), max_sz_lu, max_al_lu, ud_lu.no_nil, ud_lu.shared_nil)
+			if types.size_of(&program.types, types.ID(uid_lu)) != old_sz_lu {
 				union_changed_lu = true
 			}
-			types.finalize_union_layout(&program.types, types.ID(uid_lu), max_sz_lu, max_al_lu, ud_lu.no_nil, ud_lu.shared_nil)
 		}
 	}
-	if union_changed_lu || generic_changed_sw {
+	// Fixed-capacity dynamic arrays interned while their element type was
+	// still incomplete froze a length offset (and size) from the old element
+	// size; recompute them now and relayout dependents like stale unions.
+	dyn_changed_lu := false
+	for did_lu in types.FIRST_DYNAMIC ..< len(program.types.infos) {
+		dinf_lu := &program.types.infos[did_lu]
+		if dinf_lu.kind != .Dynamic || !dinf_lu.is_fixed_cap {
+			continue
+		}
+		dlen_off_lu := types.fixed_cap_len_offset(&program.types, dinf_lu.elem, dinf_lu.array_len)
+		dal_lu := types.align_of(&program.types, dinf_lu.elem)
+		if dal_lu < 8 { dal_lu = 8 }
+		if dinf_lu.size != dlen_off_lu + 8 || dinf_lu.align != dal_lu {
+			dinf_lu.size = dlen_off_lu + 8
+			dinf_lu.align = dal_lu
+			dyn_changed_lu = true
+		}
+	}
+	if union_changed_lu || generic_changed_sw || dyn_changed_lu {
 		// Structs containing such unions were laid out with the stale
 		// size; recompute struct/union sizes from the types table
 		// (field types are all resolved by now), iterating to a fixpoint.

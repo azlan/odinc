@@ -5670,6 +5670,19 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run fixed_cap_dynamic_of_union 42 'package main
+A0 :: [dynamic; 8]int
+A1 :: union { A0 }
+A2 :: struct { elements: [dynamic; 8]A1 }
+main :: proc() -> int {
+	v := A2{elements = {A0{1}, A0{2}, A0{3}}}
+	if len(v.elements) != 3 { return 1 }
+	if v.elements[2].(A0)[0] != 3 { return 2 }
+	y: [dynamic; 8]A1 = {A0{9}}
+	if len(y) != 1 { return 3 }
+	return 42
+}'
+
 build_and_run directive_procedures 42 'package main
 #force_inline
 top :: proc(x: int) -> int { return x + 1 }
