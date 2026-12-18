@@ -1091,8 +1091,8 @@ has_positional :: proc(elems: []^Node) -> bool {
 	return false
 }
 
-// lower_array_literal_elems lowers array literal elements, expanding constant
-// range keys exactly like parse_array_literal_args.
+// lower_array_literal_elems lowers array literal elements, compacting constant
+// index keys and keeping ranges keyed exactly like parse_array_literal_args.
 lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node) -> ([]^ast.Expr, []^ast.Expr, bool) {
 	args := make([dynamic]^ast.Expr, 0, len(elems))
 	keys := make([dynamic]^ast.Expr, 0, len(elems))
@@ -1110,48 +1110,28 @@ lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node) -> ([]^ast.Expr, []
 		has_keys = true
 		key_node := elem.a
 		is_range := key_node != nil && key_node.kind == .Binary_Expr && is_range_op(key_node.op)
-		lo_expr := lower_expr(l, key_node)
-		lo, lo_ok := parser_const_int(l, lo_expr)
 		if is_range {
-			lo_expr = lower_expr(l, key_node.a)
-			lo, lo_ok = parser_const_int(l, lo_expr)
+			// Ranges stay keyed so the checker diagnoses overlaps against
+			// other designators exactly like the reference.
+			has_symbolic = true
+			lo_expr := lower_expr(l, key_node.a)
 			hi_expr := lower_expr(l, key_node.b)
-			hi, hi_ok := parser_const_int(l, hi_expr)
-			if hi_ok && key_node.op == .Token_RangeFull {
-				hi += 1
-			}
-			value := elem.b
-			if lo_ok && hi_ok {
-				if lo >= 0 && hi >= lo {
-					for slot := lo; slot < hi; slot += 1 {
-						for len(args) < slot {
-							append(&args, nil)
-							append(&keys, nil)
-						}
-						vv := lower_expr(l, value)
-						if len(args) == slot {
-							append(&args, vv)
-							append(&keys, nil)
-						} else {
-							args[slot] = vv
-						}
-					}
-				}
-			} else {
-				has_symbolic = true
-				key := new_expr_node(l)
-				key.kind = .Range_Expr
-				key.pos = int(key_node.begin)
-				key.left = lo_expr
-				key.right = hi_expr
-				key.assert_ok = key_node.op == .Token_RangeFull
-				append(&args, lower_expr(l, value))
-				append(&keys, key)
-			}
+			key := new_expr_node(l)
+			key.kind = .Range_Expr
+			key.pos = int(key_node.begin)
+			key.left = lo_expr
+			key.right = hi_expr
+			key.assert_ok = key_node.op == .Token_RangeFull
+			append(&args, lower_expr(l, elem.b))
+			append(&keys, key)
 			continue
 		}
-		if lo_ok && lo >= 0 {
-			for slot := lo; slot < lo + 1; slot += 1 {
+		lo_expr := lower_expr(l, key_node)
+		lo, lo_ok := parser_const_int(l, lo_expr)
+		if lo_ok && lo >= 0 && !has_symbolic {
+			slot := lo
+			occupied := slot < len(args) && args[slot] != nil
+			if !occupied {
 				for len(args) < slot {
 					append(&args, nil)
 					append(&keys, nil)
@@ -1163,8 +1143,8 @@ lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node) -> ([]^ast.Expr, []
 				} else {
 					args[slot] = vv
 				}
+				continue
 			}
-			continue
 		}
 		if elem.a != nil {
 			has_symbolic = true

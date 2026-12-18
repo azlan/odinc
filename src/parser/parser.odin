@@ -8345,7 +8345,58 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 					cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
 					return nil, nil, nil, false
 				}
-				if peek_kind(p) == .Assign {
+				if peek_kind(p) == .Dot_Dot {
+					// Range designator: lo..<hi = value (or lo..=hi).
+					if positional_seen {
+						fail(p, peek(p)^, "cannot mix keyed and positional fields in struct literal")
+						ast.destroy_expr(first)
+						cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
+						return nil, nil, nil, false
+					}
+					skip(p) // '..'
+					inclusive := false
+					if peek_kind(p) == .Lt {
+						skip(p)
+					} else if peek_kind(p) == .Assign {
+						skip(p)
+						inclusive = true
+					} else {
+						fail(p, peek(p)^, "expected '..<' or '..=' in literal range")
+						ast.destroy_expr(first)
+						cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
+						return nil, nil, nil, false
+					}
+					bound, bound_ok := parse_expr_nested(p, file)
+					if !bound_ok {
+						ast.destroy_expr(first)
+						cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
+						return nil, nil, nil, false
+					}
+					if assign_ok := expect_ok(p, .Assign); !assign_ok {
+						ast.destroy_expr(first)
+						ast.destroy_expr(bound)
+						cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
+						return nil, nil, nil, false
+					}
+					arg, arg_ok := parse_expr_nested(p, file)
+					if !arg_ok {
+						ast.destroy_expr(first)
+						ast.destroy_expr(bound)
+						cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
+						return nil, nil, nil, false
+					}
+					range_node := alloc_expr(p)
+					range_node.kind = .Range_Expr
+					range_node.pos = first.pos
+					range_node.left = first
+					range_node.right = bound
+					range_node.assert_ok = inclusive
+					keyed_seen = true
+					has_expr_key = true
+					append(&args, arg)
+					append(&arg_names, "")
+					append(&key_exprs, range_node)
+				} else if peek_kind(p) == .Assign {
 					if positional_seen {
 						fail(p, peek(p)^, "cannot mix keyed and positional fields in struct literal")
 						ast.destroy_expr(first)
@@ -8473,12 +8524,34 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 					fail_cleanup(p, &args, &key_exprs)
 					return nil, nil, false, false
 				}
-				if lo_ok && hi_ok {
-					if lo < 0 || hi < lo {
+				if lo_ok && hi_ok && is_range && hi <= lo {
+					// An exclusive range with equal bounds is empty; the
+					// reference rejects it as an invalid interval.
+					fail(p, peek(p)^, "array literal range is invalid")
+					fail_cleanup(p, &args, &key_exprs)
+					return nil, nil, false, false
+				}
+				// Once a keyed element is kept symbolically (or an earlier
+				// numeric key cannot be compacted safely), later keys stay
+				// keyed too: overwriting a slot would drop an earlier
+				// designator, and the checker diagnoses duplicates. Ranges
+				// stay keyed as well so the checker can report overlaps
+				// against other designators exactly like the reference.
+				compact := lo_ok && hi_ok && !has_symbolic && !is_range
+				if compact {
+					if lo < 0 {
 						fail(p, peek(p)^, "array literal range is invalid")
 						fail_cleanup(p, &args, &key_exprs)
 						return nil, nil, false, false
 					}
+					for slot := lo; slot < hi; slot += 1 {
+						if slot < len(args) && args[slot] != nil {
+							compact = false
+							break
+						}
+					}
+				}
+				if compact {
 					value_start := p.at
 					for slot := lo; slot < hi; slot += 1 {
 						for len(args) < slot {
