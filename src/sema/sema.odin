@@ -32701,7 +32701,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 				seed_ctx = true
 			}
 		}
-		if !is_template[i] && (apd.name == "main" || apd.is_init || apd.is_fini || seed_ctx) {
+		if !is_template[i] && (apd.name == "main" || apd.is_init || apd.is_fini || seed_ctx || (apd.is_export && apd.parent_proc_name == "")) {
 			if !r.needed[i] {
 				r.needed[i] = true
 				append_fast(&r.work, i)
@@ -32759,6 +32759,85 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		}
 	}
 	return r.needed
+}
+
+// runtime_package_prefix returns the flattened-name prefix of the runtime
+// package ("__pkgN$"), found through a well-known runtime procedure, or "".
+// Same heuristic as the reach pass; the runtime is exempt from the reserved
+// entry-point link name because it defines the entry point.
+@(private)
+runtime_package_prefix :: proc(file: ^ast.File) -> string {
+	for &apd in file.procs {
+		if call_base_name(apd.name) != "mem_free_all" {
+			continue
+		}
+		for ci := len(apd.name) - 1; ci >= 0; ci -= 1 {
+			if apd.name[ci] == '$' {
+				return apd.name[:ci + 1]
+			}
+		}
+	}
+	return ""
+}
+
+@(private)
+name_has_prefix :: #force_inline proc(name, prefix: string) -> bool {
+	return len(prefix) > 0 && len(name) >= len(prefix) && name[:len(prefix)] == prefix
+}
+
+// check_export_link_names validates the `@(export)` / `@(link_name)` rules on
+// every non-template, file-scope procedure declaration, reachable or not: the
+// official checker collects link names while checking and validates them once
+// at the end. Returns false when a rule was violated.
+//
+// Rules (matching the oracle):
+//   - a foreign procedure cannot be exported;
+//   - an exported procedure must have a body (`proc() ---` is rejected);
+//   - the blank identifier cannot name an exported/link-named procedure;
+//   - the link name "main" is reserved for the entry point;
+//   - two procedures cannot share one link name.
+@(private)
+check_export_link_names :: proc(file: ^ast.File, is_template: []bool, diags: ^diag.List) -> bool {
+	ok := true
+	seen: map[string]string
+	defer delete(seen)
+	runtime_prefix := runtime_package_prefix(file)
+	for &apd, i in file.procs {
+		if is_template[i] || apd.parent_proc_name != "" {
+			continue
+		}
+		if apd.is_export {
+			if call_base_name(apd.name) == "_" {
+				diag.add(diags, apd.name_pos, "An @(export) procedure must not use a blank identifier as its name")
+				ok = false
+			}
+			if apd.is_foreign && !apd.is_stub {
+				diag.add(diags, apd.name_pos, "A foreign procedure cannot have an 'export' tag")
+				ok = false
+			} else if apd.is_stub {
+				diag.add(diags, apd.name_pos, "Foreign export procedures must have a body")
+				ok = false
+			}
+		} else if apd.export_name != "" && call_base_name(apd.name) == "_" {
+			diag.add(diags, apd.name_pos, "An @(link_name) procedure must not use a blank identifier as its name")
+			ok = false
+		}
+		if apd.export_name == "" || apd.is_foreign {
+			continue
+		}
+		if apd.export_name == "main" && !name_has_prefix(apd.name, runtime_prefix) {
+			diag.add(diags, apd.name_pos, "The link name 'main' is reserved for internal use")
+			ok = false
+			continue
+		}
+		if first, exists := seen[apd.export_name]; exists {
+			diag.add(diags, apd.name_pos, "Non-unique linking name for procedure '%s'\n\tother at '%s'", apd.export_name, first)
+			ok = false
+		} else {
+			seen[apd.export_name] = call_base_name(apd.name)
+		}
+	}
+	return ok
 }
 
 Session :: struct {
@@ -34358,6 +34437,9 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 	}
 	sp("templates", &t_sp, show_timings)
+	if !check_export_link_names(file, is_template, diags) {
+		valid = false
+	}
 	ast_needed: []bool
 	if reachable_only {
 		ast_needed = compute_ast_reachable(file, is_template, validated_stdlib if skip_imported_bodies else nil, diags, extra_reach)
@@ -34447,6 +34529,8 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.is_builtin_wrapper = apd.is_builtin_wrapper
 		cp.is_init = apd.is_init
 		cp.is_fini = apd.is_fini
+		cp.is_export = apd.is_export && apd.parent_proc_name == ""
+		cp.export_name = apd.export_name if cp.is_export else ""
 		cp.is_asm = apd.is_asm
 		cp.is_naked = apd.naked
 		cp.no_bounds_check = apd.no_bounds_check
@@ -35635,7 +35719,7 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 			}
 		}
-		if !reachable_only || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini || seed_ctx_root || seed_map_root {
+		if !reachable_only || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini || seed_ctx_root || seed_map_root || (apd_r.is_export && apd_r.parent_proc_name == "") {
 			if !reach.needed[i_root] {
 				reach.needed[i_root] = true
 				append_fast(&reach.queue, i_root)

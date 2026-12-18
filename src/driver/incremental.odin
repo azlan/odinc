@@ -319,6 +319,8 @@ hash_proc_skeleton :: proc(fp: ^packages.Fingerprint, p: ast.Proc) {
 	hash_bool(fp, p.is_test)
 	hash_bool(fp, p.is_init)
 	hash_bool(fp, p.is_fini)
+	hash_bool(fp, p.is_export)
+	hash_str(fp, p.export_name)
 	hash_bool(fp, p.optional_ok)
 	hash_bool(fp, p.contextless)
 	hash_bool(fp, p.c_conv)

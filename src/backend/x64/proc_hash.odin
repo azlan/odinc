@@ -217,6 +217,8 @@ proc_content_hash :: proc(p: ^checked.Procedure) -> Proc_Hash {
 	hs_bool(&h, p.is_builtin_wrapper)
 	hs_bool(&h, p.is_init)
 	hs_bool(&h, p.is_fini)
+	hs_bool(&h, p.is_export)
+	hs_str(&h, p.export_name)
 	hs_bool(&h, p.has_context)
 	hs_int(&h, p.variadic_index)
 	hs_u64(&h, u64(p.variadic_elem))

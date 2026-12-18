@@ -265,6 +265,7 @@ Lower :: struct {
 	pending_is_test:           bool,
 	pending_is_init:           bool,
 	pending_is_fini:           bool,
+	pending_is_export:         bool,
 	pending_is_static:         bool,
 	pending_is_thread_local:   bool,
 	pending_is_builtin:        bool,
@@ -831,6 +832,7 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				case "test":         l.pending_is_test = true
 				case "init":         l.pending_is_init = true
 				case "fini":         l.pending_is_fini = true
+				case "export":       l.pending_is_export = true
 				case "static":       l.pending_is_static = true
 				case "thread_local": l.pending_is_thread_local = true
 				case "builtin":      l.pending_is_builtin = true
@@ -846,6 +848,23 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 			name := elem.a.text
 			value := elem.b
 			switch name {
+			case "export":
+				// Bare `@(export)` is handled above; a value must be a boolean
+				// literal. Constant expressions are not evaluated here (the
+				// official checker evaluates them), see docs.
+				if value != nil {
+					if value.kind == .Basic_Lit || value.kind == .Ident {
+						if value.text == "true" {
+							l.pending_is_export = true
+							continue
+						} else if value.text == "false" {
+							l.pending_is_export = false
+							continue
+						}
+					}
+					diag.add(l.diags, int(value.begin), "Expected either a boolean or no parameter for 'export'")
+					l.failed = true
+				}
 			case "private":
 				raw := ""
 				if value != nil && value.kind == .Basic_Lit {
@@ -930,6 +949,7 @@ reset_pending :: proc(l: ^Lower) {
 	l.pending_is_test = false
 	l.pending_is_init = false
 	l.pending_is_fini = false
+	l.pending_is_export = false
 	l.pending_is_static = false
 	l.pending_is_thread_local = false
 	l.pending_is_builtin = false

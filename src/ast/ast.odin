@@ -390,6 +390,13 @@ Proc :: struct {
 	is_test: bool,
 	is_init: bool,
 	is_fini: bool,
+	// `@(export)`: the procedure is a linker root and its symbol is published
+	// unmangled (export_name) instead of being internal.
+	is_export: bool,
+	// External symbol of an exported (or `@(link_name)`-renamed) procedure:
+	// the link name when one was given, else the unmangled declaration name.
+	// Filled before the package prefix is added to `name`.
+	export_name: string,
 	optional_ok: bool,
 	contextless: bool,
 	c_conv: bool,

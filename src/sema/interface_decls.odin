@@ -64,6 +64,8 @@ interface_proc_from_checked :: proc(cp: ^checked.Procedure) -> types.Interface_P
 	p.is_builtin_wrapper = cp.is_builtin_wrapper
 	p.is_init = cp.is_init
 	p.is_fini = cp.is_fini
+	p.is_export = cp.is_export
+	p.export_name = cp.export_name
 	p.is_asm = cp.is_asm
 	p.no_bounds_check = cp.no_bounds_check
 	p.has_context = cp.has_context
@@ -397,6 +399,8 @@ proc_from_interface :: proc(rec: types.Interface_Proc, apd: ^ast.Proc) -> checke
 	cp.is_builtin_wrapper = rec.is_builtin_wrapper
 	cp.is_init = rec.is_init
 	cp.is_fini = rec.is_fini
+	cp.is_export = rec.is_export
+	cp.export_name = rec.export_name
 	cp.is_asm = rec.is_asm
 	cp.no_bounds_check = rec.no_bounds_check
 	cp.has_context = rec.has_context
@@ -1042,6 +1046,8 @@ synthesize_interface_ast :: proc(
 			apd.params = make([]ast.Param, rec.param_count)
 			apd.is_init = rec.is_init
 			apd.is_fini = rec.is_fini
+			apd.is_export = rec.is_export
+			apd.export_name = rec.export_name
 			apd.is_foreign = rec.is_foreign
 			apd.is_stub = rec.is_stub
 			apd.is_asm = rec.is_asm

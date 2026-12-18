@@ -72,6 +72,8 @@ Interface_Proc :: struct {
 	is_builtin_wrapper: bool,
 	is_init:            bool,
 	is_fini:            bool,
+	is_export:          bool,
+	export_name:        string,
 	is_asm:             bool,
 	no_bounds_check:    bool,
 	has_context:        bool,
@@ -419,6 +421,8 @@ iw_proc :: proc(w: ^[dynamic]u8, t: ^Table, p: ^Interface_Proc, memo: ^Key_Memo)
 	ew_bool(w, p.is_builtin_wrapper)
 	ew_bool(w, p.is_init)
 	ew_bool(w, p.is_fini)
+	ew_bool(w, p.is_export)
+	ew_string(w, p.export_name)
 	ew_bool(w, p.is_asm)
 	ew_bool(w, p.no_bounds_check)
 	ew_bool(w, p.has_context)
@@ -493,6 +497,8 @@ ir_proc :: proc(ii: ^Interface_Import, r: ^Export_Reader) -> (p: Interface_Proc,
 	p.is_builtin_wrapper = er_bool(r)
 	p.is_init = er_bool(r)
 	p.is_fini = er_bool(r)
+	p.is_export = er_bool(r)
+	p.export_name = er_string(r)
 	p.is_asm = er_bool(r)
 	p.no_bounds_check = er_bool(r)
 	p.has_context = er_bool(r)

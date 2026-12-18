@@ -33,6 +33,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		// Keep the name empty when nothing was declared: the backend falls back
 		// to the procedure name, and the incremental skeleton hash compares
 		// this field against the production parser's AST.
+		decl_link_name := l.pending_link_name
 		pd.foreign_link_name = l.pending_link_name
 		if pd.foreign_link_name == "" && prefix_pd != "" {
 			pd.foreign_link_name = foreign_link_name_with_prefix(l, "", prefix_pd, name)
@@ -41,11 +42,21 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		pd.is_test = l.pending_is_test
 		pd.is_init = l.pending_is_init
 		pd.is_fini = l.pending_is_fini
+		pd.is_export = l.pending_is_export
+		if l.pending_is_export {
+			pd.export_name = decl_link_name if decl_link_name != "" else name
+		} else if decl_link_name != "" {
+			// `@(link_name)` without `@(export)`: the external symbol is named
+			// but stays internal. Kept for the link-name rules (reserved
+			// names, duplicates); it is not a linker root.
+			pd.export_name = decl_link_name
+		}
 		pd.deferred_kind = l.pending_deferred_kind
 		pd.deferred_name = l.pending_deferred_name
 		l.pending_is_test = false
 		l.pending_is_init = false
 		l.pending_is_fini = false
+		l.pending_is_export = false
 		l.pending_deferred_kind = .None
 		l.pending_deferred_name = ""
 	}

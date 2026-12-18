@@ -164,6 +164,10 @@ Procedure :: struct {
 	is_builtin_wrapper: bool,
 	is_init: bool,
 	is_fini: bool,
+	// `@(export)`: linker root, emitted with the external symbol export_name.
+	is_export: bool,
+	// External symbol of an exported procedure (or of a `@(link_name)` one).
+	export_name: string,
 	has_context: bool,
 	// Internal variadic parameter local index (slice-typed), or -1. Foreign
 	// variadic procedures have no slice local; see variadic_elem.
