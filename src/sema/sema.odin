@@ -20821,82 +20821,10 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 				diag.add(c.diags, e.pos, "keyed array literal requires a known array type")
 				return nil
 			}
-			los := make([dynamic]int, 0, len(e.args))
-			defer delete(los)
-			his := make([dynamic]int, 0, len(e.args))
-			defer delete(his)
-			key_enum_t: types.ID = types.INVALID
-			if expected_arr_id2 != types.INVALID {
-				exp_base_ke := strip_distinct_id(&c.program.types, expected_arr_id2)
-				if types.kind_of(&c.program.types, exp_base_ke) == .Array || types.kind_of(&c.program.types, exp_base_ke) == .Simd {
-					ke := types.info_of(&c.program.types, exp_base_ke).key_elem
-					if ke != types.INVALID && types.is_enum(&c.program.types, ke) {
-						key_enum_t = ke
-					}
-				}
-			}
-			if key_enum_t == types.INVALID && e.type_expr != nil && e.type_expr.array_len_name != "" {
-				if ke2 := find_array_len_enum(&c.program.types, e.type_expr.array_len_name); ke2 != types.INVALID {
-					key_enum_t = ke2
-				}
-			}
-			key_min_off: i64 = 0
-			if key_enum_t != types.INVALID {
-				key_min_off = types.info_of(&c.program.types, key_enum_t).enum_min_value
-			}
-			sym_pos := 0
-			sym_ok := true
-			for kexpr, ki in e.key_exprs {
-				_ = ki
-				if kexpr == nil {
-					append_fast(&los, sym_pos)
-					append_fast(&his, sym_pos + 1)
-					sym_pos += 1
-					continue
-				}
-				if kexpr.kind == .Range_Expr {
-					saved_exp_k := c.const_env.expected_type
-					if key_enum_t != types.INVALID { c.const_env.expected_type = key_enum_t }
-					lo_cv, lo_cok := const_eval_expr(c.const_env, kexpr.left, false)
-					hi_cv, hi_cok := const_eval_expr(c.const_env, kexpr.right, false)
-					c.const_env.expected_type = saved_exp_k
-					if !lo_cok || !hi_cok {
-						sym_ok = false
-						break
-					}
-					lo_v := int(i64(lo_cv.int_value) - key_min_off)
-					hi_v := int(i64(hi_cv.int_value) - key_min_off)
-					if kexpr.assert_ok {
-						hi_v += 1
-					}
-					append_fast(&los, lo_v)
-					append_fast(&his, hi_v)
-					sym_pos = hi_v
-				} else {
-					saved_exp_k2 := c.const_env.expected_type
-					if key_enum_t != types.INVALID { c.const_env.expected_type = key_enum_t }
-					kv, kv_ok := const_eval_expr(c.const_env, kexpr, false)
-					c.const_env.expected_type = saved_exp_k2
-					if !kv_ok {
-						sym_ok = false
-						break
-					}
-					idx_v := int(i64(kv.int_value) - key_min_off)
-					append_fast(&los, idx_v)
-					append_fast(&his, idx_v + 1)
-					sym_pos = idx_v + 1
-				}
-			}
-			if !sym_ok {
-				return nil
-			}
-			sym_n := sym_pos
-			declared_n := -1
-			if expected_arr_id2 != types.INVALID {
-				dn := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, expected_arr_id2)).array_len
-				declared_n = dn
-				sym_n = dn
-			} else if e.type_expr != nil && e.type_expr.kind == .Array && e.type_expr.array_len_name != "?" {
+			// A declared length not already known from the expected type is
+			// resolved here so the keyed checker can validate against it; the
+			// designators themselves are evaluated once, inside it.
+			if expected_arr_id2 == types.INVALID && e.type_expr != nil && e.type_expr.kind == .Array && e.type_expr.array_len_name != "?" {
 				dn, dn_ok := resolve_array_len(&c.program.types, e.type_expr, c.diags)
 				if !dn_ok {
 					return nil
