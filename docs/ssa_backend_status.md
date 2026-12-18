@@ -1,9 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.27 complete (the corrupted-slot chain is traced back to a call
-argument from a miscompiled SSA caller, but the culprit procedure is still not
-pinned; the Odin checkout moved mid-round and the compiler can no longer check
-its own source, which blocks rebuilding gen1 for bisecting). Opt-in via
+Status: M8.28 complete (the second allocator bug still is not fixed; the
+corrupted-slot chain now points into an aggregate-parameter prologue gap, and
+the wider-rule build was measured at ~14 GB peak RSS, which the 14 GB machine
+cannot reliably build. A per-procedure IR release after emission was added).
+Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +555,43 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.28 evidence
+
+**Back to the crash.** With main's self-check fix merged, gen1 was rebuilt
+with the wider rule and the crash traced again: the faulting function's wild
+`call *%r11` reads a slot that is a straight-line copy of its third ABI
+argument, and the return address on its frame maps to
+`parser2.ast_asm_register_group` - the first bisect's answer, now confirmed
+independently. Its IR shows aggregate (`Token`) parameter allocas read
+through `field_ptr` + `load` (e.g. `open.pos` at offset 16) while the entry
+block contains no IR-level initialization: the copy is the machine
+prologue's `agg_param_frame_off`/`emit_aggregate_param` job. If that copy is
+skipped (the code path that returns 0 when the parameter alloca has no
+frame offset), the code reads uninitialized frame memory and passes it on -
+matching the observed garbage. That is the current lead; the prologue path
+has not been instrumented yet because:
+
+**The wider-rule build no longer fits in memory.** Building the compiler
+with the wider rule peaks at ~14 GB RSS (measured with `/usr/bin/time -v`;
+the direct build is 0.96 GB), so it is killed on the 14 GB machine. The
+lowering cache held every procedure's IR until the module ended; a
+per-procedure release after emission (`lower_module_proc_release`) was
+added, but the peak is elsewhere (with `ODINC_SSA_ONLY=find_proc` it is
+still 13.4 GB, so not the emit stage): the plan phase alone reaches ~2.5 GB
+and the remaining growth is not yet located. This is a separate limitation
+from the miscompile, and it blocks rebuilding gen1 for the bisect.
+
+**State kept**: the narrow call-graph rule; the chain was last validated at
+M8.25.
+
+Evidence:
+
+- **Suites**: full default suite on the final tree: see the report; `src/ir`
+  32/32 with `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1` after the IR release.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
 
 ### M8.27 evidence
 

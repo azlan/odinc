@@ -337,6 +337,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	m.ssa.peeps += alloc.peeps
 
 	offsets[index] = len(m.e.code)
+	defer ir.lower_module_proc_release(&m.ssa.lower, index)
 	if debug {
 		fmt.eprintfln("ssa emit: %s @%d", pd.name, offsets[index])
 	}

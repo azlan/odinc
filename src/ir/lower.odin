@@ -19,7 +19,7 @@ import "core:fmt"
 // Lowered procedures are indexed by checked procedure index; each is lowered
 // lazily on first use, exactly like the compiler is demand-driven elsewhere.
 
-Lower_State :: enum u8 { Not_Lowered, Lowered, Failed }
+Lower_State :: enum u8 { Not_Lowered, Lowered, Failed, Released }
 
 Lower_Module :: struct {
 	tt:         ^types.Table, // borrowed from program
@@ -47,7 +47,7 @@ lower_module_init :: proc(m: ^Lower_Module, program: ^checked.Program) {
 
 lower_module_destroy :: proc(m: ^Lower_Module) {
 	for &fn, i in m.functions {
-		if m.states[i] != .Not_Lowered {
+		if m.states[i] == .Lowered || m.states[i] == .Failed {
 			function_destroy(&fn)
 		}
 	}
@@ -62,6 +62,21 @@ lower_module_destroy :: proc(m: ^Lower_Module) {
 	m^ = Lower_Module{}
 }
 
+// lower_module_proc_release frees procedure `index`'s IR after it has been
+// emitted: a compiler-sized program keeps thousands of lowered functions
+// alive otherwise and the whole-module SSA build runs out of memory. The
+// procedure is never emitted twice, so nothing re-reads it.
+lower_module_proc_release :: proc(m: ^Lower_Module, index: int) {
+	if index < 0 || index >= len(m.functions) {
+		return
+	}
+	if m.states[index] != .Lowered {
+		return
+	}
+	function_destroy(&m.functions[index])
+	m.states[index] = .Released
+}
+
 // lower_module_proc lowers procedure `index` on demand and returns its IR.
 // The returned pointer is stable for the lifetime of the module.
 lower_module_proc :: proc(m: ^Lower_Module, index: int) -> (fn: ^Function, ok: bool, reason: string) {
@@ -73,6 +88,10 @@ lower_module_proc :: proc(m: ^Lower_Module, index: int) -> (fn: ^Function, ok: b
 		return &m.functions[index], true, ""
 	case .Failed:
 		return nil, false, m.reasons[index]
+	case .Released:
+		// The IR was freed after the procedure was emitted (it is never
+		// emitted twice).
+		return nil, false, "IR already released"
 	case .Not_Lowered:
 	}
 	ok2, reason2 := lower_procedure(m.tt, m.program, &m.program.procs[index], &m.functions[index])
