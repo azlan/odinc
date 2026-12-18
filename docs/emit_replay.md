@@ -263,13 +263,25 @@ shared helper references (map info, map cells, hashers) by canonical type key
 and re-ensures them at replay (format v4), and the TLS layout is canonical
 (name-sorted) so it no longer depends on program order.
 
-Pruning still retries, in this order: TLS layout identity (the reachable TLS
-global set can still differ, since a TLS access is a baked displacement with no
-relocation to follow), compiler-generated globals such as
-`__odinc_static_224_MAP_CELL_RECIPROCALS`, and procedures that exist only when
-a body is checked (`__pkg8$decode_rune_in_string`). None of them is a stub
-risk - the strict invariant aborts and the build retries from source - but
-each keeps the attempt from winning.
+TLS layout identity is now captured per procedure: the record stores the TLS
+globals it addressed with their offsets and template (format v5), the
+reachability closure marks them reachable (the layout is canonical,
+name-sorted), and replay checks each offset instead of an entry-wide
+fingerprint. The TLS misses are gone from the bst attempt.
+
+The remaining miss class is a *checker reachability* gap, not an emission gap:
+a procedure of a parsed package that is only reachable through a pruned
+package's body is never marked needed by the reach pass, so the checker never
+materializes it (`__pkg8$decode_rune_in_string` does not exist in the pruned
+program at all, while the seed build has it). The interface can mark its own
+declarations needed, but it cannot see the call graph of the bodies it
+replaced. Fixing it needs either the reach pass to expand over stored emission
+records before body materialization, or parsed packages to check all their
+bodies while pruning is active - both are larger than a cache tweak. Generated
+globals such as `MAP_CELL_RECIPROCALS` are the same shape of problem (they are
+created on demand by helper emission). None of them is a stub risk - the
+strict invariant aborts and the build retries from source - but each keeps the
+attempt from winning.
 
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent
