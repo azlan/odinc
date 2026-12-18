@@ -13296,13 +13296,23 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 			}
 		}
 	}
+	// Done-sets: resolved (or map-present) decls are skipped by index on
+	// later fixpoint passes instead of re-hashing their names each pass.
+	done_al := make([]bool, len(file.consts))
+	defer delete(done_al)
 	for {
 		pass_progress := false
-		for &cd in file.consts {
+		for ci_al in 0 ..< len(file.consts) {
+			if done_al[ci_al] {
+				continue
+			}
+			cd := &file.consts[ci_al]
 			if cd.is_poly_nested {
+				done_al[ci_al] = true
 				continue
 			}
 			if _, already_al := tt.array_len_consts[cd.name]; already_al {
+				done_al[ci_al] = true
 				continue
 			}
 			if cd.when_cond != nil {
@@ -13326,6 +13336,7 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 					}
 					pass_progress = true
 					changed = true
+					done_al[ci_al] = true
 					continue
 				}
 			}
@@ -13336,6 +13347,7 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 				}
 				pass_progress = true
 				changed = true
+				done_al[ci_al] = true
 			}
 		}
 		if !pass_progress {
@@ -13345,13 +13357,21 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 	if tt.const_array_lens == nil {
 		tt.const_array_lens = make(map[string]int, len(file.consts) * 2)
 	}
+	done_al2 := make([]bool, len(file.consts))
+	defer delete(done_al2)
 	for {
 		progress_al := false
-		for &cd_al in file.consts {
+		for ci_al2 in 0 ..< len(file.consts) {
+			if done_al2[ci_al2] {
+				continue
+			}
+			cd_al := &file.consts[ci_al2]
 			if cd_al.is_poly_nested {
+				done_al2[ci_al2] = true
 				continue
 			}
 			if _, already_al2 := tt.const_array_lens[cd_al.name]; already_al2 {
+				done_al2[ci_al2] = true
 				continue
 			}
 			alen_al := 0
@@ -13378,19 +13398,28 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 				}
 				progress_al = true
 				changed = true
+				done_al2[ci_al2] = true
 			}
 		}
 		if !progress_al {
 			break
 		}
 	}
+	done_tc := make([]bool, len(file.globals))
+	defer delete(done_tc)
 	for {
 		pass_progress := false
-		for &gd_tc in file.globals {
+		for gi_tc in 0 ..< len(file.globals) {
+			if done_tc[gi_tc] {
+				continue
+			}
+			gd_tc := &file.globals[gi_tc]
 			if !gd_tc.is_const || gd_tc.expr == nil {
+				done_tc[gi_tc] = true
 				continue
 			}
 			if _, already_tc := tt.array_len_consts[gd_tc.name]; already_tc {
+				done_tc[gi_tc] = true
 				continue
 			}
 			if v, vok := eval_array_len_expr2(tt, gd_tc.expr, &tt.array_len_consts); vok {
@@ -13400,6 +13429,7 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 				}
 				pass_progress = true
 				changed = true
+				done_tc[gi_tc] = true
 			}
 		}
 		if !pass_progress {
