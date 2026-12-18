@@ -104,9 +104,9 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
-	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off] [-parser:parser2] [-parser2-lexer:lexer2|legacy] [-lazy-bodies:on|off]")
+	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct|llvm] [-emit-llvm] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off] [-parser:parser2] [-parser2-lexer:lexer2|legacy] [-lazy-bodies:on|off]")
 	fmt.println("  odinc check <file.odin> [-show-timings]")
-	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off]")
+	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct|llvm] [-emit-llvm] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
 }
 
@@ -211,6 +211,7 @@ main :: proc() {
 		backend := default_backend()
 		regalloc := default_regalloc()
 		passes := default_passes()
+		llvm_mode := driver.Llvm_Mode.Off
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -227,7 +228,14 @@ main :: proc() {
 			} else if arg == "-no-cache" {
 				no_cache = true
 				i += 1
+			} else if arg == "-emit-llvm" {
+				llvm_mode = .Dump
+				i += 1
+			} else if arg == "-backend:llvm" {
+				llvm_mode = .Compile
+				i += 1
 			} else if parse_backend(arg, &backend) {
+				llvm_mode = .Off
 				i += 1
 			} else if parse_regalloc(arg, &regalloc) {
 				i += 1
@@ -259,7 +267,7 @@ main :: proc() {
 		}
 		defer delete(data)
 
-		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache, backend, regalloc, passes) {
+		if !driver.compile_and_link(src_path, string(data), out_path, false, show_timings, !no_cache, backend, regalloc, passes, llvm_mode) {
 			os.exit(1)
 		}
 
@@ -271,6 +279,7 @@ main :: proc() {
 		backend := default_backend()
 		regalloc := default_regalloc()
 		passes := default_passes()
+		llvm_mode := driver.Llvm_Mode.Off
 		i := 2
 		for i < len(args) {
 			arg := args[i]
@@ -287,7 +296,14 @@ main :: proc() {
 			} else if arg == "-no-cache" {
 				no_cache = true
 				i += 1
+			} else if arg == "-emit-llvm" {
+				llvm_mode = .Dump
+				i += 1
+			} else if arg == "-backend:llvm" {
+				llvm_mode = .Compile
+				i += 1
 			} else if parse_backend(arg, &backend) {
+				llvm_mode = .Off
 				i += 1
 			} else if parse_regalloc(arg, &regalloc) {
 				i += 1
@@ -317,7 +333,7 @@ main :: proc() {
 			os.exit(1)
 		}
 		defer delete(data)
-		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache, backend, regalloc, passes) {
+		if !driver.compile_and_link(src_path, string(data), out_path, true, show_timings, !no_cache, backend, regalloc, passes, llvm_mode) {
 			os.exit(1)
 		}
 		{

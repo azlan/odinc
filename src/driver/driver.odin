@@ -20,7 +20,17 @@ import "../checked"
 import "../types"
 import ir "../ir"
 import x64 "../backend/x64"
+import llvm "../backend/llvm"
 import linker "../linker"
+
+// Llvm_Mode selects the optional LLVM backend path. Off is the default and
+// keeps the normal pipeline untouched; Dump only writes the .ll text (no
+// external tool needed); Compile also invokes clang to produce the binary.
+Llvm_Mode :: enum u8 {
+	Off,
+	Dump,
+	Compile,
+}
 
 // Parser_Choice selects the frontend used for the main file and, through
 // packages.parser2_enabled, for every imported file.
@@ -675,7 +685,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
-compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic) -> bool {
+compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, llvm_mode: Llvm_Mode = .Off) -> bool {
 	sema.set_test_mode(test_mode)
 	t_total0 := time.tick_now()
 	ar := arena.make()
@@ -687,7 +697,10 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	cc: Cache_Context
 	cc.out_path = out_path
 	cc.show_timings = show_timings
-	cache_on := enable_cache && !cache_disabled()
+	// The LLVM path shells out to an external toolchain, so neither the image
+	// cache nor the incremental daemon is used for it (see
+	// docs/llvm_backend_design.md).
+	cache_on := enable_cache && !cache_disabled() && llvm_mode == .Off
 	abs_src := src_path
 	if cache_on {
 		cache_prepare_context(&cc, src_path, text, test_mode)
@@ -873,6 +886,17 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 
 	t_emit0 := time.tick_now()
+	if llvm_mode != .Off {
+		t_ll0 := time.tick_now()
+		if !llvm_emit(&program, out_path, llvm_mode) {
+			return false
+		}
+		if show_timings {
+			fmt.eprintfln("timings: llvm %.1f ms", time.duration_milliseconds(time.tick_diff(t_ll0, time.tick_now())))
+			fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
+		}
+		return true
+	}
 	image, emit_ok := emit_and_link(&program, show_timings, backend, regalloc, passes)
 	if !emit_ok {
 		return false
@@ -900,6 +924,76 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 	if show_timings {
 		fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
+	}
+	return true
+}
+
+// llvm_emit renders the program as LLVM IR text and, in Compile mode, asks the
+// external toolchain to build the output binary. Dump mode only writes the
+// text, so it works without any LLVM tool installed; clang is never invoked
+// outside the explicitly requested path.
+@(private)
+llvm_emit :: proc(program: ^checked.Program, out_path: string, mode: Llvm_Mode) -> bool {
+	m: ir.Lower_Module
+	ir.lower_module_init(&m, program)
+	defer ir.lower_module_destroy(&m)
+
+	text, ok, reason := llvm.emit_program(&m)
+	if !ok {
+		fmt.eprintfln("odinc: llvm backend: %s", reason)
+		delete(reason)
+		return false
+	}
+	defer delete(text)
+
+	ll_path := fmt.aprintf("%s.ll", out_path)
+	defer delete(ll_path)
+	if write_err := os.write_entire_file(ll_path, transmute([]u8)text); write_err != nil {
+		fmt.eprintfln("odinc: could not write '%s': %v", ll_path, write_err)
+		return false
+	}
+	if mode == .Dump {
+		fmt.eprintfln("odinc: wrote LLVM IR to %s", ll_path)
+		return true
+	}
+
+	cc_env := os.get_env("ODINC_LLVM_CC", context.allocator)
+	defer delete(cc_env)
+	cc := cc_env
+	if len(cc) == 0 {
+		cc = "clang"
+	}
+	cc_path := llvm.find_in_path(cc, context.allocator)
+	defer delete(cc_path)
+	if len(cc_path) == 0 {
+		fmt.eprintfln("odinc: -backend:llvm requires '%s' on PATH (set ODINC_LLVM_CC)", cc)
+		return false
+	}
+	opt_env := os.get_env("ODINC_LLVM_OPT", context.allocator)
+	defer delete(opt_env)
+	opt := opt_env
+	if len(opt) == 0 {
+		opt = "2"
+	}
+	opt_flag := fmt.aprintf("-O%s", opt)
+	defer delete(opt_flag)
+
+	cmd := []string{cc_path, "-Wno-override-module", "-x", "ir", ll_path, opt_flag, "-o", out_path}
+	state, out, err_out, exec_err := os.process_exec(os.Process_Desc{command = cmd}, context.allocator)
+	defer {
+		delete(out)
+		delete(err_out)
+	}
+	if exec_err != nil {
+		fmt.eprintfln("odinc: could not run '%s': %v", cc_path, exec_err)
+		return false
+	}
+	if state.exit_code != 0 {
+		if len(err_out) > 0 {
+			fmt.eprint(string(err_out))
+		}
+		fmt.eprintfln("odinc: '%s' failed with exit code %d", cc_path, state.exit_code)
+		return false
 	}
 	return true
 }

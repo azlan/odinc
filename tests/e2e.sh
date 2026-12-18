@@ -281,6 +281,33 @@ main :: proc() { puts("dyn-no-tools") }' > "$TMP/$name.odin"
 }
 
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
+
+# Optional LLVM backend: build through -backend:llvm when clang is available.
+# The case is skipped (not failed) without clang: LLVM is never a test
+# dependency, only an exercised extra path.
+_e2e_llvm_and_run() {
+	local name="$1" want="$2" text="$3"
+	if ! command -v clang >/dev/null 2>&1; then
+		echo "ok   $name (skipped: clang not found)"
+		return
+	fi
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" -backend:llvm 2>"$TMP/$name.err"; then
+		echo "FAIL $name: llvm compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne "$want" ]]; then
+		echo "FAIL $name: expected exit $want, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name"
+}
+llvm_and_run() { e2e_run_async _e2e_llvm_and_run "$@"; }
 # Same case, compiled through the experimental parser2 frontend.
 _e2e_build_and_run_parser2() { ODINC_PARSER=parser2 _e2e_build_and_run "$@"; }
 build_and_run_parser2() { e2e_run_async _e2e_build_and_run_parser2 "$@"; }
@@ -326,6 +353,15 @@ main :: proc() -> int {
 build_and_run divmod 16 'package main
 main :: proc() -> int {
 	return 100 / 7 + 100 % 7
+}'
+
+llvm_and_run llvm_scalar 29 'package main
+main :: proc() -> int {
+	x := 0
+	for i := 0; i < 10; i += 1 {
+		x += i * i
+	}
+	return x
 }'
 
 build_and_run bitops 11 'package main
