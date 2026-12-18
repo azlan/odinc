@@ -2644,6 +2644,24 @@ main :: proc() {
 	puts("after")
 }'
 
+build_and_run atomic_compare_exchange_old_value 42 'package main
+import "core:sync"
+main :: proc() -> int {
+	x: u32 = 5
+	old := sync.atomic_compare_exchange_strong_explicit(&x, 5, 9, .Seq_Cst, .Seq_Cst)
+	if old != 5 { return 1 }
+	if x != 9 { return 2 }
+	failed := sync.atomic_compare_exchange_strong_explicit(&x, 5, 1, .Seq_Cst, .Seq_Cst)
+	if failed != 9 { return 3 }
+	if x != 9 { return 4 }
+	v, ok := sync.atomic_compare_exchange_strong_explicit(&x, 9, 7, .Seq_Cst, .Seq_Cst)
+	if v != 9 || !ok { return 5 }
+	v2, ok2 := sync.atomic_compare_exchange_strong_explicit(&x, 9, 3, .Seq_Cst, .Seq_Cst)
+	if v2 != 7 || ok2 { return 6 }
+	if x != 7 { return 7 }
+	return 42
+}'
+
 build_and_run defer_return_value 43 'package main
 counter: int = 0
 bump :: proc() { counter += 1 }

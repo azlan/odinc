@@ -13860,7 +13860,9 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					pop_reg(p, .RDX)
 					mov_r64_m64(e, .RCX, .RBP, -i32(addr_temp_at))
 					emit_lock_cmpxchg_mem_rcx(e, .RDX, asz_at)
-					emit_bool_from_flags(e, .E)
+					// cmpxchg leaves the old memory value in RAX, which is the
+					// single-value result of the intrinsic (the trailing `ok`
+					// is only materialized in the two-value form).
 				}
 			case 5:
 				if len(expr.args) > 0 {
