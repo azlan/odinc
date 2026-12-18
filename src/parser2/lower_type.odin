@@ -156,7 +156,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		te.anon_fields = lower_field_params(l, n.list)
 		te.struct_raw_union = n.tags & 1 != 0
 		te.struct_packed = n.tags & 2 != 0
-		declared_as := poly_param_names(l, n.a)
+		declared_as := poly_param_names(l, n.a, true)
 		for &fld in te.anon_fields {
 			parser.lower_fixup_bare_poly_te(fld.type_expr, declared_as[:])
 		}

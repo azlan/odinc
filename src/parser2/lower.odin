@@ -1037,7 +1037,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		sd.is_raw_union = v.tags & 1 != 0
 		sd.is_packed = v.tags & 2 != 0
 		sd.align_expr = lower_expr(l, v.d)
-		declared := poly_param_names(l, v.a)
+		declared := poly_param_names(l, v.a, true)
 		saved_ps := len(l.helper.poly_scope)
 		for pn in declared {
 			append(&l.helper.poly_scope, pn)
@@ -1263,7 +1263,10 @@ append_variant :: proc(l: ^Lower, list: ^[dynamic]^ast.Type_Expr, n: ^Node) {
 }
 
 // poly_param_names extracts `$T` names from a polymorphic parameter Field_List.
-poly_param_names :: proc(l: ^Lower, n: ^Node) -> [dynamic]string {
+// Bare names (`struct(T: typeid)`) are accepted too when bare_ok: the
+// production parser treats the `$` as optional in struct polymorphic
+// parameters but requires it for unions.
+poly_param_names :: proc(l: ^Lower, n: ^Node, bare_ok := false) -> [dynamic]string {
 	names := make([dynamic]string, 0, 4)
 	if n == nil || n.kind != .Field_List {
 		return names
@@ -1273,8 +1276,13 @@ poly_param_names :: proc(l: ^Lower, n: ^Node) -> [dynamic]string {
 			continue
 		}
 		for name_node in f.list {
-			if name_node != nil && name_node.kind == .Poly_Type && name_node.a != nil {
+			if name_node == nil {
+				continue
+			}
+			if name_node.kind == .Poly_Type && name_node.a != nil {
 				append(&names, name_node.a.text)
+			} else if bare_ok && name_node.kind == .Ident {
+				append(&names, name_node.text)
 			}
 		}
 	}
@@ -1294,7 +1302,12 @@ poly_param_constraints :: proc(l: ^Lower, n: ^Node, constraints: ^[dynamic]strin
 			continue
 		}
 		for name_node in f.list {
-			if name_node == nil || name_node.kind != .Poly_Type || name_node.a == nil {
+			if name_node == nil {
+				continue
+			}
+			is_poly := name_node.kind == .Poly_Type && name_node.a != nil
+			is_bare := name_node.kind == .Ident
+			if !is_poly && !is_bare {
 				continue
 			}
 			constraint := ""
