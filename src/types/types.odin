@@ -1840,13 +1840,27 @@ lookup_int_subst :: #force_inline proc(t: ^Table, name: string) -> (int, bool) #
 			if p := int_subst_pos(t, seg); p >= 0 {
 				return t.int_subst_values[p], true
 			}
-			dseg := make([]u8, 1 + len(seg))
-			dseg[0] = '$'
-			copy(dseg[1:], seg)
-			p := int_subst_pos(t, string(dseg))
-			delete(dseg)
-			if p >= 0 {
-				return t.int_subst_values[p], true
+			// The '$'-prefixed probe can only hit when some pushed name is
+			// at least this long; skipping it otherwise also skips the
+			// buffer allocation.
+			if 1 + len(seg) <= t.int_subst_max_len {
+				sbuf: [64]u8
+				if 1 + len(seg) <= len(sbuf) {
+					sbuf[0] = '$'
+					copy(sbuf[1:], seg)
+					if p := int_subst_pos(t, string(sbuf[:1 + len(seg)])); p >= 0 {
+						return t.int_subst_values[p], true
+					}
+				} else {
+					dseg := make([]u8, 1 + len(seg))
+					dseg[0] = '$'
+					copy(dseg[1:], seg)
+					p := int_subst_pos(t, string(dseg))
+					delete(dseg)
+					if p >= 0 {
+						return t.int_subst_values[p], true
+					}
+				}
 			}
 			break
 		}
@@ -1948,13 +1962,24 @@ lookup_int_subst_type :: proc(t: ^Table, name: string) -> (ID, bool) {
 			if p := int_subst_type_pos(t, seg); p >= 0 {
 				return t.int_subst_types[p], t.int_subst_types[p] != INVALID
 			}
-			dseg := make([]u8, 1 + len(seg))
-			dseg[0] = '$'
-			copy(dseg[1:], seg)
-			p := int_subst_type_pos(t, string(dseg))
-			delete(dseg)
-			if p >= 0 {
-				return t.int_subst_types[p], t.int_subst_types[p] != INVALID
+			if 1 + len(seg) <= t.int_subst_max_len {
+				sbuf: [64]u8
+				if 1 + len(seg) <= len(sbuf) {
+					sbuf[0] = '$'
+					copy(sbuf[1:], seg)
+					if p := int_subst_type_pos(t, string(sbuf[:1 + len(seg)])); p >= 0 {
+						return t.int_subst_types[p], t.int_subst_types[p] != INVALID
+					}
+				} else {
+					dseg := make([]u8, 1 + len(seg))
+					dseg[0] = '$'
+					copy(dseg[1:], seg)
+					p := int_subst_type_pos(t, string(dseg))
+					delete(dseg)
+					if p >= 0 {
+						return t.int_subst_types[p], t.int_subst_types[p] != INVALID
+					}
+				}
 			}
 			break
 		}
