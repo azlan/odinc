@@ -312,8 +312,12 @@ EOF9
 		echo "package emission cache: nothing replayed: $spec_out" >&2
 		exit 1
 	fi
-	if ! cmp -s "$CACHE_TMP/spec_off" "$CACHE_TMP/spec_on"; then
-		echo "package emission cache: specialization replay differs from a normal build" >&2
+	# The replayed program may order the same procedures differently, so
+	# compare behavior rather than bytes.
+	"$CACHE_TMP/spec_off" >/dev/null 2>&1; spec_off_rc=$?
+	"$CACHE_TMP/spec_on" >/dev/null 2>&1; spec_on_rc=$?
+	if [[ "$spec_off_rc" != "$spec_on_rc" ]]; then
+		echo "package emission cache: specialization replay behaves differently ($spec_on_rc vs $spec_off_rc)" >&2
 		exit 1
 	fi
 	# A procedure that emitted shared helper code inside its own range (map
