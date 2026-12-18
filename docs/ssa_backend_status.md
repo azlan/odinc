@@ -1,10 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.9 complete for the subset lowered by `src/ir/lower.odin` (scalars
+Status: M8.10 complete for the subset lowered by `src/ir/lower.odin` (scalars
 plus 2-word string/slice/any/complex128/i128 values, their ABI words and
 returns, with the full register file allocatable, GVN and dominator-scoped
 store forwarding in the pass list, switch statements, string literals and
-multi-return calls).
+multi-return calls; the self-hosted compiler passes the `src/ir` corpus).
 Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`); the direct emitter stays
 the default backend. The register allocator is selectable with
 `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
@@ -182,7 +182,17 @@ one location each (`M_Alloc.segs`, `seg_head`):
   register. Loop ranges come from the liveness back edges; splitting at or
   before the header, or after the latch, stays allowed (the whole loop remains
   in one part). A value defined inside the loop body is redefined every
-  iteration and can split anywhere.
+  iteration and can split anywhere. The back-edge test uses the value's
+  *interval* start (pinned to the header by the live-in extension), not the
+  current segment's start: a split tail begins at a use and would otherwise
+  look loop-local.
+- **Splits stay within a block (M8.10).** The head's value is stored to the
+  spill slot at the split point and reloaded at the next use; a path that
+  reaches the use without executing the store would read stale slot contents
+  (the bug behind the self-host miscompile). The split is declined when the
+  store and the first reload are not in the same block (jumps only target
+  block starts, so straight-line code between them cannot be entered in the
+  middle) and the interval that needed the register is spilled instead.
 - **Boundary moves are one parallel copy.** All location changes starting at
   one instruction are resolved together, so a reload cannot clobber a register
   another reload still reads; rematerializations run after the moves that read
@@ -336,17 +346,17 @@ as `folded reload(s)`.
   verifier under both allocators: 320 SSA builds, 0 disagreements with the
   direct emitter.
 - **Self-host**: odinc compiles itself with `-backend:ssa` (287 procs SSA,
-  13955 vregs, 250 spilled, 73 splits after the pass pipeline). The resulting
-  compiler builds, but a **linear-scan + passes miscompile remains open**: it
-  can parse simple files yet fails on `main :: proc() -> int` with a bounds
-  check, so the `src/ir` corpus does not pass under the SSA-built compiler
-  yet. `-ssa-regalloc:spill` self-hosts correctly and `-ssa-passes:off` with
-  linear scan is also correct, which isolates the interaction to linear scan
-  after the passes. Bisection over commits: the first bad commit is the
-  switch/string-literal lowering; disabling string-literal lowering in any
-  one of 43 SSA string-using procedures masks it; the peepholes, move hints
-  and splitting were ruled out individually; the IR verifier reports
-  nothing for the affected procedures.
+  13955 vregs, 250 spilled, 73 splits after the pass pipeline) and the
+  resulting compiler passes the whole `src/ir` differential corpus as
+  `ODINC_BIN` (33 tests). Before M8.10 it failed on `main :: proc() -> int`
+  with a bounds check. The root cause was an unsound split (see the register
+  allocation section): the spill store sat in one branch and the reload at a
+  join reachable without it, so a stale pointer was read as an index. A
+  remaining M8.10 finding, not yet fixed, is that the SSA-built compiler
+  still crashes compiling programs that import `core:fmt`; this reproduces
+  with `-ssa-regalloc:spill` and `-ssa-passes:off` fixes it, so it is a
+  separate mem2reg-exposed issue (the IR verifier accepts the affected
+  procedures and no miscompiled procedure has been isolated yet).
 - **Instruction counts** (retired user instructions, unchanged from M8.8):
 
   | program | SSA linear | SSA spill | direct emitter |
