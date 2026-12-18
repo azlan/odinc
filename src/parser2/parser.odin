@@ -126,43 +126,60 @@ next_token0 :: #force_inline proc(p: ^Parser) -> bool #no_bounds_check {
 
 // advance_token moves to the next token and returns the index of the token
 // that was current before the move. Callers that need the token itself index
-// p.tokens with the result: the 48-byte Token is never copied by the advance
-// path itself.
-advance_token :: proc(p: ^Parser) -> int {
+// p.tokens with the result: the Token is never copied by the advance path
+// itself.
+//
+// The common case (the next token is ordinary code) is handled inline and
+// falls straight through; comment runs and newline skipping inside
+// expressions go to the cold loop below, which mirrors one level of the
+// original recursive advance_token (updating prev_index exactly like the
+// recursive call did).
+advance_token :: proc(p: ^Parser) -> int #no_bounds_check {
 	prev := p.curr_index
 	p.prev_index = prev
 
-	ok := next_token0(p)
-	if ok {
-		// Each iteration mirrors one level of the original recursive
-		// advance_token: skip comments, and while newlines are insignificant
-		// also skip newline semicolons (updating prev_index exactly like the
-		// recursive call did).
-		for {
-			#partial switch p.curr_token.kind {
-			case .Token_Comment:
-				// The official parser groups and records comments here
-				// (consume_comment_groups); our AST has no comment fields yet,
-				// so consume them like it does and keep only the token position.
-				for p.curr_token.kind == .Token_Comment {
-					next_token0(p)
-				}
-				if p.curr_token.kind == .Token_Semicolon && ignore_newlines(p) && p.curr_token.text == "\n" {
-					p.prev_index = p.curr_index
-					next_token0(p)
-					continue
-				}
-			case .Token_Semicolon:
-				if ignore_newlines(p) && p.curr_token.text == "\n" {
-					p.prev_index = p.curr_index
-					next_token0(p)
-					continue
-				}
-			}
-			break
-		}
+	if p.curr_token.kind == .Token_EOF {
+		syntax_error(p, p.curr_token, "Token is EOF")
+		return prev
 	}
+	i := prev + 1
+	if i >= len(p.tokens) {
+		p.curr_index = i
+		p.curr_token = Token{kind = .Token_EOF}
+		return prev
+	}
+	p.curr_index = i
+	p.curr_token = p.tokens[i]
+	if p.curr_token.kind != .Token_Comment && p.curr_token.kind != .Token_Semicolon {
+		return prev
+	}
+	advance_token_slow(p)
 	return prev
+}
+
+advance_token_slow :: proc(p: ^Parser) #no_bounds_check {
+	for {
+		if p.curr_token.kind == .Token_Comment {
+			// The official parser groups and records comments here
+			// (consume_comment_groups); our AST has no comment fields yet,
+			// so consume them like it does and keep only the token position.
+			for p.curr_token.kind == .Token_Comment {
+				next_token0(p)
+			}
+			if p.curr_token.kind == .Token_Semicolon && ignore_newlines(p) && p.curr_token.text == "\n" {
+				p.prev_index = p.curr_index
+				next_token0(p)
+				continue
+			}
+		} else if p.curr_token.kind == .Token_Semicolon {
+			if ignore_newlines(p) && p.curr_token.text == "\n" {
+				p.prev_index = p.curr_index
+				next_token0(p)
+				continue
+			}
+		}
+		break
+	}
 }
 
 peek_token_n :: proc(p: ^Parser, n: int) -> Token #no_bounds_check {
@@ -195,6 +212,16 @@ peek_token :: proc(p: ^Parser) -> Token {
 	return peek_token_n(p, 0)
 }
 
+// peek_token_kind is peek_token for the many call sites that only inspect the
+// kind: the Token is never materialized.
+peek_token_kind :: #force_inline proc(p: ^Parser) -> Kind #no_bounds_check {
+	i := p.curr_index + 1
+	if i < len(p.tokens) && p.tokens[i].kind != .Token_Comment {
+		return p.tokens[i].kind
+	}
+	return peek_token_n(p, 0).kind
+}
+
 peek_raw_token :: proc(p: ^Parser) -> Token {
 	if p.curr_index + 1 >= len(p.tokens) {
 		return p.curr_token
@@ -211,10 +238,9 @@ skip_possible_newline :: proc(p: ^Parser) -> bool {
 }
 
 skip_possible_newline_for_literal :: proc(p: ^Parser, ignore_strict_style := false) -> bool {
-	curr := p.curr_token
-	if token_is_newline(curr) {
+	if token_is_newline(p.curr_token) {
 		next := peek_token(p)
-		if curr.line + 1 >= next.line {
+		if p.curr_token.line + 1 >= next.line {
 			#partial switch next.kind {
 			case .Token_OpenBrace, .Token_else, .Token_where:
 				advance_token(p)
@@ -225,19 +251,36 @@ skip_possible_newline_for_literal :: proc(p: ^Parser, ignore_strict_style := fal
 	return false
 }
 
+// expect_token_error reports a missing `kind` at the current token.
+expect_token_error :: proc(p: ^Parser, kind: Kind) {
+	c := token_string(kind)
+	pp := token_to_string(p.curr_token)
+	syntax_error(p, p.curr_token, "Expected '%s', got '%s'", c, pp)
+	if kind == .Token_Ident {
+		#partial switch p.curr_token.kind {
+		case .Token_context:
+			// Suggestion omitted (error_line port not needed for the slice).
+		case .Token_package:
+		}
+	}
+}
+
+// expect_token_only consumes the current token, requiring it to be `kind`.
+// It is the form for call sites that do not need the consumed token back;
+// expect_token returns it (a Token by value) for the sites that do.
+expect_token_only :: proc(p: ^Parser, kind: Kind) {
+	if p.curr_token.kind != kind {
+		expect_token_error(p, kind)
+	}
+	if p.curr_token.kind != .Token_EOF {
+		advance_token(p)
+	}
+}
+
 expect_token :: proc(p: ^Parser, kind: Kind) -> Token {
 	prev := p.curr_token
 	if prev.kind != kind {
-		c := token_string(kind)
-		pp := token_to_string(prev)
-		syntax_error(p, p.curr_token, "Expected '%s', got '%s'", c, pp)
-		if kind == .Token_Ident {
-			#partial switch prev.kind {
-			case .Token_context:
-				// Suggestion omitted (error_line port not needed for the slice).
-			case .Token_package:
-			}
-		}
+		expect_token_error(p, kind)
 	}
 	if prev.kind != .Token_EOF {
 		advance_token(p)
@@ -382,21 +425,20 @@ fix_advance_to_next_stmt :: proc(p: ^Parser) {
 }
 
 allow_field_separator :: proc(p: ^Parser) -> bool {
-	token := p.curr_token
 	if allow_token(p, .Token_Comma) {
 		return true
 	}
-	if token.kind == .Token_Semicolon {
+	if p.curr_token.kind == .Token_Semicolon {
 		ok := false
-		if file_allow_newline(p) && token_is_newline(token) {
-			next := peek_token(p).kind
+		if file_allow_newline(p) && token_is_newline(p.curr_token) {
+			next := peek_token_kind(p)
 			#partial switch next {
 			case .Token_CloseBrace, .Token_CloseParen:
 				ok = true
 			}
 		}
 		if !ok {
-			pp := token_to_string(token)
+			pp := token_to_string(p.curr_token)
 			syntax_error(p, token_pos_end(p.tokens[p.prev_index]), "Expected a comma, got a %s", pp)
 		}
 		advance_token(p)
@@ -410,7 +452,11 @@ parse_nesting_push :: #force_inline proc(p: ^Parser) {
 	if p.nesting_depth > p.nesting_peak {
 		p.nesting_peak = p.nesting_depth
 	}
-	parse_check_nesting(p, p.nesting_depth, p.curr_token)
+	// The token is only needed to report the error, so the common path never
+	// copies it into the check.
+	if p.nesting_depth > MAX_NESTING_DEPTH {
+		parse_check_nesting(p, p.nesting_depth, p.curr_token)
+	}
 }
 
 parse_nesting_pop :: #force_inline proc(p: ^Parser) {
@@ -478,14 +524,14 @@ ast_poly_type :: proc(p: ^Parser, token: Token, type_: ^Node, specialization: ^N
 	return n
 }
 
-ast_unary_expr :: proc(p: ^Parser, op: Token, expr: ^Node) -> ^Node {
+ast_unary_expr :: proc(p: ^Parser, op: ^Token, expr: ^Node) -> ^Node {
 	n := new_node(p.out, .Unary_Expr, op.pos)
 	n.op = op.kind
 	n.a = expr
 	return n
 }
 
-ast_binary_expr :: proc(p: ^Parser, op: Token, left: ^Node, right: ^Node) -> ^Node {
+ast_binary_expr :: proc(p: ^Parser, op: ^Token, left: ^Node, right: ^Node) -> ^Node {
 	n := new_node(p.out, .Binary_Expr, op.pos)
 	n.op = op.kind
 	n.a = left
@@ -500,7 +546,7 @@ ast_paren_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token) -> ^N
 	return n
 }
 
-ast_call_expr :: proc(p: ^Parser, proc_: ^Node, args: []^Node, open: Token, close: Token, ellipsis: Token) -> ^Node {
+ast_call_expr :: proc(p: ^Parser, proc_: ^Node, args: []^Node, open: ^Token, close: ^Token) -> ^Node {
 	n := new_node(p.out, .Call_Expr, open.pos)
 	n.a = proc_
 	n.list = args
@@ -508,7 +554,7 @@ ast_call_expr :: proc(p: ^Parser, proc_: ^Node, args: []^Node, open: Token, clos
 	return n
 }
 
-ast_selector_expr :: proc(p: ^Parser, token: Token, expr: ^Node, selector: ^Node) -> ^Node {
+ast_selector_expr :: proc(p: ^Parser, token: ^Token, expr: ^Node, selector: ^Node) -> ^Node {
 	n := new_node(p.out, .Selector_Expr, token.pos)
 	n.op = token.kind
 	n.a = expr
@@ -537,17 +583,17 @@ ast_index_expr :: proc(p: ^Parser, expr: ^Node, index: ^Node, open: Token, close
 	return n
 }
 
-ast_slice_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token, interval: Token, low: ^Node, high: ^Node) -> ^Node {
+ast_slice_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token, interval_kind: Kind, low: ^Node, high: ^Node) -> ^Node {
 	n := new_node(p.out, .Slice_Expr, open.pos)
 	n.a = expr
 	n.b = low
 	n.c = high
-	n.op = interval.kind
+	n.op = interval_kind
 	n.end = close.end
 	return n
 }
 
-ast_matrix_index_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token, interval: Token, row: ^Node, column: ^Node) -> ^Node {
+ast_matrix_index_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token, row: ^Node, column: ^Node) -> ^Node {
 	n := new_node(p.out, .Matrix_Index_Expr, open.pos)
 	n.a = expr
 	n.b = row
@@ -556,27 +602,27 @@ ast_matrix_index_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token
 	return n
 }
 
-ast_deref_expr :: proc(p: ^Parser, expr: ^Node, op: Token) -> ^Node {
+ast_deref_expr :: proc(p: ^Parser, expr: ^Node, op: ^Token) -> ^Node {
 	n := new_node(p.out, .Deref_Expr, op.pos)
 	n.a = expr
 	n.op = op.kind
 	return n
 }
 
-ast_or_else_expr :: proc(p: ^Parser, x: ^Node, token: Token, y: ^Node) -> ^Node {
+ast_or_else_expr :: proc(p: ^Parser, x: ^Node, token: ^Token, y: ^Node) -> ^Node {
 	n := new_node(p.out, .Or_Else_Expr, token.pos)
 	n.a = x
 	n.b = y
 	return n
 }
 
-ast_or_return_expr :: proc(p: ^Parser, expr: ^Node, token: Token) -> ^Node {
+ast_or_return_expr :: proc(p: ^Parser, expr: ^Node, token: ^Token) -> ^Node {
 	n := new_node(p.out, .Or_Return_Expr, token.pos)
 	n.a = expr
 	return n
 }
 
-ast_or_branch_expr :: proc(p: ^Parser, expr: ^Node, token: Token, label: ^Node) -> ^Node {
+ast_or_branch_expr :: proc(p: ^Parser, expr: ^Node, token: ^Token, label: ^Node) -> ^Node {
 	n := new_node(p.out, .Or_Branch_Expr, token.pos)
 	n.op = token.kind
 	n.a = expr
@@ -627,7 +673,7 @@ ast_field_value :: proc(p: ^Parser, field: ^Node, value: ^Node, eq: Token) -> ^N
 	return n
 }
 
-ast_field :: proc(p: ^Parser, names: []^Node, type_: ^Node, default_value: ^Node, flags: Field_Flags, tag: Token) -> ^Node {
+ast_field :: proc(p: ^Parser, names: []^Node, type_: ^Node, default_value: ^Node, flags: Field_Flags, tag: ^Token) -> ^Node {
 	begin: u32 = 0
 	if len(names) > 0 {
 		begin = names[0].begin
@@ -643,7 +689,7 @@ ast_field :: proc(p: ^Parser, names: []^Node, type_: ^Node, default_value: ^Node
 	return n
 }
 
-ast_field_list :: proc(p: ^Parser, begin: Token, params: []^Node) -> ^Node {
+ast_field_list :: proc(p: ^Parser, begin: ^Token, params: []^Node) -> ^Node {
 	n := new_node(p.out, .Field_List, begin.pos)
 	n.list = params
 	return n
@@ -655,7 +701,7 @@ ast_ellipsis :: proc(p: ^Parser, token: Token, expr: ^Node) -> ^Node {
 	return n
 }
 
-ast_proc_type :: proc(p: ^Parser, proc_token: Token, params: ^Node, results: ^Node) -> ^Node {
+ast_proc_type :: proc(p: ^Parser, proc_token: ^Token, params: ^Node, results: ^Node) -> ^Node {
 	n := new_node(p.out, .Proc_Type, proc_token.pos)
 	n.a = params
 	n.b = results
@@ -765,46 +811,46 @@ ast_asm_clobber :: proc(p: ^Parser, token: Token, name: Token, value: ^Node) -> 
 	return n
 }
 
-ast_pointer_type :: proc(p: ^Parser, token: Token, elem: ^Node) -> ^Node {
+ast_pointer_type :: proc(p: ^Parser, token: ^Token, elem: ^Node) -> ^Node {
 	n := new_node(p.out, .Pointer_Type, token.pos)
 	n.a = elem
 	return n
 }
 
-ast_multi_pointer_type :: proc(p: ^Parser, token: Token, elem: ^Node) -> ^Node {
+ast_multi_pointer_type :: proc(p: ^Parser, token: ^Token, elem: ^Node) -> ^Node {
 	n := new_node(p.out, .Multi_Pointer_Type, token.pos)
 	n.a = elem
 	return n
 }
 
-ast_array_type :: proc(p: ^Parser, token: Token, count: ^Node, elem: ^Node) -> ^Node {
+ast_array_type :: proc(p: ^Parser, token: ^Token, count: ^Node, elem: ^Node) -> ^Node {
 	n := new_node(p.out, .Array_Type, token.pos)
 	n.a = count
 	n.b = elem
 	return n
 }
 
-ast_dynamic_array_type :: proc(p: ^Parser, token: Token, elem: ^Node) -> ^Node {
+ast_dynamic_array_type :: proc(p: ^Parser, token: ^Token, elem: ^Node) -> ^Node {
 	n := new_node(p.out, .Dynamic_Array_Type, token.pos)
 	n.a = elem
 	return n
 }
 
-ast_fixed_capacity_dynamic_array_type :: proc(p: ^Parser, token: Token, capacity: ^Node, elem: ^Node) -> ^Node {
+ast_fixed_capacity_dynamic_array_type :: proc(p: ^Parser, token: ^Token, capacity: ^Node, elem: ^Node) -> ^Node {
 	n := new_node(p.out, .Fixed_Capacity_Dynamic_Array_Type, token.pos)
 	n.a = capacity
 	n.b = elem
 	return n
 }
 
-ast_map_type :: proc(p: ^Parser, token: Token, key: ^Node, value: ^Node) -> ^Node {
+ast_map_type :: proc(p: ^Parser, token: ^Token, key: ^Node, value: ^Node) -> ^Node {
 	n := new_node(p.out, .Map_Type, token.pos)
 	n.a = key
 	n.b = value
 	return n
 }
 
-ast_matrix_type :: proc(p: ^Parser, token: Token, row_count: ^Node, column_count: ^Node, elem: ^Node) -> ^Node {
+ast_matrix_type :: proc(p: ^Parser, token: ^Token, row_count: ^Node, column_count: ^Node, elem: ^Node) -> ^Node {
 	n := new_node(p.out, .Matrix_Type, token.pos)
 	n.a = row_count
 	n.b = column_count
@@ -829,47 +875,47 @@ ast_bit_field_field :: proc(p: ^Parser, name: ^Node, type_: ^Node, bit_size: ^No
 	return n
 }
 
-ast_struct_type :: proc(p: ^Parser, token: Token, fields: []^Node, where_token: Token, where_clauses: []^Node) -> ^Node {
+ast_struct_type :: proc(p: ^Parser, token: ^Token, fields: []^Node, where_token: ^Token, where_clauses: []^Node) -> ^Node {
 	n := new_node(p.out, .Struct_Type, token.pos)
 	n.list = fields
 	n.list2 = where_clauses
 	return n
 }
 
-ast_union_type :: proc(p: ^Parser, token: Token, variants: []^Node, where_token: Token, where_clauses: []^Node) -> ^Node {
+ast_union_type :: proc(p: ^Parser, token: ^Token, variants: []^Node, where_token: ^Token, where_clauses: []^Node) -> ^Node {
 	n := new_node(p.out, .Union_Type, token.pos)
 	n.list = variants
 	n.list2 = where_clauses
 	return n
 }
 
-ast_enum_type :: proc(p: ^Parser, token: Token, base_type: ^Node, fields: []^Node) -> ^Node {
+ast_enum_type :: proc(p: ^Parser, token: ^Token, base_type: ^Node, fields: []^Node) -> ^Node {
 	n := new_node(p.out, .Enum_Type, token.pos)
 	n.a = base_type
 	n.list = fields
 	return n
 }
 
-ast_bit_set_type :: proc(p: ^Parser, token: Token, elem: ^Node, underlying: ^Node) -> ^Node {
+ast_bit_set_type :: proc(p: ^Parser, token: ^Token, elem: ^Node, underlying: ^Node) -> ^Node {
 	n := new_node(p.out, .Bit_Set_Type, token.pos)
 	n.a = elem
 	n.b = underlying
 	return n
 }
 
-ast_distinct_type :: proc(p: ^Parser, token: Token, type_: ^Node) -> ^Node {
+ast_distinct_type :: proc(p: ^Parser, token: ^Token, type_: ^Node) -> ^Node {
 	n := new_node(p.out, .Distinct_Type, token.pos)
 	n.a = type_
 	return n
 }
 
-ast_typeid_type :: proc(p: ^Parser, token: Token, specialization: ^Node) -> ^Node {
+ast_typeid_type :: proc(p: ^Parser, token: ^Token, specialization: ^Node) -> ^Node {
 	n := new_node(p.out, .Typeid_Type, token.pos)
 	n.a = specialization
 	return n
 }
 
-ast_helper_type :: proc(p: ^Parser, token: Token, type_: ^Node) -> ^Node {
+ast_helper_type :: proc(p: ^Parser, token: ^Token, type_: ^Node) -> ^Node {
 	n := new_node(p.out, .Helper_Type, token.pos)
 	n.a = type_
 	return n
@@ -1058,11 +1104,17 @@ ast_attribute :: proc(p: ^Parser, token: Token, open: Token, close: Token, elems
 // Expression grammar (port of parser.cpp's parse_expr and friends)
 
 parse_ident :: proc(p: ^Parser, allow_poly_names := false) -> ^Node {
-	token := p.curr_token
-	if token.kind == .Token_Ident {
+	if p.curr_token.kind == .Token_Ident {
+		// Hot path: build the Ident node straight from the current token
+		// instead of copying the Token into ast_ident.
+		n := new_node(p.out, .Ident, p.curr_token.pos)
+		n.text = p.curr_token.text
+		n.end = p.curr_token.end
 		advance_token(p)
-		return ast_ident(p, token)
-	} else if allow_poly_names && token.kind == .Token_Dollar {
+		return n
+	}
+	token := p.curr_token
+	if allow_poly_names && token.kind == .Token_Dollar {
 		dollar := p.tokens[advance_token(p)]
 		name := parse_ident(p)
 		if name != nil && name.kind == .Ident && name.text == "_" {
@@ -1080,14 +1132,19 @@ parse_ident :: proc(p: ^Parser, allow_poly_names := false) -> ^Node {
 }
 
 parse_ident_list :: proc(p: ^Parser, allow_poly_names: bool) -> []^Node {
+	first := parse_ident(p, allow_poly_names)
+	if p.curr_token.kind != .Token_Comma {
+		return single_list(p.out, first)
+	}
 	tmp := node_list_make(p.out, 8)
+	node_list_push(p.out, &tmp, first)
 	for {
+		advance_token(p)
 		name := parse_ident(p, allow_poly_names)
 		node_list_push(p.out, &tmp, name)
 		if p.curr_token.kind != .Token_Comma {
 			break
 		}
-		advance_token(p)
 	}
 	return finish_list(p.out, &tmp)
 }
@@ -1183,7 +1240,7 @@ parse_expect_operand :: proc(p: ^Parser, expr_in: ^Node, token: Token) -> ^Node 
 	return expr
 }
 
-parse_check_or_return :: proc(p: ^Parser, operand: ^Node, msg: string) {
+parse_check_or_return :: #force_inline proc(p: ^Parser, operand: ^Node, msg: string) {
 	if operand == nil {
 		return
 	}
@@ -1201,15 +1258,13 @@ operand_token :: proc(p: ^Parser, node: ^Node) -> Token {
 
 parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 	args_tmp := node_list_make(p.out, 8)
-	open_paren, close_paren: Token
-	ellipsis: Token
 
 	prev_expr_level := p.expr_level
 	prev_allow_newline := p.allow_newline
 	p.expr_level = 0
 	p.allow_newline = file_allow_newline(p)
 
-	open_paren = expect_token(p, .Token_OpenParen)
+	open_paren := expect_token(p, .Token_OpenParen)
 
 	seen_ellipsis := false
 	for p.curr_token.kind != .Token_CloseParen && p.curr_token.kind != .Token_EOF {
@@ -1220,6 +1275,7 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 		}
 
 		prefix_ellipsis := false
+		ellipsis: Token
 		if p.curr_token.kind == .Token_Ellipsis {
 			prefix_ellipsis = true
 			ellipsis = expect_token(p, .Token_Ellipsis)
@@ -1242,7 +1298,7 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 		if arg != nil {
 			node_list_push(p.out, &args_tmp, arg)
 		}
-		if ellipsis.pos != 0 || ellipsis.line != 0 {
+		if prefix_ellipsis {
 			seen_ellipsis = true
 		}
 		if !allow_field_separator(p) {
@@ -1251,10 +1307,10 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 	}
 	p.allow_newline = prev_allow_newline
 	p.expr_level = prev_expr_level
-	close_paren = expect_closing(p, .Token_CloseParen, "argument list")
+	close_paren := expect_closing(p, .Token_CloseParen, "argument list")
 
 	args := finish_list(p.out, &args_tmp)
-	call := ast_call_expr(p, operand, args, open_paren, close_paren, ellipsis)
+	call := ast_call_expr(p, operand, args, &open_paren, &close_paren)
 	o := unparen_expr(operand)
 	if o != nil && o.kind == .Selector_Expr && o.op == .Token_ArrowRight {
 		return ast_selector_call_expr(p, operand_token(p, o), o, call)
@@ -1291,17 +1347,17 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			#partial switch p.curr_token.kind {
 			case .Token_Ident:
 				parse_check_or_return(p, operand, "selector expression")
-				operand = ast_selector_expr(p, token, operand, parse_ident(p))
+				operand = ast_selector_expr(p, &token, operand, parse_ident(p))
 			case .Token_OpenParen:
 				parse_check_or_return(p, operand, "type assertion")
-				expect_token(p, .Token_OpenParen)
+				expect_token_only(p, .Token_OpenParen)
 				type_ := parse_type(p)
-				expect_token(p, .Token_CloseParen)
+				expect_token_only(p, .Token_CloseParen)
 				operand = ast_type_assertion(p, operand, token, type_)
 			case .Token_Question:
 				parse_check_or_return(p, operand, ".? based type assertion")
 				question := expect_token(p, .Token_Question)
-				type_ := ast_unary_expr(p, question, nil)
+				type_ := ast_unary_expr(p, &question, nil)
 				operand = ast_type_assertion(p, operand, token, type_)
 			case:
 				syntax_error(p, p.curr_token, "Expected a selector")
@@ -1312,22 +1368,22 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 		case .Token_ArrowRight:
 			parse_check_or_return(p, operand, "-> based call expression")
 			token := p.tokens[advance_token(p)]
-			operand = ast_selector_expr(p, token, operand, parse_ident(p))
+			operand = ast_selector_expr(p, &token, operand, parse_ident(p))
 
 		case .Token_OpenBracket:
 			prev_allow_range := p.allow_range
 			p.allow_range = false
 
-			open, close, interval: Token
 			indices: [2]^Node
 			is_interval := false
+			interval_kind: Kind
 
 			p.expr_level += 1
-			open = expect_token(p, .Token_OpenBracket)
+			open := expect_token(p, .Token_OpenBracket)
 
 			if p.curr_token.kind == .Token_CloseBracket {
 				syntax_error(p, p.curr_token, "Expected an operand, got ]")
-				close = expect_token(p, .Token_CloseBracket)
+				close := expect_token(p, .Token_CloseBracket)
 				operand = ast_index_expr(p, operand, nil, open, close)
 				p.allow_range = prev_allow_range
 				continue
@@ -1343,13 +1399,13 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			#partial switch p.curr_token.kind {
 			case .Token_Ellipsis, .Token_RangeFull, .Token_RangeHalf:
 				syntax_error(p, p.curr_token, "Expected a colon, not a range")
-				interval = p.tokens[advance_token(p)]
+				interval_kind = p.tokens[advance_token(p)].kind
 				is_interval = true
 				if p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
 					indices[1] = parse_expr(p, false)
 				}
 			case .Token_Comma, .Token_Colon:
-				interval = p.tokens[advance_token(p)]
+				interval_kind = p.tokens[advance_token(p)].kind
 				is_interval = true
 				if p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
 					indices[1] = parse_expr(p, false)
@@ -1358,18 +1414,18 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			}
 
 			p.expr_level -= 1
-			close = expect_token(p, .Token_CloseBracket)
+			close := expect_token(p, .Token_CloseBracket)
 
 			if is_interval {
-				if interval.kind == .Token_Comma {
+				if interval_kind == .Token_Comma {
 					if indices[0] == nil || indices[1] == nil {
 						syntax_error(p, open, "Matrix index expressions require both row and column indices")
 					}
 					parse_check_or_return(p, operand, "matrix index expression")
-					operand = ast_matrix_index_expr(p, operand, open, close, interval, indices[0], indices[1])
+					operand = ast_matrix_index_expr(p, operand, open, close, indices[0], indices[1])
 				} else {
 					parse_check_or_return(p, operand, "slice expression")
-					operand = ast_slice_expr(p, operand, open, close, interval, indices[0], indices[1])
+					operand = ast_slice_expr(p, operand, open, close, interval_kind, indices[0], indices[1])
 				}
 			} else {
 				parse_check_or_return(p, operand, "index expression")
@@ -1379,10 +1435,12 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 
 		case .Token_Pointer:
 			parse_check_or_return(p, operand, "dereference")
-			operand = ast_deref_expr(p, operand, expect_token(p, .Token_Pointer))
+			ptr_tok := expect_token(p, .Token_Pointer)
+			operand = ast_deref_expr(p, operand, &ptr_tok)
 
 		case .Token_or_return:
-			operand = ast_or_return_expr(p, operand, expect_token(p, .Token_or_return))
+			or_tok := expect_token(p, .Token_or_return)
+			operand = ast_or_return_expr(p, operand, &or_tok)
 
 		case .Token_or_break, .Token_or_continue:
 			token := p.tokens[advance_token(p)]
@@ -1390,7 +1448,7 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			if p.curr_token.kind == .Token_Ident {
 				label = parse_ident(p)
 			}
-			operand = ast_or_branch_expr(p, operand, token, label)
+			operand = ast_or_branch_expr(p, operand, &token, label)
 
 		case .Token_OpenBrace:
 			if !lhs && is_literal_type(operand) && (p.expr_level >= 0 || (p.allow_unambiguous_literal && is_unambiguous_literal_type(operand))) {
@@ -1417,7 +1475,9 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			} else {
 				chain_peak = p.nesting_peak
 			}
-			parse_check_nesting(p, chain_peak, operand_token(p, operand))
+			if chain_peak > MAX_NESTING_DEPTH {
+				parse_check_nesting(p, chain_peak, operand_token(p, operand))
+			}
 		}
 
 		lhs = false
@@ -1433,16 +1493,16 @@ parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
 	#partial switch p.curr_token.kind {
 	case .Token_transmute, .Token_cast:
 		token := p.tokens[advance_token(p)]
-		expect_token(p, .Token_OpenParen)
+		expect_token_only(p, .Token_OpenParen)
 		type_ := parse_type(p)
 		// `transmute(T, x)` / `cast(T, x)` comma form (odinc accepts both;
 		// the official parser only has the prefix form).
 		if allow_token(p, .Token_Comma) {
 			expr := parse_expr(p, false)
-			expect_token(p, .Token_CloseParen)
+			expect_token_only(p, .Token_CloseParen)
 			return ast_type_cast(p, token, type_, expr)
 		}
-		expect_token(p, .Token_CloseParen)
+		expect_token_only(p, .Token_CloseParen)
 		expr := parse_unary_expr(p, lhs)
 		parse_nesting_pop(p)
 		return ast_type_cast(p, token, type_, expr)
@@ -1460,14 +1520,14 @@ parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		}
 		expr := parse_unary_expr(p, lhs)
 		parse_nesting_pop(p)
-		return ast_unary_expr(p, token, expr)
+		return ast_unary_expr(p, &token, expr)
 
 	case .Token_Increment, .Token_Decrement:
 		token := p.tokens[advance_token(p)]
 		syntax_error(p, token, "Unary '%s' operator is not supported", token.text)
 		expr := parse_unary_expr(p, lhs)
 		parse_nesting_pop(p)
-		return ast_unary_expr(p, token, expr)
+		return ast_unary_expr(p, &token, expr)
 
 	case .Token_Period:
 		token := expect_token(p, .Token_Period)
@@ -1535,11 +1595,11 @@ parse_binary_expr :: proc(p: ^Parser, lhs_in: bool, prec_in: int) -> ^Node {
 	expr := parse_unary_expr(p, lhs)
 	chain_peak := p.nesting_peak
 	for {
-		op := p.curr_token
-		op_prec := token_precedence(p, op.kind)
+		op_prec := token_precedence(p, p.curr_token.kind)
 		if op_prec < prec_in {
 			break
 		}
+		op := p.curr_token
 		expect_operator(p)
 
 		p.nesting_depth += 1
@@ -1549,7 +1609,7 @@ parse_binary_expr :: proc(p: ^Parser, lhs_in: bool, prec_in: int) -> ^Node {
 			cond := parse_expect_operand(p, expr, op)
 			x := parse_expr(p, lhs)
 			x = parse_expect_operand(p, x, p.curr_token)
-			expect_token(p, .Token_Colon)
+			expect_token_only(p, .Token_Colon)
 			y := parse_expr(p, lhs)
 			y = parse_expect_operand(p, y, p.curr_token)
 			expr = ast_ternary_if_expr(p, x, cond, y)
@@ -1557,7 +1617,7 @@ parse_binary_expr :: proc(p: ^Parser, lhs_in: bool, prec_in: int) -> ^Node {
 			x := parse_expect_operand(p, expr, op)
 			cond := parse_expr(p, lhs)
 			cond = parse_expect_operand(p, cond, p.curr_token)
-			expect_token(p, .Token_else)
+			expect_token_only(p, .Token_else)
 			y := parse_expr(p, lhs)
 			y = parse_expect_operand(p, y, p.curr_token)
 			#partial switch op.kind {
@@ -1574,9 +1634,9 @@ parse_binary_expr :: proc(p: ^Parser, lhs_in: bool, prec_in: int) -> ^Node {
 			}
 			if op.kind == .Token_or_else {
 				expr = parse_expect_operand(p, expr, op)
-				expr = ast_or_else_expr(p, expr, op, right)
+				expr = ast_or_else_expr(p, expr, &op, right)
 			} else {
-				expr = ast_binary_expr(p, op, expr, right)
+				expr = ast_binary_expr(p, &op, expr, right)
 			}
 		}
 
@@ -1586,7 +1646,9 @@ parse_binary_expr :: proc(p: ^Parser, lhs_in: bool, prec_in: int) -> ^Node {
 		} else {
 			chain_peak = p.nesting_peak
 		}
-		parse_check_nesting(p, chain_peak, op)
+		if chain_peak > MAX_NESTING_DEPTH {
+			parse_check_nesting(p, chain_peak, op)
+		}
 
 		lhs = false
 	}
@@ -1606,14 +1668,21 @@ parse_expr_list :: proc(p: ^Parser, lhs: bool) -> []^Node {
 	allow_newline := p.allow_newline
 	p.allow_newline = file_allow_newline(p)
 
+	first := parse_expr(p, lhs)
+	if p.curr_token.kind != .Token_Comma {
+		// Overwhelmingly common: a one-element list needs no growable list.
+		p.allow_newline = allow_newline
+		return single_list(p.out, first)
+	}
 	tmp := node_list_make(p.out, 8)
+	node_list_push(p.out, &tmp, first)
 	for {
+		advance_token(p)
 		e := parse_expr(p, lhs)
 		node_list_push(p.out, &tmp, e)
-		if p.curr_token.kind != .Token_Comma || p.curr_token.kind == .Token_EOF {
+		if p.curr_token.kind != .Token_Comma {
 			break
 		}
-		advance_token(p)
 	}
 	p.allow_newline = allow_newline
 	return finish_list(p.out, &tmp)

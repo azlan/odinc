@@ -83,11 +83,11 @@ parse_tag_expr :: proc(p: ^Parser) -> ^Node {
 	n.text = name.text
 	if p.curr_token.kind == .Token_OpenParen {
 		p.expr_level += 1
-		expect_token(p, .Token_OpenParen)
+		expect_token_only(p, .Token_OpenParen)
 		if p.curr_token.kind != .Token_CloseParen {
 			n.a = parse_expr(p, false)
 		}
-		expect_token(p, .Token_CloseParen)
+		expect_token_only(p, .Token_CloseParen)
 		p.expr_level -= 1
 	}
 	return n
@@ -269,7 +269,13 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		return ast_implicit(p, expect_token(p, .Token_context))
 
 	case .Token_Integer, .Token_Float, .Token_Imag, .Token_Rune, .Token_String:
-		return ast_basic_lit(p, p.tokens[advance_token(p)])
+		// Hot path: build the Basic_Lit node straight from the token instead
+		// of copying the Token into ast_basic_lit.
+		tok := p.tokens[advance_token(p)]
+		n := new_node(p.out, .Basic_Lit, tok.pos)
+		n.text = tok.text
+		n.end = tok.end
+		return n
 
 	case .Token_OpenBrace:
 		if !lhs {
@@ -299,14 +305,14 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 
 	case .Token_distinct:
 		token := expect_token(p, .Token_distinct)
-		return ast_distinct_type(p, token, parse_type(p))
+		return ast_distinct_type(p, &token, parse_type(p))
 
 	case .Token_Hash:
 		token := expect_token(p, .Token_Hash)
 		name := expect_token(p, .Token_Ident)
 		switch name.text {
 		case "type":
-			return ast_helper_type(p, token, parse_type(p))
+			return ast_helper_type(p, &token, parse_type(p))
 
 		case "simd":
 			tag := ast_basic_directive(p, token, name)
@@ -392,7 +398,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			}
 			type_ := parse_type(p)
 			syntax_error(p, token_of_node(tag), "#relative types have now been removed in favour of \"core:relative\"")
-			rel := ast_helper_type(p, token, type_)
+			rel := ast_helper_type(p, &token, type_)
 			rel.text = "relative"
 			rel.a = tag
 			rel.b = type_
@@ -430,7 +436,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 				if p.curr_token.kind == .Token_where {
 					where_tok := expect_token(p, .Token_where)
 					cond := parse_expr(p, false)
-					elem = ast_binary_expr(p, where_tok, elem, cond)
+					elem = ast_binary_expr(p, &where_tok, elem, cond)
 				}
 				node_list_push(p.out, &args_tmp, elem)
 				if !allow_field_separator(p) {
@@ -543,12 +549,12 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 
 	case .Token_typeid:
 		token := expect_token(p, .Token_typeid)
-		return ast_typeid_type(p, token, nil)
+		return ast_typeid_type(p, &token, nil)
 
 	case .Token_Pointer:
 		token := expect_token(p, .Token_Pointer)
 		elem := parse_type(p)
-		return ast_pointer_type(p, token, elem)
+		return ast_pointer_type(p, &token, elem)
 
 	case .Token_Mul:
 		return parse_unary_expr(p, true)
@@ -557,52 +563,53 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		token := expect_token(p, .Token_OpenBracket)
 		count_expr: ^Node
 		if p.curr_token.kind == .Token_Pointer {
-			expect_token(p, .Token_Pointer)
-			expect_token(p, .Token_CloseBracket)
-			return ast_multi_pointer_type(p, token, parse_type(p))
+			expect_token_only(p, .Token_Pointer)
+			expect_token_only(p, .Token_CloseBracket)
+			return ast_multi_pointer_type(p, &token, parse_type(p))
 		} else if p.curr_token.kind == .Token_Question {
-			count_expr = ast_unary_expr(p, expect_token(p, .Token_Question), nil)
+			question := expect_token(p, .Token_Question)
+			count_expr = ast_unary_expr(p, &question, nil)
 		} else if allow_token(p, .Token_dynamic) {
 			capacity: ^Node
 			if p.curr_token.kind == .Token_Semicolon && p.curr_token.text == ";" {
-				expect_token(p, .Token_Semicolon)
+				expect_token_only(p, .Token_Semicolon)
 				capacity = parse_expr(p, false)
 			} else if allow_token(p, .Token_Comma) || allow_token(p, .Token_Semicolon) {
 				pp := token_to_string(p.tokens[p.prev_index])
 				syntax_error(p, p.tokens[p.prev_index], "Expected a semicolon, got a %s", pp)
 				capacity = parse_expr(p, false)
 			}
-			expect_token(p, .Token_CloseBracket)
+			expect_token_only(p, .Token_CloseBracket)
 			elem := parse_type(p)
 			if capacity == nil {
-				return ast_dynamic_array_type(p, token, elem)
+				return ast_dynamic_array_type(p, &token, elem)
 			}
-			return ast_fixed_capacity_dynamic_array_type(p, token, capacity, elem)
+			return ast_fixed_capacity_dynamic_array_type(p, &token, capacity, elem)
 		} else if p.curr_token.kind != .Token_CloseBracket {
 			p.expr_level += 1
 			count_expr = parse_expr(p, false)
 			p.expr_level -= 1
 		}
-		expect_token(p, .Token_CloseBracket)
-		return ast_array_type(p, token, count_expr, parse_type(p))
+		expect_token_only(p, .Token_CloseBracket)
+		return ast_array_type(p, &token, count_expr, parse_type(p))
 
 	case .Token_map:
 		token := expect_token(p, .Token_map)
 		expect_token_after(p, .Token_OpenBracket, "map")
 		key := parse_expr(p, true)
-		expect_token(p, .Token_CloseBracket)
+		expect_token_only(p, .Token_CloseBracket)
 		value := parse_type(p)
-		return ast_map_type(p, token, key, value)
+		return ast_map_type(p, &token, key, value)
 
 	case .Token_matrix:
 		token := expect_token(p, .Token_matrix)
 		expect_token_after(p, .Token_OpenBracket, "matrix")
 		row_count := parse_expr(p, true)
-		expect_token(p, .Token_Comma)
+		expect_token_only(p, .Token_Comma)
 		column_count := parse_expr(p, true)
-		expect_token(p, .Token_CloseBracket)
+		expect_token_only(p, .Token_CloseBracket)
 		elem := parse_type(p)
-		return ast_matrix_type(p, token, row_count, column_count, elem)
+		return ast_matrix_type(p, &token, row_count, column_count, elem)
 
 	case .Token_bit_field:
 		token := expect_token(p, .Token_bit_field)
@@ -630,9 +637,9 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 					err_once = true
 				}
 			}
-			expect_token(p, .Token_Colon)
+			expect_token_only(p, .Token_Colon)
 			type_ := parse_type(p)
-			expect_token(p, .Token_Or)
+			expect_token_only(p, .Token_Or)
 			bit_size := parse_expr(p, true)
 
 			tag: Token
@@ -753,7 +760,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			field_list = fields.list
 		}
 		parser_check_polymorphic_record_parameters(p, polymorphic_params)
-		n := ast_struct_type(p, token, field_list, where_token, where_clauses)
+		n := ast_struct_type(p, &token, field_list, &where_token, where_clauses)
 		n.a = polymorphic_params
 		// d holds the `#align` expression: the lowering maps it to
 		// ast.Struct_Decl.align_expr for `Name :: struct #align(N) {..}`.
@@ -833,7 +840,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		variants := parse_union_variant_list(p)
 		expect_closing_brace_of_field_list(p)
 		parser_check_polymorphic_record_parameters(p, polymorphic_params)
-		n := ast_union_type(p, token, variants, where_token, where_clauses)
+		n := ast_union_type(p, &token, variants, &where_token, where_clauses)
 		n.a = polymorphic_params
 		// See the struct case above: bits consumed by the lowering.
 		if no_nil { n.tags |= 1 }
@@ -847,14 +854,14 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			base_type = parse_type(p)
 		}
 		skip_possible_newline_for_literal(p)
-		expect_token(p, .Token_OpenBrace)
+		expect_token_only(p, .Token_OpenBrace)
 		values := parse_enum_field_list(p)
 		expect_closing_brace_of_field_list(p)
-		return ast_enum_type(p, token, base_type, values)
+		return ast_enum_type(p, &token, base_type, values)
 
 	case .Token_bit_set:
 		token := expect_token(p, .Token_bit_set)
-		expect_token(p, .Token_OpenBracket)
+		expect_token_only(p, .Token_OpenBracket)
 		elem: ^Node
 		underlying: ^Node
 		prev_allow_range := p.allow_range
@@ -865,15 +872,15 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			syntax_error(p, token, "Expected a type or range, got nothing")
 		}
 		if p.curr_token.kind == .Token_Semicolon && p.curr_token.text == ";" {
-			expect_token(p, .Token_Semicolon)
+			expect_token_only(p, .Token_Semicolon)
 			underlying = parse_type(p)
 		} else if allow_token(p, .Token_Comma) || allow_token(p, .Token_Semicolon) {
 			pp := token_to_string(p.tokens[p.prev_index])
 			syntax_error(p, p.tokens[p.prev_index], "Expected a semicolon, got a %s", pp)
 			underlying = parse_type(p)
 		}
-		expect_token(p, .Token_CloseBracket)
-		return ast_bit_set_type(p, token, elem, underlying)
+		expect_token_only(p, .Token_CloseBracket)
+		return ast_bit_set_type(p, &token, elem, underlying)
 
 	case .Token_asm:
 		if peek_token(p).kind == .Token_OpenBrace {
@@ -885,7 +892,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 				if p.curr_token.kind == .Token_where {
 					where_tok := expect_token(p, .Token_where)
 					cond := parse_expr(p, false)
-					elem = ast_binary_expr(p, where_tok, elem, cond)
+					elem = ast_binary_expr(p, &where_tok, elem, cond)
 				}
 				node_list_push(p.out, &args_tmp, elem)
 				if !allow_field_separator(p) {
@@ -923,7 +930,7 @@ parse_enum_field_list :: proc(p: ^Parser) -> []^Node {
 		name := parse_value(p)
 		value: ^Node
 		if p.curr_token.kind == .Token_Eq {
-			expect_token(p, .Token_Eq)
+			expect_token_only(p, .Token_Eq)
 			value = parse_value(p)
 		}
 		node_list_push(p.out, &tmp, ast_enum_field_value(p, name, value))
@@ -1003,7 +1010,7 @@ parse_var_type :: proc(p: ^Parser, allow_ellipsis: bool, allow_typeid_token: boo
 		if allow_token(p, .Token_Quo) {
 			specialization = parse_type(p)
 		}
-		type_ = ast_typeid_type(p, token, specialization)
+		type_ = ast_typeid_type(p, &token, specialization)
 	} else {
 		type_ = parse_type(p)
 	}
@@ -1023,7 +1030,7 @@ parse_proc_type :: proc(p: ^Parser, proc_token: Token) -> ^Node {
 		cc = p.in_foreign_block ? .Foreign_Block_Default : .Odin
 	}
 
-	expect_token(p, .Token_OpenParen)
+	expect_token_only(p, .Token_OpenParen)
 	p.expr_level += 1
 	params := parse_field_list(p, nil, FIELD_FLAG_SIGNATURE, .Token_CloseParen, true, true)
 	if file_allow_newline(p) {
@@ -1033,7 +1040,8 @@ parse_proc_type :: proc(p: ^Parser, proc_token: Token) -> ^Node {
 	expect_token_after(p, .Token_CloseParen, "parameter list")
 	diverging := false
 	results := parse_results(p, &diverging)
-	type_ := ast_proc_type(p, proc_token, params, results)
+	ptok := proc_token
+	type_ := ast_proc_type(p, &ptok, params, results)
 	type_.cc = cc
 	type_.is_generic = is_field_list_generic(params, true)
 	if !type_.is_generic && results != nil {
@@ -1062,10 +1070,10 @@ parse_results :: proc(p: ^Parser, diverging: ^bool) -> ^Node {
 		empty_names := node_list_make(p.out, 1) // never filled: official passes an empty array
 		list_tmp := node_list_make(p.out, 1)
 		type_ := parse_type(p)
-		node_list_push(p.out, &list_tmp, ast_field(p, finish_list(p.out, &empty_names), type_, nil, {}, Token{}))
-		return ast_field_list(p, begin_token, finish_list(p.out, &list_tmp))
+		node_list_push(p.out, &list_tmp, ast_field(p, finish_list(p.out, &empty_names), type_, nil, {}, &Token{}))
+		return ast_field_list(p, &begin_token, finish_list(p.out, &list_tmp))
 	}
-	expect_token(p, .Token_OpenParen)
+	expect_token_only(p, .Token_OpenParen)
 	list := parse_field_list(p, nil, {.Results}, .Token_CloseParen, true, false)
 	if file_allow_newline(p) {
 		skip_possible_newline(p)
@@ -1338,18 +1346,16 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 				// Make this nothing and not `_`.
 				token.text = ""
 			}
-			names_tmp := node_list_make(p.out, 1)
-			node_list_push(p.out, &names_tmp, ast_ident(p, token))
-			names := finish_list(p.out, &names_tmp)
+			names := single_list(p.out, ast_ident(p, token))
 			flags := check_field_prefixes(p, len(list), allowed_flags, item.flags)
 			tag: Token
-			param := ast_field(p, names, type_, nil, flags, tag)
+			param := ast_field(p, names, type_, nil, flags, &tag)
 			node_list_push(p.out, &params_tmp, param)
 		}
 		if name_count != nil {
 			name_count^ = total_name_count
 		}
-		return ast_field_list(p, start_token, finish_list(p.out, &params_tmp))
+		return ast_field_list(p, &start_token, finish_list(p.out, &params_tmp))
 	}
 
 	// proc(ident, ident, ident: Type)
@@ -1422,12 +1428,12 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 	}
 
 	more_fields := allow_field_separator(p)
-	node_list_push(p.out, &params_tmp, ast_field(p, names, type_, default_value, set_flags, tag))
+	node_list_push(p.out, &params_tmp, ast_field(p, names, type_, default_value, set_flags, &tag))
 	if !more_fields {
 		if name_count != nil {
 			name_count^ = total_name_count
 		}
-		return ast_field_list(p, start_token, finish_list(p.out, &params_tmp))
+		return ast_field_list(p, &start_token, finish_list(p.out, &params_tmp))
 	}
 
 	for p.curr_token.kind != follow &&
@@ -1488,7 +1494,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 			}
 		}
 		ok := allow_field_separator(p)
-		node_list_push(p.out, &params_tmp, ast_field(p, names2, type2, default2, set_flags2, tag2))
+		node_list_push(p.out, &params_tmp, ast_field(p, names2, type2, default2, set_flags2, &tag2))
 		if !ok {
 			break
 		}
@@ -1497,7 +1503,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 	if name_count != nil {
 		name_count^ = total_name_count
 	}
-	return ast_field_list(p, start_token, finish_list(p.out, &params_tmp))
+	return ast_field_list(p, &start_token, finish_list(p.out, &params_tmp))
 }
 
 // ---------------------------------------------------------------------------
@@ -1538,7 +1544,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 			// NOTE: an entity from another package, e.g. `call libc.strlen`
 			token := expect_token(p, .Token_Period)
 			selector := parse_ident(p)
-			operand = ast_selector_expr(p, token, operand, selector)
+			operand = ast_selector_expr(p, &token, operand, selector)
 		}
 
 	case .Token_Mod:
@@ -1550,7 +1556,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 	case .Token_Add, .Token_Sub, .Token_Xor:
 		token := p.tokens[advance_token(p)]
 		op := parse_asm_operand(p, false)
-		return ast_unary_expr(p, token, op)
+		return ast_unary_expr(p, &token, op)
 
 	case .Token_OpenParen:
 		return parse_expr(p, false)
@@ -1682,7 +1688,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 		case .Token_Mul, .Token_Shl, .Token_Shr:
 			op := p.tokens[advance_token(p)]
 			amount := parse_asm_operand(p, false)
-			operand = ast_binary_expr(p, op, operand, amount)
+			operand = ast_binary_expr(p, &op, operand, amount)
 		}
 	}
 
@@ -1745,7 +1751,7 @@ parse_asm_instruction :: proc(p: ^Parser) -> ^Node {
 	case .Token_Period:
 		token := expect_token(p, .Token_Period)
 		name := parse_ident(p)
-		expect_token(p, .Token_Colon)
+		expect_token_only(p, .Token_Colon)
 		return ast_asm_label_decl(p, token, name)
 	case .Token_Hash:
 		token := expect_token(p, .Token_Hash)
@@ -1803,7 +1809,7 @@ parse_asm_spec :: proc(p: ^Parser) -> ^Node {
 }
 
 parse_asm_signature :: proc(p: ^Parser, asm_token: Token) -> ^Node {
-	expect_token(p, .Token_OpenParen)
+	expect_token_only(p, .Token_OpenParen)
 	p.expr_level += 1
 	params := parse_field_list(p, nil, FIELD_FLAG_SIGNATURE, .Token_CloseParen, false, true)
 	if file_allow_newline(p) {
@@ -1819,7 +1825,8 @@ parse_asm_signature :: proc(p: ^Parser, asm_token: Token) -> ^Node {
 		is_generic = is_field_list_generic(results, false)
 	}
 
-	type_ := ast_proc_type(p, asm_token, params, results)
+	atok := asm_token
+	type_ := ast_proc_type(p, &atok, params, results)
 	type_.cc = .InlineAsm
 	type_.is_generic = is_generic
 	type_.diverging = diverging

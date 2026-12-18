@@ -48,9 +48,7 @@ convert_stmt_to_body :: proc(p: ^Parser, stmt: ^Node) -> ^Node {
 	// like it starts on its last line (and break the same-line 'do' check).
 	open := token_of_node(stmt)
 	close := token_of_node(stmt)
-	tmp := node_list_make(p.out, 1)
-	node_list_push(p.out, &tmp, stmt)
-	return ast_block_stmt(p, finish_list(p.out, &tmp), open, close)
+	return ast_block_stmt(p, single_list(p.out, stmt), open, close)
 }
 
 parse_body :: proc(p: ^Parser) -> ^Node {
@@ -194,7 +192,7 @@ parse_if_stmt :: proc(p: ^Parser) -> ^Node {
 		case .Token_OpenBrace:
 			else_stmt = parse_block_stmt(p, false)
 		case .Token_do:
-			expect_token(p, .Token_do)
+			expect_token_only(p, .Token_do)
 			else_stmt = parse_do_body(p, else_token, "'else'")
 		case:
 			syntax_error(p, p.curr_token, "Expected if statement block statement")
@@ -244,7 +242,7 @@ parse_when_stmt :: proc(p: ^Parser) -> ^Node {
 		case .Token_OpenBrace:
 			else_stmt = parse_block_stmt(p, true)
 		case .Token_do:
-			expect_token(p, .Token_do)
+			expect_token_only(p, .Token_do)
 			else_stmt = parse_do_body(p, else_token, "'else'")
 		case:
 			syntax_error(p, p.curr_token, "Expected when statement block statement")
@@ -358,7 +356,7 @@ parse_for_stmt :: proc(p: ^Parser) -> ^Node {
 					if p.curr_token.text != ";" {
 						syntax_error(p, p.curr_token, "Expected ';', got %s", token_to_string(p.curr_token))
 					} else {
-						expect_token(p, .Token_Semicolon)
+						expect_token_only(p, .Token_Semicolon)
 					}
 
 					if p.curr_token.kind != .Token_OpenBrace && p.curr_token.kind != .Token_do {
@@ -399,7 +397,7 @@ parse_case_clause :: proc(p: ^Parser, is_type: bool) -> ^Node {
 	defer parse_nesting_pop(p)
 
 	token := p.curr_token
-	expect_token(p, .Token_case)
+	expect_token_only(p, .Token_case)
 	prev_allow_range := p.allow_range
 	prev_allow_in_expr := p.allow_in_expr
 	p.allow_range = !is_type
@@ -410,7 +408,7 @@ parse_case_clause :: proc(p: ^Parser, is_type: bool) -> ^Node {
 	}
 	p.allow_range = prev_allow_range
 	p.allow_in_expr = prev_allow_in_expr
-	expect_token(p, .Token_Colon)
+	expect_token_only(p, .Token_Colon)
 	stmts := parse_stmt_list(p)
 	return ast_case_clause(p, token, list, stmts)
 }
@@ -584,7 +582,7 @@ parse_foreign_decl :: proc(p: ^Parser) -> ^Node {
 	case .Token_Ident, .Token_OpenBrace:
 		return parse_foreign_block(p, token)
 	case .Token_import:
-		expect_token(p, .Token_import)
+		expect_token_only(p, .Token_import)
 		lib_name: Token
 		#partial switch p.curr_token.kind {
 		case .Token_Ident:
@@ -724,7 +722,7 @@ parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
 	}
 
 	if p.curr_token.kind != .Token_for {
-		expect_token(p, .Token_for)
+		expect_token_only(p, .Token_for)
 		return ast_bad_stmt(p, unroll_token, p.curr_token)
 	}
 
@@ -932,7 +930,7 @@ parse_stmt_inner :: proc(p: ^Parser) -> ^Node {
 		return ast_bad_stmt(p, token, p.curr_token)
 
 	case .Token_else:
-		expect_token(p, .Token_else)
+		expect_token_only(p, .Token_else)
 		syntax_error(p, token, "'else' unattached to an 'if' statement")
 		#partial switch p.curr_token.kind {
 		case .Token_if:
@@ -942,7 +940,7 @@ parse_stmt_inner :: proc(p: ^Parser) -> ^Node {
 		case .Token_OpenBrace:
 			return parse_block_stmt(p, true)
 		case .Token_do:
-			expect_token(p, .Token_do)
+			expect_token_only(p, .Token_do)
 			return parse_do_body(p, Token{}, "the for statement")
 		case:
 			fix_advance_to_next_stmt(p)
@@ -1012,10 +1010,8 @@ parse_value_decl :: proc(p: ^Parser, names: []^Node) -> ^Node {
 }
 
 parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
-	token := p.curr_token
-
 	lhs := parse_lhs_expr_list(p)
-	token = p.curr_token
+	token := p.curr_token
 	#partial switch token.kind {
 	case .Token_Eq, .Token_AddEq, .Token_SubEq, .Token_MulEq, .Token_QuoEq,
 	     .Token_ModEq, .Token_ModModEq, .Token_AndEq, .Token_OrEq, .Token_XorEq,
@@ -1043,9 +1039,7 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
 			p.allow_unambiguous_literal = prev_ual
 			p.allow_range = prev_allow_range
 
-			rhs_tmp := node_list_make(p.out, 1)
-			node_list_push(p.out, &rhs_tmp, expr)
-			return ast_assign_stmt(p, token, lhs, finish_list(p.out, &rhs_tmp))
+			return ast_assign_stmt(p, token, lhs, single_list(p.out, expr))
 		}
 
 	case .Token_Colon:
@@ -1060,11 +1054,11 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
 				name := peek_token_n(p, 0)
 				if name.kind == .Token_Ident && name.text == "partial" && peek_token_n(p, 1).kind == .Token_switch {
 					partial_token = expect_token(p, .Token_Hash)
-					expect_token(p, .Token_Ident)
+					expect_token_only(p, .Token_Ident)
 					is_partial = true
 				} else if name.kind == .Token_Ident && name.text == "reverse" && peek_token_n(p, 1).kind == .Token_for {
 					partial_token = expect_token(p, .Token_Hash)
-					expect_token(p, .Token_Ident)
+					expect_token_only(p, .Token_Ident)
 					is_reverse = true
 				} else if name.kind == .Token_Ident && name.text == "unroll" {
 					is_unroll = true

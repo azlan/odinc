@@ -188,6 +188,21 @@ Node :: struct {
 	is_deferred: bool,
 }
 
+// Slice_Repr is the {pointer, length} layout of a slice, used to build slices
+// without the runtime helper that `ptr[:len]` lowers to in a minimal build.
+Slice_Repr :: struct {
+	data: [^]^Node,
+	len:  int,
+}
+
+// single_list hands back a one-element child list without going through the
+// Node_List growable bookkeeping.
+single_list :: proc(f: ^File, n: ^Node) -> []^Node {
+	data := ([^]^Node)(list_arena_alloc(&f.list_arena, size_of(^Node)))
+	data[0] = n
+	return transmute([]^Node)Slice_Repr{data = data, len = 1}
+}
+
 // List_Arena is a bump allocator for the parser's temporary child lists. All
 // of them die with the File, so one arena replaces tens of thousands of
 // individual heap allocations (and their zeroing) per file.
@@ -228,12 +243,13 @@ Node_List :: struct {
 }
 
 node_list_make :: proc(f: ^File, cap: int) -> Node_List {
-	l: Node_List
-	if cap > 0 {
-		l.data = ([^]^Node)(list_arena_alloc(&f.list_arena, cap * size_of(^Node)))
-		l.cap = cap
+	// All callers pass a positive capacity, so this is one arena bump and a
+	// fully specified literal (no zero-initialization of the struct).
+	return Node_List {
+		data = ([^]^Node)(list_arena_alloc(&f.list_arena, cap * size_of(^Node))),
+		len  = 0,
+		cap  = cap,
 	}
-	return l
 }
 
 node_list_push :: #force_inline proc(f: ^File, l: ^Node_List, n: ^Node) {
@@ -309,9 +325,10 @@ new_node :: proc(f: ^File, kind: Node_Kind, begin: u32) -> ^Node {
 // resulting slice outlives the parser's scratch variables (no copy); the
 // file frees it at destroy_file.
 finish_list :: proc(f: ^File, tmp: ^Node_List) -> []^Node {
-	result := tmp.data[:tmp.len]
-	tmp^ = {}
-	return result
+	// Every caller discards `tmp` right after this call, so it is not reset.
+	// The slice is built field-by-field: slicing a [^] pointer goes through a
+	// runtime helper in a non-optimizing build.
+	return transmute([]^Node)Slice_Repr{data = tmp.data, len = tmp.len}
 }
 
 // node_attributes resolves a node's attribute set. The slices live in the

@@ -43,8 +43,10 @@ token_is_comparison :: #force_inline proc(t: Kind) -> bool {
 	return is_between(t, .Token__ComparisonBegin, .Token__ComparisonEnd)
 }
 
-token_is_newline :: #force_inline proc(tok: Token) -> bool {
-	return tok.kind == .Token_Semicolon && tok.text == "\n"
+token_is_newline :: #force_inline proc(tok: Token) -> bool #no_bounds_check {
+	// Byte-wise instead of a string comparison: this runs once per statement
+	// boundary and string_eq is an out-of-line call in a minimal build.
+	return tok.kind == .Token_Semicolon && len(tok.text) == 1 && tok.text[0] == '\n'
 }
 
 is_token_range :: proc(kind: Kind) -> bool {
