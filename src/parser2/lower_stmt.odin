@@ -376,14 +376,51 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		name_pos := n.begin
 		if len(n.list) > 0 && n.list[0] != nil {
 			name_pos = n.list[0].begin
-			if n.list[0].kind == .Ident {
-				var_name = n.list[0].text
+			first := n.list[0]
+			if first.kind == .Unary_Expr && first.op == .Token_And && first.a != nil {
+				first = first.a
+			}
+			if first.kind == .Ident {
+				var_name = first.text
+			}
+		}
+		// `for v, i in a..<b` binds the range value and its 0-based index;
+		// the index is a second counter advanced by the loop post statement
+		// (mirrors the production parser's desugaring).
+		idx_name := ""
+		idx_pos := int(name_pos)
+		if len(n.list) > 1 && n.list[1] != nil {
+			second := n.list[1]
+			if second.kind == .Unary_Expr && second.op == .Token_And && second.a != nil {
+				second = second.a
+			}
+			if second.kind == .Ident {
+				idx_pos = int(second.begin)
+				if second.text != "_" && second.text != var_name {
+					idx_name = second.text
+				}
 			}
 		}
 		if var_name == "" || var_name == "_" {
 			var_name = fmt.aprintf("__range_var_%d", l.range_counter)
+			if idx_name == var_name {
+				idx_name = ""
+			}
 		}
 		end_name := fmt.aprintf("__range_end_%d", l.range_counter)
+
+		idx_decl: ^ast.Stmt = nil
+		if idx_name != "" {
+			idx_decl = new_stmt_node(l)
+			idx_decl.kind = .Var_Decl
+			idx_decl.pos = idx_pos
+			idx_decl.name = idx_name
+			idx_decl.name_pos = idx_pos
+			zero := new_expr_node(l)
+			zero.kind = .Int_Literal
+			zero.pos = idx_pos
+			idx_decl.expr = zero
+		}
 
 		end_decl := new_stmt_node(l)
 		end_decl.kind = .Var_Decl
@@ -409,13 +446,42 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		post := new_stmt_node(l)
 		post.kind = .Assign
 		post.pos = int(name_pos)
-		post.assign_op = .Add
-		post.lhs = ident_expr(l, var_name, int(name_pos))
-		one := new_expr_node(l)
-		one.kind = .Int_Literal
-		one.pos = int(name_pos)
-		one.int_value = 1
-		post.expr = one
+		if idx_name != "" {
+			post.lhs_list = make([]^ast.Expr, 2)
+			post.lhs_list[0] = ident_expr(l, var_name, int(name_pos))
+			post.lhs_list[1] = ident_expr(l, idx_name, idx_pos)
+			post.exprs = make([]^ast.Expr, 2)
+			inc_v := new_expr_node(l)
+			inc_v.kind = .Binary
+			inc_v.binary_op = .Add
+			inc_v.pos = int(name_pos)
+			inc_v.left = ident_expr(l, var_name, int(name_pos))
+			one_v := new_expr_node(l)
+			one_v.kind = .Int_Literal
+			one_v.pos = int(name_pos)
+			one_v.int_value = 1
+			inc_v.right = one_v
+			post.exprs[0] = inc_v
+			inc_i := new_expr_node(l)
+			inc_i.kind = .Binary
+			inc_i.binary_op = .Add
+			inc_i.pos = idx_pos
+			inc_i.left = ident_expr(l, idx_name, idx_pos)
+			one_i := new_expr_node(l)
+			one_i.kind = .Int_Literal
+			one_i.pos = idx_pos
+			one_i.int_value = 1
+			inc_i.right = one_i
+			post.exprs[1] = inc_i
+		} else {
+			post.assign_op = .Add
+			post.lhs = ident_expr(l, var_name, int(name_pos))
+			one := new_expr_node(l)
+			one.kind = .Int_Literal
+			one.pos = int(name_pos)
+			one.int_value = 1
+			post.expr = one
+		}
 
 		loop := new_stmt_node(l)
 		loop.kind = .For
@@ -429,14 +495,21 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		block.kind = .Block
 		block.pos = int(name_pos)
 		count := 2
+		if idx_decl != nil {
+			count += 1
+		}
 		if init != nil {
-			count = 3
+			count += 1
 		}
 		bl := make([]^ast.Stmt, count)
 		off := 0
 		if init != nil {
 			bl[0] = init
 			off = 1
+		}
+		if idx_decl != nil {
+			bl[off] = idx_decl
+			off += 1
 		}
 		bl[off] = end_decl
 		bl[off + 1] = loop
