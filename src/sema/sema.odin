@@ -5500,6 +5500,27 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			return Const_Value{type = types.TYPEID, int_value = u64(tid)}, true
 		}
 		if e.name == "size_of" || e.name == "align_of" || e.name == "offset_of" {
+			// size_of(f(...)): the argument is a call expression, which the
+			// parser lowers to a type expression naming `f` with the call
+			// arguments as type arguments. The type-only resolver below cannot
+			// see procedures, so query the result type of a known contextless
+			// procedure (e.g. an `asm` template) directly.
+			if env.program != nil && e.name != "offset_of" && len(e.args) == 1 && e.args[0].type_expr != nil {
+				te_q := e.args[0].type_expr
+				if te_q.kind == .Named && len(te_q.type_args) > 0 {
+					callee_q := call_base_name(te_q.name)
+					if pi_q := find_proc(env.program, callee_q); pi_q >= 0 && count_procs_named(env.program, callee_q) == 1 {
+						p_q := &env.program.procs[pi_q]
+						if !p_q.has_context && len(p_q.returns) <= 1 && p_q.return_type != types.INVALID && p_q.return_type != types.VOID {
+							n_q := types.size_of(env.tt, p_q.return_type)
+							if e.name == "align_of" {
+								n_q = types.align_of(env.tt, p_q.return_type)
+							}
+							return Const_Value{type = types.INT, int_value = u64(n_q)}, true
+						}
+					}
+				}
+			}
 			value, value_ok := eval_type_query_intrinsic(env.tt, e, env.diags)
 			if !value_ok {
 				return {}, false
@@ -32329,6 +32350,53 @@ ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string, bloom_ok := false) #no_
 	}
 }
 
+// Walks a type expression for reachability. The parser folds calls in type
+// position into type expressions (e.g. `size_of(f(0))` keeps `f(0)` as the
+// Named type `f` with the call arguments as type arguments), so names that a
+// constant needs the signature of only appear here.
+@(private)
+ast_reach_type_expr :: proc(r: ^Ast_Reach, te: ^ast.Type_Expr) {
+	if te == nil {
+		return
+	}
+	if len(te.name) >= 1 {
+		if ast_reach_plain_maybe(r, te.name) {
+			ast_reach_mark_name(r, te.name, true)
+		} else if is_builtin_name(te.name) || (len(te.name) > 5 && te.name[0] == '_' && te.name[1] == '_' && te.name[2] == 'p') {
+			ast_reach_mark_name(r, te.name)
+		}
+	}
+	ast_reach_type_expr(r, te.elem)
+	ast_reach_type_expr(r, te.key_elem)
+	ast_reach_type_expr(r, te.array_index_type)
+	ast_reach_type_expr(r, te.bitset_underlying_te)
+	ast_reach_type_expr(r, te.when_else)
+	for ta in te.type_args {
+		ast_reach_type_expr(r, ta)
+	}
+	for v in te.anon_variants {
+		ast_reach_type_expr(r, v)
+	}
+	ast_reach_expr(r, te.array_len_expr)
+	ast_reach_expr(r, te.const_expr)
+	ast_reach_expr(r, te.bitset_lower_expr)
+	ast_reach_expr(r, te.bitset_upper_expr)
+	ast_reach_expr(r, te.mat_cols_expr)
+	ast_reach_expr(r, te.when_cond)
+	for fld in te.anon_fields {
+		ast_reach_type_expr(r, fld.type_expr)
+		ast_reach_expr(r, fld.default_expr)
+	}
+	for prm in te.proc_params {
+		ast_reach_type_expr(r, prm.type_expr)
+		ast_reach_expr(r, prm.default_expr)
+	}
+	for ret in te.proc_returns {
+		ast_reach_type_expr(r, ret.type_expr)
+		ast_reach_expr(r, ret.default_expr)
+	}
+}
+
 @(private)
 ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 	if e == nil {
@@ -32347,6 +32415,7 @@ ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 		return
 	case .Int_Literal, .Float_Literal, .Char_Literal, .Bool_Literal, .Nil_Literal,
 	     .String_Literal, .Imaginary_Literal, .Caller_Location, .Implicit_Selector, .Uninitialized:
+		ast_reach_type_expr(r, e.type_expr)
 		return
 	case .Call:
 		name := e.name

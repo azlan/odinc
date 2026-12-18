@@ -5806,6 +5806,28 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A constant that queries an asm template's result type: the template's
+# signature must be registered even when the template is otherwise
+# unreachable, and size_of must resolve the call to its result type.
+build_and_run asm_const_of_template_result 42 'package main
+K_BEFORE :: size_of(f(0))
+f :: asm(a: u64) -> (r: u64) [a -> r] { add r, K_AFTER }
+K_AFTER :: size_of(f(0))
+main :: proc() -> int {
+	if K_BEFORE != 8 || K_AFTER != 8 { return 1 }
+	return 42
+}'
+
+build_and_run asm_const_mutual_template_results 42 'package main
+K_F :: size_of(f(0))
+K_G :: size_of(g(0))
+f :: asm(a: u64) -> (r: u64) [a -> r] { add r, K_G }
+g :: asm(a: u64) -> (r: u64) [a -> r] { add r, K_F }
+main :: proc() -> int {
+	if K_F != 8 || K_G != 8 { return 1 }
+	return 42
+}'
+
 build_and_run distinct_quaternion_conversion 42 'package main
 Q :: distinct quaternion128
 main :: proc() -> int {
