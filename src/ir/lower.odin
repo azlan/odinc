@@ -1141,6 +1141,18 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			lo := const_int(&l.b, types.U64, 0)
 			hi := const_int(&l.b, types.U64, 0)
 			return make_pair(&l.b, e.type, lo, hi)
+		case .Mem:
+			// nil aggregate (e.g. a union compared with nil): a zeroed temp
+			// object, whose address is the value.
+			size := types.size_of(l.tt, e.type)
+			if size <= 0 {
+				size = 1
+			}
+			sz := (size + 7) &~ 7
+			al := types.align_of(l.tt, e.type)
+			buf := alloca_raw(&l.b, sz, max(al, 8))
+			mem_zero(&l.b, buf, i64(sz))
+			return buf
 		}
 		lower_fail(l, "nil of unsupported type")
 		return INVALID_VALUE
@@ -1733,9 +1745,27 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			if op == .Eq || op == .Ne {
 				return lower_string_eq(l, operand_type, x, y, op == .Eq)
 			}
+			#partial switch op {
+			case .Lt, .Le, .Gt, .Ge:
+				return lower_string_cmp(l, operand_type, x, y, op)
+			}
 			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
-		case .Slice, .Complex128:
+		case .Slice:
+			if op == .Eq || op == .Ne {
+				eq := lower_deep_eq(l, operand_type, x, y)
+				return invert_bool_if(l, eq, op == .Ne)
+			}
+			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
+			return INVALID_VALUE
+		case .Struct, .Array, .Union, .Complex128:
+			if op == .Eq || op == .Ne {
+				eq := lower_deep_eq(l, operand_type, x, y)
+				return invert_bool_if(l, eq, op == .Ne)
+			}
+			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
+			return INVALID_VALUE
+		case .Complex64:
 			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
 		}
@@ -1840,6 +1870,429 @@ lower_short_circuit :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		result = phi(&l.b, e.type, []Value_ID{true_v, right}, []Block_ID{true_bb, rhs_end})
 	}
 	return result
+}
+
+@(private)
+resolve_distinct_type :: proc(tt: ^types.Table, ty: types.ID) -> types.ID {
+	t := ty
+	for types.is_distinct(tt, t) {
+		next := types.elem_of(tt, t)
+		if next == t {
+			break
+		}
+		t = next
+	}
+	return t
+}
+
+@(private)
+invert_bool_if :: proc(l: ^Lowerer, v: Value_ID, invert: bool) -> Value_ID {
+	if !invert {
+		return v
+	}
+	one := const_int(&l.b, types.BOOL, 1)
+	return binary(&l.b, .Xor, types.BOOL, v, one)
+}
+
+// branch_if_mismatch branches to fail_bb when `mismatch` is true and continues
+// in a fresh block otherwise (the standard early-exit shape of deep equality).
+@(private)
+eq_branch_if_mismatch :: proc(l: ^Lowerer, mismatch: Value_ID, fail_bb: Block_ID) {
+	cont := create_block(&l.b)
+	cond_br(&l.b, mismatch, fail_bb, cont)
+	switch_block(&l.b, cont)
+	l.terminated = false
+}
+
+// lower_deep_eq emits a content comparison of two values of any aggregate /
+// content-compared type and returns a bool. On mismatch the emitted code
+// branches to a shared fail block, mirroring the direct emitter's
+// emit_deep_eq early-exit structure.
+@(private)
+lower_deep_eq :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID) -> Value_ID {
+	one_b := const_int(&l.b, types.BOOL, 1)
+	zero_b := const_int(&l.b, types.BOOL, 0)
+	fail_bb := create_block(&l.b)
+	lower_eq_value_check(l, ty, x, y, fail_bb)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	success_end := l.b.current
+	join_bb := create_block(&l.b)
+	br(&l.b, join_bb)
+	switch_block(&l.b, fail_bb)
+	l.terminated = false
+	br(&l.b, join_bb)
+	switch_block(&l.b, join_bb)
+	l.terminated = false
+	return phi(&l.b, types.BOOL, []Value_ID{one_b, zero_b}, []Block_ID{success_end, fail_bb})
+}
+
+// lower_eq_addr_check compares two objects at addresses x_addr / y_addr of
+// type `ty`: aggregate kinds recurse at the addresses, value kinds load both
+// operands and compare the values.
+@(private)
+lower_eq_addr_check :: proc(l: ^Lowerer, ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
+	if l.failed {
+		return
+	}
+	base := resolve_distinct_type(l.tt, ty)
+	kind := types.kind_of(l.tt, base)
+	cls := value_class(l.tt, base)
+	if cls == .Mem {
+		lower_eq_mem_check(l, base, x_addr, y_addr, fail_bb)
+		return
+	}
+	if kind == .F16 || kind == .Complex64 {
+		lower_failf(l, "comparison of %s values", types.name_of(l.tt, ty))
+		return
+	}
+	if cls == .Pair_Float {
+		// Complex128: two f64 components at offsets 0 and 8.
+		f64_ptr := types.add_pointer(l.tt, types.F64)
+		for off in ([2]int{0, 8}) {
+			xp := field_ptr(&l.b, x_addr, off, f64_ptr)
+			yp := field_ptr(&l.b, y_addr, off, f64_ptr)
+			xv := load(&l.b, xp, types.F64)
+			yv := load(&l.b, yp, types.F64)
+			ne := fcmp(&l.b, .Ne, xv, yv)
+			eq_branch_if_mismatch(l, ne, fail_bb)
+		}
+		return
+	}
+	xv := load(&l.b, x_addr, ty)
+	yv := load(&l.b, y_addr, ty)
+	if l.failed {
+		return
+	}
+	lower_eq_value_check(l, ty, xv, yv, fail_bb)
+}
+
+// lower_eq_value_check compares two values x and y of type `ty` (aggregates
+// are represented by their addresses) on the content semantics of the direct
+// emitter's emit_deep_eq: on mismatch it branches to fail_bb; on success the
+// current block continues.
+@(private)
+lower_eq_value_check :: proc(l: ^Lowerer, ty: types.ID, x, y: Value_ID, fail_bb: Block_ID) {
+	if l.failed {
+		return
+	}
+	base := resolve_distinct_type(l.tt, ty)
+	kind := types.kind_of(l.tt, base)
+	cls := value_class(l.tt, base)
+	if cls == .Mem {
+		lower_eq_mem_check(l, base, x, y, fail_bb)
+		return
+	}
+	if kind == .F16 || kind == .Complex64 {
+		lower_failf(l, "comparison of %s values", types.name_of(l.tt, ty))
+		return
+	}
+	#partial switch cls {
+	case .Float:
+		ne := fcmp(&l.b, .Ne, x, y)
+		eq_branch_if_mismatch(l, ne, fail_bb)
+	case .Pair_Float:
+		lo_x := pair_lo(&l.b, types.F64, x)
+		lo_y := pair_lo(&l.b, types.F64, y)
+		ne_lo := fcmp(&l.b, .Ne, lo_x, lo_y)
+		eq_branch_if_mismatch(l, ne_lo, fail_bb)
+		hi_x := pair_hi(&l.b, types.F64, x)
+		hi_y := pair_hi(&l.b, types.F64, y)
+		ne_hi := fcmp(&l.b, .Ne, hi_x, hi_y)
+		eq_branch_if_mismatch(l, ne_hi, fail_bb)
+	case .Pair_Int:
+		#partial switch kind {
+		case .String:
+			// Reuse the string equality byte loop; mismatch is !eq.
+			eq := lower_string_eq(l, ty, x, y, true)
+			zero_b := const_int(&l.b, types.BOOL, 0)
+			ne := icmp(&l.b, .Eq, types.BOOL, eq, zero_b)
+			eq_branch_if_mismatch(l, ne, fail_bb)
+		case .Slice:
+			lower_eq_slice_check(l, base, x, y, fail_bb)
+		case:
+			ne := icmp(&l.b, .Ne, types.BOOL, x, y)
+			eq_branch_if_mismatch(l, ne, fail_bb)
+		}
+	case .Int:
+		ne := icmp(&l.b, .Ne, types.BOOL, x, y)
+		eq_branch_if_mismatch(l, ne, fail_bb)
+	case .Invalid:
+		lower_failf(l, "comparison of unsupported type %s", types.name_of(l.tt, ty))
+	}
+}
+
+@(private)
+lower_eq_slice_check :: proc(l: ^Lowerer, base_ty: types.ID, x, y: Value_ID, fail_bb: Block_ID) {
+	tt := l.tt
+	elem := types.elem_of(tt, base_ty)
+	if types.is_distinct(tt, elem) {
+		// elem_of of a distinct slice is its underlying type; resolve it.
+		elem = resolve_distinct_type(tt, elem)
+	}
+	esize := types.size_of(tt, elem)
+	if esize <= 0 {
+		return
+	}
+	ptr_ty := types.add_pointer(tt, elem)
+	len_x := pair_hi(&l.b, types.INT, x)
+	len_y := pair_hi(&l.b, types.INT, y)
+	len_ne := icmp(&l.b, .Ne, types.BOOL, len_x, len_y)
+	eq_branch_if_mismatch(l, len_ne, fail_bb)
+	data_x := pair_lo(&l.b, ptr_ty, x)
+	data_y := pair_lo(&l.b, ptr_ty, y)
+	lower_eq_loop_check(l, elem, esize, data_x, data_y, len_x, fail_bb)
+}
+
+@(private)
+lower_eq_array_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
+	tt := l.tt
+	info := types.info_of(tt, base_ty)
+	count := info.array_len
+	if count <= 0 {
+		return
+	}
+	elem := info.elem
+	esize := types.size_of(tt, elem)
+	if esize <= 0 {
+		return
+	}
+	ptr_ty := types.add_pointer(tt, elem)
+	// Array elements are addressed directly from the array base.
+	x_ptr := field_ptr(&l.b, x_addr, 0, ptr_ty)
+	y_ptr := field_ptr(&l.b, y_addr, 0, ptr_ty)
+	count_v := const_int(&l.b, types.INT, u64(count))
+	lower_eq_loop_check(l, elem, esize, x_ptr, y_ptr, count_v, fail_bb)
+}
+
+// lower_eq_loop_check emits a counted loop comparing elements: x_base/y_base
+// point at the first element, count is the element count, and each element is
+// compared by lower_eq_addr_check. On success the current block is the loop
+// exit.
+@(private)
+lower_eq_loop_check :: proc(l: ^Lowerer, elem: types.ID, esize: int, x_base, y_base, count: Value_ID, fail_bb: Block_ID) {
+	ptr_ty := types.add_pointer(l.tt, elem)
+	zero := const_int(&l.b, types.INT, 0)
+	one := const_int(&l.b, types.INT, 1)
+	header := create_block(&l.b)
+	body := create_block(&l.b)
+	done := create_block(&l.b)
+	pre := l.b.current
+	br(&l.b, header)
+
+	switch_block(&l.b, header)
+	l.terminated = false
+	i := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{pre, body})
+	at_end := icmp(&l.b, .Uge, types.BOOL, i, count)
+	cond_br(&l.b, at_end, done, body)
+
+	switch_block(&l.b, body)
+	l.terminated = false
+	addr_x := elem_ptr(&l.b, x_base, i, esize, 0, ptr_ty)
+	addr_y := elem_ptr(&l.b, y_base, i, esize, 0, ptr_ty)
+	lower_eq_addr_check(l, elem, addr_x, addr_y, fail_bb)
+	if l.failed {
+		return
+	}
+	i_next := binary(&l.b, .Add, types.INT, i, one)
+	back_bb := l.b.current
+	br(&l.b, header)
+	// The loop phi's back-edge incoming and predecessor are only known after
+	// the body (and any nested comparison CFG it contains): patch both now.
+	i_inst := &l.fn.insts[int(l.fn.values[int(i)].inst)]
+	l.fn.operands[int(i_inst.args_start) + 1] = i_next
+	l.fn.phi_preds[int(i_inst.preds_start) + 1] = back_bb
+
+	switch_block(&l.b, done)
+	l.terminated = false
+}
+
+@(private)
+union_tag_type :: proc(tag_size: int) -> types.ID {
+	switch tag_size {
+	case 1: return types.U8
+	case 2: return types.U16
+	case 4: return types.U32
+	case: return types.U64
+	}
+}
+
+@(private)
+lower_eq_mem_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
+	tt := l.tt
+	kind := types.kind_of(tt, base_ty)
+	#partial switch kind {
+	case .Struct:
+		data := types.struct_data(tt, base_ty)
+		for f in data.fields {
+			if types.size_of(tt, f.type) == 0 {
+				continue
+			}
+			ptr_ty := types.add_pointer(tt, f.type)
+			xp := field_ptr(&l.b, x_addr, f.offset, ptr_ty)
+			yp := field_ptr(&l.b, y_addr, f.offset, ptr_ty)
+			lower_eq_addr_check(l, f.type, xp, yp, fail_bb)
+			if l.failed {
+				return
+			}
+		}
+	case .Array:
+		lower_eq_array_check(l, base_ty, x_addr, y_addr, fail_bb)
+	case .Union:
+		lower_eq_union_check(l, base_ty, x_addr, y_addr, fail_bb)
+	case .Dynamic:
+		lower_failf(l, "comparison of %s values", types.name_of(tt, base_ty))
+	case:
+		lower_failf(l, "comparison of %s values", types.name_of(tt, base_ty))
+	}
+}
+
+@(private)
+lower_eq_union_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Value_ID, fail_bb: Block_ID) {
+	tt := l.tt
+	udata := types.union_data(tt, base_ty)
+	tag_ty := union_tag_type(udata.tag_size)
+	tag_ptr := types.add_pointer(tt, tag_ty)
+	x_tag_addr := field_ptr(&l.b, x_addr, udata.tag_offset, tag_ptr)
+	y_tag_addr := field_ptr(&l.b, y_addr, udata.tag_offset, tag_ptr)
+	tag_x := load(&l.b, x_tag_addr, tag_ty)
+	tag_y := load(&l.b, y_tag_addr, tag_ty)
+	tag_ne := icmp(&l.b, .Ne, types.BOOL, tag_x, tag_y)
+	eq_branch_if_mismatch(l, tag_ne, fail_bb)
+
+	cont_bb := create_block(&l.b)
+	if !udata.no_nil {
+		zero_tag := const_int(&l.b, tag_ty, 0)
+		is_nil := icmp(&l.b, .Eq, types.BOOL, tag_x, zero_tag)
+		non_nil := create_block(&l.b)
+		cond_br(&l.b, is_nil, cont_bb, non_nil)
+		switch_block(&l.b, non_nil)
+		l.terminated = false
+	} else {
+		// No nil variant: every tag value selects a variant below.
+	}
+	// Dispatch on the (shared) tag; the active variant's payload is compared
+	// at offset 0, matching emit_deep_eq.
+	for variant, vi in udata.variants {
+		want := u64(vi) if udata.no_nil else u64(vi + 1)
+		want_v := const_int(&l.b, tag_ty, want)
+		is_variant := icmp(&l.b, .Eq, types.BOOL, tag_x, want_v)
+		body := create_block(&l.b)
+		next := create_block(&l.b)
+		cond_br(&l.b, is_variant, body, next)
+		switch_block(&l.b, body)
+		l.terminated = false
+		ptr_ty := types.add_pointer(tt, variant)
+		vx := field_ptr(&l.b, x_addr, 0, ptr_ty)
+		vy := field_ptr(&l.b, y_addr, 0, ptr_ty)
+		lower_eq_addr_check(l, variant, vx, vy, fail_bb)
+		if l.failed {
+			return
+		}
+		br(&l.b, cont_bb)
+		switch_block(&l.b, next)
+		l.terminated = false
+	}
+	// Unknown tag (or all variants checked): equal.
+	br(&l.b, cont_bb)
+	switch_block(&l.b, cont_bb)
+	l.terminated = false
+}
+
+// lower_string_cmp lowers string ordering (< <= > >=) to a lexicographic
+// element loop (unsigned element values, shorter prefix sorts first),
+// mirroring the direct emitter's emit_string_comparison. The result is the
+// requested boolean.
+@(private)
+lower_string_cmp :: proc(l: ^Lowerer, type_id: types.ID, x, y: Value_ID, op: checked.Binary_Op) -> Value_ID {
+	str_ty := resolve_distinct_type(l.tt, type_id)
+	elem := types.elem_of(l.tt, str_ty)
+	stride := types.size_of(l.tt, elem)
+	if stride <= 0 {
+		lower_failf(l, "comparison of %s values", types.name_of(l.tt, type_id))
+		return INVALID_VALUE
+	}
+	ptr_ty := types.add_pointer(l.tt, elem)
+	len_x := pair_hi(&l.b, types.INT, x)
+	len_y := pair_hi(&l.b, types.INT, y)
+	dx := pair_lo(&l.b, ptr_ty, x)
+	dy := pair_lo(&l.b, ptr_ty, y)
+	zero := const_int(&l.b, types.INT, 0)
+	one := const_int(&l.b, types.INT, 1)
+	less_v := const_int(&l.b, types.BOOL, 1 if (op == .Lt || op == .Le) else 0)
+	eq_v := const_int(&l.b, types.BOOL, 1 if (op == .Le || op == .Ge) else 0)
+	greater_v := const_int(&l.b, types.BOOL, 1 if (op == .Gt || op == .Ge) else 0)
+
+	less_bb := create_block(&l.b)
+	equal_bb := create_block(&l.b)
+	greater_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
+	header := create_block(&l.b)
+	left_exhausted := create_block(&l.b)
+	check_right_len := create_block(&l.b)
+	body_bb := create_block(&l.b)
+	advance_bb := create_block(&l.b)
+	pre := l.b.current
+	br(&l.b, header)
+
+	switch_block(&l.b, header)
+	l.terminated = false
+	// Loop state: data pointers and remaining element counts.
+	px := phi(&l.b, ptr_ty, []Value_ID{dx, dx}, []Block_ID{pre, advance_bb})
+	py := phi(&l.b, ptr_ty, []Value_ID{dy, dy}, []Block_ID{pre, advance_bb})
+	cx := phi(&l.b, types.INT, []Value_ID{len_x, len_x}, []Block_ID{pre, advance_bb})
+	cy := phi(&l.b, types.INT, []Value_ID{len_y, len_y}, []Block_ID{pre, advance_bb})
+	x_done := icmp(&l.b, .Eq, types.BOOL, cx, zero)
+	cond_br(&l.b, x_done, left_exhausted, body_bb)
+
+	switch_block(&l.b, left_exhausted)
+	l.terminated = false
+	y_done := icmp(&l.b, .Eq, types.BOOL, cy, zero)
+	cond_br(&l.b, y_done, equal_bb, less_bb)
+
+	switch_block(&l.b, body_bb)
+	l.terminated = false
+	y_empty := icmp(&l.b, .Eq, types.BOOL, cy, zero)
+	cond_br(&l.b, y_empty, greater_bb, check_right_len)
+
+	switch_block(&l.b, check_right_len)
+	l.terminated = false
+	// Both remaining counts are nonzero: compare one element.
+	ex := load(&l.b, px, elem)
+	ey := load(&l.b, py, elem)
+	is_less := icmp(&l.b, .Ult, types.BOOL, ex, ey)
+	is_greater := icmp(&l.b, .Ugt, types.BOOL, ex, ey)
+	not_less := create_block(&l.b)
+	cond_br(&l.b, is_less, less_bb, not_less)
+	switch_block(&l.b, not_less)
+	l.terminated = false
+	cond_br(&l.b, is_greater, greater_bb, advance_bb)
+
+	switch_block(&l.b, advance_bb)
+	l.terminated = false
+	px_next := elem_ptr(&l.b, px, one, stride, 0, ptr_ty)
+	py_next := elem_ptr(&l.b, py, one, stride, 0, ptr_ty)
+	cx_next := binary(&l.b, .Sub, types.INT, cx, one)
+	cy_next := binary(&l.b, .Sub, types.INT, cy, one)
+	br(&l.b, header)
+	for v, idx in ([4]Value_ID{px, py, cx, cy}) {
+		inst := &l.fn.insts[int(l.fn.values[int(v)].inst)]
+		l.fn.operands[int(inst.args_start) + 1] = ([4]Value_ID{px_next, py_next, cx_next, cy_next})[idx]
+	}
+
+	switch_block(&l.b, less_bb)
+	l.terminated = false
+	br(&l.b, join_bb)
+	switch_block(&l.b, equal_bb)
+	l.terminated = false
+	br(&l.b, join_bb)
+	switch_block(&l.b, greater_bb)
+	l.terminated = false
+	br(&l.b, join_bb)
+	switch_block(&l.b, join_bb)
+	l.terminated = false
+	return phi(&l.b, types.BOOL, []Value_ID{less_v, eq_v, greater_v}, []Block_ID{less_bb, equal_bb, greater_bb})
 }
 
 // lower_string_eq lowers `a == b` / `a != b` on string values (2-word
@@ -2239,8 +2692,125 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	}
 }
 
+// lower_union_source_nil_cond builds the "source value is nil" condition for
+// a #shared_nil union constructor (mirroring emit_source_nil_branch in the
+// direct emitter). Returns (cond, true) when the source kind has a nil value.
+@(private)
+lower_union_source_nil_cond :: proc(l: ^Lowerer, src_ty: types.ID, x: Value_ID) -> (cond: Value_ID, has: bool) {
+	tt := l.tt
+	src_base := resolve_distinct_type(tt, src_ty)
+	kind := types.kind_of(tt, src_base)
+	cls := value_class(tt, src_base)
+	if cls == .Int {
+		#partial switch kind {
+		case .Int, .U8, .I8, .U16, .I16, .U32, .I32, .I64, .U64, .Bool,
+		     .Pointer, .Multi_Pointer, .Rawptr, .CString, .Procedure, .Typeid,
+		     .Map, .Bit_Set:
+			zero := const_int(&l.b, l.fn.values[int(x)].type, 0)
+			cond = icmp(&l.b, .Eq, types.BOOL, x, zero)
+			return cond, true
+		}
+		return INVALID_VALUE, false
+	}
+	if cls == .Pair_Int {
+		if kind == .String || kind == .Slice {
+			zero := const_int(&l.b, types.RAWPTR, 0)
+			data := pair_lo(&l.b, types.RAWPTR, x)
+			cond = icmp(&l.b, .Eq, types.BOOL, data, zero)
+			return cond, true
+		}
+		if kind == .Any {
+			lo := pair_lo(&l.b, types.U64, x)
+			hi := pair_hi(&l.b, types.U64, x)
+			both := binary(&l.b, .Or, types.U64, lo, hi)
+			zero := const_int(&l.b, types.U64, 0)
+			cond = icmp(&l.b, .Eq, types.BOOL, both, zero)
+			return cond, true
+		}
+		return INVALID_VALUE, false
+	}
+	if cls == .Mem && kind == .Union {
+		udata := types.union_data(tt, src_base)
+		tag_ty := union_tag_type(udata.tag_size)
+		tag_ptr := field_ptr(&l.b, x, udata.tag_offset, types.add_pointer(tt, tag_ty))
+		tag_v := load(&l.b, tag_ptr, tag_ty)
+		zero := const_int(&l.b, tag_ty, 0)
+		cond = icmp(&l.b, .Eq, types.BOOL, tag_v, zero)
+		return cond, true
+	}
+	return INVALID_VALUE, false
+}
+
+@(private)
+lower_union_construct :: proc(l: ^Lowerer, union_ty, src_ty: types.ID, x: Value_ID) -> Value_ID {
+	base := resolve_distinct_type(l.tt, union_ty)
+	udata := types.union_data(l.tt, base)
+	size := udata.size
+	if size <= 0 {
+		size = 1
+	}
+	sz := (size + 7) &~ 7
+	al := max(udata.align, 8)
+	buf := alloca_raw(&l.b, sz, al)
+	mem_zero(&l.b, buf, i64(sz))
+	src_base := resolve_distinct_type(l.tt, src_ty)
+	nil_cond := INVALID_VALUE
+	has_nil := false
+	if udata.shared_nil {
+		nil_cond, has_nil = lower_union_source_nil_cond(l, src_ty, x)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	tag, found := types.union_tag_for_variant(l.tt, base, src_ty)
+	if !found {
+		lower_failf(l, "union variant %s not found", types.name_of(l.tt, src_ty))
+		return INVALID_VALUE
+	}
+	tag_ty := union_tag_type(udata.tag_size)
+	store_payload :: proc(l2: ^Lowerer, ud: ^types.Union_Data, buf_v: Value_ID, x_v: Value_ID, src_b: types.ID, src_t: types.ID, tag_t: types.ID, tag_v: u64) {
+		if value_class(l2.tt, src_b) == .Mem {
+			blit(&l2.b, buf_v, x_v, i64(types.size_of(l2.tt, src_b)))
+		} else {
+			ptr := field_ptr(&l2.b, buf_v, 0, types.add_pointer(l2.tt, src_t))
+			store(&l2.b, ptr, x_v)
+		}
+		tag_ptr := field_ptr(&l2.b, buf_v, ud.tag_offset, types.add_pointer(l2.tt, tag_t))
+		store(&l2.b, tag_ptr, const_int(&l2.b, tag_t, tag_v))
+	}
+	if has_nil {
+		store_bb := create_block(&l.b)
+		skip_bb := create_block(&l.b)
+		join_bb := create_block(&l.b)
+		cond_br(&l.b, nil_cond, skip_bb, store_bb)
+		switch_block(&l.b, store_bb)
+		l.terminated = false
+		store_payload(l, udata, buf, x, src_base, src_ty, tag_ty, tag)
+		br(&l.b, join_bb)
+		switch_block(&l.b, skip_bb)
+		l.terminated = false
+		br(&l.b, join_bb)
+		switch_block(&l.b, join_bb)
+		l.terminated = false
+		return buf
+	}
+	store_payload(l, udata, buf, x, src_base, src_ty, tag_ty, tag)
+	return buf
+}
+
 @(private)
 lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if types.kind_of(l.tt, e.type) == .Union && e.left != nil && e.left.kind == .Nil_Literal &&
+	   (e.left.type == types.INVALID || e.left.type == e.type) {
+		// nil to union: zeroed union object (nil tag 0).
+		base := resolve_distinct_type(l.tt, e.type)
+		udata := types.union_data(l.tt, base)
+		size := max(udata.size, 1)
+		sz := (size + 7) &~ 7
+		buf := alloca_raw(&l.b, sz, max(udata.align, 8))
+		mem_zero(&l.b, buf, i64(sz))
+		return buf
+	}
 	x := lower_expr(l, e.left)
 	if l.failed {
 		return INVALID_VALUE
@@ -2249,6 +2819,9 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	dst := e.type
 	if src == dst {
 		return x
+	}
+	if types.kind_of(l.tt, dst) == .Union {
+		return lower_union_construct(l, dst, src, x)
 	}
 	sc := value_class(l.tt, src)
 	dc := value_class(l.tt, dst)

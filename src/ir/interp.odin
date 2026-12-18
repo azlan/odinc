@@ -17,8 +17,10 @@ import "core:fmt"
 
 Reg :: struct {
 	class: Val_Class,
-	i:     u64,
-	f:     f64,
+	i:     u64, // Int value, or low word of Pair_Int, or Mem address
+	i2:    u64, // high word of Pair_Int
+	f:     f64, // Float value, or first component of Pair_Float
+	f2:    f64, // second component of Pair_Float
 }
 
 Interp :: struct {
@@ -28,6 +30,11 @@ Interp :: struct {
 	stack_base:   u64,
 	stack_top:    u64,
 	stack_limit:  u64,
+	// String literal bytes live in a pool after the stack area so repeated
+	// evaluation (e.g. inside a loop) does not consume stack space.
+	str_cache:    map[string]u64,
+	const_top:    u64,
+	const_limit:  u64,
 	steps:        u64,
 	max_steps:    u64,
 	call_depth:   int,
@@ -42,6 +49,7 @@ Interp_Result :: struct {
 }
 
 INTERP_STACK_SIZE :: 1 << 20
+INTERP_CONST_SIZE :: 1 << 20
 INTERP_GLOBAL_BASE :: u64(0x1000)
 INTERP_MAX_CALL_DEPTH :: 4096
 INTERP_DEFAULT_STEPS :: 10_000_000
@@ -70,13 +78,17 @@ interp_init :: proc(it: ^Interp, m: ^Lower_Module) {
 	it.stack_base = align_up_u64(cursor, 16)
 	it.stack_limit = it.stack_base + INTERP_STACK_SIZE
 	it.stack_top = it.stack_base
-	it.memory = make([]u8, it.stack_limit)
+	it.const_top = it.stack_limit
+	it.const_limit = it.stack_limit + INTERP_CONST_SIZE
+	it.str_cache = make(map[string]u64)
+	it.memory = make([]u8, it.const_limit)
 	for &g, i in m.program.globals {
 		interp_init_global(it, &g, it.global_addrs[i])
 	}
 }
 
 interp_destroy :: proc(it: ^Interp) {
+	delete(it.str_cache)
 	delete(it.memory)
 	delete(it.global_addrs)
 	it^ = Interp{}
@@ -190,6 +202,18 @@ interp_exec_proc :: proc(it: ^Interp, proc_index: int, args: []Reg) -> (ret: Reg
 	for p, i in fn.params {
 		values[int(p)] = args[i]
 	}
+	// Aggregate parameters: the local alloca receives a byte copy of the
+	// caller's aggregate when the alloca executes in the entry block.
+	pending_param := make([]int, len(fn.values))
+	defer delete(pending_param)
+	for &q in pending_param {
+		q = -1
+	}
+	for d, pi in fn.param_dsts {
+		if d != INVALID_VALUE && int(d) < len(pending_param) && pi < len(fn.params) {
+			pending_param[int(d)] = pi
+		}
+	}
 
 	block := Block_ID(0)
 	prev_block := INVALID_BLOCK
@@ -282,6 +306,17 @@ interp_exec_proc :: proc(it: ^Interp, proc_index: int, args: []Reg) -> (ret: Reg
 			if !eval_ok {
 				return {}, false
 			}
+			if inst.kind == .Alloca && inst.result != INVALID_VALUE {
+				if pi := pending_param[int(inst.result)]; pi >= 0 {
+					dst := r.i
+					src := values[int(fn.params[pi])].i
+					// The alloca's pointee is the local's declared type.
+					size := types.size_of(it.m.tt, types.elem_of(it.m.tt, inst.type))
+					if !interp_copy_bytes(it, dst, src, size) {
+						return {}, false
+					}
+				}
+			}
 			if inst.result != INVALID_VALUE {
 				values[int(inst.result)] = r
 			}
@@ -307,9 +342,17 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 
 	#partial switch inst.kind {
 	case .Const_Int:
-		return Reg{class = value_class(tt, inst.type), i = inst.int_value}, true
+		cls := value_class(tt, inst.type)
+		if cls == .Pair_Int {
+			return Reg{class = .Pair_Int, i = inst.int_value}, true
+		}
+		return Reg{class = cls, i = inst.int_value}, true
 	case .Const_Float:
 		return Reg{class = .Float, f = inst.float_value}, true
+	case .Const_Str:
+		return interp_const_str(it, inst), true
+	case .Undef:
+		return Reg{class = value_class(tt, inst.type)}, true
 	case .Copy:
 		return arg(values, args, 0), true
 	case .Global_Addr:
@@ -381,9 +424,15 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 	case .FNeg:
 		return reg_float(it, inst.type, -arg(values, args, 0).f), true
 	case .ICmp:
-		a := arg(values, args, 0).i
-		b := arg(values, args, 1).i
+		av := arg(values, args, 0)
+		bv := arg(values, args, 1)
 		res: bool
+		if av.class == .Pair_Int {
+			res = interp_pair_icmp(Cmp_Pred(inst.op), av, bv, types.kind_of(tt, fn.values[int(args[0])].type) == .Bit_Set)
+			return Reg{class = .Int, i = res ? 1 : 0}, true
+		}
+		a := av.i
+		b := bv.i
 		#partial switch Cmp_Pred(inst.op) {
 		case .Eq: res = a == b
 		case .Ne: res = a != b
@@ -471,12 +520,46 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 			return {}, false
 		}
 		return {}, true
+	case .Blit:
+		dst := arg(values, args, 0).i
+		src := arg(values, args, 1).i
+		if !interp_copy_bytes(it, dst, src, int(inst.size)) {
+			return {}, false
+		}
+		return {}, true
+	case .Mem_Zero:
+		addr := arg(values, args, 0).i
+		size := int(inst.size)
+		if addr > u64(len(it.memory)) || u64(max(size, 0)) > u64(len(it.memory)) - addr {
+			interp_error(it, "invalid memory zero at %#x (%d bytes)", addr, size)
+			return {}, false
+		}
+		for k in 0 ..< max(size, 0) {
+			it.memory[int(addr) + k] = 0
+		}
+		return {}, true
 	case .Field_Ptr:
 		return Reg{class = .Int, i = arg(values, args, 0).i + u64(inst.size)}, true
 	case .Elem_Ptr:
 		base := arg(values, args, 0).i
 		idx := arg(values, args, 1).i
 		return Reg{class = .Int, i = base + idx * u64(inst.size) + u64(inst.align)}, true
+	case .Make_Pair:
+		cls := value_class(tt, inst.type)
+		lo := arg(values, args, 0)
+		hi := arg(values, args, 1)
+		if cls == .Pair_Float {
+			return Reg{class = .Pair_Float, f = lo.f, f2 = hi.f}, true
+		}
+		return Reg{class = cls, i = lo.i, i2 = hi.i}, true
+	case .Pair_Lo, .Pair_Hi:
+		src := arg(values, args, 0)
+		hi_word := inst.kind == .Pair_Hi
+		cls := value_class(tt, inst.type)
+		if src.class == .Pair_Float {
+			return Reg{class = .Float, f = hi_word ? src.f2 : src.f}, true
+		}
+		return Reg{class = cls, i = hi_word ? src.i2 : src.i, f = 0}, true
 	case .Call:
 		callee := arg(values, args, 0)
 		callee_idx := -1
@@ -495,7 +578,32 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		for a, i in args[1:] {
 			call_args[i] = values[int(a)]
 		}
-		return interp_exec_proc(it, callee_idx, call_args)
+		ret, call_ok := interp_exec_proc(it, callee_idx, call_args)
+		if !call_ok {
+			return {}, false
+		}
+		if inst.type != types.INVALID && value_class(tt, inst.type) == .Mem {
+			// Small aggregate return: the callee returned the address of an
+			// object in its own (now released) frame; copy the bytes into a
+			// caller-owned temp, matching the selector's materialized temp.
+			size := types.size_of(tt, inst.type)
+			align := types.align_of(tt, inst.type)
+			if align < 8 {
+				align = 8
+			}
+			dst := align_up_u64(it.stack_top, u64(align))
+			n := max(size, 1)
+			if dst + u64(n) > it.stack_limit {
+				interp_error(it, "%s: interpreter stack overflow", fn.name)
+				return {}, false
+			}
+			it.stack_top = dst + u64((size + 7) &~ 7)
+			if !interp_copy_bytes(it, dst, ret.i, size) {
+				return {}, false
+			}
+			return Reg{class = .Int, i = dst}, true
+		}
+		return ret, true
 	}
 	interp_error(it, "%s: unsupported instruction %s", fn.name, inst.kind)
 	return {}, false
@@ -540,13 +648,123 @@ mem_write_int :: proc(it: ^Interp, addr: u64, size: int, v: u64) -> bool {
 }
 
 @(private)
+interp_copy_bytes :: proc(it: ^Interp, dst, src: u64, size: int) -> bool {
+	if size <= 0 {
+		return true
+	}
+	n := u64(size)
+	if dst > u64(len(it.memory)) || n > u64(len(it.memory)) - dst ||
+	   src > u64(len(it.memory)) || n > u64(len(it.memory)) - src {
+		interp_error(it, "invalid memory copy dst=%#x src=%#x size=%d", dst, src, size)
+		return false
+	}
+	// Forward byte copy, matching the direct emitter's emit_copy_bytes.
+	for k in 0 ..< size {
+		it.memory[int(dst) + k] = it.memory[int(src) + k]
+	}
+	return true
+}
+
+@(private)
+interp_const_str :: proc(it: ^Interp, inst: ^Inst) -> Reg {
+	tt := it.m.tt
+	cls := value_class(tt, inst.type)
+	key := string(inst.bytes)
+	addr, ok := it.str_cache[key]
+	if !ok {
+		need := len(inst.bytes) + 2
+		if it.const_top + u64(need) > it.const_limit {
+			interp_error(it, "interpreter string pool exhausted")
+			return Reg{class = cls}
+		}
+		addr = it.const_top
+		for b, i in inst.bytes {
+			it.memory[int(addr) + i] = b
+		}
+		it.const_top += u64(need)
+		it.str_cache[key] = addr
+	}
+	if cls == .Pair_Int {
+		str_ty := inst.type
+		for types.is_distinct(tt, str_ty) {
+			str_ty = types.elem_of(tt, str_ty)
+		}
+		elem := types.elem_of(tt, str_ty)
+		esize := types.size_of(tt, elem)
+		if esize <= 0 {
+			esize = 1
+		}
+		return Reg{class = .Pair_Int, i = addr, i2 = u64(len(inst.bytes) / esize)}
+	}
+	return Reg{class = cls, i = addr}
+}
+
+@(private)
+interp_pair_icmp :: proc(pred: Cmp_Pred, a, b: Reg, is_bitset: bool) -> bool {
+	if pred == .Eq {
+		return a.i == b.i && a.i2 == b.i2
+	}
+	if pred == .Ne {
+		return a.i != b.i || a.i2 != b.i2
+	}
+	if is_bitset {
+		// Subset/superset ordering matches sel_pair_bitset_icmp.
+		sub := (a.i &~ b.i) == 0 && (a.i2 &~ b.i2) == 0
+		sup := (b.i &~ a.i) == 0 && (b.i2 &~ a.i2) == 0
+		eq := a.i == b.i && a.i2 == b.i2
+		#partial switch pred {
+		case .Ult, .Lt: return sub && !eq
+		case .Ule, .Le: return sub
+		case .Ugt, .Gt: return sup && !eq
+		case .Uge, .Ge: return sup
+		}
+		return false
+	}
+	signed := pred == .Lt || pred == .Le || pred == .Gt || pred == .Ge
+	// Lexicographic: compare high words (signed or unsigned), then low words
+	// as unsigned when the highs are equal.
+	hi_cmp: int
+	if signed {
+		ha := i64(a.i2)
+		hb := i64(b.i2)
+		hi_cmp = ha < hb ? -1 : (ha > hb ? 1 : 0)
+	} else {
+		hi_cmp = a.i2 < b.i2 ? -1 : (a.i2 > b.i2 ? 1 : 0)
+	}
+	lo_cmp := a.i < b.i ? -1 : (a.i > b.i ? 1 : 0)
+	order := hi_cmp if hi_cmp != 0 else lo_cmp
+	#partial switch pred {
+	case .Lt, .Ult: return order < 0
+	case .Le, .Ule: return order <= 0
+	case .Gt, .Ugt: return order > 0
+	case .Ge, .Uge: return order >= 0
+	}
+	return false
+}
+
+@(private)
 interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: bool) {
 	tt := it.m.tt
 	k := types.kind_of(tt, type_id)
 	cls := value_class(tt, type_id)
-	if cls == .Pair_Int || cls == .Pair_Float || cls == .Mem {
-		interp_error(it, "load of unsupported type class")
+	if cls == .Mem {
+		interp_error(it, "load of an aggregate value")
 		return {}, false
+	}
+	if cls == .Pair_Int || cls == .Pair_Float {
+		lo, ok1 := mem_read_int(it, addr, 8)
+		hi, ok2 := mem_read_int(it, addr + 8, 8)
+		if !ok1 || !ok2 {
+			return {}, false
+		}
+		if types.info_of(tt, type_id).endian == 2 {
+			lo = byte_swap(lo, 8)
+			hi = byte_swap(hi, 8)
+		}
+		if cls == .Pair_Float {
+			return Reg{class = .Pair_Float, f = transmute(f64)lo, f2 = transmute(f64)hi}, true
+		}
+		return Reg{class = .Pair_Int, i = lo, i2 = hi}, true
 	}
 	size := types.size_of(tt, type_id)
 	if k == .F32 {
@@ -578,9 +796,25 @@ interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool 
 	tt := it.m.tt
 	k := types.kind_of(tt, type_id)
 	cls := value_class(tt, type_id)
-	if cls == .Pair_Int || cls == .Pair_Float || cls == .Mem {
-		interp_error(it, "store of unsupported type class")
+	if cls == .Mem {
+		interp_error(it, "store of an aggregate value")
 		return false
+	}
+	if cls == .Pair_Int || cls == .Pair_Float {
+		lo := r.i
+		hi := r.i2
+		if cls == .Pair_Float {
+			lo = transmute(u64)r.f
+			hi = transmute(u64)r.f2
+		}
+		if types.info_of(tt, type_id).endian == 2 {
+			lo = byte_swap(lo, 8)
+			hi = byte_swap(hi, 8)
+		}
+		if !mem_write_int(it, addr, 8, lo) {
+			return false
+		}
+		return mem_write_int(it, addr + 8, 8, hi)
 	}
 	size := types.size_of(tt, type_id)
 	if k == .F32 {
