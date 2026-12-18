@@ -1,11 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.41 complete (the Token chain is now attributed: parse_asm_operand
-and ast_asm_register_group are both SSA-emitted, new_node is direct; the bad
-stack words must come from parse_asm_operand's call setup, which is not yet
-inspected - the session's remaining allocator-bug milestones are recommended
-to be parked until a proper linear-vs-spill MIR diff harness exists). Opt-in
-via
+Status: M8.42 complete (the linear-vs-spill MIR diff tooling exists -
+`ODINC_SSA_DUMP_PROC` and `tools/ssa_mir_diff.sh` - and the structural
+skeleton matches for parse_asm_operand, ast_asm_register_group and
+is_integer_negative, so the bug is in locations/values rather than control
+flow or stack offsets). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -556,6 +555,32 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.42 evidence
+
+New tooling: `ODINC_SSA_DUMP_PROC=<substring>` narrows the MIR dumps to one
+procedure (the dump header now names it), and `tools/ssa_mir_diff.sh
+<source> <proc> [flags]` compiles the source under both allocators and diffs
+the *structural skeleton* of the procedure - labels, branch and call targets,
+and every outgoing stack-argument store offset - which must be identical
+between allocators.
+
+Results (compiler source, wider rule where needed):
+
+| procedure | skeleton |
+|---|---|
+| `parse_asm_operand` | identical (592 structural instructions) |
+| `ast_asm_register_group` | identical (2) |
+| `is_integer_negative` | identical (45) |
+
+So the control flow, branch targets and outgoing stack stores agree between
+linear scan and all-spilled allocation for the prime suspects - the bad value
+is in a register/slot *assignment* or an inserted boundary move, not in the
+call setup. Not fixed.
+
+**State kept**: the tooling, the bool cast fixes, the slot-overlap assertion,
+the call-graph debug dump, the narrow call-graph rule and
+`ODINC_PARSE_WORKERS`.
 
 ### M8.41 evidence
 

@@ -86,6 +86,15 @@ ssa_state_destroy :: proc(m: ^Module_Builder) {
 	m.ssa = SSA_State{}
 }
 
+// ssa_dump_proc reports whether procedure `name`'s MIR should be dumped:
+// ODINC_SSA_DUMP_PROC narrows ODINC_SSA_DUMP / ODINC_SSA_DUMP_ALLOC to
+// matching names (a debugging aid for one procedure at a time).
+@(private)
+ssa_dump_proc :: proc(name: string) -> bool {
+	filter := os.get_env("ODINC_SSA_DUMP_PROC", context.temp_allocator)
+	return filter == "" || contains_substring(name, filter)
+}
+
 // ssa_function lowers procedure `index` and applies the fixed IR pass pipeline
 // (mem2reg + simplification) exactly once. The pipeline is skipped with
 // -ssa-passes:off, which keeps the pre-pass IR available as a reference mode.
@@ -329,8 +338,8 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	}
 	assert(layout.uses_multi_out == has_multi, "ssa: hidden result pointer mismatch")
 
-	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
-		m_function_dump(&mir, "pre-alloc")
+	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
+		m_function_dump(&mir, fmt.aprintf("pre-alloc %s", pd.name, allocator = context.temp_allocator))
 	}
 	if m.ssa.verify_alloc {
 		// Name the procedure before the verifier can abort: a panic message
@@ -339,8 +348,8 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	}
 	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc, m.ssa.verify_alloc)
 	defer m_alloc_destroy(&alloc)
-	if env := os.get_env("ODINC_SSA_DUMP_ALLOC", context.temp_allocator); env != "" {
-		m_function_dump(&mir, "post-alloc")
+	if env := os.get_env("ODINC_SSA_DUMP_ALLOC", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
+		m_function_dump(&mir, fmt.aprintf("post-alloc %s", pd.name, allocator = context.temp_allocator))
 	}
 	m.ssa.vregs += alloc.vregs
 	m.ssa.spilled += alloc.spilled
@@ -444,8 +453,8 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		emit_param_moves_linear(m, &mir, &alloc, layout, pd, tt)
 	}
 
-	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
-		m_function_dump(&mir, "post-alloc")
+	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
+		m_function_dump(&mir, fmt.aprintf("post-alloc %s", pd.name, allocator = context.temp_allocator))
 	}
 
 	encode_mir(m, &mir, &alloc)
