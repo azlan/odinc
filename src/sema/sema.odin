@@ -5498,8 +5498,33 @@ write_le_int :: proc(dst: []u8, offset, size: int, value: u64) #no_bounds_check 
 	if offset < 0 || size < 0 || offset + size > len(dst) {
 		return
 	}
-	for i in 0 ..< size {
-		dst[offset + i] = u8(value >> (8 * u32(i)))
+	d := dst[offset:]
+	// Unrolled stores for the common widths: a byte loop costs a shift and
+	// an index step per byte.
+	switch size {
+	case 8:
+		d[0] = u8(value)
+		d[1] = u8(value >> 8)
+		d[2] = u8(value >> 16)
+		d[3] = u8(value >> 24)
+		d[4] = u8(value >> 32)
+		d[5] = u8(value >> 40)
+		d[6] = u8(value >> 48)
+		d[7] = u8(value >> 56)
+	case 4:
+		d[0] = u8(value)
+		d[1] = u8(value >> 8)
+		d[2] = u8(value >> 16)
+		d[3] = u8(value >> 24)
+	case 2:
+		d[0] = u8(value)
+		d[1] = u8(value >> 8)
+	case 1:
+		d[0] = u8(value)
+	case:
+		for i in 0 ..< size {
+			d[i] = u8(value >> (8 * u32(i)))
+		}
 	}
 }
 
