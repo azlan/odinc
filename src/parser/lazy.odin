@@ -98,37 +98,50 @@ lazy_release_all :: proc() {
 	clear(&lazy_files)
 }
 
-// UNSAFE_KINDS carry parse-time side effects outside the body (nested
-// declaration hoisting, branch selection, directive state) or state that the
-// deferred parse could not reproduce.
+// One class per token kind for the deferral safety scan: 0 = irrelevant,
+// 1 = '{', 2 = '}', 3 = unsafe, 4 = identifier. The unsafe kinds carry
+// parse-time side effects outside the body (nested declaration hoisting,
+// branch selection, directive state) or state that the deferred parse could
+// not reproduce.
 @(private)
-UNSAFE_KINDS := bit_set[lexer.Token_Kind]{
-	.Colon_Colon, .Kw_Proc, .Kw_When, .Kw_Struct, .Kw_Enum, .Kw_Union, .Kw_Distinct, .Kw_Using, .Hash, .At,
+UNSAFE_TOKEN_KINDS :: []lexer.Token_Kind{
+	.Colon_Colon, .Kw_Proc, .Kw_When, .Kw_Struct, .Kw_Enum,
+	.Kw_Union, .Kw_Distinct, .Kw_Using, .Hash, .At,
+}
+
+@(private)
+LAZY_CLASS: [lexer.Token_Kind]u8
+
+@(init)
+lazy_class_init :: proc "contextless" () {
+	LAZY_CLASS[lexer.Token_Kind.LBrace] = 1
+	LAZY_CLASS[lexer.Token_Kind.RBrace] = 2
+	LAZY_CLASS[lexer.Token_Kind.Ident] = 4
+	for k in UNSAFE_TOKEN_KINDS {
+		LAZY_CLASS[k] = 3
+	}
 }
 
 // lazy_body_span returns the index of the closing brace matching the opening
 // brace at open_index and whether the body is safe to defer. Braces are
 // balanced in the token stream (braces inside strings and comments belong to
 // those tokens), so a depth count is exact.
-lazy_body_span :: proc(file: ^source.File, tokens: []lexer.Token, open_index: int) -> (close_index: int, safe: bool) {
+lazy_body_span :: proc(file: ^source.File, tokens: []lexer.Token, open_index: int) -> (close_index: int, safe: bool) #no_bounds_check {
 	depth := 0
 	for i in open_index ..< len(tokens) {
 		kind := tokens[i].kind
-		if kind == .LBrace {
+		switch LAZY_CLASS[kind] {
+		case 0:
+		case 1:
 			depth += 1
-			continue
-		}
-		if kind == .RBrace {
+		case 2:
 			depth -= 1
 			if depth == 0 {
 				return i, true
 			}
-			continue
-		}
-		if kind in UNSAFE_KINDS {
+		case 3:
 			return 0, false
-		}
-		if kind == .Ident {
+		case 4:
 			ln := int(tokens[i].end) - int(tokens[i].pos)
 			if ln == 7 || ln == 6 {
 				nm := text_of(file, tokens[i])
