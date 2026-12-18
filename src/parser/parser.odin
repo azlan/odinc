@@ -4704,8 +4704,24 @@ rewrite_type_ref_name :: proc(te: ^ast.Type_Expr, from_name, to_name: string) {
 	if te == nil {
 		return
 	}
-	if te.kind == .Named && te.pkg == "" && len(te.name) == len(from_name) && te.name == from_name {
-		te.name = to_name
+	if te.kind == .Named {
+		if te.pkg == "" && len(te.name) == len(from_name) && te.name == from_name {
+			te.name = to_name
+		}
+		if len(te.array_len_name) == len(from_name) && te.array_len_name == from_name {
+			te.array_len_name = to_name
+		}
+		if len(te.bitset_underlying) == len(from_name) && te.bitset_underlying == from_name {
+			te.bitset_underlying = to_name
+		}
+		for ta in te.type_args {
+			rewrite_type_ref_name(ta, from_name, to_name)
+		}
+		return
+	}
+	if te.kind == .Pointer || te.kind == .Slice || te.kind == .Multi_Pointer {
+		rewrite_type_ref_name(te.elem, from_name, to_name)
+		return
 	}
 	if len(te.array_len_name) == len(from_name) && te.array_len_name == from_name {
 		te.array_len_name = to_name
@@ -4742,7 +4758,20 @@ rewrite_expr_ref_name :: proc(e: ^ast.Expr, from_name, to_name: string) {
 	if e == nil {
 		return
 	}
-	if (e.kind == .Ident || e.kind == .Call || e.kind == .Struct_Literal) && len(e.name) == len(from_name) && e.name == from_name {
+	#partial switch e.kind {
+	case .Ident:
+		if len(e.name) == len(from_name) && e.name == from_name {
+			e.name = to_name
+		}
+		if e.type_expr != nil { rewrite_type_ref_name(e.type_expr, from_name, to_name) }
+		return
+	case .Int_Literal, .Float_Literal, .Char_Literal, .Bool_Literal, .Nil_Literal,
+	     .String_Literal, .Imaginary_Literal, .Implicit_Selector,
+	     .Caller_Location, .Uninitialized:
+		if e.type_expr != nil { rewrite_type_ref_name(e.type_expr, from_name, to_name) }
+		return
+	}
+	if (e.kind == .Call || e.kind == .Struct_Literal) && len(e.name) == len(from_name) && e.name == from_name {
 		e.name = to_name
 	}
 	if e.left != nil { rewrite_expr_ref_name(e.left, from_name, to_name) }
@@ -4755,7 +4784,7 @@ rewrite_expr_ref_name :: proc(e: ^ast.Expr, from_name, to_name: string) {
 	for a in e.key_exprs {
 		rewrite_expr_ref_name(a, from_name, to_name)
 	}
-	rewrite_type_ref_name(e.type_expr, from_name, to_name)
+	if e.type_expr != nil { rewrite_type_ref_name(e.type_expr, from_name, to_name) }
 }
 
 @(private)
