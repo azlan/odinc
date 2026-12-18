@@ -510,9 +510,9 @@ inline_copy_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt, remap: []int, ret_
 			ns.cases[i].bound_type = cs.bound_type
 			ns.cases[i].bound_ref = cs.bound_ref
 			ns.cases[i].has_fallthrough = cs.has_fallthrough
-			if cs.bound_local >= 0 {
-				ns.cases[i].bound_local = remap[cs.bound_local]
-			}
+			// -1 means "this case binds nothing"; leaving the zero value would
+			// claim a binding to local 0.
+			ns.cases[i].bound_local = cs.bound_local >= 0 ? remap[cs.bound_local] : -1
 			if cs.values != nil {
 				ns.cases[i].values = make([]^checked.Expr, len(cs.values))
 				for v, vi in cs.values {

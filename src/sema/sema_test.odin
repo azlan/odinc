@@ -2377,3 +2377,61 @@ main :: proc() -> int {
 		source.file_destroy(&f)
 	}
 }
+
+// The inliner must not leave a switch case's bound_local at its zero value:
+// only cases that really bind a variable may point at a local.
+@(test)
+test_inline_switch_cases_have_no_binding :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+pick :: #force_inline proc(x: int) -> int {
+	switch x {
+	case 1:
+		return 10
+	case:
+		return 20
+	}
+}
+main :: proc() -> int {
+	p := 2
+	q := pick(p)
+	return p * 100 + q
+}`, &diags)
+	defer checked.destroy_program(&program)
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	mi := proc_index(&program, "main")
+	testing.expect(t, mi >= 0)
+	if mi < 0 {
+		return
+	}
+	found := 0
+	check_switch_bindings(t, program.procs[mi].stmts[:], &found)
+	testing.expectf(t, found > 0, "no inlined switch found")
+}
+
+@(private)
+check_switch_bindings :: proc(t: ^testing.T, stmts: []^checked.Stmt, found: ^int) {
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		if s.kind == .Switch {
+			found^ += 1
+			for c in s.cases {
+				testing.expectf(t, c.bound_local < 0, "inlined switch case claims a binding of local %d", c.bound_local)
+			}
+		}
+		check_switch_bindings(t, s.body, found)
+		check_switch_bindings(t, s.else_body, found)
+		for cs in s.cases {
+			check_switch_bindings(t, cs.body, found)
+		}
+	}
+}
