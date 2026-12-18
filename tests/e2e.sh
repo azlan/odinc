@@ -8341,13 +8341,9 @@ main :: proc() {
 		os.exit(1)
 	}
 	_, _, ecx1, _ := intrinsics.x86_cpuid(1, 0)
-	// AES-NI and AVX hardware paths in core call llvm.x86 intrinsics that
-	// odinc does not lower yet; their feature bits are masked off so the
-	// fallback paths stay selected. Update this when they are implemented.
-	if ecx1 & (1 << 25) != 0 {
-		fmt.println("aes reported without a lowered intrinsic")
-		os.exit(2)
-	}
+	// AVX/AVX2 hardware paths in core call llvm.x86 intrinsics that odinc does
+	// not lower yet; their feature bits are masked off so the fallback paths
+	// stay selected. Update this when they are implemented.
 	if ecx1 & (1 << 28) != 0 {
 		fmt.println("avx reported without a lowered intrinsic")
 		os.exit(3)
@@ -8363,6 +8359,59 @@ main :: proc() {
 		os.exit(5)
 	}
 	fmt.println("cpuid_ok")
+}'
+
+# AES-NI / GHASH hardware path (falls back to the portable implementation
+# on CPUs without it); the known-answer vectors must hold either way.
+build_and_run aes_hw_vectors 0 'package main
+
+import "core:crypto/aes"
+import "core:os"
+
+main :: proc() {
+	// FIPS-197 AES-128 and AES-256 ECB vectors.
+	{
+		key := [16]byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}
+		plain := [16]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+		want := [16]byte{0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a}
+		ctx: aes.Context_ECB
+		aes.init_ecb(&ctx, key[:])
+		got: [16]byte
+		aes.encrypt_ecb(&ctx, got[:], plain[:])
+		if got != want { os.exit(1) }
+		back: [16]byte
+		aes.decrypt_ecb(&ctx, back[:], got[:])
+		if back != plain { os.exit(2) }
+	}
+	{
+		key: [32]byte
+		for i in 0 ..< 32 { key[i] = byte(i) }
+		plain := [16]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+		want := [16]byte{0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49, 0x60, 0x89}
+		ctx: aes.Context_ECB
+		aes.init_ecb(&ctx, key[:])
+		got: [16]byte
+		aes.encrypt_ecb(&ctx, got[:], plain[:])
+		if got != want { os.exit(3) }
+	}
+	// AES-GCM (also exercises the GHASH path): NIST GCM test case 2, then a
+	// seal/open round trip.
+	{
+		key := [16]byte{}
+		iv := [12]byte{}
+		plain := [16]byte{}
+		want_ct := [16]byte{0x03, 0x88, 0xda, 0xce, 0x60, 0xb6, 0xa3, 0x92, 0xf3, 0x28, 0xc2, 0xb9, 0x71, 0xb2, 0xfe, 0x78}
+		want_tag := [16]byte{0xab, 0x6e, 0x47, 0xd4, 0x2c, 0xec, 0x13, 0xbd, 0xf5, 0x3a, 0x67, 0xb2, 0x12, 0x57, 0xbd, 0xdf}
+		ctx: aes.Context_GCM
+		aes.init_gcm(&ctx, key[:])
+		ct: [16]byte
+		tag: [16]byte
+		aes.seal_gcm(&ctx, ct[:], tag[:], iv[:], nil, plain[:])
+		if ct != want_ct || tag != want_tag { os.exit(4) }
+		back: [16]byte
+		if !aes.open_gcm(&ctx, back[:], iv[:], nil, ct[:], tag[:]) { os.exit(5) }
+		if back != plain { os.exit(6) }
+	}
 }'
 
 build_and_run crc32_hw_matches_bitwise 0 'package main

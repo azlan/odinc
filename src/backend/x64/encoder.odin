@@ -628,6 +628,53 @@ movhlps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) {
 	emit_sse_rr(e, 0, 0x12, u8(dst), u8(src), false)
 }
 
+// movdqa xmm1, xmm2.
+movdqa_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) {
+	emit_sse_rr(e, 0x66, 0x6F, u8(dst), u8(src), false)
+}
+
+// SSE instruction with an explicit two-byte opcode map (0F 38 / 0F 3A).
+@(private)
+emit_sse_map_rr :: proc(e: ^Emitter, prefix: u8, op_map: u8, opcode: u8, reg, rm: u8) {
+	if prefix != 0 {
+		append(&e.code, prefix)
+	}
+	emit_rex_bits(e, false, (reg & 0x08) != 0, false, (rm & 0x08) != 0)
+	append(&e.code, 0x0F, op_map, opcode, 0xC0 | ((reg & 0x07) << 3) | (rm & 0x07))
+}
+
+// SSE instruction with an explicit opcode map and an imm8 operand.
+@(private)
+emit_sse_map_rr_imm :: proc(e: ^Emitter, prefix: u8, op_map: u8, opcode: u8, reg, rm: u8, imm: u8) {
+	if prefix != 0 {
+		append(&e.code, prefix)
+	}
+	emit_rex_bits(e, false, (reg & 0x08) != 0, false, (rm & 0x08) != 0)
+	append(&e.code, 0x0F, op_map, opcode, 0xC0 | ((reg & 0x07) << 3) | (rm & 0x07), imm)
+}
+
+// AES-NI: the round transform and its last-round variant, inverse forms, and
+// the key schedule helpers.
+aesenc_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0x66, 0x38, 0xDC, u8(dst), u8(src)) }
+aesenclast_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0x66, 0x38, 0xDD, u8(dst), u8(src)) }
+aesdec_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0x66, 0x38, 0xDE, u8(dst), u8(src)) }
+aesdeclast_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0x66, 0x38, 0xDF, u8(dst), u8(src)) }
+aesimc_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0x66, 0x38, 0xDB, u8(dst), u8(src)) }
+aeskeygenassist_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) { emit_sse_map_rr_imm(e, 0x66, 0x3A, 0xDF, u8(dst), u8(src), imm) }
+
+// SSSE3 byte shuffle (PSHUFB).
+pshufb_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0x66, 0x38, 0x00, u8(dst), u8(src)) }
+
+// SHA-NI: one message-schedule or two-round SHA-1/SHA-256 step. SHA256RNDS2
+// takes its message/constant operand implicitly in XMM0.
+sha1nexte_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0, 0x38, 0xC8, u8(dst), u8(src)) }
+sha1msg1_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0, 0x38, 0xC9, u8(dst), u8(src)) }
+sha1msg2_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0, 0x38, 0xCA, u8(dst), u8(src)) }
+sha1rnds4_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) { emit_sse_map_rr_imm(e, 0, 0x3A, 0xCC, u8(dst), u8(src), imm) }
+sha256rnds2_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0, 0x38, 0xCB, u8(dst), u8(src)) }
+sha256msg1_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0, 0x38, 0xCC, u8(dst), u8(src)) }
+sha256msg2_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_map_rr(e, 0, 0x38, 0xCD, u8(dst), u8(src)) }
+
 // crc32 r32/r64, r/m8|16|32|64 (SSE4.2, CRC32C polynomial). The operand size
 // of `src` selects the instruction form; `dst` is always the accumulator.
 crc32_reg_reg :: proc(e: ^Emitter, dst, src: Reg, src_size: int) {

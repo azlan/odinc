@@ -12,7 +12,8 @@ package x64
 //
 // The CPUID instruction itself always runs; only unsupported feature bits
 // are zeroed. Add a feature here when its intrinsics are not lowered, and
-// remove it once they are (pclmulqdq is lowered, so leaf 1 ECX bit 1 stays).
+// remove it once they are (pclmulqdq and AES-NI are lowered, so leaf 1 ECX
+// bits 1 and 25 stay).
 
 import checked "../../checked"
 
@@ -27,11 +28,12 @@ Cpu_Feature_Clear :: struct {
 
 @(private)
 CPU_FEATURE_CLEARS :: []Cpu_Feature_Clear {
-	// leaf 1 ECX: fma, aes, avx, f16c, rdrand
-	{leaf = 1, reg = .RCX, mask = (1 << 12) | (1 << 25) | (1 << 28) | (1 << 29) | (1 << 30)},
+	// leaf 1 ECX: fma, avx, f16c, rdrand
+	{leaf = 1, reg = .RCX, mask = (1 << 12) | (1 << 28) | (1 << 29) | (1 << 30)},
 	// leaf 7 subleaf 0 EBX: bmi1, avx2, bmi2, avx512f, avx512dq, rdseed, adx,
 	// avx512ifma, avx512pf, avx512er, avx512cd, sha, avx512bw, avx512vl
-	{leaf = 7, subleaf = 0, has_subleaf = true, reg = .RBX, mask = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30) | (1 << 31)},
+	// (SHA-NI is lowered but has no runtime verification on this machine yet)
+	{leaf = 7, subleaf = 0, has_subleaf = true, reg = .RBX, mask = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30) | (1 << 31)},
 	// leaf 7 subleaf 0 ECX: avx512vbmi, avx512vbmi2, vaes, vpclmulqdq,
 	// avx512vnni, avx512bitalg, avx512vpopcntdq
 	{leaf = 7, subleaf = 0, has_subleaf = true, reg = .RCX, mask = (1 << 1) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 14)},
@@ -72,6 +74,23 @@ Lowered_Intrinsic :: enum {
 	Crc32_32_16,
 	Crc32_32_32,
 	Crc32_64_64,
+	// AES-NI.
+	Aesenc,
+	Aesenclast,
+	Aesdec,
+	Aesdeclast,
+	Aesimc,
+	Aeskeygenassist,
+	// SHA-NI.
+	Sha1rnds4,
+	Sha1nexte,
+	Sha1msg1,
+	Sha1msg2,
+	Sha256rnds2,
+	Sha256msg1,
+	Sha256msg2,
+	// SSSE3.
+	Pshufb,
 }
 
 @(private)
@@ -82,6 +101,20 @@ lowered_intrinsic :: proc(link_name: string) -> Lowered_Intrinsic {
 	case "llvm.x86.sse42.crc32.32.16": return .Crc32_32_16
 	case "llvm.x86.sse42.crc32.32.32": return .Crc32_32_32
 	case "llvm.x86.sse42.crc32.64.64": return .Crc32_64_64
+	case "llvm.x86.aesni.aesenc":          return .Aesenc
+	case "llvm.x86.aesni.aesenclast":      return .Aesenclast
+	case "llvm.x86.aesni.aesdec":          return .Aesdec
+	case "llvm.x86.aesni.aesdeclast":      return .Aesdeclast
+	case "llvm.x86.aesni.aesimc":          return .Aesimc
+	case "llvm.x86.aesni.aeskeygenassist": return .Aeskeygenassist
+	case "llvm.x86.sha1rnds4":             return .Sha1rnds4
+	case "llvm.x86.sha1nexte":             return .Sha1nexte
+	case "llvm.x86.sha1msg1":              return .Sha1msg1
+	case "llvm.x86.sha1msg2":              return .Sha1msg2
+	case "llvm.x86.sha256rnds2":           return .Sha256rnds2
+	case "llvm.x86.sha256msg1":            return .Sha256msg1
+	case "llvm.x86.sha256msg2":            return .Sha256msg2
+	case "llvm.x86.ssse3.pshuf.b.128":     return .Pshufb
 	}
 	return .None
 }
@@ -124,9 +157,114 @@ emit_lowered_intrinsic :: proc(p: ^Proc_Builder, call: ^checked.Expr, link_name:
 	case .Crc32_64_64:
 		emit_crc32(p, stage_offsets, 8)
 		return true
+	case .Aesenc, .Aesenclast, .Aesdec, .Aesdeclast, .Pshufb,
+	     .Sha1nexte, .Sha1msg1, .Sha1msg2, .Sha256msg1, .Sha256msg2:
+		emit_sse_binop(p, stage_offsets, lowered_intrinsic(link_name))
+		return true
+	case .Aesimc:
+		emit_aesimc(p, stage_offsets)
+		return true
+	case .Aeskeygenassist:
+		emit_aeskeygenassist(p, call, stage_offsets)
+		return true
+	case .Sha1rnds4:
+		emit_sha1rnds4(p, call, stage_offsets)
+		return true
+	case .Sha256rnds2:
+		emit_sha256rnds2(p, stage_offsets)
+		return true
 	case .None:
 	}
 	return false
+}
+
+// Two-operand 128-bit SIMD intrinsic: the result is left in xmm0 with its high
+// half copied to xmm1, matching the aggregate return path.
+@(private)
+emit_sse_binop :: proc(p: ^Proc_Builder, stage_offsets: []int, kind: Lowered_Intrinsic) {
+	e := &p.m.e
+	movups_xmm_m128(e, .XMM0, .RBP, -i32(stage_offsets[0]))
+	movups_xmm_m128(e, .XMM1, .RBP, -i32(stage_offsets[1]))
+	#partial switch kind {
+	case .Aesenc:     aesenc_xmm_xmm(e, .XMM0, .XMM1)
+	case .Aesenclast: aesenclast_xmm_xmm(e, .XMM0, .XMM1)
+	case .Aesdec:     aesdec_xmm_xmm(e, .XMM0, .XMM1)
+	case .Aesdeclast: aesdeclast_xmm_xmm(e, .XMM0, .XMM1)
+	case .Pshufb:     pshufb_xmm_xmm(e, .XMM0, .XMM1)
+	case .Sha1nexte:  sha1nexte_xmm_xmm(e, .XMM0, .XMM1)
+	case .Sha1msg1:   sha1msg1_xmm_xmm(e, .XMM0, .XMM1)
+	case .Sha1msg2:   sha1msg2_xmm_xmm(e, .XMM0, .XMM1)
+	case .Sha256msg1: sha256msg1_xmm_xmm(e, .XMM0, .XMM1)
+	case .Sha256msg2: sha256msg2_xmm_xmm(e, .XMM0, .XMM1)
+	case:             unreachable()
+	}
+	movhlps_xmm_xmm(e, .XMM1, .XMM0)
+}
+
+@(private)
+emit_aesimc :: proc(p: ^Proc_Builder, stage_offsets: []int) {
+	e := &p.m.e
+	movups_xmm_m128(e, .XMM0, .RBP, -i32(stage_offsets[0]))
+	aesimc_xmm_xmm(e, .XMM0, .XMM0)
+	movhlps_xmm_xmm(e, .XMM1, .XMM0)
+}
+
+@(private)
+emit_aeskeygenassist :: proc(p: ^Proc_Builder, call: ^checked.Expr, stage_offsets: []int) {
+	e := &p.m.e
+	movups_xmm_m128(e, .XMM0, .RBP, -i32(stage_offsets[0]))
+	// The imm8 selects which key word is broadcast and mixes in RCON; the
+	// stdlib always passes a constant ($IMM8), and 256 instruction sites
+	// would not pay for a runtime dispatch.
+	if imm, ok := int_const_value(call.args[1]); ok {
+		aeskeygenassist_xmm_xmm(e, .XMM0, .XMM0, u8(imm))
+	} else {
+		ud2(e)
+	}
+	movhlps_xmm_xmm(e, .XMM1, .XMM0)
+}
+
+// sha1rnds4 xmm0, xmm1, func: four instruction sites cover the two-bit func.
+@(private)
+emit_sha1rnds4 :: proc(p: ^Proc_Builder, call: ^checked.Expr, stage_offsets: []int) {
+	e := &p.m.e
+	movups_xmm_m128(e, .XMM0, .RBP, -i32(stage_offsets[0]))
+	movups_xmm_m128(e, .XMM1, .RBP, -i32(stage_offsets[1]))
+	if imm, ok := int_const_value(call.args[2]); ok {
+		sha1rnds4_xmm_xmm(e, .XMM0, .XMM1, u8(imm) & 0x3)
+	} else {
+		mov_r64_m64(e, .RCX, .RBP, -i32(stage_offsets[2]))
+		and_r64_imm32(e, .RCX, 0x3)
+		labels: [4]int
+		for i in 0 ..< 4 {
+			labels[i] = new_label(p)
+			cmp_r64_imm32(e, .RCX, u32(i))
+			emit_jcc(p, .E, labels[i])
+		}
+		done := new_label(p)
+		sha1rnds4_xmm_xmm(e, .XMM0, .XMM1, 3)
+		emit_jmp(p, done)
+		for i in 0 ..< 4 {
+			bind_label(p, labels[i])
+			sha1rnds4_xmm_xmm(e, .XMM0, .XMM1, u8(i))
+			emit_jmp(p, done)
+		}
+		bind_label(p, done)
+	}
+	movhlps_xmm_xmm(e, .XMM1, .XMM0)
+}
+
+// sha256rnds2 xmm1, xmm2 reads its message/constant operand implicitly from
+// xmm0: a = xmm1, b = xmm2, k = xmm0; the result is in xmm1.
+@(private)
+emit_sha256rnds2 :: proc(p: ^Proc_Builder, stage_offsets: []int) {
+	e := &p.m.e
+	movups_xmm_m128(e, .XMM1, .RBP, -i32(stage_offsets[0]))
+	movups_xmm_m128(e, .XMM2, .RBP, -i32(stage_offsets[1]))
+	movups_xmm_m128(e, .XMM0, .RBP, -i32(stage_offsets[2]))
+	sha256rnds2_xmm_xmm(e, .XMM1, .XMM2)
+	movdqa_xmm_xmm(e, .XMM0, .XMM1)
+	movhlps_xmm_xmm(e, .XMM1, .XMM0)
 }
 
 // pclmulqdq: carry-less multiply of two 64-bit halves selected by imm8 bit 0
