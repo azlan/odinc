@@ -919,6 +919,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return load(&l.b, addr, e.type)
 
+	case .Slice_Expr:
+		return lower_slice_expr(l, e)
+
 	case .Field:
 		addr := lower_addr(l, e)
 		if l.failed {
@@ -964,6 +967,66 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_failf(l, "unsupported expression: %s", e.kind)
 		return INVALID_VALUE
 	}
+}
+
+// lower_slice_expr lowers `s[lo:hi]` for string and slice values: bounds check
+// lo <= hi <= len (unsigned, so negative bounds trap), then
+// {data + lo*stride, hi - lo}.
+@(private)
+lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base_ty := e.left.type
+	for types.is_distinct(l.tt, base_ty) {
+		base_ty = types.elem_of(l.tt, base_ty)
+	}
+	base_kind := types.kind_of(l.tt, base_ty)
+	if base_kind != .String && base_kind != .Slice {
+		lower_failf(l, "slice of unsupported type")
+		return INVALID_VALUE
+	}
+	base := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	length := pair_hi(&l.b, types.INT, base)
+	low := const_int(&l.b, types.INT, 0)
+	if e.low != nil {
+		low = lower_expr(l, e.low)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		low = convert_value(l, low, e.low.type, types.INT)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	high := length
+	if e.high != nil {
+		high = lower_expr(l, e.high)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		high = convert_value(l, high, e.high.type, types.INT)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	low_ok := icmp(&l.b, .Ule, types.BOOL, low, high)
+	high_ok := icmp(&l.b, .Ule, types.BOOL, high, length)
+	ok := binary(&l.b, .And, types.BOOL, low_ok, high_ok)
+	ok_block := create_block(&l.b)
+	trap_block := create_block(&l.b)
+	cond_br(&l.b, ok, ok_block, trap_block)
+	switch_block(&l.b, trap_block)
+	trap(&l.b, .Bounds)
+	switch_block(&l.b, ok_block)
+	l.terminated = false
+	elem := types.elem_of(l.tt, base_ty)
+	ptr_type := types.add_pointer(l.tt, elem)
+	data := pair_lo(&l.b, ptr_type, base)
+	stride := types.size_of(l.tt, elem)
+	new_data := elem_ptr(&l.b, data, low, stride, 0, ptr_type)
+	new_len := binary(&l.b, .Sub, types.INT, high, low)
+	return make_pair(&l.b, e.type, new_data, new_len)
 }
 
 // lower_pair_index_addr indexes a 2-word value (string/slice): an unsigned
