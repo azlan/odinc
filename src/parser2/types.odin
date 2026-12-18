@@ -1184,6 +1184,18 @@ parse_field_prefixes :: proc(p: ^Parser, allowed_flags: Field_Flags) -> Field_Fl
 		}
 	}
 
+	// Overwhelmingly common: no prefixes at all, so skip the table walk that
+	// would only test zero counts.
+	any_prefixes := false
+	for count in counts {
+		if count > 0 {
+			any_prefixes = true
+			break
+		}
+	}
+	if !any_prefixes {
+		return {}
+	}
 	field_flags: Field_Flags
 	for m, i in FIELD_PREFIXES {
 		count := counts[i]
@@ -1206,6 +1218,9 @@ parse_field_prefixes :: proc(p: ^Parser, allowed_flags: Field_Flags) -> Field_Fl
 // list (official check_field_prefixes).
 check_field_prefixes :: proc(p: ^Parser, name_count: int, allowed_flags: Field_Flags, set_flags: Field_Flags) -> Field_Flags {
 	flags := set_flags
+	if card(flags) == 0 {
+		return flags
+	}
 	for m in FIELD_PREFIXES {
 		if m.flag not_in flags {
 			continue
