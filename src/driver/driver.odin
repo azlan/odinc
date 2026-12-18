@@ -983,6 +983,14 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 
 
+	// Reachability seeds from the stored emission records: a pruned body graph
+	// cannot be walked, but its records name what it reaches.
+	extra_reach: []string
+	if has_skips && pkg_cache_ptr != nil {
+		extra_reach = x64.pkg_emit_collect_reach(&pkg_cache)
+		defer delete(extra_reach)
+	}
+
 	if test_mode {
 		test_names := make([dynamic]string)
 		defer delete(test_names)
@@ -1026,9 +1034,9 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	program: checked.Program
 	checked_ok: bool
 	if cache_on && inc_state != nil {
-		program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on, iface_ptr)
+		program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on, iface_ptr, extra_reach)
 	} else {
-		program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, pkg_emit_on)
+		program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, pkg_emit_on, extra_reach)
 	}
 	if show_timings {
 		fmt.eprintfln("timings: sema %.1f ms", time.duration_milliseconds(time.tick_diff(t_sema0, time.tick_now())))

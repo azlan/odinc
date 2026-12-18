@@ -31657,17 +31657,17 @@ append_global_init_targets :: proc(program: ^checked.Program, pending: ^[dynamic
 	return ok
 }
 
-check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces, capture_insts)
+check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces, capture_insts, extra_reach)
 }
 
-check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session, capture_insts: bool = false, interfaces: ^Package_Interfaces = nil) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts)
+check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session, capture_insts: bool = false, interfaces: ^Package_Interfaces = nil, extra_reach: []string = nil) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts, extra_reach)
 }
 
 @(private)
 
-check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false) -> (program: checked.Program, ok: bool) #no_bounds_check {
+check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false, extra_reach: []string = nil) -> (program: checked.Program, ok: bool) #no_bounds_check {
 	saved_active_file := active_ast_file
 	active_ast_file = file
 	defer active_ast_file = saved_active_file
@@ -34161,6 +34161,23 @@ types.add_alias(&program.types, cd.name, tid)
 		"map_erase_dynamic",
 		"map_clear_dynamic",
 		"map_reserve_dynamic",
+	}
+	// Extra reachability seeds from outside the AST (the driver passes the
+	// callees of replayed procedures: a pruned body graph cannot be walked,
+	// but its stored records name what it reaches).
+	if len(extra_reach) > 0 {
+		wanted := make(map[string]bool, len(extra_reach))
+		defer delete(wanted)
+		for n in extra_reach {
+			wanted[n] = true
+		}
+		for &apd_x, i_x in file.procs {
+			if !wanted[apd_x.name] || reach.needed[i_x] {
+				continue
+			}
+			reach.needed[i_x] = true
+			append_fast(&reach.queue, i_x)
+		}
 	}
 	for i_root in 0 ..< len(file.procs) {
 		apd_r := &file.procs[i_root]

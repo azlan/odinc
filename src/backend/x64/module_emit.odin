@@ -19025,6 +19025,39 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 	return reach, reach_g
 }
 
+// pkg_prepare_replayed_helpers materializes the shared helpers of every
+// reachable procedure that will be replayed, before any record is resolved.
+// A record can reference a generated global (a map cell reciprocal table, for
+// example) that another record's helper emission created; ensuring them all up
+// front makes those globals exist regardless of replay order.
+@(private)
+pkg_prepare_replayed_helpers :: proc(m: ^Module_Builder, c: ^Pkg_Emit_Cache) {
+	for i in 0 ..< len(m.program.procs) {
+		if !m.reachable[i] {
+			continue
+		}
+		_, rec := pkg_record_of(c, m.program, i)
+		if rec == nil {
+			continue
+		}
+		for fix in rec.map_info {
+			if tid, ok := pkg_lookup_type(c, m.program, fix.key); ok {
+				ensure_map_info(m, tid)
+			}
+		}
+		for fix in rec.map_cell {
+			if tid, ok := pkg_lookup_type(c, m.program, fix.key); ok {
+				ensure_map_cell_info(m, tid)
+			}
+		}
+		for fix in rec.hasher {
+			if tid, ok := pkg_lookup_type(c, m.program, fix.key); ok {
+				ensure_type_hasher(m, tid)
+			}
+		}
+	}
+}
+
 // pkg_identity_lookup resolves a stored call target to a procedure index.
 @(private)
 pkg_identity_lookup :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, fix: Pkg_Call) -> (int, bool) {
@@ -19493,6 +19526,9 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		capture.entry = emit_range(entry_start, len(m.e.code), entry_lens, emit_lens(m))
 	}
 
+	if pkg_cache != nil && pkg_cache.pruned != nil {
+		pkg_prepare_replayed_helpers(m, pkg_cache)
+	}
 	for i in 0 ..< proc_count {
 		if !m.reachable[i] {
 			continue

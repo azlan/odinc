@@ -864,6 +864,41 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 	return true
 }
 
+// pkg_emit_collect_reach returns every plain (non-specialization) procedure
+// name referenced by the stored records. The checker uses it as extra
+// reachability seeds before body materialization: a pruned body graph cannot
+// be walked, but its records name what it reaches. Strings alias the entry
+// buffers, which the cache owns.
+pkg_emit_collect_reach :: proc(c: ^Pkg_Emit_Cache) -> []string {
+	if c == nil || len(c.keys) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, 64)
+	defer delete(seen)
+	out := make([dynamic]string, 0, 64)
+	for p in 1 ..< len(c.keys) {
+		e := pkg_entry_load(c, p)
+		if e == nil {
+			continue
+		}
+		for &rec in e.records {
+			for fix in rec.call_fixups {
+				if !fix.inst && !seen[fix.callee] {
+					seen[fix.callee] = true
+					append(&out, fix.callee)
+				}
+			}
+			for fix in rec.proc_value_fixups {
+				if !fix.inst && !seen[fix.callee] {
+					seen[fix.callee] = true
+					append(&out, fix.callee)
+				}
+			}
+		}
+	}
+	return out[:]
+}
+
 // pkg_lookup_proc finds a procedure by name (first occurrence wins), without
 // requiring it to be reachable; pkg_resolve_proc adds the reachability check.
 @(private)
