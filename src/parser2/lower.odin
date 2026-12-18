@@ -1078,11 +1078,11 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		}
 		if len(declared) > 0 {
 			sd.poly_names = declared[:]
-			constraints := make([dynamic]string, 0, len(declared))
-			defaults := make([dynamic]^ast.Expr, 0, len(declared))
-			poly_param_constraints(l, v.a, &constraints, &defaults)
-			sd.poly_constraints = constraints[:]
-			sd.poly_defaults = defaults[:]
+			constraints := arena_slice(string, l, len(declared))
+			defaults := arena_slice(^ast.Expr, l, len(declared))
+			poly_param_constraints(l, v.a, constraints, defaults)
+			sd.poly_constraints = constraints
+			sd.poly_defaults = defaults
 		}
 		if emit {
 			append(&l.structs, sd)
@@ -1096,7 +1096,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			private_file = take_private(l),
 			underlying = lower_type(l, v.a),
 		}
-		fields := make([dynamic]ast.Enum_Field, 0, len(v.list))
+		fields := make([]ast.Enum_Field, len(v.list))
+		fi := 0
 		for m in v.list {
 			if m == nil || m.kind != .Enum_Field_Value {
 				continue
@@ -1109,9 +1110,10 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			if m.b != nil {
 				ef.value = lower_expr_heaproot(l, m.b)
 			}
-			append(&fields, ef)
+			fields[fi] = ef
+			fi += 1
 		}
-		ed.fields = fields[:]
+		ed.fields = fields[:fi]
 		if emit {
 			append(&l.enums, ed)
 		}
@@ -1130,12 +1132,13 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		for pn in declared_u {
 			append(&l.helper.poly_scope, pn)
 		}
-		variants := make([dynamic]^ast.Type_Expr, 0, len(v.list))
+		variants := arena_slice(^ast.Type_Expr, l, len(v.list))
+		vi := 0
 		for tv in v.list {
-			append_variant(l, &variants, tv)
+			append_variant(l, variants, &vi, tv)
 		}
 		resize(&l.helper.poly_scope, saved_pu)
-		ud.variants = variants[:]
+		ud.variants = variants[:vi]
 		for tv in ud.variants {
 			parser.lower_fixup_bare_poly_te(tv, declared_u[:])
 		}
@@ -1271,23 +1274,29 @@ lower_simd_decl_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node) -> (sd:
 	return sd, true
 }
 
-append_variant :: proc(l: ^Lower, list: ^[dynamic]^ast.Type_Expr, n: ^Node) {
+// append_variant appends one lowered variant into an arena buffer: each
+// source node yields at most one variant, so callers allocate len(list)
+// slots and pass the fill index. Union variant lists (top-level and
+// anonymous) are never freed individually by ast.destroy_file, so the
+// arena is safe here (see lower_arena.odin).
+append_variant :: proc(l: ^Lower, out: []^ast.Type_Expr, idx: ^int, n: ^Node) {
 	// A `Type when Cond else Other` union variant is selected at parse time by
 	// the production parser; parser2 keeps it as a Ternary_When_Expr.
 	if n != nil && n.kind == .Ternary_When_Expr {
 		cond := lower_expr(l, n.a)
 		if parser.lower_when_safe(&l.helper, cond) {
 			if parser.lower_when_value(&l.helper, cond) {
-				append_variant(l, list, n.b)
+				append_variant(l, out, idx, n.b)
 			} else {
-				append_variant(l, list, n.c)
+				append_variant(l, out, idx, n.c)
 			}
 			return
 		}
 	}
 	te := lower_type(l, n)
 	if te != nil {
-		append(list, te)
+		out[idx^] = te
+		idx^ += 1
 	}
 }
 
@@ -1322,10 +1331,11 @@ poly_param_names :: proc(l: ^Lower, n: ^Node, bare_ok := false) -> [dynamic]stri
 // and default expression of every parameter in a polymorphic Field_List, in
 // the same order as poly_param_names. The production parser records these on
 // the declaration; sema uses them to tell value parameters from type ones.
-poly_param_constraints :: proc(l: ^Lower, n: ^Node, constraints: ^[dynamic]string, defaults: ^[dynamic]^ast.Expr) {
+poly_param_constraints :: proc(l: ^Lower, n: ^Node, constraints: []string, defaults: []^ast.Expr) -> int {
 	if n == nil || n.kind != .Field_List {
-		return
+		return 0
 	}
+	ci := 0
 	for f in n.list {
 		if f == nil || f.kind != .Field {
 			continue
@@ -1348,14 +1358,16 @@ poly_param_constraints :: proc(l: ^Lower, n: ^Node, constraints: ^[dynamic]strin
 					constraint = "typeid"
 				}
 			}
-			append(constraints, constraint)
+			constraints[ci] = constraint
 			def: ^ast.Expr = nil
 			if f.b != nil {
 				def = lower_expr(l, f.b)
 			}
-			append(defaults, def)
+			defaults[ci] = def
+			ci += 1
 		}
 	}
+	return ci
 }
 
 collect_struct_poly_names :: proc(l: ^Lower, sd: ^ast.Struct_Decl) {

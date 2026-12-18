@@ -165,16 +165,18 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		te.kind = .Anonymous_Union
 		te.union_no_nil = n.tags & 1 != 0
 		te.union_shared_nil = n.tags & 2 != 0
-		variants := make([dynamic]^ast.Type_Expr, 0, len(n.list))
+		variants := arena_slice(^ast.Type_Expr, l, len(n.list))
+		vi := 0
 		for v in n.list {
-			append_variant(l, &variants, v)
+			append_variant(l, variants, &vi, v)
 		}
-		te.anon_variants = variants[:]
+		te.anon_variants = variants[:vi]
 
 	case .Enum_Type:
 		te.kind = .Anonymous_Enum
 		te.elem = lower_type(l, n.a)
-		members := make([dynamic]ast.Enum_Field, 0, len(n.list))
+		members := arena_slice(ast.Enum_Field, l, len(n.list))
+		mi := 0
 		for m in n.list {
 			if m == nil || m.kind != .Enum_Field_Value {
 				continue
@@ -187,9 +189,10 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			if m.b != nil {
 				ef.value = lower_expr(l, m.b)
 			}
-			append(&members, ef)
+			members[mi] = ef
+			mi += 1
 		}
-		te.anon_members = members[:]
+		te.anon_members = members[:mi]
 
 	case .Bit_Set_Type:
 		te.kind = .Bit_Set
@@ -242,7 +245,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			te.proc_returns = returns
 		}
 		if n.diverging {
-			te.proc_returns = make([]ast.Param, 1)
+			te.proc_returns = arena_slice(ast.Param, l, 1)
 			never := new_type_node(l)
 			never.kind = .Named
 			never.name = "never"
@@ -318,12 +321,14 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			}
 		}
 		if len(n.list) > 0 {
-			args := make([dynamic]^ast.Type_Expr, 0, len(n.list))
+			args := arena_slice(^ast.Type_Expr, l, len(n.list))
+			argc := 0
 			for a in n.list {
 				if is_type_shaped(a) {
 					arg := lower_type(l, a)
 					if arg != nil {
-						append(&args, arg)
+						args[argc] = arg
+						argc += 1
 					}
 				} else {
 					// Value argument (e.g. `Fixed(i8, 8)`): Expr_Arg.
@@ -331,10 +336,11 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 					arg.kind = .Expr_Arg
 					arg.pos = int(a.begin)
 					arg.const_expr = lower_expr(l, a)
-					append(&args, arg)
+					args[argc] = arg
+					argc += 1
 				}
 			}
-			te.type_args = args[:]
+			te.type_args = args[:argc]
 		}
 
 	case .Distinct_Type:

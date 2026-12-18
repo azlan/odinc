@@ -1,7 +1,7 @@
 // EXPERIMENTAL: slice arena for lowering allocations.
 //
 // Lowering allocates tens of thousands of exact-size slices per MB of
-// source (call arguments, statement lists, parameter lists, ...). Each
+// source (call arguments, statement lists, type arguments, ...). Each
 // make([dynamic]T, 0, cap) or make([]T, n) is an allocator call plus
 // zeroing of the capacity.  This arena carves those slices out of large
 // blocks with a bump pointer instead: no per-slice allocator call and no

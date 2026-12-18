@@ -108,7 +108,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		parser.lower_fixup_bare_poly_params(pd.params, pd.returns, pd.return_type, l.helper.poly_scope[:])
 	}
 
-	pd.enclosing_poly_names = make([]string, len(l.helper.poly_scope))
+	pd.enclosing_poly_names = arena_slice(string, l, len(l.helper.poly_scope))
 	copy(pd.enclosing_poly_names, l.helper.poly_scope[:])
 
 	pd.where_expr = lower_where_clauses(l, n.list2)
@@ -314,9 +314,10 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 			}
 		}
 	}
-	ins := make([dynamic]ast.Asm_Map, 0, 4)
-	outs := make([dynamic]ast.Asm_Map, 0, 4)
-	clobbers := make([dynamic]string, 0, 4)
+	ins := arena_slice(ast.Asm_Map, l, len(v.list))
+	outs := arena_slice(ast.Asm_Map, l, len(v.list))
+	clobbers := arena_slice(string, l, len(v.list2))
+	ni, no, nc := 0, 0, 0
 	for spec in v.list {
 		if spec == nil || spec.kind != .Asm_Spec || spec.a == nil {
 			continue
@@ -335,11 +336,14 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 			}
 		}
 		if tied != "" {
-			append(&ins, ast.Asm_Map{name = sname, reg = reg, pair = tied})
-			append(&outs, ast.Asm_Map{name = tied, reg = reg, pair = sname})
+			ins[ni] = ast.Asm_Map{name = sname, reg = reg, pair = tied}
+			ni += 1
+			outs[no] = ast.Asm_Map{name = tied, reg = reg, pair = sname}
+			no += 1
 		} else if spec.c != nil {
 			// Scratch declaration or register view: `[s: u64]`, `[sd: u32 = s]`.
-			append(&ins, ast.Asm_Map{name = sname, reg = reg, is_scratch = true})
+			ins[ni] = ast.Asm_Map{name = sname, reg = reg, is_scratch = true}
+			ni += 1
 		} else if reg != "" {
 			is_result := false
 			for r in pd.returns {
@@ -349,9 +353,11 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 				}
 			}
 			if is_result {
-				append(&outs, ast.Asm_Map{name = sname, reg = reg})
+				outs[no] = ast.Asm_Map{name = sname, reg = reg}
+				no += 1
 			} else {
-				append(&ins, ast.Asm_Map{name = sname, reg = reg})
+				ins[ni] = ast.Asm_Map{name = sname, reg = reg}
+				ni += 1
 			}
 		}
 	}
@@ -363,14 +369,15 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 			continue
 		}
 		if spec.a.kind == .Asm_Register {
-			append(&clobbers, fmt.aprintf("%%%s", spec.a.text))
+			clobbers[nc] = fmt.aprintf("%%%s", spec.a.text)
 		} else {
-			append(&clobbers, spec.a.text)
+			clobbers[nc] = spec.a.text
 		}
+		nc += 1
 	}
-	pd.asm_ins = ins[:]
-	pd.asm_outs = outs[:]
-	pd.asm_clobbers = clobbers[:]
+	pd.asm_ins = ins[:ni]
+	pd.asm_outs = outs[:no]
+	pd.asm_clobbers = clobbers[:nc]
 	pd.asm_body = v.text
 	pd.end_pos = int(v.end)
 	return pd
@@ -622,11 +629,11 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		if len(declared_s) > 0 {
 			sd.poly_names = declared_s[:]
-			constraints_s := make([dynamic]string, 0, len(declared_s))
-			defaults_s := make([dynamic]^ast.Expr, 0, len(declared_s))
-			poly_param_constraints(l, v.a, &constraints_s, &defaults_s)
-			sd.poly_constraints = constraints_s[:]
-			sd.poly_defaults = defaults_s[:]
+			constraints_s := arena_slice(string, l, len(declared_s))
+			defaults_s := arena_slice(^ast.Expr, l, len(declared_s))
+			poly_param_constraints(l, v.a, constraints_s, defaults_s)
+			sd.poly_constraints = constraints_s
+			sd.poly_defaults = defaults_s
 		}
 		collect_struct_poly_names(l, &sd)
 		if len(sd.poly_names) > 0 {
@@ -644,7 +651,8 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			private_file = take_private(l),
 			underlying = lower_type(l, v.a),
 		}
-		fields := make([dynamic]ast.Enum_Field, 0, len(v.list))
+		fields := make([]ast.Enum_Field, len(v.list))
+		fi := 0
 		for m in v.list {
 			if m == nil || m.kind != .Enum_Field_Value {
 				continue
@@ -657,9 +665,10 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			if m.b != nil {
 				ef.value = lower_expr_heaproot(l, m.b)
 			}
-			append(&fields, ef)
+			fields[fi] = ef
+			fi += 1
 		}
-		ed.fields = fields[:]
+		ed.fields = fields[:fi]
 		idx := len(l.helper.nested_enums)
 		append(&l.helper.nested_enums, ed)
 		return marker(l, int(name_node.begin), 3, idx, 1)
@@ -678,12 +687,13 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		for pn in declared_u {
 			append(&l.helper.poly_scope, pn)
 		}
-		variants := make([dynamic]^ast.Type_Expr, 0, len(v.list))
+		variants := arena_slice(^ast.Type_Expr, l, len(v.list))
+		vi := 0
 		for tv in v.list {
-			append_variant(l, &variants, tv)
+			append_variant(l, variants, &vi, tv)
 		}
 		resize(&l.helper.poly_scope, saved_pu)
-		ud.variants = variants[:]
+		ud.variants = variants[:vi]
 		for tv in ud.variants {
 			parser.lower_fixup_bare_poly_te(tv, declared_u[:])
 		}
