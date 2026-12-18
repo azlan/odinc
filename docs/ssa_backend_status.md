@@ -1,10 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.38 complete (the overlapping-spill-slot invariant does not fire in
-either the narrow or the wide verifier build, so simple slot reuse is
-refuted; a separate lowering bug was found and fixed on the way: `bool(x)`
-for integers truncated instead of testing nonzero). The stale-slot crash is
-still open. Opt-in via
+Status: M8.39 complete (bool(i) is now a nonzero test and untyped integer
+constants are rejected as bool cast sources like the oracle, but the
+stale-slot crash of the wider rule persists; per-instruction MIR inspection
+needs a call-closed procedure set, which the single-name filter does not
+give). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +555,34 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.39 evidence
+
+- **bool lowering fixed** (M8.38) and validated: `bool(x)` of a typed integer
+  is the nonzero test, `bool(3)` of an untyped integer constant is now
+  rejected with the oracle's message ("Cannot cast '3' as 'bool' from
+  'untyped integer'") for both `bool(3)` and `cast(bool)3`.
+- **The wide-rule crash persists after the bool fix** (`mip.odin` still
+  exits 139 under a wide-rule gen1), so that bug was not the cause.
+- **Per-instruction MIR inspection attempted**: with `ODINC_SSA_ONLY=new_node`
+  the function is demoted (its callees do not form an SSA-closed set), so no
+  segment dump is produced for it; the inspection needs a call-closed
+  procedure set rather than a single name.
+- **Slot-overlap is refuted** (M8.38's assertion does not fire in either the
+  narrow or wide verifier build).
+
+**State kept**: the bool fixes, the slot-overlap assertion, the narrow
+call-graph rule and `ODINC_PARSE_WORKERS`.
+
+Evidence:
+
+- **Differential**: `src/ir` 32/32 with `ODINC_SSA_VERIFY=1` and
+  `ODINC_IR_VERIFY=1`.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite: e2e 739 passed, 1 failed - the load-flaky
+  bst timing gate (439 ms under the parallel load); fuzz 300/0.
 
 ### M8.38 evidence
 
