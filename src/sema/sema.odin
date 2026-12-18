@@ -31337,17 +31337,17 @@ append_global_init_targets :: proc(program: ^checked.Program, pending: ^[dynamic
 	return ok
 }
 
-check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces)
+check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces, capture_insts)
 }
 
-check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil)
+check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session, capture_insts: bool = false) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, nil, capture_insts)
 }
 
 @(private)
 
-check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil) -> (program: checked.Program, ok: bool) #no_bounds_check {
+check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, show_timings: bool = false, session_out: ^Session = nil, skip_imported_bodies: bool = false, validated_stdlib: map[string]bool = nil, checked_stdlib_out: ^[dynamic]string = nil, interfaces: ^Package_Interfaces = nil, capture_insts: bool = false) -> (program: checked.Program, ok: bool) #no_bounds_check {
 	saved_active_file := active_ast_file
 	active_ast_file = file
 	defer active_ast_file = saved_active_file
@@ -34226,6 +34226,12 @@ types.add_alias(&program.types, cd.name, tid)
 		interface_capture_generic_types(&program)
 		interface_capture_instantiations(&program, templates[:], instantiations[:])
 		program.iface_skippable = interface_skippable_packages(file, &program, iface_procs, iface_globals, iface_consts, templates[:], proc_groups[:], program.inst_covered, const_unresolved)
+	} else if capture_insts {
+		// Emission caches need the portable identity of specializations too:
+		// a stored specialization is reused only when its canonical key is
+		// unchanged, and a call to one is stored by that key, not by the
+		// serial suffix in its name.
+		interface_capture_instantiations(&program, templates[:], instantiations[:])
 	}
 
 	if c.template_index != nil { delete(c.template_index) }

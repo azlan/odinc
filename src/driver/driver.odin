@@ -877,8 +877,10 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 
 	// Per-package emission cache. Keys compose the interface key with the
 	// emission format and backend flags; the backend adds a program-shape
-	// gate of its own before replaying anything.
-	if cache_on && backend == .Direct && package_emit_cache_enabled() {
+	// gate of its own before replaying anything. Its identity for generic
+	// specializations is the portable instantiation key, captured below.
+	pkg_emit_on := cache_on && backend == .Direct && package_emit_cache_enabled()
+	if pkg_emit_on {
 		iface_keys := interface_keys(&loaded, compiler_fingerprint())
 		defer delete(iface_keys)
 		pkg_emit_keys = make([]x64.Pkg_Key, len(iface_keys))
@@ -935,9 +937,9 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	program: checked.Program
 	checked_ok: bool
 	if cache_on && inc_state != nil {
-		program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session)
+		program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on)
 	} else {
-		program, checked_ok = sema.check(ast_file, &diags, true, show_timings)
+		program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, nil, pkg_emit_on)
 	}
 	if show_timings {
 		fmt.eprintfln("timings: sema %.1f ms", time.duration_milliseconds(time.tick_diff(t_sema0, time.tick_now())))
