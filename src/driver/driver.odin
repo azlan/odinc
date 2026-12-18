@@ -725,6 +725,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 //     using the system ELF interpreter and libc (no system ld subprocess).
 compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, llvm_mode: Llvm_Mode = .Off, prune: bool = true) -> bool {
 	sema.set_test_mode(test_mode)
+	parser2.set_test_mode(test_mode)
 	t_total0 := time.tick_now()
 	ar := arena.make()
 	old_alloc := context.allocator

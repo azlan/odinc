@@ -124,6 +124,47 @@ test_lower_declarations :: proc(t: ^testing.T) {
 	testing.expect(t, nested_proc)
 }
 
+// File-scope `when ODIN_TEST` branches must follow the actual build: the
+// official parser reads ODIN_TEST from its build context, so in test mode the
+// true branch is taken (and in a normal build the else branch).
+@(test)
+test_when_odin_test_file_scope :: proc(t: ^testing.T) {
+	SRC :: `package test
+
+when ODIN_TEST {
+	in_test: int = 1
+} else {
+	outside_test: int = 2
+}
+`
+	count_globals :: proc(f: ^ast.File, name: string) -> int {
+		n := 0
+		for gd in f.globals {
+			if gd.name == name {
+				n += 1
+			}
+		}
+		return n
+	}
+	modes := [2]bool{false, true}
+	for active in modes {
+		set_test_mode(active)
+		f, ok := lower_text(t, SRC)
+		if ok && f != nil {
+			want_in := 0
+			want_out := 1
+			if active {
+				want_in = 1
+				want_out = 0
+			}
+			testing.expect_value(t, count_globals(f, "in_test"), want_in)
+			testing.expect_value(t, count_globals(f, "outside_test"), want_out)
+			ast.destroy_file(f)
+		}
+	}
+	set_test_mode(false)
+}
+
 // #no_bounds_check is a statement state flag. A `:=` declaration is lowered
 // into a freshly allocated statement, so the flag has to be re-applied to the
 // returned node or it is silently dropped (and bounds checks stay enabled).

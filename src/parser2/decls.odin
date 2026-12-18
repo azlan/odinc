@@ -1270,6 +1270,8 @@ parse_official_token_stream :: proc(file: ^source.File, tokens: []Token, diags: 
 		return result, false
 	}
 
+	build_ctx := default_build_context()
+	build_ctx.running_tests = test_mode_active
 	p := Parser{
 		file = file,
 		out = &result,
@@ -1277,7 +1279,7 @@ parse_official_token_stream :: proc(file: ^source.File, tokens: []Token, diags: 
 		tokens = tokens,
 		curr_token = tokens[0],
 		allow_newline = true,
-		build_ctx = default_build_context(),
+		build_ctx = build_ctx,
 		// The official parser knows the runtime package by its Package kind;
 		// our packages are identified by path.
 		package_is_runtime = strings.contains(file.path, "/base/runtime/"),

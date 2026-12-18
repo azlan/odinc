@@ -19,6 +19,60 @@ import "../parser"
 import "../source"
 import "core:strings"
 
+// ODIN_TEST for this compilation. The official parser reads it from the build
+// context; the frozen production parser always reports false, and odinc has no
+// build context of its own, so the driver sets it here (`odinc test`).
+@(private)
+test_mode_active: bool
+
+set_test_mode :: proc(active: bool) {
+	test_mode_active = active
+}
+
+// when_cond_eval evaluates a file-scope `when` condition like the production
+// parser's eval_when_cond, except that ODIN_TEST reflects the current build.
+// ok is false when the condition is not parse-time evaluable; the branch is
+// then deferred to sema.
+when_cond_eval :: proc(l: ^Lower, e: ^ast.Expr) -> (val: bool, ok: bool) {
+	if e == nil {
+		return true, true
+	}
+	#partial switch e.kind {
+	case .Ident:
+		if e.name == "ODIN_TEST" {
+			return test_mode_active, true
+		}
+	case .Unary:
+		if e.unary_op == .Not {
+			v, vok := when_cond_eval(l, e.left)
+			return !v, vok
+		}
+	case .Binary:
+		if e.binary_op == .LAnd || e.binary_op == .LOr {
+			lv, lok := when_cond_eval(l, e.left)
+			if lok {
+				// A decided left operand settles the whole conjunction.
+				if e.binary_op == .LAnd && !lv {
+					return false, true
+				}
+				if e.binary_op == .LOr && lv {
+					return true, true
+				}
+			}
+			rv, rok := when_cond_eval(l, e.right)
+			if !lok || !rok {
+				return false, false
+			}
+			return (lv && rv) if e.binary_op == .LAnd else (lv || rv), true
+		}
+	}
+	// Everything else keeps the production parser's parse-time rules.
+	if parser.lower_when_safe(&l.helper, e) {
+		return parser.lower_when_value(&l.helper, e), true
+	}
+	return false, false
+}
+
 // File_When is the file-scope `when` inclusion state, mirroring the production
 // parser's When_Frame stack.
 File_When :: struct {
@@ -487,8 +541,7 @@ walk_file_decl :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 
 walk_file_when :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 	cond := lower_expr(l, n.a)
-	safe := parser.lower_when_safe(&l.helper, cond)
-	val := parser.lower_when_value(&l.helper, cond)
+	val, safe := when_cond_eval(l, cond)
 	body := block_decls(n.b)
 
 	if safe {
@@ -555,8 +608,7 @@ walk_file_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, first_taken: bool) {
 	}
 	if n.kind == .When_Stmt {
 		cond := lower_expr(l, n.a)
-		safe := parser.lower_when_safe(&l.helper, cond)
-		val := parser.lower_when_value(&l.helper, cond)
+		val, safe := when_cond_eval(l, cond)
 		parent_included := ctx.included && !first_taken
 		if safe {
 			body_ctx := ctx
@@ -827,7 +879,7 @@ walk_foreign_when :: proc(l: ^Lower, n: ^Node, ctx: File_When, procs: ^[dynamic]
 		return
 	}
 	cond := lower_expr(l, n.a)
-	val := parser.lower_when_value(&l.helper, cond)
+	val, _ := when_cond_eval(l, cond)
 	if val {
 		walk_foreign_when(l, n.b, ctx, procs, globals)
 	} else {

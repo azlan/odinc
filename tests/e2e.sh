@@ -4847,6 +4847,14 @@ test_when_odin_test :: proc() {
 		panic("expected ODIN_TEST to be true in test mode")
 	}
 }
+// File-scope `when ODIN_TEST` declarations are registered in test mode.
+when ODIN_TEST {
+	when_global: int = 7
+}
+@(test)
+test_when_odin_test_global :: proc() {
+	if when_global != 7 { panic("expected when_global == 7 in test mode") }
+}
 EOF
 if "$ODIN_BIN" test "$TEST_MODE_DIR/tests.odin" -o "$TEST_MODE_DIR/bin" >/dev/null 2>&1; then
 	echo "ok   odinc_test_mode (exit 0)"
@@ -4874,6 +4882,51 @@ main :: proc() -> int {
 	}
 	return 42
 }'
+build_and_run when_odin_os_decl_included 42 'package main
+when ODIN_OS == .Linux {
+	linux_var: int = 42
+}
+main :: proc() -> int {
+	return linux_var
+}'
+# A `when` whose condition is not parse-time evaluable (ODIN_TEST) must not
+# leak its declarations into a normal build: the oracle rejects references to
+# them for every declaration kind.
+WHEN_DECL_DIR="$TMP/when_decl"
+mkdir -p "$WHEN_DECL_DIR/dep"
+cat > "$WHEN_DECL_DIR/dep/dep.odin" <<'EOF'
+package dep
+when ODIN_TEST {
+	gvar: int = 5
+	gproc :: proc() {}
+	GStruct :: struct { x: int }
+	GEnum :: enum { A }
+}
+EOF
+when_decl_ok=1
+# One build per declaration kind: a single program referencing several
+# undeclared members only reports some of them.
+for when_decl_case in "gvar|_ = dep.gvar" "gproc|dep.gproc()" "GStruct|s: dep.GStruct
+	_ = s" "GEnum|e: dep.GEnum
+	_ = e"; do
+	kind="${when_decl_case%%|*}"
+	ref="${when_decl_case#*|}"
+	printf 'package main\nimport "dep"\nmain :: proc() {\n\t%s\n}\n' "$ref" > "$WHEN_DECL_DIR/main.odin"
+	if "$ODIN_BIN" build "$WHEN_DECL_DIR/main.odin" -o "$WHEN_DECL_DIR/bin" >"$WHEN_DECL_DIR/out" 2>"$WHEN_DECL_DIR/err"; then
+		echo "FAIL when_decl_excluded_$kind: expected compile failure" >&2
+		when_decl_ok=0
+	elif ! grep -q "has no member '$kind'" "$WHEN_DECL_DIR/err"; then
+		echo "FAIL when_decl_excluded_$kind: missing diagnostic" >&2
+		cat "$WHEN_DECL_DIR/err" >&2
+		when_decl_ok=0
+	fi
+done
+if (( when_decl_ok )); then
+	echo "ok   when_decl_excluded (guarded global, proc and types not registered)"
+	pass=$((pass + 1))
+else
+	fail=$((fail + 1))
+fi
 
 build_and_run ternary_implicit_selectors 42 'package main
 Color :: enum { Red, Green = 5, Blue }
