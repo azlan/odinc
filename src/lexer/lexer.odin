@@ -313,6 +313,36 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 			n += 1
 			continue
 		}
+		if is_digit(c) {
+			// Fast decimal integer path (scan_int's, inlined): a short digit
+			// run that cannot overflow u64 and ends at a non-identifier byte.
+			// Separators, suffixes, base prefixes and wide values fall back
+			// to the full scanner.
+			p := l.pos
+			v := u64(0)
+			nd := 0
+			for p < text_len {
+				d := text[p] - '0'
+				if d > 9 {
+					break
+				}
+				v = v * 10 + u64(d)
+				p += 1
+				nd += 1
+			}
+			// A following dot may make this a float (1.5) or a range (1..2):
+			// leave those to scan_number's lookahead.
+			if nd <= 18 && (p >= text_len || (!is_ident_continue(text[p]) && text[p] != '.')) {
+				tok.kind = .Int_Lit
+				tok.pos = u32(l.pos)
+				tok.end = u32(p)
+				tok.line = u32(l.line)
+				tok.num.int.value = v
+				l.pos = p
+				n += 1
+				continue
+			}
+		}
 		scan_token(&l, tok)
 		tok.line = u32(l.line)
 		n += 1
