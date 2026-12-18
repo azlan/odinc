@@ -8583,6 +8583,10 @@ else
 	fail=$((fail + 1))
 fi
 
+# Report the tests queued after the first flush (the incremental section and
+# everything after it run synchronously in between).
+flush_e2e_jobs
+
 echo "e2e: $pass passed, $fail failed"
 if [[ "$fail" -ne 0 ]]; then
 	exit 1
