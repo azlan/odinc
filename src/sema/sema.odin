@@ -8283,17 +8283,19 @@ inst_key_encode :: proc(c: ^Checker, tidx: int, bounds: []types.ID, int_bounds: 
 
 @(private)
 inst_key_u64 :: proc(c: ^Checker, v: u64) {
+	start := len(c.inst_key)
+	resize(&c.inst_key, start + 8)
 	for i in 0 ..< 8 {
-		append(&c.inst_key, u8(v >> uint(8 * i)))
+		c.inst_key[start + i] = u8(v >> uint(8 * i))
 	}
 }
 
 @(private)
 inst_key_str :: proc(c: ^Checker, s: string) {
 	inst_key_u64(c, u64(len(s)))
-	for i in 0 ..< len(s) {
-		append(&c.inst_key, s[i])
-	}
+	start := len(c.inst_key)
+	resize(&c.inst_key, start + len(s))
+	copy(c.inst_key[start:], s)
 }
 
 @(private)
