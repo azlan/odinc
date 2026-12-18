@@ -1330,10 +1330,11 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 				}
 			}
 			if victim >= 0 && segs[victim].start < segs[si].start && !ra_split_unsafe(intervals[segs[victim].vreg].start, segs[si].start, lv.loops[:]) {
-				ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], &clobbers, victim, segs[si].start, allow_split)
-				ra_release(segs[victim].loc, &gp_used, &xmm_used)
-				ra_active_remove(&active, victim)
-				continue
+				if ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], &clobbers, victim, segs[si].start, allow_split, lv.block_of[:]) {
+					ra_release(segs[victim].loc, &gp_used, &xmm_used)
+					ra_active_remove(&active, victim)
+					continue
+				}
 			}
 			ra_spill_seg(fn, &segs[si], &slot_list)
 			alloc.spilled += 1
@@ -1439,15 +1440,22 @@ ra_split_unsafe :: proc(iv_start: int, p: int, loops: []Ra_Loop) -> bool {
 // its register for the positions before `p`, the gap up to the next use is
 // spilled, and the remainder is re-queued for a second chance at a register.
 // Constants are rematerialized at every later use instead of being stored.
+// Returns false (leaving the segment untouched) when the split would separate
+// the spill store from the first reload across blocks: the store at `p` and
+// the reload at the next use `u` must be on one straight-line path, or a path
+// that bypasses the store reloads whatever the slot held before.
 @(private)
-ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, heap: ^Ra_Heap, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, call_positions: []int, clobbers: ^Ra_Clobbers, vi: int, p: int, requeue: bool) {
+ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, heap: ^Ra_Heap, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, call_positions: []int, clobbers: ^Ra_Clobbers, vi: int, p: int, requeue: bool, block_of: []int) -> bool {
 	v := segs[vi].vreg
 	end := segs[vi].end
 	u := ra_next_use(use_idx, v, p, end)
+	if u < end && block_of[p / 2] != block_of[u / 2] {
+		return false
+	}
 	segs[vi].end = p
 	alloc.splits += 1
 	if u >= end {
-		return
+		return true
 	}
 	if !requeue {
 		// No second chance: the rest of the range simply lives in the slot.
@@ -1456,7 +1464,7 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 		segs[seg_last[v]].next = ti
 		seg_last[v] = ti
 		ra_spill_seg(fn, &segs[ti], slot_list)
-		return
+		return true
 	}
 	iv := &intervals[v]
 	if iv.remat == .Const && segs[vi].start > iv.start {
@@ -1467,7 +1475,7 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 		})
 		segs[seg_last[v]].next = ti
 		seg_last[v] = ti
-		return
+		return true
 	}
 	if u > p {
 		// The value is saved right after the split and reloaded at the next use.
@@ -1493,6 +1501,7 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 	segs[seg_last[v]].next = ti
 	seg_last[v] = ti
 	ra_heap_push(heap, segs[:], ti)
+	return true
 }
 // ra_layout_frame assigns frame offsets: callee-saved save area, spill slots,
 // alloca objects, then the outgoing call area at the bottom. All distances are

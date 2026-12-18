@@ -264,6 +264,56 @@ test_loop_carried_value_never_splits_inside_loop :: proc(t: ^testing.T) {
 	testing.expect_value(t, count, 1)
 }
 
+// A split must keep its spill store and first reload on one straight-line
+// path. Here a long-lived value is evicted under pressure inside one branch
+// while its next use sits in the join block: another path reaches the join
+// without executing the store, so the value must not be split at all (it is
+// spilled into a slot instead, or kept).
+@(test)
+test_split_never_separates_store_from_reload_across_blocks :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	carried := tv(&fn)
+	cond := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(cond), imm = 1})
+	// carried is not a constant: it cannot be rematerialized away, it must be
+	// either kept in a register or spilled.
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(carried), a = m_vreg(cond), b = m_vreg(cond)})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_vreg(cond)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 2, op2 = u8(ir.Cmp_Pred.Ne)})
+	// Branch block: 16 values defined here and used at the join, so they stay
+	// live and force an eviction.
+	vals: [16]VReg
+	for i in 0 ..< 16 {
+		vals[i] = tv(&fn)
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(cond), b = m_vreg(cond)})
+	}
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 2})
+	m_emit(&fn, M_Instr{op = .Label, imm = 2})
+	// Many uses per value make their intervals expensive to spill, so the
+	// long-lived carried value (one use, at the very end) is the eviction
+	// victim at the pressure point.
+	for _ in 0 ..< 16 {
+		for v in vals {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(out), b = m_vreg(v)})
+		}
+	}
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(out), a = m_vreg(carried)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+
+	count := 0
+	s := alloc.seg_head[int(carried)]
+	for s >= 0 {
+		count += 1
+		s = alloc.segs[s].next
+	}
+	testing.expect_value(t, count, 1)
+}
+
 // The split-point rule around loops: a value live at the header may only be
 // split at or before the header or after the latch; a value defined inside the
 // loop body is redefined every iteration and can split anywhere.
