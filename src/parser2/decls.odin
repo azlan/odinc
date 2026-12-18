@@ -730,16 +730,17 @@ parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
 	if loop != nil {
 		#partial switch loop.kind {
 		case .Range_Stmt:
-			// unroll token/args are not stored by this port yet
+			// The arguments ride on the node (list2) for lowering; an empty
+			// non-nil list marks a bare `#unroll for`.
+			loop.list2 = finish_list(p.out, &args_tmp)
 		case .For_Stmt:
 			if args_tmp.len == 0 {
 				syntax_error(p, unroll_token, "#unroll without a count can only be applied to a 'for in' statement")
-// args_tmp is arena-owned
 				return ast_bad_stmt(p, unroll_token, p.tokens[p.prev_index])
 			}
+			loop.list2 = finish_list(p.out, &args_tmp)
 		}
 	}
-	// args_tmp is arena-owned
 	return loop
 }
 

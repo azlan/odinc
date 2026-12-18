@@ -191,6 +191,12 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			s.post = lower_stmt(l, n.c)
 		}
 		s.body = lower_block_stmts(l, n.d)
+		if n.list2 != nil {
+			// `#unroll(...)` before a non-range for: sema allows only a count
+			// of 1 there.
+			s.unroll = true
+			s.unroll_args = lower_unroll_args(l, n.list2)
+		}
 		return s
 
 	case .Range_Stmt:
@@ -369,6 +375,30 @@ lower_switch_cases :: proc(l: ^Lower, body: ^Node, is_type_switch: bool) -> []as
 	return cases
 }
 
+// lower_unroll_args converts the arguments of `#unroll(...)` to the AST form,
+// keeping named arguments (`tail=.None`) intact for sema.
+lower_unroll_args :: proc(l: ^Lower, nodes: []^Node) -> []ast.Unroll_Arg {
+	if nodes == nil {
+		return nil
+	}
+	args := arena_slice(ast.Unroll_Arg, l, len(nodes))
+	for n, i in nodes {
+		if n == nil {
+			continue
+		}
+		if n.kind == .Field_Value {
+			if n.a != nil {
+				args[i].name = n.a.text
+				args[i].name_pos = int(n.a.begin)
+			}
+			args[i].expr = lower_expr(l, n.b)
+		} else {
+			args[i].expr = lower_expr(l, n)
+		}
+	}
+	return args
+}
+
 // lower_range_stmt handles both collection loops and range loops, reproducing
 // the production parser's desugaring of `for i in a..<b`.
 lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
@@ -382,6 +412,13 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		iter_expr := lower_expr(l, rhs.a)
 		end_expr := lower_expr(l, rhs.b)
 		inclusive := rhs.op == .Token_RangeFull
+		// `#unroll(2) for v, i, lane in a..<b`: the lane is `i % 2`. The range
+		// is desugared here, so the lane declaration is too; the count is kept
+		// as an expression so a constant name still resolves in sema.
+		unroll_count_expr: ^ast.Expr = nil
+		if n.list2 != nil && len(n.list2) > 0 && n.list2[0] != nil {
+			unroll_count_expr = lower_expr(l, n.list2[0])
+		}
 
 		l.range_counter += 1
 		var_name := ""
@@ -413,11 +450,55 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 				}
 			}
 		}
+		// The third value is the lane, only valid with an unroll count.
+		lane_name := ""
+		lane_pos := int(name_pos)
+		lane_addressed := false
+		if len(n.list) > 2 && n.list[2] != nil {
+			third := n.list[2]
+			if third.kind == .Unary_Expr && third.op == .Token_And {
+				lane_addressed = true
+				if third.a != nil {
+					third = third.a
+				}
+			}
+			if third.kind == .Ident {
+				lane_name = third.text
+				lane_pos = int(third.begin)
+			}
+			if len(n.list) > 3 {
+				diag.add(l.diags, lane_pos, "expected a maximum of 3 identifiers, got %d", len(n.list))
+				l.failed = true
+				lane_name = ""
+			}
+		}
+		lane_valid := false
+		if len(n.list) > 2 {
+			switch {
+			case n.list2 == nil:
+				diag.add(l.diags, lane_pos, "expected a maximum of 2 identifiers, got %d", len(n.list))
+				l.failed = true
+			case unroll_count_expr == nil:
+				diag.add(l.diags, lane_pos, "a third value, the lane, needs an unroll count, e.g. '#unroll(4) for x, i, lane in s'")
+				l.failed = true
+			case lane_addressed:
+				diag.add(l.diags, lane_pos, "the lane variable cannot be made addressable")
+				l.failed = true
+			case lane_name != "":
+				lane_valid = true
+			}
+		}
 		if var_name == "" || var_name == "_" {
 			var_name = arena_str_int(l, "__range_var_", u64(l.range_counter))
 			if idx_name == var_name {
 				idx_name = ""
 			}
+		}
+		if lane_valid && idx_name == "" {
+			// The lane needs the index counter even when no index variable
+			// was asked for.
+			idx_name = arena_str_int(l, "__range_idx_", u64(l.range_counter))
+			idx_pos = lane_pos
 		}
 		end_name := arena_str_int(l, "__range_end_", u64(l.range_counter))
 
@@ -501,6 +582,24 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		loop.init = loop_init
 		loop.cond = cond
 		loop.post = post
+		if lane_valid {
+			lane_decl := new_stmt_node(l)
+			lane_decl.kind = .Var_Decl
+			lane_decl.pos = lane_pos
+			lane_decl.name = lane_name
+			lane_decl.name_pos = lane_pos
+			mod := new_expr_node(l)
+			mod.kind = .Binary
+			mod.binary_op = .Mod
+			mod.pos = lane_pos
+			mod.left = ident_expr(l, idx_name, idx_pos)
+			mod.right = unroll_count_expr
+			lane_decl.expr = mod
+			body_with_lane := arena_slice(^ast.Stmt, l, len(body) + 1)
+			body_with_lane[0] = lane_decl
+			copy(body_with_lane[1:], body)
+			body = body_with_lane
+		}
 		loop.body = body
 
 		block := new_stmt_node(l)
@@ -536,6 +635,10 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	s.expr = lower_expr(l, rhs)
 	s.body = body
 	s.reverse = n.is_reverse
+	if n.list2 != nil {
+		s.unroll = true
+		s.unroll_args = lower_unroll_args(l, n.list2)
+	}
 	if len(n.list) > 0 {
 		names := arena_slice(string, l, len(n.list))
 		positions := arena_slice(int, l, len(n.list))
@@ -549,6 +652,8 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 					s.iter_ref = true
 				} else if i == 1 {
 					s.iter_ref2 = true
+				} else if i == 2 {
+					s.iter_ref3 = true
 				}
 				if node.a != nil {
 					node = node.a

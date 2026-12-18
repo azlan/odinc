@@ -104,6 +104,19 @@ Expr :: struct {
 
 Stmt_Kind :: enum u8 { Return, Var_Decl, Assign, Expr, If, When, For, For_Iter, Switch, Block, Break, Continue, Defer, Using, Fallthrough }
 
+// One argument of a `#unroll(...)` directive, in source order. The first
+// argument is the unroll count; later arguments must be named (`tail=.None`),
+// so `name` is set for them and `expr` is the value after the `=`.
+Unroll_Arg :: struct {
+	name: string,
+	name_pos: int,
+	expr: ^Expr,
+}
+
+// Unroll_Tail is the `tail=` option of `#unroll(N, tail=...)`, mirroring
+// intrinsics.Unroll_Tail: what happens to a final group shorter than N.
+Unroll_Tail :: enum u8 { Loop, Unrolled, None }
+
 Switch_Case :: struct {
 	values: []^Expr,
 	body: []^Stmt,
@@ -129,6 +142,7 @@ Stmt :: struct {
 	range_body: bool,
 	iter_ref: bool,
 	iter_ref2: bool,
+	iter_ref3: bool,
 	// Synthesized SOA for-ref value declaration: names of the hidden
 	// container-address and index locals backing the loop variable, so
 	// that &amp;v can build an SOA pointer.
@@ -140,6 +154,11 @@ Stmt :: struct {
 	soa_snap_name: string,
 	reverse: bool,
 	no_bounds_check: bool,
+	// `#unroll` was applied to this loop, with its arguments (empty for a
+	// bare `#unroll for`). On a For_Iter the arguments decide whether a
+	// third `lane` loop variable is allowed.
+	unroll: bool,
+	unroll_args: []Unroll_Arg,
 	pos: int,
 	name: string,
 	name_pos: int,
