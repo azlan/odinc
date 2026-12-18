@@ -114,7 +114,7 @@ next_token0 :: #force_inline proc(p: ^Parser) -> bool #no_bounds_check {
 		p.curr_token = Token{kind = .Token_EOF}
 		return false
 	}
-	mem.copy(&p.curr_token, &p.tokens[p.curr_index], size_of(Token))
+	p.curr_token = p.tokens[p.curr_index]
 	return true
 }
 
