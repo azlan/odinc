@@ -87,19 +87,19 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 				if len(n.list2) == 1 {
 					s.expr = lower_expr(l, n.list2[0])
 				} else if len(n.list2) > 1 {
-					exprs := make([]^ast.Expr, len(n.list2))
+					exprs := arena_slice(^ast.Expr, l, len(n.list2))
 					for v, i in n.list2 {
 						exprs[i] = lower_expr(l, v)
 					}
 					s.exprs = exprs
 				}
 			} else {
-				lhs := make([]^ast.Expr, len(n.list))
+				lhs := arena_slice(^ast.Expr, l, len(n.list))
 				for v, i in n.list {
 					lhs[i] = lower_expr(l, v)
 				}
 				s.lhs_list = lhs
-				exprs := make([]^ast.Expr, len(n.list2))
+				exprs := arena_slice(^ast.Expr, l, len(n.list2))
 				for v, i in n.list2 {
 					exprs[i] = lower_expr(l, v)
 				}
@@ -126,7 +126,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if len(n.list) == 1 {
 			s.expr = lower_expr(l, n.list[0])
 		} else if len(n.list) > 1 {
-			exprs := make([]^ast.Expr, len(n.list))
+			exprs := arena_slice(^ast.Expr, l, len(n.list))
 			for v, i in n.list {
 				exprs[i] = lower_expr(l, v)
 			}
@@ -142,7 +142,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		inner.body = lower_block_stmts(l, n.c)
 		if n.d != nil {
 			if n.d.kind == .If_Stmt || n.d.kind == .When_Stmt {
-				else_body := make([]^ast.Stmt, 1)
+				else_body := arena_slice(^ast.Stmt, l, 1)
 				else_body[0] = lower_stmt(l, n.d)
 				inner.else_body = else_body
 			} else {
@@ -169,7 +169,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			l.when_cond = s.cond
 			l.when_neg = true
 			if n.c.kind == .When_Stmt {
-				else_body := make([]^ast.Stmt, 1)
+				else_body := arena_slice(^ast.Stmt, l, 1)
 				else_body[0] = lower_stmt(l, n.c)
 				s.else_body = else_body
 			} else {
@@ -245,7 +245,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		} else {
 			inner := lower_stmt(l, n.a)
 			if inner != nil {
-				body := make([]^ast.Stmt, 1)
+				body := arena_slice(^ast.Stmt, l, 1)
 				body[0] = inner
 				s.body = body
 			}
@@ -307,7 +307,7 @@ wrap_init_block :: proc(l: ^Lower, init: ^ast.Stmt, inner: ^ast.Stmt, pos: int) 
 	block := new_stmt_node(l)
 	block.kind = .Block
 	block.pos = pos
-	body := make([]^ast.Stmt, 2)
+	body := arena_slice(^ast.Stmt, l, 2)
 	body[0] = init
 	body[1] = inner
 	block.body = body
@@ -316,28 +316,38 @@ wrap_init_block :: proc(l: ^Lower, init: ^ast.Stmt, inner: ^ast.Stmt, pos: int) 
 
 // lower_switch_cases converts a switch body block to ast.Switch_Case entries.
 lower_switch_cases :: proc(l: ^Lower, body: ^Node, is_type_switch: bool) -> []ast.Switch_Case {
-	cases := make([dynamic]ast.Switch_Case, 0, 4)
 	if body == nil || body.kind != .Block_Stmt {
-		return cases[:]
+		return nil
 	}
+	n_cases := 0
+	for cc in body.list {
+		if cc != nil && cc.kind == .Case_Clause {
+			n_cases += 1
+		}
+	}
+	cases := arena_slice(ast.Switch_Case, l, n_cases)
+	ci := 0
 	for cc in body.list {
 		if cc == nil || cc.kind != .Case_Clause {
 			continue
 		}
 		sc := ast.Switch_Case{pos = int(cc.begin), is_default = len(cc.list) == 0}
-		values := make([dynamic]^ast.Expr, 0, len(cc.list))
+		values := arena_slice(^ast.Expr, l, len(cc.list))
+		vi := 0
 		for v in cc.list {
 			if v == nil {
 				continue
 			}
 			if is_type_switch {
 				if v.kind == .Ident && v.text == "nil" {
-					append(&values, lower_expr(l, v))
+					values[vi] = lower_expr(l, v)
+					vi += 1
 					continue
 				}
 				if v.kind == .Basic_Lit {
 					if tok, ok := literal_token(l, int(v.begin)); ok && tok.kind == .Kw_Nil {
-						append(&values, lower_expr(l, v))
+						values[vi] = lower_expr(l, v)
+						vi += 1
 						continue
 					}
 				}
@@ -345,16 +355,19 @@ lower_switch_cases :: proc(l: ^Lower, body: ^Node, is_type_switch: bool) -> []as
 				e.kind = .Int_Literal
 				e.pos = int(v.begin)
 				e.type_expr = lower_type(l, v)
-				append(&values, e)
+				values[vi] = e
+				vi += 1
 			} else {
-				append(&values, lower_expr(l, v))
+				values[vi] = lower_expr(l, v)
+				vi += 1
 			}
 		}
-		sc.values = values[:]
+		sc.values = values[:vi]
 		sc.body = lower_stmt_list(l, cc.list2)
-		append(&cases, sc)
+		cases[ci] = sc
+		ci += 1
 	}
-	return cases[:]
+	return cases
 }
 
 // lower_range_stmt handles both collection loops and range loops, reproducing
@@ -447,10 +460,10 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		post.kind = .Assign
 		post.pos = int(name_pos)
 		if idx_name != "" {
-			post.lhs_list = make([]^ast.Expr, 2)
+			post.lhs_list = arena_slice(^ast.Expr, l, 2)
 			post.lhs_list[0] = ident_expr(l, var_name, int(name_pos))
 			post.lhs_list[1] = ident_expr(l, idx_name, idx_pos)
-			post.exprs = make([]^ast.Expr, 2)
+			post.exprs = arena_slice(^ast.Expr, l, 2)
 			inc_v := new_expr_node(l)
 			inc_v.kind = .Binary
 			inc_v.binary_op = .Add
@@ -501,7 +514,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if init != nil {
 			count += 1
 		}
-		bl := make([]^ast.Stmt, count)
+		bl := arena_slice(^ast.Stmt, l, count)
 		off := 0
 		if init != nil {
 			bl[0] = init
@@ -525,8 +538,8 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	s.body = body
 	s.reverse = n.is_reverse
 	if len(n.list) > 0 {
-		names := make([]string, len(n.list))
-		positions := make([]int, len(n.list))
+		names := arena_slice(string, l, len(n.list))
+		positions := arena_slice(int, l, len(n.list))
 		for v, i in n.list {
 			if v == nil {
 				continue

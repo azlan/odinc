@@ -109,6 +109,14 @@ Lazy_File :: struct {
 	call_loc_cur:    []ast.Call_Loc,
 	call_loc_idx:    int,
 	call_loc_chunk_size: int,
+
+	// Slice-arena blocks carved by on-demand lowering (lower_arena.odin):
+	// like the chunk lists above they are kept for the Lazy_File's
+	// lifetime and never published to the ast.File.
+	arena_blocks:   [dynamic][]u8,
+	arena_cur:      []u8,
+	arena_used:     int,
+	arena_next_cap: int,
 }
 
 // lazy_line_index returns the shared line index, building it on first use.
@@ -349,7 +357,10 @@ lazy_fetch :: proc(ctx: rawptr, file: ^ast.File, proc_index: int, id: int, diags
 		l.call_loc_cur = lf.call_loc_cur
 		l.call_loc_idx = lf.call_loc_idx
 		l.call_loc_chunk_size = lf.call_loc_chunk_size
-		body := lower_block_stmts(&l, lb.node)
+		l.arena_cur = lf.arena_cur
+		l.arena_used = lf.arena_used
+		l.arena_next_cap = lf.arena_next_cap
+		body := lower_block_stmts(&l, lb.node, false)
 		lf.expr_chunks = l.expr_chunks
 		lf.expr_cur = l.expr_cur
 		lf.expr_idx = l.expr_idx
@@ -366,6 +377,14 @@ lazy_fetch :: proc(ctx: rawptr, file: ^ast.File, proc_index: int, id: int, diags
 		lf.call_loc_cur = l.call_loc_cur
 		lf.call_loc_idx = l.call_loc_idx
 		lf.call_loc_chunk_size = l.call_loc_chunk_size
+		lf.arena_cur = l.arena_cur
+		lf.arena_used = l.arena_used
+		lf.arena_next_cap = l.arena_next_cap
+		// Blocks carved during this fetch (and any decoded strings the
+		// body registered) move to the Lazy_File's arena block list.
+		for b in l.owned_bytes {
+			append(&lf.arena_blocks, b)
+		}
 		if lf.debug {
 			hoisted := len(l.helper.nested_consts) + len(l.helper.nested_structs) + len(l.helper.nested_enums) + len(l.helper.nested_unions) + len(l.helper.nested_distincts) + len(l.helper.nested_bit_sets) + len(l.helper.nested_simd_types) + len(l.helper.nested_procs) + len(l.helper.nested_groups)
 			if hoisted != 0 {

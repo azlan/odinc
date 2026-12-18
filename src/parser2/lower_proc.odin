@@ -169,7 +169,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 	snap_simds := len(l.helper.nested_simd_types)
 	snap_procs := len(l.helper.nested_procs)
 
-	body := lower_block_stmts(l, n.b)
+	body := lower_block_stmts(l, n.b, false)
 
 	if len(l.helper.poly_scope) > 0 {
 		for &nc in l.helper.nested_consts[snap_consts:] {
@@ -398,7 +398,10 @@ lower_where_clauses :: proc(l: ^Lower, clauses: []^Node) -> ^ast.Expr {
 }
 
 // lower_block_stmts lowers a parser2 Block_Stmt node to a statement list.
-lower_block_stmts :: proc(l: ^Lower, n: ^Node) -> []^ast.Stmt {
+// use_arena=false keeps the heap/dynamic list for a procedure's top-level
+// body: ast.destroy_file frees Proc.body individually, so that one list
+// must not come from the slice arena (see lower_arena.odin).
+lower_block_stmts :: proc(l: ^Lower, n: ^Node, use_arena := true) -> []^ast.Stmt {
 	if n == nil {
 		return nil
 	}
@@ -408,10 +411,22 @@ lower_block_stmts :: proc(l: ^Lower, n: ^Node) -> []^ast.Stmt {
 	} else {
 		return nil
 	}
-	return lower_stmt_list(l, list)
+	return lower_stmt_list(l, list, use_arena)
 }
 
-lower_stmt_list :: proc(l: ^Lower, list: []^Node) -> []^ast.Stmt {
+lower_stmt_list :: proc(l: ^Lower, list: []^Node, use_arena := true) -> []^ast.Stmt {
+	if use_arena {
+		out := arena_slice(^ast.Stmt, l, len(list))
+		n := 0
+		for node in list {
+			s := lower_stmt(l, node)
+			if s != nil {
+				out[n] = s
+				n += 1
+			}
+		}
+		return out[:n]
+	}
 	stmts := make([dynamic]^ast.Stmt, 0, len(list))
 	for n in list {
 		s := lower_stmt(l, n)
@@ -440,8 +455,8 @@ lower_local_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		s.name = n.list[0].text
 		s.name_pos = int(n.list[0].begin)
 	} else if len(n.list) > 1 {
-		names := make([]string, len(n.list))
-		positions := make([]int, len(n.list))
+		names := arena_slice(string, l, len(n.list))
+		positions := arena_slice(int, l, len(n.list))
 		for name_node, i in n.list {
 			names[i] = name_node.text
 			positions[i] = int(name_node.begin)
@@ -455,7 +470,7 @@ lower_local_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	if len(n.list2) == 1 {
 		s.expr = lower_expr(l, n.list2[0])
 	} else if len(n.list2) > 1 {
-		exprs := make([]^ast.Expr, len(n.list2))
+		exprs := arena_slice(^ast.Expr, l, len(n.list2))
 		for v, i in n.list2 {
 			exprs[i] = lower_expr(l, v)
 		}
@@ -779,8 +794,8 @@ nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
 		m.name = n.list[0].text
 		m.name_pos = int(n.list[0].begin)
 	} else if count > 1 {
-		names := make([]string, count)
-		positions := make([]int, count)
+		names := arena_slice(string, l, count)
+		positions := arena_slice(int, l, count)
 		for i in 0 ..< count {
 			if i < len(n.list) && n.list[i] != nil {
 				names[i] = n.list[i].text

@@ -118,6 +118,16 @@ Lower :: struct {
 	foreign_libs: [dynamic]ast.Foreign_Lib,
 	imports:     [dynamic]ast.Import_Decl,
 	owned_bytes: [dynamic][]u8,
+
+	// Slice arena (lower_arena.odin): bump allocator over blocks that are
+	// registered in owned_bytes above.
+	arena_cur:      []u8,
+	arena_used:     int,
+	arena_next_cap: int,
+	// >0 while lowering a const/global/enum initializer expression whose
+	// args slices ast.destroy_expr frees individually; those slices must
+	// stay heap-allocated (see lower_arena.odin).
+	heap_expr_depth: int,
 }
 
 // ---------------------------------------------------------------------------
