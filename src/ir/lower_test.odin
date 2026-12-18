@@ -2153,6 +2153,32 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// bool <-> integer conversions and nil comparison of map/dynamic
+		// headers.
+		"bool_conversions_map_nil",
+		`package main
+is_empty :: #force_no_inline proc(m: map[int]int) -> bool {
+	return m == nil
+}
+b2i :: #force_no_inline proc(b: bool) -> int {
+	return int(b)
+}
+i2b :: #force_no_inline proc(x: int) -> bool {
+	return bool(x)
+}
+main :: proc() -> int {
+	m: map[int]int
+	if !is_empty(m) { return 1 }
+	m[1] = 2
+	if is_empty(m) { return 2 }
+	if b2i(true) != 1 { return 3 }
+	if b2i(false) != 0 { return 4 }
+	if !i2b(3) { return 5 }
+	if i2b(0) { return 6 }
+	return 42
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {

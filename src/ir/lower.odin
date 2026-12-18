@@ -1830,6 +1830,22 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if e.binary_op == .LAnd || e.binary_op == .LOr {
 			return lower_short_circuit(l, e)
 		}
+		if (e.binary_op == .Eq || e.binary_op == .Ne) && (e.left.kind == .Nil_Literal || e.right.kind == .Nil_Literal) {
+			// A map or dynamic array is nil when its data word is zero (the
+			// header itself is never null).
+			non_nil := e.left.kind == .Nil_Literal ? e.right : e.left
+			nk := types.kind_of(l.tt, resolve_distinct_type(l.tt, non_nil.type))
+			if nk == .Map || nk == .Dynamic {
+				v := lower_expr(l, non_nil)
+				if l.failed {
+					return INVALID_VALUE
+				}
+				ptr := field_ptr(&l.b, v, 0, types.add_pointer(l.tt, types.U64))
+				data := load(&l.b, ptr, types.U64)
+				cmp := icmp(&l.b, .Eq, types.BOOL, data, const_int(&l.b, types.U64, 0))
+				return invert_bool_if(l, cmp, e.binary_op == .Ne)
+			}
+		}
 		if e.binary_op == .In || e.binary_op == .Not_In {
 			if is_map_type(l, e.right.type) {
 				v := lower_map_in(l, e)
@@ -4771,6 +4787,26 @@ lower_union_construct :: proc(l: ^Lowerer, union_ty, src_ty: types.ID, x: Value_
 	return buf
 }
 
+// lower_bool_conversion reinterprets a bool as a one-byte integer (and back):
+// the IR has no Ext between a bool and an integer, but a bool is a byte.
+@(private)
+lower_bool_conversion :: proc(l: ^Lowerer, src, dst: types.ID, x: Value_ID) -> Value_ID {
+	sk := types.kind_of(l.tt, src)
+	dk := types.kind_of(l.tt, dst)
+	if sk == .Bool && dk == .Bool {
+		return x
+	}
+	if sk == .Bool {
+		w := convert(&l.b, .Bitcast, types.U8, x)
+		if types.size_of(l.tt, dst) == 1 {
+			return convert(&l.b, .Bitcast, dst, w)
+		}
+		return convert(&l.b, .Ext, dst, w, 0)
+	}
+	w := convert(&l.b, .Trunc, types.U8, x)
+	return convert(&l.b, .Bitcast, dst, w)
+}
+
 @(private)
 lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if types.kind_of(l.tt, e.type) == .Union && e.left != nil && e.left.kind == .Nil_Literal &&
@@ -4838,6 +4874,9 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	dk := types.kind_of(l.tt, dst)
 	ssz := types.size_of(l.tt, src)
 	dsz := types.size_of(l.tt, dst)
+	if sk == .Bool || dk == .Bool {
+		return lower_bool_conversion(l, src, dst, x)
+	}
 	if is_float_scalar(sk) {
 		if is_float_scalar(dk) {
 			if dsz > ssz {
