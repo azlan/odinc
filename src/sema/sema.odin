@@ -26928,6 +26928,15 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 			callee_index = ensure_stub_proc(c, e.name)
 		}
 		if callee_index < 0 {
+			if e.name == "copy" {
+				fmt.eprintfln("CALL-DBG copy unresolved at %d, groups:", e.pos)
+				if c.proc_groups != nil {
+					for &g in c.proc_groups^ {
+						if !same_base_name(g.name, e.name) { continue }
+						fmt.eprintfln("CALL-DBG   group %q members=%d", g.name, len(g.members))
+					}
+				}
+			}
 			if scopes_lookup(&c.scopes, e.name) >= 0 {
 				diag.add(c.diags, e.pos, "identifier '%s' is not a procedure", e.name)
 			} else {
@@ -33773,6 +33782,14 @@ types.add_alias(&program.types, cd.name, tid)
 				if _, exists := program.inst_keys[pi]; !exists {
 					program.inst_keys[pi] = strings.clone(inst.key)
 				}
+				// The template name is what a procedure group uses to find
+				// the stored specializations of one of its template members.
+				if program.inst_templates == nil {
+					program.inst_templates = make(map[int]string)
+				}
+				if _, exists := program.inst_templates[pi]; !exists {
+					program.inst_templates[pi] = strings.clone(inst.template)
+				}
 				gi := -1
 				for &g, gidx in proc_groups {
 					if g.name == inst.template {
@@ -33810,10 +33827,12 @@ types.add_alias(&program.types, cd.name, tid)
 				ginfo := Proc_Group_Info{name = g.name, is_builtin_wrapper = g.is_builtin_wrapper}
 				ok := true
 				strict := false
+				fmt.eprintfln("GRP-DBG start %q members=%d inst_templates=%d", g.name, len(g.members), len(program.inst_templates))
 				for m in g.members {
 					if !m.is_template {
 						mi := find_proc(&program, m.name)
 						if mi < 0 {
+							fmt.eprintfln("GRP-DBG %q missing plain member %q", g.name, m.name)
 							ok = false
 							break
 						}
@@ -33827,6 +33846,7 @@ types.add_alias(&program.types, cd.name, tid)
 						append_fast(&ginfo.members, -(ti + 1))
 						continue
 					}
+					fmt.eprintfln("GRP-DBG %q template member %q not local", g.name, m.name)
 					strict = true
 					for pi, tn in program.inst_templates {
 						if tn != m.name || pi < 0 || pi >= len(program.procs) {

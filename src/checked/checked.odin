@@ -401,6 +401,9 @@ destroy_program :: proc(program: ^Program) {
 		delete(program.inst_keys)
 	}
 	if program.inst_templates != nil {
+		for _, k in program.inst_templates {
+			delete(k)
+		}
 		delete(program.inst_templates)
 	}
 	if program.inst_procs != nil {
