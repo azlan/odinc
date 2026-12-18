@@ -11,8 +11,9 @@ Long-term codegen end goal: own QBE-class backend (`docs/qbe_backend_design.md`)
 **Session objective:** handle all of Odin's standard library, then real incremental
 compilation.
 
-Reference compiler for language semantics: official Odin `dev-2026-12:2666f9c85`
-(source/tests at `/home/server/code/Odin`). Oracle for behavior, not a code model.
+Reference compiler for language semantics: official Odin (source/tests at
+`/home/server/code/Odin`, which moved to `210bf08f5` on 2026-12-18 - earlier
+work was against `dev-2026-12:2666f9c85`). Oracle for behavior, not a code model.
 
 ## Quick commands
 
