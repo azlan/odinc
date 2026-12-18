@@ -8984,6 +8984,72 @@ main :: proc() {
 	for v, i in 0..<n { i = 1 }
 }'
 
+# The unroll tail over a runtime length: .Loop and .Unrolled run every
+# element, .None traps at the tail's first index when the count is not a
+# multiple (the oracle's bounds trap; odinc aborts with a message).
+build_and_run unroll_tail_loop_short 42 'package main
+main :: proc() -> int {
+	s := []int{1, 2, 3, 4, 5}
+	n := 0
+	lanes := 0
+	#unroll(2) for v, i, lane in s {
+		if lane != i % 2 { return 1 }
+		n += 1
+		lanes = lanes*10 + lane
+	}
+	if n != 5 || lanes != 1010 { return 2 }
+	return 42
+}'
+
+build_and_run unroll_tail_unrolled_short 42 'package main
+main :: proc() -> int {
+	s := []int{1, 2, 3, 4, 5}
+	n := 0
+	lanes := 0
+	#unroll(2, tail=.Unrolled) for v, i, lane in s {
+		if lane != i % 2 { return 1 }
+		n += 1
+		lanes = lanes*10 + lane
+	}
+	if n != 5 || lanes != 1010 { return 2 }
+	return 42
+}'
+
+build_and_run unroll_tail_none_multiple 42 'package main
+main :: proc() -> int {
+	s := []int{1, 2, 3, 4}
+	n := 0
+	#unroll(2, tail=.None) for v, i, lane in s {
+		if lane != i % 2 { return 1 }
+		n += 1
+	}
+	if n != 4 { return 2 }
+	s2 := []int{}
+	#unroll(2, tail=.None) for v in s2 { _ = v }
+	return 42
+}'
+
+expect_runtime_failure unroll_tail_none_short "tail=.None" 'package main
+import "core:fmt"
+main :: proc() {
+	s := []int{10, 20, 30, 40, 50}
+	#unroll(2, tail=.None) for v, i, lane in s {
+		fmt.printfln("v=%d i=%d lane=%d", v, i, lane)
+	}
+}'
+
+expect_runtime_failure unroll_tail_none_lt_n "tail=.None" 'package main
+main :: proc() {
+	s := []int{1}
+	#unroll(4, tail=.None) for v in s { _ = v }
+}'
+
+expect_reject unroll_reverse_rejected "#reverse can only be applied" 'package main
+main :: proc() {
+	s := []int{1, 2}
+	#reverse #unroll(2) for v in s { _ = v }
+}'
+
 # `#unroll` reject cases: the count and tail arguments and the lane variable.
 expect_reject unroll_lane_needs_count "expected a maximum of 2 identifiers" 'package main
 main :: proc() {

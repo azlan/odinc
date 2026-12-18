@@ -29,6 +29,13 @@ groups use `lane = 0..N-1`, and the default `.Loop` tail continues the same
 `i % N` pattern (so `#unroll(2)` over five elements yields lanes
 `0,1,0,1,0`).
 
+For-in loop variables are immutable, like the oracle: the value, index, lane,
+map key and map value cannot be assigned, field-assigned or addressed (in any
+scope), and `&index`, `&map key`, `&range element` and `&string rune` in the
+loop header are rejected. A `&` value is a reference and stays mutable, and
+indexing, dereferencing or a field through a pointer still reaches mutable
+storage.
+
 ## Where odinc implements it
 
 - `ast.Stmt` stores `unroll` (the directive was applied), and `unroll_args`,
@@ -41,17 +48,19 @@ groups use `lane = 0..N-1`, and the default `.Loop` tail continues the same
   collection loop (arrays, slices, dynamic arrays, SOA), enum iteration, and
   parser2's range desugar. String, map and bit-set iteration reject `#unroll`
   exactly like the oracle.
+- Loop variables are declared as immutable locals (`checked.Local.immutable`)
+  and assignments/address-of to them are rejected.
 
 ## Known gaps
 
 odinc does not actually unroll: the loop runs one iteration at a time, so
 `lane = i % N` matches the oracle's observable values for `tail=.Loop` and
-`tail=.Unrolled` but `tail=.None` never traps at runtime, and `tail=.Unrolled`
-does not get its bounds-check differences. Compile-time count checks for
-`tail=.None` exist for fixed arrays, enums and fixed SOA; runtime lengths are
-not checked. Range loops are desugared by parser2 before sema, so their
-`#unroll` arguments (other than the lane) are not validated - only the lane
-itself is.
-Lane (and every other loop variable) is writable in odinc: official Odin
-rejects `lane = 1`. A count that is only a local constant is not resolved yet
-(file-scope constants are).
+`tail=.Unrolled`, and `tail=.Unrolled` does not get its bounds-check
+differences. For collection loops `tail=.None` runs the whole groups and then
+aborts at the tail's first index with a message (exit 1) where the oracle's
+runtime tail check raises a bounds trap (SIGILL); with `#no_bounds_check` odinc
+does not check, like the oracle. Compile-time count checks for `tail=.None`
+exist for fixed arrays, enums and fixed SOA. Range loops are desugared by
+parser2 before sema, so their `#unroll` arguments are not validated and
+`tail=.None` does not trap for them. A count that is only a local constant is
+not resolved yet (file-scope constants are).
