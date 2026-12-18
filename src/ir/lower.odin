@@ -139,6 +139,24 @@ lower_failf :: proc(l: ^Lowerer, format: string, args: ..any) {
 	}
 }
 
+// type_is_simd_or_matrix reports whether a type (through pointers and
+// distincts) is a SIMD or matrix type, whose values are not scalar words.
+@(private)
+type_is_simd_or_matrix :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
+	t := type_id
+	if t == types.INVALID {
+		return false
+	}
+	if types.kind_of(tt, t) == .Pointer {
+		t = types.elem_of(tt, t)
+	}
+	for types.is_distinct(tt, t) {
+		t = types.elem_of(tt, t)
+	}
+	k := types.kind_of(tt, t)
+	return k == .Simd || k == .Matrix
+}
+
 // proc_type_uses_sret reports whether a single-result procedure returns its
 // result through a hidden pointer, mirroring classify_arguments in the direct
 // emitter: an aggregate-kind result larger than 16 bytes.
@@ -176,6 +194,21 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	l.no_bounds_check = pd.no_bounds_check
 	if pd.is_foreign || pd.is_asm || pd.is_stub || pd.is_builtin_wrapper {
 		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
+	}
+	if len(pd.name) >= 10 && pd.name[:10] == "__builtin$" {
+		// Compiler builtin stubs (cpuid, xgetbv, ...): the direct emitter
+		// implements them by name; the checked stub body returns zeros.
+		return false, fmt.aprintf("builtin stub procedure (%s)", pd.name)
+	}
+	for local in pd.locals {
+		if type_is_simd_or_matrix(tt, local.type) {
+			return false, fmt.aprintf("simd/matrix local in '%s'", pd.name)
+		}
+	}
+	for r in pd.returns {
+		if type_is_simd_or_matrix(tt, r.type) {
+			return false, fmt.aprintf("simd/matrix result in '%s'", pd.name)
+		}
 	}
 	multi := len(pd.returns) > 1 || (len(pd.returns) == 1 && proc_type_uses_sret(tt, pd.returns[0].type))
 	if multi {
