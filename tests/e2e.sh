@@ -5574,6 +5574,16 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run non_temporal_load_store 42 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	x := u32(7)
+	intrinsics.non_temporal_store(&x, u32(9))
+	if intrinsics.non_temporal_load(&x) != 9 { return 1 }
+	if x != 9 { return 2 }
+	return 42
+}'
+
 build_and_run directive_procedures 42 'package main
 #force_inline
 top :: proc(x: int) -> int { return x + 1 }
