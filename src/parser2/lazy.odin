@@ -230,7 +230,7 @@ parse_body_lazy :: proc(p: ^Parser) -> ^Node {
 	p.curr_token = p.tokens[close_index]
 	p.tokens[p.prev_index] = p.tokens[close_index - 1]
 	close := expect_token(p, .Token_CloseBrace)
-	placeholder := ast_block_stmt(p, nil, open, close)
+	placeholder := ast_block_stmt(p, nil, &open, &close)
 	placeholder.is_deferred = true
 	lb := new(Lazy_Body)
 	lb.parser = snap

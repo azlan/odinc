@@ -48,7 +48,7 @@ convert_stmt_to_body :: proc(p: ^Parser, stmt: ^Node) -> ^Node {
 	// like it starts on its last line (and break the same-line 'do' check).
 	open := token_of_node(stmt)
 	close := token_of_node(stmt)
-	return ast_block_stmt(p, single_list(p.out, stmt), open, close)
+	return ast_block_stmt(p, single_list(p.out, stmt), &open, &close)
 }
 
 parse_body :: proc(p: ^Parser) -> ^Node {
@@ -64,7 +64,7 @@ parse_body :: proc(p: ^Parser) -> ^Node {
 
 	p.expr_level = prev_expr_level
 	p.allow_newline = prev_allow_newline
-	return ast_block_stmt(p, stmts, open, close)
+	return ast_block_stmt(p, stmts, &open, &close)
 }
 
 ast_on_same_line :: proc(p: ^Parser, x: Token, y: ^Node) -> bool {
@@ -200,7 +200,7 @@ parse_if_stmt :: proc(p: ^Parser) -> ^Node {
 		}
 	}
 
-	return ast_if_stmt(p, token, init, cond, body, else_stmt)
+	return ast_if_stmt(p, &token, init, cond, body, else_stmt)
 }
 
 parse_when_stmt :: proc(p: ^Parser) -> ^Node {
@@ -439,7 +439,7 @@ parse_switch_stmt :: proc(p: ^Parser) -> ^Node {
 			blank_token.text = "_"
 			node_list_push(p.out, &lhs_tmp, ast_ident(p, blank_token))
 			node_list_push(p.out, &rhs_tmp, parse_expr(p, true))
-			tag = ast_assign_stmt(p, token, finish_list(p.out, &lhs_tmp), finish_list(p.out, &rhs_tmp))
+			tag = ast_assign_stmt(p, &token, finish_list(p.out, &lhs_tmp), finish_list(p.out, &rhs_tmp))
 			is_type_switch = true
 		} else {
 			tag = parse_simple_stmt(p, {.In})
@@ -465,7 +465,7 @@ parse_switch_stmt :: proc(p: ^Parser) -> ^Node {
 	parse_nesting_pop(p)
 
 	close := expect_token(p, .Token_CloseBrace)
-	body := ast_block_stmt(p, finish_list(p.out, &list_tmp), open, close)
+	body := ast_block_stmt(p, finish_list(p.out, &list_tmp), &open, &close)
 
 	if is_type_switch {
 		n := new_node(p.out, .Type_Switch_Stmt, token.pos)
@@ -569,7 +569,7 @@ parse_foreign_block :: proc(p: ^Parser, token: Token) -> ^Node {
 	}
 
 	close := expect_token(p, .Token_CloseBrace)
-	body := ast_block_stmt(p, finish_list(p.out, &decls_tmp), open, close)
+	body := ast_block_stmt(p, finish_list(p.out, &decls_tmp), &open, &close)
 	decl := ast_foreign_block_decl(p, token, foreign_library, body)
 	expect_semicolon(p)
 	return decl
@@ -606,7 +606,7 @@ parse_foreign_decl :: proc(p: ^Parser) -> ^Node {
 			expect_closing_brace_of_field_list(p)
 		} else {
 			path := expect_token(p, .Token_String)
-			node_list_push(p.out, &paths_tmp, ast_basic_lit(p, path))
+			node_list_push(p.out, &paths_tmp, ast_basic_lit(p, &path))
 		}
 
 		s: ^Node
@@ -643,7 +643,7 @@ parse_attribute :: proc(p: ^Parser, token: Token, open_kind: Kind, close_kind: K
 				if p.curr_token.kind == .Token_Eq {
 					eq := expect_token(p, .Token_Eq)
 					value := parse_value(p)
-					elem = ast_field_value(p, elem, value, eq)
+					elem = ast_field_value(p, elem, value, &eq)
 				}
 				node_list_push(p.out, &elems_tmp, elem)
 				if !allow_field_separator(p) {
@@ -709,7 +709,7 @@ parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
 						syntax_error(p, token_of_node(arg), "Expected an identifier for 'key=value'")
 					}
 					value := parse_value(p)
-					arg = ast_field_value(p, arg, value, eq)
+					arg = ast_field_value(p, arg, value, &eq)
 				}
 				node_list_push(p.out, &args_tmp, arg)
 				if !allow_field_separator(p) {
@@ -861,7 +861,7 @@ parse_stmt_inner :: proc(p: ^Parser) -> ^Node {
 			if token_is_newline(p.curr_token) {
 				// Standalone directive line: it applies to the next declaration
 				// and is dropped, like the production parser's skip_directives.
-				return ast_empty_stmt(p, hash_token)
+				return ast_empty_stmt(p, &hash_token)
 			}
 			expr := parse_inlining_or_tailing_operand(p, name)
 			stmt := ast_expr_stmt(p, expr)
@@ -921,7 +921,7 @@ parse_stmt_inner :: proc(p: ^Parser) -> ^Node {
 		return block
 
 	case .Token_Semicolon:
-		s := ast_empty_stmt(p, token)
+		s := ast_empty_stmt(p, &token)
 		expect_semicolon(p)
 		return s
 
@@ -1026,7 +1026,7 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
 			syntax_error(p, token, "No right-hand side in assignment statement.")
 			return ast_bad_stmt(p, token, p.curr_token)
 		}
-		return ast_assign_stmt(p, token, lhs, rhs)
+		return ast_assign_stmt(p, &token, lhs, rhs)
 
 	case .Token_in:
 		if .In in flags {
@@ -1039,7 +1039,7 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
 			p.allow_unambiguous_literal = prev_ual
 			p.allow_range = prev_allow_range
 
-			return ast_assign_stmt(p, token, lhs, single_list(p.out, expr))
+			return ast_assign_stmt(p, &token, lhs, single_list(p.out, expr))
 		}
 
 	case .Token_Colon:

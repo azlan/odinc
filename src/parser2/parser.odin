@@ -498,7 +498,7 @@ ast_ident :: proc(p: ^Parser, token: Token) -> ^Node {
 	return n
 }
 
-ast_basic_lit :: proc(p: ^Parser, token: Token) -> ^Node {
+ast_basic_lit :: proc(p: ^Parser, token: ^Token) -> ^Node {
 	n := new_node(p.out, .Basic_Lit, token.pos)
 	n.text = token.text
 	n.end = token.end
@@ -539,7 +539,7 @@ ast_binary_expr :: proc(p: ^Parser, op: ^Token, left: ^Node, right: ^Node) -> ^N
 	return n
 }
 
-ast_paren_expr :: proc(p: ^Parser, expr: ^Node, open: Token, close: Token) -> ^Node {
+ast_paren_expr :: proc(p: ^Parser, expr: ^Node, open: ^Token, close: ^Token) -> ^Node {
 	n := new_node(p.out, .Paren_Expr, open.pos)
 	n.a = expr
 	n.end = close.end
@@ -562,20 +562,20 @@ ast_selector_expr :: proc(p: ^Parser, token: ^Token, expr: ^Node, selector: ^Nod
 	return n
 }
 
-ast_selector_call_expr :: proc(p: ^Parser, token: Token, expr: ^Node, call: ^Node) -> ^Node {
+ast_selector_call_expr :: proc(p: ^Parser, token: ^Token, expr: ^Node, call: ^Node) -> ^Node {
 	n := new_node(p.out, .Selector_Call_Expr, token.pos)
 	n.a = expr
 	n.b = call
 	return n
 }
 
-ast_implicit_selector_expr :: proc(p: ^Parser, token: Token, selector: ^Node) -> ^Node {
+ast_implicit_selector_expr :: proc(p: ^Parser, token: ^Token, selector: ^Node) -> ^Node {
 	n := new_node(p.out, .Implicit_Selector_Expr, token.pos)
 	n.b = selector
 	return n
 }
 
-ast_index_expr :: proc(p: ^Parser, expr: ^Node, index: ^Node, open: Token, close: Token) -> ^Node {
+ast_index_expr :: proc(p: ^Parser, expr: ^Node, index: ^Node, open: ^Token, close: ^Token) -> ^Node {
 	n := new_node(p.out, .Index_Expr, open.pos)
 	n.a = expr
 	n.b = index
@@ -630,7 +630,7 @@ ast_or_branch_expr :: proc(p: ^Parser, expr: ^Node, token: ^Token, label: ^Node)
 	return n
 }
 
-ast_type_assertion :: proc(p: ^Parser, expr: ^Node, dot: Token, type_: ^Node) -> ^Node {
+ast_type_assertion :: proc(p: ^Parser, expr: ^Node, dot: ^Token, type_: ^Node) -> ^Node {
 	n := new_node(p.out, .Type_Assertion, dot.pos)
 	n.a = expr
 	n.b = type_
@@ -666,7 +666,7 @@ ast_ternary_when_expr :: proc(p: ^Parser, x: ^Node, cond: ^Node, y: ^Node) -> ^N
 	return n
 }
 
-ast_field_value :: proc(p: ^Parser, field: ^Node, value: ^Node, eq: Token) -> ^Node {
+ast_field_value :: proc(p: ^Parser, field: ^Node, value: ^Node, eq: ^Token) -> ^Node {
 	n := new_node(p.out, .Field_Value, u32(field.begin))
 	n.a = field
 	n.b = value
@@ -695,7 +695,7 @@ ast_field_list :: proc(p: ^Parser, begin: ^Token, params: []^Node) -> ^Node {
 	return n
 }
 
-ast_ellipsis :: proc(p: ^Parser, token: Token, expr: ^Node) -> ^Node {
+ast_ellipsis :: proc(p: ^Parser, token: ^Token, expr: ^Node) -> ^Node {
 	n := new_node(p.out, .Ellipsis, token.pos)
 	n.a = expr
 	return n
@@ -708,7 +708,7 @@ ast_proc_type :: proc(p: ^Parser, proc_token: ^Token, params: ^Node, results: ^N
 	return n
 }
 
-ast_proc_lit :: proc(p: ^Parser, type_: ^Node, body: ^Node, tags: u32, where_token: Token, where_clauses: []^Node) -> ^Node {
+ast_proc_lit :: proc(p: ^Parser, type_: ^Node, body: ^Node, tags: u32, where_token: ^Token, where_clauses: []^Node) -> ^Node {
 	n := new_node(p.out, .Proc_Lit, u32(type_.begin))
 	n.a = type_
 	n.b = body
@@ -948,7 +948,7 @@ ast_expr_stmt :: proc(p: ^Parser, expr: ^Node) -> ^Node {
 	return n
 }
 
-ast_assign_stmt :: proc(p: ^Parser, op: Token, lhs: []^Node, rhs: []^Node) -> ^Node {
+ast_assign_stmt :: proc(p: ^Parser, op: ^Token, lhs: []^Node, rhs: []^Node) -> ^Node {
 	n := new_node(p.out, .Assign_Stmt, op.pos)
 	n.op = op.kind
 	n.list = lhs
@@ -956,14 +956,14 @@ ast_assign_stmt :: proc(p: ^Parser, op: Token, lhs: []^Node, rhs: []^Node) -> ^N
 	return n
 }
 
-ast_block_stmt :: proc(p: ^Parser, stmts: []^Node, open: Token, close: Token) -> ^Node {
+ast_block_stmt :: proc(p: ^Parser, stmts: []^Node, open: ^Token, close: ^Token) -> ^Node {
 	n := new_node(p.out, .Block_Stmt, open.pos)
 	n.list = stmts
 	n.end = close.end
 	return n
 }
 
-ast_if_stmt :: proc(p: ^Parser, token: Token, init: ^Node, cond: ^Node, body: ^Node, else_stmt: ^Node) -> ^Node {
+ast_if_stmt :: proc(p: ^Parser, token: ^Token, init: ^Node, cond: ^Node, body: ^Node, else_stmt: ^Node) -> ^Node {
 	n := new_node(p.out, .If_Stmt, token.pos)
 	n.a = init
 	n.b = cond
@@ -1039,7 +1039,7 @@ ast_using_stmt :: proc(p: ^Parser, token: Token, list: []^Node) -> ^Node {
 	return n
 }
 
-ast_empty_stmt :: proc(p: ^Parser, token: Token) -> ^Node {
+ast_empty_stmt :: proc(p: ^Parser, token: ^Token) -> ^Node {
 	n := new_node(p.out, .Empty_Stmt, token.pos)
 	n.text = token.text
 	return n
@@ -1164,7 +1164,7 @@ parse_element_list :: proc(p: ^Parser) -> []^Node {
 		if p.curr_token.kind == .Token_Eq {
 			eq := expect_token(p, .Token_Eq)
 			value := parse_value(p)
-			elem = ast_field_value(p, elem, value, eq)
+			elem = ast_field_value(p, elem, value, &eq)
 		}
 		node_list_push(p.out, &tmp, elem)
 		if !allow_field_separator(p) {
@@ -1283,7 +1283,7 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 
 		arg := parse_expr(p, false)
 		if prefix_ellipsis && arg != nil {
-			arg = ast_ellipsis(p, ellipsis, arg)
+			arg = ast_ellipsis(p, &ellipsis, arg)
 		}
 		if p.curr_token.kind == .Token_Eq {
 			eq := expect_token(p, .Token_Eq)
@@ -1291,7 +1291,7 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 				syntax_error(p, ellipsis, "'..' must be applied to value rather than the field name")
 			}
 			value := parse_value(p)
-			arg = ast_field_value(p, arg, value, eq)
+			arg = ast_field_value(p, arg, value, &eq)
 		} else if seen_ellipsis {
 			syntax_error(p, operand_token(p, arg), "Positional arguments are not allowed after '..'")
 		}
@@ -1313,7 +1313,8 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 	call := ast_call_expr(p, operand, args, &open_paren, &close_paren)
 	o := unparen_expr(operand)
 	if o != nil && o.kind == .Selector_Expr && o.op == .Token_ArrowRight {
-		return ast_selector_call_expr(p, operand_token(p, o), o, call)
+		tok := operand_token(p, o)
+		return ast_selector_call_expr(p, &tok, o, call)
 	}
 	return call
 }
@@ -1353,12 +1354,12 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 				expect_token_only(p, .Token_OpenParen)
 				type_ := parse_type(p)
 				expect_token_only(p, .Token_CloseParen)
-				operand = ast_type_assertion(p, operand, token, type_)
+				operand = ast_type_assertion(p, operand, &token, type_)
 			case .Token_Question:
 				parse_check_or_return(p, operand, ".? based type assertion")
 				question := expect_token(p, .Token_Question)
 				type_ := ast_unary_expr(p, &question, nil)
-				operand = ast_type_assertion(p, operand, token, type_)
+				operand = ast_type_assertion(p, operand, &token, type_)
 			case:
 				syntax_error(p, p.curr_token, "Expected a selector")
 				advance_token(p)
@@ -1384,7 +1385,7 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			if p.curr_token.kind == .Token_CloseBracket {
 				syntax_error(p, p.curr_token, "Expected an operand, got ]")
 				close := expect_token(p, .Token_CloseBracket)
-				operand = ast_index_expr(p, operand, nil, open, close)
+				operand = ast_index_expr(p, operand, nil, &open, &close)
 				p.allow_range = prev_allow_range
 				continue
 			}
@@ -1429,7 +1430,7 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 				}
 			} else {
 				parse_check_or_return(p, operand, "index expression")
-				operand = ast_index_expr(p, operand, indices[0], open, close)
+				operand = ast_index_expr(p, operand, indices[0], &open, &close)
 			}
 			p.allow_range = prev_allow_range
 
@@ -1533,7 +1534,7 @@ parse_unary_expr :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		token := expect_token(p, .Token_Period)
 		ident := parse_ident(p)
 		parse_nesting_pop(p)
-		return ast_implicit_selector_expr(p, token, ident)
+		return ast_implicit_selector_expr(p, &token, ident)
 	}
 
 	outer_peak := p.nesting_peak

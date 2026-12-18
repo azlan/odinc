@@ -301,7 +301,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		p.expr_level = prev_expr_level
 
 		close := expect_token(p, .Token_CloseParen)
-		return ast_paren_expr(p, operand, open, close)
+		return ast_paren_expr(p, operand, &open, &close)
 
 	case .Token_distinct:
 		token := expect_token(p, .Token_distinct)
@@ -487,7 +487,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			if where_token.kind != .Token_Invalid {
 				syntax_error(p, where_token, "'where' clauses are not allowed on procedure literals without a defined body (replaced with ---)")
 			}
-			return ast_proc_lit(p, type_, nil, tags, where_token, where_clauses)
+			return ast_proc_lit(p, type_, nil, tags, &where_token, where_clauses)
 		} else if p.curr_token.kind == .Token_OpenBrace {
 			p.out.proc_bodies += 1
 			curr_proc := p.curr_proc
@@ -517,14 +517,14 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			if tags & PROC_TAG_TYPE_ASSERT != 0 {
 				body.state_flags |= STATE_FLAG_TYPE_ASSERT
 			}
-			return ast_proc_lit(p, type_, body, tags, where_token, where_clauses)
+			return ast_proc_lit(p, type_, body, tags, &where_token, where_clauses)
 		} else if allow_token(p, .Token_do) {
 			curr_proc := p.curr_proc
 			p.curr_proc = type_
 			body := convert_stmt_to_body(p, parse_stmt(p))
 			p.curr_proc = curr_proc
 			syntax_error(p, body == nil ? token : token_of_node(body), "'do' for procedure bodies is not allowed, prefer {}")
-			return ast_proc_lit(p, type_, body, tags, where_token, where_clauses)
+			return ast_proc_lit(p, type_, body, tags, &where_token, where_clauses)
 		}
 
 		if tags != 0 {
@@ -1001,7 +1001,7 @@ parse_var_type :: proc(p: ^Parser, allow_ellipsis: bool, allow_typeid_token: boo
 			syntax_error(p, tok, "variadic field missing type after '..'")
 			type_ = ast_bad_expr(p, tok, p.curr_token)
 		}
-		return ast_ellipsis(p, tok, type_)
+		return ast_ellipsis(p, &tok, type_)
 	}
 	type_: ^Node
 	if allow_typeid_token && p.curr_token.kind == .Token_typeid {
@@ -1551,7 +1551,8 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 		operand = parse_asm_register(p)
 
 	case .Token_Integer, .Token_Float, .Token_Rune:
-		return ast_basic_lit(p, p.tokens[advance_token(p)])
+		tok := p.tokens[advance_token(p)]
+		return ast_basic_lit(p, &tok)
 
 	case .Token_Add, .Token_Sub, .Token_Xor:
 		token := p.tokens[advance_token(p)]
@@ -1680,7 +1681,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 		index := parse_asm_operand(p, false)
 		close := expect_token(p, .Token_CloseBracket)
 		p.expr_level -= 1
-		operand = ast_index_expr(p, operand, index, open, close)
+		operand = ast_index_expr(p, operand, index, &open, &close)
 	}
 
 	if allow_memory_operand && asm_operand_is_shiftable(operand) {
