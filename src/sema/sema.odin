@@ -28805,6 +28805,181 @@ subst_sizeof_type_locals :: proc(c: ^Checker, te: ^ast.Type_Expr) {
 	subst_sizeof_type_locals(c, te.key_elem)
 }
 
+// Resolved `#unroll(...)` arguments of a loop statement.
+Unroll_Info :: struct {
+	count: i64, // -1 when there is no count
+	tail: ast.Unroll_Tail,
+	tail_pos: int,
+	// False when an argument was rejected: the check must fail so the
+	// diagnostic is not dropped (the driver ignores diags of a successful
+	// check).
+	ok: bool,
+}
+
+// const_eval_quiet evaluates a constant expression without letting its own
+// diagnostics escape: the #unroll argument check reports one message of its
+// own instead of whatever the evaluator would say.
+@(private)
+const_eval_quiet :: proc(c: ^Checker, e: ^ast.Expr, expected: types.ID) -> (val: Const_Value, ok: bool) {
+	if c.const_env == nil || e == nil {
+		return {}, false
+	}
+	env := c.const_env
+	saved_diags := env.diags
+	saved_expected := env.expected_type
+	scratch: diag.List
+	env.diags = &scratch
+	env.expected_type = expected
+	val, ok = const_eval_expr(env, e, false)
+	env.diags = saved_diags
+	env.expected_type = saved_expected
+	diag.destroy(&scratch)
+	return val, ok
+}
+
+@(private)
+unroll_tail_member :: proc(name: string) -> (ast.Unroll_Tail, bool) {
+	switch name {
+	case "Loop":
+		return .Loop, true
+	case "Unrolled":
+		return .Unrolled, true
+	case "None":
+		return .None, true
+	}
+	return .Loop, false
+}
+
+// resolve_unroll_args evaluates the `#unroll(...)` arguments stored on a loop.
+// The first argument is the count (a constant integer >= 1, at most 1024);
+// later arguments must be named `tail=<constant Unroll_Tail>`.
+@(private)
+resolve_unroll_args :: proc(c: ^Checker, stmt: ^ast.Stmt) -> Unroll_Info {
+	u := Unroll_Info{count = -1, ok = true}
+	seen_tail := false
+	for arg, i in stmt.unroll_args {
+		if arg.name != "" {
+			if arg.name != "tail" {
+				diag.add(c.diags, arg.name_pos, "unknown #unroll argument '%s', expected 'tail'", arg.name)
+				u.ok = false
+				continue
+			}
+			if seen_tail {
+				diag.add(c.diags, arg.name_pos, "duplicate #unroll argument 'tail'")
+				u.ok = false
+				continue
+			}
+			seen_tail = true
+			u.tail_pos = arg.name_pos
+			if i == 0 {
+				diag.add(c.diags, arg.name_pos, "'tail' needs an unroll count before it, e.g. '#unroll(4, tail=.Unrolled)'")
+				u.ok = false
+			}
+			e := arg.expr
+			if e == nil {
+				continue
+			}
+			// `.None` and its qualified spellings are matched by member name:
+			// the implicit selector has no type without a type hint.
+			if e.kind == .Implicit_Selector || e.kind == .Field {
+				if tail, tail_ok := unroll_tail_member(e.name); tail_ok {
+					u.tail = tail
+					continue
+				}
+			}
+			tail_id := types.find_named(&c.program.types, "Unroll_Tail")
+			val, val_ok := const_eval_quiet(c, e, tail_id)
+			if val_ok && tail_id != types.INVALID && val.type == tail_id && !val.int_wide && val.int_value <= 2 {
+				u.tail = ast.Unroll_Tail(u8(val.int_value))
+			} else {
+				diag.add(c.diags, e.pos, "expected a constant of type 'intrinsics.Unroll_Tail' for 'tail', i.e. '.Loop', '.Unrolled', or '.None'")
+				u.ok = false
+			}
+			continue
+		}
+		if i > 0 {
+			diag.add(c.diags, arg.expr != nil ? arg.expr.pos : arg.name_pos, "expected a named argument after the unroll count, e.g. 'tail=.Unrolled'")
+			u.ok = false
+			continue
+		}
+		e := arg.expr
+		if e == nil {
+			continue
+		}
+		val, val_ok := const_eval_quiet(c, e, types.INVALID)
+		if !val_ok || !types.is_integer(&c.program.types, val.type) {
+			diag.add(c.diags, e.pos, "expected a constant integer for #unroll")
+			u.ok = false
+			continue
+		}
+		if val.int_wide || i64(val.int_value) < 1 {
+			diag.add(c.diags, e.pos, "expected a constant integer >= 1 for #unroll, got %d", i64(val.int_value))
+			u.ok = false
+			continue
+		}
+		if i64(val.int_value) > 1024 {
+			diag.add(c.diags, e.pos, "too large of a value for #unroll, got %d, expected <= 1024", i64(val.int_value))
+			u.ok = false
+			continue
+		}
+		u.count = i64(val.int_value)
+	}
+	return u
+}
+
+// check_unroll_names validates how many loop variables a for-in form binds:
+// a value and an index, plus the lane when there is an unroll count.
+@(private)
+check_unroll_names :: proc(c: ^Checker, stmt: ^ast.Stmt, unroll: Unroll_Info) -> bool {
+	max_names := 3 if unroll.count > 0 else 2
+	if len(stmt.names) > max_names {
+		if !(stmt.unroll && unroll.count < 0 && len(stmt.names) == 3) {
+			// (the lane error was already reported for `#unroll` without a count)
+			diag.add(c.diags, stmt.name_positions[max_names], "expected a maximum of %d identifiers, got %d", max_names, len(stmt.names))
+		}
+		return false
+	}
+	return true
+}
+
+// iterable_const_len returns the compile-time element count of a for-in
+// collection, when it has one (fixed arrays, enumerated arrays, fixed #soa).
+@(private)
+iterable_const_len :: proc(c: ^Checker, ty: types.ID) -> (int, bool) {
+	if ty == types.INVALID {
+		return 0, false
+	}
+	t := ty
+	if types.kind_of(&c.program.types, t) == .Pointer {
+		t = types.elem_of(&c.program.types, t)
+	}
+	for types.is_distinct(&c.program.types, t) {
+		t = types.elem_of(&c.program.types, t)
+	}
+	info := types.info_of(&c.program.types, t)
+	#partial switch types.kind_of(&c.program.types, t) {
+	case .Array:
+		return info.array_len, true
+	case .Soa:
+		if info.soa_kind == 1 {
+			return info.array_len, true
+		}
+	}
+	return 0, false
+}
+
+// lane_expr synthesizes `index % N`, the value of the lane loop variable.
+@(private)
+lane_expr :: proc(idx_name: string, count: i64, pos: int) -> ^ast.Expr {
+	mod := new(ast.Expr)
+	mod.kind = .Binary
+	mod.pos = pos
+	mod.binary_op = .Mod
+	mod.left = synth_ident(idx_name, pos)
+	mod.right = synth_int(u64(count), pos)
+	return mod
+}
+
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	// NOTE: defer inside the if-block would run at if-scope exit, not here.
 	nbc_added := stmt.no_bounds_check
@@ -29978,10 +30153,28 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		return s, true
 
 	case .For_Iter:
+		unroll := Unroll_Info{count = -1}
+		if stmt.unroll {
+			unroll = resolve_unroll_args(c, stmt)
+			if len(stmt.names) > 2 && unroll.count < 0 {
+				diag.add(c.diags, stmt.name_positions[2], "a third value, the lane, needs an unroll count, e.g. '#unroll(4) for x, i, lane in s'")
+				unroll.ok = false
+			}
+			if stmt.iter_ref3 && unroll.count > 0 {
+				diag.add(c.diags, stmt.name_positions[2], "the lane variable '%s' cannot be made addressable", stmt.names[2])
+				unroll.ok = false
+			}
+			if !unroll.ok {
+				return nil, false
+			}
+		}
 		if stmt.init != nil {
 			outer_blk_fi := new_stmt(c, .Block, stmt.pos)
 			inner_fi := stmt^
 			inner_fi.init = nil
+			// The arguments were resolved above; do not resolve them twice.
+			inner_fi.unroll = false
+			inner_fi.unroll_args = nil
 			outer_blk_fi.body = make([]^checked.Stmt, 2)
 			init_checked_fi, init_fi_ok := check_stmt(c, stmt.init)
 			if !init_fi_ok {
@@ -30088,6 +30281,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 			}
 			if types.kind_of(&c.program.types, map_iter_ty) == .Map {
+				if stmt.unroll {
+					diag.add(c.diags, stmt.expr.pos, "cannot iterate over a map in an '#unroll for' statement")
+					return nil, false
+				}
+				if len(stmt.names) > 2 {
+					diag.add(c.diags, stmt.name_positions[2], "expected a maximum of 2 identifiers, got %d", len(stmt.names))
+					return nil, false
+				}
 				minfo := types.info_of(&c.program.types, map_iter_ty)
 				fs := new_stmt(c, .For_Map, pos)
 				fs.expr = probe
@@ -30142,6 +30343,13 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			enum_iter_id := enum_probe_id
 			ei_ptr := find_enum_info(c.enums, enum_iter_id)
 			if ei_ptr != nil {
+				if !check_unroll_names(c, stmt, unroll) {
+					return nil, false
+				}
+				if unroll.tail == .None && unroll.count > 1 && len(ei_ptr.members) % int(unroll.count) != 0 {
+					diag.add(c.diags, unroll.tail_pos, "#unroll(%d, tail=.None) needs a count that is a multiple of %d, got %d", unroll.count, unroll.count, len(ei_ptr.members))
+					return nil, false
+				}
 				arr_te_named := new(ast.Type_Expr)
 				arr_te_named.kind = .Named
 				arr_te_named.pos = pos
@@ -30192,20 +30400,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				post_e.lhs = synth_ident(idx_name_e, pos)
 				post_e.expr = synth_int(1, pos)
 				prepend_e := 1
-				if len(stmt.names) == 2 { prepend_e = 2 }
+				if len(stmt.names) >= 2 { prepend_e += 1 }
+				has_lane_e := len(stmt.names) >= 3 && unroll.count > 0
+				if has_lane_e { prepend_e += 1 }
 				loop_body_e := make([]^ast.Stmt, prepend_e + 1)
 				lbi_e := 0
-				if len(stmt.names) == 2 {
-					index_decl_e := synth_stmt(.Var_Decl, stmt.name_positions[0])
-					index_decl_e.name = stmt.names[0]
-					index_decl_e.name_pos = stmt.name_positions[0]
-					index_decl_e.expr = synth_ident(idx_name_e, pos)
-					loop_body_e[lbi_e] = index_decl_e
-					lbi_e += 1
-				}
-				value_decl_e := synth_stmt(.Var_Decl, pos)
-				value_decl_e.name = stmt.names[len(stmt.names) - 1]
-				value_decl_e.name_pos = stmt.name_positions[len(stmt.names) - 1]
+				value_decl_e := synth_stmt(.Var_Decl, stmt.name_positions[0])
+				value_decl_e.name = stmt.names[0]
+				value_decl_e.name_pos = stmt.name_positions[0]
 				idx_expr_e := new(ast.Expr)
 				idx_expr_e.kind = .Index
 				idx_expr_e.pos = pos
@@ -30214,6 +30416,22 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				value_decl_e.expr = idx_expr_e
 				loop_body_e[lbi_e] = value_decl_e
 				lbi_e += 1
+				if len(stmt.names) >= 2 {
+					index_decl_e := synth_stmt(.Var_Decl, stmt.name_positions[1])
+					index_decl_e.name = stmt.names[1]
+					index_decl_e.name_pos = stmt.name_positions[1]
+					index_decl_e.expr = synth_ident(idx_name_e, pos)
+					loop_body_e[lbi_e] = index_decl_e
+					lbi_e += 1
+				}
+				if has_lane_e {
+					lane_decl_e := synth_stmt(.Var_Decl, stmt.name_positions[2])
+					lane_decl_e.name = stmt.names[2]
+					lane_decl_e.name_pos = stmt.name_positions[2]
+					lane_decl_e.expr = lane_expr(idx_name_e, unroll.count, pos)
+					loop_body_e[lbi_e] = lane_decl_e
+					lbi_e += 1
+				}
 				inner_e := synth_stmt(.Block, pos)
 				inner_e.body = stmt.body
 				inner_e.range_body = true
@@ -30255,6 +30473,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 			}
 			if bs_type_1 != types.INVALID {
+				if stmt.unroll {
+					diag.add(c.diags, stmt.expr.pos, "cannot iterate over a bit_set in an '#unroll for' statement")
+					return nil, false
+				}
+				if len(stmt.names) > 2 {
+					diag.add(c.diags, stmt.name_positions[2], "expected a maximum of 2 identifiers, got %d", len(stmt.names))
+					return nil, false
+				}
 				elem_bs := types.bitset_elem(&c.program.types, bs_type_1)
 				nbits_bs := types.info_of(&c.program.types, bs_type_1).array_len
 				iter_name_bs := synth_name("__bsiter_", counter)
@@ -30357,6 +30583,10 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 		}
 		if nret >= 2 {
+			if stmt.unroll {
+				diag.add(c.diags, stmt.expr.pos, "'#unroll for' requires a single-valued expression")
+				return nil, false
+			}
 			last_type := call_return_type_at(c, call_checked, nret - 1)
 			// The final value is the loop's ok flag: any boolean type
 			// (bool or b8/b16/b32/b64) is accepted, like the official
@@ -30410,6 +30640,38 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 		}
 		if iter_is_string && (stmt.expr.kind != .Call || nret == 1) && !stmt.reverse && !stmt.iter_ref {
+			if stmt.unroll && unroll.count > 0 {
+				diag.add(c.diags, stmt.expr.pos, "#unroll(%d) does not support strings", unroll.count)
+				return nil, false
+			}
+			if stmt.unroll {
+				str_t := probe_ty_outer
+				if stmt.expr.kind == .Call && call_checked != nil {
+					str_t = call_return_type_at(c, call_checked, 0)
+				}
+				if str_t == types.CSTRING || str_t == types.CSTRING16 {
+					diag.add(c.diags, stmt.expr.pos, "cannot iterate over a cstring in an '#unroll for' statement")
+					return nil, false
+				}
+				if unroll.count < 0 {
+					// A full unroll copies the body once per element, so the
+					// length must be known at compile time.
+					is_const_str := stmt.expr.kind == .String_Literal
+					if !is_const_str {
+						if val, val_ok := const_eval_quiet(c, stmt.expr, types.INVALID); val_ok && (val.type == types.STRING || types.kind_of(&c.program.types, val.type) == .String) {
+							is_const_str = true
+						}
+					}
+					if !is_const_str {
+						diag.add(c.diags, stmt.expr.pos, "An '#unroll for' expression must be known at compile time")
+						return nil, false
+					}
+				}
+			}
+			if len(stmt.names) > 2 {
+				diag.add(c.diags, stmt.name_positions[2], "expected a maximum of 2 identifiers, got %d", len(stmt.names))
+				return nil, false
+			}
 			base_checked_fs := check_expr(c, stmt.expr, false)
 			if base_checked_fs == nil {
 				return nil, false
@@ -30483,6 +30745,51 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 		}
 		if nret == 1 {
+			coll_t := probe_ty_outer
+			if stmt.expr.kind == .Call && call_checked != nil {
+				coll_t = call_return_type_at(c, call_checked, 0)
+			}
+			if stmt.unroll && unroll.count < 0 {
+				// A full unroll copies the body once per element, so the
+				// length must be known at compile time.
+				base_ct := coll_t
+				if types.kind_of(&c.program.types, base_ct) == .Pointer {
+					base_ct = types.elem_of(&c.program.types, base_ct)
+				}
+				for types.is_distinct(&c.program.types, base_ct) {
+					base_ct = types.elem_of(&c.program.types, base_ct)
+				}
+				ck_ct := types.kind_of(&c.program.types, base_ct)
+				if ck_ct == .Slice || ck_ct == .Dynamic {
+					diag.add(c.diags, stmt.expr.pos, "An '#unroll for' expression must be known at compile time")
+					return nil, false
+				}
+			}
+			if stmt.unroll && unroll.tail == .None && unroll.count > 1 {
+				if n_tail, n_tail_ok := iterable_const_len(c, coll_t); n_tail_ok && n_tail % int(unroll.count) != 0 {
+					diag.add(c.diags, unroll.tail_pos, "#unroll(%d, tail=.None) needs a count that is a multiple of %d, got %d", unroll.count, unroll.count, n_tail)
+					return nil, false
+				}
+			}
+			if stmt.unroll && unroll.count < 0 && iter_is_soa {
+				soa_t := probe_ty_outer
+				if stmt.expr.kind == .Call && call_checked != nil {
+					soa_t = call_return_type_at(c, call_checked, 0)
+				}
+				if types.kind_of(&c.program.types, soa_t) == .Pointer {
+					soa_t = types.elem_of(&c.program.types, soa_t)
+				}
+				for types.is_distinct(&c.program.types, soa_t) {
+					soa_t = types.elem_of(&c.program.types, soa_t)
+				}
+				if types.kind_of(&c.program.types, soa_t) == .Soa && types.info_of(&c.program.types, soa_t).soa_kind != 1 {
+					diag.add(c.diags, stmt.expr.pos, "cannot iterate over a runtime-length #soa array in an '#unroll for' without a count")
+					return nil, false
+				}
+			}
+			if !check_unroll_names(c, stmt, unroll) {
+				return nil, false
+			}
 			iter_name := synth_name("__iter_", counter)
 			idx_name := synth_name("__idx_", counter)
 			soa_col_base_name := ""
@@ -30571,11 +30878,18 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			post.assign_op = .Sub if stmt.reverse else .Add
 			post.lhs = synth_ident(idx_name, pos)
 			post.expr = synth_int(1, pos)
-			prepend_count := 2 if len(stmt.names) == 2 else 1
+			prepend_count := 1
+			if len(stmt.names) >= 2 {
+				prepend_count += 1
+			}
+			has_lane := len(stmt.names) >= 3 && unroll.count > 0
+			if has_lane {
+				prepend_count += 1
+			}
 			soa_ref_iter := stmt.iter_ref && iter_is_soa
 			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0))
 			lbi := 0
-			if len(stmt.names) == 2 {
+			if len(stmt.names) >= 2 {
 				index_decl := synth_stmt(.Var_Decl, stmt.name_positions[1])
 				index_decl.name = stmt.names[1]
 				index_decl.name_pos = stmt.name_positions[1]
@@ -30642,6 +30956,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			loop_body[lbi] = value_decl
 			lbi += 1
+			if has_lane {
+				lane_decl := synth_stmt(.Var_Decl, stmt.name_positions[2])
+				lane_decl.name = stmt.names[2]
+				lane_decl.name_pos = stmt.name_positions[2]
+				lane_decl.expr = lane_expr(idx_name, unroll.count, pos)
+				loop_body[lbi] = lane_decl
+				lbi += 1
+			}
 			soa_snap_name := ""
 			if soa_ref_iter {
 				soa_snap_name = synth_name("__soasnap_", counter)
@@ -30721,6 +31043,16 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		return nil, false
 
 	case .For:
+		if stmt.unroll {
+			u := resolve_unroll_args(c, stmt)
+			if u.count > 1 {
+				diag.add(c.diags, stmt.pos, "#unroll(%d) can only be applied to a 'for in' statement, other 'for' statements take '#unroll(1)'", u.count)
+				u.ok = false
+			}
+			if !u.ok {
+				return nil, false
+			}
+		}
 		unused_body_ok := check_unused_single_decl(c, stmt.body)
 		s := new_stmt(c, .For, stmt.pos)
 		scopes_push(&c.scopes)
@@ -31773,11 +32105,17 @@ ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 		if st.expr != nil { ast_reach_expr(r, st.expr) }
 		if st.init != nil { ast_reach_stmt(r, st.init) }
 		if st.post != nil { ast_reach_stmt(r, st.post) }
+		for arg in st.unroll_args {
+			ast_reach_expr(r, arg.expr)
+		}
 		for ch in st.body {
 			ast_reach_stmt(r, ch)
 		}
 		return
 	case:
+	}
+	for arg in st.unroll_args {
+		ast_reach_expr(r, arg.expr)
 	}
 	if st.lhs != nil { ast_reach_expr(r, st.lhs) }
 	for le in st.lhs_list {
