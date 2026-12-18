@@ -1354,26 +1354,30 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 
 		// Fast whitespace run. A printable byte (> 32) ends it immediately
 		// without touching any table; newlines are consumed (and counted) only
-		// when no semicolon is pending.
+		// when no semicolon is pending. The final byte load is kept in b0: it
+		// is the token's first byte, so the dispatch below never re-reads it.
+		b0 := (cast(^u8)(scan_base + uintptr(curr)))^
 		for {
-			b := (cast(^u8)(scan_base + uintptr(curr)))^
-			if b > 32 {
+			if b0 > 32 {
 				break
 			}
-			if b == ' ' || b == '\t' {
+			if b0 == ' ' || b0 == '\t' {
 				curr = curr + 1
+				b0 = (cast(^u8)(scan_base + uintptr(curr)))^
 				continue
 			}
-			if b == '\n' {
+			if b0 == '\n' {
 				if insert_semicolon {
 					break
 				}
 				line_count = line_count + 1
 				curr = curr + 1
+				b0 = (cast(^u8)(scan_base + uintptr(curr)))^
 				continue
 			}
-			if b == '\r' {
+			if b0 == '\r' {
 				curr = curr + 1
+				b0 = (cast(^u8)(scan_base + uintptr(curr)))^
 				continue
 			}
 			break
@@ -1383,8 +1387,6 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 		tok_line := line_count
 		kind := Token_Kind.Token_Invalid
 		next_p := curr
-
-		b0 := (cast(^u8)(scan_base + uintptr(curr)))^
 		if u32(b0) - 1 >= 127 {
 			if curr >= end {
 				if insert_semicolon {
