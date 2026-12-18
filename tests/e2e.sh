@@ -9119,6 +9119,116 @@ else
 	fail=$((fail + 1))
 fi
 
+# Persistent emission replay (ODINC_EMIT_REPLAY=1): a fresh process with no
+# daemon replays unchanged procedures from the previous build's emission state.
+echo "== persistent emission replay =="
+
+EP_DIR="$TMP/emit_proj"
+EP_CACHE="$TMP/emit_cache"
+mkdir -p "$EP_DIR/dep"
+
+ep_build() {
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_EMIT_REPLAY=1 "$ODIN_BIN" "$@"
+}
+
+ep_run_exit() {
+	local bin="$1" want="$2"
+	local got
+	if "$bin" >/dev/null 2>&1; then got=0; else got=$?; fi
+	[[ "$got" -eq "$want" ]]
+}
+
+cat > "$EP_DIR/dep/dep.odin" <<'EOF'
+package dep
+value :: proc() -> int { return 10 }
+EOF
+
+cat > "$EP_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+
+helper :: proc(x: int) -> int {
+	return x + 2
+}
+
+main :: proc() -> int {
+	return helper(dep.value()) + 1
+}
+EOF
+
+# 1. A body edit in a fresh process replays the unchanged procedures and the
+# replayed binary matches a full build byte for byte.
+if ep_build build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep1.out" 2>"$TMP/ep1.err" &&
+   ep_run_exit "$EP_DIR/prog" 13; then
+	sed -i 's/return x + 2/return x + 5/' "$EP_DIR/main.odin"
+	if ep_build build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep2.out" 2>"$TMP/ep2.err" &&
+	   ep_run_exit "$EP_DIR/prog" 16; then
+		# second edit: the entry from the previous build is replayed
+		sed -i 's/return x + 5/return x + 6/' "$EP_DIR/main.odin"
+		if ep_build build -show-timings "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep4.out" 2>"$TMP/ep4.err" &&
+		   ep_run_exit "$EP_DIR/prog" 17 &&
+		   grep -q "timings: emit replay (" "$TMP/ep4.err"; then
+			mkdir -p "$EP_DIR/alt"
+			cp "$EP_DIR/main.odin" "$EP_DIR/alt/main.odin"
+			cp -r "$EP_DIR/dep" "$EP_DIR/alt/dep"
+			env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$EP_DIR/alt/main.odin" -o "$EP_DIR/prog_full" >/dev/null 2>&1
+			if cmp -s "$EP_DIR/prog" "$EP_DIR/prog_full"; then
+				echo "ok   emit_replay_reuses_unchanged_procs"
+				pass=$((pass + 1))
+			else
+				echo "FAIL emit_replay_reuses_unchanged_procs: binary differs from full build" >&2
+				fail=$((fail + 1))
+			fi
+		else
+			echo "FAIL emit_replay_reuses_unchanged_procs: no replay reported" >&2
+			cat "$TMP/ep4.err" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL emit_replay_reuses_unchanged_procs: rebuild failed" >&2
+		cat "$TMP/ep2.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL emit_replay_reuses_unchanged_procs: initial build failed" >&2
+	cat "$TMP/ep1.err" >&2
+	fail=$((fail + 1))
+fi
+sed -i 's/return x + 6/return x + 2/' "$EP_DIR/main.odin" 2>/dev/null || true
+
+# 2. Editing a dependency invalidates the entry (its content is part of the
+# key): the rebuild must not replay and must produce the new result.
+cp "$EP_DIR/prog" "$TMP/ep_prog_before"
+sed -i 's/return 10/return 40/' "$EP_DIR/dep/dep.odin"
+if ep_build build -show-timings "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep5.out" 2>"$TMP/ep5.err" &&
+   ep_run_exit "$EP_DIR/prog" 43 &&
+   ! grep -q "timings: emit replay (" "$TMP/ep5.err" &&
+   ! cmp -s "$EP_DIR/prog" "$TMP/ep_prog_before"; then
+	echo "ok   emit_replay_dep_edit_invalidates"
+	pass=$((pass + 1))
+else
+	echo "FAIL emit_replay_dep_edit_invalidates" >&2
+	cat "$TMP/ep5.err" >&2
+	fail=$((fail + 1))
+fi
+sed -i 's/return 40/return 10/' "$EP_DIR/dep/dep.odin"
+
+# 3. A corrupt entry is rejected and the build still succeeds. The comment
+# forces a whole-program cache miss so the emission store is consulted.
+printf '\n// corrupt-entry round\n' >> "$EP_DIR/main.odin"
+for f in "$EP_CACHE"/emit/*.bin; do
+	[[ -e "$f" ]] && printf 'corrupt-emit-entry' > "$f"
+done
+if ep_build build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep6.out" 2>"$TMP/ep6.err" &&
+   ep_run_exit "$EP_DIR/prog" 13; then
+	echo "ok   emit_replay_corrupt_entry_recovers"
+	pass=$((pass + 1))
+else
+	echo "FAIL emit_replay_corrupt_entry_recovers" >&2
+	cat "$TMP/ep6.err" >&2
+	fail=$((fail + 1))
+fi
+
 # Parser robustness: constructs the production parser used to reject or crash
 # on (see docs/parser_corpus_robustness.md). Each case must compile and run.
 build_and_run range_two_vars 93 'package main

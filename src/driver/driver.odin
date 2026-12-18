@@ -536,8 +536,8 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 }
 
 @(private)
-emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, pkg_cache: ^x64.Pkg_Emit_Cache = nil) -> (image: []u8, ok: bool) {
-	return emit_and_link_impl(program, show_timings, nil, nil, context.allocator, nil, backend, regalloc, passes, pkg_cache)
+emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, pkg_cache: ^x64.Pkg_Emit_Cache = nil, emit_cache: ^x64.Emit_Cache = nil, changed: []int = nil, stats: ^x64.Emit_Stats = nil) -> (image: []u8, ok: bool) {
+	return emit_and_link_impl(program, show_timings, emit_cache, changed, context.allocator, stats, backend, regalloc, passes, pkg_cache)
 }
 
 // emit_and_link_cached is the daemon variant: it may replay cached procedure
@@ -965,12 +965,48 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		}
 		return true
 	}
-	image, emit_ok := emit_and_link(&program, show_timings, backend, regalloc, passes, pkg_cache_ptr)
+	// Persistent emission replay (ODINC_EMIT_REPLAY=1): load the previous
+	// module's replay state for this exact program identity so unchanged
+	// procedures are replayed instead of re-emitted. The entry is re-validated
+	// against the checked program; any mismatch is a full emission.
+	persist_on := cache_on && backend == .Direct && emit_persist_enabled()
+	persist: Emit_Persist
+	memo: Proc_Hash_Memo
+	persist_key: packages.Fingerprint
+	replay_cache: x64.Emit_Cache
+	emit_cache_ptr: ^x64.Emit_Cache = nil
+	changed_procs: []int
+	emit_stats: x64.Emit_Stats
+	defer emit_persist_destroy(&persist)
+	defer proc_hash_memo_destroy(&memo)
+	if persist_on {
+		skel_hash := hash_file_skeleton(ast_file, main_counts_before)
+		persist_key = emit_persist_key(cc.compiler_fp, backend, regalloc, passes, test_mode, loaded.imports_fp, skel_hash)
+		memo = proc_hash_memo_init(&program)
+		t_pl0 := time.tick_now()
+		persist = emit_persist_load(persist_key)
+		emit_cache_ptr = &replay_cache
+		if changed, usable := emit_persist_usable(&persist, &program, backend, &memo); usable {
+			replay_cache = persist.cache
+			changed_procs = changed
+		}
+		if show_timings {
+			fmt.eprintfln("timings: emit replay load %.1f ms (%d changed)", time.duration_milliseconds(time.tick_diff(t_pl0, time.tick_now())), len(changed_procs))
+		}
+	}
+	image, emit_ok := emit_and_link(&program, show_timings, backend, regalloc, passes, pkg_cache_ptr, emit_cache_ptr, changed_procs, &emit_stats)
 	if !emit_ok {
 		return false
 	}
-	if show_timings && emit_ok {
-		// emit_and_link reports its own emit/link timings when enabled.
+	if persist_on {
+		t_ps0 := time.tick_now()
+		emit_persist_save(persist_key, emit_cache_ptr, &program, &memo)
+		if show_timings {
+			fmt.eprintfln("timings: emit replay save %.1f ms", time.duration_milliseconds(time.tick_diff(t_ps0, time.tick_now())))
+		}
+	}
+	if show_timings && emit_stats.replayed {
+		fmt.eprintfln("timings: emit replay (%d replayed, %d emitted)", emit_stats.procs_replayed, emit_stats.procs_emitted)
 	}
 	defer delete(image)
 	perms := os.Permissions_Read_All + os.Permissions_Write_All + os.Permissions_Execute_All

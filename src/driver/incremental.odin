@@ -1075,8 +1075,20 @@ Incremental_Client_Result :: enum {
 	Fallback,
 }
 
+// incremental_disabled is ODINC_NO_INCREMENTAL=1: the build never connects to
+// or spawns the daemon (the persisted emission replay and the whole-program
+// cache still apply). Used by the cache tests and benchmarks that must
+// exercise the disk path.
+incremental_disabled :: proc() -> bool {
+	v, ok := os.lookup_env("ODINC_NO_INCREMENTAL", context.allocator)
+	return ok && v != "" && v != "0"
+}
+
 @(private)
 incremental_try_client :: proc(out_path, src_path, abs_src: string, test_mode, show_timings: bool, compiler_fp: packages.Fingerprint) -> (Incremental_Client_Result, string) {
+	if incremental_disabled() {
+		return .Not_Available, ""
+	}
 	cache_dir_path := cache_dir()
 	sock_path := incremental_socket_path(cache_dir_path, abs_src, test_mode, compiler_fp)
 	addr: Sockaddr_Un
@@ -1166,7 +1178,7 @@ Poll_Fd :: struct {
 
 @(private)
 incremental_spawn_server :: proc(state: ^Incremental_State) {
-	if state == nil || state.sock_path == "" {
+	if state == nil || state.sock_path == "" || incremental_disabled() {
 		return
 	}
 	unlink_socket_path(state.sock_path)
