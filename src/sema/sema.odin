@@ -5935,11 +5935,17 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 		}
 		{
 			arr_type_ac: types.ID = types.INVALID
+			inferred_len_ac := false
 			if e.type_expr != nil && e.type_expr.array_len_name == "?" {
 				if e.type_expr.elem != nil {
 					elem_ac, elem_ac_ok := resolve_type_expr(env.tt, e.type_expr.elem, env.diags, "array element type")
 					if elem_ac_ok {
-						arr_type_ac = types.add_array(env.tt, elem_ac, len(e.args))
+						n_ac, n_ac_ok := array_literal_inferred_len(env, e)
+						if !n_ac_ok {
+							return {}, false
+						}
+						inferred_len_ac = true
+						arr_type_ac = types.add_array(env.tt, elem_ac, n_ac)
 					}
 				}
 			} else if e.type_expr != nil {
@@ -6039,15 +6045,17 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 							break
 						}
 					}
-					if idx_ac < 0 || idx_ac >= info_ac.array_len {
-						diag.add(env.diags, e.pos, "index %d is out of bounds (0..<%d) for array literal", idx_ac, info_ac.array_len)
-						ok_ac = false
-						break
-					}
-					if hi_ac > info_ac.array_len {
-						diag.add(env.diags, e.pos, "index %d is out of bounds (0..<%d) for array literal", hi_ac - 1, info_ac.array_len)
-						ok_ac = false
-						break
+					if !inferred_len_ac {
+						if idx_ac < 0 || idx_ac >= info_ac.array_len {
+							diag.add(env.diags, e.pos, "index %d is out of bounds (0..<%d) for array literal", idx_ac, info_ac.array_len)
+							ok_ac = false
+							break
+						}
+						if hi_ac > info_ac.array_len {
+							diag.add(env.diags, e.pos, "index %d is out of bounds (0..<%d) for array literal", hi_ac - 1, info_ac.array_len)
+							ok_ac = false
+							break
+						}
 					}
 					if has_des_ac && !is_range_ac && !key_index_add_index(&covered_ac, i64(idx_ac)) {
 						diag.add(env.diags, e.pos, "duplicate field index %d for array literal", idx_ac)
@@ -6064,6 +6072,9 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						break
 					}
 					for slot_ac := idx_ac; slot_ac < hi_ac; slot_ac += 1 {
+						if slot_ac < 0 {
+							continue
+						}
 						sidx_ac := slot_ac
 						if is_mat_ac && info_ac.mat_cols > 0 {
 							sidx_ac = slot_ac if info_ac.mat_row_major else (slot_ac % info_ac.mat_cols) * info_ac.mat_rows + slot_ac / info_ac.mat_cols
@@ -6258,6 +6269,9 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 						break
 					}
 					for slot_lit := los_lit[i_lit]; slot_lit < his_lit[i_lit]; slot_lit += 1 {
+						if slot_lit < 0 {
+							continue
+						}
 						slot_lit_ce := slot_lit
 						if is_mat_lit_ce && info_lit.mat_cols > 0 {
 							slot_lit_ce = slot_lit if info_lit.mat_row_major else (slot_lit % info_lit.mat_cols) * info_lit.mat_rows + slot_lit / info_lit.mat_cols
@@ -7132,7 +7146,11 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 			return types.INVALID, false
 		}
 		if e.type_expr != nil && e.type_expr.array_len_name == "?" {
-			return types.add_array(env.tt, types.elem_of(env.tt, aid), len(e.args)), true
+			n_ig, n_ig_ok := array_literal_inferred_len(env, e)
+			if !n_ig_ok {
+				return types.INVALID, false
+			}
+			return types.add_array(env.tt, types.elem_of(env.tt, aid), n_ig), true
 		}
 		return aid, true
 
@@ -13280,6 +13298,43 @@ eval_run_array_len :: proc(tt: ^types.Table, file: ^ast.File, e: ^ast.Expr) -> (
 	return int(cv.int_value), true
 }
 
+// Best-effort `[?]T` length for the length-const maps: designators are
+// evaluated with the env-less evaluator, so keys it cannot resolve leave the
+// length unknown and callers fall back to the full constant evaluator.
+@(private)
+array_literal_len_hint :: proc(tt: ^types.Table, e: ^ast.Expr) -> (int, bool) {
+	max_hi := 0
+	for _, i in e.args {
+		hi := i + 1
+		kexpr: ^ast.Expr = nil
+		if i < len(e.key_exprs) {
+			kexpr = e.key_exprs[i]
+		}
+		if kexpr != nil {
+			if kexpr.kind == .Range_Expr {
+				hv, hv_ok := eval_array_len_expr2(tt, kexpr.right, &tt.array_len_consts)
+				if !hv_ok {
+					return 0, false
+				}
+				hi = hv
+				if kexpr.assert_ok {
+					hi += 1
+				}
+			} else {
+				kv, kv_ok := eval_array_len_expr2(tt, kexpr, &tt.array_len_consts)
+				if !kv_ok {
+					return 0, false
+				}
+				hi = kv + 1
+			}
+		}
+		if hi > max_hi {
+			max_hi = hi
+		}
+	}
+	return max_hi if max_hi > 0 else 0, true
+}
+
 @(private)
 eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bounds_check {
 	changed := false
@@ -13460,12 +13515,15 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 		alen_gl: int
 		aok_gl: bool
 		if te_gl.array_len_name == "?" {
-			// An unsized array takes its length from the initializer, which is
-			// the same count the global's type is created with. Without this,
-			// resolve_array_len reports 0 and `len(global)` folds to 0.
+			// An unsized array takes its length from the initializer: one past
+			// the highest designator index, or the element count when every
+			// element is positional. Without this, resolve_array_len reports 0
+			// and `len(global)` folds to 0.
 			if gd_gl.expr != nil {
 				#partial switch gd_gl.expr.kind {
-				case .Array_Literal, .Set_Literal, .Struct_Literal:
+				case .Array_Literal, .Set_Literal:
+					alen_gl, aok_gl = array_literal_len_hint(tt, gd_gl.expr)
+				case .Struct_Literal:
 					alen_gl = len(gd_gl.expr.args)
 					aok_gl = true
 				}
@@ -17317,6 +17375,49 @@ literal_has_designators :: proc(e: ^ast.Expr) -> bool {
 		}
 	}
 	return false
+}
+
+// Length of a `[?]T{...}` literal: one past the highest designator index
+// (range bounds included), or the element count when every element is
+// positional. This mirrors check_keyed_array_literal: the parser keeps keyed
+// elements compact, so the element count alone is not the array length. A
+// designator set whose highest index is negative infers length zero.
+@(private)
+array_literal_inferred_len :: proc(env: ^Const_Env, e: ^ast.Expr) -> (int, bool) {
+	max_hi := 0
+	for _, i in e.args {
+		hi := i + 1
+		kexpr: ^ast.Expr = nil
+		if i < len(e.key_exprs) {
+			kexpr = e.key_exprs[i]
+		}
+		if kexpr != nil {
+			saved_exp := env.expected_type
+			if kexpr.kind == .Range_Expr {
+				_, lo_ok := const_eval_expr(env, kexpr.left, false)
+				hi_cv, hi_ok := const_eval_expr(env, kexpr.right, false)
+				env.expected_type = saved_exp
+				if !lo_ok || !hi_ok {
+					return 0, false
+				}
+				hi = int(i64(hi_cv.int_value))
+				if kexpr.assert_ok {
+					hi += 1
+				}
+			} else {
+				kv, kv_ok := const_eval_expr(env, kexpr, false)
+				env.expected_type = saved_exp
+				if !kv_ok {
+					return 0, false
+				}
+				hi = int(i64(kv.int_value)) + 1
+			}
+		}
+		if hi > max_hi {
+			max_hi = hi
+		}
+	}
+	return max_hi if max_hi > 0 else 0, true
 }
 
 // Check a keyed array/simd/matrix literal. arr_id may be types.INVALID when
@@ -32347,12 +32448,16 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		if gd.type_expr == nil && gd.expr != nil && gd.expr.kind == .Array_Literal && gd.expr.type_expr != nil && gd.expr.type_expr.kind == .Array && gd.expr.type_expr.array_len_name == "?" {
 			if elem_gd, elem_gd_ok := resolve_type_expr(&program.types, gd.expr.type_expr.elem, diags, "global element type"); elem_gd_ok && elem_gd != types.INVALID {
-				t = types.add_array(&program.types, elem_gd, len(gd.expr.args))
+				n_gd, n_gd_ok := array_literal_inferred_len(&const_env, gd.expr)
+				t = types.add_array(&program.types, elem_gd, n_gd if n_gd_ok else len(gd.expr.args))
 			}
 		}
 		if gd.type_expr != nil && gd.type_expr.kind == .Array && gd.type_expr.array_len_name == "?" && t != types.INVALID && gd.expr != nil {
 			#partial switch gd.expr.kind {
-			case .Array_Literal, .Set_Literal, .Struct_Literal:
+			case .Array_Literal, .Set_Literal:
+				n_gd2, n_gd2_ok := array_literal_inferred_len(&const_env, gd.expr)
+				t = types.add_array(&program.types, types.elem_of(&program.types, t), n_gd2 if n_gd2_ok else len(gd.expr.args))
+			case .Struct_Literal:
 				t = types.add_array(&program.types, types.elem_of(&program.types, t), len(gd.expr.args))
 			}
 		}
