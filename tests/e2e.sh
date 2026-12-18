@@ -10140,7 +10140,14 @@ before_mtime=$(ep_max_mtime)
 sleep 1.1
 printf '\n// daemon serve\n' >> "$EP_DIR/main.odin"
 ep_build_daemon build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep8.out" 2>"$TMP/ep8.err" || true
+# The daemon writes the refreshed entry after replying (it is off the client's
+# critical path), so poll briefly instead of statting once.
 after_mtime=$(ep_max_mtime)
+for _ in $(seq 1 30); do
+	(( after_mtime > before_mtime )) && break
+	sleep 0.1
+	after_mtime=$(ep_max_mtime)
+done
 if (( after_mtime > before_mtime )); then
 	echo "ok   emit_replay_daemon_refreshes_entry"
 	pass=$((pass + 1))
