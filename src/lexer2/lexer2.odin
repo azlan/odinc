@@ -402,6 +402,19 @@ keyword_hash_table: [KEYWORD_HASH_TABLE_COUNT]Keyword_Hash_Entry
 @(private)
 KEYWORD_HASH_TABLE_PTR: [^]Keyword_Hash_Entry
 
+// Direct keyword slot table indexed by (length << 10) | ((b0 & 31) << 5) |
+// (b1 & 31). Slot values: 0 = no keyword with that shape, u8(Token_Kind) =
+// keyword kind (verified byte-for-byte), 254 = legacy "notin", 255 = the
+// case/cast collision pair.
+@(private)
+KEYWORD_SLOT_TABLE: [12 << 10]u8
+@(private)
+KEYWORD_SLOT_ADDR: uintptr
+@(private)
+KEYWORD_TEXT_BY_KIND: [256]string
+@(private)
+KEYWORD_TEXT_ADDR: uintptr
+
 @(private)
 min_keyword_size :: 2
 @(private)
@@ -454,12 +467,23 @@ init_keyword_hash_table :: proc() {
 	}
 	keyword_table_initialized = true
 	init_semicolon_table()
+	KEYWORD_SLOT_ADDR = uintptr(&KEYWORD_SLOT_TABLE[0])
+	KEYWORD_TEXT_ADDR = uintptr(&KEYWORD_TEXT_BY_KIND[0])
 	for k := int(Token_Kind.Token__KeywordBegin) + 1; k < int(Token_Kind.Token__KeywordEnd); k = k + 1 {
 		kind := Token_Kind(k)
-		add_keyword_hash_entry(token_string(kind), kind)
+		text := token_string(kind)
+		add_keyword_hash_entry(text, kind)
+		KEYWORD_TEXT_BY_KIND[u8(kind)] = text
+		idx := (len(text) << 10) | ((int(text[0]) & 31) << 5) | (int(text[1]) & 31)
+		if KEYWORD_SLOT_TABLE[idx] != 0 {
+			KEYWORD_SLOT_TABLE[idx] = 255
+		} else {
+			KEYWORD_SLOT_TABLE[idx] = u8(kind)
+		}
 	}
 	// Legacy alias kept by the official tokenizer.
 	add_keyword_hash_entry("notin", .Token_not_in)
+	KEYWORD_SLOT_TABLE[(5 << 10) | ((int('n') & 31) << 5) | (int('o') & 31)] = 254
 	KEYWORD_HASH_TABLE_PTR = &keyword_hash_table[0]
 }
 
@@ -1134,6 +1158,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 	ident_cont_addr := uintptr(ASCII_IDENT_CONTINUE_PTR)
 	single_addr := uintptr(SINGLE_CHAR_KIND_PTR)
 	semi_addr := uintptr(SEMICOLON_AFTER_PTR)
+	kw_slot_addr := KEYWORD_SLOT_ADDR
+	kw_text_addr := KEYWORD_TEXT_ADDR
 
 	out_slice := tokens
 	out_base := uintptr(raw_data(out_slice))
@@ -1240,17 +1266,42 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 				} else {
 					kind = .Token_Ident
 					n := q - tok_pos
-					if n >= 2 && n <= 11 && ((keyword_len_mask >> u32(n)) & 1) != 0 {
+					if n >= 2 && n <= 11 {
 						lb0 := (cast(^u8)(base_text + uintptr(tok_pos)))^
-						if lb0 >= 'a' && lb0 <= 'z' && ((keyword_first_letters >> u32(lb0 - 'a')) & 1) != 0 {
-							hash := u32(n) + u32(lb0) + 3 * u32((cast(^u8)(base_text + uintptr(tok_pos + 1)))^) + 26 * u32((cast(^u8)(base_text + uintptr(q - 1)))^)
-							entry := &KEYWORD_HASH_TABLE_PTR[hash & KEYWORD_HASH_TABLE_MASK]
-							if entry.kind != .Token_Invalid && entry.hash == hash {
-								if entry.text == text[tok_pos:q] {
-									kind = entry.kind
-									if kind == .Token_not_in && len(entry.text) == 5 {
-										tokenizer_err_at(t, int(tok_pos), "Did you mean 'not_in'?")
+						lb1 := (cast(^u8)(base_text + uintptr(tok_pos + 1)))^
+						slot_idx := (n << 10) | ((int(lb0) & 31) << 5) | (int(lb1) & 31)
+						slot := (cast(^u8)(kw_slot_addr + uintptr(slot_idx)))^
+						if slot != 0 {
+							if slot == 255 {
+								if lb0 == 'c' && lb1 == 'a' && (cast(^u8)(base_text + uintptr(tok_pos + 2)))^ == 's' {
+									c3 := (cast(^u8)(base_text + uintptr(tok_pos + 3)))^
+									if c3 == 'e' {
+										kind = .Token_case
+									} else if c3 == 't' {
+										kind = .Token_cast
 									}
+								}
+							} else if slot == 254 {
+								if lb0 == 'n' && lb1 == 'o' &&
+								   (cast(^u8)(base_text + uintptr(tok_pos + 2)))^ == 't' &&
+								   (cast(^u8)(base_text + uintptr(tok_pos + 3)))^ == 'i' &&
+								   (cast(^u8)(base_text + uintptr(tok_pos + 4)))^ == 'n' {
+									kind = .Token_not_in
+									tokenizer_err_at(t, int(tok_pos), "Did you mean 'not_in'?")
+								}
+							} else {
+								kp := (cast(^uintptr)(kw_text_addr + uintptr(slot) * size_of(string)))^
+								eq := true
+								i := 0
+								for i < n {
+									if (cast(^u8)(kp + uintptr(i)))^ != (cast(^u8)(base_text + uintptr(tok_pos + i)))^ {
+										eq = false
+										break
+									}
+									i = i + 1
+								}
+								if eq {
+									kind = Token_Kind(slot)
 								}
 							}
 						}
