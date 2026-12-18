@@ -38,6 +38,7 @@ File :: struct {
 	feature_dynamic_literals: bool,
 	feature_using_stmt: bool,
 	feature_private_file: bool,
+	feature_private_package: bool,
 	file_tags: [dynamic]File_Tag,
 }
 

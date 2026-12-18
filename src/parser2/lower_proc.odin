@@ -28,7 +28,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		l.cur_proc_name = self_name if self_name != "" else name
 	}
 	if is_decl {
-		pd.private_file = take_private(l)
+		pd.privacy = take_private(l)
 		pd.foreign_link_name = l.pending_link_name
 		l.pending_link_name = ""
 		pd.is_test = l.pending_is_test
@@ -271,7 +271,7 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 		pos = int(name_node.begin),
 		is_asm = true,
 		contextless = true,
-		private_file = take_private(l),
+		privacy = take_private(l),
 	}
 	sig := v.a
 	if sig != nil && sig.kind == .Proc_Type {
@@ -527,7 +527,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	}
 	if v.kind == .Array_Type || v.kind == .Ternary_When_Expr {
 		if sd, is_simd := lower_simd_decl_value(l, name_node, n.list2[0]); is_simd {
-			sd.private_file = take_private(l)
+			sd.privacy = take_private(l)
 			idx := len(l.helper.nested_simd_types)
 			append(&l.helper.nested_simd_types, sd)
 			return marker(l, int(name_node.begin), 7, idx, 1)
@@ -589,7 +589,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = int(name_node.begin),
 			pos = int(name_node.begin),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			is_builtin_wrapper = l.pending_is_builtin,
 		}
 		members := make([dynamic]string, 0, len(v.list))
@@ -611,7 +611,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = int(name_node.begin),
 			pos = int(name_node.begin),
-			private_file = take_private(l),
+			privacy = take_private(l),
 		}
 		sd.is_raw_union = v.tags & 1 != 0
 		sd.is_packed = v.tags & 2 != 0
@@ -647,7 +647,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = int(name_node.begin),
 			pos = int(name_node.begin),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			underlying = lower_type(l, v.a),
 		}
 		fields := make([]ast.Enum_Field, len(v.list))
@@ -677,7 +677,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = int(name_node.begin),
 			pos = int(name_node.begin),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			no_nil = v.tags & 1 != 0,
 			shared_nil = v.tags & 2 != 0,
 		}
@@ -710,7 +710,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = int(name_node.begin),
 			pos = int(name_node.begin),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			underlying = lower_type(l, v.a),
 		}
 		idx := len(l.helper.nested_distincts)
@@ -722,7 +722,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = int(name_node.begin),
 			pos = int(name_node.begin),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			type_expr = lower_type(l, v),
 		}
 		idx := len(l.helper.nested_bit_sets)
@@ -734,7 +734,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = int(name_node.begin),
 			pos = int(name_node.begin),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			fields = lower_bit_field_params(l, v.list),
 		}
 		idx := len(l.helper.nested_structs)
@@ -743,7 +743,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 
 	case .Array_Type:
 		if sd, is_simd := lower_simd_decl_value(l, name_node, n.list2[0]); is_simd {
-			sd.private_file = take_private(l)
+			sd.privacy = take_private(l)
 			idx := len(l.helper.nested_simd_types)
 			append(&l.helper.nested_simd_types, sd)
 			return marker(l, int(name_node.begin), 7, idx, 1)
@@ -769,7 +769,7 @@ nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
 			name = name_node.text,
 			name_pos = int(name_node.begin),
 			pos = int(name_node.begin),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			when_cond = l.when_cond,
 			when_neg = l.when_neg,
 		}

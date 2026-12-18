@@ -456,7 +456,7 @@ dump_ast_file :: proc(f: ^ast.File) -> string {
 	}
 	for pd in f.procs {
 		w(&d, "proc %s", pd.name)
-		if pd.private_file { w(&d, " private") }
+		if pd.privacy != .Public { w(&d, " private=%v", pd.privacy) }
 		if pd.is_foreign { w(&d, " foreign") }
 		if pd.is_stub { w(&d, " stub") }
 		if pd.is_test { w(&d, " test") }
@@ -498,7 +498,7 @@ dump_ast_file :: proc(f: ^ast.File) -> string {
 	}
 	for cd in f.consts {
 		w(&d, "const %s", cd.name)
-		if cd.private_file { w(&d, " private") }
+		if cd.privacy != .Public { w(&d, " private=%v", cd.privacy) }
 		if cd.is_poly_nested { w(&d, " poly_nested") }
 		if cd.when_cond != nil {
 			w(&d, " when ")
@@ -517,7 +517,7 @@ dump_ast_file :: proc(f: ^ast.File) -> string {
 	}
 	for gd in f.globals {
 		w(&d, "global %s", gd.name)
-		if gd.private_file { w(&d, " private") }
+		if gd.privacy != .Public { w(&d, " private=%v", gd.privacy) }
 		if gd.is_const { w(&d, " const") }
 		if gd.is_foreign { w(&d, " foreign alias=%s link=%s", gd.foreign_lib_alias, gd.foreign_link_name) }
 		if gd.is_thread_local { w(&d, " thread_local") }
@@ -533,7 +533,7 @@ dump_ast_file :: proc(f: ^ast.File) -> string {
 	}
 	for sd in f.structs {
 		w(&d, "struct %s", sd.name)
-		if sd.private_file { w(&d, " private") }
+		if sd.privacy != .Public { w(&d, " private=%v", sd.privacy) }
 		if sd.is_raw_union { w(&d, " raw_union") }
 		if sd.is_packed { w(&d, " packed") }
 		if sd.poly_names != nil { w(&d, " poly=%v", sd.poly_names) }
@@ -546,7 +546,7 @@ dump_ast_file :: proc(f: ^ast.File) -> string {
 	}
 	for ed in f.enums {
 		w(&d, "enum %s", ed.name)
-		if ed.private_file { w(&d, " private") }
+		if ed.privacy != .Public { w(&d, " private=%v", ed.privacy) }
 		if ed.underlying != nil {
 			w(&d, " base ")
 			dump_type(&d, ed.underlying)
@@ -564,27 +564,27 @@ dump_ast_file :: proc(f: ^ast.File) -> string {
 	}
 	for dd in f.distincts {
 		w(&d, "distinct %s", dd.name)
-		if dd.private_file { w(&d, " private") }
+		if dd.privacy != .Public { w(&d, " private=%v", dd.privacy) }
 		w(&d, " under ")
 		dump_type(&d, dd.underlying)
 		w(&d, "\n")
 	}
 	for ptd in f.proc_types {
 		w(&d, "proc_type %s", ptd.name)
-		if ptd.private_file { w(&d, " private") }
+		if ptd.privacy != .Public { w(&d, " private=%v", ptd.privacy) }
 		w(&d, " ")
 		dump_type(&d, ptd.type_expr)
 		w(&d, "\n")
 	}
 	for pgd in f.proc_groups {
 		w(&d, "proc_group %s", pgd.name)
-		if pgd.private_file { w(&d, " private") }
+		if pgd.privacy != .Public { w(&d, " private=%v", pgd.privacy) }
 		if pgd.is_builtin_wrapper { w(&d, " builtin") }
 		w(&d, " %v\n", pgd.members)
 	}
 	for ud in f.unions {
 		w(&d, "union %s", ud.name)
-		if ud.private_file { w(&d, " private") }
+		if ud.privacy != .Public { w(&d, " private=%v", ud.privacy) }
 		if ud.no_nil { w(&d, " no_nil") }
 		if ud.shared_nil { w(&d, " shared_nil") }
 		if ud.poly_names != nil { w(&d, " poly=%v", ud.poly_names) }
@@ -597,14 +597,14 @@ dump_ast_file :: proc(f: ^ast.File) -> string {
 	}
 	for bd in f.bit_sets {
 		w(&d, "bit_set %s", bd.name)
-		if bd.private_file { w(&d, " private") }
+		if bd.privacy != .Public { w(&d, " private=%v", bd.privacy) }
 		w(&d, " ")
 		dump_type(&d, bd.type_expr)
 		w(&d, "\n")
 	}
 	for sd in f.simd_types {
 		w(&d, "simd %s", sd.name)
-		if sd.private_file { w(&d, " private") }
+		if sd.privacy != .Public { w(&d, " private=%v", sd.privacy) }
 		w(&d, " ")
 		dump_type(&d, sd.type_expr)
 		if sd.when_cond != nil {

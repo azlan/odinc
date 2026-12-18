@@ -269,9 +269,12 @@ destroy_loaded_packages :: proc(l: ^Loaded) {
 
 @(private)
 Rewrite_Package :: struct {
-	symbols:      map[string]string,
-	scoped_names: map[string]bool,
-	is_empty:     bool,
+	symbols:         map[string]string,
+	// Package-private declarations: visible inside the package, never
+	// through an import.
+	private_symbols: map[string]string,
+	scoped_names:    map[string]bool,
+	is_empty:        bool,
 }
 
 Rewriting_Context :: struct {
@@ -300,6 +303,11 @@ Package :: struct {
 	file_aliases: []map[string]int,
 	// Original top-level name -> name in the flattened program.
 	symbols: map[string]string,
+	// Package-private declarations (`#+private`, `#+private package`,
+	// `@(private)`): reachable from the package's own files but not through
+	// an import. Kept out of `symbols` so cross-package lookups cannot see
+	// them; file-private names instead live in `symbols` under a per-file key.
+	private_symbols: map[string]string,
 	scoped_names: map[string]bool,
 	// Deferred parsing data for imported packages.
 	pending:           [dynamic]Pending_File,
@@ -773,6 +781,7 @@ capture_rewriting_context :: proc(ctx: ^Load_Context, out: ^Rewriting_Context) {
 	// Capture main package symbol table and all directly imported targets.
 	main_rp := Rewrite_Package{
 		symbols = clone_string_map(main_pkg.symbols),
+		private_symbols = clone_string_map(main_pkg.private_symbols),
 		scoped_names = clone_bool_map(main_pkg.scoped_names),
 		is_empty = target_is_empty(main_pkg),
 	}
@@ -787,6 +796,7 @@ capture_rewriting_context :: proc(ctx: ^Load_Context, out: ^Rewriting_Context) {
 		tp := &ctx.packages[target]
 		out.packages[target] = Rewrite_Package{
 			symbols = clone_string_map(tp.symbols),
+			private_symbols = clone_string_map(tp.private_symbols),
 			scoped_names = clone_bool_map(tp.scoped_names),
 			is_empty = target_is_empty(tp),
 		}
@@ -891,6 +901,7 @@ destroy_context :: proc(ctx: ^Load_Context) {
 		delete(pkg.files)
 		delete(pkg.aliases)
 		delete(pkg.symbols)
+		if pkg.private_symbols != nil { delete(pkg.private_symbols) }
 		if pkg.scoped_names != nil { delete(pkg.scoped_names) }
 		for &pf in pkg.pending {
 			delete(pf.imports)
@@ -2373,8 +2384,27 @@ symbol_lookup :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: st
 			return mangled, true
 		}
 	}
-	v, ok := pkg.symbols[name]
-	return v, ok
+	if v, ok := pkg.symbols[name]; ok {
+		return v, ok
+	}
+	if v, ok := pkg.private_symbols[name]; ok {
+		return v, ok
+	}
+	return "", false
+}
+
+// package_symbol_lookup resolves a name referenced from inside the package
+// itself: public first, then package-private. File-private names never reach
+// here without going through symbol_lookup's per-file key first.
+@(private)
+package_symbol_lookup :: #force_inline proc(pkg: ^Package, name: string) -> (string, bool) {
+	if v, ok := pkg.symbols[name]; ok {
+		return v, ok
+	}
+	if pkg.private_symbols == nil {
+		return "", false
+	}
+	return pkg.private_symbols[name]
 }
 
 @(private)
@@ -2431,10 +2461,14 @@ register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) #no_bo
 		return
 	}
 
-	prefix := pkg.prefix
-	need := len(prefix) + len(orig)
-	// Hand the mangled name out of a bulk chunk: one allocation per symbol
-	// is a measurable share of the package load.
+	pkg.symbols[orig] = mangle_name(ctx, pkg.prefix, orig)
+}
+
+// mangle_name builds `prefix + orig` in the bulk chunk: one allocation per
+// symbol is a measurable share of the package load.
+@(private)
+mangle_name :: proc(ctx: ^Load_Context, prefix, orig: string, suffix := "") -> string {
+	need := len(prefix) + len(orig) + len(suffix)
 	if ctx.mangle_chunk == nil || ctx.mangle_used + need > len(ctx.mangle_chunk) {
 		size := 64 * 1024
 		if need > size {
@@ -2448,7 +2482,51 @@ register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) #no_bo
 	ctx.mangle_used += need
 	copy(buf[:len(prefix)], transmute([]u8)prefix)
 	copy(buf[len(prefix):], transmute([]u8)orig)
-	pkg.symbols[orig] = string(buf)
+	copy(buf[len(prefix) + len(orig):], transmute([]u8)suffix)
+	return string(buf)
+}
+
+// register_private_symbol records a package-private declaration. It stays out
+// of the package's public symbol table, so an importing package's `p.name`
+// lookup cannot find it, while same-package lookups fall back to it through
+// symbol_lookup.
+@(private)
+register_private_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) {
+	// The blank identifier declares no entity (and repeats freely).
+	if orig == "" || orig == "_" {
+		return
+	}
+	pkg := &ctx.packages[pkg_index]
+	if pkg.private_symbols == nil {
+		pkg.private_symbols = make(map[string]string)
+	}
+	if _, exists := pkg.private_symbols[orig]; exists {
+		return
+	}
+	if pkg_index == 0 {
+		pkg.private_symbols[orig] = orig
+		return
+	}
+	// Same mangling as a public symbol: `call_base_name` (and other users of
+	// the flat names) split on '$', so a marker suffix would hide the real
+	// name. A package that declares one name both public and private is
+	// ambiguous in this flat namespace anyway.
+	pkg.private_symbols[orig] = mangle_name(ctx, pkg.prefix, orig)
+}
+
+// register_decl_symbol records one file-scope declaration according to its
+// privacy: file-private gets a per-file key, package-private a separate table,
+// public the package's shared table.
+@(private)
+register_decl_symbol :: proc(ctx: ^Load_Context, pkg_index: int, name: string, privacy: ast.Privacy, file_idx: int) {
+	switch privacy {
+	case .File:
+		register_symbol_scoped(ctx, pkg_index, name, file_idx)
+	case .Package:
+		register_private_symbol(ctx, pkg_index, name)
+	case .Public:
+		register_symbol(ctx, pkg_index, name)
+	}
 }
 
 @(private)
@@ -2482,37 +2560,37 @@ build_symbols :: proc(ctx: ^Load_Context) {
 				continue
 			}
 			for pd in f.procs {
-				if pd.private_file { register_symbol_scoped(ctx, i, pd.name, fi) } else { register_symbol(ctx, i, pd.name) }
+				register_decl_symbol(ctx, i, pd.name, pd.privacy, fi)
 			}
 			for pgd in f.proc_groups {
-				if pgd.private_file { register_symbol_scoped(ctx, i, pgd.name, fi) } else { register_symbol(ctx, i, pgd.name) }
+				register_decl_symbol(ctx, i, pgd.name, pgd.privacy, fi)
 			}
 			for cd in f.consts {
-				if cd.private_file { register_symbol_scoped(ctx, i, cd.name, fi) } else { register_symbol(ctx, i, cd.name) }
+				register_decl_symbol(ctx, i, cd.name, cd.privacy, fi)
 			}
 			for gd in f.globals {
-				if gd.private_file { register_symbol_scoped(ctx, i, gd.name, fi) } else { register_symbol(ctx, i, gd.name) }
+				register_decl_symbol(ctx, i, gd.name, gd.privacy, fi)
 			}
 			for sd in f.structs {
-				if sd.private_file { register_symbol_scoped(ctx, i, sd.name, fi) } else { register_symbol(ctx, i, sd.name) }
+				register_decl_symbol(ctx, i, sd.name, sd.privacy, fi)
 			}
 			for ed in f.enums {
-				if ed.private_file { register_symbol_scoped(ctx, i, ed.name, fi) } else { register_symbol(ctx, i, ed.name) }
+				register_decl_symbol(ctx, i, ed.name, ed.privacy, fi)
 			}
 			for dd in f.distincts {
-				if dd.private_file { register_symbol_scoped(ctx, i, dd.name, fi) } else { register_symbol(ctx, i, dd.name) }
+				register_decl_symbol(ctx, i, dd.name, dd.privacy, fi)
 			}
 			for ptd in f.proc_types {
-				if ptd.private_file { register_symbol_scoped(ctx, i, ptd.name, fi) } else { register_symbol(ctx, i, ptd.name) }
+				register_decl_symbol(ctx, i, ptd.name, ptd.privacy, fi)
 			}
 			for ud in f.unions {
-				if ud.private_file { register_symbol_scoped(ctx, i, ud.name, fi) } else { register_symbol(ctx, i, ud.name) }
+				register_decl_symbol(ctx, i, ud.name, ud.privacy, fi)
 			}
 			for bd in f.bit_sets {
-				if bd.private_file { register_symbol_scoped(ctx, i, bd.name, fi) } else { register_symbol(ctx, i, bd.name) }
+				register_decl_symbol(ctx, i, bd.name, bd.privacy, fi)
 			}
 			for sd in f.simd_types {
-				if sd.private_file { register_symbol_scoped(ctx, i, sd.name, fi) } else { register_symbol(ctx, i, sd.name) }
+				register_decl_symbol(ctx, i, sd.name, sd.privacy, fi)
 			}
 		}
 	}
@@ -2545,19 +2623,21 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 			if f == nil {
 				continue
 			}
-			lookup_decl :: proc(pkg2: ^Package, name: string, private_file: bool, fi2: int) -> (string, bool) {
-				if private_file {
-					v, ok := pkg2.symbols[scoped_symbol_key(name, fi2)]
-					return v, ok
+			lookup_decl :: proc(pkg2: ^Package, name: string, privacy: ast.Privacy, fi2: int) -> (string, bool) {
+				switch privacy {
+				case .File:
+					return pkg2.symbols[scoped_symbol_key(name, fi2)]
+				case .Package:
+					return pkg2.private_symbols[name]
+				case .Public:
 				}
-				v, ok := pkg2.symbols[name]
-				return v, ok
+				return pkg2.symbols[name]
 			}
 			for &pd in f.procs {
 				if pd.is_foreign && pd.foreign_link_name == "" {
 					pd.foreign_link_name = pd.name
 				}
-				if mangled, ok := lookup_decl(pkg, pd.name, pd.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, pd.name, pd.privacy, fi); ok {
 					pd.name = mangled
 				}
 				if pd.deferred_name != "" {
@@ -2574,17 +2654,17 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 						if pkg.scoped_names != nil && pkg.scoped_names[dn] {
 							if mag_dn, ok_dn := pkg.symbols[scoped_symbol_key(dn, fi)]; ok_dn {
 								pd.deferred_name = mag_dn
-							} else if mag_dn2, ok_dn2 := pkg.symbols[dn]; ok_dn2 {
+							} else if mag_dn2, ok_dn2 := package_symbol_lookup(pkg, dn); ok_dn2 {
 								pd.deferred_name = mag_dn2
 							}
-						} else if mag_dn, ok_dn := pkg.symbols[dn]; ok_dn {
+						} else if mag_dn, ok_dn := package_symbol_lookup(pkg, dn); ok_dn {
 							pd.deferred_name = mag_dn
 						}
 					}
 				}
 			}
 			for &pgd in f.proc_groups {
-				if mangled, ok := lookup_decl(pkg, pgd.name, pgd.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, pgd.name, pgd.privacy, fi); ok {
 					pgd.name = mangled
 				}
 				for &member in pgd.members {
@@ -2605,7 +2685,7 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 							}
 						}
 						if !found_member {
-							if mangled, ok := pkg.symbols[member]; ok {
+							if mangled, ok := package_symbol_lookup(pkg, member); ok {
 								member = mangled
 							}
 						}
@@ -2613,47 +2693,47 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 				}
 			}
 			for &cd in f.consts {
-				if mangled, ok := lookup_decl(pkg, cd.name, cd.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, cd.name, cd.privacy, fi); ok {
 					cd.name = mangled
 				}
 			}
 			for &gd in f.globals {
-				if mangled, ok := lookup_decl(pkg, gd.name, gd.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, gd.name, gd.privacy, fi); ok {
 					gd.name = mangled
 				}
 			}
 			for &sd in f.structs {
-				if mangled, ok := lookup_decl(pkg, sd.name, sd.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, sd.name, sd.privacy, fi); ok {
 					sd.name = mangled
 				}
 			}
 			for &ed in f.enums {
-				if mangled, ok := lookup_decl(pkg, ed.name, ed.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, ed.name, ed.privacy, fi); ok {
 					ed.name = mangled
 				}
 			}
 			for &dd in f.distincts {
-				if mangled, ok := lookup_decl(pkg, dd.name, dd.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, dd.name, dd.privacy, fi); ok {
 					dd.name = mangled
 				}
 			}
 			for &ptd in f.proc_types {
-				if mangled, ok := lookup_decl(pkg, ptd.name, ptd.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, ptd.name, ptd.privacy, fi); ok {
 					ptd.name = mangled
 				}
 			}
 			for &ud in f.unions {
-				if mangled, ok := lookup_decl(pkg, ud.name, ud.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, ud.name, ud.privacy, fi); ok {
 					ud.name = mangled
 				}
 			}
 			for &bd in f.bit_sets {
-				if mangled, ok := lookup_decl(pkg, bd.name, bd.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, bd.name, bd.privacy, fi); ok {
 					bd.name = mangled
 				}
 			}
 			for &sd in f.simd_types {
-				if mangled, ok := lookup_decl(pkg, sd.name, sd.private_file, fi); ok {
+				if mangled, ok := lookup_decl(pkg, sd.name, sd.privacy, fi); ok {
 					sd.name = mangled
 				}
 			}
@@ -2782,7 +2862,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 	for &pd in f.procs {
 		for &param in pd.params {
 			if param.name != "" && param.name != "_" {
-				if mangled, ok := ctx.packages[pkg_index].symbols[param.name]; ok {
+				if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], param.name); ok {
 					param.name = mangled
 				}
 			}
@@ -2883,7 +2963,7 @@ rewrite_stmt :: proc(ctx: ^Load_Context, pkg_index: int, s: ^ast.Stmt, loc: ^Fil
 	}
 
 	if s.kind == .Var_Decl && s.name != "" {
-		if mangled, ok := ctx.packages[pkg_index].symbols[s.name]; ok {
+		if mangled, ok := package_symbol_lookup(&ctx.packages[pkg_index], s.name); ok {
 			s.name = mangled
 		}
 	}
@@ -3203,8 +3283,13 @@ incremental_symbol_lookup :: proc(rc: ^Rewriting_Context, name: string) -> (stri
 			return mangled, true
 		}
 	}
-	v, ok := p0.symbols[name]
-	return v, ok
+	if v, ok := p0.symbols[name]; ok {
+		return v, ok
+	}
+	if v, ok := p0.private_symbols[name]; ok {
+		return v, ok
+	}
+	return "", false
 }
 
 @(private)
@@ -3282,49 +3367,51 @@ incremental_rewrite_expr :: proc(ctx: ^Load_Context, e: ^ast.Expr, loc: ^File_Lo
 @(private)
 incremental_mangle_file :: proc(ctx: ^Load_Context, f: ^ast.File) {
 	pkg := &ctx.packages[0]
-	lookup_decl :: proc(pkg2: ^Package, name: string, private_file: bool, fi2: int) -> (string, bool) {
-		if private_file {
-			v, ok := pkg2.symbols[scoped_symbol_key(name, fi2)]
-			return v, ok
+	lookup_decl :: proc(pkg2: ^Package, name: string, privacy: ast.Privacy, fi2: int) -> (string, bool) {
+		switch privacy {
+		case .File:
+			return pkg2.symbols[scoped_symbol_key(name, fi2)]
+		case .Package:
+			return pkg2.private_symbols[name]
+		case .Public:
 		}
-		v, ok := pkg2.symbols[name]
-		return v, ok
+		return pkg2.symbols[name]
 	}
 	for &pd in f.procs {
-		if mangled, ok := lookup_decl(pkg, pd.name, pd.private_file, 0); ok { pd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, pd.name, pd.privacy, 0); ok { pd.name = mangled }
 	}
 	for &pgd in f.proc_groups {
-		if mangled, ok := lookup_decl(pkg, pgd.name, pgd.private_file, 0); ok { pgd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, pgd.name, pgd.privacy, 0); ok { pgd.name = mangled }
 		for &member in pgd.members {
-			if mangled, ok := lookup_decl(pkg, member, false, 0); ok { member = mangled }
+			if mangled, ok := package_symbol_lookup(pkg, member); ok { member = mangled }
 		}
 	}
 	for &cd in f.consts {
-		if mangled, ok := lookup_decl(pkg, cd.name, cd.private_file, 0); ok { cd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, cd.name, cd.privacy, 0); ok { cd.name = mangled }
 	}
 	for &gd in f.globals {
-		if mangled, ok := lookup_decl(pkg, gd.name, gd.private_file, 0); ok { gd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, gd.name, gd.privacy, 0); ok { gd.name = mangled }
 	}
 	for &sd in f.structs {
-		if mangled, ok := lookup_decl(pkg, sd.name, sd.private_file, 0); ok { sd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, sd.name, sd.privacy, 0); ok { sd.name = mangled }
 	}
 	for &ed in f.enums {
-		if mangled, ok := lookup_decl(pkg, ed.name, ed.private_file, 0); ok { ed.name = mangled }
+		if mangled, ok := lookup_decl(pkg, ed.name, ed.privacy, 0); ok { ed.name = mangled }
 	}
 	for &dd in f.distincts {
-		if mangled, ok := lookup_decl(pkg, dd.name, dd.private_file, 0); ok { dd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, dd.name, dd.privacy, 0); ok { dd.name = mangled }
 	}
 	for &ptd in f.proc_types {
-		if mangled, ok := lookup_decl(pkg, ptd.name, ptd.private_file, 0); ok { ptd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, ptd.name, ptd.privacy, 0); ok { ptd.name = mangled }
 	}
 	for &ud in f.unions {
-		if mangled, ok := lookup_decl(pkg, ud.name, ud.private_file, 0); ok { ud.name = mangled }
+		if mangled, ok := lookup_decl(pkg, ud.name, ud.privacy, 0); ok { ud.name = mangled }
 	}
 	for &bd in f.bit_sets {
-		if mangled, ok := lookup_decl(pkg, bd.name, bd.private_file, 0); ok { bd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, bd.name, bd.privacy, 0); ok { bd.name = mangled }
 	}
 	for &sd in f.simd_types {
-		if mangled, ok := lookup_decl(pkg, sd.name, sd.private_file, 0); ok { sd.name = mangled }
+		if mangled, ok := lookup_decl(pkg, sd.name, sd.privacy, 0); ok { sd.name = mangled }
 	}
 }
 
@@ -3343,6 +3430,7 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 	for rp, i in rc.packages {
 		pkg := &tmp_ctx.packages[i]
 		pkg.symbols = rp.symbols
+		pkg.private_symbols = rp.private_symbols
 		pkg.scoped_names = rp.scoped_names
 		pkg.path = "/base/builtin" if rp.is_empty else "/pkg"
 		if !rp.is_empty {

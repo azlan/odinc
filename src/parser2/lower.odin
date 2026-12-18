@@ -66,10 +66,9 @@ Lower :: struct {
 	call_loc_chunk_size: int,
 
 	// Mirrors of the production parser's pending/current declaration state.
-	private_file:              bool,
-	pending_private_file:      bool,
-	pending_private_explicit:  bool,
-	pending_private_value:     bool,
+	privacy:                   ast.Privacy,
+	pending_privacy_explicit:  bool,
+	pending_privacy:           ast.Privacy,
 	pending_is_test:           bool,
 	pending_is_init:           bool,
 	pending_is_fini:           bool,
@@ -300,11 +299,16 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 	l.helper.type_names = type_names
 	l.helper.value_names = value_names
 	l.helper.nested_counter = nested_seed
-	// File-level `#+private file`: parser2 records it while parsing the tags
+	// File-level `#+private...`: parser2 records it while parsing the tags
 	// (the production lexer no longer runs on this path to set src.feature_*).
-	l.private_file = .Private_File in p2.flags
+	// `#+private file` wins over the package variants, like the official parser.
+	if .Private_File in p2.flags {
+		l.privacy = .File
+	} else if .Private_Package in p2.flags {
+		l.privacy = .Package
+	}
 	if lazy != nil {
-		lazy.private_file = l.private_file
+		lazy.privacy = l.privacy
 	}
 
 	f.package_name = p2.package_name
@@ -596,6 +600,9 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				case "static":       l.pending_is_static = true
 				case "thread_local": l.pending_is_thread_local = true
 				case "builtin":      l.pending_is_builtin = true
+				case "private":
+					l.pending_privacy_explicit = true
+					l.pending_privacy = .Package
 				}
 				continue
 			}
@@ -612,11 +619,8 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 						raw = string(bytes)
 					}
 				}
-				l.pending_private_explicit = true
-				l.pending_private_value = raw == "file"
-				if l.pending_private_value {
-					l.pending_private_file = true
-				}
+				l.pending_privacy_explicit = true
+				l.pending_privacy = raw == "file" ? .File : .Package
 			case "link_name":
 				// The official parser takes the next token after `=`, so
 				// `link_name="x" + SUFFIX` records just "x".
@@ -662,27 +666,23 @@ dotted_name :: proc(l: ^Lower, n: ^Node) -> string {
 	return ""
 }
 
-private_file_value :: proc(l: ^Lower) -> bool {
-	if l.pending_private_explicit {
-		return l.pending_private_value
+privacy_value :: proc(l: ^Lower) -> ast.Privacy {
+	if l.pending_privacy_explicit {
+		return l.pending_privacy
 	}
-	return l.pending_private_file || l.private_file
+	return l.privacy
 }
 
 // take_private consumes the pending @(private) state, like the production
 // parser's parse_* declaration helpers do.
-take_private :: proc(l: ^Lower) -> bool {
-	v := private_file_value(l)
-	l.pending_private_file = false
-	l.pending_private_explicit = false
-	l.pending_private_value = false
+take_private :: proc(l: ^Lower) -> ast.Privacy {
+	v := privacy_value(l)
+	l.pending_privacy_explicit = false
 	return v
 }
 
 reset_pending :: proc(l: ^Lower) {
-	l.pending_private_file = false
-	l.pending_private_explicit = false
-	l.pending_private_value = false
+	l.pending_privacy_explicit = false
 	l.pending_is_test = false
 	l.pending_is_init = false
 	l.pending_is_fini = false
@@ -827,7 +827,7 @@ lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, glob
 			type_expr = lower_type(l, n.a),
 			is_foreign = true,
 			foreign_lib_alias = l.foreign_alias,
-			private_file = take_private(l),
+			privacy = take_private(l),
 		}
 		gd.foreign_link_name = l.pending_link_name if l.pending_link_name != "" else name
 		if len(n.list2) > 0 {
@@ -963,7 +963,7 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 		te = lower_type(l, n.a)
 	}
 	is_const := !n.is_mutable && n.a != nil && len(n.list2) > 0
-	private := private_file_value(l)
+	privacy := privacy_value(l)
 	tls := l.pending_is_thread_local
 	for name_node, i in n.list {
 		if !emit {
@@ -979,7 +979,7 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 			name_pos = int(name_node.begin),
 			pos = int(name_node.begin),
 			type_expr = te,
-			private_file = private,
+			privacy = privacy,
 			is_const = is_const,
 			is_thread_local = tls,
 		}
@@ -1035,7 +1035,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 	// `Name :: #simd[..]T [when C else U]` is a simd type declaration.
 	if v != nil && (v.kind == .Array_Type || v.kind == .Ternary_When_Expr) {
 		if sd, is_simd := lower_simd_decl_value(l, name_node, value); is_simd {
-			sd.private_file = take_private(l)
+			sd.privacy = take_private(l)
 			if emit {
 				append(&l.simd_types, sd)
 			}
@@ -1061,7 +1061,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			name = name,
 			name_pos = int(name_pos),
 			pos = int(name_pos),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			is_builtin_wrapper = l.pending_is_builtin,
 		}
 		members := make([dynamic]string, 0, len(v.list))
@@ -1085,7 +1085,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			name_pos = int(name_pos),
 			pos = int(name_pos),
 			type_expr = lower_type(l, v),
-			private_file = take_private(l),
+			privacy = take_private(l),
 		}
 		if emit {
 			append(&l.proc_types, ptd)
@@ -1096,7 +1096,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			name = name,
 			name_pos = int(name_pos),
 			pos = int(name_pos),
-			private_file = take_private(l),
+			privacy = take_private(l),
 		}
 		sd.is_raw_union = v.tags & 1 != 0
 		sd.is_packed = v.tags & 2 != 0
@@ -1128,7 +1128,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			name = name,
 			name_pos = int(name_pos),
 			pos = int(name_pos),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			underlying = lower_type(l, v.a),
 		}
 		fields := make([]ast.Enum_Field, len(v.list))
@@ -1158,7 +1158,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			name = name,
 			name_pos = int(name_pos),
 			pos = int(name_pos),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			no_nil = v.tags & 1 != 0,
 			shared_nil = v.tags & 2 != 0,
 		}
@@ -1190,7 +1190,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			name_pos = int(name_pos),
 			pos = int(name_pos),
 			underlying = lower_type(l, v.a),
-			private_file = take_private(l),
+			privacy = take_private(l),
 		}
 		if emit {
 			append(&l.distincts, dd)
@@ -1202,7 +1202,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			name_pos = int(name_pos),
 			pos = int(name_pos),
 			type_expr = lower_type(l, v),
-			private_file = take_private(l),
+			privacy = take_private(l),
 		}
 		if emit {
 			append(&l.bit_sets, bd)
@@ -1213,7 +1213,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			name = name,
 			name_pos = int(name_pos),
 			pos = int(name_pos),
-			private_file = take_private(l),
+			privacy = take_private(l),
 			fields = lower_bit_field_params(l, v.list),
 		}
 		if emit {
@@ -1222,7 +1222,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		return
 	case .Array_Type:
 		if sd, is_simd := lower_simd_decl_value(l, name_node, value); is_simd {
-			sd.private_file = take_private(l)
+			sd.privacy = take_private(l)
 			if emit {
 				append(&l.simd_types, sd)
 			}
@@ -1239,7 +1239,7 @@ lower_const_one :: proc(l: ^Lower, name_node: ^Node, value: ^Node, type_node: ^N
 		name = name_node.text,
 		name_pos = int(name_node.begin),
 		pos = int(name_node.begin),
-		private_file = take_private(l),
+		privacy = take_private(l),
 		when_cond = ctx.when_cond,
 		when_neg = ctx.when_neg,
 	}

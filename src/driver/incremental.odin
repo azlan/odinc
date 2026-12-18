@@ -328,7 +328,7 @@ hash_proc_skeleton :: proc(fp: ^packages.Fingerprint, p: ast.Proc) {
 	for n in p.enclosing_poly_names {
 		hash_str(fp, n)
 	}
-	hash_bool(fp, p.private_file)
+	hash_u64(fp, u64(p.privacy))
 	hash_str(fp, p.asm_body)
 	hash_asm_maps(fp, p.asm_ins)
 	hash_asm_maps(fp, p.asm_outs)
@@ -378,7 +378,7 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 	for i in 0 ..< counts.groups {
 		g := f.proc_groups[i]
 		hash_str(&fp, g.name)
-		hash_bool(&fp, g.private_file)
+		hash_u64(&fp, u64(g.privacy))
 		hash_int(&fp, len(g.members))
 		for m in g.members {
 			hash_str(&fp, m)
@@ -388,7 +388,7 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 	for i in 0 ..< counts.consts {
 		c := f.consts[i]
 		hash_str(&fp, c.name)
-		hash_bool(&fp, c.private_file)
+		hash_u64(&fp, u64(c.privacy))
 		if include_const_values {
 			hash_expr_opt(&fp, c.expr)
 			hash_type_expr_opt(&fp, c.type_expr)
@@ -400,7 +400,7 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 	for i in 0 ..< counts.globals {
 		g := f.globals[i]
 		hash_str(&fp, g.name)
-		hash_bool(&fp, g.private_file)
+		hash_u64(&fp, u64(g.privacy))
 		hash_type_expr_opt(&fp, g.type_expr)
 		hash_expr_opt(&fp, g.expr)
 	}
@@ -408,7 +408,7 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 	for i in 0 ..< counts.structs {
 		s := f.structs[i]
 		hash_str(&fp, s.name)
-		hash_bool(&fp, s.private_file)
+		hash_u64(&fp, u64(s.privacy))
 		hash_int(&fp, len(s.poly_names))
 		for n in s.poly_names { hash_str(&fp, n) }
 		hash_int(&fp, len(s.poly_defaults))
@@ -421,7 +421,7 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 	for i in 0 ..< counts.enums {
 		e := f.enums[i]
 		hash_str(&fp, e.name)
-		hash_bool(&fp, e.private_file)
+		hash_u64(&fp, u64(e.privacy))
 		hash_type_expr_opt(&fp, e.underlying)
 		hash_int(&fp, len(e.fields))
 		for fld in e.fields {
@@ -433,21 +433,21 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 	for i in 0 ..< counts.distincts {
 		d := f.distincts[i]
 		hash_str(&fp, d.name)
-		hash_bool(&fp, d.private_file)
+		hash_u64(&fp, u64(d.privacy))
 		hash_type_expr_opt(&fp, d.underlying)
 	}
 	hash_int(&fp, counts.proc_types)
 	for i in 0 ..< counts.proc_types {
 		p := f.proc_types[i]
 		hash_str(&fp, p.name)
-		hash_bool(&fp, p.private_file)
+		hash_u64(&fp, u64(p.privacy))
 		hash_type_expr_opt(&fp, p.type_expr)
 	}
 	hash_int(&fp, counts.unions)
 	for i in 0 ..< counts.unions {
 		u := f.unions[i]
 		hash_str(&fp, u.name)
-		hash_bool(&fp, u.private_file)
+		hash_u64(&fp, u64(u.privacy))
 		hash_bool(&fp, u.no_nil)
 		hash_bool(&fp, u.shared_nil)
 		hash_int(&fp, len(u.poly_names))
@@ -459,14 +459,14 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 	for i in 0 ..< counts.bit_sets {
 		b := f.bit_sets[i]
 		hash_str(&fp, b.name)
-		hash_bool(&fp, b.private_file)
+		hash_u64(&fp, u64(b.privacy))
 		hash_type_expr_opt(&fp, b.type_expr)
 	}
 	hash_int(&fp, counts.simd_types)
 	for i in 0 ..< counts.simd_types {
 		s := f.simd_types[i]
 		hash_str(&fp, s.name)
-		hash_bool(&fp, s.private_file)
+		hash_u64(&fp, u64(s.privacy))
 		hash_type_expr_opt(&fp, s.type_expr)
 	}
 	hash_int(&fp, counts.foreigns)
@@ -513,7 +513,7 @@ counts_equal :: proc(f: ^ast.File, c: Main_Counts) -> bool {
 hash_const_decl :: proc(c: ast.Const_Decl) -> packages.Fingerprint {
 	fp := packages.fingerprint_new()
 	hash_str(&fp, c.name)
-	hash_bool(&fp, c.private_file)
+	hash_u64(&fp, u64(c.privacy))
 	hash_bool(&fp, c.is_poly_nested)
 	hash_expr_opt(&fp, c.expr)
 	hash_type_expr_opt(&fp, c.type_expr)

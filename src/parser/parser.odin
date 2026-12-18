@@ -96,10 +96,9 @@ Parser :: struct {
 	cur_is_static: bool,
 	pending_is_thread_local: bool,
 	cur_is_thread_local: bool,
-	pending_private_file: bool,
-	pending_private_explicit: bool,
-	pending_private_value: bool,
-	file_private_all: bool,
+	pending_privacy_explicit: bool,
+	pending_privacy: ast.Privacy,
+	file_privacy: ast.Privacy,
 	cur_when_cond: ^ast.Expr,
 	cur_when_neg: bool,
 	cur_foreign_lib_alias: string,
@@ -142,11 +141,24 @@ suppress_struct_literal: bool,
 }
 
 	@(private)
-private_file_value :: proc(p: ^Parser) -> bool {
-	if p.pending_private_explicit {
-		return p.pending_private_value
+privacy_value :: proc(p: ^Parser) -> ast.Privacy {
+	if p.pending_privacy_explicit {
+		return p.pending_privacy
 	}
-	return p.pending_private_file || p.file_private_all
+	return p.file_privacy
+}
+
+// file_privacy is the privacy a `#+private...` file tag gives every
+// declaration of the file: `#+private file` wins over the package variants.
+@(private)
+file_privacy :: proc(file: ^source.File) -> ast.Privacy {
+	if file.feature_private_file {
+		return .File
+	}
+	if file.feature_private_package {
+		return .Package
+	}
+	return .Public
 }
 
 skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
@@ -216,11 +228,11 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			case 7:
 				if tkname == "builtin" {
 					p.pending_is_builtin = true
-				} else if tkname == "private" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
-					p.pending_private_explicit = true
-					p.pending_private_value = text_of(file, peek_next(p)^) == "\"file\""
-					if p.pending_private_value {
-						p.pending_private_file = true
+				} else if tkname == "private" {
+					p.pending_privacy_explicit = true
+					p.pending_privacy = .Package
+					if peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit && text_of(file, peek_next(p)^) == "\"file\"" {
+						p.pending_privacy = .File
 					}
 				}
 			case 9:
@@ -2430,7 +2442,7 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 }
 
 parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil) -> (result: ^ast.File, ok: bool) {
-	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals, allow_using_stmt = file.feature_using_stmt, file_private_all = file.feature_private_file, type_names = type_names, value_names = value_names}
+	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals, allow_using_stmt = file.feature_using_stmt, file_privacy = file_privacy(file), type_names = type_names, value_names = value_names}
 	// Presize the ownership lists from the token count: a file's stmt/type
 	// counts track its tokens, and doubling growth recopies them all.
 	reserve(&p.owned_stmts, len(tokens) / 16 + 16)
@@ -3246,9 +3258,8 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 
 @(private)
 parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Decl, ok: bool) {
-	sd.private_file = private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	sd.privacy = privacy_value(p)
+	p.pending_privacy_explicit = false
 	name_tok := advance(p)
 	sd.name = text_of(file, name_tok)
 	sd.name_pos = int(name_tok.pos)
@@ -3395,9 +3406,8 @@ parse_enum_member_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Enum_Fi
 
 @(private)
 parse_enum_decl :: proc(p: ^Parser, file: ^source.File) -> (ed: ast.Enum_Decl, ok: bool) {
-	ed.private_file = private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	ed.privacy = privacy_value(p)
+	p.pending_privacy_explicit = false
 	name_tok := advance(p)
 	ed.name = text_of(file, name_tok)
 	ed.name_pos = int(name_tok.pos)
@@ -3857,11 +3867,10 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 
 @(private)
 parse_proc_group :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Proc_Group_Decl, ok: bool) {
-	gd.private_file = private_file_value(p)
+	gd.privacy = privacy_value(p)
 	gd.is_builtin_wrapper = p.pending_is_builtin
 	p.pending_is_builtin = false
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	p.pending_privacy_explicit = false
 	name_tok := advance(p)
 	gd.name = text_of(file, name_tok)
 	gd.name_pos = int(name_tok.pos)
@@ -3913,9 +3922,8 @@ parse_proc_group :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Proc_Group_
 
 @(private)
 parse_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> (ptd: ast.Proc_Type_Decl, ok: bool) {
-	ptd.private_file = private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	ptd.privacy = privacy_value(p)
+	p.pending_privacy_explicit = false
 	name_tok := advance(p)
 	ptd.name = text_of(file, name_tok)
 	ptd.name_pos = int(name_tok.pos)
@@ -3929,9 +3937,8 @@ parse_proc_type_decl :: proc(p: ^Parser, file: ^source.File) -> (ptd: ast.Proc_T
 
 @(private)
 parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl, ok: bool) {
-	ud.private_file = private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	ud.privacy = privacy_value(p)
+	p.pending_privacy_explicit = false
 	name_tok := advance(p)
 	ud.name = text_of(file, name_tok)
 	ud.name_pos = int(name_tok.pos)
@@ -4030,9 +4037,8 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 
 @(private)
 parse_simd_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Simd_Decl, ok: bool) {
-	sd.private_file = private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	sd.privacy = privacy_value(p)
+	p.pending_privacy_explicit = false
 	name_tok := advance(p)
 	sd.name = text_of(file, name_tok)
 	sd.name_pos = int(name_tok.pos)
@@ -4268,9 +4274,8 @@ parse_bitfield_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_D
 
 @(private)
 parse_bit_set_decl :: proc(p: ^Parser, file: ^source.File) -> (bd: ast.Bit_Set_Decl, ok: bool) {
-	bd.private_file = private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	bd.privacy = privacy_value(p)
+	p.pending_privacy_explicit = false
 	name_tok := advance(p)
 	bd.name = text_of(file, name_tok)
 	bd.name_pos = int(name_tok.pos)
@@ -4284,9 +4289,8 @@ parse_bit_set_decl :: proc(p: ^Parser, file: ^source.File) -> (bd: ast.Bit_Set_D
 
 @(private)
 parse_distinct_decl :: proc(p: ^Parser, file: ^source.File) -> (dd: ast.Distinct_Decl, ok: bool) {
-	dd.private_file = private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	dd.privacy = privacy_value(p)
+	p.pending_privacy_explicit = false
 	name_tok := advance(p)
 	dd.name = text_of(file, name_tok)
 	dd.name_pos = int(name_tok.pos)
@@ -4353,9 +4357,8 @@ eval_parser_const_int :: proc(p: ^Parser, e: ^ast.Expr) -> (int, bool) {
 parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: bool) {
 	cd.when_cond = p.cur_when_cond
 	cd.when_neg = p.cur_when_neg
-	cd.private_file = private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	cd.privacy = privacy_value(p)
+	p.pending_privacy_explicit = false
 	name_tok := advance(p)
 	cd.name = text_of(file, name_tok)
 	cd.name_pos = int(name_tok.pos)
@@ -4473,9 +4476,8 @@ grouped_const_ahead :: proc(p: ^Parser) -> bool #no_bounds_check {
 
 @(private)
 parse_consts_group :: proc(p: ^Parser, file: ^source.File) -> (cds: []ast.Const_Decl, ok: bool) {
-	private_file := private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	privacy := privacy_value(p)
+	p.pending_privacy_explicit = false
 	names_buf: [8]lexer.Token
 	names := stack_tokens(names_buf[:])
 	name_tok, name_ok := expect(p, .Ident)
@@ -4500,7 +4502,7 @@ parse_consts_group :: proc(p: ^Parser, file: ^source.File) -> (cds: []ast.Const_
 		cd.name = text_of(file, name_tok3)
 		cd.name_pos = int(name_tok3.pos)
 		cd.pos = int(name_tok3.pos)
-		cd.private_file = private_file
+		cd.privacy = privacy
 		cd.when_cond = p.cur_when_cond
 		cd.when_neg = p.cur_when_neg
 		expr, expr_ok := parse_expr_nested(p, file)
@@ -4532,9 +4534,8 @@ parse_consts_group :: proc(p: ^Parser, file: ^source.File) -> (cds: []ast.Const_
 }
 
 parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl, ok: bool) {
-	private_file := private_file_value(p)
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	privacy := privacy_value(p)
+	p.pending_privacy_explicit = false
 	is_tls_global := p.pending_is_thread_local
 	p.pending_is_thread_local = false
 	names_buf: [8]lexer.Token
@@ -4581,7 +4582,7 @@ parse_global :: proc(p: ^Parser, file: ^source.File) -> (gds: []ast.Global_Decl,
 		gds[i].name = text_of(file, name_tok)
 		gds[i].name_pos = int(name_tok.pos)
 		gds[i].pos = int(name_tok.pos)
-		gds[i].private_file = private_file
+		gds[i].privacy = privacy
 		gds[i].is_thread_local = is_tls_global
 		gds[i].type_expr = type_expr
 		gds[i].is_const = typed_const
@@ -5828,11 +5829,10 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 
 @(private)
 parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast.Proc, ok: bool) {
-	pd.private_file = private_file_value(p)
+	pd.privacy = privacy_value(p)
 	pd.is_builtin_wrapper = p.pending_is_builtin
 	p.pending_is_builtin = false
-	p.pending_private_file = false
-	p.pending_private_explicit = false
+	p.pending_privacy_explicit = false
 	pd.foreign_link_name = p.pending_link_name
 	p.pending_link_name = ""
 	pd.is_test = p.pending_is_test && !is_foreign
@@ -6286,7 +6286,8 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		saved_at_pt := p.at
 		saved_diags_pt := len(p.diags.items)
 		saved_failed_pt := p.failed
-		saved_priv_pt := p.pending_private_file
+		saved_priv_pt := p.pending_privacy_explicit
+		saved_priv_val_pt := p.pending_privacy
 		ptd, ptd_ok := parse_proc_type_decl(p, file)
 		is_alias_pt := ptd_ok && peek_kind(p) != .LBrace && peek_kind(p) != .Minus && peek_kind(p) != .Hash && !(peek_kind(p) == .Ident && text_of(file, peek(p)^) == "where")
 		if is_alias_pt {
@@ -6300,7 +6301,8 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		p.at = saved_at_pt
 		resize(&p.diags.items, saved_diags_pt)
 		p.failed = saved_failed_pt
-		p.pending_private_file = saved_priv_pt
+		p.pending_privacy_explicit = saved_priv_pt
+		p.pending_privacy = saved_priv_val_pt
 		nested_pd, nested_ok := parse_proc(p, file, false)
 		if !nested_ok {
 			return nil, false
@@ -6341,9 +6343,8 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			skip(p)
 			val_tc, val_ok_tc := parse_expr_nested(p, file)
 			if !val_ok_tc { return nil, false }
-			cd_tc := ast.Const_Decl{name = text_of(file, nt_tc), name_pos = int(int(nt_tc.pos)), pos = int(int(nt_tc.pos)), expr = val_tc, type_expr = te_tc, when_cond = p.cur_when_cond, when_neg = p.cur_when_neg, private_file = p.pending_private_file}
-			p.pending_private_file = false
-	p.pending_private_explicit = false
+			cd_tc := ast.Const_Decl{name = text_of(file, nt_tc), name_pos = int(int(nt_tc.pos)), pos = int(int(nt_tc.pos)), expr = val_tc, type_expr = te_tc, when_cond = p.cur_when_cond, when_neg = p.cur_when_neg, privacy = privacy_value(p)}
+			p.pending_privacy_explicit = false
 			marker_idx_tc := len(p.nested_consts)
 			append_fast(&p.nested_consts, cd_tc)
 			marker_tc := new_stmt(p, .Block, int(tok.pos))

@@ -567,7 +567,11 @@ skip_trivia :: #force_inline proc(l: ^Lexer) #no_bounds_check {
 					for fi3 in 0 ..< len(rest_pf) {
 						if fi3 + 4 <= len(rest_pf) && rest_pf[fi3:fi3 + 4] == "file" { has_file_pf = true; break }
 					}
-					if has_file_pf { l.file.feature_private_file = true }
+					if has_file_pf {
+						l.file.feature_private_file = true
+					} else {
+						l.file.feature_private_package = true
+					}
 				}
 			}
 			continue

@@ -77,7 +77,7 @@ test_lower_declarations :: proc(t: ^testing.T) {
 		switch pd.name {
 		case "hidden":
 			hidden_found = true
-			testing.expect(t, pd.private_file)
+			testing.expect_value(t, pd.privacy, ast.Privacy.File)
 		case "outer":
 			outer_found = true
 			testing.expect_value(t, len(pd.poly_names), 1)

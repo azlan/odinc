@@ -170,9 +170,18 @@ Param :: struct {
 	any_int: bool,
 }
 
+// Privacy of a file-scope declaration, from a `#+private...` file tag or an
+// `@(private...)` attribute. `Package` keeps the declaration in the package's
+// own namespace; `File` makes it visible only inside the declaring file.
+Privacy :: enum u8 {
+	Public,
+	Package,
+	File,
+}
+
 Const_Decl :: struct {
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	name_pos: int,
 	expr: ^Expr,
 	type_expr: ^Type_Expr,
@@ -186,7 +195,7 @@ Const_Decl :: struct {
 
 Global_Decl :: struct {
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	is_const: bool,
 	is_thread_local: bool,
 	is_foreign: bool,
@@ -200,7 +209,7 @@ Global_Decl :: struct {
 
 Struct_Decl :: struct {
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	is_raw_union: bool,
 	is_packed: bool,
 	align_expr: ^Expr,
@@ -222,7 +231,7 @@ Enum_Field :: struct {
 
 Enum_Decl :: struct {
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	name_pos: int,
 	underlying: ^Type_Expr,
 	fields: []Enum_Field,
@@ -232,7 +241,7 @@ Enum_Decl :: struct {
 
 Proc_Group_Decl :: struct {
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	is_builtin_wrapper: bool,
 	name_pos: int,
 	pos: int,
@@ -241,7 +250,7 @@ Proc_Group_Decl :: struct {
 
 Proc_Type_Decl :: struct {
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	pos: int,
@@ -250,7 +259,7 @@ Proc_Type_Decl :: struct {
 Union_Decl :: struct {
 	poly_names: []string,
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	name_pos: int,
 	no_nil: bool,
 	shared_nil: bool,
@@ -261,7 +270,7 @@ Union_Decl :: struct {
 
 Simd_Decl :: struct {
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	// Deferred `when cond else` branch selection (non-parse-time-safe
@@ -273,7 +282,7 @@ Simd_Decl :: struct {
 
 Bit_Set_Decl :: struct {
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	pos: int,
@@ -281,7 +290,7 @@ Bit_Set_Decl :: struct {
 
 Distinct_Decl :: struct {
 	name: string,
-	private_file: bool,
+	privacy: Privacy,
 	name_pos: int,
 	underlying: ^Type_Expr,
 	pos: int,
@@ -336,7 +345,7 @@ Proc :: struct {
 	force_no_inline: bool,
 	enclosing_poly_names: []string,
 	parent_proc_name: string,
-	private_file: bool,
+	privacy: Privacy,
 	is_stdlib: bool,
 	is_builtin_wrapper: bool,
 	asm_body: string,

@@ -2485,6 +2485,72 @@ main :: proc() -> int {
 EOF
 run_package_program package_file_scoped_aliases "$PKG_FILE_ALIAS" 42 ""
 
+# `#+private` makes a file's declarations package-private: other files of the
+# package can use them, importers cannot.
+PKG_PRIVATE="$TMP/pkg_private"
+mkdir -p "$PKG_PRIVATE/lib"
+cat > "$PKG_PRIVATE/lib/a.odin" <<'EOF'
+#+private
+package lib
+secret :: proc() -> int { return 40 }
+EOF
+cat > "$PKG_PRIVATE/lib/b.odin" <<'EOF'
+package lib
+answer :: proc() -> int { return secret() + 2 }
+EOF
+cat > "$PKG_PRIVATE/main.odin" <<'EOF'
+package main
+import "lib"
+main :: proc() -> int { return lib.answer() }
+EOF
+run_package_program package_private_cross_file "$PKG_PRIVATE" 42 ""
+
+PKG_PRIVATE_MEMBER="$TMP/pkg_private_member"
+mkdir -p "$PKG_PRIVATE_MEMBER/lib"
+cp "$PKG_PRIVATE/lib/a.odin" "$PKG_PRIVATE_MEMBER/lib/a.odin"
+cp "$PKG_PRIVATE/lib/b.odin" "$PKG_PRIVATE_MEMBER/lib/b.odin"
+cat > "$PKG_PRIVATE_MEMBER/main.odin" <<'EOF'
+package main
+import "lib"
+main :: proc() -> int { return lib.secret() }
+EOF
+expect_package_reject package_private_member_reject "$PKG_PRIVATE_MEMBER" "has no member 'secret'"
+
+# Bare `@(private)` is package-private too, not public.
+PKG_PRIVATE_ATTR="$TMP/pkg_private_attr"
+mkdir -p "$PKG_PRIVATE_ATTR/lib"
+cat > "$PKG_PRIVATE_ATTR/lib/lib.odin" <<'EOF'
+package lib
+@(private)
+hidden :: proc() -> int { return 1 }
+shown :: proc() -> int { return hidden() }
+EOF
+cat > "$PKG_PRIVATE_ATTR/main.odin" <<'EOF'
+package main
+import "lib"
+main :: proc() -> int { return lib.hidden() }
+EOF
+expect_package_reject package_private_attr_reject "$PKG_PRIVATE_ATTR" "has no member 'hidden'"
+
+# `#+private file` is visible only inside its own file.
+PKG_FILE_PRIVATE="$TMP/pkg_file_private"
+mkdir -p "$PKG_FILE_PRIVATE/lib"
+cat > "$PKG_FILE_PRIVATE/lib/a.odin" <<'EOF'
+#+private file
+package lib
+file_secret :: proc() -> int { return 1 }
+EOF
+cat > "$PKG_FILE_PRIVATE/lib/b.odin" <<'EOF'
+package lib
+use :: proc() -> int { return file_secret() }
+EOF
+cat > "$PKG_FILE_PRIVATE/main.odin" <<'EOF'
+package main
+import "lib"
+main :: proc() -> int { return lib.use() }
+EOF
+expect_package_reject package_file_private_other_file "$PKG_FILE_PRIVATE" "undeclared procedure 'file_secret'"
+
 PKG_MISMATCH="$TMP/pkg_mismatch"
 mkdir -p "$PKG_MISMATCH/bad"
 cat > "$PKG_MISMATCH/bad/a.odin" <<'EOF'
