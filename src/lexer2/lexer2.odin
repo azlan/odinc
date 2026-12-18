@@ -230,7 +230,7 @@ token_is_newline :: #force_inline proc(tok: Token) -> bool {
 }
 
 // token_string is the official token_strings table (used in diagnostics).
-token_string :: proc(kind: Token_Kind) -> string {
+token_string :: proc "contextless" (kind: Token_Kind) -> string {
 	#partial switch kind {
 	case .Token_Invalid:      return "Invalid"
 	case .Token_EOF:          return "EOF"
@@ -426,10 +426,7 @@ keyword_len_mask: u32
 @(private)
 keyword_first_letters: u32
 @(private)
-keyword_table_initialized: bool
-
-@(private)
-keyword_hash :: #force_inline proc(text: string) -> u32 #no_bounds_check {
+keyword_hash :: #force_inline proc "contextless" (text: string) -> u32 #no_bounds_check {
 	len := len(text)
 	return u32(len) + u32(text[0]) + 3 * u32(text[1]) + 26 * u32(text[len - 1])
 }
@@ -444,7 +441,7 @@ could_be_keyword :: #force_inline proc(s: string) -> bool #no_bounds_check {
 }
 
 @(private)
-add_keyword_hash_entry :: proc(s: string, kind: Token_Kind) {
+add_keyword_hash_entry :: proc "contextless" (s: string, kind: Token_Kind) {
 	if len(s) > max_keyword_size {
 		max_keyword_size = len(s)
 	}
@@ -460,12 +457,8 @@ add_keyword_hash_entry :: proc(s: string, kind: Token_Kind) {
 	entry.text = s
 }
 
-@(private)
-init_keyword_hash_table :: proc() {
-	if keyword_table_initialized {
-		return
-	}
-	keyword_table_initialized = true
+@(init)
+init_keyword_hash_table :: proc "contextless" () {
 	init_semicolon_table()
 	KEYWORD_SLOT_ADDR = uintptr(&KEYWORD_SLOT_TABLE[0])
 	KEYWORD_TEXT_ADDR = uintptr(&KEYWORD_TEXT_BY_KIND[0])
@@ -918,7 +911,7 @@ SINGLE_CHAR_KIND_PTR: [^]Token_Kind
 // literal with enum designators: odinc rejects those when another package
 // using the same enum is imported.
 @(private)
-init_semicolon_table :: proc() {
+init_semicolon_table :: proc "contextless" () {
 	for c := 'a'; c <= 'z'; c = c + 1 {
 		ASCII_IDENT_CONTINUE[c] = 1
 		ASCII_IDENT_START[c] = 1
@@ -1816,8 +1809,6 @@ lex_file :: proc(file: ^source.File) -> (tokens: []Token, diags: diag.List) {
 // lex_all is lex_file with an existing diagnostic list, for pipelines that
 // already collect diagnostics: lexer errors are appended to `diags`.
 lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_check {
-	init_keyword_hash_table()
-
 	t: Lexer
 	init_tokenizer(&t, file, diags)
 
