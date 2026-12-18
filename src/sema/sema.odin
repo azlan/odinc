@@ -452,9 +452,10 @@ Const_Env :: struct {
 	program: ^checked.Program,
 	enums: ^[dynamic]Enum_Info,
 	enum_maps_ready: bool,
-	enum_member_types: map[string]types.ID,
-	enum_member_values: map[string]u64,
-	enum_member_counts: map[string]int,
+	// One map for all three per-name facts: a name costs one probe on
+	// lookup and two (get+set) on insert instead of three maps and four
+	// hashes per first-seen member.
+	enum_members: map[string]Enum_Member_Entry,
 	expected_type: types.ID,
 	ast_file: ^ast.File,
 	// Indexes over ast_file.procs, rebuilt when the file changes.
@@ -494,6 +495,13 @@ enum_member_minmax :: proc(enums: ^[dynamic]Enum_Info, tt: ^types.Table, id: typ
 }
 
 @(private)
+Enum_Member_Entry :: struct {
+	type:  types.ID,
+	value: u64,
+	count: int,
+}
+
+@(private)
 init_enum_member_maps :: proc(env: ^Const_Env) {
 	if env == nil || env.enums == nil {
 		return
@@ -502,17 +510,14 @@ init_enum_member_maps :: proc(env: ^Const_Env) {
 	for &en in env.enums^ {
 		member_total += len(en.members)
 	}
-	env.enum_member_types = make(map[string]types.ID, member_total)
-	env.enum_member_values = make(map[string]u64, member_total)
-	env.enum_member_counts = make(map[string]int, member_total)
+	env.enum_members = make(map[string]Enum_Member_Entry, member_total)
 	for &en in env.enums^ {
 		for m in en.members {
-			if existing, exists := env.enum_member_counts[m.name]; exists {
-				env.enum_member_counts[m.name] = existing + 1
+			if existing, exists := env.enum_members[m.name]; exists {
+				existing.count += 1
+				env.enum_members[m.name] = existing
 			} else {
-				env.enum_member_types[m.name] = en.id
-				env.enum_member_values[m.name] = m.value
-				env.enum_member_counts[m.name] = 1
+				env.enum_members[m.name] = Enum_Member_Entry{type = en.id, value = m.value, count = 1}
 			}
 		}
 	}
@@ -2942,8 +2947,8 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			// are evaluated); elsewhere they are undeclared, as in Odin.
 			if env.enums != nil && env.expected_type != types.INVALID {
 				if env.enum_maps_ready {
-					if tid_em, ok_em := env.enum_member_types[e.name]; ok_em && tid_em == env.expected_type {
-						return Const_Value{type = tid_em, int_value = env.enum_member_values[e.name]}, true
+					if ent_em, ok_em := env.enum_members[e.name]; ok_em && ent_em.type == env.expected_type {
+						return Const_Value{type = ent_em.type, int_value = ent_em.value}, true
 					}
 				} else {
 					for &en2 in env.enums^ {
@@ -4527,10 +4532,10 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			match_type := types.INVALID
 			match_value: u64 = 0
 			if env.enum_maps_ready {
-				matches = env.enum_member_counts[e.name]
-				if matches > 0 {
-					match_type = env.enum_member_types[e.name]
-					match_value = env.enum_member_values[e.name]
+				if ent, ent_ok := env.enum_members[e.name]; ent_ok {
+					matches = ent.count
+					match_type = ent.type
+					match_value = ent.value
 				}
 			} else {
 				for &en in env.enums^ {
