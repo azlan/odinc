@@ -275,6 +275,13 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 			// The production asm parser types a name uintptr unless the very
 			// next token after it is ':' (so `a, b: T` types a as uintptr).
 			for &prm in pd.params {
+				if len(prm.name) > 0 && prm.name[0] == '$' {
+					// The production asm parser skips the `$` of a polymorphic
+					// parameter (`asm($K: i64)`); the register spec names the
+					// parameter without it.
+					prm.name = prm.name[1:]
+					prm.name_pos += 1
+				}
 				declared := false
 				if prm.name != "" {
 					i := prm.name_pos + len(prm.name)
