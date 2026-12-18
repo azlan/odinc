@@ -250,10 +250,19 @@ instead of ~108, but the attempt is then discarded for one of two reasons:
 The retry re-checks from source, so the build is slightly slower than without
 pruning (209 ms vs ~190 ms in the same window, hello 186.8 vs 178.5) while the
 saved work is real (~50 ms of sema). A small fully covered program prunes,
-replays and matches a normal build byte for byte. Making it a win needs the
-builtin-wrapper groups and the remaining declaration classes in the interface
-payload - i.e. the same work as closing S8 of `docs/export_data_design.md` -
-not another emission-cache tweak.
+replays and matches a normal build byte for byte.
+
+Progress since (docs/iface_payload_manifest.md): specialization records are
+now re-linked into their procedure groups on import, so the `copy` group of a
+pruned runtime rebuilds and a parsed package calling `copy(...)` resolves. On
+bst the pruned check now completes instead of failing, which also removed the
+`__init_context` and `copy_slice` misses. File-scoped names (`$fileN`) are
+stored as plain procedures and no-text stubs (builtin wrappers, foreign stubs)
+are exempt from the strict invariant. The remaining miss class is procedures
+that reference shared map helper code (`_fmt_arg`, `tracking_allocator_proc`),
+then TLS layout identity and specializations with non-portable bounds - the
+helper-code record design in `docs/iface_payload_manifest.md` is the last big
+piece before pruning can win.
 
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent
