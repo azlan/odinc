@@ -236,14 +236,20 @@ run_case :: proc(c: Case) -> bool {
 		}
 		ocp := &iface.program.procs[other]
 		ok := cp.return_type == ocp.return_type || types.type_equal_by_key(&ref.program.types, cp.return_type, &iface.program.types, ocp.return_type)
+		// The interface carries signature locals only: body locals are
+		// per-check state recreated by whoever checks the body.
+		ref_local_count := len(cp.locals)
+		if cp.body_local_base < ref_local_count {
+			ref_local_count = cp.body_local_base
+		}
 		ok = ok && cp.param_count == ocp.param_count && len(cp.returns) == len(ocp.returns) &&
 		     cp.is_variadic == ocp.is_variadic && cp.has_context == ocp.has_context &&
 		     cp.context_local == ocp.context_local && cp.variadic_index == ocp.variadic_index &&
 		     cp.is_foreign == ocp.is_foreign && cp.is_never == ocp.is_never &&
 		     cp.optional_ok == ocp.optional_ok && cp.is_init == ocp.is_init && cp.is_fini == ocp.is_fini &&
-		     len(cp.locals) == len(ocp.locals)
+		     ref_local_count == len(ocp.locals)
 		if ok {
-			for l, li in cp.locals {
+			for l, li in cp.locals[:ref_local_count] {
 				ol := ocp.locals[li]
 				if l.name != ol.name || l.any_int != ol.any_int ||
 				   !types.type_equal_by_key(&ref.program.types, l.type, &iface.program.types, ol.type) {
@@ -373,7 +379,11 @@ run_case :: proc(c: Case) -> bool {
 			continue
 		}
 		cp := &ref.program.procs[pi]
-		ok := inst.signature.param_count == cp.param_count && len(inst.signature.locals) == len(cp.locals) &&
+		ref_local_count := len(cp.locals)
+		if cp.body_local_base < ref_local_count {
+			ref_local_count = cp.body_local_base
+		}
+		ok := inst.signature.param_count == cp.param_count && len(inst.signature.locals) == ref_local_count &&
 		      len(inst.signature.returns) == len(cp.returns) &&
 		      types.type_equal_by_key(&ref.program.types, inst.signature.return_type, &ref.program.types, cp.return_type)
 		if ok {
