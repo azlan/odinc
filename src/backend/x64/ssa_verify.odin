@@ -120,6 +120,19 @@ vr_check_positions :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]str
 			}
 			if !vr_covers(alloc.segs, alloc.seg_head[d], def_pos, true) {
 				vr_push(errs, "vreg v%d has a def at %d outside its segments", d, def_pos)
+			} else {
+				// A def at a segment boundary must map to the segment that
+				// starts there, not the one ending there: ra_map_operand
+				// prefers the ending segment for defs (inclusive end), which
+				// would write the new value to the old location while the
+				// boundary moves copy the old value into the new one.
+				s := ra_seg_seek(alloc.segs, alloc.seg_head[d], def_pos, true)
+				if s >= 0 && alloc.segs[s].end == def_pos {
+					n := alloc.segs[s].next
+					if n >= 0 && alloc.segs[n].start == def_pos {
+						vr_push(errs, "vreg v%d def at %d maps to the ending segment %d, not the starting one %d", d, def_pos, s, n)
+					}
+				}
 			}
 		}
 	}
@@ -181,6 +194,284 @@ vr_check_loc_overlap :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]s
 			if max(occ[i].start, occ[j].start) < min(occ[i].end, occ[j].end) {
 				vr_push(errs, "v%d and v%d are both live in location %d over [%d,%d)", occ[i].vreg, occ[j].vreg, occ[i].loc, max(occ[i].start, occ[j].start), min(occ[i].end, occ[j].end))
 			}
+		}
+	}
+}
+
+// vr_enc_loc encodes one machine word of a segment's location for the
+// occupancy sweep: GP 0..15, XMM 16..31, slot 32 + distance below rbp.
+@(private)
+vr_enc_loc :: proc(kind: M_Loc_Kind, word: int, reg: u8, slot: i32) -> int {
+	switch kind {
+	case .GP:
+		return int(reg)
+	case .XMM:
+		return 16 + int(reg)
+	case .Slot:
+		return 32 + int(slot) - 8 * word
+	case .None:
+	}
+	return -1
+}
+
+// vr_check_live_set verifies the allocator's invariants at one program point
+// (doubled position `pos`): every vreg in the true live set is covered by one
+// of its segments, and no two live vregs share a location word. The live set
+// comes from the CFG dataflow, not from the allocator's intervals, so this
+// catches an interval construction that under-approximates liveness - the
+// failure mode where the machine verifier passes but the allocation is wrong.
+@(private)
+vr_check_live_set :: proc(fn: ^M_Function, alloc: ^M_Alloc, live: []u64, pos: int, owner: []int, errs: ^[dynamic]string) {
+	touched := make([dynamic]int, context.temp_allocator)
+	defer delete(touched)
+	for v in 0 ..< len(fn.vregs) {
+		if live[v >> 6] & (u64(1) << u64(v & 63)) == 0 {
+			continue
+		}
+		s := ra_seg_seek(alloc.segs, alloc.seg_head[v], pos)
+		if s < 0 {
+			// A segment ending exactly at the back-edge boundary is the
+			// interval model's half-open edge: the value is still live at
+			// the latch (the next read is at the loop header, which the
+			// segment covers). Reads later than `pos` are checked at their
+			// own positions, so accepting this does not hide a real gap.
+			boundary := false
+			for k := alloc.seg_head[v]; k >= 0; k = alloc.segs[k].next {
+				if alloc.segs[k].end == pos {
+					boundary = true
+					break
+				}
+			}
+			if !boundary {
+				vr_push(errs, "v%d is live at %d but no segment covers it", v, pos)
+			}
+			continue
+		}
+		if alloc.segs[s].state == .Remat {
+			continue
+		}
+		words := int(ra_vreg_words(fn, v))
+		for w in 0 ..< words {
+			reg := w == 0 ? alloc.segs[s].loc.reg : alloc.segs[s].loc.reg2
+			key := vr_enc_loc(alloc.segs[s].loc.kind, w, reg, alloc.segs[s].loc.slot)
+			if key < 0 {
+				continue
+			}
+			if owner[key] >= 0 && owner[key] != v {
+				vr_push(errs, "v%d and v%d are both live in location %d at %d", owner[key], v, key, pos)
+			} else if owner[key] < 0 {
+				owner[key] = v
+				append(&touched, key)
+			}
+		}
+	}
+	for k in touched {
+		owner[k] = -1
+	}
+}
+
+// vr_check_boundary_dominance verifies that every use of a vreg is dominated
+// by the last location change before it: when a live range is split, the store
+// into the spill slot (or the register move) at the split point must execute on
+// every path that reaches a later read, or the read sees stale contents. The
+// same-block rule that split selection enforces is the special case this
+// generalizes; the check is the invariant, not the policy.
+@(private)
+vr_check_boundary_dominance :: proc(fn: ^M_Function, alloc: ^M_Alloc, lv: ^Ra_Liveness, errs: ^[dynamic]string) {
+	n := len(lv.blocks)
+	if n == 0 {
+		return
+	}
+	words := (n + 63) / 64
+	dom := make([]u64, n * words)
+	defer delete(dom)
+	preds := make([][dynamic]int, n)
+	defer {
+		for p in preds {
+			delete(p)
+		}
+		delete(preds)
+	}
+	for b in 0 ..< n {
+		for s in lv.succs[b] {
+			append(&preds[s], b)
+		}
+	}
+	for b in 0 ..< n {
+		for w in 0 ..< words {
+			dom[b * words + w] = ~u64(0)
+		}
+	}
+	for w in 0 ..< words {
+		dom[w] = 0
+	}
+	dom[0] = 1
+	for changed := true; changed; {
+		changed = false
+		for b in 1 ..< n {
+			acc := make([]u64, words, context.temp_allocator)
+			for w in 0 ..< words {
+				acc[w] = ~u64(0)
+			}
+			for p in preds[b] {
+				for w in 0 ..< words {
+					acc[w] &= dom[p * words + w]
+				}
+			}
+			acc[b >> 6] |= u64(1) << u64(b & 63)
+			for w in 0 ..< words {
+				if dom[b * words + w] != acc[w] {
+					dom[b * words + w] = acc[w]
+					changed = true
+				}
+			}
+			delete(acc)
+		}
+	}
+	dominates :: proc(dom: []u64, words, a, b: int) -> bool {
+		if a == b {
+			return true
+		}
+		return dom[b * words + (a >> 6)] & (u64(1) << u64(a & 63)) != 0
+	}
+
+	// Every use must be dominated by the last boundary before it.
+	uses := make([dynamic]int)
+	defs := make([dynamic]int)
+	defer {
+		delete(uses)
+		delete(defs)
+	}
+	it := Ra_Unit_Iter{insts = fn.insts[:]}
+	for {
+		pos, _, ok := ra_unit_next(&it, &uses, &defs)
+		if !ok {
+			break
+		}
+		for u in uses {
+			last := -1
+			prev := M_Loc{}
+			s := alloc.seg_head[u]
+			first := true
+			for s >= 0 && alloc.segs[s].start <= 2 * pos {
+				if !first && !ra_loc_eq(prev, alloc.segs[s].loc) {
+					last = alloc.segs[s].start
+				}
+				prev = alloc.segs[s].loc
+				first = false
+				s = alloc.segs[s].next
+			}
+			if last < 0 {
+				continue
+			}
+			if !dominates(dom[:], words, lv.block_of[last / 2], lv.block_of[pos]) {
+				vr_push(errs, "v%d use at %d is not dominated by its last boundary at %d", u, pos, last)
+			}
+		}
+	}
+}
+
+// vr_check_true_liveness recomputes liveness from the CFG and checks every
+// unit boundary against the allocation (see vr_check_live_set). The allocator's
+// segments are an interval approximation; this is the independent oracle.
+@(private)
+vr_check_true_liveness :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string) {
+	lv := ra_build_liveness(fn)
+	defer ra_liveness_destroy(&lv)
+	if lv.words == 0 || len(lv.blocks) == 0 {
+		return
+	}
+	live := make([]u64, lv.words)
+	defer delete(live)
+	max_slot := 32
+	for s in alloc.segs {
+		if s.state == .Spilled && int(s.loc.slot) > max_slot {
+			max_slot = int(s.loc.slot)
+		}
+	}
+	owner := make([]int, 32 + max_slot + 8)
+	defer delete(owner)
+	for &o in owner {
+		o = -1
+	}
+	uses := make([dynamic]int)
+	defs := make([dynamic]int)
+	defer {
+		delete(uses)
+		delete(defs)
+	}
+	starts := make([dynamic]int)
+	defer delete(starts)
+	label_block := make(map[u32]int)
+	defer delete(label_block)
+	for b in 0 ..< len(lv.blocks) {
+		fi := lv.blocks[b].first
+		if fn.insts[fi].op == .Label {
+			label_block[u32(fn.insts[fi].imm)] = b
+		}
+	}
+	for b in 0 ..< len(lv.blocks) {
+		copy(live, lv.live_out[b * lv.words:][:lv.words])
+		clear(&starts)
+		for i in lv.blocks[b].first ..= lv.blocks[b].last {
+			if i == lv.blocks[b].first || fn.insts[i].par == 0 || fn.insts[i - 1].par != fn.insts[i].par {
+				append(&starts, i)
+			}
+		}
+		for ui := len(starts) - 1; ui >= 0; ui -= 1 {
+			pos := starts[ui]
+			inst := &fn.insts[pos]
+			// The value is defined (or still live) after the unit. A
+			// terminator's successors are live along its edges, but that
+			// live-in must not flow backward through the terminator: it is
+			// handled per case here.
+			#partial switch inst.op {
+			case .Jmp:
+				if t, ok := label_block[u32(inst.imm)]; ok {
+					copy(live, lv.live_in[t * lv.words:][:lv.words])
+				} else {
+					for &w in live {
+						w = 0
+					}
+				}
+				vr_check_live_set(fn, alloc, live, 2 * pos + 1, owner, errs)
+			case .Ret, .Ud2:
+				for &w in live {
+					w = 0
+				}
+				vr_check_live_set(fn, alloc, live, 2 * pos + 1, owner, errs)
+			case .Jcc:
+				// Both edges are live after the branch: the fallthrough
+				// the backward walk has collected, plus the target's
+				// live-in.
+				edge := make([]u64, lv.words, context.temp_allocator)
+				copy(edge, live)
+				if t, ok := label_block[u32(inst.imm)]; ok {
+					for w in 0 ..< lv.words {
+						edge[w] |= lv.live_in[t * lv.words + w]
+					}
+				}
+				vr_check_live_set(fn, alloc, edge, 2 * pos + 1, owner, errs)
+			case:
+				vr_check_live_set(fn, alloc, live, 2 * pos + 1, owner, errs)
+			}
+			it := Ra_Unit_Iter{insts = fn.insts[:], i = pos}
+			_, _, _ = ra_unit_next(&it, &uses, &defs)
+			for d in defs {
+				live[d >> 6] &~= u64(1) << u64(d & 63)
+			}
+			#partial switch inst.op {
+			case .Jmp, .Ret, .Ud2:
+				// Nothing falls through: only the operands are read.
+				for &w in live {
+					w = 0
+				}
+			}
+			for u in uses {
+				live[u >> 6] |= u64(1) << u64(u & 63)
+			}
+			// Everything read by the unit (and live across it) before it runs.
+			vr_check_live_set(fn, alloc, live, 2 * pos, owner, errs)
 		}
 	}
 }
@@ -248,6 +539,12 @@ vr_check_linear :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string
 	}
 	vr_check_positions(fn, alloc, errs)
 	vr_check_loc_overlap(fn, alloc, errs)
+	vr_check_true_liveness(fn, alloc, errs)
+	{
+		lv := ra_build_liveness(fn)
+		defer ra_liveness_destroy(&lv)
+		vr_check_boundary_dominance(fn, alloc, &lv, errs)
+	}
 
 	// No live value may sit in a register that an instruction in its range
 	// writes as scratch.

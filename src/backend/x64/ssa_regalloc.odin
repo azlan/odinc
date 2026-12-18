@@ -177,6 +177,12 @@ Ra_Liveness :: struct {
 	live_out:   []u64,   // blocks x words
 	loop_depth: []int,   // per block, from back edges (weight heuristic)
 	loops:      [dynamic]Ra_Loop,
+	// Dominators (Cooper-Harvey-Kennedy over reverse postorder), built on
+	// demand by ra_build_dominators. idom[b] is b's immediate dominator,
+	// rpo_num[b] its reverse-postorder number (-1 when unreachable).
+	idom:       []int,
+	rpo_num:    []int,
+	dom_ready:  bool,
 }
 
 @(private)
@@ -187,6 +193,8 @@ ra_liveness_destroy :: proc(lv: ^Ra_Liveness) {
 	}
 	delete(lv.succs)
 	delete(lv.blocks)
+	delete(lv.idom)
+	delete(lv.rpo_num)
 	delete(lv.live_in)
 	delete(lv.live_out)
 	delete(lv.loop_depth)
@@ -374,6 +382,125 @@ ra_build_liveness :: proc(fn: ^M_Function) -> Ra_Liveness {
 		}
 	}
 	return lv
+}
+
+// ra_build_dominators fills lv.idom/rpo_num on demand (Cooper, Harvey and
+// Kennedy's iterative algorithm over reverse postorder). Splits need dominance
+// queries: a spill store at a split point must dominate every later read of
+// the tail, not just the first reload.
+@(private)
+ra_build_dominators :: proc(lv: ^Ra_Liveness) {
+	if lv.dom_ready {
+		return
+	}
+	lv.dom_ready = true
+	n := len(lv.blocks)
+	lv.idom = make([]int, n)
+	lv.rpo_num = make([]int, n)
+	for &d in lv.idom {
+		d = -1
+	}
+	for &r in lv.rpo_num {
+		r = -1
+	}
+	if n == 0 {
+		return
+	}
+	preds := make([][dynamic]int, n)
+	defer {
+		for p in preds {
+			delete(p)
+		}
+		delete(preds)
+	}
+	for b in 0 ..< n {
+		for s in lv.succs[b] {
+			append(&preds[s], b)
+		}
+	}
+	// Reverse postorder by iterative DFS from the entry block.
+	order := make([dynamic]int, 0, n)
+	defer delete(order)
+	visited := make([]bool, n)
+	defer delete(visited)
+	stack := make([dynamic]int, 0, n)
+	defer delete(stack)
+	append(&stack, 0)
+	visited[0] = true
+	for len(stack) > 0 {
+		b := stack[len(stack) - 1]
+		advanced := false
+		for s in lv.succs[b] {
+			if !visited[s] {
+				visited[s] = true
+				append(&stack, s)
+				advanced = true
+				break
+			}
+		}
+		if !advanced {
+			append(&order, b)
+			pop(&stack)
+		}
+	}
+	// `order` is postorder; number blocks in reverse.
+	for b, i in order {
+		lv.rpo_num[b] = len(order) - 1 - i
+	}
+	idom := lv.idom
+	rpo_num := lv.rpo_num
+	idom[0] = 0
+	for changed := true; changed; {
+		changed = false
+		for b in 0 ..< n {
+			if b == 0 || rpo_num[b] < 0 {
+				continue
+			}
+			new_idom := -1
+			for p in preds[b] {
+				if rpo_num[p] < 0 || idom[p] < 0 {
+					continue
+				}
+				new_idom = new_idom < 0 ? p : ra_dom_intersect(idom, rpo_num, p, new_idom)
+			}
+			if new_idom >= 0 && idom[b] != new_idom {
+				idom[b] = new_idom
+				changed = true
+			}
+		}
+	}
+}
+
+@(private)
+ra_dom_intersect :: proc(idom, rpo_num: []int, a, b: int) -> int {
+	x, y := a, b
+	for x != y {
+		for rpo_num[x] > rpo_num[y] {
+			x = idom[x]
+		}
+		for rpo_num[y] > rpo_num[x] {
+			y = idom[y]
+		}
+	}
+	return x
+}
+
+// ra_block_dominates reports whether block `a` dominates block `b`. Blocks
+// outside the reachable set can never be proven, so a split relying on one is
+// declined.
+@(private)
+ra_block_dominates :: proc(lv: ^Ra_Liveness, a, b: int) -> bool {
+	if a == b {
+		return true
+	}
+	if !lv.dom_ready || lv.rpo_num[a] < 0 || lv.rpo_num[b] < 0 {
+		return false
+	}
+	x := b
+	for steps := 0; x != a && x != 0 && steps <= len(lv.blocks); steps += 1 {
+		x = lv.idom[x]
+	}
+	return x == a
 }
 
 // --- Scratch clobber points ---
@@ -1339,7 +1466,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 				}
 			}
 			if victim >= 0 && segs[victim].start < segs[si].start && !ra_split_unsafe(intervals[segs[victim].vreg].start, segs[si].start, lv.loops[:]) {
-				if ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], &clobbers, victim, segs[si].start, allow_split, lv.block_of[:]) {
+				if ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], &clobbers, victim, segs[si].start, allow_split, &lv) {
 					ra_release(segs[victim].loc, &gp_used, &xmm_used)
 					ra_active_remove(&active, victim)
 					continue
@@ -1445,21 +1572,46 @@ ra_split_unsafe :: proc(iv_start: int, p: int, loops: []Ra_Loop) -> bool {
 	return false
 }
 
+// ra_tail_dominated reports whether the store block dominates every read of
+// vreg `v` in [lo, hi).
+@(private)
+ra_tail_dominated :: proc(use_idx: ^Ra_Use_Index, v, lo, hi: int, lv: ^Ra_Liveness, store_block: int) -> bool {
+	for i in use_idx.offset[v] ..< use_idx.offset[v] + use_idx.count[v] {
+		q := use_idx.positions[i]
+		if q < lo || q >= hi {
+			continue
+		}
+		if !ra_block_dominates(lv, store_block, lv.block_of[q / 2]) {
+			return false
+		}
+	}
+	return true
+}
+
 // ra_split_victim cuts the active segment `vi` at position `p`: the head keeps
 // its register for the positions before `p`, the gap up to the next use is
 // spilled, and the remainder is re-queued for a second chance at a register.
 // Constants are rematerialized at every later use instead of being stored.
 // Returns false (leaving the segment untouched) when the split would separate
-// the spill store from the first reload across blocks: the store at `p` and
-// the reload at the next use `u` must be on one straight-line path, or a path
-// that bypasses the store reloads whatever the slot held before.
+// the spill store from a reload: the store at `p` must dominate every read of
+// the tail. The first reload must be on one straight-line path (same block),
+// and a later read in a block the store does not dominate would see whatever
+// the slot held before - a loop header reached without passing the store is
+// the usual case.
 @(private)
-ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, heap: ^Ra_Heap, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, call_positions: []int, clobbers: ^Ra_Clobbers, vi: int, p: int, requeue: bool, block_of: []int) -> bool {
+ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int, heap: ^Ra_Heap, slot_list: ^[dynamic]Ra_Slot, alloc: ^M_Alloc, use_idx: ^Ra_Use_Index, intervals: []Ra_Interval, call_positions: []int, clobbers: ^Ra_Clobbers, vi: int, p: int, requeue: bool, lv: ^Ra_Liveness) -> bool {
 	v := segs[vi].vreg
 	end := segs[vi].end
+	iv := &intervals[v]
 	u := ra_next_use(use_idx, v, p, end)
-	if u < end && block_of[p / 2] != block_of[u / 2] {
+	if u < end && lv.block_of[p / 2] != lv.block_of[u / 2] {
 		return false
+	}
+	if u < end && !(iv.remat == .Const && segs[vi].start > iv.start) {
+		ra_build_dominators(lv)
+		if !ra_tail_dominated(use_idx, v, u, end, lv, lv.block_of[p / 2]) {
+			return false
+		}
 	}
 	segs[vi].end = p
 	alloc.splits += 1
@@ -1475,7 +1627,6 @@ ra_split_victim :: proc(fn: ^M_Function, segs: ^[dynamic]Ra_Seg, seg_last: []int
 		ra_spill_seg(fn, &segs[ti], slot_list)
 		return true
 	}
-	iv := &intervals[v]
 	if iv.remat == .Const && segs[vi].start > iv.start {
 		ti := len(segs)
 		append(segs, Ra_Seg{

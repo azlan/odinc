@@ -280,15 +280,16 @@ test_split_never_separates_store_from_reload_across_blocks :: proc(t: ^testing.T
 	// carried is not a constant: it cannot be rematerialized away, it must be
 	// either kept in a register or spilled.
 	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(carried), a = m_vreg(cond), b = m_vreg(cond)})
-	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_vreg(cond)})
-	m_emit(&fn, M_Instr{op = .Jcc, imm = 2, op2 = u8(ir.Cmp_Pred.Ne)})
-	// Branch block: 16 values defined here and used at the join, so they stay
-	// live and force an eviction.
+	// 16 values defined before the branch and used at the join, so they stay
+	// live across it and force an eviction. (Defined on every path into the
+	// join: the verifier's liveness check rejects use-before-def shapes.)
 	vals: [16]VReg
 	for i in 0 ..< 16 {
 		vals[i] = tv(&fn)
 		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(cond), b = m_vreg(cond)})
 	}
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_vreg(cond)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 2, op2 = u8(ir.Cmp_Pred.Ne)})
 	m_emit(&fn, M_Instr{op = .Jmp, imm = 2})
 	m_emit(&fn, M_Instr{op = .Label, imm = 2})
 	// Many uses per value make their intervals expensive to spill, so the
@@ -457,6 +458,49 @@ test_verifier_rejects_register_overlap :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, found, "verifier accepted two live values in one register")
+}
+
+@(test)
+test_verifier_rejects_undominated_store :: proc(t: ^testing.T) {
+	// v is defined in one arm of a diamond and used after the join. A split
+	// that stores v into its slot in the arm leaves the other arm reading
+	// the slot without the store: the verifier must reject it.
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	v := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Label, imm = 0})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1, op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 3})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	// One arm defines v.
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RAX)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 3})
+	m_emit(&fn, M_Instr{op = .Label, imm = 3})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_gp(.RBX), a = m_vreg(v), b = m_vreg(v)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	// Hand-made allocation: the head holds v in a register up to the
+	// definition's end, the tail lives in a slot from the definition on.
+	alloc := M_Alloc{mode = .Linear, frame_size = 16}
+	defer m_alloc_destroy(&alloc)
+	alloc.locs = make([]M_Loc, 1)
+	alloc.locs[0] = M_Loc{kind = .GP, reg = u8(Reg.RSI)}
+	alloc.seg_head = make([]int, 1)
+	alloc.segs = make([]Ra_Seg, 2)
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 0, end = 11, state = .Active, loc = alloc.locs[0], next = 1}
+	alloc.segs[1] = Ra_Seg{vreg = 0, start = 11, end = 17, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1}
+	alloc.seg_head[0] = 0
+
+	errs := verify_allocation(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	found := false
+	for e in errs {
+		if len(e) > 0 && index_of_substr(e, "not dominated") {
+			found = true
+		}
+	}
+	testing.expect(t, found, "verifier accepted a spill store that does not dominate a read")
 }
 
 @(private)

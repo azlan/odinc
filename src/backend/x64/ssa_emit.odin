@@ -293,6 +293,11 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
 		m_function_dump(&mir, "pre-alloc")
 	}
+	if m.ssa.verify_alloc {
+		// Name the procedure before the verifier can abort: a panic message
+		// alone does not say which function failed.
+		fmt.eprintfln("ssa verify: %s", pd.name)
+	}
 	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc, m.ssa.verify_alloc)
 	defer m_alloc_destroy(&alloc)
 	m.ssa.vregs += alloc.vregs
