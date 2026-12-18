@@ -1,10 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.31 complete (the force_base expansion of type info is memoized as
-hardening, but the 14 GB is not a ti_alloc cycle: the SSA-built compiler builds
-about twice the type table of the direct one before dying inside a single
-type's fill - a downstream symptom of the miscompile, still not fixed).
-Opt-in via
+Status: M8.32 complete (the type-table inflation needs the compiler-scale
+input - small inputs produce identical tables - and a capped-type-info build
+confirms the compiler can run at 2 GB; the 14 GB peak is not bisectable yet
+because the skip list cannot cover the whole emitted set). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +554,36 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.32 evidence
+
+- **The type table matches on small inputs.** Checking `tests/src/bst.odin`
+  with the direct compiler and with an SSA-built one both produce 1581
+  types, so the ~2x inflation needs the compiler-scale input (a divergence
+  only visible in the big program).
+- **A capped-type-info build runs at 2 GB.** With a temporary debug budget
+  (`ODINC_TI_LIMIT`, 2500 type-info allocations then -1), the SSA-built
+  compiler builds in 2.0 GB RSS instead of OOMing at 14 GB. It checks
+  `bst.odin` identically to the direct compiler, but segfaults on the
+  compiler's own source: truncated type info is not reliable for large
+  inputs. The knob was removed again.
+- **The plan phase is not the peak.** Dense RSS sampling of the plan loop
+  shows ~2.4 GB at procedure 4800 (slow, roughly linear growth), so the
+  14 GB is consumed later. A build with the entire (stale) SSA proc list
+  skipped still peaked at 12.7 GB, because the skip list cannot cover the
+  procedures added since it was generated - so the prefix bisect cannot
+  assert a fully-direct baseline and did not converge.
+
+**State kept**: the narrow call-graph rule and M8.31's memo guard.
+
+Evidence:
+
+- **Memory**: 14 GB OOM; direct build 0.96 GB; capped-type-info SSA build 2.0 GB.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite (unchanged tree since M8.31's run);
+  `src/ir` 32/32 with `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
 
 ### M8.31 evidence
 
