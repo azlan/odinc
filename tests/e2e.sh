@@ -8829,6 +8829,161 @@ main :: proc() -> int {
 	return 42
 }'
 
+# For-in loop variables are immutable entities (value, index, lane, map key,
+# map value): no assignment, field assignment or address-of, in any scope.
+# A `&` loop variable is a reference and stays mutable, and indexing or a
+# pointer field access reaches mutable storage.
+build_and_run loop_var_ref_mutable 42 'package main
+S :: struct { x: int }
+main :: proc() -> int {
+	a := []int{1, 2, 3}
+	for &v, i in a { v = i + 10 }
+	if a[0] != 10 || a[2] != 12 { return 1 }
+	m := map[int]S{0 = {1}}
+	defer delete(m)
+	for k, &v in m { v.x = 2 }
+	if m[0].x != 2 { return 2 }
+	#unroll(2) for &v, i, lane in a { v = i + lane }
+	return 42
+}'
+
+build_and_run loop_var_shadow 42 'package main
+main :: proc() -> int {
+	s := []int{1, 2}
+	for v, i in s {
+		v := 5
+		i: int
+		i = 6
+		if v + i != 11 { return 1 }
+	}
+	return 42
+}'
+
+build_and_run loop_var_mutable_paths 42 'package main
+S :: struct { x: int }
+main :: proc() -> int {
+	ss := [][]int{{1}, {2}}
+	for v in ss { v[0] = 9 }
+	if ss[0][0] != 9 { return 1 }
+	ps := []^S{new(S)}
+	for v in ps { v.x = 3 }
+	if ps[0].x != 3 { return 2 }
+	pi := []^int{new(int)}
+	for v in pi { v^ = 4 }
+	if pi[0]^ != 4 { return 3 }
+	return 42
+}'
+
+expect_reject loop_var_assign_value "Cannot assign to 'v'" 'package main
+main :: proc() {
+	s := []int{1, 2}
+	for v, i in s { v = 1 }
+}'
+
+expect_reject loop_var_assign_index "Cannot assign to 'i'" 'package main
+main :: proc() {
+	s := []int{1, 2}
+	for v, i in s { i += 1 }
+}'
+
+expect_reject loop_var_assign_nested "Cannot assign to 'v'" 'package main
+main :: proc() {
+	s := []int{1, 2}
+	for v in s { { v = 1 } }
+}'
+
+expect_reject loop_var_assign_field "Cannot assign to 'v'" 'package main
+S :: struct { x: int }
+main :: proc() {
+	s := []S{{1}}
+	for v in s { v.x = 1 }
+}'
+
+expect_reject loop_var_multi_assign "Cannot assign to 'v'" 'package main
+main :: proc() {
+	s := []int{1, 2}
+	for v in s { a := 1; a, v = v, a }
+}'
+
+expect_reject loop_var_address "Cannot take the pointer address of 'v'" 'package main
+main :: proc() {
+	s := []int{1, 2}
+	for v in s { p := &v; p^ = 1 }
+}'
+
+expect_reject loop_var_lane_assign "Cannot assign to 'lane'" 'package main
+main :: proc() {
+	s := []int{1, 2}
+	#unroll(2) for v, i, lane in s { lane = 1 }
+}'
+
+expect_reject loop_var_lane_address "Cannot take the pointer address of 'lane'" 'package main
+main :: proc() {
+	s := []int{1, 2}
+	#unroll(2) for v, i, lane in s { p := &lane; p^ = 1 }
+}'
+
+expect_reject loop_var_map_key_assign "Cannot assign to 'k'" 'package main
+main :: proc() {
+	m := map[int]int{}
+	defer delete(m)
+	for k, v in m { k = 1 }
+}'
+
+expect_reject loop_var_map_key_ref "The key variable 'k' cannot be made addressable" 'package main
+main :: proc() {
+	m := map[int]int{}
+	defer delete(m)
+	for &k, v in m { _ = k }
+}'
+
+expect_reject loop_var_index_ref "The index variable 'i' cannot be made addressable" 'package main
+main :: proc() {
+	s := []int{1, 2}
+	for v, &i in s { _ = i }
+}'
+
+expect_reject loop_var_range_ref "the element variable 'v' cannot be made addressable" 'package main
+main :: proc() {
+	n := 2
+	for &v in 0..<n { _ = v }
+}'
+
+expect_reject loop_var_string_ref "The element variable 'c' cannot be made addressable" 'package main
+main :: proc() {
+	for &c in "ab" { _ = c }
+}'
+
+expect_reject loop_var_string_assign "Cannot assign to 'c'" 'package main
+main :: proc() {
+	for c, i in "ab" { c = rune(120) }
+}'
+
+expect_reject loop_var_bitset_assign "Cannot assign to 'v'" 'package main
+main :: proc() {
+	bs: bit_set[0..<8]
+	for v in bs { v = {} }
+}'
+
+expect_reject loop_var_soa_field_assign "Cannot assign to 'v'" 'package main
+S :: struct { x: int }
+main :: proc() {
+	a: #soa[2]S
+	for v in a { v.x = 1 }
+}'
+
+expect_reject loop_var_enum_assign "Cannot assign to 'v'" 'package main
+E :: enum {A, B}
+main :: proc() {
+	for v in E { v = .A }
+}'
+
+expect_reject loop_var_range_index_assign "Cannot assign to 'i'" 'package main
+main :: proc() {
+	n := 2
+	for v, i in 0..<n { i = 1 }
+}'
+
 # `#unroll` reject cases: the count and tail arguments and the lane variable.
 expect_reject unroll_lane_needs_count "expected a maximum of 2 identifiers" 'package main
 main :: proc() {
