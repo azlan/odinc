@@ -5965,15 +5965,20 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 							break
 						}
 						saved_exp_key := env.expected_type
-						key_enum_t := types.INVALID
-						if e.type_expr != nil && e.type_expr.array_len_name != "" {
-							eid_k := types.find_named(env.tt, e.type_expr.array_len_name)
-							if eid_k != types.INVALID && types.is_enum(env.tt, eid_k) {
-								key_enum_t = eid_k
+						key_enum_t := info_ac.key_elem
+						if key_enum_t == types.INVALID || !types.is_enum(env.tt, key_enum_t) {
+							key_enum_t = types.INVALID
+							if e.type_expr != nil && e.type_expr.array_len_name != "" {
+								eid_k := types.find_named(env.tt, e.type_expr.array_len_name)
+								if eid_k != types.INVALID && types.is_enum(env.tt, eid_k) {
+									key_enum_t = eid_k
+								}
 							}
 						}
+						key_min_off_ac: i64 = 0
 						if key_enum_t != types.INVALID {
 							env.expected_type = key_enum_t
+							key_min_off_ac = types.info_of(env.tt, key_enum_t).enum_min_value
 						}
 						kv_ac, kv_ac_ok := const_eval_expr(env, e.key_exprs[i_ac], false)
 						env.expected_type = saved_exp_key
@@ -5981,7 +5986,10 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 							ok_ac = false
 							break
 						}
-						idx_ac = int(kv_ac.int_value)
+						// Designator indices are storage slots: an enum keyed
+						// array is offset by the enum's minimum value (the
+						// checker path does the same).
+						idx_ac = int(i64(kv_ac.int_value) - key_min_off_ac)
 					}
 					if idx_ac < 0 || idx_ac >= info_ac.array_len {
 						ok_ac = false
@@ -6072,13 +6080,25 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			stride_lit := types.size_of(env.tt, info_lit.elem)
 			pos_lit := 0
 			ok_lit := true
+			key_enum_lit := info_lit.key_elem
+			key_min_off_lit: i64 = 0
+			if key_enum_lit != types.INVALID && types.is_enum(env.tt, key_enum_lit) {
+				key_min_off_lit = types.info_of(env.tt, key_enum_lit).enum_min_value
+			} else {
+				key_enum_lit = types.INVALID
+			}
 			for arg_lit, i_lit in e.args {
 				if arg_lit == nil { pos_lit = i_lit + 1; continue }
 				idx_lit := pos_lit
 				if i_lit < len(e.key_exprs) && e.key_exprs[i_lit] != nil {
+					saved_exp_key_lit := env.expected_type
+					if key_enum_lit != types.INVALID { env.expected_type = key_enum_lit }
 					kv_lit, kv_lit_ok := const_eval_expr(env, e.key_exprs[i_lit], false)
+					env.expected_type = saved_exp_key_lit
 					if !kv_lit_ok { ok_lit = false; break }
-					idx_lit = int(i64(kv_lit.int_value))
+					// Enum-keyed arrays are indexed from the enum's minimum
+					// value, as in the checker path.
+					idx_lit = int(i64(kv_lit.int_value) - key_min_off_lit)
 				}
 				if idx_lit < 0 || idx_lit >= count_lit {
 					ok_lit = false

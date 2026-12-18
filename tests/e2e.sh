@@ -3228,6 +3228,28 @@ main :: proc() -> int {
 EOF
 run_package_program package_enum "$PKG_ENUM" 42 ""
 
+# Regression: enum-keyed array literal designators must be offset by the
+# enum's minimum value in const-eval (the checker already did this), for
+# enums starting above zero and for enums with negative members.
+build_and_run enum_array_designators_offset_min 42 'package main
+
+E :: enum { A = 5, B, C }
+N :: enum { X = -2, Y, Z }
+
+Arr :: [E]int
+
+G :: [E]int{ .A = 10, .B = 20, .C = 30 }
+H :: [N]int{ .X = 1, .Y = 2, .Z = 3 }
+K :: Arr{ E.A = 4, E.B = 5, E.C = 6 }
+
+main :: proc() -> int {
+	if G[.A] != 10 || G[.B] != 20 || G[.C] != 30 { return 1 }
+	if H[.X] != 1 || H[.Y] != 2 || H[.Z] != 3 { return 2 }
+	if K[.A] != 4 || K[.B] != 5 || K[.C] != 6 { return 3 }
+	if len(G) != 3 || len(H) != 3 { return 4 }
+	return 42
+}'
+
 build_and_run distinct_types 42 'package main
 Meters :: distinct int
 P :: struct { d: Meters }
