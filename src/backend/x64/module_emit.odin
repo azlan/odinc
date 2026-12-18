@@ -1237,6 +1237,58 @@ foreign_symbol_name :: proc(name: string) -> string {
 	return name
 }
 
+// Multi-return slot offsets (eax, ebx, ecx, edx order) for a cpuid result
+// buffer, shared by the emitter and the feature mask.
+@(private)
+cpuid_result_offsets :: proc(tt: ^types.Table) -> [4]int {
+	cursor := 0
+	offsets: [4]int
+	for i in 0 ..< 4 {
+		offsets[i] = return_slot_offset(tt, types.U32, &cursor)
+	}
+	return offsets
+}
+
+// x86_cpuid is a compiler builtin: the sema stub proc exists only so calls
+// type-check, and this lowers them to the actual instruction. The two u32
+// arguments are the leaf and subleaf; the four u32 results go to the
+// multi-return buffer.
+@(private)
+emit_cpuid_call :: proc(p: ^Proc_Builder, stage_offsets: []int, ret_off: int) -> int {
+	e := &p.m.e
+	tt := &p.m.program.types
+	mov_r32_m32(e, .RAX, .RBP, -i32(stage_offsets[0]))
+	mov_r32_m32(e, .RCX, .RBP, -i32(stage_offsets[1]))
+	// Keep the leaf/subleaf for the feature filter: cpuid overwrites both.
+	mov_r32_r32(e, .R8, .RAX)
+	mov_r32_r32(e, .R9, .RCX)
+	push_r64(e, .RBX)
+	cpuid(e)
+	emit_cpuid_feature_filter(p)
+	offsets := cpuid_result_offsets(tt)
+	mov_m32_r64(e, .RBP, -i32(ret_off) + i32(offsets[0]), .RAX)
+	mov_m32_r64(e, .RBP, -i32(ret_off) + i32(offsets[1]), .RBX)
+	mov_m32_r64(e, .RBP, -i32(ret_off) + i32(offsets[2]), .RCX)
+	mov_m32_r64(e, .RBP, -i32(ret_off) + i32(offsets[3]), .RDX)
+	pop_r64(e, .RBX)
+	return ret_off
+}
+
+// x86_xgetbv: ecx selects the state component, results are eax and edx.
+@(private)
+emit_xgetbv_call :: proc(p: ^Proc_Builder, stage_offsets: []int, ret_off: int) -> int {
+	e := &p.m.e
+	tt := &p.m.program.types
+	mov_r32_m32(e, .RCX, .RBP, -i32(stage_offsets[0]))
+	xgetbv(e)
+	cursor := 0
+	off_eax := return_slot_offset(tt, types.U32, &cursor)
+	off_edx := return_slot_offset(tt, types.U32, &cursor)
+	mov_m32_r64(e, .RBP, -i32(ret_off) + i32(off_eax), .RAX)
+	mov_m32_r64(e, .RBP, -i32(ret_off) + i32(off_edx), .RDX)
+	return ret_off
+}
+
 emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	e := &p.m.e
 	tt := &p.m.program.types
@@ -1404,6 +1456,17 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			temp := alloc_temp(p, 8)
 			stage_offsets[i] = temp
 			mov_m64_r64(e, .RBP, -i32(temp), .RAX)
+		}
+	}
+
+	// Compiler builtins with a stub proc: lower to the real instruction here,
+	// after the arguments are staged and the multi-return buffer is allocated.
+	if !is_indirect && callee_proc != nil && layout.uses_multi_out {
+		switch callee_proc.name {
+		case "__builtin$x86_cpuid":
+			return emit_cpuid_call(p, stage_offsets, ret_temp_off)
+		case "__builtin$x86_xgetbv":
+			return emit_xgetbv_call(p, stage_offsets, ret_temp_off)
 		}
 	}
 

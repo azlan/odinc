@@ -250,6 +250,20 @@ add_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 0, dst, imm)
 }
 
+// and r32, imm32 (no REX.W: the upper 32 bits are zeroed).
+and_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0x81, 0xE0 | (u8(dst) & 0x07))
+	emit_u32(e, imm)
+}
+
+// cmp r32, imm32 (no REX.W).
+cmp_r32_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0x81, 0xF8 | (u8(dst) & 0x07))
+	emit_u32(e, imm)
+}
+
 // sub r64, imm32 (imm is non-negative).
 sub_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 5, dst, imm)
@@ -593,6 +607,14 @@ mulss_xmm_m32 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_me
 divss_xmm_m32 :: proc(e: ^Emitter, dst: Xmm, base: Reg, disp: i32) { emit_sse_mem(e, 0xF3, 0x5E, u8(dst), base, disp, false) }
 sqrtsd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF2, 0x51, u8(dst), u8(src), false) }
 sqrtss_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0xF3, 0x51, u8(dst), u8(src), false) }
+
+// cpuid: leaf in eax, subleaf in ecx; results in eax, ebx, ecx, edx.
+// Clobbers ebx, which is callee-saved in the SysV ABI: callers that hold a
+// live value there must save it themselves.
+cpuid :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0xA2) }
+
+// xgetbv: state component selector in ecx; results in eax and edx.
+xgetbv :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x01, 0xD0) }
 
 // bswap r64
 bswap_r64 :: proc(e: ^Emitter, reg: Reg) {

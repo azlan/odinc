@@ -8298,6 +8298,46 @@ CONST_CHECK :: proc() {
 	if !((S{}) < (S{.a})) { os.exit(25) }
 }'
 
+# CPU feature detection: cpuid/xgetbv lower to real instructions, and
+# feature bits whose hardware path would execute a stubbed llvm.x86
+# intrinsic are masked off so the fallback paths stay selected.
+build_and_run_output cpuid_xgetbv 0 "cpuid_ok" 'package main
+
+import "base:intrinsics"
+import "core:fmt"
+import "core:os"
+
+main :: proc() {
+	max_leaf, _, _, _ := intrinsics.x86_cpuid(0, 0)
+	if max_leaf < 1 {
+		fmt.println("cpuid leaf 0 max < 1")
+		os.exit(1)
+	}
+	_, _, ecx1, _ := intrinsics.x86_cpuid(1, 0)
+	// AES-NI and AVX hardware paths in core call llvm.x86 intrinsics that
+	// odinc does not lower yet; their feature bits are masked off so the
+	// fallback paths stay selected. Update this when they are implemented.
+	if ecx1 & (1 << 25) != 0 {
+		fmt.println("aes reported without a lowered intrinsic")
+		os.exit(2)
+	}
+	if ecx1 & (1 << 28) != 0 {
+		fmt.println("avx reported without a lowered intrinsic")
+		os.exit(3)
+	}
+	_, ebx7, _, _ := intrinsics.x86_cpuid(7, 0)
+	if ebx7 & (1 << 5) != 0 {
+		fmt.println("avx2 reported without a lowered intrinsic")
+		os.exit(4)
+	}
+	xcr0, _ := intrinsics.x86_xgetbv(0)
+	if xcr0 & 1 == 0 {
+		fmt.println("xgetbv(0) lost the x87 state bit")
+		os.exit(5)
+	}
+	fmt.println("cpuid_ok")
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if "$ODIN_BIN" build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
