@@ -156,6 +156,9 @@ Module_Builder :: struct {
 	// Count of thread-local address computations emitted so far; used to mark
 	// procedures whose bytes embed the TLS layout.
 	tls_refs: int,
+	// TLS globals addressed by the procedure being emitted (indices into
+	// program.globals). Reset per procedure by the capture loop.
+	tls_used: [dynamic]int,
 	// When true the output has no ELF loader, so thread-local globals go
 	// through the mmap-based registry helper. Dynamic executables get a
 	// PT_TLS segment instead and access TLS directly off the thread pointer.
@@ -2130,6 +2133,7 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 @(private)
 emit_tls_addr :: proc(p: ^Proc_Builder, global_index: int) {
 	p.m.tls_refs += 1
+	append(&p.m.tls_used, global_index)
 	e := &p.m.e
 	if !p.m.freestanding {
 		// Dynamic executable: the loader places this module's PT_TLS block
@@ -19078,6 +19082,16 @@ expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach
 				append(work_g, gi)
 			}
 		}
+		// Thread-local addresses are baked into instructions with no
+		// relocation: the record's TLS global list is the only way to know
+		// they are needed (and they must be laid out for the offsets to match).
+		for tg in rec.tls_globals {
+			gi, ok := pkg_lookup_global(c, program, tg.name)
+			if ok && !reach_g[gi] {
+				reach_g[gi] = true
+				append(work_g, gi)
+			}
+		}
 		for fix in rec.ti_fixups {
 			if tid, ok := pkg_lookup_type(c, program, fix.key); ok {
 				needed_ti^[tid] = true
@@ -19137,6 +19151,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.rodata)
 	delete(m.data)
 	delete(m.tls_offsets)
+	delete(m.tls_used)
 }
 
 // emit_module_full emits the module from scratch: entry stub, every reachable
@@ -19498,9 +19513,13 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		if capture != nil {
 			plens := emit_lens(m)
 			tls_before := m.tls_refs
+			tls_lo := len(m.tls_used)
 			pstart, pend := emit_one_proc(m, offsets, i)
 			capture.proc_ranges[i] = emit_range(pstart, pend, plens, emit_lens(m))
 			capture.proc_tls[i] = m.tls_refs != tls_before
+			if capture.proc_tls_globals != nil {
+				capture.proc_tls_globals[i] = Span{lo = tls_lo, hi = len(m.tls_used)}
+			}
 		} else {
 			emit_one_proc(m, offsets, i)
 		}

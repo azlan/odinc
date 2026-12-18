@@ -59,7 +59,7 @@ Pkg_Key :: struct {
 PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 
 @(private)
-PKG_EMIT_VERSION :: u16(4)
+PKG_EMIT_VERSION :: u16(5)
 
 // Relocation reference classes (see the file comment).
 @(private)
@@ -111,6 +111,13 @@ Pkg_Hasher :: struct {
 	key:         string,
 }
 
+// Pkg_Tls is one thread-local global the procedure addressed: its name and the
+// offset the baked displacement was computed from.
+Pkg_Tls :: struct {
+	name:   string,
+	offset: i64,
+}
+
 // Pkg_Proc_Record is one procedure's whole contribution to the module.
 // inst_key is the portable instantiation key for a generic specialization
 // ("" for a plain procedure); it is the record's identity, the name is not
@@ -134,6 +141,11 @@ Pkg_Proc_Record :: struct {
 	map_info: []Pkg_Helper,
 	map_cell: []Pkg_Helper,
 	hasher:   []Pkg_Hasher,
+	// Thread-local globals addressed by the procedure and the template the
+	// displacements were computed against.
+	tls_globals:       []Pkg_Tls,
+	tls_template_size: i64,
+	tls_align:         i64,
 	rodata:   []u8,
 	data:     []u8,
 }
@@ -448,6 +460,7 @@ pkg_entry_destroy :: proc(e: ^Pkg_Emit_Entry) {
 		delete(rec.map_info)
 		delete(rec.map_cell)
 		delete(rec.hasher)
+		delete(rec.tls_globals)
 	}
 	delete(e.buffer)
 	delete(e.records)
@@ -575,6 +588,16 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		for j in 0 ..< n {
 			rec.hasher[j] = Pkg_Hasher{disp_offset = pk_i64(&r), key = pk_string(&r)}
 		}
+		n = int(pk_u32(&r))
+		if !r.ok || n < 0 || n > len(e.buffer) {
+			return false
+		}
+		rec.tls_globals = make([]Pkg_Tls, n)
+		for j in 0 ..< n {
+			rec.tls_globals[j] = Pkg_Tls{name = pk_string(&r), offset = pk_i64(&r)}
+		}
+		rec.tls_template_size = pk_i64(&r)
+		rec.tls_align = pk_i64(&r)
 		rec.rodata = pk_bytes(&r, int(pk_u32(&r)))
 		rec.data = pk_bytes(&r, int(pk_u32(&r)))
 		if !r.ok {
@@ -1001,13 +1024,28 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	rec := &e.records[ri]
 
 	// A procedure that computed thread-local addresses embeds the TLS layout
-	// in its instructions without a relocation.
-	if rec.uses_tls && !e.tls_ok {
-		if pkg_tls_fp(m) != e.tls_fp {
-			if c.debug { fmt.eprintfln("pkg emit: TLS layout differs for %q (now %x, stored %x)", pd.name, pkg_tls_fp(m), e.tls_fp) }
-			return false
+	// in its instructions without a relocation: every addressed global must
+	// still sit at the stored offset with the same template.
+	if rec.uses_tls {
+		if len(rec.tls_globals) > 0 {
+			if m.tls_template_size != int(rec.tls_template_size) || m.tls_align != int(rec.tls_align) {
+				if c.debug { fmt.eprintfln("pkg emit: TLS template differs for %q", pd.name) }
+				return false
+			}
+			for tg in rec.tls_globals {
+				gi, ok := pkg_lookup_global(c, m.program, tg.name)
+				if !ok || gi >= len(m.tls_offsets) || m.tls_offsets[gi] != int(tg.offset) {
+					if c.debug { fmt.eprintfln("pkg emit: TLS offset differs for %q in %q", tg.name, pd.name) }
+					return false
+				}
+			}
+		} else if !e.tls_ok {
+			if pkg_tls_fp(m) != e.tls_fp {
+				if c.debug { fmt.eprintfln("pkg emit: TLS layout differs for %q (now %x, stored %x)", pd.name, pkg_tls_fp(m), e.tls_fp) }
+				return false
+			}
+			e.tls_ok = true
 		}
-		e.tls_ok = true
 	}
 
 	// Resolve everything that can fail before mutating the module.
@@ -1018,7 +1056,10 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 				return false
 			}
 		} else if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
-			if c.debug { fmt.eprintfln("pkg emit: unresolved call target %q in %q", fix.callee, pd.name) }
+			if c.debug {
+				_, exists := pkg_lookup_proc(c, m.program, fix.callee)
+				fmt.eprintfln("pkg emit: unresolved call target %q in %q (exists=%v)", fix.callee, pd.name, exists)
+			}
 			return false
 		}
 	}
@@ -1314,6 +1355,18 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 			pw_string(&w, key)
 			delete(key)
 		}
+		tls_span := Span{}
+		if capture.proc_tls_globals != nil {
+			tls_span = capture.proc_tls_globals[i]
+		}
+		pw_u32(&w, u32(tls_span.hi - tls_span.lo))
+		for ti in tls_span.lo ..< tls_span.hi {
+			gi := m.tls_used[ti]
+			pw_string(&w, m.program.globals[gi].name)
+			pw_i64(&w, i64(m.tls_offsets[gi]))
+		}
+		pw_i64(&w, i64(m.tls_template_size))
+		pw_i64(&w, i64(m.tls_align))
 		pw_bytes(&w, m.rodata[rr.rodata.lo:rr.rodata.hi])
 		pw_bytes(&w, m.data[rr.data.lo:rr.data.hi])
 	}

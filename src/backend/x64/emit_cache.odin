@@ -72,8 +72,10 @@ Emit_Capture :: struct {
 	entry:         Proc_Emit_Range,
 	proc_ranges:   []Proc_Emit_Range,
 	// Per procedure: it emitted at least one thread-local access (whose TLS
-	// displacement is baked into the text without a relocation).
+	// displacement is baked into the text without a relocation), and the span
+	// of the TLS global list (module builder tls_used) it addressed.
 	proc_tls:      []bool,
+	proc_tls_globals: []Span,
 	helpers_empty: bool,
 }
 
@@ -530,6 +532,8 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 		defer delete(capture.proc_ranges)
 		capture.proc_tls = make([]bool, proc_count)
 		defer delete(capture.proc_tls)
+		capture.proc_tls_globals = make([]Span, proc_count)
+		defer delete(capture.proc_tls_globals)
 		capture_ptr = &capture
 	}
 	if stats != nil {
