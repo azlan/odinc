@@ -74,7 +74,7 @@ ast_on_same_line :: proc(p: ^Parser, x: Token, y: ^Node) -> bool {
 		return false
 	}
 	y_line, _ := source.location(p.file, y.begin)
-	return x.line == y_line
+	return int(x.line) == y_line
 }
 
 parse_do_body :: proc(p: ^Parser, token: Token, msg: string) -> ^Node {
@@ -367,7 +367,7 @@ parse_for_stmt :: proc(p: ^Parser) -> ^Node {
 	}
 
 	if is_range && cond != nil && cond.kind == .Assign_Stmt {
-		in_token := Token{kind = cond.op, pos = cond.begin, line = 0}
+		in_token := Token{kind = cond.op, pos = u32(cond.begin), line = 0}
 		vals := cond.list
 		rhs: ^Node
 		if len(cond.list2) > 0 {
@@ -882,7 +882,7 @@ parse_stmt_inner :: proc(p: ^Parser) -> ^Node {
 				macro_expr: ^Node
 				ident := p.curr_token
 				if allow_token(p, .Token_Ident) && name.line == p.curr_token.line {
-					if p.curr_token.kind == .Token_OpenParen && p.curr_token.pos == ident.pos + len(ident.text) {
+					if p.curr_token.kind == .Token_OpenParen && p.curr_token.pos == ident.pos + u32(len(ident.text)) {
 						call_like = true
 						_ = parse_call_expr(p, nil)
 					}
@@ -1177,7 +1177,7 @@ parse_file :: proc(p: ^Parser) -> bool {
 		}
 	}
 	p.out.package_name = package_name.text
-	p.out.package_pos = package_token.pos
+	p.out.package_pos = int(package_token.pos)
 
 	// File tags are processed after the package declaration, like the official
 	// parser (they were collected from the token stream above; with the

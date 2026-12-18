@@ -158,15 +158,19 @@ Token_Kind :: enum u8 {
 }
 
 // Token is the official Token shape reduced to what our pipeline reads:
-// kind, source text, byte offset, end offset and start line. `text` is a slice
+// source text, byte offset, end offset, start line and kind. `text` is a slice
 // into the source file for real tokens; newline semicolons use the literal
 // "\n".
+//
+// Positions are u32 (a source file is far below 4 GiB) and `kind` is packed
+// last so the struct is 32 bytes with no padding: every token copy is a few
+// moves instead of a 48-byte memmove.
 Token :: struct {
-	kind: Token_Kind,
 	text: string,
-	pos:  int,
-	end:  int,
-	line: int,
+	pos:  u32,
+	end:  u32,
+	line: u32,
+	kind: Token_Kind,
 }
 
 is_between :: #force_inline proc(x: Token_Kind, lo: Token_Kind, hi: Token_Kind) -> bool {
@@ -614,7 +618,7 @@ scan_number_finish :: proc(t: ^Lexer, token: ^Token, start: int, skip_tail: bool
 	}
 
 	token.text = t.file.text[start:t.curr]
-	token.end = t.curr
+	token.end = u32(t.curr)
 }
 
 @(private)
@@ -624,8 +628,8 @@ scan_number_to_token :: proc(t: ^Lexer, token: ^Token, seen_decimal_point: bool)
 		start -= 1
 	}
 	token.kind = .Token_Integer
-	token.pos = start
-	token.line = t.line_count
+	token.pos = u32(start)
+	token.line = u32(t.line_count)
 
 	if seen_decimal_point {
 		token.kind = .Token_Float
@@ -864,8 +868,8 @@ semicolon_check :: #force_inline proc(t: ^Lexer, token: ^Token) {
 // finish_token sets the source span and applies semicolon insertion.
 @(private)
 finish_token :: #force_inline proc(t: ^Lexer, token: ^Token) #no_bounds_check {
-	token.text = t.file.text[token.pos:t.curr]
-	token.end = t.curr
+	token.text = t.file.text[int(token.pos):t.curr]
+	token.end = u32(t.curr)
 	semicolon_check(t, token)
 }
 
@@ -875,9 +879,9 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	tokenizer_skip_whitespace(t, t.insert_semicolon)
 
 	token.kind = .Token_Invalid
-	token.pos = t.curr
-	token.line = t.line_count
-	token.end = t.curr
+	token.pos = u32(t.curr)
+	token.line = u32(t.line_count)
+	token.end = u32(t.curr)
 
 	current_pos := t.curr
 	current_line := t.line_count
@@ -894,8 +898,8 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 			advance_to_next_rune(t)
 		}
 
-		token.text = text[token.pos:t.curr]
-		token.end = t.curr
+		token.text = text[int(token.pos):t.curr]
+		token.end = u32(t.curr)
 
 		// Heavily optimize to make it faster to find keywords
 		if could_be_keyword(token.text) {
@@ -906,7 +910,7 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 				if entry.text == token.text {
 					token.kind = entry.kind
 					if token.kind == .Token_not_in && len(entry.text) == 5 {
-						tokenizer_err_at(t, token.pos, "Did you mean 'not_in'?")
+						tokenizer_err_at(t, int(token.pos), "Did you mean 'not_in'?")
 					}
 				}
 			}
@@ -945,7 +949,7 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	case '\\':
 		t.insert_semicolon = false
 		tokenizer_get_token(t, token)
-		if token.line == current_line {
+		if token.line == u32(current_line) {
 			tokenizer_err_at(t, current_pos + 1, "Expected a newline after \\")
 		}
 		// tokenizer_get_token has been called already, return early
@@ -974,7 +978,7 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 			}
 		}
 		if valid && n != 1 {
-			tokenizer_err_at(t, token.pos, "Invalid rune literal")
+			tokenizer_err_at(t, int(token.pos), "Invalid rune literal")
 		}
 		finish_token(t, token)
 		return
@@ -1286,7 +1290,7 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	case:
 		token.kind = .Token_Invalid
 		if curr_rune != RUNE_BOM {
-			tokenizer_err_at(t, token.pos, "Illegal character: %c (%d)", curr_rune, curr_rune)
+			tokenizer_err_at(t, int(token.pos), "Illegal character: %c (%d)", curr_rune, curr_rune)
 		}
 	}
 

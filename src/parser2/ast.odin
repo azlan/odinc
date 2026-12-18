@@ -295,11 +295,11 @@ alloc_node :: #force_inline proc(f: ^File) -> ^Node #no_bounds_check {
 	return n
 }
 
-new_node :: proc(f: ^File, kind: Node_Kind, begin: int) -> ^Node {
+new_node :: proc(f: ^File, kind: Node_Kind, begin: u32) -> ^Node {
 	n := alloc_node(f)
 	n.kind = kind
-	n.begin = begin
-	n.end = begin
+	n.begin = int(begin)
+	n.end = int(begin)
 	return n
 }
 
@@ -361,5 +361,5 @@ token_of_node :: proc(n: ^Node) -> Token {
 	if n == nil {
 		return Token{}
 	}
-	return Token{kind = .Token_Invalid, pos = n.begin, end = n.end}
+	return Token{kind = .Token_Invalid, pos = u32(n.begin), end = u32(n.end)}
 }

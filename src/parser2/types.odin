@@ -1224,7 +1224,7 @@ convert_to_ident_list :: proc(p: ^Parser, list: []Field_Item, ignore_flags: bool
 			// keep
 		case .Implicit:
 			syntax_error(p, token_of_node(ident), "Expected an identifier, '%s' which is a keyword", ident.text)
-			ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = ident.begin, end = ident.end})
+			ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = u32(ident.begin), end = u32(ident.end)})
 		case .Poly_Type:
 			if allow_poly_names {
 				if ident.b == nil {
@@ -1232,16 +1232,16 @@ convert_to_ident_list :: proc(p: ^Parser, list: []Field_Item, ignore_flags: bool
 				} else {
 					syntax_error(p, token_of_node(ident), "Expected a polymorphic identifier without any specialization")
 					syntax_error(p, token_of_node(ident), "Expected an identifier")
-					ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = ident.begin, end = ident.end})
+					ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = u32(ident.begin), end = u32(ident.end)})
 				}
 			} else {
 				syntax_error(p, token_of_node(ident), "Expected a non-polymorphic identifier")
 				syntax_error(p, token_of_node(ident), "Expected an identifier")
-				ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = ident.begin, end = ident.end})
+				ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = u32(ident.begin), end = u32(ident.end)})
 			}
 		case:
 			syntax_error(p, token_of_node(ident), "Expected an identifier")
-			ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = ident.begin, end = ident.end})
+			ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = u32(ident.begin), end = u32(ident.end)})
 		}
 		node_list_push(p.out, &tmp, ident)
 		i += 1
@@ -1317,7 +1317,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 		// proc(Type, Type, Type): every item is an unnamed type.
 		for item in list {
 			type_ := item.node
-			token := Token{kind = .Token_Ident, text = "_", pos = type_.begin, end = type_.begin}
+			token := Token{kind = .Token_Ident, text = "_", pos = u32(type_.begin), end = u32(type_.begin)}
 			if .Results in allowed_flags {
 				// Make this nothing and not `_`.
 				token.text = ""
@@ -1884,8 +1884,8 @@ parse_asm_template :: proc(p: ^Parser) -> ^Node {
 	// The lowering needs the raw body text (the backend emits it verbatim)
 	// and the template's full extent.
 	if body_close.pos > body_open.end {
-		n.text = p.file.text[body_open.end:body_close.pos]
-		n.end = body_close.end
+		n.text = p.file.text[int(body_open.end):int(body_close.pos)]
+		n.end = int(body_close.end)
 	}
 	return n
 }
