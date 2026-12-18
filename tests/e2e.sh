@@ -8657,6 +8657,262 @@ main :: proc() -> int {
 	return 42
 }'
 
+# `#unroll(N)` third loop variable `lane`: the iteration index within the
+# unroll group, i.e. index % N (the oracle's observable value for both the
+# default tail=.Loop and tail=.Unrolled).
+build_and_run unroll_lane_slice 42 'package main
+main :: proc() -> int {
+	s := []int{10, 20, 30, 40, 50}
+	lanes, sum := 0, 0
+	#unroll(2) for v, i, lane in s {
+		if lane != i % 2 { return 1 }
+		lanes = lanes*10 + lane
+		sum += v
+	}
+	if lanes != 1010 { return 2 }
+	if sum != 150 { return 3 }
+	return 42
+}'
+
+build_and_run unroll_lane_array 42 'package main
+main :: proc() -> int {
+	a := [5]int{10, 20, 30, 40, 50}
+	lanes := 0
+	#unroll(3) for v, i, lane in a {
+		if lane != i % 3 { return 1 }
+		lanes = lanes*10 + lane
+	}
+	if lanes != 1201 { return 2 }
+	return 42
+}'
+
+build_and_run unroll_lane_dynarray 42 'package main
+main :: proc() -> int {
+	d := make([dynamic]int)
+	defer delete(d)
+	for x in 1..=5 { append(&d, x) }
+	lanes := 0
+	#unroll(2) for v, i, lane in d {
+		if lane != i % 2 { return 1 }
+		lanes = lanes*10 + lane
+	}
+	if lanes != 1010 { return 2 }
+	return 42
+}'
+
+build_and_run unroll_lane_soa 42 'package main
+V :: struct { x: int, y: int }
+main :: proc() -> int {
+	a: #soa[5]V
+	for i in 0..<5 { a[i] = {i, i*2} }
+	lanes := 0
+	#unroll(2) for &v, i, lane in a {
+		if lane != i % 2 { return 1 }
+		v.x += 10
+		lanes = lanes*10 + lane
+	}
+	if lanes != 1010 { return 2 }
+	for i in 0..<5 { if a.x[i] != i + 10 { return 3 } }
+	return 42
+}'
+
+build_and_run unroll_lane_enum 42 'package main
+Letter :: enum {A, B, C, D, E}
+main :: proc() -> int {
+	lanes := 0
+	#unroll(2) for v, i, lane in Letter {
+		if int(v) != i { return 1 }
+		if lane != i % 2 { return 2 }
+		lanes = lanes*10 + lane
+	}
+	if lanes != 1010 { return 3 }
+	return 42
+}'
+
+build_and_run unroll_lane_range 42 'package main
+main :: proc() -> int {
+	n := 5
+	lanes := 0
+	#unroll(2) for v, i, lane in 0..<n {
+		if v != i { return 1 }
+		if lane != i % 2 { return 2 }
+		lanes = lanes*10 + lane
+	}
+	if lanes != 1010 { return 3 }
+	return 42
+}'
+
+build_and_run unroll_lane_blank 42 'package main
+main :: proc() -> int {
+	s := []int{1, 2, 3, 4}
+	lanes := 0
+	#unroll(2) for _, _, lane in s {
+		lanes = lanes*10 + lane
+	}
+	if lanes != 101 { return 1 }
+	return 42
+}'
+
+build_and_run unroll_lane_n1 42 'package main
+main :: proc() -> int {
+	s := []int{1, 2, 3}
+	#unroll(1) for v, i, lane in s {
+		if lane != 0 { return 1 }
+	}
+	return 42
+}'
+
+build_and_run unroll_lane_gt_len 42 'package main
+main :: proc() -> int {
+	s := []int{7, 8}
+	#unroll(4) for v, i, lane in s {
+		if lane != i { return 1 }
+	}
+	return 42
+}'
+
+build_and_run unroll_tail_args 42 'package main
+main :: proc() -> int {
+	s := []int{1, 2, 3, 4}
+	lanes := 0
+	#unroll(2, tail=.Unrolled) for v, i, lane in s {
+		if lane != i % 2 { return 1 }
+		lanes = lanes*10 + lane
+	}
+	if lanes != 101 { return 2 }
+	lanes = 0
+	#unroll(2, tail=.None) for v, i, lane in s {
+		if lane != i % 2 { return 3 }
+		lanes = lanes*10 + lane
+	}
+	if lanes != 101 { return 4 }
+	return 42
+}'
+
+build_and_run unroll_enum_two_names 42 'package main
+Letter :: enum {A, B, C}
+main :: proc() -> int {
+	for v, i in Letter {
+		if int(v) != i { return 1 }
+	}
+	return 42
+}'
+
+# `#unroll` reject cases: the count and tail arguments and the lane variable.
+expect_reject unroll_lane_needs_count "expected a maximum of 2 identifiers" 'package main
+main :: proc() {
+	s := []int{1, 2, 3}
+	for v, i, lane in s { _, _, _ = v, i, lane }
+}'
+
+expect_reject unroll_bare_lane_needs_count "a third value, the lane, needs an unroll count" 'package main
+main :: proc() {
+	a := [3]int{1, 2, 3}
+	#unroll for v, i, lane in a { _, _, _ = v, i, lane }
+}'
+
+expect_reject unroll_four_names "expected a maximum of 3 identifiers" 'package main
+main :: proc() {
+	s := []int{1, 2, 3}
+	#unroll(2) for v, i, lane, x in s { _, _, _, _ = v, i, lane, x }
+}'
+
+expect_reject unroll_lane_addr "cannot be made addressable" 'package main
+main :: proc() {
+	s := []int{1, 2, 3}
+	#unroll(2) for v, i, &lane in s { _ = lane }
+}'
+
+expect_reject unroll_count_zero "expected a constant integer >= 1" 'package main
+main :: proc() {
+	s := []int{1, 2, 3}
+	#unroll(0) for v in s { _ = v }
+}'
+
+expect_reject unroll_count_too_big "too large of a value for #unroll" 'package main
+main :: proc() {
+	s := []int{1, 2, 3}
+	#unroll(1025) for v in s { _ = v }
+}'
+
+expect_reject unroll_count_nonconst "expected a constant integer for #unroll" 'package main
+main :: proc() {
+	s := []int{1, 2, 3}
+	n := 4
+	#unroll(n) for v in s { _ = v }
+}'
+
+expect_reject unroll_tail_needs_count "'tail' needs an unroll count" 'package main
+main :: proc() {
+	a := [3]int{1, 2, 3}
+	#unroll(tail=.Loop) for v in a { _ = v }
+}'
+
+expect_reject unroll_tail_duplicate "duplicate #unroll argument 'tail'" 'package main
+main :: proc() {
+	s := []int{1, 2, 3, 4}
+	#unroll(4, tail=.Loop, tail=.None) for x in s { _ = x }
+}'
+
+expect_reject unroll_tail_unknown "unknown #unroll argument" 'package main
+main :: proc() {
+	s := []int{1, 2, 3, 4}
+	#unroll(4, mode=.Loop) for x in s { _ = x }
+}'
+
+expect_reject unroll_tail_bad_type "expected a constant of type 'intrinsics.Unroll_Tail'" 'package main
+main :: proc() {
+	s := []int{1, 2, 3, 4}
+	#unroll(4, tail=1) for x in s { _ = x }
+}'
+
+expect_reject unroll_for_stmt_count "can only be applied to a 'for in' statement" 'package main
+main :: proc() {
+	#unroll(2) for i := 0; i < 4; i += 1 { _ = i }
+}'
+
+expect_reject unroll_string_count "does not support strings" 'package main
+main :: proc() {
+	#unroll(2) for c in "ab" { _ = c }
+}'
+
+expect_reject unroll_string_nonconst "must be known at compile time" 'package main
+main :: proc() {
+	s := "abc"
+	#unroll for c in s { _ = c }
+}'
+
+expect_reject unroll_bitset "cannot iterate over a bit_set" 'package main
+main :: proc() {
+	bs: bit_set[0..<10]
+	#unroll(2) for v in bs { _ = v }
+}'
+
+expect_reject unroll_map "cannot iterate over a map" 'package main
+main :: proc() {
+	m := map[int]int{}
+	defer delete(m)
+	#unroll(2) for k, v in m { _, _ = k, v }
+}'
+
+expect_reject unroll_soa_nocount "runtime-length #soa" 'package main
+V :: struct { x: int }
+main :: proc() {
+	d: #soa[dynamic]V
+	#unroll for v in d { _ = v }
+}'
+
+expect_reject unroll_tail_none_multiple "needs a count that is a multiple" 'package main
+main :: proc() {
+	arr: [10]int
+	#unroll(4, tail=.None) for x in arr { _ = x }
+}'
+
+expect_reject unroll_cstring "cannot iterate over a cstring" 'package main
+main :: proc() {
+	#unroll for c in cstring("ab") { _ = c }
+}'
+
 build_and_run make_size_overflow 42 'package main
 import "base:runtime"
 main :: proc() -> int {
