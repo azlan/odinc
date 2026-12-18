@@ -7656,6 +7656,18 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A keyed fixed capacity dynamic literal has length one past its highest given
+# index, not the number of given values.
+build_and_run fixed_cap_dynamic_keyed_len 42 'package main
+main :: proc() -> int {
+	x := [dynamic; 8]int{3 = 5}
+	if len(x) != 4 || cap(x) != 8 { return 1 }
+	if x[0] != 0 || x[3] != 5 { return 2 }
+	y := [dynamic; 8]int{7 = 9}
+	if len(y) != 8 || y[7] != 9 { return 3 }
+	return 42
+}'
+
 build_and_run overflow128_intrinsics 42 'package main
 import "base:intrinsics"
 main :: proc() -> int {

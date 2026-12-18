@@ -3532,7 +3532,9 @@ emit_array_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		} else {
 			mov_m64_r64(e, .RCX, i32(off), .RAX)
 		}
-		written_count += 1
+		// Keyed literals leave holes before the last value: the length of a
+		// fixed capacity dynamic literal is one past its highest given index.
+		written_count = i + 1
 	}
 	if types.kind_of(&p.m.program.types, lit_type) == .Dynamic && types.info_of(&p.m.program.types, lit_type).is_fixed_cap {
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
