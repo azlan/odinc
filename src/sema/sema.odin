@@ -4081,6 +4081,11 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 							if e.name == "ODIN_TEST" && test_mode_active {
 								bcv = 1
 							}
+							// `when` conditions read bool_value, so a bool
+							// builtin must fill it, not just int_value.
+							if tid == types.BOOL {
+								return Const_Value{type = tid, bool_value = bcv != 0, int_value = bcv}, true
+							}
 							return Const_Value{type = tid, int_value = bcv}, true
 						}
 					}

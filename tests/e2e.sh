@@ -4838,6 +4838,15 @@ counter := 0
 test_one :: proc() { counter = 1 }
 @(test)
 test_two :: proc() { if counter != 1 { panic("expected counter==1") } }
+// `when ODIN_TEST` must take the true branch in test mode: the sync/chan
+// suite's try_select pause hook lives behind it and hangs without it.
+@(test)
+test_when_odin_test :: proc() {
+	when ODIN_TEST {
+	} else {
+		panic("expected ODIN_TEST to be true in test mode")
+	}
+}
 EOF
 if "$ODIN_BIN" test "$TEST_MODE_DIR/tests.odin" -o "$TEST_MODE_DIR/bin" >/dev/null 2>&1; then
 	echo "ok   odinc_test_mode (exit 0)"
@@ -4858,6 +4867,13 @@ else
 	echo "ok   odinc_test_mode_failures (nonzero exit)"
 	pass=$((pass + 1))
 fi
+build_and_run when_odin_test_build_mode 42 'package main
+main :: proc() -> int {
+	when ODIN_TEST {
+		return 1
+	}
+	return 42
+}'
 
 build_and_run ternary_implicit_selectors 42 'package main
 Color :: enum { Red, Green = 5, Blue }
