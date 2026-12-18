@@ -272,6 +272,46 @@ EOF7
 		echo "package emission cache: cross-program replay differs from a normal build" >&2
 		exit 1
 	fi
+	# Generic specializations are stored and replayed by their portable
+	# instantiation key (the serial suffix in their name is not portable).
+	mkdir -p "$CACHE_TMP/genpkg"
+	cat > "$CACHE_TMP/genpkg/gen.odin" <<'EOF8'
+package genpkg
+
+add :: proc(a, b: $T) -> T {
+	return a + b
+}
+EOF8
+	cat > "$CACHE_TMP/spec_main.odin" <<'EOF9'
+package main
+
+import "genpkg"
+import "core:fmt"
+
+main :: proc() -> int {
+	fmt.println(genpkg.add(1, 2))
+	return genpkg.add(1, 2)
+}
+EOF9
+	SPEC_SEED="$CACHE_TMP/spec-seed"
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SPEC_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_NO_INCREMENTAL=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/spec_main.odin" -o "$CACHE_TMP/spec_seed_bin"
+	# Edit the main body: the image cache misses and the package keys stay.
+	sed -i 's/return genpkg.add(1, 2)$/return genpkg.add(1, 2) + 1/' "$CACHE_TMP/spec_main.odin"
+	mkdir -p "$CACHE_TMP/spec-on" "$CACHE_TMP/spec-off"
+	cp -r "$SPEC_SEED/pkgobj" "$CACHE_TMP/spec-on/"
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/spec-off" ODINC_NO_INCREMENTAL=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/spec_main.odin" -o "$CACHE_TMP/spec_off"
+	spec_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/spec-on" ODINC_PKG_EMIT_CACHE=1 ODINC_PKG_EMIT_DEBUG=1 ODINC_EMIT_REPLAY=0 ODINC_NO_INCREMENTAL=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/spec_main.odin" -o "$CACHE_TMP/spec_on" 2>&1)"
+	if ! grep -qE '\([1-9][0-9]* specialization\(s\)\)' <<<"$spec_out"; then
+		echo "package emission cache: no specialization replayed: $spec_out" >&2
+		exit 1
+	fi
+	if ! cmp -s "$CACHE_TMP/spec_off" "$CACHE_TMP/spec_on"; then
+		echo "package emission cache: specialization replay differs from a normal build" >&2
+		exit 1
+	fi
 	echo "package emission cache: ok"
 fi
 

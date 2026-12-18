@@ -547,7 +547,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 					replayed += 1
 				}
 			}
-			fmt.eprintfln("pkg emit cache: %d proc(s) replayed, %d package(s) saved", replayed, saved)
+			fmt.eprintfln("pkg emit cache: %d proc(s) replayed (%d specialization(s)), %d package(s) saved", replayed, pkg_cache.spec_replayed, saved)
 		}
 	}
 	if cache != nil {

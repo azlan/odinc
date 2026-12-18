@@ -59,7 +59,7 @@ Pkg_Key :: struct {
 PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 
 @(private)
-PKG_EMIT_VERSION :: u16(2)
+PKG_EMIT_VERSION :: u16(3)
 
 // Relocation reference classes (see the file comment).
 @(private)
@@ -71,10 +71,14 @@ PKG_REL_GLOBAL :: u8(2)
 @(private)
 PKG_REL_OWN_RODATA :: u8(3)
 
-// Pkg_Call is a call/proc-value fixup whose target is stored by name.
+// Pkg_Call is a call/proc-value fixup whose target is stored symbolically:
+// a plain procedure by mangled name, a generic specialization by its portable
+// instantiation key (its serial suffix is assigned in global instantiation
+// order and is not portable).
 Pkg_Call :: struct {
 	disp_offset: int,
 	callee:      string,
+	inst:        bool,
 }
 
 // Pkg_Reloc is one relocation plus how to recompute its addend.
@@ -93,8 +97,12 @@ Pkg_Ti :: struct {
 }
 
 // Pkg_Proc_Record is one procedure's whole contribution to the module.
+// inst_key is the portable instantiation key for a generic specialization
+// ("" for a plain procedure); it is the record's identity, the name is not
+// portable for specializations.
 Pkg_Proc_Record :: struct {
 	name:              string,
+	inst_key:          string,
 	text_start:        int,
 	uses_tls:          bool,
 	text:              []u8,
@@ -118,6 +126,7 @@ Pkg_Emit_Entry :: struct {
 	buffer:  []u8,
 	records: []Pkg_Proc_Record,
 	by_name: map[string]int,
+	by_inst: map[string]int,
 	tls_fp:  u64,
 	// Lazily validated against the module being emitted.
 	tls_ok: bool,
@@ -137,9 +146,14 @@ Pkg_Emit_Cache :: struct {
 	// Per package: at least one procedure was replayed (its stored entry is
 	// kept instead of being rewritten).
 	pkg_replayed: []bool,
+	// Procedures replayed that are generic specializations (identified by
+	// their instantiation key). Reported by ODINC_PKG_EMIT_DEBUG.
+	spec_replayed: int,
 	// Lazily built relocation indexes for the program being emitted.
 	proc_names:       map[string]int,
 	proc_names_ready: bool,
+	inst_procs:       map[string]int,
+	inst_procs_ready: bool,
 	globals_by_name:  map[string]int,
 	globals_ready:    bool,
 	type_keys:        map[string]types.ID,
@@ -164,6 +178,7 @@ pkg_emit_cache_destroy :: proc(c: ^Pkg_Emit_Cache) {
 	delete(c.replayed)
 	delete(c.pkg_replayed)
 	delete(c.proc_names)
+	delete(c.inst_procs)
 	delete(c.globals_by_name)
 	delete(c.type_keys)
 	c^ = {}
@@ -382,6 +397,7 @@ pkg_entry_destroy :: proc(e: ^Pkg_Emit_Entry) {
 	delete(e.buffer)
 	delete(e.records)
 	delete(e.by_name)
+	delete(e.by_inst)
 	free(e)
 }
 
@@ -408,9 +424,11 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 	}
 	e.records = make([]Pkg_Proc_Record, nr)
 	e.by_name = make(map[string]int, nr)
+	e.by_inst = make(map[string]int, nr)
 	for k in 0 ..< nr {
 		rec := &e.records[k]
 		rec.name = pk_string(&r)
+		rec.inst_key = pk_string(&r)
 		if !r.ok || rec.name == "" {
 			return false
 		}
@@ -423,7 +441,9 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		}
 		rec.call_fixups = make([]Pkg_Call, n)
 		for j in 0 ..< n {
-			rec.call_fixups[j] = Pkg_Call{disp_offset = int(pk_i64(&r)), callee = pk_string(&r)}
+			disp := int(pk_i64(&r))
+			inst := pk_u8(&r) != 0
+			rec.call_fixups[j] = Pkg_Call{disp_offset = disp, callee = pk_string(&r), inst = inst}
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
@@ -431,7 +451,9 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		}
 		rec.proc_value_fixups = make([]Pkg_Call, n)
 		for j in 0 ..< n {
-			rec.proc_value_fixups[j] = Pkg_Call{disp_offset = int(pk_i64(&r)), callee = pk_string(&r)}
+			disp := int(pk_i64(&r))
+			inst := pk_u8(&r) != 0
+			rec.proc_value_fixups[j] = Pkg_Call{disp_offset = disp, callee = pk_string(&r), inst = inst}
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
@@ -479,7 +501,11 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		if !r.ok {
 			return false
 		}
-		if _, dup := e.by_name[rec.name]; !dup {
+		if rec.inst_key != "" {
+			if _, dup := e.by_inst[rec.inst_key]; !dup {
+				e.by_inst[rec.inst_key] = k
+			}
+		} else if _, dup := e.by_name[rec.name]; !dup {
 			e.by_name[rec.name] = k
 		}
 	}
@@ -606,7 +632,11 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 		return false
 	}
 	if pkg_proc_is_specialization(pd.name) {
-		return false
+		// A specialization is identified by its portable instantiation key;
+		// without one (non-portable bounds) it stays on the emitter path.
+		if key, ok := m.program.inst_keys[i]; !ok || key == "" {
+			return false
+		}
 	}
 	if rr.helper_call_fixups.hi > rr.helper_call_fixups.lo {
 		return false
@@ -625,7 +655,9 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 			return false
 		}
 		if pkg_proc_is_specialization(m.program.procs[fix.callee].name) {
-			return false
+			if key, ok := m.program.inst_keys[fix.callee]; !ok || key == "" {
+				return false
+			}
 		}
 	}
 	for fix in m.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi] {
@@ -633,7 +665,9 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 			return false
 		}
 		if pkg_proc_is_specialization(m.program.procs[fix.callee].name) {
-			return false
+			if key, ok := m.program.inst_keys[fix.callee]; !ok || key == "" {
+				return false
+			}
 		}
 	}
 	for fix in m.ti_fixups[rr.ti_fixups.lo:rr.ti_fixups.hi] {
@@ -668,6 +702,26 @@ pkg_resolve_proc :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string) -
 		c.proc_names_ready = true
 	}
 	idx, ok := c.proc_names[name]
+	if !ok || idx < 0 || idx >= len(m.reachable) || !m.reachable[idx] {
+		return 0, false
+	}
+	return idx, true
+}
+
+// pkg_resolve_inst finds a generic specialization by its portable
+// instantiation key (first occurrence wins).
+@(private)
+pkg_resolve_inst :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, key: string) -> (int, bool) {
+	if !c.inst_procs_ready {
+		c.inst_procs = make(map[string]int, len(m.program.inst_keys))
+		for pi, k in m.program.inst_keys {
+			if _, dup := c.inst_procs[k]; !dup {
+				c.inst_procs[k] = pi
+			}
+		}
+		c.inst_procs_ready = true
+	}
+	idx, ok := c.inst_procs[key]
 	if !ok || idx < 0 || idx >= len(m.reachable) || !m.reachable[idx] {
 		return 0, false
 	}
@@ -721,7 +775,13 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	if e == nil {
 		return false
 	}
-	ri, found := e.by_name[pd.name]
+	ri: int
+	found: bool
+	if key, is_inst := m.program.inst_keys[i]; is_inst && pkg_proc_is_specialization(pd.name) {
+		ri, found = e.by_inst[key]
+	} else {
+		ri, found = e.by_name[pd.name]
+	}
 	if !found {
 		return false
 	}
@@ -738,12 +798,20 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 
 	// Resolve everything that can fail before mutating the module.
 	for fix in rec.call_fixups {
-		if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
+		if fix.inst {
+			if _, ok := pkg_resolve_inst(c, m, fix.callee); !ok {
+				return false
+			}
+		} else if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
 			return false
 		}
 	}
 	for fix in rec.proc_value_fixups {
-		if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
+		if fix.inst {
+			if _, ok := pkg_resolve_inst(c, m, fix.callee); !ok {
+				return false
+			}
+		} else if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
 			return false
 		}
 	}
@@ -770,14 +838,24 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 
 	lo := len(m.call_fixups)
 	for fix in rec.call_fixups {
-		callee, _ := pkg_resolve_proc(c, m, fix.callee)
+		callee: int
+		if fix.inst {
+			callee, _ = pkg_resolve_inst(c, m, fix.callee)
+		} else {
+			callee, _ = pkg_resolve_proc(c, m, fix.callee)
+		}
 		append(&m.call_fixups, Call_Fixup{disp_offset = fix.disp_offset + delta, callee = callee})
 	}
 	live.call_fixups = Span{lo = lo, hi = len(m.call_fixups)}
 
 	lo = len(m.proc_value_fixups)
 	for fix in rec.proc_value_fixups {
-		callee, _ := pkg_resolve_proc(c, m, fix.callee)
+		callee: int
+		if fix.inst {
+			callee, _ = pkg_resolve_inst(c, m, fix.callee)
+		} else {
+			callee, _ = pkg_resolve_proc(c, m, fix.callee)
+		}
 		append(&m.proc_value_fixups, Call_Fixup{disp_offset = fix.disp_offset + delta, callee = callee})
 	}
 	live.proc_value_fixups = Span{lo = lo, hi = len(m.proc_value_fixups)}
@@ -836,6 +914,9 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	}
 	c.replayed[i] = true
 	c.pkg_replayed[p] = true
+	if rec.inst_key != "" {
+		c.spec_replayed += 1
+	}
 	return true
 }
 
@@ -882,6 +963,11 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 			continue
 		}
 		pw_string(&w, m.program.procs[i].name)
+		inst := ""
+		if pkg_proc_is_specialization(m.program.procs[i].name) {
+			inst = m.program.inst_keys[i]
+		}
+		pw_string(&w, inst)
 		pw_i64(&w, i64(rr.start))
 		pw_u8(&w, 1 if capture.proc_tls != nil && capture.proc_tls[i] else 0)
 		pw_bytes(&w, m.e.code[rr.start:rr.end])
@@ -889,12 +975,16 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 		pw_u32(&w, u32(rr.call_fixups.hi - rr.call_fixups.lo))
 		for fix in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
 			pw_i64(&w, i64(fix.disp_offset))
-			pw_string(&w, m.program.procs[fix.callee].name)
+			callee_inst := pkg_proc_is_specialization(m.program.procs[fix.callee].name)
+			pw_u8(&w, 1 if callee_inst else 0)
+			pw_string(&w, m.program.inst_keys[fix.callee] if callee_inst else m.program.procs[fix.callee].name)
 		}
 		pw_u32(&w, u32(rr.proc_value_fixups.hi - rr.proc_value_fixups.lo))
 		for fix in m.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi] {
 			pw_i64(&w, i64(fix.disp_offset))
-			pw_string(&w, m.program.procs[fix.callee].name)
+			callee_inst := pkg_proc_is_specialization(m.program.procs[fix.callee].name)
+			pw_u8(&w, 1 if callee_inst else 0)
+			pw_string(&w, m.program.inst_keys[fix.callee] if callee_inst else m.program.procs[fix.callee].name)
 		}
 		pw_u32(&w, u32(rr.bounds_fixups.hi - rr.bounds_fixups.lo))
 		for fix in m.bounds_fixups[rr.bounds_fixups.lo:rr.bounds_fixups.hi] {

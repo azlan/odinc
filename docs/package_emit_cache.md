@@ -32,11 +32,12 @@ header   magic[8] "ODINXPK1"
          u64 tls_fp                     // thread-local layout fingerprint
          u32 record_count
 record   string name                    // mangled flattened name
+         string inst_key                // portable instantiation key (specializations)
          i64 text_start                 // module text offset at capture
          u8 uses_tls                    // procedure computed a TLS address
          u32 text_len, text bytes
-         u32 n_call;        (i64 disp_offset, string callee_name)*
-         u32 n_proc_value;  (i64 disp_offset, string callee_name)*
+         u32 n_call;        (i64 disp_offset, u8 is_inst, string callee)*
+         u32 n_proc_value;  (i64 disp_offset, u8 is_inst, string callee)*
          u32 n_bounds;      (i64 disp_offset)*
          u32 n_reloc;       (u64 offset, u32 kind, u8 target,
                              u8 reloc_section, u8 class, i64 addend,
@@ -78,7 +79,7 @@ different program can reuse entries.
 
 | reference | stored as | resolved at replay |
 | --- | --- | --- |
-| call / proc-value fixup | callee procedure name | name -> procedure index (must be reachable) |
+| call / proc-value fixup | callee procedure name, or portable instantiation key for a generic specialization | name/key -> procedure index (must be reachable) |
 | type-info fixup | canonical type key (`types.type_key`) | key index of the emitting table |
 | `.data` relocation | class `OWN_DATA` + offset in the procedure's contribution, or class `GLOBAL` + global name, or class `RAW` | section base + offset, or `global_offsets[idx]` |
 | `.rodata` relocation | class `OWN_RODATA` + offset | section base + offset |
@@ -102,17 +103,20 @@ matches.
 A procedure is stored only when its emitted output depends on nothing but its
 checked body and the package identity:
 
-- it is reachable, non-foreign, and **not a generic specialization** (a
-  specialization name carries a second `$`). A specialization's serial suffix
-  is assigned in global instantiation order, so the same name can mean
-  different bounds in another program; its code depends on bounds chosen by
-  the instantiating package, which are not part of the package key;
+- it is reachable, non-foreign, and - if it is a generic specialization (a
+  name with a second `$`) - its portable instantiation key
+  (`types.instantiation_key`: template identity, bound type keys, int/string
+  bounds) is known. The record is identified by that key, never by the serial
+  suffix in the name (assigned in global instantiation order); the key is also
+  what a call fixup to the specialization stores, so a later program resolves
+  the same bounds to its own procedure index;
 - it emitted no shared helper code inside its range: no helper-call, hasher,
   map-info or map-cell fixups (those helpers are lazily emitted into the text
   and shared between procedures);
 - no `.text`/`.bss` relocation target;
-- no call to a generic specialization (same reason as above; the callee would
-  be resolved by a name that is not portable).
+- no call to a generic specialization without a portable instantiation key
+  (same reason as above; the callee would be resolved by a name that is not
+  portable).
 
 At replay time a procedure is emitted again only if every symbolic reference
 resolves: callee names to reachable procedures, global names to reachable
@@ -182,11 +186,14 @@ Entries live in `<ODINC_CACHE_DIR>/pkgobj/`.
    are not cached. A helper cache keyed by canonical type key (and replayed at
    a deterministic position) would cover them; today the helpers are emitted
    lazily inside whichever procedure first needs them.
-2. **Specializations.** Cache them under their portable instantiation key
-   (`types.instantiation_key`) and let call fixups resolve specialization
-   callees by that key instead of a name. This needs `inst_keys` populated in
-   the build path (today only the interface path captures them) and is the
-   largest remaining coverage item.
+2. **Specializations.** Done: records and call fixups use the portable
+   instantiation key, captured in every build that has an emission cache in
+   play (`sema.check(..., capture_insts = true)`). bst replays 450 procedures
+   (44 specializations) instead of ~375 (0). A specialization whose bounds
+   have no portable key is still skipped.
+   Remaining: a pruned build (interface store in `build`, see
+   `docs/emit_replay.md` S8) also needs the reachability closure of replayed
+   procedures, since a pruned body cannot mark its callees reachable.
 3. **Per-procedure TLS detection.** The TLS fingerprint is entry-wide; a
    finer per-global comparison would let more entries replay when only
    unrelated TLS globals differ.
