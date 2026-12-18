@@ -562,8 +562,8 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 }
 
 @(private)
-emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic) -> (image: []u8, ok: bool) {
-	return emit_and_link_impl(program, show_timings, nil, nil, context.allocator, nil, backend, regalloc, passes)
+emit_and_link :: proc(program: ^checked.Program, show_timings: bool, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, pkg_cache: ^x64.Pkg_Emit_Cache = nil) -> (image: []u8, ok: bool) {
+	return emit_and_link_impl(program, show_timings, nil, nil, context.allocator, nil, backend, regalloc, passes, pkg_cache)
 }
 
 // emit_and_link_cached is the daemon variant: it may replay cached procedure
@@ -574,7 +574,7 @@ emit_and_link_cached :: proc(program: ^checked.Program, cache: ^x64.Emit_Cache, 
 }
 
 @(private)
-emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats, backend: x64.Backend, regalloc: x64.Regalloc_Mode, passes: ir.Pass_Mode) -> (image: []u8, ok: bool) {
+emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache: ^x64.Emit_Cache, changed: []int, cache_alloc: runtime.Allocator, stats: ^x64.Emit_Stats, backend: x64.Backend, regalloc: x64.Regalloc_Mode, passes: ir.Pass_Mode, pkg_cache: ^x64.Pkg_Emit_Cache = nil) -> (image: []u8, ok: bool) {
 	has_foreign := false
 	for &pd in program.procs {
 		if pd.is_foreign {
@@ -593,7 +593,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 
 	module: x64.Emitted_Module
 	if !has_foreign {
-		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats, backend, regalloc, passes)
+		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats, backend, regalloc, passes, pkg_cache)
 		if show_timings && backend == .SSA {
 			fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct, %d vreg(s), %d spilled, %d in register(s), %d folded reload(s), %d coalesced move(s), %d split(s), %d remat use(s), %d 2-word value(s), %d peep(s)", module.ssa_procs, module.ssa_fallbacks, module.ssa_vregs, module.ssa_spilled, module.ssa_in_regs, module.ssa_folds, module.ssa_coalesced, module.ssa_splits, module.ssa_remat, module.ssa_pair_regs, module.ssa_peeps)
 			fmt.eprintfln("timings: ssa passes: %d alloca(s) promoted, %d const fold(s), %d copy/phi unified, %d CSE(s), %d load(s) forwarded, %d inst(s) eliminated, %d block(s) removed", module.ssa_promoted, module.ssa_folded, module.ssa_unified, module.ssa_cse, module.ssa_forwarded, module.ssa_eliminated, module.ssa_blocks)
@@ -623,7 +623,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 			return nil, false
 		}
 		t_emit0 := time.tick_now()
-		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats, backend, regalloc, passes)
+		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats, backend, regalloc, passes, pkg_cache)
 		if show_timings {
 			fmt.eprintfln("timings: emit %.1f ms", time.duration_milliseconds(time.tick_diff(t_emit0, time.tick_now())))
 			if backend == .SSA {
@@ -706,6 +706,17 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	cc: Cache_Context
 	cc.out_path = out_path
 	cc.show_timings = show_timings
+	// Package-level emission cache (off by default): per-package emitted code
+	// keyed by the interface key. Entries are loaded lazily during emission.
+	pkg_cache: x64.Pkg_Emit_Cache
+	pkg_cache_ptr: ^x64.Pkg_Emit_Cache = nil
+	pkg_emit_keys: []x64.Pkg_Key
+	defer if pkg_emit_keys != nil {
+		delete(pkg_emit_keys)
+	}
+	defer if pkg_cache_ptr != nil {
+		x64.pkg_emit_cache_destroy(&pkg_cache)
+	}
 	// The LLVM path shells out to an external toolchain, so neither the image
 	// cache nor the incremental daemon is used for it (see
 	// docs/llvm_backend_design.md).
@@ -841,6 +852,23 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		return false
 	}
 
+	// Per-package emission cache. Keys compose the interface key with the
+	// emission format and backend flags; the backend adds a program-shape
+	// gate of its own before replaying anything.
+	if cache_on && backend == .Direct && package_emit_cache_enabled() {
+		iface_keys := interface_keys(&loaded, compiler_fingerprint())
+		defer delete(iface_keys)
+		pkg_emit_keys = make([]x64.Pkg_Key, len(iface_keys))
+		for k, i in iface_keys {
+			fp := k
+			packages.fingerprint_add_string(&fp, "odinc-pkgobj-v1")
+			packages.fingerprint_add_u64(&fp, u64(backend) + 1)
+			pkg_emit_keys[i] = x64.Pkg_Key{a = fp.a, b = fp.b}
+		}
+		x64.pkg_emit_cache_init(&pkg_cache, cache_dir(), pkg_emit_keys)
+		pkg_cache_ptr = &pkg_cache
+	}
+
 	if test_mode {
 		test_names := make([dynamic]string)
 		defer delete(test_names)
@@ -914,7 +942,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		}
 		return true
 	}
-	image, emit_ok := emit_and_link(&program, show_timings, backend, regalloc, passes)
+	image, emit_ok := emit_and_link(&program, show_timings, backend, regalloc, passes, pkg_cache_ptr)
 	if !emit_ok {
 		return false
 	}
