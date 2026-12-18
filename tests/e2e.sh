@@ -9282,6 +9282,41 @@ outer :: proc(x: int) -> int { return inner(x) * 2 }
 X :: #run outer(20)
 main :: proc() -> int { return X }'
 
+build_and_run run_type_contexts 42 'package main
+val :: proc() -> int { return 4 }
+q :: proc(x: int) -> int { return x * 2 }
+N :: #run val()
+S :: struct {
+	a: [N]int,
+	b: [#run q(N)]u8,
+}
+G: [N]int
+BS :: bit_set[0..<#run q(4)]
+M :: matrix[#run q(1), 2]f32
+E :: enum { A = #run val(), B }
+P :: proc(x: [#run q(2)]int) -> int { return len(x) }
+when #run val() == 4 {
+	W :: 1
+}
+main :: proc() -> int {
+	s: S
+	g := G
+	m: M
+	p := P
+	if W != 1 { return 1 }
+	if E.A != 4 { return 2 }
+	return len(s.a) + len(s.b) + len(g) + size_of(m) + p([4]int{}) + size_of(BS) + int(E.B)
+}'
+
+build_and_run run_anon_len_const 6 'package main
+q :: proc(x: int) -> int { return x * 2 }
+N :: 3
+S :: struct { b: [#run q(N)]u8 }
+main :: proc() -> int {
+	s: S
+	return len(s.b)
+}'
+
 build_and_run run_in_proc_body 42 'package main
 fact :: proc(n: int) -> int {
 	if n <= 1 { return 1 }
@@ -9320,10 +9355,20 @@ B :: #run int(3.9)
 C :: #run min(3, 7)
 main :: proc() -> int { return A + B + C }'
 
-expect_reject run_reject_group "'#run' cannot execute procedure group 'floor'" 'package main
-import "core:math"
-X :: #run math.floor(2.75)
-main :: proc() -> int { return int(X) }'
+build_and_run run_group_overload 9 'package main
+half_i :: proc(x: int) -> int { return x / 2 }
+half_f :: proc(x: f64) -> f64 { return x / 2 }
+half :: proc{ half_i, half_f }
+X :: #run half(10)
+Y :: #run half(9.0)
+main :: proc() -> int { return X + int(Y) }'
+
+expect_reject run_reject_group "'#run' cannot execute procedure group 'amb' (no unique matching overload)" 'package main
+amb_a :: proc(x: int) -> int { return x + 1 }
+amb_b :: proc(x: int) -> int { return x + 2 }
+amb :: proc{ amb_a, amb_b }
+X :: #run amb(1)
+main :: proc() -> int { return X }'
 
 # parser2 follows the official parser, which only accepts the parenthesized
 # form of a directive operand.
@@ -9356,10 +9401,35 @@ make_p :: proc() -> P { return P{1, 2} }
 X :: #run make_p()
 main :: proc() -> int { return X.x }'
 
-expect_reject run_reject_generic "'#run' cannot execute generic procedure" 'package main
+build_and_run run_generic 42 'package main
 id :: proc($T: typeid, x: T) -> T { return x }
+sq :: proc($N: int) -> int { return N * N }
+add :: proc($T: typeid, a, b: T) -> T { return a + b }
 X :: #run id(int, 3)
-main :: proc() -> int { return int(X) }'
+Y :: #run sq(5)
+Z :: #run add(u8, 7, 7)
+main :: proc() -> int { return int(X) + Y + int(Z) }'
+
+expect_reject run_reject_generic_inference "'#run' cannot infer polymorphic parameter" 'package main
+first :: proc($T: typeid, x: T) -> T { return x }
+f :: proc() -> int { return first(3) }
+X :: #run f()
+main :: proc() -> int { return X }'
+
+build_and_run run_multi_return 37 'package main
+divmod :: proc(a, b: int) -> (q, r: int) {
+	return a / b, a % b
+}
+inner :: proc() -> int {
+	q, r := divmod(17, 5)
+	return q * 10 + r
+}
+N :: #run inner()
+main :: proc() -> int {
+	q, r := #run divmod(17, 5)
+	if q != 3 || r != 2 { return 1 }
+	return N + q + r
+}'
 
 expect_reject run_reject_multi_return "'#run' procedure 'two' returns multiple values" 'package main
 two :: proc() -> (int, int) { return 1, 2 }
