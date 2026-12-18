@@ -8837,6 +8837,44 @@ main :: proc() {
 	fmt.println(transmute(u128)rt, 64 in rt, 127 in rt, 63 in rt)
 }'
 
+# Runtime bit_set `in` at non-power-of-two widths: loading the set masks it
+# with a register scratch, which must not clobber the bit index kept in RCX
+# (the mask no longer fits an imm32 when the width exceeds 32 bits in a word).
+# 121 members mirror parser2's Token_Kind / SEMICOLON_AFTER (121-bit set).
+build_and_run_output bitset_in_wide_masks 0 $'true true true true true true false\ntrue true false\ntrue true false\ntrue true false' 'package main
+
+import "core:fmt"
+
+K :: enum u8 {
+	K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, K12, K13, K14, K15,
+	K16, K17, K18, K19, K20, K21, K22, K23, K24, K25, K26, K27, K28, K29, K30, K31,
+	K32, K33, K34, K35, K36, K37, K38, K39, K40, K41, K42, K43, K44, K45, K46, K47,
+	K48, K49, K50, K51, K52, K53, K54, K55, K56, K57, K58, K59, K60, K61, K62, K63,
+	K64, K65, K66, K67, K68, K69, K70, K71, K72, K73, K74, K75, K76, K77, K78, K79,
+	K80, K81, K82, K83, K84, K85, K86, K87, K88, K89, K90, K91, K92, K93, K94, K95,
+	K96, K97, K98, K99, K100, K101, K102, K103, K104, K105, K106, K107, K108, K109, K110, K111,
+	K112, K113, K114, K115, K116, K117, K118, K119, K120,
+}
+KS :: bit_set[K]
+SEMI :: KS{.K0, .K63, .K64, .K96, .K97, .K120}
+
+B40 :: bit_set[0..<40]
+B97 :: bit_set[0..<97]
+
+contains :: proc(k: K, s: KS) -> bool {
+	return k in s
+}
+
+main :: proc() {
+	fmt.println(contains(.K0, SEMI), contains(.K63, SEMI), contains(.K64, SEMI), contains(.K96, SEMI), contains(.K97, SEMI), contains(.K120, SEMI), contains(.K65, SEMI))
+	n := KS{.K70, .K120}
+	fmt.println(contains(.K70, n), contains(.K120, n), contains(.K64, n))
+	b40 := B40{0, 39}
+	fmt.println(0 in b40, 39 in b40, 1 in b40)
+	b97 := B97{0, 96}
+	fmt.println(0 in b97, 96 in b97, 1 in b97)
+}'
+
 # CPU feature detection: cpuid/xgetbv lower to real instructions, and
 # feature bits whose hardware path would execute a stubbed llvm.x86
 # intrinsic are masked off so the fallback paths stay selected.

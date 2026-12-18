@@ -476,8 +476,12 @@ emit_mask_bits :: proc(p: ^Proc_Builder, type_id: types.ID) {
 			if mask_hi <= 0xffffffff {
 				and_r64_imm32(&p.m.e, .RDX, u32(mask_hi))
 			} else {
+				// RCX can hold a live value here (the bit index of an `in`
+				// test), so the scratch use must not clobber it.
+				push_reg(p, .RCX)
 				mov_r64_imm64(&p.m.e, .RCX, mask_hi)
 				and_r64_r64(&p.m.e, .RDX, .RCX)
+				pop_reg(p, .RCX)
 			}
 		}
 		return
@@ -489,8 +493,10 @@ emit_mask_bits :: proc(p: ^Proc_Builder, type_id: types.ID) {
 	if mask <= 0xffffffff {
 		and_r64_imm32(&p.m.e, .RAX, u32(mask))
 	} else {
+		push_reg(p, .RCX)
 		mov_r64_imm64(&p.m.e, .RCX, mask)
 		and_r64_r64(&p.m.e, .RAX, .RCX)
+		pop_reg(p, .RCX)
 	}
 }
 
