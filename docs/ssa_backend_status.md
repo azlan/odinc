@@ -1,9 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.29 complete (the ~14 GB peak is located: it is exponential
-type-info duplication inside emit_type_info_blobs, i.e. another symptom of the
-same miscompile rather than a separate memory bug; the aggregate-parameter
-lead is not yet confirmed). Opt-in via
+Status: M8.30 complete (the type-info memory blow-up is pinned further: it
+happens inside one type's emission with the memo still tiny, it occurs with
+the narrow rule too and in the main worktree's own compiler, so it is a
+regression in main rather than the wider rule; not fixed). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +554,39 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.30 evidence
+
+Instrumenting `ti_alloc` (every memo miss and every `force_base` call, with
+the type name and running sizes) on the current tree:
+
+- The memo is healthy: every miss is a new type id in sequence (entries ==
+  misses, no repeats) with the data buffer at only ~1.5 MB when the process
+  dies at the 14 GB OOM kill. So the memory is consumed inside a single
+  type's emission, not by duplicated blobs across the table.
+- The last entries logged before the kill are procedure types, ending at
+  tid 6155 (`proc`), and 1040 `force_base` calls were logged - the force
+  path bypasses the memo by design, which is where a recursive type graph
+  can expand without bound.
+- **It is not the wider rule**: the same OOM happens with the committed
+  narrow rule, and the main worktree's own `bin/odinc` is OOM-killed
+  building gen1 with `-backend:ssa` too. It is a regression in main
+  (compiler source growth and/or the moved Odin checkout), independent of
+  this milestone's work, and it blocks the self-host chain in the current
+  tree.
+
+**State kept**: the narrow call-graph rule. The aggregate-parameter lead is
+still unconfirmed.
+
+Evidence:
+
+- **Memory**: 14 GB OOM inside `emit_type_info_blobs`, data buffer ~1.5 MB,
+  memo entries ~6155; the direct build of the same program is 0.96 GB.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite on the final tree; `src/ir` 32/32 with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
 
 ### M8.29 evidence
 
