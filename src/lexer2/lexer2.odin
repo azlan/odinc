@@ -426,8 +426,17 @@ KEYWORD_SLOT_TABLE: [12 << 10]u8
 KEYWORD_SLOT_ADDR: uintptr
 @(private)
 KEYWORD_TEXT_BY_KIND: [256]string
+// First eight bytes (little-endian) of each keyword and the mask of the bytes
+// that exist, so a keyword candidate is verified with one masked u64 compare
+// instead of a byte loop; the 9..11 byte keywords use the second pair.
 @(private)
-KEYWORD_TEXT_ADDR: uintptr
+KEYWORD_WORD: [256]u64
+@(private)
+KEYWORD_MASK: [256]u64
+@(private)
+KEYWORD_WORD2: [256]u64
+@(private)
+KEYWORD_MASK2: [256]u64
 
 @(private)
 min_keyword_size :: 2
@@ -475,12 +484,32 @@ add_keyword_hash_entry :: proc "contextless" (s: string, kind: Token_Kind) {
 init_keyword_hash_table :: proc "contextless" () {
 	init_semicolon_table()
 	KEYWORD_SLOT_ADDR = uintptr(&KEYWORD_SLOT_TABLE[0])
-	KEYWORD_TEXT_ADDR = uintptr(&KEYWORD_TEXT_BY_KIND[0])
 	for k := int(Token_Kind.Token__KeywordBegin) + 1; k < int(Token_Kind.Token__KeywordEnd); k = k + 1 {
 		kind := Token_Kind(k)
 		text := token_string(kind)
 		add_keyword_hash_entry(text, kind)
 		KEYWORD_TEXT_BY_KIND[u8(kind)] = text
+		w0: u64 = 0
+		w1: u64 = 0
+		for i in 0 ..< len(text) {
+			if i < 8 {
+				w0 |= u64(text[i]) << uint(i * 8)
+			} else {
+				w1 |= u64(text[i]) << uint((i - 8) * 8)
+			}
+		}
+		m0 := u64(0xffffffffffffffff)
+		if len(text) < 8 {
+			m0 = (u64(1) << uint(len(text) * 8)) - 1
+		}
+		m1: u64 = 0
+		if len(text) > 8 {
+			m1 = (u64(1) << uint((len(text) - 8) * 8)) - 1
+		}
+		KEYWORD_WORD[u8(kind)] = w0
+		KEYWORD_MASK[u8(kind)] = m0
+		KEYWORD_WORD2[u8(kind)] = w1
+		KEYWORD_MASK2[u8(kind)] = m1
 		idx := (len(text) << 10) | ((int(text[0]) & 31) << 5) | (int(text[1]) & 31)
 		if KEYWORD_SLOT_TABLE[idx] != 0 {
 			KEYWORD_SLOT_TABLE[idx] = 255
@@ -1328,7 +1357,10 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 	dispatch_addr := uintptr(DISPATCH_CLASS_PTR)
 	semi_addr := uintptr(SEMICOLON_AFTER_PTR)
 	kw_slot_addr := KEYWORD_SLOT_ADDR
-	kw_text_addr := KEYWORD_TEXT_ADDR
+	kw_word_addr := uintptr(&KEYWORD_WORD[0])
+	kw_mask_addr := uintptr(&KEYWORD_MASK[0])
+	kw_word2_addr := uintptr(&KEYWORD_WORD2[0])
+	kw_mask2_addr := uintptr(&KEYWORD_MASK2[0])
 
 	out_slice := tokens
 	out_base := uintptr(raw_data(out_slice))
@@ -1525,15 +1557,19 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 									tokenizer_err_at(t, int(tok_pos), "Did you mean 'not_in'?")
 								}
 							} else {
-								kp := (cast(^uintptr)(kw_text_addr + uintptr(slot) * size_of(string)))^
-								eq := true
-								i := 0
-								for i < n {
-									if (cast(^u8)(kp + uintptr(i)))^ != (cast(^u8)(scan_base + uintptr(tok_pos + i)))^ {
-										eq = false
-										break
+								eq := false
+								if n <= 8 {
+									w := (cast(^u64)(scan_base + uintptr(tok_pos)))^
+									if w & (cast(^u64)(kw_mask_addr + uintptr(slot) * 8))^ == (cast(^u64)(kw_word_addr + uintptr(slot) * 8))^ {
+										eq = true
 									}
-									i = i + 1
+								} else {
+									w0 := (cast(^u64)(scan_base + uintptr(tok_pos)))^
+									w1 := (cast(^u64)(scan_base + uintptr(tok_pos + 8)))^
+									if w0 == (cast(^u64)(kw_word_addr + uintptr(slot) * 8))^ &&
+									   w1 & (cast(^u64)(kw_mask2_addr + uintptr(slot) * 8))^ == (cast(^u64)(kw_word2_addr + uintptr(slot) * 8))^ {
+										eq = true
+									}
 								}
 								if eq {
 									kind = Token_Kind(slot)
