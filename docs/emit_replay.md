@@ -231,14 +231,28 @@ the differential compares behavior and the procedure set, not raw bytes.
 
 ### 8.3 Remaining limit: emission-store coverage
 
-On bst the pruned attempt checks in 58 ms instead of 108, but retries because
-some reachable pruned procedures have no replayable record: runtime
-init/context helpers that only exist when a body is checked (`__init_context`),
-thread-local layout differences, file-scoped generated procedures
-(`get_args$file21`), and specializations whose instantiation key the stored
-interface never captured (`copy_slice`). Each miss discards the whole attempt,
-so bst ends slightly slower than a plain build. Until specialization/helper
-coverage closes (docs/package_emit_cache.md S8), pruning stays opt-in.
+On bst, with a warm store, a body edit prunes 26 packages and checks in 58 ms
+instead of 108, but the attempt is then discarded: some reachable pruned
+procedures have no replayable record - runtime init/context helpers that only
+exist when a body is checked (`__init_context`), thread-local layout
+differences, file-scoped generated procedures (`get_args$file21`), and
+specializations whose instantiation key the stored interface never captured
+(`copy_slice`). The retry re-checks from source, so the build is slightly
+slower than without pruning (209 ms vs ~190 ms in the same window) while the
+saved work is real (~50 ms of sema). A small fully covered program prunes,
+replays and matches a normal build byte for byte.
+
+Corpus differential: the 53 official suites, merged and mirrored like S11,
+built with pruning after a comment-only edit, compared with an independent
+plain build of the same source by procedure set (`ODINC_SYM_MAP`) and run
+behavior. Result: **53/53 suites agree, 0 divergences** (49 with replay, 1815
+pruned package-builds, 4 merged programs fail-equal). The path is correct; it
+is not yet profitable everywhere.
+
+`ODINC_BUILD_IFACE` therefore stays opt-in (not default-on): the differential
+is total, but coverage still decides whether an attempt wins, and for small
+programs like bst it loses. Closing specialization/helper coverage
+(docs/package_emit_cache.md S8) is the prerequisite for flipping it.
 
 ## 9. Tests
 
