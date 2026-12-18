@@ -14091,6 +14091,20 @@ Static_Entry :: struct {
 
 parent_statics_list: [dynamic]Static_Entry
 
+// Clears the globals that persist between full checks in one process: they
+// hold indices and pointers into the program that just finished.
+@(private)
+reset_cross_check_state :: proc() {
+	for _, inner in parent_statics_registry {
+		delete(inner)
+	}
+	delete(parent_statics_registry)
+	parent_statics_registry = nil
+	delete(parent_statics_list)
+	parent_statics_list = nil
+	reset_enum_info_cache()
+}
+
 // Choose the @static/thread_local globals visible to a nested proc declared
 // at nested_pos: the latest declaration of each name at or before it
 // (sequential scoping), falling back to the earliest for forward references.
@@ -24719,9 +24733,13 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 		}
 		for pi in 0 ..< param_count {
 			if out.args[pi] == nil {
+				// The AST default is authoritative whenever the declaration is
+				// parsed: interface-captured values exist only for packages
+				// served without source and are a lossy replay of the AST.
+				has_ast_default := pi < len(callee.defaults) && callee.defaults[pi] != nil
 				// Evaluated default from a package interface: no AST exists
 				// for it in this process.
-				if callee.default_values != nil && pi < len(callee.default_values) && callee.default_values[pi].has {
+				if !has_ast_default && callee.default_values != nil && pi < len(callee.default_values) && callee.default_values[pi].has {
 					dv := callee.default_values[pi]
 					default_checked: ^checked.Expr
 					if dv.is_nil {
@@ -24750,6 +24768,23 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 								rest = rest[dot + 1:]
 							} else {
 								rest = ""
+							}
+							if ce.type == types.CONTEXT {
+								// The context local is the opaque 8-byte handle;
+								// its fields live on the runtime context struct,
+								// reached through a dereference (same shape the
+								// AST field-access path builds).
+								ctx_struct := types.find_runtime_context(&c.program.types)
+								if ctx_struct == types.INVALID || types.kind_of(&c.program.types, ctx_struct) != .Struct {
+									ce = nil
+									break
+								}
+								dr := new_expr(c)
+								dr.kind = .Deref
+								dr.left = ce
+								dr.type = ctx_struct
+								dr.pos = e.pos
+								ce = dr
 							}
 							if types.kind_of(&c.program.types, ce.type) != .Struct {
 								ce = nil
@@ -28608,6 +28643,13 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		diag.add(diags, file.package_pos, "only 'package main' is supported for now")
 		return {}, false
 	}
+
+	// Global scratch state is rebuilt from scratch by every full check, but it
+	// outlives one check in this process: the driver retries a check without
+	// interfaces after an interface-assisted attempt failed. Stale entries
+	// would carry indices into the abandoned program (nested @static locals,
+	// enum info), so start clean.
+	reset_cross_check_state()
 
 	types.table_init(&program.types)
 	// Prechecked package interfaces: import them before any declaration is

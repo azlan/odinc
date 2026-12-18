@@ -96,8 +96,17 @@ interface_proc_from_checked :: proc(cp: ^checked.Procedure) -> types.Interface_P
 		copy(clobbers, cp.asm_clobbers[:])
 		p.asm_clobbers = clobbers
 	}
-	locals := make([]types.Interface_Local, len(cp.locals))
-	for l, i in cp.locals {
+	// Only the signature locals belong in the interface: body locals are
+	// per-check state that a later process recreates if it ever checks this
+	// procedure's body (body_local_base is where they start). body_local_base
+	// is 0 for a procedure whose body was never checked, so keep everything
+	// then.
+	local_count := len(cp.locals)
+	if cp.body_local_base > 0 && cp.body_local_base < local_count {
+		local_count = cp.body_local_base
+	}
+	locals := make([]types.Interface_Local, local_count)
+	for l, i in cp.locals[:local_count] {
 		locals[i] = types.Interface_Local{name = l.name, type = l.type, any_int = l.any_int, is_ref = l.is_ref}
 	}
 	p.locals = locals
