@@ -185,6 +185,68 @@ Node :: struct {
 	is_deferred: bool,
 }
 
+// List_Arena is a bump allocator for the parser's temporary child lists. All
+// of them die with the File, so one arena replaces tens of thousands of
+// individual heap allocations (and their zeroing) per file.
+List_Arena :: struct {
+	blocks: [dynamic][]byte,
+	cur:    []byte,
+	used:   int,
+}
+
+list_arena_alloc :: proc(a: ^List_Arena, size_in: int) -> rawptr #no_bounds_check {
+	size := (size_in + 15) &~ 15
+	if a.used + size > len(a.cur) {
+		n := max(size, 64 * 1024)
+		block := make([]byte, n)
+		append(&a.blocks, block)
+		a.cur = block
+		a.used = 0
+	}
+	ptr := rawptr(&a.cur[a.used])
+	a.used += size
+	return ptr
+}
+
+list_arena_destroy :: proc(a: ^List_Arena) {
+	for block in a.blocks {
+		delete(block)
+	}
+	delete(a.blocks)
+	a^ = {}
+}
+
+// Node_List is a growable ^Node list backed by the File arena: pushing has no
+// allocator call and no capacity-zeroing, unlike a heap dynamic array.
+Node_List :: struct {
+	data: [^]^Node,
+	len:  int,
+	cap:  int,
+}
+
+node_list_make :: proc(f: ^File, cap: int) -> Node_List {
+	l: Node_List
+	if cap > 0 {
+		l.data = ([^]^Node)(list_arena_alloc(&f.list_arena, cap * size_of(^Node)))
+		l.cap = cap
+	}
+	return l
+}
+
+node_list_push :: #force_inline proc(f: ^File, l: ^Node_List, n: ^Node) {
+	if l.len >= l.cap {
+		new_cap := max(8, l.cap * 2)
+		data := ([^]^Node)(list_arena_alloc(&f.list_arena, new_cap * size_of(^Node)))
+		if l.len > 0 {
+			mem.copy(data, l.data, l.len * size_of(^Node))
+		}
+		l.data = data
+		l.cap = new_cap
+	}
+	l.data[l.len] = n
+	l.len += 1
+}
+
 // File is the port's output: a list of top-level declarations plus the arena
 // backing every Node and child list.
 File :: struct {
