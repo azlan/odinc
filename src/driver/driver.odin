@@ -150,33 +150,6 @@ report_diagnostics :: proc(file: ^src.File, diags: ^diag.List) {
 }
 
 @(private)
-resolve_foreign_lib :: proc(spec: string) -> string {
-	if strings.has_suffix(spec, ".lib") {
-		return ""
-	}
-	switch spec {
-	case "system:c":
-		return "libc.so.6"
-	case "system:m":
-		return "libm.so.6"
-	case "system:pthread":
-		return "libpthread.so.0"
-	case "system:dl":
-		return "libdl.so.2"
-	case "system:rt":
-		return "librt.so.1"
-	}
-	if strings.has_prefix(spec, "system:") {
-		name := spec[7:]
-		if !strings.contains(name, "/") && !strings.contains(name, ".so") {
-			// system:X -> libX.so (e.g. system:X11 -> libX11.so)
-			return fmt.aprintf("lib%s.so", name)
-		}
-	}
-	return spec
-}
-
-@(private)
 find_interpreter :: proc() -> string {
 	candidates := [3]string{
 		"/lib64/ld-linux-x86-64.so.2",
@@ -638,48 +611,97 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 		defer delete(module.symbols)
 		defer delete(module.relocations)
 
-		extra_libs: [dynamic]string
-		defer delete(extra_libs)
-		for spec in program.foreign_lib_specs {
-			lib := resolve_foreign_lib(spec)
-			if lib == "" || lib == "libc.so.6" {
-				continue
+		archives: [dynamic]linker.Archive_Input
+		objects: [dynamic]linker.Archive_Input
+		libraries: [dynamic]linker.Library_Input
+		defer {
+			for a in archives {
+				delete(a.path)
+				delete(a.data)
 			}
-			duplicate := false
-			for existing in extra_libs {
-				if existing == lib {
-					duplicate = true
-					break
+			delete(archives)
+			for o in objects {
+				delete(o.path)
+				delete(o.data)
+			}
+			delete(objects)
+			for l in libraries {
+				delete(l.name)
+				delete(l.path)
+			}
+			delete(libraries)
+		}
+		for spec in program.foreign_lib_specs {
+			res, lib_err := linker.resolve_foreign_lib_spec(spec.spec, spec.dir)
+			if lib_err != .None {
+				linker.resolve_destroy(&res)
+				fmt.eprintfln("odinc: cannot find library '%s'", spec.spec)
+				return nil, false
+			}
+			switch res.kind {
+			case .Ignore:
+			case .Archive:
+				append(&archives, linker.Archive_Input{path = res.path, data = res.data})
+				res.path = ""
+				res.data = nil
+			case .Object:
+				append(&objects, linker.Archive_Input{path = res.path, data = res.data})
+				res.path = ""
+				res.data = nil
+			case .Shared:
+				duplicate := false
+				for l in libraries {
+					if l.name == res.shared_name {
+						duplicate = true
+						break
+					}
+				}
+				if !duplicate {
+					append(&libraries, linker.Library_Input{name = res.shared_name, path = res.shared_path})
+					res.shared_name = ""
+					res.shared_path = ""
 				}
 			}
-			if !duplicate {
-				append(&extra_libs, lib)
-			}
+			linker.resolve_destroy(&res)
 		}
 		{
 			has_libm := false
-			for el in extra_libs {
-				if el == "libm.so.6" { has_libm = true }
+			for l in libraries {
+				if l.name == "libm.so.6" { has_libm = true }
 			}
 			if !has_libm {
-				append(&extra_libs, "libm.so.6")
+				res, _ := linker.resolve_foreign_lib_spec("system:m", "")
+				if res.kind == .Shared {
+					append(&libraries, linker.Library_Input{name = res.shared_name, path = res.shared_path})
+					res.shared_name = ""
+					res.shared_path = ""
+				}
+				linker.resolve_destroy(&res)
 			}
 		}
 
 		t_link0 := time.tick_now()
-		dynamic_image, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
+		dynamic_image, link_diags, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
 			text = module.text,
 			rodata = module.rodata,
 			data = module.data,
 			entry_offset = module.entry_offset,
 			relocations = module.relocations,
+			symbols = module.symbols,
+			archives = archives[:],
+			objects = objects[:],
 			interpreter = interp,
-			libraries = extra_libs[:],
+			libraries = libraries[:],
 			tls_template_off = module.tls_template_off,
 			tls_template_size = module.tls_template_size,
 			tls_align = module.tls_align,
 		})
 		if dynamic_err != .None {
+			for msg in link_diags {
+				fmt.eprintfln("odinc: link error: %s", msg)
+				delete(msg)
+			}
+			delete(link_diags)
 			fmt.eprintfln("odinc: dynamic link failed: %v", dynamic_err)
 			return nil, false
 		}

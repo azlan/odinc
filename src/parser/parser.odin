@@ -8,6 +8,20 @@ import "../diag"
 import "../lexer"
 import "../ast"
 
+// foreign_lib_dir returns the declaring file's directory, owned through
+// p.owned_bytes so it lives as long as the AST (relative library paths).
+@(private)
+foreign_lib_dir :: proc(p: ^Parser, file: ^source.File) -> string {
+	i := strings.last_index_byte(file.path, '/')
+	if i < 0 {
+		return ""
+	}
+	bytes := make([]u8, i)
+	copy(bytes, file.path[:i])
+	append_fast(&p.owned_bytes, bytes)
+	return string(bytes)
+}
+
 @(private)
 // stack_tokens backs a [dynamic] token list with caller-provided storage: the
 // common few-name case never touches the allocator, and growth falls back to
@@ -2818,6 +2832,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				append_fast(&foreign_libs, ast.Foreign_Lib{
 					alias = "",
 					spec = string(decoded0),
+					dir = foreign_lib_dir(&p, file),
 					pos = int(spec_tok0.pos),
 				})
 				continue
@@ -2854,6 +2869,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 						append_fast(&foreign_libs, ast.Foreign_Lib{
 							alias = alias_name,
 							spec = string(decoded2),
+							dir = foreign_lib_dir(&p, file),
 							pos = int(alias_pos),
 						})
 						if peek_kind(&p) == .Comma {
@@ -2877,6 +2893,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				append_fast(&foreign_libs, ast.Foreign_Lib{
 					alias = alias_name,
 					spec = string(decoded),
+					dir = foreign_lib_dir(&p, file),
 					pos = int(alias_pos),
 				})
 				continue

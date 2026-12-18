@@ -968,7 +968,9 @@ main :: proc() -> int {
 	return 0
 }'
 
-expect_dynamic_load_failure unresolved_foreign_symbol "undefined symbol" 'package main
+# An undefined symbol is a link error, not an executable that only fails at
+# load time.
+expect_reject unresolved_foreign_symbol "undefined reference to 'no_such_function'" 'package main
 
 foreign import libc "system:c"
 foreign libc {
@@ -2214,7 +2216,9 @@ main :: proc() {
 	if tid != 0 { puts("multi-lib") }
 }'
 
-expect_dynamic_load_failure missing_custom_library "libodinc_missing_test.so" 'package main
+# A library that cannot be found is reported at link time instead of being
+# emitted as a DT_NEEDED entry the loader will reject.
+expect_reject missing_custom_library "cannot find library 'libodinc_missing_test.so'" 'package main
 foreign import libc "system:c"
 foreign import missing "libodinc_missing_test.so"
 foreign libc { puts :: proc(s: cstring) -> i32 --- }
@@ -4521,6 +4525,105 @@ EOF
 		echo "FAIL simd_foreign_abi: compile failed" >&2
 		cat "$SIMD_FOREIGN_DIR/build.err" >&2
 		fail=$((fail + 1))
+	fi
+fi
+
+if command -v cc >/dev/null 2>&1 && command -v ar >/dev/null 2>&1; then
+	ARCHIVE_DIR="$TMP/archive_foreign"
+	mkdir -p "$ARCHIVE_DIR"
+	cat > "$ARCHIVE_DIR/tiny.c" <<'EOF'
+extern int tiny_mul(int, int);
+int tiny_global = 11;
+int tiny_add(int a, int b) { return a + b + tiny_mul(2, 3) + 7; }
+EOF
+	cat > "$ARCHIVE_DIR/mul.c" <<'EOF'
+int tiny_mul(int a, int b) { return a * b; }
+EOF
+	cc -c -O1 -o "$ARCHIVE_DIR/tiny.o" "$ARCHIVE_DIR/tiny.c"
+	cc -c -O1 -o "$ARCHIVE_DIR/mul.o" "$ARCHIVE_DIR/mul.c"
+	ar rcs "$ARCHIVE_DIR/libtiny.a" "$ARCHIVE_DIR/tiny.o" "$ARCHIVE_DIR/mul.o"
+	cat > "$ARCHIVE_DIR/main.odin" <<'EOF'
+package main
+foreign import tiny "libtiny.a"
+foreign tiny {
+	tiny_add :: proc(a, b: i32) -> i32 ---
+	tiny_global: i32
+}
+main :: proc() -> int {
+	return int(tiny_add(1, 2)) + int(tiny_global)
+}
+EOF
+	if "$ODIN_BIN" build "$ARCHIVE_DIR/main.odin" -o "$ARCHIVE_DIR/prog" 2>"$ARCHIVE_DIR/build.err"; then
+		if "$ARCHIVE_DIR/prog"; then got=0; else got=$?; fi
+		if [[ "$got" -ne 27 ]]; then
+			echo "FAIL archive_foreign: expected exit 27, got $got" >&2
+			fail=$((fail + 1))
+		else
+			echo "ok   archive_foreign (archive member pull, exit 27)"
+			pass=$((pass + 1))
+		fi
+	else
+		echo "FAIL archive_foreign: compile failed" >&2
+		cat "$ARCHIVE_DIR/build.err" >&2
+		fail=$((fail + 1))
+	fi
+
+	# A symbol left undefined by a pulled archive member is a link error.
+	cat > "$ARCHIVE_DIR/bad.c" <<'EOF'
+extern int archive_nowhere(void);
+int archive_bad(void) { return archive_nowhere(); }
+EOF
+	cc -c -O1 -o "$ARCHIVE_DIR/bad.o" "$ARCHIVE_DIR/bad.c"
+	ar rcs "$ARCHIVE_DIR/libbad.a" "$ARCHIVE_DIR/bad.o"
+	cat > "$ARCHIVE_DIR/bad.odin" <<'EOF'
+package main
+foreign import bad "libbad.a"
+foreign bad { archive_bad :: proc() -> i32 --- }
+main :: proc() -> int { return int(archive_bad()) }
+EOF
+	if "$ODIN_BIN" build "$ARCHIVE_DIR/bad.odin" -o "$ARCHIVE_DIR/badprog" >"$ARCHIVE_DIR/bad.out" 2>"$ARCHIVE_DIR/bad.err"; then
+		echo "FAIL archive_unresolved: expected link failure" >&2
+		fail=$((fail + 1))
+	elif ! grep -q "undefined reference to 'archive_nowhere'" "$ARCHIVE_DIR/bad.err"; then
+		echo "FAIL archive_unresolved: missing link diagnostic" >&2
+		cat "$ARCHIVE_DIR/bad.err" >&2
+		fail=$((fail + 1))
+	else
+		echo "ok   archive_unresolved (undefined reference reported)"
+		pass=$((pass + 1))
+	fi
+
+	# Duplicate strong definitions across two pulled members.
+	cat > "$ARCHIVE_DIR/dup1.c" <<'EOF'
+int archive_dup = 1;
+int archive_one(void) { return 1; }
+EOF
+	cat > "$ARCHIVE_DIR/dup2.c" <<'EOF'
+int archive_dup = 2;
+int archive_two(void) { return 2; }
+EOF
+	cc -c -O1 -o "$ARCHIVE_DIR/dup1.o" "$ARCHIVE_DIR/dup1.c"
+	cc -c -O1 -o "$ARCHIVE_DIR/dup2.o" "$ARCHIVE_DIR/dup2.c"
+	ar rcs "$ARCHIVE_DIR/libdup.a" "$ARCHIVE_DIR/dup1.o" "$ARCHIVE_DIR/dup2.o"
+	cat > "$ARCHIVE_DIR/dup.odin" <<'EOF'
+package main
+foreign import dup "libdup.a"
+foreign dup {
+	archive_one :: proc() -> i32 ---
+	archive_two :: proc() -> i32 ---
+}
+main :: proc() -> int { return int(archive_one() + archive_two()) }
+EOF
+	if "$ODIN_BIN" build "$ARCHIVE_DIR/dup.odin" -o "$ARCHIVE_DIR/dupprog" >"$ARCHIVE_DIR/dup.out" 2>"$ARCHIVE_DIR/dup.err"; then
+		echo "FAIL archive_duplicate: expected link failure" >&2
+		fail=$((fail + 1))
+	elif ! grep -q "duplicate symbol 'archive_dup'" "$ARCHIVE_DIR/dup.err"; then
+		echo "FAIL archive_duplicate: missing duplicate diagnostic" >&2
+		cat "$ARCHIVE_DIR/dup.err" >&2
+		fail=$((fail + 1))
+	else
+		echo "ok   archive_duplicate (duplicate strong symbol reported)"
+		pass=$((pass + 1))
 	fi
 fi
 

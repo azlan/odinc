@@ -31283,9 +31283,24 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		append_fast(&when_env.entries, Const_Entry{decl = &cd2, state = .Unresolved})
 	}
 	for &fl in file.foreign_libs {
-		bytes := make([]u8, len(fl.spec))
-		copy(bytes, fl.spec)
-		append_fast(&program.foreign_lib_specs, string(bytes))
+		spec_text := fl.spec
+		if fl.spec_expr != nil {
+			// Fold `"a" when COND else "b"` and friends. Evaluation failures
+			// leave the library out (same as an undecodable path today);
+			// scratch diagnostics keep them from failing the check.
+			scratch_fl: diag.List
+			env_fl := when_env
+			env_fl.diags = &scratch_fl
+			cv_fl, cv_ok := const_eval_expr(&env_fl, fl.spec_expr, false)
+			if cv_ok && cv_fl.string_bytes != nil {
+				spec_text = string(cv_fl.string_bytes)
+			}
+			diag.destroy(&scratch_fl)
+		}
+		bytes := make([]u8, len(spec_text))
+		copy(bytes, spec_text)
+		dir := strings.clone(fl.dir)
+		append_fast(&program.foreign_lib_specs, checked.Foreign_Lib_Spec{spec = string(bytes), dir = dir})
 	}
 	valid := true
 

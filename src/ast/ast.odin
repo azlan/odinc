@@ -367,6 +367,13 @@ Asm_Map :: struct {
 Foreign_Lib :: struct {
 	alias: string,
 	spec: string,
+	// Directory of the declaring source file, for relative library paths.
+	// Owned via File.owned_bytes (like `spec`).
+	dir: string,
+	// Set when the path is an expression (e.g. `"a.so" when FLAG else "a.a"`)
+	// that the parser cannot fold: sema evaluates it against the constant
+	// environment. Not owned; lives in the file's expression chunks.
+	spec_expr: ^Expr,
 	pos: int,
 }
 

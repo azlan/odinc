@@ -250,6 +250,13 @@ Default_Value :: struct {
 // shadows the package inside its own declaration.
 Program_Const_Value :: types.Interface_Const_Value
 
+// Foreign library spec (as written in `foreign import`) plus the directory of
+// the file that declared it, so relative archive paths resolve correctly.
+Foreign_Lib_Spec :: struct {
+	spec: string,
+	dir:  string,
+}
+
 Program :: struct {
 	types: types.Table,
 	enum_names: map[int][]string,
@@ -261,7 +268,7 @@ Program :: struct {
 	globals: [dynamic]Global,
 	global_index: map[string]int,
 	global_init_procs: [dynamic]int,
-	foreign_lib_specs: [dynamic]string,
+	foreign_lib_specs: [dynamic]Foreign_Lib_Spec,
 	// Resolved constant values (and constant-evaluated globals) by declaration
 	// name, captured at the end of a check for the package interface cache.
 	// Filled only when the interface cache is enabled; nil otherwise.
@@ -368,7 +375,8 @@ destroy_program :: proc(program: ^Program) {
 	delete(program.globals)
 	delete(program.global_init_procs)
 	for spec in program.foreign_lib_specs {
-		delete(spec)
+		delete(spec.spec)
+		delete(spec.dir)
 	}
 	delete(program.foreign_lib_specs)
 	if program.const_values != nil {

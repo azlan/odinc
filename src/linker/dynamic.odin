@@ -1,14 +1,30 @@
 package linker
 
 import "../object/elf"
+import "core:fmt"
+import "core:os"
 
 // Built-in dynamic ELF linker for Linux x86-64 using the system dynamic loader
 // and libc. Produces an ET_EXEC image with PT_INTERP, PT_DYNAMIC, a SysV hash
 // table, PLT/GOT slots with eager JUMP_SLOT relocations, and a _start stub that
 // enters libc via __libc_start_main.
+//
+// Archive members are merged first (see merge.odin); their relocations are
+// resolved against the merged symbol table, the program's own sections, or -
+// when the symbol comes from a DT_NEEDED shared library - PLT/GOT imports.
+// Any symbol that nothing defines is a link error instead of an undefined
+// dynamic symbol that only fails at load time.
 
 DYNAMIC_BASE :: u64(0x400000)
 PAGE_SIZE_U64 :: u64(0x1000)
+
+Library_Input :: struct {
+	// DT_NEEDED name (soname); empty entries are ignored.
+	name: string,
+	// Resolved file on disk, used to verify that imported symbols exist. Empty
+	// when the library could not be found.
+	path: string,
+}
 
 Dynamic_Image :: struct {
 	text: []u8,
@@ -16,12 +32,17 @@ Dynamic_Image :: struct {
 	data: []u8,
 	entry_offset: int,
 	relocations: []elf.Relocation,
+	// Symbols defined by the program object (at least `main`).
+	symbols: []elf.Symbol,
+	// Archives (.a) in command-line order and plain object files (.o).
+	archives: []Archive_Input,
+	objects: []Archive_Input,
+	libraries: []Library_Input,
 	interpreter: string,
-	libraries: []string,
 	// Thread-local storage initialization image, laid out inside `data`.
-	tls_template_off:  int,
+	tls_template_off: int,
 	tls_template_size: int,
-	tls_align:         int,
+	tls_align: int,
 }
 
 Dynamic_Error :: enum {
@@ -29,6 +50,9 @@ Dynamic_Error :: enum {
 	Empty_Text,
 	Missing_Interpreter,
 	Unsupported_Relocation,
+	Archive_Error,
+	Undefined_Symbol,
+	Duplicate_Symbol,
 }
 
 @(private)
@@ -106,71 +130,279 @@ dyn_add_entry :: proc(buf: []u8, base: int, idx: ^int, tag, val: u64) {
 	idx^ += 1
 }
 
-link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
+@(private)
+is_got_reloc :: proc(rtype: u32) -> bool {
+	return rtype == 9 || rtype == 41 || rtype == 42 // GOTPCREL, GOTPCRELX, REX_GOTPCRELX
+}
+
+// Link_Env carries the final layout so symbol addresses can be resolved while
+// patching relocations.
+@(private)
+Link_Env :: struct {
+	merged:          ^Merged,
+	import_idx:      map[string]int,
+	data_import_idx: map[string]int,
+	got_slots:       map[string]int,
+	import_count:    int,
+	text_off:        int,
+	rodata_off:      int,
+	data_off:        int,
+	data_len:        int,
+	got_off:         int,
+	plt_off:         int,
+}
+
+@(private)
+section_vaddr :: proc(env: ^Link_Env, kind: elf.Obj_Section_Kind) -> u64 {
+	switch kind {
+	case .Text:
+		return dyn_vaddr(env.text_off)
+	case .Rodata:
+		return dyn_vaddr(env.rodata_off)
+	case .Data:
+		return dyn_vaddr(env.data_off)
+	case .Bss:
+		return dyn_vaddr(env.data_off + env.data_len)
+	case .Unused:
+		return 0
+	}
+	return 0
+}
+
+// symbol_address resolves a relocation's symbol to its final virtual address.
+// For GOT relocations the address is the GOT slot, not the symbol itself.
+@(private)
+symbol_address :: proc(env: ^Link_Env, rel: Pending_Reloc) -> (addr: u64, ok: bool) {
+	if rel.name == "" {
+		if rel.sym_abs {
+			return rel.abs_val, true
+		}
+		return section_vaddr(env, rel.sym_sec) + rel.sym_off, true
+	}
+	name := rel.name
+	got := is_got_reloc(rel.rtype)
+	if name == "_GLOBAL_OFFSET_TABLE_" {
+		if got {
+			if slot, has := env.got_slots[name]; has {
+				return dyn_vaddr(env.data_off + slot), true
+			}
+		}
+		return dyn_vaddr(env.got_off), true
+	}
+	if def, has := env.merged.symbols[name]; has {
+		if got {
+			if slot, has_slot := env.got_slots[name]; has_slot {
+				return dyn_vaddr(env.data_off + slot), true
+			}
+		}
+		return section_vaddr(env, def.section) + def.offset, true
+	}
+	if got {
+		if slot, has_slot := env.got_slots[name]; has_slot {
+			return dyn_vaddr(env.data_off + slot), true
+		}
+		if idx, has_imp := env.data_import_idx[name]; has_imp {
+			return dyn_vaddr(env.got_off + 24 + (env.import_count + idx) * 8), true
+		}
+		return 0, false
+	}
+	if idx, has_imp := env.import_idx[name]; has_imp {
+		return dyn_vaddr(env.plt_off + idx * 16), true
+	}
+	return 0, false
+}
+
+@(private)
+patch_u32 :: proc(buf: []u8, off: int, v: u32) {
+	buf[off + 0] = u8(v)
+	buf[off + 1] = u8(v >> 8)
+	buf[off + 2] = u8(v >> 16)
+	buf[off + 3] = u8(v >> 24)
+}
+
+@(private)
+patch_u64 :: proc(buf: []u8, off: int, v: u64) {
+	for i in 0 ..< 8 {
+		buf[off + i] = u8(v >> (8 * u32(i)))
+	}
+}
+
+link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string, err: Dynamic_Error) {
 	if len(image.text) == 0 {
-		return nil, .Empty_Text
+		return nil, nil, .Empty_Text
 	}
 	if len(image.interpreter) == 0 {
-		return nil, .Missing_Interpreter
+		return nil, nil, .Missing_Interpreter
 	}
 
-	base := DYNAMIC_BASE
+	diags: [dynamic]string
 
-	// Imported symbols: index 0 is always __libc_start_main for the entry stub.
+	// ---- Merge the program object with archives/objects ----
+	merged, merge_err := merge_archives(Merge_Input{
+		text = image.text,
+		rodata = image.rodata,
+		data = image.data,
+		relocations = image.relocations,
+		symbols = image.symbols,
+		archives = image.archives,
+		objects = image.objects,
+	})
+	defer merge_destroy(&merged)
+	switch merge_err {
+	case .None:
+	case .Duplicate_Symbol:
+		for name in merged.duplicates {
+			append(&diags, fmt.aprintf("duplicate symbol '%s'", name))
+		}
+		return nil, diags[:], .Duplicate_Symbol
+	case .Archive_Parse:
+		append(&diags, "could not parse an archive (bad ar format)")
+		return nil, diags[:], .Archive_Error
+	case .Object_Parse:
+		append(&diags, "could not parse an archive member or object file (bad ELF object)")
+		return nil, diags[:], .Archive_Error
+	case .Unsupported_Relocation:
+		append(&diags, "unsupported relocation in archive member")
+		return nil, diags[:], .Unsupported_Relocation
+	case .Unsupported_Section:
+		append(&diags, "unsupported section (TLS or .bss relocation) in archive member")
+		return nil, diags[:], .Unsupported_Relocation
+	}
+
+	// ---- Shared-library symbol availability ----
+	// Symbol names point into the library files' bytes, kept alive below.
+	lib_data: [dynamic][]u8
+	defer {
+		for bytes in lib_data {
+			delete(bytes)
+		}
+		delete(lib_data)
+	}
+	shared_syms := make(map[string]bool)
+	defer delete(shared_syms)
+	for lib in image.libraries {
+		if lib.path == "" {
+			continue
+		}
+		bytes, read_err := os.read_entire_file(lib.path, context.allocator)
+		if read_err != nil {
+			continue
+		}
+		append(&lib_data, bytes)
+		info, info_err := elf.shared_object_parse(bytes)
+		if info_err == .None {
+			for name in info.symbols {
+				shared_syms[name] = true
+			}
+		}
+		elf.shared_info_destroy(&info)
+	}
+
+	// ---- Classify references ----
 	imports := make([dynamic]string)
 	defer delete(imports)
 	import_idx := make(map[string]int)
 	defer delete(import_idx)
 	import_idx["__libc_start_main"] = 0
 	append(&imports, "__libc_start_main")
-	for rel in image.relocations {
-		if rel.target != .Symbol {
-			continue
-		}
-		if _, found := import_idx[rel.symbol]; !found {
-			import_idx[rel.symbol] = len(imports)
-			append(&imports, rel.symbol)
-		}
-	}
-	import_count := len(imports)
-
-	// Imported data symbols (foreign variables), accessed via GOT slots.
 	data_imports := make([dynamic]string)
 	defer delete(data_imports)
 	data_import_idx := make(map[string]int)
 	defer delete(data_import_idx)
-	for rel in image.relocations {
-		if rel.target != .Symbol || rel.kind != .GOTPCREL {
+	got_slots := make(map[string]int)
+	defer delete(got_slots)
+	reported := make(map[string]bool)
+	defer delete(reported)
+	have_undefined := false
+
+	for rel in merged.relocs {
+		if rel.name == "" {
 			continue
 		}
-		if _, found := data_import_idx[rel.symbol]; !found {
-			data_import_idx[rel.symbol] = len(data_imports)
-			append(&data_imports, rel.symbol)
+		name := rel.name
+		got := is_got_reloc(rel.rtype)
+		_, defined := merged.symbols[name]
+		available := defined || name == "_GLOBAL_OFFSET_TABLE_" || shared_syms[name]
+		if !available && !rel.weak {
+			if !reported[name] {
+				reported[name] = true
+				append(&diags, fmt.aprintf("undefined reference to '%s'", name))
+			}
+			have_undefined = true
+			continue
+		}
+		if !available {
+			// Weak undefined: resolves to zero. GOT references still need a
+			// zero-initialized slot.
+			if got {
+				if _, has := got_slots[name]; !has {
+					got_slots[name] = len(merged.data)
+					for _ in 0 ..< 8 {
+						append(&merged.data, 0)
+					}
+				}
+			}
+			continue
+		}
+		if got {
+			if defined || name == "_GLOBAL_OFFSET_TABLE_" {
+				if _, has := got_slots[name]; !has {
+					got_slots[name] = len(merged.data)
+					for _ in 0 ..< 8 {
+						append(&merged.data, 0)
+					}
+				}
+			} else if _, has := data_import_idx[name]; !has {
+				data_import_idx[name] = len(data_imports)
+				append(&data_imports, name)
+			}
+		} else if !defined && name != "_GLOBAL_OFFSET_TABLE_" {
+			if _, has := import_idx[name]; !has {
+				import_idx[name] = len(imports)
+				append(&imports, name)
+			}
 		}
 	}
+	if have_undefined {
+		return nil, diags[:], .Undefined_Symbol
+	}
+
+	text := merged.text[:]
+	rodata := merged.rodata[:]
+	data := merged.data[:]
+
+	import_count := len(imports)
 	data_count := len(data_imports)
 
-	// Needed libraries: libc first, then additional libraries in order, deduped.
+	// ---- Needed libraries: libc first, then the resolved foreign ones ----
 	needed := make([dynamic]string)
 	defer delete(needed)
-	const_libc := "libc.so.6"
-	append(&needed, const_libc)
+	append(&needed, "libc.so.6")
 	for lib in image.libraries {
-		if len(lib) == 0 {
+		if len(lib.name) == 0 || lib.path == "" {
 			continue
 		}
 		found := false
 		for name in needed {
-			if name == lib {
+			if name == lib.name {
 				found = true
 				break
 			}
 		}
 		if !found {
-			append(&needed, lib)
+			append(&needed, lib.name)
 		}
 	}
 	needed_count := len(needed)
+
+	// Keep .bss aligned: pad data so the bss base is aligned for every member.
+	bss_align := int(max(merged.bss_align, 16))
+	for len(merged.data) % bss_align != 0 {
+		append(&merged.data, 0)
+	}
+	data = merged.data[:]
+	data_len := len(data)
+	bss_size := int(merged.bss_size)
 
 	// Dynamic string table: NUL, library names, imported symbol names.
 	dynstr := make([dynamic]u8)
@@ -214,19 +446,20 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	plt_off := d_align(dynamic_off + dynamic_size, 16)
 	start_off := d_align(plt_off + plt_size, 16)
 	text_off := d_align(start_off + start_stub_size, 16)
-	text_len := len(image.text)
+	text_len := len(text)
 	rodata_off := d_align(text_off + text_len, 16)
-	rodata_len := len(image.rodata)
+	rodata_len := len(rodata)
 	data_align := 16
 	if image.tls_align > data_align {
 		data_align = image.tls_align
 	}
 	data_off := d_align(rodata_off + rodata_len, data_align)
-	data_len := len(image.data)
 	total := data_off + data_len
 	if total < int(PAGE_SIZE_U64) {
 		total = int(PAGE_SIZE_U64) // ensure at least one page
 	}
+	bss_off := data_off + data_len
+	mem_size := max(bss_off + bss_size, total)
 
 	buf := make([]u8, total)
 
@@ -254,7 +487,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 
 	// Program headers.
 	ph := 64
-	write_phdr(buf, ph, 1, 7, 0, base, u64(total), u64(total), PAGE_SIZE_U64) // PT_LOAD RWX
+	write_phdr(buf, ph, 1, 7, 0, DYNAMIC_BASE, u64(total), u64(mem_size), PAGE_SIZE_U64) // PT_LOAD RWX
 	ph += 56
 	write_phdr(buf, ph, 3, 4, u64(interp_off), dyn_vaddr(interp_off), u64(interp_len), u64(interp_len), 1) // PT_INTERP
 	ph += 56
@@ -349,24 +582,24 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	dyn_off := dynamic_off
 	dyn_idx := 0
 	for name_off in needed_name_offs {
-		dyn_add_entry(buf, dyn_off, &dyn_idx, 1, u64(name_off))              // DT_NEEDED
+		dyn_add_entry(buf, dyn_off, &dyn_idx, 1, u64(name_off)) // DT_NEEDED
 	}
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 2, u64(import_count * 24))          // DT_PLTRELSZ
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 3, dyn_vaddr(got_off))              // DT_PLTGOT
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 4, dyn_vaddr(hash_off))             // DT_HASH
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 5, dyn_vaddr(dynstr_off))           // DT_STRTAB
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 6, dyn_vaddr(dynsym_off))           // DT_SYMTAB
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 7, dyn_vaddr(rela_off))             // DT_RELA
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 8, u64(rela_size))                 // DT_RELASZ
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 9, 24)                             // DT_RELAENT
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 10, u64(len(dynstr)))              // DT_STRSZ
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 11, 24)                            // DT_SYMENT
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 20, 7)                             // DT_PLTREL = DT_RELA
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 21, 0)                             // DT_DEBUG
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 23, dyn_vaddr(rela_off))            // DT_JMPREL
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 24, 0)                             // DT_BIND_NOW
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 30, 8)                             // DT_FLAGS = DF_BIND_NOW
-	dyn_add_entry(buf, dyn_off, &dyn_idx, 0, 0)                              // DT_NULL
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 2, u64(import_count * 24)) // DT_PLTRELSZ
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 3, dyn_vaddr(got_off))     // DT_PLTGOT
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 4, dyn_vaddr(hash_off))    // DT_HASH
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 5, dyn_vaddr(dynstr_off))  // DT_STRTAB
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 6, dyn_vaddr(dynsym_off))  // DT_SYMTAB
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 7, dyn_vaddr(rela_off))    // DT_RELA
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 8, u64(rela_size))         // DT_RELASZ
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 9, 24)                     // DT_RELAENT
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 10, u64(len(dynstr)))      // DT_STRSZ
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 11, 24)                    // DT_SYMENT
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 20, 7)                     // DT_PLTREL = DT_RELA
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 21, 0)                     // DT_DEBUG
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 23, dyn_vaddr(rela_off))   // DT_JMPREL
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 24, 0)                     // DT_BIND_NOW
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 30, 8)                     // DT_FLAGS = DF_BIND_NOW
+	dyn_add_entry(buf, dyn_off, &dyn_idx, 0, 0)                      // DT_NULL
 
 	// PLT stubs: jmp qword ptr [rip + got_slot].
 	for i in 0 ..< import_count {
@@ -410,78 +643,93 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, err: Dynamic_Error) {
 	call_disp := i64(plt0) - i64(dyn_vaddr(start_off + 32))
 	d_put_u32(buf, start_off + 28, u32(i32(call_disp)))
 
-	// Copy module text/rodata/data.
-	copy(buf[text_off:text_off + text_len], image.text)
-	copy(buf[rodata_off:rodata_off + rodata_len], image.rodata)
-	copy(buf[data_off:data_off + data_len], image.data)
+	// Copy merged text/rodata/data.
+	copy(buf[text_off:text_off + text_len], text)
+	copy(buf[rodata_off:rodata_off + rodata_len], rodata)
+	copy(buf[data_off:data_off + data_len], data)
 
-	// Resolve module relocations into the text/data copies.
-	for rel in image.relocations {
-		in_data := rel.reloc_section == .Data
-		if rel.kind == .Abs64 {
-			if in_data {
-				if rel.offset + 8 > u64(data_len) {
-					delete(buf)
-					return nil, .Unsupported_Relocation
-				}
-			} else if rel.offset + 8 > u64(text_len) {
-				delete(buf)
-				return nil, .Unsupported_Relocation
-			}
-		} else if rel.offset + 4 > u64(text_len) {
-			delete(buf)
-			return nil, .Unsupported_Relocation
+	env := Link_Env{
+		merged = &merged,
+		import_idx = import_idx,
+		data_import_idx = data_import_idx,
+		got_slots = got_slots,
+		import_count = import_count,
+		text_off = text_off,
+		rodata_off = rodata_off,
+		data_off = data_off,
+		data_len = data_len,
+		got_off = got_off,
+		plt_off = plt_off,
+	}
+
+	// Initialize local GOT slots with final symbol addresses.
+	for name, slot in got_slots {
+		addr := u64(0)
+		if def, has := merged.symbols[name]; has {
+			addr = section_vaddr(&env, def.section) + def.offset
+		} else if name == "_GLOBAL_OFFSET_TABLE_" {
+			addr = dyn_vaddr(got_off)
 		}
-		p := i64(dyn_vaddr(text_off + int(rel.offset)))
-		s := i64(0)
-		if rel.kind == .GOTPCREL && rel.target == .Symbol {
-			data_idx, found_di := data_import_idx[rel.symbol]
-			if !found_di {
-				data_idx = -1
-			}
-			if data_idx < 0 {
-				delete(buf)
-				return nil, .Unsupported_Relocation
-			}
-			s = i64(dyn_vaddr(got_off + 24 + (import_count + data_idx) * 8))
-			value := s + rel.addend - p
-			d_put_u32(buf, text_off + int(rel.offset), u32(i32(value)))
-			continue
-		}
-		#partial switch rel.target {
+		patch_u64(buf, data_off + slot, addr)
+	}
+
+	// Resolve module and archive-member relocations.
+	for rel in merged.relocs {
+		length := 0
+		switch rel.target {
 		case .Text:
-			s = i64(dyn_vaddr(text_off))
+			length = text_len
 		case .Rodata:
-			s = i64(dyn_vaddr(rodata_off))
+			length = rodata_len
 		case .Data:
-			s = i64(dyn_vaddr(data_off))
-		case .Symbol:
-			imp_pos, found_imp := import_idx[rel.symbol]
-			if !found_imp {
-				imp_pos = -1
-			}
-			if imp_pos < 0 {
-				delete(buf)
-				return nil, .Unsupported_Relocation
-			}
-			s = i64(dyn_vaddr(plt_off + imp_pos * 16))
-		case .Bss:
+			length = data_len
+		case .Bss, .Unused:
 			delete(buf)
-			return nil, .Unsupported_Relocation
+			return nil, diags[:], .Unsupported_Relocation
 		}
-		if rel.kind == .Abs64 {
-			value64 := u64(s + rel.addend)
-			if in_data {
-				d_put_u64(buf, data_off + int(rel.offset), value64)
-			} else {
-				d_put_u64(buf, text_off + int(rel.offset), value64)
-			}
-		} else {
-			value := s + rel.addend - p
-			d_put_u32(buf, text_off + int(rel.offset), u32(i32(value)))
+		width := 4
+		if rel.rtype == 1 || rel.rtype == 24 { // R_X86_64_64, PC64
+			width = 8
+		}
+		if int(rel.offset) + width > length {
+			delete(buf)
+			return nil, diags[:], .Unsupported_Relocation
+		}
+		s, sym_ok := symbol_address(&env, rel)
+		if !sym_ok {
+			// Weak undefined non-GOT reference: resolves to zero.
+			s = 0
+		}
+		p := section_vaddr(&env, rel.target) + rel.offset
+		field_off := int(u64(rel.offset))
+		switch rel.target {
+		case .Text:
+			field_off = text_off + int(rel.offset)
+		case .Rodata:
+			field_off = rodata_off + int(rel.offset)
+		case .Data:
+			field_off = data_off + int(rel.offset)
+		case .Bss, .Unused:
+		}
+		switch rel.rtype {
+		case 1: // R_X86_64_64
+			patch_u64(buf, field_off, s + u64(rel.addend))
+		case 2, 4: // PC32, PLT32
+			patch_u32(buf, field_off, u32(i32(i64(s) + rel.addend - i64(p))))
+		case 9, 41, 42: // GOTPCREL, GOTPCRELX, REX_GOTPCRELX
+			patch_u32(buf, field_off, u32(i32(i64(s) + rel.addend - i64(p))))
+		case 10: // R_X86_64_32
+			patch_u32(buf, field_off, u32(s + u64(rel.addend)))
+		case 11: // R_X86_64_32S
+			patch_u32(buf, field_off, u32(i32(i64(s) + rel.addend)))
+		case 24: // R_X86_64_PC64
+			patch_u64(buf, field_off, s + u64(rel.addend) - p)
+		case:
+			delete(buf)
+			append(&diags, fmt.aprintf("unsupported relocation type %d", rel.rtype))
+			return nil, diags[:], .Unsupported_Relocation
 		}
 	}
 
-	return buf, .None
+	return buf, nil, .None
 }
-

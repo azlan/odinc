@@ -17,6 +17,7 @@ import "../diag"
 import "../lexer"
 import "../parser"
 import "../source"
+import "core:strings"
 
 // File_When is the file-scope `when` inclusion state, mirroring the production
 // parser's When_Frame stack.
@@ -716,20 +717,41 @@ lower_foreign_import :: proc(l: ^Lower, n: ^Node) {
 	if alias == "_" {
 		alias = ""
 	}
+	// Directory of this source file, owned through owned_bytes: relative
+	// library paths (e.g. "linux/libraylib.a") resolve against it.
+	dir := ""
+	if i := strings.last_index_byte(l.src.path, '/'); i >= 0 {
+		dir_bytes := make([]u8, i)
+		copy(dir_bytes, l.src.path[:i])
+		append(&l.owned_bytes, dir_bytes)
+		dir = string(dir_bytes)
+	}
 	for path_node in n.list {
 		if path_node == nil {
 			continue
 		}
 		spec := ""
-		// A path can also be a constant expression (e.g. `LIB when LIB != ""
-		// else "system:x"`), which has no literal text. ast.Foreign_Lib.spec
-		// is a plain string, so such paths are not decodable yet; skip them
-		// instead of decoding non-literal text.
+		spec_expr: ^ast.Expr = nil
+		// A path can also be a constant expression (e.g. `"a.so" when FLAG
+		// else "a.a"`), which has no literal text: keep the lowered
+		// expression for sema to evaluate against the constant environment.
 		if bytes, ok := decode_raw_string(l, path_node.text); ok {
 			spec = string(bytes)
 			append(&l.owned_bytes, bytes)
+		} else {
+			spec_expr = lower_expr(l, path_node)
+			// `"a.so" when COND else "a.a"`: keep the else branch as a
+			// fallback for conditions sema cannot fold (e.g. a #config
+			// constant, which always takes its default here). This mirrors
+			// how the parser treats unknown `when` conditions elsewhere.
+			if path_node.kind == .Ternary_When_Expr && path_node.c != nil {
+				if bytes, ok := decode_raw_string(l, path_node.c.text); ok {
+					spec = string(bytes)
+					append(&l.owned_bytes, bytes)
+				}
+			}
 		}
-		append(&l.foreign_libs, ast.Foreign_Lib{alias = alias, spec = spec, pos = int(path_node.begin)})
+		append(&l.foreign_libs, ast.Foreign_Lib{alias = alias, spec = spec, dir = dir, spec_expr = spec_expr, pos = int(path_node.begin)})
 	}
 }
 
