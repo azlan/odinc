@@ -871,12 +871,13 @@ parse_stmt_inner :: proc(p: ^Parser) -> ^Node {
 			return parse_unrolled_for_loop(p, name)
 		case "reverse":
 			for_stmt := parse_stmt(p)
-			if for_stmt != nil && for_stmt.kind == .Range_Stmt {
+			if for_stmt != nil && for_stmt.kind == .Range_Stmt && for_stmt.list2 == nil {
 				if for_stmt.is_reverse {
 					syntax_error(p, hash_token, "#reverse already applied to a 'for in' statement")
 				}
 				for_stmt.is_reverse = true
 			} else {
+				// An unrolled loop (list2 set) cannot be reversed either.
 				syntax_error(p, hash_token, "#reverse can only be applied to a 'for in' statement")
 			}
 			return for_stmt

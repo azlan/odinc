@@ -30915,29 +30915,32 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			} else {
 				idx_init.expr = synth_int(0, pos)
 			}
+			make_len :: proc(iter_n: string, soa_base: string, soa_col, ref, soa_ptr: bool, p: int) -> ^ast.Expr {
+				e := new(ast.Expr)
+				e.kind = .Call
+				e.pos = p
+				e.name = "len"
+				args := make([]^ast.Expr, 1)
+				if soa_col {
+					args[0] = synth_ident(soa_base, p)
+				} else if ref || soa_ptr {
+					d := new(ast.Expr)
+					d.kind = .Deref
+					d.pos = p
+					d.left = synth_ident(iter_n, p)
+					args[0] = d
+				} else {
+					args[0] = synth_ident(iter_n, p)
+				}
+				e.args = args
+				return e
+			}
 			cond_expr := new(ast.Expr)
 			cond_expr.kind = .Binary
 			cond_expr.pos = pos
 			cond_expr.binary_op = .Ge if stmt.reverse else .Lt
 			cond_expr.left = synth_ident(idx_name, pos)
-			len_call := new(ast.Expr)
-			len_call.kind = .Call
-			len_call.pos = pos
-			len_call.name = "len"
-			len_args := make([]^ast.Expr, 1)
-			if iter_soa_col {
-				len_args[0] = synth_ident(soa_col_base_name, pos)
-			} else if stmt.iter_ref || iter_soa_ptr {
-				deref_len := new(ast.Expr)
-				deref_len.kind = .Deref
-				deref_len.pos = pos
-				deref_len.left = synth_ident(iter_name, pos)
-				len_args[0] = deref_len
-			} else {
-				len_args[0] = synth_ident(iter_name, pos)
-			}
-			len_call.args = len_args
-			cond_expr.right = len_call
+			cond_expr.right = make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
 			if stmt.reverse {
 				cond_expr.right = synth_int(0, pos)
 			}
@@ -30954,8 +30957,52 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				prepend_count += 1
 			}
 			soa_ref_iter := stmt.iter_ref && iter_is_soa
-			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0))
+			// tail=.None traps when a group does not fit: the oracle runs the
+			// whole groups and then errors before the leftover elements. The
+			// loop is not unrolled here, so check at the tail's first index.
+			tail_check := stmt.unroll && unroll.tail == .None && unroll.count > 1 && !stmt.no_bounds_check
+			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0) + (1 if tail_check else 0))
 			lbi := 0
+			if tail_check {
+				len_a := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
+				len_b := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
+				remainder := new(ast.Expr)
+				remainder.kind = .Binary
+				remainder.pos = pos
+				remainder.binary_op = .Mod
+				remainder.left = len_a
+				remainder.right = synth_int(u64(unroll.count), pos)
+				tail_start := new(ast.Expr)
+				tail_start.kind = .Binary
+				tail_start.pos = pos
+				tail_start.binary_op = .Sub
+				tail_start.left = len_b
+				tail_start.right = remainder
+				at_tail := new(ast.Expr)
+				at_tail.kind = .Binary
+				at_tail.pos = pos
+				at_tail.binary_op = .Ge
+				at_tail.left = synth_ident(idx_name, pos)
+				at_tail.right = tail_start
+				tail_if := synth_stmt(.If, pos)
+				tail_if.cond = at_tail
+				panic_expr := new(ast.Expr)
+				panic_expr.kind = .Panic
+				panic_expr.pos = pos
+				msg := new(ast.Expr)
+				msg.kind = .String_Literal
+				msg.pos = pos
+				text := "#unroll(N, tail=.None): the element count is not a multiple of the unroll count\n"
+				msg.string_bytes = make([]u8, len(text))
+				copy(msg.string_bytes, text)
+				panic_expr.left = msg
+				panic_stmt := synth_stmt(.Expr, pos)
+				panic_stmt.expr = panic_expr
+				tail_if.body = make([]^ast.Stmt, 1)
+				tail_if.body[0] = panic_stmt
+				loop_body[lbi] = tail_if
+				lbi += 1
+			}
 			if len(stmt.names) >= 2 {
 				index_decl := synth_stmt(.Var_Decl, stmt.name_positions[1])
 				index_decl.loop_var = true
