@@ -103,6 +103,9 @@ Stmt :: struct {
 
 Local :: struct {
 	is_ref: bool,
+	// A for-in loop variable (value/index/lane/key/value): assignments,
+	// field assignments and address-of are rejected unless it is a &ref.
+	immutable: bool,
 	// `#by_ptr` parameter: the ABI type is a pointer to the declared type.
 	by_ptr: bool,
 	is_static: bool,

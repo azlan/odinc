@@ -140,6 +140,11 @@ Stmt :: struct {
 	// still the range statement's direct body for the unused-declaration
 	// diagnostic (see sema.check_unused_single_decl).
 	range_body: bool,
+	// A for-in loop variable declaration: the local is immutable.
+	loop_var: bool,
+	// An assignment synthesized by a desugar (the range loop's counter
+	// update): it may write a loop variable.
+	internal_assign: bool,
 	iter_ref: bool,
 	iter_ref2: bool,
 	iter_ref3: bool,

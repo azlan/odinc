@@ -426,8 +426,17 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if len(n.list) > 0 && n.list[0] != nil {
 			name_pos = n.list[0].begin
 			first := n.list[0]
-			if first.kind == .Unary_Expr && first.op == .Token_And && first.a != nil {
-				first = first.a
+			if first.kind == .Unary_Expr && first.op == .Token_And {
+				// A range's values are not addressable.
+				if first.a != nil && first.a.kind == .Ident {
+					diag.add(l.diags, int(first.a.begin), "the element variable '%s' cannot be made addressable", first.a.text)
+				} else {
+					diag.add(l.diags, int(first.begin), "the element variable cannot be made addressable")
+				}
+				l.failed = true
+				if first.a != nil {
+					first = first.a
+				}
 			}
 			if first.kind == .Ident {
 				var_name = first.text
@@ -440,8 +449,16 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		idx_pos := int(name_pos)
 		if len(n.list) > 1 && n.list[1] != nil {
 			second := n.list[1]
-			if second.kind == .Unary_Expr && second.op == .Token_And && second.a != nil {
-				second = second.a
+			if second.kind == .Unary_Expr && second.op == .Token_And {
+				if second.a != nil && second.a.kind == .Ident {
+					diag.add(l.diags, int(second.a.begin), "the index variable '%s' cannot be made addressable", second.a.text)
+				} else {
+					diag.add(l.diags, int(second.begin), "the index variable cannot be made addressable")
+				}
+				l.failed = true
+				if second.a != nil {
+					second = second.a
+				}
 			}
 			if second.kind == .Ident {
 				idx_pos = int(second.begin)
@@ -506,6 +523,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if idx_name != "" {
 			idx_decl = new_stmt_node(l)
 			idx_decl.kind = .Var_Decl
+			idx_decl.loop_var = true
 			idx_decl.pos = idx_pos
 			idx_decl.name = idx_name
 			idx_decl.name_pos = idx_pos
@@ -524,6 +542,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 
 		loop_init := new_stmt_node(l)
 		loop_init.kind = .Var_Decl
+		loop_init.loop_var = true
 		loop_init.pos = int(name_pos)
 		loop_init.name = var_name
 		loop_init.name_pos = int(name_pos)
@@ -538,6 +557,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 
 		post := new_stmt_node(l)
 		post.kind = .Assign
+		post.internal_assign = true
 		post.pos = int(name_pos)
 		if idx_name != "" {
 			post.lhs_list = arena_slice(^ast.Expr, l, 2)
@@ -585,6 +605,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		if lane_valid {
 			lane_decl := new_stmt_node(l)
 			lane_decl.kind = .Var_Decl
+			lane_decl.loop_var = true
 			lane_decl.pos = lane_pos
 			lane_decl.name = lane_name
 			lane_decl.name_pos = lane_pos

@@ -20582,6 +20582,10 @@ diag.add(c.diags, e.pos, "ordered comparison requires 'int' operands or matching
 		if operand == nil {
 			return nil
 		}
+		if imm_name, imm := immutable_root(c, operand); imm {
+			diag.add(c.diags, e.pos, "Cannot take the pointer address of '%s'", imm_name)
+			return nil
+		}
 		operand_kind_ao := types.kind_of(&c.program.types, operand.type)
 		allow_zero_addr := operand.kind == .Nil_Literal && (operand_kind_ao == .Dynamic || operand_kind_ao == .Slice || operand_kind_ao == .String || operand_kind_ao == .Map || operand_kind_ao == .Union || operand_kind_ao == .Any)
 		allow_conv_addr := false
@@ -28980,6 +28984,35 @@ lane_expr :: proc(idx_name: string, count: i64, pos: int) -> ^ast.Expr {
 	return mod
 }
 
+// immutable_root reports the loop-variable local an expression assigns to or
+// takes the address of. Field selects walk to their base (loop variables are
+// immutable entities), but indexing, dereferencing, a field through a pointer,
+// and &ref loop variables all give mutable storage.
+@(private)
+immutable_root :: proc(c: ^Checker, e: ^checked.Expr) -> (name: string, immutable: bool) {
+	x := e
+	for x != nil {
+		#partial switch x.kind {
+		case .Local:
+			if x.local >= 0 && x.local < len(c.procedure.locals) {
+				loc := c.procedure.locals[x.local]
+				if loc.immutable && !loc.is_ref && !loc.is_soa_for_ref {
+					return loc.name, true
+				}
+			}
+			return "", false
+		case .Field:
+			if x.left == nil || types.kind_of(&c.program.types, x.left.type) == .Pointer {
+				return "", false
+			}
+			x = x.left
+		case:
+			return "", false
+		}
+	}
+	return "", false
+}
+
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 	// NOTE: defer inside the if-block would run at if-scope exit, not here.
 	nbc_added := stmt.no_bounds_check
@@ -29038,7 +29071,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				local_indices := make([]int, n)
 				for i in 0 ..< n {
 					index := len(c.procedure.locals)
-					append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = declared_type, pos = stmt.name_positions[i]})
+					append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = declared_type, pos = stmt.name_positions[i], immutable = stmt.loop_var})
 					if stmt.names[i] != "_" {
 						scopes_declare(&c.scopes, stmt.names[i], index)
 						if stmt.is_static || stmt.is_thread_local {
@@ -29122,7 +29155,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 						ci_val = i64(cv_ci)
 					}
 				}
-				append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = local_types[i], pos = stmt.name_positions[i], has_const_int = has_ci, const_int_value = ci_val})
+				append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = local_types[i], pos = stmt.name_positions[i], immutable = stmt.loop_var, has_const_int = has_ci, const_int_value = ci_val})
 				static_gis[i] = -1
 				if stmt.names[i] != "_" {
 					scopes_declare(&c.scopes, stmt.names[i], index)
@@ -29199,7 +29232,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				return nil, false
 			}
 			index := len(c.procedure.locals)
-			append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = declared_type, pos = stmt.name_pos})
+			append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = declared_type, pos = stmt.name_pos, immutable = stmt.loop_var})
 			if stmt.name != "_" {
 				scopes_declare(&c.scopes, stmt.name, index)
 				if stmt.is_static || stmt.is_thread_local {
@@ -29262,7 +29295,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				ci_val_one = i64(cv_ci)
 			}
 		}
-		append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos, is_ref = stmt.iter_ref, has_const_int = has_ci_one, const_int_value = ci_val_one})
+		append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos, is_ref = stmt.iter_ref, immutable = stmt.loop_var, has_const_int = has_ci_one, const_int_value = ci_val_one})
 		if stmt.soa_for_base_name != "" && len(c.procedure.locals) > 0 {
 			li_sf := len(c.procedure.locals) - 1
 			base_sf := -1
@@ -29380,6 +29413,12 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				if lhs == nil {
 					return nil, false
 				}
+				if !stmt.internal_assign {
+					if imm_name, imm := immutable_root(c, lhs); imm {
+						diag.add(c.diags, a.pos, "Cannot assign to '%s'", imm_name)
+						return nil, false
+					}
+				}
 				if !is_lvalue(lhs) {
 					diag.add(c.diags, a.pos, "expression is not assignable")
 					return nil, false
@@ -29460,6 +29499,12 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 		lhs := check_expr(c, stmt.lhs, false)
 		if lhs == nil {
 			return nil, false
+		}
+		if !stmt.internal_assign {
+			if imm_name, imm := immutable_root(c, lhs); imm {
+				diag.add(c.diags, stmt.lhs.pos, "Cannot assign to '%s'", imm_name)
+				return nil, false
+			}
 		}
 		if !is_lvalue(lhs) {
 if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ident && stmt.lhs.left.name == "context" {
@@ -30281,6 +30326,10 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 			}
 			if types.kind_of(&c.program.types, map_iter_ty) == .Map {
+				if stmt.iter_ref {
+					diag.add(c.diags, stmt.name_positions[0], "The key variable '%s' cannot be made addressable", stmt.names[0])
+					return nil, false
+				}
 				if stmt.unroll {
 					diag.add(c.diags, stmt.expr.pos, "cannot iterate over a map in an '#unroll for' statement")
 					return nil, false
@@ -30300,7 +30349,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 						return -1
 					}
 					idx := len(cc.procedure.locals)
-					append_fast(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos, is_ref = is_ref})
+					append_fast(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos, is_ref = is_ref, immutable = !is_ref})
 					scopes_declare(&cc.scopes, name, idx)
 					return idx
 				}
@@ -30406,6 +30455,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				loop_body_e := make([]^ast.Stmt, prepend_e + 1)
 				lbi_e := 0
 				value_decl_e := synth_stmt(.Var_Decl, stmt.name_positions[0])
+				value_decl_e.loop_var = true
 				value_decl_e.name = stmt.names[0]
 				value_decl_e.name_pos = stmt.name_positions[0]
 				idx_expr_e := new(ast.Expr)
@@ -30418,6 +30468,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				lbi_e += 1
 				if len(stmt.names) >= 2 {
 					index_decl_e := synth_stmt(.Var_Decl, stmt.name_positions[1])
+					index_decl_e.loop_var = true
 					index_decl_e.name = stmt.names[1]
 					index_decl_e.name_pos = stmt.name_positions[1]
 					index_decl_e.expr = synth_ident(idx_name_e, pos)
@@ -30426,6 +30477,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 				if has_lane_e {
 					lane_decl_e := synth_stmt(.Var_Decl, stmt.name_positions[2])
+					lane_decl_e.loop_var = true
 					lane_decl_e.name = stmt.names[2]
 					lane_decl_e.name_pos = stmt.name_positions[2]
 					lane_decl_e.expr = lane_expr(idx_name_e, unroll.count, pos)
@@ -30551,6 +30603,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				lbi_bs := 0
 				if len(stmt.names) == 2 {
 					index_decl_bs := synth_stmt(.Var_Decl, stmt.name_positions[1])
+					index_decl_bs.loop_var = true
 					index_decl_bs.name = stmt.names[1]
 					index_decl_bs.name_pos = stmt.name_positions[1]
 					index_decl_bs.expr = synth_ident(idx_name_bs, pos)
@@ -30558,6 +30611,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					lbi_bs += 1
 				}
 				value_decl_bs := synth_stmt(.Var_Decl, stmt.name_positions[0])
+				value_decl_bs.loop_var = true
 				value_decl_bs.name = stmt.names[0]
 				value_decl_bs.name_pos = stmt.name_positions[0]
 				value_decl_bs.expr = make_cast_bs(elem_name_bs, idx_name_bs, lower_bs, pos)
@@ -30598,6 +30652,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				}
 				ok_name := synth_name("__it_ok_", counter)
 				bind := synth_stmt(.Var_Decl, pos)
+				bind.loop_var = true
 				bind.names = make([]string, nret)
 				bind.name_positions = make([]int, nret)
 				for n in 0 ..< nret - 1 {
@@ -30638,6 +30693,14 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				block.body[0] = loop
 				return check_stmt(c, block)
 			}
+		}
+		if iter_is_string && (stmt.expr.kind != .Call || nret == 1) && (stmt.iter_ref || stmt.iter_ref2) {
+			if stmt.iter_ref {
+				diag.add(c.diags, stmt.name_positions[0], "The element variable '%s' cannot be made addressable", stmt.names[0])
+			} else {
+				diag.add(c.diags, stmt.name_positions[1], "The index variable '%s' cannot be made addressable", stmt.names[1])
+			}
+			return nil, false
 		}
 		if iter_is_string && (stmt.expr.kind != .Call || nret == 1) && !stmt.reverse && !stmt.iter_ref {
 			if stmt.unroll && unroll.count > 0 {
@@ -30686,7 +30749,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					return -1
 				}
 				idx := len(cc.procedure.locals)
-				append_fast(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos})
+				append_fast(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos, immutable = true})
 				scopes_declare(&cc.scopes, name, idx)
 				return idx
 			}
@@ -30790,6 +30853,10 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			if !check_unroll_names(c, stmt, unroll) {
 				return nil, false
 			}
+			if stmt.iter_ref2 {
+				diag.add(c.diags, stmt.name_positions[1], "The index variable '%s' cannot be made addressable", stmt.names[1])
+				return nil, false
+			}
 			iter_name := synth_name("__iter_", counter)
 			idx_name := synth_name("__idx_", counter)
 			soa_col_base_name := ""
@@ -30891,6 +30958,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			lbi := 0
 			if len(stmt.names) >= 2 {
 				index_decl := synth_stmt(.Var_Decl, stmt.name_positions[1])
+				index_decl.loop_var = true
 				index_decl.name = stmt.names[1]
 				index_decl.name_pos = stmt.name_positions[1]
 				index_decl.expr = synth_ident(idx_name, pos)
@@ -30917,6 +30985,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				lbi += 1
 			}
 			value_decl := synth_stmt(.Var_Decl, stmt.name_positions[0])
+			value_decl.loop_var = true
 			value_decl.iter_ref = stmt.iter_ref && !soa_ref_iter
 			if soa_ref_iter {
 				value_decl.soa_for_base_name = iter_name
@@ -30958,6 +31027,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			lbi += 1
 			if has_lane {
 				lane_decl := synth_stmt(.Var_Decl, stmt.name_positions[2])
+				lane_decl.loop_var = true
 				lane_decl.name = stmt.names[2]
 				lane_decl.name_pos = stmt.name_positions[2]
 				lane_decl.expr = lane_expr(idx_name, unroll.count, pos)
