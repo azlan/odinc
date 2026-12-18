@@ -2135,9 +2135,21 @@ emit_tls_addr :: proc(p: ^Proc_Builder, global_index: int) {
 		// Dynamic executable: the loader places this module's PT_TLS block
 		// immediately below the thread pointer, so a thread-local address is
 		// a single fs-relative load at a link-time offset.
-		disp := i32(p.m.tls_offsets[global_index] - align_up_int(p.m.tls_template_size, p.m.tls_align))
+		//
+		// The offset is left for the linker: archive members may append their
+		// own TLS to the block, which moves the base the offset is relative
+		// to. The addend carries this variable's offset in the template.
 		append(&e.code, 0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0) // mov rax, fs:[0]
-		lea_r64_m64(e, .RAX, .RAX, disp)
+		// lea rax, [rax+disp32] with an explicit 32-bit displacement: the
+		// encoder would shrink a zero displacement, and the linker patches it.
+		append(&e.code, 0x48, 0x8D, 0x80, 0, 0, 0, 0)
+		lea_off := len(e.code) - 4
+		append(&p.m.relocations, elf.Relocation{
+			offset = u64(lea_off),
+			kind = .Tpoff32,
+			target = .Tls,
+			addend = i64(p.m.tls_offsets[global_index]),
+		})
 		return
 	}
 	push_r64(e, .RCX)

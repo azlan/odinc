@@ -150,6 +150,13 @@ Link_Env :: struct {
 	data_len:        int,
 	got_off:         int,
 	plt_off:         int,
+	// Static TLS block (see link_dynamic): final template offset within
+	// .data, the offset of the archive-members' part inside it, its size and
+	// the aligned size the thread pointer is offset by.
+	tls_template:  int,
+	tls_arch_base: int,
+	tls_size:      int,
+	tls_base:      int,
 }
 
 @(private)
@@ -163,10 +170,46 @@ section_vaddr :: proc(env: ^Link_Env, kind: elf.Obj_Section_Kind) -> u64 {
 		return dyn_vaddr(env.data_off)
 	case .Bss:
 		return dyn_vaddr(env.data_off + env.data_len)
-	case .Unused:
+	case .Tls, .Unused:
 		return 0
 	}
 	return 0
+}
+
+@(private)
+align_up_int :: proc(v, a: int) -> int {
+	if a <= 1 {
+		return v
+	}
+	return (v + a - 1) / a * a
+}
+
+// TLS relocation types (x86-64 ELF). Local-exec and initial-exec need no
+// runtime resolver; the general/local-dynamic forms go through a link-time
+// tls_index pair and __tls_get_addr.
+@(private)
+is_tls_reloc :: proc(rtype: u32) -> bool {
+	switch rtype {
+	case 16, 17, 18, 19, 20, 21, 22, 23: // DTPMOD64, DTPOFF64, TPOFF64, TLSGD, TLSLD, DTPOFF32, GOTTPOFF, TPOFF32
+		return true
+	}
+	return false
+}
+
+// tls_symbol_offset is a TLS relocation symbol's offset within the final TLS
+// template (the executable's own template first, archive members after).
+@(private)
+tls_symbol_offset :: proc(env: ^Link_Env, rel: Pending_Reloc) -> (u64, bool) {
+	if rel.name != "" {
+		if def, has := env.merged.symbols[rel.name]; has && def.section == .Tls {
+			return def.offset, true
+		}
+		return 0, false
+	}
+	if rel.sym_sec == .Tls {
+		return rel.sym_off, true
+	}
+	return 0, false
 }
 
 // symbol_address resolves a relocation's symbol to its final virtual address.
@@ -265,8 +308,111 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		append(&diags, "unsupported relocation in archive member")
 		return nil, diags[:], .Unsupported_Relocation
 	case .Unsupported_Section:
-		append(&diags, "unsupported section (TLS or .bss relocation) in archive member")
+		append(&diags, "unsupported section (.bss relocation) in archive member")
 		return nil, diags[:], .Unsupported_Relocation
+	}
+
+	// ---- Static TLS block ----
+	// The executable's own template keeps offset 0: its thread-local accesses
+	// are emitted relative to it. Archive members' TLS follows, aligned for
+	// their own maximum alignment. Everything lives in one PT_TLS block the
+	// loader allocates below the thread pointer, so a symbol at template
+	// offset `o` has `tpoff = o - tls_base`.
+	tls_own_size := image.tls_template_size
+	tls_arch_size := len(merged.tls)
+	tls_align := max(max(image.tls_align, int(merged.tls_align)), 1)
+	tls_arch_base := align_up_int(tls_own_size, max(int(merged.tls_align), 1))
+	tls_size := tls_arch_base + tls_arch_size
+	tls_base := align_up_int(tls_size, tls_align)
+	tls_template := 0
+	if tls_size > 0 {
+		for len(merged.data) % tls_align != 0 {
+			append(&merged.data, 0)
+		}
+		tls_template = len(merged.data)
+		if tls_own_size > 0 {
+			for i in 0 ..< tls_own_size {
+				append(&merged.data, image.data[image.tls_template_off + i])
+			}
+		}
+		for len(merged.data) - tls_template < tls_arch_base {
+			append(&merged.data, 0)
+		}
+		for b in merged.tls {
+			append(&merged.data, b)
+		}
+	}
+
+	// Link-time known TLS slots: a GOT entry holding the thread-pointer
+	// offset for initial-exec sequences, and tls_index pairs {module = 1,
+	// offset} for the general/local-dynamic sequences (the main executable is
+	// dynamic module 1).
+	tls_got := make(map[string]int)
+	defer delete(tls_got)
+	tls_index_slots := make(map[string]int)
+	defer delete(tls_index_slots)
+	if tls_size > 0 {
+		for rel in merged.relocs {
+			sym_off: u64
+			have_sym := false
+			if rel.name != "" {
+				if def, has := merged.symbols[rel.name]; has && def.section == .Tls {
+					sym_off = def.offset
+					have_sym = true
+				}
+			} else if rel.sym_sec == .Tls {
+				sym_off = rel.sym_off
+				have_sym = true
+			}
+			switch rel.rtype {
+			case 22: // GOTTPOFF
+				if !have_sym {
+					continue
+				}
+				if _, has := tls_got[rel.name]; has {
+					continue
+				}
+				for len(merged.data) % 8 != 0 {
+					append(&merged.data, 0)
+				}
+				slot := len(merged.data)
+				for _ in 0 ..< 8 {
+					append(&merged.data, 0)
+				}
+				tls_got[rel.name] = slot
+				patch_u64(merged.data[:], slot, u64(i64(tls_arch_base + int(sym_off)) - i64(tls_base)))
+			case 19: // TLSGD
+				if !have_sym {
+					continue
+				}
+				if _, has := tls_index_slots[rel.name]; has {
+					continue
+				}
+				for len(merged.data) % 16 != 0 {
+					append(&merged.data, 0)
+				}
+				slot := len(merged.data)
+				for _ in 0 ..< 16 {
+					append(&merged.data, 0)
+				}
+				tls_index_slots[rel.name] = slot
+				patch_u64(merged.data[:], slot, 1) // module id
+				patch_u64(merged.data[:], slot + 8, u64(tls_arch_base) + sym_off)
+			case 20: // TLSLD
+				if _, has := tls_index_slots["__tlsld"]; has {
+					continue
+				}
+				for len(merged.data) % 16 != 0 {
+					append(&merged.data, 0)
+				}
+				slot := len(merged.data)
+				for _ in 0 ..< 16 {
+					append(&merged.data, 0)
+				}
+				tls_index_slots["__tlsld"] = slot
+				patch_u64(merged.data[:], slot, 1)
+			}
+		}
 	}
 
 	// ---- Shared-library symbol availability ----
@@ -296,6 +442,20 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 			}
 		}
 		elf.shared_info_destroy(&info)
+	}
+	// The interpreter (ld.so) is part of the global symbol scope: dynamic TLS
+	// calls resolve __tls_get_addr there.
+	if len(image.interpreter) > 0 {
+		if bytes, read_err := os.read_entire_file(image.interpreter, context.allocator); read_err == nil {
+			append(&lib_data, bytes)
+			info, info_err := elf.shared_object_parse(bytes)
+			if info_err == .None {
+				for name in info.symbols {
+					shared_syms[name] = true
+				}
+			}
+			elf.shared_info_destroy(&info)
+		}
 	}
 
 	// ---- Classify references ----
@@ -450,8 +610,8 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	rodata_off := d_align(text_off + text_len, 16)
 	rodata_len := len(rodata)
 	data_align := 16
-	if image.tls_align > data_align {
-		data_align = image.tls_align
+	if tls_align > data_align {
+		data_align = tls_align
 	}
 	data_off := d_align(rodata_off + rodata_len, data_align)
 	total := data_off + data_len
@@ -493,11 +653,9 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	ph += 56
 	write_phdr(buf, ph, 2, 6, u64(dynamic_off), dyn_vaddr(dynamic_off), u64(dynamic_size), u64(dynamic_size), 8) // PT_DYNAMIC
 	ph += 56
-	if image.tls_template_size > 0 {
-		align := max(image.tls_align, 1)
-		tls_off := data_off + image.tls_template_off
-		tls_memsz := (image.tls_template_size + align - 1) / align * align
-		write_phdr(buf, ph, 7, 4, u64(tls_off), dyn_vaddr(tls_off), u64(image.tls_template_size), u64(tls_memsz), u64(align)) // PT_TLS
+	if tls_size > 0 {
+		tls_off := data_off + tls_template
+		write_phdr(buf, ph, 7, 4, u64(tls_off), dyn_vaddr(tls_off), u64(tls_size), u64(tls_base), u64(tls_align)) // PT_TLS
 	} else {
 		write_phdr(buf, ph, 0, 0, 0, 0, 0, 0, 0) // PT_NULL
 	}
@@ -660,6 +818,10 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 		data_len = data_len,
 		got_off = got_off,
 		plt_off = plt_off,
+		tls_template = tls_template,
+		tls_arch_base = tls_arch_base,
+		tls_size = tls_size,
+		tls_base = tls_base,
 	}
 
 	// Initialize local GOT slots with final symbol addresses.
@@ -675,6 +837,80 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 
 	// Resolve module and archive-member relocations.
 	for rel in merged.relocs {
+		if is_tls_reloc(rel.rtype) {
+			tls_off, tls_have := tls_symbol_offset(&env, rel)
+			if !rel.tls_from_program {
+				tls_off += u64(tls_arch_base)
+			}
+			field_off_tls := 0
+			p_tls: u64 = 0
+			switch rel.target {
+			case .Text:
+				field_off_tls = text_off + int(rel.offset)
+				p_tls = dyn_vaddr(text_off) + rel.offset
+			case .Rodata:
+				field_off_tls = rodata_off + int(rel.offset)
+				p_tls = dyn_vaddr(rodata_off) + rel.offset
+			case .Data:
+				field_off_tls = data_off + int(rel.offset)
+				p_tls = dyn_vaddr(data_off) + rel.offset
+			case .Tls:
+				field_off_tls = data_off + tls_template + tls_arch_base + int(rel.offset)
+				p_tls = dyn_vaddr(data_off + tls_template + tls_arch_base) + rel.offset
+			case .Bss, .Unused:
+				field_off_tls = -1
+			}
+			if field_off_tls < 0 {
+				delete(buf)
+				return nil, diags[:], .Unsupported_Relocation
+			}
+			switch rel.rtype {
+			case 23: // R_X86_64_TPOFF32 (local-exec)
+				if !tls_have {
+					delete(buf)
+					return nil, diags[:], .Undefined_Symbol
+				}
+				patch_u32(buf, field_off_tls, u32(i32(i64(tls_off) + rel.addend - i64(tls_base))))
+			case 18: // R_X86_64_TPOFF64
+				if !tls_have {
+					delete(buf)
+					return nil, diags[:], .Undefined_Symbol
+				}
+				patch_u64(buf, field_off_tls, u64(i64(tls_off) + rel.addend - i64(tls_base)))
+			case 21: // R_X86_64_DTPOFF32
+				if !tls_have {
+					delete(buf)
+					return nil, diags[:], .Undefined_Symbol
+				}
+				patch_u32(buf, field_off_tls, u32(i32(i64(tls_off) + rel.addend)))
+			case 17: // R_X86_64_DTPOFF64
+				if !tls_have {
+					delete(buf)
+					return nil, diags[:], .Undefined_Symbol
+				}
+				patch_u64(buf, field_off_tls, u64(i64(tls_off) + rel.addend))
+			case 16: // R_X86_64_DTPMOD64
+				patch_u64(buf, field_off_tls, 1)
+			case 22: // R_X86_64_GOTTPOFF (initial-exec)
+				slot, has := tls_got[rel.name]
+				if !has {
+					delete(buf)
+					append(&diags, fmt.aprintf("cannot resolve initial-exec TLS symbol '%s'", rel.name))
+					return nil, diags[:], .Unsupported_Relocation
+				}
+				patch_u32(buf, field_off_tls, u32(i32(i64(dyn_vaddr(data_off + slot)) + rel.addend - i64(p_tls))))
+			case 19, 20: // R_X86_64_TLSGD, R_X86_64_TLSLD
+				key := rel.name if rel.rtype == 19 else "__tlsld"
+				slot, has := tls_index_slots[key]
+				if !has {
+					delete(buf)
+					append(&diags, fmt.aprintf("cannot resolve dynamic TLS symbol '%s'", rel.name))
+					return nil, diags[:], .Unsupported_Relocation
+				}
+				patch_u32(buf, field_off_tls, u32(i32(i64(dyn_vaddr(data_off + slot)) + rel.addend - i64(p_tls))))
+			}
+			continue
+		}
 		length := 0
 		switch rel.target {
 		case .Text:
@@ -683,6 +919,12 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 			length = rodata_len
 		case .Data:
 			length = data_len
+		case .Tls:
+			// Non-TLS relocation against a TLS section (e.g. a 64-bit
+			// address): not representable in the executable.
+			delete(buf)
+			append(&diags, "unsupported non-TLS relocation against thread-local data")
+			return nil, diags[:], .Unsupported_Relocation
 		case .Bss, .Unused:
 			delete(buf)
 			return nil, diags[:], .Unsupported_Relocation
@@ -709,7 +951,9 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 			field_off = rodata_off + int(rel.offset)
 		case .Data:
 			field_off = data_off + int(rel.offset)
-		case .Bss, .Unused:
+		case .Tls, .Bss, .Unused:
+			// TLS-typed relocations were resolved above; nothing else may
+			// target the TLS block.
 		}
 		switch rel.rtype {
 		case 1: // R_X86_64_64

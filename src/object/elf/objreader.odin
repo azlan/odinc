@@ -23,6 +23,9 @@ Obj_Section_Kind :: enum {
 	Rodata,
 	Data,
 	Bss,
+	// Thread-local storage (SHF_TLS): offset is into the merged TLS block.
+	// SHT_NOBITS marks the zero-initialized (.tbss) part.
+	Tls,
 }
 
 Obj_Section :: struct {
@@ -202,10 +205,9 @@ obj_parse :: proc(data: []u8) -> (f: Obj_File, err: Obj_Error) {
 		}
 		if flags & OBJ_SHF_ALLOC != 0 && sh_type != OBJ_SHT_NOTE {
 			if flags & OBJ_SHF_TLS != 0 {
-				obj_destroy(&f)
-				return f, .Unsupported_Section
-			}
-			if sh_type == OBJ_SHT_NOBITS {
+				// Thread-local sections are merged into the image's TLS block.
+				kind = .Tls
+			} else if sh_type == OBJ_SHT_NOBITS {
 				if flags & OBJ_SHF_WRITE != 0 {
 					kind = .Bss
 				}

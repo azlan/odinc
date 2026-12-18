@@ -56,12 +56,19 @@ Pending_Reloc :: struct {
 	abs_val: u64,
 	// Weak undefined reference (resolves to 0 when nothing defines it).
 	weak: bool,
+	// TLS relocation from the program object itself: its offset is in the
+	// executable's own template, not in the archive-members' block.
+	tls_from_program: bool,
 }
 
 Merged :: struct {
 	text:   [dynamic]u8,
 	rodata: [dynamic]u8,
 	data:   [dynamic]u8,
+	// Static TLS block contributed by archive members (.tdata/.tbss), laid
+	// out after the executable's own template by dynamic.odin.
+	tls:       [dynamic]u8,
+	tls_align: u64,
 	bss_size: u64,
 	bss_align: u64,
 	relocs: [dynamic]Pending_Reloc,
@@ -81,6 +88,7 @@ merge_destroy :: proc(m: ^Merged) {
 	delete(m.text)
 	delete(m.rodata)
 	delete(m.data)
+	delete(m.tls)
 	delete(m.relocs)
 	delete(m.symbols)
 	delete(m.undefined)
@@ -94,6 +102,7 @@ merge_destroy :: proc(m: ^Merged) {
 	m.text = nil
 	m.rodata = nil
 	m.data = nil
+	m.tls = nil
 	m.relocs = nil
 	m.symbols = nil
 	m.undefined = nil
@@ -250,6 +259,23 @@ pull_object :: proc(s: ^Merge_State, data: []u8) -> bool {
 			if sec.align > s.m.bss_align {
 				s.m.bss_align = sec.align
 			}
+		case .Tls:
+			// .tdata and .tbss share one block; .tbss is merged as its exact
+			// initial contents (zeros).
+			merge_align(&s.m.tls, sec.align)
+			sec_base[si] = u64(len(s.m.tls))
+			if sec.sh_type == elf.OBJ_SHT_NOBITS {
+				for _ in 0 ..< sec.size {
+					append(&s.m.tls, 0)
+				}
+			} else {
+				for b in sec.data {
+					append(&s.m.tls, b)
+				}
+			}
+			if sec.align > s.m.tls_align {
+				s.m.tls_align = sec.align
+			}
 		case .Unused:
 		}
 		sec_out[si] = sec.kind
@@ -305,6 +331,9 @@ pull_object :: proc(s: ^Merge_State, data: []u8) -> bool {
 		if target_kind == .Bss {
 			return false
 		}
+		// Relocations inside the TLS block are applied after its final
+		// placement (dynamic.odin); keep them.
+
 		rel := Pending_Reloc{
 			target = target_kind,
 			offset = sec_base[r.target] + r.offset,
@@ -424,6 +453,11 @@ merge_archives :: proc(input: Merge_Input) -> (result: Merged, err: Merge_Error)
 			p.sym_sec = .Data
 		case .Bss:
 			return s.m, .Unsupported_Section
+		case .Tls:
+			// Local TLS reference: the field is patched by a TLS relocation
+			// whose addend carries the variable's offset in the template.
+			p.sym_sec = .Tls
+			p.tls_from_program = true
 		case .Symbol:
 			p.name = rel.symbol
 			add_undefined(&s, rel.symbol, true)

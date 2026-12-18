@@ -39,7 +39,7 @@ test_obj_reader_roundtrip :: proc(t: ^testing.T) {
 			data_ok = data_ok || (len(sec.data) == 4 && sec.data[3] == 10)
 		case .Bss:
 			bss_ok = bss_ok || sec.size == 16
-		case .Unused:
+		case .Tls, .Unused:
 		}
 	}
 	testing.expect(t, text_ok)

@@ -649,7 +649,9 @@ pkg_reloc_is_patched_later :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, rel_
 pkg_reloc_class :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, rel_index: int) -> (class: u8, off: i64, global: string, ok: bool) {
 	rel := m.relocations[rel_index]
 	switch rel.target {
-	case .Symbol:
+	case .Symbol, .Tls:
+		// Raw addend: symbols are resolved at link time, and a local TLS
+		// reference carries its template offset in the addend.
 		return PKG_REL_RAW, 0, "", true
 	case .Rodata:
 		add := int(rel.addend) + 4
