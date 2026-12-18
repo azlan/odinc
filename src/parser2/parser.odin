@@ -102,7 +102,7 @@ ignore_newlines :: #force_inline proc(p: ^Parser) -> bool {
 	return p.expr_level > 0
 }
 
-next_token0 :: proc(p: ^Parser) -> bool {
+next_token0 :: proc(p: ^Parser) -> bool #no_bounds_check {
 	if p.curr_token.kind == .Token_EOF {
 		syntax_error(p, p.curr_token, "Token is EOF")
 		return false

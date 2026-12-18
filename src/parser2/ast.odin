@@ -210,7 +210,7 @@ File :: struct {
 	proc_bodies:  int,
 }
 
-alloc_node :: proc(f: ^File) -> ^Node {
+alloc_node :: proc(f: ^File) -> ^Node #no_bounds_check {
 	if f.node_idx >= len(f.node_cur) {
 		chunk := make([]Node, 256)
 		f.node_cur = chunk
