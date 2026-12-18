@@ -31502,9 +31502,50 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		}
 		prev^ = now
 	}
+	// Enum member tables exist before the declaration registration passes: the
+	// when-conditions evaluated there (enum member values, const branch
+	// selection) can reference builtin enums such as ODIN_ENDIAN == .Big.
+	enum_infos := make([dynamic]Enum_Info, 0, len(file.enums))
+	defer {
+		for &ei in enum_infos {
+			delete(ei.members)
+		}
+		delete(enum_infos)
+		reset_enum_info_cache()
+	}
+	{
+		append_builtin_enum :: proc(enum_infos: ^[dynamic]Enum_Info, tt: ^types.Table, type_name: string, members: []string) {
+			id := types.find_named(tt, type_name)
+			if id == types.INVALID {
+				return
+			}
+			for ei in enum_infos^ {
+				if ei.id == id {
+					return
+				}
+			}
+			ei := Enum_Info{id = id}
+			for m, mi in members {
+				append_fast(&ei.members, Enum_Member_Info{name = m, value = u64(mi)})
+			}
+			append(enum_infos, ei)
+		}
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Arch", []string{"Unknown", "amd64", "i386", "arm32", "arm64", "wasm32", "wasm64p32", "riscv64"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_OS", []string{"Unknown", "Windows", "Darwin", "Linux", "FreeBSD", "OpenBSD", "NetBSD", "WASI", "JS", "Orca", "UEFI", "Freestanding"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Platform_Subtarget", []string{"Default", "iPhone", "iPhoneSimulator", "Android", "Playdate"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Endian", []string{"Little", "Big"})
+		append_builtin_enum(&enum_infos, &program.types, "Error_Pos_Style", []string{"Default", "Unix", "Windows"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Optimization_Mode", []string{"None", "Minimal", "Speed", "Size"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Build_Mode", []string{"Executable", "Dynamic", "Static", "Object", "Assembly", "LLVM_IR"})
+		append_builtin_enum(&enum_infos, &program.types, "Odin_Sanitizer_Flag", []string{"Address", "Memory", "Thread"})
+		append_builtin_enum(&enum_infos, &program.types, "Calling_Convention", []string{"None", "C", "Std", "Fast", "This_Call", "Vectorcall"})
+		append_builtin_enum(&enum_infos, &program.types, "Atomic_Memory_Order", []string{"Relaxed", "Consume", "Acquire", "Release", "Acq_Rel", "Seq_Cst"})
+		append_builtin_enum(&enum_infos, &program.types, "Futex_Operation", []string{"Wait", "Wake"})
+	}
 	when_env: Const_Env
 	when_env.diags = diags
 	when_env.tt = &program.types
+	when_env.enums = &enum_infos
 	when_env.entries = make([dynamic]Const_Entry, 0, len(file.consts))
 	defer delete(when_env.entries)
 	for &cd2 in file.consts {
@@ -31828,7 +31869,7 @@ types.add_alias(&program.types, cd.name, tid)
 								val_reg = -i64(ef_reg.value.left.int_value)
 							} else {
 									scratch_reg: diag.List
-									env_reg := Const_Env{tt = &program.types, diags = &scratch_reg, ast_file = file}
+									env_reg := Const_Env{tt = &program.types, diags = &scratch_reg, ast_file = file, enums = &enum_infos}
 									cv_reg, cv_reg_ok := const_eval_expr(&env_reg, ef_reg.value, false)
 									diag.destroy(&scratch_reg)
 									if cv_reg_ok {
@@ -32478,15 +32519,7 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 	}
 	sp("const_eval", &t_sp, show_timings)
-	enum_infos := make([dynamic]Enum_Info, 0, len(file.enums))
 	const_env.enums = &enum_infos
-	defer {
-		for &ei in enum_infos {
-			delete(ei.members)
-		}
-		delete(enum_infos)
-		reset_enum_info_cache()
-	}
 	// Enums prechecked from an interface: their member list comes from the
 	// interface instead of the (retained) AST.
 	for ie in imported_enums {
@@ -32668,35 +32701,6 @@ types.add_alias(&program.types, cd.name, tid)
 			program.enum_names[int(enum_ids[i])] = en_names
 			program.enum_values[int(enum_ids[i])] = en_values
 		}
-	}
-	{
-		append_builtin_enum :: proc(enum_infos: ^[dynamic]Enum_Info, tt: ^types.Table, type_name: string, members: []string) {
-			id := types.find_named(tt, type_name)
-			if id == types.INVALID {
-				return
-			}
-			for ei in enum_infos^ {
-				if ei.id == id {
-					return
-				}
-			}
-			ei := Enum_Info{id = id}
-			for m, mi in members {
-				append_fast(&ei.members, Enum_Member_Info{name = m, value = u64(mi)})
-			}
-			append(enum_infos, ei)
-		}
-		append_builtin_enum(&enum_infos, &program.types, "Odin_Arch", []string{"Unknown", "amd64", "i386", "arm32", "arm64", "wasm32", "wasm64p32", "riscv64"})
-		append_builtin_enum(&enum_infos, &program.types, "Odin_OS", []string{"Unknown", "Windows", "Darwin", "Linux", "FreeBSD", "OpenBSD", "NetBSD", "WASI", "JS", "Orca", "UEFI", "Freestanding"})
-		append_builtin_enum(&enum_infos, &program.types, "Odin_Platform_Subtarget", []string{"Default", "iPhone", "iPhoneSimulator", "Android", "Playdate"})
-		append_builtin_enum(&enum_infos, &program.types, "Odin_Endian", []string{"Little", "Big"})
-		append_builtin_enum(&enum_infos, &program.types, "Error_Pos_Style", []string{"Default", "Unix", "Windows"})
-		append_builtin_enum(&enum_infos, &program.types, "Odin_Optimization_Mode", []string{"None", "Minimal", "Speed", "Size"})
-		append_builtin_enum(&enum_infos, &program.types, "Odin_Build_Mode", []string{"Executable", "Dynamic", "Static", "Object", "Assembly", "LLVM_IR"})
-		append_builtin_enum(&enum_infos, &program.types, "Odin_Sanitizer_Flag", []string{"Address", "Memory", "Thread"})
-		append_builtin_enum(&enum_infos, &program.types, "Calling_Convention", []string{"None", "C", "Std", "Fast", "This_Call", "Vectorcall"})
-		append_builtin_enum(&enum_infos, &program.types, "Atomic_Memory_Order", []string{"Relaxed", "Consume", "Acquire", "Release", "Acq_Rel", "Seq_Cst"})
-		append_builtin_enum(&enum_infos, &program.types, "Futex_Operation", []string{"Wait", "Wake"})
 	}
 	sp("enums", &t_sp, show_timings)
 	const_env.enums = &enum_infos
