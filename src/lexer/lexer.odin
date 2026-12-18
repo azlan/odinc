@@ -343,6 +343,35 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 				continue
 			}
 		}
+		if row := OP_ROW[c]; row != 0 {
+			next: u8 = 0
+			if l.pos + 1 < text_len {
+				next = text[l.pos + 1]
+			}
+			// A dot followed by a digit is a leading-dot float literal.
+			if !(c == '.' && next >= '0' && next <= '9') {
+				e := OP_PAIR[int(row - 1) * 256 + int(next)]
+				k := Token_Kind(e & 0xff)
+				width := int(e >> 8)
+				if width == 2 && l.pos + 2 < text_len && text[l.pos + 2] == '=' {
+					#partial switch k {
+					case .Lt_Lt: k = .Lt_Lt_Equals; width = 3
+					case .Gt_Gt: k = .Gt_Gt_Equals; width = 3
+					case .AndAnd: k = .AndAnd_Equals; width = 3
+					case .OrOr: k = .OrOr_Equals; width = 3
+					case .Percent_Percent: k = .Percent_Percent_Equals; width = 3
+					case .Amp_Tilde: k = .Amp_Tilde_Equals; width = 3
+					}
+				}
+				tok.kind = k
+				tok.pos = u32(l.pos)
+				tok.end = u32(l.pos + width)
+				tok.line = u32(l.line)
+				l.pos += width
+				n += 1
+				continue
+			}
+		}
 		scan_token(&l, tok)
 		tok.line = u32(l.line)
 		n += 1
@@ -704,6 +733,55 @@ SIMPLE_KIND := [256]Token_Kind{
 	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
 	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
 	.Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid, .Invalid,
+}
+
+// Two-byte operator table: OP_ROW maps an operator's first byte to 1..14,
+// OP_PAIR[(row-1)*256 + next_byte] holds Token_Kind | (width << 8). The
+// common single-char operator is the row default, so the pair lookup is the
+// only extra work over SIMPLE_KIND. Rows are filled once at startup.
+@(private)
+OP_ROW := [256]u8{}
+@(private)
+OP_PAIR := [14 * 256]u16{}
+
+@(init)
+op_pair_init :: proc "contextless" () {
+	chars := [14]u8{'.', ':', '=', '+', '-', '*', '/', '%', '&', '|', '!', '<', '>', '~'}
+	singles := [14]Token_Kind{.Dot, .Colon, .Assign, .Plus, .Minus, .Star, .Slash, .Percent, .Amp, .Pipe, .Bang, .Lt, .Gt, .Tilde}
+	for r in 0 ..< 14 {
+		OP_ROW[chars[r]] = u8(r + 1)
+		v := u16(singles[r]) | (u16(1) << 8)
+		base := r * 256
+		for b in 0 ..< 256 {
+			OP_PAIR[base + b] = v
+		}
+	}
+	set := proc "contextless" (c, nxt: u8, kind: Token_Kind) {
+		r := int(OP_ROW[c]) - 1
+		OP_PAIR[r * 256 + int(nxt)] = u16(kind) | (u16(2) << 8)
+	}
+	set('.', '.', .Dot_Dot)
+	set(':', ':', .Colon_Colon)
+	set(':', '=', .Colon_Equals)
+	set('-', '>', .Arrow)
+	set('-', '=', .Minus_Equals)
+	set('=', '=', .Eq)
+	set('!', '=', .Ne)
+	set('<', '=', .Le)
+	set('<', '<', .Lt_Lt)
+	set('>', '=', .Ge)
+	set('>', '>', .Gt_Gt)
+	set('&', '&', .AndAnd)
+	set('&', '=', .Amp_Equals)
+	set('&', '~', .Amp_Tilde)
+	set('|', '|', .OrOr)
+	set('|', '=', .Pipe_Equals)
+	set('+', '=', .Plus_Equals)
+	set('*', '=', .Star_Equals)
+	set('/', '=', .Slash_Equals)
+	set('%', '%', .Percent_Percent)
+	set('%', '=', .Percent_Equals)
+	set('~', '=', .Tilde_Equals)
 }
 
 @(private)
