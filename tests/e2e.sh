@@ -5225,8 +5225,8 @@ scratch_view :: asm(a, b: u64) -> (r: u64) [a = %rax, b = %rcx, s: u64, sd: u32 
 store_off :: asm(p: ^u64, v: u64) [p = %rdi, v = %rax] {
 	mov [p + 8], v
 }
-load_at :: asm(p: [^]u64, $i: int) -> (r: u64) [p = %rdi, i = %rcx, r = %rax] {
-	mov r, [p + $i*8]
+load_at :: asm(p: [^]u64, i: int) -> (r: u64) [p = %rdi, i = %rcx, r = %rax] {
+	mov r, [p + i*8]
 }
 main :: proc() -> int {
 	if sum_to(5) != 15 { return 1 }

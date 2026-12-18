@@ -679,19 +679,6 @@ asm_parse_operand :: proc(s: ^Asm_State, text_in: string) -> Asm_Operand {
 		}
 		return {}
 	}
-	if text[0] == '$' {
-		name := text[1:]
-		if b, ok := asm_find_binding(s, name); ok {
-			return asm_binding_operand(b)
-		}
-		if op, ok := asm_parse_register_operand(name); ok {
-			return op
-		}
-		if v, ok := asm_parse_number(name); ok {
-			return Asm_Operand{kind = .Imm, imm = v}
-		}
-		return {}
-	}
 	if b, ok := asm_find_binding(s, text); ok {
 		return asm_binding_operand(b)
 	}
