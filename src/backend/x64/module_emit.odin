@@ -1063,7 +1063,8 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 			mark_eightbyte_class(classes, base + udata.tag_offset, .Integer)
 		}
 	case .Quaternion64:
-		mark_eightbyte_class(classes, base, .Integer)
+		// Four f16 components: all SSE, like the wider quaternions.
+		mark_eightbyte_class(classes, base, .SSE)
 	case .Quaternion128, .Quaternion256:
 		mark_eightbyte_class(classes, base, .SSE)
 		mark_eightbyte_class(classes, base + 8, .SSE)
@@ -1089,9 +1090,9 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 	case .String, .Slice, .Any, .Soa_Pointer:
 		mark_eightbyte_class(classes, base, .Integer)
 		mark_eightbyte_class(classes, base + 8, .Integer)
-	case .F32, .F64:
+	case .F32, .F64, .F16:
 		mark_eightbyte_class(classes, base, .SSE)
-	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .F16, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr, .Bit_Set, .Context, .Map:
+	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr, .Bit_Set, .Context, .Map:
 		mark_eightbyte_class(classes, base, .Integer)
 	case .I128, .U128:
 		mark_eightbyte_class(classes, base, .Integer)
@@ -1206,7 +1207,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 					stack_bytes = off + align_up_int(size, 8)
 				}
 			}
-		} else if k == .F32 || k == .F64 {
+		} else if k == .F32 || k == .F64 || k == .F16 {
 			if xmm_used < 8 {
 				locations[i] = Arg_Location{kind = .Register, reg_start = xmm_used, words = 1, size = size, float_reg = true}
 				xmm_used += 1
@@ -1633,7 +1634,7 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		if loc.float_reg {
 			arg_kind := types.kind_of(tt, arg_types[i])
 			xmm := Xmm(u8(loc.reg_start))
-			if arg_kind == .F32 {
+			if arg_kind == .F32 || arg_kind == .F16 {
 				movss_xmm_m32(e, xmm, .RBP, src_disp)
 			} else {
 				movsd_xmm_m64(e, xmm, .RBP, src_disp)
@@ -1732,6 +1733,11 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 	if !layout.uses_multi_out && !layout.uses_sret {
 		call_ret_kind := types.kind_of(tt, ret_type)
+		if call_ret_kind == .F16 && !llvm_f16_wrap {
+			// f16 is carried in RAX internally, but the ABI returns it in
+			// XMM0 like every other floating type.
+			movd_r32_xmm(e, .RAX, .XMM0)
+		}
 		if is_int_scalar_kind(call_ret_kind) {
 			emit_normalize_rax(e, call_ret_kind)
 		}
@@ -16918,6 +16924,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				if is_int_scalar_kind(ret_kind) {
 					emit_normalize_rax(e, ret_kind)
 				}
+				if ret_kind == .F16 {
+					// The ABI returns f16 in XMM0, while the internal
+					// expression convention keeps it in RAX.
+					movd_xmm_r32(e, .XMM0, .RAX)
+				}
 			}
 		} else {
 			emit_defers_above(p, 0)
@@ -17881,7 +17892,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 					emit_endian_mem_swap(&tmp_pb, ptype)
 					mov_m64_r64(&m.e, .RBP, disp, .RAX)
 				}
-			} else if pkind == .F32 {
+			} else if pkind == .F32 || pkind == .F16 {
 				movss_m32_xmm(&m.e, .RBP, disp, xmm)
 			} else {
 				movsd_m64_xmm(&m.e, .RBP, disp, xmm)
