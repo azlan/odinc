@@ -990,7 +990,7 @@ ra_pick_regs :: proc(fn: ^M_Function, cur: ^Ra_Seg, active: []int, segs: []Ra_Se
 // allocate_mir allocates every virtual register of `fn`: all-spilled in .Spill
 // mode, linear scan in .Linear mode. `outgoing` is the outgoing call-argument
 // area size; it is reserved at the bottom of the frame.
-allocate_mir :: proc(fn: ^M_Function, outgoing: int, mode: Regalloc_Mode = .Linear, verify := false) -> M_Alloc {
+allocate_mir :: proc(fn: ^M_Function, outgoing: int, mode: Regalloc_Mode = .Linear, verify := false, name: string = "") -> M_Alloc {
 	if mode == .Spill {
 		alloc := ra_allocate_spill(fn, outgoing)
 		if verify {
@@ -998,7 +998,7 @@ allocate_mir :: proc(fn: ^M_Function, outgoing: int, mode: Regalloc_Mode = .Line
 		}
 		return alloc
 	}
-	return ra_allocate_linear(fn, outgoing, verify)
+	return ra_allocate_linear(fn, outgoing, verify, name)
 }
 
 // ra_verify_or_panic runs the machine-level verifier and aborts on failure.
@@ -1119,7 +1119,7 @@ ra_remat_kind :: proc(fn: ^M_Function, v: int, def_inst: int) -> (Remat_Kind, i6
 }
 
 @(private)
-ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M_Alloc {
+ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name: string = "") -> M_Alloc {
 	alloc := M_Alloc{mode = .Linear}
 	nv := len(fn.vregs)
 	alloc.vregs = nv
@@ -1606,6 +1606,30 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
 		for s, i in segs {
 			fmt.eprintf("seg %d v%d [%d,%d) state=%v reg=%d reg2=%d slot=%d\n", i, s.vreg, s.start, s.end, s.state, s.loc.reg, s.loc.reg2, s.loc.slot)
+		}
+	}
+	if os.get_env("ODINC_SSA_DUMP_SEGS", context.temp_allocator) != "" {
+		filter := os.get_env("ODINC_SSA_DUMP_PROC", context.temp_allocator)
+		if filter == "" || contains_substring(name, filter) {
+			// Per MIR position: the covering segment of every vreg operand
+			// (state and location), the join point with the all-spilled dump.
+			for &inst, i in fn.insts {
+				ops := [3]M_Operand{inst.dst, inst.a, inst.b}
+				for op, oi in ops {
+					if op.kind != .VReg {
+						continue
+					}
+					v := int(op.id)
+					pos := 2 * i + (oi == 0 ? 1 : 0)
+					sg := ra_seg_seek(segs[:], seg_head[v], pos, oi == 0)
+					if sg < 0 {
+						fmt.eprintfln("pos %d op%d v%d word%d NO SEGMENT", i, oi, v, op.word)
+						continue
+					}
+					seg := segs[sg]
+					fmt.eprintfln("pos %d op%d v%d word%d seg[%d,%d) %v reg=%d reg2=%d slot=%d", i, oi, v, op.word, seg.start, seg.end, seg.state, seg.loc.reg, seg.loc.reg2, seg.loc.slot)
+				}
+			}
 		}
 	}
 	ra_rewrite(fn, &alloc)

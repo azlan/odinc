@@ -346,7 +346,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		// alone does not say which function failed.
 		fmt.eprintfln("ssa verify: %s", pd.name)
 	}
-	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc, m.ssa.verify_alloc)
+	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc, m.ssa.verify_alloc, pd.name)
 	defer m_alloc_destroy(&alloc)
 	if env := os.get_env("ODINC_SSA_DUMP_ALLOC", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
 		m_function_dump(&mir, fmt.aprintf("post-alloc %s", pd.name, allocator = context.temp_allocator))
