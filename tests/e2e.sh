@@ -9016,6 +9016,166 @@ main :: proc() {
 	}
 }'
 
+# Unused declarations in block bodies: the reference compiler always rejects a
+# block body (if/else/for/range) whose only statement is a value declaration,
+# one error per declared name. It is NOT a general unused-variable check: plain
+# blocks, switch cases, when/defer bodies and the procedure body itself are
+# exempt (the full check only exists behind the opt-in -vet flags, which odinc
+# does not implement). Names exactly "_" are exempt; "_x" is not.
+build_and_run unused_top_level_local_ok 0 'package main
+main :: proc() {
+	x := 4
+	x = 5
+}'
+
+build_and_run unused_if_second_stmt_ok 0 'package main
+main :: proc() {
+	if true {
+		x := 4
+		y := 5
+		_ = y
+	}
+}'
+
+build_and_run unused_range_var_ok 0 'package main
+main :: proc() {
+	arr := [2]int{1, 2}
+	for v in arr {
+	}
+}'
+
+build_and_run unused_for_var_ok 0 'package main
+main :: proc() {
+	for i := 0; i < 3; i += 1 {
+	}
+}'
+
+build_and_run unused_switch_case_decl_ok 0 'package main
+main :: proc() {
+	x := 1
+	switch x {
+	case 1:
+		y := 4
+	case:
+	}
+}'
+
+build_and_run unused_when_decl_ok 0 'package main
+main :: proc() {
+	when true {
+		x := 4
+	}
+}'
+
+build_and_run unused_defer_decl_ok 0 'package main
+main :: proc() {
+	defer {
+		x := 4
+	}
+}'
+
+build_and_run unused_underscore_assign_ok 0 'package main
+main :: proc() {
+	if true {
+		_ = 4
+	}
+}'
+
+build_and_run unused_param_ok 0 'package main
+f :: proc(a: int) {}
+main :: proc() {
+	f(1)
+}'
+
+build_and_run unused_nested_block_ok 0 'package main
+main :: proc() {
+	if true {
+		{
+			x := 4
+		}
+	}
+}'
+
+build_and_run unused_named_return_ok 0 'package main
+f :: proc() -> (r: int) {
+	return
+}
+main :: proc() {
+	_ = f()
+}'
+
+expect_reject unused_if_decl "declared but not used" 'package main
+main :: proc() {
+	if true {
+		x := 4
+	}
+}'
+
+expect_reject unused_else_decl "declared but not used" 'package main
+main :: proc() {
+	if false {
+	} else {
+		x := 4
+	}
+}'
+
+expect_reject unused_for_body_decl "declared but not used" 'package main
+main :: proc() {
+	for {
+		x := 4
+	}
+}'
+
+expect_reject unused_range_body_decl "declared but not used" 'package main
+main :: proc() {
+	arr := [2]int{1, 2}
+	for v in arr {
+		x := 4
+	}
+}'
+
+expect_reject unused_multi_decl "declared but not used" 'package main
+main :: proc() {
+	if true {
+		x, y := 1, 2
+	}
+}'
+
+expect_reject unused_decl_no_value "declared but not used" 'package main
+main :: proc() {
+	if true {
+		x: int
+	}
+}'
+
+expect_reject unused_underscore_prefix "declared but not used" 'package main
+main :: proc() {
+	if true {
+		_x := 4
+	}
+}'
+
+expect_reject unused_multi_decl_discard "declared but not used" 'package main
+main :: proc() {
+	if true {
+		x, _ := 1, 2
+	}
+}'
+
+expect_reject unused_const_decl "declared but not used" 'package main
+main :: proc() {
+	if true {
+		x :: 4
+	}
+}'
+
+expect_reject unused_typed_init "declared but not used" 'package main
+main :: proc() {
+	if true {
+		x: int = 4
+	}
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if "$ODIN_BIN" build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
