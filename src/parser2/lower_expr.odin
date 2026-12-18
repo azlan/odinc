@@ -553,7 +553,9 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 		}
 	}
 	args := make([dynamic]^ast.Expr, 0, len(n.list))
-	names := make([dynamic]string, 0, len(n.list))
+	// arg_names is only materialized once a named argument appears; sema
+	// treats a missing entry as "", so an all-unnamed call keeps it nil.
+	names: [dynamic]string
 	for a, ai in n.list {
 		if a == nil {
 			continue
@@ -563,6 +565,9 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 			name := ""
 			if a.a != nil {
 				name = a.a.text
+			}
+			if names == nil {
+				names = make([dynamic]string, len(args) - 1)
 			}
 			append(&names, name)
 			continue
@@ -580,7 +585,14 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 			continue
 		}
 		append(&args, lower_expr(l, a))
-		append(&names, "")
+		if names != nil {
+			append(&names, "")
+		}
+	}
+	if names != nil {
+		for len(names) < len(args) {
+			append(&names, "")
+		}
 	}
 	e.args = args[:]
 	e.arg_names = names[:]
