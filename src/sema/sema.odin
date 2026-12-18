@@ -33413,7 +33413,15 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.force_no_inline = apd.force_no_inline
 		cp.asm_body = apd.asm_body
 		for am in apd.asm_ins {
-			append_fast(&cp.asm_ins, checked.Asm_Map{name = am.name, reg = am.reg, pair = am.pair, is_scratch = am.is_scratch})
+			vtid: types.ID = types.INVALID
+			if am.view_type != nil {
+				scratch_vt: diag.List
+				if vt, vt_ok := resolve_type_expr(&program.types, am.view_type, &scratch_vt, "asm operand type"); vt_ok {
+					vtid = vt
+				}
+				diag.destroy(&scratch_vt)
+			}
+			append_fast(&cp.asm_ins, checked.Asm_Map{name = am.name, reg = am.reg, pair = am.pair, is_scratch = am.is_scratch, view_type = vtid})
 		}
 		for am in apd.asm_outs {
 			append_fast(&cp.asm_outs, checked.Asm_Map{name = am.name, reg = am.reg, pair = am.pair, is_scratch = am.is_scratch})

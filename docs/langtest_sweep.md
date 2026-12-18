@@ -15,7 +15,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | suite | classification | detail |
 | --- | --- | --- |
 | `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After the fixes below, 12 residual errors in 6 files plus 3 files that still do not build (table below); the remaining subset does not yet build end to end, so no pass count is quoted. |
-| `tests/issues` | **mixed** | 284 directories processed: 90 PASS, 73 PASS (both reject), 65 OUR_BUILD_FAIL, 40 ORACLE_FAIL (odinc accepts what the oracle rejects), 8 DIFF, 8 SKIP. Full table at the end (the table is the first sweep's snapshot; `test_issue_asm_named_register_clobbers`, `test_issue_asm_call_clobbers` and `test_issue_asm_keyword_mnemonic` are PASS now; `test_issue_7089`,
+| `tests/issues` | **mixed** | 284 directories processed: 92 PASS, 73 PASS (both reject), 65 OUR_BUILD_FAIL, 40 ORACLE_FAIL (odinc accepts what the oracle rejects), 6 DIFF, 8 SKIP. Full table at the end (the table is the first sweep's snapshot; `test_issue_asm_named_register_clobbers`, `test_issue_asm_call_clobbers` and `test_issue_asm_keyword_mnemonic` are PASS now; `test_issue_7089`,
 `test_issue_swizzle_multi_assign`, `test_issue_8152` and `test_issue_7889` too). |
 | `tests/parapoly` | **OUR_BUILD_FAIL** | 23 tests; 49 errors. Clusters: polymorphic parameter defaults (`pp_def_*`), `$T` inside anonymous struct/union parameter types used across nested type expressions, inference through `[dynamic]$E`, `[$N]$T` fixed-vs-enumerated array ambiguity, `#sparse` array arguments, `PP_Vec($T,$N)` specializations. |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -59,7 +59,14 @@ Fourth round:
 | 15 | `v.xy, v.zw = v.zw, v.xy` (`test_issue_swizzle_multi_assign`) | multi-assignment addressed a multi-lane swizzle target with `emit_lvalue_addr`, which has no single address for it; the address slots held stale values | keep the base address for multi-lane swizzle targets and scatter each lane from the result temp |
 | 16 | `bit_set[Key; [6]u64]` (`test_issue_8152`) | an explicit backing type was rounded to a machine word (16 bytes), the backing array type was dropped by parser2 (`bitset_underlying` is a name), and literals/loads/stores/`in` only handled <= 128 bits | keep the backing type's size/align, lower the backing as a type expression (`bitset_underlying_te`), and handle wide sets as aggregates: byte-indexed `in`, full literal init, aggregate load/store, in-place compound ops, `#reverse` iteration |
 | 17 | `c.zyx.x = 7` / `s[1].zyx.x = 7` (`test_issue_7889`) | chained swizzle lvalues were not composed; SOA swizzle stores were not scattered to columns | flatten chained swizzles to base + composed lanes, including the SOA column path for single- and multi-lane targets |
-| 18 | `switch text { case "0"..="9": }` with a cstring tag (`test_issue_7853`, partial) | range case bounds were compared as integers (pointer values) for cstring tags | lexicographic cstring/cstring16 range compare (`emit_cstring_cmp_to_rax`); 5 of 6 subtests pass, `string16` tag ranges remain |
+| 18 | `switch text { case "0"..="9": }` with a cstring tag (`test_issue_7853`) | range case bounds were compared as integers (pointer values) for cstring tags | lexicographic cstring/cstring16 range compare (`emit_cstring_cmp_to_rax`) |
+
+Fifth round:
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 19 | `switch s { case "0"..<"9": }` with a `string16` tag (`test_issue_7853`) | string range cases fell through to the integer compare; the bound expression was also evaluated after the tag pointer was loaded into R9, so it could be clobbered | `emit_string_cmp_to_rax` (header lexicographic compare, u16 units for string16) and spill the bound to a temp before loading the tag and bound comparison operands |
+| 20 | `[ab: u8 = a]` width view in an asm template (`test_issue_asm_written_inputs`) | the view's declared type was dropped by the parser, so the view inherited the aliased operand's 64-bit width and `add ab, 1` encoded as a 64-bit add | carry the view/scratch type through `Asm_Map.view_type` into the checked procedure and take the binding width from it |
 
 Also fixed in the merge harness (`tools/mk_official_test.py`, commit `a455ef8`):
 proper `#+build` boolean evaluation for linux/amd64, attribute-aware top-level

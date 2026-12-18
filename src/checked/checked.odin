@@ -133,6 +133,8 @@ Asm_Map :: struct {
 	reg: string,
 	pair: string,
 	is_scratch: bool,
+	// Resolved declared type of a scratch or register view, or INVALID.
+	view_type: types.ID,
 }
 
 Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In_Out_By_Ptr }

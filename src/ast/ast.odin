@@ -403,6 +403,8 @@ Asm_Map :: struct {
 	// Scratch operand declared as `name: Type`: assigned a register but
 	// neither loaded from a parameter nor stored to a result.
 	is_scratch: bool,
+	// Declared type of a scratch or register view (`[sd: u32 = s]`).
+	view_type: ^Type_Expr,
 }
 
 Foreign_Lib :: struct {

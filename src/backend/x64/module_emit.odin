@@ -4855,6 +4855,51 @@ emit_cstring_match_from_temp :: proc(p: ^Proc_Builder, tag_disp: i32, target: in
 	bind_label(p, no_match)
 }
 
+// Compare two string headers lexicographically and leave -1/0/1 in RAX.
+// Inputs: R9 = left data, RCX = left length, R8 = right data, RDX = right
+// length. is_u16 selects two-byte code units (string16).
+@(private)
+emit_string_cmp_to_rax :: proc(p: ^Proc_Builder, is_u16: bool) {
+	e := &p.m.e
+	step: u32 = 2 if is_u16 else 1
+	less := new_label(p)
+	greater := new_label(p)
+	end := new_label(p)
+	loop := new_label(p)
+	left_end := new_label(p)
+	bind_label(p, loop)
+	test_r64_r64(e, .RCX, .RCX)
+	emit_jcc(p, .E, left_end)
+	test_r64_r64(e, .RDX, .RDX)
+	emit_jcc(p, .E, greater)
+	if is_u16 {
+		movzx_r64_m16(e, .RAX, .R9, 0)
+		movzx_r64_m16(e, .R11, .R8, 0)
+	} else {
+		movzx_r32_m8(e, .RAX, .R9, 0)
+		movzx_r32_m8(e, .R11, .R8, 0)
+	}
+	cmp_r64_r64(e, .RAX, .R11)
+	emit_jcc(p, .B, less)
+	emit_jcc(p, .A, greater)
+	add_r64_imm32(e, .R9, step)
+	add_r64_imm32(e, .R8, step)
+	sub_r64_imm32(e, .RCX, 1)
+	sub_r64_imm32(e, .RDX, 1)
+	emit_jmp(p, loop)
+	bind_label(p, left_end)
+	test_r64_r64(e, .RDX, .RDX)
+	emit_jcc(p, .NE, less)
+	xor_r32_r32(e, .RAX, .RAX)
+	emit_jmp(p, end)
+	bind_label(p, less)
+	mov_r64_imm64(e, .RAX, 0xFFFF_FFFF_FFFF_FFFF)
+	emit_jmp(p, end)
+	bind_label(p, greater)
+	mov_r32_imm32(e, .RAX, 1)
+	bind_label(p, end)
+}
+
 // Compare the NUL-terminated strings at R9 and R8 lexicographically and leave
 // -1/0/1 in RAX. is_u16 selects two-byte units (cstring16).
 @(private)
@@ -16914,23 +16959,61 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						continue
 					}
 					if value.kind == .Range_Expr {
+						if tag_kind == .String {
+							// String/string16 bounds compare lexicographically.
+							is_u16_sr := types.info_of(&p.m.program.types, tag.type).string_encoding == 1
+							hi_label_sr := new_label(p)
+							next_label_sr := new_label(p)
+							bound_sr_off := alloc_temp(p, 8)
+							emit_expr(p, value.left)
+							mov_m64_r64(e, .RBP, -i32(bound_sr_off), .RAX)
+							mov_r64_m64(e, .R9, .RBP, tag_disp)
+							mov_r64_m64(e, .RCX, .RBP, tag_disp + 8)
+							mov_r64_m64(e, .R8, .RBP, -i32(bound_sr_off))
+							mov_r64_m64(e, .RDX, .R8, 8)
+							mov_r64_m64(e, .R8, .R8, 0)
+							emit_string_cmp_to_rax(p, is_u16_sr)
+							cmp_r64_imm32(e, .RAX, 0)
+							emit_jcc(p, .GE, hi_label_sr)
+							emit_jmp(p, next_label_sr)
+							bind_label(p, hi_label_sr)
+							emit_expr(p, value.right)
+							mov_m64_r64(e, .RBP, -i32(bound_sr_off), .RAX)
+							mov_r64_m64(e, .R9, .RBP, tag_disp)
+							mov_r64_m64(e, .RCX, .RBP, tag_disp + 8)
+							mov_r64_m64(e, .R8, .RBP, -i32(bound_sr_off))
+							mov_r64_m64(e, .RDX, .R8, 8)
+							mov_r64_m64(e, .R8, .R8, 0)
+							emit_string_cmp_to_rax(p, is_u16_sr)
+							cmp_r64_imm32(e, .RAX, 0)
+							if value.or_index == 1 {
+								emit_jcc(p, .LE, body_labels[i])
+							} else {
+								emit_jcc(p, .L, body_labels[i])
+							}
+							bind_label(p, next_label_sr)
+							continue
+						}
 						if tag_kind == .CString {
 							// cstring/cstring16 bounds compare lexicographically,
 							// not by pointer value.
 							is_u16_r := types.info_of(&p.m.program.types, tag.type).string_encoding == 1
 							hi_label_r := new_label(p)
 							next_label_r := new_label(p)
-							mov_r64_m64(e, .R9, .RBP, tag_disp)
+							bound_r_off := alloc_temp(p, 8)
 							emit_expr(p, value.left)
-							mov_r64_r64(e, .R8, .RAX)
+							mov_m64_r64(e, .RBP, -i32(bound_r_off), .RAX)
+							mov_r64_m64(e, .R9, .RBP, tag_disp)
+							mov_r64_m64(e, .R8, .RBP, -i32(bound_r_off))
 							emit_cstring_cmp_to_rax(p, is_u16_r)
 							cmp_r64_imm32(e, .RAX, 0)
 							emit_jcc(p, .GE, hi_label_r)
 							emit_jmp(p, next_label_r)
 							bind_label(p, hi_label_r)
-							mov_r64_m64(e, .R9, .RBP, tag_disp)
 							emit_expr(p, value.right)
-							mov_r64_r64(e, .R8, .RAX)
+							mov_m64_r64(e, .RBP, -i32(bound_r_off), .RAX)
+							mov_r64_m64(e, .R9, .RBP, tag_disp)
+							mov_r64_m64(e, .R8, .RBP, -i32(bound_r_off))
 							emit_cstring_cmp_to_rax(p, is_u16_r)
 							cmp_r64_imm32(e, .RAX, 0)
 							if value.or_index == 1 {

@@ -351,7 +351,7 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 			no += 1
 		} else if spec.c != nil {
 			// Scratch declaration or register view: `[s: u64]`, `[sd: u32 = s]`.
-			ins[ni] = ast.Asm_Map{name = sname, reg = reg, is_scratch = true}
+			ins[ni] = ast.Asm_Map{name = sname, reg = reg, is_scratch = true, view_type = lower_type(l, spec.c)}
 			ni += 1
 		} else if reg != "" {
 			is_result := false

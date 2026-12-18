@@ -5765,6 +5765,38 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run string16_tag_range_switch 42 'package main
+s16 :: proc(text: string16) -> bool {
+	switch text {
+	case "0"..<"9":
+		return true
+	}
+	return false
+}
+c16 :: proc(text: cstring16) -> bool {
+	switch text {
+	case cstring16("0")..<cstring16("9"):
+		return true
+	}
+	return false
+}
+main :: proc() -> int {
+	if !s16("3") { return 1 }
+	if s16("9") { return 2 }
+	if s16("a") { return 3 }
+	if !c16("3") { return 4 }
+	if c16("9") { return 5 }
+	return 42
+}'
+
+build_and_run asm_width_view_operand 42 'package main
+bump_view :: asm(a: u64) -> (r: u64) [ab: u8 = a] { add ab, 1; mov r, a }
+main :: proc() -> int {
+	if bump_view(0x1ff) != 0x100 { return 1 }
+	if bump_view(0xff) != 0 { return 2 }
+	return 42
+}'
+
 build_and_run fixed_cap_dynamic_of_union 42 'package main
 A0 :: [dynamic; 8]int
 A1 :: union { A0 }

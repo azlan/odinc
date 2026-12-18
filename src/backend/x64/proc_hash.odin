@@ -190,6 +190,7 @@ hs_asm_maps :: proc(h: ^Hasher, maps: []checked.Asm_Map) {
 		hs_str(h, m.reg)
 		hs_str(h, m.pair)
 		hs_bool(h, m.is_scratch)
+		hs_u64(h, u64(m.view_type))
 	}
 }
 

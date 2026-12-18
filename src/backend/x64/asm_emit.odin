@@ -1806,7 +1806,11 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 			continue
 		}
 		r := asm_pick_free(used, .RCX, pool[:])
-		asm_set_binding(&s, Asm_Binding{name = m.name, reg = r, width = 8, is_scratch = true})
+		w := u8(8)
+		if m.view_type != types.INVALID {
+			w = asm_local_width(s.tt, m.view_type)
+		}
+		asm_set_binding(&s, Asm_Binding{name = m.name, reg = r, width = w, is_scratch = true})
 	}
 	// Register views alias another operand's register. Resolve to a fixed point
 	// so views may be declared before their target.
@@ -1820,9 +1824,16 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 				continue
 			}
 			if b, ok := asm_find_binding(&s, m.reg); ok {
-				append(&s.bindings, Asm_Binding{name = m.name, reg = b.reg, width = b.width, is_xmm = b.is_xmm, xmm = b.xmm})
+				w := b.width
+				if m.view_type != types.INVALID {
+					w = asm_local_width(s.tt, m.view_type)
+				}
+				append(&s.bindings, Asm_Binding{name = m.name, reg = b.reg, width = w, is_xmm = b.is_xmm, xmm = b.xmm})
 				progress = true
 			} else if r, w, ok := asm_gpr_from_name(m.reg); ok {
+				if m.view_type != types.INVALID {
+					w = asm_local_width(s.tt, m.view_type)
+				}
 				append(&s.bindings, Asm_Binding{name = m.name, reg = r, width = w})
 				progress = true
 			}
