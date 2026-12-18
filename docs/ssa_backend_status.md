@@ -596,8 +596,10 @@ Evidence:
   fixed).
 - **Instructions**: fib30 95.59M, pressure_loop 210.0M, call_heavy 180.0M,
   pressure_straight 160 (all unchanged by this round's work).
-- **Suites**: see M8.25; the code is unchanged by this round apart from the
-  documented investigation.
+- **Suites**: full default suite: all 11 unit packages green (including the
+  LLVM backend tests, adapted to the context-carrying IR), e2e 707 passed, 1
+  failed - the load-flaky bst timing gate (256 ms under the parallel load).
+  Fuzz 300/0.
 
 ### M8.25 evidence
 
