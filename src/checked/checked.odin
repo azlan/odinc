@@ -103,6 +103,8 @@ Stmt :: struct {
 
 Local :: struct {
 	is_ref: bool,
+	// `#by_ptr` parameter: the ABI type is a pointer to the declared type.
+	by_ptr: bool,
 	is_static: bool,
 	// SOA for-ref loop variable (copy-in with scatter-back): address-of
 	// builds an SOA pointer from the base container and index locals.

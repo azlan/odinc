@@ -527,6 +527,7 @@ lower_field_params :: proc(l: ^Lower, fields: []^Node, signature := false) -> []
 				is_subtype = .Subtype in f.flags,
 				variadic = variadic,
 				any_int = .Any_Int in f.flags,
+				by_ptr = .By_Ptr in f.flags,
 			}
 			append(&params, param)
 			continue
@@ -564,6 +565,7 @@ lower_field_params :: proc(l: ^Lower, fields: []^Node, signature := false) -> []
 				is_subtype = .Subtype in f.flags,
 				variadic = variadic,
 				any_int = .Any_Int in f.flags,
+				by_ptr = .By_Ptr in f.flags,
 			}
 			if name_node.kind == .Poly_Type {
 				inner := name_node.a

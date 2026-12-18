@@ -9912,6 +9912,24 @@ build_and_run foreign_import_no_alias 0 'package main
 foreign import "system:m"
 main :: proc() -> int { return 0 }'
 
+# `#by_ptr` parameters pass a pointer over the ABI but accept the value too
+# (the compiler takes its address). Used by vendor:cgltf/glfw bindings.
+build_and_run by_ptr_param_accepts_value_and_pointer 42 'package main
+foreign import libc "system:c"
+foreign libc {
+	time :: proc(#by_ptr t: i64) -> i64 ---
+}
+main :: proc() -> int {
+	x: i64
+	r := time(&x)
+	if r <= 0 { return 1 }
+	if x != r { return 2 }
+	y := i64(0)
+	r2 := time(y)
+	if r2 <= 0 { return 3 }
+	return 42
+}'
+
 build_and_run asm_local_proc 42 'package main
 main :: proc() -> int {
 	big :: asm() -> (r: u64) { mov r, 42; }

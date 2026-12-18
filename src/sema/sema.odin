@@ -10210,11 +10210,17 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			cp.variadic_index = len(cp.locals)
 			pt = types.add_slice(tt, pt)
 		}
+		by_ptr := param.by_ptr && !param.variadic && pt != types.INVALID && pt != types.VOID
+		if by_ptr {
+			// `#by_ptr` passes a pointer to the value over the ABI; the
+			// parameter name is exposed as that pointer.
+			pt = types.add_pointer(tt, pt)
+		}
 		local_name := param.name
 		if is_dollar_param {
 			local_name = param.name[1:]
 		}
-		append_fast(&cp.locals, checked.Local{name = local_name, type = pt, pos = param.name_pos, any_int = param.any_int})
+		append_fast(&cp.locals, checked.Local{name = local_name, type = pt, pos = param.name_pos, any_int = param.any_int, by_ptr = by_ptr})
 	}
 	cp.param_count = len(cp.locals)
 	if len(decl.returns) > 0 {
@@ -27258,6 +27264,22 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 			}
 			if ti < param_count {
 				param_type := callee.locals[ti].type
+				if callee.locals[ti].by_ptr && checked_arg.type != param_type &&
+				   checked_arg.type == types.elem_of(&c.program.types, param_type) {
+					// `#by_ptr` also accepts the value itself: pass its
+					// address. The backend needs a real lvalue for that.
+					addr_kind_ok := checked_arg.kind == .Local || checked_arg.kind == .Global || checked_arg.kind == .Field || checked_arg.kind == .Index || checked_arg.kind == .Deref
+					if !addr_kind_ok {
+						diag.add(c.diags, arg.pos, "argument %d to '%s' must be addressable for a '#by_ptr' parameter", ai + 1, e.name)
+						return nil
+					}
+					addr_bp := new_expr(c)
+					addr_bp.kind = .Address_Of
+					addr_bp.pos = arg.pos
+					addr_bp.left = checked_arg
+					addr_bp.type = param_type
+					checked_arg = addr_bp
+				}
 				if !coerce_expr(c, checked_arg, param_type) {
 					if (callee.locals[ti].any_int && types.is_integer(&c.program.types, checked_arg.type) && types.is_integer(&c.program.types, param_type)) || (callee.is_foreign && ((types.is_integer(&c.program.types, checked_arg.type) && types.is_integer(&c.program.types, param_type)) || (types.is_float(&c.program.types, checked_arg.type) && types.is_float(&c.program.types, param_type)) || (types.is_integer(&c.program.types, checked_arg.type) && types.is_float(&c.program.types, param_type)) || (types.is_float(&c.program.types, checked_arg.type) && types.is_integer(&c.program.types, param_type)))) {
 						saved_ai := checked_arg^
@@ -33091,7 +33113,11 @@ types.add_alias(&program.types, cd.name, tid)
 				cp.variadic_index = len(cp.locals)
 				ptype = types.add_slice(&program.types, ptype)
 			}
-			append_fast(&cp.locals, checked.Local{name = param.name, type = ptype, pos = param.name_pos, any_int = param.any_int})
+			by_ptr_reg := param.by_ptr && !param.variadic && ptype != types.INVALID && ptype != types.VOID
+			if by_ptr_reg {
+				ptype = types.add_pointer(&program.types, ptype)
+			}
+			append_fast(&cp.locals, checked.Local{name = param.name, type = ptype, pos = param.name_pos, any_int = param.any_int, by_ptr = by_ptr_reg})
 		}
 		cp.param_count = len(cp.locals)
 

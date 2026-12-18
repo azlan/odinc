@@ -235,6 +235,7 @@ proc_content_hash :: proc(p: ^checked.Procedure) -> Proc_Hash {
 	hs_u64(&h, u64(len(p.locals)))
 	for l in p.locals {
 		hs_bool(&h, l.is_ref)
+		hs_bool(&h, l.by_ptr)
 		hs_bool(&h, l.is_static)
 		hs_bool(&h, l.is_soa_for_ref)
 		hs_int(&h, l.soa_for_base)

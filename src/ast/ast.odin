@@ -168,6 +168,8 @@ Param :: struct {
 	is_subtype: bool,
 	variadic: bool,
 	any_int: bool,
+	// `#by_ptr`: the type is T but the ABI passes a pointer to it.
+	by_ptr: bool,
 }
 
 // Privacy of a file-scope declaration, from a `#+private...` file tag or an
