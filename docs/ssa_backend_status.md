@@ -583,8 +583,12 @@ Evidence:
 - **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664.
 - **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
   call_heavy 180.0M, pressure_straight 160).
-- **Suites**: full default suite on the final tree; `src/ir` 32/32 with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
+- **Suites**: full default suite: unit packages green, e2e 723 passed, 1
+  failed - the load-flaky bst timing gate (163 ms just over the gate under
+  the parallel load); `src/ir` 32/32 with `ODINC_SSA_VERIFY=1`/
+  `ODINC_IR_VERIFY=1`. The export-data differential step fails against the
+  moved Odin checkout (`core:encoding/hex` mismatch, `core:fmt` interface
+  check) - flagged for the parent, unrelated to the SSA backend.
 
 ### M8.30 evidence
 
@@ -616,8 +620,12 @@ Evidence:
 - **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664.
 - **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
   call_heavy 180.0M, pressure_straight 160).
-- **Suites**: full default suite on the final tree; `src/ir` 32/32 with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
+- **Suites**: full default suite: unit packages green, e2e 723 passed, 1
+  failed - the load-flaky bst timing gate (163 ms just over the gate under
+  the parallel load); `src/ir` 32/32 with `ODINC_SSA_VERIFY=1`/
+  `ODINC_IR_VERIFY=1`. The export-data differential step fails against the
+  moved Odin checkout (`core:encoding/hex` mismatch, `core:fmt` interface
+  check) - flagged for the parent, unrelated to the SSA backend.
 
 ### M8.29 evidence
 
