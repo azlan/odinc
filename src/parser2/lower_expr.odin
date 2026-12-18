@@ -638,6 +638,15 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args_in: []^Node) -
 		return nil
 	case "load":
 		return lower_load_directive(l, args)
+	case "run":
+		if len(args) == 1 {
+			inner := lower_expr(l, args[0])
+			if inner != nil {
+				inner.is_run = true
+			}
+			return inner
+		}
+		return nil
 	case "hash":
 		e := new_expr_node(l)
 		e.pos = callee.begin

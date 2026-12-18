@@ -81,6 +81,9 @@ Expr :: struct {
 	key_exprs: []^Expr,
 	arg_names: []string,
 	arrow_call: bool,
+	// `#run f(...)`: the marked expression is executed at compile time and
+	// replaced by its constant result.
+	is_run: bool,
 	call_loc: ^Call_Loc,
 }
 

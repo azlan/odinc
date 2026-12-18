@@ -9111,6 +9111,34 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 
 	case .Hash:
 		start_tok := peek(p)
+		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)^) == "run" {
+			skip(p)
+			skip(p)
+			inner: ^ast.Expr
+			inner_ok: bool
+			if peek_kind(p) == .LParen {
+				skip(p)
+				inner, inner_ok = parse_expr_nested(p, file)
+				if !inner_ok {
+					return nil, false
+				}
+				if close_ok := expect_ok(p, .RParen); !close_ok {
+					ast.destroy_expr(inner)
+					return nil, false
+				}
+			} else {
+				inner, inner_ok = parse_unary(p, file)
+				if !inner_ok {
+					return nil, false
+				}
+			}
+			if inner == nil {
+				fail(p, start_tok^, "expected an expression after '#run'")
+				return nil, false
+			}
+			inner.is_run = true
+			return inner, true
+		}
 		if peek_next_kind(p) == .Ident && text_of(file, peek_next(p)^) == "hash" {
 			skip(p)
 			skip(p)

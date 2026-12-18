@@ -65,6 +65,38 @@ main :: proc() -> int {
 }
 
 @(test)
+test_parse_run_directive :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+X :: #run f(1)
+Y :: #run(f(2))
+Z :: #run f(3) + 4
+main :: proc() {}
+`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	testing.expect_value(t, len(diags.items), 0)
+	testing.expect_value(t, len(f.consts), 3)
+	// `#run f(1)`: the call itself carries the marker.
+	testing.expect_value(t, f.consts[0].expr.kind, ast.Expr_Kind.Call)
+	testing.expect(t, f.consts[0].expr.is_run)
+	// `#run(f(2))`: parentheses only group; the call is still marked.
+	testing.expect_value(t, f.consts[1].expr.kind, ast.Expr_Kind.Call)
+	testing.expect(t, f.consts[1].expr.is_run)
+	// `#run` binds to the primary expression, not the whole `+ 4`.
+	testing.expect_value(t, f.consts[2].expr.kind, ast.Expr_Kind.Binary)
+	testing.expect(t, !f.consts[2].expr.is_run)
+	testing.expect(t, f.consts[2].expr.left.is_run)
+}
+
+@(test)
 test_parse_float_literals :: proc(t: ^testing.T) {
 	file: source.File
 	defer source.file_destroy(&file)
