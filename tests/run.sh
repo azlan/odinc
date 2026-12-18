@@ -187,6 +187,58 @@ EOF4
 		exit 1
 	fi
 	echo "interface cache: ok"
+
+	echo "== package emission cache =="
+	EMIT_SEED="$CACHE_TMP/emit-seed"
+	cat > "$CACHE_TMP/emit_main.odin" <<'EOF5'
+package main
+
+import "core:encoding/hex"
+
+main :: proc() -> int {
+	b, _ := hex.decode_sequence("41")
+	return int(b)
+}
+EOF5
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EMIT_SEED" ODINC_PKG_EMIT_CACHE=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_seed_bin"
+	if ! find "$EMIT_SEED/pkgobj" -name '*.bin' 2>/dev/null | grep -q .; then
+		echo "package emission cache: store is empty" >&2
+		exit 1
+	fi
+	# A text-only edit keeps the program shape. Build the edited program
+	# normally (fresh dir) and with the store seeded into a fresh dir: the
+	# second build must replay package procedures and produce the same bytes.
+	sed -i 's/return int(b\[0\])/return int(b) + 1/' "$CACHE_TMP/emit_main.odin"
+	mkdir -p "$CACHE_TMP/emit-on" "$CACHE_TMP/emit-off"
+	cp -r "$EMIT_SEED/pkgobj" "$CACHE_TMP/emit-on/"
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-off" \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_off"
+	replay_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-on" ODINC_PKG_EMIT_CACHE=1 ODINC_PKG_EMIT_DEBUG=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_on" 2>&1)"
+	if ! grep -qE '[1-9][0-9]* proc\(s\) replayed' <<<"$replay_out"; then
+		echo "package emission cache: nothing replayed: $replay_out" >&2
+		exit 1
+	fi
+	if ! cmp -s "$CACHE_TMP/emit_off" "$CACHE_TMP/emit_on"; then
+		echo "package emission cache: replayed output differs from a normal build" >&2
+		exit 1
+	fi
+	# A corrupt entry must be rejected, fall back to the emitter and still match.
+	mkdir -p "$CACHE_TMP/emit-bad"
+	cp -r "$EMIT_SEED/pkgobj" "$CACHE_TMP/emit-bad/"
+	for f in "$CACHE_TMP/emit-bad/pkgobj"/*.bin; do
+		printf 'corrupt' > "$f"
+		break
+	done
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-bad" ODINC_PKG_EMIT_CACHE=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_corrupt"
+	if ! cmp -s "$CACHE_TMP/emit_off" "$CACHE_TMP/emit_corrupt"; then
+		echo "package emission cache: corrupt entry changed the output" >&2
+		exit 1
+	fi
+	echo "package emission cache: ok"
 fi
+
 rm -rf "$CACHE_TMP"
 echo "cache: ok"
