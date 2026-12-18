@@ -10,6 +10,17 @@ import "../ast"
 
 // foreign_lib_dir returns the declaring file's directory, owned through
 // p.owned_bytes so it lives as long as the AST (relative library paths).
+// foreign_link_name joins a block's `link_prefix` with the entity name into
+// bytes owned by the AST (p.owned_bytes), like every other parser string.
+@(private)
+foreign_link_name :: proc(p: ^Parser, prefix, name: string) -> string {
+	buf := make([]u8, len(prefix) + len(name))
+	copy(buf, prefix)
+	copy(buf[len(prefix):], name)
+	append_fast(&p.owned_bytes, buf)
+	return string(buf)
+}
+
 @(private)
 foreign_lib_dir :: proc(p: ^Parser, file: ^source.File) -> string {
 	i := strings.last_index_byte(file.path, '/')
@@ -105,6 +116,10 @@ Parser :: struct {
 	pending_optional_ok: bool,
 	pending_no_bounds_check: bool,
 	pending_link_name: string,
+	// `@(link_prefix="...")` on a foreign block: prepended to every foreign
+	// entity name in the block that has no explicit link_name.
+	pending_link_prefix: string,
+	cur_foreign_link_prefix: string,
 	pending_deferred_kind: ast.Deferred_Proc_Kind,
 	pending_deferred_name: string,
 	cur_proc_name: string,
@@ -244,6 +259,12 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 				}
 			case 11:
 				if tkname == "deferred_in" { dk = .In }
+				if tkname == "link_prefix" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
+					raw_lp := text_of(file, peek_next(p)^)
+					if len(raw_lp) >= 2 {
+						p.pending_link_prefix = raw_lp[1:len(raw_lp)-1]
+					}
+				}
 			case 12:
 				if tkname == "thread_local" {
 					p.pending_is_thread_local = true
@@ -2915,12 +2936,16 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			}
 			saved_fla := p.cur_foreign_lib_alias
 			p.cur_foreign_lib_alias = text_of(file, kind_tok)
+			saved_flp := p.cur_foreign_link_prefix
+			p.cur_foreign_link_prefix = p.pending_link_prefix
+			p.pending_link_prefix = ""
 			for peek_kind(&p) != .RBrace && peek_kind(&p) != .EOF {
 				handled, entry_ok := parse_one_foreign_entry(&p, file, &procs, &globals)
 				if !entry_ok || !handled {
 					break
 				}
 			}
+			p.cur_foreign_link_prefix = saved_flp
 			p.cur_foreign_lib_alias = saved_fla
 			if p.failed {
 				break
@@ -4227,6 +4252,11 @@ parse_foreign_var :: proc(p: ^Parser, file: ^source.File, gd: ^ast.Global_Decl) 
 	gd.name = text_of(file, name_tok)
 	gd.is_foreign = true
 	gd.foreign_link_name = p.pending_link_name if p.pending_link_name != "" else gd.name
+	prefix_fv := p.pending_link_prefix if p.pending_link_prefix != "" else p.cur_foreign_link_prefix
+	if p.pending_link_name == "" && prefix_fv != "" {
+		gd.foreign_link_name = foreign_link_name(p, prefix_fv, gd.name)
+	}
+	p.pending_link_prefix = ""
 	gd.foreign_lib_alias = p.cur_foreign_lib_alias
 	p.pending_link_name = ""
 	gd.name_pos = int(name_tok.pos)
@@ -5833,7 +5863,7 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	pd.is_builtin_wrapper = p.pending_is_builtin
 	p.pending_is_builtin = false
 	p.pending_privacy_explicit = false
-	pd.foreign_link_name = p.pending_link_name
+	link_name := p.pending_link_name
 	p.pending_link_name = ""
 	pd.is_test = p.pending_is_test && !is_foreign
 	p.pending_is_test = false
@@ -5850,6 +5880,15 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 	defer p.cur_proc_name = prev_proc_name
 	name_tok := advance(p)
 	pd.name = text_of(file, name_tok)
+	if is_foreign {
+		prefix := p.pending_link_prefix if p.pending_link_prefix != "" else p.cur_foreign_link_prefix
+		if link_name != "" {
+			pd.foreign_link_name = link_name
+		} else if prefix != "" {
+			pd.foreign_link_name = foreign_link_name(p, prefix, pd.name)
+		}
+	}
+	p.pending_link_prefix = ""
 	pd.name_pos = int(name_tok.pos)
 	pd.pos = int(name_tok.pos)
 	pd.deferred_kind = p.pending_deferred_kind

@@ -29,7 +29,14 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 	}
 	if is_decl {
 		pd.privacy = take_private(l)
+		prefix_pd := l.pending_link_prefix if l.pending_link_prefix != "" else l.foreign_link_prefix
+		// Keep the name empty when nothing was declared: the backend falls back
+		// to the procedure name, and the incremental skeleton hash compares
+		// this field against the production parser's AST.
 		pd.foreign_link_name = l.pending_link_name
+		if pd.foreign_link_name == "" && prefix_pd != "" {
+			pd.foreign_link_name = foreign_link_name_with_prefix(l, "", prefix_pd, name)
+		}
 		l.pending_link_name = ""
 		pd.is_test = l.pending_is_test
 		pd.is_init = l.pending_is_init

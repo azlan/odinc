@@ -76,9 +76,14 @@ Lower :: struct {
 	pending_is_thread_local:   bool,
 	pending_is_builtin:        bool,
 	pending_link_name:         string,
+	// `@(link_prefix="...")` on a foreign block: prepended to every foreign
+	// entity name in the block that has no explicit link_name.
+	pending_link_prefix:       string,
 	pending_deferred_kind:     ast.Deferred_Proc_Kind,
 	pending_deferred_name:     string,
 	foreign_alias:             string,
+	// `@(link_prefix=...)` captured at the current foreign block's start.
+	foreign_link_prefix:       string,
 	cur_proc_name:             string,
 	// Current `when` branch tag recorded on hoisted nested constants,
 	// mirroring the production parser's cur_when_cond/cur_when_neg.
@@ -633,6 +638,16 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 						l.pending_link_name = string(bytes)
 					}
 				}
+			case "link_prefix":
+				lit := value
+				if lit != nil && lit.kind == .Binary_Expr {
+					lit = lit.a
+				}
+				if lit != nil && lit.kind == .Basic_Lit {
+					if bytes, ok := decode_raw_string(l, lit.text); ok {
+						l.pending_link_prefix = string(bytes)
+					}
+				}
 			case "deferred_in", "deferred_out", "deferred_in_out", "deferred_in_by_ptr", "deferred_out_by_ptr", "deferred_in_out_by_ptr":
 				dk: ast.Deferred_Proc_Kind = .None
 				switch name {
@@ -690,6 +705,7 @@ reset_pending :: proc(l: ^Lower) {
 	l.pending_is_thread_local = false
 	l.pending_is_builtin = false
 	l.pending_link_name = ""
+	l.pending_link_prefix = ""
 	l.pending_deferred_kind = .None
 	l.pending_deferred_name = ""
 }
@@ -762,6 +778,16 @@ lower_foreign_block :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 	}
 	saved := l.foreign_alias
 	l.foreign_alias = alias
+	// Block-level attributes (`link_prefix`, `default_calling_convention`, ...)
+	// apply to every entry of the block.
+	saved_prefix := l.foreign_link_prefix
+	if attrs_fb := node_attributes(l.p2, n); len(attrs_fb) > 0 {
+		process_attributes(l, attrs_fb)
+	}
+	if l.pending_link_prefix != "" {
+		l.foreign_link_prefix = l.pending_link_prefix
+		l.pending_link_prefix = ""
+	}
 	if n.b != nil && n.b.kind == .Block_Stmt {
 		for entry in n.b.list {
 			if entry == nil {
@@ -776,6 +802,7 @@ lower_foreign_block :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 			}
 		}
 	}
+	l.foreign_link_prefix = saved_prefix
 	l.foreign_alias = saved
 }
 
@@ -808,6 +835,23 @@ walk_foreign_when :: proc(l: ^Lower, n: ^Node, ctx: File_When, procs: ^[dynamic]
 	}
 }
 
+// foreign_link_name_with_prefix builds the linker symbol for a foreign entity:
+// an explicit `@(link_name)` wins, otherwise the block's `@(link_prefix)` is
+// prepended. The bytes are owned by the lowered AST (l.owned_bytes).
+foreign_link_name_with_prefix :: proc(l: ^Lower, link_name, prefix, name: string) -> string {
+	if link_name != "" {
+		return link_name
+	}
+	if prefix == "" {
+		return name
+	}
+	buf := make([]u8, len(prefix) + len(name))
+	copy(buf, prefix)
+	copy(buf[len(prefix):], name)
+	append(&l.owned_bytes, buf)
+	return string(buf)
+}
+
 lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, globals: ^[dynamic]ast.Global_Decl) {
 	if attrs := node_attributes(l.p2, n); len(attrs) > 0 {
 		process_attributes(l, attrs)
@@ -829,7 +873,8 @@ lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, glob
 			foreign_lib_alias = l.foreign_alias,
 			privacy = take_private(l),
 		}
-		gd.foreign_link_name = l.pending_link_name if l.pending_link_name != "" else name
+		prefix_gd := l.pending_link_prefix if l.pending_link_prefix != "" else l.foreign_link_prefix
+		gd.foreign_link_name = foreign_link_name_with_prefix(l, l.pending_link_name, prefix_gd, name)
 		if len(n.list2) > 0 {
 			gd.expr = lower_expr_heaproot(l, n.list2[0])
 		}
