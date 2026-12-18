@@ -201,6 +201,20 @@ SINGLE_CHAR_KIND: [256]Token_Kind = {
 	'^' = .Token_Pointer,
 }
 
+// DISPATCH_CLASS maps the first byte of a token to what the main loop does:
+// a token kind to emit directly (single-character tokens), or one of the
+// markers below. ASCII only: NUL and bytes >= 0x80 are handled separately.
+@(private)
+DISPATCH_IDENT :: 255
+@(private)
+DISPATCH_NUMBER :: 254
+@(private)
+DISPATCH_SWITCH :: 253
+@(private)
+DISPATCH_CLASS: [256]u8
+@(private)
+DISPATCH_CLASS_PTR: [^]u8
+
 is_between :: #force_inline proc(x: Token_Kind, lo: Token_Kind, hi: Token_Kind) -> bool {
 	return u8(x) > u8(lo) && u8(x) < u8(hi)
 }
@@ -911,8 +925,6 @@ ASCII_IDENT_CONTINUE2_PTR: [^]u8
 ASCII_IDENT_START_PTR: [^]u8
 @(private)
 WS_CLASS_PTR: [^]u8
-@(private)
-SINGLE_CHAR_KIND_PTR: [^]Token_Kind
 
 // init_semicolon_table fills SEMICOLON_AFTER with the kinds after which a
 // newline becomes a semicolon. Explicit assignments instead of an array
@@ -977,12 +989,31 @@ init_semicolon_table :: proc "contextless" () {
 			ASCII_IDENT_CONTINUE2[(hi << 8) | lo] = v
 		}
 	}
+	for i in 0 ..< 256 {
+		DISPATCH_CLASS[i] = DISPATCH_SWITCH
+	}
+	for i in 0 ..< 256 {
+		k := SINGLE_CHAR_KIND[i]
+		if k != .Token_Invalid {
+			DISPATCH_CLASS[i] = u8(k)
+		}
+	}
+	for c := 'a'; c <= 'z'; c = c + 1 {
+		DISPATCH_CLASS[c] = DISPATCH_IDENT
+	}
+	for c := 'A'; c <= 'Z'; c = c + 1 {
+		DISPATCH_CLASS[c] = DISPATCH_IDENT
+	}
+	DISPATCH_CLASS['_'] = DISPATCH_IDENT
+	for c := '0'; c <= '9'; c = c + 1 {
+		DISPATCH_CLASS[c] = DISPATCH_NUMBER
+	}
 	SEMICOLON_AFTER_PTR = &SEMICOLON_AFTER[0]
 	ASCII_IDENT_CONTINUE_PTR = &ASCII_IDENT_CONTINUE[0]
 	ASCII_IDENT_CONTINUE2_PTR = &ASCII_IDENT_CONTINUE2[0]
+	DISPATCH_CLASS_PTR = &DISPATCH_CLASS[0]
 	ASCII_IDENT_START_PTR = &ASCII_IDENT_START[0]
 	WS_CLASS_PTR = &WS_CLASS[0]
-	SINGLE_CHAR_KIND_PTR = &SINGLE_CHAR_KIND[0]
 }
 
 @(private)
@@ -1290,7 +1321,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 	ident_start_addr := uintptr(ASCII_IDENT_START_PTR)
 	ident_cont_addr := uintptr(ASCII_IDENT_CONTINUE_PTR)
 	ident_cont2_addr := uintptr(ASCII_IDENT_CONTINUE2_PTR)
-	single_addr := uintptr(SINGLE_CHAR_KIND_PTR)
+	dispatch_addr := uintptr(DISPATCH_CLASS_PTR)
 	semi_addr := uintptr(SEMICOLON_AFTER_PTR)
 	kw_slot_addr := KEYWORD_SLOT_ADDR
 	kw_text_addr := KEYWORD_TEXT_ADDR
@@ -1422,7 +1453,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 			continue lex_loop
 		}
 
-		if (cast(^u8)(ident_start_addr + uintptr(b0)))^ != 0 {
+		d := (cast(^u8)(dispatch_addr + uintptr(b0)))^
+		if d == DISPATCH_IDENT {
 				p := curr + 1
 				for {
 					v := (cast(^u8)(ident_cont2_addr + uintptr((cast(^u16)(scan_base + uintptr(p)))^)))^
@@ -1503,7 +1535,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 					}
 					next_p = q
 				}
-		} else if b0 >= '0' && b0 <= '9' {
+		} else if d == DISPATCH_NUMBER {
 				t.curr = curr
 				t.read_curr = curr + 1
 				t.curr_rune = rune(b0)
@@ -1517,9 +1549,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 				out_ptr = out_ptr + size_of(Token)
 				continue lex_loop
 		} else {
-				sk := Token_Kind((cast(^u8)(single_addr + uintptr(b0)))^)
-				if sk != .Token_Invalid {
-					kind = sk
+				if d != DISPATCH_SWITCH {
+					kind = Token_Kind(d)
 					next_p = curr + 1
 				} else {
 					switch b0 {
