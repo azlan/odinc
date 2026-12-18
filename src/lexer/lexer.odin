@@ -257,11 +257,10 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 		{
 			p := l.pos
 			for p != text_len {
-				cl := TRIVIA_CLASS[text[p]]
-				if cl == 0 {
+				if TRIVIA_CLASS[text[p]] == 0 {
 					break
 				}
-				if cl == 2 {
+				if text[p] == '\n' {
 					l.line += 1
 				}
 				p += 1
