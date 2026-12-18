@@ -430,6 +430,9 @@ Proc :: struct {
 	asm_outs: []Asm_Map,
 	// Register names listed by `#clobber` in the asm constraint list.
 	asm_clobbers: []string,
+	// `#align_stack` in the asm constraint list: the template may use the
+	// stack (push/call/write the stack pointer).
+	asm_align_stack: bool,
 	poly_names: []string,
 	deferred_kind: Deferred_Proc_Kind,
 	deferred_name: string,

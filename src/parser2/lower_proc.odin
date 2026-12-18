@@ -387,7 +387,14 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node, is_decl := true) -
 		}
 	}
 	for spec in v.list2 {
-		if spec == nil || spec.kind != .Asm_Clobber || spec.text != "clobber" {
+		if spec == nil || spec.kind != .Asm_Clobber {
+			continue
+		}
+		if spec.text == "align_stack" {
+			pd.asm_align_stack = true
+			continue
+		}
+		if spec.text != "clobber" {
 			continue
 		}
 		if spec.a == nil {

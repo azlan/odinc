@@ -29,6 +29,8 @@ Asm_Op_Kind :: enum u8 {
 	Imm,
 	Mem,
 	Label,
+	// A procedure named as a call target (`call my_proc`).
+	Proc,
 }
 
 @(private)
@@ -53,6 +55,8 @@ Asm_Operand :: struct {
 	rip_label: string,
 	// Branch/call target label.
 	label: string,
+	// Checked procedure index for a .Proc operand.
+	proc_index: int,
 }
 
 @(private)
@@ -89,6 +93,8 @@ Asm_State :: struct {
 	fixups: [dynamic]Asm_Fixup,
 	// Compile-time constants named in the body, as immediate operands.
 	consts: []checked.Asm_Const,
+	// Procedures named as call targets in the body.
+	call_targets: []checked.Asm_Call_Target,
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +715,12 @@ asm_parse_operand :: proc(s: ^Asm_State, text_in: string) -> Asm_Operand {
 			return Asm_Operand{kind = .Imm, imm = ac.value}
 		}
 	}
+	// A procedure named as a call target, resolved by the checker.
+	for ct in s.call_targets {
+		if ct.name == text {
+			return Asm_Operand{kind = .Proc, proc_index = ct.proc_index}
+		}
+	}
 	return {}
 }
 
@@ -814,6 +826,9 @@ asm_parse_mem_term :: proc(s: ^Asm_State, mem: ^Asm_Operand, term: string, sign:
 				}
 				mem.rip_label = op.label
 				return true
+			case .Proc:
+				// A procedure address is not a displacement.
+				return false
 			case .None, .Mem:
 				return false
 			}
@@ -1129,6 +1144,9 @@ asm_dispatch :: proc(s: ^Asm_State, mnemonic: string, ops: []Asm_Operand, prefix
 		if ops[0].kind == .Label {
 			off := call_rel32(e)
 			append(&s.fixups, Asm_Fixup{offset = off, label = ops[0].label})
+		} else if ops[0].kind == .Proc {
+			off := call_rel32(e)
+			append(&s.p.m.call_fixups, Call_Fixup{disp_offset = off, callee = ops[0].proc_index})
 		} else if ops[0].kind == .Reg {
 			asm_emit_rm(s, 8, 2, ops[0], 0xFF)
 		} else if ops[0].kind == .Mem {
@@ -1712,6 +1730,34 @@ asm_find_return :: proc(pd: ^checked.Procedure, name: string) -> int {
 	return -1
 }
 
+// asm_pick_scratch picks a caller-saved register the template neither binds
+// nor clobbers, for internal sequences such as the #align_stack wrapper.
+@(private)
+asm_pick_scratch :: proc(s: ^Asm_State, clobbers: []string) -> Reg {
+	candidates := [8]Reg{.R11, .R10, .RCX, .RDX, .RSI, .RDI, .R8, .R9}
+	for c in candidates {
+		used := false
+		for b in s.bindings {
+			if b.reg == c {
+				used = true
+				break
+			}
+		}
+		if !used {
+			for cl in clobbers {
+				if reg, _, ok := asm_gpr_from_name(cl); ok && reg == c {
+					used = true
+					break
+				}
+			}
+		}
+		if !used {
+			return c
+		}
+	}
+	return .R11
+}
+
 // asm_emit_procedure emits the loads, body, stores and any callee-saved
 // register preservation for one asm procedure.
 @(private)
@@ -1721,6 +1767,7 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 		e = &p.m.e,
 		tt = &p.m.program.types,
 		consts = pd.asm_consts[:],
+		call_targets = pd.asm_call_targets[:],
 	}
 	defer delete(s.bindings)
 	defer delete(s.labels)
@@ -1929,7 +1976,16 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 		}
 	}
 
-	// Body.
+	// Body. A template that declares '#align_stack' may use the stack: align
+	// the stack pointer for the whole body (the template keeps it balanced)
+	// and restore it afterwards, so calls see the ABI alignment.
+	align_scratch: Reg
+	if pd.asm_align_stack {
+		align_scratch = asm_pick_scratch(&s, pd.asm_clobbers[:])
+		mov_r64_r64(s.e, align_scratch, .RSP)
+		// and %rsp, -16
+		asm_put(s.e, 0x48, 0x83, 0xE4, 0xF0)
+	}
 	body := pd.asm_body
 	stmt_start := 0
 	i := 0
@@ -1949,6 +2005,9 @@ asm_emit_procedure :: proc(p: ^Proc_Builder, pd: ^checked.Procedure, local_offse
 	}
 	if stmt_start < len(body) {
 		asm_emit_line(&s, body[stmt_start:])
+	}
+	if pd.asm_align_stack {
+		mov_r64_r64(s.e, .RSP, align_scratch)
 	}
 
 	asm_resolve_fixups(&s)

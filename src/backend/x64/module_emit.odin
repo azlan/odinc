@@ -19388,6 +19388,11 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 			if p.is_foreign {
 				continue
 			}
+			// Procedures called from asm bodies are invisible to the statement
+			// walk; the checker recorded them on the procedure.
+			for at in p.asm_call_targets {
+				mark_reachable_proc(program, reach, &work, at.proc_index)
+			}
 			for st in p.stmts {
 				collect_reach_stmt_backend(st, program, reach, &work, reach_g, &work_g, needed_ti)
 			}

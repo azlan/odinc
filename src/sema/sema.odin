@@ -32397,6 +32397,36 @@ ast_reach_type_expr :: proc(r: ^Ast_Reach, te: ^ast.Type_Expr) {
 	}
 }
 
+// ast_reach_asm_body marks the names an asm body mentions: the body is opaque
+// text, so a procedure named as a call target is invisible to the statement
+// walk and would otherwise be pruned before its signature is registered.
+@(private)
+ast_reach_asm_body :: proc(r: ^Ast_Reach, body: string) {
+	i := 0
+	for i < len(body) {
+		ch := body[i]
+		is_start := ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		if !is_start {
+			i += 1
+			continue
+		}
+		j := i + 1
+		for j < len(body) {
+			cj := body[j]
+			if cj == '_' || cj == '$' || (cj >= 'a' && cj <= 'z') || (cj >= 'A' && cj <= 'Z') || (cj >= '0' && cj <= '9') {
+				j += 1
+			} else {
+				break
+			}
+		}
+		tok := body[i:j]
+		i = j
+		if ast_reach_plain_maybe(r, tok) {
+			ast_reach_mark_name(r, tok, true)
+		}
+	}
+}
+
 @(private)
 ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 	if e == nil {
@@ -32750,6 +32780,9 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		}
 		for &param in apd.params {
 			ast_reach_expr(&r, param.default_expr)
+		}
+		if apd.is_asm {
+			ast_reach_asm_body(&r, apd.asm_body)
 		}
 		if prune_validated != nil && apd.is_stdlib && apd.deferred_kind == .None && prune_validated[apd.name] {
 			continue
@@ -33232,6 +33265,267 @@ asm_reg_canonical :: proc(name: string) -> string {
 		return n[:i]
 	}
 	return n
+}
+
+// asm_mnemonic_writes_dst lists the mnemonics whose first operand is written.
+@(private)
+asm_mnemonic_writes_dst :: proc(mnemonic: string) -> bool {
+	switch mnemonic {
+	case "mov", "movabs", "movzx", "movsx", "movsxd", "movq", "movd",
+	     "add", "sub", "adc", "sbb", "and", "or", "xor", "lea",
+	     "inc", "dec", "neg", "not", "shl", "sal", "shr", "sar", "rol", "ror", "rcl", "rcr",
+	     "xchg", "cmpxchg", "xadd", "bswap", "leave":
+		return true
+	}
+	return false
+}
+
+// asm_line_stack_use classifies one instruction line: "makes a call",
+// "pushes onto the stack", "writes the stack pointer", or "".
+@(private)
+asm_line_stack_use :: proc(line: string) -> string {
+	if len(line) == 0 || line[0] == '.' || line[0] == '#' {
+		return ""
+	}
+	read_word :: proc(s: string) -> (word: string, rest: string) {
+		i := 0
+		for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '_') {
+			i += 1
+		}
+		return s[:i], s[i:]
+	}
+	mnemonic, rest := read_word(line)
+	for mnemonic == "lock" || mnemonic == "rep" || mnemonic == "repe" || mnemonic == "repz" || mnemonic == "repne" || mnemonic == "repnz" || mnemonic == "data16" {
+		rest = strings.trim_space(rest)
+		mnemonic, rest = read_word(rest)
+	}
+	switch mnemonic {
+	case "call":
+		return "makes a call"
+	case "push", "pushf", "pushfq", "pusha", "pushad":
+		return "pushes onto the stack"
+	}
+	if !asm_mnemonic_writes_dst(mnemonic) {
+		return ""
+	}
+	// The first operand of an instruction that writes it: a register alias of
+	// rsp means the template moves the stack pointer.
+	op := strings.trim_space(rest)
+	end := len(op)
+	depth := 0
+	for k in 0 ..< len(op) {
+		c := op[k]
+		if c == '[' || c == '(' {
+			depth += 1
+		} else if c == ']' || c == ')' {
+			if depth > 0 {
+				depth -= 1
+			}
+		} else if c == ',' && depth == 0 {
+			end = k
+			break
+		}
+	}
+	first := strings.trim_space(op[:end])
+	if len(first) > 0 && first[0] == '%' {
+		j := 1
+		for j < len(first) && ((first[j] >= 'a' && first[j] <= 'z') || (first[j] >= '0' && first[j] <= '9')) {
+			j += 1
+		}
+		first = first[:j]
+	}
+	if asm_reg_canonical(first) == "rsp" {
+		return "writes the stack pointer"
+	}
+	return ""
+}
+
+// asm_body_stack_use reports the first instruction of an asm body that pushes
+// onto the stack, makes a call, or writes the stack pointer - the condition
+// that requires '#align_stack'. Empty when the body leaves the stack alone.
+@(private)
+asm_body_stack_use :: proc(body: string) -> string {
+	line_start := 0
+	for i in 0 ..= len(body) {
+		if i < len(body) && body[i] != '\n' && body[i] != ';' {
+			continue
+		}
+		line := body[line_start:i]
+		line_start = i + 1
+		if ci := strings.index(line, "//"); ci >= 0 {
+			line = line[:ci]
+		}
+		if s := asm_line_stack_use(strings.trim_space(line)); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// asm_check_non_call_operands rejects a procedure named outside a call
+// target (e.g. `jmp my_proc` or `lea r, [my_proc]`).
+@(private)
+asm_check_non_call_operands :: proc(c: ^Checker, text: string, pos: int) {
+	i := 0
+	for i < len(text) {
+		ch := text[i]
+		if !(ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+			i += 1
+			continue
+		}
+		j := i + 1
+		for j < len(text) {
+			cj := text[j]
+			if cj == '_' || cj == '$' || (cj >= 'a' && cj <= 'z') || (cj >= 'A' && cj <= 'Z') || (cj >= '0' && cj <= '9') {
+				j += 1
+			} else {
+				break
+			}
+		}
+		tok := text[i:j]
+		i = j
+		if find_proc(c.program, tok) >= 0 {
+			diag.add(c.diags, pos, "A procedure can only be named in an 'asm' template as the target of a call")
+			c.ok = false
+		}
+	}
+}
+
+// resolve_asm_body_calls records the procedures named by `call` instructions
+// in an asm body, and rejects targets whose calling convention needs the
+// hidden context argument that an asm template cannot receive.
+@(private)
+resolve_asm_body_calls :: proc(c: ^Checker, proc_index: int, body: string, pos: int) {
+	if c.program == nil || proc_index < 0 || proc_index >= len(c.program.procs) {
+		return
+	}
+	tt := &c.program.types
+	line_start := 0
+	for i in 0 ..= len(body) {
+		if i < len(body) && body[i] != '\n' && body[i] != ';' {
+			continue
+		}
+		line := body[line_start:i]
+		line_start = i + 1
+		if ci := strings.index(line, "//"); ci >= 0 {
+			line = line[:ci]
+		}
+		line = strings.trim_space(line)
+		if len(line) == 0 || line[0] == '.' || line[0] == '#' {
+			continue
+		}
+		m := 0
+		for m < len(line) && ((line[m] >= 'a' && line[m] <= 'z') || (line[m] >= 'A' && line[m] <= 'Z') || line[m] == '_') {
+			m += 1
+		}
+		mnemonic := line[:m]
+		rest := strings.trim_space(line[m:])
+		for mnemonic == "lock" || mnemonic == "rep" || mnemonic == "repe" || mnemonic == "repz" || mnemonic == "repne" || mnemonic == "repnz" || mnemonic == "data16" {
+			k := 0
+			for k < len(rest) && ((rest[k] >= 'a' && rest[k] <= 'z') || (rest[k] >= 'A' && rest[k] <= 'Z') || rest[k] == '_') {
+				k += 1
+			}
+			mnemonic = rest[:k]
+			rest = strings.trim_space(rest[k:])
+		}
+		if mnemonic != "call" {
+			// A procedure may only appear as a call target.
+			asm_check_non_call_operands(c, rest, pos)
+			continue
+		}
+		end := 0
+		for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' && rest[end] != ',' {
+			end += 1
+		}
+		target := rest[:end]
+		if len(target) == 0 || target[0] == '%' || target[0] == '.' || target[0] == '[' {
+			continue
+		}
+		if c.group_by_name != nil {
+			if _, is_group := c.group_by_name[target]; is_group {
+				diag.add(c.diags, pos, "A procedure group cannot be called from an 'asm' template; name one of its procedures instead")
+				c.ok = false
+				continue
+			}
+		}
+		if c.templates != nil {
+			poly := false
+			for &t in c.templates^ {
+				if t.decl != nil && (t.decl.name == target || call_base_name(t.decl.name) == call_base_name(target)) {
+					poly = true
+					break
+				}
+			}
+			if poly {
+				diag.add(c.diags, pos, "A polymorphic procedure cannot be called from an 'asm' template")
+				c.ok = false
+				continue
+			}
+		}
+		if pi := find_proc(c.program, target); pi >= 0 {
+			if count_procs_named(c.program, target) > 1 {
+				// Overloaded or grouped target: no unique callee to encode.
+				continue
+			}
+			if c.program.procs[pi].has_context {
+				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an asm template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", target)
+				c.ok = false
+				continue
+			}
+			p := &c.program.procs[proc_index]
+			already := false
+			for at in p.asm_call_targets {
+				if at.name == target {
+					already = true
+					break
+				}
+			}
+			if !already {
+				append(&p.asm_call_targets, checked.Asm_Call_Target{name = strings.clone(target), proc_index = pi})
+			}
+			// The body walk cannot see a call written in asm text: mark the
+			// target reachable so its body is checked and emitted.
+			if c.reach != nil {
+				reach_mark_proc(c.reach, pi)
+			}
+			continue
+		}
+		// A package-qualified procedure (fmt.println): the qualified name is
+		// not in the registry, so match on the base name. Only reject when
+		// every candidate needs a context, to avoid misnaming a contextless
+		// procedure that shares the base name.
+		if di_q := strings.last_index_byte(target, '.'); di_q >= 0 {
+			base_q := target[di_q + 1:]
+			any_q := false
+			all_ctx := true
+			for &pr in c.program.procs {
+				if pr.name == base_q || call_base_name(pr.name) == base_q {
+					any_q = true
+					if !pr.has_context {
+						all_ctx = false
+						break
+					}
+				}
+			}
+			if any_q && all_ctx {
+				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an asm template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", base_q)
+				c.ok = false
+			}
+			continue
+		}
+		// A bound operand: a procedure-typed parameter or result must be
+		// contextless as well.
+		for loc in c.program.procs[proc_index].locals {
+			if loc.name != target {
+				continue
+			}
+			if types.kind_of(tt, loc.type) == .Procedure && !types.proc_data(tt, loc.type).is_contextless {
+				diag.add(c.diags, pos, "'%s' uses the Odin calling convention, whose hidden 'context' argument an asm template cannot pass; give it another calling convention, such as \"c\" or \"contextless\"", target)
+				c.ok = false
+			}
+			break
+		}
+	}
 }
 
 // resolve_asm_body_consts records the constants named by an asm template's
@@ -34910,6 +35204,17 @@ types.add_alias(&program.types, cd.name, tid)
 		for cname in apd.asm_clobbers {
 			append_fast(&cp.asm_clobbers, cname)
 		}
+		cp.asm_align_stack = apd.asm_align_stack
+		if apd.is_asm {
+			// A template that pushes, calls or writes the stack pointer must
+			// declare #align_stack: without it the stack need not be aligned
+			// for a call, and the surrounding procedure may keep values below
+			// the stack pointer where the template would overwrite them.
+			if stack_use := asm_body_stack_use(apd.asm_body); stack_use != "" && !cp.asm_align_stack {
+				diag.add(diags, apd.pos, "This 'asm' template must declare #align_stack as it %s here; without it, the stack may not be aligned for a call, and the procedure may keep values below the stack pointer, where the template would overwrite them", stack_use)
+				valid = false
+			}
+		}
 		// An output's register is written by the template already, so naming
 		// it in '#clobber' is a conflict (the official checker rejects it).
 		for am in cp.asm_outs {
@@ -36305,6 +36610,7 @@ types.add_alias(&program.types, cd.name, tid)
 			// The body text is opaque to the checker, but constants named in
 			// it are immediate operands at emission.
 			resolve_asm_body_consts(&c, proc_index_of_apd[i], i, apd.asm_body, apd.pos)
+			resolve_asm_body_calls(&c, proc_index_of_apd[i], apd.asm_body, apd.pos)
 			all_named := len(c.procedure.returns) > 0
 			for r in c.procedure.returns {
 				if r.name == "" {

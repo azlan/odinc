@@ -6420,6 +6420,51 @@ expect_reject asm_clobber_pinned_output "which '#clobber' also names" 'package m
 f :: asm(x: u32) -> (r: u32) [r = %eax, #clobber %rax] { mov r, x }
 main :: proc() { _ = f(1) }'
 
+# A named Odin procedure is a valid direct call target as long as its calling
+# convention has no hidden context argument.
+build_and_run asm_call_named_proc 42 'package main
+add_c :: proc "c" (a, b: u64) -> u64 { return a + b }
+add_cl :: proc "contextless" (a, b: u64) -> u64 { return a + b }
+by_c :: asm(a, b: u64) -> (r: u64) [a = %rdi, b = %rsi, r = %rax, #volatile, #align_stack] {
+	call add_c
+}
+by_cl :: asm(a, b: u64) -> (r: u64) [a = %rdi, b = %rsi, r = %rax, #volatile, #align_stack] {
+	call add_cl
+}
+main :: proc() -> int {
+	if by_c(20, 21) != 41 { return 1 }
+	if by_cl(20, 22) != 42 { return 2 }
+	return 42
+}'
+
+expect_reject asm_call_odin_convention "uses the Odin calling convention" 'package main
+add_odin :: proc(a, b: u64) -> u64 { return a + b }
+by_name :: asm(a, b: u64) -> (r: u64) [a = %rdi, b = %rsi, r = %rax, #volatile, #align_stack] {
+	call add_odin
+}
+main :: proc() { _ = by_name(1, 2) }'
+
+# #align_stack is required when the template uses the stack, and the emitter
+# aligns the stack for the body when it is declared.
+expect_reject asm_align_stack_required "must declare #align_stack" 'package main
+f :: asm() [#volatile] {
+	push %rbx
+	pop %rbx
+}
+main :: proc() { f() }'
+
+build_and_run asm_align_stack_runs 42 'package main
+ret7 :: proc "c" () -> u64 { return 7 }
+get7 :: asm() -> (r: u64) [r = %rax, #preserve %rbx, #volatile, #align_stack] {
+	push %rbx
+	call ret7
+	pop %rbx
+}
+main :: proc() -> int {
+	if get7() != 7 { return 1 }
+	return 42
+}'
+
 build_and_run distinct_quaternion_conversion 42 'package main
 Q :: distinct quaternion128
 main :: proc() -> int {

@@ -147,6 +147,13 @@ Asm_Const :: struct {
 	value: i64,
 }
 
+// A procedure named as an asm call target (`call my_proc`), resolved by the
+// checker so the emitter can encode a direct call.
+Asm_Call_Target :: struct {
+	name: string,
+	proc_index: int,
+}
+
 Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In_Out_By_Ptr }
 
 Procedure :: struct {
@@ -199,8 +206,12 @@ Procedure :: struct {
 	asm_outs: [dynamic]Asm_Map,
 	// Register names from `#clobber` constraints.
 	asm_clobbers: [dynamic]string,
+	// `#align_stack`: the body may use the stack, so the emitter aligns it.
+	asm_align_stack: bool,
 	// Constants named by the asm body, resolved to immediates by the emitter.
 	asm_consts: [dynamic]Asm_Const,
+	// Procedures named by `call` instructions in the asm body.
+	asm_call_targets: [dynamic]Asm_Call_Target,
 	locals: [dynamic]Local,
 	// Local index -> global index for @static locals in this procedure.
 	static_globals: map[int]int,
@@ -380,6 +391,10 @@ destroy_procedure :: proc(p: ^Procedure) {
 		delete(ac.name)
 	}
 	delete(p.asm_consts)
+	for at in p.asm_call_targets {
+		delete(at.name)
+	}
+	delete(p.asm_call_targets)
 	delete(p.stmts)
 	p^ = Procedure{}
 }

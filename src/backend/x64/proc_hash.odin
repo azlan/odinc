@@ -235,10 +235,16 @@ proc_content_hash :: proc(p: ^checked.Procedure) -> Proc_Hash {
 	for c in p.asm_clobbers {
 		hs_str(&h, c)
 	}
+	hs_bool(&h, p.asm_align_stack)
 	hs_u64(&h, u64(len(p.asm_consts)))
 	for ac in p.asm_consts {
 		hs_str(&h, ac.name)
 		hs_u64(&h, u64(ac.value))
+	}
+	hs_u64(&h, u64(len(p.asm_call_targets)))
+	for at in p.asm_call_targets {
+		hs_str(&h, at.name)
+		hs_int(&h, at.proc_index)
 	}
 	hs_u64(&h, u64(len(p.locals)))
 	for l in p.locals {
