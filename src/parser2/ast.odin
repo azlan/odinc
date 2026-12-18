@@ -157,7 +157,6 @@ FIELD_FLAG_STRUCT    :: Field_Flags{.Using, .Subtype, .Soa_Split, .Tags}
 Node :: struct {
 	kind:        Node_Kind,
 	op:          Kind,
-	op2:         Kind,
 	text:        string,
 	begin:       int,
 	end:         int,
@@ -167,15 +166,15 @@ Node :: struct {
 	d:           ^Node,
 	list:        []^Node,
 	list2:       []^Node,
-	list3:       []^Node,
-	attributes:  []^Node,
 	label:       ^Node,
 	flags:       Field_Flags,
 	is_mutable:  bool,
 	cc:          Proc_Calling_Convention,
-	tags:        u64,
+	// Index+1 into File.attr_sets (0 = none): attributes are attached only to
+	// declaration nodes, so keeping the slice out of every Node saves 16 bytes.
+	attributes:  u32,
+	tags:        u32,
 	state_flags: u32,
-	where_token: Token,
 	is_generic:  bool,
 	diverging:   bool,
 	is_partial:  bool,
@@ -279,7 +278,7 @@ File :: struct {
 	proc_bodies:  int,
 }
 
-alloc_node :: proc(f: ^File) -> ^Node #no_bounds_check {
+alloc_node :: #force_inline proc(f: ^File) -> ^Node #no_bounds_check {
 	if f.node_idx >= len(f.node_cur) {
 		size := f.node_chunk_size
 		if size == 0 {
@@ -311,6 +310,15 @@ finish_list :: proc(f: ^File, tmp: ^Node_List) -> []^Node {
 	result := tmp.data[:tmp.len]
 	tmp^ = {}
 	return result
+}
+
+// node_attributes resolves a node's attribute set. The slices live in the
+// owning File so Node itself only stores an index.
+node_attributes :: #force_inline proc(f: ^File, n: ^Node) -> []^Node {
+	if n.attributes == 0 {
+		return nil
+	}
+	return f.attr_sets[n.attributes - 1]
 }
 
 // finish_list_slice is finish_list for a plain slice that must be kept.

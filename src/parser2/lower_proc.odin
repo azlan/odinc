@@ -467,8 +467,8 @@ lower_local_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 // lower_nested_value_decl hoists a declaration found in a procedure body,
 // returning the marker statement the production parser leaves behind.
 lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
-	if len(n.attributes) > 0 {
-		process_attributes(l, n.attributes)
+	if attrs := node_attributes(l.p2, n); len(attrs) > 0 {
+		process_attributes(l, attrs)
 	}
 	if n.is_mutable {
 		return lower_local_decl(l, n)

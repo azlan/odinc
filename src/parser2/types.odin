@@ -93,13 +93,13 @@ parse_tag_expr :: proc(p: ^Parser) -> ^Node {
 	return n
 }
 
-PROC_TAG_BOUNDS_CHECK    :: u64(1 << 0)
-PROC_TAG_NO_BOUNDS_CHECK :: u64(1 << 1)
-PROC_TAG_TYPE_ASSERT     :: u64(1 << 2)
-PROC_TAG_NO_TYPE_ASSERT  :: u64(1 << 3)
-PROC_TAG_REQUIRE_RESULTS :: u64(1 << 4)
-PROC_TAG_OPTIONAL_OK     :: u64(1 << 5)
-PROC_TAG_OPTIONAL_ALLOCATOR_ERROR :: u64(1 << 6)
+PROC_TAG_BOUNDS_CHECK    :: u32(1 << 0)
+PROC_TAG_NO_BOUNDS_CHECK :: u32(1 << 1)
+PROC_TAG_TYPE_ASSERT     :: u32(1 << 2)
+PROC_TAG_NO_TYPE_ASSERT  :: u32(1 << 3)
+PROC_TAG_REQUIRE_RESULTS :: u32(1 << 4)
+PROC_TAG_OPTIONAL_OK     :: u32(1 << 5)
+PROC_TAG_OPTIONAL_ALLOCATOR_ERROR :: u32(1 << 6)
 
 // State flags mirror the official StateFlag_* bits stored on statements and
 // blocks (parser.hpp). They are produced by #bounds_check style directives.
@@ -108,7 +108,7 @@ STATE_FLAG_NO_BOUNDS_CHECK :: u32(1 << 1)
 STATE_FLAG_TYPE_ASSERT     :: u32(1 << 2)
 STATE_FLAG_NO_TYPE_ASSERT  :: u32(1 << 3)
 
-parse_proc_tags :: proc(p: ^Parser, tags: ^u64) {
+parse_proc_tags :: proc(p: ^Parser, tags: ^u32) {
 	for p.curr_token.kind == .Token_Hash {
 		tag_expr := parse_tag_expr(p)
 		tag_name := tag_expr.text
@@ -121,7 +121,7 @@ parse_proc_tags :: proc(p: ^Parser, tags: ^u64) {
 		case "type_assert":             tags^ |= PROC_TAG_TYPE_ASSERT
 		case "no_type_assert":          tags^ |= PROC_TAG_NO_TYPE_ASSERT
 		case:
-			syntax_error(p, p.prev_token, "Unknown procedure type tag #%s", tag_name)
+			syntax_error(p, p.tokens[p.prev_index], "Unknown procedure type tag #%s", tag_name)
 		}
 	}
 	if tags^ & PROC_TAG_BOUNDS_CHECK != 0 && tags^ & PROC_TAG_NO_BOUNDS_CHECK != 0 {
@@ -269,7 +269,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		return ast_implicit(p, expect_token(p, .Token_context))
 
 	case .Token_Integer, .Token_Float, .Token_Imag, .Token_Rune, .Token_String:
-		return ast_basic_lit(p, advance_token(p))
+		return ast_basic_lit(p, p.tokens[advance_token(p)])
 
 	case .Token_OpenBrace:
 		if !lhs {
@@ -278,7 +278,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 
 	case .Token_OpenParen:
 		open := expect_token(p, .Token_OpenParen)
-		if p.prev_token.kind == .Token_CloseParen {
+		if p.tokens[p.prev_index].kind == .Token_CloseParen {
 			close := expect_token(p, .Token_CloseParen)
 			syntax_error(p, open, "Invalid parentheses expression with no inside expression")
 			return ast_bad_expr(p, open, close)
@@ -442,7 +442,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			p.expr_level = prev_level
 		}
 
-		tags: u64
+		tags: u32
 		parse_proc_tags(p, &tags)
 		if tags & PROC_TAG_REQUIRE_RESULTS != 0 {
 			syntax_error(p, p.curr_token, "#require_results has now been replaced as an attribute @(require_results) on the declaration")
@@ -552,8 +552,8 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 				expect_token(p, .Token_Semicolon)
 				capacity = parse_expr(p, false)
 			} else if allow_token(p, .Token_Comma) || allow_token(p, .Token_Semicolon) {
-				pp := token_to_string(p.prev_token)
-				syntax_error(p, p.prev_token, "Expected a semicolon, got a %s", pp)
+				pp := token_to_string(p.tokens[p.prev_index])
+				syntax_error(p, p.tokens[p.prev_index], "Expected a semicolon, got a %s", pp)
 				capacity = parse_expr(p, false)
 			}
 			expect_token(p, .Token_CloseBracket)
@@ -595,7 +595,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 
 		backing_type := parse_type_or_ident(p)
 		if backing_type == nil {
-			bt := advance_token(p)
+			bt := p.tokens[advance_token(p)]
 			syntax_error(p, bt, "Expected a backing type for a 'bit_field'")
 			backing_type = ast_bad_expr(p, bt, p.curr_token)
 		}
@@ -852,8 +852,8 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			expect_token(p, .Token_Semicolon)
 			underlying = parse_type(p)
 		} else if allow_token(p, .Token_Comma) || allow_token(p, .Token_Semicolon) {
-			pp := token_to_string(p.prev_token)
-			syntax_error(p, p.prev_token, "Expected a semicolon, got a %s", pp)
+			pp := token_to_string(p.tokens[p.prev_index])
+			syntax_error(p, p.tokens[p.prev_index], "Expected a semicolon, got a %s", pp)
 			underlying = parse_type(p)
 		}
 		expect_token(p, .Token_CloseBracket)
@@ -929,7 +929,7 @@ parse_type :: proc(p: ^Parser) -> ^Node {
 		if p.curr_token.kind == .Token_OpenBrace {
 			token = p.curr_token
 		} else {
-			token = advance_token(p)
+			token = p.tokens[advance_token(p)]
 		}
 		if prev_token.text == "\n" {
 			syntax_error(p, token, "Expected a type, got newline")
@@ -972,7 +972,7 @@ parse_type_or_ident :: proc(p: ^Parser) -> ^Node {
 
 parse_var_type :: proc(p: ^Parser, allow_ellipsis: bool, allow_typeid_token: bool) -> ^Node {
 	if allow_ellipsis && p.curr_token.kind == .Token_Ellipsis {
-		tok := advance_token(p)
+		tok := p.tokens[advance_token(p)]
 		type_ := parse_type_or_ident(p)
 		if type_ == nil {
 			syntax_error(p, tok, "variadic field missing type after '..'")
@@ -1070,7 +1070,7 @@ skip_field_attributes :: proc(p: ^Parser) {
 		if p.curr_token.kind == .Token_OpenParen {
 			depth := 0
 			for p.curr_token.kind != .Token_EOF {
-				tok := advance_token(p)
+				tok := p.tokens[advance_token(p)]
 				if tok.kind == .Token_OpenParen { depth += 1 }
 				if tok.kind == .Token_CloseParen {
 					depth -= 1
@@ -1337,8 +1337,8 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 	}
 
 	// proc(ident, ident, ident: Type)
-	if p.prev_token.kind == .Token_Comma {
-		syntax_error(p, p.prev_token, "Trailing comma before a colon is not allowed")
+	if p.tokens[p.prev_index].kind == .Token_Comma {
+		syntax_error(p, p.tokens[p.prev_index], "Trailing comma before a colon is not allowed")
 	}
 	names := convert_to_ident_list(p, list[:], true, allow_poly_names)
 	if len(names) == 0 {
@@ -1361,7 +1361,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 		type_ = parse_var_type(p, allow_ellipsis, allow_typeid_token)
 		tt := unparen_expr(type_)
 		if tt == nil {
-			syntax_error(p, p.prev_token, "Invalid type expression in field list")
+			syntax_error(p, p.tokens[p.prev_index], "Invalid type expression in field list")
 		} else if is_signature && !any_polymorphic_names && tt.kind == .Typeid_Type && tt.a != nil {
 			syntax_error(p, token_of_node(type_), "Specialization of typeid is not allowed without polymorphic names")
 		}
@@ -1529,10 +1529,10 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 		operand = parse_asm_register(p)
 
 	case .Token_Integer, .Token_Float, .Token_Rune:
-		return ast_basic_lit(p, advance_token(p))
+		return ast_basic_lit(p, p.tokens[advance_token(p)])
 
 	case .Token_Add, .Token_Sub, .Token_Xor:
-		token := advance_token(p)
+		token := p.tokens[advance_token(p)]
 		op := parse_asm_operand(p, false)
 		return ast_unary_expr(p, token, op)
 
@@ -1587,12 +1587,12 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 				if allow_token(p, .Token_Mul) ||
 				   allow_token(p, .Token_Shl) ||
 				   allow_token(p, .Token_Shr) {
-					scale_op = p.prev_token
+					scale_op = p.tokens[p.prev_index]
 					scale = parse_asm_operand(p, false)
 				}
 				node_list_push(p.out, &terms_tmp, ast_asm_memory_term(p, op, term_operand, scale_op, scale))
 				if allow_token(p, .Token_Add) || allow_token(p, .Token_Sub) {
-					op = p.prev_token
+					op = p.tokens[p.prev_index]
 					continue
 				}
 				break
@@ -1618,7 +1618,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 			range_token: Token
 			#partial switch p.curr_token.kind {
 			case .Token_RangeHalf, .Token_RangeFull:
-				range_token = advance_token(p)
+				range_token = p.tokens[advance_token(p)]
 				second_reg := parse_asm_operand(p, false)
 				node_list_push(p.out, &registers_tmp, first_reg)
 				node_list_push(p.out, &registers_tmp, second_reg)
@@ -1664,7 +1664,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 	if allow_memory_operand && asm_operand_is_shiftable(operand) {
 		#partial switch p.curr_token.kind {
 		case .Token_Mul, .Token_Shl, .Token_Shr:
-			op := advance_token(p)
+			op := p.tokens[advance_token(p)]
 			amount := parse_asm_operand(p, false)
 			operand = ast_binary_expr(p, op, operand, amount)
 		}
@@ -1719,7 +1719,7 @@ parse_asm_instruction :: proc(p: ^Parser) -> ^Node {
 		name := parse_asm_ident(p)
 
 		operands: []^Node
-		if !is_keyword || p.curr_token.line == p.prev_token.line {
+		if !is_keyword || p.curr_token.line == p.tokens[p.prev_index].line {
 			operands = parse_asm_operands(p)
 		}
 		return ast_asm_instruction(p, name, operands)

@@ -95,7 +95,7 @@ parse_control_statement_semicolon_separator :: proc(p: ^Parser) -> bool {
 	tok := peek_token(p)
 	if tok.kind != .Token_OpenBrace {
 		if p.curr_token.kind == .Token_Semicolon && p.curr_token.text != ";" {
-			syntax_error(p, token_pos_end(p.prev_token), "Expected ';', got newline")
+			syntax_error(p, token_pos_end(p.tokens[p.prev_index]), "Expected ';', got newline")
 		}
 		return allow_token(p, .Token_Semicolon)
 	}
@@ -498,7 +498,7 @@ parse_import_decl :: proc(p: ^Parser, kind: int) -> ^Node {
 
 	#partial switch p.curr_token.kind {
 	case .Token_Ident:
-		import_name = advance_token(p)
+		import_name = p.tokens[advance_token(p)]
 	case:
 		import_name.pos = p.curr_token.pos
 	}
@@ -578,7 +578,7 @@ parse_foreign_decl :: proc(p: ^Parser) -> ^Node {
 		lib_name: Token
 		#partial switch p.curr_token.kind {
 		case .Token_Ident:
-			lib_name = advance_token(p)
+			lib_name = p.tokens[advance_token(p)]
 		case:
 			lib_name.pos = token.pos
 		}
@@ -653,11 +653,19 @@ parse_attribute :: proc(p: ^Parser, token: Token, open_kind: Kind, close_kind: K
 	if decl != nil {
 		#partial switch decl.kind {
 		case .Value_Decl, .Foreign_Block_Decl, .Foreign_Import_Decl, .Import_Decl:
-			attrs := make([]^Node, len(decl.attributes) + 1)
-			copy(attrs, decl.attributes)
-			attrs[len(decl.attributes)] = attribute
-			append(&p.out.list_arrays, attrs)
-			decl.attributes = attrs
+			if decl.attributes == 0 {
+				set := make([]^Node, 1)
+				set[0] = attribute
+				append(&p.out.attr_sets, set)
+				decl.attributes = u32(len(p.out.attr_sets))
+			} else {
+				old := p.out.attr_sets[decl.attributes - 1]
+				attrs := make([]^Node, len(old) + 1)
+				copy(attrs, old)
+				attrs[len(old)] = attribute
+				delete(old)
+				p.out.attr_sets[decl.attributes - 1] = attrs
+			}
 		case:
 			syntax_error(p, token_of_node(decl), "Expected a value or foreign declaration after an attribute")
 			return ast_bad_stmt(p, token, p.curr_token)
@@ -667,7 +675,7 @@ parse_attribute :: proc(p: ^Parser, token: Token, open_kind: Kind, close_kind: K
 }
 
 parse_branch_stmt :: proc(p: ^Parser) -> ^Node {
-	token := advance_token(p)
+	token := p.tokens[advance_token(p)]
 	label: ^Node
 	if token.kind != .Token_fallthrough && p.curr_token.kind == .Token_Ident {
 		label = parse_ident(p)
@@ -718,8 +726,8 @@ parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
 		case .For_Stmt:
 			if args_tmp.len == 0 {
 				syntax_error(p, unroll_token, "#unroll without a count can only be applied to a 'for in' statement")
-				// args_tmp is arena-owned
-				return ast_bad_stmt(p, unroll_token, p.prev_token)
+// args_tmp is arena-owned
+				return ast_bad_stmt(p, unroll_token, p.tokens[p.prev_index])
 			}
 		}
 	}
@@ -948,7 +956,7 @@ parse_value_decl :: proc(p: ^Parser, names: []^Node) -> ^Node {
 		if !is_mutable {
 			sep = expect_token_after(p, .Token_Colon, "type")
 		} else {
-			sep = advance_token(p)
+			sep = p.tokens[advance_token(p)]
 			is_mutable = sep.kind != .Token_Colon
 		}
 		values = parse_rhs_expr_list(p)
@@ -974,7 +982,7 @@ parse_value_decl :: proc(p: ^Parser, names: []^Node) -> ^Node {
 	}
 
 	if p.expr_level >= 0 {
-		if p.curr_token.kind == .Token_CloseBrace && p.curr_token.line == p.prev_token.line {
+		if p.curr_token.kind == .Token_CloseBrace && p.curr_token.line == p.tokens[p.prev_index].line {
 			// No semicolon needed before a closing brace on the same line.
 		} else if p.in_foreign_block && p.curr_token.kind == .Token_Comma {
 			// Foreign variable declarations may be comma separated.

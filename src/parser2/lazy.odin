@@ -193,7 +193,7 @@ parse_body_lazy :: proc(p: ^Parser) -> ^Node {
 	open := expect_token(p, .Token_OpenBrace)
 	p.curr_index = close_index
 	p.curr_token = p.tokens[close_index]
-	p.prev_token = p.tokens[close_index - 1]
+	p.tokens[p.prev_index] = p.tokens[close_index - 1]
 	close := expect_token(p, .Token_CloseBrace)
 	placeholder := ast_block_stmt(p, nil, open, close)
 	placeholder.is_deferred = true

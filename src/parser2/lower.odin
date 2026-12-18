@@ -390,8 +390,8 @@ walk_file_decl :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 		l.when_cond = saved_wc
 		l.when_neg = saved_wn
 	}
-	if len(n.attributes) > 0 {
-		process_attributes(l, n.attributes)
+	if attrs := node_attributes(l.p2, n); len(attrs) > 0 {
+		process_attributes(l, attrs)
 	}
 	#partial switch n.kind {
 	case .When_Stmt:
@@ -745,8 +745,8 @@ walk_foreign_when :: proc(l: ^Lower, n: ^Node, ctx: File_When, procs: ^[dynamic]
 }
 
 lower_foreign_value :: proc(l: ^Lower, n: ^Node, procs: ^[dynamic]ast.Proc, globals: ^[dynamic]ast.Global_Decl) {
-	if len(n.attributes) > 0 {
-		process_attributes(l, n.attributes)
+	if attrs := node_attributes(l.p2, n); len(attrs) > 0 {
+		process_attributes(l, attrs)
 	}
 	names := n.list
 	if len(names) == 0 {
