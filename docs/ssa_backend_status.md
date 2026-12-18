@@ -1,9 +1,8 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.51 complete (every emitted procedure is now logged with its offset,
-but the text base is still unresolved - the ELF entry does not line up with
-module offset 0 - so exact attribution needs the linker's text start printed
-too; no fix yet). Opt-in via
+Status: M8.52 complete (the wider call-graph rule is enabled: the two
+linear-scan bugs it exposed are fixed, gen1 -> gen2 -> gen3 reaches a fixed
+point and gen2 passes the src/ir corpus). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +553,48 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.52 evidence
+
+**Exact symbolization.** The dynamic linker now prints
+`link layout: text starts at vaddr 0x... (module offset 0)` under
+`ODINC_SSA_DEBUG`, alongside the per-procedure emit map. Module offset 0 is
+not the ELF entry: the entry points at the 33-byte start stub before the
+text. For the analyzed binary the text base was `0x401210 = entry + 0x30`;
+with base `0x1210` every one of the 3946 logged procedures lands exactly on
+a `push %rbp; mov %rsp,%rbp`.
+
+**Two linear-scan bugs fixed** (both `src/backend/x64/ssa_regalloc.odin`):
+
+1. *Entry parallel copy* (the `mip.odin` crash). The prologue moves are one
+   parallel group reading the incoming ABI registers, but a dead entry
+   parameter had the empty interval `[0,0)` and expired exactly at position
+   0, so it and the live context parameter could share a register. The group
+   emitted `RDI <- R8` (the dead `eq` parameter over the context) before the
+   body stored the context, and `new_node` then called the garbage context
+   value as its allocator procedure. Fix: entry ABI sources (params, hidden
+   result pointer) keep at least `[0,1)`.
+2. *Cycle-breaking save type.* `resolve_moves` saved a register to the
+   scratch location with the type of the move that WRITES that register, but
+   the register holds the value the move's READERS expect: a `u32` writer
+   normalized a saved context pointer to 32 bits (`mov %eax,%eax`) and
+   `icmp` passed the truncated address on. Fix: the save uses the type of a
+   remaining reader.
+
+Unit regressions: `test_linear_entry_params_never_share_a_register` and
+`test_resolve_moves_cycle_save_type` - both fail without the fixes and pass
+with them.
+
+**Chain and coverage (wider rule on).** g1 -> g2 -> g3 with g2 and g3
+byte-identical; gen2 passes the src/ir corpus (32/32). bst: 215 proc(s)
+emitted, 229 fell back. Self-host: 2485 emitted, 1421 fell back. One
+separate pre-existing limit: `check_expr_impl`'s direct frame is 0x4b7d0
+bytes and it recurses, so the self-build needs a larger stack
+(`ulimit -s 262144`); that is frame-size, not allocator, work.
+
+Suite: e2e 770 passed, 1 failed (the load-flaky bst timing gate; best of 8
+runs 138 ms at load average 9); fuzz 300/0; src/ir 32/32 with
+`ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1`.
 
 ### M8.51 evidence
 
