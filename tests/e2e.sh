@@ -333,6 +333,38 @@ main :: proc() -> int {
 	return (6 & 3) | (8 ~ 1)
 }'
 
+build_and_run const_operands 42 'package main
+main :: proc() -> int {
+	x := u64(0x1234_5678_9ABC_DEF0)
+	y := i32(-1234567)
+	u := u32(0xDEAD_BEEF)
+	all := u64(0xFFFF_FFFF_FFFF_FFFF)
+	big := u64(0x7FFF_FFFF)
+	c128 := u64(128)
+	c255 := u32(255)
+	c7 := u32(7)
+
+	// Each immediate-form expression must agree with the same operation
+	// through the generic path (constant held in a runtime value).
+	if (x + all) != (x + 0xFFFF_FFFF_FFFF_FFFF) { return 1 }
+	if (x & 0xFF) != (x & u64(0xFF)) { return 2 }
+	if (x | 0x7FFF_FFFF) != (x | big) { return 3 }
+	if (x ~ 128) != (x ~ c128) { return 4 }
+	if (x * 3) != (x * u64(3)) { return 5 }
+	if (x >> 7) != (x >> u64(7)) { return 6 }
+	if (x << 9) != (x << u64(9)) { return 7 }
+	if (x < 0x7FFF_FFFF) != (x < big) { return 8 }
+	if (x >= 128) != (x >= c128) { return 9 }
+	if (y + 255) != (y + i32(255)) { return 10 }
+	if (y >> 3) != (y >> u32(3)) { return 11 }
+	if (u & 255) != (u & c255) { return 12 }
+	if (u >> 7) != (u >> c7) { return 13 }
+	z := u8(200)
+	if (z + 55) != (z + u8(55)) { return 14 }
+	if (z >> 3) != (z >> u8(3)) { return 15 }
+	return 42
+}'
+
 build_and_run unary 5 'package main
 main :: proc() -> int {
 	return -5 + 10

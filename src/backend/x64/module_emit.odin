@@ -11528,6 +11528,101 @@ emit_bitset128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	emit_mask_bits(p, expr.type)
 }
 
+// imm32_exact reports whether v is exactly representable as the sign-extended
+// 32-bit immediate of an ALU instruction, returning its encoding.
+@(private)
+imm32_exact :: proc(v: u64) -> (imm: u32, ok: bool) {
+	if v <= 0x7FFF_FFFF {
+		return u32(v), true
+	}
+	if v >= 0xFFFF_FFFF_8000_0000 {
+		return u32(v), true
+	}
+	return 0, false
+}
+
+// emit_binary_const_right emits an integer binary expression whose right
+// operand is an int literal using immediate instruction forms, avoiding the
+// generic push/evaluate/pop sequence. Returns false when the shape is not
+// handled and the generic path should run.
+@(private)
+emit_binary_const_right :: proc(p: ^Proc_Builder, expr: ^checked.Expr, left_kind: types.Kind) -> bool {
+	e := &p.m.e
+	if expr.right.int_hi != 0 {
+		return false
+	}
+	is_ptr := left_kind == .Pointer || left_kind == .Multi_Pointer || left_kind == .Rawptr
+	if !is_ptr && (!is_int_scalar_kind(left_kind) || left_kind == .F16 || left_kind == .Bool) {
+		return false
+	}
+	v := expr.right.int_value
+	op := expr.binary_op
+	signed := is_signed_int_kind(left_kind)
+
+	#partial switch op {
+	case .Shl, .Shr:
+		// Counts >= 64 keep the generic path so the constant and dynamic
+		// forms have identical semantics.
+		if v >= 64 {
+			return false
+		}
+		emit_expr(p, expr.left)
+		if op == .Shl {
+			shl_r64_imm8(e, .RAX, u8(v))
+		} else if signed {
+			sar_r64_imm8(e, .RAX, u8(v))
+		} else {
+			shr_r64_imm8(e, .RAX, u8(v))
+		}
+		emit_normalize_rax(e, left_kind)
+		return true
+	case .Add, .Sub, .And, .Or, .Xor, .Mul, .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+	case:
+		return false
+	}
+
+	imm, fits := imm32_exact(v)
+	if !fits {
+		return false
+	}
+	if op == .Sub && is_ptr {
+		return false
+	}
+	if (op == .And || op == .Or || op == .Xor || op == .Mul) && is_ptr {
+		return false
+	}
+	emit_expr(p, expr.left)
+	#partial switch op {
+	case .Add:
+		add_r64_imm32(e, .RAX, imm)
+	case .Sub:
+		sub_r64_imm32(e, .RAX, imm)
+	case .And:
+		and_r64_imm32(e, .RAX, imm)
+	case .Or:
+		or_r64_imm32(e, .RAX, imm)
+	case .Xor:
+		xor_r64_imm32(e, .RAX, imm)
+	case .Mul:
+		imul_r64_r64_imm32(e, .RAX, .RAX, imm)
+	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+		cmp_r64_imm32(e, .RAX, imm)
+		cond: Condition
+		#partial switch op {
+		case .Eq: cond = .E
+		case .Ne: cond = .NE
+		case .Lt: cond = signed ? .L : .B
+		case .Le: cond = signed ? .LE : .BE
+		case .Gt: cond = signed ? .G : .A
+		case .Ge: cond = signed ? .GE : .AE
+		}
+		emit_bool_from_flags(e, cond)
+		return true
+	}
+	emit_normalize_rax(e, left_kind)
+	return true
+}
+
 @(private)
 emit_int128_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -14239,6 +14334,9 @@ case .Complex_Construct:
 		}
 		if types.is_float(&p.m.program.types, expr.left.type) {
 			emit_float_binary(p, expr)
+			break
+		}
+		if expr.right.kind == .Int_Literal && emit_binary_const_right(p, expr, left_kind) {
 			break
 		}
 		switch expr.binary_op {

@@ -5,6 +5,9 @@ import types "../../types"
 import elf "../../object/elf"
 import ir "../../ir"
 import "base:runtime"
+import "core:fmt"
+import "core:os"
+import "core:strings"
 
 // Incremental module emission. The daemon keeps the last Emitted_Module's
 // sections plus a per-procedure index of where each procedure's bytes, fixups,
@@ -506,6 +509,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 			context.allocator = cache_alloc
 			store_cache(cache, &m, offsets, &capture, freestanding)
 			context.allocator = old_alloc
+			dump_sym_map(program, offsets)
 			return image
 		}
 		module_builder_reset(&m)
@@ -523,6 +527,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	}
 	emit_module_full(&m, offsets, freestanding, capture_ptr)
 	image := finish_module(&m, offsets, nil)
+	dump_sym_map(program, offsets)
 	if cache != nil {
 		old_alloc := context.allocator
 		context.allocator = cache_alloc
@@ -532,9 +537,25 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	return image
 }
 
+// dump_sym_map writes "offset name" lines for every emitted procedure when
+// ODINC_SYM_MAP names a file; used to symbolize perf profiles of odinc output.
 @(private)
-store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capture: ^Emit_Capture, freestanding: bool) {
-	program := m.program
+dump_sym_map :: proc(program: ^checked.Program, offsets: []int) {
+	path, ok := os.lookup_env("ODINC_SYM_MAP", context.allocator)
+	if !ok || path == "" {
+		return
+	}
+	b: strings.Builder
+	strings.builder_init(&b)
+	defer strings.builder_destroy(&b)
+	for pd, i in program.procs {
+		fmt.sbprintf(&b, "%d %s\n", offsets[i], pd.name)
+	}
+	_ = os.write_entire_file(path, strings.to_string(b))
+}
+
+@(private)
+store_cache :: proc(cache: ^Emit_Cache, m: ^Module_Builder, offsets: []int, capture: ^Emit_Capture, freestanding: bool) {	program := m.program
 	cache.valid = true
 	cache.freestanding = freestanding
 	cache.backend = m.backend

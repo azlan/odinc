@@ -729,6 +729,23 @@ and_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 4, dst, imm)
 }
 
+// or r64, imm32
+or_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_alu_r64_imm32(e, 1, dst, imm)
+}
+
+// xor r64, imm32
+xor_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
+	emit_alu_r64_imm32(e, 6, dst, imm)
+}
+
+// imul r64, r64, imm32 (69 /r id)
+imul_r64_r64_imm32 :: proc(e: ^Emitter, dst, src: Reg, imm: u32) {
+	emit_rex(e, true, dst, src)
+	append(&e.code, 0x69, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	emit_u32(e, imm)
+}
+
 @(private)
 cmp_r64_imm32 :: proc(e: ^Emitter, dst: Reg, imm: u32) {
 	emit_alu_r64_imm32(e, 7, dst, imm)
