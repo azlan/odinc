@@ -324,6 +324,26 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	has_multi := mir.hidden_out != INVALID_VREG
 	layout := classify_arguments(tt, pd.return_type, has_multi, param_types, pd.has_context, false)
 	defer delete(layout.locations)
+	// f16 crosses the ABI in XMM registers, while the SSA subset models it as
+	// an integer-class value: its prologue/epilogue moves would be mismatched.
+	// Fall back to the direct emitter, which handles f16 (aggregates that
+	// merely contain f16 stay on the SSA path: they are memory-classed).
+	for pt in param_types {
+		if types.kind_of(tt, pt) == .F16 {
+			m.ssa.fell_back += 1
+			if debug {
+				fmt.eprintfln("ssa fallback: %s (f16 parameter)", pd.name)
+			}
+			return false
+		}
+	}
+	if types.kind_of(tt, pd.return_type) == .F16 {
+		m.ssa.fell_back += 1
+		if debug {
+			fmt.eprintfln("ssa fallback: %s (f16 result)", pd.name)
+		}
+		return false
+	}
 	if layout.uses_sret {
 		// A procedure returning a >16-byte aggregate takes a hidden result
 		// pointer. Selection does not build that ABI yet (callers already fall

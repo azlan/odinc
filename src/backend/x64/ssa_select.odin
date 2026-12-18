@@ -918,6 +918,19 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	}
 	layout := classify_arguments(s.tt, callee.return_type, has_out, arg_types, callee.has_context, false)
 	defer delete(layout.locations)
+	// f16 values are integer-classed inside the SSA subset but ABI-passed in
+	// XMM; the cross-bank moves are not built here. Fall back to the direct
+	// emitter for the whole function.
+	for at in arg_types {
+		if sel_kind(s, at) == .F16 {
+			sel_fail(s, "f16 call argument")
+			return
+		}
+	}
+	if sel_kind(s, callee.return_type) == .F16 {
+		sel_fail(s, "f16 call result")
+		return
+	}
 	if os.get_env("ODINC_SSA_DUMP_LAYOUT", context.temp_allocator) != "" {
 		// One line per call: the ABI decision for every argument, for
 		// comparing a call's parallel group with the layout it should realize.
