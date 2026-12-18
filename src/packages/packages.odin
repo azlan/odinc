@@ -42,6 +42,20 @@ foreign libc {
 	pthread_cond_broadcast :: proc(c: rawptr) -> i32 ---
 }
 
+// append_fast is append() without the runtime call on the common path (see
+// parser.append_fast).
+@(private)
+append_fast :: #force_inline proc(arr: ^[dynamic]$T, v: T) #no_bounds_check {
+	raw := (^runtime.Raw_Dynamic_Array)(arr)
+	if raw.len < raw.cap {
+		data := transmute([^]T)raw.data
+		data[raw.len] = v
+		raw.len += 1
+	} else {
+		append(arr, v)
+	}
+}
+
 Dirent :: struct {
 	d_ino:    u64,
 	d_off:    i64,
@@ -1403,7 +1417,7 @@ scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dy
 				j += 1
 			}
 			if j + 1 < llen && line[j] == ':' && line[j + 1] == ':' {
-				append(names, line[:i])
+				append_fast(names, line[:i])
 				// Classify the declaration for cast disambiguation: type names
 				// vs clear value names (consts/procs with literal RHS).
 				k := j + 2
@@ -1426,29 +1440,29 @@ scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dy
 					for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
 				}
 				if simd_dir {
-					append(type_names, line[:i])
+					append_fast(type_names, line[:i])
 				} else if k < llen {
 					c1 := line[k]
 					if (c1 >= '0' && c1 <= '9') || c1 == '"' || c1 == '`' || c1 == '\'' || c1 == '(' || c1 == '-' || c1 == '!' || c1 == '~' {
-						append(value_names, line[:i])
+						append_fast(value_names, line[:i])
 					} else if is_ident_start_char(c1) {
 						ws := k
 						for k < llen && is_ident_continue_char(line[k]) { k += 1 }
 						word := line[ws:k]
 						if word == "struct" || word == "enum" || word == "union" || word == "distinct" || word == "bit_set" || word == "bit_field" {
-							append(type_names, line[:i])
+							append_fast(type_names, line[:i])
 						} else if word == "proc" {
 							has_brace := false
 							if k < llen {
 								has_brace = memchr(rawptr(uintptr(raw_data(line)) + uintptr(k)), '{', llen - k) != nil
 							}
 							if has_brace {
-								append(value_names, line[:i])
+								append_fast(value_names, line[:i])
 							} else {
-								append(type_names, line[:i])
+								append_fast(type_names, line[:i])
 							}
 						} else if word == "true" || word == "false" || word == "nil" {
-							append(value_names, line[:i])
+							append_fast(value_names, line[:i])
 						}
 					}
 				}

@@ -3196,7 +3196,7 @@ parse_struct_field_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Param,
 			field_tag = "soa_split"
 		}
 		for nt in names {
-			append(&fields, ast.Param{name = text_of(file, nt), name_pos = int(nt.pos), tag = field_tag, type_expr = te, is_using = using_field, is_subtype = is_subtype_field})
+			append_fast(&fields, ast.Param{name = text_of(file, nt), name_pos = int(nt.pos), tag = field_tag, type_expr = te, is_using = using_field, is_subtype = is_subtype_field})
 		}
 		if peek_kind(p) == .Comma {
 			skip(p)
@@ -3345,7 +3345,7 @@ parse_enum_member_list :: proc(p: ^Parser, file: ^source.File) -> ([]ast.Enum_Fi
 			}
 			ef.value = val
 		}
-		append(&fields, ef)
+		append_fast(&fields, ef)
 		if peek_kind(p) == .Comma {
 			skip(p)
 			if peek_kind(p) == .RBrace { break }
@@ -5765,7 +5765,7 @@ parse_block :: proc(p: ^Parser, file: ^source.File) -> (stmts: []^ast.Stmt, clos
 			stmt.no_bounds_check = true
 			p.pending_no_bounds_check = false
 		}
-		append(&list, stmt)
+		append_fast(&list, stmt)
 	}
 	end_tok := advance(p)
 	return list[:], int(end_tok.pos), true
@@ -6548,7 +6548,7 @@ parse_comma_expr_list :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, b
 			delete(exprs)
 			return nil, false
 		}
-		append(&exprs, expr)
+		append_fast(&exprs, expr)
 		if peek_kind(p) == .Comma {
 			skip(p)
 			// Trailing comma before a terminator (e.g. `return x, }` in a
@@ -6569,10 +6569,10 @@ parse_local_decl :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	name_toks_buf: [8]lexer.Token
 	name_toks := stack_tokens(name_toks_buf[:])
 	first_tok := advance(p)
-	append(&name_toks, first_tok)
+	append_fast(&name_toks, first_tok)
 	for peek_kind(p) == .Comma && peek_next_kind(p) == .Ident {
 		skip(p)
-		append(&name_toks, advance(p))
+		append_fast(&name_toks, advance(p))
 	}
 	s := new_stmt(p, .Var_Decl, int(first_tok.pos))
 	s.is_static = p.cur_is_static
@@ -6987,7 +6987,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 						nil_node := alloc_expr(p)
 												nil_node.kind = .Nil_Literal
 						nil_node.pos = int(nil_tok.pos)
-						append(&list, nil_node)
+						append_fast(&list, nil_node)
 						if peek_kind(p) == .Comma {
 							skip(p)
 							if peek_kind(p) == .Colon {
@@ -7006,7 +7006,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 					type_node.kind = .Int_Literal
 					type_node.pos = te.pos
 					type_node.type_expr = te
-					append(&list, type_node)
+					append_fast(&list, type_node)
 					if peek_kind(p) == .Comma {
 						skip(p)
 						if peek_kind(p) == .Colon {
@@ -7060,9 +7060,9 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 						range_node.left = lo_expr
 						range_node.right = hi_expr
 						range_node.assert_ok = inclusive
-						append(&list, range_node)
+						append_fast(&list, range_node)
 					} else {
-						append(&list, lo_expr)
+						append_fast(&list, lo_expr)
 					}
 					if peek_kind(p) == .Comma {
 						skip(p)
