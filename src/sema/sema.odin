@@ -8462,32 +8462,31 @@ call_base_name :: #force_inline proc(name: string) -> string #no_bounds_check {
 }
 
 register_proc_index :: proc(program: ^checked.Program, name: string, idx: int) {
-	if program.proc_first_by_name == nil {
-		program.proc_first_by_name = make(map[string]int)
-		program.proc_count_by_name = make(map[string]int)
+	if len(program.proc_first_by_name.hashes) == 0 {
+		// Grown on demand: the main proc loop presizes these before use.
+		strtab.init(&program.proc_first_by_name, 16)
+		strtab.init(&program.proc_count_by_name, 16)
+		strtab.init(&program.proc_base_index, 16)
 	}
-	if _, exists := program.proc_first_by_name[name]; !exists {
-		program.proc_first_by_name[name] = idx
+	if _, exists := strtab.get(&program.proc_first_by_name, name); !exists {
+		_, _ = strtab.set(&program.proc_first_by_name, name, idx)
 	}
-	if c, exists := program.proc_count_by_name[name]; exists {
-		program.proc_count_by_name[name] = c + 1
+	if c := strtab.get_ptr(&program.proc_count_by_name, name); c != nil {
+		c^ += 1
 	} else {
-		program.proc_count_by_name[name] = 1
-	}
-	if program.proc_base_index == nil {
-		program.proc_base_index = make(map[string]int)
+		_, _ = strtab.set(&program.proc_count_by_name, name, 1)
 	}
 	base := call_base_name(name)
-	if _, exists := program.proc_base_index[base]; exists {
-		program.proc_base_index[base] = -1
+	if _, exists := strtab.get(&program.proc_base_index, base); exists {
+		_, _ = strtab.set(&program.proc_base_index, base, -1)
 	} else {
-		program.proc_base_index[base] = idx
+		_, _ = strtab.set(&program.proc_base_index, base, idx)
 	}
 }
 
 find_proc :: proc(program: ^checked.Program, name: string) -> int {
-	if program.proc_first_by_name != nil {
-		if idx, ok := program.proc_first_by_name[name]; ok {
+	if len(program.proc_first_by_name.hashes) > 0 {
+		if idx, ok := strtab.get(&program.proc_first_by_name, name); ok {
 			return idx
 		}
 		return -1
@@ -8502,8 +8501,8 @@ find_proc :: proc(program: ^checked.Program, name: string) -> int {
 
 @(private)
 count_procs_named :: proc(program: ^checked.Program, name: string) -> int {
-	if program.proc_count_by_name != nil {
-		if c, ok := program.proc_count_by_name[name]; ok {
+	if len(program.proc_count_by_name.hashes) > 0 {
+		if c, ok := strtab.get(&program.proc_count_by_name, name); ok {
 			return c
 		}
 		return 0
@@ -23239,8 +23238,8 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			}
 			if callee_index < 0 {
 				if call_has_dollar && !call_is_builtin && !is_intrinsic_base_name(call_cb) {
-					if c.program.proc_base_index != nil {
-						if bidx, bok := c.program.proc_base_index[call_cb]; bok && bidx >= 0 {
+					if len(c.program.proc_base_index.hashes) > 0 {
+						if bidx, bok := strtab.get(&c.program.proc_base_index, call_cb); bok && bidx >= 0 {
 							callee_index = bidx
 						}
 					} else {
@@ -32789,10 +32788,10 @@ types.add_alias(&program.types, cd.name, tid)
 	sp("ast_reach", &t_sp, show_timings)
 	// Presize the by-name proc indexes now that the total is known: they are
 	// filled one entry at a time below and would otherwise rehash repeatedly.
-	if program.proc_first_by_name == nil {
-		program.proc_first_by_name = make(map[string]int, len(file.procs))
-		program.proc_count_by_name = make(map[string]int, len(file.procs))
-		program.proc_base_index = make(map[string]int, len(file.procs))
+	if len(program.proc_first_by_name.hashes) == 0 {
+		strtab.init(&program.proc_first_by_name, len(file.procs))
+		strtab.init(&program.proc_count_by_name, len(file.procs))
+		strtab.init(&program.proc_base_index, len(file.procs))
 	}
 	for &apd, apd_index in file.procs {
 		if is_template[apd_index] {

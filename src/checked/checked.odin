@@ -1,6 +1,7 @@
 package checked
 
 import "../ast"
+import "../strtab"
 import "../types"
 
 // Procedure-local checked tree. This is the last representation before machine
@@ -262,9 +263,9 @@ Program :: struct {
 	enum_names: map[int][]string,
 	enum_values: map[int][]u64,
 	procs: [dynamic]Procedure,
-	proc_first_by_name: map[string]int,
-	proc_count_by_name: map[string]int,
-	proc_base_index: map[string]int,
+	proc_first_by_name: strtab.Str_Table(int),
+	proc_count_by_name: strtab.Str_Table(int),
+	proc_base_index: strtab.Str_Table(int),
 	globals: [dynamic]Global,
 	global_index: map[string]int,
 	global_init_procs: [dynamic]int,
@@ -354,9 +355,9 @@ destroy_program :: proc(program: ^Program) {
 		destroy_procedure(&p)
 	}
 	delete(program.procs)
-	if program.proc_first_by_name != nil { delete(program.proc_first_by_name) }
-	if program.proc_count_by_name != nil { delete(program.proc_count_by_name) }
-	if program.proc_base_index != nil { delete(program.proc_base_index) }
+	strtab.destroy(&program.proc_first_by_name)
+	strtab.destroy(&program.proc_count_by_name)
+	strtab.destroy(&program.proc_base_index)
 	if program.global_index != nil { delete(program.global_index) }
 	for &g in program.globals {
 		if g.string_bytes != nil {
