@@ -4954,8 +4954,14 @@ package dep
 import "../flag"
 when flag.FLAG {
 	gvar: int = 5
+	K :: 5
 	bad: NoSuchType = 1
 	when true { nested: int = 1 }
+}
+when flag.FLAG {
+	CELSE :: 1
+} else {
+	CELSE :: 42
 }
 EOF
 cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'
@@ -4973,6 +4979,46 @@ elif ! grep -q "gvar" "$WHEN_FLAG_DIR/err"; then
 else
 	echo "ok   when_imported_const_excluded (inactive branch not registered)"
 	pass=$((pass + 1))
+fi
+# Constants of an inactive branch are undeclared too.
+cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+main :: proc() { _ = dep.K }
+EOF
+if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+	echo "FAIL when_imported_const_const_excluded: expected compile failure" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   when_imported_const_const_excluded (inactive constant not visible)"
+	pass=$((pass + 1))
+fi
+# ... while a constant selected by an else chain keeps its active value.
+cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+import "core:os"
+main :: proc() {
+	if dep.CELSE != 42 {
+		os.exit(1)
+	}
+	os.exit(42)
+}
+EOF
+got=0
+if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+	"$WHEN_FLAG_DIR/bin" || got=$?
+	if [[ "$got" -eq 42 ]]; then
+		echo "ok   when_imported_const_else_value (exit 42)"
+		pass=$((pass + 1))
+	else
+		echo "FAIL when_imported_const_else_value: expected exit 42, got $got" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL when_imported_const_else_value: compile failed" >&2
+	cat "$WHEN_FLAG_DIR/err" >&2
+	fail=$((fail + 1))
 fi
 # The inactive branch is not checked either: its bogus type must not diagnose.
 cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'

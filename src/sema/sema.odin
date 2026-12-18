@@ -841,13 +841,15 @@ find_const :: proc(env: ^Const_Env, name: string) -> int {
 			if act := find_const_active(env, name); act >= 0 {
 				return act
 			}
-			return idx
+			// Every entry of this name is inactive (its `when` branch is
+			// false): the name is undeclared, like in the oracle.
+			return -1
 		}
 		return -1
 	}
 	for i in 0 ..< len(env.entries) {
 		en := env.entries[i].decl.name
-		if len(en) == len(name) && en == name {
+		if len(en) == len(name) && en == name && const_entry_active(env, i) {
 			return i
 		}
 	}
@@ -870,7 +872,8 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds
 			if act := find_const_active(env, name); act >= 0 {
 				return act
 			}
-			return idx
+			// Every entry of this name is inactive: undeclared.
+			return -1
 		}
 		return -1
 	}
@@ -879,6 +882,9 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds
 			best := -1
 			best_pos := -1
 			for i in ent.list {
+				if !const_entry_active(env, i) {
+					continue
+				}
 				dp := env.entries[i].decl.pos
 				if dp <= pos && dp > best_pos {
 					best = i
@@ -888,7 +894,12 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds
 			if best >= 0 {
 				return best
 			}
-			return ent.list[0]
+			for i in ent.list {
+				if const_entry_active(env, i) {
+					return i
+				}
+			}
+			return -1
 		}
 		return -1
 	}
@@ -897,7 +908,7 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds
 	fallback := -1
 	for i in 0 ..< len(env.entries) {
 		en := env.entries[i].decl.name
-		if len(en) != len(name) || en != name {
+		if len(en) != len(name) || en != name || !const_entry_active(env, i) {
 			continue
 		}
 		if fallback < 0 {
