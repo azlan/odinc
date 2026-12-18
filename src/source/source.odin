@@ -112,7 +112,7 @@ Line_Index :: struct {
 
 // line_index_make builds the sampling table. The borrowed line table must
 // outlive the index (the same File.text lifetime lowering already relies on).
-line_index_make :: proc(f: ^File) -> Line_Index {
+line_index_make :: proc(f: ^File) -> Line_Index #no_bounds_check {
 	ensure_line_starts(f)
 	li: Line_Index
 	li.starts = f.line_starts[:]
@@ -135,15 +135,17 @@ line_index_destroy :: proc(li: ^Line_Index) {
 	li^ = {}
 }
 
-line_index_position :: proc(li: ^Line_Index, offset: int) -> (line, col: int) {
+line_index_position :: proc(li: ^Line_Index, offset: int) -> (line, col: int) #no_bounds_check {
 	n := len(li.starts)
 	off := clamp(offset, 0, li.text_len)
 	if n == 0 {
 		return 1, off + 1
 	}
 	idx := 0
-	if len(li.table) > 0 {
-		idx = li.table[off / LINE_INDEX_STRIDE]
+	if tn := len(li.table); tn > 0 {
+		ti := off / LINE_INDEX_STRIDE
+		if ti >= tn { ti = tn - 1 }
+		idx = li.table[ti]
 	}
 	for idx + 1 < n && li.starts[idx + 1] <= off {
 		idx += 1
