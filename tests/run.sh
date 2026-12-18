@@ -346,9 +346,17 @@ EOF11
 		echo "package emission cache: replayed a procedure with in-range helper code: $map_out" >&2
 		exit 1
 	fi
-	"$CACHE_TMP/map_bin" >/dev/null 2>&1
-	if [[ $? -ne 5 ]]; then
+	map_status=0
+	"$CACHE_TMP/map_bin" >/dev/null 2>&1 || map_status=$?
+	if [[ $map_status -ne 5 ]]; then
 		echo "package emission cache: map-using procedure miscompiled after replay" >&2
+		exit 1
+	fi
+	# The replayed binary must also be byte-identical to a normal build.
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/map-off" ODINC_NO_INCREMENTAL=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_off"
+	if ! cmp -s "$CACHE_TMP/map_off" "$CACHE_TMP/map_bin"; then
+		echo "package emission cache: map-using replay differs from a normal build" >&2
 		exit 1
 	fi
 	echo "package emission cache: ok"
