@@ -888,6 +888,12 @@ SEMICOLON_AFTER: [256]u8
 @(private)
 ASCII_IDENT_CONTINUE: [256]u8
 
+// ASCII_IDENT_CONTINUE2 is indexed by a little-endian u16 read from the source
+// and holds how many of its bytes are identifier continuations (0, 1 or 2), so
+// the identifier scan advances two bytes per table lookup.
+@(private)
+ASCII_IDENT_CONTINUE2: [65536]u8
+
 @(private)
 ASCII_IDENT_START: [256]u8
 
@@ -899,6 +905,8 @@ WS_CLASS: [256]u8
 SEMICOLON_AFTER_PTR: [^]u8
 @(private)
 ASCII_IDENT_CONTINUE_PTR: [^]u8
+@(private)
+ASCII_IDENT_CONTINUE2_PTR: [^]u8
 @(private)
 ASCII_IDENT_START_PTR: [^]u8
 @(private)
@@ -955,8 +963,23 @@ init_semicolon_table :: proc "contextless" () {
 	SEMICOLON_AFTER[int(Token_Kind.Token_Increment)] = 1
 	SEMICOLON_AFTER[int(Token_Kind.Token_Decrement)] = 1
 	SEMICOLON_AFTER[int(Token_Kind.Token_Not)] = 1
+	// Only rows whose first byte continues an identifier are non-zero; the
+	// rest of the (zero-initialized) table already reads 0.
+	for lo in 0 ..< 256 {
+		if ASCII_IDENT_CONTINUE[lo] == 0 {
+			continue
+		}
+		for hi in 0 ..< 256 {
+			v: u8 = 1
+			if ASCII_IDENT_CONTINUE[hi] != 0 {
+				v = 2
+			}
+			ASCII_IDENT_CONTINUE2[(hi << 8) | lo] = v
+		}
+	}
 	SEMICOLON_AFTER_PTR = &SEMICOLON_AFTER[0]
 	ASCII_IDENT_CONTINUE_PTR = &ASCII_IDENT_CONTINUE[0]
+	ASCII_IDENT_CONTINUE2_PTR = &ASCII_IDENT_CONTINUE2[0]
 	ASCII_IDENT_START_PTR = &ASCII_IDENT_START[0]
 	WS_CLASS_PTR = &WS_CLASS[0]
 	SINGLE_CHAR_KIND_PTR = &SINGLE_CHAR_KIND[0]
@@ -1266,6 +1289,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 	ws_addr := uintptr(WS_CLASS_PTR)
 	ident_start_addr := uintptr(ASCII_IDENT_START_PTR)
 	ident_cont_addr := uintptr(ASCII_IDENT_CONTINUE_PTR)
+	ident_cont2_addr := uintptr(ASCII_IDENT_CONTINUE2_PTR)
 	single_addr := uintptr(SINGLE_CHAR_KIND_PTR)
 	semi_addr := uintptr(SEMICOLON_AFTER_PTR)
 	kw_slot_addr := KEYWORD_SLOT_ADDR
@@ -1399,11 +1423,15 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 		}
 
 		if (cast(^u8)(ident_start_addr + uintptr(b0)))^ != 0 {
-				qp := scan_base + uintptr(curr + 1)
-				for (cast(^u8)(ident_cont_addr + uintptr((cast(^u8)qp)^)))^ != 0 {
-					qp = qp + 1
+				p := curr + 1
+				for {
+					v := (cast(^u8)(ident_cont2_addr + uintptr((cast(^u16)(scan_base + uintptr(p)))^)))^
+					p = p + int(v)
+					if v != 2 {
+						break
+					}
 				}
-				q := int(qp - scan_base)
+				q := p
 				if (cast(^u8)(scan_base + uintptr(q)))^ >= 0x80 {
 					// Unicode identifier continuation: finish with the rune loop.
 					if q > curr + 1 {
@@ -1909,9 +1937,11 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 		cap = 32
 	}
 	tokens := non_zero_make([]Token, cap)
-	scan := non_zero_make([]u8, len(file.text) + 1)
+	// +8: the scanners read a u16/u64 ahead of the cursor, so the buffer is
+	// padded with zero bytes past the source (non_zero_make does not zero).
+	scan := non_zero_make([]u8, len(file.text) + 8)
 	copy(scan, file.text)
-	scan[len(file.text)] = 0
+	(cast(^u64)(uintptr(raw_data(scan)) + uintptr(len(file.text))))^ = 0
 	res := lex_tokens(&t, tokens, scan, 0)
 	delete(scan)
 	return res
