@@ -2161,6 +2161,10 @@ When_Frame :: struct {
 	keep_consts_only: bool,
 	prev_cond: ^ast.Expr,
 	prev_neg: bool,
+	// `when cond do <decl>`: the frame covers exactly one declaration and has
+	// no closing brace, so it is popped once the declaration is parsed.
+	do_single: bool,
+	do_start_at: int,
 }
 
 @(private)
@@ -2498,7 +2502,10 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			if safe_when {
 				ast.destroy_expr(cond_expr)
 			}
-			if _, lb_ok := expect(&p, .LBrace); !lb_ok {
+			is_do := peek_do(&p, file)
+			if is_do {
+				skip(&p)
+			} else if _, lb_ok := expect(&p, .LBrace); !lb_ok {
 				break
 			}
 			parent_included := true
@@ -2524,11 +2531,22 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				p.cur_when_cond = cond_expr
 				p.cur_when_neg = false
 			}
+			if is_do {
+				frame.do_single = true
+				frame.do_start_at = p.at
+			}
 			append(&p.when_frames, frame)
 			continue
 		}
-		if peek_kind(&p) == .RBrace && len(p.when_frames) > 0 {
-			skip(&p)
+		pop_do_frame := false
+		if len(p.when_frames) > 0 {
+			top_frame := p.when_frames[len(p.when_frames) - 1]
+			pop_do_frame = top_frame.do_single && p.at > top_frame.do_start_at
+		}
+		if (peek_kind(&p) == .RBrace || pop_do_frame) && len(p.when_frames) > 0 {
+			if !pop_do_frame && peek_kind(&p) == .RBrace {
+				skip(&p)
+			}
 			frame := p.when_frames[len(p.when_frames) - 1]
 			resize(&p.when_frames, len(p.when_frames) - 1)
 			if frame.keep_consts_only {
@@ -2580,6 +2598,19 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			}
 			p.cur_when_cond = frame.prev_cond
 			p.cur_when_neg = frame.prev_neg
+			if pop_do_frame {
+				// A `do` body is one declaration and does not have a closing
+				// brace. Mirror expect_semicolon before a possible `else`.
+				had_semi := false
+				if peek_kind(&p) == .Semicolon {
+					skip(&p)
+					had_semi = true
+				}
+				if !had_semi && peek_kind(&p) == .Kw_Else && peek(&p).line == p.tokens[p.at - 1].line {
+					fail(&p, peek(&p)^, "expected ';', got 'else'")
+					break
+				}
+			}
 			if peek_kind(&p) == .Kw_Else {
 				skip(&p)
 				branch_included := frame.parent_included && !frame.branch_taken
@@ -2614,7 +2645,10 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 					else_cond = frame.cond
 					branch_included = frame.parent_included
 				}
-				if _, lb_ok := expect(&p, .LBrace); !lb_ok {
+				else_is_do := peek_do(&p, file)
+				if else_is_do {
+					skip(&p)
+				} else if _, lb_ok := expect(&p, .LBrace); !lb_ok {
 					break
 				}
 				new_frame: When_Frame
@@ -2633,6 +2667,10 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 					new_frame.branch_taken = true
 					p.cur_when_cond = else_cond
 					p.cur_when_neg = else_neg
+				}
+				if else_is_do {
+					new_frame.do_single = true
+					new_frame.do_start_at = p.at
 				}
 				append(&p.when_frames, new_frame)
 			}
@@ -2918,6 +2956,10 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			continue
 		}
 
+		if peek_do(&p, file) {
+			fail(&p, peek(&p)^, "expected a statement, got 'do'")
+			break
+		}
 		fail(&p, next^, "expected a procedure, constant, or variable declaration")
 		break
 	}
@@ -5540,7 +5582,10 @@ parse_proc :: proc(p: ^Parser, file: ^source.File, is_foreign: bool) -> (pd: ast
 
 @(private)
 parse_block :: proc(p: ^Parser, file: ^source.File) -> (stmts: []^ast.Stmt, close_pos: int, ok: bool) {
-	if open_ok := expect_ok(p, .LBrace); !open_ok {
+	// A block is required here, so report the missing '{' instead of failing
+	// silently: a silent bail-out used to surface as "semantic check failed
+	// without a diagnostic" from the driver.
+	if _, open_ok := expect(p, .LBrace); !open_ok {
 		return nil, 0, false
 	}
 	list := make([dynamic]^ast.Stmt, 0, 8)
@@ -5568,6 +5613,79 @@ parse_block :: proc(p: ^Parser, file: ^source.File) -> (stmts: []^ast.Stmt, clos
 	}
 	end_tok := advance(p)
 	return list[:], int(end_tok.pos), true
+}
+
+// peek_do reports whether the next token is the 'do' keyword. The production
+// lexer has no keyword token for it (it lexes as an identifier), so the parser
+// matches the text, like it does for other contextual words.
+@(private)
+peek_do :: #force_inline proc(p: ^Parser, file: ^source.File) -> bool #no_bounds_check {
+	tok := p.tokens[p.at]
+	return tok.kind == .Ident && text_of(file, tok) == "do"
+}
+
+// do_body_requires_semicolon mirrors the official parser: a simple statement
+// used as a 'do' body still expects a statement terminator, which is why
+// `if x do y = 1 else ...` on one line is rejected there. Defer bodies recurse
+// because the deferred statement is the one that expects the terminator.
+@(private)
+do_body_requires_semicolon :: proc(stmt: ^ast.Stmt) -> bool {
+	if stmt.kind == .Defer && len(stmt.body) == 1 {
+		return do_body_requires_semicolon(stmt.body[0])
+	}
+	#partial switch stmt.kind {
+	case .If, .When, .For, .For_Iter, .Switch, .Block, .Defer:
+		return false
+	}
+	return true
+}
+
+// parse_do_body parses `do <stmt>` as a one-statement body. ctrl_pos is the
+// offset of the controlling token (if/for/when/else); the official parser
+// requires the body to start on that same line.
+@(private)
+parse_do_body :: proc(p: ^Parser, file: ^source.File, ctrl_pos: int, msg: string) -> ([]^ast.Stmt, bool) {
+	do_tok := advance(p)
+	if peek_kind(p) == .Semicolon {
+		fail(p, do_tok, "expected a non-empty statement after 'do'")
+		return nil, false
+	}
+	start := peek(p)
+	stmt, stmt_ok := parse_stmt(p, file)
+	if !stmt_ok {
+		return nil, false
+	}
+	if stmt.kind == .Block {
+		fail(p, start^, "expected a normal statement rather than a block statement")
+		return nil, false
+	}
+	ctrl_line, _ := source.location(file, ctrl_pos)
+	body_line, _ := source.location(file, int(start.pos))
+	if ctrl_line != body_line {
+		fail(p, start^, "the body of a 'do' must be on the same line as %s", msg)
+		return nil, false
+	}
+	if do_body_requires_semicolon(stmt) {
+		next := peek(p)
+		last := p.tokens[p.at - 1]
+		if next.kind != .Semicolon && next.kind != .RBrace && next.kind != .RParen && next.kind != .EOF && next.line == last.line {
+			fail(p, next^, "expected ';', got %s", lexer.token_kind_name(next.kind))
+			return nil, false
+		}
+	}
+	body := make([]^ast.Stmt, 1)
+	body[0] = stmt
+	return body, true
+}
+
+// parse_body_or_do parses either a `{ ... }` block or a `do <stmt>` body.
+@(private)
+parse_body_or_do :: proc(p: ^Parser, file: ^source.File, ctrl_pos: int, msg: string) -> (body: []^ast.Stmt, ok: bool) {
+	if peek_do(p, file) {
+		return parse_do_body(p, file, ctrl_pos, msg)
+	}
+	body, _, ok = parse_block(p, file)
+	return body, ok
 }
 
 @(private)
@@ -5843,6 +5961,12 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 	p.pending_is_thread_local = false
 	p.stmt_reverse = skip_directives(p, file)
 	tok := peek(p)
+	if tok.kind == .Ident && text_of(file, tok^) == "do" {
+		// 'do' only introduces a body for if/when/for/else; anywhere a
+		// statement starts it is unattached.
+		fail(p, tok^, "expected a statement, got 'do'")
+		return nil, false
+	}
 	if tok.kind == .Ident && p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon && p.tokens[p.at + 2].kind == .Kw_Proc && p.tokens[p.at + 3].kind == .LBrace {
 		pgd, pgd_ok := parse_proc_group(p, file)
 		if !pgd_ok {
@@ -6455,7 +6579,7 @@ wrap_init_block :: proc(p: ^Parser, init: ^ast.Stmt, inner: ^ast.Stmt, pos: int)
 parse_if_rest :: proc(p: ^Parser, file: ^source.File, if_pos: int) -> (^ast.Stmt, bool) {
 	s := new_stmt(p, .If, if_pos)
 	init_stmt: ^ast.Stmt = nil
-	if for_header_has_semicolon(p) {
+	if for_header_has_semicolon(p, file) {
 		init_ok: bool
 		init_stmt, init_ok = parse_header_init(p, file)
 		if !init_ok {
@@ -6471,14 +6595,18 @@ parse_if_rest :: proc(p: ^Parser, file: ^source.File, if_pos: int) -> (^ast.Stmt
 	}
 	s.cond = cond
 
-	body, _, body_ok := parse_block(p, file)
+	is_do := peek_do(p, file)
+	body, body_ok := parse_body_or_do(p, file, if_pos, "the if statement")
 	if !body_ok {
 		return nil, false
 	}
 	s.body = body
+	if is_do && peek_kind(p) == .Semicolon && peek_next_kind(p) == .Kw_Else {
+		skip(p)
+	}
 
 	if peek_kind(p) == .Kw_Else {
-		skip(p)
+		else_tok := advance(p)
 		if peek_kind(p) == .Kw_If {
 			else_if_tok := advance(p)
 			nested, nested_ok := parse_if_rest(p, file, int(else_if_tok.pos))
@@ -6496,6 +6624,12 @@ parse_if_rest :: proc(p: ^Parser, file: ^source.File, if_pos: int) -> (^ast.Stmt
 			}
 			else_body := make([]^ast.Stmt, 1)
 			else_body[0] = nested
+			s.else_body = else_body
+		} else if peek_do(p, file) {
+			else_body, else_ok := parse_do_body(p, file, int(else_tok.pos), "'else'")
+			if !else_ok {
+				return nil, false
+			}
 			s.else_body = else_body
 		} else {
 			else_body, _, else_ok := parse_block(p, file)
@@ -6520,15 +6654,19 @@ parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.
 	saved_wn := p.cur_when_neg
 	p.cur_when_cond = cond
 	p.cur_when_neg = false
-	body, _, body_ok := parse_block(p, file)
+	is_do := peek_do(p, file)
+	body, body_ok := parse_body_or_do(p, file, when_pos, "the when statement")
 	p.cur_when_cond = saved_wc
 	p.cur_when_neg = saved_wn
 	if !body_ok {
 		return nil, false
 	}
 	s.body = body
-	if peek_kind(p) == .Kw_Else {
+	if is_do && peek_kind(p) == .Semicolon && peek_next_kind(p) == .Kw_Else {
 		skip(p)
+	}
+	if peek_kind(p) == .Kw_Else {
+		else_tok := advance(p)
 		if peek_kind(p) == .Kw_When {
 			else_when_tok := advance(p)
 			p.cur_when_cond = cond
@@ -6549,7 +6687,13 @@ parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.
 		} else {
 			p.cur_when_cond = cond
 			p.cur_when_neg = true
-			else_body, _, else_ok := parse_block(p, file)
+			else_body: []^ast.Stmt
+			else_ok: bool
+			if peek_do(p, file) {
+				else_body, else_ok = parse_do_body(p, file, int(else_tok.pos), "'else'")
+			} else {
+				else_body, _, else_ok = parse_block(p, file)
+			}
 			p.cur_when_cond = saved_wc
 			p.cur_when_neg = saved_wn
 			if !else_ok {
@@ -6562,7 +6706,7 @@ parse_when_rest :: proc(p: ^Parser, file: ^source.File, when_pos: int) -> (^ast.
 }
 
 @(private)
-for_header_has_semicolon :: proc(p: ^Parser) -> bool #no_bounds_check {
+for_header_has_semicolon :: proc(p: ^Parser, file: ^source.File) -> bool #no_bounds_check {
 	depth := 0
 	for i := p.at; i < len(p.tokens); i += 1 {
 		kind := p.tokens[i].kind
@@ -6572,6 +6716,12 @@ for_header_has_semicolon :: proc(p: ^Parser) -> bool #no_bounds_check {
 		case .RParen, .RBracket:
 			if depth > 0 {
 				depth -= 1
+			}
+		case .Ident:
+			// `for ... do` has no `{`; stop at the body marker instead of
+			// scanning into later statements for a semicolon.
+			if depth == 0 && text_of(file, p.tokens[i]) == "do" {
+				return false
 			}
 		case .LBrace:
 			if depth == 0 {
@@ -6606,7 +6756,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 		s.switch_var_pos = int(var_tok.pos)
 	}
 	init_stmt: ^ast.Stmt = nil
-	if for_header_has_semicolon(p) {
+	if for_header_has_semicolon(p, file) {
 		init_ok: bool
 		init_stmt, init_ok = parse_header_init(p, file)
 		if !init_ok {
@@ -6623,7 +6773,11 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 		}
 		s.expr = tag
 	}
-	if open_ok := expect_ok(p, .LBrace); !open_ok {
+	if peek_do(p, file) {
+		fail(p, peek(p)^, "expected '{', got 'do'")
+		return nil, false
+	}
+	if _, open_ok := expect(p, .LBrace); !open_ok {
 		return nil, false
 	}
 
@@ -6833,9 +6987,9 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 	p.stmt_reverse = false
 	s := new_stmt(p, .For, for_pos)
 
-	// Infinite loop: for { ... }
-	if peek_kind(p) == .LBrace {
-		body, _, body_ok := parse_block(p, file)
+	// Infinite loop: for { ... } / for do ...
+	if peek_kind(p) == .LBrace || peek_do(p, file) {
+		body, body_ok := parse_body_or_do(p, file, for_pos, "the for statement")
 		if !body_ok {
 			return nil, false
 		}
@@ -6855,6 +7009,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 		for si_fi := p.at; si_fi < len(p.tokens); si_fi += 1 {
 			kk_fi := p.tokens[si_fi].kind
 			if kk_fi == .LBrace && depth_fi == 0 { break }
+			if kk_fi == .Ident && depth_fi == 0 && text_of(file, p.tokens[si_fi]) == "do" { break }
 			if kk_fi == .LParen || kk_fi == .LBracket { depth_fi += 1 }
 			if kk_fi == .RParen || kk_fi == .RBracket { depth_fi -= 1 }
 			if kk_fi == .Semicolon && depth_fi == 0 { semi_idx = si_fi; break }
@@ -6948,7 +7103,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 					ast.destroy_expr(iter_expr)
 					return nil, false
 				}
-				body, _, body_ok := parse_block(p, file)
+				body, body_ok := parse_body_or_do(p, file, for_pos, "the for statement")
 				if !body_ok {
 					ast.destroy_expr(iter_expr)
 					ast.destroy_expr(end_expr)
@@ -7053,12 +7208,12 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 				return block, true
 			}
 
-			if peek_kind(p) != .LBrace {
-				fail(p, peek(p)^, "expected '..<', '..=', or '{' after loop expression")
+			if peek_kind(p) != .LBrace && !peek_do(p, file) {
+				fail(p, peek(p)^, "expected '..<', '..=', '{', or 'do' after loop expression")
 				ast.destroy_expr(iter_expr)
 				return nil, false
 			}
-			body, _, body_ok := parse_block(p, file)
+			body, body_ok := parse_body_or_do(p, file, for_pos, "the for statement")
 			if !body_ok {
 				ast.destroy_expr(iter_expr)
 				return nil, false
@@ -7093,7 +7248,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 	}
 
 	// C-style header: for init; cond; post { ... }
-	if for_header_has_semicolon(p) {
+	if for_header_has_semicolon(p, file) {
 		if peek_kind(p) != .Semicolon {
 			init_stmt: ^ast.Stmt
 			init_ok: bool
@@ -7120,7 +7275,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 		if semi_ok := expect_ok(p, .Semicolon); !semi_ok {
 			return nil, false
 		}
-		if peek_kind(p) != .LBrace {
+		if peek_kind(p) != .LBrace && !peek_do(p, file) {
 			saved_suppress := p.suppress_struct_literal
 			p.suppress_struct_literal = true
 			post, post_ok := parse_assign_or_expr(p, file)
@@ -7130,7 +7285,7 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 			}
 			s.post = post
 		}
-		body, _, body_ok := parse_block(p, file)
+		body, body_ok := parse_body_or_do(p, file, for_pos, "the for statement")
 		if !body_ok {
 			return nil, false
 		}
@@ -7138,13 +7293,13 @@ parse_for_rest :: proc(p: ^Parser, file: ^source.File, for_pos: int) -> (^ast.St
 		return s, true
 	}
 
-	// Condition loop: for cond { ... }
+	// Condition loop: for cond { ... } / for cond do ...
 	cond, cond_ok := parse_condition(p, file)
 	if !cond_ok {
 		return nil, false
 	}
 	s.cond = cond
-	body, _, body_ok := parse_block(p, file)
+	body, body_ok := parse_body_or_do(p, file, for_pos, "the for statement")
 	if !body_ok {
 		return nil, false
 	}
