@@ -15,7 +15,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | suite | classification | detail |
 | --- | --- | --- |
 | `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After the fixes below, 12 residual errors in 6 files plus 3 files that still do not build (table below); the remaining subset does not yet build end to end, so no pass count is quoted. |
-| `tests/issues` | **mixed** | 284 directories processed: 85 PASS, 73 PASS (both reject), 65 OUR_BUILD_FAIL, 40 ORACLE_FAIL (odinc accepts what the oracle rejects), 13 DIFF, 8 SKIP. Full table at the end (the table is the first sweep's snapshot; `test_issue_asm_named_register_clobbers`, `test_issue_asm_call_clobbers` and `test_issue_asm_keyword_mnemonic` are PASS now; `test_issue_7089` too). |
+| `tests/issues` | **mixed** | 284 directories processed: 87 PASS, 73 PASS (both reject), 65 OUR_BUILD_FAIL, 40 ORACLE_FAIL (odinc accepts what the oracle rejects), 11 DIFF, 8 SKIP. Full table at the end (the table is the first sweep's snapshot; `test_issue_asm_named_register_clobbers`, `test_issue_asm_call_clobbers` and `test_issue_asm_keyword_mnemonic` are PASS now; `test_issue_7089` too). |
 | `tests/parapoly` | **OUR_BUILD_FAIL** | 23 tests; 49 errors. Clusters: polymorphic parameter defaults (`pp_def_*`), `$T` inside anonymous struct/union parameter types used across nested type expressions, inference through `[dynamic]$E`, `[$N]$T` fixed-vs-enumerated array ambiguity, `#sparse` array arguments, `PP_Vec($T,$N)` specializations. |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -43,6 +43,13 @@ Second round (asm and clobbers):
 | 10 | `proc "naked" ()` | `"naked"` was parsed but dropped, so the backend emitted a full prologue/epilogue; the body's asm `ret` then returned to a stack address (SIGSEGV) | `Proc.naked` -> `checked.Procedure.is_naked`; the backend emits the body with no prologue, no parameter spill and no epilogue, and inlines zero-arg asm template calls so their `ret` returns from the naked proc |
 | 11 | bare `in` in an asm body (`test_issue_asm_keyword_mnemonic`) | `in`/`out` were unsupported and encoded as `ud2` | encode `in`/`out` (implicit accumulator from pinned registers, `dx`/imm port, explicit forms); the binary now segfaults on the privileged port exactly like the oracle |
 | 12 | `[dynamic; 8]union{[dynamic; 8]int}` as a struct-literal field | a fixed-capacity dynamic array interned while its element type was incomplete froze a length offset from the old element size (size 8 instead of 648), so literal writes were based on the wrong layout | recompute fixed-cap dynamic sizes after all unions/structs are laid out and relayout dependents (same fixpoint as stale unions) |
+
+Third round:
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 13 | `Q :: distinct quaternion128; q: Q; q = 1` segfaults | quaternion conversion took the component type from `elem_of(expr.type)`, which for a distinct type is the whole quaternion (32 bytes), so component stores were spaced 32 bytes apart and wrote outside the temporary | strip distincts before reading the component type (conversion and `Complex_Construct`) |
+| 14 | `Type_Info_Struct.equal` is nil for a non-simple struct (`test_issue_equal_proc_dependencies`) | the type-info emitter only generated equality helpers for map keys, never filled the `.equal` field the runtime contract expects | set `.equal` for comparable struct/union type infos that are not Simple_Compare, reusing `ensure_type_equal` |
 
 Also fixed in the merge harness (`tools/mk_official_test.py`, commit `a455ef8`):
 proper `#+build` boolean evaluation for linux/amd64, attribute-aware top-level
