@@ -436,7 +436,11 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 	case .Add, .Sub, .Mul, .SDiv, .UDiv, .SRem, .URem, .And, .Or, .Xor, .Shl, .Shr, .Sar:
 		if !need_args(errs, ctx, len(args), 2) { return }
 		k := types.kind_of(tt, inst.type)
-		if !types.is_integer(tt, inst.type) && k != .Pointer && k != .Multi_Pointer && k != .Rawptr && k != .Bool {
+		// A bit set is an integer-like aggregate: `+`/`-` are union and
+		// difference and the bitwise operators apply word by word, so the
+		// 16-byte pair form is a legal operand even though is_integer does
+		// not list Bit_Set.
+		if !types.is_integer(tt, inst.type) && k != .Pointer && k != .Multi_Pointer && k != .Rawptr && k != .Bool && k != .Bit_Set {
 			verr(errs, "%s: result type %s is not an integer scalar", ctx, types.name_of(tt, inst.type))
 		}
 		for a in args {

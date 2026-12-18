@@ -280,3 +280,32 @@ test_verify_inst_after_terminator :: proc(t: ^testing.T) {
 	defer destroy_errors(&errs)
 	expect_error(t, errs, "instruction after terminator")
 }
+
+@(test)
+test_verify_bit_set_pair_arithmetic :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+	fn: Function
+	function_init(&fn, "bitsetops")
+	defer function_destroy(&fn)
+
+	// A 128-bit bit set is a 16-byte pair: `+`/`-` are union/difference and
+	// the bitwise operators apply word by word, so these are legal operands
+	// even though Bit_Set is not an is_integer kind.
+	bs := types.add_bit_set(&tt, types.INT, 128)
+	b: Builder
+	builder_init(&b, &tt, &fn)
+	add_return_type(&b, bs)
+	switch_block(&b, create_block(&b))
+	a := add_param(&b, bs)
+	c := add_param(&b, bs)
+	u := add(&b, bs, a, c)
+	d := binary(&b, .Sub, bs, u, a)
+	x := binary(&b, .And, bs, u, d)
+	ret(&b, x)
+
+	errs := verify(&fn, &tt)
+	defer destroy_errors(&errs)
+	testing.expectf(t, len(errs) == 0, "expected no errors, got %v", errs)
+}
