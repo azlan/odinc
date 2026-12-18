@@ -19984,7 +19984,7 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 				nil_side := left if left.kind == .Nil_Literal else right
 				other_side := right if left.kind == .Nil_Literal else left
 				other_kind := types.kind_of(&c.program.types, other_side.type)
-				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any && other_kind != .Map && other_kind != .Union && other_kind != .Dynamic && other_kind != .Bit_Set && other_kind != .Typeid && !types.is_enum(&c.program.types, other_side.type) {
+				if other_kind != .Pointer && other_kind != .Multi_Pointer && other_kind != .Slice && other_kind != .String && other_kind != .CString && other_kind != .Procedure && other_kind != .Rawptr && other_kind != .Any && other_kind != .Map && other_kind != .Union && other_kind != .Dynamic && other_kind != .Bit_Set && other_kind != .Typeid && !(other_kind == .Soa && types.type_has_nil(&c.program.types, other_side.type)) && !types.is_enum(&c.program.types, other_side.type) {
 					diag.add(c.diags, e.pos, "cannot compare 'nil' with %s for equality", type_name(&c.program.types, other_side.type))
 					return nil
 				}

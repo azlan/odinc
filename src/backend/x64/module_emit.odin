@@ -4795,12 +4795,28 @@ emit_cstring_match_from_temp :: proc(p: ^Proc_Builder, tag_disp: i32, target: in
 @(private)
 emit_nil_header_comparison :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
+	tt := &p.m.program.types
 	non_nil := expr.right if expr.left.kind == .Nil_Literal else expr.left
 	emit_expr(p, non_nil) // rax = address of {data, len} header
-	mov_r64_m64(e, .RCX, .RAX, 0)
-	if types.kind_of(&p.m.program.types, non_nil.type) != .Any {
-		mov_r64_m64(e, .RDX, .RAX, 8)
-		or_r64_r64(e, .RCX, .RDX)
+	if types.kind_of(tt, non_nil.type) == .Soa {
+		// Official semantics for an #soa: the first column pointer decides,
+		// or len (slice) / cap (dynamic) when there are no columns.
+		soa_id := strip_distinct_mat(tt, non_nil.type)
+		if types.soa_col_count(tt, soa_id) > 0 {
+			mov_r64_m64(e, .RCX, .RAX, 0)
+		} else {
+			off := types.soa_len_offset(tt, soa_id)
+			if types.info_of(tt, soa_id).soa_kind == 3 {
+				off = types.soa_cap_offset(tt, soa_id)
+			}
+			mov_r64_m64(e, .RCX, .RAX, i32(off))
+		}
+	} else {
+		mov_r64_m64(e, .RCX, .RAX, 0)
+		if types.kind_of(tt, non_nil.type) != .Any {
+			mov_r64_m64(e, .RDX, .RAX, 8)
+			or_r64_r64(e, .RCX, .RDX)
+		}
 	}
 	test_r64_r64(e, .RCX, .RCX)
 	cond: Condition
@@ -14470,7 +14486,7 @@ case .Complex_Construct:
 				return
 			}
 		}
-		if (left_kind == .String || left_kind == .Slice || left_kind == .Any || left_kind == .Dynamic || left_kind == .Map) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
+		if (left_kind == .String || left_kind == .Slice || left_kind == .Any || left_kind == .Dynamic || left_kind == .Map || (left_kind == .Soa && types.type_has_nil(&p.m.program.types, expr.left.type))) && (expr.left.kind == .Nil_Literal || expr.right.kind == .Nil_Literal) {
 			emit_nil_header_comparison(p, expr)
 			return
 		}

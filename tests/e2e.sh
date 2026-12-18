@@ -7922,6 +7922,26 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Nil comparison of a #soa value is defined for slice and dynamic arrays (like
+# the oracle): the first column pointer decides. Fixed and fixed-capacity
+# dynamic are not nil-able.
+build_and_run soa_nil_comparison 42 'package main
+import "core:os"
+E :: struct { a: u8, b: u64 }
+main :: proc() {
+	s: #soa[]E
+	if !(s == nil) { os.exit(1) }
+	x := make_soa(#soa[]E, 3)
+	defer delete_soa(x)
+	if x == nil { os.exit(2) }
+	d: #soa[dynamic]E
+	if !(d == nil) { os.exit(3) }
+	d2 := make_soa(#soa[dynamic]E, 0, 4)
+	defer delete_soa(d2)
+	if d2 == nil { os.exit(4) }
+	os.exit(42)
+}'
+
 # Designated #soa literals: a range key fills every slot it covers, gaps stay
 # zero, and a #soa fixed literal keeps its declared length.
 build_and_run soa_fixed_keyed_literal 42 'package main
