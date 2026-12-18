@@ -1,8 +1,9 @@
 # Package-level emission cache
 
-Status: **first slice implemented, off by default** (`ODINC_PKG_EMIT_CACHE=1`).
-Direct backend, dynamic (non-freestanding) output only. Any miss falls back to
-the normal emitter; correctness never depends on the cache.
+Status: **format v2 (cross-shape reuse) implemented, off by default**
+(`ODINC_PKG_EMIT_CACHE=1`). Direct backend, dynamic (non-freestanding) output
+only. Any miss falls back to the normal emitter; correctness never depends on
+the cache.
 
 Related: `docs/export_data_design.md` (the per-package interface cache this
 reuses the key of), `src/backend/x64/pkg_emit_cache.odin`,
@@ -14,9 +15,10 @@ The interface cache lets `check` serve an imported package from its stored
 interface. `build` cannot do that: emission consumes checked bodies. But the
 *machine code* a package produced is itself a cacheable artifact. If the
 package's interface key is unchanged, the same compiler emits the same
-procedures for it; only their position in the module may move (because the main
-package changed). Replaying the bytes instead of re-emitting them removes that
-work from a rebuild.
+procedures for it; only their position in the module - and the program-wide
+indices they reference - may differ because the main package changed.
+Replaying the bytes instead of re-emitting them removes that work from a
+rebuild.
 
 ## 2. What is cached
 
@@ -24,22 +26,22 @@ One blob per package, holding one self-contained record per emitted procedure:
 
 ```
 header   magic[8] "ODINXPK1"
-         u16 version = 1
+         u16 version = 2
          u16 flags
          u64 key.a, u64 key.b            // per-package content key
-         u64 shape_fp                   // program-shape fingerprint (section 4)
-         u32 global_count, i64 global offsets...
+         u64 tls_fp                     // thread-local layout fingerprint
          u32 record_count
 record   string name                    // mangled flattened name
-         i64 text_start                  // module text offset at capture
-         i64 rodata_start, i64 data_start // section lengths at capture
+         i64 text_start                 // module text offset at capture
+         u8 uses_tls                    // procedure computed a TLS address
          u32 text_len, text bytes
-         u32 n_call;        (i64 disp_offset, i64 callee)*
-         u32 n_proc_value;  (i64 disp_offset, i64 callee)*
+         u32 n_call;        (i64 disp_offset, string callee_name)*
+         u32 n_proc_value;  (i64 disp_offset, string callee_name)*
          u32 n_bounds;      (i64 disp_offset)*
          u32 n_reloc;       (u64 offset, u32 kind, u8 target,
-                             u8 reloc_section, string symbol, i64 addend)*
-         u32 n_ti;          (i64 reloc_index_rel, u64 tid)*
+                             u8 reloc_section, u8 class, i64 addend,
+                             i64 own_off, string symbol, string global_name)*
+         u32 n_ti;          (i64 reloc_index_rel, string type_key)*
          u32 n_ti_table;    (i64 reloc_index_rel)*
          u32 rodata_len, rodata bytes
          u32 data_len, data bytes
@@ -48,14 +50,14 @@ record   string name                    // mangled flattened name
 All integers are little-endian fixed width; strings are `u32` length plus
 bytes. `reloc_index_rel` is relative to the record's first relocation. Every
 read is bounds-checked against the blob length before allocation, and the
-header binds the key and the shape fingerprint, so a truncated or foreign file
-is rejected rather than trusted.
+header binds the key, so a truncated or foreign file is rejected rather than
+trusted.
 
 ## 3. Keying
 
 ```
-pkg_key(P)  = H(interface_key(P), "odinc-pkgobj-v1", backend_flags)
-lookup(P)   = H(pkg_key(P), shape_fp)     // file name
+pkg_key(P) = H(interface_key(P), "odinc-pkgobj-v1", backend_flags)
+path(P)    = <cache>/pkgobj/<pkg_key.a><pkg_key.b>.bin
 ```
 
 `interface_key(P)` is the same key the check cache uses
@@ -68,90 +70,101 @@ embed it, exactly as for interfaces. Two programs that import the same package
 at the same flattened index with the same dependencies share entries; a
 different import order does not.
 
-## 4. The shape gate
+There is no shape fingerprint in the key (v1 had one). Everything a record
+embeds from the rest of the program is symbolic and resolved at replay, so a
+different program can reuse entries.
 
-A cached procedure's bytes embed program-wide *indices and offsets*: callee
-procedure indices in call fixups, type IDs in type-info fixups, and global
-`.data` offsets in relocation addends. Replaying it into an arbitrarily
-different program would be wrong. This slice therefore only replays into a
-program with the same shape, fingerprinted as
+## 4. Symbolic relocation
 
-```
-shape_fp = FNV1a(
-    backend, freestanding,
-    for each procedure in order: name, is_foreign,
-    for each global in order:    name, type ID, is_foreign, is_thread_local,
-    type count, types_fingerprint(program),
-)
-```
+| reference | stored as | resolved at replay |
+| --- | --- | --- |
+| call / proc-value fixup | callee procedure name | name -> procedure index (must be reachable) |
+| type-info fixup | canonical type key (`types.type_key`) | key index of the emitting table |
+| `.data` relocation | class `OWN_DATA` + offset in the procedure's contribution, or class `GLOBAL` + global name, or class `RAW` | section base + offset, or `global_offsets[idx]` |
+| `.rodata` relocation | class `OWN_RODATA` + offset | section base + offset |
+| `.symbol` relocation | symbol name and addend | linker |
+| text offsets | absolute at capture | re-based by `new_text_start - old_text_start` |
 
-`types_fingerprint` is the existing type-table shape hash of the daemon's
-`Emit_Cache`. Body-only edits (a changed literal, an added statement, a
-different call argument) keep the shape; adding a type, global, procedure or
-specialization changes it and misses. The blob name binds the shape, so
-entries for different shapes coexist instead of evicting each other.
+`RAW` covers symbol references and addends patched after procedure emission
+(type-info blobs, dense type table). A record is rejected at capture if a
+`.data` reference matches none of those classes, if a `.rodata` reference
+leaves the procedure's own contribution, or if the relocation patches a
+non-text section.
+
+Thread-local addresses are the one value baked into instructions without a
+relocation (`tls offset - aligned template size`). The blob stores a
+fingerprint of the whole TLS layout (offset per TLS global by name, template
+size and alignment) and a procedure marked `uses_tls` is only replayed when it
+matches.
 
 ## 5. Per-procedure soundness conditions
 
 A procedure is stored only when its emitted output depends on nothing but its
-checked body and the shape:
+checked body and the package identity:
 
-- it is reachable, non-foreign, not a generic specialization (a specialization
-  name carries a second `$`; its code depends on bounds chosen by the
-  instantiating package, which are not part of the interface key);
+- it is reachable, non-foreign, and **not a generic specialization** (a
+  specialization name carries a second `$`). A specialization's serial suffix
+  is assigned in global instantiation order, so the same name can mean
+  different bounds in another program; its code depends on bounds chosen by
+  the instantiating package, which are not part of the package key;
 - it emitted no shared helper code inside its range: no helper-call, hasher,
   map-info or map-cell fixups (those helpers are lazily emitted into the text
   and shared between procedures);
-- no `.text` or `.bss` relocation target (`.text` targets are helper offsets,
-  not re-based by a simple text delta);
-- every `.rodata` reference points into the procedure's own rodata span;
-- every `.data` reference points at a global offset or into the procedure's own
-  data span, or is a type-info relocation whose addend is patched after
-  emission;
-- the relocation patches text fields (`.Text`/`Undefined` section).
+- no `.text`/`.bss` relocation target;
+- no call to a generic specialization (same reason as above; the callee would
+  be resolved by a name that is not portable).
 
-At replay time the procedure is emitted again only if the loaded blob's
-`global_offsets` equal the current module's (they encode reachable globals and
-layout), and the current `.rodata`/`.data` lengths equal the recorded
-`rodata_start`/`data_start`. The text delta re-bases every text-relative
-offset, so a package can move when main's code grows. If any condition fails
-the procedure is emitted normally; later records are independent and may still
-replay.
+At replay time a procedure is emitted again only if every symbolic reference
+resolves: callee names to reachable procedures, global names to reachable
+globals, type keys to table entries, TLS layout when used. Each record is
+independent; a failed record falls back to the emitter and later records may
+still replay.
 
 ## 6. Measured result
 
-bst build (single main file, dynamic), 7 interleaved rounds, each round a
-text-only main edit so the whole-program image cache misses; pkg cache seeded
-from an earlier build, each build in a fresh cache directory (the incremental
-daemon is bypassed so only emission differs). 407 procedures replayed per
-cached build; every cached executable was byte-identical to the normal build.
+bst build, 7 interleaved rounds. Each round restores the original source and
+adds a new global plus a use of it in `main`, so the shape changes every round
+and the whole-program image cache misses; the emission store is seeded from an
+earlier build and each build uses a fresh cache directory (the incremental
+daemon is bypassed). 370 procedures replayed per cached build; every cached
+executable was byte-identical to the normal build (`cmp`).
 
 | configuration | best ms | median ms |
 | --- | ---: | ---: |
-| package cache off | 206 | 209 |
-| package cache on | 196 | 198 |
+| package cache off | 207 | 213 |
+| package cache on | 200 | 208 |
 
-Emit phase alone (`-show-timings`), same edits, 5 rounds:
+Emit phase alone (`-show-timings`), 5 rounds on one shape-changing edit:
 
 | configuration | emit ms (per round) | median |
 | --- | --- | ---: |
-| off | 32.3, 30.4, 30.1, 34.0, 31.0 | 31.0 |
-| on | 22.1, 21.6, 28.3, 22.1, 22.8 | 22.1 |
+| off | 30.7, 30.5, 30.9, 30.3, 31.2 | 30.7 |
+| on | 23.0, 23.4, 23.3, 26.2, 26.1 | 23.4 |
 
-About 9 ms of the emit phase (29%) on bst, roughly 5% of the whole build; the
-rest of the build is check and link.
+Retired user-space instructions for the same build (`perf stat -e
+instructions:u`), 5 interleaved rounds:
 
-Byte-identity evidence for a hex-importing program across edits: a comment
-edit, a literal change (same text length), an added statement, a main body
-change and a reachability-changing edit all produced byte-identical
-executables (`cmp`) between cached and normal builds; 351 procedures replayed
-for the shape-preserving edits. A main edit that adds rodata falls back (0
-replayed) and is still byte-identical. Changing a type or the reachable set
-changes the shape and misses, as designed.
+| configuration | instructions (median) |
+| --- | ---: |
+| package cache off | 1,213,063,595 |
+| package cache on | 1,154,310,705 |
 
-The e2e suite covers the positive path (a replay must happen and match a
-normal build) and corrupt-entry rejection (`tests/run.sh`, "package emission
-cache").
+About 7 ms of the emit phase (24%) and 59 M instructions (4.8%) on bst,
+roughly 2% of the whole build wall time; the rest is check and link.
+
+Byte-identity evidence (`cmp` against a normal build):
+
+- hex-importing program, successive edits to `main` (comment, longer string
+  literal, changed array type, added statement): 323 procedures replayed each
+  time, all identical;
+- a *different* hex-importing program (extra global, extra procedure,
+  different `main`): 49 procedures replayed from the first program's store,
+  identical;
+- bst with an added global and helper procedure: 370 procedures replayed
+  from the unedited program's store, identical and runs.
+
+The e2e suite covers same-program replay, cross-program replay and corrupt
+entry rejection (`tests/run.sh`, "package emission cache").
 
 ## 7. Enabling
 
@@ -165,24 +178,24 @@ Entries live in `<ODINC_CACHE_DIR>/pkgobj/`.
 
 ## 8. Remaining work
 
-1. **Cross-shape reuse (the big one).** Replace the shape gate with symbolic
-   relocation: callee indices by procedure name, type IDs by canonical type
-   key, global data addends by global name, and per-package data aggregation
-   with a single base delta. Then an entry is reusable by any program
-   importing the package, not only one with the same procedure/global/type
-   layout. This is the same problem the interface importer solves for types.
-2. **Helper code.** Procedures needing shared hashers, map info or bounds/TLS
-   helpers are not cached. A helper cache keyed by canonical type key (and
-   replayed at a deterministic position) would cover them.
-3. **Specializations.** Cache them under their portable instantiation key
-   (`types.instantiation_key`) once the interface key carries the bounds.
-4. **Incremental daemon integration.** The daemon already keeps a per-proc
-   emission cache in memory; seeding it from (and persisting it to) these
-   blobs would make a daemon restart warm instead of cold.
-5. **Data merging.** Today a record carries its own `.rodata`/`.data`
-   contribution and is replayed only when the section length matches.
-   Aggregating a package's data (and deduplicating strings) would remove that
-   sensitivity to earlier packages.
+1. **Helper code.** Procedures needing shared hashers, map info or TLS helpers
+   are not cached. A helper cache keyed by canonical type key (and replayed at
+   a deterministic position) would cover them; today the helpers are emitted
+   lazily inside whichever procedure first needs them.
+2. **Specializations.** Cache them under their portable instantiation key
+   (`types.instantiation_key`) and let call fixups resolve specialization
+   callees by that key instead of a name. This needs `inst_keys` populated in
+   the build path (today only the interface path captures them) and is the
+   largest remaining coverage item.
+3. **Per-procedure TLS detection.** The TLS fingerprint is entry-wide; a
+   finer per-global comparison would let more entries replay when only
+   unrelated TLS globals differ.
+4. **Incremental daemon integration.** The daemon keeps a per-proc emission
+   cache in memory; seeding it from these blobs (and persisting it back) would
+   make a daemon restart warm instead of cold.
+5. **Data merging/deduplication.** Records carry their own `.rodata`/`.data`
+   contribution; aggregating a package's data and deduplicating strings would
+   shrink blobs and make replay independent of contribution order.
 6. **More coverage.** Freestanding output (entry/TLS helper), the SSA backend,
    and the entry stub/global initializers are still emitted every time.
 7. **Store maintenance.** Trimming by mtime like the whole-program cache.

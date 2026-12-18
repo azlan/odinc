@@ -206,10 +206,10 @@ EOF5
 		echo "package emission cache: store is empty" >&2
 		exit 1
 	fi
-	# A text-only edit keeps the program shape. Build the edited program
-	# normally (fresh dir) and with the store seeded into a fresh dir: the
-	# second build must replay package procedures and produce the same bytes.
-	sed -i 's/return int(b\[0\])/return int(b) + 1/' "$CACHE_TMP/emit_main.odin"
+	# An edit keeps the package keys: build the edited program normally
+	# (fresh dir) and with the store seeded into a fresh dir. The second
+	# build must replay package procedures and produce the same bytes.
+	sed -i 's/return int(b)/return int(b) + 1/' "$CACHE_TMP/emit_main.odin"
 	mkdir -p "$CACHE_TMP/emit-on" "$CACHE_TMP/emit-off"
 	cp -r "$EMIT_SEED/pkgobj" "$CACHE_TMP/emit-on/"
 	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-off" \
@@ -235,6 +235,41 @@ EOF5
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_corrupt"
 	if ! cmp -s "$CACHE_TMP/emit_off" "$CACHE_TMP/emit_corrupt"; then
 		echo "package emission cache: corrupt entry changed the output" >&2
+		exit 1
+	fi
+	# Cross-program reuse: the same package at the same flattened index in a
+	# different program (different procedures, globals and types) must replay
+	# from the same store and still match a normal build byte for byte.
+	cat > "$CACHE_TMP/emit_other.odin" <<'EOF7'
+package main
+
+import "core:encoding/hex"
+
+OTHER: int = 5
+
+other_helper :: proc(v: int) -> int {
+	return v + OTHER
+}
+
+main :: proc() -> int {
+	data := []u8{9, 8, 7}
+	s := hex.encode(data)
+	d, _ := hex.decode(s)
+	return len(d) + other_helper(len(s))
+}
+EOF7
+	mkdir -p "$CACHE_TMP/emit-cross-on" "$CACHE_TMP/emit-cross-off"
+	cp -r "$EMIT_SEED/pkgobj" "$CACHE_TMP/emit-cross-on/"
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-cross-off" \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_other.odin" -o "$CACHE_TMP/emit_other_off"
+	cross_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-cross-on" ODINC_PKG_EMIT_CACHE=1 ODINC_PKG_EMIT_DEBUG=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_other.odin" -o "$CACHE_TMP/emit_other_on" 2>&1)"
+	if ! grep -qE '[1-9][0-9]* proc\(s\) replayed' <<<"$cross_out"; then
+		echo "package emission cache: no cross-program replay: $cross_out" >&2
+		exit 1
+	fi
+	if ! cmp -s "$CACHE_TMP/emit_other_off" "$CACHE_TMP/emit_other_on"; then
+		echo "package emission cache: cross-program replay differs from a normal build" >&2
 		exit 1
 	fi
 	echo "package emission cache: ok"
