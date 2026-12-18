@@ -5182,6 +5182,39 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Regression: `[?]T` infers its length from the designators (one past the
+# highest index, range bounds included), not from the compacted element
+# count, for global and local literals alike.
+build_and_run inferred_array_len_ranges 42 'package main
+G := [?]string{0..<10 = "a", 10..<20 = "b"}
+H := [?]int{2 = 7, 5..<8 = 1}
+main :: proc() -> int {
+	if len(G) != 20 || G[0] != "a" || G[9] != "a" || G[10] != "b" || G[19] != "b" { return 1 }
+	if len(H) != 8 || H[0] != 0 || H[2] != 7 || H[5] != 1 || H[7] != 1 { return 2 }
+	l := [?]string{0..<10 = "a", 10..<20 = "b"}
+	if len(l) != 20 || l[0] != "a" || l[10] != "b" { return 3 }
+	m := [?]int{2 = 7, 5..<8 = 1}
+	if len(m) != 8 || m[2] != 7 || m[7] != 1 { return 4 }
+	return 42
+}'
+
+# Regression: symbolic numeric keys and enum keys extend the inferred `[?]T`
+# length too, and later out-of-order designators do not shrink it.
+build_and_run inferred_array_len_symbolic_keys 42 'package main
+K :: 5
+E :: enum { A, B, C }
+G := [?]int{K = 1, 1..<3 = 2}
+H := [?]int{E.A = 4, E.C = 6}
+main :: proc() -> int {
+	if len(G) != 6 || G[1] != 2 || G[2] != 2 || G[5] != 1 { return 1 }
+	if len(H) != 3 || H[0] != 4 || H[2] != 6 { return 2 }
+	l := [?]int{K = 1, 1..<3 = 2}
+	if len(l) != 6 || l[5] != 1 { return 3 }
+	o := [?]int{3 = 9, 0 = 1}
+	if len(o) != 4 || o[0] != 1 || o[3] != 9 { return 4 }
+	return 42
+}'
+
 expect_reject keyed_array_duplicate_symbolic "duplicate field index 1" 'package main
 K :: 1
 main :: proc() {
