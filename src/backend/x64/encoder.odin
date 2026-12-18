@@ -147,6 +147,17 @@ pop_r64 :: proc(e: ^Emitter, reg: Reg) {
 	append(&e.code, 0x58 + (u8(reg) & 0x07))
 }
 
+// push qword [base + disp] (FF /6): a memory-to-memory scratch with no register
+// clobber (the stack itself is the temporary).
+push_m64 :: proc(e: ^Emitter, base: Reg, disp: i32) {
+	emit_mem_op(e, 0xFF, Reg(6), base, disp, true)
+}
+
+// pop qword [base + disp] (8F /0).
+pop_m64 :: proc(e: ^Emitter, base: Reg, disp: i32) {
+	emit_mem_op(e, 0x8F, Reg(0), base, disp, true)
+}
+
 imul_r64_r64 :: proc(e: ^Emitter, dst, src: Reg) {
 	emit_rex(e, true, dst, src)
 	append(&e.code, 0x0F, 0xAF, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))

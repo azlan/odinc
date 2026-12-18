@@ -1476,6 +1476,53 @@ main :: proc() -> int {
 	return 0
 }`,
 	},
+	{
+		// A 2-word call result defined exactly where a live 2-word value's
+		// spill boundary runs: the boundary moves must not stage through RAX,
+		// which still holds the call's first return word. Regression for the
+		// Mov encoder clobbering a fixed ABI register with its scratch.
+		"pair_call_pair_spill",
+		`package main
+call_base_name :: #force_inline proc(name: string) -> string #no_bounds_check {
+	for i := len(name) - 1; i >= 0; i -= 1 {
+		if name[i] == '$' {
+			return name[i + 1:]
+		}
+	}
+	return name
+}
+same_pkg_base_name :: proc(a, b: string) -> bool #no_bounds_check {
+	if a == b {
+		return true
+	}
+	if call_base_name(a) != call_base_name(b) {
+		return false
+	}
+	ia := -1
+	for i in 0 ..< len(a) {
+		if a[i] == '$' { ia = i; break }
+	}
+	ib := -1
+	for i in 0 ..< len(b) {
+		if b[i] == '$' { ib = i; break }
+	}
+	if ia < 0 || ib < 0 || ia != ib {
+		return false
+	}
+	for i in 0 ..< ia {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+main :: proc() -> int {
+	if !same_pkg_base_name("__pkg1$foo", "__pkg1$foo") { return 1 }
+	if same_pkg_base_name("__pkg1$foo", "__pkg1$bar") { return 2 }
+	if same_pkg_base_name("__pkg1$x", "__pkg1$y") { return 3 }
+	return 0
+}`,
+	},
 }
 
 @(test)

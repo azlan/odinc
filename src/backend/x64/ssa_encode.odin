@@ -3,6 +3,8 @@ package x64
 import ir "../../ir"
 import types "../../types"
 import elf "../../object/elf"
+import "core:fmt"
+import "core:os"
 
 // M8.2: encode MIR to machine code with the existing encoder primitives.
 //
@@ -460,22 +462,43 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Mov:
-		if kind == .F32 || kind == .F64 || inst.a.kind == .XMM || inst.dst.kind == .XMM {
-			// Load straight into the destination XMM when it is physical:
-			// staging through XMM0 would clobber an earlier argument move.
-			if inst.dst.kind == .XMM {
-				enc_load_xmm(s, inst.a, Xmm(u8(inst.dst.id)), is_f32)
+		// Never route a move through a scratch register when both ends are
+		// concrete locations: boundary moves run next to instructions that
+		// still read fixed ABI registers (a call's return in RAX/XMM0), and a
+		// scratch write would destroy the value.
+		if inst.dst.kind == .XMM {
+			enc_load_xmm(s, inst.a, Xmm(u8(inst.dst.id)), is_f32)
+		} else if inst.a.kind == .XMM {
+			enc_store_xmm(s, inst.dst, Xmm(u8(inst.a.id)), is_f32)
+		} else if inst.dst.kind == .GP {
+			enc_load_gp(s, inst.a, Reg(u8(inst.dst.id)))
+		} else if inst.a.kind == .GP {
+			enc_store_gp(s, inst.dst, Reg(u8(inst.a.id)))
+		} else if (inst.dst.kind == .Frame || inst.dst.kind == .Stack) && (inst.a.kind == .Frame || inst.a.kind == .Stack) {
+			// Memory to memory: stage through RAX saved on the stack (the
+			// stack absorbs the temporary; rsp-relative operands shift by the
+			// pushed word).
+			push_r64(e, .RAX)
+			src := inst.a
+			dst := inst.dst
+			sd := src.kind == .Stack ? src.disp + 8 : -src.disp
+			dd := dst.kind == .Stack ? dst.disp + 8 : -dst.disp
+			sb := src.kind == .Stack ? Reg.RSP : Reg.RBP
+			db := dst.kind == .Stack ? Reg.RSP : Reg.RBP
+			if is_f32 {
+				mov_r32_m32(e, .RAX, sb, sd)
+				mov_m32_r64(e, db, dd, .RAX)
 			} else {
-				enc_load_xmm(s, inst.a, .XMM0, is_f32)
-				enc_store_xmm(s, inst.dst, .XMM0, is_f32)
+				mov_r64_m64(e, .RAX, sb, sd)
+				mov_m64_r64(e, db, dd, .RAX)
 			}
+			pop_r64(e, .RAX)
+		} else if kind == .F32 || kind == .F64 {
+			enc_load_xmm(s, inst.a, .XMM0, is_f32)
+			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 		} else {
-			if inst.dst.kind == .GP {
-				enc_load_gp(s, inst.a, Reg(u8(inst.dst.id)))
-			} else {
-				enc_load_gp(s, inst.a, .RAX)
-				enc_store_gp(s, inst.dst, .RAX)
-			}
+			enc_load_gp(s, inst.a, .RAX)
+			enc_store_gp(s, inst.dst, .RAX)
 		}
 
 	case .Mov_Imm:
