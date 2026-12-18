@@ -1,10 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.25 complete (the linear-scan live-range gap the verifier reported
-is fixed - a value live-in to a branch target is now covered from the branch
-- but the wider call-graph rule still fails on a second, semantic linear-scan
-bug, so the rule stays narrow; context support also costs on call-heavy code,
-see M8.25). Opt-in via
+Status: M8.26 complete (the second linear-scan bug is narrowed to gen1
+miscompiling small map/context programs but not isolated; the proposed
+context-copy optimization was analyzed and found not to apply - the common
+context representation is already a pointer - so nothing was kept). Opt-in
+via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +555,49 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.26 evidence
+
+**Second linear-scan bug: narrowed, not fixed.** With the wider rule, gen1
+miscompiles small programs now, so the repro is cheap: `gen1` (the SSA-built
+compiler) exits with signal 11 while building `map_index_pair`, `map_ops`,
+`type_info_of` or `bool_conversions_map_nil` (all compile and run under
+`bin/odinc`). Running it under gdb shows a jump to an unmapped address with
+the return address inside the parser2 code, i.e. a corrupted return address
+or function pointer from a wrong-but-valid write. A prefix bisect over the
+SSA-emitted procedures converges on one tiny parser2 AST constructor each
+time (`ast_asm_group`, `ast_proc_lit`, `ast_field_value`); skipping
+`ast_field_value` alone lets gen1 build the repro, but the constructor's IR
+(and its MIR) is straightforward and correct-looking, so the marginal
+attribution is most likely the demotion cascade of its callers rather than
+the constructor itself. The all-spilled allocator passes the whole chain and
+`ODINC_SSA_NOSPLIT=1` segfaults, so it stays a linear-scan semantic detail
+that the machine verifier does not model.
+
+**Context-copy optimization: does not apply.** The premise (a 112-byte copy
+per callee) holds only for `main`: normal procedures use the runtime's
+pointer representation (`^Context`, 8 bytes - visible in the lowered IR as
+one-word context stores and loads), so there is no copy to elide. An
+aliasing implementation (read the caller's context in place when the body
+never writes it or takes its address) was written and measured: fib30 stayed
+at 95.59M and the other micros were unchanged, so it was not kept. The fib30
+regression (75.39M -> 95.59M vs the pre-context number; direct emitter
+68.7M) is the cost of threading the context through every call - an extra
+argument register and prologue store per call - not a copy.
+
+Evidence:
+
+- **Differential**: `src/ir` 32 test functions pass with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 58 unit tests
+  pass.
+- **Repro**: `gen1 build <map_index_pair>` exits 11; `ODINC_SSA_SKIP=ast_field_value` makes it exit 0 (the built program returns 42).
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664
+  (the wider rule would give bst 215 and self-host 2302 once the bug is
+  fixed).
+- **Instructions**: fib30 95.59M, pressure_loop 210.0M, call_heavy 180.0M,
+  pressure_straight 160 (all unchanged by this round's work).
+- **Suites**: see M8.25; the code is unchanged by this round apart from the
+  documented investigation.
 
 ### M8.25 evidence
 
