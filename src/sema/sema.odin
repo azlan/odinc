@@ -30355,7 +30355,8 @@ ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 			}
 		}
 		return
-	case .Int_Literal, .Float_Literal, .Char_Literal, .Bool_Literal, .Nil_Literal, .String_Literal, .Caller_Location:
+	case .Int_Literal, .Float_Literal, .Char_Literal, .Bool_Literal, .Nil_Literal,
+	     .String_Literal, .Imaginary_Literal, .Caller_Location, .Implicit_Selector, .Uninitialized:
 		return
 	case .Call:
 		name := e.name
@@ -30366,6 +30367,44 @@ ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 				ast_reach_mark_name(r, name)
 			}
 		}
+		if e.left != nil { ast_reach_expr(r, e.left) }
+		for a in e.args {
+			ast_reach_expr(r, a)
+		}
+		if e.type_expr != nil && e.type_expr.array_len_expr != nil {
+			ast_reach_expr(r, e.type_expr.array_len_expr)
+		}
+		return
+	case .Unary, .Address_Of, .Deref, .Or_Return, .Or_Break, .Or_Continue, .Spread,
+	     .Field, .Cast, .Type_Assert, .Hash_Directive:
+		if e.left != nil { ast_reach_expr(r, e.left) }
+		if e.type_expr != nil && e.type_expr.array_len_expr != nil {
+			ast_reach_expr(r, e.type_expr.array_len_expr)
+		}
+		return
+	case .Binary, .Or_Else, .Range_Expr:
+		if e.left != nil { ast_reach_expr(r, e.left) }
+		if e.right != nil { ast_reach_expr(r, e.right) }
+		if e.type_expr != nil && e.type_expr.array_len_expr != nil {
+			ast_reach_expr(r, e.type_expr.array_len_expr)
+		}
+		return
+	case .Ternary:
+		if e.left != nil { ast_reach_expr(r, e.left) }
+		if e.right != nil { ast_reach_expr(r, e.right) }
+		if e.low != nil { ast_reach_expr(r, e.low) }
+		if e.type_expr != nil && e.type_expr.array_len_expr != nil {
+			ast_reach_expr(r, e.type_expr.array_len_expr)
+		}
+		return
+	case .Slice_Expr:
+		if e.left != nil { ast_reach_expr(r, e.left) }
+		if e.low != nil { ast_reach_expr(r, e.low) }
+		if e.high != nil { ast_reach_expr(r, e.high) }
+		if e.type_expr != nil && e.type_expr.array_len_expr != nil {
+			ast_reach_expr(r, e.type_expr.array_len_expr)
+		}
+		return
 	case:
 	}
 	// Guard the common nil children here: most nodes have only one or two
@@ -30389,6 +30428,56 @@ ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 	if st == nil {
 		return
+	}
+	#partial switch st.kind {
+	case .Break, .Continue, .Fallthrough:
+		return
+	case .Expr, .Using:
+		if st.lhs != nil { ast_reach_expr(r, st.lhs) }
+		if st.expr != nil { ast_reach_expr(r, st.expr) }
+		return
+	case .Return, .Var_Decl:
+		if st.lhs != nil { ast_reach_expr(r, st.lhs) }
+		if st.expr != nil { ast_reach_expr(r, st.expr) }
+		for ee in st.exprs {
+			ast_reach_expr(r, ee)
+		}
+		return
+	case .Assign:
+		if st.lhs != nil { ast_reach_expr(r, st.lhs) }
+		for le in st.lhs_list {
+			ast_reach_expr(r, le)
+		}
+		if st.expr != nil { ast_reach_expr(r, st.expr) }
+		for ee in st.exprs {
+			ast_reach_expr(r, ee)
+		}
+		return
+	case .Defer, .Block:
+		for ch in st.body {
+			ast_reach_stmt(r, ch)
+		}
+		return
+	case .If, .When, .For:
+		if st.cond != nil { ast_reach_expr(r, st.cond) }
+		if st.init != nil { ast_reach_stmt(r, st.init) }
+		if st.post != nil { ast_reach_stmt(r, st.post) }
+		for ch in st.body {
+			ast_reach_stmt(r, ch)
+		}
+		for ch in st.else_body {
+			ast_reach_stmt(r, ch)
+		}
+		return
+	case .For_Iter:
+		if st.expr != nil { ast_reach_expr(r, st.expr) }
+		if st.init != nil { ast_reach_stmt(r, st.init) }
+		if st.post != nil { ast_reach_stmt(r, st.post) }
+		for ch in st.body {
+			ast_reach_stmt(r, ch)
+		}
+		return
+	case:
 	}
 	if st.lhs != nil { ast_reach_expr(r, st.lhs) }
 	for le in st.lhs_list {
