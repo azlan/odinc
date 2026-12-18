@@ -59,7 +59,7 @@ Pkg_Key :: struct {
 PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 
 @(private)
-PKG_EMIT_VERSION :: u16(3)
+PKG_EMIT_VERSION :: u16(4)
 
 // Relocation reference classes (see the file comment).
 @(private)
@@ -96,6 +96,21 @@ Pkg_Ti :: struct {
 	key:         string,
 }
 
+// Pkg_Helper is a map-info/map-cell data fixup: the relocation index relative
+// to the record's first relocation, and the canonical key of the type whose
+// helper it references. The helper is re-ensured at replay.
+Pkg_Helper :: struct {
+	rel_off: i64,
+	key:     string,
+}
+
+// Pkg_Hasher is a hasher dispatch fixup: the text displacement and the
+// canonical key of the type whose hasher it calls.
+Pkg_Hasher :: struct {
+	disp_offset: i64,
+	key:         string,
+}
+
 // Pkg_Proc_Record is one procedure's whole contribution to the module.
 // inst_key is the portable instantiation key for a generic specialization
 // ("" for a plain procedure); it is the record's identity, the name is not
@@ -114,8 +129,13 @@ Pkg_Proc_Record :: struct {
 	// Relocation indices of the dense type table, relative to the record's
 	// first relocation.
 	ti_table_relocs: []int,
-	rodata:          []u8,
-	data:            []u8,
+	// Shared helper references, keyed by canonical type key: map info and map
+	// cell data fixups, hasher dispatch fixups. Re-ensured at replay.
+	map_info: []Pkg_Helper,
+	map_cell: []Pkg_Helper,
+	hasher:   []Pkg_Hasher,
+	rodata:   []u8,
+	data:     []u8,
 }
 
 // Pkg_Emit_Entry is one loaded package blob. Strings (record names, callee
@@ -425,6 +445,9 @@ pkg_entry_destroy :: proc(e: ^Pkg_Emit_Entry) {
 		delete(rec.relocations)
 		delete(rec.ti_fixups)
 		delete(rec.ti_table_relocs)
+		delete(rec.map_info)
+		delete(rec.map_cell)
+		delete(rec.hasher)
 	}
 	delete(e.buffer)
 	delete(e.records)
@@ -528,6 +551,30 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		for j in 0 ..< n {
 			rec.ti_table_relocs[j] = int(pk_i64(&r))
 		}
+		n = int(pk_u32(&r))
+		if !r.ok || n < 0 || n > len(e.buffer) {
+			return false
+		}
+		rec.map_info = make([]Pkg_Helper, n)
+		for j in 0 ..< n {
+			rec.map_info[j] = Pkg_Helper{rel_off = pk_i64(&r), key = pk_string(&r)}
+		}
+		n = int(pk_u32(&r))
+		if !r.ok || n < 0 || n > len(e.buffer) {
+			return false
+		}
+		rec.map_cell = make([]Pkg_Helper, n)
+		for j in 0 ..< n {
+			rec.map_cell[j] = Pkg_Helper{rel_off = pk_i64(&r), key = pk_string(&r)}
+		}
+		n = int(pk_u32(&r))
+		if !r.ok || n < 0 || n > len(e.buffer) {
+			return false
+		}
+		rec.hasher = make([]Pkg_Hasher, n)
+		for j in 0 ..< n {
+			rec.hasher[j] = Pkg_Hasher{disp_offset = pk_i64(&r), key = pk_string(&r)}
+		}
 		rec.rodata = pk_bytes(&r, int(pk_u32(&r)))
 		rec.data = pk_bytes(&r, int(pk_u32(&r)))
 		if !r.ok {
@@ -581,6 +628,16 @@ pkg_reloc_is_patched_later :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, rel_
 	}
 	for idx in m.ti_table_relocs[rr.ti_table_relocs.lo:rr.ti_table_relocs.hi] {
 		if idx == rel_index {
+			return true
+		}
+	}
+	for fix in m.map_info_fixups[rr.map_info_fixups.lo:rr.map_info_fixups.hi] {
+		if fix.reloc_index == rel_index {
+			return true
+		}
+	}
+	for fix in m.map_cell_fixups[rr.map_cell_fixups.lo:rr.map_cell_fixups.hi] {
+		if fix.reloc_index == rel_index {
 			return true
 		}
 	}
@@ -720,14 +777,28 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 	if pkg_proc_emitted_helpers(m, rr) {
 		return pkg_reject(pd.name, "emitted a shared helper inside its range")
 	}
-	if rr.hasher_value_fixups.hi > rr.hasher_value_fixups.lo {
-		return pkg_reject(pd.name, "hasher value fixups")
+	// Helper references are stored by canonical type key and re-ensured at
+	// replay; only a type without a portable key blocks the record.
+	for fix in m.hasher_value_fixups[rr.hasher_value_fixups.lo:rr.hasher_value_fixups.hi] {
+		key, key_ok := types.type_key_ok(&m.program.types, fix.tid)
+		delete(key)
+		if !key_ok {
+			return pkg_reject(pd.name, "hasher type without a portable key")
+		}
 	}
-	if rr.map_info_fixups.hi > rr.map_info_fixups.lo {
-		return pkg_reject(pd.name, "map info fixups")
+	for fix in m.map_info_fixups[rr.map_info_fixups.lo:rr.map_info_fixups.hi] {
+		key, key_ok := types.type_key_ok(&m.program.types, fix.tid)
+		delete(key)
+		if !key_ok {
+			return pkg_reject(pd.name, "map info type without a portable key")
+		}
 	}
-	if rr.map_cell_fixups.hi > rr.map_cell_fixups.lo {
-		return pkg_reject(pd.name, "map cell fixups")
+	for fix in m.map_cell_fixups[rr.map_cell_fixups.lo:rr.map_cell_fixups.hi] {
+		key, key_ok := types.type_key_ok(&m.program.types, fix.tid)
+		delete(key)
+		if !key_ok {
+			return pkg_reject(pd.name, "map cell type without a portable key")
+		}
 	}
 	for fix in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
 		if fix.callee < 0 || fix.callee >= len(m.program.procs) {
@@ -977,6 +1048,31 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			return false
 		}
 	}
+	// Helper references are resolved first: ensuring a helper creates the
+	// globals (map info, map cell, reciprocal tables) and text this record's
+	// relocations point at, so they must exist before those resolve. A failed
+	// helper leaves unused helper code behind, never a wrong module.
+	for fix in rec.map_info {
+		tid, ok := pkg_resolve_type(c, m, fix.key)
+		if !ok || ensure_map_info(m, tid) < 0 {
+			if c.debug { fmt.eprintfln("pkg emit: unresolved map info type %q in %q", fix.key, pd.name) }
+			return false
+		}
+	}
+	for fix in rec.map_cell {
+		tid, ok := pkg_resolve_type(c, m, fix.key)
+		if !ok || ensure_map_cell_info(m, tid) < 0 {
+			if c.debug { fmt.eprintfln("pkg emit: unresolved map cell type %q in %q", fix.key, pd.name) }
+			return false
+		}
+	}
+	for fix in rec.hasher {
+		tid, ok := pkg_resolve_type(c, m, fix.key)
+		if !ok || ensure_type_hasher(m, tid) < 0 {
+			if c.debug { fmt.eprintfln("pkg emit: unresolved hasher type %q in %q", fix.key, pd.name) }
+			return false
+		}
+	}
 
 	start := len(m.e.code)
 	delta := start - rec.text_start
@@ -1047,6 +1143,27 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 		append(&m.ti_table_relocs, reloc_base + rel)
 	}
 	live.ti_table_relocs = Span{lo = lo, hi = len(m.ti_table_relocs)}
+
+	lo = len(m.map_info_fixups)
+	for fix in rec.map_info {
+		tid, _ := pkg_resolve_type(c, m, fix.key)
+		append(&m.map_info_fixups, Data_Reloc_Fixup{reloc_index = reloc_base + int(fix.rel_off), tid = tid})
+	}
+	live.map_info_fixups = Span{lo = lo, hi = len(m.map_info_fixups)}
+
+	lo = len(m.map_cell_fixups)
+	for fix in rec.map_cell {
+		tid, _ := pkg_resolve_type(c, m, fix.key)
+		append(&m.map_cell_fixups, Data_Reloc_Fixup{reloc_index = reloc_base + int(fix.rel_off), tid = tid})
+	}
+	live.map_cell_fixups = Span{lo = lo, hi = len(m.map_cell_fixups)}
+
+	lo = len(m.hasher_value_fixups)
+	for fix in rec.hasher {
+		tid, _ := pkg_resolve_type(c, m, fix.key)
+		append(&m.hasher_value_fixups, Hasher_Fixup{disp_offset = int(fix.disp_offset) + delta, tid = tid})
+	}
+	live.hasher_value_fixups = Span{lo = lo, hi = len(m.hasher_value_fixups)}
 
 	lo = len(m.rodata)
 	append(&m.rodata, ..rec.rodata)
@@ -1173,6 +1290,27 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 		pw_u32(&w, u32(rr.ti_table_relocs.hi - rr.ti_table_relocs.lo))
 		for idx in m.ti_table_relocs[rr.ti_table_relocs.lo:rr.ti_table_relocs.hi] {
 			pw_i64(&w, i64(idx - rr.relocations.lo))
+		}
+		pw_u32(&w, u32(rr.map_info_fixups.hi - rr.map_info_fixups.lo))
+		for fix in m.map_info_fixups[rr.map_info_fixups.lo:rr.map_info_fixups.hi] {
+			key, _ := types.type_key_ok(&m.program.types, fix.tid)
+			pw_i64(&w, i64(fix.reloc_index - rr.relocations.lo))
+			pw_string(&w, key)
+			delete(key)
+		}
+		pw_u32(&w, u32(rr.map_cell_fixups.hi - rr.map_cell_fixups.lo))
+		for fix in m.map_cell_fixups[rr.map_cell_fixups.lo:rr.map_cell_fixups.hi] {
+			key, _ := types.type_key_ok(&m.program.types, fix.tid)
+			pw_i64(&w, i64(fix.reloc_index - rr.relocations.lo))
+			pw_string(&w, key)
+			delete(key)
+		}
+		pw_u32(&w, u32(rr.hasher_value_fixups.hi - rr.hasher_value_fixups.lo))
+		for fix in m.hasher_value_fixups[rr.hasher_value_fixups.lo:rr.hasher_value_fixups.hi] {
+			key, _ := types.type_key_ok(&m.program.types, fix.tid)
+			pw_i64(&w, i64(fix.disp_offset))
+			pw_string(&w, key)
+			delete(key)
 		}
 		pw_bytes(&w, m.rodata[rr.rodata.lo:rr.rodata.hi])
 		pw_bytes(&w, m.data[rr.data.lo:rr.data.hi])

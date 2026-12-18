@@ -44,6 +44,9 @@ record   string name                    // mangled flattened name
                              i64 own_off, string symbol, string global_name)*
          u32 n_ti;          (i64 reloc_index_rel, string type_key)*
          u32 n_ti_table;    (i64 reloc_index_rel)*
+         u32 n_map_info;    (i64 reloc_index_rel, string type_key)*
+         u32 n_map_cell;    (i64 reloc_index_rel, string type_key)*
+         u32 n_hasher;      (i64 disp_offset, string type_key)*
          u32 rodata_len, rodata bytes
          u32 data_len, data bytes
 ```
@@ -81,6 +84,8 @@ different program can reuse entries.
 | --- | --- | --- |
 | call / proc-value fixup | callee procedure name, or portable instantiation key for a generic specialization | name/key -> procedure index (must be reachable) |
 | type-info fixup | canonical type key (`types.type_key`) | key index of the emitting table |
+| map info / map cell data fixup | canonical type key | helper re-ensured for that type |
+| hasher dispatch fixup | canonical type key | hasher re-ensured for that type |
 | `.data` relocation | class `OWN_DATA` + offset in the procedure's contribution, or class `GLOBAL` + global name, or class `RAW` | section base + offset, or `global_offsets[idx]` |
 | `.rodata` relocation | class `OWN_RODATA` + offset | section base + offset |
 | `.symbol` relocation | symbol name and addend | linker |
@@ -186,10 +191,12 @@ Entries live in `<ODINC_CACHE_DIR>/pkgobj/`.
 
 ## 8. Remaining work
 
-1. **Helper code.** Procedures needing shared hashers, map info or TLS helpers
-   are not cached. A helper cache keyed by canonical type key (and replayed at
-   a deterministic position) would cover them; today the helpers are emitted
-   lazily inside whichever procedure first needs them.
+1. **Helper code.** Helper *references* are cached by canonical type key and
+   re-ensured at replay (map info, map cells, hashers). Procedures that
+   emitted the helper code itself inside their range are still rejected (the
+   helper would be duplicated); a per-helper content record is the next step.
+   TLS layout identity is still entry-wide (a canonical name-sorted layout is
+   in place, but the reachable TLS global set can still differ).
 2. **Specializations.** Done: records and call fixups use the portable
    instantiation key, captured in every build that has an emission cache in
    play (`sema.check(..., capture_insts = true)`). bst replays 450 procedures

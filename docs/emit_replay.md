@@ -253,16 +253,23 @@ saved work is real (~50 ms of sema). A small fully covered program prunes,
 replays and matches a normal build byte for byte.
 
 Progress since (docs/iface_payload_manifest.md): specialization records are
-now re-linked into their procedure groups on import, so the `copy` group of a
-pruned runtime rebuilds and a parsed package calling `copy(...)` resolves. On
-bst the pruned check now completes instead of failing, which also removed the
+re-linked into their procedure groups on import, so the `copy` group of a
+pruned runtime rebuilds and a parsed package calling `copy(...)` resolves; the
+bst pruned check now completes instead of failing, which also removed the
 `__init_context` and `copy_slice` misses. File-scoped names (`$fileN`) are
 stored as plain procedures and no-text stubs (builtin wrappers, foreign stubs)
-are exempt from the strict invariant. The remaining miss class is procedures
-that reference shared map helper code (`_fmt_arg`, `tracking_allocator_proc`),
-then TLS layout identity and specializations with non-portable bounds - the
-helper-code record design in `docs/iface_payload_manifest.md` is the last big
-piece before pruning can win.
+are exempt from the strict invariant. The package emission record now carries
+shared helper references (map info, map cells, hashers) by canonical type key
+and re-ensures them at replay (format v4), and the TLS layout is canonical
+(name-sorted) so it no longer depends on program order.
+
+Pruning still retries, in this order: TLS layout identity (the reachable TLS
+global set can still differ, since a TLS access is a baked displacement with no
+relocation to follow), compiler-generated globals such as
+`__odinc_static_224_MAP_CELL_RECIPROCALS`, and procedures that exist only when
+a body is checked (`__pkg8$decode_rune_in_string`). None of them is a stub
+risk - the strict invariant aborts and the build retries from source - but
+each keeps the attempt from winning.
 
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent

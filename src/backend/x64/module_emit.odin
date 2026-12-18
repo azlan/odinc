@@ -19228,10 +19228,30 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		tls_cur := 0
 		tls_any := false
 		tls_align := 1
+		// The layout is canonical (sorted by global name), not program order:
+		// offsets are baked into instructions without relocations, so a pruned
+		// program that materializes the same TLS globals in a different order
+		// must still produce the same layout (and the same layout fingerprint
+		// for the emission caches).
+		tls_indices := make([dynamic]int, 0, 8)
+		defer delete(tls_indices)
 		for &g_tls, i_tls in program.globals {
 			if !g_tls.is_thread_local || !m.reachable_globals[i_tls] || g_tls.is_foreign {
 				continue
 			}
+			append(&tls_indices, i_tls)
+		}
+		for a in 1 ..< len(tls_indices) {
+			v := tls_indices[a]
+			b := a
+			for b > 0 && program.globals[tls_indices[b - 1]].name > program.globals[v].name {
+				tls_indices[b] = tls_indices[b - 1]
+				b -= 1
+			}
+			tls_indices[b] = v
+		}
+		for i_tls in tls_indices {
+			g_tls := &program.globals[i_tls]
 			tls_any = true
 			sz_tls := types.size_of(&program.types, g_tls.type)
 			al_tls := types.align_of(&program.types, g_tls.type)
