@@ -193,6 +193,16 @@ Const_Decl :: struct {
 	is_poly_nested: bool,
 }
 
+// When_Tag marks a declaration produced by a deferred file-scope `when`
+// branch. `cond` is the accumulated condition of every enclosing branch (the
+// declaration is active when it is true); `is_else` records that some
+// enclosing branch is an else branch, whose declarations are dropped (constants
+// excepted) when the condition cannot be evaluated yet.
+When_Tag :: struct {
+	cond:    ^Expr,
+	is_else: bool,
+}
+
 Global_Decl :: struct {
 	name: string,
 	privacy: Privacy,
@@ -205,6 +215,7 @@ Global_Decl :: struct {
 	type_expr: ^Type_Expr,
 	expr: ^Expr,
 	pos: int,
+	when_tag: When_Tag,
 }
 
 Struct_Decl :: struct {
@@ -220,6 +231,7 @@ Struct_Decl :: struct {
 	fields: []Param,
 	pos: int,
 	end_pos: int,
+	when_tag: When_Tag,
 }
 
 Enum_Field :: struct {
@@ -237,6 +249,7 @@ Enum_Decl :: struct {
 	fields: []Enum_Field,
 	pos: int,
 	end_pos: int,
+	when_tag: When_Tag,
 }
 
 Proc_Group_Decl :: struct {
@@ -246,6 +259,7 @@ Proc_Group_Decl :: struct {
 	name_pos: int,
 	pos: int,
 	members: []string,
+	when_tag: When_Tag,
 }
 
 Proc_Type_Decl :: struct {
@@ -254,6 +268,7 @@ Proc_Type_Decl :: struct {
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	pos: int,
+	when_tag: When_Tag,
 }
 
 Union_Decl :: struct {
@@ -266,6 +281,7 @@ Union_Decl :: struct {
 	variants: []^Type_Expr,
 	pos: int,
 	end_pos: int,
+	when_tag: When_Tag,
 }
 
 Simd_Decl :: struct {
@@ -278,6 +294,7 @@ Simd_Decl :: struct {
 	when_cond: ^Expr,
 	when_else: ^Type_Expr,
 	pos: int,
+	when_tag: When_Tag,
 }
 
 Bit_Set_Decl :: struct {
@@ -286,6 +303,7 @@ Bit_Set_Decl :: struct {
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	pos: int,
+	when_tag: When_Tag,
 }
 
 Distinct_Decl :: struct {
@@ -294,6 +312,7 @@ Distinct_Decl :: struct {
 	name_pos: int,
 	underlying: ^Type_Expr,
 	pos: int,
+	when_tag: When_Tag,
 }
 
 Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In_Out_By_Ptr }
@@ -328,6 +347,7 @@ Proc :: struct {
 	body: []^Stmt,
 	pos: int,
 	end_pos: int,
+	when_tag: When_Tag,
 	is_foreign: bool,
 	is_stub: bool,
 	is_test: bool,
@@ -384,6 +404,7 @@ Foreign_Lib :: struct {
 	// environment. Not owned; lives in the file's expression chunks.
 	spec_expr: ^Expr,
 	pos: int,
+	when_tag: When_Tag,
 }
 
 Import_Decl :: struct {

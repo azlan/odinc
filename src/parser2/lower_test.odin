@@ -165,6 +165,43 @@ when ODIN_TEST {
 	set_test_mode(false)
 }
 
+// A `when` the parser cannot decide is lowered with both branches, and every
+// declaration carries the accumulated condition tag sema prunes on.
+@(test)
+test_lower_deferred_when_tags :: proc(t: ^testing.T) {
+	f, ok := lower_text(t, `package test
+
+when UNKNOWN_COND {
+	g: int = 1
+	when UNKNOWN2 { nested: int = 2 }
+} else {
+	g2: int = 3
+}
+`)
+	if !ok || f == nil {
+		return
+	}
+	defer ast.destroy_file(f)
+	tags: map[string]ast.When_Tag
+	defer delete(tags)
+	for gd in f.globals {
+		tags[gd.name] = gd.when_tag
+	}
+	g, g_ok := tags["g"]
+	testing.expect(t, g_ok)
+	testing.expect(t, g.cond != nil)
+	testing.expect(t, !g.is_else)
+	g2, g2_ok := tags["g2"]
+	testing.expect(t, g2_ok)
+	testing.expect(t, g2.cond != nil)
+	testing.expect(t, g2.is_else)
+	nested, n_ok := tags["nested"]
+	testing.expect(t, n_ok)
+	testing.expect(t, nested.cond != nil)
+	// The nested tag is the conjunction of its parent and its own condition.
+	testing.expect(t, nested.cond != g.cond)
+}
+
 // #no_bounds_check is a statement state flag. A `:=` declaration is lowered
 // into a freshly allocated statement, so the flag has to be re-applied to the
 // returned node or it is silently dropped (and bounds checks stay enabled).

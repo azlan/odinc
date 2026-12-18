@@ -4928,6 +4928,110 @@ else
 	fail=$((fail + 1))
 fi
 
+# Same through a condition that only resolves in sema (an imported constant):
+# both branches are lowered and tagged, and only the active one is registered.
+WHEN_FLAG_DIR="$TMP/when_flag"
+mkdir -p "$WHEN_FLAG_DIR/flag" "$WHEN_FLAG_DIR/dep"
+printf 'package flag\nFLAG :: false\n' > "$WHEN_FLAG_DIR/flag/flag.odin"
+cat > "$WHEN_FLAG_DIR/dep/dep.odin" <<'EOF'
+package dep
+import "../flag"
+when flag.FLAG {
+	gvar: int = 5
+	bad: NoSuchType = 1
+	when true { nested: int = 1 }
+}
+EOF
+cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+main :: proc() { _ = dep.gvar }
+EOF
+if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+	echo "FAIL when_imported_const_excluded: expected compile failure" >&2
+	fail=$((fail + 1))
+elif ! grep -q "gvar" "$WHEN_FLAG_DIR/err"; then
+	echo "FAIL when_imported_const_excluded: missing diagnostic for guarded global" >&2
+	cat "$WHEN_FLAG_DIR/err" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   when_imported_const_excluded (inactive branch not registered)"
+	pass=$((pass + 1))
+fi
+# The inactive branch is not checked either: its bogus type must not diagnose.
+cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'
+package main
+main :: proc() {}
+EOF
+if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+	echo "ok   when_imported_const_no_diag (inactive branch not checked)"
+	pass=$((pass + 1))
+else
+	echo "FAIL when_imported_const_no_diag: unexpected diagnostics" >&2
+	cat "$WHEN_FLAG_DIR/err" >&2
+	fail=$((fail + 1))
+fi
+# ... and a nested `when` inside the inactive branch is inactive too.
+cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+main :: proc() { _ = dep.nested }
+EOF
+if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+	echo "FAIL when_imported_const_nested: expected compile failure" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   when_imported_const_nested (nested branch follows its parent)"
+	pass=$((pass + 1))
+fi
+# Flip the imported constant: the branch becomes active.
+printf 'package flag\nFLAG :: true\n' > "$WHEN_FLAG_DIR/flag/flag.odin"
+cat > "$WHEN_FLAG_DIR/dep/dep.odin" <<'EOF'
+package dep
+import "../flag"
+when flag.FLAG {
+	gvar: int = 40
+	when true { nested: int = 2 }
+} else {
+	fallback: int = 1
+}
+EOF
+cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+main :: proc() -> int {
+	return dep.gvar + dep.nested
+}
+EOF
+if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+	got=0
+	"$WHEN_FLAG_DIR/bin" || got=$?
+	if [[ "$got" -eq 42 ]]; then
+		echo "ok   when_imported_const_included (exit 42)"
+		pass=$((pass + 1))
+	else
+		echo "FAIL when_imported_const_included: expected exit 42, got $got" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL when_imported_const_included: compile failed" >&2
+	cat "$WHEN_FLAG_DIR/err" >&2
+	fail=$((fail + 1))
+fi
+# The else branch is now inactive: its declaration must be gone.
+cat > "$WHEN_FLAG_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+main :: proc() { _ = dep.fallback }
+EOF
+if "$ODIN_BIN" build "$WHEN_FLAG_DIR/main.odin" -o "$WHEN_FLAG_DIR/bin" >"$WHEN_FLAG_DIR/out" 2>"$WHEN_FLAG_DIR/err"; then
+	echo "FAIL when_imported_const_else_excluded: expected compile failure" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   when_imported_const_else_excluded (else branch pruned)"
+	pass=$((pass + 1))
+fi
+
 build_and_run ternary_implicit_selectors 42 'package main
 Color :: enum { Red, Green = 5, Blue }
 use_color :: proc(c: Color) -> int { return int(c) }

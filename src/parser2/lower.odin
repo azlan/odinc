@@ -73,6 +73,142 @@ when_cond_eval :: proc(l: ^Lower, e: ^ast.Expr) -> (val: bool, ok: bool) {
 	return false, false
 }
 
+// Declaration lists a deferred `when` branch can append to. Nested_* entries
+// are hoisted into their main list at the end of lowering, after the tags are
+// assigned, so a range always describes the final entries.
+When_List :: enum u8 {
+	Procs, Groups, Globals, Structs, Enums, Unions, Distincts, Bit_Sets, Simds, Proc_Types, Foreign_Libs,
+	Nested_Procs, Nested_Groups, Nested_Structs, Nested_Enums, Nested_Unions, Nested_Distincts, Nested_Bit_Sets, Nested_Simds, Nested_Globals,
+}
+
+WHEN_LIST_COUNT :: len(When_List)
+
+When_Range :: struct {
+	list: When_List,
+	lo:   int,
+	hi:   int,
+}
+
+When_Frame :: struct {
+	tag:         ast.When_Tag,
+	ranges_from: int,
+	ranges_to:   int,
+}
+
+when_list_len :: proc(l: ^Lower, list: When_List) -> int {
+	switch list {
+	case .Procs:           return len(l.procs)
+	case .Groups:          return len(l.proc_groups)
+	case .Globals:         return len(l.globals)
+	case .Structs:         return len(l.structs)
+	case .Enums:           return len(l.enums)
+	case .Unions:          return len(l.unions)
+	case .Distincts:       return len(l.distincts)
+	case .Bit_Sets:        return len(l.bit_sets)
+	case .Simds:           return len(l.simd_types)
+	case .Proc_Types:      return len(l.proc_types)
+	case .Foreign_Libs:    return len(l.foreign_libs)
+	case .Nested_Procs:    return len(l.helper.nested_procs)
+	case .Nested_Groups:   return len(l.helper.nested_groups)
+	case .Nested_Structs:  return len(l.helper.nested_structs)
+	case .Nested_Enums:    return len(l.helper.nested_enums)
+	case .Nested_Unions:   return len(l.helper.nested_unions)
+	case .Nested_Distincts: return len(l.helper.nested_distincts)
+	case .Nested_Bit_Sets: return len(l.helper.nested_bit_sets)
+	case .Nested_Simds:    return len(l.helper.nested_simd_types)
+	case .Nested_Globals:  return len(l.helper.nested_globals)
+	}
+	return 0
+}
+
+when_snapshot :: proc(l: ^Lower) -> [WHEN_LIST_COUNT]int {
+	snap: [WHEN_LIST_COUNT]int
+	for li in 0 ..< WHEN_LIST_COUNT {
+		snap[li] = when_list_len(l, When_List(li))
+	}
+	return snap
+}
+
+// when_record_ranges appends one range per list that grew since `snap`.
+when_record_ranges :: proc(l: ^Lower, snap: [WHEN_LIST_COUNT]int) {
+	for li in 0 ..< WHEN_LIST_COUNT {
+		list := When_List(li)
+		lo := snap[li]
+		hi := when_list_len(l, list)
+		if hi > lo {
+			append(&l.when_ranges, When_Range{list = list, lo = lo, hi = hi})
+		}
+	}
+}
+
+push_when_frame :: proc(l: ^Lower, tag: ast.When_Tag) -> int {
+	append(&l.when_frames, When_Frame{tag = tag, ranges_from = len(l.when_ranges)})
+	return len(l.when_frames) - 1
+}
+
+pop_when_frame :: proc(l: ^Lower, frame: int) {
+	l.when_frames[frame].ranges_to = len(l.when_ranges)
+}
+
+// when_extend_tag combines the enclosing branch tag with this branch's
+// condition: the declaration is active when every enclosing condition holds
+// and this one does (inverted by `neg`).
+when_extend_tag :: proc(l: ^Lower, parent: ast.When_Tag, cond: ^ast.Expr, neg: bool, is_else: bool) -> ast.When_Tag {
+	c := cond
+	if neg {
+		nn := new_expr_node(l)
+		nn.kind = .Unary
+		nn.unary_op = .Not
+		nn.left = cond
+		c = nn
+	}
+	if parent.cond != nil {
+		nn := new_expr_node(l)
+		nn.kind = .Binary
+		nn.binary_op = .LAnd
+		nn.left = parent.cond
+		nn.right = c
+		c = nn
+	}
+	return ast.When_Tag{cond = c, is_else = parent.is_else || is_else}
+}
+
+// assign_when_tags stamps every declaration of a deferred branch with its
+// accumulated condition. Frames are in pre-order, so a nested branch
+// overwrites its parent's tag with the more specific combined one.
+assign_when_tags :: proc(l: ^Lower) {
+	for &fr in l.when_frames {
+		for ri in fr.ranges_from ..< fr.ranges_to {
+			rg := l.when_ranges[ri]
+			hi := min(rg.hi, when_list_len(l, rg.list))
+			for i in rg.lo ..< hi {
+				switch rg.list {
+				case .Procs:           l.procs[i].when_tag = fr.tag
+				case .Groups:          l.proc_groups[i].when_tag = fr.tag
+				case .Globals:         l.globals[i].when_tag = fr.tag
+				case .Structs:         l.structs[i].when_tag = fr.tag
+				case .Enums:           l.enums[i].when_tag = fr.tag
+				case .Unions:          l.unions[i].when_tag = fr.tag
+				case .Distincts:       l.distincts[i].when_tag = fr.tag
+				case .Bit_Sets:        l.bit_sets[i].when_tag = fr.tag
+				case .Simds:           l.simd_types[i].when_tag = fr.tag
+				case .Proc_Types:      l.proc_types[i].when_tag = fr.tag
+				case .Foreign_Libs:    l.foreign_libs[i].when_tag = fr.tag
+				case .Nested_Procs:    l.helper.nested_procs[i].when_tag = fr.tag
+				case .Nested_Groups:   l.helper.nested_groups[i].when_tag = fr.tag
+				case .Nested_Structs:  l.helper.nested_structs[i].when_tag = fr.tag
+				case .Nested_Enums:    l.helper.nested_enums[i].when_tag = fr.tag
+				case .Nested_Unions:   l.helper.nested_unions[i].when_tag = fr.tag
+				case .Nested_Distincts: l.helper.nested_distincts[i].when_tag = fr.tag
+				case .Nested_Bit_Sets: l.helper.nested_bit_sets[i].when_tag = fr.tag
+				case .Nested_Simds:    l.helper.nested_simd_types[i].when_tag = fr.tag
+				case .Nested_Globals:  l.helper.nested_globals[i].when_tag = fr.tag
+				}
+			}
+		}
+	}
+}
+
 // File_When is the file-scope `when` inclusion state, mirroring the production
 // parser's When_Frame stack.
 File_When :: struct {
@@ -85,6 +221,9 @@ File_When :: struct {
 	consts_included: bool,
 	when_cond:       ^ast.Expr, // tag recorded on constants (deferred whens)
 	when_neg:        bool,
+	// Accumulated condition of every enclosing deferred branch; recorded on
+	// each declaration lowered here so sema can prune inactive branches.
+	tag:             ast.When_Tag,
 }
 
 // Lower is the lowering driver state. The embedded `helper` is a production
@@ -178,6 +317,12 @@ Lower :: struct {
 	foreign_libs: [dynamic]ast.Foreign_Lib,
 	imports:     [dynamic]ast.Import_Decl,
 	owned_bytes: [dynamic][]u8,
+
+	// Deferred file-scope `when` branches: every declaration a branch lowered
+	// is recorded as an index range so it can be tagged after the walk. The
+	// tags then travel with the declarations into sema (ast.When_Tag).
+	when_frames: [dynamic]When_Frame,
+	when_ranges: [dynamic]When_Range,
 
 	// Slice arena (lower_arena.odin): bump allocator over blocks that are
 	// registered in owned_bytes above.
@@ -390,6 +535,12 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 	ctx := File_When{included = true, consts_included = true}
 	walk_file_decls(&l, p2.decls, ctx)
 
+	// Stamp every declaration of a deferred `when` branch with its accumulated
+	// condition; sema prunes the inactive branches before registering them.
+	assign_when_tags(&l)
+	delete(l.when_frames)
+	delete(l.when_ranges)
+
 	// Hoisted nested declarations are appended after the top-level ones, in
 	// the same order as the production parser.
 	for np in l.helper.nested_procs {
@@ -553,15 +704,21 @@ walk_file_when :: proc(l: ^Lower, n: ^Node, ctx: File_When) {
 		return
 	}
 
-	// Deferred: the first branch is kept when the parent is included; the
-	// else branch keeps its constants. Constants are tagged with the
-	// condition for sema.
+	// Deferred: both branches are lowered and every declaration is tagged with
+	// the accumulated condition; sema evaluates it and prunes the inactive
+	// branch before registering anything. Constants also keep their when tag
+	// for the existing branch-selection machinery.
 	first := ctx
 	first.included = ctx.included
 	first.consts_included = ctx.consts_included && ctx.included
 	first.when_cond = cond
 	first.when_neg = false
+	first.tag = when_extend_tag(l, ctx.tag, cond, false, false)
+	frame := push_when_frame(l, first.tag)
+	snap := when_snapshot(l)
 	walk_file_decls(l, body, first)
+	when_record_ranges(l, snap)
+	pop_when_frame(l, frame)
 
 	walk_file_deferred_else(l, n.c, ctx, cond)
 }
@@ -582,24 +739,33 @@ walk_file_deferred_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, accum: ^ast
 		and_node.left = not_node
 		and_node.right = inner_cond
 
-		// This else-when is governed by a keep-constants frame whose
-		// `included` state is false (the first branch was taken for the
-		// purposes of the chain).
+		// The else-when branch is lowered like the first one and tagged with
+		// the accumulated condition (already exclusive of earlier branches).
 		next := ctx
-		next.included = false
+		next.included = ctx.included
 		next.consts_included = ctx.consts_included
 		next.when_cond = and_node
 		next.when_neg = false
+		next.tag = when_extend_tag(l, ctx.tag, and_node, false, true)
+		frame := push_when_frame(l, next.tag)
+		snap := when_snapshot(l)
 		walk_file_decls(l, block_decls(n.b), next)
+		when_record_ranges(l, snap)
+		pop_when_frame(l, frame)
 		walk_file_deferred_else(l, n.c, ctx, and_node)
 		return
 	}
 	plain := ctx
-	plain.included = false
+	plain.included = ctx.included
 	plain.consts_included = ctx.consts_included
 	plain.when_cond = accum
 	plain.when_neg = true
+	plain.tag = when_extend_tag(l, ctx.tag, accum, true, true)
+	frame := push_when_frame(l, plain.tag)
+	snap := when_snapshot(l)
 	walk_file_decls(l, block_decls(n), plain)
+	when_record_ranges(l, snap)
+	pop_when_frame(l, frame)
 }
 
 walk_file_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, first_taken: bool) {
@@ -616,14 +782,25 @@ walk_file_else :: proc(l: ^Lower, n: ^Node, ctx: File_When, first_taken: bool) {
 			body_ctx.consts_included = ctx.consts_included && body_ctx.included
 			walk_file_decls(l, block_decls(n.b), body_ctx)
 			walk_file_else(l, n.c, ctx, first_taken || val)
-		} else {
+		} else if parent_included {
 			first := ctx
-			first.included = parent_included
-			first.consts_included = ctx.consts_included && parent_included
+			first.included = true
+			first.consts_included = ctx.consts_included
 			first.when_cond = cond
 			first.when_neg = false
+			first.tag = when_extend_tag(l, ctx.tag, cond, false, true)
+			frame := push_when_frame(l, first.tag)
+			snap := when_snapshot(l)
 			walk_file_decls(l, block_decls(n.b), first)
+			when_record_ranges(l, snap)
+			pop_when_frame(l, frame)
 			walk_file_deferred_else(l, n.c, ctx, cond)
+		} else {
+			// An earlier branch is definitely taken: nothing else can be
+			// registered, only the constants kept for branch selection.
+			skipped := ctx
+			skipped.included = false
+			walk_file_deferred_else(l, n.c, skipped, cond)
 		}
 		return
 	}

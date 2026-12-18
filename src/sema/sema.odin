@@ -703,6 +703,112 @@ const_entry_active :: #force_inline proc(env: ^Const_Env, idx: int) -> bool {
 	return true
 }
 
+@(private)
+When_Tag_State :: enum u8 {
+	Active,
+	Inactive,
+	// The condition could not be evaluated: keep the declaration as before,
+	// or drop it when it comes from an else branch (the production parser's
+	// keep-constants behavior).
+	Unknown_Keep,
+	Unknown_Drop,
+}
+
+@(private)
+when_tag_state :: proc(env: ^Const_Env, tag: ast.When_Tag, memo: ^map[^ast.Expr]When_Tag_State) -> When_Tag_State {
+	if tag.cond == nil {
+		return .Active
+	}
+	if st, ok := memo[tag.cond]; ok {
+		return st
+	}
+	scratch: diag.List
+	env_w := env^
+	env_w.diags = &scratch
+	cv, cv_ok := const_eval_expr(&env_w, tag.cond, false)
+	diag.destroy(&scratch)
+	state: When_Tag_State
+	if cv_ok && cv.type == types.BOOL {
+		state = .Active if cv.bool_value else .Inactive
+	} else if tag.is_else {
+		state = .Unknown_Drop
+	} else {
+		state = .Unknown_Keep
+	}
+	memo[tag.cond] = state
+	return state
+}
+
+// prune_inactive_when_decls drops declarations that parser2 lowered from
+// file-scope `when` branches whose condition turns out false (every such
+// declaration carries an ast.When_Tag). It runs before any declaration is
+// registered, so an inactive branch cannot contribute globals, procedures,
+// types or foreign libraries. Conditions are evaluated with the constants of
+// every loaded package, so `when some_imported_const` resolves exactly like
+// the oracle's checker-side collection.
+@(private)
+prune_inactive_when_decls :: proc(file: ^ast.File, tt: ^types.Table, enums: ^[dynamic]Enum_Info, diags: ^diag.List, iface_consts: map[string]types.Interface_Const_Value) {
+	env: Const_Env
+	defer delete(env.entries)
+	defer {
+		for bytes in env.owned_strings {
+			delete(bytes)
+		}
+		delete(env.owned_strings)
+	}
+	env.diags = diags
+	env.tt = tt
+	env.enums = enums
+	env.entries = make([dynamic]Const_Entry, 0, len(file.consts) + len(iface_consts))
+	// Declarations for constants whose source was pruned: the value comes
+	// from the package interface, but the entry still needs a decl to name it.
+	iface_decls: []ast.Const_Decl
+	defer delete(iface_decls)
+	for &cd in file.consts {
+		append_fast(&env.entries, Const_Entry{decl = &cd, state = .Unresolved})
+	}
+	if len(iface_consts) > 0 {
+		iface_decls = make([]ast.Const_Decl, len(iface_consts))
+		i := 0
+		for name, v in iface_consts {
+			iface_decls[i].name = name
+			append_fast(&env.entries, Const_Entry{decl = &iface_decls[i], state = .Resolved, value = const_value_from_interface(&env, v)})
+			i += 1
+		}
+	}
+	memo: map[^ast.Expr]When_Tag_State
+	defer delete(memo)
+
+	// In-place compaction: every declaration list keeps its allocation and
+	// only the kept entries remain.
+	compact :: proc(list: []$T, env: ^Const_Env, memo: ^map[^ast.Expr]When_Tag_State) -> []T {
+		dst := 0
+		for i in 0 ..< len(list) {
+			state := when_tag_state(env, list[i].when_tag, memo)
+			if state == .Inactive || state == .Unknown_Drop {
+				continue
+			}
+			if dst != i {
+				list[dst] = list[i]
+			}
+			dst += 1
+		}
+		return list[:dst]
+	}
+
+	file.procs = compact(file.procs, &env, &memo)
+	file.globals = compact(file.globals, &env, &memo)
+	file.structs = compact(file.structs, &env, &memo)
+	file.enums = compact(file.enums, &env, &memo)
+	file.distincts = compact(file.distincts, &env, &memo)
+	file.proc_types = compact(file.proc_types, &env, &memo)
+	file.proc_groups = compact(file.proc_groups, &env, &memo)
+	file.unions = compact(file.unions, &env, &memo)
+	file.bit_sets = compact(file.bit_sets, &env, &memo)
+	file.simd_types = compact(file.simd_types, &env, &memo)
+	file.foreign_libs = compact(file.foreign_libs, &env, &memo)
+}
+
 // First active entry with this name, or -1.
 find_const_active :: proc(env: ^Const_Env, name: string) -> int {
 	if len(env.entry_indices_by_name.hashes) > 0 {
@@ -31641,6 +31747,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		dir := strings.clone(fl.dir)
 		append_fast(&program.foreign_lib_specs, checked.Foreign_Lib_Spec{spec = string(bytes), dir = dir})
 	}
+	// Deferred file-scope `when` branches: keep only the declarations of the
+	// active branch before anything below registers or indexes them.
+	prune_inactive_when_decls(file, &program.types, &enum_infos, diags, iface_consts)
 	valid := true
 
 	// Top-level names are unique across procedures, constants, and globals.

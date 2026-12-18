@@ -2942,6 +2942,21 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 				}
 			}
 		}
+		// Deferred `when` tags carry their own accumulated condition
+		// expressions (shared across a branch's declarations): rewrite each
+		// once so `when some_pkg.CONST` resolves after flattening even when
+		// the branch declares no constants.
+		for &gd in f.globals { rewrite_when_tag(ctx, pkg_index, &gd.when_tag, loc, &seen_when_conds) }
+		for &pd in f.procs { rewrite_when_tag(ctx, pkg_index, &pd.when_tag, loc, &seen_when_conds) }
+		for &sd in f.structs { rewrite_when_tag(ctx, pkg_index, &sd.when_tag, loc, &seen_when_conds) }
+		for &ed in f.enums { rewrite_when_tag(ctx, pkg_index, &ed.when_tag, loc, &seen_when_conds) }
+		for &ud in f.unions { rewrite_when_tag(ctx, pkg_index, &ud.when_tag, loc, &seen_when_conds) }
+		for &dd in f.distincts { rewrite_when_tag(ctx, pkg_index, &dd.when_tag, loc, &seen_when_conds) }
+		for &bd in f.bit_sets { rewrite_when_tag(ctx, pkg_index, &bd.when_tag, loc, &seen_when_conds) }
+		for &sd in f.simd_types { rewrite_when_tag(ctx, pkg_index, &sd.when_tag, loc, &seen_when_conds) }
+		for &ptd in f.proc_types { rewrite_when_tag(ctx, pkg_index, &ptd.when_tag, loc, &seen_when_conds) }
+		for &pg in f.proc_groups { rewrite_when_tag(ctx, pkg_index, &pg.when_tag, loc, &seen_when_conds) }
+		for &fl in f.foreign_libs { rewrite_when_tag(ctx, pkg_index, &fl.when_tag, loc, &seen_when_conds) }
 	}
 
 	for &gd in f.globals {
@@ -3008,6 +3023,20 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 			rewrite_expr(ctx, pkg_index, fl.spec_expr, loc)
 		}
 	}
+}
+
+@(private)
+rewrite_when_tag :: proc(ctx: ^Load_Context, pkg_index: int, tag: ^ast.When_Tag, loc: ^File_Loc, seen: ^[dynamic]^ast.Expr) {
+	if tag.cond == nil {
+		return
+	}
+	for sc in seen^ {
+		if sc == tag.cond {
+			return
+		}
+	}
+	append(seen, tag.cond)
+	rewrite_expr(ctx, pkg_index, tag.cond, loc)
 }
 
 @(private)
