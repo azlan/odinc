@@ -1302,3 +1302,50 @@ main :: proc() {
 		testing.expect_value(t, len(decl_te.elem.type_args), 0)
 	}
 }
+
+// `do` one-statement bodies for if/when/for (and else), matching the official
+// parser: accepted forms parse, while block bodies, empty bodies and bodies on
+// the next line are rejected with a diagnostic.
+@(test)
+test_parse_do_bodies :: proc(t: ^testing.T) {
+	accepted := []string{
+		`package main
+main :: proc() {
+	x := 0
+	if true do x = 4
+	for i := 0; i < 3; i += 1 do x += i
+	for x < 10 do x += 1
+	for v in 0..<3 do x += v
+	for do return
+	when true do x = 4
+	if false do x = 1
+	else do x = 2
+}`,
+	}
+	for text in accepted {
+		file: source.File
+		diags: diag.List
+		f := parse_text(&file, text, &diags)
+		testing.expectf(t, f != nil, "expected do form to parse:\n%s", text)
+		if f != nil {
+			ast.destroy_file(f)
+		}
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+
+	rejected := []string{
+		"package main\nmain :: proc() { if true do { } }",
+		"package main\nmain :: proc() { if true do\n\tx := 1\n\t_ = x }",
+		"package main\nmain :: proc() { if true do ; }",
+	}
+	for text in rejected {
+		file: source.File
+		diags: diag.List
+		f := parse_text(&file, text, &diags)
+		testing.expect(t, f == nil)
+		testing.expect(t, len(diags.items) > 0)
+		diag.destroy(&diags)
+		source.file_destroy(&file)
+	}
+}

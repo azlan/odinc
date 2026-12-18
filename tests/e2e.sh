@@ -7820,6 +7820,163 @@ main :: proc() -> int {
 	return 0
 }'
 
+# `do` statement bodies: if/when/for accept a single-statement body after
+# `do` (the production parser used to fail these without a diagnostic).
+build_and_run if_do 4 'package main
+main :: proc() -> int {
+	x := 0
+	if true do x = 4
+	return x
+}'
+
+build_and_run if_do_then_stmt 11 'package main
+main :: proc() -> int {
+	x := 0
+	y := 0
+	if true do x = 4; y = 7
+	return x + y
+}'
+
+build_and_run if_do_else_do 5 'package main
+main :: proc() -> int {
+	x := 0
+	if false do x = 4
+	else do x = 5
+	return x
+}'
+
+build_and_run if_do_semi_else_do 5 'package main
+main :: proc() -> int {
+	x := 0
+	if false do x = 4; else do x = 5
+	return x
+}'
+
+build_and_run block_else_do 5 'package main
+main :: proc() -> int {
+	x := 0
+	if false { x = 4 } else do x = 5
+	return x
+}'
+
+build_and_run if_do_return 9 'package main
+main :: proc() -> int {
+	if true do return 9
+	return 0
+}'
+
+build_and_run for_c_do 3 'package main
+main :: proc() -> int {
+	x := 0
+	for i := 0; i < 3; i += 1 do x += i
+	return x
+}'
+
+build_and_run for_cond_do 10 'package main
+main :: proc() -> int {
+	x := 0
+	for x < 10 do x += 1
+	return x
+}'
+
+build_and_run for_range_do 3 'package main
+main :: proc() -> int {
+	x := 0
+	for i in 0..<3 do x += i
+	return x
+}'
+
+build_and_run for_iter_do 6 'package main
+main :: proc() -> int {
+	arr := [3]int{1, 2, 3}
+	x := 0
+	for v in arr do x += v
+	return x
+}'
+
+build_and_run for_infinite_do 3 'package main
+main :: proc() -> int {
+	for do return 3
+	return 0
+}'
+
+build_and_run for_do_if_else 3 'package main
+main :: proc() -> int {
+	x := 0
+	for do if x < 3 do x += 1
+	else do break
+	return x
+}'
+
+build_and_run when_do 4 'package main
+main :: proc() -> int {
+	x := 0
+	when true do x = 4
+	return x
+}'
+
+build_and_run when_do_else_do 5 'package main
+main :: proc() -> int {
+	x := 0
+	when false do x = 4
+	else do x = 5
+	return x
+}'
+
+build_and_run when_file_scope_do 7 'package main
+when true do FOO :: 7
+main :: proc() -> int {
+	return FOO
+}'
+
+build_and_run when_file_scope_do_else 2 'package main
+when false do FOO :: 1
+else do FOO :: 2
+main :: proc() -> int {
+	return FOO
+}'
+
+build_and_run one_line_do 4 'package main
+main :: proc() -> int { x := 0; if true do x = 4; else do x = 5; return x }'
+
+expect_reject do_block_body 'expected a normal statement' 'package main
+main :: proc() {
+	if true do { }
+}'
+
+expect_reject do_body_next_line 'same line' 'package main
+main :: proc() {
+	if true do
+		x := 1
+	_ = x
+}'
+
+expect_reject do_empty_body 'non-empty' 'package main
+main :: proc() {
+	if true do ;
+}'
+
+expect_reject do_else_same_line "expected ';'" 'package main
+main :: proc() {
+	x := 0
+	if false do x = 4 else do x = 5
+	_ = x
+}'
+
+expect_reject switch_case_do "got 'do'" 'package main
+main :: proc() {
+	x := 0
+	switch x {
+	case 0: do x = 1
+	}
+	_ = x
+}'
+
+expect_reject defer_do "got 'do'" 'package main
+main :: proc() {
+	defer do return
+}'
+
 flush_e2e_jobs
 
 echo "== incremental compilation cache =="
