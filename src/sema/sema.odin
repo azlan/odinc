@@ -7524,7 +7524,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 						re_expr = cp_re
 					}
 					re_try = true
-				case .Struct_Literal, .Set_Literal, .Ident:
+				case .Struct_Literal, .Set_Literal, .Ident, .Load:
 					re_try = true
 				}
 				if re_try {
@@ -35064,6 +35064,31 @@ types.add_alias(&program.types, cd.name, tid)
 					length = len(gd.expr.args),
 				})
 				continue
+			}
+			if gd.expr.kind == .Ident && find_const_at(&const_env, gd.expr.name, gd.expr.pos) >= 0 {
+				// A slice constant: re-check its declaration expression so the
+				// initializer gets its own backing anonymous global (Odin
+				// materializes a fresh copy of the backing array per reference).
+				saved_nd_sl := len(diags.items)
+				dummy_sl := make([]u8, types.size_of(&program.types, g.type))
+				ident_inits: [dynamic]checked.Global_Init
+				ok_ident := const_eval_aggregate_into(&const_env, gd.expr, g.type, dummy_sl, 0, &ident_inits)
+				delete(dummy_sl)
+				if ok_ident {
+					g = &program.globals[i]
+					append(&g.inits, ..ident_inits[:])
+					delete(ident_inits)
+					continue
+				}
+				// Probe failed: drop its diagnostics and descriptors, the
+				// address path below reports the error once.
+				resize(&diags.items, saved_nd_sl)
+				for &it_sl in ident_inits {
+					if it_sl.bytes != nil {
+						delete(it_sl.bytes)
+					}
+				}
+				delete(ident_inits)
 			}
 			target, target_off, length, slice_type, slice_ok := eval_slice_address(&const_env, gd.expr)
 			if !slice_ok {

@@ -2583,6 +2583,32 @@ main :: proc() -> int {
 EOF
 run_package_program package_static_literal_shared "$PKG_STATIC_LITERAL" 42 ""
 
+# Slice constants imported from another package, as explicit and inferred
+# global initializers.
+PKG_SLICE_CONST="$TMP/pkg_slice_const"
+mkdir -p "$PKG_SLICE_CONST/lib"
+cat > "$PKG_SLICE_CONST/lib/lib.odin" <<'EOF'
+package lib
+
+VALUES :: []int{10, 20, 12}
+EOF
+cat > "$PKG_SLICE_CONST/main.odin" <<'EOF'
+package main
+
+import "lib"
+
+g: []int = lib.VALUES
+gi := lib.VALUES
+
+main :: proc() -> int {
+	if len(g) != 3 || len(gi) != 3 { return 1 }
+	if g[0] + g[1] + g[2] != 42 { return 2 }
+	if gi[0] + gi[1] + gi[2] != 42 { return 3 }
+	return 42
+}
+EOF
+run_package_program package_slice_const "$PKG_SLICE_CONST" 42 ""
+
 PKG_FILE_ALIAS="$TMP/pkg_file_alias"
 mkdir -p "$PKG_FILE_ALIAS/a" "$PKG_FILE_ALIAS/b" "$PKG_FILE_ALIAS/multi"
 cat > "$PKG_FILE_ALIAS/a/a.odin" <<'EOF'
@@ -6998,6 +7024,36 @@ g: S = X
 main :: proc() -> int {
 	if g.s != "hi" { return 1 }
 	return g.n + 2
+}'
+
+# A slice constant used as a global initializer materializes its backing array
+# as an anonymous global - a fresh copy per reference, like the oracle.
+build_and_run global_from_slice_const 42 'package main
+SI :: []int{1, 2, 3}
+g1: []int = SI
+g2: []int = SI
+main :: proc() -> int {
+	if len(g1) != 3 || len(g2) != 3 { return 1 }
+	g1[0] = 9
+	if g2[0] != 1 { return 2 }
+	s := SI
+	if s[0] != 1 { return 3 }
+	if g1[1] + g2[1] + s[1] != 6 { return 4 }
+	return 42
+}'
+
+build_and_run global_from_slice_const_elems 42 'package main
+SS :: []string{"a", "b"}
+SP :: []proc() -> int{
+	proc() -> int { return 3 },
+	proc() -> int { return 4 },
+}
+gs: []string = SS
+gp: []proc() -> int = SP
+main :: proc() -> int {
+	if len(gs) != 2 || gs[0] != "a" || gs[1] != "b" { return 1 }
+	if len(gp) != 2 { return 2 }
+	return gp[0]() + gp[1]() + 35
 }'
 
 build_and_run for_iter_init 42 'package main
