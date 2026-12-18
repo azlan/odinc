@@ -178,7 +178,7 @@ share of the total is small because the check still dominates (~165 ms of a
 `odinc check` serves imported packages from their interface blobs (~35% off
 bst check, 25/30 packages). Builds can now do the same, opt-in:
 `ODINC_BUILD_IFACE=1` (requires the package emission store,
-`ODINC_PKG_EMIT_CACHE=1`; `ODINC_NO_CACHE` still disables everything). It is
+on by default; `ODINC_NO_CACHE` still disables everything). It is
 not on by default: a pruned build only wins when *every* reachable procedure of
 a pruned package can be replayed, and the emission store's coverage is still
 incomplete (section 8.3).

@@ -1,7 +1,7 @@
 # Package-level emission cache
 
-Status: **format v2 (cross-shape reuse) implemented, off by default**
-(`ODINC_PKG_EMIT_CACHE=1`). Direct backend, dynamic (non-freestanding) output
+Status: **format v2 (cross-shape reuse) implemented, on by default**
+(`ODINC_PKG_EMIT_CACHE`, on by default; `=0` opts out). Direct backend, dynamic (non-freestanding) output
 only. Any miss falls back to the normal emitter; correctness never depends on
 the cache.
 
@@ -193,7 +193,7 @@ entry rejection (`tests/run.sh`, "package emission cache").
 ## 7. Enabling
 
 ```
-ODINC_PKG_EMIT_CACHE=1        # opt in (off by default)
+ODINC_PKG_EMIT_CACHE=0        # opt out (on by default)
 ODINC_PKG_EMIT_DEBUG=1        # one stderr line: procs replayed / packages saved
 ```
 

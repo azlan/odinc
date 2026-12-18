@@ -855,7 +855,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	cc: Cache_Context
 	cc.out_path = out_path
 	cc.show_timings = show_timings
-	// Package-level emission cache (off by default): per-package emitted code
+	// Package-level emission cache (on by default, ODINC_PKG_EMIT_CACHE=0 opts out): per-package emitted code
 	// keyed by the interface key. Entries are loaded lazily during emission.
 	pkg_cache: x64.Pkg_Emit_Cache
 	pkg_cache_ptr: ^x64.Pkg_Emit_Cache = nil

@@ -37,8 +37,8 @@
 //     package, which are not part of the package key).
 // Any miss, unresolved symbol or read error falls back to the normal emitter.
 //
-// The cache is off by default (ODINC_PKG_EMIT_CACHE=1), direct backend only,
-// dynamic (non-freestanding) output only.
+// The cache is on by default (ODINC_PKG_EMIT_CACHE=0 opts out), direct
+// backend only, dynamic (non-freestanding) output only.
 
 package x64
 
