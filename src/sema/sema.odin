@@ -34509,8 +34509,15 @@ types.add_alias(&program.types, cd.name, tid)
 				g.aggregate_bytes = buf_s
 				continue
 			}
+			// A plain UTF-8 string global keeps its static byte payload: the
+			// scalar constant evaluator below records it in g.string_bytes
+			// (and the backend emits it into .data). Only UTF-16 strings need
+			// the aggregate initializer above, which re-encodes the literal.
 			fallthrough
 		case .Struct, .Array, .Simd, .Bit_Set, .Matrix, .Quaternion64, .Quaternion128, .Quaternion256:
+			if kind == .String {
+				break
+			}
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)

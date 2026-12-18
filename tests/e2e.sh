@@ -1688,6 +1688,37 @@ build_and_run string_len_global_typed 5 'package main
 msg: string = "world"
 main :: proc() -> int { return len(msg) }'
 
+# A global string built by concatenation keeps its bytes: directly, through a
+# named constant, and with empty operands. (The checked tree stores the payload
+# in the global itself, not only in runtime init descriptors.)
+build_and_run global_string_concat 42 'package main
+A :: "ab" + "cd"
+B :: A + "!"
+G1: string = A
+G2: string = "x" + "y" + "z"
+G3: string = "" + "q"
+G4: string = ""
+main :: proc() -> int {
+	if G1 != "abcd" { return 1 }
+	if B != "abcd!" { return 2 }
+	if G2 != "xyz" { return 3 }
+	if G3 != "q" { return 4 }
+	if G4 != "" { return 5 }
+	if len(G1) != 4 || len(G2) != 3 || len(G3) != 1 || len(G4) != 0 { return 6 }
+	return 42
+}'
+
+# UTF-16 string globals go through the aggregate initializer (re-encoding);
+# the concatenation case must keep working there too.
+build_and_run string16_global_concat 42 'package main
+G: string16 = "héllo 世界"
+H: string16 = "ab" + "cd"
+main :: proc() -> int {
+	if len(G) != 8 { return 1 }
+	if len(H) != 4 { return 2 }
+	return 42
+}'
+
 build_and_run_output string_cstring_conversion 0 "hello" 'package main
 foreign import libc "system:c"
 foreign libc { puts :: proc(s: cstring) -> i32 --- }

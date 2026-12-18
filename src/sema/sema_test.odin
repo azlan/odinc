@@ -828,6 +828,11 @@ main :: proc() -> int {
 	testing.expect_value(t, string(program.globals[1].string_bytes), "xyz")
 	testing.expect_value(t, string(program.globals[2].string_bytes), "q")
 	testing.expect_value(t, string(program.globals[3].string_bytes), "")
+	// Plain UTF-8 strings are statically initialized from the global's own
+	// payload; runtime init descriptors are only for UTF-16 re-encoding.
+	for i in 0 ..< 4 {
+		testing.expect_value(t, len(program.globals[i].inits), 0)
+	}
 
 	mi := proc_index(&program, "main")
 	testing.expect(t, mi >= 0)
