@@ -3288,6 +3288,65 @@ main :: proc() -> int {
 	return 42
 }'
 
+# An enum member value may be a `when` expression over a builtin enum constant
+# (vendor:sdl2: `RGBA32 = RGBA8888 when ODIN_ENDIAN == .Big else ABGR8888`). The
+# enum table must already exist when declaration registration evaluates it.
+build_and_run enum_member_when_builtin_endian_selector 2 'package main
+E :: enum i32 {
+	X = 1 when ODIN_ENDIAN == .Big else 2,
+	Y = 3,
+}
+main :: proc() -> int {
+	if int(E.Y) != 3 { return 99 }
+	return int(E.X)
+}'
+
+# `Bit_Set_Type.Member` selects a member of the element enum; the result has the
+# element enum's type, like the official compiler (vendor:miniaudio:
+# `JOB_TYPE_RESOURCE_MANAGER_QUEUE_FLAG_NON_BLOCKING :: job_queue_flags.NON_BLOCKING`).
+build_and_run bit_set_type_selector_member 1 'package main
+Flag :: enum i32 { A = 0, B = 1 }
+Flags :: bit_set[Flag; u32]
+Z :: Flags.B
+main :: proc() -> int {
+	#assert(type_of(Z) == Flag)
+	return int(Z)
+}'
+
+# An array length constant built from an enum member (`int(E.Member) + 1`) must
+# enter the array-length const map (vendor:kb_text_shape:
+# `FONT_INFO_STRING_ID_COUNT0 :: int(font_info_string_id.TYPOGRAPHIC_SUBFAMILY) + 1`).
+build_and_run array_len_enum_member_const 3 'package main
+E :: enum { A, B, C }
+N :: int(E.C) + 1
+S :: struct { f: [N]u16 }
+main :: proc() -> int {
+	a: [N]u8
+	s: S
+	if size_of(s) != 6 { return 98 }
+	return len(a)
+}'
+
+# `{}` is the zero value of any expected type, and the AST of a generic body is
+# shared between instantiations: `return {}, false` checked first with a struct
+# V (which rewrites the literal to a struct literal) must still work when the
+# same body is instantiated with V=int.
+build_and_run brace_literal_zero_across_instantiations 42 'package main
+Table :: struct($V: typeid) { vals: []V }
+get :: proc(t: ^Table($V), key: string) -> (V, bool) {
+	return {}, false
+}
+S :: struct { x: int }
+main :: proc() -> int {
+	a: Table(S)
+	v1, ok1 := get(&a, "x")
+	if ok1 || v1.x != 0 { return 1 }
+	b: Table(int)
+	v2, ok2 := get(&b, "y")
+	if ok2 || v2 != 0 { return 2 }
+	return 42
+}'
+
 expect_reject enum_unknown_member "has no member" 'package main
 Color :: enum { Red }
 main :: proc() { c := Color.Blue }'
