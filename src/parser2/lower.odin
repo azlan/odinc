@@ -137,7 +137,7 @@ Lower :: struct {
 new_expr_node :: #force_inline proc(l: ^Lower) -> ^ast.Expr #no_bounds_check {
 	if l.expr_idx >= len(l.expr_cur) {
 		size := l.expr_chunk_size
-		if size == 0 { size = 128 }
+		if size == 0 { size = 16 }
 		chunk := make([]ast.Expr, size)
 		l.expr_chunk_size = min(size * 2, 1024)
 		l.expr_cur = chunk
@@ -157,7 +157,7 @@ new_expr_node :: #force_inline proc(l: ^Lower) -> ^ast.Expr #no_bounds_check {
 new_stmt_node :: #force_inline proc(l: ^Lower) -> ^ast.Stmt #no_bounds_check {
 	if l.stmt_idx >= len(l.stmt_cur) {
 		size := l.stmt_chunk_size
-		if size == 0 { size = 64 }
+		if size == 0 { size = 8 }
 		chunk := make([]ast.Stmt, size)
 		l.stmt_chunk_size = min(size * 2, 512)
 		l.stmt_cur = chunk
@@ -172,7 +172,7 @@ new_stmt_node :: #force_inline proc(l: ^Lower) -> ^ast.Stmt #no_bounds_check {
 new_type_node :: #force_inline proc(l: ^Lower) -> ^ast.Type_Expr #no_bounds_check {
 	if l.type_idx >= len(l.type_cur) {
 		size := l.type_chunk_size
-		if size == 0 { size = 128 }
+		if size == 0 { size = 16 }
 		chunk := make([]ast.Type_Expr, size)
 		l.type_chunk_size = min(size * 2, 1024)
 		l.type_cur = chunk
@@ -187,7 +187,7 @@ new_type_node :: #force_inline proc(l: ^Lower) -> ^ast.Type_Expr #no_bounds_chec
 new_call_loc_node :: #force_inline proc(l: ^Lower) -> ^ast.Call_Loc #no_bounds_check {
 	if l.call_loc_idx >= len(l.call_loc_cur) {
 		size := l.call_loc_chunk_size
-		if size == 0 { size = 64 }
+		if size == 0 { size = 8 }
 		chunk := make([]ast.Call_Loc, size)
 		l.call_loc_chunk_size = min(size * 2, 512)
 		l.call_loc_cur = chunk

@@ -210,12 +210,21 @@ List_Arena :: struct {
 	blocks: [dynamic][]byte,
 	cur:    []byte,
 	used:   int,
+	// Size of the next block: doubles from a small minimum so a tiny file
+	// does not zero 64 KiB for a handful of child lists, while a large file
+	// still converges on big blocks.
+	next_cap: int,
 }
 
 list_arena_alloc :: #force_inline proc(a: ^List_Arena, size_in: int) -> rawptr #no_bounds_check {
 	size := (size_in + 15) &~ 15
 	if a.used + size > len(a.cur) {
-		n := max(size, 64 * 1024)
+		next := a.next_cap
+		if next == 0 {
+			next = 4 * 1024
+		}
+		n := max(size, next)
+		a.next_cap = min(next * 2, 64 * 1024)
 		block := make([]byte, n)
 		append(&a.blocks, block)
 		a.cur = block
@@ -300,7 +309,7 @@ alloc_node :: #force_inline proc(f: ^File) -> ^Node #no_bounds_check {
 	if f.node_idx >= len(f.node_cur) {
 		size := f.node_chunk_size
 		if size == 0 {
-			size = 256
+			size = 64
 		}
 		chunk := make([]Node, size)
 		f.node_chunk_size = min(size * 2, 4096)
