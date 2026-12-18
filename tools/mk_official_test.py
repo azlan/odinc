@@ -170,7 +170,8 @@ def excluded_spans(txt):
 filtered=[]
 # Renaming of top-level names that collide across merged files: each file
 # gets its own suffixed copy so the combined package has unique names.
-top_name_re = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|=|:)', re.M)
+# Leading attributes (`@(private="file") Box :: ...`) must not hide the name.
+top_name_re = re.compile(r'^(?:@\([^\n]*\)\s*)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|=|:)', re.M)
 for _f, _txt in sources:
     pass
 _name_files = {}
@@ -185,20 +186,40 @@ for _k, (_f, _txt) in enumerate(sources):
             _rm[_name] = _name + '__pf' + str(_k)
     _rename_maps.append(_rm)
 sources = [(f, (lambda t, rm: (t if not rm else _apply_renames(t, rm)))(txt, _rename_maps[k])) for k, (f, txt) in enumerate(sources)]
+# #+build tag semantics (mirrors the official parser): comma-separated groups
+# are OR'd, tags within a group are AND'd, '!' negates. Evaluated for a
+# linux/amd64 host so files for other OS/arch are dropped.
+_OS_TAGS = {'windows','darwin','linux','freebsd','openbsd','netbsd','haiku','js','wasi','uefi','orca','android','ios','aix','solaris','illumos','essence'}
+_ARCH_TAGS = {'amd64','i386','arm64','arm32','arm','riscv64','wasm32','wasm64','loongarch64','s390x','powerpc64le','amd64p32'}
+def _tag_term_matches(term):
+    neg = term.startswith('!')
+    if neg:
+        term = term[1:]
+    base, _, sub = term.partition(':')
+    base, sub = base.lower(), sub.lower()
+    if base == 'ignore':
+        return False
+    if base == 'bedrock':
+        ok = False
+    elif base in _OS_TAGS:
+        # Host is linux with the default subtarget.
+        ok = base == 'linux' and sub in ('', 'default', 'generic')
+    elif base in _ARCH_TAGS:
+        ok = base == 'amd64'
+    else:
+        # Unknown/custom tag (e.g. a define): keep the file, best effort.
+        return True
+    return (not ok) if neg else ok
+def _build_line_matches(line):
+    for group in line.split(','):
+        terms = group.split()
+        if terms and all(_tag_term_matches(t) for t in terms):
+            return True
+    return False
 for f, txt in sources:
     # skip files excluded by #+build for this platform (linux/amd64)
-    bt = re.search(r'^\s*#\+build\s+(.+)$', txt, re.M)
-    skip=False
-    if bt:
-        tags = bt.group(1).replace(',', ' ').split()
-        for tg in tags:
-            tname = tg.lstrip('!')
-            if tname in ('windows','darwin','freebsd','openbsd','netbsd','js','wasi','uefi','orca','android','ios','386','arm','arm64','wasm32','wasm64','amd64p32','riscv64','loongarch64','s390x','powerpc64le','aix','haiku','solaris','illumos'):
-                if not tg.startswith('!'):
-                    skip=True
-            if tg.startswith('!') and tname in ('linux','amd64'):
-                skip=True
-    if skip:
+    tags = re.findall(r'^\s*#\+build\s+(.+?)\s*$', txt, re.M)
+    if tags and not all(_build_line_matches(t) for t in tags):
         continue
     filtered.append((f, txt))
 sources = filtered
@@ -215,6 +236,11 @@ for f, txt in sources:
     def collect_tag(m):
         line = m.group(0).strip()
         if line.startswith('#+build'):
+            return ''
+        # #+private only restricts visibility across files of a package; the
+        # merged harness is a single file, so it is meaningless (and would
+        # hide `main`).
+        if re.match(r'#\+private\b', line):
             return ''
         imports.append(line)
         return ''
@@ -341,7 +367,10 @@ main_lines += ['\tif failed != 0 {',
               '\t}',
               '\tfmt.println("PASSED", ' + str(len(selected)) + ')',
               '}']
-out_parts.append('\n'.join(main_lines)+'\n')
+# MERGE_NO_MAIN=1 keeps the merged sources only: used for test directories
+# that declare their own `main` and are built/run like a program.
+if os.environ.get('MERGE_NO_MAIN') != '1':
+    out_parts.append('\n'.join(main_lines)+'\n')
 out.write_text('\n'.join(out_parts))
 if chunk is None:
     print(f'{testdir}: files={len(sources)} tests={len(test_procs)} imports={len(imp_lines)}')
