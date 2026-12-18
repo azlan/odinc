@@ -25193,6 +25193,51 @@ ctx_has_own_save :: proc(c: ^Checker) -> bool {
 	return false
 }
 
+// Mirrors the reference compiler's check_block_stmt_for_errors: a block that is
+// directly the body of an if/else/for/range/switch statement and consists of
+// exactly one value declaration reports every declared name as unused. This is
+// always on and is separate from the opt-in -vet checks (which odinc does not
+// implement); names that are exactly "_" are exempt, but "_x" is not.
+// Returns false when a name was reported so the caller fails the check (the
+// reference compiler treats this as a hard error, not a warning).
+check_unused_single_decl :: proc(c: ^Checker, stmts: []^ast.Stmt) -> bool {
+	single: ^ast.Stmt
+	count := 0
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		count += 1
+		if count > 1 {
+			return true
+		}
+		single = s
+	}
+	if count != 1 || single == nil {
+		return true
+	}
+	// Local constants are kept out of the statement list: the parser leaves a
+	// marker block (nested_kind 1) with the declared name(s) on it.
+	is_decl := single.kind == .Var_Decl || (single.kind == .Block && single.nested_kind == 1)
+	if !is_decl {
+		return true
+	}
+	ok := true
+	if single.names != nil {
+		for name, i in single.names {
+			if name == "_" {
+				continue
+			}
+			diag.add(c.diags, single.name_positions[i], "'%s' declared but not used", name)
+			ok = false
+		}
+	} else if single.name != "" && single.name != "_" {
+		diag.add(c.diags, single.name_pos, "'%s' declared but not used", single.name)
+		ok = false
+	}
+	return ok
+}
+
 check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bool) {
 	scopes_push(&c.scopes)
 	// Odin scopes `context` assignments to their block: save the implicit
@@ -26868,6 +26913,11 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		return s, true
 
 	case .If:
+		unused_body_ok := check_unused_single_decl(c, stmt.body)
+		unused_else_ok := true
+		if len(stmt.else_body) > 0 {
+			unused_else_ok = check_unused_single_decl(c, stmt.else_body)
+		}
 		cond := check_expr(c, stmt.cond, false)
 		if cond == nil {
 			return nil, false
@@ -26882,6 +26932,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		push_switch_label(c, stmt.label)
 		c.break_depth += 1
 		body, body_ok := check_block(c, stmt.body)
+		if !unused_body_ok {
+			body_ok = false
+		}
 		c.break_depth -= 1
 		pop_switch_label(c, stmt.label)
 		if !body_ok {
@@ -26890,6 +26943,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		s.body = body
 		if len(stmt.else_body) > 0 {
 			else_body, else_ok := check_block(c, stmt.else_body)
+			if !unused_else_ok {
+				else_ok = false
+			}
 			if !else_ok {
 				return nil, false
 			}
@@ -27042,6 +27098,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				c.loop_depth += 1
 				c.break_depth += 1
 				body, body_ok := check_block(c, stmt.body)
+				if !check_unused_single_decl(c, stmt.body) {
+					body_ok = false
+				}
 				c.break_depth -= 1
 				c.loop_depth -= 1
 				pop_loop_labels(c, stmt.label)
@@ -27133,6 +27192,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				lbi_e += 1
 				inner_e := synth_stmt(.Block, pos)
 				inner_e.body = stmt.body
+				inner_e.range_body = true
 				loop_body_e[lbi_e] = inner_e
 				loop_e := synth_stmt(.For, pos)
 				loop_e.label = stmt.label
@@ -27250,6 +27310,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				lbi_bs += 1
 				inner_blk_bs := synth_stmt(.Block, pos)
 				inner_blk_bs.body = stmt.body
+				inner_blk_bs.range_body = true
 				loop_body_bs[lbi_bs] = inner_blk_bs
 				loop_bs := synth_stmt(.For, pos)
 				loop_bs.label = stmt.label
@@ -27303,6 +27364,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				loop_body[1] = if_stmt
 				inner_blk_it := synth_stmt(.Block, pos)
 				inner_blk_it.body = stmt.body
+				inner_blk_it.range_body = true
 				loop_body[2] = inner_blk_it
 				loop := synth_stmt(.For, pos)
 				loop.label = stmt.label
@@ -27343,6 +27405,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			c.loop_depth += 1
 			c.break_depth += 1
 			body_fs, body_fs_ok := check_block(c, stmt.body)
+			if !check_unused_single_decl(c, stmt.body) {
+				body_fs_ok = false
+			}
 			c.break_depth -= 1
 			c.loop_depth -= 1
 			pop_loop_labels(c, stmt.label)
@@ -27555,6 +27620,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			}
 			inner_blk_coll := synth_stmt(.Block, pos)
 			inner_blk_coll.body = stmt.body
+			inner_blk_coll.range_body = true
 			loop_body[lbi] = inner_blk_coll
 			lbi += 1
 			if soa_ref_iter {
@@ -27621,6 +27687,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		return nil, false
 
 	case .For:
+		unused_body_ok := check_unused_single_decl(c, stmt.body)
 		s := new_stmt(c, .For, stmt.pos)
 		scopes_push(&c.scopes)
 
@@ -27689,6 +27756,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		c.loop_depth += 1
 		c.break_depth += 1
 		body, body_ok := check_block(c, stmt.body)
+		if !unused_body_ok {
+			body_ok = false
+		}
 		c.break_depth -= 1
 		c.loop_depth -= 1
 		pop_loop_labels(c, stmt.label)
@@ -27921,6 +27991,9 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		push_switch_label(c, stmt.label)
 		c.break_depth += 1
 		body, body_ok := check_block(c, stmt.body)
+		if stmt.range_body && !check_unused_single_decl(c, stmt.body) {
+			body_ok = false
+		}
 		c.break_depth -= 1
 		pop_switch_label(c, stmt.label)
 		if !body_ok {

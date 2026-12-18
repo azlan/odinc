@@ -6135,6 +6135,8 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			marker_tc.nested_kind = 1
 			marker_tc.nested_idx = marker_idx_tc
 			marker_tc.nested_count = 1
+			marker_tc.name = cd_tc.name
+			marker_tc.name_pos = cd_tc.name_pos
 			return marker_tc, true
 		}
 		p.at = saved_at_tc
@@ -6156,6 +6158,21 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		marker_gc.nested_kind = 1
 		marker_gc.nested_idx = marker_idx_gc
 		marker_gc.nested_count = marker_count_gc
+		// Keep the declared names on the marker: the statement list only
+		// holds the marker, so the unused-declaration diagnostic needs them.
+		if marker_count_gc == 1 {
+			marker_gc.name = cds_l[0].name
+			marker_gc.name_pos = cds_l[0].name_pos
+		} else {
+			names_gc := make([]string, marker_count_gc)
+			positions_gc := make([]int, marker_count_gc)
+			for cd_gc, i_gc in cds_l {
+				names_gc[i_gc] = cd_gc.name
+				positions_gc[i_gc] = cd_gc.name_pos
+			}
+			marker_gc.names = names_gc
+			marker_gc.name_positions = positions_gc
+		}
 		return marker_gc, true
 	}
 
@@ -6248,6 +6265,8 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		marker_cd.nested_kind = 1
 		marker_cd.nested_idx = marker_idx_cd
 		marker_cd.nested_count = 1
+		marker_cd.name = cd.name
+		marker_cd.name_pos = cd.name_pos
 		return marker_cd, true
 	}
 

@@ -105,6 +105,10 @@ Stmt :: struct {
 	nested_kind: u8,
 	nested_idx: int,
 	nested_count: int,
+	// Synthesized wrapper around a `for x in coll` body: the wrapped block is
+	// still the range statement's direct body for the unused-declaration
+	// diagnostic (see sema.check_unused_single_decl).
+	range_body: bool,
 	iter_ref: bool,
 	iter_ref2: bool,
 	// Synthesized SOA for-ref value declaration: names of the hidden
