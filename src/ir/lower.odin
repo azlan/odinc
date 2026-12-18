@@ -1652,6 +1652,12 @@ cmp_pred :: proc(op: checked.Binary_Op, signed: bool) -> Cmp_Pred {
 lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x, y: Value_ID) -> Value_ID {
 	k := types.kind_of(l.tt, operand_type)
 	signed := types.is_signed_integer(l.tt, operand_type)
+	if k == .String && op == .Add {
+		// String '+' is concatenation (the direct emitter's inline concat),
+		// not pair arithmetic on {data, len}.
+		lower_fail(l, "string concatenation")
+		return INVALID_VALUE
+	}
 	if is_float_scalar(k) {
 		#partial switch op {
 		case .Add: return binary(&l.b, .FAdd, type_id, x, y)
@@ -1709,6 +1715,10 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 
 @(private)
 lower_compound :: proc(l: ^Lowerer, op: checked.Assign_Op, type_id: types.ID, x, y: Value_ID) -> Value_ID {
+	if types.kind_of(l.tt, type_id) == .String && op == .Add {
+		lower_fail(l, "string concatenation")
+		return INVALID_VALUE
+	}
 	signed := types.is_signed_integer(l.tt, type_id)
 	is_float := is_float_scalar(types.kind_of(l.tt, type_id))
 	if is_float {

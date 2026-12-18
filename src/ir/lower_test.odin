@@ -1588,6 +1588,19 @@ main :: proc() -> int {
 	return 0
 }`,
 	},
+	{
+		// String '+' is concatenation, not pair arithmetic: the proc falls
+		// back to the direct emitter (a scalar sibling still emits).
+		"pair_string_concat_fallback",
+		`package main
+cat :: #force_no_inline proc(a, b: string) -> string { return a + b }
+add :: #force_no_inline proc(x: int) -> int { return x + 1 }
+main :: proc() -> int {
+	if cat("a", "b") != "ab" { return 1 }
+	if add(41) != 42 { return 2 }
+	return 0
+}`,
+	},
 }
 
 @(test)
