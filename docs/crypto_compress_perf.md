@@ -8,11 +8,13 @@ the runtime gap. It does not change any defaults.
 
 | suite | odinc | oracle | ratio |
 | --- | --- | --- | --- |
-| core:crypto (official tests, chunked) | ~330 s | ~42 s | ~8x |
+| core:crypto (official tests, merged) | 216-271 s | 33-39 s | 5.4x instructions (~5.5x wall); see Phase 0 below |
 | core:compress (official tests) | ~3.6x slower per test | 1048 s total (harness timeout) | ~3.6x |
 
 Both binaries run the same Odin source; the difference is generated-code
-quality. The oracle compiles with LLVM at an optimized level. odinc's default
+quality. The oracle compiles with LLVM at Odin's default `-o:minimal`, which
+already runs mem2reg, SROA, early-cse, always-inline and simplifycfg (at
+`-o:speed` it is another 4.9x fewer instructions on crypto). odinc's default
 backend is the direct x64 emitter: a non-optimizing stack machine where every
 local lives in a stack slot and is spilled after each operation.
 
@@ -49,7 +51,223 @@ official suite is built at `-o:speed` and odinc is measured at `-o:minimal`,
 part of the ratio is a build-mode handicap and the comparison must be
 like-for-like.
 
+## Phase 0 results (2026-12-19)
+
+Measurement only - no compiler change came out of this round. Artifacts
+(merged sources, binaries, perf data, emit maps) live in `/var/tmp/phase0-crypto`.
+
+### Setup and the like-for-like check
+
+- The official crypto test directory is merged into one program with
+  `tools/mk_official_test.py --chunk 1 1` (57 tests, assets mirrored as
+  `tools/official_chunks.sh` does), then built once per backend from that one
+  source.
+- Oracle: `/home/server/code/Odin/odin` (dev-2026-12:210bf08f5). odinc: this
+  worktree.
+- **Oracle build mode: the default, `-o:minimal`.** The harness passes no
+  `-o` flag, and Odin defaults to optimization level 0 (not `-o:speed`, not
+  `-debug`). LLVM at level 0 is not an unoptimized build either: it runs
+  mem2reg, early-cse, always-inline, SROA and simplifycfg, so the oracle
+  baseline already includes the passes that matter most here. odinc has a
+  single codegen mode; `-o:` flags do not select optimizations.
+- Instruction counts (`perf stat -e instructions:u`) decide: the tests draw
+  random keys/nonces, so instructions vary 10-25% between runs of the same
+  binary. Wall time is on a shared machine and only indicative.
+- Machine: Intel i7-7820HQ (8 threads), Linux x86-64.
+
+### Measurements
+
+| build | instructions (perf stat, mean of N) | wall | N |
+| --- | --- | --- | --- |
+| oracle `-o:speed` (optimized ceiling) | 62.9 G +-24% | 6.6 s | 2 |
+| oracle `-o:minimal` (harness default) | 308.6 G +-9.6% | 32.9 s | 3 |
+| odinc direct | 1657.7 G +-10.8% | 271 s (loaded machine; 216 s on the first harness run) | 2 |
+| odinc `-backend:ssa` | not runnable: segfault | 2.0 s before the crash | 2 |
+
+(Re-check at main `a079e39`: SSA runs the suite but fails `test_argon2id`;
+1675 G vs 1514 G for direct at that HEAD, single runs - no win. Details in
+"SSA experiment".)
+
+Ratios: odinc direct / oracle default = **5.4x instructions** (~5.5x wall);
+odinc direct / oracle `-o:speed` = **26x**; oracle default / oracle speed =
+4.9x. The old "~8x" baseline was a wall-time measurement (330 s vs 42 s); with
+the current tree the wall ratio is 5.5x and the instruction ratio 5.4x.
+
+### Where the instructions go (odinc direct, top self cost)
+
+`perf record -e instructions:u -F 999 -g` over a full run, 252,295 samples
+(99.99% mapped to procedures) through the emit map (`ODINC_SYM_MAP` offsets, text
+base from prologue consensus; no symbol table is linked into odinc output).
+
+| # | odinc direct | share | SSA-emittable? | static size direct -> SSA |
+| --- | --- | ---: | --- | --- |
+| 1 | `__pkg9$add_u64` (math/bits) | 34.1% | no - multi-return assignment | 384 -> 384 B |
+| 2 | `__pkg9$mul_u64` (math/bits) | 16.6% | no - 2-word arithmetic | 300 -> 300 B |
+| 3 | `__pkg44$_dq_round_simd128` (chacha simd) | 8.9% | no | 6388 -> 6388 B |
+| 4 | `__pkg65$keccak_permute` (sha3) | 4.1% | yes | 2648 -> 2788 B (worse) |
+| 5 | `__pkg103$_fma2` (crypto bigint) | 3.4% | yes | 862 -> 416 B |
+| 6 | `__pkg79$fe_carry_mul` (curve448) | 3.3% | yes | 33443 -> 24781 B |
+| 7 | `__pkg52$_mm_aesenc_si128` | 2.6% | no | - |
+| 8 | `__pkg103$_i62_montymul` | 2.4% | no | 4594 -> 4594 B |
+| 9 | `__pkg103$div_rem_u32` | 2.1% | yes | 1062 -> 556 B |
+| 10 | `__pkg53$gctr_hw` (AES-GCM) | 2.1% | no | - |
+| 11 | `__pkg79$fe_carry_square` | 1.7% | yes | 18794 -> 14317 B |
+| 12 | an anonymous literal proc | 1.5% | no | - |
+| 13 | `__pkg43$csel_u32` (subtle) | 1.3% | yes | 92 -> 90 B |
+| 14 | `__pkg61$fe_carry_mul` (poly1305) | 1.3% | yes | 3216 -> 2359 B |
+| 15 | `__pkg43$u32_gt` | 1.2% | yes | 116 -> 112 B |
+
+By package: `__pkg9` (math/bits) alone is **52%** of all instructions,
+chacha simd 9.7%, crypto bigint 8.6%, curve448 field 5.3%, sha3 4.4%.
+
+Against the oracle profile (same source, symbol-bearing binary):
+
+| procedure | oracle % | oracle G | odinc % | odinc G | ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| math_bits::add_u64 | 30.5 | 94.1 | 34.1 | 564.5 | 6.0x |
+| math_bits::mul_u64 | 7.4 | 22.7 | 16.6 | 274.9 | 12.1x |
+| sha3 keccak_permute | 11.9 | 36.7 | 4.1 | 68.5 | 1.9x |
+| field_curve448::fe_carry_mul | 6.2 | 19.3 | 3.3 | 54.0 | 2.8x |
+| bigint _i62_montymul | 4.9 | 15.0 | 2.4 | 40.4 | 2.7x |
+| bigint div_rem_u32 | 4.3 | 13.4 | 2.1 | 35.5 | 2.6x |
+| field_curve448::fe_carry_square | 2.9 | 8.9 | 1.7 | 27.4 | 3.1x |
+| field_poly1305::fe_carry_mul | 2.3 | 7.1 | 1.3 | 20.7 | 2.9x |
+| subtle::csel_u32 | 1.2 | 3.7 | 1.3 | 21.4 | 5.7x |
+| aes gctr_hw | 1.2 | 3.7 | 2.1 | 35.3 | 9.5x |
+| ghash | 0.9 | 2.6 | 1.0 | 16.6 | 6.3x |
+| sha2_transf | 1.3 | 4.0 | 0.9 | 14.1 | 3.6x |
+
+(Per-procedure G = share x total instructions; shares from different runs of
+a random workload, so the ratio carries a few percent error. The oracle's
+5.8% `runtime::bounds_check_error_contextless` entry is a symbol-smear
+artifact - nothing can call the bounds panic that often and still pass.)
+
+### Per-test split
+
+One timed run each (the merged harness wraps every test with `MERGE_TIME`;
+odinc's column ran under load, so its numbers are inflated uniformly, but
+the ranking and ratios are indicative):
+
+| test | oracle s | odinc s | ratio |
+| --- | ---: | ---: | ---: |
+| test_supported_protocols | 18.46 | 213.3 | 11.6x |
+| test_ecdsa | 2.53 | 47.6 | 18.8x |
+| test_rsa_private_key | 4.15 | 20.7 | 5.0x |
+| test_turboshake | 3.62 | 8.9 | 2.5x |
+| test_hash | 3.15 | 8.5 | 2.7x |
+| test_pbkdf2 | 0.71 | 3.4 | 4.8x |
+| test_p384_scalar_mul | 0.32 | 2.3 | 7.3x |
+| test_chacha20 | 0.14 | 1.8 | 13.2x |
+| test_aes | 0.13 | 1.5 | 11.6x |
+| test_aes_ctr_counters | 0.14 | 1.3 | 9.0x |
+| test_ecdh | 0.04 | 0.9 | 22.2x |
+| test_rsa_dec_pms | 0.04 | 0.9 | 21.8x |
+| ... | | | |
+| total (57 tests) | 34.0 | 314.3 | 9.2x |
+
+`test_supported_protocols` is 54% of the oracle time and 68% of odinc's -
+it is the suite's own driver over every registered protocol/vector, so the
+big-integer and field kernels below are mostly its work.
+
+### Attribution
+
+The total gap is 1349 G instructions (all odinc numbers in this section are
+at a3615fa, the worktree HEAD; the SSA re-check below is at a079e39). Of that:
+
+- **`add_u64` + `mul_u64`: +723 G = 54% of the gap.** These are 5-10 line
+  multi-return helpers called from every big-int/field operation. The direct
+  emitter gives each one a 160-byte frame, spills every argument and result
+  through `[rbp-N]`, and the caller spills around the call as well (384/300
+  bytes of code vs the oracle's 53/27). Neither the inliner nor SSA can touch
+  them today.
+- **Stack-machine overhead everywhere else** (spills, no CSE, no addressing
+  modes, no strength reduction): the remaining procs are each 2-10x the
+  oracle's count - field mul 2.8x, montymul 2.7x, div 2.6x, ghash 6.3x,
+  csel 5.7x, chacha quarter-round ~40x (147 G vs ~3 G; the oracle inlines it
+  into stream_blocks).
+- **Bounds checks: ~0.2% of instructions** (8407 static check sites; only
+  0.11% of samples land on a check branch, x2 for its compare). The hot
+  crypto loops index fixed-size arrays with unrolled/constant indices, so
+  most checks are already elided. Not a lever for this suite.
+- **SSA**: see below - even ignoring the crash, its reach is a quarter of
+  the instructions.
+
+### SSA experiment
+
+Coverage from `-show-timings`: **872 procedures SSA-emitted, 863 fell back to
+the direct emitter** (50.2%). Static code: the 872 emitted procedures shrink
+1.38x (1.126 MB -> 0.814 MB); the 887 fallback procedures are 2.734 MB of
+unchanged direct code (71% of all code bytes).
+
+Main fallback reasons: multi-return calls (63), unsupported lvalue (43),
+`Unaligned_Store` (40), `Make` (28), runtime type id (18), `Mem_Zero` (16),
+multi-return assignment (14), `Free` (8), aggregate literals (8).
+
+`-backend:ssa` **cannot run the suite**: it segfaults (or asserts) in at
+least 15 of the 57 tests - test_aead, test_aes, test_aes_ctr_counters,
+test_noise_read_message_error_allocator, test_ecdh, test_ecdh_scalar_basemult,
+test_edwards25519_sqrt_ratio_m1, test_ristretto255, test_ecdsa, test_ed25519,
+test_poly1305, test_supported_protocols (54% of the suite's time), test_mldsa,
+test_p384_sc_inv, test_p256_sc_inv. The first crash is in
+`__pkg55$interleave_in` (AES bitslice), and `ODINC_SSA_SKIP=interleave_in`
+still crashes. So there is no SSA-vs-direct delta to report for the suite;
+the measured portion before the first crash is 4.6 G instructions in 2 s.
+
+Weighting the direct profile by SSA reach: only **24.9% of executed
+instructions are in procedures SSA can emit**. Even if those all got the
+static 1.38x reduction, the suite would shrink by at most ~7%. And the two
+hottest procedures (50.6% of instructions) are among the fallbacks.
+
+Re-check at main `a079e39` (after M8.52: wider call-graph rule, two
+parallel-copy fixes): coverage rises to **1093 emitted / 642 fell back
+(63%)**, the suite now runs to completion instead of crashing, but
+`test_argon2id` fails (1 error) and a single run takes 1675 G instructions
+against 1514 G for the direct build at the same HEAD - no win, inside the
++-10% workload noise. The dominant fallbacks are unchanged: `add_u64`
+(multi-return assignment), `mul_u64` (2-word arithmetic), and the SIMD
+procedures (`_dq_round_simd128`, `gctr_hw`: simd/matrix locals).
+
+### Inliner
+
+A measurement-only build with the checked-tree inliner disabled
+(`ODINC_NO_INLINE=1`; the patch was reverted, nothing is kept) runs the suite
+in **1696.5 G instructions vs 1657.7 G with it (+2.3%)** - within the
++-7.5% run-to-run noise of this random workload. So the current inliner is
+worth at most a few percent here. It removes 208 procedures from the final
+program (1967 -> 1759 emitted) and grows the binary by 135 KB (4.91 -> 5.04
+MB), yet cannot touch the dominant costs: `add_u64`/`mul_u64` are
+multi-return procedures, and multi-return callees are on the inliner's
+never-inline list by design. Those two are 50.6% of all instructions.
+
+### Recommended next step
+
+**Make the 64-bit add/mul helpers cheap** - they are half of all executed
+instructions and 6-12x the oracle per procedure. `math_bits::add_u64` and
+`mul_u64` are tiny multi-return procedures; the inliner skips multi-return
+callees by design and the SSA backend cannot lower them. Two routes, both
+verifiable on their own:
+
+1. Backend intrinsic lowering (smallest change): lower
+   `intrinsics.overflow_add`/`overflow_mul` - the whole body of these two -
+   directly at the call site (add/adc/setc, mul), without a call frame. The
+   direct emitter already knows both operations.
+2. Or extend the checked-tree inliner to multi-return statement splicing
+   (`sum, carry = f(x)`), which also covers other multi-return helpers.
+
+Expected payoff: these two procedures are 50.6% of instructions with a
+measured 6x/12x gap; removing the call, frame and argument/result spills
+should cut their cost by a large fraction - a conservative 30% would be
+~15% of the whole suite. Then re-assess SSA: it is currently no faster than
+direct even where it runs (63% coverage at main), it fails `test_argon2id`,
+and its ceiling is ~7% until multi-return assignment, 2-word arithmetic and
+SIMD locals are covered. Inlining as it exists today is not a lever
+(a few percent at most).
+
 ## Workstreams, ranked by expected payoff
+
+*Phase 0 re-ranks these: SSA reaches only ~25% of executed instructions and is
+no faster where it runs; the multi-return math helpers are the largest
+direct-path target; bounds checks are already negligible.*
 
 ### 1. SSA backend for the hot procedures (cheapest experiment)
 
