@@ -1115,6 +1115,29 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		"pair_bitset_cmp",
+		// Ordered comparison of a 2-word value: the low word decides only
+		// when the high words are equal, and every predicate (the unsigned
+		// variants included) must map to a real condition. Equal high words
+		// keep the direct emitter's answer exact, so this is a differential.
+		`package main
+BS :: bit_set[0 ..< 128]
+cmp_bs :: #force_no_inline proc(a, b: BS) -> int {
+	n := 0
+	if a < b { n += 1 }
+	if a >= b { n += 2 }
+	return n
+}
+main :: proc() -> int {
+	n := 0
+	n += cmp_bs({2, 70}, {1, 70})
+	n += cmp_bs({1, 70}, {1, 70})
+	n += cmp_bs({1, 70}, {2, 70})
+	n += cmp_bs({2, 70}, {2, 70})
+	return n * 3 + 1
+}`,
+	},
+	{
 		"pair_string_switch",
 		`package main
 f :: #force_no_inline proc(s: string) -> int {

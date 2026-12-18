@@ -1090,13 +1090,16 @@ sel_pair_icmp :: proc(s: ^Sel, inst: ^ir.Inst) {
 	}
 	hi_pred: ir.Cmp_Pred
 	lo_pred: ir.Cmp_Pred
+	// Every ordered predicate, signed or unsigned, must be mapped: an
+	// unmapped one leaves hi_pred/lo_pred at Eq, which silently compares
+	// only the high words (bit_set ordering lowers to Ult/Ugt).
 	#partial switch pred {
-	case .Lt, .Le:
+	case .Lt, .Le, .Ult, .Ule:
 		hi_pred = signed ? .Lt : .Ult
-		lo_pred = pred == .Lt ? .Ult : .Ule
-	case .Gt, .Ge:
+		lo_pred = pred == .Lt || pred == .Ult ? .Ult : .Ule
+	case .Gt, .Ge, .Ugt, .Uge:
 		hi_pred = signed ? .Gt : .Ugt
-		lo_pred = pred == .Gt ? .Ugt : .Uge
+		lo_pred = pred == .Gt || pred == .Ugt ? .Ugt : .Uge
 	}
 	eh := m_new_vreg(s.mir, .Int, types.BOOL)
 	ee := m_new_vreg(s.mir, .Int, types.BOOL)
