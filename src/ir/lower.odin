@@ -139,6 +139,21 @@ lower_failf :: proc(l: ^Lowerer, format: string, args: ..any) {
 	}
 }
 
+// proc_type_uses_sret reports whether a single-result procedure returns its
+// result through a hidden pointer, mirroring classify_arguments in the direct
+// emitter: an aggregate-kind result larger than 16 bytes.
+@(private)
+proc_type_uses_sret :: proc(tt: ^types.Table, ret_type: types.ID) -> bool {
+	if ret_type == types.INVALID {
+		return false
+	}
+	#partial switch types.kind_of(tt, ret_type) {
+	case .Struct, .Array, .Union, .Complex64, .Complex128, .Simd, .Dynamic, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Matrix:
+		return types.size_of(tt, ret_type) > 16
+	}
+	return false
+}
+
 // lower_procedure lowers one checked procedure into `fn` (initialized here).
 // Returns false with a reason when the procedure uses an unsupported construct.
 // The reason string is allocated and owned by the caller.
@@ -162,20 +177,24 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	if pd.is_foreign || pd.is_asm || pd.is_stub || pd.is_builtin_wrapper {
 		return false, fmt.aprintf("unsupported procedure kind (%s)", pd.name)
 	}
-	multi := len(pd.returns) > 1
+	multi := len(pd.returns) > 1 || (len(pd.returns) == 1 && proc_type_uses_sret(tt, pd.returns[0].type))
 	if multi {
 		// Multi-return procedures take their result buffer as a hidden first
-		// argument and return void.
-		for r in pd.returns {
-			cls := value_class(tt, r.type)
-			#partial switch cls {
-			case .Int, .Float, .Pair_Int, .Pair_Float:
-			case:
-				return false, fmt.aprintf("multi-return of unsupported type")
+		// argument and return void. A single-result sret procedure reuses the
+		// same hidden buffer (see proc_type_uses_sret).
+		if len(pd.returns) > 1 {
+			for r in pd.returns {
+				cls := value_class(tt, r.type)
+				#partial switch cls {
+				case .Int, .Float, .Pair_Int, .Pair_Float:
+				case:
+					return false, fmt.aprintf("multi-return of unsupported type")
+				}
 			}
 		}
 		l.multi_out = add_param(&l.b, types.RAWPTR)
 		fn.multi_out = l.multi_out
+		append(&fn.param_dsts, INVALID_VALUE)
 	} else {
 		for r in pd.returns {
 			append(&fn.return_types, r.type)
@@ -195,9 +214,22 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		}
 		cls := value_class(tt, local.type)
 		// Pair locals (string/slice/any/complex128) are 16-byte memory objects;
-		// the selector legalizes their loads/stores word by word.
+		// the selector legalizes their loads/stores word by word. Aggregate
+		// locals (.Mem) are memory objects too: their value is the alloca
+		// address and they are copied with Blit/Mem_Zero.
 		if cls == .Int || cls == .Float || cls == .Pair_Int || cls == .Pair_Float {
 			l.local_addr[i] = alloca(&l.b, local.type)
+		} else if cls == .Mem {
+			// Pad the object to a whole machine word: ABI and blit copies move
+			// full words, and a 12-byte struct would otherwise be overrun.
+			size := i64(types.size_of(tt, local.type))
+			align := i64(types.align_of(tt, local.type))
+			l.local_addr[i] = append_inst(&l.b, Inst{
+				kind = .Alloca,
+				type = types.add_pointer(tt, local.type),
+				size = (size + 7) &~ i64(7),
+				align = max(align, 8),
+			})
 		}
 	}
 
@@ -207,7 +239,16 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 			lower_failf(&l, "parameter '%s' has unsupported type", pd.locals[pi].name)
 			break
 		}
+		if value_class(tt, pd.locals[pi].type) == .Mem {
+			// Aggregate parameter: a synthetic entry parameter (unused by the
+			// body) whose backend-prologue destination is the local's alloca;
+			// the prologue copies the ABI words there.
+			_ = add_param(&l.b, types.add_pointer(tt, pd.locals[pi].type))
+			append(&fn.param_dsts, l.local_addr[pi])
+			continue
+		}
 		p := add_param(&l.b, pd.locals[pi].type)
+		append(&fn.param_dsts, INVALID_VALUE)
 		store(&l.b, l.local_addr[pi], p)
 	}
 
@@ -223,6 +264,10 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		if l.local_addr[ri.local] == INVALID_VALUE {
 			lower_failf(&l, "named result has unsupported type")
 			break
+		}
+		if value_class(tt, ri.type) == .Mem {
+			mem_zero(&l.b, l.local_addr[ri.local], i64(types.size_of(l.tt, ri.type)))
+			continue
 		}
 		zero := zero_value(&l, ri.type)
 		if !l.failed {
@@ -307,6 +352,22 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		if l.failed {
 			return
 		}
+		if value_class(l.tt, local_type) == .Mem {
+			if stmt.expr == nil {
+				mem_zero(&l.b, addr, i64(types.size_of(l.tt, local_type)))
+			} else {
+				v := lower_expr(l, stmt.expr)
+				if l.failed {
+					return
+				}
+				if value_class(l.tt, stmt.expr.type) != .Mem {
+					lower_fail(l, "aggregate initialization from a non-address value")
+					return
+				}
+				blit(&l.b, addr, v, i64(types.size_of(l.tt, local_type)))
+			}
+			return
+		}
 		if stmt.expr == nil {
 			v := zero_value(l, local_type)
 			store(&l.b, addr, v)
@@ -326,7 +387,11 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				if l.failed {
 					return
 				}
-				store(&l.b, addr, zero_value(l, local_type))
+				if value_class(l.tt, local_type) == .Mem {
+					mem_zero(&l.b, addr, i64(types.size_of(l.tt, local_type)))
+				} else {
+					store(&l.b, addr, zero_value(l, local_type))
+				}
 			}
 		} else if len(stmt.exprs) == 1 && is_multi_call_expr(l, stmt.exprs[0]) {
 			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
@@ -370,7 +435,15 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				if l.failed {
 					return
 				}
-				store(&l.b, addr, v)
+				if value_class(l.tt, local_type) == .Mem {
+					if value_class(l.tt, stmt.exprs[i].type) != .Mem {
+						lower_fail(l, "aggregate initialization from a non-address value")
+						return
+					}
+					blit(&l.b, addr, v, i64(types.size_of(l.tt, local_type)))
+				} else {
+					store(&l.b, addr, v)
+				}
 			}
 		} else {
 			lower_fail(l, "multi-value initialization")
@@ -381,7 +454,21 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		if l.failed {
 			return
 		}
-		if stmt.assign_op == .Set {
+		if value_class(l.tt, stmt.lhs.type) == .Mem {
+			if stmt.assign_op != .Set {
+				lower_fail(l, "compound assignment on an aggregate")
+				return
+			}
+			v := lower_expr(l, stmt.expr)
+			if l.failed {
+				return
+			}
+			if value_class(l.tt, stmt.expr.type) != .Mem {
+				lower_fail(l, "aggregate assignment from a non-address value")
+				return
+			}
+			blit(&l.b, addr, v, i64(types.size_of(l.tt, stmt.lhs.type)))
+		} else if stmt.assign_op == .Set {
 			v := lower_expr(l, stmt.expr)
 			if l.failed {
 				return
@@ -452,11 +539,45 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 		}
 		for addr, i in addrs {
-			store(&l.b, addr, vals[i])
+			if value_class(l.tt, stmt.lhs_list[i].type) == .Mem {
+				if value_class(l.tt, stmt.exprs[i].type) != .Mem {
+					lower_fail(l, "aggregate assignment from a non-address value")
+					return
+				}
+				blit(&l.b, addr, vals[i], i64(types.size_of(l.tt, stmt.lhs_list[i].type)))
+			} else {
+				store(&l.b, addr, vals[i])
+			}
 		}
 
 	case .Return:
-		if l.multi_out != INVALID_VALUE {
+		if l.multi_out != INVALID_VALUE && len(l.pd.returns) == 1 && value_class(l.tt, l.pd.returns[0].type) == .Mem {
+			// Sret return: copy the aggregate into the caller's buffer.
+			ri := &l.pd.returns[0]
+			src: Value_ID
+			if stmt.expr != nil {
+				src = lower_expr(l, stmt.expr)
+			} else {
+				if ri.local < 0 {
+					lower_fail(l, "missing return value")
+					return
+				}
+				src = local_slot(l, ri.local)
+			}
+			if l.failed {
+				return
+			}
+			src_ty := ri.type
+			if stmt.expr != nil {
+				src_ty = stmt.expr.type
+			}
+			if value_class(l.tt, src_ty) != .Mem {
+				lower_fail(l, "sret return of a non-address value")
+				return
+			}
+			blit(&l.b, l.multi_out, src, i64(types.size_of(l.tt, ri.type)))
+			ret_void(&l.b)
+		} else if l.multi_out != INVALID_VALUE {
 			lower_multi_return(l, stmt)
 			if !l.failed {
 				ret_void(&l.b)
@@ -466,6 +587,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			ret_void(&l.b)
 		} else {
 			ri := &l.pd.returns[0]
+			is_mem := value_class(l.tt, ri.type) == .Mem
 			if stmt.expr != nil {
 				v := lower_expr(l, stmt.expr)
 				if l.failed {
@@ -476,10 +598,17 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					if l.failed {
 						return
 					}
-					store(&l.b, addr, v)
-					v = load(&l.b, addr, ri.type)
+					if is_mem {
+						blit(&l.b, addr, v, i64(types.size_of(l.tt, ri.type)))
+						ret(&l.b, addr)
+					} else {
+						store(&l.b, addr, v)
+						v = load(&l.b, addr, ri.type)
+						ret(&l.b, v)
+					}
+				} else {
+					ret(&l.b, v)
 				}
-				ret(&l.b, v)
 			} else {
 				if ri.local < 0 {
 					lower_fail(l, "missing return value")
@@ -489,8 +618,12 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				if l.failed {
 					return
 				}
-				v := load(&l.b, addr, ri.type)
-				ret(&l.b, v)
+				if is_mem {
+					ret(&l.b, addr)
+				} else {
+					v := load(&l.b, addr, ri.type)
+					ret(&l.b, v)
+				}
 			}
 		}
 		l.terminated = true
@@ -872,6 +1005,10 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				lower_fail(l, "switch binding of unsupported type")
 				break
 			}
+			if value_class(l.tt, c.bound_type) == .Mem {
+				lower_fail(l, "switch binding of aggregate type")
+				break
+			}
 			addr := local_slot(l, c.bound_local)
 			if l.failed {
 				break
@@ -980,6 +1117,10 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
+		if value_class(l.tt, e.type) == .Mem {
+			// Aggregate: the value is its address.
+			return addr
+		}
 		return load(&l.b, addr, e.type)
 
 	case .Global:
@@ -1034,12 +1175,18 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
+		if value_class(l.tt, e.type) == .Mem {
+			return p
+		}
 		return load(&l.b, p, e.type)
 
 	case .Index:
 		addr := lower_addr(l, e)
 		if l.failed {
 			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.type) == .Mem {
+			return addr
 		}
 		return load(&l.b, addr, e.type)
 
@@ -1050,6 +1197,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		addr := lower_addr(l, e)
 		if l.failed {
 			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.type) == .Mem {
+			return addr
 		}
 		return load(&l.b, addr, e.type)
 
@@ -1080,6 +1230,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_fail(l, "len of unsupported type")
 		return INVALID_VALUE
 
+	case .Struct_Literal, .Array_Literal:
+		return lower_literal(l, e)
+
 	case .Transmute:
 		x := lower_expr(l, e.left)
 		if l.failed {
@@ -1101,9 +1254,89 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 }
 
-// lower_slice_expr lowers `s[lo:hi]` for string and slice values: bounds check
-// lo <= hi <= len (unsigned, so negative bounds trap), then
-// {data + lo*stride, hi - lo}.
+// lower_literal lowers a struct/array literal: a zeroed padded alloca with
+// each given field/element stored (or blitted, for aggregate fields) at its
+// offset; omitted entries stay zero. The result value is the alloca address.
+@(private)
+lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	lit_ty := e.type
+	if types.kind_of(l.tt, lit_ty) == .Pointer {
+		lit_ty = types.elem_of(l.tt, lit_ty)
+	}
+	for types.is_distinct(l.tt, lit_ty) {
+		lit_ty = types.elem_of(l.tt, lit_ty)
+	}
+	kind := types.kind_of(l.tt, lit_ty)
+	if kind != .Struct && kind != .Array {
+		lower_fail(l, "literal of unsupported aggregate kind")
+		return INVALID_VALUE
+	}
+	size := types.size_of(l.tt, lit_ty)
+	align := types.align_of(l.tt, lit_ty)
+	buf := append_inst(&l.b, Inst{
+		kind = .Alloca,
+		type = types.add_pointer(l.tt, lit_ty),
+		size = i64((size + 7) &~ 7),
+		align = max(i64(align), 8),
+	})
+	mem_zero(&l.b, buf, i64((size + 7) &~ 7))
+	if kind == .Struct {
+		data := types.struct_data(l.tt, lit_ty)
+		for arg, i in e.args {
+			if arg == nil {
+				continue
+			}
+			if i >= len(data.fields) {
+				lower_fail(l, "struct literal field out of range")
+				return INVALID_VALUE
+			}
+			field := &data.fields[i]
+			v := lower_expr(l, arg)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			dst := field_ptr(&l.b, buf, field.offset, types.add_pointer(l.tt, field.type))
+			if value_class(l.tt, field.type) == .Mem {
+				if value_class(l.tt, arg.type) != .Mem {
+					lower_fail(l, "aggregate field from a non-address value")
+					return INVALID_VALUE
+				}
+				blit(&l.b, dst, v, i64(types.size_of(l.tt, field.type)))
+			} else {
+				store(&l.b, dst, v)
+			}
+		}
+	} else {
+		elem := types.elem_of(l.tt, lit_ty)
+		esize := types.size_of(l.tt, elem)
+		for arg, i in e.args {
+			if arg == nil {
+				continue
+			}
+			v := lower_expr(l, arg)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			idx := const_int(&l.b, types.INT, u64(i))
+			dst := elem_ptr(&l.b, buf, idx, esize, 0, types.add_pointer(l.tt, elem))
+			if value_class(l.tt, elem) == .Mem {
+				if value_class(l.tt, arg.type) != .Mem {
+					lower_fail(l, "aggregate element from a non-address value")
+					return INVALID_VALUE
+				}
+				blit(&l.b, dst, v, i64(esize))
+			} else {
+				store(&l.b, dst, v)
+			}
+		}
+	}
+	return buf
+}
+
+// lower_slice_expr lowers `s[lo:hi]` for string, slice and array values: bounds
+// check lo <= hi <= len (unsigned, so negative bounds trap), then
+// {data + lo*stride, hi - lo}. An array's data is its address and its length is
+// the fixed array length.
 @(private)
 lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	base_ty := e.left.type
@@ -1111,15 +1344,30 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		base_ty = types.elem_of(l.tt, base_ty)
 	}
 	base_kind := types.kind_of(l.tt, base_ty)
-	if base_kind != .String && base_kind != .Slice {
+	is_array := base_kind == .Array || (base_kind == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, base_ty)) == .Array)
+	if base_kind != .String && base_kind != .Slice && !is_array {
 		lower_failf(l, "slice of unsupported type")
 		return INVALID_VALUE
 	}
-	base := lower_expr(l, e.left)
-	if l.failed {
-		return INVALID_VALUE
+	data: Value_ID
+	length: Value_ID
+	if is_array {
+		array_ty := base_kind == .Array ? base_ty : types.elem_of(l.tt, base_ty)
+		base_addr := base_kind == .Array ? lower_addr(l, e.left) : lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		data = base_addr
+		length = const_int(&l.b, types.INT, u64(types.info_of(l.tt, array_ty).array_len))
+	} else {
+		base := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		length = pair_hi(&l.b, types.INT, base)
+		elem := types.elem_of(l.tt, base_ty)
+		data = pair_lo(&l.b, types.add_pointer(l.tt, elem), base)
 	}
-	length := pair_hi(&l.b, types.INT, base)
 	low := const_int(&l.b, types.INT, 0)
 	if e.low != nil {
 		low = lower_expr(l, e.low)
@@ -1156,7 +1404,6 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	elem := types.elem_of(l.tt, base_ty)
 	ptr_type := types.add_pointer(l.tt, elem)
-	data := pair_lo(&l.b, ptr_type, base)
 	stride := types.size_of(l.tt, elem)
 	new_data := elem_ptr(&l.b, data, low, stride, 0, ptr_type)
 	new_len := binary(&l.b, .Sub, types.INT, high, low)
@@ -1240,6 +1487,37 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		bk := types.kind_of(l.tt, base.type)
 		if value_class(l.tt, base.type) == .Pair_Int {
 			return lower_pair_index_addr(l, e)
+		}
+		if bk == .Array || (bk == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, base.type)) == .Array) {
+			// Addressable array (or pointer to array): bounds check against
+			// the fixed length unless #no_bounds_check, then element address.
+			base_addr := bk == .Array ? lower_addr(l, base) : lower_expr(l, base)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			idx := lower_expr(l, e.right)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			idx_int := convert_value(l, idx, e.right.type, types.INT)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			array_ty := bk == .Array ? base.type : types.elem_of(l.tt, base.type)
+			length := const_int(&l.b, types.INT, u64(types.info_of(l.tt, array_ty).array_len))
+			if !l.no_bounds_check {
+				cond := icmp(&l.b, .Ult, types.BOOL, idx_int, length)
+				ok_block := create_block(&l.b)
+				trap_block := create_block(&l.b)
+				cond_br(&l.b, cond, ok_block, trap_block)
+				switch_block(&l.b, trap_block)
+				trap(&l.b, .Bounds)
+				switch_block(&l.b, ok_block)
+				l.terminated = false
+			}
+			stride := types.size_of(l.tt, e.type)
+			ptr_type := types.add_pointer(l.tt, e.type)
+			return elem_ptr(&l.b, base_addr, idx_int, stride, 0, ptr_type)
 		}
 		if bk != .Multi_Pointer {
 			lower_fail(l, "bounds-checked indexing")
@@ -1723,6 +2001,15 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	ptype := types.add_proc_type(l.tt, param_types, ret_types, callee.is_variadic, !callee.has_context)
 	callee_v := proc_addr(&l.b, ptype, e.callee)
+	if len(callee.returns) == 1 && proc_type_uses_sret(l.tt, callee.returns[0].type) {
+		// Sret call: the result arrives in a caller buffer passed as the
+		// hidden first argument; the buffer address is the result value.
+		ret_ty := callee.returns[0].type
+		size := types.size_of(l.tt, ret_ty)
+		buf := alloca_raw(&l.b, (size + 7) &~ 7, max(types.align_of(l.tt, ret_ty), 8))
+		call_multi(&l.b, callee_v, args, buf)
+		return buf
+	}
 	ret_type := e.type
 	if types.kind_of(l.tt, ret_type) == .Void {
 		ret_type = types.INVALID
@@ -1769,7 +2056,15 @@ lower_variadic_pack :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		idx := const_int(&l.b, types.INT, u64(i))
 		addr := elem_ptr(&l.b, buf, idx, esize, 0, ptr_type)
-		store(&l.b, addr, v)
+		if value_class(l.tt, elem) == .Mem {
+			if value_class(l.tt, extra.type) != .Mem {
+				lower_fail(l, "variadic aggregate argument from a non-address value")
+				return INVALID_VALUE
+			}
+			blit(&l.b, addr, v, i64(esize))
+		} else {
+			store(&l.b, addr, v)
+		}
 	}
 	length := const_int(&l.b, types.INT, u64(len(e.args)))
 	return make_pair(&l.b, e.type, buf, length)

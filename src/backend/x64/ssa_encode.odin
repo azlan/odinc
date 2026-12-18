@@ -180,8 +180,12 @@ enc_load_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
 		}
 	case .XMM:
 		if Xmm(op.id) != xmm {
+			// Stage through RAX, preserving it: parallel-move groups can
+			// read a live RAX source in a neighbouring move.
+			push_r64(e, .RAX)
 			movq_r64_xmm(e, .RAX, Xmm(op.id))
 			movq_xmm_r64(e, xmm, .RAX)
+			pop_r64(e, .RAX)
 		}
 	case .Frame:
 		if is_f32 {
@@ -216,8 +220,10 @@ enc_store_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
 		}
 	case .XMM:
 		if Xmm(op.id) != xmm {
+			push_r64(e, .RAX)
 			movq_r64_xmm(e, .RAX, xmm)
 			movq_xmm_r64(e, Xmm(op.id), .RAX)
+			pop_r64(e, .RAX)
 		}
 	case .Frame:
 		if is_f32 {

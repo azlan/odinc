@@ -25,6 +25,31 @@ verr :: proc(errs: ^[dynamic]string, format: string, args: ..any) {
 	append(errs, fmt.aprintf(format, ..args))
 }
 
+// mem_type_match reports whether `actual` may stand for a value of the
+// aggregate type `expected`: aggregate values are addresses, so a
+// pointer-to-expected (or pointer to its distinct-resolved base) matches.
+@(private)
+mem_type_match :: proc(tt: ^types.Table, actual, expected: types.ID) -> bool {
+	if actual == expected {
+		return true
+	}
+	if value_class(tt, expected) != .Mem {
+		return false
+	}
+	if types.kind_of(tt, actual) != .Pointer {
+		return false
+	}
+	exp := expected
+	for types.is_distinct(tt, exp) {
+		exp = types.elem_of(tt, exp)
+	}
+	act := types.elem_of(tt, actual)
+	for types.is_distinct(tt, act) {
+		act = types.elem_of(tt, act)
+	}
+	return act == exp
+}
+
 @(private)
 Cfg_Edge :: struct {
 	from, to: Block_ID,
@@ -50,6 +75,14 @@ verify :: proc(fn: ^Function, tt: ^types.Table) -> (errs: [dynamic]string) {
 			verr(&errs, "param %d: value %%%d listed twice", i, u32(p))
 		}
 		defined[int(p)] = true
+	}
+	if len(fn.param_dsts) > 0 && len(fn.param_dsts) != len(fn.params) {
+		verr(&errs, "param_dsts has %d entries for %d params", len(fn.param_dsts), len(fn.params))
+	}
+	for d, i in fn.param_dsts {
+		if d != INVALID_VALUE && int(d) >= nvals {
+			verr(&errs, "param_dsts %d: value %%%d out of range", i, u32(d))
+		}
 	}
 	for inst, i in fn.insts {
 		if inst.type == types.INVALID {
@@ -429,7 +462,7 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		}
 	case .Phi:
 		for a in args {
-			if arg_type(fn, a) != inst.type {
+			if !mem_type_match(tt, arg_type(fn, a), inst.type) {
 				verr(errs, "%s: incoming value %%%d type %d does not match phi type %d", ctx, u32(a), arg_type(fn, a), inst.type)
 			}
 		}
@@ -550,7 +583,7 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		if types.kind_of(tt, arg_type(fn, args[0])) != .Bool {
 			verr(errs, "%s: condition must be bool", ctx)
 		}
-		if arg_type(fn, args[1]) != inst.type || arg_type(fn, args[2]) != inst.type {
+		if !mem_type_match(tt, arg_type(fn, args[1]), inst.type) || !mem_type_match(tt, arg_type(fn, args[2]), inst.type) {
 			verr(errs, "%s: arms must match the result type", ctx)
 		}
 	case .Br:
@@ -567,7 +600,7 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 				return
 			}
 			for a, i in args {
-				if arg_type(fn, a) != fn.return_types[i] {
+				if !mem_type_match(tt, arg_type(fn, a), fn.return_types[i]) {
 					verr(errs, "%s: returned value %%%d has type %d, expected %d", ctx, u32(a), arg_type(fn, a), fn.return_types[i])
 				}
 			}

@@ -337,8 +337,14 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 				break
 			}
 			v := mir.params[i]
-			slot := alloc.slots[int(v)]
 			type_id := pd.locals[i].type
+			if ir.value_class(tt, type_id) == .Mem {
+				if off := agg_param_frame_off(&mir, &alloc, i); off != 0 {
+					emit_aggregate_param(m, off, loc)
+				}
+				continue
+			}
+			slot := alloc.slots[int(v)]
 			kind := types.kind_of(tt, type_id)
 			words := 1
 			if ra_vreg_words(&mir, int(v)) == 2 {
@@ -484,6 +490,39 @@ emit_mach_move :: proc(m: ^Module_Builder, dst, src: M_Operand, type_id: types.I
 	}
 }
 
+// agg_param_frame_off returns the frame offset of an aggregate parameter's
+// destination alloca, or 0 when there is none (the alloca was DCE'd because
+// the body never reads the parameter, e.g. an empty pruned specialization).
+@(private)
+agg_param_frame_off :: proc(mir: ^M_Function, alloc: ^M_Alloc, i: int) -> i32 {
+	if i < 0 || i >= len(mir.param_dsts) {
+		return 0
+	}
+	dst := mir.param_dsts[i]
+	if dst == INVALID_VREG || int(dst) >= len(alloc.alloca_off) {
+		return 0
+	}
+	return alloc.alloca_off[int(dst)]
+}
+
+// emit_aggregate_param copies the ABI words of one aggregate parameter into
+// the frame object of its local alloca (the object is padded to whole words).
+@(private)
+emit_aggregate_param :: proc(m: ^Module_Builder, frame_off: i32, loc: Arg_Location) {
+	e := &m.e
+	for w in 0 ..< loc.words {
+		dst := -frame_off + i32(8 * w)
+		if loc.kind == .Stack {
+			mov_r64_m64(e, .RAX, .RBP, 16 + i32(loc.stack_offset) + i32(8 * w))
+			mov_m64_r64(e, .RBP, dst, .RAX)
+		} else if loc.word_is_float[w] {
+			movsd_m64_xmm(e, .RBP, dst, Xmm(u8(loc.word_reg[w])))
+		} else {
+			mov_m64_r64(e, .RBP, dst, ARG_REGS[loc.word_reg[w]])
+		}
+	}
+}
+
 // emit_param_moves_linear materializes entry parameters with the linear-scan
 // allocation: register parameters are one parallel copy from the ABI
 // registers to their assigned locations (registers or spill slots), then stack
@@ -507,8 +546,14 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 			break
 		}
 		v := mir.params[i]
-		vl := alloc.locs[int(v)]
 		type_id := pd.locals[i].type
+		if ir.value_class(tt, type_id) == .Mem {
+			if off := agg_param_frame_off(mir, alloc, i); off != 0 {
+				emit_aggregate_param(m, off, loc)
+			}
+			continue
+		}
+		vl := alloc.locs[int(v)]
 		kind := types.kind_of(tt, type_id)
 		words := 1
 		if ra_vreg_words(mir, int(v)) == 2 {

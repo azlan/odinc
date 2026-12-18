@@ -73,7 +73,7 @@ select_function :: proc(m: ^Module_Builder, fn: ^ir.Function, mir: ^M_Function) 
 	// prologue can store incoming ABI locations into its slot. The hidden
 	// result-buffer pointer of a multi-return procedure is not part of the
 	// declared parameter ABI list.
-	for p in fn.params {
+	for p, pi in fn.params {
 		v := sel_vreg(&s, p)
 		if s.failed {
 			break
@@ -83,6 +83,14 @@ select_function :: proc(m: ^Module_Builder, fn: ^ir.Function, mir: ^M_Function) 
 			continue
 		}
 		append(&mir.params, v)
+		dst := INVALID_VREG
+		if pi < len(fn.param_dsts) && fn.param_dsts[pi] != ir.INVALID_VALUE {
+			dst = sel_vreg(&s, fn.param_dsts[pi])
+			if s.failed {
+				break
+			}
+		}
+		append(&mir.param_dsts, dst)
 	}
 	for &blk, bi in fn.blocks {
 		if s.failed {
@@ -177,6 +185,10 @@ sel_class :: proc(s: ^Sel, type_id: types.ID) -> (ir.Val_Class, bool) {
 		return .Invalid, false
 	}
 	cls := ir.value_class(s.tt, type_id)
+	if cls == .Mem {
+		// An aggregate value is an address: one GP word.
+		return .Int, true
+	}
 	return cls, cls == .Int || cls == .Float || cls == .Pair_Int || cls == .Pair_Float
 }
 
@@ -252,6 +264,69 @@ sel_arith_type_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
 	k := sel_kind(s, type_id)
 	if k == .F16 || k == .Bit_Set {
 		return false
+	}
+	return true
+}
+
+// BLIT_MAX_UNROLL bounds the word-wise expansion of Blit/Mem_Zero into MIR:
+// larger copies fall back to the direct emitter instead of bloating the code.
+@(private)
+BLIT_MAX_UNROLL :: i64(256)
+
+// sel_blit copies `size` bytes from the address `src` to the address `dst` as
+// unrolled word loads/stores (byte-wise for the tail). Returns false when the
+// size is out of the supported range.
+@(private)
+sel_blit :: proc(s: ^Sel, dst, src: VReg, size: i64) -> bool {
+	if size < 0 || size > BLIT_MAX_UNROLL {
+		return false
+	}
+	addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+	val := m_new_vreg(s.mir, .Int, types.INT)
+	off := i64(0)
+	for off + 8 <= size {
+		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(src), imm = off})
+		m_emit(s.mir, M_Instr{op = .Load, type = types.INT, dst = m_vreg(val), a = m_vreg(addr)})
+		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(dst), imm = off})
+		m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(addr), b = m_vreg(val)})
+		off += 8
+	}
+	if off < size {
+		byte := m_new_vreg(s.mir, .Int, types.U8)
+		for off < size {
+			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(src), imm = off})
+			m_emit(s.mir, M_Instr{op = .Load, type = types.U8, dst = m_vreg(byte), a = m_vreg(addr)})
+			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(dst), imm = off})
+			m_emit(s.mir, M_Instr{op = .Store, type = types.U8, a = m_vreg(addr), b = m_vreg(byte)})
+			off += 1
+		}
+	}
+	return true
+}
+
+// sel_mem_zero writes `size` zero bytes at the address `ptr`.
+@(private)
+sel_mem_zero :: proc(s: ^Sel, ptr: VReg, size: i64) -> bool {
+	if size < 0 || size > BLIT_MAX_UNROLL {
+		return false
+	}
+	addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+	zero := m_new_vreg(s.mir, .Int, types.INT)
+	m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(zero), imm = 0})
+	off := i64(0)
+	for off + 8 <= size {
+		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(ptr), imm = off})
+		m_emit(s.mir, M_Instr{op = .Store, type = types.INT, a = m_vreg(addr), b = m_vreg(zero)})
+		off += 8
+	}
+	if off < size {
+		byte := m_new_vreg(s.mir, .Int, types.U8)
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U8, dst = m_vreg(byte), imm = 0})
+		for off < size {
+			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(ptr), imm = off})
+			m_emit(s.mir, M_Instr{op = .Store, type = types.U8, a = m_vreg(addr), b = m_vreg(byte)})
+			off += 1
+		}
 	}
 	return true
 }
@@ -603,6 +678,25 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = .Store, type = vt, a = m_vreg(p), b = m_vreg(val)})
 
+	case .Blit:
+		dst := sel_vreg(s, args[0])
+		src := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		if !sel_blit(s, dst, src, inst.size) {
+			sel_fail(s, "blit of unsupported size")
+		}
+
+	case .Mem_Zero:
+		ptr := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		if !sel_mem_zero(s, ptr, inst.size) {
+			sel_fail(s, "memory zero of unsupported size")
+		}
+
 	case .Field_Ptr:
 		if sel_pair_operand(s, args[0]) {
 			sel_fail(s, "field pointer on a 2-word value")
@@ -752,7 +846,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	}
 	layout := classify_arguments(s.tt, callee.return_type, has_out, arg_types, callee.has_context, false)
 	defer delete(layout.locations)
-	if layout.uses_sret || (layout.uses_multi_out && !has_out) {
+	if layout.uses_multi_out && !has_out {
 		sel_fail(s, "call with hidden result pointer")
 		return
 	}
@@ -761,10 +855,54 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		s.mir.outgoing = stack_total
 	}
 
+	// Aggregate arguments are addresses: load each ABI word into a temp
+	// first (before any parallel argument move can overwrite the address
+	// register), then move or store the temps like scalar arguments.
+	agg_total := 0
+	agg_off := make([]int, arg_count)
+	defer delete(agg_off)
+	for loc, i in layout.locations {
+		agg_off[i] = -1
+		if ir.value_class(s.tt, arg_types[i]) == .Mem {
+			if loc.size > int(BLIT_MAX_UNROLL) {
+				sel_fail(s, "aggregate argument too large")
+				return
+			}
+			agg_off[i] = agg_total
+			agg_total += loc.words
+		}
+	}
+	agg_temps := make([]VReg, agg_total)
+	defer delete(agg_temps)
+	for loc, i in layout.locations {
+		if agg_off[i] < 0 {
+			continue
+		}
+		av := sel_vreg(s, args[arg_base + i])
+		if s.failed {
+			return
+		}
+		for w in 0 ..< loc.words {
+			is_f := loc.kind == .Register && loc.word_is_float[w]
+			wt := is_f ? types.F64 : types.INT
+			temp := m_new_vreg(s.mir, is_f ? ir.Val_Class.Float : .Int, wt)
+			addr_t := m_new_vreg(s.mir, .Int, types.RAWPTR)
+			m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr_t), a = m_vreg(av), imm = i64(8 * w)})
+			m_emit(s.mir, M_Instr{op = .Load, type = wt, dst = m_vreg(temp), a = m_vreg(addr_t)})
+			agg_temps[agg_off[i] + w] = temp
+		}
+	}
+
 	// Stack-passed arguments first, so scratch registers used by their copies
 	// do not clobber incoming register arguments.
 	for loc, i in layout.locations {
 		if loc.kind != .Stack {
+			continue
+		}
+		if agg_off[i] >= 0 {
+			for w in 0 ..< loc.words {
+				m_emit(s.mir, M_Instr{op = .Store_Stack, type = types.INT, a = m_stack(loc.stack_offset + 8 * w), b = m_vreg(agg_temps[agg_off[i] + w])})
+			}
 			continue
 		}
 		av := sel_vreg(s, args[arg_base + i])
@@ -802,6 +940,17 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if loc.float_reg {
 			// A scalar float argument: one XMM word.
 			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_xmm(Xmm(u8(loc.reg_start))), a = m_vreg_word(av, 0), par = par})
+			continue
+		}
+		if agg_off[i] >= 0 {
+			for w in 0 ..< loc.words {
+				wt := loc.word_is_float[w] ? types.F64 : types.INT
+				if loc.word_is_float[w] {
+					m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_xmm(Xmm(u8(loc.word_reg[w]))), a = m_vreg(agg_temps[agg_off[i] + w]), par = par})
+				} else {
+					m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_gp(ARG_REGS[loc.word_reg[w]]), a = m_vreg(agg_temps[agg_off[i] + w]), par = par})
+				}
+			}
 			continue
 		}
 		words := int(ra_vreg_words(s.mir, int(av)))
@@ -845,21 +994,58 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			sel_fail(s, "call result of unsupported type")
 			return
 		}
-		#partial switch cls {
-		case .Pair_Int:
+		if ir.value_class(s.tt, inst.type) == .Mem {
+			// Small aggregate return: words arrive in rax:rdx / xmm0:xmm1.
+			// Move them into temps first: the alloca/lea encodings use RAX
+			// as scratch in spill mode and would destroy word 0. Then spill
+			// the temps into a temp object whose address is the result.
+			size := types.size_of(s.tt, inst.type)
+			classes, words := classify_aggregate(s.tt, inst.type)
+			temps := make([]VReg, words)
+			defer delete(temps)
 			s.mir.next_par += 1
 			par := s.mir.next_par
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 0), a = m_gp(.RAX), par = par})
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 1), a = m_gp(.RDX), par = par})
-		case .Pair_Float:
-			s.mir.next_par += 1
-			par := s.mir.next_par
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 0), a = m_xmm(.XMM0), par = par})
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 1), a = m_xmm(.XMM1), par = par})
-		case .Float:
-			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_xmm(.XMM0)})
-		case:
-			m_emit(s.mir, M_Instr{op = .Normalize, type = inst.type, dst = m_vreg(rv), a = m_gp(.RAX)})
+			int_i := 0
+			sse_i := 0
+			for w in 0 ..< words {
+				is_f := classes[w] == .SSE
+				wt := is_f ? types.F64 : types.INT
+				temps[w] = m_new_vreg(s.mir, is_f ? ir.Val_Class.Float : .Int, wt)
+				if is_f {
+					m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_vreg(temps[w]), a = m_xmm(Xmm(u8(sse_i))), par = par})
+					sse_i += 1
+				} else {
+					reg := int_i == 0 ? Reg.RAX : Reg.RDX
+					m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_vreg(temps[w]), a = m_gp(reg), par = par})
+					int_i += 1
+				}
+			}
+			tmp := m_new_vreg(s.mir, .Int, types.RAWPTR)
+			m_emit(s.mir, M_Instr{op = .Alloca, type = types.add_pointer(s.tt, inst.type), dst = m_vreg(tmp), size = i64((size + 7) &~ 7), align = 8})
+			for w in 0 ..< words {
+				addr_t := m_new_vreg(s.mir, .Int, types.RAWPTR)
+				m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr_t), a = m_vreg(tmp), imm = i64(8 * w)})
+				wt := classes[w] == .SSE ? types.F64 : types.INT
+				m_emit(s.mir, M_Instr{op = .Store, type = wt, a = m_vreg(addr_t), b = m_vreg(temps[w])})
+			}
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_vreg(tmp)})
+		} else {
+			#partial switch cls {
+			case .Pair_Int:
+				s.mir.next_par += 1
+				par := s.mir.next_par
+				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 0), a = m_gp(.RAX), par = par})
+				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 1), a = m_gp(.RDX), par = par})
+			case .Pair_Float:
+				s.mir.next_par += 1
+				par := s.mir.next_par
+				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 0), a = m_xmm(.XMM0), par = par})
+				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 1), a = m_xmm(.XMM1), par = par})
+			case .Float:
+				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_xmm(.XMM0)})
+			case:
+				m_emit(s.mir, M_Instr{op = .Normalize, type = inst.type, dst = m_vreg(rv), a = m_gp(.RAX)})
+			}
 		}
 	}
 }
@@ -979,12 +1165,47 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 	case .Ret:
 		if len(args) == 1 {
 			t := s.fn.values[int(args[0])].type
+			// An aggregate return value is an address typed ^T; classify by
+			// the declared result type when the function has one.
+			if len(s.fn.return_types) > 0 {
+				t = s.fn.return_types[0]
+			} else if types.kind_of(s.tt, t) == .Pointer && ir.value_class(s.tt, types.elem_of(s.tt, t)) == .Mem {
+				t = types.elem_of(s.tt, t)
+			}
 			cls := ir.value_class(s.tt, t)
 			v := sel_vreg(s, args[0])
 			if s.failed {
 				return
 			}
 			#partial switch cls {
+			case .Mem:
+				// Small aggregate return: load each word from the address,
+				// then move them to rax:rdx / xmm0:xmm1 in one parallel group.
+				classes, words := classify_aggregate(s.tt, t)
+				temps := make([]VReg, words)
+				defer delete(temps)
+				for w in 0 ..< words {
+					is_f := classes[w] == .SSE
+					wt := is_f ? types.F64 : types.INT
+					temps[w] = m_new_vreg(s.mir, is_f ? ir.Val_Class.Float : .Int, wt)
+					addr_t := m_new_vreg(s.mir, .Int, types.RAWPTR)
+					m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr_t), a = m_vreg(v), imm = i64(8 * w)})
+					m_emit(s.mir, M_Instr{op = .Load, type = wt, dst = m_vreg(temps[w]), a = m_vreg(addr_t)})
+				}
+				s.mir.next_par += 1
+				par := s.mir.next_par
+				int_i := 0
+				sse_i := 0
+				for w in 0 ..< words {
+					if classes[w] == .SSE {
+						m_emit(s.mir, M_Instr{op = .Mov, type = types.F64, dst = m_xmm(Xmm(u8(sse_i))), a = m_vreg(temps[w]), par = par})
+						sse_i += 1
+					} else {
+						reg := int_i == 0 ? Reg.RAX : Reg.RDX
+						m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_gp(reg), a = m_vreg(temps[w]), par = par})
+						int_i += 1
+					}
+				}
 			case .Pair_Int:
 				// SysV returns a 16-byte integer-class aggregate in rax:rdx.
 				// One parallel group: the source pair may hold rax and rdx

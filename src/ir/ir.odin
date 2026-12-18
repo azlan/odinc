@@ -166,6 +166,11 @@ Block :: struct {
 Function :: struct {
 	name:     string,
 	params:   [dynamic]Value_ID, // entry parameters
+	// Parallel to params: for an aggregate (.Mem) parameter, the alloca value
+	// holding the local copy (the backend prologue copies the ABI words
+	// there); INVALID_VALUE for ordinary scalar parameters. The parameter
+	// value itself is then an unused synthetic entry parameter.
+	param_dsts: [dynamic]Value_ID,
 	// Hidden result-buffer pointer of a multi-return procedure: the first
 	// entry parameter, or INVALID_VALUE. Multi-return procedures return with
 	// a void Ret after storing each result into the buffer.
@@ -251,6 +256,7 @@ function_destroy :: proc(fn: ^Function) {
 	delete(fn.operands)
 	delete(fn.phi_preds)
 	delete(fn.params)
+	delete(fn.param_dsts)
 	delete(fn.return_types)
 	arena.destroy(&fn.arena)
 	fn^ = Function{}
@@ -420,6 +426,18 @@ load :: proc(b: ^Builder, ptr: Value_ID, type: types.ID) -> Value_ID {
 store :: proc(b: ^Builder, ptr: Value_ID, value: Value_ID) {
 	start, n := push_operands(b, []Value_ID{ptr, value})
 	_ = append_inst(b, Inst{kind = .Store, args_start = start, args_len = n})
+}
+
+// blit copies `size` bytes from the address `src` to the address `dst`.
+blit :: proc(b: ^Builder, dst, src: Value_ID, size: i64) {
+	start, n := push_operands(b, []Value_ID{dst, src})
+	_ = append_inst(b, Inst{kind = .Blit, size = size, args_start = start, args_len = n})
+}
+
+// mem_zero writes `size` zero bytes at the address `ptr`.
+mem_zero :: proc(b: ^Builder, ptr: Value_ID, size: i64) {
+	start, n := push_operands(b, []Value_ID{ptr})
+	_ = append_inst(b, Inst{kind = .Mem_Zero, size = size, args_start = start, args_len = n})
 }
 
 unary :: proc(b: ^Builder, kind: Inst_Kind, type: types.ID, x: Value_ID) -> Value_ID {

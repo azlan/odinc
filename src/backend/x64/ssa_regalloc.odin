@@ -96,6 +96,10 @@ M_Alloc :: struct {
 	saved_gp:    [5]Reg,
 	saved_disp:  [5]i32,
 	saved_count: int,
+	// Per vreg: the frame distance of the object when the vreg is an Alloca
+	// result (0 otherwise). The prologue copies incoming aggregate
+	// parameters into these objects by frame address.
+	alloca_off: []i32,
 	// Statistics: the differential tests use them as proof that real
 	// allocation happened.
 	vregs:         int,
@@ -115,6 +119,7 @@ m_alloc_destroy :: proc(alloc: ^M_Alloc) {
 	delete(alloc.locs)
 	delete(alloc.segs)
 	delete(alloc.seg_head)
+	delete(alloc.alloca_off)
 	alloc^ = M_Alloc{}
 }
 
@@ -1071,6 +1076,12 @@ ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 		}
 		used = align_up_int(used + size, align)
 		inst.imm = i64(used)
+		if alloc.alloca_off == nil {
+			alloc.alloca_off = make([]i32, len(fn.vregs))
+		}
+		if inst.dst.kind == .VReg && int(inst.dst.id) < len(alloc.alloca_off) {
+			alloc.alloca_off[int(inst.dst.id)] = i32(used)
+		}
 	}
 	alloc.frame_size = align_up_int(used + outgoing, 16)
 	return alloc
@@ -1691,6 +1702,12 @@ ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, 
 		}
 		used = align_up_int(used + size, align)
 		inst.imm = i64(used)
+		if alloc.alloca_off == nil {
+			alloc.alloca_off = make([]i32, len(fn.vregs))
+		}
+		if inst.dst.kind == .VReg && int(inst.dst.id) < len(alloc.alloca_off) {
+			alloc.alloca_off[int(inst.dst.id)] = i32(used)
+		}
 	}
 	alloc.frame_size = align_up_int(used + outgoing, 16)
 }

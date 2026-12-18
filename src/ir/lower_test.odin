@@ -632,12 +632,12 @@ main :: proc() {
 			"unsupported statement",
 		},
 		{
-			"struct_literal",
+			"set_literal",
 			`package main
-S :: struct { x: int }
 main :: proc() -> int {
-	s := S{1}
-	return s.x
+	s: bit_set[0 ..< 8]
+	s = {1}
+	return 0
 }`,
 			"unsupported",
 		},
@@ -1520,6 +1520,71 @@ main :: proc() -> int {
 	if !same_pkg_base_name("__pkg1$foo", "__pkg1$foo") { return 1 }
 	if same_pkg_base_name("__pkg1$foo", "__pkg1$bar") { return 2 }
 	if same_pkg_base_name("__pkg1$x", "__pkg1$y") { return 3 }
+	return 0
+}`,
+	},
+	{
+		// Aggregate locals are memory objects: zero init, array indexing with
+		// a bounds trap, whole-array slice, len and blit copies.
+		"pair_agg_locals",
+		`package main
+S :: struct { x: int, y: int }
+main :: proc() -> int {
+	a: [3]int
+	a[1] = 42
+	s := a[:]
+	if len(s) != 3 { return 1 }
+	if s[1] != 42 { return 2 }
+	st: S
+	st.x = 7
+	if st.x != 7 { return 3 }
+	b := a
+	if b[1] != 42 { return 4 }
+	st2 := S{5, 6}
+	if st2.x + st2.y != 11 { return 5 }
+	return 0
+}`,
+	},
+	{
+		// By-value aggregate parameters and returns: small (register words),
+		// float-containing, odd-sized and sret (>16 bytes) aggregates through
+		// #force_no_inline callees, plus struct/array literals.
+		"pair_agg_params_returns",
+		`package main
+Small :: struct { x: int, y: int }
+Big :: struct { a: int, b: int, c: int }
+WithF :: struct { f: f64, n: int }
+Odd :: struct { a: int, b: u32 }
+take_small :: #force_no_inline proc(s: Small) -> int { return s.x * 10 + s.y }
+take_big :: #force_no_inline proc(s: Big) -> int { return s.a + s.b * 10 + s.c * 100 }
+take_f :: #force_no_inline proc(s: WithF) -> int { return int(s.f) + s.n }
+take_odd :: #force_no_inline proc(s: Odd) -> int { return s.a + int(s.b) }
+make_small :: #force_no_inline proc(x: int) -> Small { return Small{x, x + 1} }
+make_big :: #force_no_inline proc(x: int) -> Big { return Big{x, x + 1, x + 2} }
+make_f :: #force_no_inline proc(x: int) -> WithF { return WithF{f64(x) + 0.5, x} }
+make_odd :: #force_no_inline proc(x: int) -> Odd { return Odd{x, u32(x * 2)} }
+main :: proc() -> int {
+	s: Small
+	s.x = 3
+	s.y = 4
+	if take_small(s) != 34 { return 1 }
+	b: Big
+	b.a = 1
+	b.b = 2
+	b.c = 3
+	if take_big(b) != 321 { return 2 }
+	w: WithF
+	w.f = 40.9
+	w.n = 2
+	if take_f(w) != 42 { return 3 }
+	o: Odd
+	o.a = 40
+	o.b = 2
+	if take_odd(o) != 42 { return 4 }
+	if take_small(make_small(5)) != 56 { return 5 }
+	if take_big(make_big(1)) != 321 { return 6 }
+	if take_f(make_f(20)) != 40 { return 7 }
+	if take_odd(make_odd(14)) != 42 { return 8 }
 	return 0
 }`,
 	},

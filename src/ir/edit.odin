@@ -215,6 +215,11 @@ compact_insts :: proc(fn: ^Function, keep: []bool) {
 	for &p in fn.params {
 		p = val_map[int(p)]
 	}
+	for &d in fn.param_dsts {
+		if d != INVALID_VALUE && int(d) < len(val_map) {
+			d = val_map[int(d)]
+		}
+	}
 	delete(fn.insts)
 	delete(fn.values)
 	fn.insts = kept_insts
