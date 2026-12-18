@@ -6253,6 +6253,20 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Typed constants are nested declarations without a `::` token; the lazy body
+# scan must keep such bodies eager (the deferred parse cannot hoist them).
+build_and_run typed_const_lazy_body 42 'package main
+Q :: 3329
+calc :: proc() -> int {
+	A : i16 : ((1 << 26) + Q / 2) / Q
+	if A != 20159 { return 1 }
+	return int(A)
+}
+main :: proc() -> int {
+	if calc() != 20159 { return 1 }
+	return 42
+}'
+
 build_and_run switch_pointer_tag 42 'package main
 P :: struct { x: int }
 P1 := P{1}

@@ -122,6 +122,43 @@ lazy_class_init :: proc "contextless" () {
 	}
 }
 
+// lazy_typed_const_scan mirrors parser.typed_const_scan: starting just after
+// an `Ident :`, it reports whether a second `:` at the same bracket depth
+// follows before the statement ends. A typed constant declaration
+// (`NAME: TYPE: value`) becomes a nested declaration marker without any `::`
+// token, so the token-class scan alone lets it through - but a deferred parse
+// cannot reproduce the nested declaration bookkeeping (the lists are moved
+// into the file and freed before bodies are fetched). Such bodies stay eager.
+@(private)
+lazy_typed_const_scan :: proc(tokens: []lexer.Token, start: int) -> bool #no_bounds_check {
+	depth := 0
+	for i in start ..< len(tokens) {
+		#partial switch tokens[i].kind {
+		case .LParen, .LBracket, .LBrace:
+			depth += 1
+		case .RParen, .RBracket:
+			depth -= 1
+			if depth < 0 { return false }
+		case .RBrace:
+			if depth == 0 { return false }
+			depth -= 1
+		case .Colon:
+			if depth == 0 { return true }
+		case .Assign, .Semicolon, .EOF, .Colon_Colon, .Colon_Equals:
+			if depth == 0 { return false }
+		// Statement-start keywords cannot appear inside a type expression,
+		// so a pending `Ident :` before one was a switch case label or a
+		// loop label, not a typed constant. Stopping keeps those bodies
+		// deferrable.
+		case .Kw_Case, .Kw_Return, .Kw_If, .Kw_Else, .Kw_For, .Kw_Switch,
+		     .Kw_When, .Kw_Defer, .Kw_Break, .Kw_Continue, .Kw_Fallthrough:
+			if depth == 0 { return false }
+		case:
+		}
+	}
+	return false
+}
+
 // lazy_body_span returns the index of the closing brace matching the opening
 // brace at open_index and whether the body is safe to defer. Braces are
 // balanced in the token stream (braces inside strings and comments belong to
@@ -130,6 +167,9 @@ lazy_body_span :: proc(file: ^source.File, tokens: []lexer.Token, open_index: in
 	depth := 0
 	for i in open_index ..< len(tokens) {
 		kind := tokens[i].kind
+		if kind == .Ident && i + 1 < len(tokens) && tokens[i + 1].kind == .Colon && lazy_typed_const_scan(tokens, i + 2) {
+			return 0, false
+		}
 		switch LAZY_CLASS[kind] {
 		case 0:
 		case 1:

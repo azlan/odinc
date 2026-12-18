@@ -1,5 +1,6 @@
 package parser
 
+import "core:fmt"
 import "core:testing"
 import "core:math"
 import "../source"
@@ -1380,4 +1381,66 @@ main :: proc() {
 		diag.destroy(&diags)
 		source.file_destroy(&file)
 	}
+}
+
+@(test)
+test_lazy_body_span_decl_kinds :: proc(t: ^testing.T) {
+	// A body is only safe to defer when re-parsing it later cannot create
+	// nested declarations: those lists are handed to the file and freed
+	// before deferred bodies are fetched.
+	body_safe :: proc(t: ^testing.T, body: string, want: bool) {
+		file: source.File
+		defer source.file_destroy(&file)
+		diags: diag.List
+		defer diag.destroy(&diags)
+		text := fmt.aprintf("package main\nmain :: proc() %s", body)
+		defer delete(text)
+		source.file_init(&file, "test.odin", text)
+		tokens := lexer.lex_all(&file, &diags)
+		defer delete(tokens)
+		open := -1
+		for tok, i in tokens {
+			if tok.kind == .LBrace {
+				open = i
+				break
+			}
+		}
+		if !testing.expect(t, open >= 0) {
+			return
+		}
+		_, safe := lazy_body_span(&file, tokens, open)
+		testing.expectf(t, safe == want, "expected safe=%v for body:\n%s", want, body)
+	}
+
+	// Typed constants are nested declarations without a `::` token.
+	body_safe(t, `{
+	V : i16 : 3329
+	_ = V
+}`, false)
+	body_safe(t, `{
+	if true {
+		V : i16 : 3329
+		_ = V
+	}
+}`, false)
+	// Switch case labels and ternaries must not disable deferral.
+	body_safe(t, `{
+	switch T {
+	case A:
+		x = 2
+	case B:
+		x = 3
+	}
+}`, true)
+	body_safe(t, `{
+	a := 1
+	b := a > 0 ? a : 2
+	c := a > 1 ? a : 3
+	_ = b + c
+}`, true)
+	// Plain statements and explicitly typed variables stay deferrable.
+	body_safe(t, `{
+	x: int = 1
+	_ = x
+}`, true)
 }
