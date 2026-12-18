@@ -269,19 +269,22 @@ reachability closure marks them reachable (the layout is canonical,
 name-sorted), and replay checks each offset instead of an entry-wide
 fingerprint. The TLS misses are gone from the bst attempt.
 
-The remaining miss class is a *checker reachability* gap, not an emission gap:
-a procedure of a parsed package that is only reachable through a pruned
-package's body is never marked needed by the reach pass, so the checker never
-materializes it (`__pkg8$decode_rune_in_string` does not exist in the pruned
-program at all, while the seed build has it). The interface can mark its own
-declarations needed, but it cannot see the call graph of the bodies it
-replaced. Fixing it needs either the reach pass to expand over stored emission
-records before body materialization, or parsed packages to check all their
-bodies while pruning is active - both are larger than a cache tweak. Generated
-globals such as `MAP_CELL_RECIPROCALS` are the same shape of problem (they are
-created on demand by helper emission). None of them is a stub risk - the
-strict invariant aborts and the build retries from source - but each keeps the
-attempt from winning.
+The *checker reachability* gap is closed: the package emission store exposes
+the plain callee names of its records and the reach pass seeds them before
+body materialization (`extra_reach`), so a procedure of a parsed package that
+is only reachable through a pruned body is checked instead of absent
+(`__pkg8$decode_rune_in_string` no longer misses). Checking every parsed body
+instead measured 241 ms and still failed, so reachable-only checking stays.
+
+What still misses are procedures the checker creates on demand and no stored
+record can name: `bounds_check_error_loc` (created while lowering a
+bounds-checked index), generated TLS globals such as
+`__odinc_static_221_state`, and map-cell reciprocal tables
+(`MAP_CELL_RECIPROCALS`) whose owning cell type no reachable record references
+directly. The backend pre-materializes every helper a reachable record names,
+which is not enough for the last one. None of them is a stub risk - the strict
+invariant aborts and the build retries from source - but each keeps the attempt
+from winning.
 
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent
