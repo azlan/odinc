@@ -244,10 +244,10 @@ Table :: struct {
 }
 
 table_init :: proc(t: ^Table) {
-	t.aliases = make(map[string]ID)
+	t.aliases = make(map[string]ID, 1024)
 	t.enum_member_values = make(map[string]u64)
-	t.named_ids = make(map[string]ID)
-	t.suffix_ids = make(map[string]ID)
+	t.named_ids = make(map[string]ID, 1024)
+	t.suffix_ids = make(map[string]ID, 1024)
 	t.pointer_ids = make(map[ID]ID)
 	t.multi_pointer_ids = make(map[ID]ID)
 	t.slice_ids = make(map[ID]ID)
