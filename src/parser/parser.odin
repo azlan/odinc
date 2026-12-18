@@ -159,85 +159,82 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 		}
 		skip(p)
 		depth := 1
-		first_ident := true
 		for depth > 0 && peek_kind(p) != .EOF {
 			tok := advance(p)
-			tkname := ""
-			if tok.kind == .Ident { tkname = text_of(file, tok) }
-			if tok.kind == .LParen { depth += 1 }
-			if tok.kind == .RParen { depth -= 1 }
-			if tok.kind == .Ident && depth == 1 && tkname == "static" {
-				p.pending_is_static = true
+			if tok.kind == .LParen {
+				depth += 1
+				continue
 			}
-			if tok.kind == .Ident && depth == 1 && tkname == "thread_local" {
-				p.pending_is_thread_local = true
+			if tok.kind == .RParen {
+				depth -= 1
+				continue
 			}
-			if tok.kind == .Ident && depth == 1 && tkname == "builtin" {
-				p.pending_is_builtin = true
+			if tok.kind != .Ident || depth != 1 {
+				continue
 			}
-			if tok.kind == .Ident && depth == 1 {
-				dk: ast.Deferred_Proc_Kind = .None
-				switch tkname {
-				case "deferred_in": dk = .In
-				case "deferred_out": dk = .Out
-				case "deferred_in_out": dk = .In_Out
-				case "deferred_in_by_ptr": dk = .In_By_Ptr
-				case "deferred_out_by_ptr": dk = .Out_By_Ptr
-				case "deferred_in_out_by_ptr": dk = .In_Out_By_Ptr
-				}
-				if dk != .None && peek_kind(p) == .Assign {
-					advance(p) // '='
-					if peek_kind(p) == .Ident {
-						nm_tok := advance(p)
-						nm_buf := make([dynamic]u8, 0, 16)
-						nm_text := text_of(file, nm_tok)
-						for chi in 0 ..< len(nm_text) { append_fast(&nm_buf, nm_text[chi]) }
-						for peek_kind(p) == .Dot && peek_next_kind(p) == .Ident {
-							advance(p) // '.'
-							part_tok := advance(p)
-							append_fast(&nm_buf, '.')
-							part_text := text_of(file, part_tok)
-							for chi in 0 ..< len(part_text) { append_fast(&nm_buf, part_text[chi]) }
-						}
-						p.pending_deferred_kind = dk
-						p.pending_deferred_name = string(nm_buf[:])
-					}
-				}
-			}
-			if tok.kind == .Ident && depth == 1 && first_ident {
-				first_ident = false
+			tkname := text_of(file, tok)
+			dk: ast.Deferred_Proc_Kind = .None
+			switch len(tkname) {
+			case 4:
 				if tkname == "test" {
 					found_test = true
-				}
-				if tkname == "init" {
+				} else if tkname == "init" {
 					p.pending_is_init = true
-				}
-				if tkname == "fini" {
+				} else if tkname == "fini" {
 					p.pending_is_fini = true
 				}
-			}
-			if tok.kind == .Ident && depth == 1 {
-				if tkname == "test" {
-					found_test = true
+			case 6:
+				if tkname == "static" {
+					p.pending_is_static = true
 				}
-				if tkname == "init" {
-					p.pending_is_init = true
-				}
-				if tkname == "fini" {
-					p.pending_is_fini = true
-				}
-				if tkname == "private" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
+			case 7:
+				if tkname == "builtin" {
+					p.pending_is_builtin = true
+				} else if tkname == "private" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
 					p.pending_private_explicit = true
 					p.pending_private_value = text_of(file, peek_next(p)^) == "\"file\""
 					if p.pending_private_value {
 						p.pending_private_file = true
 					}
 				}
+			case 9:
 				if tkname == "link_name" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
 					raw_ln := text_of(file, peek_next(p)^)
 					if len(raw_ln) >= 2 {
 						p.pending_link_name = raw_ln[1:len(raw_ln)-1]
 					}
+				}
+			case 11:
+				if tkname == "deferred_in" { dk = .In }
+			case 12:
+				if tkname == "thread_local" {
+					p.pending_is_thread_local = true
+				} else if tkname == "deferred_out" { dk = .Out }
+			case 15:
+				if tkname == "deferred_in_out" { dk = .In_Out }
+			case 18:
+				if tkname == "deferred_in_by_ptr" { dk = .In_By_Ptr }
+			case 19:
+				if tkname == "deferred_out_by_ptr" { dk = .Out_By_Ptr }
+			case 22:
+				if tkname == "deferred_in_out_by_ptr" { dk = .In_Out_By_Ptr }
+			}
+			if dk != .None && peek_kind(p) == .Assign {
+				advance(p) // '='
+				if peek_kind(p) == .Ident {
+					nm_tok := advance(p)
+					nm_buf := make([dynamic]u8, 0, 16)
+					nm_text := text_of(file, nm_tok)
+					for chi in 0 ..< len(nm_text) { append_fast(&nm_buf, nm_text[chi]) }
+					for peek_kind(p) == .Dot && peek_next_kind(p) == .Ident {
+						advance(p) // '.'
+						part_tok := advance(p)
+						append_fast(&nm_buf, '.')
+						part_text := text_of(file, part_tok)
+						for chi in 0 ..< len(part_text) { append_fast(&nm_buf, part_text[chi]) }
+					}
+					p.pending_deferred_kind = dk
+					p.pending_deferred_name = string(nm_buf[:])
 				}
 			}
 		}
