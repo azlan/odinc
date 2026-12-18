@@ -1163,7 +1163,7 @@ filename_excludes :: proc(name: string) -> bool {
 // the excluded suffixes are exactly those the oracle recognizes; unknown
 // suffixes (unix, posix, others, macos, ...) are ordinary files.
 @(private)
-filename_suffix_excludes :: proc(path: string) -> bool {
+filename_suffix_excludes :: proc(path: string) -> bool #no_bounds_check {
 	base := path
 	for i := len(base) - 1; i >= 0; i -= 1 {
 		if base[i] == '/' || base[i] == '\\' {
@@ -2347,7 +2347,7 @@ symbol_lookup :: #force_inline proc(ctx: ^Load_Context, pkg_index: int, name: st
 }
 
 @(private)
-register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) {
+register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) #no_bounds_check {
 	if orig == "" {
 		return
 	}
@@ -2591,7 +2591,7 @@ mangle_declarations :: proc(ctx: ^Load_Context) {
 }
 
 @(private)
-aliases_for_file :: proc(ctx: ^Load_Context, pkg_index: int, fi: int = -2) -> map[string]int {
+aliases_for_file :: proc(ctx: ^Load_Context, pkg_index: int, fi: int = -2) -> map[string]int #no_bounds_check {
 	p := &ctx.packages[pkg_index]
 	use_fi := fi if fi != -2 else ctx.rewrite_file_idx
 	if use_fi >= 0 && use_fi < len(p.file_aliases) {

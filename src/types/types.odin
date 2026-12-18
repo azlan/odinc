@@ -719,7 +719,7 @@ find_runtime_context :: proc(t: ^Table) -> ID {
 	return INVALID
 }
 
-find_by_suffix :: proc(t: ^Table, suffix: string) -> ID {
+find_by_suffix :: proc(t: ^Table, suffix: string) -> ID #no_bounds_check {
 	for i in FIRST_DYNAMIC ..< len(t.infos) {
 		name := t.infos[i].name
 		if len(name) >= len(suffix) && name[len(name) - len(suffix):] == suffix {

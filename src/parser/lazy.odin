@@ -68,7 +68,7 @@ lazy_create :: proc() -> ^Lazy_File {
 }
 
 // lazy_discard frees a lazy state that ended up with no deferred bodies.
-lazy_discard :: proc(lf: ^Lazy_File) {
+lazy_discard :: proc(lf: ^Lazy_File) #no_bounds_check {
 	if lf == nil {
 		return
 	}

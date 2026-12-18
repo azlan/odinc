@@ -11938,7 +11938,7 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 }
 
 @(private)
-eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
+eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bounds_check {
 	changed := false
 	if tt.array_len_consts == nil {
 		tt.array_len_consts = make(map[string]int, len(file.consts) * 2)
@@ -28426,7 +28426,7 @@ ast_reach_mark_prefixed :: proc(r: ^Ast_Reach, suffix: string) {
 }
 
 @(private)
-ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) {
+ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) #no_bounds_check {
 	if len(name) < 1 {
 		return
 	}

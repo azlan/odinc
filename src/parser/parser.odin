@@ -4590,7 +4590,7 @@ skip_where_clauses :: proc(p: ^Parser, file: ^source.File) -> ^ast.Expr {
 }
 
 @(private)
-is_unnamed_param_ahead :: proc(p: ^Parser) -> bool {
+is_unnamed_param_ahead :: proc(p: ^Parser) -> bool #no_bounds_check {
 	if peek_kind(p) != .Ident {
 		return false
 	}

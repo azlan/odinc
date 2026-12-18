@@ -305,7 +305,7 @@ origin_map :: proc(t: ^Table) -> []int {
 
 // package_index_of_name extracts the flattened package index from a mangled
 // name ("__pkg3$Foo" -> 3), or -1.
-package_index_of_name :: proc(name: string) -> int {
+package_index_of_name :: proc(name: string) -> int #no_bounds_check {
 	marker := "__pkg"
 	for i in 0 ..< len(name) {
 		if i + len(marker) > len(name) || name[i:i + len(marker)] != marker {
