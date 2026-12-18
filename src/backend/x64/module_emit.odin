@@ -16348,18 +16348,42 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	case .Multi_Assign:
 		tt := &p.m.program.types
 		n := len(stmt.lhs_list)
-		lhs_slots_off := alloc_temp(p, n * 8)
-		for lhs, i in stmt.lhs_list {
-			// A multi-lane swizzle has no single address: keep the base
-			// address and scatter the lanes from the result temp below.
-			if lhs.kind == .Swizzle && len(lhs.indices) > 1 && len(lhs.args) > 0 {
-				emit_lvalue_addr(p, lhs.args[0])
-			} else {
-				emit_lvalue_addr(p, lhs)
+		is_multi := stmt_multi_call(p, stmt.exprs)
+		// Simple locals are static frame slots, so their addresses need no
+		// pre-call evaluation and no address temps: the results are stored
+		// straight into the local after the call. Union boxing still needs
+		// the result buffer, so it keeps the general path.
+		direct := false
+		if is_multi {
+			call := stmt.exprs[0]
+			direct = true
+			for lhs, i in stmt.lhs_list {
+				if lhs.kind != .Local {
+					direct = false
+					break
+				}
+				ret_type := call_return_type_at(p, call, i)
+				if ret_type != lhs.type && types.kind_of(tt, lhs.type) == .Union {
+					direct = false
+					break
+				}
 			}
-			mov_m64_r64(e, .RBP, -i32(lhs_slots_off) + i32(i * 8), .RAX)
 		}
-		if stmt_multi_call(p, stmt.exprs) {
+		lhs_slots_off := 0
+		if !direct {
+			lhs_slots_off = alloc_temp(p, n * 8)
+			for lhs, i in stmt.lhs_list {
+				// A multi-lane swizzle has no single address: keep the base
+				// address and scatter the lanes from the result temp below.
+				if lhs.kind == .Swizzle && len(lhs.indices) > 1 && len(lhs.args) > 0 {
+					emit_lvalue_addr(p, lhs.args[0])
+				} else {
+					emit_lvalue_addr(p, lhs)
+				}
+				mov_m64_r64(e, .RBP, -i32(lhs_slots_off) + i32(i * 8), .RAX)
+			}
+		}
+		if is_multi {
 			call := stmt.exprs[0]
 			res_off := emit_multi_call_or_assert(p, call)
 			if stmt.or_err_index >= 0 || stmt.or_action != 0 { emit_multi_or_return_check(p, call, res_off, stmt.or_err_index, stmt.or_action, stmt.or_label) }
@@ -16373,7 +16397,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 				} else {
 					emit_load_value_from_rbp(p, target_type, -i32(res_off) + i32(src_off))
 				}
-				emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
+				if direct {
+					emit_store_value_at_rbp(p, target_type, local_disp_of(p, stmt.lhs_list[i].local))
+				} else {
+					emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
+				}
 			}
 		} else {
 			total := 0
