@@ -4969,15 +4969,22 @@ lower_bool_conversion :: proc(l: ^Lowerer, src, dst: types.ID, x: Value_ID) -> V
 	if sk == .Bool && dk == .Bool {
 		return x
 	}
-	if sk == .Bool {
-		w := convert(&l.b, .Bitcast, types.U8, x)
-		if types.size_of(l.tt, dst) == 1 {
-			return convert(&l.b, .Bitcast, dst, w)
+	if dk == .Bool {
+		// Nonzero test (the direct emitter's test + setne); float sources
+		// test their bit pattern, as it does.
+		v := x
+		if is_float_scalar(sk) {
+			v = convert(&l.b, .Bitcast, sk == .F32 ? types.U32 : types.U64, x)
 		}
-		return convert(&l.b, .Ext, dst, w, 0)
+		vt := fn_operand_type(l, v)
+		return icmp(&l.b, .Ne, types.BOOL, v, const_int(&l.b, vt, 0))
 	}
-	w := convert(&l.b, .Trunc, types.U8, x)
-	return convert(&l.b, .Bitcast, dst, w)
+	// bool -> T: the 0/1 byte is already the integer value.
+	w := convert(&l.b, .Bitcast, types.U8, x)
+	if types.size_of(l.tt, dst) == 1 {
+		return convert(&l.b, .Bitcast, dst, w)
+	}
+	return convert(&l.b, .Ext, dst, w, 0)
 }
 
 @(private)

@@ -1571,6 +1571,25 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 			s.loc = M_Loc{kind = .Slot, slot = slot_offs[s.slot_id]}
 		}
 	}
+	if verify {
+		// Debug invariant: segments sharing a frame slot must not overlap in
+		// time - a slot is only handed to a new segment after the previous
+		// occupant is dead. An overlap means the slot-reuse bookkeeping kept a
+		// stale segment alive.
+		for a in 0 ..< len(segs) {
+			if segs[a].state != .Spilled {
+				continue
+			}
+			for b in a + 1 ..< len(segs) {
+				if segs[b].state != .Spilled || segs[b].slot_id != segs[a].slot_id {
+					continue
+				}
+				if segs[a].start < segs[b].end && segs[b].start < segs[a].end {
+					panic("ssa: overlapping spill slot segments")
+				}
+			}
+		}
+	}
 	for v in 0 ..< nv {
 		if seg_head[v] >= 0 {
 			alloc.locs[v] = segs[seg_head[v]].loc

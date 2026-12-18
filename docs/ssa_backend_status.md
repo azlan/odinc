@@ -1,9 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.37 complete (the crash is pinned to one call: `new_node` from
-`ast_asm_register_group` with a valid kind argument, yet the callee reads
-garbage from that argument's frame slot at its first read - a frame-slot
-collision or liveness issue; still not fixed). Opt-in via
+Status: M8.38 complete (the overlapping-spill-slot invariant does not fire in
+either the narrow or the wide verifier build, so simple slot reuse is
+refuted; a separate lowering bug was found and fixed on the way: `bool(x)`
+for integers truncated instead of testing nonzero). The stale-slot crash is
+still open. Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +555,33 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.38 evidence
+
+- **Slot-overlap assertion added** (debug, under `ODINC_SSA_VERIFY`): segments
+  sharing a frame slot must not overlap in time. It does not fire across the
+  whole compiler build under either the narrow or the wide rule, and the
+  wide-rule verifier build is otherwise clean - so a simple slot-reuse
+  overlap is refuted as the cause of the stale-slot read.
+- **A real lowering bug found on the way**: `bool(x)` of an integer was
+  lowered as truncate-to-u8 + reinterpret, so `bool(3)` produced 3 (and
+  `!bool(3)` produced 2, which is truthy) instead of 1. It is now the nonzero
+  test the direct emitter uses (`test` + `setne`), with float sources testing
+  their bit pattern; this fixes the `bool_conversions_map_nil` differential.
+- **Still open**: the stale frame slot behind the `new_node` call.
+
+**State kept**: the slot-overlap assertion, the bool fix, the narrow
+call-graph rule and `ODINC_PARSE_WORKERS`.
+
+Evidence:
+
+- **Differential**: `src/ir` 32/32 with `ODINC_SSA_VERIFY=1` and
+  `ODINC_IR_VERIFY=1`.
+- **Memory**: narrow-rule SSA compiler build completes; all-skipped build
+  2.94 GB; direct 0.96 GB.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
 
 ### M8.37 evidence
 
