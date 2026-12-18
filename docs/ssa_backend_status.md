@@ -1,8 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.46 complete (the permuted-word hypothesis is refuted: the 12-word
-outgoing stack area of the ast_asm_register_group call loads and stores the
-three Tokens in order 0..88; the bad Token must be built earlier). Opt-in via
+Status: M8.47 complete (the Token source call is to expect_token, which is not
+SSA-emitted - so the Token is written by direct code and the corruption is in
+the SSA caller's argument setup or the parser state it feeds; no fix yet).
+Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -553,6 +554,17 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.47 evidence
+
+- Callee `1973` (the call at MIR 1148 whose 32-byte result buffer fills the `open` Token temp in `parse_asm_operand`) is `__pkg39$expect_token`.
+- It has a call-graph entry (it was selected OK at plan time) but **no `ssa emit` line** in the wider-rule debug log, and under the narrow rule `ODINC_SSA_DUMP_PROC=expect_token` produces no MIR dump: it is not SSA-emitted. Its body is direct code (correct by construction), so the Token it writes is produced by the direct emitter.
+- Therefore the corruption is in the SSA caller's argument setup for that call (the result buffer address or the arguments feeding it) or in the parser state the Token is derived from - not in the Token construction itself.
+- Not fixed.
+
+**State kept**: the slot-definite-assignment verifier, the segment dump, the
+tooling, the bool cast fixes, the call-graph debug dump, the narrow
+call-graph rule and `ODINC_PARSE_WORKERS`.
 
 ### M8.46 evidence
 
