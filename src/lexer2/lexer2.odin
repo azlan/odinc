@@ -1313,7 +1313,11 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 	end := t.end
 	curr := t.curr
 	line_count := t.line_count
-	insert_semicolon := t.insert_semicolon
+	// The semicolon-insertion state is tracked lazily: prev_kind is the last
+	// token kind emitted (never a "preserve" kind, see SEMICOLON_AFTER), and
+	// its SEMICOLON_AFTER entry is only looked up when a newline or the end of
+	// file actually needs the decision. The incoming flag only carries one bit.
+	prev_kind := t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 
 	base_text := uintptr(raw_data(text))
 	scan_base := uintptr(raw_data(scan))
@@ -1367,7 +1371,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 				continue
 			}
 			if b0 == '\n' {
-				if insert_semicolon {
+				if (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1 {
 					break
 				}
 				line_count = line_count + 1
@@ -1391,13 +1395,13 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 		next_p: int
 		if u32(b0) - 1 >= 127 {
 			if curr >= end {
-				if insert_semicolon {
+				if (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1 {
 					token.kind = .Token_Semicolon
 					token.pos = u32(tok_pos)
 					token.line = u32(tok_line)
 					token.text = "\n"
 					token.end = u32(tok_pos)
-					insert_semicolon = false
+					prev_kind = Token_Kind.Token_Semicolon
 					out_ptr = out_ptr + size_of(Token)
 					if max_tokens > 0 {
 						break lex_loop
@@ -1418,7 +1422,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 			t.curr = curr
 			t.read_curr = curr
 			t.line_count = line_count
-			t.insert_semicolon = insert_semicolon
+			t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 			advance_to_next_rune_slow(t)
 			uc := t.curr_rune
 			width := t.read_curr - curr
@@ -1439,7 +1443,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 				semicolon_check(t, token)
 				curr = t.curr
 				line_count = t.line_count
-				insert_semicolon = t.insert_semicolon
+				prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 				out_ptr = out_ptr + size_of(Token)
 				continue lex_loop
 			}
@@ -1479,7 +1483,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 					}
 					t.read_curr = q
 					t.line_count = line_count
-					t.insert_semicolon = insert_semicolon
+					t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 					for rune_is_letter_or_digit(t.curr_rune) {
 						advance_to_next_rune(t)
 					}
@@ -1491,7 +1495,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 					semicolon_check(t, token)
 					curr = t.curr
 					line_count = t.line_count
-					insert_semicolon = t.insert_semicolon
+					prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 					out_ptr = out_ptr + size_of(Token)
 					continue lex_loop
 				} else {
@@ -1544,12 +1548,12 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 				t.read_curr = curr + 1
 				t.curr_rune = rune(b0)
 				t.line_count = line_count
-				t.insert_semicolon = insert_semicolon
+				t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 				scan_number_to_token(t, token, false)
 				semicolon_check(t, token)
 				curr = t.curr
 				line_count = t.line_count
-				insert_semicolon = t.insert_semicolon
+				prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 				out_ptr = out_ptr + size_of(Token)
 				continue lex_loop
 		} else {
@@ -1566,7 +1570,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 						token.line = u32(tok_line)
 						token.text = "\n"
 						token.end = u32(tok_pos + 1)
-						insert_semicolon = false
+						prev_kind = Token_Kind.Token_Semicolon
 						out_ptr = out_ptr + size_of(Token)
 						continue lex_loop
 					case '\\':
@@ -1581,7 +1585,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 						}
 						curr = t.curr
 						line_count = t.line_count
-						insert_semicolon = t.insert_semicolon
+						prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 						out_ptr = out_ptr + size_of(Token)
 						continue lex_loop
 					case '\'':
@@ -1589,7 +1593,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 						t.read_curr = curr + 1
 						t.curr_rune = rune(b0)
 						t.line_count = line_count
-						t.insert_semicolon = insert_semicolon
+						t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 						advance_to_next_rune(t)
 						token.kind = .Token_Rune
 						token.pos = u32(tok_pos)
@@ -1597,7 +1601,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 						scan_rune_token(t, token)
 						curr = t.curr
 						line_count = t.line_count
-						insert_semicolon = t.insert_semicolon
+						prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 						out_ptr = out_ptr + size_of(Token)
 						continue lex_loop
 					case '`', '"':
@@ -1605,7 +1609,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 						t.read_curr = curr + 1
 						t.curr_rune = rune(b0)
 						t.line_count = line_count
-						t.insert_semicolon = insert_semicolon
+						t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 						advance_to_next_rune(t)
 						token.kind = .Token_String
 						token.pos = u32(tok_pos)
@@ -1613,7 +1617,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 						scan_string_token(t, token, rune(b0))
 						curr = t.curr
 						line_count = t.line_count
-						insert_semicolon = t.insert_semicolon
+						prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 						out_ptr = out_ptr + size_of(Token)
 						continue lex_loop
 					case '.':
@@ -1636,13 +1640,13 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 							t.read_curr = curr + 1
 							t.curr_rune = rune(b0)
 							t.line_count = line_count
-							t.insert_semicolon = insert_semicolon
+							t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 							advance_to_next_rune(t)
 							scan_number_to_token(t, token, true)
 							finish_token(t, token)
 							curr = t.curr
 							line_count = t.line_count
-							insert_semicolon = t.insert_semicolon
+							prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 							out_ptr = out_ptr + size_of(Token)
 							continue lex_loop
 						} else {
@@ -1743,7 +1747,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 								t.read_curr = curr + 1
 								t.curr_rune = rune(b0)
 								t.line_count = line_count
-								t.insert_semicolon = insert_semicolon
+								t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 								advance_to_next_rune(t)
 								token.kind = .Token_Comment
 								token.pos = u32(tok_pos)
@@ -1751,7 +1755,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 								scan_line_comment_token(t, token)
 								curr = t.curr
 								line_count = t.line_count
-								insert_semicolon = t.insert_semicolon
+								prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 								out_ptr = out_ptr + size_of(Token)
 								continue lex_loop
 							} else {
@@ -1769,7 +1773,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 							t.read_curr = curr + 1
 							t.curr_rune = rune(b0)
 							t.line_count = line_count
-							t.insert_semicolon = insert_semicolon
+							t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 							advance_to_next_rune(t)
 							token.kind = .Token_FileTag
 							token.pos = u32(tok_pos)
@@ -1777,7 +1781,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 							scan_file_tag_token(t, token)
 							curr = t.curr
 							line_count = t.line_count
-							insert_semicolon = t.insert_semicolon
+							prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 							out_ptr = out_ptr + size_of(Token)
 							continue lex_loop
 						} else {
@@ -1821,7 +1825,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 								t.read_curr = curr + 1
 								t.curr_rune = rune(b0)
 								t.line_count = line_count
-								t.insert_semicolon = insert_semicolon
+								t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 								advance_to_next_rune(t)
 								token.kind = .Token_Comment
 								token.pos = u32(tok_pos)
@@ -1829,7 +1833,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 								scan_line_comment_token(t, token)
 								curr = t.curr
 								line_count = t.line_count
-								insert_semicolon = t.insert_semicolon
+								prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 								out_ptr = out_ptr + size_of(Token)
 								continue lex_loop
 							} else {
@@ -1847,7 +1851,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 							t.read_curr = curr + 1
 							t.curr_rune = rune(b0)
 							t.line_count = line_count
-							t.insert_semicolon = insert_semicolon
+							t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 							advance_to_next_rune(t)
 							token.kind = .Token_Comment
 							token.pos = u32(tok_pos)
@@ -1855,7 +1859,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 							scan_block_comment_token(t, token)
 							curr = t.curr
 							line_count = t.line_count
-							insert_semicolon = t.insert_semicolon
+							prev_kind = t.insert_semicolon ? Token_Kind.Token_Ident : Token_Kind.Token_Semicolon
 							out_ptr = out_ptr + size_of(Token)
 							continue lex_loop
 						} else {
@@ -1952,12 +1956,12 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> [
 		(cast(^u64)(taddr + 8))^ = u64(curr - tok_pos)
 		(cast(^u64)(taddr + 16))^ = u64(u32(tok_pos)) | (u64(u32(curr)) << 32)
 		(cast(^u64)(taddr + 24))^ = u64(tok_line) | (u64(u8(kind)) << 32)
-		insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(kind))))^ == 1
+		prev_kind = kind
 		out_ptr = out_ptr + size_of(Token)
 	}
 	t.curr = curr
 	t.line_count = line_count
-	t.insert_semicolon = insert_semicolon
+	t.insert_semicolon = (cast(^u8)(semi_addr + uintptr(u8(prev_kind))))^ == 1
 	count := int((out_ptr - out_base) / size_of(Token))
 	return out_slice[:count]
 }
