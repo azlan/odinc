@@ -486,8 +486,28 @@ Const_Env :: struct {
 	ast_proc_by_base_nonpoly:  map[string]int,
 	ast_proc_index_file:       ^ast.File,
 	locals: map[string]Const_Value,
+	// Declared type of each local the const interpreter knows about, so
+	// assignments wrap to the local's type exactly like the runtime would.
+	local_types: map[string]types.ID,
 	call_depth: int,
 	allow_proc_calls: bool,
+	// Bounded execution budget for #run (0 = unlimited): one unit per
+	// statement or loop iteration evaluated by the const interpreter.
+	max_run_steps: int,
+	run_steps_used: int,
+	// #run must not observe mutable program state: reading a global (or a
+	// global's cached constant value) fails instead of returning a snapshot.
+	forbid_globals: bool,
+	// Keep the diagnostics of the const-proc interpreter instead of probing
+	// silently (set while executing an explicit #run).
+	keep_proc_call_diags: bool,
+	// Name of the single named result of the procedure being interpreted, so
+	// a bare `return` yields its current value.
+	named_result: string,
+	// #run may execute procedures that carry an implicit context parameter as
+	// long as their body never uses it. Ordinary const evaluation stays
+	// restricted to explicitly #contextless procedures.
+	allow_implicit_context_calls: bool,
 }
 
 @(private)
@@ -2416,96 +2436,347 @@ hash_directive_const_bytes :: proc(env: ^Const_Env, e: ^ast.Expr) -> ([]u8, bool
 }
 
 @(private)
-const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const_Value, returned: bool, ok: bool) {
+// Store a value into an interpreted local, converting it to the local's
+// declared type when one is known (u8 arithmetic must wrap like the runtime).
+const_local_store :: proc(env: ^Const_Env, name: string, val: Const_Value) -> bool {
+	v := val
+	if env.local_types == nil {
+		env.local_types = make(map[string]types.ID)
+	}
+	if tid, ok := env.local_types[name]; ok && tid != types.INVALID {
+		conv, conv_ok := const_run_convert(env.tt, v, tid)
+		if !conv_ok {
+			return false
+		}
+		v = conv
+	} else if v.type != types.INVALID {
+		// First store: the local's type is the initializer's type, exactly
+		// like `x := expr` in the checker.
+		env.local_types[name] = v.type
+	}
+	env.locals[name] = v
+	return true
+}
+
+@(private)
+// Record a local's declared type (best effort: unresolved types are skipped).
+const_local_declare_type :: proc(env: ^Const_Env, name: string, te: ^ast.Type_Expr) {
+	if name == "" || te == nil {
+		return
+	}
+	scratch: diag.List
+	defer diag.destroy(&scratch)
+	tid, ok := resolve_type_expr(env.tt, te, &scratch, "local type")
+	if !ok || tid == types.INVALID {
+		return
+	}
+	if env.local_types == nil {
+		env.local_types = make(map[string]types.ID)
+	}
+	env.local_types[name] = tid
+}
+
+@(private)
+Const_Exec_Ctl :: enum u8 { Normal, Return, Break, Continue, Fallthrough }
+
+@(private)
+// One unit of the bounded #run budget (see Const_Env.max_run_steps).
+const_exec_tick :: proc(env: ^Const_Env) -> bool {
+	if env.max_run_steps <= 0 {
+		return true
+	}
+	env.run_steps_used += 1
+	return env.run_steps_used <= env.max_run_steps
+}
+
+@(private)
+const_assign_op_to_binary :: proc(op: ast.Assign_Op) -> (ast.Binary_Op, bool) {
+	#partial switch op {
+	case .Add:    return .Add, true
+	case .Sub:    return .Sub, true
+	case .Mul:    return .Mul, true
+	case .Quo:    return .Quo, true
+	case .Rem:    return .Rem, true
+	case .And:    return .And, true
+	case .Or:     return .Or, true
+	case .Xor:    return .Xor, true
+	case .AndNot: return .AndNot, true
+	case .Shl:    return .Shl, true
+	case .Shr:    return .Shr, true
+	case .LAnd:   return .LAnd, true
+	case .LOr:    return .LOr, true
+	case .Mod:    return .Mod, true
+	}
+	return .Add, false
+}
+
+@(private)
+const_values_equal :: proc(a, b: Const_Value) -> bool {
+	if a.type == types.STRING || b.type == types.STRING {
+		if len(a.string_bytes) != len(b.string_bytes) { return false }
+		for i in 0 ..< len(a.string_bytes) {
+			if a.string_bytes[i] != b.string_bytes[i] { return false }
+		}
+		return true
+	}
+	if a.type == types.BOOL || b.type == types.BOOL {
+		return a.bool_value == b.bool_value
+	}
+	// Mixed int/float comparisons are rare in switch tags; ints compare bitwise.
+	return a.int_value == b.int_value && a.float_value == b.float_value
+}
+
+@(private)
+const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const_Value, ctl: Const_Exec_Ctl, ok: bool) {
 	for stmt in stmts {
 		if stmt == nil {
 			continue
+		}
+		if !const_exec_tick(env) {
+			return {}, .Normal, false
 		}
 		#partial switch stmt.kind {
 		case .Var_Decl:
 			if len(stmt.names) > 1 {
 				if len(stmt.exprs) != len(stmt.names) {
-					return {}, false, false
+					return {}, .Normal, false
 				}
 				for nexpr, ni in stmt.exprs {
 					nv, nv_ok := const_eval_expr(env, nexpr, false)
 					if !nv_ok {
-						return {}, false, false
+						return {}, .Normal, false
 					}
-					env.locals[stmt.names[ni]] = nv
+					if !const_local_store(env, stmt.names[ni], nv) {
+						return {}, .Normal, false
+					}
 				}
 			} else {
 				decl_name := stmt.name
 				if len(stmt.names) == 1 {
 					decl_name = stmt.names[0]
 				}
+				if decl_name != "" {
+					const_local_declare_type(env, decl_name, stmt.type_expr)
+				}
 				if decl_name == "" || stmt.expr == nil {
 					if decl_name != "" {
-						env.locals[decl_name] = Const_Value{type = types.INT}
+						_ = const_local_store(env, decl_name, Const_Value{type = types.INT})
 					}
 					continue
 				}
 				nv2, nv2_ok := const_eval_expr(env, stmt.expr, false)
 				if !nv2_ok {
-					return {}, false, false
+					return {}, .Normal, false
 				}
-				env.locals[decl_name] = nv2
+				if !const_local_store(env, decl_name, nv2) {
+					return {}, .Normal, false
+				}
 			}
 		case .Assign:
-			if stmt.lhs == nil || stmt.lhs.kind != .Ident || stmt.expr == nil {
-				return {}, false, false
+			if len(stmt.lhs_list) > 0 {
+				if len(stmt.exprs) != len(stmt.lhs_list) {
+					return {}, .Normal, false
+				}
+				// Evaluate every right-hand side before storing, so
+				// `a, b = b, a+b` swaps with the old values.
+				vals := make([]Const_Value, len(stmt.exprs))
+				defer delete(vals)
+				for nexpr, ni in stmt.exprs {
+					nv, nv_ok := const_eval_expr(env, nexpr, false)
+					if !nv_ok {
+						return {}, .Normal, false
+					}
+					vals[ni] = nv
+				}
+				for tgt, ti in stmt.lhs_list {
+					if tgt == nil || tgt.kind != .Ident {
+						return {}, .Normal, false
+					}
+					if !const_local_store(env, tgt.name, vals[ti]) {
+						return {}, .Normal, false
+					}
+				}
+			} else {
+				if stmt.lhs == nil || stmt.lhs.kind != .Ident || stmt.expr == nil {
+					return {}, .Normal, false
+				}
+				if stmt.assign_op == .Set {
+					nv3, nv3_ok := const_eval_expr(env, stmt.expr, false)
+					if !nv3_ok {
+						return {}, .Normal, false
+					}
+					if !const_local_store(env, stmt.lhs.name, nv3) {
+						return {}, .Normal, false
+					}
+				} else {
+					bin_op, bin_ok := const_assign_op_to_binary(stmt.assign_op)
+					if !bin_ok {
+						return {}, .Normal, false
+					}
+					bin := ast.Expr{kind = .Binary, binary_op = bin_op, pos = stmt.pos, left = stmt.lhs, right = stmt.expr}
+					rv, rv_ok := const_eval_expr(env, &bin, false)
+					if !rv_ok {
+						return {}, .Normal, false
+					}
+					if !const_local_store(env, stmt.lhs.name, rv) {
+						return {}, .Normal, false
+					}
+				}
 			}
-			nv3, nv3_ok := const_eval_expr(env, stmt.expr, false)
-			if !nv3_ok {
-				return {}, false, false
-			}
-			env.locals[stmt.lhs.name] = nv3
 		case .If, .When:
 			if stmt.init != nil {
-				iv_init, iret_init, init_ok := const_exec_stmts(env, []^ast.Stmt{stmt.init})
-				if iret_init {
-					return iv_init, true, true
-				}
+				iv_init, ictl_init, init_ok := const_exec_stmts(env, []^ast.Stmt{stmt.init})
 				if !init_ok {
-					return {}, false, false
+					return {}, .Normal, false
+				}
+				if ictl_init != .Normal {
+					return iv_init, ictl_init, true
 				}
 			}
 			cv_if, cv_if_ok := const_eval_expr(env, stmt.cond, false)
 			if !cv_if_ok || cv_if.type != types.BOOL {
-				return {}, false, false
+				return {}, .Normal, false
 			}
 			branch_if := stmt.body if cv_if.bool_value else stmt.else_body
-			rv_if, rret_if, rok_if := const_exec_stmts(env, branch_if)
+			rv_if, rctl_if, rok_if := const_exec_stmts(env, branch_if)
 			if !rok_if {
-				return {}, false, false
+				return {}, .Normal, false
 			}
-			if rret_if {
-				return rv_if, true, true
+			if rctl_if != .Normal {
+				return rv_if, rctl_if, true
 			}
+		case .Switch:
+			has_tag := false
+			tag: Const_Value
+			if stmt.expr != nil {
+				tv, tv_ok := const_eval_expr(env, stmt.expr, false)
+				if !tv_ok {
+					return {}, .Normal, false
+				}
+				tag = tv
+				has_tag = true
+			}
+			// Pick the matching case first (the default is a fallback, not
+			// an early match), then execute from there.
+			match_idx := -1
+			default_idx := -1
+			for sc, si in stmt.cases {
+				if sc.is_default {
+					if default_idx < 0 { default_idx = si }
+					continue
+				}
+				if match_idx >= 0 { continue }
+				for v in sc.values {
+					cv, cv_ok := const_eval_expr(env, v, false)
+					if !cv_ok { continue }
+					if has_tag {
+						if const_values_equal(tag, cv) { match_idx = si; break }
+					} else if cv.type == types.BOOL && cv.bool_value {
+						match_idx = si
+						break
+					}
+				}
+			}
+			if match_idx < 0 { match_idx = default_idx }
+			if match_idx >= 0 {
+				for si in match_idx ..< len(stmt.cases) {
+					sc := stmt.cases[si]
+					rv_sw, rctl_sw, rok_sw := const_exec_stmts(env, sc.body)
+					if !rok_sw {
+						return {}, .Normal, false
+					}
+					if rctl_sw == .Fallthrough {
+						continue
+					}
+					// `break` inside a switch ends the switch; `return` and
+					// `continue` escape it.
+					if rctl_sw == .Break {
+						break
+					}
+					if rctl_sw != .Normal {
+						return rv_sw, rctl_sw, true
+					}
+					break
+				}
+			}
+		case .For:
+			if stmt.init != nil {
+				iv_f, ictl_f, iok_f := const_exec_stmts(env, []^ast.Stmt{stmt.init})
+				if !iok_f {
+					return {}, .Normal, false
+				}
+				if ictl_f != .Normal {
+					return iv_f, ictl_f, true
+				}
+			}
+			for {
+				if !const_exec_tick(env) {
+					return {}, .Normal, false
+				}
+				if stmt.cond != nil {
+					cv_f, cv_f_ok := const_eval_expr(env, stmt.cond, false)
+					if !cv_f_ok || cv_f.type != types.BOOL {
+						return {}, .Normal, false
+					}
+					if !cv_f.bool_value {
+						break
+					}
+				}
+				rv_f, rctl_f, rok_f := const_exec_stmts(env, stmt.body)
+				if !rok_f {
+					return {}, .Normal, false
+				}
+				if rctl_f == .Return {
+					return rv_f, .Return, true
+				}
+				if rctl_f == .Break {
+					break
+				}
+				if stmt.post != nil {
+					pv_f, pctl_f, pok_f := const_exec_stmts(env, []^ast.Stmt{stmt.post})
+					if !pok_f {
+						return {}, .Normal, false
+					}
+					if pctl_f != .Normal {
+						return pv_f, pctl_f, true
+					}
+				}
+			}
+		case .Break:
+			return {}, .Break, true
+		case .Continue:
+			return {}, .Continue, true
+		case .Fallthrough:
+			return {}, .Fallthrough, true
 		case .Block:
-			rv_b, rret_b, rok_b := const_exec_stmts(env, stmt.body)
+			rv_b, rctl_b, rok_b := const_exec_stmts(env, stmt.body)
 			if !rok_b {
-				return {}, false, false
+				return {}, .Normal, false
 			}
-			if rret_b {
-				return rv_b, true, true
+			if rctl_b != .Normal {
+				return rv_b, rctl_b, true
 			}
 		case .Return:
 			if stmt.exprs != nil && len(stmt.exprs) > 0 {
 				rv_r, rv_r_ok := const_eval_expr(env, stmt.exprs[0], false)
 				if !rv_r_ok {
-					return {}, false, false
+					return {}, .Normal, false
 				}
-				return rv_r, true, true
+				return rv_r, .Return, true
 			}
 			if stmt.expr != nil {
 				rv_r2, rv_r2_ok := const_eval_expr(env, stmt.expr, false)
 				if !rv_r2_ok {
-					return {}, false, false
+					return {}, .Normal, false
 				}
-				return rv_r2, true, true
+				return rv_r2, .Return, true
 			}
-			return Const_Value{type = types.INT}, true, true
+			if env.named_result != "" {
+				if nv_nr, nv_nr_ok := env.locals[env.named_result]; nv_nr_ok {
+					return nv_nr, .Return, true
+				}
+			}
+			return Const_Value{type = types.INT}, .Return, true
 		case .Expr:
 			if stmt.expr != nil {
 				_, _ = const_eval_expr(env, stmt.expr, false)
@@ -2513,10 +2784,57 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 		case .Using:
 			continue
 		case:
-			return {}, false, false
+			return {}, .Normal, false
 		}
 	}
-	return {}, false, true
+	return {}, .Normal, true
+}
+
+@(private)
+// Find the AST procedure a direct callee name refers to, preferring an exact
+// match over a base-name (non-polymorphic) match. Returns nil when the file has
+// no such procedure.
+const_env_find_ast_proc :: proc(env: ^Const_Env, callee: string) -> ^ast.Proc {
+	if env.ast_file == nil || callee == "" {
+		return nil
+	}
+	if env.ast_proc_index_file != env.ast_file {
+		if env.ast_proc_by_name != nil { delete(env.ast_proc_by_name) }
+		if env.ast_proc_by_base_nonpoly != nil { delete(env.ast_proc_by_base_nonpoly) }
+		env.ast_proc_by_name = make(map[string]int, len(env.ast_file.procs))
+		env.ast_proc_by_base_nonpoly = make(map[string]int, len(env.ast_file.procs))
+		for &cand, cand_i in env.ast_file.procs {
+			if _, exists := env.ast_proc_by_name[cand.name]; !exists {
+				env.ast_proc_by_name[cand.name] = cand_i
+			}
+			if len(cand.poly_names) > 0 {
+				continue
+			}
+			base_cand := call_base_name(cand.name)
+			if _, exists_b := env.ast_proc_by_base_nonpoly[base_cand]; !exists_b {
+				env.ast_proc_by_base_nonpoly[base_cand] = cand_i
+			}
+		}
+		env.ast_proc_index_file = env.ast_file
+	}
+	pi := -1
+	if idx, ok := env.ast_proc_by_name[callee]; ok {
+		pi = idx
+	} else if idx2, ok2 := env.ast_proc_by_base_nonpoly[call_base_name(callee)]; ok2 {
+		pi = idx2
+	}
+	if pi < 0 {
+		return nil
+	}
+	apd := &env.ast_file.procs[pi]
+	// A deferred body (lazy frontend) has to be materialized before it can be
+	// interpreted, exactly as the checker does before scanning a body.
+	if apd.lazy.fetch != nil {
+		if !apd.lazy.fetch(apd.lazy.ctx, env.ast_file, pi, apd.lazy.id, env.diags) {
+			return nil
+		}
+	}
+	return apd
 }
 
 @(private)
@@ -2537,40 +2855,19 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 	if callee_pc == "" {
 		return {}, false
 	}
-	apd_pc: ^ast.Proc = nil
-	if env.ast_proc_index_file != env.ast_file {
-		if env.ast_proc_by_name != nil { delete(env.ast_proc_by_name) }
-		if env.ast_proc_by_base_nonpoly != nil { delete(env.ast_proc_by_base_nonpoly) }
-		env.ast_proc_by_name = make(map[string]int, len(env.ast_file.procs))
-		env.ast_proc_by_base_nonpoly = make(map[string]int, len(env.ast_file.procs))
-		for &cand_pc, cand_i in env.ast_file.procs {
-			if _, exists_pc := env.ast_proc_by_name[cand_pc.name]; !exists_pc {
-				env.ast_proc_by_name[cand_pc.name] = cand_i
-			}
-			if len(cand_pc.poly_names) > 0 {
-				continue
-			}
-			base_cand_pc := call_base_name(cand_pc.name)
-			if _, exists_b := env.ast_proc_by_base_nonpoly[base_cand_pc]; !exists_b {
-				env.ast_proc_by_base_nonpoly[base_cand_pc] = cand_i
-			}
-		}
-		env.ast_proc_index_file = env.ast_file
-	}
-	if pi_pc, ok_pc := env.ast_proc_by_name[callee_pc]; ok_pc {
-		apd_pc = &env.ast_file.procs[pi_pc]
-	}
-	if apd_pc == nil {
-		base_pc := call_base_name(callee_pc)
-		if pi_pc2, ok_pc2 := env.ast_proc_by_base_nonpoly[base_pc]; ok_pc2 {
-			apd_pc = &env.ast_file.procs[pi_pc2]
-		}
-	}
-	if apd_pc == nil || apd_pc.is_foreign || !apd_pc.contextless || len(apd_pc.poly_names) > 0 || len(apd_pc.enclosing_poly_names) > 0 {
+	apd_pc := const_env_find_ast_proc(env, callee_pc)
+	if apd_pc == nil || apd_pc.is_foreign || len(apd_pc.poly_names) > 0 || len(apd_pc.enclosing_poly_names) > 0 {
 		return {}, false
 	}
+	if !apd_pc.contextless {
+		if !env.allow_implicit_context_calls || ast_body_uses_context(apd_pc.body) {
+			return {}, false
+		}
+	}
 	saved_nd_pc := len(env.diags.items)
-	defer resize(&env.diags.items, saved_nd_pc)
+	if !env.keep_proc_call_diags {
+		defer resize(&env.diags.items, saved_nd_pc)
+	}
 	if env.locals == nil {
 		env.locals = make(map[string]Const_Value)
 	}
@@ -2584,6 +2881,17 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 			env.locals[lk2_pc] = lv2_pc
 		}
 		delete(saved_locals_pc)
+	}
+	saved_local_types_pc := make(map[string]types.ID, len(env.local_types))
+	for tk_pc, tv_pc in env.local_types {
+		saved_local_types_pc[tk_pc] = tv_pc
+	}
+	defer {
+		clear(&env.local_types)
+		for tk2_pc, tv2_pc in saved_local_types_pc {
+			env.local_types[tk2_pc] = tv2_pc
+		}
+		delete(saved_local_types_pc)
 	}
 	// Evaluate arguments in the caller scope before binding params.
 	arg_vals_pc := make([]Const_Value, len(e.args))
@@ -2638,27 +2946,315 @@ const_eval_proc_call :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, boo
 		if prm_pc2.variadic {
 			return {}, false
 		}
+		const_local_declare_type(env, prm_pc2.name, prm_pc2.type_expr)
 		ai3_pc := param_arg_pc[pi3_pc]
 		if ai3_pc >= 0 {
 			if !arg_ok_pc[ai3_pc] {
 				return {}, false
 			}
-			env.locals[prm_pc2.name] = arg_vals_pc[ai3_pc]
+			if !const_local_store(env, prm_pc2.name, arg_vals_pc[ai3_pc]) {
+				return {}, false
+			}
 		} else if prm_pc2.default_expr != nil {
 			dv_pc, dv_ok_pc := const_eval_expr(env, prm_pc2.default_expr, false)
 			if !dv_ok_pc {
 				return {}, false
 			}
-			env.locals[prm_pc2.name] = dv_pc
+			if !const_local_store(env, prm_pc2.name, dv_pc) {
+				return {}, false
+			}
 		} else {
 			return {}, false
 		}
 	}
-	rv_pc, rret_pc, rok_pc := const_exec_stmts(env, apd_pc.body)
-	if !rok_pc || !rret_pc {
+	saved_named_pc := env.named_result
+	env.named_result = ""
+	if len(apd_pc.returns) == 1 && apd_pc.returns[0].name != "" && apd_pc.returns[0].name != "_" {
+		env.named_result = apd_pc.returns[0].name
+		const_local_declare_type(env, env.named_result, apd_pc.returns[0].type_expr)
+		if _, exists_nr := env.locals[env.named_result]; !exists_nr {
+			env.locals[env.named_result] = Const_Value{type = types.INT}
+		}
+	}
+	defer env.named_result = saved_named_pc
+	rv_pc, rctl_pc, rok_pc := const_exec_stmts(env, apd_pc.body)
+	if !rok_pc || rctl_pc != .Return {
 		return {}, false
 	}
 	return rv_pc, true
+}
+
+// Maximum statements/loop iterations executed by one #run evaluation. The
+// point is a clear, bounded failure instead of a compile-time hang.
+RUN_MAX_STEPS :: 1_000_000
+
+@(private)
+// Whether a #run argument or result type is one of the scalar values the
+// compile-time executor can carry: integers, floats, bools, and enums.
+const_run_scalar_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	if id == types.INVALID {
+		return false
+	}
+	k := types.kind_of(tt, id)
+	#partial switch k {
+	case .Bool, .Int, .I8, .I16, .I32, .I64, .U8, .U16, .U32, .U64, .I128, .U128, .F16, .F32, .F64:
+		return true
+	}
+	return types.is_enum(tt, id)
+}
+
+@(private)
+// Execute a #run operand through the ordinary constant evaluator with the
+// directive marker temporarily removed - builtins, conversions and plain
+// procedure calls then take their normal paths - under #run's execution
+// settings (procedure calls allowed, bounded steps, kept diagnostics).
+const_run_execute :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool, int) {
+	saved_run := e.is_run
+	saved_allow := env.allow_proc_calls
+	saved_max := env.max_run_steps
+	saved_used := env.run_steps_used
+	saved_keep := env.keep_proc_call_diags
+	saved_implicit := env.allow_implicit_context_calls
+	e.is_run = false
+	env.allow_proc_calls = true
+	env.max_run_steps = RUN_MAX_STEPS
+	env.run_steps_used = 0
+	env.keep_proc_call_diags = true
+	env.allow_implicit_context_calls = true
+	diags_before := len(env.diags.items)
+	cv, cv_ok := const_eval_expr(env, e, false)
+	e.is_run = saved_run
+	env.allow_proc_calls = saved_allow
+	env.max_run_steps = saved_max
+	env.run_steps_used = saved_used
+	env.keep_proc_call_diags = saved_keep
+	env.allow_implicit_context_calls = saved_implicit
+	return cv, cv_ok, diags_before
+}
+
+@(private)
+// #run f(args): execute the procedure at compile time and use its scalar
+// result as a constant. This runs the constant-expression procedure
+// interpreter (const_eval_proc_call) with procedure calls explicitly allowed,
+// a bounded step budget, and diagnostics for everything it cannot do.
+const_eval_run :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
+	if e.kind != .Call {
+		diag.add(env.diags, e.pos, "'#run' expects a procedure call")
+		return {}, false
+	}
+	callee := e.name
+	if callee == "" && e.left != nil && e.left.kind == .Ident {
+		callee = e.left.name
+	}
+	if callee == "" {
+		diag.add(env.diags, e.pos, "'#run' expects a call to a named procedure")
+		return {}, false
+	}
+	saved_forbid := env.forbid_globals
+	env.forbid_globals = true
+	defer env.forbid_globals = saved_forbid
+	apd := const_env_find_ast_proc(env, callee)
+	if apd != nil && apd.name != callee && env.ast_file != nil {
+		// The name only matched an overload set's base: never pick a member
+		// arbitrarily.
+		for pg in env.ast_file.proc_groups {
+			if call_base_name(pg.name) == call_base_name(callee) {
+				diag.add(env.diags, e.pos, "'#run' cannot execute procedure group '%s' (overloaded procedures are not supported)", call_base_name(callee))
+				return {}, false
+			}
+		}
+	}
+	if apd == nil {
+		// Not a plain procedure: builtins, intrinsic aliases and conversions
+		// still const-evaluate normally. Probe silently and only report when
+		// that fails too.
+		probe_diags := len(env.diags.items)
+		cv_p, ok_p, _ := const_run_execute(env, e)
+		if ok_p {
+			if !const_run_scalar_type(env.tt, cv_p.type) {
+				diag.add(env.diags, e.pos, "'#run' result type %s is not supported (expected an integer, float, bool, or enum)", type_name(env.tt, cv_p.type))
+				return {}, false
+			}
+			return cv_p, true
+		}
+		resize(&env.diags.items, probe_diags)
+		base_r := call_base_name(callee)
+		is_group := false
+		if env.ast_file != nil {
+			for pg in env.ast_file.proc_groups {
+				if call_base_name(pg.name) == base_r {
+					is_group = true
+					break
+				}
+			}
+		}
+		if is_group {
+			diag.add(env.diags, e.pos, "'#run' cannot execute procedure group '%s' (overloaded procedures are not supported)", base_r)
+		} else {
+			diag.add(env.diags, e.pos, "'#run' cannot find procedure '%s'", callee)
+		}
+		return {}, false
+	}
+	if apd.is_foreign {
+		diag.add(env.diags, e.pos, "'#run' cannot execute foreign procedure '%s'", callee)
+		return {}, false
+	}
+	if len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0 {
+		diag.add(env.diags, e.pos, "'#run' cannot execute generic procedure '%s'", callee)
+		return {}, false
+	}
+	if !apd.contextless && ast_body_uses_context(apd.body) {
+		diag.add(env.diags, e.pos, "'#run' procedure '%s' uses the runtime context", callee)
+		return {}, false
+	}
+	if apd.variadic {
+		diag.add(env.diags, e.pos, "'#run' cannot execute variadic procedure '%s'", callee)
+		return {}, false
+	}
+	if apd.where_expr != nil {
+		diag.add(env.diags, e.pos, "'#run' cannot execute procedure '%s' with a 'where' clause", callee)
+		return {}, false
+	}
+	if len(apd.returns) > 1 {
+		diag.add(env.diags, e.pos, "'#run' procedure '%s' returns multiple values", callee)
+		return {}, false
+	}
+	if apd.return_type == nil && len(apd.returns) == 0 {
+		diag.add(env.diags, e.pos, "'#run' procedure '%s' returns no value", callee)
+		return {}, false
+	}
+	// Map each argument to its parameter (positional or named), exactly like
+	// the const-proc interpreter binds them, so argument types can be checked.
+	param_of_arg := make([]int, len(e.args))
+	defer delete(param_of_arg)
+	for &pa in param_of_arg {
+		pa = -1
+	}
+	{
+		pos_cursor := 0
+		for ai in 0 ..< len(e.args) {
+			an := ""
+			if ai < len(e.arg_names) {
+				an = e.arg_names[ai]
+			}
+			if an != "" {
+				for prm_na, pi_na in apd.params {
+					if prm_na.name == an {
+						param_of_arg[ai] = pi_na
+						break
+					}
+				}
+			} else {
+				for pos_cursor < len(apd.params) {
+					taken := false
+					for other in param_of_arg {
+						if other == pos_cursor { taken = true; break }
+					}
+					if !taken { break }
+					pos_cursor += 1
+				}
+				if pos_cursor < len(apd.params) {
+					param_of_arg[ai] = pos_cursor
+					pos_cursor += 1
+				}
+			}
+		}
+	}
+	for a, ai in e.args {
+		saved_nd := len(env.diags.items)
+		av, aok := const_eval_expr(env, a, false)
+		if !aok {
+			resize(&env.diags.items, saved_nd)
+			diag.add(env.diags, a.pos, "'#run' argument %d must be a compile-time constant", ai + 1)
+			return {}, false
+		}
+		if !const_run_scalar_type(env.tt, av.type) {
+			diag.add(env.diags, a.pos, "'#run' argument %d has unsupported type %s (expected an integer, float, bool, or enum)", ai + 1, type_name(env.tt, av.type))
+			return {}, false
+		}
+		pi_arg := param_of_arg[ai]
+		if pi_arg >= 0 && pi_arg < len(apd.params) && apd.params[pi_arg].type_expr != nil {
+			scratch_pt: diag.List
+			ptid, ptid_ok := resolve_type_expr(env.tt, apd.params[pi_arg].type_expr, &scratch_pt, "parameter type")
+			diag.destroy(&scratch_pt)
+			if ptid_ok && ptid != types.INVALID {
+				if _, conv_ok := const_run_convert(env.tt, av, ptid); !conv_ok {
+					diag.add(env.diags, a.pos, "'#run' argument %d has type %s, expected %s", ai + 1, type_name(env.tt, av.type), type_name(env.tt, ptid))
+					return {}, false
+				}
+			}
+		}
+	}
+	cv, cv_ok, diags_before := const_run_execute(env, e)
+	if !cv_ok {
+		if len(env.diags.items) == diags_before {
+			diag.add(env.diags, e.pos, "'#run' could not execute '%s' at compile time (unsupported construct, recursion limit, or step budget)", callee)
+		}
+		return {}, false
+	}
+	if !const_run_scalar_type(env.tt, cv.type) {
+		diag.add(env.diags, e.pos, "'#run' result type %s is not supported (expected an integer, float, bool, or enum)", type_name(env.tt, cv.type))
+		return {}, false
+	}
+	// The interpreter is untyped: convert the result to the declared return
+	// type so `-> u8` or `-> f32` procedures produce the same value the
+	// runtime call would.
+	ret_te := apd.return_type
+	if ret_te == nil && len(apd.returns) == 1 {
+		ret_te = apd.returns[0].type_expr
+	}
+	if ret_te != nil {
+		scratch_rt: diag.List
+		ret_tid, ret_ok := resolve_type_expr(env.tt, ret_te, &scratch_rt, "return type")
+		diag.destroy(&scratch_rt)
+		if ret_ok && ret_tid != types.INVALID {
+			if conv, conv_ok := const_run_convert(env.tt, cv, ret_tid); conv_ok {
+				cv = conv
+			} else {
+				diag.add(env.diags, e.pos, "'#run' procedure '%s' returned %s, expected %s", callee, type_name(env.tt, cv.type), type_name(env.tt, ret_tid))
+				return {}, false
+			}
+		}
+	}
+	return cv, true
+}
+
+@(private)
+// Convert a scalar #run value to a declared type. Only lossless scalar
+// conversions are allowed: integers to wider/narrower integers (range
+// checked), integers/floats to floats, and integer-like values to enums.
+const_run_convert :: proc(tt: ^types.Table, v: Const_Value, target: types.ID) -> (Const_Value, bool) {
+	if target == types.INVALID || v.type == target {
+		return v, true
+	}
+	tk := types.kind_of(tt, target)
+	vk := types.kind_of(tt, v.type)
+	if types.is_enum(tt, target) && types.is_integer(tt, v.type) {
+		return Const_Value{type = target, int_value = v.int_value}, true
+	}
+	if types.is_integer(tt, target) && types.is_integer(tt, v.type) {
+		return const_int_to_type(tt, v, target)
+	}
+	if tk == .F16 || tk == .F32 || tk == .F64 {
+		fv: f64
+		if types.is_float(tt, v.type) {
+			fv = v.float_value
+		} else if types.is_integer(tt, v.type) {
+			fv = f64(i64(v.int_value)) if types.is_signed_integer(tt, v.type) else f64(v.int_value)
+		} else {
+			return {}, false
+		}
+		if tk == .F32 {
+			fv = f64(f32(fv))
+		} else if tk == .F16 {
+			fv = types.f16_bits_to_f64(types.f64_to_f16_bits(fv))
+		}
+		return Const_Value{type = target, float_value = fv}, true
+	}
+	if tk == .Bool && vk == .Bool {
+		return v, true
+	}
+	return {}, false
 }
 
 @(private)
@@ -2765,6 +3361,10 @@ resolve_type_arg_const :: proc(env: ^Const_Env, e: ^ast.Expr, intrinsic: string)
 }
 
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
+	if e.is_run && e.kind != .Call {
+		diag.add(env.diags, e.pos, "'#run' expects a procedure call")
+		return {}, false
+	}
 	if e.kind == .Set_Literal && env.expected_type != types.INVALID {
 		ek_sl := types.kind_of(env.tt, env.expected_type)
 		if ek_sl == .Struct || ek_sl == .Array || ek_sl == .Bit_Set {
@@ -3009,11 +3609,19 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			}
 			if env.global_consts != nil {
 				if gv, gv_ok := env.global_consts[e.name]; gv_ok {
+					if env.forbid_globals {
+						diag.add(env.diags, e.pos, "'#run' cannot access global '%s' at compile time", e.name)
+						return {}, false
+					}
 					return gv, true
 				}
 			}
 			if env.program != nil {
 				if gi := find_global(env.program, e.name); gi >= 0 {
+					if env.forbid_globals {
+						diag.add(env.diags, e.pos, "'#run' cannot access global '%s' at compile time", e.name)
+						return {}, false
+					}
 					g := &env.program.globals[gi]
 					gk := types.kind_of(env.tt, g.type)
 					if (gk == .Struct || gk == .Array || gk == .Simd || gk == .Bit_Set || gk == .Matrix) && g.aggregate_bytes != nil {
@@ -3894,6 +4502,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		}
 
 	case .Call:
+		if e.is_run {
+			return const_eval_run(env, e)
+		}
 		if e.name == "" && e.left != nil {
 			e.name = e.left.name
 		}
@@ -11938,6 +12549,42 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 }
 
 @(private)
+// Evaluate a #run expression used as an array length, without a full checker:
+// a minimal constant environment over `file` is enough for procedure lookup
+// and for constants referenced by the executed procedure.
+eval_run_array_len :: proc(tt: ^types.Table, file: ^ast.File, e: ^ast.Expr) -> (int, bool) {
+	scratch: diag.List
+	defer diag.destroy(&scratch)
+	env := Const_Env{tt = tt, diags = &scratch, ast_file = file}
+	defer {
+		for bytes in env.owned_strings {
+			delete(bytes)
+		}
+		delete(env.owned_strings)
+		if env.entry_index != nil { delete(env.entry_index) }
+		if env.locals != nil { delete(env.locals) }
+		for &grp in env.when_nested_groups {
+			delete(grp.candidates)
+		}
+		delete(env.when_nested_groups)
+		if env.ast_proc_by_name != nil { delete(env.ast_proc_by_name) }
+		if env.ast_proc_by_base_nonpoly != nil { delete(env.ast_proc_by_base_nonpoly) }
+		delete(env.entries)
+	}
+	for &cd in file.consts {
+		append(&env.entries, Const_Entry{decl = &cd})
+	}
+	cv, ok := const_eval_expr(&env, e, false)
+	if !ok || !types.is_integer(tt, cv.type) {
+		return 0, false
+	}
+	if types.is_signed_integer(tt, cv.type) {
+		return int(i64(cv.int_value)), true
+	}
+	return int(cv.int_value), true
+}
+
+@(private)
 eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bounds_check {
 	changed := false
 	if tt.array_len_consts == nil {
@@ -11970,6 +12617,21 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 				cv_al, cv_al_ok := const_eval_expr(&env_al, cd.when_cond, false)
 				diag.destroy(&scratch_al)
 				if !cv_al_ok || cv_al.type != types.BOOL || cv_al.bool_value == cd.when_neg {
+					continue
+				}
+			}
+			// #run constants have no env-less form: execute them through a
+			// minimal constant environment over this file. Diagnostics are
+			// discarded: an unevaluable length is reported by the type
+			// resolution that needs it, not here.
+			if cd.expr != nil && cd.expr.is_run {
+				if v_run, vok_run := eval_run_array_len(tt, file, cd.expr); vok_run {
+					tt.array_len_consts[cd.name] = v_run
+					if suffix_run, suffix_ok_run := const_lookup_suffix(cd.name); suffix_ok_run {
+						tt.array_len_consts[suffix_run] = v_run
+					}
+					pass_progress = true
+					changed = true
 					continue
 				}
 			}
@@ -15796,7 +16458,40 @@ callee_name_is_substed :: proc(c: ^Checker, name: string) -> bool {
 }
 
 @(private)
+check_run_directive :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
+	if c.const_env == nil {
+		diag.add(c.diags, e.pos, "'#run' is not allowed in this context")
+		return nil
+	}
+	cv, cv_ok := const_eval_run(c.const_env, e)
+	if !cv_ok {
+		return nil
+	}
+	out := new_expr(c)
+	out.pos = e.pos
+	out.type = cv.type
+	k := types.kind_of(&c.program.types, cv.type)
+	#partial switch k {
+	case .Bool:
+		out.kind = .Bool_Literal
+		out.bool_value = cv.bool_value
+	case .F16, .F32, .F64:
+		out.kind = .Float_Literal
+		out.float_value = cv.float_value
+	case:
+		out.kind = .Int_Literal
+		out.int_value = cv.int_value
+		out.int_hi = cv.int_hi
+		out.int_wide = cv.int_wide
+	}
+	return out
+}
+
+@(private)
 check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool, allow_multi: bool) -> ^checked.Expr {
+	if e.is_run {
+		return check_run_directive(c, e)
+	}
 	#partial switch e.kind {
 	case .Int_Literal:
 		_ = allow_i64_min_magnitude
@@ -31010,7 +31705,9 @@ types.add_alias(&program.types, cd.name, tid)
 		val, val_ok := const_eval_expr(&const_env, gd.expr, false)
 		if !val_ok {
 			if len(diags.items) == nd_gd {
-				if expr_mentions_proc(gd.expr, &program) {
+				if gd.expr != nil && gd.expr.is_run {
+					diag.add(diags, gd.pos, "'#run' could not be evaluated at compile time")
+				} else if expr_mentions_proc(gd.expr, &program) {
 					diag.add(diags, gd.pos, "procedure calls are not allowed in constant expressions")
 				} else {
 					diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
@@ -31736,7 +32433,9 @@ types.add_alias(&program.types, cd.name, tid)
 				resize(&diags.items, saved_nd)
 			} else {
 				if len(diags.items) == saved_nd {
-					if const_env.entries[i].decl.expr != nil && expr_has_proc_call(const_env.entries[i].decl.expr, &program) {
+					if const_env.entries[i].decl.expr != nil && const_env.entries[i].decl.expr.is_run {
+						diag.add(diags, const_env.entries[i].decl.name_pos, "'#run' could not be evaluated at compile time")
+					} else if const_env.entries[i].decl.expr != nil && expr_has_proc_call(const_env.entries[i].decl.expr, &program) {
 						diag.add(diags, const_env.entries[i].decl.name_pos, "procedure calls are not allowed in constant expressions")
 					} else {
 						diag.add(diags, const_env.entries[i].decl.name_pos, "constant '%s' is not a compile-time constant", const_env.entries[i].decl.name)
