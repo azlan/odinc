@@ -294,7 +294,7 @@ fail :: proc(p: ^Parser, tok: lexer.Token, format: string, args: ..any) {
 }
 
 @(private)
-expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) #no_bounds_check {
+expect :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Token, bool) #no_bounds_check {
 	// Manual inline of peek/advance: odinc does not inline (#force_inline is
 	// ignored), and expect is one of the hottest calls in the parser.
 	tok := p.tokens[p.at]
