@@ -1418,113 +1418,118 @@ scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dy
 			}
 			if j + 1 < llen && line[j] == ':' && line[j + 1] == ':' {
 				append_fast(names, line[:i])
-				// Classify the declaration for cast disambiguation: type names
-				// vs clear value names (consts/procs with literal RHS).
-				k := j + 2
-				for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
-				simd_dir := false
-				for k < llen && line[k] == '#' {
-					k += 1
-					ds := k
-					for k < llen && is_ident_continue_char(line[k]) { k += 1 }
-					if line[ds:k] == "simd" { simd_dir = true }
+				// Only uppercase names are consulted for cast disambiguation.
+				if c0 >= 'A' && c0 <= 'Z' {
+					// Classify the declaration for cast disambiguation: type names
+					// vs clear value names (consts/procs with literal RHS).
+					k := j + 2
 					for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
-					if k < llen && line[k] == '(' {
-						dp2 := 1
+					simd_dir := false
+					for k < llen && line[k] == '#' {
 						k += 1
-						for k < llen && dp2 > 0 {
-							if line[k] == '(' { dp2 += 1 } else if line[k] == ')' { dp2 -= 1 }
-							k += 1
-						}
-					}
-					for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
-				}
-				if simd_dir {
-					append_fast(type_names, line[:i])
-				} else if k < llen {
-					c1 := line[k]
-					if (c1 >= '0' && c1 <= '9') || c1 == '"' || c1 == '`' || c1 == '\'' || c1 == '(' || c1 == '-' || c1 == '!' || c1 == '~' {
-						append_fast(value_names, line[:i])
-					} else if is_ident_start_char(c1) {
-						ws := k
+						ds := k
 						for k < llen && is_ident_continue_char(line[k]) { k += 1 }
-						word := line[ws:k]
-						if word == "struct" || word == "enum" || word == "union" || word == "distinct" || word == "bit_set" || word == "bit_field" {
-							append_fast(type_names, line[:i])
-						} else if word == "proc" {
-							has_brace := false
-							if k < llen {
-								has_brace = memchr(rawptr(uintptr(raw_data(line)) + uintptr(k)), '{', llen - k) != nil
+						if line[ds:k] == "simd" { simd_dir = true }
+						for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
+						if k < llen && line[k] == '(' {
+							dp2 := 1
+							k += 1
+							for k < llen && dp2 > 0 {
+								if line[k] == '(' { dp2 += 1 } else if line[k] == ')' { dp2 -= 1 }
+								k += 1
 							}
-							if has_brace {
-								append_fast(value_names, line[:i])
-							} else {
-								append_fast(type_names, line[:i])
-							}
-						} else if word == "true" || word == "false" || word == "nil" {
+						}
+						for k < llen && (line[k] == ' ' || line[k] == '\t') { k += 1 }
+					}
+					if simd_dir {
+						append_fast(type_names, line[:i])
+					} else if k < llen {
+						c1 := line[k]
+						if (c1 >= '0' && c1 <= '9') || c1 == '"' || c1 == '`' || c1 == '\'' || c1 == '(' || c1 == '-' || c1 == '!' || c1 == '~' {
 							append_fast(value_names, line[:i])
+						} else if is_ident_start_char(c1) {
+							ws := k
+							for k < llen && is_ident_continue_char(line[k]) { k += 1 }
+							word := line[ws:k]
+							if word == "struct" || word == "enum" || word == "union" || word == "distinct" || word == "bit_set" || word == "bit_field" {
+								append_fast(type_names, line[:i])
+							} else if word == "proc" {
+								has_brace := false
+								if k < llen {
+									has_brace = memchr(rawptr(uintptr(raw_data(line)) + uintptr(k)), '{', llen - k) != nil
+								}
+								if has_brace {
+									append_fast(value_names, line[:i])
+								} else {
+									append_fast(type_names, line[:i])
+								}
+							} else if word == "true" || word == "false" || word == "nil" {
+								append_fast(value_names, line[:i])
+							}
 						}
 					}
 				}
 			}
 		}
-		p := 0
-		for p < llen && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r') {
-			p += 1
-		}
-		for p < llen && line[p] == '@' {
-			p += 1
-			if p < llen && line[p] == '(' {
-				dp := 1
+		if c0 == ' ' || c0 == '\t' || c0 == '\r' || c0 == '@' || c0 == 'i' {
+			p := 0
+			for p < llen && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r') {
 				p += 1
-				for p < llen && dp > 0 {
-					if line[p] == '(' {
-						dp += 1
-					} else if line[p] == ')' {
-						dp -= 1
+			}
+			for p < llen && line[p] == '@' {
+				p += 1
+				if p < llen && line[p] == '(' {
+					dp := 1
+					p += 1
+					for p < llen && dp > 0 {
+						if line[p] == '(' {
+							dp += 1
+						} else if line[p] == ')' {
+							dp -= 1
+						}
+						p += 1
 					}
+				} else {
+					p += 1
+					for p < llen && is_ident_continue_char(line[p]) {
+						p += 1
+					}
+				}
+				for p < llen && (line[p] == ' ' || line[p] == '\t') {
 					p += 1
 				}
-			} else {
-				p += 1
-				for p < llen && is_ident_continue_char(line[p]) {
-					p += 1
-				}
 			}
-			for p < llen && (line[p] == ' ' || line[p] == '\t') {
-				p += 1
-			}
-		}
-		if p + 6 <= llen && line[p] == 'i' && line[p+1] == 'm' && line[p+2] == 'p' && line[p+3] == 'o' && line[p+4] == 'r' && line[p+5] == 't' && (p + 6 == llen || !is_ident_continue_char(line[p+6])) {
-			q := p + 6
-			for q < llen && (line[q] == ' ' || line[q] == '\t') {
-				q += 1
-			}
-			alias := ""
-			if q < llen && is_ident_start_char(line[q]) {
-				as := q
-				q += 1
-				for q < llen && is_ident_continue_char(line[q]) {
-					q += 1
-				}
-				alias = line[as:q]
+			if p + 6 <= llen && line[p] == 'i' && line[p+1] == 'm' && line[p+2] == 'p' && line[p+3] == 'o' && line[p+4] == 'r' && line[p+5] == 't' && (p + 6 == llen || !is_ident_continue_char(line[p+6])) {
+				q := p + 6
 				for q < llen && (line[q] == ' ' || line[q] == '\t') {
 					q += 1
 				}
-			}
-			if q < llen && (line[q] == '"' || line[q] == '`') {
-				quote := line[q]
-				q += 1
-				ps := q
-				for q < llen && line[q] != quote {
-					if quote == '"' && line[q] == '\\' {
-						q += 2
-						continue
-					}
+				alias := ""
+				if q < llen && is_ident_start_char(line[q]) {
+					as := q
 					q += 1
+					for q < llen && is_ident_continue_char(line[q]) {
+						q += 1
+					}
+					alias = line[as:q]
+					for q < llen && (line[q] == ' ' || line[q] == '\t') {
+						q += 1
+					}
 				}
-				if q < llen {
-					append(imports, Scanned_Import{path = line[ps:q], alias = alias, pos = line_start + p})
+				if q < llen && (line[q] == '"' || line[q] == '`') {
+					quote := line[q]
+					q += 1
+					ps := q
+					for q < llen && line[q] != quote {
+						if quote == '"' && line[q] == '\\' {
+							q += 2
+							continue
+						}
+						q += 1
+					}
+					if q < llen {
+						append(imports, Scanned_Import{path = line[ps:q], alias = alias, pos = line_start + p})
+					}
 				}
 			}
 		}
