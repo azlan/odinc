@@ -878,18 +878,17 @@ main :: proc() -> int {
 			"unsupported",
 		},
 		{
-			"type_switch",
+			"for_string",
 			`package main
 main :: proc() -> int {
-	x: any = 1
-	switch v in x.(type) {
-	case int:
-		return v
-	case:
-		return 0
+	s := "abc"
+	n := 0
+	for c in s {
+		n += 1
 	}
+	return n
 }`,
-			"type switch",
+			"unsupported",
 		},
 		{
 			"foreign_call",
@@ -1964,6 +1963,64 @@ main :: proc() -> int {
 	if ctz64(0x80) != 7 { return 7 }
 	if ctz64(0) != 64 { return 8 }
 	if ctz8(2) != 1 { return 9 }
+	return 0
+}`,
+	},
+	{
+		// Union and any type switches, union payload binding, type assertions
+		// (single and ok forms) and any boxing.
+		"type_switch_assert",
+		`package main
+P :: struct { x, y: int }
+U :: union { P, int, string }
+classify :: #force_no_inline proc(u: U) -> int {
+	switch v in u {
+	case P:
+		return v.x + v.y
+	case int:
+		return v
+	case string:
+		return len(v)
+	case:
+		return -1
+	}
+}
+is_nil :: #force_no_inline proc(u: U) -> bool {
+	switch v in u {
+	case nil:
+		return true
+	}
+	return false
+}
+any_classify :: #force_no_inline proc(a: any) -> int {
+	switch v in a {
+	case P:
+		return v.x * 100 + v.y
+	case int:
+		return v + 1000
+	case:
+		return -2
+	}
+}
+any_assert :: #force_no_inline proc(a: any) -> int {
+	v, ok := a.(P)
+	if !ok { return -3 }
+	return v.x + v.y
+}
+abort_assert :: #force_no_inline proc(u: U) -> int {
+	return u.(int)
+}
+main :: proc() -> int {
+	if classify(U(P{2, 3})) != 5 { return 1 }
+	if classify(U(9)) != 9 { return 2 }
+	if classify(U("xy")) != 2 { return 3 }
+	if !is_nil(U{}) { return 4 }
+	if is_nil(U(1)) { return 5 }
+	if any_classify(P{1, 2}) != 102 { return 6 }
+	if any_classify(5) != 1005 { return 7 }
+	if any_assert(P{10, 20}) != 30 { return 8 }
+	if any_assert(5) != -3 { return 9 }
+	if abort_assert(U(41)) != 41 { return 10 }
 	return 0
 }`,
 	},

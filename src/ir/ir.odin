@@ -588,9 +588,10 @@ elem_ptr :: proc(b: ^Builder, base, index: Value_ID, stride, offset: int, ptr_ty
 
 // Trap_Reason selects the runtime diagnostic of a Trap instruction.
 Trap_Reason :: enum u8 {
-	Bounds,    // index out of bounds
-	Assertion, // assert(cond) failed
-	Panic,     // panic(msg)
+	Bounds,         // index out of bounds
+	Assertion,      // assert(cond) failed
+	Panic,          // panic(msg)
+	Type_Assertion, // a failed type assertion
 }
 
 trap :: proc(b: ^Builder, reason: Trap_Reason) {

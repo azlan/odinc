@@ -470,6 +470,20 @@ local_slot :: proc(l: ^Lowerer, index: int) -> Value_ID {
 	return l.local_addr[index]
 }
 
+// store_local_value writes `v` into local `index` (a blit for memory objects).
+@(private)
+store_local_value :: proc(l: ^Lowerer, index: int, v: Value_ID, ty: types.ID) {
+	addr := local_slot(l, index)
+	if l.failed {
+		return
+	}
+	if value_class(l.tt, ty) == .Mem {
+		blit(&l.b, addr, v, i64(types.size_of(l.tt, ty)))
+	} else {
+		store(&l.b, addr, v)
+	}
+}
+
 @(private)
 lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	if l.failed || l.terminated {
@@ -582,6 +596,19 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 				v := load(&l.b, src, ret_type)
 				store(&l.b, addr, v)
+			}
+		} else if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Type_Assert {
+			// v, ok := u.(T): one multi-valued assertion fills every local.
+			for index, i in stmt.locals {
+				local_type := l.pd.locals[index].type
+				v := lower_multi_result_slot(l, stmt.exprs[0], i, local_type)
+				if l.failed {
+					return
+				}
+				store_local_value(l, index, v, local_type)
+				if l.failed {
+					return
+				}
 			}
 		} else if len(stmt.exprs) == len(stmt.locals) {
 			for index, i in stmt.locals {
@@ -706,6 +733,22 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 				v := load(&l.b, src, ret_type)
 				store(&l.b, addr, v)
+			}
+			return
+		}
+		if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Type_Assert {
+			// v, ok = u.(T): one multi-valued assertion fills every target.
+			for addr, i in addrs {
+				target_type := stmt.lhs_list[i].type
+				v := lower_multi_result_slot(l, stmt.exprs[0], i, target_type)
+				if l.failed {
+					return
+				}
+				if value_class(l.tt, target_type) == .Mem {
+					blit(&l.b, addr, v, i64(types.size_of(l.tt, target_type)))
+				} else {
+					store(&l.b, addr, v)
+				}
 			}
 			return
 		}
@@ -1150,30 +1193,43 @@ lower_for :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 // case bodies (in source order), falling through to the default body or the
 // exit block. Range cases lower to two compares. The switch is pushed as a
 // break target whose continue target is the enclosing loop's, so break and
-// continue keep their Odin meanings inside cases. Type switches and
-// reference bindings fall back.
+// continue keep their Odin meanings inside cases. A type switch compares the
+// union tag / any type id (the case values are already tag literals) and binds
+// each case's payload to its local.
 @(private)
 lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
-	if stmt.is_type_switch {
-		lower_fail(l, "type switch")
-		return
-	}
 	if stmt.init != nil {
 		lower_stmt(l, stmt.init)
 		if l.failed || l.terminated {
 			return
 		}
 	}
-	for c in stmt.cases {
-		if c.bound_local >= 0 && c.bound_ref {
-			lower_fail(l, "switch with reference binding")
-			return
+	is_type_switch := stmt.is_type_switch
+	if !is_type_switch {
+		for c in stmt.cases {
+			if c.bound_local >= 0 && c.bound_ref {
+				lower_fail(l, "switch with reference binding")
+				return
+			}
 		}
 	}
 	has_tag := stmt.expr != nil
 	tag := INVALID_VALUE
 	tag_type := types.INVALID
-	if has_tag {
+	tt_tag: Type_Tag
+	if is_type_switch {
+		base := stmt.switch_base
+		if base == nil && stmt.expr != nil {
+			base = stmt.expr.left
+		}
+		tagged: bool
+		tt_tag, tagged = lower_type_tag(l, base)
+		if !tagged {
+			return
+		}
+		tag = tt_tag.tag
+		tag_type = types.U64
+	} else if has_tag {
 		tag = lower_expr(l, stmt.expr)
 		if l.failed {
 			return
@@ -1224,13 +1280,24 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				le := icmp(&l.b, hi_pred, types.BOOL, tag, hi)
 				cond_br(&l.b, le, body_bbs[ci], next_bb)
 			} else if has_tag {
-				val_raw := lower_expr(l, v)
-				if l.failed {
-					return
-				}
-				val := convert_value(l, val_raw, v.type, tag_type)
-				if l.failed {
-					return
+				val: Value_ID
+				if is_type_switch {
+					// Type-switch case values are tag literals (union variant
+					// tag or type id), already in the tag's number space.
+					if v.kind != .Int_Literal {
+						lower_fail(l, "type switch case is not a type")
+						return
+					}
+					val = const_int(&l.b, types.U64, v.int_value)
+				} else {
+					val_raw := lower_expr(l, v)
+					if l.failed {
+						return
+					}
+					val = convert_value(l, val_raw, v.type, tag_type)
+					if l.failed {
+						return
+					}
 				}
 				cond := lower_binary(l, .Eq, tag_type, types.BOOL, tag, val)
 				if l.failed {
@@ -1269,19 +1336,26 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		case_mark := len(l.defers)
 		l.fallthrough_bb = ci + 1 < len(stmt.cases) ? body_bbs[ci + 1] : exit_bb
 		if c.bound_local >= 0 {
-			if !has_tag || c.bound_type != tag_type {
-				lower_fail(l, "switch binding of unsupported type")
-				break
+			if is_type_switch {
+				lower_type_switch_bind(l, c, tt_tag)
+				if l.failed {
+					break
+				}
+			} else {
+				if !has_tag || c.bound_type != tag_type {
+					lower_fail(l, "switch binding of unsupported type")
+					break
+				}
+				if value_class(l.tt, c.bound_type) == .Mem {
+					lower_fail(l, "switch binding of aggregate type")
+					break
+				}
+				addr := local_slot(l, c.bound_local)
+				if l.failed {
+					break
+				}
+				store(&l.b, addr, tag)
 			}
-			if value_class(l.tt, c.bound_type) == .Mem {
-				lower_fail(l, "switch binding of aggregate type")
-				break
-			}
-			addr := local_slot(l, c.bound_local)
-			if l.failed {
-				break
-			}
-			store(&l.b, addr, tag)
 		}
 		for s in c.body {
 			if l.failed || l.terminated {
@@ -1766,7 +1840,23 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return lower_or_expr(l, e)
 
 	case .Conversion:
+		if e.left != nil && e.left.type != e.type && types.kind_of(l.tt, e.type) == .Any {
+			return lower_any_construct(l, e)
+		}
 		return lower_conversion(l, e)
+
+	case .Type_Assert:
+		return lower_type_assert_abort(l, e)
+
+	case .Multi_Result:
+		return lower_multi_result(l, e)
+
+	case .Type_Of:
+		t, tagged := lower_type_tag(l, e.left)
+		if !tagged {
+			return INVALID_VALUE
+		}
+		return t.tag
 
 	case .Address_Of:
 		return lower_addr(l, e.left)
@@ -1952,10 +2042,15 @@ lower_abort :: proc(l: ^Lowerer, msg: ^checked.Expr, reason: Trap_Reason) {
 	bytes: []u8
 	if msg != nil && msg.kind == .String_Literal {
 		bytes = msg.string_bytes
-	} else if reason == .Panic {
-		bytes = transmute([]u8)string("odinc: panic\n")
 	} else {
-		bytes = transmute([]u8)string("odinc: assertion failed\n")
+		#partial switch reason {
+		case .Panic:
+			bytes = transmute([]u8)string("odinc: panic\n")
+		case .Type_Assertion:
+			bytes = transmute([]u8)string("odinc: type assertion failed\n")
+		case:
+			bytes = transmute([]u8)string("odinc: assertion failed\n")
+		}
 	}
 	s := const_str(&l.b, types.CSTRING, bytes)
 	start := u32(len(l.fn.operands))
@@ -3540,6 +3635,28 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 @(private)
 lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	returns := l.pd.returns
+	if len(stmt.exprs) == 1 && stmt.exprs[0].kind == .Type_Assert && stmt.exprs[0].or_index == 1 {
+		// return u.(T) in a multi-result procedure: one assertion fills every
+		// result slot.
+		cursor := 0
+		for r, i in returns {
+			off := multi_return_slot_offset(l.tt, r.type, &cursor)
+			v := lower_multi_result_slot(l, stmt.exprs[0], i, r.type)
+			if l.failed {
+				return
+			}
+			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
+			if value_class(l.tt, r.type) == .Mem {
+				sz := types.size_of(l.tt, r.type)
+				if sz > 0 {
+					blit(&l.b, dst, v, i64(sz))
+				}
+			} else {
+				store(&l.b, dst, v)
+			}
+		}
+		return
+	}
 	if len(stmt.exprs) == 1 && is_multi_call_expr(l, stmt.exprs[0]) {
 		buf := lower_multi_call(l, stmt.exprs[0])
 		if l.failed {
@@ -3625,6 +3742,259 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
 		store(&l.b, dst, vals[i])
 	}
+}
+
+// --- any boxing, type tags and type assertions ---
+
+// zero_mem_value returns the address of a zeroed temp object of `ty` (the
+// memory-object form of a zero value).
+@(private)
+zero_mem_value :: proc(l: ^Lowerer, ty: types.ID) -> Value_ID {
+	size := max(types.size_of(l.tt, ty), 1)
+	sz := (size + 7) &~ 7
+	buf := append_inst(&l.b, Inst{
+		kind = .Alloca,
+		type = types.add_pointer(l.tt, ty),
+		size = i64(sz),
+		align = i64(max(types.align_of(l.tt, ty), 8)),
+	})
+	mem_zero(&l.b, buf, i64(sz))
+	return buf
+}
+
+// lower_any_construct boxes a value into `any` ({data, type id}). An
+// addressable source aliases its address, the direct emitter's rule (reflection
+// depends on it); anything else is parked in a temp.
+@(private)
+lower_any_construct :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	src := e.left
+	src_ty := src.type
+	addr: Value_ID
+	is_lvalue := false
+	#partial switch src.kind {
+	case .Local, .Global, .Deref, .Field:
+		is_lvalue = true
+	case .Index:
+		is_lvalue = types.kind_of(l.tt, src.left.type) != .Map
+	}
+	if is_lvalue {
+		addr = lower_addr(l, src)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	} else {
+		v := lower_expr(l, src)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, src_ty) == .Mem {
+			// Aggregates already evaluate to their address.
+			addr = v
+		} else {
+			tmp := alloca(&l.b, src_ty)
+			store(&l.b, tmp, v)
+			addr = tmp
+		}
+	}
+	tid := const_int(&l.b, types.U64, u64(src_ty))
+	return make_pair(&l.b, e.type, addr, tid)
+}
+
+// Type_Tag is the runtime type identity of a union or any value: the tag as an
+// unsigned 64-bit word, the address of the payload object and, for `any`, the
+// header pair.
+@(private)
+Type_Tag :: struct {
+	tag:      Value_ID,
+	payload:  Value_ID, // address of the payload object
+	header:   Value_ID, // the `any` header pair (INVALID for unions)
+	is_union: bool,
+	base:     types.ID,
+}
+
+@(private)
+lower_type_tag :: proc(l: ^Lowerer, base: ^checked.Expr) -> (t: Type_Tag, ok: bool) {
+	if base == nil {
+		lower_fail(l, "type operation without a base value")
+		return {}, false
+	}
+	base_ty := resolve_distinct_type(l.tt, base.type)
+	t.base = base_ty
+	t.header = INVALID_VALUE
+	k := types.kind_of(l.tt, base_ty)
+	if k == .Union {
+		addr := lower_expr(l, base)
+		if l.failed {
+			return {}, false
+		}
+		udata := types.union_data(l.tt, base_ty)
+		tag_ty := union_tag_type(udata.tag_size)
+		tag_ptr := field_ptr(&l.b, addr, udata.tag_offset, types.add_pointer(l.tt, tag_ty))
+		raw := load(&l.b, tag_ptr, tag_ty)
+		t.tag = convert_value(l, raw, tag_ty, types.U64)
+		t.payload = addr
+		t.is_union = true
+		return t, true
+	}
+	if k == .Any {
+		v := lower_expr(l, base)
+		if l.failed {
+			return {}, false
+		}
+		t.header = v
+		t.tag = pair_hi(&l.b, types.U64, v)
+		t.payload = pair_lo(&l.b, types.RAWPTR, v)
+		return t, true
+	}
+	lower_failf(l, "type operation on unsupported type %s", types.name_of(l.tt, base.type))
+	return {}, false
+}
+
+// payload_ptr re-types a payload address as a pointer to `ty` at offset 0, so
+// loads and stores through it satisfy the IR verifier's pointee rule.
+@(private)
+payload_ptr :: proc(l: ^Lowerer, payload: Value_ID, ty: types.ID) -> Value_ID {
+	return field_ptr(&l.b, payload, 0, types.add_pointer(l.tt, ty))
+}
+
+// lower_type_switch_bind copies a matched type-switch case's payload into its
+// bound local (or aliases it for a ref binding). The default case binds the
+// whole base value.
+@(private)
+lower_type_switch_bind :: proc(l: ^Lowerer, c: ^checked.Switch_Case, t: Type_Tag) {
+	bt := c.bound_type
+	if bt == types.INVALID || bt == types.VOID {
+		return
+	}
+	addr := local_slot(l, c.bound_local)
+	if l.failed {
+		return
+	}
+	if c.bound_ref {
+		store(&l.b, addr, payload_ptr(l, t.payload, bt))
+		return
+	}
+	if c.is_default && !t.is_union {
+		store(&l.b, addr, t.header)
+		return
+	}
+	if value_class(l.tt, bt) == .Mem {
+		blit(&l.b, addr, t.payload, i64(types.size_of(l.tt, bt)))
+		return
+	}
+	v := load(&l.b, payload_ptr(l, t.payload, bt), bt)
+	store(&l.b, addr, v)
+}
+
+// Type_Assert_Result is the payload address and the tag-match condition of a
+// type assertion.
+@(private)
+Type_Assert_Result :: struct {
+	payload: Value_ID,
+	ok:      Value_ID,
+}
+
+// lower_type_assert computes a type assertion's tag comparison and payload
+// address without branching: the single-value form aborts on mismatch, the
+// `v, ok :=` form uses `ok`.
+@(private)
+lower_type_assert :: proc(l: ^Lowerer, e: ^checked.Expr) -> (r: Type_Assert_Result, ok: bool) {
+	t, tagged := lower_type_tag(l, e.left)
+	if !tagged {
+		return {}, false
+	}
+	want := u64(e.type)
+	if types.kind_of(l.tt, t.base) == .Union {
+		tv, found := types.union_tag_for_variant(l.tt, t.base, e.type)
+		if !found {
+			lower_failf(l, "type assertion to non-variant type %s", types.name_of(l.tt, e.type))
+			return {}, false
+		}
+		want = tv
+	}
+	r.payload = t.payload
+	r.ok = icmp(&l.b, .Eq, types.BOOL, t.tag, const_int(&l.b, types.U64, want))
+	return r, true
+}
+
+@(private)
+lower_type_assert_abort :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	r, asserted := lower_type_assert(l, e)
+	if !asserted {
+		return INVALID_VALUE
+	}
+	ok_bb := create_block(&l.b)
+	fail_bb := create_block(&l.b)
+	cond_br(&l.b, r.ok, ok_bb, fail_bb)
+	switch_block(&l.b, fail_bb)
+	l.terminated = false
+	lower_abort(l, nil, .Type_Assertion)
+	switch_block(&l.b, ok_bb)
+	l.terminated = false
+	if value_class(l.tt, e.type) == .Mem {
+		return r.payload
+	}
+	return load(&l.b, payload_ptr(l, r.payload, e.type), e.type)
+}
+
+// lower_multi_result lowers one slot of a multi-result expression: today the
+// value/ok slots of a type assertion.
+@(private)
+lower_multi_result :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if e.left == nil {
+		lower_failf(l, "unsupported multi-result expression")
+		return INVALID_VALUE
+	}
+	return lower_multi_result_slot(l, e.left, e.or_index, e.type)
+}
+
+// lower_multi_result_slot lowers result `or_index` (of type `slot_type`) of a
+// multi-valued expression `left`.
+@(private)
+lower_multi_result_slot :: proc(l: ^Lowerer, left: ^checked.Expr, or_index: int, slot_type: types.ID) -> Value_ID {
+	if left.kind != .Type_Assert {
+		lower_failf(l, "unsupported multi-result expression")
+		return INVALID_VALUE
+	}
+	r, asserted := lower_type_assert(l, left)
+	if !asserted {
+		return INVALID_VALUE
+	}
+	if or_index == 1 {
+		return r.ok
+	}
+	if or_index != 0 {
+		lower_failf(l, "unsupported multi-result slot %d", or_index)
+		return INVALID_VALUE
+	}
+	// Value slot: the payload when the tag matches, the zero value otherwise.
+	val_bb := create_block(&l.b)
+	zero_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
+	cond_br(&l.b, r.ok, val_bb, zero_bb)
+	switch_block(&l.b, val_bb)
+	l.terminated = false
+	hot: Value_ID
+	if value_class(l.tt, slot_type) == .Mem {
+		hot = payload_ptr(l, r.payload, slot_type)
+	} else {
+		hot = load(&l.b, payload_ptr(l, r.payload, slot_type), slot_type)
+	}
+	hot_end := l.b.current
+	br(&l.b, join_bb)
+	switch_block(&l.b, zero_bb)
+	l.terminated = false
+	cold: Value_ID
+	if value_class(l.tt, slot_type) == .Mem {
+		cold = zero_mem_value(l, slot_type)
+	} else {
+		cold = zero_value(l, slot_type)
+	}
+	cold_end := l.b.current
+	br(&l.b, join_bb)
+	switch_block(&l.b, join_bb)
+	l.terminated = false
+	return phi(&l.b, slot_type, []Value_ID{hot, cold}, []Block_ID{hot_end, cold_end})
 }
 
 // lower_union_source_nil_cond builds the "source value is nil" condition for
