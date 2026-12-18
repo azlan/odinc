@@ -1,6 +1,7 @@
 // EXPERIMENTAL: tests for the parser2 -> ast.File lowering.
 package parser2
 
+import "core:strings"
 import "core:testing"
 
 import "../ast"
@@ -311,4 +312,37 @@ main :: proc() {}
 	if len(f.foreign_libs) >= 1 {
 		testing.expect_value(t, f.foreign_libs[0].spec, "system:c")
 	}
+}
+
+// `$name` is an odinc extension in asm instruction operands: the production
+// frontend keeps the asm body as raw text and the x64 emitter resolves
+// `$name` to the template parameter. The official grammar only accepts the
+// bare name, so parser2 has to accept the `$` spelling explicitly for the two
+// frontends to agree on the same asm syntax.
+@(test)
+test_lower_asm_dollar_operand :: proc(t: ^testing.T) {
+	f, ok := lower_text(t, `package test
+
+load_at :: asm(p: [^]u64, $i: int) -> (r: u64) [p = %rdi, i = %rcx, r = %rax] {
+	mov r, [p + $i*8]
+}
+
+main :: proc() {}
+`)
+	if !ok || f == nil {
+		return
+	}
+	defer ast.destroy_file(f)
+
+	found := false
+	for pd in f.procs {
+		if pd.name != "load_at" {
+			continue
+		}
+		found = true
+		testing.expect(t, pd.is_asm)
+		// The body is kept verbatim, so the `$` reaches the backend.
+		testing.expect(t, strings.contains(pd.asm_body, "$i*8"))
+	}
+	testing.expect(t, found)
 }

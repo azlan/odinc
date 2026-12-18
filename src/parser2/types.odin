@@ -1524,6 +1524,15 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 	case .Token_Mod:
 		operand = parse_asm_register(p)
 
+	case .Token_Dollar:
+		// odinc extension: `$name` explicitly names an asm template parameter
+		// in an instruction operand (e.g. `mov r, [p + $i*8]`). The official
+		// parser only accepts the bare name; the production frontend keeps the
+		// asm body as raw text and the x64 emitter resolves `$name`. Accept the
+		// `$` spelling here too so both frontends agree on asm syntax.
+		_ = advance_token(p)
+		operand = parse_ident(p)
+
 	case .Token_Integer, .Token_Float, .Token_Rune:
 		return ast_basic_lit(p, advance_token(p))
 

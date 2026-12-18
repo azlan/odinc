@@ -659,6 +659,8 @@ asm_parse_register_operand :: proc(text: string) -> (Asm_Operand, bool) {
 // asm_parse_operand turns one operand token into an operand. Named operands
 // (parameters, results, scratch and pinned registers) resolve through the
 // bindings table; `$name` is accepted as an explicit template placeholder.
+// `$name` is an odinc extension (the official grammar only accepts the bare
+// name); parser2 accepts the `$` spelling too so both frontends agree.
 @(private)
 asm_parse_operand :: proc(s: ^Asm_State, text_in: string) -> Asm_Operand {
 	text := asm_trim(text_in)

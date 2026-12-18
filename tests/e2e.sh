@@ -284,6 +284,15 @@ build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
 # Same case, compiled through the experimental parser2 frontend.
 _e2e_build_and_run_parser2() { ODINC_PARSER=parser2 _e2e_build_and_run "$@"; }
 build_and_run_parser2() { e2e_run_async _e2e_build_and_run_parser2 "$@"; }
+# Same case through both frontends. Used for asm programs so syntax parity
+# between the production parser and parser2 is covered by the default run, not
+# only by a whole-suite ODINC_PARSER=parser2 pass.
+_e2e_build_and_run_both() {
+	local name="$1" want="$2" text="$3"
+	_e2e_build_and_run "${name}_prod" "$want" "$text"
+	_e2e_build_and_run_parser2 "${name}_parser2" "$want" "$text"
+}
+build_and_run_both() { e2e_run_async _e2e_build_and_run_both "$@"; }
 expect_reject() { e2e_run_async _e2e_expect_reject "$@"; }
 build_and_run_output() { e2e_run_async _e2e_build_and_run_output "$@"; }
 build_and_run_with_binary_needle() { e2e_run_async _e2e_build_and_run_with_binary_needle "$@"; }
@@ -5176,7 +5185,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-build_and_run inline_asm_div 42 'package main
+build_and_run_both inline_asm_div 42 'package main
 udiv :: asm(u1, u0, v: u64) -> (q, r: u64) [
 	u0 -> q = %rax,
 	u1 -> r = %rdx,
@@ -5193,7 +5202,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-build_and_run inline_asm_registers 42 'package main
+build_and_run_both inline_asm_registers 42 'package main
 sum_to :: asm(n: u64) -> (r: u64) [n = %rcx, r = %rax] {
 	xor r, r
 	test n, n
@@ -5230,7 +5239,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-build_and_run inline_asm_rdtsc_cpuid 42 'package main
+build_and_run_both inline_asm_rdtsc_cpuid 42 'package main
 stamp :: asm() -> (lo, hi: u64) [lo = %rax, hi = %rdx] {
 	rdtsc
 }
@@ -5268,7 +5277,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-build_and_run inline_asm_atomics 42 'package main
+build_and_run_both inline_asm_atomics 42 'package main
 fetch_add :: asm(p: ^u64, v: u64) -> (old: u64) [p = %rdi, v = %rax, old = %rax] {
 	lock xadd [p], v
 }
