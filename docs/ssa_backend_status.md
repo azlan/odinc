@@ -1,10 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.26 complete (the second linear-scan bug is narrowed to gen1
-miscompiling small map/context programs but not isolated; the proposed
-context-copy optimization was analyzed and found not to apply - the common
-context representation is already a pointer - so nothing was kept). Opt-in
-via
+Status: M8.27 complete (the corrupted-slot chain is traced back to a call
+argument from a miscompiled SSA caller, but the culprit procedure is still not
+pinned; the Odin checkout moved mid-round and the compiler can no longer check
+its own source, which blocks rebuilding gen1 for bisecting). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +554,38 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.27 evidence
+
+**Tracing the corrupted slot.** In the crashing gen1 binary the wild
+`call *%r11` reads r11 from `[rbp-0x110]`, which is written a few instructions
+earlier in the same straight-line block from `[rbp-0x98]`, which in turn is
+written at function entry from `%rdx` (the third ABI argument). So the slot
+discipline inside that function is consistent: the garbage enters as a call
+argument. The function itself is direct-emitted (it performs an indirect
+allocator call, which the SSA backend does not emit), so its bad input comes
+from an SSA-emitted caller - but the caller chain is not recoverable from the
+crash (the saved return address slot reads zero, i.e. the frame was already
+unwound or tail-called into).
+
+**Environment blocker.** Mid-round the Odin checkout moved and the compiler
+can no longer check its own source: `unknown struct type ''` at
+`cmd/odinc/main.odin:79` - in this worktree, in the main worktree, and even at
+the M8.26 commit, so it is not caused by this round. That blocks rebuilding
+gen1, which the bisect needs.
+
+**State kept.** The narrow call-graph rule; the chain was last validated at
+M8.25.
+
+Evidence:
+
+- **Suites**: full default suite: unit packages green, e2e 711 passed, 1
+  failed - the load-flaky bst timing gate (289 ms under the parallel load).
+  Fuzz 300/0.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664 (the
+  wider rule would give bst 215 and self-host 2302).
+- **Instructions**: fib30 95.59M, pressure_loop 210.0M, call_heavy 180.0M,
+  pressure_straight 160 (unchanged).
 
 ### M8.26 evidence
 
