@@ -12821,6 +12821,9 @@ infer_default_param_type :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.Li
 			}
 		}
 		if e.left != nil && e.left.kind == .Ident && e.left.name == "context" && (e.name == "allocator" || e.name == "temp_allocator") {
+			if aid, aok := context_field_type(tt, e.name); aok {
+				return aid, true
+			}
 			if aid := types.find_named(tt, "Allocator"); aid != types.INVALID {
 				return aid, true
 			}
@@ -14976,6 +14979,23 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 @(private)
 type_name :: proc(tt: ^types.Table, id: types.ID) -> string {
 	return types.name_of(tt, id)
+}
+
+// context_field_type resolves a field of the real Context struct. Name-based
+// suffix lookup for these ("$Allocator") is ambiguous when another package
+// declares a type with the same name (vendor:glfw's bindings have their own
+// Allocator struct), so always prefer the Context declaration.
+@(private)
+context_field_type :: proc(tt: ^types.Table, name: string) -> (types.ID, bool) {
+	ctx := types.find_runtime_context(tt)
+	if ctx != types.INVALID && types.kind_of(tt, ctx) == .Struct {
+		for f in types.struct_data(tt, ctx).fields {
+			if f.name == name {
+				return f.type, true
+			}
+		}
+	}
+	return types.INVALID, false
 }
 
 @(private)
@@ -20340,7 +20360,10 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 					if e.name == "data" {
 						out.type = types.add_multi_pointer(&c.program.types, elem_f)
 					} else if e.name == "allocator" {
-						alloc_f := types.find_by_suffix(&c.program.types, "$Allocator")
+						alloc_f, alloc_f_ok := context_field_type(&c.program.types, "allocator")
+						if !alloc_f_ok {
+							alloc_f = types.find_by_suffix(&c.program.types, "$Allocator")
+						}
 						out.type = alloc_f if alloc_f != types.INVALID else types.RAWPTR
 					} else {
 						out.type = types.INT
@@ -20355,7 +20378,10 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 			out.pos = e.pos
 			out.left = base
 			out.field_offset = 16
-			alloc_t := types.find_by_suffix(&c.program.types, "$Allocator")
+			alloc_t, alloc_t_ok := context_field_type(&c.program.types, "allocator")
+			if !alloc_t_ok {
+				alloc_t = types.find_by_suffix(&c.program.types, "$Allocator")
+			}
 			out.type = alloc_t if alloc_t != types.INVALID else types.RAWPTR
 			return out
 		}

@@ -7577,6 +7577,23 @@ main :: proc() {
 	os.exit(f(&v))
 }
 '
+
+# `context.allocator` must resolve to the Context struct's field type, not to
+# the first type whose name ends in "$Allocator": a user type named Allocator
+# used to poison the default parameter type of runtime map helpers
+# (vendor:glfw's bindings and vendor:commonmark declare their own Allocator).
+build_and_run context_allocator_field_prefers_context_struct 42 'package main
+Allocator :: struct { x: int }
+f :: proc(a := context.allocator) -> int {
+	return 1 if a.data == nil else 0
+}
+main :: proc() -> int {
+	m: map[int]int
+	reserve(&m, 8)
+	m[1] = 2
+	if f() != 1 { return 1 }
+	return 42
+}'
 build_and_run shared_nil_tag_compare 42 'package main
 S :: struct { pos: int }
 Inner :: union { S, int }
