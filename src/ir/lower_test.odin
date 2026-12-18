@@ -2068,6 +2068,22 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// #caller_location builds the CALLER_LOCATION struct from rodata
+		// strings and constants.
+		"caller_location",
+		`package main
+where :: #force_no_inline proc(loc := #caller_location) -> (int, int, int) {
+	return int(loc.line), int(loc.column), len(loc.file_path) + len(loc.procedure)
+}
+main :: proc() -> int {
+	line, col, n := where()
+	if line <= 0 { return 1 }
+	if col <= 0 { return 2 }
+	if n <= 0 { return 3 }
+	return 42
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {

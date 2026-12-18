@@ -1949,6 +1949,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Syscall:
 		return lower_syscall(l, e)
 
+	case .Caller_Location:
+		return lower_caller_location(l, e)
+
 	case .Raw_Data:
 		// raw_data(x): the data word of a slice/string/dynamic array, or the
 		// address of an array (and the pointer itself for pointer operands),
@@ -2075,6 +2078,38 @@ lower_abort :: proc(l: ^Lowerer, msg: ^checked.Expr, reason: Trap_Reason) {
 		args_len = 1,
 		size = i64(len(bytes)),
 	})
+}
+
+// lower_caller_location builds the #caller_location value: a zeroed struct
+// with the file (string), line (u32), column (u32) and procedure (string)
+// fields filled from the checked expression.
+@(private)
+lower_caller_location :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	ty := e.type
+	sz := (max(types.size_of(l.tt, ty), 1) + 7) &~ 7
+	buf := append_inst(&l.b, Inst{
+		kind = .Alloca,
+		type = types.add_pointer(l.tt, ty),
+		size = i64(sz),
+		align = i64(max(types.align_of(l.tt, ty), 8)),
+	})
+	mem_zero(&l.b, buf, i64(sz))
+	if types.kind_of(l.tt, ty) != .Struct {
+		return buf
+	}
+	for field in types.struct_data(l.tt, ty).fields {
+		ptr := field_ptr(&l.b, buf, field.offset, types.add_pointer(l.tt, field.type))
+		if field.name == "file" || field.name == "file_path" {
+			store(&l.b, ptr, const_str(&l.b, field.type, e.string_bytes))
+		} else if field.name == "line" {
+			store(&l.b, ptr, const_int(&l.b, field.type, e.int_value))
+		} else if field.name == "column" {
+			store(&l.b, ptr, const_int(&l.b, field.type, u64(e.or_index)))
+		} else if field.name == "procedure" {
+			store(&l.b, ptr, const_str(&l.b, field.type, transmute([]u8)e.loc_proc))
+		}
+	}
+	return buf
 }
 
 // lower_syscall lowers `syscall(number, args...)`: the number goes in rax and
