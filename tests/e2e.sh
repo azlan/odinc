@@ -2846,6 +2846,22 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run return_address_of_map_index 42 'package main
+V :: struct { x: int }
+lookup :: proc(m: ^map[int]V, k: int) -> (^V, bool) {
+	return &m[k]
+}
+main :: proc() -> int {
+	m := make(map[int]V)
+	defer delete(m)
+	m[1] = V{42}
+	v, ok := lookup(&m, 1)
+	if !ok || v == nil || v.x != 42 { return 1 }
+	_, missing := lookup(&m, 2)
+	if missing { return 2 }
+	return 42
+}'
+
 build_and_run named_results 42 'package main
 f :: proc(x: int) -> (sum: int, count: int) {
 	sum = x

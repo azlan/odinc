@@ -29298,9 +29298,10 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 					return nil, false
 				}
 			}
-			// A single map index in a multi-value return supplies the value and
-			// the found flag, exactly like a multi-assignment (`x, ok := m[k]`).
-			if single_ast.kind == .Index {
+			// A single map index (or the address of one) in a multi-value
+			// return supplies the value and the found flag, exactly like a
+			// multi-assignment (`x, ok := m[k]`, `p, ok := &m[k]`).
+			if single_ast.kind == .Index || single_ast.kind == .Address_Of {
 				expected_ret := make([]types.ID, nret)
 				defer delete(expected_ret)
 				for ret, i in returns {
@@ -29309,6 +29310,43 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 				rhs_mr, mr_ok := check_multi_rhs(c, nil, single_ast, nret, "return", stmt.pos, expected_ret)
 				if !mr_ok {
 					return nil, false
+				}
+				if len(rhs_mr.return_types) > 0 {
+					// One checked expression supplies several values (the
+					// address of a map index gives address + found). The
+					// backend expands the spread, so only the logical result
+					// types are checked here against the declared returns.
+					if len(rhs_mr.exprs) != 1 || nret != len(rhs_mr.return_types) {
+						diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), expression provides %d", nret, len(rhs_mr.return_types))
+						return nil, false
+					}
+					rt_mr := rhs_mr.return_types[0]
+					ret_mr := returns[0].type
+					ok_mr := rt_mr == ret_mr
+					if !ok_mr && types.kind_of(&c.program.types, ret_mr) == .Union {
+						for variant_mr in types.union_data(&c.program.types, ret_mr).variants {
+							if rt_mr == variant_mr {
+								ok_mr = true
+								break
+							}
+						}
+					}
+					if !ok_mr && types.kind_of(&c.program.types, rt_mr) == .Pointer && types.kind_of(&c.program.types, ret_mr) == .Rawptr {
+						// Any pointer converts implicitly to rawptr (but not
+						// to another pointer type or a distinct pointer).
+						ok_mr = true
+					}
+					if !ok_mr {
+						diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, rt_mr), type_name(&c.program.types, ret_mr))
+						return nil, false
+					}
+					if rhs_mr.return_types[1] != returns[1].type {
+						diag.add(c.diags, stmt.pos, "cannot return value of type bool from procedure returning %s", type_name(&c.program.types, returns[1].type))
+						return nil, false
+					}
+					s_mr := new_stmt(c, .Return, stmt.pos)
+					s_mr.exprs = rhs_mr.exprs
+					return s_mr, true
 				}
 				exprs_mr := make([]^checked.Expr, nret)
 				for i in 0 ..< nret {
