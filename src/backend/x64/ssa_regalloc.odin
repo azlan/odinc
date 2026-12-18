@@ -38,10 +38,10 @@ Regalloc_Mode :: enum u8 {
 // --- Allocatable register file ---
 
 @(private)
-GP_ALLOCATABLE := [?]Reg{.RSI, .RDI, .R8, .R9, .RBX, .R12, .R13, .R14, .R15, .RAX, .RCX, .RDX, .R10, .R11}
+GP_ALLOCATABLE := [?]Reg{.RSI, .RDI, .R8, .R9, .RBX, .R12, .R13, .R14, .R15, .RAX, .RCX, .RDX, .R10}
 
 @(private)
-XMM_ALLOCATABLE := [?]Xmm{.XMM2, .XMM3, .XMM4, .XMM5, .XMM6, .XMM7, .XMM8, .XMM9, .XMM10, .XMM11, .XMM12, .XMM13, .XMM14, .XMM0, .XMM1, .XMM15}
+XMM_ALLOCATABLE := [?]Xmm{.XMM2, .XMM3, .XMM4, .XMM5, .XMM6, .XMM7, .XMM8, .XMM9, .XMM10, .XMM11, .XMM12, .XMM13, .XMM14, .XMM0, .XMM1}
 
 // Scratch registers are reserved from allocation: the encoder uses them inside
 // instruction sequences, and the parallel-move resolver breaks cycles with
@@ -1791,16 +1791,89 @@ resolve_moves :: proc(moves: []M_Move) -> [dynamic]M_Move {
 		if progress {
 			continue
 		}
-		// Cycle: save one destination to the scratch register, then redirect
-		// every remaining reader of that destination to the scratch.
+		// Cycle: save one destination to a scratch register, then redirect
+		// every remaining reader of that destination to the scratch. The
+		// scratch must differ from the saved destination and appear in no
+		// remaining operand; otherwise the save makes no progress and the
+		// loop never terminates.
 		save := -1
-		for i in 0 ..< len(work) {
-			if !done[i] {
-				save = i
+		scratch := M_Operand{}
+		for cand in 0 ..< len(work) {
+			if done[cand] {
+				continue
+			}
+			sc := ra_scratch_for(work[cand].dst)
+			if ra_operand_eq(sc, work[cand].dst) {
+				continue
+			}
+			in_use := false
+			for j in 0 ..< len(work) {
+				if done[j] {
+					continue
+				}
+				if ra_operand_eq(work[j].src, sc) || ra_operand_eq(work[j].dst, sc) {
+					in_use = true
+					break
+				}
+			}
+			if !in_use {
+				save = cand
+				scratch = sc
 				break
 			}
 		}
-		scratch := ra_scratch_for(work[save].dst)
+		if save < 0 {
+			// Every candidate's default scratch is in use: scan for any
+			// register (same bank as the first remaining destination) that
+			// no remaining move reads or writes.
+			for cand in 0 ..< len(work) {
+				if done[cand] {
+					continue
+				}
+				save = cand
+				break
+			}
+			if work[save].dst.kind == .XMM {
+				for x in XMM_ALLOCATABLE {
+					cand := m_xmm(x)
+					if ra_operand_eq(cand, work[save].dst) {
+						continue
+					}
+					in_use := false
+					for j in 0 ..< len(work) {
+						if !done[j] && (ra_operand_eq(work[j].src, cand) || ra_operand_eq(work[j].dst, cand)) {
+							in_use = true
+							break
+						}
+					}
+					if !in_use {
+						scratch = cand
+						break
+					}
+				}
+			} else {
+				for r in GP_ALLOCATABLE {
+					cand := m_gp(r)
+					if ra_operand_eq(cand, work[save].dst) {
+						continue
+					}
+					in_use := false
+					for j in 0 ..< len(work) {
+						if !done[j] && (ra_operand_eq(work[j].src, cand) || ra_operand_eq(work[j].dst, cand)) {
+							in_use = true
+							break
+						}
+					}
+					if !in_use {
+						scratch = cand
+						break
+					}
+				}
+			}
+		}
+		if save < 0 || scratch.kind == .None {
+			panic("resolve_moves: parallel copy cycle cannot be broken")
+		}
 		append(&out, M_Move{dst = scratch, src = work[save].dst, type_id = work[save].type_id})
 		for i in 0 ..< len(work) {
 			if done[i] {
