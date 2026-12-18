@@ -552,6 +552,46 @@ Evidence:
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
 
+### M8.21 evidence
+
+The miscompile is reproducible in a three-procedure program:
+
+```odin
+pair :: #force_no_inline proc(m: map[string]int, name: string) -> int {
+	idx, ok := m[name]
+	if ok { return 100 + idx }
+	return 200
+}
+main :: proc() -> int {
+	m: map[string]int
+	m["main"] = 0
+	return pair(m, "main") // direct: 100, SSA: 200 (ok reported false)
+}
+```
+
+Only the `idx, ok :=` pair form is affected: `m[k]` alone and `_, ok := m[k]`
+alone are correct, and even the pair form varies with the surrounding code
+(when the `ok` read is split from the `idx` read by another statement the
+result is right), i.e. the failure is layout-sensitive. The same failure
+appears with a map field of a struct and with integer keys, and it persists
+under `-ssa-regalloc:spill`, with
+`-ssa-passes:off`, and with both IR and machine verifiers enabled (they
+find nothing). The lowered IR and the allocated MIR were inspected: the
+lookup helper call arguments (hidden result buffer, Raw_Map copy on the
+stack, map info pointer, key pointer), the slot 0/slot 1 loads and the
+branch all look correct, so the fault is below that level (encoding or a
+late detail) and is not yet isolated. Valgrind reports no invalid access.
+
+Allowance experiments in the compiler build: rejecting every wrapper call
+restores the self-check; allowing only the map helpers, or everything but
+the type-info helpers, both keep it broken; wrappers have real bodies
+(`map_lookup_dynamic` 7 statements, `copy_slice` 1, ...), so the flag alone
+does not separate safe from unsafe calls. Until the root cause is found,
+wrapper calls stay rejected: map indexing/membership/insert/delete/clear
+fall back per procedure (`len(m)` is a plain header read and is lowered).
+`map_index_pair` in the IR tests locks the fallback's correctness.
+
+
 ### M8.20 evidence
 
 **Type info.** A static `type_info_of(T)` becomes a `Type_Info` IR value
