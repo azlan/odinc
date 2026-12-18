@@ -22066,8 +22066,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				string_bounds := make([dynamic]String_Bound, 0, 2)
 				defer delete(string_bounds)
 				if c.pending_alias_tidx == tidx {
-					for &pib in c.pending_alias_ints {
-						append_fast(&int_bounds, pib)
+					for pib_i in 0 ..< len(c.pending_alias_ints) {
+						// Index loop: &pib loop refs type as pointers in our
+						// checker, which then fails $T inference here.
+						append_fast(&int_bounds, c.pending_alias_ints[pib_i])
 					}
 				}
 				infer_ok := true
