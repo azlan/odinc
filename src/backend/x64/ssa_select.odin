@@ -893,12 +893,22 @@ sel_phi_copies :: proc(s: ^Sel, from, to: ir.Block_ID, edge: int) {
 		}
 		preds := ir.inst_phi_preds(s.fn, inst)
 		incoming := ir.inst_args(s.fn, inst)
+		// `edge` only selects between occurrences when the predecessor appears
+		// twice in the phi (a Cond_Br whose targets are the same block). A
+		// block listed once is the same edge for both, so the single
+		// occurrence always matches.
+		from_count := 0
+		for p in preds {
+			if p == from {
+				from_count += 1
+			}
+		}
 		occ := 0
 		for p, i in preds {
 			if p != from {
 				continue
 			}
-			if occ != edge {
+			if occ != edge && from_count > 1 {
 				occ += 1
 				continue
 			}

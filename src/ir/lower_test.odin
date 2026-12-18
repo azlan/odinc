@@ -1403,6 +1403,32 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// A phi block that is the direct else target of a Cond_Br: its incoming
+		// from the branch's block must be copied on the else edge too (the
+		// predecessor occurs once in the phi). Regression: the else edge used to
+		// match only the second occurrence, so `nested_at` kept a stale value
+		// and the "plain" string was reported as nested.
+		"pair_phi_else_edge",
+		`package main
+find_nested :: proc(name: string) -> (int, bool) #no_bounds_check {
+	nested_at := -1
+	for gi := 0; gi + 7 <= len(name); gi += 1 {
+		if name[gi] == '$' && name[gi+1] == 'n' && name[gi+2] == 'e' && name[gi+3] == 's' && name[gi+4] == 't' && name[gi+5] == 'e' && name[gi+6] == 'd' { nested_at = gi; break }
+	}
+	if nested_at < 0 {
+		return 0, false
+	}
+	return nested_at, true
+}
+main :: proc() -> int {
+	if _, ok := find_nested("plain"); ok { return 1 }
+	n, ok := find_nested("a$nested_x")
+	if !ok { return 2 }
+	if n != 1 { return 3 }
+	return 0
+}`,
+	},
+	{
 		// Field_Ptr on a spilled base: the linear allocator may keep the token
 		// address in a slot, and `lea` of the slot address instead of its value
 		// corrupted the string slice. Regression for the encoder's Lea with a
