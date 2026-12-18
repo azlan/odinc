@@ -210,6 +210,7 @@ pkg_emit_cache_prepare :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, fr
 	c.backend = backend
 	if v, ok := os.lookup_env("ODINC_PKG_EMIT_DEBUG", context.allocator); ok && v != "" && v != "0" {
 		c.debug = true
+		pkg_debug_enabled = true
 	}
 	c.replayed = make([]bool, len(program.procs))
 	c.pkg_replayed = make([]bool, len(c.keys))
@@ -238,19 +239,30 @@ pkg_index_of_proc :: proc(name: string) -> int {
 }
 
 // pkg_proc_is_specialization reports whether the name carries a generic
-// specialization suffix ("Template$serial", i.e. a second '$').
+// specialization suffix ("Template$serial"). A second '$' alone is not enough:
+// file-scoped declarations end in "$fileN" and compiler-generated nested names
+// in "$nestedN", and both are stable for a given package content.
 @(private)
 pkg_proc_is_specialization :: proc(name: string) -> bool {
 	dollars := 0
+	last := -1
 	for i in 0 ..< len(name) {
 		if name[i] == '$' {
 			dollars += 1
-			if dollars > 1 {
-				return true
-			}
+			last = i
 		}
 	}
-	return false
+	if dollars < 2 || last < 0 || last + 1 >= len(name) {
+		return false
+	}
+	suffix := name[last + 1:]
+	if len(suffix) > 4 && suffix[:4] == "file" {
+		return false
+	}
+	if len(suffix) > 6 && suffix[:6] == "nested" {
+		return false
+	}
+	return true
 }
 
 @(private)
@@ -665,12 +677,20 @@ pkg_proc_emitted_helpers :: proc(m: ^Module_Builder, rr: Proc_Emit_Range) -> boo
 	return false
 }
 
+@(private)
+pkg_debug_enabled: bool
+
+@(private)
+pkg_reject :: proc(name, why: string) -> bool {
+	if pkg_debug_enabled {
+		fmt.eprintfln("pkg emit: reject %q: %s", name, why)
+	}
+	return false
+}
+
 // pkg_proc_cacheable decides whether one emitted procedure may be stored.
 @(private)
 pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> bool {
-	if !rr.valid || rr.end <= rr.start {
-		return false
-	}
 	if m.backend != .Direct || m.freestanding {
 		return false
 	}
@@ -681,38 +701,41 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 	if pkg_index_of_proc(pd.name) <= 0 {
 		return false
 	}
+	if !rr.valid || rr.end <= rr.start {
+		return pkg_reject(pd.name, "no emitted text range")
+	}
 	if pkg_proc_is_specialization(pd.name) {
 		// A specialization is identified by its portable instantiation key;
 		// without one (non-portable bounds) it stays on the emitter path.
 		if key, ok := m.program.inst_keys[i]; !ok || key == "" {
-			return false
+			return pkg_reject(pd.name, "specialization without a portable key")
 		}
 	}
 	if rr.helper_call_fixups.hi > rr.helper_call_fixups.lo {
-		return false
+		return pkg_reject(pd.name, "helper call fixups")
 	}
 	// Shared helper code emitted *inside* this procedure's range is not a
 	// fixup: it is patched immediately and only recorded in the builder's
 	// offset maps. Replaying the procedure would drop it.
 	if pkg_proc_emitted_helpers(m, rr) {
-		return false
+		return pkg_reject(pd.name, "emitted a shared helper inside its range")
 	}
 	if rr.hasher_value_fixups.hi > rr.hasher_value_fixups.lo {
-		return false
+		return pkg_reject(pd.name, "hasher value fixups")
 	}
 	if rr.map_info_fixups.hi > rr.map_info_fixups.lo {
-		return false
+		return pkg_reject(pd.name, "map info fixups")
 	}
 	if rr.map_cell_fixups.hi > rr.map_cell_fixups.lo {
-		return false
+		return pkg_reject(pd.name, "map cell fixups")
 	}
 	for fix in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
 		if fix.callee < 0 || fix.callee >= len(m.program.procs) {
-			return false
+			return pkg_reject(pd.name, "call to an out-of-range procedure")
 		}
 		if pkg_proc_is_specialization(m.program.procs[fix.callee].name) {
 			if key, ok := m.program.inst_keys[fix.callee]; !ok || key == "" {
-				return false
+				return pkg_reject(pd.name, "call to a specialization without a portable key")
 			}
 		}
 	}
@@ -736,10 +759,10 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 	for k in rr.relocations.lo ..< rr.relocations.hi {
 		_, _, _, ok := pkg_reloc_class(m, rr, k)
 		if !ok {
-			return false
+			return pkg_reject(pd.name, "unclassifiable relocation")
 		}
 		if rel := m.relocations[k]; rel.reloc_section != .Text && rel.reloc_section != .Undefined {
-			return false
+			return pkg_reject(pd.name, "relocation in a non-text section")
 		}
 	}
 	return true
@@ -899,7 +922,7 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 		ri, found = e.by_name[pd.name]
 	}
 	if !found {
-		if c.debug { fmt.eprintfln("pkg emit: no record for %q", pd.name) }
+		if c.debug { fmt.eprintfln("pkg emit: no record for %q (entry %v, by_name %d, by_inst %d)", pd.name, e != nil, len(e.by_name), len(e.by_inst)) }
 		return false
 	}
 	rec := &e.records[ri]
@@ -908,7 +931,7 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	// in its instructions without a relocation.
 	if rec.uses_tls && !e.tls_ok {
 		if pkg_tls_fp(m) != e.tls_fp {
-			if c.debug { fmt.eprintfln("pkg emit: TLS layout differs for %q", pd.name) }
+			if c.debug { fmt.eprintfln("pkg emit: TLS layout differs for %q (now %x, stored %x)", pd.name, pkg_tls_fp(m), e.tls_fp) }
 			return false
 		}
 		e.tls_ok = true
@@ -933,7 +956,10 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 				return false
 			}
 		} else if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
-			if c.debug { fmt.eprintfln("pkg emit: unresolved proc value %q in %q", fix.callee, pd.name) }
+			if c.debug {
+				_, exists := pkg_lookup_proc(c, m.program, fix.callee)
+				fmt.eprintfln("pkg emit: unresolved proc value %q in %q (exists=%v)", fix.callee, pd.name, exists)
+			}
 			return false
 		}
 	}

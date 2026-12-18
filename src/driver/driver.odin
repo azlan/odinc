@@ -1129,7 +1129,10 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		}
 		pkg_cache.require_replay = make([]bool, len(program.procs))
 		for &p, i in program.procs {
-			if p.is_foreign {
+			// Foreign stubs and builtin wrappers emit no procedure text: the
+			// backend lowers them from the name and signature, which the
+			// interface carries, so a missing record cannot lose a body.
+			if p.is_foreign || p.is_builtin_wrapper || p.is_stub {
 				continue
 			}
 			pi := types.package_index_of_name(p.name)
