@@ -23047,6 +23047,26 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						c.expected_type = saved_exp_gt
 					}
 					if ca == nil {
+						// An untyped brace literal is not checkable without an
+						// expected type ({1.5, 2.5} has no default). Poly
+						// inference can still bind from its AST, and the call
+						// is re-checked after instantiation, so keep a
+						// placeholder instead of rejecting the candidate.
+						if a != nil && a.type_expr == nil {
+							#partial switch a.kind {
+							case .Set_Literal, .Array_Literal, .Struct_Literal:
+								ph := new_expr(c)
+								#partial switch a.kind {
+								case .Struct_Literal: ph.kind = .Struct_Literal
+								case .Array_Literal:  ph.kind = .Array_Literal
+								case:                 ph.kind = .Set_Literal
+								}
+								ph.pos = a.pos
+								ph.type = types.INVALID
+								checked_args[i] = ph
+								continue
+							}
+						}
 						args_ok = false
 						break
 					}
