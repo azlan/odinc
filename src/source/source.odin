@@ -1,5 +1,27 @@
 package source
 
+import "base:runtime"
+
+foreign import libc "system:c"
+foreign libc {
+	memchr :: proc(ptr: rawptr, value: i32, count: int) -> rawptr ---
+}
+
+// append_int_fast is append() for [dynamic]int without the runtime call on the
+// common (capacity available) path. The line table grows once per source file,
+// so the slow path stays rare.
+@(private)
+append_int_fast :: #force_inline proc(arr: ^[dynamic]int, v: int) #no_bounds_check {
+	raw := (^runtime.Raw_Dynamic_Array)(arr)
+	if raw.len < raw.cap {
+		data := transmute([^]int)raw.data
+		data[raw.len] = v
+		raw.len += 1
+	} else {
+		append(arr, v)
+	}
+}
+
 // File_Tag is one `#+...` line consumed as trivia by the lexer. The text is a
 // slice into File.text (no allocation); `pos` is its byte offset.
 File_Tag :: struct {
@@ -29,27 +51,24 @@ ensure_line_starts :: proc(f: ^File) #no_bounds_check {
 	if len(f.line_starts) > 0 || len(f.text) == 0 {
 		return
 	}
-	append(&f.line_starts, 0)
+	append_int_fast(&f.line_starts, 0)
 	bytes := transmute([]u8)f.text
 	n := len(bytes)
-	i := 0
-	// Scan eight bytes at a time: a zero byte in `word ~ 0x0A...` (haszero)
-	// marks a newline, and newlines are rare, so the exact re-scan of the
-	// eight-byte window is cheap. This runs over every source file once.
-	for ; i + 8 <= n; i += 8 {
-		word := (cast(^u64)&bytes[i])^ ~ 0x0A0A0A0A0A0A0A0A
-		if ((word - 0x0101010101010101) & (~word) & 0x8080808080808080) != 0 {
-			for j in 0 ..< 8 {
-				if bytes[i + j] == '\n' {
-					append(&f.line_starts, i + j + 1)
-				}
-			}
-		}
+	if n == 0 {
+		return
 	}
-	for ; i < n; i += 1 {
-		if bytes[i] == '\n' {
-			append(&f.line_starts, i + 1)
+	base := uintptr(raw_data(bytes))
+	i := 0
+	// memchr finds each newline with SIMD: the table only ever holds line
+	// starts, so the per-line cost is one memchr plus one fast append.
+	for i < n {
+		p := memchr(rawptr(base + uintptr(i)), '\n', n - i)
+		if p == nil {
+			break
 		}
+		off := int(uintptr(p) - base)
+		append_int_fast(&f.line_starts, off + 1)
+		i = off + 1
 	}
 }
 
