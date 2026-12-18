@@ -1,10 +1,8 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.45 complete (a definite-assignment verifier for frame slots is
-clean across the IR corpus and the whole compiler build under both call-graph
-rules: every slot read is preceded by a write on every path, so the bad value
-is a wrong value written, not a missing slot write - the remaining concrete
-hypothesis is a permuted word in an aggregate argument temp). Opt-in via
+Status: M8.46 complete (the permuted-word hypothesis is refuted: the 12-word
+outgoing stack area of the ast_asm_register_group call loads and stores the
+three Tokens in order 0..88; the bad Token must be built earlier). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +553,29 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.46 evidence
+
+Dumping `parse_asm_operand`'s MIR under the wider rule
+(`ODINC_SSA_DUMP_ALLOC=1 ODINC_SSA_DUMP_PROC=parse_asm_operand`, 1862
+instructions) and looking at the only 12-word outgoing call (the
+`ast_asm_register_group` call, callee 2025):
+
+- the three 32-byte `Token` aggregates are loaded from their temps with
+  `lea ..., imm=0/8/16/24` in order, and stored to `[rsp+0..88]` in order
+  (`store_stack` offsets 0,8,16,24 / 32,40,48,56 / 64,72,80,88);
+- the interleaved register shuffling only saves aggregate words into temps
+  before their source registers are reused, and the register arguments are
+  moved afterwards.
+
+So the permuted-word hypothesis at this call site is **refuted**: the outgoing
+stack area is correct. The bad `Token` must be built earlier (the temps
+`[rbp-200]`, `[rbp-216]`, `[rbp-224]` that feed the call), or the value is
+corrupted on a different path. Not fixed.
+
+**State kept**: the slot-definite-assignment verifier, the segment dump, the
+tooling, the bool cast fixes, the call-graph debug dump, the narrow
+call-graph rule and `ODINC_PARSE_WORKERS`.
 
 ### M8.45 evidence
 
