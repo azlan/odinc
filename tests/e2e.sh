@@ -8418,6 +8418,42 @@ main :: proc() {
 	}
 }'
 
+# pclmulqdq with a non-constant immediate (odinc dispatches at runtime; the
+# official compiler rejects it because the LLVM intrinsic marks it immarg).
+build_and_run pclmul_runtime_immediate 0 'package main
+
+import "core:os"
+import "core:simd"
+
+V :: #simd[2]u64
+
+foreign {
+	@(link_name="llvm.x86.pclmulqdq") pclmul :: proc(a, b: V, imm8: u8) -> V ---
+}
+
+// Carry-less multiply of 64-bit halves, selected by imm bit 0 (a) and bit 4 (b).
+clmul :: proc(a, b: u64) -> u128 {
+	p := u128(0)
+	for i in 0 ..< 64 {
+		if (a >> u64(i)) & 1 != 0 {
+			p ~= u128(b) << u64(i)
+		}
+	}
+	return p
+}
+
+main :: proc() {
+	a := V{0x1111_2222_3333_4444, 0x5555_6666_7777_8888}
+	b := V{0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0001}
+	for imm in ([]u8{0x00, 0x01, 0x10, 0x11, 0xff}) {
+		got := pclmul(a, b, imm)
+		lo := clmul(simd.extract(a, 0) if imm & 1 == 0 else simd.extract(a, 1), simd.extract(b, 0) if imm & 0x10 == 0 else simd.extract(b, 1))
+		if simd.extract(got, 0) != u64(lo) || simd.extract(got, 1) != u64(lo >> 64) {
+			os.exit(int(imm) + 1)
+		}
+	}
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if "$ODIN_BIN" build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
