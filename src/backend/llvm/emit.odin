@@ -347,6 +347,11 @@ param_index :: proc(fn: ^ir.Function, v: ir.Value_ID) -> int {
 write_value :: proc(e: ^Emitter, v: ir.Value_ID) {
 	val := e.fn.values[int(v)]
 	if val.inst == max(u32) {
+		if e.fn.context_param != ir.INVALID_VALUE && v == e.fn.context_param {
+			// The incoming context is the LLVM function's own %ctx.
+			strings.write_string(&e.out, "%ctx")
+			return
+		}
 		pi := param_index(e.fn, v)
 		if types.kind_of(e.tt, val.type) == .Bool {
 			fmt.sbprintf(&e.out, "%%p%d", pi)
@@ -918,7 +923,14 @@ emit_call :: proc(e: ^Emitter, inst: ^ir.Inst) {
 		}
 		first = false
 	}
-	for a, i in args[1:] {
+	// The IR appends the caller's context to calls of context-taking
+	// callees; the LLVM text passes %ctx itself (above), so the declared
+	// parameters are all that is left.
+	nargs := len(args) - 1
+	if nargs > callee.param_count {
+		nargs = callee.param_count
+	}
+	for a, i in args[1:1 + nargs] {
 		if !first {
 			strings.write_string(&e.out, ", ")
 		}

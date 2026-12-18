@@ -597,28 +597,36 @@ define i64 @"odinc.add"(ptr %ctx, i64 %a0, i64 %a1) {
 b0:
   %v0 = alloca i64, align 8
   %v1 = alloca i64, align 8
+  %v2 = alloca [8 x i8], align 8
   store i64 %a0, ptr %v0, align 8
   store i64 %a1, ptr %v1, align 8
-  %v4 = load i64, ptr %v0, align 8
-  %v5 = load i64, ptr %v1, align 8
-  %v6 = add i64 %v4, %v5
-  ret i64 %v6
+  %v6 = getelementptr i8, ptr %v2, i64 0
+  store ptr %ctx, ptr %v6, align 8
+  %v7 = load i64, ptr %v0, align 8
+  %v8 = load i64, ptr %v1, align 8
+  %v9 = add i64 %v7, %v8
+  ret i64 %v9
 }
 
 define i64 @"odinc.main"(ptr %ctx) {
 b0:
-  %v0 = alloca i64, align 8
+  %v0 = alloca [8 x i8], align 8
   %v1 = alloca i64, align 8
-  store i64 40, ptr %v0, align 8
-  store i64 2, ptr %v1, align 8
-  %v4 = load i64, ptr %v0, align 8
-  %v6 = icmp sgt i64 %v4, 3
-  br i1 %v6, label %b1, label %b2
+  %v2 = alloca i64, align 8
+  %v3 = getelementptr i8, ptr %v0, i64 0
+  store ptr null, ptr %v3, align 8
+  store i64 40, ptr %v1, align 8
+  store i64 2, ptr %v2, align 8
+  %v7 = load i64, ptr %v1, align 8
+  %v9 = icmp sgt i64 %v7, 3
+  br i1 %v9, label %b1, label %b2
 b1:
-  %v7 = load i64, ptr %v0, align 8
-  %v8 = load i64, ptr %v1, align 8
-  %v10 = call i64 @"odinc.add"(ptr %ctx, i64 %v7, i64 %v8)
-  ret i64 %v10
+  %v10 = load i64, ptr %v1, align 8
+  %v11 = load i64, ptr %v2, align 8
+  %v12 = getelementptr i8, ptr %v0, i64 0
+  %v13 = load i64, ptr %v12, align 8
+  %v15 = call i64 @"odinc.add"(ptr %ctx, i64 %v10, i64 %v11)
+  ret i64 %v15
 b2:
   br label %b3
 b3:
