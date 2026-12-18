@@ -11536,9 +11536,10 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 				fill_expr.string_bytes = make([]u8, len(e.call_loc.file))
 				copy(fill_expr.string_bytes, e.call_loc.file)
 			}
-		} else {
-			fill_zero_value_expr(c, fill_expr, fill_t)
+			out.args[fi_fill] = fill_expr
+			continue
 		}
+		fill_zero_value_expr(c, fill_expr, fill_t)
 		out.args[fi_fill] = fill_expr
 	}
 	if len(pd.returns) > 1 && !allow_multi {
@@ -13399,6 +13400,26 @@ array_literal_len_hint :: proc(tt: ^types.Table, e: ^ast.Expr) -> (int, bool) {
 		}
 	}
 	return max_hi if max_hi > 0 else 0, true
+}
+
+// const_decl_branch_active reports whether a when-guarded constant's branch is
+// the active one, so the array-length passes do not materialize the value of an
+// inactive branch first and shadow the active one. A condition that cannot be
+// evaluated yet counts as active (the pre-existing behavior).
+@(private)
+const_decl_branch_active :: proc(env: ^Const_Env, cd: ast.Const_Decl) -> bool {
+	if cd.when_cond == nil {
+		return true
+	}
+	scratch: diag.List
+	env_w := env^
+	env_w.diags = &scratch
+	cv, cv_ok := const_eval_expr(&env_w, cd.when_cond, false)
+	diag.destroy(&scratch)
+	if !cv_ok || cv.type != types.BOOL {
+		return true
+	}
+	return cv.bool_value != cd.when_neg
 }
 
 @(private)
@@ -31827,6 +31848,9 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			len_progress = false
 			for &cd in file.consts {
+				if !const_decl_branch_active(&when_env, cd) {
+					continue
+				}
 				if _, exists := program.types.array_len_consts[cd.name]; !exists {
 					if v, vok := eval_array_len_expr2(&program.types, cd.expr, &program.types.array_len_consts); vok {
 						program.types.array_len_consts[cd.name] = v
@@ -31968,6 +31992,9 @@ types.add_alias(&program.types, cd.name, tid)
 	// (size_of(Field) array lengths need populated struct layouts).
 	{
 		for &cd3 in file.consts {
+			if !const_decl_branch_active(&when_env, cd3) {
+				continue
+			}
 			if _, exists3 := program.types.array_len_consts[cd3.name]; !exists3 {
 				if v3, vok3 := eval_array_len_expr2(&program.types, cd3.expr, &program.types.array_len_consts); vok3 {
 					program.types.array_len_consts[cd3.name] = v3
