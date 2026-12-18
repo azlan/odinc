@@ -756,13 +756,13 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	// image. The marker is added whenever this run may prune, before any
 	// cache lookup, so the whole key space stays consistent.
 	prune_on := prune && cache_on && backend == .Direct && package_emit_cache_enabled() && interface_cache_enabled() && build_iface_enabled()
-	if prune_on {
-		marker := [1]u8{7}
-		packages.fingerprint_add_bytes(&cc.context_key, marker[:])
-	}
 	abs_src := src_path
 	if cache_on {
 		cache_prepare_context(&cc, src_path, text, test_mode)
+		if prune_on {
+			marker := [1]u8{7}
+			packages.fingerprint_add_bytes(&cc.context_key, marker[:])
+		}
 		if backend == .SSA {
 			// The backend choice is part of the cache identity: cached images
 			// and incremental state are never shared between backends.

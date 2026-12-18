@@ -173,65 +173,72 @@ codegen (the session check path is the same). Medians:
 share of the total is small because the check still dominates (~165 ms of a
 230 ms build); that is the next section.
 
-## 8. Next: the front-end half (interface store in builds)
+## 8. The front-end half (interface store in builds)
 
-`odinc check` already serves imported packages from their interface blobs
-(~35% off bst check, 25/30 packages). A build cannot do that yet: emission
-consumes checked bodies, and a package served from its interface materializes
-declarations, not bodies.
+`odinc check` serves imported packages from their interface blobs (~35% off
+bst check, 25/30 packages). Builds can now do the same, opt-in:
+`ODINC_BUILD_IFACE=1` (requires the package emission store,
+`ODINC_PKG_EMIT_CACHE=1`; `ODINC_NO_CACHE` still disables everything). It is
+not on by default: a pruned build only wins when *every* reachable procedure of
+a pruned package can be replayed, and the emission store's coverage is still
+incomplete (section 8.3).
 
-Landed prerequisite (this slice): generic specializations are now first-class
-in the emission caches. The checker captures their portable instantiation key
-(`types.instantiation_key`) in every build that has an emission cache in play
-(`capture_insts`), and the per-package emission store identifies a
-specialization record and its call fixups by that key instead of the serial
-suffix in its name (docs/package_emit_cache.md). On bst this raises the
-per-package replay from ~375 procedures (no specializations) to 450 (44
-specializations).
+### 8.1 The four blockers, implemented
 
-Still required before the interface store can be enabled for builds:
-
-1. **Reachability closure.** The backend computes reachability from checked
-   statements; a pruned procedure has no body, so its callees are never marked
-   reachable and a replay would resolve them as missing. The reachability pass
-   must expand over the stored records of reachable pruned procedures to a
-   fixpoint (the same fixpoint a full build computes from the bodies).
+1. **Reachability closure.** `compute_reachable_procs` expands reachable
+   pruned procedures through their stored records (call and proc-value
+   targets, referenced globals, type-info needs) to a fixpoint before global
+   layout; newly reachable procedures join the normal work queues.
 2. **Strict replay invariant.** Every reachable non-foreign procedure of a
-   pruned package must come from the emission store; the first miss must abort
-   the emission (not silently emit an empty body). The emit loop needs an
-   abort path (`require_replay` per procedure) that the driver converts into a
-   retry from source with all packages parsed.
-3. **Retry loop in `compile_and_link`.** Parsing, loading, checking and
-   emitting are one linear flow today; a pruned attempt needs a second attempt
-   with `force_full`, resetting the merged AST, diagnostics and package state
-   (the check path already does this in `check_file`).
-4. **Image cache aliasing.** A pruned build's import fingerprint equals the
-   full build's (pruned packages contribute their real content fingerprints),
-   so its image must never be stored under the shared whole-program key: the
-   pruned path needs its own key space (or no image store), otherwise a later
-   full build could be served the pruned image.
-5. **Byte identity.** The pruned checked program contains interface
-   materializations the AST run does not; the differential must compare
-   behavior (and, where the reachable set matches, bytes) rather than assume
-   identical output.
+   pruned package must come from the store. The first miss sets
+   `Pkg_Emit_Cache.aborted`, `Emitted_Module.failed` propagates, and no image
+   is produced - an empty body can never be emitted.
+3. **One retry from source.** A failed or abandoned pruned check, or an
+   aborted emission, re-runs `compile_and_link` once with `prune = false`. The
+   retry cannot prune, so it cannot loop.
+4. **Image cache separation.** A marker is folded into the whole-program
+   context and content keys of a prunable run, so a pruned image lives in its
+   own key space and a full build can never be served one.
 
-A first integration attempt implemented 1-4 and was measured, then reverted:
-the pruning attempt itself is correct (a fully covered local package prunes,
-replays and matches a normal build byte for byte; an uncovered one retries from
-source), but the e2e sequence was not stable - the same build sometimes stored
-a stub record for a pruned procedure. Two real defects were found and fixed on
-the way (they stay in `src/backend/x64/pkg_emit_cache.odin`): a procedure that
-emitted shared helper code *inside* its own range was cacheable (the helper is
-patched immediately and never appears in a fixup list), and the interface-body
-skip (`iface_apd`) applies to procedures of *parsed* packages whenever their
-interface blob is loaded, which for \`check\` only loses diagnostics (the
-interface was produced by a successful check) but for codegen would emit empty
-bodies. Pruning for builds needs that body-skip scoped to skipped packages and
-a stable end-to-end differential before it is enabled.
+### 8.2 Root causes found while stabilizing it
 
-The per-procedure hashing here is deliberately orthogonal to that step: it
-decides reuse from exactly what emission consumes, so it stays correct when the
-front end starts importing interfaces.
+The first integration attempt was unstable: the same build sometimes stored a
+stub record for a pruned procedure. Three real defects caused it, all fixed:
+
+- **The store side was unguarded.** The strict invariant only protected the
+  read side. `pkg_emit_cache_save` had no notion of a pruned attempt, so a
+  procedure materialized from an interface (no checked body) could be written
+  as an 147-byte stub. Entries are content-addressed and immutable
+  (first writer wins), so one stub poisoned the package identity forever.
+  Now pruned attempts are read-only for the store, an interface-backed
+  procedure is refused loudly (`from_interface`), and a procedure that emitted
+  helper code inside its own range is refused as well.
+- **The interface procedure path applied to parsed packages.** Whenever an
+  interface blob for a package was loaded - even when its AST was present -
+  its procedures were built from the interface and their bodies skipped
+  (`iface_apd`). For `check` that is a deliberate trust in a previously
+  successful check, but any codegen path would emit empty bodies. The path is
+  now gated on the package actually being skipped, and procedures carry
+  `from_interface` so the emission store can never persist one.
+- **A needed `base:runtime` that could not be located was skipped silently.**
+  With no `ODIN_ROOT`, a map-using program was compiled without the runtime
+  map helpers (a map lookup returned 0, no diagnostic). That also produced
+  uncacheable-looking stubs. It is now a load error.
+
+The pruned program lays the same procedures out in a different order than a
+full build (interface materialization order), deterministically in each mode;
+the differential compares behavior and the procedure set, not raw bytes.
+
+### 8.3 Remaining limit: emission-store coverage
+
+On bst the pruned attempt checks in 58 ms instead of 108, but retries because
+some reachable pruned procedures have no replayable record: runtime
+init/context helpers that only exist when a body is checked (`__init_context`),
+thread-local layout differences, file-scoped generated procedures
+(`get_args$file21`), and specializations whose instantiation key the stored
+interface never captured (`copy_slice`). Each miss discards the whole attempt,
+so bst ends slightly slower than a plain build. Until specialization/helper
+coverage closes (docs/package_emit_cache.md S8), pruning stays opt-in.
 
 ## 9. Tests
 
