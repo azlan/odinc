@@ -10,7 +10,6 @@ import "../ast"
 import "../parser"
 import "../diag"
 import "../source"
-import "core:fmt"
 
 lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	if n == nil {
@@ -866,7 +865,7 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		cl.col = col
 		arg_name := ""
 		if len(args) > 0 && args[0] != nil {
-			arg_name = dotted_name(args[0])
+			arg_name = dotted_name(l, args[0])
 		}
 		cl.proc_name = arg_name if arg_name != "" else l.cur_proc_name
 		e.name = cl.proc_name
@@ -887,7 +886,7 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		e.string_bytes = root_bytes(l, text)
 	case:
 		e.kind = .Ident
-		e.name = fmt.aprintf("#%s", n.text)
+		e.name = arena_str2(l, "#", n.text)
 	}
 	return e
 }
@@ -1212,7 +1211,7 @@ lower_proc_literal_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	for i in 0 ..< len(l.src.path) {
 		path_hash = path_hash * 33 + u64(l.src.path[i])
 	}
-	mangled := fmt.aprintf("__odinc_literal_%d_%d", path_hash, l.helper.nested_counter)
+	mangled := arena_literal_name(l, path_hash, u64(l.helper.nested_counter))
 	pd := lower_proc_lit(l, n, mangled, int(n.begin), false, "", true)
 	pd.parent_proc_name = l.cur_proc_name
 	append(&l.helper.nested_procs, pd)

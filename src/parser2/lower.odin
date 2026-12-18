@@ -17,7 +17,6 @@ import "../diag"
 import "../lexer"
 import "../parser"
 import "../source"
-import "core:fmt"
 
 // File_When is the file-scope `when` inclusion state, mirroring the production
 // parser's When_Frame stack.
@@ -626,13 +625,13 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 				case "deferred_in_out_by_ptr":  dk = .In_Out_By_Ptr
 				}
 				l.pending_deferred_kind = dk
-				l.pending_deferred_name = dotted_name(value)
+				l.pending_deferred_name = dotted_name(l, value)
 			}
 		}
 	}
 }
 
-dotted_name :: proc(n: ^Node) -> string {
+dotted_name :: proc(l: ^Lower, n: ^Node) -> string {
 	if n == nil {
 		return ""
 	}
@@ -640,10 +639,10 @@ dotted_name :: proc(n: ^Node) -> string {
 		return n.text
 	}
 	if n.kind == .Selector_Expr && n.a != nil && n.b != nil {
-		return fmt.aprintf("%s.%s", n.a.text, n.b.text)
+		return arena_str3(l, n.a.text, ".", n.b.text)
 	}
 	if n.kind == .Binary_Expr && n.op == .Token_where {
-		return dotted_name(n.a)
+		return dotted_name(l, n.a)
 	}
 	return ""
 }
@@ -1034,7 +1033,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 			if m == nil {
 				continue
 			}
-			mn := dotted_name(m)
+			mn := dotted_name(l, m)
 			if mn != "" {
 				append(&members, mn)
 			}

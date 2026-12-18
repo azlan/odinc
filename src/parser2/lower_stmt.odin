@@ -7,7 +7,6 @@ package parser2
 
 import "../ast"
 import "../diag"
-import "core:fmt"
 
 lower_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	s := lower_stmt_raw(l, n)
@@ -415,12 +414,12 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			}
 		}
 		if var_name == "" || var_name == "_" {
-			var_name = fmt.aprintf("__range_var_%d", l.range_counter)
+			var_name = arena_str_int(l, "__range_var_", u64(l.range_counter))
 			if idx_name == var_name {
 				idx_name = ""
 			}
 		}
-		end_name := fmt.aprintf("__range_end_%d", l.range_counter)
+		end_name := arena_str_int(l, "__range_end_", u64(l.range_counter))
 
 		idx_decl: ^ast.Stmt = nil
 		if idx_name != "" {

@@ -9,7 +9,6 @@ package parser2
 
 import "../ast"
 import "../parser"
-import "core:fmt"
 
 // lower_proc_lit converts a parser2 Proc_Lit node into ast.Proc.
 lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl := true, self_name := "", keep_enclosing_name := false) -> ast.Proc {
@@ -330,7 +329,7 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 		reg := ""
 		if spec.d != nil {
 			if spec.d.kind == .Asm_Register {
-				reg = fmt.aprintf("%%%s", spec.d.text)
+				reg = arena_str2(l, "%", spec.d.text)
 			} else if spec.d.kind == .Ident {
 				reg = spec.d.text
 			}
@@ -369,7 +368,7 @@ lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
 			continue
 		}
 		if spec.a.kind == .Asm_Register {
-			clobbers[nc] = fmt.aprintf("%%%s", spec.a.text)
+			clobbers[nc] = arena_str2(l, "%", spec.a.text)
 		} else {
 			clobbers[nc] = spec.a.text
 		}
@@ -538,7 +537,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	#partial switch v.kind {
 	case .Proc_Lit:
 		l.helper.nested_counter += 1
-		mangled := fmt.aprintf("__odinc_nested_%d_%s", l.helper.nested_counter, name_node.text)
+		mangled := arena_nested_name(l, u64(l.helper.nested_counter), name_node.text)
 		pd := lower_proc_lit(l, v, mangled, int(name_node.begin), true, name_node.text)
 		pd.parent_proc_name = l.cur_proc_name
 		param_shadow := false
@@ -567,7 +566,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		// Local asm procedure: hoist like a nested proc literal, leaving
 		// a Var_Decl alias behind (mirrors the production parser).
 		l.helper.nested_counter += 1
-		mangled := fmt.aprintf("__odinc_nested_%d_%s", l.helper.nested_counter, name_node.text)
+		mangled := arena_nested_name(l, u64(l.helper.nested_counter), name_node.text)
 		pd := lower_asm_decl(l, name_node, v)
 		pd.name = mangled
 		pd.parent_proc_name = l.cur_proc_name
@@ -598,7 +597,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			if m == nil {
 				continue
 			}
-			mn := dotted_name(m)
+			mn := dotted_name(l, m)
 			if mn != "" {
 				append(&members, mn)
 			}

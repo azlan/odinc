@@ -114,6 +114,81 @@ root_bytes :: #force_inline proc(l: ^Lower, s: string) -> []u8 {
 	return bytes
 }
 
+// Arena strings: synthesized names (".Field", "$T", "__range_var_N",
+// mangled nested names, ...) stored in ast name fields. Those strings
+// are never freed individually, so arena storage is safe in every
+// ownership class - and far cheaper than fmt.aprintf, which allocates
+// and runs the formatting machinery per name.
+arena_str2 :: #force_inline proc(l: ^Lower, a, b: string) -> string {
+	bytes := arena_bytes(l, len(a) + len(b))
+	copy(bytes, a)
+	copy(bytes[len(a):], b)
+	return string(bytes)
+}
+
+arena_str3 :: proc(l: ^Lower, a, b, c: string) -> string {
+	bytes := arena_bytes(l, len(a) + len(b) + len(c))
+	copy(bytes, a)
+	copy(bytes[len(a):], b)
+	copy(bytes[len(a) + len(b):], c)
+	return string(bytes)
+}
+
+arena_decimal_len :: #force_inline proc(v: u64) -> int {
+	n := 1
+	x := v
+	for x >= 10 {
+		x /= 10
+		n += 1
+	}
+	return n
+}
+
+// append_decimal writes v in decimal at the start of dst (which must be
+// exactly sized) and returns the number of bytes written.
+append_decimal :: proc(dst: []u8, v: u64) -> int #no_bounds_check {
+	n := arena_decimal_len(v)
+	x := v
+	for i := n - 1; i >= 0; i -= 1 {
+		dst[i] = u8('0' + x % 10)
+		x /= 10
+	}
+	return n
+}
+
+// arena_str_int builds prefix + decimal(v), e.g. "__range_end_17".
+arena_str_int :: proc(l: ^Lower, prefix: string, v: u64) -> string {
+	bytes := arena_bytes(l, len(prefix) + arena_decimal_len(v))
+	copy(bytes, prefix)
+	append_decimal(bytes[len(prefix):], v)
+	return string(bytes)
+}
+
+// arena_nested_name builds "__odinc_nested_<counter>_<name>".
+arena_nested_name :: proc(l: ^Lower, counter: u64, name: string) -> string {
+	prefix := "__odinc_nested_"
+	digits := arena_decimal_len(counter)
+	bytes := arena_bytes(l, len(prefix) + digits + 1 + len(name))
+	copy(bytes, prefix)
+	append_decimal(bytes[len(prefix):], counter)
+	bytes[len(prefix) + digits] = '_'
+	copy(bytes[len(prefix) + digits + 1:], name)
+	return string(bytes)
+}
+
+// arena_literal_name builds "__odinc_literal_<hash>_<counter>".
+arena_literal_name :: proc(l: ^Lower, hash, counter: u64) -> string {
+	prefix := "__odinc_literal_"
+	d1 := arena_decimal_len(hash)
+	d2 := arena_decimal_len(counter)
+	bytes := arena_bytes(l, len(prefix) + d1 + 1 + d2)
+	copy(bytes, prefix)
+	append_decimal(bytes[len(prefix):], hash)
+	bytes[len(prefix) + d1] = '_'
+	append_decimal(bytes[len(prefix) + d1 + 1:], counter)
+	return string(bytes)
+}
+
 // lower_expr_heaproot lowers n as a destroy_expr-owned root (a const,
 // global or enum-field initializer): args slices in its subtree stay
 // heap-allocated. See root_slice.

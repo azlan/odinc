@@ -8,7 +8,6 @@ package parser2
 
 import "../ast"
 import "../parser"
-import "core:fmt"
 
 // lower_type converts a parser2 type node into ast.Type_Expr.
 lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
@@ -57,7 +56,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 	case .Implicit_Selector_Expr:
 		te.kind = .Named
 		if n.b != nil {
-			te.name = fmt.aprintf(".%s", n.b.text)
+			te.name = arena_str2(l, ".", n.b.text)
 		}
 
 	case .Paren_Expr:
@@ -210,7 +209,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 				te.bitset_underlying = n.b.text
 			case .Poly_Type:
 				if n.b.a != nil {
-					te.bitset_underlying = fmt.aprintf("$%s", n.b.a.text)
+					te.bitset_underlying = arena_str2(l, "$", n.b.a.text)
 				}
 			case .Basic_Lit:
 				if tok, ok := literal_token(l, int(n.b.begin)); ok {
@@ -405,7 +404,7 @@ lower_array_count :: proc(l: ^Lower, n: ^Node, te: ^ast.Type_Expr, is_cols: bool
 	case .Poly_Type:
 		name := "$"
 		if x.a != nil {
-			name = fmt.aprintf("$%s", x.a.text)
+			name = arena_str2(l, "$", x.a.text)
 		}
 		if is_cols {
 			te.mat_cols_name = name
@@ -569,7 +568,7 @@ lower_field_params :: proc(l: ^Lower, fields: []^Node, signature := false) -> []
 			if name_node.kind == .Poly_Type {
 				inner := name_node.a
 				if inner != nil {
-					param.name = fmt.aprintf("$%s", inner.text)
+					param.name = arena_str2(l, "$", inner.text)
 				} else {
 					param.name = "$"
 				}
