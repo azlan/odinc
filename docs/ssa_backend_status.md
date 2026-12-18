@@ -1,10 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.39 complete (bool(i) is now a nonzero test and untyped integer
-constants are rejected as bool cast sources like the oracle, but the
-stale-slot crash of the wider rule persists; per-instruction MIR inspection
-needs a call-closed procedure set, which the single-name filter does not
-give). Opt-in via
+Status: M8.40 complete (constant integer -> bool casts are rejected like the
+oracle; the call-closed dump attempt showed that new_node is not even
+SSA-emitted - it falls back on `Make` - so the stale-slot caller analysis
+moves one level up to ast_asm_register_group's Token parameter). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +554,35 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.40 evidence
+
+- **Constant integer -> bool casts**: `bool(u32(3))` is rejected like
+  `bool(3)` (a constant can never be a bool; only a variable's run-time
+  nonzero test converts). A call-graph dump was added under
+  `ODINC_SSA_DEBUG` for building call-closed `ODINC_SSA_ONLY` sets.
+- **new_node is not SSA-emitted**: it fails lowering on `Make` and is
+  direct-emitted, so its frame slot is correct by construction and the
+  garbage comes from its caller. The earlier "new_node frame" reasoning is
+  therefore superseded: the caller is `ast_asm_register_group`, whose
+  aggregate `Token` parameter prologue copy was verified to use valid frame
+  offsets (80/112/144, four stack words each), so the garbage `open.pos`
+  must come from the Token's ABI words as passed by *its* caller - one level
+  further up the parser call chain.
+- Not fixed.
+
+**State kept**: the bool cast fixes, the slot-overlap assertion, the
+call-graph debug dump, the narrow call-graph rule and `ODINC_PARSE_WORKERS`.
+
+Evidence:
+
+- **Differential**: `src/ir` 32/32 with `ODINC_SSA_VERIFY=1` and
+  `ODINC_IR_VERIFY=1`.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite: e2e 747 passed, 1 failed - the load-flaky
+  bst timing gate (178 ms under the parallel load); fuzz 300/0.
 
 ### M8.39 evidence
 
