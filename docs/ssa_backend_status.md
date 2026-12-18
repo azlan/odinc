@@ -1,10 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.28 complete (the second allocator bug still is not fixed; the
-corrupted-slot chain now points into an aggregate-parameter prologue gap, and
-the wider-rule build was measured at ~14 GB peak RSS, which the 14 GB machine
-cannot reliably build. A per-procedure IR release after emission was added).
-Opt-in via
+Status: M8.29 complete (the ~14 GB peak is located: it is exponential
+type-info duplication inside emit_type_info_blobs, i.e. another symptom of the
+same miscompile rather than a separate memory bug; the aggregate-parameter
+lead is not yet confirmed). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +554,38 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.29 evidence
+
+**Where the memory goes.** RSS sampled stage by stage (statm, resident pages)
+on the wider-rule compiler build: the SSA plan reaches ~1.5 GB, the whole
+procedure emit loop stays at ~2.5-2.8 GB, and `finish_module` enters at
+1.9 GB. Inside it the type-info emission takes it from 1.9 GB to 13.5 GB
+(`emit_type_info_blobs`); the map fixups and section copies add nothing.
+The direct build's whole peak is 0.96 GB, so the type-info emission normally
+costs a fraction of a GB: the SSA build is duplicating type-info blobs
+exponentially, which is what a failed memo lookup in the type-info table does
+(the recursive variant graph then expands the same type over and over). That
+makes the memory blow-up another symptom of the same miscompile - a
+miscompiled procedure in the type-info path - not a separate leak. It also
+means fixing the miscompile should bring memory back to normal, so no memory
+change beyond M8.28's per-procedure IR release is kept.
+
+**Aggregate-parameter lead.** A 32-byte struct parameter read through its
+fields (`use_all`, `use_field`) is correct under SSA in a small program, so
+the simple form is ruled out; the `ast_asm_register_group` shape (three
+aggregate Token parameters plus the context, field-only reads) is not yet
+reproduced in isolation.
+
+Evidence:
+
+- **Memory**: 13.5 GB resident after the type-info blobs (1.9 GB before), ~2.8 GB
+  at the end of the procedure loop; the build is OOM-killed at 14 GB.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite on the final tree; `src/ir` 32/32 with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
 
 ### M8.28 evidence
 
