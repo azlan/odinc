@@ -4606,11 +4606,72 @@ is_unnamed_param_ahead :: proc(p: ^Parser) -> bool #no_bounds_check {
 
 @(private)
 is_builtin_type_name_text :: proc(name: string) -> bool {
-	switch name {
-	case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "uint", "uintptr", "byte", "rune", "bool", "string", "cstring", "f32", "f64", "complex64", "complex128", "typeid", "any", "rawptr", "context", "Context":
-		return true
+	return builtin_type_name_flags(name) & 1 != 0
+}
+
+// Length- and first-byte-first classification of the builtin type names that
+// the parser treats specially. A flat string switch would compare every case
+// for a miss; this rejects almost all identifier texts after one length check.
+// Bit 0: basic named type, bit 1: Source_Code_Location, bit 2: never,
+// bit 3: map/bit_set.
+@(private)
+builtin_type_name_flags :: #force_inline proc(name: string) -> u8 #no_bounds_check {
+	switch len(name) {
+	case 2:
+		if name[0] == 'i' && name[1] == '8' { return 1 }
+		if name[0] == 'u' && name[1] == '8' { return 1 }
+	case 3:
+		switch name[0] {
+		case 'i':
+			if name == "int" || name == "i16" || name == "i32" || name == "i64" { return 1 }
+		case 'u':
+			if name == "u16" || name == "u32" || name == "u64" { return 1 }
+		case 'f':
+			if name == "f32" || name == "f64" { return 1 }
+		case 'a':
+			if name == "any" { return 1 }
+		case 'm':
+			if name == "map" { return 8 }
+		}
+	case 4:
+		switch name[0] {
+		case 'u':
+			if name == "uint" { return 1 }
+		case 'b':
+			if name == "byte" || name == "bool" { return 1 }
+		case 'r':
+			if name == "rune" { return 1 }
+		}
+	case 5:
+		if name == "never" { return 4 }
+	case 6:
+		switch name[0] {
+		case 's':
+			if name == "string" { return 1 }
+		case 't':
+			if name == "typeid" { return 1 }
+		case 'r':
+			if name == "rawptr" { return 1 }
+		}
+	case 7:
+		switch name[0] {
+		case 'u':
+			if name == "uintptr" { return 1 }
+		case 'c':
+			if name == "cstring" || name == "context" { return 1 }
+		case 'C':
+			if name == "Context" { return 1 }
+		case 'b':
+			if name == "bit_set" { return 8 }
+		}
+	case 9:
+		if name == "complex64" { return 1 }
+	case 10:
+		if name == "complex128" { return 1 }
+	case 20:
+		if name == "Source_Code_Location" { return 2 }
 	}
-	return false
+	return 0
 }
 
 @(private)
@@ -4618,13 +4679,13 @@ rewrite_type_ref_name :: proc(te: ^ast.Type_Expr, from_name, to_name: string) {
 	if te == nil {
 		return
 	}
-	if te.kind == .Named && te.pkg == "" && te.name == from_name {
+	if te.kind == .Named && te.pkg == "" && len(te.name) == len(from_name) && te.name == from_name {
 		te.name = to_name
 	}
-	if te.array_len_name == from_name {
+	if len(te.array_len_name) == len(from_name) && te.array_len_name == from_name {
 		te.array_len_name = to_name
 	}
-	if te.bitset_underlying == from_name {
+	if len(te.bitset_underlying) == len(from_name) && te.bitset_underlying == from_name {
 		te.bitset_underlying = to_name
 	}
 	rewrite_type_ref_name(te.elem, from_name, to_name)
@@ -4656,7 +4717,7 @@ rewrite_expr_ref_name :: proc(e: ^ast.Expr, from_name, to_name: string) {
 	if e == nil {
 		return
 	}
-	if (e.kind == .Ident || e.kind == .Call || e.kind == .Struct_Literal) && e.name == from_name {
+	if (e.kind == .Ident || e.kind == .Call || e.kind == .Struct_Literal) && len(e.name) == len(from_name) && e.name == from_name {
 		e.name = to_name
 	}
 	if e.left != nil { rewrite_expr_ref_name(e.left, from_name, to_name) }
@@ -4692,12 +4753,12 @@ rewrite_stmt_ref_name :: proc(stmt: ^ast.Stmt, from_name, to_name: string, shado
 	body_shadow_rn := shadowed
 	if stmt.kind == .For_Iter {
 		for n in stmt.names {
-			if n == from_name {
+			if len(n) == len(from_name) && n == from_name {
 				body_shadow_rn = true
 			}
 		}
 	}
-	if stmt.switch_var == from_name {
+	if len(stmt.switch_var) == len(from_name) && stmt.switch_var == from_name {
 		body_shadow_rn = true
 	}
 	rewrite_stmts_ref_name(stmt.body, from_name, to_name, body_shadow_rn)
@@ -4719,11 +4780,11 @@ rewrite_stmts_ref_name :: proc(stmts: []^ast.Stmt, from_name, to_name: string, s
 		}
 		rewrite_stmt_ref_name(bs, from_name, to_name, shadow)
 		if bs.kind == .Var_Decl {
-			if bs.name == from_name {
+			if len(bs.name) == len(from_name) && bs.name == from_name {
 				shadow = true
 			}
 			for n in bs.names {
-				if n == from_name {
+				if len(n) == len(from_name) && n == from_name {
 					shadow = true
 				}
 			}
@@ -4822,7 +4883,7 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			{
 				param_shadow_rn := false
 				for prm_rn in np.params {
-					if prm_rn.name == from_name {
+					if len(prm_rn.name) == len(from_name) && prm_rn.name == from_name {
 						param_shadow_rn = true
 					}
 				}
@@ -5877,7 +5938,7 @@ rewrite_expr_self_refs :: proc(e: ^ast.Expr, from_name, to_name: string) {
 	if e == nil {
 		return
 	}
-	if (e.kind == .Ident || e.kind == .Call) && e.name == from_name {
+	if (e.kind == .Ident || e.kind == .Call) && len(e.name) == len(from_name) && e.name == from_name {
 		e.name = to_name
 	}
 	rewrite_expr_self_refs(e.left, from_name, to_name)
@@ -5908,12 +5969,12 @@ rewrite_stmt_self_refs :: proc(stmt: ^ast.Stmt, from_name, to_name: string, shad
 	body_shadow := shadowed
 	if stmt.kind == .For_Iter {
 		for n in stmt.names {
-			if n == from_name {
+			if len(n) == len(from_name) && n == from_name {
 				body_shadow = true
 			}
 		}
 	}
-	if stmt.switch_var == from_name {
+	if len(stmt.switch_var) == len(from_name) && stmt.switch_var == from_name {
 		body_shadow = true
 	}
 	rewrite_stmts_self_refs(stmt.body, from_name, to_name, body_shadow)
@@ -5935,11 +5996,11 @@ rewrite_stmts_self_refs :: proc(stmts: []^ast.Stmt, from_name, to_name: string, 
 		}
 		rewrite_stmt_self_refs(bs, from_name, to_name, shadow)
 		if bs.kind == .Var_Decl {
-			if bs.name == from_name {
+			if len(bs.name) == len(from_name) && bs.name == from_name {
 				shadow = true
 			}
 			for n in bs.names {
-				if n == from_name {
+				if len(n) == len(from_name) && n == from_name {
 					shadow = true
 				}
 			}
@@ -8959,21 +9020,18 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 					paren_obvious_type = true
 				case .Ident:
 					tn_pt := text_of(file, p.tokens[p.at + 1])
-					switch tn_pt {
-					case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "uint", "uintptr", "byte", "rune", "bool", "string", "cstring", "f32", "f64", "complex64", "complex128", "typeid", "any", "rawptr", "context", "Context", "Source_Code_Location", "never", "map", "bit_set":
+					if builtin_type_name_flags(tn_pt) != 0 {
 						paren_obvious_type = true
-					case:
-						if len(tn_pt) > 0 && tn_pt[0] >= 'A' && tn_pt[0] <= 'Z' {
-							if p.type_names != nil && p.type_names[tn_pt] {
-								paren_obvious_type = true
-							} else if p.value_names == nil || !p.value_names[tn_pt] {
-								paren_obvious_type = true
-							}
-						} else if p.at + 3 < len(p.tokens) && p.tokens[p.at + 2].kind == .Dot && p.tokens[p.at + 3].kind == .Ident {
-							tn2_pt := text_of(file, p.tokens[p.at + 3])
-							if len(tn2_pt) > 0 && tn2_pt[0] >= 'A' && tn2_pt[0] <= 'Z' {
-								paren_obvious_type = true
-							}
+					} else if len(tn_pt) > 0 && tn_pt[0] >= 'A' && tn_pt[0] <= 'Z' {
+						if p.type_names != nil && p.type_names[tn_pt] {
+							paren_obvious_type = true
+						} else if p.value_names == nil || !p.value_names[tn_pt] {
+							paren_obvious_type = true
+						}
+					} else if p.at + 3 < len(p.tokens) && p.tokens[p.at + 2].kind == .Dot && p.tokens[p.at + 3].kind == .Ident {
+						tn2_pt := text_of(file, p.tokens[p.at + 3])
+						if len(tn2_pt) > 0 && tn2_pt[0] >= 'A' && tn2_pt[0] <= 'Z' {
+							paren_obvious_type = true
 						}
 					}
 				}
@@ -9021,16 +9079,13 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 					obvious_type = true
 				case .Ident:
 					type_name := text_of(file, p.tokens[p.at + 1])
-					switch type_name {
-					case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "uint", "uintptr", "byte", "rune", "bool", "string", "cstring", "f32", "f64", "complex64", "complex128", "typeid", "any", "rawptr", "context", "Context", "Source_Code_Location", "never":
+					if builtin_type_name_flags(type_name) & 7 != 0 {
 						obvious_type = true
-					case:
-						if len(type_name) > 0 && type_name[0] >= 'A' && type_name[0] <= 'Z' {
-							if p.type_names != nil && p.type_names[type_name] {
-								obvious_type = true
-							} else if p.value_names == nil || !p.value_names[type_name] {
-								obvious_type = true
-							}
+					} else if len(type_name) > 0 && type_name[0] >= 'A' && type_name[0] <= 'Z' {
+						if p.type_names != nil && p.type_names[type_name] {
+							obvious_type = true
+						} else if p.value_names == nil || !p.value_names[type_name] {
+							obvious_type = true
 						}
 					}
 				}
