@@ -444,6 +444,90 @@ ODIN_EOF
 	pass=$((pass + 1))
 }
 
+# f16 across the C ABI: scalar and aggregate parameters/results, stack-passed
+# arguments and an exported Odin f16 callback. The C bodies only pass values
+# through (no _Float16 arithmetic), so no compiler-rt helpers are needed.
+f16_c_abi() {
+	local name="f16_c_abi"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+typedef _Float16 h16;
+struct pair16 { h16 a; h16 b; };
+struct trio { h16 a; float b; h16 c; };
+
+h16 c_id_half(h16 h) { return h; }
+struct pair16 c_id_pair(struct pair16 p) { return p; }
+struct trio c_id_trio(struct trio t) { return t; }
+struct q64 { h16 x, y, z, w; };
+struct q64 c_id_q64(struct q64 q) { return q; }
+h16 c_arg9(h16 a, h16 b, h16 c, h16 d, h16 e, h16 f, h16 g, h16 h, h16 i) { return i; }
+extern h16 o_twice(h16 h);
+h16 c_call_back(h16 h) { return o_twice(h); }
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+Pair16 :: struct { a: f16, b: f16 }
+Trio :: struct { a: f16, b: f32, c: f16 }
+
+foreign import cobj "$name.o"
+
+foreign cobj {
+	c_id_half :: proc(h: f16) -> f16 ---
+	c_id_pair :: proc(p: Pair16) -> Pair16 ---
+	c_id_trio :: proc(t: Trio) -> Trio ---
+	c_id_q64 :: proc(q: quaternion64) -> quaternion64 ---
+	c_arg9 :: proc(a, b, c, d, e, f, g, h, i: f16) -> f16 ---
+	c_call_back :: proc(h: f16) -> f16 ---
+}
+
+@(export)
+o_twice :: proc "c" (h: f16) -> f16 {
+	return h * 2
+}
+
+main :: proc() -> int {
+	if c_id_half(1.5) != 1.5 { return 1 }
+	p := Pair16{a = 1.0, b = 2.0}
+	q := c_id_pair(p)
+	if q.a != 1.0 || q.b != 2.0 { return 2 }
+	t := Trio{a = 1.0, b = 2.0, c = 3.0}
+	u := c_id_trio(t)
+	if u.a != 1.0 || u.b != 2.0 || u.c != 3.0 { return 3 }
+	if c_arg9(1, 2, 3, 4, 5, 6, 7, 8, 9) != 9.0 { return 4 }
+	if c_call_back(2.5) != 5.0 { return 5 }
+	q64_arr := [4]f16{1.0, 2.0, 3.0, 4.0}
+	q64 := transmute(quaternion64)q64_arr
+	if c_id_q64(q64) != q64 { return 6 }
+	return 0
+}
+ODIN_EOF
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (f16 scalar/aggregate ABI and exported callback)"
+	pass=$((pass + 1))
+}
+
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
 
 # Optional LLVM backend: build through -backend:llvm when clang is available.
@@ -2000,6 +2084,7 @@ static_build_without_tools
 dynamic_build_without_tools
 export_c_callback
 export_c_data
+f16_c_abi
 build_and_run string_len_local 5 'package main
 main :: proc() -> int { s := "hello"; return len(s) }'
 
@@ -2550,6 +2635,60 @@ main :: proc() -> int {
 	if sin(0.0) != 0.0 { return 1 }
 	if pow(2.0, 10.0) != 1024.0 { return 2 }
 	return 53
+}'
+
+build_and_run f16_scalar_ops 42 'package main
+main :: proc() -> int {
+	a: f16 = 6.0
+	b: f16 = 4.0
+	if a + b != 10.0 { return 1 }
+	if a - b != 2.0 { return 2 }
+	if a * b != 24.0 { return 3 }
+	if a / b != 1.5 { return 4 }
+	if -a != -6.0 { return 5 }
+	if a > b { } else { return 6 }
+	if b < a { } else { return 7 }
+	if a == b { return 8 }
+	if a != b { } else { return 9 }
+	if f32(a) != 6.0 { return 10 }
+	if f64(a) != 6.0 { return 11 }
+	if f16(f32(1.5)) != 1.5 { return 12 }
+	if i32(f16(3.0)) != 3 { return 13 }
+	if f16(i32(4)) != 4.0 { return 14 }
+	return 42
+}'
+
+build_and_run f16_values_and_procs 43 'package main
+S :: struct { x: f16, y: f32, z: f16 }
+double :: proc(x: f16) -> f16 { return x * 2 }
+mix :: proc(a: f16, b: f32) -> f64 { return f64(a) + f64(b) }
+g: f16 = 2.5
+h: [2]f16
+main :: proc() -> int {
+	s := S{x = 1.5, y = 2.5, z = 3.5}
+	if s.x + s.z != 5.0 { return 1 }
+	s.x = 2.0
+	t := s
+	if t.z != 3.5 { return 2 }
+	a: [4]f16
+	for i in 0 ..< 4 { a[i] = f16(i) + 0.5 }
+	sum: f16 = 0
+	for v in a { sum += v }
+	if sum != 8.0 { return 3 }
+	sl := a[1:3]
+	if sl[0] != 1.5 || sl[1] != 2.5 { return 4 }
+	if double(2.5) != 5.0 { return 5 }
+	if mix(0.5, 0.25) != 0.75 { return 6 }
+	if g != 2.5 { return 7 }
+	g = 7.5
+	if g != 7.5 { return 8 }
+	h[1] = 1.25
+	if h[1] != 1.25 { return 9 }
+	v := #simd[4]f16{1.0, 2.0, 3.0, 4.0}
+	w := #simd[4]f16{0.5, 0.5, 0.5, 0.5}
+	u := v + w
+	if u[0] != 1.5 || u[3] != 4.5 { return 10 }
+	return 43
 }'
 
 expect_reject float_mixed_widths "matching float operands" 'package main
