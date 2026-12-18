@@ -5870,20 +5870,24 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 		// (e.g. `Subsampling :: image.JPEG_Subsampling`).
 		enum_id_fb2: types.ID = types.INVALID
 		if e.left != nil && e.left.kind == .Ident && env.tt != nil {
-			enum_id_fb2 = types.find_named(env.tt, e.left.name)
-			if enum_id_fb2 == types.INVALID && env.tt.aliases != nil {
+			named_fb2 := types.find_named(env.tt, e.left.name)
+			if named_fb2 == types.INVALID && env.tt.aliases != nil {
 				if aid_fb2, aok_fb2 := env.tt.aliases[e.left.name]; aok_fb2 {
-					cand_fb2 := types.ID(aid_fb2)
-					for types.is_distinct(env.tt, cand_fb2) {
-						cand_fb2 = types.elem_of(env.tt, cand_fb2)
-					}
-					if types.is_enum(env.tt, cand_fb2) {
-						enum_id_fb2 = cand_fb2
-					}
+					named_fb2 = types.ID(aid_fb2)
 				}
 			}
-			if enum_id_fb2 != types.INVALID && !types.is_enum(env.tt, enum_id_fb2) {
-				enum_id_fb2 = types.INVALID
+			if named_fb2 != types.INVALID {
+				if types.is_enum(env.tt, named_fb2) {
+					enum_id_fb2 = named_fb2
+				} else if types.kind_of(env.tt, named_fb2) == .Bit_Set {
+					// `Bit_Set_Type.Member` selects a member of the element
+					// enum; like the official compiler, the result has the
+					// element enum's type (not the bit_set type).
+					enum_id_fb2 = types.bitset_elem(env.tt, named_fb2)
+					if !types.is_enum(env.tt, enum_id_fb2) {
+						enum_id_fb2 = types.INVALID
+					}
+				}
 			}
 		}
 		if e.left != nil && e.left.kind == .Ident && env.tt != nil && env.tt.enum_member_values != nil {
