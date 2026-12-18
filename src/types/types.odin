@@ -1260,13 +1260,49 @@ is_bit_set :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Bit_Set
 }
 
+// Decimal i64 into buf at off, returning the new offset. Used for type-table
+// keys, where fmt's runtime format parsing dominates the cost.
+@(private)
+key_write_i64 :: proc(buf: []u8, off_in: int, v: i64) -> int {
+	off := off_in
+	uv := u64(v)
+	if v < 0 {
+		buf[off] = '-'
+		off += 1
+		uv = u64(-(v + 1)) + 1
+	}
+	digits := 1
+	n := uv
+	for n >= 10 {
+		n /= 10
+		digits += 1
+	}
+	i := off + digits
+	for _ in 0 ..< digits {
+		i -= 1
+		buf[i] = u8('0' + uv % 10)
+		uv /= 10
+	}
+	return off + digits
+}
+
 add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i64 = 0, has_upper := false, underlying: ID = INVALID) -> ID {
 	if t.bit_set_ids == nil {
 		t.bit_set_ids = make(map[string]ID)
 	}
 	upper := upper_in if has_upper else lower + i64(nbits) - 1
-	bkey := fmt.aprintf("%d/%d/%d/%d/%d", elem, nbits, lower, upper, underlying)
-	defer delete(bkey)
+	kbuf: [128]u8
+	koff := 0
+	koff = key_write_i64(kbuf[:], koff, i64(elem))
+	kbuf[koff] = '/'; koff += 1
+	koff = key_write_i64(kbuf[:], koff, i64(nbits))
+	kbuf[koff] = '/'; koff += 1
+	koff = key_write_i64(kbuf[:], koff, lower)
+	kbuf[koff] = '/'; koff += 1
+	koff = key_write_i64(kbuf[:], koff, upper)
+	kbuf[koff] = '/'; koff += 1
+	koff = key_write_i64(kbuf[:], koff, i64(underlying))
+	bkey := string(kbuf[:koff])
 	if id, ok := t.bit_set_ids[bkey]; ok {
 		return id
 	}
@@ -1300,7 +1336,11 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i
 		name = "bit_set",
 	})
 	id := ID(len(t.infos) - 1)
-	t.bit_set_ids[bkey] = id
+	// The key must outlive the table: it is stored by header, not cloned by
+	// the map, and the stack buffer above dies with the call.
+	kclone := make([]u8, len(bkey))
+	copy(kclone, bkey)
+	t.bit_set_ids[string(kclone)] = id
 	return id
 }
 
@@ -1866,6 +1906,22 @@ lookup_int_subst :: #force_inline proc(t: ^Table, name: string) -> (int, bool) #
 		}
 	}
 	return 0, false
+}
+
+// Probes the '$'-prefixed form of a substitution name using the caller's
+// scratch buffer, falling back to the heap only for names that do not fit.
+lookup_dollar_int :: proc(t: ^Table, name: string, scratch: []u8) -> (int, bool) {
+	if 1 + len(name) <= len(scratch) {
+		scratch[0] = '$'
+		copy(scratch[1:], name)
+		return lookup_int_subst(t, string(scratch[:1 + len(name)]))
+	}
+	buf := make([]u8, 1 + len(name))
+	buf[0] = '$'
+	copy(buf[1:], name)
+	v, ok := lookup_int_subst(t, string(buf))
+	delete(buf)
+	return v, ok
 }
 
 // Position of the last entry named `name`, or -1. The index map is only a

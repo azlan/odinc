@@ -11509,14 +11509,10 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 				if lv_al, lv_ok_al := tt.const_array_lens[arg_al.name]; lv_ok_al {
 					return lv_al, true
 				}
-				dbuf2_al := make([]u8, 1 + len(arg_al.name))
-				dbuf2_al[0] = '$'
-				copy(dbuf2_al[1:], arg_al.name)
-				if lv2_al, lv2_ok_al := tt.const_array_lens[string(dbuf2_al)]; lv2_ok_al {
-					delete(dbuf2_al)
+				dbuf2_al: [64]u8
+				if lv2_al, lv2_ok_al := types.lookup_dollar_int(tt, arg_al.name, dbuf2_al[:]); lv2_ok_al {
 					return lv2_al, true
 				}
-				delete(dbuf2_al)
 				if suffix_al, suffix_ok_al := const_lookup_suffix(arg_al.name); suffix_ok_al {
 					if lv3_al, lv3_ok_al := tt.const_array_lens[suffix_al]; lv3_ok_al {
 						return lv3_al, true
@@ -11926,14 +11922,11 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool {
 					alen_al = v_al
 					aok_al = true
 				} else {
-					dbuf_al := make([]u8, 1 + len(cd_al.expr.name))
-					dbuf_al[0] = '$'
-					copy(dbuf_al[1:], cd_al.expr.name)
-					if v2_al, vok2_al := tt.const_array_lens[string(dbuf_al)]; vok2_al {
+					dbuf_al: [64]u8
+					if v2_al, vok2_al := types.lookup_dollar_int(tt, cd_al.expr.name, dbuf_al[:]); vok2_al {
 						alen_al = v2_al
 						aok_al = true
 					}
-					delete(dbuf_al)
 				}
 			}
 			if aok_al {
