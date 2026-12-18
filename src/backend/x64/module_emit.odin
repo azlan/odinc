@@ -5,6 +5,7 @@ import checked "../../checked"
 import types "../../types"
 import elf "../../object/elf"
 import ir "../../ir"
+import "core:os"
 
 // Direct x86-64 code generation for checked procedures. There is no MIR or SSA:
 // checked nodes emit instructions immediately. Expression temporaries and call
@@ -19909,6 +19910,11 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			}
 		} else {
 			emit_one_proc(m, offsets, i)
+		}
+		if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+			// Every emitted procedure, direct ones included: crash addresses
+			// map exactly with base = ELF entry.
+			fmt.eprintfln("emit: %s @%d", program.procs[i].name, offsets[i])
 		}
 	}
 	if capture != nil {

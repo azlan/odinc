@@ -1,8 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.50 complete (ast_field_value's call to new_node realizes its layout
-exactly - RDI=context, RSI=f, RDX=kind, RCX=begin - so the bad context arrives
-from above; no fix yet). Opt-in via
+Status: M8.51 complete (every emitted procedure is now logged with its offset,
+but the text base is still unresolved - the ELF entry does not line up with
+module offset 0 - so exact attribution needs the linker's text start printed
+too; no fix yet). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -553,6 +554,26 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.51 evidence
+
+- `emit: NAME @offset` is now logged for **every** emitted procedure (direct
+  ones too, under `ODINC_SSA_DEBUG`), so the procedure list is complete.
+- The base is still not settled: mapping module offsets onto the binary with
+  `base = ELF entry` (0x4011e0) puts `new_node`'s start in the middle of a
+  block-copy sequence (the next function prologue is 48 bytes later), and
+  `main`'s offset likewise lands mid-function. So the emitted code offsets
+  are not `vaddr - entry`; the text section's start must be printed by the
+  linker/emit to convert offsets to addresses exactly.
+- The earlier frame readings (caller `ast_field_value`, faulting `new_node`)
+  were derived with that unverified base and must be treated as provisional
+  until the base is known.
+- Not fixed.
+
+**State kept**: the per-procedure emit map, the layout dump, the
+slot-definite-assignment verifier, the segment dump, the tooling, the bool
+cast fixes, the call-graph debug dump, the narrow call-graph rule and
+`ODINC_PARSE_WORKERS`.
 
 ### M8.50 evidence
 
