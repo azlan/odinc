@@ -138,6 +138,9 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		delete(calls)
 	}
 	for i in 0 ..< n {
+		if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+			fmt.eprintfln("ssa plan: %s", m.program.procs[i].name)
+		}
 		fn, lowered, lower_reason := ssa_function(m, i)
 		if !lowered {
 			if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
