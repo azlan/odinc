@@ -30193,11 +30193,11 @@ ast_reach_mark_prefixed :: proc(r: ^Ast_Reach, suffix: string) {
 }
 
 @(private)
-ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) #no_bounds_check {
+ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string, bloom_ok := false) #no_bounds_check {
 	if len(name) < 1 {
 		return
 	}
-	if len(name) <= 5 || name[0] != '_' || name[1] != '_' {
+	if !bloom_ok && (len(name) <= 5 || name[0] != '_' || name[1] != '_') {
 		if !ast_reach_plain_maybe(r, name) {
 			return
 		}
@@ -30269,7 +30269,9 @@ ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 	case .Ident:
 		name := e.name
 		if len(name) >= 1 {
-			if is_builtin_name(name) || (len(name) > 5 && name[0] == '_' && name[1] == '_' && name[2] == 'p') || ast_reach_plain_maybe(r, name) {
+			if ast_reach_plain_maybe(r, name) {
+				ast_reach_mark_name(r, name, true)
+			} else if is_builtin_name(name) || (len(name) > 5 && name[0] == '_' && name[1] == '_' && name[2] == 'p') {
 				ast_reach_mark_name(r, name)
 			}
 		}
@@ -30279,7 +30281,9 @@ ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 	case .Call:
 		name := e.name
 		if len(name) >= 1 {
-			if is_builtin_name(name) || (len(name) > 5 && name[0] == '_' && name[1] == '_' && name[2] == 'p') || ast_reach_plain_maybe(r, name) {
+			if ast_reach_plain_maybe(r, name) {
+				ast_reach_mark_name(r, name, true)
+			} else if is_builtin_name(name) || (len(name) > 5 && name[0] == '_' && name[1] == '_' && name[2] == 'p') {
 				ast_reach_mark_name(r, name)
 			}
 		}
