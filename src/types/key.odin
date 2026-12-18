@@ -57,6 +57,25 @@ is_generated_type_name :: proc(name: string) -> bool {
 	       strings.has_prefix(name, "anon_enum_")
 }
 
+// is_alias_name reports a registered name for a type whose identity is fully
+// structural (a SIMD/proc/bit_set/array/... alias, not a distinct, enum, struct
+// or union). Odin type declarations without 'distinct' are aliases: two
+// spellings of the same type are the same type, so the name is not a nominal
+// anchor. Keying it nominally would make identity depend on which alias the
+// table registered first (or on whether it was registered at all).
+@(private)
+is_alias_name :: proc(t: ^Table, id: ID, name: string) -> bool {
+	info := info_of(t, id)
+	if info.is_enum || info.is_distinct {
+		return false
+	}
+	#partial switch info.kind {
+	case .Struct, .Union:
+		return false
+	}
+	return true
+}
+
 @(private)
 memo_nominal :: #force_inline proc(t: ^Table, memo: ^Key_Memo) -> []string {
 	if !memo.nominal_ready {
@@ -67,7 +86,7 @@ memo_nominal :: #force_inline proc(t: ^Table, memo: ^Key_Memo) -> []string {
 		// types registered without a name.
 		if t.named_ids != nil {
 			for name, id in t.named_ids {
-				if id < 0 || int(id) >= len(names) || is_generated_type_name(name) {
+				if id < 0 || int(id) >= len(names) || is_generated_type_name(name) || is_alias_name(t, id, name) {
 					continue
 				}
 				if names[id] == "" || name < names[id] {
@@ -77,7 +96,7 @@ memo_nominal :: #force_inline proc(t: ^Table, memo: ^Key_Memo) -> []string {
 		}
 		if t.aliases != nil {
 			for name, id in t.aliases {
-				if id < 0 || int(id) >= len(names) || is_generated_type_name(name) {
+				if id < 0 || int(id) >= len(names) || is_generated_type_name(name) || is_alias_name(t, id, name) {
 					continue
 				}
 				if names[id] == "" {
