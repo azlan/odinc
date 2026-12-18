@@ -91,9 +91,11 @@ imports = []
 import_re = re.compile(r'^\s*(?:@\([^\n]*\)\s*)?import\s+.*$', re.M)
 def _apply_renames(txt, rm):
     out = []
-    pat = re.compile('|'.join(re.escape(k) for k in sorted(rm, key=len, reverse=True)))
+    # Whole-identifier matches only: a bare substring rename would also rewrite
+    # e.g. the `str` inside `string` or inside `big.destr(...)`.
+    pat = re.compile(r'(?<![A-Za-z0-9_])(' + '|'.join(re.escape(k) for k in sorted(rm, key=len, reverse=True)) + r')(?![A-Za-z0-9_])')
     def sub(m):
-        return rm[m.group(0)]
+        return rm[m.group(1)]
     return pat.sub(sub, txt)
 bodies=[]
 test_procs=[]
