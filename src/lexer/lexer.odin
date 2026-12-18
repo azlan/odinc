@@ -331,7 +331,7 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 			}
 			// A following dot may make this a float (1.5) or a range (1..2):
 			// leave those to scan_number's lookahead.
-			if nd <= 18 && (p >= text_len || (!is_ident_continue(text[p]) && text[p] != '.')) {
+			if nd <= 19 && (p >= text_len || (!is_ident_continue(text[p]) && text[p] != '.')) {
 				tok.kind = .Int_Lit
 				tok.pos = u32(l.pos)
 				tok.end = u32(p)
@@ -1340,15 +1340,15 @@ scan_int :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	// digits) lives in its own proc so this path keeps a small frame.
 	p := start
 	base := u64(10)
-	max_digits := 18
+	max_digits := 19
 	if text[p] == '0' && p + 1 < n {
 		switch text[p + 1] {
 		case 'x', 'X':
-			base, max_digits, p = 16, 15, p + 2
+			base, max_digits, p = 16, 16, p + 2
 		case 'o', 'O':
-			base, max_digits, p = 8, 20, p + 2
+			base, max_digits, p = 8, 21, p + 2
 		case 'b', 'B':
-			base, max_digits, p = 2, 62, p + 2
+			base, max_digits, p = 2, 64, p + 2
 		}
 	}
 	v := u64(0)
