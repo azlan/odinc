@@ -377,6 +377,14 @@ tree is read-only there); it is covered by the e2e dependency-edit test and by
 the key construction in section 3 (the imported graph fingerprint is an input
 of the key).
 
+`tools/incr_diff.py` is the same differential for the default configuration
+(`DIFF_MODE=default|store|nocache`, e1/e2/b1/e3/b2: each replayed build is
+compared byte for byte with an independent full build of the *same* source).
+The same-source reference matters: a trailing comment can change a program's
+output (synthesized names and data can depend on source content), so e2 must
+not be compared with b2. Latest result on this machine: 53/53 agree in the
+default mode (931 s) and with `ODINC_NO_CACHE=1` (959 s), 0 divergences.
+
 e2e: the full suite with `ODINC_EMIT_REPLAY=1` forced on: 706/707, only the
 load-flaky bst 150 ms check gate failing (243 ms at load average 5.4); with the
 shipped default (on): 707/708, again only the bst gate (255 ms at load average
