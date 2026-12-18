@@ -866,11 +866,13 @@ test_lower_unsupported_cleanly :: proc(t: ^testing.T) {
 		needle: string,
 	}{
 		{
-			"set_literal",
+			"map_membership",
 			`package main
 main :: proc() -> int {
-	s: bit_set[0 ..< 8]
-	s = {1}
+	m: map[int]int
+	if 1 in m {
+		return 1
+	}
 	return 0
 }`,
 			"unsupported",
@@ -1819,6 +1821,11 @@ main :: proc() -> int {
 		// raw_data.
 		"bit_set_abs_raw_data",
 		`package main
+Color :: enum { Red, Green, Blue, Yellow }
+S :: bit_set[Color]
+has :: #force_no_inline proc(s: S, c: Color) -> bool {
+	return c in s
+}
 Big :: enum {
 	V0,
 	V1,
@@ -1893,14 +1900,20 @@ Big :: enum {
 }
 BS :: bit_set[Big]
 check :: #force_no_inline proc(s: BS) -> int {
-	if .V3 in s { return 1 }
-	if .V7 in s { return 2 }
-	if .V69 in s { return 3 }
-	return 0
+	n := 0
+	if .V3 in s { n += 1 }
+	if .V7 in s { n += 2 }
+	if .V69 in s { n += 4 }
+	return n
 }
 main :: proc() -> int {
+	s := S{.Red, .Blue}
+	if !has(s, .Red) { return 1 }
+	if has(s, .Green) { return 2 }
+	if .Yellow in s { return 3 }
+	if !(.Blue in s) { return 4 }
 	big := BS{.V3, .V7, .V69}
-	if check(big) != 3 { return 6 }
+	if check(big) != 7 { return 6 }
 	if .V7 not_in big { return 7 }
 	if .V2 in big { return 8 }
 	a := abs(-5)

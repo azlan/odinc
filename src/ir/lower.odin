@@ -2147,18 +2147,26 @@ lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
 		return INVALID_VALUE
 	}
-	// Only the two-word form is supported: a one-word bit set cannot be
-	// reinterpreted as an integer in the IR (arithmetic on bit-set values is
-	// outside the SSA subset), while pair words are plain u64 values.
-	if size != 16 {
+	word: Value_ID
+	if size == 16 {
+		lo := pair_lo(&l.b, types.U64, set)
+		hi := pair_hi(&l.b, types.U64, set)
+		is_hi := icmp(&l.b, .Uge, types.BOOL, idx, const_int(&l.b, types.INT, 64))
+		word = select_value(&l.b, types.U64, is_hi, hi, lo)
+		idx = binary(&l.b, .And, types.INT, idx, const_int(&l.b, types.INT, 63))
+	} else if size <= 8 {
+		// A small set is an integer word: reinterpret it (selection emits a
+		// move plus a normalize to the storage width).
+		storage := bit_set_storage_type(size)
+		if fn_operand_type(l, set) == storage {
+			word = set
+		} else {
+			word = convert(&l.b, .Bitcast, storage, set)
+		}
+	} else {
 		lower_failf(l, "membership test of %d-byte bit set", size)
 		return INVALID_VALUE
 	}
-	lo := pair_lo(&l.b, types.U64, set)
-	hi := pair_hi(&l.b, types.U64, set)
-	is_hi := icmp(&l.b, .Uge, types.BOOL, idx, const_int(&l.b, types.INT, 64))
-	word := select_value(&l.b, types.U64, is_hi, hi, lo)
-	idx = binary(&l.b, .And, types.INT, idx, const_int(&l.b, types.INT, 63))
 	one := const_int(&l.b, types.U64, 1)
 	mask := binary(&l.b, .Shl, types.U64, one, idx)
 	bit := binary(&l.b, .And, types.U64, word, mask)
@@ -2176,9 +2184,25 @@ lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 	}
 	size := types.size_of(l.tt, base)
+	if size <= 8 {
+		acc := const_int(&l.b, types.U64, 0)
+		for arg in e.args {
+			idx := lower_bit_set_index(l, arg, e.type)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			mask := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), idx)
+			acc = binary(&l.b, .Or, types.U64, acc, mask)
+		}
+		// The value is the set's storage integer (a store then writes exactly
+		// the set's bytes); `in` reinterprets it back.
+		storage := bit_set_storage_type(size)
+		if storage != types.U64 {
+			return convert(&l.b, .Trunc, storage, acc)
+		}
+		return acc
+	}
 	if size != 16 {
-		// One-word sets cannot be reinterpreted as integers in the IR; the
-		// two-word form works through plain u64 pair words.
 		lower_failf(l, "unsupported set literal (%d-byte bit set)", size)
 		return INVALID_VALUE
 	}
@@ -2656,6 +2680,23 @@ lower_short_circuit :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		result = phi(&l.b, e.type, []Value_ID{true_v, right}, []Block_ID{true_bb, rhs_end})
 	}
 	return result
+}
+
+// bit_set_storage_type is the integer type that exactly covers a bit set of
+// `size` bytes (a bit set is stored as the smallest unsigned integer that
+// fits).
+@(private)
+bit_set_storage_type :: proc(size: int) -> types.ID {
+	if size <= 1 {
+		return types.U8
+	}
+	if size <= 2 {
+		return types.U16
+	}
+	if size <= 4 {
+		return types.U32
+	}
+	return types.U64
 }
 
 @(private)

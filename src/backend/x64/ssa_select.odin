@@ -577,6 +577,21 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			}
 			return
 		}
+		src_type := s.fn.values[int(args[0])].type
+		if (sel_kind(s, src_type) == .Bit_Set || sel_kind(s, inst.type) == .Bit_Set) &&
+		   types.size_of(s.tt, src_type) == types.size_of(s.tt, inst.type) {
+			// A bit set is an integer word in a register: reinterpreting it
+			// as an integer of the same size (and back) is a move plus a
+			// normalize to the storage width (a no-op for the integer side).
+			v := sel_vreg(s, inst.result)
+			a := sel_vreg(s, args[0])
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg(a)})
+			m_emit(s.mir, M_Instr{op = .Normalize, type = inst.type, dst = m_vreg(v), a = m_vreg(v)})
+			return
+		}
 		if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
 			sel_fail(s, "unsupported bitcast")
 			return
@@ -586,7 +601,6 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if s.failed {
 			return
 		}
-		src_type := s.fn.values[int(args[0])].type
 		src_cls, _ := sel_class(s, src_type)
 		dst_cls, _ := sel_class(s, inst.type)
 		op := M_Op.Mov
