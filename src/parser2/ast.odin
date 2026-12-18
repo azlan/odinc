@@ -201,6 +201,9 @@ File :: struct {
 	node_chunks:  [dynamic][]Node,
 	node_cur:     []Node,
 	node_idx:     int,
+	// Chunk size doubles per chunk up to a cap: small files waste little of
+	// the zeroed chunk, large files take few mmap-sized allocations.
+	node_chunk_size: int,
 	list_arrays:  [dynamic][]^Node,
 	// Deferred procedure bodies, in source order (see lazy.odin). A body node
 	// with is_deferred has its index here.
@@ -212,7 +215,12 @@ File :: struct {
 
 alloc_node :: proc(f: ^File) -> ^Node #no_bounds_check {
 	if f.node_idx >= len(f.node_cur) {
-		chunk := make([]Node, 256)
+		size := f.node_chunk_size
+		if size == 0 {
+			size = 256
+		}
+		chunk := make([]Node, size)
+		f.node_chunk_size = min(size * 2, 4096)
 		f.node_cur = chunk
 		f.node_idx = 0
 		append(&f.node_chunks, chunk)
