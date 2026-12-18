@@ -685,6 +685,24 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 				linker.resolve_destroy(&res)
 			}
 		}
+		{
+			// libc is always a DT_NEEDED entry, so symbols introduced by
+			// archive members (malloc, qsort, __assert_fail, ...) must be
+			// resolvable against it even when the program never imports it.
+			has_libc := false
+			for l in libraries {
+				if l.name == "libc.so.6" { has_libc = true }
+			}
+			if !has_libc {
+				res, _ := linker.resolve_foreign_lib_spec("system:c", "")
+				if res.kind == .Shared && res.shared_path != "" {
+					append(&libraries, linker.Library_Input{name = res.shared_name, path = res.shared_path})
+					res.shared_name = ""
+					res.shared_path = ""
+				}
+				linker.resolve_destroy(&res)
+			}
+		}
 
 		t_link0 := time.tick_now()
 		dynamic_image, link_diags, dynamic_err := linker.link_dynamic(linker.Dynamic_Image{
