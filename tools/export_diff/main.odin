@@ -134,7 +134,13 @@ same_const_value :: proc(a: ^checked.Program, av: types.Interface_Const_Value, b
 run_case :: proc(c: Case) -> bool {
 	text := strings.concatenate({"package main\n\nimport \"", c.pkg, "\"\n\nmain :: proc() -> int {\n\t", c.body, "\n}\n"})
 	defer delete(text)
-	dir := fmt.aprintf("/tmp/opencode/export_diff_%d", os.get_pid())
+	tmp_root, tmp_err := os.temp_directory(context.allocator)
+	if tmp_err != nil {
+		fmt.eprintln("export_diff: FAIL cannot locate the temporary directory")
+		return false
+	}
+	defer delete(tmp_root)
+	dir := fmt.aprintf("%s/export_diff_%d", tmp_root, os.get_pid())
 	defer delete(dir)
 	os.make_directory_all(dir)
 	path := strings.concatenate({dir, "/main.odin"})
