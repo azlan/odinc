@@ -271,6 +271,65 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 			e.int_value = v
 			return
 		}
+		// Verbatim string/char fast paths: these copy exactly what
+		// parser.lower_decode_string would produce for a raw string, a
+		// triple-quoted string without newlines/escapes, a quoted string
+		// without escapes, or a single-byte char, skipping both the
+		// production-lexer re-scan (literal_token) and the decoder scan.
+		// Anything else (escapes, deindenting triples, multi-byte runes,
+		// malformed text) falls through to the full path below, which
+		// also owns diagnostics for malformed literals. The allocated
+		// copy has the same ownership as a decoded buffer: the
+		// expression owns it and destroy_expr frees it for root exprs.
+		if len(text) >= 2 {
+			q := text[0]
+			if q == '`' || q == '"' {
+				is_triple := len(text) >= 6 && text[1] == q && text[2] == q
+				if is_triple {
+					if text[len(text) - 1] == q && text[len(text) - 2] == q && text[len(text) - 3] == q {
+						body := text[3:len(text) - 3]
+						verbatim := true
+						#no_bounds_check for i in 0 ..< len(body) {
+							c := body[i]
+							if c == '\n' || (q == '"' && c == '\\') {
+								verbatim = false
+								break
+							}
+						}
+						if verbatim {
+							e.kind = .String_Literal
+							bytes := make([]u8, len(body))
+							copy(bytes, body)
+							e.string_bytes = bytes
+							return
+						}
+					}
+				} else if text[len(text) - 1] == q {
+					body := text[1:len(text) - 1]
+					verbatim := true
+					if q == '"' {
+						#no_bounds_check for i in 0 ..< len(body) {
+							c := body[i]
+							if c == '\\' || c == '\n' || c == '"' {
+								verbatim = false
+								break
+							}
+						}
+					}
+					if verbatim {
+						e.kind = .String_Literal
+						bytes := make([]u8, len(body))
+						copy(bytes, body)
+						e.string_bytes = bytes
+						return
+					}
+				}
+			} else if q == '\'' && len(text) == 3 && text[2] == '\'' && text[1] != '\\' && text[1] != '\'' && text[1] < 0x80 {
+				e.kind = .Char_Literal
+				e.int_value = u64(text[1])
+				return
+			}
+		}
 	}
 	tok, ok := literal_token(l, int(n.begin))
 	if !ok {
