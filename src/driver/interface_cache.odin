@@ -480,6 +480,9 @@ interface_manifest_write :: proc(dir: string, compiler_fp: packages.Fingerprint,
 	os.make_directory_all(sub)
 	path := interface_manifest_path(dir, lp.path)
 	defer delete(path)
+	if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+		fmt.eprintfln("iface manifest write: %q -> %s", lp.path, path)
+	}
 	tmp := fmt.aprintf("%s.tmp.%d", path, os.get_pid())
 	defer delete(tmp)
 	if err := os.write_entire_file(tmp, w[:], os.Permissions_Read_All + {.Write_User}); err != nil {
@@ -497,11 +500,20 @@ interface_manifest_write :: proc(dir: string, compiler_fp: packages.Fingerprint,
 // directory; a mismatch (added/removed file) invalidates the entry.
 @(private)
 interface_manifest_load :: proc(p: ^Interface_Pruner, index: int, package_path: string, files: []string) -> (^Interface_Manifest, bool) {
+	dbg := false
+	if v, ok := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); ok && v != "" && v != "0" {
+		dbg = true
+	}
 	path := interface_manifest_path(p.dir, package_path)
 	defer delete(path)
 	buf, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
 		return nil, false
+	}
+	fail :: proc(dbg: bool, package_path, why: string) {
+		if dbg {
+			fmt.eprintfln("iface prune: reject %s: %s", package_path, why)
+		}
 	}
 	m := new(Interface_Manifest)
 	m.buf = buf
@@ -514,12 +526,15 @@ interface_manifest_load :: proc(p: ^Interface_Pruner, index: int, package_path: 
 	}
 	if mr_u32(&r) != IFACE_MANIFEST_VERSION {
 		r.ok = false
+		fail(dbg, package_path, "version")
 	}
 	if int(mr_u32(&r)) != index {
 		r.ok = false
+		fail(dbg, package_path, "package index")
 	}
 	if mr_u64(&r) != p.compiler_fp.a || mr_u64(&r) != p.compiler_fp.b {
 		r.ok = false
+		fail(dbg, package_path, "compiler fingerprint")
 	}
 	if mr_string(&r) != package_path {
 		r.ok = false
@@ -544,6 +559,7 @@ interface_manifest_load :: proc(p: ^Interface_Pruner, index: int, package_path: 
 	n_files := int(mr_u32(&r))
 	if r.ok && (n_files < 0 || n_files != len(files)) {
 		r.ok = false
+		fail(dbg, package_path, "file count")
 	}
 	if r.ok {
 		m.files = make([]string, n_files)
@@ -564,6 +580,7 @@ interface_manifest_load :: proc(p: ^Interface_Pruner, index: int, package_path: 
 		meta, meta_ok := fast_stat(stored_path)
 		if !meta_ok || !meta_matches_file(meta, stored_meta) {
 			r.ok = false
+			fail(dbg, package_path, "file stat")
 			break
 		}
 		m.files[i] = stored_path
@@ -599,6 +616,11 @@ interface_prune_try :: proc(user_data: rawptr, index: int, path: string, files: 
 	p := cast(^Interface_Pruner)user_data
 	m, ok := interface_manifest_load(p, index, path, files)
 	if !ok {
+		if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+			mpath := interface_manifest_path(p.dir, path)
+			fmt.eprintfln("iface prune: no manifest for %s (index %d, dir %q, path %s, exists=%v)", path, index, p.dir, mpath, os.exists(mpath))
+			delete(mpath)
+		}
 		return {}, false
 	}
 	append(&p.entries, m)

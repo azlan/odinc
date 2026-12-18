@@ -466,7 +466,7 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 			if dbg, dbg_ok := os.lookup_env("ODINC_DEBUG_SKIPPABLE", context.allocator); dbg_ok && dbg != "" {
 				fmt.eprintln("iface retry: check failed with pruned packages")
 				for di in diags.items {
-					fmt.eprintfln("  attempt diag: %s", di.message)
+					fmt.eprintfln("  attempt diag: %s (pos %d file %q)", di.message, di.pos, di.file)
 				}
 			}
 			return .Retry
@@ -1028,6 +1028,12 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		// A pruned attempt that failed may simply lack interface data:
 		// retry once from source (never in a loop, the retry cannot prune).
 		if has_skips {
+			if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+				fmt.eprintfln("build interface: check failed with %d pruned package(s), retrying", len(iface_load.interfaces.skipped))
+				for di in diags.items {
+					fmt.eprintfln("  attempt diag: %s (pos %d file %q)", di.message, di.pos, di.file)
+				}
+			}
 			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
 		}
 		report_diagnostics(&file, &diags)
@@ -1037,6 +1043,9 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		return false
 	}
 	if has_skips && (iface_load.interfaces.abandoned || iface_load.interfaces.incomplete) {
+		if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+			fmt.eprintfln("build interface: abandoned=%v incomplete=%v, retrying", iface_load.interfaces.abandoned, iface_load.interfaces.incomplete)
+		}
 		return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
 	}
 	if prune_on {

@@ -231,16 +231,29 @@ the differential compares behavior and the procedure set, not raw bytes.
 
 ### 8.3 Remaining limit: emission-store coverage
 
-On bst, with a warm store, a body edit prunes 26 packages and checks in 58 ms
-instead of 108, but the attempt is then discarded: some reachable pruned
-procedures have no replayable record - runtime init/context helpers that only
-exist when a body is checked (`__init_context`), thread-local layout
-differences, file-scoped generated procedures (`get_args$file21`), and
-specializations whose instantiation key the stored interface never captured
-(`copy_slice`). The retry re-checks from source, so the build is slightly
-slower than without pruning (209 ms vs ~190 ms in the same window) while the
+On bst, with a warm store, a body edit prunes 26 packages and checks in 48-58 ms
+instead of ~108, but the attempt is then discarded for one of two reasons:
+
+- the pruned check needs a compiler-provided procedure that only exists when a
+  body is checked. The concrete case is `copy`: `base/runtime` declares it as a
+  builtin-wrapper group of generic templates (`copy_slice`, ...), and a parsed
+  package that calls `copy(...)` fails with "undeclared procedure" when runtime
+  is pruned (a group member template has no AST to re-link). Keeping runtime
+  parsed is not a fix: the check then costs 167 ms - more than the baseline -
+  because runtime's bodies plus the interface import dominate;
+- emission misses on some reachable pruned procedures: runtime
+  init/context helpers (`__init_context`), thread-local layout differences,
+  file-scoped generated procedures (`get_args$file21`,
+  `delete_args$file21`), `tracking_allocator_proc`, and specializations whose
+  instantiation key the stored interface never captured (`copy_slice`).
+
+The retry re-checks from source, so the build is slightly slower than without
+pruning (209 ms vs ~190 ms in the same window, hello 186.8 vs 178.5) while the
 saved work is real (~50 ms of sema). A small fully covered program prunes,
-replays and matches a normal build byte for byte.
+replays and matches a normal build byte for byte. Making it a win needs the
+builtin-wrapper groups and the remaining declaration classes in the interface
+payload - i.e. the same work as closing S8 of `docs/export_data_design.md` -
+not another emission-cache tweak.
 
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent
