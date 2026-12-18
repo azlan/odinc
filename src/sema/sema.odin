@@ -13858,6 +13858,35 @@ eval_array_len_consts :: proc(file: ^ast.File, tt: ^types.Table) -> bool #no_bou
 			break
 		}
 	}
+	// Boolean constants (e.g. `SUPPORT_WASAPI :: ODIN_OS == .Windows`) feed the
+	// env-less `when` evaluators through the same map, as 0/1.
+	done_bc := make([]bool, len(file.consts))
+	defer delete(done_bc)
+	for ci_bc in 0 ..< len(file.consts) {
+		cd_bc := &file.consts[ci_bc]
+		if cd_bc.is_poly_nested || cd_bc.expr == nil {
+			continue
+		}
+		if _, has_bc := tt.array_len_consts[cd_bc.name]; has_bc {
+			continue
+		}
+		if cd_bc.when_cond != nil {
+			scratch_bc: diag.List
+			env_bc := seed_const_env(tt, &scratch_bc)
+			cv_bc, cv_bc_ok := const_eval_expr(&env_bc, cd_bc.when_cond, false)
+			diag.destroy(&scratch_bc)
+			if !cv_bc_ok || cv_bc.type != types.BOOL || cv_bc.bool_value == cd_bc.when_neg {
+				continue
+			}
+		}
+		if bv_bc, bv_bc_ok := eval_bool_expr2(tt, cd_bc.expr, &tt.array_len_consts); bv_bc_ok {
+			tt.array_len_consts[cd_bc.name] = 1 if bv_bc else 0
+			if suffix_bc, suffix_bc_ok := const_lookup_suffix(cd_bc.name); suffix_bc_ok {
+				tt.array_len_consts[suffix_bc] = 1 if bv_bc else 0
+			}
+		}
+	}
+
 	done_tc := make([]bool, len(file.globals))
 	defer delete(done_tc)
 	for {
