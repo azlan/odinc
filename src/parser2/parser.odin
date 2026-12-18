@@ -1390,8 +1390,7 @@ parse_arrow_suffix :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 // slice and matrix-index expressions. It returns the new operand and whether
 // the caller should skip the rest of the loop iteration (the empty-bracket
 // error path did `continue` when it lived inline).
-parse_index_or_slice :: proc(p: ^Parser, operand_in: ^Node) -> (operand: ^Node, skip: bool) {
-	operand = operand_in
+parse_index_or_slice :: proc(p: ^Parser, operand: ^^Node) -> (skip: bool) {
 	prev_allow_range := p.allow_range
 	p.allow_range = false
 
@@ -1405,9 +1404,9 @@ parse_index_or_slice :: proc(p: ^Parser, operand_in: ^Node) -> (operand: ^Node, 
 	if p.curr_token.kind == .Token_CloseBracket {
 		syntax_error(p, p.curr_token, "Expected an operand, got ]")
 		close := expect_token_ptr(p, .Token_CloseBracket)
-		operand = ast_index_expr(p, operand, nil, open, close)
+		operand^ = ast_index_expr(p, operand^, nil, open, close)
 		p.allow_range = prev_allow_range
-		return operand, true
+		return true
 	}
 
 	#partial switch p.curr_token.kind {
@@ -1442,18 +1441,18 @@ parse_index_or_slice :: proc(p: ^Parser, operand_in: ^Node) -> (operand: ^Node, 
 			if indices[0] == nil || indices[1] == nil {
 				syntax_error(p, open^, "Matrix index expressions require both row and column indices")
 			}
-			parse_check_or_return(p, operand, "matrix index expression")
-			operand = ast_matrix_index_expr(p, operand, open^, close^, indices[0], indices[1])
+			parse_check_or_return(p, operand^, "matrix index expression")
+			operand^ = ast_matrix_index_expr(p, operand^, open^, close^, indices[0], indices[1])
 		} else {
-			parse_check_or_return(p, operand, "slice expression")
-			operand = ast_slice_expr(p, operand, open^, close^, interval_kind, indices[0], indices[1])
+			parse_check_or_return(p, operand^, "slice expression")
+			operand^ = ast_slice_expr(p, operand^, open^, close^, interval_kind, indices[0], indices[1])
 		}
 	} else {
-		parse_check_or_return(p, operand, "index expression")
-		operand = ast_index_expr(p, operand, indices[0], open, close)
+		parse_check_or_return(p, operand^, "index expression")
+		operand^ = ast_index_expr(p, operand^, indices[0], open, close)
 	}
 	p.allow_range = prev_allow_range
-	return operand, false
+	return false
 }
 
 parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
@@ -1486,9 +1485,7 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			operand = parse_arrow_suffix(p, operand)
 
 		case .Token_OpenBracket:
-			new_operand, skip := parse_index_or_slice(p, operand)
-			operand = new_operand
-			if skip {
+			if parse_index_or_slice(p, &operand) {
 				continue
 			}
 
