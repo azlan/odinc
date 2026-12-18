@@ -1144,7 +1144,7 @@ scan_line_comment_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 
 
 @(private)
-lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_bounds_check {
+lex_tokens :: proc(t: ^Lexer, tokens: []Token, scan: []u8, max_tokens: int) -> []Token #no_bounds_check {
 	text := t.file.text
 	bytes := cast([^]u8)raw_data(text)
 	end := t.end
@@ -1153,7 +1153,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 	insert_semicolon := t.insert_semicolon
 
 	base_text := uintptr(raw_data(text))
-	end_addr := base_text + uintptr(end)
+	scan_base := uintptr(raw_data(scan))
 	ws_addr := uintptr(WS_CLASS_PTR)
 	ident_start_addr := uintptr(ASCII_IDENT_START_PTR)
 	ident_cont_addr := uintptr(ASCII_IDENT_CONTINUE_PTR)
@@ -1191,8 +1191,8 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 		// Fast whitespace run. A printable byte (> 32) ends it immediately
 		// without touching any table; newlines are consumed (and counted) only
 		// when no semicolon is pending.
-		for curr < end {
-			b := (cast(^u8)(base_text + uintptr(curr)))^
+		for {
+			b := (cast(^u8)(scan_base + uintptr(curr)))^
 			if b > 32 {
 				break
 			}
@@ -1216,32 +1216,31 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 		kind := Token_Kind.Token_Invalid
 		next_p := curr
 
-		if curr >= end {
-			if insert_semicolon {
-				token.kind = .Token_Semicolon
-				token.pos = u32(tok_pos)
-				token.line = u32(tok_line)
-				token.text = "\n"
-				token.end = u32(tok_pos)
-				insert_semicolon = false
-				out_ptr = out_ptr + size_of(Token)
-				if max_tokens > 0 {
+		b0 := (cast(^u8)(scan_base + uintptr(curr)))^
+		if b0 == 0 || b0 >= 0x80 {
+			if curr >= end {
+				if insert_semicolon {
+					token.kind = .Token_Semicolon
+					token.pos = u32(tok_pos)
+					token.line = u32(tok_line)
+					token.text = "\n"
+					token.end = u32(tok_pos)
+					insert_semicolon = false
+					out_ptr = out_ptr + size_of(Token)
+					if max_tokens > 0 {
+						break lex_loop
+					}
+					continue lex_loop
+				} else {
+					token.kind = .Token_EOF
+					token.pos = u32(tok_pos)
+					token.line = u32(tok_line)
+					token.text = ""
+					token.end = u32(tok_pos)
+					out_ptr = out_ptr + size_of(Token)
 					break lex_loop
 				}
-				continue lex_loop
-			} else {
-				token.kind = .Token_EOF
-				token.pos = u32(tok_pos)
-				token.line = u32(tok_line)
-				token.text = ""
-				token.end = u32(tok_pos)
-				out_ptr = out_ptr + size_of(Token)
-				break lex_loop
 			}
-		}
-
-		b0 := (cast(^u8)(base_text + uintptr(curr)))^
-		if b0 == 0 || b0 >= 0x80 {
 			// Non-ASCII rune (or NUL) at token start: decode it, then handle a
 			// Unicode identifier or an invalid-character token.
 			t.curr = curr
@@ -1253,7 +1252,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 			width := t.read_curr - curr
 			if uc >= 0 && rune_is_letter(uc) {
 				p := t.read_curr
-				for p < t.end && (cast(^u8)(ident_cont_addr + uintptr((cast(^u8)(base_text + uintptr(p)))^)))^ != 0 {
+				for p < t.end && (cast(^u8)(ident_cont_addr + uintptr((cast(^u8)(scan_base + uintptr(p)))^)))^ != 0 {
 					p = p + 1
 				}
 				tokenizer_skip_ascii_to(t, p)
@@ -1287,20 +1286,20 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 		}
 
 		if (cast(^u8)(ident_start_addr + uintptr(b0)))^ != 0 {
-				qp := base_text + uintptr(curr + 1)
-				for qp < end_addr {
+				qp := scan_base + uintptr(curr + 1)
+				for {
 					bb := (cast(^u8)qp)^
 					if (cast(^u8)(ident_cont_addr + uintptr(bb)))^ == 0 {
 						break
 					}
 					qp = qp + 1
 				}
-				q := int(qp - base_text)
-				if q < end && (cast(^u8)(base_text + uintptr(q)))^ >= 0x80 {
+				q := int(qp - scan_base)
+				if (cast(^u8)(scan_base + uintptr(q)))^ >= 0x80 {
 					// Unicode identifier continuation: finish with the rune loop.
 					if q > curr + 1 {
 						t.curr = q - 1
-						t.curr_rune = rune((cast(^u8)(base_text + uintptr(q - 1)))^)
+						t.curr_rune = rune((cast(^u8)(scan_base + uintptr(q - 1)))^)
 					} else {
 						t.curr = curr
 						t.curr_rune = rune(b0)
@@ -1326,14 +1325,14 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 					kind = .Token_Ident
 					n := q - tok_pos
 					if n >= 2 && n <= 11 {
-						lb0 := (cast(^u8)(base_text + uintptr(tok_pos)))^
-						lb1 := (cast(^u8)(base_text + uintptr(tok_pos + 1)))^
+						lb0 := (cast(^u8)(scan_base + uintptr(tok_pos)))^
+						lb1 := (cast(^u8)(scan_base + uintptr(tok_pos + 1)))^
 						slot_idx := (n << 10) | ((int(lb0) & 31) << 5) | (int(lb1) & 31)
 						slot := (cast(^u8)(kw_slot_addr + uintptr(slot_idx)))^
 						if slot != 0 {
 							if slot == 255 {
-								if lb0 == 'c' && lb1 == 'a' && (cast(^u8)(base_text + uintptr(tok_pos + 2)))^ == 's' {
-									c3 := (cast(^u8)(base_text + uintptr(tok_pos + 3)))^
+								if lb0 == 'c' && lb1 == 'a' && (cast(^u8)(scan_base + uintptr(tok_pos + 2)))^ == 's' {
+									c3 := (cast(^u8)(scan_base + uintptr(tok_pos + 3)))^
 									if c3 == 'e' {
 										kind = .Token_case
 									} else if c3 == 't' {
@@ -1342,9 +1341,9 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 								}
 							} else if slot == 254 {
 								if lb0 == 'n' && lb1 == 'o' &&
-								   (cast(^u8)(base_text + uintptr(tok_pos + 2)))^ == 't' &&
-								   (cast(^u8)(base_text + uintptr(tok_pos + 3)))^ == 'i' &&
-								   (cast(^u8)(base_text + uintptr(tok_pos + 4)))^ == 'n' {
+								   (cast(^u8)(scan_base + uintptr(tok_pos + 2)))^ == 't' &&
+								   (cast(^u8)(scan_base + uintptr(tok_pos + 3)))^ == 'i' &&
+								   (cast(^u8)(scan_base + uintptr(tok_pos + 4)))^ == 'n' {
 									kind = .Token_not_in
 									tokenizer_err_at(t, int(tok_pos), "Did you mean 'not_in'?")
 								}
@@ -1353,7 +1352,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 								eq := true
 								i := 0
 								for i < n {
-									if (cast(^u8)(kp + uintptr(i)))^ != (cast(^u8)(base_text + uintptr(tok_pos + i)))^ {
+									if (cast(^u8)(kp + uintptr(i)))^ != (cast(^u8)(scan_base + uintptr(tok_pos + i)))^ {
 										eq = false
 										break
 									}
@@ -1403,7 +1402,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						t.line_count = line_count
 						t.insert_semicolon = false
 						tmp: [1]Token
-						_ = lex_tokens(t, tmp[:], 1)
+						_ = lex_tokens(t, tmp[:], scan, 1)
 						token^ = tmp[0]
 						if token.line == u32(tok_line) {
 							tokenizer_err_at(t, tok_pos + 1, "Expected a newline after \\")
@@ -1449,15 +1448,15 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_Period
 						p := curr + 1
 						if p < end {
-							b0 := (cast(^u8)(base_text + uintptr(p)))^
+							b0 := (cast(^u8)(scan_base + uintptr(p)))^
 							if b0 == '.' {
 								kind = .Token_Ellipsis
 								p = p + 1
 								if p < end {
-									if (cast(^u8)(base_text + uintptr(p)))^ == '<' {
+									if (cast(^u8)(scan_base + uintptr(p)))^ == '<' {
 										kind = .Token_RangeHalf
 										p = p + 1
-									} else if (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+									} else if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 										kind = .Token_RangeFull
 										p = p + 1
 									}
@@ -1487,13 +1486,13 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_Mod
 						p := curr + 1
 						if p < end {
-							if (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 								kind = .Token_ModEq
 								p = p + 1
-							} else if (cast(^u8)(base_text + uintptr(p)))^ == '%' {
+							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '%' {
 								kind = .Token_ModMod
 								p = p + 1
-								if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 									kind = .Token_ModModEq
 									p = p + 1
 								}
@@ -1504,10 +1503,10 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_Mul
 						p := curr + 1
 						if p < end {
-							if (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 								kind = .Token_MulEq
 								p = p + 1
-							} else if (cast(^u8)(base_text + uintptr(p)))^ == '*' {
+							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '*' {
 								kind = .Token_MulMul
 								p = p + 1
 							}
@@ -1516,7 +1515,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 					case '=':
 						kind = .Token_Eq
 						p := curr + 1
-						if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 							kind = .Token_CmpEq
 							p = p + 1
 						}
@@ -1524,7 +1523,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 					case '~':
 						kind = .Token_Xor
 						p := curr + 1
-						if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 							kind = .Token_XorEq
 							p = p + 1
 						}
@@ -1532,7 +1531,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 					case '!':
 						kind = .Token_Not
 						p := curr + 1
-						if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 							kind = .Token_NotEq
 							p = p + 1
 						}
@@ -1541,10 +1540,10 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_Add
 						p := curr + 1
 						if p < end {
-							if (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 								kind = .Token_AddEq
 								p = p + 1
-							} else if (cast(^u8)(base_text + uintptr(p)))^ == '+' {
+							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '+' {
 								kind = .Token_Increment
 								p = p + 1
 							}
@@ -1554,17 +1553,17 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_Sub
 						p := curr + 1
 						if p < end {
-							if (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 								kind = .Token_SubEq
 								p = p + 1
-							} else if (cast(^u8)(base_text + uintptr(p)))^ == '-' {
+							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '-' {
 								kind = .Token_Decrement
 								p = p + 1
-								if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '-' {
+								if (cast(^u8)(scan_base + uintptr(p)))^ == '-' {
 									kind = .Token_Uninit
 									p = p + 1
 								}
-							} else if (cast(^u8)(base_text + uintptr(p)))^ == '>' {
+							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '>' {
 								kind = .Token_ArrowRight
 								p = p + 1
 							}
@@ -1572,16 +1571,16 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						next_p = p
 					case '#':
 						p := curr + 1
-						if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '!' {
+						if (cast(^u8)(scan_base + uintptr(p)))^ == '!' {
 							q := p + 1
-							for q < end {
-								bb := (cast(^u8)(base_text + uintptr(q)))^
+							for {
+								bb := (cast(^u8)(scan_base + uintptr(q)))^
 								if bb == '\n' || bb == 0 || bb >= 0x80 {
 									break
 								}
 								q = q + 1
 							}
-							if q < end && ((cast(^u8)(base_text + uintptr(q)))^ == 0 || (cast(^u8)(base_text + uintptr(q)))^ >= 0x80) {
+							if q < end && ((cast(^u8)(scan_base + uintptr(q)))^ == 0 || (cast(^u8)(scan_base + uintptr(q)))^ >= 0x80) {
 								t.curr = curr
 								t.read_curr = curr + 1
 								t.curr_rune = rune(b0)
@@ -1601,7 +1600,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 								kind = .Token_Comment
 								next_p = q
 							}
-						} else if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '+' {
+						} else if (cast(^u8)(scan_base + uintptr(p)))^ == '+' {
 							t.curr = curr
 							t.read_curr = curr + 1
 							t.curr_rune = rune(b0)
@@ -1625,21 +1624,21 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_Quo
 						p := curr + 1
 						if p < end {
-							b0 := (cast(^u8)(base_text + uintptr(p)))^
+							b0 := (cast(^u8)(scan_base + uintptr(p)))^
 							if b0 == '=' {
 								kind = .Token_QuoEq
 								p = p + 1
 								next_p = p
 							} else if b0 == '/' {
 								q := p + 1
-								for q < end {
-									bb := (cast(^u8)(base_text + uintptr(q)))^
+								for {
+									bb := (cast(^u8)(scan_base + uintptr(q)))^
 									if bb == '\n' || bb == 0 || bb >= 0x80 {
 										break
 									}
 									q = q + 1
 								}
-								if q < end && ((cast(^u8)(base_text + uintptr(q)))^ == 0 || (cast(^u8)(base_text + uintptr(q)))^ >= 0x80) {
+								if q < end && ((cast(^u8)(scan_base + uintptr(q)))^ == 0 || (cast(^u8)(scan_base + uintptr(q)))^ >= 0x80) {
 									t.curr = curr
 									t.read_curr = curr + 1
 									t.curr_rune = rune(b0)
@@ -1685,13 +1684,13 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_Lt
 						p := curr + 1
 						if p < end {
-							if (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 								kind = .Token_LtEq
 								p = p + 1
-							} else if (cast(^u8)(base_text + uintptr(p)))^ == '<' {
+							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '<' {
 								kind = .Token_Shl
 								p = p + 1
-								if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 									kind = .Token_ShlEq
 									p = p + 1
 								}
@@ -1702,13 +1701,13 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_Gt
 						p := curr + 1
 						if p < end {
-							if (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 								kind = .Token_GtEq
 								p = p + 1
-							} else if (cast(^u8)(base_text + uintptr(p)))^ == '>' {
+							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '>' {
 								kind = .Token_Shr
 								p = p + 1
-								if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 									kind = .Token_ShrEq
 									p = p + 1
 								}
@@ -1719,11 +1718,11 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_And
 						p := curr + 1
 						if p < end {
-							b0 := (cast(^u8)(base_text + uintptr(p)))^
+							b0 := (cast(^u8)(scan_base + uintptr(p)))^
 							if b0 == '~' {
 								kind = .Token_AndNot
 								p = p + 1
-								if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 									kind = .Token_AndNotEq
 									p = p + 1
 								}
@@ -1733,7 +1732,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 							} else if b0 == '&' {
 								kind = .Token_CmpAnd
 								p = p + 1
-								if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 									kind = .Token_CmpAndEq
 									p = p + 1
 								}
@@ -1744,13 +1743,13 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						kind = .Token_Or
 						p := curr + 1
 						if p < end {
-							if (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+							if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 								kind = .Token_OrEq
 								p = p + 1
-							} else if (cast(^u8)(base_text + uintptr(p)))^ == '|' {
+							} else if (cast(^u8)(scan_base + uintptr(p)))^ == '|' {
 								kind = .Token_CmpOr
 								p = p + 1
-								if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '=' {
+								if (cast(^u8)(scan_base + uintptr(p)))^ == '=' {
 									kind = .Token_CmpOrEq
 									p = p + 1
 								}
@@ -1814,5 +1813,9 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 		cap = 32
 	}
 	tokens := make([]Token, cap)
-	return lex_tokens(&t, tokens, 0)
+	scan := make([]u8, len(file.text) + 1)
+	copy(scan, file.text)
+	res := lex_tokens(&t, tokens, scan, 0)
+	delete(scan)
+	return res
 }
