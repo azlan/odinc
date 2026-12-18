@@ -42,7 +42,7 @@ minimized test; known failures are quarantined by name, never silently skipped.
 
 ## Non-negotiable constraints
 
-- **No LLVM in `odinc`** (not at build time, not at run time, not as an optional backend).
+- **No LLVM in the default pipeline.** LLVM is never required to build or run `odinc`. A future *optional* LLVM backend may be supported (lowered from the typed SSA IR `src/ir`, never from the x64-specific MIR); the direct emitter and the SSA backend remain the shipping paths.
 - **No external assembler or C compiler in the normal pipeline.** `PATH=/nonexistent odinc build ...` must succeed.
 - **Linux x86-64 first.** Other targets only after real programs + self-hosting.
 - **Unmodified official runtime/core.** No parallel stdlib.
