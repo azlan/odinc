@@ -266,15 +266,17 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 				p += 1
 			}
 			l.pos = p
-			if p < text_len {
-				c := text[p]
-				if c == '/' || c == '#' || c == '\\' {
-					skip_trivia(&l)
-				}
-			}
 		}
 		if l.pos >= text_len {
 			break
+		}
+		c := text[l.pos]
+		if c == '/' || c == '#' || c == '\\' {
+			skip_trivia(&l)
+			if l.pos >= text_len {
+				break
+			}
+			c = text[l.pos]
 		}
 		if n >= len(toks) {
 			nt := make([]Token, len(toks) * 2)
@@ -284,7 +286,6 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token #no_bounds_che
 		tok := &toks[n]
 		// Always-single-character punctuation is the most common token; emit
 		// it here instead of paying the no-inline scan_token call for it.
-		c := text[l.pos]
 		if sk := SIMPLE_KIND[c]; sk != .Invalid {
 			tok.kind = sk
 			tok.pos = u32(l.pos)
