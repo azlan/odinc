@@ -1,5 +1,6 @@
 package x64
 
+import "core:fmt"
 import checked "../../checked"
 import types "../../types"
 import elf "../../object/elf"
@@ -13,6 +14,12 @@ import ir "../../ir"
 ARG_REGS := [6]Reg{.RDI, .RSI, .RDX, .RCX, .R8, .R9}
 FRAME_SLOT_SIZE :: 8
 FRAME_ALIGNMENT :: 16
+
+@(private)
+Emit_Span :: struct {
+	lo: int,
+	hi: int,
+}
 
 Emitted_Module :: struct {
 	// Set when emission was aborted on purpose (a pruned package's
@@ -19568,6 +19575,43 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		}
 	}
 	if capture != nil {
+		// Every byte of the text emitted so far must belong to the entry stub
+		// or to one captured procedure: emission outside a procedure would be
+		// invisible to the replay cache and to the strict replay invariant.
+		if pkg_cache != nil {
+			spans := make([dynamic]Emit_Span, 0, proc_count + 1)
+			append(&spans, Emit_Span{lo = capture.entry.start, hi = capture.entry.end})
+			for i in 0 ..< proc_count {
+				rr := capture.proc_ranges[i]
+				if rr.valid && rr.end > rr.start {
+					append(&spans, Emit_Span{lo = rr.start, hi = rr.end})
+				}
+			}
+			for a in 1 ..< len(spans) {
+				v := spans[a]
+				b := a
+				for b > 0 && spans[b - 1].lo > v.lo {
+					spans[b] = spans[b - 1]
+					b -= 1
+				}
+				spans[b] = v
+			}
+			pos := 0
+			for sp in spans {
+				if sp.lo > pos {
+					fmt.eprintfln("emit: text [%d,%d) emitted outside any procedure", pos, sp.lo)
+					pkg_cache.aborted = true
+				}
+				if sp.hi > pos {
+					pos = sp.hi
+				}
+			}
+			if pos < len(m.e.code) {
+				fmt.eprintfln("emit: text [%d,%d) emitted outside any procedure", pos, len(m.e.code))
+				pkg_cache.aborted = true
+			}
+			delete(spans)
+		}
 		capture.helpers_empty = helpers_empty_now(m)
 	}
 }
