@@ -207,10 +207,15 @@ front end starts importing interfaces.
   - a body edit in a fresh process reports `emit replay (...)` and the replayed
     binary is byte-identical to a full build;
   - editing a dependency invalidates the entry (no replay, new result);
-  - a corrupted entry is rejected and the build still succeeds.
+  - a corrupted entry is rejected and the build still succeeds;
+  - a daemon-served rebuild refreshes the on-disk entry;
+  - a `@static` local initializer edit invalidates the entry (globals
+    fingerprint);
+  - with `ODINC_EMIT_REPLAY` unset the replay still happens (default on).
 - `src/backend/x64/emit_cache_io_test.odin`: export/import round trip of every
   field group with a deterministic byte-identical re-export, and rejection of
   garbage/truncated input.
+- The 53-suite corpus differential (section 11).
 
 ## 10. Limits
 
@@ -227,3 +232,48 @@ front end starts importing interfaces.
   at ~1.7 MB; body-edit loops reuse one entry, but many programs/compliers
   accumulate. Trimming by mtime like the whole-program cache is the fix.
 - Only the direct backend and non-LLVM builds persist.
+
+## 11. Corpus differential
+
+Method: the 53 official suites of the AGENTS.md passing list, each merged into one
+program by `tools/mk_official_test.py` and mirrored so `#load` paths resolve
+(the harness of `docs/export_data_design.md` S11). Per suite, with a frozen
+compiler binary:
+
+| run | configuration | purpose |
+| --- | --- | --- |
+| e1 | replay on, own cache dir | seeds the emission entry |
+| e2 | replay on, after a comment-only edit | whole-program cache misses, skeleton and bodies unchanged: the entry must replay (asserted from `-show-timings`) |
+| e3 | replay on, after a second comment edit | the refreshed entry replays again |
+| b2 | replay off, fresh cache dir, same source as e3 | independent reference |
+
+Compared: the e2/e3/b2 executables byte for byte, plus exit status and stdout
+of e2 vs b2 when run.
+
+Result: **53/53 suites agree, 0 divergences** (798 s wall, 4 jobs). 49 suites
+exercised replay - from a few hundred procedures (`strings` 717) up to the whole
+`slice` suite (13,170 replayed, ~11-14 s per replayed build); 2 did not
+(`fmt`, `nbio`: shared helper code makes the module ineligible for replay) and
+2 are fail-equal (`os`, `odin`: the merged program is rejected identically with
+replay on and off). Every replayed executable was byte-identical to the
+independent replay-off build, and every run produced identical output. One
+`crypto` run hit the run timeout under load; the binaries were byte-identical
+and it agrees when re-run alone.
+
+Dependency-touch invalidation is not reproducible inside the corpus (the Odin
+tree is read-only there); it is covered by the e2e dependency-edit test and by
+the key construction in section 3 (the imported graph fingerprint is an input
+of the key).
+
+e2e: the full suite with `ODINC_EMIT_REPLAY=1` forced on: 706/707, only the
+load-flaky bst 150 ms check gate failing (243 ms at load average 5.4); with the
+shipped default (on): 707/708, again only the bst gate (255 ms at load average
+10). All unit tests and the export-data differential are green in both runs.
+
+Decision: **on by default** (`ODINC_EMIT_REPLAY=0` opts out). The differential
+is total over the corpus (53/53, no divergence), every replayed executable was
+byte-identical to an independent full build, and an entry is re-validated
+before any byte is replayed, so a stale binary is impossible by construction.
+The cost is one entry write per program identity (about 5 ms and 1.7 MB for a
+fmt-importing program), paid back by the next build of the same program.
+
