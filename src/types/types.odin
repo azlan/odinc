@@ -244,6 +244,9 @@ Table :: struct {
 	anon_struct_ids: map[uintptr]ID,
 	anon_struct_shapes: map[string]ID,
 	anon_union_ids: map[uintptr]ID,
+	// Structural identities of anonymous unions (ordered variant ids + flags),
+	// so the same written shape resolves to one type.
+	anon_union_shapes: map[string]ID,
 	anon_enum_ids: map[uintptr]ID,
 	// name -> last appended position; validated on read, so stale entries
 	// after a resize are harmless.
@@ -273,6 +276,7 @@ table_init :: proc(t: ^Table) {
 	t.anon_struct_ids = make(map[uintptr]ID)
 	t.anon_struct_shapes = make(map[string]ID)
 	t.anon_union_ids = make(map[uintptr]ID)
+	t.anon_union_shapes = make(map[string]ID)
 	t.anon_enum_ids = make(map[uintptr]ID)
 	append_fast(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
 	append_fast(&t.infos, Info{kind = .Void, name = "void"})
@@ -488,6 +492,12 @@ table_destroy :: proc(t: ^Table) {
 		delete(t.anon_struct_shapes)
 	}
 	if t.anon_union_ids != nil { delete(t.anon_union_ids) }
+	if t.anon_union_shapes != nil {
+		for shape in t.anon_union_shapes {
+			delete(shape)
+		}
+		delete(t.anon_union_shapes)
+	}
 	if t.anon_enum_ids != nil { delete(t.anon_enum_ids) }
 	if t.iface_generic_templates != nil {
 		for _, sig in t.iface_generic_templates {

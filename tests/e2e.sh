@@ -5816,6 +5816,42 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run anon_union_poly_param 42 'package main
+first :: proc(u: union{$T, int}) -> T { v, _ := u.(T); return v }
+pair :: proc(u: union{$A, $B}) -> (typeid, typeid) { return A, B }
+main :: proc() -> int {
+	u: union{f32, int} = f32(2.5)
+	if first(u) != 2.5 { return 1 }
+	a, b := pair(u)
+	if a != f32 || b != int { return 2 }
+	return 42
+}'
+
+build_and_run poly_pointer_cross_kind 42 'package main
+ptr_t :: proc(p: ^$T) -> typeid { return T }
+mp_t :: proc(p: [^]$T) -> typeid { return T }
+main :: proc() -> int {
+	x: int
+	arr: [4]int
+	m: [^]int = &arr[0]
+	if ptr_t(&x) != int { return 1 }
+	if ptr_t(m) != int { return 2 }
+	if mp_t(m) != int { return 3 }
+	if mp_t(&x) != int { return 4 }
+	return 42
+}'
+
+build_and_run poly_untyped_literal_elem 42 'package main
+elem :: proc(a: [3]$T) -> typeid { return T }
+cnt  :: proc(a: [$N]int) -> int { return N }
+main :: proc() -> int {
+	if elem({1, 2, 3}) != int { return 1 }
+	if cnt({10, 20, 30, 40}) != 4 { return 2 }
+	v := 7
+	if cnt({v, v}) != 2 { return 3 }
+	return 42
+}'
+
 build_and_run fixed_cap_dynamic_of_union 42 'package main
 A0 :: [dynamic; 8]int
 A1 :: union { A0 }

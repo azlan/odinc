@@ -9252,6 +9252,80 @@ infer_matrix_dim :: proc(int_bounds: ^[dynamic]Int_Bound, name: string, lit: int
 	return true
 }
 
+// untyped_literal_elem_type is the default type of one element of an untyped
+// brace literal, or INVALID when it is not a plain literal.
+@(private)
+untyped_literal_elem_type :: proc(c: ^Checker, e: ^ast.Expr) -> types.ID {
+	if e == nil {
+		return types.INVALID
+	}
+	#partial switch e.kind {
+	case .Int_Literal:
+		return types.INT
+	case .Float_Literal:
+		return types.F64
+	case .String_Literal:
+		return types.STRING
+	case .Bool_Literal:
+		return types.BOOL
+	case .Char_Literal:
+		return types.RUNE
+	case .Unary:
+		if e.left != nil {
+			if e.left.kind == .Int_Literal {
+				return types.INT
+			}
+			if e.left.kind == .Float_Literal {
+				return types.F64
+			}
+		}
+	}
+	return types.INVALID
+}
+
+// infer_poly_from_untyped_literal binds poly parameters from an untyped brace
+// literal argument (`{1, 2, 3}`) against an array/slice parameter type:
+// `[$N]$T` gets N from the count and T from the elements, `[3]$T`/`[]$T` get T.
+// handled is false when the parameter type is not such a shape.
+@(private)
+infer_poly_from_untyped_literal :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, lit: ^ast.Expr, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound) -> (ok, handled: bool) {
+	if lit == nil || te == nil {
+		return false, false
+	}
+	n := len(lit.args)
+	elem_te: ^ast.Type_Expr = nil
+	#partial switch te.kind {
+	case .Array:
+		if len(te.array_len_name) > 1 && te.array_len_name[0] == '$' {
+			if !bind_int_bound(int_bounds, te.array_len_name, n) {
+				return false, true
+			}
+		} else if te.array_len_name != "" {
+			return false, false
+		} else if te.array_len > 0 && te.array_len != n {
+			return false, true
+		}
+		elem_te = te.elem
+	case .Slice, .Dynamic:
+		elem_te = te.elem
+	case:
+		return false, false
+	}
+	if elem_te == nil {
+		return true, true
+	}
+	for arg in lit.args {
+		et := untyped_literal_elem_type(c, arg)
+		if et == types.INVALID {
+			continue
+		}
+		if !infer_poly_from_type(c, tmpl, elem_te, et, bounds, int_bounds) {
+			return false, true
+		}
+	}
+	return true, true
+}
+
 infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at_in: types.ID, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound) -> bool {
 	at := at_in
 	if at == types.CONTEXT {
@@ -9445,12 +9519,15 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		if at_base == types.RAWPTR {
 			return true
 		}
-		if types.kind_of(&c.program.types, at_base) != .Pointer {
+		ak_p := types.kind_of(&c.program.types, at_base)
+		// ^T and [^]T are interchangeable for polymorphic inference.
+		if ak_p != .Pointer && ak_p != .Multi_Pointer {
 			return false
 		}
 		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds)
 	case .Multi_Pointer:
-		if types.kind_of(&c.program.types, at_base) != .Multi_Pointer {
+		ak_mp := types.kind_of(&c.program.types, at_base)
+		if ak_mp != .Multi_Pointer && ak_mp != .Pointer {
 			return false
 		}
 		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds)
@@ -9559,6 +9636,44 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 				return false
 			}
 			if !infer_poly_from_type(c, tmpl, fld_a.type_expr, target, bounds, int_bounds) {
+				return false
+			}
+		}
+		return true
+	case .Anonymous_Union:
+		if types.kind_of(&c.program.types, at_base) != .Union {
+			return false
+		}
+		uvars := types.union_data(&c.program.types, at_base).variants
+		used_uv := make([]bool, len(uvars))
+		defer delete(used_uv)
+		for tv_au in te.anon_variants {
+			matched_au := false
+			// A concrete template variant must match the same type exactly.
+			scratch_tv: diag.List
+			tv_id, tv_ok := resolve_type_expr(&c.program.types, tv_au, &scratch_tv, "union variant")
+			diag.destroy(&scratch_tv)
+			if tv_ok && tv_id != types.INVALID {
+				for av, ai in uvars {
+					if used_uv[ai] { continue }
+					if av == tv_id {
+						used_uv[ai] = true
+						matched_au = true
+						break
+					}
+				}
+			}
+			if !matched_au {
+				for av, ai in uvars {
+					if used_uv[ai] { continue }
+					if infer_poly_from_type(c, tmpl, tv_au, av, bounds, int_bounds) {
+						used_uv[ai] = true
+						matched_au = true
+						break
+					}
+				}
+			}
+			if !matched_au {
 				return false
 			}
 		}
@@ -14513,6 +14628,43 @@ generic_struct_index_by_name :: proc(tt: ^types.Table, name: string) -> int {
 	return -1
 }
 
+// add_anon_union_from_variants creates an anonymous union from already
+// resolved variant types (see the .Anonymous_Union case of resolve_type_expr).
+@(private)
+add_anon_union_from_variants :: proc(tt: ^types.Table, variants: []types.ID, max_size, max_align: int, no_nil, shared_nil: bool, diags: ^diag.List, pos: int) -> types.ID {
+	gen_buf := make([dynamic]u8, 0, 24)
+	defer delete(gen_buf)
+	prefix := "anon_union_"
+	for i in 0 ..< len(prefix) { append_fast(&gen_buf, prefix[i]) }
+	serial := len(tt.unions)
+	if serial == 0 {
+		append_fast(&gen_buf, '0')
+	} else {
+		digits: [16]u8
+		nd := 0
+		v := serial
+		for v > 0 {
+			digits[nd] = u8('0' + v % 10)
+			nd += 1
+			v /= 10
+		}
+		for i := nd - 1; i >= 0; i -= 1 {
+			append_fast(&gen_buf, digits[i])
+		}
+	}
+	id := types.add_union_placeholder(tt, string(gen_buf[:]))
+	for vt in variants {
+		if vt == id {
+			diag.add(diags, pos, "anonymous union contains itself by value")
+			return types.INVALID
+		}
+		data := types.union_data(tt, id)
+		append_fast(&data.variants, vt)
+	}
+	types.finalize_union_layout(tt, id, max_size, max_align, no_nil, shared_nil)
+	return id
+}
+
 resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List, label: string) -> (types.ID, bool) {
 	if te == nil {
 		return types.VOID, true
@@ -15002,32 +15154,12 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				return cid_un, true
 			}
 		}
-		gen_buf3 := make([dynamic]u8, 0, 24)
-		defer delete(gen_buf3)
-		prefix3 := "anon_union_"
-		for i in 0 ..< len(prefix3) { append_fast(&gen_buf3, prefix3[i]) }
-		serial3 := len(tt.unions)
-		if serial3 == 0 {
-			append_fast(&gen_buf3, '0')
-		} else {
-			digits3: [16]u8
-			nd3 := 0
-			v3 := serial3
-			for v3 > 0 {
-				digits3[nd3] = u8('0' + v3 % 10)
-				nd3 += 1
-				v3 /= 10
-			}
-			for i := nd3 - 1; i >= 0; i -= 1 {
-				append_fast(&gen_buf3, digits3[i])
-			}
-		}
-		id := types.add_union_placeholder(tt, string(gen_buf3[:]))
-		data := types.union_data(tt, id)
 		if len(te.anon_variants) == 0 {
 			diag.add(diags, te.pos, "anonymous union has no variants")
 			return types.INVALID, false
 		}
+		variants_un := make([dynamic]types.ID, 0, len(te.anon_variants))
+		defer delete(variants_un)
 		max_size := 0
 		max_align := 1
 		for vte in te.anon_variants {
@@ -15039,12 +15171,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				diag.add(diags, vte.pos, "Each variant of a union with #shared_nil must have a 'nil' value, got %s", types.name_of(tt, vt))
 				return types.INVALID, false
 			}
-			if vt == id {
-				diag.add(diags, vte.pos, "anonymous union contains itself by value")
-				return types.INVALID, false
-			}
-			data = types.union_data(tt, id)
-			append_fast(&data.variants, vt)
+			append_fast(&variants_un, vt)
 			vinfo_size := types.size_of(tt, vt)
 			vinfo_align := types.align_of(tt, vt)
 			if vinfo_size > max_size {
@@ -15054,11 +15181,29 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				max_align = vinfo_align
 			}
 		}
-		types.finalize_union_layout(tt, id, max_size, max_align, te.union_no_nil, te.union_shared_nil)
-		if anon_cacheable_un {
-			tt.anon_union_ids[anon_key_un] = id
+		// The same resolved union shape is one type (also for polymorphic
+		// source unions, whose variants change per instantiation): key by the
+		// ordered variant ids and the union flags.
+		{
+			shape_buf := make([dynamic]u8, 0, len(variants_un) * 8 + 2)
+			defer delete(shape_buf)
+			for vu in variants_un {
+				for bi in 0 ..< 8 { append_fast(&shape_buf, u8(u64(vu) >> (8 * u32(bi)))) }
+			}
+			append_fast(&shape_buf, u8(1) if te.union_no_nil else u8(0))
+			append_fast(&shape_buf, u8(1) if te.union_shared_nil else u8(0))
+			if sid_un, sok_un := tt.anon_union_shapes[string(shape_buf[:])]; sok_un {
+				if anon_cacheable_un { tt.anon_union_ids[anon_key_un] = sid_un }
+				return sid_un, true
+			}
+			id_new_un := add_anon_union_from_variants(tt, variants_un[:], max_size, max_align, te.union_no_nil, te.union_shared_nil, diags, te.pos)
+			if id_new_un == types.INVALID { return types.INVALID, false }
+			shape_copy := make([]u8, len(shape_buf))
+			copy(shape_copy, shape_buf[:])
+			tt.anon_union_shapes[string(shape_copy)] = id_new_un
+			if anon_cacheable_un { tt.anon_union_ids[anon_key_un] = id_new_un }
+			return id_new_un, true
 		}
-		return id, true
 	}
 	if te.kind == .Type_Of_Expr {
 		operand := te.array_len_expr
@@ -23351,6 +23496,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						infer_arg_type = types.elem_of(&c.program.types, infer_arg_type)
 					}
 					skip_infer_lit := false
+					brace_infer_failed := false
 					// An untyped brace literal ({...}) checked without an expected
 					// type defaults to a bit_set/array guess; it must not decide a
 					// poly parameter - the argument check coerces it once the
@@ -23374,7 +23520,15 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 										}
 									}
 								}
-								skip_infer_lit = used_brace && all_bound_brace
+								if used_brace && all_bound_brace {
+									skip_infer_lit = true
+								} else if bok_br, bhandled_br := infer_poly_from_untyped_literal(c, tmpl, param.type_expr, e.args[oa], bounds, &int_bounds); bhandled_br {
+									if bok_br {
+										skip_infer_lit = true
+									} else {
+										brace_infer_failed = true
+									}
+								}
 							}
 						}
 					}
@@ -23432,6 +23586,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								}
 							}
 						}
+					}
+					if brace_infer_failed {
+						infer_ok = false
+						break
 					}
 					if !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds) {
 						// Literal args that conflict with an already-bound
