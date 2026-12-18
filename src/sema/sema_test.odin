@@ -1496,7 +1496,7 @@ test_check_multi_return_and_named_results :: proc(t: ^testing.T) {
 	defer diag.destroy(&diags)
 
 	program, ok := check_text(&file, `package main
-divmod :: proc(a, b: int) -> (q, r: int) {
+divmod :: #force_no_inline proc(a, b: int) -> (q, r: int) {
 	q = a / b
 	r = a % b
 	return

@@ -31,6 +31,9 @@ INLINE_FORCE_MAX_NODES :: 200
 // Hard cap on inlined calls per procedure, so a pathological nesting cannot
 // expand a body without bound.
 INLINE_MAX_PER_PROC :: 512
+// Automatic statement splicing is limited to bodies this small (checked-tree
+// nodes); #force_inline bodies are bounded by INLINE_FORCE_MAX_NODES instead.
+INLINE_AUTO_STMT_MAX_NODES :: 64
 
 // Compiler-intrinsic stub procedures (`__builtin$...`) have placeholder bodies
 // that only the backend knows how to emit; inlining them would silently drop
@@ -58,6 +61,61 @@ inline_expr_nodes :: proc(e: ^checked.Expr) -> int {
 		n += inline_expr_nodes(a)
 	}
 	return n
+}
+
+// Node count of a checked statement tree, for the automatic splicing budget.
+inline_stmt_nodes :: proc(stmts: []^checked.Stmt) -> int {
+	n := 0
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		n += 1
+		n += inline_expr_nodes(s.lhs) + inline_expr_nodes(s.expr) + inline_expr_nodes(s.cond) + inline_expr_nodes(s.switch_base)
+		for e in s.lhs_list {
+			n += inline_expr_nodes(e)
+		}
+		for e in s.exprs {
+			n += inline_expr_nodes(e)
+		}
+		if s.init != nil {
+			n += inline_stmt_nodes({s.init})
+		}
+		if s.post != nil {
+			n += inline_stmt_nodes({s.post})
+		}
+		n += inline_stmt_nodes(s.body) + inline_stmt_nodes(s.else_body)
+		for cs in s.cases {
+			n += inline_stmt_nodes(cs.body)
+		}
+	}
+	return n
+}
+
+// Automatic splicing stays straight-line: loop and defer bodies are left to
+// the explicit #force_inline path.
+inline_body_is_simple :: proc(stmts: []^checked.Stmt) -> bool {
+	for s in stmts {
+		if s == nil {
+			continue
+		}
+		#partial switch s.kind {
+		case .For, .For_Map, .For_String, .Defer, .Soa_Merge:
+			return false
+		}
+		if s.init != nil || s.post != nil {
+			return false
+		}
+		if !inline_body_is_simple(s.body) || !inline_body_is_simple(s.else_body) {
+			return false
+		}
+		for cs in s.cases {
+			if !inline_body_is_simple(cs.body) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // True when evaluating `e` has no side effects, so duplicating or dropping it
@@ -314,8 +372,12 @@ inline_body_valid :: proc(prog: ^checked.Program, callee: ^checked.Procedure, st
 		if s.or_action != 0 || s.label != "" {
 			return false
 		}
-		if s.kind == .Return && s.exprs != nil {
-			return false
+		if s.kind == .Return {
+			if s.exprs != nil && len(s.exprs) != len(callee.returns) {
+				// A forwarded multi-value call (`return f()` with several
+				// results) is not spliced.
+				return false
+			}
 		}
 		if (s.kind == .Break || s.kind == .Continue) && s.label != "" {
 			return false
@@ -449,7 +511,7 @@ inline_copy_expr :: proc(st: ^Inline_State, e: ^checked.Expr, remap: []int) -> ^
 	return out
 }
 
-inline_copy_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt, remap: []int, ret_temp: int) -> ^checked.Stmt {
+inline_copy_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt, remap: []int, ret_temps: []int) -> ^checked.Stmt {
 	st.nodes_left -= 1
 	ns := new_stmt(st.c, s.kind, s.pos)
 	ns.no_bounds_check = s.no_bounds_check
@@ -491,16 +553,16 @@ inline_copy_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt, remap: []int, ret_
 		}
 	}
 	if s.init != nil {
-		ns.init = inline_copy_stmt(st, s.init, remap, ret_temp)
+		ns.init = inline_copy_stmt(st, s.init, remap, ret_temps)
 	}
 	if s.post != nil {
-		ns.post = inline_copy_stmt(st, s.post, remap, ret_temp)
+		ns.post = inline_copy_stmt(st, s.post, remap, ret_temps)
 	}
 	if s.body != nil {
-		ns.body = inline_copy_stmt_list(st, s.body, remap, ret_temp)
+		ns.body = inline_copy_stmt_list(st, s.body, remap, ret_temps)
 	}
 	if s.else_body != nil {
-		ns.else_body = inline_copy_stmt_list(st, s.else_body, remap, ret_temp)
+		ns.else_body = inline_copy_stmt_list(st, s.else_body, remap, ret_temps)
 	}
 	if s.cases != nil {
 		ns.cases = make([]checked.Switch_Case, len(s.cases))
@@ -520,14 +582,14 @@ inline_copy_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt, remap: []int, ret_
 				}
 			}
 			if cs.body != nil {
-				ns.cases[i].body = inline_copy_stmt_list(st, cs.body, remap, ret_temp)
+				ns.cases[i].body = inline_copy_stmt_list(st, cs.body, remap, ret_temps)
 			}
 		}
 	}
 	return ns
 }
 
-inline_copy_stmt_list :: proc(st: ^Inline_State, stmts: []^checked.Stmt, remap: []int, ret_temp: int) -> []^checked.Stmt {
+inline_copy_stmt_list :: proc(st: ^Inline_State, stmts: []^checked.Stmt, remap: []int, ret_temps: []int) -> []^checked.Stmt {
 	if stmts == nil {
 		return nil
 	}
@@ -535,14 +597,26 @@ inline_copy_stmt_list :: proc(st: ^Inline_State, stmts: []^checked.Stmt, remap: 
 	for s in stmts {
 		if s.kind == .Return {
 			st.nodes_left -= 1
-			if ret_temp >= 0 {
+			// One assignment per result, in declaration order. A bare return
+			// of named results is already desugared by the checker into a
+			// return of those locals.
+			for rt, i in ret_temps {
+				src: ^checked.Expr = nil
+				if s.exprs != nil && i < len(s.exprs) {
+					src = s.exprs[i]
+				} else if s.expr != nil && i == 0 {
+					src = s.expr
+				}
+				if src == nil {
+					continue
+				}
 				ns := new_stmt(st.c, .Assign, s.pos)
 				ns.assign_op = .Set
 				ns.lhs = new_expr(st.c)
 				ns.lhs.kind = .Local
-				ns.lhs.type = st.c.procedure.locals[ret_temp].type
-				ns.lhs.local = ret_temp
-				ns.expr = inline_copy_expr(st, s.expr, remap)
+				ns.lhs.type = st.c.procedure.locals[rt].type
+				ns.lhs.local = rt
+				ns.expr = inline_copy_expr(st, src, remap)
 				append(&out, ns)
 			}
 			br := new_stmt(st.c, .Break, s.pos)
@@ -550,7 +624,7 @@ inline_copy_stmt_list :: proc(st: ^Inline_State, stmts: []^checked.Stmt, remap: 
 			append(&out, br)
 			continue
 		}
-		append(&out, inline_copy_stmt(st, s, remap, ret_temp))
+		append(&out, inline_copy_stmt(st, s, remap, ret_temps))
 	}
 	return out[:]
 }
@@ -562,9 +636,7 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 		return nil, false
 	}
 	call := s.expr
-	if call == nil || call.kind != .Call || call.left != nil || call.single_optional {
-		return nil, false
-	}
+	is_multi := false
 	#partial switch s.kind {
 	case .Expr:
 	case .Init_Local:
@@ -575,7 +647,36 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 		if s.assign_op != .Set || s.lhs == nil || (s.lhs.kind != .Local && s.lhs.kind != .Global) {
 			return nil, false
 		}
+	case .Multi_Assign:
+		if s.assign_op != .Set || len(s.exprs) != 1 || len(s.lhs_list) == 0 {
+			return nil, false
+		}
+		// The targets' addresses must not depend on the call: after splicing
+		// they are evaluated after the body instead of before the call.
+		for lhs in s.lhs_list {
+			if lhs.kind != .Local && lhs.kind != .Global {
+				return nil, false
+			}
+		}
+		call = s.exprs[0]
+		is_multi = true
+	case .Init_Locals:
+		// 'a, b := f()' with inferred types declares the locals first and
+		// then initializes them from the call.
+		if len(s.exprs) != 1 || len(s.locals) == 0 {
+			return nil, false
+		}
+		call = s.exprs[0]
+		is_multi = true
 	case:
+		return nil, false
+	}
+	if call == nil || call.kind != .Call || call.left != nil || call.single_optional {
+		return nil, false
+	}
+	// or_return/or_break/or_continue at the call site: the error edge must
+	// stay on the call, so the statement is left alone.
+	if s.or_action != 0 || s.or_err_index >= 0 {
 		return nil, false
 	}
 	pi := call.callee
@@ -589,12 +690,19 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 	if callee.is_variadic || callee.optional_ok || callee.is_init || callee.is_fini || callee.is_never || callee.deferred_kind != .None {
 		return nil, false
 	}
-	if len(callee.returns) > 1 {
-		return nil, false
-	}
-	if len(callee.returns) == 1 && callee.returns[0].local >= 0 {
-		// Named results need the return local to be live across the body.
-		return nil, false
+	if is_multi {
+		n_targets := s.kind == .Init_Locals ? len(s.locals) : len(s.lhs_list)
+		if len(callee.returns) != n_targets {
+			return nil, false
+		}
+	} else {
+		if len(callee.returns) > 1 {
+			return nil, false
+		}
+		if len(callee.returns) == 1 && callee.returns[0].local >= 0 {
+			// Named results need the return local to be live across the body.
+			return nil, false
+		}
 	}
 	if len(callee.static_globals) > 0 {
 		return nil, false
@@ -614,11 +722,20 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 			return nil, false
 		}
 	}
-	// Statement splicing is only done for explicit #force_inline requests:
-	// it duplicates whole bodies, and automatic expansion of every small
-	// multi-statement helper bloats code without a clear compile-time win.
-	// Automatic inlining still covers single-return expressions.
-	if !callee.force_inline {
+	// Multi-return splicing (both the explicit and the automatic form) is
+	// limited to straight-line bodies: a return inside a loop or switch of
+	// the spliced body is not supported yet. Automatic splicing is further
+	// limited to tiny helpers (the math/bits add/mul shape): their call
+	// frame, argument shuffle and result copies cost more than their body,
+	// but duplicating larger bodies would only bloat code.
+	if is_multi {
+		if !inline_body_is_simple(callee.stmts[:]) {
+			return nil, false
+		}
+		if !callee.force_inline && inline_stmt_nodes(callee.stmts[:]) > INLINE_AUTO_STMT_MAX_NODES {
+			return nil, false
+		}
+	} else if !callee.force_inline {
 		return nil, false
 	}
 	if !inline_body_valid(st.c.program, callee, callee.stmts[:], 0) {
@@ -648,19 +765,22 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 			append(&prefix, pst)
 		}
 	}
-	ret_temp := -1
-	if len(callee.returns) == 1 {
-		ret_temp = len(st.c.procedure.locals)
-		append(&st.c.procedure.locals, checked.Local{name = "", type = callee.returns[0].type, pos = s.pos})
+	// One caller temp per result; returns assign them in declaration order.
+	ret_temps := make([]int, len(callee.returns))
+	defer delete(ret_temps)
+	for ret, i in callee.returns {
+		rt := len(st.c.procedure.locals)
+		append(&st.c.procedure.locals, checked.Local{name = "", type = ret.type, pos = s.pos})
+		ret_temps[i] = rt
 	}
 	has_return := inline_stmt_has_return(callee.stmts[:])
-	body := inline_copy_stmt_list(st, callee.stmts[:], remap, ret_temp)
+	body := inline_copy_stmt_list(st, callee.stmts[:], remap, ret_temps)
 
 	out := make([dynamic]^checked.Stmt, 0, len(prefix) + len(body) + 2)
 	for ps in prefix {
 		append(&out, ps)
 	}
-	if has_return || ret_temp >= 0 {
+	if has_return || len(ret_temps) > 0 {
 		wrapper := new_stmt(st.c, .Block, s.pos)
 		wrapper.label = INLINE_WRAPPER_LABEL
 		wrapper.body = body
@@ -671,25 +791,47 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 		}
 		delete(body)
 	}
-	if ret_temp >= 0 {
-		tmp := new_expr(st.c)
-		tmp.kind = .Local
-		tmp.type = st.c.procedure.locals[ret_temp].type
-		tmp.local = ret_temp
+	if len(ret_temps) > 0 {
 		#partial switch s.kind {
 		case .Expr:
 			// Result is unused; nothing to assign.
 		case .Init_Local:
+			tmp := new_expr(st.c)
+			tmp.kind = .Local
+			tmp.type = st.c.procedure.locals[ret_temps[0]].type
+			tmp.local = ret_temps[0]
 			fs := new_stmt(st.c, .Init_Local, s.pos)
 			fs.local = s.local
 			fs.expr = tmp
 			fs.no_bounds_check = s.no_bounds_check
 			append(&out, fs)
 		case .Assign:
+			tmp := new_expr(st.c)
+			tmp.kind = .Local
+			tmp.type = st.c.procedure.locals[ret_temps[0]].type
+			tmp.local = ret_temps[0]
 			fs := new_stmt(st.c, .Assign, s.pos)
 			fs.assign_op = .Set
 			fs.lhs = s.lhs
 			fs.expr = tmp
+			fs.no_bounds_check = s.no_bounds_check
+			append(&out, fs)
+		case .Multi_Assign, .Init_Locals:
+			fs := new_stmt(st.c, s.kind, s.pos)
+			if s.kind == .Multi_Assign {
+				fs.assign_op = .Set
+				fs.lhs_list = s.lhs_list
+			} else {
+				fs.locals = s.locals
+			}
+			fs.exprs = make([]^checked.Expr, len(ret_temps))
+			for rt, i in ret_temps {
+				tmp := new_expr(st.c)
+				tmp.kind = .Local
+				tmp.type = st.c.procedure.locals[rt].type
+				tmp.local = rt
+				fs.exprs[i] = tmp
+			}
 			fs.no_bounds_check = s.no_bounds_check
 			append(&out, fs)
 		}

@@ -7653,6 +7653,34 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run multi_return_inline_stress 42 'package main
+pair :: proc(x: int) -> (int, bool) {
+	for i in 0 ..< 4 { if x == i { return i * 10, true } }
+	return -1, false
+}
+named :: proc(flag: bool) -> (r: int = 7, ok: bool) {
+	if flag { return 3, true }
+	return
+}
+rec :: proc(n: int) -> (int, int) {
+	if n <= 0 { return 0, 1 }
+	x, y := rec(n - 1)
+	return y, x + y
+}
+main :: proc() -> int {
+	a, b := pair(2)
+	if a != 20 || !b { return 1 }
+	c, d := pair(9)
+	if c != -1 || d { return 2 }
+	e, f := named(true)
+	if e != 3 || !f { return 3 }
+	g, h := named(false)
+	if g != 7 || h { return 4 }
+	m, n := rec(10)
+	if m != 55 || n != 89 { return 5 }
+	return 42
+}'
+
 build_and_run overflow_edge_cases 42 'package main
 import "base:intrinsics"
 main :: proc() -> int {
