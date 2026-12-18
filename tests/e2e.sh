@@ -6323,6 +6323,25 @@ main :: proc() -> int {
 	return 42
 }'
 
+# The asm template of a '#+lazy' file names types declared after it (the lazy
+# companion of the official test_asm_deferred.odin): the specification block
+# and the memory operand width resolve at check time.
+build_and_run asm_deferred_spec_and_memory_types 42 'package main
+lazy_load :: asm(p: ^u32) -> (r: u32) [t: Scratch] { mov t, [p]:Lazy_U32; add t, LAZY_K; mov r, t }
+Scratch :: distinct u32
+LAZY_K :: 40
+Lazy_U32 :: distinct u32
+main :: proc() -> int {
+	x := u32(77)
+	if lazy_load(&x) != 117 { return 1 }
+	return 42
+}'
+
+# An output pinned to a register that '#clobber' also names is rejected.
+expect_reject asm_clobber_pinned_output "which '#clobber' also names" 'package main
+f :: asm(x: u32) -> (r: u32) [r = %eax, #clobber %rax] { mov r, x }
+main :: proc() { _ = f(1) }'
+
 build_and_run distinct_quaternion_conversion 42 'package main
 Q :: distinct quaternion128
 main :: proc() -> int {

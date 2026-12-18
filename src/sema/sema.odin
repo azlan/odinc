@@ -33205,6 +33205,35 @@ find_asm_const_at :: proc(c: ^Checker, name: string, pos: int, outer: int) -> in
 	return ci
 }
 
+// asm_reg_canonical maps a register spelling (with or without '%') to one
+// name per physical register, so aliases like %eax and %rax compare equal.
+@(private)
+asm_reg_canonical :: proc(name: string) -> string {
+	n := name
+	if len(n) > 0 && n[0] == '%' {
+		n = n[1:]
+	}
+	switch n {
+	case "rax", "eax", "ax", "al", "ah": return "rax"
+	case "rbx", "ebx", "bx", "bl", "bh": return "rbx"
+	case "rcx", "ecx", "cx", "cl", "ch": return "rcx"
+	case "rdx", "edx", "dx", "dl", "dh": return "rdx"
+	case "rsi", "esi", "si", "sil": return "rsi"
+	case "rdi", "edi", "di", "dil": return "rdi"
+	case "rbp", "ebp", "bp", "bpl": return "rbp"
+	case "rsp", "esp", "sp", "spl": return "rsp"
+	}
+	// r8..r15 and their 32/16/8-bit aliases (r8d, r8w, r8b, ...).
+	if len(n) >= 2 && n[0] == 'r' && n[1] >= '0' && n[1] <= '9' {
+		i := 1
+		for i < len(n) && n[i] >= '0' && n[i] <= '9' {
+			i += 1
+		}
+		return n[:i]
+	}
+	return n
+}
+
 // resolve_asm_body_consts records the constants named by an asm template's
 // body text so the emitter can encode them as immediate operands. The body is
 // opaque text, so names are collected lexically; the emitter still gives
@@ -34880,6 +34909,21 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		for cname in apd.asm_clobbers {
 			append_fast(&cp.asm_clobbers, cname)
+		}
+		// An output's register is written by the template already, so naming
+		// it in '#clobber' is a conflict (the official checker rejects it).
+		for am in cp.asm_outs {
+			if am.reg == "" {
+				continue
+			}
+			canon := asm_reg_canonical(am.reg)
+			for cname in cp.asm_clobbers {
+				if asm_reg_canonical(cname) == canon {
+					diag.add(diags, apd.name_pos, "'asm' output '%s' is pinned to %s, which '#clobber' also names; an output's register is already written, so remove the '#clobber'", am.name, am.reg)
+					valid = false
+					break
+				}
+			}
 		}
 		cp.is_variadic = apd.variadic
 		cp.context_local = -1
