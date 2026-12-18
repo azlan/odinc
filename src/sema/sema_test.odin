@@ -701,6 +701,57 @@ main :: proc() -> int {
 }
 
 @(test)
+test_key_index_cache :: proc(t: ^testing.T) {
+	cache := key_index_cache_make(8)
+	defer key_index_cache_destroy(&cache)
+
+	// Increasing indices take the O(1) append fast path.
+	testing.expect(t, key_index_add_index(&cache, 0))
+	testing.expect(t, key_index_add_index(&cache, 1))
+	testing.expect(t, key_index_add_index(&cache, 2))
+	// A covered index is a duplicate, in the fast path's interval and in one
+	// appended out of order.
+	testing.expect(t, !key_index_add_index(&cache, 1))
+	testing.expect(t, key_index_add_index(&cache, 10))
+	testing.expect(t, !key_index_add_index(&cache, 10))
+	testing.expect(t, key_index_add_index(&cache, 5))
+	testing.expect(t, !key_index_add_index(&cache, 5))
+
+	// Ranges merge into an intersecting interval and are rejected.
+	testing.expect(t, key_index_add_range(&cache, 20, 30))
+	testing.expect(t, !key_index_add_range(&cache, 25, 40))
+	testing.expect(t, !key_index_add_index(&cache, 30))
+	testing.expect(t, !key_index_add_index(&cache, 40))
+	// Extending an earlier interval must keep the max covered index exact:
+	// [0,2] merged with [3,8] covers 3 even though [10,10] and [20,30] exist.
+	testing.expect(t, key_index_add_range(&cache, 3, 4))
+	testing.expect(t, !key_index_add_range(&cache, 2, 8))
+	testing.expect(t, !key_index_add_index(&cache, 8))
+	testing.expect(t, key_index_add_index(&cache, 11))
+}
+
+@(test)
+test_literal_has_designators :: proc(t: ^testing.T) {
+	e: ast.Expr
+	testing.expect(t, !literal_has_designators(&e))
+
+	e.key_exprs = make([]^ast.Expr, 2)
+	defer delete(e.key_exprs)
+	testing.expect(t, !literal_has_designators(&e))
+	k := new(ast.Expr)
+	defer free(k)
+	e.key_exprs[1] = k
+	testing.expect(t, literal_has_designators(&e))
+
+	e2: ast.Expr
+	e2.arg_names = make([]string, 1)
+	defer delete(e2.arg_names)
+	testing.expect(t, !literal_has_designators(&e2))
+	e2.arg_names[0] = "x"
+	testing.expect(t, literal_has_designators(&e2))
+}
+
+@(test)
 test_check_string_ordering :: proc(t: ^testing.T) {
 	file: source.File
 	defer source.file_destroy(&file)
