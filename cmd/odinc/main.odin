@@ -22,9 +22,9 @@ apply_parser_arg :: proc(arg: string) -> bool {
 	}
 	name := arg[len("-parser:"):]
 	switch name {
-	case "parser2":
+	case "parser2", "default":
 		driver.set_parser_choice(.Parser2)
-	case "production", "default", "parser":
+	case "production", "parser":
 		driver.set_parser_choice(.Production)
 	case:
 		fmt.eprintfln("odinc: unknown parser %q (expected parser2 or production)", name)
@@ -75,9 +75,9 @@ apply_lazy_bodies_arg :: proc(arg: string) -> bool {
 apply_parser_env :: proc() {
 	if v, ok := os.lookup_env("ODINC_PARSER", context.allocator); ok && v != "" {
 		switch v {
-		case "parser2":
+		case "parser2", "default":
 			driver.set_parser_choice(.Parser2)
-		case "production", "default", "parser":
+		case "production", "parser":
 			driver.set_parser_choice(.Production)
 		}
 	}
@@ -104,7 +104,7 @@ print_usage :: proc() {
 	fmt.println("usage:")
 	fmt.println("  odinc version")
 	fmt.println("  odinc help")
-	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct|llvm] [-emit-llvm] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off] [-parser:parser2] [-parser2-lexer:lexer2|legacy] [-lazy-bodies:on|off]")
+	fmt.println("  odinc build <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct|llvm] [-emit-llvm] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off] [-parser:parser2|production] [-parser2-lexer:lexer2|legacy] [-lazy-bodies:on|off]")
 	fmt.println("  odinc check <file.odin> [-show-timings]")
 	fmt.println("  odinc test <file.odin> [-o <path>] [-show-timings] [-no-cache] [-backend:ssa|direct|llvm] [-emit-llvm] [-ssa-regalloc:linear|spill] [-ssa-passes:basic|off]")
 	fmt.println("  odinc _spike -o <path>    build the temporary raw-syscall backend spike")
@@ -195,6 +195,10 @@ main :: proc() {
 	// largest remaining cost of a check. ODINC_LAZY_BODIES=off or
 	// -lazy-bodies:off restores the eager parse.
 	driver.set_lazy_bodies(true)
+	// parser2 is the default frontend. Set it through the driver so the
+	// package loader sees it too (packages.parser2_enabled); ODINC_PARSER or
+	// -parser:production switch back to the production parser.
+	driver.set_parser_choice(.Parser2)
 	apply_parser_env()
 	if len(args) < 2 {
 		print_usage()

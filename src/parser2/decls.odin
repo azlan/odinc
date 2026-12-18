@@ -1241,9 +1241,10 @@ parse_file :: proc(p: ^Parser) -> bool {
 	return p.error_count == 0
 }
 
-// parse_official is the experimental entry point. It mirrors the official
+// parse_official is the parser2 entry point. It mirrors the official
 // compiler's parse_file phase (parser.cpp) but is independent from our
-// production parser and is not used by the default pipeline.
+// production parser. It is the default frontend (see cmd/odinc); the
+// production parser stays available with -parser:production.
 //
 // `tokens` is the official-shaped stream produced by lexer2 (comments, file
 // tags and newline semicolons included). When `lazy` is set, procedure bodies

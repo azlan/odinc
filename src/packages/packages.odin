@@ -2106,9 +2106,10 @@ nested_seed_for_path :: proc(path: string, file_index: int) -> int {
 	return int(h & 0x3fffffff) * 100000 + file_index * 1000
 }
 
-// parser2_enabled selects the experimental parser2 frontend (with lowering
-// to ast.File) instead of the production parser for every file parsed in this
-// process. Set by the driver from the CLI flag or ODINC_PARSER.
+// parser2_enabled selects the parser2 frontend (with lowering to ast.File)
+// instead of the production parser for every file parsed in this process.
+// parser2 is the default; set_parser_choice in the driver sets this from the
+// startup default, the CLI flag or ODINC_PARSER.
 parser2_enabled: bool
 
 // parser2_legacy_lexer makes parser2 use the retired adapter over the
