@@ -8338,6 +8338,86 @@ main :: proc() {
 	fmt.println("cpuid_ok")
 }'
 
+build_and_run crc32_hw_matches_bitwise 0 'package main
+
+import "core:hash"
+import "core:os"
+
+crc32_bitwise :: proc(data: []byte) -> u32 {
+	crc := u32(0xFFFFFFFF)
+	for b in data {
+		crc ~= u32(b)
+		for _ in 0 ..< 8 {
+			crc = (crc >> 1) ~ (0xEDB88320 if crc & 1 != 0 else 0)
+		}
+	}
+	return ~crc
+}
+
+main :: proc() {
+	data: [520]byte
+	for i in 0 ..< len(data) {
+		data[i] = byte(i * 37 + 11)
+	}
+	for n in 0 ..= len(data) {
+		want := crc32_bitwise(data[:n])
+		got := hash.crc32(data[:n])
+		if got != want {
+			os.exit(1)
+		}
+	}
+	// Seeded and split runs.
+	whole := hash.crc32(data[:])
+	if hash.crc32(data[123:], hash.crc32(data[:123])) != whole {
+		os.exit(2)
+	}
+}'
+
+build_and_run crc32c_instruction 0 'package main
+
+import "core:os"
+import "core:simd/x86"
+
+crc32c_bitwise :: proc(crc: u32, data: []byte) -> u32 {
+	c := crc
+	for b in data {
+		c ~= u32(b)
+		for _ in 0 ..< 8 {
+			c = (c >> 1) ~ (0x82F63B78 if c & 1 != 0 else 0)
+		}
+	}
+	return c
+}
+
+@(enable_target_feature="sse4.2")
+main :: proc() {
+	data: [64]byte
+	for i in 0 ..< len(data) {
+		data[i] = byte(i * 7 + 3)
+	}
+	crc := u32(0xFFFFFFFF)
+	for b in data[:16] {
+		crc = x86._mm_crc32_u8(crc, b)
+	}
+	crc = x86._mm_crc32_u16(crc, u16(data[16]) | u16(data[17]) << 8)
+	crc = x86._mm_crc32_u32(crc, u32(data[18]) | u32(data[19]) << 8 | u32(data[20]) << 16 | u32(data[21]) << 24)
+	raw: [8]byte
+	copy(raw[:], data[22:30])
+	w := x86._mm_crc32_u64(u64(crc), transmute(u64)raw)
+	crc = u32(w)
+	if crc != crc32c_bitwise(0xFFFFFFFF, data[:30]) {
+		os.exit(1)
+	}
+	// The well-known CRC32C check value of "123456789".
+	c := u32(0xFFFFFFFF)
+	for b in transmute([]byte)string("123456789") {
+		c = x86._mm_crc32_u8(c, b)
+	}
+	if ~c != 0xE3069283 {
+		os.exit(2)
+	}
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if "$ODIN_BIN" build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then

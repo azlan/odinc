@@ -616,6 +616,34 @@ cpuid :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0xA2) }
 // xgetbv: state component selector in ecx; results in eax and edx.
 xgetbv :: proc(e: ^Emitter) { append(&e.code, 0x0F, 0x01, 0xD0) }
 
+// pclmulqdq xmm, xmm, imm8: carry-less product of selected 64-bit halves.
+pclmulqdq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) {
+	append(&e.code, 0x66)
+	emit_rex_bits(e, false, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
+	append(&e.code, 0x0F, 0x3A, 0x44, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07), imm)
+}
+
+// movhlps xmm1, xmm2: xmm1[63:0] = xmm2[127:64].
+movhlps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) {
+	emit_sse_rr(e, 0, 0x12, u8(dst), u8(src), false)
+}
+
+// crc32 r32/r64, r/m8|16|32|64 (SSE4.2, CRC32C polynomial). The operand size
+// of `src` selects the instruction form; `dst` is always the accumulator.
+crc32_reg_reg :: proc(e: ^Emitter, dst, src: Reg, src_size: int) {
+	wide := src_size == 8
+	if src_size == 2 {
+		append(&e.code, 0x66)
+	}
+	append(&e.code, 0xF2)
+	emit_rex_bits(e, wide, (u8(dst) & 0x08) != 0, false, (u8(src) & 0x08) != 0)
+	if src_size == 1 {
+		append(&e.code, 0x0F, 0x38, 0xF0, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	} else {
+		append(&e.code, 0x0F, 0x38, 0xF1, 0xC0 | ((u8(dst) & 0x07) << 3) | (u8(src) & 0x07))
+	}
+}
+
 // bswap r64
 bswap_r64 :: proc(e: ^Emitter, reg: Reg) {
 	emit_rex_bits(e, true, false, false, (u8(reg) & 0x08) != 0)

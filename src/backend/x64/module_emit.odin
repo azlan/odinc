@@ -1598,27 +1598,33 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	}
 
 	off := 0
-	if is_indirect {
-		mov_r64_m64(e, .R11, .RBP, -i32(target_temp_off))
-		call_r64(e, .R11)
-	} else {
-		off = call_rel32(e)
+	inline_lowered := false
+	if !is_indirect && callee_proc != nil && callee_proc.is_foreign && is_stub_runtime_foreign(callee_proc) {
+		inline_lowered = emit_lowered_intrinsic(p, call_expr, callee_proc.foreign_link_name, stage_offsets[:])
 	}
-	if !is_indirect && callee_proc.is_foreign && !is_stub_runtime_foreign(callee_proc) {
-		symbol := callee_proc.foreign_link_name
-		if symbol == "" {
-			symbol = callee_proc.name
+	if !inline_lowered {
+		if is_indirect {
+			mov_r64_m64(e, .R11, .RBP, -i32(target_temp_off))
+			call_r64(e, .R11)
+		} else {
+			off = call_rel32(e)
 		}
-		symbol = foreign_symbol_name(symbol)
-		append(&p.m.relocations, elf.Relocation{
-			offset = u64(off),
-			kind = .PLT32,
-			target = .Symbol,
-			symbol = symbol,
-			addend = -4,
-		})
-	} else if !is_indirect {
-		append(&p.m.call_fixups, Call_Fixup{disp_offset = off, callee = callee})
+		if !is_indirect && callee_proc.is_foreign && !is_stub_runtime_foreign(callee_proc) {
+			symbol := callee_proc.foreign_link_name
+			if symbol == "" {
+				symbol = callee_proc.name
+			}
+			symbol = foreign_symbol_name(symbol)
+			append(&p.m.relocations, elf.Relocation{
+				offset = u64(off),
+				kind = .PLT32,
+				target = .Symbol,
+				symbol = symbol,
+				addend = -4,
+			})
+		} else if !is_indirect {
+			append(&p.m.call_fixups, Call_Fixup{disp_offset = off, callee = callee})
+		}
 	}
 	if total_stack > 0 {
 		add_r64_imm32(e, .RSP, u32(total_stack))
