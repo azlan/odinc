@@ -30493,18 +30493,18 @@ strings_contains :: proc(haystack, needle: string) -> bool #no_bounds_check {
 }
 
 @(private)
-register_top_name :: proc(names: ^map[string]bool, name: string, pos: int, diags: ^diag.List) -> bool {
+register_top_name :: proc(names: ^strtab.Str_Table(bool), name: string, pos: int, diags: ^diag.List) -> bool {
 	if name == "_" || (len(name) >= 2 && name[len(name) - 2] == '$' && name[len(name) - 1] == '_') {
 		return true
 	}
-	if _, exists := names^[name]; exists {
+	if _, exists := strtab.get(names, name); exists {
 		if is_nested_decl_name(name) {
 			return true
 		}
 		diag.add(diags, pos, "duplicate top-level name '%s'", name)
 		return false
 	}
-	names^[name] = true
+	_, _ = strtab.set(names, name, true)
 	return true
 }
 
@@ -31511,8 +31511,9 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	// Top-level names are unique across procedures, constants, and globals.
 	// Presize: the map holds one entry per top-level declaration, and growth
 	// rehashes every long mangled name.
-	names := make(map[string]bool, len(file.procs) + len(file.consts) + len(file.globals) + len(file.structs) + len(file.enums) + len(file.distincts) + len(file.proc_types) + len(file.bit_sets) + len(file.simd_types) + len(file.unions))
-	defer delete(names)
+	names: strtab.Str_Table(bool)
+	strtab.init(&names, len(file.procs) + len(file.consts) + len(file.globals) + len(file.structs) + len(file.enums) + len(file.distincts) + len(file.proc_types) + len(file.bit_sets) + len(file.simd_types) + len(file.unions))
+	defer strtab.destroy(&names)
 	main_count := 0
 	for &apd in file.procs {
 		if apd.name == "main" {
@@ -31522,15 +31523,15 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 				valid = false
 			}
 		}
-		if _, seen_proc_name := names[apd.name]; !seen_proc_name {
-			names[apd.name] = true
+		if _, seen_proc_name := strtab.get(&names, apd.name); !seen_proc_name {
+			_, _ = strtab.set(&names, apd.name, true)
 		}
 	}
 	for &cd in file.consts {
 		if cd.when_cond != nil {
 			// When-guarded consts may share a name across branches; the
 			// active one is selected at const resolution.
-			names[cd.name] = true
+			_, _ = strtab.set(&names, cd.name, true)
 			continue
 		}
 		if !register_top_name(&names, cd.name, cd.name_pos, diags) {
