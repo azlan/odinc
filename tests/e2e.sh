@@ -307,6 +307,73 @@ main :: proc() { puts("dyn-no-tools") }' > "$TMP/$name.odin"
 	pass=$((pass + 1))
 }
 
+# C calls back into Odin code through @(export): the C object is linked by the
+# built-in linker as a plain object, and the exported procedures (one plain, one
+# @(link_name)-renamed) must be published as global symbols. Needs a C compiler;
+# skipped without one, like the optional LLVM cases.
+export_c_callback() {
+	local name="export_c_callback"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+extern int odin_add(int a, int b);
+extern int odin_renamed(int x);
+
+int c_entry(void) {
+	return odin_add(40, 2) + odin_renamed(0);
+}
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+foreign import cobj "$name.o"
+
+foreign cobj {
+	c_entry :: proc() -> i32 ---
+}
+
+@(export)
+odin_add :: proc "c" (a, b: i32) -> i32 {
+	return a + b
+}
+
+@(export)
+@(link_name="odin_renamed")
+renamed :: proc "c" (x: i32) -> i32 {
+	return x
+}
+
+main :: proc() {
+	if c_entry() != 42 {
+		panic("C callback did not reach the exported procedures")
+	}
+}
+ODIN_EOF
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (C object called @(export) and @(link_name) procedures)"
+	pass=$((pass + 1))
+}
+
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
 
 # Optional LLVM backend: build through -backend:llvm when clang is available.
@@ -1009,6 +1076,84 @@ main :: proc() -> int {
 	return no_such_function()
 }'
 
+# --- @(export) / @(link_name) -------------------------------------------------
+
+# An exported procedure is a linker root: it is emitted even when no Odin code
+# calls it. The marker string only exists in the binary if the body was emitted.
+build_and_run_with_binary_needle export_uncalled 0 "" "odinc_export_marker_9101" 'package main
+
+@(export)
+never_called :: proc() -> cstring {
+	return "odinc_export_marker_9101"
+}
+
+main :: proc() {}'
+
+build_and_run_with_binary_needle export_link_name 0 "" "odinc_export_marker_9102" 'package main
+
+@(export)
+@(link_name="renamed_marker_proc")
+never_called :: proc() -> cstring {
+	return "odinc_export_marker_9102"
+}
+
+main :: proc() {}'
+
+# The body of an exported procedure is checked even though nothing calls it.
+expect_reject export_body_checked "undeclared identifier" 'package main
+
+@(export)
+bad :: proc() { _ = does_not_exist }
+
+main :: proc() {}'
+
+expect_reject export_foreign "foreign procedure cannot have" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	@(export) puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() {}'
+
+expect_reject export_no_body "must have a body" 'package main
+
+@(export) nope :: proc() ---
+
+main :: proc() {}'
+
+expect_reject export_duplicate "Non-unique linking name" 'package main
+
+@(export) a :: proc() {}
+@(link_name="a") b :: proc() {}
+
+main :: proc() {}'
+
+expect_reject export_main_reserved "reserved for internal use" 'package main
+
+@(export) main :: proc() {}'
+
+expect_reject export_blank "blank identifier" 'package main
+
+@(export) _ :: proc() {}
+
+main :: proc() {}'
+
+expect_reject export_bad_value "Expected either a boolean or no parameter" 'package main
+
+@(export=1) a :: proc() {}
+
+main :: proc() {}'
+
+# `@(export=false)` is not an export: the marker is absent and no symbol is
+# published (the build must simply succeed).
+build_and_run export_false 0 'package main
+
+@(export=false)
+not_exported :: proc() {}
+
+main :: proc() {}'
+
 
 build_and_run const_forward_reference 42 'package main
 DOUBLE :: N * 2
@@ -1705,6 +1850,7 @@ main :: proc() { x := len(1) }'
 
 static_build_without_tools
 dynamic_build_without_tools
+export_c_callback
 build_and_run string_len_local 5 'package main
 main :: proc() -> int { s := "hello"; return len(s) }'
 
