@@ -6196,6 +6196,17 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run return_map_index_multi 42 'package main
+lookup :: proc(m: map[string]int, k: string) -> (int, bool) {
+	return m[k]
+}
+main :: proc() -> int {
+	m := map[string]int{"a" = 3}
+	if v, ok := lookup(m, "a"); !ok || v != 3 { return 1 }
+	if v, ok := lookup(m, "missing"); ok || v != 0 { return 2 }
+	return 42
+}'
+
 build_and_run overflow_edge_cases 42 'package main
 import "base:intrinsics"
 main :: proc() -> int {
