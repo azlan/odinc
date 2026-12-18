@@ -712,7 +712,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		if !p_ok {
 			break
 		}
-		append(&d.procs, p)
+		append_fast(&d.procs, p)
 	}
 	if fail(ii, sr) {
 		return d, false
@@ -754,7 +754,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 			delete(g.inits)
 			break
 		}
-		append(&d.globals, g)
+		append_fast(&d.globals, g)
 	}
 	if fail(ii, sr) {
 		return d, false
@@ -766,7 +766,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		cd.name = er_string(sr)
 		cd.value = ir_const_value(ii, sr)
 		if fail(ii, sr) { break }
-		append(&d.consts, cd)
+		append_fast(&d.consts, cd)
 	}
 	if fail(ii, sr) {
 		return d, false
@@ -779,7 +779,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		sref := er_ref(sr)
 		shape.id = resolve_ref(ii, sref)
 		if fail(ii, sr) { break }
-		append(&d.shapes, shape)
+		append_fast(&d.shapes, shape)
 	}
 	if fail(ii, sr) {
 		return d, false
@@ -791,7 +791,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		e.name = er_string(sr)
 		e.value = er_int(sr)
 		if fail(ii, sr) { break }
-		append(&d.const_array_lens, e)
+		append_fast(&d.const_array_lens, e)
 	}
 	if fail(ii, sr) {
 		return d, false
@@ -803,7 +803,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		e.name = er_string(sr)
 		e.value = er_int(sr)
 		if fail(ii, sr) { break }
-		append(&d.global_array_lens, e)
+		append_fast(&d.global_array_lens, e)
 	}
 	if fail(ii, sr) {
 		return d, false
@@ -816,7 +816,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		inst.template = er_string(sr)
 		inst.signature, _ = ir_proc(ii, sr)
 		if fail(ii, sr) { break }
-		append(&d.insts, inst)
+		append_fast(&d.insts, inst)
 	}
 	if fail(ii, sr) {
 		return d, false
@@ -840,7 +840,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 			break
 		}
 		g.members = members
-		append(&d.groups, g)
+		append_fast(&d.groups, g)
 	}
 	if fail(ii, sr) {
 		return d, false
@@ -862,7 +862,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 			break
 		}
 		gt.poly_names = poly
-		append(&d.generic_templates, gt)
+		append_fast(&d.generic_templates, gt)
 	}
 	if fail(ii, sr) {
 		return d, false
@@ -876,7 +876,7 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		idref := er_ref(sr)
 		ginst.id = resolve_ref(ii, idref)
 		if fail(ii, sr) { break }
-		append(&d.generic_insts, ginst)
+		append_fast(&d.generic_insts, ginst)
 	}
 	if fail(ii, sr) {
 		return d, false

@@ -297,9 +297,9 @@ ew_name_map :: proc(w: ^[dynamic]u8, t: ^Table, m: map[string]ID, keep: []bool, 
 			continue
 		}
 		if int(v) < builtin {
-			append(&keys, k)
+			append_fast(&keys, k)
 		} else if int(v) < len(keep) && keep[v] {
-			append(&keys, k)
+			append_fast(&keys, k)
 		}
 	}
 	slice.sort(keys[:])
@@ -316,7 +316,7 @@ ew_int_map :: proc(w: ^[dynamic]u8, m: map[string]int, pkg: int = -1) {
 	defer delete(keys)
 	for k in m {
 		if entry_belongs_to_pkg(k, pkg) {
-			append(&keys, k)
+			append_fast(&keys, k)
 		}
 	}
 	slice.sort(keys[:])
@@ -333,7 +333,7 @@ ew_string_map :: proc(w: ^[dynamic]u8, m: map[string]string, pkg: int = -1) {
 	defer delete(keys)
 	for k in m {
 		if entry_belongs_to_pkg(k, pkg) {
-			append(&keys, k)
+			append_fast(&keys, k)
 		}
 	}
 	slice.sort(keys[:])
@@ -350,7 +350,7 @@ ew_u64_map :: proc(w: ^[dynamic]u8, m: map[string]u64, pkg: int = -1) {
 	defer delete(keys)
 	for k in m {
 		if entry_belongs_to_pkg(k, pkg) {
-			append(&keys, k)
+			append_fast(&keys, k)
 		}
 	}
 	slice.sort(keys[:])
@@ -375,7 +375,7 @@ interface_export :: proc(t: ^Table, keep: []bool, enums: []Interface_Enum = nil,
 	defer key_memo_destroy(&key_memo)
 	w: [dynamic]u8
 	for b in EXPORT_MAGIC {
-		append(&w, b)
+		append_fast(&w, b)
 	}
 	ew_u16(&w, INTERFACE_FORMAT_VERSION)
 	ew_u16(&w, INTERFACE_FLAG_DELTA)
@@ -492,7 +492,7 @@ er_record_payload :: proc(r: ^Export_Reader, key: string) -> Record {
 			if r.err != .None {
 				break
 			}
-			append(&fields, f)
+			append_fast(&fields, f)
 		}
 		rec.payload.fields = fields
 		rec.payload.size = er_int(r)
@@ -509,7 +509,7 @@ er_record_payload :: proc(r: ^Export_Reader, key: string) -> Record {
 			if r.err != .None {
 				break
 			}
-			append(&variants, v)
+			append_fast(&variants, v)
 		}
 		rec.payload.variants = variants
 		rec.payload.size = er_int(r)
@@ -530,7 +530,7 @@ er_record_payload :: proc(r: ^Export_Reader, key: string) -> Record {
 			if r.err != .None {
 				break
 			}
-			append(&params, v)
+			append_fast(&params, v)
 		}
 		rec.payload.params = params
 		n_returns := er_count(r)
@@ -540,7 +540,7 @@ er_record_payload :: proc(r: ^Export_Reader, key: string) -> Record {
 			if r.err != .None {
 				break
 			}
-			append(&returns, v)
+			append_fast(&returns, v)
 		}
 		rec.payload.returns = returns
 		n_names := er_count(r)
@@ -743,7 +743,7 @@ materialize_record :: proc(ii: ^Interface_Import, rec: ^Record) -> ID {
 			sd.is_raw_union = rec.payload.is_raw_union
 			sd.is_packed = rec.payload.is_packed
 			sd.align_override = rec.payload.align_override
-			append(&ii.pending_structs, rec.key)
+			append_fast(&ii.pending_structs, rec.key)
 		case .Union:
 			placeholder := name
 			if !named {
@@ -760,7 +760,7 @@ materialize_record :: proc(ii: ^Interface_Import, rec: ^Record) -> ID {
 			ud.no_nil = rec.payload.no_nil
 			ud.shared_nil = rec.payload.shared_nil
 			ud.complete = rec.payload.complete
-			append(&ii.pending_unions, rec.key)
+			append_fast(&ii.pending_unions, rec.key)
 		}
 	}
 	if id == INVALID || ii.err != .None {
@@ -815,7 +815,7 @@ patch_pending_aggregates :: proc(ii: ^Interface_Import) {
 					return
 				}
 				sd := struct_data(ii.t, id)
-				append(&sd.fields, Field{
+				append_fast(&sd.fields, Field{
 					name       = strings.clone(f.name),
 					type       = ft,
 					offset     = f.offset,
@@ -839,7 +839,7 @@ patch_pending_aggregates :: proc(ii: ^Interface_Import) {
 					return
 				}
 				ud := union_data(ii.t, id)
-				append(&ud.variants, vt)
+				append_fast(&ud.variants, vt)
 			}
 		}
 	}
@@ -1010,7 +1010,7 @@ interface_import :: proc(t: ^Table, data: []u8, enums_out: ^[dynamic]Interface_E
 			if r.err != .None {
 				break
 			}
-			append(&members, m)
+			append_fast(&members, m)
 		}
 		if r.err != .None {
 			delete(members)
@@ -1129,7 +1129,7 @@ package_interface_nodes :: proc(t: ^Table, pkg: int, include_dependencies: bool)
 	defer delete(roots)
 	for i in 0 ..< len(t.infos) {
 		if keep[i] {
-			append(&roots, ID(i))
+			append_fast(&roots, ID(i))
 		}
 	}
 	package_interface_close_over(t, keep, roots[:])
@@ -1145,7 +1145,7 @@ package_interface_close_over :: proc(t: ^Table, keep: []bool, roots: []ID) {
 	defer delete(work)
 	for i in 0 ..< len(keep) {
 		if keep[i] {
-			append(&work, ID(i))
+			append_fast(&work, ID(i))
 		}
 	}
 	add_root :: proc(keep: []bool, work: ^[dynamic]ID, child: ID, builtin: int) {

@@ -1,7 +1,22 @@
 package diag
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
+
+// append_fast is append() without the runtime call on the common path (see
+// parser.append_fast).
+@(private)
+append_fast :: #force_inline proc(arr: ^[dynamic]$T, v: T) #no_bounds_check {
+	raw := (^runtime.Raw_Dynamic_Array)(arr)
+	if raw.len < raw.cap {
+		data := transmute([^]T)raw.data
+		data[raw.len] = v
+		raw.len += 1
+	} else {
+		append(arr, v)
+	}
+}
 
 Item :: struct {
 	pos: int,
@@ -23,7 +38,7 @@ add :: proc(list: ^List, pos: int, format: string, args: ..any) {
 	// or a single string argument.
 	if len(args) == 0 {
 		if strings.index_byte(format, '%') < 0 {
-			append(&list.items, Item{pos = pos, message = strings.clone(format, context.allocator)})
+			append_fast(&list.items, Item{pos = pos, message = strings.clone(format, context.allocator)})
 			return
 		}
 	} else if len(args) == 1 {
@@ -36,16 +51,16 @@ add :: proc(list: ^List, pos: int, format: string, args: ..any) {
 				copy(buf, prefix)
 				copy(buf[len(prefix):], s)
 				copy(buf[len(prefix) + len(s):], suffix)
-				append(&list.items, Item{pos = pos, message = string(buf)})
+				append_fast(&list.items, Item{pos = pos, message = string(buf)})
 				return
 			}
 		}
 	}
-	append(&list.items, Item{pos = pos, message = fmt.aprintf(format, ..args)})
+	append_fast(&list.items, Item{pos = pos, message = fmt.aprintf(format, ..args)})
 }
 
 add_message :: proc(list: ^List, pos: int, message: string) {
-	append(&list.items, Item{pos = pos, message = message})
+	append_fast(&list.items, Item{pos = pos, message = message})
 }
 
 add_at :: proc(list: ^List, file: string, line, col: int, format: string, args: ..any) {
@@ -53,7 +68,7 @@ add_at :: proc(list: ^List, file: string, line, col: int, format: string, args: 
 	if file != "" {
 		file_copy = strings.clone(file, context.allocator)
 	}
-	append(&list.items, Item{
+	append_fast(&list.items, Item{
 		file = file_copy,
 		line = line,
 		col = col,

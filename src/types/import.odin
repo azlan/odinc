@@ -157,7 +157,7 @@ er_struct_data :: proc(r: ^Export_Reader) -> Struct_Data {
 		if r.err != .None {
 			break
 		}
-		append(&fields, f)
+		append_fast(&fields, f)
 	}
 	sd.fields = fields
 	sd.size = er_int(r)
@@ -179,7 +179,7 @@ er_proc_data :: proc(r: ^Export_Reader) -> Proc_Data {
 		if r.err != .None {
 			break
 		}
-		append(&params, v)
+		append_fast(&params, v)
 	}
 	pd.params = params
 	n_returns := er_count(r)
@@ -189,7 +189,7 @@ er_proc_data :: proc(r: ^Export_Reader) -> Proc_Data {
 		if r.err != .None {
 			break
 		}
-		append(&returns, v)
+		append_fast(&returns, v)
 	}
 	pd.returns = returns
 	n_names := er_count(r)
@@ -221,7 +221,7 @@ er_union_data :: proc(r: ^Export_Reader) -> Union_Data {
 		if r.err != .None {
 			break
 		}
-		append(&variants, v)
+		append_fast(&variants, v)
 	}
 	ud.variants = variants
 	ud.size = er_int(r)
@@ -409,8 +409,8 @@ import_append_info :: proc(st: ^Import_State, i: int) -> ID {
 	info := src
 	info.name = strings.clone(src.name)
 	info.owns_name = true
-	append(&st.t.infos, info)
-	append(&st.new_nodes, i)
+	append_fast(&st.t.infos, info)
+	append_fast(&st.new_nodes, i)
 	return ID(len(st.t.infos) - 1)
 }
 
@@ -436,10 +436,10 @@ import_struct_side :: proc(st: ^Import_State, src_index: int) -> int {
 			tag        = strings.clone(f.tag),
 		}
 	}
-	append(&st.t.structs, sd)
+	append_fast(&st.t.structs, sd)
 	dst := len(st.t.structs) - 1
 	st.struct_remap[src_index] = dst
-	append(&st.pending_structs, src_index)
+	append_fast(&st.pending_structs, src_index)
 	return dst
 }
 
@@ -458,10 +458,10 @@ import_union_side :: proc(st: ^Import_State, src_index: int) -> int {
 	for v, i in su.variants {
 		ud.variants[i] = v
 	}
-	append(&st.t.unions, ud)
+	append_fast(&st.t.unions, ud)
 	dst := len(st.t.unions) - 1
 	st.union_remap[src_index] = dst
-	append(&st.pending_unions, src_index)
+	append_fast(&st.pending_unions, src_index)
 	return dst
 }
 
@@ -550,10 +550,10 @@ import_materialize_proc :: proc(st: ^Import_State, i: int) -> ID {
 				}
 				npd.param_names = names
 			}
-			append(&st.t.proc_types, npd)
+			append_fast(&st.t.proc_types, npd)
 			matched = len(st.t.proc_types) - 1
-			append(&st.t.infos, Info{kind = .Procedure, size = 8, align = 8, name = "proc", proc_index = matched})
-			append(&st.t.proc_infos, ID(len(st.t.infos) - 1))
+			append_fast(&st.t.infos, Info{kind = .Procedure, size = 8, align = 8, name = "proc", proc_index = matched})
+			append_fast(&st.t.proc_infos, ID(len(st.t.infos) - 1))
 		} else {
 			delete(params)
 			delete(returns)
@@ -569,7 +569,7 @@ import_materialize_proc :: proc(st: ^Import_State, i: int) -> ID {
 	if import_nominal_name(st, i) != "" {
 		id := import_append_info(st, i)
 		st.t.infos[id].proc_index = pi
-		append(&st.t.proc_infos, id)
+		append_fast(&st.t.proc_infos, id)
 		return id
 	}
 	for pid in st.t.proc_infos {
@@ -1011,7 +1011,7 @@ import_merge_maps :: proc(st: ^Import_State) -> bool {
 				return false
 			}
 		} else {
-			append(&t.missing_member_positions, pos)
+			append_fast(&t.missing_member_positions, pos)
 		}
 	}
 	return true
@@ -1052,7 +1052,7 @@ import_table :: proc(t: ^Table, data: []u8) -> Export_Error {
 		return r.err
 	}
 	for _ in 0 ..< n_infos {
-		append(&dm.infos, er_info(&r))
+		append_fast(&dm.infos, er_info(&r))
 		if er_failed(&r) {
 			return r.err
 		}
@@ -1062,7 +1062,7 @@ import_table :: proc(t: ^Table, data: []u8) -> Export_Error {
 		return r.err
 	}
 	for _ in 0 ..< n_structs {
-		append(&dm.structs, er_struct_data(&r))
+		append_fast(&dm.structs, er_struct_data(&r))
 		if er_failed(&r) {
 			return r.err
 		}
@@ -1072,7 +1072,7 @@ import_table :: proc(t: ^Table, data: []u8) -> Export_Error {
 		return r.err
 	}
 	for _ in 0 ..< n_procs {
-		append(&dm.procs, er_proc_data(&r))
+		append_fast(&dm.procs, er_proc_data(&r))
 		if er_failed(&r) {
 			return r.err
 		}
@@ -1082,7 +1082,7 @@ import_table :: proc(t: ^Table, data: []u8) -> Export_Error {
 		return r.err
 	}
 	for _ in 0 ..< n_unions {
-		append(&dm.unions, er_union_data(&r))
+		append_fast(&dm.unions, er_union_data(&r))
 		if er_failed(&r) {
 			return r.err
 		}
@@ -1092,7 +1092,7 @@ import_table :: proc(t: ^Table, data: []u8) -> Export_Error {
 		return r.err
 	}
 	for _ in 0 ..< n_proc_infos {
-		append(&dm.proc_infos, er_id(&r))
+		append_fast(&dm.proc_infos, er_id(&r))
 		if er_failed(&r) {
 			return r.err
 		}
@@ -1134,7 +1134,7 @@ import_table :: proc(t: ^Table, data: []u8) -> Export_Error {
 		return r.err
 	}
 	for _ in 0 ..< n_positions {
-		append(&dm.positions, er_int(&r))
+		append_fast(&dm.positions, er_int(&r))
 		if er_failed(&r) {
 			return r.err
 		}

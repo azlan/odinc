@@ -467,7 +467,7 @@ export_table :: proc(t: ^Table) -> (data: []u8, err: Export_Error) {
 	}
 	w: [dynamic]u8
 	for b in EXPORT_MAGIC {
-		append(&w, b)
+		append_fast(&w, b)
 	}
 	ew_u16(&w, EXPORT_FORMAT_VERSION)
 	ew_u16(&w, 0)

@@ -1,7 +1,22 @@
 package types
 
+import "base:runtime"
 import "core:fmt"
 import "../ast"
+
+// append_fast is append() without the runtime call on the common path (see
+// parser.append_fast).
+@(private)
+append_fast :: #force_inline proc(arr: ^[dynamic]$T, v: T) #no_bounds_check {
+	raw := (^runtime.Raw_Dynamic_Array)(arr)
+	if raw.len < raw.cap {
+		data := transmute([^]T)raw.data
+		data[raw.len] = v
+		raw.len += 1
+	} else {
+		append(arr, v)
+	}
+}
 
 // Type IDs index a per-program type table. Equality of IDs means equal types.
 ID :: int
@@ -246,37 +261,37 @@ table_init :: proc(t: ^Table) {
 	t.anon_struct_shapes = make(map[string]ID)
 	t.anon_union_ids = make(map[uintptr]ID)
 	t.anon_enum_ids = make(map[uintptr]ID)
-	append(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
-	append(&t.infos, Info{kind = .Void, name = "void"})
-	append(&t.infos, Info{kind = .Int, size = 8, align = 8, name = "int"})
-	append(&t.infos, Info{kind = .Bool, size = 1, align = 1, name = "bool"})
-	append(&t.infos, Info{kind = .CString, size = 8, align = 8, name = "cstring"})
-	append(&t.infos, Info{kind = .String, size = 16, align = 8, elem = U8, name = "string"})
-	append(&t.infos, Info{kind = .U8, size = 1, align = 1, name = "u8"})
-	append(&t.infos, Info{kind = .F32, size = 4, align = 4, name = "f32"})
-	append(&t.infos, Info{kind = .F64, size = 8, align = 8, name = "f64"})
-	append(&t.infos, Info{kind = .I8, size = 1, align = 1, name = "i8"})
-	append(&t.infos, Info{kind = .I16, size = 2, align = 2, name = "i16"})
-	append(&t.infos, Info{kind = .I32, size = 4, align = 4, name = "i32"})
-	append(&t.infos, Info{kind = .I64, size = 8, align = 8, name = "i64"})
-	append(&t.infos, Info{kind = .U16, size = 2, align = 2, name = "u16"})
-	append(&t.infos, Info{kind = .U32, size = 4, align = 4, name = "u32"})
-	append(&t.infos, Info{kind = .U64, size = 8, align = 8, name = "u64"})
-	append(&t.infos, Info{kind = .Typeid, size = 8, align = 8, name = "typeid"})
-	append(&t.infos, Info{kind = .Rawptr, size = 8, align = 8, name = "rawptr"})
-	append(&t.infos, Info{kind = .Any, size = 16, align = 8, name = "any"})
-	append(&t.infos, Info{kind = .Complex64, size = 8, align = 4, elem = F32, name = "complex64"})
-	append(&t.infos, Info{kind = .Complex128, size = 16, align = 8, elem = F64, name = "complex128"})
-	append(&t.infos, Info{kind = .Dynamic, size = 40, align = 8, name = "[dynamic]"})
-	append(&t.infos, Info{kind = .Context, size = 8, align = 8, name = "context"})
+	append_fast(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
+	append_fast(&t.infos, Info{kind = .Void, name = "void"})
+	append_fast(&t.infos, Info{kind = .Int, size = 8, align = 8, name = "int"})
+	append_fast(&t.infos, Info{kind = .Bool, size = 1, align = 1, name = "bool"})
+	append_fast(&t.infos, Info{kind = .CString, size = 8, align = 8, name = "cstring"})
+	append_fast(&t.infos, Info{kind = .String, size = 16, align = 8, elem = U8, name = "string"})
+	append_fast(&t.infos, Info{kind = .U8, size = 1, align = 1, name = "u8"})
+	append_fast(&t.infos, Info{kind = .F32, size = 4, align = 4, name = "f32"})
+	append_fast(&t.infos, Info{kind = .F64, size = 8, align = 8, name = "f64"})
+	append_fast(&t.infos, Info{kind = .I8, size = 1, align = 1, name = "i8"})
+	append_fast(&t.infos, Info{kind = .I16, size = 2, align = 2, name = "i16"})
+	append_fast(&t.infos, Info{kind = .I32, size = 4, align = 4, name = "i32"})
+	append_fast(&t.infos, Info{kind = .I64, size = 8, align = 8, name = "i64"})
+	append_fast(&t.infos, Info{kind = .U16, size = 2, align = 2, name = "u16"})
+	append_fast(&t.infos, Info{kind = .U32, size = 4, align = 4, name = "u32"})
+	append_fast(&t.infos, Info{kind = .U64, size = 8, align = 8, name = "u64"})
+	append_fast(&t.infos, Info{kind = .Typeid, size = 8, align = 8, name = "typeid"})
+	append_fast(&t.infos, Info{kind = .Rawptr, size = 8, align = 8, name = "rawptr"})
+	append_fast(&t.infos, Info{kind = .Any, size = 16, align = 8, name = "any"})
+	append_fast(&t.infos, Info{kind = .Complex64, size = 8, align = 4, elem = F32, name = "complex64"})
+	append_fast(&t.infos, Info{kind = .Complex128, size = 16, align = 8, elem = F64, name = "complex128"})
+	append_fast(&t.infos, Info{kind = .Dynamic, size = 40, align = 8, name = "[dynamic]"})
+	append_fast(&t.infos, Info{kind = .Context, size = 8, align = 8, name = "context"})
 	{
 		scl := add_struct_placeholder(t, "Source_Code_Location")
 		sdata := struct_data(t, scl)
 		sdata.fields = make([dynamic]Field, 0, 4)
-		append(&sdata.fields, Field{name = "file_path", type = STRING, offset = 0})
-		append(&sdata.fields, Field{name = "line", type = I32, offset = 16})
-		append(&sdata.fields, Field{name = "column", type = I32, offset = 20})
-		append(&sdata.fields, Field{name = "procedure", type = STRING, offset = 24})
+		append_fast(&sdata.fields, Field{name = "file_path", type = STRING, offset = 0})
+		append_fast(&sdata.fields, Field{name = "line", type = I32, offset = 16})
+		append_fast(&sdata.fields, Field{name = "column", type = I32, offset = 20})
+		append_fast(&sdata.fields, Field{name = "procedure", type = STRING, offset = 24})
 		sdata.size = 40
 		sdata.align = 8
 		sdata.complete = true
@@ -284,8 +299,8 @@ table_init :: proc(t: ^Table) {
 		sinfo.size = 40
 		sinfo.align = 8
 	}
-	append(&t.infos, Info{kind = .I128, size = 16, align = 16, name = "i128"})
-	append(&t.infos, Info{kind = .U128, size = 16, align = 16, name = "u128"})
+	append_fast(&t.infos, Info{kind = .I128, size = 16, align = 16, name = "i128"})
+	append_fast(&t.infos, Info{kind = .U128, size = 16, align = 16, name = "u128"})
 	{
 		fmf := add_enum(t, "Fast_Math_Flag", INT)
 		fmfs := add_named_bit_set(t, "Fast_Math_Flags", fmf, 8)
@@ -311,18 +326,18 @@ table_init :: proc(t: ^Table) {
 		sf := add_enum(t, "Odin_Sanitizer_Flag", U32)
 		add_named_bit_set(t, "Odin_Sanitizer_Flags", sf, 32)
 	}
-	append(&t.infos, Info{kind = .Quaternion64, size = 8, align = 2, elem = F16, name = "quaternion64"})
-	append(&t.infos, Info{kind = .Quaternion128, size = 16, align = 4, elem = F32, name = "quaternion128"})
-	append(&t.infos, Info{kind = .Quaternion256, size = 32, align = 8, elem = F64, name = "quaternion256"})
-	append(&t.infos, Info{kind = .I32, size = 4, align = 4, elem = I32, name = "rune", is_rune = true})
+	append_fast(&t.infos, Info{kind = .Quaternion64, size = 8, align = 2, elem = F16, name = "quaternion64"})
+	append_fast(&t.infos, Info{kind = .Quaternion128, size = 16, align = 4, elem = F32, name = "quaternion128"})
+	append_fast(&t.infos, Info{kind = .Quaternion256, size = 32, align = 8, elem = F64, name = "quaternion256"})
+	append_fast(&t.infos, Info{kind = .I32, size = 4, align = 4, elem = I32, name = "rune", is_rune = true})
 	register_named_type(t, "rune", RUNE)
-	append(&t.infos, Info{kind = .F16, size = 2, align = 2, name = "f16"})
+	append_fast(&t.infos, Info{kind = .F16, size = 2, align = 2, name = "f16"})
 	register_named_type(t, "f16", F16)
-	append(&t.infos, Info{kind = .String, size = 16, align = 8, elem = U16, name = "string16", string_encoding = 1})
+	append_fast(&t.infos, Info{kind = .String, size = 16, align = 8, elem = U16, name = "string16", string_encoding = 1})
 	register_named_type(t, "string16", STRING16)
-	append(&t.infos, Info{kind = .CString, size = 8, align = 8, elem = U16, name = "cstring16", string_encoding = 1})
+	append_fast(&t.infos, Info{kind = .CString, size = 8, align = 8, elem = U16, name = "cstring16", string_encoding = 1})
 	register_named_type(t, "cstring16", CSTRING16)
-	append(&t.infos, Info{kind = .Complex64, size = 4, align = 2, elem = F16, name = "complex32"})
+	append_fast(&t.infos, Info{kind = .Complex64, size = 4, align = 2, elem = F16, name = "complex32"})
 	register_named_type(t, "complex32", COMPLEX32)
 	{
 		// SysV __va_list_tag used by intrinsics.c_va_list. (After all fixed
@@ -330,10 +345,10 @@ table_init :: proc(t: ^Table) {
 		vl := add_struct_placeholder(t, "c_va_list")
 		vdata := struct_data(t, vl)
 		vdata.fields = make([dynamic]Field, 0, 4)
-		append(&vdata.fields, Field{name = "gp_offset", type = U32, offset = 0})
-		append(&vdata.fields, Field{name = "fp_offset", type = U32, offset = 4})
-		append(&vdata.fields, Field{name = "overflow_arg_area", type = RAWPTR, offset = 8})
-		append(&vdata.fields, Field{name = "reg_save_area", type = RAWPTR, offset = 16})
+		append_fast(&vdata.fields, Field{name = "gp_offset", type = U32, offset = 0})
+		append_fast(&vdata.fields, Field{name = "fp_offset", type = U32, offset = 4})
+		append_fast(&vdata.fields, Field{name = "overflow_arg_area", type = RAWPTR, offset = 8})
+		append_fast(&vdata.fields, Field{name = "reg_save_area", type = RAWPTR, offset = 16})
 		vdata.size = 24
 		vdata.align = 8
 		vdata.complete = true
@@ -353,7 +368,7 @@ table_init :: proc(t: ^Table) {
 		name_copy := make([]u8, len(name))
 		copy(name_copy, name)
 		owned_name := string(name_copy)
-		append(&t2.infos, Info{
+		append_fast(&t2.infos, Info{
 			kind = uinfo.kind,
 			size = uinfo.size,
 			align = uinfo.align,
@@ -848,7 +863,7 @@ add_distinct :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 	copy(name_copy, name)
 	owned_name := string(name_copy)
 	uinfo := info_of(t, underlying)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = uinfo.kind,
 		size = uinfo.size,
 		align = uinfo.align,
@@ -885,7 +900,7 @@ add_enum :: proc(t: ^Table, name: string, underlying: ID) -> ID {
 	copy(name_copy, name)
 	owned_name := string(name_copy)
 	uinfo := info_of(t, underlying)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = uinfo.kind,
 		size = uinfo.size,
 		align = uinfo.align,
@@ -908,7 +923,7 @@ add_pointer :: proc(t: ^Table, elem: ID) -> ID {
 		return id
 	}
 	ptr_name := fmt.aprintf("^%s", info_of(t, elem).name)
-	append(&t.infos, Info{kind = .Pointer, size = 8, align = 8, elem = elem, name = ptr_name, owns_name = true})
+	append_fast(&t.infos, Info{kind = .Pointer, size = 8, align = 8, elem = elem, name = ptr_name, owns_name = true})
 	id := ID(len(t.infos) - 1)
 	t.pointer_ids[elem] = id
 	return id
@@ -924,7 +939,7 @@ add_array :: proc(t: ^Table, elem: ID, length: int) -> ID {
 	}
 	einfo := info_of(t, elem)
 	arr_name := fmt.aprintf("[%d]%s", length, einfo.name)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Array,
 		size = einfo.size * length,
 		align = einfo.align,
@@ -952,7 +967,7 @@ add_enumerated_array :: proc(t: ^Table, elem: ID, index_enum: ID, is_sparse := f
 	}
 	einfo := info_of(t, elem)
 	arr_name := fmt.aprintf("%s[%s]%s", "#sparse" if is_sparse else "", info_of(t, index_enum).name, einfo.name)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Array,
 		size = einfo.size * length,
 		align = einfo.align,
@@ -977,7 +992,7 @@ add_multi_pointer :: proc(t: ^Table, elem: ID) -> ID {
 	}
 	einfo := info_of(t, elem)
 	mp_name := fmt.aprintf("[^]%s", einfo.name)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Multi_Pointer,
 		size = 8,
 		align = 8,
@@ -999,7 +1014,7 @@ add_slice :: proc(t: ^Table, elem: ID) -> ID {
 	}
 	einfo := info_of(t, elem)
 	slice_name := fmt.aprintf("[]%s", einfo.name)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Slice,
 		size = 16,
 		align = 8,
@@ -1016,8 +1031,8 @@ add_struct_placeholder :: proc(t: ^Table, name: string) -> ID {
 	name_copy := make([]u8, len(name))
 	copy(name_copy, name)
 	owned_name := string(name_copy)
-	append(&t.structs, Struct_Data{align = 1})
-	append(&t.infos, Info{
+	append_fast(&t.structs, Struct_Data{align = 1})
+	append_fast(&t.infos, Info{
 		kind = .Struct,
 		name = owned_name,
 		owns_name = true,
@@ -1034,7 +1049,7 @@ add_named_proc_type :: proc(t: ^Table, name: string, proc_id: ID) -> ID {
 	copy(name_copy, name)
 	owned_name := string(name_copy)
 	pinfo := info_of(t, proc_id)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Procedure,
 		size = 8,
 		align = 8,
@@ -1043,7 +1058,7 @@ add_named_proc_type :: proc(t: ^Table, name: string, proc_id: ID) -> ID {
 		proc_index = pinfo.proc_index,
 	})
 	_id := ID(len(t.infos) - 1)
-	append(&t.proc_infos, _id)
+	append_fast(&t.proc_infos, _id)
 	if owned_name != "proc" {
 		register_named_type(t, owned_name, _id)
 	}
@@ -1097,10 +1112,10 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 		copy(names_copy, param_names)
 		pd_copy.param_names = names_copy
 	}
-	for v in params { append(&pd_copy.params, v) }
-	for v in returns { append(&pd_copy.returns, v) }
-	append(&t.proc_types, pd_copy)
-	append(&t.infos, Info{
+	for v in params { append_fast(&pd_copy.params, v) }
+	for v in returns { append_fast(&pd_copy.returns, v) }
+	append_fast(&t.proc_types, pd_copy)
+	append_fast(&t.infos, Info{
 		kind = .Procedure,
 		size = 8,
 		align = 8,
@@ -1109,7 +1124,7 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 		proc_index = len(t.proc_types) - 1,
 	})
 	_id := ID(len(t.infos) - 1)
-	append(&t.proc_infos, _id)
+	append_fast(&t.proc_infos, _id)
 	return _id
 }
 
@@ -1121,8 +1136,8 @@ add_union_placeholder :: proc(t: ^Table, name: string) -> ID {
 	name_copy := make([]u8, len(name))
 	copy(name_copy, name)
 	owned_name := string(name_copy)
-	append(&t.unions, Union_Data{align = 1})
-	append(&t.infos, Info{
+	append_fast(&t.unions, Union_Data{align = 1})
+	append_fast(&t.infos, Info{
 		kind = .Union,
 		name = owned_name,
 		owns_name = true,
@@ -1324,7 +1339,7 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i
 	} else {
 		size = 16
 	}
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Bit_Set,
 		size = size,
 		align = size,
@@ -1367,7 +1382,7 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: 
 		size = 16
 	}
 	upper := upper_in if has_upper else lower + i64(nbits) - 1
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Bit_Set,
 		size = size,
 		align = size,
@@ -1397,7 +1412,7 @@ add_simd :: proc(t: ^Table, elem: ID, lanes: int) -> ID {
 		return id
 	}
 	size := size_of(t, elem) * lanes
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Simd,
 		size = size,
 		align = size,
@@ -1434,7 +1449,7 @@ add_matrix :: proc(t: ^Table, elem: ID, rows: int, cols: int, row_major: bool) -
 	}
 	size := size_of(t, elem) * rows * cols
 	al := matrix_align_of(t, elem, rows, cols, row_major)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Matrix,
 		size = size,
 		align = al,
@@ -1457,7 +1472,7 @@ add_named_simd :: proc(t: ^Table, name: string, elem: ID, lanes: int) -> ID {
 	copy(name_copy, name)
 	owned_name := string(name_copy)
 	size := size_of(t, elem) * lanes
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Simd,
 		size = size,
 		align = size,
@@ -1489,7 +1504,7 @@ add_fixed_dynamic :: proc(t: ^Table, elem: ID, cap: int) -> ID {
 	al := align_of(t, elem)
 	if al < 8 { al = 8 }
 	dyn_name := fmt.aprintf("[dynamic; %d]%s", cap, einfo.name)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Dynamic,
 		size = len_off + 8,
 		align = al,
@@ -1529,7 +1544,7 @@ soa_flatten_fields :: proc(t: ^Table, elem: ID) -> []Soa_Leaf {
 			if is_split && kind_of(t, ft_base) == .Struct {
 				subs := soa_flatten_fields(t, ft_base)
 				for sub in subs {
-					append(&out, Soa_Leaf{name = fmt.aprintf("%s.%s", f.name, sub.name), type = sub.type, elem_offset = f.offset + sub.elem_offset})
+					append_fast(&out, Soa_Leaf{name = fmt.aprintf("%s.%s", f.name, sub.name), type = sub.type, elem_offset = f.offset + sub.elem_offset})
 				}
 				delete(subs)
 			} else if is_split && kind_of(t, ft_base) == .Array {
@@ -1538,10 +1553,10 @@ soa_flatten_fields :: proc(t: ^Table, elem: ID) -> []Soa_Leaf {
 				for lane in 0 ..< ainfo.array_len {
 					lane_name: string
 					if lane == 0 { lane_name = "x" } else if lane == 1 { lane_name = "y" } else if lane == 2 { lane_name = "z" } else if lane == 3 { lane_name = "w" } else { lane_name = fmt.aprintf("%d", lane) }
-					append(&out, Soa_Leaf{name = fmt.aprintf("%s.%s", f.name, lane_name), type = ainfo.elem, elem_offset = f.offset + lane * fsz})
+					append_fast(&out, Soa_Leaf{name = fmt.aprintf("%s.%s", f.name, lane_name), type = ainfo.elem, elem_offset = f.offset + lane * fsz})
 				}
 			} else {
-				append(&out, Soa_Leaf{name = f.name, type = f.type, elem_offset = f.offset})
+				append_fast(&out, Soa_Leaf{name = f.name, type = f.type, elem_offset = f.offset})
 			}
 		}
 	} else if kind_of(t, base) == .Array {
@@ -1550,7 +1565,7 @@ soa_flatten_fields :: proc(t: ^Table, elem: ID) -> []Soa_Leaf {
 		for lane in 0 ..< ainfo.array_len {
 			lane_name: string
 			if lane == 0 { lane_name = "x" } else if lane == 1 { lane_name = "y" } else if lane == 2 { lane_name = "z" } else if lane == 3 { lane_name = "w" } else { lane_name = fmt.aprintf("%d", lane) }
-			append(&out, Soa_Leaf{name = lane_name, type = ainfo.elem, elem_offset = lane * fsz})
+			append_fast(&out, Soa_Leaf{name = lane_name, type = ainfo.elem, elem_offset = lane * fsz})
 		}
 	}
 	return out[:]
@@ -1581,7 +1596,7 @@ soa_rebuild_fields :: proc(t: ^Table, id: ID) {
 			calign := align_of(t, ct)
 			if calign > max_align { max_align = calign }
 			offset = (offset + calign - 1) &~ (calign - 1)
-			append(&data.fields, Field{name = leaf.name, type = ct, offset = offset})
+			append_fast(&data.fields, Field{name = leaf.name, type = ct, offset = offset})
 			offset += size_of(t, ct)
 		}
 		if info.soa_kind == 1 {
@@ -1595,28 +1610,28 @@ soa_rebuild_fields :: proc(t: ^Table, id: ID) {
 	} else if info.soa_kind == 2 {
 		for leaf, ci in leaves {
 			ct := add_multi_pointer(t, leaf.type)
-			append(&data.fields, Field{name = leaf.name, type = ct, offset = ci * 8})
+			append_fast(&data.fields, Field{name = leaf.name, type = ct, offset = ci * 8})
 		}
 		size = ncols * 8 + 8
 		align = 8
 	} else {
 		for leaf, ci in leaves {
 			ct := add_multi_pointer(t, leaf.type)
-			append(&data.fields, Field{name = leaf.name, type = ct, offset = ci * 8})
+			append_fast(&data.fields, Field{name = leaf.name, type = ct, offset = ci * 8})
 		}
 		size = ncols * 8 + 32
 		align = 8
 	}
 	if info.soa_kind == 2 {
-		append(&data.fields, Field{name = "__$len", type = INT, offset = ncols * 8})
+		append_fast(&data.fields, Field{name = "__$len", type = INT, offset = ncols * 8})
 	} else if info.soa_kind == 3 {
-		append(&data.fields, Field{name = "__$len", type = INT, offset = ncols * 8})
-		append(&data.fields, Field{name = "__$cap", type = INT, offset = ncols * 8 + 8})
+		append_fast(&data.fields, Field{name = "__$len", type = INT, offset = ncols * 8})
+		append_fast(&data.fields, Field{name = "__$cap", type = INT, offset = ncols * 8 + 8})
 		alloc_tid_f := find_by_suffix(t, "$Allocator")
 		if alloc_tid_f == INVALID { alloc_tid_f = INT }
-		append(&data.fields, Field{name = "allocator", type = alloc_tid_f, offset = ncols * 8 + 16})
+		append_fast(&data.fields, Field{name = "allocator", type = alloc_tid_f, offset = ncols * 8 + 16})
 	} else if info.soa_kind == 4 {
-		append(&data.fields, Field{name = "__$len", type = INT, offset = size - 8})
+		append_fast(&data.fields, Field{name = "__$len", type = INT, offset = size - 8})
 	}
 	data.size = size
 	data.align = align
@@ -1646,9 +1661,9 @@ add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {
 	} else if soa_kind == 4 {
 		dyn_name = fmt.aprintf("#soa[dynamic; %d]%s", n, info_of(t, elem).name)
 	}
-	append(&t.structs, Struct_Data{complete = false})
+	append_fast(&t.structs, Struct_Data{complete = false})
 	struct_idx := len(t.structs) - 1
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Soa,
 		size = 0,
 		align = 8,
@@ -1672,7 +1687,7 @@ add_soa_pointer :: proc(t: ^Table, soa_type: ID) -> ID {
 		}
 	}
 	dyn_name := fmt.aprintf("#soa^%s", info_of(t, soa_type).name)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Soa_Pointer,
 		size = 16,
 		align = 8,
@@ -1724,7 +1739,7 @@ add_dynamic :: proc(t: ^Table, elem: ID) -> ID {
 	}
 	einfo := info_of(t, elem)
 	dyn_name := fmt.aprintf("[dynamic]%s", einfo.name)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Dynamic,
 		size = 40,
 		align = 8,
@@ -1764,9 +1779,9 @@ add_map :: proc(t: ^Table, key: ID, value: ID) -> ID {
 	entry := add_struct_placeholder(t, "map_entry")
 	edata := struct_data(t, entry)
 	edata.fields = make([dynamic]Field, 0, 3)
-	append(&edata.fields, Field{name = "key", type = key, offset = 0})
-	append(&edata.fields, Field{name = "value", type = value, offset = value_off})
-	append(&edata.fields, Field{name = "used", type = BOOL, offset = used_off})
+	append_fast(&edata.fields, Field{name = "key", type = key, offset = 0})
+	append_fast(&edata.fields, Field{name = "value", type = value, offset = value_off})
+	append_fast(&edata.fields, Field{name = "used", type = BOOL, offset = used_off})
 	edata.size = entry_size
 	edata.align = max_align
 	edata.complete = true
@@ -1774,7 +1789,7 @@ add_map :: proc(t: ^Table, key: ID, value: ID) -> ID {
 	einfo2.size = entry_size
 	einfo2.align = max_align
 	map_name := fmt.aprintf("map[%s]%s", kinfo.name, vinfo.name)
-	append(&t.infos, Info{
+	append_fast(&t.infos, Info{
 		kind = .Map,
 		size = 32,
 		align = 8,
@@ -1857,8 +1872,8 @@ subst_pos :: proc(t: ^Table, name: string) -> int {
 }
 
 push_subst :: proc(t: ^Table, name: string, id: ID) {
-	append(&t.subst_names, name)
-	append(&t.subst_ids, id)
+	append_fast(&t.subst_names, name)
+	append_fast(&t.subst_ids, id)
 	if len(name) > t.subst_max_len {
 		t.subst_max_len = len(name)
 	}
@@ -1996,9 +2011,9 @@ push_int_subst :: proc(t: ^Table, name: string, type_id: ID, value: int) {
 	if p := int_subst_pos(t, name); p >= 0 && t.int_subst_values[p] == value && p < len(t.int_subst_types) && t.int_subst_types[p] == type_id {
 		return
 	}
-	append(&t.int_subst_names, name)
-	append(&t.int_subst_types, type_id)
-	append(&t.int_subst_values, value)
+	append_fast(&t.int_subst_names, name)
+	append_fast(&t.int_subst_types, type_id)
+	append_fast(&t.int_subst_values, value)
 	if len(name) > t.int_subst_max_len {
 		t.int_subst_max_len = len(name)
 	}
