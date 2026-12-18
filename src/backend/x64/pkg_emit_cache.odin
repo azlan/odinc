@@ -183,6 +183,9 @@ Pkg_Emit_Cache :: struct {
 	spec_replayed: int,
 	// ODINC_PKG_EMIT_DEBUG: print why a replay was refused.
 	debug: bool,
+	// Text offsets of the module being saved (borrowed for the save call):
+	// lets the writer describe a call target by the procedure it points at.
+	save_offsets: []int,
 	// Never write entries this run: a pruned program has interface-backed
 	// procedures (no checked bodies) that must not be persisted as code.
 	read_only: bool,
@@ -770,25 +773,24 @@ pkg_reject :: proc(name, why: string) -> bool {
 	return false
 }
 
-// pkg_proc_calls_accounted proves that every call in the procedure's emitted
-// text is either an internal branch or covered by a fixup the replay re-bases
-// (call, proc value, helper, hasher, bounds). A call with a baked displacement
-// would keep pointing at the old layout after replay.
+// pkg_proc_extra_calls finds calls in the procedure's emitted text that have
+// no fixup the replay re-bases, and describes them as additional call records:
+// the target is a placed procedure of this module, stored by name (or by
+// portable instantiation key). ok is false when a call cannot be described
+// that way (target is not a procedure start, e.g. foreign or indirect code):
+// the procedure must then not be stored.
 @(private)
-pkg_proc_calls_accounted :: proc(m: ^Module_Builder, rr: Proc_Emit_Range) -> (ok: bool, at: int) {
+pkg_proc_extra_calls :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, offsets: []int) -> (extra: []Pkg_Call, ok: bool) {
 	covered := make(map[int]bool, 8)
 	defer delete(covered)
-	add := proc(cov: ^map[int]bool, f: Call_Fixup) {
-		cov[f.disp_offset] = true
-	}
 	for f in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
-		add(&covered, f)
+		covered[f.disp_offset] = true
 	}
 	for f in m.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi] {
-		add(&covered, f)
+		covered[f.disp_offset] = true
 	}
 	for f in m.helper_call_fixups[rr.helper_call_fixups.lo:rr.helper_call_fixups.hi] {
-		add(&covered, f)
+		covered[f.disp_offset] = true
 	}
 	for f in m.hasher_value_fixups[rr.hasher_value_fixups.lo:rr.hasher_value_fixups.hi] {
 		covered[f.disp_offset] = true
@@ -796,6 +798,7 @@ pkg_proc_calls_accounted :: proc(m: ^Module_Builder, rr: Proc_Emit_Range) -> (ok
 	for f in m.bounds_fixups[rr.bounds_fixups.lo:rr.bounds_fixups.hi] {
 		covered[f.disp_offset] = true
 	}
+	out := make([dynamic]Pkg_Call, 0, 4)
 	code := m.e.code[rr.start:rr.end]
 	for k in 0 ..< len(code) - 4 {
 		if code[k] != 0xe8 {
@@ -807,16 +810,45 @@ pkg_proc_calls_accounted :: proc(m: ^Module_Builder, rr: Proc_Emit_Range) -> (ok
 			// Internal branch (nested body or local label).
 			continue
 		}
-		if !covered[rr.start + k + 1] {
-			return false, rr.start + k
+		if covered[rr.start + k + 1] {
+			continue
 		}
+		abs := rr.start + k + 5 + int(rel)
+		if abs < 0 || abs >= len(m.e.code) {
+			// Not a real call: the 0xe8 byte is part of an immediate or a
+			// displacement of another instruction.
+			continue
+		}
+		idx := -1
+		for off, i2 in offsets {
+			if off != 0 && off == abs {
+				idx = i2
+				break
+			}
+		}
+		if idx < 0 {
+			// A call into the module that is not a procedure start: a helper or
+			// generated code the record cannot name. Refuse to store.
+			return nil, false
+		}
+		pd2 := &m.program.procs[idx]
+		is_inst := pkg_proc_is_specialization(pd2.name)
+		identity := pd2.name
+		if is_inst {
+			key, has := m.program.inst_keys[idx]
+			if !has || key == "" {
+				return nil, false
+			}
+			identity = key
+		}
+		append(&out, Pkg_Call{disp_offset = rr.start + k + 1, callee = identity, inst = is_inst})
 	}
-	return true, 0
+	return out[:], true
 }
 
 // pkg_proc_cacheable decides whether one emitted procedure may be stored.
 @(private)
-pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> bool {
+pkg_proc_cacheable :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> bool {
 	if m.backend != .Direct || m.freestanding {
 		return false
 	}
@@ -846,8 +878,10 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 	if pkg_proc_emitted_helpers(m, rr) {
 		return pkg_reject(pd.name, "emitted a shared helper inside its range")
 	}
-	if calls_ok, at := pkg_proc_calls_accounted(m, rr); !calls_ok {
-		return pkg_reject(pd.name, fmt.tprintf("call at text %d has no replay fixup", at))
+	if extra, calls_ok := pkg_proc_extra_calls(m, rr, c.save_offsets); !calls_ok {
+		return pkg_reject(pd.name, "call with no replayable target")
+	} else {
+		delete(extra)
 	}
 	// Helper references are stored by canonical type key and re-ensured at
 	// replay; only a type without a portable key blocks the record.
@@ -1346,7 +1380,7 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 		if pkg_index_of_proc(m.program.procs[i].name) != index {
 			continue
 		}
-		if pkg_proc_cacheable(m, i, capture.proc_ranges[i]) {
+		if pkg_proc_cacheable(c, m, i, capture.proc_ranges[i]) {
 			count += 1
 		}
 	}
@@ -1356,7 +1390,7 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 			continue
 		}
 		rr := capture.proc_ranges[i]
-		if !pkg_proc_cacheable(m, i, rr) {
+		if !pkg_proc_cacheable(c, m, i, rr) {
 			if c.debug {
 				fmt.eprintfln("pkg emit: not storing %q (text %d..%d)", m.program.procs[i].name, rr.start, rr.end)
 			}
@@ -1375,12 +1409,19 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 		pw_u8(&w, 1 if capture.proc_tls != nil && capture.proc_tls[i] else 0)
 		pw_bytes(&w, m.e.code[rr.start:rr.end])
 
-		pw_u32(&w, u32(rr.call_fixups.hi - rr.call_fixups.lo))
+		extra_calls, _ := pkg_proc_extra_calls(m, rr, c.save_offsets)
+		defer delete(extra_calls)
+		pw_u32(&w, u32(rr.call_fixups.hi - rr.call_fixups.lo) + u32(len(extra_calls)))
 		for fix in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
 			pw_i64(&w, i64(fix.disp_offset))
 			callee_inst := pkg_proc_is_specialization(m.program.procs[fix.callee].name)
 			pw_u8(&w, 1 if callee_inst else 0)
 			pw_string(&w, m.program.inst_keys[fix.callee] if callee_inst else m.program.procs[fix.callee].name)
+		}
+		for fix in extra_calls {
+			pw_i64(&w, i64(fix.disp_offset))
+			pw_u8(&w, 1 if fix.inst else 0)
+			pw_string(&w, fix.callee)
 		}
 		pw_u32(&w, u32(rr.proc_value_fixups.hi - rr.proc_value_fixups.lo))
 		for fix in m.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi] {

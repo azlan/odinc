@@ -546,7 +546,9 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	image := finish_module(&m, offsets, nil)
 	dump_sym_map(program, offsets)
 	if pkg_cache != nil {
+		pkg_cache.save_offsets = offsets
 		saved := pkg_emit_cache_save(pkg_cache, &m, capture_ptr)
+		pkg_cache.save_offsets = nil
 		if v, ok := os.lookup_env("ODINC_PKG_EMIT_DEBUG", context.allocator); ok && v != "" && v != "0" {
 			replayed := 0
 			for r in pkg_cache.replayed {
