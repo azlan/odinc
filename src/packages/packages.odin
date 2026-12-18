@@ -3001,6 +3001,14 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 	for arg in e.args {
 		rewrite_expr(ctx, pkg_index, arg, loc)
 	}
+	// Key designators of brace literals (`[E]int{ pkg.Member = 1 }`,
+	// `map[K]V{ pkg.Key = v }`) are expressions like any other: without this,
+	// a package-qualified key keeps its alias and const-eval cannot resolve
+	// it. Struct field names are not key exprs (the parser stores them in
+	// arg_names), so this cannot mangle a field name.
+	for key in e.key_exprs {
+		rewrite_expr(ctx, pkg_index, key, loc)
+	}
 	if e.left != nil { rewrite_expr(ctx, pkg_index, e.left, loc) }
 	if e.right != nil { rewrite_expr(ctx, pkg_index, e.right, loc) }
 	if e.low != nil { rewrite_expr(ctx, pkg_index, e.low, loc) }

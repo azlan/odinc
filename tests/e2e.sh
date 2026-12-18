@@ -3250,6 +3250,29 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Regression: package-qualified designators in brace literals are expressions
+# and must be rewritten like any other expr during package loading; they used
+# to keep their package alias and fail const-eval.
+PKG_ENUM_DES="$TMP/pkg_enum_des"
+mkdir -p "$PKG_ENUM_DES/e"
+cat > "$PKG_ENUM_DES/e/e.odin" <<'EOF'
+package e
+E :: enum { A = 2, B, C }
+K :: 1
+EOF
+cat > "$PKG_ENUM_DES/main.odin" <<'EOF'
+package main
+import "e"
+T :: [e.E]int{ e.E.A = 10, e.E.B = 20, e.E.C = 30 }
+U :: [2]int{ 0 = 7, e.K = 5 }
+main :: proc() -> int {
+	if T[.A] != 10 || T[.B] != 20 || T[.C] != 30 { return 1 }
+	if U[0] != 7 || U[1] != 5 { return 2 }
+	return 42
+}
+EOF
+run_package_program package_enum_designators "$PKG_ENUM_DES" 42 ""
+
 build_and_run distinct_types 42 'package main
 Meters :: distinct int
 P :: struct { d: Meters }
