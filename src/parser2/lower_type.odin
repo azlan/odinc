@@ -427,7 +427,9 @@ lower_array_count :: proc(l: ^Lower, n: ^Node, te: ^ast.Type_Expr, is_cols: bool
 			return
 		}
 	case .Enum_Type:
-		te.array_index_type = lower_type(l, x.a)
+		// `[enum{A, B}]T`: the index is the whole anonymous enum, not just
+		// its (often absent) underlying type, or sema sees `[0]T`.
+		te.array_index_type = lower_type(l, x)
 		return
 	}
 	expr := lower_expr(l, x)

@@ -4725,6 +4725,18 @@ main :: proc() -> int {
 	return 42
 }'
 
+# `[enum{A, B}]T` is an enumerated array: the index type is the whole
+# anonymous enum. parser2 lowered only the enum underlying type (nil when it
+# is implicit), so the array became `[0]T` with size 0.
+build_and_run_parser2 enum_indexed_array_parser2 42 'package main
+main :: proc() -> int {
+	e: [enum{A, B}]int
+	if len(e) != 2 || size_of(e) != 2 * size_of(int) { return 1 }
+	e[.B] = 7
+	if e[.B] != 7 { return 2 }
+	return 42
+}'
+
 build_and_run never_returning 42 'package main
 die :: proc() -> ! {
 	panic("boom")
