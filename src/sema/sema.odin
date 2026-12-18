@@ -30766,8 +30766,9 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					diag.add(c.diags, stmt.expr.pos, "cannot iterate over a bit_set in an '#unroll for' statement")
 					return nil, false
 				}
-				if len(stmt.names) > 2 {
-					diag.add(c.diags, stmt.name_positions[2], "expected a maximum of 2 identifiers, got %d", len(stmt.names))
+				if len(stmt.names) > 1 {
+					// The oracle binds only the element for a bit_set.
+					diag.add(c.diags, stmt.name_positions[1], "expected a maximum of 1 identifier, got %d", len(stmt.names))
 					return nil, false
 				}
 				elem_bs := types.bitset_elem(&c.program.types, bs_type_1)
@@ -30835,18 +30836,8 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				skip_body_bs[0] = synth_stmt(.Continue, pos)
 				skip_bs.body = skip_body_bs
 				prepend_bs := 2
-				if len(stmt.names) == 2 { prepend_bs = 3 }
 				loop_body_bs := make([]^ast.Stmt, prepend_bs + 1)
 				lbi_bs := 0
-				if len(stmt.names) == 2 {
-					index_decl_bs := synth_stmt(.Var_Decl, stmt.name_positions[1])
-					index_decl_bs.loop_var = true
-					index_decl_bs.name = stmt.names[1]
-					index_decl_bs.name_pos = stmt.name_positions[1]
-					index_decl_bs.expr = synth_ident(idx_name_bs, pos)
-					loop_body_bs[lbi_bs] = index_decl_bs
-					lbi_bs += 1
-				}
 				value_decl_bs := synth_stmt(.Var_Decl, stmt.name_positions[0])
 				value_decl_bs.loop_var = true
 				value_decl_bs.name = stmt.names[0]
