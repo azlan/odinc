@@ -167,9 +167,6 @@ lazy_body_span :: proc(file: ^source.File, tokens: []lexer.Token, open_index: in
 	depth := 0
 	for i in open_index ..< len(tokens) {
 		kind := tokens[i].kind
-		if kind == .Ident && i + 1 < len(tokens) && tokens[i + 1].kind == .Colon && lazy_typed_const_scan(tokens, i + 2) {
-			return 0, false
-		}
 		switch LAZY_CLASS[kind] {
 		case 0:
 		case 1:
@@ -182,6 +179,9 @@ lazy_body_span :: proc(file: ^source.File, tokens: []lexer.Token, open_index: in
 		case 3:
 			return 0, false
 		case 4:
+			if i + 1 < len(tokens) && tokens[i + 1].kind == .Colon && lazy_typed_const_scan(tokens, i + 2) {
+				return 0, false
+			}
 			ln := int(tokens[i].end) - int(tokens[i].pos)
 			if ln == 7 || ln == 6 {
 				nm := text_of(file, tokens[i])
