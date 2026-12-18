@@ -1,10 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.20 complete (static `type_info_of` through a patched MIR fixup,
-`len` of maps, bool conversions, nil comparison of map/dynamic headers; map
-lookup/insert/delete/clear lower but still fall back because they must call
-builtin wrapper procedures, and allowing those calls miscompiles the
-compiler). Opt-in via
+Status: M8.21 complete (the builtin-wrapper miscompile is narrowed to the
+map index `idx, ok :=` pair but not isolated, so wrapper calls stay rejected
+and those map operations remain fallbacks; M8.20 added static
+`type_info_of`, `len` of maps, bool conversions and nil header comparison).
+Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -569,12 +569,9 @@ main :: proc() -> int {
 }
 ```
 
-Only the `idx, ok :=` pair form is affected: `m[k]` alone and `_, ok := m[k]`
-alone are correct, and even the pair form varies with the surrounding code
-(when the `ok` read is split from the `idx` read by another statement the
-result is right), i.e. the failure is layout-sensitive. The same failure
-appears with a map field of a struct and with integer keys, and it persists
-under `-ssa-regalloc:spill`, with
+It is the `idx, ok :=` pair form only: `m[k]` alone and `_, ok := m[k]`
+alone are correct. The same failure appears with a map field of a struct and
+with integer keys, and it persists under `-ssa-regalloc:spill`, with
 `-ssa-passes:off`, and with both IR and machine verifiers enabled (they
 find nothing). The lowered IR and the allocated MIR were inspected: the
 lookup helper call arguments (hidden result buffer, Raw_Map copy on the
@@ -590,7 +587,6 @@ does not separate safe from unsafe calls. Until the root cause is found,
 wrapper calls stay rejected: map indexing/membership/insert/delete/clear
 fall back per procedure (`len(m)` is a plain header read and is lowered).
 `map_index_pair` in the IR tests locks the fallback's correctness.
-
 
 ### M8.20 evidence
 

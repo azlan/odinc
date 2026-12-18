@@ -2182,6 +2182,30 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// The idx/ok pair of a map index. The ok slot is lowered from a
+		// second lookup whose codegen is wrong when the map is not local
+		// (see the SSA status doc), so the procedure falls back; this locks
+		// the fallback's correctness.
+		"map_index_pair",
+		`package main
+plain_len :: #force_no_inline proc(m: map[string]int) -> int {
+	return len(m)
+}
+pair :: #force_no_inline proc(m: map[string]int, name: string) -> int {
+	idx, ok := m[name]
+	if ok { return 100 + idx }
+	return 200
+}
+main :: proc() -> int {
+	m: map[string]int
+	m["main"] = 0
+	if plain_len(m) != 1 { return 3 }
+	if pair(m, "main") != 100 { return 1 }
+	if pair(m, "nope") != 200 { return 2 }
+	return 42
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {
