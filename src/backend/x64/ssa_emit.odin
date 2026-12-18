@@ -119,8 +119,15 @@ ssa_function :: proc(m: ^Module_Builder, index: int) -> (fn: ^ir.Function, ok: b
 
 // ssa_plan decides once per module which procedures the SSA backend emits.
 // A procedure is SSA-emittable when it lowers, selects, and every procedure it
-// calls is SSA-emittable too (greatest fixpoint over the call graph, so
-// recursive cycles are fine as long as every member is emittable).
+// calls is either SSA-emittable or cannot use a context (greatest fixpoint over
+// the call graph, so recursive cycles are fine as long as every member is
+// emittable).
+//
+// The second condition is what keeps mixed modules sound: an SSA procedure
+// carries no context value, so it may only call a direct-emitted callee that
+// does not take one either (`has_context == false`). Such a callee manages its
+// own calls (including foreign ones) and never reads a context register.
+// Foreign procedures themselves are still rejected by lowering.
 @(private)
 ssa_plan :: proc(m: ^Module_Builder) {
 	if m.ssa.planned {
@@ -184,7 +191,15 @@ ssa_plan :: proc(m: ^Module_Builder) {
 				continue
 			}
 			for c in calls[i] {
-				if c < 0 || c >= n || states[c] != .Ok {
+				if c < 0 || c >= n {
+					states[i] = .No
+					changed = true
+					break
+				}
+				if states[c] == .Ok {
+					continue
+				}
+				if m.program.procs[c].has_context {
 					states[i] = .No
 					changed = true
 					break
