@@ -8175,12 +8175,6 @@ resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc) {
 		if !pkg_visible(decl_pfx, entry_nc.decl.name) {
 			continue
 		}
-		// Consts that belong to a when-group are selected by
-		// activate_when_nested_overrides; registering every branch
-		// candidate here would let the last branch win.
-		if _, is_when_group_member := c.when_group_index[entry_nc.decl.name]; is_when_group_member {
-			continue
-		}
 		push_nested_override(c.const_env, entry_nc.decl.name, entry_nc.decl)
 		saved_nd_nc := len(c.diags.items)
 		scratch_nc: diag.List
@@ -10161,7 +10155,10 @@ build_nested_indexes :: proc(env: ^Const_Env) -> (nested_plain_entries: [dynamic
 	nested_base_index = make(map[string]int, len(env.entries))
 	for &entry, ei in env.entries {
 		if entry.decl.when_cond == nil && is_nested_decl_name(entry.decl.name) {
-			append(&nested_plain_entries, ei)
+			// When-group members are selected by activate_when_nested_overrides.
+			if _, member := when_group_index[entry.decl.name]; !member {
+				append(&nested_plain_entries, ei)
+			}
 		}
 		if entry.decl.expr == nil {
 			continue
