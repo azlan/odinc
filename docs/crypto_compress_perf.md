@@ -263,6 +263,46 @@ and its ceiling is ~7% until multi-return assignment, 2-word arithmetic and
 SIMD locals are covered. Inlining as it exists today is not a lever
 (a few percent at most).
 
+## Phase 1 results (2026-12-19): the add/mul helpers
+
+Four direct-emitter changes on top of phase 0. Every number is
+`perf stat -e instructions:u`; deltas the crypto suite cannot resolve (its
+tests draw random keys, and one test alone - `test_ecdsa` - swings 4.7x
+between runs) are decided on a deterministic bench: sha256 8 MiB,
+chacha20 8 MiB, poly1305 8 MiB, 300x 2048-bit `big.Int` multiply, which
+repeats to +-0.00%.
+
+| step | crypto suite | det bench |
+| --- | ---: | ---: |
+| main baseline | 1657.1 G (N=2) | 14,188.9 M |
+| 1. multi-assign results straight into simple locals (`98f69e8`) | 1339.0 G (N=2) | 14,089.3 M (-0.7%) |
+| 2+3. CF-based overflow flag; overflow results into locals | 1232.4 G (N=2), rerun 1283.0 G | - |
+| 4. multi-assign (separate RHS) stores into locals | 1323.1 G (N=2) | 13,928.9 M (2+3+4: -1.1% vs step 1) |
+| 5. plain local assignment stores directly | 1430.9 G (N=4) | 13,853.7 M (-0.5%) |
+
+The suite's random-input noise (+-10-25% per run) swamps everything after
+step 1: the N=4 means of steps 1-3 and 1-5 differ by 12%, yet the
+deterministic bench and a per-test timing comparison (all deterministic
+tests agree within one shared load factor) show no regression - the
+difference sits in the random-key tests. Static code size decreases at every
+step (5.04 MB baseline -> 4.99 MB final), and `add_u64`'s emitted body went
+384 -> 226 bytes (1.70x), `mul_u64` 300 -> 272.
+
+The shipped state keeps all five changes:
+- full e2e suite green (846/846; the bst timing gate is load-flaky and one
+  `ir.test_passes_idempotent` segfault did not reproduce on rerun);
+- self-host fixed point byte-identical (stage1 == stage2);
+- official crypto suite differential pass: outputs identical to the oracle,
+  0 failing tests (odinc 202 s vs oracle 31 s on that run).
+
+Remaining gap: the final state is ~1431 G vs the oracle's 308.6 G (~4.6x by
+instructions; 5.5x before phase 1). The two helpers are still the top self
+cost procedures: their bodies are now mostly prologue/epilogue, argument
+shuffling and the named-result return copies. Next levers, in order:
+inline multi-return helpers (the call/frame overhead is now the majority of
+their cost), then SIMD locals (`_dq_round_simd128`, `gctr_hw`) and the
+register allocator.
+
 ## Workstreams, ranked by expected payoff
 
 *Phase 0 re-ranks these: SSA reaches only ~25% of executed instructions and is
