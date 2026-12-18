@@ -502,7 +502,7 @@ Const_Env :: struct {
 	// One map for all three per-name facts: a name costs one probe on
 	// lookup and two (get+set) on insert instead of three maps and four
 	// hashes per first-seen member.
-	enum_members: map[string]Enum_Member_Entry,
+	enum_members: strtab.Str_Table(Enum_Member_Entry),
 	// Set while an enum declaration's member values are evaluated: the enum
 	// and the members declared before the one being evaluated. Inside that
 	// declaration members shadow every outer declaration (types, constants,
@@ -592,14 +592,13 @@ init_enum_member_maps :: proc(env: ^Const_Env) {
 	for &en in env.enums^ {
 		member_total += len(en.members)
 	}
-	env.enum_members = make(map[string]Enum_Member_Entry, member_total)
+	strtab.init(&env.enum_members, member_total)
 	for &en in env.enums^ {
 		for m in en.members {
-			if existing, exists := env.enum_members[m.name]; exists {
+			if existing := strtab.get_ptr(&env.enum_members, m.name); existing != nil {
 				existing.count += 1
-				env.enum_members[m.name] = existing
 			} else {
-				env.enum_members[m.name] = Enum_Member_Entry{type = en.id, value = m.value, count = 1}
+				_, _ = strtab.set(&env.enum_members, m.name, Enum_Member_Entry{type = en.id, value = m.value, count = 1})
 			}
 		}
 	}
@@ -4156,7 +4155,7 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			// are evaluated); elsewhere they are undeclared, as in Odin.
 			if env.enums != nil && env.expected_type != types.INVALID {
 				if env.enum_maps_ready {
-					if ent_em, ok_em := env.enum_members[e.name]; ok_em && ent_em.type == env.expected_type {
+					if ent_em, ok_em := strtab.get(&env.enum_members, e.name); ok_em && ent_em.type == env.expected_type {
 						return Const_Value{type = ent_em.type, int_value = ent_em.value}, true
 					}
 				} else {
@@ -5789,7 +5788,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			match_type := types.INVALID
 			match_value: u64 = 0
 			if env.enum_maps_ready {
-				if ent, ent_ok := env.enum_members[e.name]; ent_ok {
+				if ent, ent_ok := strtab.get(&env.enum_members, e.name); ent_ok {
 					matches = ent.count
 					match_type = ent.type
 					match_value = ent.value
