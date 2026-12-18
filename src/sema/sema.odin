@@ -29081,6 +29081,61 @@ lane_expr :: proc(idx_name: string, count: i64, pos: int) -> ^ast.Expr {
 	return mod
 }
 
+// assign_target_map_rvalue reports whether an assignment target reads through
+// a map index whose value is an rvalue: `m[k] = v` is a map set, but
+// `m[k].field = v`, `m[k][i] = v` (and a set through a map index that is
+// itself an rvalue) are rejected, like the oracle.
+@(private)
+assign_target_map_rvalue :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
+	x := e
+	outermost := true
+	for x != nil {
+		#partial switch x.kind {
+		case .Field:
+			outermost = false
+			x = x.left
+		case .Index:
+			if x.left == nil {
+				return false
+			}
+			lt := strip_distinct_id(&c.program.types, x.left.type)
+			if types.kind_of(&c.program.types, lt) == .Map {
+				if !outermost {
+					return true
+				}
+				// A map set is fine only when the map itself is addressable,
+				// i.e. its expression does not read out of another map.
+				return map_operand_rvalue(c, x.left)
+			}
+			outermost = false
+			x = x.left
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+@(private)
+map_operand_rvalue :: proc(c: ^Checker, e: ^checked.Expr) -> bool {
+	x := e
+	for x != nil {
+		#partial switch x.kind {
+		case .Field:
+			x = x.left
+		case .Index:
+			if x.left == nil {
+				return false
+			}
+			lt := strip_distinct_id(&c.program.types, x.left.type)
+			return types.kind_of(&c.program.types, lt) == .Map
+		case:
+			return false
+		}
+	}
+	return false
+}
+
 // immutable_root reports the loop-variable local an expression assigns to or
 // takes the address of. Field selects walk to their base (loop variables are
 // immutable entities), but indexing, dereferencing, a field through a pointer,
@@ -29524,6 +29579,10 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 						return nil, false
 					}
 				}
+				if assign_target_map_rvalue(c, lhs) {
+					diag.add(c.diags, a.pos, "Cannot assign to the value of a map")
+					return nil, false
+				}
 				if !is_lvalue(lhs) {
 					diag.add(c.diags, a.pos, "expression is not assignable")
 					return nil, false
@@ -29610,6 +29669,10 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 				diag.add(c.diags, stmt.lhs.pos, "Cannot assign to '%s'", imm_name)
 				return nil, false
 			}
+		}
+		if assign_target_map_rvalue(c, lhs) {
+			diag.add(c.diags, stmt.lhs.pos, "Cannot assign to the value of a map")
+			return nil, false
 		}
 		if !is_lvalue(lhs) {
 if stmt.lhs.kind == .Field && stmt.lhs.left != nil && stmt.lhs.left.kind == .Ident && stmt.lhs.left.name == "context" {
