@@ -4367,7 +4367,7 @@ parse_const :: proc(p: ^Parser, file: ^source.File) -> (cd: ast.Const_Decl, ok: 
 		saved_diags := len(p.diags.items)
 		te_c, te_c_ok := parse_type_expr(p, file)
 		if te_c_ok && peek_kind(p) == .LBrace {
-			lit_args, lit_keys, lit_has_keys, lit_ok := parse_array_literal_args(p, file)
+			lit_args, lit_keys, lit_has_keys, lit_ok := parse_array_literal_args(p, file, array_lit_keep_keys(te_c))
 			if lit_ok {
 				lit_node := alloc_expr(p)
 				lit_node.kind = .Array_Literal
@@ -7147,6 +7147,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 						break
 					}
 					if peek_kind(p) == .Dot_Dot {
+						op_pos := int(peek(p)^.pos)
 						skip(p)
 						inclusive := false
 						if peek_kind(p) == .Lt {
@@ -7169,6 +7170,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 						range_node := alloc_expr(p)
 												range_node.kind = .Range_Expr
 						range_node.pos = lo_expr.pos
+						range_node.op_pos = op_pos
 						range_node.left = lo_expr
 						range_node.right = hi_expr
 						range_node.assert_ok = inclusive
@@ -8484,6 +8486,7 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 						cleanup_struct_literal_fields(&args, &arg_names, &key_exprs)
 						return nil, nil, nil, false
 					}
+					op_pos := int(peek(p)^.pos)
 					skip(p) // '..'
 					inclusive := false
 					if peek_kind(p) == .Lt {
@@ -8519,6 +8522,7 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 					range_node := alloc_expr(p)
 					range_node.kind = .Range_Expr
 					range_node.pos = first.pos
+					range_node.op_pos = op_pos
 					range_node.left = first
 					range_node.right = bound
 					range_node.assert_ok = inclusive
@@ -8582,8 +8586,25 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 	return args[:], arg_names[:], key_exprs[:], true
 }
 
+// Whether array-literal designators must stay symbolic for the checker's
+// key diagnostics. Slice, dynamic, matrix and #soa literals are placed by the
+// positional path, so they keep the old slot compaction.
 @(private)
-parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr, []^ast.Expr, bool, bool) {
+array_lit_keep_keys :: proc(te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return true
+	}
+	#partial switch te.kind {
+	case .Slice, .Dynamic, .Matrix:
+		return false
+	case .Array:
+		return te.soa_kind == 0
+	}
+	return true
+}
+
+@(private)
+parse_array_literal_args :: proc(p: ^Parser, file: ^source.File, keep_keys := true) -> ([]^ast.Expr, []^ast.Expr, bool, bool) {
 	if lb_ok := expect_ok(p, .LBrace); !lb_ok {
 		return nil, nil, false, false
 	}
@@ -8614,6 +8635,10 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 				return nil, nil, false, false
 			}
 			is_range := peek_kind(p) == .Dot_Dot
+			range_op_pos := 0
+			if is_range {
+				range_op_pos = int(peek(p)^.pos)
+			}
 			if is_range || peek_kind(p) == .Assign {
 				if has_positional {
 					fail(p, peek(p)^, "mixture of keyed and positional elements in array literal is not allowed")
@@ -8668,7 +8693,7 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 				// designator, and the checker diagnoses duplicates. Ranges
 				// stay keyed as well so the checker can report overlaps
 				// against other designators exactly like the reference.
-				compact := lo_ok && hi_ok && !has_symbolic && !is_range
+				compact := !keep_keys && lo_ok && hi_ok && !has_symbolic && !is_range
 				if compact {
 					if lo < 0 {
 						fail(p, peek(p)^, "array literal range is invalid")
@@ -8734,6 +8759,7 @@ parse_array_literal_args :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.Expr
 						key_node = alloc_expr(p)
 												key_node.kind = .Range_Expr
 						key_node.pos = first.pos
+						key_node.op_pos = range_op_pos
 						key_node.left = first
 						key_node.right = bound_expr
 						key_node.assert_ok = inclusive
@@ -8966,7 +8992,8 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 		}
 		node := alloc_expr(p)
 		node.kind = .Implicit_Selector
-		node.pos = int(tok.pos)
+		// The reference points diagnostics at the member name, not the dot.
+		node.pos = int(member_tok.pos)
 		node.name = text_of(file, member_tok)
 		return node, true
 
@@ -9067,7 +9094,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 					lit_node_m.key_exprs = lit_keys_m
 					return lit_node_m, true
 				}
-				lit_args, lit_keys, _, lit_ok := parse_array_literal_args(p, file)
+				lit_args, lit_keys, _, lit_ok := parse_array_literal_args(p, file, array_lit_keep_keys(te))
 				if !lit_ok {
 					return nil, false
 				}
@@ -9087,7 +9114,9 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 		}
 		if peek_kind(p) == .LBrace && !p.suppress_struct_literal && peek(p).line == name_tok.line {
 			if p.at + 3 < len(p.tokens) && p.tokens[p.at + 1].kind == .Dot && p.tokens[p.at + 2].kind == .Ident && p.tokens[p.at + 3].kind == .Assign {
-				args, keys, _, args_ok := parse_array_literal_args(p, file)
+				// The named type is only resolved later: keep the old slot
+				// compaction, implicit selectors stay symbolic anyway.
+				args, keys, _, args_ok := parse_array_literal_args(p, file, false)
 				if !args_ok {
 					return nil, false
 				}
@@ -9265,7 +9294,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 				node_pl.pos = int(paren_lit_start)
 				node_pl.type_expr = te_pl
 				if use_array_args {
-					pl_args, pl_keys, _, pl_ok := parse_array_literal_args(p, file)
+					pl_args, pl_keys, _, pl_ok := parse_array_literal_args(p, file, array_lit_keep_keys(te_pl))
 					if !pl_ok {
 						return nil, false
 					}
@@ -9686,7 +9715,11 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 			if dir_name == "partial" {
 				skip(p)
 				skip(p)
-				return parse_expr_nested(p, file)
+				inner, inner_ok := parse_expr_nested(p, file)
+				if inner_ok && inner != nil {
+					inner.literal_partial = true
+				}
+				return inner, inner_ok
 			}
 			if dir_name == "sparse" {
 				te_sp, te_sp_ok := parse_type_expr(p, file)
@@ -9706,7 +9739,9 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 				}
 				node := alloc_expr(p)
 				node.kind = .Array_Literal
-				node.pos = int(start_tok.pos)
+				// The reference positions the literal at its type expression
+				// (`[E]int`), not at the `#sparse` directive.
+				node.pos = te_sp.pos
 				node.type_expr = te_sp
 				node.args = args
 				node.key_exprs = key_exprs
@@ -9728,7 +9763,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 					type_node.type_expr = te_soa
 					return type_node, true
 				}
-				args_soa, keys_soa, has_keys_soa, args_soa_ok := parse_array_literal_args(p, file)
+				args_soa, keys_soa, has_keys_soa, args_soa_ok := parse_array_literal_args(p, file, false)
 				if !args_soa_ok {
 					return nil, false
 				}
@@ -9756,7 +9791,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 					type_node.type_expr = te_rm
 					return type_node, true
 				}
-				args_rm, keys_rm, has_keys_rm, args_rm_ok := parse_array_literal_args(p, file)
+				args_rm, keys_rm, has_keys_rm, args_rm_ok := parse_array_literal_args(p, file, array_lit_keep_keys(te_rm))
 				if !args_rm_ok {
 					return nil, false
 				}
@@ -9825,7 +9860,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 			type_node.type_expr = te
 			return type_node, true
 		}
-		args, key_exprs, has_keys, args_ok := parse_array_literal_args(p, file)
+		args, key_exprs, has_keys, args_ok := parse_array_literal_args(p, file, array_lit_keep_keys(te))
 		if !args_ok {
 			return nil, false
 		}

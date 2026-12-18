@@ -136,6 +136,7 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	case .Implicit_Selector_Expr:
 		e.kind = .Implicit_Selector
 		if n.b != nil {
+			e.pos = int(n.b.begin)
 			e.name = n.b.text
 		}
 
@@ -979,6 +980,14 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	e := new_expr_node(l)
 	e.pos = int(n.begin)
+	// The reference positions a compound literal at its type expression, not
+	// at the opening brace.
+	if tn := unparen(n.a); tn != nil {
+		e.pos = int(tn.begin)
+	}
+	if n.d != nil && n.d.kind == .Basic_Directive && n.d.text == "partial" {
+		e.literal_partial = true
+	}
 	force_array := l.force_array_lit
 	l.force_array_lit = false
 
@@ -1108,7 +1117,7 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	if is_array_like {
 		e.kind = .Array_Literal
 		e.type_expr = lower_type(l, type_node)
-		args, keys, has_keys := lower_array_literal_elems(l, n.list)
+		args, keys, has_keys := lower_array_literal_elems(l, n.list, parser2_keep_keys(type_node))
 		e.args = args
 		e.key_exprs = keys
 		if has_keys && !force_array {
@@ -1218,9 +1227,36 @@ struct_literal_mix_error :: proc(elems: []^Node) -> ^Node {
 	return nil
 }
 
+// Mirrors the production parser's array_lit_keep_keys: fixed arrays keep
+// designators symbolic for the checker's key diagnostics; slice, dynamic,
+// matrix and #soa literals are placed by the positional path.
+@(private)
+parser2_keep_keys :: proc(n: ^Node) -> bool {
+	if n == nil {
+		return true
+	}
+	#partial switch n.kind {
+	case .Dynamic_Array_Type, .Fixed_Capacity_Dynamic_Array_Type, .Matrix_Type:
+		return false
+	case .Array_Type:
+		if n.a == nil {
+			return false // []T slice
+		}
+		if n.d != nil && n.d.kind == .Basic_Directive && n.d.text == "soa" {
+			return false
+		}
+		return true
+	case .Ident:
+		// The named type is only resolved later.
+		return false
+	}
+	return true
+}
+
 // lower_array_literal_elems lowers array literal elements, compacting constant
-// index keys and keeping ranges keyed exactly like parse_array_literal_args.
-lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node) -> ([]^ast.Expr, []^ast.Expr, bool) {
+// index keys when keep_keys is false and keeping ranges keyed exactly like
+// parse_array_literal_args.
+lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node, keep_keys := true) -> ([]^ast.Expr, []^ast.Expr, bool) {
 	args := make([dynamic]^ast.Expr, 0, len(elems))
 	keys := make([dynamic]^ast.Expr, 0, len(elems))
 	has_symbolic := false
@@ -1255,7 +1291,7 @@ lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node) -> ([]^ast.Expr, []
 		}
 		lo_expr := lower_expr(l, key_node)
 		lo, lo_ok := parser_const_int(l, lo_expr)
-		if lo_ok && lo >= 0 && !has_symbolic {
+		if !keep_keys && lo_ok && lo >= 0 && !has_symbolic {
 			slot := lo
 			occupied := slot < len(args) && args[slot] != nil
 			if !occupied {

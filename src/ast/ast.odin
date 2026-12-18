@@ -62,6 +62,9 @@ Expr :: struct {
 	unary_op: Unary_Op,
 	binary_op: Binary_Op,
 	pos: int,
+	// Range operator position for Range_Expr (`..<`/`..=`); 0 when unknown.
+	// The reference reports interval errors at the operator token.
+	op_pos: int,
 	int_value: u64,
 	int_hi: u64,
 	int_overflow: bool,
@@ -84,6 +87,10 @@ Expr :: struct {
 	// `#run f(...)`: the marked expression is executed at compile time and
 	// replaced by its constant result.
 	is_run: bool,
+	// `#partial` was applied to this expression (compound literals). Only
+	// enumerated array literals consult it: it suppresses the missing-case
+	// diagnostics.
+	literal_partial: bool,
 	call_loc: ^Call_Loc,
 }
 
