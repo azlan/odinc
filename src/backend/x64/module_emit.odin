@@ -15,6 +15,14 @@ ARG_REGS := [6]Reg{.RDI, .RSI, .RDX, .RCX, .R8, .R9}
 FRAME_SLOT_SIZE :: 8
 FRAME_ALIGNMENT :: 16
 
+// Relative_Call is one call whose target is an offset inside another
+// procedure (a nested body or a local entry point).
+Relative_Call :: struct {
+	disp_offset: int,
+	owner:       int,
+	intra:       int,
+}
+
 @(private)
 Emit_Span :: struct {
 	lo: int,
@@ -121,6 +129,9 @@ Module_Builder :: struct {
 	// Set when a patched reference targets an unplaced procedure: the
 	// emitted module is invalid and must not be used.
 	unplaced_ref: bool,
+	// Calls into the middle of another procedure's text, from replayed
+	// records: the target is offsets[owner] + intra.
+	relative_calls: [dynamic]Relative_Call,
 	ssa_regalloc: Regalloc_Mode,
 	ssa_passes:   ir.Pass_Mode,
 	ssa:     SSA_State,
@@ -19515,6 +19526,7 @@ module_builder_deinit :: proc(m: ^Module_Builder) {
 	delete(m.data)
 	delete(m.tls_offsets)
 	delete(m.tls_used)
+	delete(m.relative_calls)
 }
 
 // emit_module_full emits the module from scratch: entry stub, every reachable
@@ -19856,7 +19868,10 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		capture.entry = emit_range(entry_start, len(m.e.code), entry_lens, emit_lens(m))
 	}
 
-	if pkg_cache != nil && pkg_cache.pruned != nil {
+	if pkg_cache != nil {
+		// Materialize helper code of every reachable record before the loop:
+		// a helper ensured while resolving a record would emit text between
+		// two procedures (outside any captured range).
 		pkg_prepare_replayed_helpers(m, pkg_cache)
 	}
 	for i in 0 ..< proc_count {
@@ -19963,6 +19978,14 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		}
 		diff := offsets[fix.callee] - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+	for rc in m.relative_calls {
+		if rc.owner < 0 || rc.owner >= len(offsets) || offsets[rc.owner] == 0 {
+			m.unplaced_ref = true
+			continue
+		}
+		target := offsets[rc.owner] + rc.intra
+		patch_u32(&m.e, rc.disp_offset, u32(i32(target - (rc.disp_offset + 4))))
 	}
 	if m.unplaced_ref {
 		return Emitted_Module{failed = true}

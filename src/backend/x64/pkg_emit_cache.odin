@@ -61,6 +61,10 @@ PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 @(private)
 PKG_EMIT_VERSION :: u16(5)
 
+// magic(8) + version(2) + flags(2) + key(16) + tls_fp(8) + record count(4)
+@(private)
+PKG_EMIT_HEADER_SIZE :: 40
+
 // Relocation reference classes (see the file comment).
 @(private)
 PKG_REL_RAW :: u8(0)
@@ -74,11 +78,14 @@ PKG_REL_OWN_RODATA :: u8(3)
 // Pkg_Call is a call/proc-value fixup whose target is stored symbolically:
 // a plain procedure by mangled name, a generic specialization by its portable
 // instantiation key (its serial suffix is assigned in global instantiation
-// order and is not portable).
+// order and is not portable), or - for a call into the middle of a procedure's
+// text - that procedure plus the offset inside it.
 Pkg_Call :: struct {
 	disp_offset: int,
 	callee:      string,
 	inst:        bool,
+	relative:    bool,
+	intra:       i64,
 }
 
 // Pkg_Reloc is one relocation plus how to recompute its addend.
@@ -513,8 +520,11 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 		rec.call_fixups = make([]Pkg_Call, n)
 		for j in 0 ..< n {
 			disp := int(pk_i64(&r))
-			inst := pk_u8(&r) != 0
-			rec.call_fixups[j] = Pkg_Call{disp_offset = disp, callee = pk_string(&r), inst = inst}
+			kind := pk_u8(&r)
+			rec.call_fixups[j] = Pkg_Call{disp_offset = disp, callee = pk_string(&r), inst = kind == 1, relative = kind == 2}
+			if kind == 2 {
+				rec.call_fixups[j].intra = pk_i64(&r)
+			}
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
@@ -766,6 +776,11 @@ pkg_proc_emitted_helpers :: proc(m: ^Module_Builder, rr: Proc_Emit_Range) -> boo
 pkg_debug_enabled: bool
 
 @(private)
+c_debug_enabled :: proc() -> bool {
+	return pkg_debug_enabled
+}
+
+@(private)
 pkg_reject :: proc(name, why: string) -> bool {
 	if pkg_debug_enabled {
 		fmt.eprintfln("pkg emit: reject %q: %s", name, why)
@@ -827,9 +842,27 @@ pkg_proc_extra_calls :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, offsets: [
 			}
 		}
 		if idx < 0 {
-			// A call into the module that is not a procedure start: a helper or
-			// generated code the record cannot name. Refuse to store.
-			return nil, false
+			// A call into the middle of a procedure's text (a nested body or a
+			// local entry): store the owning procedure and the offset inside
+			// it. The owner must itself be placed, and replay requires it to
+			// be replayed unchanged (its text then keeps the offset).
+			owner := -1
+			owner_off := 0
+			for off, i3 in offsets {
+				if off != 0 && off <= abs && off > owner_off {
+					owner = i3
+					owner_off = off
+				}
+			}
+			if owner < 0 {
+				return nil, false
+			}
+			identity, is_inst := pkg_record_identity(m, owner)
+			if is_inst && identity == "" {
+				return nil, false
+			}
+			append(&out, Pkg_Call{disp_offset = rr.start + k + 1, callee = identity, inst = is_inst, relative = true, intra = i64(abs - owner_off)})
+			continue
 		}
 		pd2 := &m.program.procs[idx]
 		is_inst := pkg_proc_is_specialization(pd2.name)
@@ -1245,6 +1278,21 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 
 	lo := len(m.call_fixups)
 	for fix in rec.call_fixups {
+		if fix.relative {
+			// Call into the middle of another procedure: only valid when that
+			// procedure was replayed unchanged (its text keeps the offset).
+			owner: int
+			if fix.inst {
+				owner, _ = pkg_resolve_inst(c, m, fix.callee)
+			} else {
+				owner, _ = pkg_resolve_proc(c, m, fix.callee)
+			}
+			if owner < 0 || !c.replayed[owner] {
+				return false
+			}
+			append(&m.relative_calls, Relative_Call{disp_offset = fix.disp_offset + delta, owner = owner, intra = int(fix.intra)})
+			continue
+		}
 		callee: int
 		if fix.inst {
 			callee, _ = pkg_resolve_inst(c, m, fix.callee)
@@ -1362,29 +1410,130 @@ replayed_valid :: proc(c: ^Pkg_Emit_Cache) -> bool {
 // ---------------------------------------------------------------------------
 
 @(private)
-pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capture: ^Emit_Capture) -> bool {
-	w := Pkg_Writer{}
-	defer delete(w.buf)
-	for b in PKG_EMIT_MAGIC {
-		pw_u8(&w, b)
+pkg_record_identity :: proc(m: ^Module_Builder, i: int) -> (identity: string, is_inst: bool) {
+	if pkg_proc_is_specialization(m.program.procs[i].name) {
+		return m.program.inst_keys[i], true
 	}
-	pw_u16(&w, PKG_EMIT_VERSION)
-	pw_u16(&w, 0)
-	pw_u64(&w, c.keys[index].a)
-	pw_u64(&w, c.keys[index].b)
-	pw_u64(&w, pkg_tls_fp(m))
+	return m.program.procs[i].name, false
+}
 
-	// Count cacheable procedures of this package first.
-	count := 0
-	for i in 0 ..< len(m.program.procs) {
-		if pkg_index_of_proc(m.program.procs[i].name) != index {
-			continue
-		}
-		if pkg_proc_cacheable(c, m, i, capture.proc_ranges[i]) {
-			count += 1
+// pkg_write_record serializes one procedure's contribution.
+@(private)
+pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder, capture: ^Emit_Capture, i: int, rr: Proc_Emit_Range) {
+	pw_string(w, m.program.procs[i].name)
+	inst := ""
+	if pkg_proc_is_specialization(m.program.procs[i].name) {
+		inst = m.program.inst_keys[i]
+	}
+	pw_string(w, inst)
+	if c.debug {
+		fmt.eprintfln("pkg emit: storing %q (%d bytes, inst %v)", m.program.procs[i].name, rr.end - rr.start, inst != "")
+	}
+	pw_i64(w, i64(rr.start))
+	pw_u8(w, 1 if capture.proc_tls != nil && capture.proc_tls[i] else 0)
+	pw_bytes(w, m.e.code[rr.start:rr.end])
+
+	extra_calls, _ := pkg_proc_extra_calls(m, rr, c.save_offsets)
+	defer delete(extra_calls)
+	pw_u32(w, u32(rr.call_fixups.hi - rr.call_fixups.lo) + u32(len(extra_calls)))
+	for fix in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
+		pw_i64(w, i64(fix.disp_offset))
+		callee_inst := pkg_proc_is_specialization(m.program.procs[fix.callee].name)
+		pw_u8(w, 1 if callee_inst else 0)
+		pw_string(w, m.program.inst_keys[fix.callee] if callee_inst else m.program.procs[fix.callee].name)
+	}
+	for fix in extra_calls {
+		pw_i64(w, i64(fix.disp_offset))
+		pw_u8(w, 2 if fix.relative else (1 if fix.inst else 0))
+		pw_string(w, fix.callee)
+		if fix.relative {
+			pw_i64(w, fix.intra)
 		}
 	}
-	pw_u32(&w, u32(count))
+	pw_u32(w, u32(rr.proc_value_fixups.hi - rr.proc_value_fixups.lo))
+	for fix in m.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi] {
+		pw_i64(w, i64(fix.disp_offset))
+		callee_inst := pkg_proc_is_specialization(m.program.procs[fix.callee].name)
+		pw_u8(w, 1 if callee_inst else 0)
+		pw_string(w, m.program.inst_keys[fix.callee] if callee_inst else m.program.procs[fix.callee].name)
+	}
+	pw_u32(w, u32(rr.bounds_fixups.hi - rr.bounds_fixups.lo))
+	for fix in m.bounds_fixups[rr.bounds_fixups.lo:rr.bounds_fixups.hi] {
+		pw_i64(w, i64(fix.disp_offset))
+	}
+	pw_u32(w, u32(rr.relocations.hi - rr.relocations.lo))
+	for k in rr.relocations.lo ..< rr.relocations.hi {
+		rel := m.relocations[k]
+		class, off, global, _ := pkg_reloc_class(m, rr, k)
+		pw_u64(w, rel.offset)
+		pw_u32(w, u32(rel.kind))
+		pw_u8(w, u8(rel.target))
+		pw_u8(w, u8(rel.reloc_section))
+		pw_u8(w, class)
+		pw_i64(w, rel.addend)
+		pw_i64(w, off)
+		pw_string(w, rel.symbol)
+		pw_string(w, global)
+	}
+	pw_u32(w, u32(rr.ti_fixups.hi - rr.ti_fixups.lo))
+	for fix in m.ti_fixups[rr.ti_fixups.lo:rr.ti_fixups.hi] {
+		key, _ := types.type_key_ok(&m.program.types, fix.tid)
+		pw_i64(w, i64(fix.reloc_index - rr.relocations.lo))
+		pw_string(w, key)
+		delete(key)
+	}
+	pw_u32(w, u32(rr.ti_table_relocs.hi - rr.ti_table_relocs.lo))
+	for idx in m.ti_table_relocs[rr.ti_table_relocs.lo:rr.ti_table_relocs.hi] {
+		pw_i64(w, i64(idx - rr.relocations.lo))
+	}
+	pw_u32(w, u32(rr.map_info_fixups.hi - rr.map_info_fixups.lo))
+	for fix in m.map_info_fixups[rr.map_info_fixups.lo:rr.map_info_fixups.hi] {
+		key, _ := types.type_key_ok(&m.program.types, fix.tid)
+		pw_i64(w, i64(fix.reloc_index - rr.relocations.lo))
+		pw_string(w, key)
+		delete(key)
+	}
+	pw_u32(w, u32(rr.map_cell_fixups.hi - rr.map_cell_fixups.lo))
+	for fix in m.map_cell_fixups[rr.map_cell_fixups.lo:rr.map_cell_fixups.hi] {
+		key, _ := types.type_key_ok(&m.program.types, fix.tid)
+		pw_i64(w, i64(fix.reloc_index - rr.relocations.lo))
+		pw_string(w, key)
+		delete(key)
+	}
+	pw_u32(w, u32(rr.hasher_value_fixups.hi - rr.hasher_value_fixups.lo))
+	for fix in m.hasher_value_fixups[rr.hasher_value_fixups.lo:rr.hasher_value_fixups.hi] {
+		key, _ := types.type_key_ok(&m.program.types, fix.tid)
+		pw_i64(w, i64(fix.disp_offset))
+		pw_string(w, key)
+		delete(key)
+	}
+	tls_span := Span{}
+	if capture.proc_tls_globals != nil {
+		tls_span = capture.proc_tls_globals[i]
+	}
+	pw_u32(w, u32(tls_span.hi - tls_span.lo))
+	for ti in tls_span.lo ..< tls_span.hi {
+		gi := m.tls_used[ti]
+		pw_string(w, m.program.globals[gi].name)
+		pw_i64(w, i64(m.tls_offsets[gi]))
+	}
+	pw_i64(w, i64(m.tls_template_size))
+	pw_i64(w, i64(m.tls_align))
+	pw_bytes(w, m.rodata[rr.rodata.lo:rr.rodata.hi])
+	pw_bytes(w, m.data[rr.data.lo:rr.data.hi])
+}
+
+// pkg_write_entry stores the procedures of one package that this run can
+// describe. Entries are shared by every program that imports the package at
+// this key and are append-only in effect: a later build merges its new records
+// into the existing blob (by procedure identity) instead of being refused, so
+// coverage grows across programs instead of being fixed by the first one.
+@(private)
+pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capture: ^Emit_Capture) -> bool {
+	old := pkg_entry_load(c, index)
+	body := Pkg_Writer{}
+	defer delete(body.buf)
+	added := 0
 	for i in 0 ..< len(m.program.procs) {
 		if pkg_index_of_proc(m.program.procs[i].name) != index {
 			continue
@@ -1396,114 +1545,51 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 			}
 			continue
 		}
-		pw_string(&w, m.program.procs[i].name)
-		inst := ""
-		if pkg_proc_is_specialization(m.program.procs[i].name) {
-			inst = m.program.inst_keys[i]
+		identity, is_inst := pkg_record_identity(m, i)
+		if old != nil {
+			if is_inst {
+				if _, dup := old.by_inst[identity]; dup {
+					continue
+				}
+			} else {
+				if _, dup := old.by_name[identity]; dup {
+					continue
+				}
+			}
 		}
-		pw_string(&w, inst)
 		if c.debug {
-			fmt.eprintfln("pkg emit: storing %q (%d bytes, inst %v)", m.program.procs[i].name, rr.end - rr.start, inst != "")
+			fmt.eprintfln("pkg emit: storing %q (%d bytes, inst %v)", m.program.procs[i].name, rr.end - rr.start, is_inst)
 		}
-		pw_i64(&w, i64(rr.start))
-		pw_u8(&w, 1 if capture.proc_tls != nil && capture.proc_tls[i] else 0)
-		pw_bytes(&w, m.e.code[rr.start:rr.end])
-
-		extra_calls, _ := pkg_proc_extra_calls(m, rr, c.save_offsets)
-		defer delete(extra_calls)
-		pw_u32(&w, u32(rr.call_fixups.hi - rr.call_fixups.lo) + u32(len(extra_calls)))
-		for fix in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
-			pw_i64(&w, i64(fix.disp_offset))
-			callee_inst := pkg_proc_is_specialization(m.program.procs[fix.callee].name)
-			pw_u8(&w, 1 if callee_inst else 0)
-			pw_string(&w, m.program.inst_keys[fix.callee] if callee_inst else m.program.procs[fix.callee].name)
-		}
-		for fix in extra_calls {
-			pw_i64(&w, i64(fix.disp_offset))
-			pw_u8(&w, 1 if fix.inst else 0)
-			pw_string(&w, fix.callee)
-		}
-		pw_u32(&w, u32(rr.proc_value_fixups.hi - rr.proc_value_fixups.lo))
-		for fix in m.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi] {
-			pw_i64(&w, i64(fix.disp_offset))
-			callee_inst := pkg_proc_is_specialization(m.program.procs[fix.callee].name)
-			pw_u8(&w, 1 if callee_inst else 0)
-			pw_string(&w, m.program.inst_keys[fix.callee] if callee_inst else m.program.procs[fix.callee].name)
-		}
-		pw_u32(&w, u32(rr.bounds_fixups.hi - rr.bounds_fixups.lo))
-		for fix in m.bounds_fixups[rr.bounds_fixups.lo:rr.bounds_fixups.hi] {
-			pw_i64(&w, i64(fix.disp_offset))
-		}
-		pw_u32(&w, u32(rr.relocations.hi - rr.relocations.lo))
-		for k in rr.relocations.lo ..< rr.relocations.hi {
-			rel := m.relocations[k]
-			class, off, global, _ := pkg_reloc_class(m, rr, k)
-			pw_u64(&w, rel.offset)
-			pw_u32(&w, u32(rel.kind))
-			pw_u8(&w, u8(rel.target))
-			pw_u8(&w, u8(rel.reloc_section))
-			pw_u8(&w, class)
-			pw_i64(&w, rel.addend)
-			pw_i64(&w, off)
-			pw_string(&w, rel.symbol)
-			pw_string(&w, global)
-		}
-		pw_u32(&w, u32(rr.ti_fixups.hi - rr.ti_fixups.lo))
-		for fix in m.ti_fixups[rr.ti_fixups.lo:rr.ti_fixups.hi] {
-			key, _ := types.type_key_ok(&m.program.types, fix.tid)
-			pw_i64(&w, i64(fix.reloc_index - rr.relocations.lo))
-			pw_string(&w, key)
-			delete(key)
-		}
-		pw_u32(&w, u32(rr.ti_table_relocs.hi - rr.ti_table_relocs.lo))
-		for idx in m.ti_table_relocs[rr.ti_table_relocs.lo:rr.ti_table_relocs.hi] {
-			pw_i64(&w, i64(idx - rr.relocations.lo))
-		}
-		pw_u32(&w, u32(rr.map_info_fixups.hi - rr.map_info_fixups.lo))
-		for fix in m.map_info_fixups[rr.map_info_fixups.lo:rr.map_info_fixups.hi] {
-			key, _ := types.type_key_ok(&m.program.types, fix.tid)
-			pw_i64(&w, i64(fix.reloc_index - rr.relocations.lo))
-			pw_string(&w, key)
-			delete(key)
-		}
-		pw_u32(&w, u32(rr.map_cell_fixups.hi - rr.map_cell_fixups.lo))
-		for fix in m.map_cell_fixups[rr.map_cell_fixups.lo:rr.map_cell_fixups.hi] {
-			key, _ := types.type_key_ok(&m.program.types, fix.tid)
-			pw_i64(&w, i64(fix.reloc_index - rr.relocations.lo))
-			pw_string(&w, key)
-			delete(key)
-		}
-		pw_u32(&w, u32(rr.hasher_value_fixups.hi - rr.hasher_value_fixups.lo))
-		for fix in m.hasher_value_fixups[rr.hasher_value_fixups.lo:rr.hasher_value_fixups.hi] {
-			key, _ := types.type_key_ok(&m.program.types, fix.tid)
-			pw_i64(&w, i64(fix.disp_offset))
-			pw_string(&w, key)
-			delete(key)
-		}
-		tls_span := Span{}
-		if capture.proc_tls_globals != nil {
-			tls_span = capture.proc_tls_globals[i]
-		}
-		pw_u32(&w, u32(tls_span.hi - tls_span.lo))
-		for ti in tls_span.lo ..< tls_span.hi {
-			gi := m.tls_used[ti]
-			pw_string(&w, m.program.globals[gi].name)
-			pw_i64(&w, i64(m.tls_offsets[gi]))
-		}
-		pw_i64(&w, i64(m.tls_template_size))
-		pw_i64(&w, i64(m.tls_align))
-		pw_bytes(&w, m.rodata[rr.rodata.lo:rr.rodata.hi])
-		pw_bytes(&w, m.data[rr.data.lo:rr.data.hi])
+		pkg_write_record(&body, c, m, capture, i, rr)
+		added += 1
 	}
+	if old != nil && added == 0 {
+		return false
+	}
+
+	w := Pkg_Writer{}
+	defer delete(w.buf)
+	for b in PKG_EMIT_MAGIC {
+		pw_u8(&w, b)
+	}
+	pw_u16(&w, PKG_EMIT_VERSION)
+	pw_u16(&w, 0)
+	pw_u64(&w, c.keys[index].a)
+	pw_u64(&w, c.keys[index].b)
+	pw_u64(&w, pkg_tls_fp(m))
+	old_count := old != nil ? len(old.records) : 0
+	pw_u32(&w, u32(old_count + added))
+	if old != nil {
+		// The record section of a parsed entry runs to the end of its blob.
+		append(&w.buf, ..old.buffer[PKG_EMIT_HEADER_SIZE:])
+	}
+	append(&w.buf, ..body.buf[:])
 
 	sub := fmt.aprintf("%s/pkgobj", c.dir)
 	defer delete(sub)
 	os.make_directory_all(sub)
 	path := pkg_emit_path(c.dir, c.keys[index])
 	defer delete(path)
-	if os.exists(path) {
-		return false
-	}
 	tmp := fmt.aprintf("%s.tmp.%d", path, os.get_pid())
 	defer delete(tmp)
 	if err := os.write_entire_file(tmp, w.buf[:], os.Permissions_Read_All + {.Write_User}); err != nil {
@@ -1540,9 +1626,8 @@ pkg_emit_cache_save :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, capture: ^Em
 	}
 	saved := 0
 	for p in 1 ..< len(c.keys) {
-		if c.pkg_replayed[p] {
-			continue
-		}
+		// Even when some procedures replayed, the new ones are merged into
+		// the entry (duplicates are skipped by identity).
 		has := false
 		for i in 0 ..< len(m.program.procs) {
 			if pkg_index_of_proc(m.program.procs[i].name) != p {
