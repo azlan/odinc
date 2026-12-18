@@ -1199,6 +1199,24 @@ parse_file :: proc(p: ^Parser) -> bool {
 	decls_tmp := node_list_make(p.out, 32)
 	if p.error_count == 0 {
 		for p.curr_token.kind != .Token_EOF {
+			// The production lexer consumes `#+` lines anywhere and records
+			// their features, so a tag after the package line (e.g.
+			// `#+feature using-stmt`) is processed here instead of erroring
+			// as the official parser would.
+			if p.curr_token.kind == .Token_FileTag {
+				tag_token := p.curr_token
+				advance_token(p)
+				text := tag_token.text
+				if len(text) >= 2 && text[0] == '#' && text[1] == '+' {
+					text = text[2:]
+				}
+				if !parse_file_tag(p, tag_trim(text), tag_token) {
+					p.out.is_ignored = true
+					p.out.decls = finish_list(p.out, &decls_tmp)
+					return p.error_count == 0
+				}
+				continue
+			}
 			before := p.curr_index
 			stmt := parse_stmt(p)
 			if stmt != nil && stmt.kind != .Empty_Stmt {
