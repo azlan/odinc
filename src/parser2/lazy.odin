@@ -198,7 +198,7 @@ lazy_body_span :: proc(tokens: []Token, open_index: int) -> (close_index: int, s
 			if bracket_depth == 0 {
 				pending_typed_const = false
 			}
-		case .Token_proc, .Token_when, .Token_RangeHalf, .Token_RangeFull,
+		case .Token_proc, .Token_asm, .Token_when, .Token_RangeHalf, .Token_RangeFull,
 		     .Token_struct, .Token_enum, .Token_union, .Token_bit_set, .Token_distinct,
 		     .Token_foreign, .Token_import:
 			safe = false

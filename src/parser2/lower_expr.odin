@@ -42,6 +42,12 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 		return lower_compound_lit(l, n)
 	case .Proc_Lit:
 		return lower_proc_literal_expr(l, n)
+	case .Asm_Template:
+		if !l.asm_callee {
+			diag.add(l.diags, int(n.begin), "'asm' templates must either be defined as a declaration or within a procedure call directly")
+			l.failed = true
+		}
+		return lower_asm_literal_expr(l, n)
 	case .Basic_Directive:
 		// Unparenthesized `#run expr`: the operand rides on the directive
 		// node and carries the compile-time-execution marker, exactly like
@@ -629,7 +635,10 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 		e.pos = int(callee.begin)
 		loc_pos = callee.begin
 	} else {
+		saved_asm_callee := l.asm_callee
+		l.asm_callee = callee != nil && callee.kind == .Asm_Template
 		e.left = lower_expr(l, callee)
+		l.asm_callee = saved_asm_callee
 	}
 	e.arrow_call = arrow
 	if cl := new_call_loc_node(l); cl != nil {
@@ -1320,6 +1329,29 @@ lower_array_literal_elems :: proc(l: ^Lower, elems: []^Node, keep_keys := true) 
 		return args[:], nil, has_keys
 	}
 	return args[:], keys[:], has_keys
+}
+
+// lower_asm_literal_expr hoists an anonymous asm template into the nested
+// procedure list and yields an identifier, mirroring lower_proc_literal_expr.
+lower_asm_literal_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
+	l.helper.nested_counter += 1
+	path_hash := u64(5381)
+	for i in 0 ..< len(l.src.path) {
+		path_hash = path_hash * 33 + u64(l.src.path[i])
+	}
+	mangled := arena_literal_name(l, path_hash, u64(l.helper.nested_counter))
+	pd := lower_asm_decl(l, n, n, false)
+	pd.name = mangled
+	pd.name_pos = int(n.begin)
+	pd.pos = int(n.begin)
+	pd.parent_proc_name = l.cur_proc_name
+	append(&l.helper.nested_procs, pd)
+
+	e := new_expr_node(l)
+	e.kind = .Ident
+	e.name = mangled
+	e.pos = int(n.begin)
+	return e
 }
 
 // lower_proc_literal_expr hoists a procedure literal into the nested procedure

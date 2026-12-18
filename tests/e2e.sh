@@ -6291,6 +6291,38 @@ KBIG :: u64(0x1_0000_0000)
 f :: asm(a: u64) -> (r: u64) [a -> r] { add r, KBIG }
 main :: proc() { _ = f }'
 
+# An anonymous asm template is a nested declaration: a deferred (lazy) body
+# must be lowered eagerly, at global and local scope alike.
+build_and_run asm_anon_template_global 42 'package main
+x := asm(a: u64) -> (r: u64) [a -> r] { add r, a }(1)
+main :: proc() -> int {
+	if x != 2 { return 1 }
+	return 42
+}'
+
+build_and_run asm_anon_template_local 42 'package main
+main :: proc() -> int {
+	x := asm(a: u64) -> (r: u64) [a -> r] { add r, a }(1)
+	if x != 2 { return 1 }
+	return 42
+}'
+
+# Taking the value of an asm template is invalid, as in the oracle.
+expect_reject asm_template_not_callee "'asm' templates must either be defined as a declaration or within a procedure call directly" 'package main
+a := asm() -> (r: u64) { mov r, 6 }
+main :: proc() { _ = a }'
+
+# The body of an asm template is checked after the enclosing procedure body,
+# so a local constant declared after the template shadows an outer one.
+build_and_run asm_shadowed_local_const 42 'package main
+G :: 1
+main :: proc() -> int {
+	f :: asm(a: u64) -> (r: u64) [a -> r] { add r, G }
+	G :: 2
+	if f(0) != 2 { return 1 }
+	return 42
+}'
+
 build_and_run distinct_quaternion_conversion 42 'package main
 Q :: distinct quaternion128
 main :: proc() -> int {

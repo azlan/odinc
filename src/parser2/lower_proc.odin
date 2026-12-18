@@ -290,14 +290,14 @@ leftmost_node_pos :: #force_inline proc(n: ^Node) -> int {
 
 // lower_asm_decl converts a file-scope `name :: asm(...) [...] { ... }`
 // declaration, mirroring parse_asm_decl.
-lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node) -> ast.Proc {
+lower_asm_decl :: proc(l: ^Lower, name_node: ^Node, v: ^Node, is_decl := true) -> ast.Proc {
 	pd := ast.Proc{
 		name = name_node.text,
 		name_pos = int(name_node.begin),
 		pos = int(name_node.begin),
 		is_asm = true,
 		contextless = true,
-		privacy = take_private(l),
+		privacy = take_private(l) if is_decl else .Public,
 	}
 	sig := v.a
 	if sig != nil && sig.kind == .Proc_Type {

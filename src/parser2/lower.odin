@@ -290,6 +290,9 @@ Lower :: struct {
 	// Inside a `where` clause: type-shaped operands become the special
 	// `__type_expr` identifier, as in parse_primary's where handling.
 	in_where:                  bool,
+	// Lowering the callee of a call: an `asm` template is only a valid
+	// expression there (or as a declaration).
+	asm_callee:                bool,
 	// O(1) offset -> line/column lookups for call-location nodes. Built on
 	// first use (most files never need one), see lower_line_position.
 	line_index:                source.Line_Index,

@@ -33129,12 +33129,88 @@ check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: b
 	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts, extra_reach)
 }
 
+// enclosing_proc_index returns the innermost procedure of `file` whose source
+// range contains `pos`, or -1 at file scope. Only procedures of `pkg` are
+// considered: imported packages are flattened into the same list and their
+// positions belong to other files. `exclude` skips one index (the procedure
+// being located itself).
+@(private)
+enclosing_proc_index :: proc(file: ^ast.File, pos: int, pkg: int, exclude: int = -1) -> int {
+	if file == nil {
+		return -1
+	}
+	best := -1
+	best_span := 0
+	for &p, i in file.procs {
+		if i == exclude || pkg_number(p.name) != pkg {
+			continue
+		}
+		if p.pos <= pos && pos < p.end_pos {
+			span := p.end_pos - p.pos
+			if best < 0 || span < best_span {
+				best = i
+				best_span = span
+			}
+		}
+	}
+	return best
+}
+
+// find_asm_const_at resolves a name used by an asm body. The body of a
+// template is checked after the procedure it is within, so block-local
+// constants declared *after* the template are in scope (the official
+// deferred-body rule). Prefer the latest nested constant of the same base
+// name that lives in the template's enclosing procedure; otherwise fall back
+// to ordinary positional lookup.
+@(private)
+find_asm_const_at :: proc(c: ^Checker, name: string, pos: int, outer: int) -> int {
+	ci := find_const_at(c.const_env, name, pos)
+	if outer < 0 {
+		return ci
+	}
+	// Within the enclosing procedure prefer the nearest declaration before
+	// the template (ordinary lexical order); when there is none, the closest
+	// declaration after it wins over an outer-scope constant of that name.
+	before := -1
+	before_pos := -1
+	after := -1
+	after_pos := -1
+	for &en, ei in c.const_env.entries {
+		if en.decl == nil {
+			continue
+		}
+		base, nested := nested_base_name(en.decl.name)
+		if !nested || base != name {
+			continue
+		}
+		if enclosing_proc_index(c.ast_file, en.decl.pos, pkg_number(en.decl.name)) != outer {
+			continue
+		}
+		if en.decl.pos <= pos {
+			if en.decl.pos > before_pos {
+				before = ei
+				before_pos = en.decl.pos
+			}
+		} else if after < 0 || en.decl.pos < after_pos {
+			after = ei
+			after_pos = en.decl.pos
+		}
+	}
+	if before >= 0 {
+		return before
+	}
+	if after >= 0 {
+		return after
+	}
+	return ci
+}
+
 // resolve_asm_body_consts records the constants named by an asm template's
 // body text so the emitter can encode them as immediate operands. The body is
 // opaque text, so names are collected lexically; the emitter still gives
 // registers and declared bindings priority over a constant of the same name.
 @(private)
-resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, body: string, pos: int) {
+resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, ast_index: int, body: string, pos: int) {
 	if c.const_env == nil || proc_index < 0 || proc_index >= len(c.program.procs) {
 		return
 	}
@@ -33142,6 +33218,13 @@ resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, body: string, pos:
 	defer delete(found)
 	seen := make(map[string]bool, 8)
 	defer delete(seen)
+	// Enclosing procedure of the template, excluding the template itself:
+	// block-local constants of that procedure declared after the template
+	// are in scope when its body is checked.
+	outer := -1
+	if c.ast_file != nil && ast_index >= 0 && ast_index < len(c.ast_file.procs) {
+		outer = enclosing_proc_index(c.ast_file, pos, pkg_number(c.ast_file.procs[ast_index].name), ast_index)
+	}
 	i := 0
 	for i < len(body) {
 		ch := body[i]
@@ -33165,7 +33248,7 @@ resolve_asm_body_consts :: proc(c: ^Checker, proc_index: int, body: string, pos:
 			continue
 		}
 		seen[tok] = true
-		ci := find_const_at(c.const_env, tok, pos)
+		ci := find_asm_const_at(c, tok, pos, outer)
 		if ci < 0 || !resolve_const(c.const_env, ci) {
 			continue
 		}
@@ -36177,7 +36260,7 @@ types.add_alias(&program.types, cd.name, tid)
 		if apd.is_asm {
 			// The body text is opaque to the checker, but constants named in
 			// it are immediate operands at emission.
-			resolve_asm_body_consts(&c, proc_index_of_apd[i], apd.asm_body, apd.pos)
+			resolve_asm_body_consts(&c, proc_index_of_apd[i], i, apd.asm_body, apd.pos)
 			all_named := len(c.procedure.returns) > 0
 			for r in c.procedure.returns {
 				if r.name == "" {
