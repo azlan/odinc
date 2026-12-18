@@ -139,6 +139,7 @@ key_of_memo :: proc(t: ^Table, id: ID, memo: ^Key_Memo) -> string {
 
 	info := info_of(t, id)
 	b := strings.builder_make()
+	reserve(&b.buf, 64)
 	write_key(&b, t, id, info^, memo)
 	key := strings.clone(strings.to_string(b))
 	strings.builder_destroy(&b)
@@ -147,92 +148,202 @@ key_of_memo :: proc(t: ^Table, id: ID, memo: ^Key_Memo) -> string {
 }
 
 @(private)
+key_write_int :: proc(b: ^strings.Builder, v: i64) #no_bounds_check {
+	if v == 0 {
+		strings.write_byte(b, '0')
+		return
+	}
+	uv := u64(v)
+	if v < 0 {
+		uv = u64(-(v + 1)) + 1
+	}
+	dbuf: [20]u8
+	i := len(dbuf)
+	for uv > 0 {
+		i -= 1
+		dbuf[i] = u8('0' + uv % 10)
+		uv /= 10
+	}
+	if v < 0 {
+		strings.write_byte(b, '-')
+	}
+	strings.write_string(b, string(dbuf[i:]))
+}
+
+@(private)
+key_write_bool :: proc(b: ^strings.Builder, v: bool) {
+	strings.write_string(b, "true" if v else "false")
+}
+
+// write_key appends the canonical key for id. Output is byte-identical to
+// the previous fmt.sbprintf implementation (keys cross process boundaries
+// via the interface cache), but written directly: sbprintf's format parse
+// and varargs boxing dominated this proc.
+@(private)
 write_key :: proc(b: ^strings.Builder, t: ^Table, id: ID, info: Info, memo: ^Key_Memo) {
 	builtin := builtin_prefix().infos
 	if int(id) < builtin {
-		fmt.sbprintf(b, "b:%d", int(id))
+		strings.write_string(b, "b:")
+		key_write_int(b, i64(int(id)))
 		return
 	}
 	names := memo_nominal(t, memo)
 	if int(id) < len(names) && names[id] != "" {
-		fmt.sbprintf(b, "n:%s", names[id])
+		strings.write_string(b, "n:")
+		strings.write_string(b, names[id])
 		return
 	}
 	#partial switch info.kind {
 	case .Pointer:
-		fmt.sbprintf(b, "p:%s", key_of_memo(t, info.elem, memo))
+		strings.write_string(b, "p:")
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
 	case .Multi_Pointer:
-		fmt.sbprintf(b, "mp:%s", key_of_memo(t, info.elem, memo))
+		strings.write_string(b, "mp:")
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
 	case .Slice:
-		fmt.sbprintf(b, "sl:%s", key_of_memo(t, info.elem, memo))
+		strings.write_string(b, "sl:")
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
 	case .Dynamic:
 		if info.is_fixed_cap {
-			fmt.sbprintf(b, "dyf:%d:%s", info.array_len, key_of_memo(t, info.elem, memo))
+			strings.write_string(b, "dyf:")
+			key_write_int(b, i64(info.array_len))
+			strings.write_byte(b, ':')
 		} else {
-			fmt.sbprintf(b, "dy:%s", key_of_memo(t, info.elem, memo))
+			strings.write_string(b, "dy:")
 		}
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
 	case .Array:
 		if info.key_elem != INVALID {
-			fmt.sbprintf(b, "ae:%s:%s:%v", key_of_memo(t, info.key_elem, memo), key_of_memo(t, info.elem, memo), info.is_sparse)
+			strings.write_string(b, "ae:")
+			strings.write_string(b, key_of_memo(t, info.key_elem, memo))
+			strings.write_byte(b, ':')
+			strings.write_string(b, key_of_memo(t, info.elem, memo))
+			strings.write_byte(b, ':')
+			key_write_bool(b, info.is_sparse)
 		} else {
-			fmt.sbprintf(b, "ar:%d:%s", info.array_len, key_of_memo(t, info.elem, memo))
+			strings.write_string(b, "ar:")
+			key_write_int(b, i64(info.array_len))
+			strings.write_byte(b, ':')
+			strings.write_string(b, key_of_memo(t, info.elem, memo))
 		}
 	case .Map:
-		fmt.sbprintf(b, "m:%s:%s", key_of_memo(t, info.key_elem, memo), key_of_memo(t, info.elem, memo))
+		strings.write_string(b, "m:")
+		strings.write_string(b, key_of_memo(t, info.key_elem, memo))
+		strings.write_byte(b, ':')
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
 	case .Bit_Set:
 		under := "0"
 		if info.key_elem != INVALID {
 			under = key_of_memo(t, info.key_elem, memo)
 		}
-		fmt.sbprintf(b, "bs:%s:%d:%d:%s:%d", key_of_memo(t, info.elem, memo), info.bitset_lower, info.bitset_upper, under, info.array_len)
+		strings.write_string(b, "bs:")
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
+		strings.write_byte(b, ':')
+		key_write_int(b, i64(info.bitset_lower))
+		strings.write_byte(b, ':')
+		key_write_int(b, i64(info.bitset_upper))
+		strings.write_byte(b, ':')
+		strings.write_string(b, under)
+		strings.write_byte(b, ':')
+		key_write_int(b, i64(info.array_len))
 	case .Simd:
-		fmt.sbprintf(b, "si:%d:%s", info.array_len, key_of_memo(t, info.elem, memo))
+		strings.write_string(b, "si:")
+		key_write_int(b, i64(info.array_len))
+		strings.write_byte(b, ':')
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
 	case .Matrix:
-		fmt.sbprintf(b, "mx:%dx%d:%v:%s", info.mat_rows, info.mat_cols, info.mat_row_major, key_of_memo(t, info.elem, memo))
+		strings.write_string(b, "mx:")
+		key_write_int(b, i64(info.mat_rows))
+		strings.write_byte(b, 'x')
+		key_write_int(b, i64(info.mat_cols))
+		strings.write_byte(b, ':')
+		key_write_bool(b, info.mat_row_major)
+		strings.write_byte(b, ':')
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
 	case .Procedure:
 		pd := &t.proc_types[info.proc_index]
-		fmt.sbprintf(b, "pr:")
+		strings.write_string(b, "pr:")
 		for p, i in pd.params {
-			if i > 0 { fmt.sbprintf(b, ",") }
-			fmt.sbprintf(b, "%s", key_of_memo(t, p, memo))
+			if i > 0 { strings.write_byte(b, ',') }
+			strings.write_string(b, key_of_memo(t, p, memo))
 		}
-		fmt.sbprintf(b, "->")
+		strings.write_string(b, "->")
 		for ret, i in pd.returns {
-			if i > 0 { fmt.sbprintf(b, ",") }
-			fmt.sbprintf(b, "%s", key_of_memo(t, ret, memo))
+			if i > 0 { strings.write_byte(b, ',') }
+			strings.write_string(b, key_of_memo(t, ret, memo))
 		}
 		va := "0"
 		if pd.variadic_elem != INVALID {
 			va = key_of_memo(t, pd.variadic_elem, memo)
 		}
-		fmt.sbprintf(b, ":%v:%v:%s:%d", pd.is_variadic, pd.is_contextless, va, pd.variadic_index)
+		strings.write_byte(b, ':')
+		key_write_bool(b, pd.is_variadic)
+		strings.write_byte(b, ':')
+		key_write_bool(b, pd.is_contextless)
+		strings.write_byte(b, ':')
+		strings.write_string(b, va)
+		strings.write_byte(b, ':')
+		key_write_int(b, i64(pd.variadic_index))
 	case .Struct:
 		sd := &t.structs[info.struct_index]
-		fmt.sbprintf(b, "st:")
+		strings.write_string(b, "st:")
 		for f in sd.fields {
-			fmt.sbprintf(b, "%s:%s@%d:%v:%v;", f.name, key_of_memo(t, f.type, memo), f.offset, f.is_using, f.is_subtype)
+			strings.write_string(b, f.name)
+			strings.write_byte(b, ':')
+			strings.write_string(b, key_of_memo(t, f.type, memo))
+			strings.write_byte(b, '@')
+			key_write_int(b, i64(f.offset))
+			strings.write_byte(b, ':')
+			key_write_bool(b, f.is_using)
+			strings.write_byte(b, ':')
+			key_write_bool(b, f.is_subtype)
+			strings.write_byte(b, ';')
 			if f.tag != "" {
-				fmt.sbprintf(b, "%s;", f.tag)
+				strings.write_string(b, f.tag)
+				strings.write_byte(b, ';')
 			}
 		}
-		fmt.sbprintf(b, "%d/%d/%v/%v", sd.size, sd.align, sd.is_raw_union, sd.is_packed)
+		key_write_int(b, i64(sd.size))
+		strings.write_byte(b, '/')
+		key_write_int(b, i64(sd.align))
+		strings.write_byte(b, '/')
+		key_write_bool(b, sd.is_raw_union)
+		strings.write_byte(b, '/')
+		key_write_bool(b, sd.is_packed)
 	case .Union:
 		ud := &t.unions[info.union_index]
-		fmt.sbprintf(b, "un:")
+		strings.write_string(b, "un:")
 		for v, i in ud.variants {
-			if i > 0 { fmt.sbprintf(b, ",") }
-			fmt.sbprintf(b, "%s", key_of_memo(t, v, memo))
+			if i > 0 { strings.write_byte(b, ',') }
+			strings.write_string(b, key_of_memo(t, v, memo))
 		}
-		fmt.sbprintf(b, ":%v:%v", ud.no_nil, ud.shared_nil)
+		strings.write_byte(b, ':')
+		key_write_bool(b, ud.no_nil)
+		strings.write_byte(b, ':')
+		key_write_bool(b, ud.shared_nil)
 	case .Soa:
-		fmt.sbprintf(b, "soa:%d:%d:%s", info.soa_kind, info.array_len, key_of_memo(t, info.elem, memo))
+		strings.write_string(b, "soa:")
+		key_write_int(b, i64(info.soa_kind))
+		strings.write_byte(b, ':')
+		key_write_int(b, i64(info.array_len))
+		strings.write_byte(b, ':')
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
 	case .Soa_Pointer:
-		fmt.sbprintf(b, "sp:%s", key_of_memo(t, info.elem, memo))
+		strings.write_string(b, "sp:")
+		strings.write_string(b, key_of_memo(t, info.elem, memo))
 	case:
 		if info.is_enum {
-			fmt.sbprintf(b, "en:%s:%d:%d:%d", key_of_memo(t, info.elem, memo), info.array_len, info.enum_min_value, info.enum_max_value)
+			strings.write_string(b, "en:")
+			strings.write_string(b, key_of_memo(t, info.elem, memo))
+			strings.write_byte(b, ':')
+			key_write_int(b, i64(info.array_len))
+			strings.write_byte(b, ':')
+			key_write_int(b, i64(info.enum_min_value))
+			strings.write_byte(b, ':')
+			key_write_int(b, i64(info.enum_max_value))
 		} else if info.is_distinct {
-			fmt.sbprintf(b, "di:%s", key_of_memo(t, info.elem, memo))
+			strings.write_string(b, "di:")
+			strings.write_string(b, key_of_memo(t, info.elem, memo))
 		} else {
 			// Should not happen: every other kind is either builtin or nominal.
 			memo.failed = true
