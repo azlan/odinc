@@ -33,6 +33,7 @@ package driver
 import "core:fmt"
 import "core:time"
 import "core:os"
+import "core:slice"
 import "../packages"
 import "../checked"
 import ir "../ir"
@@ -312,6 +313,62 @@ emit_persist_save :: proc(key: packages.Fingerprint, cache: ^x64.Emit_Cache, pro
 	}
 	if emit_persist_debug() {
 		fmt.eprintfln("emit replay save: export %.1f ms, write %.1f ms, %d bytes", time.duration_milliseconds(time.tick_diff(t_exp0, t_exp1)), time.duration_milliseconds(time.tick_diff(t_exp1, time.tick_now())), len(full))
+	}
+	emit_persist_trim(sub)
+}
+
+// Limits on the store: entries older than two weeks go, and at most this many
+// are kept (each is up to a few MB). Trimming runs after a save, so the entry
+// just written always survives.
+@(private)
+EMIT_PERSIST_MAX_ENTRIES :: 16
+
+@(private)
+EMIT_PERSIST_MAX_AGE :: 14 * 24 * time.Hour
+
+@(private)
+Emit_Entry :: struct {
+	path:  string,
+	mtime: time.Time,
+}
+
+// emit_persist_trim evicts stale entries. The store is content-addressed and
+// unbounded otherwise: one entry per (compiler, flags, program identity) and
+// each is a full module state.
+@(private)
+emit_persist_trim :: proc(sub: string) {
+	fis, err := os.read_all_directory_by_path(sub, context.allocator)
+	if err != nil {
+		return
+	}
+	defer os.file_info_slice_delete(fis, context.allocator)
+	entries := make([dynamic]Emit_Entry, 0, len(fis))
+	defer delete(entries)
+	for fi in fis {
+		if fi.type != .Regular || len(fi.name) < 4 || fi.name[len(fi.name) - 4:] != ".bin" {
+			continue
+		}
+		append(&entries, Emit_Entry{path = fi.fullpath, mtime = fi.modification_time})
+	}
+	now := time.now()
+	kept := make([dynamic]Emit_Entry, 0, len(entries))
+	defer delete(kept)
+	for e in entries {
+		if time.since(e.mtime) > EMIT_PERSIST_MAX_AGE {
+			os.remove(e.path)
+		} else {
+			append(&kept, e)
+		}
+	}
+	if len(kept) <= EMIT_PERSIST_MAX_ENTRIES {
+		return
+	}
+	slice.sort_by(kept[:], proc(a, b: Emit_Entry) -> bool {
+		// Oldest first (time.diff(start, end) is end - start).
+		return time.diff(b.mtime, a.mtime) < 0
+	})
+	for i in 0 ..< len(kept) - EMIT_PERSIST_MAX_ENTRIES {
+		os.remove(kept[i].path)
 	}
 }
 

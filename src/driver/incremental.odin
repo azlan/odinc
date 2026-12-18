@@ -1396,6 +1396,16 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	if cache_store(cc2.key, image) {
 		manifest_write(cc2.context_key, cc2.key, cc2.main_hash, &state.manifest_paths)
 	}
+	// Keep the persisted emission entry current: a daemon restart then resumes
+	// from the last served request instead of the last full build. The entry is
+	// re-validated on load like any other, so a program-shape delta between the
+	// daemon and a fresh build can only cost a replay, never correctness.
+	if emit_persist_enabled() {
+		pkey := emit_persist_key(state.compiler_fp, .Direct, .Linear, .Basic, state.test_mode, state.imports_fp, state.skel_hash)
+		memo := proc_hash_memo_init(&state.session.program)
+		emit_persist_save(pkey, &state.emit_cache, &state.session.program, &memo)
+		proc_hash_memo_destroy(&memo)
+	}
 	msg := ""
 	if show_timings {
 		t_end := time.tick_now()

@@ -223,12 +223,10 @@ front end starts importing interfaces.
   (`helpers_empty`), and the daemon's replay compatibility rules apply
   (same shape, type table and reach sets). A changed procedure that moves
   `.data`/`.rodata` also forces a full emission.
-- The daemon does not refresh the on-disk entry after its in-memory rebuilds;
-  the entry is refreshed by full build processes. A restarted daemon's first
-  build still replays everything unchanged since the last full build.
-- Entries are not trimmed. One entry per (compiler, flags, program identity)
-  at ~1.7 MB; body-edit loops reuse one entry, but many programs/compliers
-  accumulate. Trimming by mtime like the whole-program cache is the fix.
+- Store maintenance: entries older than 14 days are removed and at most 16 are
+  kept (oldest first), trimmed after each save. The entry is refreshed by full
+  builds and by daemon-served rebuilds, so a restarted daemon resumes from the
+  last served request.
 - Only the direct backend and non-LLVM builds persist.
 
 ## 11. Corpus differential
