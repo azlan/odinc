@@ -509,8 +509,16 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		main_abs = strings.clone(main_path, context.allocator)
 	}
 	main_dir := strings.clone(os.dir(main_abs), context.allocator)
+	main_uses_map := false
 	if main_text_scan, main_text_ok := fast_read_file(main_path); main_text_ok {
 		if contains_map_bracket(main_text_scan) {
+			ctx.needs_runtime = true
+			main_uses_map = true
+		}
+		// A `context.<field>` access needs the runtime Context type even when
+		// no imported package references it (the official compiler always has
+		// the runtime preloaded).
+		if contains_context_selector(main_text_scan) {
 			ctx.needs_runtime = true
 		}
 		delete(main_text_scan)
@@ -555,7 +563,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 			_, _ = discover_import(&ctx, 0, "base:runtime", 0, nil)
 		}
 	}
-	main_file.uses_map = ctx.needs_runtime
+	main_file.uses_map = main_uses_map
 	t_discover_end := time.tick_now()
 	if do_fp {
 		loaded.imports_fp = ctx.fingerprint
@@ -1682,6 +1690,34 @@ contains_map_bracket :: proc(data: []u8) -> bool #no_bounds_check {
 		i := int(uintptr(f) - base)
 		b := transmute([^]u8)(rawptr(base + uintptr(i)))
 		if b[1] == 'a' && b[2] == 'p' && b[3] == '[' {
+			return true
+		}
+		pos = i + 1
+	}
+	return false
+}
+
+// contains_context_selector reports whether `data` contains "context." (a
+// context field access such as `context.allocator`). Same memchr scan style as
+// contains_map_bracket.
+@(private)
+contains_context_selector :: proc(data: []u8) -> bool #no_bounds_check {
+	needle_len := 8 // "context."
+	n := len(data)
+	if n < needle_len {
+		return false
+	}
+	base := uintptr(raw_data(data))
+	pos := 0
+	limit := n - (needle_len - 1)
+	for pos < limit {
+		f := memchr(rawptr(base + uintptr(pos)), 'c', limit - pos)
+		if f == nil {
+			return false
+		}
+		i := int(uintptr(f) - base)
+		b := transmute([^]u8)(rawptr(base + uintptr(i)))
+		if b[1] == 'o' && b[2] == 'n' && b[3] == 't' && b[4] == 'e' && b[5] == 'x' && b[6] == 't' && b[7] == '.' {
 			return true
 		}
 		pos = i + 1

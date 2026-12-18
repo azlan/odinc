@@ -7481,6 +7481,19 @@ main :: proc() -> int {
 }'
 
 
+build_and_run context_fields_without_runtime_import 42 'package main
+import "core:os"
+f :: proc(x: ^int, allocator := context.allocator) -> int {
+	if allocator.procedure == nil { return -1 }
+	return x^
+}
+main :: proc() {
+	a := context.allocator
+	if a.procedure == nil { os.exit(1) }
+	v := 42
+	os.exit(f(&v))
+}
+'
 build_and_run shared_nil_tag_compare 42 'package main
 S :: struct { pos: int }
 Inner :: union { S, int }
