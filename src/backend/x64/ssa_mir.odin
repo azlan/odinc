@@ -287,6 +287,9 @@ m_function_dump :: proc(f: ^M_Function, tag: string) {
 		if inst.par != 0 {
 			fmt.eprintf("  par=%d", inst.par)
 		}
+		if inst.op2 != 0 {
+			fmt.eprintf("  op2=%d", inst.op2)
+		}
 		fmt.eprint("\n")
 	}
 }
