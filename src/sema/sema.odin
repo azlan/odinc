@@ -6809,6 +6809,10 @@ Checker :: struct {
 	nested_plain_entries: []int,
 	when_group_index: map[string]int,
 	nested_base_index: map[string]int,
+	// Package number of each const-env entry and when-group, computed once.
+	nested_entry_pkg: []int,
+	when_group_pkg:   []int,
+	nested_pkg_ready: bool,
 	// Exact (template, bounds, int/string bounds) -> instantiation index.
 	inst_index: map[string]int,
 	inst_key: [dynamic]u8,
@@ -8048,7 +8052,8 @@ activate_when_nested_overrides :: proc(c: ^Checker, decl: ^ast.Proc = nil) {
 	if len(groups) == 0 {
 		return
 	}
-	decl_pfx := pkg_prefix(decl.name) if decl != nil else ""
+	decl_pkg := pkg_number(decl.name) if decl != nil else -1
+	_, group_pkgs := nested_pkgs(c)
 	// Select one branch per when-group and resolve its value. Groups are
 	// declared in source order, but a branch condition or value may reference
 	// a nested constant from a group further down (constants are
@@ -8063,7 +8068,7 @@ activate_when_nested_overrides :: proc(c: ^Checker, decl: ^ast.Proc = nil) {
 	for {
 		progress := false
 		for &grp_g, gi in groups {
-			if !pkg_visible(decl_pfx, grp_g.gname) {
+			if gi < len(group_pkgs) && !pkg_visible(decl_pkg, group_pkgs[gi]) {
 				continue
 			}
 			if !settled[gi] {
@@ -8167,12 +8172,13 @@ resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_D
 @(private)
 resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc) {
 	tt := &c.program.types
-	decl_pfx := pkg_prefix(decl.name)
+	decl_pkg := pkg_number(decl.name)
+	entry_pkgs, _ := nested_pkgs(c)
 	for ei_nc in c.nested_plain_entries {
 		entry_nc := &c.const_env.entries[ei_nc]
 		// Nested declarations are package-private: entries of another
 		// package can never be referenced from this procedure's body.
-		if !pkg_visible(decl_pfx, entry_nc.decl.name) {
+		if ei_nc < len(entry_pkgs) && !pkg_visible(decl_pkg, entry_pkgs[ei_nc]) {
 			continue
 		}
 		push_nested_override(c.const_env, entry_nc.decl.name, entry_nc.decl)
@@ -10172,27 +10178,55 @@ build_nested_indexes :: proc(env: ^Const_Env) -> (nested_plain_entries: [dynamic
 	return
 }
 
-// "__pkgN" prefix of a mangled name, or "" when the name carries none.
+// Package numbers of every const-env entry and when-group, computed once.
 @(private)
-pkg_prefix :: proc(name: string) -> string {
-	if len(name) > 5 && name[:5] == "__pkg" {
-		for ci in 5 ..< len(name) {
-			if name[ci] == '$' {
-				return name[:ci]
-			}
+nested_pkgs :: proc(c: ^Checker) -> (entries: []int, groups: []int) {
+	if c.nested_pkg_ready {
+		return c.nested_entry_pkg, c.when_group_pkg
+	}
+	if c.const_env != nil {
+		entries = make([]int, len(c.const_env.entries))
+		for i in 0 ..< len(entries) {
+			entries[i] = pkg_number(c.const_env.entries[i].decl.name)
+		}
+		groups = make([]int, len(c.const_env.when_nested_groups))
+		for &grp, i in c.const_env.when_nested_groups {
+			groups[i] = pkg_number(grp.gname)
 		}
 	}
-	return ""
+	c.nested_entry_pkg = entries
+	c.when_group_pkg = groups
+	c.nested_pkg_ready = true
+	return
 }
 
-// Nested declarations are package-private: a name from another package's
-// prefix can never be referenced from this procedure's body.
+// Package number of a "__pkgN$..." mangled name, or -1 when unprefixed.
 @(private)
-pkg_visible :: proc(decl_pfx: string, name: string) -> bool {
-	if decl_pfx == "" || !strings.has_prefix(name, "__pkg") {
-		return true
+pkg_number :: proc(name: string) -> int #no_bounds_check {
+	if len(name) < 7 || name[:5] != "__pkg" {
+		return -1
 	}
-	return strings.has_prefix(name, decl_pfx) && len(name) > len(decl_pfx) && name[len(decl_pfx)] == '$'
+	v := 0
+	i := 5
+	for i < len(name) {
+		ch := name[i]
+		if ch < '0' || ch > '9' {
+			break
+		}
+		v = v * 10 + int(ch - '0')
+		i += 1
+	}
+	if i == 5 || i >= len(name) || name[i] != '$' {
+		return -1
+	}
+	return v
+}
+
+// Nested declarations are package-private: a name from another package can
+// never be referenced from this procedure's body.
+@(private)
+pkg_visible :: proc(decl_pkg: int, name_pkg: int) -> bool {
+	return decl_pkg < 0 || name_pkg < 0 || name_pkg == decl_pkg
 }
 
 is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
