@@ -25808,16 +25808,9 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 		}
 		if callee_index < 0 && call_cb == "trap" {
 			out := new_expr(c)
-			out.kind = .Panic
+			out.kind = .Trap
 			out.type = types.VOID
 			out.pos = e.pos
-			lit := new_expr(c)
-			lit.kind = .String_Literal
-			lit.type = types.STRING
-			lit.pos = e.pos
-			lit.string_bytes = make([]u8, 4)
-			copy(lit.string_bytes, "trap")
-			out.left = lit
 			return out
 		}
 		if callee_index < 0 && (call_cb == "type_map_info" || call_cb == "map_info") {
@@ -30159,7 +30152,7 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 		if expr == nil {
 			return nil, false
 		}
-		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear && expr.kind != .Free && expr.kind != .Mem_Copy && expr.kind != .Mem_Zero && expr.kind != .Mem_Move && expr.kind != .Unaligned_Store && expr.kind != .Atomic && expr.kind != .Overflow_Op && expr.kind != .Syscall && expr.kind != .Reserve_Soa && !(expr.kind == .Int_Literal && expr.type == types.VOID) {
+		if expr.kind != .Call && expr.kind != .Assert && expr.kind != .Panic && expr.kind != .Trap && expr.kind != .Or_Return && expr.kind != .Or_Break && expr.kind != .Or_Continue && expr.kind != .Append && expr.kind != .Pop && expr.kind != .Clear && expr.kind != .Free && expr.kind != .Mem_Copy && expr.kind != .Mem_Zero && expr.kind != .Mem_Move && expr.kind != .Unaligned_Store && expr.kind != .Atomic && expr.kind != .Overflow_Op && expr.kind != .Syscall && expr.kind != .Reserve_Soa && !(expr.kind == .Int_Literal && expr.type == types.VOID) {
 diag.add(c.diags, stmt.pos, "expression is not used")
 			return nil, false
 		}

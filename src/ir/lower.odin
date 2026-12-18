@@ -2246,6 +2246,14 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return INVALID_VALUE
 
+	case .Trap:
+		// trap(): no diagnostic, just an illegal instruction, like the oracle.
+		if !l.terminated {
+			unreachable(&l.b)
+			l.terminated = true
+		}
+		return INVALID_VALUE
+
 	case:
 		lower_failf(l, "unsupported expression: %s", e.kind)
 		return INVALID_VALUE
