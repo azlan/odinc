@@ -107,6 +107,11 @@ Proc_Data :: struct {
 	params: [dynamic]ID,
 	returns: [dynamic]ID,
 	param_names: []string,
+	// AST default-argument expressions, parallel to params (nil entry = no
+	// default). Source-level only: defaults are not part of type identity
+	// and are not serialized to export data, so a proc type imported from an
+	// interface has none and indirect calls fall back to zero values.
+	defaults: []^ast.Expr,
 	is_variadic: bool,
 	is_contextless: bool,
 	variadic_elem: ID,
@@ -1098,7 +1103,7 @@ is_proc_type :: proc(t: ^Table, id: ID) -> bool #no_bounds_check {
 	return id > 0 && id < ID(len(t.infos)) && t.infos[id].kind == .Procedure
 }
 
-add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false, variadic_elem: ID = INVALID, variadic_index: int = -1, param_names: []string = nil) -> ID {
+add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool, is_contextless: bool = false, variadic_elem: ID = INVALID, variadic_index: int = -1, param_names: []string = nil, defaults: []^ast.Expr = nil) -> ID {
 	for i in t.proc_infos {
 		pd := &t.proc_types[t.infos[i].proc_index]
 		if pd.is_variadic != is_variadic || pd.is_contextless != is_contextless || pd.variadic_elem != variadic_elem || pd.variadic_index != variadic_index || len(pd.params) != len(params) || len(pd.returns) != len(returns) {
@@ -1118,6 +1123,11 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 				copy(names_copy, param_names)
 				pd.param_names = names_copy
 			}
+			if pd.defaults == nil && len(defaults) > 0 {
+				defaults_copy := make([]^ast.Expr, len(defaults))
+				copy(defaults_copy, defaults)
+				pd.defaults = defaults_copy
+			}
 			return ID(i)
 		}
 	}
@@ -1130,6 +1140,11 @@ add_proc_type :: proc(t: ^Table, params: []ID, returns: []ID, is_variadic: bool,
 		names_copy := make([]string, len(param_names))
 		copy(names_copy, param_names)
 		pd_copy.param_names = names_copy
+	}
+	if len(defaults) > 0 {
+		defaults_copy := make([]^ast.Expr, len(defaults))
+		copy(defaults_copy, defaults)
+		pd_copy.defaults = defaults_copy
 	}
 	for v in params { append_fast(&pd_copy.params, v) }
 	for v in returns { append_fast(&pd_copy.returns, v) }

@@ -7139,6 +7139,39 @@ main :: proc() {
 	analyse(y, .Other)
 }
 '
+build_and_run indirect_call_default_arg 42 'package main
+import "core:os"
+f :: proc(x: ^int, allocator := context.allocator) -> int {
+	if allocator.procedure == nil { return -1 }
+	return x^
+}
+g :: proc(x: ^int, mode: int) -> int {
+	p: #type proc(x: ^int, allocator := context.allocator) -> int
+	if mode == 0 {
+		p = f
+	} else {
+		p = f
+	}
+	return p(x)
+}
+main :: proc() {
+	v := 42
+	os.exit(g(&v, 1))
+}
+'
+build_and_run when_branch_array_len_first_local 42 'package main
+import "core:math/big"
+main :: proc() -> int {
+	a := &big.Int{}
+	defer big.destroy(a)
+	big.power_of_two(a, 521)
+	big.sub(a, a, 1)
+	prime, err := big.internal_int_is_prime(a, 0)
+	if err != nil { return 1 }
+	if !prime { return 2 }
+	return 42
+}
+'
 build_and_run generic_any_and_nested_struct 0 'package main
 expect_any :: proc(values: []$E, what: any) {
 	_ = what

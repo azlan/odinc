@@ -10277,7 +10277,14 @@ proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) 
 	for i in 0 ..< cp.param_count {
 		pnames[i] = cp.locals[i].name
 	}
-	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic, !cp.has_context, cp.variadic_elem, cp.variadic_index, pnames)
+	pdefaults := make([]^ast.Expr, cp.param_count)
+	defer delete(pdefaults)
+	for i in 0 ..< cp.param_count {
+		if i < len(cp.defaults) {
+			pdefaults[i] = cp.defaults[i]
+		}
+	}
+	return types.add_proc_type(tt, params[:], returns[:], cp.is_variadic, !cp.has_context, cp.variadic_elem, cp.variadic_index, pnames, pdefaults)
 }
 
 @(private)
@@ -11538,6 +11545,20 @@ diag.add(c.diags, arg.pos, "argument %d has type %s, expected %s", i + 1, type_n
 			}
 			out.args[fi_fill] = fill_expr
 			continue
+		}
+		// A proc type can carry default expressions (e.g. `allocator :=
+		// context.allocator`). Evaluate them at the call site - the same
+		// expressions the direct-call path checks for a callee's defaults.
+		if fi_fill < len(pd.defaults) && pd.defaults[fi_fill] != nil {
+			saved_exp_idc := c.expected_type
+			c.expected_type = fill_t
+			convert_brace_literal(c, pd.defaults[fi_fill], fill_t)
+			def_checked := check_expr(c, pd.defaults[fi_fill], false)
+			c.expected_type = saved_exp_idc
+			if def_checked != nil && coerce_expr(c, def_checked, fill_t) {
+				out.args[fi_fill] = def_checked
+				continue
+			}
 		}
 		fill_zero_value_expr(c, fill_expr, fill_t)
 		out.args[fi_fill] = fill_expr
@@ -14731,7 +14752,12 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		for pp, ppi in te.proc_params {
 			param_names[ppi] = pp.name
 		}
-		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless, variadic_elem, variadic_index, param_names), true
+		param_defaults := make([]^ast.Expr, len(te.proc_params))
+		defer delete(param_defaults)
+		for pp, ppi in te.proc_params {
+			param_defaults[ppi] = pp.default_expr
+		}
+		return types.add_proc_type(tt, param_ids[:], return_ids[:], te.proc_variadic, te.proc_contextless, variadic_elem, variadic_index, param_names, param_defaults), true
 	}
 	if te.kind == .Pointer {
 		elem, elem_ok := resolve_type_expr(tt, te.elem, diags, label)
