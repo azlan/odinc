@@ -887,7 +887,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		return
 	}
 	callee := &s.m.program.procs[callee_idx]
-	if callee.is_foreign || callee.is_asm || callee.is_stub || callee.is_builtin_wrapper {
+	if callee.is_foreign || callee.is_asm || callee.is_stub {
 		sel_fail(s, fmt.aprintf("call to unsupported procedure kind (%s)", callee.name))
 		return
 	}
