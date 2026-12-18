@@ -395,6 +395,22 @@ find_enum_member :: proc(tt: ^types.Table, enums: ^[dynamic]Enum_Info, id: types
 	return 0, false
 }
 
+// Resolves a bare enum member in the scope of the enum declaration currently
+// being evaluated (see Const_Env.enum_scope). Members declared so far shadow
+// outer declarations; elsewhere this is a no-op.
+@(private)
+enum_scope_member :: proc(env: ^Const_Env, name: string) -> (Const_Value, bool) {
+	if env.enum_scope == types.INVALID {
+		return {}, false
+	}
+	for m in env.enum_scope_members {
+		if m.name == name {
+			return Const_Value{type = env.enum_scope, int_value = m.value}, true
+		}
+	}
+	return {}, false
+}
+
 @(private)
 Nested_Override :: struct {
 	name: string,
@@ -456,6 +472,13 @@ Const_Env :: struct {
 	// lookup and two (get+set) on insert instead of three maps and four
 	// hashes per first-seen member.
 	enum_members: map[string]Enum_Member_Entry,
+	// Set while an enum declaration's member values are evaluated: the enum
+	// and the members declared before the one being evaluated. Inside that
+	// declaration members shadow every outer declaration (types, constants,
+	// builtins), as in the official compiler. The member being evaluated is
+	// not included, so `A = A + 1` still sees an outer `A`.
+	enum_scope: types.ID,
+	enum_scope_members: []Enum_Member_Info,
 	expected_type: types.ID,
 	ast_file: ^ast.File,
 	// Indexes over ast_file.procs, rebuilt when the file changes.
@@ -2844,6 +2867,10 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			if lv_loc, lv_loc_ok := env.locals[e.name]; lv_loc_ok {
 				return lv_loc, true
 			}
+		}
+		// Inside an enum declaration its members shadow outer declarations.
+		if cv_es, ok_es := enum_scope_member(env, e.name); ok_es {
+			return cv_es, true
 		}
 		{
 			if cval_bstr, ok_bstr := make_builtin_string_const(env, e.name, e.pos); ok_bstr {
@@ -14168,6 +14195,9 @@ cheap_const_u64 :: proc(env: ^Const_Env, e: ^ast.Expr, depth: int) -> (u64, bool
 		}
 		if iv_ch, iv_ch_ok := types.lookup_int_subst(env.tt, e.name); iv_ch_ok {
 			return u64(iv_ch), true
+		}
+		if cv_es, ok_es := enum_scope_member(env, e.name); ok_es {
+			return cv_es.int_value, true
 		}
 		if find_nested_override(env, e.name) != nil {
 			return 0, false
@@ -29934,6 +29964,17 @@ types.add_alias(&program.types, cd.name, tid)
 		next_value: i64 = 0
 		for &ef in ed.fields {
 			val: u64
+			// Members declared so far are the enum's own scope while this
+			// member's value is evaluated: they shadow outer declarations
+			// (see enum_scope_member).
+			saved_scope_es := const_env.enum_scope
+			saved_members_es := const_env.enum_scope_members
+			const_env.enum_scope = enum_ids[i]
+			const_env.enum_scope_members = ei.members[:]
+			defer {
+				const_env.enum_scope = saved_scope_es
+				const_env.enum_scope_members = saved_members_es
+			}
 			if ef.value != nil && ef.value.kind == .Ternary && ef.value.left != nil {
 				cv0, cv0_ok := const_eval_expr(&const_env, ef.value.left, false)
 				if cv0_ok && cv0.type == types.BOOL {

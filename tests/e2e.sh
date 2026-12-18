@@ -3172,6 +3172,44 @@ expect_reject enum_unknown_member "has no member" 'package main
 Color :: enum { Red }
 main :: proc() { c := Color.Blue }'
 
+# Inside an enum declaration its members shadow outer declarations of the same
+# name (types, constants, builtins), as in the official compiler.
+build_and_run enum_members_shadow_outer_declarations 42 'package main
+
+R :: struct { x: int }
+A :: 100
+
+Mode :: enum u32 {
+	R       = 1,
+	W       = 2,
+	X       = 4,
+	RW      = R | W,
+	INVALID = RW | X,
+}
+
+Other :: enum u32 {
+	A = 1,
+	B = A + 1,
+}
+
+Shadow_Builtin :: enum u32 {
+	int = 5,
+	B   = int + 1,
+}
+
+Self :: enum u32 {
+	A = A + 1,
+}
+
+main :: proc() -> int {
+	if Mode.RW != Mode(3) { return 1 }
+	if Mode.INVALID != Mode(7) { return 2 }
+	if Other.B != Other(2) { return 3 }
+	if Shadow_Builtin.B != Shadow_Builtin(6) { return 4 }
+	if Self.A != Self(101) { return 5 }
+	return 42
+}'
+
 PKG_ENUM="$TMP/pkg_enum"
 mkdir -p "$PKG_ENUM/colors"
 cat > "$PKG_ENUM/colors/colors.odin" <<'EOF'
