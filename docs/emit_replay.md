@@ -1,8 +1,8 @@
 # Persistent emission replay for builds
 
-Status: **implemented, opt-in** (`ODINC_EMIT_REPLAY=1`), direct backend only.
-Any validation miss falls back to a full emission; correctness never depends on
-the cache. Design and implementation of the emission half of persistent
+Status: **implemented, on by default** when the disk cache is enabled
+(`ODINC_EMIT_REPLAY=0` opts out), direct backend only. Any validation miss
+falls back to a full emission; correctness never depends on the cache. Design and implementation of the emission half of persistent
 incremental builds; the front-end (interface) half and why it is gated on this
 are described in section 8.
 
@@ -152,7 +152,7 @@ Size on `hello`-class programs (fmt imported, 1109 procedures): 1.77 MB. Load
 Enabling:
 
 ```
-ODINC_EMIT_REPLAY=1        # opt in (ODINC_NO_CACHE must be unset)
+ODINC_EMIT_REPLAY=0        # opt out (on by default; ODINC_NO_CACHE disables it too)
 ODINC_EMIT_REPLAY_DEBUG=1  # stderr diagnostics: entry, validation, sizes
 ODINC_NO_INCREMENTAL=1     # bypass the daemon (cache tests and benchmarks)
 ```
@@ -219,8 +219,6 @@ front end starts importing interfaces.
 
 ## 10. Limits
 
-- Opt-in (`ODINC_EMIT_REPLAY=1`). Making it default needs the full corpus
-  differential; the interface store's own S11 process is the model.
 - Replay is skipped when the previous emission used shared helper code
   (`helpers_empty`), and the daemon's replay compatibility rules apply
   (same shape, type table and reach sets). A changed procedure that moves

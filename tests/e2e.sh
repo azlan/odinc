@@ -9229,6 +9229,84 @@ else
 	fail=$((fail + 1))
 fi
 
+# 4. A daemon-served rebuild refreshes the on-disk entry, so a restarted
+# daemon resumes from the last served request and not from the last full build.
+ep_build_daemon() {
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_EMIT_REPLAY=1 "$ODIN_BIN" "$@"
+}
+printf '\n// daemon warm\n' >> "$EP_DIR/main.odin"
+ep_build_daemon build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep7.out" 2>"$TMP/ep7.err" || true
+ep_max_mtime() {
+	local newest=0
+	local t
+	for f in "$EP_CACHE"/emit/*.bin; do
+		[[ -e "$f" ]] || continue
+		t=$(stat -c %Y "$f")
+		(( t > newest )) && newest=$t
+	done
+	echo "$newest"
+}
+before_mtime=$(ep_max_mtime)
+sleep 1.1
+printf '\n// daemon serve\n' >> "$EP_DIR/main.odin"
+ep_build_daemon build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep8.out" 2>"$TMP/ep8.err" || true
+after_mtime=$(ep_max_mtime)
+if (( after_mtime > before_mtime )); then
+	echo "ok   emit_replay_daemon_refreshes_entry"
+	pass=$((pass + 1))
+else
+	echo "FAIL emit_replay_daemon_refreshes_entry: entry not refreshed ($before_mtime -> $after_mtime)" >&2
+	cat "$TMP/ep8.err" >&2
+	fail=$((fail + 1))
+fi
+
+# 5. A @static local's initializer lives in the entry data, not in any
+# procedure's checked content: the globals fingerprint must invalidate the
+# entry (otherwise the replayed entry would keep the old initializer).
+cat > "$EP_DIR/stat.odin" <<'EOF'
+package main
+
+counter :: proc() -> int {
+	@static x := 5
+	x += 1
+	return x
+}
+
+main :: proc() -> int {
+	return counter()
+}
+EOF
+if ep_build build "$EP_DIR/stat.odin" -o "$EP_DIR/stat" >/dev/null 2>&1 &&
+   ep_build build "$EP_DIR/stat.odin" -o "$EP_DIR/stat" >/dev/null 2>&1; then
+	sed -i 's/@static x := 5/@static x := 6/' "$EP_DIR/stat.odin"
+	if ep_build build -show-timings "$EP_DIR/stat.odin" -o "$EP_DIR/stat" >"$TMP/ep9.out" 2>"$TMP/ep9.err" &&
+	   ep_run_exit "$EP_DIR/stat" 7 &&
+	   ! grep -q "timings: emit replay (" "$TMP/ep9.err"; then
+		echo "ok   emit_replay_static_local_invalidates"
+		pass=$((pass + 1))
+	else
+		echo "FAIL emit_replay_static_local_invalidates" >&2
+		cat "$TMP/ep9.err" >&2
+		fail=$((fail + 1))
+	fi
+else
+	echo "FAIL emit_replay_static_local_invalidates: initial builds failed" >&2
+	fail=$((fail + 1))
+fi
+
+# 6. The replay is on by default: with ODINC_EMIT_REPLAY unset a body edit
+# still replays.
+sed -i 's/return x + 2/return x + 7/' "$EP_DIR/main.odin"
+if env -u ODINC_EMIT_REPLAY ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build -show-timings "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep10.out" 2>"$TMP/ep10.err" &&
+   grep -q "timings: emit replay (" "$TMP/ep10.err"; then
+	echo "ok   emit_replay_on_by_default"
+	pass=$((pass + 1))
+else
+	echo "FAIL emit_replay_on_by_default" >&2
+	cat "$TMP/ep10.err" >&2
+	fail=$((fail + 1))
+fi
+
 # Parser robustness: constructs the production parser used to reject or crash
 # on (see docs/parser_corpus_robustness.md). Each case must compile and run.
 build_and_run range_two_vars 93 'package main
