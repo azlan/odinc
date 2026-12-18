@@ -374,6 +374,76 @@ ODIN_EOF
 	pass=$((pass + 1))
 }
 
+# C reads and writes @(export) global variables (and one @(link_name) global):
+# the data symbols must be in the program object's symbol table at their .data
+# offsets.
+export_c_data() {
+	local name="export_c_data"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+extern int o_gvar;
+extern unsigned char o_renamed;
+extern int o_flag_on;
+
+int c_touch(void) {
+	o_gvar += 5;
+	o_renamed += 1;
+	return o_flag_on + o_gvar;
+}
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+foreign import cobj "$name.o"
+
+foreign cobj {
+	c_touch :: proc() -> i32 ---
+}
+
+FLAG :: true
+
+@(export) o_gvar: i32 = 10
+@(export) @(link_name="o_renamed") renamed: u8 = 1
+@(export=FLAG) o_flag_on: i32 = 7
+
+main :: proc() {
+	if c_touch() != 7 + 15 {
+		panic("C did not read the exported data")
+	}
+	if o_gvar != 15 {
+		panic("C did not write the exported data")
+	}
+	if renamed != 2 {
+		panic("C did not write the link-named data")
+	}
+}
+ODIN_EOF
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (C object read and wrote @(export) globals)"
+	pass=$((pass + 1))
+}
+
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
 
 # Optional LLVM backend: build through -backend:llvm when clang is available.
@@ -1154,6 +1224,84 @@ not_exported :: proc() {}
 
 main :: proc() {}'
 
+# A named constant is a valid @(export) value: true exports, and the procedure
+# is a root (the marker string proves its body was emitted).
+build_and_run_with_binary_needle export_const_true 0 "" "odinc_export_marker_9103" 'package main
+
+FLAG :: true
+
+@(export=FLAG)
+never_called :: proc() -> cstring {
+	return "odinc_export_marker_9103"
+}
+
+main :: proc() {}'
+
+expect_reject export_const_undeclared "not a compile-time constant" 'package main
+
+@(export=NOPE) a :: proc() {}
+
+main :: proc() {}'
+
+expect_reject export_const_non_bool "Expected either a boolean or no parameter" 'package main
+
+S :: "hi"
+
+@(export=S) a :: proc() {}
+
+main :: proc() {}'
+
+expect_reject export_var_thread_local "cannot be thread local" 'package main
+
+@(export) @(thread_local) tls: i32
+
+main :: proc() {}'
+
+expect_reject export_var_const "Unknown attribute element name" 'package main
+
+@(export) C: i32 : 1
+
+main :: proc() {}'
+
+expect_reject export_var_duplicate "Non-unique linking name for variable" 'package main
+
+@(export) d: i32 = 1
+@(export) @(link_name="d") d2: i32 = 2
+
+main :: proc() {}'
+
+# An exported procedure and a foreign declaration may share a link name only
+# when their signatures agree.
+expect_reject export_foreign_clash "Redeclaration of foreign procedure" 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+@(export)
+@(link_name="puts")
+my_puts :: proc "c" (s: cstring, n: int) -> i32 {
+	return 0
+}
+
+main :: proc() {}'
+
+build_and_run export_foreign_same_signature 0 'package main
+
+foreign import libc "system:c"
+foreign libc {
+	acos :: proc(x: f64) -> f64 ---
+}
+
+@(export)
+@(link_name="acos")
+my_acos :: proc "c" (x: f64) -> f64 {
+	return x
+}
+
+main :: proc() {}'
+
 
 build_and_run const_forward_reference 42 'package main
 DOUBLE :: N * 2
@@ -1851,6 +1999,7 @@ main :: proc() { x := len(1) }'
 static_build_without_tools
 dynamic_build_without_tools
 export_c_callback
+export_c_data
 build_and_run string_len_local 5 'package main
 main :: proc() -> int { s := "hello"; return len(s) }'
 
