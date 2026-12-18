@@ -44,6 +44,16 @@ lower_expr :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	case .Proc_Lit:
 		return lower_proc_literal_expr(l, n)
 	case .Basic_Directive:
+		// Unparenthesized `#run expr`: the operand rides on the directive
+		// node and carries the compile-time-execution marker, exactly like
+		// the production parser's `is_run` on the expression itself.
+		if n.text == "run" && n.a != nil {
+			inner := lower_expr(l, n.a)
+			if inner != nil {
+				inner.is_run = true
+			}
+			return inner
+		}
 		return lower_basic_directive(l, n, nil)
 	}
 	e := new_expr_node(l)

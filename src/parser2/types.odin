@@ -400,6 +400,22 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 
 		case "force_inline", "force_no_inline", "must_tail":
 			return parse_inlining_or_tailing_operand(p, name)
+
+		case "run":
+			// odinc extension (not official Odin): `#run f(...)` marks the
+			// following unary expression for compile-time execution, like
+			// the production parser. The parenthesized `#run(f(...))` form
+			// keeps the call-on-directive shape the lowering already handles.
+			tag := ast_basic_directive(p, token, name)
+			if p.curr_token.kind == .Token_OpenParen {
+				return tag
+			}
+			operand := parse_unary_expr(p, lhs)
+			tag.a = operand
+			if operand != nil {
+				tag.end = operand.end
+			}
+			return tag
 		}
 		return ast_basic_directive(p, token, name)
 
