@@ -6267,6 +6267,18 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run_parser2 typed_const_lazy_body_parser2 42 'package main
+Q :: 3329
+calc :: proc() -> int {
+	A : i16 : ((1 << 26) + Q / 2) / Q
+	if A != 20159 { return 1 }
+	return int(A)
+}
+main :: proc() -> int {
+	if calc() != 20159 { return 1 }
+	return 42
+}'
+
 build_and_run switch_pointer_tag 42 'package main
 P :: struct { x: int }
 P1 := P{1}

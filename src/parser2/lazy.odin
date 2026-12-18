@@ -140,6 +140,13 @@ lazy_hash_directives := [?]string{
 lazy_body_span :: proc(tokens: []Token, open_index: int) -> (close_index: int, safe: bool) {
 	depth := 0
 	safe = true
+	// A typed constant declaration (`NAME: TYPE: value`) becomes a nested
+	// declaration marker without a `::` token, which a deferred parse cannot
+	// reproduce (the nested declaration lists are gone by fetch time). Track
+	// `Ident :` at bracket depth 0 and reject a second `:` before the
+	// statement ends - the newline semicolons delimit statements here.
+	pending_typed_const := false
+	bracket_depth := 0
 	for i in open_index ..< len(tokens) {
 		tok := tokens[i]
 		#partial switch tok.kind {
@@ -150,10 +157,26 @@ lazy_body_span :: proc(tokens: []Token, open_index: int) -> (close_index: int, s
 			if depth == 0 {
 				return i, true
 			}
+		case .Token_OpenParen, .Token_OpenBracket:
+			bracket_depth += 1
+		case .Token_CloseParen, .Token_CloseBracket:
+			if bracket_depth > 0 {
+				bracket_depth -= 1
+			}
 		case .Token_Colon:
 			// `::` is two adjacent colon tokens in this token stream.
 			if i + 1 < len(tokens) && tokens[i + 1].kind == .Token_Colon {
 				safe = false
+			} else if bracket_depth == 0 {
+				if pending_typed_const {
+					safe = false
+				} else if i > 0 && tokens[i - 1].kind == .Token_Ident {
+					pending_typed_const = true
+				}
+			}
+		case .Token_Semicolon, .Token_Eq:
+			if bracket_depth == 0 {
+				pending_typed_const = false
 			}
 		case .Token_proc, .Token_when, .Token_RangeHalf, .Token_RangeFull,
 		     .Token_struct, .Token_enum, .Token_union, .Token_bit_set, .Token_distinct,

@@ -1,6 +1,7 @@
 // EXPERIMENTAL: tests for deferred procedure bodies (lazy.odin).
 package parser2
 
+import "core:fmt"
 import "core:testing"
 
 import "../ast"
@@ -128,4 +129,50 @@ test_lazy_body_is_not_deferred_inside_a_body :: proc(t: ^testing.T) {
 	p2^, _ = parse_official(&file, tokens, &diags, true)
 	defer destroy_file(p2)
 	testing.expect(t, len(p2.lazy_bodies) == 1)
+}
+
+@(test)
+test_lazy_body_span_typed_const :: proc(t: ^testing.T) {
+	// Typed constants are nested declarations without a `::` token: the
+	// deferred parse cannot hoist them, so their bodies must stay eager.
+	// Switch case labels and plain statements must remain deferrable.
+	scan :: proc(t: ^testing.T, body: string, want_safe: bool) {
+		file: source.File
+		defer source.file_destroy(&file)
+		diags: diag.List
+		defer diag.destroy(&diags)
+		text := fmt.aprintf("package test\nmain :: proc() %s", body)
+		defer delete(text)
+		source.file_init(&file, "test.odin", text)
+		tokens := lexer2.lex_all(&file, &diags)
+		defer delete(tokens)
+		open := -1
+		for tok, i in tokens {
+			if tok.kind == .Token_OpenBrace {
+				open = i
+				break
+			}
+		}
+		if !testing.expect(t, open >= 0) {
+			return
+		}
+		_, safe := lazy_body_span(tokens, open)
+		testing.expectf(t, safe == want_safe, "expected safe=%v for body:\n%s", want_safe, body)
+	}
+	scan(t, `{
+	V : i16 : 3329
+	_ = V
+}`, false)
+	scan(t, `{
+	x := 1
+	_ = x
+}`, true)
+	scan(t, `{
+	switch x {
+	case .A:
+		x = 1
+	case .B:
+		x = 2
+	}
+}`, true)
 }
