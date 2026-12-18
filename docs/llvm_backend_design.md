@@ -1,6 +1,8 @@
 # Optional LLVM backend: lowering `src/ir` to LLVM IR
 
-Status: design/research. Not wired into the pipeline, no code written yet.
+Status: L0 implemented (`src/backend/llvm`, `-emit-llvm` / `-backend:llvm`):
+the scalar subset lowers to textual LLVM IR, verified and differentially
+tested against the direct emitter at `-O0`/`-O2`. L1+ is still design.
 Scope: a new `src/backend/llvm/` package, one flag in `cmd/odinc` / `src/driver/`,
 and a small export change in `src/backend/x64/` (ABI classifier). The direct
 emitter and the SSA backend remain the shipping paths.
@@ -664,3 +666,38 @@ whole interpreter corpus that lowers, a clean LLVM verifier run, and
 fixed by signature synthesis, or UB mismatches that require guards so pervasive
 that the mapping stops being simple. Both would be visible in this experiment
 on scalar code.
+
+## 14. L0 results (implemented)
+
+`src/backend/llvm/emit.odin` lowers the scalar subset of the IR and renders one
+LLVM module per program:
+
+- one-word `Int`/`Float` values (bool as `i1` with `i8` memory/ABI boundaries,
+  integers of every width, `f32`/`f64`, pointers), `Const_Int`, `Const_Float`,
+  `Global_Addr`, `Proc_Addr`, `Undef`, `Phi`, `Copy`, `Select`;
+- integer/float arithmetic, compares, conversions (with masked shift counts),
+  `Alloca`/`Load`/`Store`/`Field_Ptr`/`Elem_Ptr`, `Blit`/`Mem_Zero`, direct
+  calls, `Br`/`Cond_Br`/`Ret`/`Unreachable`/`Trap`;
+- scalar globals, the C `main` wrapper (Odin `main` renamed `odinc.main`, null
+  context), and the bounds-check helper (`write(2, msg)`, `exit(1)`).
+
+Everything else fails with a named reason (pairs, aggregates, multi-returns,
+sret, foreign calls, indirect calls, `Switch`, runtime initialization, TLS).
+The LLVM signature is one LLVM type per scalar argument plus the context word;
+`classify_arguments`-based synthesis for aggregates is still L2.
+
+Testing: `src/backend/llvm/emit_test.odin` runs the 27 scalar snippets of the
+`src/ir` interpreter corpus (minus the multi-return case) through the frontend,
+lowering and LLVM text emission, verifies each module with `opt -passes=verify`,
+compiles with clang at `-O0` and `-O2`, runs them, and compares exit codes with
+the direct emitter. It also pins a golden `.ll` dump and executes the trap
+helper (stderr text + exit 1). The test skips when `ODINC_BIN` or clang is
+missing, so LLVM is never a test dependency. `tests/e2e.sh` has one
+`-backend:llvm` build-and-run case, likewise skipped without clang.
+
+Known L0 gaps, in the order L1 should take them: pair values
+(`string`/`slice`/`any`/`i128`/`complex128`) and the `Make_Pair`/`Pair_Lo`/
+`Pair_Hi` mapping; division/`min/-1` guards (LLVM UB vs the direct emitter's
+hardware trap); `fptosi` range semantics; `classify_arguments`-based signatures
+for aggregates, sret and multi-return buffers; then defers/or-return and the
+runtime (§8).
