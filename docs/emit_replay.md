@@ -176,26 +176,44 @@ share of the total is small because the check still dominates (~165 ms of a
 ## 8. Next: the front-end half (interface store in builds)
 
 `odinc check` already serves imported packages from their interface blobs
-(~35% off bst check, 25/30 packages). A build cannot do that today because
-emission consumes checked bodies: for a package served from its interface the
-checker materializes declarations, not bodies.
+(~35% off bst check, 25/30 packages). A build cannot do that yet: emission
+consumes checked bodies, and a package served from its interface materializes
+declarations, not bodies.
 
-The persisted emission cache is the missing partner:
+Landed prerequisite (this slice): generic specializations are now first-class
+in the emission caches. The checker captures their portable instantiation key
+(`types.instantiation_key`) in every build that has an emission cache in play
+(`capture_insts`), and the per-package emission store identifies a
+specialization record and its call fixups by that key instead of the serial
+suffix in its name (docs/package_emit_cache.md). On bst this raises the
+per-package replay from ~375 procedures (no specializations) to 450 (44
+specializations).
 
-1. Enable the interface store for `build` with the same pruner and
-   `Package_Interfaces` the check path uses.
-2. Require, before writing the binary, that every reachable procedure of a
-   pruned package was replayed from emitted code (today the per-package emit
-   store covers non-specialized, helper-free procedures only). If one was not,
-   abandon and retry with all packages parsed - the existing check retry
-   mechanism - so a pruned build is never silently emitted from empty bodies.
-3. The blocker is generic specializations: their identity is the serial suffix
-   in their name, assigned in global instantiation order, so they are excluded
-   from both emission stores. Making them cacheable needs capture of the
-   portable instantiation key (`types.instantiation_key`) in every build (today
-   only the interface path captures it) and call fixups resolved by that key.
-   Once specializations replay, most packages become prunable in builds and the
-   check half shrinks like it does for `check`.
+Still required before the interface store can be enabled for builds:
+
+1. **Reachability closure.** The backend computes reachability from checked
+   statements; a pruned procedure has no body, so its callees are never marked
+   reachable and a replay would resolve them as missing. The reachability pass
+   must expand over the stored records of reachable pruned procedures to a
+   fixpoint (the same fixpoint a full build computes from the bodies).
+2. **Strict replay invariant.** Every reachable non-foreign procedure of a
+   pruned package must come from the emission store; the first miss must abort
+   the emission (not silently emit an empty body). The emit loop needs an
+   abort path (`require_replay` per procedure) that the driver converts into a
+   retry from source with all packages parsed.
+3. **Retry loop in `compile_and_link`.** Parsing, loading, checking and
+   emitting are one linear flow today; a pruned attempt needs a second attempt
+   with `force_full`, resetting the merged AST, diagnostics and package state
+   (the check path already does this in `check_file`).
+4. **Image cache aliasing.** A pruned build's import fingerprint equals the
+   full build's (pruned packages contribute their real content fingerprints),
+   so its image must never be stored under the shared whole-program key: the
+   pruned path needs its own key space (or no image store), otherwise a later
+   full build could be served the pruned image.
+5. **Byte identity.** The pruned checked program contains interface
+   materializations the AST run does not; the differential must compare
+   behavior (and, where the reachable set matches, bytes) rather than assume
+   identical output.
 
 The per-procedure hashing here is deliberately orthogonal to that step: it
 decides reuse from exactly what emission consumes, so it stays correct when the
