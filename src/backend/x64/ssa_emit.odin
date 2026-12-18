@@ -444,6 +444,9 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 				}
 			} else {
 				for w in 0 ..< words {
+					if loc.word_reg[w] < 0 {
+						continue
+					}
 					word_slot := slot - i32(8 * w)
 					if loc.word_is_float[w] {
 						movsd_m64_xmm(e, .RBP, -word_slot, Xmm(u8(loc.word_reg[w])))
@@ -634,6 +637,9 @@ emit_aggregate_param :: proc(m: ^Module_Builder, frame_off: i32, loc: Arg_Locati
 		if loc.kind == .Stack {
 			mov_r64_m64(e, .RAX, .RBP, 16 + i32(loc.stack_offset) + i32(8 * w))
 			mov_m64_r64(e, .RBP, dst, .RAX)
+		} else if loc.word_reg[w] < 0 {
+			// Padding eightbyte: no register carries it.
+			continue
 		} else if loc.word_is_float[w] {
 			movsd_m64_xmm(e, .RBP, dst, Xmm(u8(loc.word_reg[w])))
 		} else {
@@ -686,6 +692,9 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 			append(&moves, M_Move{dst = loc_operand(vl), src = m_xmm(Xmm(u8(loc.reg_start))), type_id = type_id})
 		} else {
 			for w in 0 ..< words {
+				if loc.word_reg[w] < 0 {
+					continue
+				}
 				src := m_gp(ARG_REGS[loc.word_reg[w]])
 				if loc.word_is_float[w] {
 					src = m_xmm(Xmm(u8(loc.word_reg[w])))

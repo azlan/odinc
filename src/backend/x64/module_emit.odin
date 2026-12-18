@@ -1101,7 +1101,9 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 	}
 }
 
-// Classify a <=16-byte aggregate into one or two eightbytes.
+// Classify a <=16-byte aggregate into one or two eightbytes. A NO_CLASS
+// eightbyte (pure padding, e.g. `struct #align(16) { a: i8, b: i32 }`) stays
+// None: it consumes no argument register.
 @(private)
 classify_aggregate :: proc(tt: ^types.Table, id: types.ID) -> ([2]Eightbyte_Class, int) {
 	classes: [2]Eightbyte_Class
@@ -1114,12 +1116,20 @@ classify_aggregate :: proc(tt: ^types.Table, id: types.ID) -> ([2]Eightbyte_Clas
 		words = 2
 	}
 	classify_type_into(tt, id, 0, &classes)
-	for w in 0 ..< words {
-		if classes[w] == .None {
-			classes[w] = .Integer
-		}
-	}
 	return classes, words
+}
+
+// stack_arg_off is the offset of the next stack-passed argument: the SysV
+// argument area aligns each argument to its natural alignment (at least 8), so
+// a 16-byte __int128 aggregate lands on 16 and an over-aligned struct or a
+// 64-byte vector on 64. The C compiler lays the area out exactly this way.
+@(private)
+stack_arg_off :: proc(tt: ^types.Table, id: types.ID, stack_bytes: int) -> int {
+	align := types.align_of(tt, id)
+	if align < 8 {
+		align = 8
+	}
+	return align_up_int(stack_bytes, align)
 }
 
 // SysV AMD64 argument classification. Scalar integers and strings/slices use
@@ -1156,7 +1166,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				locations[i] = loc
 				reg_used += 2
 			} else {
-				off := align_up_int(stack_bytes, 8)
+				off := stack_arg_off(tt, id, stack_bytes)
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 2, size = 16}
 				stack_bytes = off + 16
 			}
@@ -1168,12 +1178,12 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 					locations[i] = loc
 					xmm_used += 1
 				} else {
-					off := align_up_int(stack_bytes, 8)
+					off := stack_arg_off(tt, id, stack_bytes)
 					locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 2, size = 16}
 					stack_bytes = off + 16
 				}
 			} else if size > 16 {
-				off := align_up_int(stack_bytes, 8)
+				off := stack_arg_off(tt, id, stack_bytes)
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = (size + 7) / 8, size = size}
 				stack_bytes = off + align_up_int(size, 8)
 			} else {
@@ -1183,7 +1193,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				for w in 0 ..< words {
 					if classes[w] == .SSE {
 						sse_words += 1
-					} else {
+					} else if classes[w] == .Integer {
 						int_words += 1
 					}
 				}
@@ -1194,15 +1204,18 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 							loc.word_is_float[w] = true
 							loc.word_reg[w] = xmm_used
 							xmm_used += 1
-						} else {
+						} else if classes[w] == .Integer {
 							loc.word_is_float[w] = false
 							loc.word_reg[w] = reg_used
 							reg_used += 1
+						} else {
+							// Padding: consumes no register.
+							loc.word_reg[w] = -1
 						}
 					}
 					locations[i] = loc
 				} else {
-					off := align_up_int(stack_bytes, 8)
+					off := stack_arg_off(tt, id, stack_bytes)
 					locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = words, size = size}
 					stack_bytes = off + align_up_int(size, 8)
 				}
@@ -1212,7 +1225,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				locations[i] = Arg_Location{kind = .Register, reg_start = xmm_used, words = 1, size = size, float_reg = true}
 				xmm_used += 1
 			} else {
-				off := align_up_int(stack_bytes, 8)
+				off := stack_arg_off(tt, id, stack_bytes)
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 1, size = 8}
 				stack_bytes = off + 8
 			}
@@ -1223,7 +1236,7 @@ classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return
 				locations[i] = loc
 				reg_used += 1
 			} else {
-				off := align_up_int(stack_bytes, 8)
+				off := stack_arg_off(tt, id, stack_bytes)
 				locations[i] = Arg_Location{kind = .Stack, stack_offset = off, words = 1, size = 8}
 				stack_bytes = off + 8
 			}
@@ -1644,6 +1657,9 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		arg_kind := types.kind_of(tt, arg_types[i])
 		if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix {
 			for w in 0 ..< loc.words {
+				if loc.word_reg[w] < 0 {
+					continue
+				}
 				if loc.word_is_float[w] {
 					mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
 					movq_xmm_r64(e, Xmm(u8(loc.word_reg[w])), .RAX)
@@ -1784,13 +1800,17 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 				movq_r64_xmm(e, .R8, Xmm(u8(sse_index)))
 				mov_m64_r64(e, .RCX, disp, .R8)
 				sse_index += 1
-			} else {
+			} else if classes[w] == .Integer {
 				if int_index == 0 {
 					mov_m64_r64(e, .RCX, disp, .RAX)
 				} else {
 					mov_m64_r64(e, .RCX, disp, .RDX)
 				}
 				int_index += 1
+			} else {
+				// Padding eightbyte: no register carries it.
+				xor_r32_r32(e, .R8, .R8)
+				mov_m64_r64(e, .RCX, disp, .R8)
 			}
 		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
@@ -1872,7 +1892,7 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 		}
 		if loc.float_reg {
 			xmm := Xmm(u8(loc.reg_start))
-			if arg_kind == .F32 {
+			if arg_kind == .F32 || arg_kind == .F16 {
 				movss_xmm_m32(e, xmm, .RBP, src_disp)
 			} else {
 				movsd_xmm_m64(e, xmm, .RBP, src_disp)
@@ -1881,6 +1901,9 @@ emit_direct_call :: proc(p: ^Proc_Builder, callee_idx: int, arg_offs: []int) -> 
 		}
 		if arg_kind == .Struct || arg_kind == .Array || arg_kind == .Union || arg_kind == .Complex64 || arg_kind == .Complex128 || arg_kind == .Simd || arg_kind == .Dynamic || arg_kind == .Map || arg_kind == .Quaternion64 || arg_kind == .Quaternion128 || arg_kind == .Quaternion256 || arg_kind == .Soa || arg_kind == .Matrix {
 			for w in 0 ..< loc.words {
+				if loc.word_reg[w] < 0 {
+					continue
+				}
 				if loc.word_is_float[w] {
 					mov_r64_m64(e, .RAX, .RBP, src_disp + i32(w * 8))
 					movq_xmm_r64(e, Xmm(u8(loc.word_reg[w])), .RAX)
@@ -16894,7 +16917,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 							mov_r64_m64(e, .R8, .RBP, -i32(temp_off) + disp)
 							movq_xmm_r64(e, Xmm(u8(sse_index)), .R8)
 							sse_index += 1
-						} else {
+						} else if classes[w] == .Integer {
 							if int_index == 0 {
 								mov_r64_m64(e, .RAX, .RBP, -i32(temp_off) + disp)
 							} else {
@@ -17899,6 +17922,9 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 			}
 		} else if pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Map || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .Soa || pkind == .Matrix {
 			for w in 0 ..< loc.words {
+				if loc.word_reg[w] < 0 {
+					continue
+				}
 				if loc.word_is_float[w] {
 					movq_r64_xmm(&m.e, .RAX, Xmm(u8(loc.word_reg[w])))
 					mov_m64_r64(&m.e, .RBP, disp + i32(w * 8), .RAX)

@@ -976,6 +976,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		for w in 0 ..< loc.words {
+			if loc.kind == .Register && loc.word_reg[w] < 0 {
+				// Padding eightbyte: no register carries it.
+				agg_temps[agg_off[i] + w] = INVALID_VREG
+				continue
+			}
 			is_f := loc.kind == .Register && loc.word_is_float[w]
 			wt := is_f ? types.F64 : types.INT
 			temp := m_new_vreg(s.mir, is_f ? ir.Val_Class.Float : .Int, wt)
@@ -1037,6 +1042,9 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		if agg_off[i] >= 0 {
 			for w in 0 ..< loc.words {
+				if loc.word_reg[w] < 0 {
+					continue
+				}
 				wt := loc.word_is_float[w] ? types.F64 : types.INT
 				if loc.word_is_float[w] {
 					m_emit(s.mir, M_Instr{op = .Mov, type = wt, dst = m_xmm(Xmm(u8(loc.word_reg[w]))), a = m_vreg(agg_temps[agg_off[i] + w]), par = par})
@@ -1052,6 +1060,9 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		for w in 0 ..< words {
+			if loc.word_reg[w] < 0 {
+				continue
+			}
 			wt := arg_types[i]
 			if words > 1 {
 				wt = loc.word_is_float[w] ? types.F64 : types.INT
@@ -1106,6 +1117,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			int_i := 0
 			sse_i := 0
 			for w in 0 ..< words {
+				if classes[w] == .None {
+					// Padding eightbyte: no register carries it.
+					temps[w] = INVALID_VREG
+					continue
+				}
 				is_f := classes[w] == .SSE
 				wt := is_f ? types.F64 : types.INT
 				temps[w] = m_new_vreg(s.mir, is_f ? ir.Val_Class.Float : .Int, wt)
@@ -1121,6 +1137,9 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 			tmp := m_new_vreg(s.mir, .Int, types.RAWPTR)
 			m_emit(s.mir, M_Instr{op = .Alloca, type = types.add_pointer(s.tt, inst.type), dst = m_vreg(tmp), size = i64((size + 7) &~ 7), align = 8})
 			for w in 0 ..< words {
+				if temps[w] == INVALID_VREG {
+					continue
+				}
 				addr_t := m_new_vreg(s.mir, .Int, types.RAWPTR)
 				m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr_t), a = m_vreg(tmp), imm = i64(8 * w)})
 				wt := classes[w] == .SSE ? types.F64 : types.INT
@@ -1295,6 +1314,9 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 				int_i := 0
 				sse_i := 0
 				for w in 0 ..< words {
+					if classes[w] == .None {
+						continue
+					}
 					if classes[w] == .SSE {
 						m_emit(s.mir, M_Instr{op = .Mov, type = types.F64, dst = m_xmm(Xmm(u8(sse_i))), a = m_vreg(temps[w]), par = par})
 						sse_i += 1
