@@ -530,16 +530,18 @@ name_of :: proc(t: ^Table, id: ID) -> string {
 }
 
 size_of :: proc(t: ^Table, id: ID) -> int #no_bounds_check {
-	cur := id
-	for cur > 0 && cur < ID(len(t.infos)) && t.infos[cur].is_distinct {
-		next := t.infos[cur].elem
-		if next == cur || next <= 0 { break }
-		cur = next
-	}
-	if cur <= 0 || cur >= ID(len(t.infos)) {
+	if uint(id) == 0 || uint(id) >= uint(len(t.infos)) {
 		return 0
 	}
+	cur := id
 	info := &t.infos[cur]
+	for info.is_distinct {
+		next := info.elem
+		if next == cur || next <= 0 { break }
+		if uint(next) >= uint(len(t.infos)) { return 0 }
+		cur = next
+		info = &t.infos[cur]
+	}
 	if info.kind == .Array {
 		return size_of(t, info.elem) * info.array_len
 	}
@@ -547,16 +549,18 @@ size_of :: proc(t: ^Table, id: ID) -> int #no_bounds_check {
 }
 
 align_of :: proc(t: ^Table, id: ID) -> int {
-	cur := id
-	for cur > 0 && cur < ID(len(t.infos)) && t.infos[cur].is_distinct {
-		next := t.infos[cur].elem
-		if next == cur || next <= 0 { break }
-		cur = next
-	}
-	if cur <= 0 || cur >= ID(len(t.infos)) {
+	if uint(id) == 0 || uint(id) >= uint(len(t.infos)) {
 		return 1
 	}
+	cur := id
 	info := &t.infos[cur]
+	for info.is_distinct {
+		next := info.elem
+		if next == cur || next <= 0 { break }
+		if uint(next) >= uint(len(t.infos)) { return 1 }
+		cur = next
+		info = &t.infos[cur]
+	}
 	if info.kind == .Array {
 		return align_of(t, info.elem)
 	}
