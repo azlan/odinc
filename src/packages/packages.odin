@@ -559,8 +559,17 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		ctx.ok = false
 	}
 	if ctx.ok && ctx.needs_runtime {
+		rt_ok := false
 		if _, rt_root_ok := collection_root(&ctx); rt_root_ok {
-			_, _ = discover_import(&ctx, 0, "base:runtime", 0, nil)
+			_, rt_ok = discover_import(&ctx, 0, "base:runtime", 0, nil)
+		}
+		if !rt_ok {
+			// The program needs the runtime (map operations, context
+			// selectors) but it cannot be located. Continuing would compile
+			// those constructs without their runtime helpers - a silent
+			// miscompile - so this is an error, not a best effort.
+			diag.add(ctx.diags, main_file.package_pos, "could not locate 'base:runtime' (set ODIN_ROOT to the Odin distribution)")
+			ctx.ok = false
 		}
 	}
 	main_file.uses_map = main_uses_map
