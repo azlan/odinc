@@ -1913,6 +1913,21 @@ main :: proc() -> int {
 	return 0
 }`,
 	},
+	{
+		// assert/panic abort with the literal message (or the generic one) and
+		// exit(1), like the direct emitter.
+		"assert_panic",
+		`package main
+check :: #force_no_inline proc(x: int) -> int {
+	assert(x > 0, "must be positive")
+	return x * 2
+}
+main :: proc() -> int {
+	if check(2) != 4 { return 1 }
+	check(-1)
+	return 0
+}`,
+	},
 }
 
 @(test)

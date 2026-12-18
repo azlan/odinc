@@ -1865,20 +1865,93 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
-		if types.size_of(l.tt, e.left.type) != types.size_of(l.tt, e.type) {
+		src_size := types.size_of(l.tt, e.left.type)
+		if src_size != types.size_of(l.tt, e.type) {
 			lower_fail(l, "transmute of different sizes")
 			return INVALID_VALUE
 		}
-		if value_class(l.tt, e.type) != .Int && value_class(l.tt, e.type) != .Float {
+		sc := value_class(l.tt, e.left.type)
+		dc := value_class(l.tt, e.type)
+		if dc != .Mem && sc != .Mem {
+			if dc == .Int || dc == .Float {
+				if sc == .Int || sc == .Float {
+					return convert(&l.b, .Bitcast, e.type, x)
+				}
+			}
+			if dc == sc && (dc == .Pair_Int || dc == .Pair_Float) {
+				// Same register representation: the bits are already right.
+				return x
+			}
 			lower_fail(l, "transmute of unsupported type")
 			return INVALID_VALUE
 		}
-		return convert(&l.b, .Bitcast, e.type, x)
+		// At least one side is an aggregate: go through a typed temp object.
+		size := max(src_size, 1)
+		sz := (size + 7) &~ 7
+		buf := alloca_raw(&l.b, sz, max(types.align_of(l.tt, e.type), 8))
+		if sc == .Mem {
+			blit(&l.b, buf, x, i64(src_size))
+		} else {
+			ptr := field_ptr(&l.b, buf, 0, types.add_pointer(l.tt, e.left.type))
+			store(&l.b, ptr, x)
+		}
+		if dc == .Mem {
+			return buf
+		}
+		ptr := field_ptr(&l.b, buf, 0, types.add_pointer(l.tt, e.type))
+		return load(&l.b, ptr, e.type)
+
+	case .Assert:
+		cond := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		ok_bb := create_block(&l.b)
+		fail_bb := create_block(&l.b)
+		cond_br(&l.b, cond, ok_bb, fail_bb)
+		switch_block(&l.b, fail_bb)
+		l.terminated = false
+		lower_abort(l, e.right, .Assertion)
+		switch_block(&l.b, ok_bb)
+		l.terminated = false
+		return INVALID_VALUE
+
+	case .Panic:
+		if !l.terminated {
+			lower_abort(l, e.left, .Panic)
+			l.terminated = true
+		}
+		return INVALID_VALUE
 
 	case:
 		lower_failf(l, "unsupported expression: %s", e.kind)
 		return INVALID_VALUE
 	}
+}
+
+// lower_abort terminates the current block with a diagnostic write and
+// exit(1): the message of a literal operand, or the direct emitter's generic
+// message. The bytes are a Const_Str so the encoder places them in .rodata.
+@(private)
+lower_abort :: proc(l: ^Lowerer, msg: ^checked.Expr, reason: Trap_Reason) {
+	bytes: []u8
+	if msg != nil && msg.kind == .String_Literal {
+		bytes = msg.string_bytes
+	} else if reason == .Panic {
+		bytes = transmute([]u8)string("odinc: panic\n")
+	} else {
+		bytes = transmute([]u8)string("odinc: assertion failed\n")
+	}
+	s := const_str(&l.b, types.CSTRING, bytes)
+	start := u32(len(l.fn.operands))
+	append(&l.fn.operands, s)
+	_ = append_inst(&l.b, Inst{
+		kind = .Trap,
+		op = u8(reason),
+		args_start = start,
+		args_len = 1,
+		size = i64(len(bytes)),
+	})
 }
 
 // lower_literal lowers a struct/array literal: a zeroed padded alloca with

@@ -1235,7 +1235,17 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Ud2})
 
 	case .Trap:
-		m_emit(s.mir, M_Instr{op = .Trap})
+		if len(args) == 1 {
+			// assert/panic: the message lives in .rodata (a Const_Str
+			// operand); the abort sequence writes it and exits.
+			a := sel_vreg(s, args[0])
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Abort, a = m_vreg(a), imm = inst.size})
+		} else {
+			m_emit(s.mir, M_Instr{op = .Trap})
+		}
 
 	case:
 		sel_fail(s, "unsupported terminator")

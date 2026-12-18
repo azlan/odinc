@@ -283,6 +283,11 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 	#partial switch inst.op {
 	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call:
 		// No scratch (call clobbers are handled as call-crossing values).
+	case .Abort:
+		// The write/exit sequence sets rax/rdi/rsi/rdx and the syscall
+		// clobbers rcx/r11. The message operand is live here, so it must not
+		// sit in any of them.
+		gp = mgp(.RAX, .RCX, .RDX, .RSI, .RDI, .R11)
 	case .Cmp:
 		gp = mgp(.RAX, .RCX)
 	case .UCmp:
@@ -953,6 +958,19 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		// patched to the module's helper, which writes the diagnostic and exits.
 		off := call_rel32(e)
 		append(&s.m.bounds_fixups, Bounds_Fixup{disp_offset = off})
+		ud2(e)
+
+	case .Abort:
+		// write(2, msg, imm); exit(1); ud2 - the message was placed in
+		// .rodata by the Const_Str operand's Rodata_Addr.
+		enc_load_gp(s, inst.a, .RSI)
+		mov_r32_imm32(e, .RDI, 2)
+		mov_r32_imm32(e, .RDX, u32(inst.imm))
+		mov_r32_imm32(e, .RAX, 1) // SYS_write
+		syscall(e)
+		mov_r32_imm32(e, .RDI, 1)
+		mov_r32_imm32(e, .RAX, 60) // SYS_exit
+		syscall(e)
 		ud2(e)
 
 	case .Ud2:

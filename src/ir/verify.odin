@@ -610,8 +610,12 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 			verr(errs, "%s: takes no operands", ctx)
 		}
 	case .Trap:
-		if len(args) != 0 {
-			verr(errs, "%s: takes no operands", ctx)
+		// A bounds trap has no operands; assert/panic carry the diagnostic
+		// message address as their single operand.
+		if len(args) > 1 {
+			verr(errs, "%s: takes at most one operand", ctx)
+		} else if len(args) == 1 && value_class(tt, arg_type(fn, args[0])) != .Int {
+			verr(errs, "%s: message operand must be a pointer word", ctx)
 		}
 	case .Call:
 		if len(args) < 1 {
