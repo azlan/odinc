@@ -13294,6 +13294,22 @@ eval_array_len_expr2 :: proc(tt: ^types.Table, e: ^ast.Expr, consts: ^map[string
 		case .AndNot: return lv &~ rv, true
 		}
 		return 0, false
+	case .Field:
+		// `Enum.Member` (possibly package-mangled): the member's value is what
+		// the enum registration recorded. Without this, a constant such as
+		// `N :: int(E.Member) + 1` never enters the array-length const map and
+		// `[N]T` fails to resolve.
+		if e.left != nil && e.left.kind == .Ident && tt.enum_member_values != nil {
+			if v_fd, v_fd_ok := tt.enum_member_values[enum_member_key(tt, e.left.name, e.name)]; v_fd_ok {
+				return int(v_fd), true
+			}
+			if eid_fd := find_array_len_enum(tt, e.left.name); eid_fd != types.INVALID {
+				if v_fd2, v_fd2_ok := tt.enum_member_values[enum_member_key(tt, types.name_of(tt, eid_fd), e.name)]; v_fd2_ok {
+					return int(v_fd2), true
+				}
+			}
+		}
+		return 0, false
 	}
 	if e.kind == .Ident {
 		if iv_sub, iv_sub_ok := types.lookup_int_subst(tt, e.name); iv_sub_ok {
