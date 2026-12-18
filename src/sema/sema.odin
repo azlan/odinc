@@ -8040,7 +8040,7 @@ context_local_type_for_proc :: proc(tt: ^types.Table, proc_name: string, has_inc
 
 
 @(private)
-activate_when_nested_overrides :: proc(c: ^Checker) {
+activate_when_nested_overrides :: proc(c: ^Checker, decl: ^ast.Proc = nil) {
 	if c.const_env == nil {
 		return
 	}
@@ -8048,6 +8048,7 @@ activate_when_nested_overrides :: proc(c: ^Checker) {
 	if len(groups) == 0 {
 		return
 	}
+	decl_pfx := pkg_prefix(decl.name) if decl != nil else ""
 	// Select one branch per when-group and resolve its value. Groups are
 	// declared in source order, but a branch condition or value may reference
 	// a nested constant from a group further down (constants are
@@ -8062,6 +8063,9 @@ activate_when_nested_overrides :: proc(c: ^Checker) {
 	for {
 		progress := false
 		for &grp_g, gi in groups {
+			if !pkg_visible(decl_pfx, grp_g.gname) {
+				continue
+			}
 			if !settled[gi] {
 				selected_g: ^ast.Const_Decl = nil
 				undecided_g := false
@@ -8161,10 +8165,16 @@ resolve_when_nested_value :: proc(c: ^Checker, gname: string, decl: ^ast.Const_D
 }
 
 @(private)
-resolve_nested_consts_for_instantiation :: proc(c: ^Checker) {
+resolve_nested_consts_for_instantiation :: proc(c: ^Checker, decl: ^ast.Proc) {
 	tt := &c.program.types
+	decl_pfx := pkg_prefix(decl.name)
 	for ei_nc in c.nested_plain_entries {
 		entry_nc := &c.const_env.entries[ei_nc]
+		// Nested declarations are package-private: entries of another
+		// package can never be referenced from this procedure's body.
+		if !pkg_visible(decl_pfx, entry_nc.decl.name) {
+			continue
+		}
 		// Consts that belong to a when-group are selected by
 		// activate_when_nested_overrides; registering every branch
 		// candidate here would let the last branch win.
@@ -8551,9 +8561,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.ok = true
 	if c.const_env != nil {
 		// Select when-branch nested declarations for this instantiation.
-		activate_when_nested_overrides(c)
+		activate_when_nested_overrides(c, decl)
 		// Resolve unconditional nested consts (type aliases, integer/bool constants).
-		resolve_nested_consts_for_instantiation(c)
+		resolve_nested_consts_for_instantiation(c, decl)
 	}
 	// Resolve nested type declarations that depend on this instantiation's substitutions.
 	if c.ast_file != nil {
@@ -10163,6 +10173,29 @@ build_nested_indexes :: proc(env: ^Const_Env) -> (nested_plain_entries: [dynamic
 		}
 	}
 	return
+}
+
+// "__pkgN" prefix of a mangled name, or "" when the name carries none.
+@(private)
+pkg_prefix :: proc(name: string) -> string {
+	if len(name) > 5 && name[:5] == "__pkg" {
+		for ci in 5 ..< len(name) {
+			if name[ci] == '$' {
+				return name[:ci]
+			}
+		}
+	}
+	return ""
+}
+
+// Nested declarations are package-private: a name from another package's
+// prefix can never be referenced from this procedure's body.
+@(private)
+pkg_visible :: proc(decl_pfx: string, name: string) -> bool {
+	if decl_pfx == "" || !strings.has_prefix(name, "__pkg") {
+		return true
+	}
+	return strings.has_prefix(name, decl_pfx) && len(name) > len(decl_pfx) && name[len(decl_pfx)] == '$'
 }
 
 is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
@@ -31212,7 +31245,7 @@ types.add_alias(&program.types, cd.name, tid)
 		saved_isv_len := len(program.types.int_subst_values)
 		if c.const_env != nil {
 			saved_over_proc = len(c.const_env.nested_overrides)
-			activate_when_nested_overrides(&c)
+			activate_when_nested_overrides(&c, apd)
 		}
 
 		scopes_push(&c.scopes)
