@@ -88,8 +88,10 @@ Lower :: struct {
 	// Inside a `where` clause: type-shaped operands become the special
 	// `__type_expr` identifier, as in parse_primary's where handling.
 	in_where:                  bool,
-	// O(1) offset -> line/column lookups for the many call-location nodes.
+	// O(1) offset -> line/column lookups for call-location nodes. Built on
+	// first use (most files never need one), see lower_line_position.
 	line_index:                source.Line_Index,
+	line_index_ready:          bool,
 	// Cached `#+feature dynamic-literals` bit (per-node check otherwise).
 	dyn_literal_ok:            bool,
 
@@ -233,6 +235,17 @@ decode_raw_string :: proc(l: ^Lower, raw: string) -> ([]u8, bool) {
 	return parser.lower_decode_string(&l.helper, &fake, tok)
 }
 
+// lower_line_position maps a byte offset to a 1-based line/column, building
+// the sampling index on first use. Call locations are the only consumer, and
+// a file without one never pays for the text scan and table.
+lower_line_position :: #force_inline proc(l: ^Lower, offset: u32) -> (line, col: int) {
+	if !l.line_index_ready {
+		l.line_index = source.line_index_make(l.src)
+		l.line_index_ready = true
+	}
+	return source.line_index_position(&l.line_index, int(offset))
+}
+
 text_at :: #force_inline proc(l: ^Lower, n: ^Node) -> string {
 	if n == nil {
 		return ""
@@ -266,8 +279,9 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 	l.diags = diags
 	l.lazy = lazy
 	l.dyn_literal_ok = .Dynamic_Literals in p2.feature_flags
-	l.line_index = source.line_index_make(src)
-	defer source.line_index_destroy(&l.line_index)
+	defer if l.line_index_ready {
+		source.line_index_destroy(&l.line_index)
+	}
 	f := new(ast.File)
 	l.out = f
 	if lazy != nil {

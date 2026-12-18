@@ -551,7 +551,7 @@ lower_arrow_call :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	}
 	e.args = args[:argc]
 	if cl := new_call_loc_node(l); cl != nil {
-		line, col := source.line_index_position(&l.line_index, int(n.begin))
+		line, col := lower_line_position(l, n.begin)
 		cl.file = l.src.path
 		cl.line = line
 		cl.col = col
@@ -633,7 +633,7 @@ lower_call :: proc(l: ^Lower, n: ^Node, arrow: bool) -> ^ast.Expr {
 	}
 	e.arrow_call = arrow
 	if cl := new_call_loc_node(l); cl != nil {
-		line, col := source.line_index_position(&l.line_index, int(loc_pos))
+		line, col := lower_line_position(l, loc_pos)
 		cl.file = l.src.path
 		cl.line = line
 		cl.col = col
@@ -937,12 +937,12 @@ lower_basic_directive :: proc(l: ^Lower, n: ^Node, args: []^Node) -> ^ast.Expr {
 		e.string_bytes = root_bytes(l, l.cur_proc_name)
 	case "line", "column":
 		e.kind = .Int_Literal
-		line, col := source.line_index_position(&l.line_index, int(n.begin))
+		line, col := lower_line_position(l, n.begin)
 		e.int_value = u64(line if n.text == "line" else col)
 	case "caller_location", "location":
 		e.kind = .Caller_Location
 		l.helper.has_caller_loc = true
-		line, col := source.line_index_position(&l.line_index, int(n.begin))
+		line, col := lower_line_position(l, n.begin)
 		cl := new_call_loc_node(l)
 		cl.file = l.src.path
 		cl.line = line

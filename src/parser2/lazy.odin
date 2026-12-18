@@ -119,13 +119,21 @@ Lazy_File :: struct {
 	arena_next_cap: int,
 }
 
-// lazy_line_index returns the shared line index, building it on first use.
-lazy_line_index :: proc(lf: ^Lazy_File) -> ^source.Line_Index {
-	if !lf.line_index_ready {
-		lf.line_index = source.line_index_make(&lf.src)
+// lazy_take_line_index shares the file's line index with a fetch: the fetch
+// starts from whatever the Lazy_File has (possibly nothing) and lazy_give_line_index
+// publishes back an index it built, so the index is built at most once and only
+// when a fetched body actually asks for a position.
+lazy_take_line_index :: proc(l: ^Lower, lf: ^Lazy_File) {
+	l.line_index = lf.line_index
+	l.line_index_ready = lf.line_index_ready
+}
+
+lazy_give_line_index :: proc(l: ^Lower, lf: ^Lazy_File) {
+	if l.line_index_ready && !lf.line_index_ready {
+		lf.line_index = l.line_index
 		lf.line_index_ready = true
+		l.line_index_ready = false
 	}
-	return &lf.line_index
 }
 
 // lazy_hash_directives are `#name` directives with parse-time side effects
@@ -324,7 +332,8 @@ lazy_fetch :: proc(ctx: rawptr, file: ^ast.File, proc_index: int, id: int, diags
 		l.diags = diags
 		l.dyn_literal_ok = lf.dyn_literal_ok
 		l.private_file = lf.private_file
-		l.line_index = lazy_line_index(lf)^
+		lazy_take_line_index(&l, lf)
+		defer lazy_give_line_index(&l, lf)
 		l.out = file
 		l.when_cond = lb.lower.when_cond
 		l.when_neg = lb.lower.when_neg
