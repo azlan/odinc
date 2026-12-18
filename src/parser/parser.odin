@@ -113,23 +113,28 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 	for peek_kind(p) == .At {
 		skip(p)
 		if peek_kind(p) == .Ident {
-			if text_of(file, peek(p)^) == "test" {
-				found_test = true
-			}
-			if text_of(file, peek(p)^) == "init" {
-				p.pending_is_init = true
-			}
-			if text_of(file, peek(p)^) == "fini" {
-				p.pending_is_fini = true
-			}
-			if text_of(file, peek(p)^) == "static" {
-				p.pending_is_static = true
-			}
-			if text_of(file, peek(p)^) == "thread_local" {
-				p.pending_is_thread_local = true
-			}
-			if text_of(file, peek(p)^) == "builtin" {
-				p.pending_is_builtin = true
+			an := text_of(file, peek(p)^)
+			switch len(an) {
+			case 4:
+				if an == "test" {
+					found_test = true
+				} else if an == "init" {
+					p.pending_is_init = true
+				} else if an == "fini" {
+					p.pending_is_fini = true
+				}
+			case 6:
+				if an == "static" {
+					p.pending_is_static = true
+				}
+			case 7:
+				if an == "builtin" {
+					p.pending_is_builtin = true
+				}
+			case 12:
+				if an == "thread_local" {
+					p.pending_is_thread_local = true
+				}
 			}
 			skip(p)
 			continue
@@ -142,19 +147,20 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 		first_ident := true
 		for depth > 0 && peek_kind(p) != .EOF {
 			tok := advance(p)
+			tkname := ""
+			if tok.kind == .Ident { tkname = text_of(file, tok) }
 			if tok.kind == .LParen { depth += 1 }
 			if tok.kind == .RParen { depth -= 1 }
-			if tok.kind == .Ident && depth == 1 && text_of(file, tok) == "static" {
+			if tok.kind == .Ident && depth == 1 && tkname == "static" {
 				p.pending_is_static = true
 			}
-			if tok.kind == .Ident && depth == 1 && text_of(file, tok) == "thread_local" {
+			if tok.kind == .Ident && depth == 1 && tkname == "thread_local" {
 				p.pending_is_thread_local = true
 			}
-			if tok.kind == .Ident && depth == 1 && text_of(file, tok) == "builtin" {
+			if tok.kind == .Ident && depth == 1 && tkname == "builtin" {
 				p.pending_is_builtin = true
 			}
 			if tok.kind == .Ident && depth == 1 {
-				tkname := text_of(file, tok)
 				dk: ast.Deferred_Proc_Kind = .None
 				switch tkname {
 				case "deferred_in": dk = .In
@@ -185,34 +191,34 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 			}
 			if tok.kind == .Ident && depth == 1 && first_ident {
 				first_ident = false
-				if text_of(file, tok) == "test" {
+				if tkname == "test" {
 					found_test = true
 				}
-				if text_of(file, tok) == "init" {
+				if tkname == "init" {
 					p.pending_is_init = true
 				}
-				if text_of(file, tok) == "fini" {
+				if tkname == "fini" {
 					p.pending_is_fini = true
 				}
 			}
 			if tok.kind == .Ident && depth == 1 {
-				if text_of(file, tok) == "test" {
+				if tkname == "test" {
 					found_test = true
 				}
-				if text_of(file, tok) == "init" {
+				if tkname == "init" {
 					p.pending_is_init = true
 				}
-				if text_of(file, tok) == "fini" {
+				if tkname == "fini" {
 					p.pending_is_fini = true
 				}
-				if text_of(file, tok) == "private" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
+				if tkname == "private" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
 					p.pending_private_explicit = true
 					p.pending_private_value = text_of(file, peek_next(p)^) == "\"file\""
 					if p.pending_private_value {
 						p.pending_private_file = true
 					}
 				}
-				if text_of(file, tok) == "link_name" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
+				if tkname == "link_name" && peek_kind(p) == .Assign && peek_next_kind(p) == .String_Lit {
 					raw_ln := text_of(file, peek_next(p)^)
 					if len(raw_ln) >= 2 {
 						p.pending_link_name = raw_ln[1:len(raw_ln)-1]

@@ -694,7 +694,8 @@ find_const_active :: proc(env: ^Const_Env, name: string) -> int {
 		return -1
 	}
 	for i in 0 ..< len(env.entries) {
-		if env.entries[i].decl.name == name && const_entry_active(env, i) {
+		en := env.entries[i].decl.name
+		if len(en) == len(name) && en == name && const_entry_active(env, i) {
 			return i
 		}
 	}
@@ -715,7 +716,8 @@ find_const :: proc(env: ^Const_Env, name: string) -> int {
 		return -1
 	}
 	for i in 0 ..< len(env.entries) {
-		if env.entries[i].decl.name == name {
+		en := env.entries[i].decl.name
+		if len(en) == len(name) && en == name {
 			return i
 		}
 	}
@@ -763,7 +765,8 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds
 	best_pos := -1
 	fallback := -1
 	for i in 0 ..< len(env.entries) {
-		if env.entries[i].decl.name != name {
+		en := env.entries[i].decl.name
+		if len(en) != len(name) || en != name {
 			continue
 		}
 		if fallback < 0 {
