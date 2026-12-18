@@ -23,6 +23,18 @@ stack_tokens :: #force_inline proc(buf: []lexer.Token) -> [dynamic]lexer.Token {
 	return res
 }
 
+@(private)
+stack_strings :: #force_inline proc(buf: []string) -> [dynamic]string {
+	res: [dynamic]string
+	(^runtime.Raw_Dynamic_Array)(&res)^ = runtime.Raw_Dynamic_Array{
+		data      = raw_data(buf),
+		len       = 0,
+		cap       = len(buf),
+		allocator = context.allocator,
+	}
+	return res
+}
+
 // append_fast is append() without the runtime call on the common path: the
 // parser appends hundreds of thousands of nodes per check, and the
 // append_elem wrapper + _append_elem pair costs more than the store.
@@ -646,7 +658,8 @@ fixup_bare_poly_te :: proc(te: ^ast.Type_Expr, introduced: []string) {
 		fixup_bare_poly_te(tv, introduced)
 	}
 	if len(te.proc_params) > 0 || len(te.proc_returns) > 0 {
-		intro2 := make([dynamic]string, 0, len(introduced) + len(te.proc_params))
+		intro2_buf: [32]string
+		intro2 := stack_strings(intro2_buf[:])
 		for n in introduced { append_fast(&intro2, n) }
 		for &pr in te.proc_params {
 			fixup_bare_poly_te(pr.type_expr, intro2[:])
@@ -658,13 +671,16 @@ fixup_bare_poly_te :: proc(te: ^ast.Type_Expr, introduced: []string) {
 		for &pr in te.proc_returns {
 			fixup_bare_poly_te(pr.type_expr, intro2[:])
 		}
-		delete(intro2)
+		if raw_data(intro2) != raw_data(intro2_buf[:]) {
+			delete(intro2)
+		}
 	}
 }
 
 @(private)
 fixup_bare_poly_params :: proc(params: []ast.Param, returns: []ast.Param, return_type: ^ast.Type_Expr, base: []string) {
-	introduced := make([dynamic]string, 0, len(base) + len(params))
+	introduced_buf: [32]string
+	introduced := stack_strings(introduced_buf[:])
 	for n in base { append_fast(&introduced, n) }
 	for &param in params {
 		fixup_bare_poly_te(param.type_expr, introduced[:])
@@ -678,7 +694,9 @@ fixup_bare_poly_params :: proc(params: []ast.Param, returns: []ast.Param, return
 		collect_type_poly_names(rp.type_expr, &introduced)
 	}
 	fixup_bare_poly_te(return_type, introduced[:])
-	delete(introduced)
+	if raw_data(introduced) != raw_data(introduced_buf[:]) {
+		delete(introduced)
+	}
 }
 
 @(private)
