@@ -1,9 +1,12 @@
 # Production parser: corpus robustness pass
 
-The production parser (`src/parser`) is the default frontend. Running
+parser2 (`src/parser2`, a port of the official parser) is the default
+frontend; `-parser:production` (or `ODINC_PARSER=production`) selects the
+original production parser (`src/parser`). Running
 `tools/parser2_diff.sh --full` over the official corpus (2539 files: the Odin
 checkout's `tests/` + `core/` plus this repo) used to show crashes and
-rejections of files the official compiler accepts. This pass fixed all of them:
+rejections of files the official compiler accepts. This pass fixed all of them
+in the production parser:
 
 | Metric (production parser) | Before | After |
 | --- | --- | --- |

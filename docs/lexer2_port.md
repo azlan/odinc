@@ -74,7 +74,10 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token
 - The driver and package loader use lexer2 whenever parser2 is selected
   (`-parser:parser2` / `ODINC_PARSER=parser2`); `-parser2-lexer:legacy`
   (or `ODINC_PARSER2_LEXER=legacy`) switches back to the adapter.
-- The default pipeline is untouched: it still uses `src/lexer`.
+- parser2 is the default frontend (set at startup through
+  `driver.set_parser_choice(.Parser2)`, so the package loader sees it too);
+  `-parser:production` / `ODINC_PARSER=production` selects the production
+  parser, which still consumes `src/lexer`.
 
 Lowering (`parser2.lower_file`) still takes `[]lexer.Token` for literal values
 (integer/float payloads, imaginary flags), so the parser2 path currently lexes

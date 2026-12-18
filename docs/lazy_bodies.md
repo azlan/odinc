@@ -1,7 +1,7 @@
 # Lazy procedure bodies (parser2)
 
-Status: **experimental prototype**, opt-in: `-parser:parser2 -lazy-bodies:on`
-(or `ODINC_LAZY_BODIES=on`). The default pipeline is unchanged.
+Status: **experimental prototype**, on by default with parser2 since the
+frontend flip: `-lazy-bodies:off` (or `ODINC_LAZY_BODIES=off`) disables it.
 
 ## Motivation
 
@@ -103,7 +103,7 @@ lowering functions run on the same tokens with the same recorded state.
 
 Verified:
 
-- `./tests/run.sh` (production parser, default): unchanged behaviour (only
+- `./tests/run.sh` (production parser via `ODINC_PARSER=production`): unchanged behaviour (only
   the pre-existing failures: the load-flaky `check_bst_under_150ms` timing
   gate and the pre-existing `sema.test_check_variadic_errors` unit test).
 - `./tests/run.sh` with `ODINC_PARSER=parser2 ODINC_LAZY_BODIES=on`: all
