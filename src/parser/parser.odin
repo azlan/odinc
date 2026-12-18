@@ -2165,6 +2165,10 @@ When_Frame :: struct {
 	// no closing brace, so it is popped once the declaration is parsed.
 	do_single: bool,
 	do_start_at: int,
+	// Line the `do` body must start on: the condition's first token for
+	// `when cond do`, the `else` token for `else do` (mirrors parse_do_body).
+	do_anchor_pos: int,
+	do_msg: string,
 }
 
 @(private)
@@ -2497,6 +2501,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			if !cond_ok {
 				break
 			}
+			cond_pos := cond_expr.pos
 			safe_when := when_cond_parse_time_safe(&p, cond_expr)
 			cond_val := eval_when_cond(&p, cond_expr)
 			if safe_when {
@@ -2505,6 +2510,18 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			is_do := peek_do(&p, file)
 			if is_do {
 				skip(&p)
+				if peek_kind(&p) == .Semicolon {
+					fail(&p, peek(&p)^, "expected a non-empty statement after 'do'")
+					break
+				}
+				if peek_kind(&p) == .EOF {
+					fail(&p, peek(&p)^, "expected a statement after 'do'")
+					break
+				}
+				if peek_kind(&p) == .LBrace {
+					fail(&p, peek(&p)^, "you cannot use a block statement in the file scope")
+					break
+				}
 			} else if _, lb_ok := expect(&p, .LBrace); !lb_ok {
 				break
 			}
@@ -2534,6 +2551,8 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			if is_do {
 				frame.do_single = true
 				frame.do_start_at = p.at
+				frame.do_anchor_pos = cond_pos
+				frame.do_msg = "the when statement"
 			}
 			append(&p.when_frames, frame)
 			continue
@@ -2542,6 +2561,14 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 		if len(p.when_frames) > 0 {
 			top_frame := p.when_frames[len(p.when_frames) - 1]
 			pop_do_frame = top_frame.do_single && p.at > top_frame.do_start_at
+			if pop_do_frame {
+				body_line, _ := source.location(file, int(p.tokens[top_frame.do_start_at].pos))
+				anchor_line, _ := source.location(file, top_frame.do_anchor_pos)
+				if body_line != anchor_line {
+					fail(&p, p.tokens[top_frame.do_start_at], "the body of a 'do' must be on the same line as %s", top_frame.do_msg)
+					break
+				}
+			}
 		}
 		if (peek_kind(&p) == .RBrace || pop_do_frame) && len(p.when_frames) > 0 {
 			if !pop_do_frame && peek_kind(&p) == .RBrace {
@@ -2612,7 +2639,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				}
 			}
 			if peek_kind(&p) == .Kw_Else {
-				skip(&p)
+				else_tok := advance(&p)
 				branch_included := frame.parent_included && !frame.branch_taken
 				else_cond: ^ast.Expr = nil
 				else_deferred := frame.deferred
@@ -2671,6 +2698,8 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				if else_is_do {
 					new_frame.do_single = true
 					new_frame.do_start_at = p.at
+					new_frame.do_anchor_pos = int(else_tok.pos)
+					new_frame.do_msg = "'else'"
 				}
 				append(&p.when_frames, new_frame)
 			}
