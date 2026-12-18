@@ -1007,6 +1007,53 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		"pair_string_eq_edges",
+		// Length is part of string equality: equal prefixes and the empty
+		// string must not compare equal to longer strings, and empty strings
+		// compare equal without dereferencing their data pointer.
+		`package main
+eqs :: #force_no_inline proc(a, b: string) -> bool { return a == b }
+nes :: #force_no_inline proc(a, b: string) -> bool { return a != b }
+main :: proc() -> int {
+	a := [3]u8{'a', 'b', 'c'}
+	b := [2]u8{'a', 'b'}
+	c := [0]u8{}
+	sa := transmute(string)a[:]
+	sb := transmute(string)b[:]
+	sc := transmute(string)c[:]
+	r := 0
+	if eqs(sa, sa) { r += 1 }
+	if !eqs(sa, sb) { r += 2 }
+	if nes(sa, sb) { r += 4 }
+	if eqs(sc, "") { r += 8 }
+	if nes(sa, "") { r += 16 }
+	if !nes(sc, "") { r += 32 }
+	return r
+}`,
+	},
+	{
+		"pair_string16_eq",
+		// string16 length counts u16 code units: equality must compare whole
+		// code units, not bytes, and step by two.
+		`package main
+eqs :: #force_no_inline proc(a, b: string16) -> bool { return a == b }
+nes :: #force_no_inline proc(a, b: string16) -> bool { return a != b }
+main :: proc() -> int {
+	a := [3]u16{'a', 'b', 'c'}
+	b := [3]u16{'a', 'b', 'c'}
+	c := [3]u16{'a', 'b', 'x'}
+	sa := transmute(string16)a[:]
+	sb := transmute(string16)b[:]
+	sc := transmute(string16)c[:]
+	r := 0
+	if eqs(sa, sb) { r += 1 }
+	if nes(sa, sc) { r += 2 }
+	if !eqs(sa, sc) { r += 4 }
+	if !eqs(sa, sa[:2]) { r += 8 }
+	return r
+}`,
+	},
+	{
 		"pair_string_slice",
 		`package main
 f :: #force_no_inline proc(s: string) -> int {

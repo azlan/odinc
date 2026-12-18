@@ -366,7 +366,18 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 
 	case .Add, .Sub:
 		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
-			sel_pair_addsub(s, inst)
+			// A bit set is a pair of machine words but `+`/`-` are set union
+			// and difference, not integer addition: the direct emitter maps
+			// them to or / and-not for the same reason.
+			if sel_kind(s, inst.type) == .Bit_Set {
+				if inst.kind == .Add {
+					sel_pair_bin(s, inst, .Or)
+				} else {
+					sel_pair_andnot(s, inst)
+				}
+			} else {
+				sel_pair_addsub(s, inst)
+			}
 			return
 		}
 		sel_bin(s, inst, inst.kind == .Add ? .Add : .Sub)
@@ -1037,7 +1048,9 @@ sel_pair_addsub :: proc(s: ^Sel, inst: ^ir.Inst) {
 
 // sel_pair_icmp legalizes equality of 2-word values word by word: both words
 // must match (Eq) or either may differ (Ne). Ordered comparisons need a
-// high-word-first branch and fall back.
+// high-word-first branch and fall back. Strings are the exception: their words
+// are a data pointer and a length, so equality is content equality and goes
+// through sel_string_icmp.
 @(private)
 sel_pair_icmp :: proc(s: ^Sel, inst: ^ir.Inst) {
 	pred := ir.Cmp_Pred(inst.op)
@@ -1045,6 +1058,10 @@ sel_pair_icmp :: proc(s: ^Sel, inst: ^ir.Inst) {
 	// flags: the branch must test the materialized boolean.
 	s.fused[int(inst.result)] = false
 	args := ir.inst_args(s.fn, inst)
+	if sel_kind(s, s.fn.values[int(args[0])].type) == .String {
+		sel_string_icmp(s, inst, pred)
+		return
+	}
 	v := sel_vreg(s, inst.result)
 	a := sel_vreg(s, args[0])
 	b := sel_vreg(s, args[1])
@@ -1105,6 +1122,90 @@ sel_pair_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 	}
 	for w in 0 ..< 2 {
 		m_emit(s.mir, M_Instr{op = op, type = types.INT, dst = m_vreg_word(v, w), a = m_vreg_word(a, w), b = m_vreg_word(b, w)})
+	}
+}
+
+// sel_string_icmp compares string contents byte by byte. Word equality would
+// only compare the data pointer and length: two strings with equal contents in
+// distinct buffers must still compare equal. Lengths are compared first, then
+// the bytes. Only Eq/Ne are reasoned about here; ordered string comparison
+// falls back to the direct emitter rather than silently comparing headers.
+@(private)
+sel_string_icmp :: proc(s: ^Sel, inst: ^ir.Inst, pred: ir.Cmp_Pred) {
+	if pred != .Eq && pred != .Ne {
+		sel_fail(s, "ordered comparison of strings")
+		return
+	}
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	b := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	// Strings of u16 code units (string16) count length in elements, so the
+	// loop loads and steps by the element type, not by bytes.
+	str_ty := s.fn.values[int(args[0])].type
+	for types.is_distinct(s.tt, str_ty) {
+		str_ty = types.elem_of(s.tt, str_ty)
+	}
+	elem := types.elem_of(s.tt, str_ty)
+	elem_size := types.size_of(s.tt, elem)
+	if elem_size <= 0 {
+		sel_fail(s, "string of unsupported element type")
+		return
+	}
+	// Loop state: both data pointers and the remaining length. Fresh vregs
+	// keep the operands live for their later uses.
+	lp := m_new_vreg(s.mir, .Int, types.RAWPTR)
+	rp := m_new_vreg(s.mir, .Int, types.RAWPTR)
+	n := m_new_vreg(s.mir, .Int, types.INT)
+	cl := m_new_vreg(s.mir, .Int, elem)
+	cr := m_new_vreg(s.mir, .Int, elem)
+	loop_l := m_new_label(s.mir)
+	eq_l := m_new_label(s.mir)
+	ne_l := m_new_label(s.mir)
+	done_l := m_new_label(s.mir)
+	eq_imm: i64 = pred == .Eq ? 1 : 0
+	ne_imm: i64 = pred == .Eq ? 0 : 1
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(lp), a = m_vreg_word(a, 0)})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(rp), a = m_vreg_word(b, 0)})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(n), a = m_vreg_word(a, 1)})
+	m_emit(s.mir, M_Instr{op = .Cmp, type = types.INT, a = m_vreg_word(a, 1), b = m_vreg_word(b, 1)})
+	m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(ne_l), op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(loop_l)})
+	m_emit(s.mir, M_Instr{op = .Test, type = types.INT, a = m_vreg(n)})
+	m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(eq_l), op2 = u8(ir.Cmp_Pred.Eq)})
+	m_emit(s.mir, M_Instr{op = .Load, type = elem, dst = m_vreg(cl), a = m_vreg(lp)})
+	m_emit(s.mir, M_Instr{op = .Load, type = elem, dst = m_vreg(cr), a = m_vreg(rp)})
+	m_emit(s.mir, M_Instr{op = .Cmp, type = elem, a = m_vreg(cl), b = m_vreg(cr)})
+	m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(ne_l), op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(s.mir, M_Instr{op = .Add, type = types.INT, dst = m_vreg(lp), a = m_vreg(lp), b = m_imm(i64(elem_size))})
+	m_emit(s.mir, M_Instr{op = .Add, type = types.INT, dst = m_vreg(rp), a = m_vreg(rp), b = m_imm(i64(elem_size))})
+	m_emit(s.mir, M_Instr{op = .Sub, type = types.INT, dst = m_vreg(n), a = m_vreg(n), b = m_imm(1)})
+	m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(loop_l)})
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(eq_l)})
+	m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.BOOL, dst = m_vreg(v), imm = eq_imm})
+	m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(done_l)})
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(ne_l)})
+	m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.BOOL, dst = m_vreg(v), imm = ne_imm})
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
+}
+
+// sel_pair_andnot applies a &~ b word by word (bit-set difference).
+@(private)
+sel_pair_andnot :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	b := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	for w in 0 ..< 2 {
+		t := m_new_vreg(s.mir, .Int, types.INT)
+		m_emit(s.mir, M_Instr{op = .Not, type = types.INT, dst = m_vreg(t), a = m_vreg_word(b, w)})
+		m_emit(s.mir, M_Instr{op = .And, type = types.INT, dst = m_vreg_word(v, w), a = m_vreg_word(a, w), b = m_vreg(t)})
 	}
 }
 
