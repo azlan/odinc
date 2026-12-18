@@ -264,10 +264,10 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		}
 		return false
 	}
-	if debug {
-		fmt.eprintfln("ssa emit: %s", m.program.procs[index].name)
-	}
 	pd := &m.program.procs[index]
+	if debug {
+		fmt.eprintfln("ssa try: %s", pd.name)
+	}
 	tt := &m.program.types
 	param_types := make([]types.ID, pd.param_count)
 	defer delete(param_types)
@@ -277,7 +277,17 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	has_multi := mir.hidden_out != INVALID_VREG
 	layout := classify_arguments(tt, pd.return_type, has_multi, param_types, pd.has_context, false)
 	defer delete(layout.locations)
-	assert(!layout.uses_sret, "ssa: sret in selected proc")
+	if layout.uses_sret {
+		// A procedure returning a >16-byte aggregate takes a hidden result
+		// pointer. Selection does not build that ABI yet (callers already fall
+		// back with "call with hidden result pointer"), so the procedure itself
+		// falls back too instead of being emitted with the wrong convention.
+		m.ssa.fell_back += 1
+		if debug {
+			fmt.eprintfln("ssa fallback: %s (sret)", pd.name)
+		}
+		return false
+	}
 	assert(layout.uses_multi_out == has_multi, "ssa: hidden result pointer mismatch")
 
 	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
@@ -295,6 +305,9 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	m.ssa.peeps += alloc.peeps
 
 	offsets[index] = len(m.e.code)
+	if debug {
+		fmt.eprintfln("ssa emit: %s @%d", pd.name, offsets[index])
+	}
 	e := &m.e
 	push_r64(e, .RBP)
 	mov_r64_r64(e, .RBP, .RSP)

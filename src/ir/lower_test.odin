@@ -536,6 +536,15 @@ main :: proc() -> int {
 }`,
 		12,
 	},
+	{
+		"len_array",
+		`package main
+A: [7]int
+main :: proc() -> int {
+	return len(A)
+}`,
+		7,
+	},
 }
 
 @(test)
@@ -625,6 +634,18 @@ main :: proc() -> int {
 	a: string = "a"
 	b: string = "b"
 	if a == b { return 1 }
+	return 0
+}`,
+			"comparison of string values",
+		},
+		{
+			// String *ordering* needs a lexicographic compare: also a fallback.
+			"string_ordering",
+			`package main
+main :: proc() -> int {
+	a: string = "a"
+	b: string = "b"
+	if a < b { return 1 }
 	return 0
 }`,
 			"comparison of string values",
@@ -1323,6 +1344,19 @@ join :: #force_no_inline proc(xs: ..string) -> int {
 }
 main :: proc() -> int {
 	return sum(1, 2, 3, 4) + join("ab", "cde")
+}`,
+	},
+	{
+		// A distinct string type: the literal's length is counted in the base
+		// string's element type, not the distinct type (which is 16 bytes).
+		"pair_distinct_string",
+		`package main
+Tag :: distinct string
+f :: #force_no_inline proc(t: Tag) -> int {
+	return len(t)
+}
+main :: proc() -> int {
+	return f("hello")
 }`,
 	},
 }

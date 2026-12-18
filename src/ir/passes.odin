@@ -50,7 +50,7 @@ verify_ok :: proc(fn: ^Function, tt: ^types.Table, tag: string) -> bool {
 	errs := verify(fn, tt)
 	ok := len(errs) == 0
 	if !ok {
-		fmt.eprintfln("ir: verifier failed after %s:", tag)
+		fmt.eprintfln("ir: verifier failed after %s (%s):", tag, fn.name)
 		for e in errs {
 			fmt.eprintfln("  %s", e)
 		}

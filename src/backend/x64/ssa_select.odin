@@ -341,7 +341,13 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		append(&s.mir.strings, inst.bytes)
 		m_emit(s.mir, M_Instr{op = .Rodata_Addr, type = inst.type, dst = m_vreg_word(v, 0), imm = str_idx})
 		if ir.value_class(s.tt, inst.type) == .Pair_Int {
-			elem := types.elem_of(s.tt, inst.type)
+			// A distinct string type resolves to its base before the element
+			// type is read (elem_of of a distinct gives the underlying type).
+			str_ty := inst.type
+			for types.is_distinct(s.tt, str_ty) {
+				str_ty = types.elem_of(s.tt, str_ty)
+			}
+			elem := types.elem_of(s.tt, str_ty)
 			esize := types.size_of(s.tt, elem)
 			if esize <= 0 {
 				sel_fail(s, "string literal of zero-sized element")

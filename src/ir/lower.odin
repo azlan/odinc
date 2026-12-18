@@ -1051,6 +1051,14 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return proc_addr(&l.b, e.type, e.callee)
 
 	case .Len:
+		// Fixed arrays (and pointers to them) know their length statically.
+		left_kind := types.kind_of(l.tt, e.left.type)
+		if left_kind == .Array {
+			return const_int(&l.b, e.type, u64(types.info_of(l.tt, e.left.type).array_len))
+		}
+		if left_kind == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, e.left.type)) == .Array {
+			return const_int(&l.b, e.type, u64(types.info_of(l.tt, types.elem_of(l.tt, e.left.type)).array_len))
+		}
 		x := lower_expr(l, e.left)
 		if l.failed {
 			return INVALID_VALUE
@@ -1657,7 +1665,11 @@ lower_arg :: proc(l: ^Lowerer, a: ^checked.Expr) -> Value_ID {
 // parameter: an alloca-backed array of the extra arguments plus its length.
 @(private)
 lower_variadic_pack :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
-	elem := types.elem_of(l.tt, e.type)
+	pack_ty := e.type
+	for types.is_distinct(l.tt, pack_ty) {
+		pack_ty = types.elem_of(l.tt, pack_ty)
+	}
+	elem := types.elem_of(l.tt, pack_ty)
 	esize := types.size_of(l.tt, elem)
 	ealign := types.align_of(l.tt, elem)
 	buf := alloca_raw(&l.b, len(e.args) * esize, ealign)
