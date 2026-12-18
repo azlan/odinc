@@ -111,6 +111,9 @@ Module_Builder :: struct {
 	e:       Emitter,
 	program: ^checked.Program,
 	backend: Backend,
+	// Set when a patched reference targets an unplaced procedure: the
+	// emitted module is invalid and must not be used.
+	unplaced_ref: bool,
 	ssa_regalloc: Regalloc_Mode,
 	ssa_passes:   ir.Pass_Mode,
 	ssa:     SSA_State,
@@ -19539,9 +19542,15 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		// A pruned package has no checked body here: emitting it normally
 		// would silently produce an empty procedure. Abort instead; the
 		// driver retries the whole build from source.
-		if pkg_cache != nil && pkg_cache.require_replay != nil && i < len(pkg_cache.require_replay) && pkg_cache.require_replay[i] {
+		// A procedure materialized from an interface has no checked body:
+		// emitting it normally would silently produce a stub. This is checked
+		// on the procedure itself, not on package classification, so a pruned
+		// or partially pruned program cannot miss it.
+		pd_ab := &m.program.procs[i]
+		needs_store := pd_ab.from_interface && !pd_ab.is_foreign && !pd_ab.is_builtin_wrapper && !pd_ab.is_stub
+		if pkg_cache != nil && ((pkg_cache.require_replay != nil && i < len(pkg_cache.require_replay) && pkg_cache.require_replay[i]) || needs_store) {
 			pkg_cache.aborted = true
-			pkg_cache.abort_name = m.program.procs[i].name
+			pkg_cache.abort_name = pd_ab.name
 			return
 		}
 		if capture != nil {
@@ -19569,13 +19578,28 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 // emission is skipped and the cached data/relocation patches are re-applied.
 @(private)
 finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = nil) -> Emitted_Module {
+	// Closure proof on the patched references: text offset 0 is the entry
+	// stub, so a call target with offset 0 was never placed. Patching it
+	// would silently call the entry; fail the module instead and let the
+	// driver retry from source.
 	for fix in m.call_fixups {
+		if offsets[fix.callee] == 0 {
+			m.unplaced_ref = true
+			continue
+		}
 		diff := offsets[fix.callee] - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
 	for fix in m.proc_value_fixups {
+		if offsets[fix.callee] == 0 {
+			m.unplaced_ref = true
+			continue
+		}
 		diff := offsets[fix.callee] - (fix.disp_offset + 4)
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
+	}
+	if m.unplaced_ref {
+		return Emitted_Module{failed = true}
 	}
 	for fix in m.hasher_value_fixups {
 		hoff := ensure_type_hasher(m, fix.tid)
