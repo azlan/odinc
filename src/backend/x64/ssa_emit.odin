@@ -167,6 +167,21 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		}
 		m_function_destroy(&mir)
 	}
+	if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+		// Call graph dump (names only), for building call-closed ONLY sets.
+		for i in 0 ..< n {
+			if len(calls[i]) == 0 {
+				continue
+			}
+			fmt.eprintf("ssa calls: %s ->", m.program.procs[i].name)
+			for c in calls[i] {
+				if c >= 0 && c < n {
+					fmt.eprintf(" %s", m.program.procs[c].name)
+				}
+			}
+			fmt.eprintln()
+		}
+	}
 	// ODINC_SSA_ONLY / ODINC_SSA_SKIP (comma-separated name substrings) narrow
 	// the plan for bisecting a miscompile: the fixpoint below demotes every
 	// caller of a removed procedure, so the emitted set stays sound.
