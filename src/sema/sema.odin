@@ -21299,7 +21299,20 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 			return out
 		}
 		if struct_id == types.INVALID || types.kind_of(&c.program.types, struct_id) != .Struct || types.is_enum(&c.program.types, struct_id) {
-diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
+			if struct_id == types.INVALID && c.expected_type != types.INVALID && e.name == "" && len(e.args) == 0 {
+				// `{}` is the zero value of the expected type. The AST is
+				// shared between generic instantiations and
+				// convert_brace_literal mutates it (Set_Literal ->
+				// Struct_Literal) for one instantiation, so a later
+				// non-aggregate instantiation of the same body must still
+				// accept the literal (strtab.Str_Table($V).get with V=int
+				// after V=Some_Struct).
+				zout := new_expr(c)
+				zout.pos = e.pos
+				fill_zero_value_expr(c, zout, c.expected_type)
+				return zout
+			}
+			diag.add(c.diags, e.pos, "unknown struct type '%s'", e.name)
 			return nil
 		}
 		data := types.struct_data(&c.program.types, struct_id)
