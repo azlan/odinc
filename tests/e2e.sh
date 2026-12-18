@@ -1601,20 +1601,38 @@ f :: proc(a, b, c, d, e: int, p: P) -> int {
 }
 main :: proc() -> int { return f(1, 2, 3, 4, 5, P{20, 7}) }'
 
+# An over-aligned local realigns rbp down, so the frame reservation must include
+# the alignment slack or late temps (staged by-value arguments) fall below rsp and
+# self-overlap on the copy into the outgoing argument area. rbp % 64 at `work`
+# varies with the call path and ASLR, so call it through 8 wrappers whose frame
+# sizes differ by 16: together they cover every residue, making the corruption
+# deterministic instead of rare.
 build_and_run aligned_frame_staged_struct_arg 42 'package main
 Aligned :: struct #align(64) { v: [8]u64 }
 Big :: struct { a, b, c, d: u64 }
-consume :: proc(x: Big) -> u64 { return x.a ~ x.b ~ x.c ~ x.d }
-work :: proc() -> u64 {
+bad: int
+check :: proc(x: Big) {
+	if x.a != 0x11111111 || x.b != 0x22222222 || x.c != 0x33333333 || x.d != 0x44444444 {
+		bad += 1
+	}
+}
+work :: proc() {
 	al: Aligned
 	al.v[0] = 1
-	return consume(Big{0x11111111, 0x22222222, 0x33333333, 0x44444444})
+	x := Big{0x11111111, 0x22222222, 0x33333333, 0x44444444}
+	defer check(x)
 }
+w0 :: proc() { work() }
+w1 :: proc() { p: [1]u64; p[0] = 1; work() }
+w2 :: proc() { p: [2]u64; p[0] = 1; work() }
+w3 :: proc() { p: [3]u64; p[0] = 1; work() }
+w4 :: proc() { p: [4]u64; p[0] = 1; work() }
+w5 :: proc() { p: [5]u64; p[0] = 1; work() }
+w6 :: proc() { p: [6]u64; p[0] = 1; work() }
+w7 :: proc() { p: [7]u64; p[0] = 1; work() }
 main :: proc() -> int {
-	r := work()
-	want := u64(0x11111111) ~ 0x22222222 ~ 0x33333333 ~ 0x44444444
-	if r != want { return 1 }
-	return 42
+	w0(); w1(); w2(); w3(); w4(); w5(); w6(); w7()
+	return 1 if bad != 0 else 42
 }'
 
 build_and_run ternary_typed_branch_keeps_type 42 'package main
