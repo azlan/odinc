@@ -260,8 +260,12 @@ bst pruned check now completes instead of failing, which also removed the
 stored as plain procedures and no-text stubs (builtin wrappers, foreign stubs)
 are exempt from the strict invariant. The package emission record now carries
 shared helper references (map info, map cells, hashers) by canonical type key
-and re-ensures them at replay (format v4), and the TLS layout is canonical
-(name-sorted) so it no longer depends on program order.
+(format v4); replay validates the keys and appends the recorded fixups, and the
+normal finalize passes (hasher dispatch, type-info blobs, map fixups)
+materialize the helpers at the same offsets a full build uses - materializing
+them during replay instead shifted every later procedure and broke byte
+identity with a normal build. The TLS layout is canonical (name-sorted) so it
+no longer depends on program order.
 
 TLS layout identity is now captured per procedure: the record stores the TLS
 globals it addressed with their offsets and template (format v5), the

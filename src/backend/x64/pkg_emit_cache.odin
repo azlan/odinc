@@ -1126,27 +1126,29 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			return false
 		}
 	}
-	// Helper references are resolved first: ensuring a helper creates the
-	// globals (map info, map cell, reciprocal tables) and text this record's
-	// relocations point at, so they must exist before those resolve. A failed
-	// helper leaves unused helper code behind, never a wrong module.
+	// Helper references are only checked here: a record is replayed when the
+	// canonical type key of every helper it references resolves in this
+	// program. The helpers themselves are not materialized: a normal build
+	// creates them in finish_module (hasher dispatch fixups, then the
+	// type-info blobs, then emit_finalize_map_fixups), and replay must place
+	// their text and data at the same offsets to stay byte-identical. The
+	// recorded fixups appended below are finalized by those same passes. A
+	// pruned build pre-materializes them (pkg_prepare_replayed_helpers)
+	// because a pruned program cannot be walked for later uses.
 	for fix in rec.map_info {
-		tid, ok := pkg_resolve_type(c, m, fix.key)
-		if !ok || ensure_map_info(m, tid) < 0 {
+		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
 			if c.debug { fmt.eprintfln("pkg emit: unresolved map info type %q in %q", fix.key, pd.name) }
 			return false
 		}
 	}
 	for fix in rec.map_cell {
-		tid, ok := pkg_resolve_type(c, m, fix.key)
-		if !ok || ensure_map_cell_info(m, tid) < 0 {
+		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
 			if c.debug { fmt.eprintfln("pkg emit: unresolved map cell type %q in %q", fix.key, pd.name) }
 			return false
 		}
 	}
 	for fix in rec.hasher {
-		tid, ok := pkg_resolve_type(c, m, fix.key)
-		if !ok || ensure_type_hasher(m, tid) < 0 {
+		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
 			if c.debug { fmt.eprintfln("pkg emit: unresolved hasher type %q in %q", fix.key, pd.name) }
 			return false
 		}

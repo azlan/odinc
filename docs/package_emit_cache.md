@@ -84,8 +84,8 @@ different program can reuse entries.
 | --- | --- | --- |
 | call / proc-value fixup | callee procedure name, or portable instantiation key for a generic specialization | name/key -> procedure index (must be reachable) |
 | type-info fixup | canonical type key (`types.type_key`) | key index of the emitting table |
-| map info / map cell data fixup | canonical type key | helper re-ensured for that type |
-| hasher dispatch fixup | canonical type key | hasher re-ensured for that type |
+| map info / map cell data fixup | canonical type key | key validated at replay; helper materialized by the finalize passes |
+| hasher dispatch fixup | canonical type key | key validated at replay; hasher materialized by the finalize passes |
 | `.data` relocation | class `OWN_DATA` + offset in the procedure's contribution, or class `GLOBAL` + global name, or class `RAW` | section base + offset, or `global_offsets[idx]` |
 | `.rodata` relocation | class `OWN_RODATA` + offset | section base + offset |
 | `.symbol` relocation | symbol name and addend | linker |
@@ -132,6 +132,17 @@ resolves: callee names to reachable procedures, global names to reachable
 globals, type keys to table entries, TLS layout when used. Each record is
 independent; a failed record falls back to the emitter and later records may
 still replay.
+
+Helper references are only *validated* at replay, never materialized there:
+a normal build creates the shared hashers, map info and map cells in
+`finish_module` (the hasher dispatch pass, then the type-info blobs, then
+`emit_finalize_map_fixups`), and the replayed record appends its fixups to the
+same lists so those passes create the helpers at the same offsets. Ensuring a
+helper during replay instead would emit its text and data in the middle of the
+module and make the replayed binary differ from a normal build byte for byte
+(the e2e test compares them). Only a pruned build pre-materializes them
+(`pkg_prepare_replayed_helpers`), because a pruned program cannot be walked for
+later uses; it compares behavior and the procedure set, not raw bytes.
 
 ## 6. Measured result
 
@@ -192,9 +203,10 @@ Entries live in `<ODINC_CACHE_DIR>/pkgobj/`.
 ## 8. Remaining work
 
 1. **Helper code.** Helper *references* are cached by canonical type key and
-   re-ensured at replay (map info, map cells, hashers). Procedures that
-   emitted the helper code itself inside their range are still rejected (the
-   helper would be duplicated); a per-helper content record is the next step.
+   resolved by the normal finalize passes at replay (map info, map cells,
+   hashers). Procedures that emitted the helper code itself inside their range
+   are still rejected (the helper would be duplicated); a per-helper content
+   record is the next step.
    TLS layout identity is still entry-wide (a canonical name-sorted layout is
    in place, but the reachable TLS global set can still differ).
 2. **Specializations.** Done: records and call fixups use the portable
