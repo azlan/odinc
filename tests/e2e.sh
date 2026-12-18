@@ -7935,6 +7935,17 @@ main :: proc() -> int {
 	if f() != 1 { return 1 }
 	return 42
 }'
+# A local procedure shadows an imported type that shares its base name: the
+# suffix fallback for type names must not win over an in-scope declaration.
+build_and_run imported_type_suffix_does_not_shadow_local 42 'package main
+import "core:testing"
+Test_Signature :: proc() -> int { return 42 }
+S :: struct { p: proc() -> int }
+main :: proc() -> int {
+	s := S{p = Test_Signature}
+	return s.p()
+}'
+
 build_and_run shared_nil_tag_compare 42 'package main
 S :: struct { pos: int }
 Inner :: union { S, int }
@@ -10788,6 +10799,16 @@ inner :: proc(x: int) -> int { return x + 1 }
 outer :: proc(x: int) -> int { return inner(x) * 2 }
 X :: #run outer(20)
 main :: proc() -> int { return X }'
+
+# A polymorphic type parameter is a value in expressions (its typeid).
+build_and_run poly_param_as_value 42 'package main
+g :: proc($E: typeid) -> int {
+	ti := type_info_of(E)
+	return 2 if ti != nil else 0
+}
+main :: proc() -> int {
+	return g(int) + 40
+}'
 
 build_and_run run_type_contexts 42 'package main
 val :: proc() -> int { return 4 }

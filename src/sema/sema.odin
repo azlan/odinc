@@ -18785,12 +18785,31 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		}
 		if e.name != "context" {
 		if tid_name, tid_found := type_id_from_name(&c.program.types, e.name); tid_found {
-			out := new_expr(c)
-			out.kind = .Int_Literal
-			out.pos = e.pos
-			out.type = types.TYPEID
-			out.int_value = u64(tid_name)
-			return out
+			// A plain, unmangled name only denotes a type when it is
+			// actually in scope: the suffix fallback is for mangled
+			// references (__pkgN$T). Otherwise an imported type would
+			// shadow same-named local declarations, and names the official
+			// compiler reports as undeclared would resolve.
+			in_scope := false
+			if _, is_builtin := builtin_type_id_from_name(&c.program.types, e.name); is_builtin {
+				in_scope = true
+			} else if types.find_named_exact(&c.program.types, e.name) == tid_name {
+				in_scope = true
+			} else if _, is_subst := types.lookup_subst(&c.program.types, e.name); is_subst {
+				// A polymorphic type parameter in value position: its
+				// typeid is a genuine constant (type_info_of(T)).
+				in_scope = true
+			} else if strings.index_byte(e.name, '$') >= 0 {
+				in_scope = true
+			}
+			if in_scope {
+				out := new_expr(c)
+				out.kind = .Int_Literal
+				out.pos = e.pos
+				out.type = types.TYPEID
+				out.int_value = u64(tid_name)
+				return out
+			}
 		}
 		}
 		if c.const_env != nil {
