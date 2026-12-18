@@ -1153,6 +1153,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 	insert_semicolon := t.insert_semicolon
 
 	base_text := uintptr(raw_data(text))
+	end_addr := base_text + uintptr(end)
 	ws_addr := uintptr(WS_CLASS_PTR)
 	ident_start_addr := uintptr(ASCII_IDENT_START_PTR)
 	ident_cont_addr := uintptr(ASCII_IDENT_CONTINUE_PTR)
@@ -1187,20 +1188,27 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 		}
 		token := cast(^Token)out_ptr
 
-		// Fast whitespace run. Newlines are consumed (and counted) only when no
-		// semicolon is pending.
+		// Fast whitespace run. A printable byte (> 32) ends it immediately
+		// without touching any table; newlines are consumed (and counted) only
+		// when no semicolon is pending.
 		for curr < end {
-			cl := (cast(^u8)(ws_addr + uintptr((cast(^u8)(base_text + uintptr(curr)))^)))^
-			if cl == 0 {
+			b := (cast(^u8)(base_text + uintptr(curr)))^
+			if b > 32 {
 				break
 			}
-			if cl == 2 {
+			if b == ' ' || b == '\t' || b == '\r' {
+				curr = curr + 1
+				continue
+			}
+			if b == '\n' {
 				if insert_semicolon {
 					break
 				}
 				line_count = line_count + 1
+				curr = curr + 1
+				continue
 			}
-			curr = curr + 1
+			break
 		}
 
 		tok_pos := curr
@@ -1208,35 +1216,86 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 		kind := Token_Kind.Token_Invalid
 		next_p := curr
 
-		c := RUNE_EOF
-		width := 0
-		if curr < end {
-			b0 := (cast(^u8)(base_text + uintptr(curr)))^
-			if b0 != 0 && b0 < 0x80 {
-				c = rune(b0)
-				width = 1
+		if curr >= end {
+			if insert_semicolon {
+				token.kind = .Token_Semicolon
+				token.pos = u32(tok_pos)
+				token.line = u32(tok_line)
+				token.text = "\n"
+				token.end = u32(tok_pos)
+				insert_semicolon = false
+				out_ptr = out_ptr + size_of(Token)
+				if max_tokens > 0 {
+					break lex_loop
+				}
+				continue lex_loop
 			} else {
-				t.curr = curr
-				t.read_curr = curr
-				advance_to_next_rune_slow(t)
-				c = t.curr_rune
-				width = t.read_curr - curr
+				token.kind = .Token_EOF
+				token.pos = u32(tok_pos)
+				token.line = u32(tok_line)
+				token.text = ""
+				token.end = u32(tok_pos)
+				out_ptr = out_ptr + size_of(Token)
+				break lex_loop
 			}
 		}
 
-		is_ident := false
-		if c >= 0 && c < 0x80 {
-			is_ident = (cast(^u8)(ident_start_addr + uintptr(u8(c))))^ != 0
-		} else if c >= 0 {
-			is_ident = rune_is_letter(c)
+		b0 := (cast(^u8)(base_text + uintptr(curr)))^
+		if b0 == 0 || b0 >= 0x80 {
+			// Non-ASCII rune (or NUL) at token start: decode it, then handle a
+			// Unicode identifier or an invalid-character token.
+			t.curr = curr
+			t.read_curr = curr
+			t.line_count = line_count
+			t.insert_semicolon = insert_semicolon
+			advance_to_next_rune_slow(t)
+			uc := t.curr_rune
+			width := t.read_curr - curr
+			if uc >= 0 && rune_is_letter(uc) {
+				p := t.read_curr
+				for p < t.end && (cast(^u8)(ident_cont_addr + uintptr((cast(^u8)(base_text + uintptr(p)))^)))^ != 0 {
+					p = p + 1
+				}
+				tokenizer_skip_ascii_to(t, p)
+				for rune_is_letter_or_digit(t.curr_rune) {
+					advance_to_next_rune(t)
+				}
+				token.kind = .Token_Ident
+				token.pos = u32(tok_pos)
+				token.line = u32(tok_line)
+				token.end = u32(t.curr)
+				token.text = text[tok_pos:t.curr]
+				semicolon_check(t, token)
+				curr = t.curr
+				line_count = t.line_count
+				insert_semicolon = t.insert_semicolon
+				out_ptr = out_ptr + size_of(Token)
+				continue lex_loop
+			}
+			kind = .Token_Invalid
+			if uc != RUNE_BOM {
+				tokenizer_err_at(t, int(tok_pos), "Illegal character: %c (%d)", uc, uc)
+			}
+			curr = curr + width
+			taddr := uintptr(token)
+			(cast(^u64)taddr)^ = u64(base_text + uintptr(tok_pos))
+			(cast(^u64)(taddr + 8))^ = u64(curr - tok_pos)
+			(cast(^u64)(taddr + 16))^ = u64(u32(tok_pos)) | (u64(u32(curr)) << 32)
+			(cast(^u64)(taddr + 24))^ = u64(tok_line) | (u64(u8(kind)) << 32)
+			out_ptr = out_ptr + size_of(Token)
+			continue lex_loop
 		}
 
-		if is_ident {
-			if c >= 0 && c < 0x80 {
-				q := curr + 1
-				for q < end && (cast(^u8)(ident_cont_addr + uintptr((cast(^u8)(base_text + uintptr(q)))^)))^ != 0 {
-					q = q + 1
+		if (cast(^u8)(ident_start_addr + uintptr(b0)))^ != 0 {
+				qp := base_text + uintptr(curr + 1)
+				for qp < end_addr {
+					bb := (cast(^u8)qp)^
+					if (cast(^u8)(ident_cont_addr + uintptr(bb)))^ == 0 {
+						break
+					}
+					qp = qp + 1
 				}
+				q := int(qp - base_text)
 				if q < end && (cast(^u8)(base_text + uintptr(q)))^ >= 0x80 {
 					// Unicode identifier continuation: finish with the rune loop.
 					if q > curr + 1 {
@@ -1244,7 +1303,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						t.curr_rune = rune((cast(^u8)(base_text + uintptr(q - 1)))^)
 					} else {
 						t.curr = curr
-						t.curr_rune = c
+						t.curr_rune = rune(b0)
 					}
 					t.read_curr = q
 					t.line_count = line_count
@@ -1308,61 +1367,10 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 					}
 					next_p = q
 				}
-			} else {
-				// Non-ASCII identifier start: original rune-based path.
-				t.curr = curr
-				t.read_curr = curr + width
-				t.curr_rune = c
-				t.line_count = line_count
-				t.insert_semicolon = insert_semicolon
-				p := t.read_curr
-				for p < t.end && (cast(^u8)(ident_cont_addr + uintptr((cast(^u8)(base_text + uintptr(p)))^)))^ != 0 {
-					p = p + 1
-				}
-				tokenizer_skip_ascii_to(t, p)
-				for rune_is_letter_or_digit(t.curr_rune) {
-					advance_to_next_rune(t)
-				}
-				token.kind = .Token_Ident
-				token.pos = u32(tok_pos)
-				token.line = u32(tok_line)
-				token.end = u32(t.curr)
-				token.text = text[tok_pos:t.curr]
-				semicolon_check(t, token)
-				curr = t.curr
-				line_count = t.line_count
-				insert_semicolon = t.insert_semicolon
-				out_ptr = out_ptr + size_of(Token)
-				continue lex_loop
-			}
-		} else if c == RUNE_EOF {
-			if insert_semicolon {
-				token.kind = .Token_Semicolon
-				token.pos = u32(tok_pos)
-				token.line = u32(tok_line)
-				token.text = "\n"
-				token.end = u32(tok_pos)
-				insert_semicolon = false
-				out_ptr = out_ptr + size_of(Token)
-				if max_tokens > 0 {
-					break lex_loop
-				}
-				continue lex_loop
-			} else {
-				token.kind = .Token_EOF
-				token.pos = u32(tok_pos)
-				token.line = u32(tok_line)
-				token.text = ""
-				token.end = u32(tok_pos)
-				out_ptr = out_ptr + size_of(Token)
-				break lex_loop
-			}
-		} else if c >= 0 && c < 0x80 {
-			b := u8(c)
-			if b >= '0' && b <= '9' {
+		} else if b0 >= '0' && b0 <= '9' {
 				t.curr = curr
 				t.read_curr = curr + 1
-				t.curr_rune = c
+				t.curr_rune = rune(b0)
 				t.line_count = line_count
 				t.insert_semicolon = insert_semicolon
 				scan_number_to_token(t, token, false)
@@ -1372,13 +1380,13 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 				insert_semicolon = t.insert_semicolon
 				out_ptr = out_ptr + size_of(Token)
 				continue lex_loop
-			} else {
-				sk := Token_Kind((cast(^u8)(single_addr + uintptr(b)))^)
+		} else {
+				sk := Token_Kind((cast(^u8)(single_addr + uintptr(b0)))^)
 				if sk != .Token_Invalid {
 					kind = sk
 					next_p = curr + 1
 				} else {
-					switch b {
+					switch b0 {
 					case '\n':
 						line_count = line_count + 1
 						curr = curr + 1
@@ -1408,7 +1416,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 					case '\'':
 						t.curr = curr
 						t.read_curr = curr + 1
-						t.curr_rune = c
+						t.curr_rune = rune(b0)
 						t.line_count = line_count
 						t.insert_semicolon = insert_semicolon
 						advance_to_next_rune(t)
@@ -1424,14 +1432,14 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 					case '`', '"':
 						t.curr = curr
 						t.read_curr = curr + 1
-						t.curr_rune = c
+						t.curr_rune = rune(b0)
 						t.line_count = line_count
 						t.insert_semicolon = insert_semicolon
 						advance_to_next_rune(t)
 						token.kind = .Token_String
 						token.pos = u32(tok_pos)
 						token.line = u32(tok_line)
-						scan_string_token(t, token, c)
+						scan_string_token(t, token, rune(b0))
 						curr = t.curr
 						line_count = t.line_count
 						insert_semicolon = t.insert_semicolon
@@ -1458,7 +1466,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 							} else if b0 >= '0' && b0 <= '9' {
 								t.curr = curr
 								t.read_curr = curr + 1
-								t.curr_rune = c
+								t.curr_rune = rune(b0)
 								t.line_count = line_count
 								t.insert_semicolon = insert_semicolon
 								advance_to_next_rune(t)
@@ -1576,7 +1584,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 							if q < end && ((cast(^u8)(base_text + uintptr(q)))^ == 0 || (cast(^u8)(base_text + uintptr(q)))^ >= 0x80) {
 								t.curr = curr
 								t.read_curr = curr + 1
-								t.curr_rune = c
+								t.curr_rune = rune(b0)
 								t.line_count = line_count
 								t.insert_semicolon = insert_semicolon
 								advance_to_next_rune(t)
@@ -1596,7 +1604,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						} else if p < end && (cast(^u8)(base_text + uintptr(p)))^ == '+' {
 							t.curr = curr
 							t.read_curr = curr + 1
-							t.curr_rune = c
+							t.curr_rune = rune(b0)
 							t.line_count = line_count
 							t.insert_semicolon = insert_semicolon
 							advance_to_next_rune(t)
@@ -1634,7 +1642,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 								if q < end && ((cast(^u8)(base_text + uintptr(q)))^ == 0 || (cast(^u8)(base_text + uintptr(q)))^ >= 0x80) {
 									t.curr = curr
 									t.read_curr = curr + 1
-									t.curr_rune = c
+									t.curr_rune = rune(b0)
 									t.line_count = line_count
 									t.insert_semicolon = insert_semicolon
 									advance_to_next_rune(t)
@@ -1654,7 +1662,7 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 							} else if b0 == '*' {
 								t.curr = curr
 								t.read_curr = curr + 1
-								t.curr_rune = c
+								t.curr_rune = rune(b0)
 								t.line_count = line_count
 								t.insert_semicolon = insert_semicolon
 								advance_to_next_rune(t)
@@ -1751,19 +1759,11 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 						next_p = p
 					case:
 						kind = .Token_Invalid
-						tokenizer_err_at(t, int(tok_pos), "Illegal character: %c (%d)", c, c)
+						tokenizer_err_at(t, int(tok_pos), "Illegal character: %c (%d)", rune(b0), rune(b0))
 						next_p = curr + 1
 					}
 				}
 			}
-		} else {
-			kind = .Token_Invalid
-			if c != RUNE_BOM {
-				tokenizer_err_at(t, int(tok_pos), "Illegal character: %c (%d)", c, c)
-			}
-			next_p = curr + width
-		}
-
 		curr = next_p
 		// Token is 32 bytes with this exact layout: text{ptr,len}, pos u32,
 		// end u32, line u32, kind u8 + 3 padding bytes. Store it as four
