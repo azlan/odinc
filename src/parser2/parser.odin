@@ -1046,10 +1046,10 @@ parse_ident :: proc(p: ^Parser, allow_poly_names := false) -> ^Node {
 }
 
 parse_ident_list :: proc(p: ^Parser, allow_poly_names: bool) -> []^Node {
-	tmp := make([dynamic]^Node, 0, 8)
+	tmp := node_list_make(p.out, 8)
 	for {
 		name := parse_ident(p, allow_poly_names)
-		append(&tmp, name)
+		node_list_push(p.out, &tmp, name)
 		if p.curr_token.kind != .Token_Comma {
 			break
 		}
@@ -1067,7 +1067,7 @@ parse_value :: proc(p: ^Parser) -> ^Node {
 }
 
 parse_element_list :: proc(p: ^Parser) -> []^Node {
-	tmp := make([dynamic]^Node, 0, 8)
+	tmp := node_list_make(p.out, 8)
 	for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 		elem := parse_value(p)
 		if p.curr_token.kind == .Token_Eq {
@@ -1075,7 +1075,7 @@ parse_element_list :: proc(p: ^Parser) -> []^Node {
 			value := parse_value(p)
 			elem = ast_field_value(p, elem, value, eq)
 		}
-		append(&tmp, elem)
+		node_list_push(p.out, &tmp, elem)
 		if !allow_field_separator(p) {
 			break
 		}
@@ -1166,7 +1166,7 @@ operand_token :: proc(p: ^Parser, node: ^Node) -> Token {
 }
 
 parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
-	args_tmp := make([dynamic]^Node, 0, 8)
+	args_tmp := node_list_make(p.out, 8)
 	open_paren, close_paren: Token
 	ellipsis: Token
 
@@ -1206,7 +1206,7 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 			syntax_error(p, operand_token(p, arg), "Positional arguments are not allowed after '..'")
 		}
 		if arg != nil {
-			append(&args_tmp, arg)
+			node_list_push(p.out, &args_tmp, arg)
 		}
 		if ellipsis.pos != 0 || ellipsis.line != 0 {
 			seen_ellipsis = true
@@ -1572,10 +1572,10 @@ parse_expr_list :: proc(p: ^Parser, lhs: bool) -> []^Node {
 	allow_newline := p.allow_newline
 	p.allow_newline = file_allow_newline(p)
 
-	tmp := make([dynamic]^Node, 0, 8)
+	tmp := node_list_make(p.out, 8)
 	for {
 		e := parse_expr(p, lhs)
-		append(&tmp, e)
+		node_list_push(p.out, &tmp, e)
 		if p.curr_token.kind != .Token_Comma || p.curr_token.kind == .Token_EOF {
 			break
 		}

@@ -408,7 +408,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 
 		if p.curr_token.kind == .Token_OpenBrace {
 			open := expect_token(p, .Token_OpenBrace)
-			args_tmp := make([dynamic]^Node, 0, 8)
+			args_tmp := node_list_make(p.out, 8)
 			for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 				elem := parse_expr(p, false)
 				if p.curr_token.kind == .Token_where {
@@ -416,13 +416,13 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 					cond := parse_expr(p, false)
 					elem = ast_binary_expr(p, where_tok, elem, cond)
 				}
-				append(&args_tmp, elem)
+				node_list_push(p.out, &args_tmp, elem)
 				if !allow_field_separator(p) {
 					break
 				}
 			}
 			close := expect_token(p, .Token_CloseBrace)
-			if len(args_tmp) == 0 {
+			if args_tmp.len == 0 {
 				syntax_error(p, token, "Expected a least 1 argument in a procedure group")
 			}
 			args := finish_list(p.out, &args_tmp)
@@ -603,7 +603,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		skip_possible_newline_for_literal(p)
 		_ = expect_token_after(p, .Token_OpenBrace, "bit_field")
 
-		fields_tmp := make([dynamic]^Node, 0, 8)
+		fields_tmp := node_list_make(p.out, 8)
 		for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 			name := parse_ident(p)
 			err_once := false
@@ -623,7 +623,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 			if p.curr_token.kind == .Token_String {
 				tag = expect_token(p, .Token_String)
 			}
-			append(&fields_tmp, ast_bit_field_field(p, name, type_, bit_size, tag))
+			node_list_push(p.out, &fields_tmp, ast_bit_field_field(p, name, type_, bit_size, tag))
 			if !allow_field_separator(p) {
 				break
 			}
@@ -863,7 +863,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		if peek_token(p).kind == .Token_OpenBrace {
 			token := expect_token(p, .Token_asm)
 			open := expect_token(p, .Token_OpenBrace)
-			args_tmp := make([dynamic]^Node, 0, 8)
+			args_tmp := node_list_make(p.out, 8)
 			for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 				elem := parse_expr(p, false)
 				if p.curr_token.kind == .Token_where {
@@ -871,13 +871,13 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 					cond := parse_expr(p, false)
 					elem = ast_binary_expr(p, where_tok, elem, cond)
 				}
-				append(&args_tmp, elem)
+				node_list_push(p.out, &args_tmp, elem)
 				if !allow_field_separator(p) {
 					break
 				}
 			}
 			close := expect_token(p, .Token_CloseBrace)
-			if len(args_tmp) == 0 {
+			if args_tmp.len == 0 {
 				syntax_error(p, token, "Expected a least 1 argument in an asm group")
 			}
 			return ast_asm_group(p, token, open, close, finish_list(p.out, &args_tmp))
@@ -888,11 +888,11 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 }
 
 parse_union_variant_list :: proc(p: ^Parser) -> []^Node {
-	tmp := make([dynamic]^Node, 0, 8)
+	tmp := node_list_make(p.out, 8)
 	for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 		type_ := parse_type(p)
 		if type_ != nil && type_.kind != .Bad_Expr {
-			append(&tmp, type_)
+			node_list_push(p.out, &tmp, type_)
 		}
 		if !allow_field_separator(p) {
 			break
@@ -902,7 +902,7 @@ parse_union_variant_list :: proc(p: ^Parser) -> []^Node {
 }
 
 parse_enum_field_list :: proc(p: ^Parser) -> []^Node {
-	tmp := make([dynamic]^Node, 0, 8)
+	tmp := node_list_make(p.out, 8)
 	for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 		name := parse_value(p)
 		value: ^Node
@@ -910,7 +910,7 @@ parse_enum_field_list :: proc(p: ^Parser) -> []^Node {
 			expect_token(p, .Token_Eq)
 			value = parse_value(p)
 		}
-		append(&tmp, ast_enum_field_value(p, name, value))
+		node_list_push(p.out, &tmp, ast_enum_field_value(p, name, value))
 		if !allow_field_separator(p) {
 			break
 		}
@@ -1043,10 +1043,10 @@ parse_results :: proc(p: ^Parser, diverging: ^bool) -> ^Node {
 	}
 	if p.curr_token.kind != .Token_OpenParen {
 		begin_token := p.curr_token
-		empty_names := make([dynamic]^Node, 0, 1) // never filled: official passes an empty array
-		list_tmp := make([dynamic]^Node, 0, 1)
+		empty_names := node_list_make(p.out, 1) // never filled: official passes an empty array
+		list_tmp := node_list_make(p.out, 1)
 		type_ := parse_type(p)
-		append(&list_tmp, ast_field(p, finish_list(p.out, &empty_names), type_, nil, {}, Token{}))
+		node_list_push(p.out, &list_tmp, ast_field(p, finish_list(p.out, &empty_names), type_, nil, {}, Token{}))
 		return ast_field_list(p, begin_token, finish_list(p.out, &list_tmp))
 	}
 	expect_token(p, .Token_OpenParen)
@@ -1207,7 +1207,7 @@ check_field_prefixes :: proc(p: ^Parser, name_count: int, allowed_flags: Field_F
 }
 
 convert_to_ident_list :: proc(p: ^Parser, list: []Field_Item, ignore_flags: bool, allow_poly_names: bool) -> []^Node {
-	tmp := make([dynamic]^Node, 0, len(list))
+	tmp := node_list_make(p.out, len(list))
 	i := 0
 	for item in list {
 		if !ignore_flags {
@@ -1243,7 +1243,7 @@ convert_to_ident_list :: proc(p: ^Parser, list: []Field_Item, ignore_flags: bool
 			syntax_error(p, token_of_node(ident), "Expected an identifier")
 			ident = ast_ident(p, Token{kind = .Token_Ident, text = "_", pos = ident.begin, end = ident.end})
 		}
-		append(&tmp, ident)
+		node_list_push(p.out, &tmp, ident)
 		i += 1
 	}
 	return finish_list(p.out, &tmp)
@@ -1283,7 +1283,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 	p.allow_newline = file_allow_newline(p)
 
 	start_token := p.curr_token
-	params_tmp := make([dynamic]^Node, 0, 8)
+	params_tmp := node_list_make(p.out, 8)
 	list := make([dynamic]Field_Item, 0, 8)
 	defer delete(list)
 
@@ -1322,13 +1322,13 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 				// Make this nothing and not `_`.
 				token.text = ""
 			}
-			names_tmp := make([dynamic]^Node, 0, 1)
-			append(&names_tmp, ast_ident(p, token))
+			names_tmp := node_list_make(p.out, 1)
+			node_list_push(p.out, &names_tmp, ast_ident(p, token))
 			names := finish_list(p.out, &names_tmp)
 			flags := check_field_prefixes(p, len(list), allowed_flags, item.flags)
 			tag: Token
 			param := ast_field(p, names, type_, nil, flags, tag)
-			append(&params_tmp, param)
+			node_list_push(p.out, &params_tmp, param)
 		}
 		if name_count != nil {
 			name_count^ = total_name_count
@@ -1406,7 +1406,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 	}
 
 	more_fields := allow_field_separator(p)
-	append(&params_tmp, ast_field(p, names, type_, default_value, set_flags, tag))
+	node_list_push(p.out, &params_tmp, ast_field(p, names, type_, default_value, set_flags, tag))
 	if !more_fields {
 		if name_count != nil {
 			name_count^ = total_name_count
@@ -1472,7 +1472,7 @@ parse_field_list :: proc(p: ^Parser, name_count: ^int, allowed_flags: Field_Flag
 			}
 		}
 		ok := allow_field_separator(p)
-		append(&params_tmp, ast_field(p, names2, type2, default2, set_flags2, tag2))
+		node_list_push(p.out, &params_tmp, ast_field(p, names2, type2, default2, set_flags2, tag2))
 		if !ok {
 			break
 		}
@@ -1567,7 +1567,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 				base = parse_asm_operand(p, false)
 			}
 
-			terms_tmp := make([dynamic]^Node, 0, 8)
+			terms_tmp := node_list_make(p.out, 8)
 			op := Token{kind = .Token_Add}
 
 			for base != nil ||
@@ -1590,7 +1590,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 					scale_op = p.prev_token
 					scale = parse_asm_operand(p, false)
 				}
-				append(&terms_tmp, ast_asm_memory_term(p, op, term_operand, scale_op, scale))
+				node_list_push(p.out, &terms_tmp, ast_asm_memory_term(p, op, term_operand, scale_op, scale))
 				if allow_token(p, .Token_Add) || allow_token(p, .Token_Sub) {
 					op = p.prev_token
 					continue
@@ -1611,7 +1611,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 	case .Token_OpenBrace:
 		if allow_memory_operand {
 			open := expect_token(p, .Token_OpenBrace)
-			registers_tmp := make([dynamic]^Node, 0, 8)
+			registers_tmp := node_list_make(p.out, 8)
 			type_: ^Node
 
 			first_reg := parse_asm_operand(p, false)
@@ -1620,8 +1620,8 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 			case .Token_RangeHalf, .Token_RangeFull:
 				range_token = advance_token(p)
 				second_reg := parse_asm_operand(p, false)
-				append(&registers_tmp, first_reg)
-				append(&registers_tmp, second_reg)
+				node_list_push(p.out, &registers_tmp, first_reg)
+				node_list_push(p.out, &registers_tmp, second_reg)
 				if allow_token(p, .Token_Comma) {
 					// allow for trailing comma
 				}
@@ -1632,7 +1632,7 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 				for p.curr_token.kind != .Token_CloseBrace &&
 				    p.curr_token.kind != .Token_EOF {
 					reg := parse_asm_operand(p, false)
-					append(&registers_tmp, reg)
+					node_list_push(p.out, &registers_tmp, reg)
 					if !allow_token(p, .Token_Comma) {
 						break
 					}
@@ -1674,14 +1674,14 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^Node {
 }
 
 parse_asm_operands :: proc(p: ^Parser) -> []^Node {
-	operands_tmp := make([dynamic]^Node, 0, 8)
+	operands_tmp := node_list_make(p.out, 8)
 
 	for p.curr_token.kind != .Token_Semicolon &&
 	    p.curr_token.kind != .Token_CloseBrace &&
 	    p.curr_token.kind != .Token_EOF {
 		operand := parse_asm_operand(p, true)
 		if operand != nil {
-			append(&operands_tmp, operand)
+			node_list_push(p.out, &operands_tmp, operand)
 		}
 		if !allow_token(p, .Token_Comma) {
 			break
@@ -1774,12 +1774,12 @@ parse_asm_spec :: proc(p: ^Parser) -> ^Node {
 		syntax_error(p, p.curr_token, "An asm specification must specify at least either a type or a value if the value is not tied")
 	}
 
-	directives_tmp := make([dynamic]^Node, 0, 2)
+	directives_tmp := node_list_make(p.out, 2)
 	for p.curr_token.kind == .Token_Hash {
 		token := expect_token(p, .Token_Hash)
 		dir_name := expect_token_after(p, .Token_Ident, "hash for directive")
 		if dir_name.kind == .Token_Ident {
-			append(&directives_tmp, ast_basic_directive(p, token, dir_name))
+			node_list_push(p.out, &directives_tmp, ast_basic_directive(p, token, dir_name))
 		}
 	}
 
@@ -1822,8 +1822,8 @@ parse_asm_template :: proc(p: ^Parser) -> ^Node {
 	}
 
 	if p.curr_token.kind == .Token_OpenBracket {
-		specs_tmp := make([dynamic]^Node, 0, 8)
-		clobbers_tmp := make([dynamic]^Node, 0, 8)
+		specs_tmp := node_list_make(p.out, 8)
+		clobbers_tmp := node_list_make(p.out, 8)
 
 		_ = expect_token(p, .Token_OpenBracket)
 		for p.curr_token.kind != .Token_CloseBracket && p.curr_token.kind != .Token_EOF {
@@ -1835,10 +1835,10 @@ parse_asm_template :: proc(p: ^Parser) -> ^Node {
 				name := expect_token(p, .Token_Ident)
 				switch name.text {
 				case "volatile", "align_stack", "pure":
-					append(&clobbers_tmp, ast_asm_clobber(p, hash, name, nil))
+					node_list_push(p.out, &clobbers_tmp, ast_asm_clobber(p, hash, name, nil))
 				case "clobber", "preserve":
 					value := parse_asm_operand(p, false)
-					append(&clobbers_tmp, ast_asm_clobber(p, hash, name, value))
+					node_list_push(p.out, &clobbers_tmp, ast_asm_clobber(p, hash, name, value))
 				case:
 					syntax_error(p, name, "Expected #clobber, #preserve, #volatile, #align_stack, or #pure, got '%s'", name.text)
 				}
@@ -1847,7 +1847,7 @@ parse_asm_template :: proc(p: ^Parser) -> ^Node {
 				advance_token(p)
 			}
 			if spec != nil {
-				append(&specs_tmp, spec)
+				node_list_push(p.out, &specs_tmp, spec)
 			}
 			if !allow_token(p, .Token_Comma) {
 				break
@@ -1869,11 +1869,11 @@ parse_asm_template :: proc(p: ^Parser) -> ^Node {
 		advance_token(p)
 	} else {
 		body_open = expect_token(p, .Token_OpenBrace)
-		instructions_tmp := make([dynamic]^Node, 0, 8)
+		instructions_tmp := node_list_make(p.out, 8)
 		for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 			instruction := parse_asm_instruction(p)
 			if instruction != nil {
-				append(&instructions_tmp, instruction)
+				node_list_push(p.out, &instructions_tmp, instruction)
 			}
 		}
 		body_close = expect_token(p, .Token_CloseBrace)

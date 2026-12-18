@@ -48,8 +48,8 @@ convert_stmt_to_body :: proc(p: ^Parser, stmt: ^Node) -> ^Node {
 	// like it starts on its last line (and break the same-line 'do' check).
 	open := token_of_node(stmt)
 	close := token_of_node(stmt)
-	tmp := make([dynamic]^Node, 0, 1)
-	append(&tmp, stmt)
+	tmp := node_list_make(p.out, 1)
+	node_list_push(p.out, &tmp, stmt)
 	return ast_block_stmt(p, finish_list(p.out, &tmp), open, close)
 }
 
@@ -115,13 +115,13 @@ parse_block_stmt :: proc(p: ^Parser, is_when: bool) -> ^Node {
 }
 
 parse_stmt_list :: proc(p: ^Parser) -> []^Node {
-	tmp := make([dynamic]^Node, 0, 16)
+	tmp := node_list_make(p.out, 16)
 	for p.curr_token.kind != .Token_case &&
 	    p.curr_token.kind != .Token_CloseBrace &&
 	    p.curr_token.kind != .Token_EOF {
 		stmt := parse_stmt(p)
 		if stmt != nil && stmt.kind != .Empty_Stmt {
-			append(&tmp, stmt)
+			node_list_push(p.out, &tmp, stmt)
 			if stmt.kind == .Expr_Stmt && stmt.a != nil && stmt.a.kind == .Proc_Lit {
 				syntax_error(p, p.curr_token, "Procedure literal evaluated but not used")
 			}
@@ -258,10 +258,10 @@ parse_return_stmt :: proc(p: ^Parser) -> ^Node {
 		return ast_bad_stmt(p, token, p.curr_token)
 	}
 
-	tmp := make([dynamic]^Node, 0, 8)
+	tmp := node_list_make(p.out, 8)
 	for p.curr_token.kind != .Token_Semicolon && p.curr_token.kind != .Token_CloseBrace {
 		arg := parse_expr(p, false)
-		append(&tmp, arg)
+		node_list_push(p.out, &tmp, arg)
 		if p.curr_token.kind != .Token_Comma || p.curr_token.kind == .Token_EOF {
 			break
 		}
@@ -415,7 +415,7 @@ parse_switch_stmt :: proc(p: ^Parser) -> ^Node {
 	init: ^Node
 	tag: ^Node
 	is_type_switch := false
-	list_tmp := make([dynamic]^Node, 0, 8)
+	list_tmp := node_list_make(p.out, 8)
 
 	if p.curr_token.kind != .Token_OpenBrace {
 		prev_level := p.expr_level
@@ -424,13 +424,13 @@ parse_switch_stmt :: proc(p: ^Parser) -> ^Node {
 		if p.curr_token.kind == .Token_in {
 			in_token := expect_token(p, .Token_in)
 			syntax_error(p, in_token, "Prefer 'switch _ in' over 'switch in'")
-			lhs_tmp := make([dynamic]^Node, 0, 1)
-			rhs_tmp := make([dynamic]^Node, 0, 1)
+			lhs_tmp := node_list_make(p.out, 1)
+			rhs_tmp := node_list_make(p.out, 1)
 			blank_token := token
 			blank_token.kind = .Token_Ident
 			blank_token.text = "_"
-			append(&lhs_tmp, ast_ident(p, blank_token))
-			append(&rhs_tmp, parse_expr(p, true))
+			node_list_push(p.out, &lhs_tmp, ast_ident(p, blank_token))
+			node_list_push(p.out, &rhs_tmp, parse_expr(p, true))
 			tag = ast_assign_stmt(p, token, finish_list(p.out, &lhs_tmp), finish_list(p.out, &rhs_tmp))
 			is_type_switch = true
 		} else {
@@ -452,7 +452,7 @@ parse_switch_stmt :: proc(p: ^Parser) -> ^Node {
 
 	parse_nesting_push(p)
 	for p.curr_token.kind == .Token_case {
-		append(&list_tmp, parse_case_clause(p, is_type_switch))
+		node_list_push(p.out, &list_tmp, parse_case_clause(p, is_type_switch))
 	}
 	parse_nesting_pop(p)
 
@@ -542,7 +542,7 @@ parse_foreign_block :: proc(p: ^Parser, token: Token) -> ^Node {
 	skip_possible_newline_for_literal(p)
 	open := expect_token(p, .Token_OpenBrace)
 
-	decls_tmp := make([dynamic]^Node, 0, 8)
+	decls_tmp := node_list_make(p.out, 8)
 	for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 		decl := parse_stmt(p)
 		if decl == nil {
@@ -554,7 +554,7 @@ parse_foreign_block :: proc(p: ^Parser, token: Token) -> ^Node {
 		case .Empty_Stmt, .Bad_Stmt, .Bad_Decl:
 			// already reported
 		case .Value_Decl, .When_Stmt:
-			append(&decls_tmp, decl)
+			node_list_push(p.out, &decls_tmp, decl)
 		case:
 			syntax_error(p, p.curr_token, "Foreign blocks only allow procedure and variable declarations")
 		}
@@ -586,11 +586,11 @@ parse_foreign_decl :: proc(p: ^Parser) -> ^Node {
 			syntax_error(p, lib_name, "Illegal foreign import name: '_'")
 		}
 
-		paths_tmp := make([dynamic]^Node, 0, 1)
+		paths_tmp := node_list_make(p.out, 1)
 		if allow_token(p, .Token_OpenBrace) {
 			for p.curr_token.kind != .Token_CloseBrace && p.curr_token.kind != .Token_EOF {
 				path := parse_expr(p, false)
-				append(&paths_tmp, path)
+				node_list_push(p.out, &paths_tmp, path)
 				if !allow_field_separator(p) {
 					break
 				}
@@ -598,11 +598,11 @@ parse_foreign_decl :: proc(p: ^Parser) -> ^Node {
 			expect_closing_brace_of_field_list(p)
 		} else {
 			path := expect_token(p, .Token_String)
-			append(&paths_tmp, ast_basic_lit(p, path))
+			node_list_push(p.out, &paths_tmp, ast_basic_lit(p, path))
 		}
 
 		s: ^Node
-		if len(paths_tmp) == 0 {
+		if paths_tmp.len == 0 {
 			syntax_error(p, lib_name, "foreign import without any paths")
 			s = ast_bad_decl(p, lib_name, p.curr_token)
 		} else if p.curr_proc != nil {
@@ -620,12 +620,12 @@ parse_foreign_decl :: proc(p: ^Parser) -> ^Node {
 }
 
 parse_attribute :: proc(p: ^Parser, token: Token, open_kind: Kind, close_kind: Kind) -> ^Node {
-	elems_tmp := make([dynamic]^Node, 0, 8)
+	elems_tmp := node_list_make(p.out, 8)
 	open: Token
 	close: Token
 
 	if p.curr_token.kind == .Token_Ident {
-		append(&elems_tmp, parse_ident(p))
+		node_list_push(p.out, &elems_tmp, parse_ident(p))
 	} else {
 		open = expect_token(p, open_kind)
 		p.expr_level += 1
@@ -637,7 +637,7 @@ parse_attribute :: proc(p: ^Parser, token: Token, open_kind: Kind, close_kind: K
 					value := parse_value(p)
 					elem = ast_field_value(p, elem, value, eq)
 				}
-				append(&elems_tmp, elem)
+				node_list_push(p.out, &elems_tmp, elem)
 				if !allow_field_separator(p) {
 					break
 				}
@@ -679,7 +679,7 @@ parse_branch_stmt :: proc(p: ^Parser) -> ^Node {
 
 // parse_unrolled_for_loop ports the official `#unroll[(args)] for` handling.
 parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
-	args_tmp := make([dynamic]^Node, 0, 8)
+	args_tmp := node_list_make(p.out, 8)
 	if allow_token(p, .Token_OpenParen) {
 		p.expr_level += 1
 		if p.curr_token.kind == .Token_CloseParen {
@@ -695,7 +695,7 @@ parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
 					value := parse_value(p)
 					arg = ast_field_value(p, arg, value, eq)
 				}
-				append(&args_tmp, arg)
+				node_list_push(p.out, &args_tmp, arg)
 				if !allow_field_separator(p) {
 					break
 				}
@@ -716,14 +716,14 @@ parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
 		case .Range_Stmt:
 			// unroll token/args are not stored by this port yet
 		case .For_Stmt:
-			if len(args_tmp) == 0 {
+			if args_tmp.len == 0 {
 				syntax_error(p, unroll_token, "#unroll without a count can only be applied to a 'for in' statement")
-				delete(args_tmp)
+				// args_tmp is arena-owned
 				return ast_bad_stmt(p, unroll_token, p.prev_token)
 			}
 		}
 	}
-	delete(args_tmp)
+	// args_tmp is arena-owned
 	return loop
 }
 
@@ -1025,8 +1025,8 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Flags) -> ^Node {
 			p.allow_unambiguous_literal = prev_ual
 			p.allow_range = prev_allow_range
 
-			rhs_tmp := make([dynamic]^Node, 0, 1)
-			append(&rhs_tmp, expr)
+			rhs_tmp := node_list_make(p.out, 1)
+			node_list_push(p.out, &rhs_tmp, expr)
 			return ast_assign_stmt(p, token, lhs, finish_list(p.out, &rhs_tmp))
 		}
 
@@ -1188,13 +1188,13 @@ parse_file :: proc(p: ^Parser) -> bool {
 
 	expect_semicolon(p)
 
-	decls_tmp := make([dynamic]^Node, 0, 32)
+	decls_tmp := node_list_make(p.out, 32)
 	if p.error_count == 0 {
 		for p.curr_token.kind != .Token_EOF {
 			before := p.curr_index
 			stmt := parse_stmt(p)
 			if stmt != nil && stmt.kind != .Empty_Stmt {
-				append(&decls_tmp, stmt)
+				node_list_push(p.out, &decls_tmp, stmt)
 				if stmt.kind == .Expr_Stmt && stmt.a != nil && stmt.a.kind == .Proc_Lit {
 					syntax_error(p, p.curr_token, "Procedure literal evaluated but not used")
 				}

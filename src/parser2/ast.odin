@@ -11,6 +11,8 @@
 // struct and a Node_Kind tag, growing one kind at a time.
 package parser2
 
+import "core:mem"
+
 Node_Kind :: enum u8 {
 	// Error nodes: the official parser keeps going after an error by
 	// producing these, which is why it can report many errors per file.
@@ -267,6 +269,8 @@ File :: struct {
 	// the zeroed chunk, large files take few mmap-sized allocations.
 	node_chunk_size: int,
 	list_arrays:  [dynamic][]^Node,
+	list_arena:   List_Arena,
+	attr_sets:    [dynamic][]^Node,
 	// Deferred procedure bodies, in source order (see lazy.odin). A body node
 	// with is_deferred has its index here.
 	lazy_bodies:  [dynamic]^Lazy_Body,
@@ -303,9 +307,8 @@ new_node :: proc(f: ^File, kind: Node_Kind, begin: int) -> ^Node {
 // finish_list hands the temporary list's backing memory to the file so the
 // resulting slice outlives the parser's scratch variables (no copy); the
 // file frees it at destroy_file.
-finish_list :: proc(f: ^File, tmp: ^[dynamic]^Node) -> []^Node {
-	result := tmp^[:]
-	append(&f.list_arrays, result)
+finish_list :: proc(f: ^File, tmp: ^Node_List) -> []^Node {
+	result := tmp.data[:tmp.len]
 	tmp^ = {}
 	return result
 }
@@ -334,6 +337,11 @@ destroy_file :: proc(f: ^File) {
 		delete(list)
 	}
 	delete(f.list_arrays)
+	list_arena_destroy(&f.list_arena)
+	for set in f.attr_sets {
+		delete(set)
+	}
+	delete(f.attr_sets)
 	delete(f.lazy_bodies)
 	delete(f.deferred)
 	f^ = File{}
