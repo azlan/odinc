@@ -1,8 +1,8 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.14 complete for the allocator audit (a real split hole found and
-fixed, plus an independent liveness oracle in the verifier); the M8.13 subset
-still stands for lowering. Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`);
+Status: M8.15 complete (string equality and the aggregate ABI landed; the SSA
+self-host now rebuilds itself). Opt-in via `-backend:ssa` (or
+`ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
 selectable with `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the
 M8.2 reference), and the IR pass pipeline with `-ssa-passes:basic` (default) or
@@ -54,6 +54,15 @@ Covered operations (one-word `Int` and `Float` value classes):
 - `len` of a fixed array (or a pointer to one) is a constant; a procedure
   whose body was pruned by the frontend (already validated stdlib) emits a
   zero return instead of falling back.
+- string equality (`==`/`!=`) as a byte-comparison loop (distinct string
+  types resolve to their base element type first);
+- aggregates as memory objects: padded alloca locals whose value is the
+  address, `Blit`/`Mem_Zero` copies, array indexing and `a[:]` slicing with
+  bounds traps, struct/array literals (zeroed alloca plus per-field
+  stores/blits), by-value aggregate parameters (register words or stack
+  words copied into the parameter alloca in the prologue), small aggregate
+  returns in rax:rdx/xmm registers, and sret returns through the hidden
+  result buffer.
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -68,11 +77,12 @@ so this rule guarantees an SSA caller never calls a direct-emitted callee
 that might use its context. Direct code may call SSA procedures (the SSA side
 ignores the context register).
 
-F16 arithmetic, bit sets, aggregates (struct/array/map/dynamic values: they
-are memory objects, and the selector has no aggregate ABI, blit or literal
-support), defer, or-return, type switches, foreign calls, syscalls, atomics,
-assert/panic, append/make/free/new, string/slice ordering and any other content
-comparison, and anything else the IR lowering does not support fall back today.
+F16 arithmetic, bit-set masking beyond the pair forms, defer, or-return, type switches, foreign calls, syscalls,
+atomics, assert/panic, append/make/free/new, string/slice ordering and slice
+content comparison, builtin stub (`__builtin$*`) and simd/matrix procedures,
+and anything else the IR lowering does not support fall back today. Aggregate
+equality/hashing, map and dynamic values beyond address passing, and unions
+with typed payloads are not covered either.
 
 ## IR passes (M8.4)
 
@@ -400,6 +410,90 @@ tests under SSA (the daemon is intentionally bypassed), and the load-flaky bst
 timing gate. `pair_bitset128` was re-checked at this HEAD: direct, linear and
 spill all exit 15, so the earlier exit 11 vs 15 observation is not
 reproducible (see M8.12).
+
+### M8.15 evidence
+
+**String equality** landed as the IR byte loop recovered from 492da7c (the
+M8.14 note suspected the loop shape itself; it was not). Lowering it exposed
+three latent encoder/selector bugs, each minimized as a pair differential
+case and fixed in its own commit:
+
+- `Lea` with a spilled (Frame) base emitted `lea [rbp-disp]` - the slot
+  *address* - instead of loading the pointer from the slot
+  (`pair_field_ptr_spilled`). Inlined `text_of` field chains then computed
+  token addresses from `&slice` instead of `slice.data`.
+- `sel_phi_copies` matched phi incoming values by Cond_Br edge index, so a
+  phi block that is the direct else target and lists the branch block once
+  got no copy on the else edge (`pair_phi_else_edge`: `nested_at` kept a
+  stale value and a plain name was reported as nested). Occurrences are now
+  counted first; the edge index only selects when the predecessor appears
+  twice.
+- Boundary/group `Mov` encodings staged concrete operands through RAX (and
+  XMM->XMM copies through RAX in `enc_load_xmm`), clobbering fixed ABI
+  registers that neighbouring moves still read (`pair_call_pair_spill`).
+  Concrete moves now store/load directly, memory-to-memory moves save RAX
+  on the stack, and XMM->XMM staging preserves RAX.
+- `#no_bounds_check` was ignored by IR lowering: index/slice lowering
+  always emitted trap blocks where the direct emitter suppresses them.
+  That was the last self-host blocker (`nested_base_name`'s slice trap).
+
+A distinct-string stride bug in the recovered loop (elem_of a distinct
+string is the 16-byte underlying type) is fixed by resolving distincts
+first, as `lower_slice_expr` already did.
+
+**Aggregate ABI** (the M8.13 address-only prototype, retried on the fixed
+allocator): aggregate locals as padded allocas with the address as value,
+word-wise zero init, array indexing with bounds traps, `a[:]`, `len`, whole
+aggregate assignment/init via `Blit`, struct/array literals, by-value
+parameters (ABI words copied into the parameter alloca; a synthetic entry
+parameter plus `param_dsts` carries the destination past the IR verifier),
+small returns through register words (caller temps moved out of the return
+registers before any scratch-using encoding), sret returns through the
+multi-return hidden buffer, and `Blit`/`Mem_Zero` selection as unrolled
+word copies (<=256 bytes). Empty-body specializations whose parameter
+alloca was DCE'd skip the prologue copy instead of writing frame offset 0.
+
+**Pre-existing SSA segfaults fixed along the way:**
+
+- `internal_variadic_procedures`: string `+` lowered to pair arithmetic
+  on {data, len}. It now fails lowering (binary and compound) and falls
+  back to the direct emitter's inline concat (`pair_string_concat_fallback`).
+- `crc32_hw_matches_bitwise`: `__builtin$` stub procedures (cpuid/xgetbv)
+  and simd/matrix procedures no longer lower (their checked bodies are
+  synthetic zeros / address-wise vector ops); they fall back to direct.
+- A hang/OOM in `resolve_moves` surfaced via `aes_hw_vectors`: when a
+  parallel-copy cycle's destination equalled the scratch register
+  (R11/XMM15 were allocatable), cycle-breaking looped forever. R11/XMM15
+  are now reserved from allocation as documented, and cycle-breaking
+  picks a scratch that cannot make the loop spin (panic instead of hang
+  if none exists).
+
+Evidence:
+
+- **Differential**: 32 `src/ir` unit tests pass (interpreter cases plus the
+  pair program corpus under direct/linear/spill, now including
+  `pair_agg_locals`, `pair_agg_params_returns`, `pair_string_concat_fallback`,
+  `pair_phi_else_edge`, `pair_field_ptr_spilled`, `pair_call_pair_spill`),
+  with `ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1` spot-checked on the new
+  aggregate cases. The restored `tools/ssa_fuzz.py` runs 300 random scalar
+  programs (seed 42) with 0 disagreements across direct/linear/spill.
+- **Self-host**: a compiler built with `-backend:ssa` now rebuilds itself
+  (gen2 exit 0, previously `odinc: index out of bounds` at main) and passes
+  the `src/ir` corpus (32/32) when used as `ODINC_BIN`.
+- **Coverage**: bst check under `-backend:ssa`: 58 emitted / 386 fell back
+  (M8.14: 32/412). Self-host odinc build: 470 / 2990 (M8.14: 349/3100),
+  31616 vregs linear.
+- **Instructions** (`perf stat -e instructions:u`, base = 653cf9f):
+  fib30 linear 75.39M -> 75.39M, call_heavy 180.0M -> 180.0M,
+  pressure_straight 177 -> 180, pressure_loop 239.0M -> 310.0M (+30%: the
+  reserved R11/XMM15 cost one register each under extreme pressure; spill
+  and direct are unchanged). Byte-loop string equality has no micro
+  representative here; workloads that hit it previously fell back to direct.
+- **Suites**: full default suite green (659 e2e passed; the load-flaky bst
+  timing gate failed at 231 ms under parallel load, ~130 ms idle). Full e2e
+  under `ODINC_BACKEND=ssa`: 657 passed, 3 failed - only the incremental
+  daemon tests, which are intentionally bypassed under SSA (both former
+  segfault cases pass).
 
 ### M8.14 evidence
 
@@ -774,29 +868,22 @@ existing linear scan.
 
 ## Known gaps / next
 
-1. Aggregates are the largest gap: no aggregate ABI (by-value parameters,
-   sret returns), no blit/mem-zero instruction in selection, no aggregate
-   literals or equality. An address-only prototype (aggregate locals, array
-   indexing, `a[:]`, `len`) is described in the M8.13 section: it works
-   differentially but miscompiles the SSA self-host. The M8.14 audit fixed the
-   undominated spill store that the string-equality shape exposed; retrying
-   the prototype on the fixed allocator is the next step.
-2. String/slice content equality and ordering: string equality was
-   implemented as an IR byte loop and reverted after it exposed a latent
-   linear-scan miscompile in the self-host (see M8.13). The M8.14 audit fixed
-   that hole, but the byte loop still miscompiles the SSA-built compiler under
-   the reference allocator too, so a helper call to the existing eq-bytes
-   helper is the remaining option (see M8.14).
-3. The SSA self-host: the compiler built with `-backend:ssa` still fails to
-   rebuild itself (`odinc: index out of bounds`), and it does so at main too -
-   not an allocation issue. The M8.14 allocator audit is otherwise closed: the
-   verifier now checks true-liveness coverage, boundary dominance and
-   def-at-boundary mapping on every allocation.
-4. More statement/expression lowering: `defer` (with cleanup chains),
-   or-return/or-else, type switches, assert/panic, set/struct literals,
+1. Aggregate coverage is partial: no aggregate equality/content compare, no
+   map/dynamic aggregate values beyond address passing, union payloads and
+   matrix/quaternion arithmetic fall back, and Blit/Mem_Zero unrolling caps
+   at 256 bytes. Simulator/interpreter support for aggregate IR ops
+   (Blit/Mem_Zero, Mem params) is also missing.
+2. String ordering and slice content comparison still fall back; lowering
+   them needs a lexicographic helper call (the runtime's string_cmp shape),
+   not a byte loop with early exit ordering subtleties.
+3. More statement/expression lowering: `defer` (with cleanup chains),
+   or-return/or-else, type switches, assert/panic, set literals,
    append/make/free/new, syscalls, atomics, `raw_data`, `count_*zeros`, `abs`.
-5. Splitting inside loops for values that are loop-carried needs per-range
+4. Splitting inside loops for values that are loop-carried needs per-range
    locations that keep the header location alive across the back edge (a
    restore move at the latch); today such splits are rejected.
+5. Reclaiming R11/XMM15 for allocation would need the scratch-clobber model
+   to cover boundary-move positions, not just MIR parallel groups; the
+   pressure_loop micro pays ~30% for the reservation today.
 6. GVN, LICM or other global passes only behind measurements; the current
    list is deliberately minimal.
