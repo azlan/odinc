@@ -3893,6 +3893,52 @@ main :: proc() -> int {
 	return 42
 }'
 
+# append returns the number of elements appended, not the new length. The
+# fixed-capacity path used to leave the updated length in RAX, so a partially
+# fitting append reported len+appended (core:crypto/noise hit this).
+build_and_run append_return_count 42 'package main
+E :: struct { a: int, b: u8 }
+main :: proc() -> int {
+	g: [dynamic]int
+	defer delete(g)
+	if append(&g, 1) != 1 { return 1 }
+	if append(&g, 2, 3) != 2 { return 2 }
+	src := []int{4, 5, 6}
+	if append(&g, ..src) != 3 { return 3 }
+	empty := []int{}
+	if append(&g, ..empty) != 0 { return 4 }
+	if len(g) != 6 { return 5 }
+
+	f: [dynamic; 4]int
+	three := []int{1, 2, 3}
+	if append(&f, ..three) != 3 { return 6 }
+	four := []int{4, 5, 6, 7}
+	if append(&f, ..four) != 1 { return 7 }
+	if append(&f, 8) != 0 { return 8 }
+	if len(f) != 4 { return 9 }
+	clear(&f)
+	if append(&f, 1, 2) != 2 { return 10 }
+	if append(&f, 3, 4, 5) != 2 { return 11 }
+	if len(f) != 4 { return 12 }
+
+	sd: #soa[dynamic]E
+	defer delete(sd)
+	if append(&sd, E{1, 1}) != 1 { return 13 }
+	if append(&sd, E{2, 2}, E{3, 3}) != 2 { return 14 }
+	se := []E{{4, 4}, {5, 5}}
+	if append(&sd, ..se) != 2 { return 15 }
+	if len(sd) != 5 { return 16 }
+
+	sf: #soa[dynamic; 4]E
+	if append(&sf, ..[]E{{1, 1}, {2, 2}, {3, 3}}) != 3 { return 17 }
+	if append(&sf, ..se) != 1 { return 18 }
+	if append(&sf, E{6, 6}) != 0 { return 19 }
+	if len(sf) != 4 { return 20 }
+	clear(&sf)
+	if append(&sf, E{7, 7}, E{8, 8}) != 2 { return 21 }
+	return 42
+}'
+
 build_and_run spread_append_staging 42 'package main
 import "core:os"
 rss_kb :: proc() -> int {

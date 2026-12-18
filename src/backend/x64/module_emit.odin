@@ -10718,6 +10718,9 @@ emit_append_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) -> int {
 		mov_r64_m64(e, .RAX, .R9, len_off_fx)
 		add_r64_r64(e, .RAX, .R10)
 		mov_m64_r64(e, .R9, len_off_fx, .RAX)
+		// The append expression's value is the number of elements appended
+		// (R10 = min(requested, available)), not the updated length.
+		mov_r64_r64(e, .RAX, .R10)
 		bind_label(p, fixed_done)
 		return err_temp
 	}
