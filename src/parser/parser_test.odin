@@ -1271,3 +1271,34 @@ E :: enum { M = 1, N = 2 }
 	}
 	ast.destroy_file(f)
 }
+
+// A '(' on the line after a type name is a new statement, not a type argument
+// list: `res: [dynamic]Token` followed by `(^Raw)(&res)^ = ...` used to parse
+// the cast as `Token(...)` and fail in sema with "unknown generic type".
+@(test)
+test_parse_type_stops_at_newline_before_paren :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	f := parse_text(&file, `package main
+main :: proc() {
+	res: [dynamic]Token
+	(^Raw)(&res)^ = Raw{}
+}`, &diags)
+	if !testing.expect(t, f != nil) {
+		return
+	}
+	defer ast.destroy_file(f)
+	testing.expect_value(t, len(diags.items), 0)
+	pd := f.procs[0]
+	testing.expect_value(t, len(pd.body), 2)
+	decl_te := pd.body[0].type_expr
+	testing.expect(t, decl_te != nil && decl_te.kind == ast.Type_Expr_Kind.Dynamic)
+	if decl_te != nil && decl_te.elem != nil {
+		testing.expect_value(t, decl_te.elem.kind, ast.Type_Expr_Kind.Named)
+		testing.expect_value(t, decl_te.elem.name, "Token")
+		testing.expect_value(t, len(decl_te.elem.type_args), 0)
+	}
+}

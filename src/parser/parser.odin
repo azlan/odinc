@@ -1675,7 +1675,10 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		}
 		node.pkg = first_name
 		node.name = text_of(file, member_tok)
-		if peek_kind(p) == .LParen {
+		// A '(' only starts a type argument list on the same line: a newline
+		// ends the type, so `x: Token` followed by a parenthesized statement
+		// must not parse as `Token(...)`.
+		if peek_kind(p) == .LParen && peek(p).line == member_tok.line {
 			type_args, ta_ok := parse_type_arg_list(p, file)
 			if !ta_ok {
 				return nil, false
@@ -1685,7 +1688,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		return node, true
 	}
 	node.name = first_name
-	if peek_kind(p) == .LParen {
+	if peek_kind(p) == .LParen && peek(p).line == tok.line {
 		type_args, ta_ok := parse_type_arg_list(p, file)
 		if !ta_ok {
 			return nil, false
