@@ -141,7 +141,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		inner.cond = lower_expr(l, n.b)
 		inner.body = lower_block_stmts(l, n.c)
 		if n.d != nil {
-			if n.d.kind == .If_Stmt {
+			if n.d.kind == .If_Stmt || n.d.kind == .When_Stmt {
 				else_body := make([]^ast.Stmt, 1)
 				else_body[0] = lower_stmt(l, n.d)
 				inner.else_body = else_body

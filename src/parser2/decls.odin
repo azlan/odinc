@@ -181,6 +181,12 @@ parse_if_stmt :: proc(p: ^Parser) -> ^Node {
 			parse_nesting_push(p)
 			else_stmt = parse_if_stmt(p)
 			parse_nesting_pop(p)
+		case .Token_when:
+			// odinc extension: `else when` chains like `else if` (the
+			// production parser accepts it; the official parser does not).
+			parse_nesting_push(p)
+			else_stmt = parse_when_stmt(p)
+			parse_nesting_pop(p)
 		case .Token_OpenBrace:
 			else_stmt = parse_block_stmt(p, false)
 		case .Token_do:
