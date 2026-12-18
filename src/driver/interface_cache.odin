@@ -8,9 +8,10 @@
 // so a change to one package invalidates it and everything that imports it,
 // and nothing else. The package index is part of the key because an interface
 // stores flattened names ("__pkgN$"), which are only meaningful for the same
-// discovery order. Loading and saving are off by default
-// (ODINC_INTERFACE_CACHE=1 enables them in cache-enabled builds); any failure
-// is a miss and the normal check path runs.
+// discovery order. Loading and saving are on by default whenever the disk cache
+// is enabled (ODINC_NO_CACHE unset; ODINC_INTERFACE_CACHE=0 opts out). Only the
+// check driver consumes them: builds need procedure bodies. Any failure is a
+// miss and the normal check path runs.
 //
 // Beside each blob the store keeps a per-package *manifest* (keyed by the
 // resolved package path, not by content) with the file stats, content
@@ -43,10 +44,13 @@ interface_cache_enabled :: proc() -> bool {
 	if cache_disabled() {
 		return false
 	}
-	if v, ok := os.lookup_env("ODINC_INTERFACE_CACHE", context.allocator); ok && v != "" && v != "0" {
-		return true
+	// On by default: the interface path is pure cache with a source retry, and
+	// only `check` consults it. ODINC_INTERFACE_CACHE=0 opts out; any other
+	// non-empty value opts in explicitly.
+	if v, ok := os.lookup_env("ODINC_INTERFACE_CACHE", context.allocator); ok && v != "" {
+		return v != "0"
 	}
-	return false
+	return true
 }
 
 // interface_keys derives one key per loaded package (index 0 is the main

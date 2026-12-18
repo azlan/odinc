@@ -1174,6 +1174,76 @@ The first two are small; the third is the real gate before making it default
 for builds. For `check` alone, enabling by default after (1) and (4) is
 reasonable.
 
+## 20. S11: on by default for `check`
+
+The interface cache is now the default for `odinc check` whenever the disk
+cache is enabled: `ODINC_INTERFACE_CACHE` unset means on, `=0` opts out, any
+other non-empty value opts in. `ODINC_NO_CACHE=1` still disables everything.
+Builds are untouched: `compile_and_link` never consults the store (procedure
+bodies are still required), so the default only changes the check pipeline.
+
+### 20.1 Corpus-wide differential
+
+Method: every official suite of the AGENTS.md passing list (53 directories)
+is merged into one program with `tools/mk_official_test.py`, placed in a
+mirrored tree so `#load` paths resolve, and checked in two configurations with
+separate cache directories, each warmed twice:
+
+- baseline: `ODINC_INTERFACE_CACHE=0`;
+- interface: `ODINC_INTERFACE_CACHE` unset (the shipped default).
+
+Compared: exit code, stdout, stderr (timings stripped) and the
+`ODINC_DUMP_PROGRAM` dump (types by canonical key, signature locals, procs,
+globals). Generated anonymous-type names are normalized before comparison
+because two identical baseline runs differ in them.
+
+Result: **53/53 suites agree**, 0 divergences. 40 suites retry once (the
+generic-specialization matching gap: attempt 1 with interfaces misses a
+specialization, the retry runs from source only), 13 do not. Four suites also
+fail in both modes identically (os, math, odin, encoding/json - unsupported
+features in the merged program, same diagnostics both ways).
+
+### 20.2 Bugs the differential found (all fixed)
+
+- `diag.destroy` freed the item array but left the header: the retry
+  re-appended into the freed list and reported attempt-1 diagnostics against
+  attempt-2. It now resets the list.
+- The check retry still imported interfaces (only pruning was disabled), so a
+  failed interface-assisted check could fail again with no diagnostic
+  (encoding/asn1, nbio). `force_full` now disables the interface import too,
+  and any failed check with interfaces in play retries once from source.
+- Interface proc records stored body locals, not just signature locals.
+- `context.<field>` default replay walked the opaque context handle instead of
+  the runtime context struct; AST defaults were also preferred over interface
+  defaults even when the AST exists. AST defaults now win, and the replay
+  dereferences into the runtime context.
+- Cross-check global state (`parent_statics_registry/list`, enum-info cache)
+  survived into the retry and corrupted it; every full check now resets it.
+- Named aliases of structural types (e.g. a local `V :: #simd[4]E`) were keyed
+  nominally, so the same type could print/identify as `V$nested12` or as the
+  structural SIMD depending on registration order. Only nominal kinds
+  (distinct, enum, struct, union) keep their names as canonical keys now.
+
+### 20.3 Latency
+
+bst check, 16 interleaved rounds, warm cache, shared machine under load
+(absolute numbers inflated, ratio stable):
+
+| configuration | best ms | median ms |
+| --- | ---: | ---: |
+| `ODINC_INTERFACE_CACHE=0` | 468.9 | 740.0 |
+| default (interfaces on) | 213.4 | 380.2 |
+
+~49% off the median, ~55% off the best in this window; the recorded quiet
+measurements were 189/237 off vs 98/148 on (~37-48%).
+
+### 20.4 Limits
+
+Still open: generic calls with bounds the interface never specialized retry
+once (correct, just slower), body-level reach closure is not in the interface
+(dump presence deltas), and `build` does not benefit until an emission cache
+lands. Every one of those degrades to a source check, never to a wrong result.
+
 
 
 
