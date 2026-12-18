@@ -45,18 +45,25 @@ Lower :: struct {
 	helper: parser.Parser,
 
 	// ast node chunk allocators (ownership mirrors the production parser).
+	// Chunk sizes double per chunk up to a cap (like parser2's own node
+	// chunks): small files waste little of the zeroed tail chunk, large
+	// files take few large allocations instead of thousands of small ones.
 	expr_chunks: [dynamic][]ast.Expr,
 	expr_cur:    []ast.Expr,
 	expr_idx:    int,
+	expr_chunk_size: int,
 	stmt_chunks: [dynamic][]ast.Stmt,
 	stmt_cur:    []ast.Stmt,
 	stmt_idx:    int,
+	stmt_chunk_size: int,
 	type_chunks: [dynamic][]ast.Type_Expr,
 	type_cur:    []ast.Type_Expr,
 	type_idx:    int,
+	type_chunk_size: int,
 	call_loc_chunks: [dynamic][]ast.Call_Loc,
 	call_loc_cur:    []ast.Call_Loc,
 	call_loc_idx:    int,
+	call_loc_chunk_size: int,
 
 	// Mirrors of the production parser's pending/current declaration state.
 	private_file:              bool,
@@ -118,7 +125,10 @@ Lower :: struct {
 
 new_expr_node :: #force_inline proc(l: ^Lower) -> ^ast.Expr #no_bounds_check {
 	if l.expr_idx >= len(l.expr_cur) {
-		chunk := make([]ast.Expr, 128)
+		size := l.expr_chunk_size
+		if size == 0 { size = 128 }
+		chunk := make([]ast.Expr, size)
+		l.expr_chunk_size = min(size * 2, 1024)
 		l.expr_cur = chunk
 		l.expr_idx = 0
 		append(&l.expr_chunks, chunk)
@@ -135,7 +145,10 @@ new_expr_node :: #force_inline proc(l: ^Lower) -> ^ast.Expr #no_bounds_check {
 
 new_stmt_node :: #force_inline proc(l: ^Lower) -> ^ast.Stmt #no_bounds_check {
 	if l.stmt_idx >= len(l.stmt_cur) {
-		chunk := make([]ast.Stmt, 64)
+		size := l.stmt_chunk_size
+		if size == 0 { size = 64 }
+		chunk := make([]ast.Stmt, size)
+		l.stmt_chunk_size = min(size * 2, 512)
 		l.stmt_cur = chunk
 		l.stmt_idx = 0
 		append(&l.stmt_chunks, chunk)
@@ -147,7 +160,10 @@ new_stmt_node :: #force_inline proc(l: ^Lower) -> ^ast.Stmt #no_bounds_check {
 
 new_type_node :: #force_inline proc(l: ^Lower) -> ^ast.Type_Expr #no_bounds_check {
 	if l.type_idx >= len(l.type_cur) {
-		chunk := make([]ast.Type_Expr, 128)
+		size := l.type_chunk_size
+		if size == 0 { size = 128 }
+		chunk := make([]ast.Type_Expr, size)
+		l.type_chunk_size = min(size * 2, 1024)
 		l.type_cur = chunk
 		l.type_idx = 0
 		append(&l.type_chunks, chunk)
@@ -159,7 +175,10 @@ new_type_node :: #force_inline proc(l: ^Lower) -> ^ast.Type_Expr #no_bounds_chec
 
 new_call_loc_node :: #force_inline proc(l: ^Lower) -> ^ast.Call_Loc #no_bounds_check {
 	if l.call_loc_idx >= len(l.call_loc_cur) {
-		chunk := make([]ast.Call_Loc, 64)
+		size := l.call_loc_chunk_size
+		if size == 0 { size = 64 }
+		chunk := make([]ast.Call_Loc, size)
+		l.call_loc_chunk_size = min(size * 2, 512)
 		l.call_loc_cur = chunk
 		l.call_loc_idx = 0
 		append(&l.call_loc_chunks, chunk)

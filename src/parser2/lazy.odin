@@ -96,15 +96,19 @@ Lazy_File :: struct {
 	expr_chunks:     [dynamic][]ast.Expr,
 	expr_cur:        []ast.Expr,
 	expr_idx:        int,
+	expr_chunk_size: int,
 	stmt_chunks:     [dynamic][]ast.Stmt,
 	stmt_cur:        []ast.Stmt,
 	stmt_idx:        int,
+	stmt_chunk_size: int,
 	type_chunks:     [dynamic][]ast.Type_Expr,
 	type_cur:        []ast.Type_Expr,
 	type_idx:        int,
+	type_chunk_size: int,
 	call_loc_chunks: [dynamic][]ast.Call_Loc,
 	call_loc_cur:    []ast.Call_Loc,
 	call_loc_idx:    int,
+	call_loc_chunk_size: int,
 }
 
 // lazy_line_index returns the shared line index, building it on first use.
@@ -332,28 +336,36 @@ lazy_fetch :: proc(ctx: rawptr, file: ^ast.File, proc_index: int, id: int, diags
 		l.expr_chunks = lf.expr_chunks
 		l.expr_cur = lf.expr_cur
 		l.expr_idx = lf.expr_idx
+		l.expr_chunk_size = lf.expr_chunk_size
 		l.stmt_chunks = lf.stmt_chunks
 		l.stmt_cur = lf.stmt_cur
 		l.stmt_idx = lf.stmt_idx
+		l.stmt_chunk_size = lf.stmt_chunk_size
 		l.type_chunks = lf.type_chunks
 		l.type_cur = lf.type_cur
 		l.type_idx = lf.type_idx
+		l.type_chunk_size = lf.type_chunk_size
 		l.call_loc_chunks = lf.call_loc_chunks
 		l.call_loc_cur = lf.call_loc_cur
 		l.call_loc_idx = lf.call_loc_idx
+		l.call_loc_chunk_size = lf.call_loc_chunk_size
 		body := lower_block_stmts(&l, lb.node)
 		lf.expr_chunks = l.expr_chunks
 		lf.expr_cur = l.expr_cur
 		lf.expr_idx = l.expr_idx
+		lf.expr_chunk_size = l.expr_chunk_size
 		lf.stmt_chunks = l.stmt_chunks
 		lf.stmt_cur = l.stmt_cur
 		lf.stmt_idx = l.stmt_idx
+		lf.stmt_chunk_size = l.stmt_chunk_size
 		lf.type_chunks = l.type_chunks
 		lf.type_cur = l.type_cur
 		lf.type_idx = l.type_idx
+		lf.type_chunk_size = l.type_chunk_size
 		lf.call_loc_chunks = l.call_loc_chunks
 		lf.call_loc_cur = l.call_loc_cur
 		lf.call_loc_idx = l.call_loc_idx
+		lf.call_loc_chunk_size = l.call_loc_chunk_size
 		if lf.debug {
 			hoisted := len(l.helper.nested_consts) + len(l.helper.nested_structs) + len(l.helper.nested_enums) + len(l.helper.nested_unions) + len(l.helper.nested_distincts) + len(l.helper.nested_bit_sets) + len(l.helper.nested_simd_types) + len(l.helper.nested_procs) + len(l.helper.nested_groups)
 			if hoisted != 0 {
