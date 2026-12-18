@@ -15708,6 +15708,12 @@ fill_zero_value_expr :: proc(c: ^Checker, out: ^checked.Expr, tid: types.ID) {
 			out.args[i] = child
 			fill_zero_value_expr(c, child, info.elem)
 		}
+	case .Soa:
+		// A #soa value is an aggregate (column pointers plus footer), not a
+		// scalar: an Int_Literal zero would be copied as a pointer by the
+		// backend. The empty array literal zeroes the whole header and, for a
+		// dynamic array, its length.
+		out.kind = .Array_Literal
 	case .Struct:
 		data := types.struct_data(tt, base_tid)
 		out.kind = .Struct_Literal

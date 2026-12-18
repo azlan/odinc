@@ -7907,6 +7907,21 @@ main :: proc() -> int {
 	return 42
 }'
 
+# An untyped zero literal for a #soa type is an aggregate zero, not a scalar:
+# it must zero the column pointers and the footer, never be copied as a pointer.
+build_and_run soa_zero_value_literal 42 'package main
+E :: struct { a: int }
+f :: proc() -> (array: #soa[dynamic]E, err: int) {
+	return {}, 1
+}
+main :: proc() -> int {
+	a, err := f()
+	if len(a) != 0 || err != 1 { return 1 }
+	x: #soa[dynamic]E = {}
+	if len(x) != 0 { return 2 }
+	return 42
+}'
+
 # Designated #soa literals: a range key fills every slot it covers, gaps stay
 # zero, and a #soa fixed literal keeps its declared length.
 build_and_run soa_fixed_keyed_literal 42 'package main
