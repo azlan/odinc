@@ -2949,6 +2949,14 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 		if mangled, ok := symbol_lookup_cached(ctx, pkg_index, e.name); ok {
 			e.name = mangled
 		}
+		if e.type_expr != nil { rewrite_type(ctx, pkg_index, e.type_expr, loc) }
+		return
+
+	case .Int_Literal, .Float_Literal, .Char_Literal, .Bool_Literal, .Nil_Literal,
+	     .String_Literal, .Imaginary_Literal, .Implicit_Selector,
+	     .Caller_Location, .Uninitialized:
+		if e.type_expr != nil { rewrite_type(ctx, pkg_index, e.type_expr, loc) }
+		return
 
 	case .Field:
 		if e.left != nil && e.left.kind == .Ident {
@@ -2984,6 +2992,9 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 				append_fast(&ctx.missing_member_positions, e.pos)
 			}
 		}
+		if e.left != nil { rewrite_expr(ctx, pkg_index, e.left, loc) }
+		if e.type_expr != nil { rewrite_type(ctx, pkg_index, e.type_expr, loc) }
+		return
 
 	case .Call, .Struct_Literal:
 		if e.pkg != "" {
@@ -3086,6 +3097,14 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 				te.name = mangled
 			}
 		}
+		for ta in te.type_args {
+			rewrite_type(ctx, pkg_index, ta, loc)
+		}
+		return
+	}
+	if te.kind == .Pointer || te.kind == .Slice || te.kind == .Multi_Pointer {
+		if te.elem != nil { rewrite_type(ctx, pkg_index, te.elem, loc) }
+		return
 	}
 
 	if te.elem != nil {
