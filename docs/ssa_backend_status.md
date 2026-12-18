@@ -379,10 +379,35 @@ keyword in `src/lexer` compare as an identifier), and the production parser no
 longer reads a `(` on the next line as a type argument list (`x: Token`
 followed by a parenthesized statement used to parse as `Token(...)`).
 
-Remaining, pre-existing on main and not from this round: `pair_bitset128`
-under SSA (exit 11 vs 15), a variadic-call segfault under SSA
-(`internal_variadic_procedures`), the incremental-daemon tests under SSA (the
-daemon is intentionally bypassed), and the load-flaky bst timing gate.
+Remaining, pre-existing on main and not from this round: a variadic-call
+segfault under SSA (`internal_variadic_procedures`), the incremental-daemon
+tests under SSA (the daemon is intentionally bypassed), and the load-flaky bst
+timing gate. `pair_bitset128` was re-checked at this HEAD: direct, linear and
+spill all exit 15, so the earlier exit 11 vs 15 observation is not
+reproducible (see M8.12).
+
+### M8.12 evidence
+
+- `pair_bitset128` is green: direct, `-ssa-regalloc:linear` and
+  `-ssa-regalloc:spill` all exit 15, with and without
+  `ODINC_SSA_VERIFY=1`, and also when the compiler is itself an SSA build.
+  The M8.11 note's exit 11 vs 15 was not reproduced.
+- Ordered comparisons of 2-word values were broken, though: `sel_pair_icmp`
+  only mapped the signed predicate spellings (Lt/Le/Gt/Ge), while bit_set
+  ordering lowers to Ult/Ugt. An unmapped predicate stayed at its zero value
+  Eq, so the legalized compare degenerated to "high words equal" and
+  e.g. `{70} < {70}` was true. Fixed in `src/backend/x64/ssa_select.odin`;
+  `pair_bitset_cmp` is the new differential case. Verified against true
+  lexicographic results over 50 value pairs x 4 predicate prefixes x both
+  allocators, plus 40 random pair-op programs agreeing with the direct
+  emitter.
+- The IR verifier rejected bit_set pair `+`/`-` (Bit_Set is not an
+  `is_integer` kind), so `ODINC_IR_VERIFY=1` silently disabled SSA emission
+  for `pair_bitset128`; the pair forms are accepted now.
+- Direct-emitter issues found while fuzzing, unchanged here: ordered pair
+  compares are wrong for some values ({64} < {63} is true, and `<=`/`>=` can
+  both hold when the high words differ), and bit_set ordering compares words
+  lexicographically where the reference compiler implements subset ordering.
 
 ### M8.9 evidence
 
