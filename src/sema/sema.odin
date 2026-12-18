@@ -32785,6 +32785,52 @@ name_has_prefix :: #force_inline proc(name, prefix: string) -> bool {
 	return len(prefix) > 0 && len(name) >= len(prefix) && name[:len(prefix)] == prefix
 }
 
+// resolve_export_expr evaluates one deferred `@(export=EXPR)` value against the
+// constant environment and updates the declaration's export state. A value
+// that is not a boolean is rejected like the oracle; an unevaluable one leaves
+// the declaration unexported (the evaluator reports the underlying error).
+@(private)
+resolve_export_expr :: proc(env: ^Const_Env, expr: ^ast.Expr, is_export: ^bool, export_name: ^string, has_link_name: bool) -> bool {
+	if expr == nil {
+		return true
+	}
+	saved_diags := len(env.diags.items)
+	cv, ok := const_eval_expr(env, expr, false)
+	if ok && cv.type == types.BOOL {
+		is_export^ = cv.bool_value
+	} else {
+		// The evaluator reports undeclared names and non-constant operands
+		// itself; a non-boolean value (or a silent failure) gets the
+		// attribute's own message.
+		if ok || len(env.diags.items) == saved_diags {
+			diag.add(env.diags, expr.pos, "Expected either a boolean or no parameter for 'export'")
+		}
+		is_export^ = false
+	}
+	if !is_export^ && !has_link_name {
+		export_name^ = ""
+	}
+	return ok && cv.type == types.BOOL
+}
+
+// resolve_export_exprs folds the non-literal `@(export=EXPR)` values of every
+// procedure and global declaration before reachability is computed.
+@(private)
+resolve_export_exprs :: proc(file: ^ast.File, env: ^Const_Env) -> bool {
+	ok := true
+	for &pd in file.procs {
+		if !resolve_export_expr(env, pd.export_expr, &pd.is_export, &pd.export_name, pd.foreign_link_name != "") {
+			ok = false
+		}
+	}
+	for &gd in file.globals {
+		if !resolve_export_expr(env, gd.export_expr, &gd.is_export, &gd.export_name, gd.foreign_link_name != "") {
+			ok = false
+		}
+	}
+	return ok
+}
+
 // check_export_link_names validates the `@(export)` / `@(link_name)` rules on
 // every non-template, file-scope procedure declaration, reachable or not: the
 // official checker collects link names while checking and validates them once
@@ -32836,6 +32882,113 @@ check_export_link_names :: proc(file: ^ast.File, is_template: []bool, diags: ^di
 		} else {
 			seen[apd.export_name] = call_base_name(apd.name)
 		}
+	}
+	// Variables follow the same link-name table. The oracle allows a data link
+	// name to be reused when the types agree; odinc rejects any duplicate
+	// because a second definition of one ELF symbol is a link error.
+	for &gd in file.globals {
+		if gd.is_export {
+			if call_base_name(gd.name) == "_" {
+				diag.add(diags, gd.name_pos, "An @(export) variable must not use a blank identifier as its name")
+				ok = false
+			}
+			if gd.is_thread_local {
+				diag.add(diags, gd.name_pos, "An exported variable cannot be thread local")
+				ok = false
+			}
+			if gd.is_const {
+				diag.add(diags, gd.name_pos, "Unknown attribute element name 'export'")
+				ok = false
+			}
+		}
+		if gd.export_name == "" || gd.is_foreign {
+			continue
+		}
+		if gd.export_name == "main" && !name_has_prefix(gd.name, runtime_prefix) {
+			diag.add(diags, gd.name_pos, "The link name 'main' is reserved for internal use")
+			ok = false
+			continue
+		}
+		if first, exists := seen[gd.export_name]; exists {
+			diag.add(diags, gd.name_pos, "Non-unique linking name for variable '%s'\n\tother at '%s'", gd.export_name, first)
+			ok = false
+		} else {
+			seen[gd.export_name] = call_base_name(gd.name)
+		}
+	}
+	return ok
+}
+
+// proc_signatures_similar reports whether two checked procedures have the same
+// shape for link-name clash purposes: parameter and result counts and
+// structurally equal parameter/result types.
+@(private)
+proc_signatures_similar :: proc(tt: ^types.Table, a, b: ^checked.Procedure) -> bool {
+	if a.param_count != b.param_count || len(a.returns) != len(b.returns) || a.is_variadic != b.is_variadic || a.has_context != b.has_context {
+		return false
+	}
+	for i in 0 ..< a.param_count {
+		if !types.type_equal_by_key(tt, a.locals[i].type, tt, b.locals[i].type) {
+			return false
+		}
+	}
+	for i in 0 ..< len(a.returns) {
+		if !types.type_equal_by_key(tt, a.returns[i].type, tt, b.returns[i].type) {
+			return false
+		}
+	}
+	return true
+}
+
+// check_export_foreign_clashes diagnoses an exported procedure and a foreign
+// declaration sharing one link name with different signatures. The oracle
+// allows the pair when the signatures agree (the export interposes the foreign
+// symbol) and errors when they do not; without this the mismatch is only found
+// by the linker for duplicate definitions, or never.
+@(private)
+check_export_foreign_clashes :: proc(file: ^ast.File, program: ^checked.Program, diags: ^diag.List) -> bool {
+	ok := true
+	foreign_by_name: map[string]int
+	defer delete(foreign_by_name)
+	for &fp, fi in program.procs {
+		if !fp.is_foreign {
+			continue
+		}
+		fname := fp.foreign_link_name
+		if fname == "" {
+			fname = fp.name
+		}
+		if fname == "" {
+			continue
+		}
+		if _, exists := foreign_by_name[fname]; !exists {
+			foreign_by_name[fname] = fi
+		}
+	}
+	if len(foreign_by_name) == 0 {
+		return true
+	}
+	tt := &program.types
+	for &ep, _ in program.procs {
+		if !ep.is_export || ep.export_name == "" {
+			continue
+		}
+		fi, exists := foreign_by_name[ep.export_name]
+		if !exists {
+			continue
+		}
+		if proc_signatures_similar(tt, &ep, &program.procs[fi]) {
+			continue
+		}
+		pos := 0
+		for &apd in file.procs {
+			if apd.name == ep.name {
+				pos = apd.name_pos
+				break
+			}
+		}
+		diag.add(diags, pos, "Redeclaration of foreign procedure '%s' with different type signatures", ep.export_name)
+		ok = false
 	}
 	return ok
 }
@@ -34498,6 +34651,9 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 	}
 	sp("templates", &t_sp, show_timings)
+	if !resolve_export_exprs(file, &const_env) {
+		valid = false
+	}
 	if !check_export_link_names(file, is_template, diags) {
 		valid = false
 	}
@@ -34525,6 +34681,33 @@ types.add_alias(&program.types, cd.name, tid)
 				ast_needed[i] = true
 			}
 		}
+		// A foreign declaration sharing a link name with an exported procedure
+		// is checked even when nothing calls it, so the clash (if the
+		// signatures disagree) is diagnosed here instead of by the linker.
+		export_names: map[string]bool
+		has_export := false
+		for &apd_e, i_e in file.procs {
+			if is_template[i_e] || apd_e.parent_proc_name != "" || !apd_e.is_export || apd_e.export_name == "" {
+				continue
+			}
+			export_names[apd_e.export_name] = true
+			has_export = true
+		}
+		if has_export {
+			for &apd_f, i_f in file.procs {
+				if ast_needed[i_f] || !apd_f.is_foreign || is_template[i_f] {
+					continue
+				}
+				ln_f := apd_f.foreign_link_name
+				if ln_f == "" {
+					ln_f = apd_f.name
+				}
+				if export_names[ln_f] {
+					ast_needed[i_f] = true
+				}
+			}
+		}
+		delete(export_names)
 	} else {
 		// No pruning: every procedure is checked, so every deferred body
 		// must be materialized exactly like an eager parse would.
@@ -34851,6 +35034,8 @@ types.add_alias(&program.types, cd.name, tid)
 				is_thread_local = rec_g.is_thread_local,
 				is_foreign = rec_g.is_foreign,
 				foreign_link_name = strings.clone(rec_g.foreign_link_name),
+				is_export = rec_g.is_export,
+				export_name = strings.clone(rec_g.export_name),
 				pos = gd.pos,
 			}
 			if rec_g.string_bytes != nil {
@@ -34916,6 +35101,8 @@ types.add_alias(&program.types, cd.name, tid)
 			is_thread_local = gd.is_thread_local,
 			is_foreign = eff_foreign,
 			foreign_link_name = gd.foreign_link_name,
+			is_export = gd.is_export,
+			export_name = gd.export_name,
 			pos = gd.pos,
 		})
 		register_global_index(&program, gd.name, glob_idx_top)
@@ -36187,6 +36374,9 @@ types.add_alias(&program.types, cd.name, tid)
 	delete(c.inst_key)
 	if tmp_c.template_index != nil { delete(tmp_c.template_index) }
 	if tmp_c.template_by_base != nil { delete(tmp_c.template_by_base) }
+	if !check_export_foreign_clashes(file, &program, diags) {
+		valid = false
+	}
 	if !valid {
 		checked.destroy_program(&program)
 		return {}, false

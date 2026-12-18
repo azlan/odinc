@@ -19322,6 +19322,13 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 		expanded = make([]bool, len(program.procs))
 		defer delete(expanded)
 	}
+	// Exported globals are roots: they are laid out and get a data symbol even
+	// when no Odin code references them.
+	for &g, i in program.globals {
+		if g.is_export && !g.is_foreign {
+			mark_reachable_global(program, reach_g, &work_g, i)
+		}
+	}
 	for &p, i in program.procs {
 		if p.name == "main" || p.is_init || p.is_fini || p.is_export {
 			mark_reachable_proc(program, reach, &work, i)
@@ -20162,6 +20169,24 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 		})
 	}
 	symbols := symbols_buf[:]
+	// @(export) globals publish a data symbol at their .data offset.
+	for &gd_sym, i_sym in m.program.globals {
+		if !gd_sym.is_export || gd_sym.export_name == "" || gd_sym.is_foreign {
+			continue
+		}
+		if !m.reachable_globals[i_sym] || m.global_offsets[i_sym] < 0 {
+			continue
+		}
+		append(&symbols_buf, elf.Symbol{
+			name = gd_sym.export_name,
+			section = .Data,
+			value = u64(m.global_offsets[i_sym]),
+			size = u64(types.size_of(&m.program.types, gd_sym.type)),
+			binding = .Global,
+			sym_type = .Object,
+		})
+	}
+	symbols = symbols_buf[:]
 
 	return Emitted_Module{
 		text = text,

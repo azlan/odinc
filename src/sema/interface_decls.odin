@@ -216,6 +216,8 @@ interface_decls_capture :: proc(program: ^checked.Program, pkg: int, keep: []boo
 		gi.is_thread_local = g.is_thread_local
 		gi.is_foreign = g.is_foreign
 		gi.foreign_link_name = g.foreign_link_name
+		gi.is_export = g.is_export
+		gi.export_name = g.export_name
 		if v, ok := program.const_values[g.name]; ok {
 			gi.has_const_value = true
 			gi.const_value = v

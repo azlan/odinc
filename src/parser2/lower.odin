@@ -266,6 +266,9 @@ Lower :: struct {
 	pending_is_init:           bool,
 	pending_is_fini:           bool,
 	pending_is_export:         bool,
+	// `@(export=EXPR)` value node, lowered where the declaration is consumed
+	// (so an excluded `when` branch never lowers it).
+	pending_export_node:       ^Node,
 	pending_is_static:         bool,
 	pending_is_thread_local:   bool,
 	pending_is_builtin:        bool,
@@ -849,21 +852,22 @@ process_attributes :: proc(l: ^Lower, attrs: []^Node) {
 			value := elem.b
 			switch name {
 			case "export":
-				// Bare `@(export)` is handled above; a value must be a boolean
-				// literal. Constant expressions are not evaluated here (the
-				// official checker evaluates them), see docs.
+				// Bare `@(export)` is handled above; a literal boolean is
+				// resolved here, any other value is a constant expression the
+				// checker evaluates (the official checker does the same).
 				if value != nil {
 					if value.kind == .Basic_Lit || value.kind == .Ident {
 						if value.text == "true" {
 							l.pending_is_export = true
+							l.pending_export_node = nil
 							continue
 						} else if value.text == "false" {
 							l.pending_is_export = false
+							l.pending_export_node = nil
 							continue
 						}
 					}
-					diag.add(l.diags, int(value.begin), "Expected either a boolean or no parameter for 'export'")
-					l.failed = true
+					l.pending_export_node = value
 				}
 			case "private":
 				raw := ""
@@ -950,6 +954,7 @@ reset_pending :: proc(l: ^Lower) {
 	l.pending_is_init = false
 	l.pending_is_fini = false
 	l.pending_is_export = false
+	l.pending_export_node = nil
 	l.pending_is_static = false
 	l.pending_is_thread_local = false
 	l.pending_is_builtin = false
@@ -1259,6 +1264,9 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 	is_const := !n.is_mutable && n.a != nil && len(n.list2) > 0
 	privacy := privacy_value(l)
 	tls := l.pending_is_thread_local
+	decl_export := l.pending_is_export
+	decl_export_node := l.pending_export_node
+	decl_link_name := l.pending_link_name
 	for name_node, i in n.list {
 		if !emit {
 			// Bookkeeping only: constants can feed later `when` conditions.
@@ -1276,6 +1284,21 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 			privacy = privacy,
 			is_const = is_const,
 			is_thread_local = tls,
+			is_export = decl_export,
+		}
+		if decl_export_node != nil {
+			// Each name gets its own lowered copy (a shared node would be
+			// destroyed twice with the AST).
+			gd.export_expr = lower_expr_heaproot(l, decl_export_node)
+			gd.is_export = true
+		}
+		if decl_link_name != "" {
+			gd.foreign_link_name = decl_link_name
+		}
+		if gd.is_export {
+			gd.export_name = decl_link_name if decl_link_name != "" else name_node.text
+		} else if decl_link_name != "" {
+			gd.export_name = decl_link_name
 		}
 		if is_const && i < len(n.list2) {
 			gd.expr = lower_expr_heaproot(l, n.list2[i])

@@ -151,6 +151,8 @@ Interface_Global :: struct {
 	is_thread_local:   bool,
 	is_foreign:        bool,
 	foreign_link_name: string,
+	is_export:         bool,
+	export_name:       string,
 	// The constant value of the initializer when the normal pass recorded one
 	// (const_env.global_consts), so constant folding of other declarations
 	// sees the same value.
@@ -623,6 +625,8 @@ interface_decls_write :: proc(w: ^[dynamic]u8, t: ^Table, d: ^Interface_Decls, m
 		ew_bool(&section, g.is_thread_local)
 		ew_bool(&section, g.is_foreign)
 		ew_string(&section, g.foreign_link_name)
+		ew_bool(&section, g.is_export)
+		ew_string(&section, g.export_name)
 		ew_bool(&section, g.has_const_value)
 		if g.has_const_value {
 			iw_const_value(&section, t, g.const_value, memo)
@@ -741,6 +745,8 @@ interface_decls_read :: proc(ii: ^Interface_Import, r: ^Export_Reader, length: i
 		g.is_thread_local = er_bool(sr)
 		g.is_foreign = er_bool(sr)
 		g.foreign_link_name = er_string(sr)
+		g.is_export = er_bool(sr)
+		g.export_name = er_string(sr)
 		g.has_const_value = er_bool(sr)
 		if g.has_const_value {
 			g.const_value = ir_const_value(ii, sr)

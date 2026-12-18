@@ -251,6 +251,10 @@ Global :: struct {
 	is_thread_local: bool,
 	is_foreign: bool,
 	foreign_link_name: string,
+	// `@(export)`: the global is a linker root and its data symbol is
+	// published as export_name.
+	is_export: bool,
+	export_name: string,
 	pos: int,
 }
 

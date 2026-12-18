@@ -169,6 +169,8 @@ global_state_fp :: proc(program: ^checked.Program) -> x64.Proc_Hash {
 		mix(&a, &b, 1 if g.is_thread_local else 0)
 		mix(&a, &b, 1 if g.is_foreign else 0)
 		mix_str(&a, &b, g.foreign_link_name)
+		mix(&a, &b, 1 if g.is_export else 0)
+		mix_str(&a, &b, g.export_name)
 		mix(&a, &b, u64(g.pos))
 	}
 	return x64.Proc_Hash{a = a, b = b}

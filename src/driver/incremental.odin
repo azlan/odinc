@@ -321,6 +321,7 @@ hash_proc_skeleton :: proc(fp: ^packages.Fingerprint, p: ast.Proc) {
 	hash_bool(fp, p.is_fini)
 	hash_bool(fp, p.is_export)
 	hash_str(fp, p.export_name)
+	hash_expr_opt(fp, p.export_expr)
 	hash_bool(fp, p.optional_ok)
 	hash_bool(fp, p.contextless)
 	hash_bool(fp, p.c_conv)
@@ -405,6 +406,9 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 		hash_u64(&fp, u64(g.privacy))
 		hash_type_expr_opt(&fp, g.type_expr)
 		hash_expr_opt(&fp, g.expr)
+		hash_bool(&fp, g.is_export)
+		hash_str(&fp, g.export_name)
+		hash_expr_opt(&fp, g.export_expr)
 	}
 	hash_int(&fp, counts.structs)
 	for i in 0 ..< counts.structs {

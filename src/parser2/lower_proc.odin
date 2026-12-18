@@ -43,7 +43,11 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		pd.is_init = l.pending_is_init
 		pd.is_fini = l.pending_is_fini
 		pd.is_export = l.pending_is_export
-		if l.pending_is_export {
+		if l.pending_export_node != nil {
+			pd.export_expr = lower_expr_heaproot(l, l.pending_export_node)
+			pd.is_export = true
+		}
+		if pd.is_export {
 			pd.export_name = decl_link_name if decl_link_name != "" else name
 		} else if decl_link_name != "" {
 			// `@(link_name)` without `@(export)`: the external symbol is named
@@ -57,6 +61,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		l.pending_is_init = false
 		l.pending_is_fini = false
 		l.pending_is_export = false
+		l.pending_export_node = nil
 		l.pending_deferred_kind = .None
 		l.pending_deferred_name = ""
 	}

@@ -248,6 +248,14 @@ Global_Decl :: struct {
 	is_foreign: bool,
 	foreign_link_name: string,
 	foreign_lib_alias: string,
+	// `@(export)`: the variable is a linker root and its symbol is published
+	// unmangled (export_name).
+	is_export: bool,
+	// External symbol of an exported (or `@(link_name)`-renamed) variable.
+	export_name: string,
+	// `@(export=EXPR)`: the attribute value when it is not a literal boolean.
+	// Resolved by the checker against the constant environment.
+	export_expr: ^Expr,
 	name_pos: int,
 	type_expr: ^Type_Expr,
 	expr: ^Expr,
@@ -397,6 +405,9 @@ Proc :: struct {
 	// the link name when one was given, else the unmangled declaration name.
 	// Filled before the package prefix is added to `name`.
 	export_name: string,
+	// `@(export=EXPR)`: the attribute value when it is not a literal boolean.
+	// Resolved by the checker against the constant environment.
+	export_expr: ^Expr,
 	optional_ok: bool,
 	contextless: bool,
 	c_conv: bool,
@@ -559,6 +570,7 @@ destroy_file :: proc(f: ^File) {
 	}
 	for &gd in f.globals {
 		destroy_expr(gd.expr)
+		destroy_expr(gd.export_expr)
 	}
 	for &ed in f.enums {
 		for &ef in ed.fields {
@@ -589,6 +601,7 @@ destroy_file :: proc(f: ^File) {
 		delete(pd.returns)
 		delete(pd.body)
 		delete(pd.poly_names)
+		destroy_expr(pd.export_expr)
 	}
 	delete(f.procs)
 	delete(f.consts)
