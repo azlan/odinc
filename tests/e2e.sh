@@ -5215,7 +5215,6 @@ main :: proc() -> int {
 	return 42
 }'
 
-expect_reject keyed_array_duplicate_symbolic "duplicate field index 1" 'package main
 expect_reject keyed_array_duplicate_symbolic "Duplicate field index 1" 'package main
 K :: 1
 main :: proc() {
