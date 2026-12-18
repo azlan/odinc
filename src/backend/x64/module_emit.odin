@@ -19252,7 +19252,7 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 		defer delete(expanded)
 	}
 	for &p, i in program.procs {
-		if p.name == "main" || p.is_init || p.is_fini {
+		if p.name == "main" || p.is_init || p.is_fini || p.is_export {
 			mark_reachable_proc(program, reach, &work, i)
 		}
 		if !p.is_foreign && !p.has_context && p.param_count == 0 && len(p.returns) == 1 && name_ends_with(p.name, "default_context") {
@@ -20063,15 +20063,34 @@ finish_module :: proc(m: ^Module_Builder, offsets: []int, cache: ^Emit_Cache = n
 	relocs := make([]elf.Relocation, len(m.relocations))
 	copy(relocs, m.relocations[:])
 
-	symbols := make([]elf.Symbol, 1)
-	symbols[0] = elf.Symbol{
+	symbols_buf: [dynamic]elf.Symbol
+	append(&symbols_buf, elf.Symbol{
 		name = "main",
 		section = .Text,
 		value = 0,
 		size = 0,
 		binding = .Global,
 		sym_type = .Func,
+	})
+	// @(export) procedures publish their external symbol at their code offset
+	// so foreign objects (C callbacks) can resolve calls back into Odin code.
+	for &pd_sym, i_sym in m.program.procs {
+		if !pd_sym.is_export || pd_sym.export_name == "" || !m.reachable[i_sym] {
+			continue
+		}
+		if offsets[i_sym] <= 0 {
+			continue
+		}
+		append(&symbols_buf, elf.Symbol{
+			name = pd_sym.export_name,
+			section = .Text,
+			value = u64(offsets[i_sym]),
+			size = 0,
+			binding = .Global,
+			sym_type = .Func,
+		})
 	}
+	symbols := symbols_buf[:]
 
 	return Emitted_Module{
 		text = text,
