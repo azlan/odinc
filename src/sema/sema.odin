@@ -599,7 +599,7 @@ init_enum_member_maps :: proc(env: ^Const_Env) {
 }
 
 @(private)
-base_name_after_last_dollar :: #force_inline proc(name: string) -> string {
+base_name_after_last_dollar :: #force_inline proc(name: string) -> string #no_bounds_check {
 	for ci := len(name) - 1; ci >= 0; ci -= 1 {
 		if name[ci] == '$' {
 			return name[ci + 1:]
@@ -614,7 +614,7 @@ base_name_after_last_dollar :: #force_inline proc(name: string) -> string {
 // must never be stripped - every file-private declaration in file N would
 // alias to the same key.
 @(private)
-const_lookup_suffix :: #force_inline proc(name: string) -> (string, bool) {
+const_lookup_suffix :: #force_inline proc(name: string) -> (string, bool) #no_bounds_check {
 	for ci := len(name) - 1; ci >= 0; ci -= 1 {
 		if name[ci] != '$' {
 			continue
@@ -638,7 +638,7 @@ const_lookup_suffix :: #force_inline proc(name: string) -> (string, bool) {
 }
 
 @(private)
-mangled_orig_name :: #force_inline proc(name: string) -> string {
+mangled_orig_name :: #force_inline proc(name: string) -> string #no_bounds_check {
 	for ci in 0 ..< len(name) {
 		if name[ci] == '$' {
 			rest_mo := name[ci + 1:]
