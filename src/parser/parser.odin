@@ -4770,6 +4770,31 @@ rewrite_expr_ref_name :: proc(e: ^ast.Expr, from_name, to_name: string) {
 	     .Caller_Location, .Uninitialized:
 		if e.type_expr != nil { rewrite_type_ref_name(e.type_expr, from_name, to_name) }
 		return
+	case .Unary, .Address_Of, .Deref, .Or_Return, .Or_Break, .Or_Continue, .Spread, .Field:
+		if e.left != nil { rewrite_expr_ref_name(e.left, from_name, to_name) }
+		if e.type_expr != nil { rewrite_type_ref_name(e.type_expr, from_name, to_name) }
+		return
+	case .Cast, .Type_Assert:
+		if e.left != nil { rewrite_expr_ref_name(e.left, from_name, to_name) }
+		if e.type_expr != nil { rewrite_type_ref_name(e.type_expr, from_name, to_name) }
+		return
+	case .Binary, .Or_Else, .Range_Expr:
+		if e.left != nil { rewrite_expr_ref_name(e.left, from_name, to_name) }
+		if e.right != nil { rewrite_expr_ref_name(e.right, from_name, to_name) }
+		if e.type_expr != nil { rewrite_type_ref_name(e.type_expr, from_name, to_name) }
+		return
+	case .Ternary:
+		if e.left != nil { rewrite_expr_ref_name(e.left, from_name, to_name) }
+		if e.right != nil { rewrite_expr_ref_name(e.right, from_name, to_name) }
+		if e.low != nil { rewrite_expr_ref_name(e.low, from_name, to_name) }
+		if e.type_expr != nil { rewrite_type_ref_name(e.type_expr, from_name, to_name) }
+		return
+	case .Slice_Expr:
+		if e.left != nil { rewrite_expr_ref_name(e.left, from_name, to_name) }
+		if e.low != nil { rewrite_expr_ref_name(e.low, from_name, to_name) }
+		if e.high != nil { rewrite_expr_ref_name(e.high, from_name, to_name) }
+		if e.type_expr != nil { rewrite_type_ref_name(e.type_expr, from_name, to_name) }
+		return
 	}
 	if (e.kind == .Call || e.kind == .Struct_Literal) && len(e.name) == len(from_name) && e.name == from_name {
 		e.name = to_name
