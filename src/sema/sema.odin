@@ -13277,6 +13277,25 @@ register_static_local :: proc(c: ^Checker, index: int, local_name: string, type:
 	return gi
 }
 
+// const_eval_aggregate_into may append backing globals for slice literals,
+// reallocating program.globals while the caller would otherwise hold a pointer
+// into it (e.g. &program.globals[gi].inits). Evaluate into a local list and
+// merge it into the re-read global afterwards.
+@(private)
+eval_aggregate_into_global :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types.ID, dst: []u8, base: int, program: ^checked.Program, gi: int) -> bool {
+	local: [dynamic]checked.Global_Init
+	if !const_eval_aggregate_into(env, e, expected, dst, base, &local) {
+		for &it in local {
+			if it.bytes != nil { delete(it.bytes) }
+		}
+		delete(local)
+		return false
+	}
+	append(&program.globals[gi].inits, ..local[:])
+	delete(local)
+	return true
+}
+
 // Evaluate a compile-time initializer into a static local's global storage.
 // Returns false when the expression is not a constant (caller falls back to
 // assigning the checked initializer on each entry).
@@ -13323,7 +13342,7 @@ static_global_init_from_expr :: proc(c: ^Checker, gi: int, expr: ^ast.Expr, type
 	case .Struct, .Array, .Union, .Simd, .Bit_Set, .Soa:
 		size := types.size_of(tt, type)
 		buf := make([]u8, size)
-		if !const_eval_aggregate_into(c.const_env, expr, type, buf, 0, &c.program.globals[gi].inits) {
+		if !eval_aggregate_into_global(c.const_env, expr, type, buf, 0, c.program, gi) {
 			delete(buf)
 			return false
 		}
@@ -30593,7 +30612,8 @@ types.add_alias(&program.types, cd.name, tid)
 			src_type, src_ok := infer_global_type(&const_env, gd.expr.args[1])
 			if tt_ok && src_ok && types.size_of(&program.types, tt_target) == types.size_of(&program.types, src_type) && tt_target == g.type {
 				buf := make([]u8, types.size_of(&program.types, g.type))
-				if const_eval_aggregate_into(&const_env, gd.expr.args[1], src_type, buf, 0, &g.inits) {
+				if eval_aggregate_into_global(&const_env, gd.expr.args[1], src_type, buf, 0, &program, i) {
+					g = &program.globals[i]
 					g.aggregate_bytes = buf
 					continue
 				}
@@ -30619,7 +30639,7 @@ types.add_alias(&program.types, cd.name, tid)
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)
-			if !const_eval_aggregate_into(&const_env, gd.expr, g.type, buf, 0, &g.inits) {
+			if !eval_aggregate_into_global(&const_env, gd.expr, g.type, buf, 0, &program, i) {
 				if len(diags.items) == nd_agg {
 					if expr_has_proc_call(gd.expr, &program) {
 						diag.add(diags, gd.pos, "procedure calls are not allowed in constant expressions")
@@ -30631,6 +30651,9 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
+			// Evaluating the initializer may have appended backing globals,
+			// reallocating program.globals: refresh before writing through g.
+			g = &program.globals[i]
 			g.aggregate_bytes = buf
 			continue
 
@@ -30675,7 +30698,7 @@ types.add_alias(&program.types, cd.name, tid)
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)
 			nd_agg := len(diags.items)
-			if !const_eval_aggregate_into(&const_env, gd.expr, g.type, buf, 0, &g.inits) {
+			if !eval_aggregate_into_global(&const_env, gd.expr, g.type, buf, 0, &program, i) {
 				if len(diags.items) == nd_agg {
 					if expr_has_proc_call(gd.expr, &program) {
 						diag.add(diags, gd.pos, "procedure calls are not allowed in constant expressions")
@@ -30687,6 +30710,7 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
+			g = &program.globals[i]
 			g.aggregate_bytes = buf
 			continue
 
@@ -30902,6 +30926,8 @@ types.add_alias(&program.types, cd.name, tid)
 			global_type = declared
 		}
 
+		// const_eval_expr may also have appended backing globals.
+		g = &program.globals[i]
 		if types.is_enum(&program.types, global_type) || types.is_distinct(&program.types, global_type) || types.kind_of(&program.types, global_type) == .Bit_Set {
 			g.int_value = final_int_value
 		} else if types.is_integer(&program.types, global_type) || global_type == types.TYPEID || global_type == types.RAWPTR || types.kind_of(&program.types, global_type) == .Pointer || types.kind_of(&program.types, global_type) == .Multi_Pointer {

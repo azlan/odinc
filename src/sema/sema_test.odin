@@ -1,6 +1,8 @@
 package sema
 
 import "core:testing"
+import "core:fmt"
+import "core:strings"
 import "../source"
 import "../diag"
 import "../lexer"
@@ -1828,6 +1830,55 @@ main :: proc() -> int {
 	testing.expect_value(t, multi.locals[0], 11)
 	testing.expect_value(t, multi.locals[1], 12)
 	testing.expect_value(t, len(multi.exprs), 0)
+}
+
+// Creating a backing global for a slice literal inside an aggregate global
+// initializer appends to program.globals, which may reallocate it while the
+// global being checked is still written through a pointer into it. Every slice
+// field must keep its runtime-init descriptor.
+@(test)
+test_check_global_slice_inits_survive_global_reallocation :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	N :: 96
+	sb: strings.Builder
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "package main\nP :: struct {\n")
+	for i in 0 ..< N {
+		fmt.sbprintf(&sb, "\ts%d: []int,\n", i)
+	}
+	strings.write_string(&sb, "}\nG: P = {\n")
+	for i in 0 ..< N {
+		fmt.sbprintf(&sb, "\ts%d = ", i)
+		strings.write_string(&sb, "{")
+		fmt.sbprintf(&sb, "%d, %d", i, i + 1)
+		strings.write_string(&sb, "},\n")
+	}
+	strings.write_string(&sb, "}\nmain :: proc() {}\n")
+	text := strings.to_string(sb)
+
+	program, ok := check_text(&file, text, &diags)
+	defer checked.destroy_program(&program)
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	gi := find_global(&program, "G")
+	testing.expect(t, gi >= 0)
+	if gi < 0 {
+		return
+	}
+	g := &program.globals[gi]
+	testing.expect_value(t, len(g.inits), N)
+	for &init in g.inits {
+		testing.expect_value(t, init.kind, checked.Global_Init_Kind.Slice)
+		testing.expect(t, init.target >= 0 && init.target < len(program.globals))
+		testing.expect_value(t, init.length, 2)
+	}
 }
 
 @(test)
