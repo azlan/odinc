@@ -118,10 +118,24 @@ main :: proc() -> int {
 }
 EOF2
 	for run in 1 2; do
-		env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_CACHE" ODINC_INTERFACE_CACHE=1 "$ROOT/bin/odinc" check "$CACHE_TMP/imp.odin"
+		iface_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_CACHE" "$ROOT/bin/odinc" check "$CACHE_TMP/imp.odin" -show-timings 2>&1)"
 	done
+	# The store is on by default for check (ODINC_INTERFACE_CACHE unset): the
+	# second check must be served from it.
+	if ! grep -Eq 'interface load [0-9.]+ ms \(([1-9][0-9]*) hit\)' <<<"$iface_out"; then
+		echo "interface cache test: second check had no interface hit" >&2
+		echo "$iface_out" >&2
+		exit 1
+	fi
 	if ! find "$IFACE_CACHE/iface" -name '*.bin' 2>/dev/null | grep -q .; then
 		echo "interface cache test: store is empty" >&2
+		exit 1
+	fi
+	# ODINC_INTERFACE_CACHE=0 opts out: nothing is written to the store.
+	IFACE_OFF="$CACHE_TMP/iface-off"
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_OFF" ODINC_INTERFACE_CACHE=0 "$ROOT/bin/odinc" check "$CACHE_TMP/imp.odin"
+	if find "$IFACE_OFF/iface" -name '*.bin' 2>/dev/null | grep -q .; then
+		echo "interface cache test: ODINC_INTERFACE_CACHE=0 wrote the store" >&2
 		exit 1
 	fi
 	# A local package with generic procedures and a generic struct: the stored
