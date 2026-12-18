@@ -2990,6 +2990,15 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 			rewrite_type(ctx, pkg_index, sd.when_else, loc)
 		}
 	}
+	// Foreign library paths may be constant expressions
+	// (`foreign import lib { LIB_PATH }`): they are resolved later against
+	// the constant environment, so their references need the same mangling
+	// as every other file-scope expression.
+	for &fl in f.foreign_libs {
+		if fl.spec_expr != nil {
+			rewrite_expr(ctx, pkg_index, fl.spec_expr, loc)
+		}
+	}
 }
 
 @(private)
