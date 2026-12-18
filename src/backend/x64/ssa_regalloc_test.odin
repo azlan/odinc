@@ -578,3 +578,120 @@ test_resolve_moves_self :: proc(t: ^testing.T) {
 		testing.expect_value(t, Reg(res[0].dst.id), Reg.RSI)
 	}
 }
+
+// simulate_moves_mem runs a resolved move list with a frame temporary: a
+// Frame operand addresses an 8-byte word in `frame_mem` (indexed by disp/8).
+@(private)
+simulate_moves_mem :: proc(res: []M_Move, initial: [16]int, frame_initial: int) -> (regs: [16]int, frame: int) {
+	regs = initial
+	frame = frame_initial
+	for mv in res {
+		val := mv.src.kind == .Frame ? frame : regs[int(mv.src.id)]
+		if mv.dst.kind == .Frame {
+			frame = val
+		} else {
+			regs[int(mv.dst.id)] = val
+		}
+	}
+	return
+}
+
+@(test)
+test_resolve_moves_frame_scratch :: proc(t: ^testing.T) {
+	// A swap can break its cycle through the allocator's frame temp, leaving
+	// every register (including R11) free for allocation.
+	moves := []M_Move{
+		{dst = m_gp(.RDI), src = m_gp(.RSI)},
+		{dst = m_gp(.RSI), src = m_gp(.RDI)},
+	}
+	scratch := m_frame(8)
+	res := resolve_moves(moves, scratch)
+	defer delete(res)
+	initial: [16]int
+	initial[int(Reg.RDI)] = 1
+	initial[int(Reg.RSI)] = 2
+	got, frame := simulate_moves_mem(res[:], initial, 99)
+	testing.expect_value(t, got[int(Reg.RDI)], 2)
+	testing.expect_value(t, got[int(Reg.RSI)], 1)
+	// The frame temp holds the saved word (dead after the group).
+	testing.expect_value(t, frame, 1)
+	used_frame := false
+	for mv in res {
+		if mv.dst.kind == .GP {
+			testing.expect(t, mv.dst.id == u32(Reg.RDI) || mv.dst.id == u32(Reg.RSI), "resolved move used an unexpected register")
+		}
+		if mv.src.kind == .GP {
+			testing.expect(t, mv.src.id == u32(Reg.RDI) || mv.src.id == u32(Reg.RSI), "resolved move read an unexpected register")
+		}
+		if mv.dst.kind == .Frame || mv.src.kind == .Frame {
+			used_frame = true
+		}
+	}
+	testing.expect(t, used_frame, "cycle was not broken through the frame temp")
+}
+
+@(test)
+test_r11_xmm15_allocatable :: proc(t: ^testing.T) {
+	// 16 simultaneous GP values: all 12 scratch-free GP registers (including
+	// R11) must be used rather than falling back to spills at 11.
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	base := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(base), a = m_gp(.RSI)})
+	vals: [16]VReg
+	for i in 0 ..< 16 {
+		vals[i] = tv(&fn)
+		if i == 0 {
+			m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(vals[0]), a = m_vreg(base)})
+		} else {
+			m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(vals[i]), a = m_vreg(vals[i - 1]), b = m_vreg(base)})
+		}
+	}
+	sum := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(sum), a = m_vreg(vals[0])})
+	for v in vals[1:] {
+		m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(sum), a = m_vreg(sum), b = m_vreg(v)})
+	}
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RAX), a = m_vreg(sum)})
+	m_emit(&fn, M_Instr{op = .Ret})
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+	used_r11 := false
+	for s in alloc.segs {
+		if s.state == .Active && s.loc.kind == .GP && s.loc.reg == u8(Reg.R11) {
+			used_r11 = true
+		}
+	}
+	testing.expect(t, used_r11, "R11 was not used under GP pressure")
+
+	// The same for XMM15 with 16 live float values (all 14 scratch-free XMM
+	// registers including XMM15 must be available).
+	ffn: M_Function
+	defer m_function_destroy(&ffn)
+	fbase := tv(&ffn, .Float)
+	m_emit(&ffn, M_Instr{op = .Mov, type = types.F64, dst = m_vreg(fbase), a = m_xmm(.XMM2)})
+	fvals: [16]VReg
+	for i in 0 ..< 16 {
+		fvals[i] = tv(&ffn, .Float)
+		if i == 0 {
+			m_emit(&ffn, M_Instr{op = .Mov, type = types.F64, dst = m_vreg(fvals[0]), a = m_vreg(fbase)})
+		} else {
+			m_emit(&ffn, M_Instr{op = .FAdd, type = types.F64, dst = m_vreg(fvals[i]), a = m_vreg(fvals[i - 1]), b = m_vreg(fbase)})
+		}
+	}
+	fsum := tv(&ffn, .Float)
+	m_emit(&ffn, M_Instr{op = .Mov, type = types.F64, dst = m_vreg(fsum), a = m_vreg(fvals[0])})
+	for v in fvals[1:] {
+		m_emit(&ffn, M_Instr{op = .FAdd, type = types.F64, dst = m_vreg(fsum), a = m_vreg(fsum), b = m_vreg(v)})
+	}
+	m_emit(&ffn, M_Instr{op = .Ret})
+	falloc := allocate_mir(&ffn, 0, .Linear, true)
+	defer m_alloc_destroy(&falloc)
+	used_xmm15 := false
+	for s in falloc.segs {
+		if s.state == .Active && s.loc.kind == .XMM && s.loc.reg == u8(Xmm.XMM15) {
+			used_xmm15 = true
+		}
+	}
+	testing.expect(t, used_xmm15, "XMM15 was not used under XMM pressure")
+}

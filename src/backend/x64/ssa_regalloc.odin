@@ -25,10 +25,11 @@ import "core:slice"
 //   GP  caller-saved: rax rcx rdx rsi rdi r8 r9 r10 r11
 //   GP  callee-saved: rbx r12 r13 r14 r15
 //   SSE: xmm0-xmm15, all caller-saved.
-// rsp/rbp are reserved, as are the encoder's scratch registers: rax rcx rdx r10
-// r11 (GP) and xmm0 xmm1 xmm15 (SSE). The encoder sequences keep using them, so
-// every sequence stays valid for any allocation while 9 GP and 13 SSE registers
-// remain for the allocator.
+// rsp/rbp are reserved. The encoder's scratch registers (rax rcx rdx r10 in GP
+// and xmm0 xmm1 in SSE) are modelled as fixed clobber points (m_instr_scratch),
+// so every other register - including r11 and xmm15 - is allocatable. Parallel
+// moves break cycles through a dedicated frame temp (never a live register),
+// so no register is permanently reserved for move resolution.
 
 Regalloc_Mode :: enum u8 {
 	Spill,  // M8.2 all-spilled allocation (reference mode)
@@ -38,14 +39,15 @@ Regalloc_Mode :: enum u8 {
 // --- Allocatable register file ---
 
 @(private)
-GP_ALLOCATABLE := [?]Reg{.RSI, .RDI, .R8, .R9, .RBX, .R12, .R13, .R14, .R15, .RAX, .RCX, .RDX, .R10}
+GP_ALLOCATABLE := [?]Reg{.RSI, .RDI, .R8, .R9, .RBX, .R12, .R13, .R14, .R15, .RAX, .RCX, .RDX, .R10, .R11}
 
 @(private)
-XMM_ALLOCATABLE := [?]Xmm{.XMM2, .XMM3, .XMM4, .XMM5, .XMM6, .XMM7, .XMM8, .XMM9, .XMM10, .XMM11, .XMM12, .XMM13, .XMM14, .XMM0, .XMM1}
+XMM_ALLOCATABLE := [?]Xmm{.XMM2, .XMM3, .XMM4, .XMM5, .XMM6, .XMM7, .XMM8, .XMM9, .XMM10, .XMM11, .XMM12, .XMM13, .XMM14, .XMM0, .XMM1, .XMM15}
 
-// Scratch registers are reserved from allocation: the encoder uses them inside
-// instruction sequences, and the parallel-move resolver breaks cycles with
-// PAR_SCRATCH_GP / PAR_SCRATCH_XMM.
+// Default cycle-breaking scratch used by resolve_moves when no dedicated frame
+// temporary is supplied (the all-spilled reference and unit tests). The linear
+// allocator reserves an 8-byte frame temp instead, which cannot collide with
+// any live register.
 PAR_SCRATCH_GP :: Reg.R11
 PAR_SCRATCH_XMM :: Xmm.XMM15
 
@@ -100,6 +102,9 @@ M_Alloc :: struct {
 	// result (0 otherwise). The prologue copies incoming aggregate
 	// parameters into these objects by frame address.
 	alloca_off: []i32,
+	// Linear mode: frame distance (below rbp) of the 8-byte temporary used to
+	// break parallel-copy cycles. Never allocated to a value.
+	scratch_off: i32,
 	// Statistics: the differential tests use them as proof that real
 	// allocation happened.
 	vregs:         int,
@@ -574,12 +579,15 @@ ra_seg_clobber_mask :: proc(c: ^Ra_Clobbers, start, end: int) -> (gp, xmm: u16) 
 ra_build_clobbers :: proc(fn: ^M_Function) -> Ra_Clobbers {
 	c := Ra_Clobbers{}
 	for &inst, i in fn.insts {
-		gp, xmm := m_instr_scratch(&inst, fn.tt)
-		if inst.par != 0 {
-			// Move resolution may break a cycle through the scratch registers.
-			gp |= mgp(PAR_SCRATCH_GP)
-			xmm |= mxmm(PAR_SCRATCH_XMM)
+		gp, xmm: u16
+		if inst.par == 0 {
+			gp, xmm = m_instr_scratch(&inst, fn.tt)
 		}
+		// A parallel-move group is expanded into concrete Mov instructions
+		// during the rewrite; those encodings preserve every register they
+		// touch (memory-to-memory and XMM staging save/restore rax) and break
+		// cycles through the frame temp, so the pre-allocation group itself
+		// clobbers no register.
 		if i == 0 {
 			// The prologue's parameter moves use rax/xmm0 as temporaries.
 			gp |= mgp(.RAX)
@@ -1115,7 +1123,8 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 		l = M_Loc{kind = .None}
 	}
 	if nv == 0 {
-		ra_layout_frame(fn, &alloc, nil, nil, outgoing)
+		// Nothing to allocate and no move can need the cycle temp.
+		alloc.frame_size = align_up_int(outgoing, 16)
 		return alloc
 	}
 
@@ -1476,12 +1485,23 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 					victim = ai
 				}
 			}
-			if victim >= 0 && segs[victim].start < segs[si].start && !ra_split_unsafe(intervals[segs[victim].vreg].start, segs[si].start, lv.loops[:]) {
-				if ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], &clobbers, victim, segs[si].start, allow_split, &lv) {
+			if victim >= 0 && segs[victim].start < segs[si].start {
+				can_split := !ra_split_unsafe(intervals[segs[victim].vreg].start, segs[si].start, lv.loops[:])
+				if can_split && ra_split_victim(fn, &segs, seg_last, &heap, &slot_list, &alloc, &use_idx, intervals[:], call_positions[:], &clobbers, victim, segs[si].start, allow_split, &lv) {
 					ra_release(segs[victim].loc, &gp_used, &xmm_used)
 					ra_active_remove(&active, victim)
 					continue
 				}
+				// A victim that cannot be split (loop-carried across the back
+				// edge, or a split whose spill store would not dominate its
+				// reloads) is moved to a slot as a whole segment: its defs and
+				// uses all map to the slot, no boundary move is introduced,
+				// and its register goes to the higher-weight interval.
+				ra_release(segs[victim].loc, &gp_used, &xmm_used)
+				ra_spill_seg(fn, &segs[victim], &slot_list)
+				alloc.spilled += 1
+				ra_active_remove(&active, victim)
+				continue
 			}
 			ra_spill_seg(fn, &segs[si], &slot_list)
 			alloc.spilled += 1
@@ -1684,6 +1704,9 @@ ra_layout_frame :: proc(fn: ^M_Function, alloc: ^M_Alloc, slot_list: []Ra_Slot, 
 		used = align_up_int(used + 8, 8)
 		alloc.saved_disp[i] = i32(used)
 	}
+	// Fixed 8-byte parallel-move cycle temp at the top of the frame area.
+	used = align_up_int(used + 8, 8)
+	alloc.scratch_off = i32(used)
 	for sl, si in slot_list {
 		used = align_up_int(used + sl.size, 8)
 		slot_offs[si] = i32(used)
@@ -1746,10 +1769,29 @@ ra_scratch_for :: proc(op: M_Operand) -> M_Operand {
 	return m_gp(PAR_SCRATCH_GP)
 }
 
+// ra_scratch_usable reports whether `cand` can hold a saved destination
+// without disturbing any move: it must not equal any destination (including
+// ones already emitted, whose final value must survive) nor any source the
+// remaining moves still read.
+@(private)
+ra_scratch_usable :: proc(cand: M_Operand, work: []M_Move, done: []bool) -> bool {
+	for j in 0 ..< len(work) {
+		if ra_operand_eq(work[j].dst, cand) {
+			return false
+		}
+		if !done[j] && ra_operand_eq(work[j].src, cand) {
+			return false
+		}
+	}
+	return true
+}
+
 // resolve_moves orders a parallel copy: every source is read before any
-// destination is written, cycles are broken with a scratch register, and
-// self-moves are dropped. Returns the ordered sequential move list.
-resolve_moves :: proc(moves: []M_Move) -> [dynamic]M_Move {
+// destination is written, cycles are broken with a scratch location, and
+// self-moves are dropped. `scratch_override` (a dedicated frame temp in the
+// linear allocator) is preferred for cycle breaking; when it is empty the
+// historical GP/XMM scratch registers are used. Returns the ordered move list.
+resolve_moves :: proc(moves: []M_Move, scratch_override: M_Operand = {}) -> [dynamic]M_Move {
 	out := make([dynamic]M_Move, 0, len(moves))
 	work := make([]M_Move, len(moves))
 	defer delete(work)
@@ -1798,28 +1840,29 @@ resolve_moves :: proc(moves: []M_Move) -> [dynamic]M_Move {
 		// loop never terminates.
 		save := -1
 		scratch := M_Operand{}
-		for cand in 0 ..< len(work) {
-			if done[cand] {
-				continue
-			}
-			sc := ra_scratch_for(work[cand].dst)
-			if ra_operand_eq(sc, work[cand].dst) {
-				continue
-			}
-			in_use := false
-			for j in 0 ..< len(work) {
-				if done[j] {
+		if scratch_override.kind != .None {
+			for cand in 0 ..< len(work) {
+				if done[cand] {
 					continue
 				}
-				if ra_operand_eq(work[j].src, sc) || ra_operand_eq(work[j].dst, sc) {
-					in_use = true
+				if ra_scratch_usable(scratch_override, work, done) {
+					save = cand
+					scratch = scratch_override
 					break
 				}
 			}
-			if !in_use {
-				save = cand
-				scratch = sc
-				break
+		}
+		if save < 0 {
+			for cand in 0 ..< len(work) {
+				if done[cand] {
+					continue
+				}
+				sc := ra_scratch_for(work[cand].dst)
+				if ra_scratch_usable(sc, work, done) {
+					save = cand
+					scratch = sc
+					break
+				}
 			}
 		}
 		if save < 0 {
@@ -1836,17 +1879,7 @@ resolve_moves :: proc(moves: []M_Move) -> [dynamic]M_Move {
 			if work[save].dst.kind == .XMM {
 				for x in XMM_ALLOCATABLE {
 					cand := m_xmm(x)
-					if ra_operand_eq(cand, work[save].dst) {
-						continue
-					}
-					in_use := false
-					for j in 0 ..< len(work) {
-						if !done[j] && (ra_operand_eq(work[j].src, cand) || ra_operand_eq(work[j].dst, cand)) {
-							in_use = true
-							break
-						}
-					}
-					if !in_use {
+					if ra_scratch_usable(cand, work, done) {
 						scratch = cand
 						break
 					}
@@ -1854,17 +1887,7 @@ resolve_moves :: proc(moves: []M_Move) -> [dynamic]M_Move {
 			} else {
 				for r in GP_ALLOCATABLE {
 					cand := m_gp(r)
-					if ra_operand_eq(cand, work[save].dst) {
-						continue
-					}
-					in_use := false
-					for j in 0 ..< len(work) {
-						if !done[j] && (ra_operand_eq(work[j].src, cand) || ra_operand_eq(work[j].dst, cand)) {
-							in_use = true
-							break
-						}
-					}
-					if !in_use {
+					if ra_scratch_usable(cand, work, done) {
 						scratch = cand
 						break
 					}
@@ -1997,7 +2020,7 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 		}
 		bi^ += 1
 	}
-	resolved := resolve_moves(moves[:])
+	resolved := resolve_moves(moves[:], m_frame(int(alloc.scratch_off)))
 	for mv in resolved {
 		if mv.src.kind == .None {
 			continue // rematerialization, emitted below
@@ -2063,7 +2086,7 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 				}
 				moves[k - i] = M_Move{dst = dst, src = src, type_id = fn.insts[k].type}
 			}
-			resolved := resolve_moves(moves)
+			resolved := resolve_moves(moves, m_frame(int(alloc.scratch_off)))
 			for mv in resolved {
 				if ra_operand_eq(mv.dst, mv.src) {
 					continue

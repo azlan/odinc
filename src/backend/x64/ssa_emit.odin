@@ -442,28 +442,57 @@ ra_needs_normalize :: proc(kind: types.Kind) -> bool {
 }
 
 // emit_mach_move emits one machine-level move between allocated locations.
+// The source may be a Frame temporary: cycle breaking in the prologue swaps a
+// register through the allocator's scratch frame slot, which the encoder's
+// concrete Mov instructions also handle (the same locations appear in the
+// emitted MIR after the prologue's parallel copy is resolved).
 @(private)
 emit_mach_move :: proc(m: ^Module_Builder, dst, src: M_Operand, type_id: types.ID) {
 	e := &m.e
 	kind := types.kind_of(&m.program.types, type_id)
 	if kind == .F32 || kind == .F64 || src.kind == .XMM || dst.kind == .XMM {
 		is_f32 := kind == .F32
-		src_x := Xmm(u8(src.id))
 		#partial switch dst.kind {
 		case .XMM:
 			dst_x := Xmm(u8(dst.id))
-			if dst_x != src_x {
-				if is_f32 {
-					movss_xmm_xmm(e, dst_x, src_x)
-				} else {
-					movsd_xmm_xmm(e, dst_x, src_x)
+			#partial switch src.kind {
+			case .XMM:
+				src_x := Xmm(u8(src.id))
+				if dst_x != src_x {
+					if is_f32 {
+						movss_xmm_xmm(e, dst_x, src_x)
+					} else {
+						movsd_xmm_xmm(e, dst_x, src_x)
+					}
 				}
+			case .Frame:
+				if is_f32 {
+					movss_xmm_m32(e, dst_x, .RBP, -src.disp)
+				} else {
+					movsd_xmm_m64(e, dst_x, .RBP, -src.disp)
+				}
+			case:
+				panic("ssa: invalid float parameter source")
 			}
 		case .Frame:
-			if is_f32 {
-				movss_m32_xmm(e, .RBP, -dst.disp, src_x)
-			} else {
-				movsd_m64_xmm(e, .RBP, -dst.disp, src_x)
+			#partial switch src.kind {
+			case .XMM:
+				src_x := Xmm(u8(src.id))
+				if is_f32 {
+					movss_m32_xmm(e, .RBP, -dst.disp, src_x)
+				} else {
+					movsd_m64_xmm(e, .RBP, -dst.disp, src_x)
+				}
+			case .Frame:
+				if is_f32 {
+					movss_xmm_m32(e, .XMM0, .RBP, -src.disp)
+					movss_m32_xmm(e, .RBP, -dst.disp, .XMM0)
+				} else {
+					movsd_xmm_m64(e, .XMM0, .RBP, -src.disp)
+					movsd_m64_xmm(e, .RBP, -dst.disp, .XMM0)
+				}
+			case:
+				panic("ssa: invalid float parameter source")
 			}
 		case:
 			panic("ssa: invalid float parameter destination")
@@ -473,20 +502,38 @@ emit_mach_move :: proc(m: ^Module_Builder, dst, src: M_Operand, type_id: types.I
 	#partial switch dst.kind {
 	case .GP:
 		dreg := Reg(u8(dst.id))
-		sreg := Reg(u8(src.id))
-		if dreg != sreg {
-			mov_r64_r64(e, dreg, sreg)
+		#partial switch src.kind {
+		case .GP:
+			sreg := Reg(u8(src.id))
+			if dreg != sreg {
+				mov_r64_r64(e, dreg, sreg)
+			}
+		case .Frame:
+			mov_r64_m64(e, dreg, .RBP, -src.disp)
+		case:
+			panic("ssa: invalid integer parameter source")
 		}
 		if ra_needs_normalize(kind) {
 			emit_normalize_reg(e, kind, dreg)
 		}
 	case .Frame:
-		if ra_needs_normalize(kind) {
-			mov_r64_r64(e, .RAX, Reg(u8(src.id)))
-			emit_normalize_rax(e, kind)
+		#partial switch src.kind {
+		case .GP:
+			if ra_needs_normalize(kind) {
+				mov_r64_r64(e, .RAX, Reg(u8(src.id)))
+				emit_normalize_rax(e, kind)
+				mov_m64_r64(e, .RBP, -dst.disp, .RAX)
+			} else {
+				mov_m64_r64(e, .RBP, -dst.disp, Reg(u8(src.id)))
+			}
+		case .Frame:
+			mov_r64_m64(e, .RAX, .RBP, -src.disp)
+			if ra_needs_normalize(kind) {
+				emit_normalize_rax(e, kind)
+			}
 			mov_m64_r64(e, .RBP, -dst.disp, .RAX)
-		} else {
-			mov_m64_r64(e, .RBP, -dst.disp, Reg(u8(src.id)))
+		case:
+			panic("ssa: invalid integer parameter source")
 		}
 	case:
 		panic("ssa: invalid integer parameter destination")
@@ -585,7 +632,7 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 	if mir.hidden_out != INVALID_VREG {
 		append(&moves, M_Move{dst = loc_operand(alloc.locs[int(mir.hidden_out)]), src = m_gp(ARG_REGS[0]), type_id = types.RAWPTR})
 	}
-	resolved := resolve_moves(moves[:])
+	resolved := resolve_moves(moves[:], m_frame(int(alloc.scratch_off)))
 	for mv in resolved {
 		emit_mach_move(m, mv.dst, mv.src, mv.type_id)
 	}
