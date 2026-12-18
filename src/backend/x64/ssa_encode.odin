@@ -501,7 +501,8 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			acc = Reg(u8(inst.dst.id))
 		}
 		if inst.a.kind == .Frame {
-			lea_r64_m64(e, acc, .RBP, -inst.a.disp)
+			// The base lives in a spill slot: load its value, not its address.
+			mov_r64_m64(e, acc, .RBP, -inst.a.disp)
 		} else {
 			enc_load_gp(s, inst.a, acc)
 		}

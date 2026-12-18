@@ -1393,10 +1393,17 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 		// Strings and slices compare by contents (and complex values by
 		// numeric value), which a 2-word ICmp cannot express: it compares the
-		// data pointer and length. Those comparisons fall back to the direct
-		// emitter until a content-equality helper is lowered.
+		// data pointer and length. String equality is lowered to a byte loop;
+		// the other content comparisons fall back to the direct emitter until
+		// a helper is lowered.
 		#partial switch k {
-		case .String, .Slice, .Complex128:
+		case .String:
+			if op == .Eq || op == .Ne {
+				return lower_string_eq(l, operand_type, x, y, op == .Eq)
+			}
+			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
+			return INVALID_VALUE
+		case .Slice, .Complex128:
 			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
 		}
@@ -1497,6 +1504,72 @@ lower_short_circuit :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		result = phi(&l.b, e.type, []Value_ID{true_v, right}, []Block_ID{true_bb, rhs_end})
 	}
 	return result
+}
+
+// lower_string_eq lowers `a == b` / `a != b` on string values (2-word
+// {data, len}) to a byte-wise comparison loop: equal lengths, then every
+// element equal. Selected ops only (Elem_Ptr + Load of the element type).
+@(private)
+lower_string_eq :: proc(l: ^Lowerer, type_id: types.ID, x, y: Value_ID, want_eq: bool) -> Value_ID {
+	// A distinct string's elem_of is its 16-byte underlying type: resolve the
+	// distinct first so the stride is the character size.
+	str_ty := type_id
+	for types.is_distinct(l.tt, str_ty) {
+		str_ty = types.elem_of(l.tt, str_ty)
+	}
+	elem := types.elem_of(l.tt, str_ty)
+	stride := types.size_of(l.tt, elem)
+	ptr_ty := types.add_pointer(l.tt, elem)
+	len_x := pair_hi(&l.b, types.INT, x)
+	len_y := pair_hi(&l.b, types.INT, y)
+	data_x := pair_lo(&l.b, ptr_ty, x)
+	data_y := pair_lo(&l.b, ptr_ty, y)
+	len_eq := icmp(&l.b, .Eq, types.BOOL, len_x, len_y)
+
+	check_bb := create_block(&l.b)
+	body_bb := create_block(&l.b)
+	true_bb := create_block(&l.b)
+	false_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
+	pre_bb := l.b.current
+	// The loop constants live in the preheader: the phi must be the first
+	// instruction of the loop header block.
+	zero := const_int(&l.b, types.INT, 0)
+	one := const_int(&l.b, types.INT, 1)
+	one_b := const_int(&l.b, types.BOOL, 1)
+	zero_b := const_int(&l.b, types.BOOL, 0)
+	cond_br(&l.b, len_eq, check_bb, false_bb)
+
+	switch_block(&l.b, check_bb)
+	l.terminated = false
+	i := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{pre_bb, body_bb})
+	done := icmp(&l.b, .Uge, types.BOOL, i, len_x)
+	cond_br(&l.b, done, true_bb, body_bb)
+
+	switch_block(&l.b, body_bb)
+	l.terminated = false
+	addr_x := elem_ptr(&l.b, data_x, i, stride, 0, ptr_ty)
+	addr_y := elem_ptr(&l.b, data_y, i, stride, 0, ptr_ty)
+	ex := load(&l.b, addr_x, elem)
+	ey := load(&l.b, addr_y, elem)
+	same := icmp(&l.b, .Eq, types.BOOL, ex, ey)
+	i_next := binary(&l.b, .Add, types.INT, i, one)
+	cond_br(&l.b, same, check_bb, false_bb)
+	// The loop phi's back-edge incoming is only known after the body: patch it.
+	i_inst := &l.fn.insts[int(l.fn.values[int(i)].inst)]
+	l.fn.operands[int(i_inst.args_start) + 1] = i_next
+
+	switch_block(&l.b, true_bb)
+	l.terminated = false
+	br(&l.b, join_bb)
+	switch_block(&l.b, false_bb)
+	l.terminated = false
+	br(&l.b, join_bb)
+	switch_block(&l.b, join_bb)
+	l.terminated = false
+	t_val := want_eq ? one_b : zero_b
+	f_val := want_eq ? zero_b : one_b
+	return phi(&l.b, types.BOOL, []Value_ID{t_val, f_val}, []Block_ID{true_bb, false_bb})
 }
 
 // lower_ternary lowers `cond ? a : b` into two blocks joined by a phi, so only

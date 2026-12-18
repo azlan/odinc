@@ -682,21 +682,7 @@ main :: proc() -> int {
 			"multi-return",
 		},
 		{
-			// String equality needs content comparison, which the 2-word ICmp
-			// (data pointer + length) does not implement: it must fall back
-			// instead of comparing words.
-			"string_equality",
-			`package main
-main :: proc() -> int {
-	a: string = "a"
-	b: string = "b"
-	if a == b { return 1 }
-	return 0
-}`,
-			"comparison of string values",
-		},
-		{
-			// String *ordering* needs a lexicographic compare: also a fallback.
+			// String *ordering* needs a lexicographic compare: a fallback.
 			"string_ordering",
 			`package main
 main :: proc() -> int {
@@ -1414,6 +1400,54 @@ f :: #force_no_inline proc(t: Tag) -> int {
 }
 main :: proc() -> int {
 	return f("hello")
+}`,
+	},
+	{
+		// Field_Ptr on a spilled base: the linear allocator may keep the token
+		// address in a slot, and `lea` of the slot address instead of its value
+		// corrupted the string slice. Regression for the encoder's Lea with a
+		// Frame operand, exercised through the string-equality byte loop.
+		"pair_field_ptr_spilled",
+		`package main
+Token :: struct {
+	kind: int,
+	pos:  u32,
+	end:  u32,
+}
+File :: struct {
+	text:   string,
+	tokens: []Token,
+}
+text_of :: #force_inline proc(f: ^File, t: Token) -> string #no_bounds_check {
+	return f.text[t.pos:t.end]
+}
+for_header_has_semicolon :: proc(f: ^File) -> bool #no_bounds_check {
+	for i := 0; i < len(f.tokens); i += 1 {
+		kind := f.tokens[i].kind
+		#partial switch kind {
+		case 1, 2:
+		case 3, 4:
+		case 5:
+			if text_of(f, f.tokens[i]) == "do" {
+				return false
+			}
+		case 6:
+			return false
+		case 7:
+			return true
+		case 8:
+			return false
+		}
+	}
+	return false
+}
+main :: proc() -> int {
+	toks := [4]Token{{5, 0, 2}, {1, 0, 0}, {8, 0, 0}, {2, 0, 0}}
+	f := File{text = "do x do", tokens = toks[:]}
+	if for_header_has_semicolon(&f) {
+		return 1
+	}
+	return 0
 }`,
 	},
 }
