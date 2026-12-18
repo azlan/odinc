@@ -16,7 +16,8 @@ import "core:testing"
 // Differential test for the optional LLVM backend (experiment L0).
 //
 // The scalar programs are the same snippets as the src/ir interpreter corpus
-// (src/ir/lower_test.odin), minus the multi-return case. Each one is checked by
+// (src/ir/lower_test.odin), minus the multi-return case, plus a bool-global
+// case the interpreter corpus does not cover. Each one is checked by
 // the real frontend, lowered to IR, emitted as LLVM text, verified with `opt
 // -passes=verify` when available, compiled with clang at -O0 and -O2, run, and
 // compared with the direct emitter's exit status.
@@ -34,6 +35,21 @@ Llvm_Case :: struct {
 
 @(private)
 LLVM_CASES := []Llvm_Case{
+	{
+		// Not in the interpreter corpus: a bool global is one byte in memory
+		// and its initializer comes from checked.Global.bool_value.
+		"bool_global",
+		`package main
+flag: bool = true
+count: u8 = 7
+main :: proc() -> int {
+	if flag {
+		count += 1
+	}
+	return int(count)
+}`,
+		8,
+	},
 	{
 		"straight",
 		`package main

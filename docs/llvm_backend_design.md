@@ -687,7 +687,8 @@ The LLVM signature is one LLVM type per scalar argument plus the context word;
 `classify_arguments`-based synthesis for aggregates is still L2.
 
 Testing: `src/backend/llvm/emit_test.odin` runs the 27 scalar snippets of the
-`src/ir` interpreter corpus (minus the multi-return case) through the frontend,
+`src/ir` interpreter corpus (minus the multi-return case) plus a bool-global
+case through the frontend,
 lowering and LLVM text emission, verifies each module with `opt -passes=verify`,
 compiles with clang at `-O0` and `-O2`, runs them, and compares exit codes with
 the direct emitter. It also pins a golden `.ll` dump and executes the trap

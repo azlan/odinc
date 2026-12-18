@@ -1094,6 +1094,10 @@ emit_global :: proc(e: ^Emitter, index: int) {
 		fail(e, "global '%s' needs runtime initialization", g.name)
 		return
 	}
+	if len(g.string_bytes) > 0 {
+		fail(e, "global '%s' with string data is not supported yet", g.name)
+		return
+	}
 	write_global_symbol(e, index)
 	strings.write_string(&e.out, " = ")
 	strings.write_string(&e.out, g.is_const ? "constant " : "global ")
@@ -1104,8 +1108,10 @@ emit_global :: proc(e: ^Emitter, index: int) {
 		// Memory representation: a bool global is one byte, not i1.
 		write_mem_type(e, g.type)
 		strings.write_string(&e.out, " ")
-		if types.kind_of(e.tt, g.type) == .F32 || types.kind_of(e.tt, g.type) == .F64 {
+		if k == .F32 || k == .F64 {
 			fmt.sbprintf(&e.out, "0x%016x", k == .F32 ? transmute(u64)f64(f32(g.float_value)) : transmute(u64)g.float_value)
+		} else if k == .Bool {
+			fmt.sbprintf(&e.out, "%d", g.bool_value ? 1 : 0)
 		} else if g.zero_initialized {
 			strings.write_string(&e.out, "0")
 		} else {
