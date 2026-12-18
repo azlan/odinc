@@ -29015,6 +29015,60 @@ iterable_const_len :: proc(c: ^Checker, ty: types.ID) -> (int, bool) {
 	return 0, false
 }
 
+// make_unroll_tail_error synthesizes the statement that reports a tail=.None
+// leftover: the runtime's unroll tail check when its procedure is available
+// (it prints the diagnostic and bounds-traps), a plain trap otherwise.
+@(private)
+make_unroll_tail_error :: proc(c: ^Checker, pos: int, left: ^ast.Expr, n_expr: ^ast.Expr) -> ^ast.Stmt {
+	s := synth_stmt(.Expr, pos)
+	rp := runtime_name_prefix(c)
+	base := "unroll_tail_error_contextless"
+	if c.procedure.has_context {
+		base = "unroll_tail_error_with_context"
+	}
+	name := ""
+	// The flattened runtime name is "<package prefix><base>"; there is no
+	// string concatenation at check time, so match it in place. Without a
+	// known runtime prefix (a program with nothing from runtime registered),
+	// any package's procedure of that base name will do.
+	for &pr in c.program.procs {
+		if rp != "" {
+			if len(pr.name) > len(rp) && pr.name[:len(rp)] == rp && same_base_name(pr.name, base) {
+				name = pr.name
+				break
+			}
+		} else if same_base_name(pr.name, base) {
+			name = pr.name
+			break
+		}
+	}
+	if name == "" {
+		// No runtime tail check in this program (e.g. pruned): trap directly.
+		call := new(ast.Expr)
+		call.kind = .Call
+		call.pos = pos
+		call.name = "trap"
+		s.expr = call
+		return s
+	}
+	call := new(ast.Expr)
+	call.kind = .Call
+	call.pos = pos
+	call.name = name
+	call.args = make([]^ast.Expr, 5)
+	file := new(ast.Expr)
+	file.kind = .String_Literal
+	file.pos = pos
+	file.string_bytes = make([]u8, 0)
+	call.args[0] = file
+	call.args[1] = synth_int(0, pos) // line
+	call.args[2] = synth_int(0, pos) // column
+	call.args[3] = left
+	call.args[4] = n_expr
+	s.expr = call
+	return s
+}
+
 // lane_expr synthesizes `index % N`, the value of the lane loop variable.
 @(private)
 lane_expr :: proc(idx_name: string, count: i64, pos: int) -> ^ast.Expr {
@@ -29057,6 +29111,14 @@ immutable_root :: proc(c: ^Checker, e: ^checked.Expr) -> (name: string, immutabl
 }
 
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
+	// Internal marker from the range desugar: the tail=.None runtime check,
+	// resolved here because only the checker knows the runtime's name.
+	if stmt.kind == .Expr && stmt.expr != nil && stmt.expr.kind == .Call && stmt.expr.name == "__unroll_tail_error" && len(stmt.expr.args) == 2 {
+		if c.no_bounds_depth > 0 || c.procedure.no_bounds_check {
+			return new_stmt(c, .Block, stmt.pos), true
+		}
+		return check_stmt(c, make_unroll_tail_error(c, stmt.pos, stmt.expr.args[0], stmt.expr.args[1]))
+	}
 	// NOTE: defer inside the if-block would run at if-scope exit, not here.
 	nbc_added := stmt.no_bounds_check
 	if nbc_added {
@@ -31003,12 +31065,18 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 			// tail=.None traps when a group does not fit: the oracle runs the
 			// whole groups and then errors before the leftover elements. The
 			// loop is not unrolled here, so check at the tail's first index.
-			tail_check := stmt.unroll && unroll.tail == .None && unroll.count > 1 && !stmt.no_bounds_check
-			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0) + (1 if tail_check else 0))
+			tail_none := stmt.unroll && unroll.tail == .None && unroll.count > 1
+			tail_check := tail_none && c.no_bounds_depth == 0 && !c.procedure.no_bounds_check
+			// With bounds checks off the oracle skips the leftover elements of
+			// a tail=.None loop instead of running them.
+			tail_break := tail_none && !tail_check
+			tail_stmt := tail_check || tail_break
+			loop_body := make([]^ast.Stmt, prepend_count + 1 + (2 if soa_ref_iter else 0) + (1 if tail_stmt else 0))
 			lbi := 0
-			if tail_check {
+			if tail_stmt {
 				len_a := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
 				len_b := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
+				len_c := make_len(iter_name, soa_col_base_name, iter_soa_col, stmt.iter_ref, iter_soa_ptr, pos)
 				remainder := new(ast.Expr)
 				remainder.kind = .Binary
 				remainder.pos = pos
@@ -31029,20 +31097,19 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				at_tail.right = tail_start
 				tail_if := synth_stmt(.If, pos)
 				tail_if.cond = at_tail
-				panic_expr := new(ast.Expr)
-				panic_expr.kind = .Panic
-				panic_expr.pos = pos
-				msg := new(ast.Expr)
-				msg.kind = .String_Literal
-				msg.pos = pos
-				text := "#unroll(N, tail=.None): the element count is not a multiple of the unroll count\n"
-				msg.string_bytes = make([]u8, len(text))
-				copy(msg.string_bytes, text)
-				panic_expr.left = msg
-				panic_stmt := synth_stmt(.Expr, pos)
-				panic_stmt.expr = panic_expr
+				// What is left from the tail's first index: len - idx.
+				left := new(ast.Expr)
+				left.kind = .Binary
+				left.pos = pos
+				left.binary_op = .Sub
+				left.left = len_c
+				left.right = synth_ident(idx_name, pos)
 				tail_if.body = make([]^ast.Stmt, 1)
-				tail_if.body[0] = panic_stmt
+				if tail_check {
+					tail_if.body[0] = make_unroll_tail_error(c, pos, left, synth_int(u64(unroll.count), pos))
+				} else {
+					tail_if.body[0] = synth_stmt(.Break, pos)
+				}
 				loop_body[lbi] = tail_if
 				lbi += 1
 			}
@@ -32152,6 +32219,11 @@ ast_reach_expr :: proc(r: ^Ast_Reach, e: ^ast.Expr) {
 		return
 	case .Call:
 		name := e.name
+		if name == "__unroll_tail_error" {
+			// The range desugar's marker is resolved to the runtime check.
+			ast_reach_mark_prefixed(r, "unroll_tail_error_contextless")
+			ast_reach_mark_prefixed(r, "unroll_tail_error_with_context")
+		}
 		if len(name) >= 1 {
 			if ast_reach_plain_maybe(r, name) {
 				ast_reach_mark_name(r, name, true)
@@ -32267,6 +32339,18 @@ ast_reach_stmt :: proc(r: ^Ast_Reach, st: ^ast.Stmt) {
 		if st.post != nil { ast_reach_stmt(r, st.post) }
 		for arg in st.unroll_args {
 			ast_reach_expr(r, arg.expr)
+			if arg.name == "tail" && arg.expr != nil {
+				// The tail=.None runtime check is synthesized while checking,
+				// so its runtime procedures are marked here.
+				is_none := arg.expr.kind == .Implicit_Selector && arg.expr.name == "None"
+				if arg.expr.kind == .Field && arg.expr.name == "None" {
+					is_none = true
+				}
+				if is_none {
+					ast_reach_mark_prefixed(r, "unroll_tail_error_contextless")
+					ast_reach_mark_prefixed(r, "unroll_tail_error_with_context")
+				}
+			}
 		}
 		for ch in st.body {
 			ast_reach_stmt(r, ch)

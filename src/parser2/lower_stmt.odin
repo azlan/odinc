@@ -399,6 +399,24 @@ lower_unroll_args :: proc(l: ^Lower, nodes: []^Node) -> []ast.Unroll_Arg {
 	return args
 }
 
+// unroll_tail_is_none reports whether a `#unroll(...)` argument list asks for
+// tail=.None.
+unroll_tail_is_none :: proc(args: []^Node) -> bool {
+	for a in args {
+		if a == nil || a.kind != .Field_Value || a.a == nil || a.a.text != "tail" || a.b == nil {
+			continue
+		}
+		v := a.b
+		if v.kind == .Implicit_Selector_Expr && v.b != nil && v.b.text == "None" {
+			return true
+		}
+		if v.kind == .Selector_Expr && v.b != nil && v.b.text == "None" {
+			return true
+		}
+	}
+	return false
+}
+
 // lower_range_stmt handles both collection loops and range loops, reproducing
 // the production parser's desugaring of `for i in a..<b`.
 lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
@@ -416,8 +434,10 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		// is desugared here, so the lane declaration is too; the count is kept
 		// as an expression so a constant name still resolves in sema.
 		unroll_count_expr: ^ast.Expr = nil
+		count_node: ^Node = nil
 		if n.list2 != nil && len(n.list2) > 0 && n.list2[0] != nil {
-			unroll_count_expr = lower_expr(l, n.list2[0])
+			count_node = n.list2[0]
+			unroll_count_expr = lower_expr(l, count_node)
 		}
 
 		l.range_counter += 1
@@ -511,11 +531,13 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 				idx_name = ""
 			}
 		}
-		if lane_valid && idx_name == "" {
-			// The lane needs the index counter even when no index variable
-			// was asked for.
+		tail_none_needed := count_node != nil && unroll_tail_is_none(n.list2)
+		tail_check_needed := tail_none_needed && n.state_flags & STATE_FLAG_NO_BOUNDS_CHECK == 0
+		if (lane_valid || tail_none_needed) && idx_name == "" {
+			// The lane and the tail check need the index counter even when no
+			// index variable was asked for.
 			idx_name = arena_str_int(l, "__range_idx_", u64(l.range_counter))
-			idx_pos = lane_pos
+			idx_pos = lane_valid ? lane_pos : int(name_pos)
 		}
 		end_name := arena_str_int(l, "__range_end_", u64(l.range_counter))
 
@@ -602,24 +624,130 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		loop.init = loop_init
 		loop.cond = cond
 		loop.post = post
-		if lane_valid {
-			lane_decl := new_stmt_node(l)
-			lane_decl.kind = .Var_Decl
-			lane_decl.loop_var = true
-			lane_decl.pos = lane_pos
-			lane_decl.name = lane_name
-			lane_decl.name_pos = lane_pos
-			mod := new_expr_node(l)
-			mod.kind = .Binary
-			mod.binary_op = .Mod
-			mod.pos = lane_pos
-			mod.left = ident_expr(l, idx_name, idx_pos)
-			mod.right = unroll_count_expr
-			lane_decl.expr = mod
-			body_with_lane := arena_slice(^ast.Stmt, l, len(body) + 1)
-			body_with_lane[0] = lane_decl
-			copy(body_with_lane[1:], body)
-			body = body_with_lane
+		// tail=.None traps when the last group does not fit. The loop is not
+		// unrolled, so trap at the tail's first element: remaining < N and
+		// remaining > 0, where remaining is end - value (+1 for an inclusive
+		// range). The marker is resolved by sema into the runtime tail check.
+		tail_if: ^ast.Stmt = nil
+		if tail_none_needed {
+			mk_rem :: proc(l: ^Lower, end_n, var_n: string, inclusive: bool, p: int) -> ^ast.Expr {
+				sub := new_expr_node(l)
+				sub.kind = .Binary
+				sub.binary_op = .Sub
+				sub.pos = p
+				sub.left = ident_expr(l, end_n, p)
+				sub.right = ident_expr(l, var_n, p)
+				if !inclusive {
+					return sub
+				}
+				add := new_expr_node(l)
+				add.kind = .Binary
+				add.binary_op = .Add
+				add.pos = p
+				add.left = sub
+				one := new_expr_node(l)
+				one.kind = .Int_Literal
+				one.pos = p
+				one.int_value = 1
+				add.right = one
+				return add
+			}
+			p0 := int(name_pos)
+			lt := new_expr_node(l)
+			lt.kind = .Binary
+			lt.binary_op = .Lt
+			lt.pos = p0
+			lt.left = mk_rem(l, end_name, var_name, inclusive, p0)
+			lt.right = lower_expr(l, count_node)
+			gt := new_expr_node(l)
+			gt.kind = .Binary
+			gt.binary_op = .Gt
+			gt.pos = p0
+			gt.left = mk_rem(l, end_name, var_name, inclusive, p0)
+			zero := new_expr_node(l)
+			zero.kind = .Int_Literal
+			zero.pos = p0
+			gt.right = zero
+			// The tail starts at a multiple of N: without this, a full last
+			// group's later elements (remaining < N) would trap too.
+			idx_mod := new_expr_node(l)
+			idx_mod.kind = .Binary
+			idx_mod.binary_op = .Mod
+			idx_mod.pos = p0
+			idx_mod.left = ident_expr(l, idx_name, idx_pos)
+			idx_mod.right = lower_expr(l, count_node)
+			at_group := new_expr_node(l)
+			at_group.kind = .Binary
+			at_group.binary_op = .Eq
+			at_group.pos = p0
+			at_group.left = idx_mod
+			zero_g := new_expr_node(l)
+			zero_g.kind = .Int_Literal
+			zero_g.pos = p0
+			at_group.right = zero_g
+			both := new_expr_node(l)
+			both.kind = .Binary
+			both.binary_op = .LAnd
+			both.pos = p0
+			both.left = lt
+			both.right = gt
+			both_all := new_expr_node(l)
+			both_all.kind = .Binary
+			both_all.binary_op = .LAnd
+			both_all.pos = p0
+			both_all.left = both
+			both_all.right = at_group
+			both = both_all
+			marker := new_expr_node(l)
+			marker.kind = .Call
+			marker.pos = p0
+			marker.name = "__unroll_tail_error"
+			marker.args = arena_slice(^ast.Expr, l, 2)
+			marker.args[0] = mk_rem(l, end_name, var_name, inclusive, p0)
+			marker.args[1] = lower_expr(l, count_node)
+			marker_stmt := new_stmt_node(l)
+			if tail_check_needed {
+				marker_stmt.kind = .Expr
+				marker_stmt.expr = marker
+			} else {
+				// Bounds checks off: the oracle skips the leftover elements.
+				marker_stmt.kind = .Break
+			}
+			tail_if = new_stmt_node(l)
+			tail_if.kind = .If
+			tail_if.cond = both
+			tail_if.body = arena_slice(^ast.Stmt, l, 1)
+			tail_if.body[0] = marker_stmt
+		}
+		extra := 0
+		if tail_if != nil { extra += 1 }
+		if lane_valid { extra += 1 }
+		if extra > 0 {
+			body_with := arena_slice(^ast.Stmt, l, len(body) + extra)
+			off := 0
+			if tail_if != nil {
+				body_with[off] = tail_if
+				off += 1
+			}
+			if lane_valid {
+				lane_decl := new_stmt_node(l)
+				lane_decl.kind = .Var_Decl
+				lane_decl.loop_var = true
+				lane_decl.pos = lane_pos
+				lane_decl.name = lane_name
+				lane_decl.name_pos = lane_pos
+				mod := new_expr_node(l)
+				mod.kind = .Binary
+				mod.binary_op = .Mod
+				mod.pos = lane_pos
+				mod.left = ident_expr(l, idx_name, idx_pos)
+				mod.right = unroll_count_expr
+				lane_decl.expr = mod
+				body_with[off] = lane_decl
+				off += 1
+			}
+			copy(body_with[off:], body)
+			body = body_with
 		}
 		loop.body = body
 
