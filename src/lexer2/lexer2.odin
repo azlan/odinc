@@ -1714,11 +1714,15 @@ lex_tokens :: proc(t: ^Lexer, tokens: []Token, max_tokens: int) -> []Token #no_b
 		}
 
 		curr = next_p
-		token.kind = kind
-		token.pos = u32(tok_pos)
-		token.line = u32(tok_line)
-		token.end = u32(curr)
-		token.text = transmute(string)Raw_String{data = cast([^]u8)(base_text + uintptr(tok_pos)), len = curr - tok_pos}
+		// Token is 32 bytes with this exact layout: text{ptr,len}, pos u32,
+		// end u32, line u32, kind u8 + 3 padding bytes. Store it as four
+		// 64-bit words to avoid four lvalue-address field writes and a
+		// bounds-checked slice construction.
+		taddr := uintptr(token)
+		(cast(^u64)taddr)^ = u64(base_text + uintptr(tok_pos))
+		(cast(^u64)(taddr + 8))^ = u64(curr - tok_pos)
+		(cast(^u64)(taddr + 16))^ = u64(u32(tok_pos)) | (u64(u32(curr)) << 32)
+		(cast(^u64)(taddr + 24))^ = u64(tok_line) | (u64(u8(kind)) << 32)
 		v := (cast(^u8)(semi_addr + uintptr(u8(kind))))^
 		if v != 2 {
 			insert_semicolon = v == 1
