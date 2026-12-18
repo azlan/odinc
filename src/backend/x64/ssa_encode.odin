@@ -288,6 +288,11 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		// clobbers rcx/r11. The message operand is live here, so it must not
 		// sit in any of them.
 		gp = mgp(.RAX, .RCX, .RDX, .RSI, .RDI, .R11)
+	case .Syscall:
+		// The syscall reads its ABI argument registers (written by the
+		// preceding parallel group) and clobbers rax/rcx/r11. Declaring them
+		// all here keeps values live across the syscall out of them.
+		gp = mgp(.RAX, .RCX, .R11, .RDI, .RSI, .RDX, .R10, .R8, .R9)
 	case .Clz, .Ctz:
 		gp = mgp(.RAX, .RCX)
 	case .Cmp:
@@ -951,6 +956,9 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Call:
 		off := call_rel32(e)
 		append(&s.m.call_fixups, Call_Fixup{disp_offset = off, callee = int(inst.imm)})
+
+	case .Syscall:
+		syscall(e)
 
 	case .Ret:
 		enc_jmp(s, s.fn.epilogue)

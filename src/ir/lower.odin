@@ -1946,6 +1946,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Set_Literal:
 		return lower_set_literal(l, e)
 
+	case .Syscall:
+		return lower_syscall(l, e)
+
 	case .Raw_Data:
 		// raw_data(x): the data word of a slice/string/dynamic array, or the
 		// address of an array (and the pointer itself for pointer operands),
@@ -2072,6 +2075,47 @@ lower_abort :: proc(l: ^Lowerer, msg: ^checked.Expr, reason: Trap_Reason) {
 		args_len = 1,
 		size = i64(len(bytes)),
 	})
+}
+
+// lower_syscall lowers `syscall(number, args...)`: the number goes in rax and
+// the arguments in the SysV syscall registers. Selection moves them through a
+// parallel group and encodes one syscall; the result is the return word.
+@(private)
+lower_syscall :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	if len(e.args) > 6 {
+		lower_fail(l, "syscall with more than 6 arguments")
+		return INVALID_VALUE
+	}
+	ret_type := e.type
+	#partial switch value_class(l.tt, ret_type) {
+	case .Int, .Float:
+	case .Invalid:
+		ret_type = types.INVALID
+	case:
+		lower_fail(l, "syscall result of unsupported type")
+		return INVALID_VALUE
+	}
+	num := lower_expr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	vals := make([]Value_ID, len(e.args) + 1)
+	defer delete(vals)
+	vals[0] = num
+	for a, i in e.args {
+		v := lower_expr(l, a)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, a.type) == .Float || value_class(l.tt, a.type) == .Pair_Int || value_class(l.tt, a.type) == .Pair_Float {
+			lower_fail(l, "syscall argument of unsupported type")
+			return INVALID_VALUE
+		}
+		vals[i + 1] = v
+	}
+	start := u32(len(l.fn.operands))
+	append(&l.fn.operands, ..vals)
+	return append_inst(&l.b, Inst{kind = .Syscall, type = ret_type, args_start = start, args_len = u16(len(vals))})
 }
 
 // lower_literal lowers a struct/array literal: a zeroed padded alloca with

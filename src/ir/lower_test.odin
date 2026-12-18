@@ -2045,6 +2045,29 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Syscall lowering: the number in rax, six argument registers, the
+		// result word, with other values live across the call.
+		"syscall_basic",
+		`package main
+import "core:sys/linux"
+mmap_page :: #force_no_inline proc(a, b, c: uintptr) -> uintptr {
+	x := a + 1
+	y := b + 2
+	z := c + 3
+	p := linux.syscall(linux.SYS_mmap, uintptr(0), uintptr(4096), uintptr(3), uintptr(0x22), uintptr(0xffffffffffffffff), uintptr(0))
+	q := linux.syscall(linux.SYS_mmap, uintptr(0), uintptr(8192), uintptr(3), uintptr(0x22), uintptr(0xffffffffffffffff), uintptr(0))
+	r := x + y + z
+	if p > 0xffff { _ = linux.syscall(linux.SYS_munmap, p, uintptr(4096)) }
+	if q > 0xffff { _ = linux.syscall(linux.SYS_munmap, q, uintptr(8192)) }
+	return r
+}
+main :: proc() -> int {
+	if mmap_page(1, 2, 3) != 12 { return 1 }
+	if int(linux.syscall(linux.SYS_getpid)) <= 0 { return 2 }
+	return 42
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {

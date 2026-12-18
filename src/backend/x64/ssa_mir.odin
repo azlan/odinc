@@ -82,7 +82,8 @@ M_Op :: enum u8 {
 	Store_Stack, // [rsp + a.disp] = b; type = stored type (outgoing call args)
 
 	// Calls and returns.
-	Call, // imm = callee procedure index
+	Call,    // imm = callee procedure index
+	Syscall, // the args were moved into the ABI registers; the result is in rax
 	Ret,  // jump to the shared epilogue
 	Trap, // call the shared bounds-failure helper, then ud2
 	// Write the message at [a] (imm bytes) to stderr, exit(1), ud2.
@@ -245,6 +246,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Store: return "store"
 	case .Store_Stack: return "store_stack"
 	case .Call: return "call"
+	case .Syscall: return "syscall"
 	case .Ret: return "ret"
 	case .Trap: return "trap"
 	case .Abort: return "abort"

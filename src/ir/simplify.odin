@@ -541,7 +541,7 @@ store_load_forward :: proc(fn: ^Function, tt: ^types.Table) -> int {
 				}
 				parent[int(inst.result)] = val
 				forwarded += 1
-			case .Blit, .Mem_Zero, .Call:
+			case .Blit, .Mem_Zero, .Call, .Syscall:
 				valid = false
 			}
 		}
@@ -561,7 +561,7 @@ is_dce_root :: proc(kind: Inst_Kind) -> bool {
 		return true
 	}
 	#partial switch kind {
-	case .Store, .Blit, .Mem_Zero, .Call:
+	case .Store, .Blit, .Mem_Zero, .Call, .Syscall:
 		return true
 	}
 	return false

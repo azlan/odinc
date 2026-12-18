@@ -108,6 +108,10 @@ Inst_Kind :: enum u8 {
 	// Calls.
 	Call,
 
+	// System call: args = the number, then up to six arguments; the result
+	// (if any) is the return word.
+	Syscall,
+
 	// Control flow.
 	Br,
 	Cond_Br,

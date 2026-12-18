@@ -802,6 +802,38 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg(x)})
 		m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
 
+	case .Syscall:
+		// Linux x86-64: number in rax, arguments in rdi, rsi, rdx, r10, r8, r9
+		// (7 = the number plus six arguments). The moves form one parallel
+		// group so argument registers that feed each other are ordered.
+		if len(args) < 1 || len(args) > 7 {
+			sel_fail(s, "syscall argument count")
+			return
+		}
+		if inst.result != ir.INVALID_VALUE && sel_pair_operand(s, inst.result) {
+			sel_fail(s, "2-word syscall result")
+			return
+		}
+		s.mir.next_par += 1
+		par := s.mir.next_par
+		arg_regs := [6]Reg{.RDI, .RSI, .RDX, .R10, .R8, .R9}
+		for a, i in args {
+			v := sel_vreg(s, a)
+			if s.failed {
+				return
+			}
+			dst := i == 0 ? m_gp(.RAX) : m_gp(arg_regs[i - 1])
+			m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = dst, a = m_vreg(v), par = par})
+		}
+		m_emit(s.mir, M_Instr{op = .Syscall})
+		if inst.result != ir.INVALID_VALUE {
+			v := sel_vreg(s, inst.result)
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RAX)})
+		}
+
 	case .Call:
 		sel_call(s, inst)
 
