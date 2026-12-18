@@ -47,6 +47,12 @@ Parser :: struct {
 	allow_unambiguous_literal: bool,
 	in_foreign_block: bool,
 	in_when_statement: bool,
+	// Set while parsing a `do` body statement: a simple statement there
+	// still expects its terminator before a following `else` on the line.
+	in_do_body: bool,
+	// Position of the last `do`-body semicolon error, to report it once
+	// even though both parse_value_decl and parse_stmt_inner check.
+	do_semi_err_pos: u32,
 	curr_proc:      ^Node,
 
 	// Small model of the official build context used by `#+` file tags.
@@ -328,6 +334,17 @@ expect_semicolon :: proc(p: ^Parser) {
 		return
 	}
 	if p.curr_token.line == p.tokens[p.prev_index].line {
+		if p.in_do_body {
+			// Production wording for a `do` body statement missing its
+			// terminator (`if x do y = 1 else ...`): report at the
+			// offending token and leave it for the enclosing if/when.
+			if p.do_semi_err_pos != p.curr_token.pos {
+				p.do_semi_err_pos = p.curr_token.pos
+				pp := token_to_string(p.curr_token)
+				syntax_error(p, p.curr_token, "expected ';', got '%s'", pp)
+			}
+			return
+		}
 		pp := token_to_string(p.curr_token)
 		syntax_error(p, token_pos_end(p.tokens[p.prev_index]), "Expected ';', got %s", pp)
 		fix_advance_to_next_stmt(p)

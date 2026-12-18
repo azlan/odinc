@@ -37,11 +37,11 @@ convert_stmt_to_body :: proc(p: ^Parser, stmt: ^Node) -> ^Node {
 		return nil
 	}
 	if stmt.kind == .Block_Stmt {
-		syntax_error(p, token_of_node(stmt), "Expected a normal statement rather than a block statement")
+		syntax_error(p, token_of_node(stmt), "expected a normal statement rather than a block statement")
 		return stmt
 	}
 	if stmt.kind == .Empty_Stmt {
-		syntax_error(p, token_of_node(stmt), "Expected a non-empty statement")
+		syntax_error(p, token_of_node(stmt), "expected a non-empty statement")
 	}
 	// The wrapper block spans exactly the wrapped statement: using the
 	// parser's surrounding tokens here would make a multi-line body look
@@ -82,9 +82,13 @@ parse_do_body :: proc(p: ^Parser, token: Token, msg: string) -> ^Node {
 	prev_allow_newline := p.allow_newline
 	p.expr_level = 0
 	p.allow_newline = false
-	body := convert_stmt_to_body(p, parse_stmt(p))
+	prev_in_do := p.in_do_body
+	p.in_do_body = true
+	stmt := parse_stmt(p)
+	p.in_do_body = prev_in_do
+	body := convert_stmt_to_body(p, stmt)
 	if token.kind != .Token_Invalid && !ast_on_same_line(p, token, body) {
-		syntax_error(p, body == nil ? token : token_of_node(body), "The body of a 'do' must be on the same line as %s", msg)
+		syntax_error(p, body == nil ? token : token_of_node(body), "the body of a 'do' must be on the same line as %s", msg)
 	}
 	p.expr_level = prev_expr_level
 	p.allow_newline = prev_allow_newline
