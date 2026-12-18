@@ -111,6 +111,9 @@ Unroll_Arg :: struct {
 	name: string,
 	name_pos: int,
 	expr: ^Expr,
+	// Source location of the `#unroll` directive (set on the first
+	// argument), used by the runtime tail check's diagnostic.
+	loc: ^Call_Loc,
 }
 
 // Unroll_Tail is the `tail=` option of `#unroll(N, tail=...)`, mirroring

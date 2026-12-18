@@ -195,7 +195,7 @@ lower_stmt_raw :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			// `#unroll(...)` before a non-range for: sema allows only a count
 			// of 1 there.
 			s.unroll = true
-			s.unroll_args = lower_unroll_args(l, n.list2)
+			s.unroll_args = lower_unroll_args(l, n.list2, int(n.begin))
 		}
 		return s
 
@@ -377,7 +377,7 @@ lower_switch_cases :: proc(l: ^Lower, body: ^Node, is_type_switch: bool) -> []as
 
 // lower_unroll_args converts the arguments of `#unroll(...)` to the AST form,
 // keeping named arguments (`tail=.None`) intact for sema.
-lower_unroll_args :: proc(l: ^Lower, nodes: []^Node) -> []ast.Unroll_Arg {
+lower_unroll_args :: proc(l: ^Lower, nodes: []^Node, unroll_pos: int) -> []ast.Unroll_Arg {
 	if nodes == nil {
 		return nil
 	}
@@ -396,7 +396,32 @@ lower_unroll_args :: proc(l: ^Lower, nodes: []^Node) -> []ast.Unroll_Arg {
 			args[i].expr = lower_expr(l, n)
 		}
 	}
+	if len(args) > 0 {
+		// The first argument carries the directive's source location.
+		cl := new_call_loc_node(l)
+		cl.file = l.src.path
+		cl.line, cl.col = lower_line_position(l, u32(unroll_pos))
+		args[0].loc = cl
+	}
 	return args
+}
+
+// string_lit_expr makes a string literal expression that owns its bytes.
+string_lit_expr :: proc(l: ^Lower, text: string, pos: int) -> ^ast.Expr {
+	e := new_expr_node(l)
+	e.kind = .String_Literal
+	e.pos = pos
+	e.string_bytes = make([]u8, len(text))
+	copy(e.string_bytes, text)
+	return e
+}
+
+int_lit_expr :: proc(l: ^Lower, v: int, pos: int) -> ^ast.Expr {
+	e := new_expr_node(l)
+	e.kind = .Int_Literal
+	e.pos = pos
+	e.int_value = u64(v)
+	return e
 }
 
 // unroll_tail_is_none reports whether a `#unroll(...)` argument list asks for
@@ -702,9 +727,13 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			marker.kind = .Call
 			marker.pos = p0
 			marker.name = "__unroll_tail_error"
-			marker.args = arena_slice(^ast.Expr, l, 2)
+			marker.args = arena_slice(^ast.Expr, l, 5)
 			marker.args[0] = mk_rem(l, end_name, var_name, inclusive, p0)
 			marker.args[1] = lower_expr(l, count_node)
+			marker.args[2] = string_lit_expr(l, l.src.path, p0)
+			line_um, col_um := lower_line_position(l, n.begin)
+			marker.args[3] = int_lit_expr(l, line_um, p0)
+			marker.args[4] = int_lit_expr(l, col_um, p0)
 			marker_stmt := new_stmt_node(l)
 			if tail_check_needed {
 				marker_stmt.kind = .Expr
@@ -754,11 +783,31 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		block := new_stmt_node(l)
 		block.kind = .Block
 		block.pos = int(name_pos)
+		// A constant-range tail=.None is checked at compile time by sema.
+		count_check: ^ast.Stmt = nil
+		if count_node != nil && unroll_tail_is_none(n.list2) {
+			call := new_expr_node(l)
+			call.kind = .Call
+			call.pos = int(name_pos)
+			call.name = "__unroll_tail_count_check"
+			call.args = arena_slice(^ast.Expr, l, 4)
+			call.args[0] = lower_expr(l, rhs.a)
+			call.args[1] = lower_expr(l, rhs.b)
+			call.args[2] = lower_expr(l, count_node)
+			call.args[3] = int_lit_expr(l, inclusive ? 1 : 0, int(name_pos))
+			count_check = new_stmt_node(l)
+			count_check.kind = .Expr
+			count_check.pos = int(n.begin)
+			count_check.expr = call
+		}
 		count := 2
 		if idx_decl != nil {
 			count += 1
 		}
 		if init != nil {
+			count += 1
+		}
+		if count_check != nil {
 			count += 1
 		}
 		bl := arena_slice(^ast.Stmt, l, count)
@@ -769,6 +818,10 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		if idx_decl != nil {
 			bl[off] = idx_decl
+			off += 1
+		}
+		if count_check != nil {
+			bl[off] = count_check
 			off += 1
 		}
 		bl[off] = end_decl
@@ -786,7 +839,7 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 	s.reverse = n.is_reverse
 	if n.list2 != nil {
 		s.unroll = true
-		s.unroll_args = lower_unroll_args(l, n.list2)
+		s.unroll_args = lower_unroll_args(l, n.list2, int(n.begin))
 	}
 	if len(n.list) > 0 {
 		names := arena_slice(string, l, len(n.list))

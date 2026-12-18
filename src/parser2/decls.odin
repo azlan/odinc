@@ -728,6 +728,8 @@ parse_unrolled_for_loop :: proc(p: ^Parser, unroll_token: Token) -> ^Node {
 
 	loop := parse_for_stmt(p)
 	if loop != nil {
+		// Like the oracle, the loop's position is the `#unroll` token.
+		loop.begin = unroll_token.pos
 		#partial switch loop.kind {
 		case .Range_Stmt:
 			// The arguments ride on the node (list2) for lowering; an empty

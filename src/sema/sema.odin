@@ -29052,7 +29052,7 @@ iterable_const_len :: proc(c: ^Checker, ty: types.ID) -> (int, bool) {
 // leftover: the runtime's unroll tail check when its procedure is available
 // (it prints the diagnostic and bounds-traps), a plain trap otherwise.
 @(private)
-make_unroll_tail_error :: proc(c: ^Checker, pos: int, left: ^ast.Expr, n_expr: ^ast.Expr) -> ^ast.Stmt {
+make_unroll_tail_error :: proc(c: ^Checker, pos: int, left: ^ast.Expr, n_expr: ^ast.Expr, loc_file: string, loc_line, loc_col: i32) -> ^ast.Stmt {
 	s := synth_stmt(.Expr, pos)
 	rp := runtime_name_prefix(c)
 	base := "unroll_tail_error_contextless"
@@ -29092,10 +29092,12 @@ make_unroll_tail_error :: proc(c: ^Checker, pos: int, left: ^ast.Expr, n_expr: ^
 	file := new(ast.Expr)
 	file.kind = .String_Literal
 	file.pos = pos
-	file.string_bytes = make([]u8, 0)
+	// A copy: the literal owns its bytes like any parser string literal.
+	file.string_bytes = make([]u8, len(loc_file))
+	copy(file.string_bytes, loc_file)
 	call.args[0] = file
-	call.args[1] = synth_int(0, pos) // line
-	call.args[2] = synth_int(0, pos) // column
+	call.args[1] = synth_int(u64(u32(loc_line)), pos)
+	call.args[2] = synth_int(u64(u32(loc_col)), pos)
 	call.args[3] = left
 	call.args[4] = n_expr
 	s.expr = call
@@ -29199,13 +29201,47 @@ immutable_root :: proc(c: ^Checker, e: ^checked.Expr) -> (name: string, immutabl
 }
 
 check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
-	// Internal marker from the range desugar: the tail=.None runtime check,
-	// resolved here because only the checker knows the runtime's name.
-	if stmt.kind == .Expr && stmt.expr != nil && stmt.expr.kind == .Call && stmt.expr.name == "__unroll_tail_error" && len(stmt.expr.args) == 2 {
-		if c.no_bounds_depth > 0 || c.procedure.no_bounds_check {
+	// Internal markers from the range desugar (ranges are desugared before
+	// sema), resolved here because only the checker knows the runtime's name
+	// and can evaluate constants.
+	if stmt.kind == .Expr && stmt.expr != nil && stmt.expr.kind == .Call {
+		if stmt.expr.name == "__unroll_tail_error" && len(stmt.expr.args) == 5 {
+			if c.no_bounds_depth > 0 || c.procedure.no_bounds_check {
+				return new_stmt(c, .Block, stmt.pos), true
+			}
+			loc_file := ""
+			line, col: i32
+			if a := stmt.expr.args[2]; a != nil && a.kind == .String_Literal {
+				loc_file = string(a.string_bytes)
+			}
+			if a := stmt.expr.args[3]; a != nil && a.kind == .Int_Literal {
+				line = i32(a.int_value)
+			}
+			if a := stmt.expr.args[4]; a != nil && a.kind == .Int_Literal {
+				col = i32(a.int_value)
+			}
+			return check_stmt(c, make_unroll_tail_error(c, stmt.pos, stmt.expr.args[0], stmt.expr.args[1], loc_file, line, col))
+		}
+		if stmt.expr.name == "__unroll_tail_count_check" && len(stmt.expr.args) == 4 {
+			// #unroll(N, tail=.None) over a constant range: the length must be
+			// a multiple of N.
+			low_v, low_ok := const_eval_quiet(c, stmt.expr.args[0], types.INVALID)
+			high_v, high_ok := const_eval_quiet(c, stmt.expr.args[1], types.INVALID)
+			count_v, count_ok := const_eval_quiet(c, stmt.expr.args[2], types.INVALID)
+			inclusive := stmt.expr.args[3] != nil && stmt.expr.args[3].kind == .Int_Literal && stmt.expr.args[3].int_value != 0
+			if low_ok && high_ok && count_ok && !low_v.int_wide && !high_v.int_wide && !count_v.int_wide {
+				total := i64(high_v.int_value) - i64(low_v.int_value)
+				if inclusive {
+					total += 1
+				}
+				n_cc := i64(count_v.int_value)
+				if n_cc > 1 && total >= 0 && total % n_cc != 0 {
+					diag.add(c.diags, stmt.pos, "#unroll(%d, tail=.None) needs a count that is a multiple of %d, got %d", n_cc, n_cc, total)
+					return nil, false
+				}
+			}
 			return new_stmt(c, .Block, stmt.pos), true
 		}
-		return check_stmt(c, make_unroll_tail_error(c, stmt.pos, stmt.expr.args[0], stmt.expr.args[1]))
 	}
 	// NOTE: defer inside the if-block would run at if-scope exit, not here.
 	nbc_added := stmt.no_bounds_check
@@ -31202,7 +31238,15 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				left.right = synth_ident(idx_name, pos)
 				tail_if.body = make([]^ast.Stmt, 1)
 				if tail_check {
-					tail_if.body[0] = make_unroll_tail_error(c, pos, left, synth_int(u64(unroll.count), pos))
+					loc_file := ""
+					loc_line, loc_col: i32
+					if len(stmt.unroll_args) > 0 && stmt.unroll_args[0].loc != nil {
+						cl := stmt.unroll_args[0].loc
+						loc_file = cl.file
+						loc_line = i32(cl.line)
+						loc_col = i32(cl.col)
+					}
+					tail_if.body[0] = make_unroll_tail_error(c, pos, left, synth_int(u64(unroll.count), pos), loc_file, loc_line, loc_col)
 				} else {
 					tail_if.body[0] = synth_stmt(.Break, pos)
 				}
