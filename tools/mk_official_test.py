@@ -221,17 +221,28 @@ for f, txt in sources:
     txt = re.sub(r'^\s*#\+.*$', collect_tag, txt, flags=re.M)
     # remove package line
     txt2 = re.sub(r'^\s*package\s+[A-Za-z_][A-Za-z0-9_]*\s*$', '', txt, count=1, flags=re.M)
-    # extract imports lines (could span? usually one line)
+    # extract imports lines (could span? usually one line). `@(private)` on an
+    # import is legal in a library package but rejected in package main, which
+    # the merged harness always is - and in a single merged file it is
+    # meaningless, so drop it.
     def collect_imp(m):
-        imports.append(m.group(0).strip())
+        line = m.group(0).strip()
+        def clean_attr(attr):
+            parts = [p.strip() for p in attr.group(1).split(',') if p.strip() and p.strip() != 'private']
+            return '@(' + ', '.join(parts) + ')' if parts else ''
+        line = re.sub(r'@\(([^)]*)\)', clean_attr, line)
+        imports.append(line)
         return ''
     txt2 = import_re.sub(collect_imp, txt2)
     bodies.append(f'// ---- {f.name} ----\n' + txt2)
-# dedupe imports by exact string, but if core:fmt/os missing add aliases
+# dedupe imports by exact string (whitespace-normalized: official test files
+# align their import lines with different padding), but if core:fmt/os missing
+# add aliases
 seen=set(); imp_lines=[]
 for im in imports:
-    if im not in seen:
-        seen.add(im); imp_lines.append(im)
+    key = ' '.join(im.split())
+    if key not in seen:
+        seen.add(key); imp_lines.append(im)
 def has_import(path):
     return any(re.search(r'import\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?"'+re.escape(path)+'"', im) for im in imp_lines)
 if not has_import('core:fmt'):
