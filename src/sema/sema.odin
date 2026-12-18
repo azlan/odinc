@@ -21229,14 +21229,16 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 						return nil
 					}
 					exp_base2 := strip_distinct_id(&c.program.types, arr_res2)
-					if types.kind_of(&c.program.types, exp_base2) == .Array || types.kind_of(&c.program.types, exp_base2) == .Simd {
+					exp_kind2 := types.kind_of(&c.program.types, exp_base2)
+					if exp_kind2 == .Array || exp_kind2 == .Simd || exp_kind2 == .Soa {
 						expected_arr_id2 = arr_res2
 						elem_id2 = types.elem_of(&c.program.types, exp_base2)
 					}
 				}
 			} else if c.expected_type != types.INVALID {
 				exp_base2 := strip_distinct_id(&c.program.types, c.expected_type)
-				if types.kind_of(&c.program.types, exp_base2) == .Array || types.kind_of(&c.program.types, exp_base2) == .Simd {
+				exp_kind2 := types.kind_of(&c.program.types, exp_base2)
+				if exp_kind2 == .Array || exp_kind2 == .Simd || exp_kind2 == .Soa {
 					expected_arr_id2 = c.expected_type
 					elem_id2 = types.elem_of(&c.program.types, exp_base2)
 				}

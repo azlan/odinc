@@ -7637,6 +7637,25 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Designated #soa literals: a range key fills every slot it covers, gaps stay
+# zero, and a #soa fixed literal keeps its declared length.
+build_and_run soa_fixed_keyed_literal 42 'package main
+main :: proc() -> int {
+	V :: struct { a: i32, b: f64, c: f64 }
+	sparse := #soa[4]V{
+		0 ..= 1 = {a = 7, b = 7.0, c = 7.0},
+		3 = {a = 9, b = 9.0, c = 9.0},
+	}
+	if sparse[0] != (V{7, 7.0, 7.0}) { return 1 }
+	if sparse[1] != (V{7, 7.0, 7.0}) { return 2 }
+	if sparse[2] != (V{}) { return 3 }
+	if sparse[3] != (V{9, 9.0, 9.0}) { return 4 }
+	e: #soa[4]V
+	e = #soa[4]V{3 = {a = 6, b = 6.0, c = 6.0}}
+	if e[0] != (V{}) || e[3] != (V{6, 6.0, 6.0}) { return 5 }
+	return 42
+}'
+
 build_and_run overflow128_intrinsics 42 'package main
 import "base:intrinsics"
 main :: proc() -> int {
