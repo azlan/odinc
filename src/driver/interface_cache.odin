@@ -53,6 +53,16 @@ interface_cache_enabled :: proc() -> bool {
 	return true
 }
 
+// build_iface_enabled is ODINC_BUILD_IFACE=1: use the interface store to
+// prune packages while building too. Off by default: a pruned build must
+// replay every procedure of a pruned package from the package emission store,
+// and that store's coverage is not complete yet (helper-using procedures,
+// unclassifiable relocations), so an attempt can fall back to a full build.
+build_iface_enabled :: proc() -> bool {
+	v, ok := os.lookup_env("ODINC_BUILD_IFACE", context.allocator)
+	return ok && v != "" && v != "0"
+}
+
 // interface_keys derives one key per loaded package (index 0 is the main
 // package, which is never stored). Dependencies are resolved first; a package
 // left in an import cycle simply gets a zero key and never hits.

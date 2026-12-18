@@ -9457,6 +9457,119 @@ else
 	fail=$((fail + 1))
 fi
 
+# Interface pruning for builds (ODINC_BUILD_IFACE=1, needs the package
+# emission store): a pruned package's procedures must replay, otherwise the
+# build retries from source. Both outcomes must produce the right program.
+# Repeated (the store poisoning this guards against was intermittent): a stub
+# record must never be stored for an interface-backed procedure.
+echo "== build interface pruning =="
+
+for bi_round in 1 2 3; do
+	BI_DIR="$TMP/biface_$bi_round"
+	BI_CACHE="$TMP/biface_cache_$bi_round"
+	mkdir -p "$BI_DIR/dep"
+
+	bi_build() {
+		env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=1 ODINC_PKG_EMIT_DEBUG=1 "$ODIN_BIN" "$@"
+	}
+
+	cat > "$BI_DIR/dep/dep.odin" <<'EOF'
+package dep
+
+Holder :: struct { v: int }
+
+value :: proc() -> int { return 7 }
+make_holder :: proc(x: int) -> Holder { return Holder{x} }
+EOF
+
+	cat > "$BI_DIR/main.odin" <<'EOF'
+package main
+import "dep"
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() -> int {
+	puts("biface")
+	return dep.value() + dep.make_holder(3).v
+}
+EOF
+
+	# 1. Fully covered: the pruned build replays, does not retry, and matches
+	# a normal build's behavior and procedure set (the pruned program may lay
+	# the same procedures out in a different order).
+	bi_ok=0
+	if bi_build build "$BI_DIR/main.odin" -o "$BI_DIR/prog" >/dev/null 2>&1 &&
+	   ep_run_exit "$BI_DIR/prog" 10; then
+		sed -i 's/dep.make_holder(3).v/dep.make_holder(4).v/' "$BI_DIR/main.odin"
+		if ODINC_SYM_MAP="$BI_DIR/sym_prog" bi_build build -show-timings "$BI_DIR/main.odin" -o "$BI_DIR/prog" 2>"$TMP/bi1.err" &&
+		   ep_run_exit "$BI_DIR/prog" 11 &&
+		   ! grep -q "build interface: emission replay miss" "$TMP/bi1.err" &&
+		   grep -qE "interface load [0-9.]+ ms \([1-9][0-9]* hit\)" "$TMP/bi1.err"; then
+			env ODINC_SYM_MAP="$BI_DIR/sym_full" ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$TMP/biface_full_$bi_round" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$BI_DIR/main.odin" -o "$BI_DIR/prog_full" >/dev/null 2>&1
+			if ep_run_exit "$BI_DIR/prog_full" 11 &&
+			   diff -q <(awk '{print $2}' "$BI_DIR/sym_prog" | sort) <(awk '{print $2}' "$BI_DIR/sym_full" | sort) >/dev/null; then
+				bi_ok=1
+			fi
+		fi
+	fi
+	if (( bi_ok == 1 )); then
+		echo "ok   build_iface_prunes_and_matches (round $bi_round)"
+		pass=$((pass + 1))
+	else
+		echo "FAIL build_iface_prunes_and_matches (round $bi_round)" >&2
+		cat "$TMP/bi1.err" >&2
+		fail=$((fail + 1))
+	fi
+
+	# 2. A pruned procedure that cannot be replayed aborts emission and the
+	# build retries from source (never an empty body, never a loop).
+	cat > "$BI_DIR/dep/dep.odin" <<'EOF'
+package dep
+
+Holder :: struct { v: int }
+
+lookup :: proc(k: int) -> int {
+	m := map[int]int{1 = 2, 3 = 4}
+	return m[k]
+}
+EOF
+	cat > "$BI_DIR/retry.odin" <<'EOF'
+package main
+import "dep"
+
+foreign import libc "system:c"
+foreign libc {
+	puts :: proc(s: cstring) -> i32 ---
+}
+
+main :: proc() -> int {
+	puts("retry")
+	return dep.lookup(3)
+}
+EOF
+	if bi_build build "$BI_DIR/retry.odin" -o "$BI_DIR/retry" >"$TMP/bi0.out" 2>"$TMP/bi0.err" &&
+	   ep_run_exit "$BI_DIR/retry" 4; then
+		sed -i 's/return dep.lookup(3)/return dep.lookup(3) + 1/' "$BI_DIR/retry.odin"
+		if bi_build build -show-timings "$BI_DIR/retry.odin" -o "$BI_DIR/retry" 2>"$TMP/bi2.err" &&
+		   ep_run_exit "$BI_DIR/retry" 5 &&
+		   grep -q "build interface: emission replay miss" "$TMP/bi2.err"; then
+			echo "ok   build_iface_retries_on_replay_miss (round $bi_round)"
+			pass=$((pass + 1))
+		else
+			echo "FAIL build_iface_retries_on_replay_miss (round $bi_round): expected a retry with the right result" >&2
+			cat "$TMP/bi2.err" >&2
+			fail=$((fail + 1))
+		fi
+	else
+		echo "FAIL build_iface_retries_on_replay_miss (round $bi_round): initial build failed" >&2
+		cat "$TMP/bi0.err" >&2
+		fail=$((fail + 1))
+	fi
+done
+
 # Parser robustness: constructs the production parser used to reject or crash
 # on (see docs/parser_corpus_robustness.md). Each case must compile and run.
 build_and_run range_two_vars 93 'package main

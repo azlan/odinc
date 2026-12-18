@@ -137,6 +137,10 @@ Deferred_Proc_Kind :: enum u8 { None, In, Out, In_Out, In_By_Ptr, Out_By_Ptr, In
 
 Procedure :: struct {
 	name: string,
+	// Materialized from a package interface (signature and flags only, no
+	// checked body). Such a procedure must never be emitted unless its code
+	// comes from an emission cache.
+	from_interface: bool,
 	deferred_kind: Deferred_Proc_Kind,
 	deferred_name: string,
 	deferred_proc: int,

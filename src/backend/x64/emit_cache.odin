@@ -536,6 +536,9 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 		stats.replayed = false
 	}
 	emit_module_full(&m, offsets, freestanding, capture_ptr, pkg_cache)
+	if pkg_cache != nil && pkg_cache.aborted {
+		return Emitted_Module{failed = true}
+	}
 	image := finish_module(&m, offsets, nil)
 	dump_sym_map(program, offsets)
 	if pkg_cache != nil {

@@ -31291,6 +31291,20 @@ Package_Interfaces :: struct {
 	incomplete: bool,
 }
 
+// iface_package_skipped reports whether `name` belongs to a package that was
+// served from its interface (its AST is absent).
+@(private)
+iface_package_skipped :: proc(interfaces: ^Package_Interfaces, name: string) -> bool {
+	if interfaces == nil || interfaces.skipped == nil {
+		return false
+	}
+	p := types.package_index_of_name(name)
+	if p <= 0 {
+		return false
+	}
+	return interfaces.skipped[p]
+}
+
 // Pending_Global_Init is one imported runtime-init descriptor whose target is
 // still a name: it is resolved after every global and procedure exists.
 @(private)
@@ -31379,8 +31393,8 @@ check :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = false, 
 	return check_impl(file, diags, reachable_only, show_timings, nil, skip_imported_bodies, validated_stdlib, checked_stdlib_out, interfaces, capture_insts)
 }
 
-check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session, capture_insts: bool = false) -> (program: checked.Program, ok: bool) {
-	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, nil, capture_insts)
+check_with_session :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool, show_timings: bool, session: ^Session, capture_insts: bool = false, interfaces: ^Package_Interfaces = nil) -> (program: checked.Program, ok: bool) {
+	return check_impl(file, diags, reachable_only, show_timings, session, false, nil, nil, interfaces, capture_insts)
 }
 
 @(private)
@@ -32840,10 +32854,14 @@ types.add_alias(&program.types, cd.name, tid)
 		if reachable_only && !ast_needed[apd_index] {
 			continue
 		}
-		if rec_pi, ok_pi := iface_procs[apd.name]; ok_pi && rec_pi.param_count == len(apd.params) {
+		if rec_pi, ok_pi := iface_procs[apd.name]; ok_pi && rec_pi.param_count == len(apd.params) && iface_package_skipped(interfaces, apd.name) {
 			// Signature from the package interface: identical locals,
-			// returns and flags, so calls resolve exactly as usual.
+			// returns and flags, so calls resolve exactly as usual. Only for
+			// packages whose AST was skipped: a parsed package must be
+			// checked from source, because its checked bodies are what
+			// emission consumes (an interface-backed procedure has none).
 			cp_pi := proc_from_interface(rec_pi, &apd)
+			cp_pi.from_interface = true
 			sig_pi := len(program.procs)
 			proc_index_of_apd[apd_index] = sig_pi
 			append_fast(&program.procs, cp_pi)

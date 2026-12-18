@@ -568,6 +568,9 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 	module: x64.Emitted_Module
 	if !has_foreign {
 		module = x64.emit_module_cached(program, true, cache, changed, cache_alloc, stats, backend, regalloc, passes, pkg_cache)
+		if module.failed {
+			return nil, false
+		}
 		if show_timings && backend == .SSA {
 			fmt.eprintfln("timings: ssa backend: %d proc(s) emitted, %d fell back to direct, %d vreg(s), %d spilled, %d in register(s), %d folded reload(s), %d coalesced move(s), %d split(s), %d remat use(s), %d 2-word value(s), %d peep(s)", module.ssa_procs, module.ssa_fallbacks, module.ssa_vregs, module.ssa_spilled, module.ssa_in_regs, module.ssa_folds, module.ssa_coalesced, module.ssa_splits, module.ssa_remat, module.ssa_pair_regs, module.ssa_peeps)
 			fmt.eprintfln("timings: ssa passes: %d alloca(s) promoted, %d const fold(s), %d copy/phi unified, %d CSE(s), %d load(s) forwarded, %d inst(s) eliminated, %d block(s) removed", module.ssa_promoted, module.ssa_folded, module.ssa_unified, module.ssa_cse, module.ssa_forwarded, module.ssa_eliminated, module.ssa_blocks)
@@ -598,6 +601,9 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 		}
 		t_emit0 := time.tick_now()
 		module = x64.emit_module_cached(program, false, cache, changed, cache_alloc, stats, backend, regalloc, passes, pkg_cache)
+		if module.failed {
+			return nil, false
+		}
 		if show_timings {
 			fmt.eprintfln("timings: emit %.1f ms", time.duration_milliseconds(time.tick_diff(t_emit0, time.tick_now())))
 			if backend == .SSA {
@@ -717,7 +723,7 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 //   - self-contained programs: freestanding entry + built-in static linker;
 //   - programs declaring foreign procedures: C-ABI main + built-in dynamic linker
 //     using the system ELF interpreter and libc (no system ld subprocess).
-compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, llvm_mode: Llvm_Mode = .Off) -> bool {
+compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = false, show_timings: bool = false, enable_cache: bool = true, backend: x64.Backend = .Direct, regalloc: x64.Regalloc_Mode = .Linear, passes: ir.Pass_Mode = .Basic, llvm_mode: Llvm_Mode = .Off, prune: bool = true) -> bool {
 	sema.set_test_mode(test_mode)
 	t_total0 := time.tick_now()
 	ar := arena.make()
@@ -744,6 +750,16 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	// cache nor the incremental daemon is used for it (see
 	// docs/llvm_backend_design.md).
 	cache_on := enable_cache && !cache_disabled() && llvm_mode == .Off
+	// A pruned build's import fingerprint equals a full build's (pruned
+	// packages contribute their real content fingerprints), so its image must
+	// live in its own key space: a full build must never be served a pruned
+	// image. The marker is added whenever this run may prune, before any
+	// cache lookup, so the whole key space stays consistent.
+	prune_on := prune && cache_on && backend == .Direct && package_emit_cache_enabled() && interface_cache_enabled() && build_iface_enabled()
+	if prune_on {
+		marker := [1]u8{7}
+		packages.fingerprint_add_bytes(&cc.context_key, marker[:])
+	}
 	abs_src := src_path
 	if cache_on {
 		cache_prepare_context(&cc, src_path, text, test_mode)
@@ -852,8 +868,18 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	if cache_on && inc_state != nil {
 		rewrite_out = &inc_state.rewriting
 	}
+	// Interface pruning for builds: a package with a validated interface
+	// manifest is served from its interface and its files are never read.
+	pruner_state: Interface_Pruner
+	pruner: packages.Package_Pruner
+	if prune_on {
+		pruner_state.dir = cache_dir()
+		pruner_state.compiler_fp = compiler_fingerprint()
+		pruner = packages.Package_Pruner{user_data = &pruner_state, try_prune = interface_prune_try}
+	}
+	defer interface_pruner_destroy(&pruner_state)
 	t_load0 := time.tick_now()
-	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out)
+	loaded, loaded_ok := packages.load_program(src_path, ast_file, &diags, show_timings, precheck, cc.seed_fp, fp_ptr, manifest_ptr, rewrite_out, pruner)
 	if cc.hit {
 		if cache_on {
 			cache_write_manifest(&cc, manifest_ptr)
@@ -893,6 +919,50 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		x64.pkg_emit_cache_init(&pkg_cache, cache_dir(), pkg_emit_keys)
 		pkg_cache_ptr = &pkg_cache
 	}
+
+	// Package interfaces for the pruned packages. Pure cache: any
+	// inconsistency retries from source (the recursive call below).
+	iface_load: Interface_Load
+	defer interface_load_destroy(&iface_load)
+	iface_ptr: ^sema.Package_Interfaces
+	has_skips := false
+	if prune_on {
+		iface_keys := interface_keys(&loaded, compiler_fingerprint())
+		iface_load = interface_load(iface_keys)
+		iface_load.interfaces.skipped = make(map[int]bool)
+		for p, i in loaded.packages {
+			if p.skipped {
+				iface_load.interfaces.skipped[i] = true
+				has_skips = true
+			}
+		}
+		if has_skips {
+			for i in 0 ..< len(iface_load.keys) {
+				if !iface_load.interfaces.skipped[i] {
+					continue
+				}
+				if _, hit := iface_load.interfaces.by_package[i]; !hit {
+					return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
+				}
+			}
+		}
+		// A build only consumes an interface for a package whose AST is
+		// absent: a parsed package must be checked from source because
+		// emission needs its checked bodies.
+		for i in 0 ..< len(iface_load.keys) {
+			if i == 0 || iface_load.interfaces.skipped[i] {
+				continue
+			}
+			if _, hit := iface_load.interfaces.by_package[i]; hit {
+				delete_key(&iface_load.interfaces.by_package, i)
+			}
+		}
+		iface_ptr = &iface_load.interfaces
+		if show_timings {
+			fmt.eprintfln("timings: interface load %.1f ms (%d hit)", time.duration_milliseconds(time.tick_diff(t_load0, time.tick_now())), iface_load.hits)
+		}
+	}
+
 
 	if test_mode {
 		test_names := make([dynamic]string)
@@ -937,21 +1007,63 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	program: checked.Program
 	checked_ok: bool
 	if cache_on && inc_state != nil {
-		program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on)
+		program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on, iface_ptr)
 	} else {
-		program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, nil, pkg_emit_on)
+		program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, pkg_emit_on)
 	}
 	if show_timings {
 		fmt.eprintfln("timings: sema %.1f ms", time.duration_milliseconds(time.tick_diff(t_sema0, time.tick_now())))
 	}
+	if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" && has_skips {
+		empty := 0
+		iface := 0
+		for &p in program.procs {
+			if p.is_foreign { continue }
+			if len(p.stmts) == 0 { empty += 1 }
+			if p.from_interface { iface += 1 }
+		}
+		fmt.eprintfln("build interface: checked=%d empty_bodies=%d from_iface=%d ok=%v", len(program.procs), empty, iface, checked_ok)
+	}
 	if !checked_ok {
+		// A pruned attempt that failed may simply lack interface data:
+		// retry once from source (never in a loop, the retry cannot prune).
+		if has_skips {
+			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
+		}
 		report_diagnostics(&file, &diags)
 		if len(diags.items) == 0 {
 			fmt.eprintln("odinc: semantic check failed without a diagnostic")
 		}
 		return false
 	}
-	if cache_on && inc_state != nil {
+	if has_skips && (iface_load.interfaces.abandoned || iface_load.interfaces.incomplete) {
+		return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
+	}
+	if prune_on {
+		// Populate the store from builds too, exactly like `check` does.
+		saved := interface_save(iface_load.keys, &program)
+		if show_timings {
+			fmt.eprintfln("timings: interface cache %d hit, %d saved", iface_load.hits, saved)
+		}
+		if program.iface_skippable != nil {
+			for i in 1 ..< len(loaded.packages) {
+				if !program.iface_skippable[i] {
+					continue
+				}
+				ipath := iface_path(cache_dir(), iface_load.keys[i])
+				exists := os.exists(ipath)
+				delete(ipath)
+				if !exists {
+					continue
+				}
+				interface_manifest_write(cache_dir(), compiler_fingerprint(), i, &loaded.packages[i])
+			}
+		}
+	}
+	// The daemon keeps the checked session in memory; a pruned session has
+	// interface-backed procedures for the pruned packages, so it is not used
+	// as a baseline.
+	if cache_on && inc_state != nil && !has_skips {
 		incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
 	}
 
@@ -971,7 +1083,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	// module's replay state for this exact program identity so unchanged
 	// procedures are replayed instead of re-emitted. The entry is re-validated
 	// against the checked program; any mismatch is a full emission.
-	persist_on := cache_on && backend == .Direct && emit_persist_enabled()
+	persist_on := cache_on && backend == .Direct && emit_persist_enabled() && !has_skips
 	persist: Emit_Persist
 	memo: Proc_Hash_Memo
 	persist_key: packages.Fingerprint
@@ -996,8 +1108,35 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			fmt.eprintfln("timings: emit replay load %.1f ms (%d changed)", time.duration_milliseconds(time.tick_diff(t_pl0, time.tick_now())), len(changed_procs))
 		}
 	}
+	// Strict replay: every reachable procedure of a pruned package must come
+	// from the package emission store, or emission aborts and the build
+	// retries from source.
+	if has_skips && pkg_cache_ptr != nil {
+		pkg_cache.read_only = true
+		pkg_cache.pruned = make([]bool, len(loaded.packages))
+		for p, i in loaded.packages {
+			pkg_cache.pruned[i] = p.skipped
+		}
+		pkg_cache.require_replay = make([]bool, len(program.procs))
+		for &p, i in program.procs {
+			if p.is_foreign {
+				continue
+			}
+			pi := types.package_index_of_name(p.name)
+			if pi > 0 && pi < len(pkg_cache.pruned) && pkg_cache.pruned[pi] {
+				pkg_cache.require_replay[i] = true
+			}
+		}
+	}
 	image, emit_ok := emit_and_link(&program, show_timings, backend, regalloc, passes, pkg_cache_ptr, emit_cache_ptr, changed_procs, &emit_stats)
 	if !emit_ok {
+		// A pruned attempt aborts on the first procedure it cannot replay.
+		if has_skips {
+			if v, dbg := os.lookup_env("ODINC_PKG_EMIT_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+				fmt.eprintfln("build interface: emission replay miss at %q, retrying from source", pkg_cache.abort_name)
+			}
+			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false)
+		}
 		return false
 	}
 	if persist_on {
@@ -1021,10 +1160,16 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		fmt.eprintfln("timings: write %.1f ms", time.duration_milliseconds(time.tick_diff(t_wr0, time.tick_now())))
 	}
 	if cache_on {
+		// Keep a pruned image out of the full build's content space (see the
+		// marker on context_key above).
+		if has_skips {
+			marker := [1]u8{7}
+			packages.fingerprint_add_bytes(&cc.key, marker[:])
+		}
 		if cache_store(cc.key, image) {
 			cache_write_manifest(&cc, manifest_ptr)
 		}
-		if inc_state != nil {
+		if inc_state != nil && !has_skips {
 			incremental_spawn_server(inc_state)
 		}
 	}

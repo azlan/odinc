@@ -151,6 +151,19 @@ Pkg_Emit_Cache :: struct {
 	spec_replayed: int,
 	// ODINC_PKG_EMIT_DEBUG: print why a replay was refused.
 	debug: bool,
+	// Never write entries this run: a pruned program has interface-backed
+	// procedures (no checked bodies) that must not be persisted as code.
+	read_only: bool,
+	// Per package: served from an interface, so its AST (and therefore its
+	// procedure bodies) is not in the program.
+	pruned: []bool,
+	// Per program procedure: a pruned package's procedure that must come from
+	// the store. The first miss aborts the emission (aborted) instead of
+	// emitting an empty body.
+	require_replay: []bool,
+	aborted: bool,
+	// Procedure that aborted emission (diagnostics only).
+	abort_name: string,
 	// Lazily built relocation indexes for the program being emitted.
 	proc_names:       map[string]int,
 	proc_names_ready: bool,
@@ -179,6 +192,8 @@ pkg_emit_cache_destroy :: proc(c: ^Pkg_Emit_Cache) {
 	delete(c.loaded)
 	delete(c.replayed)
 	delete(c.pkg_replayed)
+	delete(c.pruned)
+	delete(c.require_replay)
 	delete(c.proc_names)
 	delete(c.inst_procs)
 	delete(c.globals_by_name)
@@ -808,6 +823,31 @@ pkg_lookup_global :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, name: s
 	return idx, true
 }
 
+// pkg_record_of finds the stored record for procedure i, if any.
+@(private)
+pkg_record_of :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, i: int) -> (^Pkg_Emit_Entry, ^Pkg_Proc_Record) {
+	pd := &program.procs[i]
+	p := pkg_index_of_proc(pd.name)
+	if p <= 0 {
+		return nil, nil
+	}
+	e := pkg_entry_load(c, p)
+	if e == nil {
+		return nil, nil
+	}
+	ri: int
+	found: bool
+	if key, is_inst := program.inst_keys[i]; is_inst && pkg_proc_is_specialization(pd.name) {
+		ri, found = e.by_inst[key]
+	} else {
+		ri, found = e.by_name[pd.name]
+	}
+	if !found {
+		return nil, nil
+	}
+	return e, &e.records[ri]
+}
+
 @(private)
 pkg_resolve_global :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string) -> (int, bool) {
 	idx, ok := pkg_lookup_global(c, m.program, name)
@@ -1138,6 +1178,18 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 pkg_emit_cache_save :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, capture: ^Emit_Capture) -> int {
 	if c == nil || !c.ready || capture == nil || !replayed_valid(c) {
 		return 0
+	}
+	// An interface-backed procedure has no checked body: storing its stub would
+	// poison the store (entries are immutable and shared by content key) and a
+	// later replay would emit an empty body. Fail loudly instead.
+	if !c.read_only {
+		for &p, i in m.program.procs {
+			if !p.from_interface || m.reachable == nil || i >= len(m.reachable) || !m.reachable[i] {
+				continue
+			}
+			fmt.eprintfln("pkg emit: refusing to store interface-backed procedure %q (no checked body)", p.name)
+			return 0
+		}
 	}
 	if m.backend != .Direct || m.freestanding {
 		return 0

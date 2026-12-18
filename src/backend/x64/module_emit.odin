@@ -15,6 +15,10 @@ FRAME_SLOT_SIZE :: 8
 FRAME_ALIGNMENT :: 16
 
 Emitted_Module :: struct {
+	// Set when emission was aborted on purpose (a pruned package's
+	// procedure could not be replayed): the caller must fall back, never use
+	// the module.
+	failed:        bool,
 	text:          []u8,
 	rodata:        []u8,
 	data:          []u8,
@@ -18860,13 +18864,20 @@ collect_map_op_needs_stmt :: proc(st: ^checked.Stmt, tt: ^types.Table, needs: ^M
 }
 
 @(private)
-compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types.ID]bool) -> (reach: []bool, reach_g: []bool) {
+compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types.ID]bool, pkg_cache: ^Pkg_Emit_Cache = nil) -> (reach: []bool, reach_g: []bool) {
 	reach = make([]bool, len(program.procs))
 	reach_g = make([]bool, len(program.globals))
 	work := make([dynamic]int, 0, 64)
 	work_g := make([dynamic]int, 0, 64)
 	defer delete(work)
 	defer delete(work_g)
+	// Procedures already expanded through a stored emission record. Only
+	// used when a package was served from its interface (no checked body).
+	expanded: []bool
+	if pkg_cache != nil {
+		expanded = make([]bool, len(program.procs))
+		defer delete(expanded)
+	}
 	for &p, i in program.procs {
 		if p.name == "main" || p.is_init || p.is_fini {
 			mark_reachable_proc(program, reach, &work, i)
@@ -18913,6 +18924,13 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 			}
 		}
 		if len(work) == 0 && len(work_g) == 0 {
+			// A pruned package's procedures have no checked statements: their
+			// callees and globals are only known from the stored emission
+			// records. Expand them to a fixpoint; the loop above then treats
+			// the newly reachable procedures like any AST-reachable one.
+			if pkg_cache != nil && expand_pruned_reach(program, pkg_cache, reach, expanded, &work, reach_g, &work_g, needed_ti) {
+				continue
+			}
 			if !map_roots_seeded {
 				map_roots_seeded = true
 				needs: Map_Op_Needs
@@ -18957,6 +18975,72 @@ compute_reachable_procs :: proc(program: ^checked.Program, needed_ti: ^map[types
 		}
 	}
 	return reach, reach_g
+}
+
+// pkg_identity_lookup resolves a stored call target to a procedure index.
+@(private)
+pkg_identity_lookup :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, fix: Pkg_Call) -> (int, bool) {
+	if fix.inst {
+		return pkg_lookup_inst(c, program, fix.callee)
+	}
+	return pkg_lookup_proc(c, program, fix.callee)
+}
+
+// expand_pruned_reach marks the callees, globals and type-info needs of
+// replayed procedures reachable. A package served from its interface has no
+// checked statements, so the AST walk cannot see what its procedures call; the
+// stored emission records can. Newly reachable procedures are pushed on the
+// work queues and processed by the caller's fixpoint like any AST-reachable
+// one. Returns true when anything was newly marked.
+@(private)
+expand_pruned_reach :: proc(program: ^checked.Program, c: ^Pkg_Emit_Cache, reach: []bool, expanded: []bool, work: ^[dynamic]int, reach_g: []bool, work_g: ^[dynamic]int, needed_ti: ^map[types.ID]bool) -> bool {
+	progress := false
+	for i in 0 ..< len(program.procs) {
+		if !reach[i] || expanded[i] {
+			continue
+		}
+		pi := pkg_index_of_proc(program.procs[i].name)
+		if pi <= 0 || pi >= len(c.pruned) || !c.pruned[pi] {
+			continue
+		}
+		expanded[i] = true
+		progress = true
+		_, rec := pkg_record_of(c, program, i)
+		if rec == nil {
+			// The strict replay invariant aborts emission for this procedure.
+			continue
+		}
+		for fix in rec.call_fixups {
+			idx, ok := pkg_identity_lookup(c, program, fix)
+			if ok && !reach[idx] {
+				reach[idx] = true
+				append(work, idx)
+			}
+		}
+		for fix in rec.proc_value_fixups {
+			idx, ok := pkg_identity_lookup(c, program, fix)
+			if ok && !reach[idx] {
+				reach[idx] = true
+				append(work, idx)
+			}
+		}
+		for rel in rec.relocations {
+			if rel.class != PKG_REL_GLOBAL {
+				continue
+			}
+			gi, ok := pkg_lookup_global(c, program, rel.global)
+			if ok && !reach_g[gi] {
+				reach_g[gi] = true
+				append(work_g, gi)
+			}
+		}
+		for fix in rec.ti_fixups {
+			if tid, ok := pkg_lookup_type(c, program, fix.key); ok {
+				needed_ti^[tid] = true
+			}
+		}
+	}
+	return progress
 }
 
 // emit_module emits an entry stub (freestanding syscall exit or C-ABI "main"
@@ -19018,7 +19102,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 	program := m.program
 	m.freestanding = freestanding
 	proc_count := len(program.procs)
-	m.reachable, m.reachable_globals = compute_reachable_procs(program, &m.needed_ti_table)
+	m.reachable, m.reachable_globals = compute_reachable_procs(program, &m.needed_ti_table, pkg_cache)
 	entry_lens := emit_lens(m)
 	entry_start := len(m.e.code)
 
@@ -19338,6 +19422,14 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		// fixups are re-based by the text delta (see pkg_emit_cache.odin).
 		if pkg_cache != nil && pkg_emit_try_replay(m, offsets, i, capture, pkg_cache) {
 			continue
+		}
+		// A pruned package has no checked body here: emitting it normally
+		// would silently produce an empty procedure. Abort instead; the
+		// driver retries the whole build from source.
+		if pkg_cache != nil && pkg_cache.require_replay != nil && i < len(pkg_cache.require_replay) && pkg_cache.require_replay[i] {
+			pkg_cache.aborted = true
+			pkg_cache.abort_name = m.program.procs[i].name
+			return
 		}
 		if capture != nil {
 			plens := emit_lens(m)
