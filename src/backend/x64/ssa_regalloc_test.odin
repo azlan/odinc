@@ -99,6 +99,35 @@ test_linear_assigns_registers :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_linear_entry_params_never_share_a_register :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	first := tv(&fn)
+	dead := tv(&fn)
+	live := tv(&fn)
+	// All three are entry parameters: the prologue defines them at position 0.
+	append(&fn.params, first)
+	append(&fn.params, dead)
+	append(&fn.params, live)
+	r1 := tv(&fn)
+	r2 := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(r1), a = m_vreg(first)})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(r2), a = m_vreg(live)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := allocate_mir(&fn, 0, .Linear)
+	defer m_alloc_destroy(&alloc)
+
+	// The dead parameter's prologue move must not reuse the register of a
+	// parameter that is live from entry: the prologue moves are a parallel
+	// group, so the write would clobber the live value before the body.
+	testing.expect_value(t, alloc.locs[int(dead)].kind, M_Loc_Kind.GP)
+	testing.expect_value(t, alloc.locs[int(live)].kind, M_Loc_Kind.GP)
+	testing.expect(t, alloc.locs[int(dead)].reg != alloc.locs[int(live)].reg)
+	testing.expect(t, alloc.locs[int(dead)].reg != alloc.locs[int(first)].reg)
+}
+
+@(test)
 test_linear_call_clobber :: proc(t: ^testing.T) {
 	fn: M_Function
 	defer m_function_destroy(&fn)
@@ -543,6 +572,28 @@ test_resolve_moves_cycle :: proc(t: ^testing.T) {
 	got := simulate_moves(res[:], initial)
 	testing.expect_value(t, got[int(Reg.RDI)], 2)
 	testing.expect_value(t, got[int(Reg.RSI)], 1)
+}
+
+@(test)
+test_resolve_moves_cycle_save_type :: proc(t: ^testing.T) {
+	// RDI <-> RSI swap where the move writing RDI is 32-bit but the value
+	// currently in RDI is read by a 64-bit (pointer) move. The cycle-breaking
+	// save must use the reader's type: normalizing the saved context pointer
+	// as a 32-bit integer truncates it.
+	moves := []M_Move{
+		{dst = m_gp(.RDI), src = m_gp(.RSI), type_id = types.U32},
+		{dst = m_gp(.RSI), src = m_gp(.RDI), type_id = types.RAWPTR},
+	}
+	res := resolve_moves(moves)
+	defer delete(res)
+
+	for mv in res {
+		if mv.src.kind == .GP && mv.src.id == u32(Reg.RDI) && mv.dst.kind == .GP && mv.dst.id != u32(Reg.RSI) {
+			testing.expect_value(t, mv.type_id, types.RAWPTR)
+			return
+		}
+	}
+	testing.expect(t, false, "no cycle save of RDI in the resolved moves")
 }
 
 @(test)

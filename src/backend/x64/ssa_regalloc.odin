@@ -1240,6 +1240,14 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	}
 
 	// Entry parameters are defined by the prologue, before the body.
+	//
+	// The prologue moves are one parallel group reading the incoming ABI
+	// registers, so every entry parameter occupies its ABI register at
+	// position 0 even when the body never uses it. Keep its interval
+	// non-empty ([0,1)): an empty [0,0) interval expires exactly where the
+	// next entry parameter starts, letting both share one register and the
+	// group clobber one with the other (an unused parameter moved over the
+	// live context pointer was the mip.odin crash, M8.52).
 	for p in fn.params {
 		if int(p) >= nv {
 			continue
@@ -1248,8 +1256,8 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 		if intervals[int(p)].start > 0 {
 			intervals[int(p)].start = 0
 		}
-		if intervals[int(p)].end < 0 {
-			intervals[int(p)].end = 0
+		if intervals[int(p)].end < 1 {
+			intervals[int(p)].end = 1
 		}
 	}
 	// The hidden result-buffer pointer is an entry parameter too, moved out of
@@ -1260,8 +1268,8 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 		if intervals[h].start > 0 {
 			intervals[h].start = 0
 		}
-		if intervals[h].end < 0 {
-			intervals[h].end = 0
+		if intervals[h].end < 1 {
+			intervals[h].end = 1
 		}
 	}
 
@@ -1955,7 +1963,21 @@ resolve_moves :: proc(moves: []M_Move, scratch_override: M_Operand = {}) -> [dyn
 		if save < 0 || scratch.kind == .None {
 			panic("resolve_moves: parallel copy cycle cannot be broken")
 		}
-		append(&out, M_Move{dst = scratch, src = work[save].dst, type_id = work[save].type_id})
+		// The saved register holds the value its readers expect, not the value
+		// the move writing it will produce: take the type from a remaining
+		// move reading the destination. Using the writer's type normalized a
+		// context pointer as a 32-bit integer and truncated it (M8.52).
+		save_type := work[save].type_id
+		for i in 0 ..< len(work) {
+			if done[i] || i == save {
+				continue
+			}
+			if ra_operand_eq(work[i].src, work[save].dst) {
+				save_type = work[i].type_id
+				break
+			}
+		}
+		append(&out, M_Move{dst = scratch, src = work[save].dst, type_id = save_type})
 		for i in 0 ..< len(work) {
 			if done[i] {
 				continue
