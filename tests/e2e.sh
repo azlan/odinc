@@ -5131,6 +5131,116 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Regression: a designator the parser cannot resolve (enum member, constant
+# from a type position, ...) followed by a numeric one must not overwrite it;
+# both designators apply and duplicates are diagnosed.
+build_and_run keyed_array_symbolic_then_numeric 42 'package main
+E :: enum { A, B, C }
+K :: 1
+main :: proc() -> int {
+	a := [3]int{ E.B = 5, 0 = 7 }
+	if a[0] != 7 || a[1] != 5 || a[2] != 0 { return 1 }
+	b := [3]int{ 0 = 7, E.B = 5 }
+	if b[0] != 7 || b[1] != 5 || b[2] != 0 { return 2 }
+	c := [3]int{ E.B = 5, 2 = 7 }
+	if c[0] != 0 || c[1] != 5 || c[2] != 7 { return 3 }
+	d := [3]int{ 2 = 7, E.B = 5 }
+	if d[0] != 0 || d[1] != 5 || d[2] != 7 { return 4 }
+	e := [?]int{ E.B = 5, 0 = 7 }
+	if len(e) != 2 || e[0] != 7 || e[1] != 5 { return 5 }
+	f := [5]int{ E.B = 1, 2..<4 = 9 }
+	if f[0] != 0 || f[1] != 1 || f[2] != 9 || f[3] != 9 || f[4] != 0 { return 6 }
+	return 42
+}'
+
+build_and_run keyed_array_named_type_designators 42 'package main
+Arr :: [5]int
+K :: 1
+E :: enum { A, B, C }
+main :: proc() -> int {
+	a := Arr{ E.B = 5, 0 = 7 }
+	if a[0] != 7 || a[1] != 5 || a[2] != 0 { return 1 }
+	b := Arr{ K = 5, 0 = 7 }
+	if b[0] != 7 || b[1] != 5 { return 2 }
+	c := Arr{ 0..<2 = 9 }
+	if c[0] != 9 || c[1] != 9 || c[2] != 0 { return 3 }
+	d := Arr{ 2 = 5, K = 2 }
+	if d[1] != 2 || d[2] != 5 { return 4 }
+	return 42
+}'
+
+build_and_run keyed_array_global_designators 42 'package main
+K :: 3
+E :: enum { A, B, C }
+G :: [3]int{ E.B = 5, 0 = 7 }
+H :: [4]int{ 2 = 5, K = 3, 1 = 7 }
+I :: [5]int{ E.B = 1, 2..<4 = 9 }
+main :: proc() -> int {
+	if G[0] != 7 || G[1] != 5 || G[2] != 0 { return 1 }
+	if H[0] != 0 || H[1] != 7 || H[2] != 5 || H[3] != 3 { return 2 }
+	if I[0] != 0 || I[1] != 1 || I[2] != 9 || I[3] != 9 || I[4] != 0 { return 3 }
+	return 42
+}'
+
+expect_reject keyed_array_duplicate_symbolic "duplicate field index 1" 'package main
+K :: 1
+main :: proc() {
+	a := [3]int{ K = 5, 1 = 7 }
+	_ = a
+}'
+
+expect_reject keyed_array_duplicate_numeric "duplicate field index 1" 'package main
+main :: proc() {
+	a := [3]int{ 1 = 5, 1 = 7 }
+	_ = a
+}'
+
+expect_reject keyed_array_duplicate_enum "duplicate field index 1" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [3]int{ E.B = 5, 1 = 7 }
+	_ = a
+}'
+
+expect_reject keyed_array_range_then_index "duplicate field index 1" 'package main
+main :: proc() {
+	a := [3]int{ 0..<2 = 5, 1 = 7 }
+	_ = a
+}'
+
+expect_reject keyed_array_overlapping_ranges "overlapping field range index 1 ..< 2" 'package main
+main :: proc() {
+	a := [3]int{ 0..<2 = 5, 1..<3 = 7 }
+	_ = a
+}'
+
+expect_reject keyed_array_range_overlaps_index "overlapping field range index 0 ..< 1" 'package main
+main :: proc() {
+	a := [3]int{ 0 = 5, 0..<2 = 7 }
+	_ = a
+}'
+
+expect_reject keyed_array_named_duplicate "duplicate field index 0" 'package main
+Arr :: [3]int
+main :: proc() {
+	a := Arr{ 0 = 1, 0 = 2 }
+	_ = a
+}'
+
+expect_reject keyed_array_global_duplicate "duplicate field index 1" 'package main
+K :: 1
+G :: [3]int{ K = 5, K = 7 }
+main :: proc() {
+	_ = G
+}'
+
+expect_reject keyed_array_designator_out_of_bounds "index 3 is out of bounds (0..<3)" 'package main
+E :: enum { A, B, C }
+main :: proc() {
+	a := [3]int{ E.B = 5, 3 = 7 }
+	_ = a
+}'
+
 build_and_run dollar_type_params 42 'package main
 make_new :: proc($T: typeid, v: T) -> T { return v }
 len_of :: proc($T: typeid, arr: []T) -> int { return len(arr) }
