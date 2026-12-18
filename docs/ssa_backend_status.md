@@ -1,8 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.16 complete (aggregate equality/content compare, string ordering,
-union construction, defer and or-return/or-break/or-continue landed; R11/XMM15
-are allocatable again through a frame-temp scratch model). Opt-in via
+Status: M8.17 complete (more lowering: multi-result aggregate returns,
+assert/panic, aggregate transmutes, raw_data, abs, count_leading/trailing_zeros,
+bit-set membership/literals, dynamic-array indexing/slicing; split tails stay
+spilled, which cut pressure_loop to 210M instructions). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -10,7 +11,7 @@ selectable with `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the
 M8.2 reference), and the IR pass pipeline with `-ssa-passes:basic` (default) or
 `-ssa-passes:off` (the pre-pass reference, byte-identical to M8.3 output).
 `ODINC_SSA_VERIFY=1` runs the machine-level allocation verifier,
-`ODINC_SSA_NOSPLIT=1` disables second-chance splitting for A/B measurements,
+`ODINC_SSA_NOSPLIT=1` disables interval splitting for A/B measurements,
 and `ODINC_SSA_ONLY`/`ODINC_SSA_SKIP` (comma-separated procedure-name
 substrings) narrow which procedures the SSA backend emits, for bisecting a
 miscompile.
@@ -79,7 +80,22 @@ Covered operations (one-word `Int` and `Float` value classes):
   stores/blits), by-value aggregate parameters (register words or stack
   words copied into the parameter alloca in the prologue), small aggregate
   returns in rax:rdx/xmm registers, and sret returns through the hidden
-  result buffer.
+  result buffer;
+- multi-result procedures whose hidden result buffer holds aggregate
+  (memory-object) results too: the callee blits each aggregate into its slot
+  and callers address/blit the slots, so union error types flow through
+  `or_return`; a pruned empty body zeroes the buffer and returns;
+- `assert`/`panic` as a Trap carrying the message address: the encoder writes
+  the bytes to stderr and exits 1 (the direct emitter's behavior, including
+  the generic message for non-literal operands);
+- `transmute` between aggregates and scalars through a typed temp object, and
+  same-word pair transmutes;
+- `raw_data` of slices/strings/dynamic arrays/arrays, `abs` (float sign-bit
+  clear, signed-integer select), `count_leading_zeros`/`count_trailing_zeros`
+  (zero-masked bsr/bsf at the operand width), `len`/indexing/slicing of
+  dynamic arrays, and bit-set membership/`in` plus set literals for sets up
+  to 16 bytes (one-word sets work through a Bitcast to their storage
+  integer).
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -94,11 +110,12 @@ so this rule guarantees an SSA caller never calls a direct-emitted callee
 that might use its context. Direct code may call SSA procedures (the SSA side
 ignores the context register).
 
-F16 arithmetic, bit-set masking beyond the pair forms, type switches, foreign
-calls, syscalls, atomics, assert/panic, append/make/free/new, or-else,
-builtin stub (`__builtin$*`) and simd/matrix procedures, and anything else the
-IR lowering does not support fall back today. Aggregate hashing, map and
-dynamic values beyond address passing, union payload access/extraction and
+F16 arithmetic, bit-set masking beyond the integer-view forms, type switches
+and type assertions, type info, foreign calls, syscalls, atomics,
+append/make/free/new, or-else, `for` over strings, indirect calls, builtin
+stub (`__builtin$*`) and simd/matrix procedures, and anything else the IR
+lowering does not support fall back today. Aggregate hashing, map and dynamic
+values beyond address passing, union payload access/extraction and
 matrix/quaternion/simd equality are not covered either.
 
 ## IR passes (M8.4)
@@ -205,13 +222,15 @@ output is byte-identical to M8.2 (verified against the pre-change compiler).
 Splitting turns a live interval into a chain of *segments* `[start, end)` with
 one location each (`M_Alloc.segs`, `seg_head`):
 
-- **Second chance (Wimmer).** Under pressure the allocator compares spill
-  weights. When an active segment is the cheapest victim, it is split at the
-  current position: the head keeps its register for the positions before the
-  split, the gap up to the next use is spilled, and the remainder is re-queued
-  so a register freed later can be reused (the reload happens at the next use,
-  not at the split point). The victim's register is handed to the interval that
-  needed it.
+- **Split the head, spill the tail (M8.17).** Under pressure the allocator
+  compares spill weights. When an active segment is the cheapest victim it is
+  split at the current position: the head keeps its register for the positions
+  before the split and the remainder of the range lives in the segment's slot
+  (the victim's register is handed to the interval that needed it). The tail
+  is deliberately not re-queued for a second chance at a register: the tail's
+  short segments then need a restore move at the loop latch, which measured
+  worse than the folded reloads a plain spill gets (pressure_loop 244M vs
+  210M retired instructions; see M8.17).
 - **Rematerialization.** Constants (`Mov_Imm`, 32-bit immediates) never take a
   register under pressure: every use becomes an immediate and the defining
   move is dropped by the rewrite. Split tails of `Alloca`/`Global_Addr`/
@@ -503,6 +522,53 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.17 evidence
+
+**Split tails stay spilled.** The second chance (re-queueing a split tail so
+a later-free register can pick it up) was measured to be a net loss: the
+tail's short segments need a restore move at the loop latch. Keeping the
+tail in its slot lets its reloads fold into memory operands.
+`ODINC_SSA_NOSPLIT=1` now disables splitting entirely (whole-segment
+eviction) for A/B measurements. The eviction threshold was re-checked
+(victim weight <= current/1, /2, /4): no difference except that /1 is worse
+on pressure_straight, so /2 stays.
+
+**More lowering.** Multi-result procedures may return memory-object results
+(blit into/out of the hidden buffer slots, union error types through
+`or_return`); frontend-pruned empty bodies of multi-result procedures zero
+their buffer instead of falling back. `assert`/`panic` abort with the
+message (a Trap carrying a Const_Str address; the encoder writes it and
+exits 1). `transmute` crosses aggregate/scalar boundaries through a typed
+temp. `raw_data`, `abs`, `count_leading_zeros`/`count_trailing_zeros`
+(new Clz/Ctz IR instructions), dynamic-array `len`/indexing/slicing, and
+bit-set `in`/literals up to 16 bytes (one-word sets through a Bitcast to
+their storage integer) lower too. Pair-to-pair conversions and transmutes
+retype through a Copy so result-type checks see the target type.
+
+Evidence:
+
+- **Differential**: `src/ir` 32 test functions pass with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1` on the new cases
+  (`multi_return_aggregate`, `bit_set_abs_raw_data`, `count_zeros`,
+  `dynamic_index_slice`, `assert_panic`); `src/backend/x64` 56 unit tests
+  pass.
+- **Fuzz**: 300 random scalar programs (seed 42) agree across
+  direct/linear/spill (0 disagreements).
+- **Self-host**: `bin/odinc` builds odinc with `-backend:ssa` (gen1), gen1
+  builds itself with `-backend:ssa` (gen2), and gen2 passes the whole
+  `src/ir` corpus (32/32) as `ODINC_BIN`.
+- **Coverage**: bst build under `-backend:ssa`: 63 -> 77 emitted / 381 ->
+  367 fell back. Self-host odinc build: 508 -> 747 emitted / 2985 -> 2777
+  fell back, 51989 vregs linear (1432 spilled, 36334 in registers, 188
+  splits).
+- **Instructions** (`perf stat -e instructions:u`): pressure_loop 244.0M ->
+  210.0M (direct 357.0M), pressure_straight 182 -> 156, fib30 75.39M and
+  call_heavy 180.0M unchanged. This is below the pre-M8.15 239M.
+- **Suites**: full default suite green except the load-flaky bst timing gate
+  (195 ms under parallel load; 674 e2e passed, 1 failed); full e2e under
+  `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
+  tests, intentionally bypassed under SSA.
 
 ### M8.15 evidence
 
@@ -964,17 +1030,17 @@ existing linear scan.
 1. Aggregate coverage is partial: no aggregate hashing, no map/dynamic
    aggregate values beyond address passing, union payload access/type
    switches and matrix/quaternion/simd equality fall back, and Blit/Mem_Zero
-   unrolling caps at 256 bytes.
+   unrolling caps at 256 bytes. Bit-set values are only lowered up to 16
+   bytes; a one-word set can flow through `in` and literals but its own
+   load/store is outside the SSA subset.
 2. String/slice ordering/content compare is an IR loop per site; a shared
    emitted helper (like the direct emitter's ensure_type_equal helpers) would
    reduce IR size on large programs.
-3. More statement/expression lowering: or-else, type switches, assert/panic,
-   set literals, append/make/free/new, syscalls, atomics, `raw_data`,
-   `count_*zeros`, `abs`.
+3. More statement/expression lowering: or-else, type switches/type asserts,
+   type info, append/make/free/new, syscalls, atomics, `for` over strings,
+   indirect calls, `component`.
 4. Splitting inside loops for values that are loop-carried needs per-range
    locations that keep the header location alive across the back edge (a
-   restore move at the latch); today such splits are rejected. A small
-   remaining split overhead keeps pressure_loop at 244M vs the pre-M8.15
-   239M.
+   restore move at the latch); today such splits are rejected.
 5. GVN, LICM or other global passes only behind measurements; the current
    list is deliberately minimal.
