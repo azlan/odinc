@@ -2958,6 +2958,31 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 		if e.type_expr != nil { rewrite_type(ctx, pkg_index, e.type_expr, loc) }
 		return
 
+	case .Unary, .Address_Of, .Deref, .Or_Return, .Or_Break, .Or_Continue, .Spread, .Cast, .Type_Assert:
+		if e.left != nil { rewrite_expr(ctx, pkg_index, e.left, loc) }
+		if e.type_expr != nil { rewrite_type(ctx, pkg_index, e.type_expr, loc) }
+		return
+
+	case .Binary, .Or_Else, .Range_Expr:
+		if e.left != nil { rewrite_expr(ctx, pkg_index, e.left, loc) }
+		if e.right != nil { rewrite_expr(ctx, pkg_index, e.right, loc) }
+		if e.type_expr != nil { rewrite_type(ctx, pkg_index, e.type_expr, loc) }
+		return
+
+	case .Ternary:
+		if e.left != nil { rewrite_expr(ctx, pkg_index, e.left, loc) }
+		if e.right != nil { rewrite_expr(ctx, pkg_index, e.right, loc) }
+		if e.low != nil { rewrite_expr(ctx, pkg_index, e.low, loc) }
+		if e.type_expr != nil { rewrite_type(ctx, pkg_index, e.type_expr, loc) }
+		return
+
+	case .Slice_Expr:
+		if e.left != nil { rewrite_expr(ctx, pkg_index, e.left, loc) }
+		if e.low != nil { rewrite_expr(ctx, pkg_index, e.low, loc) }
+		if e.high != nil { rewrite_expr(ctx, pkg_index, e.high, loc) }
+		if e.type_expr != nil { rewrite_type(ctx, pkg_index, e.type_expr, loc) }
+		return
+
 	case .Field:
 		if e.left != nil && e.left.kind == .Ident {
 			if target_idx, alias_ok := aliases_for_file(ctx, pkg_index)[e.left.name]; alias_ok {
