@@ -9207,7 +9207,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-expect_runtime_failure unroll_tail_none_short "tail=.None" 'package main
+expect_runtime_failure unroll_tail_none_short "Unroll tail check failed" 'package main
 import "core:fmt"
 main :: proc() {
 	s := []int{10, 20, 30, 40, 50}
@@ -9252,9 +9252,54 @@ main :: proc() -> int {
 	#no_bounds_check #unroll(2, tail=.None) for v in s { n += 1 }
 	if n != 4 { return 1 }
 	n = 0
-	#no_bounds_check #unroll(2, tail=.None) for v in 0..<5 { n += 1 }
+	#no_bounds_check #unroll(2, tail=.None) for v in 0..<4 { n += 1 }
 	if n != 4 { return 2 }
 	return 42
+}'
+
+# Constants for the unroll arguments may be local, and a constant range with a
+# tail=.None length that is not a multiple is a compile-time error.
+build_and_run unroll_local_const_count 42 'package main
+main :: proc() -> int {
+	local :: 2
+	s := []int{1, 2, 3, 4}
+	lanes := 0
+	#unroll(local) for v, i, lane in s { lanes = lanes*10 + lane }
+	if lanes != 101 { return 1 }
+	return 42
+}'
+
+build_and_run unroll_local_const_tail 42 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	local_tail :: intrinsics.Unroll_Tail.None
+	s := []int{1, 2, 3, 4}
+	n := 0
+	#unroll(2, tail=local_tail) for v in s { n += 1 }
+	if n != 4 { return 1 }
+	return 42
+}'
+
+expect_reject unroll_tail_none_range_multiple "needs a count that is a multiple" 'package main
+main :: proc() {
+	#unroll(4, tail=.None) for i in 0..<10 { _ = i }
+}'
+
+# A bit_set binds only its element.
+build_and_run bitset_iter_single_name 42 'package main
+main :: proc() -> int {
+	bs: bit_set[0..<10]
+	bs += {1, 3, 9}
+	n := 0
+	for v in bs { n += int(v) }
+	if n != 13 { return 1 }
+	return 42
+}'
+
+expect_reject bitset_iter_two_names "expected a maximum of 1 identifier" 'package main
+main :: proc() {
+	bs: bit_set[0..<10]
+	for v, i in bs { _, _ = v, i }
 }'
 
 # A map index is an rvalue: only a direct `m[k] = v` set is allowed, and its map
