@@ -2519,6 +2519,10 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID) -> Value_ID {
 		return unary(&l.b, .Not, e.type, x)
 	case .Complement:
 		return unary(&l.b, .Not, e.type, x)
+	case .Count_Leading_Zeros:
+		return unary(&l.b, .Clz, e.type, x)
+	case .Count_Trailing_Zeros:
+		return unary(&l.b, .Ctz, e.type, x)
 	case .Abs:
 		k := types.kind_of(l.tt, e.type)
 		if k == .F32 || k == .F64 {

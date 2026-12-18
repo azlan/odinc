@@ -480,6 +480,8 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	case .Sar:   sel_bin(s, inst, .Sar)
 	case .Neg:   sel_un(s, inst, .Neg)
 	case .Not:   sel_un(s, inst, .Not)
+	case .Clz:   sel_un(s, inst, .Clz)
+	case .Ctz:   sel_un(s, inst, .Ctz)
 
 	case .SDiv, .UDiv, .SRem, .URem:
 		signed := inst.kind == .SDiv || inst.kind == .SRem

@@ -1945,6 +1945,29 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// count_leading/trailing_zeros mirror the direct emitter's zero-masked
+		// bsr/bsf sequence at every operand width.
+		"count_zeros",
+		`package main
+clz64 :: #force_no_inline proc(x: u64) -> int { return count_leading_zeros(x) }
+clz32 :: #force_no_inline proc(x: u32) -> int { return int(count_leading_zeros(x)) }
+clz8 :: #force_no_inline proc(x: u8) -> int { return int(count_leading_zeros(x)) }
+ctz64 :: #force_no_inline proc(x: u64) -> int { return count_trailing_zeros(x) }
+ctz8 :: #force_no_inline proc(x: u8) -> int { return int(count_trailing_zeros(x)) }
+main :: proc() -> int {
+	if clz64(1) != 63 { return 1 }
+	if clz64(0) != 64 { return 2 }
+	if clz64(0x8000000000000000) != 0 { return 3 }
+	if clz32(1) != 31 { return 4 }
+	if clz8(1) != 7 { return 5 }
+	if clz8(0) != 8 { return 6 }
+	if ctz64(0x80) != 7 { return 7 }
+	if ctz64(0) != 64 { return 8 }
+	if ctz8(2) != 1 { return 9 }
+	return 0
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {

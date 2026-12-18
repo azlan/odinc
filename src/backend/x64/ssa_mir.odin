@@ -59,6 +59,7 @@ M_Op :: enum u8 {
 	// Integer ALU. Adc/Sbb consume the carry/borrow of the preceding Add/Sub
 	// (nothing between them may write flags): the high word of a 2-word add.
 	Add, Sub, Adc, Sbb, IMul, Div, Rem, And, Or, Xor, Shl, Shr, Sar, Neg, Not,
+	Clz, Ctz, // count leading/trailing zeros within type2's bit width
 	Elem_Ptr, // dst = a + b*size + align
 
 	// Float ALU.
@@ -218,6 +219,8 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Sar: return "sar"
 	case .Neg: return "neg"
 	case .Not: return "not"
+	case .Clz: return "clz"
+	case .Ctz: return "ctz"
 	case .Elem_Ptr: return "elem_ptr"
 	case .FAdd: return "fadd"
 	case .FSub: return "fsub"

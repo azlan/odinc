@@ -288,6 +288,8 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		// clobbers rcx/r11. The message operand is live here, so it must not
 		// sit in any of them.
 		gp = mgp(.RAX, .RCX, .RDX, .RSI, .RDI, .R11)
+	case .Clz, .Ctz:
+		gp = mgp(.RAX, .RCX)
 	case .Cmp:
 		gp = mgp(.RAX, .RCX)
 	case .UCmp:
@@ -960,6 +962,16 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		append(&s.m.bounds_fixups, Bounds_Fixup{disp_offset = off})
 		ud2(e)
 
+	case .Clz:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_count_zeros(s, inst, true)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Ctz:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_count_zeros(s, inst, false)
+		enc_store_gp(s, inst.dst, .RAX)
+
 	case .Abort:
 		// write(2, msg, imm); exit(1); ud2 - the message was placed in
 		// .rodata by the Const_Str operand's Rodata_Addr.
@@ -978,6 +990,37 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Invalid:
 		panic("ssa: invalid MIR instruction")
+	}
+}
+
+// enc_count_zeros counts the leading (or trailing) zero bits of RAX within the
+// operand type's bit width, leaving the count in RAX: the direct emitter's
+// zero-masked bsr/bsf sequence.
+@(private)
+enc_count_zeros :: proc(s: ^M_Encoder, inst: ^M_Instr, leading: bool) {
+	e := &s.m.e
+	bits := types.size_of(&s.m.program.types, inst.type2) * 8
+	if bits < 64 {
+		mov_r64_imm64(e, .RCX, (u64(1) << u64(bits)) - 1)
+		and_r64_r64(e, .RAX, .RCX)
+	}
+	zero_l := enc_new_label(s)
+	done_l := enc_new_label(s)
+	test_r64_r64(e, .RAX, .RAX)
+	enc_jcc(s, .E, zero_l)
+	if leading {
+		bsr_r64_r64(e, .RAX, .RAX)
+		mov_r64_imm64(e, .RCX, u64(bits - 1))
+		xor_r64_r64(e, .RAX, .RCX)
+	} else {
+		bsf_r64_r64(e, .RAX, .RAX)
+	}
+	enc_jmp(s, done_l)
+	enc_bind(s, zero_l)
+	mov_r64_imm64(e, .RAX, u64(bits))
+	enc_bind(s, done_l)
+	if kind := types.kind_of(&s.m.program.types, inst.type); is_int_scalar_kind(kind) {
+		emit_normalize_rax(e, kind)
 	}
 }
 
