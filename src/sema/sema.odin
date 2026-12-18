@@ -523,6 +523,9 @@ Const_Env :: struct {
 	// assignments wrap to the local's type exactly like the runtime would.
 	local_types: map[string]types.ID,
 	call_depth: int,
+	// Depth of constant-declaration re-checks while materializing an
+	// aggregate initializer (bounds Ident chains like A :: B; B :: A).
+	recheck_depth: int,
 	allow_proc_calls: bool,
 	// Bounded execution budget for #run (0 = unlimited): one unit per
 	// statement or loop iteration evaluated by the const interpreter.
@@ -7499,6 +7502,51 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		case .Pointer, .Multi_Pointer, .Slice, .String, .CString, .Procedure, .Rawptr, .Union, .Map:
 			// Destination bytes are already zero; no runtime init descriptor is needed.
 			return true
+		}
+	}
+	// A constant's byte image cannot retain a procedure address or a
+	// pointer/string payload: re-check the declaration expression so those
+	// elements become relocation descriptors instead of stale integers.
+	if e.kind == .Ident && env.program != nil && env.recheck_depth < 64 && type_contains_const_ptr(env.tt, expected, 0) {
+		if ci_re := find_const_at(env, e.name, e.pos); ci_re >= 0 {
+			decl_re := env.entries[ci_re].decl
+			if decl_re != nil && decl_re.expr != nil {
+				re_expr := decl_re.expr
+				re_try := false
+				#partial switch re_expr.kind {
+				case .Array_Literal:
+					// `T{...}` arrives as an array literal; the aggregate
+					// initializer expects the struct form.
+					if types.kind_of(env.tt, strip_distinct_id(env.tt, expected)) == .Struct {
+						cp_re := new(ast.Expr)
+						cp_re^ = re_expr^
+						cp_re.kind = .Struct_Literal
+						re_expr = cp_re
+					}
+					re_try = true
+				case .Struct_Literal, .Set_Literal, .Ident:
+					re_try = true
+				}
+				if re_try {
+					saved_inits_re := len(inits)
+					saved_nd_re := len(env.diags.items)
+					env.recheck_depth += 1
+					re_ok := const_eval_aggregate_into(env, re_expr, expected, dst, base, inits)
+					env.recheck_depth -= 1
+					if re_ok {
+						return true
+					}
+					// Roll the failed attempt back (diagnostics included):
+					// the byte-image path below may still succeed.
+					resize(&env.diags.items, saved_nd_re)
+					for i_re in saved_inits_re ..< len(inits) {
+						if inits[i_re].bytes != nil {
+							delete(inits[i_re].bytes)
+						}
+					}
+					resize(inits, saved_inits_re)
+				}
+			}
 		}
 	}
 	if (kind == .Struct || kind == .Array || kind == .Simd || kind == .Matrix) && e.kind != .Struct_Literal && e.kind != .Array_Literal && e.kind != .Set_Literal {

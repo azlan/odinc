@@ -6950,6 +6950,28 @@ main :: proc() -> int {
 	return h[0]() + s.f()
 }'
 
+# A global initialized from such a constant must emit the relocations too:
+# the constant's byte image only holds placeholder integers.
+build_and_run global_from_proc_const 42 'package main
+H :: [1]proc() -> int{
+	proc() -> int {
+		return 7
+	},
+}
+g: [1]proc() -> int = H
+main :: proc() -> int {
+	return g[0]() + 35
+}'
+
+build_and_run global_from_string_const 42 'package main
+S :: struct { s: string, n: int }
+X :: S{"hi", 40}
+g: S = X
+main :: proc() -> int {
+	if g.s != "hi" { return 1 }
+	return g.n + 2
+}'
+
 build_and_run for_iter_init 42 'package main
 main :: proc() -> int {
 	total := 0
