@@ -453,7 +453,6 @@ seed_const_env :: proc(tt: ^types.Table, diags: ^diag.List) -> Const_Env {
 	env := Const_Env{tt = tt, diags = diags, ast_file = active_ast_file}
 	if active_const_env != nil {
 		env.entries = active_const_env.entries
-		env.entry_index = active_const_env.entry_index
 		env.entry_indices_by_name = active_const_env.entry_indices_by_name
 		env.nested_overrides = active_const_env.nested_overrides
 		env.nested_override_index = active_const_env.nested_override_index
@@ -476,12 +475,18 @@ When_Nested_Group :: struct {
 	candidates: [dynamic]^ast.Const_Decl,
 }
 
+// One table entry per declaration name: the first entry index (fast-path
+// lookup) and every entry index in entry order ($nested names repeat, and
+// positional lookup must not rescan every entry).
+@(private)
+Const_Name_Entry :: struct {
+	first: int,
+	list:  [dynamic]int,
+}
+
 Const_Env :: struct {
 	entries: [dynamic]Const_Entry,
-	entry_index: map[string]int,
-	// All entry indices per declaration name, in entry order. $nested names
-	// repeat, and positional lookup must not rescan every entry.
-	entry_indices_by_name: map[string][dynamic]int,
+	entry_indices_by_name: strtab.Str_Table(Const_Name_Entry),
 	when_nested_groups: [dynamic]When_Nested_Group,
 	nested_overrides: [dynamic]Nested_Override,
 	// name -> last appended override position; validated on read.
@@ -701,9 +706,9 @@ const_entry_active :: #force_inline proc(env: ^Const_Env, idx: int) -> bool {
 
 // First active entry with this name, or -1.
 find_const_active :: proc(env: ^Const_Env, name: string) -> int {
-	if env.entry_indices_by_name != nil {
-		if idxs, ok := env.entry_indices_by_name[name]; ok {
-			for i in idxs {
+	if len(env.entry_indices_by_name.hashes) > 0 {
+		if ent, ok := strtab.get(&env.entry_indices_by_name, name); ok {
+			for i in ent.list {
 				if const_entry_active(env, i) {
 					return i
 				}
@@ -722,8 +727,9 @@ find_const_active :: proc(env: ^Const_Env, name: string) -> int {
 }
 
 find_const :: proc(env: ^Const_Env, name: string) -> int {
-	if env.entry_index != nil {
-		if idx, ok := env.entry_index[name]; ok {
+	if len(env.entry_indices_by_name.hashes) > 0 {
+		if ent, ok := strtab.get(&env.entry_indices_by_name, name); ok {
+			idx := ent.first
 			if const_entry_active(env, idx) {
 				return idx
 			}
@@ -750,8 +756,9 @@ find_const :: proc(env: ^Const_Env, name: string) -> int {
 find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds_check {
 	// Names without the parser's "$nested" disambiguation marker are
 	// unique in the env, so the index map hit is definitive.
-	if env.entry_index != nil && !strings_contains(name, "$nested") {
-		if idx, ok := env.entry_index[name]; ok {
+	if len(env.entry_indices_by_name.hashes) > 0 && !strings_contains(name, "$nested") {
+		if ent, ok := strtab.get(&env.entry_indices_by_name, name); ok {
+			idx := ent.first
 			if const_entry_active(env, idx) {
 				return idx
 			}
@@ -762,11 +769,11 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds
 		}
 		return -1
 	}
-	if env.entry_indices_by_name != nil {
-		if idxs, ok := env.entry_indices_by_name[name]; ok {
+	if len(env.entry_indices_by_name.hashes) > 0 {
+		if ent, ok := strtab.get(&env.entry_indices_by_name, name); ok {
 			best := -1
 			best_pos := -1
-			for i in idxs {
+			for i in ent.list {
 				dp := env.entries[i].decl.pos
 				if dp <= pos && dp > best_pos {
 					best = i
@@ -776,7 +783,7 @@ find_const_at :: proc(env: ^Const_Env, name: string, pos: int) -> int #no_bounds
 			if best >= 0 {
 				return best
 			}
-			return idxs[0]
+			return ent.list[0]
 		}
 		return -1
 	}
@@ -3563,7 +3570,6 @@ const_eval_run :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
 	// its arguments and body. Install a temporary entry table over the AST
 	// file's constants for the duration of the evaluation.
 	saved_entries := env.entries
-	saved_entry_index := env.entry_index
 	saved_entry_indices_by_name := env.entry_indices_by_name
 	entries_swapped := false
 	if len(env.entries) == 0 && env.ast_file != nil && len(env.ast_file.consts) > 0 {
@@ -3572,14 +3578,12 @@ const_eval_run :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
 			append_fast(&tmp_entries, Const_Entry{decl = &cd_tmp})
 		}
 		env.entries = tmp_entries
-		env.entry_index = nil
-		env.entry_indices_by_name = nil
+		env.entry_indices_by_name = {}
 		entries_swapped = true
 	}
 	defer if entries_swapped {
 		delete(env.entries)
 		env.entries = saved_entries
-		env.entry_index = saved_entry_index
 		env.entry_indices_by_name = saved_entry_indices_by_name
 	}
 	param_of_arg := const_run_map_args(apd, e)
@@ -13493,7 +13497,6 @@ eval_run_array_len :: proc(tt: ^types.Table, file: ^ast.File, e: ^ast.Expr) -> (
 			delete(bytes)
 		}
 		delete(env.owned_strings)
-		if env.entry_index != nil { delete(env.entry_index) }
 		if env.locals != nil { delete(env.locals) }
 		for &grp in env.when_nested_groups {
 			delete(grp.candidates)
@@ -32326,7 +32329,6 @@ types.add_alias(&program.types, cd.name, tid)
 	const_env.tt = &program.types
 	const_env.ast_file = file
 	defer delete(const_env.entries)
-	defer if const_env.entry_index != nil { delete(const_env.entry_index) }
 	defer {
 		for &grp_ng2 in const_env.when_nested_groups {
 			delete(grp_ng2.candidates)
@@ -32334,10 +32336,12 @@ types.add_alias(&program.types, cd.name, tid)
 		delete(const_env.when_nested_groups)
 	}
 	defer {
-		for _, idxs_en in const_env.entry_indices_by_name {
-			delete(idxs_en)
+		for i_en in 0 ..< len(const_env.entry_indices_by_name.hashes) {
+			if const_env.entry_indices_by_name.hashes[i_en] != strtab.EMPTY {
+				delete(const_env.entry_indices_by_name.vals[i_en].list)
+			}
 		}
-		delete(const_env.entry_indices_by_name)
+		strtab.destroy(&const_env.entry_indices_by_name)
 	}
 	defer {
 		for bytes in const_env.owned_strings {
@@ -32345,27 +32349,24 @@ types.add_alias(&program.types, cd.name, tid)
 		}
 		delete(const_env.owned_strings)
 	}
-	const_env.entry_index = make(map[string]int, len(file.consts))
 	const_env.entries = make([dynamic]Const_Entry, 0, len(file.consts))
 	{
-		by_name := make(map[string][dynamic]int, len(file.consts))
+		strtab.init(&const_env.entry_indices_by_name, len(file.consts))
 		for &cd in file.consts {
 			entry_idx := len(const_env.entries)
-			if _, exists_ce := const_env.entry_index[cd.name]; !exists_ce {
-				const_env.entry_index[cd.name] = entry_idx
+			if ent_bn := strtab.get_ptr(&const_env.entry_indices_by_name, cd.name); ent_bn != nil {
+				append_fast(&ent_bn.list, entry_idx)
+			} else {
+				ent_new := Const_Name_Entry{first = entry_idx}
+				append_fast(&ent_new.list, entry_idx)
+				_, _ = strtab.set(&const_env.entry_indices_by_name, cd.name, ent_new)
 			}
-			list_bn := by_name[cd.name]
-			append_fast(&list_bn, entry_idx)
-			by_name[cd.name] = list_bn
 			if aid, a_ok := types.lookup_alias(&program.types, cd.name); a_ok {
 				append_fast(&const_env.entries, Const_Entry{decl = &cd, state = .Resolved, value = Const_Value{type = types.TYPEID, int_value = u64(aid)}})
 			} else {
 				append_fast(&const_env.entries, Const_Entry{decl = &cd, state = .Unresolved})
 			}
 		}
-		// Adopt the per-name lists directly: copying them into a second
-		// map[string][]int doubled the map inserts for every const name.
-		const_env.entry_indices_by_name = by_name
 	}
 	// Constants supplied by a package interface: mark them resolved so the
 	// validation, array-length and body passes never re-evaluate them.
