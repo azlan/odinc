@@ -1,10 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.22 complete (the builtin-wrapper miscompile is fixed: the map
-index pair form `v, ok := m[k]` lowered the ok slot as a second value lookup,
-so `ok` received the map value. Wrapper calls are allowed again and map
-indexing, membership, insertion, deletion and clearing emit).
-Opt-in via
+Status: M8.23 complete (map reads/`len` verified emitting, map writes and
+`make`/`append`/`free`/`new` documented as blocked on context-taking runtime
+helpers, real/imag of complex values lowered). Note: the compiler currently
+cannot check its own source (a frontend bug in main, see M8.23). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -550,6 +549,51 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.23 evidence
+
+**Map operations.** Reads emit: `m[k]` (value and address forms), the
+`v, ok := m[k]` pair, `k in m` and `len(m)`. Writes do not: `m[k] = v`,
+`delete_key`, `clear` and map literals call runtime helpers
+(`__dynamic_map_set_without_hash`, `map_erase_dynamic`, `map_clear_dynamic`,
+plus make+insert for a literal) that take a context, and an SSA procedure has
+no context value to pass, so the call-graph rule demotes their callers
+(e.g. `set_str` falls back at plan while `get_str`/`has_str` emit).
+
+**make/append/free/new.** The same wall: their runtime helpers allocate
+through the context allocator, so they need a context the SSA backend does not
+have. They stay documented per-procedure fallbacks.
+
+**Component.** `real`/`imag` of complex values lower: the pair words of a
+complex128 and the two packed f32 halves of a complex64 (bitcast to u64,
+shift, truncate to u32, bitcast back). Quaternions, matrices and vectors are
+memory objects and still fall back.
+
+**Open issue in main (not SSA).** The compiler can no longer check its own
+source: `odinc check cmd/odinc/main.odin` reports
+`return count mismatch: procedure returns 2 value(s), got 1` at a synthetic
+position (421:1). The main worktree's compiler binary fails identically, so
+this is a frontend bug on main, not an SSA one. It blocks this round's
+self-host coverage measurement and chain; the last measured self-host
+coverage is M8.22's 990 / 2660.
+
+Evidence:
+
+- **Differential**: `src/ir` 32 test functions pass with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1` (new `complex_components` pair
+  case); `src/backend/x64` 56 unit tests pass.
+- **Fuzz**: 300 random scalar programs (seed 42) agree across
+  direct/linear/spill.
+- **Coverage**: bst build under `-backend:ssa`: 140 emitted / 304 fell back
+  (unchanged from M8.22; component is used by fmt/math code blocked
+  elsewhere).
+- **Instructions**: unchanged this round: pressure_loop 210.0M, fib30
+  75.39M, call_heavy 180.0M, pressure_straight 156.
+- **Suites**: full default suite: all unit packages green, e2e 698 passed,
+  1 failed - the load-flaky bst timing gate (it could not be measured under
+  the parallel load). Full e2e under `ODINC_BACKEND=ssa`: 695 passed, 4
+  failed - the incremental-daemon tests (intentionally bypassed under SSA)
+  and the same bst gate at 150 ms.
 
 ### M8.22 evidence
 
