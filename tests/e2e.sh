@@ -225,6 +225,33 @@ _e2e_expect_runtime_failure() {
 	pass=$((pass + 1))
 }
 
+# The program must die on a signal (default SIGILL, i.e. bash's 128+4): the
+# runtime's trap is a real illegal instruction, like the oracle.
+_e2e_expect_trap() {
+	local name="$1" want="$2" text="$3"
+	printf '%s
+' "$text" > "$TMP/$name.odin"
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: expected build to succeed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	set +e
+	"$TMP/$name" >"$TMP/$name.out" 2>"$TMP/$name.runerr"
+	got=$?
+	set -e
+	if [[ "$got" -ne "$want" ]]; then
+		echo "FAIL $name: expected signal exit $want, got $got" >&2
+		cat "$TMP/$name.runerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (trapped, exit $got)"
+	pass=$((pass + 1))
+}
+
 static_build_without_tools() {
 	local name="static_no_external_tools"
 	printf '%s\n' 'package main
@@ -325,6 +352,7 @@ build_and_run_output() { e2e_run_async _e2e_build_and_run_output "$@"; }
 build_and_run_with_binary_needle() { e2e_run_async _e2e_build_and_run_with_binary_needle "$@"; }
 expect_dynamic_load_failure() { e2e_run_async _e2e_expect_dynamic_load_failure "$@"; }
 expect_runtime_failure() { e2e_run_async _e2e_expect_runtime_failure "$@"; }
+expect_trap() { e2e_run_async _e2e_expect_trap "$@"; }
 
 build_and_run ret42 42 'package main
 main :: proc() -> int {
@@ -9132,10 +9160,83 @@ main :: proc() {
 	}
 }'
 
-expect_runtime_failure unroll_tail_none_lt_n "tail=.None" 'package main
+# A program without the runtime's tail check in reach traps without a message.
+expect_trap unroll_tail_none_lt_n 132 'package main
 main :: proc() {
 	s := []int{1}
 	#unroll(4, tail=.None) for v in s { _ = v }
+}'
+
+# The tail=.None trap is the runtime's bounds trap: SIGILL (bash reports
+# 128+4 = 132), after the whole groups ran. With bounds checks off the oracle
+# skips the leftover elements instead of trapping.
+expect_trap trap_builtin 132 'package main
+main :: proc() { trap() }
+'
+
+expect_trap unroll_tail_none_traps 132 'package main
+import "core:fmt"
+main :: proc() {
+	s := []int{10, 20, 30, 40, 50}
+	#unroll(2, tail=.None) for v, i, lane in s {
+		fmt.printfln("v=%d i=%d lane=%d", v, i, lane)
+	}
+}'
+
+expect_trap unroll_tail_none_range_traps 132 'package main
+main :: proc() {
+	n := 5
+	#unroll(2, tail=.None) for v in 0..<n { _ = v }
+}'
+
+build_and_run unroll_tail_none_no_bounds 42 'package main
+main :: proc() -> int {
+	s := []int{1, 2, 3, 4, 5}
+	n := 0
+	#no_bounds_check #unroll(2, tail=.None) for v in s { n += 1 }
+	if n != 4 { return 1 }
+	n = 0
+	#no_bounds_check #unroll(2, tail=.None) for v in 0..<5 { n += 1 }
+	if n != 4 { return 2 }
+	return 42
+}'
+
+# A map index is an rvalue: only a direct `m[k] = v` set is allowed, and its map
+# operand must be addressable.
+build_and_run map_set_through_array_elem 42 'package main
+main :: proc() -> int {
+	a: [3]map[int]int
+	defer { for &m in a { delete(m) } }
+	a[0][1] = 2
+	if a[0][1] != 2 { return 1 }
+	m := map[int]int{}
+	defer delete(m)
+	m[0] = 1
+	m[0] += 2
+	if m[0] != 3 { return 2 }
+	return 42
+}'
+
+expect_reject map_nested_index_assign "Cannot assign to the value of a map" 'package main
+main :: proc() {
+	m := map[int][3]int{}
+	defer delete(m)
+	m[0][1] = 2
+}'
+
+expect_reject map_field_assign "Cannot assign to the value of a map" 'package main
+S :: struct { x: int }
+main :: proc() {
+	m := map[int]S{}
+	defer delete(m)
+	m[0].x = 2
+}'
+
+expect_reject map_index_of_map_index_assign "Cannot assign to the value of a map" 'package main
+main :: proc() {
+	m: map[int]map[int]int
+	defer delete(m)
+	m[0][1] = 2
 }'
 
 expect_reject unroll_reverse_rejected "#reverse can only be applied" 'package main

@@ -56,11 +56,13 @@ storage.
 odinc does not actually unroll: the loop runs one iteration at a time, so
 `lane = i % N` matches the oracle's observable values for `tail=.Loop` and
 `tail=.Unrolled`, and `tail=.Unrolled` does not get its bounds-check
-differences. For collection loops `tail=.None` runs the whole groups and then
-aborts at the tail's first index with a message (exit 1) where the oracle's
-runtime tail check raises a bounds trap (SIGILL); with `#no_bounds_check` odinc
-does not check, like the oracle. Compile-time count checks for `tail=.None`
-exist for fixed arrays, enums and fixed SOA. Range loops are desugared by
-parser2 before sema, so their `#unroll` arguments are not validated and
-`tail=.None` does not trap for them. A count that is only a local constant is
-not resolved yet (file-scope constants are).
+differences. `tail=.None` behaves like the oracle: the whole groups run, then
+the runtime's tail check reports the leftover and bounds-traps (SIGILL); the
+message prints "(0)" where the oracle prints the file and line, because sema
+has no source location. With `#no_bounds_check` the oracle skips the leftover
+elements and odinc now does the same. Compile-time count checks for
+`tail=.None` exist for fixed arrays, enums and fixed SOA, but not for
+constant ranges. Range loops are desugared by parser2 before sema, so their
+`#unroll` arguments are only partly validated (the lane, the tail check and
+`#reverse` are handled; a bad count is not). A count that is only a local
+constant is not resolved yet (file-scope constants are).
