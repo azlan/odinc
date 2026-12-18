@@ -1,9 +1,8 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.49 complete (mapping the crash's frames with the verified address
-base puts the caller in ast_field_value, independently confirming the M8.26
-bisect's first hit, while the earlier parse_asm_operand/expect_token chain is
-not reached in this repro; no fix yet). Opt-in via
+Status: M8.50 complete (ast_field_value's call to new_node realizes its layout
+exactly - RDI=context, RSI=f, RDX=kind, RCX=begin - so the bad context arrives
+from above; no fix yet). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +553,33 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.50 evidence
+
+`ast_field_value`'s post-alloc MIR under the wider rule (20 instructions) and
+the `new_node` layout:
+
+```
+call __pkg39$new_node: has_out=false ctx_reg=0 sret=false multi_out=false
+  arg 0 (f)     kind=Register regs=[1]   // RSI
+  arg 1 (kind)  kind=Register regs=[2]   // RDX
+  arg 2 (begin) kind=Register regs=[3]   // RCX
+...
+  4 lea gp6, gp6, 8 ; 5 load gp6      // p.out -> RSI
+  6 lea gp7, gp3, 24 ; 7 load gp7     // field.begin -> RCX
+  8 load gp8, gp8                    // context -> RDI
+  9 mov gp2, 29                      // kind -> RDX
+ 10 mov gp1, gp7 ; 11 mov gp7, gp8 ; 12 call
+```
+
+The group realizes the layout exactly (RDI context, RSI f, RDX kind, RCX
+begin), so the call setup at the confirmed crash caller is **correct**: the
+garbage context is already bad when it arrives at `ast_field_value`, and the
+chain has to be followed further up. Not fixed.
+
+**State kept**: the layout dump, the slot-definite-assignment verifier, the
+segment dump, the tooling, the bool cast fixes, the call-graph debug dump,
+the narrow call-graph rule and `ODINC_PARSE_WORKERS`.
 
 ### M8.49 evidence
 
