@@ -782,7 +782,7 @@ parse_ssa_stats :: proc(text: string) -> Ssa_Stats {
 // interpreted IR result. It needs ODINC_BIN (set by tests/run.sh) and is
 // skipped when running the package standalone.
 //
-// The same 26 cases are also built with -backend:ssa under three
+// The same cases are also built with -backend:ssa under three
 // configurations: linear scan with and without the M8.4 IR passes, and the
 // all-spilled reference allocator. All must produce the identical exit status,
 // every case must be fully SSA-emitted (zero fallbacks), the passes must

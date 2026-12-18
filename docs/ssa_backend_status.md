@@ -1,10 +1,11 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.11 complete for the subset lowered by `src/ir/lower.odin` (scalars
+Status: M8.13 complete for the subset lowered by `src/ir/lower.odin` (scalars
 plus 2-word string/slice/any/complex128/i128 values, their ABI words and
 returns, with the full register file allocatable, GVN and dominator-scoped
-store forwarding in the pass list, switch statements, string literals and
-multi-return calls; the self-hosted compiler passes the `src/ir` corpus).
+store forwarding in the pass list, switch statements, string literals,
+multi-return calls, ternary/min-max expressions, variadic packs and labeled
+block break targets; the self-hosted compiler passes the `src/ir` corpus).
 Opt-in via `-backend:ssa` (or `ODINC_BACKEND=ssa`); the direct emitter stays
 the default backend. The register allocator is selectable with
 `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the M8.2 reference),
@@ -43,7 +44,20 @@ Covered operations (one-word `Int` and `Float` value classes):
 - `Br`, `Cond_Br`, `Ret`, `Unreachable`; phis become edge copies with
   trampolines for conditional edges;
 - `Switch` lowering (integer, enum, string and boolean tags, range cases,
-  default, `fallthrough`, non-ref bindings) as a compare-and-branch chain.
+  default, `fallthrough`, non-ref bindings) as a compare-and-branch chain;
+- `Ternary` (`cond ? a : b`) as two blocks joined by a phi (only the taken arm
+  evaluates), and the `min`/`max` builtins as a compare plus `Select` (a
+  branch-and-phi for 2-word values, NaN keeps the running best);
+- variadic calls: `Variadic_Pack` stores the extra arguments into an
+  alloca-backed array and passes `{data, len}`; `Spread` of a slice passes it
+  through;
+- a labeled `Block`/`If` is a break target: the frontend inliner wraps a
+  spliced callee body in a labeled block and turns its returns into
+  `break __odinc_inline$`; break/continue resolution mirrors the direct
+  emitter (innermost target, continue skips break-only targets);
+- `len` of a fixed array (or a pointer to one) is a constant; a procedure
+  whose body was pruned by the frontend (already validated stdlib) emits a
+  zero return instead of falling back.
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -58,9 +72,11 @@ so this rule guarantees an SSA caller never calls a direct-emitted callee
 that might use its context. Direct code may call SSA procedures (the SSA side
 ignores the context register).
 
-F16 arithmetic, bit sets, pair arithmetic (i128 add), pair indexing, aggregates,
-defer/or-return, type switches, foreign calls, or-return multi-calls and
-anything else the IR lowering does not support fall back today.
+F16 arithmetic, bit sets, aggregates (struct/array/map/dynamic values: they
+are memory objects, and the selector has no aggregate ABI, blit or literal
+support), defer, or-return, type switches, foreign calls, syscalls, atomics,
+assert/panic, append/make/free/new, string/slice ordering and any other content
+comparison, and anything else the IR lowering does not support fall back today.
 
 ## IR passes (M8.4)
 
@@ -386,6 +402,64 @@ timing gate. `pair_bitset128` was re-checked at this HEAD: direct, linear and
 spill all exit 15, so the earlier exit 11 vs 15 observation is not
 reproducible (see M8.12).
 
+### M8.13 evidence
+
+Lowering coverage (docs above): ternary, min/max, variadic pack and spread,
+labeled block/if break targets (the inliner's return wrappers), 2-word `nil`,
+wide one-word literals, empty pruned bodies, and `len` of a fixed array.
+
+- **Differential**: the 35 interpreter cases and the 26 pair programs agree across
+  `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the direct emitter with
+  `ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1`. New interpreter cases:
+  `ternary`, `min_max`, `nil_pointer`, `wide_literal`, `labeled_block_break`,
+  `inlined_early_return`, `len_array`. New pair cases: `pair_nil`,
+  `pair_ternary`, `pair_variadic_pack`, `pair_distinct_string`.
+- **Fuzz**: 300 random programs (seed 42) built with the verifier under both
+  allocators: 0 disagreements with the direct emitter.
+- **Full e2e under `ODINC_BACKEND=ssa`**: 587 passed, 5 failed - the three
+  incremental-daemon tests (bypassed under SSA), `crc32_hw_matches_bitwise`
+  (pre-existing SSA segfault, also fails at main) and the load-flaky bst
+  timing gate. `internal_variadic_procedures`, which fails at main, passed
+  this run (not claimed as fixed: it crashed in earlier runs).
+- **Full suite (default backend)**: every unit package green; e2e 591 passed,
+  1 failed (the bst timing gate, 221 ms while two suites ran in parallel; best
+  alone 127 ms). The export-data differential could not run: `/tmp` is full in
+  this environment and `tools/export_diff` hardcodes `/tmp/opencode`.
+- **Self-host**: an SSA-built odinc passes the `src/ir` corpus with the same
+  single pre-existing failure as a main-built one (the `pair_string_eq`
+  assertion, which needs string equality).
+- **Coverage**: bst check under `-backend:ssa` went from 31 procedures emitted
+  / 413 fell back (main) to 32 / 412. The self-host odinc build went from 246
+  / 3108 (main) to 270 / 3091: +24 procedures emitted, 10819 vregs, 136
+  spilled with linear scan.
+
+Fixes found along the way:
+
+- A string literal of a distinct string type had length 0: `elem_of` of the
+  distinct type is the 16-byte underlying type. The element type must resolve
+  the distinct first (the string compare already did).
+- A procedure returning a >16-byte aggregate reached the emitter's
+  `sret in selected proc` assert (a compiler crash). It now falls back.
+
+Negative results (documented so the next round does not repeat them):
+
+- **String equality byte loop** (implemented, then reverted): it passes every
+  differential case but deterministically miscompiles the SSA self-host build
+  - a compiler built with `-backend:ssa` crashes 5/5 runs (vs 0/5 before)
+  building a pair-heavy program under `-ssa-regalloc:linear`, inside the
+  parser's inlined string-compare loop, with a corrupted string data pointer.
+  It disappears with `-ssa-passes:off` or `-ssa-regalloc:spill`, and the
+  machine verifier passes, so it points at a liveness/slot-reuse hole in the
+  linear allocator under the new loop shape.
+- **Address-only aggregates** (implemented, then reverted): aggregate locals
+  as allocas with their value being the address, word-wise zero init, array
+  indexing with a bounds trap, `a[:]` and `len(a)`. It raised bst to 47
+  emitted / 397 fell back and the self-host to 331 / 3031, and passed the
+  `src/ir` differential, but miscompiled the SSA self-host build (a parser
+  procedure's token index ran past the token slice). It also hit the
+  pre-existing distinct-string and sret bugs above. Aggregate ABI (by-value
+  parameters, sret returns, blit) remains the largest gap.
+
 ### M8.12 evidence
 
 - `pair_bitset128` is green: direct, `-ssa-regalloc:linear` and
@@ -614,14 +688,26 @@ existing linear scan.
 
 ## Known gaps / next
 
-1. Fixed-register constraints for div/shift/setcc chains: the encoder's scratch
-   registers are still reserved outright (9 of 14 GP registers allocatable).
-   Real fixed intervals plus an audited encoder would recover them; it is the
-   largest remaining allocator item.
-2. Splitting inside loops for values that are loop-carried needs per-range
+1. Aggregates are the largest gap: no aggregate ABI (by-value parameters,
+   sret returns), no blit/mem-zero instruction in selection, no aggregate
+   literals or equality. An address-only prototype (aggregate locals, array
+   indexing, `a[:]`, `len`) is described in the M8.13 section: it works
+   differentially but miscompiles the SSA self-host, so it needs the
+   allocator investigation below first.
+2. String/slice content equality and ordering: string equality was
+   implemented as an IR byte loop and reverted after it exposed a latent
+   linear-scan miscompile in the self-host (see M8.13). A helper call to the
+   existing eq-bytes helper, or the same loop after the allocator bug is
+   fixed, are the options.
+3. The linear allocator's liveness/slot reuse deserves a targeted audit: two
+   independent IR-shape changes (string-equality loop, aggregate addresses)
+   each passed the machine verifier and every differential case yet broke the
+   SSA self-host under `-ssa-passes:basic -ssa-regalloc:linear` only.
+4. More statement/expression lowering: `defer` (with cleanup chains),
+   or-return/or-else, type switches, assert/panic, set/struct literals,
+   append/make/free/new, syscalls, atomics, `raw_data`, `count_*zeros`, `abs`.
+5. Splitting inside loops for values that are loop-carried needs per-range
    locations that keep the header location alive across the back edge (a
    restore move at the latch); today such splits are rejected.
-3. Pair arithmetic with carries (`i128`/`u128` add/sub), 2-word comparisons and
-   indexing; `Pair_Float` memory operations beyond load/store of 16 bytes.
-4. GVN, LICM or other global passes only behind measurements; the current
+6. GVN, LICM or other global passes only behind measurements; the current
    list is deliberately minimal.
