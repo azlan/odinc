@@ -954,8 +954,8 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 				if has_key { append(&keys, nil) }
 			}
 		}
-		if (has_name || has_key) && has_positional(n.list) {
-			diag.add(l.diags, int(n.begin), "cannot mix keyed and positional fields in struct literal")
+		if bad := struct_literal_mix_error(n.list); bad != nil {
+			diag.add(l.diags, int(bad.begin), "cannot mix keyed and positional fields in struct literal")
 			l.failed = true
 		}
 		if has_name || has_key {
@@ -1080,8 +1080,8 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 			if has_key { append(&keys, nil) }
 		}
 	}
-	if (has_name || has_key) && has_positional(n.list) {
-		diag.add(l.diags, int(n.begin), "cannot mix keyed and positional fields in struct literal")
+	if bad := struct_literal_mix_error(n.list); bad != nil {
+		diag.add(l.diags, int(bad.begin), "cannot mix keyed and positional fields in struct literal")
 		l.failed = true
 	}
 	e.args = args[:]
@@ -1090,15 +1090,34 @@ lower_compound_lit :: proc(l: ^Lower, n: ^Node) -> ^ast.Expr {
 	return e
 }
 
-// has_positional reports whether an element list mixes plain positional
-// elements with keyed ones.
-has_positional :: proc(elems: []^Node) -> bool {
+// struct_literal_mix_error mirrors the production parser's field-order
+// rules (parse_struct_literal_fields): named fields may follow positional
+// ones (`T{1, b = 2}`), expression keys may not, and positional elements
+// may never follow a keyed field. Returns the offending element, if any.
+struct_literal_mix_error :: proc(elems: []^Node) -> ^Node {
+	seen_positional := false
+	seen_keyed := false
 	for elem in elems {
-		if elem != nil && elem.kind != .Field_Value {
-			return true
+		if elem == nil {
+			continue
+		}
+		if elem.kind == .Field_Value {
+			if elem.a != nil && elem.a.kind == .Ident {
+				seen_keyed = true
+			} else {
+				if seen_positional {
+					return elem
+				}
+				seen_keyed = true
+			}
+		} else {
+			if seen_keyed {
+				return elem
+			}
+			seen_positional = true
 		}
 	}
-	return false
+	return nil
 }
 
 // lower_array_literal_elems lowers array literal elements, compacting constant
