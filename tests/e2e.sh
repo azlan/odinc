@@ -7312,6 +7312,27 @@ main :: proc() {
 	os.exit(42)
 }
 '
+build_and_run when_group_member_in_call_instantiation 42 'package main
+import "base:intrinsics"
+import "core:os"
+outer :: proc($E: typeid) {
+	when intrinsics.type_is_unsigned(E) {
+		K :: E
+	} else {
+		K :: intrinsics.type_integer_to_unsigned(E)
+	}
+	FLIP :: K(1)
+	inner :: proc(x: E) -> int {
+		return int(K(x) ~ FLIP)
+	}
+	_ = inner(E(1))
+}
+main :: proc() {
+	outer(u32)
+	outer(i16)
+	os.exit(42)
+}
+'
 build_and_run indirect_call_default_arg 42 'package main
 import "core:os"
 f :: proc(x: ^int, allocator := context.allocator) -> int {

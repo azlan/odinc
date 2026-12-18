@@ -9765,8 +9765,14 @@ expr_references_names :: proc(e: ^ast.Expr, names: map[string]bool, depth := 0) 
 	if e == nil || depth > 64 {
 		return false
 	}
+	// The name is checked on every kind, not only on `.Ident`: a call keeps its
+	// callee in `name` without a child identifier node, so `K(1)` must still
+	// count as a reference to `K`.
+	if e.name != "" && names[e.name] {
+		return true
+	}
 	if e.kind == .Ident {
-		return names[e.name]
+		return false
 	}
 	if expr_references_names(e.left, names, depth + 1) { return true }
 	if expr_references_names(e.right, names, depth + 1) { return true }
