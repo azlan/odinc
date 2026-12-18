@@ -1734,6 +1734,17 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if e.binary_op == .LAnd || e.binary_op == .LOr {
 			return lower_short_circuit(l, e)
 		}
+		if e.binary_op == .In || e.binary_op == .Not_In {
+			if types.kind_of(l.tt, resolve_distinct_type(l.tt, e.right.type)) == .Bit_Set {
+				v := lower_bit_set_in(l, e)
+				if l.failed {
+					return INVALID_VALUE
+				}
+				return invert_bool_if(l, v, e.binary_op == .Not_In)
+			}
+			lower_failf(l, "membership test of unsupported type")
+			return INVALID_VALUE
+		}
 		x := lower_expr(l, e.left)
 		y := lower_expr(l, e.right)
 		if l.failed {
@@ -1822,6 +1833,32 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Struct_Literal, .Array_Literal:
 		return lower_literal(l, e)
+
+	case .Set_Literal:
+		return lower_set_literal(l, e)
+
+	case .Raw_Data:
+		// raw_data(x): the data word of a slice/string/dynamic array, or the
+		// address of an array (and the pointer itself for pointer operands),
+		// mirroring the direct emitter.
+		lk := types.kind_of(l.tt, e.left.type)
+		if lk == .Slice || lk == .String {
+			base := lower_expr(l, e.left)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			return pair_lo(&l.b, e.type, base)
+		}
+		if lk == .Dynamic {
+			base := lower_expr(l, e.left)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			elem := types.elem_of(l.tt, e.left.type)
+			ptr := field_ptr(&l.b, base, 0, types.add_pointer(l.tt, elem))
+			return load(&l.b, ptr, e.type)
+		}
+		return lower_expr(l, e.left)
 
 	case .Transmute:
 		x := lower_expr(l, e.left)
@@ -1998,6 +2035,117 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	new_data := elem_ptr(&l.b, data, low, stride, 0, ptr_type)
 	new_len := binary(&l.b, .Sub, types.INT, high, low)
 	return make_pair(&l.b, e.type, new_data, new_len)
+}
+
+// lower_bit_set_index converts an element expression to the bit index inside
+// `set_ty`'s bit space (element value minus the set's lower bound), mirroring
+// the direct emitter's `in` lowering.
+@(private)
+lower_bit_set_index :: proc(l: ^Lowerer, elem_expr: ^checked.Expr, set_ty: types.ID) -> Value_ID {
+	idx := lower_expr(l, elem_expr)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	idx = convert_value(l, idx, elem_expr.type, types.INT)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	bound := types.info_of(l.tt, set_ty).bitset_lower
+	if bound > 0 {
+		idx = binary(&l.b, .Sub, types.INT, idx, const_int(&l.b, types.INT, u64(bound)))
+	} else if bound < 0 {
+		idx = binary(&l.b, .Add, types.INT, idx, const_int(&l.b, types.INT, u64(-bound)))
+	}
+	return idx
+}
+
+// lower_bit_set_in lowers `elem in set` for bit sets. The 128-bit form picks
+// the high word when the index is >= 64 (the direct emitter's branch) and both
+// forms mask the shift count to 63 like the x86 shift does.
+@(private)
+lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base := resolve_distinct_type(l.tt, e.right.type)
+	size := types.size_of(l.tt, base)
+	idx := lower_bit_set_index(l, e.left, e.right.type)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	set := lower_expr(l, e.right)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	// Only the two-word form is supported: a one-word bit set cannot be
+	// reinterpreted as an integer in the IR (arithmetic on bit-set values is
+	// outside the SSA subset), while pair words are plain u64 values.
+	if size != 16 {
+		lower_failf(l, "membership test of %d-byte bit set", size)
+		return INVALID_VALUE
+	}
+	lo := pair_lo(&l.b, types.U64, set)
+	hi := pair_hi(&l.b, types.U64, set)
+	is_hi := icmp(&l.b, .Uge, types.BOOL, idx, const_int(&l.b, types.INT, 64))
+	word := select_value(&l.b, types.U64, is_hi, hi, lo)
+	idx = binary(&l.b, .And, types.INT, idx, const_int(&l.b, types.INT, 63))
+	one := const_int(&l.b, types.U64, 1)
+	mask := binary(&l.b, .Shl, types.U64, one, idx)
+	bit := binary(&l.b, .And, types.U64, word, mask)
+	return icmp(&l.b, .Ne, types.BOOL, bit, const_int(&l.b, types.U64, 0))
+}
+
+// lower_set_literal lowers a bit-set literal `T{a, b, ...}`: the bits of the
+// listed elements are OR-ed into an accumulator (a word for <= 64-bit sets,
+// an alloca-backed two-word value for 128-bit sets, promoted by mem2reg).
+@(private)
+lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	base := resolve_distinct_type(l.tt, e.type)
+	if types.kind_of(l.tt, base) != .Bit_Set {
+		lower_failf(l, "set literal of unsupported kind")
+		return INVALID_VALUE
+	}
+	size := types.size_of(l.tt, base)
+	if size != 16 {
+		// One-word sets cannot be reinterpreted as integers in the IR; the
+		// two-word form works through plain u64 pair words.
+		lower_failf(l, "unsupported set literal (%d-byte bit set)", size)
+		return INVALID_VALUE
+	}
+	buf := alloca_raw(&l.b, 16, 8)
+	mem_zero(&l.b, buf, 16)
+	lo_ptr := field_ptr(&l.b, buf, 0, types.add_pointer(l.tt, types.U64))
+	hi_ptr := field_ptr(&l.b, buf, 8, types.add_pointer(l.tt, types.U64))
+	for arg in e.args {
+		idx := lower_bit_set_index(l, arg, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		is_hi := icmp(&l.b, .Uge, types.BOOL, idx, const_int(&l.b, types.INT, 64))
+		hi_bb := create_block(&l.b)
+		lo_bb := create_block(&l.b)
+		join_bb := create_block(&l.b)
+		cond_br(&l.b, is_hi, hi_bb, lo_bb)
+		switch_block(&l.b, hi_bb)
+		l.terminated = false
+		{
+			shift := binary(&l.b, .And, types.INT, idx, const_int(&l.b, types.INT, 63))
+			mask := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), shift)
+			w := load(&l.b, hi_ptr, types.U64)
+			store(&l.b, hi_ptr, binary(&l.b, .Or, types.U64, w, mask))
+		}
+		br(&l.b, join_bb)
+		switch_block(&l.b, lo_bb)
+		l.terminated = false
+		{
+			mask := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), idx)
+			w := load(&l.b, lo_ptr, types.U64)
+			store(&l.b, lo_ptr, binary(&l.b, .Or, types.U64, w, mask))
+		}
+		br(&l.b, join_bb)
+		switch_block(&l.b, join_bb)
+		l.terminated = false
+	}
+	lo := load(&l.b, lo_ptr, types.U64)
+	hi := load(&l.b, hi_ptr, types.U64)
+	return make_pair(&l.b, e.type, lo, hi)
 }
 
 // lower_pair_index_addr indexes a 2-word value (string/slice): an unsigned
@@ -2219,6 +2367,26 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID) -> Value_ID {
 		return unary(&l.b, .Not, e.type, x)
 	case .Complement:
 		return unary(&l.b, .Not, e.type, x)
+	case .Abs:
+		k := types.kind_of(l.tt, e.type)
+		if k == .F32 || k == .F64 {
+			// Clear the sign bit: abs(-0.0) is +0.0 and NaN stays NaN.
+			bits_ty: types.ID = k == .F32 ? types.U32 : types.U64
+			mask: u64 = k == .F32 ? 0x7fff_ffff : 0x7fff_ffff_ffff_ffff
+			bits := convert(&l.b, .Bitcast, bits_ty, x)
+			clear := binary(&l.b, .And, bits_ty, bits, const_int(&l.b, bits_ty, mask))
+			return convert(&l.b, .Bitcast, e.type, clear)
+		}
+		if is_int_rep(l.tt, e.type) {
+			if !types.is_signed_integer(l.tt, e.type) {
+				return x
+			}
+			neg := unary(&l.b, .Neg, e.type, x)
+			neg_cond := icmp(&l.b, .Lt, types.BOOL, x, const_int(&l.b, e.type, 0))
+			return select_value(&l.b, e.type, neg_cond, neg, x)
+		}
+		lower_failf(l, "unsupported abs of %s", types.name_of(l.tt, e.type))
+		return INVALID_VALUE
 	case:
 		lower_failf(l, "unsupported unary operator: %s", e.unary_op)
 		return INVALID_VALUE

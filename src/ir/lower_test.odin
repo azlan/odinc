@@ -1814,6 +1814,105 @@ main :: proc() -> int {
 	return 0
 }`,
 	},
+	{
+		// Bit-set membership and literals (one- and two-word sets), abs, and
+		// raw_data.
+		"bit_set_abs_raw_data",
+		`package main
+Big :: enum {
+	V0,
+	V1,
+	V2,
+	V3,
+	V4,
+	V5,
+	V6,
+	V7,
+	V8,
+	V9,
+	V10,
+	V11,
+	V12,
+	V13,
+	V14,
+	V15,
+	V16,
+	V17,
+	V18,
+	V19,
+	V20,
+	V21,
+	V22,
+	V23,
+	V24,
+	V25,
+	V26,
+	V27,
+	V28,
+	V29,
+	V30,
+	V31,
+	V32,
+	V33,
+	V34,
+	V35,
+	V36,
+	V37,
+	V38,
+	V39,
+	V40,
+	V41,
+	V42,
+	V43,
+	V44,
+	V45,
+	V46,
+	V47,
+	V48,
+	V49,
+	V50,
+	V51,
+	V52,
+	V53,
+	V54,
+	V55,
+	V56,
+	V57,
+	V58,
+	V59,
+	V60,
+	V61,
+	V62,
+	V63,
+	V64,
+	V65,
+	V66,
+	V67,
+	V68,
+	V69,
+}
+BS :: bit_set[Big]
+check :: #force_no_inline proc(s: BS) -> int {
+	if .V3 in s { return 1 }
+	if .V7 in s { return 2 }
+	if .V69 in s { return 3 }
+	return 0
+}
+main :: proc() -> int {
+	big := BS{.V3, .V7, .V69}
+	if check(big) != 3 { return 6 }
+	if .V7 not_in big { return 7 }
+	if .V2 in big { return 8 }
+	a := abs(-5)
+	if a != 5 { return 9 }
+	b := abs(-2.5)
+	if b != 2.5 { return 10 }
+	arr := [3]int{10, 20, 30}
+	p := raw_data(arr[:])
+	if p[2] != 30 { return 11 }
+	return 0
+}`,
+	},
 }
 
 @(test)
