@@ -510,6 +510,8 @@ Const_Env :: struct {
 	ast_proc_by_name:          map[string]int,
 	ast_proc_by_base_nonpoly:  map[string]int,
 	ast_proc_index_file:       ^ast.File,
+	// Linear scans done by const_env_find_ast_proc before it builds the index.
+	ast_proc_scans:            int,
 	locals: map[string]Const_Value,
 	// Declared type of each local the const interpreter knows about, so
 	// assignments wrap to the local's type exactly like the runtime would.
@@ -2870,6 +2872,10 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 }
 
 @(private)
+// Linear scans const_env_find_ast_proc tolerates before building its index: a
+// scan is O(procs) cheap comparisons, the index is O(procs) map inserts.
+AST_PROC_SCAN_LIMIT :: 64
+
 // Find the AST procedure a direct callee name refers to, preferring an exact
 // match over a base-name (non-polymorphic) match. Returns nil when the file has
 // no such procedure.
@@ -2877,7 +2883,34 @@ const_env_find_ast_proc :: proc(env: ^Const_Env, callee: string) -> ^ast.Proc {
 	if env.ast_file == nil || callee == "" {
 		return nil
 	}
-	if env.ast_proc_index_file != env.ast_file {
+	pi := -1
+	if env.ast_proc_index_file == env.ast_file {
+		if idx, ok := env.ast_proc_by_name[callee]; ok {
+			pi = idx
+		} else if idx2, ok2 := env.ast_proc_by_base_nonpoly[call_base_name(callee)]; ok2 {
+			pi = idx2
+		}
+	} else if env.ast_proc_scans < AST_PROC_SCAN_LIMIT {
+		// Building the index costs O(procs) map inserts, but most files only
+		// resolve a handful of names: scan linearly and only build after
+		// enough lookups that the index pays for itself.
+		env.ast_proc_scans += 1
+		for &cand, cand_i in env.ast_file.procs {
+			if cand.name == callee {
+				pi = cand_i
+				break
+			}
+		}
+		if pi < 0 {
+			base := call_base_name(callee)
+			for &cand, cand_i in env.ast_file.procs {
+				if len(cand.poly_names) == 0 && call_base_name(cand.name) == base {
+					pi = cand_i
+					break
+				}
+			}
+		}
+	} else {
 		if env.ast_proc_by_name != nil { delete(env.ast_proc_by_name) }
 		if env.ast_proc_by_base_nonpoly != nil { delete(env.ast_proc_by_base_nonpoly) }
 		env.ast_proc_by_name = make(map[string]int, len(env.ast_file.procs))
@@ -2895,12 +2928,11 @@ const_env_find_ast_proc :: proc(env: ^Const_Env, callee: string) -> ^ast.Proc {
 			}
 		}
 		env.ast_proc_index_file = env.ast_file
-	}
-	pi := -1
-	if idx, ok := env.ast_proc_by_name[callee]; ok {
-		pi = idx
-	} else if idx2, ok2 := env.ast_proc_by_base_nonpoly[call_base_name(callee)]; ok2 {
-		pi = idx2
+		if idx, ok := env.ast_proc_by_name[callee]; ok {
+			pi = idx
+		} else if idx2, ok2 := env.ast_proc_by_base_nonpoly[call_base_name(callee)]; ok2 {
+			pi = idx2
+		}
 	}
 	if pi < 0 {
 		return nil
