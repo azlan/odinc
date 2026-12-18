@@ -1,10 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.42 complete (the linear-vs-spill MIR diff tooling exists -
-`ODINC_SSA_DUMP_PROC` and `tools/ssa_mir_diff.sh` - and the structural
-skeleton matches for parse_asm_operand, ast_asm_register_group and
-is_integer_negative, so the bug is in locations/values rather than control
-flow or stack offsets). Opt-in via
+Status: M8.43 complete (the diff tool now aligns op sequences and compares
+operand shapes, which shows the all-spilled dump prints virtual registers
+while the linear one prints locations - so cross-allocator shape diffing
+needs the allocator's own vreg->location map; the skeleton layer stays the
+working invariant and still matches). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -555,6 +555,29 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.43 evidence
+
+`tools/ssa_mir_diff.sh` now aligns the two dumps' op sequences (LCS) and
+compares each matched instruction's operands normalized to (kind, word).
+
+- The shape layer immediately exposes its own limit: the all-spilled dump
+  prints **virtual registers** (`V`) while the linear dump prints concrete
+  locations (`R`/`S`), so shapes differ everywhere by construction. A
+  meaningful shape diff needs the allocator's vreg -> location map, which is
+  not part of the dump.
+- The skeleton layer (labels, branch/call targets, outgoing stack store
+  offsets) remains the working invariant and still matches on the suspects
+  (`parse_asm_operand` 592 structural instructions, `ast_asm_register_group`
+  2, `is_integer_negative` 45 under the wider rule).
+- The earlier `ssa emit` bisect names (`ast_asm_group`, `ast_proc_lit`,
+  `ast_field_value`) are not SSA-emitted under the narrow rule, so they were
+  not re-checked this round.
+- Not fixed.
+
+**State kept**: the tooling, the bool cast fixes, the slot-overlap assertion,
+the call-graph debug dump, the narrow call-graph rule and
+`ODINC_PARSE_WORKERS`.
 
 ### M8.42 evidence
 
