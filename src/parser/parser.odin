@@ -191,13 +191,13 @@ skip_attributes :: proc(p: ^Parser, file: ^source.File) -> bool {
 						nm_tok := advance(p)
 						nm_buf := make([dynamic]u8, 0, 16)
 						nm_text := text_of(file, nm_tok)
-						for chi in 0 ..< len(nm_text) { append(&nm_buf, nm_text[chi]) }
+						for chi in 0 ..< len(nm_text) { append_fast(&nm_buf, nm_text[chi]) }
 						for peek_kind(p) == .Dot && peek_next_kind(p) == .Ident {
 							advance(p) // '.'
 							part_tok := advance(p)
-							append(&nm_buf, '.')
+							append_fast(&nm_buf, '.')
 							part_text := text_of(file, part_tok)
-							for chi in 0 ..< len(part_text) { append(&nm_buf, part_text[chi]) }
+							for chi in 0 ..< len(part_text) { append_fast(&nm_buf, part_text[chi]) }
 						}
 						p.pending_deferred_kind = dk
 						p.pending_deferred_name = string(nm_buf[:])
@@ -374,7 +374,7 @@ alloc_expr :: proc(p: ^Parser) -> ^ast.Expr #no_bounds_check {
 		chunk := make([]ast.Expr, 128)
 		p.expr_cur = chunk
 		p.expr_idx = 0
-		append(&p.expr_chunks, chunk)
+		append_fast(&p.expr_chunks, chunk)
 	}
 	idx := p.expr_idx
 	p.expr_idx += 1
@@ -388,7 +388,7 @@ alloc_stmt_node :: proc(p: ^Parser) -> ^ast.Stmt #no_bounds_check {
 		chunk := make([]ast.Stmt, 64)
 		p.stmt_cur = chunk
 		p.stmt_idx = 0
-		append(&p.stmt_chunks, chunk)
+		append_fast(&p.stmt_chunks, chunk)
 	}
 	idx := p.stmt_idx
 	p.stmt_idx += 1
@@ -401,7 +401,7 @@ alloc_type_node :: proc(p: ^Parser) -> ^ast.Type_Expr #no_bounds_check {
 		chunk := make([]ast.Type_Expr, 128)
 		p.type_cur = chunk
 		p.type_idx = 0
-		append(&p.type_chunks, chunk)
+		append_fast(&p.type_chunks, chunk)
 	}
 	idx := p.type_idx
 	p.type_idx += 1
@@ -414,7 +414,7 @@ alloc_call_loc :: proc(p: ^Parser) -> ^ast.Call_Loc #no_bounds_check {
 		chunk := make([]ast.Call_Loc, 64)
 		p.call_loc_cur = chunk
 		p.call_loc_idx = 0
-		append(&p.call_loc_chunks, chunk)
+		append_fast(&p.call_loc_chunks, chunk)
 	}
 	idx := p.call_loc_idx
 	p.call_loc_idx += 1
@@ -650,11 +650,11 @@ fixup_bare_poly_te :: proc(te: ^ast.Type_Expr, introduced: []string) {
 	}
 	if len(te.proc_params) > 0 || len(te.proc_returns) > 0 {
 		intro2 := make([dynamic]string, 0, len(introduced) + len(te.proc_params))
-		for n in introduced { append(&intro2, n) }
+		for n in introduced { append_fast(&intro2, n) }
 		for &pr in te.proc_params {
 			fixup_bare_poly_te(pr.type_expr, intro2[:])
 			if len(pr.name) > 1 && pr.name[0] == '$' {
-				append(&intro2, pr.name[1:])
+				append_fast(&intro2, pr.name[1:])
 			}
 			collect_type_poly_names(pr.type_expr, &intro2)
 		}
@@ -668,11 +668,11 @@ fixup_bare_poly_te :: proc(te: ^ast.Type_Expr, introduced: []string) {
 @(private)
 fixup_bare_poly_params :: proc(params: []ast.Param, returns: []ast.Param, return_type: ^ast.Type_Expr, base: []string) {
 	introduced := make([dynamic]string, 0, len(base) + len(params))
-	for n in base { append(&introduced, n) }
+	for n in base { append_fast(&introduced, n) }
 	for &param in params {
 		fixup_bare_poly_te(param.type_expr, introduced[:])
 		if len(param.name) > 1 && param.name[0] == '$' {
-			append(&introduced, param.name[1:])
+			append_fast(&introduced, param.name[1:])
 		}
 		collect_type_poly_names(param.type_expr, &introduced)
 	}
@@ -727,8 +727,8 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 		member_tok := advance(p)
 		node := new_type_expr(p, .Named, int(dot_tok.pos))
 		buf_is := make([dynamic]u8, 0, 1 + len(text_of(file, member_tok)))
-		append(&buf_is, '.')
-		for ch_is in 0 ..< len(text_of(file, member_tok)) { append(&buf_is, text_of(file, member_tok)[ch_is]) }
+		append_fast(&buf_is, '.')
+		for ch_is in 0 ..< len(text_of(file, member_tok)) { append_fast(&buf_is, text_of(file, member_tok)[ch_is]) }
 		node.name = string(buf_is[:])
 		return node, true
 	}
@@ -1174,7 +1174,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 							dollar_ok = false
 							break
 						}
-						append(&dollar_names, pname_tok)
+						append_fast(&dollar_names, pname_tok)
 						if peek_kind(p) == .Comma && peek_next_kind(p) == .Dollar {
 							skip(p)
 							continue
@@ -1360,7 +1360,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					return nil, false
 				}
 				rets := make([dynamic]ast.Param, 0, 1)
-				append(&rets, ast.Param{name = "", name_pos = rt_expr.pos, type_expr = rt_expr})
+				append_fast(&rets, ast.Param{name = "", name_pos = rt_expr.pos, type_expr = rt_expr})
 				node.proc_returns = rets[:]
 			}
 		}
@@ -1583,7 +1583,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 					}
 				}
 			}
-			append(&fields2, ast.Param{name = text_of(file, fname_tok), name_pos = int(fname_tok.pos), type_expr = fte})
+			append_fast(&fields2, ast.Param{name = text_of(file, fname_tok), name_pos = int(fname_tok.pos), type_expr = fte})
 			if peek_kind(p) == .Comma {
 				skip(p)
 				continue
@@ -1616,7 +1616,7 @@ parse_type_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Type_Expr, bool
 				delete(variants)
 				return nil, false
 			}
-			append(&variants, vte)
+			append_fast(&variants, vte)
 			if peek_kind(p) == .Comma {
 				skip(p)
 				if peek_kind(p) == .RBrace { break }
@@ -1818,13 +1818,13 @@ triple_deindent :: proc(p: ^Parser, tok: lexer.Token, body: string) -> ([]u8, bo
 				return nil, false
 			}
 			for k in len(indent) ..< line_len {
-				append(&out_td, content[li + k])
+				append_fast(&out_td, content[li + k])
 			}
 		}
 		if le >= len(content) {
 			break
 		}
-		append(&out_td, '\n')
+		append_fast(&out_td, '\n')
 		li = le + 1
 	}
 	return out_td[:], true
@@ -2588,7 +2588,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				frame.do_anchor_pos = cond_pos
 				frame.do_msg = "the when statement"
 			}
-			append(&p.when_frames, frame)
+			append_fast(&p.when_frames, frame)
 			continue
 		}
 		pop_do_frame := false
@@ -2735,7 +2735,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 					new_frame.do_anchor_pos = int(else_tok.pos)
 					new_frame.do_msg = "'else'"
 				}
-				append(&p.when_frames, new_frame)
+				append_fast(&p.when_frames, new_frame)
 			}
 			continue
 		}
@@ -2762,8 +2762,8 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 			if !decoded_ok {
 				break
 			}
-			append(&p.owned_bytes, decoded)
-			append(&imports, ast.Import_Decl{
+			append_fast(&p.owned_bytes, decoded)
+			append_fast(&imports, ast.Import_Decl{
 				alias = alias,
 				path = string(decoded),
 				pos = int(import_pos),
@@ -2799,8 +2799,8 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				if !decoded0_ok {
 					break
 				}
-				append(&p.owned_bytes, decoded0)
-				append(&foreign_libs, ast.Foreign_Lib{
+				append_fast(&p.owned_bytes, decoded0)
+				append_fast(&foreign_libs, ast.Foreign_Lib{
 					alias = "",
 					spec = string(decoded0),
 					pos = int(spec_tok0.pos),
@@ -2835,8 +2835,8 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 						if !decoded2_ok {
 							break
 						}
-						append(&p.owned_bytes, decoded2)
-						append(&foreign_libs, ast.Foreign_Lib{
+						append_fast(&p.owned_bytes, decoded2)
+						append_fast(&foreign_libs, ast.Foreign_Lib{
 							alias = alias_name,
 							spec = string(decoded2),
 							pos = int(alias_pos),
@@ -2858,8 +2858,8 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				if !decoded_ok {
 					break
 				}
-				append(&p.owned_bytes, decoded)
-				append(&foreign_libs, ast.Foreign_Lib{
+				append_fast(&p.owned_bytes, decoded)
+				append_fast(&foreign_libs, ast.Foreign_Lib{
 					alias = alias_name,
 					spec = string(decoded),
 					pos = int(alias_pos),
@@ -2912,13 +2912,13 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				if !pgd_ok {
 					break
 				}
-				append(&proc_groups, pgd)
+				append_fast(&proc_groups, pgd)
 			} else if third.kind == .Kw_Proc && looks_like_proc_type_decl(&p, file) {
 				ptd, ptd_ok := parse_proc_type_decl(&p, file)
 				if !ptd_ok {
 					break
 				}
-				append(&proc_types, ptd)
+				append_fast(&proc_types, ptd)
 			} else if third.kind == .Kw_Proc {
 				top_proc, top_proc_ok := parse_proc(&p, file, false)
 				if !top_proc_ok {
@@ -2930,20 +2930,20 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				if !sd_ok {
 					break
 				}
-				append(&structs, sd)
+				append_fast(&structs, sd)
 			} else if third.kind == .Kw_Enum {
 				ed, ed_ok := parse_enum_decl(&p, file)
 				if !ed_ok {
 					break
 				}
-				append(&enums, ed)
+				append_fast(&enums, ed)
 			} else if third.kind == .Hash && directives_lead_to_proc(&p, p.at + 2) {
 				if looks_like_proc_type_decl(&p, file) {
 					ptd, ptd_ok := parse_proc_type_decl(&p, file)
 					if !ptd_ok {
 						break
 					}
-					append(&proc_types, ptd)
+					append_fast(&proc_types, ptd)
 				} else {
 					top_proc, top_proc_ok := parse_proc(&p, file, false)
 					if !top_proc_ok {
@@ -2956,19 +2956,19 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				if !sd2_ok {
 					break
 				}
-				append(&simd_types, sd2)
+				append_fast(&simd_types, sd2)
 			} else if third.kind == .Ident && text_of(file, third) == "bit_set" && !bit_set_const_ahead(&p, file) {
 				bd, bd_ok := parse_bit_set_decl(&p, file)
 				if !bd_ok {
 					break
 				}
-				append(&bit_sets, bd)
+				append_fast(&bit_sets, bd)
 			} else if third.kind == .Ident && text_of(file, third) == "bit_field" {
 				bfd, bfd_ok := parse_bitfield_decl(&p, file)
 				if !bfd_ok {
 					break
 				}
-				append(&structs, bfd)
+				append_fast(&structs, bfd)
 			} else if third.kind == .Ident && text_of(file, third) == "asm" {
 				apd, apd_ok := parse_asm_decl(&p, file)
 				if !apd_ok {
@@ -2980,13 +2980,13 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				if !ud_ok {
 					break
 				}
-				append(&unions, ud)
+				append_fast(&unions, ud)
 			} else if third.kind == .Kw_Distinct {
 				dd, dd_ok := parse_distinct_decl(&p, file)
 				if !dd_ok {
 					break
 				}
-				append(&distincts, dd)
+				append_fast(&distincts, dd)
 			} else {
 				cd, cd_ok := parse_const(&p, file)
 				if !cd_ok {
@@ -3014,7 +3014,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 				break
 			}
 			for gd in gds {
-				append(&globals, gd)
+				append_fast(&globals, gd)
 			}
 			continue
 		}
@@ -3036,7 +3036,7 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 	}
 	delete(p.nested_procs)
 	for ng in p.nested_groups {
-		append(&proc_groups, ng)
+		append_fast(&proc_groups, ng)
 	}
 	delete(p.nested_groups)
 	delete(p.when_frames)
@@ -3045,31 +3045,31 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 	}
 	delete(p.nested_consts)
 	for ns in p.nested_structs {
-		append(&structs, ns)
+		append_fast(&structs, ns)
 	}
 	delete(p.nested_structs)
 	for ne in p.nested_enums {
-		append(&enums, ne)
+		append_fast(&enums, ne)
 	}
 	delete(p.nested_enums)
 	for nu in p.nested_unions {
-		append(&unions, nu)
+		append_fast(&unions, nu)
 	}
 	delete(p.nested_unions)
 	for nd in p.nested_distincts {
-		append(&distincts, nd)
+		append_fast(&distincts, nd)
 	}
 	delete(p.nested_distincts)
 	for nb in p.nested_bit_sets {
-		append(&bit_sets, nb)
+		append_fast(&bit_sets, nb)
 	}
 	delete(p.nested_bit_sets)
 	for ns2 in p.nested_simd_types {
-		append(&simd_types, ns2)
+		append_fast(&simd_types, ns2)
 	}
 	delete(p.nested_simd_types)
 	for ng2 in p.nested_globals {
-		append(&globals, ng2)
+		append_fast(&globals, ng2)
 	}
 	delete(p.nested_globals)
 	if p.has_caller_loc {
@@ -3245,7 +3245,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 					delete(poly_names)
 					return sd, false
 				}
-				append(&poly_names, text_of(file, pname_tok))
+				append_fast(&poly_names, text_of(file, pname_tok))
 				constraint_sp := ""
 				default_expr_sp: ^ast.Expr = nil
 				if peek_kind(p) == .Colon {
@@ -3267,7 +3267,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 						}
 					}
 				}
-				append(&poly_constraints_sp, constraint_sp)
+				append_fast(&poly_constraints_sp, constraint_sp)
 				if peek_kind(p) == .Assign {
 					skip(p)
 					dexpr_sp, dexpr_sp_ok := parse_expr_nested(p, file)
@@ -3277,7 +3277,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 					}
 					default_expr_sp = dexpr_sp
 				}
-				append(&poly_defaults_sp, default_expr_sp)
+				append_fast(&poly_defaults_sp, default_expr_sp)
 				if peek_kind(p) == .Comma {
 					skip(p)
 					if peek_kind(p) == .RParen {
@@ -3303,7 +3303,7 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 	}
 
 	saved_poly_sd := len(p.poly_scope)
-	for pn_sd in sd.poly_names { append(&p.poly_scope, pn_sd) }
+	for pn_sd in sd.poly_names { append_fast(&p.poly_scope, pn_sd) }
 	fields, end_pos, fields_ok := parse_struct_field_list(p, file)
 	resize(&p.poly_scope, saved_poly_sd)
 	if !fields_ok {
@@ -3313,8 +3313,8 @@ parse_struct_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_Dec
 	sd.end_pos = end_pos
 	{
 		intro_sd := make([dynamic]string, 0, len(p.poly_scope) + len(sd.poly_names))
-		for n in p.poly_scope { append(&intro_sd, n) }
-		for n in sd.poly_names { append(&intro_sd, n) }
+		for n in p.poly_scope { append_fast(&intro_sd, n) }
+		for n in sd.poly_names { append_fast(&intro_sd, n) }
 		for &fld_sd in sd.fields { fixup_bare_poly_te(fld_sd.type_expr, intro_sd[:]) }
 		delete(intro_sd)
 	}
@@ -3719,12 +3719,12 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 					if peek_kind(p) == .Ident {
 						reg_name := text_of(file, advance(p))
 						if directive == "clobber" {
-							append(&clobbers, fmt.aprintf("%%%s", reg_name))
+							append_fast(&clobbers, fmt.aprintf("%%%s", reg_name))
 						}
 					}
 				} else if directive == "clobber" && peek_kind(p) == .Ident {
 					// Non-register clobber names: `#clobber memory`, `#clobber flags`.
-					append(&clobbers, text_of(file, advance(p)))
+					append_fast(&clobbers, text_of(file, advance(p)))
 				}
 				if peek_kind(p) == .LParen {
 					depth := 0
@@ -3774,19 +3774,19 @@ parse_asm_decl :: proc(p: ^Parser, file: ^source.File) -> (pd: ast.Proc, ok: boo
 				}
 			}
 			if is_scratch {
-				append(&ins, ast.Asm_Map{name = src_name, reg = reg_text, is_scratch = true})
+				append_fast(&ins, ast.Asm_Map{name = src_name, reg = reg_text, is_scratch = true})
 			} else if dst_name != "" {
-				append(&ins, ast.Asm_Map{name = src_name, reg = reg_text, pair = dst_name})
-				append(&outs, ast.Asm_Map{name = dst_name, reg = reg_text, pair = src_name})
+				append_fast(&ins, ast.Asm_Map{name = src_name, reg = reg_text, pair = dst_name})
+				append_fast(&outs, ast.Asm_Map{name = dst_name, reg = reg_text, pair = src_name})
 			} else if reg_text != "" {
 				is_result := false
 				for r in pd.returns {
 					if r.name == src_name { is_result = true }
 				}
 				if is_result {
-					append(&outs, ast.Asm_Map{name = src_name, reg = reg_text})
+					append_fast(&outs, ast.Asm_Map{name = src_name, reg = reg_text})
 				} else {
-					append(&ins, ast.Asm_Map{name = src_name, reg = reg_text})
+					append_fast(&ins, ast.Asm_Map{name = src_name, reg = reg_text})
 				}
 			}
 			if peek_kind(p) == .Comma {
@@ -3851,7 +3851,7 @@ parse_proc_group :: proc(p: ^Parser, file: ^source.File) -> (gd: ast.Proc_Group_
 			member_tok2 := advance(p)
 			member_name_pg = fmt.aprintf("%s.%s", member_name_pg, text_of(file, member_tok2))
 		}
-		append(&members, member_name_pg)
+		append_fast(&members, member_name_pg)
 		if peek_kind(p) == .Ident && text_of(file, peek(p)^) == "where" {
 			skip(p)
 			depth := 0
@@ -3922,7 +3922,7 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 					delete(poly_names)
 					return ud, false
 				}
-				append(&poly_names, text_of(file, pname_tok))
+				append_fast(&poly_names, text_of(file, pname_tok))
 				if peek_kind(p) == .Colon {
 					skip(p)
 					if constraint_ok := expect_ok(p, .Ident); !constraint_ok {
@@ -3949,7 +3949,7 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 	ud.no_nil, ud.shared_nil = parse_union_directives(p, file)
 	if lb_ok := expect_ok(p, .LBrace); !lb_ok { return ud, false }
 	saved_poly_ud := len(p.poly_scope)
-	for pn_ud in ud.poly_names { append(&p.poly_scope, pn_ud) }
+	for pn_ud in ud.poly_names { append_fast(&p.poly_scope, pn_ud) }
 	variants := make([dynamic]^ast.Type_Expr, 0, 4)
 	for peek_kind(p) != .RBrace {
 		if peek_kind(p) == .EOF {
@@ -3970,7 +3970,7 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 				return ud, false
 			}
 		}
-		append(&variants, te)
+		append_fast(&variants, te)
 		if peek_kind(p) == .Comma {
 			skip(p)
 			if peek_kind(p) == .RBrace { break }
@@ -3988,8 +3988,8 @@ parse_union_decl :: proc(p: ^Parser, file: ^source.File) -> (ud: ast.Union_Decl,
 	ud.end_pos = int(end_tok.pos)
 	{
 		intro_ud := make([dynamic]string, 0, len(p.poly_scope) + len(ud.poly_names))
-		for n in p.poly_scope { append(&intro_ud, n) }
-		for n in ud.poly_names { append(&intro_ud, n) }
+		for n in p.poly_scope { append_fast(&intro_ud, n) }
+		for n in ud.poly_names { append_fast(&intro_ud, n) }
 		for tv_ud in ud.variants { fixup_bare_poly_te(tv_ud, intro_ud[:]) }
 		delete(intro_ud)
 	}
@@ -4228,7 +4228,7 @@ parse_bitfield_decl :: proc(p: ^Parser, file: ^source.File) -> (sd: ast.Struct_D
 	}
 	fields_copy := make([dynamic]ast.Param, 0, len(te.anon_fields))
 	for f in te.anon_fields {
-		append(&fields_copy, f)
+		append_fast(&fields_copy, f)
 	}
 	sd.fields = fields_copy[:]
 	return sd, true
@@ -5045,7 +5045,7 @@ mangle_nested_decls :: proc(p: ^Parser, body: []^ast.Stmt, snap_consts, snap_str
 			p.nested_counter += 1
 			mangled = nested_mangled_name(orig, p.nested_counter)
 			set_decl_name(p, mk.kind, mk.idx, mangled)
-			append(&processed, Processed_Entry{scope_key = mk.scope_key, orig = orig, mangled = mangled})
+			append_fast(&processed, Processed_Entry{scope_key = mk.scope_key, orig = orig, mangled = mangled})
 			// Body references: scope subtree (or whole body for root scope).
 			if mk.scope_stmt != nil {
 				rewrite_stmt_ref_name(mk.scope_stmt, orig, mangled)
@@ -5175,11 +5175,11 @@ inject_nested_struct_poly_params :: proc(sd: ^ast.Struct_Decl) {
 	}
 	if len(extra) == 0 { delete(extra); return }
 	merged := make([dynamic]string, 0, len(sd.poly_names) + len(extra))
-	for n in sd.poly_names { append(&merged, n) }
+	for n in sd.poly_names { append_fast(&merged, n) }
 	for n in extra {
 		found := false
 		for m in merged { if m == n { found = true; break } }
-		if !found { append(&merged, n) }
+		if !found { append_fast(&merged, n) }
 	}
 	delete(extra)
 	if len(merged) > len(sd.poly_names) {
@@ -5197,11 +5197,11 @@ inject_nested_union_poly_params :: proc(ud: ^ast.Union_Decl) {
 	}
 	if len(extra) == 0 { delete(extra); return }
 	merged := make([dynamic]string, 0, len(ud.poly_names) + len(extra))
-	for n in ud.poly_names { append(&merged, n) }
+	for n in ud.poly_names { append_fast(&merged, n) }
 	for n in extra {
 		found := false
 		for m in merged { if m == n { found = true; break } }
-		if !found { append(&merged, n) }
+		if !found { append_fast(&merged, n) }
 	}
 	delete(extra)
 	if len(merged) > len(ud.poly_names) {
@@ -5346,7 +5346,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 						dollar_ok = false
 						break
 					}
-					append(&dollar_names, pname_tok)
+					append_fast(&dollar_names, pname_tok)
 					if peek_kind(p) == .Comma && peek_next_kind(p) == .Dollar {
 						skip(p)
 						continue
@@ -5637,7 +5637,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 	copy(pd.enclosing_poly_names, p.poly_scope[:])
 	saved_poly_scope := make([dynamic]string, 0, len(p.poly_scope))
 	for n in p.poly_scope {
-		append(&saved_poly_scope, n)
+		append_fast(&saved_poly_scope, n)
 	}
 	{
 		for on in pd.poly_names {
@@ -5649,7 +5649,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 				}
 			}
 			if !found_on {
-				append(&p.poly_scope, on)
+				append_fast(&p.poly_scope, on)
 			}
 		}
 	}
@@ -5669,7 +5669,7 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 			lb := p.lazy.bodies[id]
 			lb.saved_poly_scope = make([dynamic]string, 0, len(saved_poly_scope))
 			for s in saved_poly_scope {
-				append(&lb.saved_poly_scope, s)
+				append_fast(&lb.saved_poly_scope, s)
 			}
 			p.poly_scope = saved_poly_scope
 			pd.params = params[:]
@@ -6128,7 +6128,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		if !pgd_ok {
 			return nil, false
 		}
-		append(&p.nested_groups, pgd)
+		append_fast(&p.nested_groups, pgd)
 		return new_stmt(p, .Block, int(tok.pos)), true
 	}
 	if tok.kind == .Ident && p.at + 2 < len(p.tokens) && p.tokens[p.at + 1].kind == .Colon_Colon && p.tokens[p.at + 2].kind == .Ident && text_of(file, p.tokens[p.at + 2]) == "asm" {
@@ -6142,7 +6142,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		mangled_name := fmt.aprintf("__odinc_nested_%d_%s", p.nested_counter, orig_name)
 		nested_pd.name = mangled_name
 		nested_pd.parent_proc_name = p.cur_proc_name
-		append(&p.nested_procs, nested_pd)
+		append_fast(&p.nested_procs, nested_pd)
 		s := new_stmt(p, .Var_Decl, nested_pd.pos)
 		s.name = orig_name
 		s.name_pos = nested_pd.name_pos
@@ -6165,7 +6165,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			type_node_pt.kind = .Int_Literal
 			type_node_pt.pos = ptd.type_expr.pos
 			type_node_pt.type_expr = ptd.type_expr
-			append(&p.nested_consts, ast.Const_Decl{name = ptd.name, name_pos = ptd.name_pos, pos = ptd.pos, expr = type_node_pt})
+			append_fast(&p.nested_consts, ast.Const_Decl{name = ptd.name, name_pos = ptd.name_pos, pos = ptd.pos, expr = type_node_pt})
 			return new_stmt(p, .Block, int(tok.pos)), true
 		}
 		p.at = saved_at_pt
@@ -6190,7 +6190,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		}
 		nested_pd.name = mangled_name
 		nested_pd.parent_proc_name = p.cur_proc_name
-		append(&p.nested_procs, nested_pd)
+		append_fast(&p.nested_procs, nested_pd)
 		s := new_stmt(p, .Var_Decl, nested_pd.pos)
 		s.name = orig_name
 		s.name_pos = nested_pd.name_pos
@@ -6216,7 +6216,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			p.pending_private_file = false
 	p.pending_private_explicit = false
 			marker_idx_tc := len(p.nested_consts)
-			append(&p.nested_consts, cd_tc)
+			append_fast(&p.nested_consts, cd_tc)
 			marker_tc := new_stmt(p, .Block, int(tok.pos))
 			marker_tc.nested_kind = 1
 			marker_tc.nested_idx = marker_idx_tc
@@ -6237,7 +6237,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		marker_idx_gc := len(p.nested_consts)
 		marker_count_gc := len(cds_l)
 		for cd_l in cds_l {
-			append(&p.nested_consts, cd_l)
+			append_fast(&p.nested_consts, cd_l)
 		}
 		delete(cds_l)
 		marker_gc := new_stmt(p, .Block, int(tok.pos))
@@ -6269,7 +6269,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			if !sd_ok { return nil, false }
 			inject_nested_struct_poly_params(&sd)
 			marker_idx_sd := len(p.nested_structs)
-			append(&p.nested_structs, sd)
+			append_fast(&p.nested_structs, sd)
 			marker_sd := new_stmt(p, .Block, int(tok.pos))
 			marker_sd.nested_kind = 2
 			marker_sd.nested_idx = marker_idx_sd
@@ -6280,7 +6280,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			ed, ed_ok := parse_enum_decl(p, file)
 			if !ed_ok { return nil, false }
 			marker_idx_ed := len(p.nested_enums)
-			append(&p.nested_enums, ed)
+			append_fast(&p.nested_enums, ed)
 			marker_ed := new_stmt(p, .Block, int(tok.pos))
 			marker_ed.nested_kind = 3
 			marker_ed.nested_idx = marker_idx_ed
@@ -6292,7 +6292,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			if !ud_ok { return nil, false }
 			inject_nested_union_poly_params(&ud)
 			marker_idx_ud := len(p.nested_unions)
-			append(&p.nested_unions, ud)
+			append_fast(&p.nested_unions, ud)
 			marker_ud := new_stmt(p, .Block, int(tok.pos))
 			marker_ud.nested_kind = 4
 			marker_ud.nested_idx = marker_idx_ud
@@ -6303,7 +6303,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			dd, dd_ok := parse_distinct_decl(p, file)
 			if !dd_ok { return nil, false }
 			marker_idx_dd := len(p.nested_distincts)
-			append(&p.nested_distincts, dd)
+			append_fast(&p.nested_distincts, dd)
 			marker_dd := new_stmt(p, .Block, int(tok.pos))
 			marker_dd.nested_kind = 5
 			marker_dd.nested_idx = marker_idx_dd
@@ -6314,7 +6314,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			sd2, sd2_ok := parse_simd_decl(p, file)
 			if !sd2_ok { return nil, false }
 			marker_idx_sd2 := len(p.nested_simd_types)
-			append(&p.nested_simd_types, sd2)
+			append_fast(&p.nested_simd_types, sd2)
 			marker_sd2 := new_stmt(p, .Block, int(tok.pos))
 			marker_sd2.nested_kind = 7
 			marker_sd2.nested_idx = marker_idx_sd2
@@ -6325,7 +6325,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			bfd2, bfd2_ok := parse_bitfield_decl(p, file)
 			if !bfd2_ok { return nil, false }
 			marker_idx_bfd := len(p.nested_structs)
-			append(&p.nested_structs, bfd2)
+			append_fast(&p.nested_structs, bfd2)
 			marker_bfd := new_stmt(p, .Block, int(tok.pos))
 			marker_bfd.nested_kind = 2
 			marker_bfd.nested_idx = marker_idx_bfd
@@ -6336,7 +6336,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 			bd, bd_ok := parse_bit_set_decl(p, file)
 			if !bd_ok { return nil, false }
 			marker_idx_bd := len(p.nested_bit_sets)
-			append(&p.nested_bit_sets, bd)
+			append_fast(&p.nested_bit_sets, bd)
 			marker_bd := new_stmt(p, .Block, int(tok.pos))
 			marker_bd.nested_kind = 6
 			marker_bd.nested_idx = marker_idx_bd
@@ -6346,7 +6346,7 @@ parse_stmt :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool) {
 		cd, cd_ok := parse_const(p, file)
 		if !cd_ok { return nil, false }
 		marker_idx_cd := len(p.nested_consts)
-		append(&p.nested_consts, cd)
+		append_fast(&p.nested_consts, cd)
 		marker_cd := new_stmt(p, .Block, int(tok.pos))
 		marker_cd.nested_kind = 1
 		marker_cd.nested_idx = marker_idx_cd
@@ -6657,7 +6657,7 @@ parse_assign_or_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool
 
 	if peek_kind(p) == .Comma {
 		lhs_list := make([dynamic]^ast.Expr, 0, 2)
-		append(&lhs_list, lhs)
+		append_fast(&lhs_list, lhs)
 		for peek_kind(p) == .Comma {
 			skip(p)
 			next_lhs, next_ok := parse_expr_nested(p, file)
@@ -6668,7 +6668,7 @@ parse_assign_or_expr :: proc(p: ^Parser, file: ^source.File) -> (^ast.Stmt, bool
 				delete(lhs_list)
 				return nil, false
 			}
-			append(&lhs_list, next_lhs)
+			append_fast(&lhs_list, next_lhs)
 		}
 		tok := peek(p)
 		if !is_assignment_token(tok.kind) {
@@ -7110,7 +7110,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 				body_ok = false
 				break
 			}
-			append(&body, stmt)
+			append_fast(&body, stmt)
 		}
 		if !body_ok {
 			for v in values {
@@ -7121,7 +7121,7 @@ parse_switch_rest :: proc(p: ^Parser, file: ^source.File, switch_pos: int) -> (^
 			s.cases = cases[:]
 			return nil, false
 		}
-		append(&cases, ast.Switch_Case{
+		append_fast(&cases, ast.Switch_Case{
 			values = values,
 			body = body[:],
 			pos = int(case_tok.pos),
@@ -8343,7 +8343,7 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 				// Named fields may follow positional fields (`T{1, b = 2}`).
 				if !keyed_seen {
 					for _ in 0 ..< n_positional {
-						append(&arg_names, "")
+						append_fast(&arg_names, "")
 						append_fast(&key_exprs, nil)
 					}
 				}
@@ -8356,7 +8356,7 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 					return nil, nil, nil, false
 				}
 				append_fast(&args, arg)
-				append(&arg_names, text_of(file, key_tok))
+				append_fast(&arg_names, text_of(file, key_tok))
 				append_fast(&key_exprs, nil)
 			} else {
 				first, first_ok := parse_expr_nested(p, file)
@@ -8432,7 +8432,7 @@ parse_struct_literal_fields :: proc(p: ^Parser, file: ^source.File) -> ([]^ast.E
 						return nil, nil, nil, false
 					}
 					append_fast(&args, arg)
-					append(&arg_names, "")
+					append_fast(&arg_names, "")
 					append_fast(&key_exprs, first)
 				} else {
 					if keyed_seen {
@@ -9262,7 +9262,7 @@ parse_primary :: proc(p: ^Parser, file: ^source.File) -> (^ast.Expr, bool) #no_b
 		mangled := fmt.aprintf("__odinc_literal_%d_%d", path_hash, p.nested_counter)
 		lit_pd.name = mangled
 		lit_pd.parent_proc_name = p.cur_proc_name
-		append(&p.nested_procs, lit_pd)
+		append_fast(&p.nested_procs, lit_pd)
 		return make_ident_expr(p, mangled, int(tok.pos)), true
 	}
 

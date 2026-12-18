@@ -63,7 +63,7 @@ lazy_files: [dynamic]^Lazy_File
 
 lazy_create :: proc() -> ^Lazy_File {
 	lf := new(Lazy_File)
-	append(&lazy_files, lf)
+	append_fast(&lazy_files, lf)
 	return lf
 }
 
@@ -211,7 +211,7 @@ lazy_defer_body :: proc(p: ^Parser, file: ^source.File) -> (close_pos: int, id: 
 	lb.p = p^
 	lb.close_pos = int(p.tokens[close_index].pos)
 	id = len(lf.bodies)
-	append(&lf.bodies, lb)
+	append_fast(&lf.bodies, lb)
 	p.at = close_index + 1
 	return lb.close_pos, id, true
 }

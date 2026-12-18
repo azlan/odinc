@@ -49,8 +49,8 @@ Scopes :: struct {
 
 @(private)
 scopes_push :: proc(s: ^Scopes) {
-	append(&s.marks, len(s.entries))
-	append(&s.using_marks, len(s.usings))
+	append_fast(&s.marks, len(s.entries))
+	append_fast(&s.using_marks, len(s.usings))
 }
 
 @(private)
@@ -89,7 +89,7 @@ scopes_declare :: proc(s: ^Scopes, name: string, local: int) -> bool {
 	if scopes_lookup_current(s, name) {
 		return false
 	}
-	append(&s.entries, Scope_Entry{name = name, local = local})
+	append_fast(&s.entries, Scope_Entry{name = name, local = local})
 	return true
 }
 
@@ -1321,7 +1321,7 @@ merged_union_type :: proc(tt: ^types.Table, u_id, v_id: types.ID, diags: ^diag.L
 				}
 			}
 			if !found_vt {
-				append(&data.variants, vt)
+				append_fast(&data.variants, vt)
 			}
 			vsz := types.size_of(tt, vt)
 			valign := types.align_of(tt, vt)
@@ -1502,8 +1502,8 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 					sub_ct2.kind = .Named
 					sub_ct2.pos = arg_ct.pos
 					buf_ct := make([dynamic]u8, 0, 1 + len(arg_ct.name))
-					append(&buf_ct, '.')
-					for ch_ct in 0 ..< len(arg_ct.name) { append(&buf_ct, arg_ct.name[ch_ct]) }
+					append_fast(&buf_ct, '.')
+					for ch_ct in 0 ..< len(arg_ct.name) { append_fast(&buf_ct, arg_ct.name[ch_ct]) }
 					sub_ct2.name = string(buf_ct[:])
 					te_ct.type_args[ai_ct] = sub_ct2
 				} else {
@@ -1702,7 +1702,7 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 			defer delete(vals_ec)
 			for key_ec, val_ec in tt.enum_member_values {
 				if len(key_ec) > len(prefix_ec) && key_ec[:len(prefix_ec)] == prefix_ec {
-					append(&vals_ec, val_ec)
+					append_fast(&vals_ec, val_ec)
 				}
 			}
 			for i_ec in 1 ..< len(vals_ec) {
@@ -2187,7 +2187,7 @@ find_nested_override :: proc(env: ^Const_Env, name: string) -> ^ast.Const_Decl {
 
 @(private)
 push_nested_override :: proc(env: ^Const_Env, name: string, decl: ^ast.Const_Decl) {
-	append(&env.nested_overrides, Nested_Override{name = name, decl = decl})
+	append_fast(&env.nested_overrides, Nested_Override{name = name, decl = decl})
 	if env.nested_override_index == nil {
 		env.nested_override_index = make(map[string]int)
 	}
@@ -2238,7 +2238,7 @@ make_builtin_string_const :: proc(env: ^Const_Env, name: string, pos: int) -> (C
 	bytes := make([]u8, len(s))
 	copy(bytes, s)
 	if env != nil {
-		append(&env.owned_strings, bytes)
+		append_fast(&env.owned_strings, bytes)
 	}
 	_ = pos
 	return Const_Value{type = types.STRING, string_bytes = bytes}, true
@@ -2839,7 +2839,7 @@ const_exec_stmts :: proc(env: ^Const_Env, stmts: []^ast.Stmt) -> (ret_val: Const
 					if xi_r == 0 {
 						first_r = rv_r
 					}
-					append(&env.multi_ret, rv_r)
+					append_fast(&env.multi_ret, rv_r)
 				}
 				return first_r, .Return, true
 			}
@@ -3296,8 +3296,8 @@ const_run_bind_generics :: proc(env: ^Const_Env, apd: ^ast.Proc, e: ^ast.Expr) -
 			}
 			types.push_int_subst(env.tt, bare, av.type, val)
 		} else if av.type == types.STRING {
-			append(&env.tt.string_subst_names, bare)
-			append(&env.tt.string_subst_values, string(av.string_bytes))
+			append_fast(&env.tt.string_subst_names, bare)
+			append_fast(&env.tt.string_subst_values, string(av.string_bytes))
 		} else {
 			diag.add(env.diags, e.args[ai].pos, "'#run' polymorphic argument '%s' has unsupported type %s", prm.name, type_name(env.tt, av.type))
 			return false
@@ -3536,7 +3536,7 @@ const_eval_run :: proc(env: ^Const_Env, e: ^ast.Expr) -> (Const_Value, bool) {
 	if len(env.entries) == 0 && env.ast_file != nil && len(env.ast_file.consts) > 0 {
 		tmp_entries := make([dynamic]Const_Entry, 0, len(env.ast_file.consts))
 		for &cd_tmp in env.ast_file.consts {
-			append(&tmp_entries, Const_Entry{decl = &cd_tmp})
+			append_fast(&tmp_entries, Const_Entry{decl = &cd_tmp})
 		}
 		env.entries = tmp_entries
 		env.entry_index = nil
@@ -4554,7 +4554,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				concatenated := make([]u8, len(left.string_bytes) + len(right.string_bytes))
 				copy(concatenated, left.string_bytes)
 				copy(concatenated[len(left.string_bytes):], right.string_bytes)
-				append(&env.owned_strings, concatenated)
+				append_fast(&env.owned_strings, concatenated)
 				return Const_Value{type = types.STRING, string_bytes = concatenated}, true
 			}
 			if types.is_integer(env.tt, left.type) && left.type == right.type {
@@ -5730,9 +5730,9 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			if types.is_enum(env.tt, exp_sel) && env.tt.enum_member_values != nil {
 				enum_name_sel := types.name_of(env.tt, exp_sel)
 				key_sel := make([dynamic]u8, 0, len(enum_name_sel) + 1 + len(e.name))
-				for ch_sel in 0 ..< len(enum_name_sel) { append(&key_sel, enum_name_sel[ch_sel]) }
-				append(&key_sel, '.')
-				for ch_sel2 in 0 ..< len(e.name) { append(&key_sel, e.name[ch_sel2]) }
+				for ch_sel in 0 ..< len(enum_name_sel) { append_fast(&key_sel, enum_name_sel[ch_sel]) }
+				append_fast(&key_sel, '.')
+				for ch_sel2 in 0 ..< len(e.name) { append_fast(&key_sel, e.name[ch_sel2]) }
 				if mv_sel, mv_sel_ok := env.tt.enum_member_values[string(key_sel[:])]; mv_sel_ok {
 					delete(key_sel)
 					return Const_Value{type = exp_sel, int_value = mv_sel}, true
@@ -5849,9 +5849,9 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 				key_name_fb = types.name_of(env.tt, enum_id_fb2)
 			}
 			key_fb := make([dynamic]u8, 0, len(key_name_fb) + 1 + len(e.name))
-			for ch_fb in 0 ..< len(key_name_fb) { append(&key_fb, key_name_fb[ch_fb]) }
-			append(&key_fb, '.')
-			for ch_fb2 in 0 ..< len(e.name) { append(&key_fb, e.name[ch_fb2]) }
+			for ch_fb in 0 ..< len(key_name_fb) { append_fast(&key_fb, key_name_fb[ch_fb]) }
+			append_fast(&key_fb, '.')
+			for ch_fb2 in 0 ..< len(e.name) { append_fast(&key_fb, e.name[ch_fb2]) }
 			if mv_fb, mv_fb_ok := env.tt.enum_member_values[string(key_fb[:])]; mv_fb_ok {
 				delete(key_fb)
 				if enum_id_fb2 != types.INVALID {
@@ -6611,7 +6611,7 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 	}
 	gi := len(env.program.globals)
 	gname := fmt.aprintf("__const_slice_data_%d", gi)
-	append(&env.program.globals, checked.Global{
+	append_fast(&env.program.globals, checked.Global{
 		name = gname,
 		type = arr_t,
 		aggregate_bytes = buf,
@@ -6619,7 +6619,7 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 	})
 	backing_gi := gi
 	slice_inits := make([dynamic]checked.Global_Init, 0, 1)
-	append(&slice_inits, checked.Global_Init{
+	append_fast(&slice_inits, checked.Global_Init{
 		kind = .Slice,
 		offset = 0,
 		target = backing_gi,
@@ -6627,7 +6627,7 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 		length = len(e.args),
 	})
 	slice_gi := len(env.program.globals)
-	append(&env.program.globals, checked.Global{
+	append_fast(&env.program.globals, checked.Global{
 		name = fmt.aprintf("__const_slice_%d", slice_gi),
 		type = slice_t,
 		inits = slice_inits,
@@ -7031,7 +7031,7 @@ eval_pointer_literal_address :: proc(env: ^Const_Env, e: ^ast.Expr) -> (target: 
 		return -1, 0, types.INVALID, true, false
 	}
 	gi := len(env.program.globals)
-	append(&env.program.globals, checked.Global{
+	append_fast(&env.program.globals, checked.Global{
 		name = "__ptr_literal",
 		type = lit_t,
 		aggregate_bytes = buf,
@@ -7668,7 +7668,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			if env.program != nil {
 				arr_t_ld := types.add_array(env.tt, sl_info.elem, len(load_val.bytes))
 				backing_gi_ld := len(env.program.globals)
-				append(&env.program.globals, checked.Global{
+				append_fast(&env.program.globals, checked.Global{
 					name = fmt.aprintf("__slice_data_%d", backing_gi_ld),
 					type = arr_t_ld,
 					aggregate_bytes = load_val.bytes,
@@ -7708,7 +7708,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			}
 			if env.program != nil {
 				backing_gi := len(env.program.globals)
-				append(&env.program.globals, checked.Global{
+				append_fast(&env.program.globals, checked.Global{
 					name = fmt.aprintf("__slice_data_%d", backing_gi),
 					type = arr_t,
 					aggregate_bytes = arr_buf,
@@ -8126,7 +8126,7 @@ reach_mark_proc :: proc(st: ^Reach_State, checked_idx: int) {
 	ai := st.ast_of_proc[checked_idx]
 	if ai >= 0 && ai < len(st.needed) && !st.needed[ai] {
 		st.needed[ai] = true
-		append(&st.queue, ai)
+		append_fast(&st.queue, ai)
 	}
 	if st.prog != nil && checked_idx < len(st.prog.procs) {
 		cp_dp := &st.prog.procs[checked_idx]
@@ -9720,15 +9720,15 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	serial := len(c.instantiations^) if c.instantiations != nil else 0
 	name_buf := make([dynamic]u8, 0, len(decl.name) + 8)
 	for i in 0 ..< len(decl.name) {
-		append(&name_buf, decl.name[i])
+		append_fast(&name_buf, decl.name[i])
 	}
-	append(&name_buf, '$')
+	append_fast(&name_buf, '$')
 	{
 		digits: [16]u8
 		nd := 0
 		v := serial
 		if v == 0 {
-			append(&name_buf, '0')
+			append_fast(&name_buf, '0')
 		} else {
 			for v > 0 {
 				digits[nd] = u8('0' + v % 10)
@@ -9736,7 +9736,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				v /= 10
 			}
 			for i := nd - 1; i >= 0; i -= 1 {
-				append(&name_buf, digits[i])
+				append_fast(&name_buf, digits[i])
 			}
 		}
 	}
@@ -9763,8 +9763,8 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	saved_sc_vals: [dynamic]string = nil
 	saved_sc_had: [dynamic]bool = nil
 	for sb in string_bounds_in {
-		append(&tt.string_subst_names, sb.name)
-		append(&tt.string_subst_values, sb.value)
+		append_fast(&tt.string_subst_names, sb.name)
+		append_fast(&tt.string_subst_values, sb.value)
 		if tt.string_consts == nil {
 			tt.string_consts = make(map[string]string)
 		}
@@ -9775,9 +9775,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		}
 		if plain_sb != sb.name {
 			old_sc, had_sc := tt.string_consts[plain_sb]
-			append(&saved_sc_keys, plain_sb)
-			append(&saved_sc_vals, old_sc)
-			append(&saved_sc_had, had_sc)
+			append_fast(&saved_sc_keys, plain_sb)
+			append_fast(&saved_sc_vals, old_sc)
+			append_fast(&saved_sc_had, had_sc)
 			tt.string_consts[plain_sb] = sb.value
 		}
 	}
@@ -9904,7 +9904,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 				local_index = len(cp.locals)
 				append_fast(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
 			}
-			append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index, default_expr = rp.default_expr})
+			append_fast(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index, default_expr = rp.default_expr})
 		}
 	} else if decl.return_type != nil {
 		rt, rt_ok := resolve_type_expr(tt, decl.return_type, c.diags, "return type")
@@ -9913,7 +9913,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			sig_ok = false
 			rtype = types.INVALID
 		}
-		append(&cp.returns, checked.Return_Info{type = rtype, name = "", local = -1})
+		append_fast(&cp.returns, checked.Return_Info{type = rtype, name = "", local = -1})
 	}
 	if len(cp.returns) == 0 {
 		cp.return_type = types.VOID
@@ -9963,7 +9963,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	}
 	cp.body_local_base = len(cp.locals)
 	new_idx := len(c.program.procs)
-	append(&c.program.procs, cp)
+	append_fast(&c.program.procs, cp)
 	register_proc_index(c.program, mangled_name, new_idx)
 	bounds_copy := make([]types.ID, len(bounds_in))
 	copy(bounds_copy, bounds_in)
@@ -10096,7 +10096,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			src_ps := select_parent_statics(parent_key, decl.pos)
 			for vname_ps, gi_ps in src_ps {
 				idx_ps := len(c.procedure.locals)
-				append(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = decl.pos, is_static = true})
+				append_fast(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = decl.pos, is_static = true})
 				scopes_declare(&c.scopes, vname_ps, idx_ps)
 				if c.procedure.static_globals == nil {
 					c.procedure.static_globals = make(map[int]int)
@@ -10113,7 +10113,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			ue_u.pos = decl.params[pi_u].name_pos
 			ue_u.local = pi_u
 			ue_u.type = c.procedure.locals[pi_u].type
-			append(&c.scopes.usings, ue_u)
+			append_fast(&c.scopes.usings, ue_u)
 		}
 	}
 	if !check_named_return_defaults(c) {
@@ -10128,7 +10128,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			c.ok = false
 			continue
 		}
-		append(&c.procedure.stmts, cs)
+		append_fast(&c.procedure.stmts, cs)
 	}
 	if c.ok && c.procedure.return_type != types.VOID && len(c.procedure.returns) <= 1 && !sequence_always_returns(c.procedure.stmts[:]) {
 		diag.add(c.diags, decl.end_pos, "missing return statement in procedure '%s'", decl.name)
@@ -10176,12 +10176,12 @@ proc_type_id_for_checked_proc :: proc(tt: ^types.Table, cp: ^checked.Procedure) 
 	params := make([dynamic]types.ID, 0, cp.param_count)
 	defer delete(params)
 	for i in 0 ..< cp.param_count {
-		append(&params, cp.locals[i].type)
+		append_fast(&params, cp.locals[i].type)
 	}
 	returns := make([dynamic]types.ID, 0, len(cp.returns))
 	defer delete(returns)
 	for r in cp.returns {
-		append(&returns, r.type)
+		append_fast(&returns, r.type)
 	}
 	pnames := make([]string, cp.param_count)
 	for i in 0 ..< cp.param_count {
@@ -11247,7 +11247,7 @@ diag.add(c.diags, e.pos, "expression of type %s is not callable", type_name(&c.p
 				diag.add(c.diags, arg.pos, "variadic argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_arg.type), type_name(&c.program.types, pd.variadic_elem))
 				return nil
 			}
-			append(&pack_extras, checked_arg)
+			append_fast(&pack_extras, checked_arg)
 		}
 		for pi in 0 ..< fixed_count {
 			if !filled[pi] {
@@ -11595,7 +11595,7 @@ build_nested_indexes :: proc(env: ^Const_Env) -> (nested_plain_entries: [dynamic
 		if entry.decl.when_cond == nil && is_nested_decl_name(entry.decl.name) {
 			// When-group members are selected by activate_when_nested_overrides.
 			if _, member := when_group_index[entry.decl.name]; !member {
-				append(&nested_plain_entries, ei)
+				append_fast(&nested_plain_entries, ei)
 			}
 		}
 		if entry.decl.expr == nil {
@@ -11759,7 +11759,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			field_offset = offset
 			offset += info_size
 		}
-		append(&new_fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
+		append_fast(&new_fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
 	}
 
 
@@ -11840,7 +11840,7 @@ layout_union :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			return false
 		}
 		data = types.union_data(env.tt, id)
-		append(&data.variants, vt)
+		append_fast(&data.variants, vt)
 		vinfo_size := types.size_of(env.tt, vt)
 		vinfo_align := types.align_of(env.tt, vt)
 		if vinfo_size > max_size {
@@ -12111,7 +12111,7 @@ interface_generic_lookup :: proc(tt: ^types.Table, te: ^ast.Type_Expr) -> (id: t
 			val, vt, vok := eval_generic_value_arg(tt, ta, nil)
 			if vok {
 				if types.is_integer(tt, vt) {
-					append(&ints, types.Instantiation_Int_Bound{name = sig.poly_names[i], value = i64(val)})
+					append_fast(&ints, types.Instantiation_Int_Bound{name = sig.poly_names[i], value = i64(val)})
 					continue
 				}
 				if vt == types.TYPEID {
@@ -12235,9 +12235,9 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 				return types.INVALID, false
 			}
 			key_gs := make([dynamic]u8, 0, len(constraint_gs) + 1 + len(ta.name))
-			for ch_gs in 0 ..< len(constraint_gs) { append(&key_gs, constraint_gs[ch_gs]) }
-			append(&key_gs, '.')
-			for ch_gs2 in 1 ..< len(ta.name) { append(&key_gs, ta.name[ch_gs2]) }
+			for ch_gs in 0 ..< len(constraint_gs) { append_fast(&key_gs, constraint_gs[ch_gs]) }
+			append_fast(&key_gs, '.')
+			for ch_gs2 in 1 ..< len(ta.name) { append_fast(&key_gs, ta.name[ch_gs2]) }
 			mv_gs, mv_gs_ok := tt.enum_member_values[string(key_gs[:])]
 			delete(key_gs)
 			if !mv_gs_ok {
@@ -12388,23 +12388,23 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	name_buf := make([dynamic]u8, 0, len(te.name) + 16)
 	defer delete(name_buf)
 	for i in 0 ..< len(te.name) {
-		append(&name_buf, te.name[i])
+		append_fast(&name_buf, te.name[i])
 	}
-	append(&name_buf, '$')
+	append_fast(&name_buf, '$')
 	for i in 0 ..< nparams {
 		if i > 0 {
-			append(&name_buf, ',')
+			append_fast(&name_buf, ',')
 		}
 		if has_int[i] {
 			v := int_bounds[i]
 			if v < 0 {
-				append(&name_buf, '-')
+				append_fast(&name_buf, '-')
 				v = -v
 			}
 			digits: [16]u8
 			nd := 0
 			if v == 0 {
-				append(&name_buf, '0')
+				append_fast(&name_buf, '0')
 			} else {
 				for v > 0 {
 					digits[nd] = u8('0' + v % 10)
@@ -12412,13 +12412,13 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 					v /= 10
 				}
 				for di := nd - 1; di >= 0; di -= 1 {
-					append(&name_buf, digits[di])
+					append_fast(&name_buf, digits[di])
 				}
 			}
 		} else {
 			bn := types.name_of(tt, bounds[i])
 			for j in 0 ..< len(bn) {
-				append(&name_buf, bn[j])
+				append_fast(&name_buf, bn[j])
 			}
 		}
 	}
@@ -12434,7 +12434,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	copy(bounds_copy, bounds)
 	int_bounds_copy := make([]int, nparams)
 	copy(int_bounds_copy, int_bounds)
-	append(&tt.generic_insts, types.Generic_Instantiation{name = te.name, bounds = bounds_copy, int_bounds = int_bounds_copy, id = id, in_progress = true})
+	append_fast(&tt.generic_insts, types.Generic_Instantiation{name = te.name, bounds = bounds_copy, int_bounds = int_bounds_copy, id = id, in_progress = true})
 	saved_names_len := len(tt.subst_names)
 	saved_ids_len := len(tt.subst_ids)
 	saved_int_names_gs := len(tt.int_subst_names)
@@ -13266,7 +13266,7 @@ eval_run_array_len :: proc(tt: ^types.Table, file: ^ast.File, e: ^ast.Expr) -> (
 		delete(env.entries)
 	}
 	for &cd in file.consts {
-		append(&env.entries, Const_Entry{decl = &cd})
+		append_fast(&env.entries, Const_Entry{decl = &cd})
 	}
 	cv, ok := const_eval_expr(&env, e, false)
 	if !ok || !types.is_integer(tt, cv.type) {
@@ -13508,16 +13508,16 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 	name_buf := make([dynamic]u8, 0, len(te.name) + 16)
 	defer delete(name_buf)
 	for i in 0 ..< len(te.name) {
-		append(&name_buf, te.name[i])
+		append_fast(&name_buf, te.name[i])
 	}
-	append(&name_buf, '$')
+	append_fast(&name_buf, '$')
 	for b, i in bounds {
 		if i > 0 {
-			append(&name_buf, ',')
+			append_fast(&name_buf, ',')
 		}
 		bn := types.name_of(tt, b)
 		for j in 0 ..< len(bn) {
-			append(&name_buf, bn[j])
+			append_fast(&name_buf, bn[j])
 		}
 	}
 	if existing := types.find_named_exact(tt, string(name_buf[:])); existing != types.INVALID {
@@ -13527,7 +13527,7 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 	inst_idx := len(tt.generic_union_insts)
 	bounds_copy := make([]types.ID, len(bounds))
 	copy(bounds_copy, bounds)
-	append(&tt.generic_union_insts, types.Generic_Union_Instantiation{name = te.name, bounds = bounds_copy, id = id, in_progress = true})
+	append_fast(&tt.generic_union_insts, types.Generic_Union_Instantiation{name = te.name, bounds = bounds_copy, id = id, in_progress = true})
 	saved_names_len := len(tt.subst_names)
 	saved_ids_len := len(tt.subst_ids)
 	for n, i in tmpl.poly_names {
@@ -13554,7 +13554,7 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 			break
 		}
 		data = types.union_data(tt, id)
-		append(&data.variants, vt)
+		append_fast(&data.variants, vt)
 		vinfo_size := types.size_of(tt, vt)
 		vinfo_align := types.align_of(tt, vt)
 		if vinfo_size > max_size {
@@ -14116,10 +14116,10 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		gen_buf := make([dynamic]u8, 0, 24)
 		defer delete(gen_buf)
 		prefix := "anon_struct_"
-		for i in 0 ..< len(prefix) { append(&gen_buf, prefix[i]) }
+		for i in 0 ..< len(prefix) { append_fast(&gen_buf, prefix[i]) }
 		serial := len(tt.structs)
 		if serial == 0 {
-			append(&gen_buf, '0')
+			append_fast(&gen_buf, '0')
 		} else {
 			digits: [16]u8
 			nd := 0
@@ -14130,7 +14130,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				v /= 10
 			}
 			for i := nd - 1; i >= 0; i -= 1 {
-				append(&gen_buf, digits[i])
+				append_fast(&gen_buf, digits[i])
 			}
 		}
 		id := types.add_struct_placeholder(tt, string(gen_buf[:]))
@@ -14253,10 +14253,10 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		gen_buf2 := make([dynamic]u8, 0, 24)
 		defer delete(gen_buf2)
 		prefix2 := "anon_enum_"
-		for i in 0 ..< len(prefix2) { append(&gen_buf2, prefix2[i]) }
+		for i in 0 ..< len(prefix2) { append_fast(&gen_buf2, prefix2[i]) }
 		serial2 := len(tt.infos)
 		if serial2 == 0 {
-			append(&gen_buf2, '0')
+			append_fast(&gen_buf2, '0')
 		} else {
 			digits2: [16]u8
 			nd2 := 0
@@ -14267,7 +14267,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				v2 /= 10
 			}
 			for i := nd2 - 1; i >= 0; i -= 1 {
-				append(&gen_buf2, digits2[i])
+				append_fast(&gen_buf2, digits2[i])
 			}
 		}
 		id := types.add_enum(tt, string(gen_buf2[:]), underlying)
@@ -14285,7 +14285,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				}
 				val = wrap_int_value(tt, underlying, cv.int_value)
 			}
-			append(&members_dyn, types.Anon_Enum_Member{name = mf.name, value = val})
+			append_fast(&members_dyn, types.Anon_Enum_Member{name = mf.name, value = val})
 			next_value = wrap_int_value(tt, underlying, val + 1)
 		}
 		if tt.anon_enum_members == nil {
@@ -14327,10 +14327,10 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		gen_buf3 := make([dynamic]u8, 0, 24)
 		defer delete(gen_buf3)
 		prefix3 := "anon_union_"
-		for i in 0 ..< len(prefix3) { append(&gen_buf3, prefix3[i]) }
+		for i in 0 ..< len(prefix3) { append_fast(&gen_buf3, prefix3[i]) }
 		serial3 := len(tt.unions)
 		if serial3 == 0 {
-			append(&gen_buf3, '0')
+			append_fast(&gen_buf3, '0')
 		} else {
 			digits3: [16]u8
 			nd3 := 0
@@ -14341,7 +14341,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				v3 /= 10
 			}
 			for i := nd3 - 1; i >= 0; i -= 1 {
-				append(&gen_buf3, digits3[i])
+				append_fast(&gen_buf3, digits3[i])
 			}
 		}
 		id := types.add_union_placeholder(tt, string(gen_buf3[:]))
@@ -14366,7 +14366,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				return types.INVALID, false
 			}
 			data = types.union_data(tt, id)
-			append(&data.variants, vt)
+			append_fast(&data.variants, vt)
 			vinfo_size := types.size_of(tt, vt)
 			vinfo_align := types.align_of(tt, vt)
 			if vinfo_size > max_size {
@@ -14537,7 +14537,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				variadic_index = len(param_ids)
 				pt = types.add_slice(tt, pt)
 			}
-			append(&param_ids, pt)
+			append_fast(&param_ids, pt)
 		}
 		return_ids := make([dynamic]types.ID, 0, len(te.proc_returns))
 		defer delete(return_ids)
@@ -14547,7 +14547,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				return types.INVALID, false
 			}
 			if rt != types.VOID {
-				append(&return_ids, rt)
+				append_fast(&return_ids, rt)
 			}
 		}
 		param_names := make([]string, len(te.proc_params))
@@ -14627,7 +14627,7 @@ type_name :: proc(tt: ^types.Table, id: types.ID) -> string {
 @(private)
 new_expr :: proc(c: ^Checker) -> ^checked.Expr {
 	e := new(checked.Expr)
-	append(&c.procedure.exprs, e)
+	append_fast(&c.procedure.exprs, e)
 	return e
 }
 
@@ -14638,7 +14638,7 @@ new_stmt :: proc(c: ^Checker, kind: checked.Stmt_Kind, pos: int) -> ^checked.Stm
 	s.pos = pos
 	s.no_bounds_check = c.no_bounds_depth > 0 || c.procedure.no_bounds_check
 	s.or_err_index = -1
-	append(&c.procedure.stmt_nodes, s)
+	append_fast(&c.procedure.stmt_nodes, s)
 	return s
 }
 
@@ -14674,7 +14674,7 @@ check_named_return_defaults :: proc(c: ^Checker) -> bool {
 		stmt := new_stmt(c, .Init_Local, ret.default_expr.pos)
 		stmt.local = ret.local
 		stmt.expr = expr
-		append(&c.procedure.stmts, stmt)
+		append_fast(&c.procedure.stmts, stmt)
 	}
 	c.procedure = &c.program.procs[c.procedure_index]
 	return ok
@@ -14698,7 +14698,7 @@ register_static_local :: proc(c: ^Checker, index: int, local_name: string, type:
 	gi := len(c.program.globals)
 	gname := fmt.aprintf("__odinc_static_%d_%s", gi, local_name)
 	glob_index := len(c.program.globals)
-	append(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true, is_thread_local = is_tls})
+	append_fast(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true, is_thread_local = is_tls})
 	register_global_index(c.program, gname, glob_index)
 	c.procedure.locals[index].is_static = true
 	if c.procedure.static_globals == nil {
@@ -14715,7 +14715,7 @@ register_static_local :: proc(c: ^Checker, index: int, local_name: string, type:
 	inner_ps := parent_statics_registry[pk]
 	inner_ps[local_name] = gi
 	parent_statics_registry[pk] = inner_ps
-	append(&parent_statics_list, Static_Entry{parent = pk, name = local_name, gi = gi, pos = pos})
+	append_fast(&parent_statics_list, Static_Entry{parent = pk, name = local_name, gi = gi, pos = pos})
 	return gi
 }
 
@@ -14761,13 +14761,13 @@ static_global_init_from_expr :: proc(c: ^Checker, gi: int, expr: ^ast.Expr, type
 		lit_inits_sg := make([dynamic]checked.Global_Init, 0, 4)
 		if const_eval_aggregate_into(c.const_env, expr, arr_sg, buf_sg, 0, &lit_inits_sg) {
 			backing_gi_sg := len(c.program.globals)
-			append(&c.program.globals, checked.Global{
+			append_fast(&c.program.globals, checked.Global{
 				name = fmt.aprintf("__odinc_static_slice_%d", backing_gi_sg),
 				type = arr_sg,
 				aggregate_bytes = buf_sg,
 				inits = lit_inits_sg,
 			})
-			append(&c.program.globals[gi].inits, checked.Global_Init{
+			append_fast(&c.program.globals[gi].inits, checked.Global_Init{
 				kind = .Slice,
 				offset = 0,
 				target = backing_gi_sg,
@@ -14839,7 +14839,7 @@ static_global_init_from_expr :: proc(c: ^Checker, gi: int, expr: ^ast.Expr, type
 		}
 		g.string_bytes = bytes
 		init_kind: checked.Global_Init_Kind = .String if k == .String else .CString
-		append(&g.inits, checked.Global_Init{kind = init_kind, offset = 0, bytes = bytes, length = str_len_g})
+		append_fast(&g.inits, checked.Global_Init{kind = init_kind, offset = 0, bytes = bytes, length = str_len_g})
 		return true
 	}
 	if types.is_integer(tt, type) || types.is_enum(tt, type) || k == .Bit_Set || type == types.TYPEID {
@@ -15442,7 +15442,7 @@ utf16le_bytes_to_utf8_bytes :: proc(bytes: []u8) -> []u8 {
 			cp = 0xFFFD
 		}
 		if cp < 0x80 {
-			append(&out, u8(cp))
+			append_fast(&out, u8(cp))
 		} else if cp < 0x800 {
 			append(&out, u8(0xC0 | (cp >> 6)), u8(0x80 | (cp & 0x3F)))
 		} else if cp < 0x10000 {
@@ -15765,8 +15765,8 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 				if types.kind_of(tt2, ft_base2) == .Soa_Pointer && ft_base2 == want2 {
 					chain = make([dynamic]int, 0, 2)
 					types_out = make([dynamic]types.ID, 0, 2)
-					append(&chain, f2.offset)
-					append(&types_out, f2.type)
+					append_fast(&chain, f2.offset)
+					append_fast(&types_out, f2.type)
 					return chain, types_out, true
 				}
 				if types.kind_of(tt2, ft_base2) == .Struct {
@@ -15774,10 +15774,10 @@ coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 					if sub_ok {
 						out_c := make([dynamic]int, 0, len(sub_c) + 1)
 						out_t := make([dynamic]types.ID, 0, len(sub_t) + 1)
-						append(&out_c, f2.offset)
-						append(&out_t, f2.type)
-						for oc2 in sub_c { append(&out_c, oc2) }
-						for ot2 in sub_t { append(&out_t, ot2) }
+						append_fast(&out_c, f2.offset)
+						append_fast(&out_t, f2.type)
+						for oc2 in sub_c { append_fast(&out_c, oc2) }
+						for ot2 in sub_t { append_fast(&out_t, ot2) }
 						delete(sub_c)
 						delete(sub_t)
 						return out_c, out_t, true
@@ -16675,8 +16675,8 @@ struct_literal_keyed_rec :: proc(c: ^Checker, struct_id: types.ID, args: []^ast.
 				key := arg_names[ai] if ai < len(arg_names) else ""
 				if key == "" { continue }
 				if _, _, pok := find_promoted_field(tt, f.type, key, 0, 0); pok {
-					append(&sub_args, a)
-					append(&sub_names, key)
+					append_fast(&sub_args, a)
+					append_fast(&sub_names, key)
 					handled[ai] = true
 				}
 			}
@@ -16735,8 +16735,8 @@ find_soa_ptr_chain :: proc(tt: ^types.Table, struct_id: types.ID, name: string, 
 				if off2, ft2, ok2 := find_promoted_field(tt, elem_struct, name, 0, 0); ok2 {
 					chain = make([dynamic]int, 0, 2)
 					chain_types = make([dynamic]types.ID, 0, 2)
-					append(&chain, f.offset)
-					append(&chain_types, f.type)
+					append_fast(&chain, f.offset)
+					append_fast(&chain_types, f.type)
 					return chain, chain_types, off2, ft2, sp_info.elem, true
 				}
 			}
@@ -16745,10 +16745,10 @@ find_soa_ptr_chain :: proc(tt: ^types.Table, struct_id: types.ID, name: string, 
 			if sub_ok {
 				out_chain := make([dynamic]int, 0, len(sub_chain) + 1)
 				out_types := make([dynamic]types.ID, 0, len(sub_types) + 1)
-				append(&out_chain, f.offset)
-				append(&out_types, f.type)
-				for oc in sub_chain { append(&out_chain, oc) }
-				for ot in sub_types { append(&out_types, ot) }
+				append_fast(&out_chain, f.offset)
+				append_fast(&out_types, f.type)
+				for oc in sub_chain { append_fast(&out_chain, oc) }
+				for ot in sub_types { append_fast(&out_types, ot) }
 				delete(sub_chain)
 				delete(sub_types)
 				return out_chain, out_types, sub_off, sub_ft, sub_soa, true
@@ -17114,16 +17114,16 @@ collect_quat_terms :: proc(ex: ^checked.Expr, neg: bool, comp: int, terms: ^[4][
 		}
 		return true
 	case .Int_Literal, .Float_Literal:
-		append(&terms[comp], ex)
-		append(&signs[comp], neg)
+		append_fast(&terms[comp], ex)
+		append_fast(&signs[comp], neg)
 		return true
 	case .Imaginary_Literal:
 		ci := ex.or_index + 1
 		if ci < 1 || ci > 3 {
 			return false
 		}
-		append(&terms[ci], ex)
-		append(&signs[ci], neg)
+		append_fast(&terms[ci], ex)
+		append_fast(&signs[ci], neg)
 		return true
 	}
 	return false
@@ -17836,7 +17836,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					if bv, bv_ok := types.lookup_subst(&c.program.types, pn_v); bv_ok {
 						bounds_v[pi_v] = bv
 					} else if iv_v, iv_v_ok := types.lookup_int_subst(&c.program.types, pn_v); iv_v_ok {
-						append(&int_bounds_v, Int_Bound{name = pn_v, value = iv_v})
+						append_fast(&int_bounds_v, Int_Bound{name = pn_v, value = iv_v})
 					} else {
 						dbuf_v := make([]u8, 1 + len(pn_v))
 						dbuf_v[0] = '$'
@@ -17844,7 +17844,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 						iv_v2, iv_v2_ok := types.lookup_int_subst(&c.program.types, string(dbuf_v))
 						bound_name_v := string(dbuf_v)
 						if iv_v2_ok {
-							append(&int_bounds_v, Int_Bound{name = bound_name_v, value = iv_v2})
+							append_fast(&int_bounds_v, Int_Bound{name = bound_name_v, value = iv_v2})
 						} else {
 							partial_v = true
 						}
@@ -17900,7 +17900,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					if c.alias_records == nil {
 						// dynamic zero value ok
 					}
-					append(&c.alias_records, Template_Alias{tidx = tmpl_idx_v, bounds = bounds_copy, int_bounds = ints_copy})
+					append_fast(&c.alias_records, Template_Alias{tidx = tmpl_idx_v, bounds = bounds_copy, int_bounds = ints_copy})
 					rec_idx_v := len(c.alias_records) - 1
 					param_ids_v := make([dynamic]types.ID, 0, 4)
 					defer delete(param_ids_v)
@@ -17912,11 +17912,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 							scratch_pv: diag.List
 							ptid_v, ptid_v_ok := resolve_type_expr(&c.program.types, pp_v.type_expr, &scratch_pv, "parameter type")
 							diag.destroy(&scratch_pv)
-							if ptid_v_ok { append(&param_ids_v, ptid_v) } else { append(&param_ids_v, types.INT) }
+							if ptid_v_ok { append_fast(&param_ids_v, ptid_v) } else { append_fast(&param_ids_v, types.INT) }
 						} else {
-							append(&param_ids_v, types.INT)
+							append_fast(&param_ids_v, types.INT)
 						}
-						append(&param_names_v, pp_v.name)
+						append_fast(&param_names_v, pp_v.name)
 					}
 					ret_ids_v := make([dynamic]types.ID, 0, 2)
 					defer delete(ret_ids_v)
@@ -17925,9 +17925,9 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 							scratch_rv: diag.List
 							rtid_v, rtid_v_ok := resolve_type_expr(&c.program.types, rp_v.type_expr, &scratch_rv, "return type")
 							diag.destroy(&scratch_rv)
-							if rtid_v_ok { append(&ret_ids_v, rtid_v) } else { append(&ret_ids_v, types.INT) }
+							if rtid_v_ok { append_fast(&ret_ids_v, rtid_v) } else { append_fast(&ret_ids_v, types.INT) }
 						} else {
-							append(&ret_ids_v, types.INT)
+							append_fast(&ret_ids_v, types.INT)
 						}
 					}
 					is_variadic_v := false
@@ -17983,7 +17983,7 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 					}
 					mt_gv := proc_type_id_for_checked_proc(&c.program.types, &c.program.procs[mg])
 					if c.expected_type == types.INVALID || types.kind_of(&c.program.types, c.expected_type) != .Procedure || same_proc_signature(&c.program.types, mt_gv, c.expected_type) {
-						append(&matches_gv, mg)
+						append_fast(&matches_gv, mg)
 					}
 				}
 				if len(matches_gv) == 1 {
@@ -19728,7 +19728,7 @@ diag.add(c.diags, e.pos, "ambiguous implicit selector '.%s'", e.name)
 							sw_ok = false
 							break
 						}
-						append(&sw_indices, sw_idx)
+						append_fast(&sw_indices, sw_idx)
 					}
 				}
 				if sw_ok {
@@ -20432,7 +20432,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 						kc_tid.type = types.TYPEID
 						kc_tid.pos = key_ast_sl.pos
 						kc_tid.int_value = u64(ktid)
-						append(&map_args_out, kc_tid)
+						append_fast(&map_args_out, kc_tid)
 					} else {
 						return nil
 					}
@@ -20448,7 +20448,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 						diag.add(c.diags, key_ast_sl.pos, "map key has type %s, expected %s", type_name(&c.program.types, kc_sl.type), type_name(&c.program.types, key_type_sl))
 						return nil
 					}
-					append(&map_args_out, kc_sl)
+					append_fast(&map_args_out, kc_sl)
 				}
 				saved_exp_mv := c.expected_type
 				convert_brace_literal(c, arg, val_type_sl)
@@ -20462,7 +20462,7 @@ diag.add(c.diags, e.pos, "set elements must be enum or integer values, got %s", 
 					diag.add(c.diags, arg.pos, "map value has type %s, expected %s", type_name(&c.program.types, vc_sl.type), type_name(&c.program.types, val_type_sl))
 					return nil
 				}
-				append(&map_args_out, vc_sl)
+				append_fast(&map_args_out, vc_sl)
 			}
 			if len(map_args_out) > 0 {
 				map_out.args = map_args_out[:]
@@ -20739,7 +20739,82 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 				diag.add(c.diags, e.pos, "keyed array literal requires a known array type")
 				return nil
 			}
-			if expected_arr_id2 == types.INVALID && e.type_expr != nil && e.type_expr.kind == .Array && e.type_expr.array_len_name != "?" {
+			los := make([dynamic]int, 0, len(e.args))
+			defer delete(los)
+			his := make([dynamic]int, 0, len(e.args))
+			defer delete(his)
+			key_enum_t: types.ID = types.INVALID
+			if expected_arr_id2 != types.INVALID {
+				exp_base_ke := strip_distinct_id(&c.program.types, expected_arr_id2)
+				if types.kind_of(&c.program.types, exp_base_ke) == .Array || types.kind_of(&c.program.types, exp_base_ke) == .Simd {
+					ke := types.info_of(&c.program.types, exp_base_ke).key_elem
+					if ke != types.INVALID && types.is_enum(&c.program.types, ke) {
+						key_enum_t = ke
+					}
+				}
+			}
+			if key_enum_t == types.INVALID && e.type_expr != nil && e.type_expr.array_len_name != "" {
+				if ke2 := find_array_len_enum(&c.program.types, e.type_expr.array_len_name); ke2 != types.INVALID {
+					key_enum_t = ke2
+				}
+			}
+			key_min_off: i64 = 0
+			if key_enum_t != types.INVALID {
+				key_min_off = types.info_of(&c.program.types, key_enum_t).enum_min_value
+			}
+			sym_pos := 0
+			sym_ok := true
+			for kexpr, ki in e.key_exprs {
+				_ = ki
+				if kexpr == nil {
+					append_fast(&los, sym_pos)
+					append_fast(&his, sym_pos + 1)
+					sym_pos += 1
+					continue
+				}
+				if kexpr.kind == .Range_Expr {
+					saved_exp_k := c.const_env.expected_type
+					if key_enum_t != types.INVALID { c.const_env.expected_type = key_enum_t }
+					lo_cv, lo_cok := const_eval_expr(c.const_env, kexpr.left, false)
+					hi_cv, hi_cok := const_eval_expr(c.const_env, kexpr.right, false)
+					c.const_env.expected_type = saved_exp_k
+					if !lo_cok || !hi_cok {
+						sym_ok = false
+						break
+					}
+					lo_v := int(i64(lo_cv.int_value) - key_min_off)
+					hi_v := int(i64(hi_cv.int_value) - key_min_off)
+					if kexpr.assert_ok {
+						hi_v += 1
+					}
+					append_fast(&los, lo_v)
+					append_fast(&his, hi_v)
+					sym_pos = hi_v
+				} else {
+					saved_exp_k2 := c.const_env.expected_type
+					if key_enum_t != types.INVALID { c.const_env.expected_type = key_enum_t }
+					kv, kv_ok := const_eval_expr(c.const_env, kexpr, false)
+					c.const_env.expected_type = saved_exp_k2
+					if !kv_ok {
+						sym_ok = false
+						break
+					}
+					idx_v := int(i64(kv.int_value) - key_min_off)
+					append_fast(&los, idx_v)
+					append_fast(&his, idx_v + 1)
+					sym_pos = idx_v + 1
+				}
+			}
+			if !sym_ok {
+				return nil
+			}
+			sym_n := sym_pos
+			declared_n := -1
+			if expected_arr_id2 != types.INVALID {
+				dn := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, expected_arr_id2)).array_len
+				declared_n = dn
+				sym_n = dn
+			} else if e.type_expr != nil && e.type_expr.kind == .Array && e.type_expr.array_len_name != "?" {
 				dn, dn_ok := resolve_array_len(&c.program.types, e.type_expr, c.diags)
 				if !dn_ok {
 					return nil
@@ -21454,21 +21529,21 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 			defer delete(cand_tidxs)
 			if call_has_dollar {
 				if tidx_ex := find_generic_template(c, e.name); tidx_ex >= 0 {
-					append(&cand_tidxs, tidx_ex)
+					append_fast(&cand_tidxs, tidx_ex)
 				}
 			} else {
 				rp_cd := runtime_name_prefix(c)
 				for tidx2 in 0 ..< len(c.templates^) {
 					tdn := c.templates^[tidx2].decl.name
 					if tdn == e.name || (rp_cd != "" && len(tdn) > len(rp_cd) && tdn[:len(rp_cd)] == rp_cd && same_base_name(tdn, e.name)) || (c.templates^[tidx2].decl.is_builtin_wrapper && same_base_name(tdn, e.name)) {
-						append(&cand_tidxs, tidx2)
+						append_fast(&cand_tidxs, tidx2)
 					}
 				}
 			}
 			if gidx_cd := find_proc_group_index(c, e.name, call_has_dollar); gidx_cd >= 0 {
 				for gm in c.proc_groups^[gidx_cd].members {
 					if gm < 0 {
-						append(&cand_tidxs, -gm - 1)
+						append_fast(&cand_tidxs, -gm - 1)
 					}
 				}
 			}
@@ -21694,8 +21769,8 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						if arg_pb < 0 || arg_pb >= len(e.args) { continue }
 						scratch_pb: diag.List
 						if tid_pb, ok_pb := resolve_type_arg(&c.program.types, e.args[arg_pb], &scratch_pb, "typeid argument"); ok_pb {
-							append(&pre_names, param_pb.name[1:])
-							append(&pre_ids, tid_pb)
+							append_fast(&pre_names, param_pb.name[1:])
+							append_fast(&pre_ids, tid_pb)
 						}
 						diag.destroy(&scratch_pb)
 					}
@@ -21795,14 +21870,14 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								cp2 := new_expr(c)
 								cp2^ = ca2^
 								cp2.type = call_return_type_at(c, ca2, k2)
-								append(&exp_checked_trial, cp2)
-								append(&exp_raw_trial, e.args[sai2])
-								append(&exp_orig_trial, sai2)
+								append_fast(&exp_checked_trial, cp2)
+								append_fast(&exp_raw_trial, e.args[sai2])
+								append_fast(&exp_orig_trial, sai2)
 							}
 						} else {
-							append(&exp_checked_trial, ca2)
-							append(&exp_raw_trial, e.args[sai2])
-							append(&exp_orig_trial, sai2)
+							append_fast(&exp_checked_trial, ca2)
+							append_fast(&exp_raw_trial, e.args[sai2])
+							append_fast(&exp_orig_trial, sai2)
 						}
 					}
 				}
@@ -21962,7 +22037,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				defer delete(string_bounds)
 				if c.pending_alias_tidx == tidx {
 					for &pib in c.pending_alias_ints {
-						append(&int_bounds, pib)
+						append_fast(&int_bounds, pib)
 					}
 				}
 				infer_ok := true
@@ -22025,7 +22100,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									if bound_ok_t2 && param.type_expr != nil {
 										infer_poly_from_type(c, tmpl, param.type_expr, bound_tid2, bounds, &int_bounds)
 									}
-									append(&consumed_tid_args, sorted_orig_args[arg_cursor])
+									append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
 									arg_cursor += 1
 									continue
 								}
@@ -22060,7 +22135,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								infer_ok = false
 								break
 							}
-							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
+							append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
 							continue
 						}
@@ -22101,9 +22176,9 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								}
 							}
 							if !already_sp {
-								append(&string_bounds, String_Bound{name = param.name, value = sval_sp})
+								append_fast(&string_bounds, String_Bound{name = param.name, value = sval_sp})
 							}
-							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
+							append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
 							continue
 						}
@@ -22130,10 +22205,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 									sb_exists_pc := false
 									for sb_pc in string_bounds { if sb_pc.name == param.name { sb_exists_pc = true } }
 									if !sb_exists_pc {
-										append(&string_bounds, String_Bound{name = param.name, value = proc_name_pc})
+										append_fast(&string_bounds, String_Bound{name = param.name, value = proc_name_pc})
 									}
 								}
-								append(&consumed_tid_args, sorted_orig_args[arg_cursor])
+								append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							}
 							arg_cursor += 1
 							continue
@@ -22167,7 +22242,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								infer_ok = false
 								break
 							}
-							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
+							append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
 						} else if is_explicit_bool {
 							aval := checked_args[arg_cursor]
@@ -22181,7 +22256,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								infer_ok = false
 								break
 							}
-							append(&consumed_tid_args, sorted_orig_args[arg_cursor])
+							append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
 							arg_cursor += 1
 						}
 						continue
@@ -22497,11 +22572,11 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 						}
 					}
 					if !skip_a {
-						append(&filtered_args, a2)
+						append_fast(&filtered_args, a2)
 						if ai2 < len(e.arg_names) {
-							append(&filtered_names, e.arg_names[ai2])
+							append_fast(&filtered_names, e.arg_names[ai2])
 						} else {
-							append(&filtered_names, "")
+							append_fast(&filtered_names, "")
 						}
 					}
 				}
@@ -22679,14 +22754,14 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 						cp_s := new_expr(c)
 						cp_s^ = ca_s^
 						cp_s.type = call_return_type_at(c, ca_s, k_s)
-						append(&score_args, cp_s)
-						append(&score_arg_ast, sai)
-						append(&score_is_spread, true)
+						append_fast(&score_args, cp_s)
+						append_fast(&score_arg_ast, sai)
+						append_fast(&score_is_spread, true)
 					}
 				} else {
-					append(&score_args, ca_s)
-					append(&score_arg_ast, sai)
-					append(&score_is_spread, false)
+					append_fast(&score_args, ca_s)
+					append_fast(&score_arg_ast, sai)
+					append_fast(&score_is_spread, false)
 				}
 			}
 			best := -1
@@ -23906,7 +23981,7 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 					diag.add(c.diags, e.args[ai].pos, "'%s' index %d out of range 0..< %d", e.name, iv, total_lanes)
 					return nil
 				}
-				append(&indices, iv)
+				append_fast(&indices, iv)
 			}
 			out := new_expr(c)
 			out.pos = e.pos
@@ -25330,7 +25405,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 						continue
 					}
 					kept_any = true
-					append(&filtered, a)
+					append_fast(&filtered, a)
 				}
 				if kept_any && len(filtered) != len(e.args) {
 					new_args := make([]^ast.Expr, len(filtered))
@@ -25680,8 +25755,8 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 						diag.add(c.diags, arg_sz.pos, "'soa_zip' argument '%s' must be a slice, got %s", an_sz, type_name(&c.program.types, ca_sz.type))
 						return nil
 					}
-					append(&infer_names, an_sz)
-					append(&infer_types, types.elem_of(&c.program.types, ca_base_sz))
+					append_fast(&infer_names, an_sz)
+					append_fast(&infer_types, types.elem_of(&c.program.types, ca_base_sz))
 					out_sz.args[ai_sz] = ca_sz
 					out_sz.indices[ai_sz] = ai_sz
 				}
@@ -25698,7 +25773,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 					fal_i := types.align_of(&c.program.types, ft_i)
 					if fal_i > maxal_inf { maxal_inf = fal_i }
 					off_inf = align_up_int(off_inf, fal_i)
-					append(&data_inf.fields, types.Field{name = fname_i, type = ft_i, offset = off_inf})
+					append_fast(&data_inf.fields, types.Field{name = fname_i, type = ft_i, offset = off_inf})
 					off_inf += types.size_of(&c.program.types, ft_i)
 				}
 				size_inf := align_up_int(off_inf, maxal_inf)
@@ -26264,7 +26339,7 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 						return nil
 					}
 					targets[ai] = -1
-					append(&extra_args, ai)
+					append_fast(&extra_args, ai)
 				} else if callee.is_variadic {
 					targets[ai] = param_count + extra_count
 					extra_count += 1
@@ -26328,7 +26403,7 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 							diag.add(c.diags, arg.pos, "variadic argument %d to '%s' has type %s, expected %s", ai + 1, e.name, type_name(&c.program.types, rt_v), type_name(&c.program.types, callee.variadic_elem))
 							return nil
 						}
-						append(&pack_extras, mr_v)
+						append_fast(&pack_extras, mr_v)
 					}
 					continue
 				}
@@ -26336,7 +26411,7 @@ diag.add(c.diags, e.args[ai].pos, "spread arguments are only supported for inter
 					diag.add(c.diags, arg.pos, "variadic argument %d has type %s, expected %s", ai + 1, type_name(&c.program.types, checked_extra.type), type_name(&c.program.types, callee.variadic_elem))
 					return nil
 				}
-				append(&pack_extras, checked_extra)
+				append_fast(&pack_extras, checked_extra)
 				continue
 			}
 			if ai == spread_ai {
@@ -26783,10 +26858,10 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 	if c.procedure != nil && c.procedure.context_local >= 0 && scopes_lookup(&c.scopes, "context") == c.procedure.context_local && block_assigns_context(ast_stmts, false) {
 		ctx_ty = c.procedure.locals[c.procedure.context_local].type
 		ctx_save_local = len(c.procedure.locals)
-		append(&c.procedure.locals, checked.Local{name = "__ctx_save", type = ctx_ty, pos = 0})
+		append_fast(&c.procedure.locals, checked.Local{name = "__ctx_save", type = ctx_ty, pos = 0})
 		scopes_declare(&c.scopes, "__ctx_save", ctx_save_local)
-		append(&c.ctx_saves, ctx_save_local)
-		append(&c.ctx_save_owners, c.procedure)
+		append_fast(&c.ctx_saves, ctx_save_local)
+		append_fast(&c.ctx_save_owners, c.procedure)
 	}
 	// Fast path: no save needed here and no outer saves to restore at
 	// direct exits — keep the original fixed-size output array.
@@ -26824,7 +26899,7 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 	out := make([dynamic]^checked.Stmt, 0, capacity_cb)
 	ok := true
 	if ctx_save_local >= 0 {
-		append(&out, ctx_assign_stmt(c, ctx_save_local, c.procedure.context_local, ctx_ty, 0))
+		append_fast(&out, ctx_assign_stmt(c, ctx_save_local, c.procedure.context_local, ctx_ty, 0))
 	}
 	if ctx_ty == types.INVALID && c.procedure != nil && c.procedure.context_local >= 0 {
 		ctx_ty = c.procedure.locals[c.procedure.context_local].type
@@ -26833,11 +26908,11 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 		nd_silent := len(c.diags.items)
 		// Restore context before direct return/break/continue exits.
 		if ctx_save_local >= 0 && (s.kind == .Return || s.kind == .Break || s.kind == .Continue) {
-			append(&out, ctx_assign_stmt(c, c.procedure.context_local, ctx_save_local, ctx_ty, s.pos))
+			append_fast(&out, ctx_assign_stmt(c, c.procedure.context_local, ctx_save_local, ctx_ty, s.pos))
 		} else if ctx_save_local < 0 && (s.kind == .Return || s.kind == .Break || s.kind == .Continue) && ctx_has_own_save(c) {
 			for si := len(c.ctx_saves) - 1; si >= 0; si -= 1 {
 				if c.ctx_save_owners[si] != c.procedure { continue }
-				append(&out, ctx_assign_stmt(c, c.procedure.context_local, c.ctx_saves[si], ctx_ty, s.pos))
+				append_fast(&out, ctx_assign_stmt(c, c.procedure.context_local, c.ctx_saves[si], ctx_ty, s.pos))
 			}
 		}
 		saved_exp_stmt2 := c.expected_type
@@ -26847,7 +26922,7 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 			ok = false
 			break
 		}
-		append(&out, cs)
+		append_fast(&out, cs)
 	}
 	if ctx_save_local >= 0 {
 		resize(&c.ctx_saves, len(c.ctx_saves) - 1)
@@ -26859,7 +26934,7 @@ check_block :: proc(c: ^Checker, ast_stmts: []^ast.Stmt) -> ([]^checked.Stmt, bo
 		return nil, false
 	}
 	if ctx_save_local >= 0 {
-		append(&out, ctx_assign_stmt(c, c.procedure.context_local, ctx_save_local, ctx_ty, 0))
+		append_fast(&out, ctx_assign_stmt(c, c.procedure.context_local, ctx_save_local, ctx_ty, 0))
 	}
 	return out[:], true
 }
@@ -27288,10 +27363,10 @@ synth_stmt :: proc(kind: ast.Stmt_Kind, pos: int) -> ^ast.Stmt {
 synth_name :: proc(prefix: string, n: int) -> string {
 	buf := make([dynamic]u8, 0, len(prefix) + 8)
 	for i in 0 ..< len(prefix) {
-		append(&buf, prefix[i])
+		append_fast(&buf, prefix[i])
 	}
 	if n == 0 {
-		append(&buf, '0')
+		append_fast(&buf, '0')
 	} else {
 		digits: [16]u8
 		nd := 0
@@ -27302,7 +27377,7 @@ synth_name :: proc(prefix: string, n: int) -> string {
 			v /= 10
 		}
 		for i := nd - 1; i >= 0; i -= 1 {
-			append(&buf, digits[i])
+			append_fast(&buf, digits[i])
 		}
 	}
 	return string(buf[:])
@@ -27311,8 +27386,8 @@ synth_name :: proc(prefix: string, n: int) -> string {
 @(private)
 push_loop_labels :: proc(c: ^Checker, label: string) {
 	if label != "" {
-		append(&c.loop_labels, label)
-		append(&c.break_labels, label)
+		append_fast(&c.loop_labels, label)
+		append_fast(&c.break_labels, label)
 	}
 }
 
@@ -27327,7 +27402,7 @@ pop_loop_labels :: proc(c: ^Checker, label: string) {
 @(private)
 push_switch_label :: proc(c: ^Checker, label: string) {
 	if label != "" {
-		append(&c.break_labels, label)
+		append_fast(&c.break_labels, label)
 	}
 }
 
@@ -27472,7 +27547,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 				local_indices := make([]int, n)
 				for i in 0 ..< n {
 					index := len(c.procedure.locals)
-					append(&c.procedure.locals, checked.Local{name = stmt.names[i], type = declared_type, pos = stmt.name_positions[i]})
+					append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = declared_type, pos = stmt.name_positions[i]})
 					if stmt.names[i] != "_" {
 						scopes_declare(&c.scopes, stmt.names[i], index)
 						if stmt.is_static || stmt.is_thread_local {
@@ -27556,7 +27631,7 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 						ci_val = i64(cv_ci)
 					}
 				}
-				append(&c.procedure.locals, checked.Local{name = stmt.names[i], type = local_types[i], pos = stmt.name_positions[i], has_const_int = has_ci, const_int_value = ci_val})
+				append_fast(&c.procedure.locals, checked.Local{name = stmt.names[i], type = local_types[i], pos = stmt.name_positions[i], has_const_int = has_ci, const_int_value = ci_val})
 				static_gis[i] = -1
 				if stmt.names[i] != "_" {
 					scopes_declare(&c.scopes, stmt.names[i], index)
@@ -27633,7 +27708,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				return nil, false
 			}
 			index := len(c.procedure.locals)
-			append(&c.procedure.locals, checked.Local{name = stmt.name, type = declared_type, pos = stmt.name_pos})
+			append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = declared_type, pos = stmt.name_pos})
 			if stmt.name != "_" {
 				scopes_declare(&c.scopes, stmt.name, index)
 				if stmt.is_static || stmt.is_thread_local {
@@ -27696,7 +27771,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				ci_val_one = i64(cv_ci)
 			}
 		}
-		append(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos, is_ref = stmt.iter_ref, has_const_int = has_ci_one, const_int_value = ci_val_one})
+		append_fast(&c.procedure.locals, checked.Local{name = stmt.name, type = local_type, pos = stmt.name_pos, is_ref = stmt.iter_ref, has_const_int = has_ci_one, const_int_value = ci_val_one})
 		if stmt.soa_for_base_name != "" && len(c.procedure.locals) > 0 {
 			li_sf := len(c.procedure.locals) - 1
 			base_sf := -1
@@ -27757,7 +27832,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				diag.add(c.diags, stmt.pos, "'using' requires a struct or pointer to struct value, got %s", type_name(&c.program.types, expr.type))
 				return nil, false
 			}
-			append(&c.scopes.usings, expr)
+			append_fast(&c.scopes.usings, expr)
 		}
 		s := new_stmt(c, .Init_Local, stmt.pos)
 		s.local = index
@@ -27855,7 +27930,7 @@ diag.add(c.diags, stmt.name_pos, "redeclaration of '%s' in this scope", stmt.nam
 				value_type := multi_rhs_value_type(c, rhs, i)
 				if lhs_checked[i] == nil {
 					hidden := len(c.procedure.locals)
-					append(&c.procedure.locals, checked.Local{name = "_", type = value_type, pos = stmt.lhs_list[i].pos})
+					append_fast(&c.procedure.locals, checked.Local{name = "_", type = value_type, pos = stmt.lhs_list[i].pos})
 					le := new_expr(c)
 					le.kind = .Local
 					le.pos = stmt.lhs_list[i].pos
@@ -28642,7 +28717,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 						return -1
 					}
 					idx := len(cc.procedure.locals)
-					append(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos, is_ref = is_ref})
+					append_fast(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos, is_ref = is_ref})
 					scopes_declare(&cc.scopes, name, idx)
 					return idx
 				}
@@ -28957,7 +29032,7 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 					return -1
 				}
 				idx := len(cc.procedure.locals)
-				append(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos})
+				append_fast(&cc.procedure.locals, checked.Local{name = name, type = ty, pos = npos})
 				scopes_declare(&cc.scopes, name, idx)
 				return idx
 			}
@@ -29516,7 +29591,7 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 				if stmt.iter_ref && bound_type != types.INVALID {
 					local_bound_type = types.add_pointer(&c.program.types, bound_type)
 				}
-				append(&c.procedure.locals, checked.Local{name = stmt.switch_var, type = local_bound_type, pos = stmt.switch_var_pos, is_ref = stmt.iter_ref})
+				append_fast(&c.procedure.locals, checked.Local{name = stmt.switch_var, type = local_bound_type, pos = stmt.switch_var_pos, is_ref = stmt.iter_ref})
 				cc.bound_local = bound_idx
 				cc.bound_type = local_bound_type
 				cc.bound_ref = stmt.iter_ref
@@ -29537,7 +29612,7 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 			for bs_ft in body {
 				if bs_ft.kind == .Fallthrough { cc.has_fallthrough = true }
 			}
-			append(&cases, cc)
+			append_fast(&cases, cc)
 		}
 		c.break_depth -= 1
 		pop_switch_label(c, stmt.label)
@@ -29619,7 +29694,7 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 			diag.add(c.diags, stmt.expr.pos, "'using' requires a struct or pointer to struct value, got %s", type_name(&c.program.types, base.type))
 			return nil, false
 		}
-		append(&c.scopes.usings, base)
+		append_fast(&c.scopes.usings, base)
 		return new_stmt(c, .Block, stmt.pos), true
 
 	case .Defer:
@@ -29861,7 +29936,7 @@ make_stub_proc :: proc(program2: ^checked.Program, tt2: ^types.Table, name: stri
 	}
 	cp.param_count = len(cp.locals)
 	for rt in return_types {
-		append(&cp.returns, checked.Return_Info{type = rt, name = "", local = -1})
+		append_fast(&cp.returns, checked.Return_Info{type = rt, name = "", local = -1})
 	}
 	if len(return_types) == 1 {
 		cp.return_type = return_types[0]
@@ -29887,9 +29962,9 @@ make_stub_proc :: proc(program2: ^checked.Program, tt2: ^types.Table, name: stri
 			ret_stmt.exprs[ri4] = lit4
 		}
 	}
-	append(&cp.stmts, ret_stmt)
+	append_fast(&cp.stmts, ret_stmt)
 	stub_idx := len(program2.procs)
-	append(&program2.procs, cp)
+	append_fast(&program2.procs, cp)
 	register_proc_index(program2, cp.name, stub_idx)
 }
 // Approximate SysV eightbyte register usage of one fixed C parameter type.
@@ -30104,7 +30179,7 @@ ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) #no_bounds_check {
 			for idx := e.proc_head; idx >= 0; idx = r.proc_next[idx] {
 				if !r.needed[idx] {
 					r.needed[idx] = true
-					append(&r.work, idx)
+					append_fast(&r.work, idx)
 				}
 			}
 		}
@@ -30112,7 +30187,7 @@ ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string) #no_bounds_check {
 			for idx := e.template_head; idx >= 0; idx = r.template_next[idx] {
 				if !r.needed[idx] {
 					r.needed[idx] = true
-					append(&r.work, idx)
+					append_fast(&r.work, idx)
 				}
 			}
 		}
@@ -30314,7 +30389,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		if !is_template[i] && (apd.name == "main" || apd.is_init || apd.is_fini || seed_ctx) {
 			if !r.needed[i] {
 				r.needed[i] = true
-				append(&r.work, i)
+				append_fast(&r.work, i)
 			}
 		}
 	}
@@ -30436,17 +30511,17 @@ append_interface_global_inits :: proc(program: ^checked.Program, g_index: int, l
 				bg.aggregate_bytes = make([]u8, len(it.backing_bytes))
 				copy(bg.aggregate_bytes, it.backing_bytes)
 			}
-			append(&program.globals, bg)
+			append_fast(&program.globals, bg)
 			ci.target = backing_index
 			g = &program.globals[g_index]
-			append(&g.inits, ci)
+			append_fast(&g.inits, ci)
 			append_interface_global_inits(program, backing_index, it.backing_inits, pending)
 			continue
 		}
 		if it.target_name != "" {
 			append(pending, Pending_Global_Init{global = g_index, init = len(g.inits), target = it.target_name})
 		}
-		append(&g.inits, ci)
+		append_fast(&g.inits, ci)
 	}
 }
 
@@ -30544,7 +30619,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		pkg_order := make([dynamic]int, 0, len(interfaces.by_package))
 		defer delete(pkg_order)
 		for pkg in interfaces.by_package {
-			append(&pkg_order, pkg)
+			append_fast(&pkg_order, pkg)
 		}
 		slice.sort(pkg_order[:])
 		t_if0 := time.tick_now()
@@ -30590,7 +30665,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			}
 			if apply_interface_decls(&program.types, &decls, &iface_procs, &iface_globals, &iface_consts) {
 				types.interface_apply_generic_types(&program.types, &decls)
-				append(&imported_decls, decls)
+				append_fast(&imported_decls, decls)
 			} else {
 				interfaces.incomplete = true
 				types.interface_decls_destroy(&decls)
@@ -30630,7 +30705,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 	for &fl in file.foreign_libs {
 		bytes := make([]u8, len(fl.spec))
 		copy(bytes, fl.spec)
-		append(&program.foreign_lib_specs, string(bytes))
+		append_fast(&program.foreign_lib_specs, string(bytes))
 	}
 	valid := true
 
@@ -30710,7 +30785,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 
 	missing_member_consumed := 0
 	if file.missing_member_nodes != nil {
-		for mmp in file.missing_member_nodes { append(&program.types.missing_member_positions, mmp) }
+		for mmp in file.missing_member_nodes { append_fast(&program.types.missing_member_positions, mmp) }
 		missing_member_consumed = len(file.missing_member_nodes)
 	}
 	sp("names", &t_sp, show_timings)
@@ -30747,7 +30822,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			for f, fi in sd.fields {
 				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using, is_subtype = f.is_subtype, tag = f.tag}
 			}
-			append(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, align_val = eval_align_expr(&when_env, sd.align_expr), poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
+			append_fast(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, align_val = eval_align_expr(&when_env, sd.align_expr), poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
 			continue
 		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
@@ -30766,7 +30841,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 		}
 		if len(ud.poly_names) > 0 {
 			union_ids[i] = types.INVALID
-			append(&program.types.generic_unions, types.Generic_Union_Info{name = ud.name, poly_names = ud.poly_names, no_nil = ud.no_nil, shared_nil = ud.shared_nil, variants = ud.variants})
+			append_fast(&program.types.generic_unions, types.Generic_Union_Info{name = ud.name, poly_names = ud.poly_names, no_nil = ud.no_nil, shared_nil = ud.shared_nil, variants = ud.variants})
 			continue
 		}
 		union_ids[i] = types.add_union_placeholder(&program.types, ud.name)
@@ -30781,7 +30856,7 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			continue
 		}
 		if const_may_be_type_alias(cd_ac.expr) || is_generic_template_call(&program.types, cd_ac.expr) {
-			append(&alias_candidates, ci_ac)
+			append_fast(&alias_candidates, ci_ac)
 		}
 	}
 	defer delete(alias_candidates)
@@ -30938,7 +31013,7 @@ types.add_alias(&program.types, cd.name, tid)
 							if !have_ev || val_reg < min_ev { min_ev = val_reg }
 							if !have_ev || val_reg > max_ev { max_ev = val_reg }
 							have_ev = true
-							append(&prev_names_reg, ef_reg.name)
+							append_fast(&prev_names_reg, ef_reg.name)
 							append_fast(&prev_vals_reg, val_reg)
 							program.types.enum_member_values[enum_member_key(&program.types, ed.name, ef_reg.name)] = u64(val_reg)
 							next_val_reg = val_reg + 1
@@ -31333,8 +31408,8 @@ types.add_alias(&program.types, cd.name, tid)
 		inst_sw := &program.types.generic_insts[gi_sw]
 		for n_sw, i_sw in tmpl_sw.poly_names {
 			if i_sw < len(inst_sw.bounds) && inst_sw.bounds[i_sw] != types.INVALID {
-				append(&program.types.subst_names, n_sw)
-				append(&program.types.subst_ids, inst_sw.bounds[i_sw])
+				append_fast(&program.types.subst_names, n_sw)
+				append_fast(&program.types.subst_ids, inst_sw.bounds[i_sw])
 			} else if i_sw < len(inst_sw.int_bounds) {
 				types.push_int_subst(&program.types, fmt.aprintf("$%s", n_sw), types.INT, inst_sw.int_bounds[i_sw])
 			}
@@ -31509,10 +31584,10 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 			}
 			if found_grp < 0 {
-				append(&const_env.when_nested_groups, When_Nested_Group{gname = entry_ng.decl.name, cond = entry_ng.decl.when_cond})
+				append_fast(&const_env.when_nested_groups, When_Nested_Group{gname = entry_ng.decl.name, cond = entry_ng.decl.when_cond})
 				found_grp = len(const_env.when_nested_groups) - 1
 			}
-			append(&const_env.when_nested_groups[found_grp].candidates, entry_ng.decl)
+			append_fast(&const_env.when_nested_groups[found_grp].candidates, entry_ng.decl)
 		}
 	}
 	nested_plain_entries, when_group_index, nested_base_index := build_nested_indexes(&const_env)
@@ -31585,7 +31660,7 @@ types.add_alias(&program.types, cd.name, tid)
 		for m in ie.members {
 			append_fast(&ei.members, Enum_Member_Info{name = strings.clone(m.name), value = m.value})
 		}
-		append(&enum_infos, ei)
+		append_fast(&enum_infos, ei)
 		if program.enum_names == nil {
 			program.enum_names = make(map[int][]string)
 			program.enum_values = make(map[int][]u64)
@@ -31691,7 +31766,7 @@ types.add_alias(&program.types, cd.name, tid)
 				val = lit_val_enum
 				next_value = i64(val)
 			} else if ef.value != nil {
-				append(&enum_infos, ei)
+				append_fast(&enum_infos, ei)
 				saved_exp_enum := const_env.expected_type
 				const_env.expected_type = enum_ids[i]
 				cv, cv_ok := const_eval_expr(&const_env, ef.value, false)
@@ -31735,7 +31810,7 @@ types.add_alias(&program.types, cd.name, tid)
 				info_ei.array_len = 0
 			}
 		}
-		append(&enum_infos, ei)
+		append_fast(&enum_infos, ei)
 		if program.types.enum_member_values == nil {
 			program.types.enum_member_values = make(map[string]u64)
 		}
@@ -31829,11 +31904,11 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 			}
 			if !shadowed {
-				append(&poly_names, en)
+				append_fast(&poly_names, en)
 			}
 		}
 		for pn in apd.poly_names {
-			append(&poly_names, pn)
+			append_fast(&poly_names, pn)
 		}
 		if len(poly_names) > 0 {
 			if apd.is_foreign {
@@ -31844,7 +31919,7 @@ types.add_alias(&program.types, cd.name, tid)
 				diag.add(diags, apd.name_pos, "entry point 'main' cannot be polymorphic")
 				valid = false
 			}
-			append(&templates, Generic_Template{decl = &apd, poly_names = poly_names})
+			append_fast(&templates, Generic_Template{decl = &apd, poly_names = poly_names})
 			is_template[apd_index] = true
 		} else {
 			delete(poly_names)
@@ -31892,7 +31967,7 @@ types.add_alias(&program.types, cd.name, tid)
 	// any expression is checked.
 	if missing_member_consumed < len(file.missing_member_nodes) {
 		for mmp in file.missing_member_nodes[missing_member_consumed:] {
-			append(&program.types.missing_member_positions, mmp)
+			append_fast(&program.types.missing_member_positions, mmp)
 		}
 		missing_member_consumed = len(file.missing_member_nodes)
 	}
@@ -31942,13 +32017,13 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.force_no_inline = apd.force_no_inline
 		cp.asm_body = apd.asm_body
 		for am in apd.asm_ins {
-			append(&cp.asm_ins, checked.Asm_Map{name = am.name, reg = am.reg, pair = am.pair, is_scratch = am.is_scratch})
+			append_fast(&cp.asm_ins, checked.Asm_Map{name = am.name, reg = am.reg, pair = am.pair, is_scratch = am.is_scratch})
 		}
 		for am in apd.asm_outs {
-			append(&cp.asm_outs, checked.Asm_Map{name = am.name, reg = am.reg, pair = am.pair, is_scratch = am.is_scratch})
+			append_fast(&cp.asm_outs, checked.Asm_Map{name = am.name, reg = am.reg, pair = am.pair, is_scratch = am.is_scratch})
 		}
 		for cname in apd.asm_clobbers {
-			append(&cp.asm_clobbers, cname)
+			append_fast(&cp.asm_clobbers, cname)
 		}
 		cp.is_variadic = apd.variadic
 		cp.context_local = -1
@@ -32021,7 +32096,7 @@ types.add_alias(&program.types, cd.name, tid)
 					local_index = len(cp.locals)
 					append_fast(&cp.locals, checked.Local{name = rp.name, type = rtype, pos = rp.name_pos})
 				}
-				append(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index, default_expr = rp.default_expr})
+				append_fast(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index, default_expr = rp.default_expr})
 			}
 		} else if apd.return_type != nil {
 			if apd.return_type.name == "never" {
@@ -32032,7 +32107,7 @@ types.add_alias(&program.types, cd.name, tid)
 				valid = false
 				rtype = types.INVALID
 			}
-			append(&cp.returns, checked.Return_Info{type = rtype, name = "", local = -1})
+			append_fast(&cp.returns, checked.Return_Info{type = rtype, name = "", local = -1})
 		}
 
 		if len(cp.returns) == 0 {
@@ -32203,7 +32278,7 @@ types.add_alias(&program.types, cd.name, tid)
 				copy(g_gi.aggregate_bytes, rec_g.aggregate_bytes)
 			}
 			glob_idx_gi := len(program.globals)
-			append(&program.globals, g_gi)
+			append_fast(&program.globals, g_gi)
 			register_global_index(&program, gd.name, glob_idx_gi)
 			if len(rec_g.inits) > 0 {
 				append_interface_global_inits(&program, glob_idx_gi, rec_g.inits, &pending_ginits)
@@ -32245,7 +32320,7 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 			}
 		}
-		append(&program.globals, checked.Global{
+		append_fast(&program.globals, checked.Global{
 			name = gd.name,
 			type = t,
 			zero_initialized = gd.expr == nil,
@@ -32368,8 +32443,8 @@ types.add_alias(&program.types, cd.name, tid)
 			if pi_dyn := find_proc(&program, gd.expr.name); pi_dyn >= 0 && !program.procs[pi_dyn].has_context {
 				// Dynamic global initializer (e.g. `args := get_args()`): run a
 				// synthetic initialization procedure at startup before main.
-				append(&dyn_global_indices, i)
-				append(&dyn_global_exprs, gd.expr)
+				append_fast(&dyn_global_indices, i)
+				append_fast(&dyn_global_exprs, gd.expr)
 				if program.dyn_globals == nil {
 					program.dyn_globals = make(map[int]bool)
 				}
@@ -32419,7 +32494,7 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
-			append(&g.inits, checked.Global_Init{
+			append_fast(&g.inits, checked.Global_Init{
 				kind = .Proc_Value,
 				offset = 0,
 				target = pi,
@@ -32429,8 +32504,8 @@ types.add_alias(&program.types, cd.name, tid)
 		case .Map:
 			// Map globals are constructed at runtime by the synthetic
 			// global-init procedure.
-			append(&dyn_global_indices, i)
-			append(&dyn_global_exprs, gd.expr)
+			append_fast(&dyn_global_indices, i)
+			append_fast(&dyn_global_exprs, gd.expr)
 			if program.dyn_globals == nil {
 				program.dyn_globals = make(map[int]bool)
 			}
@@ -32481,7 +32556,7 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
-			append(&g.inits, checked.Global_Init{
+			append_fast(&g.inits, checked.Global_Init{
 				kind = .Pointer,
 				offset = 0,
 				target = target,
@@ -32504,13 +32579,13 @@ types.add_alias(&program.types, cd.name, tid)
 						copy(buf_ld_g, data_ld_g)
 					}
 					backing_ld_g := len(program.globals)
-					append(&program.globals, checked.Global{
+					append_fast(&program.globals, checked.Global{
 						name = fmt.aprintf("__slice_data_%d", backing_ld_g),
 						type = arr_ld_g,
 						aggregate_bytes = buf_ld_g,
 					})
 					g = &program.globals[i]
-					append(&g.inits, checked.Global_Init{
+					append_fast(&g.inits, checked.Global_Init{
 						kind = .Slice,
 						offset = 0,
 						target = backing_ld_g,
@@ -32540,14 +32615,14 @@ types.add_alias(&program.types, cd.name, tid)
 					continue
 				}
 				backing_gi_sl := len(program.globals)
-				append(&program.globals, checked.Global{
+				append_fast(&program.globals, checked.Global{
 					name = fmt.aprintf("__slice_data_%d", backing_gi_sl),
 					type = arr_sl_t,
 					aggregate_bytes = buf_sl,
 					inits = lit_inits,
 				})
 				g = &program.globals[i]
-				append(&g.inits, checked.Global_Init{
+				append_fast(&g.inits, checked.Global_Init{
 					kind = .Slice,
 					offset = 0,
 					target = backing_gi_sl,
@@ -32566,7 +32641,7 @@ types.add_alias(&program.types, cd.name, tid)
 				global_valid = false
 				continue
 			}
-			append(&g.inits, checked.Global_Init{
+			append_fast(&g.inits, checked.Global_Init{
 				kind = .Slice,
 				offset = 0,
 				target = target,
@@ -32733,7 +32808,7 @@ types.add_alias(&program.types, cd.name, tid)
 			if mi < 0 {
 				ti := find_generic_template(&tmp_c, member_name)
 				if ti >= 0 {
-					append(&ginfo.members, -(ti + 1))
+					append_fast(&ginfo.members, -(ti + 1))
 				} else if reachable_only {
 					// This member's body was pruned; keep the remaining
 					// overloads instead of dropping the whole group.
@@ -32743,7 +32818,7 @@ types.add_alias(&program.types, cd.name, tid)
 					valid = false
 				}
 			} else {
-				append(&ginfo.members, mi)
+				append_fast(&ginfo.members, mi)
 			}
 		}
 		if len(ginfo.members) > 0 {
@@ -32757,7 +32832,7 @@ types.add_alias(&program.types, cd.name, tid)
 						for mold in eg.members {
 							if mold == mnew { dup_m = true; break }
 						}
-						if !dup_m { append(&eg.members, mnew) }
+						if !dup_m { append_fast(&eg.members, mnew) }
 					}
 					delete(ginfo.members)
 					merged_grp = true
@@ -32765,7 +32840,7 @@ types.add_alias(&program.types, cd.name, tid)
 				}
 			}
 			if !merged_grp {
-				append(&proc_groups, ginfo)
+				append_fast(&proc_groups, ginfo)
 			}
 		} else {
 			delete(ginfo.members)
@@ -32809,7 +32884,7 @@ types.add_alias(&program.types, cd.name, tid)
 					}
 				}
 				if gi < 0 {
-					append(&proc_groups, Proc_Group_Info{name = inst.template})
+					append_fast(&proc_groups, Proc_Group_Info{name = inst.template})
 					gi = len(proc_groups) - 1
 				}
 				dup := false
@@ -32820,7 +32895,7 @@ types.add_alias(&program.types, cd.name, tid)
 					}
 				}
 				if !dup {
-					append(&proc_groups[gi].members, pi)
+					append_fast(&proc_groups[gi].members, pi)
 				}
 			}
 		}
@@ -32845,14 +32920,14 @@ types.add_alias(&program.types, cd.name, tid)
 							ok = false
 							break
 						}
-						append(&ginfo.members, mi)
+						append_fast(&ginfo.members, mi)
 						continue
 					}
 					// Template member: re-link it if this run has the template,
 					// otherwise attach the specializations stored for it.
 					ti := find_generic_template(&tmp_c, m.name)
 					if ti >= 0 {
-						append(&ginfo.members, -(ti + 1))
+						append_fast(&ginfo.members, -(ti + 1))
 						continue
 					}
 					strict = true
@@ -32868,7 +32943,7 @@ types.add_alias(&program.types, cd.name, tid)
 							}
 						}
 						if !dup_m {
-							append(&ginfo.members, pi)
+							append_fast(&ginfo.members, pi)
 						}
 					}
 				}
@@ -32904,7 +32979,7 @@ types.add_alias(&program.types, cd.name, tid)
 							}
 						}
 						if !dup {
-							append(&eg.members, mnew)
+							append_fast(&eg.members, mnew)
 						}
 					}
 					delete(ginfo.members)
@@ -32912,7 +32987,7 @@ types.add_alias(&program.types, cd.name, tid)
 					break
 				}
 				if !merged {
-					append(&proc_groups, ginfo)
+					append_fast(&proc_groups, ginfo)
 				}
 			}
 		}
@@ -32959,7 +33034,7 @@ types.add_alias(&program.types, cd.name, tid)
 		if !reachable_only || apd_r.name == "main" || apd_r.is_init || apd_r.is_fini || seed_ctx_root || seed_map_root {
 			if !reach.needed[i_root] {
 				reach.needed[i_root] = true
-				append(&reach.queue, i_root)
+				append_fast(&reach.queue, i_root)
 			}
 		}
 	}
@@ -32989,7 +33064,7 @@ types.add_alias(&program.types, cd.name, tid)
 		dyn_cp.context_local = 0
 		dyn_cp.variadic_index = -1
 		dyn_cp.variadic_elem = types.INVALID
-		append(&dyn_cp.locals, checked.Local{name = "context", type = context_storage_type(&program.types), pos = 0})
+		append_fast(&dyn_cp.locals, checked.Local{name = "context", type = context_storage_type(&program.types), pos = 0})
 		dyn_idx := len(program.procs)
 		append_fast(&program.procs, dyn_cp)
 		c.procedure = &program.procs[dyn_idx]
@@ -33024,11 +33099,11 @@ types.add_alias(&program.types, cd.name, tid)
 			st_dyn.lhs = lhs_dyn
 			st_dyn.expr = val_dyn
 			st_dyn.assign_op = .Set
-			append(&program.procs[dyn_idx].stmts, st_dyn)
+			append_fast(&program.procs[dyn_idx].stmts, st_dyn)
 		}
 		c.procedure = &program.procs[dyn_idx]
 		if len(program.procs[dyn_idx].stmts) > 0 {
-			append(&program.global_init_procs, dyn_idx)
+			append_fast(&program.global_init_procs, dyn_idx)
 			reach_collect_stmts(program.procs[dyn_idx].stmts[:], &reach)
 		} else {
 			_ = checked.destroy_procedure
@@ -33121,7 +33196,7 @@ types.add_alias(&program.types, cd.name, tid)
 				src_ps2 := select_parent_statics(parent_key, apd.pos)
 				for vname_ps, gi_ps in src_ps2 {
 					idx_ps := len(c.procedure.locals)
-					append(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
+					append_fast(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
 					scopes_declare(&c.scopes, vname_ps, idx_ps)
 					if c.procedure.static_globals == nil {
 						c.procedure.static_globals = make(map[int]int)
@@ -33138,7 +33213,7 @@ types.add_alias(&program.types, cd.name, tid)
 				ue_u2.pos = apd.params[pi_u2].name_pos
 				ue_u2.local = pi_u2
 				ue_u2.type = c.procedure.locals[pi_u2].type
-				append(&c.scopes.usings, ue_u2)
+				append_fast(&c.scopes.usings, ue_u2)
 			}
 		}
 		if !check_named_return_defaults(&c) {
@@ -33154,7 +33229,7 @@ types.add_alias(&program.types, cd.name, tid)
 				c.ok = false
 				continue
 			}
-			append(&c.procedure.stmts, cs)
+			append_fast(&c.procedure.stmts, cs)
 		}
 
 		if c.const_env != nil {
@@ -33175,13 +33250,13 @@ types.add_alias(&program.types, cd.name, tid)
 				ast_rs.kind = .Return
 				ast_rs.pos = apd.pos
 				if cs, cs_ok := check_stmt(&c, ast_rs); cs_ok {
-					append(&c.procedure.stmts, cs)
+					append_fast(&c.procedure.stmts, cs)
 				} else {
 					c.ok = false
 				}
 			} else {
 				rs := new_stmt(&c, .Return, apd.pos)
-				append(&c.procedure.stmts, rs)
+				append_fast(&c.procedure.stmts, rs)
 			}
 		}
 		if c.ok && len(c.procedure.returns) > 0 && !c.procedure.is_never && !sequence_always_returns(c.procedure.stmts[:]) {
@@ -33576,7 +33651,7 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 			src_ps := select_parent_statics(parent_key, apd.pos)
 			for vname_ps, gi_ps in src_ps {
 				idx_ps := len(c.procedure.locals)
-				append(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
+				append_fast(&c.procedure.locals, checked.Local{name = vname_ps, type = c.program.globals[gi_ps].type, pos = apd.pos, is_static = true})
 				scopes_declare(&c.scopes, vname_ps, idx_ps)
 				if c.procedure.static_globals == nil {
 					c.procedure.static_globals = make(map[int]int)
@@ -33593,7 +33668,7 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 				ue_u2.pos = apd.params[pi_u2].name_pos
 				ue_u2.local = pi_u2
 				ue_u2.type = c.procedure.locals[pi_u2].type
-				append(&c.scopes.usings, ue_u2)
+				append_fast(&c.scopes.usings, ue_u2)
 			}
 		}
 		if !check_named_return_defaults(&c) {
@@ -33606,7 +33681,7 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 				c.ok = false
 				continue
 			}
-			append(&c.procedure.stmts, cs)
+			append_fast(&c.procedure.stmts, cs)
 		}
 		if c.ok && len(c.procedure.returns) > 0 && !c.procedure.is_never && !sequence_always_returns(c.procedure.stmts[:]) {
 			diag.add(diags, apd.end_pos, "missing return statement in procedure '%s'", apd.name)
@@ -33636,7 +33711,7 @@ invalidate_const_name_entries_int :: proc(m: ^map[string]int, names: map[string]
 	defer delete(doomed)
 	for k in m^ {
 		if names[base_name_after_last_dollar(k)] {
-			append(&doomed, k)
+			append_fast(&doomed, k)
 		}
 	}
 	for k in doomed {
@@ -33653,7 +33728,7 @@ invalidate_const_name_entries_string :: proc(m: ^map[string]string, names: map[s
 	defer delete(doomed)
 	for k in m^ {
 		if names[base_name_after_last_dollar(k)] {
-			append(&doomed, k)
+			append_fast(&doomed, k)
 		}
 	}
 	for k in doomed {

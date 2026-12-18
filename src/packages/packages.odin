@@ -514,8 +514,8 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	defer if !ctx.lazy_retained { free(ctx.sym_cache) }
 	reserve(&ctx.packages, 512)
 	main_files: [dynamic]^ast.File
-	append(&main_files, main_file)
-	append(&ctx.packages, Package{
+	append_fast(&main_files, main_file)
+	append_fast(&ctx.packages, Package{
 		path  = main_abs,
 		dir   = main_dir,
 		files = main_files,
@@ -678,12 +678,12 @@ capture_loaded_packages :: proc(ctx: ^Load_Context) {
 		if pkg.skip_parse {
 			lp.name = strings.clone(pkg.name, context.allocator)
 			for f in pkg.prune_files {
-				append(&lp.files, strings.clone(f, context.allocator))
+				append_fast(&lp.files, strings.clone(f, context.allocator))
 			}
 		} else {
 			for &pf in pkg.pending {
 				if pf.loc != nil {
-					append(&lp.files, strings.clone(pf.loc.path, context.allocator))
+					append_fast(&lp.files, strings.clone(pf.loc.path, context.allocator))
 				}
 			}
 			if len(pkg.files) > 0 && pkg.files[0] != nil {
@@ -691,7 +691,7 @@ capture_loaded_packages :: proc(ctx: ^Load_Context) {
 			}
 		}
 		for k, v in pkg.symbols {
-			append(&lp.symbols, Prune_Symbol{key = strings.clone(k, context.allocator), mangled = strings.clone(v, context.allocator)})
+			append_fast(&lp.symbols, Prune_Symbol{key = strings.clone(k, context.allocator), mangled = strings.clone(v, context.allocator)})
 		}
 		// Direct imports in discovery order: replaying them in this order
 		// reproduces the same package indices later (each dependency's
@@ -702,7 +702,7 @@ capture_loaded_packages :: proc(ctx: ^Load_Context) {
 			if target < 0 || target >= len(ctx.packages) {
 				continue
 			}
-			append(&dep_pairs, Prune_Dep_Pair{target = target, alias = alias})
+			append_fast(&dep_pairs, Prune_Dep_Pair{target = target, alias = alias})
 		}
 		slice.sort_by(dep_pairs[:], proc(a, b: Prune_Dep_Pair) -> bool {
 			if a.target != b.target {
@@ -711,7 +711,7 @@ capture_loaded_packages :: proc(ctx: ^Load_Context) {
 			return a.alias < b.alias
 		})
 		for d in dep_pairs {
-			append(&lp.dep_info, Prune_Dep{
+			append_fast(&lp.dep_info, Prune_Dep{
 				alias = strings.clone(d.alias, context.allocator),
 				path  = strings.clone(ctx.packages[d.target].path, context.allocator),
 				dir   = strings.clone(ctx.packages[d.target].dir, context.allocator),
@@ -722,14 +722,14 @@ capture_loaded_packages :: proc(ctx: ^Load_Context) {
 		for _, target in pkg.aliases {
 			if target > 0 && target < len(ctx.packages) && !seen[target] {
 				seen[target] = true
-				append(&deps, target)
+				append_fast(&deps, target)
 			}
 		}
 		for fa in pkg.file_aliases {
 			for _, target in fa {
 				if target > 0 && target < len(ctx.packages) && !seen[target] {
 					seen[target] = true
-					append(&deps, target)
+					append_fast(&deps, target)
 				}
 			}
 		}
@@ -831,10 +831,10 @@ file_loc_of :: proc(ctx: ^Load_Context, file: ^ast.File) -> ^File_Loc {
 @(private)
 loc_position :: proc(loc: ^File_Loc, pos: int) -> (line, col: int) {
 	if len(loc.line_starts) == 0 {
-		append(&loc.line_starts, 0)
+		append_fast(&loc.line_starts, 0)
 		for i in 0 ..< len(loc.text) {
 			if loc.text[i] == '\n' {
-				append(&loc.line_starts, i + 1)
+				append_fast(&loc.line_starts, i + 1)
 			}
 		}
 	}
@@ -962,7 +962,7 @@ make_single_file_target :: proc(file_path: string) -> (Resolved_Target, bool) {
 	key := strings.clone(file_path, context.allocator)
 	dir := strings.clone(os.dir(file_path), context.allocator)
 	files: [dynamic]string
-	append(&files, strings.clone(file_path, context.allocator))
+	append_fast(&files, strings.clone(file_path, context.allocator))
 	return Resolved_Target{key = key, dir = dir, files = files}, true
 }
 
@@ -1096,7 +1096,7 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 					copy(full[:len(resolved)], resolved)
 					full[len(resolved)] = '/'
 					copy(full[len(resolved) + 1:], ent.d_name[:name_len])
-					append(&odin_files, string(full))
+					append_fast(&odin_files, string(full))
 				}
 			}
 			closedir(dir)
@@ -1112,7 +1112,7 @@ resolve_import_target :: proc(ctx: ^Load_Context, parent_loc: ^File_Loc, parent_
 			}
 
 			if ctx.manifest != nil {
-				append(&ctx.manifest.dirs, strings.clone(resolved, context.allocator))
+				append_fast(&ctx.manifest.dirs, strings.clone(resolved, context.allocator))
 			}
 			return Resolved_Target{
 				key   = strings.clone(resolved, context.allocator),
@@ -1739,14 +1739,14 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 				ctx.needs_runtime = true
 			}
 		}
-		append(&ctx.loaded.texts, data)
+		append_fast(&ctx.loaded.texts, data)
 		loc := new(File_Loc)
 		loc.path = file_path
 		loc.text = string(data)
 		if ctx.manifest != nil {
-			append(&ctx.manifest.files, strings.clone(file_path, context.allocator))
+			append_fast(&ctx.manifest.files, strings.clone(file_path, context.allocator))
 		}
-		append(&ctx.locs, loc)
+		append_fast(&ctx.locs, loc)
 		pf: Pending_File
 		pf.loc = loc
 		pf.task_index = -1
@@ -1764,7 +1764,7 @@ prepare_package_files :: proc(ctx: ^Load_Context, idx: int, paths: [dynamic]stri
 			fingerprint_add_bytes(&ctx.packages[idx].fp, flag[:])
 			fingerprint_add_bytes(&ctx.packages[idx].fp, data)
 		}
-		append(&ctx.packages[idx].pending, pf)
+		append_fast(&ctx.packages[idx].pending, pf)
 	}
 	// Merge scanned names into the package-wide sets (deduplicated).
 	n_scan, n_type, n_value := 0, 0, 0
@@ -2003,7 +2003,7 @@ discover_resolved_target :: proc(ctx: ^Load_Context, target: ^Resolved_Target, p
 	target.dir = ""
 	target.files = nil
 
-	append(&ctx.packages, Package{
+	append_fast(&ctx.packages, Package{
 		path  = key_copy,
 		dir   = dir_copy,
 		is_stdlib = is_stdlib,
@@ -2053,8 +2053,8 @@ discover_resolved_target :: proc(ctx: ^Load_Context, target: ^Resolved_Target, p
 					ctx.packages[idx].state = .Failed
 					return idx, false
 				}
-				append(&dep_aliases, [2]string{d.alias, d.path})
-				append(&dep_indices, dep_idx)
+				append_fast(&dep_aliases, [2]string{d.alias, d.path})
+				append_fast(&dep_indices, dep_idx)
 			}
 			pkg := &ctx.packages[idx]
 			for a, ai in dep_aliases {
@@ -2089,7 +2089,7 @@ publish_pending_package :: proc(ctx: ^Load_Context, pkg_index: int) {
 	pool.packages = ctx.packages[:]
 	for fi in 0 ..< len(ctx.packages[pkg_index].pending) {
 		if ctx.packages[pkg_index].pending[fi].included {
-			append(&pool.jobs, Pending_Task{pkg_index = pkg_index, file_index = fi})
+			append_fast(&pool.jobs, Pending_Task{pkg_index = pkg_index, file_index = fi})
 		}
 	}
 	pthread_cond_broadcast(rawptr(&pool.cond_storage))
@@ -2248,7 +2248,7 @@ merge_pending_packages :: proc(ctx: ^Load_Context) -> bool {
 			}
 			pf := &ctx.packages[pi].pending[fi]
 			for item in pf.diags.items {
-				append(&ctx.diags.items, item)
+				append_fast(&ctx.diags.items, item)
 			}
 			delete(pf.diags.items)
 			pf.diags.items = nil
@@ -2286,7 +2286,7 @@ merge_pending_packages :: proc(ctx: ^Load_Context) -> bool {
 					parsed_group.is_builtin_wrapper = true
 				}
 			}
-			append(&ctx.packages[pi].files, parsed)
+			append_fast(&ctx.packages[pi].files, parsed)
 			ctx.file_locs[parsed] = pf.loc
 		}
 	}
@@ -2436,7 +2436,7 @@ register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) #no_bo
 		}
 		ctx.mangle_chunk = make([]u8, size)
 		ctx.mangle_used = 0
-		append(&ctx.owned_mangle_bytes, ctx.mangle_chunk)
+		append_fast(&ctx.owned_mangle_bytes, ctx.mangle_chunk)
 	}
 	buf := ctx.mangle_chunk[ctx.mangle_used:ctx.mangle_used + need]
 	ctx.mangle_used += need
@@ -2806,7 +2806,7 @@ rewrite_file :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^Fil
 					if sc == cd.when_cond { seen = true; break }
 				}
 				if !seen {
-					append(&seen_when_conds, cd.when_cond)
+					append_fast(&seen_when_conds, cd.when_cond)
 					rewrite_expr(ctx, pkg_index, cd.when_cond, loc)
 				}
 			}
@@ -2980,7 +2980,7 @@ rewrite_expr :: proc(ctx: ^Load_Context, pkg_index: int, e: ^ast.Expr, loc: ^Fil
 					ast.destroy_expr(old_left)
 					return
 				}
-				append(&ctx.missing_member_positions, e.pos)
+				append_fast(&ctx.missing_member_positions, e.pos)
 			}
 		}
 
@@ -3189,7 +3189,7 @@ incremental_rewrite_expr :: proc(ctx: ^Load_Context, e: ^ast.Expr, loc: ^File_Lo
 					ast.destroy_expr(old_left)
 					return
 				}
-				append(&ctx.missing_member_positions, e.pos)
+				append_fast(&ctx.missing_member_positions, e.pos)
 			}
 		}
 	case .Call, .Struct_Literal:
@@ -3344,7 +3344,7 @@ rewrite_incremental_file :: proc(rc: ^Rewriting_Context, f: ^ast.File, file_path
 					if sc == cd.when_cond { seen = true; break }
 				}
 				if !seen {
-					append(&seen_when_conds, cd.when_cond)
+					append_fast(&seen_when_conds, cd.when_cond)
 					incremental_rewrite_expr(&tmp_ctx, cd.when_cond, loc)
 				}
 			}
@@ -3455,7 +3455,7 @@ rewrite_all_files :: proc(ctx: ^Load_Context) {
 			if f == nil {
 				continue
 			}
-			append(&tasks, Rewrite_Task{pkg_index = i, f = f, loc = file_loc_of(ctx, f)})
+			append_fast(&tasks, Rewrite_Task{pkg_index = i, f = f, loc = file_loc_of(ctx, f)})
 		}
 	}
 	n_tasks := len(tasks)
@@ -3513,11 +3513,11 @@ rewrite_all_files :: proc(ctx: ^Load_Context) {
 			ctx.ok = false
 		}
 		for item in st.diags.items {
-			append(&ctx.diags.items, item)
+			append_fast(&ctx.diags.items, item)
 		}
 		delete(st.diags.items)
 		for mp in st.missing {
-			append(&ctx.missing_member_positions, mp)
+			append_fast(&ctx.missing_member_positions, mp)
 		}
 		delete(st.missing)
 		if st.lazy_retained {
