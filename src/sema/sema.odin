@@ -9535,6 +9535,34 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 			return false
 		}
 		return infer_poly_from_type(c, tmpl, te.elem, ainfo.elem, bounds, int_bounds)
+	case .Anonymous_Struct:
+		if types.kind_of(&c.program.types, at_base) != .Struct {
+			return false
+		}
+		asdata := types.struct_data(&c.program.types, at_base)
+		for fld_a, i_a in te.anon_fields {
+			if fld_a.type_expr == nil {
+				continue
+			}
+			target: types.ID = types.INVALID
+			if fld_a.name != "" && fld_a.name != "_" {
+				for f in asdata.fields {
+					if f.name == fld_a.name {
+						target = f.type
+						break
+					}
+				}
+			} else if i_a < len(asdata.fields) {
+				target = asdata.fields[i_a].type
+			}
+			if target == types.INVALID {
+				return false
+			}
+			if !infer_poly_from_type(c, tmpl, fld_a.type_expr, target, bounds, int_bounds) {
+				return false
+			}
+		}
+		return true
 	case .Procedure:
 		if !types.is_proc_type(&c.program.types, at_base) {
 			return false
@@ -23323,6 +23351,33 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						infer_arg_type = types.elem_of(&c.program.types, infer_arg_type)
 					}
 					skip_infer_lit := false
+					// An untyped brace literal ({...}) checked without an expected
+					// type defaults to a bit_set/array guess; it must not decide a
+					// poly parameter - the argument check coerces it once the
+					// other arguments have bound the parameter.
+					if arg_cursor < len(sorted_orig_args) {
+						oa := sorted_orig_args[arg_cursor]
+						if oa >= 0 && oa < len(e.args) && e.args[oa] != nil && e.args[oa].type_expr == nil {
+							#partial switch e.args[oa].kind {
+							case .Set_Literal, .Struct_Literal, .Array_Literal:
+								// Defer to the argument check only when the other
+								// arguments already bound every poly parameter this
+								// parameter uses; a literal that is the only
+								// determinant still infers from its elements.
+								used_brace := false
+								all_bound_brace := true
+								for pn_br, pi_br in tmpl.poly_names {
+									if type_expr_uses_poly(param.type_expr, []string{pn_br}) {
+										used_brace = true
+										if bounds[pi_br] == types.INVALID {
+											all_bound_brace = false
+										}
+									}
+								}
+								skip_infer_lit = used_brace && all_bound_brace
+							}
+						}
+					}
 					arg_is_lit_ternary := checked_args[arg_cursor].kind == .Ternary && checked_args[arg_cursor].right != nil && checked_args[arg_cursor].low != nil && is_const_int_expr(checked_args[arg_cursor].right) && is_const_int_expr(checked_args[arg_cursor].low)
 					if checked_args[arg_cursor].kind == .Int_Literal || checked_args[arg_cursor].kind == .Float_Literal || is_const_int_expr(checked_args[arg_cursor]) || is_const_float_expr(c, checked_args[arg_cursor]) || arg_is_lit_ternary {
 						// Only skip when this param's poly params are all

@@ -177,8 +177,14 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		te.struct_raw_union = n.tags & 1 != 0
 		te.struct_packed = n.tags & 2 != 0
 		declared_as := poly_param_names(l, n.a, true)
+		// A field may introduce its own poly parameter (`struct{x: $T, y: T}`)
+		// which the following fields can name: accumulate left to right.
+		intro_as := make([dynamic]string, 0, len(declared_as) + 4)
+		defer delete(intro_as)
+		for x in declared_as { append(&intro_as, x) }
 		for &fld in te.anon_fields {
-			parser.lower_fixup_bare_poly_te(fld.type_expr, declared_as[:])
+			parser.lower_fixup_bare_poly_te(fld.type_expr, intro_as[:])
+			parser.lower_collect_type_poly_names(fld.type_expr, &intro_as)
 		}
 
 	case .Union_Type:
@@ -191,6 +197,12 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			append_variant(l, variants, &vi, v)
 		}
 		te.anon_variants = variants[:vi]
+		declared_au := make([dynamic]string, 0, 4)
+		defer delete(declared_au)
+		for tv in te.anon_variants {
+			parser.lower_fixup_bare_poly_te(tv, declared_au[:])
+			parser.lower_collect_type_poly_names(tv, &declared_au)
+		}
 
 	case .Enum_Type:
 		te.kind = .Anonymous_Enum

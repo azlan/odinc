@@ -5797,6 +5797,25 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run anon_struct_poly_param 42 'package main
+sum :: proc(s: struct{x: $T, y: T}) -> T { return s.x + s.y }
+grid :: proc(s: struct{cell: $T, row: [3]T}) -> typeid { return T }
+main :: proc() -> int {
+	if sum(struct{x: int, y: int}{3, 4}) != 7 { return 1 }
+	if grid(struct{cell: u8, row: [3]u8}{1, {2, 3, 4}}) != u8 { return 2 }
+	return 42
+}'
+
+build_and_run brace_literal_from_poly_param 42 'package main
+f :: proc(a: ^[dynamic]$E, e: E) { append(a, e) }
+main :: proc() -> int {
+	a: [dynamic][3]int
+	f(&a, {1, 2, 3})
+	if len(a) != 1 { return 1 }
+	if a[0][0] != 1 || a[0][2] != 3 { return 2 }
+	return 42
+}'
+
 build_and_run fixed_cap_dynamic_of_union 42 'package main
 A0 :: [dynamic; 8]int
 A1 :: union { A0 }
