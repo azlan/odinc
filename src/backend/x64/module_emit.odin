@@ -8636,7 +8636,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		return
 	}
 	if (types.is_quaternion(tt, expr.type) || types.is_complex(tt, expr.type)) && (types.is_quaternion(tt, expr.left.type) || types.is_complex(tt, expr.left.type) || is_int_scalar_kind(src) || src == .F32 || src == .F64 || src == .F16) && expr.type != expr.left.type && (types.is_quaternion(tt, expr.type) || types.is_quaternion(tt, expr.left.type)) && !(types.is_quaternion(tt, expr.type) && types.is_quaternion(tt, expr.left.type) && types.kind_of(tt, types.elem_of(tt, expr.type)) != .F16 && types.kind_of(tt, types.elem_of(tt, expr.left.type)) != .F16) {
-		dst_elem_q := types.elem_of(tt, expr.type)
+		dst_elem_q := types.elem_of(tt, strip_distinct_mat(tt, expr.type))
 		dst_kind_q := types.kind_of(tt, dst_elem_q)
 		dst_csize := types.size_of(tt, dst_elem_q)
 		dst_is_quat_q := types.is_quaternion(tt, expr.type)
@@ -8647,7 +8647,7 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		src_csize_q := 0
 		src128_q := false
 		if src_is_quat_q || src_is_cplx_q {
-			src_elem_q = types.elem_of(tt, expr.left.type)
+			src_elem_q = types.elem_of(tt, strip_distinct_mat(tt, expr.left.type))
 			src_kind_q = types.kind_of(tt, src_elem_q)
 			src_csize_q = types.size_of(tt, src_elem_q)
 			src128_q = src_kind_q == .F64
@@ -8828,8 +8828,8 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		return
 	}
 	if types.is_quaternion(tt, expr.type) && types.is_quaternion(tt, expr.left.type) && expr.type != expr.left.type {
-		dst_elem_q := types.elem_of(tt, expr.type)
-		src_elem_q := types.elem_of(tt, expr.left.type)
+		dst_elem_q := types.elem_of(tt, strip_distinct_mat(tt, expr.type))
+		src_elem_q := types.elem_of(tt, strip_distinct_mat(tt, expr.left.type))
 		dst_comp_q := types.size_of(tt, dst_elem_q)
 		src_comp_q := types.size_of(tt, src_elem_q)
 		dst64_q := dst_comp_q == 8
@@ -13919,7 +13919,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 case .Complex_Construct:
 		{
 			tt := &p.m.program.types
-			comp_size := types.size_of(tt, types.elem_of(tt, expr.type))
+			comp_size := types.size_of(tt, types.elem_of(tt, strip_distinct_mat(tt, expr.type)))
 			total := types.size_of(tt, expr.type)
 			temp_off := alloc_temp(p, total)
 			emit_zero_bytes_at_rbp(p, -i32(temp_off), total)
@@ -18374,6 +18374,13 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 			sflags |= 1
 		}
 		put_field_u32(m, off, variant_id, "flags", sflags)
+		// `.equal` is set iff the struct is comparable but not simple
+		// (memcmp) comparable, matching the runtime Type_Info contract.
+		if comparable && !ti_simple_compare(tt, tid, 0) {
+			if foff_eq := ti_field_off(tt, variant_id, "equal"); foff_eq >= 0 {
+				ti_put_code_ptr(m, off + foff_eq, ensure_type_equal(m, tid))
+			}
+		}
 		if types.kind_of(tt, eff_tid) == .Soa {
 			soa_info_ti := types.info_of(tt, eff_tid)
 			put_field_u8(m, off, variant_id, "soa_kind", soa_info_ti.soa_kind)
@@ -18399,6 +18406,9 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		put_field_ptr(m, off, variant_id, "tag_type", ti_off_of(m, tag_tid, ti_struct))
 		put_field_u8(m, off, variant_id, "no_nil", 1 if udata.no_nil else 0)
 		put_field_u8(m, off, variant_id, "shared_nil", 1 if udata.shared_nil else 0)
+		if foff_eq := ti_field_off(tt, variant_id, "equal"); foff_eq >= 0 {
+			ti_put_code_ptr(m, off + foff_eq, ensure_type_equal(m, tid))
+		}
 	case .Procedure:
 		pd := types.proc_data(tt, tid)
 		params_off := ti_make_params_blob(m, ti_struct, pd.params[:])

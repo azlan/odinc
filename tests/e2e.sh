@@ -5670,6 +5670,32 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run distinct_quaternion_conversion 42 'package main
+Q :: distinct quaternion128
+main :: proc() -> int {
+	q: Q
+	q = 1
+	if q != Q(1) { return 1 }
+	r := Q(quaternion128(1))
+	if r != q { return 2 }
+	return 42
+}'
+
+build_and_run type_info_struct_equal_proc 42 'package main
+import "base:runtime"
+S :: struct { s: string, c: complex32 }
+main :: proc() -> int {
+	ti := runtime.type_info_base(type_info_of(^S)).variant.(^runtime.Type_Info_Pointer).elem
+	eq := runtime.type_info_base(ti).variant.(^runtime.Type_Info_Struct).equal
+	if eq == nil { return 1 }
+	a := S{"x", complex(f16(1), f16(2))}
+	b := a
+	if !eq(&a, &b) { return 2 }
+	b.c = complex(f16(1), f16(3))
+	if eq(&a, &b) { return 3 }
+	return 42
+}'
+
 build_and_run fixed_cap_dynamic_of_union 42 'package main
 A0 :: [dynamic; 8]int
 A1 :: union { A0 }
