@@ -36,16 +36,21 @@ convert_stmt_to_body :: proc(p: ^Parser, stmt: ^Node) -> ^Node {
 	if stmt == nil {
 		return nil
 	}
-	#partial switch stmt.kind {
-	case .Block_Stmt:
+	if stmt.kind == .Block_Stmt {
+		syntax_error(p, token_of_node(stmt), "Expected a normal statement rather than a block statement")
 		return stmt
-	case:
-		open := p.prev_token
-		close := p.curr_token
-		tmp := make([dynamic]^Node, 0, 1)
-		append(&tmp, stmt)
-		return ast_block_stmt(p, finish_list(p.out, &tmp), open, close)
 	}
+	if stmt.kind == .Empty_Stmt {
+		syntax_error(p, token_of_node(stmt), "Expected a non-empty statement")
+	}
+	// The wrapper block spans exactly the wrapped statement: using the
+	// parser's surrounding tokens here would make a multi-line body look
+	// like it starts on its last line (and break the same-line 'do' check).
+	open := token_of_node(stmt)
+	close := token_of_node(stmt)
+	tmp := make([dynamic]^Node, 0, 1)
+	append(&tmp, stmt)
+	return ast_block_stmt(p, finish_list(p.out, &tmp), open, close)
 }
 
 parse_body :: proc(p: ^Parser) -> ^Node {
