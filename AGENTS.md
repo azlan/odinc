@@ -79,6 +79,8 @@ arena allocation and slices over hash maps in hot paths, deterministic output.
 - SSA backend compiles the scalar subset behind `-backend:ssa` with 26/26 differential cases identical; M8.3 linear-scan regalloc is the default (`-ssa-regalloc:spill` keeps the all-spilled reference), 0/300 vregs spilled vs 300, and it beats the direct emitter at runtime on fib(30) (19 vs 26 ms) and a call-heavy loop (77 vs 90 ms). Next: mem2reg/SSA simplify passes (`docs/ssa_backend_status.md`).
 - Checker port deferred by decision: `docs/sema2_port_assessment.md` (~45-70 slices to parity).
 
+**Later objective (user, 2026-12-18):** support Odin's vendor libraries (`vendor:` packages - raylib already links once static archives are available; the rest use foreign imports, `#config`, per-OS/arch sections and bundled binaries). Do not start it now; it follows stdlib parity.
+
 **Next:** (1) bst margin under parser2 as default (+47% instructions vs production; packages parse and sema ast_reach are the remaining terms); (2) compress heap corruption; (3) M8.3 linear-scan regalloc; (4) persistent incremental state/export-data cache; keep `./tests/run.sh` and the self-host fixed point green.
 
 ## Layout
