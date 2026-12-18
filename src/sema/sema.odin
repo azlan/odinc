@@ -19307,6 +19307,12 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				}
 			}
 		}
+		if tk == .Bool && types.is_integer_kind(ak) && ast_is_untyped_int_const(c, e.left) {
+			// The oracle rejects an untyped integer constant as a bool source:
+			// there is no untyped representation at run time.
+			diag.add(c.diags, e.pos, "Cannot cast '%d' as '%s' from 'untyped integer'", i64(operand.int_value), type_name(&c.program.types, target))
+			return nil
+		}
 		if (ak == .Bool && (types.is_integer_kind(tk) || tk == .Bool)) || (tk == .Bool && types.is_integer_kind(ak)) {
 			out := new_expr(c)
 			out.kind = .Conversion
@@ -27122,6 +27128,12 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 					if coerce_expr(c, arg, target_type) {
 						return arg
 					}
+				}
+				if target_kind_str == .Bool && types.is_integer_kind(arg_kind) && ast_is_untyped_int_const(c, e.args[0]) {
+					// The oracle rejects an untyped integer constant as a bool
+					// source: there is no untyped representation at run time.
+					diag.add(c.diags, e.pos, "Cannot cast '%d' as '%s' from 'untyped integer'", i64(arg.int_value), type_name(&c.program.types, target_type))
+					return nil
 				}
 				out := new_expr(c)
 				out.kind = .Conversion
