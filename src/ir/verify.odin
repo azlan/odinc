@@ -567,7 +567,7 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		if types.kind_of(tt, pt) != .Pointer {
 			verr(errs, "%s: operand %%%d is not a pointer (type %d)", ctx, u32(args[0]), pt)
 		} else if types.elem_of(tt, pt) != inst.type {
-			verr(errs, "%s: result type %d is not the pointee of %%%d (%d)", ctx, inst.type, u32(args[0]), types.elem_of(tt, pt))
+			verr(errs, "%s: result type %s is not the pointee of %%%d (%s)", ctx, types.name_of(tt, inst.type), u32(args[0]), types.name_of(tt, types.elem_of(tt, pt)))
 		}
 	case .Store:
 		if !need_args(errs, ctx, len(args), 2) { return }
@@ -610,7 +610,7 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 			}
 			for a, i in args {
 				if !mem_type_match(tt, arg_type(fn, a), fn.return_types[i]) {
-					verr(errs, "%s: returned value %%%d has type %d, expected %d", ctx, u32(a), arg_type(fn, a), fn.return_types[i])
+					verr(errs, "%s: returned value %%%d has type %s, expected %s", ctx, u32(a), types.name_of(tt, arg_type(fn, a)), types.name_of(tt, fn.return_types[i]))
 				}
 			}
 		}

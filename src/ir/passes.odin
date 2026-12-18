@@ -54,6 +54,9 @@ verify_ok :: proc(fn: ^Function, tt: ^types.Table, tag: string) -> bool {
 		for e in errs {
 			fmt.eprintfln("  %s", e)
 		}
+		text := dump_function(fn, tt)
+		defer delete(text)
+		fmt.eprintf("%s", text)
 	}
 	for e in errs {
 		delete(e)

@@ -411,11 +411,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 					l.terminated = true
 				case .Mem:
 					// A small aggregate return (no hidden buffer): zeroed temp.
-					size := max(types.size_of(tt, rt), 1)
-					sz := (size + 7) &~ 7
-					buf := alloca_raw(&l.b, sz, max(types.align_of(tt, rt), 8))
-					mem_zero(&l.b, buf, i64(sz))
-					ret(&l.b, buf)
+					ret(&l.b, zero_mem_value(&l, rt))
 					l.terminated = true
 				case:
 					return false, fmt.aprintf("procedure falls off the end")
@@ -445,8 +441,14 @@ slot_value :: proc(l: ^Lowerer, buf: Value_ID, off: int, ty: types.ID) -> Value_
 
 @(private)
 zero_value :: proc(l: ^Lowerer, type_id: types.ID) -> Value_ID {
-	if value_class(l.tt, type_id) == .Float {
+	cls := value_class(l.tt, type_id)
+	if cls == .Float {
 		return const_float(&l.b, type_id, 0)
+	}
+	if cls == .Pair_Int || cls == .Pair_Float {
+		// A pair zero is two zero words (a Const_Int is one word only).
+		lo := cls == .Pair_Float ? const_float(&l.b, types.F64, 0) : const_int(&l.b, types.U64, 0)
+		return make_pair(&l.b, type_id, lo, lo)
 	}
 	return const_int(&l.b, type_id, 0)
 }
@@ -1770,15 +1772,7 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		case .Mem:
 			// nil aggregate (e.g. a union compared with nil): a zeroed temp
 			// object, whose address is the value.
-			size := types.size_of(l.tt, e.type)
-			if size <= 0 {
-				size = 1
-			}
-			sz := (size + 7) &~ 7
-			al := types.align_of(l.tt, e.type)
-			buf := alloca_raw(&l.b, sz, max(al, 8))
-			mem_zero(&l.b, buf, i64(sz))
-			return buf
+			return zero_mem_value(l, e.type)
 		}
 		lower_fail(l, "nil of unsupported type")
 		return INVALID_VALUE
@@ -1792,7 +1786,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			// Aggregate: the value is its address.
 			return addr
 		}
-		return load(&l.b, addr, e.type)
+		// Sema may retype an expression in place (e.g. ^T used as rawptr): load
+		// the local's declared type and reinterpret, so the IR load's type is
+		// the alloca's pointee.
+		local_ty := l.pd.locals[e.local].type
+		v := load(&l.b, addr, local_ty)
+		if e.type != local_ty {
+			v = convert(&l.b, .Bitcast, e.type, v)
+		}
+		return v
 
 	case .Global:
 		if e.global < 0 || e.global >= len(l.program.globals) {
@@ -1833,6 +1835,19 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		y := lower_expr(l, e.right)
 		if l.failed {
 			return INVALID_VALUE
+		}
+		// Aggregate operands: only the content-equality path of lower_binary
+		// understands them. Everything else (element-wise array arithmetic,
+		// matrix/simd ops, hashing) has no IR form and must fall back to the
+		// direct emitter instead of being lowered as scalar operations on
+		// addresses.
+		if value_class(l.tt, e.left.type) == .Mem || value_class(l.tt, e.right.type) == .Mem {
+			is_eq := e.binary_op == .Eq || e.binary_op == .Ne
+			ek := types.kind_of(l.tt, resolve_distinct_type(l.tt, e.left.type))
+			if !is_eq || (ek != .Struct && ek != .Array && ek != .Union) {
+				lower_failf(l, "aggregate binary operation (%s)", types.name_of(l.tt, e.left.type))
+				return INVALID_VALUE
+			}
 		}
 		// Signedness/kind come from the operands: comparison results are bool.
 		return lower_binary(l, e.binary_op, e.left.type, e.type, x, y)
@@ -1996,7 +2011,7 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			if dc == sc {
 				if dc == .Pair_Int {
 					// Same words, retyped (returns check the IR value type).
-					return unary(&l.b, .Copy, e.type, x)
+					return convert(&l.b, .Bitcast, e.type, x)
 				}
 				if dc == .Pair_Float {
 					// Same register representation: the bits are already right.
@@ -2382,6 +2397,85 @@ lower_bit_set_index :: proc(l: ^Lowerer, elem_expr: ^checked.Expr, set_ty: types
 	return idx
 }
 
+// bit_set_word reads a one-word bit set as an unsigned 64-bit integer: a
+// bitcast to its storage width (selection emits a move plus a normalize)
+// followed by a zero-extension.
+@(private)
+bit_set_word :: proc(l: ^Lowerer, v: Value_ID, size: int) -> Value_ID {
+	storage := bit_set_storage_type(size)
+	w := v
+	if fn_operand_type(l, v) != storage {
+		w = convert(&l.b, .Bitcast, storage, v)
+	}
+	if storage != types.U64 {
+		w = convert_value(l, w, storage, types.U64)
+	}
+	return w
+}
+
+// bit_set_words splits a bit set into u64 words (the high word is INVALID for
+// one-word sets).
+@(private)
+bit_set_words :: proc(l: ^Lowerer, v: Value_ID, ty: types.ID) -> (lo, hi: Value_ID, pair: bool) {
+	if value_class(l.tt, ty) == .Pair_Int {
+		return pair_lo(&l.b, types.U64, v), pair_hi(&l.b, types.U64, v), true
+	}
+	size := types.size_of(l.tt, resolve_distinct_type(l.tt, ty))
+	return bit_set_word(l, v, size), INVALID_VALUE, false
+}
+
+// bit_set_eq compares two bit sets word by word (bit equality, not the
+// numeric comparison of the backing words).
+@(private)
+bit_set_eq :: proc(l: ^Lowerer, x, y: Value_ID, ty: types.ID) -> Value_ID {
+	xl, xh, pair := bit_set_words(l, x, ty)
+	yl, yh, _ := bit_set_words(l, y, ty)
+	eq := icmp(&l.b, .Eq, types.BOOL, xl, yl)
+	if pair {
+		eqh := icmp(&l.b, .Eq, types.BOOL, xh, yh)
+		eq = binary(&l.b, .And, types.BOOL, eq, eqh)
+	}
+	return eq
+}
+
+// bit_set_subset computes `x subset of y` ((x & ~y) == 0) word by word.
+@(private)
+bit_set_subset :: proc(l: ^Lowerer, x, y: Value_ID, ty: types.ID) -> Value_ID {
+	xl, xh, pair := bit_set_words(l, x, ty)
+	yl, yh, _ := bit_set_words(l, y, ty)
+	d := binary(&l.b, .And, types.U64, xl, unary(&l.b, .Not, types.U64, yl))
+	if pair {
+		dh := binary(&l.b, .And, types.U64, xh, unary(&l.b, .Not, types.U64, yh))
+		d = binary(&l.b, .Or, types.U64, d, dh)
+	}
+	return icmp(&l.b, .Eq, types.BOOL, d, const_int(&l.b, types.U64, 0))
+}
+
+// lower_bit_set_cmp lowers the comparison operators of bit sets: equality is
+// bit equality and the orderings are subset/superset (Odin's semantics), never
+// the numeric order of the backing words.
+@(private)
+lower_bit_set_cmp :: proc(l: ^Lowerer, op: checked.Binary_Op, ty: types.ID, x, y: Value_ID) -> Value_ID {
+	if op == .Eq || op == .Ne {
+		return invert_bool_if(l, bit_set_eq(l, x, y, ty), op == .Ne)
+	}
+	sub := bit_set_subset(l, x, y, ty)
+	#partial switch op {
+	case .Le:
+		return sub
+	case .Ge:
+		return bit_set_subset(l, y, x, ty)
+	case .Lt:
+		neq := invert_bool_if(l, bit_set_eq(l, x, y, ty), true)
+		return binary(&l.b, .And, types.BOOL, sub, neq)
+	case .Gt:
+		sup := bit_set_subset(l, y, x, ty)
+		neq := invert_bool_if(l, bit_set_eq(l, x, y, ty), true)
+		return binary(&l.b, .And, types.BOOL, sup, neq)
+	}
+	return sub
+}
+
 // lower_bit_set_in lowers `elem in set` for bit sets. The 128-bit form picks
 // the high word when the index is >= 64 (the direct emitter's branch) and both
 // forms mask the shift count to 63 like the x86 shift does.
@@ -2405,21 +2499,7 @@ lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		word = select_value(&l.b, types.U64, is_hi, hi, lo)
 		idx = binary(&l.b, .And, types.U64, idx, const_int(&l.b, types.U64, 63))
 	} else if size <= 8 {
-		// A small set is an integer word: reinterpret it (selection emits a
-		// move plus a normalize to the storage width) and widen to u64 so the
-		// shift/mask operands all share the result type.
-		storage := bit_set_storage_type(size)
-		w := set
-		if fn_operand_type(l, set) != storage {
-			w = convert(&l.b, .Bitcast, storage, set)
-		}
-		if storage != types.U64 {
-			w = convert_value(l, w, storage, types.U64)
-			if l.failed {
-				return INVALID_VALUE
-			}
-		}
-		word = w
+		word = bit_set_word(l, set, size)
 	} else {
 		lower_failf(l, "membership test of %d-byte bit set", size)
 		return INVALID_VALUE
@@ -2809,6 +2889,12 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		// not pair arithmetic on {data, len}.
 		lower_fail(l, "string concatenation")
 		return INVALID_VALUE
+	}
+	if k == .Bit_Set {
+		#partial switch op {
+		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+			return lower_bit_set_cmp(l, op, operand_type, x, y)
+		}
 	}
 	if is_float_scalar(k) {
 		#partial switch op {
@@ -3597,6 +3683,12 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_failf(l, "foreign call to '%s'", callee.name)
 		return INVALID_VALUE
 	}
+	if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
+		// Compiler builtins are expanded inline at the call site by the direct
+		// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
+		lower_failf(l, "call to builtin '%s'", callee.name)
+		return INVALID_VALUE
+	}
 	if len(callee.returns) > 1 {
 		lower_failf(l, "call to '%s' with multiple results", callee.name)
 		return INVALID_VALUE
@@ -3715,6 +3807,12 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	callee := &l.program.procs[e.callee]
 	if callee.is_foreign {
 		lower_failf(l, "foreign call to '%s'", callee.name)
+		return INVALID_VALUE
+	}
+	if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
+		// Compiler builtins are expanded inline at the call site by the direct
+		// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
+		lower_failf(l, "call to builtin '%s'", callee.name)
 		return INVALID_VALUE
 	}
 	if len(callee.returns) < 2 {
@@ -4184,7 +4282,12 @@ lower_union_construct :: proc(l: ^Lowerer, union_ty, src_ty: types.ID, x: Value_
 	}
 	sz := (size + 7) &~ 7
 	al := max(udata.align, 8)
-	buf := alloca_raw(&l.b, sz, al)
+	buf := append_inst(&l.b, Inst{
+		kind = .Alloca,
+		type = types.add_pointer(l.tt, union_ty),
+		size = i64(sz),
+		align = i64(al),
+	})
 	mem_zero(&l.b, buf, i64(sz))
 	src_base := resolve_distinct_type(l.tt, src_ty)
 	nil_cond := INVALID_VALUE
@@ -4240,7 +4343,12 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		udata := types.union_data(l.tt, base)
 		size := max(udata.size, 1)
 		sz := (size + 7) &~ 7
-		buf := alloca_raw(&l.b, sz, max(udata.align, 8))
+		buf := append_inst(&l.b, Inst{
+			kind = .Alloca,
+			type = types.add_pointer(l.tt, e.type),
+			size = i64(sz),
+			align = i64(max(udata.align, 8)),
+		})
 		mem_zero(&l.b, buf, i64(sz))
 		return buf
 	}
@@ -4287,7 +4395,7 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if sc == .Pair_Int && dc == .Pair_Int {
 		// Same machine representation ({data, len}): retype the words so the
 		// IR value carries the target type (returns check it).
-		return unary(&l.b, .Copy, dst, x)
+		return convert(&l.b, .Bitcast, dst, x)
 	}
 	sk := types.kind_of(l.tt, src)
 	dk := types.kind_of(l.tt, dst)
@@ -4318,11 +4426,17 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return convert(&l.b, .UIToFP, dst, x)
 	}
 	if is_int_rep(l.tt, src) && is_int_rep(l.tt, dst) {
-		if dsz < ssz {
-			return convert(&l.b, .Trunc, dst, x)
+		if types.is_integer(l.tt, src) && types.is_integer(l.tt, dst) {
+			if dsz < ssz {
+				return convert(&l.b, .Trunc, dst, x)
+			}
+			op: u8 = types.is_signed_integer(l.tt, src) ? 1 : 0
+			return convert(&l.b, .Ext, dst, x, op)
 		}
-		op: u8 = types.is_signed_integer(l.tt, src) ? 1 : 0
-		return convert(&l.b, .Ext, dst, x, op)
+		if dsz == ssz {
+			// Pointer/enum/typeid reinterprets are plain word moves.
+			return convert(&l.b, .Bitcast, dst, x)
+		}
 	}
 	lower_failf(l, "unsupported conversion (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
 	return INVALID_VALUE
