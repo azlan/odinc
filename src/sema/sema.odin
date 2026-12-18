@@ -31848,18 +31848,24 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 			len_progress = false
 			for &cd in file.consts {
+				if _, exists := program.types.array_len_consts[cd.name]; exists {
+					continue
+				}
+				v, vok := eval_array_len_expr2(&program.types, cd.expr, &program.types.array_len_consts)
+				if !vok {
+					continue
+				}
+				// Only the active when branch may claim the name: an inactive
+				// branch's value would shadow the active one. Checked last
+				// because evaluating the condition is the costly part.
 				if !const_decl_branch_active(&when_env, cd) {
 					continue
 				}
-				if _, exists := program.types.array_len_consts[cd.name]; !exists {
-					if v, vok := eval_array_len_expr2(&program.types, cd.expr, &program.types.array_len_consts); vok {
-						program.types.array_len_consts[cd.name] = v
-						if suffix, suffix_ok := const_lookup_suffix(cd.name); suffix_ok {
-							program.types.array_len_consts[suffix] = v
-						}
-						len_progress = true
-					}
+				program.types.array_len_consts[cd.name] = v
+				if suffix, suffix_ok := const_lookup_suffix(cd.name); suffix_ok {
+					program.types.array_len_consts[suffix] = v
 				}
+				len_progress = true
 			}
 		}
 	}
@@ -31992,16 +31998,19 @@ types.add_alias(&program.types, cd.name, tid)
 	// (size_of(Field) array lengths need populated struct layouts).
 	{
 		for &cd3 in file.consts {
+			if _, exists3 := program.types.array_len_consts[cd3.name]; exists3 {
+				continue
+			}
+			v3, vok3 := eval_array_len_expr2(&program.types, cd3.expr, &program.types.array_len_consts)
+			if !vok3 {
+				continue
+			}
 			if !const_decl_branch_active(&when_env, cd3) {
 				continue
 			}
-			if _, exists3 := program.types.array_len_consts[cd3.name]; !exists3 {
-				if v3, vok3 := eval_array_len_expr2(&program.types, cd3.expr, &program.types.array_len_consts); vok3 {
-					program.types.array_len_consts[cd3.name] = v3
-					if suffix3, suffix_ok3 := const_lookup_suffix(cd3.name); suffix_ok3 {
-						program.types.array_len_consts[suffix3] = v3
-					}
-				}
+			program.types.array_len_consts[cd3.name] = v3
+			if suffix3, suffix_ok3 := const_lookup_suffix(cd3.name); suffix_ok3 {
+				program.types.array_len_consts[suffix3] = v3
 			}
 		}
 		pending2 := true
