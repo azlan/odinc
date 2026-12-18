@@ -289,6 +289,8 @@ h :: proc(arr: []int) {
 	}
 	for i := 0; i < 3; i += 1 do arr[i] = i
 	if len(arr) > 0 do arr[0] = 1
+	for do if len(arr) > 2 do break
+	else do break
 }
 `,
 		// S2: struct tags (including a multi-line raw string tag).
@@ -382,6 +384,8 @@ test_rejects_like_current_parser :: proc(t: ^testing.T) {
 		{"define_no_value", "package main\n\n#define\n"},
 		{"include", "package main\n\n#include \"foo\"\n"},
 		{"do_body_on_next_line", "package main\n\nmain :: proc() {\n\tif true do\n\t\tx := 1\n}\n"},
+		{"do_block_body", "package main\n\nmain :: proc() {\n\tif true do { }\n}\n"},
+		{"do_empty_body", "package main\n\nmain :: proc() {\n\tif true do ;\n}\n"},
 		{"using_import", "package main\n\nmain :: proc() {\n\tusing import \"core:fmt\"\n}\n"},
 		{"partial_on_non_switch", "package main\n\nmain :: proc() {\n\t#partial for {\n\t}\n}\n"},
 		{"reverse_on_non_range", "package main\n\nmain :: proc() {\n\t#reverse for x := 0; x < 2; x += 1 {\n\t}\n}\n"},
