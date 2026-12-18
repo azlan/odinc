@@ -1538,13 +1538,9 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 		if pkg_index_of_proc(m.program.procs[i].name) != index {
 			continue
 		}
-		rr := capture.proc_ranges[i]
-		if !pkg_proc_cacheable(c, m, i, rr) {
-			if c.debug {
-				fmt.eprintfln("pkg emit: not storing %q (text %d..%d)", m.program.procs[i].name, rr.start, rr.end)
-			}
-			continue
-		}
+		// Identity first: a record already stored for this procedure cannot
+		// change, so skip it before the (not cheap) cacheability walk, which
+		// builds canonical type keys and walks the helper offset maps.
 		identity, is_inst := pkg_record_identity(m, i)
 		if old != nil {
 			if is_inst {
@@ -1556,6 +1552,13 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 					continue
 				}
 			}
+		}
+		rr := capture.proc_ranges[i]
+		if !pkg_proc_cacheable(c, m, i, rr) {
+			if c.debug {
+				fmt.eprintfln("pkg emit: not storing %q (text %d..%d)", m.program.procs[i].name, rr.start, rr.end)
+			}
+			continue
 		}
 		if c.debug {
 			fmt.eprintfln("pkg emit: storing %q (%d bytes, inst %v)", m.program.procs[i].name, rr.end - rr.start, is_inst)
