@@ -4273,6 +4273,30 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Regression: the generic body is checked once per instantiation over the same
+# ast nodes, so checking `{}` against a struct V must not rewrite the shared
+# node into a struct literal - later instantiations of the same proc (int,
+# string, array) still have to see a zero-value brace literal.
+build_and_run generic_brace_zero_across_instantiations 42 'package main
+T :: struct($V: typeid) { v: V }
+S :: struct { x: int }
+get :: proc(t: ^T($V)) -> (V, bool) {
+	return {}, false
+}
+main :: proc() -> int {
+	ts: T(S)
+	if _, ok := get(&ts); ok { return 1 }
+	ta: T([2]int)
+	if _, ok := get(&ta); ok { return 2 }
+	ti: T(int)
+	vi, oki := get(&ti)
+	if vi != 0 || oki { return 3 }
+	tstr: T(string)
+	vs, oks := get(&tstr)
+	if vs != "" || oks { return 4 }
+	return 42
+}'
+
 PKG_GENERIC_STRUCT="$TMP/pkg_generic_struct"
 mkdir -p "$PKG_GENERIC_STRUCT/stack"
 cat > "$PKG_GENERIC_STRUCT/stack/stack.odin" <<'EOF'

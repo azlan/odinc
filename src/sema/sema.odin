@@ -20950,10 +20950,10 @@ diag.add(c.diags, e.pos, "slicing requires an array, string, or slice, got %s", 
 		// not bit sets (e.g. [][]u8{...} elements).
 		if expected_bs_sl == types.INVALID && len(e.args) > 0 && c.expected_type != types.INVALID {
 			ek_sl := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type))
-			if ek_sl == .Slice || ek_sl == .Array || ek_sl == .Simd || ek_sl == .Matrix || ek_sl == .Dynamic || ek_sl == .Soa || ek_sl == .Struct {
+			if ek_sl == .Slice || ek_sl == .Array || ek_sl == .Simd || ek_sl == .Matrix || ek_sl == .Dynamic || ek_sl == .Soa || ek_sl == .Struct || c.expected_type == types.ANY {
 				copy_sl2 := new(ast.Expr)
 				copy_sl2^ = e^
-				copy_sl2.kind = .Struct_Literal if ek_sl == .Struct else .Array_Literal
+				copy_sl2.kind = .Struct_Literal if ek_sl == .Struct || c.expected_type == types.ANY else .Array_Literal
 				saved_exp_sl2 := c.expected_type
 				out_sl2 := check_expr_impl(c, copy_sl2, allow_i64_min_magnitude, allow_multi)
 				c.expected_type = saved_exp_sl2
@@ -28049,16 +28049,19 @@ convert_brace_literal :: proc(c: ^Checker, e: ^ast.Expr, target: types.ID) {
 		return
 	}
 	tk := types.kind_of(&c.program.types, target)
+	// Never rewrite the literal's kind in place: generic bodies are checked
+	// once per instantiation over the SAME ast nodes, so a kind chosen for one
+	// instantiation (e.g. `{}` as a struct for V = Some_Struct) would leak into
+	// the next one (e.g. V = string) and make it unresolvable. The Set_Literal
+	// path of check_expr already converts non-empty literals on a copy, and
+	// handles the empty `{}` from the expected type alone.
 	if e.kind == .Set_Literal && (tk == .Array || tk == .Slice || tk == .Matrix || tk == .Dynamic || tk == .Soa) {
-		e.kind = .Array_Literal
 		c.expected_type = target
 	}
 	if e.kind == .Set_Literal && tk == .Struct {
-		e.kind = .Struct_Literal
 		c.expected_type = target
 	}
 	if e.kind == .Set_Literal && target == types.ANY {
-		e.kind = .Struct_Literal
 		c.expected_type = target
 	}
 	if e.kind == .Struct_Literal && tk == .Struct {
