@@ -1335,6 +1335,12 @@ parse_call_expr :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 	return call
 }
 
+// parse_call_suffix handles the `(` postfix of parse_atom_expr.
+parse_call_suffix :: proc(p: ^Parser, operand: ^Node) -> ^Node {
+	parse_check_or_return(p, operand, "call expression")
+	return parse_call_expr(p, operand)
+}
+
 // parse_selector_suffix handles the `.` postfix of parse_atom_expr: field
 // selectors, type assertions `.(T)` and `.?(T)`.
 parse_selector_suffix :: proc(p: ^Parser, operand: ^Node) -> ^Node {
@@ -1360,6 +1366,17 @@ parse_selector_suffix :: proc(p: ^Parser, operand: ^Node) -> ^Node {
 		advance_token(p)
 		return ast_bad_expr(p, token^, p.curr_token)
 	}
+}
+
+// parse_or_branch_suffix handles the `or_break`/`or_continue` postfix of
+// parse_atom_expr.
+parse_or_branch_suffix :: proc(p: ^Parser, operand: ^Node) -> ^Node {
+	token := &p.tokens[advance_token(p)]
+	label: ^Node
+	if p.curr_token.kind == .Token_Ident {
+		label = parse_ident(p)
+	}
+	return ast_or_branch_expr(p, operand, token, label)
 }
 
 // parse_arrow_suffix handles the `->` postfix of parse_atom_expr.
@@ -1460,8 +1477,7 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 
 		#partial switch p.curr_token.kind {
 		case .Token_OpenParen:
-			parse_check_or_return(p, operand, "call expression")
-			operand = parse_call_expr(p, operand)
+			operand = parse_call_suffix(p, operand)
 
 		case .Token_Period:
 			operand = parse_selector_suffix(p, operand)
@@ -1486,12 +1502,7 @@ parse_atom_expr :: proc(p: ^Parser, operand_in: ^Node, lhs_in: bool) -> ^Node {
 			operand = ast_or_return_expr(p, operand, or_tok)
 
 		case .Token_or_break, .Token_or_continue:
-			token := &p.tokens[advance_token(p)]
-			label: ^Node
-			if p.curr_token.kind == .Token_Ident {
-				label = parse_ident(p)
-			}
-			operand = ast_or_branch_expr(p, operand, token, label)
+			operand = parse_or_branch_suffix(p, operand)
 
 		case .Token_OpenBrace:
 			if !lhs && is_literal_type(operand) && (p.expr_level >= 0 || (p.allow_unambiguous_literal && is_unambiguous_literal_type(operand))) {
