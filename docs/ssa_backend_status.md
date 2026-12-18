@@ -1,9 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.32 complete (the type-table inflation needs the compiler-scale
-input - small inputs produce identical tables - and a capped-type-info build
-confirms the compiler can run at 2 GB; the 14 GB peak is not bisectable yet
-because the skip list cannot cover the whole emitted set). Opt-in via
+Status: M8.33 complete (the 14 GB type-info peak is not caused by SSA-emitted
+procedure code: a build with the whole current emit list skipped still peaks
+at ~14 GB while the pure direct build is 0.96 GB, so it is SSA-plan state
+interacting with the type-info emission; root cause still open). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +554,42 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.33 evidence
+
+A fresh skip list was generated from the current build (the `ssa emit` lines
+are printed before the OOM, so the list is complete: 1040 SSA procedures
+under the narrow rule). The bisect's baseline assertion failed because
+skipping *all* of them does not bring the build back to the direct footprint:
+
+- all 1040 skipped: **13.99 GB peak RSS, exit 0** (the build completes, barely);
+- pure direct build: **0.96 GB**;
+- nothing skipped: OOM-killed at 14 GB.
+
+So the memory is not consumed by the SSA-emitted procedure code - with every
+one of them skipped the build still peaks at 14 GB. The remaining difference
+to a plain direct build is the SSA plan state (the lowering cache: ~2.4 GB
+measured during the plan) plus whatever `finish_module`'s type-info emission
+does on top of it. The type-info emission was measured earlier growing from
+1.9 GB to 13.5 GB, with a healthy memo and the data buffer still ~1.6 MB, so
+the allocation that explodes is neither a blob nor a params array.
+
+That also means the 14 GB is not (only) a symptom of the miscompile: an
+SSA-plan-state interaction in the type-info path accounts for it. It is not
+fixed here.
+
+**State kept**: the narrow call-graph rule and M8.31's memo guard.
+
+Evidence:
+
+- **Memory**: 14 GB OOM with everything emitted; 13.99 GB with everything
+  skipped; 0.96 GB direct; plan phase ~2.4 GB.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
+- **Suites**: full default suite: e2e 729 passed, 1 failed - the load-flaky
+  bst timing gate (218 ms under load); fuzz 300/0; `src/ir` 32/32 with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
 
 ### M8.32 evidence
 
