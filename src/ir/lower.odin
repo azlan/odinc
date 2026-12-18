@@ -1186,7 +1186,14 @@ lower_for :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 
 	pop(&l.loops)
 	switch_block(&l.b, exit)
-	l.terminated = false
+	if len(l.fn.blocks[int(exit)].preds) == 0 {
+		// No edge reaches the loop exit (an infinite loop, or every path
+		// breaks/returns elsewhere): the block is dead.
+		unreachable(&l.b)
+		l.terminated = true
+	} else {
+		l.terminated = false
+	}
 }
 
 // lower_switch lowers a switch as a chain of compare-and-branch blocks to the
@@ -1207,7 +1214,10 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	is_type_switch := stmt.is_type_switch
 	if !is_type_switch {
 		for c in stmt.cases {
-			if c.bound_local >= 0 && c.bound_ref {
+			// The inliner leaves bound_local at its zero value for cases
+			// without a binding (it should be -1); an invalid bound type is
+			// no binding at all.
+			if c.bound_local >= 0 && c.bound_type != types.INVALID && c.bound_ref {
 				lower_fail(l, "switch with reference binding")
 				return
 			}
@@ -1335,7 +1345,7 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		truncate_defers(l, switch_mark)
 		case_mark := len(l.defers)
 		l.fallthrough_bb = ci + 1 < len(stmt.cases) ? body_bbs[ci + 1] : exit_bb
-		if c.bound_local >= 0 {
+		if c.bound_local >= 0 && (c.bound_type != types.INVALID || is_type_switch) {
 			if is_type_switch {
 				lower_type_switch_bind(l, c, tt_tag)
 				if l.failed {
@@ -4128,6 +4138,17 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if types.kind_of(l.tt, dst) == .Union {
 		return lower_union_construct(l, dst, src, x)
 	}
+	// Array-to-slice conversion (`[]T{a, b}` and `arr[:]` in conversion form):
+	// the array's address plus its static length.
+	if types.kind_of(l.tt, src) == .Array && types.kind_of(l.tt, dst) == .Slice &&
+	   types.elem_of(l.tt, src) == types.elem_of(l.tt, dst) {
+		if value_class(l.tt, src) != .Mem {
+			lower_fail(l, "array-to-slice conversion from a non-address value")
+			return INVALID_VALUE
+		}
+		n := types.info_of(l.tt, src).array_len
+		return make_pair(&l.b, dst, x, const_int(&l.b, types.INT, u64(n)))
+	}
 	sc := value_class(l.tt, src)
 	dc := value_class(l.tt, dst)
 	if sc == .Pair_Int && dc == .Int {
@@ -4185,6 +4206,6 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		op: u8 = types.is_signed_integer(l.tt, src) ? 1 : 0
 		return convert(&l.b, .Ext, dst, x, op)
 	}
-	lower_fail(l, "unsupported conversion")
+	lower_failf(l, "unsupported conversion (%s -> %s)", types.name_of(l.tt, src), types.name_of(l.tt, dst))
 	return INVALID_VALUE
 }

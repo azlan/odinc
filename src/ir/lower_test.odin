@@ -2025,6 +2025,26 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Array-to-slice conversions: brace slice literals and a[:].
+		"array_to_slice",
+		`package main
+sum :: #force_no_inline proc(s: []int) -> int {
+	n := 0
+	for v in s { n += v }
+	return n + len(s)
+}
+empty :: #force_no_inline proc(s: []int) -> int {
+	return len(s)
+}
+main :: proc() -> int {
+	if sum([]int{5, 6, 7}) != 21 { return 1 }
+	a := [2]int{1, 2}
+	if sum(a[:]) != 5 { return 2 }
+	if empty([]int{}) != 0 { return 3 }
+	return 0
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {
