@@ -8,31 +8,37 @@
 // a later build can splice the bytes back into the module instead of running
 // the emitter for those procedures.
 //
-// Key: H(interface_key(package), "odinc-pkgobj-v1", backend flags) combined
-// with a program-shape fingerprint (procedure names in order, global
-// names/types in order, type table fingerprint, freestanding/backend). The
-// shape fingerprint is the soundness gate of this first slice: a cached
-// procedure embeds program-wide indices (callee procedure indices, type IDs,
-// global data offsets), so it may only be replayed into a program with the
-// same shape. Cross-program reuse needs those references to be relocated
-// symbolically (by proc name, type key, global name); that is documented as
-// remaining work.
+// Cross-shape reuse (format v2): a record carries no program-wide raw index or
+// offset. Every reference that embeds one is stored symbolically and resolved
+// against the program being emitted:
 //
-// Per procedure the record is self-contained and is only stored when the
-// emitter's output for it depends on nothing but the checked body and that
-// shape:
-//   - no shared hash/equality/map helper code was emitted inside it,
-//   - no .text-relative relocation target,
-//   - every .rodata reference points into the procedure's own rodata span,
-//   - every .data reference points at a global or the procedure's own span.
-// Replay re-bases all text-relative offsets by the text delta, so the package
-// may move when the main package's code changes. .rodata/.data spans are only
-// replayed when the section length at that point is unchanged, which keeps
-// every stored addend valid.
+//   call / proc-value fixups   callee procedure *name*
+//   type-info fixups           canonical type key (types.type_key)
+//   .data relocations          global name, or offset inside the procedure's
+//                              own .data contribution, or verbatim addend
+//                              (symbol references and addends patched after
+//                              emission)
+//   .rodata relocations        offset inside the procedure's own contribution
+//   text offsets               re-based by the text delta
+//
+// so an entry can be reused by any program that imports the package at the
+// same flattened index with the same dependency keys - the key already binds
+// the package index, content and dependency interfaces.
+//
+// A procedure is only stored when its output depends on nothing but its
+// checked body and that package identity:
+//   - no shared hash/equality/map helper code was emitted inside it (those
+//     helpers are lazily emitted into the text and shared between procedures),
+//   - no .text/.bss relocation target,
+//   - no call to a generic specialization: a specialization's serial suffix is
+//     assigned in global instantiation order, so the same name can mean
+//     different bounds in another program; specializations are not cached
+//     either (their code depends on bounds chosen by the instantiating
+//     package, which are not part of the package key).
+// Any miss, unresolved symbol or read error falls back to the normal emitter.
 //
 // The cache is off by default (ODINC_PKG_EMIT_CACHE=1), direct backend only,
-// dynamic (non-freestanding) output only. Any miss, mismatch or read error
-// falls back to the normal emitter.
+// dynamic (non-freestanding) output only.
 
 package x64
 
@@ -53,37 +59,68 @@ Pkg_Key :: struct {
 PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 
 @(private)
-PKG_EMIT_VERSION :: u16(1)
+PKG_EMIT_VERSION :: u16(2)
+
+// Relocation reference classes (see the file comment).
+@(private)
+PKG_REL_RAW :: u8(0)
+@(private)
+PKG_REL_OWN_DATA :: u8(1)
+@(private)
+PKG_REL_GLOBAL :: u8(2)
+@(private)
+PKG_REL_OWN_RODATA :: u8(3)
+
+// Pkg_Call is a call/proc-value fixup whose target is stored by name.
+Pkg_Call :: struct {
+	disp_offset: int,
+	callee:      string,
+}
+
+// Pkg_Reloc is one relocation plus how to recompute its addend.
+Pkg_Reloc :: struct {
+	rel:    elf.Relocation,
+	class:  u8,
+	off:    i64, // own-section contribution offset (OWN_*)
+	global: string, // global name (GLOBAL)
+	addend: i64, // verbatim addend (RAW)
+}
+
+// Pkg_Ti is a type-info fixup whose type is stored by canonical key.
+Pkg_Ti :: struct {
+	reloc_index: int,
+	key:         string,
+}
 
 // Pkg_Proc_Record is one procedure's whole contribution to the module.
 Pkg_Proc_Record :: struct {
 	name:              string,
 	text_start:        int,
-	rodata_start:      int,
-	data_start:        int,
+	uses_tls:          bool,
 	text:              []u8,
-	call_fixups:       []Call_Fixup,
-	proc_value_fixups: []Call_Fixup,
+	call_fixups:       []Pkg_Call,
+	proc_value_fixups: []Pkg_Call,
 	bounds_fixups:     []Bounds_Fixup,
-	relocations:       []elf.Relocation,
-	ti_fixups:         []Ti_Fixup,
-	// Relocation indices of the two lists above, relative to the record's
+	relocations:       []Pkg_Reloc,
+	ti_fixups:         []Pkg_Ti,
+	// Relocation indices of the dense type table, relative to the record's
 	// first relocation.
 	ti_table_relocs: []int,
 	rodata:          []u8,
 	data:            []u8,
 }
 
-// Pkg_Emit_Entry is one loaded package blob. Strings (record names, relocation
-// symbols) point into `buffer`, which is owned by the entry.
+// Pkg_Emit_Entry is one loaded package blob. Strings (record names, callee
+// names, type keys, symbols, global names) point into `buffer`, which is owned
+// by the entry.
 Pkg_Emit_Entry :: struct {
-	key:            Pkg_Key,
-	buffer:         []u8,
-	global_offsets: []int,
-	records:        []Pkg_Proc_Record,
-	by_name:        map[string]int,
+	key:     Pkg_Key,
+	buffer:  []u8,
+	records: []Pkg_Proc_Record,
+	by_name: map[string]int,
+	tls_fp:  u64,
 	// Lazily validated against the module being emitted.
-	offsets_ok: bool,
+	tls_ok: bool,
 }
 
 Pkg_Emit_Cache :: struct {
@@ -92,8 +129,7 @@ Pkg_Emit_Cache :: struct {
 	keys:         []Pkg_Key,
 	entries:      []^Pkg_Emit_Entry,
 	loaded:       []bool,
-	shape_fp:     u64,
-	shape_ready:  bool,
+	ready:        bool,
 	freestanding: bool,
 	backend:      Backend,
 	// Per program procedure: replayed this run.
@@ -101,6 +137,13 @@ Pkg_Emit_Cache :: struct {
 	// Per package: at least one procedure was replayed (its stored entry is
 	// kept instead of being rewritten).
 	pkg_replayed: []bool,
+	// Lazily built relocation indexes for the program being emitted.
+	proc_names:       map[string]int,
+	proc_names_ready: bool,
+	globals_by_name:  map[string]int,
+	globals_ready:    bool,
+	type_keys:        map[string]types.ID,
+	type_keys_ready:  bool,
 }
 
 pkg_emit_cache_init :: proc(c: ^Pkg_Emit_Cache, dir: string, keys: []Pkg_Key) {
@@ -120,59 +163,22 @@ pkg_emit_cache_destroy :: proc(c: ^Pkg_Emit_Cache) {
 	delete(c.loaded)
 	delete(c.replayed)
 	delete(c.pkg_replayed)
+	delete(c.proc_names)
+	delete(c.globals_by_name)
+	delete(c.type_keys)
 	c^ = {}
 }
 
-// pkg_emit_cache_prepare computes the shape fingerprint once the module's
-// emission parameters are known.
+// pkg_emit_cache_prepare sets the per-run emission parameters.
 pkg_emit_cache_prepare :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, freestanding: bool, backend: Backend) {
-	if c.shape_ready {
+	if c.ready {
 		return
 	}
 	c.freestanding = freestanding
 	c.backend = backend
-	c.shape_fp = pkg_shape_fp(program, freestanding, backend)
 	c.replayed = make([]bool, len(program.procs))
 	c.pkg_replayed = make([]bool, len(c.keys))
-	c.shape_ready = true
-}
-
-@(private)
-pkg_shape_hash :: proc(h: ^u64, v: u64) {
-	h^ = (h^ ~ v) * 0x100000001b3
-}
-
-@(private)
-pkg_shape_hash_string :: proc(h: ^u64, s: string) {
-	pkg_shape_hash(h, u64(len(s)))
-	for i in 0 ..< len(s) {
-		pkg_shape_hash(h, u64(s[i]))
-	}
-}
-
-// pkg_shape_fp hashes everything a cached procedure's bytes embed by index or
-// offset: procedure order/names, global order/names/types, and the type table.
-@(private)
-pkg_shape_fp :: proc(program: ^checked.Program, freestanding: bool, backend: Backend) -> u64 {
-	h: u64 = 0xcbf29ce484222325
-	pkg_shape_hash(&h, 0x9e3779b97f4a7c15)
-	pkg_shape_hash(&h, u64(backend))
-	pkg_shape_hash(&h, 1 if freestanding else 0)
-	pkg_shape_hash(&h, u64(len(program.procs)))
-	for &pd in program.procs {
-		pkg_shape_hash_string(&h, pd.name)
-		pkg_shape_hash(&h, 1 if pd.is_foreign else 0)
-	}
-	pkg_shape_hash(&h, u64(len(program.globals)))
-	for &g in program.globals {
-		pkg_shape_hash_string(&h, g.name)
-		pkg_shape_hash(&h, u64(g.type))
-		pkg_shape_hash(&h, 1 if g.is_foreign else 0)
-		pkg_shape_hash(&h, 1 if g.is_thread_local else 0)
-	}
-	pkg_shape_hash(&h, u64(len(program.types.infos)))
-	pkg_shape_hash(&h, types_fingerprint(program))
-	return h
+	c.ready = true
 }
 
 // pkg_index_of_proc returns the flattened package index encoded in a mangled
@@ -197,9 +203,7 @@ pkg_index_of_proc :: proc(name: string) -> int {
 }
 
 // pkg_proc_is_specialization reports whether the name carries a generic
-// specialization suffix ("Template$serial", i.e. a second '$'). A
-// specialization's code depends on bounds from the instantiating package, so
-// it is never cached by this slice.
+// specialization suffix ("Template$serial", i.e. a second '$').
 @(private)
 pkg_proc_is_specialization :: proc(name: string) -> bool {
 	dollars := 0
@@ -215,10 +219,10 @@ pkg_proc_is_specialization :: proc(name: string) -> bool {
 }
 
 @(private)
-pkg_emit_path :: proc(dir: string, key: Pkg_Key, shape: u64) -> string {
+pkg_emit_path :: proc(dir: string, key: Pkg_Key) -> string {
 	sub := fmt.aprintf("%s/pkgobj", dir)
 	defer delete(sub)
-	return fmt.aprintf("%s/%016x%016x-%016x.bin", sub, key.a, key.b, shape)
+	return fmt.aprintf("%s/%016x%016x.bin", sub, key.a, key.b)
 }
 
 // ---------------------------------------------------------------------------
@@ -366,25 +370,23 @@ pw_bytes :: proc(w: ^Pkg_Writer, s: []u8) {
 @(private)
 pkg_entry_destroy :: proc(e: ^Pkg_Emit_Entry) {
 	for &rec in e.records {
-		delete(rec.text)
+		// text/rodata/data alias e.buffer; only the arrays allocated by the
+		// parser are owned by the record.
 		delete(rec.call_fixups)
 		delete(rec.proc_value_fixups)
 		delete(rec.bounds_fixups)
 		delete(rec.relocations)
 		delete(rec.ti_fixups)
 		delete(rec.ti_table_relocs)
-		delete(rec.rodata)
-		delete(rec.data)
 	}
 	delete(e.buffer)
-	delete(e.global_offsets)
 	delete(e.records)
 	delete(e.by_name)
 	free(e)
 }
 
 @(private)
-pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry, shape: u64) -> bool {
+pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 	r := Pkg_Reader{buf = e.buffer, ok = true}
 	magic := PKG_EMIT_MAGIC
 	for i in 0 ..< 8 {
@@ -396,17 +398,10 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry, shape: u64) -> bool {
 		return false
 	}
 	_ = pk_u16(&r) // flags
-	if pk_u64(&r) != e.key.a || pk_u64(&r) != e.key.b || pk_u64(&r) != shape {
+	if pk_u64(&r) != e.key.a || pk_u64(&r) != e.key.b {
 		return false
 	}
-	ng := int(pk_u32(&r))
-	if !r.ok || ng < 0 || ng > len(e.buffer) {
-		return false
-	}
-	e.global_offsets = make([]int, ng)
-	for k in 0 ..< ng {
-		e.global_offsets[k] = int(pk_i64(&r))
-	}
+	e.tls_fp = pk_u64(&r)
 	nr := int(pk_u32(&r))
 	if !r.ok || nr < 0 || nr > len(e.buffer) {
 		return false
@@ -420,24 +415,23 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry, shape: u64) -> bool {
 			return false
 		}
 		rec.text_start = int(pk_i64(&r))
-		rec.rodata_start = int(pk_i64(&r))
-		rec.data_start = int(pk_i64(&r))
+		rec.uses_tls = pk_u8(&r) != 0
 		rec.text = pk_bytes(&r, int(pk_u32(&r)))
 		n := int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
 			return false
 		}
-		rec.call_fixups = make([]Call_Fixup, n)
+		rec.call_fixups = make([]Pkg_Call, n)
 		for j in 0 ..< n {
-			rec.call_fixups[j] = Call_Fixup{disp_offset = int(pk_i64(&r)), callee = int(pk_i64(&r))}
+			rec.call_fixups[j] = Pkg_Call{disp_offset = int(pk_i64(&r)), callee = pk_string(&r)}
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
 			return false
 		}
-		rec.proc_value_fixups = make([]Call_Fixup, n)
+		rec.proc_value_fixups = make([]Pkg_Call, n)
 		for j in 0 ..< n {
-			rec.proc_value_fixups[j] = Call_Fixup{disp_offset = int(pk_i64(&r)), callee = int(pk_i64(&r))}
+			rec.proc_value_fixups[j] = Pkg_Call{disp_offset = int(pk_i64(&r)), callee = pk_string(&r)}
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
@@ -451,23 +445,26 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry, shape: u64) -> bool {
 		if !r.ok || n < 0 || n > len(e.buffer) {
 			return false
 		}
-		rec.relocations = make([]elf.Relocation, n)
+		rec.relocations = make([]Pkg_Reloc, n)
 		for j in 0 ..< n {
-			rel := &rec.relocations[j]
-			rel.offset = pk_u64(&r)
-			rel.kind = elf.Reloc_Kind(pk_u32(&r))
-			rel.target = elf.Reloc_Target(pk_u8(&r))
-			rel.reloc_section = elf.Section_Kind(pk_u8(&r))
-			rel.symbol = pk_string(&r)
-			rel.addend = pk_i64(&r)
+			pr := &rec.relocations[j]
+			pr.rel.offset = pk_u64(&r)
+			pr.rel.kind = elf.Reloc_Kind(pk_u32(&r))
+			pr.rel.target = elf.Reloc_Target(pk_u8(&r))
+			pr.rel.reloc_section = elf.Section_Kind(pk_u8(&r))
+			pr.class = pk_u8(&r)
+			pr.addend = pk_i64(&r)
+			pr.off = pk_i64(&r)
+			pr.rel.symbol = pk_string(&r)
+			pr.global = pk_string(&r)
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
 			return false
 		}
-		rec.ti_fixups = make([]Ti_Fixup, n)
+		rec.ti_fixups = make([]Pkg_Ti, n)
 		for j in 0 ..< n {
-			rec.ti_fixups[j] = Ti_Fixup{reloc_index = int(pk_i64(&r)), tid = types.ID(pk_u64(&r))}
+			rec.ti_fixups[j] = Pkg_Ti{reloc_index = int(pk_i64(&r)), key = pk_string(&r)}
 		}
 		n = int(pk_u32(&r))
 		if !r.ok || n < 0 || n > len(e.buffer) {
@@ -498,7 +495,7 @@ pkg_entry_load :: proc(c: ^Pkg_Emit_Cache, index: int) -> ^Pkg_Emit_Entry {
 		return c.entries[index]
 	}
 	c.loaded[index] = true
-	path := pkg_emit_path(c.dir, c.keys[index], c.shape_fp)
+	path := pkg_emit_path(c.dir, c.keys[index])
 	defer delete(path)
 	buf, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
@@ -507,7 +504,7 @@ pkg_entry_load :: proc(c: ^Pkg_Emit_Cache, index: int) -> ^Pkg_Emit_Entry {
 	e := new(Pkg_Emit_Entry)
 	e.buffer = buf
 	e.key = c.keys[index]
-	if !pkg_entry_parse(e, c.shape_fp) {
+	if !pkg_entry_parse(e) {
 		pkg_entry_destroy(e)
 		return nil
 	}
@@ -530,6 +527,66 @@ pkg_reloc_is_patched_later :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, rel_
 		}
 	}
 	return false
+}
+
+// pkg_reloc_class decides how one relocation's addend is represented.
+@(private)
+pkg_reloc_class :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, rel_index: int) -> (class: u8, off: i64, global: string, ok: bool) {
+	rel := m.relocations[rel_index]
+	switch rel.target {
+	case .Symbol:
+		return PKG_REL_RAW, 0, "", true
+	case .Rodata:
+		add := int(rel.addend) + 4
+		if add >= rr.rodata.lo && add < rr.rodata.hi {
+			return PKG_REL_OWN_RODATA, i64(add - rr.rodata.lo), "", true
+		}
+		return 0, 0, "", false
+	case .Data:
+		add := int(rel.addend) + 4
+		if add >= rr.data.lo && add < rr.data.hi {
+			return PKG_REL_OWN_DATA, i64(add - rr.data.lo), "", true
+		}
+		for &g, gi in m.program.globals {
+			if gi < len(m.global_offsets) && m.global_offsets[gi] >= 0 && m.global_offsets[gi] == add {
+				return PKG_REL_GLOBAL, 0, g.name, true
+			}
+		}
+		if pkg_reloc_is_patched_later(m, rr, rel_index) {
+			return PKG_REL_RAW, 0, "", true
+		}
+		return 0, 0, "", false
+	case .Text, .Bss:
+		return 0, 0, "", false
+	}
+	return 0, 0, "", false
+}
+
+// pkg_tls_fp fingerprints the thread-local layout. Dynamic TLS accesses bake
+// "tls offset - aligned template size" into the instruction bytes with no
+// relocation, so a replayed procedure is only valid when this matches.
+@(private)
+pkg_tls_fp :: proc(m: ^Module_Builder) -> u64 {
+	h: u64 = 0xcbf29ce484222325
+	mix :: proc(h: ^u64, v: u64) {
+		h^ = (h^ ~ v) * 0x100000001b3
+	}
+	acc: u64 = 0
+	for off, i in m.tls_offsets {
+		if off < 0 {
+			continue
+		}
+		e: u64 = 0xcbf29ce484222325
+		for j in 0 ..< len(m.program.globals[i].name) {
+			e = (e ~ u64(m.program.globals[i].name[j])) * 0x100000001b3
+		}
+		e = (e ~ u64(off)) * 0x100000001b3
+		acc = acc ~ e
+	}
+	mix(&h, acc)
+	mix(&h, u64(m.tls_template_size))
+	mix(&h, u64(m.tls_align))
+	return h
 }
 
 // pkg_proc_cacheable decides whether one emitted procedure may be stored.
@@ -563,43 +620,93 @@ pkg_proc_cacheable :: proc(m: ^Module_Builder, i: int, rr: Proc_Emit_Range) -> b
 	if rr.map_cell_fixups.hi > rr.map_cell_fixups.lo {
 		return false
 	}
-	for rel, k in m.relocations[rr.relocations.lo:rr.relocations.hi] {
-		switch rel.target {
-		case .Symbol:
-		// Position independent: the linker resolves the symbol.
-		case .Rodata:
-			add := int(rel.addend) + 4
-			if add < rr.rodata.lo || add >= rr.rodata.hi {
-				return false
-			}
-		case .Data:
-			add := int(rel.addend) + 4
-			in_span := add >= rr.data.lo && add < rr.data.hi
-			is_global := false
-			for go in m.global_offsets {
-				if go >= 0 && go == add {
-					is_global = true
-					break
-				}
-			}
-			if !in_span && !is_global && !pkg_reloc_is_patched_later(m, rr, rr.relocations.lo + k) {
-				return false
-			}
-		case .Text, .Bss:
+	for fix in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
+		if fix.callee < 0 || fix.callee >= len(m.program.procs) {
 			return false
 		}
-		if rel.reloc_section != .Text && rel.reloc_section != .Undefined {
+		if pkg_proc_is_specialization(m.program.procs[fix.callee].name) {
+			return false
+		}
+	}
+	for fix in m.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi] {
+		if fix.callee < 0 || fix.callee >= len(m.program.procs) {
+			return false
+		}
+		if pkg_proc_is_specialization(m.program.procs[fix.callee].name) {
+			return false
+		}
+	}
+	for fix in m.ti_fixups[rr.ti_fixups.lo:rr.ti_fixups.hi] {
+		key, key_ok := types.type_key_ok(&m.program.types, fix.tid)
+		delete(key)
+		if !key_ok {
+			return false
+		}
+	}
+	for k in rr.relocations.lo ..< rr.relocations.hi {
+		_, _, _, ok := pkg_reloc_class(m, rr, k)
+		if !ok {
+			return false
+		}
+		if rel := m.relocations[k]; rel.reloc_section != .Text && rel.reloc_section != .Undefined {
 			return false
 		}
 	}
 	return true
 }
 
+// pkg_resolve_proc finds a procedure by name (first occurrence wins).
+@(private)
+pkg_resolve_proc :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string) -> (int, bool) {
+	if !c.proc_names_ready {
+		c.proc_names = make(map[string]int, len(m.program.procs))
+		for &pd, i in m.program.procs {
+			if _, dup := c.proc_names[pd.name]; !dup {
+				c.proc_names[pd.name] = i
+			}
+		}
+		c.proc_names_ready = true
+	}
+	idx, ok := c.proc_names[name]
+	if !ok || idx < 0 || idx >= len(m.reachable) || !m.reachable[idx] {
+		return 0, false
+	}
+	return idx, true
+}
+
+@(private)
+pkg_resolve_global :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string) -> (int, bool) {
+	if !c.globals_ready {
+		c.globals_by_name = make(map[string]int, len(m.program.globals))
+		for &g, i in m.program.globals {
+			if _, dup := c.globals_by_name[g.name]; !dup {
+				c.globals_by_name[g.name] = i
+			}
+		}
+		c.globals_ready = true
+	}
+	idx, ok := c.globals_by_name[name]
+	if !ok || idx < 0 || idx >= len(m.global_offsets) || m.global_offsets[idx] < 0 {
+		return 0, false
+	}
+	return idx, true
+}
+
+@(private)
+pkg_resolve_type :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, key: string) -> (types.ID, bool) {
+	if !c.type_keys_ready {
+		c.type_keys = types.build_key_index(&m.program.types)
+		c.type_keys_ready = true
+	}
+	id, ok := c.type_keys[key]
+	return id, ok
+}
+
 // pkg_emit_try_replay splices a cached procedure at the current text position.
 // It returns false (having changed nothing) when the procedure is not cached or
-// any layout assumption no longer holds.
+// a symbolic reference cannot be resolved in this program.
 pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture: ^Emit_Capture, c: ^Pkg_Emit_Cache) -> bool {
-	if c == nil || !c.shape_ready || !replayed_valid(c) {
+	if c == nil || !c.ready || !replayed_valid(c) {
 		return false
 	}
 	if m.backend != .Direct || m.freestanding {
@@ -614,41 +721,64 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	if e == nil {
 		return false
 	}
-	if !e.offsets_ok {
-		if len(e.global_offsets) != len(m.global_offsets) {
-			return false
-		}
-		for off, k in e.global_offsets {
-			if m.global_offsets[k] != off {
-				return false
-			}
-		}
-		e.offsets_ok = true
-	}
 	ri, found := e.by_name[pd.name]
 	if !found {
 		return false
 	}
 	rec := &e.records[ri]
-	if len(m.rodata) != rec.rodata_start || len(m.data) != rec.data_start {
-		return false
+
+	// A procedure that computed thread-local addresses embeds the TLS layout
+	// in its instructions without a relocation.
+	if rec.uses_tls && !e.tls_ok {
+		if pkg_tls_fp(m) != e.tls_fp {
+			return false
+		}
+		e.tls_ok = true
+	}
+
+	// Resolve everything that can fail before mutating the module.
+	for fix in rec.call_fixups {
+		if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
+			return false
+		}
+	}
+	for fix in rec.proc_value_fixups {
+		if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
+			return false
+		}
+	}
+	for rel in rec.relocations {
+		if rel.class == PKG_REL_GLOBAL {
+			if _, ok := pkg_resolve_global(c, m, rel.global); !ok {
+				return false
+			}
+		}
+	}
+	for fix in rec.ti_fixups {
+		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
+			return false
+		}
 	}
 
 	start := len(m.e.code)
 	delta := start - rec.text_start
 	append(&m.e.code, ..rec.text)
+	data_base := len(m.data)
+	rodata_base := len(m.rodata)
 
 	live := Proc_Emit_Range{valid = true, start = start}
 
 	lo := len(m.call_fixups)
 	for fix in rec.call_fixups {
-		append(&m.call_fixups, Call_Fixup{disp_offset = fix.disp_offset + delta, callee = fix.callee})
+		callee, _ := pkg_resolve_proc(c, m, fix.callee)
+		append(&m.call_fixups, Call_Fixup{disp_offset = fix.disp_offset + delta, callee = callee})
 	}
 	live.call_fixups = Span{lo = lo, hi = len(m.call_fixups)}
 
 	lo = len(m.proc_value_fixups)
 	for fix in rec.proc_value_fixups {
-		append(&m.proc_value_fixups, Call_Fixup{disp_offset = fix.disp_offset + delta, callee = fix.callee})
+		callee, _ := pkg_resolve_proc(c, m, fix.callee)
+		append(&m.proc_value_fixups, Call_Fixup{disp_offset = fix.disp_offset + delta, callee = callee})
 	}
 	live.proc_value_fixups = Span{lo = lo, hi = len(m.proc_value_fixups)}
 
@@ -659,16 +789,28 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	live.bounds_fixups = Span{lo = lo, hi = len(m.bounds_fixups)}
 
 	reloc_base := len(m.relocations)
-	for rel in rec.relocations {
-		r2 := rel
-		r2.offset = u64(int(rel.offset) + delta)
+	for pr in rec.relocations {
+		r2 := pr.rel
+		r2.offset = u64(int(pr.rel.offset) + delta)
+		switch pr.class {
+		case PKG_REL_RAW:
+			r2.addend = pr.addend
+		case PKG_REL_OWN_DATA:
+			r2.addend = i64(data_base) + pr.off - 4
+		case PKG_REL_GLOBAL:
+			gi, _ := pkg_resolve_global(c, m, pr.global)
+			r2.addend = i64(m.global_offsets[gi]) - 4
+		case PKG_REL_OWN_RODATA:
+			r2.addend = i64(rodata_base) + pr.off - 4
+		}
 		append(&m.relocations, r2)
 	}
 	live.relocations = Span{lo = reloc_base, hi = len(m.relocations)}
 
 	lo = len(m.ti_fixups)
 	for fix in rec.ti_fixups {
-		append(&m.ti_fixups, Ti_Fixup{reloc_index = reloc_base + fix.reloc_index, tid = fix.tid})
+		tid, _ := pkg_resolve_type(c, m, fix.key)
+		append(&m.ti_fixups, Ti_Fixup{reloc_index = reloc_base + fix.reloc_index, tid = tid})
 	}
 	live.ti_fixups = Span{lo = lo, hi = len(m.ti_fixups)}
 
@@ -690,6 +832,7 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	offsets[i] = start
 	if capture != nil {
 		capture.proc_ranges[i] = live
+		capture.proc_tls[i] = rec.uses_tls
 	}
 	c.replayed[i] = true
 	c.pkg_replayed[p] = true
@@ -717,11 +860,7 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 	pw_u16(&w, 0)
 	pw_u64(&w, c.keys[index].a)
 	pw_u64(&w, c.keys[index].b)
-	pw_u64(&w, c.shape_fp)
-	pw_u32(&w, u32(len(m.global_offsets)))
-	for go in m.global_offsets {
-		pw_i64(&w, i64(go))
-	}
+	pw_u64(&w, pkg_tls_fp(m))
 
 	// Count cacheable procedures of this package first.
 	count := 0
@@ -744,37 +883,43 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 		}
 		pw_string(&w, m.program.procs[i].name)
 		pw_i64(&w, i64(rr.start))
-		pw_i64(&w, i64(rr.rodata.lo))
-		pw_i64(&w, i64(rr.data.lo))
+		pw_u8(&w, 1 if capture.proc_tls != nil && capture.proc_tls[i] else 0)
 		pw_bytes(&w, m.e.code[rr.start:rr.end])
 
 		pw_u32(&w, u32(rr.call_fixups.hi - rr.call_fixups.lo))
 		for fix in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
 			pw_i64(&w, i64(fix.disp_offset))
-			pw_i64(&w, i64(fix.callee))
+			pw_string(&w, m.program.procs[fix.callee].name)
 		}
 		pw_u32(&w, u32(rr.proc_value_fixups.hi - rr.proc_value_fixups.lo))
 		for fix in m.proc_value_fixups[rr.proc_value_fixups.lo:rr.proc_value_fixups.hi] {
 			pw_i64(&w, i64(fix.disp_offset))
-			pw_i64(&w, i64(fix.callee))
+			pw_string(&w, m.program.procs[fix.callee].name)
 		}
 		pw_u32(&w, u32(rr.bounds_fixups.hi - rr.bounds_fixups.lo))
 		for fix in m.bounds_fixups[rr.bounds_fixups.lo:rr.bounds_fixups.hi] {
 			pw_i64(&w, i64(fix.disp_offset))
 		}
 		pw_u32(&w, u32(rr.relocations.hi - rr.relocations.lo))
-		for rel in m.relocations[rr.relocations.lo:rr.relocations.hi] {
+		for k in rr.relocations.lo ..< rr.relocations.hi {
+			rel := m.relocations[k]
+			class, off, global, _ := pkg_reloc_class(m, rr, k)
 			pw_u64(&w, rel.offset)
 			pw_u32(&w, u32(rel.kind))
 			pw_u8(&w, u8(rel.target))
 			pw_u8(&w, u8(rel.reloc_section))
-			pw_string(&w, rel.symbol)
+			pw_u8(&w, class)
 			pw_i64(&w, rel.addend)
+			pw_i64(&w, off)
+			pw_string(&w, rel.symbol)
+			pw_string(&w, global)
 		}
 		pw_u32(&w, u32(rr.ti_fixups.hi - rr.ti_fixups.lo))
 		for fix in m.ti_fixups[rr.ti_fixups.lo:rr.ti_fixups.hi] {
+			key, _ := types.type_key_ok(&m.program.types, fix.tid)
 			pw_i64(&w, i64(fix.reloc_index - rr.relocations.lo))
-			pw_u64(&w, u64(fix.tid))
+			pw_string(&w, key)
+			delete(key)
 		}
 		pw_u32(&w, u32(rr.ti_table_relocs.hi - rr.ti_table_relocs.lo))
 		for idx in m.ti_table_relocs[rr.ti_table_relocs.lo:rr.ti_table_relocs.hi] {
@@ -787,7 +932,7 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 	sub := fmt.aprintf("%s/pkgobj", c.dir)
 	defer delete(sub)
 	os.make_directory_all(sub)
-	path := pkg_emit_path(c.dir, c.keys[index], c.shape_fp)
+	path := pkg_emit_path(c.dir, c.keys[index])
 	defer delete(path)
 	if os.exists(path) {
 		return false
@@ -808,7 +953,7 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 // emitted normally this run. Packages that had replayed procedures keep their
 // existing blob.
 pkg_emit_cache_save :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, capture: ^Emit_Capture) -> int {
-	if c == nil || !c.shape_ready || capture == nil || !replayed_valid(c) {
+	if c == nil || !c.ready || capture == nil || !replayed_valid(c) {
 		return 0
 	}
 	if m.backend != .Direct || m.freestanding {

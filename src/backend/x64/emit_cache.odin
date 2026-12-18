@@ -71,6 +71,9 @@ Emit_Lens :: struct {
 Emit_Capture :: struct {
 	entry:         Proc_Emit_Range,
 	proc_ranges:   []Proc_Emit_Range,
+	// Per procedure: it emitted at least one thread-local access (whose TLS
+	// displacement is baked into the text without a relocation).
+	proc_tls:      []bool,
 	helpers_empty: bool,
 }
 
@@ -525,6 +528,8 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 	if cache != nil || pkg_cache != nil {
 		capture.proc_ranges = make([]Proc_Emit_Range, proc_count)
 		defer delete(capture.proc_ranges)
+		capture.proc_tls = make([]bool, proc_count)
+		defer delete(capture.proc_tls)
 		capture_ptr = &capture
 	}
 	if stats != nil {

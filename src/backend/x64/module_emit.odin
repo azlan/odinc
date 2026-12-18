@@ -146,6 +146,9 @@ Module_Builder :: struct {
 	tls_registry_off: int,
 	tls_lock_off: int,
 	tls_addr_off: int,
+	// Count of thread-local address computations emitted so far; used to mark
+	// procedures whose bytes embed the TLS layout.
+	tls_refs: int,
 	// When true the output has no ELF loader, so thread-local globals go
 	// through the mmap-based registry helper. Dynamic executables get a
 	// PT_TLS segment instead and access TLS directly off the thread pointer.
@@ -2113,6 +2116,7 @@ ensure_tls_addr_helper :: proc(m: ^Module_Builder) -> int {
 
 @(private)
 emit_tls_addr :: proc(p: ^Proc_Builder, global_index: int) {
+	p.m.tls_refs += 1
 	e := &p.m.e
 	if !p.m.freestanding {
 		// Dynamic executable: the loader places this module's PT_TLS block
@@ -19323,8 +19327,10 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		}
 		if capture != nil {
 			plens := emit_lens(m)
+			tls_before := m.tls_refs
 			pstart, pend := emit_one_proc(m, offsets, i)
 			capture.proc_ranges[i] = emit_range(pstart, pend, plens, emit_lens(m))
+			capture.proc_tls[i] = m.tls_refs != tls_before
 		} else {
 			emit_one_proc(m, offsets, i)
 		}
