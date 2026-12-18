@@ -3790,6 +3790,23 @@ main :: proc() -> int {
 	return 42
 }'
 
+# The final value of a call iterator is an ok flag: any boolean type (b32
+# included, e.g. kb_text_shape's ShapeRun) is accepted.
+build_and_run for_in_call_b32_ok 42 'package main
+count: int
+f :: proc() -> (int, b32) {
+	count += 1
+	if count > 3 { return 0, false }
+	return 10, true
+}
+main :: proc() -> int {
+	sum := 0
+	for x in f() {
+		sum += x
+	}
+	return sum + 12
+}'
+
 build_and_run or_break_continue_else 42 'package main
 next_val :: proc(i: int) -> (int, bool) { return i + 1, i < 2 }
 next_plus :: proc(ok: bool) -> (int, bool) { return 40, ok }

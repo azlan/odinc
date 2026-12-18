@@ -30062,7 +30062,10 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		}
 		if nret >= 2 {
 			last_type := call_return_type_at(c, call_checked, nret - 1)
-			if last_type == types.BOOL {
+			// The final value is the loop's ok flag: any boolean type
+			// (bool or b8/b16/b32/b64) is accepted, like the official
+			// compiler (vendor:kb_text_shape's ShapeRun returns b32).
+			if last_type == types.BOOL || is_b8_type(&c.program.types, last_type) {
 				if len(stmt.names) > nret - 1 {
 					diag.add(c.diags, stmt.pos, "iterator returning %d value(s) supports at most %d loop variable(s)", nret, nret - 1)
 					return nil, false
