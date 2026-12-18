@@ -1,9 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.17 complete (more lowering: multi-result aggregate returns,
-assert/panic, aggregate transmutes, raw_data, abs, count_leading/trailing_zeros,
-bit-set membership/literals, dynamic-array indexing/slicing; split tails stay
-spilled, which cut pressure_loop to 210M instructions). Opt-in via
+Status: M8.18 complete (union/any type switches and assertions with payload
+binding, any boxing, syscalls, #caller_location, array-to-slice and
+multi-pointer slicing, dead loop exits; the inliner's phantom switch bindings
+are worked around). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -95,7 +95,17 @@ Covered operations (one-word `Int` and `Float` value classes):
   (zero-masked bsr/bsf at the operand width), `len`/indexing/slicing of
   dynamic arrays, and bit-set membership/`in` plus set literals for sets up
   to 16 bytes (one-word sets work through a Bitcast to their storage
-  integer).
+  integer);
+- union and `any` type switches (`switch v in u`) with per-case payload
+  binding (value copy, blit for memory objects, address for ref bindings,
+  whole-value default), type assertions `u.(T)` both aborting and as the
+  `v, ok :=` slot pair, and implicit conversions to `any` (an addressable
+  source aliases its address, like the direct emitter);
+- `syscall(number, args...)` with up to six arguments moved into the ABI
+  registers as one parallel group, and `#caller_location`;
+- array-to-slice conversions (`[]T{a, b}`, `arr[:]` in conversion form) and
+  slicing multi-pointers (`p[lo:hi]` with an unknown length, `p[lo:]` as a
+  pointer).
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -110,13 +120,12 @@ so this rule guarantees an SSA caller never calls a direct-emitted callee
 that might use its context. Direct code may call SSA procedures (the SSA side
 ignores the context register).
 
-F16 arithmetic, bit-set masking beyond the integer-view forms, type switches
-and type assertions, type info, foreign calls, syscalls, atomics,
-append/make/free/new, or-else, `for` over strings, indirect calls, builtin
-stub (`__builtin$*`) and simd/matrix procedures, and anything else the IR
-lowering does not support fall back today. Aggregate hashing, map and dynamic
-values beyond address passing, union payload access/extraction and
-matrix/quaternion/simd equality are not covered either.
+F16 arithmetic, bit-set masking beyond the integer-view forms, type info,
+foreign calls, atomics, append/make/free/new, or-else, `for` over strings,
+indirect calls, map operations, builtin stub (`__builtin$*`) and simd/matrix
+procedures, and anything else the IR lowering does not support fall back
+today. Aggregate hashing and map values are not covered either;
+matrix/quaternion/simd equality is outside the subset.
 
 ## IR passes (M8.4)
 

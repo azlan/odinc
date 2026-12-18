@@ -3893,6 +3893,10 @@ zero_mem_value :: proc(l: ^Lowerer, ty: types.ID) -> Value_ID {
 lower_any_construct :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	src := e.left
 	src_ty := src.type
+	if types.kind_of(l.tt, src_ty) == .Any {
+		// Already an `any` (or a nil literal typed as one): nothing to box.
+		return lower_expr(l, src)
+	}
 	addr: Value_ID
 	is_lvalue := false
 	#partial switch src.kind {
