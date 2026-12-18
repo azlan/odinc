@@ -3277,6 +3277,9 @@ rewrite_type :: proc(ctx: ^Load_Context, pkg_index: int, te: ^ast.Type_Expr, loc
 			te.array_len_name = mangled
 		}
 	}
+	if te.bitset_underlying_te != nil {
+		rewrite_type(ctx, pkg_index, te.bitset_underlying_te, loc)
+	}
 	if te.bitset_underlying != "" && !strings.has_prefix(te.bitset_underlying, "__builtin$") && !strings.has_prefix(te.bitset_underlying, "$") {
 		if mangled, ok := symbol_lookup_cached(ctx, pkg_index, te.bitset_underlying); ok {
 			te.bitset_underlying = mangled

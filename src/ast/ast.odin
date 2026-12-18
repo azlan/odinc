@@ -28,6 +28,9 @@ Type_Expr :: struct {
 	name: string,
 	array_len_name: string,
 	bitset_underlying: string,
+	// Non-identifier backing type (e.g. bit_set[E; [6]u64]); preferred over
+	// the name when set.
+	bitset_underlying_te: ^Type_Expr,
 	bitset_lower_expr: ^Expr,
 	bitset_upper_expr: ^Expr,
 	bitset_inclusive: bool,

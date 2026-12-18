@@ -244,6 +244,11 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 				if inner := unparen(n.b); inner != nil && inner.kind == .Ident {
 					te.bitset_underlying = inner.text
 				}
+			case:
+				// Anything else (e.g. `[6]u64`) is a full type expression.
+				if te_under := lower_type(l, n.b); te_under != nil {
+					te.bitset_underlying_te = te_under
+				}
 			}
 		}
 

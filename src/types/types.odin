@@ -1367,13 +1367,16 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i
 		return id
 	}
 	size := (nbits + 7) / 8
-	if underlying != INVALID {
-		size = size_of(t, underlying)
-	}
 	if size < 1 {
 		size = size_of(t, elem)
 	}
-	if size <= 1 {
+	align := size
+	if underlying != INVALID {
+		// An explicit backing type fixes both the size and the alignment
+		// (e.g. [6]u64): do not round it to a machine word.
+		size = size_of(t, underlying)
+		align = align_of(t, underlying)
+	} else if size <= 1 {
 		size = 1
 	} else if size <= 2 {
 		size = 2
@@ -1387,7 +1390,7 @@ add_bit_set :: proc(t: ^Table, elem: ID, nbits: int, lower: i64 = 0, upper_in: i
 	append_fast(&t.infos, Info{
 		kind = .Bit_Set,
 		size = size,
-		align = size,
+		align = align,
 		elem = elem,
 		key_elem = underlying,
 		array_len = nbits,
@@ -1409,13 +1412,16 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: 
 	copy(name_copy, name)
 	owned_name := string(name_copy)
 	size := (nbits + 7) / 8
-	if underlying != INVALID {
-		size = size_of(t, underlying)
-	}
 	if size < 1 {
 		size = info_of(t, elem).size
 	}
-	if size <= 1 {
+	align := size
+	if underlying != INVALID {
+		// An explicit backing type fixes both the size and the alignment
+		// (e.g. [6]u64): do not round it to a machine word.
+		size = size_of(t, underlying)
+		align = align_of(t, underlying)
+	} else if size <= 1 {
 		size = 1
 	} else if size <= 2 {
 		size = 2
@@ -1430,7 +1436,7 @@ add_named_bit_set :: proc(t: ^Table, name: string, elem: ID, nbits: int, lower: 
 	append_fast(&t.infos, Info{
 		kind = .Bit_Set,
 		size = size,
-		align = size,
+		align = align,
 		elem = elem,
 		key_elem = underlying,
 		array_len = nbits,

@@ -8229,9 +8229,8 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		{
 			if e.kind == .Set_Literal {
 				elem_id := types.bitset_elem(env.tt, expected)
-				bits: u64 = 0
-				bits_hi_agg: u64 = 0
 				lower_agg := types.info_of(env.tt, expected).bitset_lower
+				bsz_agg := types.size_of(env.tt, expected)
 				for arg in e.args {
 					bit_idx: u64
 					if arg.kind == .Implicit_Selector && env.enums != nil {
@@ -8249,19 +8248,15 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 						bit_idx = av.int_value
 					}
 					bit_adj := i64(bit_idx) - lower_agg
-					if bit_adj < 0 || bit_adj >= 128 {
+					// Any backing width: set the bit in its byte (little endian).
+					if bit_adj < 0 || bit_adj >= i64(bsz_agg) * 8 {
 						continue
 					}
-					if bit_adj < 64 {
-						bits |= u64(1) << uint(bit_adj)
-					} else {
-						bits_hi_agg |= u64(1) << uint(bit_adj - 64)
+					bi_agg := int(bit_adj / 8)
+					bb_agg := u8(bit_adj % 8)
+					if base + bi_agg < len(dst) {
+						dst[base + bi_agg] |= u8(1) << bb_agg
 					}
-				}
-				bsz_agg := types.size_of(env.tt, expected)
-				write_le_int(dst, base, 8 if bsz_agg > 8 else bsz_agg, bits)
-				if bsz_agg > 8 {
-					write_le_int(dst, base + 8, bsz_agg - 8, bits_hi_agg)
 				}
 				return true
 			}
@@ -12380,6 +12375,21 @@ generic_constraint_is_int :: proc(tt: ^types.Table, constraint: string) -> bool 
 	return false
 }
 
+// A bit_set backing type may be an integer or an array of integers.
+@(private)
+bitset_underlying_ok :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	if id == types.INVALID {
+		return false
+	}
+	if types.is_integer(tt, id) {
+		return true
+	}
+	if types.kind_of(tt, id) == .Array {
+		return types.is_integer(tt, types.elem_of(tt, id))
+	}
+	return false
+}
+
 @(private)
 generic_int_type :: proc(tt: ^types.Table, constraint: string) -> types.ID {
 	if constraint == "" || constraint == "int" {
@@ -14605,7 +14615,18 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			}
 			nbits_bs := int(upper_i - lower_i + 1)
 			bs_under_bs: types.ID = types.INVALID
-			if te.bitset_underlying != "" {
+			if te.bitset_underlying_te != nil {
+				ut_te, ut_te_ok := resolve_type_expr(tt, te.bitset_underlying_te, diags, "bit_set underlying type")
+				if !ut_te_ok || !bitset_underlying_ok(tt, ut_te) {
+					diag.add(diags, te.pos, "bit_set underlying type must be an integer or integer array type, got '%s'", type_name(tt, ut_te))
+					return types.INVALID, false
+				}
+				bs_under_bs = ut_te
+				if lower_i < 0 {
+					diag.add(diags, te.pos, "bit_set does not allow a negative lower bound (%d) when an underlying type is set", lower_i)
+					return types.INVALID, false
+				}
+			} else if te.bitset_underlying != "" {
 				ut: types.ID = types.INVALID
 				ut_ok := false
 				if sub_u, sub_ok := types.lookup_subst(tt, te.bitset_underlying); sub_ok {
@@ -14627,7 +14648,7 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 					return types.INVALID, false
 				}
 			}
-			if nbits_bs > 128 {
+			if bs_under_bs == types.INVALID && nbits_bs > 128 {
 				diag.add(diags, te.pos, "bit_set range requires more than 128 bits")
 				return types.INVALID, false
 			}
@@ -14653,8 +14674,15 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			has_upper_bs = true
 		}
 		bs_under2: types.ID = types.INVALID
-		if te.bitset_underlying != "" {
-			ut: types.ID = types.INVALID
+		ut: types.ID = types.INVALID
+		if te.bitset_underlying_te != nil {
+			ut_te, ut_te_ok := resolve_type_expr(tt, te.bitset_underlying_te, diags, "bit_set underlying type")
+			if !ut_te_ok || !bitset_underlying_ok(tt, ut_te) {
+				diag.add(diags, te.pos, "bit_set underlying type must be an integer or integer array type, got '%s'", type_name(tt, ut_te))
+				return types.INVALID, false
+			}
+			ut = ut_te
+		} else if te.bitset_underlying != "" {
 			ut_ok := false
 			if sub_u, sub_ok := types.lookup_subst(tt, te.bitset_underlying); sub_ok {
 				ut = sub_u
@@ -14665,10 +14693,12 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 			if !ut_ok && len(te.bitset_underlying) > 1 && te.bitset_underlying[0] == '$' {
 				ut, ut_ok = types.lookup_subst(tt, te.bitset_underlying[1:])
 			}
-			if !ut_ok || !types.is_integer(tt, ut) {
-				diag.add(diags, te.pos, "bit_set underlying type must be an integer type, got '%s'", te.bitset_underlying)
+			if !ut_ok || !bitset_underlying_ok(tt, ut) {
+				diag.add(diags, te.pos, "bit_set underlying type must be an integer or integer array type, got '%s'", te.bitset_underlying)
 				return types.INVALID, false
 			}
+		}
+		if ut != types.INVALID {
 			bs_under2 = ut
 			// With an explicit underlying type, bit positions are
 			// absolute enum values (lower bound resets to 0), but the
@@ -29988,6 +30018,13 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 				post_bs.assign_op = .Add
 				post_bs.lhs = synth_ident(idx_name_bs, pos)
 				post_bs.expr = synth_int(1, pos)
+				if stmt.reverse {
+					// #reverse iterates the bit positions downwards.
+					idx_init_bs.expr = synth_int(u64(nbits_bs - 1 if nbits_bs > 0 else 0), pos)
+					cond_bs.binary_op = .Ge
+					cond_bs.right = synth_int(0, pos)
+					post_bs.assign_op = .Sub
+				}
 				make_cast_bs :: proc(elem_name_bs: string, idx_name_bs2: string, lower_bs2: i64, pos_bs2: int) -> ^ast.Expr {
 					arg_bs := synth_ident(idx_name_bs2, pos_bs2)
 					if lower_bs2 != 0 {

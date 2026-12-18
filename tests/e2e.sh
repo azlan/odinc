@@ -5696,6 +5696,75 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run swizzle_multi_assign_swap 42 'package main
+main :: proc() -> int {
+	v := [4]f32{1, 2, 3, 4}
+	v.xy, v.zw = v.zw, v.xy
+	if v[0] != 3 || v[1] != 4 || v[2] != 1 || v[3] != 2 { return 1 }
+	w := [4]f32{1, 2, 3, 4}
+	w.xy, w.zw = w.wz, w.wz
+	if w[0] != 4 || w[1] != 3 || w[2] != 4 || w[3] != 3 { return 2 }
+	x := [4]f32{1, 2, 3, 4}
+	p := &x
+	p.xy, p.zw = p.zw, p.xy
+	if x[0] != 3 || x[1] != 4 || x[2] != 1 || x[3] != 2 { return 3 }
+	return 42
+}'
+
+build_and_run bit_set_wide_backing 42 'package main
+Key :: enum { A = 0, B = 63, C = 64, D = 200, E = 348 }
+Set :: bit_set[Key; [6]u64]
+main :: proc() -> int {
+	set := Set{.A, .B, .C, .E}
+	if size_of(Set) != 48 { return 1 }
+	if !(.E in set) { return 2 }
+	if .D in set { return 3 }
+	n := 0
+	for k in set { n += 1 }
+	if n != 4 { return 4 }
+	keys: [4]Key
+	i := 0
+	#reverse for k in set { keys[i] = k; i += 1 }
+	if keys[0] != .E || keys[1] != .C || keys[2] != .B || keys[3] != .A { return 5 }
+	Number :: bit_set[5..<130; [3]u64]
+	s2 := Number{5, 69, 129}
+	tot := 0
+	for v in s2 { tot += v }
+	if tot != 203 { return 6 }
+	return 42
+}'
+
+build_and_run swizzle_of_swizzle_assign 42 'package main
+main :: proc() -> int {
+	c := [3]int{0, 1, 2}
+	if c.zyx.x != 2 { return 1 }
+	c.zyx.x = 7
+	if c[2] != 7 { return 2 }
+	c.zyx.xy = {8, 9}
+	if c[1] != 9 || c[2] != 8 { return 3 }
+	s := #soa[2][3]int{}
+	s[1] = {0, 1, 2}
+	s[1].zyx.x = 5
+	if s[1][2] != 5 { return 4 }
+	return 42
+}'
+
+build_and_run cstring_range_switch 42 'package main
+classify :: proc(text: cstring) -> int {
+	switch text {
+	case "0"..="9":
+		return 1
+	case:
+		return 0
+	}
+}
+main :: proc() -> int {
+	if classify("3") != 1 { return 1 }
+	if classify("a") != 0 { return 2 }
+	if classify("") != 0 { return 3 }
+	return 42
+}'
+
 build_and_run fixed_cap_dynamic_of_union 42 'package main
 A0 :: [dynamic; 8]int
 A1 :: union { A0 }

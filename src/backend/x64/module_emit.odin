@@ -555,6 +555,11 @@ emit_mask_bits :: proc(p: ^Proc_Builder, type_id: types.ID) {
 emit_load_bitset_from_mem :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg, disp: i32) {
 	e := &p.m.e
 	size := types.size_of(&p.m.program.types, type_id)
+	if size > 16 {
+		// Wide sets are aggregates: the value is its address.
+		lea_r64_m64(e, .RAX, base, disp)
+		return
+	}
 	if size == 1 {
 		movzx_r32_m8(e, .RAX, base, disp)
 	} else if size == 2 {
@@ -582,6 +587,12 @@ emit_store_bitset_to_mem :: proc(p: ^Proc_Builder, type_id: types.ID, base: Reg,
 	e := &p.m.e
 	emit_endian_mem_swap(p, type_id)
 	size := types.size_of(&p.m.program.types, type_id)
+	if size > 16 {
+		// Wide sets are aggregates: RAX addresses the value to copy.
+		lea_r64_m64(e, .RCX, base, disp)
+		emit_copy_bytes(e, size)
+		return
+	}
 	if size == 1 {
 		mov_m8_r64(e, base, disp, .RAX)
 	} else if size == 2 {
@@ -2599,6 +2610,31 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 	return off_start
 }
 
+// swizzle_flatten resolves a (possibly chained) swizzle to its base expression
+// and the composed lane indices (`c.zyx.xy` -> base c, lanes {2, 1}).
+@(private)
+swizzle_flatten :: proc(e: ^checked.Expr, lanes: ^[16]int) -> (base: ^checked.Expr, count: int) {
+	cur := e
+	if cur == nil || cur.kind != .Swizzle || len(cur.args) == 0 {
+		return e, 0
+	}
+	count = len(cur.indices)
+	for idx, i in cur.indices {
+		if i < 16 { lanes[i] = idx }
+	}
+	cur = cur.args[0]
+	for cur != nil && cur.kind == .Swizzle && len(cur.args) > 0 {
+		next: [16]int
+		for i in 0 ..< count {
+			li := lanes[i]
+			next[i] = cur.indices[li] if li >= 0 && li < len(cur.indices) else li
+		}
+		lanes^ = next
+		cur = cur.args[0]
+	}
+	return cur, count
+}
+
 @(private)
 emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -2766,10 +2802,18 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			return
 		}
 		if len(expr.indices) == 1 && len(expr.args) > 0 {
-			emit_lvalue_addr(p, expr.args[0])
-			sw_elem_sz := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, expr.args[0].type)))
-			if sw_elem_sz > 0 && expr.indices[0] != 0 {
-				add_r64_imm32(e, .RAX, u32(expr.indices[0] * sw_elem_sz))
+			// Compose chained swizzles (`c.zyx.x`) down to the base storage.
+			lanes: [16]int
+			base, count := swizzle_flatten(expr, &lanes)
+			if count == 1 && base.kind == .Index && base.left != nil && types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, base.left.type)) == .Soa {
+				base_slot_s2, idx_slot_s2, soa_id_s2 := emit_soa_setup(p, base)
+				emit_soa_col_addr(p, base_slot_s2, idx_slot_s2, soa_id_s2, lanes[0])
+				return
+			}
+			emit_lvalue_addr(p, base)
+			sw_elem_sz := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, base.type)))
+			if sw_elem_sz > 0 && count == 1 && lanes[0] != 0 {
+				add_r64_imm32(e, .RAX, u32(lanes[0] * sw_elem_sz))
 			}
 		} else if len(expr.args) > 0 {
 			// Multi-lane contiguous-from-0 swizzles are addressable as a block;
@@ -4809,6 +4853,44 @@ emit_cstring_match_from_temp :: proc(p: ^Proc_Builder, tag_disp: i32, target: in
 	add_r64_imm32(e, .R8, 1)
 	emit_jmp(p, loop)
 	bind_label(p, no_match)
+}
+
+// Compare the NUL-terminated strings at R9 and R8 lexicographically and leave
+// -1/0/1 in RAX. is_u16 selects two-byte units (cstring16).
+@(private)
+emit_cstring_cmp_to_rax :: proc(p: ^Proc_Builder, is_u16: bool) {
+	e := &p.m.e
+	step: u32 = 2 if is_u16 else 1
+	less := new_label(p)
+	equal := new_label(p)
+	greater := new_label(p)
+	end := new_label(p)
+	loop := new_label(p)
+	bind_label(p, loop)
+	if is_u16 {
+		movzx_r64_m16(e, .RAX, .R9, 0)
+		movzx_r64_m16(e, .R11, .R8, 0)
+	} else {
+		movzx_r32_m8(e, .RAX, .R9, 0)
+		movzx_r32_m8(e, .R11, .R8, 0)
+	}
+	cmp_r64_r64(e, .RAX, .R11)
+	emit_jcc(p, .B, less)
+	emit_jcc(p, .A, greater)
+	test_r64_r64(e, .RAX, .RAX)
+	emit_jcc(p, .E, equal)
+	add_r64_imm32(e, .R9, step)
+	add_r64_imm32(e, .R8, step)
+	emit_jmp(p, loop)
+	bind_label(p, less)
+	mov_r64_imm64(e, .RAX, 0xFFFF_FFFF_FFFF_FFFF)
+	emit_jmp(p, end)
+	bind_label(p, equal)
+	xor_r32_r32(e, .RAX, .RAX)
+	emit_jmp(p, end)
+	bind_label(p, greater)
+	mov_r32_imm32(e, .RAX, 1)
+	bind_label(p, end)
 }
 
 // Compare a string/slice value against nil. Nil is represented by a zero
@@ -13180,6 +13262,39 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			}
 			is_bs_sl := types.kind_of(&p.m.program.types, expr.type) == .Bit_Set
 			is_bs128_sl := is_bs_sl && types.size_of(&p.m.program.types, expr.type) == 16
+			bs_sz_sl := types.size_of(&p.m.program.types, expr.type)
+			if is_bs_sl && bs_sz_sl > 16 {
+				// Set with an array backing wider than two words: build the
+				// whole value in a temp and test each member's bit in place.
+				temp_off_w := alloc_temp(p, bs_sz_sl)
+				emit_zero_bytes_at_rbp(p, -i32(temp_off_w), bs_sz_sl)
+				lower_w := types.info_of(&p.m.program.types, expr.type).bitset_lower
+				for arg in expr.args {
+					emit_expr(p, arg)
+					if lower_w > 0 {
+						sub_r64_imm32(e, .RAX, u32(lower_w))
+					} else if lower_w < 0 {
+						add_r64_imm32(e, .RAX, u32(-lower_w))
+					}
+					skip_w := new_label(p)
+					cmp_r64_imm32(e, .RAX, u32(bs_sz_sl * 8))
+					emit_jcc(p, .AE, skip_w)
+					lea_r64_m64(e, .RDX, .RBP, -i32(temp_off_w))
+					mov_r64_r64(e, .RCX, .RAX)
+					shr_r64_imm8(e, .RCX, 3)
+					add_r64_r64(e, .RDX, .RCX)
+					movzx_r64_m8(e, .R8, .RDX, 0)
+					mov_r64_r64(e, .RCX, .RAX)
+					and_r64_imm32(e, .RCX, 7)
+					mov_r64_imm64(e, .R9, 1)
+					shl_r64_cl(e, .R9)
+					or_r64_r64(e, .R8, .R9)
+					mov_m8_r64(e, .RDX, 0, .R8)
+					bind_label(p, skip_w)
+				}
+				lea_r64_m64(e, .RAX, .RBP, -i32(temp_off_w))
+				break
+			}
 			temp_off := alloc_temp(p, 16 if is_bs128_sl else 8)
 			xor_r32_r32(e, .RAX, .RAX)
 			mov_m64_r64(e, .RBP, -i32(temp_off), .RAX)
@@ -14523,17 +14638,31 @@ case .Complex_Construct:
 				}
 			}
 			mov_r64_r64(e, .RCX, .RAX)
-			emit_load_value_from_rbp(p, expr.right.type, -i32(temp_off))
-			if types.kind_of(&p.m.program.types, expr.right.type) == .Bit_Set && right_size_in == 16 {
-				lo_in_l := new_label(p)
-				cmp_r64_imm32(e, .RCX, 64)
-				emit_jcc(p, .B, lo_in_l)
-				sub_r64_imm32(e, .RCX, 64)
-				mov_r64_r64(e, .RAX, .RDX)
-				bind_label(p, lo_in_l)
+			if types.kind_of(&p.m.program.types, expr.right.type) == .Bit_Set {
+				// Test bit RCX of the set whatever its backing width: index
+				// the backing bytes (little endian) instead of assuming the
+				// set fits in one or two machine words.
+				absent_in_l := new_label(p)
+				done_in_l := new_label(p)
+				cmp_r64_imm32(e, .RCX, u32(right_size_in * 8))
+				emit_jcc(p, .AE, absent_in_l)
+				lea_r64_m64(e, .RAX, .RBP, -i32(temp_off))
+				mov_r64_r64(e, .RDX, .RCX)
+				shr_r64_imm8(e, .RDX, 3)
+				add_r64_r64(e, .RAX, .RDX)
+				movzx_r64_m8(e, .RAX, .RAX, 0)
+				and_r64_imm32(e, .RCX, 7)
+				shr_r64_cl(e, .RAX)
+				and_r64_imm32(e, .RAX, 1)
+				emit_jmp(p, done_in_l)
+				bind_label(p, absent_in_l)
+				xor_r32_r32(e, .RAX, .RAX)
+				bind_label(p, done_in_l)
+			} else {
+				emit_load_value_from_rbp(p, expr.right.type, -i32(temp_off))
+				shr_r64_cl(e, .RAX)
+				and_r64_imm32(e, .RAX, 1)
 			}
-			shr_r64_cl(e, .RAX)
-			and_r64_imm32(e, .RAX, 1)
 			if expr.binary_op == .Not_In {
 				mov_r32_imm32(e, .RCX, 1)
 				xor_r64_r64(e, .RAX, .RCX)
@@ -16158,7 +16287,13 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		n := len(stmt.lhs_list)
 		lhs_slots_off := alloc_temp(p, n * 8)
 		for lhs, i in stmt.lhs_list {
-			emit_lvalue_addr(p, lhs)
+			// A multi-lane swizzle has no single address: keep the base
+			// address and scatter the lanes from the result temp below.
+			if lhs.kind == .Swizzle && len(lhs.indices) > 1 && len(lhs.args) > 0 {
+				emit_lvalue_addr(p, lhs.args[0])
+			} else {
+				emit_lvalue_addr(p, lhs)
+			}
 			mov_m64_r64(e, .RBP, -i32(lhs_slots_off) + i32(i * 8), .RAX)
 		}
 		if stmt_multi_call(p, stmt.exprs) {
@@ -16192,9 +16327,18 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 			cursor = 0
 			for i in 0 ..< n {
-				off := return_slot_offset(tt, stmt.lhs_list[i].type, &cursor)
-				emit_load_value_from_rbp(p, stmt.lhs_list[i].type, -i32(result_off) + i32(off))
-				emit_store_value_via_ptr_slot(p, stmt.lhs_list[i].type, -i32(lhs_slots_off) + i32(i * 8), 0)
+				lhs := stmt.lhs_list[i]
+				off := return_slot_offset(tt, lhs.type, &cursor)
+				if lhs.kind == .Swizzle && len(lhs.indices) > 1 && len(lhs.args) > 0 {
+					elem_sz := types.size_of(tt, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)))
+					for sw_idx, sw_lane in lhs.indices {
+						emit_load_value_from_rbp(p, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)), -i32(result_off) + i32(off) + i32(sw_lane * elem_sz))
+						emit_store_value_via_ptr_slot(p, types.elem_of(tt, strip_distinct_mat(tt, lhs.type)), -i32(lhs_slots_off) + i32(i * 8), i32(sw_idx * elem_sz))
+					}
+				} else {
+					emit_load_value_from_rbp(p, lhs.type, -i32(result_off) + i32(off))
+					emit_store_value_via_ptr_slot(p, lhs.type, -i32(lhs_slots_off) + i32(i * 8), 0)
+				}
 			}
 		}
 
@@ -16233,18 +16377,33 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 		} else if stmt.lhs.kind == .Swizzle && stmt.assign_op == .Set && len(stmt.lhs.indices) > 1 && len(stmt.lhs.args) > 0 {
 			sw_base_off := alloc_temp(p, 8)
-			emit_lvalue_addr(p, stmt.lhs.args[0])
-			mov_m64_r64(e, .RBP, -i32(sw_base_off), .RAX)
+			sw_lanes: [16]int
+			sw_base, sw_count := swizzle_flatten(stmt.lhs, &sw_lanes)
+			sw_soa := sw_base.kind == .Index && sw_base.left != nil && types.kind_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, sw_base.left.type)) == .Soa
+			if !sw_soa {
+				emit_lvalue_addr(p, sw_base)
+				mov_m64_r64(e, .RBP, -i32(sw_base_off), .RAX)
+			}
 			sw_rhs_sz := types.size_of(&p.m.program.types, stmt.lhs.type)
 			sw_rhs_off := alloc_temp(p, sw_rhs_sz)
 			emit_expr(p, stmt.expr)
 			lea_r64_m64(e, .RCX, .RBP, -i32(sw_rhs_off))
 			emit_copy_bytes(e, sw_rhs_sz)
-			sw_elem_sz2 := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, stmt.lhs.args[0].type)))
-			for sw_idx, sw_lane in stmt.lhs.indices {
+			sw_elem_sz2 := types.size_of(&p.m.program.types, types.elem_of(&p.m.program.types, strip_distinct_mat(&p.m.program.types, stmt.lhs.type)))
+			if sw_soa {
+				base_slot_s3, idx_slot_s3, soa_id_s3 := emit_soa_setup(p, sw_base)
+				for sw_lane in 0 ..< sw_count {
+					emit_soa_col_addr(p, base_slot_s3, idx_slot_s3, soa_id_s3, sw_lanes[sw_lane])
+					mov_r64_r64(e, .RCX, .RAX)
+					lea_r64_m64(e, .RAX, .RBP, -i32(sw_rhs_off) + i32(sw_lane * sw_elem_sz2))
+					emit_copy_bytes(e, sw_elem_sz2)
+				}
+				break
+			}
+			for sw_lane in 0 ..< sw_count {
 				mov_r64_m64(e, .RAX, .RBP, -i32(sw_base_off))
-				if sw_idx != 0 {
-					add_r64_imm32(e, .RAX, u32(sw_idx * sw_elem_sz2))
+				if sw_lanes[sw_lane] != 0 {
+					add_r64_imm32(e, .RAX, u32(sw_lanes[sw_lane] * sw_elem_sz2))
 				}
 				mov_r64_r64(e, .RCX, .RAX)
 				lea_r64_m64(e, .RAX, .RBP, -i32(sw_rhs_off) + i32(sw_lane * sw_elem_sz2))
@@ -16447,6 +16606,29 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			assign_s_off := alloc_temp(p, 8)
 			emit_lvalue_addr(p, stmt.lhs)
 			mov_m64_r64(e, .RBP, -i32(assign_s_off), .RAX)
+			lhs_kind_w := types.kind_of(&p.m.program.types, stmt.lhs.type)
+			if stmt.assign_op != .Set && lhs_kind_w == .Bit_Set && types.size_of(&p.m.program.types, stmt.lhs.type) > 16 {
+				// Wide set: RAX addresses the aggregate, so a compound op is
+				// applied word by word in place (the value is already stored).
+				emit_expr(p, stmt.expr)
+				bs_w_sz := types.size_of(&p.m.program.types, stmt.lhs.type)
+				for w_bs := 0; w_bs < bs_w_sz; w_bs += 8 {
+					mov_r64_m64(e, .R8, .RAX, i32(w_bs))
+					mov_r64_m64(e, .R9, .RBP, -i32(assign_s_off))
+					mov_r64_m64(e, .R9, .R9, i32(w_bs))
+					#partial switch stmt.assign_op {
+					case .And: and_r64_r64(e, .R9, .R8)
+					case .Xor: xor_r64_r64(e, .R9, .R8)
+					case .AndNot, .Sub:
+						not_r64(e, .R8)
+						and_r64_r64(e, .R9, .R8)
+					case: or_r64_r64(e, .R9, .R8)
+					}
+					mov_r64_m64(e, .R10, .RBP, -i32(assign_s_off))
+					mov_m64_r64(e, .R10, i32(w_bs), .R9)
+				}
+				break
+			}
 			if stmt.assign_op == .Set {
 				emit_expr(p, stmt.expr)
 			} else {
@@ -16732,6 +16914,33 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 						continue
 					}
 					if value.kind == .Range_Expr {
+						if tag_kind == .CString {
+							// cstring/cstring16 bounds compare lexicographically,
+							// not by pointer value.
+							is_u16_r := types.info_of(&p.m.program.types, tag.type).string_encoding == 1
+							hi_label_r := new_label(p)
+							next_label_r := new_label(p)
+							mov_r64_m64(e, .R9, .RBP, tag_disp)
+							emit_expr(p, value.left)
+							mov_r64_r64(e, .R8, .RAX)
+							emit_cstring_cmp_to_rax(p, is_u16_r)
+							cmp_r64_imm32(e, .RAX, 0)
+							emit_jcc(p, .GE, hi_label_r)
+							emit_jmp(p, next_label_r)
+							bind_label(p, hi_label_r)
+							mov_r64_m64(e, .R9, .RBP, tag_disp)
+							emit_expr(p, value.right)
+							mov_r64_r64(e, .R8, .RAX)
+							emit_cstring_cmp_to_rax(p, is_u16_r)
+							cmp_r64_imm32(e, .RAX, 0)
+							if value.or_index == 1 {
+								emit_jcc(p, .LE, body_labels[i])
+							} else {
+								emit_jcc(p, .L, body_labels[i])
+							}
+							bind_label(p, next_label_r)
+							continue
+						}
 						signed_range := is_signed_int_kind(tag_kind)
 						hi_label := new_label(p)
 						next_label := new_label(p)
