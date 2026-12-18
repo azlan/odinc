@@ -17787,7 +17787,9 @@ type_contains_const_ptr :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> 
 	}
 	k := types.kind_of(tt, base)
 	#partial switch k {
-	case .String, .CString, .Pointer, .Multi_Pointer, .Slice, .Dynamic:
+	case .String, .CString, .Pointer, .Multi_Pointer, .Slice, .Dynamic, .Procedure:
+		// A procedure constant's byte image stores its proc index, not an
+		// address: the value is only meaningful after relocation.
 		return true
 	case .Array, .Simd:
 		return type_contains_const_ptr(tt, types.info_of(tt, base).elem, depth + 1)

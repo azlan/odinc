@@ -2504,6 +2504,57 @@ main :: proc() -> int {
 EOF
 run_package_program package_multifile "$PKG_MULTI" 42 ""
 
+# A proc literal stored in a constant is re-checked in every module that uses
+# the constant (its proc value cannot live in the const byte image), but its
+# @(static)/@(thread_local) locals are one variable per declaration, shared
+# across all of those instances.
+PKG_STATIC_LITERAL="$TMP/pkg_static_literal"
+mkdir -p "$PKG_STATIC_LITERAL/a" "$PKG_STATIC_LITERAL/b"
+cat > "$PKG_STATIC_LITERAL/a/a.odin" <<'EOF'
+package a
+
+H :: [1]proc() -> [3]int{
+	proc() -> [3]int {
+		@(static) n: int
+		@(thread_local) t: int
+		@(static) v: any = 40
+		n += 1
+		t += 1
+		return {n, t, v.(int)}
+	},
+}
+EOF
+cat > "$PKG_STATIC_LITERAL/b/b.odin" <<'EOF'
+package b
+
+import "../a"
+
+call :: proc() -> [3]int {
+	h := a.H
+	return h[0]()
+}
+EOF
+cat > "$PKG_STATIC_LITERAL/main.odin" <<'EOF'
+package main
+
+import "a"
+import "b"
+
+check :: proc(got: [3]int, want_n, want_t: int) -> bool {
+	return got[0] == want_n && got[1] == want_t && got[2] == 40
+}
+
+main :: proc() -> int {
+	h := a.H
+	if !check(h[0](), 1, 1) { return 1 }
+	if !check(b.call(), 2, 2) { return 2 }
+	if !check(h[0](), 3, 3) { return 3 }
+	if !check(b.call(), 4, 4) { return 4 }
+	return 42
+}
+EOF
+run_package_program package_static_literal_shared "$PKG_STATIC_LITERAL" 42 ""
+
 PKG_FILE_ALIAS="$TMP/pkg_file_alias"
 mkdir -p "$PKG_FILE_ALIAS/a" "$PKG_FILE_ALIAS/b" "$PKG_FILE_ALIAS/multi"
 cat > "$PKG_FILE_ALIAS/a/a.odin" <<'EOF'
@@ -6876,6 +6927,27 @@ main :: proc() -> int {
 	if counter() != 2 { return 2 }
 	if counter() != 3 { return 3 }
 	return 42
+}'
+
+# A proc literal inside an aggregate constant cannot live in the const byte
+# image (its value is a relocatable proc address): the use site re-checks the
+# declaration expression instead of decoding a stale integer.
+build_and_run proc_in_aggregate_const 42 'package main
+H :: [1]proc() -> int{
+	proc() -> int {
+		return 7
+	},
+}
+S :: struct { f: proc() -> int }
+K :: S{
+	proc() -> int {
+		return 35
+	},
+}
+main :: proc() -> int {
+	h := H
+	s := K
+	return h[0]() + s.f()
 }'
 
 build_and_run for_iter_init 42 'package main
