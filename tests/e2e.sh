@@ -9175,6 +9175,201 @@ main :: proc() {
 		x: int = 4
 	}
 }'
+# #run: compile-time procedure execution. The official compiler has no #run,
+# so these values are cross-checked by computing the same calls at run time
+# (main returns the difference) where possible.
+build_and_run run_basic 55 'package main
+fib :: proc(n: int) -> int {
+	a, b := 0, 1
+	for _ in 0..<n { a, b = b, a+b }
+	return a
+}
+X :: #run fib(10)
+main :: proc() -> int { return X }'
+
+build_and_run run_matches_runtime 0 'package main
+fib :: proc(n: int) -> int {
+	a, b := 0, 1
+	for _ in 0..<n { a, b = b, a+b }
+	return a
+}
+X :: #run fib(12)
+main :: proc() -> int { return fib(12) - X }'
+
+build_and_run run_recursion_and_float 124 'package main
+fact :: proc(n: int) -> int {
+	if n <= 1 { return 1 }
+	return n * fact(n - 1)
+}
+half :: proc(x: f64) -> f64 { return x / 2 }
+A :: #run fact(5)
+B :: #run half(9)
+main :: proc() -> int { return A + int(B) }'
+
+build_and_run run_bool_when 42 'package main
+flag :: proc() -> bool { return true }
+when #run flag() {
+	X :: 42
+} else {
+	X :: 0
+}
+main :: proc() -> int { return X }'
+
+build_and_run run_array_len 30 'package main
+fact :: proc(n: int) -> int {
+	if n <= 1 { return 1 }
+	return n * fact(n - 1)
+}
+N :: #run fact(4)
+Arr :: [N]int
+g: int = #run fact(3)
+main :: proc() -> int {
+	a: Arr
+	return len(a) + g
+}'
+
+build_and_run run_enum_switch 23 'package main
+val :: proc() -> int { return 7 }
+E :: enum { A = #run val(), B }
+sw :: proc(n: int) -> int {
+	r := 0
+	switch n {
+	case 0:
+		r = 1
+		fallthrough
+	case 1:
+		r += 10
+	case:
+		r += 100
+	}
+	return r
+}
+X :: #run sw(0)
+main :: proc() -> int {
+	if E.A != 7 { return 1 }
+	return X + 12
+}'
+
+build_and_run run_nested_calls 42 'package main
+inner :: proc(x: int) -> int { return x + 1 }
+outer :: proc(x: int) -> int { return inner(x) * 2 }
+X :: #run outer(20)
+main :: proc() -> int { return X }'
+
+build_and_run run_in_proc_body 42 'package main
+fact :: proc(n: int) -> int {
+	if n <= 1 { return 1 }
+	return n * fact(n - 1)
+}
+main :: proc() -> int {
+	x := #run fact(3)
+	return x * 7
+}'
+
+build_and_run run_narrow_types 42 'package main
+wraps :: proc() -> bool {
+	x: u8 = 250
+	x += 10
+	return x == 4
+}
+B :: #run wraps()
+main :: proc() -> int { return B ? 42 : 1 }'
+
+build_and_run run_named_result 47 'package main
+f :: proc() -> (r: int) {
+	r = 5
+	return
+}
+g :: proc(n: int) -> (out: int) {
+	out = n * 2
+	return
+}
+A :: #run f()
+B :: #run g(21)
+main :: proc() -> int { return A + B }'
+
+build_and_run run_builtin_operand 9 'package main
+A :: #run len([3]int{})
+B :: #run int(3.9)
+C :: #run min(3, 7)
+main :: proc() -> int { return A + B + C }'
+
+expect_reject run_reject_group "'#run' cannot execute procedure group 'floor'" 'package main
+import "core:math"
+X :: #run math.floor(2.75)
+main :: proc() -> int { return int(X) }'
+
+# parser2 follows the official parser, which only accepts the parenthesized
+# form of a directive operand.
+build_and_run_parser2 run_parser2 55 'package main
+fib :: proc(n: int) -> int {
+	a, b := 0, 1
+	for _ in 0..<n { a, b = b, a+b }
+	return a
+}
+X :: #run(fib(10))
+main :: proc() -> int { return X }'
+
+expect_reject run_reject_foreign "'#run' cannot execute foreign" 'package main
+foreign import libc "system:c"
+foreign libc { strlen :: proc(s: cstring) -> u64 --- }
+X :: #run strlen("hi")
+main :: proc() -> int { return int(X) }'
+
+expect_reject run_reject_context "'#run' procedure 'use_ctx' uses the runtime context" 'package main
+use_ctx :: proc() -> int {
+	context = context
+	return 1
+}
+X :: #run use_ctx()
+main :: proc() -> int { return X }'
+
+expect_reject run_reject_struct_result "'#run' result type P is not supported" 'package main
+P :: struct { x, y: int }
+make_p :: proc() -> P { return P{1, 2} }
+X :: #run make_p()
+main :: proc() -> int { return X.x }'
+
+expect_reject run_reject_generic "'#run' cannot execute generic procedure" 'package main
+id :: proc($T: typeid, x: T) -> T { return x }
+X :: #run id(int, 3)
+main :: proc() -> int { return int(X) }'
+
+expect_reject run_reject_multi_return "'#run' procedure 'two' returns multiple values" 'package main
+two :: proc() -> (int, int) { return 1, 2 }
+X :: #run two()
+main :: proc() -> int { return X }'
+
+expect_reject run_reject_no_value "'#run' procedure 'nothing' returns no value" 'package main
+nothing :: proc() { }
+X :: #run nothing()
+main :: proc() -> int { return 1 }'
+
+expect_reject run_reject_noncall "'#run' expects a procedure call" 'package main
+X :: #run 1 + 2
+main :: proc() -> int { return X }'
+
+expect_reject run_reject_global "'#run' cannot access global" 'package main
+G := 5
+get :: proc() -> int { return G }
+X :: #run get()
+main :: proc() -> int { return X }'
+
+expect_reject run_reject_nonconstant_arg "'#run' argument 1 must be a compile-time constant" 'package main
+f :: proc(x: int) -> int { return x + 1 }
+main :: proc() -> int {
+	x := 1
+	return #run f(x)
+}'
+
+expect_reject run_reject_step_budget "'#run' could not execute" 'package main
+spin :: proc() -> int {
+	for {
+	}
+	return 0
+}
+X :: #run spin()
+main :: proc() -> int { return X }'
 
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"

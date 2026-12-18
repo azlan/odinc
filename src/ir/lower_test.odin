@@ -558,6 +558,63 @@ test_interp_scalar_cases :: proc(t: ^testing.T) {
 	}
 }
 
+// #run is executed by the constant-expression interpreter during checking.
+// These programs compute `runtime_call - #run_call`, so the IR interpreter's
+// exit value is 0 only when the compile-time value equals the value the IR
+// interpreter computes for the very same procedure.
+@(test)
+test_run_directive_matches_interp :: proc(t: ^testing.T) {
+	cases := []struct {
+		name: string,
+		text: string,
+	}{
+		{
+			"run_fib_loop",
+			`package main
+fib :: proc(n: int) -> int {
+	a, b := 0, 1
+	for _ in 0..<n { a, b = b, a+b }
+	return a
+}
+X :: #run fib(10)
+main :: proc() -> int { return fib(10) - X }`,
+		},
+		{
+			"run_fact_recursive",
+			`package main
+fact :: proc(n: int) -> int {
+	if n <= 1 { return 1 }
+	return n * fact(n - 1)
+}
+X :: #run fact(6)
+main :: proc() -> int { return fact(6) - X }`,
+		},
+		{
+			"run_switch",
+			`package main
+pick :: proc(n: int) -> int {
+	switch n {
+	case 0:
+		return 10
+	case 1, 2:
+		return 20
+	case:
+		return 30
+	}
+}
+X :: #run pick(2)
+main :: proc() -> int { return pick(2) - X }`,
+		},
+	}
+	for c in cases {
+		got, ok := interp_source(t, c.name, c.text)
+		if !ok {
+			continue
+		}
+		testing.expectf(t, got & 0xff == 0, "%s: runtime and #run disagree (exit %d)", c.name, got)
+	}
+}
+
 @(test)
 test_lower_unsupported_cleanly :: proc(t: ^testing.T) {
 	cases := []struct {
