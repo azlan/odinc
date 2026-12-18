@@ -606,6 +606,12 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	plt_off := d_align(dynamic_off + dynamic_size, 16)
 	start_off := d_align(plt_off + plt_size, 16)
 	text_off := d_align(start_off + start_stub_size, 16)
+	if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+		// The exact base for symbolizing emitted code: module offset 0 is at
+		// this virtual address. The ELF entry points at the start stub before
+		// the text, so the entry address is not the text base.
+		fmt.eprintfln("link layout: text starts at vaddr 0x%x (module offset 0)", dyn_vaddr(text_off))
+	}
 	text_len := len(text)
 	rodata_off := d_align(text_off + text_len, 16)
 	rodata_len := len(rodata)

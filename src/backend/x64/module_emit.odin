@@ -19912,8 +19912,9 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 			emit_one_proc(m, offsets, i)
 		}
 		if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
-			// Every emitted procedure, direct ones included: crash addresses
-			// map exactly with base = ELF entry.
+			// Every emitted procedure, direct ones included. Offsets are
+			// module offsets: the linker prints the text's virtual address
+			// under the same environment variable.
 			fmt.eprintfln("emit: %s @%d", program.procs[i].name, offsets[i])
 		}
 	}
