@@ -1406,6 +1406,10 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 
 @(private)
 incremental_server_loop :: proc(listener: i32, state: ^Incremental_State) {
+	// The incremental path hashes and re-checks the parsed AST directly, so it
+	// needs every procedure body materialized: no deferred bodies here.
+	parser.lazy_bodies_enabled = false
+	packages.lazy_bodies_enabled = false
 	for {
 		pfd := Poll_Fd{fd = listener, events = 1, revents = 0}
 		r := c_poll(rawptr(&pfd), 1, 300000)

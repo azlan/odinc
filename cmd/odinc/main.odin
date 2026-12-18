@@ -53,8 +53,8 @@ apply_parser2_lexer_arg :: proc(arg: string) -> bool {
 	return true
 }
 
-// apply_lazy_bodies_arg consumes "-lazy-bodies:on|off": under parser2, defer
-// procedure bodies the checker may never reach to on-demand parsing.
+// apply_lazy_bodies_arg consumes "-lazy-bodies:on|off": defer procedure bodies
+// the checker may never reach to on-demand parsing (both frontends).
 apply_lazy_bodies_arg :: proc(arg: string) -> bool {
 	if !strings.has_prefix(arg, "-lazy-bodies:") {
 		return false
@@ -190,6 +190,11 @@ main :: proc() {
 		_ = linux.setrlimit(.STACK, &rl)
 	}
 	args := os.args
+	// Deferred procedure bodies are on by default: the checker only needs the
+	// bodies of reachable procedures, and parsing the rest up front is the
+	// largest remaining cost of a check. ODINC_LAZY_BODIES=off or
+	// -lazy-bodies:off restores the eager parse.
+	driver.set_lazy_bodies(true)
 	apply_parser_env()
 	if len(args) < 2 {
 		print_usage()

@@ -2103,6 +2103,7 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	// stream; skip that pass entirely instead of lexing the file twice.
 	use_lexer2 := parser2_enabled && !parser2_legacy_lexer
 	tokens: []lexer.Token
+	retain_tokens := false
 	if use_lexer2 {
 		pf.lex_ok = true
 	} else {
@@ -2141,6 +2142,16 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 			parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
 			pf.parsed = parsed
 			pf.parse_ok = parse_ok
+			if parsed != nil && parsed.lazy_state != nil {
+				// Deferred bodies keep the token stream and the source
+				// positions alive until the checker materializes them.
+				lf := cast(^parser.Lazy_File)parsed.lazy_state
+				lf.tokens = tokens
+				lf.src = src
+				lf.src.line_starts = nil
+				lf.src.file_tags = nil
+				retain_tokens = true
+			}
 		}
 		if !pf.parse_ok && len(pf.diags.items) == 0 {
 			diag.add(&pf.diags, 0, "failed to parse imported file")
@@ -2152,7 +2163,9 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 		item.line = line
 		item.col = col
 	}
-	delete(tokens)
+	if !retain_tokens {
+		delete(tokens)
+	}
 	loc.line_starts = src.line_starts
 	src.line_starts = nil
 }
@@ -2641,16 +2654,6 @@ lazy_rewrite_body :: proc(ctx_raw: rawptr, file: ^ast.File, proc_index: int, stm
 // bodies were deferred by parser2.
 @(private)
 install_lazy_rewrite :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, loc: ^File_Loc) {
-	lf: ^parser2.Lazy_File
-	for pd in f.procs {
-		if pd.lazy.ctx != nil {
-			lf = cast(^parser2.Lazy_File)pd.lazy.ctx
-			break
-		}
-	}
-	if lf == nil || lf.rewrite != nil {
-		return
-	}
 	st := new(Lazy_Rewrite_State)
 	st.packages = ctx.packages
 	st.pkg_index = pkg_index
@@ -2660,8 +2663,29 @@ install_lazy_rewrite :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, l
 		st.text = loc.text
 	}
 	st.incremental_rc = ctx.incremental_rc
-	lf.rewrite_ctx = rawptr(st)
-	lf.rewrite = lazy_rewrite_body
+	if parser2_enabled {
+		lf: ^parser2.Lazy_File
+		for pd in f.procs {
+			if pd.lazy.ctx != nil {
+				lf = cast(^parser2.Lazy_File)pd.lazy.ctx
+				break
+			}
+		}
+		if lf == nil || lf.rewrite != nil {
+			free(st)
+			return
+		}
+		lf.rewrite_ctx = rawptr(st)
+		lf.rewrite = lazy_rewrite_body
+	} else {
+		lf := cast(^parser.Lazy_File)f.lazy_state
+		if lf == nil || lf.rewrite != nil {
+			free(st)
+			return
+		}
+		lf.rewrite_ctx = rawptr(st)
+		lf.rewrite = lazy_rewrite_body
+	}
 	ctx.lazy_retained = true
 }
 

@@ -62,6 +62,7 @@ set_parser2_legacy_lexer :: proc(legacy: bool) {
 set_lazy_bodies :: proc(enabled: bool) {
 	lazy_bodies = enabled
 	packages.lazy_bodies_enabled = enabled
+	parser.lazy_bodies_enabled = enabled
 }
 
 parser_choice_name :: proc() -> string {
@@ -330,6 +331,14 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 			}
 			diag.destroy(&diags)
 			return false
+		}
+		if ast_file != nil && ast_file.lazy_state != nil {
+			// Deferred bodies parse from this file's text and token stream;
+			// both outlive sema (the tokens are freed when this attempt ends).
+			lf := cast(^parser.Lazy_File)ast_file.lazy_state
+			lf.src = file
+			lf.src.line_starts = nil
+			lf.src.file_tags = nil
 		}
 		res := check_file_attempt(src_path, ast_file, &file, &diags, show_timings, force_full)
 		switch res {
@@ -777,6 +786,14 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			fmt.eprintln("odinc: parse failed without a diagnostic")
 		}
 		return false
+	}
+	if ast_file != nil && ast_file.lazy_state != nil {
+		// Deferred bodies parse from this file's text and token stream;
+		// both outlive sema (the tokens are freed when this attempt ends).
+		lf := cast(^parser.Lazy_File)ast_file.lazy_state
+		lf.src = file
+		lf.src.line_starts = nil
+		lf.src.file_tags = nil
 	}
 
 	main_counts_before := Main_Counts{}

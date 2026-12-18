@@ -388,6 +388,10 @@ File :: struct {
 	owned_bytes: [][]u8,
 	missing_member_nodes: []int,
 	uses_map: bool,
+	// Opaque frontend state for deferred procedure bodies (see
+	// parser/lazy.odin). Not owned by the file: it outlives the merge that
+	// destroys imported files, and the frontend releases it itself.
+	lazy_state: rawptr,
 }
 
 destroy_expr :: proc(e: ^Expr) {

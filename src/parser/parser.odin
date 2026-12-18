@@ -92,6 +92,12 @@ Parser :: struct {
 suppress_struct_literal: bool,
 	in_where_cond: bool,
 	has_caller_loc: bool,
+	// proc_nesting counts enclosing procedure parses: bodies are only
+	// deferred at nesting 1. A nested procedure's body must stay eager
+	// because the enclosing body's mangle pass renames references inside it.
+	proc_nesting: int,
+	// lazy defers procedure bodies (see lazy.odin); nil disables deferral.
+	lazy: ^Lazy_File,
 }
 
 	@(private)
@@ -2375,6 +2381,9 @@ parse :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (
 
 parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List, defined_names: map[string]bool, nested_seed: int = 0, type_names: map[string]bool = nil, value_names: map[string]bool = nil) -> (result: ^ast.File, ok: bool) {
 	p := Parser{tokens = tokens, diags = diags, nested_counter = nested_seed, allow_dynamic_literals = file.feature_dynamic_literals, allow_using_stmt = file.feature_using_stmt, file_private_all = file.feature_private_file, type_names = type_names, value_names = value_names}
+	if lazy_bodies_enabled {
+		p.lazy = lazy_create()
+	}
 	if defined_names != nil {
 		p.defined_names = defined_names
 	} else {
@@ -3074,6 +3083,16 @@ parse_with_defined :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^di
 	f.type_chunks = p.type_chunks[:]
 	f.call_loc_chunks = p.call_loc_chunks[:]
 	f.owned_bytes = p.owned_bytes[:]
+	if p.lazy != nil {
+		if len(p.lazy.bodies) > 0 {
+			// The file's allocator state lives on in the lazy state: bodies
+			// are parsed after this function returns.
+			p.lazy.p = p
+			f.lazy_state = rawptr(p.lazy)
+		} else {
+			lazy_discard(p.lazy)
+		}
+	}
 	return f, true
 }
 
@@ -5195,6 +5214,11 @@ proc_poly_names_of :: proc(params: []ast.Param, returns: []ast.Param, return_typ
 
 @(private)
 parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreign: bool) -> bool {
+	// Body nesting: a procedure body parsed while another one is still open
+	// (nested procedure, procedure literal) is never deferred - the enclosing
+	// body's mangle pass renames references inside it after it is parsed.
+	p.proc_nesting += 1
+	defer p.proc_nesting -= 1
 	if ok := expect_ok(p, .Kw_Proc); !ok {
 		return false
 	}
@@ -5551,6 +5575,23 @@ parse_proc_tail :: proc(p: ^Parser, file: ^source.File, pd: ^ast.Proc, is_foreig
 	snap_bit_sets := len(p.nested_bit_sets)
 	snap_simds := len(p.nested_simd_types)
 	snap_procs := len(p.nested_procs)
+	if p.lazy != nil && p.proc_nesting == 1 {
+		// Defer the body: the token span is recorded and parsed when sema
+		// reaches this procedure (see lazy.odin). The poly scope is restored
+		// right away; the deferred parse gets its own copy of the outer scope.
+		if close_pos, id, deferred := lazy_defer_body(p, file); deferred {
+			lb := p.lazy.bodies[id]
+			lb.saved_poly_scope = make([dynamic]string, 0, len(saved_poly_scope))
+			for s in saved_poly_scope {
+				append(&lb.saved_poly_scope, s)
+			}
+			p.poly_scope = saved_poly_scope
+			pd.params = params[:]
+			pd.end_pos = close_pos
+			pd.lazy = ast.Lazy_Body_Hook{ctx = p.lazy, id = id, fetch = lazy_fetch}
+			return true
+		}
+	}
 	body, close_pos, body_ok := parse_block(p, file)
 	if !body_ok {
 		delete(params)
