@@ -1244,6 +1244,27 @@ once (correct, just slower), body-level reach closure is not in the interface
 (dump presence deltas), and `build` does not benefit until an emission cache
 lands. Every one of those degrades to a source check, never to a wrong result.
 
+### 20.5 Re-validation after later sema/backend/parser work
+
+Re-run on 2026-12-18 at main after the changes that landed since the flip
+(exports, unions, bit sets, SSA, parser2, asm, CPU features), with the same
+method as 20.1 and a fresh build of the compiler.
+
+Result: **53/53 suites agree**, 0 divergences. 42 suites retry once (the
+documented specialization-miss fallback), 11 do not, and only `odin` and `os`
+fail in both modes identically (`math` and `encoding/json` now pass, they were
+fail-equal at the time of the flip). The opt-out paths were checked on
+`strings`, `encoding/cbor` and `slice`:
+
+- `ODINC_INTERFACE_CACHE=0` against a populated store equals the plain
+  baseline (exit code, stdout, stderr, dump) and logs no `interface load`;
+- `ODINC_NO_CACHE=1` against a populated store equals a fresh no-cache run,
+  logs no `interface load`, and writes no interface file.
+
+bst check, 20 interleaved rounds on this (loaded) machine: best 109.1 -> 73.4
+ms, median 113.8 -> 75.3 ms off -> on, i.e. ~34% off the median and ~33% off
+the best - the same range as the quiet measurements above.
+
 
 
 
