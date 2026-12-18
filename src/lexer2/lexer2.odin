@@ -464,8 +464,7 @@ Lexer :: struct {
 	curr:      int, // character pos
 	read_curr: int, // pos from start
 
-	column_minus_one: int,
-	line_count:       int,
+	line_count: int,
 
 	error_count: int,
 
@@ -474,10 +473,6 @@ Lexer :: struct {
 
 @(private)
 tokenizer_err :: proc(t: ^Lexer, format: string, args: ..any) {
-	column := t.column_minus_one + 1
-	if column < 1 {
-		column = 1
-	}
 	if t.diags != nil {
 		diag.add(t.diags, t.read_curr, format, ..args)
 	}
@@ -513,7 +508,6 @@ advance_to_next_rune_slow :: proc(t: ^Lexer) #no_bounds_check {
 			}
 		}
 		t.curr_rune = r
-		t.column_minus_one += 1
 	} else {
 		t.curr = t.end
 		t.curr_rune = RUNE_EOF
@@ -523,7 +517,6 @@ advance_to_next_rune_slow :: proc(t: ^Lexer) #no_bounds_check {
 @(private)
 advance_to_next_rune :: #force_inline proc(t: ^Lexer) #no_bounds_check {
 	if t.curr_rune == '\n' {
-		t.column_minus_one = -1
 		t.line_count += 1
 	}
 	if t.read_curr < t.end {
@@ -532,7 +525,6 @@ advance_to_next_rune :: #force_inline proc(t: ^Lexer) #no_bounds_check {
 			t.curr = t.read_curr
 			t.read_curr += 1
 			t.curr_rune = rune(c)
-			t.column_minus_one += 1
 			return
 		}
 	}
@@ -544,7 +536,6 @@ advance_to_next_rune :: #force_inline proc(t: ^Lexer) #no_bounds_check {
 @(private)
 tokenizer_skip_ascii_to :: #force_inline proc(t: ^Lexer, p: int) #no_bounds_check {
 	if p > t.read_curr {
-		t.column_minus_one += p - t.read_curr
 		t.curr = p - 1
 		t.curr_rune = rune(t.file.text[p - 1])
 		t.read_curr = p
@@ -555,7 +546,6 @@ tokenizer_skip_ascii_to :: #force_inline proc(t: ^Lexer, p: int) #no_bounds_chec
 init_tokenizer :: proc(t: ^Lexer, file: ^source.File, diags: ^diag.List) {
 	t.file = file
 	t.diags = diags
-	t.column_minus_one = -1
 	t.line_count = 1
 	t.start = 0
 	t.end = len(file.text)
@@ -852,17 +842,24 @@ tokenizer_skip_whitespace :: #force_inline proc(t: ^Lexer, on_newline: bool) {
 }
 
 // SEMICOLON_AFTER mirrors the official tokenizer's semicolon_check switch:
-// after these tokens a newline becomes a semicolon. A table lookup keeps the
-// per-token cost constant (the switch was a long compare chain in our
-// codegen). A plain bool table, not a bit_set: odinc miscompiles constant
+// after these tokens a newline becomes a semicolon. Values: 0 = false,
+// 1 = true, 2 = preserve the previous insert_semicolon value (Token_Invalid and
+// Token_Comment). A plain table, not a bit_set: odinc miscompiles constant
 // bit_set membership for enums wider than 64 values.
 @(private)
-SEMICOLON_AFTER: [256]bool
+SEMICOLON_AFTER: [256]u8
 
 // ASCII_IDENT_CONTINUE is set for [A-Za-z0-9_]: the identifier scan tests one
 // table entry per byte instead of three range checks.
 @(private)
-ASCII_IDENT_CONTINUE: [256]bool
+ASCII_IDENT_CONTINUE: [256]u8
+
+@(private)
+SEMICOLON_AFTER_PTR: [^]u8
+@(private)
+ASCII_IDENT_CONTINUE_PTR: [^]u8
+@(private)
+SINGLE_CHAR_KIND_PTR: [^]Token_Kind
 
 // init_semicolon_table fills SEMICOLON_AFTER with the kinds after which a
 // newline becomes a semicolon. Explicit assignments instead of an array
@@ -871,73 +868,51 @@ ASCII_IDENT_CONTINUE: [256]bool
 @(private)
 init_semicolon_table :: proc() {
 	for c := 'a'; c <= 'z'; c += 1 {
-		ASCII_IDENT_CONTINUE[c] = true
+		ASCII_IDENT_CONTINUE[c] = 1
 	}
 	for c := 'A'; c <= 'Z'; c += 1 {
-		ASCII_IDENT_CONTINUE[c] = true
+		ASCII_IDENT_CONTINUE[c] = 1
 	}
 	for c := '0'; c <= '9'; c += 1 {
-		ASCII_IDENT_CONTINUE[c] = true
+		ASCII_IDENT_CONTINUE[c] = 1
 	}
-	ASCII_IDENT_CONTINUE['_'] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Ident)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_context)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_typeid)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_break)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_continue)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_fallthrough)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_return)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_or_return)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_or_break)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_or_continue)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Integer)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Float)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Imag)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Rune)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_String)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Uninit)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Question)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Pointer)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_CloseParen)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_CloseBracket)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_CloseBrace)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Increment)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Decrement)] = true
-	SEMICOLON_AFTER[int(Token_Kind.Token_Not)] = true
+	ASCII_IDENT_CONTINUE['_'] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Invalid)] = 2
+	SEMICOLON_AFTER[int(Token_Kind.Token_Comment)] = 2
+	SEMICOLON_AFTER[int(Token_Kind.Token_Ident)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_context)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_typeid)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_break)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_continue)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_fallthrough)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_return)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_or_return)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_or_break)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_or_continue)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Integer)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Float)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Imag)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Rune)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_String)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Uninit)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Question)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Pointer)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_CloseParen)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_CloseBracket)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_CloseBrace)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Increment)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Decrement)] = 1
+	SEMICOLON_AFTER[int(Token_Kind.Token_Not)] = 1
+	SEMICOLON_AFTER_PTR = &SEMICOLON_AFTER[0]
+	ASCII_IDENT_CONTINUE_PTR = &ASCII_IDENT_CONTINUE[0]
+	SINGLE_CHAR_KIND_PTR = &SINGLE_CHAR_KIND[0]
 }
 
 @(private)
 semicolon_check :: #force_inline proc(t: ^Lexer, token: ^Token) #no_bounds_check {
-	#partial switch token.kind {
-	case .Token_Invalid, .Token_Comment:
-		// Preserve insert_semicolon info
-	case .Token_Ident,
-	     .Token_context,
-	     .Token_typeid,
-	     .Token_break,
-	     .Token_continue,
-	     .Token_fallthrough,
-	     .Token_return,
-	     .Token_or_return,
-	     .Token_or_break,
-	     .Token_or_continue,
-	     .Token_Integer,
-	     .Token_Float,
-	     .Token_Imag,
-	     .Token_Rune,
-	     .Token_String,
-	     .Token_Uninit,
-	     .Token_Question,
-	     .Token_Pointer,
-	     .Token_CloseParen,
-	     .Token_CloseBracket,
-	     .Token_CloseBrace,
-	     .Token_Increment,
-	     .Token_Decrement,
-	     .Token_Not:
-		t.insert_semicolon = true
-	case:
-		t.insert_semicolon = SEMICOLON_AFTER[u8(token.kind)]
+	v := SEMICOLON_AFTER_PTR[u8(token.kind)]
+	if v != 2 {
+		t.insert_semicolon = v == 1
 	}
 }
 
@@ -966,7 +941,7 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	if rune_is_letter(curr_rune) {
 		token.kind = .Token_Ident
 		p := t.read_curr
-		for p < t.end && ASCII_IDENT_CONTINUE[text[p]] {
+		for p < t.end && ASCII_IDENT_CONTINUE_PTR[text[p]] != 0 {
 			p += 1
 		}
 		tokenizer_skip_ascii_to(t, p)
@@ -1006,7 +981,7 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	// Fast path for one-rune tokens: a table load instead of the long
 	// compare chain the full switch compiles to.
 	if u32(curr_rune) < 0x80 {
-		if single := SINGLE_CHAR_KIND[u8(curr_rune)]; single != .Token_Invalid {
+		if single := SINGLE_CHAR_KIND_PTR[u8(curr_rune)]; single != .Token_Invalid {
 			token.kind = single
 			advance_to_next_rune(t)
 			finish_token(t, token)
@@ -1019,7 +994,7 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	case RUNE_EOF:
 		token.kind = .Token_EOF
 		if t.insert_semicolon {
-			t.insert_semicolon = SEMICOLON_AFTER[u8(token.kind)] // EOF consumed
+			t.insert_semicolon = SEMICOLON_AFTER_PTR[u8(token.kind)] == 1 // EOF consumed
 			token.text = "\n"
 			token.kind = .Token_Semicolon
 			token.end = token.pos
@@ -1027,14 +1002,14 @@ tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 		}
 
 	case '\n':
-		t.insert_semicolon = SEMICOLON_AFTER[u8(token.kind)]
+		t.insert_semicolon = SEMICOLON_AFTER_PTR[u8(token.kind)] == 1
 		token.text = "\n"
 		token.kind = .Token_Semicolon
 		token.end = token.pos + 1
 		return
 
 	case '\\':
-		t.insert_semicolon = SEMICOLON_AFTER[u8(token.kind)]
+		t.insert_semicolon = SEMICOLON_AFTER_PTR[u8(token.kind)] == 1
 		tokenizer_get_token(t, token)
 		if token.line == u32(current_line) {
 			tokenizer_err_at(t, current_pos + 1, "Expected a newline after \\")
