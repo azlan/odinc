@@ -391,6 +391,8 @@ KEYWORD_HASH_TABLE_MASK :: KEYWORD_HASH_TABLE_COUNT - 1
 
 @(private)
 keyword_hash_table: [KEYWORD_HASH_TABLE_COUNT]Keyword_Hash_Entry
+@(private)
+KEYWORD_HASH_TABLE_PTR: [^]Keyword_Hash_Entry
 
 @(private)
 min_keyword_size :: 2
@@ -398,6 +400,8 @@ min_keyword_size :: 2
 max_keyword_size: int = 11
 @(private)
 keyword_indices: [16]bool
+@(private)
+keyword_len_mask: u32
 @(private)
 keyword_first_letters: u32
 @(private)
@@ -424,6 +428,7 @@ add_keyword_hash_entry :: proc(s: string, kind: Token_Kind) {
 		max_keyword_size = len(s)
 	}
 	keyword_indices[len(s)] = true
+	keyword_len_mask |= 1 << u32(len(s))
 	keyword_first_letters |= 1 << (u32(s[0]) - 'a')
 
 	hash := keyword_hash(s)
@@ -447,6 +452,7 @@ init_keyword_hash_table :: proc() {
 	}
 	// Legacy alias kept by the official tokenizer.
 	add_keyword_hash_entry("notin", .Token_not_in)
+	KEYWORD_HASH_TABLE_PTR = &keyword_hash_table[0]
 }
 
 // ---------------------------------------------------------------------------
@@ -855,9 +861,14 @@ SEMICOLON_AFTER: [256]u8
 ASCII_IDENT_CONTINUE: [256]u8
 
 @(private)
+ASCII_IDENT_START: [256]u8
+
+@(private)
 SEMICOLON_AFTER_PTR: [^]u8
 @(private)
 ASCII_IDENT_CONTINUE_PTR: [^]u8
+@(private)
+ASCII_IDENT_START_PTR: [^]u8
 @(private)
 SINGLE_CHAR_KIND_PTR: [^]Token_Kind
 
@@ -869,14 +880,17 @@ SINGLE_CHAR_KIND_PTR: [^]Token_Kind
 init_semicolon_table :: proc() {
 	for c := 'a'; c <= 'z'; c += 1 {
 		ASCII_IDENT_CONTINUE[c] = 1
+		ASCII_IDENT_START[c] = 1
 	}
 	for c := 'A'; c <= 'Z'; c += 1 {
 		ASCII_IDENT_CONTINUE[c] = 1
+		ASCII_IDENT_START[c] = 1
 	}
 	for c := '0'; c <= '9'; c += 1 {
 		ASCII_IDENT_CONTINUE[c] = 1
 	}
 	ASCII_IDENT_CONTINUE['_'] = 1
+	ASCII_IDENT_START['_'] = 1
 	SEMICOLON_AFTER[int(Token_Kind.Token_Invalid)] = 2
 	SEMICOLON_AFTER[int(Token_Kind.Token_Comment)] = 2
 	SEMICOLON_AFTER[int(Token_Kind.Token_Ident)] = 1
@@ -905,6 +919,7 @@ init_semicolon_table :: proc() {
 	SEMICOLON_AFTER[int(Token_Kind.Token_Not)] = 1
 	SEMICOLON_AFTER_PTR = &SEMICOLON_AFTER[0]
 	ASCII_IDENT_CONTINUE_PTR = &ASCII_IDENT_CONTINUE[0]
+	ASCII_IDENT_START_PTR = &ASCII_IDENT_START[0]
 	SINGLE_CHAR_KIND_PTR = &SINGLE_CHAR_KIND[0]
 }
 
@@ -924,414 +939,729 @@ finish_token :: #force_inline proc(t: ^Lexer, token: ^Token) #no_bounds_check {
 	semicolon_check(t, token)
 }
 
+
+// Cold literal/comment helpers. They take the tokenizer state positioned by
+// the caller (see tokenizer_get_token) and finish the token through the
+// original tokenizer routines, so their diagnostics stay identical.
+
 @(private)
-tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
-	text := t.file.text
-	tokenizer_skip_whitespace(t, t.insert_semicolon)
-
-	token.kind = .Token_Invalid
-	token.pos = u32(t.curr)
-	token.line = u32(t.line_count)
-	token.end = u32(t.curr)
-
-	current_pos := t.curr
-	current_line := t.line_count
-
-	curr_rune := t.curr_rune
-	if rune_is_letter(curr_rune) {
-		token.kind = .Token_Ident
-		p := t.read_curr
-		for p < t.end && ASCII_IDENT_CONTINUE_PTR[text[p]] != 0 {
-			p += 1
+scan_rune_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
+	valid := true
+	n := 0
+	for {
+		r := t.curr_rune
+		if r == '\n' || r < 0 {
+			tokenizer_err(t, "Rune literal not terminated")
+			break
 		}
-		tokenizer_skip_ascii_to(t, p)
-		for rune_is_letter_or_digit(t.curr_rune) {
-			advance_to_next_rune(t)
+		advance_to_next_rune(t)
+		if r == '\'' {
+			break
 		}
-
-		token.text = text[int(token.pos):t.curr]
-		token.end = u32(t.curr)
-
-		// Heavily optimize to make it faster to find keywords
-		if could_be_keyword(token.text) {
-			hash := keyword_hash(token.text)
-			index := hash & KEYWORD_HASH_TABLE_MASK
-			entry := &keyword_hash_table[index]
-			if entry.kind != .Token_Invalid && entry.hash == hash {
-				if entry.text == token.text {
-					token.kind = entry.kind
-					if token.kind == .Token_not_in && len(entry.text) == 5 {
-						tokenizer_err_at(t, int(token.pos), "Did you mean 'not_in'?")
-					}
-				}
+		n += 1
+		if r == '\\' {
+			if !scan_escape(t) {
+				valid = false
 			}
-		}
-
-		semicolon_check(t, token)
-		return
-	}
-
-	switch curr_rune {
-	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		scan_number_to_token(t, token, false)
-		semicolon_check(t, token)
-		return
-	}
-
-	// Fast path for one-rune tokens: a table load instead of the long
-	// compare chain the full switch compiles to.
-	if u32(curr_rune) < 0x80 {
-		if single := SINGLE_CHAR_KIND_PTR[u8(curr_rune)]; single != .Token_Invalid {
-			token.kind = single
-			advance_to_next_rune(t)
-			finish_token(t, token)
-			return
 		}
 	}
+	if valid && n != 1 {
+		tokenizer_err_at(t, int(token.pos), "Invalid rune literal")
+	}
+	finish_token(t, token)
+}
 
-	advance_to_next_rune(t)
-	switch curr_rune {
-	case RUNE_EOF:
-		token.kind = .Token_EOF
-		if t.insert_semicolon {
-			t.insert_semicolon = SEMICOLON_AFTER_PTR[u8(token.kind)] == 1 // EOF consumed
-			token.text = "\n"
-			token.kind = .Token_Semicolon
-			token.end = token.pos
-			return
-		}
-
-	case '\n':
-		t.insert_semicolon = SEMICOLON_AFTER_PTR[u8(token.kind)] == 1
-		token.text = "\n"
-		token.kind = .Token_Semicolon
-		token.end = token.pos + 1
-		return
-
-	case '\\':
-		t.insert_semicolon = SEMICOLON_AFTER_PTR[u8(token.kind)] == 1
-		tokenizer_get_token(t, token)
-		if token.line == u32(current_line) {
-			tokenizer_err_at(t, current_pos + 1, "Expected a newline after \\")
-		}
-		// tokenizer_get_token has been called already, return early
-		return
-
-	case '\'': // Rune Literal
-		token.kind = .Token_Rune
-		quote := curr_rune
-		valid := true
-		n := 0
-		for {
-			r := t.curr_rune
-			if r == '\n' || r < 0 {
-				tokenizer_err(t, "Rune literal not terminated")
-				break
-			}
-			advance_to_next_rune(t)
-			if r == quote {
-				break
-			}
-			n += 1
-			if r == '\\' {
-				if !scan_escape(t) {
-					valid = false
-				}
-			}
-		}
-		if valid && n != 1 {
-			tokenizer_err_at(t, int(token.pos), "Invalid rune literal")
-		}
-		finish_token(t, token)
-		return
-
-	case '`', '"': // Raw String Literal / String Literal
-		quote := curr_rune
-		token.kind = .Token_String
-		if curr_rune == '"' {
-			// Python-style triple-quoted string literal `"""..."""`.
-			if t.curr_rune == '"' && peek_byte(t, 0) == '"' {
-				advance_to_next_rune(t) // consume the second opening `"`
-				advance_to_next_rune(t) // consume the third opening `"`
-				for {
-					r := t.curr_rune
-					if r < 0 {
-						tokenizer_err(t, "Triple-quote multi-line string literal not terminated")
-						break
-					}
-					advance_to_next_rune(t)
-					if r == quote && t.curr_rune == '"' && peek_byte(t, 0) == '"' {
-						advance_to_next_rune(t) // consume the second closing `"`
-						advance_to_next_rune(t) // consume the third closing `"`
-						break
-					}
-					if r == '\\' {
-						scan_escape(t)
-					}
-				}
-				finish_token(t, token)
-				return
-			}
+@(private)
+scan_string_token :: proc(t: ^Lexer, token: ^Token, quote: rune) #no_bounds_check {
+	if quote == '"' {
+		// Python-style triple-quoted string literal `"""..."""`.
+		if t.curr_rune == '"' && peek_byte(t, 0) == '"' {
+			advance_to_next_rune(t) // consume the second opening `"`
+			advance_to_next_rune(t) // consume the third opening `"`
 			for {
 				r := t.curr_rune
-				if r == '\n' || r < 0 {
-					tokenizer_err(t, "String literal not terminated")
+				if r < 0 {
+					tokenizer_err(t, "Triple-quote multi-line string literal not terminated")
 					break
 				}
 				advance_to_next_rune(t)
-				if r == quote {
+				if r == quote && t.curr_rune == '"' && peek_byte(t, 0) == '"' {
+					advance_to_next_rune(t) // consume the second closing `"`
+					advance_to_next_rune(t) // consume the third closing `"`
 					break
 				}
 				if r == '\\' {
 					scan_escape(t)
 				}
 			}
-		} else {
-			if t.curr_rune == '`' && peek_byte(t, 0) == '`' {
-				advance_to_next_rune(t) // consume the second opening ```
-				advance_to_next_rune(t) // consume the third opening ```
-				for {
-					r := t.curr_rune
-					if r < 0 {
-						tokenizer_err(t, "Triple-quote multi-line string literal not terminated")
-						break
-					}
-					advance_to_next_rune(t)
-					if r == quote && t.curr_rune == '`' && peek_byte(t, 0) == '`' {
-						advance_to_next_rune(t) // consume the second closing ```
-						advance_to_next_rune(t) // consume the third closing ```
-						break
-					}
-				}
-				finish_token(t, token)
-				return
+			finish_token(t, token)
+			return
+		}
+		for {
+			r := t.curr_rune
+			if r == '\n' || r < 0 {
+				tokenizer_err(t, "String literal not terminated")
+				break
 			}
+			advance_to_next_rune(t)
+			if r == quote {
+				break
+			}
+			if r == '\\' {
+				scan_escape(t)
+			}
+		}
+	} else {
+		if t.curr_rune == '`' && peek_byte(t, 0) == '`' {
+			advance_to_next_rune(t) // consume the second opening ```
+			advance_to_next_rune(t) // consume the third opening ```
 			for {
 				r := t.curr_rune
 				if r < 0 {
-					tokenizer_err(t, "String literal not terminated")
+					tokenizer_err(t, "Triple-quote multi-line string literal not terminated")
 					break
 				}
 				advance_to_next_rune(t)
-				if r == quote {
+				if r == quote && t.curr_rune == '`' && peek_byte(t, 0) == '`' {
+					advance_to_next_rune(t) // consume the second closing ```
+					advance_to_next_rune(t) // consume the third closing ```
 					break
 				}
 			}
+			finish_token(t, token)
+			return
 		}
-		finish_token(t, token)
-		return
-
-	case '.':
-		token.kind = .Token_Period
-		switch t.curr_rune {
-		case '.':
-			advance_to_next_rune(t)
-			token.kind = .Token_Ellipsis
-			if t.curr_rune == '<' {
-				advance_to_next_rune(t)
-				token.kind = .Token_RangeHalf
-			} else if t.curr_rune == '=' {
-				advance_to_next_rune(t)
-				token.kind = .Token_RangeFull
+		for {
+			r := t.curr_rune
+			if r < 0 {
+				tokenizer_err(t, "String literal not terminated")
+				break
 			}
-		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-			scan_number_to_token(t, token, true)
-		}
-
-	case '%':
-		token.kind = .Token_Mod
-		switch t.curr_rune {
-		case '=':
 			advance_to_next_rune(t)
-			token.kind = .Token_ModEq
-		case '%':
-			token.kind = .Token_ModMod
-			advance_to_next_rune(t)
-			if t.curr_rune == '=' {
-				token.kind = .Token_ModModEq
-				advance_to_next_rune(t)
+			if r == quote {
+				break
 			}
 		}
+	}
+	finish_token(t, token)
+}
 
-	case '*':
-		token.kind = .Token_Mul
-		if t.curr_rune == '=' {
+// scan_block_comment_token expects t at the `*` of the opening `/*`.
+@(private)
+scan_block_comment_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
+	advance_to_next_rune(t)
+	for comment_scope := 1; comment_scope > 0; {
+		if t.curr_rune == RUNE_EOF {
+			tokenizer_err(t, "Multi-line comment not terminated")
+			break
+		} else if t.curr_rune == '/' {
 			advance_to_next_rune(t)
-			token.kind = .Token_MulEq
+			if t.curr_rune == '*' {
+				advance_to_next_rune(t)
+				comment_scope += 1
+			}
 		} else if t.curr_rune == '*' {
 			advance_to_next_rune(t)
-			token.kind = .Token_MulMul
-		}
-	case '=':
-		token.kind = .Token_Eq
-		if t.curr_rune == '=' {
-			advance_to_next_rune(t)
-			token.kind = .Token_CmpEq
-		}
-	case '~':
-		token.kind = .Token_Xor
-		if t.curr_rune == '=' {
-			advance_to_next_rune(t)
-			token.kind = .Token_XorEq
-		}
-	case '!':
-		token.kind = .Token_Not
-		if t.curr_rune == '=' {
-			advance_to_next_rune(t)
-			token.kind = .Token_NotEq
-		}
-	case '+':
-		token.kind = .Token_Add
-		switch t.curr_rune {
-		case '=':
-			advance_to_next_rune(t)
-			token.kind = .Token_AddEq
-		case '+':
-			advance_to_next_rune(t)
-			token.kind = .Token_Increment
-		}
-	case '-':
-		token.kind = .Token_Sub
-		switch t.curr_rune {
-		case '=':
-			advance_to_next_rune(t)
-			token.kind = .Token_SubEq
-		case '-':
-			advance_to_next_rune(t)
-			token.kind = .Token_Decrement
-			if t.curr_rune == '-' {
+			if t.curr_rune == '/' {
 				advance_to_next_rune(t)
-				token.kind = .Token_Uninit
+				comment_scope -= 1
 			}
-		case '>':
+		} else {
 			advance_to_next_rune(t)
-			token.kind = .Token_ArrowRight
 		}
-	case '#':
-		token.kind = .Token_Hash
-		if t.curr_rune == '!' {
-			token.kind = .Token_Comment
-			tokenizer_skip_line(t)
-		} else if t.curr_rune == '+' {
-			token.kind = .Token_FileTag
+	}
+	finish_token(t, token)
+}
 
-			// Skip until end of line or until we hit what is probably a comment.
-			// The parsing of tags happens in the parser.
-			for t.curr_rune != RUNE_EOF {
-				if t.curr_rune == '\n' {
-					break
-				}
-				if t.curr_rune == '/' {
-					break
-				}
-				advance_to_next_rune(t)
-			}
+// scan_file_tag_token expects t at the `+` of `#+`.
+@(private)
+scan_file_tag_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
+	// Skip until end of line or until we hit what is probably a comment.
+	// The parsing of tags happens in the parser.
+	for t.curr_rune != RUNE_EOF {
+		if t.curr_rune == '\n' {
+			break
 		}
-	case '/':
-		token.kind = .Token_Quo
-		switch t.curr_rune {
-		case '/':
-			token.kind = .Token_Comment
-			tokenizer_skip_line(t)
-		case '*':
-			token.kind = .Token_Comment
-			advance_to_next_rune(t)
-			for comment_scope := 1; comment_scope > 0; {
-				if t.curr_rune == RUNE_EOF {
-					tokenizer_err(t, "Multi-line comment not terminated")
-					break
-				} else if t.curr_rune == '/' {
-					advance_to_next_rune(t)
-					if t.curr_rune == '*' {
-						advance_to_next_rune(t)
-						comment_scope += 1
-					}
-				} else if t.curr_rune == '*' {
-					advance_to_next_rune(t)
-					if t.curr_rune == '/' {
-						advance_to_next_rune(t)
-						comment_scope -= 1
-					}
-				} else {
-					advance_to_next_rune(t)
-				}
-			}
-		case '=':
-			advance_to_next_rune(t)
-			token.kind = .Token_QuoEq
+		if t.curr_rune == '/' {
+			break
 		}
-	case '<':
-		token.kind = .Token_Lt
-		switch t.curr_rune {
-		case '=':
-			token.kind = .Token_LtEq
-			advance_to_next_rune(t)
-		case '<':
-			token.kind = .Token_Shl
-			advance_to_next_rune(t)
-			if t.curr_rune == '=' {
-				token.kind = .Token_ShlEq
-				advance_to_next_rune(t)
+		advance_to_next_rune(t)
+	}
+	finish_token(t, token)
+}
+
+@(private)
+scan_line_comment_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
+	tokenizer_skip_line(t)
+	finish_token(t, token)
+}
+
+
+@(private)
+tokenizer_get_token :: proc(t: ^Lexer, token: ^Token) #no_bounds_check {
+	text := t.file.text
+	bytes := cast([^]u8)raw_data(text)
+	end := t.end
+	curr_rune := t.curr_rune
+	curr := t.curr
+	read_curr := t.read_curr
+	line_count := t.line_count
+	insert_semicolon := t.insert_semicolon
+
+	// Fast whitespace run. Newlines are consumed (and counted) only when no
+	// semicolon is pending.
+	if insert_semicolon {
+		for curr < end {
+			b := bytes[curr]
+			if b != ' ' && b != '\t' && b != '\r' {
+				break
 			}
+			curr += 1
 		}
-	case '>':
-		token.kind = .Token_Gt
-		switch t.curr_rune {
-		case '=':
-			token.kind = .Token_GtEq
-			advance_to_next_rune(t)
-		case '>':
-			token.kind = .Token_Shr
-			advance_to_next_rune(t)
-			if t.curr_rune == '=' {
-				token.kind = .Token_ShrEq
-				advance_to_next_rune(t)
+	} else {
+		for curr < end {
+			b := bytes[curr]
+			if b == ' ' || b == '\t' || b == '\r' {
+				curr += 1
+				continue
 			}
+			if b == '\n' {
+				line_count += 1
+				curr += 1
+				continue
+			}
+			break
 		}
-	case '&':
-		token.kind = .Token_And
-		switch t.curr_rune {
-		case '~':
-			token.kind = .Token_AndNot
-			advance_to_next_rune(t)
-			if t.curr_rune == '=' {
-				token.kind = .Token_AndNotEq
-				advance_to_next_rune(t)
+	}
+	if curr != t.curr {
+		// Consumed at least one ASCII whitespace byte. Decode the rune now at
+		// `curr` (or become EOF).
+		if curr < end {
+			nb := bytes[curr]
+			if nb != 0 && nb < 0x80 {
+				read_curr = curr + 1
+				curr_rune = rune(nb)
+			} else {
+				t.curr = curr
+				t.read_curr = curr
+				advance_to_next_rune_slow(t)
+				curr = t.curr
+				read_curr = t.read_curr
+				curr_rune = t.curr_rune
 			}
-		case '=':
-			token.kind = .Token_AndEq
-			advance_to_next_rune(t)
-		case '&':
-			token.kind = .Token_CmpAnd
-			advance_to_next_rune(t)
-			if t.curr_rune == '=' {
-				token.kind = .Token_CmpAndEq
-				advance_to_next_rune(t)
-			}
-		}
-	case '|':
-		token.kind = .Token_Or
-		switch t.curr_rune {
-		case '=':
-			token.kind = .Token_OrEq
-			advance_to_next_rune(t)
-		case '|':
-			token.kind = .Token_CmpOr
-			advance_to_next_rune(t)
-			if t.curr_rune == '=' {
-				token.kind = .Token_CmpOrEq
-				advance_to_next_rune(t)
-			}
-		}
-	case:
-		token.kind = .Token_Invalid
-		if curr_rune != RUNE_BOM {
-			tokenizer_err_at(t, int(token.pos), "Illegal character: %c (%d)", curr_rune, curr_rune)
+		} else {
+			curr = end
+			read_curr = end
+			curr_rune = RUNE_EOF
 		}
 	}
 
-	finish_token(t, token)
+	tok_pos := curr
+	tok_line := line_count
+	kind := Token_Kind.Token_Invalid
+	next_p := read_curr
+	override := false
+	override_text := ""
+	override_end := u32(0)
+
+	c := curr_rune
+	is_ident := false
+	if c >= 0 && c < 0x80 {
+		is_ident = ASCII_IDENT_START_PTR[u8(c)] != 0
+	} else if c >= 0 {
+		is_ident = rune_is_letter(c)
+	}
+
+	if is_ident {
+		if c >= 0 && c < 0x80 {
+			q := read_curr
+			for q < end && ASCII_IDENT_CONTINUE_PTR[bytes[q]] != 0 {
+				q += 1
+			}
+			if q < end && bytes[q] >= 0x80 {
+				// Unicode identifier continuation: finish with the rune loop.
+				if q > read_curr {
+					t.curr = q - 1
+					t.curr_rune = rune(bytes[q - 1])
+				} else {
+					t.curr = curr
+					t.curr_rune = c
+				}
+				t.read_curr = q
+				t.line_count = line_count
+				t.insert_semicolon = insert_semicolon
+				for rune_is_letter_or_digit(t.curr_rune) {
+					advance_to_next_rune(t)
+				}
+				token.kind = .Token_Ident
+				token.pos = u32(tok_pos)
+				token.line = u32(tok_line)
+				token.end = u32(t.curr)
+				token.text = text[tok_pos:t.curr]
+				semicolon_check(t, token)
+				return
+			}
+			kind = .Token_Ident
+			n := q - tok_pos
+			if n >= 2 && n <= 11 && ((keyword_len_mask >> u32(n)) & 1) != 0 {
+				b0 := bytes[tok_pos]
+				if b0 >= 'a' && b0 <= 'z' && ((keyword_first_letters >> u32(b0 - 'a')) & 1) != 0 {
+					hash := u32(n) + u32(b0) + 3 * u32(bytes[tok_pos + 1]) + 26 * u32(bytes[q - 1])
+					entry := &KEYWORD_HASH_TABLE_PTR[hash & KEYWORD_HASH_TABLE_MASK]
+					if entry.kind != .Token_Invalid && entry.hash == hash {
+						if entry.text == text[tok_pos:q] {
+							kind = entry.kind
+							if kind == .Token_not_in && len(entry.text) == 5 {
+								tokenizer_err_at(t, int(tok_pos), "Did you mean 'not_in'?")
+							}
+						}
+					}
+				}
+			}
+			next_p = q
+		} else {
+			// Non-ASCII identifier start: original rune-based path.
+			t.curr = curr
+			t.read_curr = read_curr
+			t.curr_rune = curr_rune
+			t.line_count = line_count
+			t.insert_semicolon = insert_semicolon
+			p := t.read_curr
+			for p < t.end && ASCII_IDENT_CONTINUE_PTR[bytes[p]] != 0 {
+				p += 1
+			}
+			tokenizer_skip_ascii_to(t, p)
+			for rune_is_letter_or_digit(t.curr_rune) {
+				advance_to_next_rune(t)
+			}
+			token.kind = .Token_Ident
+			token.pos = u32(tok_pos)
+			token.line = u32(tok_line)
+			token.end = u32(t.curr)
+			token.text = text[tok_pos:t.curr]
+			semicolon_check(t, token)
+			return
+		}
+	} else if c == RUNE_EOF {
+		if insert_semicolon {
+			kind = .Token_Semicolon
+			override = true
+			override_text = "\n"
+			override_end = u32(tok_pos)
+		} else {
+			kind = .Token_EOF
+			override = true
+			override_text = ""
+			override_end = u32(tok_pos)
+		}
+		next_p = read_curr
+	} else if c >= 0 && c < 0x80 {
+		b := u8(c)
+		if b >= '0' && b <= '9' {
+			t.curr = curr
+			t.read_curr = read_curr
+			t.curr_rune = curr_rune
+			t.line_count = line_count
+			t.insert_semicolon = insert_semicolon
+			scan_number_to_token(t, token, false)
+			semicolon_check(t, token)
+			return
+		}
+		sk := SINGLE_CHAR_KIND_PTR[b]
+		if sk != .Token_Invalid {
+			kind = sk
+			next_p = read_curr
+		} else {
+			switch b {
+			case '\n':
+				kind = .Token_Semicolon
+				override = true
+				override_text = "\n"
+				override_end = u32(tok_pos + 1)
+				line_count += 1
+				next_p = read_curr
+			case '\\':
+				t.curr = curr
+				t.read_curr = read_curr
+				t.curr_rune = curr_rune
+				t.line_count = line_count
+				t.insert_semicolon = insert_semicolon
+				current_line := tok_line
+				advance_to_next_rune(t)
+				t.insert_semicolon = false
+				tokenizer_get_token(t, token)
+				if token.line == u32(current_line) {
+					tokenizer_err_at(t, tok_pos + 1, "Expected a newline after \\")
+				}
+				return
+			case '\'':
+				t.curr = curr
+				t.read_curr = read_curr
+				t.curr_rune = curr_rune
+				t.line_count = line_count
+				t.insert_semicolon = insert_semicolon
+				advance_to_next_rune(t)
+				token.kind = .Token_Rune
+				token.pos = u32(tok_pos)
+				token.line = u32(tok_line)
+				scan_rune_token(t, token)
+				return
+			case '`', '"':
+				t.curr = curr
+				t.read_curr = read_curr
+				t.curr_rune = curr_rune
+				t.line_count = line_count
+				t.insert_semicolon = insert_semicolon
+				advance_to_next_rune(t)
+				token.kind = .Token_String
+				token.pos = u32(tok_pos)
+				token.line = u32(tok_line)
+				scan_string_token(t, token, c)
+				return
+			case '.':
+				kind = .Token_Period
+				p := read_curr
+				if p < end {
+					b0 := bytes[p]
+					if b0 == '.' {
+						kind = .Token_Ellipsis
+						p += 1
+						if p < end {
+							if bytes[p] == '<' {
+								kind = .Token_RangeHalf
+								p += 1
+							} else if bytes[p] == '=' {
+								kind = .Token_RangeFull
+								p += 1
+							}
+						}
+						next_p = p
+					} else if b0 >= '0' && b0 <= '9' {
+						t.curr = curr
+						t.read_curr = read_curr
+						t.curr_rune = curr_rune
+						t.line_count = line_count
+						t.insert_semicolon = insert_semicolon
+						advance_to_next_rune(t)
+						scan_number_to_token(t, token, true)
+						finish_token(t, token)
+						return
+					} else {
+						next_p = p
+					}
+				} else {
+					next_p = p
+				}
+			case '%':
+				kind = .Token_Mod
+				p := read_curr
+				if p < end {
+					if bytes[p] == '=' {
+						kind = .Token_ModEq
+						p += 1
+					} else if bytes[p] == '%' {
+						kind = .Token_ModMod
+						p += 1
+						if p < end && bytes[p] == '=' {
+							kind = .Token_ModModEq
+							p += 1
+						}
+					}
+				}
+				next_p = p
+			case '*':
+				kind = .Token_Mul
+				p := read_curr
+				if p < end {
+					if bytes[p] == '=' {
+						kind = .Token_MulEq
+						p += 1
+					} else if bytes[p] == '*' {
+						kind = .Token_MulMul
+						p += 1
+					}
+				}
+				next_p = p
+			case '=':
+				kind = .Token_Eq
+				p := read_curr
+				if p < end && bytes[p] == '=' {
+					kind = .Token_CmpEq
+					p += 1
+				}
+				next_p = p
+			case '~':
+				kind = .Token_Xor
+				p := read_curr
+				if p < end && bytes[p] == '=' {
+					kind = .Token_XorEq
+					p += 1
+				}
+				next_p = p
+			case '!':
+				kind = .Token_Not
+				p := read_curr
+				if p < end && bytes[p] == '=' {
+					kind = .Token_NotEq
+					p += 1
+				}
+				next_p = p
+			case '+':
+				kind = .Token_Add
+				p := read_curr
+				if p < end {
+					if bytes[p] == '=' {
+						kind = .Token_AddEq
+						p += 1
+					} else if bytes[p] == '+' {
+						kind = .Token_Increment
+						p += 1
+					}
+				}
+				next_p = p
+			case '-':
+				kind = .Token_Sub
+				p := read_curr
+				if p < end {
+					if bytes[p] == '=' {
+						kind = .Token_SubEq
+						p += 1
+					} else if bytes[p] == '-' {
+						kind = .Token_Decrement
+						p += 1
+						if p < end && bytes[p] == '-' {
+							kind = .Token_Uninit
+							p += 1
+						}
+					} else if bytes[p] == '>' {
+						kind = .Token_ArrowRight
+						p += 1
+					}
+				}
+				next_p = p
+			case '#':
+				p := read_curr
+				if p < end && bytes[p] == '!' {
+					q := p + 1
+					for q < end {
+						bb := bytes[q]
+						if bb == '\n' || bb == 0 || bb >= 0x80 {
+							break
+						}
+						q += 1
+					}
+					if q < end && (bytes[q] == 0 || bytes[q] >= 0x80) {
+						t.curr = p
+						t.read_curr = p + 1
+						t.curr_rune = '!'
+						t.line_count = line_count
+						t.insert_semicolon = insert_semicolon
+						token.kind = .Token_Comment
+						token.pos = u32(tok_pos)
+						token.line = u32(tok_line)
+						scan_line_comment_token(t, token)
+						return
+					}
+					kind = .Token_Comment
+					next_p = q
+				} else if p < end && bytes[p] == '+' {
+					t.curr = curr
+					t.read_curr = read_curr
+					t.curr_rune = curr_rune
+					t.line_count = line_count
+					t.insert_semicolon = insert_semicolon
+					advance_to_next_rune(t)
+					token.kind = .Token_FileTag
+					token.pos = u32(tok_pos)
+					token.line = u32(tok_line)
+					scan_file_tag_token(t, token)
+					return
+				} else {
+					kind = .Token_Hash
+					next_p = p
+				}
+			case '/':
+				kind = .Token_Quo
+				p := read_curr
+				if p < end {
+					b0 := bytes[p]
+					if b0 == '=' {
+						kind = .Token_QuoEq
+						p += 1
+						next_p = p
+					} else if b0 == '/' {
+						q := p + 1
+						for q < end {
+							bb := bytes[q]
+							if bb == '\n' || bb == 0 || bb >= 0x80 {
+								break
+							}
+							q += 1
+						}
+						if q < end && (bytes[q] == 0 || bytes[q] >= 0x80) {
+							t.curr = p
+							t.read_curr = p + 1
+							t.curr_rune = '/'
+							t.line_count = line_count
+							t.insert_semicolon = insert_semicolon
+							token.kind = .Token_Comment
+							token.pos = u32(tok_pos)
+							token.line = u32(tok_line)
+							scan_line_comment_token(t, token)
+							return
+						}
+						kind = .Token_Comment
+						next_p = q
+					} else if b0 == '*' {
+						t.curr = curr
+						t.read_curr = read_curr
+						t.curr_rune = curr_rune
+						t.line_count = line_count
+						t.insert_semicolon = insert_semicolon
+						advance_to_next_rune(t)
+						token.kind = .Token_Comment
+						token.pos = u32(tok_pos)
+						token.line = u32(tok_line)
+						scan_block_comment_token(t, token)
+						return
+					} else {
+						next_p = p
+					}
+				} else {
+					next_p = p
+				}
+			case '<':
+				kind = .Token_Lt
+				p := read_curr
+				if p < end {
+					if bytes[p] == '=' {
+						kind = .Token_LtEq
+						p += 1
+					} else if bytes[p] == '<' {
+						kind = .Token_Shl
+						p += 1
+						if p < end && bytes[p] == '=' {
+							kind = .Token_ShlEq
+							p += 1
+						}
+					}
+				}
+				next_p = p
+			case '>':
+				kind = .Token_Gt
+				p := read_curr
+				if p < end {
+					if bytes[p] == '=' {
+						kind = .Token_GtEq
+						p += 1
+					} else if bytes[p] == '>' {
+						kind = .Token_Shr
+						p += 1
+						if p < end && bytes[p] == '=' {
+							kind = .Token_ShrEq
+							p += 1
+						}
+					}
+				}
+				next_p = p
+			case '&':
+				kind = .Token_And
+				p := read_curr
+				if p < end {
+					b0 := bytes[p]
+					if b0 == '~' {
+						kind = .Token_AndNot
+						p += 1
+						if p < end && bytes[p] == '=' {
+							kind = .Token_AndNotEq
+							p += 1
+						}
+					} else if b0 == '=' {
+						kind = .Token_AndEq
+						p += 1
+					} else if b0 == '&' {
+						kind = .Token_CmpAnd
+						p += 1
+						if p < end && bytes[p] == '=' {
+							kind = .Token_CmpAndEq
+							p += 1
+						}
+					}
+				}
+				next_p = p
+			case '|':
+				kind = .Token_Or
+				p := read_curr
+				if p < end {
+					if bytes[p] == '=' {
+						kind = .Token_OrEq
+						p += 1
+					} else if bytes[p] == '|' {
+						kind = .Token_CmpOr
+						p += 1
+						if p < end && bytes[p] == '=' {
+							kind = .Token_CmpOrEq
+							p += 1
+						}
+					}
+				}
+				next_p = p
+			case:
+				kind = .Token_Invalid
+				tokenizer_err_at(t, int(tok_pos), "Illegal character: %c (%d)", c, c)
+				next_p = read_curr
+			}
+		}
+	} else {
+		kind = .Token_Invalid
+		if c != RUNE_BOM {
+			tokenizer_err_at(t, int(tok_pos), "Illegal character: %c (%d)", c, c)
+		}
+		next_p = read_curr
+	}
+
+	// Advance the rune state to `next_p` and build the token.
+	if next_p < end {
+		nb := bytes[next_p]
+		if nb != 0 && nb < 0x80 {
+			curr = next_p
+			read_curr = next_p + 1
+			curr_rune = rune(nb)
+		} else {
+			t.curr = next_p
+			t.read_curr = next_p
+			advance_to_next_rune_slow(t)
+			curr = t.curr
+			read_curr = t.read_curr
+			curr_rune = t.curr_rune
+		}
+	} else {
+		curr = end
+		read_curr = end
+		curr_rune = RUNE_EOF
+	}
+
+	token.kind = kind
+	token.pos = u32(tok_pos)
+	token.line = u32(tok_line)
+	if override {
+		token.text = override_text
+		token.end = override_end
+	} else {
+		token.text = text[tok_pos:curr]
+		token.end = u32(curr)
+	}
+	v := SEMICOLON_AFTER_PTR[u8(kind)]
+	if v != 2 {
+		insert_semicolon = v == 1
+	}
+	t.curr = curr
+	t.read_curr = read_curr
+	t.curr_rune = curr_rune
+	t.line_count = line_count
+	t.insert_semicolon = insert_semicolon
 }
+
 
 // ---------------------------------------------------------------------------
 // Public API
