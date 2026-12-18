@@ -427,6 +427,11 @@ Load_Context :: struct {
 	locs:       [dynamic]^File_Loc,
 	missing_member_positions: [dynamic]int,
 	owned_mangle_bytes: [dynamic][]u8,
+	// Current mangle chunk and how much of it is handed out. Chunks are
+	// allocated in bulk and never grow, so the strings stored in symbol
+	// tables stay valid; they are owned through owned_mangle_bytes.
+	mangle_chunk: []u8,
+	mangle_used:  int,
 	parse_pool: ^Parse_Pool,
 	manifest: ^Manifest_Paths,
 	pruner:   Package_Pruner,
@@ -1423,9 +1428,8 @@ scan_source_meta :: proc(text: string, names: ^[dynamic]string, type_names: ^[dy
 							append(type_names, line[:i])
 						} else if word == "proc" {
 							has_brace := false
-							for k < llen {
-								if line[k] == '{' { has_brace = true }
-								k += 1
+							if k < llen {
+								has_brace = memchr(rawptr(uintptr(raw_data(line)) + uintptr(k)), '{', llen - k) != nil
 							}
 							if has_brace {
 								append(value_names, line[:i])
@@ -2344,10 +2348,22 @@ register_symbol :: proc(ctx: ^Load_Context, pkg_index: int, orig: string) {
 	}
 
 	prefix := pkg.prefix
-	buf := make([]u8, len(prefix) + len(orig))
+	need := len(prefix) + len(orig)
+	// Hand the mangled name out of a bulk chunk: one allocation per symbol
+	// is a measurable share of the package load.
+	if ctx.mangle_chunk == nil || ctx.mangle_used + need > len(ctx.mangle_chunk) {
+		size := 64 * 1024
+		if need > size {
+			size = need
+		}
+		ctx.mangle_chunk = make([]u8, size)
+		ctx.mangle_used = 0
+		append(&ctx.owned_mangle_bytes, ctx.mangle_chunk)
+	}
+	buf := ctx.mangle_chunk[ctx.mangle_used:ctx.mangle_used + need]
+	ctx.mangle_used += need
 	copy(buf[:len(prefix)], transmute([]u8)prefix)
 	copy(buf[len(prefix):], transmute([]u8)orig)
-	append(&ctx.owned_mangle_bytes, buf)
 	pkg.symbols[orig] = string(buf)
 }
 
