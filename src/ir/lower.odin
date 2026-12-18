@@ -1909,6 +1909,34 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Multi_Result:
 		return lower_multi_result(l, e)
 
+	case .Component:
+		// real/imag of a complex value (or_index 0/1): the pair words of a
+		// complex128, the two packed f32 halves of a complex64. Quaternions,
+		// matrices and vectors are memory objects and fall back.
+		x := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		base := resolve_distinct_type(l.tt, e.left.type)
+		ck := types.kind_of(l.tt, base)
+		if ck == .Complex128 {
+			if e.or_index == 0 {
+				return pair_lo(&l.b, e.type, x)
+			}
+			return pair_hi(&l.b, e.type, x)
+		}
+		if ck == .Complex64 {
+			bits := convert(&l.b, .Bitcast, types.U64, x)
+			w := bits
+			if e.or_index != 0 {
+				w = binary(&l.b, .Shr, types.U64, bits, const_int(&l.b, types.U64, 32))
+			}
+			half := convert(&l.b, .Trunc, types.U32, w)
+			return convert(&l.b, .Bitcast, e.type, half)
+		}
+		lower_failf(l, "component of unsupported type %s", types.name_of(l.tt, e.left.type))
+		return INVALID_VALUE
+
 	case .Type_Of:
 		t, tagged := lower_type_tag(l, e.left)
 		if !tagged {

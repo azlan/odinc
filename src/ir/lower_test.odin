@@ -2206,6 +2206,25 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// real/imag of complex values: pair words for complex128, the packed
+		// f32 halves for complex64.
+		"complex_components",
+		`package main
+real128 :: #force_no_inline proc(c: complex128) -> f64 { return real(c) }
+imag128 :: #force_no_inline proc(c: complex128) -> f64 { return imag(c) }
+real64 :: #force_no_inline proc(c: complex64) -> f32 { return real(c) }
+imag64 :: #force_no_inline proc(c: complex64) -> f32 { return imag(c) }
+main :: proc() -> int {
+	c128 := complex128(1.5 + 2.5i)
+	if real128(c128) != 1.5 { return 1 }
+	if imag128(c128) != 2.5 { return 2 }
+	c64 := complex64(1.5 + 2.5i)
+	if real64(c64) != 1.5 { return 3 }
+	if imag64(c64) != 2.5 { return 4 }
+	return 42
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {
