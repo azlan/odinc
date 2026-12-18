@@ -137,6 +137,107 @@ lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.Fil
 	return result, ok
 }
 
+// test_param_is_testing_t recognises the official test signature
+// \`t: ^testing.T\`.
+@(private)
+test_param_is_testing_t :: proc(param: ast.Param) -> bool {
+	te := param.type_expr
+	if te == nil || te.kind != .Pointer || te.elem == nil {
+		return false
+	}
+	inner := te.elem
+	if inner.kind != .Named {
+		return false
+	}
+	if inner.pkg == "testing" && inner.name == "T" {
+		return true
+	}
+	// The package rewriter replaces `testing.T` with its mangled name.
+	return inner.pkg == "" && (inner.name == "T" || strings.has_suffix(inner.name, "$T"))
+}
+
+@(private)
+synth_int_literal :: proc(v: u64) -> ^ast.Expr {
+	e := new(ast.Expr)
+	e.kind = .Int_Literal
+	e.int_value = v
+	return e
+}
+
+@(private)
+synth_ident :: proc(name: string) -> ^ast.Expr {
+	e := new(ast.Expr)
+	e.kind = .Ident
+	e.name = name
+	return e
+}
+
+@(private)
+synth_string_literal :: proc(text: string) -> ^ast.Expr {
+	e := new(ast.Expr)
+	e.kind = .String_Literal
+	e.string_bytes = transmute([]u8)text
+	return e
+}
+
+// synth_testing_runner_call builds
+// \`testing.runner([]testing.Internal_Test{{pkg = p, name = n, p = proc}, ...})\`.
+@(private)
+synth_testing_runner_call :: proc(file: ^ast.File, pkg_name: string, tests: []string) -> ^ast.Expr {
+	// The synthesis runs after the package rewriter (the procs' bodies are
+	// already flattened and mangled), so resolve the testing package's
+	// private `runner` entry point and `Internal_Test` type by their final
+	// names. The official compiler's generated runner accesses the same
+	// private entity.
+	runner_name := ""
+	for &pd in file.procs {
+		if pd.name == "runner" || strings.has_suffix(pd.name, "$runner") {
+			runner_name = pd.name
+			break
+		}
+	}
+	internal_test_name := ""
+	for &sd in file.structs {
+		if sd.name == "Internal_Test" || strings.has_suffix(sd.name, "$Internal_Test") {
+			internal_test_name = sd.name
+			break
+		}
+	}
+	callee := synth_ident(runner_name)
+
+	elem_te := new(ast.Type_Expr)
+	elem_te.kind = .Named
+	elem_te.name = internal_test_name
+	slice_te := new(ast.Type_Expr)
+	slice_te.kind = .Slice
+	slice_te.elem = elem_te
+
+	arr := new(ast.Expr)
+	arr.kind = .Array_Literal
+	arr.type_expr = slice_te
+	arr.args = make([]^ast.Expr, len(tests))
+	for name, i in tests {
+		sl := new(ast.Expr)
+		sl.kind = .Struct_Literal
+		sl.args = make([]^ast.Expr, 3)
+		sl.args[0] = synth_string_literal(pkg_name)
+		sl.args[1] = synth_string_literal(name)
+		sl.args[2] = synth_ident(name)
+		sl.arg_names = make([]string, 3)
+		sl.arg_names[0] = "pkg"
+		sl.arg_names[1] = "name"
+		sl.arg_names[2] = "p"
+		arr.args[i] = sl
+	}
+
+	call := new(ast.Expr)
+	call.kind = .Call
+	call.left = callee
+	call.args = make([]^ast.Expr, 1)
+	call.args[0] = arr
+	return call
+}
+
 @(private)
 report_diagnostics :: proc(file: ^src.File, diags: ^diag.List) {
 	for item in diags.items {
@@ -865,6 +966,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		lf.src.file_tags = nil
 	}
 
+
 	main_counts_before := Main_Counts{}
 	if cache_on {
 		main_counts_before = capture_main_counts(ast_file)
@@ -992,29 +1094,40 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	}
 
 	if test_mode {
-		test_names := make([dynamic]string)
-		defer delete(test_names)
+		zero_tests := make([dynamic]string)
+		defer delete(zero_tests)
+		runner_tests := make([dynamic]string)
+		defer delete(runner_tests)
 		has_main := false
 		for &tp in ast_file.procs {
 			if tp.name == "main" && !tp.is_foreign {
 				has_main = true
 			}
-			if tp.is_test && !tp.is_foreign {
-				append(&test_names, tp.name)
+			if !tp.is_test || tp.is_foreign {
+				continue
+			}
+			if len(tp.params) == 0 {
+				append(&zero_tests, tp.name)
+			} else if len(tp.params) == 1 && test_param_is_testing_t(tp.params[0]) {
+				append(&runner_tests, tp.name)
+			} else {
+				fmt.eprintfln("odinc: test procedure '%s' must take no arguments or one '^testing.T'", tp.name)
+				return false
 			}
 		}
 		if has_main {
 			fmt.eprintln("odinc: test mode requires no 'main' procedure")
 			return false
 		}
-		if len(test_names) == 0 {
+		if len(zero_tests) + len(runner_tests) == 0 {
 			fmt.eprintln("odinc: no @(test) procedures found")
 			return false
 		}
 		synth_main: ast.Proc
 		synth_main.name = "main"
-		synth_main.body = make([]^ast.Stmt, len(test_names))
-		for tn, ti in test_names {
+		body := make([dynamic]^ast.Stmt, 0, len(zero_tests) + 2)
+		defer delete(body)
+		for tn in zero_tests {
 			call_expr := new(ast.Expr)
 			call_expr.kind = .Call
 			call_expr.name = tn
@@ -1022,8 +1135,35 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			st := new(ast.Stmt)
 			st.kind = .Expr
 			st.expr = call_expr
-			synth_main.body[ti] = st
+			append(&body, st)
 		}
+		if len(runner_tests) > 0 {
+			// Same shape the official backend generates: hand
+			// []testing.Internal_Test{{pkg, name, proc}, ...} to the runner
+			// and return its status.
+			runner_call := synth_testing_runner_call(ast_file, ast_file.package_name, runner_tests[:])
+			not_ok := new(ast.Expr)
+			not_ok.kind = .Unary
+			not_ok.unary_op = .Not
+			not_ok.left = runner_call
+			ret_fail := new(ast.Stmt)
+			ret_fail.kind = .Return
+			ret_fail.expr = synth_int_literal(1)
+			if_stmt := new(ast.Stmt)
+			if_stmt.kind = .If
+			if_stmt.cond = not_ok
+			if_stmt.body = []^ast.Stmt{ret_fail}
+			append(&body, if_stmt)
+			ret_ok := new(ast.Stmt)
+			ret_ok.kind = .Return
+			ret_ok.expr = synth_int_literal(0)
+			append(&body, ret_ok)
+			int_te := new(ast.Type_Expr)
+			int_te.kind = .Named
+			int_te.name = "int"
+			synth_main.return_type = int_te
+		}
+		synth_main.body = body[:]
 		new_procs := make([]ast.Proc, len(ast_file.procs) + 1)
 		copy(new_procs, ast_file.procs)
 		new_procs[len(ast_file.procs)] = synth_main

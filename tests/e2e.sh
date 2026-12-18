@@ -4868,6 +4868,7 @@ TEST_MODE_DIR="$TMP/test_mode"
 mkdir -p "$TEST_MODE_DIR"
 cat > "$TEST_MODE_DIR/tests.odin" <<'EOF'
 package main
+import "core:testing"
 counter := 0
 @(test)
 test_one :: proc() { counter = 1 }
@@ -4890,6 +4891,11 @@ when ODIN_TEST {
 test_when_odin_test_global :: proc() {
 	if when_global != 7 { panic("expected when_global == 7 in test mode") }
 }
+// The official test signature goes through core:testing's runner.
+@(test)
+test_with_testing_t :: proc(t: ^testing.T) {
+	testing.expect(t, 1 + 1 == 2)
+}
 EOF
 if "$ODIN_BIN" test "$TEST_MODE_DIR/tests.odin" -o "$TEST_MODE_DIR/bin" >/dev/null 2>&1; then
 	echo "ok   odinc_test_mode (exit 0)"
@@ -4908,6 +4914,19 @@ if "$ODIN_BIN" test "$TEST_MODE_DIR/failing.odin" -o "$TEST_MODE_DIR/bin2" >/dev
 	fail=$((fail + 1))
 else
 	echo "ok   odinc_test_mode_failures (nonzero exit)"
+	pass=$((pass + 1))
+fi
+cat > "$TEST_MODE_DIR/failing_t.odin" <<'EOF'
+package main
+import "core:testing"
+@(test)
+test_fail_t :: proc(t: ^testing.T) { testing.expect(t, false) }
+EOF
+if "$ODIN_BIN" test "$TEST_MODE_DIR/failing_t.odin" -o "$TEST_MODE_DIR/bin3" >/dev/null 2>&1; then
+	echo "FAIL odinc_test_mode_runner_failures: expected nonzero exit" >&2
+	fail=$((fail + 1))
+else
+	echo "ok   odinc_test_mode_runner_failures (nonzero exit)"
 	pass=$((pass + 1))
 fi
 build_and_run when_odin_test_build_mode 42 'package main
