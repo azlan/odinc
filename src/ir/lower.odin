@@ -1820,6 +1820,15 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if left_kind == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, e.left.type)) == .Array {
 			return const_int(&l.b, e.type, u64(types.info_of(l.tt, types.elem_of(l.tt, e.left.type)).array_len))
 		}
+		if left_kind == .Dynamic {
+			// Dynamic array header {data, len, cap}: len is the second field.
+			hdr := lower_expr(l, e.left)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
+			return load(&l.b, len_ptr, e.type)
+		}
 		x := lower_expr(l, e.left)
 		if l.failed {
 			return INVALID_VALUE
@@ -2045,13 +2054,25 @@ lower_slice_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	base_kind := types.kind_of(l.tt, base_ty)
 	is_array := base_kind == .Array || (base_kind == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, base_ty)) == .Array)
-	if base_kind != .String && base_kind != .Slice && !is_array {
+	if base_kind != .String && base_kind != .Slice && base_kind != .Dynamic && !is_array {
 		lower_failf(l, "slice of unsupported type")
 		return INVALID_VALUE
 	}
 	data: Value_ID
 	length: Value_ID
-	if is_array {
+	if base_kind == .Dynamic {
+		// A dynamic array header is {data, len, cap}; slicing reads the first
+		// two fields.
+		hdr := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		elem := types.elem_of(l.tt, base_ty)
+		data_ptr := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, elem))
+		data = load(&l.b, data_ptr, types.add_pointer(l.tt, elem))
+		len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
+		length = load(&l.b, len_ptr, types.INT)
+	} else if is_array {
 		array_ty := base_kind == .Array ? base_ty : types.elem_of(l.tt, base_ty)
 		base_addr := base_kind == .Array ? lower_addr(l, e.left) : lower_expr(l, e.left)
 		if l.failed {
@@ -2353,6 +2374,40 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			stride := types.size_of(l.tt, e.type)
 			ptr_type := types.add_pointer(l.tt, e.type)
 			return elem_ptr(&l.b, base_addr, idx_int, stride, 0, ptr_type)
+		}
+		if bk == .Dynamic {
+			// Dynamic array: the header is {data, len, cap}; bounds check
+			// against len, then index the data pointer.
+			hdr := lower_expr(l, base)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			elem := types.elem_of(l.tt, resolve_distinct_type(l.tt, base.type))
+			ptr_ty := types.add_pointer(l.tt, elem)
+			data_ptr := field_ptr(&l.b, hdr, 0, ptr_ty)
+			data := load(&l.b, data_ptr, ptr_ty)
+			len_ptr := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
+			length := load(&l.b, len_ptr, types.INT)
+			idx := lower_expr(l, e.right)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			idx_int := convert_value(l, idx, e.right.type, types.INT)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			if !l.no_bounds_check {
+				cond := icmp(&l.b, .Ult, types.BOOL, idx_int, length)
+				ok_block := create_block(&l.b)
+				trap_block := create_block(&l.b)
+				cond_br(&l.b, cond, ok_block, trap_block)
+				switch_block(&l.b, trap_block)
+				trap(&l.b, .Bounds)
+				switch_block(&l.b, ok_block)
+				l.terminated = false
+			}
+			stride := types.size_of(l.tt, e.type)
+			return elem_ptr(&l.b, data, idx_int, stride, 0, types.add_pointer(l.tt, e.type))
 		}
 		if bk != .Multi_Pointer {
 			lower_fail(l, "bounds-checked indexing")

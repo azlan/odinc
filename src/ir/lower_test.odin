@@ -1929,6 +1929,22 @@ main :: proc() -> int {
 	{
 		// assert/panic abort with the literal message (or the generic one) and
 		// exit(1), like the direct emitter.
+		"dynamic_index_slice",
+		`package main
+sum :: #force_no_inline proc(d: [dynamic]int) -> int {
+	if len(d) > 0 {
+		return d[0] + d[len(d) - 1]
+	}
+	s := d[:]
+	return len(s)
+}
+main :: proc() -> int {
+	d: [dynamic]int
+	if sum(d) != 0 { return 1 }
+	return 0
+}`,
+	},
+	{
 		"assert_panic",
 		`package main
 check :: #force_no_inline proc(x: int) -> int {
