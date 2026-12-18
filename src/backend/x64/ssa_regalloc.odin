@@ -1012,6 +1012,11 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 	for &d in def_inst {
 		d = -1
 	}
+	// MIR vregs are not SSA values: a vreg may be defined more than once
+	// (branch joins, phi copies). Rematerialization replays a single defining
+	// instruction, so it is only sound for a vreg with exactly one definition.
+	def_count := make([]int, nv)
+	defer delete(def_count)
 	it := Ra_Unit_Iter{insts = fn.insts[:]}
 	for {
 		pos, is_group, ok := ra_unit_next(&it, &uses, &defs)
@@ -1054,6 +1059,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 			if def_inst[d] < 0 {
 				def_inst[d] = pos
 			}
+			def_count[d] += 1
 		}
 	}
 	// Bucket the uses by vreg, preserving the walk order.
@@ -1158,6 +1164,9 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false) -> M
 			continue
 		}
 		kind, imm := ra_remat_kind(fn, v, def_inst[v])
+		if def_count[v] != 1 {
+			kind, imm = .None, 0
+		}
 		intervals[v].remat = kind
 		intervals[v].remat_imm = imm
 		intervals[v].remat_inst = def_inst[v]

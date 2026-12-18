@@ -363,6 +363,26 @@ test_linear_remat_single_use_const :: proc(t: ^testing.T) {
 	testing.expect_value(t, alloc2.segs[alloc2.seg_head[int(c2)]].state, Ra_Seg_State.Active)
 }
 
+// A vreg defined twice with different immediates must not be rematerialized:
+// the rewrite replays one defining instruction, so it would collapse both
+// definitions to the same constant.
+@(test)
+test_linear_no_remat_multi_def :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	v := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(v), imm = 1})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 1})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(v), imm = 2})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(out), a = m_vreg(v)})
+	m_emit(&fn, M_Instr{op = .Ret})
+	alloc := allocate_mir(&fn, 0, .Linear, true)
+	defer m_alloc_destroy(&alloc)
+	testing.expect(t, alloc.segs[alloc.seg_head[int(v)]].state != Ra_Seg_State.Remat, "multiply-defined vreg was rematerialized")
+}
+
 // --- Machine verifier ---
 
 // build_pressure_fn emits a function that forces spills and splits: 20 values
