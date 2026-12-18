@@ -665,6 +665,102 @@ main :: proc() -> int {
 }`,
 		0,
 	},
+	{
+		"agg_shared_nil",
+		`package main
+U :: union #shared_nil { ^int, rawptr }
+main :: proc() -> int {
+	p := U(nil)
+	q: U
+	if p != q { return 1 }
+	int_ptr: ^int = nil
+	r := U(int_ptr)
+	if r != q { return 2 }
+	return 0
+}`,
+		0,
+	},
+	{
+		"defer_scopes",
+		`package main
+inc :: #force_no_inline proc(p: ^int) { p^ += 1 }
+twice :: #force_no_inline proc(p: ^int) -> int { p^ *= 2; return p^ }
+main :: proc() -> int {
+	x := 0
+	{
+		defer inc(&x)
+		defer inc(&x)
+		if x != 0 { return 9 }
+	}
+	if x != 2 { return 1 }
+	for i := 0; i < 3; i += 1 {
+		defer inc(&x)
+		if i == 1 { break }
+	}
+	if x != 4 { return 2 }
+	for i := 0; i < 3; i += 1 {
+		defer inc(&x)
+		if i == 1 { continue }
+	}
+	if x != 7 { return 7 }
+	y := 0
+	if x == 7 {
+		defer inc(&y)
+		y += 5
+	}
+	if y != 6 { return 3 }
+	z := 1
+	w := twice(&z)
+	defer inc(&z)
+	if w != 2 { return 4 }
+	return x * 100 + z * 10 + w
+}`,
+		210,
+	},
+	{
+		"or_return_basic",
+		`package main
+Err :: enum { None, Bad }
+step :: #force_no_inline proc(x: int) -> (int, Err) {
+	if x < 0 { return 0, .Bad }
+	return x * 2, .None
+}
+run :: #force_no_inline proc(n: int) -> (int, Err) {
+	a := step(n) or_return
+	b := step(a) or_return
+	return a + b, .None
+}
+check :: #force_no_inline proc(x: int) -> bool {
+	return x > 0
+}
+use_bool :: #force_no_inline proc(x: int) -> bool {
+	check(x) or_return
+	return true
+}
+main :: proc() -> int {
+	v, e := run(3)
+	if e != .None { return 1 }
+	if v != 18 { return 2 }
+	v2, e2 := run(-1)
+	if e2 != .Bad { return 3 }
+	if use_bool(-1) { return 4 }
+	if !use_bool(5) { return 5 }
+	s := 0
+	for i := 0; i < 5; i += 1 {
+		x := step(i - 2) or_continue
+		s += x
+	}
+	if s != 6 { return 6 }
+	b := 0
+	for i := 3; i > -1; i -= 1 {
+		x := step(i) or_break
+		b += x
+	}
+	if b != 12 { return 7 }
+	return 0
+}`,
+		0,
+	},
 }
 
 @(test)
@@ -742,15 +838,6 @@ test_lower_unsupported_cleanly :: proc(t: ^testing.T) {
 		text:   string,
 		needle: string,
 	}{
-		{
-			"defer_stmt",
-			`package main
-f :: proc() {}
-main :: proc() {
-	defer f()
-}`,
-			"unsupported statement",
-		},
 		{
 			"set_literal",
 			`package main

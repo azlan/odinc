@@ -96,6 +96,9 @@ Loop_Target :: struct {
 	// A break-only target (switch, labeled block/if): an unlabeled `continue`
 	// skips it (it has no continue target of its own).
 	is_break_only: bool,
+	// Number of active defers when this target was entered: break/continue
+	// run every defer above it before jumping (the direct emitter's rule).
+	defer_mark: int,
 }
 
 @(private)
@@ -111,6 +114,8 @@ Lowerer :: struct {
 	// the ordinary single-result ABI).
 	multi_out: Value_ID,
 	loops:      [dynamic]Loop_Target,
+	// Active defer statements (compile-time stack, mirroring Proc_Builder's).
+	defers:     [dynamic]^checked.Stmt,
 	// Fallthrough target of the case body currently being lowered
 	// (INVALID_BLOCK outside a switch case).
 	fallthrough_bb: Block_ID,
@@ -136,6 +141,65 @@ lower_failf :: proc(l: ^Lowerer, format: string, args: ..any) {
 	if !l.failed {
 		l.failed = true
 		l.reason = fmt.aprintf(format, ..args)
+	}
+}
+
+// --- Defers ---
+//
+// Defers are kept on a compile-time stack exactly like the direct emitter's
+// Proc_Builder.defers. Each scope records the stack length on entry; normal
+// fallthrough emits and pops the defers above the mark, while return/break/
+// continue emit them above the target mark without popping (other paths still
+// need the compile-time list). The IR CFG is linear per path, so a scope that
+// already terminated merely truncates its deferred entries.
+
+@(private)
+lower_defer_stmt :: proc(l: ^Lowerer, d: ^checked.Stmt) {
+	if d.expr != nil {
+		_ = lower_expr(l, d.expr)
+		return
+	}
+	mark := len(l.defers)
+	for s in d.body {
+		if l.failed || l.terminated {
+			break
+		}
+		lower_stmt(l, s)
+	}
+	if !l.failed {
+		emit_and_pop_defers(l, mark)
+	}
+}
+
+@(private)
+emit_defers_above :: proc(l: ^Lowerer, mark: int) {
+	count := len(l.defers)
+	for i := count - 1; i >= mark; i -= 1 {
+		if l.failed {
+			return
+		}
+		lower_defer_stmt(l, l.defers[i])
+	}
+}
+
+@(private)
+emit_and_pop_defers :: proc(l: ^Lowerer, mark: int) {
+	for len(l.defers) > mark {
+		if l.failed {
+			return
+		}
+		idx := len(l.defers) - 1
+		d := l.defers[idx]
+		resize(&l.defers, idx)
+		lower_defer_stmt(l, d)
+	}
+}
+
+@(private)
+truncate_defers :: proc(l: ^Lowerer, mark: int) {
+	m := max(mark, 0)
+	if len(l.defers) > m {
+		resize(&l.defers, m)
 	}
 }
 
@@ -187,6 +251,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	l.local_addr = make([]Value_ID, len(pd.locals))
 	defer delete(l.local_addr)
 	defer delete(l.loops)
+	defer delete(l.defers)
 	for &a in l.local_addr {
 		a = INVALID_VALUE
 	}
@@ -427,15 +492,33 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 			}
 		} else if len(stmt.exprs) == 1 && is_multi_call_expr(l, stmt.exprs[0]) {
-			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
-				lower_fail(l, "multi-return initialization with or-return")
-				return
-			}
 			buf := lower_multi_call(l, stmt.exprs[0])
 			if l.failed {
 				return
 			}
 			returns := l.program.procs[stmt.exprs[0].callee].returns
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				if len(returns) == 0 {
+					lower_fail(l, "multi-return or_check without results")
+					return
+				}
+				cursor_err := 0
+				err_type := returns[len(returns) - 1].type
+				err_off := 0
+				for r, ri in returns {
+					off := multi_return_slot_offset(l.tt, r.type, &cursor_err)
+					if ri == len(returns) - 1 {
+						err_off = off
+						err_type = r.type
+					}
+				}
+				err_ptr := field_ptr(&l.b, buf, err_off, types.add_pointer(l.tt, err_type))
+				err_val := load(&l.b, err_ptr, err_type)
+				lower_or_check(l, err_type, err_val, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
 			if len(stmt.locals) != len(returns) {
 				lower_fail(l, "multi-return initialization count mismatch")
 				return
@@ -532,15 +615,33 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 		}
 		if len(stmt.exprs) == 1 && is_multi_call_expr(l, stmt.exprs[0]) {
-			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
-				lower_fail(l, "multi-return assignment with or-return")
-				return
-			}
 			buf := lower_multi_call(l, stmt.exprs[0])
 			if l.failed {
 				return
 			}
 			returns := l.program.procs[stmt.exprs[0].callee].returns
+			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
+				if len(returns) == 0 {
+					lower_fail(l, "multi-return or_check without results")
+					return
+				}
+				cursor_err := 0
+				err_type := returns[len(returns) - 1].type
+				err_off := 0
+				for r, ri in returns {
+					off := multi_return_slot_offset(l.tt, r.type, &cursor_err)
+					if ri == len(returns) - 1 {
+						err_off = off
+						err_type = r.type
+					}
+				}
+				err_ptr := field_ptr(&l.b, buf, err_off, types.add_pointer(l.tt, err_type))
+				err_val := load(&l.b, err_ptr, err_type)
+				lower_or_check(l, err_type, err_val, stmt.or_err_index, stmt.or_action, stmt.or_label)
+				if l.failed {
+					return
+				}
+			}
 			if len(addrs) != len(returns) {
 				lower_fail(l, "multi-return assignment count mismatch")
 				return
@@ -609,15 +710,26 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				return
 			}
 			blit(&l.b, l.multi_out, src, i64(types.size_of(l.tt, ri.type)))
+			emit_defers_above(l, 0)
+			if l.failed || l.terminated {
+				return
+			}
 			ret_void(&l.b)
 		} else if l.multi_out != INVALID_VALUE {
 			lower_multi_return(l, stmt)
 			if !l.failed {
+				emit_defers_above(l, 0)
+			}
+			if !l.failed && !l.terminated {
 				ret_void(&l.b)
 				l.terminated = true
 			}
 		} else if len(l.pd.returns) == 0 {
-			ret_void(&l.b)
+			emit_defers_above(l, 0)
+			if !l.failed && !l.terminated {
+				ret_void(&l.b)
+				l.terminated = true
+			}
 		} else {
 			ri := &l.pd.returns[0]
 			is_mem := value_class(l.tt, ri.type) == .Mem
@@ -633,13 +745,25 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					}
 					if is_mem {
 						blit(&l.b, addr, v, i64(types.size_of(l.tt, ri.type)))
+						emit_defers_above(l, 0)
+						if l.failed || l.terminated {
+							return
+						}
 						ret(&l.b, addr)
 					} else {
 						store(&l.b, addr, v)
 						v = load(&l.b, addr, ri.type)
+						emit_defers_above(l, 0)
+						if l.failed || l.terminated {
+							return
+						}
 						ret(&l.b, v)
 					}
 				} else {
+					emit_defers_above(l, 0)
+					if l.failed || l.terminated {
+						return
+					}
 					ret(&l.b, v)
 				}
 			} else {
@@ -652,9 +776,17 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 				if is_mem {
+					emit_defers_above(l, 0)
+					if l.failed || l.terminated {
+						return
+					}
 					ret(&l.b, addr)
 				} else {
 					v := load(&l.b, addr, ri.type)
+					emit_defers_above(l, 0)
+					if l.failed || l.terminated {
+						return
+					}
 					ret(&l.b, v)
 				}
 			}
@@ -672,11 +804,20 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			lower_labeled_block(l, stmt)
 			return
 		}
+		mark := len(l.defers)
 		for s in stmt.body {
 			if l.failed || l.terminated {
 				break
 			}
 			lower_stmt(l, s)
+		}
+		if l.failed {
+			return
+		}
+		if l.terminated {
+			truncate_defers(l, mark)
+		} else {
+			emit_and_pop_defers(l, mark)
 		}
 
 	case .For:
@@ -692,6 +833,9 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 		br(&l.b, l.fallthrough_bb)
 		l.terminated = true
+
+	case .Defer:
+		append(&l.defers, stmt)
 
 	case .Break, .Continue:
 		if len(l.loops) == 0 {
@@ -729,6 +873,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			lower_fail(l, "break/continue without a target")
 			return
 		}
+		emit_defers_above(l, target.defer_mark)
+		if l.failed || l.terminated {
+			return
+		}
 		br(&l.b, dest)
 		l.terminated = true
 
@@ -747,6 +895,7 @@ lower_if :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	}
 	// A labeled if is a break target for `break label` (the inliner emits
 	// labeled blocks, but user code can label an if too).
+	if_mark := len(l.defers)
 	exit_bb := INVALID_BLOCK
 	if stmt.label != "" {
 		exit_bb = create_block(&l.b)
@@ -754,7 +903,7 @@ lower_if :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		if len(l.loops) > 0 {
 			outer_continue = l.loops[len(l.loops) - 1].continue_bb
 		}
-		append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true})
+		append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true, defer_mark = if_mark})
 	}
 	cond := lower_expr(l, stmt.cond)
 	if l.failed {
@@ -776,6 +925,14 @@ lower_if :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 		lower_stmt(l, s)
 	}
+	if !l.failed {
+		if l.terminated {
+			truncate_defers(l, if_mark)
+		} else {
+			emit_and_pop_defers(l, if_mark)
+			truncate_defers(l, if_mark)
+		}
+	}
 	then_falls := !l.failed && !l.terminated
 	if then_falls {
 		br(&l.b, join_bb)
@@ -783,11 +940,20 @@ lower_if :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 
 	switch_block(&l.b, else_bb)
 	l.terminated = false
+	truncate_defers(l, if_mark)
 	for s in stmt.else_body {
 		if l.failed || l.terminated {
 			break
 		}
 		lower_stmt(l, s)
+	}
+	if !l.failed {
+		if l.terminated {
+			truncate_defers(l, if_mark)
+		} else {
+			emit_and_pop_defers(l, if_mark)
+			truncate_defers(l, if_mark)
+		}
 	}
 	else_falls := !l.failed && !l.terminated
 	if else_falls {
@@ -829,12 +995,13 @@ lower_if :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 // `break __odinc_inline$`).
 @(private)
 lower_labeled_block :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	mark := len(l.defers)
 	exit_bb := create_block(&l.b)
 	outer_continue := INVALID_BLOCK
 	if len(l.loops) > 0 {
 		outer_continue = l.loops[len(l.loops) - 1].continue_bb
 	}
-	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true})
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true, defer_mark = mark})
 	for s in stmt.body {
 		if l.failed || l.terminated {
 			break
@@ -845,8 +1012,14 @@ lower_labeled_block :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	if l.failed {
 		return
 	}
-	if !l.terminated {
-		br(&l.b, exit_bb)
+	if l.terminated {
+		truncate_defers(l, mark)
+	} else {
+		emit_and_pop_defers(l, mark)
+		truncate_defers(l, mark)
+		if !l.failed && !l.terminated {
+			br(&l.b, exit_bb)
+		}
 	}
 	switch_block(&l.b, exit_bb)
 	if len(l.fn.blocks[int(exit_bb)].preds) == 0 {
@@ -873,7 +1046,8 @@ lower_for :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	post := create_block(&l.b)
 	exit := create_block(&l.b)
 	br(&l.b, header)
-	append(&l.loops, Loop_Target{break_bb = exit, continue_bb = post, label = stmt.label})
+	loop_defer_mark := len(l.defers)
+	append(&l.loops, Loop_Target{break_bb = exit, continue_bb = post, label = stmt.label, defer_mark = loop_defer_mark})
 
 	switch_block(&l.b, header)
 	l.terminated = false
@@ -890,14 +1064,23 @@ lower_for :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 
 	switch_block(&l.b, body)
 	l.terminated = false
+	truncate_defers(l, loop_defer_mark)
 	for s in stmt.body {
 		if l.failed || l.terminated {
 			break
 		}
 		lower_stmt(l, s)
 	}
-	if !l.failed && !l.terminated {
-		br(&l.b, post)
+	if !l.failed {
+		if l.terminated {
+			truncate_defers(l, loop_defer_mark)
+		} else {
+			emit_and_pop_defers(l, loop_defer_mark)
+			truncate_defers(l, loop_defer_mark)
+			if !l.failed && !l.terminated {
+				br(&l.b, post)
+			}
+		}
 	}
 
 	switch_block(&l.b, post)
@@ -1026,12 +1209,15 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	if len(l.loops) > 0 {
 		outer_continue = l.loops[len(l.loops) - 1].continue_bb
 	}
-	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true})
+	switch_mark := len(l.defers)
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true, defer_mark = switch_mark})
 	saved_fallthrough := l.fallthrough_bb
 	for ci in 0 ..< len(stmt.cases) {
 		c := &stmt.cases[ci]
 		switch_block(&l.b, body_bbs[ci])
 		l.terminated = false
+		truncate_defers(l, switch_mark)
+		case_mark := len(l.defers)
 		l.fallthrough_bb = ci + 1 < len(stmt.cases) ? body_bbs[ci + 1] : exit_bb
 		if c.bound_local >= 0 {
 			if !has_tag || c.bound_type != tag_type {
@@ -1057,14 +1243,21 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		if l.failed {
 			break
 		}
-		if !l.terminated {
-			if c.has_fallthrough {
-				br(&l.b, l.fallthrough_bb)
-			} else {
-				br(&l.b, exit_bb)
+		if l.terminated {
+			truncate_defers(l, case_mark)
+		} else {
+			emit_and_pop_defers(l, case_mark)
+			truncate_defers(l, case_mark)
+			if !l.failed && !l.terminated {
+				if c.has_fallthrough {
+					br(&l.b, l.fallthrough_bb)
+				} else {
+					br(&l.b, exit_bb)
+				}
 			}
 		}
 	}
+	truncate_defers(l, switch_mark)
 	pop(&l.loops)
 	l.fallthrough_bb = saved_fallthrough
 	if l.failed {
@@ -1080,6 +1273,308 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	} else {
 		l.terminated = false
 	}
+}
+
+// --- or-return / or-break / or-continue ---
+
+// lower_error_ok_cond builds the "call succeeded" condition for an or_*
+// check: a bool error is ok when true; an integer/enum/pointer error when
+// zero; a union error when its tag is 0 (nil); a string/slice/any error when
+// both header words are zero.
+@(private)
+lower_error_ok_cond :: proc(l: ^Lowerer, err_type: types.ID, err_val: Value_ID) -> Value_ID {
+	tt := l.tt
+	base := resolve_distinct_type(tt, err_type)
+	kind := types.kind_of(tt, base)
+	cls := value_class(tt, base)
+	if kind == .Bool {
+		zero := const_int(&l.b, err_type, 0)
+		return icmp(&l.b, .Ne, types.BOOL, err_val, zero)
+	}
+	if cls == .Pair_Int {
+		lo := pair_lo(&l.b, types.U64, err_val)
+		hi := pair_hi(&l.b, types.U64, err_val)
+		both := binary(&l.b, .Or, types.U64, lo, hi)
+		zero := const_int(&l.b, types.U64, 0)
+		return icmp(&l.b, .Eq, types.BOOL, both, zero)
+	}
+	if cls == .Mem && kind == .Union {
+		udata := types.union_data(tt, base)
+		tag_ty := union_tag_type(udata.tag_size)
+		tag_ptr := field_ptr(&l.b, err_val, udata.tag_offset, types.add_pointer(tt, tag_ty))
+		tag_v := load(&l.b, tag_ptr, tag_ty)
+		zero := const_int(&l.b, tag_ty, 0)
+		return icmp(&l.b, .Eq, types.BOOL, tag_v, zero)
+	}
+	if cls == .Int {
+		actual_ty := l.fn.values[int(err_val)].type
+		zero := const_int(&l.b, actual_ty, 0)
+		return icmp(&l.b, .Eq, types.BOOL, err_val, zero)
+	}
+	lower_failf(l, "or_* error type %s is not supported", types.name_of(tt, err_type))
+	return INVALID_VALUE
+}
+
+// lower_error_return_value converts the error value to the declared return
+// type of one result slot (boxing into a union variant when needed).
+@(private)
+lower_error_return_value :: proc(l: ^Lowerer, ret_type, err_type: types.ID, err_val: Value_ID) -> Value_ID {
+	if ret_type == err_type {
+		return err_val
+	}
+	if types.kind_of(l.tt, resolve_distinct_type(l.tt, ret_type)) == .Union {
+		return lower_union_construct(l, ret_type, err_type, err_val)
+	}
+	lower_failf(l, "or_return error type does not match result type")
+	return INVALID_VALUE
+}
+
+// lower_or_error_action emits the error edge of an or_* check: store the
+// error into the matching result and return (running defers in LIFO order),
+// or break/continue to the labeled/innermost target after its defers.
+@(private)
+lower_or_error_action :: proc(l: ^Lowerer, or_action: u8, err_type: types.ID, err_val: Value_ID, or_err_index: int, or_label: string) {
+	tt := l.tt
+	action := or_action == 0 ? 1 : or_action
+	if action == 2 || action == 3 {
+		if len(l.loops) == 0 {
+			lower_fail(l, "or_break/or_continue outside a loop")
+			return
+		}
+		idx := len(l.loops) - 1
+		if or_label != "" {
+			idx = -1
+			for i := len(l.loops) - 1; i >= 0; i -= 1 {
+				if action == 3 && l.loops[i].is_break_only {
+					continue
+				}
+				if l.loops[i].label == or_label {
+					idx = i
+					break
+				}
+			}
+		} else if action == 3 {
+			for idx >= 0 && l.loops[idx].is_break_only {
+				idx -= 1
+			}
+		}
+		if idx < 0 {
+			lower_fail(l, "or_break/or_continue without a target")
+			return
+		}
+		target := l.loops[idx]
+		dest := target.break_bb if action == 2 else target.continue_bb
+		if dest == INVALID_BLOCK {
+			lower_fail(l, "or_break/or_continue without a target")
+			return
+		}
+		emit_defers_above(l, target.defer_mark)
+		if l.failed || l.terminated {
+			return
+		}
+		br(&l.b, dest)
+		l.terminated = true
+		return
+	}
+	// Or_Return: write the error into the matching result slot (and named
+	// result local, which defers may inspect), then run defers and return.
+	if l.multi_out != INVALID_VALUE {
+		cursor := 0
+		for r, i in l.pd.returns {
+			off := multi_return_slot_offset(tt, r.type, &cursor)
+			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(tt, r.type))
+			if i == or_err_index {
+				val := lower_error_return_value(l, r.type, err_type, err_val)
+				if l.failed {
+					return
+				}
+				if value_class(tt, r.type) == .Mem {
+					blit(&l.b, dst, val, i64(types.size_of(tt, r.type)))
+				} else {
+					store(&l.b, dst, val)
+				}
+				if r.local >= 0 {
+					addr := local_slot(l, r.local)
+					if l.failed {
+						return
+					}
+					if value_class(tt, r.type) == .Mem {
+						blit(&l.b, addr, val, i64(types.size_of(tt, r.type)))
+					} else {
+						store(&l.b, addr, val)
+					}
+				}
+			} else if r.local >= 0 {
+				addr := local_slot(l, r.local)
+				if l.failed {
+					return
+				}
+				if value_class(tt, r.type) == .Mem {
+					blit(&l.b, dst, addr, i64(types.size_of(tt, r.type)))
+				} else {
+					v := load(&l.b, addr, r.type)
+					store(&l.b, dst, v)
+				}
+			} else if value_class(tt, r.type) == .Mem {
+				mem_zero(&l.b, dst, i64(types.size_of(tt, r.type)))
+			} else {
+				store(&l.b, dst, zero_value(l, r.type))
+			}
+			if l.failed {
+				return
+			}
+		}
+		emit_defers_above(l, 0)
+		if l.failed || l.terminated {
+			return
+		}
+		ret_void(&l.b)
+		l.terminated = true
+		return
+	}
+	if len(l.pd.returns) == 0 {
+		emit_defers_above(l, 0)
+		if l.failed || l.terminated {
+			return
+		}
+		ret_void(&l.b)
+		l.terminated = true
+		return
+	}
+	ri := &l.pd.returns[0]
+	val := lower_error_return_value(l, ri.type, err_type, err_val)
+	if l.failed {
+		return
+	}
+	if ri.local >= 0 {
+		addr := local_slot(l, ri.local)
+		if l.failed {
+			return
+		}
+		if value_class(tt, ri.type) == .Mem {
+			blit(&l.b, addr, val, i64(types.size_of(tt, ri.type)))
+		} else {
+			store(&l.b, addr, val)
+		}
+	}
+	emit_defers_above(l, 0)
+	if l.failed || l.terminated {
+		return
+	}
+	ret(&l.b, val)
+	l.terminated = true
+}
+
+// lower_or_check branches on the error value and continues in the ok block;
+// the error edge lowers the requested action and terminates.
+@(private)
+lower_or_check :: proc(l: ^Lowerer, err_type: types.ID, err_val: Value_ID, or_err_index: int, or_action: u8, or_label: string) {
+	ok_cond := lower_error_ok_cond(l, err_type, err_val)
+	if l.failed {
+		return
+	}
+	ok_bb := create_block(&l.b)
+	err_bb := create_block(&l.b)
+	cond_br(&l.b, ok_cond, ok_bb, err_bb)
+	switch_block(&l.b, err_bb)
+	l.terminated = false
+	lower_or_error_action(l, or_action, err_type, err_val, or_err_index, or_label)
+	switch_block(&l.b, ok_bb)
+	l.terminated = false
+}
+
+// lower_or_expr lowers an Or_Return/Or_Break/Or_Continue expression used for
+// its value (or as an expression statement): evaluate the call once, check
+// the trailing error result, and return the first result of a multi-return
+// call after the check.
+@(private)
+lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	tt := l.tt
+	left := e.left
+	if left == nil {
+		lower_fail(l, "or_* without an operand")
+		return INVALID_VALUE
+	}
+	action: u8 = 1
+	if e.kind == .Or_Break {
+		action = 2
+	} else if e.kind == .Or_Continue {
+		action = 3
+	}
+	if left.kind == .Call && left.callee >= 0 && left.callee < len(l.program.procs) {
+		callee := &l.program.procs[left.callee]
+		nret := len(callee.returns)
+		if nret == 0 {
+			lower_fail(l, "or_* on a call with no results")
+			return INVALID_VALUE
+		}
+		if nret > 1 {
+			if left.callee >= 0 && len(callee.returns) != nret {
+				return INVALID_VALUE
+			}
+			if !allows_multi_return(l, callee) {
+				lower_fail(l, "or_* on an unsupported multi-return call")
+				return INVALID_VALUE
+			}
+			buf := lower_multi_call(l, left)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			cursor := 0
+			first_off := 0
+			last_off := 0
+			err_type := callee.returns[nret - 1].type
+			for r, i in callee.returns {
+				off := multi_return_slot_offset(tt, r.type, &cursor)
+				if i == 0 {
+					first_off = off
+				}
+				if i == nret - 1 {
+					last_off = off
+					err_type = r.type
+				}
+			}
+			err_ptr := field_ptr(&l.b, buf, last_off, types.add_pointer(tt, err_type))
+			err_val := load(&l.b, err_ptr, err_type)
+			result_val := INVALID_VALUE
+			if e.type != types.INVALID && types.kind_of(tt, e.type) != .Void {
+				res_type := callee.returns[0].type
+				res_ptr := field_ptr(&l.b, buf, first_off, types.add_pointer(tt, res_type))
+				result_val = load(&l.b, res_ptr, res_type)
+			}
+			lower_or_check(l, err_type, err_val, e.or_index, action, e.label)
+			return result_val
+		}
+		// Single-result call: the result itself is the error value (or a bool).
+		err_val := lower_expr(l, left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		err_type := callee.returns[0].type
+		lower_or_check(l, err_type, err_val, e.or_index, action, e.label)
+		return INVALID_VALUE
+	}
+	// Non-call expression (e.g. a bool or error-typed expression used with
+	// or_return): evaluate it directly as the error value.
+	err_val := lower_expr(l, left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	lower_or_check(l, left.type, err_val, e.or_index, action, e.label)
+	return INVALID_VALUE
+}
+
+// allows_multi_return mirrors lower_procedure's multi-return result check.
+@(private)
+allows_multi_return :: proc(l: ^Lowerer, callee: ^checked.Procedure) -> bool {
+	for r in callee.returns {
+		#partial switch value_class(l.tt, r.type) {
+		case .Int, .Float, .Pair_Int, .Pair_Float:
+		case:
+			return false
+		}
+	}
+	return true
 }
 
 @(private)
@@ -1208,6 +1703,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Call:
 		return lower_call(l, e)
+
+	case .Or_Return, .Or_Break, .Or_Continue:
+		return lower_or_expr(l, e)
 
 	case .Conversion:
 		return lower_conversion(l, e)
