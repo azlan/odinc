@@ -300,6 +300,9 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	}
 	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc, m.ssa.verify_alloc)
 	defer m_alloc_destroy(&alloc)
+	if env := os.get_env("ODINC_SSA_DUMP_ALLOC", context.temp_allocator); env != "" {
+		m_function_dump(&mir, "post-alloc")
+	}
 	m.ssa.vregs += alloc.vregs
 	m.ssa.spilled += alloc.spilled
 	m.ssa.in_regs += alloc.in_regs
