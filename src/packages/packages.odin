@@ -543,11 +543,29 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 	pthread_mutex_init(rawptr(&pool.mutex_storage), nil)
 	pthread_cond_init(rawptr(&pool.cond_storage), nil)
 	ctx.parse_pool = &pool
-	parse_threads := make([]u64, 7)
+	// Worker count: 7 by default; ODINC_PARSE_WORKERS narrows it (0 runs the
+	// pool on the calling thread only), which makes crashes in the workers
+	// reproducible for debugging.
+	parse_workers := 7
+	if v := os.get_env("ODINC_PARSE_WORKERS", context.temp_allocator); v != "" {
+		n := 0
+		valid := true
+		for ch in v {
+			if ch < '0' || ch > '9' {
+				valid = false
+				break
+			}
+			n = n * 10 + int(ch - '0')
+		}
+		if valid && n >= 0 && n <= 7 {
+			parse_workers = n
+		}
+	}
+	parse_threads := make([]u64, parse_workers)
 	defer delete(parse_threads)
-	parse_created := make([]bool, 7)
+	parse_created := make([]bool, parse_workers)
 	defer delete(parse_created)
-	for wi in 0 ..< 7 {
+	for wi in 0 ..< parse_workers {
 		rc := pthread_create(&parse_threads[wi], nil, parse_pool_worker_entry, &pool)
 		if rc == 0 {
 			parse_created[wi] = true
@@ -589,7 +607,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 			pool.done = true
 			pthread_cond_broadcast(rawptr(&pool.cond_storage))
 			pthread_mutex_unlock(rawptr(&pool.mutex_storage))
-			for wi in 0 ..< 7 {
+			for wi in 0 ..< parse_workers {
 				if parse_created[wi] {
 					pthread_join(parse_threads[wi], nil)
 				}
@@ -627,7 +645,7 @@ load_program :: proc(main_path: string, main_file: ^ast.File, diags: ^diag.List,
 		pthread_mutex_unlock(rawptr(&pool.mutex_storage))
 		break
 	}
-	for wi in 0 ..< 7 {
+	for wi in 0 ..< parse_workers {
 		if parse_created[wi] {
 			pthread_join(parse_threads[wi], nil)
 		}

@@ -1,9 +1,10 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.35 complete (the wide-rule gen1 now builds and fits in memory, but
-it still miscompiles - small corpus programs crash it - and the corrupted
-slot could not be pinned: hardware watchpoints do not survive the worker
-threads' non-reproducible stacks). Opt-in via
+Status: M8.36 complete (the crash is not thread-dependent - it reproduces
+single-threaded via the new ODINC_PARSE_WORKERS switch - but the aggregate
+parameter prologue copies correctly for the suspected procedure, and return
+address attribution is unreliable because direct procs interleave with SSA
+ones; still not fixed). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +555,38 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.36 evidence
+
+- **Deterministic repro.** The parse pool now honors `ODINC_PARSE_WORKERS`
+  (default 7, 0 runs it on the calling thread). With 0 the `mip.odin` crash
+  still reproduces (exit 139), so it is not thread-dependent and can be
+  debugged single-threaded under gdb with ASLR off.
+- **Aggregate-parameter lead checked.** Instrumenting the linear prologue's
+  aggregate copy shows `ast_asm_register_group`'s three `Token` parameters
+  copied with valid frame offsets (80, 112, 144) and four stack words each -
+  the "copy silently skipped" hypothesis is refuted for that procedure.
+- **Attribution caveat.** Return addresses cannot be mapped to procedure
+  names reliably: direct-emitted procedures are interleaved between
+  SSA-emitted ones and do not appear in the emit list, so an address inside
+  the next direct procedure maps to the preceding SSA name. The earlier
+  `ast_asm_register_group`/`ast_asm_clobber` attributions share that
+  uncertainty.
+- **The slot chain itself is consistent**: the wild `call *%r11` reads a
+  straight-line copy of an entry argument, so the garbage arrives from a
+  caller; the caller frame's saved return address is not an instruction
+  boundary, i.e. the frame is already unwound or reused.
+
+**State kept**: `ODINC_PARSE_WORKERS` (a debugging switch, default
+behavior unchanged) and the narrow call-graph rule.
+
+Evidence:
+
+- **Memory**: narrow-rule SSA compiler build completes; all-skipped build
+  2.94 GB; direct 0.96 GB.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
+- **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
+  call_heavy 180.0M, pressure_straight 160).
 
 ### M8.35 evidence
 
