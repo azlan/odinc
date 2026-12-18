@@ -1,9 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.23 complete (map reads/`len` verified emitting, map writes and
-`make`/`append`/`free`/`new` documented as blocked on context-taking runtime
-helpers, real/imag of complex values lowered). Note: the compiler currently
-cannot check its own source (a frontend bug in main, see M8.23). Opt-in via
+Status: M8.24 complete (the SSA lowering now materializes the implicit
+context and passes it to context-taking callees, so context expressions
+lower; the call-graph rule for context-taking callees stays narrow because
+the wider set exposes a linear-scan live-range bug - see M8.24). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -108,6 +108,11 @@ Covered operations (one-word `Int` and `Float` value classes):
   pointer);
 - bit-set comparisons with Odin's semantics: bit equality for `==`/`!=`,
   subset/superset (`(x &~ y) == 0`) for the orderings, word by word;
+- the implicit context: the context local is materialized (the 112-byte
+  struct or the runtime's pointer form), the incoming context is an entry
+  parameter, entry points initialize it through the runtime's
+  `default_context`, and calls to context-taking callees carry it,
+  including compound literals of it (`context.allocator` and friends);
 - map operations: `m[k]` (value and address forms), the `v, ok := m[k]`
   pair, `k in m`, `m[k] = v`, `delete_key`, `clear` and `len`, through the
   runtime helpers with the packed-cell address math of the direct emitter;
@@ -549,6 +554,53 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.24 evidence
+
+**Context support.** The context is a value every non-contextless procedure
+receives as a hidden ABI argument. In this checkout the checked context local
+is either the 112-byte `runtime.Context` struct (the ABI passes a pointer to
+the caller's copy, which the callee copies) or the runtime's pointer form
+(`^Context`, passed by value); the SSA lowering now materializes the local in
+both forms, adds the entry parameter (placed in the layout's context
+register), initializes it at the entry points through the runtime's
+`default_context` (or zeroes it, as the direct emitter does), and appends the
+context to every call of a context-taking callee (including the runtime
+helper calls in `call_helper`). The selector moves it into the ABI context
+register of the call layout. `context` expressions in bodies lower too.
+
+**The wider rule is blocked by a live-range bug.** Allowing an SSA procedure
+to call a context-taking callee (the policy rule) raises coverage a lot -
+bst 140 -> 215 emitted, self-host 994 -> 2302 - and the full e2e under SSA
+and the fuzzer stay green, but the SSA-built compiler then crashes while
+building the next generation. The evidence narrows it to the allocator:
+building gen1 with `-ssa-regalloc:spill` passes the whole chain, the linear
+scan crashes, and `ODINC_SSA_VERIFY=1` names it: in
+`sema.type_id_from_name`, `v230 is live at 1143 but no segment covers it`,
+where v230 is a two-word value written by parallel groups at 572 and 618 and
+whose only segment starts at 1144. A conservative extension of the interval
+start over predecessor branches did not change it. The rule therefore stays
+at "callee needs no context", and context support is exercised by the procs
+that do not hand their context on.
+
+Evidence:
+
+- **Differential**: `src/ir` 32 test functions pass with
+  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 56 unit tests
+  pass; golden dumps updated for the context prologue.
+- **Targeted context programs** (`context` field reads, context passed to
+  `fmt.println`, nested calls) agree with the direct emitter under both
+  allocators and both verifiers.
+- **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664
+  (essentially M8.23's numbers - the win needs the wider rule).
+- **Instructions**: unchanged this round: pressure_loop 210.0M, fib30
+  75.39M, call_heavy 180.0M, pressure_straight 156.
+- **Suites**: full default suite: unit packages green, e2e 699 passed, 1
+  failed - the load-flaky bst timing gate (261 ms under the parallel load).
+  Full e2e under `ODINC_BACKEND=ssa`: 696 passed, 4 failed - the
+  incremental-daemon tests (intentionally bypassed under SSA) and the same
+  bst gate (168 ms). Fuzz 300/0; the gen1/gen2 self-host chain passes the
+  `src/ir` corpus (32/32).
 
 ### M8.23 evidence
 
