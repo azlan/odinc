@@ -34126,6 +34126,26 @@ types.add_alias(&program.types, cd.name, tid)
 				continue
 			}
 			fallthrough
+		case .String:
+			// UTF-16 strings convert their literal data, so they go through
+			// the aggregate initializer (the .String case re-encodes).
+			if types.info_of(&program.types, g.type).string_encoding == 1 {
+				size_s := types.size_of(&program.types, g.type)
+				buf_s := make([]u8, size_s)
+				nd_s := len(diags.items)
+				if !eval_aggregate_into_global(&const_env, gd.expr, g.type, buf_s, 0, &program, i) {
+					if len(diags.items) == nd_s {
+						diag.add(diags, gd.pos, "global '%s' initialization is not a compile-time constant", gd.name)
+					}
+					delete(buf_s)
+					global_valid = false
+					continue
+				}
+				g = &program.globals[i]
+				g.aggregate_bytes = buf_s
+				continue
+			}
+			fallthrough
 		case .Struct, .Array, .Simd, .Bit_Set, .Matrix, .Quaternion64, .Quaternion128, .Quaternion256:
 			size := types.size_of(&program.types, g.type)
 			buf := make([]u8, size)

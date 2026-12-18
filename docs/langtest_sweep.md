@@ -90,6 +90,13 @@ Eighth round (parapoly):
 | --- | --- | --- | --- |
 | 27 | `pp_elem_sli({1.5, 2.5})` | an untyped float brace literal is not checkable without an expected type, so the whole candidate was rejected before inference could bind `$T` from the AST | keep a placeholder checked argument for untyped brace literals that fail to check; the call is re-checked after instantiation. The remaining failure is in that re-check (the literal is still treated as a set literal) |
 
+Ninth/tenth rounds (tests/internal):
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 28 | `g: any = 1` global | `.Any` globals had no initializer path (no backing storage for the boxed value, and the header bytes were not emitted) | back the value with an anonymous global, write the header address via a `.Pointer` init and the type id at offset 8, emit aggregate bytes for `.Any` globals |
+| 29 | `s: string16 = "hi"` global | UTF-16 string globals were not routed through the aggregate initializer, so the string literal was not re-encoded | route `string_encoding == 1` string globals through `const_eval_aggregate_into`, which converts UTF-8 to UTF-16 and records the unit length |
+
 Also fixed in the merge harness (`tools/mk_official_test.py`, commit `a455ef8`):
 proper `#+build` boolean evaluation for linux/amd64, attribute-aware top-level
 renaming, dropping `#+private` file tags, and `MERGE_NO_MAIN=1`.
@@ -117,7 +124,7 @@ package main
 g: any = 1
 main :: proc() {}
 
-// 4. string16 global initializer (test_string16.odin)
+// 4. string16 global initializer (test_string16.odin) - FIXED (round 10)
 package main
 s: string16 = "hi"
 main :: proc() {}
