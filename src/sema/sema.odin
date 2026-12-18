@@ -28913,6 +28913,31 @@ diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure retur
 					return nil, false
 				}
 			}
+			// A single map index in a multi-value return supplies the value and
+			// the found flag, exactly like a multi-assignment (`x, ok := m[k]`).
+			if single_ast.kind == .Index {
+				expected_ret := make([]types.ID, nret)
+				defer delete(expected_ret)
+				for ret, i in returns {
+					expected_ret[i] = ret.type
+				}
+				rhs_mr, mr_ok := check_multi_rhs(c, nil, single_ast, nret, "return", stmt.pos, expected_ret)
+				if !mr_ok {
+					return nil, false
+				}
+				exprs_mr := make([]^checked.Expr, nret)
+				for i in 0 ..< nret {
+					e_mr := rhs_mr.exprs[i]
+					if !coerce_expr(c, e_mr, returns[i].type) {
+						diag.add(c.diags, stmt.pos, "cannot return value of type %s from procedure returning %s", type_name(&c.program.types, e_mr.type), type_name(&c.program.types, returns[i].type))
+						return nil, false
+					}
+					exprs_mr[i] = e_mr
+				}
+				s_mr := new_stmt(c, .Return, stmt.pos)
+				s_mr.exprs = exprs_mr
+				return s_mr, true
+			}
 			diag.add(c.diags, stmt.pos, "return count mismatch: procedure returns %d value(s), got 1", nret)
 			return nil, false
 		}

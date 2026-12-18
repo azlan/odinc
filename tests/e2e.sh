@@ -4490,6 +4490,30 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run map_index_multi_return 42 'package main
+M :: map[string]int
+gm: M
+get_global :: proc(key: string) -> (int, bool) {
+	return gm[key]
+}
+get_local :: proc(m: ^M, key: string) -> (int, bool) {
+	return m[key]
+}
+main :: proc() -> int {
+	v, ok := get_global("a")
+	if ok || v != 0 { return 1 }
+	gm["a"] = 7
+	v, ok = get_global("a")
+	if !ok || v != 7 { return 2 }
+	m := make(map[string]int)
+	m["b"] = 9
+	v, ok = get_local(&m, "b")
+	if !ok || v != 9 { return 3 }
+	v, ok = get_local(&m, "zz")
+	if ok || v != 0 { return 4 }
+	return 42
+}'
+
 build_and_run map_iteration 42 'package main
 main :: proc() -> int {
 	m := make(map[string]int)
