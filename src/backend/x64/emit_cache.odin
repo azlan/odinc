@@ -791,17 +791,79 @@ cache_map_entries :: proc(src: map[types.ID]int) -> []Map_Entry {
 @(private)
 types_fingerprint :: proc(program: ^checked.Program) -> u64 {
 	h: u64 = 0xcbf29ce484222325
+	mix :: proc(h: ^u64, v: u64) {
+		h^ = (h^ ~ v) * 0x100000001b3
+	}
 	tt := &program.types
 	for i in 0 ..< len(tt.infos) {
 		info := tt.infos[i]
-		h = (h ~ u64(info.kind)) * 0x100000001b3
-		h = (h ~ u64(info.size)) * 0x100000001b3
-		h = (h ~ u64(info.align)) * 0x100000001b3
-		h = (h ~ u64(info.elem)) * 0x100000001b3
-		h = (h ~ u64(info.key_elem)) * 0x100000001b3
-		h = (h ~ u64(info.array_len)) * 0x100000001b3
-		h = (h ~ u64(info.enum_min_value)) * 0x100000001b3
-		h = (h ~ u64(info.endian)) * 0x100000001b3
+		mix(&h, u64(info.kind))
+		mix(&h, u64(info.size))
+		mix(&h, u64(info.align))
+		mix(&h, u64(info.elem))
+		mix(&h, u64(info.key_elem))
+		mix(&h, u64(info.array_len))
+		mix(&h, u64(info.enum_min_value))
+		mix(&h, u64(info.endian))
+	}
+	// Aggregate payloads are patched in place (placeholders), so the info rows
+	// alone do not identify a type: hash their contents too.
+	for &sd in tt.structs {
+		mix(&h, u64(len(sd.fields)))
+		for f in sd.fields {
+			mix(&h, u64(len(f.name)))
+			for c in f.name {
+				mix(&h, u64(c))
+			}
+			mix(&h, u64(f.type))
+			mix(&h, u64(f.offset))
+			mix(&h, 1 if f.is_using else 0)
+			mix(&h, 1 if f.is_subtype else 0)
+			mix(&h, u64(len(f.tag)))
+			for c in f.tag {
+				mix(&h, u64(c))
+			}
+		}
+		mix(&h, u64(sd.size))
+		mix(&h, u64(sd.align))
+		mix(&h, 1 if sd.complete else 0)
+		mix(&h, 1 if sd.is_raw_union else 0)
+		mix(&h, 1 if sd.is_packed else 0)
+		mix(&h, u64(sd.align_override))
+	}
+	for &ud in tt.unions {
+		mix(&h, u64(len(ud.variants)))
+		for v in ud.variants {
+			mix(&h, u64(v))
+		}
+		mix(&h, u64(ud.size))
+		mix(&h, u64(ud.align))
+		mix(&h, u64(ud.data_size))
+		mix(&h, u64(ud.tag_offset))
+		mix(&h, u64(ud.tag_size))
+		mix(&h, 1 if ud.no_nil else 0)
+		mix(&h, 1 if ud.shared_nil else 0)
+		mix(&h, 1 if ud.complete else 0)
+	}
+	for &pd in tt.proc_types {
+		mix(&h, u64(len(pd.params)))
+		for p in pd.params {
+			mix(&h, u64(p))
+		}
+		mix(&h, u64(len(pd.returns)))
+		for p in pd.returns {
+			mix(&h, u64(p))
+		}
+		for n in pd.param_names {
+			mix(&h, u64(len(n)))
+			for c in n {
+				mix(&h, u64(c))
+			}
+		}
+		mix(&h, 1 if pd.is_variadic else 0)
+		mix(&h, 1 if pd.is_contextless else 0)
+		mix(&h, u64(pd.variadic_elem))
+		mix(&h, u64(pd.variadic_index))
 	}
 	return h
 }
