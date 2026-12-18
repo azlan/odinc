@@ -9,6 +9,7 @@ import "core:time"
 import "../ast"
 import "../checked"
 import "../diag"
+import "../strtab"
 import "../types"
 
 @(private)
@@ -30744,7 +30745,7 @@ Ast_Reach :: struct {
 	file:          ^ast.File,
 	is_template:   []bool,
 	needed:        []bool,
-	heads:         map[string]Ast_Reach_Entry,
+	heads:         strtab.Str_Table(Ast_Reach_Entry),
 	proc_next:     []int,
 	template_next: []int,
 	group_next:    []int,
@@ -30841,7 +30842,7 @@ ast_reach_mark_name :: proc(r: ^Ast_Reach, name: string, bloom_ok := false) #no_
 		e = ce.e
 		found = ce.found
 	} else {
-		e, found = r.heads[name]
+		e, found = strtab.get(&r.heads, name)
 		ce^ = Ast_Reach_Cache_Entry{name = name, e = e, found = found, valid = true}
 	}
 	hd := false
@@ -31063,14 +31064,14 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		file = file,
 		is_template = is_template,
 		needed = make([]bool, n),
-		heads = make(map[string]Ast_Reach_Entry, n + len(file.proc_groups)),
 		proc_next = make([]int, n),
 		template_next = make([]int, n),
 		group_next = make([]int, len(file.proc_groups)),
 		group_base_next = make([]int, len(file.proc_groups)),
 	}
+	strtab.init(&r.heads, n + len(file.proc_groups))
+	defer strtab.destroy(&r.heads)
 	defer delete(r.work)
-	defer delete(r.heads)
 	defer delete(r.prefix_names)
 	defer delete(r.proc_next)
 	defer delete(r.template_next)
@@ -31080,7 +31081,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		r.proc_next[i] = -1
 		r.template_next[i] = -1
 		apd := &file.procs[i]
-		e, exists := r.heads[apd.name]
+		e, exists := strtab.get(&r.heads, apd.name)
 		if !exists {
 			e = Ast_Reach_Entry{proc_head = -1, template_head = -1, group_head = -1, group_base_head = -1}
 		}
@@ -31092,7 +31093,7 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 			r.proc_next[i] = e.proc_head
 			e.proc_head = i
 		}
-		r.heads[apd.name] = e
+		_, _ = strtab.set(&r.heads, apd.name, e)
 		ast_reach_add_plain_bloom(&r, apd.name)
 		if has_dollar_name(apd.name) {
 			ast_reach_add_plain_bloom(&r, call_base_name(apd.name))
@@ -31115,23 +31116,23 @@ compute_ast_reachable :: proc(file: ^ast.File, is_template: []bool, prune_valida
 		r.group_next[i] = -1
 		r.group_base_next[i] = -1
 		name := file.proc_groups[i].name
-		e, exists := r.heads[name]
+		e, exists := strtab.get(&r.heads, name)
 		if !exists {
 			e = Ast_Reach_Entry{proc_head = -1, template_head = -1, group_head = -1, group_base_head = -1}
 		}
 		r.group_next[i] = e.group_head
 		e.group_head = i
-		r.heads[name] = e
+		_, _ = strtab.set(&r.heads, name, e)
 		ast_reach_add_plain_bloom(&r, name)
 		base_g := call_base_name(name)
 		ast_reach_add_plain_bloom(&r, base_g)
-		eb, exists_b := r.heads[base_g]
+		eb, exists_b := strtab.get(&r.heads, base_g)
 		if !exists_b {
 			eb = Ast_Reach_Entry{proc_head = -1, template_head = -1, group_head = -1, group_base_head = -1}
 		}
 		r.group_base_next[i] = eb.group_base_head
 		eb.group_base_head = i
-		r.heads[base_g] = eb
+		_, _ = strtab.set(&r.heads, base_g, eb)
 	}
 	if r.runtime_prefix != "" {
 		// The prefix retry only succeeds for suffix names that actually exist
