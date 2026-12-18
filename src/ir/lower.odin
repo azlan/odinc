@@ -284,7 +284,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 			for r in pd.returns {
 				cls := value_class(tt, r.type)
 				#partial switch cls {
-				case .Int, .Float, .Pair_Int, .Pair_Float:
+				case .Int, .Float, .Pair_Int, .Pair_Float, .Mem:
 				case:
 					return false, fmt.aprintf("multi-return of unsupported type")
 				}
@@ -384,18 +384,43 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		return false, l.reason
 	}
 	if !l.terminated {
-		if len(pd.stmts) == 0 && l.multi_out == INVALID_VALUE && (len(pd.returns) == 0 || value_class(tt, pd.returns[0].type) == .Int || value_class(tt, pd.returns[0].type) == .Float || value_class(tt, pd.returns[0].type) == .Pair_Int || value_class(tt, pd.returns[0].type) == .Pair_Float) {
+		if len(pd.stmts) == 0 {
 			// A body can be empty when the frontend pruned it (stdlib procedures
 			// already validated in an earlier run): the procedure is still
 			// emitted but never called, so a zero result keeps it deterministic
 			// instead of forcing the whole call graph back to the direct
-			// emitter.
-			if len(pd.returns) == 0 {
+			// emitter. Multi-result procedures zero their hidden result buffer.
+			if l.multi_out != INVALID_VALUE {
+				ret_types := make([]types.ID, len(pd.returns))
+				defer delete(ret_types)
+				for r, i in pd.returns {
+					ret_types[i] = r.type
+				}
+				mem_zero(&l.b, l.multi_out, i64(multi_return_buffer_size(tt, ret_types)))
 				ret_void(&l.b)
+				l.terminated = true
+			} else if len(pd.returns) == 0 {
+				ret_void(&l.b)
+				l.terminated = true
 			} else {
-				ret(&l.b, zero_value(&l, pd.returns[0].type))
+				rt := pd.returns[0].type
+				cls := value_class(tt, rt)
+				#partial switch cls {
+				case .Int, .Float, .Pair_Int, .Pair_Float:
+					ret(&l.b, zero_value(&l, rt))
+					l.terminated = true
+				case .Mem:
+					// A small aggregate return (no hidden buffer): zeroed temp.
+					size := max(types.size_of(tt, rt), 1)
+					sz := (size + 7) &~ 7
+					buf := alloca_raw(&l.b, sz, max(types.align_of(tt, rt), 8))
+					mem_zero(&l.b, buf, i64(sz))
+					ret(&l.b, buf)
+					l.terminated = true
+				case:
+					return false, fmt.aprintf("procedure falls off the end")
+				}
 			}
-			l.terminated = true
 		} else if len(pd.returns) == 0 {
 			ret_void(&l.b)
 			l.terminated = true
@@ -404,6 +429,18 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		}
 	}
 	return true, ""
+}
+
+// slot_value reads one result slot of a multi-return buffer. Aggregate slots
+// are returned by address (the backend's memory-object convention), scalar
+// slots are loaded.
+@(private)
+slot_value :: proc(l: ^Lowerer, buf: Value_ID, off: int, ty: types.ID) -> Value_ID {
+	ptr := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, ty))
+	if value_class(l.tt, ty) == .Mem {
+		return ptr
+	}
+	return load(&l.b, ptr, ty)
 }
 
 @(private)
@@ -512,8 +549,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 						err_type = r.type
 					}
 				}
-				err_ptr := field_ptr(&l.b, buf, err_off, types.add_pointer(l.tt, err_type))
-				err_val := load(&l.b, err_ptr, err_type)
+				err_val := slot_value(l, buf, err_off, err_type)
 				lower_or_check(l, err_type, err_val, stmt.or_err_index, stmt.or_action, stmt.or_label)
 				if l.failed {
 					return
@@ -537,6 +573,13 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 				src := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, ret_type))
+				if value_class(l.tt, ret_type) == .Mem {
+					sz := types.size_of(l.tt, ret_type)
+					if sz > 0 {
+						blit(&l.b, addr, src, i64(sz))
+					}
+					continue
+				}
 				v := load(&l.b, src, ret_type)
 				store(&l.b, addr, v)
 			}
@@ -635,8 +678,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 						err_type = r.type
 					}
 				}
-				err_ptr := field_ptr(&l.b, buf, err_off, types.add_pointer(l.tt, err_type))
-				err_val := load(&l.b, err_ptr, err_type)
+				err_val := slot_value(l, buf, err_off, err_type)
 				lower_or_check(l, err_type, err_val, stmt.or_err_index, stmt.or_action, stmt.or_label)
 				if l.failed {
 					return
@@ -655,6 +697,13 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 				src := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, ret_type))
+				if value_class(l.tt, ret_type) == .Mem {
+					sz := types.size_of(l.tt, ret_type)
+					if sz > 0 {
+						blit(&l.b, addr, src, i64(sz))
+					}
+					continue
+				}
 				v := load(&l.b, src, ret_type)
 				store(&l.b, addr, v)
 			}
@@ -1534,13 +1583,11 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					err_type = r.type
 				}
 			}
-			err_ptr := field_ptr(&l.b, buf, last_off, types.add_pointer(tt, err_type))
-			err_val := load(&l.b, err_ptr, err_type)
+			err_val := slot_value(l, buf, last_off, err_type)
 			result_val := INVALID_VALUE
 			if e.type != types.INVALID && types.kind_of(tt, e.type) != .Void {
 				res_type := callee.returns[0].type
-				res_ptr := field_ptr(&l.b, buf, first_off, types.add_pointer(tt, res_type))
-				result_val = load(&l.b, res_ptr, res_type)
+				result_val = slot_value(l, buf, first_off, res_type)
 			}
 			lower_or_check(l, err_type, err_val, e.or_index, action, e.label)
 			return result_val
@@ -3097,7 +3144,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	for r in callee.returns {
 		#partial switch value_class(l.tt, r.type) {
-		case .Int, .Float, .Pair_Int, .Pair_Float:
+		case .Int, .Float, .Pair_Int, .Pair_Float, .Mem:
 		case:
 			lower_fail(l, "multi-return call with unsupported result type")
 			return INVALID_VALUE
@@ -3142,8 +3189,16 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		for r in returns {
 			off := multi_return_slot_offset(l.tt, r.type, &cursor)
 			src := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, r.type))
-			v := load(&l.b, src, r.type)
 			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
+			if value_class(l.tt, r.type) == .Mem {
+				// Aggregate result: the buffer slot holds the object itself.
+				sz := types.size_of(l.tt, r.type)
+				if sz > 0 {
+					blit(&l.b, dst, src, i64(sz))
+				}
+				continue
+			}
+			v := load(&l.b, src, r.type)
 			store(&l.b, dst, v)
 		}
 		return
@@ -3160,8 +3215,15 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			if l.failed {
 				return
 			}
-			v := load(&l.b, addr, r.type)
 			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
+			if value_class(l.tt, r.type) == .Mem {
+				sz := types.size_of(l.tt, r.type)
+				if sz > 0 {
+					blit(&l.b, dst, addr, i64(sz))
+				}
+				continue
+			}
+			v := load(&l.b, addr, r.type)
 			store(&l.b, dst, v)
 		}
 		return
@@ -3181,6 +3243,21 @@ lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	cursor := 0
 	for r, i in returns {
 		off := multi_return_slot_offset(l.tt, r.type, &cursor)
+		if value_class(l.tt, r.type) == .Mem {
+			// The value is the address of the object (its IR type may be a
+			// raw pointer for literals): the checked expression's size is the
+			// guarantee that it is the right object.
+			if types.size_of(l.tt, stmt.exprs[i].type) != types.size_of(l.tt, r.type) {
+				lower_fail(l, "multi-return value size mismatch")
+				return
+			}
+			dst := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
+			sz := types.size_of(l.tt, r.type)
+			if sz > 0 {
+				blit(&l.b, dst, vals[i], i64(sz))
+			}
+			continue
+		}
 		if l.fn.values[int(vals[i])].type != r.type {
 			lower_fail(l, "multi-return value type mismatch")
 			return

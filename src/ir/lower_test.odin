@@ -761,6 +761,33 @@ main :: proc() -> int {
 }`,
 		0,
 	},
+	{
+		// Multi-result procedures may return aggregate (memory-object) results
+		// through the hidden result buffer.
+		"multi_return_aggregate",
+		`package main
+S :: struct { x: int }
+f :: #force_no_inline proc(n: int) -> (int, S) {
+	if n < 0 { return -1, S{7} }
+	return n * 2, S{n + 1}
+}
+g :: #force_no_inline proc(n: int) -> (S, int) {
+	return S{n}, n * 3
+}
+main :: proc() -> int {
+	a, b := f(3)
+	if a != 6 { return 1 }
+	if b.x != 4 { return 2 }
+	x, y := g(5)
+	if x.x != 5 { return 3 }
+	if y != 15 { return 4 }
+	c, d := f(-2)
+	if c != -1 { return 5 }
+	if d.x != 7 { return 6 }
+	return 0
+}`,
+		0,
+	},
 }
 
 @(test)
@@ -874,19 +901,6 @@ main :: proc() -> int {
 	return 0
 }`,
 			"foreign",
-		},
-		{
-			"multi_return_aggregate",
-			`package main
-S :: struct { x: int }
-f :: proc() -> (int, S) {
-	return 1, S{2}
-}
-main :: proc() -> int {
-	a, b := f()
-	return a + b.x
-}`,
-			"multi-return",
 		},
 	}
 
