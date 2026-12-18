@@ -6443,7 +6443,30 @@ simd_lane_store :: proc(e: ^Emitter, elem_size: int, base: Reg, disp: i32, src: 
 	}
 }
 
+// SSE2 opcode for an element-wise integer SIMD operation, or 0 when the
+// operation has no packed equivalent.
+@(private)
+simd_packed_opcode :: proc(op: checked.Binary_Op, elem_size: int) -> u8 {
+	if op == .And { return 0xDB } // pand
+	if op == .Or { return 0xEB }  // por
+	if op == .Xor { return 0xEF } // pxor
+	if op == .Add {
+		if elem_size == 1 { return 0xFC } // paddb
+		if elem_size == 2 { return 0xFD } // paddw
+		if elem_size == 4 { return 0xFE } // paddd
+		if elem_size == 8 { return 0xD4 } // paddq
+	}
+	if op == .Sub {
+		if elem_size == 1 { return 0xF8 } // psubb
+		if elem_size == 2 { return 0xF9 } // psubw
+		if elem_size == 4 { return 0xFA } // psubd
+		if elem_size == 8 { return 0xFB } // psubq
+	}
+	return 0
+}
+
 // Packed arithmetic/bitwise op over two SIMD buffers; result written to dst_base.
+
 @(private)
 emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: types.ID, left_base: Reg, right_base: Reg, dst_base: Reg) {
 	e := &p.m.e
@@ -6486,7 +6509,22 @@ emit_simd_arith_mem :: proc(p: ^Proc_Builder, op: checked.Binary_Op, simd_type: 
 		emit_f16_arith_mem(p, op, size, elem_size, left_base, right_base, dst_base)
 		return
 	}
-	for off := 0; off < size; off += elem_size {
+	// Packed integer path: one SSE2 instruction per 16-byte chunk when the
+	// operation is exactly element-wise. The remaining lanes stay scalar.
+	packed_off := 0
+	if is_int_scalar_kind(elem_kind) {
+		for ; packed_off + 16 <= size; packed_off += 16 {
+			opcode := simd_packed_opcode(op, elem_size)
+			if opcode == 0 {
+				break
+			}
+			movups_xmm_m128(e, .XMM0, left_base, i32(packed_off))
+			movups_xmm_m128(e, .XMM1, right_base, i32(packed_off))
+			emit_sse_rr(e, 0x66, opcode, u8(Xmm.XMM0), u8(Xmm.XMM1), false)
+			movups_m128_xmm(e, dst_base, i32(packed_off), .XMM0)
+		}
+	}
+	for off := packed_off; off < size; off += elem_size {
 		simd_lane_load(e, elem_kind, .RAX, left_base, i32(off))
 		simd_lane_load(e, elem_kind, .RCX, right_base, i32(off))
 		#partial switch op {

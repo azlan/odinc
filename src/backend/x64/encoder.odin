@@ -875,6 +875,19 @@ movups_m128_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
 }
 
 addps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x58, u8(dst), u8(src), false) }
+
+// Packed integer arithmetic (SSE2): the same operation on every lane.
+paddb_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFC, u8(dst), u8(src), false) }
+paddw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFD, u8(dst), u8(src), false) }
+paddd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFE, u8(dst), u8(src), false) }
+paddq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xD4, u8(dst), u8(src), false) }
+psubb_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF8, u8(dst), u8(src), false) }
+psubw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF9, u8(dst), u8(src), false) }
+psubd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFA, u8(dst), u8(src), false) }
+psubq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFB, u8(dst), u8(src), false) }
+pand_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xDB, u8(dst), u8(src), false) }
+por_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xEB, u8(dst), u8(src), false) }
+pxor_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xEF, u8(dst), u8(src), false) }
 subps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x5C, u8(dst), u8(src), false) }
 mulps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x59, u8(dst), u8(src), false) }
 divps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x5E, u8(dst), u8(src), false) }
