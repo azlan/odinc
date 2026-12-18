@@ -1,9 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.47 complete (the Token source call is to expect_token, which is not
-SSA-emitted - so the Token is written by direct code and the corruption is in
-the SSA caller's argument setup or the parser state it feeds; no fix yet).
-Opt-in via
+Status: M8.48 complete (the expect_token call layout is RDI=buffer, RSI=context,
+RDX=p, RCX=kind, and the observed register group realizes it exactly - so the
+call setup is correct and the corrupt Token comes from the parser state;
+no fix yet). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +554,33 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.48 evidence
+
+New `ODINC_SSA_DUMP_LAYOUT` prints each call's ABI decision (kind, word
+registers, stack offset per argument, context register).
+
+For the `expect_token` call in `parse_asm_operand`:
+
+```
+call __pkg39$expect_token: has_out=true ctx_reg=1 sret=false multi_out=true
+  arg 0 kind=Register words=1 regs=[2,0] stack_off=0   // p    -> RDX
+  arg 1 kind=Register words=1 regs=[3,0] stack_off=0   // kind -> RCX
+```
+
+Together with the hidden result buffer in RDI and the context in RSI, the
+observed group (`RDX <- RBX`, `RCX <- 67`, `RDI <- buffer`) realizes the
+layout exactly - the call setup is **correct**, and my earlier reading that
+`RCX` was not an ABI argument register was wrong (it is arg 1 here because
+the hidden buffer and the context take the first two registers).
+
+So the garbage `Token` is what `expect_token` reads from the parser state
+(`p.tok` and friends): the corruption is earlier in the parser/lexer
+pipeline of the SSA-built compiler. Not fixed.
+
+**State kept**: the layout dump, the slot-definite-assignment verifier, the
+segment dump, the tooling, the bool cast fixes, the call-graph debug dump,
+the narrow call-graph rule and `ODINC_PARSE_WORKERS`.
 
 ### M8.47 evidence
 

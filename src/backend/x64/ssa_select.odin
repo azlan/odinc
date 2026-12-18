@@ -3,6 +3,7 @@ package x64
 import ir "../../ir"
 import types "../../types"
 import "core:fmt"
+import "core:os"
 
 // M8.2: instruction selection from the typed SSA IR (src/ir) to MIR.
 //
@@ -917,6 +918,14 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	}
 	layout := classify_arguments(s.tt, callee.return_type, has_out, arg_types, callee.has_context, false)
 	defer delete(layout.locations)
+	if os.get_env("ODINC_SSA_DUMP_LAYOUT", context.temp_allocator) != "" {
+		// One line per call: the ABI decision for every argument, for
+		// comparing a call's parallel group with the layout it should realize.
+		fmt.eprintfln("call %s: has_out=%v ctx_reg=%d sret=%v multi_out=%v", callee.name, has_out, layout.context_reg, layout.uses_sret, layout.uses_multi_out)
+		for loc, i in layout.locations {
+			fmt.eprintfln("  arg %d kind=%v words=%d regs=[%d,%d] stack_off=%d", i, loc.kind, loc.words, loc.word_reg[0], loc.word_reg[1], loc.stack_offset)
+		}
+	}
 	if layout.uses_multi_out && !has_out {
 		sel_fail(s, "call with hidden result pointer")
 		return
