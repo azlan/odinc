@@ -962,7 +962,10 @@ build_and_run_with_binary_needle() { e2e_run_async _e2e_build_and_run_with_binar
 _e2e_ssa_vec_and_direct() {
 	local name="$1" text="$2"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! ODINC_SSA_DEBUG=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+	# ODINC_IR_VERIFY: the IR verifier runs before every SSA pass; a procedure
+	# whose IR fails it silently falls back, so the emission check below also
+	# proves the vector IR is verifier-clean, not just correct.
+	if ! ODINC_SSA_DEBUG=1 ODINC_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
 		echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))

@@ -500,12 +500,24 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 			}
 		}
 	case .Vec_Shuffle:
-		if !need_args(errs, ctx, len(args), 1) { return }
+		// pshufd form (bytes == nil): one source with an imm8 lane selector.
+		// General lane form: the concatenated sources, one or more.
+		if inst.bytes == nil {
+			if !need_args(errs, ctx, len(args), 1) { return }
+			if arg_type(fn, args[0]) != inst.type {
+				verr(errs, "%s: operand %%%d type %d does not match result type %d", ctx, u32(args[0]), arg_type(fn, args[0]), inst.type)
+			}
+		} else if len(args) < 1 {
+			verr(errs, "%s: expected at least 1 operand, got %d", ctx, len(args))
+			return
+		}
 		if value_class(tt, inst.type) != .Vec128 {
 			verr(errs, "%s: result must be a 16-byte SIMD value", ctx)
 		}
-		if arg_type(fn, args[0]) != inst.type {
-			verr(errs, "%s: operand %%%d type %d does not match result type %d", ctx, u32(args[0]), arg_type(fn, args[0]), inst.type)
+		for a in args {
+			if value_class(tt, arg_type(fn, a)) != .Vec128 {
+				verr(errs, "%s: operand %%%d is not a 16-byte SIMD value", ctx, u32(a))
+			}
 		}
 	case .Neg, .Not:
 		if need_args(errs, ctx, len(args), 1) && arg_type(fn, args[0]) != inst.type {

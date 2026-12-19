@@ -309,3 +309,29 @@ test_verify_bit_set_pair_arithmetic :: proc(t: ^testing.T) {
 	defer destroy_errors(&errs)
 	testing.expectf(t, len(errs) == 0, "expected no errors, got %v", errs)
 }
+
+@(test)
+test_verify_vec_shuffle_multi_source :: proc(t: ^testing.T) {
+	tt: types.Table
+	types.table_init(&tt)
+	defer types.table_destroy(&tt)
+	fn: Function
+	function_init(&fn, "vecshuf")
+	defer function_destroy(&fn)
+
+	v4 := types.add_simd(&tt, types.U32, 4)
+	b: Builder
+	builder_init(&b, &tt, &fn)
+	add_return_type(&b, v4)
+	switch_block(&b, create_block(&b))
+	x := add_param(&b, v4)
+	y := add_param(&b, v4)
+	// The general lane form concatenates its sources: a two-source shuffle
+	// is legal (the pshufd form is the one-source special case).
+	shuffled := vec_shuffle_general(&b, v4, []Value_ID{x, y}, []u8{0, 5, 2, 7}, 4)
+	ret(&b, shuffled)
+
+	errs := verify(&fn, &tt)
+	defer destroy_errors(&errs)
+	testing.expectf(t, len(errs) == 0, "expected no errors, got %v", errs)
+}

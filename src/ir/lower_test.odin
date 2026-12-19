@@ -98,6 +98,43 @@ interp_source :: proc(t: ^testing.T, name, text: string) -> (exit: u64, ok: bool
 	return res.value, true
 }
 
+// lower_and_verify checks and lowers `text`, then runs the IR verifier over
+// every lowered function. Unlike interp_source it does not interpret: 16-byte
+// SIMD instructions have no interpreter semantics, but their IR must still be
+// well typed.
+@(private)
+lower_and_verify :: proc(t: ^testing.T, name, text: string) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	program, checked_ok := check_text(&file, text, &diags)
+	defer checked.destroy_program(&program)
+	if !checked_ok {
+		for d in diags.items {
+			testing.expectf(t, false, "%s: check failed: %s", name, d.message)
+		}
+		return
+	}
+	m: Lower_Module
+	lower_module_init(&m, &program)
+	defer lower_module_destroy(&m)
+	lowered := 0
+	for i in 0 ..< len(program.procs) {
+		_, ok, _ := lower_module_proc(&m, i)
+		if !ok {
+			continue
+		}
+		lowered += 1
+		errs := verify(&m.functions[i], m.tt)
+		for e in errs {
+			testing.expectf(t, false, "%s: verifier: %s", name, e)
+		}
+		destroy_errors(&errs)
+	}
+	testing.expectf(t, lowered > 0, "%s: no procedure lowered", name)
+}
+
 @(private)
 Interp_Case :: struct {
 	name: string,
@@ -1319,6 +1356,24 @@ test_interp_matches_direct_emitter :: proc(t: ^testing.T) {
 	testing.expectf(t, total_spilled[spill_passes] > 0, "spill reference allocated nothing")
 	testing.expectf(t, total_spilled[linear_passes] < total_spilled[spill_passes], "linear scan spilled %d vreg(s), reference %d: no allocation improvement", total_spilled[linear_passes], total_spilled[spill_passes])
 	testing.expectf(t, total_in_regs[linear_passes] > 0, "linear scan kept no value in a register")
+}
+
+// test_vec128_transmute_retypes pins the Vec128 transmute lowering: a 16-byte
+// SIMD transmute between different SIMD types is one XMM word, but the IR is
+// typed SSA - consumers such as a shift or a return read the value's declared
+// type, so the transmute must produce a typed Bitcast, not the source value.
+// The return goes straight to Ret with no coercion in between.
+@(test)
+test_vec128_transmute_retypes :: proc(t: ^testing.T) {
+	lower_and_verify(t, "vec128_transmute", `package main
+f :: proc() -> #simd[4]i32 {
+	a := #simd[4]u32{1, 2, 3, 4}
+	return transmute(#simd[4]i32)a
+}
+main :: proc() -> int {
+	r := f()
+	return int(r[0])
+}`)
 }
 
 

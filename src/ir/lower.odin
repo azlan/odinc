@@ -3203,9 +3203,16 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					// Same words, retyped (returns check the IR value type).
 					return convert(&l.b, .Bitcast, e.type, x)
 				}
-				if dc == .Pair_Float || dc == .Vec128 {
+				if dc == .Pair_Float {
 					// Same register representation: the bits are already right.
 					return x
+				}
+				if dc == .Vec128 {
+					// One XMM word either way, but retype it: the IR is typed
+					// SSA, and consumers (shifts, returns) read the value's
+					// declared type. The selector turns this Bitcast into a
+					// whole-XMM move.
+					return convert(&l.b, .Bitcast, e.type, x)
 				}
 			}
 			lower_fail(l, "transmute of unsupported type")
