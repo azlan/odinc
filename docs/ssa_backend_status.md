@@ -2667,6 +2667,16 @@ and the s1 -> s2 build that previously died with a `type id out of range`
 panic in `m_instr_scratch` now completes. `ODINC_SSA_SKIP=m_instr_scratch`
 was the bisect that pinned the miscompile to that one procedure.
 
+A first `append` lowering (grow through the header's allocator, byte-copy
+the old payload, bump the length) is written and passes the pair corpus,
+but it still triggers a miscompile in the self-host chain, so it is parked
+on the `wip/append-lowering` branch until the allocator is fully sound:
+skip the append tail-copy loop's phi initialization in a loop body was one
+bug (fixed there by patching the phi after the body), and a bounds panic
+in `add_at_loc` during package discovery remains. The pattern of the
+remaining failures is the same: a value read back from a location that
+another value already reused.
+
 ## Known gaps / next
 
 1. Aggregate coverage is partial: no aggregate hashing, no map operations
