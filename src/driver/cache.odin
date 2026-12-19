@@ -367,6 +367,13 @@ cache_fast_hit :: proc(cc: ^Cache_Context) -> bool {
 cache_precheck :: proc(user_data: rawptr, fp: packages.Fingerprint) -> bool {
 	cc := cast(^Cache_Context)user_data
 	cc.key = fp
+	// The fingerprint alone does not cover #load'ed data files (they are
+	// not source imports): vet the hit against the manifest metas, which
+	// stat every registered file including load targets, like the
+	// fast-hit path does.
+	if _, ok := manifest_validate(cc.context_key, cc.main_hash); !ok {
+		return false
+	}
 	data, ok := cache_try_load(cc, fp)
 	if !ok {
 		return false
