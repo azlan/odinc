@@ -9454,6 +9454,12 @@ Checker :: struct {
 	nested_simd_types: [dynamic]^ast.Simd_Decl,
 	nested_distincts:  [dynamic]^ast.Distinct_Decl,
 	nested_bit_sets:   [dynamic]^ast.Bit_Set_Decl,
+	// Hoisted nested procedures whose signature names a value of the
+	// enclosing procedure's body (type_of(v), [len(v)]T): the enclosing
+	// scope does not exist during the flat signature pass, so those type
+	// expressions are resolved when the enclosing body reaches the nested
+	// procedure's declaration.
+	deferred_nested_sigs: ^[dynamic]Deferred_Nested_Sig,
 }
 
 @(private)
@@ -16166,6 +16172,128 @@ Enclosing_Scope_Save :: struct {
 	n_entries: int,
 }
 
+// One signature part of a hoisted nested procedure that has to be resolved in
+// the enclosing body's scope.
+Deferred_Sig_Kind :: enum u8 { Param, Return, Return_Type }
+
+Deferred_Nested_Sig :: struct {
+	proc_index: int,
+	apd_index: int,
+	kind: Deferred_Sig_Kind,
+	index: int,
+	type_expr: ^ast.Type_Expr,
+}
+
+// type_expr_scope_dependent reports whether a type expression names a value of
+// the surrounding scope (type_of(v), [len(v)]T, [size_of(v)]T) and therefore
+// must be resolved while that scope is live.
+@(private)
+type_expr_scope_dependent :: proc(te: ^ast.Type_Expr) -> bool {
+	if te == nil {
+		return false
+	}
+	if te.kind == .Type_Of_Expr && te.array_len_expr != nil {
+		return true
+	}
+	if te.kind != .Type_Of_Expr && te.array_len_expr != nil && !expr_has_poly_ref(te.array_len_expr) {
+		return true
+	}
+	if type_expr_scope_dependent(te.elem) || type_expr_scope_dependent(te.key_elem) || type_expr_scope_dependent(te.bitset_underlying_te) || type_expr_scope_dependent(te.anon_bit_backing) || type_expr_scope_dependent(te.when_else) {
+		return true
+	}
+	for ta in te.type_args {
+		if type_expr_scope_dependent(ta) {
+			return true
+		}
+	}
+	for &p in te.proc_params {
+		if type_expr_scope_dependent(p.type_expr) {
+			return true
+		}
+	}
+	for &p in te.proc_returns {
+		if type_expr_scope_dependent(p.type_expr) {
+			return true
+		}
+	}
+	for &f in te.anon_fields {
+		if type_expr_scope_dependent(f.type_expr) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolve_deferred_nested_sigs resolves the deferred signature parts of one
+// nested procedure against the live scope (the enclosing body is being checked
+// and has reached the nested procedure's declaration).
+@(private)
+resolve_deferred_nested_sigs :: proc(c: ^Checker, proc_index: int) {
+	if c.deferred_nested_sigs == nil || len(c.deferred_nested_sigs^) == 0 {
+		return
+	}
+	entries := make([]Deferred_Nested_Sig, len(c.deferred_nested_sigs^))
+	copy(entries, c.deferred_nested_sigs^[:])
+	defer delete(entries)
+	resize(c.deferred_nested_sigs, 0)
+	for d in entries {
+		if d.proc_index != proc_index {
+			append_fast(c.deferred_nested_sigs, d)
+			continue
+		}
+		label := "parameter type"
+		if d.kind != .Param {
+			label = "return type"
+		}
+		ste := scoped_type_expr_begin(c, d.type_expr)
+		tid, tid_ok := resolve_type_expr(&c.program.types, d.type_expr, c.diags, label)
+		scoped_type_expr_end(c, &ste)
+		if !tid_ok || tid == types.INVALID {
+			c.ok = false
+			continue
+		}
+		if proc_index < 0 || proc_index >= len(c.program.procs) || c.ast_file == nil || d.apd_index < 0 || d.apd_index >= len(c.ast_file.procs) {
+			continue
+		}
+		cp := &c.program.procs[proc_index]
+		apd := &c.ast_file.procs[d.apd_index]
+		switch d.kind {
+		case .Param:
+			param := apd.params[d.index]
+			if param.variadic {
+				cp.variadic_elem = tid
+				if cp.is_foreign {
+					continue
+				}
+				tid = types.add_slice(&c.program.types, tid)
+			}
+			if param.by_ptr && !param.variadic && tid != types.VOID {
+				tid = types.add_pointer(&c.program.types, tid)
+				cp.locals[d.index].by_ptr = true
+			}
+			cp.locals[d.index].type = tid
+		case .Return:
+			if d.index >= 0 && d.index < len(cp.returns) {
+				cp.returns[d.index].type = tid
+				if cp.returns[d.index].local >= 0 && cp.returns[d.index].local < len(cp.locals) {
+					cp.locals[cp.returns[d.index].local].type = tid
+				}
+			}
+		case .Return_Type:
+			if len(cp.returns) > 0 {
+				cp.returns[0].type = tid
+			}
+		}
+		if len(cp.returns) == 0 {
+			cp.return_type = types.VOID
+		} else if len(cp.returns) == 1 {
+			cp.return_type = cp.returns[0].type
+		} else {
+			cp.return_type = types.VOID
+		}
+	}
+}
+
 // enclosing_scope_push makes the locals of the procedure enclosing
 // file.procs[apd_index] visible (those declared before the nested procedure's
 // position) while a hoisted nested procedure's signature is resolved. Nested
@@ -16269,11 +16397,12 @@ scoped_expr_run :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 	// Check on a copy with scratch diagnostics: a failed speculative check
 	// must not leak an error or mutate the checker's state.
 	scratch: diag.List
-	defer diag.destroy(&scratch)
 	cc := c^
 	cc.diags = &scratch
 	cc.expected_type = types.INVALID
-	return check_expr(&cc, e, false)
+	res := check_expr(&cc, e, false)
+	diag.destroy(&scratch)
+	return res
 }
 
 @(private)
@@ -20793,6 +20922,11 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 		return out
 
 	case .Ident:
+		if c.deferred_nested_sigs != nil && len(c.deferred_nested_sigs^) > 0 {
+			if pi_dd := find_proc(c.program, e.name); pi_dd >= 0 {
+				resolve_deferred_nested_sigs(c, pi_dd)
+			}
+		}
 		if e.name == "_" || (len(e.name) >= 2 && e.name[len(e.name)-2:] == "$_") {
 			out := new_expr(c)
 			out.kind = .Int_Literal
@@ -37366,8 +37500,12 @@ types.add_alias(&program.types, cd.name, tid)
 	for i in 0 ..< len(proc_index_of_apd) {
 		proc_index_of_apd[i] = -1
 	}
+	// Nested-procedure signature parts that name a value of the enclosing
+	// body: resolved once the enclosing body reaches the declaration.
+	deferred_nested_sigs := make([dynamic]Deferred_Nested_Sig, 0, 4)
+	defer delete(deferred_nested_sigs)
 	has_main := false
-	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets}
+	tmp_c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, diags = diags, ok = true, file_globals = file.globals, ast_file = file, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
 	is_template := make([]bool, len(file.procs))
 	defer delete(is_template)
 	for &apd, apd_index in file.procs {
@@ -37614,15 +37752,26 @@ types.add_alias(&program.types, cd.name, tid)
 		if apd.parent_proc_name != "" {
 			enc_sig = enclosing_proc_index(file, apd.pos, pkg_number(apd.name), apd_index)
 		}
-		for &param in apd.params {
+		for &param, pi_sig in apd.params {
 			ptype: types.ID = types.INVALID
 			ptype_ok := true
 			if param.type_expr != nil {
+				saved_nd_sigp := len(diags.items)
 				enc_save := enclosing_scope_push(&tmp_c, apd_index, proc_index_of_apd[:], enc_sig)
 				ste_p := scoped_type_expr_begin(&tmp_c, param.type_expr)
 				ptype, ptype_ok = resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")
 				scoped_type_expr_end(&tmp_c, &ste_p)
 				enclosing_scope_pop(&tmp_c, enc_save)
+				if !ptype_ok && apd.parent_proc_name != "" && type_expr_scope_dependent(param.type_expr) {
+					// The expression names a value of the enclosing body,
+					// which does not exist yet during the flat signature
+					// pass: resolve it when that body reaches this
+					// declaration (resolve_deferred_nested_sigs).
+					resize(&diags.items, saved_nd_sigp)
+					append_fast(&deferred_nested_sigs, Deferred_Nested_Sig{proc_index = -1, apd_index = apd_index, kind = .Param, index = pi_sig, type_expr = param.type_expr})
+					ptype = types.INVALID
+					ptype_ok = true
+				}
 			} else if param.default_expr != nil {
 				ptype, ptype_ok = infer_default_param_type(&program.types, param.default_expr, diags, param.name_pos, param.name, &program, &tmp_c)
 				if !ptype_ok {
@@ -37663,15 +37812,19 @@ types.add_alias(&program.types, cd.name, tid)
 		cp.param_count = len(cp.locals)
 
 		if len(apd.returns) > 0 {
-			for &rp in apd.returns {
+			for &rp, ri_sig in apd.returns {
 				rtype := types.INVALID
 				if rp.type_expr != nil {
+					saved_nd_sigr := len(diags.items)
 					enc_save_r := enclosing_scope_push(&tmp_c, apd_index, proc_index_of_apd[:], enc_sig)
 					ste_r := scoped_type_expr_begin(&tmp_c, rp.type_expr)
 					rt, rt_ok := resolve_type_expr(&program.types, rp.type_expr, diags, "return type")
 					scoped_type_expr_end(&tmp_c, &ste_r)
 					enclosing_scope_pop(&tmp_c, enc_save_r)
-					if !rt_ok || rt == types.VOID {
+					if (!rt_ok || rt == types.VOID) && apd.parent_proc_name != "" && type_expr_scope_dependent(rp.type_expr) {
+						resize(&diags.items, saved_nd_sigr)
+						append_fast(&deferred_nested_sigs, Deferred_Nested_Sig{proc_index = -1, apd_index = apd_index, kind = .Return, index = ri_sig, type_expr = rp.type_expr})
+					} else if !rt_ok || rt == types.VOID {
 						valid = false
 					} else {
 						rtype = rt
@@ -37697,12 +37850,17 @@ types.add_alias(&program.types, cd.name, tid)
 			if apd.return_type.name == "never" {
 				cp.is_never = true
 			}
+			saved_nd_sigrt := len(diags.items)
 			enc_save_rt := enclosing_scope_push(&tmp_c, apd_index, proc_index_of_apd[:], enc_sig)
 			ste_rt2 := scoped_type_expr_begin(&tmp_c, apd.return_type)
 			rtype, rtype_ok := resolve_type_expr(&program.types, apd.return_type, diags, "return type")
 			scoped_type_expr_end(&tmp_c, &ste_rt2)
 			enclosing_scope_pop(&tmp_c, enc_save_rt)
-			if !rtype_ok || (rtype == types.VOID && apd.return_type.name != "never") {
+			if (!rtype_ok || (rtype == types.VOID && apd.return_type.name != "never")) && apd.parent_proc_name != "" && type_expr_scope_dependent(apd.return_type) {
+				resize(&diags.items, saved_nd_sigrt)
+				rtype = types.INVALID
+				append_fast(&deferred_nested_sigs, Deferred_Nested_Sig{proc_index = -1, apd_index = apd_index, kind = .Return_Type, index = 0, type_expr = apd.return_type})
+			} else if !rtype_ok || (rtype == types.VOID && apd.return_type.name != "never") {
 				valid = false
 				rtype = types.INVALID
 			}
@@ -37761,6 +37919,14 @@ types.add_alias(&program.types, cd.name, tid)
 		proc_index_of_apd[apd_index] = sig_idx
 		append_fast(&program.procs, cp)
 		register_proc_index(&program, apd.name, sig_idx)
+	}
+
+	// Bind the deferred signature entries to their checked procedures now that
+	// every procedure has an index.
+	for &d_sig in deferred_nested_sigs {
+		if d_sig.proc_index < 0 && d_sig.apd_index >= 0 && d_sig.apd_index < len(proc_index_of_apd) {
+			d_sig.proc_index = proc_index_of_apd[d_sig.apd_index]
+		}
 	}
 
 	for &cp_def in program.procs {
@@ -38898,7 +39064,7 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 	}
-	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets}
+	c := Checker{program = &program, const_env = &const_env, enums = &enum_infos, templates = &templates, instantiations = &instantiations, proc_groups = &proc_groups, diags = diags, ok = true, file_globals = file.globals, ast_file = file, reach = &reach, nested_plain_entries = nested_plain_entries[:], when_group_index = when_group_index, nested_base_index = nested_base_index, nested_simd_types = nested_simd_types, nested_distincts = nested_distincts, nested_bit_sets = nested_bit_sets, deferred_nested_sigs = &deferred_nested_sigs}
 	c.group_by_name = make(map[string]int, len(proc_groups))
 	c.group_by_base = make(map[string]int, len(proc_groups))
 	for &g_ix, gi_ix in proc_groups {

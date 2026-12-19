@@ -10616,6 +10616,41 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A hoisted nested procedure's signature can name body locals of the
+# enclosing procedure (type_of, [len(v)]T): the signature is resolved when
+# the enclosing body reaches the declaration, including nested-in-nested.
+build_and_run nested_sig_type_of_enclosing_local 8 'package main
+main :: proc() -> int {
+	n := i16(3)
+	arr: [4]u8
+	f := proc(x: type_of(n), a: [len(arr)]int) -> int {
+		return int(x) + len(a)
+	}
+	next := proc(x: type_of(n)) -> (y: type_of(n)) {
+		inner := proc(z: type_of(x)) -> type_of(x) { return z + 1 }
+		return inner(x)
+	}
+	return f(2, {1, 2, 3, 4}) + int(next(1))
+}'
+
+# The same deferral for a procedure literal passed as an argument.
+build_and_run nested_sig_type_of_proc_literal_arg 4 'package main
+take :: proc(p: proc(int) -> int) -> int { return p(3) }
+main :: proc() -> int {
+	n := 1
+	return take(proc(x: type_of(n)) -> int { return x + 1 })
+}'
+
+# A body local declared after the nested procedure is not in scope for its
+# signature (the oracle rejects it too).
+expect_reject nested_sig_type_of_later_local "type_of requires a type name" 'package main
+main :: proc() {
+	f := proc(x: type_of(n)) {}
+	n := 1
+	_ = f
+	_ = n
+}'
+
 # A single value fills an array constant at every nesting level, and a union
 # variant is reached through the union.
 build_and_run const_aggregate_broadcast 42 'package main

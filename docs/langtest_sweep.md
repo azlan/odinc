@@ -105,10 +105,9 @@ renaming, dropping `#+private` file tags, and `MERGE_NO_MAIN=1`.
 ### tests/internal (all verified against this odinc; the oracle accepts each)
 
 ```odin
-// 1. type_of(value) in a nested procedure's signature (test_signature_scope.odin)
-//    type_of(value)/[len(value)]T now resolve in ordinary declarations (see
-//    round 11); a hoisted nested procedure's signature is still checked from
-//    the flat procedure list, before the enclosing body's scope exists.
+// 1. type_of(value) in a nested procedure's signature (test_signature_scope.odin) - FIXED
+//    (round 28: the value-dependent signature parts are resolved when the
+//    enclosing body reaches the nested procedure's declaration)
 package main
 main :: proc() {
 	n := 1
@@ -334,6 +333,17 @@ default-poly-proc cases). e2e regressions: `poly_proc_value_arg_group`,
 `test_issue_7708` and `test_issue_7817` now pass completely. e2e regressions:
 `poly_record_const_identity_group`, `generic_union_const_param`,
 `poly_union_of_poly_record`.
+
+### Round 28 (nested-signature type_of body locals)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 69 | `main :: proc() { n := 1; next := proc(x: type_of(n)) -> (y: type_of(n)) { return x } }` (`test_signature_scope.odin`) | hoisted nested procedures are checked from the flat procedure list, so their signatures are resolved before the enclosing body exists; the scoped-value mechanism that resolves `type_of(v)`/`[len(v)]T` had nothing to find for the enclosing body's locals | a nested procedure's signature parts that name a value of the enclosing body are deferred: the flat pass records them and resolves them (with the live scope) when the enclosing body reaches the nested procedure's declaration. A local declared after the declaration is still out of scope, matching the oracle |
+
+`test_signature_scope.odin`'s five nested-signature errors are gone; the merged
+internal suite now proceeds past the signature stage. e2e regressions:
+`nested_sig_type_of_enclosing_local`, `nested_sig_type_of_proc_literal_arg`,
+`nested_sig_type_of_later_local`.
 
 ### tests/issues
 
