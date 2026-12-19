@@ -9057,6 +9057,68 @@ collect_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
 	}
 }
 
+// proc_poly_param_is_runtime_aggregate reports whether `$pn` is a constant
+// value parameter of aggregate type that nothing else in the signature uses
+// as a type: such a parameter is kept as an ordinary runtime parameter,
+// because aggregate constants have no substitution slot (`$dims: Dims` is a
+// compile-time constant in Odin, but its value is only ever used as a value).
+@(private)
+proc_poly_param_is_runtime_aggregate :: proc(tt: ^types.Table, apd: ^ast.Proc, pn: string, all_names: []string) -> bool {
+	param_idx := -1
+	for &param, i in apd.params {
+		if len(param.name) > 1 && param.name[0] == '$' && param.name[1:] == pn {
+			param_idx = i
+			break
+		}
+	}
+	if param_idx < 0 {
+		return false
+	}
+	ptype := apd.params[param_idx].type_expr
+	if ptype == nil || ptype.kind == .Procedure {
+		return false
+	}
+	for &param, i in apd.params {
+		if i == param_idx {
+			continue
+		}
+		if type_expr_uses_poly(param.type_expr, []string{pn}) {
+			return false
+		}
+	}
+	for &rp in apd.returns {
+		if type_expr_uses_poly(rp.type_expr, []string{pn}) {
+			return false
+		}
+	}
+	if apd.return_type != nil && type_expr_uses_poly(apd.return_type, []string{pn}) {
+		return false
+	}
+	for pn2 in all_names {
+		if pn2 == pn {
+			continue
+		}
+		if type_expr_uses_poly(ptype, []string{pn2}) {
+			return false
+		}
+	}
+	scratch: diag.List
+	tid, tid_ok := resolve_type_expr(tt, ptype, &scratch, "parameter type")
+	diag.destroy(&scratch)
+	if !tid_ok || tid == types.INVALID {
+		return false
+	}
+	base := tid
+	for types.is_distinct(tt, base) {
+		base = types.elem_of(tt, base)
+	}
+	#partial switch types.kind_of(tt, base) {
+	case .Array, .Slice, .Dynamic, .Struct, .Union, .Matrix, .Simd, .Map, .Bit_Set, .Soa, .Any:
+		return true
+	}
+	return false
+}
+
 find_generic_template :: proc(c: ^Checker, name: string) -> int {
 	if c.templates == nil {
 		return -1
@@ -10592,6 +10654,17 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 					if sb_k.name == param.name { consumed = true; break }
 				}
 				keep_runtime = !consumed
+			} else {
+				// `$name: Aggregate` parameters were demoted to ordinary
+				// parameters (see proc_poly_param_is_runtime_aggregate): the
+				// name is absent from the template's poly names.
+				in_template := false
+				for pn_k in tmpl.poly_names {
+					if pn_k == param.name[1:] { in_template = true; break }
+				}
+				if !in_template {
+					keep_runtime = true
+				}
 			}
 			if !keep_runtime {
 				continue
@@ -35535,6 +35608,13 @@ types.add_alias(&program.types, cd.name, tid)
 			}
 		}
 		for pn in apd.poly_names {
+			// A `$name: Aggregate` parameter is a constant *value* parameter.
+			// Aggregate constants have no substitution slot, so when the name
+			// is not used as a type anywhere else in the signature, keep it as
+			// an ordinary runtime parameter instead of a poly parameter.
+			if proc_poly_param_is_runtime_aggregate(&program.types, &apd, pn, poly_names[:]) {
+				continue
+			}
 			append_fast(&poly_names, pn)
 		}
 		if len(poly_names) > 0 {
@@ -35763,8 +35843,12 @@ types.add_alias(&program.types, cd.name, tid)
 				valid = false
 				ptype = types.INVALID
 			}
+			local_name_reg := param.name
+			if len(local_name_reg) > 1 && local_name_reg[0] == '$' {
+				local_name_reg = local_name_reg[1:]
+			}
 			for i in 0 ..< len(cp.locals) {
-				if cp.locals[i].name == param.name && param.name != "" && param.name != "_" {
+				if cp.locals[i].name == local_name_reg && local_name_reg != "" && local_name_reg != "_" {
 					diag.add(diags, param.name_pos, "duplicate parameter '%s'", param.name)
 					valid = false
 					break
@@ -35783,7 +35867,7 @@ types.add_alias(&program.types, cd.name, tid)
 			if by_ptr_reg {
 				ptype = types.add_pointer(&program.types, ptype)
 			}
-			append_fast(&cp.locals, checked.Local{name = param.name, type = ptype, pos = param.name_pos, any_int = param.any_int, by_ptr = by_ptr_reg})
+			append_fast(&cp.locals, checked.Local{name = local_name_reg, type = ptype, pos = param.name_pos, any_int = param.any_int, by_ptr = by_ptr_reg})
 		}
 		cp.param_count = len(cp.locals)
 
