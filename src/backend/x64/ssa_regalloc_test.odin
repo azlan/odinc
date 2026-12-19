@@ -908,3 +908,180 @@ test_spill_store_before_following_label :: proc(t: ^testing.T) {
 			before.op, before.dst.kind)
 	}
 }
+
+// --- Rewritten-MIR slot definite assignment ---
+//
+// The post-rewrite verifier runs a definite-assignment analysis over the
+// spill slots: every read of a slot word must be preceded by a write of that
+// word on every path. Spill slots only exist as frame operands after the
+// rewrite, so this is the only verifier that can see a misplaced spill store.
+
+@(private)
+t_verifier_has :: proc(errs: []string, needle: string) -> bool {
+	for e in errs {
+		if index_of_substr(e, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+@(test)
+test_verifier_rewritten_accepts_dominated_store :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	// The slot is written in the entry block; both arms of a diamond read it.
+	m_emit(&fn, M_Instr{op = .Label, imm = 0})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_frame(8), a = m_gp(.RAX)})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1, op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 3})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RBX), a = m_frame(8)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 3})
+	m_emit(&fn, M_Instr{op = .Label, imm = 3})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_gp(.RCX), a = m_frame(8), b = m_gp(.RDX)})
+	m_emit(&fn, M_Instr{op = .Ret})
+	alloc: M_Alloc
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expectf(t, len(errs) == 0, "verifier rejected a dominated slot store: %v", errs)
+}
+
+@(test)
+test_verifier_rewritten_rejects_unwritten_slot :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RBX), a = m_frame(8)})
+	m_emit(&fn, M_Instr{op = .Ret})
+	alloc: M_Alloc
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expect(t, t_verifier_has(errs[:], "slot -8"), "verifier accepted a read of a never-written slot")
+}
+
+@(test)
+test_verifier_rewritten_rejects_store_in_one_arm :: proc(t: ^testing.T) {
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	// The store exists, but only in one arm: the join reads the slot on the
+	// path that skipped it.
+	m_emit(&fn, M_Instr{op = .Label, imm = 0})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1, op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 2})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_frame(8), a = m_gp(.RAX)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 2})
+	m_emit(&fn, M_Instr{op = .Label, imm = 2})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RBX), a = m_frame(8)})
+	m_emit(&fn, M_Instr{op = .Ret})
+	alloc: M_Alloc
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expect(t, t_verifier_has(errs[:], "slot -8"), "verifier accepted a slot store that does not dominate the read")
+}
+
+@(test)
+test_verifier_rewritten_group_is_one_step :: proc(t: ^testing.T) {
+	// Members of a parallel group read before any of them writes; outside a
+	// group the moves are ordered.
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_frame(8), a = m_gp(.RAX), par = 5})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RBX), a = m_frame(8), par = 5})
+	m_emit(&fn, M_Instr{op = .Ret})
+	alloc: M_Alloc
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expect(t, t_verifier_has(errs[:], "slot -8"), "a group read saw a write from the same group")
+
+	fn2: M_Function
+	defer m_function_destroy(&fn2)
+	m_emit(&fn2, M_Instr{op = .Mov, type = types.INT, dst = m_frame(8), a = m_gp(.RAX)})
+	m_emit(&fn2, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RBX), a = m_frame(8)})
+	m_emit(&fn2, M_Instr{op = .Ret})
+	errs2 := verify_rewritten(&fn2, &alloc)
+	defer verify_errors_destroy(&errs2)
+	testing.expectf(t, len(errs2) == 0, "ordered moves rejected: %v", errs2)
+}
+
+@(test)
+test_verifier_rewritten_seeds_parameter_slots :: proc(t: ^testing.T) {
+	// A parameter spilled from the start is materialized by the ABI prologue,
+	// which runs before the first MIR instruction: reads of its slot must not
+	// be reported as unwritten.
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	p := m_new_vreg(&fn, .Int, types.INT)
+	append(&fn.params, p)
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RBX), a = m_frame(8)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := M_Alloc{mode = .Linear, frame_size = 16}
+	defer m_alloc_destroy(&alloc)
+	alloc.seg_head = make([]int, 1)
+	alloc.segs = make([]Ra_Seg, 1)
+	alloc.seg_head[0] = 0
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 0, end = 5, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expectf(t, len(errs) == 0, "verifier rejected a prologue-initialized parameter slot: %v", errs)
+
+	// Without the parameter, the same read is a real error.
+	fn3: M_Function
+	defer m_function_destroy(&fn3)
+	fn3.hidden_out = INVALID_VREG
+	fn3.context_param = INVALID_VREG
+	m_emit(&fn3, M_Instr{op = .Mov, type = types.INT, dst = m_gp(.RBX), a = m_frame(8)})
+	m_emit(&fn3, M_Instr{op = .Ret})
+	errs3 := verify_rewritten(&fn3, &alloc)
+	defer verify_errors_destroy(&errs3)
+	testing.expect(t, t_verifier_has(errs3[:], "slot -8"), "verifier missed an unwritten slot")
+}
+
+@(test)
+test_verifier_rewritten_flags_store_in_non_dominating_block :: proc(t: ^testing.T) {
+	// v is defined in one arm of a diamond and read at the join. The
+	// allocation puts v's head in RSI for one instruction, then spills it:
+	// both the definition store and the boundary store for slot 8 land in
+	// the defining arm, so the join reads the slot on the path that skipped
+	// the arm. ra_split_victim declines such a split; a hand-built
+	// allocation forces it and the post-rewrite verifier must reject the
+	// result.
+	fn: M_Function
+	defer m_function_destroy(&fn)
+	fn.hidden_out = INVALID_VREG
+	fn.context_param = INVALID_VREG
+	v := tv(&fn)
+	out := tv(&fn)
+	m_emit(&fn, M_Instr{op = .Label, imm = 0})
+	m_emit(&fn, M_Instr{op = .Test, type = types.INT, a = m_gp(.RSI)})
+	m_emit(&fn, M_Instr{op = .Jcc, imm = 1, op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 2})
+	m_emit(&fn, M_Instr{op = .Label, imm = 1})
+	m_emit(&fn, M_Instr{op = .Mov, type = types.INT, dst = m_vreg(v), a = m_gp(.RAX)})
+	m_emit(&fn, M_Instr{op = .Jmp, imm = 2})
+	m_emit(&fn, M_Instr{op = .Label, imm = 2})
+	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(out), a = m_vreg(v), b = m_gp(.RCX)})
+	m_emit(&fn, M_Instr{op = .Ret})
+
+	alloc := M_Alloc{mode = .Linear, frame_size = 32, scratch_off = 16}
+	defer m_alloc_destroy(&alloc)
+	alloc.seg_head = make([]int, 2)
+	alloc.seg_head[0] = 0
+	alloc.seg_head[1] = 2
+	alloc.segs = make([]Ra_Seg, 3)
+	// v: defined at instruction 5 (def position 11), spilled from 12 on.
+	alloc.segs[0] = Ra_Seg{vreg = 0, start = 11, end = 12, state = .Active, loc = M_Loc{kind = .GP, reg = u8(Reg.RSI)}, next = 1, remat_inst = -1}
+	alloc.segs[1] = Ra_Seg{vreg = 0, start = 12, end = 17, state = .Spilled, loc = M_Loc{kind = .Slot, slot = 8}, next = -1, remat_inst = -1}
+	alloc.segs[2] = Ra_Seg{vreg = 1, start = 16, end = 19, state = .Active, loc = M_Loc{kind = .GP, reg = u8(Reg.RBX)}, next = -1, remat_inst = -1}
+
+	ra_rewrite(&fn, &alloc)
+	errs := verify_rewritten(&fn, &alloc)
+	defer verify_errors_destroy(&errs)
+	testing.expect(t, t_verifier_has(errs[:], "slot -8"), "verifier accepted a spill store that does not dominate the read")
+}

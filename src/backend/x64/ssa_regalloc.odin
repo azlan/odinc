@@ -1653,7 +1653,7 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	ra_rewrite(fn, &alloc)
 	ra_peepholes(fn, &alloc, fn.tt)
 	if verify {
-		errs := verify_rewritten(fn)
+		errs := verify_rewritten(fn, &alloc)
 		defer verify_errors_destroy(&errs)
 		if len(errs) > 0 {
 			for e in errs {

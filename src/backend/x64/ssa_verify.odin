@@ -17,7 +17,10 @@ import "core:slice"
 //   - values crossing a call use callee-saved GP registers only (no XMM);
 //   - every callee-saved register used is saved in the prologue;
 //   - frame offsets stay inside the frame, and the rewritten MIR no longer
-//     references virtual registers or parallel-move groups.
+//     references virtual registers or parallel-move groups;
+//   - on the rewritten MIR, every read of a spill/frame slot word is preceded
+//     by a write of that word on every path (definite assignment), so a
+//     misplaced or missing spill store cannot slip through.
 //
 // It is a debug tool: tests call it directly, and the driver runs it when
 // ODINC_SSA_VERIFY is set. Errors are returned as strings the caller frees.
@@ -392,52 +395,151 @@ vr_check_boundary_dominance :: proc(fn: ^M_Function, alloc: ^M_Alloc, lv: ^Ra_Li
 	}
 }
 
+// vr_slot_word_index maps a frame distance (a positive distance below rbp) to
+// the 8-byte word it names. ra_map_operand folds an operand's word into the
+// displacement, so word 1 of a 2-word value is simply disp - 8.
+@(private)
+vr_slot_word_index :: proc(disp: i32) -> int {
+	return int(disp) / 8
+}
+
+@(private)
+vr_slot_bit :: proc(acc: []u64, si: int) -> u64 {
+	return acc[si / 64] & (u64(1) << u64(si % 64))
+}
+
+@(private)
+vr_slot_set :: proc(acc: []u64, si: int) {
+	acc[si / 64] |= u64(1) << u64(si % 64)
+}
+
+// vr_slot_seed_params lists the slot words the ABI prologue has already
+// written at entry. A parameter (or hidden result / context pointer) whose
+// first location is a spill slot is materialized by the encoder before the
+// first MIR instruction, so reads of its slot are defined without a MIR store.
+@(private)
+vr_slot_seed_params :: proc(fn: ^M_Function, alloc: ^M_Alloc, seed: ^[dynamic]int) {
+	if alloc == nil || len(alloc.seg_head) == 0 {
+		return
+	}
+	vs := make([dynamic]int, context.temp_allocator)
+	for p in fn.params {
+		append(&vs, int(p))
+	}
+	append(&vs, int(fn.hidden_out))
+	append(&vs, int(fn.context_param))
+	for v in vs {
+		if v < 0 || v >= len(alloc.seg_head) || v >= len(fn.vregs) {
+			continue
+		}
+		s := ra_seg_seek(alloc.segs, alloc.seg_head[v], 1, true)
+		if s < 0 || alloc.segs[s].loc.kind != .Slot {
+			continue
+		}
+		slot := alloc.segs[s].loc.slot
+		for w in 0 ..< ra_vreg_bytes(fn, v) / 8 {
+			append(seed, vr_slot_word_index(slot - i32(8 * w)))
+		}
+	}
+}
+
+// vr_slot_transfer runs one block over the must-written set `acc`: every read
+// is checked against the state before its unit (when errs is non-nil), then the
+// unit's writes are applied. A parallel-move group is one unit: all its
+// members' reads see the pre-group state, and its writes take effect after.
+@(private)
+vr_slot_transfer :: proc(fn: ^M_Function, lv: ^Ra_Liveness, b: int, acc: []u64, errs: ^[dynamic]string) {
+	insts := fn.insts[:]
+	last := lv.blocks[b].last
+	i := lv.blocks[b].first
+	for i <= last {
+		j := i + 1
+		if insts[i].par != 0 {
+			j = i
+			for j <= last && insts[j].par == insts[i].par {
+				j += 1
+			}
+		}
+		for k in i ..< j {
+			for op in ([2]M_Operand{insts[k].a, insts[k].b}) {
+				if op.kind != .Frame {
+					continue
+				}
+				si := vr_slot_word_index(op.disp)
+				if si < 0 || si >= len(acc) * 64 {
+					continue
+				}
+				if vr_slot_bit(acc, si) == 0 && errs != nil {
+					vr_push(errs, "slot -%d is read at %d (block %d) before it is written on some path", op.disp, k, b)
+				}
+			}
+		}
+		for k in i ..< j {
+			if insts[k].dst.kind != .Frame {
+				continue
+			}
+			si := vr_slot_word_index(insts[k].dst.disp)
+			if si >= 0 && si < len(acc) * 64 {
+				vr_slot_set(acc, si)
+			}
+		}
+		i = j
+	}
+}
+
 // vr_check_slot_defs is a definite-assignment analysis over the frame slots:
 // every read of a slot word must be preceded by a write of that word on every
-// path. Liveness alone cannot see a read of a stale slot (the value's segment
-// may claim it is stored when the storing instruction is on another path), so
-// this checks the value flow itself.
+// path from entry. Liveness alone cannot see a read of a stale slot (the
+// value's segment may claim it is stored when the storing instruction is on
+// another path), so this checks the value flow itself.
+//
+// It runs on rewritten MIR (verify_rewritten), where spill slots exist: the
+// pre-rewrite form has no frame operands for spilled values, so a store
+// placement bug could never be seen there. `seeded` lists slot words written
+// at entry by the ABI prologue (vr_slot_seed_params).
 @(private)
-vr_check_slot_defs :: proc(fn: ^M_Function, lv: ^Ra_Liveness, errs: ^[dynamic]string) {
-	max_disp := 0
+vr_check_slot_defs :: proc(fn: ^M_Function, lv: ^Ra_Liveness, seeded: []int, errs: ^[dynamic]string) {
+	max_word := -1
 	for &inst in fn.insts {
-		for op in ([2]M_Operand{inst.a, inst.b}) {
-			if op.kind == .Frame && int(op.disp) > max_disp {
-				max_disp = int(op.disp)
+		for op in ([3]M_Operand{inst.dst, inst.a, inst.b}) {
+			if op.kind != .Frame {
+				continue
+			}
+			if w := vr_slot_word_index(op.disp); w > max_word {
+				max_word = w
 			}
 		}
 	}
-	nwords := max_disp / 8 + 1
-	if nwords <= 1 || len(lv.blocks) == 0 {
+	nb := len(lv.blocks)
+	if max_word < 0 || nb == 0 {
 		return
 	}
+	nwords := max_word + 1
 	words := (nwords + 63) / 64
-	nb := len(lv.blocks)
-	// in/out of the must-analysis; uninitialized blocks start at "all written"
-	// (top) and are lowered by the intersection over predecessors.
-	in_sets := make([]u64, nb * words)
-	out_sets := make([]u64, nb * words)
-	defer {
-		delete(in_sets)
-		delete(out_sets)
-	}
+
+	// Predecessors. ra_build_liveness models Jmp/Jcc/Ret/Ud2; a block ending
+	// in Trap or Abort does not fall through either, but the builder adds the
+	// layout edge. Drop it: a spurious edge would under-approximate the
+	// must-sets and report false positives.
+	no_fall := make([]bool, nb)
+	defer delete(no_fall)
 	for b in 0 ..< nb {
-		for w in 0 ..< words {
-			out_sets[b * words + w] = ~u64(0)
+		if lv.blocks[b].last < lv.blocks[b].first {
+			continue
 		}
-	}
-	// Entry block starts empty.
-	entry := 0
-	for w in 0 ..< words {
-		out_sets[entry * words + w] = 0
+		#partial switch fn.insts[lv.blocks[b].last].op {
+		case .Trap, .Abort:
+			no_fall[b] = true
+		}
 	}
 	preds := make([]int, nb + 1)
 	defer delete(preds)
-	for targets, _ in lv.succs {
+	for targets, pb in lv.succs {
 		for sb in targets {
-			if sb >= 0 && sb < nb {
-				preds[sb + 1] += 1
+			if sb < 0 || sb >= nb || (no_fall[pb] && sb == pb + 1) {
+				continue
 			}
+			preds[sb + 1] += 1
 		}
 	}
 	for i in 1 ..< len(preds) {
@@ -451,18 +553,40 @@ vr_check_slot_defs :: proc(fn: ^M_Function, lv: ^Ra_Liveness, errs: ^[dynamic]st
 		copy(fill, preds[:nb])
 		for targets, pb in lv.succs {
 			for sb in targets {
-				if sb >= 0 && sb < nb {
-					pred_flat[fill[sb]] = pb
-					fill[sb] += 1
+				if sb < 0 || sb >= nb || (no_fall[pb] && sb == pb + 1) {
+					continue
 				}
+				pred_flat[fill[sb]] = pb
+				fill[sb] += 1
 			}
 		}
 	}
-	changed := true
-	for changed {
+
+	// in/out of the must-analysis; unreached blocks start at "all written"
+	// (top) and are lowered by the intersection over predecessors. Entry
+	// starts empty apart from the ABI-prologue seed.
+	in_sets := make([]u64, nb * words)
+	out_sets := make([]u64, nb * words)
+	defer {
+		delete(in_sets)
+		delete(out_sets)
+	}
+	for b in 0 ..< nb {
+		for w in 0 ..< words {
+			out_sets[b * words + w] = ~u64(0)
+		}
+	}
+	for si in seeded {
+		if si >= 0 && si < nwords {
+			vr_slot_set(in_sets[:words], si)
+		}
+	}
+	acc := make([]u64, words)
+	defer delete(acc)
+	for changed := true; changed; {
 		changed = false
 		for b in 0 ..< nb {
-			if b != entry {
+			if b != 0 {
 				for w in 0 ..< words {
 					in_sets[b * words + w] = ~u64(0)
 				}
@@ -473,24 +597,8 @@ vr_check_slot_defs :: proc(fn: ^M_Function, lv: ^Ra_Liveness, errs: ^[dynamic]st
 					}
 				}
 			}
-			acc := make([]u64, words, context.temp_allocator)
 			copy(acc, in_sets[b * words:][:words])
-			for idx in lv.blocks[b].first ..= lv.blocks[b].last {
-				inst := &fn.insts[idx]
-				for op in ([2]M_Operand{inst.a, inst.b}) {
-					if op.kind != .Frame {
-						continue
-					}
-					si := int(op.disp) / 8
-					if acc[si / 64] & (u64(1) << u64(si % 64)) == 0 {
-						vr_push(errs, "slot -%d read at instruction %d before it is written on some path", op.disp, idx)
-					}
-				}
-				if inst.dst.kind == .Frame {
-					si := int(inst.dst.disp) / 8
-					acc[si / 64] |= u64(1) << u64(si % 64)
-				}
-			}
+			vr_slot_transfer(fn, lv, b, acc, nil)
 			for w in 0 ..< words {
 				if out_sets[b * words + w] != acc[w] {
 					out_sets[b * words + w] = acc[w]
@@ -498,6 +606,11 @@ vr_check_slot_defs :: proc(fn: ^M_Function, lv: ^Ra_Liveness, errs: ^[dynamic]st
 				}
 			}
 		}
+	}
+	// Report once, against the fixed point.
+	for b in 0 ..< nb {
+		copy(acc, in_sets[b * words:][:words])
+		vr_slot_transfer(fn, lv, b, acc, errs)
 	}
 }
 
@@ -674,7 +787,7 @@ vr_check_linear :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string
 		lv := ra_build_liveness(fn)
 		defer ra_liveness_destroy(&lv)
 		vr_check_boundary_dominance(fn, alloc, &lv, errs)
-		vr_check_slot_defs(fn, &lv, errs)
+		vr_check_slot_defs(fn, &lv, nil, errs)
 	}
 
 	// No live value may sit in a register that an instruction in its range
@@ -754,8 +867,12 @@ vr_check_spill :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string)
 }
 
 // verify_rewritten checks the MIR produced by the rewrite: no virtual
-// register operand and no unresolved parallel-move group may survive.
-verify_rewritten :: proc(fn: ^M_Function) -> [dynamic]string {
+// register operand and no unresolved parallel-move group may survive, and the
+// spill/frame slots satisfy definite assignment (every read of a slot word is
+// preceded by a write of that word on every path). The slot check runs here,
+// on the rewritten MIR, because spill slots only exist after the rewrite: a
+// misplaced or missing spill store is invisible to the pre-rewrite verifier.
+verify_rewritten :: proc(fn: ^M_Function, alloc: ^M_Alloc) -> [dynamic]string {
 	errs := make([dynamic]string)
 	for &inst, i in fn.insts {
 		if inst.par != 0 {
@@ -766,6 +883,13 @@ verify_rewritten :: proc(fn: ^M_Function) -> [dynamic]string {
 				vr_push(&errs, "virtual register operand left after rewrite at %d", i)
 			}
 		}
+	}
+	{
+		lv := ra_build_liveness(fn)
+		defer ra_liveness_destroy(&lv)
+		seed := make([dynamic]int, context.temp_allocator)
+		vr_slot_seed_params(fn, alloc, &seed)
+		vr_check_slot_defs(fn, &lv, seed[:], &errs)
 	}
 	return errs
 }
