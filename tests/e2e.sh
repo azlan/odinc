@@ -10550,6 +10550,95 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A single value fills an array constant at every nesting level, and a union
+# variant is reached through the union.
+build_and_run const_aggregate_broadcast 42 'package main
+S :: struct {x: int}
+C : [4]S : S{7}
+N : [4]int : 1
+D :: struct { rows: [4][8]S }
+main :: proc() -> int {
+	c := C
+	n := N
+	d: D
+	d.rows = S{3}
+	if c[0].x != 7 || c[3].x != 7 { return 1 }
+	if n[0] != 1 || n[3] != 1 { return 2 }
+	if d.rows[2][5].x != 3 { return 3 }
+	return 42
+}'
+
+# An explicit array cast converts element-wise instead of transmuting a
+# same-sized image.
+build_and_run array_cast_elementwise 42 'package main
+main :: proc() -> int {
+	b := [2][2]u64{{1, 2}, {3, 4}}
+	y := cast([2][2]f64)b
+	if y[0][0] != 1.0 || y[1][0] != 3.0 || y[1][1] != 4.0 { return 1 }
+	a := [2][2]i32{{1, 2}, {3, 4}}
+	x := cast([2][2]int)a
+	if x[1][1] != 4 || x[0][1] != 2 { return 2 }
+	return 42
+}'
+
+# offset_of of a selector on a value.
+build_and_run offset_of_selector 42 'package main
+Foo :: struct { bar: u8, value: u32 }
+main :: proc() -> int {
+	foo: Foo
+	if offset_of(foo.value) != 4 { return 1 }
+	if offset_of(foo.bar) != 0 { return 2 }
+	return 42
+}'
+
+# [T]int where a $T: typeid parameter is instantiated with an enum type.
+build_and_run enum_type_param_array_len 42 'package main
+import "base:intrinsics"
+E :: enum { A, B, C }
+f :: proc($T: typeid) -> int where intrinsics.type_is_enum(T) {
+	a: [T]int
+	return len(a)
+}
+main :: proc() -> int {
+	if f(E) != 3 { return 1 }
+	return 42
+}'
+
+# A parenthesized callee naming a polymorphic procedure is a call, not a cast,
+# also for file-private procedures.
+build_and_run paren_poly_callee 42 'package main
+@(private="file")
+double :: proc(x: $T) -> T { return x * 2 }
+main :: proc() -> int {
+	if ((double))(f32(1.5)) != 3.0 { return 1 }
+	if (double)(int(2)) != 4 { return 2 }
+	return 42
+}'
+
+# A disabled procedure keeps its signature; its instantiated body is not
+# checked (and a disabled procedure may not return values).
+build_and_run disabled_poly_proc_body 42 'package main
+@(disabled = true)
+disabled_poly :: proc(x: $T) {
+	undefined_in_disabled_body()
+}
+main :: proc() -> int {
+	disabled_poly(3)
+	return 42
+}'
+expect_reject disabled_proc_with_returns "may not have any return values" 'package main
+@(disabled = true)
+dp :: proc() -> int { return 1 }
+main :: proc() {}'
+
+# A scalar converts to the diagonal matrix.
+build_and_run matrix_scalar_cast 42 'package main
+main :: proc() -> int {
+	m := (matrix[2,2]f32)(f32(2))
+	if m[0,0] != 2 || m[1,1] != 2 || m[0,1] != 0 { return 1 }
+	return 42
+}'
+
 # A keyed fixed capacity dynamic literal has length one past its highest given
 # index, not the number of given values.
 build_and_run fixed_cap_dynamic_keyed_len 42 'package main

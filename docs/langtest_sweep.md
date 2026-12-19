@@ -15,7 +15,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | suite | classification | detail |
 | --- | --- | --- |
 | `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After the fixes below, the merged harness source builds except 5 `type_of(value)` errors in hoisted nested procedure signatures (all in test_signature_scope.odin, see remaining divergence 1); the subset does not yet build end to end, so no pass count is quoted. |
-| `tests/issues` | **mixed** | 284 directories processed (round 11 re-run): 95 PASS, 79 PASS (both reject), 66 OUR_BUILD_FAIL, 34 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
+| `tests/issues` | **mixed** | 284 directories processed (round 12 re-run): 106 PASS, 78 PASS (both reject), 55 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -176,6 +176,27 @@ main :: proc() {
 | 32 | `p: proc(x: type_of(n)) -> type_of(arr)`, `q: proc(x: [len(arr)]int, y: [size_of(n)]type_of(n))`, `[2][len(arr)]int` | the scope-free type resolver only knew type names; array lengths and `type_of` operands naming values of the current scope were unresolvable | `scoped_type_expr_begin/end` evaluate the value-scope-dependent parts before resolution and record the results in `types.Table.scoped_expr_values` (cleared after), consulted by `resolve_type_expr`'s `Type_Of_Expr` case and `resolve_array_len`; hooked at local variable declarations, generic instantiation and (with the enclosing procedure's locals restored by `enclosing_scope_push`) the file-level signature pass |
 | 33 | `bit_field [2]u16 { a: u8 | 5, b: u8 | 5 }` | the backing type had to be a single integer | an array of an integer is accepted as backing when its total size fits the 64-bit storage path (wider arrays keep the existing diagnostic) |
 
+### Round 12 (tests/issues OUR_BUILD_FAIL triage)
+
+Every `OUR_BUILD_FAIL` case was triaged against the oracle (the oracle builds
+all of them by definition; all but `test_issue_7700` also run cleanly). Fixed
+causes, each with an e2e regression:
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 34 | `CONST_ARR : [4]S : S{MAGIC}`, nested `S` | the nested-name mangling rewrote a const's initializer but not its declared type (`[4]S` kept the plain `S`) | `rewrite_decl_exprs` rewrites `Const_Decl.type_expr` too |
+| 35 | same | `resolve_const` never applied an aggregate declared type to the value (`S{MAGIC}` stayed a `S`) | `const_value_with_declared_type` evaluates the initializer into the declared layout; also used by the nested-override path |
+| 36 | `[4]S : S{MAGIC}`, `[4]int : 1`, `[4][8]S : S{3}`, `[8]U : U(Item{..})` | a single value must fill every element of every level; only scalar immediate elements were broadcast | recursive element broadcast in `const_eval_aggregate_into` (`can_fill_array`, plus a speculative element evaluation for non-literal forms) |
+| 37 | `Struct{...}` as a constant aggregate | the parser's `T{...}` form arrives as an `Array_Literal`; the struct case rejected it | re-evaluate it as the struct literal it is |
+| 38 | `(double)(f32(1.5))` with `double` both a proc and (formerly) a builtin C alias | a parenthesized callee that fails to resolve as a type was never retried as a call; the bogus `double` alias made it a cast to f64 | retry as a call in `check_expr`'s `.Cast`; removed the C aliases Odin does not define (`double`) |
+| 39 | `cast([2][2]int)a` | same-sized arrays transmuted instead of converting element-wise | `cast_checked_to` builds the element-wise conversion (stable operands) |
+| 40 | `#load(f, []u32le)`, `#load(f, []B)`, `hinted: []u32 = #load(f)` | `#load` only accepted `[]byte` and defaulted to it without an expected type | any slice of a simple type (element-counted, aligned data) and the destination type is used when none is written |
+| 41 | `offset_of(foo.value)` | only the two-argument type form existed | the one-argument selector form checks the base as an expression |
+| 42 | `[E]int` with `$E: typeid` bound to an enum | array lengths did not consult type substitutions | `resolve_array_len` maps an enum substitution to its span |
+| 43 | `foreign import lib "missing"` (unused) | a missing library failed the build even when no symbol needed it | the link reports it only on failure (e2e updated: unused import builds, used symbol is rejected) |
+| 44 | `(matrix[4,4]f32)(1)`, `global := matrix[2,3]i32{...}` | no scalar-to-matrix cast and no matrix literal type inference | diagonal matrix coercion in casts; `infer_global_type` accepts matrix/SIMD literals |
+| 45 | `@(disabled = true)` on a polymorphic proc | the attribute was dropped, so the body was checked on instantiation | `@(disabled)` is lowered, evaluated after enums, and the instantiated body is skipped (non-generic disabled procedures are still checked, like the reference); disabled procedures may not return values |
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
@@ -190,8 +211,8 @@ type), plus the three asm cases, `test_issue_7853`, `test_issue_7889`,
 `test_issue_equal_proc_dependencies`, `test_issue_statics_across_modules` and
 `test_paths_prefix_map`.
 
-Current sweep (re-run at `d7d36e8` + round 11): 95 PASS, 79 PASS (both reject),
-66 OUR_BUILD_FAIL, 34 ORACLE_FAIL, 8 SKIP and 2 DIFF, neither an odinc defect:
+Current sweep (round 12): 106 PASS, 78 PASS (both reject), 55 OUR_BUILD_FAIL,
+35 ORACLE_FAIL, 8 SKIP and 2 DIFF, neither an odinc defect:
 
 - `test_issue_udivmod128_zero_divisor`: both crash on the zero divisor (odinc
   SIGFPE 136, oracle SIGILL 132 from `ud2`) - undefined behaviour.

@@ -6860,6 +6860,37 @@ read_le_u64_sized :: proc(bytes: []u8, off, size: int) -> u64 {
 	return v
 }
 
+// can_fill_array reports whether a single value of type `src` can initialize
+// an array of type `arr` by broadcasting: it matches the element type at some
+// nesting level (through arrays, matrices, SIMD vectors and union variants).
+@(private)
+can_fill_array :: proc(tt: ^types.Table, src: types.ID, arr: types.ID, depth: int) -> bool {
+	if depth > 16 || src == types.INVALID || arr == types.INVALID {
+		return false
+	}
+	arr_b := strip_distinct_id(tt, arr)
+	elem := types.elem_of(tt, arr_b)
+	if elem == types.INVALID {
+		return false
+	}
+	if strip_distinct_id(tt, src) == strip_distinct_id(tt, elem) {
+		return true
+	}
+	ek := types.kind_of(tt, strip_distinct_id(tt, elem))
+	if ek == .Array || ek == .Matrix || ek == .Simd || ek == .Soa {
+		return can_fill_array(tt, src, elem, depth + 1)
+	}
+	if ek == .Union {
+		udata := types.union_data(tt, strip_distinct_id(tt, elem))
+		for v in udata.variants {
+			if strip_distinct_id(tt, src) == strip_distinct_id(tt, v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // soa_aos_compatible reports whether `[N]T` and `#soa[N]T` are element-wise
 // convertible: a fixed SOA array with the same length and element type.
 @(private)
@@ -7934,6 +7965,31 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				}
 				return true
 			}
+			// A single value that can initialize the element type fills the
+			// array (`[8]U = U(Item{...})`).
+			if info_br.array_len > 0 && info_br.elem != types.INVALID {
+				tmp_br := make([]u8, types.size_of(env.tt, info_br.elem))
+				inits_br := make([dynamic]checked.Global_Init, 0, 4)
+				saved_nd_br2 := len(env.diags.items)
+				ok_br := const_eval_aggregate_into(env, e, info_br.elem, tmp_br, 0, &inits_br)
+				delete(tmp_br)
+				for it_br in inits_br {
+					if it_br.bytes != nil {
+						delete(it_br.bytes)
+					}
+				}
+				delete(inits_br)
+				resize(&env.diags.items, saved_nd_br2)
+				if ok_br {
+					elem_br_sz2 := types.size_of(env.tt, info_br.elem)
+					for i_br2 in 0 ..< info_br.array_len {
+						if !const_eval_aggregate_into(env, e, info_br.elem, dst, base + i_br2 * elem_br_sz2, inits) {
+							return false
+						}
+					}
+					return true
+				}
+			}
 			diag.add(env.diags, e.pos, "aggregate global initializer must be an %s literal", type_name(env.tt, expected))
 			return false
 		}
@@ -7953,11 +8009,21 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		if !actual_ok {
 			return false
 		}
-		// A single value of the element type fills the whole array
-		// (`CONST_ARR : [4]S : S{MAGIC}`): broadcast it into every slot.
-		if actual_ok {
-			exp_info_br := types.info_of(env.tt, strip_distinct_id(env.tt, expected))
-			if exp_info_br.elem != types.INVALID && actual != expected && strip_distinct_id(env.tt, actual) == strip_distinct_id(env.tt, exp_info_br.elem) {
+		// A single value fills the whole array, crossing every level
+		// (`[4][8]Item = Item{...}`, `[8]U = U(Item{...})`,
+		// `CONST_ARR : [4]S : S{MAGIC}`): broadcast it into every slot.
+		if actual != expected {
+			val_type_br := actual
+			if !actual_ok || actual == types.VOID {
+				saved_nd_br := len(env.diags.items)
+				if v_br, ok_br := const_eval_expr(env, e, false); ok_br {
+					val_type_br = v_br.type
+				} else {
+					resize(&env.diags.items, saved_nd_br)
+				}
+			}
+			if val_type_br != types.INVALID && val_type_br != types.VOID && can_fill_array(env.tt, val_type_br, expected, 0) {
+				exp_info_br := types.info_of(env.tt, strip_distinct_id(env.tt, expected))
 				esz_br := types.size_of(env.tt, exp_info_br.elem)
 				for i_br in 0 ..< exp_info_br.array_len {
 					if !const_eval_aggregate_into(env, e, exp_info_br.elem, dst, base + i_br * esz_br, inits) {
@@ -20536,6 +20602,13 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 					return nil
 				}
 				target_ld = t_ld
+			} else if c.expected_type != types.INVALID {
+				// The destination type decides how the bytes are read:
+				// `hinted: []u32 = #load("f")`.
+				ek_exp_ld := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, c.expected_type))
+				if ek_exp_ld == .Slice || ek_exp_ld == .Array || ek_exp_ld == .String || ek_exp_ld == .CString {
+					target_ld = c.expected_type
+				}
 			}
 			tk_ld := types.kind_of(&c.program.types, target_ld)
 			if tk_ld == .String || tk_ld == .CString {
@@ -25690,24 +25763,15 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 		if callee_index < 0 && call_cb == "offset_of" && len(e.args) == 1 && e.args[0].kind == .Field && e.args[0].left != nil {
 			// offset_of(selector): the selector's base is a type or a value.
 			arg_of := e.args[0]
-			tid_of: types.ID = types.INVALID
-			use_value_of := arg_of.left.kind == .Ident && scopes_lookup(&c.scopes, arg_of.left.name) >= 0
-			if !use_value_of {
-				scratch_of: diag.List
-				if t1_of, ok_of := resolve_type_arg(&c.program.types, arg_of.left, &scratch_of, "offset_of"); ok_of {
-					tid_of = t1_of
-				}
-				diag.destroy(&scratch_of)
+			// The selector's base is an expression (like the reference); the
+			// type form is `offset_of(Type, field)`.
+			base_of := check_expr(c, arg_of.left, false)
+			if base_of == nil {
+				return nil
 			}
-			if tid_of == types.INVALID {
-				base_of := check_expr(c, arg_of.left, false)
-				if base_of == nil {
-					return nil
-				}
-				tid_of = base_of.type
-				for types.kind_of(&c.program.types, tid_of) == .Pointer {
-					tid_of = types.elem_of(&c.program.types, tid_of)
-				}
+			tid_of := base_of.type
+			for types.kind_of(&c.program.types, tid_of) == .Pointer {
+				tid_of = types.elem_of(&c.program.types, tid_of)
 			}
 			tid_of_b := strip_distinct_id(&c.program.types, tid_of)
 			if types.kind_of(&c.program.types, tid_of_b) == .Struct {
@@ -34064,19 +34128,22 @@ resolve_export_expr :: proc(env: ^Const_Env, expr: ^ast.Expr, is_export: ^bool, 
 resolve_disabled_exprs :: proc(file: ^ast.File, env: ^Const_Env) -> bool {
 	ok := true
 	for &pd in file.procs {
-		if pd.disabled_expr == nil {
-			continue
-		}
-		saved_d := len(env.diags.items)
-		cv_d, cv_d_ok := const_eval_expr(env, pd.disabled_expr, false)
-		if !cv_d_ok || cv_d.type != types.BOOL {
-			if len(env.diags.items) == saved_d {
-				diag.add(env.diags, pd.disabled_expr.pos, "'@(disabled)' attribute requires a boolean constant")
+		if pd.disabled_expr != nil {
+			saved_d := len(env.diags.items)
+			cv_d, cv_d_ok := const_eval_expr(env, pd.disabled_expr, false)
+			if !cv_d_ok || cv_d.type != types.BOOL {
+				if len(env.diags.items) == saved_d {
+					diag.add(env.diags, pd.disabled_expr.pos, "'@(disabled)' attribute requires a boolean constant")
+				}
+				ok = false
+				continue
 			}
-			ok = false
-			continue
+			pd.is_disabled = cv_d.bool_value
 		}
-		pd.is_disabled = cv_d.bool_value
+		if pd.is_disabled && (len(pd.returns) > 0 || pd.return_type != nil) {
+			diag.add(env.diags, pd.name_pos, "Procedure with the 'disabled' attribute may not have any return values")
+			ok = false
+		}
 	}
 	return ok
 }
