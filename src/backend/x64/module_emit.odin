@@ -3474,6 +3474,27 @@ emit_struct_literal :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			continue
 		}
 		field := data.fields[i]
+		if field.bit_width > 0 {
+			// Pack into the shared storage: mask the value to the field's
+			// width, shift it into place and merge it into the zeroed temp.
+			width := int(field.bit_width)
+			off := int(field.bit_offset)
+			emit_expr(p, arg)
+			mask: u64 = ~u64(0)
+			if width < 64 {
+				mask = (u64(1) << uint(width)) - 1
+			}
+			mov_r64_imm64(e, .RCX, mask)
+			and_r64_r64(e, .RAX, .RCX)
+			if off > 0 {
+				shl_r64_imm8(e, .RAX, u8(off))
+			}
+			lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
+			mov_r64_m64(e, .RDX, .RCX, 0)
+			or_r64_r64(e, .RDX, .RAX)
+			mov_m64_r64(e, .RCX, 0, .RDX)
+			continue
+		}
 		emit_expr(p, arg)
 		lea_r64_m64(e, .RCX, .RBP, -i32(temp_off))
 		field_kind := types.kind_of(&p.m.program.types, field.type)
@@ -9353,10 +9374,13 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		header_off := alloc_temp(p, 16)
 		// Odin's implicit `any` conversion aliases an addressable lvalue; this
 		// is required by reflection helpers such as set_union_variant_typeid.
+		// A bit-field member is not addressable: its masked value is
+		// materialized in a temp instead of aliasing the raw storage.
+		is_bit_field_any := expr.left.kind == .Field && expr.left.bit_width > 0
 		is_lvalue_any := false
 		#partial switch expr.left.kind {
 		case .Local, .Global, .Deref, .Field:
-			is_lvalue_any = true
+			is_lvalue_any = !is_bit_field_any
 		case .Index:
 			is_lvalue_any = types.kind_of(tt, expr.left.left.type) != .Map
 		}
@@ -9364,6 +9388,9 @@ emit_conversion :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			emit_lvalue_addr(p, expr.left)
 		} else {
 			storage_off := alloc_temp(p, types.size_of(tt, src_type))
+			if is_bit_field_any {
+				emit_expr(p, expr.left)
+			}
 			emit_store_value_at_rbp(p, src_type, -i32(storage_off))
 			lea_r64_m64(e, .RAX, .RBP, -i32(storage_off))
 		}
@@ -13016,6 +13043,136 @@ emit_fixed_point :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	emit_wide_to_result(p, q_slot, kind)
 }
 
+// Storage size in bytes of a bit-field access: the base object's type is the
+// bit_field struct (or a pointer to it), whose size is the backing integer's.
+@(private)
+bit_field_storage_size :: proc(tt: ^types.Table, expr: ^checked.Expr) -> int {
+	bt := expr.left.type
+	if types.kind_of(tt, bt) == .Pointer {
+		bt = types.elem_of(tt, bt)
+	}
+	size := types.size_of(tt, bt)
+	if size < 1 || size > 8 {
+		size = 8
+	}
+	return size
+}
+
+// Load a bit-field member: the storage at the member's address, shifted by the
+// member's bit offset, masked to its width and normalized to the declared
+// field type (a signed field sign-extends).
+@(private)
+emit_bit_field_load :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	emit_lvalue_addr(p, expr)
+	emit_bit_field_extract(p, expr)
+}
+
+// emit_bit_field_extract reads a bit-field member with the storage address in
+// RAX, leaving the normalized field value in RAX.
+@(private)
+emit_bit_field_extract :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	switch bit_field_storage_size(tt, expr) {
+	case 1:
+		movzx_r64_m8(e, .RAX, .RAX, 0)
+	case 2:
+		movzx_r64_m16(e, .RAX, .RAX, 0)
+	case 4:
+		mov_r32_m32(e, .RAX, .RAX, 0)
+	case:
+		mov_r64_m64(e, .RAX, .RAX, 0)
+	}
+	if expr.bit_offset > 0 {
+		shr_r64_imm8(e, .RAX, u8(expr.bit_offset))
+	}
+	width := int(expr.bit_width)
+	if width < 64 {
+		mov_r64_imm64(e, .RCX, (u64(1) << uint(width)) - 1)
+		and_r64_r64(e, .RAX, .RCX)
+	}
+	if width < 64 && types.is_signed_integer(tt, expr.type) {
+		// A signed field is sign-extended from its width, not its type's.
+		shl_r64_imm8(e, .RAX, u8(64 - width))
+		sar_r64_imm8(e, .RAX, u8(64 - width))
+	} else {
+		emit_normalize_rax(e, types.kind_of(tt, expr.type))
+	}
+}
+
+// emit_bit_field_store writes the field value in RAX into the bit-field member
+// whose storage address is saved at frame slot addr_off: read-modify-write of
+// the backing integer so neighbouring fields are preserved.
+@(private)
+emit_bit_field_store :: proc(p: ^Proc_Builder, expr: ^checked.Expr, addr_off: int) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	size := bit_field_storage_size(tt, expr)
+	width := int(expr.bit_width)
+	off := int(expr.bit_offset)
+	mask: u64 = ~u64(0)
+	if width < 64 {
+		mask = (u64(1) << uint(width)) - 1
+	}
+	// New value, masked and shifted into place.
+	mov_r64_imm64(e, .RCX, mask)
+	and_r64_r64(e, .RAX, .RCX)
+	if off > 0 {
+		shl_r64_imm8(e, .RAX, u8(off))
+	}
+	// Load the storage into RDX.
+	mov_r64_m64(e, .RCX, .RBP, -i32(addr_off))
+	switch size {
+	case 1:
+		movzx_r64_m8(e, .RDX, .RCX, 0)
+	case 2:
+		movzx_r64_m16(e, .RDX, .RCX, 0)
+	case 4:
+		mov_r32_m32(e, .RDX, .RCX, 0)
+	case:
+		mov_r64_m64(e, .RDX, .RCX, 0)
+	}
+	// Clear the field's bits and merge the new value.
+	mov_r64_imm64(e, .R8, ~(mask << uint(off)))
+	and_r64_r64(e, .RDX, .R8)
+	or_r64_r64(e, .RDX, .RAX)
+	switch size {
+	case 1:
+		mov_m8_r64(e, .RCX, 0, .RDX)
+	case 2:
+		mov_m16_r64(e, .RCX, 0, .RDX)
+	case 4:
+		mov_m32_r64(e, .RCX, 0, .RDX)
+	case:
+		mov_m64_r64(e, .RCX, 0, .RDX)
+	}
+}
+
+// Assignment to a bit-field member, including compound assignments: the new
+// field value is computed first, then merged into the storage.
+@(private)
+emit_bit_field_assign :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
+	e := &p.m.e
+	lhs := stmt.lhs
+	addr_off := alloc_temp(p, 8)
+	emit_lvalue_addr(p, lhs)
+	mov_m64_r64(e, .RBP, -i32(addr_off), .RAX)
+	if stmt.assign_op == .Set {
+		emit_expr(p, stmt.expr)
+	} else {
+		// old = masked read; rax = old, rcx = rhs, like the generic path.
+		old_off := alloc_temp(p, 8)
+		mov_r64_m64(e, .RAX, .RBP, -i32(addr_off))
+		emit_bit_field_extract(p, lhs)
+		mov_m64_r64(e, .RBP, -i32(old_off), .RAX)
+		emit_expr(p, stmt.expr)
+		mov_r64_r64(e, .RCX, .RAX)
+		mov_r64_m64(e, .RAX, .RBP, -i32(old_off))
+		emit_compound_op(p, stmt.assign_op, types.kind_of(&p.m.program.types, lhs.type))
+	}
+	emit_bit_field_store(p, lhs, addr_off)
+}
+
 @(private)
 emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	e := &p.m.e
@@ -13604,6 +13761,10 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		emit_slice_expr(p, expr)
 
 	case .Field, .Index:
+		if expr.kind == .Field && expr.bit_width > 0 {
+			emit_bit_field_load(p, expr)
+			break
+		}
 		if expr.kind == .Index && is_map_expr_type(&p.m.program.types, expr.left.type) {
 			if expr.or_index == 1 {
 				emit_map_index_found(p, expr)
@@ -16734,6 +16895,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					}
 					if direct {
 						emit_store_value_at_rbp(p, target_type, local_disp_of(p, stmt.lhs_list[i].local))
+					} else if stmt.lhs_list[i].bit_width > 0 {
+						slot_tmp := alloc_temp(p, 8)
+						mov_r64_m64(e, .RCX, .RBP, -i32(lhs_slots_off) + i32(i * 8))
+						mov_m64_r64(e, .RBP, -i32(slot_tmp), .RCX)
+						emit_bit_field_store(p, stmt.lhs_list[i], slot_tmp)
 					} else {
 						emit_store_value_via_ptr_slot(p, target_type, -i32(lhs_slots_off) + i32(i * 8), 0)
 					}
@@ -16766,6 +16932,11 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 					emit_load_value_from_rbp(p, lhs.type, -i32(result_off) + i32(off))
 					if direct {
 						emit_store_value_at_rbp(p, lhs.type, local_disp_of(p, lhs.local))
+					} else if lhs.bit_width > 0 {
+						slot_tmp := alloc_temp(p, 8)
+						mov_r64_m64(e, .RCX, .RBP, -i32(lhs_slots_off) + i32(i * 8))
+						mov_m64_r64(e, .RBP, -i32(slot_tmp), .RCX)
+						emit_bit_field_store(p, lhs, slot_tmp)
 					} else {
 						emit_store_value_via_ptr_slot(p, lhs.type, -i32(lhs_slots_off) + i32(i * 8), 0)
 					}
@@ -16777,6 +16948,8 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		// Compute target address once, keep it on the stack, then evaluate RHS.
 		if stmt.lhs.kind == .Index && is_map_expr_type(&p.m.program.types, stmt.lhs.left.type) {
 			emit_map_insert(p, stmt.lhs, stmt.expr)
+		} else if stmt.lhs.kind == .Field && stmt.lhs.bit_width > 0 {
+			emit_bit_field_assign(p, stmt)
 		} else if stmt.lhs.kind == .Swizzle && stmt.assign_op == .Set && len(stmt.lhs.indices) > 1 && len(stmt.lhs.args) > 0 && stmt.lhs.args[0].kind == .Index && stmt.lhs.args[0].left != nil && is_soa_index_base(&p.m.program.types, stmt.lhs.args[0]) {
 			base_slot_sci, idx_slot_sci, soa_id_sci := emit_soa_setup(p, stmt.lhs.args[0])
 			sw_rhs_sz_sci := types.size_of(&p.m.program.types, stmt.lhs.type)
