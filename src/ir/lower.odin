@@ -2177,10 +2177,18 @@ allocator_call :: proc(l: ^Lowerer, info: Allocator_Info, mode: u64, size, align
 	}
 	alloc_ptr := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
 	proc_slot := field_ptr(&l.b, alloc_ptr, info.proc_off, types.add_pointer(l.tt, info.proc_type))
-	callee := load(&l.b, proc_slot, info.proc_type)
+	callee_v := load(&l.b, proc_slot, info.proc_type)
 	data_slot := field_ptr(&l.b, alloc_ptr, info.data_off, types.add_pointer(l.tt, types.RAWPTR))
-	data := load(&l.b, data_slot, types.RAWPTR)
+	data_v := load(&l.b, data_slot, types.RAWPTR)
+	return allocator_call_from(l, info, callee_v, data_v, mode, size, align, old_ptr, old_size)
+}
 
+// allocator_call_from is allocator_call with an explicit allocator (the one a
+// dynamic-array header carries, or the context's).
+@(private)
+allocator_call_from :: proc(l: ^Lowerer, info: Allocator_Info, callee_v, data_v: Value_ID, mode: u64, size, align, old_ptr, old_size: Value_ID) -> Value_ID {
+	callee := callee_v
+	data := data_v
 	argc := 6
 	if info.loc_type != types.INVALID {
 		argc = 7
@@ -2207,7 +2215,7 @@ allocator_call :: proc(l: ^Lowerer, info: Allocator_Info, mode: u64, size, align
 		args[6] = loc
 	}
 	if !info.contextless {
-		args[argc] = ctx
+		args[argc] = context_value(l)
 	}
 	ret_types := []types.ID{info.ret_data_type, info.ret_err_type}
 	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
@@ -2431,6 +2439,180 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	lo := load(&l.b, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
 	hi := load(&l.b, field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT)), types.INT)
 	return make_pair(&l.b, e.type, lo, hi)
+}
+
+// lower_copy_bytes copies `size` bytes from `src` to `dst` (both rawptr) with a
+// byte loop: the size is only known at run time.
+@(private)
+lower_copy_bytes :: proc(l: ^Lowerer, dst, src, size: Value_ID) {
+	zero := const_int(&l.b, types.INT, 0)
+	one := const_int(&l.b, types.INT, 1)
+	head := l.b.current
+	loop_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	cond := icmp(&l.b, .Gt, types.BOOL, size, zero)
+	cond_br(&l.b, cond, loop_bb, done_bb)
+	switch_block(&l.b, loop_bb)
+	l.terminated = false
+	next_v: Value_ID
+	i := phi(&l.b, types.INT, []Value_ID{zero, next_v}, []Block_ID{head, loop_bb})
+	next_v = add(&l.b, types.INT, i, one)
+	src_p := add(&l.b, types.RAWPTR, src, i)
+	dst_p := add(&l.b, types.RAWPTR, dst, i)
+	byte := load(&l.b, src_p, types.U8)
+	store(&l.b, dst_p, byte)
+	still := icmp(&l.b, .Lt, types.BOOL, next_v, size)
+	cond_br(&l.b, still, loop_bb, done_bb)
+	switch_block(&l.b, done_bb)
+	l.terminated = false
+}
+
+// lower_append lowers `append(&d, x, ...)` for a dynamic array: stage the
+// values, grow the buffer through the header's allocator (or the context's)
+// when the capacity is short, copy, and bump the length. The append result
+// (an Allocator_Error) is the allocator's error of a failed grow.
+@(private)
+lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	info := allocator_info(l)
+	if !info.available {
+		lower_fail(l, "append without an available context allocator")
+		return INVALID_VALUE
+	}
+	base := e.left.type
+	for types.is_distinct(l.tt, base) {
+		base = types.elem_of(l.tt, base)
+	}
+	k := types.kind_of(l.tt, base)
+	if k != .Dynamic {
+		lower_failf(l, "append of unsupported type: %s", k)
+		return INVALID_VALUE
+	}
+	if types.info_of(l.tt, base).is_fixed_cap {
+		lower_fail(l, "append of a fixed-capacity dynamic array")
+		return INVALID_VALUE
+	}
+	if e.or_index == 1 {
+		lower_fail(l, "append with spread")
+		return INVALID_VALUE
+	}
+	elem_type := types.elem_of(l.tt, base)
+	elem_size := max(types.size_of(l.tt, elem_type), 1)
+	elem_align := max(types.align_of(l.tt, elem_type), 1)
+	hdr := lower_addr(l, e.left)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	// Stage the values: growing may move the buffer, and an argument may read
+	// the array itself.
+	count := len(e.args)
+	stages := make([]Value_ID, count)
+	defer delete(stages)
+	for arg, i in e.args {
+		v := lower_expr(l, arg)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		v = convert_value(l, v, arg.type, elem_type)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		tmp := alloca_raw(&l.b, elem_size, elem_align)
+		store(&l.b, tmp, v)
+		stages[i] = tmp
+	}
+	data_ty := types.add_pointer(l.tt, types.RAWPTR)
+	int_ty := types.add_pointer(l.tt, types.INT)
+	data0 := load(&l.b, field_ptr(&l.b, hdr, 0, data_ty), types.RAWPTR)
+	len0 := load(&l.b, field_ptr(&l.b, hdr, 8, int_ty), types.INT)
+	cap0 := load(&l.b, field_ptr(&l.b, hdr, 16, int_ty), types.INT)
+	needed := add(&l.b, types.INT, len0, const_int(&l.b, types.INT, u64(count)))
+	grow_bb := create_block(&l.b)
+	no_grow_bb := create_block(&l.b)
+	need_grow := icmp(&l.b, .Gt, types.BOOL, needed, cap0)
+	cond_br(&l.b, need_grow, grow_bb, no_grow_bb)
+
+	switch_block(&l.b, grow_bb)
+	l.terminated = false
+	// Capacity policy (the direct emitter's): double, at least 4, until the
+	// request fits.
+	double := binary(&l.b, .Mul, types.INT, cap0, const_int(&l.b, types.INT, 2))
+	non_zero := icmp(&l.b, .Ne, types.BOOL, double, const_int(&l.b, types.INT, 0))
+	base_cap := select_value(&l.b, types.INT, non_zero, double, const_int(&l.b, types.INT, 4))
+	enough := icmp(&l.b, .Ge, types.BOOL, base_cap, needed)
+	loop_bb := create_block(&l.b)
+	alloc_bb := create_block(&l.b)
+	cond_br(&l.b, enough, alloc_bb, loop_bb)
+	switch_block(&l.b, loop_bb)
+	l.terminated = false
+	next_cap: Value_ID
+	cap_phi := phi(&l.b, types.INT, []Value_ID{base_cap, next_cap}, []Block_ID{grow_bb, loop_bb})
+	next_cap = binary(&l.b, .Mul, types.INT, cap_phi, const_int(&l.b, types.INT, 2))
+	still_short := icmp(&l.b, .Lt, types.BOOL, cap_phi, needed)
+	cond_br(&l.b, still_short, loop_bb, alloc_bb)
+	switch_block(&l.b, alloc_bb)
+	l.terminated = false
+	newcap := phi(&l.b, types.INT, []Value_ID{base_cap, cap_phi}, []Block_ID{grow_bb, loop_bb})
+	size := binary(&l.b, .Mul, types.INT, newcap, const_int(&l.b, types.INT, u64(elem_size)))
+	old_size := binary(&l.b, .Mul, types.INT, cap0, const_int(&l.b, types.INT, u64(elem_size)))
+	// The header's allocator, or the context's (stored back for next time).
+	proc_ty := types.add_pointer(l.tt, info.proc_type)
+	hdr_proc := load(&l.b, field_ptr(&l.b, hdr, 24 + info.proc_off, proc_ty), info.proc_type)
+	hdr_data := load(&l.b, field_ptr(&l.b, hdr, 24 + info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	has_proc := icmp(&l.b, .Ne, types.BOOL, hdr_proc, const_int(&l.b, info.proc_type, 0))
+	ctx := context_value(l)
+	if ctx == INVALID_VALUE {
+		lower_fail(l, "append needs a context this procedure has none for")
+		return INVALID_VALUE
+	}
+	ctx_alloc := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
+	ctx_proc := load(&l.b, field_ptr(&l.b, ctx_alloc, info.proc_off, proc_ty), info.proc_type)
+	ctx_data := load(&l.b, field_ptr(&l.b, ctx_alloc, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	use_proc := select_value(&l.b, info.proc_type, has_proc, hdr_proc, ctx_proc)
+	use_data := select_value(&l.b, types.RAWPTR, has_proc, hdr_data, ctx_data)
+	store(&l.b, field_ptr(&l.b, hdr, 24 + info.proc_off, proc_ty), use_proc)
+	store(&l.b, field_ptr(&l.b, hdr, 24 + info.data_off, types.add_pointer(l.tt, types.RAWPTR)), use_data)
+	align_v := const_int(&l.b, types.INT, u64(elem_align))
+	buf := allocator_call_from(l, info, use_proc, use_data, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+	if l.failed {
+		return INVALID_VALUE
+	}
+	newdata := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	err_raw := load(&l.b, field_ptr(&l.b, buf, info.ret_err_off, types.add_pointer(l.tt, info.ret_err_type)), info.ret_err_type)
+	alloc_ok := icmp(&l.b, .Ne, types.BOOL, newdata, const_int(&l.b, types.RAWPTR, 0))
+	copy_bb := create_block(&l.b)
+	fail_bb := create_block(&l.b)
+	cond_br(&l.b, alloc_ok, copy_bb, fail_bb)
+	switch_block(&l.b, copy_bb)
+	l.terminated = false
+	lower_copy_bytes(l, newdata, data0, old_size)
+	_ = allocator_call_from(l, info, use_proc, use_data, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), data0, old_size)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	store(&l.b, field_ptr(&l.b, hdr, 0, data_ty), newdata)
+	store(&l.b, field_ptr(&l.b, hdr, 16, int_ty), newcap)
+	br(&l.b, no_grow_bb)
+	switch_block(&l.b, fail_bb)
+	l.terminated = false
+	br(&l.b, no_grow_bb)
+	switch_block(&l.b, no_grow_bb)
+	l.terminated = false
+	// Copy the staged values after the current length.
+	data1 := load(&l.b, field_ptr(&l.b, hdr, 0, data_ty), types.RAWPTR)
+	len1 := load(&l.b, field_ptr(&l.b, hdr, 8, int_ty), types.INT)
+	for stage, i in stages {
+		idx := add(&l.b, types.INT, len1, const_int(&l.b, types.INT, u64(i)))
+		off := binary(&l.b, .Mul, types.INT, idx, const_int(&l.b, types.INT, u64(elem_size)))
+		dst := add(&l.b, types.RAWPTR, data1, off)
+		blit(&l.b, dst, stage, i64(elem_size))
+	}
+	store(&l.b, field_ptr(&l.b, hdr, 8, int_ty), add(&l.b, types.INT, len1, const_int(&l.b, types.INT, u64(count))))
+	err_v := convert_value(l, err_raw, info.ret_err_type, e.type)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	zero_err := const_int(&l.b, e.type, 0)
+	return phi(&l.b, e.type, []Value_ID{zero_err, err_v}, []Block_ID{no_grow_bb, fail_bb})
 }
 
 @(private)
@@ -2919,6 +3101,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 	case .Make:
 		return lower_make(l, e)
+
+	case .Append:
+		return lower_append(l, e)
 
 	case .New_Alloc:
 		return lower_new(l, e)

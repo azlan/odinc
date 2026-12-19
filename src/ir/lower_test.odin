@@ -1342,6 +1342,29 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// append grows through the header's allocator and copies the staged
+		// values after the current length.
+		"append_dynamic",
+		`package main
+append_probe :: #force_no_inline proc() -> (int, int) {
+	d: [dynamic]int
+	for i in 0 ..< 20 {
+		append(&d, i * 3)
+	}
+	sum := 0
+	for i in 0 ..< len(d) {
+		sum += d[i]
+	}
+	return sum, len(d)
+}
+main :: proc() -> int {
+	s, n := append_probe()
+	if s != 570 { return 1 }
+	if n != 20 { return 2 }
+	return 0
+}`,
+	},
+	{
 		"pair_param_len",
 		`package main
 str_len :: #force_no_inline proc(s: string) -> int {
