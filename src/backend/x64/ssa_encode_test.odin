@@ -4,56 +4,107 @@ import checked "../../checked"
 import types "../../types"
 import "core:testing"
 
-// The Adc of a legalized 2-word add consumes the carry of the preceding Add.
-// After allocation its first operand can be a Frame operand (a spilled value),
-// and Adc is commutative, so the encoder's "swap and fold" path applies - but
-// that path has no Adc memory form and used to drop the instruction entirely,
-// turning `hi = a.hi + b.hi + carry` into `hi = b.hi`. The encoded sequence
-// must contain a real `adc` (REX.W 0x11).
-@(test)
-test_encode_adc_keeps_instruction_with_spilled_first_operand :: proc(t: ^testing.T) {
+// encode_probe encodes one integer ALU instruction with explicit operands (the
+// allocator is bypassed: the operands are already concrete locations) and
+// returns a copy of the emitted code. Caller deletes the result.
+@(private)
+encode_probe :: proc(op: M_Op, dst, a, b: M_Operand) -> []u8 {
 	prog: checked.Program
 	types.table_init(&prog.types)
-	defer types.table_destroy(&prog.types)
 	mb: Module_Builder
 	mb.program = &prog
-
 	fn: M_Function
-	defer m_function_destroy(&fn)
 	fn.tt = &prog.types
 	fn.epilogue = m_new_label(&fn)
-
-	lo := tv(&fn)
-	carry_in := tv(&fn)
-	acc := tv(&fn)
-	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(lo), imm = 0})
-	m_emit(&fn, M_Instr{op = .Mov_Imm, type = types.INT, dst = m_vreg(carry_in), imm = 1})
-	m_emit(&fn, M_Instr{op = .Add, type = types.INT, dst = m_vreg(lo), a = m_vreg(lo), b = m_vreg(carry_in)})
-	m_emit(&fn, M_Instr{op = .Adc, type = types.INT, dst = m_vreg(acc), a = m_frame(-8), b = m_vreg(carry_in)})
-	m_emit(&fn, M_Instr{op = .Adc, type = types.INT, dst = m_vreg(acc), a = m_frame(-16), b = m_frame(-24)})
+	_ = tv(&fn)
+	_ = tv(&fn)
+	_ = tv(&fn)
+	m_emit(&fn, M_Instr{op = op, type = types.INT, dst = dst, a = a, b = b})
 	m_emit(&fn, M_Instr{op = .Ret})
-
-	alloc := allocate_mir(&fn, 16, .Spill)
-	defer m_alloc_destroy(&alloc)
+	alloc: M_Alloc
+	alloc.slots = make([]i32, len(fn.vregs))
 	encode_mir(&mb, &fn, &alloc)
-
-	code := mb.e.code[:]
-	has_adc := false
-	for i in 0 ..< len(code) - 1 {
-		if code[i] == 0x48 && code[i + 1] == 0x11 {
-			has_adc = true
-		}
-	}
-	testing.expect(t, has_adc, "the Adc with a spilled first operand must still encode an adc")
+	out := make([]u8, len(mb.e.code))
+	copy(out, mb.e.code[:])
+	delete(mb.e.code)
+	delete(alloc.slots)
+	m_function_destroy(&fn)
+	types.table_destroy(&prog.types)
+	return out
 }
 
-// The ALU encoder folds a spilled operand into the instruction's memory form.
-// Adc/Sbb have no memory form in the fold switch, so folding them would drop
-// the instruction: that is what happened for a 2-word add whose high-word
-// first operand was spilled under linear scan (the carry was lost and the
-// high word came out one too small). Only the linear scan turns spilled
-// operands into Frame ones; the all-spilled reference keeps VRegs, which is
-// why the bug was invisible there.
+// code_contains reports whether the byte sequence `form` occurs in `code`.
+@(private)
+code_contains :: proc(code, form: []u8) -> bool {
+	if len(form) == 0 || len(code) < len(form) {
+		return false
+	}
+	for i in 0 ..= len(code) - len(form) {
+		match := true
+		for k in 0 ..< len(form) {
+			if code[i + k] != form[k] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// The two-word add/sub legalization emits Add then Adc. After allocation the
+// first operand can be a Frame operand, and Adc is commutative, so the
+// encoder's swap-and-fold path applies - but that path has no Adc form, so the
+// instruction used to be dropped entirely: hi = a.hi + b.hi + carry became
+// hi = b.hi. The encoded sequence must contain a real adc (REX.W 0x11).
+@(test)
+test_encode_adc_keeps_instruction_with_spilled_first_operand :: proc(t: ^testing.T) {
+	for b in ([2]M_Operand{m_gp(.RCX), m_frame(-16)}) {
+		code := encode_probe(.Adc, m_gp(.RAX), m_frame(-8), b)
+		defer delete(code)
+		testing.expect(t, code_contains(code, []u8{0x48, 0x11}), "the Adc with a spilled first operand must still encode an adc")
+	}
+	// The low word's carry must still be consumed when the destination is a
+	// spilled slot rather than a register.
+	code := encode_probe(.Adc, m_frame(-32), m_frame(-8), m_gp(.RCX))
+	defer delete(code)
+	testing.expect(t, code_contains(code, []u8{0x48, 0x11}), "the Adc with a spilled destination must still encode an adc")
+}
+
+// Every commutative ALU kind may take the swap-and-fold path when its first
+// operand is a Frame operand, so every one of them must still emit its
+// operation. This is the systematic guard for the Adc bug class: a kind added
+// to the commutative set without a matching fold form fails here.
+@(test)
+test_commutative_alu_kinds_with_spilled_first_operand_still_operate :: proc(t: ^testing.T) {
+	Cases :: struct {
+		name:  string,
+		op:    M_Op,
+		forms: [][2]u8, // accepted opcode bytes (register and memory forms)
+	}
+	cases := []Cases{
+		{"add", .Add, {{0x48, 0x01}, {0x48, 0x03}}},
+		{"adc", .Adc, {{0x48, 0x11}}},
+		{"and", .And, {{0x48, 0x21}, {0x48, 0x23}}},
+		{"or", .Or, {{0x48, 0x09}, {0x48, 0x0b}}},
+		{"xor", .Xor, {{0x48, 0x31}, {0x48, 0x33}}},
+		{"imul", .IMul, {{0x0f, 0xaf}}},
+	}
+	for c in cases {
+		code := encode_probe(c.op, m_gp(.RAX), m_frame(-8), m_gp(.RCX))
+		defer delete(code)
+		found := false
+		for &form in c.forms {
+			if code_contains(code, form[:]) {
+				found = true
+				break
+			}
+		}
+		testing.expectf(t, found, "%s: the operation is missing from the encoding of a spilled-first-operand instruction", c.name)
+	}
+}
 @(test)
 test_alu_fold_plan_never_folds_adc_sbb :: proc(t: ^testing.T) {
 	fold, swapped := alu_fold_plan(.Adc, .Frame, .GP)

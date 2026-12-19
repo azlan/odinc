@@ -5,9 +5,10 @@ Status: M8.63 makes every huge sema procedure SSA-emittable: `For_Map`,
 integer shifts/multiply/division and `context`-typed loads are lowered, so
 `check_expr_impl`, `check_impl`, `const_eval_expr` and `check_stmt` are all
 SSA-emitted (they were all direct before). The SSA self-host chain reaches
-its fixed point (gen2 == gen3 byte-identical; see the M8.65 evidence) and the
-128-bit add miscompile the chain exposed is fixed; the default direct backend
-is unaffected. M8.57 complete (indirect calls are SSA-emitted again, with one
+its fixed point (gen2 == gen3 byte-identical; see the M8.65 and M8.67
+evidence), which also fixed the last dropped-instruction gap in the encoder's
+swap-and-fold path; the default direct backend is unaffected. M8.57 complete
+(indirect calls are SSA-emitted again, with one
 documented limitation that keeps the known-miscompiled sort-network shape on
 the direct emitter; the self-host chain is byte-identical again). M8.58 did
 not reproduce the bug outside the sort network; M8.59 froze a stable repro;
@@ -524,6 +525,58 @@ builds and runs bst under SSA, passes the `src/ir` corpus 36/36, the
 `src/backend/x64` corpus 78/78 and the differential fuzzer (300 programs,
 seed 42, 0 failures). Full suite: all unit packages pass, e2e 954 passed and
 1 failed - only the load-flaky bst timing gate (246 ms on a loaded machine).
+### M8.67 evidence
+
+**Encoder audit: operations dropped by the swap-and-fold path.** `enc_inst`
+has three operand-folding paths: the integer ALU group (`Add, Sub, Adc, Sbb,
+IMul, And, Or, Xor`), the float group (`FAdd, FSub, FMul, FDiv`) and `Cmp`.
+For a commutative op with a spilled first operand the encoder computes the
+second operand into the accumulator and folds the first into the instruction's
+memory form, so every kind that can be swapped must have a case in the fold
+switch (and a memory-form primitive in the encoder).
+
+| kind | swapped | fold-switch form | memory primitive | verdict |
+|---|---|---|---|---|
+| Add | yes | add_r64_m64 | exists | ok |
+| Sub | no | sub_r64_m64 | exists | ok |
+| Adc | yes | **missing** | **missing** | **instruction dropped** |
+| Sbb | no | missing | missing | ok (never folded) |
+| And / Or / Xor | yes | and/or/xor_r64_m64 | exist | ok |
+| IMul | yes | imul_r64_m64 | exists | ok |
+| FAdd / FMul | yes | addss/sd, mulss/sd m32/m64 | exist | ok |
+| FSub / FDiv | no | subss/sd, divss/sd m32/m64 | exist | ok |
+| Cmp | no swap (b only) | cmp_reg_r64_m64 | exists | ok |
+
+`Adc` was the only gap. The 2-word add legalization emits the low `Add`
+(which sets the carry) followed by the high `Adc` (which consumes it); with a
+spilled first operand the `Adc` took the swap path, whose switch has no `Adc`
+case, so the instruction was dropped: `hi = a.hi + b.hi + carry` became
+`hi = b.hi`. Every SSA-emitted procedure doing 128-bit addition was
+miscompiled whenever the first operand's high word was spilled - including
+the compiler's own `const_eval_expr`, so an SSA-built compiler folded 128-bit
+constants wrongly (e.g. `u128(0xffffffffffffffff) + 1` lost its carry). This
+is also the likely explanation for the latent linear-scan-only miscompile
+recorded in M8.66: the all-spilled reference allocator leaves operands as
+vregs (never a Frame operand), so only linear scan can reach the path.
+
+`Adc`/`Sbb` now never take the swapped fold path. The other encoder paths
+were re-checked: `UCmp`, `Test`, the shifts, the vector ALU/compare/shuffle/
+reduce, `Div`/`Rem`, `MulHi` and `Mov` (memory-to-memory staging through a
+saved rax) never swap operands, and the scratch-clobber model
+(`m_instr_scratch`) keeps the accumulator out of the fixed scratch registers.
+
+New unit tests (`src/backend/x64/ssa_encode_test.odin`):
+`test_encode_adc_keeps_instruction_with_spilled_first_operand` (register,
+memory and spilled-destination forms) and
+`test_commutative_alu_kinds_with_spilled_first_operand_still_operate` (a table
+over Add/Adc/And/Or/Xor/IMul asserting each operation is present). Both fail
+without the fix.
+
+Validation: `src/backend/x64` 81/81 and `src/ir` 36/36 with
+`ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1`; fuzz 300/0 (seed 42); SSA
+self-host chain gen1 -> gen2 -> gen3 with `gen2 == gen3` byte-identical, and
+gen2 checks a one-procedure program and builds/runs bst under SSA; full suite
+all unit packages green, e2e 954 passed (the bst timing gate is load-flaky).
 
 ### M8.63 evidence
 
