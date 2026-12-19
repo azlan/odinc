@@ -1,9 +1,8 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.54 complete (the huge-frame procedures are not blocked by the
-context rule: they need the allocation family - `make`, `append`, `free`,
-`new` - in the SSA lowering, which requires allocator calls the selector
-cannot represent yet; `cap` and `to_cstring` were added). Opt-in via
+Status: M8.55 complete (no procedure is demoted for a callee; the huge-frame
+procedures are rejected by their own lowering on the allocation family, now
+documented precisely, and `pop` was added). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +553,37 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.55 evidence
+
+**Demotion list.** With `ssa plan: demote` naming the demoting callee, a full
+self-build log has **zero demote lines**: under the wider rule no procedure is
+demoted because of a callee. The huge-frame procedures are rejected by their
+own lowering:
+
+| procedure | frame (bytes) | unsupported kinds |
+|---|---|---|
+| check_expr_impl | 306,040 | Append, Free, Make |
+| check_impl | 288,832 | Make |
+| const_eval_expr | 135,672 | Append, Free, Make, New_Alloc |
+| check_stmt | 83,472 | Append, Free, Make, New_Alloc |
+
+**Remaining kinds** (`ODINC_IR_COLLECT=1` over the whole compiler): Append
+600, Make 471, Free 306, New_Alloc 46, Mem_Move 2, Or_Else 1. `cap`,
+`to_cstring` and `pop` are lowered; `pop` needs a dynamic array, which cannot
+be built in the corpus without the allocation family, so it has no
+standalone test and is covered by the self-host chain.
+
+**Why the allocation family is fundamental.** `make`, `append`, `free` and
+`new` all lower to an invocation of `context.allocator.procedure`. In the SSA
+pipeline that is an indirect call, which `sel_call` rejects ("indirect
+call"); the runtime `make_*` helpers are direct calls but would need
+reachability roots, the allocator and caller-location arguments, and the
+aggregate/multi-return ABI. Closing it is a design-sized change to the call
+lowering, not a missing instruction.
+
+**Frames.** The worst direct frames are unchanged (same procedures, still
+direct), so the self-build still needs `ulimit -s 262144`.
 
 ### M8.54 evidence
 
