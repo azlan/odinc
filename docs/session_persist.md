@@ -138,9 +138,14 @@ This exposed three latent format bugs, fixed along the way:
 - `#load`: loaded target bytes are hashed into the skeleton (whole file)
   and into the body hash of each procedure that uses them, so data-file
   edits invalidate correctly while unrelated edits still resume.
-  Unresolvable loads (non-literal paths, `#load_directory`) and loads in
-  imported files still skip persist (and the daemon falls back to a full
-  build), which is always correct.
+  `#load_directory` targets expand to their regular files (sorted, cached
+  with stat-validated listings), expression paths are resolved statically
+  when literal/concatenation/const-ident based, and loads in imported
+  files enter through the flattened-file fingerprint mixed into the
+  session skeleton. Anything still unresolvable (dynamic path
+  expressions, unreadable directories) falls back to a full check, which
+  is always correct. `#load` targets are also registered in the
+  whole-program cache manifest so cache validation stats them.
 - Test mode (`odinc test`) resumes the same way (the slot key includes the
   test-mode flag); `-keep-executable` binaries are byte-identical to fresh
   builds.
@@ -166,11 +171,11 @@ This exposed three latent format bugs, fixed along the way:
 
 ## 7. Residual risks / next steps
 
-- `#load` with non-literal paths, `#load_directory`, and loads in imported
-  files still fall back unconditionally (their data files are not covered
-  by the main-file fingerprints). Fold `ODINC_SESSION_PERSIST` into the
-  cache knob cleanup described in AGENTS.md when the other cache knobs
-  allow it (the build-iface e2e cases need the opt-out).
+- `#load` with truly dynamic path expressions (not statically resolvable
+  to a literal/concatenation/const path) still falls back unconditionally.
+  Fold `ODINC_SESSION_PERSIST` into the cache knob cleanup described in
+  AGENTS.md when the other cache knobs allow it (the build-iface e2e cases
+  need the opt-out).
 - The dangling intern-map entries seen in source tables traced to data
   races in the parallel package rewrite (shared symbol maps, mangle chunks
   and spec cache across workers); those are now mutex-guarded/per-worker.
