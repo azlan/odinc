@@ -1442,31 +1442,55 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			return false
 		}
 	}
-	// Helper references are only checked here: a record is replayed when the
-	// canonical type key of every helper it references resolves in this
-	// program. The helpers themselves are not materialized: a normal build
-	// creates them in finish_module (hasher dispatch fixups, then the
-	// type-info blobs, then emit_finalize_map_fixups), and replay must place
-	// their text and data at the same offsets to stay byte-identical. The
-	// recorded fixups appended below are finalized by those same passes. A
-	// pruned build pre-materializes them (pkg_prepare_replayed_helpers)
-	// because a pruned program cannot be walked for later uses.
+	// Helper references are only checked here, never materialized: a normal
+	// build creates the shared helpers in finish_module (hasher dispatch
+	// fixups, then the type-info blobs, then emit_finalize_map_fixups) or
+	// inside the procedure that first uses them, and replay must keep their
+	// text and data at the same offsets to stay byte-identical. Replaying a
+	// record whose helper does not exist yet is correct for the program (the
+	// finalize passes create it) but can move the helper out of the procedure
+	// that would have created it in a normal build, so it is refused when the
+	// build promises byte identity (no interface pruning). A pruned attempt
+	// keeps the replay: its layout is compared by behavior, not bytes, and
+	// anything the strict invariant cannot prove aborts and retries.
+	check_helper := c.pruned == nil
 	for fix in rec.map_info {
-		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
+		tid, ok := pkg_resolve_type(c, m, fix.key)
+		if !ok {
 			if c.debug { fmt.eprintfln("pkg emit: unresolved map info type %q in %q", fix.key, pd.name) }
 			return false
 		}
+		if check_helper {
+			if _, exists := m.map_info_offsets[map_base_type_id(&m.program.types, tid)]; !exists {
+				if c.debug { fmt.eprintfln("pkg emit: map info %q not materialized yet for %q", fix.key, pd.name) }
+				return false
+			}
+		}
 	}
 	for fix in rec.map_cell {
-		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
+		tid, ok := pkg_resolve_type(c, m, fix.key)
+		if !ok {
 			if c.debug { fmt.eprintfln("pkg emit: unresolved map cell type %q in %q", fix.key, pd.name) }
 			return false
 		}
+		if check_helper {
+			if _, exists := m.map_cell_offsets[tid]; !exists {
+				if c.debug { fmt.eprintfln("pkg emit: map cell %q not materialized yet for %q", fix.key, pd.name) }
+				return false
+			}
+		}
 	}
 	for fix in rec.hasher {
-		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
+		tid, ok := pkg_resolve_type(c, m, fix.key)
+		if !ok {
 			if c.debug { fmt.eprintfln("pkg emit: unresolved hasher type %q in %q", fix.key, pd.name) }
 			return false
+		}
+		if check_helper {
+			if _, exists := m.hasher_offsets[tid]; !exists {
+				if c.debug { fmt.eprintfln("pkg emit: hasher %q not materialized yet for %q", fix.key, pd.name) }
+				return false
+			}
 		}
 	}
 

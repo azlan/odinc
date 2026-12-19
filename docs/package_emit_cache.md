@@ -154,13 +154,17 @@ still replay.
 Helper references are only *validated* at replay, never materialized there:
 a normal build creates the shared hashers, map info and map cells in
 `finish_module` (the hasher dispatch pass, then the type-info blobs, then
-`emit_finalize_map_fixups`), and the replayed record appends its fixups to the
-same lists so those passes create the helpers at the same offsets. Ensuring a
-helper during replay instead would emit its text and data in the middle of the
-module and make the replayed binary differ from a normal build byte for byte
-(the e2e test compares them). Only a pruned build pre-materializes them
-(`pkg_prepare_replayed_helpers`), because a pruned program cannot be walked for
-later uses; it compares behavior and the procedure set, not raw bytes.
+`emit_finalize_map_fixups`) or inside the procedure that first uses them, and
+the replayed record appends its fixups to the same lists so those passes
+create the helpers at the same offsets. Ensuring a helper during replay
+instead would emit its text and data in the middle of the module and make the
+replayed binary differ from a normal build byte for byte (the e2e test
+compares them). A build that promises byte identity (no interface pruning)
+therefore refuses a record whose helper does not exist yet: it falls back to
+the emitter, which creates the helper where a normal build would. A pruned
+build compares behavior and the procedure set, not raw bytes, so it keeps the
+replay and lets the finalize passes create the helper; anything that cannot
+be resolved aborts the attempt and it retries from source.
 
 ## 6. Measured result
 

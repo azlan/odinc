@@ -315,10 +315,11 @@ record can name: `bounds_check_error_loc` (created while lowering a
 bounds-checked index), generated TLS globals such as
 `__odinc_static_221_state`, and map-cell reciprocal tables
 (`MAP_CELL_RECIPROCALS`) whose owning cell type no reachable record references
-directly. The backend pre-materializes every helper a reachable record names,
-which is not enough for the last one. None of them is a stub risk - the strict
-invariant aborts and the build retries from source - but each keeps the attempt
-from winning.
+directly. A record that names a helper which does not exist yet is refused
+when byte identity is promised, and in a pruned attempt the missing generated
+global refuses it too. None of them is a stub risk - the strict invariant
+aborts and the build retries from source - but each keeps the attempt from
+winning.
 
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent
