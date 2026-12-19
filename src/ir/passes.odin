@@ -31,6 +31,26 @@ Pass_Stats :: struct {
 	rounds:           int,
 }
 
+@(private)
+name_contains :: proc(haystack, needle: string) -> bool {
+	if len(needle) > len(haystack) {
+		return false
+	}
+	for i in 0 ..= len(haystack) - len(needle) {
+		match := true
+		for j in 0 ..< len(needle) {
+			if haystack[i + j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // maybe_dump prints the textual IR after a pass when ODINC_IR_DUMP is set
 // (the IR-level counterpart of ODINC_SSA_DUMP).
 @(private)
@@ -38,6 +58,11 @@ maybe_dump :: proc(fn: ^Function, tt: ^types.Table, tag: string) {
 	value, ok := os.lookup_env("ODINC_IR_DUMP", context.temp_allocator)
 	if !ok || value == "" {
 		return
+	}
+	if filter, fok := os.lookup_env("ODINC_IR_DUMP_PROC", context.temp_allocator); fok && filter != "" {
+		if !name_contains(fn.name, filter) {
+			return
+		}
 	}
 	text := dump_function(fn, tt)
 	defer delete(text)
