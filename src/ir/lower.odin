@@ -2537,9 +2537,9 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	cap0 := load(&l.b, field_ptr(&l.b, hdr, 16, int_ty), types.INT)
 	needed := add(&l.b, types.INT, len0, const_int(&l.b, types.INT, u64(count)))
 	grow_bb := create_block(&l.b)
-	no_grow_bb := create_block(&l.b)
+	join_bb := create_block(&l.b)
 	need_grow := icmp(&l.b, .Gt, types.BOOL, needed, cap0)
-	cond_br(&l.b, need_grow, grow_bb, no_grow_bb)
+	cond_br(&l.b, need_grow, grow_bb, join_bb)
 
 	switch_block(&l.b, grow_bb)
 	l.terminated = false
@@ -2589,7 +2589,6 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 	}
 	newdata := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
-	err_raw := load(&l.b, field_ptr(&l.b, buf, info.ret_err_off, types.add_pointer(l.tt, info.ret_err_type)), info.ret_err_type)
 	alloc_ok := icmp(&l.b, .Ne, types.BOOL, newdata, const_int(&l.b, types.RAWPTR, 0))
 	copy_bb := create_block(&l.b)
 	fail_bb := create_block(&l.b)
@@ -2603,28 +2602,43 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	store(&l.b, field_ptr(&l.b, hdr, 0, data_ty), newdata)
 	store(&l.b, field_ptr(&l.b, hdr, 16, int_ty), newcap)
-	br(&l.b, no_grow_bb)
+	br(&l.b, join_bb)
 	switch_block(&l.b, fail_bb)
 	l.terminated = false
-	br(&l.b, no_grow_bb)
-	switch_block(&l.b, no_grow_bb)
+	br(&l.b, join_bb)
+	switch_block(&l.b, join_bb)
 	l.terminated = false
-	// Copy the staged values after the current length.
+	// Fill the staged values after the current length. Both paths meet here
+	// with the header holding the buffer they write to, so one rule covers
+	// both: write min(count, cap - len) elements and bump the length by that
+	// many. After a successful grow the capacity always fits every element;
+	// after a failed allocation only the remaining capacity is filled and
+	// reported, the direct emitter's partial-success rule.
 	data1 := load(&l.b, field_ptr(&l.b, hdr, 0, data_ty), types.RAWPTR)
 	len1 := load(&l.b, field_ptr(&l.b, hdr, 8, int_ty), types.INT)
+	cap1 := load(&l.b, field_ptr(&l.b, hdr, 16, int_ty), types.INT)
+	avail := binary(&l.b, .Sub, types.INT, cap1, len1)
+	no_room := icmp(&l.b, .Uge, types.BOOL, const_int(&l.b, types.INT, u64(count)), avail)
+	write_count := select_value(&l.b, types.INT, no_room, avail, const_int(&l.b, types.INT, u64(count)))
 	for stage, i in stages {
 		idx := add(&l.b, types.INT, len1, const_int(&l.b, types.INT, u64(i)))
 		off := binary(&l.b, .Mul, types.INT, idx, const_int(&l.b, types.INT, u64(elem_size)))
 		dst := add(&l.b, types.RAWPTR, data1, off)
+		room := icmp(&l.b, .Ugt, types.BOOL, write_count, const_int(&l.b, types.INT, u64(i)))
+		copy_i := create_block(&l.b)
+		skip_i := create_block(&l.b)
+		cond_br(&l.b, room, copy_i, skip_i)
+		switch_block(&l.b, copy_i)
+		l.terminated = false
 		blit(&l.b, dst, stage, i64(elem_size))
+		br(&l.b, skip_i)
+		switch_block(&l.b, skip_i)
+		l.terminated = false
 	}
-	store(&l.b, field_ptr(&l.b, hdr, 8, int_ty), add(&l.b, types.INT, len1, const_int(&l.b, types.INT, u64(count))))
-	err_v := convert_value(l, err_raw, info.ret_err_type, e.type)
-	if l.failed {
-		return INVALID_VALUE
-	}
-	zero_err := const_int(&l.b, e.type, 0)
-	return phi(&l.b, e.type, []Value_ID{zero_err, err_v}, []Block_ID{no_grow_bb, fail_bb})
+	store(&l.b, field_ptr(&l.b, hdr, 8, int_ty), add(&l.b, types.INT, len1, write_count))
+	// The append expression's value is the number of elements appended
+	// (the direct emitter's RAX), not the allocator error.
+	return write_count
 }
 
 @(private)
