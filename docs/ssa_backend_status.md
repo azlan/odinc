@@ -1,9 +1,8 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.56 complete as a negative result (indirect calls were implemented
-and pass the corpus, but they make the sort network SSA and expose a
-wrong-value miscompile the verifier does not catch, so the change was
-reverted). Opt-in via
+Status: M8.57 complete (indirect calls are SSA-emitted again, with one
+documented limitation that keeps the known-miscompiled sort-network shape on
+the direct emitter; the self-host chain is byte-identical again). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +553,34 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.57 evidence
+
+**Indirect calls re-landed.** A Call through a procedure value selects with
+its signature from the procedure type (`types.proc_data`), the callee address
+staged in R11 inside the argument parallel group, a `Call_Indirect` MIR op
+(`call *reg`), multi-return through the hidden result buffer, and interpreter
+support (a procedure value is the procedure index). The `indirect_call`
+corpus case (through a local, a copy and a parameter) passes all three SSA
+configurations with zero fallbacks, under `ODINC_SSA_VERIFY=1` and
+`ODINC_IR_VERIFY=1`.
+
+**Documented limitation (the M8.56 crash, still unfixed).** An indirect call
+that passes an aggregate argument on the stack is rejected by `sel_call`
+("indirect call with a stack-passed aggregate argument") and the procedure
+falls back to the direct emitter. That shape - `hodgepodge_greater$795`'s
+comparator call - was the null-callee segfault (`rip=0`, `r11=0`). What the
+investigation established: the crashing call is in `hodgepodge_greater$795`;
+its callee is a spilled entry parameter; the machine verifier is clean, so it
+is a wrong-value staging bug, not an overlapping live range; the `rbp` chain
+inside the crashing function is unreliable (its recorded caller address falls
+mid-instruction), so caller-side attribution is not trusted; and it does not
+reproduce in isolated small programs. The known `test_argon2id` SSA
+miscompile at main may be the same family.
+
+**Validation with the limitation.** SSA self-host chain g1 -> g2 -> g3 with
+g2 == g3 byte-identical; gen2 passes the src/ir corpus 32/32; coverage 2393
+proc(s) emitted / 1502 fell back.
 
 ### M8.56 evidence
 
