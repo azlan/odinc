@@ -105,9 +105,18 @@ def append_comment(merged: Path, text: str):
         f.write('\n// ' + text + '\n')
 
 def sym_names(path: Path):
+    # Only placed procedures: "offset name", and offset 0 means the procedure
+    # was declared but never emitted (the entry stub owns offset 0). A pruned
+    # program legitimately lacks the dead declarations of its pruned packages;
+    # a procedure that is placed in one mode and not the other still differs.
     if not path.exists():
         return None
-    return sorted(ln.split(' ', 1)[1] for ln in path.read_text().splitlines() if ' ' in ln)
+    out = []
+    for ln in path.read_text().splitlines():
+        parts = ln.split(' ', 1)
+        if len(parts) == 2 and parts[0] != '0':
+            out.append(parts[1])
+    return sorted(out)
 
 def suite_one(rel):
     name = rel.replace('/', '_')
@@ -133,7 +142,9 @@ def suite_one(rel):
     res['secs'] = f'{dt1:.1f}/{dt2:.1f}/{dt3:.1f}'
     m = re.search(r'interface load [\d.]+ ms \((\d+) hit\)', se2)
     res['prune'] = m.group(1) if m else '0'
-    res['retry'] = 'retry' if 'build interface: emission replay miss' in se2 else '-'
+    # A retried attempt runs sema twice (the pruned attempt, then the source
+    # retry); the driver's "retrying from source" line itself is debug-gated.
+    res['retry'] = 'retry' if se2.count('timings: sema ') > 1 else '-'
     if to1 or to2 or to3:
         res['note'] = 'timeout'
         return res
