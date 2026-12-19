@@ -1,9 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.53 complete as a negative result (statement-scoped temporary reuse
-in the direct emitter was prototyped, reaches the 8 MB self-build, but is
-unsound on thread-heavy code without a real escape analysis, so it is NOT
-enabled). Opt-in via
+Status: M8.54 complete (the huge-frame procedures are not blocked by the
+context rule: they need the allocation family - `make`, `append`, `free`,
+`new` - in the SSA lowering, which requires allocator calls the selector
+cannot represent yet; `cap` and `to_cstring` were added). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -554,6 +554,40 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.54 evidence
+
+**Why the huge-frame procedures are not SSA.** It is not the context rule:
+under the wider rule the plan demotes nobody for context reasons. They fail
+IR lowering on allocation expressions:
+
+| procedure | frame (bytes) | unsupported kinds |
+|---|---|---|
+| check_expr_impl | 309,400 | Append, Free, Make |
+| check_impl | 283,952 | Make |
+| const_eval_expr | 134,496 | Append, Free, Make, New_Alloc |
+| check_stmt | 81,568 | Append, Free, Make, New_Alloc |
+
+`ODINC_IR_COLLECT=1` (a new diagnostic that records unsupported kinds and
+lowers them as Undef instead of failing) over the whole compiler gives the
+complete gap list: Append 599, Make 469, Free 306, New_Alloc 46, To_CString
+10, Pop 10, Mem_Move 2, Cap 2, Or_Else 1. Getting the huge procedures onto
+SSA needs the allocation family: each of these lowers to an allocator
+invocation (an indirect call, which the selector rejects with "indirect
+call") or to a runtime helper (which needs reachability plumbing, the
+allocator/location arguments and the multi-return ABI). That is a project,
+not a patch; the plan-time demotion itself is already the wider rule.
+
+**Landed**: `Cap` (fixed arrays, dynamic arrays including fixed capacity) and
+`To_CString` (same-encoding string to cstring) lowering, the
+`ODINC_IR_COLLECT` diagnostic, and a `ssa plan: demote` diagnostic naming the
+demoting callee.
+
+**Validation** (the allocation procedures are still direct, so the self-build
+still needs `ulimit -s 262144`): SSA self-host chain g1 -> g2 -> g3 with g2
+== g3 byte-identical; gen2 passes the src/ir corpus 32/32; src/ir 32/32 with
+`ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1`; SSA coverage 2397 proc(s)
+emitted / 1493 fell back; fuzz 300/0.
 
 ### M8.53 evidence
 
