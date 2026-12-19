@@ -1365,6 +1365,29 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Append of aggregate elements: the staged value is a memory
+		// object, so staging must copy the object (Blit), not store
+		// its address word.
+		"append_aggregate",
+			`package main
+P :: struct { a, b: int }
+append_agg_probe :: #force_no_inline proc() -> int {
+	d: [dynamic]P
+	for i in 0 ..< 20 {
+		append(&d, P{a = i, b = i * 2})
+	}
+	sum := 0
+	for p in d {
+		sum += p.a + p.b
+	}
+	return sum
+}
+main :: proc() -> int {
+	if append_agg_probe() != 570 { return 1 }
+	return 0
+}`,
+	},
+	{
 		"pair_param_len",
 		`package main
 str_len :: #force_no_inline proc(s: string) -> int {

@@ -2520,7 +2520,13 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		tmp := alloca_raw(&l.b, elem_size, elem_align)
-		store(&l.b, tmp, v)
+		// An aggregate element's value is its address: copy the object,
+		// not the address word (like lower_variadic_pack).
+		if value_class(l.tt, elem_type) == .Mem {
+			blit(&l.b, tmp, v, i64(elem_size))
+		} else {
+			store(&l.b, tmp, v)
+		}
 		stages[i] = tmp
 	}
 	data_ty := types.add_pointer(l.tt, types.RAWPTR)
