@@ -725,6 +725,26 @@ requires a green chain, so the change was reverted.
 but the procedure-value passing path has a wrong-value bug in SSA-emitted
 code that has to be fixed before the wider SSA set is trustworthy. `make`,
 `new`, `free` and `append` remain blocked (M8.55).
+### SSA e2e failure sweep evidence
+
+The pre-existing SSA e2e failures (the full e2e under `ODINC_BACKEND=ssa`)
+were minimized one by one. Before: 897 passed / 23 failed, of which 12 are
+intentionally bypassed under SSA (incremental daemon, emit replay, build
+iface) and 11 were real (8 assigned here plus 3 test-mode runner cases that
+were fixed elsewhere). Four root causes:
+
+| failing cases | root cause | fix |
+|---|---|---|
+| `shift_wide_amount` | the lowering truncated the shift count to the operand type, the IR folder masked it with `& 63`, and the SSA encoder used the bare hardware shift - three different wrong answers for `u8(1) << u64(256)` | count converted to u64; folder and encoder implement Odin's defined out-of-range result (zero, sign fill for sar) like `emit_shift_checked` |
+| `cstring_content_compare`, `cstring_range_switch` | cstring `==`/`<`/... were pointer compares; switch range cases built their `icmp` directly | `lower_cstring_cmp` builds the `runtime.cstring_cmp` loop in IR (equal pointers, nil first, unsigned bytes until NUL), used by binary ops and switch ranges |
+| `bit_field_layout_and_access`, `bit_field_literals_and_multi`, `bitfield_bitset_const_type_alias`, `bitfield_uninitialized_foreign_vars` | bit field members were lowered as plain fields of the backing storage: reads and writes moved the whole storage word, and literal insertion used the member type instead of the container's storage width | width-masked extract with sign extension from the field width, read-modify-write insert that preserves neighbours (reads, assignments, compound, multi-assign, literals) |
+| `for_in_call_b32_ok` | `!x` on an integer-backed boolean (b32 is distinct u32) was a bitwise complement, leaving 0xFFFFFFFE | logical not for b8/b16/b32/b64; the verifier accepts bool extension and branches on integer-backed booleans |
+
+After: the SSA e2e run has only the 12 intentionally-bypassed cases and the
+load-flaky bst timing gate. IR corpus: new pair cases `shift_wide_count`,
+`bit_field_members`, `cstring_compare` and `for_in_call_b32`, differential
+against the direct emitter under both allocators.
+
 ### Vec128 slice evidence (16-byte SIMD)
 
 **What landed.** `Val_Class.Vec128` is one 16-byte SIMD value held in one XMM
