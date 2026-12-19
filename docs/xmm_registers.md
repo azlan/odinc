@@ -135,3 +135,42 @@ the `Vec128` class and the per-kind lowering have to land together (or a
 procedure has to be chosen and its kinds covered as a set) before any
 procedure flips; a partial class-only change would add risk to the SSA
 backend without a measurable effect.
+
+### The `_dq_round_simd128` slice (kind list and plan)
+
+`_dq_round_simd128` (chacha simd128 double quarter round) is the chosen
+target. Its first SSA failure is `aggregate binary operation
+(__pkg13$u32x4)`; after that it uses, in order:
+
+| kind | source shape |
+| --- | --- |
+| aggregate local init/copy | `v0, v1, v2, v3 := v0, v1, v2, v3` |
+| vector add | `simd.add(v0, v1)` on `u32x4` |
+| vector xor | `simd.bit_xor(v3, v0)` |
+| vector shift | `simd.shl/shr(v, _ROT_16)` - count is a `u32x4` global |
+| swizzle/shuffle | `simd.shuffle(v1, v1, 1, 2, 3, 0)` |
+| multi-return | `return v0, v1, v2, v3` |
+
+Planned implementation, in dependency order:
+
+1. `src/ir/ir.odin`: `Val_Class.Vec128` (one XMM word); `value_class` maps
+   16-byte SIMD to it. Update the class switches in `interp.odin`,
+   `lower.odin` and `verify.odin` (Odin's exhaustive switches find them).
+2. `src/ir/lower.odin`: local/init/store paths treat `Vec128` like a 1-word
+   register class; lower vector `Add`/`Xor` to `Binary`; lower vector shifts
+   to `Shl`/`Shr`; a new `Vec_Shuffle` instruction (imm8) for the swizzle.
+3. `src/backend/x64/ssa_select.odin`: `Vec128` operands are XMM; `Load`,
+   `Store`, `Mov` select `M_Load_Vec128`/`M_Store_Vec128`/`M_Mov_Vec128`;
+   binary/shift/shuffle select new MIR ops carrying the packed opcode.
+4. `src/backend/x64/ssa_encode.odin`: `movups` for the memory ops and the
+   packed SSE encoders already added in this workstream (`paddd`, `pxor`,
+   `pslld`/`psrld`, `pshufd`) for the arithmetic.
+5. `src/backend/x64/ssa_regalloc.odin`: `ra_vreg_is_float` (the XMM bank)
+   includes `Vec128`; one word; the spill slot must be 16 bytes, not 8.
+6. `src/backend/x64/ssa_verify.odin`: bank and word checks accept `Vec128`
+   in XMM.
+
+Acceptance: `ssa emit: __pkg44$_dq_round_simd128$file0` appears in
+`-show-timings`/debug output, the crypto program's SSA output still matches
+the oracle for everything except the recorded `test_argon2id` miscompile
+(not part of this slice), and the deterministic bench does not regress.
