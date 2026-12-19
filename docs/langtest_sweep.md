@@ -288,6 +288,14 @@ Both directories now pass (`test_issue_const_array_broadcast`, `test_issue_6302`
 `test_issue_8729` passes; `test_issue_7875_7471` now builds and 5 of its 6 test
 procs pass (the remaining one is SIMD float key hashing of signed zero).
 
+### Round 22 (float map keys)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 62 | `m: map[f64]int`; `m[0.0] = 1` then `m[-0.0]` (`test_issue_7875_7471`'s last proc, SIMD variants too) | the generated type-info hasher and equaler hashed/compared raw float bytes, so `-0.0` and `+0.0` (which compare equal) landed in different buckets and compared unequal | the float hasher normalizes `-0.0` to `+0.0` (`x + 0.0`) before hashing; the float equaler compares payloads with `-0.0` treated as `0.0`. SIMD and array keys of floats recurse through the element hasher/equaler (matrix keys keep the byte path), and floats are no longer "raw key safe" |
+
+`test_issue_7875_7471` now passes completely.
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where

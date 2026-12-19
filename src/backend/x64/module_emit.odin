@@ -2567,8 +2567,12 @@ type_raw_key_safe :: proc(tt: ^types.Table, tid: types.ID, depth: int = 0) -> bo
 	}
 	k := types.kind_of(tt, tid)
 	#partial switch k {
-	case .Bool, .U8, .I8, .U16, .I16, .U32, .I32, .U64, .I64, .Int, .I128, .U128, .F16, .F32, .F64, .Typeid, .Pointer, .Multi_Pointer, .Rawptr, .Bit_Set:
+	case .Bool, .U8, .I8, .U16, .I16, .U32, .I32, .U64, .I64, .Int, .I128, .U128, .Typeid, .Pointer, .Multi_Pointer, .Rawptr, .Bit_Set:
 		return true
+	case .F16, .F32, .F64:
+		// Floats compare equal across signed zeros: the hash and the
+		// equality of a float (or a vector of floats) must normalize.
+		return false
 	case .Array:
 		return type_raw_key_safe(tt, types.elem_of(tt, tid), depth + 1)
 	case .Struct:
@@ -2584,7 +2588,11 @@ ensure_type_hasher :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 		return off
 	}
 	tt := &m.program.types
-	k := types.kind_of(tt, tid)
+	base_tid_h := tid
+	for types.is_distinct(tt, base_tid_h) {
+		base_tid_h = types.elem_of(tt, base_tid_h)
+	}
+	k := types.kind_of(tt, base_tid_h)
 	size := types.size_of(tt, tid)
 	if size < 0 { size = 0 }
 	elem_hasher_off := -1
@@ -2593,13 +2601,15 @@ ensure_type_hasher :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 	hb_off := -1
 	hc_off := -1
 	raw_safe := type_raw_key_safe(tt, tid)
-	if k == .Array {
+	if k == .Array || k == .Simd {
 		if raw_safe {
 			hb_off = ensure_hash_bytes_helper(m)
 		} else {
-			elem := types.elem_of(tt, tid)
+			elem := types.elem_of(tt, base_tid_h)
 			elem_hasher_off = ensure_type_hasher(m, elem)
 		}
+	} else if k == .F32 || k == .F64 {
+		hb_off = ensure_hash_bytes_helper(m)
 	} else if k == .Struct {
 		data := types.struct_data(tt, tid)
 		for f in data.fields {
@@ -2647,7 +2657,26 @@ ensure_type_hasher :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 			mov_m64_r64(e, .RBP, -i32(seed_slot), .RAX)
 		}
 		mov_r64_m64(e, .RAX, .RBP, -i32(seed_slot))
-	} else if k == .Array && !raw_safe {
+	} else if k == .F32 || k == .F64 {
+		// Normalize -0.0 to +0.0 (x + 0.0), then hash the bytes.
+		temp_h := alloc_temp(&pb, 8)
+		mov_r64_m64(e, .RAX, .RBP, -i32(data_slot))
+		if k == .F64 {
+			movsd_xmm_m64(e, .XMM0, .RAX, 0)
+			xorpd_xmm_xmm(e, .XMM1, .XMM1)
+			addsd_xmm_xmm(e, .XMM0, .XMM1)
+			movsd_m64_xmm(e, .RBP, -i32(temp_h), .XMM0)
+		} else {
+			movss_xmm_m32(e, .XMM0, .RAX, 0)
+			xorps_xmm_xmm(e, .XMM1, .XMM1)
+			addss_xmm_xmm(e, .XMM0, .XMM1)
+			movss_m32_xmm(e, .RBP, -i32(temp_h), .XMM0)
+		}
+		lea_r64_m64(e, .RDI, .RBP, -i32(temp_h))
+		mov_r64_m64(e, .RSI, .RBP, -i32(seed_slot))
+		mov_r64_imm64(e, .RDX, u64(size))
+		helper_call(m, hb_off)
+	} else if (k == .Array || k == .Simd) && !raw_safe {
 		idx_slot := alloc_temp(&pb, 8)
 		xor_r32_r32(e, .RAX, .RAX)
 		mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)
@@ -2691,7 +2720,11 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 		return off
 	}
 	tt := &m.program.types
-	k := types.kind_of(tt, tid)
+	base_tid_e := tid
+	for types.is_distinct(tt, base_tid_e) {
+		base_tid_e = types.elem_of(tt, base_tid_e)
+	}
+	k := types.kind_of(tt, base_tid_e)
 	size := types.size_of(tt, tid)
 	if size < 0 { size = 0 }
 	elem_equal_off := -1
@@ -2700,11 +2733,11 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 	eqb_off := -1
 	eqc_off := -1
 	raw_safe := type_raw_key_safe(tt, tid)
-	if k == .Array {
+	if k == .Array || k == .Simd {
 		if raw_safe {
 			eqb_off = ensure_eq_bytes_helper(m)
 		} else {
-			elem := types.elem_of(tt, tid)
+			elem := types.elem_of(tt, base_tid_e)
 			elem_equal_off = ensure_type_equal(m, elem)
 		}
 	} else if k == .Struct {
@@ -2775,7 +2808,39 @@ ensure_type_equal :: proc(m: ^Module_Builder, tid: types.ID) -> int {
 		bind_label(&pb, false_l)
 		xor_r32_r32(e, .RAX, .RAX)
 		bind_label(&pb, done_l)
-	} else if k == .Array && !raw_safe {
+	} else if k == .F32 || k == .F64 {
+		// Signed zeros are equal: compare the payloads with -0.0 as 0.0.
+		neg_l := new_label(&pb)
+		neg_r := new_label(&pb)
+		neq_l := new_label(&pb)
+		done_l := new_label(&pb)
+		mov_r64_m64(e, .RDI, .RBP, -i32(lhs_slot))
+		mov_r64_m64(e, .RSI, .RBP, -i32(rhs_slot))
+		if k == .F64 {
+			mov_r64_m64(e, .RAX, .RDI, 0)
+			mov_r64_m64(e, .RCX, .RSI, 0)
+			mov_r64_imm64(e, .R8, 0x8000000000000000)
+		} else {
+			mov_r32_m32(e, .RAX, .RDI, 0)
+			mov_r32_m32(e, .RCX, .RSI, 0)
+			mov_r64_imm64(e, .R8, 0x80000000)
+		}
+		cmp_r64_r64(e, .RAX, .R8)
+		emit_jcc(&pb, .NE, neg_l)
+		xor_r32_r32(e, .RAX, .RAX)
+		bind_label(&pb, neg_l)
+		cmp_r64_r64(e, .RCX, .R8)
+		emit_jcc(&pb, .NE, neg_r)
+		xor_r32_r32(e, .RCX, .RCX)
+		bind_label(&pb, neg_r)
+		cmp_r64_r64(e, .RAX, .RCX)
+		emit_jcc(&pb, .NE, neq_l)
+		mov_r32_imm32(e, .RAX, 1)
+		emit_jmp(&pb, done_l)
+		bind_label(&pb, neq_l)
+		xor_r32_r32(e, .RAX, .RAX)
+		bind_label(&pb, done_l)
+	} else if (k == .Array || k == .Simd) && !raw_safe {
 		idx_slot := alloc_temp(&pb, 8)
 		xor_r32_r32(e, .RAX, .RAX)
 		mov_m64_r64(e, .RBP, -i32(idx_slot), .RAX)

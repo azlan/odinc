@@ -10571,6 +10571,30 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Float map keys (plain, SIMD, matrix) treat signed zeros as one key: the
+# hash and the equality both normalize -0.0 to +0.0.
+build_and_run float_map_key_signed_zero 42 'package main
+main :: proc() -> int {
+	m := make(map[f64]int)
+	defer delete(m)
+	m[0.0] = 1
+	if m[-0.0] != 1 { return 1 }
+	m[-0.0] = 2
+	if len(m) != 1 { return 2 }
+	if m[0.0] != 2 { return 3 }
+	s := make(map[#simd[2]f64]int)
+	defer delete(s)
+	pos := #simd[2]f64{0, 1}
+	neg := #simd[2]f64{-0.0, 1}
+	s[pos] = 1
+	if s[neg] != 1 { return 4 }
+	mm := make(map[matrix[2,2]f32]int)
+	defer delete(mm)
+	mm[matrix[2,2]f32{1, 0, 0, 1}] = 5
+	if mm[matrix[2,2]f32{1, 0, 0, 1}] != 5 { return 5 }
+	return 42
+}'
+
 # A map index or membership test with an aggregate key: the key type guides
 # untyped literals, and a matrix key is a map key, not a matrix operand.
 build_and_run matrix_map_keys 42 'package main
