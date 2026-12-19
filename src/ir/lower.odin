@@ -2454,15 +2454,18 @@ lower_copy_bytes :: proc(l: ^Lowerer, dst, src, size: Value_ID) {
 	cond_br(&l.b, cond, loop_bb, done_bb)
 	switch_block(&l.b, loop_bb)
 	l.terminated = false
-	next_v: Value_ID
-	i := phi(&l.b, types.INT, []Value_ID{zero, next_v}, []Block_ID{head, loop_bb})
-	next_v = add(&l.b, types.INT, i, one)
+	i := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{head, loop_bb})
+	next_v := add(&l.b, types.INT, i, one)
 	src_p := add(&l.b, types.RAWPTR, src, i)
 	dst_p := add(&l.b, types.RAWPTR, dst, i)
 	byte := load(&l.b, src_p, types.U8)
 	store(&l.b, dst_p, byte)
 	still := icmp(&l.b, .Lt, types.BOOL, next_v, size)
 	cond_br(&l.b, still, loop_bb, done_bb)
+	// The phi's back-edge incoming is only known after the body: patch it.
+	i_inst := &l.fn.insts[int(l.fn.values[int(i)].inst)]
+	l.fn.operands[int(i_inst.args_start) + 1] = next_v
+	l.fn.phi_preds[int(i_inst.preds_start) + 1] = loop_bb
 	switch_block(&l.b, done_bb)
 	l.terminated = false
 }
@@ -2544,11 +2547,13 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	cond_br(&l.b, enough, alloc_bb, loop_bb)
 	switch_block(&l.b, loop_bb)
 	l.terminated = false
-	next_cap: Value_ID
-	cap_phi := phi(&l.b, types.INT, []Value_ID{base_cap, next_cap}, []Block_ID{grow_bb, loop_bb})
-	next_cap = binary(&l.b, .Mul, types.INT, cap_phi, const_int(&l.b, types.INT, 2))
+	cap_phi := phi(&l.b, types.INT, []Value_ID{base_cap, base_cap}, []Block_ID{grow_bb, loop_bb})
+	next_cap := binary(&l.b, .Mul, types.INT, cap_phi, const_int(&l.b, types.INT, 2))
 	still_short := icmp(&l.b, .Lt, types.BOOL, cap_phi, needed)
 	cond_br(&l.b, still_short, loop_bb, alloc_bb)
+	cap_inst := &l.fn.insts[int(l.fn.values[int(cap_phi)].inst)]
+	l.fn.operands[int(cap_inst.args_start) + 1] = next_cap
+	l.fn.phi_preds[int(cap_inst.preds_start) + 1] = loop_bb
 	switch_block(&l.b, alloc_bb)
 	l.terminated = false
 	newcap := phi(&l.b, types.INT, []Value_ID{base_cap, cap_phi}, []Block_ID{grow_bb, loop_bb})
