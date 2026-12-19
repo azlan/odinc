@@ -981,7 +981,7 @@ _e2e_ssa_vec_and_direct() {
 		return
 	fi
 	local want_proc
-	for want_proc in dq_round shift_checks; do
+	for want_proc in dq_round shift_checks shuffle_checks; do
 		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
 			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
 			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
@@ -5732,6 +5732,25 @@ bump :: proc(v: simd.u32x4) -> simd.u32x4 {
 	return simd.add(v, simd.u32x4{1, 2, 3, 4})
 }
 
+// General shuffles: multi-source (2 x u64 lanes) and sub-dword (byte lanes).
+unpack_lo :: proc(a, b: simd.u64x2) -> simd.u64x2 {
+	return simd.shuffle(a, b, 0, 2)
+}
+
+byte_alignr :: proc(a, b: simd.u8x16) -> simd.u8x16 {
+	return simd.shuffle(a, b, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+}
+
+// Scalar splat shift counts.
+shl_scalar :: proc(a: simd.u32x4, n: u32) -> simd.u32x4 {
+	return simd.shl(a, n)
+}
+
+// Float lanes use the packed float forms.
+fscale :: proc(a, b: simd.f32x4) -> simd.f32x4 {
+	return simd.add(simd.mul(a, b), b)
+}
+
 // Parallel-move cycle of vector values (the allocator scratch must hold 16 bytes).
 swap_vec :: proc(a, b: simd.u32x4, c: bool) -> (simd.u32x4, simd.u32x4) {
 	a, b := a, b
@@ -5752,8 +5771,6 @@ vec :: proc(v: [4]u32) -> simd.u32x4 {
 	return transmute(simd.u32x4)v
 }
 
-// Scalar references with the direct emitter lane semantics: a lane is
-// widened to 64 bits, shifted by count modulo 64, then truncated.
 eq4 :: proc(a, b: [4]u32) -> bool {
 	for i in 0 ..< 4 {
 		if a[i] != b[i] {
@@ -5763,6 +5780,8 @@ eq4 :: proc(a, b: [4]u32) -> bool {
 	return true
 }
 
+// Scalar references with the direct emitter lane semantics: a lane is
+// widened to 64 bits, shifted by count modulo 64, then truncated.
 ref_add :: proc(x, y: [4]u32) -> [4]u32 {
 	out: [4]u32
 	for i in 0 ..< 4 {
@@ -5836,12 +5855,12 @@ main :: proc() -> int {
 	if !eq4(lanes(d), rd) { return 4 }
 	want := ref_add(in0, [4]u32{1, 2, 3, 4})
 	if !eq4(lanes(bump(vec(in0))), want) { return 5 }
-
 	sa, sb := swap_vec(vec(in0), vec(in1), true)
 	if !eq4(lanes(sa), in1) || !eq4(lanes(sb), in0) { return 10 }
 	ua, ub := swap_vec(vec(in0), vec(in1), false)
 	if !eq4(lanes(ua), in0) || !eq4(lanes(ub), in1) { return 11 }
 	if rc := shift_checks(); rc != 0 { return rc }
+	if rc := shuffle_checks(); rc != 0 { return rc }
 	return 0
 }
 
@@ -5856,6 +5875,26 @@ shift_checks :: proc() -> int {
 	if !eq4(lanes(transmute(simd.u32x4)simd.shr(transmute(simd.i32x4)vec(x), transmute(simd.i32x4)vec(c2))), ref_sar(x, c2)) { return 8 }
 	c3 := [4]u32{16, 16, 16, 16}
 	if !eq4(lanes(simd.shl(vec(x), vec(c3))), ref_shl(x, c3)) { return 9 }
+	return 0
+}
+
+shuffle_checks :: proc() -> int {
+	q1 := [2]u64{0x1111111111111111, 0x2222222222222222}
+	q2 := [2]u64{0x3333333333333333, 0x4444444444444444}
+	uq := lanes(transmute(simd.u32x4)unpack_lo(transmute(simd.u64x2)q1, transmute(simd.u64x2)q2))
+	if !eq4(uq, [4]u32{0x11111111, 0x11111111, 0x33333333, 0x33333333}) { return 1 }
+	b1 := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	b2 := [16]u8{100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115}
+	ab := lanes(transmute(simd.u32x4)byte_alignr(transmute(simd.u8x16)b1, transmute(simd.u8x16)b2))
+	if !eq4(ab, [4]u32{0x06050403, 0x0a090807, 0x0e0d0c0b, 0x6665640f}) { return 2 }
+	u := [4]u32{0x11111111, 0x82222222, 0x33333333, 0x84444444}
+	if !eq4(lanes(shl_scalar(vec(u), 16)), ref_shl(u, [4]u32{16, 16, 16, 16})) { return 3 }
+	fa := [4]f32{1.5, -2.25, 3.0, 4.5}
+	fb := [4]f32{0.5, 2.0, -1.5, 2.0}
+	fs := transmute([4]f32)fscale(transmute(simd.f32x4)fa, transmute(simd.f32x4)fb)
+	for i in 0 ..< 4 {
+		if fs[i] != fa[i] * fb[i] + fb[i] { return 4 }
+	}
 	return 0
 }'
 

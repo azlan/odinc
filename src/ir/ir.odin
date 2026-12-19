@@ -109,7 +109,8 @@ Inst_Kind :: enum u8 {
 	Pair_Hi,
 
 	// 16-byte SIMD (Vec128 values).
-	Vec_Shuffle, // op = imm8 lane selector within one source (pshufd form)
+	Vec_Shuffle, // op = imm8 lane selector within one source (pshufd form);
+	             // bytes != nil: general lane shuffle (size = lane bytes)
 
 	// Calls.
 	Call,
@@ -500,6 +501,22 @@ pair_hi :: proc(b: ^Builder, type: types.ID, x: Value_ID) -> Value_ID {
 vec_shuffle :: proc(b: ^Builder, type: types.ID, x: Value_ID, imm: u8) -> Value_ID {
 	start, n := push_operands(b, []Value_ID{x})
 	return append_inst(b, Inst{kind = .Vec_Shuffle, type = type, op = imm, args_start = start, args_len = n})
+}
+
+// vec_shuffle_general builds a lane-granular shuffle over 16-byte sources:
+// lane_src[j] is the lane of the concatenated sources that output lane j takes
+// (sources in argument order), lane_bytes the lane size. The indices are
+// borrowed and must outlive the Function.
+vec_shuffle_general :: proc(b: ^Builder, type: types.ID, sources: []Value_ID, lane_src: []u8, lane_bytes: int) -> Value_ID {
+	start, n := push_operands(b, sources)
+	return append_inst(b, Inst{
+		kind = .Vec_Shuffle,
+		type = type,
+		size = i64(lane_bytes),
+		bytes = lane_src,
+		args_start = start,
+		args_len = n,
+	})
 }
 
 fcmp :: proc(b: ^Builder, pred: Cmp_Pred, x, y: Value_ID) -> Value_ID {

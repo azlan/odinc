@@ -67,8 +67,10 @@ M_Op :: enum u8 {
 
 	// 16-byte SIMD ALU (Vec128 values: one XMM register each). The packed
 	// opcode is derived from `type` (the SIMD type) at encode time.
-	Vec_Add,     // dst = a + b, packed lane add (padd*)
-	Vec_Sub,     // dst = a - b, packed lane subtract (psub*)
+	Vec_Add,     // dst = a + b, packed lane add (padd*/addps/addpd)
+	Vec_Sub,     // dst = a - b, packed lane subtract (psub*/subps/subpd)
+	Vec_Mul,     // dst = a * b, packed lane multiply (mulps/mulpd)
+	Vec_Div,     // dst = a / b, packed lane divide (divps/divpd)
 	Vec_And,     // dst = a & b (pand)
 	Vec_Or,      // dst = a | b (por)
 	Vec_Xor,     // dst = a ^ b (pxor)
@@ -249,6 +251,8 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .FNeg: return "fneg"
 	case .Vec_Add: return "vec_add"
 	case .Vec_Sub: return "vec_sub"
+	case .Vec_Mul: return "vec_mul"
+	case .Vec_Div: return "vec_div"
 	case .Vec_And: return "vec_and"
 	case .Vec_Or: return "vec_or"
 	case .Vec_Xor: return "vec_xor"

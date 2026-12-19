@@ -352,6 +352,8 @@ sel_vec_of :: proc(op: M_Op) -> M_Op {
 	#partial switch op {
 	case .Add: return .Vec_Add
 	case .Sub: return .Vec_Sub
+	case .IMul: return .Vec_Mul
+	case .Div: return .Vec_Div
 	case .And: return .Vec_And
 	case .Or:  return .Vec_Or
 	case .Xor: return .Vec_Xor
@@ -387,20 +389,51 @@ sel_vec_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 		sel_fail(s, "unsupported vector operation")
 		return
 	}
-	if !sel_is_vec(s, args[0]) || !sel_is_vec(s, args[1]) {
-		// A scalar operand (a shift count, a lane splat) has no Vec128
-		// encoding yet: fall back to the direct emitter for the procedure.
+	if !sel_is_vec(s, args[0]) {
+		// A scalar first operand has no Vec128 encoding: fall back to the
+		// direct emitter for the procedure.
 		sel_fail(s, "scalar operand to a vector operation")
 		return
 	}
+	scalar_count := false
+	if !sel_is_vec(s, args[1]) {
+		// Shift counts may be a scalar (simd.shl(v, 16)): the encoder
+		// broadcasts it. Anything else stays unsupported.
+		is_shift := vop == .Vec_Shl || vop == .Vec_Shr || vop == .Vec_Shr_A
+		if !is_shift || ir.value_class(s.tt, s.fn.values[int(args[1])].type) != .Int {
+			sel_fail(s, "scalar operand to a vector operation")
+			return
+		}
+		scalar_count = true
+	}
 	ek := sel_vec_elem_kind(s, inst.type)
-	if !is_int_scalar_kind(ek) {
+	is_float := ek == .F32 || ek == .F64
+	if !is_int_scalar_kind(ek) && !is_float {
 		sel_fail(s, "unsupported vector element type")
 		return
 	}
+	if is_float {
+		// Float lanes: add/sub/mul/div use the packed float forms; bitwise
+		// ops are lane-agnostic. Shifts are integer-only.
+		#partial switch vop {
+		case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor:
+		case:
+			sel_fail(s, "unsupported float vector operation")
+			return
+		}
+	} else {
+		// Integer lanes: no packed integer multiply/divide in SSE2.
+		#partial switch vop {
+		case .Vec_Mul, .Vec_Div:
+			sel_fail(s, "unsupported integer vector operation")
+			return
+		}
+	}
 	esize := types.size_of(s.tt, sel_vec_lane(s, inst.type))
 	if vop == .Vec_Shl || vop == .Vec_Shr || vop == .Vec_Shr_A {
-		if esize != 2 && esize != 4 && esize != 8 {
+		// Every integer lane width has a scalar fallback; the packed form
+		// exists for 2/4/8-byte lanes.
+		if esize != 1 && esize != 2 && esize != 4 && esize != 8 {
 			sel_fail(s, "unsupported vector shift width")
 			return
 		}
@@ -411,7 +444,66 @@ sel_vec_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 	if s.failed {
 		return
 	}
-	m_emit(s.mir, M_Instr{op = vop, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b)})
+	m_emit(s.mir, M_Instr{op = vop, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b), op2 = u8(1) if scalar_count else u8(0)})
+}
+
+// sel_vec_lane_int_type returns the unsigned integer type used to copy one
+// shuffle lane byte-exactly.
+@(private)
+sel_vec_lane_int_type :: proc(esize: int) -> types.ID {
+	switch esize {
+	case 1: return types.U8
+	case 2: return types.U16
+	case 4: return types.U32
+	case 8: return types.U64
+	}
+	return types.INVALID
+}
+
+// sel_vec_shuffle_general expands a lane-granular vector shuffle through two
+// memory temps: the sources are stored side by side and every output lane is
+// copied from its source lane. Every MIR op used here already exists - the
+// shuffle is a compile-time unrolled copy.
+@(private)
+sel_vec_shuffle_general :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	esize := int(inst.size)
+	lane_t := sel_vec_lane_int_type(esize)
+	if lane_t == types.INVALID || !sel_is_vec(s, inst.result) {
+		sel_fail(s, "unsupported general shuffle")
+		return
+	}
+	src_tmp := m_new_vreg(s.mir, .Int, types.RAWPTR)
+	m_emit(s.mir, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(src_tmp), size = i64(16 * len(args)), align = 16})
+	for a, i in args {
+		if !sel_is_vec(s, a) {
+			sel_fail(s, "general shuffle of a non-vector operand")
+			return
+		}
+		av := sel_vreg(s, a)
+		if s.failed {
+			return
+		}
+		addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(src_tmp), imm = i64(16 * i)})
+		m_emit(s.mir, M_Instr{op = .Store, type = s.fn.values[int(a)].type, a = m_vreg(addr), b = m_vreg(av)})
+	}
+	out_tmp := m_new_vreg(s.mir, .Int, types.RAWPTR)
+	m_emit(s.mir, M_Instr{op = .Alloca, type = types.RAWPTR, dst = m_vreg(out_tmp), size = 16, align = 16})
+	for src_lane, lane in inst.bytes {
+		src_addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(src_addr), a = m_vreg(src_tmp), imm = i64(int(src_lane) * esize)})
+		lane_v := m_new_vreg(s.mir, .Int, lane_t)
+		m_emit(s.mir, M_Instr{op = .Load, type = lane_t, dst = m_vreg(lane_v), a = m_vreg(src_addr)})
+		dst_addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		m_emit(s.mir, M_Instr{op = .Lea, type = types.RAWPTR, dst = m_vreg(dst_addr), a = m_vreg(out_tmp), imm = i64(lane * esize)})
+		m_emit(s.mir, M_Instr{op = .Store, type = lane_t, a = m_vreg(dst_addr), b = m_vreg(lane_v)})
+	}
+	dst := sel_vreg(s, inst.result)
+	if s.failed {
+		return
+	}
+	m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(dst), a = m_vreg(out_tmp)})
 }
 
 @(private)
@@ -773,6 +865,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg_word(x, word)})
 
 	case .Vec_Shuffle:
+		if inst.bytes != nil {
+			sel_vec_shuffle_general(s, inst)
+			return
+		}
 		if !sel_is_vec(s, inst.result) || !sel_is_vec(s, args[0]) {
 			sel_fail(s, "vec_shuffle of a non-vector value")
 			return

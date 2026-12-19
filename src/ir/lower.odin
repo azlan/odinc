@@ -1,5 +1,6 @@
 package ir
 
+import "../arena"
 import "../checked"
 import "../types"
 import "core:fmt"
@@ -1989,6 +1990,61 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// Signedness/kind come from the operands: comparison results are bool.
 		return lower_binary(l, e.binary_op, e.left.type, e.type, x, y)
 
+	case .Simd_Extract:
+		// Dynamic lane read v[i] (or_index 2): materialize the vector into a
+		// temp object and load the lane. The bit-gather forms (or_index 0/1,
+		// one bit per lane) stay with the direct emitter.
+		if e.or_index != 2 {
+			lower_fail(l, "simd bit-gather extract")
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.left.type) != .Vec128 {
+			lower_fail(l, "simd extract of unsupported type")
+			return INVALID_VALUE
+		}
+		x := lower_expr(l, e.left)
+		idx := lower_expr(l, e.right)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		idx_int := convert_value(l, idx, e.right.type, types.INT)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		buf := alloca(&l.b, e.left.type)
+		store(&l.b, buf, x)
+		esize := types.size_of(l.tt, e.type)
+		ptr := elem_ptr(&l.b, buf, idx_int, esize, 0, types.add_pointer(l.tt, e.type))
+		return load(&l.b, ptr, e.type)
+
+	case .Simd_Replace:
+		// Lane write v[i] = x (or_index 2): same temp-object route, then the
+		// whole vector is reloaded.
+		if e.or_index != 2 || len(e.args) < 1 {
+			lower_fail(l, "simd replace of unsupported form")
+			return INVALID_VALUE
+		}
+		if value_class(l.tt, e.left.type) != .Vec128 {
+			lower_fail(l, "simd replace of unsupported type")
+			return INVALID_VALUE
+		}
+		x := lower_expr(l, e.left)
+		idx := lower_expr(l, e.right)
+		val := lower_expr(l, e.args[0])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		idx_int := convert_value(l, idx, e.right.type, types.INT)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		buf := alloca(&l.b, e.left.type)
+		store(&l.b, buf, x)
+		esize := types.size_of(l.tt, types.elem_of(l.tt, resolve_distinct_type(l.tt, e.left.type)))
+		ptr := elem_ptr(&l.b, buf, idx_int, esize, 0, types.add_pointer(l.tt, e.args[0].type))
+		store(&l.b, ptr, val)
+		return load(&l.b, buf, e.type)
+
 	case .Ternary:
 		return lower_ternary(l, e)
 
@@ -2475,10 +2531,11 @@ lower_syscall :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return append_inst(&l.b, Inst{kind = .Syscall, type = ret_type, args_start = start, args_len = u16(len(vals))})
 }
 
-// lower_shuffle lowers a whole-vector 4-lane dword shuffle (Swizzle or
-// 2-source Shuffle) whose lanes all come from one operand to the pshufd form
-// (Vec_Shuffle). Anything else - sub-dword lanes, multi-source lanes, other
-// widths - has no IR form yet and falls back to the direct emitter.
+// lower_shuffle lowers a whole-vector shuffle (Swizzle or 2-source Shuffle).
+// A 4-lane dword shuffle whose lanes all come from one operand becomes the
+// pshufd form (Vec_Shuffle with an imm8); any other lane-granular shuffle
+// becomes the general form (Vec_Shuffle with per-lane source indices), which
+// the SSA backend expands through a pair of memory temps.
 @(private)
 lower_shuffle :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	ty := e.type
@@ -2486,50 +2543,79 @@ lower_shuffle :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		ty = types.elem_of(l.tt, ty)
 	}
 	elem := types.elem_of(l.tt, ty)
-	if types.size_of(l.tt, e.type) != 16 || types.size_of(l.tt, elem) != 4 ||
-	   len(e.indices) != 4 || len(e.args) == 0 {
+	esize := types.size_of(l.tt, elem)
+	if types.size_of(l.tt, e.type) != 16 || esize <= 0 || esize > 8 || 16 % esize != 0 ||
+	   len(e.indices) != 16 / esize || len(e.args) == 0 {
 		lower_fail(l, "unsupported shuffle")
 		return INVALID_VALUE
 	}
-	src_ty := e.args[0].type
-	for types.is_distinct(l.tt, src_ty) {
-		src_ty = types.elem_of(l.tt, src_ty)
-	}
-	lanes_a := types.info_of(l.tt, src_ty).array_len
-	if lanes_a != 4 {
-		lower_fail(l, "unsupported shuffle source")
-		return INVALID_VALUE
-	}
-	src_op := -1
-	imm := u8(0)
-	for idx, lane in e.indices {
-		oi := 0
-		src_lane := idx
-		if e.kind == .Shuffle && idx >= lanes_a {
-			oi = 1
-			src_lane = idx - lanes_a
-		}
-		if src_op < 0 {
-			src_op = oi
-		} else if oi != src_op {
-			lower_fail(l, "multi-source shuffle")
+	for a in e.args {
+		if value_class(l.tt, a.type) != .Vec128 {
+			lower_fail(l, "shuffle of a non-vector operand")
 			return INVALID_VALUE
 		}
-		if src_lane < 0 || src_lane >= 4 {
+		aty := a.type
+		for types.is_distinct(l.tt, aty) {
+			aty = types.elem_of(l.tt, aty)
+		}
+		if types.size_of(l.tt, types.elem_of(l.tt, aty)) != esize {
+			lower_fail(l, "shuffle between different lane sizes")
+			return INVALID_VALUE
+		}
+	}
+	lanes_a := 16 / esize
+	// pshufd form: 4 dword lanes, all from one operand.
+	if esize == 4 {
+		src_op := -1
+		imm := u8(0)
+		uniform := true
+		for idx, lane in e.indices {
+			oi := 0
+			src_lane := idx
+			if e.kind == .Shuffle && idx >= lanes_a {
+				oi = 1
+				src_lane = idx - lanes_a
+			}
+			if src_op < 0 {
+				src_op = oi
+			} else if oi != src_op {
+				uniform = false
+				break
+			}
+			if src_lane < 0 || src_lane >= 4 {
+				uniform = false
+				break
+			}
+			imm |= u8(src_lane) << (2 * u8(lane))
+		}
+		if uniform && src_op >= 0 && src_op < len(e.args) {
+			x := lower_expr(l, e.args[src_op])
+			if l.failed {
+				return INVALID_VALUE
+			}
+			return vec_shuffle(&l.b, e.type, x, imm)
+		}
+	}
+	// General form: one source index per output lane over the concatenated
+	// sources.
+	max_lane := (16 / esize) * len(e.args)
+	lane_src := make([]u8, len(e.indices), arena.allocator(&l.fn.arena))
+	for idx, lane in e.indices {
+		if idx < 0 || idx >= max_lane {
 			lower_fail(l, "shuffle lane out of range")
 			return INVALID_VALUE
 		}
-		imm |= u8(src_lane) << (2 * u8(lane))
+		lane_src[lane] = u8(idx)
 	}
-	if src_op < 0 || src_op >= len(e.args) {
-		lower_fail(l, "shuffle operand out of range")
-		return INVALID_VALUE
+	sources := make([]Value_ID, len(e.args))
+	defer delete(sources)
+	for a, i in e.args {
+		sources[i] = lower_expr(l, a)
+		if l.failed {
+			return INVALID_VALUE
+		}
 	}
-	x := lower_expr(l, e.args[src_op])
-	if l.failed {
-		return INVALID_VALUE
-	}
-	return vec_shuffle(&l.b, e.type, x, imm)
+	return vec_shuffle_general(&l.b, e.type, sources, lane_src, esize)
 }
 
 // lower_literal lowers a struct/array literal: a zeroed padded alloca with

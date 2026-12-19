@@ -297,6 +297,16 @@ enc_vec_elem_size :: proc(s: ^M_Encoder, t: types.ID) -> int {
 	return types.size_of(s.tt, types.elem_of(s.tt, ty))
 }
 
+// enc_vec_lane_kind returns the lane kind of a SIMD type (through distincts).
+@(private)
+enc_vec_lane_kind :: proc(s: ^M_Encoder, t: types.ID) -> types.Kind {
+	ty := t
+	for types.is_distinct(s.tt, ty) {
+		ty = types.elem_of(s.tt, ty)
+	}
+	return types.kind_of(s.tt, types.elem_of(s.tt, ty))
+}
+
 // enc_vec_mov encodes a 16-byte move (the .Mov op with a Vec128 type).
 @(private)
 enc_vec_mov :: proc(s: ^M_Encoder, inst: ^M_Instr) {
@@ -322,26 +332,45 @@ enc_vec_alu :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		acc = Xmm(u8(inst.dst.id))
 	}
 	// Load the second source first: it may live in the accumulator's register.
-	enc_load_vec(s, inst.b, .XMM1)
+	// A scalar shift count is a GP word, loaded by the shift encoder itself.
+	is_shift := inst.op == .Vec_Shl || inst.op == .Vec_Shr || inst.op == .Vec_Shr_A
+	if !(is_shift && inst.op2 == 1) {
+		enc_load_vec(s, inst.b, .XMM1)
+	}
 	enc_load_vec(s, inst.a, acc)
 	esize := enc_vec_elem_size(s, inst.type)
+	lane := enc_vec_lane_kind(s, inst.type)
+	is_f32 := lane == .F32
+	is_float := is_f32 || lane == .F64
 	#partial switch inst.op {
 	case .Vec_Add:
-		switch esize {
-		case 1: paddb_xmm_xmm(e, acc, .XMM1)
-		case 2: paddw_xmm_xmm(e, acc, .XMM1)
-		case 4: paddd_xmm_xmm(e, acc, .XMM1)
-		case 8: paddq_xmm_xmm(e, acc, .XMM1)
-		case:   panic("ssa: unsupported vector add width")
+		if is_float {
+			if is_f32 { addps_xmm_xmm(e, acc, .XMM1) } else { addpd_xmm_xmm(e, acc, .XMM1) }
+		} else {
+			switch esize {
+			case 1: paddb_xmm_xmm(e, acc, .XMM1)
+			case 2: paddw_xmm_xmm(e, acc, .XMM1)
+			case 4: paddd_xmm_xmm(e, acc, .XMM1)
+			case 8: paddq_xmm_xmm(e, acc, .XMM1)
+			case:   panic("ssa: unsupported vector add width")
+			}
 		}
 	case .Vec_Sub:
-		switch esize {
-		case 1: psubb_xmm_xmm(e, acc, .XMM1)
-		case 2: psubw_xmm_xmm(e, acc, .XMM1)
-		case 4: psubd_xmm_xmm(e, acc, .XMM1)
-		case 8: psubq_xmm_xmm(e, acc, .XMM1)
-		case:   panic("ssa: unsupported vector sub width")
+		if is_float {
+			if is_f32 { subps_xmm_xmm(e, acc, .XMM1) } else { subpd_xmm_xmm(e, acc, .XMM1) }
+		} else {
+			switch esize {
+			case 1: psubb_xmm_xmm(e, acc, .XMM1)
+			case 2: psubw_xmm_xmm(e, acc, .XMM1)
+			case 4: psubd_xmm_xmm(e, acc, .XMM1)
+			case 8: psubq_xmm_xmm(e, acc, .XMM1)
+			case:   panic("ssa: unsupported vector sub width")
+			}
 		}
+	case .Vec_Mul:
+		if is_f32 { mulps_xmm_xmm(e, acc, .XMM1) } else if lane == .F64 { mulpd_xmm_xmm(e, acc, .XMM1) } else { panic("ssa: integer vector multiply") }
+	case .Vec_Div:
+		if is_f32 { divps_xmm_xmm(e, acc, .XMM1) } else if lane == .F64 { divpd_xmm_xmm(e, acc, .XMM1) } else { panic("ssa: integer vector divide") }
 	case .Vec_And: pand_xmm_xmm(e, acc, .XMM1)
 	case .Vec_Or:  por_xmm_xmm(e, acc, .XMM1)
 	case .Vec_Xor: pxor_xmm_xmm(e, acc, .XMM1)
@@ -365,19 +394,31 @@ enc_vec_alu :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 @(private)
 enc_vec_shift :: proc(s: ^M_Encoder, inst: ^M_Instr, acc: Xmm, esize: int) {
 	e := &s.m.e
+	scalar_count := inst.op2 == 1
+	if scalar_count {
+		// simd.shl(v, n): broadcast the scalar count into every lane so the
+		// packed path and the scalar fallback both see a uniform vector.
+		enc_load_gp(s, inst.b, .RAX)
+		movd_xmm_r32(e, .XMM1, .RAX)
+		pshufd_xmm_xmm_imm(e, .XMM1, .XMM1, 0)
+	}
 	use_packed := esize == 4
 	done := enc_new_label(s)
 	if use_packed {
 		slow := enc_new_label(s)
-		// if (count != broadcast(count[0])) goto slow
-		pshufd_xmm_xmm_imm(e, .XMM2, .XMM1, 0)
-		pcmpeqd_xmm_xmm(e, .XMM2, .XMM1)
-		pmovmskb_r32_xmm(e, .RAX, .XMM2)
-		cmp_r64_imm32(e, .RAX, 0xffff)
-		enc_jcc(s, .NE, slow)
-		// if (count[0] > 31) goto slow
-		movd_r32_xmm(e, .RAX, .XMM1)
-		cmp_r64_imm32(e, .RAX, 31)
+		if scalar_count {
+			cmp_r64_imm32(e, .RAX, 31)
+		} else {
+			// if (count != broadcast(count[0])) goto slow
+			pshufd_xmm_xmm_imm(e, .XMM2, .XMM1, 0)
+			pcmpeqd_xmm_xmm(e, .XMM2, .XMM1)
+			pmovmskb_r32_xmm(e, .RAX, .XMM2)
+			cmp_r64_imm32(e, .RAX, 0xffff)
+			enc_jcc(s, .NE, slow)
+			// if (count[0] > 31) goto slow
+			movd_r32_xmm(e, .RAX, .XMM1)
+			cmp_r64_imm32(e, .RAX, 31)
+		}
 		enc_jcc(s, .A, slow)
 		// Reduce the broadcast count to one dword and shift every lane.
 		movd_xmm_r32(e, .XMM1, .RAX)
@@ -552,7 +593,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		} else {
 			xmm = mxmm(.XMM0, .XMM1)
 		}
-	case .Vec_Add, .Vec_Sub, .Vec_And, .Vec_Or, .Vec_Xor:
+	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor:
 		// Accumulates in the destination when it is an XMM register, else in
 		// XMM0; the second source is read into XMM1.
 		if inst.dst.kind == .XMM {
@@ -1014,7 +1055,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 
-	case .Vec_Add, .Vec_Sub, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A:
+	case .Vec_Add, .Vec_Sub, .Vec_Mul, .Vec_Div, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A:
 		enc_vec_alu(s, inst)
 
 	case .Vec_Shuffle:

@@ -120,9 +120,12 @@ Covered operations (one-word `Int` and `Float` value classes):
   comparison of map/dynamic-array headers (their data word);
 - 16-byte SIMD (`#simd[N]T` whose size is 16) as the `Vec128` value class:
   one whole XMM register per value, `movups` moves to and from memory,
-  packed lane add/sub/and/or/xor, lane shifts by a vector count (the
-  uniform-count packed form with the direct emitter's scalar fallback),
-  `pshufd` shuffles, vector literals, lane indexing, SIMD transmutes, and
+  packed lane add/sub/and/or/xor (integer `padd*`/`psub*`/`pand`/`por`/`pxor`
+  or float `addps`/`addpd`/`subps`/`subpd`/`mulps`/`mulpd`/`divps`/`divpd`),
+  lane shifts by a vector count or a scalar (the uniform-count packed form
+  with the direct emitter's scalar fallback), `pshufd` shuffles and general
+  lane-granular shuffles (multi-source, sub-dword) through memory temps,
+  vector literals, lane indexing/extract/replace, SIMD transmutes, and
   SSE + SSEUP parameters/results as one whole XMM register.
 
 Everything else falls back per procedure to the direct emitter. The fallback
@@ -624,10 +627,14 @@ with 16-byte spill slots. The `_dq_round_simd128` kind set:
 | kind | checked shape | lowering (`src/ir`) | MIR (`src/backend/x64`) |
 |---|---|---|---|
 | aggregate local init/copy | `v0, v1, v2, v3 := v0, v1, v2, v3` | `Load`/`Store` of a Vec128 alloca | `Load`/`Store`/`Mov` -> `movups` |
-| vector add | `simd.add(v0, v1)` | `.Add` | `Vec_Add` -> `paddd` |
+| vector add | `simd.add(v0, v1)` | `.Add` | `Vec_Add` -> `paddd` / `addps` / `addpd` |
 | vector xor | `simd.bit_xor(v3, v0)` | `.Xor` | `Vec_Xor` -> `pxor` |
 | vector shift by a vector | `simd.shl/shr(v, _ROT_16)` | `.Shl`/`.Shr` (`.Sar` for signed lanes) | `Vec_Shl`/`Vec_Shr`/`Vec_Shr_A` -> `pslld`/`psrld`/`psrad`, with the uniform-count fast path and the direct emitter's scalar fallback |
+| vector shift by a scalar | `simd.shl(v, 16)` | `.Shl` (count is an Int) | same, `op2 = 1`: the count is broadcast first |
 | swizzle/shuffle | `simd.shuffle(v1, v1, 1, 2, 3, 0)` | `Vec_Shuffle` (pshufd form) | `Vec_Shuffle` -> `pshufd` |
+| general shuffle | `_mm_alignr_epi8`, `_mm_unpacklo_epi64`, ... | `Vec_Shuffle` (lane table) | memory temps + lane copies |
+| float vector arithmetic | `simd.add/mul/div` on `f32x4`/`f64x2` | `.Add`/`.Mul`/`.Quo` | `Vec_Add/Sub/Mul/Div` -> `addps`/`addpd`/... |
+| lane extract/replace | `v[i]`, `simd.extract/replace` | temp object + `Elem_Ptr` | `Alloca`/`Store`/`Elem_Ptr`/`Load` |
 | multi-return | `return v0, v1, v2, v3` | stores into the hidden result buffer | `Store` -> `movups` |
 
 Also covered on the way: vector literals, SIMD indexing (`v[i]`), SIMD
@@ -663,6 +670,28 @@ d1 -> d2 -> d3 with d2 == d3 byte-identical, and gen2 passes the `src/ir`
 corpus 32/32 and the x64 backend tests 63/63. The SSA self-host chain still
 crashes in `apply_parser_arg` (pre-existing: the base compiler's g1 crashes
 identically at main 6a285e2).
+
+**Follow-up: general shuffles, scalar counts, float lanes.** After the slice
+was merged, the remaining Vec128 gaps were filled one kind at a time and
+measured against the merged crypto program (baseline at that main: 1037
+emitted / 654 fell back):
+
+| kind | merged crypto coverage | deterministic bench |
+|---|---|---|
+| general (multi-source, sub-dword) shuffle | +6 (1043/648) | 12,428,469,155 -> 12,428,467,417 |
+| byte-lane shift widths | 0 (the two affected procedures are inlined away) | unchanged |
+| scalar shift count (`simd.shl(v, n)`) | 0 (not used by the program) | unchanged |
+| float vector add/sub/mul/div | 0 (not used by the program) | unchanged |
+| lane extract/replace | 0 (`_mm_extract_epi32` is inlined away) | unchanged |
+
+The general shuffle is the only kind that flips procedures in the crypto
+program; it expands to memory temps and per-lane copies using MIR ops that
+already existed. The others are validated by `tests/e2e.sh`'s `vec128_ssa`
+case (each against a scalar reference under both backends) and by direct
+differential probes. Vector compares/reductions/permutes and vectors wider
+than 16 bytes remain: the former would flip `bytes.index_byte` and
+`last_index_byte` and needs `Vec_Cmp`/`Vec_Select`/`Vec_Reduce`; the latter is
+blocked on procedures that also need foreign VAES intrinsics.
 
 ### M8.55 evidence
 
