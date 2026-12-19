@@ -35368,6 +35368,12 @@ types.add_alias(&program.types, cd.name, tid)
 		// constant value (if any), so the pass below does not redo them.
 		if len(iface_globals) > 0 {
 			for name_ig, g_ig in iface_globals {
+				// Only for packages actually served from their interface: a
+				// parsed package's AST is the source of truth, and its
+				// declarations are checked from source below.
+				if !iface_package_skipped(interfaces, name_ig) {
+					continue
+				}
 				if g_ig.has_const_value {
 					const_env.global_consts[name_ig] = const_value_from_interface(&const_env, g_ig.const_value)
 				}
@@ -35381,7 +35387,7 @@ types.add_alias(&program.types, cd.name, tid)
 				if _, exists_g := const_env.global_consts[gd.name]; exists_g {
 					continue
 				}
-				if _, from_iface := iface_globals[gd.name]; from_iface {
+				if _, from_iface := iface_globals[gd.name]; from_iface && iface_package_skipped(interfaces, gd.name) {
 					// The interface already carries this global's final
 					// value (or none): re-evaluating could only repeat it.
 					continue
@@ -36052,7 +36058,7 @@ types.add_alias(&program.types, cd.name, tid)
 	from_interface := make([]bool, len(file.globals))
 	defer delete(from_interface)
 	for &gd, gd_i in file.globals {
-		if rec_g, ok_g := iface_globals[gd.name]; ok_g {
+		if rec_g, ok_g := iface_globals[gd.name]; ok_g && iface_package_skipped(interfaces, gd.name) {
 			// Global from the package interface: type and constant payload
 			// are replayed, the initializer is not re-evaluated.
 			g_gi := checked.Global{
@@ -37381,7 +37387,11 @@ types.add_alias(&program.types, cd.name, tid)
 				continue
 			}
 			ci_cu := find_const(&const_env, e_cu.decl.name)
-			if ci_cu >= 0 && const_env.entries[ci_cu].state != .Resolved {
+			// No active entry means every declaration of the name sits in an
+			// inactive `when` branch: nothing was checked, so there is no
+			// value to carry (a real use in an interface-only process fails
+			// and retries from source, like any other payload miss).
+			if ci_cu < 0 || const_env.entries[ci_cu].state != .Resolved {
 				const_unresolved[e_cu.decl.name] = true
 			}
 		}
