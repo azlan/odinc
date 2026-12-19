@@ -2164,6 +2164,45 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		return x
 
+	case .Pop:
+		left_ty := e.left.type
+		left_kind := types.kind_of(l.tt, left_ty)
+		if left_kind != .Slice && left_kind != .Dynamic {
+			lower_failf(l, "pop of unsupported type: %s", left_kind)
+			return INVALID_VALUE
+		}
+		if left_kind == .Dynamic && types.info_of(l.tt, left_ty).is_fixed_cap {
+			lower_fail(l, "pop of fixed-capacity dynamic array")
+			return INVALID_VALUE
+		}
+		elem_type := types.elem_of(l.tt, left_ty)
+		elem_size := types.size_of(l.tt, elem_type)
+		if elem_size < 1 {
+			elem_size = 1
+		}
+		base := e.left
+		if base.kind == .Address_Of && base.left != nil {
+			base = base.left
+		}
+		addr := lower_addr(l, base)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		// Header {data, len[, cap]}: take len-1, store it back, then load the
+		// element at data + (len-1)*elem_size (the direct emitter's layout).
+		len_ptr := field_ptr(&l.b, addr, 8, types.add_pointer(l.tt, types.INT))
+		ln := load(&l.b, len_ptr, types.INT)
+		idx := sub(&l.b, types.INT, ln, const_int(&l.b, types.INT, 1))
+		store(&l.b, len_ptr, idx)
+		ptr_ty := types.add_pointer(l.tt, elem_type)
+		data_ptr := field_ptr(&l.b, addr, 0, types.add_pointer(l.tt, ptr_ty))
+		data := load(&l.b, data_ptr, ptr_ty)
+		ep := elem_ptr(&l.b, data, idx, elem_size, 0, ptr_ty)
+		if value_class(l.tt, elem_type) == .Mem {
+			return ep
+		}
+		return load(&l.b, ep, elem_type)
+
 	case .Struct_Literal, .Array_Literal:
 		return lower_literal(l, e)
 
