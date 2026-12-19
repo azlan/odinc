@@ -441,7 +441,21 @@ correctness fix lets the splicer take the general case.
 Remaining per-lane SIMD paths (`_dq_ramp`-style multi-source swizzles,
 `gctr_hw`'s 128-bit aggregate traffic around AES-NI intrinsics) were not
 addressed in this round; they need a register-allocation story for XMM
-values rather than more per-op peepholes.
+values rather than more per-op peepholes. See `docs/xmm_registers.md` for
+the survey and design.
+
+One prototype from that direction landed: `emit_copy_bytes` copies 16-byte
+blocks through XMM15 (`movups` load/store) instead of two GPR pairs, which
+halves the cost of every 16-byte aggregate copy around a vector operation.
+
+| | det bench | crypto suite |
+| --- | ---: | ---: |
+| before | 12,807.9 M | |
+| XMM 16-byte copies | **12,662.1 M (-1.14%)** | 1041.9 G (N=2, +-5.2%), 57/57 |
+
+The bench repeats to +-0.00%; the suite is inside its random-input noise.
+Self-host fixed point byte-identical; full e2e 910 passed with only the
+load-flaky bst timing gate failing (282 ms under load).
 
 ## Workstreams, ranked by expected payoff
 
