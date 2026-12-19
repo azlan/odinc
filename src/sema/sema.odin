@@ -30042,7 +30042,10 @@ diag.add(c.diags, e.pos, "'len' is only supported for arrays, strings, slices, a
 			return out
 		}
 		if callee_index < 0 {
-			conv_base := call_cb
+			// The call name may end in a file or instantiation artifact
+			// ("Box$file0"): the declared base name is what a conversion
+			// target is spelled with, never the artifact.
+			conv_base := declared_base_name(e.name)
 			target_type, is_conversion := conversion_target(e.name)
 			if !is_conversion {
 				if tid, tid_ok := type_id_from_name(&c.program.types, e.name); tid_ok && (types.is_integer(&c.program.types, tid) || types.is_float(&c.program.types, tid) || types.kind_of(&c.program.types, tid) == .Bool || types.kind_of(&c.program.types, tid) == .Pointer || types.kind_of(&c.program.types, tid) == .Rawptr || types.kind_of(&c.program.types, tid) == .Simd || types.kind_of(&c.program.types, tid) == .Struct || types.kind_of(&c.program.types, tid) == .String || types.kind_of(&c.program.types, tid) == .CString || types.kind_of(&c.program.types, tid) == .Slice || types.kind_of(&c.program.types, tid) == .Array || types.kind_of(&c.program.types, tid) == .Bit_Set || types.kind_of(&c.program.types, tid) == .Dynamic || types.kind_of(&c.program.types, tid) == .Map || types.kind_of(&c.program.types, tid) == .Quaternion64 || types.kind_of(&c.program.types, tid) == .Quaternion128 || types.kind_of(&c.program.types, tid) == .Quaternion256 || types.kind_of(&c.program.types, tid) == .Complex64 || types.kind_of(&c.program.types, tid) == .Complex128 || types.kind_of(&c.program.types, tid) == .Matrix) {
