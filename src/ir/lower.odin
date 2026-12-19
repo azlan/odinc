@@ -4461,7 +4461,7 @@ lower_string_eq :: proc(l: ^Lowerer, type_id: types.ID, x, y: Value_ID, want_eq:
 	data_y := pair_lo(&l.b, ptr_ty, y)
 	len_eq := icmp(&l.b, .Eq, types.BOOL, len_x, len_y)
 
-	check_bb := create_block(&l.b)
+	byte_pre_bb := create_block(&l.b)
 	body_bb := create_block(&l.b)
 	true_bb := create_block(&l.b)
 	false_bb := create_block(&l.b)
@@ -4473,11 +4473,50 @@ lower_string_eq :: proc(l: ^Lowerer, type_id: types.ID, x, y: Value_ID, want_eq:
 	one := const_int(&l.b, types.INT, 1)
 	one_b := const_int(&l.b, types.BOOL, 1)
 	zero_b := const_int(&l.b, types.BOOL, 0)
-	cond_br(&l.b, len_eq, check_bb, false_bb)
+	// Byte strings first compare 8 bytes at a time: a bitcast of the byte
+	// address to ^u64 is a plain (unaligned-safe on x86) word load, and the
+	// verifier only requires the pointee to match the result type. The byte
+	// loop below finishes the tail.
+	word := stride == 1
+	check_w_bb := byte_pre_bb
+	body_w_bb := Block_ID(0)
+	if word {
+		check_w_bb = create_block(&l.b)
+		body_w_bb = create_block(&l.b)
+	}
+	eight := const_int(&l.b, types.INT, 8)
+	u64_ptr := types.add_pointer(l.tt, types.U64)
+	cond_br(&l.b, len_eq, check_w_bb, false_bb)
 
-	switch_block(&l.b, check_bb)
+	init_val := zero
+	init_bb := pre_bb
+	if word {
+		switch_block(&l.b, check_w_bb)
+		l.terminated = false
+		iw := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{pre_bb, body_w_bb})
+		rem := binary(&l.b, .Sub, types.INT, len_x, iw)
+		can_word := icmp(&l.b, .Uge, types.BOOL, rem, eight)
+		cond_br(&l.b, can_word, body_w_bb, byte_pre_bb)
+
+		switch_block(&l.b, body_w_bb)
+		l.terminated = false
+		ax8 := elem_ptr(&l.b, data_x, iw, 1, 0, ptr_ty)
+		ay8 := elem_ptr(&l.b, data_y, iw, 1, 0, ptr_ty)
+		vx := load(&l.b, convert(&l.b, .Bitcast, u64_ptr, ax8), types.U64)
+		vy := load(&l.b, convert(&l.b, .Bitcast, u64_ptr, ay8), types.U64)
+		eq_w := icmp(&l.b, .Eq, types.BOOL, vx, vy)
+		iw_next := binary(&l.b, .Add, types.INT, iw, eight)
+		cond_br(&l.b, eq_w, check_w_bb, false_bb)
+		// The word phi's back-edge incoming is only known after the body.
+		iw_inst := &l.fn.insts[int(l.fn.values[int(iw)].inst)]
+		l.fn.operands[int(iw_inst.args_start) + 1] = iw_next
+		init_val = iw
+		init_bb = check_w_bb
+	}
+
+	switch_block(&l.b, byte_pre_bb)
 	l.terminated = false
-	i := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{pre_bb, body_bb})
+	i := phi(&l.b, types.INT, []Value_ID{init_val, zero}, []Block_ID{init_bb, body_bb})
 	done := icmp(&l.b, .Uge, types.BOOL, i, len_x)
 	cond_br(&l.b, done, true_bb, body_bb)
 
@@ -4489,7 +4528,7 @@ lower_string_eq :: proc(l: ^Lowerer, type_id: types.ID, x, y: Value_ID, want_eq:
 	ey := load(&l.b, addr_y, elem)
 	same := icmp(&l.b, .Eq, types.BOOL, ex, ey)
 	i_next := binary(&l.b, .Add, types.INT, i, one)
-	cond_br(&l.b, same, check_bb, false_bb)
+	cond_br(&l.b, same, byte_pre_bb, false_bb)
 	// The loop phi's back-edge incoming is only known after the body: patch it.
 	i_inst := &l.fn.insts[int(l.fn.values[int(i)].inst)]
 	l.fn.operands[int(i_inst.args_start) + 1] = i_next

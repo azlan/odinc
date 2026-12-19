@@ -786,6 +786,26 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// String equality compares 8 bytes at a time with a byte tail: cover
+		// several words, a tail, a short string and mismatches in both parts.
+		"string_eq_word_tail",
+		`package main
+main :: proc() -> int {
+	a := "0123456789abcdefXYZ"
+	b := "0123456789abcdefXYZ"
+	c := "0123456789abcdefXYQ"
+	d := "0123456789abcdefXY"
+	if a != b { return 1 }
+	if a == c { return 2 }
+	if a == d { return 3 }
+	e := "short"
+	if e != "short" { return 4 }
+	if e == "shorT" { return 5 }
+	return 0
+}`,
+		0,
+	},
+	{
 		// Parallel assignment through memory objects: both sources are read
 		// before either target is written, so the swap exchanges them. A
 		// sequential lowering would end with both equal to b^.
