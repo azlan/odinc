@@ -305,6 +305,14 @@ procs pass (the remaining one is SIMD float key hashing of signed zero).
 `test_issue_4578` is reduced to one remaining case (an explicit procedure argument for a
 parameter whose type is inferred from its default).
 
+### Round 25 (poly inference from defaults)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 64 | `literal_default :: proc($T: typeid, p := proc(x: T) -> T { return x + x }) -> T` called with an explicit procedure argument | during call inference the default value of a parameter without a type expression was checked speculatively while the bounds already inferred from the other arguments were not pushed, so the argument was scored against a half-resolved procedure type and rejected | push the candidate's bound type substitutions around that speculative check |
+
+`test_issue_4578` now passes completely.
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where

@@ -10571,6 +10571,19 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Poly inference pushes the bounds already found from the other arguments
+# before it checks a default value that names them.
+build_and_run poly_default_typed_param 42 'package main
+literal_default :: proc($T: typeid, p := proc(x: T) -> T { return x + x }) -> T {
+	return p(T(5))
+}
+main :: proc() -> int {
+	if literal_default(int) != 10 { return 1 }
+	if literal_default(f32) != 10 { return 2 }
+	if literal_default(int, proc(x: int) -> int { return x }) != 5 { return 3 }
+	return 42
+}'
+
 # Float map keys (plain, SIMD, matrix) treat signed zeros as one key: the
 # hash and the equality both normalize -0.0 to +0.0.
 build_and_run float_map_key_signed_zero 42 'package main

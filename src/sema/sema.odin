@@ -25568,10 +25568,21 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 							if param.type_expr != nil {
 								resolved_cp, resolved_cp_ok = resolve_type_expr(&c.program.types, param.type_expr, &scratch_cp, "parameter type")
 							} else if param.default_expr != nil {
+								// The default may name poly parameters bound by
+								// the other arguments: push what is known.
+								saved_sn_cp := len(c.program.types.subst_names)
+								saved_si_cp := len(c.program.types.subst_ids)
+								for pn_cp, pi_cp in tmpl.poly_names {
+									if bounds[pi_cp] != types.INVALID {
+										types.push_subst(&c.program.types, pn_cp, bounds[pi_cp])
+									}
+								}
 								if def_ce := check_expr(c, param.default_expr, false); def_ce != nil {
 									resolved_cp = def_ce.type
 									resolved_cp_ok = resolved_cp != types.INVALID
 								}
+								resize(&c.program.types.subst_names, saved_sn_cp)
+								resize(&c.program.types.subst_ids, saved_si_cp)
 							}
 							if resolved_cp_ok {
 								if arg_compat_score(c, checked_args[arg_cursor], resolved_cp) < 0 {
