@@ -810,6 +810,79 @@ top-10 subset (N=3) SSA is **2839.5 G vs direct 2958.9 G = -4.0%**. The equal
 win is proved deterministically by the bench above; the suite totals confirm
 it and carry the noise.
 
+## Phase 3 results (compress, 2026-12-19): rep copies for large blits; the ppmd "regression" was noise
+
+### `ppmd_stream_fuzz`: no SSA regression at this HEAD
+
+The phase-1 per-test table reported `ppmd_stream_fuzz` at +18.9% under SSA
+vs direct. That table had one run each, and the test seeds `math/rand` from
+runtime entropy, so two runs are not comparable. With the seed fixed
+(`rand.reset_u64` injected into the merged main, the same source built by
+both backends), three seeds give:
+
+| seed | direct | SSA | SSA vs direct |
+| ---: | ---: | ---: | ---: |
+| 42 | 88.46 G | 73.35 G | -17.1% |
+| 7 | 115.85 G | 96.61 G | -16.6% |
+| 1234 | 80.69 G | 70.82 G | -12.2% |
+
+(each repeats to +-0.001% with `perf stat -e instructions:u`). The
+per-procedure profile (seed 42, fixed-period sampling symbolized through the
+emit map) agrees: no procedure is worse under SSA - `h_restart_model`
+1665 -> 1051 samples, `h_decode_symbol` 2273 -> 1797, `i_decode_symbol`
+1187 -> 982 - and the direct-only `memset` fallback is unchanged
+(1423 -> 1418). There is nothing to fix; the reported regression was
+random-input noise.
+
+### Large `mem_zero`/`blit`: `rep stosb` / `rep movsb`
+
+The one copy-size fallback in the hot set was `bzip2_decode_block` (17.3% of
+the whole suite in phase 0): its `cftab: [256]u32 = ---` and
+`d.counts = {}` are 1024-byte `Mem_Zero`s, above the 256-byte unroll cap.
+Raising the cap was measured before and reverted (+90 KB code, no repeatable
+win). Instead the selector now lowers copies above the cap to two new MIR
+ops, `Rep_Zero` and `Rep_Copy`, encoded as `rep stosb` / `rep movsb` - the
+instruction the direct emitter's own runtime copy loop already uses for
+>= 128-byte copies. The string registers are modeled as per-instruction
+clobbers (rdi/rcx/rax and rdi/rsi/rcx), so the allocator keeps live values
+out of them; `cld` precedes the rep exactly like the direct emitter.
+
+Deterministic per-test measurements (`perf stat -e instructions:u`, each
+repeated three times, spread < 0.2%; "SSA before" is a compiler built from
+the same source without the change):
+
+| program | direct | SSA before | SSA after |
+| --- | ---: | ---: | ---: |
+| `codec_writer_bzip2_identity` | 415.4 G | 363.3 G | **338.3 G** |
+| `bzip2_round_trip` | 9.023 G | 8.075 G | **7.598 G** |
+
+The bzip2 identity test is -18.5% vs direct (-6.9% vs SSA before); the round
+trip -15.8% (-5.9%). Coverage: `codec_writer_bzip2_identity` 258 -> 267,
+`bzip2_round_trip` 239 -> 250, the merged suite 1026 -> 1075 procedures
+SSA-emitted (all deterministic).
+
+Corpus: `large_mem_zero_blit` (a 640-byte struct zero and copy) asserts zero
+fallbacks in all three SSA configurations and agreement with the interpreter
+and the direct emitter. The same case falls back once in every configuration
+with the pre-change compiler, so it covers the change.
+
+### Suite totals
+
+Seeded suite (the merged main with `rand.reset_u64(42)`, so both runs execute
+exactly the same workload; 20 pre-existing FAILTESTs in both, identical set):
+
+| build | instructions | vs oracle |
+| --- | ---: | --- |
+| oracle `-o:minimal` | 2885.3 G | 1.00x |
+| odinc direct | 5848.2 G | 2.03x |
+| odinc `-backend:ssa` (phase 2, random inputs) | 5405.4 G | 1.87x |
+| odinc `-backend:ssa` (this phase, seeded) | **5187.4 G** | **1.80x** |
+
+On the seeded suite the baseline compiler measures 5376.9 G: the rep copies
+are **-3.5% (189 G instructions) on the whole compress suite**, exact because
+the seed fixes the workload. The phase-2 random-input total sits between the
+two, consistent with its +-2-3% run-to-run spread.
+
 ## Workstreams, ranked by expected payoff
 
 *Phase 0 re-ranks these: SSA reaches only ~25% of executed instructions and is
