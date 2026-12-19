@@ -489,7 +489,12 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		if !is_vec && !types.is_integer(tt, inst.type) && k != .Pointer && k != .Multi_Pointer && k != .Rawptr && k != .Bool && k != .Bit_Set {
 			verr(errs, "%s: result type %s is not an integer scalar", ctx, types.name_of(tt, inst.type))
 		}
-		for a in args {
+		for a, ai in args {
+			if (inst.kind == .Shl || inst.kind == .Shr || inst.kind == .Sar) && ai == 1 {
+				// A shift count may be any one-word integer type: it is
+				// compared against the operand bit width, never truncated.
+				continue
+			}
 			if arg_type(fn, a) != inst.type {
 				verr(errs, "%s: operand %%%d type %d does not match result type %d", ctx, u32(a), arg_type(fn, a), inst.type)
 			}

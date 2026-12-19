@@ -2265,6 +2265,85 @@ main :: proc() -> int {
 	return 0
 }`,
 	},
+	{
+		// Shifts by a count at or above the operand width are defined (zero,
+		// or the sign fill for an arithmetic right shift), both at runtime and
+		// in the constant folder.
+		"shift_wide_count",
+		`package main
+sh :: #force_no_inline proc(a: u8, n: u64) -> u8 { return a << n }
+shr :: #force_no_inline proc(a: i8, n: u64) -> i8 { return a >> n }
+main :: proc() -> int {
+	n := u64(256)
+	if sh(1, n) != 0 { return 1 }
+	if shr(-128, n) != -1 { return 2 }
+	if sh(0x80, 64) != 0 { return 3 }
+	m := u64(7)
+	if sh(1, m) != 0x80 { return 4 }
+	if shr(-128, m) != -1 { return 5 }
+	return 42
+}`,
+	},
+	{
+		// Bit field members: extraction with width sign extension, and
+		// read-modify-write insertion that preserves neighbouring fields.
+		"bit_field_members",
+		`package main
+BF :: bit_field u32 { a: u32 | 3, b: i32 | 5, c: u8 | 4 }
+main :: proc() -> int {
+	s := BF{a = 5, b = 9, c = 3}
+	if s.a != 5 || s.b != 9 || s.c != 3 { return 1 }
+	s.c = 15
+	if s.a != 5 || s.b != 9 { return 2 }
+	s.b = -3
+	if s.a != 5 || s.c != 15 { return 3 }
+	s.c += 1
+	if s.c != 0 { return 4 }
+	if s.b != -3 { return 5 }
+	return 42
+}`,
+	},
+	{
+		// cstring compares by content: nil first, then bytes until NUL.
+		"cstring_compare",
+		`package main
+main :: proc() -> int {
+	a: [4]byte = {'a', 'b', 0, 0}
+	b: [4]byte = {'a', 'c', 0, 0}
+	x := cstring(raw_data(a[:]))
+	y := cstring(raw_data(b[:]))
+	if x == y { return 1 }
+	if !(x < y) { return 2 }
+	if x > y { return 3 }
+	c: [4]byte = {'a', 'b', 0, 0}
+	z := cstring(raw_data(c[:]))
+	if x != z { return 4 }
+	n: cstring = nil
+	if !(n < x) { return 5 }
+	if n != nil { return 6 }
+	return 42
+}`,
+	},
+	{
+		// The loop condition of a call iterator is a b32 (integer-backed
+		// boolean): `!cond` must be logical, not a bitwise complement.
+		"for_in_call_b32",
+		`package main
+count: int
+f :: proc() -> (int, b32) {
+	count += 1
+	if count > 3 { return 0, false }
+	return 10, true
+}
+main :: proc() -> int {
+	sum := 0
+	for x in f() {
+		sum += x
+	}
+	if sum != 30 { return 1 }
+	return 42
+}`,
+	},
 }
 
 @(test)

@@ -67,7 +67,7 @@ round_to_type :: proc(tt: ^types.Table, type_id: types.ID, v: f64) -> f64 {
 }
 
 @(private)
-fold_int_bin :: proc(kind: Inst_Kind, a, b: u64) -> (u64, bool) {
+fold_int_bin :: proc(tt: ^types.Table, type_id: types.ID, kind: Inst_Kind, a, b: u64) -> (u64, bool) {
 	#partial switch kind {
 	case .Add:
 		return a + b, true
@@ -81,12 +81,23 @@ fold_int_bin :: proc(kind: Inst_Kind, a, b: u64) -> (u64, bool) {
 		return a | b, true
 	case .Xor:
 		return a ~ b, true
-	case .Shl:
-		return a << (b & 63), true
-	case .Shr:
-		return a >> (b & 63), true
-	case .Sar:
-		return u64(i64(a) >> (b & 63)), true
+	case .Shl, .Shr, .Sar:
+		// Odin defines shifts by a count at or above the operand width: the
+		// result is zero (or the sign fill for an arithmetic shift). The
+		// backend implements exactly this, so the fold must too - masking
+		// the count would disagree with the emitted code.
+		bits := u64(types.size_of(tt, type_id) * 8)
+		if b >= bits {
+			if kind == .Sar {
+				return u64(i64(a) >> 63), true
+			}
+			return 0, true
+		}
+		#partial switch kind {
+		case .Shl: return a << b, true
+		case .Shr: return a >> b, true
+		case .Sar: return u64(i64(a) >> b), true
+		}
 	}
 	return 0, false
 }
@@ -149,7 +160,7 @@ fold_inst :: proc(fn: ^Function, tt: ^types.Table, inst: ^Inst) -> bool {
 		if !aok || !bok {
 			return false
 		}
-		val, ok := fold_int_bin(inst.kind, a, b)
+		val, ok := fold_int_bin(tt, inst.type, inst.kind, a, b)
 		if !ok {
 			return false
 		}

@@ -252,6 +252,20 @@ type_is_unsupported_vector :: proc(tt: ^types.Table, type_id: types.ID) -> bool 
 	return k == .Simd && value_class(tt, t) != .Vec128
 }
 
+// is_boolean_type reports whether a type is a boolean: `bool` or one of the
+// distinct b8/b16/b32/b64 forms (distinct over an integer kind).
+@(private)
+is_boolean_type :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	if types.kind_of(tt, id) == .Bool {
+		return true
+	}
+	if !types.is_distinct(tt, id) {
+		return false
+	}
+	name := types.name_of(tt, id)
+	return name == "b8" || name == "b16" || name == "b32" || name == "b64"
+}
+
 // simd_lane_signed reports whether a SIMD type's lanes are signed integers
 // (through distincts).
 @(private)
@@ -577,6 +591,122 @@ context_value :: proc(l: ^Lowerer) -> Value_ID {
 	return load(&l.b, word, types.U64)
 }
 
+// bit_field_storage_type returns the unsigned integer type matching a bit
+// field's backing storage size (the bit_field struct's size).
+@(private)
+bit_field_storage_type :: proc(l: ^Lowerer, bf_type: types.ID) -> types.ID {
+	t := bf_type
+	for types.is_distinct(l.tt, t) {
+		t = types.elem_of(l.tt, t)
+	}
+	switch types.size_of(l.tt, t) {
+	case 1: return types.U8
+	case 2: return types.U16
+	case 4: return types.U32
+	}
+	return types.U64
+}
+
+// lower_bit_field_storage returns the address of a bit field member's backing
+// storage, typed as a pointer to the storage integer, plus that storage type.
+@(private)
+lower_bit_field_storage :: proc(l: ^Lowerer, e: ^checked.Expr) -> (addr: Value_ID, storage: types.ID) {
+	base := e.left
+	bk := types.kind_of(l.tt, base.type)
+	base_addr: Value_ID
+	if bk == .Pointer || bk == .Multi_Pointer || bk == .Rawptr {
+		base_addr = lower_expr(l, base)
+	} else {
+		base_addr = lower_addr(l, base)
+	}
+	if l.failed {
+		return INVALID_VALUE, types.INVALID
+	}
+	bf_ty := base.type
+	if bk == .Pointer || bk == .Multi_Pointer || bk == .Rawptr {
+		bf_ty = types.elem_of(l.tt, bf_ty)
+	}
+	storage = bit_field_storage_type(l, bf_ty)
+	addr = field_ptr(&l.b, base_addr, e.field_offset, types.add_pointer(l.tt, storage))
+	return
+}
+
+// lower_bit_field_mask returns the masked width and bit offset of a member.
+@(private)
+bit_field_mask :: proc(e: ^checked.Expr) -> (mask: u64, width: int, off: int) {
+	width = int(e.bit_width)
+	off = int(e.bit_offset)
+	mask = ~u64(0)
+	if width < 64 {
+		mask = (u64(1) << uint(width)) - 1
+	}
+	return
+}
+
+// lower_bit_field_read_at extracts a bit field member from its storage.
+@(private)
+lower_bit_field_read_at :: proc(l: ^Lowerer, e: ^checked.Expr, addr: Value_ID, storage: types.ID) -> Value_ID {
+	mask, width, off := bit_field_mask(e)
+	raw := load(&l.b, addr, storage)
+	shifted := raw
+	if off > 0 {
+		shifted = binary(&l.b, .Shr, storage, raw, const_int(&l.b, storage, u64(off)))
+	}
+	masked := shifted
+	if width < 64 {
+		masked = binary(&l.b, .And, storage, shifted, const_int(&l.b, storage, mask))
+	}
+	if types.is_signed_integer(l.tt, e.type) && width < 64 {
+		// A signed field is sign-extended from its width, not its type's.
+		// The shl/sar pair runs on i64 so the shifted-out bits survive until
+		// the arithmetic shift (a u32 shl would truncate them).
+		wide := convert(&l.b, .Ext, types.I64, masked)
+		up := binary(&l.b, .Shl, types.I64, wide, const_int(&l.b, types.I64, u64(64 - width)))
+		down := binary(&l.b, .Sar, types.I64, up, const_int(&l.b, types.I64, u64(64 - width)))
+		return convert(&l.b, .Trunc, e.type, down)
+	}
+	return convert(&l.b, .Trunc, e.type, masked)
+}
+
+// bit_field_insert merges `val` into the `width` bits at `off` of the storage
+// at `addr`, preserving the neighbouring fields.
+@(private)
+bit_field_insert :: proc(l: ^Lowerer, addr: Value_ID, storage: types.ID, off, width: int, val: Value_ID) {
+	mask: u64 = ~u64(0)
+	if width < 64 {
+		mask = (u64(1) << uint(width)) - 1
+	}
+	v := convert_value(l, val, l.fn.values[int(val)].type, storage)
+	if l.failed {
+		return
+	}
+	vmasked := binary(&l.b, .And, storage, v, const_int(&l.b, storage, mask))
+	shifted := vmasked
+	if off > 0 {
+		shifted = binary(&l.b, .Shl, storage, vmasked, const_int(&l.b, storage, u64(off)))
+	}
+	cur := load(&l.b, addr, storage)
+	cleared := binary(&l.b, .And, storage, cur, const_int(&l.b, storage, ~(mask << uint(off))))
+	merged := binary(&l.b, .Or, storage, cleared, shifted)
+	store(&l.b, addr, merged)
+}
+
+@(private)
+lower_bit_field_insert_at :: proc(l: ^Lowerer, e: ^checked.Expr, addr: Value_ID, storage: types.ID, val: Value_ID) {
+	_, width, off := bit_field_mask(e)
+	bit_field_insert(l, addr, storage, off, width, val)
+}
+
+// lower_bit_field_read lowers a read of a bit field member.
+@(private)
+lower_bit_field_read :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	addr, storage := lower_bit_field_storage(l, e)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	return lower_bit_field_read_at(l, e, addr, storage)
+}
+
 // store_local_value writes `v` into local `index` (a blit for memory objects).
 @(private)
 store_local_value :: proc(l: ^Lowerer, index: int, v: Value_ID, ty: types.ID) {
@@ -743,6 +873,35 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		}
 
 	case .Assign:
+		if stmt.lhs != nil && stmt.lhs.kind == .Field && stmt.lhs.bit_width > 0 {
+			// A bit field member: read-modify-write of the backing storage.
+			addr, storage := lower_bit_field_storage(l, stmt.lhs)
+			if l.failed {
+				return
+			}
+			if stmt.assign_op == .Set {
+				v := lower_expr(l, stmt.expr)
+				if l.failed {
+					return
+				}
+				lower_bit_field_insert_at(l, stmt.lhs, addr, storage, v)
+			} else {
+				old := lower_bit_field_read_at(l, stmt.lhs, addr, storage)
+				if l.failed {
+					return
+				}
+				rhs := lower_expr(l, stmt.expr)
+				if l.failed {
+					return
+				}
+				res := lower_compound(l, stmt.assign_op, stmt.lhs.type, old, rhs)
+				if l.failed {
+					return
+				}
+				lower_bit_field_insert_at(l, stmt.lhs, addr, storage, res)
+			}
+			return
+		}
 		if stmt.lhs != nil && stmt.lhs.kind == .Index && is_map_type(l, stmt.lhs.left.type) {
 			if stmt.assign_op != .Set {
 				lower_fail(l, "compound assignment to a map element")
@@ -793,8 +952,17 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		// values, then store - parallel-assignment semantics.
 		addrs := make([]Value_ID, len(stmt.lhs_list))
 		defer delete(addrs)
+		// Bit field targets carry their storage type (INVALID otherwise); the
+		// stored address is already typed as a pointer to it.
+		bf_storage := make([]types.ID, len(stmt.lhs_list))
+		defer delete(bf_storage)
 		for lhs, i in stmt.lhs_list {
-			addrs[i] = lower_addr(l, lhs)
+			if lhs.kind == .Field && lhs.bit_width > 0 {
+				addrs[i], bf_storage[i] = lower_bit_field_storage(l, lhs)
+			} else {
+				addrs[i] = lower_addr(l, lhs)
+				bf_storage[i] = types.INVALID
+			}
 			if l.failed {
 				return
 			}
@@ -839,6 +1007,11 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 				src := field_ptr(&l.b, buf, off, types.add_pointer(l.tt, ret_type))
+				if bf_storage[i] != types.INVALID {
+					v := load(&l.b, src, ret_type)
+					lower_bit_field_insert_at(l, stmt.lhs_list[i], addr, bf_storage[i], v)
+					continue
+				}
 				if value_class(l.tt, ret_type) == .Mem {
 					sz := types.size_of(l.tt, ret_type)
 					if sz > 0 {
@@ -880,6 +1053,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 		}
 		for addr, i in addrs {
+			if bf_storage[i] != types.INVALID {
+				lower_bit_field_insert_at(l, stmt.lhs_list[i], addr, bf_storage[i], vals[i])
+				continue
+			}
 			if value_class(l.tt, stmt.lhs_list[i].type) == .Mem {
 				if value_class(l.tt, stmt.exprs[i].type) != .Mem {
 					lower_fail(l, "aggregate assignment from a non-address value")
@@ -1391,7 +1568,16 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				if l.failed {
 					return
 				}
-				ge := icmp(&l.b, signed_tag ? .Ge : .Uge, types.BOOL, tag, lo)
+				is_cstring_tag := types.kind_of(l.tt, tag_type) == .CString
+				ge: Value_ID
+				if is_cstring_tag {
+					ge = lower_cstring_cmp(l, tag, lo, .Ge)
+				} else {
+					ge = icmp(&l.b, signed_tag ? .Ge : .Uge, types.BOOL, tag, lo)
+				}
+				if l.failed {
+					return
+				}
 				cond_br(&l.b, ge, hi_bb, next_bb)
 				switch_block(&l.b, hi_bb)
 				l.terminated = false
@@ -1404,7 +1590,15 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 				hi_pred: Cmp_Pred = v.or_index == 1 ? (signed_tag ? .Le : .Ule) : (signed_tag ? .Lt : .Ult)
-				le := icmp(&l.b, hi_pred, types.BOOL, tag, hi)
+				le: Value_ID
+				if is_cstring_tag {
+					le = lower_cstring_cmp(l, tag, hi, v.or_index == 1 ? .Le : .Lt)
+				} else {
+					le = icmp(&l.b, hi_pred, types.BOOL, tag, hi)
+				}
+				if l.failed {
+					return
+				}
 				cond_br(&l.b, le, body_bbs[ci], next_bb)
 			} else if has_tag {
 				val: Value_ID
@@ -2174,6 +2368,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return lower_shuffle(l, e)
 
 	case .Field:
+		if e.bit_width > 0 {
+			return lower_bit_field_read(l, e)
+		}
 		addr := lower_addr(l, e)
 		if l.failed {
 			return INVALID_VALUE
@@ -2688,6 +2885,14 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			v := lower_expr(l, arg)
 			if l.failed {
 				return INVALID_VALUE
+			}
+			if field.bit_width > 0 {
+				// A bit field member: merge into the backing storage instead of
+				// overwriting the neighbouring fields.
+				storage := bit_field_storage_type(l, field.type)
+				bf_addr := field_ptr(&l.b, buf, field.offset, types.add_pointer(l.tt, storage))
+				bit_field_insert(l, bf_addr, storage, int(field.bit_offset), int(field.bit_width), v)
+				continue
 			}
 			dst := field_ptr(&l.b, buf, field.offset, types.add_pointer(l.tt, field.type))
 			if value_class(l.tt, field.type) == .Mem {
@@ -3333,6 +3538,12 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID) -> Value_ID {
 			one := const_int(&l.b, e.type, 1)
 			return binary(&l.b, .Xor, e.type, x, one)
 		}
+		if is_boolean_type(l.tt, e.type) {
+			// Integer-backed booleans (b8/b16/b32/b64): `!x` is x == 0, widened
+			// back to the type - a bitwise complement would leave 0xFFFFFFFE.
+			eq := icmp(&l.b, .Eq, types.BOOL, x, const_int(&l.b, e.type, 0))
+			return convert(&l.b, .Ext, e.type, eq)
+		}
 		return unary(&l.b, .Not, e.type, x)
 	case .Complement:
 		return unary(&l.b, .Not, e.type, x)
@@ -3433,7 +3644,15 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		not_y := unary(&l.b, .Not, type_id, y)
 		return binary(&l.b, .And, type_id, x, not_y)
 	case .Shl, .Shr:
-		y2 := convert_value(l, y, fn_operand_type(l, y), type_id)
+		y2 := y
+		if value_class(l.tt, fn_operand_type(l, y)) == .Vec128 {
+			y2 = convert_value(l, y, fn_operand_type(l, y), type_id)
+		} else {
+			// The count is not truncated to the operand width: the direct
+			// emitter compares the full count against the operand bit width
+			// (a count at or above it gives zero or the sign fill).
+			y2 = convert_value(l, y, fn_operand_type(l, y), types.U64)
+		}
 		if l.failed {
 			return INVALID_VALUE
 		}
@@ -3472,6 +3691,13 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		case .Complex64:
 			lower_failf(l, "comparison of %s values", types.name_of(l.tt, operand_type))
 			return INVALID_VALUE
+		case .CString:
+			// A cstring compares by content (nil first, then bytes until NUL).
+			if types.info_of(l.tt, operand_type).string_encoding != 0 {
+				lower_fail(l, "cstring16 comparison")
+				return INVALID_VALUE
+			}
+			return lower_cstring_cmp(l, x, y, op)
 		}
 		return icmp(&l.b, cmp_pred(op, signed), type_id, x, y)
 	case:
@@ -3940,6 +4166,105 @@ lower_eq_union_check :: proc(l: ^Lowerer, base_ty: types.ID, x_addr, y_addr: Val
 	br(&l.b, cont_bb)
 	switch_block(&l.b, cont_bb)
 	l.terminated = false
+}
+
+// lower_cstring_cmp compares two cstring values by content, mirroring the
+// direct emitter's runtime.cstring_cmp semantics: equal pointers are equal,
+// nil sorts first, then bytes compare unsigned until NUL. Leaves the
+// predicate's boolean result in a join block.
+@(private)
+lower_cstring_cmp :: proc(l: ^Lowerer, x, y: Value_ID, op: checked.Binary_Op) -> Value_ID {
+	ptr_ty := types.add_pointer(l.tt, types.U8)
+	one := const_int(&l.b, types.INT, 1)
+	// Retype both operands to a plain byte pointer: a cstring-typed local may
+	// have been forwarded from a rawptr/slice-data conversion by mem2reg, so
+	// the IR value type is not a reliable pointer type. Same word either way.
+	coerce :: proc(l: ^Lowerer, v: Value_ID, ptr_ty: types.ID) -> Value_ID {
+		if l.fn.values[int(v)].type == ptr_ty {
+			return v
+		}
+		return convert(&l.b, .Bitcast, ptr_ty, v)
+	}
+	x2 := coerce(l, x, ptr_ty)
+	y2 := coerce(l, y, ptr_ty)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	bool_of :: proc(op: checked.Binary_Op, order: int) -> u64 {
+		holds: bool
+		#partial switch op {
+		case .Eq: holds = order == 0
+		case .Ne: holds = order != 0
+		case .Lt: holds = order < 0
+		case .Le: holds = order <= 0
+		case .Gt: holds = order > 0
+		case .Ge: holds = order >= 0
+		}
+		return holds ? 1 : 0
+	}
+	// The three possible results, materialized where the operands are still in
+	// scope (a phi's incoming values are ordinary values).
+	r_less := const_int(&l.b, types.BOOL, bool_of(op, -1))
+	r_eq := const_int(&l.b, types.BOOL, bool_of(op, 0))
+	r_gt := const_int(&l.b, types.BOOL, bool_of(op, 1))
+	check := create_block(&l.b)
+	loop := create_block(&l.b)
+	check_b := create_block(&l.b)
+	body := create_block(&l.b)
+	not_less := create_block(&l.b)
+	not_greater := create_block(&l.b)
+	advance := create_block(&l.b)
+	less := create_block(&l.b)
+	equal := create_block(&l.b)
+	greater := create_block(&l.b)
+	join := create_block(&l.b)
+	br(&l.b, check)
+	switch_block(&l.b, check)
+	l.terminated = false
+	same := icmp(&l.b, .Eq, types.BOOL, x2, y2)
+	cond_br(&l.b, same, equal, loop)
+	switch_block(&l.b, loop)
+	l.terminated = false
+	// Loop-carried pointers; the back-edge value is patched in below.
+	px := phi(&l.b, ptr_ty, []Value_ID{x2, x2}, []Block_ID{check, advance})
+	py := phi(&l.b, ptr_ty, []Value_ID{y2, y2}, []Block_ID{check, advance})
+	a_nil := icmp(&l.b, .Eq, types.BOOL, px, const_int(&l.b, ptr_ty, 0))
+	cond_br(&l.b, a_nil, less, check_b)
+	switch_block(&l.b, check_b)
+	l.terminated = false
+	b_nil := icmp(&l.b, .Eq, types.BOOL, py, const_int(&l.b, ptr_ty, 0))
+	cond_br(&l.b, b_nil, greater, body)
+	switch_block(&l.b, body)
+	l.terminated = false
+	ca := load(&l.b, px, types.U8)
+	cb := load(&l.b, py, types.U8)
+	lt := icmp(&l.b, .Ult, types.BOOL, ca, cb)
+	cond_br(&l.b, lt, less, not_less)
+	switch_block(&l.b, not_less)
+	l.terminated = false
+	gt := icmp(&l.b, .Ugt, types.BOOL, ca, cb)
+	cond_br(&l.b, gt, greater, not_greater)
+	switch_block(&l.b, not_greater)
+	l.terminated = false
+	z := icmp(&l.b, .Eq, types.BOOL, ca, const_int(&l.b, types.U8, 0))
+	cond_br(&l.b, z, equal, advance)
+	switch_block(&l.b, advance)
+	l.terminated = false
+	px_next := elem_ptr(&l.b, px, one, 1, 0, ptr_ty)
+	py_next := elem_ptr(&l.b, py, one, 1, 0, ptr_ty)
+	br(&l.b, loop)
+	for v, idx in ([2]Value_ID{px, py}) {
+		inst := &l.fn.insts[int(l.fn.values[int(v)].inst)]
+		l.fn.operands[int(inst.args_start) + 1] = ([2]Value_ID{px_next, py_next})[idx]
+	}
+	for target in ([3]Block_ID{less, equal, greater}) {
+		switch_block(&l.b, target)
+		l.terminated = false
+		br(&l.b, join)
+	}
+	switch_block(&l.b, join)
+	l.terminated = false
+	return phi(&l.b, types.BOOL, []Value_ID{r_less, r_eq, r_gt}, []Block_ID{less, equal, greater})
 }
 
 // lower_string_cmp lowers string ordering (< <= > >=) to a lexicographic

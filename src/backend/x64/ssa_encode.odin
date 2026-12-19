@@ -1044,12 +1044,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Shl, .Shr, .Sar:
 		enc_load_gp(s, inst.a, .RAX)
 		enc_load_gp(s, inst.b, .RCX)
-		#partial switch inst.op {
-		case .Shl: shl_r64_cl(e, .RAX)
-		case .Shr: shr_r64_cl(e, .RAX)
-		case .Sar: sar_r64_cl(e, .RAX)
-		case: panic("ssa: bad shift op")
-		}
+		enc_shift_checked(s, kind, inst.op == .Shl, inst.op == .Sar)
 		emit_normalize_rax(e, kind)
 		enc_store_gp(s, inst.dst, .RAX)
 
@@ -1449,6 +1444,37 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Invalid:
 		panic("ssa: invalid MIR instruction")
 	}
+}
+
+// enc_shift_checked shifts RAX left (or right) by CL with Odin's defined
+// out-of-range semantics, mirroring the direct emitter's emit_shift_checked: a
+// count at or above the operand bit width gives zero, or the sign fill for an
+// arithmetic right shift. RAX holds the value in its normalized (sign-extended
+// for signed kinds) form.
+@(private)
+enc_shift_checked :: proc(s: ^M_Encoder, kind: types.Kind, is_left: bool, arithmetic: bool) {
+	e := &s.m.e
+	ok := enc_new_label(s)
+	done := enc_new_label(s)
+	cmp_r64_imm32(e, .RCX, u32(kind_bit_width(kind)))
+	enc_jcc(s, .B, ok)
+	if !is_left && arithmetic {
+		// RAX is sign extended for the kind, so shifting by 63 is the fill.
+		mov_r64_imm64(e, .RCX, 63)
+		sar_r64_cl(e, .RAX)
+	} else {
+		xor_r32_r32(e, .RAX, .RAX)
+	}
+	enc_jmp(s, done)
+	enc_bind(s, ok)
+	if is_left {
+		shl_r64_cl(e, .RAX)
+	} else if arithmetic {
+		sar_r64_cl(e, .RAX)
+	} else {
+		shr_r64_cl(e, .RAX)
+	}
+	enc_bind(s, done)
 }
 
 // enc_count_zeros counts the leading (or trailing) zero bits of RAX within the
