@@ -2149,10 +2149,15 @@ helper_patch_labels :: proc(m: ^Module_Builder, pb: ^Proc_Builder) {
 // valid when text is relaid out around them.
 @(private)
 helper_call :: proc(m: ^Module_Builder, target_off: int) {
-	off := call_rel32(&m.e)
-	if target_off >= 0 {
-		append(&m.helper_call_fixups, Call_Fixup{disp_offset = off, callee = target_off})
+	// No target means no helper was materialized: emitting the call anyway
+	// would leave a zero displacement with no fixup to re-base it. Every
+	// call the emitter produces must carry a fixup (the procedure record
+	// only describes fixed calls).
+	if target_off < 0 {
+		return
 	}
+	off := call_rel32(&m.e)
+	append(&m.helper_call_fixups, Call_Fixup{disp_offset = off, callee = target_off})
 }
 
 @(private)
