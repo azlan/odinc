@@ -17,7 +17,16 @@ ulimit -t "${CPU_LIMIT:-3600}" 2>/dev/null || true
 "$ROOT/build.sh" "$@"
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# Sweep our own leftovers on exit: a timed-out case can leave its produced
+# binary (or a stuck compiler) orphaned, spinning a core forever.
+sweep_leftovers() {
+	pkill -TERM -f "^$ROOT/bin/odinc" 2>/dev/null || true
+	if [[ -n "${e2e_pid:-}" ]]; then
+		kill -TERM -- "-$e2e_pid" 2>/dev/null || true
+	fi
+	rm -rf "$TMP"
+}
+trap sweep_leftovers EXIT
 mkdir -p "$TMP/logs"
 
 # Unit packages, the native spike, and e2e all only read the built compiler and
@@ -34,7 +43,8 @@ for pkg in "${packages[@]}"; do
 	unit_logs+=("$log")
 done
 
-timeout --kill-after=10 "$E2E_TIMEOUT" "$ROOT/tests/e2e.sh" >"$TMP/logs/e2e.log" 2>&1 &
+# setsid: the e2e run becomes a process group we can sweep as a whole.
+setsid timeout --kill-after=10 "$E2E_TIMEOUT" "$ROOT/tests/e2e.sh" >"$TMP/logs/e2e.log" 2>&1 &
 e2e_pid=$!
 
 (
@@ -73,6 +83,8 @@ fi
 echo "== end-to-end compile and run =="
 e2e_rc=0
 wait "$e2e_pid" || e2e_rc=$?
+# The run may have timed out mid-case; nothing from its group may survive.
+kill -TERM -- "-$e2e_pid" 2>/dev/null || true
 cat "$TMP/logs/e2e.log"
 
 echo "== export data differential =="
