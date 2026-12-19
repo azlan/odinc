@@ -5,7 +5,10 @@ documented limitation that keeps the known-miscompiled sort-network shape on
 the direct emitter; the self-host chain is byte-identical again). M8.58 did
 not reproduce the bug outside the sort network; M8.59 froze a stable repro;
 M8.60 narrowed it to lowering/selection, not register allocation; M8.61
-located the loss inside one procedure (parity_swap_five). Opt-in via
+located the loss inside one procedure (parity_swap_five). M8.62 closed the
+allocation family (`make`/`new`/`free`) in the lowering and fixed two
+spill-store soundness bugs the self-host chain exposed (the chain reaches its
+fixed point again, g2 == g3). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -2626,6 +2629,44 @@ existing linear scan.
   load-flaky on shared machines (185-211 ms under load; the pre-change main
   binary measures the same 181 ms on the same machine right now).
 
+### M8.62 evidence
+
+The allocation family is closed in the SSA lowering: `make` (slice and
+dynamic array), `new` and `free` (pointer, slice, dynamic array) go through
+the context allocator, addressed exactly like the direct emitter
+(`make` payloads are capacity-sized with the overflow check, a dynamic header
+keeps its allocator at +24, `free` uses the header's allocator when present,
+and the caller location passed to the allocator is zeroed - the checked
+program has no source table at lowering time and the allocator uses it for
+diagnostics only). Corpus: the `make_slice_dynamic` pair case (`make`,
+`new`+`free` in a `#force_no_inline` proc) agrees with the direct emitter
+under both allocators; src/ir is 32/32 with `ODINC_SSA_VERIFY=1
+ODINC_IR_VERIFY=1`.
+
+The self-host chain exposed two soundness bugs in the allocator, both in
+`ra_rewrite`'s handling of spill stores; both are fixed here:
+
+- **Store emitted before a label.** A boundary move at a label was emitted
+  just before the label instruction, i.e. at the end of the predecessor
+  block, while `ra_split_victim`'s proof is about the block the label
+  *starts*. A jump to the label skipped the move. The move is now emitted
+  after the label.
+- **Store reads a reused register.** The store at the split point saved the
+  register the spilled value had in the head segment, but linear position is
+  not dominance: a block later in the order that jumps back over the split
+  (a loop body) can define another value in that register first, and a path
+  can enter the spilled tail without passing the split at all. The slot is
+  now written right after every definition of the value (the definition
+  dominates all uses), and the reg->slot boundary moves are dropped.
+  Spill-slot reuse by linear position went with it: a slot whose interval
+  ended can still be live at the same time across a back edge.
+
+Evidence after the fixes: the self-host chain g1 -> g2 -> g3 has
+**g2 == g3 byte-identical** (SSA fixed point), gen2 passes src/ir 32/32,
+and the s1 -> s2 build that previously died with a `type id out of range`
+panic in `m_instr_scratch` now completes. `ODINC_SSA_SKIP=m_instr_scratch`
+was the bisect that pinned the miscompile to that one procedure.
+
 ## Known gaps / next
 
 1. Aggregate coverage is partial: no aggregate hashing, no map operations
@@ -2638,11 +2679,11 @@ existing linear scan.
 2. String/slice ordering/content compare is an IR loop per site; a shared
    emitted helper (like the direct emitter's ensure_type_equal helpers) would
    reduce IR size on large programs.
-3. More statement/expression lowering: or-else, dynamic type info, append/
-   make/free/new (their runtime helpers are not SSA-emittable yet), atomics,
-   `for` over strings, indirect calls, `component`, and the inline-only
-   builtins the direct emitter expands at the call site (e.g.
-   `c_va_start`).
+3. More statement/expression lowering: or-else, dynamic type info,
+   `append` (grow/copy through the allocator), atomics, `for` over strings,
+   `component`, and the inline-only builtins the direct emitter expands at
+   the call site (e.g. `c_va_start`). Indirect calls are lowered behind the
+   stack-aggregate quarantine (M8.57).
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply.
