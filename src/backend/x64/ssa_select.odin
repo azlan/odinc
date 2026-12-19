@@ -381,6 +381,12 @@ sel_vec_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 		sel_fail(s, "unsupported vector operation")
 		return
 	}
+	if !sel_is_vec(s, args[0]) || !sel_is_vec(s, args[1]) {
+		// A scalar operand (a shift count, a lane splat) has no Vec128
+		// encoding yet: fall back to the direct emitter for the procedure.
+		sel_fail(s, "scalar operand to a vector operation")
+		return
+	}
 	ek := sel_vec_elem_kind(s, inst.type)
 	if !is_int_scalar_kind(ek) {
 		sel_fail(s, "unsupported vector element type")

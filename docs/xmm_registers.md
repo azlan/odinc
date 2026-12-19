@@ -1,7 +1,8 @@
 # XMM registers in the direct emitter (survey + design)
 
 Status: survey and smallest prototype. No allocator exists for XMM values in
-the direct path; the SSA backend allocates XMM for scalar floats only.
+the direct path; the SSA backend allocates XMM for scalar floats and, since
+the Vec128 slice, 16-byte SIMD values (see the slice section at the end).
 
 ## What exists today
 
@@ -174,3 +175,21 @@ Acceptance: `ssa emit: __pkg44$_dq_round_simd128$file0` appears in
 `-show-timings`/debug output, the crypto program's SSA output still matches
 the oracle for everything except the recorded `test_argon2id` miscompile
 (not part of this slice), and the deterministic bench does not regress.
+
+### Landed
+
+The five steps above are implemented. The kind table is covered end to end
+(the evidence, including what flipped and the instruction counts, is in
+`docs/ssa_backend_status.md`, "Vec128 slice evidence"): the merged crypto
+suite's SSA coverage moves 1013/678 -> 1017/674 emitted/fell back, and
+`_dq_round_simd128` itself is SSA-emittable - it is `#force_inline` and
+inlined at every call site, so no standalone `ssa emit:` line exists for it;
+`tests/e2e.sh`'s `vec128_ssa` case replicates its kind set in callable
+procedures and asserts the procedures are really SSA-emitted.
+
+Lane shifts turned out to need more than one packed instruction: the SSE
+packed shift takes its count from the *low 64 bits* of the count operand, so
+a broadcast count vector is not a valid count. The encoder reduces the count
+to one dword and uses the packed shift only when all lanes agree and are
+< 32 (the direct emitter's fast-path condition), otherwise it shifts the
+lanes one by one with the direct emitter's 64-bit semantics.

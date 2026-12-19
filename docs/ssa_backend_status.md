@@ -117,7 +117,13 @@ Covered operations (one-word `Int` and `Float` value classes):
   runtime helpers with the packed-cell address math of the direct emitter;
 - static `type_info_of(T)` as a patched Type_Info address, `len` of maps,
   bool <-> integer conversions through the one-byte representation, and nil
-  comparison of map/dynamic-array headers (their data word).
+  comparison of map/dynamic-array headers (their data word);
+- 16-byte SIMD (`#simd[N]T` whose size is 16) as the `Vec128` value class:
+  one whole XMM register per value, `movups` moves to and from memory,
+  packed lane add/sub/and/or/xor, lane shifts by a vector count (the
+  uniform-count packed form with the direct emitter's scalar fallback),
+  `pshufd` shuffles, vector literals, lane indexing, SIMD transmutes, and
+  SSE + SSEUP parameters/results as one whole XMM register.
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -608,6 +614,51 @@ requires a green chain, so the change was reverted.
 but the procedure-value passing path has a wrong-value bug in SSA-emitted
 code that has to be fixed before the wider SSA set is trustworthy. `make`,
 `new`, `free` and `append` remain blocked (M8.55).
+### Vec128 slice evidence (16-byte SIMD)
+
+**What landed.** `Val_Class.Vec128` is one 16-byte SIMD value held in one XMM
+register. The direct emitter keeps SIMD values as memory objects; the SSA
+backend now keeps them in the XMM bank the register allocator already has,
+with 16-byte spill slots. The `_dq_round_simd128` kind set:
+
+| kind | checked shape | lowering (`src/ir`) | MIR (`src/backend/x64`) |
+|---|---|---|---|
+| aggregate local init/copy | `v0, v1, v2, v3 := v0, v1, v2, v3` | `Load`/`Store` of a Vec128 alloca | `Load`/`Store`/`Mov` -> `movups` |
+| vector add | `simd.add(v0, v1)` | `.Add` | `Vec_Add` -> `paddd` |
+| vector xor | `simd.bit_xor(v3, v0)` | `.Xor` | `Vec_Xor` -> `pxor` |
+| vector shift by a vector | `simd.shl/shr(v, _ROT_16)` | `.Shl`/`.Shr` (`.Sar` for signed lanes) | `Vec_Shl`/`Vec_Shr`/`Vec_Shr_A` -> `pslld`/`psrld`/`psrad`, with the uniform-count fast path and the direct emitter's scalar fallback |
+| swizzle/shuffle | `simd.shuffle(v1, v1, 1, 2, 3, 0)` | `Vec_Shuffle` (pshufd form) | `Vec_Shuffle` -> `pshufd` |
+| multi-return | `return v0, v1, v2, v3` | stores into the hidden result buffer | `Store` -> `movups` |
+
+Also covered on the way: vector literals, SIMD indexing (`v[i]`), SIMD
+transmutes, and 16-byte SIMD parameters/results (SysV SSE + SSEUP is one whole
+XMM register).
+
+**What flipped.** Merged crypto suite SSA coverage moves from 1013 emitted /
+678 fell back to **1017 / 674**: `_mm_xor_si128`, `reduce_f128$file1`,
+`init_hw` and `bc_final$file2`. `_dq_round_simd128` no longer reports a
+lowering failure, but it is `#force_inline` and inlined at every call site,
+so it has no standalone `ssa emit:` line in the suite; the e2e
+`vec128_ssa` case replicates its exact kind set in callable procedures and
+asserts they are SSA-emitted.
+
+**Instruction counts.** The deterministic crypto bench (`det.odin`, sha256 +
+chacha20 + poly1305 + big-int multiply on fixed data) repeats to +-0.00%:
+12,428,467,056 -> 12,428,467,016 instructions (no regression). The merged
+crypto suite draws random keys, so single runs vary 10-25% (two runs of the
+same direct binary: 1449.9 G and 1197.0 G); SSA single runs were 921.3 G
+before and 1239.7 G after, which is inside that noise.
+
+**Correctness.** Crypto suite under `-backend:ssa`: FAILED 1 of 57
+(`test_argon2id`, the recorded pre-existing miscompile) both before and
+after; direct 57/57. e2e: 919 passed, 1 failed (the load-flaky bst timing
+gate at 265 ms under load 10 - the base compiler measures the same ~230 ms
+under the same load). Fuzz 300/0. `src/ir` 32/32 and `src/backend/x64` 63/63
+with `ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1`. Direct self-host chain
+d1 -> d2 -> d3 with d2 == d3 byte-identical, and gen2 passes the `src/ir`
+corpus 32/32 and the x64 backend tests 63/63. The SSA self-host chain still
+crashes in `apply_parser_arg` (pre-existing: the base compiler's g1 crashes
+identically at main 6a285e2).
 
 ### M8.55 evidence
 
