@@ -40,9 +40,12 @@ while).
 | `bv16_f32` | 64-byte vector (memory class) | same | fixed |
 | `aln16` register part | 16-byte struct whose second eightbyte is pure padding | NO_CLASS eightbytes consume no argument register; odinc forced them to INTEGER | fixed |
 | `bf_*`, `bff_f32` | `struct { unsigned a:3; ... }` | not an ABI-classification bug: odinc lowers `bit_field` to a plain struct of separate fields (size 8 instead of 4, no masking), so the C and Odin views already disagree before the call | feature gap, not fixed |
-| `v*_*`, `wv*_*`, `bv*_*` | short SIMD vectors (8/16 bytes) | SSEUP packing: the upper eightbyte of a vector shares the XMM register of the lower one; odinc assigns it the next XMM register outside the 16-byte foreign-argument special case | not fixed |
-| `mfa2`, `oam`, `oamt` | matrix/array aggregates | remaining aggregate classification details | not fixed |
-| `off_q64`, `pk`, `s_i8_c64` | various | not yet classified | not fixed |
+| `v*_*`, `wv*_*`, `bv*_*` | short SIMD vectors (8/16 bytes) | SSEUP packing: the upper eightbyte of a vector shares the XMM register of the lower one; odinc assigned it the next XMM register | fixed |
+| `s_i8_c64` | `struct { int8_t f0; float _Complex f1; }` | complex64 marked only its first f32 eightbyte | fixed |
+| `off_q64` | `struct { int8_t a; struct { _Float16 x,y,z,w; } q; }` | quaternion64 marked one eightbyte instead of each 2-byte component | fixed |
+| `oam`, `oamt`, `mfa2` | fields with `aligned(16)` / `packed, aligned(2)` | not an ABI-classification bug: `#min_field_align`/`#max_field_align` are parsed and discarded by odinc, so the struct layout itself differs (8/4 vs 32/16) | feature gap, not fixed |
+| `pk` | `struct __attribute__((packed))` | passes now (was a leftover from the stack-alignment fix) | fixed |
+
 
 After the two fixes, the corpus reports no errors for the fixed groups; the
 bit-field, short-vector and matrix groups still report mismatches, and a
@@ -56,5 +59,25 @@ keeps the runner busy, or the remaining mismatches drive a long loop).
 - `classify_aggregate` keeps NO_CLASS eightbytes; `Arg_Location.word_reg[w]`
   is -1 for them and every consumer (direct caller/callee, returns, SSA
   prologue/call/return) skips them without consuming a register.
+- `Eightbyte_Class` has `SSEUP`: a vector's first eightbyte is SSE and the
+  rest are SSEUP; `map_aggregate_words` assigns an SSEUP eightbyte to the upper
+  half of the last used XMM register (`Arg_Location.word_high`, `movhps`) and a
+  plain SSE eightbyte to the next register. SSEUP with no preceding SSE starts
+  a new register, like LLVM. The SSA backend falls back for f16/SSEUP
+  signatures and calls since its subset moves whole eightbytes.
+- `Quaternion64` marks each 2-byte component's eightbyte and `Complex64` marks
+  both of its f32 eightbytes.
 - e2e `abi_stack_layout` covers the __int128 stack alignment, the 64-byte
-  aligned struct and the padding-only eightbyte against the local C compiler.
+  aligned struct and the padding-only eightbyte; `abi_vector_packing` covers
+  whole-vector, vector-in-struct and mixed vector/float/int cases against the
+  local C compiler.
+
+## A separate testing-runner problem
+
+The corpus is a `testing.T` program. Under the current compiler the test
+runner is flaky on such programs (hangs in `rollback_stack_allocator_proc`
+during teardown, or aborts): it reproduces with zero ABI tests plus one trivial
+`@(test)` proc, and with both ABI layout changes reverted, so it is not an ABI
+or `@(export)` issue - it belongs to the testing/allocator path and is tracked
+separately. The ABI evidence above comes from the reported mismatches and from
+standalone C interop programs, which are deterministic.

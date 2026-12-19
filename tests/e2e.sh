@@ -605,6 +605,90 @@ ODIN_EOF
 	pass=$((pass + 1))
 }
 
+# SysV SSEUP packing: the upper eightbyte of a vector shares the XMM register
+# of the lower one (it is not the next XMM register), while two independent
+# 8-byte vectors in one struct do use two registers.
+abi_vector_packing() {
+	local name="abi_vector_packing"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+typedef float v4f __attribute__((vector_size(16)));
+typedef double v2d __attribute__((vector_size(16)));
+typedef struct { v4f v; } sv4f;
+typedef struct { float a; v4f v; long b; } mixedv;
+typedef struct { v4f a; v4f b; } twovec;
+
+v4f c_make_v4f(void) { v4f r = {1.5f, 2.5f, 3.5f, 4.5f}; return r; }
+v2d c_make_v2d(void) { v2d r = {1.25, 2.75}; return r; }
+sv4f c_id_sv4f(sv4f s) { return s; }
+v4f c_take_sv4f(long a, long b, long c, long d, long e, long f, sv4f s, double next) {
+	(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)next; return s.v;
+}
+double c_mixedv_sum(mixedv m) { return (double)m.a + (double)m.b + (double)m.v[3]; }
+twovec c_id_twovec(twovec t) { return t; }
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<ODIN_EOF
+package main
+
+V4F :: #simd[4]f32
+V2D :: #simd[2]f64
+SV4F :: struct { v: V4F }
+MixedV :: struct { a: f32, v: V4F, b: i64 }
+TwoVec :: struct { a: V4F, b: V4F }
+
+foreign import cobj "$name.o"
+
+foreign cobj {
+	c_make_v4f :: proc() -> V4F ---
+	c_make_v2d :: proc() -> V2D ---
+	c_id_sv4f :: proc(s: SV4F) -> SV4F ---
+	c_take_sv4f :: proc(a,b,c,d,e,f: i64, s: SV4F, next: f64) -> V4F ---
+	c_mixedv_sum :: proc(m: MixedV) -> f64 ---
+	c_id_twovec :: proc(t: TwoVec) -> TwoVec ---
+}
+
+main :: proc() -> int {
+	want := V4F{1.5, 2.5, 3.5, 4.5}
+	if c_make_v4f() != want { return 1 }
+	wantd := V2D{1.25, 2.75}
+	if c_make_v2d() != wantd { return 2 }
+	s := SV4F{v = V4F{10, 20, 30, 40}}
+	if c_id_sv4f(s).v != s.v { return 3 }
+	if c_take_sv4f(1,2,3,4,5,6, s, 7) != s.v { return 4 }
+	m := MixedV{a = 1.5, v = V4F{1,2,3,4}, b = 40}
+	if c_mixedv_sum(m) != 45.5 { return 5 }
+	tv := TwoVec{a = V4F{1,2,3,4}, b = V4F{5,6,7,8}}
+	rtv := c_id_twovec(tv)
+	if rtv.a != tv.a || rtv.b != tv.b { return 6 }
+	return 0
+}
+ODIN_EOF
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (SSEUP shares the lower XMM register)"
+	pass=$((pass + 1))
+}
+
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
 
 # Optional LLVM backend: build through -backend:llvm when clang is available.
@@ -2163,6 +2247,7 @@ export_c_callback
 export_c_data
 f16_c_abi
 abi_stack_layout
+abi_vector_packing
 build_and_run string_len_local 5 'package main
 main :: proc() -> int { s := "hello"; return len(s) }'
 
