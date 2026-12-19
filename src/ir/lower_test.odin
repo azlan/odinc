@@ -546,6 +546,20 @@ main :: proc() -> int {
 		7,
 	},
 	{
+		// Enumerated array [E]T is dense from the enum's minimum member:
+		// indexing with E.C (value 3, min 1) must read element 2, exactly as
+		// the direct emitter's enum_min_value adjustment does.
+		"enum_array_index",
+		`package main
+E :: enum i32 { A = 1, B = 2, C = 3 }
+main :: proc() -> int {
+	arr := [E]int{.A = 10, .B = 20, .C = 30}
+	x := E.C
+	return arr[x]
+}`,
+		30,
+	},
+	{
 		"agg_struct_array_eq",
 		`package main
 S :: struct { x: int, y: int, s: string }
@@ -757,6 +771,73 @@ main :: proc() -> int {
 		b += x
 	}
 	if b != 12 { return 7 }
+	return 0
+}`,
+		0,
+	},
+	{
+		// Parallel assignment through memory objects: both sources are read
+		// before either target is written, so the swap exchanges them. A
+		// sequential lowering would end with both equal to b^.
+		"multi_assign_swap_mem",
+		`package main
+S :: struct { x: int, y: int }
+swap :: #force_no_inline proc(a, b: ^S) {
+	a^, b^ = b^, a^
+}
+main :: proc() -> int {
+	a := S{1, 2}
+	b := S{3, 4}
+	swap(&a, &b)
+	if a.x != 3 || a.y != 4 { return 1 }
+	if b.x != 1 || b.y != 2 { return 2 }
+	return 0
+}`,
+		0,
+	},
+	{
+		// A defer in a multi-result procedure sees the values the return
+		// statement produced: the named result locals are updated before the
+		// defers run.
+		"defer_reads_named_result",
+		`package main
+S :: struct { err: int }
+f :: proc(s: ^S, x: int) -> (n: int, err: int) {
+	defer s.err = err
+	if x > 0 { return 0, 7 }
+	return 1, 0
+}
+main :: proc() -> int {
+	s: S
+	n, e := f(&s, 1)
+	if n != 0 || e != 7 { return 1 }
+	if s.err != 7 { return 2 }
+	return 0
+}`,
+		0,
+	},
+	{
+		// or_return on a multi-return call whose error is a union (a memory
+		// object read through the result buffer): the check reads the tag,
+		// and the error edge copies the union into the result slot.
+		"or_return_multi_union_err",
+		`package main
+G: int
+Err :: union #shared_nil { ^int, ^bool }
+step :: #force_no_inline proc(x: int) -> (int, Err) {
+	if x < 0 { return 0, &G }
+	return x * 2, nil
+}
+run :: #force_no_inline proc(n: int) -> (int, Err) {
+	a := step(n) or_return
+	return a + 1, nil
+}
+main :: proc() -> int {
+	v, e := run(3)
+	if e != nil { return 1 }
+	if v != 7 { return 2 }
+	_, e2 := run(-1)
+	if e2 == nil { return 3 }
 	return 0
 }`,
 		0,

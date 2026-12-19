@@ -1069,6 +1069,22 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				return
 			}
 		}
+		// A memory-object right-hand side is an address, not a copy. Storing
+		// the first target would then change what a later target's source
+		// reads (`a^, b^ = b^, a^` would end with both equal to b^), so every
+		// such value is copied to a temporary before the first store.
+		for v, i in vals {
+			if value_class(l.tt, stmt.lhs_list[i].type) != .Mem {
+				continue
+			}
+			sz := types.size_of(l.tt, stmt.lhs_list[i].type)
+			if sz <= 0 {
+				continue
+			}
+			tmp := alloca_raw(&l.b, sz, max(types.align_of(l.tt, stmt.lhs_list[i].type), 8))
+			blit(&l.b, tmp, v, i64(sz))
+			vals[i] = tmp
+		}
 		for addr, i in addrs {
 			if bf_storage[i] != types.INVALID {
 				lower_bit_field_insert_at(l, stmt.lhs_list[i], addr, bf_storage[i], vals[i])
@@ -1111,6 +1127,14 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				return
 			}
 			blit(&l.b, l.multi_out, src, i64(types.size_of(l.tt, ri.type)))
+			if ri.local >= 0 {
+				// Defers may inspect the named result.
+				addr := local_slot(l, ri.local)
+				if l.failed {
+					return
+				}
+				blit(&l.b, addr, l.multi_out, i64(types.size_of(l.tt, ri.type)))
+			}
 			emit_defers_above(l, 0)
 			if l.failed || l.terminated {
 				return
@@ -1118,6 +1142,9 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			ret_void(&l.b)
 		} else if l.multi_out != INVALID_VALUE {
 			lower_multi_return(l, stmt)
+			if !l.failed {
+				lower_sync_named_results(l)
+			}
 			if !l.failed {
 				emit_defers_above(l, 0)
 			}
@@ -1973,7 +2000,7 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			if left.callee >= 0 && len(callee.returns) != nret {
 				return INVALID_VALUE
 			}
-			if !allows_multi_return(l, callee) {
+			if !allows_or_multi_return(l, callee) {
 				lower_fail(l, "or_* on an unsupported multi-return call")
 				return INVALID_VALUE
 			}
@@ -2023,10 +2050,21 @@ lower_or_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return INVALID_VALUE
 }
 
-// allows_multi_return mirrors lower_procedure's multi-return result check.
+// allows_or_multi_return mirrors lower_procedure's multi-return result check
+// for the or_* form: the trailing result is the error, consumed by the check
+// itself, so it may be any type lower_error_ok_cond understands (a union
+// included - it is read through a pointer to the result buffer). Every other
+// result becomes a value, so it keeps the strict check.
 @(private)
-allows_multi_return :: proc(l: ^Lowerer, callee: ^checked.Procedure) -> bool {
-	for r in callee.returns {
+allows_or_multi_return :: proc(l: ^Lowerer, callee: ^checked.Procedure) -> bool {
+	if len(callee.returns) == 0 {
+		return false
+	}
+	last := len(callee.returns) - 1
+	for r, i in callee.returns {
+		if i == last {
+			continue
+		}
 		#partial switch value_class(l.tt, r.type) {
 		case .Int, .Float, .Pair_Int, .Pair_Float:
 		case:
@@ -3395,6 +3433,21 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				array_ty = types.elem_of(l.tt, base.type)
 			} else if bk == .Simd {
 				array_ty = resolve_distinct_type(l.tt, base.type)
+			}
+			// Enumerated array: the checked index is the enum value, but the
+			// array is dense from the enum's minimum member. The direct
+			// emitter subtracts enum_min_value before its bounds check, so
+			// the same mapping must happen here (a Level array indexed by
+			// Level.Best = 12 has length 12).
+			if types.kind_of(l.tt, array_ty) != .Soa {
+				ai := types.info_of(l.tt, array_ty)
+				if ai.key_elem != types.INVALID && types.is_enum(l.tt, ai.key_elem) {
+					min_idx := types.info_of(l.tt, ai.key_elem).enum_min_value
+					if min_idx != 0 {
+						delta := const_int(&l.b, types.INT, u64(min_idx))
+						idx_int = binary(&l.b, .Sub, types.INT, idx_int, delta)
+					}
+				}
 			}
 			length := const_int(&l.b, types.INT, u64(types.info_of(l.tt, array_ty).array_len))
 			if !l.no_bounds_check {
@@ -4779,6 +4832,36 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 
 // lower_multi_return stores every result of `stmt` into the procedure's hidden
 // result buffer.
+// lower_sync_named_results copies the hidden result buffer back into the
+// named result locals. A return statement in a multi-result procedure writes
+// the buffer; defers run afterwards and may inspect the named results (e.g.
+// `defer pw.err = err`), so the locals must hold the returned values before
+// the defers execute.
+@(private)
+lower_sync_named_results :: proc(l: ^Lowerer) {
+	cursor := 0
+	for r in l.pd.returns {
+		off := multi_return_slot_offset(l.tt, r.type, &cursor)
+		if r.local < 0 {
+			continue
+		}
+		addr := local_slot(l, r.local)
+		if l.failed {
+			return
+		}
+		src := field_ptr(&l.b, l.multi_out, off, types.add_pointer(l.tt, r.type))
+		if value_class(l.tt, r.type) == .Mem {
+			sz := types.size_of(l.tt, r.type)
+			if sz > 0 {
+				blit(&l.b, addr, src, i64(sz))
+			}
+			continue
+		}
+		v := load(&l.b, src, r.type)
+		store(&l.b, addr, v)
+	}
+}
+
 @(private)
 lower_multi_return :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	returns := l.pd.returns
