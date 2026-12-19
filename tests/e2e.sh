@@ -15016,6 +15016,19 @@ main :: proc() -> int {
 	return 0
 }'
 
+# A generic type instantiation in a constant value position is its typeid.
+build_and_run typeid_generic_type_constant 0 'package main
+Box :: struct($T: typeid) { x: T }
+Holder :: struct { t: typeid }
+CONST_ARRAY :: [2]typeid{Box(int), Box(f32)}
+CONST_STRUCT :: Holder{Box(u8)}
+main :: proc() -> int {
+	if CONST_ARRAY[0] != typeid_of(Box(int)) { return 1 }
+	if CONST_ARRAY[1] != typeid_of(Box(f32)) { return 2 }
+	if CONST_STRUCT.t != typeid_of(Box(u8)) { return 3 }
+	return 0
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if odinc_bin build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then

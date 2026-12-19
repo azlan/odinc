@@ -6403,6 +6403,16 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			return {}, false
 		}
+		// A call naming a type with type arguments (`Box(int)`) in a
+		// constant value position is that instantiated type's typeid.
+		if e.left == nil && len(e.args) > 0 {
+			scratch_tc: diag.List
+			tid_tc, tid_tc_ok := resolve_type_arg(env.tt, e, &scratch_tc, "type")
+			diag.destroy(&scratch_tc)
+			if tid_tc_ok && tid_tc != types.INVALID {
+				return Const_Value{type = types.TYPEID, int_value = u64(tid_tc)}, true
+			}
+		}
 		if cv_pc, cv_pc_ok := const_eval_proc_call(env, e); cv_pc_ok {
 			return cv_pc, true
 		}
@@ -25161,14 +25171,17 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 				diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", i + 1, type_name(&c.program.types, ca.type), type_name(&c.program.types, elem_type))
 				return nil
 			}
-			slot_al := slot_cur
+			slot_al := i
+			if multi_expand {
+				slot_al = slot_cur
+				slot_cur += 1
+			}
 			if types.kind_of(&c.program.types, lit_base) == .Matrix && info.mat_cols > 0 {
-				slot_al = slot_cur if info.mat_row_major else (slot_cur % info.mat_cols) * info.mat_rows + slot_cur / info.mat_cols
+				slot_al = slot_al if info.mat_row_major else (slot_al % info.mat_cols) * info.mat_rows + slot_al / info.mat_cols
 			}
 			if slot_al >= 0 && slot_al < n {
 				out.args[slot_al] = ca
 			}
-			slot_cur += 1
 		}
 		if is_slice_lit {
 			wrapped := new_expr(c)
