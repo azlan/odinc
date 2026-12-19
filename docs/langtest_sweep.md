@@ -14,9 +14,8 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After the fixes below, 12 residual errors in 6 files plus 3 files that still do not build (table below); the remaining subset does not yet build end to end, so no pass count is quoted. |
-| `tests/issues` | **mixed** | 284 directories processed: 92 PASS, 73 PASS (both reject), 65 OUR_BUILD_FAIL, 40 ORACLE_FAIL (odinc accepts what the oracle rejects), 6 DIFF, 8 SKIP. Full table at the end (the table is the first sweep's snapshot; `test_issue_asm_named_register_clobbers`, `test_issue_asm_call_clobbers` and `test_issue_asm_keyword_mnemonic` are PASS now; `test_issue_7089`,
-`test_issue_swizzle_multi_assign`, `test_issue_8152` and `test_issue_7889` too). |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After the fixes below, the merged harness source builds except 5 `type_of(value)` errors in hoisted nested procedure signatures (all in test_signature_scope.odin, see remaining divergence 1); the subset does not yet build end to end, so no pass count is quoted. |
+| `tests/issues` | **mixed** | 284 directories processed (round 11 re-run): 95 PASS, 79 PASS (both reject), 66 OUR_BUILD_FAIL, 34 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -107,6 +106,9 @@ renaming, dropping `#+private` file tags, and `MERGE_NO_MAIN=1`.
 
 ```odin
 // 1. type_of(value) in a nested procedure's signature (test_signature_scope.odin)
+//    type_of(value)/[len(value)]T now resolve in ordinary declarations (see
+//    round 11); a hoisted nested procedure's signature is still checked from
+//    the flat procedure list, before the enclosing body's scope exists.
 package main
 main :: proc() {
 	n := 1
@@ -114,7 +116,7 @@ main :: proc() {
 	_ = next
 }
 
-// 2. foreign procedures with multiple return values (test_simd_x86.odin, llvm.x86.rdtscp)
+// 2. foreign procedures with multiple return values (test_simd_x86.odin, llvm.x86.rdtscp) - FIXED
 package main
 foreign { f :: proc() -> (u64, u32) --- }
 main :: proc() { a, b := f(); _ = a; _ = b }
@@ -142,21 +144,21 @@ U :: union { string, int }
 G := U(int(3))
 main :: proc() {}
 
-// 7. #soa <-> array constant casts (test_soa_conversions.odin)
+// 7. #soa <-> array casts (test_soa_conversions.odin) - FIXED (round 11)
 package main
 P :: struct { x, y: f32 }
 g := (#soa[2]P)([2]P{{1, 2}, {3, 4}})
 main :: proc() {}
 
 // 8. asm template whose body/spec names a constant depending on the template
-//    itself (test_asm_deferred.odin); odinc reports "unknown generic type 'f'"
-//    or, merged, "semantic check failed without a diagnostic"
+//    itself (test_asm_deferred.odin) - FIXED (the checked const asm body now
+//    resolves after the template's own signature)
 package main
 K :: size_of(f(0))
 f :: asm(a: u64) -> (r: u64) [a -> r] { add r, K }
 main :: proc() {}
 
-// 9. #unroll with the extra `lane` loop variable (test_unroll.odin)
+// 9. #unroll with the extra `lane` loop variable (test_unroll.odin) - FIXED
 package main
 import "base:intrinsics"
 main :: proc() {
@@ -164,6 +166,15 @@ main :: proc() {
 	#unroll(2) for _, i, lane in s { _ = i; _ = lane }
 }
 ```
+
+### Round 11 (language-conformance fixes)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 30 | `g := (#soa[2]P)([2]P{{1,2,3},{4,5,6}})` and `([2]P)(#soa[2]P{...})` | a `#soa[N]T` and `[N]T` share a size but not a layout, and neither the cast checker nor the constant evaluator handled the conversion | `soa_aos_compatible` recognises the pair; the checked cast desugars into an aggregate literal the existing emitters already transpose (`#soa[N]T{a[0], ...}` scatters, `[N]T{s[0], ...}` gathers), the constant path transposes the byte image (`transpose_soa_aos`), and a fixed `#soa` literal now has a constant byte image |
+| 31 | same | the SOA column layout of a `#soa` type built before its element struct completed was empty (stale `Struct_Data.fields`) | `types.soa_data_current` rebuilds the columns lazily when the SOA struct is not complete; used by the constant paths |
+| 32 | `p: proc(x: type_of(n)) -> type_of(arr)`, `q: proc(x: [len(arr)]int, y: [size_of(n)]type_of(n))`, `[2][len(arr)]int` | the scope-free type resolver only knew type names; array lengths and `type_of` operands naming values of the current scope were unresolvable | `scoped_type_expr_begin/end` evaluate the value-scope-dependent parts before resolution and record the results in `types.Table.scoped_expr_values` (cleared after), consulted by `resolve_type_expr`'s `Type_Of_Expr` case and `resolve_array_len`; hooked at local variable declarations, generic instantiation and (with the enclosing procedure's locals restored by `enclosing_scope_push`) the file-level signature pass |
+| 33 | `bit_field [2]u16 { a: u8 | 5, b: u8 | 5 }` | the backing type had to be a single integer | an array of an integer is accepted as backing when its total size fits the 64-bit storage path (wider arrays keep the existing diagnostic) |
 
 ### tests/issues
 
@@ -174,24 +185,24 @@ shift counts), `test_issue_7089` (fixed-cap dynamic of unions), `test_issue_4584
 (matrix adjugate: nested local const array lengths now resolve from the scoped
 substitutions, no more stack corruption) and `test_issue_7566` (aggregate
 constant parameters are ordinary parameters when the name is not used as a
-type), plus the three asm cases. Remaining crashes:
+type), plus the three asm cases, `test_issue_7853`, `test_issue_7889`,
+`test_issue_8152`, `test_issue_swizzle_multi_assign`, `test_issue_asm_written_inputs`,
+`test_issue_equal_proc_dependencies`, `test_issue_statics_across_modules` and
+`test_paths_prefix_map`.
 
-- `test_issue_equal_proc_dependencies`
-  (type-info equality procs), `test_issue_statics_across_modules` (proc-literal
-  statics shared across packages).
-- `test_issue_7781` (wide shift counts) - fixed by this sweep (now PASS).
-- `test_issue_7853` (cstring/utf16 ranges, constant tags), `test_issue_7889`
-  (swizzle of swizzle, SOA swizzle), `test_issue_8152` (array-backed bit_set
-  iteration: "index out of bounds"), `test_issue_swizzle_multi_assign`,
-  `test_issue_asm_written_inputs`: odinc test failures (exit 1).
-- `test_issue_udivmod128_zero_divisor`: both crash (odinc 136 vs oracle 132).
-- `test_issue_8819`, `test_paths_prefix_map`: oracle crashes/needs special
-  flags; not an odinc defect.
+Current sweep (re-run at `d7d36e8` + round 11): 95 PASS, 79 PASS (both reject),
+66 OUR_BUILD_FAIL, 34 ORACLE_FAIL, 8 SKIP and 2 DIFF, neither an odinc defect:
+
+- `test_issue_udivmod128_zero_divisor`: both crash on the zero divisor (odinc
+  SIGFPE 136, oracle SIGILL 132 from `ud2`) - undefined behaviour.
+- `test_issue_8819`: the oracle crashes (SIGILL 132) while odinc rejects the
+  merged program with a diagnostic (exit 1).
 
 ### tests/parapoly
 
-Build fails; the errors are grouped by feature in the suite summary above. The
-package's own header documents that it is not part of official CI.
+PASS: the merged harness source builds and runs under odinc with
+`PASSED 23` (re-checked in round 11). The package's own header documents that it
+is not part of official CI.
 
 ### tests/abi
 

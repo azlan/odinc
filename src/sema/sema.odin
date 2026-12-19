@@ -6037,6 +6037,40 @@ diag.add(env.diags, e.pos, "cannot resolve implicit selector '.%s'", e.name)
 			}
 			return Const_Value{type = target, float_value = fv}, true
 		}
+		if (tk == .Soa && ak == .Array) || (tk == .Array && ak == .Soa) {
+			soa_id := target if tk == .Soa else operand.type
+			arr_id := operand.type if tk == .Soa else target
+			if soa_aos_compatible(env.tt, soa_id, arr_id) {
+				// Prefer the aggregate initializer, which coerces struct fields
+				// to their declared types; the plain constant image of a
+				// struct literal keeps untyped field bits uncoerced.
+				src_size := types.size_of(env.tt, operand.type)
+				src_bytes := operand.bytes
+				owned_src := make([]u8, src_size)
+				defer delete(owned_src)
+				tmp_inits := make([dynamic]checked.Global_Init, 0, 4)
+				nd_cast := len(env.diags.items)
+				ok_cs := const_eval_aggregate_into(env, e.left, operand.type, owned_src, 0, &tmp_inits)
+				if ok_cs && len(tmp_inits) == 0 {
+					src_bytes = owned_src
+				} else {
+					resize(&env.diags.items, nd_cast)
+					for it_cast in tmp_inits {
+						if it_cast.bytes != nil {
+							delete(it_cast.bytes)
+						}
+					}
+				}
+				delete(tmp_inits)
+				if src_bytes == nil {
+					diag.add(env.diags, e.pos, "cannot cast constant of type %s to %s", type_name(env.tt, operand.type), type_name(env.tt, target))
+					return {}, false
+				}
+				dst := make([]u8, types.size_of(env.tt, target))
+				transpose_soa_aos(env.tt, dst, src_bytes, soa_id, arr_id, ak == .Soa)
+				return Const_Value{type = target, bytes = dst}, true
+			}
+		}
 		diag.add(env.diags, e.pos, "cannot cast constant of type %s to %s", type_name(env.tt, operand.type), type_name(env.tt, target))
 		return {}, false
 	}
@@ -6343,6 +6377,18 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 					copy(out_bytes, buf_ac)
 					return Const_Value{type = arr_type_ac, bytes = out_bytes}, true
 				}
+			}
+			if arr_type_ac != types.INVALID && types.kind_of(env.tt, strip_distinct_id(env.tt, arr_type_ac)) == .Soa && types.info_of(env.tt, strip_distinct_id(env.tt, arr_type_ac)).soa_kind == 1 {
+				// A fixed #soa literal: build the column image with the
+				// aggregate initializer (which scatters elements).
+				buf_soa := make([]u8, types.size_of(env.tt, arr_type_ac))
+				inits_soa := make([dynamic]checked.Global_Init, 0, 4)
+				defer delete(inits_soa)
+				if !const_eval_aggregate_into(env, e, arr_type_ac, buf_soa, 0, &inits_soa) || len(inits_soa) > 0 {
+					delete(buf_soa)
+					return {}, false
+				}
+				return Const_Value{type = arr_type_ac, bytes = buf_soa}, true
 			}
 		}
 diag.add(env.diags, e.pos, "expression is not a compile-time constant")
@@ -6727,7 +6773,51 @@ read_le_u64_sized :: proc(bytes: []u8, off, size: int) -> u64 {
 	return v
 }
 
+// soa_aos_compatible reports whether `[N]T` and `#soa[N]T` are element-wise
+// convertible: a fixed SOA array with the same length and element type.
 @(private)
+soa_aos_compatible :: proc(tt: ^types.Table, soa_id: types.ID, arr_id: types.ID) -> bool {
+	sb := strip_distinct_id(tt, soa_id)
+	ab := strip_distinct_id(tt, arr_id)
+	if types.kind_of(tt, sb) != .Soa || types.kind_of(tt, ab) != .Array {
+		return false
+	}
+	si := types.info_of(tt, sb)
+	ai := types.info_of(tt, ab)
+	if si.soa_kind != 1 || si.array_len != ai.array_len {
+		return false
+	}
+	return strip_distinct_id(tt, si.elem) == strip_distinct_id(tt, ai.elem)
+}
+
+// transpose_soa_aos copies between an AoS array image and the SoA column
+// image of the same bytes. `from_soa` selects the direction; dst must be at
+// least as large as src.
+@(private)
+transpose_soa_aos :: proc(tt: ^types.Table, dst: []u8, src: []u8, soa_id: types.ID, arr_id: types.ID, from_soa: bool) {
+	soa_base := strip_distinct_id(tt, soa_id)
+	info := types.info_of(tt, soa_base)
+	data := types.soa_data_current(tt, soa_base)
+	elem_base := strip_distinct_id(tt, info.elem)
+	elem_size := types.size_of(tt, info.elem)
+	leaves := types.soa_flatten_fields(tt, elem_base)
+	defer delete(leaves)
+	for i in 0 ..< info.array_len {
+		for leaf, li in leaves {
+			fsz := types.size_of(tt, leaf.type)
+			col := data.fields[li]
+			if col.offset + (i + 1) * fsz > len(dst) || i * elem_size + leaf.elem_offset + fsz > len(src) {
+				continue
+			}
+			if from_soa {
+				copy(dst[i * elem_size + leaf.elem_offset:i * elem_size + leaf.elem_offset + fsz], src[col.offset + i * fsz:col.offset + (i + 1) * fsz])
+			} else {
+				copy(dst[col.offset + i * fsz:col.offset + (i + 1) * fsz], src[i * elem_size + leaf.elem_offset:i * elem_size + leaf.elem_offset + fsz])
+			}
+		}
+	}
+}
+
 read_const_value_at :: proc(tt: ^types.Table, type_id: types.ID, bytes: []u8, off: int) -> (Const_Value, bool) {
 	if types.is_distinct(tt, type_id) {
 		base_t := strip_distinct_id(tt, type_id)
@@ -7587,11 +7677,24 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	case .Soa:
 		{
 			if e.kind != .Array_Literal && e.kind != .Set_Literal && e.kind != .Struct_Literal {
-				diag.add(env.diags, e.pos, "aggregate global initializer must be a %s literal", type_name(env.tt, expected))
+				// A non-literal expression that evaluates to the SOA value as
+				// a whole (e.g. `(#soa[N]T)(a)`).
+				nd_soa := len(env.diags.items)
+				val_soa, val_soa_ok := const_eval_expr(env, e, false)
+				if val_soa_ok && val_soa.bytes != nil && val_soa.type == expected {
+					n_soa := min(len(val_soa.bytes), len(dst) - base)
+					if n_soa > 0 {
+						copy(dst[base:base + n_soa], val_soa.bytes[:n_soa])
+					}
+					return true
+				}
+				if len(env.diags.items) == nd_soa {
+					diag.add(env.diags, e.pos, "aggregate global initializer must be a %s literal", type_name(env.tt, expected))
+				}
 				return false
 			}
 			soa_info_g := types.info_of(env.tt, strip_distinct_id(env.tt, expected))
-			soa_data_g := types.struct_data(env.tt, strip_distinct_id(env.tt, expected))
+			soa_data_g := types.soa_data_current(env.tt, strip_distinct_id(env.tt, expected))
 			elem_size_g := types.size_of(env.tt, soa_info_g.elem)
 			for arg_g, i_g in e.args {
 				if arg_g == nil {
@@ -10673,7 +10776,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		pt: types.ID = types.INVALID
 		pt_ok := true
 		if param.type_expr != nil {
+			ste_p := scoped_type_expr_begin(c, param.type_expr)
 			pt, pt_ok = resolve_type_expr(tt, param.type_expr, c.diags, "parameter type")
+			scoped_type_expr_end(c, &ste_p)
 		} else if param.default_expr != nil {
 			pt, pt_ok = infer_default_param_type(tt, param.default_expr, c.diags, param.name_pos, param.name, c.program, c)
 		} else if is_dollar_param {
@@ -10717,7 +10822,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		for &rp in decl.returns {
 			rtype := types.INVALID
 			if rp.type_expr != nil {
+				ste_r := scoped_type_expr_begin(c, rp.type_expr)
 				rt, rt_ok := resolve_type_expr(tt, rp.type_expr, c.diags, "return type")
+				scoped_type_expr_end(c, &ste_r)
 				if !rt_ok || rt == types.VOID {
 					sig_ok = false
 				} else {
@@ -10741,7 +10848,9 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 			append_fast(&cp.returns, checked.Return_Info{type = rtype, name = rp.name, local = local_index, default_expr = rp.default_expr})
 		}
 	} else if decl.return_type != nil {
+		ste_rt := scoped_type_expr_begin(c, decl.return_type)
 		rt, rt_ok := resolve_type_expr(tt, decl.return_type, c.diags, "return type")
+		scoped_type_expr_end(c, &ste_rt)
 		rtype := rt
 		if !rt_ok || rt == types.VOID {
 			sig_ok = false
@@ -12603,9 +12712,13 @@ layout_bit_field :: proc(tt: ^types.Table, const_env: ^Const_Env, diags: ^diag.L
 	if !back_ok || backing == types.INVALID || backing == types.VOID {
 		return false
 	}
+	// The backing is an integer or an array of integers (the array's elements
+	// are packed LSB-first, like one wide little-endian integer).
 	if !types.is_integer(tt, backing) {
-		diag.add(diags, backing_te.pos, "bit_field backing type must be an integer type")
-		return false
+		if types.kind_of(tt, backing) != .Array || !types.is_integer(tt, types.elem_of(tt, backing)) {
+			diag.add(diags, backing_te.pos, "bit_field backing type must be an integer or an array of an integer")
+			return false
+		}
 	}
 	size := types.size_of(tt, backing)
 	align := types.align_of(tt, backing)
@@ -14301,6 +14414,11 @@ find_array_len_enum :: proc(tt: ^types.Table, name: string) -> types.ID {
 
 resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.List) -> (int, bool) {
 	if te.array_len_expr != nil {
+		// [len(value)]T / [size_of(value)]T: sema evaluated it against the
+		// live scope before this resolution (scoped_type_expr_begin).
+		if sv, sv_ok := tt.scoped_expr_values[uintptr(te.array_len_expr)]; sv_ok && sv.has_int {
+			return sv.int_value, true
+		}
 		if tt.array_len_consts == nil {
 			// The map is filled per package during the preamble, which can
 			// run after an early layout pass. Lengths that do not need it
@@ -15102,6 +15220,14 @@ eval_array_len_scoped :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 				if tid_ok {
 					return types.size_of(&c.program.types, tid) if e.name == "size_of" else types.align_of(&c.program.types, tid), true
 				}
+				// The argument parsed as a type but names a value of the
+				// current scope (size_of(local)): use the local's type.
+				if arg.type_expr.kind == .Named && c.procedure != nil {
+					if li_sz := scopes_lookup(&c.scopes, arg.type_expr.name); li_sz >= 0 && li_sz < len(c.procedure.locals) {
+						lt_sz := c.procedure.locals[li_sz].type
+						return types.size_of(&c.program.types, lt_sz) if e.name == "size_of" else types.align_of(&c.program.types, lt_sz), true
+					}
+				}
 				return 0, false
 			}
 			saved_diags := len(c.diags.items)
@@ -15141,6 +15267,160 @@ eval_array_len_scoped :: proc(c: ^Checker, e: ^ast.Expr) -> (int, bool) {
 		return 0, false
 	}
 	return 0, false
+}
+
+// Save state of enclosing_scope_push: the procedure (and its locals) that was
+// made visible and the scope entries it added.
+@(private)
+Enclosing_Scope_Save :: struct {
+	procedure: ^checked.Procedure,
+	n_entries: int,
+}
+
+// enclosing_scope_push makes the locals of the procedure enclosing
+// file.procs[apd_index] visible (those declared before the nested procedure's
+// position) while a hoisted nested procedure's signature is resolved. Nested
+// procedures are checked from the flat procedure list, where the lexical
+// scope of their declaration point is otherwise lost.
+@(private)
+enclosing_scope_push :: proc(c: ^Checker, apd_index: int, proc_index_of_apd: []int, enc_pre: int = -1) -> Enclosing_Scope_Save {
+	save := Enclosing_Scope_Save{procedure = c.procedure, n_entries = len(c.scopes.entries)}
+	if c.ast_file == nil || apd_index < 0 || apd_index >= len(c.ast_file.procs) {
+		return save
+	}
+	apd := &c.ast_file.procs[apd_index]
+	// Only nested procedures need their enclosing scope; a top-level proc
+	// would make enclosing_proc_index scan the whole merged procedure list.
+	if apd.parent_proc_name == "" {
+		return save
+	}
+	enc := enc_pre
+	if enc < 0 {
+		enc = enclosing_proc_index(c.ast_file, apd.pos, pkg_number(apd.name), apd_index)
+	}
+	if enc < 0 || enc >= len(proc_index_of_apd) || proc_index_of_apd[enc] < 0 || proc_index_of_apd[enc] >= len(c.program.procs) {
+		return save
+	}
+	ep := &c.program.procs[proc_index_of_apd[enc]]
+	c.procedure = ep
+	for &loc, li in ep.locals {
+		if loc.name == "" || loc.name == "_" || loc.pos > apd.pos {
+			continue
+		}
+		append_fast(&c.scopes.entries, Scope_Entry{name = loc.name, local = li})
+	}
+	return save
+}
+
+@(private)
+enclosing_scope_pop :: proc(c: ^Checker, save: Enclosing_Scope_Save) {
+	c.procedure = save.procedure
+	resize(&c.scopes.entries, save.n_entries)
+}
+
+// Scoped type expressions: `type_of(v)`, `[len(v)]T` and `[size_of(v)]T`
+// name values of the current scope, which the scope-free type resolver cannot
+// see. Before resolving such a type expression, evaluate the value expressions
+// against the live scope and record the results in the type table; the
+// resolver reads them back (resolve_type_expr's Type_Of_Expr case and
+// resolve_array_len). The entries are removed afterwards, so a later
+// resolution in another scope starts fresh.
+@(private)
+Scoped_Type_Expr :: struct {
+	added: [dynamic]uintptr,
+}
+
+@(private)
+scoped_type_expr_begin :: proc(c: ^Checker, te: ^ast.Type_Expr) -> Scoped_Type_Expr {
+	res: Scoped_Type_Expr
+	scoped_type_expr_prime(c, te, &res.added)
+	return res
+}
+
+@(private)
+scoped_type_expr_end :: proc(c: ^Checker, s: ^Scoped_Type_Expr) {
+	for k in s.added {
+		delete_key(&c.program.types.scoped_expr_values, k)
+	}
+	delete(s.added)
+}
+
+@(private)
+scoped_type_expr_prime :: proc(c: ^Checker, te: ^ast.Type_Expr, added: ^[dynamic]uintptr) {
+	if te == nil {
+		return
+	}
+	if te.kind == .Type_Of_Expr && te.array_len_expr != nil {
+		scoped_expr_prime_type(c, te.array_len_expr, added)
+	}
+	if te.kind != .Type_Of_Expr && te.array_len_expr != nil {
+		scoped_expr_prime_int(c, te.array_len_expr, added)
+	}
+	scoped_type_expr_prime(c, te.elem, added)
+	scoped_type_expr_prime(c, te.key_elem, added)
+	scoped_type_expr_prime(c, te.bitset_underlying_te, added)
+	for ta in te.type_args {
+		scoped_type_expr_prime(c, ta, added)
+	}
+	for &p in te.proc_params {
+		scoped_type_expr_prime(c, p.type_expr, added)
+	}
+	for &p in te.proc_returns {
+		scoped_type_expr_prime(c, p.type_expr, added)
+	}
+	for &f in te.anon_fields {
+		scoped_type_expr_prime(c, f.type_expr, added)
+	}
+	scoped_type_expr_prime(c, te.anon_bit_backing, added)
+	scoped_type_expr_prime(c, te.when_else, added)
+}
+
+@(private)
+scoped_expr_run :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
+	// Check on a copy with scratch diagnostics: a failed speculative check
+	// must not leak an error or mutate the checker's state.
+	scratch: diag.List
+	defer diag.destroy(&scratch)
+	cc := c^
+	cc.diags = &scratch
+	cc.expected_type = types.INVALID
+	return check_expr(&cc, e, false)
+}
+
+@(private)
+scoped_expr_prime_type :: proc(c: ^Checker, e: ^ast.Expr, added: ^[dynamic]uintptr) {
+	if e == nil {
+		return
+	}
+	key := uintptr(e)
+	if _, exists := c.program.types.scoped_expr_values[key]; exists {
+		return
+	}
+	if ce := scoped_expr_run(c, e); ce != nil && ce.type != types.INVALID {
+		c.program.types.scoped_expr_values[key] = types.Scoped_Expr_Value{type = ce.type}
+		append_fast(added, key)
+	}
+}
+
+@(private)
+scoped_expr_prime_int :: proc(c: ^Checker, e: ^ast.Expr, added: ^[dynamic]uintptr) {
+	if e == nil {
+		return
+	}
+	if expr_has_poly_ref(e) {
+		// A polymorphic length is resolved per instantiation by
+		// resolve_array_len (from the substitution stack), never from a
+		// scope snapshot.
+		return
+	}
+	key := uintptr(e)
+	if _, exists := c.program.types.scoped_expr_values[key]; exists {
+		return
+	}
+	if v, vok := eval_array_len_scoped(c, e); vok {
+		c.program.types.scoped_expr_values[key] = types.Scoped_Expr_Value{int_value = v, has_int = true}
+		append_fast(added, key)
+	}
 }
 
 @(private)
@@ -15807,6 +16087,13 @@ resolve_type_expr :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		if operand != nil && operand.kind == .Ident {
 			if id2, found2 := type_id_from_name(tt, operand.name); found2 {
 				return id2, true
+			}
+		}
+		// type_of(value): sema evaluated the operand against the live scope
+		// before this resolution (scoped_type_expr_begin).
+		if operand != nil {
+			if sv, sv_ok := tt.scoped_expr_values[uintptr(operand)]; sv_ok && sv.type != types.INVALID {
+				return sv.type, true
 			}
 		}
 		diag.add(diags, te.pos, "type_of requires a type name")
@@ -20128,6 +20415,14 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 		}
 		saved_exp_cast := c.expected_type
 		c.expected_type = types.INVALID
+		// `(#soa[N]T)({...})`: an untyped brace literal operand is the AoS
+		// array the cast transposes.
+		if types.kind_of(&c.program.types, target) == .Soa && e.left != nil && (e.left.kind == .Set_Literal || e.left.kind == .Array_Literal) && e.left.type_expr == nil {
+			sinfo_cast := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, target))
+			if sinfo_cast.soa_kind == 1 {
+				c.expected_type = types.add_array(&c.program.types, sinfo_cast.elem, sinfo_cast.array_len)
+			}
+		}
 		operand := check_expr(c, e.left, false)
 		c.expected_type = saved_exp_cast
 		if operand == nil {
@@ -20231,6 +20526,39 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				out.type = target
 				out.pos = e.pos
 				out.left = operand
+				return out
+			}
+		}
+		if (tk == .Soa && ak == .Array) || (tk == .Array && ak == .Soa) {
+			soa_id := target if tk == .Soa else operand.type
+			arr_id := operand.type if tk == .Soa else target
+			if soa_aos_compatible(&c.program.types, soa_id, arr_id) {
+				// The layouts differ (columns vs elements), so this is a real
+				// copy, not a transmute. Desugar into an aggregate literal
+				// that the existing literal emitters already transpose:
+				// `#soa[N]T{a[0], a[1], ...}` scatters each element into its
+				// columns and `[N]T{s[0], s[1], ...}` gathers them.
+				n_cv := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arr_id)).array_len
+				elem_t_cv := types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, arr_id))
+				out := new_expr(c)
+				out.kind = .Array_Literal
+				out.pos = e.pos
+				out.type = target
+				out.args = make([]^checked.Expr, n_cv)
+				for i_cv in 0 ..< n_cv {
+					idx_cv := new_expr(c)
+					idx_cv.kind = .Int_Literal
+					idx_cv.type = types.INT
+					idx_cv.pos = e.pos
+					idx_cv.int_value = u64(i_cv)
+					ie_cv := new_expr(c)
+					ie_cv.kind = .Index
+					ie_cv.pos = e.pos
+					ie_cv.left = operand
+					ie_cv.right = idx_cv
+					ie_cv.type = elem_t_cv
+					out.args[i_cv] = ie_cv
+				}
 				return out
 			}
 		}
@@ -29893,8 +30221,10 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 			declared_type := types.INVALID
 			if stmt.type_expr != nil {
 				subst_sizeof_type_locals(c, stmt.type_expr)
-			try_scoped_array_len(c, stmt.type_expr)
+				try_scoped_array_len(c, stmt.type_expr)
+				ste := scoped_type_expr_begin(c, stmt.type_expr)
 				t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
+				scoped_type_expr_end(c, &ste)
 				if !t_ok {
 					return nil, false
 				}
@@ -30083,7 +30413,9 @@ check_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) -> (^checked.Stmt, bool) {
 		if stmt.type_expr != nil {
 			subst_sizeof_type_locals(c, stmt.type_expr)
 			try_scoped_array_len(c, stmt.type_expr)
+			ste := scoped_type_expr_begin(c, stmt.type_expr)
 			t, t_ok := resolve_type_expr(&c.program.types, stmt.type_expr, c.diags, "local type")
+			scoped_type_expr_end(c, &ste)
 			if !t_ok {
 				return nil, false
 			}
@@ -33792,10 +34124,12 @@ enclosing_proc_index :: proc(file: ^ast.File, pos: int, pkg: int, exclude: int =
 	best := -1
 	best_span := 0
 	for &p, i in file.procs {
-		if i == exclude || pkg_number(p.name) != pkg {
+		if i == exclude {
 			continue
 		}
-		if p.pos <= pos && pos < p.end_pos {
+		// Range test first: pkg_number scans the (long) mangled name, so it is
+		// only worth calling for the few procedures containing pos.
+		if p.pos <= pos && pos < p.end_pos && pkg_number(p.name) == pkg {
 			span := p.end_pos - p.pos
 			if best < 0 || span < best_span {
 				best = i
@@ -35884,11 +36218,19 @@ types.add_alias(&program.types, cd.name, tid)
 
 
 
+		enc_sig := -1
+		if apd.parent_proc_name != "" {
+			enc_sig = enclosing_proc_index(file, apd.pos, pkg_number(apd.name), apd_index)
+		}
 		for &param in apd.params {
 			ptype: types.ID = types.INVALID
 			ptype_ok := true
 			if param.type_expr != nil {
+				enc_save := enclosing_scope_push(&tmp_c, apd_index, proc_index_of_apd[:], enc_sig)
+				ste_p := scoped_type_expr_begin(&tmp_c, param.type_expr)
 				ptype, ptype_ok = resolve_type_expr(&program.types, param.type_expr, diags, "parameter type")
+				scoped_type_expr_end(&tmp_c, &ste_p)
+				enclosing_scope_pop(&tmp_c, enc_save)
 			} else if param.default_expr != nil {
 				ptype, ptype_ok = infer_default_param_type(&program.types, param.default_expr, diags, param.name_pos, param.name, &program, &tmp_c)
 				if !ptype_ok {
@@ -35932,7 +36274,11 @@ types.add_alias(&program.types, cd.name, tid)
 			for &rp in apd.returns {
 				rtype := types.INVALID
 				if rp.type_expr != nil {
+					enc_save_r := enclosing_scope_push(&tmp_c, apd_index, proc_index_of_apd[:], enc_sig)
+					ste_r := scoped_type_expr_begin(&tmp_c, rp.type_expr)
 					rt, rt_ok := resolve_type_expr(&program.types, rp.type_expr, diags, "return type")
+					scoped_type_expr_end(&tmp_c, &ste_r)
+					enclosing_scope_pop(&tmp_c, enc_save_r)
 					if !rt_ok || rt == types.VOID {
 						valid = false
 					} else {
@@ -35959,7 +36305,11 @@ types.add_alias(&program.types, cd.name, tid)
 			if apd.return_type.name == "never" {
 				cp.is_never = true
 			}
+			enc_save_rt := enclosing_scope_push(&tmp_c, apd_index, proc_index_of_apd[:], enc_sig)
+			ste_rt2 := scoped_type_expr_begin(&tmp_c, apd.return_type)
 			rtype, rtype_ok := resolve_type_expr(&program.types, apd.return_type, diags, "return type")
+			scoped_type_expr_end(&tmp_c, &ste_rt2)
+			enclosing_scope_pop(&tmp_c, enc_save_rt)
 			if !rtype_ok || (rtype == types.VOID && apd.return_type.name != "never") {
 				valid = false
 				rtype = types.INVALID

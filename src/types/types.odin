@@ -275,6 +275,21 @@ Table :: struct {
 	// map probe - and hashing the whole name - is skipped.
 	int_subst_max_len: int,
 	subst_max_len:     int,
+	// Value-scope-dependent results for expressions in type position
+	// (`type_of(v)`, `[len(v)]T`, `[size_of(v)]T`): sema evaluates them
+	// against the live scope and the scope-free type resolver reads them
+	// back. Keyed by AST expr address; sema removes the entries it added
+	// when the scoped resolution ends.
+	scoped_expr_values: map[uintptr]Scoped_Expr_Value,
+}
+
+// One evaluated expression in type position. `has_int` distinguishes a
+// resolved array length from a type-only entry (the zero int value is a
+// valid length).
+Scoped_Expr_Value :: struct {
+	type:      ID,
+	int_value: int,
+	has_int:   bool,
 }
 
 table_init :: proc(t: ^Table) {
@@ -296,6 +311,7 @@ table_init :: proc(t: ^Table) {
 	t.anon_union_ids = make(map[uintptr]ID)
 	t.anon_union_shapes = make(map[string]ID)
 	t.anon_enum_ids = make(map[uintptr]ID)
+	t.scoped_expr_values = make(map[uintptr]Scoped_Expr_Value)
 	append_fast(&t.infos, Info{kind = .Invalid, name = "<invalid>"})
 	append_fast(&t.infos, Info{kind = .Void, name = "void"})
 	append_fast(&t.infos, Info{kind = .Int, size = 8, align = 8, name = "int"})
@@ -1721,6 +1737,17 @@ soa_rebuild_fields :: proc(t: ^Table, id: ID) {
 	} else {
 		data.complete = true
 	}
+}
+
+// soa_data_current returns a SOA type's struct data, rebuilding its columns
+// first when the element type was completed after the SOA type was created
+// (the layout is built lazily, like unions).
+soa_data_current :: proc(t: ^Table, id: ID) -> ^Struct_Data {
+	info := info_of(t, id)
+	if !t.structs[info.struct_index].complete {
+		soa_rebuild_fields(t, id)
+	}
+	return &t.structs[info.struct_index]
 }
 
 add_soa :: proc(t: ^Table, elem: ID, soa_kind: u8, n: int) -> ID {

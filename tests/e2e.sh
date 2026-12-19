@@ -10489,6 +10489,62 @@ main :: proc() -> int {
 	return 42
 }'
 
+# (#soa[N]T)(a) and ([N]T)(s) transpose between the element and column
+# layouts (mixed field sizes, constants and globals included).
+build_and_run soa_array_conversions 42 'package main
+P :: struct { x: f32, y: u32, z: f64 }
+g_from_array := (#soa[2]P)([2]P{{1, 2, 3}, {4, 5, 6}})
+g_from_soa := ([2]P)(#soa[2]P{{1, 2, 3}, {4, 5, 6}})
+main :: proc() -> int {
+	a: [4]P
+	for &v, i in a { v = {f32(i + 1), u32(i + 1), f64(i + 1)} }
+	s := (#soa[4]P)(a)
+	if s.x[3] != 4 || s.y[1] != 2 || s.z[0] != 1 { return 1 }
+	for i in 0 ..< 4 {
+		if s[i] != a[i] { return 2 }
+	}
+	back := ([4]P)(s)
+	if back != a { return 3 }
+	if g_from_array[1] != (P{4, 5, 6}) { return 4 }
+	if g_from_soa[0] != (P{1, 2, 3}) { return 5 }
+	c := (#soa[2]P)([2]P{{1, 2, 3}, {4, 5, 6}})
+	if c[1] != (P{4, 5, 6}) { return 6 }
+	l := [3][2]f32{{1, 2}, {3, 4}, {5, 6}}
+	ls := (#soa[3][2]f32)(l)
+	if ls.y[2] != 6 { return 7 }
+	if ([3][2]f32)(ls) != l { return 8 }
+	return 42
+}'
+
+# An array of an integer is a valid bit_field backing type.
+build_and_run bit_field_array_backing 42 'package main
+BF :: bit_field [2]u16 { a: u8 | 5, b: u8 | 5 }
+main :: proc() -> int {
+	v := u8(31)
+	x := BF{ b = v, a = 1 }
+	if x.a != 1 || x.b != 31 { return 1 }
+	y := BF{ b = 31, a = 1 }
+	if y.a != 1 || y.b != 31 { return 2 }
+	if size_of(BF) != 4 || align_of(BF) != 2 { return 3 }
+	return 42
+}'
+
+# type_of(value) and [len(value)]T in type position resolve against the
+# enclosing scope.
+build_and_run scoped_type_exprs 42 'package main
+main :: proc() -> int {
+	arr: [4]u8
+	n: i16
+	p: proc(x: type_of(n)) -> type_of(arr)
+	q: proc(x: [len(arr)]int, y: [size_of(n)]type_of(n))
+	if size_of(p) != 8 || size_of(q) != 8 { return 1 }
+	if type_of(p) != (proc(x: i16) -> [4]u8) { return 2 }
+	if type_of(q) != (proc(x: [4]int, y: [2]i16)) { return 3 }
+	nested: [2][len(arr)]int
+	if len(nested[0]) != 4 { return 4 }
+	return 42
+}'
+
 # A keyed fixed capacity dynamic literal has length one past its highest given
 # index, not the number of given values.
 build_and_run fixed_cap_dynamic_keyed_len 42 'package main
