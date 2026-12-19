@@ -2318,9 +2318,10 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 	br(&l.b, done_bb)
 	switch_block(&l.b, done_bb)
 	l.terminated = false
-	if hdr != INVALID_VALUE {
-		mem_zero(&l.b, hdr, i64(types.size_of(l.tt, e.left.type)))
-	}
+	// The header is left as is: the official runtime's delete_* procedures
+	// take the header by value and never clear the caller's copy, so a len
+	// read after `delete` still sees the old value (SOA is the exception and
+	// falls back to the direct emitter).
 }
 
 // lower_make lowers `make(T, len[, cap][, allocator])` for slices and dynamic
