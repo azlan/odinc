@@ -339,6 +339,41 @@ Remaining gap to the oracle: **981.5 / 308.6 = 3.2x** instructions (was 5.4x
 before phase 1). Verified: official crypto output differential identical
 (0 failing tests), self-host fixed point byte-identical.
 
+## Phase 3 results (2026-12-19): multi-return sentinels, packed SIMD
+
+### The self-host crash in multi-return splicing: root cause
+
+`new_stmt` leaves `local`/`key_local`/`value_local` at 0, but -1 means
+"absent". A spliced callee containing `for ch in s` (no key variable) was
+copied with `key_local == 0`, so the For_String emitter wrote the
+string-iteration state into the caller's local 0 - a parameter. That is a
+layout-dependent corruption, which is why it crashed only in some compiler
+builds. `45040fa` preserves the -1 sentinels (and copies `no_defer_scope`).
+
+With the fix, multi-return splicing reaches a byte-identical self-host fixed
+point even with the straight-line restriction removed. The restriction
+stays anyway: without it the merged crypto suite still miscompiles
+(`crypto/noise` panics with "invalid state for WriteMessage"), a second,
+still open bug.
+
+### Packed SIMD integer ops
+
+`emit_simd_arith_mem` scalarized integer vectors lane by lane (a `u32x4`
+add was 4 lanes x ~6 instructions) although float vectors already used SSE.
+Every 16-byte chunk now uses the SSE2 packed op when the operation is
+exactly element-wise (`paddb/w/d/q`, `psubb/w/d/q`, `pand`, `por`, `pxor`);
+tail lanes stay scalar.
+
+| | det bench | crypto suite |
+| --- | ---: | ---: |
+| before | 13,470.6 M | 981.5 G (N=2, phase 2) |
+| packed SIMD | **13,086.3 M (-2.85%)** | 1107.1 G (N=2, +-13.4%) |
+
+The deterministic bench repeats to +-0.00%, so its 2.85% is a real,
+repeatable win; the suite difference is inside its random-input noise and
+cannot resolve it. What remains in `_dq_round_simd128` is the rotates
+(vector-count shifts, still scalar per lane) and the shuffles.
+
 ## Workstreams, ranked by expected payoff
 
 *Phase 0 re-ranks these: SSA reaches only ~25% of executed instructions and is
