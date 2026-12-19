@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Differential parser harness for the experimental parser2 port.
+# Differential parser harness for the parser2 frontend.
 #
 # Compares, per file:
 #   oracle      official Odin compiler (odin check <file> -file -no-entry-point)
-#   parser2     src/parser2, the experimental port of the official parser
-#   production  src/parser, the parser used by the default odinc pipeline
+#   parser2     src/parser2, the port of the official parser over lexer2
 #
 # The oracle runs the full official frontend. A file that fails only in the
 # checker (no "Syntax Error" in the output) still counts as parse-accepted;
@@ -15,7 +14,6 @@
 #   --sample N        official files to sample (default 100)
 #   --no-official     skip the official Odin tests/core corpus
 #   --no-own          skip the repo corpus (src/** and tests/src)
-#   --no-production   skip the production parser (faster; parser2 only)
 #   --corpus PATH     add a file or directory to the corpus (repeatable)
 #   --jobs N          parallel workers (default: nproc)
 #   --all             print every file in the table, not only mismatches
@@ -45,7 +43,6 @@ SAMPLE=100
 FULL=0
 USE_OFFICIAL=1
 USE_OWN=1
-USE_PRODUCTION=1
 SHOW_ALL=0
 QUIET=0
 DUMP_DIR=""
@@ -66,7 +63,6 @@ while [ $# -gt 0 ]; do
 	--sample) SAMPLE="$2"; shift ;;
 	--no-official) USE_OFFICIAL=0 ;;
 	--no-own) USE_OWN=0 ;;
-	--no-production) USE_PRODUCTION=0 ;;
 	--corpus) EXTRA_CORPUS+=("$2"); shift ;;
 	--jobs) JOBS="$2"; shift ;;
 	--all) SHOW_ALL=1 ;;
@@ -153,11 +149,10 @@ source_fingerprint() {
 		xargs -r stat -c '%n %s %Y' | sha256sum | cut -d' ' -f1
 }
 COMMON_PARSER_SOURCES=(
-	"$ROOT/src/lexer" "$ROOT/src/lexer2" "$ROOT/src/ast" "$ROOT/src/source" "$ROOT/src/diag"
+	"$ROOT/src/lexer2" "$ROOT/src/ast" "$ROOT/src/source" "$ROOT/src/diag"
 	"$ROOT/tools/parser2_diff/main.odin"
 )
 FP_P2=$(source_fingerprint "${COMMON_PARSER_SOURCES[@]}" "$ROOT/src/parser2")
-FP_PROD=$(source_fingerprint "${COMMON_PARSER_SOURCES[@]}" "$ROOT/src/parser")
 
 # ---------------------------------------------------------------------------
 # Corpus
@@ -259,44 +254,37 @@ oracle_one() {
 	fi
 }
 
-parser_one() { # idx mode
-	local idx=$1 mode=$2 path out code err fp key=""
+p2_one() { # idx
+	local idx=$1 path out code err key=""
 	path=$(<"$TMP/paths/$idx")
-	fp=$FP_PROD
-	if [ "$mode" = parser2 ]; then
-		fp=$FP_P2
-	fi
 	if [ "$NO_CACHE" = 0 ]; then
-		key=$({ printf '%s %s\n' "$fp" "$PARSE_TIMEOUT"; sha256sum "$path" 2>/dev/null; } | sha256sum | cut -d' ' -f1)
+		key=$({ printf '%s %s\n' "$FP_P2" "$PARSE_TIMEOUT"; sha256sum "$path" 2>/dev/null; } | sha256sum | cut -d' ' -f1)
 		if [ -f "$CACHE_DIR/parser/$key" ]; then
-			cp "$CACHE_DIR/parser/$key" "$TMP/parser/$idx.$mode"
+			cp "$CACHE_DIR/parser/$key" "$TMP/parser/$idx"
 			return
 		fi
 	fi
-	out=$(timeout "$PARSE_TIMEOUT" "$DRIVER" "$mode" "$path" 2>"$TMP/parser/$idx.$mode.err")
+	out=$(timeout "$PARSE_TIMEOUT" "$DRIVER" parser2 "$path" 2>"$TMP/parser/$idx.err")
 	code=$?
 	if [ "$code" -eq 0 ] && [ -n "$out" ]; then
-		printf '%s\n' "$out" >"$TMP/parser/$idx.$mode"
+		printf '%s\n' "$out" >"$TMP/parser/$idx"
 	else
 		if [ "$code" -eq 124 ]; then
 			err="parser timed out after ${PARSE_TIMEOUT}s"
 		else
 			err="driver crashed (exit $code)"
 		fi
-		if [ -s "$TMP/parser/$idx.$mode.err" ]; then
-			err="$err: $(head -c 200 "$TMP/parser/$idx.$mode.err" | flatten)"
+		if [ -s "$TMP/parser/$idx.err" ]; then
+			err="$err: $(head -c 200 "$TMP/parser/$idx.err" | flatten)"
 		fi
-		printf -- '-1\t0\t%s\t%s\n' "$err" "$path" >"$TMP/parser/$idx.$mode"
+		printf -- '-1\t0\t%s\t%s\n' "$err" "$path" >"$TMP/parser/$idx"
 	fi
 	if [ -n "$key" ]; then
 		mkdir -p "$CACHE_DIR/parser"
-		cp "$TMP/parser/$idx.$mode" "$CACHE_DIR/parser/.tmp.$key.$$"
+		cp "$TMP/parser/$idx" "$CACHE_DIR/parser/.tmp.$key.$$"
 		mv "$CACHE_DIR/parser/.tmp.$key.$$" "$CACHE_DIR/parser/$key"
 	fi
 }
-
-p2_one() { parser_one "$1" parser2; }
-prod_one() { parser_one "$1" production; }
 
 run_pool() { # specs of the form worker_function:index
 	local running=0 spec worker idx
@@ -315,13 +303,10 @@ run_pool() { # specs of the form worker_function:index
 
 mapfile -t INDICES <"$TMP/indices.txt"
 
-[ "$QUIET" = 1 ] || echo "parser2_diff: $COUNT files, $JOBS jobs (oracle + parser2$([ "$USE_PRODUCTION" = 1 ] && echo " + production parser"))"
+[ "$QUIET" = 1 ] || echo "parser2_diff: $COUNT files, $JOBS jobs (oracle + parser2)"
 SPECS=()
 for idx in "${INDICES[@]}"; do
 	SPECS+=("oracle_one:$idx" "p2_one:$idx")
-	if [ "$USE_PRODUCTION" = 1 ]; then
-		SPECS+=("prod_one:$idx")
-	fi
 done
 run_start=$(date +%s%N)
 run_pool "${SPECS[@]}"
@@ -336,17 +321,11 @@ for idx in "${INDICES[@]}"; do
 	path=$(<"$TMP/paths/$idx")
 	ostatus=MISSING omsg="-"
 	lex=0 p2=0 p2msg="-"
-	plex=0 prod=0 prodmsg="-"
 	IFS=$'\t' read -r ostatus omsg <"$TMP/oracle/$idx" || true
-	IFS=$'\t' read -r lex p2 p2msg _ <"$TMP/parser/$idx.parser2" || true
-	if [ "$USE_PRODUCTION" = 1 ]; then
-		IFS=$'\t' read -r plex prod prodmsg _ <"$TMP/parser/$idx.production" || true
-	else
-		plex=2 prod=0 prodmsg="-"
-	fi
-	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-		"$idx" "$ostatus" "$lex" "$p2" "$prod" \
-		"$p2msg" "$prodmsg" "$omsg" "$path" "$plex" >>"$TMP/joined.tsv"
+	IFS=$'\t' read -r lex p2 p2msg _ <"$TMP/parser/$idx" || true
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+		"$idx" "$ostatus" "$lex" "$p2" \
+		"$p2msg" "$omsg" "$path" >>"$TMP/joined.tsv"
 done
 
 # ---------------------------------------------------------------------------
@@ -382,16 +361,6 @@ relpath() {
 	fi
 }
 
-prod_label() {
-	local lex=$1 prod=$2
-	if [ "$lex" = 2 ]; then echo -
-	elif [ "$lex" = 0 ]; then echo lex
-	elif [ "$lex" = -1 ]; then echo CRASH
-	elif [ "$prod" = 1 ]; then echo ok
-	else echo FAIL
-	fi
-}
-
 is_divergent() {
 	local ostatus=$1 lex=$2 p2=$3
 	[ "$lex" = -1 ] && return 0
@@ -404,8 +373,8 @@ is_divergent() {
 }
 
 if [ "$QUIET" = 0 ]; then
-	printf '%-8s %-5s %-5s %s\n' ORACLE P2 PROD FILE
-	while IFS=$'\t' read -r idx ostatus lex p2 prod p2msg prodmsg omsg path plex; do
+	printf '%-8s %-5s %s\n' ORACLE P2 FILE
+	while IFS=$'\t' read -r idx ostatus lex p2 p2msg omsg path; do
 		if [ "$SHOW_ALL" = 1 ] || is_divergent "$ostatus" "$lex" "$p2"; then
 			rel=$(relpath "$path")
 			ogl=$(oracle_label "$ostatus")
@@ -415,8 +384,8 @@ if [ "$QUIET" = 0 ]; then
 			TIMEOUT) [ "$omsg" != "-" ] && detail="oracle: $omsg" ;;
 			*) [ "$p2msg" != "-" ] && detail="p2: $p2msg" ;;
 			esac
-			printf '%-8s %-5s %-5s %s%s\n' "$ogl" "$(p2_label "$lex" "$p2")" \
-				"$(prod_label "$plex" "$prod")" "$rel" \
+			printf '%-8s %-5s %s%s\n' "$ogl" "$(p2_label "$lex" "$p2")" \
+				"$rel" \
 				"${detail:+  [$detail]}"
 		fi
 	done <"$TMP/joined.tsv"
@@ -435,17 +404,9 @@ summarize() {
 		if (o == "ACCEPT" || o == "ACCEPT_CHECK") return p2 ? "aa" : "ar"
 		return p2 ? "ra" : "rr"
 	}
-	function pbucket(o, lex, prod) {
-		if (lex != 1) return ""
-		if (o == "ACCEPT" || o == "ACCEPT_CHECK") return prod ? "aa" : "ar"
-		return prod ? "ra" : "rr"
-	}
 	{
 		b = bucket($2, $3, $4)
 		c[b]++
-		if ($10 == -1) pc_crash++
-		bp = pbucket($2, $10, $5)
-		if (bp != "") pc[bp]++
 		if ($2 == "ACCEPT_CHECK") checks++
 		if ($2 == "ACCEPT") clean++
 		total++
@@ -465,15 +426,6 @@ summarize() {
 		printf "  oracle timeout      %5d\n", c["oracle_timeout"]
 		acc = c["aa"] + c["ar"]
 		if (acc > 0) printf "  parser2 accept rate on oracle-accepted: %d/%d (%.1f%%)\n", c["aa"], acc, 100.0 * c["aa"] / acc
-		printf "\n"
-		printf "oracle vs production parser (same corpus)\n"
-		printf "  accept/accept       %5d\n", pc["aa"]
-		printf "  accept/reject       %5d\n", pc["ar"]
-		printf "  reject/accept       %5d\n", pc["ra"]
-		printf "  reject/reject       %5d\n", pc["rr"]
-		printf "  production crash    %5d\n", pc_crash
-		pacc = pc["aa"] + pc["ar"]
-		if (pacc > 0) printf "  production accept rate on oracle-accepted: %d/%d (%.1f%%)\n", pc["aa"], pacc, 100.0 * pc["aa"] / pacc
 	}' "$TMP/joined.tsv"
 }
 
@@ -484,28 +436,28 @@ cat_lists() {
 	{
 		echo
 		echo "top parser2 diagnostics on INCOMPLETE files (oracle accepts, parser2 rejects)"
-		awk -F'\t' '$2 == "ACCEPT" || $2 == "ACCEPT_CHECK" { if ($4 == 0 && $3 == 1) print $6 }' "$TMP/joined.tsv" |
+		awk -F'\t' '$2 == "ACCEPT" || $2 == "ACCEPT_CHECK" { if ($4 == 0 && $3 == 1) print $5 }' "$TMP/joined.tsv" |
 			sed -E 's/^[0-9]+:[0-9]+ //; s/[0-9]+/N/g' | cut -c1-80 |
 			sort | uniq -c | sort -rn | head -15
 		echo
 		echo "top oracle diagnostics on UNSOUND files (oracle rejects, parser2 accepts)"
-		awk -F'\t' '$2 == "REJECT" && $4 == 1 && $3 == 1 { print $8 }' "$TMP/joined.tsv" |
+		awk -F'\t' '$2 == "REJECT" && $4 == 1 && $3 == 1 { print $6 }' "$TMP/joined.tsv" |
 			sed -E 's/[0-9]+/N/g' | cut -c1-80 |
 			sort | uniq -c | sort -rn | head -15
 		echo
 		echo "UNSOUND files (oracle rejects, parser2 accepts)"
-		awk -F'\t' '$2 == "REJECT" && $4 == 1 && $3 == 1 {printf "  %s  [%s]\n", $9, $8}' "$TMP/joined.tsv" |
+		awk -F'\t' '$2 == "REJECT" && $4 == 1 && $3 == 1 {printf "  %s  [%s]\n", $7, $6}' "$TMP/joined.tsv" |
 			head -20
 		echo
 		echo "files where a parser crashed (per-file process isolation)"
-		awk -F'\t' '$3 == -1 {printf "  %s  [parser2: %s]\n", $9, $6} $10 == -1 {printf "  %s  [production: %s]\n", $9, $7}' "$TMP/joined.tsv" |
+		awk -F'\t' '$3 == -1 {printf "  %s  [parser2: %s]\n", $7, $5}' "$TMP/joined.tsv" |
 			head -20
 		echo
 		echo "INCOMPLETE files by corpus area"
 		awk -v root="$ROOT" -v oroot="$ODIN_ROOT_DIR" -F'\t' '
 			$2 == "ACCEPT" || $2 == "ACCEPT_CHECK" {
 				if ($4 != 0 || $3 != 1) next
-				p = $9
+				p = $7
 				if (index(p, root "/") == 1) p = substr(p, length(root) + 2)
 				else if (oroot != "" && index(p, oroot "/") == 1) p = substr(p, length(oroot) + 2)
 				n = split(p, parts, "/")
@@ -524,7 +476,7 @@ if [ -n "$DUMP_DIR" ]; then
 	mkdir -p "$DUMP_DIR"
 	: >"$DUMP_DIR/manifest.txt"
 	n=0
-	while IFS=$'\t' read -r idx ostatus lex p2 prod p2msg prodmsg omsg path plex; do
+	while IFS=$'\t' read -r idx ostatus lex p2 p2msg omsg path; do
 		if ! is_divergent "$ostatus" "$lex" "$p2"; then
 			continue
 		fi
@@ -536,7 +488,6 @@ if [ -n "$DUMP_DIR" ]; then
 			echo "file: $path"
 			echo "oracle: $ostatus $omsg"
 			echo "parser2: $(p2_label "$lex" "$p2") $p2msg"
-			echo "production: $(prod_label "$lex" "$prod") $prodmsg"
 		} >"$dst.txt"
 		printf '%s\t%s\t%s\t%s\n' "$path" "$ostatus" "$p2" "$p2msg" >>"$DUMP_DIR/manifest.txt"
 		n=$((n + 1))
@@ -576,9 +527,8 @@ if [ -n "$REPORT_FILE" ]; then
 		echo "- Import-path resolution errors (\`Syntax Error: Path does not exist\`) are reported by"
 		echo "  the official parser but are loader concerns, not grammar: parser2 does not resolve"
 		echo "  imports, so these show up as UNSOUND even though the file's syntax is valid."
-		echo "- Each parser runs in its own process per file, so crashes are attributed to the"
-		echo "  file and parser that caused them; production-parser crashes listed above are"
-		echo "  pre-existing heap-corruption bugs in src/parser, independent of parser2."
+		echo "- Each file runs in its own process, so crashes are attributed to the"
+		echo "  file that caused them."
 		echo "- Results are cached under \`$CACHE_DIR\` keyed by file content and"
 		echo "  parser source fingerprints; use \`--no-cache\` to force a fresh run."
 	} >"$REPORT_FILE"

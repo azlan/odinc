@@ -43,8 +43,6 @@ code. `test` builds and runs a test file.
 | `-emit-llvm` | Emit LLVM IR text instead of an executable (with `-backend:llvm`) |
 | `-ssa-regalloc:linear\|spill` | SSA backend register allocation: linear scan (default) or all-spilled reference |
 | `-ssa-passes:basic\|off` | SSA backend optimization passes |
-| `-parser:parser2\|production` | Frontend: the default parser2 port of the official parser, or the production parser |
-| `-parser2-lexer:lexer2\|legacy` | Tokenizer used with parser2: the official-tokenizer port (default) or the legacy adapter |
 | `-lazy-bodies:on\|off` | Parse procedure bodies on demand |
 
 ### Environment variables
@@ -58,7 +56,6 @@ code. `test` builds and runs a test file.
 | `ODINC_BUILD_IFACE` | `0` disables interface-pruned builds (on by default) |
 | `ODINC_EMIT_REPLAY` | `0` disables persistent emission replay (on by default) |
 | `ODINC_PKG_EMIT_CACHE` | `0` disables the package emission store (on by default) |
-| `ODINC_PARSER` | `parser2` or `production` |
 | `ODINC_BACKEND` | `direct`, `ssa` or `llvm` |
 | `ODINC_SSA_REGALLOC` | `linear` or `spill` |
 | `ODINC_SSA_PASSES` | `basic` or `off` |

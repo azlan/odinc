@@ -17,8 +17,8 @@ import "core:os"
 import "core:strings"
 import "../../src/source"
 import "../../src/diag"
-import "../../src/lexer"
-import "../../src/parser"
+import "../../src/lexer2"
+import "../../src/parser2"
 import "../../src/ast"
 import "../../src/checked"
 import "../../src/types"
@@ -54,13 +54,23 @@ run_check :: proc(text, path: string, interfaces: ^sema.Package_Interfaces, prob
 	source.file_init(&file, path, text)
 	diags: diag.List
 	defer diag.destroy(&diags)
-	tokens := lexer.lex_all(&file, &diags)
+	tokens := lexer2.lex_all(&file, &diags)
 	defer delete(tokens)
 	if len(diags.items) > 0 {
 		return
 	}
-	f, parsed := parser.parse(&file, tokens, &diags)
-	if !parsed {
+	p2file := new(parser2.File)
+	p2ok: bool
+	p2file^, p2ok = parser2.parse_official(&file, tokens, &diags, false)
+	if !p2ok {
+		parser2.destroy_file(p2file)
+		free(p2file)
+		return
+	}
+	f, lowered := parser2.lower_file(p2file, &file, &diags, nil, 0, nil, nil, nil)
+	parser2.destroy_file(p2file)
+	free(p2file)
+	if !lowered || f == nil {
 		return
 	}
 	loaded, loaded_ok := packages.load_program(path, f, &diags)

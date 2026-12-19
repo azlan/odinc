@@ -1,17 +1,16 @@
-// Differential parser driver for the experimental parser2 port.
+// Differential parser driver: parser2 against the official compiler oracle.
 //
-// Usage: parser2_diff <parser2|production> <file.odin>...
+// Usage: parser2_diff <parser2|lower> <file.odin>...
 //
-// For every file this lexes the file once with the production lexer, runs the
-// requested parser over the token stream, and prints one tab-separated record:
+// For every file this lexes with lexer2, runs parser2 (optionally lowering to
+// ast.File) and prints one tab-separated record:
 //
 //   lex_ok  ok  first_diag  path
 //
 // where ok fields are 1/0 and first_diag is "-" when there is none. The shell
-// driver (tools/parser2_diff.sh) adds the official compiler oracle and
-// computes agreement. Running one parser per process keeps a crash in either
-// parser attributable to a single file (the production parser currently
-// aborts on a few large inputs).
+// driver (tools/parser2_diff.sh) runs the official compiler as the oracle and
+// computes agreement. Running one file per process keeps a crash attributable
+// to a single file.
 package main
 
 import "core:fmt"
@@ -19,9 +18,8 @@ import "core:os"
 
 import "../../src/ast"
 import "../../src/diag"
-import "../../src/lexer"
 import "../../src/lexer2"
-import "../../src/parser"
+import "../../src/packages"
 import "../../src/parser2"
 import "../../src/source"
 
@@ -75,29 +73,16 @@ run_file :: proc(mode: string, path: string) {
 	source.file_init(&file, path, string(data))
 	defer source.file_destroy(&file)
 
-	lex_diags: diag.List
-	defer diag.destroy(&lex_diags)
-	tokens := lexer.lex_all(&file, &lex_diags)
+	diags: diag.List
+	defer diag.destroy(&diags)
+	tokens := lexer2.lex_all(&file, &diags)
 	defer delete(tokens)
-	lex_ok := len(lex_diags.items) == 0
+	lex_ok := len(diags.items) == 0
 
 	ok := false
 	msg := "-"
-	diags: diag.List
-	defer diag.destroy(&diags)
-	switch mode {
-	case "ast":
-		f, prod_ok := parser.parse(&file, tokens, &diags)
-		ok = prod_ok
-		msg = first_diag(&file, &diags)
-		if f != nil {
-			fmt.print(parser2.dump_ast_file(f))
-			ast.destroy_file(f)
-		}
-	case "lower":
-		l2tokens := lexer2.lex_all(&file, &diags)
-		defer delete(l2tokens)
-		f2, p2_ok := parser2.parse_official(&file, l2tokens, &diags)
+	if lex_ok {
+		f2, p2_ok := parser2.parse_official(&file, tokens, &diags, false)
 		ok = p2_ok
 		msg = first_diag(&file, &diags)
 		if p2_ok && f2.is_ignored {
@@ -106,48 +91,37 @@ run_file :: proc(mode: string, path: string) {
 			parser2.destroy_file(&f2)
 			os.exit(3)
 		}
-		if p2_ok {
+		if p2_ok && mode == "lower" {
+			// Top-level names, as the driver's lowering environment sees them.
 			defined := make(map[string]bool)
-			depth := 0
-			for t, ti in tokens {
-				if t.kind == .LBrace { depth += 1 }
-				if t.kind == .RBrace { depth -= 1 }
-				if depth == 0 && t.kind == .Ident && ti + 1 < len(tokens) && tokens[ti + 1].kind == .Colon_Colon {
-					defined[file.text[t.pos:t.end]] = true
-				}
-			}
-			lf, lower_ok := parser2.lower_file(&f2, &file, &diags, defined)
+			type_names := make(map[string]bool)
+			value_names := make(map[string]bool)
+			names := make([dynamic]string)
+			tnames := make([dynamic]string)
+			vnames := make([dynamic]string)
+			imports := make([dynamic]packages.Scanned_Import)
+			packages.scan_source_meta(file.text, &names, &tnames, &vnames, &imports)
+			for n in names { defined[n] = true }
+			for n in tnames { type_names[n] = true }
+			for n in vnames { value_names[n] = true }
+			delete(names)
+			delete(tnames)
+			delete(vnames)
+			delete(imports)
+
+			lf, lower_ok := parser2.lower_file(&f2, &file, &diags, defined, 0, type_names, value_names, nil)
 			ok = lower_ok
 			msg = first_diag(&file, &diags)
 			if lf != nil {
 				fmt.print(parser2.dump_ast_file(lf))
+				ast.destroy_file(lf)
 			}
 		}
 		parser2.destroy_file(&f2)
-	case "parser2":
-		l2tokens := lexer2.lex_all(&file, &diags)
-		defer delete(l2tokens)
-		f, p2_ok := parser2.parse_official(&file, l2tokens, &diags)
-		ok = p2_ok
-		msg = first_diag(&file, &diags)
-		parser2.destroy_file(&f)
-	case "parser2-adapter":
-		// Reference/fallback: the retired adapter over the production lexer.
-		f, p2_ok := parser2.parse_official_adapted(&file, tokens, &diags)
-		ok = p2_ok
-		msg = first_diag(&file, &diags)
-		parser2.destroy_file(&f)
-	case "production":
-		f, prod_ok := parser.parse(&file, tokens, &diags)
-		ok = prod_ok
-		msg = first_diag(&file, &diags)
-		if f != nil {
-			ast.destroy_file(f)
-		}
 	}
 
 	fmt.printf("%d\t%d\t%s\t%s\n", b2i(lex_ok), b2i(ok), msg, path)
-	if (mode == "ast" || mode == "lower") && !ok {
+	if mode == "lower" && !ok {
 		os.exit(1)
 	}
 }
@@ -155,11 +129,11 @@ run_file :: proc(mode: string, path: string) {
 main :: proc() {
 	args := os.args
 	if len(args) < 3 {
-		fmt.eprintln("usage: parser2_diff <parser2|production> <file.odin>...")
+		fmt.eprintln("usage: parser2_diff <parser2|lower> <file.odin>...")
 		os.exit(2)
 	}
 	mode := args[1]
-	if mode != "parser2" && mode != "parser2-adapter" && mode != "production" && mode != "lower" && mode != "ast" {
+	if mode != "parser2" && mode != "lower" {
 		fmt.eprintfln("parser2_diff: unknown mode '%s'", mode)
 		os.exit(2)
 	}

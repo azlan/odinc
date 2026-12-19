@@ -951,18 +951,6 @@ _e2e_llvm_and_run() {
 	echo "ok   $name"
 }
 llvm_and_run() { e2e_run_async _e2e_llvm_and_run "$@"; }
-# Same case, compiled through the experimental parser2 frontend.
-_e2e_build_and_run_parser2() { ODINC_PARSER=parser2 _e2e_build_and_run "$@"; }
-build_and_run_parser2() { e2e_run_async _e2e_build_and_run_parser2 "$@"; }
-# Same case through both frontends. Used for asm programs so syntax parity
-# between the production parser and parser2 is covered by the default run, not
-# only by a whole-suite ODINC_PARSER=parser2 pass.
-_e2e_build_and_run_both() {
-	local name="$1" want="$2" text="$3"
-	_e2e_build_and_run "${name}_prod" "$want" "$text"
-	_e2e_build_and_run_parser2 "${name}_parser2" "$want" "$text"
-}
-build_and_run_both() { e2e_run_async _e2e_build_and_run_both "$@"; }
 expect_reject() { e2e_run_async _e2e_expect_reject "$@"; }
 build_and_run_output() { e2e_run_async _e2e_build_and_run_output "$@"; }
 build_and_run_with_binary_needle() { e2e_run_async _e2e_build_and_run_with_binary_needle "$@"; }
@@ -6907,7 +6895,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-build_and_run_parser2 nested_when_alias_parser2 42 'package main
+build_and_run nested_when_alias 42 'package main
 Shared :: struct($N: int, $W: typeid) { words: [N]W }
 items :: proc(a, s: []$E, left: int) -> int { return left }
 rotate :: proc(a, s: []$E, left: int) -> int {
@@ -6934,7 +6922,7 @@ main :: proc() -> int {
 
 # A foreign import path may be a constant expression (a when ternary), not only
 # a string literal: lowering must not decode its empty node text as a string.
-build_and_run_parser2 foreign_import_when_path_parser2 42 'package main
+build_and_run foreign_import_when_path 42 'package main
 foreign import lib {
 	"system:c",
 	"x" when true else "y",
@@ -6944,7 +6932,7 @@ main :: proc() -> int { return 42 }'
 # #no_bounds_check on a `:=` declaration is a statement state flag. The value
 # declaration is lowered into a fresh statement, so the flag used to be dropped
 # and the deliberate out-of-range pointer arithmetic below panicked.
-build_and_run_parser2 no_bounds_check_value_decl_parser2 42 'package main
+build_and_run no_bounds_check_value_decl 42 'package main
 main :: proc() -> int {
 	a := [8]byte{}
 	off := 8
@@ -6956,7 +6944,7 @@ main :: proc() -> int {
 # Same flag on statements the lowering rebuilds as another shape: an `if` with
 # an init statement becomes a block wrapper and a range loop is desugared into
 # a block plus a for loop, so the flag must land on what lower_stmt returns.
-build_and_run_parser2 no_bounds_check_wrapped_stmt_parser2 42 'package main
+build_and_run no_bounds_check_wrapped_stmt 42 'package main
 main :: proc() -> int {
 	a := [8]byte{}
 	off := 8
@@ -6973,7 +6961,7 @@ main :: proc() -> int {
 # `using x := expr` is a value declaration with the Using field flag. The
 # lowered statement is rebuilt, so the modifier used to be dropped and the
 # promoted field `x` was not in scope.
-build_and_run_parser2 using_stmt_local_decl_parser2 42 '#+feature using-stmt
+build_and_run using_stmt_local_decl 42 '#+feature using-stmt
 package main
 S :: struct { x: int }
 main :: proc() -> int {
@@ -6987,7 +6975,7 @@ main :: proc() -> int {
 # expression. parser2 parsed it and dropped the node, so the type kept 8-byte
 # alignment: [2]T stride was 144 instead of 192, for top-level and for local
 # type declarations alike.
-build_and_run_parser2 struct_align_parser2 42 'package main
+build_and_run struct_align 42 'package main
 Backing :: struct #align(64) { _: [16]byte, data: [128]byte }
 main :: proc() -> int {
 	arr: [2]Backing
@@ -7001,7 +6989,7 @@ main :: proc() -> int {
 # `[enum{A, B}]T` is an enumerated array: the index type is the whole
 # anonymous enum. parser2 lowered only the enum underlying type (nil when it
 # is implicit), so the array became `[0]T` with size 0.
-build_and_run_parser2 enum_indexed_array_parser2 42 'package main
+build_and_run enum_indexed_array 42 'package main
 main :: proc() -> int {
 	e: [enum{A, B}]int
 	if len(e) != 2 || size_of(e) != 2 * size_of(int) { return 1 }
@@ -8397,7 +8385,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-build_and_run_both inline_asm_div 42 'package main
+build_and_run inline_asm_div 42 'package main
 udiv :: asm(u1, u0, v: u64) -> (q, r: u64) [
 	u0 -> q = %rax,
 	u1 -> r = %rdx,
@@ -8414,7 +8402,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-build_and_run_both inline_asm_registers 42 'package main
+build_and_run inline_asm_registers 42 'package main
 sum_to :: asm(n: u64) -> (r: u64) [n = %rcx, r = %rax] {
 	xor r, r
 	test n, n
@@ -8451,7 +8439,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-build_and_run_both inline_asm_rdtsc_cpuid 42 'package main
+build_and_run inline_asm_rdtsc_cpuid 42 'package main
 stamp :: asm() -> (lo, hi: u64) [lo = %rax, hi = %rdx] {
 	rdtsc
 }
@@ -8489,7 +8477,7 @@ main :: proc() -> int {
 	return 42
 }'
 
-build_and_run_both inline_asm_atomics 42 'package main
+build_and_run inline_asm_atomics 42 'package main
 fetch_add :: asm(p: ^u64, v: u64) -> (old: u64) [p = %rdi, v = %rax, old = %rax] {
 	lock xadd [p], v
 }
@@ -9423,18 +9411,6 @@ main :: proc() -> int {
 # Typed constants are nested declarations without a `::` token; the lazy body
 # scan must keep such bodies eager (the deferred parse cannot hoist them).
 build_and_run typed_const_lazy_body 42 'package main
-Q :: 3329
-calc :: proc() -> int {
-	A : i16 : ((1 << 26) + Q / 2) / Q
-	if A != 20159 { return 1 }
-	return int(A)
-}
-main :: proc() -> int {
-	if calc() != 20159 { return 1 }
-	return 42
-}'
-
-build_and_run_parser2 typed_const_lazy_body_parser2 42 'package main
 Q :: 3329
 calc :: proc() -> int {
 	A : i16 : ((1 << 26) + Q / 2) / Q
@@ -11916,7 +11892,7 @@ main :: proc() -> int {
 }'
 
 # `do` statement bodies: if/when/for accept a single-statement body after
-# `do` (the production parser used to fail these without a diagnostic).
+# `do`.
 build_and_run if_do 4 'package main
 main :: proc() -> int {
 	x := 0
@@ -12864,7 +12840,7 @@ EOF
 	fi
 done
 
-# Parser robustness: constructs the production parser used to reject or crash
+# Parser robustness: constructs an older frontend used to reject or crash
 # on (see docs/parser_corpus_robustness.md). Each case must compile and run.
 build_and_run range_two_vars 93 'package main
 main :: proc() -> int {
@@ -13737,9 +13713,9 @@ amb :: proc{ amb_a, amb_b }
 X :: #run amb(1)
 main :: proc() -> int { return X }'
 
-# parser2 follows the official parser, which only accepts the parenthesized
-# form of a directive operand.
-build_and_run_parser2 run_parser2 55 'package main
+# The frontend follows the official parser, which only accepts the
+# parenthesized form of a directive operand.
+build_and_run run_directive 55 'package main
 fib :: proc(n: int) -> int {
 	a, b := 0, 1
 	for _ in 0..<n { a, b = b, a+b }
