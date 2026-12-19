@@ -21,14 +21,13 @@ lower_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		s.no_bounds_check = true
 	}
 	// Labels are attached to the following loop/switch/block by parser2, the
-	// same way the production parser stores them on the statement.
+	// same way the production parser stores them on the statement. The range
+	// desugar below moves the label onto its loop itself, so its wrapping
+	// block stays unlabeled; a user-written labeled block stays on the block
+	// (it is a `break` target only, never a loop target for `continue`).
 	if n.label != nil && n.label.kind == .Label_Decl && n.label.a != nil {
-		s.label = n.label.a.text
-		if s.kind == .Block && len(s.body) > 0 {
-			last := s.body[len(s.body) - 1]
-			if last.kind == .For || last.kind == .For_Iter {
-				last.label = s.label
-			}
+		if !(n.kind == .Range_Stmt && s.kind == .Block) {
+			s.label = n.label.a.text
 		}
 	}
 	return s
@@ -827,6 +826,12 @@ lower_range_stmt :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		bl[off] = end_decl
 		bl[off + 1] = loop
 		block.body = bl
+		// The range loop is desugared into a block wrapping the real loop:
+		// the source label belongs to the loop (continue/break label), not
+		// to the wrapper block.
+		if n.label != nil && n.label.kind == .Label_Decl && n.label.a != nil {
+			loop.label = n.label.a.text
+		}
 		return block
 	}
 

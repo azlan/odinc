@@ -3994,6 +3994,31 @@ run :: proc() -> int {
 }
 main :: proc() -> int { return run() }'
 
+# A label on a block is a break target only: it must not be copied onto a
+# for loop inside the block, which used to hide the loop's own label.
+build_and_run block_label_keeps_loop_label 3 'package main
+run :: proc() -> int {
+	n := 0
+	L1: {
+		L2: for i := 0; i < 3; i += 1 {
+			n += 1
+			continue L2
+		}
+		break L1
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+expect_reject continue_block_label "unknown loop label 'L1'" 'package main
+main :: proc() {
+	L1: {
+		for i := 0; i < 3; i += 1 {
+			continue L1
+		}
+	}
+}'
+
 # An unlabeled `break` leaves the innermost loop or switch, never a labeled
 # if/block: the loop body's defer runs once, at the break, not per iteration.
 build_and_run defer_break_labeled_if 1 'package main
