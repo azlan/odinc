@@ -1273,6 +1273,12 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	case .For:
 		lower_for(l, stmt)
 
+	case .For_Map:
+		lower_for_map(l, stmt)
+
+	case .For_String:
+		lower_for_string(l, stmt)
+
 	case .Switch:
 		lower_switch(l, stmt)
 
@@ -1551,6 +1557,475 @@ lower_for :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		l.terminated = true
 	} else {
 		l.terminated = false
+	}
+}
+
+// --- for over maps and strings ---
+//
+// The frontend desugars slice/array ranges into C-style loops, but map and
+// string iteration stay dedicated statements (the map walks the runtime
+// table; the string decodes runes). Both are lowered here as a faithful port
+// of the direct emitter's algorithms (src/backend/x64/module_emit.odin), with
+// frame temps where the direct emitter keeps rbp slots: the loop state is
+// memory, so the decode CFGs need no hand-built phis.
+
+// open_block switches to `bb` with a fresh (unterminated) statement position.
+@(private)
+open_block :: proc(l: ^Lowerer, bb: Block_ID) {
+	switch_block(&l.b, bb)
+	l.terminated = false
+}
+
+// as_type bitcasts `v` to `to` when its type differs (same-size
+// reinterpretation; used where a store or load requires an exact type).
+@(private)
+as_type :: proc(l: ^Lowerer, v: Value_ID, to: types.ID) -> Value_ID {
+	if l.fn.values[int(v)].type == to {
+		return v
+	}
+	return convert(&l.b, .Bitcast, to, v)
+}
+
+// load_scalar_at loads a value of type `ty` from the address `base + off`
+// (both unsigned words; the address is bitcast to ^ty first).
+@(private)
+load_scalar_at :: proc(l: ^Lowerer, base, off: Value_ID, ty: types.ID) -> Value_ID {
+	addr := binary(&l.b, .Add, types.U64, base, off)
+	return load(&l.b, as_type(l, addr, types.add_pointer(l.tt, ty)), ty)
+}
+
+// lower_for_map lowers `for k, v in m` over the runtime table exactly like
+// the direct emitter: walk hash slots 0..<cap, skip empty and tombstoned
+// ones (MSB of the hash), and copy or address the key/value cell of the
+// packed region. Iteration order is the table order (unspecified in Odin but
+// identical to the direct backend's), and a deleted entry is skipped.
+@(private)
+lower_for_map :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	tt := l.tt
+	base_map := map_base_type(l, stmt.expr.type)
+	if types.kind_of(tt, base_map) != .Map {
+		lower_fail(l, "for over a non-map type")
+		return
+	}
+	minfo := types.info_of(tt, base_map)
+	key_type := minfo.key_elem
+	value_type := minfo.elem
+	key_size := types.size_of(tt, key_type)
+	if key_size < 1 {
+		key_size = 1
+	}
+	value_size := types.size_of(tt, value_type)
+	if value_size < 1 {
+		value_size = 1
+	}
+	key_elem, key_epc, key_stride := map_cell_params(l, key_type)
+	val_elem, val_epc, val_stride := map_cell_params(l, value_type)
+
+	i_temp := alloca(&l.b, types.U64)
+
+	handle := lower_expr(l, stmt.expr)
+	if l.failed {
+		return
+	}
+	data := load(&l.b, field_ptr(&l.b, handle, 0, types.add_pointer(tt, types.U64)), types.U64)
+
+	setup_bb := create_block(&l.b)
+	cond_bb := create_block(&l.b)
+	body_bb := create_block(&l.b)
+	work_bb := create_block(&l.b)
+	inc_bb := create_block(&l.b)
+	exit_bb := create_block(&l.b)
+
+	nonnull := icmp(&l.b, .Ne, types.BOOL, data, const_int(&l.b, types.U64, 0))
+	cond_br(&l.b, nonnull, setup_bb, exit_bb)
+
+	// log2 cap -> cap; the data word doubles as the 64-byte aligned base.
+	open_block(l, setup_bb)
+	low := binary(&l.b, .And, types.U64, data, const_int(&l.b, types.U64, 63))
+	cap := binary(&l.b, .Shl, types.U64, const_int(&l.b, types.U64, 1), low)
+	data_base := binary(&l.b, .And, types.U64, data, const_int(&l.b, types.U64, ~u64(63)))
+	key_off := lower_map_elem_offset(l, cap, key_elem, key_epc, key_stride)
+	val_base := binary(&l.b, .Add, types.U64, data_base, key_off)
+	val_off := lower_map_elem_offset(l, cap, val_elem, val_epc, val_stride)
+	hash_base := binary(&l.b, .Add, types.U64, val_base, val_off)
+	store(&l.b, i_temp, const_int(&l.b, types.U64, 0))
+	br(&l.b, cond_bb)
+
+	open_block(l, cond_bb)
+	i := load(&l.b, i_temp, types.U64)
+	in_range := icmp(&l.b, .Ult, types.BOOL, i, cap)
+	cond_br(&l.b, in_range, body_bb, exit_bb)
+
+	open_block(l, body_bb)
+	eight := binary(&l.b, .Mul, types.U64, i, const_int(&l.b, types.U64, 8))
+	hash_addr := binary(&l.b, .Add, types.U64, hash_base, eight)
+	hash := load(&l.b, as_type(l, hash_addr, types.add_pointer(tt, types.U64)), types.U64)
+	tomb := binary(&l.b, .Shr, types.U64, hash, const_int(&l.b, types.U64, 63))
+	is_empty := icmp(&l.b, .Eq, types.BOOL, hash, const_int(&l.b, types.U64, 0))
+	is_tomb := icmp(&l.b, .Ne, types.BOOL, tomb, const_int(&l.b, types.U64, 0))
+	skip := binary(&l.b, .Or, types.BOOL, is_empty, is_tomb)
+	cond_br(&l.b, skip, inc_bb, work_bb)
+
+	open_block(l, work_bb)
+	koff := lower_map_elem_offset(l, i, key_elem, key_epc, key_stride)
+	key_addr := binary(&l.b, .Add, types.U64, data_base, koff)
+	voff := lower_map_elem_offset(l, i, val_elem, val_epc, val_stride)
+	val_addr := binary(&l.b, .Add, types.U64, val_base, voff)
+	if stmt.key_local >= 0 {
+		slot := local_slot(l, stmt.key_local)
+		if l.failed {
+			return
+		}
+		if stmt.key_ref {
+			kv := as_type(l, key_addr, l.pd.locals[stmt.key_local].type)
+			store(&l.b, slot, kv)
+		} else {
+			blit(&l.b, slot, key_addr, i64(key_size))
+		}
+	}
+	if stmt.value_local >= 0 {
+		slot := local_slot(l, stmt.value_local)
+		if l.failed {
+			return
+		}
+		if stmt.iter_ref {
+			vv := as_type(l, val_addr, l.pd.locals[stmt.value_local].type)
+			store(&l.b, slot, vv)
+		} else {
+			blit(&l.b, slot, val_addr, i64(value_size))
+		}
+	}
+
+	mark := len(l.defers)
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = inc_bb, label = stmt.label, defer_mark = mark})
+	truncate_defers(l, mark)
+	for s in stmt.body {
+		if l.failed || l.terminated {
+			break
+		}
+		lower_stmt(l, s)
+	}
+	if l.failed {
+		pop(&l.loops)
+		return
+	}
+	if l.terminated {
+		truncate_defers(l, mark)
+	} else {
+		emit_and_pop_defers(l, mark)
+		truncate_defers(l, mark)
+		if !l.failed && !l.terminated {
+			br(&l.b, inc_bb)
+		}
+	}
+	pop(&l.loops)
+
+	open_block(l, inc_bb)
+	next_i := binary(&l.b, .Add, types.U64, i, const_int(&l.b, types.U64, 1))
+	store(&l.b, i_temp, next_i)
+	br(&l.b, cond_bb)
+
+	open_block(l, exit_bb)
+	if len(l.fn.blocks[int(exit_bb)].preds) == 0 {
+		unreachable(&l.b)
+		l.terminated = true
+	}
+}
+
+// lower_decode_utf8 decodes one UTF-8 code point at `addr` into cp_temp and
+// width_temp, byte for byte the direct emitter's decoder: continuation bytes
+// are validated, overlong forms and surrogates are rejected, and anything
+// malformed yields U+FFFD with width 1 so iteration always advances. `rem` is
+// the number of bytes left (len - idx).
+@(private)
+lower_decode_utf8 :: proc(l: ^Lowerer, addr, rem, cp_temp, width_temp: Value_ID) {
+	b0 := load_scalar_at(l, addr, const_int(&l.b, types.U64, 0), types.U8)
+	b0w := convert_value(l, b0, types.U8, types.U64)
+	store(&l.b, cp_temp, b0w)
+	store(&l.b, width_temp, const_int(&l.b, types.U64, 1))
+
+	inv := create_block(&l.b)
+	done := create_block(&l.b)
+	two := create_block(&l.b)
+	three := create_block(&l.b)
+	four := create_block(&l.b)
+	n1 := create_block(&l.b)
+	n2 := create_block(&l.b)
+	n3 := create_block(&l.b)
+	n4 := create_block(&l.b)
+	two_rem_ok := create_block(&l.b)
+	two_b1_ok := create_block(&l.b)
+	three_rem_ok := create_block(&l.b)
+	three_b1_ok := create_block(&l.b)
+	three_b2_ok := create_block(&l.b)
+	three_range := create_block(&l.b)
+	three_sur := create_block(&l.b)
+	three_hi := create_block(&l.b)
+	four_rem_ok := create_block(&l.b)
+	four_b1_ok := create_block(&l.b)
+	four_b2_ok := create_block(&l.b)
+	four_b3_ok := create_block(&l.b)
+	four_range := create_block(&l.b)
+
+	// Decode the first byte's lead class.
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, b0w, const_int(&l.b, types.U64, 0x80)), done, n1)
+	open_block(l, n1)
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, b0w, const_int(&l.b, types.U64, 0xC2)), inv, n2)
+	open_block(l, n2)
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, b0w, const_int(&l.b, types.U64, 0xE0)), two, n3)
+	open_block(l, n3)
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, b0w, const_int(&l.b, types.U64, 0xF0)), three, n4)
+	open_block(l, n4)
+	cond_br(&l.b, icmp(&l.b, .Ge, types.BOOL, b0w, const_int(&l.b, types.U64, 0xF5)), inv, four)
+
+	// Two-byte sequence: exactly one continuation byte.
+	open_block(l, two)
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, rem, const_int(&l.b, types.U64, 2)), inv, two_rem_ok)
+	open_block(l, two_rem_ok)
+	b1 := load_scalar_at(l, addr, const_int(&l.b, types.U64, 1), types.U8)
+	b1w := convert_value(l, b1, types.U8, types.U64)
+	bad1 := binary(&l.b, .Or, types.BOOL,
+		icmp(&l.b, .Lt, types.BOOL, b1w, const_int(&l.b, types.U64, 0x80)),
+		icmp(&l.b, .Ge, types.BOOL, b1w, const_int(&l.b, types.U64, 0xC0)))
+	cond_br(&l.b, bad1, inv, two_b1_ok)
+	open_block(l, two_b1_ok)
+	// cp = (cp & 0x1F) << 6 | (b1 & 0x3F)
+	cp2 := binary(&l.b, .Or, types.U64,
+		binary(&l.b, .Shl, types.U64,
+			binary(&l.b, .And, types.U64, load(&l.b, cp_temp, types.U64), const_int(&l.b, types.U64, 0x1F)),
+			const_int(&l.b, types.U64, 6)),
+		binary(&l.b, .And, types.U64, b1w, const_int(&l.b, types.U64, 0x3F)))
+	store(&l.b, cp_temp, cp2)
+	store(&l.b, width_temp, const_int(&l.b, types.U64, 2))
+	br(&l.b, done)
+
+	// Three-byte sequence: two continuation bytes, then the range checks.
+	open_block(l, three)
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, rem, const_int(&l.b, types.U64, 3)), inv, three_rem_ok)
+	open_block(l, three_rem_ok)
+	b1 = load_scalar_at(l, addr, const_int(&l.b, types.U64, 1), types.U8)
+	b1w = convert_value(l, b1, types.U8, types.U64)
+	bad1 = binary(&l.b, .Or, types.BOOL,
+		icmp(&l.b, .Lt, types.BOOL, b1w, const_int(&l.b, types.U64, 0x80)),
+		icmp(&l.b, .Ge, types.BOOL, b1w, const_int(&l.b, types.U64, 0xC0)))
+	cond_br(&l.b, bad1, inv, three_b1_ok)
+	open_block(l, three_b1_ok)
+	b2 := load_scalar_at(l, addr, const_int(&l.b, types.U64, 2), types.U8)
+	b2w := convert_value(l, b2, types.U8, types.U64)
+	bad2 := binary(&l.b, .Or, types.BOOL,
+		icmp(&l.b, .Lt, types.BOOL, b2w, const_int(&l.b, types.U64, 0x80)),
+		icmp(&l.b, .Ge, types.BOOL, b2w, const_int(&l.b, types.U64, 0xC0)))
+	cond_br(&l.b, bad2, inv, three_b2_ok)
+	open_block(l, three_b2_ok)
+	cp3 := binary(&l.b, .Or, types.U64,
+		binary(&l.b, .Or, types.U64,
+			binary(&l.b, .Shl, types.U64,
+				binary(&l.b, .And, types.U64, load(&l.b, cp_temp, types.U64), const_int(&l.b, types.U64, 0xF)),
+				const_int(&l.b, types.U64, 12)),
+			binary(&l.b, .Shl, types.U64,
+				binary(&l.b, .And, types.U64, b1w, const_int(&l.b, types.U64, 0x3F)),
+				const_int(&l.b, types.U64, 6))),
+		binary(&l.b, .And, types.U64, b2w, const_int(&l.b, types.U64, 0x3F)))
+	store(&l.b, cp_temp, cp3)
+	store(&l.b, width_temp, const_int(&l.b, types.U64, 3))
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, cp3, const_int(&l.b, types.U64, 0x800)), inv, three_range)
+	open_block(l, three_range)
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, cp3, const_int(&l.b, types.U64, 0xD800)), done, three_sur)
+	open_block(l, three_sur)
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, cp3, const_int(&l.b, types.U64, 0xE000)), inv, three_hi)
+	open_block(l, three_hi)
+	br(&l.b, done)
+
+	// Four-byte sequence: three continuation bytes and the final range.
+	open_block(l, four)
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, rem, const_int(&l.b, types.U64, 4)), inv, four_rem_ok)
+	open_block(l, four_rem_ok)
+	b1 = load_scalar_at(l, addr, const_int(&l.b, types.U64, 1), types.U8)
+	b1w = convert_value(l, b1, types.U8, types.U64)
+	bad1 = binary(&l.b, .Or, types.BOOL,
+		icmp(&l.b, .Lt, types.BOOL, b1w, const_int(&l.b, types.U64, 0x80)),
+		icmp(&l.b, .Ge, types.BOOL, b1w, const_int(&l.b, types.U64, 0xC0)))
+	cond_br(&l.b, bad1, inv, four_b1_ok)
+	open_block(l, four_b1_ok)
+	b2 = load_scalar_at(l, addr, const_int(&l.b, types.U64, 2), types.U8)
+	b2w = convert_value(l, b2, types.U8, types.U64)
+	bad2 = binary(&l.b, .Or, types.BOOL,
+		icmp(&l.b, .Lt, types.BOOL, b2w, const_int(&l.b, types.U64, 0x80)),
+		icmp(&l.b, .Ge, types.BOOL, b2w, const_int(&l.b, types.U64, 0xC0)))
+	cond_br(&l.b, bad2, inv, four_b2_ok)
+	open_block(l, four_b2_ok)
+	b3 := load_scalar_at(l, addr, const_int(&l.b, types.U64, 3), types.U8)
+	b3w := convert_value(l, b3, types.U8, types.U64)
+	bad3 := binary(&l.b, .Or, types.BOOL,
+		icmp(&l.b, .Lt, types.BOOL, b3w, const_int(&l.b, types.U64, 0x80)),
+		icmp(&l.b, .Ge, types.BOOL, b3w, const_int(&l.b, types.U64, 0xC0)))
+	cond_br(&l.b, bad3, inv, four_b3_ok)
+	open_block(l, four_b3_ok)
+	cp4 := binary(&l.b, .Or, types.U64,
+		binary(&l.b, .Or, types.U64,
+			binary(&l.b, .Or, types.U64,
+				binary(&l.b, .Shl, types.U64,
+					binary(&l.b, .And, types.U64, load(&l.b, cp_temp, types.U64), const_int(&l.b, types.U64, 7)),
+					const_int(&l.b, types.U64, 18)),
+				binary(&l.b, .Shl, types.U64,
+					binary(&l.b, .And, types.U64, b1w, const_int(&l.b, types.U64, 0x3F)),
+					const_int(&l.b, types.U64, 12))),
+			binary(&l.b, .Shl, types.U64,
+				binary(&l.b, .And, types.U64, b2w, const_int(&l.b, types.U64, 0x3F)),
+				const_int(&l.b, types.U64, 6))),
+		binary(&l.b, .And, types.U64, b3w, const_int(&l.b, types.U64, 0x3F)))
+	store(&l.b, cp_temp, cp4)
+	store(&l.b, width_temp, const_int(&l.b, types.U64, 4))
+	cond_br(&l.b, icmp(&l.b, .Lt, types.BOOL, cp4, const_int(&l.b, types.U64, 0x10000)), inv, four_range)
+	open_block(l, four_range)
+	cond_br(&l.b, icmp(&l.b, .Ge, types.BOOL, cp4, const_int(&l.b, types.U64, 0x110000)), inv, done)
+
+	open_block(l, inv)
+	store(&l.b, cp_temp, const_int(&l.b, types.U64, 0xFFFD))
+	store(&l.b, width_temp, const_int(&l.b, types.U64, 1))
+	br(&l.b, done)
+
+	open_block(l, done)
+}
+
+// lower_for_string lowers `for c, i in s` over string/cstring (and pointers to
+// them), matching the direct emitter: the value is the decoded rune and the
+// key the byte index, advancing by the rune's width.
+@(private)
+lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
+	tt := l.tt
+	str_type := stmt.expr.type
+	is_cstr := types.kind_of(tt, str_type) == .CString
+	is_u16 := types.info_of(tt, str_type).string_encoding == 1
+	ptr_elem_kind := types.Kind.Invalid
+	if types.kind_of(tt, str_type) == .Pointer {
+		ptr_elem := types.elem_of(tt, str_type)
+		ptr_elem_kind = types.kind_of(tt, ptr_elem)
+		is_u16 = types.info_of(tt, ptr_elem).string_encoding == 1
+		if ptr_elem_kind == .CString {
+			is_cstr = true
+		}
+	}
+	if is_u16 {
+		lower_fail(l, "for over a utf-16 string")
+		return
+	}
+
+	ptr_temp := alloca(&l.b, types.U64)
+	len_temp := alloca(&l.b, types.U64)
+	idx_temp := alloca(&l.b, types.U64)
+	width_temp := alloca(&l.b, types.U64)
+	cp_temp := alloca(&l.b, types.U64)
+
+	v := lower_expr(l, stmt.expr)
+	if l.failed {
+		return
+	}
+	if ptr_elem_kind == .String {
+		// v is ^string: the header fields are the data and length words.
+		data := load(&l.b, field_ptr(&l.b, v, 0, types.add_pointer(tt, types.U64)), types.U64)
+		store(&l.b, ptr_temp, data)
+		ln := load(&l.b, field_ptr(&l.b, v, 8, types.add_pointer(tt, types.U64)), types.U64)
+		store(&l.b, len_temp, ln)
+	} else if is_cstr {
+		if ptr_elem_kind == .CString {
+			v = load(&l.b, as_type(l, v, types.add_pointer(tt, types.RAWPTR)), types.RAWPTR)
+		}
+		store(&l.b, ptr_temp, as_type(l, v, types.U64))
+		store(&l.b, len_temp, const_int(&l.b, types.U64, 0))
+		// strlen: walk to the first zero byte (u8 encoding only).
+		str_loop := create_block(&l.b)
+		str_done := create_block(&l.b)
+		str_more := create_block(&l.b)
+		ptr0 := load(&l.b, ptr_temp, types.U64)
+		cond_br(&l.b, icmp(&l.b, .Ne, types.BOOL, ptr0, const_int(&l.b, types.U64, 0)), str_loop, str_done)
+		open_block(l, str_loop)
+		base := load(&l.b, ptr_temp, types.U64)
+		n := load(&l.b, len_temp, types.U64)
+		c := load_scalar_at(l, base, n, types.U8)
+		cond_br(&l.b, icmp(&l.b, .Ne, types.BOOL, convert_value(l, c, types.U8, types.U64), const_int(&l.b, types.U64, 0)), str_more, str_done)
+		open_block(l, str_more)
+		store(&l.b, len_temp, binary(&l.b, .Add, types.U64, n, const_int(&l.b, types.U64, 1)))
+		br(&l.b, str_loop)
+		open_block(l, str_done)
+	} else {
+		if value_class(tt, str_type) != .Pair_Int {
+			lower_fail(l, "for over a non-string value")
+			return
+		}
+		store(&l.b, ptr_temp, pair_lo(&l.b, types.U64, v))
+		store(&l.b, len_temp, pair_hi(&l.b, types.U64, v))
+	}
+
+	store(&l.b, idx_temp, const_int(&l.b, types.U64, 0))
+	cond_bb := create_block(&l.b)
+	decode_bb := create_block(&l.b)
+	post_bb := create_block(&l.b)
+	exit_bb := create_block(&l.b)
+	br(&l.b, cond_bb)
+
+	open_block(l, cond_bb)
+	idx := load(&l.b, idx_temp, types.U64)
+	ln := load(&l.b, len_temp, types.U64)
+	cond_br(&l.b, icmp(&l.b, .Ult, types.BOOL, idx, ln), decode_bb, exit_bb)
+
+	open_block(l, decode_bb)
+	ptr := load(&l.b, ptr_temp, types.U64)
+	addr := binary(&l.b, .Add, types.U64, ptr, idx)
+	rem := binary(&l.b, .Sub, types.U64, ln, idx)
+	lower_decode_utf8(l, addr, rem, cp_temp, width_temp)
+	if l.failed {
+		return
+	}
+	if stmt.value_local >= 0 {
+		slot := local_slot(l, stmt.value_local)
+		if l.failed {
+			return
+		}
+		cp := load(&l.b, cp_temp, types.U64)
+		store(&l.b, slot, convert(&l.b, .Trunc, l.pd.locals[stmt.value_local].type, cp))
+	}
+	if stmt.key_local >= 0 {
+		slot := local_slot(l, stmt.key_local)
+		if l.failed {
+			return
+		}
+		store(&l.b, slot, as_type(l, idx, l.pd.locals[stmt.key_local].type))
+	}
+
+	mark := len(l.defers)
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = post_bb, label = stmt.label, defer_mark = mark})
+	truncate_defers(l, mark)
+	for s in stmt.body {
+		if l.failed || l.terminated {
+			break
+		}
+		lower_stmt(l, s)
+	}
+	if l.failed {
+		pop(&l.loops)
+		return
+	}
+	if l.terminated {
+		truncate_defers(l, mark)
+	} else {
+		emit_and_pop_defers(l, mark)
+		truncate_defers(l, mark)
+		if !l.failed && !l.terminated {
+			br(&l.b, post_bb)
+		}
+	}
+	pop(&l.loops)
+
+	open_block(l, post_bb)
+	next_idx := binary(&l.b, .Add, types.U64, load(&l.b, idx_temp, types.U64), load(&l.b, width_temp, types.U64))
+	store(&l.b, idx_temp, next_idx)
+	br(&l.b, cond_bb)
+
+	open_block(l, exit_bb)
+	if len(l.fn.blocks[int(exit_bb)].preds) == 0 {
+		unreachable(&l.b)
+		l.terminated = true
 	}
 }
 
@@ -2274,8 +2749,10 @@ lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return coerce_operand(l, data, e.type)
 }
 
-// lower_free lowers `free(ptr[, allocator])` for pointer-like arguments: the
-// allocator is invoked in free mode when the pointer is not nil.
+// lower_free lowers `free(x[, allocator])` for pointer-like arguments, slices,
+// strings, dynamic arrays and maps: the allocator is invoked in free mode when
+// the payload pointer is not nil, and a container header's own allocator takes
+// precedence over the context's (the direct emitter's rule).
 @(private)
 lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 	info := allocator_info(l)
@@ -2288,17 +2765,32 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 		return
 	}
 	arg_kind := types.kind_of(l.tt, e.left.type)
+	base := resolve_distinct_type(l.tt, e.left.type)
+	is_map := types.kind_of(l.tt, base) == .Map
 	if arg_kind != .Pointer && arg_kind != .Multi_Pointer && arg_kind != .Rawptr && arg_kind != .CString &&
-	   arg_kind != .Slice && arg_kind != .Dynamic {
+	   arg_kind != .Slice && arg_kind != .Dynamic && arg_kind != .String && !is_map {
 		lower_failf(l, "free of unsupported type: %s", arg_kind)
 		return
 	}
 	hdr := INVALID_VALUE
+	hdr_alloc_off := 0
 	ptr_raw: Value_ID
 	old_size: Value_ID
-	if arg_kind == .Slice || arg_kind == .Dynamic {
-		// Header {data, len[, cap]}: free the payload with its size, then
-		// zero the header so the variable can be reused.
+	if is_map {
+		// The handle points at Raw_Map {data, len, allocator}; the payload
+		// starts at the 64-byte aligned data word and its allocator lives in
+		// the header.
+		handle := lower_expr(l, e.left)
+		if l.failed {
+			return
+		}
+		data_word := load(&l.b, field_ptr(&l.b, handle, 0, types.add_pointer(l.tt, types.U64)), types.U64)
+		ptr_raw = binary(&l.b, .And, types.U64, data_word, const_int(&l.b, types.U64, ~u64(63)))
+		old_size = const_int(&l.b, types.INT, 0)
+		hdr = handle
+		hdr_alloc_off = 16
+	} else if arg_kind == .Slice || arg_kind == .Dynamic || arg_kind == .String {
+		// Header {data, len[, cap]}: free the payload with its size.
 		hdr = lower_addr(l, e.left)
 		if l.failed {
 			return
@@ -2309,9 +2801,21 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 		if elem_size < 1 {
 			elem_size = 1
 		}
-		len_off := arg_kind == .Dynamic ? 16 : 8
-		ln := load(&l.b, field_ptr(&l.b, hdr, len_off, types.add_pointer(l.tt, types.INT)), types.INT)
-		old_size = binary(&l.b, .Mul, types.INT, ln, const_int(&l.b, types.INT, u64(elem_size)))
+		if arg_kind == .Dynamic && types.info_of(l.tt, base).is_fixed_cap {
+			// Inline data: nothing was heap-allocated.
+			ptr_raw = const_int(&l.b, types.RAWPTR, 0)
+			old_size = const_int(&l.b, types.INT, 0)
+		} else if arg_kind == .Dynamic {
+			cap := load(&l.b, field_ptr(&l.b, hdr, 16, types.add_pointer(l.tt, types.INT)), types.INT)
+			old_size = binary(&l.b, .Mul, types.INT, cap, const_int(&l.b, types.INT, u64(elem_size)))
+			hdr_alloc_off = 24
+		} else if arg_kind == .String {
+			ln := load(&l.b, field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT)), types.INT)
+			old_size = ln
+		} else {
+			ln := load(&l.b, field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT)), types.INT)
+			old_size = binary(&l.b, .Mul, types.INT, ln, const_int(&l.b, types.INT, u64(elem_size)))
+		}
 	} else {
 		ptr := lower_expr(l, e.left)
 		if l.failed {
@@ -2322,11 +2826,29 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 	}
 	call_bb := create_block(&l.b)
 	done_bb := create_block(&l.b)
-	cond := icmp(&l.b, .Ne, types.BOOL, ptr_raw, const_int(&l.b, types.RAWPTR, 0))
+	cond := icmp(&l.b, .Ne, types.BOOL, ptr_raw, const_int(&l.b, fn_operand_type(l, ptr_raw), 0))
 	cond_br(&l.b, cond, call_bb, done_bb)
 	switch_block(&l.b, call_bb)
 	l.terminated = false
-	_ = allocator_call(l, info, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), ptr_raw, old_size)
+	// The allocator: the header's when it carries one, else the context's.
+	ctx := context_value(l)
+	if ctx == INVALID_VALUE {
+		lower_fail(l, "free needs a context this procedure has none for")
+		return
+	}
+	ctx_alloc := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
+	ctx_proc := load(&l.b, field_ptr(&l.b, ctx_alloc, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
+	ctx_data := load(&l.b, field_ptr(&l.b, ctx_alloc, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	use_proc := ctx_proc
+	use_data := ctx_data
+	if hdr_alloc_off != 0 {
+		hdr_proc := load(&l.b, field_ptr(&l.b, hdr, hdr_alloc_off + info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
+		hdr_data := load(&l.b, field_ptr(&l.b, hdr, hdr_alloc_off + info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+		has_proc := icmp(&l.b, .Ne, types.BOOL, hdr_proc, const_int(&l.b, info.proc_type, 0))
+		use_proc = select_value(&l.b, info.proc_type, has_proc, hdr_proc, ctx_proc)
+		use_data = select_value(&l.b, types.RAWPTR, has_proc, hdr_data, ctx_data)
+	}
+	_ = allocator_call_from(l, info, use_proc, use_data, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), ptr_raw, old_size)
 	br(&l.b, done_bb)
 	switch_block(&l.b, done_bb)
 	l.terminated = false
@@ -2344,6 +2866,14 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 @(private)
 lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	info := allocator_info(l)
+	make_base := e.type
+	for types.is_distinct(l.tt, make_base) {
+		make_base = types.elem_of(l.tt, make_base)
+	}
+	k := types.kind_of(l.tt, make_base)
+	if k == .Map {
+		return lower_make_map(l, e, info)
+	}
 	if !info.available {
 		lower_fail(l, "make without an available context allocator")
 		return INVALID_VALUE
@@ -2352,11 +2882,6 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_fail(l, "make with an explicit allocator")
 		return INVALID_VALUE
 	}
-	make_base := e.type
-	for types.is_distinct(l.tt, make_base) {
-		make_base = types.elem_of(l.tt, make_base)
-	}
-	k := types.kind_of(l.tt, make_base)
 	if k != .Slice && k != .Dynamic {
 		lower_failf(l, "make of unsupported type: %s", k)
 		return INVALID_VALUE
@@ -2454,6 +2979,46 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return make_pair(&l.b, e.type, lo, hi)
 }
 
+// lower_make_map lowers `make(map[K]V[, allocator])` exactly like the direct
+// emitter: a zeroed 32-byte Raw_Map header ({data, len, allocator}) whose
+// allocator fields come from the explicit allocator argument or the context
+// allocator, returned by address. Without an available allocator the header
+// stays zeroed (the direct emitter's behavior too).
+@(private)
+lower_make_map :: proc(l: ^Lowerer, e: ^checked.Expr, info: Allocator_Info) -> Value_ID {
+	tt := l.tt
+	hdr := alloca_raw(&l.b, 32, 8)
+	mem_zero(&l.b, hdr, 32)
+	if !info.available {
+		return hdr
+	}
+	proc_v: Value_ID
+	data_v: Value_ID
+	if len(e.args) > 0 && e.args[0] != nil {
+		av := lower_expr(l, e.args[0])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		if value_class(tt, e.args[0].type) != .Mem {
+			lower_fail(l, "make of a map with a non-address allocator")
+			return INVALID_VALUE
+		}
+		proc_v = load(&l.b, field_ptr(&l.b, av, info.proc_off, types.add_pointer(tt, info.proc_type)), info.proc_type)
+		data_v = load(&l.b, field_ptr(&l.b, av, info.data_off, types.add_pointer(tt, types.RAWPTR)), types.RAWPTR)
+	} else {
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			return hdr
+		}
+		alloc := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(tt, info.alloc_type))
+		proc_v = load(&l.b, field_ptr(&l.b, alloc, info.proc_off, types.add_pointer(tt, info.proc_type)), info.proc_type)
+		data_v = load(&l.b, field_ptr(&l.b, alloc, info.data_off, types.add_pointer(tt, types.RAWPTR)), types.RAWPTR)
+	}
+	store(&l.b, field_ptr(&l.b, hdr, 16 + info.proc_off, types.add_pointer(tt, info.proc_type)), proc_v)
+	store(&l.b, field_ptr(&l.b, hdr, 16 + info.data_off, types.add_pointer(tt, types.RAWPTR)), data_v)
+	return hdr
+}
+
 // lower_copy_bytes copies `size` bytes from `src` to `dst` (both rawptr) with a
 // byte loop: the size is only known at run time.
 @(private)
@@ -2510,13 +3075,18 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_fail(l, "append of a fixed-capacity dynamic array")
 		return INVALID_VALUE
 	}
-	if e.or_index == 1 {
-		lower_fail(l, "append with spread")
-		return INVALID_VALUE
-	}
+	is_spread := e.or_index == 1
 	elem_type := types.elem_of(l.tt, base)
 	elem_size := max(types.size_of(l.tt, elem_type), 1)
 	elem_align := max(types.align_of(l.tt, elem_type), 1)
+	// The spread source {data, len} is read before the grow: growth may move
+	// (and free) the destination buffer, so the header must be captured first.
+	spread_data: Value_ID
+	spread_len: Value_ID
+	if is_spread && len(e.args) != 1 {
+		lower_fail(l, "append spread without exactly one argument")
+		return INVALID_VALUE
+	}
 	hdr := lower_addr(l, e.left)
 	if l.failed {
 		return INVALID_VALUE
@@ -2526,39 +3096,62 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	count := len(e.args)
 	stages := make([]Value_ID, count)
 	defer delete(stages)
-	for arg, i in e.args {
-		v := lower_expr(l, arg)
+	count_v: Value_ID
+	if is_spread {
+		arg := e.args[0]
+		src := lower_expr(l, arg)
 		if l.failed {
 			return INVALID_VALUE
 		}
-		v = convert_value(l, v, arg.type, elem_type)
-		if l.failed {
+		src_base := resolve_distinct_type(l.tt, arg.type)
+		if types.kind_of(l.tt, src_base) == .Dynamic {
+			// The source is a header address: {data, len, cap}.
+			spread_data = load(&l.b, field_ptr(&l.b, src, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+			spread_len = load(&l.b, field_ptr(&l.b, src, 8, types.add_pointer(l.tt, types.INT)), types.INT)
+		} else if value_class(l.tt, arg.type) == .Pair_Int {
+			spread_data = pair_lo(&l.b, types.RAWPTR, src)
+			spread_len = pair_hi(&l.b, types.INT, src)
+		} else {
+			lower_fail(l, "append spread of an unsupported source")
 			return INVALID_VALUE
 		}
-		// A typed staging slot, not a raw ^u8 byte slot: the verifier checks
-		// that a stored value's type is the slot's pointee. A zero-sized
-		// element keeps the raw one-byte slot (it is only ever blitted).
-		tmp: Value_ID
-		if types.size_of(l.tt, elem_type) > 0 {
-			tmp = alloca(&l.b, elem_type)
-		} else {
-			tmp = alloca_raw(&l.b, elem_size, elem_align)
+		count_v = spread_len
+	} else {
+		for arg, i in e.args {
+			v := lower_expr(l, arg)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			v = convert_value(l, v, arg.type, elem_type)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			// A typed staging slot, not a raw ^u8 byte slot: the verifier
+			// checks that a stored value's type is the slot's pointee. A
+			// zero-sized element keeps the raw one-byte slot (only blitted).
+			tmp: Value_ID
+			if types.size_of(l.tt, elem_type) > 0 {
+				tmp = alloca(&l.b, elem_type)
+			} else {
+				tmp = alloca_raw(&l.b, elem_size, elem_align)
+			}
+			// An aggregate element's value is its address: copy the object,
+			// not the address word (like lower_variadic_pack).
+			if value_class(l.tt, elem_type) == .Mem {
+				blit(&l.b, tmp, v, i64(elem_size))
+			} else {
+				store(&l.b, tmp, v)
+			}
+			stages[i] = tmp
 		}
-		// An aggregate element's value is its address: copy the object,
-		// not the address word (like lower_variadic_pack).
-		if value_class(l.tt, elem_type) == .Mem {
-			blit(&l.b, tmp, v, i64(elem_size))
-		} else {
-			store(&l.b, tmp, v)
-		}
-		stages[i] = tmp
+		count_v = const_int(&l.b, types.INT, u64(count))
 	}
 	data_ty := types.add_pointer(l.tt, types.RAWPTR)
 	int_ty := types.add_pointer(l.tt, types.INT)
 	data0 := load(&l.b, field_ptr(&l.b, hdr, 0, data_ty), types.RAWPTR)
 	len0 := load(&l.b, field_ptr(&l.b, hdr, 8, int_ty), types.INT)
 	cap0 := load(&l.b, field_ptr(&l.b, hdr, 16, int_ty), types.INT)
-	needed := add(&l.b, types.INT, len0, const_int(&l.b, types.INT, u64(count)))
+	needed := add(&l.b, types.INT, len0, count_v)
 	grow_bb := create_block(&l.b)
 	join_bb := create_block(&l.b)
 	need_grow := icmp(&l.b, .Gt, types.BOOL, needed, cap0)
@@ -2631,34 +3224,46 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	br(&l.b, join_bb)
 	switch_block(&l.b, join_bb)
 	l.terminated = false
-	// Fill the staged values after the current length. Both paths meet here
-	// with the header holding the buffer they write to, so one rule covers
-	// both: write min(count, cap - len) elements and bump the length by that
-	// many. After a successful grow the capacity always fits every element;
-	// after a failed allocation only the remaining capacity is filled and
-	// reported, the direct emitter's partial-success rule.
+	// Fill the staged values (or the spread source) after the current length.
+	// Both paths meet here with the header holding the buffer they write to,
+	// so one rule covers both: write min(want, cap - len) elements and bump
+	// the length by that many. After a successful grow the capacity always
+	// fits every element; after a failed allocation only the remaining
+	// capacity is filled and reported, the direct emitter's partial-success
+	// rule.
 	data1 := load(&l.b, field_ptr(&l.b, hdr, 0, data_ty), types.RAWPTR)
 	len1 := load(&l.b, field_ptr(&l.b, hdr, 8, int_ty), types.INT)
 	cap1 := load(&l.b, field_ptr(&l.b, hdr, 16, int_ty), types.INT)
 	avail := binary(&l.b, .Sub, types.INT, cap1, len1)
-	no_room := icmp(&l.b, .Uge, types.BOOL, const_int(&l.b, types.INT, u64(count)), avail)
-	write_count := select_value(&l.b, types.INT, no_room, avail, const_int(&l.b, types.INT, u64(count)))
-	for stage, i in stages {
-		idx := add(&l.b, types.INT, len1, const_int(&l.b, types.INT, u64(i)))
-		// Element addressing through Elem_Ptr (base + index*stride) instead of
-		// rawptr + int: the verifier only accepts an Add whose operands share
-		// the result type.
-		dst := elem_ptr(&l.b, data1, idx, elem_size, 0, types.add_pointer(l.tt, elem_type))
-		room := icmp(&l.b, .Ugt, types.BOOL, write_count, const_int(&l.b, types.INT, u64(i)))
-		copy_i := create_block(&l.b)
-		skip_i := create_block(&l.b)
-		cond_br(&l.b, room, copy_i, skip_i)
-		switch_block(&l.b, copy_i)
-		l.terminated = false
-		blit(&l.b, dst, stage, i64(elem_size))
-		br(&l.b, skip_i)
-		switch_block(&l.b, skip_i)
-		l.terminated = false
+	want := is_spread ? count_v : const_int(&l.b, types.INT, u64(count))
+	no_room := icmp(&l.b, .Uge, types.BOOL, want, avail)
+	write_count := select_value(&l.b, types.INT, no_room, avail, want)
+	if is_spread {
+		off := binary(&l.b, .Mul, types.INT, len1, const_int(&l.b, types.INT, u64(elem_size)))
+		dst := add(&l.b, types.RAWPTR, data1, off)
+		bytes := binary(&l.b, .Mul, types.INT, write_count, const_int(&l.b, types.INT, u64(elem_size)))
+		lower_copy_bytes(l, dst, spread_data, bytes)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	} else {
+		for stage, i in stages {
+			idx := add(&l.b, types.INT, len1, const_int(&l.b, types.INT, u64(i)))
+			// Element addressing through Elem_Ptr (base + index*stride)
+			// instead of rawptr + int: the verifier only accepts an Add whose
+			// operands share the result type.
+			dst := elem_ptr(&l.b, data1, idx, elem_size, 0, types.add_pointer(l.tt, elem_type))
+			room := icmp(&l.b, .Ugt, types.BOOL, write_count, const_int(&l.b, types.INT, u64(i)))
+			copy_i := create_block(&l.b)
+			skip_i := create_block(&l.b)
+			cond_br(&l.b, room, copy_i, skip_i)
+			switch_block(&l.b, copy_i)
+			l.terminated = false
+			blit(&l.b, dst, stage, i64(elem_size))
+			br(&l.b, skip_i)
+			switch_block(&l.b, skip_i)
+			l.terminated = false
+		}
 	}
 	store(&l.b, field_ptr(&l.b, hdr, 8, int_ty), add(&l.b, types.INT, len1, write_count))
 	// The append expression's value is the number of elements appended
@@ -2763,6 +3368,10 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		ptr := global_addr(&l.b, types.add_pointer(l.tt, g.type), e.global)
+		if value_class(l.tt, g.type) == .Mem {
+			// Aggregate: the value is its address (like a local).
+			return ptr
+		}
 		return load(&l.b, ptr, g.type)
 
 	case .Unary:
@@ -3178,7 +3787,27 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			_ = lower_map_clear(l, e.left)
 			return INVALID_VALUE
 		}
-		lower_failf(l, "unsupported clear")
+		// clear on a container zeroes its length field, exactly like the
+		// direct emitter: the header word at offset 8, except for SOA
+		// (its own length field) and fixed-capacity dynamic arrays (the
+		// length follows the inline data).
+		addr := lower_addr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		base := resolve_distinct_type(l.tt, e.left.type)
+		k := types.kind_of(l.tt, base)
+		off := 8
+		if k == .Soa {
+			off = types.soa_len_offset(l.tt, base)
+			if types.info_of(l.tt, base).soa_kind == 4 {
+				off = types.size_of(l.tt, base) - 8
+			}
+		} else if k == .Dynamic && types.info_of(l.tt, base).is_fixed_cap {
+			off = types.fixed_cap_len_offset(l.tt, types.elem_of(l.tt, base), types.info_of(l.tt, base).array_len)
+		}
+		len_ptr := field_ptr(&l.b, addr, off, types.add_pointer(l.tt, types.INT))
+		store(&l.b, len_ptr, const_int(&l.b, types.INT, 0))
 		return INVALID_VALUE
 
 	case .Syscall:
@@ -3890,7 +4519,17 @@ lower_bit_set_in :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	base := resolve_distinct_type(l.tt, e.type)
 	if types.kind_of(l.tt, base) != .Bit_Set {
-		lower_failf(l, "set literal of unsupported kind")
+		// `{}` with an expected composite type: the direct emitter
+		// materializes a zeroed object (or zero words) and ignores the
+		// elements.
+		cls := value_class(l.tt, e.type)
+		#partial switch cls {
+		case .Mem:
+			return zero_mem_value(l, e.type)
+		case .Int, .Float, .Pair_Int, .Pair_Float:
+			return zero_value(l, e.type)
+		}
+		lower_failf(l, "set literal of unsupported kind %s", types.name_of(l.tt, base))
 		return INVALID_VALUE
 	}
 	size := types.size_of(l.tt, base)
@@ -4287,6 +4926,11 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 		if is_float_scalar(types.kind_of(l.tt, e.type)) {
 			return unary(&l.b, .FNeg, e.type, x)
 		}
+		if value_class(l.tt, e.type) == .Pair_Int {
+			// 128-bit two's complement is a pair subtraction from zero, which
+			// the backend already lowers word by word with a borrow.
+			return binary(&l.b, .Sub, e.type, zero_value(l, e.type), x)
+		}
 		return unary(&l.b, .Neg, e.type, x)
 	case .Not:
 		x = coerce_operand(l, x, e.type)
@@ -4303,8 +4947,14 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 			eq := icmp(&l.b, .Eq, types.BOOL, x, const_int(&l.b, e.type, 0))
 			return convert(&l.b, .Ext, e.type, eq)
 		}
+		if value_class(l.tt, e.type) == .Pair_Int {
+			return lower_not_pair(l, x, e.type)
+		}
 		return unary(&l.b, .Not, e.type, x)
 	case .Complement:
+		if value_class(l.tt, e.type) == .Pair_Int {
+			return lower_not_pair(l, x, e.type)
+		}
 		x = coerce_operand(l, x, e.type)
 		if l.failed {
 			return INVALID_VALUE
@@ -4427,6 +5077,23 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		im := binary(&l.b, word, types.F64, xi, yi)
 		return make_pair(&l.b, operand_type, re, im)
 	}
+	if k == .I128 || k == .U128 {
+		#partial switch op {
+		case .Shl, .Shr:
+			return lower_shift_pair(l, x, y, op == .Shl, signed, type_id)
+		case .Mul:
+			return lower_mul_pair(l, x, y, type_id)
+		case .Quo:
+			return lower_divmod_pair(l, x, y, false, false, signed, type_id)
+		case .Rem:
+			// `%` is the truncated remainder.
+			return lower_divmod_pair(l, x, y, true, false, signed, type_id)
+		case .Mod:
+			// `%%` is the floor modulo: the remainder is adjusted to the
+			// divisor's sign.
+			return lower_divmod_pair(l, x, y, true, true, signed, type_id)
+		}
+	}
 	if is_float_scalar(k) {
 		#partial switch op {
 		case .Add: return binary(&l.b, .FAdd, type_id, x, y)
@@ -4513,6 +5180,353 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		lower_failf(l, "unsupported binary operator: %s", op)
 		return INVALID_VALUE
 	}
+}
+
+// pair_word_ptr addresses word `w` of a 16-byte pair temp.
+@(private)
+pair_word_ptr :: proc(l: ^Lowerer, slot: Value_ID, w: int) -> Value_ID {
+	return field_ptr(&l.b, slot, w * 8, types.add_pointer(l.tt, types.U64))
+}
+
+// pair_temp allocates and zeroes a 16-byte pair temp.
+@(private)
+pair_temp :: proc(l: ^Lowerer) -> Value_ID {
+	slot := alloca_raw(&l.b, 16, 8)
+	mem_zero(&l.b, slot, 16)
+	return slot
+}
+
+// negate_pair_temp stores -slot back into slot (two's complement).
+@(private)
+negate_pair_temp :: proc(l: ^Lowerer, slot: Value_ID) {
+	lo := load(&l.b, pair_word_ptr(l, slot, 0), types.U64)
+	hi := load(&l.b, pair_word_ptr(l, slot, 1), types.U64)
+	zero := const_int(&l.b, types.U64, 0)
+	store(&l.b, pair_word_ptr(l, slot, 0), binary(&l.b, .Sub, types.U64, zero, lo))
+	carry := icmp(&l.b, .Ne, types.BOOL, lo, zero)
+	store(&l.b, pair_word_ptr(l, slot, 1), binary(&l.b, .Sub, types.U64, binary(&l.b, .Sub, types.U64, zero, hi), convert(&l.b, .Ext, types.U64, carry)))
+}
+
+// lower_divmod_pair divides two 128-bit integers with a restoring long
+// division (the direct emitter's shift-subtract loop): signed operands are
+// made positive first and the quotient/remainder signs are restored after,
+// with Odin's remainder adjustment for `%`. A zero divisor faults like the
+// hardware divide error the direct emitter forces.
+@(private)
+lower_divmod_pair :: proc(l: ^Lowerer, x, y: Value_ID, want_rem, floor_mod, signed: bool, type_id: types.ID) -> Value_ID {
+	t1 := pair_temp(l)
+	t2 := pair_temp(l)
+	store(&l.b, pair_word_ptr(l, t1, 0), pair_lo(&l.b, types.U64, x))
+	store(&l.b, pair_word_ptr(l, t1, 1), pair_hi(&l.b, types.U64, x))
+	store(&l.b, pair_word_ptr(l, t2, 0), pair_lo(&l.b, types.U64, y))
+	store(&l.b, pair_word_ptr(l, t2, 1), pair_hi(&l.b, types.U64, y))
+	zero := const_int(&l.b, types.U64, 0)
+	neg_a: Value_ID = const_int(&l.b, types.BOOL, 0)
+	neg_b: Value_ID = const_int(&l.b, types.BOOL, 0)
+	if signed {
+		hi_a := load(&l.b, pair_word_ptr(l, t1, 1), types.U64)
+		neg_a = icmp(&l.b, .Lt, types.BOOL, as_type(l, hi_a, types.I64), const_int(&l.b, types.I64, 0))
+		neg_bb := create_block(&l.b)
+		pos_bb := create_block(&l.b)
+		cond_br(&l.b, neg_a, neg_bb, pos_bb)
+		open_block(l, neg_bb)
+		negate_pair_temp(l, t1)
+		br(&l.b, pos_bb)
+		open_block(l, pos_bb)
+		hi_b := load(&l.b, pair_word_ptr(l, t2, 1), types.U64)
+		neg_b = icmp(&l.b, .Lt, types.BOOL, as_type(l, hi_b, types.I64), const_int(&l.b, types.I64, 0))
+		neg2_bb := create_block(&l.b)
+		pos2_bb := create_block(&l.b)
+		cond_br(&l.b, neg_b, neg2_bb, pos2_bb)
+		open_block(l, neg2_bb)
+		negate_pair_temp(l, t2)
+		br(&l.b, pos2_bb)
+		open_block(l, pos2_bb)
+	}
+	// Divisor == 0: reproduce the hardware divide error (a real `div` by
+	// zero, kept alive by a store so no pass removes it).
+	divisor := binary(&l.b, .Or, types.U64, load(&l.b, pair_word_ptr(l, t2, 0), types.U64), load(&l.b, pair_word_ptr(l, t2, 1), types.U64))
+	fault_bb := create_block(&l.b)
+	ok_bb := create_block(&l.b)
+	cond_br(&l.b, icmp(&l.b, .Eq, types.BOOL, divisor, zero), fault_bb, ok_bb)
+	open_block(l, fault_bb)
+	fault_slot := alloca(&l.b, types.U64)
+	store(&l.b, fault_slot, binary(&l.b, .UDiv, types.U64, const_int(&l.b, types.U64, 1), zero))
+	br(&l.b, ok_bb)
+	open_block(l, ok_bb)
+	// Restoring division: 128 iterations of shift, compare, conditional
+	// subtract.
+	n := pair_temp(l)
+	blit(&l.b, n, t1, 16)
+	r := pair_temp(l)
+	q := pair_temp(l)
+	iter := alloca(&l.b, types.U64)
+	store(&l.b, iter, const_int(&l.b, types.U64, 128))
+	loop_bb := create_block(&l.b)
+	sub_bb := create_block(&l.b)
+	less_bb := create_block(&l.b)
+	next_bb := create_block(&l.b)
+	br(&l.b, loop_bb)
+	open_block(l, loop_bb)
+	{
+		n_lo := load(&l.b, pair_word_ptr(l, n, 0), types.U64)
+		n_hi := load(&l.b, pair_word_ptr(l, n, 1), types.U64)
+		top := binary(&l.b, .Shr, types.U64, n_hi, const_int(&l.b, types.U64, 63))
+		r_lo := load(&l.b, pair_word_ptr(l, r, 0), types.U64)
+		r_hi := load(&l.b, pair_word_ptr(l, r, 1), types.U64)
+		store(&l.b, pair_word_ptr(l, r, 0), binary(&l.b, .Or, types.U64, binary(&l.b, .Shl, types.U64, r_lo, const_int(&l.b, types.U64, 1)), top))
+		store(&l.b, pair_word_ptr(l, r, 1), binary(&l.b, .Or, types.U64, binary(&l.b, .Shl, types.U64, r_hi, const_int(&l.b, types.U64, 1)), binary(&l.b, .Shr, types.U64, r_lo, const_int(&l.b, types.U64, 63))))
+		store(&l.b, pair_word_ptr(l, n, 0), binary(&l.b, .Shl, types.U64, n_lo, const_int(&l.b, types.U64, 1)))
+		store(&l.b, pair_word_ptr(l, n, 1), binary(&l.b, .Or, types.U64, binary(&l.b, .Shl, types.U64, n_hi, const_int(&l.b, types.U64, 1)), binary(&l.b, .Shr, types.U64, n_lo, const_int(&l.b, types.U64, 63))))
+		t2_lo := load(&l.b, pair_word_ptr(l, t2, 0), types.U64)
+		t2_hi := load(&l.b, pair_word_ptr(l, t2, 1), types.U64)
+		r_lo = load(&l.b, pair_word_ptr(l, r, 0), types.U64)
+		r_hi = load(&l.b, pair_word_ptr(l, r, 1), types.U64)
+		gt := icmp(&l.b, .Ugt, types.BOOL, r_hi, t2_hi)
+		eq_hi := icmp(&l.b, .Eq, types.BOOL, r_hi, t2_hi)
+		ge_lo := icmp(&l.b, .Uge, types.BOOL, r_lo, t2_lo)
+		ge := binary(&l.b, .Or, types.BOOL, gt, binary(&l.b, .And, types.BOOL, eq_hi, ge_lo))
+		cond_br(&l.b, ge, sub_bb, less_bb)
+	}
+	open_block(l, sub_bb)
+	{
+		r_lo := load(&l.b, pair_word_ptr(l, r, 0), types.U64)
+		r_hi := load(&l.b, pair_word_ptr(l, r, 1), types.U64)
+		t2_lo := load(&l.b, pair_word_ptr(l, t2, 0), types.U64)
+		t2_hi := load(&l.b, pair_word_ptr(l, t2, 1), types.U64)
+		store(&l.b, pair_word_ptr(l, r, 0), binary(&l.b, .Sub, types.U64, r_lo, t2_lo))
+		borrow := icmp(&l.b, .Ult, types.BOOL, r_lo, t2_lo)
+		store(&l.b, pair_word_ptr(l, r, 1), binary(&l.b, .Sub, types.U64, binary(&l.b, .Sub, types.U64, r_hi, t2_hi), convert(&l.b, .Ext, types.U64, borrow)))
+		q_lo := load(&l.b, pair_word_ptr(l, q, 0), types.U64)
+		q_hi := load(&l.b, pair_word_ptr(l, q, 1), types.U64)
+		store(&l.b, pair_word_ptr(l, q, 0), binary(&l.b, .Or, types.U64, binary(&l.b, .Shl, types.U64, q_lo, const_int(&l.b, types.U64, 1)), const_int(&l.b, types.U64, 1)))
+		store(&l.b, pair_word_ptr(l, q, 1), binary(&l.b, .Or, types.U64, binary(&l.b, .Shl, types.U64, q_hi, const_int(&l.b, types.U64, 1)), binary(&l.b, .Shr, types.U64, q_lo, const_int(&l.b, types.U64, 63))))
+		br(&l.b, next_bb)
+	}
+	open_block(l, less_bb)
+	{
+		q_lo := load(&l.b, pair_word_ptr(l, q, 0), types.U64)
+		q_hi := load(&l.b, pair_word_ptr(l, q, 1), types.U64)
+		store(&l.b, pair_word_ptr(l, q, 0), binary(&l.b, .Shl, types.U64, q_lo, const_int(&l.b, types.U64, 1)))
+		store(&l.b, pair_word_ptr(l, q, 1), binary(&l.b, .Or, types.U64, binary(&l.b, .Shl, types.U64, q_hi, const_int(&l.b, types.U64, 1)), binary(&l.b, .Shr, types.U64, q_lo, const_int(&l.b, types.U64, 63))))
+		br(&l.b, next_bb)
+	}
+	sub_done := create_block(&l.b)
+	open_block(l, next_bb)
+	{
+		left := binary(&l.b, .Sub, types.U64, load(&l.b, iter, types.U64), const_int(&l.b, types.U64, 1))
+		store(&l.b, iter, left)
+		cond_br(&l.b, icmp(&l.b, .Ne, types.BOOL, left, zero), loop_bb, sub_done)
+	}
+	open_block(l, sub_done)
+	if signed {
+		// The quotient is negative when exactly one operand was; the
+		// remainder takes the dividend's sign, and `%` re-adds the divisor
+		// magnitude when the signs differed (Odin's floor-modulo rule).
+		q_neg := binary(&l.b, .Xor, types.BOOL, neg_a, neg_b)
+		q_fix := create_block(&l.b)
+		q_done := create_block(&l.b)
+		cond_br(&l.b, q_neg, q_fix, q_done)
+		open_block(l, q_fix)
+		negate_pair_temp(l, q)
+		br(&l.b, q_done)
+		open_block(l, q_done)
+		r_fix := create_block(&l.b)
+		r_done := create_block(&l.b)
+		cond_br(&l.b, neg_a, r_fix, r_done)
+		open_block(l, r_fix)
+		negate_pair_temp(l, r)
+		br(&l.b, r_done)
+		open_block(l, r_done)
+		if floor_mod {
+			nonzero_r := binary(&l.b, .Or, types.U64, load(&l.b, pair_word_ptr(l, r, 0), types.U64), load(&l.b, pair_word_ptr(l, r, 1), types.U64))
+			adjust := binary(&l.b, .And, types.BOOL, q_neg, icmp(&l.b, .Ne, types.BOOL, nonzero_r, zero))
+			adj_bb := create_block(&l.b)
+			adj_done := create_block(&l.b)
+			cond_br(&l.b, adjust, adj_bb, adj_done)
+			open_block(l, adj_bb)
+			{
+				lo := load(&l.b, pair_word_ptr(l, r, 0), types.U64)
+				hi := load(&l.b, pair_word_ptr(l, r, 1), types.U64)
+				t2_lo := load(&l.b, pair_word_ptr(l, t2, 0), types.U64)
+				t2_hi := load(&l.b, pair_word_ptr(l, t2, 1), types.U64)
+				// divisor was negative: r -= |b|, else r += |b|
+				sum_lo := binary(&l.b, .Add, types.U64, lo, t2_lo)
+				carry := icmp(&l.b, .Ult, types.BOOL, sum_lo, lo)
+				sum_hi := binary(&l.b, .Add, types.U64, binary(&l.b, .Add, types.U64, hi, t2_hi), convert(&l.b, .Ext, types.U64, carry))
+				dif_lo := binary(&l.b, .Sub, types.U64, lo, t2_lo)
+				borrow := icmp(&l.b, .Ult, types.BOOL, lo, t2_lo)
+				dif_hi := binary(&l.b, .Sub, types.U64, binary(&l.b, .Sub, types.U64, hi, t2_hi), convert(&l.b, .Ext, types.U64, borrow))
+				store(&l.b, pair_word_ptr(l, r, 0), select_value(&l.b, types.U64, neg_b, dif_lo, sum_lo))
+				store(&l.b, pair_word_ptr(l, r, 1), select_value(&l.b, types.U64, neg_b, dif_hi, sum_hi))
+			}
+			br(&l.b, adj_done)
+			open_block(l, adj_done)
+		}
+	}
+	slot := want_rem ? r : q
+	return make_pair(&l.b, type_id, load(&l.b, pair_word_ptr(l, slot, 0), types.U64), load(&l.b, pair_word_ptr(l, slot, 1), types.U64))
+}
+
+// lower_not_pair complements both words of a 128-bit value.
+@(private)
+lower_not_pair :: proc(l: ^Lowerer, x: Value_ID, type_id: types.ID) -> Value_ID {
+	ones := const_int(&l.b, types.U64, ~u64(0))
+	lo := binary(&l.b, .Xor, types.U64, pair_lo(&l.b, types.U64, x), ones)
+	hi := binary(&l.b, .Xor, types.U64, pair_hi(&l.b, types.U64, x), ones)
+	return make_pair(&l.b, type_id, lo, hi)
+}
+
+// umul_hi returns the high 64 bits of a 64x64 unsigned product, decomposed
+// into 32-bit halves (the MIR has no mul-high instruction).
+@(private)
+umul_hi :: proc(l: ^Lowerer, a, b: Value_ID) -> Value_ID {
+	mask := const_int(&l.b, types.U64, 0xffffffff)
+	a0 := binary(&l.b, .And, types.U64, a, mask)
+	a1 := binary(&l.b, .Shr, types.U64, a, const_int(&l.b, types.U64, 32))
+	b0 := binary(&l.b, .And, types.U64, b, mask)
+	b1 := binary(&l.b, .Shr, types.U64, b, const_int(&l.b, types.U64, 32))
+	w0 := binary(&l.b, .Mul, types.U64, a0, b0)
+	t := binary(&l.b, .Add, types.U64, binary(&l.b, .Mul, types.U64, a1, b0), binary(&l.b, .Shr, types.U64, w0, const_int(&l.b, types.U64, 32)))
+	w1 := binary(&l.b, .And, types.U64, t, mask)
+	w2 := binary(&l.b, .Shr, types.U64, t, const_int(&l.b, types.U64, 32))
+	w1 = binary(&l.b, .Add, types.U64, binary(&l.b, .Mul, types.U64, a0, b1), w1)
+	return binary(&l.b, .Add, types.U64,
+		binary(&l.b, .Add, types.U64, binary(&l.b, .Mul, types.U64, a1, b1), w2),
+		binary(&l.b, .Shr, types.U64, w1, const_int(&l.b, types.U64, 32)))
+}
+
+// lower_mul_pair multiplies two 128-bit integers keeping the low 128 bits,
+// the same schoolbook sequence as the direct emitter's Mul (low product plus
+// the cross terms and the high half of the low product).
+@(private)
+lower_mul_pair :: proc(l: ^Lowerer, x, y: Value_ID, type_id: types.ID) -> Value_ID {
+	x_lo := pair_lo(&l.b, types.U64, x)
+	x_hi := pair_hi(&l.b, types.U64, x)
+	y_lo := pair_lo(&l.b, types.U64, y)
+	y_hi := pair_hi(&l.b, types.U64, y)
+	lo := binary(&l.b, .Mul, types.U64, x_lo, y_lo)
+	hi := umul_hi(l, x_lo, y_lo)
+	hi = binary(&l.b, .Add, types.U64, hi, binary(&l.b, .Mul, types.U64, x_lo, y_hi))
+	hi = binary(&l.b, .Add, types.U64, hi, binary(&l.b, .Mul, types.U64, x_hi, y_lo))
+	return make_pair(&l.b, type_id, lo, hi)
+}
+
+// lower_shift_pair shifts a 128-bit integer pair, word by word exactly like
+// the direct emitter's emit_int128_binary: a constant count picks the same
+// word sequence at compile time, a dynamic count branches on the count (0,
+// >= 128, >= 64, else) and joins the two result words with phis. Counts at or
+// above 128 saturate (zero, or the sign fill for a signed right shift).
+@(private)
+lower_shift_pair :: proc(l: ^Lowerer, x, count: Value_ID, is_left, signed: bool, type_id: types.ID) -> Value_ID {
+	if value_class(l.tt, fn_operand_type(l, count)) == .Pair_Int {
+		lower_fail(l, "128-bit shift by a 2-word count")
+		return INVALID_VALUE
+	}
+	lo := pair_lo(&l.b, types.U64, x)
+	hi := pair_hi(&l.b, types.U64, x)
+	zero := const_int(&l.b, types.U64, 0)
+	cv := l.fn.values[int(count)]
+	is_const := cv.inst != max(u32) && l.fn.insts[int(cv.inst)].kind == .Const_Int
+	if is_const {
+		cnt := l.fn.insts[int(cv.inst)].int_value
+		if cnt == 0 {
+			return x
+		}
+		if cnt >= 128 {
+			if !is_left && signed {
+				fill := binary(&l.b, .Sar, types.U64, hi, const_int(&l.b, types.U64, 63))
+				return make_pair(&l.b, type_id, fill, fill)
+			}
+			return make_pair(&l.b, type_id, zero, zero)
+		}
+		lo2, hi2: Value_ID
+		if !is_left {
+			if cnt >= 64 {
+				lo2 = hi
+				if cnt > 64 {
+					lo2 = binary(&l.b, signed ? .Sar : .Shr, types.U64, hi, const_int(&l.b, types.U64, cnt - 64))
+				}
+				hi2 = signed ? binary(&l.b, .Sar, types.U64, hi, const_int(&l.b, types.U64, 63)) : zero
+			} else {
+				hi2 = binary(&l.b, signed ? .Sar : .Shr, types.U64, hi, const_int(&l.b, types.U64, cnt))
+				carry := binary(&l.b, .Shl, types.U64, hi, const_int(&l.b, types.U64, 64 - cnt))
+				lo2 = binary(&l.b, .Or, types.U64, binary(&l.b, .Shr, types.U64, lo, const_int(&l.b, types.U64, cnt)), carry)
+			}
+		} else if cnt >= 64 {
+			hi2 = lo
+			if cnt > 64 {
+				hi2 = binary(&l.b, .Shl, types.U64, lo, const_int(&l.b, types.U64, cnt - 64))
+			}
+			lo2 = zero
+		} else {
+			lo2 = binary(&l.b, .Shl, types.U64, lo, const_int(&l.b, types.U64, cnt))
+			carry := binary(&l.b, .Shr, types.U64, lo, const_int(&l.b, types.U64, 64 - cnt))
+			hi2 = binary(&l.b, .Or, types.U64, binary(&l.b, .Shl, types.U64, hi, const_int(&l.b, types.U64, cnt)), carry)
+		}
+		return make_pair(&l.b, type_id, lo2, hi2)
+	}
+
+	// Dynamic count: the direct emitter's branch sequence, joined by phis.
+	n := convert_value(l, count, fn_operand_type(l, count), types.U64)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	head := l.b.current
+	done := create_block(&l.b)
+	nz := create_block(&l.b)
+	sat := create_block(&l.b)
+	lt128 := create_block(&l.b)
+	ge64 := create_block(&l.b)
+	lt64 := create_block(&l.b)
+	is_zero := icmp(&l.b, .Eq, types.BOOL, n, zero)
+	cond_br(&l.b, is_zero, done, nz)
+	open_block(l, nz)
+	cond_br(&l.b, icmp(&l.b, .Ge, types.BOOL, n, const_int(&l.b, types.U64, 128)), sat, lt128)
+	open_block(l, sat)
+	sat_lo: Value_ID
+	sat_hi: Value_ID
+	if !is_left && signed {
+		sat_hi = binary(&l.b, .Sar, types.U64, hi, const_int(&l.b, types.U64, 63))
+		sat_lo = sat_hi
+	} else {
+		sat_lo = zero
+		sat_hi = zero
+	}
+	br(&l.b, done)
+	open_block(l, lt128)
+	cond_br(&l.b, icmp(&l.b, .Ge, types.BOOL, n, const_int(&l.b, types.U64, 64)), ge64, lt64)
+	open_block(l, ge64)
+	m := binary(&l.b, .Sub, types.U64, n, const_int(&l.b, types.U64, 64))
+	g64_lo: Value_ID
+	g64_hi: Value_ID
+	if is_left {
+		g64_lo = zero
+		g64_hi = binary(&l.b, .Shl, types.U64, lo, m)
+	} else if signed {
+		g64_lo = binary(&l.b, .Sar, types.U64, hi, m)
+		g64_hi = binary(&l.b, .Sar, types.U64, hi, const_int(&l.b, types.U64, 63))
+	} else {
+		g64_lo = binary(&l.b, .Shr, types.U64, hi, m)
+		g64_hi = zero
+	}
+	br(&l.b, done)
+	open_block(l, lt64)
+	reverse := binary(&l.b, .Sub, types.U64, const_int(&l.b, types.U64, 64), n)
+	l64_lo: Value_ID
+	l64_hi: Value_ID
+	if is_left {
+		l64_lo = binary(&l.b, .Shl, types.U64, lo, n)
+		l64_hi = binary(&l.b, .Or, types.U64, binary(&l.b, .Shl, types.U64, hi, n), binary(&l.b, .Shr, types.U64, lo, reverse))
+	} else {
+		l64_lo = binary(&l.b, .Or, types.U64, binary(&l.b, .Shr, types.U64, lo, n), binary(&l.b, .Shl, types.U64, hi, reverse))
+		l64_hi = binary(&l.b, signed ? .Sar : .Shr, types.U64, hi, n)
+	}
+	br(&l.b, done)
+	open_block(l, done)
+	out_lo := phi(&l.b, types.U64, []Value_ID{lo, sat_lo, g64_lo, l64_lo}, []Block_ID{head, sat, ge64, lt64})
+	out_hi := phi(&l.b, types.U64, []Value_ID{hi, sat_hi, g64_hi, l64_hi}, []Block_ID{head, sat, ge64, lt64})
+	return make_pair(&l.b, type_id, out_lo, out_hi)
 }
 
 @(private)
@@ -5420,7 +6434,7 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			lower_failf(l, "call to builtin '%s'", callee.name)
 			return INVALID_VALUE
 		}
-		if len(callee.returns) > 1 {
+		if len(callee.returns) > 1 && !e.single_optional {
 			lower_failf(l, "call to '%s' with multiple results", callee.name)
 			return INVALID_VALUE
 		}
@@ -5476,11 +6490,22 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		call_multi(&l.b, callee_v, args, buf)
 		return buf
 	}
-	if indirect && len(ret_types) > 1 {
+	if len(ret_types) > 1 {
 		// Multiple results: hidden result buffer, the caller reads the slots
 		// at multi_return_slot_offset.
 		buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
 		call_multi(&l.b, callee_v, args, buf)
+		if e.single_optional {
+			// Used as one value: the first result is the expression value and
+			// the optional allocator error is dropped (the direct emitter's
+			// single_optional rule).
+			cursor := 0
+			off := multi_return_slot_offset(l.tt, ret_types[0], &cursor)
+			if value_class(l.tt, ret_types[0]) == .Mem {
+				return field_ptr(&l.b, buf, off, types.add_pointer(l.tt, ret_types[0]))
+			}
+			return load(&l.b, field_ptr(&l.b, buf, off, types.add_pointer(l.tt, ret_types[0])), ret_types[0])
+		}
 		return buf
 	}
 	ret_type := e.type
