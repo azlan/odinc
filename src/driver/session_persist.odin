@@ -42,11 +42,13 @@ import x64 "../backend/x64"
 SESSION_PERSIST_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'S', 'E', 'S', '1'}
 
 @(private)
-SESSION_PERSIST_VERSION :: u16(1)
+SESSION_PERSIST_VERSION :: u16(2)
 
 // magic(8) + version(2) + flags(2) + slot(16) + payload length(8) +
 // imports(16) + skeleton(16) + type-table fingerprint(8) + main proc count(4)
-// + proc count(4) + global count(4) + type count(4) = 100.
+// + proc count(4) + global count(4) + type count(4) + raw type-table hash(8)
+// = 100. v2: procedure records in the payload are length-prefixed so a
+// later save can copy unchanged records byte-for-byte (dirty-only delta).
 @(private)
 SESSION_PERSIST_HEADER :: 100
 
@@ -111,6 +113,7 @@ Session_Persist :: struct {
 	body_hashes:     []packages.Fingerprint,
 	proc_hashes:     []x64.Proc_Hash,
 	types_fp:        u64,
+	raw_tt_fp:       u64,
 	main_proc_count: int,
 	proc_count:      int,
 	global_count:    int,
@@ -183,6 +186,7 @@ session_persist_load :: proc(abs_src: string, compiler_fp: packages.Fingerprint,
 	e.proc_count = int(read_u32_le(buf, 80))
 	e.global_count = int(read_u32_le(buf, 84))
 	e.type_count = int(read_u32_le(buf, 88))
+	e.raw_tt_fp = read_u64_le(buf, 92)
 	if e.main_proc_count != main_proc_count {
 		if e.debug { fmt.eprintfln("session persist: main proc count %d != %d", e.main_proc_count, main_proc_count) }
 		delete(buf)
@@ -294,6 +298,73 @@ normalized_table_fp :: proc(data: []u8) -> u64 {
 	return fp
 }
 
+// session_persist_read_prev reads the previous entry for a slot for
+// dirty-only delta saves: its payload bytes, per-procedure hashes and
+// type-table fingerprints. Any inconsistency returns ok=false and the
+// caller writes a full entry instead.
+@(private)
+session_persist_read_prev :: proc(slot: packages.Fingerprint) -> (buf: []u8, payload: []u8, hashes: []x64.Proc_Hash, types_fp: u64, raw_tt_fp: u64, ok: bool) {
+	path := session_persist_path(slot)
+	defer delete(path)
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil || len(data) < SESSION_PERSIST_HEADER {
+		return nil, nil, nil, 0, 0, false
+	}
+	magic := SESSION_PERSIST_MAGIC
+	for i in 0 ..< 8 {
+		if data[i] != magic[i] {
+			delete(data)
+			return nil, nil, nil, 0, 0, false
+		}
+	}
+	if u16(data[8]) | u16(data[9]) << 8 != SESSION_PERSIST_VERSION {
+		delete(data)
+		return nil, nil, nil, 0, 0, false
+	}
+	if read_u64_le(data, 12) != slot.a || read_u64_le(data, 20) != slot.b {
+		delete(data)
+		return nil, nil, nil, 0, 0, false
+	}
+	payload_len := int(read_u64_le(data, 28))
+	if payload_len < 0 || SESSION_PERSIST_HEADER + payload_len != len(data) {
+		delete(data)
+		return nil, nil, nil, 0, 0, false
+	}
+	main_count := int(read_u32_le(data, 76))
+	proc_count := int(read_u32_le(data, 80))
+	if main_count < 0 || main_count > 1 << 24 || proc_count < 0 || proc_count > 1 << 24 {
+		delete(data)
+		return nil, nil, nil, 0, 0, false
+	}
+	ident_len := 8 + (main_count + proc_count) * 16
+	if SESSION_PERSIST_HEADER + ident_len > len(data) {
+		delete(data)
+		return nil, nil, nil, 0, 0, false
+	}
+	r := persist.reader_make(data[SESSION_PERSIST_HEADER:])
+	n_body := int(persist.get_u32(&r))
+	n_procs := int(persist.get_u32(&r))
+	if !r.ok || n_body != main_count || n_procs != proc_count {
+		delete(data)
+		return nil, nil, nil, 0, 0, false
+	}
+	for _ in 0 ..< n_body {
+		persist.get_u64(&r)
+		persist.get_u64(&r)
+	}
+	hashes = make([]x64.Proc_Hash, n_procs)
+	for i in 0 ..< n_procs {
+		hashes[i].a = persist.get_u64(&r)
+		hashes[i].b = persist.get_u64(&r)
+	}
+	if !r.ok || r.off != ident_len {
+		delete(hashes)
+		delete(data)
+		return nil, nil, nil, 0, 0, false
+	}
+	return data, data[SESSION_PERSIST_HEADER + ident_len:], hashes, read_u64_le(data, 68), read_u64_le(data, 92), true
+}
+
 // session_persist_save stores the current session for this program identity.
 // The write is atomic (temp file + rename); a failure leaves the previous
 // entry untouched.
@@ -309,18 +380,68 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 		checked.serialize_debug = false
 	}
 	t0 := time.tick_now()
+	slot := session_slot_key(compiler_fp, abs_src, test_mode)
+	// Dirty-only delta: when a previous entry exists for this slot, copy
+	// unchanged procedure records byte-for-byte from its payload. Change
+	// detection is the same per-procedure content hash the entry itself is
+	// validated with, so a copied record is exactly the record a full
+	// export would write. Any doubt falls back to a full export.
+	prev_buf, prev_payload, prev_hashes, prev_types_fp, prev_raw_tt, have_prev := session_persist_read_prev(slot)
+	defer {
+		delete(prev_hashes)
+		delete(prev_buf)
+	}
+	changed: []bool
+	prev_ranges: [][2]int
+	if have_prev {
+		changed = make([]bool, len(session.program.procs))
+		for i in 0 ..< len(session.program.procs) {
+			h := proc_hash_memo_get(memo, &session.program, i)
+			if i >= len(prev_hashes) || h != prev_hashes[i] {
+				changed[i] = true
+			}
+		}
+	}
+	defer delete(changed)
+	use_delta := false
+	if have_prev {
+		ranges, ranges_ok := sema.session_prev_proc_ranges(prev_payload)
+		if ranges_ok && len(ranges) == len(prev_hashes) {
+			use_delta = true
+			prev_ranges = ranges
+		} else {
+			delete(ranges)
+		}
+	}
+	defer delete(prev_ranges)
 	payload := persist.writer_make()
 	defer persist.writer_destroy(&payload)
 	tt_data: []u8
-	if !sema.session_export(session, &payload, &tt_data) {
+	export_ok := false
+	if use_delta {
+		export_ok = sema.session_export_delta(session, &payload, &tt_data, prev_payload, prev_ranges, changed)
+	}
+	if !export_ok {
+		export_ok = sema.session_export(session, &payload, &tt_data)
+	}
+	if !export_ok {
 		if debug { fmt.eprintln("session persist: export refused") }
 		return false
 	}
 	defer delete(tt_data)
 	// The table is validated through a normalized fingerprint: importing the
 	// export identity-style into a fresh table is the same operation the
-	// resume performs, so both sides see identical bytes.
+	// resume performs, so both sides see identical bytes. When the raw
+	// table bytes are unchanged from the previous entry, its normalized
+	// fingerprint is reused as-is.
+	raw_tt_fp: u64 = 0xcbf29ce484222325
+	for b in tt_data {
+		raw_tt_fp = (raw_tt_fp ~ u64(b)) * 0x100000001b3
+	}
 	table_fp := normalized_table_fp(tt_data)
+	if have_prev && raw_tt_fp == prev_raw_tt {
+		table_fp = prev_types_fp
+	}
 	ident := persist.writer_make()
 	defer persist.writer_destroy(&ident)
 	persist.put_u32(&ident, u32(counts.procs))
@@ -337,7 +458,6 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	}
 	id_bytes := persist.writer_bytes(&ident)
 	ses_bytes := persist.writer_bytes(&payload)
-	slot := session_slot_key(compiler_fp, abs_src, test_mode)
 	payload_len := len(id_bytes) + len(ses_bytes)
 	full := make([]u8, SESSION_PERSIST_HEADER + payload_len)
 	defer delete(full)
@@ -359,6 +479,7 @@ session_persist_save :: proc(session: ^sema.Session, file: ^ast.File, counts: Ma
 	write_u32_le(full, 80, u32(len(session.program.procs)))
 	write_u32_le(full, 84, u32(len(session.program.globals)))
 	write_u32_le(full, 88, u32(len(session.program.types.infos)))
+	write_u64_le(full, 92, raw_tt_fp)
 	copy(full[SESSION_PERSIST_HEADER:], id_bytes)
 	copy(full[SESSION_PERSIST_HEADER + len(id_bytes):], ses_bytes)
 	dir := session_persist_dir()
