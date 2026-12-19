@@ -123,6 +123,15 @@ Survey of the SSA path (`src/ir`):
   `ssa_regalloc.odin` keep it in a register across the loop body, with the
   packed SSE encoders added in this workstream (`paddd`, `pxor`, `pslld`,
   `pshufd`, `movups`) as the machine side.
-- The backend falls back per procedure, so this can be done incrementally:
-  lower one SIMD expression kind at a time and keep whichever procedures
-  start passing.
+- The backend falls back per procedure, so coverage only moves when a
+  procedure's *whole* body is covered.
+
+Measured first step: removing the up-front rejection changes nothing - the
+merged crypto program emits the same 1013 procedures and falls back on the
+same 678 (identical `-show-timings` line). The remaining reasons are
+specific: `Unaligned_Store` (49), `Shuffle` (23), aggregate literals (26),
+`Make` (27), multi-return assignment (58), plus the SIMD intrinsic kinds. So
+the `Vec128` class and the per-kind lowering have to land together (or a
+procedure has to be chosen and its kinds covered as a set) before any
+procedure flips; a partial class-only change would add risk to the SSA
+backend without a measurable effect.
