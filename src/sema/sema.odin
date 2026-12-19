@@ -38629,6 +38629,7 @@ reset_checked_procedure_body :: proc(p: ^checked.Procedure) {
 // Returns false if the change needs a full semantic pass (caller falls back).
 recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List) -> bool {
 	if s == nil || s.file == nil {
+		if session_io_debug { fmt.eprintfln("recheck fail point 1") }
 		return false
 	}
 	saved_active_file := active_ast_file
@@ -38693,11 +38694,13 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 	all_ok := true
 	for apd_index in ast_indices {
 		if apd_index < 0 || apd_index >= len(s.file.procs) || apd_index >= len(s.proc_index_of_apd) {
+		if session_io_debug { fmt.eprintfln("recheck fail point 2") }
 			return false
 		}
 		apd := &s.file.procs[apd_index]
 		if len(apd.poly_names) > 0 || len(apd.enclosing_poly_names) > 0 {
 			// Generic templates have concrete instantiations cached elsewhere.
+		if session_io_debug { fmt.eprintfln("recheck fail point 3") }
 			return false
 		}
 		if apd.is_foreign {
@@ -38723,17 +38726,20 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 				if existing.context_local >= 0 && existing.context_local < len(existing.locals) {
 					expected_t := context_local_type_for_proc(&s.program.types, apd.name, true, apd.body)
 					if existing.locals[existing.context_local].type != expected_t {
+		if session_io_debug { fmt.eprintfln("recheck fail point 4") }
 						return false
 					}
 				}
 			} else if apd.contextless {
 				uses_ctx := ast_body_uses_context(apd.body)
 				if uses_ctx != (existing.context_local >= 0) {
+		if session_io_debug { fmt.eprintfln("recheck fail point 5") }
 					return false
 				}
 				if existing.context_local >= 0 && existing.context_local < len(existing.locals) {
 					expected_t := context_local_type_for_proc(&s.program.types, apd.name, false, apd.body)
 					if existing.locals[existing.context_local].type != expected_t {
+		if session_io_debug { fmt.eprintfln("recheck fail point 6") }
 						return false
 					}
 				}
