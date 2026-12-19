@@ -345,6 +345,13 @@ EOF9
 	# operations) must not be stored: the helper is patched immediately and is
 	# not visible as a fixup, so replaying the procedure would drop it and
 	# silently miscompile the map access.
+	#
+	# This is a test of the package emission store, not of interface pruning:
+	# pruning reorders the materialized procedures (its own section compares
+	# behavior and the procedure set, not bytes), which would make the byte
+	# comparison below meaningless. Disable it - and the persistent emission
+	# replay, which otherwise serves the build before the package store is
+	# consulted - so the store is the mechanism under test.
 	mkdir -p "$CACHE_TMP/mappkg"
 	cat > "$CACHE_TMP/mappkg/map.odin" <<'EOF10'
 package mappkg
@@ -366,13 +373,21 @@ main :: proc() -> int {
 }
 EOF11
 	MAP_SEED="$CACHE_TMP/map-seed"
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_NO_INCREMENTAL=1 \
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=0 ODINC_EMIT_REPLAY=0 ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_seed_bin"
 	sed -i 's/return mappkg.lookup(3)$/return mappkg.lookup(3) + 1/' "$CACHE_TMP/map_main.odin"
-	map_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_PKG_EMIT_DEBUG=1 ODINC_NO_INCREMENTAL=1 \
+	map_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=0 ODINC_EMIT_REPLAY=0 ODINC_PKG_EMIT_DEBUG=1 ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_bin" 2>&1)"
 	if grep -qE 'replayed "__pkg[0-9]+\$lookup"' <<<"$map_out"; then
 		echo "package emission cache: replayed a procedure with in-range helper code: $map_out" >&2
+		exit 1
+	fi
+	# Replay must never emit text outside a captured procedure. A record that
+	# names a shared helper used to make the backend materialize it before the
+	# emit loop, leaving its text between the entry stub and the first
+	# procedure (and shifting every later one).
+	if grep -qF 'emitted outside any procedure' <<<"$map_out"; then
+		echo "package emission cache: replay emitted text outside a procedure: $map_out" >&2
 		exit 1
 	fi
 	map_status=0
@@ -382,7 +397,7 @@ EOF11
 		exit 1
 	fi
 	# The replayed binary must also be byte-identical to a normal build.
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/map-off" ODINC_NO_INCREMENTAL=1 \
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/map-off" ODINC_BUILD_IFACE=0 ODINC_EMIT_REPLAY=0 ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_off"
 	if ! cmp -s "$CACHE_TMP/map_off" "$CACHE_TMP/map_bin"; then
 		echo "package emission cache: map-using replay differs from a normal build" >&2
