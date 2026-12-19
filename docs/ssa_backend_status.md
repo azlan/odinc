@@ -3,8 +3,8 @@
 Status: M8.57 complete (indirect calls are SSA-emitted again, with one
 documented limitation that keeps the known-miscompiled sort-network shape on
 the direct emitter; the self-host chain is byte-identical again). M8.58 did
-not reproduce the bug outside the sort network; M8.59 froze a stable repro.
-Opt-in via
+not reproduce the bug outside the sort network; M8.59 froze a stable repro;
+M8.60 narrowed it to lowering/selection, not register allocation. Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -564,6 +564,27 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.60 evidence
+
+Tracing the comparator chain with the M8.59 frozen repro (plus local
+prologue-move instrumentation):
+
+- `hodgepodge_greater$805`: `params=3, has_context=true, ctx_reg=0`; the
+  comparator is param 2 (v4) with prologue move `R8 <- RSI`. The caller's
+  layout for the same call is `arg0 Stack 7 words, arg1 Stack 7 words,
+  arg2 Register regs=[1] (RSI), context RDI` - caller and callee **agree**.
+- `hodgepodge_parity_swap_five$136`: `params=2, has_context=true`; the
+  comparator (procedure type) arrives in RCX (matching the caller's
+  `arg1 regs=[3]`), is kept in RBX and spilled **once** to slot 184 at MIR 24,
+  then reloaded into RSI at every comparator call. Nothing else writes slot
+  184 in the procedure.
+- The all-spilled reference allocator (`-ssa-regalloc:spill`) fails the same
+  thread test 12/12, so the defect is in the **lowering/selection/encoding**
+  path, not in linear scan.
+- The caller of the failing `greater` invocation stages `RSI = nil`, i.e. the
+  comparator is lost at least one layer above; which layer first sees nil is
+  still open.
 
 ### M8.59 evidence
 
