@@ -252,6 +252,12 @@ sel_is_vec :: proc(s: ^Sel, v: ir.Value_ID) -> bool {
 	return int(v) < len(s.fn.values) && ir.value_class(s.tt, s.fn.values[int(v)].type) == .Vec128
 }
 
+// is_pair_class reports whether a value class is one of the 2-word forms.
+@(private)
+is_pair_class :: proc(cls: ir.Val_Class) -> bool {
+	return cls == .Pair_Int || cls == .Pair_Float
+}
+
 // sel_mem_kind_ok reports whether Load/Store can encode a value of this type:
 // one machine word, no bit-set masking, no aggregates. F16 is a raw 16-bit move
 // at memory boundaries, so it is allowed here.
@@ -523,7 +529,7 @@ sel_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 		sel_vec_bin(s, inst, op)
 		return
 	}
-	if ir.value_class(s.tt, inst.type) == .Pair_Int || ir.value_class(s.tt, s.fn.values[int(args[0])].type) == .Pair_Int || ir.value_class(s.tt, s.fn.values[int(args[1])].type) == .Pair_Int {
+	if is_pair_class(ir.value_class(s.tt, inst.type)) || is_pair_class(ir.value_class(s.tt, s.fn.values[int(args[0])].type)) || is_pair_class(ir.value_class(s.tt, s.fn.values[int(args[1])].type)) {
 		sel_fail(s, "arithmetic on a 2-word value")
 		return
 	}
@@ -549,7 +555,7 @@ sel_un :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 		sel_fail(s, "unsupported vector unary operation")
 		return
 	}
-	if ir.value_class(s.tt, inst.type) == .Pair_Int || ir.value_class(s.tt, s.fn.values[int(args[0])].type) == .Pair_Int {
+	if is_pair_class(ir.value_class(s.tt, inst.type)) || is_pair_class(ir.value_class(s.tt, s.fn.values[int(args[0])].type)) {
 		sel_fail(s, "unary operation on a 2-word value")
 		return
 	}
