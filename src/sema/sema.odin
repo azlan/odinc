@@ -9427,7 +9427,12 @@ Checker :: struct {
 	expected_type: types.ID,
 	expected_type_no_literal_coerce: bool,
 	break_labels: [dynamic]string,
+	// Any construct an unlabeled `break` may leave (loops, switches) plus
+	// labeled ifs/blocks; used by `or_break`.
 	break_depth: int,
+	// Enclosing `switch` statements only: `fallthrough` and an unlabeled
+	// `break` need one of these (or a loop), never just a labeled if/block.
+	switch_depth: int,
 	no_bounds_depth: int,
 	ok: bool,
 	alias_templates: map[int]Template_Alias,
@@ -11746,6 +11751,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.procedure_index = new_idx
 	c.loop_depth = 0
 	c.break_depth = 0
+	c.switch_depth = 0
 	saved_expected_inst := c.expected_type
 	c.expected_type = types.INVALID
 	c.ok = true
@@ -32887,22 +32893,27 @@ diag.add(c.diags, stmt.pos, "expression is not used")
 		if !unused_body_ok {
 			body_ok = false
 		}
-		c.break_depth -= 1
-		pop_switch_label(c, stmt.label)
 		if !body_ok {
+			c.break_depth -= 1
+			pop_switch_label(c, stmt.label)
 			return nil, false
 		}
 		s.body = body
 		if len(stmt.else_body) > 0 {
+			// The label is in scope in the else branch too: `L: if c { } else { break L }`.
 			else_body, else_ok := check_block(c, stmt.else_body)
 			if !unused_else_ok {
 				else_ok = false
 			}
 			if !else_ok {
+				c.break_depth -= 1
+				pop_switch_label(c, stmt.label)
 				return nil, false
 			}
 			s.else_body = else_body
 		}
+		c.break_depth -= 1
+		pop_switch_label(c, stmt.label)
 		return s, true
 
 	case .For_Iter:
@@ -34025,6 +34036,7 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		s.label = stmt.label
 		push_switch_label(c, stmt.label)
 		c.break_depth += 1
+		c.switch_depth += 1
 		cases := make([dynamic]checked.Switch_Case, 0, len(stmt.cases))
 		has_default := false
 		cases_ok := true
@@ -34167,6 +34179,7 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 			}
 			append_fast(&cases, cc)
 		}
+		c.switch_depth -= 1
 		c.break_depth -= 1
 		pop_switch_label(c, stmt.label)
 		if !cases_ok {
@@ -34198,12 +34211,13 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		return s, true
 
 	case .Break:
-		if c.break_depth == 0 {
+		if stmt.name != "" {
+			if !find_label_in(c.break_labels, stmt.name) {
+				diag.add(c.diags, stmt.pos, "unknown loop label '%s'", stmt.name)
+				return nil, false
+			}
+		} else if c.loop_depth == 0 && c.switch_depth == 0 {
 			diag.add(c.diags, stmt.pos, "'break' is only allowed inside a loop or switch")
-			return nil, false
-		}
-		if stmt.name != "" && !find_label_in(c.break_labels, stmt.name) {
-			diag.add(c.diags, stmt.pos, "unknown loop label '%s'", stmt.name)
 			return nil, false
 		}
 		bs := new_stmt(c, .Break, stmt.pos)
@@ -34211,7 +34225,7 @@ diag.add(c.diags, stmt.expr.pos, "switch tag must be an integer, bool, float, or
 		return bs, true
 
 	case .Fallthrough:
-		if c.break_depth == 0 {
+		if c.switch_depth == 0 {
 			diag.add(c.diags, stmt.pos, "'fallthrough' is only allowed inside a switch")
 			return nil, false
 		}
@@ -39178,6 +39192,7 @@ types.add_alias(&program.types, cd.name, tid)
 		c.procedure_index = proc_index_of_apd[i]
 		c.loop_depth = 0
 		c.break_depth = 0
+		c.switch_depth = 0
 		c.ok = true
 		saved_over_proc := 0
 		saved_isn_len := len(program.types.int_subst_names)
@@ -39659,6 +39674,7 @@ recheck_session_procs :: proc(s: ^Session, ast_indices: []int, diags: ^diag.List
 		c.procedure_index = pi
 		c.loop_depth = 0
 		c.break_depth = 0
+		c.switch_depth = 0
 		c.ok = true
 		c.expected_type = types.INVALID
 		if c.const_env != nil {

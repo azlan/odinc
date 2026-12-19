@@ -89,6 +89,26 @@ _e2e_build_and_run() {
 	pass=$((pass + 1))
 }
 
+_e2e_build_and_run_ssa() {
+	local name="$1" want="$2" text="$3"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if run_bin "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne "$want" ]]; then
+		echo "FAIL $name (ssa): expected exit $want, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (ssa, exit $got)"
+	pass=$((pass + 1))
+}
+
 _e2e_expect_reject() {
 	local name="$1" needle="$2" text="$3"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
@@ -924,6 +944,7 @@ ODIN_EOF
 }
 
 build_and_run() { e2e_run_async _e2e_build_and_run "$@"; }
+build_and_run_ssa() { e2e_run_async _e2e_build_and_run_ssa "$@"; }
 
 # Optional LLVM backend: build through -backend:llvm when clang is available.
 # The case is skipped (not failed) without clang: LLVM is never a test
@@ -3972,6 +3993,90 @@ run :: proc() -> int {
 	return n
 }
 main :: proc() -> int { return run() }'
+
+# An unlabeled `break` leaves the innermost loop or switch, never a labeled
+# if/block: the loop body's defer runs once, at the break, not per iteration.
+build_and_run defer_break_labeled_if 1 'package main
+add :: proc(p: ^int) { p^ += 1 }
+run :: proc() -> int {
+	n := 0
+	for i in 0..<3 {
+		defer add(&n)
+		L1: if true {
+			break
+		}
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+# The same program through the SSA backend, whose lowerer had the same
+# unlabeled-break conflation.
+build_and_run_ssa defer_break_labeled_if_ssa 1 'package main
+add :: proc(p: ^int) { p^ += 1 }
+run :: proc() -> int {
+	n := 0
+	for i in 0..<3 {
+		defer add(&n)
+		L1: if true {
+			break
+		}
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+# A label on an `if` is in scope in its else branch too.
+build_and_run break_labeled_if_else 3 'package main
+run :: proc() -> int {
+	n := 0
+	for i in 0..<3 {
+		L2: if true {
+		} else {
+			break L2
+		}
+		n += 1
+	}
+	return n
+}
+main :: proc() -> int { return run() }'
+
+# Without a loop or switch, an unlabeled `break` is rejected even inside a
+# labeled if (the label alone is not a target for it).
+expect_reject break_in_labeled_if_without_loop "only allowed inside a loop or switch" 'package main
+main :: proc() {
+	L: if true {
+		break
+	}
+}'
+
+# `fallthrough` needs a switch, not just a loop.
+expect_reject fallthrough_in_loop "only allowed inside a switch" 'package main
+main :: proc() {
+	for i in 0..<2 {
+		fallthrough
+	}
+}'
+
+
+# A `fallthrough` out of a case runs that case's defers before the next case
+# body (the direct emitter emits them textually; the SSA lowerer branched
+# away and dropped them).
+build_and_run_ssa defer_fallthrough_ssa 57 "package main
+mark :: proc(p: ^int, k: int) { p^ = p^*10 + k }
+run :: proc() -> int {
+	n := 0
+	switch n % 3 {
+	case 0:
+		defer mark(&n, 5)
+		fallthrough
+	case 1:
+		mark(&n, 7)
+	}
+	return n
+}
+main :: proc() -> int { return run() }"
+
 
 # A `continue` in a `for ... in string` loop used to run the body's defers
 # twice: once inline on the continue path and again after the continue

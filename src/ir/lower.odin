@@ -117,6 +117,9 @@ Loop_Target :: struct {
 	// A break-only target (switch, labeled block/if): an unlabeled `continue`
 	// skips it (it has no continue target of its own).
 	is_break_only: bool,
+	// True for loops and switches, the constructs an unlabeled `break` leaves.
+	// A labeled if/block is only reachable with `break label`.
+	unlabeled_break: bool,
 	// Number of active defers when this target was entered: break/continue
 	// run every defer above it before jumping (the direct emitter's rule).
 	defer_mark: int,
@@ -140,6 +143,10 @@ Lowerer :: struct {
 	// Fallthrough target of the case body currently being lowered
 	// (INVALID_BLOCK outside a switch case).
 	fallthrough_bb: Block_ID,
+	// Defer mark of that case body: `fallthrough` runs the case's defers
+	// before jumping to the next case, like the direct emitter's textual
+	// emission just before the next case's body.
+	fallthrough_defer_mark: int,
 	// The procedure (or an enclosing statement) carries #no_bounds_check:
 	// indexing and slicing must not emit trap blocks, matching the direct
 	// emitter.
@@ -1307,6 +1314,13 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			lower_fail(l, "fallthrough outside a switch case")
 			return
 		}
+		// The case scope ends here: run its defers before entering the next
+		// case body (the direct emitter emits them textually in the same
+		// place). The case loop truncates the compile-time stack afterwards.
+		emit_defers_above(l, l.fallthrough_defer_mark)
+		if l.failed || l.terminated {
+			return
+		}
 		br(&l.b, l.fallthrough_bb)
 		l.terminated = true
 
@@ -1319,9 +1333,9 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			return
 		}
 		// Mirrors the direct emitter: a labeled target is searched innermost
-		// first, an unlabeled `break` takes the innermost target of any kind,
-		// and an unlabeled `continue` skips break-only targets (switch,
-		// labeled block/if).
+		// first, an unlabeled `break` takes the innermost loop or switch, and
+		// an unlabeled `continue` skips break-only targets (switch, labeled
+		// block/if).
 		idx := len(l.loops) - 1
 		if stmt.label != "" {
 			idx = -1
@@ -1336,6 +1350,10 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 		} else if stmt.kind == .Continue {
 			for idx >= 0 && l.loops[idx].is_break_only {
+				idx -= 1
+			}
+		} else {
+			for idx >= 0 && !l.loops[idx].unlabeled_break {
 				idx -= 1
 			}
 		}
@@ -1523,7 +1541,7 @@ lower_for :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	exit := create_block(&l.b)
 	br(&l.b, header)
 	loop_defer_mark := len(l.defers)
-	append(&l.loops, Loop_Target{break_bb = exit, continue_bb = post, label = stmt.label, defer_mark = loop_defer_mark})
+	append(&l.loops, Loop_Target{break_bb = exit, continue_bb = post, label = stmt.label, unlabeled_break = true, defer_mark = loop_defer_mark})
 
 	switch_block(&l.b, header)
 	l.terminated = false
@@ -1717,7 +1735,7 @@ lower_for_map :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	}
 
 	mark := len(l.defers)
-	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = inc_bb, label = stmt.label, defer_mark = mark})
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = inc_bb, label = stmt.label, unlabeled_break = true, defer_mark = mark})
 	truncate_defers(l, mark)
 	for s in stmt.body {
 		if l.failed || l.terminated {
@@ -2014,7 +2032,7 @@ lower_for_string :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	}
 
 	mark := len(l.defers)
-	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = post_bb, label = stmt.label, defer_mark = mark})
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = post_bb, label = stmt.label, unlabeled_break = true, defer_mark = mark})
 	truncate_defers(l, mark)
 	for s in stmt.body {
 		if l.failed || l.terminated {
@@ -2206,8 +2224,9 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		outer_continue = l.loops[len(l.loops) - 1].continue_bb
 	}
 	switch_mark := len(l.defers)
-	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true, defer_mark = switch_mark})
+	append(&l.loops, Loop_Target{break_bb = exit_bb, continue_bb = outer_continue, label = stmt.label, is_break_only = true, unlabeled_break = true, defer_mark = switch_mark})
 	saved_fallthrough := l.fallthrough_bb
+	saved_ft_mark := l.fallthrough_defer_mark
 	for ci in 0 ..< len(stmt.cases) {
 		c := &stmt.cases[ci]
 		switch_block(&l.b, body_bbs[ci])
@@ -2215,6 +2234,7 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		truncate_defers(l, switch_mark)
 		case_mark := len(l.defers)
 		l.fallthrough_bb = ci + 1 < len(stmt.cases) ? body_bbs[ci + 1] : exit_bb
+		l.fallthrough_defer_mark = case_mark
 		if c.bound_local >= 0 && (c.bound_type != types.INVALID || is_type_switch) {
 			if is_type_switch {
 				lower_type_switch_bind(l, c, tt_tag)
@@ -2263,6 +2283,7 @@ lower_switch :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 	truncate_defers(l, switch_mark)
 	pop(&l.loops)
 	l.fallthrough_bb = saved_fallthrough
+	l.fallthrough_defer_mark = saved_ft_mark
 	if l.failed {
 		return
 	}

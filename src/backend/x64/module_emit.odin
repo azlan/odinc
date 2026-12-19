@@ -106,6 +106,9 @@ Loop_Target :: struct {
 	continue_label: int,
 	defer_mark: int,
 	is_switch: bool,
+	// True for loops and switches: the constructs an unlabeled `break`
+	// leaves. A labeled if/block is only reachable with `break label`.
+	unlabeled_break: bool,
 	label: string,
 }
 
@@ -17839,6 +17842,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			continue_label = -1,
 			defer_mark = switch_mark,
 			is_switch = true,
+			unlabeled_break = true,
 			label = stmt.label,
 		})
 		for c, i in stmt.cases {
@@ -18144,7 +18148,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			mov_m64_r64(e, .RBP, local_disp_of(p, stmt.key_local), .RAX)
 		}
 		loop_defer_mark_fs := len(p.defers)
-		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label, defer_mark = loop_defer_mark_fs, label = stmt.label})
+		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label, defer_mark = loop_defer_mark_fs, unlabeled_break = true, label = stmt.label})
 		for s in stmt.body {
 			emit_stmt(p, s)
 		}
@@ -18177,7 +18181,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			emit_jcc(p, .E, end_label)
 		}
 		loop_defer_mark := len(p.defers)
-		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label, defer_mark = loop_defer_mark, label = stmt.label})
+		append(&p.loops, Loop_Target{break_label = end_label, continue_label = post_label, defer_mark = loop_defer_mark, unlabeled_break = true, label = stmt.label})
 		for s in stmt.body {
 			emit_stmt(p, s)
 		}
@@ -18293,7 +18297,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			}
 		}
 		loop_defer_mark := len(p.defers)
-		append(&p.loops, Loop_Target{break_label = end_label, continue_label = inc_label, defer_mark = loop_defer_mark, label = stmt.label})
+		append(&p.loops, Loop_Target{break_label = end_label, continue_label = inc_label, defer_mark = loop_defer_mark, unlabeled_break = true, label = stmt.label})
 		for bs in stmt.body {
 			emit_stmt(p, bs)
 		}
@@ -18309,11 +18313,19 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	case .Fallthrough:
 	case .Break:
 		assert(len(p.loops) > 0)
-		break_idx := len(p.loops) - 1
+		break_idx := -1
 		if stmt.label != "" {
-			break_idx = -1
 			for i := len(p.loops) - 1; i >= 0; i -= 1 {
 				if p.loops[i].label == stmt.label {
+					break_idx = i
+					break
+				}
+			}
+		} else {
+			// An unlabeled `break` leaves the innermost loop or switch; a
+			// labeled if/block is only a target for `break label`.
+			for i := len(p.loops) - 1; i >= 0; i -= 1 {
+				if p.loops[i].unlabeled_break {
 					break_idx = i
 					break
 				}
