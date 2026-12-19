@@ -3,6 +3,7 @@ package ir
 import "../checked"
 import "../types"
 import "core:fmt"
+import "core:os"
 
 // Lowering from the checked tree to the IR (M8.1 subset).
 //
@@ -143,6 +144,9 @@ Lowerer :: struct {
 	// emitter.
 	no_bounds_check: bool,
 	failed:     bool,
+	// ODINC_IR_COLLECT debug mode: unsupported expression kinds seen so far,
+	// reported once each and lowered as Undef instead of failing.
+	unsupported_seen: [dynamic]checked.Expr_Kind,
 	reason:     string, // owned (fmt.aprintf) when set
 	terminated: bool,   // current block already has its terminator
 	// Entry parameter carrying the incoming context pointer (^Context) when
@@ -274,6 +278,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 	defer delete(l.local_addr)
 	defer delete(l.loops)
 	defer delete(l.defers)
+	defer delete(l.unsupported_seen)
 	for &a in l.local_addr {
 		a = INVALID_VALUE
 	}
@@ -2120,6 +2125,45 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_fail(l, "len of unsupported type")
 		return INVALID_VALUE
 
+	case .Cap:
+		left_kind := types.kind_of(l.tt, e.left.type)
+		if left_kind == .Array {
+			return const_int(&l.b, e.type, u64(types.info_of(l.tt, e.left.type).array_len))
+		}
+		if left_kind == .Dynamic {
+			if types.info_of(l.tt, e.left.type).is_fixed_cap {
+				return const_int(&l.b, e.type, u64(types.info_of(l.tt, e.left.type).array_len))
+			}
+			// Dynamic array header {data, len, cap}: cap is the third field.
+			hdr := lower_expr(l, e.left)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			cap_ptr := field_ptr(&l.b, hdr, 16, types.add_pointer(l.tt, types.INT))
+			return load(&l.b, cap_ptr, e.type)
+		}
+		lower_failf(l, "cap of unsupported type: %s", left_kind)
+		return INVALID_VALUE
+
+	case .To_CString:
+		if types.info_of(l.tt, e.left.type).string_encoding != types.info_of(l.tt, e.type).string_encoding {
+			lower_fail(l, "to_cstring transcoding")
+			return INVALID_VALUE
+		}
+		x := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		if types.kind_of(l.tt, e.left.type) == .String {
+			// Same encoding: the cstring is the string's data word.
+			if value_class(l.tt, e.left.type) == .Pair_Int {
+				return pair_lo(&l.b, e.type, x)
+			}
+			lower_fail(l, "to_cstring of unsupported string value")
+			return INVALID_VALUE
+		}
+		return x
+
 	case .Struct_Literal, .Array_Literal:
 		return lower_literal(l, e)
 
@@ -2255,6 +2299,17 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 
 	case:
+		if os.get_env("ODINC_IR_COLLECT", context.temp_allocator) != "" {
+			seen := false
+			for k in l.unsupported_seen {
+				if k == e.kind { seen = true; break }
+			}
+			if !seen {
+				append(&l.unsupported_seen, e.kind)
+				fmt.eprintfln("ir unsupported: %s in %s", e.kind, l.pd.name)
+			}
+			return append_inst(&l.b, Inst{kind = .Undef, type = e.type})
+		}
 		lower_failf(l, "unsupported expression: %s", e.kind)
 		return INVALID_VALUE
 	}

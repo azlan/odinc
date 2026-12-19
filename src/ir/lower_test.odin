@@ -788,6 +788,19 @@ main :: proc() -> int {
 }`,
 		0,
 	},
+	{
+		"cap_and_cstring",
+		`package main
+main :: proc() -> int {
+	a: [4]int
+	if cap(a) != 4 { return 1 }
+	s := "hi"
+	c := cstring(s)
+	if c == nil { return 2 }
+	return 0
+}`,
+		0,
+	},
 }
 
 @(test)
