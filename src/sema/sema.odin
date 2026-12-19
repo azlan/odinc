@@ -11566,6 +11566,14 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		copy(pb_keep, bounds_in)
 		cp.poly_names = pn_keep
 		cp.poly_bounds = pb_keep
+		ipn_keep := make([]string, len(int_bounds_in))
+		ipv_keep := make([]int, len(int_bounds_in))
+		for ib_k, ii_k in int_bounds_in {
+			ipn_keep[ii_k] = ib_k.name
+			ipv_keep[ii_k] = ib_k.value
+		}
+		cp.int_poly_names = ipn_keep
+		cp.int_poly_values = ipv_keep
 	}
 	new_idx := len(c.program.procs)
 	append_fast(&c.program.procs, cp)
@@ -30138,9 +30146,20 @@ check_default_arg :: proc(c: ^Checker, callee: ^checked.Procedure, pi: int) -> ^
 			types.push_subst(&c.program.types, pn, callee.poly_bounds[pni])
 		}
 	}
+	saved_isn := len(c.program.types.int_subst_names)
+	saved_ist := len(c.program.types.int_subst_types)
+	saved_isv := len(c.program.types.int_subst_values)
+	for ipn, ipi in callee.int_poly_names {
+		if ipi < len(callee.int_poly_values) {
+			types.push_int_subst(&c.program.types, ipn, types.INVALID, callee.int_poly_values[ipi])
+		}
+	}
 	defer {
 		resize(&c.program.types.subst_names, saved_subst_n)
 		resize(&c.program.types.subst_ids, saved_subst_i)
+		resize(&c.program.types.int_subst_names, saved_isn)
+		resize(&c.program.types.int_subst_types, saved_ist)
+		resize(&c.program.types.int_subst_values, saved_isv)
 	}
 	saved_exp_def := c.expected_type
 	c.expected_type = callee.locals[pi].type

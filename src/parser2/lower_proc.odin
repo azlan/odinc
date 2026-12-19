@@ -22,6 +22,11 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		name_pos = name_pos,
 		pos = name_pos,
 	}
+	// Procedure literals inside this signature (e.g. in a default value) are
+	// lowered before the signature's polymorphic names enter poly_scope, but
+	// they are nested in this procedure: give them its poly names as
+	// enclosing ones so their bodies are checked per instantiation.
+	nested_mark := len(l.helper.nested_procs)
 	saved_proc_name := l.cur_proc_name
 	if !keep_enclosing_name {
 		l.cur_proc_name = self_name if self_name != "" else name
@@ -160,6 +165,25 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		}
 		if !found {
 			append(&l.helper.poly_scope, pn)
+		}
+	}
+	for i_np in nested_mark ..< len(l.helper.nested_procs) {
+		np := &l.helper.nested_procs[i_np]
+		for pn in pd.poly_names {
+			found_np := false
+			for ex_np in np.enclosing_poly_names {
+				if ex_np == pn {
+					found_np = true
+					break
+				}
+			}
+			if found_np {
+				continue
+			}
+			nn_np := arena_slice(string, l, len(np.enclosing_poly_names) + 1)
+			copy(nn_np, np.enclosing_poly_names)
+			nn_np[len(np.enclosing_poly_names)] = pn
+			np.enclosing_poly_names = nn_np
 		}
 	}
 

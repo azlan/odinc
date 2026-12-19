@@ -198,6 +198,9 @@ Procedure :: struct {
 	// checked, since the instantiation's substitutions are popped there.
 	poly_names:  []string,
 	poly_bounds: []types.ID,
+	// Integer substitutions of the same instantiation ($N: int).
+	int_poly_names:  []string,
+	int_poly_values: []int,
 	// Evaluated default arguments from a package interface, parallel to the
 	// parameter locals. Consulted when the AST default is absent.
 	default_values: []Default_Value,

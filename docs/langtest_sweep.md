@@ -296,6 +296,15 @@ procs pass (the remaining one is SIMD float key hashing of signed zero).
 
 `test_issue_7875_7471` now passes completely.
 
+### Round 23 (poly defaults, continued)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 63 | `literal_default :: proc($T: typeid, p := proc(x: T) -> T { return x + x })` (`test_issue_4578`) | procedure literals inside a signature are lowered before that signature's polymorphic names enter `poly_scope`, so they were checked eagerly with `$T` unresolved; and integer substitutions were popped when a default argument was checked | nested procedures lowered in a signature inherit the procedure's poly names as enclosing ones (so they are checked per instantiation), and default-argument checking re-pushes the instantiation's integer substitutions as well as its type substitutions |
+
+`test_issue_4578` is reduced to one remaining case (an explicit procedure argument for a
+parameter whose type is inferred from its default).
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
