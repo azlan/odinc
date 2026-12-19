@@ -903,13 +903,9 @@ ra_spill_seg :: proc(fn: ^M_Function, seg: ^Ra_Seg, slot_list: ^[dynamic]Ra_Slot
 	seg.state = .Spilled
 	seg.loc = M_Loc{kind = .Slot}
 	size := ra_vreg_bytes(fn, seg.vreg)
-	for &sl, si in slot_list {
-		if sl.size >= size && sl.end < seg.start {
-			sl.end = seg.end
-			seg.slot_id = si
-			return
-		}
-	}
+	// No slot reuse: a slot whose linear interval ended earlier can still be
+	// live at the same time across a back edge, so reuse by linear position is
+	// unsound (a read after the loop saw the other value).
 	append(slot_list, Ra_Slot{size = size, end = seg.end})
 	seg.slot_id = len(slot_list^) - 1
 }
@@ -2159,6 +2155,76 @@ ra_emit_boundaries :: proc(fn: ^M_Function, alloc: ^M_Alloc, out: ^[dynamic]M_In
 ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	boundaries := make([dynamic]Ra_Boundary)
 	defer delete(boundaries)
+	// A spilled value's slot is written right after the value is defined, not
+	// where its register segment ends. The split point is only proven to
+	// dominate the later reads, but the register it reads there can already be
+	// reused: a block later in the linear order that jumps back over the split
+	// (a loop body) may have clobbered it, so the store would save the wrong
+	// value, and paths that jump straight into the tail would skip it
+	// entirely. The defining instruction dominates every use, so the slot is
+	// written there and the reg->slot boundary moves are dropped.
+	nv := len(alloc.seg_head)
+	has_spill := make([]bool, nv)
+	defer delete(has_spill)
+	slot_stored := make([]bool, nv)
+	defer delete(slot_stored)
+	for v in 0 ..< nv {
+		s := alloc.seg_head[v]
+		for s >= 0 {
+			if alloc.segs[s].state == .Spilled {
+				has_spill[v] = true
+				break
+			}
+			s = alloc.segs[s].next
+		}
+	}
+	store_at_def :: proc(fn: ^M_Function, alloc: ^M_Alloc, boundaries: ^[dynamic]Ra_Boundary, v, pos, after: int) {
+		from := alloc.segs[ra_seg_seek(alloc.segs, alloc.seg_head[v], pos, true)].loc
+		s := alloc.seg_head[v]
+		for s >= 0 {
+			if alloc.segs[s].state == .Spilled {
+				append(boundaries, Ra_Boundary{
+					inst = after, vreg = v, from = from, to = alloc.segs[s].loc,
+					words = ra_vreg_words(fn, v), type_id = fn.vregs[v].type, remat_inst = -1,
+				})
+			}
+			s = alloc.segs[s].next
+		}
+	}
+	for p in fn.params {
+		v := int(p)
+		if v < nv && has_spill[v] && ra_seg_seek(alloc.segs, alloc.seg_head[v], 1, true) >= 0 {
+			store_at_def(fn, alloc, &boundaries, v, 1, 0)
+			slot_stored[v] = true
+		}
+	}
+	if h := int(fn.hidden_out); h >= 0 && h < nv && has_spill[h] && ra_seg_seek(alloc.segs, alloc.seg_head[h], 1, true) >= 0 {
+		store_at_def(fn, alloc, &boundaries, h, 1, 0)
+		slot_stored[h] = true
+	}
+	{
+		i := 0
+		for i < len(fn.insts) {
+			inst := &fn.insts[i]
+			j := i + 1
+			is_group := inst.par != 0
+			if is_group {
+				j = i
+				for j < len(fn.insts) && fn.insts[j].par == inst.par {
+					j += 1
+				}
+			}
+			if inst.dst.kind == .VReg && j < len(fn.insts) {
+				v := int(inst.dst.id)
+				pos := is_group ? 2 * i : 2 * i + 1
+				if v < nv && has_spill[v] && ra_seg_seek(alloc.segs, alloc.seg_head[v], pos, true) >= 0 {
+					store_at_def(fn, alloc, &boundaries, v, pos, j)
+					slot_stored[v] = true
+				}
+			}
+			i = j
+		}
+	}
 	for v in 0 ..< len(alloc.seg_head) {
 		s := alloc.seg_head[v]
 		for s >= 0 && alloc.segs[s].next >= 0 {
@@ -2166,6 +2232,12 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 			a := alloc.segs[s]
 			b := alloc.segs[n]
 			if b.state != .Remat && !ra_loc_eq(a.loc, b.loc) {
+				if a.loc.kind != .Slot && b.loc.kind == .Slot && slot_stored[v] {
+					// The slot was written at the definition; this store would
+					// read a register that may already be reused.
+					s = n
+					continue
+				}
 				bd := Ra_Boundary{
 					inst = b.start / 2, vreg = v, from = a.loc, to = b.loc,
 					words = ra_vreg_words(fn, v), type_id = fn.vregs[v].type, remat_inst = -1,
@@ -2184,6 +2256,16 @@ ra_rewrite :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	bi := 0
 	i := 0
 	for i < len(fn.insts) {
+		if fn.insts[i].op == .Label {
+			// A boundary at a label belongs to the block the label starts
+			// (that is the block ra_split_victim proved dominates the later
+			// uses). Emitting it before the label would put it in the
+			// predecessor block, so a jump to the label would skip the move.
+			append(&out, fn.insts[i])
+			i += 1
+			ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, i - 1)
+			continue
+		}
 		ra_emit_boundaries(fn, alloc, &out, boundaries[:], &bi, i)
 		inst := fn.insts[i]
 		if inst.par != 0 {
