@@ -212,6 +212,15 @@ Proc_Builder :: struct {
 	no_bounds_check: bool,
 	out_ptr_offset: int,
 	return_offsets: []int,
+	// Destination hint for vector results (docs/xmm_registers.md): when a
+	// vector expression is the whole RHS of an assignment to a local, the
+	// helper may write its result straight there instead of a temporary that
+	// is then copied. simd_dst_hint is a positive frame offset (0 = none),
+	// simd_dst_size the destination's byte size, simd_dst_used records that
+	// the hint was consumed.
+	simd_dst_hint: int,
+	simd_dst_size: int,
+	simd_dst_used: bool,
 	// Cached multi-return call result buffers keyed by the call expression, so
 	// several Multi_Result extracts in one expression evaluate the call once.
 	multi_results: map[^checked.Expr]int,
@@ -7846,11 +7855,17 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	elem := types.elem_of(tt, expr.left.type)
 	elem_kind := types.kind_of(tt, elem)
 	size := types.size_of(tt, expr.left.type)
+	// Only the outermost vector operation may consume the destination hint:
+	// a nested one could write the destination before the outer operation
+	// has read it as an operand.
+	saved_hint := p.simd_dst_hint
+	p.simd_dst_hint = 0
 	emit_expr(p, expr.left)
 	push_rax(p)
 	emit_expr(p, expr.right)
 	mov_r64_r64(e, .R9, .RAX)
 	pop_reg(p, .R8)
+	p.simd_dst_hint = saved_hint
 	if (expr.binary_op == .Eq || expr.binary_op == .Ne || expr.binary_op == .Lt || expr.binary_op == .Le || expr.binary_op == .Gt || expr.binary_op == .Ge) && types.kind_of(tt, expr.type) == .Simd {
 		elem_size := types.size_of(tt, elem)
 		out_off := alloc_temp(p, size)
@@ -7965,7 +7980,11 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		right_elem_kind := types.kind_of(tt, types.elem_of(tt, expr.right.type)) if right_is_simd else elem_kind
 		right_esize_sh := types.size_of(tt, types.elem_of(tt, expr.right.type)) if right_is_simd else 0
 		elem_size_sh := types.size_of(tt, elem)
-		shift_temp := alloc_temp(p, size)
+		use_hint_sh := p.simd_dst_hint != 0 && !p.simd_dst_used && p.simd_dst_size == size
+		shift_temp := use_hint_sh ? p.simd_dst_hint : alloc_temp(p, size)
+		if use_hint_sh {
+			p.simd_dst_used = true
+		}
 		// Uniform-count fast path: for one 128-bit vector of dword lanes the
 		// packed shift does every lane at once. It is exact only for counts
 		// 0..31 (the scalar path masks the count by the hardware's 63), so the
@@ -8035,6 +8054,14 @@ emit_simd_binary :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			bind_label(p, done_l)
 		}
 		lea_r64_m64(e, .RAX, .RBP, -i32(shift_temp))
+		return
+	}
+	use_hint := p.simd_dst_hint != 0 && !p.simd_dst_used && p.simd_dst_size == size
+	if use_hint {
+		p.simd_dst_used = true
+		lea_r64_m64(e, .R10, .RBP, -i32(p.simd_dst_hint))
+		emit_simd_arith_mem(p, expr.binary_op, expr.left.type, .R8, .R9, .R10)
+		lea_r64_m64(e, .RAX, .RBP, -i32(p.simd_dst_hint))
 		return
 	}
 	temp_off := alloc_temp(p, size)
@@ -16790,9 +16817,20 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 		} else {
 			local_kind := types.kind_of(&p.m.program.types, local_type)
 			if is_aggregate_type(p, local_type) {
+				sz_il := types.size_of(&p.m.program.types, local_type)
+				p.simd_dst_used = false
+				if stmt.expr != nil && stmt.expr.kind == .Binary {
+					p.simd_dst_hint = -int(local_disp_of(p, stmt.local))
+					p.simd_dst_size = sz_il
+				}
 				emit_expr(p, stmt.expr) // address of source aggregate
-				lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.local))
-				emit_copy_bytes(e, types.size_of(&p.m.program.types, local_type))
+				used_il := p.simd_dst_used
+				p.simd_dst_hint = 0
+				p.simd_dst_used = false
+				if !used_il {
+					lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.local))
+					emit_copy_bytes(e, sz_il)
+				}
 			} else if is_float_kind(local_kind) {
 				emit_expr(p, stmt.expr)
 				emit_store_typed_float(p, local_type, .RBP, local_disp_of(p, stmt.local))
@@ -17142,12 +17180,37 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			pop_reg(p, .RAX)
 			emit_copy_bytes(e, types.size_of(&p.m.program.types, stmt.lhs.type))
 		} else if is_aggregate_type(p, stmt.lhs.type) {
-			assign_a_off := alloc_temp(p, 8)
-			emit_lvalue_addr(p, stmt.lhs)
-			mov_m64_r64(e, .RBP, -i32(assign_a_off), .RAX)
+			// A simple local destination is a static frame slot: the vector
+			// helper may write its result there directly.
+			sz_a := types.size_of(&p.m.program.types, stmt.lhs.type)
+			direct_a := stmt.lhs.kind == .Local
+			assign_a_off := 0
+			if !direct_a {
+				assign_a_off = alloc_temp(p, 8)
+				emit_lvalue_addr(p, stmt.lhs)
+				mov_m64_r64(e, .RBP, -i32(assign_a_off), .RAX)
+			}
+			// Only a top-level vector binary may consume the hint: it reads
+			// both operands before writing the destination. A nested vector
+			// op could write the destination while an enclosing expression
+			// still reads it.
+			p.simd_dst_used = false
+			if direct_a && stmt.expr != nil && stmt.expr.kind == .Binary {
+				p.simd_dst_hint = -int(local_disp_of(p, stmt.lhs.local))
+				p.simd_dst_size = sz_a
+			}
 			emit_expr(p, stmt.expr) // source address
-			mov_r64_m64(e, .RCX, .RBP, -i32(assign_a_off)) // destination address
-			emit_copy_bytes(e, types.size_of(&p.m.program.types, stmt.lhs.type))
+			used_a := p.simd_dst_used
+			p.simd_dst_hint = 0
+			p.simd_dst_used = false
+			if !used_a {
+				if direct_a {
+					lea_r64_m64(e, .RCX, .RBP, local_disp_of(p, stmt.lhs.local))
+				} else {
+					mov_r64_m64(e, .RCX, .RBP, -i32(assign_a_off)) // destination address
+				}
+				emit_copy_bytes(e, sz_a)
+			}
 		} else if is_float_kind(types.kind_of(&p.m.program.types, stmt.lhs.type)) {
 			lhs_kind := types.kind_of(&p.m.program.types, stmt.lhs.type)
 			assign_f_off := alloc_temp(p, 8)

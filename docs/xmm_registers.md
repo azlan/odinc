@@ -57,6 +57,27 @@ So ~4 arithmetic instructions against ~23 moves. The copies are 16-byte
    register allocator do the work. This is what makes `_dq_round_simd128`
    and `gctr_hw` fast, and it also fixes SSA fallback coverage.
 
-Prototype taken this round: (1), as the smallest change that reduces the
-aggregate traffic around every vector operation without changing any value
-semantics. Designs (2)-(4) are the follow-up.
+## Prototypes taken
+
+1. **XMM copies.** `emit_copy_bytes` moves 16-byte blocks with one
+   `movups` load/store through XMM15 (the only XMM the direct emitter never
+   allocates). Deterministic bench: 12,807.9 -> 12,662.1 M (-1.14%).
+2. **Destination forwarding.** When a vector binary is the whole RHS of an
+   assignment to a local, the helper writes its result straight to the
+   destination slot instead of a temporary that is copied afterwards. The
+   hint is set only for a top-level `.Binary` RHS, only the outermost vector
+   operation may consume it (operand evaluation clears it, so a nested op
+   cannot write the destination while an enclosing expression still reads
+   it), and the consumed flag is cleared for every statement. Deterministic
+   bench: 12,662.1 -> 12,473.6 M (-1.49%); merged crypto suite 996.7 G and
+   57/57.
+
+   The crypto suite caught a real pitfall in the first version: the
+   "consumed" flag was only reset when a hint was set, so a later statement
+   could read a stale `true` and skip its store (`test_aead` failed). It also
+   caught a nested-consumption case when the hint was set for any RHS, which
+   is why the hint is now limited to a top-level binary.
+
+Designs (3) and (4) are the follow-up: the shadow cache needs complete
+clobber tracking, and lowering SIMD locals in the SSA backend is the end
+state. Scalar register allocation is untouched.
