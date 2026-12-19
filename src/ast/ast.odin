@@ -269,6 +269,10 @@ Struct_Decl :: struct {
 	is_raw_union: bool,
 	is_packed: bool,
 	align_expr: ^Expr,
+	// `#min_field_align(N)` / `#max_field_align(N)`: clamp on every field's
+	// alignment (`#field_align` is the deprecated spelling of the minimum).
+	min_field_align_expr: ^Expr,
+	max_field_align_expr: ^Expr,
 	name_pos: int,
 	poly_names: []string,
 	poly_defaults: []^Expr,

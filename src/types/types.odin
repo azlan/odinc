@@ -153,6 +153,8 @@ Generic_Struct_Info :: struct {
 	is_raw_union: bool,
 	is_packed: bool,
 	align_val: int,
+	min_field_align_val: int,
+	max_field_align_val: int,
 	poly_names: []string,
 	poly_defaults: []^ast.Expr,
 	poly_constraints: []string,

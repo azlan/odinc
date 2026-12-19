@@ -1421,6 +1421,8 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		sd.is_raw_union = v.tags & 1 != 0
 		sd.is_packed = v.tags & 2 != 0
 		sd.align_expr = lower_expr(l, v.d)
+		sd.min_field_align_expr = lower_expr(l, v.b)
+		sd.max_field_align_expr = lower_expr(l, v.c)
 		declared := poly_param_names(l, v.a, true)
 		saved_ps := len(l.helper.poly_scope)
 		for pn in declared {

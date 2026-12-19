@@ -12372,6 +12372,64 @@ is_nested_decl_name :: proc(name: string) -> bool #no_bounds_check {
 	return false
 }
 
+// clamp_field_align applies `#min_field_align`/`#max_field_align` to one
+// field's natural alignment. Non-positive or non-power-of-2 values are
+// diagnosed elsewhere and ignored here.
+@(private)
+clamp_field_align :: proc(natural, min_align, max_align: int) -> int {
+	a := natural
+	if a < 1 {
+		a = 1
+	}
+	if max_align > 0 && max_align & (max_align - 1) == 0 && a > max_align {
+		a = max_align
+	}
+	if min_align > 0 && min_align & (min_align - 1) == 0 && a < min_align {
+		a = min_align
+	}
+	return a
+}
+
+// validate_struct_field_aligns reports the struct tag combinations the
+// reference compiler rejects: non-power-of-2 values, min > max, #align outside
+// [min, max], and min/max together with #packed.
+@(private)
+validate_struct_field_aligns :: proc(const_env: ^Const_Env, diags: ^diag.List, sd: ^ast.Struct_Decl) -> bool {
+	ok := true
+	min_v := eval_align_expr(const_env, sd.min_field_align_expr)
+	max_v := eval_align_expr(const_env, sd.max_field_align_expr)
+	align_v := eval_align_expr(const_env, sd.align_expr)
+	if sd.min_field_align_expr != nil && (min_v <= 0 || min_v & (min_v - 1) != 0) {
+		diag.add(diags, sd.min_field_align_expr.pos, "#min_field_align must be a power of 2, got %d", min_v)
+		ok = false
+	}
+	if sd.max_field_align_expr != nil && (max_v <= 0 || max_v & (max_v - 1) != 0) {
+		diag.add(diags, sd.max_field_align_expr.pos, "#max_field_align must be a power of 2, got %d", max_v)
+		ok = false
+	}
+	if sd.min_field_align_expr != nil && sd.max_field_align_expr != nil && min_v > max_v {
+		diag.add(diags, sd.name_pos, "#min_field_align(%d) is defined to be greater than #max_field_align(%d)", min_v, max_v)
+		ok = false
+	}
+	if sd.align_expr != nil && sd.min_field_align_expr != nil && align_v > 0 && align_v < min_v {
+		diag.add(diags, sd.align_expr.pos, "#align(%d) is defined to be less than #min_field_align(%d)", align_v, min_v)
+		ok = false
+	}
+	if sd.align_expr != nil && sd.max_field_align_expr != nil && align_v > max_v {
+		diag.add(diags, sd.align_expr.pos, "#align(%d) is defined to be greater than #max_field_align(%d)", align_v, max_v)
+		ok = false
+	}
+	if sd.is_packed && sd.min_field_align_expr != nil {
+		diag.add(diags, sd.min_field_align_expr.pos, "'#min_field_align' cannot be applied with '#packed'")
+		ok = false
+	}
+	if sd.is_packed && sd.max_field_align_expr != nil {
+		diag.add(diags, sd.max_field_align_expr.pos, "'#max_field_align' cannot be applied with '#packed'")
+		ok = false
+	}
+	return ok
+}
+
 @(private)
 layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	if env.ids[index] == types.CALLER_LOCATION {
@@ -12410,6 +12468,10 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 	offset := 0
 	raw_size := 0
 	max_align := 1
+	// `#min_field_align`/`#max_field_align` clamp each field's natural
+	// alignment (invalid values are diagnosed and ignored here).
+	min_fa := eval_align_expr(env.const_env, sd.min_field_align_expr)
+	max_fa := eval_align_expr(env.const_env, sd.max_field_align_expr)
 	for &field in sd.fields {
 		for existing in new_fields {
 			if existing.name == field.name && field.name != "_" {
@@ -12442,8 +12504,9 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 		}
 		info_size := types.size_of(env.tt, ft)
 		info_align := types.align_of(env.tt, ft)
-		if info_align > max_align {
-			max_align = info_align
+		field_align := clamp_field_align(info_align, min_fa, max_fa)
+		if field_align > max_align {
+			max_align = field_align
 		}
 		field_offset := 0
 		if sd.is_raw_union {
@@ -12454,7 +12517,7 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 			field_offset = offset
 			offset += info_size
 		} else {
-			offset = align_up_int(offset, info_align)
+			offset = align_up_int(offset, field_align)
 			field_offset = offset
 			offset += info_size
 		}
@@ -12463,6 +12526,10 @@ layout_struct :: proc(env: ^Struct_Layout_Env, index: int) -> bool {
 
 
 	if !sd.is_packed {
+		// An empty struct still takes the minimum field alignment.
+		if min_fa > 0 && min_fa & (min_fa - 1) == 0 && max_align < min_fa {
+			max_align = min_fa
+		}
 		if ov_al := eval_align_expr(env.const_env, sd.align_expr); ov_al > max_align {
 			max_align = ov_al
 		}
@@ -12738,7 +12805,7 @@ compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Str
 			break
 		}
 		finfo_size := types.size_of(tt, ft)
-		finfo_align := types.align_of(tt, ft)
+		finfo_align := clamp_field_align(types.align_of(tt, ft), tmpl.min_field_align_val, tmpl.max_field_align_val)
 		if finfo_align > max_align {
 			max_align = finfo_align
 		}
@@ -12757,6 +12824,9 @@ compute_generic_struct_layout :: proc(tt: ^types.Table, tmpl: ^types.Generic_Str
 		}
 		data = types.struct_data(tt, id)
 		append_fast(&data.fields, types.Field{name = field.name, type = ft, offset = field_offset, is_using = field.is_using, is_subtype = field.is_subtype, tag = field.tag})
+	}
+	if !tmpl.is_packed && tmpl.min_field_align_val > 0 && tmpl.min_field_align_val & (tmpl.min_field_align_val - 1) == 0 && max_align < tmpl.min_field_align_val {
+		max_align = tmpl.min_field_align_val
 	}
 	if !tmpl.is_packed && tmpl.align_val > max_align {
 		max_align = tmpl.align_val
@@ -33917,7 +33987,10 @@ check_impl :: proc(file: ^ast.File, diags: ^diag.List, reachable_only: bool = fa
 			for f, fi in sd.fields {
 				gfields[fi] = types.Generic_Field{name = f.name, type_expr = f.type_expr, is_using = f.is_using, is_subtype = f.is_subtype, tag = f.tag}
 			}
-			append_fast(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, align_val = eval_align_expr(&when_env, sd.align_expr), poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
+			if !validate_struct_field_aligns(&when_env, diags, &sd) {
+				valid = false
+			}
+			append_fast(&program.types.generic_structs, types.Generic_Struct_Info{name = sd.name, is_raw_union = sd.is_raw_union, is_packed = sd.is_packed, align_val = eval_align_expr(&when_env, sd.align_expr), min_field_align_val = eval_align_expr(&when_env, sd.min_field_align_expr), max_field_align_val = eval_align_expr(&when_env, sd.max_field_align_expr), poly_names = sd.poly_names, poly_defaults = sd.poly_defaults, poly_constraints = sd.poly_constraints, fields = gfields})
 			continue
 		}
 		struct_ids[i] = types.add_struct_placeholder(&program.types, sd.name)
@@ -35059,6 +35132,17 @@ types.add_alias(&program.types, cd.name, tid)
 	sp("templates", &t_sp, show_timings)
 	if !resolve_export_exprs(file, &const_env) {
 		valid = false
+	}
+	// Struct tag validation is eager (like the oracle): an unused struct with
+	// an invalid #min_field_align/#max_field_align combination is still an
+	// error. Generic structs were validated when registered.
+	for &sd_fa in file.structs {
+		if len(sd_fa.poly_names) > 0 {
+			continue
+		}
+		if !validate_struct_field_aligns(&const_env, diags, &sd_fa) {
+			valid = false
+		}
 	}
 	if !check_export_link_names(file, is_template, diags) {
 		valid = false

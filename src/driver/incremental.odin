@@ -422,6 +422,13 @@ hash_file_skeleton_impl :: proc(f: ^ast.File, counts: Main_Counts, include_const
 		hash_int(&fp, len(s.poly_constraints))
 		for c in s.poly_constraints { hash_str(&fp, c) }
 		hash_params(&fp, s.fields)
+		// Layout tags change the type's size/alignment, so they are part of
+		// the skeleton.
+		hash_expr_opt(&fp, s.align_expr)
+		hash_expr_opt(&fp, s.min_field_align_expr)
+		hash_expr_opt(&fp, s.max_field_align_expr)
+		hash_bool(&fp, s.is_raw_union)
+		hash_bool(&fp, s.is_packed)
 	}
 	hash_int(&fp, counts.enums)
 	for i in 0 ..< counts.enums {

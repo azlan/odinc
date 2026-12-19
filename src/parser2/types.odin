@@ -667,6 +667,8 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		align_expr: ^Node
 		has_min_field_align := false
 		has_max_field_align := false
+		min_field_align_expr: ^Node
+		max_field_align_expr: ^Node
 
 		if allow_token(p, .Token_OpenParen) {
 			param_count: int
@@ -705,19 +707,19 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
 				}
 				has_min_field_align = true
-				_ = parse_expr(p, true)
+				min_field_align_expr = parse_expr(p, true)
 			case "min_field_align":
 				if has_min_field_align {
 					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
 				}
 				has_min_field_align = true
-				_ = parse_expr(p, true)
+				min_field_align_expr = parse_expr(p, true)
 			case "max_field_align":
 				if has_max_field_align {
 					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
 				}
 				has_max_field_align = true
-				_ = parse_expr(p, true)
+				max_field_align_expr = parse_expr(p, true)
 			case "raw_union":
 				if is_raw_union {
 					syntax_error(p, tag, "Duplicate struct tag '#%s'", tag.text)
@@ -765,6 +767,10 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^Node {
 		// d holds the `#align` expression: the lowering maps it to
 		// ast.Struct_Decl.align_expr for `Name :: struct #align(N) {..}`.
 		n.d = align_expr
+		// b/c hold `#min_field_align`/`#max_field_align` (or the deprecated
+		// `#field_align` for the minimum).
+		n.b = min_field_align_expr
+		n.c = max_field_align_expr
 		// Keep the directives the official AST stores on the StructType node:
 		// the lowering maps them to ast.Type_Expr.struct_raw_union/struct_packed.
 		if is_raw_union { n.tags |= 1 }
