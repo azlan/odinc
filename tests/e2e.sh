@@ -12169,7 +12169,10 @@ INC_CACHE="$TMP/inc_cache"
 mkdir -p "$INC_DIR/dep" "$INC_DIR/trans/mid/leaf"
 
 inc_build() {
-	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$INC_CACHE" "$ODIN_BIN" "$@"
+	# Interface pruning is on by default and has its own section below; these
+	# cases assert the incremental/whole-program cache, which a pruned attempt
+	# routes around (a pruned build is not served by the incremental session).
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$INC_CACHE" ODINC_BUILD_IFACE=0 "$ODIN_BIN" "$@"
 }
 
 inc_run_exit() {

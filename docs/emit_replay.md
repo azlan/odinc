@@ -176,12 +176,11 @@ share of the total is small because the check still dominates (~165 ms of a
 ## 8. The front-end half (interface store in builds)
 
 `odinc check` serves imported packages from their interface blobs (~35% off
-bst check, 25/30 packages). Builds can now do the same, opt-in:
-`ODINC_BUILD_IFACE=1` (requires the package emission store,
-on by default; `ODINC_NO_CACHE` still disables everything). It is
-not on by default: a pruned build only wins when *every* reachable procedure of
-a pruned package can be replayed, and the emission store's coverage is still
-incomplete (section 8.3).
+bst check, 25/30 packages). Builds do the same, on by default:
+`ODINC_BUILD_IFACE` (requires the package emission store, also on by default;
+`ODINC_BUILD_IFACE=0` or `ODINC_NO_CACHE` disables it). A pruned build only
+wins when *every* reachable procedure of a pruned package can be replayed;
+otherwise one full build follows (section 8.3).
 
 ### 8.1 The four blockers, implemented
 
@@ -328,10 +327,13 @@ behavior. Result: **53/53 suites agree, 0 divergences** (49 with replay, 1815
 pruned package-builds, 4 merged programs fail-equal). The path is correct; it
 is not yet profitable everywhere.
 
-`ODINC_BUILD_IFACE` therefore stays opt-in (not default-on): the differential
-is total, but coverage still decides whether an attempt wins, and for small
-programs like bst it loses. Closing specialization/helper coverage
-(docs/package_emit_cache.md S8) is the prerequisite for flipping it.
+`ODINC_BUILD_IFACE` is now on by default: the differential is total and the
+pruned attempt wins on bst and hello (interleaved medians: bst 142.7 vs
+408.6 ms plain, hello 126.3 vs 252.1 ms, first-attempt sema ~45 vs ~110-178 ms,
+interface import ~18-19 ms, 0 retries). The residual risk is the strict
+invariant's data closure (a replayed procedure depending on state no record
+names); the differential's procedure check compares only live procedures, so a
+dead placement difference does not hide a live one.
 
 ## 9. Tests
 

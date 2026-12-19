@@ -96,7 +96,8 @@ def build(merged: Path, out: Path, cache: Path, prune: bool, sym: Path, timeout)
         env['ODINC_BUILD_IFACE'] = '1'
         env['ODINC_PKG_EMIT_CACHE'] = '1'
     else:
-        env.pop('ODINC_BUILD_IFACE', None)
+        # Interface pruning is on by default: the reference build must opt out.
+        env['ODINC_BUILD_IFACE'] = '0'
         env.pop('ODINC_PKG_EMIT_CACHE', None)
     return run([str(ODINC), 'build', str(merged), '-o', str(out), '-show-timings'], env, timeout)
 

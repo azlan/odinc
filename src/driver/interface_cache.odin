@@ -53,14 +53,18 @@ interface_cache_enabled :: proc() -> bool {
 	return true
 }
 
-// build_iface_enabled is ODINC_BUILD_IFACE=1: use the interface store to
-// prune packages while building too. Off by default: a pruned build must
-// replay every procedure of a pruned package from the package emission store,
-// and that store's coverage is not complete yet (helper-using procedures,
-// unclassifiable relocations), so an attempt can fall back to a full build.
+// build_iface_enabled is ODINC_BUILD_IFACE: use the interface store to prune
+// packages while building too. On by default (ODINC_BUILD_IFACE=0 opts out,
+// ODINC_NO_CACHE still disables everything): with the interface and package
+// emission stores warm, a pruned build of bst/hello checks in ~45 ms instead
+// of ~110 and completes without a retry. An attempt that cannot replay every
+// procedure of a pruned package falls back to one full build, never a loop.
 build_iface_enabled :: proc() -> bool {
 	v, ok := os.lookup_env("ODINC_BUILD_IFACE", context.allocator)
-	return ok && v != "" && v != "0"
+	if !ok || v == "" {
+		return true
+	}
+	return v != "0"
 }
 
 // interface_keys derives one key per loaded package (index 0 is the main

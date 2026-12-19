@@ -40,7 +40,7 @@ RUN_TIMEOUT = int(os.environ.get('DIFF_RUN_TIMEOUT', '600'))
 def build(merged: Path, out: Path, cache: Path, mode: str, replay: bool, sym: Path, timeout: int):
     env = dict(os.environ, ODIN_ROOT=str(ODIN_ROOT), ODINC_CACHE_DIR=str(cache),
                ODINC_NO_INCREMENTAL='1', ODINC_SYM_MAP=str(sym))
-    env.pop('ODINC_BUILD_IFACE', None)
+    env['ODINC_BUILD_IFACE'] = '0'  # pruning is on by default; the reference is plain
     env.pop('ODINC_EMIT_REPLAY', None)
     env.pop('ODINC_PKG_EMIT_CACHE', None)
     env.pop('ODINC_NO_CACHE', None)
