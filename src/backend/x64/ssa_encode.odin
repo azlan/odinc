@@ -640,6 +640,8 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		gp = mgp(.RCX, .RSI, .RDI)
 	case .Clz, .Ctz:
 		gp = mgp(.RAX, .RCX)
+	case .Popcnt:
+		gp = mgp(.RAX, .RCX)
 	case .Cmp:
 		gp = mgp(.RAX, .RCX)
 	case .UCmp:
@@ -689,6 +691,9 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		} else {
 			gp = mgp(.RAX, .RCX)
 		}
+	case .MulHi:
+		// RAX multiplied by the second operand; the high half lands in RDX.
+		gp = mgp(.RAX, .RDX, .RCX)
 	case .Div, .Rem:
 		gp = mgp(.RAX, .RDX, .RCX)
 	case .Shl, .Shr, .Sar:
@@ -1024,6 +1029,13 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 		emit_normalize_reg(e, kind, acc)
 		enc_store_gp(s, inst.dst, acc)
+
+	case .MulHi:
+		// RDX:RAX = RAX * b; the result is the high half.
+		enc_load_gp(s, inst.a, .RAX)
+		enc_load_gp(s, inst.b, .RCX)
+		mul_r64(e, .RCX)
+		enc_store_gp(s, inst.dst, .RDX)
 
 	case .Div, .Rem:
 		if inst.b.kind == .GP && (Reg(inst.b.id) == .RAX || Reg(inst.b.id) == .RDX) {
@@ -1361,12 +1373,19 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 		} else {
 			#partial switch kind {
-			case .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .CString, .Typeid:
+			case .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .CString, .Typeid, .Context:
 				mov_r64_m64(e, .RAX, .RAX, 0)
+			case .Bit_Set:
+				enc_load_bitset_raw(s, inst.type, .RAX, 0)
 			case:
 				emit_load_int_from_mem(e, kind, .RAX, 0)
 			}
 			emit_endian_mem_swap(&s.tmp_pb, inst.type)
+			if kind == .Bit_Set {
+				// Out-of-range bits are not part of the value (the direct
+				// emitter masks them on every load).
+				emit_mask_bits(&s.tmp_pb, inst.type)
+			}
 			enc_store_gp(s, inst.dst, .RAX)
 		}
 
@@ -1383,7 +1402,11 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		} else {
 			enc_load_gp(s, inst.b, .RAX)
 			emit_endian_mem_swap(&s.tmp_pb, inst.type)
-			emit_store_int_reg_to_mem(e, kind, .R10, 0, .RAX)
+			if kind == .Bit_Set {
+				enc_store_bitset(s, inst.type, .R10, 0)
+			} else {
+				emit_store_int_reg_to_mem(e, kind, .R10, 0, .RAX)
+			}
 		}
 
 	case .Store_Stack:
@@ -1398,7 +1421,11 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		} else {
 			enc_load_gp(s, inst.b, .RAX)
 			emit_endian_mem_swap(&s.tmp_pb, inst.type)
-			emit_store_int_reg_to_mem(e, kind, .RSP, disp, .RAX)
+			if kind == .Bit_Set {
+				enc_store_bitset(s, inst.type, .RSP, disp)
+			} else {
+				emit_store_int_reg_to_mem(e, kind, .RSP, disp, .RAX)
+			}
 		}
 
 	case .Rep_Zero:
@@ -1454,6 +1481,11 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	case .Ctz:
 		enc_load_gp(s, inst.a, .RAX)
 		enc_count_zeros(s, inst, false)
+		enc_store_gp(s, inst.dst, .RAX)
+
+	case .Popcnt:
+		enc_load_gp(s, inst.a, .RAX)
+		enc_popcount(s, inst)
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Abort:
@@ -1534,6 +1566,57 @@ enc_count_zeros :: proc(s: ^M_Encoder, inst: ^M_Instr, leading: bool) {
 	enc_bind(s, zero_l)
 	mov_r64_imm64(e, .RAX, u64(bits))
 	enc_bind(s, done_l)
+	if kind := types.kind_of(&s.m.program.types, inst.type); is_int_scalar_kind(kind) {
+		emit_normalize_rax(e, kind)
+	}
+}
+
+// enc_load_bitset_raw loads a one-word bit set from [base + disp] into RAX by
+// its storage size (the masking is the caller's, after any endian swap, like
+// the direct emitter's emit_load_bitset_from_mem).
+@(private)
+enc_load_bitset_raw :: proc(s: ^M_Encoder, type_id: types.ID, base: Reg, disp: i32) {
+	e := &s.m.e
+	switch types.size_of(&s.m.program.types, type_id) {
+	case 1:
+		movzx_r32_m8(e, .RAX, base, disp)
+	case 2:
+		movzx_r64_m16(e, .RAX, base, disp)
+	case 4:
+		mov_r32_m32(e, .RAX, base, disp)
+	case:
+		mov_r64_m64(e, .RAX, base, disp)
+	}
+}
+
+// enc_store_bitset stores RAX as a one-word bit set at [base + disp] by its
+// storage size.
+@(private)
+enc_store_bitset :: proc(s: ^M_Encoder, type_id: types.ID, base: Reg, disp: i32) {
+	e := &s.m.e
+	switch types.size_of(&s.m.program.types, type_id) {
+	case 1:
+		mov_m8_r64(e, base, disp, .RAX)
+	case 2:
+		mov_m16_r64(e, base, disp, .RAX)
+	case 4:
+		mov_m32_r64(e, base, disp, .RAX)
+	case:
+		mov_m64_r64(e, base, disp, .RAX)
+	}
+}
+
+// enc_popcount counts the one bits of RAX within type2's bit width, masking
+// the operand to that width first (the direct emitter's Count_Ones sequence).
+@(private)
+enc_popcount :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	bits := types.size_of(&s.m.program.types, inst.type2) * 8
+	if bits > 0 && bits < 64 {
+		mov_r64_imm64(e, .RCX, (u64(1) << u64(bits)) - 1)
+		and_r64_r64(e, .RAX, .RCX)
+	}
+	popcnt_r64_r64(e, .RAX, .RAX)
 	if kind := types.kind_of(&s.m.program.types, inst.type); is_int_scalar_kind(kind) {
 		emit_normalize_rax(e, kind)
 	}

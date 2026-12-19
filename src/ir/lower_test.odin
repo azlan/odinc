@@ -1030,6 +1030,20 @@ main :: proc() -> int {
 }`,
 		97,
 	},
+	{
+		// count_ones masks the operand to its declared width first, so a
+		// sign-extended negative i32 counts 32 ones, not 64.
+		"count_ones",
+		`package main
+main :: proc() -> int {
+	if count_ones(u64(0xF0F0)) != 8 { return 1 }
+	if count_ones(u8(0b1010_1010)) != 4 { return 2 }
+	if count_ones(i32(-1)) != 32 { return 3 }
+	if count_ones(u16(0)) != 0 { return 4 }
+	return 0
+}`,
+		0,
+	},
 }
 
 @(test)
@@ -2955,6 +2969,64 @@ main :: proc() -> int {
 	if sum64(c, 7) != 2087 { return 5 }
 	if c.v[1] != 2 { return 6 }
 	if mix(3, b, 5) != 503561 { return 7 }
+	return 42
+}`,
+	},
+	{
+		// A multi-result call with an optional trailing result used as a
+		// single value: the first result is kept, the rest discarded, in a
+		// declaration, an assignment and an argument position.
+		"single_optional_call",
+		`package main
+opt :: #force_no_inline proc(x: int) -> (int, bool) #optional_ok {
+	return x * 3, x > 100
+}
+twice :: #force_no_inline proc(x: int) -> int {
+	return x * 2
+}
+main :: proc() -> int {
+	a := opt(5)
+	if a != 15 { return 1 }
+	b: int
+	b = opt(7)
+	if b != 21 { return 2 }
+	if twice(opt(2)) != 12 { return 3 }
+	return 42
+}`,
+	},
+	{
+		// One-word bit sets load and store as their storage integer, masked
+		// to the set's declared range on every load.
+		"bitset_load_store",
+		`package main
+Flags :: bit_set[0 ..< 5; u8]
+S :: struct { f: Flags, n: int }
+main :: proc() -> int {
+	s: S
+	s.f = {1, 3}
+	if s.f != {1, 3} { return 1 }
+	if 2 in s.f { return 2 }
+	if !(3 in s.f) { return 3 }
+	s.f += {2}
+	if 2 not_in s.f { return 4 }
+	if s.f != {1, 2, 3} { return 5 }
+	return 42
+}`,
+	},
+	{
+		// 2-word multiply: the low 128 bits of the product, signed inputs
+		// included (two's complement makes the low half signedness-free).
+		"pair_mul",
+		`package main
+mul :: #force_no_inline proc(a, b: i128) -> i128 { return a * b }
+main :: proc() -> int {
+	if mul(3, 5) != 15 { return 1 }
+	a := i128(123456789012345678)
+	if mul(a, 7) != a * 7 { return 2 }
+	if mul(-5, 7) != -35 { return 3 }
+	big := i128(1) << 70
+	if mul(big, 1 << 50) != i128(1) << 120 { return 4 }
+	if mul(1 << 40, 1 << 40) != i128(1) << 80 { return 5 }
 	return 42
 }`,
 	},

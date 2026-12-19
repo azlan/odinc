@@ -71,6 +71,7 @@ Inst_Kind :: enum u8 {
 	Not,
 	Clz, // count leading zeros within the operand type's bit width
 	Ctz, // count trailing zeros within the operand type's bit width
+	Popcount, // count one bits within the operand type's bit width
 
 	// Floating point arithmetic.
 	FAdd,

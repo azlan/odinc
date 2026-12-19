@@ -843,7 +843,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
-			if len(stmt.locals) != len(returns) {
+			if len(stmt.locals) != len(returns) && !(stmt.exprs[0].single_optional && len(stmt.locals) == 1) {
 				lower_fail(l, "multi-return initialization count mismatch")
 				return
 			}
@@ -906,7 +906,11 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 			}
 		} else {
-			lower_fail(l, "multi-value initialization")
+			first_kind := checked.Expr_Kind.Local
+			if len(stmt.exprs) > 0 {
+				first_kind = stmt.exprs[0].kind
+			}
+			lower_failf(l, "multi-value initialization (%d expr(s), first %v, %d local(s))", len(stmt.exprs), first_kind, len(stmt.locals))
 		}
 
 	case .Assign:
@@ -1031,7 +1035,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					return
 				}
 			}
-			if len(addrs) != len(returns) {
+			if len(addrs) != len(returns) && !(stmt.exprs[0].single_optional && len(addrs) == 1) {
 				lower_fail(l, "multi-return assignment count mismatch")
 				return
 			}
@@ -1078,7 +1082,11 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			return
 		}
 		if len(stmt.exprs) != len(stmt.lhs_list) {
-			lower_fail(l, "multi-return assignment")
+			first_kind := checked.Expr_Kind.Local
+			if len(stmt.exprs) > 0 {
+				first_kind = stmt.exprs[0].kind
+			}
+			lower_failf(l, "multi-return assignment (%d expr(s), first %v, %d lhs)", len(stmt.exprs), first_kind, len(stmt.lhs_list))
 			return
 		}
 		vals := make([]Value_ID, len(stmt.exprs))
@@ -1242,7 +1250,13 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 		l.terminated = true
 
 	case .Expr:
-		_ = lower_expr(l, stmt.expr)
+		if is_multi_call_expr(l, stmt.expr) {
+			// A call statement whose results are all discarded still has to
+			// invoke the multi-return ABI (the hidden result buffer).
+			_ = lower_multi_call(l, stmt.expr)
+		} else {
+			_ = lower_expr(l, stmt.expr)
+		}
 
 	case .If:
 		lower_if(l, stmt)
@@ -2769,7 +2783,11 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 	is_map := types.kind_of(l.tt, base) == .Map
 	if arg_kind != .Pointer && arg_kind != .Multi_Pointer && arg_kind != .Rawptr && arg_kind != .CString &&
 	   arg_kind != .Slice && arg_kind != .Dynamic && arg_kind != .String && !is_map {
-		lower_failf(l, "free of unsupported type: %s", arg_kind)
+		if e.left.kind == .Call && e.left.callee >= 0 && e.left.callee < len(l.program.procs) {
+			lower_failf(l, "free of unsupported type: %s (call %s, type %s)", arg_kind, l.program.procs[e.left.callee].name, types.name_of(l.tt, e.left.type))
+		} else {
+			lower_failf(l, "free of unsupported type: %s (expr %v, type %s)", arg_kind, e.left.kind, types.name_of(l.tt, e.left.type))
+		}
 		return
 	}
 	hdr := INVALID_VALUE
@@ -4162,9 +4180,33 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lit_ty = types.elem_of(l.tt, lit_ty)
 	}
 	kind := types.kind_of(l.tt, lit_ty)
+	if kind == .Any {
+		// The builtin `any` is the 2-word header {data, id}: a positional
+		// literal fills the words, a one-value literal boxes, an empty one is
+		// the zero header.
+		if len(e.args) == 0 {
+			return zero_value(l, e.type)
+		}
+		if len(e.args) == 1 {
+			return lower_box_any(l, e.type, e.args[0])
+		}
+		if len(e.args) == 2 {
+			data := coerce_operand(l, lower_expr(l, e.args[0]), types.RAWPTR)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			id := convert_value(l, lower_expr(l, e.args[1]), e.args[1].type, types.U64)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			return make_pair(&l.b, e.type, data, id)
+		}
+		lower_fail(l, "any literal with more than two fields")
+		return INVALID_VALUE
+	}
 	is_vec := value_class(l.tt, lit_ty) == .Vec128
 	if kind != .Struct && kind != .Array && !(kind == .Simd && is_vec) {
-		lower_fail(l, "literal of unsupported aggregate kind")
+		lower_failf(l, "literal of unsupported aggregate kind (%s, kind %v)", types.name_of(l.tt, e.type), kind)
 		return INVALID_VALUE
 	}
 	size := types.size_of(l.tt, lit_ty)
@@ -4529,7 +4571,7 @@ lower_set_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		case .Int, .Float, .Pair_Int, .Pair_Float:
 			return zero_value(l, e.type)
 		}
-		lower_failf(l, "set literal of unsupported kind %s", types.name_of(l.tt, base))
+		lower_failf(l, "set literal of unsupported kind (%s, kind %v)", types.name_of(l.tt, e.type), types.kind_of(l.tt, base))
 		return INVALID_VALUE
 	}
 	size := types.size_of(l.tt, base)
@@ -4625,6 +4667,18 @@ lower_pair_index_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return elem_ptr(&l.b, data, idx_int, stride, 0, ptr_type)
 }
 
+// is_lvalue_kind reports whether an expression has an address of its own that
+// lower_addr can produce (as opposed to a computed value: a call result or a
+// literal, which are addressed through their materialized value instead).
+@(private)
+is_lvalue_kind :: proc(k: checked.Expr_Kind) -> bool {
+	#partial switch k {
+	case .Local, .Global, .Deref, .Field, .Index, .Slice_Expr:
+		return true
+	}
+	return false
+}
+
 @(private)
 lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
@@ -4657,7 +4711,10 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		base := e.left
 		bk := types.kind_of(l.tt, base.type)
 		base_addr: Value_ID
-		if bk == .Pointer || bk == .Multi_Pointer || bk == .Rawptr {
+		if bk == .Pointer || bk == .Multi_Pointer || bk == .Rawptr || !is_lvalue_kind(base.kind) {
+			// A pointer base, or a value with no address of its own (a call
+			// result, a literal): the expression already yields an address
+			// for memory-class values.
 			base_addr = lower_expr(l, base)
 		} else {
 			base_addr = lower_addr(l, base)
@@ -4682,7 +4739,7 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			// check against the fixed length unless #no_bounds_check, then
 			// element address. A vector's lanes are indexed like array elements.
 			base_is_object := bk == .Array || bk == .Simd
-			base_addr := base_is_object ? lower_addr(l, base) : lower_expr(l, base)
+			base_addr := base_is_object && is_lvalue_kind(base.kind) ? lower_addr(l, base) : lower_expr(l, base)
 			if l.failed {
 				return INVALID_VALUE
 			}
@@ -4972,6 +5029,12 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
 			return INVALID_VALUE
 		}
 		return unary(&l.b, .Ctz, e.type, x)
+	case .Count_Ones:
+		x = coerce_operand(l, x, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return unary(&l.b, .Popcount, e.type, x)
 	case .Abs:
 		x = coerce_operand(l, x, e.type)
 		if l.failed {
@@ -6434,9 +6497,24 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			lower_failf(l, "call to builtin '%s'", callee.name)
 			return INVALID_VALUE
 		}
-		if len(callee.returns) > 1 && !e.single_optional {
-			lower_failf(l, "call to '%s' with multiple results", callee.name)
-			return INVALID_VALUE
+		if len(callee.returns) > 1 {
+			if !e.single_optional {
+				lower_failf(l, "call to '%s' with multiple results", callee.name)
+				return INVALID_VALUE
+			}
+			// A call whose optional trailing result is dropped in a
+			// single-value context (`x := f()` with f's last result an
+			// optional allocator error): lower it through the hidden result
+			// buffer and keep the first result, the direct emitter's
+			// single_optional semantics.
+			buf := lower_multi_call(l, e)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			first := callee.returns[0]
+			cursor := 0
+			off := multi_return_slot_offset(l.tt, first.type, &cursor)
+			return slot_value(l, buf, off, first.type)
 		}
 		has_context = callee.has_context
 		ret_types = make([]types.ID, len(callee.returns))
@@ -7230,6 +7308,14 @@ lower_any_construct :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		// Already an `any` (or a nil literal typed as one): nothing to box.
 		return lower_expr(l, src)
 	}
+	return lower_box_any(l, e.type, src)
+}
+
+// lower_box_any boxes the value of `src` into result type `any_ty`
+// ({data, type id}).
+@(private)
+lower_box_any :: proc(l: ^Lowerer, any_ty: types.ID, src: ^checked.Expr) -> Value_ID {
+	src_ty := src.type
 	addr: Value_ID
 	is_lvalue := false
 	#partial switch src.kind {
@@ -7258,7 +7344,7 @@ lower_any_construct :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 	}
 	tid := const_int(&l.b, types.U64, u64(src_ty))
-	return make_pair(&l.b, e.type, addr, tid)
+	return make_pair(&l.b, any_ty, addr, tid)
 }
 
 // Type_Tag is the runtime type identity of a union or any value: the tag as an

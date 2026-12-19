@@ -413,6 +413,18 @@ interp_eval :: proc(it: ^Interp, fn: ^Function, inst: ^Inst, values: []Reg) -> (
 		return reg_int(it, inst.type, 0 - arg(values, args, 0).i), true
 	case .Not:
 		return reg_int(it, inst.type, ~arg(values, args, 0).i), true
+	case .Popcount:
+		v := arg(values, args, 0).i
+		bits := types.size_of(it.m.tt, fn.values[int(args[0])].type) * 8
+		if bits > 0 && bits < 64 {
+			v &= (u64(1) << u64(bits)) - 1
+		}
+		count := u64(0)
+		for v != 0 {
+			v &= v - 1
+			count += 1
+		}
+		return reg_int(it, inst.type, count), true
 	case .FAdd:
 		return reg_float(it, inst.type, arg(values, args, 0).f + arg(values, args, 1).f), true
 	case .FSub:

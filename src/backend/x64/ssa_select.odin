@@ -267,6 +267,10 @@ sel_mem_kind_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
 	#partial switch k {
 	case .F32, .F64:
 		return true
+	case .Bit_Set:
+		// One-word sets move as their storage integer; wider sets are 2-word
+		// values and take the pair path instead.
+		return types.size_of(s.tt, type_id) <= 8
 	case .Bool, .U8, .I8, .U16, .I16, .U32, .I32, .Int, .I64, .U64, .F16,
 	     .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .CString, .Typeid, .Context:
 		return true
@@ -556,7 +560,7 @@ sel_un :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 		return
 	}
 	if is_pair_class(ir.value_class(s.tt, inst.type)) || is_pair_class(ir.value_class(s.tt, s.fn.values[int(args[0])].type)) {
-		sel_fail(s, "unary operation on a 2-word value")
+		sel_fail(s, fmt.aprintf("unary operation on a 2-word value (%v)", inst.kind))
 		return
 	}
 	if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) {
@@ -683,8 +687,17 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			}
 			return
 		}
+		if sel_kind(s, inst.type) == .Bit_Set {
+			sel_bitset_word_bin(s, inst, inst.kind == .Add ? .Or : .Sub)
+			return
+		}
 		sel_bin(s, inst, inst.kind == .Add ? .Add : .Sub)
-	case .Mul:   sel_bin(s, inst, .IMul)
+	case .Mul:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
+			sel_pair_mul(s, inst)
+			return
+		}
+		sel_bin(s, inst, .IMul)
 	case .And, .Or, .Xor:
 		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
 			op := M_Op.And
@@ -696,14 +709,30 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			sel_pair_bin(s, inst, op)
 			return
 		}
+		if sel_kind(s, inst.type) == .Bit_Set {
+			op := M_Op.And
+			if inst.kind == .Or {
+				op = .Or
+			} else if inst.kind == .Xor {
+				op = .Xor
+			}
+			sel_bitset_word_bin(s, inst, op)
+			return
+		}
 		sel_bin(s, inst, inst.kind == .And ? .And : (inst.kind == .Or ? .Or : .Xor))
 	case .Shl:   sel_bin(s, inst, .Shl)
 	case .Shr:   sel_bin(s, inst, .Shr)
 	case .Sar:   sel_bin(s, inst, .Sar)
-	case .Neg:   sel_un(s, inst, .Neg)
+	case .Neg:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
+			sel_pair_neg(s, inst)
+			return
+		}
+		sel_un(s, inst, .Neg)
 	case .Not:   sel_un(s, inst, .Not)
 	case .Clz:   sel_un(s, inst, .Clz)
 	case .Ctz:   sel_un(s, inst, .Ctz)
+	case .Popcount: sel_un(s, inst, .Popcnt)
 
 	case .SDiv, .UDiv, .SRem, .URem:
 		signed := inst.kind == .SDiv || inst.kind == .SRem
@@ -984,7 +1013,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		if !sel_mem_kind_ok(s, inst.type) {
-			sel_fail(s, fmt.tprintf("load of unsupported type %s (%%%d from %%%d: %s)", types.name_of(s.tt, inst.type), u32(v), u32(args[0]), types.name_of(s.tt, s.fn.values[int(args[0])].type)))
+			sel_fail(s, fmt.tprintf("load of unsupported type %s (%%%d from %%%%d: %s; kind %v size %d class %v)", types.name_of(s.tt, inst.type), u32(v), u32(args[0]), types.name_of(s.tt, s.fn.values[int(args[0])].type), sel_kind(s, inst.type), types.size_of(s.tt, inst.type), ir.value_class(s.tt, inst.type)))
 			return
 		}
 		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(p)})
@@ -1950,6 +1979,47 @@ sel_string_icmp :: proc(s: ^Sel, inst: ^ir.Inst, pred: ir.Cmp_Pred) {
 	m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
 }
 
+// sel_pair_neg negates a 2-word value: ~x + 1, the carry chained from the low
+// word into the high one.
+@(private)
+sel_pair_neg :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	if s.failed {
+		return
+	}
+	m_emit(s.mir, M_Instr{op = .Not, type = types.U64, dst = m_vreg_word(v, 0), a = m_vreg_word(a, 0)})
+	m_emit(s.mir, M_Instr{op = .Not, type = types.U64, dst = m_vreg_word(v, 1), a = m_vreg_word(a, 1)})
+	m_emit(s.mir, M_Instr{op = .Add, type = types.U64, dst = m_vreg_word(v, 0), a = m_vreg_word(v, 0), b = m_imm(1)})
+	m_emit(s.mir, M_Instr{op = .Adc, type = types.U64, dst = m_vreg_word(v, 1), a = m_vreg_word(v, 1), b = m_imm(0)})
+}
+
+// sel_pair_mul multiplies two 2-word values (the low 128 bits are the same for
+// signed and unsigned): hi = high(a_lo*b_lo) + a_lo*b_hi + a_hi*b_lo.
+@(private)
+sel_pair_mul :: proc(s: ^Sel, inst: ^ir.Inst) {
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	b := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	lo := m_new_vreg(s.mir, .Int, types.U64)
+	hi := m_new_vreg(s.mir, .Int, types.U64)
+	t1 := m_new_vreg(s.mir, .Int, types.U64)
+	t2 := m_new_vreg(s.mir, .Int, types.U64)
+	m_emit(s.mir, M_Instr{op = .IMul, type = types.U64, dst = m_vreg(lo), a = m_vreg_word(a, 0), b = m_vreg_word(b, 0)})
+	m_emit(s.mir, M_Instr{op = .MulHi, type = types.U64, dst = m_vreg(hi), a = m_vreg_word(a, 0), b = m_vreg_word(b, 0)})
+	m_emit(s.mir, M_Instr{op = .IMul, type = types.U64, dst = m_vreg(t1), a = m_vreg_word(a, 0), b = m_vreg_word(b, 1)})
+	m_emit(s.mir, M_Instr{op = .Add, type = types.U64, dst = m_vreg(hi), a = m_vreg(hi), b = m_vreg(t1)})
+	m_emit(s.mir, M_Instr{op = .IMul, type = types.U64, dst = m_vreg(t2), a = m_vreg_word(a, 1), b = m_vreg_word(b, 0)})
+	m_emit(s.mir, M_Instr{op = .Add, type = types.U64, dst = m_vreg(hi), a = m_vreg(hi), b = m_vreg(t2)})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.U64, dst = m_vreg_word(v, 0), a = m_vreg(lo)})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.U64, dst = m_vreg_word(v, 1), a = m_vreg(hi)})
+}
+
 // sel_pair_andnot applies a &~ b word by word (bit-set difference).
 @(private)
 sel_pair_andnot :: proc(s: ^Sel, inst: ^ir.Inst) {
@@ -1965,6 +2035,28 @@ sel_pair_andnot :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Not, type = types.INT, dst = m_vreg(t), a = m_vreg_word(b, w)})
 		m_emit(s.mir, M_Instr{op = .And, type = types.INT, dst = m_vreg_word(v, w), a = m_vreg_word(a, w), b = m_vreg(t)})
 	}
+}
+
+// sel_bitset_word_bin applies a bitwise operation to a one-word bit set:
+// union/intersection are or/and on the storage word, difference is and-not.
+// The arithmetic-type check is bypassed because it rejects bit sets (their
+// ordered comparisons are lowered earlier, as set tests).
+@(private)
+sel_bitset_word_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	b := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	if op == .Sub {
+		nb := m_new_vreg(s.mir, .Int, inst.type)
+		m_emit(s.mir, M_Instr{op = .Not, type = inst.type, dst = m_vreg(nb), a = m_vreg(b)})
+		m_emit(s.mir, M_Instr{op = .And, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(nb)})
+		return
+	}
+	m_emit(s.mir, M_Instr{op = op, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b)})
 }
 
 // sel_pair_bitset_icmp compares 2-word bit sets as sets, not as numbers:
