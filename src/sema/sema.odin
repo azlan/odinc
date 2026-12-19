@@ -38135,11 +38135,15 @@ types.add_alias(&program.types, cd.name, tid)
 						data_ld_g = cv_ld_g.string_bytes
 					}
 					elem_ld_g := types.elem_of(&program.types, g.type)
-					arr_ld_g := types.add_array(&program.types, elem_ld_g, len(data_ld_g))
-					buf_ld_g := make([]u8, types.size_of(&program.types, arr_ld_g))
-					if len(data_ld_g) > 0 {
-						copy(buf_ld_g, data_ld_g)
+					elem_sz_ld_g := types.size_of(&program.types, elem_ld_g)
+					// The file bytes are read as elements of the target type.
+					n_ld_g := len(data_ld_g)
+					if elem_sz_ld_g > 0 {
+						n_ld_g = len(data_ld_g) / elem_sz_ld_g
 					}
+					arr_ld_g := types.add_array(&program.types, elem_ld_g, n_ld_g)
+					buf_ld_g := make([]u8, types.size_of(&program.types, arr_ld_g))
+					copy(buf_ld_g, data_ld_g)
 					backing_ld_g := len(program.globals)
 					append_fast(&program.globals, checked.Global{
 						name = fmt.aprintf("__slice_data_%d", backing_ld_g),
@@ -38152,7 +38156,7 @@ types.add_alias(&program.types, cd.name, tid)
 						offset = 0,
 						target = backing_ld_g,
 						target_offset = 0,
-						length = len(data_ld_g),
+						length = n_ld_g,
 					})
 					continue
 				}

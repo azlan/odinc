@@ -10582,11 +10582,13 @@ cat > "$LOAD_DIR_FIX/main.odin" <<'EOF'
 package main
 D := #load_directory("data")
 sub := #load_directory("data/sub")
+U16S := #load("data/b.txt", []u16) // 5 bytes: two u16 elements
 main :: proc() -> int {
 	if len(D) != 2 { return 1 }
 	if D[0].name != "a.txt" || string(D[0].data) != "xy" { return 2 }
 	if D[1].name != "b.txt" || string(D[1].data) != "hello" { return 3 }
 	if len(sub) != 1 || sub[0].name != "c.txt" || string(sub[0].data) != "zzz" { return 4 }
+	if len(U16S) != 2 { return 5 }
 	return 42
 }
 EOF

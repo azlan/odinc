@@ -267,9 +267,16 @@ Both directories now pass (`test_issue_const_array_broadcast`, `test_issue_6302`
 | --- | --- | --- | --- |
 | 58 | `D := #load_directory("data")` (`test_paths_load_directory_subdirs`, `test_issue_8177`) | the directive was not lowered at all | the parser lowers it to a `Load` expression with `load_dir`; the global slice initializer reads the directory (regular files only, sorted by name, hidden files included), emits a backing blob global plus a backing `[N]File_Info` array whose `name`/`data` fields are string and slice init descriptors, and points the `[]File_Info` global at it. `File_Info` is found by shape, or created when `base:runtime` is not imported |
 
-`test_paths_load_directory_subdirs` passes; `test_issue_8177` builds but its
-binary panics at startup, so it stays open (the rest of that directory -
-nested slice literals in globals - is the remaining work).
+`test_paths_load_directory_subdirs` passes.
+
+### Round 19 (#load element counts in globals)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 59 | `global_u16s := #load("data/a.txt", []u16)` (`test_issue_8177`) | the checked expression counted elements (`len/4`), but the global slice initializer for `#load` used the byte count as the element count and sized the backing array by it | the backing array and the slice length are `bytes / element size` |
+
+`test_issue_8177` now passes completely (the "startup panic" was a failing
+`expect` on the wrong slice length).
 
 ### tests/issues
 
