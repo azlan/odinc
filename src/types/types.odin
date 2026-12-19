@@ -1701,6 +1701,39 @@ soa_flatten_fields :: proc(t: ^Table, elem: ID) -> []Soa_Leaf {
 }
 
 // SOA subkinds: 1=Fixed, 2=Slice, 3=Dynamic, 4=Fixed_Capacity_Dynamic
+
+// The inline columns of `#soa[N]T` and `#soa[dynamic; N]T` are staggered by the
+// rule of `_soa_layout` for `#soa[dynamic]T`: a column starting within 128
+// bytes of an earlier one, modulo 4 KiB, moves forward to a 128-byte boundary
+// that does not. A column moves at most its own size, and only the first 32
+// move. Mirrors the reference's soa_stagger_column.
+@(private)
+soa_stagger_column :: proc(offsets: []int, index: int, offset_in: int, align: int, size: int) -> int {
+	PERIOD :: 4096
+	SLOT :: 128
+	if index >= PERIOD / SLOT {
+		return offset_in
+	}
+	step := max(align, SLOT)
+	limit := min(size, PERIOD)
+	start := offset_in
+	offset := offset_in
+	i := 0
+	for i < index {
+		apart := offset - offsets[i]
+		residue := apart % PERIOD
+		if apart >= PERIOD - SLOT && (residue < SLOT || residue > PERIOD - SLOT) {
+			offset = (offset + 1 + step - 1) &~ (step - 1)
+			if offset - start > limit {
+				return start
+			}
+			i = -1 // the moved column could now collide with an earlier one
+		}
+		i += 1
+	}
+	return offset
+}
+
 soa_rebuild_fields :: proc(t: ^Table, id: ID) {
 	info := info_of(t, id)
 	elem_base := id
@@ -1720,11 +1753,15 @@ soa_rebuild_fields :: proc(t: ^Table, id: ID) {
 	if info.soa_kind == 1 || info.soa_kind == 4 {
 		offset := 0
 		max_align := 1
-		for leaf in leaves {
+		stagger_offsets := make([]int, ncols)
+		defer delete(stagger_offsets)
+		for leaf, li in leaves {
 			ct := add_array(t, leaf.type, info.array_len)
 			calign := align_of(t, ct)
 			if calign > max_align { max_align = calign }
 			offset = (offset + calign - 1) &~ (calign - 1)
+			offset = soa_stagger_column(stagger_offsets, li, offset, calign, size_of(t, ct))
+			stagger_offsets[li] = offset
 			append_fast(&data.fields, Field{name = leaf.name, type = ct, offset = offset})
 			offset += size_of(t, ct)
 		}

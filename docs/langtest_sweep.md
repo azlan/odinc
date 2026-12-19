@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 31 the merged harness source has 190 check errors left (from 456 at the start of the round; see the round for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 32 the merged harness source has 161 check errors left (from 456 at the start of the round; see the round for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -394,13 +394,30 @@ e2e regressions: `nested_proc_group_call`, `complex_quaternion_constants`,
 `integer_type_procs`, `array_count_integral_float`, `bit_field_type_procs`,
 `poly_record_literal_field_inference`.
 
-Remaining in the merged program: `soa_unzip` (not implemented), `#soa`
-equality/`offset_of` on `#soa` types, `#soa_split` column literals, brace
-multi-value
-expansion inside SIMD/matrix literals, fixed-capacity dynamic array constants,
-`#simd[?]T` inferred lengths, some proc-group inference cases, and a handful
-of single-file cases (`#branch_location`, `intrinsics.stack_pointer`,
-`type_of` on a non-type, `#soa` transmute).
+### Round 32 (#soa family)
+
+The merged `tests/internal` program was at 190 check errors at the start of
+this round and is at 161 after it.
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 87 | `a, b: #soa[4]Q`; `a == b`, also as a map key and with `#soa[3][2]f32` | equality for fixed `#soa[N]T` was not handled | gather both operands into their AoS image (`[N]T{operand[0], ...}`, the same desugar the casts use) and compare those, so the padding between columns is not compared; the map key works through the existing type-info hasher |
+| 88 | `offset_of(#soa[1024]I, b)`, `size_of(#soa[1024]I)` | `offset_of` only accepted structs, and the inline-column layout lacked the reference's page staggering (a column starting within 128 bytes of an earlier one, modulo 4 KiB, moves to a 128-byte boundary that does not) | accept `#soa` in `offset_of` (column offsets from the SOA layout) and port `soa_stagger_column` into `soa_rebuild_fields` |
+| 89 | `m := #soa[]P{{1, 2}, {3, 4}}`, `#soa[]P{1023 = {...}}` | an `#soa[]T` literal was treated as a slice with zero declared length and rejected | build the fixed SOA backing array from the literal and slice it (`#soa[N]P{...}[:]`), for sparse designators too |
+| 90 | `ELEM :: FIXED[1]` with `FIXED :: #soa[3]P{...}` | constant indexing had no `#soa` case | gather the element out of every column of the stored image |
+| 91 | `SLICE :: #soa[]P{...}` used in a proc | a `#soa` slice constant has no scalar materialization; it was reported as valueless | re-check the declaration expression at the use site (like slice constants) |
+| 92 | `C :: [dynamic; 1]U{0 = U(1)}` | a fixed-capacity dynamic literal is not a plain byte image, so the constant failed to resolve | keep the declaration resolved with its type and re-check the literal at the use site |
+
+e2e regressions: `soa_fixed_equality`, `soa_layout_stagger`,
+`soa_slice_literal`, `soa_const_index`.
+
+Remaining in the merged program: `soa_unzip` (not implemented), promoted
+column access through `using` (`h.x` on a `using ps: #soa[]P`),
+`#soa_split` column literals, multi-value expansion inside SIMD/matrix
+literals, `#simd[?]T` inferred lengths, some proc-group inference cases,
+`make_array` in signature scope, unroll tail argument types, and a handful of
+single-file cases (`#branch_location`, `intrinsics.stack_pointer`,
+`type_of` on a non-type, `#soa` transmute, asm target features).
 
 ### tests/issues
 

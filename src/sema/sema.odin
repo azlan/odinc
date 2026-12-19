@@ -2298,7 +2298,8 @@ eval_type_query_intrinsic :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.L
 		if !id_ok {
 			return 0, false
 		}
-		if types.kind_of(tt, id) != .Struct {
+		id_kind_oq := types.kind_of(tt, id)
+		if id_kind_oq != .Struct && id_kind_oq != .Soa {
 			diag.add(diags, e.args[0].pos, "'offset_of' requires a struct type, got %s", type_name(tt, id))
 			return 0, false
 		}
@@ -2318,6 +2319,9 @@ eval_type_query_intrinsic :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.L
 			return 0, false
 		}
 		data := types.struct_data(tt, id)
+		if id_kind_oq == .Soa {
+			data = types.soa_data_current(tt, id)
+		}
 		for field in data.fields {
 			if field.name == field_name {
 				return u64(field.offset), true
@@ -7293,6 +7297,28 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 									return Const_Value{type = types.add_array(env.tt, info.elem, n_vec_m), bytes = vec_bytes}, true
 								}
 							}
+						case .Soa:
+							// A fixed #soa constant stores the column image:
+							// gather one element out of every column.
+							if lv.bytes != nil && info.soa_kind == 1 && idx_i >= 0 && idx_i < info.array_len {
+								elem_size_si := types.size_of(env.tt, info.elem)
+								buf_si := make([]u8, elem_size_si)
+								leaves_si := types.soa_flatten_fields(env.tt, strip_distinct_id(env.tt, info.elem))
+								data_si := types.soa_data_current(env.tt, base_t)
+								for leaf_si, li_si in leaves_si {
+									if li_si >= len(data_si.fields) {
+										break
+									}
+									col_si := data_si.fields[li_si]
+									fsz_si := types.size_of(env.tt, leaf_si.type)
+									src_si := col_si.offset + idx_i * fsz_si
+									if src_si + fsz_si <= len(lv.bytes) && leaf_si.elem_offset + fsz_si <= len(buf_si) {
+										copy(buf_si[leaf_si.elem_offset:leaf_si.elem_offset + fsz_si], lv.bytes[src_si:src_si + fsz_si])
+									}
+								}
+								delete(leaves_si)
+								return Const_Value{type = info.elem, bytes = buf_si}, true
+							}
 						case .Array, .Simd:
 							if idx_i >= 0 && idx_i < info.array_len {
 								elem_size := types.size_of(env.tt, info.elem)
@@ -7382,6 +7408,50 @@ soa_aos_compatible :: proc(tt: ^types.Table, soa_id: types.ID, arr_id: types.ID)
 		return false
 	}
 	return strip_distinct_id(tt, si.elem) == strip_distinct_id(tt, ai.elem)
+}
+
+// soa_to_aos_gather builds the `[N]T{operand[0], operand[1], ...}` literal the
+// checker uses for #soa -> array casts, so an #soa value can be compared with
+// the ordinary array equality (element-wise, ignoring the padding between
+// columns).
+@(private)
+soa_to_aos_gather :: proc(c: ^Checker, operand: ^checked.Expr, arr_type: types.ID, pos: int) -> ^checked.Expr {
+	n := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, arr_type)).array_len
+	elem := types.elem_of(&c.program.types, strip_distinct_id(&c.program.types, arr_type))
+	out := new_expr(c)
+	out.kind = .Array_Literal
+	out.pos = pos
+	out.type = arr_type
+	out.args = make([]^checked.Expr, n)
+	for i in 0 ..< n {
+		idx := new_expr(c)
+		idx.kind = .Int_Literal
+		idx.type = types.INT
+		idx.pos = pos
+		idx.int_value = u64(i)
+		ie := new_expr(c)
+		ie.kind = .Index
+		ie.pos = pos
+		ie.left = operand
+		ie.right = idx
+		ie.type = elem
+		out.args[i] = ie
+	}
+	return out
+}
+
+@(private)
+// soa_expr_is_stable reports whether reading an #soa operand once per element
+// has no side effects.
+soa_expr_is_stable :: proc(ex: ^checked.Expr) -> bool {
+	if ex == nil {
+		return false
+	}
+	#partial switch ex.kind {
+	case .Local, .Global, .Field, .Index, .Deref, .Address_Of:
+		return true
+	}
+	return false
 }
 
 // transpose_soa_aos copies between an AoS array image and the SoA column
@@ -7579,8 +7649,19 @@ try_lower_slice_const :: proc(env: ^Const_Env, entry: ^Const_Entry) -> bool {
 	}
 	slice_kind := types.kind_of(env.tt, slice_t)
 	is_soa_slice := slice_kind == .Soa && types.info_of(env.tt, strip_distinct_id(env.tt, slice_t)).soa_kind == 2
-	if slice_kind != .Slice && !is_soa_slice {
+	// A fixed-capacity dynamic array constant is backed like a slice; the
+	// declaration expression is re-checked at the use site.
+	is_fixed_dyn := slice_kind == .Dynamic && types.info_of(env.tt, strip_distinct_id(env.tt, slice_t)).is_fixed_cap
+	if slice_kind != .Slice && !is_soa_slice && !is_fixed_dyn {
 		return false
+	}
+	if is_fixed_dyn {
+		// A fixed-capacity dynamic array has its elements inline and a length
+		// field, so a literal is not a plain byte image. Keep the declaration
+		// resolvable with its type; the use site re-checks the literal.
+		entry.value = Const_Value{type = slice_t}
+		entry.state = .Resolved
+		return true
 	}
 	elem_t: types.ID
 	arr_t: types.ID
@@ -20342,6 +20423,14 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 	out := new_expr(c)
 	out.pos = pos
 	out.type = v.type
+	// Slice-like constants (a #soa slice, a fixed-capacity dynamic array) are
+	// backed by synthesized globals: re-check the declaration expression.
+	if v.bytes == nil {
+		k_cv0 := types.kind_of(&c.program.types, v.type)
+		if k_cv0 == .Soa || k_cv0 == .Dynamic {
+			return nil
+		}
+	}
 	if v.bytes != nil && type_contains_const_ptr(&c.program.types, v.type, 0) {
 		// String/pointer contents are not retained in the const byte image;
 		// signal the caller to re-check the declaration expression instead.
@@ -23215,6 +23304,26 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 				out.type = types.BOOL
 				return out
 			}
+			// `#soa[N]T` compares its elements: gather both sides into their
+			// AoS image and compare those, so the padding between columns is
+			// not compared (the reference does the same).
+			{
+				lk_sq := types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, left.type))
+				if left.type == right.type && lk_sq == .Soa {
+					sinfo_sq := types.info_of(&c.program.types, strip_distinct_id(&c.program.types, left.type))
+					if sinfo_sq.soa_kind == 1 && is_comparable_type(&c.program.types, sinfo_sq.elem) && soa_expr_is_stable(left) && soa_expr_is_stable(right) {
+						arr_sq := types.add_array(&c.program.types, sinfo_sq.elem, sinfo_sq.array_len)
+						out_sq := new_expr(c)
+						out_sq.kind = .Binary
+						out_sq.binary_op = .Eq if e.binary_op == .Eq else .Ne
+						out_sq.pos = e.pos
+						out_sq.left = soa_to_aos_gather(c, left, arr_sq, e.pos)
+						out_sq.right = soa_to_aos_gather(c, right, arr_sq, e.pos)
+						out_sq.type = types.BOOL
+						return out_sq
+					}
+				}
+			}
 			{
 				lk_ae := types.kind_of(&c.program.types, left.type)
 				rk_ae := types.kind_of(&c.program.types, right.type)
@@ -24949,6 +25058,14 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 			slice_lit_type = arr_id if types.kind_of(&c.program.types, arr_id) == .Slice else types.INVALID
 			arr_id = types.add_array(&c.program.types, types.elem_of(&c.program.types, arr_id_base), len(e.args))
 		}
+		// `#soa[]T{...}`: build the fixed SOA backing array and slice it.
+		is_soa_slice_lit := false
+		soa_slice_lit_type: types.ID = types.INVALID
+		if len(e.args) > 0 && types.kind_of(&c.program.types, arr_id_base) == .Soa && types.info_of(&c.program.types, arr_id_base).soa_kind == 2 {
+			is_soa_slice_lit = true
+			soa_slice_lit_type = arr_id
+			arr_id = types.add_soa(&c.program.types, types.elem_of(&c.program.types, arr_id_base), 1, len(e.args))
+		}
 		if types.kind_of(&c.program.types, arr_id) != .Array && types.kind_of(&c.program.types, arr_id) != .Simd && types.kind_of(&c.program.types, arr_id) != .Matrix && types.kind_of(&c.program.types, arr_id) != .Soa {
 			diag.add(c.diags, e.pos, "array literal requires an array type, got %s", type_name(&c.program.types, arr_id))
 			return nil
@@ -24997,6 +25114,14 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 			wrapped.pos = e.pos
 			wrapped.left = out
 			return wrapped
+		}
+		if is_soa_slice_lit {
+			wrapped_ss := new_expr(c)
+			wrapped_ss.kind = .Slice_Expr
+			wrapped_ss.type = soa_slice_lit_type
+			wrapped_ss.pos = e.pos
+			wrapped_ss.left = out
+			return wrapped_ss
 		}
 		return out
 

@@ -14846,6 +14846,89 @@ main :: proc() -> int {
 	return 0
 }'
 
+# #soa[N]T equality compares the elements, not the padding between columns.
+build_and_run soa_fixed_equality 0 'package main
+Q :: struct { a, b: i32, f: f32 }
+I :: struct { a, b: i32 }
+main :: proc() -> int {
+	a, b: #soa[4]Q
+	if a != b { return 1 }
+	a[2] = {1, 2, 3}
+	if !(a != b) { return 2 }
+	b[2] = {1, 2, 3}
+	if a != b { return 3 }
+	l1, l2: #soa[3][2]f32
+	l1[1] = {1, 2}
+	if !(l1 != l2) { return 4 }
+	T :: #soa[1024]I
+	x, y := new(T), new(T)
+	defer free(x)
+	defer free(y)
+	x[1023] = {1, 2}
+	y[1023] = {1, 2}
+	bytes := ([^]u8)(x)
+	bytes[offset_of(T, b) - 1] = 0xff
+	if x^ != y^ { return 5 }
+	m: map[#soa[2]Q]int
+	defer delete(m)
+	k1, k2: #soa[2]Q
+	k1[1] = {3, 4, 5}
+	k2[1] = {3, 4, 5}
+	m[k1] = 7
+	if m[k2] != 7 { return 6 }
+	return 0
+}'
+
+# #soa inline columns are staggered like the reference layout.
+build_and_run soa_layout_stagger 0 'package main
+I :: struct { a, b: i32 }
+T :: #soa[1024]I
+T2 :: #soa[4]I
+main :: proc() -> int {
+	if offset_of(T, a) != 0 { return 1 }
+	if offset_of(T, b) != 4224 { return 2 }
+	if size_of(T) != 8320 { return 3 }
+	if offset_of(T2, b) != 16 { return 4 }
+	if size_of(T2) != 32 { return 5 }
+	return 0
+}'
+
+# #soa[]T slice literals build their fixed backing array and slice it.
+build_and_run soa_slice_literal 0 'package main
+P :: struct { x, y: int }
+main :: proc() -> int {
+	m := #soa[]P{{1, 2}, {3, 4}}
+	if len(m) != 2 { return 1 }
+	if m[1] != (P{3, 4}) { return 2 }
+	if m.x[1] != 3 || m.y[0] != 2 { return 3 }
+	n := #soa[]P{1023 = {7, 3}}
+	if len(n) != 1024 { return 4 }
+	if n[1023] != (P{7, 3}) { return 5 }
+	if n.x[0] != 0 { return 6 }
+	l := #soa[][2]f32{{1, 2}, {3, 4}}
+	if l[1] != ([2]f32{3, 4}) { return 7 }
+	empty := #soa[]P{}
+	if len(empty) != 0 { return 8 }
+	return 0
+}'
+
+# Indexing an #soa constant with a constant index.
+build_and_run soa_const_index 0 'package main
+P :: struct { x, y: int }
+FIXED :: #soa[3]P{{1, 2}, {3, 4}, {5, 6}}
+INDEXED :: #soa[4]P{2 = {5, 6}}
+LANES :: #soa[2][3]f32{{1, 2, 3}, {4, 5, 6}}
+main :: proc() -> int {
+	ELEM :: FIXED[1]
+	if ELEM != (P{3, 4}) { return 1 }
+	if FIXED[2] != (P{5, 6}) { return 2 }
+	if FIXED[0].y != 2 { return 3 }
+	if INDEXED[2] != (P{5, 6}) { return 4 }
+	if LANES[1] != ([3]f32{4, 5, 6}) { return 5 }
+	if LANES[1][2] != 6 { return 6 }
+	return 0
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if odinc_bin build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
