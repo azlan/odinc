@@ -27130,7 +27130,14 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			elem_end := len(e.args)
 			last_prechecked: ^checked.Expr = nil
 			if elem_end >= 3 {
+				// The last element is still an append element (unless it is a
+				// caller location): give it the element type as expected type
+				// so untyped brace literals resolve against it.
+				saved_exp_pre := c.expected_type
+				c.expected_type = elem_type
+				convert_brace_literal(c, e.args[elem_end - 1], elem_type)
 				cand := check_expr(c, e.args[elem_end - 1], false)
+				c.expected_type = saved_exp_pre
 				if cand == nil {
 					return nil
 				}
@@ -27152,7 +27159,11 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				if elem_end == len(e.args) && last_prechecked != nil {
 					second = last_prechecked
 				} else {
+					saved_exp_sec := c.expected_type
+					c.expected_type = elem_type
+					convert_brace_literal(c, second_ast, elem_type)
 					second = check_expr(c, second_ast, false)
+					c.expected_type = saved_exp_sec
 				}
 				if second == nil {
 					return nil
@@ -27192,7 +27203,11 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				if idx == len(e.args) - 1 && last_prechecked != nil {
 					var_ca = last_prechecked
 				} else {
+					saved_exp_var := c.expected_type
+					c.expected_type = elem_type
+					convert_brace_literal(c, e.args[idx], elem_type)
 					var_ca = check_expr(c, e.args[idx], false)
+					c.expected_type = saved_exp_var
 				}
 				if var_ca == nil {
 					return nil
