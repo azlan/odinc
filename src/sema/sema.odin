@@ -1399,7 +1399,7 @@ const_may_be_type_alias :: proc(e: ^ast.Expr) -> bool {
 			cb = call_base_name(e.left.name)
 		}
 		switch cb {
-		case "type_integer_to_unsigned", "type_unsigned_to_integer", "type_base_type", "type_core_type", "type_bit_set_elem_type", "type_elem_type", "type_merge", "type_proc_return_type", "type_proc_parameter_type":
+		case "type_integer_to_unsigned", "type_integer_to_signed", "type_base_type", "type_core_type", "type_bit_set_elem_type", "type_elem_type", "type_merge", "type_proc_return_type", "type_proc_parameter_type":
 			return true
 		}
 		return false
@@ -1593,7 +1593,7 @@ const_decl_type_id :: proc(tt: ^types.Table, cd: ^ast.Const_Decl, diags: ^diag.L
 			}
 			return merged_union_type(tt, u_tm, v_tm, diags, e.pos)
 		}
-		if cb_ct == "type_integer_to_unsigned" || cb_ct == "type_unsigned_to_integer" || cb_ct == "type_base_type" || cb_ct == "type_core_type" || cb_ct == "type_bit_set_elem_type" || cb_ct == "type_elem_type" || cb_ct == "type_proc_return_type" || cb_ct == "type_proc_parameter_type" {
+		if cb_ct == "type_integer_to_unsigned" || cb_ct == "type_integer_to_signed" || cb_ct == "type_base_type" || cb_ct == "type_core_type" || cb_ct == "type_bit_set_elem_type" || cb_ct == "type_elem_type" || cb_ct == "type_proc_return_type" || cb_ct == "type_proc_parameter_type" {
 			if tid_cb, ok_cb := resolve_type_arg(tt, e, diags, "type alias"); ok_cb && tid_cb != types.INVALID {
 				return tid_cb, true
 			}
@@ -2107,6 +2107,29 @@ resolve_generic_type_call :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.L
 	return id_gt, ok_gt, true
 }
 
+@(private)
+// integer_type_with_endian maps a converted integer type back onto the same
+// endian variant as its source (`i16le` -> `u16le`): the reference keeps the
+// endianness of the operand.
+integer_type_with_endian :: proc(tt: ^types.Table, from: types.ID, base: types.ID) -> types.ID {
+	endian := types.info_of(tt, from).endian
+	if endian == 0 || base == types.INVALID {
+		return base
+	}
+	bn := types.name_of(tt, base)
+	buf: [24]u8
+	if len(bn) + 2 > len(buf) {
+		return base
+	}
+	copy(buf[:], bn)
+	buf[len(bn)] = 'l' if endian == 1 else 'b'
+	buf[len(bn) + 1] = 'e'
+	if id, ok := type_id_from_name(tt, string(buf[:len(bn) + 2])); ok {
+		return id
+	}
+	return base
+}
+
 resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intrinsic: string) -> (types.ID, bool) {
 	if e != nil && e.kind == .Call {
 		if gid_ra, gid_ra_ok, gid_ra_matched := resolve_generic_type_call(tt, e, diags); gid_ra_matched {
@@ -2143,7 +2166,7 @@ resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intr
 			}
 			return pd.params[idx], true
 		}
-		if cb_ra == "type_integer_to_unsigned" || cb_ra == "type_unsigned_to_integer" || cb_ra == "type_base_type" || cb_ra == "type_core_type" || cb_ra == "type_bit_set_elem_type" {
+		if cb_ra == "type_integer_to_unsigned" || cb_ra == "type_integer_to_signed" || cb_ra == "type_base_type" || cb_ra == "type_core_type" || cb_ra == "type_bit_set_elem_type" {
 			if len(e.args) != 1 {
 				return types.INVALID, false
 			}
@@ -2175,20 +2198,20 @@ resolve_type_arg :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List, intr
 			k_i2u := types.kind_of(tt, inner_id)
 			if cb_ra == "type_integer_to_unsigned" {
 				#partial switch k_i2u {
-				case .I8: return types.U8, true
-				case .I16: return types.U16, true
-				case .I32: return types.U32, true
-				case .I64, .Int: return types.U64, true
-				case .I128: return types.U128, true
+				case .I8: return integer_type_with_endian(tt, inner_id, types.U8), true
+				case .I16: return integer_type_with_endian(tt, inner_id, types.U16), true
+				case .I32: return integer_type_with_endian(tt, inner_id, types.U32), true
+				case .I64, .Int: return integer_type_with_endian(tt, inner_id, types.U64), true
+				case .I128: return integer_type_with_endian(tt, inner_id, types.U128), true
 				case .U8, .U16, .U32, .U64, .U128: return inner_id, true
 				}
 			} else {
 				#partial switch k_i2u {
-				case .U8: return types.I8, true
-				case .U16: return types.I16, true
-				case .U32: return types.U32, true
-				case .U64: return types.I64, true
-				case .U128: return types.I128, true
+				case .U8: return integer_type_with_endian(tt, inner_id, types.I8), true
+				case .U16: return integer_type_with_endian(tt, inner_id, types.I16), true
+				case .U32: return integer_type_with_endian(tt, inner_id, types.I32), true
+				case .U64: return integer_type_with_endian(tt, inner_id, types.I64), true
+				case .U128: return integer_type_with_endian(tt, inner_id, types.I128), true
 				case .I8, .I16, .I32, .I64, .Int, .I128: return inner_id, true
 				}
 			}
@@ -5716,7 +5739,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 		if !conv_is {
 			if tid, tid_ok := type_id_from_name(env.tt, e.name); tid_ok {
 				tk_ce0 := types.kind_of(env.tt, tid)
-				if types.is_integer(env.tt, tid) || types.is_float(env.tt, tid) || tk_ce0 == .String || tk_ce0 == .CString || tk_ce0 == .Pointer || tk_ce0 == .Multi_Pointer || tk_ce0 == .Rawptr || tk_ce0 == .Matrix || tk_ce0 == .Quaternion64 || tk_ce0 == .Quaternion128 || tk_ce0 == .Quaternion256 || tk_ce0 == .Complex64 || tk_ce0 == .Complex128 || tk_ce0 == .Bool {
+				if types.is_integer(env.tt, tid) || types.is_float(env.tt, tid) || tk_ce0 == .String || tk_ce0 == .CString || tk_ce0 == .Pointer || tk_ce0 == .Multi_Pointer || tk_ce0 == .Rawptr || tk_ce0 == .Matrix || tk_ce0 == .Quaternion64 || tk_ce0 == .Quaternion128 || tk_ce0 == .Quaternion256 || tk_ce0 == .Complex64 || tk_ce0 == .Complex128 || tk_ce0 == .Bool || tk_ce0 == .Union {
 					conv_target = tid
 					conv_is = true
 				}
@@ -5737,6 +5760,22 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 					if mv, mv_ok := find_enum_member(env.tt, env.enums, enum_tid, e.args[0].name); mv_ok {
 						return Const_Value{type = target_type, int_value = wrap_int_value(env.tt, target_type, mv)}, true
 					}
+				}
+			}
+			// Conversion of a constant into an aggregate target (a union
+			// variant, a struct, ...): build the byte image like a literal of
+			// that type would.
+			{
+				tgt_k_agg := types.kind_of(env.tt, target_type)
+				if tgt_k_agg == .Union || tgt_k_agg == .Struct || tgt_k_agg == .Array || tgt_k_agg == .Simd || tgt_k_agg == .Matrix || tgt_k_agg == .Soa {
+					buf_agg := make([]u8, types.size_of(env.tt, target_type))
+					inits_agg := make([dynamic]checked.Global_Init, 0, 4)
+					ok_agg := const_eval_aggregate_into(env, e.args[0], target_type, buf_agg, 0, &inits_agg)
+					if ok_agg && len(inits_agg) == 0 {
+						return Const_Value{type = target_type, bytes = buf_agg}, true
+					}
+					delete(buf_agg)
+					delete(inits_agg)
 				}
 			}
 			arg_val, arg_ok := const_eval_expr(env, e.args[0], false)
@@ -5995,7 +6034,7 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				}
 			}
 		}
-		if (ce_cb == "type_elem_type" || ce_cb == "type_base_type" || ce_cb == "type_core_type" || ce_cb == "type_bit_set_elem_type" || ce_cb == "type_integer_to_unsigned" || ce_cb == "type_unsigned_to_integer") && len(e.args) == 1 {
+		if (ce_cb == "type_elem_type" || ce_cb == "type_base_type" || ce_cb == "type_core_type" || ce_cb == "type_bit_set_elem_type" || ce_cb == "type_integer_to_unsigned" || ce_cb == "type_integer_to_signed") && len(e.args) == 1 {
 			te_id, te_ok := resolve_type_arg(env.tt, e.args[0], env.diags, ce_cb)
 			if !te_ok {
 				return {}, false
@@ -14401,7 +14440,7 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	}
 	{
 		base_titu := call_base_name(te.name)
-		if len(te.type_args) == 1 && (base_titu == "type_integer_to_unsigned" || base_titu == "type_unsigned_to_integer" || base_titu == "type_base_type" || base_titu == "type_core_type" || base_titu == "type_bit_set_elem_type") {
+		if len(te.type_args) == 1 && (base_titu == "type_integer_to_unsigned" || base_titu == "type_integer_to_signed" || base_titu == "type_base_type" || base_titu == "type_core_type" || base_titu == "type_bit_set_elem_type") {
 			inner_id, inner_ok := resolve_type_expr(tt, te.type_args[0], diags, base_titu)
 			if !inner_ok {
 				return types.INVALID, false
@@ -14421,20 +14460,20 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			k_titu := types.kind_of(tt, inner_id)
 			if base_titu == "type_integer_to_unsigned" {
 				#partial switch k_titu {
-				case .I8: return types.U8, true
-				case .I16: return types.U16, true
-				case .I32: return types.U32, true
-				case .I64, .Int: return types.U64, true
-				case .I128: return types.U128, true
+				case .I8: return integer_type_with_endian(tt, inner_id, types.U8), true
+				case .I16: return integer_type_with_endian(tt, inner_id, types.U16), true
+				case .I32: return integer_type_with_endian(tt, inner_id, types.U32), true
+				case .I64, .Int: return integer_type_with_endian(tt, inner_id, types.U64), true
+				case .I128: return integer_type_with_endian(tt, inner_id, types.U128), true
 				case .U8, .U16, .U32, .U64, .U128: return inner_id, true
 				}
 			} else {
 				#partial switch k_titu {
-				case .U8: return types.I8, true
-				case .U16: return types.I16, true
-				case .U32: return types.U32, true
-				case .U64: return types.I64, true
-				case .U128: return types.I128, true
+				case .U8: return integer_type_with_endian(tt, inner_id, types.I8), true
+				case .U16: return integer_type_with_endian(tt, inner_id, types.I16), true
+				case .U32: return integer_type_with_endian(tt, inner_id, types.I32), true
+				case .U64: return integer_type_with_endian(tt, inner_id, types.I64), true
+				case .U128: return integer_type_with_endian(tt, inner_id, types.I128), true
 				case .I8, .I16, .I32, .I64, .Int, .I128: return inner_id, true
 				}
 			}
@@ -28238,7 +28277,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out
 			}
 		}
-		if callee_index < 0 && (call_cb == "type_elem_type" || call_cb == "type_integer_to_unsigned" || call_cb == "type_unsigned_to_integer" || call_cb == "type_base_type" || call_cb == "type_core_type" || call_cb == "type_bit_set_elem_type" || call_cb == "type_field_type" || call_cb == "type_field_index_of" || call_cb == "type_proc_parameter_count") {
+		if callee_index < 0 && (call_cb == "type_elem_type" || call_cb == "type_integer_to_unsigned" || call_cb == "type_integer_to_signed" || call_cb == "type_base_type" || call_cb == "type_core_type" || call_cb == "type_bit_set_elem_type" || call_cb == "type_field_type" || call_cb == "type_field_index_of" || call_cb == "type_proc_parameter_count") {
 			scratch_tx: diag.List
 			var_tx: u64 = 0
 			tx_ok := false
@@ -28268,7 +28307,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 						tx_ok = true
 					}
 				}
-			} else if call_cb == "type_elem_type" || call_cb == "type_integer_to_unsigned" || call_cb == "type_unsigned_to_integer" || call_cb == "type_base_type" || call_cb == "type_core_type" || call_cb == "type_bit_set_elem_type" {
+			} else if call_cb == "type_elem_type" || call_cb == "type_integer_to_unsigned" || call_cb == "type_integer_to_signed" || call_cb == "type_base_type" || call_cb == "type_core_type" || call_cb == "type_bit_set_elem_type" {
 				if len(e.args) == 1 {
 					tid_tx, tid_tx_ok := resolve_type_arg(&c.program.types, e, &scratch_tx, call_cb)
 					if tid_tx_ok {
