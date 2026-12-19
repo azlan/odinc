@@ -726,6 +726,30 @@ the lzma match finder improves most (`mf_skip` 368 -> 258 G, -30%),
 it is worse than the direct emitter's. `bzip2_decode_block` is unchanged
 (still a fallback, 17% of all instructions).
 
+### Per-test split (12 heaviest tests, isolated programs, G instructions)
+
+All 12 now run to completion under SSA (phase 0 crashed on 5 of them);
+oracle/direct are the phase-0 single runs, SSA is a fresh single run. The
+fuzz/random-input tests vary between runs, so per-test SSA-vs-direct ratios
+of a few percent are not resolvable individually - the suite and subset
+totals are.
+
+| test | oracle | direct | SSA | SSA vs direct |
+| --- | ---: | ---: | ---: | ---: |
+| codec_truncated | 239.8 | 657.2 | 666.4 | +1.4% |
+| codec_sinks_round_trip | 122.3 | 261.4 | 273.0 | +4.4% |
+| codec_writer_bzip2_identity | 305.4 | 415.3 | 363.7 | -12.4% |
+| codec_sinks_fuzz | 109.2 | 375.2 | 185.5 | -50.6% |
+| lzma_writer_identity | 105.5 | 288.3 | 250.9 | -13.0% |
+| deflate64_fuzz_crafted | 162.8 | 323.0 | 362.6 | +12.3% |
+| test_xz_stream_errors | 103.3 | 279.5 | 254.0 | -9.1% |
+| ppmd_writer_identity | 39.9 | 90.8 | 79.0 | -13.0% |
+| codec_sinks_vectors | 109.7 | 181.1 | 183.9 | +1.6% |
+| codec_writer_lz4_identity | 94.2 | 155.2 | 159.3 | +2.6% |
+| deflate_output_limit | 107.1 | 168.1 | 149.7 | -10.9% |
+| ppmd_stream_fuzz | 18.6 | 59.6 | 71.0 | +19.1% |
+| total (12) | 1617.8 | 3254.7 | 2999.0 | -7.9% |
+
 ### Remaining gap
 
 SSA is 1.90x the oracle; direct is 2.03x. The biggest single item is still
