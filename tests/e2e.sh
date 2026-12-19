@@ -962,10 +962,10 @@ build_and_run_with_binary_needle() { e2e_run_async _e2e_build_and_run_with_binar
 _e2e_ssa_vec_and_direct() {
 	local name="$1" text="$2"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	# ODINC_IR_VERIFY: the IR verifier runs before every SSA pass; a procedure
+	# ODINC_DEBUG_IR_VERIFY: the IR verifier runs before every SSA pass; a procedure
 	# whose IR fails it silently falls back, so the emission check below also
 	# proves the vector IR is verifier-clean, not just correct.
-	if ! ODINC_SSA_DEBUG=1 ODINC_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
 		echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
@@ -1008,14 +1008,14 @@ ssa_vec_and_direct() { e2e_run_async _e2e_ssa_vec_and_direct "$@"; }
 # the number of elements appended (not the allocator error) and the appending
 # procedures must really be SSA-emitted, not silently fell back.
 #
-# ODINC_IR_VERIFY: the strict IR verifier runs before every SSA pass; a
+# ODINC_DEBUG_IR_VERIFY: the strict IR verifier runs before every SSA pass; a
 # procedure whose IR fails it silently falls back, so the emission check below
 # also proves the append lowering's IR is verifier-clean (typed staging slots,
 # pointer math through Elem_Ptr), not just correct.
 _e2e_ssa_append() {
 	local name="$1" text="$2"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! ODINC_SSA_DEBUG=1 ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+	if ! ODINC_DEBUG_SSA=1 ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
 		echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))
@@ -13287,7 +13287,7 @@ for bi_round in 1 2 3; do
 	bi_build() {
 		# Session persist is on by default and would intercept these builds
 		# (resume forces an unpruned load); these cases isolate pruning.
-		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-session_persist ODINC_PKG_EMIT_DEBUG=1 "$ODIN_BIN" "$@"
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-session_persist ODINC_DEBUG_PKG_EMIT=1 "$ODIN_BIN" "$@"
 	}
 
 	cat > "$BI_DIR/dep/dep.odin" <<'EOF'

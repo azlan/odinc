@@ -323,7 +323,7 @@ m_operand_dump :: proc(op: M_Operand) {
 }
 
 // m_function_dump prints the MIR in a compact text form (debug aid, enabled
-// with ODINC_SSA_DUMP=1).
+// with ODINC_DEBUG_SSA_DUMP=1).
 m_function_dump :: proc(f: ^M_Function, tag: string) {
 	fmt.eprintf("--- MIR %s (%d insts, %d vregs) ---\n", tag, len(f.insts), len(f.vregs))
 	for &inst, i in f.insts {

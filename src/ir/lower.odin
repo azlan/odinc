@@ -145,7 +145,7 @@ Lowerer :: struct {
 	// emitter.
 	no_bounds_check: bool,
 	failed:     bool,
-	// ODINC_IR_COLLECT debug mode: unsupported expression kinds seen so far,
+	// ODINC_DEBUG_IR_COLLECT debug mode: unsupported expression kinds seen so far,
 	// reported once each and lowered as Undef instead of failing.
 	unsupported_seen: [dynamic]checked.Expr_Kind,
 	reason:     string, // owned (fmt.aprintf) when set
@@ -3936,7 +3936,7 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return INVALID_VALUE
 
 	case:
-		if os.get_env("ODINC_IR_COLLECT", context.temp_allocator) != "" {
+		if os.get_env("ODINC_DEBUG_IR_COLLECT", context.temp_allocator) != "" {
 			seen := false
 			for k in l.unsupported_seen {
 				if k == e.kind { seen = true; break }

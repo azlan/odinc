@@ -553,7 +553,7 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 		pkg_cache.save_offsets = offsets
 		saved := pkg_emit_cache_save(pkg_cache, &m, capture_ptr)
 		pkg_cache.save_offsets = nil
-		if v, ok := os.lookup_env("ODINC_PKG_EMIT_DEBUG", context.allocator); ok && v != "" && v != "0" {
+		if v, ok := os.lookup_env("ODINC_DEBUG_PKG_EMIT", context.allocator); ok && v != "" && v != "0" {
 			replayed := 0
 			for r in pkg_cache.replayed {
 				if r {
@@ -573,10 +573,10 @@ emit_module_cached :: proc(program: ^checked.Program, freestanding: bool, cache:
 }
 
 // dump_sym_map writes "offset name" lines for every emitted procedure when
-// ODINC_SYM_MAP names a file; used to symbolize perf profiles of odinc output.
+// ODINC_DEBUG_SYM_MAP names a file; used to symbolize perf profiles of odinc output.
 @(private)
 dump_sym_map :: proc(program: ^checked.Program, offsets: []int) {
-	path, ok := os.lookup_env("ODINC_SYM_MAP", context.allocator)
+	path, ok := os.lookup_env("ODINC_DEBUG_SYM_MAP", context.allocator)
 	if !ok || path == "" {
 		return
 	}

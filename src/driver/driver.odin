@@ -248,7 +248,7 @@ find_interpreter :: proc() -> string {
 
 // dump_program writes a canonical text summary of a checked program (types by
 // canonical key, procedures, globals) for differential runs. Debug aid only:
-// enabled by ODINC_DUMP_PROGRAM=<path>.
+// enabled by ODINC_DEBUG_DUMP_PROGRAM=<path>.
 @(private)
 dump_program :: proc(path: string, program: ^checked.Program) {
 	b: strings.Builder
@@ -518,7 +518,7 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 	// Debug/verification knob: check every procedure instead of pruning to the
 	// reachable set (used to prove that deferred bodies lower identically).
 	reachable_only := true
-	if v, ok := os.lookup_env("ODINC_FULL_CHECK", context.allocator); ok && v != "" && v != "0" {
+	if v, ok := os.lookup_env("ODINC_DEBUG_FULL_CHECK", context.allocator); ok && v != "" && v != "0" {
 		reachable_only = false
 	}
 
@@ -594,7 +594,7 @@ check_file_attempt :: proc(src_path: string, ast_file: ^ast.File, file: ^src.Fil
 			delete(buf)
 		}
 	}
-	if dump_path, dump_ok := os.lookup_env("ODINC_DUMP_PROGRAM", context.allocator); dump_ok && dump_path != "" {
+	if dump_path, dump_ok := os.lookup_env("ODINC_DEBUG_DUMP_PROGRAM", context.allocator); dump_ok && dump_path != "" {
 		dump_program(dump_path, &program)
 	}
 	return .Ok
@@ -1252,7 +1252,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	if show_timings && !session_warm {
 		fmt.eprintfln("timings: sema %.1f ms", time.duration_milliseconds(time.tick_diff(t_sema0, time.tick_now())))
 	}
-	if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" && has_skips {
+	if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" && has_skips {
 		empty := 0
 		iface := 0
 		for &p in program.procs {
@@ -1266,7 +1266,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		// A pruned attempt that failed may simply lack interface data:
 		// retry once from source (never in a loop, the retry cannot prune).
 		if has_skips {
-			if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+			if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
 				fmt.eprintfln("build interface: check failed with %d pruned package(s), retrying", len(iface_load.interfaces.skipped))
 				for di in diags.items {
 					fmt.eprintfln("  attempt diag: %s (pos %d file %q)", di.message, di.pos, di.file)
@@ -1281,7 +1281,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		return false
 	}
 	if has_skips && (iface_load.interfaces.abandoned || iface_load.interfaces.incomplete) {
-		if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+		if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
 			fmt.eprintfln("build interface: abandoned=%v incomplete=%v, retrying", iface_load.interfaces.abandoned, iface_load.interfaces.incomplete)
 		}
 		return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)
@@ -1402,7 +1402,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	if !emit_ok {
 		// A pruned attempt aborts on the first procedure it cannot replay.
 		if has_skips {
-			if v, dbg := os.lookup_env("ODINC_PKG_EMIT_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+			if v, dbg := os.lookup_env("ODINC_DEBUG_PKG_EMIT", context.allocator); dbg && v != "" && v != "0" {
 				fmt.eprintfln("build interface: emission replay miss at %q, retrying from source", pkg_cache.abort_name)
 			}
 			return compile_and_link(src_path, text, out_path, test_mode, show_timings, enable_cache, backend, regalloc, passes, llvm_mode, false, false)

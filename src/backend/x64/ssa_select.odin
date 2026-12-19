@@ -1271,7 +1271,7 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		sel_fail(s, "f16/SSEUP call result")
 		return
 	}
-	if os.get_env("ODINC_SSA_DUMP_LAYOUT", context.temp_allocator) != "" {
+	if os.get_env("ODINC_DEBUG_SSA_DUMP_LAYOUT", context.temp_allocator) != "" {
 		// One line per call: the ABI decision for every argument, for
 		// comparing a call's parallel group with the layout it should realize.
 		fmt.eprintfln("call %s: has_out=%v ctx_reg=%d sret=%v multi_out=%v", callee_name, has_out, layout.context_reg, layout.uses_sret, layout.uses_multi_out)

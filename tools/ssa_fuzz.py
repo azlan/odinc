@@ -3,7 +3,7 @@
 
 Generates small Odin programs in the subset the SSA backend lowers, then
 builds each one with the direct emitter and with -backend:ssa under both
-allocators (with ODINC_SSA_VERIFY=1) and compares the exit codes.
+allocators (with ODINC_DEBUG_SSA_VERIFY=1) and compares the exit codes.
 
 usage: ssa_fuzz.py [--odinc PATH] [--count N] [--seed S] [--keep DIR]
 """
@@ -117,8 +117,8 @@ def main():
         results = {}
         for name, flags, env_extra in (
             ("direct", [], {}),
-            ("ssa_linear", ["-backend:ssa", "-ssa-regalloc:linear"], {"ODINC_SSA_VERIFY": "1"}),
-            ("ssa_spill", ["-backend:ssa", "-ssa-regalloc:spill"], {"ODINC_SSA_VERIFY": "1"}),
+            ("ssa_linear", ["-backend:ssa", "-ssa-regalloc:linear"], {"ODINC_DEBUG_SSA_VERIFY": "1"}),
+            ("ssa_spill", ["-backend:ssa", "-ssa-regalloc:spill"], {"ODINC_DEBUG_SSA_VERIFY": "1"}),
         ):
             env = dict(base_env)
             env.update(env_extra)

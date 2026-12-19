@@ -51,15 +51,15 @@ name_contains :: proc(haystack, needle: string) -> bool {
 	return false
 }
 
-// maybe_dump prints the textual IR after a pass when ODINC_IR_DUMP is set
-// (the IR-level counterpart of ODINC_SSA_DUMP).
+// maybe_dump prints the textual IR after a pass when ODINC_DEBUG_IR_DUMP is set
+// (the IR-level counterpart of ODINC_DEBUG_SSA_DUMP).
 @(private)
 maybe_dump :: proc(fn: ^Function, tt: ^types.Table, tag: string) {
-	value, ok := os.lookup_env("ODINC_IR_DUMP", context.temp_allocator)
+	value, ok := os.lookup_env("ODINC_DEBUG_IR_DUMP", context.temp_allocator)
 	if !ok || value == "" {
 		return
 	}
-	if filter, fok := os.lookup_env("ODINC_IR_DUMP_PROC", context.temp_allocator); fok && filter != "" {
+	if filter, fok := os.lookup_env("ODINC_DEBUG_IR_DUMP_PROC", context.temp_allocator); fok && filter != "" {
 		if !name_contains(fn.name, filter) {
 			return
 		}
@@ -92,7 +92,7 @@ verify_ok :: proc(fn: ^Function, tt: ^types.Table, tag: string) -> bool {
 
 // run_passes applies the fixed pipeline to one function. With verify_each the
 // verifier runs before and after every pass (tests and debug runs); production
-// runs it only through ODINC_IR_VERIFY in the driver. ok is false when a pass
+// runs it only through ODINC_DEBUG_IR_VERIFY in the driver. ok is false when a pass
 // produced invalid IR.
 run_passes :: proc(fn: ^Function, tt: ^types.Table, mode: Pass_Mode = .Basic, verify_each := false) -> (stats: Pass_Stats, ok: bool) {
 	if mode == .Off {

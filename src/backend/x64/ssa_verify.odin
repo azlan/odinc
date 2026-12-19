@@ -28,7 +28,7 @@ import "core:slice"
 //     value already holds (vr_check_store_provenance).
 //
 // It is a debug tool: tests call it directly, and the driver runs it when
-// ODINC_SSA_VERIFY is set. Errors are returned as strings the caller frees.
+// ODINC_DEBUG_SSA_VERIFY is set. Errors are returned as strings the caller frees.
 
 @(private)
 vr_push :: proc(errs: ^[dynamic]string, format: string, args: ..any) {

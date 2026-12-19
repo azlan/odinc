@@ -30,9 +30,9 @@ the direct emitter stays the default backend. The register allocator is
 selectable with `-ssa-regalloc:linear` (default) or `-ssa-regalloc:spill` (the
 M8.2 reference), and the IR pass pipeline with `-ssa-passes:basic` (default) or
 `-ssa-passes:off` (the pre-pass reference, byte-identical to M8.3 output).
-`ODINC_SSA_VERIFY=1` runs the machine-level allocation verifier,
-`ODINC_SSA_NOSPLIT=1` disables interval splitting for A/B measurements,
-and `ODINC_SSA_ONLY`/`ODINC_SSA_SKIP` (comma-separated procedure-name
+`ODINC_DEBUG_SSA_VERIFY=1` runs the machine-level allocation verifier,
+`ODINC_DEBUG_SSA_NOSPLIT=1` disables interval splitting for A/B measurements,
+and `ODINC_DEBUG_SSA_ONLY`/`ODINC_DEBUG_SSA_SKIP` (comma-separated procedure-name
 substrings) narrow which procedures the SSA backend emits, for bisecting a
 miscompile.
 
@@ -254,9 +254,9 @@ the SSA backend; the direct emitter is untouched.
 
 The pipeline is fixed: mem2reg once, then at most 3 rounds of
 `const_fold -> copy_prop -> gvn -> store_forward -> block_cleanup -> dce`,
-stopping when a round changes nothing. `ODINC_IR_VERIFY=1` runs the IR verifier after every pass;
-`ODINC_IR_DUMP=1` prints the textual IR after every pass (a procedure-name
-substring in `ODINC_IR_DUMP_PROC` narrows the dump). `-show-timings`
+stopping when a round changes nothing. `ODINC_DEBUG_IR_VERIFY=1` runs the IR verifier after every pass;
+`ODINC_DEBUG_IR_DUMP=1` prints the textual IR after every pass (a procedure-name
+substring in `ODINC_DEBUG_IR_DUMP_PROC` narrows the dump). `-show-timings`
 reports the totals on a second `ssa passes:` line.
 
 ## Register allocation (M8.3)
@@ -379,7 +379,7 @@ register used is saved; slots and allocas stay inside the frame. A second check
 after the rewrite rejects leftover virtual registers or parallel-move groups,
 runs definite assignment over the spill slots, and checks the spill-store
 provenance the rewrite recorded (see "Spill-store provenance" below).
-The x64 unit tests call it directly, and `ODINC_SSA_VERIFY=1` runs it in the
+The x64 unit tests call it directly, and `ODINC_DEBUG_SSA_VERIFY=1` runs it in the
 driver (used for the full e2e run below).
 
 ### Post-allocation peepholes (M8.5)
@@ -617,7 +617,7 @@ on) now produces a compiler that builds and runs fmt-importing programs
 (`fmt.println` prints and exits 0); it also self-hosts (an SSA-built compiler
 building itself with `-backend:ssa`) and the second generation passes the
 `src/ir` differential corpus with the same results as the baseline binary.
-`ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1` on the self-host build report no
+`ODINC_DEBUG_SSA_VERIFY=1` and `ODINC_DEBUG_IR_VERIFY=1` on the self-host build report no
 allocation failures and no verifier failure after mem2reg. A mem2reg-only
 pipeline (temporary local switch, not committed) also passes the whole e2e
 suite apart from the pre-existing failures below, so no mem2reg defect is
@@ -677,8 +677,8 @@ error edge.
 Evidence:
 
 - **Differential**: `src/ir` has 32 unit test functions, 43 interpreter
-  cases and 22 pair programs; all pass with `ODINC_SSA_VERIFY=1` and
-  `ODINC_IR_VERIFY=1`, including the new `agg_struct_array_eq`,
+  cases and 22 pair programs; all pass with `ODINC_DEBUG_SSA_VERIFY=1` and
+  `ODINC_DEBUG_IR_VERIFY=1`, including the new `agg_struct_array_eq`,
   `agg_union_eq`, `agg_params_returns`, `agg_blit_copy`, `string_order`,
   `pair_string_ops`, `agg_shared_nil`, `defer_scopes` and
   `or_return_basic` cases (direct/linear/linear-no-passes/spill all agree,
@@ -812,8 +812,8 @@ staged in R11 inside the argument parallel group, a `Call_Indirect` MIR op
 (`call *reg`), multi-return through the hidden result buffer, and interpreter
 support (a procedure value is the procedure index). The `indirect_call`
 corpus case (through a local, a copy and a parameter) passes all three SSA
-configurations with zero fallbacks, under `ODINC_SSA_VERIFY=1` and
-`ODINC_IR_VERIFY=1`.
+configurations with zero fallbacks, under `ODINC_DEBUG_SSA_VERIFY=1` and
+`ODINC_DEBUG_IR_VERIFY=1`.
 
 **Documented limitation (the M8.56 crash, still unfixed).** An indirect call
 that passes an aggregate argument on the stack is rejected by `sel_call`
@@ -848,7 +848,7 @@ verifiers.
 `hodgepodge_greater$795` - the sort network's comparator wrapper, previously
 direct because it contains an indirect call - is now SSA and is
 miscompiled: the comparator value is null and the sort calls address 0
-(`rip=0`, `r11=0`). `ODINC_SSA_VERIFY=1` is clean over the whole self-build,
+(`rip=0`, `r11=0`). `ODINC_DEBUG_SSA_VERIFY=1` is clean over the whole self-build,
 so this is a wrong-value bug in argument staging, not an overlapping live
 range; it does not reproduce in isolated small programs. The self-host chain
 breaks (a stage-2 compiler segfaults building stage 3), and the discipline
@@ -909,7 +909,7 @@ before and 1239.7 G after, which is inside that noise.
 after; direct 57/57. e2e: 919 passed, 1 failed (the load-flaky bst timing
 gate at 265 ms under load 10 - the base compiler measures the same ~230 ms
 under the same load). Fuzz 300/0. `src/ir` 32/32 and `src/backend/x64` 63/63
-with `ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1`. Direct self-host chain
+with `ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1`. Direct self-host chain
 d1 -> d2 -> d3 with d2 == d3 byte-identical, and gen2 passes the `src/ir`
 corpus 32/32 and the x64 backend tests 63/63. The SSA self-host chain still
 crashes in `apply_parser_arg` (pre-existing: the base compiler's g1 crashes
@@ -952,7 +952,7 @@ own lowering:
 | const_eval_expr | 135,672 | Append, Free, Make, New_Alloc |
 | check_stmt | 83,472 | Append, Free, Make, New_Alloc |
 
-**Remaining kinds** (`ODINC_IR_COLLECT=1` over the whole compiler): Append
+**Remaining kinds** (`ODINC_DEBUG_IR_COLLECT=1` over the whole compiler): Append
 600, Make 471, Free 306, New_Alloc 46, Mem_Move 2, Or_Else 1. `cap`,
 `to_cstring` and `pop` are lowered; `pop` needs a dynamic array, which cannot
 be built in the corpus without the allocation family, so it has no
@@ -982,7 +982,7 @@ IR lowering on allocation expressions:
 | const_eval_expr | 134,496 | Append, Free, Make, New_Alloc |
 | check_stmt | 81,568 | Append, Free, Make, New_Alloc |
 
-`ODINC_IR_COLLECT=1` (a new diagnostic that records unsupported kinds and
+`ODINC_DEBUG_IR_COLLECT=1` (a new diagnostic that records unsupported kinds and
 lowers them as Undef instead of failing) over the whole compiler gives the
 complete gap list: Append 599, Make 469, Free 306, New_Alloc 46, To_CString
 10, Pop 10, Mem_Move 2, Cap 2, Or_Else 1. Getting the huge procedures onto
@@ -994,13 +994,13 @@ not a patch; the plan-time demotion itself is already the wider rule.
 
 **Landed**: `Cap` (fixed arrays, dynamic arrays including fixed capacity) and
 `To_CString` (same-encoding string to cstring) lowering, the
-`ODINC_IR_COLLECT` diagnostic, and a `ssa plan: demote` diagnostic naming the
+`ODINC_DEBUG_IR_COLLECT` diagnostic, and a `ssa plan: demote` diagnostic naming the
 demoting callee.
 
 **Validation** (the allocation procedures are still direct, so the self-build
 still needs `ulimit -s 262144`): SSA self-host chain g1 -> g2 -> g3 with g2
 == g3 byte-identical; gen2 passes the src/ir corpus 32/32; src/ir 32/32 with
-`ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1`; SSA coverage 2397 proc(s)
+`ODINC_DEBUG_SSA_VERIFY=1` and `ODINC_DEBUG_IR_VERIFY=1`; SSA coverage 2397 proc(s)
 emitted / 1493 fell back; fuzz 300/0.
 
 ### M8.53 evidence
@@ -1008,7 +1008,7 @@ emitted / 1493 fell back; fuzz 300/0.
 **Goal**: shrink `check_expr_impl`'s direct-emitted frame (309,400 bytes,
 recursive) so the SSA self-build fits the default 8 MB stack.
 
-**Measured breakdown** (`ODINC_FRAME_DEBUG=1`, fixed locals + aggregate
+**Measured breakdown** (`ODINC_DEBUG_FRAME=1`, fixed locals + aggregate
 temps): `check_expr_impl` 309,400 = 34,648 + 274,752; `check_impl` 283,952 =
 32,144 + 251,808; `const_eval_expr` 134,496; `compute_ast_reachable` 91,816.
 Temporaries dominate (~89%).
@@ -1034,13 +1034,13 @@ a temporary's address can be kept in a local, a heap object or another
 thread's data; making the reuse sound needs a real escape analysis, which is
 a design change, not a patch.
 
-**Kept**: `ODINC_FRAME_DEBUG=1` prints each procedure's final frame size.
+**Kept**: `ODINC_DEBUG_FRAME=1` prints each procedure's final frame size.
 
 ### M8.52 evidence
 
 **Exact symbolization.** The dynamic linker now prints
 `link layout: text starts at vaddr 0x... (module offset 0)` under
-`ODINC_SSA_DEBUG`, alongside the per-procedure emit map. Module offset 0 is
+`ODINC_DEBUG_SSA`, alongside the per-procedure emit map. Module offset 0 is
 not the ELF entry: the entry points at the 33-byte start stub before the
 text. For the analyzed binary the text base was `0x401210 = entry + 0x30`;
 with base `0x1210` every one of the 3946 logged procedures lands exactly on
@@ -1076,12 +1076,12 @@ bytes and it recurses, so the self-build needs a larger stack
 
 Suite: e2e 770 passed, 1 failed (the load-flaky bst timing gate; best of 8
 runs 138 ms at load average 9); fuzz 300/0; src/ir 32/32 with
-`ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1`.
+`ODINC_DEBUG_SSA_VERIFY=1` and `ODINC_DEBUG_IR_VERIFY=1`.
 
 ### M8.51 evidence
 
 - `emit: NAME @offset` is now logged for **every** emitted procedure (direct
-  ones too, under `ODINC_SSA_DEBUG`), so the procedure list is complete.
+  ones too, under `ODINC_DEBUG_SSA`), so the procedure list is complete.
 - The base is still not settled: mapping module offsets onto the binary with
   `base = ELF entry` (0x4011e0) puts `new_node`'s start in the middle of a
   block-copy sequence (the next function prologue is 48 bytes later), and
@@ -1149,7 +1149,7 @@ the narrow call-graph rule and `ODINC_PARSE_WORKERS`.
 
 ### M8.48 evidence
 
-New `ODINC_SSA_DUMP_LAYOUT` prints each call's ABI decision (kind, word
+New `ODINC_DEBUG_SSA_DUMP_LAYOUT` prints each call's ABI decision (kind, word
 registers, stack offset per argument, context register).
 
 For the `expect_token` call in `parse_asm_operand`:
@@ -1177,7 +1177,7 @@ the narrow call-graph rule and `ODINC_PARSE_WORKERS`.
 ### M8.47 evidence
 
 - Callee `1973` (the call at MIR 1148 whose 32-byte result buffer fills the `open` Token temp in `parse_asm_operand`) is `__pkg39$expect_token`.
-- It has a call-graph entry (it was selected OK at plan time) but **no `ssa emit` line** in the wider-rule debug log, and under the narrow rule `ODINC_SSA_DUMP_PROC=expect_token` produces no MIR dump: it is not SSA-emitted. Its body is direct code (correct by construction), so the Token it writes is produced by the direct emitter.
+- It has a call-graph entry (it was selected OK at plan time) but **no `ssa emit` line** in the wider-rule debug log, and under the narrow rule `ODINC_DEBUG_SSA_DUMP_PROC=expect_token` produces no MIR dump: it is not SSA-emitted. Its body is direct code (correct by construction), so the Token it writes is produced by the direct emitter.
 - Therefore the corruption is in the SSA caller's argument setup for that call (the result buffer address or the arguments feeding it) or in the parser state the Token is derived from - not in the Token construction itself.
 - Not fixed.
 
@@ -1188,7 +1188,7 @@ call-graph rule and `ODINC_PARSE_WORKERS`.
 ### M8.46 evidence
 
 Dumping `parse_asm_operand`'s MIR under the wider rule
-(`ODINC_SSA_DUMP_ALLOC=1 ODINC_SSA_DUMP_PROC=parse_asm_operand`, 1862
+(`ODINC_DEBUG_SSA_DUMP_ALLOC=1 ODINC_DEBUG_SSA_DUMP_PROC=parse_asm_operand`, 1862
 instructions) and looking at the only 12-word outgoing call (the
 `ast_asm_register_group` call, callee 2025):
 
@@ -1211,7 +1211,7 @@ call-graph rule and `ODINC_PARSE_WORKERS`.
 ### M8.45 evidence
 
 **A definite-assignment verifier for frame slots** (`vr_check_slot_defs`,
-under `ODINC_SSA_VERIFY`): a forward must-analysis over the CFG checks that
+under `ODINC_DEBUG_SSA_VERIFY`): a forward must-analysis over the CFG checks that
 every read of a slot word is preceded by a write of that word on every path
 - the property liveness alone cannot express.
 
@@ -1238,7 +1238,7 @@ call-graph rule and `ODINC_PARSE_WORKERS`.
 
 ### M8.44 evidence
 
-New `ODINC_SSA_DUMP_SEGS` (with `ODINC_SSA_DUMP_PROC`) prints, for every MIR
+New `ODINC_DEBUG_SSA_DUMP_SEGS` (with `ODINC_DEBUG_SSA_DUMP_PROC`) prints, for every MIR
 instruction and vreg operand, the covering segment's range, state and
 location - the join point with the all-spilled dump.
 
@@ -1283,7 +1283,7 @@ the call-graph debug dump, the narrow call-graph rule and
 
 ### M8.42 evidence
 
-New tooling: `ODINC_SSA_DUMP_PROC=<substring>` narrows the MIR dumps to one
+New tooling: `ODINC_DEBUG_SSA_DUMP_PROC=<substring>` narrows the MIR dumps to one
 procedure (the dump header now names it), and `tools/ssa_mir_diff.sh
 <source> <proc> [flags]` compiles the source under both allocators and diffs
 the *structural skeleton* of the procedure - labels, branch and call targets,
@@ -1328,8 +1328,8 @@ call-graph debug dump, the narrow call-graph rule and `ODINC_PARSE_WORKERS`.
 
 Evidence:
 
-- **Differential**: `src/ir` 32/32 with `ODINC_SSA_VERIFY=1` and
-  `ODINC_IR_VERIFY=1`.
+- **Differential**: `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1` and
+  `ODINC_DEBUG_IR_VERIFY=1`.
 - **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
 - **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
   call_heavy 180.0M, pressure_straight 160).
@@ -1339,7 +1339,7 @@ Evidence:
 - **Constant integer -> bool casts**: `bool(u32(3))` is rejected like
   `bool(3)` (a constant can never be a bool; only a variable's run-time
   nonzero test converts). A call-graph dump was added under
-  `ODINC_SSA_DEBUG` for building call-closed `ODINC_SSA_ONLY` sets.
+  `ODINC_DEBUG_SSA` for building call-closed `ODINC_DEBUG_SSA_ONLY` sets.
 - **new_node is not SSA-emitted**: it fails lowering on `Make` and is
   direct-emitted, so its frame slot is correct by construction and the
   garbage comes from its caller. The earlier "new_node frame" reasoning is
@@ -1355,8 +1355,8 @@ call-graph debug dump, the narrow call-graph rule and `ODINC_PARSE_WORKERS`.
 
 Evidence:
 
-- **Differential**: `src/ir` 32/32 with `ODINC_SSA_VERIFY=1` and
-  `ODINC_IR_VERIFY=1`.
+- **Differential**: `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1` and
+  `ODINC_DEBUG_IR_VERIFY=1`.
 - **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
 - **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
   call_heavy 180.0M, pressure_straight 160).
@@ -1371,7 +1371,7 @@ Evidence:
   'untyped integer'") for both `bool(3)` and `cast(bool)3`.
 - **The wide-rule crash persists after the bool fix** (`mip.odin` still
   exits 139 under a wide-rule gen1), so that bug was not the cause.
-- **Per-instruction MIR inspection attempted**: with `ODINC_SSA_ONLY=new_node`
+- **Per-instruction MIR inspection attempted**: with `ODINC_DEBUG_SSA_ONLY=new_node`
   the function is demoted (its callees do not form an SSA-closed set), so no
   segment dump is produced for it; the inspection needs a call-closed
   procedure set rather than a single name.
@@ -1383,8 +1383,8 @@ call-graph rule and `ODINC_PARSE_WORKERS`.
 
 Evidence:
 
-- **Differential**: `src/ir` 32/32 with `ODINC_SSA_VERIFY=1` and
-  `ODINC_IR_VERIFY=1`.
+- **Differential**: `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1` and
+  `ODINC_DEBUG_IR_VERIFY=1`.
 - **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
 - **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
   call_heavy 180.0M, pressure_straight 160).
@@ -1393,7 +1393,7 @@ Evidence:
 
 ### M8.38 evidence
 
-- **Slot-overlap assertion added** (debug, under `ODINC_SSA_VERIFY`): segments
+- **Slot-overlap assertion added** (debug, under `ODINC_DEBUG_SSA_VERIFY`): segments
   sharing a frame slot must not overlap in time. It does not fire across the
   whole compiler build under either the narrow or the wide rule, and the
   wide-rule verifier build is otherwise clean - so a simple slot-reuse
@@ -1410,8 +1410,8 @@ call-graph rule and `ODINC_PARSE_WORKERS`.
 
 Evidence:
 
-- **Differential**: `src/ir` 32/32 with `ODINC_SSA_VERIFY=1` and
-  `ODINC_IR_VERIFY=1`.
+- **Differential**: `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1` and
+  `ODINC_DEBUG_IR_VERIFY=1`.
 - **Memory**: narrow-rule SSA compiler build completes; all-skipped build
   2.94 GB; direct 0.96 GB.
 - **Coverage**: bst 140 emitted / 304 fell back; self-host 1044 / 2838.
@@ -1507,7 +1507,7 @@ Evidence:
   passed, 1 failed - the load-flaky bst gate; fuzz 300/0; SSA e2e 724
   passed, 12 failed - all incremental-daemon, emit-replay or interface-cache
   tests, bypassed under the SSA backend; `src/ir` 32/32 with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`.
 
 ### M8.34 evidence
 
@@ -1582,7 +1582,7 @@ Evidence:
   call_heavy 180.0M, pressure_straight 160).
 - **Suites**: full default suite: e2e 729 passed, 1 failed - the load-flaky
   bst timing gate (218 ms under load); fuzz 300/0; `src/ir` 32/32 with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`.
 
 ### M8.32 evidence
 
@@ -1612,7 +1612,7 @@ Evidence:
 - **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
   call_heavy 180.0M, pressure_straight 160).
 - **Suites**: full default suite (unchanged tree since M8.31's run);
-  `src/ir` 32/32 with `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
+  `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`.
 
 ### M8.31 evidence
 
@@ -1643,8 +1643,8 @@ Evidence:
   call_heavy 180.0M, pressure_straight 160).
 - **Suites**: full default suite: unit packages green, e2e 723 passed, 1
   failed - the load-flaky bst timing gate (163 ms just over the gate under
-  the parallel load); `src/ir` 32/32 with `ODINC_SSA_VERIFY=1`/
-  `ODINC_IR_VERIFY=1`. The export-data differential step fails against the
+  the parallel load); `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1`/
+  `ODINC_DEBUG_IR_VERIFY=1`. The export-data differential step fails against the
   moved Odin checkout (`core:encoding/hex` mismatch, `core:fmt` interface
   check) - flagged for the parent, unrelated to the SSA backend.
 
@@ -1680,8 +1680,8 @@ Evidence:
   call_heavy 180.0M, pressure_straight 160).
 - **Suites**: full default suite: unit packages green, e2e 723 passed, 1
   failed - the load-flaky bst timing gate (163 ms just over the gate under
-  the parallel load); `src/ir` 32/32 with `ODINC_SSA_VERIFY=1`/
-  `ODINC_IR_VERIFY=1`. The export-data differential step fails against the
+  the parallel load); `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1`/
+  `ODINC_DEBUG_IR_VERIFY=1`. The export-data differential step fails against the
   moved Odin checkout (`core:encoding/hex` mismatch, `core:fmt` interface
   check) - flagged for the parent, unrelated to the SSA backend.
 
@@ -1716,7 +1716,7 @@ Evidence:
   call_heavy 180.0M, pressure_straight 160).
 - **Suites**: full default suite: unit packages green, e2e 712 passed, 1
   failed - the load-flaky bst timing gate (278 ms under the parallel load);
-  `src/ir` 32/32 with `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`.
+  `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`.
 
 ### M8.28 evidence
 
@@ -1739,7 +1739,7 @@ with the wider rule peaks at ~14 GB RSS (measured with `/usr/bin/time -v`;
 the direct build is 0.96 GB), so it is killed on the 14 GB machine. The
 lowering cache held every procedure's IR until the module ended; a
 per-procedure release after emission (`lower_module_proc_release`) was
-added, but the peak is elsewhere (with `ODINC_SSA_ONLY=find_proc` it is
+added, but the peak is elsewhere (with `ODINC_DEBUG_SSA_ONLY=find_proc` it is
 still 13.4 GB, so not the emit stage): the plan phase alone reaches ~2.5 GB
 and the remaining growth is not yet located. This is a separate limitation
 from the miscompile, and it blocks rebuilding gen1 for the bisect.
@@ -1751,7 +1751,7 @@ Evidence:
 
 - **Suites**: full default suite: unit packages green, e2e 712 passed, 1
   failed - the load-flaky bst timing gate (863 ms under the parallel load);
-  `src/ir` 32/32 with `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1` after the IR
+  `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1` after the IR
   release.
 - **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664.
 - **Instructions**: unchanged (fib30 95.59M, pressure_loop 210.0M,
@@ -1804,7 +1804,7 @@ time (`ast_asm_group`, `ast_proc_lit`, `ast_field_value`); skipping
 (and its MIR) is straightforward and correct-looking, so the marginal
 attribution is most likely the demotion cascade of its callers rather than
 the constructor itself. The all-spilled allocator passes the whole chain and
-`ODINC_SSA_NOSPLIT=1` segfaults, so it stays a linear-scan semantic detail
+`ODINC_DEBUG_SSA_NOSPLIT=1` segfaults, so it stays a linear-scan semantic detail
 that the machine verifier does not model.
 
 **Context-copy optimization: does not apply.** The premise (a 112-byte copy
@@ -1821,9 +1821,9 @@ argument register and prologue store per call - not a copy.
 Evidence:
 
 - **Differential**: `src/ir` 32 test functions pass with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 58 unit tests
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`; `src/backend/x64` 58 unit tests
   pass.
-- **Repro**: `gen1 build <map_index_pair>` exits 11; `ODINC_SSA_SKIP=ast_field_value` makes it exit 0 (the built program returns 42).
+- **Repro**: `gen1 build <map_index_pair>` exits 11; `ODINC_DEBUG_SSA_SKIP=ast_field_value` makes it exit 0 (the built program returns 42).
 - **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664
   (the wider rule would give bst 215 and self-host 2302 once the bug is
   fixed).
@@ -1844,14 +1844,14 @@ construction extended a start only to the target block's first instruction,
 which lies after the branch when the branch is in the middle of a block.
 The start now also extends to every `Jcc`/`Jmp` whose target block has the
 value live-in. With that, a whole compiler build under
-`ODINC_SSA_VERIFY=1` passes with the wider rule enabled, and the fix costs
+`ODINC_DEBUG_SSA_VERIFY=1` passes with the wider rule enabled, and the fix costs
 almost nothing on the micros (the extension stops at the branch, not the
 block start; pressure_straight 156 -> 160 instructions, the rest unchanged).
 
 **The wider rule still fails.** With the rule enabled, gen1 now builds gen2,
 but gen1 panics while compiling: `is_integer_negative: Unknown integer size`
 (a strconv panic from a wrong bit size) - a second, semantic linear-scan bug.
-`-ssa-regalloc:spill` passes the whole chain, `ODINC_SSA_NOSPLIT=1`
+`-ssa-regalloc:spill` passes the whole chain, `ODINC_DEBUG_SSA_NOSPLIT=1`
 segfaults instead, and the machine verifier is clean, so the fault is a
 semantic allocation detail that the existing checks do not model. The rule
 stays at "callee needs no context".
@@ -1865,9 +1865,9 @@ written if the body assigns to it) - recorded as next work, not done here.
 Evidence:
 
 - **Differential**: `src/ir` 32 test functions pass with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 58 unit tests
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`; `src/backend/x64` 58 unit tests
   pass.
-- **Verifier**: `ODINC_SSA_VERIFY=1 ./bin/odinc build cmd/odinc/main.odin
+- **Verifier**: `ODINC_DEBUG_SSA_VERIFY=1 ./bin/odinc build cmd/odinc/main.odin
   -backend:ssa` is clean with the wider rule enabled (it panicked at v230
   before the fix).
 - **Coverage**: bst 140 emitted / 304 fell back; self-host 994 / 2664 (the
@@ -1901,7 +1901,7 @@ bst 140 -> 215 emitted, self-host 994 -> 2302 - and the full e2e under SSA
 and the fuzzer stay green, but the SSA-built compiler then crashes while
 building the next generation. The evidence narrows it to the allocator:
 building gen1 with `-ssa-regalloc:spill` passes the whole chain, the linear
-scan crashes, and `ODINC_SSA_VERIFY=1` names it: in
+scan crashes, and `ODINC_DEBUG_SSA_VERIFY=1` names it: in
 `sema.type_id_from_name`, `v230 is live at 1143 but no segment covers it`,
 where v230 is a two-word value written by parallel groups at 572 and 618 and
 whose only segment starts at 1144. A conservative extension of the interval
@@ -1912,7 +1912,7 @@ that do not hand their context on.
 Evidence:
 
 - **Differential**: `src/ir` 32 test functions pass with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 56 unit tests
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`; `src/backend/x64` 56 unit tests
   pass; golden dumps updated for the context prologue.
 - **Targeted context programs** (`context` field reads, context passed to
   `fmt.println`, nested calls) agree with the direct emitter under both
@@ -1958,7 +1958,7 @@ coverage is M8.22's 990 / 2660.
 Evidence:
 
 - **Differential**: `src/ir` 32 test functions pass with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1` (new `complex_components` pair
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1` (new `complex_components` pair
   case); `src/backend/x64` 56 unit tests pass.
 - **Fuzz**: 300 random scalar programs (seed 42) agree across
   direct/linear/spill.
@@ -2010,7 +2010,7 @@ emit.
 Evidence:
 
 - **Differential**: `src/ir` 32 test functions pass with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 56 unit tests
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`; `src/backend/x64` 56 unit tests
   pass. The pair-form repros (`w1`-`w5`, `bignamed`) now agree with the
   direct emitter under both allocators.
 - **Fuzz**: 300 random scalar programs (seed 42) agree across
@@ -2100,7 +2100,7 @@ the direct emitter's inline allocator sequences rather than a helper call.
 Evidence:
 
 - **Differential**: `src/ir` 32 test functions pass with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; new pair cases `map_ops`,
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`; new pair cases `map_ops`,
   `type_info_of`, `bool_conversions_map_nil`.
 - **Fuzz**: 300 random scalar programs (seed 42) agree across
   direct/linear/spill (0 disagreements).
@@ -2158,7 +2158,7 @@ a future helper call would no longer demote its caller by itself.
 Evidence:
 
 - **Differential**: `src/ir` 32 test functions pass with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; `src/backend/x64` 56 unit tests
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`; `src/backend/x64` 56 unit tests
   and `src/sema` 40 tests (including the new inliner test) pass.
 - **Fuzz**: 300 random scalar programs (seed 42) agree across
   direct/linear/spill after fixing the generator to stop emitting `--x`
@@ -2204,7 +2204,7 @@ infinite loops (no predecessors) are dead blocks.
 Evidence:
 
 - **Differential**: `src/ir` 32 test functions pass with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1`; new pair cases
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1`; new pair cases
   `type_switch_assert` (union/any switches, payload binding, both assertion
   forms, any boxing), `syscall_basic` (mmap/munmap/getpid through
   `core:sys/linux`), `caller_location`, `multi_pointer_slice`,
@@ -2237,7 +2237,7 @@ Evidence:
 a later-free register can pick it up) was measured to be a net loss: the
 tail's short segments need a restore move at the loop latch. Keeping the
 tail in its slot lets its reloads fold into memory operands.
-`ODINC_SSA_NOSPLIT=1` now disables splitting entirely (whole-segment
+`ODINC_DEBUG_SSA_NOSPLIT=1` now disables splitting entirely (whole-segment
 eviction) for A/B measurements. The eviction threshold was re-checked
 (victim weight <= current/1, /2, /4): no difference except that /1 is worse
 on pressure_straight, so /2 stays.
@@ -2257,7 +2257,7 @@ retype through a Copy so result-type checks see the target type.
 Evidence:
 
 - **Differential**: `src/ir` 32 test functions pass with
-  `ODINC_SSA_VERIFY=1`/`ODINC_IR_VERIFY=1` on the new cases
+  `ODINC_DEBUG_SSA_VERIFY=1`/`ODINC_DEBUG_IR_VERIFY=1` on the new cases
   (`multi_return_aggregate`, `bit_set_abs_raw_data`, `count_zeros`,
   `dynamic_index_slice`, `assert_panic`); `src/backend/x64` 56 unit tests
   pass.
@@ -2341,7 +2341,7 @@ Evidence:
   pair program corpus under direct/linear/spill, now including
   `pair_agg_locals`, `pair_agg_params_returns`, `pair_string_concat_fallback`,
   `pair_phi_else_edge`, `pair_field_ptr_spilled`, `pair_call_pair_spill`),
-  with `ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1` spot-checked on the new
+  with `ODINC_DEBUG_SSA_VERIFY=1` and `ODINC_DEBUG_IR_VERIFY=1` spot-checked on the new
   aggregate cases. The restored `tools/ssa_fuzz.py` runs 300 random scalar
   programs (seed 42) with 0 disagreements across direct/linear/spill.
 - **Self-host**: a compiler built with `-backend:ssa` now rebuilds itself
@@ -2408,7 +2408,7 @@ Evidence:
 
 - 54 x64 unit tests pass, including a new one that hand-builds an allocation
   with an undominated spill store and asserts the verifier rejects it.
-- `ODINC_SSA_VERIFY=1` on the full self-host build reports no allocation
+- `ODINC_DEBUG_SSA_VERIFY=1` on the full self-host build reports no allocation
   failures; the same run fails on the pre-fix tree at `target_os_from_string`
   (`v0 use ... is not dominated by its last boundary`).
 - The SSA-built compiler no longer segfaults in the parser's string-compare
@@ -2457,7 +2457,7 @@ wide one-word literals, empty pruned bodies, and `len` of a fixed array.
 
 - **Differential**: the 35 interpreter cases and the 26 pair programs agree across
   `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the direct emitter with
-  `ODINC_SSA_VERIFY=1` and `ODINC_IR_VERIFY=1`. New interpreter cases:
+  `ODINC_DEBUG_SSA_VERIFY=1` and `ODINC_DEBUG_IR_VERIFY=1`. New interpreter cases:
   `ternary`, `min_max`, `nil_pointer`, `wide_literal`, `labeled_block_break`,
   `inlined_early_return`, `len_array`. New pair cases: `pair_nil`,
   `pair_ternary`, `pair_variadic_pack`, `pair_distinct_string`.
@@ -2511,7 +2511,7 @@ Negative results (documented so the next round does not repeat them):
 
 - `pair_bitset128` is green: direct, `-ssa-regalloc:linear` and
   `-ssa-regalloc:spill` all exit 15, with and without
-  `ODINC_SSA_VERIFY=1`, and also when the compiler is itself an SSA build.
+  `ODINC_DEBUG_SSA_VERIFY=1`, and also when the compiler is itself an SSA build.
   The M8.11 note's exit 11 vs 15 was not reproduced.
 - Ordered comparisons of 2-word values were broken, though: `sel_pair_icmp`
   only mapped the signed predicate spellings (Lt/Le/Gt/Ge), while bit_set
@@ -2523,7 +2523,7 @@ Negative results (documented so the next round does not repeat them):
   allocators, plus 40 random pair-op programs agreeing with the direct
   emitter.
 - The IR verifier rejected bit_set pair `+`/`-` (Bit_Set is not an
-  `is_integer` kind), so `ODINC_IR_VERIFY=1` silently disabled SSA emission
+  `is_integer` kind), so `ODINC_DEBUG_IR_VERIFY=1` silently disabled SSA emission
   for `pair_bitset128`; the pair forms are accepted now.
 - Direct-emitter issues found while fuzzing, unchanged here: ordered pair
   compares are wrong for some values ({64} < {63} is true, and `<=`/`>=` can
@@ -2534,7 +2534,7 @@ Negative results (documented so the next round does not repeat them):
 
 - **Differential**: the 28 interpreter cases and 19 pair programs agree
   across `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the direct emitter
-  with `ODINC_SSA_VERIFY=1`; every interpreter case is fully SSA-emitted
+  with `ODINC_DEBUG_SSA_VERIFY=1`; every interpreter case is fully SSA-emitted
   (zero fallbacks). New: `switch_int` (ranges, default, fallthrough),
   `pair_string_switch` (string tags), `pair_string_literal` (literal data and
   length through calls), `multi_return_int` (buffer + `:=`/`return f()`),
@@ -2573,7 +2573,7 @@ Negative results (documented so the next round does not repeat them):
 - **Differential**: the 26 interpreter cases and 14 pair programs (adding pair
   indexing with a bounds trap and signed i128 ordered comparisons) agree
   across `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the direct emitter,
-  with `ODINC_SSA_VERIFY=1`. An out-of-bounds pair index prints the same
+  with `ODINC_DEBUG_SSA_VERIFY=1`. An out-of-bounds pair index prints the same
   diagnostic and exits with the same code as the direct emitter.
 - **Fuzzing**: 150 programs with the verifier: 0 disagreements.
 - **Self-host**: odinc compiles itself with `-backend:ssa` (140 procs SSA,
@@ -2603,7 +2603,7 @@ on the loop-shaped programs.
 - **Differential**: the 26 interpreter cases and 12 pair programs (including
   i128 arithmetic/equality and complex128) agree across
   `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the direct emitter, with
-  `ODINC_SSA_VERIFY=1`.
+  `ODINC_DEBUG_SSA_VERIFY=1`.
 - **Fuzzing**: 200 random programs with the full register file and the
   verifier: 0 disagreements.
 - **Self-host**: odinc compiles itself with `-backend:ssa` (55 procs SSA,
@@ -2629,7 +2629,7 @@ Retired user instructions (`perf stat -e instructions:u`):
   loop, call pressure spilling a pair to a 16-byte slot, two pair parameters,
   2-word return + 2-word call argument chains, `complex128` parameters and
   returns) agree across `-ssa-regalloc:linear`, `-ssa-regalloc:spill` and the
-  direct emitter, with `ODINC_SSA_VERIFY=1` on.
+  direct emitter, with `ODINC_DEBUG_SSA_VERIFY=1` on.
 - **Fuzzing**: 320 randomly generated programs (three seeds, including the
   new passes and CSE'd IR) agree with the direct emitter under both
   allocators: 0 disagreements.
@@ -2669,7 +2669,7 @@ Wall time (best of 7, shared machine under load): fib(30) 18 ms SSA
 - **Differential**: the 26 interpreter cases build and run identically with
   `-backend:ssa` under `-ssa-regalloc:linear` and `-ssa-regalloc:spill`
   (compared against the direct emitter and the interpreter), including with
-  `ODINC_SSA_VERIFY=1`. Seven pair programs (`string`/slice parameters, pair
+  `ODINC_DEBUG_SSA_VERIFY=1`. Seven pair programs (`string`/slice parameters, pair
   locals, pair copies, a pair crossing a call, a pair carried around a loop
   back edge, a pair under call pressure that spills to a 16-byte slot, two
   pair parameters at once) build and run
@@ -2724,7 +2724,7 @@ existing linear scan.
   12 ms with either (direct 16 ms) - call-bound code gains little, memory-bound
   loop code gains ~27%.
 - **Verifier**: every pass run in the unit tests verifies the IR after each
-  pass (and `ODINC_IR_VERIFY=1` does it in the driver); all 26 cases and the
+  pass (and `ODINC_DEBUG_IR_VERIFY=1` does it in the driver); all 26 cases and the
   full stdlib-under-SSA run pass it.
 - **Full e2e under SSA with passes**: 482 passed, 4 failed - the three
   incremental-daemon tests (the daemon is intentionally bypassed for SSA) and
@@ -2744,8 +2744,8 @@ and the caller location passed to the allocator is zeroed - the checked
 program has no source table at lowering time and the allocator uses it for
 diagnostics only). Corpus: the `make_slice_dynamic` pair case (`make`,
 `new`+`free` in a `#force_no_inline` proc) agrees with the direct emitter
-under both allocators; src/ir is 32/32 with `ODINC_SSA_VERIFY=1
-ODINC_IR_VERIFY=1`.
+under both allocators; src/ir is 32/32 with `ODINC_DEBUG_SSA_VERIFY=1
+ODINC_DEBUG_IR_VERIFY=1`.
 
 The self-host chain exposed two soundness bugs in the allocator, both in
 `ra_rewrite`'s handling of spill stores; both are fixed here:
@@ -2768,7 +2768,7 @@ The self-host chain exposed two soundness bugs in the allocator, both in
 Evidence after the fixes: the self-host chain g1 -> g2 -> g3 has
 **g2 == g3 byte-identical** (SSA fixed point), gen2 passes src/ir 32/32,
 and the s1 -> s2 build that previously died with a `type id out of range`
-panic in `m_instr_scratch` now completes. `ODINC_SSA_SKIP=m_instr_scratch`
+panic in `m_instr_scratch` now completes. `ODINC_DEBUG_SSA_SKIP=m_instr_scratch`
 was the bisect that pinned the miscompile to that one procedure.
 
 `append` is also lowered now for dynamic arrays (stage the values, grow
@@ -2820,7 +2820,7 @@ spill-slot reuse (already removed; slots are never reused now).
 
 Evidence: SSA self-host chain g1 -> g2 -> g3 with **g2 == g3 byte-identical**
 with append on (pre-fix gen1 segfaulted on hello-world); src/ir 32/32 and
-src/backend/x64 66/66 with `ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1` (three new
+src/backend/x64 66/66 with `ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1` (three new
 x64 regression tests - group-member store, header-label split, store
 before label - each fails on the pre-fix allocator); fuzz 300/0 (seed 42);
 `test_argon2id` passes under `-backend:ssa` (the KDF test file, 3/3). The
@@ -2839,7 +2839,7 @@ exactly the shapes of the allocator bugs the self-host chain exposed.
 
 `ra_rewrite` now records provenance for the slot stores and reads it emits
 (`Ra_Prov` in `M_Alloc.prov`, filled only when the rewrite runs for the
-verifier, i.e. `ODINC_SSA_VERIFY=1`). For every store word: the vreg and
+verifier, i.e. `ODINC_DEBUG_SSA_VERIFY=1`). For every store word: the vreg and
 segment it fills, the word, the register it reads, the slot, whether it is a
 definition store or a segment change, the definition it follows, the MIR
 index it was emitted at, and the label region it is meant to execute in. For
@@ -2870,7 +2870,7 @@ per slot word, this proves every read sees a store of its own value.
 Evidence: x64 unit tests 77/77 (new fixtures replay the pre-fix traces: a
 missing group-member store, a definition store drifted after the label, a
 reused slot read by another value, and a store from a reused register);
-`src/ir` 32/32 and the x64 tests with `ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1`;
+`src/ir` 32/32 and the x64 tests with `ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1`;
 fuzz 300/0 (seed 42); SSA self-host chain with both verifiers on for the last
 build reaching its fixed point (g3 == g4 byte-identical; g2 differs from g3
 because the direct-built g1 is not the SSA fixed point). Historical
@@ -2911,7 +2911,7 @@ Two selector/verifier gaps closed:
   same copy the direct emitter performs.
 
 Regression coverage: the `vec128_ssa` e2e case now runs its SSA build with
-`ODINC_IR_VERIFY=1` (its emission check then also proves the vector IR is
+`ODINC_DEBUG_IR_VERIFY=1` (its emission check then also proves the vector IR is
 verifier-clean); `src/ir` has the `large_agg_call` pair/interp case (a
 256-byte aggregate at the cap and 264/512-byte ones above it, with
 mutation-after-call checks) plus the `test_vec128_transmute_retypes` and
@@ -2964,11 +2964,11 @@ result type. The grow-copy loop loads/stores bytes through `^u8` pointers, and
 the staged-element fill uses `elem_ptr` on the header data pointer instead of a
 manual multiply-add. No behavior change: the pointer sums are identical, only
 the IR types are. The `ssa_append_ptr` e2e case now runs with
-`ODINC_IR_VERIFY=1`, so a verifier rejection (which silently falls back) fails
+`ODINC_DEBUG_IR_VERIFY=1`, so a verifier rejection (which silently falls back) fails
 its emission assertion.
 
 **Strict IR verifier sweep.** With append clean, the rest of the lowering was
-swept with `ODINC_IR_VERIFY=1 ODINC_SSA_VERIFY=1` over the e2e suite, bst and
+swept with `ODINC_DEBUG_IR_VERIFY=1 ODINC_DEBUG_SSA_VERIFY=1` over the e2e suite, bst and
 the whole SSA self-host build. Every complaint means a procedure whose IR the
 verifier rejects: it silently falls back under the flag, and without the flag
 it is emitted as ill-typed IR. The groups and their fixes (no verifier rule
@@ -3011,8 +3011,8 @@ The selector also rejects 2-word arithmetic and unary operations for
 a pair vreg.
 
 Evidence: `src/ir` 35/35 and `src/backend/x64` 77/77 with the built compiler
-(and with `ODINC_IR_VERIFY=1 ODINC_SSA_VERIFY=1`); fuzz 300/0 (seed 42) with
-`ODINC_IR_VERIFY=1`; SSA e2e 928 passed / 14 failed (13 incremental, emit-
+(and with `ODINC_DEBUG_IR_VERIFY=1 ODINC_DEBUG_SSA_VERIFY=1`); fuzz 300/0 (seed 42) with
+`ODINC_DEBUG_IR_VERIFY=1`; SSA e2e 928 passed / 14 failed (13 incremental, emit-
 replay, interface-cache and session tests, bypassed under SSA, plus the
 load-flaky bst timing gate at 171 ms under load) with zero IR-verifier
 failures; the SSA self-host chain g1 -> g2 -> g3 with g2 == g3 byte-identical,

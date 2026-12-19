@@ -29,7 +29,7 @@ mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 
 for ra in linear spill; do
-	ODINC_SSA_DUMP_ALLOC=1 ODINC_SSA_DUMP_PROC="$PROC" \
+	ODINC_DEBUG_SSA_DUMP_ALLOC=1 ODINC_DEBUG_SSA_DUMP_PROC="$PROC" \
 		"$ODINC" build "$SRC" -backend:ssa "-ssa-regalloc:$ra" -o "$TMP/out_$ra" \
 		"$@" > /dev/null 2> "$TMP/$ra.log"
 done

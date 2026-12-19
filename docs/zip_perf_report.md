@@ -80,7 +80,7 @@ So the deflate gap is a flat 3x in executed instructions, the crc32 gap is
 ## Profiles
 
 Mixed compress+inflate workload, per-function sample share (oracle from
-`perf report`; odinc via an `ODINC_SYM_MAP` dump of procedure offsets):
+`perf report`; odinc via an `ODINC_DEBUG_SYM_MAP` dump of procedure offsets):
 
 | function | oracle | odinc |
 |---|---:|---:|
@@ -143,7 +143,7 @@ oracle ~12. It is 52-57% of the write path in both builds.
   | zero fill | 22.04 G | 22.05 G (unchanged) |
   | zip write+read benchmark | 152.95 G | 138.90 G (-9.2%) |
 
-- `src/backend/x64/emit_cache.odin`: `ODINC_SYM_MAP=<file>` writes
+- `src/backend/x64/emit_cache.odin`: `ODINC_DEBUG_SYM_MAP=<file>` writes
   `offset name` for every emitted procedure, so perf profiles of odinc output
   (which has no symbol table) can be symbolized. Text base is 0x400000 plus
   the text file offset; for dynamic executables `text_off = align16(e_entry -

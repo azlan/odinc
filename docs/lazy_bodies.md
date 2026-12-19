@@ -109,7 +109,7 @@ Verified:
 - `./tests/run.sh` with `ODINC_PARSER=parser2 ODINC_LAZY_BODIES=on`: all
   unit tests and 514/515 e2e cases pass; the only failure is the same
   load-flaky `check_bst_under_150ms` gate.
-- `ODINC_DUMP_PROGRAM` comparisons with `ODINC_FULL_CHECK=1` (pruning off, so
+- `ODINC_DEBUG_DUMP_PROGRAM` comparisons with `ODINC_DEBUG_FULL_CHECK=1` (pruning off, so
   every body is materialized): byte-identical on files without generic/when
   heavy imports (e.g. a 100-procedure test file, a two-package program).
 
@@ -126,7 +126,7 @@ numbers of later names. Whole-program dumps can therefore differ in these
 generated names even though the program is structurally identical. The type
 table's first-interned-name-wins naming adds a second, pre-existing source of
 order dependence (two runs of the same eager binary can differ too). Treat
-`ODINC_DUMP_PROGRAM` diffs in `$nested`/`__range_*`/`__odinc_literal_*` names
+`ODINC_DEBUG_DUMP_PROGRAM` diffs in `$nested`/`__range_*`/`__odinc_literal_*` names
 as cosmetic unless something else differs.
 
 ## Measurements

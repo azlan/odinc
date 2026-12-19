@@ -19,7 +19,7 @@ import "../strtab"
 import "../types"
 
 // session_io_debug makes a refused session import explain itself. The driver
-// sets it from ODINC_SESSION_PERSIST_DEBUG; it never affects behavior.
+// sets it from ODINC_DEBUG_SESSION; it never affects behavior.
 session_io_debug: bool
 
 // session_export writes the session state. The AST file is not stored: it is

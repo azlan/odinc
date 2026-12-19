@@ -39,14 +39,14 @@ RUN_TIMEOUT = int(os.environ.get('DIFF_RUN_TIMEOUT', '600'))
 
 def build(merged: Path, out: Path, cache: Path, mode: str, replay: bool, sym: Path, timeout: int):
     env = dict(os.environ, ODIN_ROOT=str(ODIN_ROOT), ODINC_CACHE_DIR=str(cache),
-               ODINC_NO_INCREMENTAL='1', ODINC_SYM_MAP=str(sym))
+               ODINC_NO_INCREMENTAL='1', ODINC_DEBUG_SYM_MAP=str(sym))
     env['ODINC_CACHE'] = 'all,-build_iface'  # pruning is on by default; the reference is plain
     env.pop('ODINC_NO_CACHE', None)
     if not replay:
         env['ODINC_CACHE'] = 'all,-build_iface,-emit_replay'
     if mode == 'store':
         env['ODINC_CACHE'] = 'all,-build_iface'  # package emission store in play
-        env['ODINC_PKG_EMIT_DEBUG'] = '1'
+        env['ODINC_DEBUG_PKG_EMIT'] = '1'
     elif mode == 'nocache':
         env['ODINC_NO_CACHE'] = '1'
     return E.run([str(ODINC), 'build', str(merged), '-o', str(out), '-show-timings'], env, timeout)

@@ -324,7 +324,7 @@ winning.
 
 Corpus differential: the 53 official suites, merged and mirrored like S11,
 built with pruning after a comment-only edit, compared with an independent
-plain build of the same source by procedure set (`ODINC_SYM_MAP`) and run
+plain build of the same source by procedure set (`ODINC_DEBUG_SYM_MAP`) and run
 behavior. Result: **53/53 suites agree, 0 divergences** (49 with replay, 1815
 pruned package-builds, 4 merged programs fail-equal). The path is correct; it
 is not yet profitable everywhere.

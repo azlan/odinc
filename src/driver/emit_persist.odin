@@ -100,7 +100,7 @@ Emit_Persist :: struct {
 
 @(private)
 emit_persist_debug :: proc() -> bool {
-	v, ok := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator)
+	v, ok := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator)
 	return ok && v != "" && v != "0"
 }
 

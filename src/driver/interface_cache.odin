@@ -474,7 +474,7 @@ interface_manifest_write :: proc(dir: string, compiler_fp: packages.Fingerprint,
 	os.make_directory_all(sub)
 	path := interface_manifest_path(dir, lp.path)
 	defer delete(path)
-	if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+	if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
 		fmt.eprintfln("iface manifest write: %q -> %s", lp.path, path)
 	}
 	tmp := fmt.aprintf("%s.tmp.%d", path, os.get_pid())
@@ -495,7 +495,7 @@ interface_manifest_write :: proc(dir: string, compiler_fp: packages.Fingerprint,
 @(private)
 interface_manifest_load :: proc(p: ^Interface_Pruner, index: int, package_path: string, files: []string) -> (^Interface_Manifest, bool) {
 	dbg := false
-	if v, ok := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); ok && v != "" && v != "0" {
+	if v, ok := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); ok && v != "" && v != "0" {
 		dbg = true
 	}
 	path := interface_manifest_path(p.dir, package_path)
@@ -610,7 +610,7 @@ interface_prune_try :: proc(user_data: rawptr, index: int, path: string, files: 
 	p := cast(^Interface_Pruner)user_data
 	m, ok := interface_manifest_load(p, index, path, files)
 	if !ok {
-		if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" {
+		if v, dbg := os.lookup_env("ODINC_DEBUG_EMIT_REPLAY", context.allocator); dbg && v != "" && v != "0" {
 			mpath := interface_manifest_path(p.dir, path)
 			fmt.eprintfln("iface prune: no manifest for %s (index %d, dir %q, path %s, exists=%v)", path, index, p.dir, mpath, os.exists(mpath))
 			delete(mpath)

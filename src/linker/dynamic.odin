@@ -606,7 +606,7 @@ link_dynamic :: proc(image: Dynamic_Image) -> (file: []u8, diagnostics: []string
 	plt_off := d_align(dynamic_off + dynamic_size, 16)
 	start_off := d_align(plt_off + plt_size, 16)
 	text_off := d_align(start_off + start_stub_size, 16)
-	if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+	if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 		// The exact base for symbolizing emitted code: module offset 0 is at
 		// this virtual address. The ELF entry points at the start stub before
 		// the text, so the entry address is not the text base.

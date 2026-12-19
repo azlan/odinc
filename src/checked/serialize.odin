@@ -559,7 +559,7 @@ proc_import :: proc(r: ^persist.Reader, p: ^Procedure, ast_proc: ^ast.Proc, file
 }
 
 // serialize_debug makes a refused procedure import explain itself. The driver
-// sets it from ODINC_SESSION_PERSIST_DEBUG; it never affects behavior.
+// sets it from ODINC_DEBUG_SESSION; it never affects behavior.
 serialize_debug: bool
 
 @(private)

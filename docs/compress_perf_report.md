@@ -31,7 +31,7 @@ emitter (no inliner, no register allocator, no auto-vectorization), see
   otherwise seeds the chacha8 generator from system entropy, so every run
   does a different amount of work).
 - Oracle: official `odin` from `/home/server/code/Odin`, same source.
-- odinc profiles are symbolized through `ODINC_SYM_MAP` (procedure
+- odinc profiles are symbolized through `ODINC_DEBUG_SYM_MAP` (procedure
   offsets) and a `.symtab` appended to the emitted ELF; text base is
   `0x400000 + align16(e_entry - 0x400000 + 33)` for dynamic executables.
 - Instruction counts: `perf stat -e instructions:u` (deterministic, unlike

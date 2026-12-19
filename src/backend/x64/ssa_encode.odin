@@ -791,10 +791,10 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 	for _ in 0 ..< fn.next_label {
 		append(&s.labels, -1)
 	}
-	// ODINC_SSA_DUMP_OFFSETS prints each MIR instruction with its code offset
+	// ODINC_DEBUG_SSA_DUMP_OFFSETS prints each MIR instruction with its code offset
 	// (relative to the module's code start): needed to map a crash or trap
 	// address back to the instruction that produced it.
-	dump_offsets := os.get_env("ODINC_SSA_DUMP_OFFSETS", context.temp_allocator) != ""
+	dump_offsets := os.get_env("ODINC_DEBUG_SSA_DUMP_OFFSETS", context.temp_allocator) != ""
 	for &inst, i in fn.insts {
 		if dump_offsets {
 			fmt.eprintfln("off %d @%d %v", i, len(m.e.code), inst.op)

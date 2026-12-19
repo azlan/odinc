@@ -18702,7 +18702,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
 
-	if os.get_env("ODINC_FRAME_DEBUG", context.temp_allocator) != "" {
+	if os.get_env("ODINC_DEBUG_FRAME", context.temp_allocator) != "" {
 		fmt.eprintfln("frame: %s total=%d", pd.name, pb.frame_used)
 	}
 	// Patch the prologue frame reservation now that aggregate temps are known.
@@ -20651,7 +20651,7 @@ emit_module_full :: proc(m: ^Module_Builder, offsets: []int, freestanding: bool,
 		} else {
 			emit_one_proc(m, offsets, i)
 		}
-		if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+		if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 			// Every emitted procedure, direct ones included. Offsets are
 			// module offsets: the linker prints the text's virtual address
 			// under the same environment variable.

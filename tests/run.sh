@@ -233,7 +233,7 @@ EOF5
 	cp -r "$EMIT_SEED/pkgobj" "$CACHE_TMP/emit-on/"
 	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-off" \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_off"
-	replay_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-on" ODINC_PKG_EMIT_DEBUG=1 \
+	replay_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-on" ODINC_DEBUG_PKG_EMIT=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_on" 2>&1)"
 	if ! grep -qE '[1-9][0-9]* proc\(s\) replayed' <<<"$replay_out"; then
 		echo "package emission cache: nothing replayed: $replay_out" >&2
@@ -281,7 +281,7 @@ EOF7
 	cp -r "$EMIT_SEED/pkgobj" "$CACHE_TMP/emit-cross-on/"
 	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-cross-off" \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_other.odin" -o "$CACHE_TMP/emit_other_off"
-	cross_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-cross-on" ODINC_PKG_EMIT_DEBUG=1 \
+	cross_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-cross-on" ODINC_DEBUG_PKG_EMIT=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_other.odin" -o "$CACHE_TMP/emit_other_on" 2>&1)"
 	if ! grep -qE '[1-9][0-9]* proc\(s\) replayed' <<<"$cross_out"; then
 		echo "package emission cache: no cross-program replay: $cross_out" >&2
@@ -321,7 +321,7 @@ EOF9
 	cp -r "$SPEC_SEED/pkgobj" "$CACHE_TMP/spec-on/"
 	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/spec-off" ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/spec_main.odin" -o "$CACHE_TMP/spec_off"
-	spec_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/spec-on" ODINC_PKG_EMIT_DEBUG=1 ODINC_CACHE=all,-emit_replay ODINC_NO_INCREMENTAL=1 \
+	spec_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/spec-on" ODINC_DEBUG_PKG_EMIT=1 ODINC_CACHE=all,-emit_replay ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/spec_main.odin" -o "$CACHE_TMP/spec_on" 2>&1)"
 	# Specialization replay is best effort: the closure proof refuses a
 	# record whose machine code has a call it cannot re-base, so a
@@ -376,7 +376,7 @@ EOF11
 	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_CACHE=all,-build_iface,-emit_replay ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_seed_bin"
 	sed -i 's/return mappkg.lookup(3)$/return mappkg.lookup(3) + 1/' "$CACHE_TMP/map_main.odin"
-	map_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_CACHE=all,-build_iface,-emit_replay ODINC_PKG_EMIT_DEBUG=1 ODINC_NO_INCREMENTAL=1 \
+	map_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_CACHE=all,-build_iface,-emit_replay ODINC_DEBUG_PKG_EMIT=1 ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_bin" 2>&1)"
 	if grep -qE 'replayed "__pkg[0-9]+\$lookup"' <<<"$map_out"; then
 		echo "package emission cache: replayed a procedure with in-range helper code: $map_out" >&2

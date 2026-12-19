@@ -96,7 +96,7 @@ the current tree the wall ratio is 5.5x and the instruction ratio 5.4x.
 ### Where the instructions go (odinc direct, top self cost)
 
 `perf record -e instructions:u -F 999 -g` over a full run, 252,295 samples
-(99.99% mapped to procedures) through the emit map (`ODINC_SYM_MAP` offsets, text
+(99.99% mapped to procedures) through the emit map (`ODINC_DEBUG_SYM_MAP` offsets, text
 base from prologue consensus; no symbol table is linked into odinc output).
 
 | # | odinc direct | share | SSA-emittable? | static size direct -> SSA |
@@ -209,7 +209,7 @@ test_noise_read_message_error_allocator, test_ecdh, test_ecdh_scalar_basemult,
 test_edwards25519_sqrt_ratio_m1, test_ristretto255, test_ecdsa, test_ed25519,
 test_poly1305, test_supported_protocols (54% of the suite's time), test_mldsa,
 test_p384_sc_inv, test_p256_sc_inv. The first crash is in
-`__pkg55$interleave_in` (AES bitslice), and `ODINC_SSA_SKIP=interleave_in`
+`__pkg55$interleave_in` (AES bitslice), and `ODINC_DEBUG_SSA_SKIP=interleave_in`
 still crashes. So there is no SSA-vs-direct delta to report for the suite;
 the measured portion before the first crash is 4.6 G instructions in 2 s.
 
@@ -486,7 +486,7 @@ Measurement only - no compiler change came out of this round. Artifacts
   these runs).
 - Profiles are `perf record -e instructions:u -c 10000000` (fixed period, no
   lost samples, so total = samples x 10M), symbolized through
-  `ODINC_SYM_MAP` with the text base recovered by prologue consensus
+  `ODINC_DEBUG_SYM_MAP` with the text base recovered by prologue consensus
   (`0x400620`).
 
 ### Measurements (full merged suite, 284 tests)
@@ -700,7 +700,7 @@ covered by an `src/ir` corpus case where the bug is in the IR lowering.
    multi-result procedure filled only the hidden result buffer, so
    `defer pw.err = err` read the old value (`ppmd_writer_lifecycle`).
 
-Corpus: `src/ir` 32/32 with `ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1`, including
+Corpus: `src/ir` 32/32 with `ODINC_DEBUG_SSA_VERIFY=1 ODINC_DEBUG_IR_VERIFY=1`, including
 new cases `enum_array_index`, `multi_assign_swap_mem`,
 `or_return_multi_union_err` and `defer_reads_named_result`.
 

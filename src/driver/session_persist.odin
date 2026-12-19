@@ -60,7 +60,7 @@ session_persist_enabled :: proc() -> bool {
 
 @(private)
 session_persist_debug :: proc() -> bool {
-	v, ok := os.lookup_env("ODINC_SESSION_PERSIST_DEBUG", context.allocator)
+	v, ok := os.lookup_env("ODINC_DEBUG_SESSION", context.allocator)
 	return ok && v != "" && v != "0"
 }
 

@@ -1438,7 +1438,7 @@ main :: proc() -> int {
 }
 
 // The strict IR verifier is the lowering contract: each of these programs
-// used to lower to IR it rejects, which under ODINC_IR_VERIFY=1 silently
+// used to lower to IR it rejects, which under ODINC_DEBUG_IR_VERIFY=1 silently
 // demoted the procedure to the direct emitter (and would have emitted
 // ill-typed IR with verification off). They must lower and verify cleanly.
 @(test)

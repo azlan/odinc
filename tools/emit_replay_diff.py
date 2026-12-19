@@ -8,7 +8,7 @@
 #   e2  pruned build after a comment-only edit (the entry must replay,
 #       or the build retries from source)
 #   b2  plain build of the same source, fresh cache (reference)
-# Compares the procedure sets (ODINC_SYM_MAP) and run behavior of e2 vs b2.
+# Compares the procedure sets (ODINC_DEBUG_SYM_MAP) and run behavior of e2 vs b2.
 # Kept as a regression for the strict-replay invariant: sys/posix used to
 # SIGILL (missing div_u32/div_u64) when the reach pass was seeded from
 # records without proving the closure.
@@ -20,7 +20,7 @@
 #        the interface entry may prune, and emission may replay or retry)
 #   b2 : plain build of the same source with a fresh cache (reference)
 # Compared: run exit status and stdout of e2 vs b2, and the procedure name sets
-# from ODINC_SYM_MAP (the pruned program may order them differently).
+# from ODINC_DEBUG_SYM_MAP (the pruned program may order them differently).
 # Also recorded: interface hits and whether emission retried.
 import os, re, shutil, struct, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -91,7 +91,7 @@ def run(cmd, env, timeout):
 
 def build(merged: Path, out: Path, cache: Path, prune: bool, sym: Path, timeout):
     env = dict(os.environ, ODIN_ROOT=str(ODIN_ROOT), ODINC_CACHE_DIR=str(cache),
-               ODINC_NO_INCREMENTAL='1', ODINC_SYM_MAP=str(sym))
+               ODINC_NO_INCREMENTAL='1', ODINC_DEBUG_SYM_MAP=str(sym))
     if prune:
         env['ODINC_CACHE'] = 'all'
     else:

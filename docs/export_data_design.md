@@ -695,7 +695,7 @@ with any generic template is conservatively excluded.
 - `tools/export_diff` differential: OK for `core:encoding/hex` (538 types, 2
   procs, 2 globals, 2 consts) and `core:fmt` (1732 types, 80 procs, 5 globals,
   8 consts) - unchanged by this slice.
-- Checked-program dump (`ODINC_DUMP_PROGRAM`) comparison on bst: pruning vs
+- Checked-program dump (`ODINC_DEBUG_DUMP_PROGRAM`) comparison on bst: pruning vs
   no pruning is byte-identical (2803 canonical type/proc/global lines each).
 - Retry: deleting a pruned package's blob, or editing main to call a
   previously unreachable procedure of an unchanged package, re-runs the check
@@ -844,7 +844,7 @@ resolves both calls from stored specializations and does not retry).
   specialization of `core:fmt` (6) is validated against the reference check
   (key exists, signature equal up to ID relocation), and coverage is asserted
   in the other direction (every reference specialization is stored).
-- Checked-program dump on bst (`ODINC_DUMP_PROGRAM`, store on, pruning vs no
+- Checked-program dump on bst (`ODINC_DEBUG_DUMP_PROGRAM`, store on, pruning vs no
   pruning): 637 proc lines and 223 global lines identical; 1957 vs 1952 type
   lines - the 5 differences are anonymous enums created only while checking
   bodies of a pruned package in the AST run (they are not referenced by any
@@ -958,7 +958,7 @@ smaller than the parse/discovery/sema work the pruned packages save.
 
 ### 17.6 Dump differential
 
-`ODINC_DUMP_PROGRAM` with pruning vs no pruning, bst, warm cache: 223 global
+`ODINC_DEBUG_DUMP_PROGRAM` with pruning vs no pruning, bst, warm cache: 223 global
 lines identical; 2638 labels present in both dumps agree exactly (three
 anonymous-enum keys differ only in how many duplicate entries the table
 holds); the rest is presence only: 49 procs exist only in the pruned run
@@ -1195,7 +1195,7 @@ separate cache directories, each warmed twice:
 - interface: `ODINC_CACHE` unset (the shipped default).
 
 Compared: exit code, stdout, stderr (timings stripped) and the
-`ODINC_DUMP_PROGRAM` dump (types by canonical key, signature locals, procs,
+`ODINC_DEBUG_DUMP_PROGRAM` dump (types by canonical key, signature locals, procs,
 globals). Generated anonymous-type names are normalized before comparison
 because two identical baseline runs differ in them.
 

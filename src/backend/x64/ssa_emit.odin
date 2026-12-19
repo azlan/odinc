@@ -69,8 +69,8 @@ ssa_state_init :: proc(m: ^Module_Builder) {
 	m.ssa.proc_state = make([]SSA_Proc_State, len(m.program.procs))
 	m.ssa.optimized = make([]bool, len(m.program.procs))
 	m.ssa.pass_failed = make([]bool, len(m.program.procs))
-	m.ssa.verify_ir = os.get_env("ODINC_IR_VERIFY", context.temp_allocator) != ""
-	m.ssa.verify_alloc = os.get_env("ODINC_SSA_VERIFY", context.temp_allocator) != ""
+	m.ssa.verify_ir = os.get_env("ODINC_DEBUG_IR_VERIFY", context.temp_allocator) != ""
+	m.ssa.verify_alloc = os.get_env("ODINC_DEBUG_SSA_VERIFY", context.temp_allocator) != ""
 	m.ssa.ready = true
 }
 
@@ -87,11 +87,11 @@ ssa_state_destroy :: proc(m: ^Module_Builder) {
 }
 
 // ssa_dump_proc reports whether procedure `name`'s MIR should be dumped:
-// ODINC_SSA_DUMP_PROC narrows ODINC_SSA_DUMP / ODINC_SSA_DUMP_ALLOC to
+// ODINC_DEBUG_SSA_DUMP_PROC narrows ODINC_DEBUG_SSA_DUMP / ODINC_DEBUG_SSA_DUMP_ALLOC to
 // matching names (a debugging aid for one procedure at a time).
 @(private)
 ssa_dump_proc :: proc(name: string) -> bool {
-	filter := os.get_env("ODINC_SSA_DUMP_PROC", context.temp_allocator)
+	filter := os.get_env("ODINC_DEBUG_SSA_DUMP_PROC", context.temp_allocator)
 	return filter == "" || contains_substring(name, filter)
 }
 
@@ -154,19 +154,19 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		delete(calls)
 	}
 	for i in 0 ..< n {
-		if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+		if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 			fmt.eprintfln("ssa plan: %s", m.program.procs[i].name)
 		}
 		fn, lowered, lower_reason := ssa_function(m, i)
 		if !lowered {
-			if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+			if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 				fmt.eprintfln("ssa lower failed: %s (%s)", m.program.procs[i].name, lower_reason)
 			}
 			continue
 		}
 		mir: M_Function
 		sel_ok, sel_reason := select_function(m, fn, &mir)
-		if !sel_ok && os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+		if !sel_ok && os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 			fmt.eprintfln("ssa select failed: %s (%s)", m.program.procs[i].name, sel_reason)
 		}
 		if sel_ok {
@@ -176,7 +176,7 @@ ssa_plan :: proc(m: ^Module_Builder) {
 		}
 		m_function_destroy(&mir)
 	}
-	if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+	if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 		// Call graph dump (names only), for building call-closed ONLY sets.
 		for i in 0 ..< n {
 			if len(calls[i]) == 0 {
@@ -191,11 +191,11 @@ ssa_plan :: proc(m: ^Module_Builder) {
 			fmt.eprintln()
 		}
 	}
-	// ODINC_SSA_ONLY / ODINC_SSA_SKIP (comma-separated name substrings) narrow
+	// ODINC_DEBUG_SSA_ONLY / ODINC_DEBUG_SSA_SKIP (comma-separated name substrings) narrow
 	// the plan for bisecting a miscompile: the fixpoint below demotes every
 	// caller of a removed procedure, so the emitted set stays sound.
-	only := os.get_env("ODINC_SSA_ONLY", context.temp_allocator)
-	skip := os.get_env("ODINC_SSA_SKIP", context.temp_allocator)
+	only := os.get_env("ODINC_DEBUG_SSA_ONLY", context.temp_allocator)
+	skip := os.get_env("ODINC_DEBUG_SSA_SKIP", context.temp_allocator)
 	if only != "" || skip != "" {
 		for i in 0 ..< n {
 			name := m.program.procs[i].name
@@ -229,7 +229,7 @@ ssa_plan :: proc(m: ^Module_Builder) {
 				// procedure demotes. The linear-scan bugs the wider set
 				// exposed are fixed (docs/ssa_backend_status.md M8.52).
 				if m.program.procs[c].has_context && !m.program.procs[i].has_context {
-					if os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != "" {
+					if os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != "" {
 						fmt.eprintfln("ssa plan: demote %s (callee %s needs a context)", m.program.procs[i].name, m.program.procs[c].name)
 					}
 					states[i] = .No
@@ -306,7 +306,7 @@ aggregate_has_sseup :: proc(tt: ^types.Table, id: types.ID) -> bool {
 @(private)
 emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bool {
 	ssa_plan(m)
-	debug := os.get_env("ODINC_SSA_DEBUG", context.temp_allocator) != ""
+	debug := os.get_env("ODINC_DEBUG_SSA", context.temp_allocator) != ""
 	if index < 0 || index >= len(m.ssa.proc_state) || m.ssa.proc_state[index] != .Ok {
 		m.ssa.fell_back += 1
 		if debug {
@@ -385,7 +385,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	}
 	assert(layout.uses_multi_out == has_multi, "ssa: hidden result pointer mismatch")
 
-	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
+	if env := os.get_env("ODINC_DEBUG_SSA_DUMP", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
 		m_function_dump(&mir, fmt.aprintf("pre-alloc %s", pd.name, allocator = context.temp_allocator))
 	}
 	if m.ssa.verify_alloc {
@@ -395,7 +395,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 	}
 	alloc := allocate_mir(&mir, mir.outgoing, m.ssa_regalloc, m.ssa.verify_alloc, pd.name)
 	defer m_alloc_destroy(&alloc)
-	if env := os.get_env("ODINC_SSA_DUMP_ALLOC", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
+	if env := os.get_env("ODINC_DEBUG_SSA_DUMP_ALLOC", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
 		m_function_dump(&mir, fmt.aprintf("post-alloc %s", pd.name, allocator = context.temp_allocator))
 	}
 	m.ssa.vregs += alloc.vregs
@@ -514,7 +514,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 		emit_param_moves_linear(m, &mir, &alloc, layout, pd, tt)
 	}
 
-	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
+	if env := os.get_env("ODINC_DEBUG_SSA_DUMP", context.temp_allocator); env != "" && ssa_dump_proc(pd.name) {
 		m_function_dump(&mir, fmt.aprintf("post-alloc %s", pd.name, allocator = context.temp_allocator))
 	}
 

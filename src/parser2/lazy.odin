@@ -26,7 +26,7 @@ import "core:os"
 import "core:strings"
 import "core:time"
 
-// lazy_fetch_count counts materializations (ODINC_LAZY_DEBUG reporting).
+// lazy_fetch_count counts materializations (ODINC_DEBUG_LAZY reporting).
 lazy_fetch_count: int
 
 // Lazy_Lower is the lowering state at the point a procedure body would have
@@ -256,7 +256,7 @@ lazy_file_init :: proc(p2: ^File, tokens: []Token, src: source.File) -> ^Lazy_Fi
 	lf.tokens = tokens
 	lf.src = src
 	lf.debug = false
-	if v, ok := os.lookup_env("ODINC_LAZY_DEBUG", context.allocator); ok && v != "" {
+	if v, ok := os.lookup_env("ODINC_DEBUG_LAZY", context.allocator); ok && v != "" {
 		lf.debug = true
 		fmt.eprintfln("lazy: %s: deferred %d of %d procedure bodies", src.path, len(p2.lazy_bodies), p2.proc_bodies)
 	}

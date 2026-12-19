@@ -123,7 +123,7 @@ Ra_Read_Prov :: struct {
 }
 
 // Ra_Prov is the rewrite's provenance trace for the post-rewrite verifier.
-// Debug only: ra_rewrite fills it when ODINC_SSA_VERIFY asks for it, and it is
+// Debug only: ra_rewrite fills it when ODINC_DEBUG_SSA_VERIFY asks for it, and it is
 // empty otherwise.
 Ra_Prov :: struct {
 	recorded: bool,
@@ -138,7 +138,7 @@ M_Alloc :: struct {
 	locs:       []M_Loc, // per vreg: the location of its first segment
 	frame_size: int,
 	// Debug only: spill-store provenance recorded by ra_rewrite for the
-	// post-rewrite verifier (ODINC_SSA_VERIFY).
+	// post-rewrite verifier (ODINC_DEBUG_SSA_VERIFY).
 	prov:       Ra_Prov,
 	// .Linear: the segment chain of every vreg after splitting (the machine
 	// verifier and the rewrite consume it). segs is ordered by creation;
@@ -1063,7 +1063,7 @@ allocate_mir :: proc(fn: ^M_Function, outgoing: int, mode: Regalloc_Mode = .Line
 }
 
 // ra_verify_or_panic runs the machine-level verifier and aborts on failure.
-// Debug only: tests and ODINC_SSA_VERIFY=1 reach it.
+// Debug only: tests and ODINC_DEBUG_SSA_VERIFY=1 reach it.
 @(private)
 ra_verify_or_panic :: proc(fn: ^M_Function, alloc: ^M_Alloc) {
 	errs := verify_allocation(fn, alloc)
@@ -1510,10 +1510,10 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 		ra_heap_push(&heap, segs[:], si)
 	}
 
-	// Benchmarking aid: ODINC_SSA_NOSPLIT disables interval splitting so the
+	// Benchmarking aid: ODINC_DEBUG_SSA_NOSPLIT disables interval splitting so the
 	// whole-segment eviction path can be measured against it. Correctness
 	// never depends on it.
-	allow_split := os.get_env("ODINC_SSA_NOSPLIT", context.temp_allocator) == ""
+	allow_split := os.get_env("ODINC_DEBUG_SSA_NOSPLIT", context.temp_allocator) == ""
 	active := make([dynamic]int) // segment indices, sorted by end
 	defer delete(active)
 	gp_used := [16]bool{}
@@ -1676,13 +1676,13 @@ ra_allocate_linear :: proc(fn: ^M_Function, outgoing: int, verify := false, name
 	if verify {
 		ra_verify_or_panic(fn, &alloc)
 	}
-	if env := os.get_env("ODINC_SSA_DUMP", context.temp_allocator); env != "" {
+	if env := os.get_env("ODINC_DEBUG_SSA_DUMP", context.temp_allocator); env != "" {
 		for s, i in segs {
 			fmt.eprintf("seg %d v%d [%d,%d) state=%v reg=%d reg2=%d slot=%d\n", i, s.vreg, s.start, s.end, s.state, s.loc.reg, s.loc.reg2, s.loc.slot)
 		}
 	}
-	if os.get_env("ODINC_SSA_DUMP_SEGS", context.temp_allocator) != "" {
-		filter := os.get_env("ODINC_SSA_DUMP_PROC", context.temp_allocator)
+	if os.get_env("ODINC_DEBUG_SSA_DUMP_SEGS", context.temp_allocator) != "" {
+		filter := os.get_env("ODINC_DEBUG_SSA_DUMP_PROC", context.temp_allocator)
 		if filter == "" || contains_substring(name, filter) {
 			// Per MIR position: the covering segment of every vreg operand
 			// (state and location), the join point with the all-spilled dump.
@@ -2210,7 +2210,7 @@ ra_find_move :: proc(resolved: []M_Move, op: M_Operand, by_dst: bool) -> int {
 // still has to read. Rematerializations run after the moves that read their
 // destination.
 //
-// When prov is non-nil (debug builds with ODINC_SSA_VERIFY) it also records
+// When prov is non-nil (debug builds with ODINC_DEBUG_SSA_VERIFY) it also records
 // the provenance of every slot store and slot reload it emits, so the
 // post-rewrite verifier can check which value each slot word received.
 @(private)
@@ -2328,7 +2328,7 @@ ra_slot_owner_seg :: proc(alloc: ^M_Alloc, v: int, slot: i32) -> int {
 // position, inserts the moves between segments, and expands parallel-move
 // groups into ordered sequential moves.
 //
-// With record_prov (the ODINC_SSA_VERIFY path) it also records the provenance
+// With record_prov (the ODINC_DEBUG_SSA_VERIFY path) it also records the provenance
 // of every spill-slot store and read into alloc.prov for the post-rewrite
 // verifier: which value each slot word received, from which register, and in
 // which block the allocator meant to execute the store. Recording is

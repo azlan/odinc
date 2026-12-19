@@ -501,7 +501,7 @@ coverage plus object-level interop.
   to `-backend:ssa` in `cmd/odinc/main.odin`. `-backend:direct` stays the
   default; `-backend:ssa` is unchanged.
 - `-emit-llvm` (diagnostic): write the `.ll` text next to the output (or print
-  with `-emit-llvm:-`), analogous to the IR dump (`ODINC_IR_DUMP`). This works
+  with `-emit-llvm:-`), analogous to the IR dump (`ODINC_DEBUG_IR_DUMP`). This works
   without any LLVM toolchain installed.
 - `ODINC_LLVM_CC` selects the clang binary (default `clang`), `ODINC_LLVM_OPT`
   the optimization level (default `-O2`), and `-keep-ll` keeps the generated

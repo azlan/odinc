@@ -191,9 +191,9 @@ Pkg_Emit_Cache :: struct {
 	// kept instead of being rewritten).
 	pkg_replayed: []bool,
 	// Procedures replayed that are generic specializations (identified by
-	// their instantiation key). Reported by ODINC_PKG_EMIT_DEBUG.
+	// their instantiation key). Reported by ODINC_DEBUG_PKG_EMIT.
 	spec_replayed: int,
-	// ODINC_PKG_EMIT_DEBUG: print why a replay was refused.
+	// ODINC_DEBUG_PKG_EMIT: print why a replay was refused.
 	debug: bool,
 	// Text offsets of the module being saved (borrowed for the save call):
 	// lets the writer describe a call target by the procedure it points at.
@@ -255,7 +255,7 @@ pkg_emit_cache_prepare :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, fr
 	}
 	c.freestanding = freestanding
 	c.backend = backend
-	if v, ok := os.lookup_env("ODINC_PKG_EMIT_DEBUG", context.allocator); ok && v != "" && v != "0" {
+	if v, ok := os.lookup_env("ODINC_DEBUG_PKG_EMIT", context.allocator); ok && v != "" && v != "0" {
 		c.debug = true
 		pkg_debug_enabled = true
 	}
