@@ -47,6 +47,7 @@ import types "../../types"
 import elf "../../object/elf"
 import "core:fmt"
 import "core:os"
+import "core:strings"
 
 // Pkg_Key is a per-package content key. The driver derives it from the same
 // interface key the check cache uses.
@@ -59,7 +60,7 @@ Pkg_Key :: struct {
 PKG_EMIT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'P', 'K', '1'}
 
 @(private)
-PKG_EMIT_VERSION :: u16(5)
+PKG_EMIT_VERSION :: u16(6)
 
 // magic(8) + version(2) + flags(2) + key(16) + tls_fp(8) + record count(4)
 @(private)
@@ -175,6 +176,10 @@ Pkg_Emit_Cache :: struct {
 	// Cache directory and one key per loaded package (index 0 = main).
 	dir:          string,
 	keys:         []Pkg_Key,
+	// Resolved package path per flattened package index. Stored identities
+	// name packages by path instead of the program-local "__pkgN$", so an
+	// entry stays valid when the same package gets a different index.
+	package_paths: []string,
 	entries:      []^Pkg_Emit_Entry,
 	loaded:       []bool,
 	ready:        bool,
@@ -453,6 +458,264 @@ pw_bytes :: proc(w: ^Pkg_Writer, s: []u8) {
 }
 
 // ---------------------------------------------------------------------------
+// Program-independent identity
+// ---------------------------------------------------------------------------
+
+// A package reference inside a stored identity is written as
+// PKG_ID_OPEN <resolved package path> PKG_ID_CLOSE instead of the
+// program-local "__pkgN$" prefix, and turned back into the current program's
+// prefix only where a real program name is needed (symbols, reachability
+// seeds). The separators are control characters, which neither an Odin
+// identifier nor a package path contains.
+@(private)
+PKG_ID_OPEN :: u8(1)
+@(private)
+PKG_ID_CLOSE :: u8(2)
+
+// pkg_canon_name rewrites every "__pkg<N>$" token of s to a path token. A
+// token whose index has no known path is kept verbatim: it can then only
+// match a program that assigns the same flattened index, never a wrong
+// package.
+@(private)
+pkg_canon_name :: proc(c: ^Pkg_Emit_Cache, s: string) -> string {
+	if !strings.contains(s, "__pkg") {
+		return strings.clone(s)
+	}
+	b := strings.builder_make()
+	i := 0
+	for i < len(s) {
+		if s[i] == '_' && i + 5 <= len(s) && s[i:i + 5] == "__pkg" {
+			j := i + 5
+			n := 0
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				n = n * 10 + int(s[j] - '0')
+				j += 1
+			}
+			if j > i + 5 && j < len(s) && s[j] == '$' && n < len(c.package_paths) && c.package_paths[n] != "" {
+				strings.write_byte(&b, PKG_ID_OPEN)
+				strings.write_string(&b, c.package_paths[n])
+				strings.write_byte(&b, PKG_ID_CLOSE)
+				i = j + 1
+				continue
+			}
+		}
+		strings.write_byte(&b, s[i])
+		i += 1
+	}
+	return strings.to_string(b)
+}
+
+// pkg_materialize_name turns a stored identity back into the current
+// program's names. ok is false when it names a package this program does not
+// load: the caller must then treat the record as a miss, never emit it.
+@(private)
+pkg_materialize_name :: proc(c: ^Pkg_Emit_Cache, s: string) -> (string, bool) {
+	has := false
+	for i in 0 ..< len(s) {
+		if s[i] == PKG_ID_OPEN {
+			has = true
+			break
+		}
+	}
+	if !has {
+		return strings.clone(s), true
+	}
+	b := strings.builder_make()
+	i := 0
+	for i < len(s) {
+		if s[i] == PKG_ID_OPEN {
+			k := i + 1
+			for k < len(s) && s[k] != PKG_ID_CLOSE {
+				k += 1
+			}
+			if k >= len(s) {
+				return "", false
+			}
+			path := s[i + 1:k]
+			idx := -1
+			for p, n in c.package_paths {
+				if p == path {
+					idx = n
+					break
+				}
+			}
+			if idx < 0 {
+				return "", false
+			}
+			fmt.sbprintf(&b, "__pkg%d$", idx)
+			i = k + 1
+			continue
+		}
+		strings.write_byte(&b, s[i])
+		i += 1
+	}
+	return strings.to_string(b), true
+}
+
+// pkg_scan_len_field reads "<digits>:<payload>" at pos and returns the payload
+// range; the byte after it is not consumed.
+@(private)
+pkg_scan_len_field :: proc(s: string, pos: int) -> (start, n, next: int, ok: bool) {
+	j := pos
+	v := 0
+	for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+		v = v * 10 + int(s[j] - '0')
+		j += 1
+	}
+	if j == pos || j >= len(s) || s[j] != ':' {
+		return 0, 0, 0, false
+	}
+	start = j + 1
+	if start + v > len(s) {
+		return 0, 0, 0, false
+	}
+	return start, v, start + v, true
+}
+
+// pkg_canon_count_field copies a "<marker><count>|" field verbatim and returns
+// its count; ok is false when the field is not there.
+@(private)
+pkg_canon_count_field :: proc(b: ^strings.Builder, key: string, pos: int, marker: u8) -> (count, next: int, ok: bool) {
+	if pos >= len(key) || key[pos] != marker {
+		return 0, pos, false
+	}
+	j := pos + 1
+	for j < len(key) && key[j] >= '0' && key[j] <= '9' {
+		count = count * 10 + int(key[j] - '0')
+		j += 1
+	}
+	if j >= len(key) || key[j] != '|' || count > len(key) {
+		return 0, pos, false
+	}
+	strings.write_string(b, key[pos:j + 1])
+	return count, j + 1, true
+}
+
+// pkg_canon_inst_key re-encodes an instantiation key with path-based package
+// tokens. Its fields are length-prefixed, so every prefix is recomputed from
+// the canonical payload; a key that does not parse is returned unchanged
+// (it then simply never matches another program).
+@(private)
+pkg_canon_inst_key :: proc(c: ^Pkg_Emit_Cache, key: string) -> string {
+	if !strings.has_prefix(key, "i1|") || !strings.contains(key, "__pkg") {
+		return strings.clone(key)
+	}
+	b := strings.builder_make()
+	pos := 3
+	ok := true
+	strings.write_string(&b, "i1|")
+	// s<len>:<template>|
+	if pos < len(key) && key[pos] == 's' {
+		st, n, nx, lok := pkg_scan_len_field(key, pos + 1)
+		if lok && nx < len(key) && key[nx] == '|' {
+			cv := pkg_canon_name(c, key[st:st + n])
+			fmt.sbprintf(&b, "s%d:%s|", len(cv), cv)
+			pos = nx + 1
+		} else {
+			ok = false
+		}
+	} else {
+		ok = false
+	}
+	// o<ordinal>|
+	if ok {
+		j := pos
+		if j < len(key) && key[j] == 'o' {
+			j += 1
+			for j < len(key) && key[j] != '|' {
+				j += 1
+			}
+		}
+		if j < len(key) && key[j] == '|' {
+			strings.write_string(&b, key[pos:j + 1])
+			pos = j + 1
+		} else {
+			ok = false
+		}
+	}
+	// b<count>| then count bounds: "x|" or "t<len>:<type key>|".
+	count := 0
+	if ok {
+		count, pos, ok = pkg_canon_count_field(&b, key, pos, 'b')
+	}
+	for _ in 0 ..< count {
+		if !ok {
+			break
+		}
+		if pos + 1 < len(key) && key[pos] == 'x' && key[pos + 1] == '|' {
+			strings.write_string(&b, "x|")
+			pos += 2
+		} else if pos < len(key) && key[pos] == 't' {
+			st, n, nx, lok := pkg_scan_len_field(key, pos + 1)
+			if lok && nx < len(key) && key[nx] == '|' {
+				cv := pkg_canon_name(c, key[st:st + n])
+				fmt.sbprintf(&b, "t%d:%s|", len(cv), cv)
+				pos = nx + 1
+			} else {
+				ok = false
+			}
+		} else {
+			ok = false
+		}
+	}
+	// n<count>| then "<len>:<name>=<i64>|" entries, copied verbatim.
+	count = 0
+	if ok {
+		count, pos, ok = pkg_canon_count_field(&b, key, pos, 'n')
+	}
+	for _ in 0 ..< count {
+		if !ok {
+			break
+		}
+		_, _, nx, lok := pkg_scan_len_field(key, pos)
+		j := nx
+		if !lok || j >= len(key) || key[j] != '=' {
+			ok = false
+			break
+		}
+		j += 1
+		if j < len(key) && key[j] == '-' {
+			j += 1
+		}
+		for j < len(key) && key[j] >= '0' && key[j] <= '9' {
+			j += 1
+		}
+		if j >= len(key) || key[j] != '|' {
+			ok = false
+			break
+		}
+		strings.write_string(&b, key[pos:j + 1])
+		pos = j + 1
+	}
+	// z<count>| then "<len>:<name>=<len>:<value>|" entries, copied verbatim.
+	count = 0
+	if ok {
+		count, pos, ok = pkg_canon_count_field(&b, key, pos, 'z')
+	}
+	for _ in 0 ..< count {
+		if !ok {
+			break
+		}
+		_, _, nx, lok := pkg_scan_len_field(key, pos)
+		if !lok || nx >= len(key) || key[nx] != '=' {
+			ok = false
+			break
+		}
+		_, _, vnx, vok := pkg_scan_len_field(key, nx + 1)
+		if !vok || vnx >= len(key) || key[vnx] != '|' {
+			ok = false
+			break
+		}
+		strings.write_string(&b, key[pos:vnx + 1])
+		pos = vnx + 1
+	}
+	if !ok || pos != len(key) {
+		return strings.clone(key)
+	}
+	return strings.to_string(b)
+}
+
+// ---------------------------------------------------------------------------
 // Load / save
 // ---------------------------------------------------------------------------
 
@@ -719,7 +982,7 @@ pkg_reloc_class :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, rel_index: int)
 // "tls offset - aligned template size" into the instruction bytes with no
 // relocation, so a replayed procedure is only valid when this matches.
 @(private)
-pkg_tls_fp :: proc(m: ^Module_Builder) -> u64 {
+pkg_tls_fp :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder) -> u64 {
 	h: u64 = 0xcbf29ce484222325
 	mix :: proc(h: ^u64, v: u64) {
 		h^ = (h^ ~ v) * 0x100000001b3
@@ -730,8 +993,9 @@ pkg_tls_fp :: proc(m: ^Module_Builder) -> u64 {
 			continue
 		}
 		e: u64 = 0xcbf29ce484222325
-		for j in 0 ..< len(m.program.globals[i].name) {
-			e = (e ~ u64(m.program.globals[i].name[j])) * 0x100000001b3
+		name := pkg_canon_name(c, m.program.globals[i].name)
+		for j in 0 ..< len(name) {
+			e = (e ~ u64(name[j])) * 0x100000001b3
 		}
 		e = (e ~ u64(off)) * 0x100000001b3
 		acc = acc ~ e
@@ -795,7 +1059,7 @@ pkg_reject :: proc(name, why: string) -> bool {
 // that way (target is not a procedure start, e.g. foreign or indirect code):
 // the procedure must then not be stored.
 @(private)
-pkg_proc_extra_calls :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, offsets: []int) -> (extra: []Pkg_Call, ok: bool) {
+pkg_proc_extra_calls :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, rr: Proc_Emit_Range, offsets: []int) -> (extra: []Pkg_Call, ok: bool) {
 	covered := make(map[int]bool, 8)
 	defer delete(covered)
 	for f in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
@@ -857,7 +1121,7 @@ pkg_proc_extra_calls :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, offsets: [
 			if owner < 0 {
 				return nil, false
 			}
-			identity, is_inst := pkg_record_identity(m, owner)
+			identity, is_inst := pkg_record_identity(c, m, owner)
 			if is_inst && identity == "" {
 				return nil, false
 			}
@@ -866,13 +1130,13 @@ pkg_proc_extra_calls :: proc(m: ^Module_Builder, rr: Proc_Emit_Range, offsets: [
 		}
 		pd2 := &m.program.procs[idx]
 		is_inst := pkg_proc_is_specialization(pd2.name)
-		identity := pd2.name
+		identity := pkg_canon_name(c, pd2.name)
 		if is_inst {
 			key, has := m.program.inst_keys[idx]
 			if !has || key == "" {
 				return nil, false
 			}
-			identity = key
+			identity = pkg_canon_inst_key(c, key)
 		}
 		append(&out, Pkg_Call{disp_offset = rr.start + k + 1, callee = identity, inst = is_inst})
 	}
@@ -911,7 +1175,7 @@ pkg_proc_cacheable :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int, rr: P
 	if pkg_proc_emitted_helpers(m, rr) {
 		return pkg_reject(pd.name, "emitted a shared helper inside its range")
 	}
-	if extra, calls_ok := pkg_proc_extra_calls(m, rr, c.save_offsets); !calls_ok {
+	if extra, calls_ok := pkg_proc_extra_calls(c, m, rr, c.save_offsets); !calls_ok {
 		return pkg_reject(pd.name, "call with no replayable target")
 	} else {
 		delete(extra)
@@ -996,16 +1260,20 @@ pkg_emit_collect_reach :: proc(c: ^Pkg_Emit_Cache) -> []string {
 			continue
 		}
 		for &rec in e.records {
-			for fix in rec.call_fixups {
-				if !fix.inst && !seen[fix.callee] {
-					seen[fix.callee] = true
-					append(&out, fix.callee)
-				}
-			}
-			for fix in rec.proc_value_fixups {
-				if !fix.inst && !seen[fix.callee] {
-					seen[fix.callee] = true
-					append(&out, fix.callee)
+			fix_lists := [2][]Pkg_Call{rec.call_fixups, rec.proc_value_fixups}
+			for fixes in fix_lists {
+				for fix in fixes {
+					// A specialization is reached through its template,
+					// which the interface carries; only plain names seed.
+					if fix.inst {
+						continue
+					}
+					name, ok := pkg_materialize_name(c, fix.callee)
+					if !ok || name == "" || seen[name] {
+						continue
+					}
+					seen[name] = true
+					append(&out, name)
 				}
 			}
 		}
@@ -1020,8 +1288,9 @@ pkg_lookup_proc :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, name: str
 	if !c.proc_names_ready {
 		c.proc_names = make(map[string]int, len(program.procs))
 		for &pd, i in program.procs {
-			if _, dup := c.proc_names[pd.name]; !dup {
-				c.proc_names[pd.name] = i
+			cn := pkg_canon_name(c, pd.name)
+			if _, dup := c.proc_names[cn]; !dup {
+				c.proc_names[cn] = i
 			}
 		}
 		c.proc_names_ready = true
@@ -1050,8 +1319,9 @@ pkg_lookup_inst :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, key: stri
 	if !c.inst_procs_ready {
 		c.inst_procs = make(map[string]int, len(program.inst_keys))
 		for pi, k in program.inst_keys {
-			if _, dup := c.inst_procs[k]; !dup {
-				c.inst_procs[k] = pi
+			ck := pkg_canon_inst_key(c, k)
+			if _, dup := c.inst_procs[ck]; !dup {
+				c.inst_procs[ck] = pi
 			}
 		}
 		c.inst_procs_ready = true
@@ -1078,8 +1348,9 @@ pkg_lookup_global :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, name: s
 	if !c.globals_ready {
 		c.globals_by_name = make(map[string]int, len(program.globals))
 		for &g, i in program.globals {
-			if _, dup := c.globals_by_name[g.name]; !dup {
-				c.globals_by_name[g.name] = i
+			cn := pkg_canon_name(c, g.name)
+			if _, dup := c.globals_by_name[cn]; !dup {
+				c.globals_by_name[cn] = i
 			}
 		}
 		c.globals_ready = true
@@ -1106,9 +1377,9 @@ pkg_record_of :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, i: int) -> 
 	ri: int
 	found: bool
 	if key, is_inst := program.inst_keys[i]; is_inst && pkg_proc_is_specialization(pd.name) {
-		ri, found = e.by_inst[key]
+		ri, found = e.by_inst[pkg_canon_inst_key(c, key)]
 	} else {
-		ri, found = e.by_name[pd.name]
+		ri, found = e.by_name[pkg_canon_name(c, pd.name)]
 	}
 	if !found {
 		return nil, nil
@@ -1128,7 +1399,12 @@ pkg_resolve_global :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, name: string)
 @(private)
 pkg_lookup_type :: proc(c: ^Pkg_Emit_Cache, program: ^checked.Program, key: string) -> (types.ID, bool) {
 	if !c.type_keys_ready {
-		c.type_keys = types.build_key_index(&program.types)
+		raw := types.build_key_index(&program.types)
+		c.type_keys = make(map[string]types.ID, len(raw))
+		for k, id in raw {
+			c.type_keys[pkg_canon_name(c, k)] = id
+		}
+		delete(raw)
 		c.type_keys_ready = true
 	}
 	id, ok := c.type_keys[key]
@@ -1162,9 +1438,9 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	ri: int
 	found: bool
 	if key, is_inst := m.program.inst_keys[i]; is_inst && pkg_proc_is_specialization(pd.name) {
-		ri, found = e.by_inst[key]
+		ri, found = e.by_inst[pkg_canon_inst_key(c, key)]
 	} else {
-		ri, found = e.by_name[pd.name]
+		ri, found = e.by_name[pkg_canon_name(c, pd.name)]
 	}
 	if !found {
 		if c.debug { fmt.eprintfln("pkg emit: no record for %q (entry %v, by_name %d, by_inst %d)", pd.name, e != nil, len(e.by_name), len(e.by_inst)) }
@@ -1189,8 +1465,8 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 				}
 			}
 		} else if !e.tls_ok {
-			if pkg_tls_fp(m) != e.tls_fp {
-				if c.debug { fmt.eprintfln("pkg emit: TLS layout differs for %q (now %x, stored %x)", pd.name, pkg_tls_fp(m), e.tls_fp) }
+			if pkg_tls_fp(c, m) != e.tls_fp {
+				if c.debug { fmt.eprintfln("pkg emit: TLS layout differs for %q (now %x, stored %x)", pd.name, pkg_tls_fp(c, m), e.tls_fp) }
 				return false
 			}
 			e.tls_ok = true
@@ -1324,6 +1600,11 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	reloc_base := len(m.relocations)
 	for pr in rec.relocations {
 		r2 := pr.rel
+		sym, sym_ok := pkg_materialize_name(c, pr.rel.symbol)
+		if !sym_ok {
+			return false
+		}
+		r2.symbol = sym
 		r2.offset = u64(int(pr.rel.offset) + delta)
 		switch pr.class {
 		case PKG_REL_RAW:
@@ -1410,20 +1691,20 @@ replayed_valid :: proc(c: ^Pkg_Emit_Cache) -> bool {
 // ---------------------------------------------------------------------------
 
 @(private)
-pkg_record_identity :: proc(m: ^Module_Builder, i: int) -> (identity: string, is_inst: bool) {
+pkg_record_identity :: proc(c: ^Pkg_Emit_Cache, m: ^Module_Builder, i: int) -> (identity: string, is_inst: bool) {
 	if pkg_proc_is_specialization(m.program.procs[i].name) {
-		return m.program.inst_keys[i], true
+		return pkg_canon_inst_key(c, m.program.inst_keys[i]), true
 	}
-	return m.program.procs[i].name, false
+	return pkg_canon_name(c, m.program.procs[i].name), false
 }
 
 // pkg_write_record serializes one procedure's contribution.
 @(private)
 pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder, capture: ^Emit_Capture, i: int, rr: Proc_Emit_Range) {
-	pw_string(w, m.program.procs[i].name)
+	pw_string(w, pkg_canon_name(c, m.program.procs[i].name))
 	inst := ""
 	if pkg_proc_is_specialization(m.program.procs[i].name) {
-		inst = m.program.inst_keys[i]
+		inst = pkg_canon_inst_key(c, m.program.inst_keys[i])
 	}
 	pw_string(w, inst)
 	if c.debug {
@@ -1433,14 +1714,18 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 	pw_u8(w, 1 if capture.proc_tls != nil && capture.proc_tls[i] else 0)
 	pw_bytes(w, m.e.code[rr.start:rr.end])
 
-	extra_calls, _ := pkg_proc_extra_calls(m, rr, c.save_offsets)
+	extra_calls, _ := pkg_proc_extra_calls(c, m, rr, c.save_offsets)
 	defer delete(extra_calls)
 	pw_u32(w, u32(rr.call_fixups.hi - rr.call_fixups.lo) + u32(len(extra_calls)))
 	for fix in m.call_fixups[rr.call_fixups.lo:rr.call_fixups.hi] {
 		pw_i64(w, i64(fix.disp_offset))
 		callee_inst := pkg_proc_is_specialization(m.program.procs[fix.callee].name)
 		pw_u8(w, 1 if callee_inst else 0)
-		pw_string(w, m.program.inst_keys[fix.callee] if callee_inst else m.program.procs[fix.callee].name)
+		if callee_inst {
+			pw_string(w, pkg_canon_inst_key(c, m.program.inst_keys[fix.callee]))
+		} else {
+			pw_string(w, pkg_canon_name(c, m.program.procs[fix.callee].name))
+		}
 	}
 	for fix in extra_calls {
 		pw_i64(w, i64(fix.disp_offset))
@@ -1455,7 +1740,11 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 		pw_i64(w, i64(fix.disp_offset))
 		callee_inst := pkg_proc_is_specialization(m.program.procs[fix.callee].name)
 		pw_u8(w, 1 if callee_inst else 0)
-		pw_string(w, m.program.inst_keys[fix.callee] if callee_inst else m.program.procs[fix.callee].name)
+		if callee_inst {
+			pw_string(w, pkg_canon_inst_key(c, m.program.inst_keys[fix.callee]))
+		} else {
+			pw_string(w, pkg_canon_name(c, m.program.procs[fix.callee].name))
+		}
 	}
 	pw_u32(w, u32(rr.bounds_fixups.hi - rr.bounds_fixups.lo))
 	for fix in m.bounds_fixups[rr.bounds_fixups.lo:rr.bounds_fixups.hi] {
@@ -1472,14 +1761,14 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 		pw_u8(w, class)
 		pw_i64(w, rel.addend)
 		pw_i64(w, off)
-		pw_string(w, rel.symbol)
-		pw_string(w, global)
+		pw_string(w, pkg_canon_name(c, rel.symbol))
+		pw_string(w, pkg_canon_name(c, global))
 	}
 	pw_u32(w, u32(rr.ti_fixups.hi - rr.ti_fixups.lo))
 	for fix in m.ti_fixups[rr.ti_fixups.lo:rr.ti_fixups.hi] {
 		key, _ := types.type_key_ok(&m.program.types, fix.tid)
 		pw_i64(w, i64(fix.reloc_index - rr.relocations.lo))
-		pw_string(w, key)
+		pw_string(w, pkg_canon_name(c, key))
 		delete(key)
 	}
 	pw_u32(w, u32(rr.ti_table_relocs.hi - rr.ti_table_relocs.lo))
@@ -1490,21 +1779,21 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 	for fix in m.map_info_fixups[rr.map_info_fixups.lo:rr.map_info_fixups.hi] {
 		key, _ := types.type_key_ok(&m.program.types, fix.tid)
 		pw_i64(w, i64(fix.reloc_index - rr.relocations.lo))
-		pw_string(w, key)
+		pw_string(w, pkg_canon_name(c, key))
 		delete(key)
 	}
 	pw_u32(w, u32(rr.map_cell_fixups.hi - rr.map_cell_fixups.lo))
 	for fix in m.map_cell_fixups[rr.map_cell_fixups.lo:rr.map_cell_fixups.hi] {
 		key, _ := types.type_key_ok(&m.program.types, fix.tid)
 		pw_i64(w, i64(fix.reloc_index - rr.relocations.lo))
-		pw_string(w, key)
+		pw_string(w, pkg_canon_name(c, key))
 		delete(key)
 	}
 	pw_u32(w, u32(rr.hasher_value_fixups.hi - rr.hasher_value_fixups.lo))
 	for fix in m.hasher_value_fixups[rr.hasher_value_fixups.lo:rr.hasher_value_fixups.hi] {
 		key, _ := types.type_key_ok(&m.program.types, fix.tid)
 		pw_i64(w, i64(fix.disp_offset))
-		pw_string(w, key)
+		pw_string(w, pkg_canon_name(c, key))
 		delete(key)
 	}
 	tls_span := Span{}
@@ -1514,7 +1803,7 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 	pw_u32(w, u32(tls_span.hi - tls_span.lo))
 	for ti in tls_span.lo ..< tls_span.hi {
 		gi := m.tls_used[ti]
-		pw_string(w, m.program.globals[gi].name)
+		pw_string(w, pkg_canon_name(c, m.program.globals[gi].name))
 		pw_i64(w, i64(m.tls_offsets[gi]))
 	}
 	pw_i64(w, i64(m.tls_template_size))
@@ -1541,7 +1830,7 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 		// Identity first: a record already stored for this procedure cannot
 		// change, so skip it before the (not cheap) cacheability walk, which
 		// builds canonical type keys and walks the helper offset maps.
-		identity, is_inst := pkg_record_identity(m, i)
+		identity, is_inst := pkg_record_identity(c, m, i)
 		if old != nil {
 			if is_inst {
 				if _, dup := old.by_inst[identity]; dup {
@@ -1579,7 +1868,7 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 	pw_u16(&w, 0)
 	pw_u64(&w, c.keys[index].a)
 	pw_u64(&w, c.keys[index].b)
-	pw_u64(&w, pkg_tls_fp(m))
+	pw_u64(&w, pkg_tls_fp(c, m))
 	old_count := old != nil ? len(old.records) : 0
 	pw_u32(&w, u32(old_count + added))
 	if old != nil {

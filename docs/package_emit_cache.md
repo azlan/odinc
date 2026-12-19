@@ -26,17 +26,18 @@ One blob per package, holding one self-contained record per emitted procedure:
 
 ```
 header   magic[8] "ODINXPK1"
-         u16 version = 2
+         u16 version = 6
          u16 flags
          u64 key.a, u64 key.b            // per-package content key
          u64 tls_fp                     // thread-local layout fingerprint
          u32 record_count
-record   string name                    // mangled flattened name
-         string inst_key                // portable instantiation key (specializations)
+record   string name                    // canonical identity (see S3)
+         string inst_key                // canonical instantiation key (specializations)
          i64 text_start                 // module text offset at capture
          u8 uses_tls                    // procedure computed a TLS address
          u32 text_len, text bytes
-         u32 n_call;        (i64 disp_offset, u8 is_inst, string callee)*
+         u32 n_call;        (i64 disp_offset, u8 kind, string callee,
+                             [i64 intra if kind == 2])*
          u32 n_proc_value;  (i64 disp_offset, u8 is_inst, string callee)*
          u32 n_bounds;      (i64 disp_offset)*
          u32 n_reloc;       (u64 offset, u32 kind, u8 target,
@@ -47,6 +48,8 @@ record   string name                    // mangled flattened name
          u32 n_map_info;    (i64 reloc_index_rel, string type_key)*
          u32 n_map_cell;    (i64 reloc_index_rel, string type_key)*
          u32 n_hasher;      (i64 disp_offset, string type_key)*
+         u32 n_tls;         (string global_name, i64 offset)*
+         i64 tls_template_size, i64 tls_align
          u32 rodata_len, rodata bytes
          u32 data_len, data bytes
 ```
@@ -78,6 +81,15 @@ Because entries are shared, they are not first-writer-wins: a later build
 merges its new records into the existing blob by procedure identity (old
 records are copied verbatim, the header count is updated), so one early
 program with a small reachable set cannot fix a package's coverage forever.
+
+Record identities are program-independent: every `__pkgN$` flattened prefix
+inside a stored name, instantiation key, type key or symbol is written as
+`0x01 <resolved package path> 0x02` (the separators are control characters no
+identifier or path contains). Instantiation keys are length-prefixed, so their
+prefixes are recomputed from the canonical payloads. At replay the identity is
+either compared in canonical form or turned back into the current program's
+`__pkgN$` names; a path the program does not load is a miss, never a guess.
+Entries written before format v6 are rejected by the version check.
 
 There is no shape fingerprint in the key (v1 had one). Everything a record
 embeds from the rest of the program is symbolic and resolved at replay, so a

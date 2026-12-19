@@ -1038,6 +1038,16 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			pkg_emit_keys[i] = x64.Pkg_Key{a = fp.a, b = fp.b}
 		}
 		x64.pkg_emit_cache_init(&pkg_cache, cache_dir(), pkg_emit_keys)
+		// Stored records name packages by resolved path, not by the
+		// program-local flattened index, so an entry stays valid when a
+		// package gets a different index in another program.
+		if len(loaded.packages) > 0 {
+			paths := make([]string, len(loaded.packages))
+			for lp, i in loaded.packages {
+				paths[i] = lp.path
+			}
+			pkg_cache.package_paths = paths
+		}
 		pkg_cache_ptr = &pkg_cache
 	}
 

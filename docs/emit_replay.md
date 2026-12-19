@@ -279,6 +279,16 @@ reachability closure marks them reachable (the layout is canonical,
 name-sorted), and replay checks each offset instead of an entry-wide
 fingerprint. The TLS misses are gone from the bst attempt.
 
+Stored identities are program-independent (format v6): a `__pkgN$` prefix
+inside a record name, instantiation key, type key or symbol is stored as the
+resolved package path, and instantiation-key length prefixes are recomputed
+after the rewrite. A record therefore stays valid when the same package gets a
+different flattened index in another program; at replay the identity is
+compared in canonical form, or turned back into the current names where a real
+name is needed (symbols, reach seeds). An identity naming a package the
+program does not load is a miss - the strict invariant retries, it never
+emits a stub.
+
 The *checker reachability* gap is closed: the package emission store exposes
 the plain callee names of its records and the reach pass seeds them before
 body materialization (`extra_reach`), so a procedure of a parsed package that
