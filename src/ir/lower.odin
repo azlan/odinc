@@ -3240,7 +3240,7 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	write_count := select_value(&l.b, types.INT, no_room, avail, want)
 	if is_spread {
 		off := binary(&l.b, .Mul, types.INT, len1, const_int(&l.b, types.INT, u64(elem_size)))
-		dst := add(&l.b, types.RAWPTR, data1, off)
+		dst := as_type(l, add(&l.b, types.INT, as_type(l, data1, types.INT), off), types.RAWPTR)
 		bytes := binary(&l.b, .Mul, types.INT, write_count, const_int(&l.b, types.INT, u64(elem_size)))
 		lower_copy_bytes(l, dst, spread_data, bytes)
 		if l.failed {
