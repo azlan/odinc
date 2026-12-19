@@ -12133,6 +12133,68 @@ main :: proc() -> int {
 	return foo_concrete(123, f_poly)
 }'
 
+# Regression: a record's concrete constant parameters are part of its identity
+# when matching a polymorphic record parameter, so M(1, 1, $T) does not match an
+# M(3, 3, f64) argument during overload-group scoring (issue 7708).
+build_and_run poly_record_const_identity_group 0 'package main
+
+M :: struct($R, $C: int, $T: typeid) { data: [C][R]T }
+
+m11 :: proc(m: M(1, 1, $T)) -> int { return 11 }
+m33 :: proc(m: M(3, 3, $T)) -> int { return 33 }
+m_group :: proc { m11, m33 }
+
+main :: proc() -> int {
+	a: M(1, 1, i32)
+	b: M(3, 3, f64)
+	if m_group(a) != 11 { return 1 }
+	if m_group(b) != 33 { return 2 }
+	return 0
+}'
+
+# Regression: a generic union with a constant parameter instantiates per value
+# (U(1, int) and U(2, int) are distinct types) and group members dispatch on it
+# (issue 7708).
+build_and_run generic_union_const_param 0 'package main
+
+U :: union($N: int, $T: typeid) { [N]T }
+
+u1 :: proc(u: U(1, $T)) -> int { return 1 }
+u2 :: proc(u: U(2, $T)) -> int { return 2 }
+u_group :: proc { u1, u2 }
+
+main :: proc() -> int {
+	a: U(1, int)
+	b: U(2, int)
+	if size_of(a) != 16 { return 1 }
+	if size_of(b) != 24 { return 2 }
+	if u_group(a) != 1 { return 3 }
+	if u_group(b) != 2 { return 4 }
+	return 0
+}'
+
+# Regression: a polymorphic union instantiated with a still-polymorphic record
+# operand in a signature (Maybe(Box($T))) infers the record's parameter from the
+# argument, and a nested generic instantiation works as a conversion callee
+# (issue 7817).
+build_and_run poly_union_of_poly_record 0 'package main
+
+Box :: struct($T: typeid) { value: T }
+Maybe :: union($T: typeid) { T }
+
+unwrap :: proc(m: Maybe(Box($T))) -> (T, bool) {
+	b, ok := m.?
+	return b.value, ok
+}
+
+main :: proc() -> int {
+	v, ok := unwrap(Maybe(Box(int))(Box(int){42}))
+	if !ok || v != 42 { return 1 }
+	s, s_ok := unwrap(Maybe(Box(string)){})
+	if s_ok || s != "" { return 2 }
+	return 0
+}'
+
 # Regression: untyped float constant expressions adapt to the parameter type
 # instead of forcing their default f64 type during overload resolution.
 build_and_run untyped_float_const_overload 1 'package main

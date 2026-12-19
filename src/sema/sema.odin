@@ -1985,6 +1985,91 @@ type_is_predicate :: proc(tt: ^types.Table, name: string, tid_in: types.ID) -> b
 // Resolve a generic type used as a call (Chan(int, .Both)) to its
 // instantiated type id. Third result reports whether the callee
 // named a generic type at all.
+@(private)
+// type_expr_from_expr converts an expression written in type position (an
+// argument of a generic instantiation) into the equivalent Type_Expr:
+// identifiers, implicit selectors, package-qualified fields, constant
+// expressions and nested generic instantiations (`Maybe(Box(int))`).
+type_expr_from_expr :: proc(tt: ^types.Table, e: ^ast.Expr) -> (^ast.Type_Expr, bool) {
+	if e == nil {
+		return nil, false
+	}
+	if e.type_expr != nil {
+		return e.type_expr, true
+	}
+	#partial switch e.kind {
+	case .Ident:
+		te := new(ast.Type_Expr)
+		te.kind = .Named
+		te.name = e.name
+		te.pos = e.pos
+		return te, true
+	case .Implicit_Selector:
+		te := new(ast.Type_Expr)
+		te.kind = .Named
+		te.name = fmt.aprintf(".%s", e.name)
+		te.pos = e.pos
+		return te, true
+	case .Field:
+		if e.left != nil && e.left.kind == .Ident {
+			te := new(ast.Type_Expr)
+			te.kind = .Named
+			te.pkg = e.left.name
+			te.name = e.name
+			te.pos = e.pos
+			return te, true
+		}
+	case .Call:
+		name := e.name
+		if name == "" && e.left != nil {
+			name = e.left.name
+		}
+		if name == "" {
+			return nil, false
+		}
+		// Only a call that names a type is a nested instantiation; an
+		// ordinary call in this position (e.g. a length expression) is not.
+		is_type_name := false
+		for g in tt.generic_structs {
+			if g.name == name || same_base_name(g.name, name) { is_type_name = true; break }
+		}
+		if !is_type_name {
+			for g in tt.generic_unions {
+				if g.name == name || same_base_name(g.name, name) { is_type_name = true; break }
+			}
+		}
+		if !is_type_name {
+			if _, is_named := type_id_from_name(tt, name); is_named {
+				is_type_name = true
+			}
+		}
+		if !is_type_name {
+			return nil, false
+		}
+		te := new(ast.Type_Expr)
+		te.kind = .Named
+		te.name = name
+		te.pos = e.pos
+		tas := make([]^ast.Type_Expr, len(e.args))
+		for a, i in e.args {
+			sub, sub_ok := type_expr_from_expr(tt, a)
+			if !sub_ok {
+				return nil, false
+			}
+			tas[i] = sub
+		}
+		te.type_args = tas
+		return te, true
+	case .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal:
+		te := new(ast.Type_Expr)
+		te.kind = .Expr_Arg
+		te.const_expr = e
+		te.pos = e.pos
+		return te, true
+	}
+	return nil, false
+}
+
 resolve_generic_type_call :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.List) -> (types.ID, bool, bool) {
 	callee_gt := e.name
 	if callee_gt == "" && e.left != nil {
@@ -2011,23 +2096,11 @@ resolve_generic_type_call :: proc(tt: ^types.Table, e: ^ast.Expr, diags: ^diag.L
 	te_gt.pos = e.pos
 	tas_gt := make([]^ast.Type_Expr, len(e.args))
 	for arg_gt, ai_gt in e.args {
-		if arg_gt.type_expr != nil {
-			tas_gt[ai_gt] = arg_gt.type_expr
-		} else if arg_gt.kind == .Ident {
-			ta_gt := new(ast.Type_Expr)
-			ta_gt.kind = .Named
-			ta_gt.name = arg_gt.name
-			ta_gt.pos = arg_gt.pos
-			tas_gt[ai_gt] = ta_gt
-		} else if arg_gt.kind == .Implicit_Selector {
-			ta_gt2 := new(ast.Type_Expr)
-			ta_gt2.kind = .Named
-			ta_gt2.name = fmt.aprintf(".%s", arg_gt.name)
-			ta_gt2.pos = arg_gt.pos
-			tas_gt[ai_gt] = ta_gt2
-		} else {
+		ta_gt, ta_gt_ok := type_expr_from_expr(tt, arg_gt)
+		if !ta_gt_ok {
 			return types.INVALID, false, true
 		}
+		tas_gt[ai_gt] = ta_gt
 	}
 	te_gt.type_args = tas_gt[:]
 	id_gt, ok_gt := resolve_type_expr(tt, te_gt, diags, "generic type")
@@ -10350,6 +10423,13 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 						}
 						if pname_sb != "" && string_bounds != nil {
 							append_fast(string_bounds, String_Bound{name = fmt.aprintf("$%s", pname_sb), value = str_bound})
+						} else if pname_sb == "" {
+							// A concrete string argument must equal the
+							// instance's value (e.g. S("a", $T) does not take
+							// an S("b", int)).
+							if sv_sb, sv_sb_ok := eval_generic_string_arg(&c.program.types, ta_sb); sv_sb_ok && sv_sb != str_bound {
+								return false
+							}
 						}
 						continue
 					}
@@ -10364,21 +10444,41 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 								if pn_ib == ta_ib.name { pname_ib = pn_ib }
 							}
 						}
+						// The parameter's declared type (e.g. bool or an enum)
+						// from the generic template.
+						hint_ib: types.ID = types.INVALID
+						for &g_hint in c.program.types.generic_structs {
+							if g_hint.name == canonical_template_name(&c.program.types, inst.name) || same_base_name(g_hint.name, inst.name) {
+								if bi < len(g_hint.poly_constraints) {
+									if h_tid, h_ok := type_id_from_name(&c.program.types, g_hint.poly_constraints[bi]); h_ok {
+										hint_ib = h_tid
+									}
+								}
+								break
+							}
+						}
 						if pname_ib != "" {
 							// Carry the parameter's declared type (e.g. bool)
 							// so the instantiated body sees a typed constant.
-							hint_ib: types.ID = types.INVALID
-							for &g_hint in c.program.types.generic_structs {
-								if g_hint.name == canonical_template_name(&c.program.types, inst.name) || same_base_name(g_hint.name, inst.name) {
-									if bi < len(g_hint.poly_constraints) {
-										if h_tid, h_ok := type_id_from_name(&c.program.types, g_hint.poly_constraints[bi]); h_ok {
-											hint_ib = h_tid
-										}
-									}
-									break
+							bind_int_bound(int_bounds, fmt.aprintf("$%s", pname_ib), inst.int_bounds[bi], hint_ib)
+						} else {
+							// A concrete constant argument must equal the
+							// instance's value: M(1, 1, $T) does not take an
+							// M(3, 3, f64) (issue 7708).
+							scratch_ib: diag.List
+							iv_ib, _, iv_ib_ok := eval_generic_value_arg(&c.program.types, ta_ib, &scratch_ib)
+							diag.destroy(&scratch_ib)
+							if !iv_ib_ok && ta_ib.kind == .Named && len(ta_ib.name) > 1 && ta_ib.name[0] == '.' && types.is_enum(&c.program.types, hint_ib) {
+								// Enum member (`.A`): resolve against the
+								// parameter's declared enum type.
+								if mv_ib, mv_ib_ok := find_enum_member(&c.program.types, c.enums, hint_ib, ta_ib.name[1:]); mv_ib_ok {
+									iv_ib = int(mv_ib)
+									iv_ib_ok = true
 								}
 							}
-							bind_int_bound(int_bounds, fmt.aprintf("$%s", pname_ib), inst.int_bounds[bi], hint_ib)
+							if iv_ib_ok && iv_ib != inst.int_bounds[bi] {
+								return false
+							}
 						}
 						continue
 					}
@@ -10388,6 +10488,45 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 				}
 				return true
 			}
+		}
+		// The argument may be the instantiated generic union itself:
+		// infer the constraint's parameters from the instance's bounds
+		// (e.g. Maybe(Box($T)) from a Maybe(Box(int)) argument).
+		for &uinst in c.program.types.generic_union_insts {
+			if !((uinst.name == te.name || same_base_name(uinst.name, te.name)) && uinst.id == at) {
+				continue
+			}
+			for b, bi in uinst.bounds {
+				if bi >= len(te.type_args) { break }
+				if b == types.INVALID && bi < len(uinst.int_bounds) {
+					ta_iu := te.type_args[bi]
+					pname_iu := ""
+					if ta_iu.kind == .Polymorphic {
+						pname_iu = ta_iu.name
+					} else if ta_iu.kind == .Named {
+						for pn_iu in tmpl.poly_names {
+							if pn_iu == ta_iu.name { pname_iu = pn_iu }
+						}
+					}
+					if pname_iu != "" {
+						bind_int_bound(int_bounds, fmt.aprintf("$%s", pname_iu), uinst.int_bounds[bi])
+						continue
+					}
+					scratch_iu: diag.List
+					iv_iu, _, iv_iu_ok := eval_generic_value_arg(&c.program.types, ta_iu, &scratch_iu)
+					diag.destroy(&scratch_iu)
+					if iv_iu_ok {
+						if iv_iu != uinst.int_bounds[bi] {
+							return false
+						}
+						continue
+					}
+				}
+				if !infer_poly_from_type(c, tmpl, te.type_args[bi], b, bounds, int_bounds, string_bounds) {
+					return false
+				}
+			}
+			return true
 		}
 		// Argument may be a variant of an instantiated union type
 		// (e.g. a Context value for a Maybe(Context) parameter).
@@ -15606,23 +15745,49 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 		diag.add(diags, te.pos, "generic union '%s' expects %d type argument(s), got %d", te.name, len(tmpl.poly_names), len(te.type_args))
 		return types.INVALID, false
 	}
-	bounds := make([]types.ID, len(te.type_args))
+	nparams := len(tmpl.poly_names)
+	bounds := make([]types.ID, nparams)
 	defer delete(bounds)
+	int_bounds := make([]int, nparams)
+	defer delete(int_bounds)
+	int_types := make([]types.ID, nparams)
+	defer delete(int_types)
+	has_int := make([]bool, nparams)
+	defer delete(has_int)
 	for ta, i in te.type_args {
-		bt, bt_ok := resolve_type_expr(tt, ta, diags, "type argument")
-		if !bt_ok || bt == types.INVALID || bt == types.VOID {
-			return types.INVALID, false
+		scratch_gu: diag.List
+		bt, bt_ok := resolve_type_expr(tt, ta, &scratch_gu, "type argument")
+		diag.destroy(&scratch_gu)
+		if bt_ok && bt != types.INVALID && bt != types.VOID {
+			bounds[i] = bt
+			continue
 		}
-		bounds[i] = bt
+		scratch_iv: diag.List
+		iv, it, iv_ok := eval_generic_value_arg(tt, ta, &scratch_iv)
+		diag.destroy(&scratch_iv)
+		if iv_ok {
+			// Constant (integer/enum/bool) parameter, e.g. `U(1, int)` for
+			// `U :: union($N: int, $T: typeid) { [N]T }`.
+			has_int[i] = true
+			int_bounds[i] = iv
+			int_types[i] = it if types.is_integer(tt, it) else types.INT
+			bounds[i] = types.INVALID
+			continue
+		}
+		return types.INVALID, false
 	}
 	for gi in 0 ..< len(tt.generic_union_insts) {
 		inst := &tt.generic_union_insts[gi]
-		if inst.name != tmpl_name_gu || len(inst.bounds) != len(bounds) {
+		if inst.name != tmpl_name_gu || len(inst.bounds) != nparams {
 			continue
 		}
 		same := true
-		for b, i in bounds {
-			if inst.bounds[i] != b {
+		for i in 0 ..< nparams {
+			if inst.bounds[i] != bounds[i] {
+				same = false
+				break
+			}
+			if i < len(inst.int_bounds) && inst.int_bounds[i] != int_bounds[i] {
 				same = false
 				break
 			}
@@ -15637,13 +15802,35 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 		append_fast(&name_buf, tmpl_name_gu[i])
 	}
 	append_fast(&name_buf, '$')
-	for b, i in bounds {
+	for i in 0 ..< nparams {
 		if i > 0 {
 			append_fast(&name_buf, ',')
 		}
-		bn := types.name_of(tt, b)
-		for j in 0 ..< len(bn) {
-			append_fast(&name_buf, bn[j])
+		if has_int[i] {
+			v := int_bounds[i]
+			if v < 0 {
+				append_fast(&name_buf, '-')
+				v = -v
+			}
+			digits: [16]u8
+			nd := 0
+			if v == 0 {
+				append_fast(&name_buf, '0')
+			} else {
+				for v > 0 {
+					digits[nd] = u8('0' + v % 10)
+					nd += 1
+					v /= 10
+				}
+				for di := nd - 1; di >= 0; di -= 1 {
+					append_fast(&name_buf, digits[di])
+				}
+			}
+		} else {
+			bn := types.name_of(tt, bounds[i])
+			for j in 0 ..< len(bn) {
+				append_fast(&name_buf, bn[j])
+			}
 		}
 	}
 	if existing := types.find_named_exact(tt, string(name_buf[:])); existing != types.INVALID {
@@ -15651,13 +15838,22 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 	}
 	id := types.add_union_placeholder(tt, string(name_buf[:]))
 	inst_idx := len(tt.generic_union_insts)
-	bounds_copy := make([]types.ID, len(bounds))
+	bounds_copy := make([]types.ID, nparams)
 	copy(bounds_copy, bounds)
-	append_fast(&tt.generic_union_insts, types.Generic_Union_Instantiation{name = te.name, bounds = bounds_copy, id = id, in_progress = true})
+	int_bounds_copy := make([]int, nparams)
+	copy(int_bounds_copy, int_bounds)
+	append_fast(&tt.generic_union_insts, types.Generic_Union_Instantiation{name = te.name, bounds = bounds_copy, int_bounds = int_bounds_copy, id = id, in_progress = true})
 	saved_names_len := len(tt.subst_names)
 	saved_ids_len := len(tt.subst_ids)
+	saved_int_names_gu := len(tt.int_subst_names)
+	saved_int_types_gu := len(tt.int_subst_types)
+	saved_int_values_gu := len(tt.int_subst_values)
 	for n, i in tmpl.poly_names {
-		types.push_subst(tt, n, bounds[i])
+		if has_int[i] {
+			types.push_int_subst(tt, n, int_types[i], int_bounds[i])
+		} else {
+			types.push_subst(tt, n, bounds[i])
+		}
 	}
 	data := types.union_data(tt, id)
 	max_size := 0
@@ -15692,10 +15888,14 @@ instantiate_generic_union :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^
 	}
 	resize(&tt.subst_names, saved_names_len)
 	resize(&tt.subst_ids, saved_ids_len)
+	resize(&tt.int_subst_names, saved_int_names_gu)
+	resize(&tt.int_subst_types, saved_int_types_gu)
+	resize(&tt.int_subst_values, saved_int_values_gu)
 	tt.generic_union_insts[inst_idx].in_progress = false
 	if !ok {
 		tt.generic_union_insts[inst_idx].name = ""
 		tt.generic_union_insts[inst_idx].bounds = nil
+		tt.generic_union_insts[inst_idx].int_bounds = nil
 		return types.INVALID, false
 	}
 	types.finalize_union_layout(tt, id, max_size, max_align, tmpl.no_nil, tmpl.shared_nil)
@@ -29618,25 +29818,12 @@ diag.add(c.diags, e.pos, "'%s' conversion requires a numeric argument, got %s", 
 				tas_gt := make([]^ast.Type_Expr, len(e.args))
 				ok_ta_gt := true
 				for arg_gt, ai_gt in e.args {
-					if arg_gt.type_expr != nil {
-						tas_gt[ai_gt] = arg_gt.type_expr
-					} else if arg_gt.kind == .Ident {
-						ta_gt := new(ast.Type_Expr)
-						ta_gt.kind = .Named
-						ta_gt.name = arg_gt.name
-						ta_gt.pos = arg_gt.pos
-						tas_gt[ai_gt] = ta_gt
-					} else if arg_gt.kind == .Implicit_Selector {
-						ta_gt2 := new(ast.Type_Expr)
-						ta_gt2.kind = .Named
-						ta_gt2.name = fmt.aprintf(".%s", arg_gt.name)
-						ta_gt2.pos = arg_gt.pos
-						tas_gt[ai_gt] = ta_gt2
-					} else {
+					ta_gt, ta_gt_ok := type_expr_from_expr(&c.program.types, arg_gt)
+					if !ta_gt_ok {
 						ok_ta_gt = false
 						break
 					}
-					_ = ai_gt
+					tas_gt[ai_gt] = ta_gt
 				}
 				if ok_ta_gt {
 					te_gt.type_args = tas_gt[:]

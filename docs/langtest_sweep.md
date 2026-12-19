@@ -323,6 +323,18 @@ parameter whose type is inferred from its default).
 default-poly-proc cases). e2e regressions: `poly_proc_value_arg_group`,
 `poly_proc_value_arg_direct`.
 
+### Round 27 (polymorphic-record identity)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 66 | `M :: struct($R, $C: int, $T: typeid)`; group of `m11 :: proc(m: M(1, 1, $T))` and `m33 :: proc(m: M(3, 3, $T))`; `m_group(b)` with `b: M(3, 3, f64)` (`test_issue_7708`) | matching a polymorphic-record constraint against an instance ignored the instance's constant (int/string/enum) parameters, so `M(1, 1, $T)` accepted `M(3, 3, f64)` and the group locked onto its first member | `infer_poly_from_type` compares a concrete constraint argument with the instance's recorded int/string bound (enum members resolve through the parameter's declared enum type) |
+| 67 | `U :: union($N: int, $T: typeid) { [N]T }`; `U(1, int)` (`test_issue_7708`) | generic union instantiation only accepted type arguments, so a constant parameter failed with `unsupported type argument` | `instantiate_generic_union` evaluates constant arguments like the struct path: int bounds enter the identity key and mangled name and are pushed as substitutions while the variants resolve |
+| 68 | `unwrap :: proc(m: Maybe(Box($T)))`; `unwrap(Maybe(Box(int))(Box(int){42}))` (`test_issue_7817`) | (a) inference had no case matching an instantiated generic union against its constraint; (b) a generic instantiation whose type argument is itself a call (`Maybe(Box(int))`) could not be used as a conversion callee | (a) `infer_poly_from_type` matches `generic_union_insts` by name and id and infers each parameter from the instance's bounds; (b) the recursive `type_expr_from_expr` builds the `Type_Expr` for nested instantiation arguments |
+
+`test_issue_7708` and `test_issue_7817` now pass completely. e2e regressions:
+`poly_record_const_identity_group`, `generic_union_const_param`,
+`poly_union_of_poly_record`.
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
