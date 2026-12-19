@@ -1,10 +1,10 @@
 # Persistent checker session (daemon state on disk)
 
-Status: **implemented, opt-in** behind `ODINC_SESSION_PERSIST=1` (disk cache
-must be enabled, direct backend only). Any validation miss falls back to a
-full check; a stale binary is impossible by construction (section 3). The
-feature stays opt-in until the full official-suite differential passes
-(section 7); flipping the default is a separate decision.
+Status: **implemented, on by default** when the disk cache is enabled
+(`ODINC_SESSION_PERSIST=0` opts out; direct backend only). Any validation
+miss falls back to a full check; a stale binary is impossible by
+construction (section 3). The full 53-suite session differential passes
+(section 6).
 
 Related: `docs/emit_replay.md` (the emission half this builds on),
 `src/driver/session_persist.odin` (slot/entry format, save/load, validation),
@@ -114,16 +114,20 @@ This exposed three latent format bugs, fixed along the way:
   `array_ids` in the fmt suite) can iterate more live buckets than `len(m)`
   reports. The `ew_map_*` writers used to index a fixed-size slice by
   iteration count and could crash; they now collect keys first and write
-  the collected count. The same corruption leaves *dangling* intern entries
-  (values 1952/1953 in a 1952-info table) that are unreachable by lookup in
-  the source table; identity restore drops them (emission re-interns on
-  demand, exactly as a fresh build does).
+  the collected count. The underlying corruption traced to data races in
+  the parallel package rewrite (workers shared symbol maps, mangle chunks
+  and the spec cache by struct copy); those are now mutex-guarded or
+  per-worker. Identity restore still drops out-of-range intern values
+  defensively (emission re-interns on demand, exactly as a fresh build
+  does).
 
 ## 5. Gating and lifecycle
 
-- `ODINC_SESSION_PERSIST=1` enables save/load. `ODINC_SESSION_PERSIST_DEBUG=1`
-  turns on diagnostics (rejection reasons, stage names); it never changes
-  behavior. `ODINC_NO_CACHE=1` disables it with the rest of the disk cache.
+- On by default when the disk cache is enabled; `ODINC_SESSION_PERSIST=0`
+  opts out. `ODINC_SESSION_PERSIST_DEBUG=1` turns on diagnostics (rejection
+  reasons, stage names); it never changes behavior. `ODINC_NO_CACHE=1`
+  disables it with the rest of the disk cache. Programs whose main file uses
+  `#load` skip persist entirely (section 7).
 - Saves: after a full build (driver), and in the daemon after each served
   request. Loads: at the start of `compile_and_link`, after package load,
   only for the direct backend without interface-pruned skips and with lazy
@@ -141,32 +145,28 @@ This exposed three latent format bugs, fixed along the way:
   `session_corrupt_entry_recovers` (corrupted entry falls back to a full
   check and still produces the right program).
 - Corpus differential (seed -> kill daemon -> comment edit -> resume vs
-  fresh reference, two rounds, byte + behavior comparison): 49 suites pass
-  byte-identical with resume accepted on both rounds; `http/server` and
-  `sys/posix` pass as fail-equal (every mode rejects the merged program);
-  `thread` and `nbio` **fail on bytes** under resume (procedure symbol maps
-  are identical, so the divergence is in the data segment layout, not code
-  size) - recorded here rather than hidden, and a blocker for default-on.
-  `math` passes via fallback (resume not taken: skeleton-hash mismatch from
-  flattened-order variance in the pre-existing skeleton hash).
-- Existing differentials still pass: `tools/incr_diff.py` and
-  `tools/emit_replay_diff.py` subsets (strings/mem/fmt/sort[/math]).
+  fresh reference, two rounds, byte + behavior comparison): **total** -
+  49 suites byte-identical with resume accepted on both rounds,
+  `nbio`/`net` byte-identical via the `#load` fallback (section 7), and
+  `http/server`/`sys/posix` pass as fail-equal (every mode rejects the
+  merged program).
+- Existing differentials still pass: `tools/incr_diff.py` (53/53) and
+  `tools/emit_replay_diff.py` (subset).
 - Full suite: `TMPDIR=/var/tmp ODIN_ROOT=/home/server/code/Odin
-  ODINC_NO_CACHE=1 ./tests/run.sh` (feature off by default, so this gates
-  regressions in the shared format changes rather than the feature itself).
+  ODINC_NO_CACHE=1 ./tests/run.sh`.
 
 ## 7. Residual risks / next steps
 
-- Fix the `thread`/`nbio` data-segment layout divergence under resume
-  (proc code identical; globals/type-info region differs), then flip the
-  default on; fold `ODINC_SESSION_PERSIST` into the cache knob cleanup
-  described in AGENTS.md.
-- Skeleton-hash sensitivity to flattened-file proc order can reject valid
-  entries (`math`); make the skeleton order-independent or key it on the
-  main file only.
-- The source-table intern-map corruption (dangling `array_ids` values) is
-  pre-existing and only filtered at restore; find where sema leaves those
-  entries (likely a speculative-intern rollback) and fix it at the source.
+- `#load` blind spot (also in the in-memory daemon): loaded bytes are
+  invisible to body/skeleton hashes, so an edit touching only a loaded file
+  leaves stale constants. Persist skips such programs entirely (full check,
+  always correct); the daemon keeps the stale behavior. Fold
+  `ODINC_SESSION_PERSIST` into the cache knob cleanup described in
+  AGENTS.md.
+- The dangling intern-map entries seen in source tables traced to data
+  races in the parallel package rewrite (shared symbol maps, mangle chunks
+  and spec cache across workers); those are now mutex-guarded/per-worker.
+  Identity restore still filters out-of-range intern values defensively.
 - Generic templates are re-created by name + evaluated layout; two
   same-named templates in different packages would need the AST identity to
   disambiguate (currently refused -> fallback, never a wrong restore).
