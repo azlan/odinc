@@ -11275,6 +11275,16 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 		append_fast(&cp.locals, checked.Local{name = "context", type = context_local_type_for_proc(&c.program.types, mangled_name, false, decl.body), pos = decl.name_pos})
 	}
 	cp.body_local_base = len(cp.locals)
+	{
+		// Keep the instantiation's type substitutions for checking default
+		// argument expressions at call sites (the stack is popped by then).
+		pn_keep := make([]string, len(tmpl.poly_names))
+		copy(pn_keep, tmpl.poly_names[:])
+		pb_keep := make([]types.ID, len(bounds_in))
+		copy(pb_keep, bounds_in)
+		cp.poly_names = pn_keep
+		cp.poly_bounds = pb_keep
+	}
 	new_idx := len(c.program.procs)
 	append_fast(&c.program.procs, cp)
 	register_proc_index(c.program, mangled_name, new_idx)
@@ -29577,11 +29587,7 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 				if pi >= len(callee.defaults) || callee.defaults[pi] == nil {
 					return nil
 				}
-				saved_exp_def := c.expected_type
-				c.expected_type = callee.locals[pi].type
-				convert_brace_literal(c, callee.defaults[pi], callee.locals[pi].type)
-				default_checked := check_expr(c, callee.defaults[pi], false)
-				c.expected_type = saved_exp_def
+				default_checked := check_default_arg(c, callee, pi)
 				if default_checked == nil {
 					return nil
 				}
@@ -29591,11 +29597,6 @@ diag.add(c.diags, arg.pos, "argument %d to '%s' has type %s, expected %s", ai + 
 					default_checked.int_value = u64(e.call_loc.line)
 					default_checked.or_index = e.call_loc.col
 					default_checked.loc_proc = e.call_loc.proc_name
-				}
-				param_type := callee.locals[pi].type
-				if !coerce_expr(c, default_checked, param_type) {
-					diag.add(c.diags, callee.defaults[pi].pos, "default argument %d has type %s, expected %s", pi + 1, type_name(&c.program.types, default_checked.type), type_name(&c.program.types, param_type))
-					return nil
 				}
 				out.args[pi] = default_checked
 			}
@@ -29617,6 +29618,42 @@ diag.add(c.diags, e.pos, "procedure '%s' returns %d values; cannot use multiple 
 		return out
 	}
 	return nil
+}
+
+// check_default_arg checks the AST default expression of parameter `pi` of an
+// instantiated procedure at a call site. The instantiation's type
+// substitutions are pushed while the expression is checked: default values
+// may name the procedure's polymorphic parameters (`x: T = T(3)`).
+@(private)
+check_default_arg :: proc(c: ^Checker, callee: ^checked.Procedure, pi: int) -> ^checked.Expr {
+	if pi >= len(callee.defaults) || callee.defaults[pi] == nil {
+		return nil
+	}
+	saved_subst_n := len(c.program.types.subst_names)
+	saved_subst_i := len(c.program.types.subst_ids)
+	for pn, pni in callee.poly_names {
+		if pni < len(callee.poly_bounds) && callee.poly_bounds[pni] != types.INVALID {
+			types.push_subst(&c.program.types, pn, callee.poly_bounds[pni])
+		}
+	}
+	defer {
+		resize(&c.program.types.subst_names, saved_subst_n)
+		resize(&c.program.types.subst_ids, saved_subst_i)
+	}
+	saved_exp_def := c.expected_type
+	c.expected_type = callee.locals[pi].type
+	convert_brace_literal(c, callee.defaults[pi], callee.locals[pi].type)
+	default_checked := check_expr(c, callee.defaults[pi], false)
+	c.expected_type = saved_exp_def
+	if default_checked == nil {
+		return nil
+	}
+	param_type := callee.locals[pi].type
+	if !coerce_expr(c, default_checked, param_type) {
+		diag.add(c.diags, callee.defaults[pi].pos, "default argument %d has type %s, expected %s", pi + 1, type_name(&c.program.types, default_checked.type), type_name(&c.program.types, param_type))
+		return nil
+	}
+	return default_checked
 }
 
 @(private)

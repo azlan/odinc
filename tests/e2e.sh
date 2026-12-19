@@ -10568,6 +10568,16 @@ main :: proc() -> int {
 	return 42
 }'
 
+# Default argument values may name the procedure's polymorphic parameters.
+build_and_run default_arg_poly_param 42 'package main
+typed_conversion :: proc($T: typeid, x: T = T(3), y: T = cast(T)4) -> T { return x + y }
+untyped_conversion :: proc($T: typeid, x := T(3)) -> T { return x }
+main :: proc() -> int {
+	if typed_conversion(int) != 7 { return 1 }
+	if untyped_conversion(int) != 3 { return 2 }
+	return 42
+}'
+
 # `using` on an array field promotes its elements as x/y/z/w (and r/g/b/a),
 # in selectors and keyed struct literals.
 build_and_run using_array_promoted_fields 42 'package main

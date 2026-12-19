@@ -193,6 +193,11 @@ Procedure :: struct {
 	variadic_elem: types.ID,
 	// AST default expressions parallel to the leading parameter locals (nil = none).
 	defaults: [dynamic]^ast.Expr,
+	// Type substitutions of a generic instantiation (poly parameter name to
+	// bound type): pushed again while a default argument expression is
+	// checked, since the instantiation's substitutions are popped there.
+	poly_names:  []string,
+	poly_bounds: []types.ID,
 	// Evaluated default arguments from a package interface, parallel to the
 	// parameter locals. Consulted when the AST default is absent.
 	default_values: []Default_Value,

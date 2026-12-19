@@ -231,6 +231,13 @@ implemented at all.
 failure is a promoted bit_field member reached through `using`
 (`test_6966_promoted_bit_field_member`).
 
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 53 | `typed_conversion :: proc($T: typeid, x: T = T(3), y: T = cast(T)4)` | default argument expressions are checked at the call site, after the instantiation's substitutions were popped, so `T` was unresolvable | the checked procedure keeps its type substitutions (`poly_names`/`poly_bounds`) and `check_default_arg` re-pushes them while a default is checked |
+
+`test_issue_4578` still fails on a default that is a procedure literal naming
+`$T` (the hoisted literal's body is checked outside that window).
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
