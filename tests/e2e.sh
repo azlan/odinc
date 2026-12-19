@@ -4102,6 +4102,50 @@ main :: proc() -> int {
 	return 1
 }'
 
+# An unlabeled `or_break` leaves the innermost loop or switch, like `break`,
+# not a labeled block between them.
+build_and_run or_break_skips_labeled_block 7 'package main
+fallible :: proc(b: bool) -> (int, bool) {
+	if b { return 5, true }
+	return 0, false
+}
+run :: proc() -> int {
+	n := 0
+	for i in 0..<3 {
+		L1: {
+			if true {
+				v := fallible(false) or_break
+				n += v
+			}
+		}
+		n += 9
+	}
+	n += 7
+	return n
+}
+main :: proc() -> int { return run() }'
+
+build_and_run_ssa or_break_skips_labeled_block_ssa 7 'package main
+fallible :: proc(b: bool) -> (int, bool) {
+	if b { return 5, true }
+	return 0, false
+}
+run :: proc() -> int {
+	n := 0
+	for i in 0..<3 {
+		L1: {
+			if true {
+				v := fallible(false) or_break
+				n += v
+			}
+		}
+		n += 9
+	}
+	n += 7
+	return n
+}
+main :: proc() -> int { return run() }'
+
 # A `fallthrough` out of a case runs that case's defers before the next case
 # body (the direct emitter emits them textually; the SSA lowerer branched
 # away and dropped them).

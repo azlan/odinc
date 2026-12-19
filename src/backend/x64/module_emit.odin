@@ -9803,12 +9803,18 @@ emit_multi_or_return_check :: proc(p: ^Proc_Builder, call: ^checked.Expr, res_of
 	}
 	if or_action == 2 {
 		assert(len(p.loops) > 0)
-		tb_idx_m := len(p.loops) - 1
+		tb_idx_m := -1
 		if or_label != "" {
 			for ti_bm := len(p.loops) - 1; ti_bm >= 0; ti_bm -= 1 {
 				if p.loops[ti_bm].label == or_label { tb_idx_m = ti_bm; break }
 			}
+		} else {
+			// Like `break`: skip labeled if/block targets.
+			for ti_bm := len(p.loops) - 1; ti_bm >= 0; ti_bm -= 1 {
+				if p.loops[ti_bm].unlabeled_break { tb_idx_m = ti_bm; break }
+			}
 		}
+		assert(tb_idx_m >= 0)
 		target_bm := p.loops[tb_idx_m]
 		emit_defers_above(p, target_bm.defer_mark)
 		emit_jmp(p, target_bm.break_label)
@@ -13427,12 +13433,19 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 					emit_or_return_error(p, left_call.type, expr.or_index, err_temp_off_b)
 				} else if expr.kind == .Or_Break {
 					assert(len(p.loops) > 0)
-					tb_idx := len(p.loops) - 1
+					tb_idx := -1
 					if expr.label != "" {
 						for ti_b := len(p.loops) - 1; ti_b >= 0; ti_b -= 1 {
 							if p.loops[ti_b].label == expr.label { tb_idx = ti_b; break }
 						}
+					} else {
+						// Like `break`: an unlabeled or_break leaves the
+						// innermost loop or switch, not a labeled if/block.
+						for ti_b := len(p.loops) - 1; ti_b >= 0; ti_b -= 1 {
+							if p.loops[ti_b].unlabeled_break { tb_idx = ti_b; break }
+						}
 					}
+					assert(tb_idx >= 0)
 					target_b := p.loops[tb_idx]
 					emit_defers_above(p, target_b.defer_mark)
 					emit_jmp(p, target_b.break_label)
@@ -13517,12 +13530,18 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				emit_or_return_error(p, err_type, expr.or_index, err_temp_off)
 			} else if expr.kind == .Or_Break {
 				assert(len(p.loops) > 0)
-				t_idx := len(p.loops) - 1
+				t_idx := -1
 				if expr.label != "" {
 					for ti_c := len(p.loops) - 1; ti_c >= 0; ti_c -= 1 {
 						if p.loops[ti_c].label == expr.label { t_idx = ti_c; break }
 					}
+				} else {
+					// Like `break`: skip labeled if/block targets.
+					for ti_c := len(p.loops) - 1; ti_c >= 0; ti_c -= 1 {
+						if p.loops[ti_c].unlabeled_break { t_idx = ti_c; break }
+					}
 				}
+				assert(t_idx >= 0)
 				target := p.loops[t_idx]
 				emit_defers_above(p, target.defer_mark)
 				emit_jmp(p, target.break_label)

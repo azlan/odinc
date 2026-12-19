@@ -2417,6 +2417,11 @@ lower_or_error_action :: proc(l: ^Lowerer, or_action: u8, err_type: types.ID, er
 			for idx >= 0 && l.loops[idx].is_break_only {
 				idx -= 1
 			}
+		} else {
+			// Like `break`: skip labeled if/block targets.
+			for idx >= 0 && !l.loops[idx].unlabeled_break {
+				idx -= 1
+			}
 		}
 		if idx < 0 {
 			lower_fail(l, "or_break/or_continue without a target")
