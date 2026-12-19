@@ -7,9 +7,8 @@ import "core:time"
 import "../arena"
 import "../ast"
 import "../diag"
-import "../lexer"
+import "../lexer2"
 import "../packages"
-import "../parser"
 import "../sema"
 import x64 "../backend/x64"
 import src "../source"
@@ -1287,11 +1286,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	file_src: src.File
 	src.file_init(&file_src, state.main_abs, text)
 	diags: diag.List
-	tokens := lexer.lex_all(&file_src, &diags)
-	if len(diags.items) > 0 {
-		return incremental_fallback_reply(fd, state)
-	}
-	new_ast, parsed := parser.parse(&file_src, tokens, &diags)
+	new_ast, parsed := parse_main_file(&file_src, &diags)
 	if !parsed || len(diags.items) > 0 || new_ast == nil {
 		return incremental_fallback_reply(fd, state)
 	}
@@ -1445,7 +1440,7 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 incremental_server_loop :: proc(listener: i32, state: ^Incremental_State) {
 	// The incremental path hashes and re-checks the parsed AST directly, so it
 	// needs every procedure body materialized: no deferred bodies here.
-	parser.lazy_bodies_enabled = false
+	lazy_bodies = false
 	packages.lazy_bodies_enabled = false
 	for {
 		pfd := Poll_Fd{fd = listener, events = 1, revents = 0}

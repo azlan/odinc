@@ -9,9 +9,7 @@ import "base:runtime"
 import src "../source"
 import arena "../arena"
 import "../diag"
-import "../lexer"
 import "../lexer2"
-import "../parser"
 import "../parser2"
 import "../ast"
 import "../sema"
@@ -32,63 +30,20 @@ Llvm_Mode :: enum u8 {
 	Compile,
 }
 
-// Parser_Choice selects the frontend used for the main file and, through
-// packages.parser2_enabled, for every imported file.
-Parser_Choice :: enum u8 {
-	Production,
-	Parser2,
-}
-
-parser_choice: Parser_Choice = .Production
-
-// parser2_legacy_lexer selects the retired adapter over the production
-// lexer for parser2 instead of the lexer2 token stream (reference/fallback).
-parser2_legacy_lexer: bool
-
 // lazy_bodies defers procedure bodies to on-demand parsing under parser2
 // (see src/parser2/lazy.odin).
 lazy_bodies: bool
 
-set_parser_choice :: proc(choice: Parser_Choice) {
-	parser_choice = choice
-	packages.parser2_enabled = choice == .Parser2
-}
-
-set_parser2_legacy_lexer :: proc(legacy: bool) {
-	parser2_legacy_lexer = legacy
-	packages.parser2_legacy_lexer = legacy
-}
-
 set_lazy_bodies :: proc(enabled: bool) {
 	lazy_bodies = enabled
 	packages.lazy_bodies_enabled = enabled
-	parser.lazy_bodies_enabled = enabled
-}
-
-parser_choice_name :: proc() -> string {
-	return "parser2" if parser_choice == .Parser2 else "production"
 }
 
 @(private)
-parse_main_file :: proc(file: ^src.File, tokens: []lexer.Token, diags: ^diag.List) -> (^ast.File, bool) {
-	if parser_choice != .Parser2 {
-		return parser.parse(file, tokens, diags)
-	}
-	if parser2_legacy_lexer {
-		// Reference/fallback: the retired adapter over the production lexer.
-		p2file := new(parser2.File)
-		p2ok: bool
-		p2file^, p2ok = parser2.parse_official_adapted(file, tokens, diags)
-		if !p2ok {
-			parser2.destroy_file(p2file)
-			free(p2file)
-			return nil, false
-		}
-		return lower_main_file(file, diags, p2file)
-	}
+parse_main_file :: proc(file: ^src.File, diags: ^diag.List) -> (^ast.File, bool) {
 	// parser2 consumes the official-shaped lexer2 stream directly (comments
-	// and newline semicolons included). No production-lexer token stream is
-	// needed: lowering re-scans the individual literals it decodes.
+	// and newline semicolons included). Lowering re-scans the individual
+	// literals it decodes.
 	l2tokens := lexer2.lex_all(file, diags)
 	retain_tokens := false
 	defer if !retain_tokens { delete(l2tokens) }
@@ -375,29 +330,13 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 	src.file_init(&file, src_path, text)
 	defer src.file_destroy(&file)
 
-	// parser2 over lexer2 does not consume the production lexer's token
-	// stream; skip that pass entirely instead of lexing the file twice.
-	tokens: []lexer.Token
-	if parser_choice != .Parser2 || parser2_legacy_lexer {
-		lex_diags: diag.List
-		tokens = lexer.lex_all(&file, &lex_diags)
-		if len(lex_diags.items) > 0 {
-			report_diagnostics(&file, &lex_diags)
-			diag.destroy(&lex_diags)
-			delete(tokens)
-			return false
-		}
-		diag.destroy(&lex_diags)
-	}
-	defer delete(tokens)
-
 	force_full := false
 	for _ in 0 ..< 2 {
 		diags: diag.List
 		t_parse0 := time.tick_now()
-		ast_file, parsed := parse_main_file(&file, tokens, &diags)
+		ast_file, parsed := parse_main_file(&file, &diags)
 		if show_timings {
-			fmt.eprintfln("timings: parse (%s) %.1f ms", parser_choice_name(), time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
+			fmt.eprintfln("timings: parse %.1f ms", time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
 		}
 		if !parsed {
 			report_diagnostics(&file, &diags)
@@ -410,7 +349,7 @@ check_file :: proc(src_path, text: string, show_timings: bool = false) -> bool {
 		if ast_file != nil && ast_file.lazy_state != nil {
 			// Deferred bodies parse from this file's text and token stream;
 			// both outlive sema (the tokens are freed when this attempt ends).
-			lf := cast(^parser.Lazy_File)ast_file.lazy_state
+			lf := cast(^parser2.Lazy_File)ast_file.lazy_state
 			lf.src = file
 			lf.src.line_starts = nil
 			lf.src.file_tags = nil
@@ -933,22 +872,10 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	diags: diag.List
 	defer diag.destroy(&diags)
 
-	// parser2 over lexer2 does not consume the production lexer's token
-	// stream; skip that pass entirely instead of lexing the file twice.
-	tokens: []lexer.Token
-	if parser_choice != .Parser2 || parser2_legacy_lexer {
-		tokens = lexer.lex_all(&file, &diags)
-	}
-	defer delete(tokens)
-	if len(diags.items) > 0 {
-		report_diagnostics(&file, &diags)
-		return false
-	}
-
 	t_parse0 := time.tick_now()
-	ast_file, parsed := parse_main_file(&file, tokens, &diags)
+	ast_file, parsed := parse_main_file(&file, &diags)
 	if show_timings {
-		fmt.eprintfln("timings: parse (%s) %.1f ms", parser_choice_name(), time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
+		fmt.eprintfln("timings: parse %.1f ms", time.duration_milliseconds(time.tick_diff(t_parse0, time.tick_now())))
 	}
 	if !parsed {
 		report_diagnostics(&file, &diags)
@@ -960,7 +887,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	if ast_file != nil && ast_file.lazy_state != nil {
 		// Deferred bodies parse from this file's text and token stream;
 		// both outlive sema (the tokens are freed when this attempt ends).
-		lf := cast(^parser.Lazy_File)ast_file.lazy_state
+		lf := cast(^parser2.Lazy_File)ast_file.lazy_state
 		lf.src = file
 		lf.src.line_starts = nil
 		lf.src.file_tags = nil

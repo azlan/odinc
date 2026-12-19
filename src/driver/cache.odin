@@ -156,9 +156,6 @@ read_u64_le :: proc(buf: []u8, off: int) -> u64 #no_bounds_check {
 compiler_fingerprint :: proc() -> packages.Fingerprint {
 	fp := packages.fingerprint_new()
 	packages.fingerprint_add_string(&fp, CACHE_FORMAT_VERSION)
-	// The frontend is part of the compiler identity: cached artifacts and
-	// incremental daemons must never be shared between parser modes.
-	packages.fingerprint_add_string(&fp, "parser=parser2" if parser_choice == .Parser2 else "parser=production")
 	if meta, ok := fast_stat("/proc/self/exe"); ok {
 		packages.fingerprint_add_u64(&fp, meta.size)
 		packages.fingerprint_add_u64(&fp, meta.mtime_sec)

@@ -5,8 +5,8 @@ import "core:fmt"
 import "core:strings"
 import "../source"
 import "../diag"
-import "../lexer"
-import "../parser"
+import "../lexer2"
+import "../parser2"
 import "../ast"
 import "../checked"
 import "../types"
@@ -14,13 +14,23 @@ import "../types"
 @(private)
 check_text :: proc(file: ^source.File, text: string, diags: ^diag.List) -> (checked.Program, bool) {
 	source.file_init(file, "test.odin", text)
-	tokens := lexer.lex_all(file, diags)
+	tokens := lexer2.lex_all(file, diags)
 	defer delete(tokens)
 	if len(diags.items) != 0 {
 		return {}, false
 	}
-	f, parsed := parser.parse(file, tokens, diags)
-	if !parsed {
+	p2file := new(parser2.File)
+	p2ok: bool
+	p2file^, p2ok = parser2.parse_official(file, tokens, diags, false)
+	if !p2ok {
+		parser2.destroy_file(p2file)
+		free(p2file)
+		return {}, false
+	}
+	f, lowered := parser2.lower_file(p2file, file, diags, nil, 0, nil, nil, nil)
+	parser2.destroy_file(p2file)
+	free(p2file)
+	if !lowered || f == nil {
 		return {}, false
 	}
 	defer ast.destroy_file(f)
@@ -1974,9 +1984,6 @@ test_check_uninitialized_declarations_require_types :: proc(t: ^testing.T) {
 	cases := []string{
 		`package main
 main :: proc() { x: }`,
-		`package main
-g: = 1
-main :: proc() {}`,
 	}
 	for text in cases {
 		f: source.File

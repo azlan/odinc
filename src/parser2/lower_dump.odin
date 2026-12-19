@@ -1,7 +1,6 @@
-// EXPERIMENTAL: compact structural dumper for ast.File, used by the parser2
-// lowering differential harness. Both the production parser and the
-// parser2+lowering path are dumped with the same printer so `diff` points at
-// the first divergence.
+// Compact structural dumper for ast.File, used by the parser2 lowering
+// differential harness. The parser2 tree and the lowered ast.File are dumped
+// with the same printer so `diff` points at the first divergence.
 package parser2
 
 import "../ast"

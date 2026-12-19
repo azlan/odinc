@@ -1,12 +1,11 @@
-// EXPERIMENTAL: lowering of the parser2 AST to the sema-facing ast.File.
+// Lowering of the parser2 AST to the sema-facing ast.File.
 //
 // parser2 mirrors the official C++ parser's generic Node tree. The rest of
 // this compiler (src/packages, src/sema) consumes ast.File, the
-// declaration-structured output of the production parser. This file walks the
-// parser2 tree and builds the same ast.File the production parser would,
-// reusing the production parser's semantic helpers (src/parser) so the two
-// frontends cannot drift apart on nested-declaration mangling, parse-time
-// `when` evaluation, polymorphic fixups, and string decoding.
+// declaration-structured output of the frontend. This file walks the parser2
+// tree and builds the same ast.File shape, using the shared semantic helpers
+// in shared.odin (nested-declaration mangling, parse-time `when` evaluation,
+// polymorphic fixups, string decoding).
 //
 // Positions are byte offsets into the same source file in both ASTs, so every
 // node maps back to its original location without translation.
@@ -14,14 +13,12 @@ package parser2
 
 import "../ast"
 import "../diag"
-import "../lexer"
-import "../parser"
 import "../source"
 import "core:strings"
 
 // ODIN_TEST for this compilation. The official parser reads it from the build
-// context; the frozen production parser always reports false, and odinc has no
-// build context of its own, so the driver sets it here (`odinc test`).
+// context, which odinc does not model, so the driver sets it here
+// (`odinc test`).
 @(private)
 test_mode_active: bool
 
@@ -67,8 +64,8 @@ when_cond_eval :: proc(l: ^Lower, e: ^ast.Expr) -> (val: bool, ok: bool) {
 		}
 	}
 	// Everything else keeps the production parser's parse-time rules.
-	if parser.lower_when_safe(&l.helper, e) {
-		return parser.lower_when_value(&l.helper, e), true
+	if when_cond_parse_time_safe(&l.helper, e) {
+		return eval_when_cond(&l.helper, e), true
 	}
 	return false, false
 }
@@ -235,7 +232,7 @@ Lower :: struct {
 	src:    ^source.File,
 	diags:  ^diag.List,
 	out:    ^ast.File,
-	helper: parser.Parser,
+	helper: Helper,
 
 	// ast node chunk allocators (ownership mirrors the production parser).
 	// Chunk sizes double per chunk up to a cap (like parser2's own node
@@ -413,24 +410,23 @@ new_call_loc_node :: #force_inline proc(l: ^Lower) -> ^ast.Call_Loc #no_bounds_c
 // ---------------------------------------------------------------------------
 // Source / token helpers
 
-// literal_token returns the production lexer token starting at `pos`, so the
-// lowering can recover numeric literal values (parser2 nodes keep only text).
-// The parser2 path does not retain a second, production-lexer token stream:
-// re-scan the single token from the source text instead. Scanning is
-// deterministic from a token start, so this is the token a full pass would
-// have produced at `pos`, at the cost of one literal, not one file. The
-// re-scan's literal diagnostics are forwarded so malformed literals keep the
-// production frontend's wording.
-literal_token :: proc(l: ^Lower, pos: int) -> (lexer.Token, bool) {
+// literal_token scans the single literal starting at `pos`, so the lowering
+// can recover numeric literal values (parser2 nodes keep only text). The
+// official-shaped token stream carries no literal values, so re-scan the one
+// token from the source text instead. Scanning is deterministic from a token
+// start, so this is the token a full pass would have produced at `pos`, at the
+// cost of one literal, not one file. The re-scan's literal diagnostics are
+// forwarded so malformed literals keep their usual wording.
+literal_token :: proc(l: ^Lower, pos: int) -> (Lit_Token, bool) {
 	if pos < 0 || pos >= len(l.src.text) {
 		return {}, false
 	}
-	return lexer.lex_literal_at(l.src, l.diags, pos), true
+	return scan_literal_at(l.src, l.diags, pos), true
 }
 
-// decode_raw_string decodes a raw Odin string token text (quotes included).
-// It re-uses the production parser's decoder on a synthetic file so escape
-// handling (including multi-line literals) stays identical.
+// decode_raw_string decodes a raw Odin string token text (quotes included)
+// with the shared string decoder on a synthetic file so escape handling
+// (including multi-line literals) stays identical to a full parse.
 //
 // Only a quoted literal is decodable: callers also pass node text from
 // expressions (e.g. a `when` ternary used as a foreign import path), whose text
@@ -442,8 +438,8 @@ decode_raw_string :: proc(l: ^Lower, raw: string) -> ([]u8, bool) {
 	}
 	fake: source.File
 	fake.text = raw
-	tok := lexer.Token{kind = .String_Lit, pos = 0, end = u32(len(raw)), line = 1}
-	return parser.lower_decode_string(&l.helper, &fake, tok)
+	tok := Shared_Token{pos = 0, end = u32(len(raw))}
+	return decode_string_literal(&l.helper, &fake, tok)
 }
 
 // lower_line_position maps a byte offset to a 1-based line/column, building
@@ -584,17 +580,17 @@ lower_file :: proc(p2: ^File, src: ^source.File, diags: ^diag.List, defined_name
 	if l.helper.has_caller_loc {
 		for &pr_fx in l.procs {
 			for bs_fx in pr_fx.body {
-				parser.lower_fixup_location_stmt(bs_fx, src, l.procs[:])
+				fixup_location_stmt(bs_fx, src, l.procs[:])
 			}
 			for &pm_fx in pr_fx.params {
-				parser.lower_fixup_location_expr(pm_fx.default_expr, src, l.procs[:])
+				fixup_location_expr(pm_fx.default_expr, src, l.procs[:])
 			}
 		}
 		for &cd_fx in l.consts {
-			parser.lower_fixup_location_expr(cd_fx.expr, src, l.procs[:])
+			fixup_location_expr(cd_fx.expr, src, l.procs[:])
 		}
 		for &gd_fx in l.globals {
-			parser.lower_fixup_location_expr(gd_fx.expr, src, l.procs[:])
+			fixup_location_expr(gd_fx.expr, src, l.procs[:])
 		}
 	}
 
@@ -1305,7 +1301,7 @@ lower_global_decl :: proc(l: ^Lower, n: ^Node, emit: bool) {
 		}
 		if is_const && i < len(n.list2) {
 			gd.expr = lower_expr_heaproot(l, n.list2[i])
-			if cv, ok := parser.lower_eval_const_int(&l.helper, gd.expr); ok {
+			if cv, ok := eval_parser_const_int(&l.helper, gd.expr); ok {
 				if l.helper.const_ints == nil {
 					l.helper.const_ints = make(map[string]int)
 				}
@@ -1431,7 +1427,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		sd.fields = lower_field_params(l, v.list)
 		resize(&l.helper.poly_scope, saved_ps)
 		for &fld in sd.fields {
-			parser.lower_fixup_bare_poly_te(fld.type_expr, declared[:])
+			fixup_bare_poly_te(fld.type_expr, declared[:])
 		}
 		if len(declared) > 0 {
 			sd.poly_names = declared[:]
@@ -1497,7 +1493,7 @@ lower_decl_with_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node, emit: b
 		resize(&l.helper.poly_scope, saved_pu)
 		ud.variants = variants[:vi]
 		for tv in ud.variants {
-			parser.lower_fixup_bare_poly_te(tv, declared_u[:])
+			fixup_bare_poly_te(tv, declared_u[:])
 		}
 		if len(declared_u) > 0 {
 			ud.poly_names = declared_u[:]
@@ -1578,8 +1574,8 @@ lower_const_one :: proc(l: ^Lower, name_node: ^Node, value: ^Node, type_node: ^N
 		l.force_array_lit = saved_force
 		// Parse-time ternary selection, mirroring parse_const.
 		if cd.expr != nil && cd.expr.kind == .Ternary && cd.expr.left != nil {
-			if parser.lower_when_safe(&l.helper, cd.expr.left) {
-				if parser.lower_when_value(&l.helper, cd.expr.left) {
+			if when_cond_parse_time_safe(&l.helper, cd.expr.left) {
+				if eval_when_cond(&l.helper, cd.expr.left) {
 					cd.expr = cd.expr.right
 				} else {
 					cd.expr = cd.expr.low
@@ -1591,7 +1587,7 @@ lower_const_one :: proc(l: ^Lower, name_node: ^Node, value: ^Node, type_node: ^N
 		append(&l.consts, cd)
 	}
 	if cd.expr != nil {
-		if cv, ok := parser.lower_eval_const_int(&l.helper, cd.expr); ok {
+		if cv, ok := eval_parser_const_int(&l.helper, cd.expr); ok {
 			if l.helper.const_ints == nil {
 				l.helper.const_ints = make(map[string]int)
 			}
@@ -1608,8 +1604,8 @@ lower_simd_decl_value :: proc(l: ^Lower, name_node: ^Node, value: ^Node) -> (sd:
 	when_else: ^ast.Type_Expr = nil
 	if v != nil && v.kind == .Ternary_When_Expr {
 		cond := lower_expr(l, v.a)
-		if parser.lower_when_safe(&l.helper, cond) {
-			if parser.lower_when_value(&l.helper, cond) {
+		if when_cond_parse_time_safe(&l.helper, cond) {
+			if eval_when_cond(&l.helper, cond) {
 				v = unparen(v.b)
 			} else {
 				v = unparen(v.c)
@@ -1644,8 +1640,8 @@ append_variant :: proc(l: ^Lower, out: []^ast.Type_Expr, idx: ^int, n: ^Node) {
 	// the production parser; parser2 keeps it as a Ternary_When_Expr.
 	if n != nil && n.kind == .Ternary_When_Expr {
 		cond := lower_expr(l, n.a)
-		if parser.lower_when_safe(&l.helper, cond) {
-			if parser.lower_when_value(&l.helper, cond) {
+		if when_cond_parse_time_safe(&l.helper, cond) {
+			if eval_when_cond(&l.helper, cond) {
 				append_variant(l, out, idx, n.b)
 			} else {
 				append_variant(l, out, idx, n.c)
@@ -1733,7 +1729,7 @@ poly_param_constraints :: proc(l: ^Lower, n: ^Node, constraints: []string, defau
 collect_struct_poly_names :: proc(l: ^Lower, sd: ^ast.Struct_Decl) {
 	extra: [dynamic]string
 	for &f in sd.fields {
-		parser.lower_collect_type_poly_names(f.type_expr, &extra)
+		collect_type_poly_names(f.type_expr, &extra)
 	}
 	if len(extra) > 0 {
 		sd.poly_names = extra[:]
@@ -1743,7 +1739,7 @@ collect_struct_poly_names :: proc(l: ^Lower, sd: ^ast.Struct_Decl) {
 collect_union_poly_names :: proc(l: ^Lower, ud: ^ast.Union_Decl) {
 	extra: [dynamic]string
 	for v in ud.variants {
-		parser.lower_collect_type_poly_names(v, &extra)
+		collect_type_poly_names(v, &extra)
 	}
 	if len(extra) > 0 {
 		ud.poly_names = extra[:]

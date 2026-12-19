@@ -7,7 +7,6 @@
 package parser2
 
 import "../ast"
-import "../parser"
 import "../diag"
 import "../source"
 
@@ -292,7 +291,7 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 			return
 		}
 		// Verbatim string/char fast paths: these copy exactly what
-		// parser.lower_decode_string would produce for a raw string, a
+		// decode_string_literal would produce for a raw string, a
 		// triple-quoted string without newlines/escapes, a quoted string
 		// without escapes, or a single-byte char, skipping both the
 		// production-lexer re-scan (literal_token) and the decoder scan.
@@ -385,7 +384,7 @@ lower_basic_lit :: proc(l: ^Lower, n: ^Node, e: ^ast.Expr) {
 		e.int_value = tok.num.int.value
 	case .String_Lit:
 		e.kind = .String_Literal
-		if bytes, bytes_ok := parser.lower_decode_string(&l.helper, l.src, tok); bytes_ok {
+		if bytes, bytes_ok := decode_string_literal(&l.helper, l.src, Shared_Token{pos = tok.pos, end = tok.end}); bytes_ok {
 			// ast.destroy_expr frees string_bytes; do not register the same
 			// buffer in owned_bytes or ast.destroy_file frees it twice.
 			e.string_bytes = bytes

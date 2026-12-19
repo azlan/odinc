@@ -1,14 +1,13 @@
-// EXPERIMENTAL: procedure lowering and nested-declaration hoisting for the
-// parser2 frontend.
+// Procedure lowering and nested-declaration hoisting for the parser2
+// frontend.
 //
-// The production parser hoists declarations found inside procedure bodies to
-// file scope while mangling their names, then rewrites references. parser2
-// keeps them as ordinary statements; this file reproduces the hoisting by
-// reusing the production parser's mangling pass (parser.lower_mangle_nested).
+// Declarations found inside procedure bodies are hoisted to file scope while
+// mangling their names, then references are rewritten. parser2 keeps them as
+// ordinary statements; this file reproduces the hoisting with the shared
+// mangling pass (mangle_nested_decls, see shared.odin).
 package parser2
 
 import "../ast"
-import "../parser"
 
 // lower_proc_lit converts a parser2 Proc_Lit node into ast.Proc.
 lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl := true, self_name := "", keep_enclosing_name := false) -> ast.Proc {
@@ -125,12 +124,12 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 		}
 	}
 
-	poly := parser.lower_proc_poly_names(pd.params, pd.returns, pd.return_type)
+	poly := proc_poly_names_of(pd.params, pd.returns, pd.return_type)
 	pd.poly_names = poly[:]
 	// The fixup only rewrites bare references to names it was introduced to;
 	// with no polymorphic names anywhere it is a no-op walk of every type.
 	if len(pd.poly_names) > 0 || len(l.helper.poly_scope) > 0 {
-		parser.lower_fixup_bare_poly_params(pd.params, pd.returns, pd.return_type, l.helper.poly_scope[:])
+		fixup_bare_poly_params(pd.params, pd.returns, pd.return_type, l.helper.poly_scope[:])
 	}
 
 	pd.enclosing_poly_names = arena_slice(string, l, len(l.helper.poly_scope))
@@ -219,7 +218,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 	   len(l.helper.nested_bit_sets) != snap_bit_sets ||
 	   len(l.helper.nested_simd_types) != snap_simds ||
 	   len(l.helper.nested_procs) != snap_procs {
-		parser.lower_mangle_nested(&l.helper, body, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs)
+		mangle_nested_decls(&l.helper, body, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs)
 	}
 
 	resize(&l.helper.poly_scope, saved_scope)
@@ -580,7 +579,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 				break
 			}
 		}
-		parser.lower_rewrite_stmts_self_refs(pd.body, name_node.text, mangled, param_shadow)
+		rewrite_stmts_self_refs(pd.body, name_node.text, mangled, param_shadow)
 		append(&l.helper.nested_procs, pd)
 
 		s := new_stmt_node(l)
@@ -657,7 +656,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		sd.fields = lower_field_params(l, v.list)
 		resize(&l.helper.poly_scope, saved_ps)
 		for &fld in sd.fields {
-			parser.lower_fixup_bare_poly_te(fld.type_expr, declared_s[:])
+			fixup_bare_poly_te(fld.type_expr, declared_s[:])
 		}
 		if len(declared_s) > 0 {
 			sd.poly_names = declared_s[:]
@@ -669,7 +668,7 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		collect_struct_poly_names(l, &sd)
 		if len(sd.poly_names) > 0 {
-			parser.lower_inject_struct_poly(&sd)
+			inject_nested_struct_poly_params(&sd)
 		}
 		idx := len(l.helper.nested_structs)
 		append(&l.helper.nested_structs, sd)
@@ -727,13 +726,13 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		resize(&l.helper.poly_scope, saved_pu)
 		ud.variants = variants[:vi]
 		for tv in ud.variants {
-			parser.lower_fixup_bare_poly_te(tv, declared_u[:])
+			fixup_bare_poly_te(tv, declared_u[:])
 		}
 		if len(declared_u) > 0 {
 			ud.poly_names = declared_u[:]
 		}
 		collect_union_poly_names(l, &ud)
-		parser.lower_inject_union_poly(&ud)
+		inject_nested_union_poly_params(&ud)
 		idx := len(l.helper.nested_unions)
 		append(&l.helper.nested_unions, ud)
 		return marker(l, int(name_node.begin), 4, idx, 1)
@@ -818,8 +817,8 @@ nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
 			cd.expr = lower_expr_heaproot(l, n.list2[i])
 			l.force_array_lit = saved_force
 			if cd.expr != nil && cd.expr.kind == .Ternary && cd.expr.left != nil {
-				if parser.lower_when_safe(&l.helper, cd.expr.left) {
-					if parser.lower_when_value(&l.helper, cd.expr.left) {
+				if when_cond_parse_time_safe(&l.helper, cd.expr.left) {
+					if eval_when_cond(&l.helper, cd.expr.left) {
 						cd.expr = cd.expr.right
 					} else {
 						cd.expr = cd.expr.low
@@ -828,7 +827,7 @@ nested_const_marker :: proc(l: ^Lower, n: ^Node, count: int) -> ^ast.Stmt {
 			}
 		}
 		if cd.expr != nil {
-			if cv, ok := parser.lower_eval_const_int(&l.helper, cd.expr); ok {
+			if cv, ok := eval_parser_const_int(&l.helper, cd.expr); ok {
 				if l.helper.const_ints == nil {
 					l.helper.const_ints = make(map[string]int)
 				}

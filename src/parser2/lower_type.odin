@@ -1,13 +1,12 @@
-// EXPERIMENTAL: type-expression lowering for the parser2 frontend.
+// Type-expression lowering for the parser2 frontend.
 //
 // Maps parser2's official-shaped type nodes onto ast.Type_Expr, the compact
-// representation the production parser (src/parser) builds for sema. The
-// conventions (array_len vs array_len_name vs array_len_expr, anonymous
-// aggregates, procedure signatures) mirror parse_type_expr there exactly.
+// representation sema consumes. The conventions (array_len vs array_len_name
+// vs array_len_expr, anonymous aggregates, procedure signatures) follow the
+// frontend's type-expression lowering.
 package parser2
 
 import "../ast"
-import "../parser"
 
 // lower_type converts a parser2 type node into ast.Type_Expr.
 lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
@@ -62,7 +61,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 	case .Paren_Expr:
 		if n.a != nil && n.a.kind == .Ternary_When_Expr {
 			cond := lower_expr(l, n.a.a)
-			if !parser.lower_when_safe(&l.helper, cond) {
+			if !when_cond_parse_time_safe(&l.helper, cond) {
 				// The parser cannot evaluate the condition (e.g. a constant
 				// declared in another file): keep both branches for sema
 				// instead of defaulting to the first one.
@@ -74,7 +73,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 				}
 				return then_te
 			}
-			if parser.lower_when_value(&l.helper, cond) {
+			if eval_when_cond(&l.helper, cond) {
 				return lower_type(l, n.a.b)
 			}
 			return lower_type(l, n.a.c)
@@ -90,7 +89,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		// `T when cond else U` in a type position: the production parser
 		// selects the branch with the parse-time evaluator.
 		cond := lower_expr(l, n.a)
-		if !parser.lower_when_safe(&l.helper, cond) {
+		if !when_cond_parse_time_safe(&l.helper, cond) {
 			then_te := lower_type(l, n.b)
 			else_te := lower_type(l, n.c)
 			if then_te != nil {
@@ -99,7 +98,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 			}
 			return then_te
 		}
-		if parser.lower_when_value(&l.helper, cond) {
+		if eval_when_cond(&l.helper, cond) {
 			return lower_type(l, n.b)
 		}
 		return lower_type(l, n.c)
@@ -183,8 +182,8 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		defer delete(intro_as)
 		for x in declared_as { append(&intro_as, x) }
 		for &fld in te.anon_fields {
-			parser.lower_fixup_bare_poly_te(fld.type_expr, intro_as[:])
-			parser.lower_collect_type_poly_names(fld.type_expr, &intro_as)
+			fixup_bare_poly_te(fld.type_expr, intro_as[:])
+			collect_type_poly_names(fld.type_expr, &intro_as)
 		}
 
 	case .Union_Type:
@@ -200,8 +199,8 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		declared_au := make([dynamic]string, 0, 4)
 		defer delete(declared_au)
 		for tv in te.anon_variants {
-			parser.lower_fixup_bare_poly_te(tv, declared_au[:])
-			parser.lower_collect_type_poly_names(tv, &declared_au)
+			fixup_bare_poly_te(tv, declared_au[:])
+			collect_type_poly_names(tv, &declared_au)
 		}
 
 	case .Enum_Type:
@@ -296,7 +295,7 @@ lower_type :: proc(l: ^Lower, n: ^Node) -> ^ast.Type_Expr {
 		// No skip when poly_scope is empty: the parameter list itself can
 		// introduce names (`proc($T: type, x: T)`), which the fixup resolves
 		// for later parameters.
-		parser.lower_fixup_bare_poly_params(te.proc_params, te.proc_returns, nil, l.helper.poly_scope[:])
+		fixup_bare_poly_params(te.proc_params, te.proc_returns, nil, l.helper.poly_scope[:])
 
 	case .Typeid_Type:
 		// `$T: typeid/Constraint` in a field list: the production parser
@@ -481,8 +480,8 @@ lower_array_count :: proc(l: ^Lower, n: ^Node, te: ^ast.Type_Expr, is_cols: bool
 	if expr == nil {
 		return
 	}
-	if expr.kind == .Ternary && expr.left != nil && parser.lower_when_safe(&l.helper, expr.left) {
-		if parser.lower_when_value(&l.helper, expr.left) {
+	if expr.kind == .Ternary && expr.left != nil && when_cond_parse_time_safe(&l.helper, expr.left) {
+		if eval_when_cond(&l.helper, expr.left) {
 			expr = expr.right
 		} else {
 			expr = expr.low
@@ -661,5 +660,5 @@ lower_bit_sizes :: proc(l: ^Lower, fields: []^Node) -> []^ast.Expr {
 // parser_const_int folds a lowered constant expression with the production
 // parser's evaluator.
 parser_const_int :: #force_inline proc(l: ^Lower, e: ^ast.Expr) -> (int, bool) {
-	return parser.lower_eval_const_int(&l.helper, e)
+	return eval_parser_const_int(&l.helper, e)
 }

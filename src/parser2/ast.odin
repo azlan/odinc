@@ -2,8 +2,7 @@
 //
 // The official compiler's AST (src/ast.cpp) is a tagged union: every node is
 // one `Ast` struct whose `kind` decides which member of a giant union is
-// active. Our production parser instead builds a declaration-structured
-// `ast.File` directly.
+// active. odinc's sema instead consumes a declaration-structured `ast.File`.
 //
 // A faithful port needs the official shape, not ours: the parser's control
 // flow constantly inspects and rewrites generic nodes (`->kind == Ast_X`,

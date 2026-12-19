@@ -1,11 +1,10 @@
 // lexer2: a faithful Odin port of the official Odin tokenizer
 // (src/tokenizer.cpp of the reference compiler).
 //
-// Unlike src/lexer, this keeps comments and `#+` file
-// tags as tokens and inserts `Token_Semicolon` tokens at newlines: it produces
-// the exact token stream the official parser consumes. It backs the parser2
-// frontend, which is the default; the production parser still uses src/lexer
-// and remains selectable with -parser:production.
+// It keeps comments and `#+` file tags as tokens and inserts
+// `Token_Semicolon` tokens at newlines: it produces the exact token stream the
+// official parser consumes. It is the tokenizer of the parser2 frontend, the
+// compiler's only frontend.
 //
 // The port follows the C++ original closely (same function names, same
 // rune-by-rune state machine, same token kinds) so the two can be diffed

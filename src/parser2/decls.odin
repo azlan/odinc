@@ -4,7 +4,6 @@
 package parser2
 
 import "../diag"
-import "../lexer"
 import "../lexer2"
 import "../source"
 import "core:strings"
@@ -1188,8 +1187,7 @@ parse_file :: proc(p: ^Parser) -> bool {
 	p.out.package_pos = int(package_token.pos)
 
 	// File tags are processed after the package declaration, like the official
-	// parser (they were collected from the token stream above; with the
-	// production lexer they arrive through the adapter as FileTag tokens too).
+	// parser (they were collected from the token stream above).
 	for tag_token in tags {
 		text := tag_token.text
 		if len(text) >= 2 && text[0] == '#' && text[1] == '+' {
@@ -1207,10 +1205,9 @@ parse_file :: proc(p: ^Parser) -> bool {
 	decls_tmp := node_list_make(p.out, 32)
 	if p.error_count == 0 {
 		for p.curr_token.kind != .Token_EOF {
-			// The production lexer consumes `#+` lines anywhere and records
-			// their features, so a tag after the package line (e.g.
-			// `#+feature using-stmt`) is processed here instead of erroring
-			// as the official parser would.
+			// File tags are accepted anywhere, so a tag after the package line
+			// (e.g. `#+feature using-stmt`) is processed here instead of
+			// erroring as the official parser would.
 			if p.curr_token.kind == .Token_FileTag {
 				tag_token := p.curr_token
 				advance_token(p)
@@ -1246,24 +1243,12 @@ parse_file :: proc(p: ^Parser) -> bool {
 }
 
 // parse_official is the parser2 entry point. It mirrors the official
-// compiler's parse_file phase (parser.cpp) but is independent from our
-// production parser. It is the default frontend (see cmd/odinc); the
-// production parser stays available with -parser:production.
-//
-// `tokens` is the official-shaped stream produced by lexer2 (comments, file
-// tags and newline semicolons included). When `lazy` is set, procedure bodies
-// the checker may never reach are kept as token spans (see lazy.odin).
+// compiler's parse_file phase (parser.cpp), consuming the official-shaped
+// token stream produced by lexer2 (comments, file tags and newline semicolons
+// included). When `lazy` is set, procedure bodies the checker may never reach
+// are kept as token spans (see lazy.odin).
 parse_official :: proc(file: ^source.File, tokens: []lexer2.Token, diags: ^diag.List, lazy := false) -> (result: File, ok: bool) {
 	return parse_official_token_stream(file, tokens, diags, lazy)
-}
-
-// parse_official_adapted is the legacy path: adapt the production lexer's
-// token stream to the official shape first. Kept as a reference/fallback
-// while parser2 is experimental (see -parser2-lexer:legacy).
-parse_official_adapted :: proc(file: ^source.File, tokens: []lexer.Token, diags: ^diag.List) -> (result: File, ok: bool) {
-	adapted := adapt_tokens(file, tokens)
-	defer delete(adapted)
-	return parse_official_token_stream(file, adapted, diags, false)
 }
 
 @(private)

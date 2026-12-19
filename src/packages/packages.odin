@@ -9,9 +9,7 @@ import "core:time"
 
 import "../ast"
 import "../diag"
-import "../lexer"
 import "../lexer2"
-import "../parser"
 import "../parser2"
 import arena "../arena"
 import "../source"
@@ -2185,18 +2183,8 @@ nested_seed_for_path :: proc(path: string, file_index: int) -> int {
 	return int(h & 0x3fffffff) * 100000 + file_index * 1000
 }
 
-// parser2_enabled selects the parser2 frontend (with lowering to ast.File)
-// instead of the production parser for every file parsed in this process.
-// parser2 is the default; set_parser_choice in the driver sets this from the
-// startup default, the CLI flag or ODINC_PARSER.
-parser2_enabled: bool
-
-// parser2_legacy_lexer makes parser2 use the retired adapter over the
-// production lexer instead of lexer2 (reference/fallback path).
-parser2_legacy_lexer: bool
-
 // lazy_bodies_enabled defers procedure bodies the checker may never reach to
-// on-demand parsing (see src/parser2/lazy.odin). Only meaningful with parser2.
+// on-demand parsing (see src/parser2/lazy.odin).
 lazy_bodies_enabled: bool
 
 parse_pending_file :: proc(pkg: ^Package, fi: int) {
@@ -2204,72 +2192,36 @@ parse_pending_file :: proc(pkg: ^Package, fi: int) {
 	loc := pf.loc
 	src: source.File
 	source.file_init(&src, loc.path, loc.text)
-	// parser2 over lexer2 does not consume the production lexer's token
-	// stream; skip that pass entirely instead of lexing the file twice.
-	use_lexer2 := parser2_enabled && !parser2_legacy_lexer
-	tokens: []lexer.Token
-	retain_tokens := false
-	if use_lexer2 {
-		pf.lex_ok = true
-	} else {
-		tokens = lexer.lex_all(&src, &pf.diags)
-		pf.lex_ok = len(pf.diags.items) == 0
-	}
+	p2file := new(parser2.File)
+	p2ok: bool
+	lf: ^parser2.Lazy_File
+	l2tokens := lexer2.lex_all(&src, &pf.diags)
+	pf.lex_ok = len(pf.diags.items) == 0
 	if pf.lex_ok {
-		if parser2_enabled {
-			p2file := new(parser2.File)
-			p2ok: bool
-			lf: ^parser2.Lazy_File
-			if parser2_legacy_lexer {
-				p2file^, p2ok = parser2.parse_official_adapted(&src, tokens, &pf.diags)
-			} else {
-				l2tokens := lexer2.lex_all(&src, &pf.diags)
-				pf.lex_ok = len(pf.diags.items) == 0
-				if pf.lex_ok {
-					p2file^, p2ok = parser2.parse_official(&src, l2tokens, &pf.diags, lazy_bodies_enabled)
-				}
-				if p2ok && lazy_bodies_enabled && len(p2file.lazy_bodies) > 0 {
-					// The retained token stream now belongs to the lazy state:
-					// deferred bodies are parsed from it after the pool is done.
-					lf = parser2.lazy_file_init(p2file, l2tokens, src)
-				} else {
-					delete(l2tokens)
-				}
-			}
-			if p2ok {
-				pf.parsed, pf.parse_ok = parser2.lower_file(p2file, &src, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names, lf)
-			}
-			if lf == nil {
-				parser2.destroy_file(p2file)
-				free(p2file)
-			}
-		} else {
-			parsed, parse_ok := parser.parse_with_defined(&src, tokens, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names)
-			pf.parsed = parsed
-			pf.parse_ok = parse_ok
-			if parsed != nil && parsed.lazy_state != nil {
-				// Deferred bodies keep the token stream and the source
-				// positions alive until the checker materializes them.
-				lf := cast(^parser.Lazy_File)parsed.lazy_state
-				lf.tokens = tokens
-				lf.src = src
-				lf.src.line_starts = nil
-				lf.src.file_tags = nil
-				retain_tokens = true
-			}
-		}
-		if !pf.parse_ok && len(pf.diags.items) == 0 {
-			diag.add(&pf.diags, 0, "failed to parse imported file")
-		}
+		p2file^, p2ok = parser2.parse_official(&src, l2tokens, &pf.diags, lazy_bodies_enabled)
+	}
+	if p2ok && lazy_bodies_enabled && len(p2file.lazy_bodies) > 0 {
+		// The retained token stream now belongs to the lazy state:
+		// deferred bodies are parsed from it after the pool is done.
+		lf = parser2.lazy_file_init(p2file, l2tokens, src)
+	} else {
+		delete(l2tokens)
+	}
+	if p2ok {
+		pf.parsed, pf.parse_ok = parser2.lower_file(p2file, &src, &pf.diags, pkg.defined_names, nested_seed_for_path(pkg.path, fi), pkg.type_names, pkg.value_names, lf)
+	}
+	if lf == nil {
+		parser2.destroy_file(p2file)
+		free(p2file)
+	}
+	if !pf.parse_ok && len(pf.diags.items) == 0 {
+		diag.add(&pf.diags, 0, "failed to parse imported file")
 	}
 	for &item in pf.diags.items {
 		line, col := source.location(&src, item.pos)
 		item.file = strings.clone(loc.path, context.allocator)
 		item.line = line
 		item.col = col
-	}
-	if !retain_tokens {
-		delete(tokens)
 	}
 	loc.line_starts = src.line_starts
 	src.line_starts = nil
@@ -2880,29 +2832,19 @@ install_lazy_rewrite :: proc(ctx: ^Load_Context, pkg_index: int, f: ^ast.File, l
 	}
 	st.incremental_rc = ctx.incremental_rc
 	st.sym_cache = ctx.sym_cache
-	if parser2_enabled {
-		lf: ^parser2.Lazy_File
-		for pd in f.procs {
-			if pd.lazy.ctx != nil {
-				lf = cast(^parser2.Lazy_File)pd.lazy.ctx
-				break
-			}
+	lf: ^parser2.Lazy_File
+	for pd in f.procs {
+		if pd.lazy.ctx != nil {
+			lf = cast(^parser2.Lazy_File)pd.lazy.ctx
+			break
 		}
-		if lf == nil || lf.rewrite != nil {
-			free(st)
-			return
-		}
-		lf.rewrite_ctx = rawptr(st)
-		lf.rewrite = lazy_rewrite_body
-	} else {
-		lf := cast(^parser.Lazy_File)f.lazy_state
-		if lf == nil || lf.rewrite != nil {
-			free(st)
-			return
-		}
-		lf.rewrite_ctx = rawptr(st)
-		lf.rewrite = lazy_rewrite_body
 	}
+	if lf == nil || lf.rewrite != nil {
+		free(st)
+		return
+	}
+	lf.rewrite_ctx = rawptr(st)
+	lf.rewrite = lazy_rewrite_body
 	ctx.lazy_retained = true
 }
 
