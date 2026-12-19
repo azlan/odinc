@@ -1126,6 +1126,56 @@ classify_aggregate :: proc(tt: ^types.Table, id: types.ID) -> ([2]Eightbyte_Clas
 	return classes, words
 }
 
+// C ABI view of a foreign procedure's multiple results. The official compiler
+// models the results as a tuple laid out like a struct (natural alignment of
+// each field) and lets the SysV classifier decide: up to two eightbytes come
+// back in RAX/RDX (INTEGER) and XMM0/XMM1 (SSE), anything larger goes through a
+// hidden result pointer in RDI.
+@(private)
+Foreign_Return_Layout :: struct {
+	// Tuple field offsets, parallel to the procedure's returns.
+	offsets: []int,
+	size: int,
+	classes: [2]Eightbyte_Class,
+	words: int,
+	uses_memory: bool,
+}
+
+@(private)
+foreign_return_layout :: proc(tt: ^types.Table, returns: []checked.Return_Info) -> Foreign_Return_Layout {
+	fl := Foreign_Return_Layout{}
+	fl.offsets = make([]int, len(returns))
+	off := 0
+	max_align := 1
+	for ret, i in returns {
+		a := types.align_of(tt, ret.type)
+		if a < 1 {
+			a = 1
+		}
+		off = align_up_int(off, a)
+		fl.offsets[i] = off
+		off += types.size_of(tt, ret.type)
+		if a > max_align {
+			max_align = a
+		}
+	}
+	fl.size = align_up_int(off, max_align)
+	fl.words = (fl.size + 7) / 8
+	if fl.words < 1 {
+		fl.words = 1
+	}
+	if fl.words > 2 {
+		fl.words = 2
+	}
+	fl.uses_memory = fl.size > 16
+	if !fl.uses_memory {
+		for ret, i in returns {
+			classify_type_into(tt, ret.type, fl.offsets[i], &fl.classes)
+		}
+	}
+	return fl
+}
+
 // stack_arg_off is the offset of the next stack-passed argument: the SysV
 // argument area aligns each argument to its natural alignment (at least 8), so
 // a 16-byte __int128 aggregate lands on 16 and an over-aligned struct or a
@@ -1194,12 +1244,12 @@ map_aggregate_words :: proc(classes: [2]Eightbyte_Class, words: int) -> (out: [2
 // large aggregate return consumes the first integer register as a hidden result
 // pointer.
 @(private)
-classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return: bool, arg_types: []types.ID, has_context: bool = false, is_foreign: bool = false) -> Call_Layout {
+classify_arguments :: proc(tt: ^types.Table, return_type: types.ID, multi_return: bool, arg_types: []types.ID, has_context: bool = false, is_foreign: bool = false, force_sret: bool = false) -> Call_Layout {
 	locations := make([]Arg_Location, len(arg_types))
 	reg_used := 0
 	xmm_used := 0
 	ret_kind := types.kind_of(tt, return_type)
-	uses_sret := !multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix) && types.size_of(tt, return_type) > 16
+	uses_sret := force_sret || (!multi_return && (ret_kind == .Struct || ret_kind == .Array || ret_kind == .Union || ret_kind == .Complex64 || ret_kind == .Complex128 || ret_kind == .Simd || ret_kind == .Dynamic || ret_kind == .Map || ret_kind == .Quaternion64 || ret_kind == .Quaternion128 || ret_kind == .Quaternion256 || ret_kind == .Soa || ret_kind == .Matrix) && types.size_of(tt, return_type) > 16)
 	if multi_return || uses_sret {
 		reg_used = 1
 	}
@@ -1448,6 +1498,8 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 	callee_multi := false
 	callee_has_context := false
 	callee_is_foreign := false
+	foreign_multi := false
+	foreign_layout: Foreign_Return_Layout
 	llvm_f16_wrap := false
 	indirect_returns := make([dynamic]checked.Return_Info, 0, 0)
 	defer delete(indirect_returns)
@@ -1474,6 +1526,14 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		}
 		callee_param_count = callee_proc.param_count
 		callee_multi = len(callee_proc.returns) > 1
+		foreign_multi = callee_is_foreign && callee_multi
+	}
+	if foreign_multi {
+		foreign_layout = foreign_return_layout(tt, callee_proc.returns[:])
+	}
+	// Proc-scope defer: block-scope defer would free the offsets before use.
+	defer if foreign_multi {
+		delete(foreign_layout.offsets)
 	}
 
 	if callee_proc != nil && callee_proc.name == "__builtin$read_cycle_counter" {
@@ -1514,16 +1574,23 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			arg_types[i] = arg.type
 		}
 	}
-	layout := classify_arguments(tt, ret_type, callee_multi, arg_types, callee_has_context, callee_is_foreign)
+	layout := classify_arguments(tt, ret_type, callee_multi && !foreign_multi, arg_types, callee_has_context, callee_is_foreign, foreign_multi && foreign_layout.uses_memory)
 	defer delete(layout.locations)
 
 	ret_temp_off := 0
+	c_ret_off := 0
 	if layout.uses_multi_out {
 		if is_indirect {
 			ret_temp_off = alloc_temp(p, return_buffer_size(tt, indirect_returns[:]))
 		} else {
 			ret_temp_off = alloc_temp(p, return_buffer_size(tt, callee_proc.returns[:]))
 		}
+	} else if foreign_multi {
+		// The internal result buffer keeps its own slot layout; the C ABI
+		// result (registers or hidden pointer memory) is staged separately
+		// and scattered into it after the call.
+		ret_temp_off = alloc_temp(p, return_buffer_size(tt, callee_proc.returns[:]))
+		c_ret_off = alloc_temp(p, max(foreign_layout.size, 8))
 	} else if layout.uses_sret {
 		ret_temp_off = alloc_temp(p, types.size_of(tt, ret_type))
 	}
@@ -1709,7 +1776,11 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 			mov_r64_m64(e, ARG_REGS[loc.word_reg[w]], .RBP, src_disp + i32(w * 8))
 		}
 	}
-	if layout.uses_sret || layout.uses_multi_out {
+	if foreign_multi && foreign_layout.uses_memory {
+		// C ABI: the hidden result pointer is the first integer argument and
+		// addresses the tuple's C layout, not the internal slot buffer.
+		lea_r64_m64(e, ARG_REGS[0], .RBP, -i32(c_ret_off))
+	} else if layout.uses_sret || layout.uses_multi_out {
 		lea_r64_m64(e, ARG_REGS[0], .RBP, -i32(ret_temp_off))
 	}
 	if layout.has_context {
@@ -1793,6 +1864,47 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		if is_int_scalar_kind(call_ret_kind) {
 			emit_normalize_rax(e, call_ret_kind)
 		}
+	}
+
+	if foreign_multi {
+		// Spill the C ABI eightbytes to the staged tuple image (the callee
+		// already wrote it for the memory class), then scatter each result
+		// into its internal-buffer slot so the rest of the emitter (and SSA
+		// procedure boundaries) see the usual layout.
+		if !foreign_layout.uses_memory {
+			words_map, _, _ := map_aggregate_words(foreign_layout.classes, foreign_layout.words)
+			for w in 0 ..< foreign_layout.words {
+				wm := words_map[w]
+				if wm.reg < 0 {
+					continue
+				}
+				disp := -i32(c_ret_off) + i32(w * 8)
+				if wm.is_float {
+					if wm.high {
+						movhps_m64_xmm(e, .RBP, disp, Xmm(u8(wm.reg)))
+					} else {
+						movsd_m64_xmm(e, .RBP, disp, Xmm(u8(wm.reg)))
+					}
+				} else if wm.reg == 0 {
+					mov_m64_r64(e, .RBP, disp, .RAX)
+				} else {
+					mov_m64_r64(e, .RBP, disp, .RDX)
+				}
+			}
+		}
+		cursor := 0
+		for ret, i in callee_proc.returns {
+			slot := return_slot_offset(tt, ret.type, &cursor)
+			emit_copy_rbp_to_rbp(e, -i32(c_ret_off) + i32(foreign_layout.offsets[i]), -i32(ret_temp_off) + i32(slot), types.size_of(tt, ret.type))
+		}
+		if call_expr.single_optional {
+			first_type := call_return_type_at(p, call_expr, 0)
+			first_cursor := 0
+			first_off := return_slot_offset(tt, first_type, &first_cursor)
+			emit_load_value_from_rbp(p, first_type, -i32(ret_temp_off) + i32(first_off))
+			return 0
+		}
+		return ret_temp_off
 	}
 
 	if layout.uses_multi_out {

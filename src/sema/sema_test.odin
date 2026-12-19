@@ -544,6 +544,42 @@ main :: proc() -> int {
 }
 
 @(test)
+test_check_foreign_multi_return :: proc(t: ^testing.T) {
+	file: source.File
+	defer source.file_destroy(&file)
+	diags: diag.List
+	defer diag.destroy(&diags)
+
+	program, ok := check_text(&file, `package main
+foreign import libc "system:c"
+foreign libc {
+	divmod :: proc(a, b: i32) -> (q: i32, r: i32) ---
+}
+main :: proc() {
+	q, r := divmod(7, 2)
+	_, _ = q, r
+}`, &diags)
+	defer checked.destroy_program(&program)
+
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, len(diags.items), 0)
+	pi := proc_index(&program, "divmod")
+	testing.expect(t, pi >= 0)
+	if pi < 0 {
+		return
+	}
+	testing.expect(t, program.procs[pi].is_foreign)
+	testing.expect_value(t, len(program.procs[pi].returns), 2)
+	testing.expect_value(t, program.procs[pi].returns[0].type, types.I32)
+	testing.expect_value(t, program.procs[pi].returns[1].type, types.I32)
+	testing.expect_value(t, program.procs[pi].returns[0].name, "q")
+	testing.expect_value(t, program.procs[pi].returns[1].name, "r")
+}
+
+@(test)
 test_check_variadic_errors :: proc(t: ^testing.T) {
 	// NOTE: the type-mismatch cases use a '..int' variadic. With '..any'
 	// (as in test_check_variadic_foreign_calls) the official compiler
@@ -1574,10 +1610,6 @@ main :: proc() {}`, "duplicate result name"},
 		{`package main
 f :: proc() -> (int, int) { return 1, true }
 main :: proc() {}`, "cannot return value of type bool"},
-		{`package main
-foreign import libc "system:c"
-foreign libc { f :: proc() -> (int, int) --- }
-main :: proc() {}`, "foreign procedures with multiple return values"},
 	}
 	for tc in cases {
 		f: source.File

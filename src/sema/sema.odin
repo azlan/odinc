@@ -35411,15 +35411,6 @@ types.add_alias(&program.types, cd.name, tid)
 			cp.return_type = types.VOID
 		}
 
-		if apd.is_foreign && len(cp.returns) > 1 {
-			pos := apd.pos
-			if len(apd.returns) > 0 {
-				pos = apd.returns[0].name_pos
-			}
-			diag.add(diags, pos, "foreign procedures with multiple return values are not supported yet")
-			valid = false
-		}
-
 		if apd.name == "main" {
 			if apd.is_foreign {
 				diag.add(diags, apd.name_pos, "entry point 'main' cannot be foreign")
