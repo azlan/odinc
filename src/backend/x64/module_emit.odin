@@ -731,6 +731,14 @@ ensure_aggregate_loadable :: proc(p: ^Proc_Builder, size: int) {
 @(private)
 emit_copy_bytes :: proc(e: ^Emitter, size: int) {
 	off := 0
+	// 16-byte blocks go through an XMM scratch register: one load/store pair
+	// instead of two GPR pairs. XMM15 is not used anywhere else in the direct
+	// emitter (XMM0-5 are the helpers' scratch, see docs/xmm_registers.md).
+	for off + 16 <= size {
+		movups_xmm_m128(e, .XMM15, .RAX, i32(off))
+		movups_m128_xmm(e, .RCX, i32(off), .XMM15)
+		off += 16
+	}
 	for off + 8 <= size {
 		mov_r64_m64(e, .R8, .RAX, i32(off))
 		mov_m64_r64(e, .RCX, i32(off), .R8)
