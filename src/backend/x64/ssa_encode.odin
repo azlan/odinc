@@ -476,6 +476,110 @@ enc_vec_shift :: proc(s: ^M_Encoder, inst: ^M_Instr, acc: Xmm, esize: int) {
 	}
 }
 
+// enc_vec_reduce reduces all lanes of a Vec128 source to one scalar lane.
+// Bitwise reductions of byte lanes fold the register halves with shifts; every
+// other op walks the lanes through the red zone exactly like the direct
+// emitter.
+@(private)
+enc_vec_reduce :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	enc_load_vec(s, inst.a, .XMM0)
+	lane := types.kind_of(s.tt, inst.type)
+	esize := types.size_of(s.tt, inst.type)
+	if esize <= 0 {
+		esize = 1
+	}
+	op := ir.Vec_Reduce_Op(inst.op2)
+	if esize == 1 && (op == .And || op == .Or || op == .Xor) {
+		// After folding by 8,4,2,1 every byte holds the OR (AND/XOR) of all
+		// bytes, so the low byte is the whole reduction.
+		for shift := 8; shift >= 1; shift /= 2 {
+			movaps_xmm_xmm(e, .XMM1, .XMM0)
+			psrldq_xmm_imm(e, .XMM1, u8(shift))
+			#partial switch op {
+			case .And: pand_xmm_xmm(e, .XMM0, .XMM1)
+			case .Or:  por_xmm_xmm(e, .XMM0, .XMM1)
+			case .Xor: pxor_xmm_xmm(e, .XMM0, .XMM1)
+			}
+		}
+		movd_r32_xmm(e, .RAX, .XMM0)
+		emit_normalize_rax(e, lane)
+	} else {
+		lanes := 16 / esize
+		// The vector lives in the red zone below rsp; every lane access is
+		// rsp-relative (the frame itself is rbp-relative).
+		movups_m128_xmm(e, .RSP, -16, .XMM0)
+		emit_load_int_from_mem(e, lane, .RSP, -16)
+		for li in 1 ..< lanes {
+			emit_load_int_from_mem_to_reg(e, lane, .RCX, .RSP, -16 + i32(li * esize))
+			#partial switch op {
+			case .Add: add_r64_r64(e, .RAX, .RCX)
+			case .Mul: imul_r64_r64(e, .RAX, .RCX)
+			case .And: and_r64_r64(e, .RAX, .RCX)
+			case .Or:  or_r64_r64(e, .RAX, .RCX)
+			case .Xor: xor_r64_r64(e, .RAX, .RCX)
+			case .Min, .Max:
+				cmp_r64_r64(e, .RAX, .RCX)
+				keep := enc_new_label(s)
+				if op == .Min {
+					if is_signed_int_kind(lane) { enc_jcc(s, .LE, keep) } else { enc_jcc(s, .BE, keep) }
+				} else {
+					if is_signed_int_kind(lane) { enc_jcc(s, .GE, keep) } else { enc_jcc(s, .AE, keep) }
+				}
+				mov_r64_r64(e, .RAX, .RCX)
+				enc_bind(s, keep)
+			}
+		}
+		emit_normalize_rax(e, lane)
+	}
+	enc_store_gp(s, inst.dst, .RAX)
+}
+
+// enc_vec_cmp encodes a lane-wise vector comparison to a mask (all bits set
+// in lanes where the predicate holds). Only equality predicates are selected;
+// the mask width follows the lane width.
+@(private)
+enc_vec_cmp :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	acc := Xmm.XMM0
+	if inst.dst.kind == .XMM {
+		acc = Xmm(u8(inst.dst.id))
+	}
+	pred := ir.Cmp_Pred(inst.op2)
+	lane := enc_vec_lane_kind(s, inst.type)
+	esize := enc_vec_elem_size(s, inst.type)
+	// Load the second source first: it may live in the accumulator's register.
+	enc_load_vec(s, inst.b, .XMM1)
+	enc_load_vec(s, inst.a, acc)
+	if lane == .F32 || lane == .F64 {
+		imm := pred == .Ne ? u8(4) : u8(0)
+		if lane == .F32 {
+			cmpps_xmm_xmm_imm(e, acc, .XMM1, imm)
+		} else {
+			cmppd_xmm_xmm_imm(e, acc, .XMM1, imm)
+		}
+		enc_store_vec(s, inst.dst, acc)
+		return
+	}
+	switch esize {
+	case 1: pcmpeqb_xmm_xmm(e, acc, .XMM1)
+	case 2: pcmpeqw_xmm_xmm(e, acc, .XMM1)
+	case 4: pcmpeqd_xmm_xmm(e, acc, .XMM1)
+	case 8:
+		// Two 32-bit compares: a 64-bit lane matches when both dwords do.
+		pcmpeqd_xmm_xmm(e, acc, .XMM1)
+		pshufd_xmm_xmm_imm(e, .XMM2, acc, 0xB1)
+		pand_xmm_xmm(e, acc, .XMM2)
+	case:
+		panic("ssa: unsupported vector compare width")
+	}
+	if pred == .Ne {
+		pcmpeqd_xmm_xmm(e, .XMM2, .XMM2)
+		pxor_xmm_xmm(e, acc, .XMM2)
+	}
+	enc_store_vec(s, inst.dst, acc)
+}
+
 // --- Scratch clobbers ---
 //
 // Every register except rsp/rbp can be allocated (see ssa_regalloc), so an
@@ -613,6 +717,18 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 	case .Vec_Shuffle:
 		if inst.dst.kind != .XMM {
 			xmm = mxmm(.XMM0)
+		}
+	case .Vec_Reduce:
+		// Horizontal reduction: scalar walk (rax, rcx) over the vector in
+		// xmm0/xmm1.
+		gp = mgp(.RAX, .RCX)
+		xmm = mxmm(.XMM0, .XMM1)
+	case .Vec_Cmp:
+		// XMM1 holds the second source; XMM2 serves the 64-bit and Ne forms.
+		if inst.dst.kind == .XMM {
+			xmm = mxmm(.XMM1, .XMM2)
+		} else {
+			xmm = mxmm(.XMM0, .XMM1, .XMM2)
 		}
 	case .FNeg:
 		xmm = mxmm(.XMM0)
@@ -1066,6 +1182,12 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_load_vec(s, inst.a, acc)
 		pshufd_xmm_xmm_imm(e, acc, acc, u8(inst.imm))
 		enc_store_vec(s, inst.dst, acc)
+
+	case .Vec_Reduce:
+		enc_vec_reduce(s, inst)
+
+	case .Vec_Cmp:
+		enc_vec_cmp(s, inst)
 
 	case .Ext:
 		enc_load_gp(s, inst.a, .RAX)

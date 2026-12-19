@@ -2045,6 +2045,35 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		store(&l.b, ptr, val)
 		return load(&l.b, buf, e.type)
 
+	case .Simd_Select:
+		// Lane-wise select: mask ? a : b. The mask is a comparison's vector
+		// (all-ones or all-zeros per lane).
+		if value_class(l.tt, e.type) != .Vec128 || value_class(l.tt, e.left.type) != .Vec128 ||
+		   len(e.args) != 2 {
+			lower_fail(l, "simd select of unsupported type")
+			return INVALID_VALUE
+		}
+		mask := lower_expr(l, e.left)
+		x := lower_expr(l, e.args[0])
+		y := lower_expr(l, e.args[1])
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return vec_select(&l.b, e.type, mask, x, y)
+
+	case .Simd_Reduce:
+		// Horizontal reduction to one lane. The op index matches the direct
+		// emitter (add, mul, min, max, and, or, xor).
+		if value_class(l.tt, e.left.type) != .Vec128 || e.or_index < 0 || e.or_index > 6 {
+			lower_fail(l, "simd reduce of unsupported type")
+			return INVALID_VALUE
+		}
+		x := lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		return vec_reduce(&l.b, e.type, Vec_Reduce_Op(e.or_index), x)
+
 	case .Ternary:
 		return lower_ternary(l, e)
 
@@ -3358,6 +3387,13 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		// A vector's lanes carry the signedness: simd.shr on signed lanes is an
 		// arithmetic shift (the direct emitter dispatches on the lane kind).
 		signed = simd_lane_signed(l.tt, operand_type)
+	}
+	if value_class(l.tt, operand_type) == .Vec128 {
+		#partial switch op {
+		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+			// Lane-wise compare producing a mask vector.
+			return vec_cmp(&l.b, operand_type, cmp_pred(op, signed), x, y)
+		}
 	}
 	if k == .String && op == .Add {
 		// String '+' is concatenation (the direct emitter's inline concat),

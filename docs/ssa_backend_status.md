@@ -127,8 +127,11 @@ Covered operations (one-word `Int` and `Float` value classes):
   lane shifts by a vector count or a scalar (the uniform-count packed form
   with the direct emitter's scalar fallback), `pshufd` shuffles and general
   lane-granular shuffles (multi-source, sub-dword) through memory temps,
-  vector literals, lane indexing/extract/replace, SIMD transmutes, and
-  SSE + SSEUP parameters/results as one whole XMM register.
+  lane-wise equality/inequality compares to a mask, lane-wise select (built
+  from xor/and/xor), horizontal reductions (and/or/xor by folding, min/max/
+  add/mul by a scalar lane walk), vector literals, lane indexing/extract/
+  replace, SIMD transmutes, and SSE + SSEUP parameters/results as one whole
+  XMM register.
 
 Everything else falls back per procedure to the direct emitter. The fallback
 count is printed with `-show-timings` as
@@ -713,6 +716,9 @@ with 16-byte spill slots. The `_dq_round_simd128` kind set:
 | general shuffle | `_mm_alignr_epi8`, `_mm_unpacklo_epi64`, ... | `Vec_Shuffle` (lane table) | memory temps + lane copies |
 | float vector arithmetic | `simd.add/mul/div` on `f32x4`/`f64x2` | `.Add`/`.Mul`/`.Quo` | `Vec_Add/Sub/Mul/Div` -> `addps`/`addpd`/... |
 | lane extract/replace | `v[i]`, `simd.extract/replace` | temp object + `Elem_Ptr` | `Alloca`/`Store`/`Elem_Ptr`/`Load` |
+| lane compare | `simd.lanes_eq(v, w)` | `Vec_Cmp` | `Vec_Cmp` -> `pcmpeq*` (`cmpps`/`cmppd` for float lanes) |
+| lane select | `simd.select(mask, a, b)` | `Vec_Select` | `y ^ ((x ^ y) & mask)` from `Vec_Xor`/`Vec_And`/`Mov` |
+| horizontal reduce | `simd.reduce_or/min/max/...` | `Vec_Reduce` | `Vec_Reduce` -> shift-fold or scalar lane walk |
 | multi-return | `return v0, v1, v2, v3` | stores into the hidden result buffer | `Store` -> `movups` |
 
 Also covered on the way: vector literals, SIMD indexing (`v[i]`), SIMD
@@ -761,15 +767,16 @@ emitted / 654 fell back):
 | scalar shift count (`simd.shl(v, n)`) | 0 (not used by the program) | unchanged |
 | float vector add/sub/mul/div | 0 (not used by the program) | unchanged |
 | lane extract/replace | 0 (`_mm_extract_epi32` is inlined away) | unchanged |
+| lane compare/select/reduce | +2 (1045/646): `bytes.index_byte`, `bytes.last_index_byte` | unchanged |
 
-The general shuffle is the only kind that flips procedures in the crypto
-program; it expands to memory temps and per-lane copies using MIR ops that
-already existed. The others are validated by `tests/e2e.sh`'s `vec128_ssa`
-case (each against a scalar reference under both backends) and by direct
-differential probes. Vector compares/reductions/permutes and vectors wider
-than 16 bytes remain: the former would flip `bytes.index_byte` and
-`last_index_byte` and needs `Vec_Cmp`/`Vec_Select`/`Vec_Reduce`; the latter is
-blocked on procedures that also need foreign VAES intrinsics.
+The general shuffle and the compare/select/reduce family flip procedures in
+the crypto program; both expand to MIR ops that already existed (the shuffle
+to memory temps and lane copies, the reduce to a shift fold or a scalar walk).
+The remaining kinds are validated by `tests/e2e.sh`'s `vec128_ssa` case (each
+against a scalar reference under both backends) and by direct differential
+probes. Vectors wider than 16 bytes remain blocked on procedures that also
+need foreign VAES intrinsics (`llvm_aesenc_256` and friends), which the SSA
+backend rejects regardless of vector width.
 
 ### M8.55 evidence
 

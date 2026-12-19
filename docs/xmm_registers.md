@@ -198,7 +198,10 @@ lanes one by one with the direct emitter's 64-bit semantics.
 Follow-up kinds landed after the slice: general lane-granular shuffles
 (multi-source and sub-dword, expanded through memory temps), scalar shift
 counts (`simd.shl(v, n)`), float-lane add/sub/mul/div (`addps`/`addpd`/...),
-and lane extract/replace. The merged crypto program gains six procedures
-from the general shuffle (1043 emitted / 648 fell back); the other kinds are
-not used there. Vector compares/reductions/permutes and vectors wider than
-16 bytes remain open.
+lane extract/replace, and the compare/select/reduce family (`pcmpeq*`,
+bitwise select, horizontal reductions). The merged crypto program gains
+eight procedures from the general shuffle and the byte scan (1045 emitted /
+646 fell back): the AES/SHA vector helpers plus `bytes.index_byte` and
+`bytes.last_index_byte`; the other kinds are not used there. Vectors wider
+than 16 bytes remain open: the reachable cases also need foreign VAES
+intrinsics, which the SSA backend rejects regardless of width.

@@ -864,6 +864,57 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg_word(x, word)})
 
+	case .Vec_Cmp:
+		if !sel_is_vec(s, args[0]) || !sel_is_vec(s, args[1]) {
+			sel_fail(s, "vec_cmp of a non-vector value")
+			return
+		}
+		#partial switch ir.Cmp_Pred(inst.op) {
+		case .Eq, .Ne:
+		case:
+			sel_fail(s, "unsupported vector comparison")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, args[0])
+		b := sel_vreg(s, args[1])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Vec_Cmp, type = inst.type, op2 = inst.op, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b)})
+
+	case .Vec_Select:
+		if len(args) != 3 || !sel_is_vec(s, args[0]) || !sel_is_vec(s, args[1]) || !sel_is_vec(s, args[2]) {
+			sel_fail(s, "vec_select of non-vector operands")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		mask := sel_vreg(s, args[0])
+		x := sel_vreg(s, args[1])
+		y := sel_vreg(s, args[2])
+		if s.failed {
+			return
+		}
+		// Bitwise select, dst = y ^ ((x ^ y) & mask), built from existing Vec
+		// ops (no dedicated MIR op). The mask lanes of a comparison are all
+		// ones or all zeros, so this equals the per-lane choice.
+		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg(y)})
+		m_emit(s.mir, M_Instr{op = .Vec_Xor, type = inst.type, dst = m_vreg(v), a = m_vreg(v), b = m_vreg(x)})
+		m_emit(s.mir, M_Instr{op = .Vec_And, type = inst.type, dst = m_vreg(v), a = m_vreg(v), b = m_vreg(mask)})
+		m_emit(s.mir, M_Instr{op = .Vec_Xor, type = inst.type, dst = m_vreg(v), a = m_vreg(v), b = m_vreg(y)})
+
+	case .Vec_Reduce:
+		if !sel_is_vec(s, args[0]) {
+			sel_fail(s, "vec_reduce of a non-vector value")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Vec_Reduce, type = inst.type, op2 = inst.op, dst = m_vreg(v), a = m_vreg(a)})
+
 	case .Vec_Shuffle:
 		if inst.bytes != nil {
 			sel_vec_shuffle_general(s, inst)

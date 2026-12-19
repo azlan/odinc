@@ -981,7 +981,7 @@ _e2e_ssa_vec_and_direct() {
 		return
 	fi
 	local want_proc
-	for want_proc in dq_round shift_checks shuffle_checks; do
+	for want_proc in dq_round shift_checks shuffle_checks find_first find_last; do
 		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
 			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
 			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
@@ -5751,6 +5751,51 @@ fscale :: proc(a, b: simd.f32x4) -> simd.f32x4 {
 	return simd.add(simd.mul(a, b), b)
 }
 
+// Vector compare / select / reduce: a SIMD byte scan.
+_LANE_IDX: simd.u8x16 : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+_LANE_FF: simd.u8x16 : u8(0xff)
+_LANE_00: simd.u8x16 : u8(0)
+
+find_first :: proc(data: []u8, c: u8) -> int {
+	c_vec: simd.u8x16 = c
+	i := 0
+	for ; i + 16 <= len(data); i += 16 {
+		s0 := (^simd.u8x16)(raw_data(data[i:]))^
+		c0 := simd.lanes_eq(s0, c_vec)
+		if simd.reduce_or(c0) > 0 {
+			sel := simd.select(c0, _LANE_IDX, _LANE_FF)
+			off := simd.reduce_min(sel)
+			return i + int(off)
+		}
+	}
+	for ; i < len(data); i += 1 {
+		if data[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+find_last :: proc(data: []u8, c: u8) -> int {
+	c_vec: simd.u8x16 = c
+	i := len(data)
+	for ; i >= 16; i -= 16 {
+		s0 := (^simd.u8x16)(raw_data(data[i - 16:]))^
+		c0 := simd.lanes_eq(s0, c_vec)
+		if simd.reduce_or(c0) > 0 {
+			sel := simd.select(c0, _LANE_IDX, _LANE_00)
+			off := simd.reduce_max(sel)
+			return i - 16 + int(off)
+		}
+	}
+	for ; i > 0; i -= 1 {
+		if data[i - 1] == c {
+			return i - 1
+		}
+	}
+	return -1
+}
+
 // Parallel-move cycle of vector values (the allocator scratch must hold 16 bytes).
 swap_vec :: proc(a, b: simd.u32x4, c: bool) -> (simd.u32x4, simd.u32x4) {
 	a, b := a, b
@@ -5861,6 +5906,7 @@ main :: proc() -> int {
 	if !eq4(lanes(ua), in0) || !eq4(lanes(ub), in1) { return 11 }
 	if rc := shift_checks(); rc != 0 { return rc }
 	if rc := shuffle_checks(); rc != 0 { return rc }
+	if rc := scan_checks(); rc != 0 { return rc }
 	return 0
 }
 
@@ -5894,6 +5940,39 @@ shuffle_checks :: proc() -> int {
 	fs := transmute([4]f32)fscale(transmute(simd.f32x4)fa, transmute(simd.f32x4)fb)
 	for i in 0 ..< 4 {
 		if fs[i] != fa[i] * fb[i] + fb[i] { return 4 }
+	}
+	return 0
+}
+
+scan_checks :: proc() -> int {
+	data: [64]u8
+	for i in 0 ..< 64 {
+		data[i] = u8(i * 3 + 1)
+	}
+	data[7] = 200
+	data[41] = 200
+	data[0] = 0
+	for c in ([5]u8{200, 0, 1, 63, 255}) {
+		want := -1
+		for b, i in data {
+			if b == c {
+				want = i
+				break
+			}
+		}
+		if find_first(data[:], c) != want {
+			return 1
+		}
+		want_last := -1
+		for i := len(data) - 1; i >= 0; i -= 1 {
+			if data[i] == c {
+				want_last = i
+				break
+			}
+		}
+		if find_last(data[:], c) != want_last {
+			return 2
+		}
 	}
 	return 0
 }'

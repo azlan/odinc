@@ -111,6 +111,9 @@ Inst_Kind :: enum u8 {
 	// 16-byte SIMD (Vec128 values).
 	Vec_Shuffle, // op = imm8 lane selector within one source (pshufd form);
 	             // bytes != nil: general lane shuffle (size = lane bytes)
+	Vec_Cmp,     // op = Cmp_Pred; args = x, y; result = mask vector
+	Vec_Select,  // args = mask, a, b; result = mask ? a : b per lane
+	Vec_Reduce,  // op = Vec_Reduce_Op; args = x; result = lane scalar
 
 	// Calls.
 	Call,
@@ -126,6 +129,18 @@ Inst_Kind :: enum u8 {
 	Ret,
 	Unreachable,
 	Trap, // op = Trap_Reason: runtime check failed
+}
+
+// Vec_Reduce_Op selects the horizontal reduction of a vector to a lane. The
+// order matches the checked node's or_index (add, mul, min, max, and, or, xor).
+Vec_Reduce_Op :: enum u8 {
+	Add,
+	Mul,
+	Min,
+	Max,
+	And,
+	Or,
+	Xor,
 }
 
 Cmp_Pred :: enum u8 {
@@ -501,6 +516,25 @@ pair_hi :: proc(b: ^Builder, type: types.ID, x: Value_ID) -> Value_ID {
 vec_shuffle :: proc(b: ^Builder, type: types.ID, x: Value_ID, imm: u8) -> Value_ID {
 	start, n := push_operands(b, []Value_ID{x})
 	return append_inst(b, Inst{kind = .Vec_Shuffle, type = type, op = imm, args_start = start, args_len = n})
+}
+
+// vec_cmp compares two vectors lane-wise, producing a mask vector (all bits
+// set in a lane the predicate holds for).
+vec_cmp :: proc(b: ^Builder, type: types.ID, pred: Cmp_Pred, x, y: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{x, y})
+	return append_inst(b, Inst{kind = .Vec_Cmp, type = type, op = u8(pred), args_start = start, args_len = n})
+}
+
+// vec_select is a lane-wise bitwise select: mask ? a : b.
+vec_select :: proc(b: ^Builder, type: types.ID, mask, x, y: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{mask, x, y})
+	return append_inst(b, Inst{kind = .Vec_Select, type = type, args_start = start, args_len = n})
+}
+
+// vec_reduce reduces a vector to one lane (the result type is the lane type).
+vec_reduce :: proc(b: ^Builder, type: types.ID, op: Vec_Reduce_Op, x: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{x})
+	return append_inst(b, Inst{kind = .Vec_Reduce, type = type, op = u8(op), args_start = start, args_len = n})
 }
 
 // vec_shuffle_general builds a lane-granular shuffle over 16-byte sources:

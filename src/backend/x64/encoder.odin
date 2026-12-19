@@ -887,6 +887,23 @@ movups_m128_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
 // movups xmm, xmm (register form): a full 16-byte copy between XMM registers.
 movups_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x10, u8(dst), u8(src), false) }
 
+// movaps xmm, xmm: 16-byte copy (the register form has no alignment concern).
+movaps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x28, u8(dst), u8(src), false) }
+
+// psrldq xmm, imm8: shift the whole register right by imm bytes, in place.
+psrldq_xmm_imm :: proc(e: ^Emitter, dst: Xmm, imm: u8) {
+	append(&e.code, 0x66)
+	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0x0F, 0x73, 0xC0 | (3 << 3) | (u8(dst) & 0x07), imm)
+}
+
+// pslldq xmm, imm8: shift the whole register left by imm bytes, in place.
+pslldq_xmm_imm :: proc(e: ^Emitter, dst: Xmm, imm: u8) {
+	append(&e.code, 0x66)
+	emit_rex_bits(e, false, false, false, (u8(dst) & 0x08) != 0)
+	append(&e.code, 0x0F, 0x73, 0xC0 | (7 << 3) | (u8(dst) & 0x07), imm)
+}
+
 addps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x58, u8(dst), u8(src), false) }
 
 // Packed integer arithmetic (SSE2): the same operation on every lane.
@@ -900,7 +917,21 @@ psubd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFA, u
 psubq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFB, u8(dst), u8(src), false) }
 pand_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xDB, u8(dst), u8(src), false) }
 
+pcmpeqb_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x74, u8(dst), u8(src), false) }
+pcmpeqw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x75, u8(dst), u8(src), false) }
 pcmpeqd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x76, u8(dst), u8(src), false) }
+pcmpgtb_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x64, u8(dst), u8(src), false) }
+pcmpgtw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x65, u8(dst), u8(src), false) }
+pcmpgtd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x66, u8(dst), u8(src), false) }
+pandn_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xDF, u8(dst), u8(src), false) }
+cmpps_xmm_xmm_imm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) {
+	emit_sse_rr(e, 0, 0xC2, u8(dst), u8(src), false)
+	append(&e.code, imm)
+}
+cmppd_xmm_xmm_imm :: proc(e: ^Emitter, dst, src: Xmm, imm: u8) {
+	emit_sse_rr(e, 0x66, 0xC2, u8(dst), u8(src), false)
+	append(&e.code, imm)
+}
 psllw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF1, u8(dst), u8(src), false) }
 pslld_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF2, u8(dst), u8(src), false) }
 psllq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF3, u8(dst), u8(src), false) }

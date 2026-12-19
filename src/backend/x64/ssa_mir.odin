@@ -78,6 +78,8 @@ M_Op :: enum u8 {
 	Vec_Shr,     // dst = a >> b, packed lane logical shift right (psrl*)
 	Vec_Shr_A,   // dst = a >> b, packed lane arithmetic shift right (psra*)
 	Vec_Shuffle, // dst = pshufd(a, imm8)
+	Vec_Reduce,  // dst = horizontal reduce of a; op2 = ir.Vec_Reduce_Op
+	Vec_Cmp,     // dst = lane-wise compare of a and b; op2 = ir.Cmp_Pred
 
 	// Conversions.
 	Ext,     // dst = extend a; type = dst, type2 = src, op2 = 1 when signed
@@ -260,6 +262,8 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Vec_Shr: return "vec_shr"
 	case .Vec_Shr_A: return "vec_shr_a"
 	case .Vec_Shuffle: return "vec_shuffle"
+	case .Vec_Reduce: return "vec_reduce"
+	case .Vec_Cmp: return "vec_cmp"
 	case .Ext: return "ext"
 	case .Trunc: return "trunc"
 	case .Bitcast_Int_Float: return "bitcast_i_f"
