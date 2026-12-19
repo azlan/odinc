@@ -24978,7 +24978,12 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 			if !elem_ok {
 				return nil
 			}
-			arr_id = types.add_array(&c.program.types, elem_id, len(e.args))
+			// `#simd[?]T{...}` infers the lane count, like `[?]T`.
+			if e.type_expr.kind == .Simd {
+				arr_id = types.add_simd(&c.program.types, elem_id, len(e.args))
+			} else {
+				arr_id = types.add_array(&c.program.types, elem_id, len(e.args))
+			}
 		} else {
 			arr_id, arr_ok = resolve_type_expr(&c.program.types, e.type_expr, c.diags, "array type")
 			if !arr_ok {
@@ -25074,8 +25079,29 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 		info := types.info_of(&c.program.types, lit_base)
 		elem_type := info.elem
 		n := info.array_len
-		if len(e.args) > n || (len(e.args) < n && e.arg_names == nil && len(e.args) > 0 && types.kind_of(&c.program.types, lit_base) != .Soa) {
-						diag.add(c.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, n, len(e.args))
+		// A call returning several values expands into several elements
+		// (#simd[4]int{two(), 5, 6}).
+		multi_expand := false
+		got_count := len(e.args)
+		if e.arg_names == nil && e.key_exprs == nil {
+			gc := 0
+			for arg in e.args {
+				if arg == nil {
+					gc += 1
+					continue
+				}
+				mc := ast_multi_call_count(c, arg)
+				if mc > 1 {
+					multi_expand = true
+				}
+				gc += max(mc, 1)
+			}
+			if multi_expand {
+				got_count = gc
+			}
+		}
+		if got_count > n || (got_count < n && e.arg_names == nil && len(e.args) > 0 && types.kind_of(&c.program.types, lit_base) != .Soa && types.kind_of(&c.program.types, lit_base) != .Simd) {
+						diag.add(c.diags, e.pos, "array literal for %s expects %d element(s), got %d", info.name, n, got_count)
 			return nil
 		}
 		out := new_expr(c)
@@ -25085,8 +25111,42 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 		if n > 0 {
 			out.args = make([]^checked.Expr, n)
 		}
+		slot_cur := 0
 		for arg, i in e.args {
 			if arg == nil {
+				continue
+			}
+			if multi_expand && ast_multi_call_count(c, arg) > 1 {
+				ca_mv := check_expr_impl(c, arg, false, true)
+				if ca_mv == nil {
+					return nil
+				}
+				cnt_mv := call_return_count(c, ca_mv)
+				if cnt_mv <= 1 {
+					diag.add(c.diags, arg.pos, "procedure call does not return multiple values for array literal expansion")
+					return nil
+				}
+				for j in 0 ..< cnt_mv {
+					rt_mv := call_return_type_at(c, ca_mv, j)
+					mr_mv := new_expr(c)
+					mr_mv.kind = .Multi_Result
+					mr_mv.pos = arg.pos
+					mr_mv.left = ca_mv
+					mr_mv.or_index = j
+					mr_mv.type = rt_mv
+					if !coerce_expr(c, mr_mv, elem_type) {
+						diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", slot_cur + 1, type_name(&c.program.types, rt_mv), type_name(&c.program.types, elem_type))
+						return nil
+					}
+					slot_mv := slot_cur
+					if types.kind_of(&c.program.types, lit_base) == .Matrix && info.mat_cols > 0 {
+						slot_mv = slot_cur if info.mat_row_major else (slot_cur % info.mat_cols) * info.mat_rows + slot_cur / info.mat_cols
+					}
+					if slot_mv >= 0 && slot_mv < n {
+						out.args[slot_mv] = mr_mv
+					}
+					slot_cur += 1
+				}
 				continue
 			}
 			convert_brace_literal(c, arg, elem_type)
@@ -25101,11 +25161,14 @@ diag.add(c.diags, e.pos, "struct '%s' expects %d field(s), got %d", e.name, len(
 				diag.add(c.diags, arg.pos, "array element %d has type %s, expected %s", i + 1, type_name(&c.program.types, ca.type), type_name(&c.program.types, elem_type))
 				return nil
 			}
-			slot_al := i
+			slot_al := slot_cur
 			if types.kind_of(&c.program.types, lit_base) == .Matrix && info.mat_cols > 0 {
-				slot_al = i if info.mat_row_major else (i % info.mat_cols) * info.mat_rows + i / info.mat_cols
+				slot_al = slot_cur if info.mat_row_major else (slot_cur % info.mat_cols) * info.mat_rows + slot_cur / info.mat_cols
 			}
-			out.args[slot_al] = ca
+			if slot_al >= 0 && slot_al < n {
+				out.args[slot_al] = ca
+			}
+			slot_cur += 1
 		}
 		if is_slice_lit {
 			wrapped := new_expr(c)
@@ -27146,18 +27209,33 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 							resize(&c.diags.items, saved_nd_pp)
 						}
 					}
-					if sc < 0 && i < len(e.args) && (e.args[i].kind == .Set_Literal || e.args[i].kind == .Struct_Literal || e.args[i].kind == .Array_Literal) {
+					if sc < 0 && i < len(e.args) && (e.args[i].kind == .Set_Literal || e.args[i].kind == .Struct_Literal || e.args[i].kind == .Array_Literal || (e.args[i].kind == .Address_Of && e.args[i].left != nil && (e.args[i].left.kind == .Set_Literal || e.args[i].left.kind == .Struct_Literal || e.args[i].left.kind == .Array_Literal))) {
 						// Brace literals were checked against a positional expected
 						// type; re-check against this candidate's parameter type
 						// (matters for named arguments in proc groups).
 						saved_nd_rc := len(c.diags.items)
 						saved_exp_rc := c.expected_type
 						saved_kind_rc := e.args[i].kind
+						// An address-of literal has its inner brace literal
+						// rewritten by the check; restore it too so the next
+						// candidate starts from the original AST.
+						inner_rc: ^ast.Expr = nil
+						inner_kind_rc: ast.Expr_Kind
+						inner_name_rc := ""
+						if e.args[i].kind == .Address_Of && e.args[i].left != nil {
+							inner_rc = e.args[i].left
+							inner_kind_rc = inner_rc.kind
+							inner_name_rc = inner_rc.name
+						}
 						convert_brace_literal(c, e.args[i], want_arg)
 						c.expected_type = want_arg
 						rechecked_rc := check_expr(c, e.args[i], false)
 						c.expected_type = saved_exp_rc
 						e.args[i].kind = saved_kind_rc
+						if inner_rc != nil {
+							inner_rc.kind = inner_kind_rc
+							inner_rc.name = inner_name_rc
+						}
 						if rechecked_rc != nil {
 							sc_rc := arg_compat_score(c, rechecked_rc, want_arg)
 							resize(&c.diags.items, saved_nd_rc)
@@ -28703,6 +28781,45 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			}
 			return out_va
 		}
+		}
+		if call_cb == "stack_pointer" || call_cb == "frame_address" || call_cb == "return_address" || call_cb == "address_of_return_address" {
+			stub_name_sa := fmt.aprintf("__builtin$%s", call_cb)
+			callee_is_stub_sa := callee_index >= 0 && callee_index < len(c.program.procs) && c.program.procs[callee_index].name == stub_name_sa
+			if callee_index < 0 || callee_is_stub_sa {
+			stub_idx_sa := ensure_stub_proc(c, stub_name_sa)
+			if stub_idx_sa < 0 {
+				diag.add(c.diags, e.pos, "unknown builtin '%s'", call_cb)
+				return nil
+			}
+			level_sa := 0
+			if len(e.args) > 1 {
+				diag.add(c.diags, e.pos, "'%s' expects at most 1 argument, got %d", call_cb, len(e.args))
+				return nil
+			}
+			if len(e.args) == 1 {
+				la_sa := check_expr(c, e.args[0], false)
+				if la_sa == nil {
+					return nil
+				}
+				lv_sa, lv_sa_ok := checked_const_int_value(la_sa)
+				if !lv_sa_ok {
+					diag.add(c.diags, e.args[0].pos, "'%s' level must be a constant integer", call_cb)
+					return nil
+				}
+				level_sa = int(i64(lv_sa))
+			}
+			out_sa := new_expr(c)
+			out_sa.kind = .Call
+			out_sa.pos = e.pos
+			out_sa.callee = stub_idx_sa
+			out_sa.type = types.RAWPTR
+			out_sa.or_index = 0 if call_cb == "stack_pointer" else (1 if call_cb == "frame_address" else (2 if call_cb == "return_address" else 3))
+			if out_sa.or_index == 3 {
+				out_sa.type = types.add_pointer(&c.program.types, types.RAWPTR)
+			}
+			out_sa.int_value = u64(level_sa)
+			return out_sa
+			}
 		}
 		if callee_index < 0 && (call_cb == "overflow_add" || call_cb == "overflow_sub" || call_cb == "overflow_mul") {
 			if len(e.args) != 2 {
@@ -35206,6 +35323,8 @@ ensure_stub_proc :: proc(c: ^Checker, name: string) -> int {
 		make_stub_proc(c.program, tt_s, name, []types.ID{types.RAWPTR, types.RAWPTR}, []types.ID{}, -1, types.INVALID)
 	case "__builtin$c_va_arg":
 		make_stub_proc(c.program, tt_s, name, []types.ID{types.RAWPTR}, []types.ID{types.INT}, -1, types.INVALID)
+	case "__builtin$stack_pointer", "__builtin$frame_address", "__builtin$return_address", "__builtin$address_of_return_address":
+		make_stub_proc(c.program, tt_s, name, []types.ID{types.INT}, []types.ID{types.RAWPTR}, -1, types.INVALID)
 	case:
 		return -1
 	}

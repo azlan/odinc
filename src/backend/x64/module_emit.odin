@@ -1576,6 +1576,23 @@ emit_call :: proc(p: ^Proc_Builder, call_expr: ^checked.Expr) -> int {
 		or_r64_r64(e, .RAX, .RCX)
 		return 0
 	}
+	if callee_proc != nil && (callee_proc.name == "__builtin$stack_pointer" || callee_proc.name == "__builtin$frame_address" || callee_proc.name == "__builtin$return_address" || callee_proc.name == "__builtin$address_of_return_address") {
+		level := int(call_expr.int_value)
+		if call_expr.or_index == 0 {
+			mov_r64_r64(e, .RAX, .RSP)
+		} else {
+			mov_r64_r64(e, .RAX, .RBP)
+			for _ in 0 ..< level {
+				mov_r64_m64(e, .RAX, .RAX, 0)
+			}
+			if call_expr.or_index == 2 {
+				mov_r64_m64(e, .RAX, .RAX, 8)
+			} else if call_expr.or_index == 3 {
+				add_r64_imm32(e, .RAX, 8)
+			}
+		}
+		return 0
+	}
 	if callee_proc != nil && callee_proc.name == "__builtin$c_va_start" {
 		emit_c_va_start(p, call_expr)
 		return 0

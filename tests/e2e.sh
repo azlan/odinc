@@ -14929,6 +14929,93 @@ main :: proc() -> int {
 	return 0
 }'
 
+# Multi-value call expansion inside SIMD and matrix literals.
+build_and_run multi_value_in_literal 0 'package main
+three :: proc() -> (f32, f32, f32) { return 1, 2, 3 }
+two :: proc() -> (int, int) { return 7, 8 }
+main :: proc() -> int {
+	m := matrix[2, 2]f32{three(), 4}
+	if m != (matrix[2, 2]f32{1, 2, 3, 4}) { return 1 }
+	n := matrix[2, 2]f32{4, three()}
+	if n != (matrix[2, 2]f32{4, 1, 2, 3}) { return 2 }
+	r := #row_major matrix[2, 3]f32{9, three(), 5, 6}
+	if r != (#row_major matrix[2, 3]f32{9, 1, 2, 3, 5, 6}) { return 3 }
+	a := #simd[4]int{two(), 5, 6}
+	if transmute([4]int)a != ([4]int{7, 8, 5, 6}) { return 4 }
+	b := #simd[4]int{5, two(), 6}
+	if transmute([4]int)b != ([4]int{5, 7, 8, 6}) { return 5 }
+	c := #simd[4]int{two(), 5}
+	if transmute([4]int)c != ([4]int{7, 8, 5, 0}) { return 6 }
+	return 0
+}'
+
+# `#simd[?]T{...}` infers its lane count.
+build_and_run simd_inferred_length 0 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	a := #simd[?]i32{1, 2, 3, 4}
+	if len(a) != 4 { return 1 }
+	if typeid_of(type_of(a)) != typeid_of(#simd[4]i32) { return 2 }
+	if intrinsics.simd_extract(a, 0) != 1 { return 3 }
+	b := #simd[?]f32{1.5, 2.5}
+	if typeid_of(type_of(b)) != typeid_of(#simd[2]f32) { return 4 }
+	if intrinsics.simd_extract(b, 1) != 2.5 { return 5 }
+	return 0
+}'
+
+# stack_pointer/frame_address/return_address/address_of_return_address.
+build_and_run stack_address_builtins 0 'package main
+import "base:intrinsics"
+within :: proc(addr: rawptr, procedure: rawptr) -> bool {
+	return uintptr(procedure) < uintptr(addr) && uintptr(addr) < uintptr(procedure) + 4096
+}
+leaf_return_address :: #force_no_inline proc() -> rawptr { return intrinsics.return_address() }
+return_address_is_in_caller :: #force_no_inline proc() -> bool {
+	ra := leaf_return_address()
+	return within(ra, rawptr(return_address_is_in_caller))
+}
+leaf_level1 :: #force_no_inline proc() -> (ra, fa: rawptr) {
+	return intrinsics.return_address(1), intrinsics.frame_address(1)
+}
+mid :: #force_no_inline proc() -> (ra, fa, own_fa: rawptr) {
+	own_fa = intrinsics.frame_address()
+	ra, fa = leaf_level1()
+	return
+}
+calls_mid :: #force_no_inline proc() -> (ra_ok, fa_ok: bool) {
+	ra, fa, own_fa := mid()
+	return within(ra, rawptr(calls_mid)), fa == own_fa
+}
+address_of_return_address_holds_it :: #force_no_inline proc() -> bool {
+	slot := intrinsics.address_of_return_address()
+	return slot^ == intrinsics.return_address()
+}
+main :: proc() -> int {
+	sp := intrinsics.stack_pointer()
+	fa := intrinsics.frame_address()
+	if !(uintptr(sp) <= uintptr(fa) && uintptr(fa) - uintptr(sp) < 1 << 16) { return 1 }
+	if !return_address_is_in_caller() { return 2 }
+	ra_ok, fa_ok := calls_mid()
+	if !ra_ok { return 3 }
+	if !fa_ok { return 4 }
+	if !address_of_return_address_holds_it() { return 5 }
+	return 0
+}'
+
+# Proc-group overload selection with `&{...}` arguments.
+build_and_run proc_group_address_of_literal 0 'package main
+S :: struct {x, y: int}
+T :: struct {a: f32}
+proc_s :: proc(p: ^S) -> int { return p.y }
+proc_t :: proc(p: ^T) -> int { return int(p.a) }
+proc_string :: proc(s: string) -> int { return -1 }
+group :: proc{proc_s, proc_t, proc_string}
+main :: proc() -> int {
+	if group(&{1, 2}) != 2 { return 1 }
+	if group(&{y = 3}) != 3 { return 2 }
+	return 0
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if odinc_bin build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then

@@ -14,7 +14,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 
 | suite | classification | detail |
 | --- | --- | --- |
-| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 32 the merged harness source has 161 check errors left (from 456 at the start of the round; see the round for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
+| `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After round 32 the merged harness source has 137 check errors left (456 before round 31; see rounds 31 and 32 for the remaining clusters). The subset does not yet build end to end, so no pass count is quoted. |
 | `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
@@ -397,7 +397,7 @@ e2e regressions: `nested_proc_group_call`, `complex_quaternion_constants`,
 ### Round 32 (#soa family)
 
 The merged `tests/internal` program was at 190 check errors at the start of
-this round and is at 161 after it.
+this round and is at 137 after it.
 
 | # | repro | root cause | fix |
 | --- | --- | --- | --- |
@@ -407,9 +407,15 @@ this round and is at 161 after it.
 | 90 | `ELEM :: FIXED[1]` with `FIXED :: #soa[3]P{...}` | constant indexing had no `#soa` case | gather the element out of every column of the stored image |
 | 91 | `SLICE :: #soa[]P{...}` used in a proc | a `#soa` slice constant has no scalar materialization; it was reported as valueless | re-check the declaration expression at the use site (like slice constants) |
 | 92 | `C :: [dynamic; 1]U{0 = U(1)}` | a fixed-capacity dynamic literal is not a plain byte image, so the constant failed to resolve | keep the declaration resolved with its type and re-check the literal at the use site |
+| 93 | `#simd[4]int{two(), 5, 6}` with `two :: proc() -> (int, int)`, `matrix[2,2]f32{three(), 4}` | array-literal elements were counted one per call; a call returning several values expands into several elements | count the expanded arity and emit one `Multi_Result` extraction per element (matrix slot permutation included); `#simd` literals also accept fewer elements than lanes |
+| 94 | `a := #simd[?]i32{1, 2, 3, 4}` | `#simd[?]` was resolved as a plain `[?]` array | infer the lane count into `#simd[N]T` |
+| 95 | `intrinsics.stack_pointer()`, `frame_address(1)`, `return_address(1)`, `address_of_return_address()` | the four builtins were not implemented at all | builtin stubs with the level folded at check time; the x64 direct emitter reads `rsp`, walks the `rbp` chain and reads the return-address slot |
+| 96 | `group(&{1, 2})` with `proc_s :: proc(p: ^S) -> int` in a proc group | the scoring re-check with a candidate parameter type only covered bare brace literals, not `&{...}` | treat address-of-brace literals like brace literals in the scoring re-check (and restore the inner literal afterwards) |
 
 e2e regressions: `soa_fixed_equality`, `soa_layout_stagger`,
-`soa_slice_literal`, `soa_const_index`.
+`soa_slice_literal`, `soa_const_index`, `multi_value_in_literal`,
+`simd_inferred_length`, `stack_address_builtins`,
+`proc_group_address_of_literal`.
 
 Remaining in the merged program: `soa_unzip` (not implemented), promoted
 column access through `using` (`h.x` on a `using ps: #soa[]P`),
