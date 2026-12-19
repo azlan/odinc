@@ -4604,11 +4604,16 @@ emit_swizzle_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	n_ops := 2 if is_shuffle else 1
 	op_temps := make([]int, n_ops)
 	defer delete(op_temps)
+	// Operands may contain nested vector operations: they must not consume a
+	// destination hint meant for this swizzle's result.
+	saved_hint := p.simd_dst_hint
+	p.simd_dst_hint = 0
 	for op, oi in expr.args {
 		emit_expr(p, op)
 		op_temps[oi] = alloc_temp(p, 8)
 		mov_m64_r64(e, .RBP, -i32(op_temps[oi]), .RAX)
 	}
+	p.simd_dst_hint = saved_hint
 	lanes_a := types.info_of(tt, expr.args[0].type).array_len
 	// 128-bit dword swizzle whose lanes all come from one operand: pshufd
 	// does the whole shuffle in one instruction.
@@ -4631,12 +4636,19 @@ emit_swizzle_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 			imm |= u8(src_lane) << (2 * u8(lane))
 		}
 		if ok {
-			out_off := alloc_temp(p, 16)
+			// The pshufd path reads the whole source before storing, so it may
+			// write the destination even when the source is the same local.
+			// The lane loop below interleaves reads and writes and must not.
+			use_hint := p.simd_dst_hint != 0 && !p.simd_dst_used && p.simd_dst_size == out_size
+			out_temp := use_hint ? p.simd_dst_hint : alloc_temp(p, out_size)
+			if use_hint {
+				p.simd_dst_used = true
+			}
 			mov_r64_m64(e, .RAX, .RBP, -i32(op_temps[oi0]))
 			movups_xmm_m128(e, .XMM0, .RAX, 0)
 			pshufd_xmm_xmm_imm(e, .XMM0, .XMM0, imm)
-			movups_m128_xmm(e, .RBP, -i32(out_off), .XMM0)
-			lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
+			movups_m128_xmm(e, .RBP, -i32(out_temp), .XMM0)
+			lea_r64_m64(e, .RAX, .RBP, -i32(out_temp))
 			return
 		}
 	}
@@ -16806,6 +16818,15 @@ emit_stmt :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	p.no_bounds_check = prev_nbc
 }
 
+// True when a RHS expression is a single vector operation whose helper can
+// write its result straight to the assignment destination (the destination
+// hint). Only the top-level operation may consume it: every helper clears the
+// hint while it evaluates operands.
+@(private)
+inline_hint_rhs :: proc(e: ^checked.Expr) -> bool {
+	return e.kind == .Binary || e.kind == .Swizzle || e.kind == .Shuffle
+}
+
 @(private)
 emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 	e := &p.m.e
@@ -16819,7 +16840,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			if is_aggregate_type(p, local_type) {
 				sz_il := types.size_of(&p.m.program.types, local_type)
 				p.simd_dst_used = false
-				if stmt.expr != nil && stmt.expr.kind == .Binary {
+				if stmt.expr != nil && inline_hint_rhs(stmt.expr) {
 					p.simd_dst_hint = -int(local_disp_of(p, stmt.local))
 					p.simd_dst_size = sz_il
 				}
@@ -17195,7 +17216,7 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			// op could write the destination while an enclosing expression
 			// still reads it.
 			p.simd_dst_used = false
-			if direct_a && stmt.expr != nil && stmt.expr.kind == .Binary {
+			if direct_a && stmt.expr != nil && inline_hint_rhs(stmt.expr) {
 				p.simd_dst_hint = -int(local_disp_of(p, stmt.lhs.local))
 				p.simd_dst_size = sz_a
 			}

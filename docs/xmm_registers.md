@@ -78,6 +78,15 @@ So ~4 arithmetic instructions against ~23 moves. The copies are 16-byte
    caught a nested-consumption case when the hint was set for any RHS, which
    is why the hint is now limited to a top-level binary.
 
+3. **Destination forwarding for swizzles.** A top-level swizzle/shuffle RHS
+   also writes its result to the destination, but only when the `pshufd`
+   fast path handles it: that path reads the whole source before storing. The
+   general lane-copy path keeps a temporary because it interleaves reads and
+   writes - with the destination aliasing the source it would read lanes it
+   had already overwritten (the crypto suite's AEAD test caught exactly that
+   in the first version). Deterministic bench: 12,473.6 -> 12,450.0 M
+   (-0.19%).
+
 Designs (3) and (4) are the follow-up: the shadow cache needs complete
 clobber tracking, and lowering SIMD locals in the SSA backend is the end
 state. Scalar register allocation is untouched.
