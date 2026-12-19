@@ -1053,59 +1053,63 @@ synthesize_interface_ast :: proc(
 	defer delete(new_globals)
 	defer delete(new_consts)
 
-	for pkg in skipped {
-		for name, rec in procs {
-			if types.package_index_of_name(name) != pkg || have_proc[name] {
-				continue
-			}
-			apd: ast.Proc
-			apd.name = name
-			// The interface path compares the parameter count and reads
-			// default expressions positionally; this slice must match.
-			apd.params = make([]ast.Param, rec.param_count)
-			apd.is_init = rec.is_init
-			apd.is_fini = rec.is_fini
-			apd.is_export = rec.is_export
-			apd.export_name = rec.export_name
-			apd.is_foreign = rec.is_foreign
-			apd.is_stub = rec.is_stub
-			apd.is_asm = rec.is_asm
-			apd.no_bounds_check = rec.no_bounds_check
-			apd.contextless = !rec.has_context
-			append(&new_procs, apd)
-			have_proc[name] = true
+	// Declarations are walked once and filtered by package, not per package:
+	// the payload holds thousands of names and the skipped set is large.
+	for name, rec in procs {
+		pkg := types.package_index_of_name(name)
+		if pkg < 0 || !skipped[pkg] || have_proc[name] {
+			continue
 		}
-		for name in globals {
-			if types.package_index_of_name(name) != pkg || have_global[name] {
-				continue
-			}
-			append(&new_globals, ast.Global_Decl{name = name})
-			have_global[name] = true
+		apd: ast.Proc
+		apd.name = name
+		// The interface path compares the parameter count and reads
+		// default expressions positionally; this slice must match.
+		apd.params = make([]ast.Param, rec.param_count)
+		apd.is_init = rec.is_init
+		apd.is_fini = rec.is_fini
+		apd.is_export = rec.is_export
+		apd.export_name = rec.export_name
+		apd.is_foreign = rec.is_foreign
+		apd.is_stub = rec.is_stub
+		apd.is_asm = rec.is_asm
+		apd.no_bounds_check = rec.no_bounds_check
+		apd.contextless = !rec.has_context
+		append(&new_procs, apd)
+		have_proc[name] = true
+	}
+	for name in globals {
+		pkg := types.package_index_of_name(name)
+		if pkg < 0 || !skipped[pkg] || have_global[name] {
+			continue
 		}
-		for name in consts {
-			if types.package_index_of_name(name) != pkg || have_const[name] {
-				continue
-			}
-			// Global constant values are recorded under the global's name too;
-			// a constant shell must not duplicate another top-level name.
-			if have_global[name] || have_proc[name] {
-				continue
-			}
-			append(&new_consts, ast.Const_Decl{name = name})
-			have_const[name] = true
+		append(&new_globals, ast.Global_Decl{name = name})
+		have_global[name] = true
+	}
+	for name in consts {
+		pkg := types.package_index_of_name(name)
+		if pkg < 0 || !skipped[pkg] || have_const[name] {
+			continue
 		}
-		// Type aliases travel in the alias map, not the constant payload: a
-		// shell with the alias name lets the const pass resolve it from there.
-		for name in t.aliases {
-			if types.package_index_of_name(name) != pkg || have_const[name] {
-				continue
-			}
-			if have_global[name] || have_proc[name] {
-				continue
-			}
-			append(&new_consts, ast.Const_Decl{name = name})
-			have_const[name] = true
+		// Global constant values are recorded under the global's name too;
+		// a constant shell must not duplicate another top-level name.
+		if have_global[name] || have_proc[name] {
+			continue
 		}
+		append(&new_consts, ast.Const_Decl{name = name})
+		have_const[name] = true
+	}
+	// Type aliases travel in the alias map, not the constant payload: a
+	// shell with the alias name lets the const pass resolve it from there.
+	for name in t.aliases {
+		pkg := types.package_index_of_name(name)
+		if pkg < 0 || !skipped[pkg] || have_const[name] {
+			continue
+		}
+		if have_global[name] || have_proc[name] {
+			continue
+		}
+		append(&new_consts, ast.Const_Decl{name = name})
+		have_const[name] = true
 	}
 	file.procs = new_procs[:]
 	file.globals = new_globals[:]
