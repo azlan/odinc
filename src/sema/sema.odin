@@ -21861,6 +21861,8 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 						}
 					}
 				}
+				// `matrix in map` is a map membership test, not a matrix op.
+				if !((e.binary_op == .In || e.binary_op == .Not_In) && types.kind_of(&c.program.types, strip_distinct_id(&c.program.types, right.type)) == .Map) {
 				switch e.binary_op {
 				case .Add, .Sub:
 					if lk_m == .Matrix && rk_m == .Matrix && lb_m == rb_m {
@@ -22031,6 +22033,7 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 				case .Quo, .Rem, .And, .Or, .Xor, .Lt, .Le, .Gt, .Ge, .LAnd, .LOr, .In, .AndNot, .Shl, .Shr, .Not_In, .Mod:
 					diag.add(c.diags, e.pos, "Operator is not allowed with matrix types, got %s and %s", type_name(&c.program.types, left.type), type_name(&c.program.types, right.type))
 					return nil
+				}
 				}
 			}
 		}
@@ -23239,10 +23242,6 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 			base_kind = .Map
 		}
 		if base_kind == .Map {
-			index := check_expr(c, e.right, false)
-			if index == nil {
-				return nil
-			}
 			map_id := base.type
 			if types.kind_of(&c.program.types, map_id) == .Pointer {
 				map_id = types.elem_of(&c.program.types, map_id)
@@ -23251,6 +23250,14 @@ diag.add(c.diags, e.pos, "field access requires a struct or pointer to struct, g
 				map_id = types.elem_of(&c.program.types, map_id)
 			}
 			key_type := types.info_of(&c.program.types, map_id).key_elem
+			// The key type guides untyped literals (`m[{1, 2}] = 3`).
+			saved_exp_mi := c.expected_type
+			c.expected_type = key_type
+			index := check_expr(c, e.right, false)
+			c.expected_type = saved_exp_mi
+			if index == nil {
+				return nil
+			}
 			if !coerce_expr(c, index, key_type) {
 				diag.add(c.diags, e.right.pos, "map key has type %s, expected %s", type_name(&c.program.types, index.type), type_name(&c.program.types, key_type))
 				return nil

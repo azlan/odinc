@@ -278,6 +278,16 @@ Both directories now pass (`test_issue_const_array_broadcast`, `test_issue_6302`
 `test_issue_8177` now passes completely (the "startup panic" was a failing
 `expect` on the wrong slice length).
 
+### Round 20 (map keys with aggregate types)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 60 | `m[{matrix[2,2]f32{...}, matrix[2,2]f32{...}}] = 3` (`test_issue_7875_7471`) | a map index's key expression was checked without the key type as the expected type, so an untyped brace literal resolved to a default bit_set ("set elements must be enum or integer values, got matrix") | the map key type is the expected type while the index expression is checked |
+| 61 | `k in rules` with `k: matrix` (`test_issue_8729`) | the matrix binary block intercepted `in`/`not_in` and rejected them as matrix operators | map membership is left to the general map handling |
+
+`test_issue_8729` passes; `test_issue_7875_7471` now builds and 5 of its 6 test
+procs pass (the remaining one is SIMD float key hashing of signed zero).
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where

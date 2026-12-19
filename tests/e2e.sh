@@ -10571,6 +10571,26 @@ main :: proc() -> int {
 	return 42
 }'
 
+# A map index or membership test with an aggregate key: the key type guides
+# untyped literals, and a matrix key is a map key, not a matrix operand.
+build_and_run matrix_map_keys 42 'package main
+mat2 :: distinct matrix[2, 2]u8
+main :: proc() -> int {
+	m := make(map[[2]matrix[2, 2]f32]int)
+	defer delete(m)
+	m[{matrix[2, 2]f32{1, 0, 0, 1}, matrix[2, 2]f32{2, 0, 0, 2}}] = 3
+	if m[{matrix[2, 2]f32{1, 0, 0, 1}, matrix[2, 2]f32{2, 0, 0, 2}}] != 3 { return 1 }
+	rules: map[mat2]int
+	defer delete(rules)
+	a := mat2{1, 2, 3, 4}
+	rules[a] = 5
+	if !(a in rules) { return 2 }
+	if a not_in rules { return 3 }
+	b := mat2{9, 9, 9, 9}
+	if b in rules { return 4 }
+	return 42
+}'
+
 # #load_directory embeds the regular files of a directory (sorted by name,
 # subdirectories skipped) as a []File_Info.
 LOAD_DIR_FIX="$TMP/load_dir_fix"
