@@ -146,31 +146,60 @@ er_u8 :: proc(r: ^Export_Reader) -> u8 {
 	return v
 }
 
+// The multi-byte readers check the remaining length once and then compose the
+// value from the bytes. The explicit length check is the only bound they need,
+// so the indexed reads are marked unchecked instead of paying the compiler's
+// per-byte bounds check on top (the byte-at-a-time er_u8 loop was measurable in
+// interface import profiles).
 @(private)
-er_u16 :: proc(r: ^Export_Reader) -> u16 {
-	v := u16(0)
-	for i in 0 ..< 2 {
-		v |= u16(er_u8(r)) << uint(i * 8)
+er_u16 :: proc(r: ^Export_Reader) -> u16 #no_bounds_check {
+	if r.err != .None {
+		return 0
 	}
-	return v
+	if r.pos < 0 || r.pos + 2 > len(r.data) {
+		r.err = .Truncated
+		return 0
+	}
+	p := r.pos
+	r.pos = p + 2
+	return u16(r.data[p]) | u16(r.data[p + 1]) << 8
 }
 
 @(private)
-er_u32 :: proc(r: ^Export_Reader) -> u32 {
-	v := u32(0)
-	for i in 0 ..< 4 {
-		v |= u32(er_u8(r)) << uint(i * 8)
+er_u32 :: proc(r: ^Export_Reader) -> u32 #no_bounds_check {
+	if r.err != .None {
+		return 0
 	}
-	return v
+	if r.pos < 0 || r.pos + 4 > len(r.data) {
+		r.err = .Truncated
+		return 0
+	}
+	p := r.pos
+	r.pos = p + 4
+	return u32(r.data[p]) | u32(r.data[p + 1]) << 8 | u32(r.data[p + 2]) << 16 | u32(r.data[p + 3]) << 24
 }
 
 @(private)
-er_u64 :: proc(r: ^Export_Reader) -> u64 {
-	v := u64(0)
-	for i in 0 ..< 8 {
-		v |= u64(er_u8(r)) << uint(i * 8)
+er_u64 :: proc(r: ^Export_Reader) -> u64 #no_bounds_check {
+	if r.err != .None {
+		return 0
 	}
-	return v
+	if r.pos < 0 || r.pos + 8 > len(r.data) {
+		r.err = .Truncated
+		return 0
+	}
+	p := r.pos
+	r.pos = p + 8
+	return(
+		u64(r.data[p]) |
+		u64(r.data[p + 1]) << 8 |
+		u64(r.data[p + 2]) << 16 |
+		u64(r.data[p + 3]) << 24 |
+		u64(r.data[p + 4]) << 32 |
+		u64(r.data[p + 5]) << 40 |
+		u64(r.data[p + 6]) << 48 |
+		u64(r.data[p + 7]) << 56 \
+	)
 }
 
 @(private)
