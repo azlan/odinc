@@ -7202,6 +7202,130 @@ main :: proc() -> int {
 	return 42
 }'
 
+build_and_run poly_float_brace_elem 42 'package main
+elem :: proc(s: []$T) -> typeid { return T }
+cnt  :: proc(a: [$N]$T) -> (int, typeid) { return N, T }
+main :: proc() -> int {
+	if elem({1, 2, 3}) != int { return 1 }
+	if elem({1.5, 2.5}) != f64 { return 2 }
+	n, t := cnt({1, 2, 3})
+	if n != 3 || t != int { return 3 }
+	n2, t2 := cnt({1.5, 2.5})
+	if n2 != 2 || t2 != f64 { return 4 }
+	return 42
+}'
+
+build_and_run poly_deferred_ternary_arg 42 'package main
+push :: proc(a: ^[dynamic]$E, e: E) { append(a, e) }
+main :: proc() -> int {
+	a: [dynamic][2]int
+	c := true
+	push(&a, c ? {1, 2} : {3, 4})
+	push(&a, {5, 6} if !c else {7, 8})
+	push(&a, c ? {1, 1} : (c ? {2, 2} : {3, 3}))
+	if len(a) != 3 { return 1 }
+	w0 := [2]int{1, 2}
+	if a[0] != w0 { return 2 }
+	w1 := [2]int{7, 8}
+	if a[1] != w1 { return 3 }
+	w2 := [2]int{1, 1}
+	if a[2] != w2 { return 4 }
+	f: [dynamic][2]f64
+	push(&f, c ? {1.5, 2.5} : {3.5, 4.5})
+	if len(f) != 1 { return 5 }
+	wf := [2]f64{1.5, 2.5}
+	if f[0] != wf { return 6 }
+	return 42
+}'
+
+build_and_run poly_mixed_const_params 42 'package main
+Vec :: struct($N: int, $name: string, $signed: bool) { data: [N]int }
+vname   :: proc(v: Vec($N, $name, $signed)) -> string { return name }
+vn      :: proc(v: Vec($N, $name, $signed)) -> int    { return N }
+vsigned :: proc(v: Vec($N, $name, $signed)) -> bool   { return signed }
+main :: proc() -> int {
+	v: Vec(3, "hello", true)
+	if vname(v) != "hello" { return 1 }
+	if vn(v) != 3 { return 2 }
+	if !vsigned(v) { return 3 }
+	w: Vec(3, "world", true)
+	if typeid_of(type_of(v)) == typeid_of(type_of(w)) { return 4 }
+	x: Vec(3, "hello", false)
+	if typeid_of(type_of(v)) == typeid_of(type_of(x)) { return 5 }
+	if vsigned(x) { return 6 }
+	return 42
+}'
+
+build_and_run poly_append_group_untyped 42 'package main
+main :: proc() -> int {
+	a: [dynamic][3]int
+	append(&a, {1, 2, 3})
+	append(&a, {4, 5, 6}, {7, 8, 9})
+	append(array = &a, arg = {10, 11, 12})
+	if len(a) != 4 { return 1 }
+	w0 := [3]int{1, 2, 3}
+	if a[0] != w0 { return 2 }
+	w3 := [3]int{10, 11, 12}
+	if a[3] != w3 { return 3 }
+	return 42
+}'
+
+build_and_run poly_deferred_selector_empty 42 'package main
+DIR :: enum { N, E, S, W }
+push :: proc(a: ^[dynamic]$E, e: E) { append(a, e) }
+main :: proc() -> int {
+	a: [dynamic]DIR
+	c := false
+	push(&a, .E)
+	push(&a, c ? .N : .W)
+	b: [dynamic][3]int
+	push(&b, {})
+	if a[0] != .E { return 1 }
+	if a[1] != .W { return 2 }
+	wz := [3]int{0, 0, 0}
+	if b[0] != wz { return 3 }
+	return 42
+}'
+
+build_and_run poly_matrix_local_const_len 42 'package main
+minor_rows :: proc(m: matrix[$N, N]$T, row, column: int) -> int where N > 1 {
+	K :: int(N-1)
+	arr: matrix[K, K]T
+	return len(arr[0]) * 10 + K
+}
+main :: proc() -> int {
+	a := matrix[2,2]int{1, 2, 3, 4}
+	b := matrix[4,4]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	if minor_rows(a, 0, 1) != 11 { return 1 }
+	if minor_rows(b, 0, 1) != 33 { return 2 }
+	return 42
+}'
+
+build_and_run poly_aggregate_const_param 42 'package main
+Dim :: enum { C, F }
+Dims :: [Dim]int
+Arr2 :: [2][2]int
+get_dims :: proc($dims: Dims) -> Dims { return dims }
+get_arr2 :: proc($a: Arr2) -> Arr2 { return a }
+main :: proc() -> int {
+	d := get_dims(Dims{.C = 2, .F = 3})
+	if d[.C] != 2 { return 1 }
+	if d[.F] != 3 { return 2 }
+	a := get_arr2(Arr2{{8, 1}, {2, 8}})
+	if a[0][0] != 8 { return 3 }
+	if a[1][1] != 8 { return 4 }
+	return 42
+}'
+
+build_and_run build_context_odin_debug 42 'package main
+main :: proc() -> int {
+	x := 0
+	when ODIN_DEBUG { x = 1 } else { x = 2 }
+	if x != 2 { return 1 }
+	when ODIN_NO_BOUNDS_CHECK { x = 0 }
+	return 42
+}'
+
 build_and_run any_global_init 42 'package main
 g: any = 1
 s: any = "hi"
