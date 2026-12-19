@@ -18239,6 +18239,9 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		patch_u32(&m.e, fix.disp_offset, u32(i32(diff)))
 	}
 
+	if os.get_env("ODINC_FRAME_DEBUG", context.temp_allocator) != "" {
+		fmt.eprintfln("frame: %s total=%d", pd.name, pb.frame_used)
+	}
 	// Patch the prologue frame reservation now that aggregate temps are known.
 	// A realigned frame pointer sits below the original one, so the reservation
 	// (measured from the unaligned rsp) must also cover the alignment slack;
