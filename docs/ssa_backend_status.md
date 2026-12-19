@@ -343,7 +343,9 @@ count (2 distinct registers of one bank for pairs, 8/16-byte slot otherwise);
 no two live values share a register or slot at any point (swept per location);
 call-crossing values use callee-saved GP registers only; every callee-saved
 register used is saved; slots and allocas stay inside the frame. A second check
-after the rewrite rejects leftover virtual registers or parallel-move groups.
+after the rewrite rejects leftover virtual registers or parallel-move groups,
+runs definite assignment over the spill slots, and checks the spill-store
+provenance the rewrite recorded (see "Spill-store provenance" below).
 The x64 unit tests call it directly, and `ODINC_SSA_VERIFY=1` runs it in the
 driver (used for the full e2e run below).
 
@@ -2698,10 +2700,71 @@ x64 regression tests - group-member store, header-label split, store
 before label - each fails on the pre-fix allocator); fuzz 300/0 (seed 42);
 `test_argon2id` passes under `-backend:ssa` (the KDF test file, 3/3). The
 full merged crypto suite was not re-run to completion in this pass (killed
-after ~14 min under load in the chacha20 tests). Known verifier gap:
-`vr_check_slot_defs` runs pre-rewrite on virtual MIR, where spill slots do
-not exist yet, and `verify_rewritten` only checks for leftover vregs - a
-post-rewrite slot definite-assignment run is the obvious follow-up.
+after ~14 min under load in the chacha20 tests). The verifier gap noted here
+(definite assignment ran on pre-rewrite MIR only) was closed later by
+`verify_rewritten`'s slot analysis and the provenance checks below.
+
+### Spill-store provenance
+
+Definite assignment over the rewritten MIR proves that every read of a slot
+word is preceded by *some* store of that word. It cannot see *which value* a
+store saved: a store of a stale register, a store into another value's slot,
+or a store that drifted into the wrong block all count as writes. Those are
+exactly the shapes of the allocator bugs the self-host chain exposed.
+
+`ra_rewrite` now records provenance for the slot stores and reads it emits
+(`Ra_Prov` in `M_Alloc.prov`, filled only when the rewrite runs for the
+verifier, i.e. `ODINC_SSA_VERIFY=1`). For every store word: the vreg and
+segment it fills, the word, the register it reads, the slot, whether it is a
+definition store or a segment change, the definition it follows, the MIR
+index it was emitted at, and the label region it is meant to execute in. For
+every slot read: the vreg/segment the reader believes it reads. The
+definition list is recorded by a plain per-instruction dst scan, deliberately
+independent of the unit/parallel-group walk the store placement uses, so a
+rewrite that skips a group member cannot hide it from itself.
+
+`vr_check_store_provenance` (in `ssa_verify.odin`, run by `verify_rewritten`)
+checks the trace against the segment chain and the rewritten MIR:
+
+- **At-def coverage**: every definition of a spilled value stores to every
+  spilled segment it does not already occupy, exactly once per word - the
+  missing store of a group's 2nd+ member is a coverage error.
+- **Placement**: every store executes in the label region the allocator
+  claimed: definition stores stay in the defining block before a following
+  label, segment changes at a label go after it.
+- **Slot ownership and reads**: a slot word is written by one value's segment
+  only (slot reuse across values is an error), and every read of it belongs to
+  that same segment - a read can never consume another value's store.
+- **Store source**: the register a store saves is the one holding the value
+  at that position, and no other value holds it there (the split-point store
+  of a value whose head register was already reused).
+
+Together with definite assignment (a store reaches every read) and one-owner
+per slot word, this proves every read sees a store of its own value.
+
+Evidence: x64 unit tests 77/77 (new fixtures replay the pre-fix traces: a
+missing group-member store, a definition store drifted after the label, a
+reused slot read by another value, and a store from a reused register);
+`src/ir` 32/32 and the x64 tests with `ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1`;
+fuzz 300/0 (seed 42); SSA self-host chain with both verifiers on for the last
+build reaching its fixed point (g3 == g4 byte-identical; g2 differs from g3
+because the direct-built g1 is not the SSA fixed point). Historical
+validation in a scratch tree with the fixes reverted one by one:
+`test_spill_store_after_group_definition` fails with
+"v1 definition at 1 has 0 at-def store(s) ... want 1";
+`test_spill_store_before_following_label` fails with
+"definition store of v0 ... executes in region 1, allocator claimed 0"; and
+with the pre-fix slot reuse restored the pair corpus fails with
+"read of slot -56 ... expects v58 segment 53, but the slot holds v0 segment
+86" - the stale-slot read the `ra_split_victim` wrong-block bug produced.
+(The named header-label test drives `ra_split_victim` directly and its
+boundary store is superseded by the at-def store, so the stale-slot error
+class shows on full programs, not in that unit test.)
+
+Remaining gap: provenance is debug-only (no cost in normal builds) and
+covers slot stores/reads the rewrite emits; value flow through registers at
+boundaries is still only covered by the dominance and interference checks,
+not by a full symbolic execution.
 
 ## Known gaps / next
 
