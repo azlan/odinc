@@ -11742,6 +11742,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	saved_scopes := c.scopes
 	saved_loop := c.loop_depth
 	saved_break := c.break_depth
+	saved_switch := c.switch_depth
 	saved_ok := c.ok
 	c.procedure = &c.program.procs[new_idx]
 	saved_alias_templates := c.alias_templates
@@ -11928,6 +11929,7 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 	c.scopes = saved_scopes
 	c.loop_depth = saved_loop
 	c.break_depth = saved_break
+	c.switch_depth = saved_switch
 	c.ok = saved_ok
 	delete(c.alias_templates)
 	c.alias_templates = saved_alias_templates

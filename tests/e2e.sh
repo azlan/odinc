@@ -4084,6 +4084,24 @@ main :: proc() {
 }'
 
 
+# A generic instantiation inside a switch case must not clobber the switch
+# bookkeeping: a later fallthrough in the same procedure is still legal.
+build_and_run switch_generic_then_fallthrough 42 'package main
+gen :: proc(x: $T) -> T { return x }
+main :: proc() -> int {
+	n := 0
+	switch n {
+	case 0:
+		n = gen(40)
+	case 1:
+		fallthrough
+	case:
+		n += 1
+	}
+	if n == 40 { return 42 }
+	return 1
+}'
+
 # A `fallthrough` out of a case runs that case's defers before the next case
 # body (the direct emitter emits them textually; the SSA lowerer branched
 # away and dropped them).
