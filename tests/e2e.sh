@@ -1007,10 +1007,15 @@ ssa_vec_and_direct() { e2e_run_async _e2e_ssa_vec_and_direct "$@"; }
 # SSA backend on the append-through-pointer path: the append result must be
 # the number of elements appended (not the allocator error) and the appending
 # procedures must really be SSA-emitted, not silently fell back.
+#
+# ODINC_IR_VERIFY: the strict IR verifier runs before every SSA pass; a
+# procedure whose IR fails it silently falls back, so the emission check below
+# also proves the append lowering's IR is verifier-clean (typed staging slots,
+# pointer math through Elem_Ptr), not just correct.
 _e2e_ssa_append() {
 	local name="$1" text="$2"
 	printf '%s\n' "$text" > "$TMP/$name.odin"
-	if ! ODINC_SSA_DEBUG=1 ODINC_SSA_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+	if ! ODINC_SSA_DEBUG=1 ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
 		echo "FAIL $name (ssa): compile failed" >&2
 		cat "$TMP/$name-ssa.err" >&2
 		fail=$((fail + 1))

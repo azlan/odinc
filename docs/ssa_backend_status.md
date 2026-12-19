@@ -2833,11 +2833,18 @@ aggregates` pair case covers the shape (and `run` is really SSA-emitted).
 segfault) and the KDF suite (`test_argon2id`) both pass under `-backend:ssa`
 now.
 
-**Still open:** the append lowering's raw-pointer arithmetic (`add` of a
-`rawptr` and an `int`) and its `^u8` staging allocas are reported by the strict
-IR verifier (`ODINC_IR_VERIFY=1`) - pre-existing, the selector accepts them and
-the driver still emits; making them verifier-clean needs typed staging allocas
-and `elem_ptr` pointer math throughout the append copy loops.
+**Append lowering is strict-IR-verifier clean.** The two documented complaints
+are gone: the staging slots are typed allocas of the element type instead of raw
+`^u8` byte slots (a zero-sized element keeps the raw one-byte slot - it is only
+ever blitted, never stored through), and the append copy loops address through
+`elem_ptr` (base + index*stride, with a `^u8` result type) instead of `add`ing a
+`rawptr` and an `int` - the verifier requires an `Add`'s operands to be its
+result type. The grow-copy loop loads/stores bytes through `^u8` pointers, and
+the staged-element fill uses `elem_ptr` on the header data pointer instead of a
+manual multiply-add. No behavior change: the pointer sums are identical, only
+the IR types are. The `ssa_append_ptr` e2e case now runs with
+`ODINC_IR_VERIFY=1`, so a verifier rejection (which silently falls back) fails
+its emission assertion.
 
 Evidence: `src/ir` 34/34 and `src/backend/x64` 77/77 with the built compiler;
 fuzz 300/0 (seed 42); SSA e2e 925 passed / 14 failed (13 incremental, emit-
