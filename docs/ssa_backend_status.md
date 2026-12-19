@@ -8,7 +8,9 @@ M8.60 narrowed it to lowering/selection, not register allocation; M8.61
 located the loss inside one procedure (parity_swap_five). M8.62 closed the
 allocation family (`make`/`new`/`free`) in the lowering and fixed two
 spill-store soundness bugs the self-host chain exposed (the chain reaches its
-fixed point again, g2 == g3). Opt-in via
+fixed point again, g2 == g3); dynamic-array `append` is lowered too, after an
+allocator soundness pass and an aggregate-staging fix (see the M8.62 evidence).
+Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -154,8 +156,8 @@ context register). Foreign procedures themselves are still rejected by
 lowering.
 
 F16 arithmetic, bit-set masking beyond the integer-view forms, dynamic type
-info (a runtime type id), foreign calls, atomics, append/make/free/new,
-or-else, `for` over strings, indirect calls, map literals, builtin stub
+info (a runtime type id), foreign calls, atomics, spread and fixed-capacity
+append, or-else, `for` over strings, indirect calls, map literals, builtin stub
 (`__builtin$*`) and simd/matrix procedures, and
 anything else the IR lowering does not support fall back today. Aggregate
 hashing is not covered either; matrix/quaternion/simd equality is outside
@@ -2648,6 +2650,57 @@ emitter). Spread and fixed-capacity appends still fall back. With it, the
 blockers left on the four huge procedures are `For_Map`
 (`check_impl`, `check_expr_impl`), `make` of a Map (`check_stmt`) and
 `For_String` (`const_eval_expr`).
+
+**Allocator soundness pass (alloc-soundness).** A systematic audit of every
+place linear-scan decisions rely on position instead of dominance found
+three more unsoundnesses around the spill-store placement above, all fixed:
+
+- **Group-member definitions got no slot store.** The definition scan that
+  writes a spilled value's slot right after its definition only inspected
+  the *first* instruction of each unit. A value defined as the second or
+  later member of a parallel-move group (phi edge copies are exactly that)
+  never had its slot written at the definition, so its tail was written by
+  the old split-point boundary store - in a block that store does not
+  dominate, from a register another value may already have reused. Every
+  group member is scanned now.
+- **`ra_split_victim` proved dominance for the wrong block.** It checked
+  uses against the block of the instruction *before* the split point, from
+  before boundary moves at a label were emitted after the label. The store
+  executes in `block_of[p/2]` in both placements now. The stale check also
+  wrongly declined splits at a loop header whose label directly follows
+  the latch (the previous block is the latch, which dominates nothing).
+- **Definition stores drifted after a following label.** A store written
+  after a definition that is the last instruction of its block landed
+  after the next label, i.e. in the successor block, whose other
+  predecessors never execute the definition. Definition stores now emit
+  before the label (in the defining block); segment-change boundaries
+  keep the after-label placement. Carried as `Ra_Boundary.at_def`.
+
+With append on, the chain still failed after those fixes
+(`package import path is empty` while gen1 compiled programs) - and a gen1
+built with the all-spilled reference allocator failed identically, which
+cleared linear scan and pointed at the append lowering: staging an
+aggregate element with a scalar `Store` saved the value's *address* word,
+because a `.Mem` value is its address. Staging now copies memory objects
+with `Blit`, like variadic packing. Regression: the `append_aggregate`
+pair-corpus case (struct elements). Ruled out/dead in the same audit:
+split tails re-entering the heap (never re-queued), `.Addr` rematerialized
+tails and the remat re-emit at boundaries (unreachable - tails are only
+`Spilled`/`Remat`, and `Remat` segments never take a boundary), hint
+coalescing across live ranges (interval overlap checks cover it), and
+spill-slot reuse (already removed; slots are never reused now).
+
+Evidence: SSA self-host chain g1 -> g2 -> g3 with **g2 == g3 byte-identical**
+with append on (pre-fix gen1 segfaulted on hello-world); src/ir 32/32 and
+src/backend/x64 66/66 with `ODINC_SSA_VERIFY=1 ODINC_IR_VERIFY=1` (three new
+x64 regression tests - group-member store, header-label split, store
+before label - each fails on the pre-fix allocator); fuzz 300/0 (seed 42);
+`test_argon2id` passes under `-backend:ssa` (the KDF test file, 3/3). The
+full merged crypto suite was not re-run to completion in this pass (killed
+after ~14 min under load in the chacha20 tests). Known verifier gap:
+`vr_check_slot_defs` runs pre-rewrite on virtual MIR, where spill slots do
+not exist yet, and `verify_rewritten` only checks for leftover vregs - a
+post-rewrite slot definite-assignment run is the obvious follow-up.
 
 ## Known gaps / next
 
