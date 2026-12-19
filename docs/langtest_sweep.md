@@ -219,6 +219,18 @@ default arguments that reference `$T` after the substitutions are popped;
 broadcasting and matrix map keys; `#location` and `#load_directory` are not
 implemented at all.
 
+### Round 14 (using-array promotion and constant struct coercion)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 50 | `Vec :: struct { using p: [3]f32 }`, `v.x` / `Vec{x = 1}` | `using` promotion only recursed into struct fields; the reference also promotes array elements (x/y/z/w and r/g/b/a for arrays of up to 4) | `using_array_index` + array support in `find_promoted_field`, in the checker's keyed literal path and in the constant keyed path |
+| 51 | `VEC :: Vec{y = 2, w = 4}` | the constant struct-literal path wrote untyped field bits without coercing them to the field type (`w: f32` became the raw integer 4) | the constant struct case evaluates through `const_eval_aggregate_into` (field coercion, promoted keys, broadcast) and keeps the old byte path only for values needing runtime descriptors |
+| 52 | same | keyed detection only looked at `arg_names`; designators may arrive as Ident key expressions | `literal_key_at` reads both forms |
+
+`test_issue_4137` now builds (5 of its 6 test procs pass); the remaining runtime
+failure is a promoted bit_field member reached through `using`
+(`test_6966_promoted_bit_field_member`).
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where

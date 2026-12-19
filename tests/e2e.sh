@@ -10568,6 +10568,22 @@ main :: proc() -> int {
 	return 42
 }'
 
+# `using` on an array field promotes its elements as x/y/z/w (and r/g/b/a),
+# in selectors and keyed struct literals.
+build_and_run using_array_promoted_fields 42 'package main
+Vec :: struct { using p: [3]f32, w: f32 }
+VEC :: Vec{y = 2, w = 4}
+main :: proc() -> int {
+	v: Vec
+	v.x = 1
+	v.z = 2
+	if v.p[0] != 1 || v.p[2] != 2 { return 1 }
+	w := Vec{x = 1, z = 2, w = 4}
+	if w.p[0] != 1 || w.p[2] != 2 || w.w != 4 { return 2 }
+	if VEC.p != ([3]f32{0, 2, 0}) || VEC.w != 4 { return 3 }
+	return 42
+}'
+
 # A value converts to a union variant it coerces to (an integer scalar
 # broadcast into an array variant).
 build_and_run union_array_variant_broadcast 42 'package main

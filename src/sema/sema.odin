@@ -6727,6 +6727,27 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 			}
 		}
 		if bid != types.INVALID && types.kind_of(env.tt, bid) == .Struct {
+			// Aggregate initializer first: it coerces each field to its
+			// declared type, follows promoted keys and broadcasts. Plain
+			// byte-image structs without runtime descriptors only.
+			agg_buf := make([]u8, types.size_of(env.tt, bid))
+			agg_inits := make([dynamic]checked.Global_Init, 0, 4)
+			scratch_agg: diag.List
+			env_agg := env^
+			env_agg.diags = &scratch_agg
+			agg_ok := const_eval_aggregate_into(&env_agg, e, bid, agg_buf, 0, &agg_inits)
+			diag.destroy(&scratch_agg)
+			if agg_ok && len(agg_inits) == 0 {
+				delete(agg_inits)
+				return Const_Value{type = bid, bytes = agg_buf}, true
+			}
+			delete(agg_buf)
+			for it_agg in agg_inits {
+				if it_agg.bytes != nil {
+					delete(it_agg.bytes)
+				}
+			}
+			delete(agg_inits)
 			data_ac := types.struct_data(env.tt, bid)
 			buf_sc := make([]u8, types.size_of(env.tt, bid))
 			defer delete(buf_sc)
@@ -6745,6 +6766,21 @@ diag.add(env.diags, e.pos, "expression is not a compile-time constant")
 					fi_sc = -1
 					for field_sc, fj_sc in data_ac.fields {
 						if field_sc.name == kn2_sc { fi_sc = fj_sc; break }
+					}
+					if fi_sc < 0 {
+						// A key promoted through a `using` field writes at
+						// the reached offset (arrays via x/y/z/w included).
+						if off_pr, ft_pr, ok_pr := find_promoted_field(env.tt, bid, kn2_sc, 0, 0); ok_pr {
+							saved_exp_pr := env.expected_type
+							env.expected_type = ft_pr
+							av_pr, av_pr_ok := const_eval_expr(env, arg_sc, false)
+							env.expected_type = saved_exp_pr
+							if !av_pr_ok || !write_const_value_bytes(env.tt, buf_sc, off_pr, av_pr, types.size_of(env.tt, ft_pr)) {
+								ok_sc = false
+								break
+							}
+							continue
+						}
 					}
 				}
 				if fi_sc < 0 || fi_sc >= len(data_ac.fields) {
@@ -7753,6 +7789,22 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 	return val.type, true
 }
 
+// literal_key_at returns the designator key of one literal argument, from
+// arg_names or from an Ident key expression.
+@(private)
+literal_key_at :: proc(e: ^ast.Expr, i: int) -> string {
+	if e == nil {
+		return ""
+	}
+	if i < len(e.arg_names) && e.arg_names[i] != "" {
+		return e.arg_names[i]
+	}
+	if i < len(e.key_exprs) && e.key_exprs[i] != nil && e.key_exprs[i].kind == .Ident {
+		return e.key_exprs[i].name
+	}
+	return ""
+}
+
 // Evaluate a compile-time aggregate initializer into zeroed destination bytes.
 @(private)
 const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types.ID, dst: []u8, base: int, inits: ^[dynamic]checked.Global_Init) -> bool {
@@ -7935,8 +7987,8 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		data := types.struct_data(env.tt, expected)
 		keyed := false
-		for key in e.arg_names {
-			if key != "" {
+		for i_k in 0 ..< len(e.args) {
+			if literal_key_at(e, i_k) != "" {
 				keyed = true
 				break
 			}
@@ -7947,7 +7999,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			handled := make([]bool, len(e.args))
 			defer delete(handled)
 			for arg, i in e.args {
-				key := e.arg_names[i] if i < len(e.arg_names) else ""
+				key := literal_key_at(e, i)
 				field_index := -1
 				for field, fi in data.fields {
 					if field.name == key {
@@ -7975,7 +8027,30 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 				if !field.is_using || seen[fi] {
 					continue
 				}
-				if types.kind_of(env.tt, strip_distinct_id(env.tt, field.type)) != .Struct {
+				fk_k := types.kind_of(env.tt, strip_distinct_id(env.tt, field.type))
+				if fk_k == .Array {
+					ainfo_k := types.info_of(env.tt, strip_distinct_id(env.tt, field.type))
+					if ainfo_k.array_len > 4 {
+						continue
+					}
+					esz_k := types.size_of(env.tt, ainfo_k.elem)
+					for arg, i in e.args {
+						if handled[i] {
+							continue
+						}
+						key := literal_key_at(e, i)
+						idx_k := using_array_index(key)
+						if idx_k < 0 || idx_k >= ainfo_k.array_len {
+							continue
+						}
+						if !const_eval_aggregate_into(env, arg, ainfo_k.elem, dst, base + field.offset + idx_k * esz_k, inits) {
+							return false
+						}
+						handled[i] = true
+					}
+					continue
+				}
+				if fk_k != .Struct {
 					continue
 				}
 				sub_args := make([dynamic]^ast.Expr, 0, 2)
@@ -7984,7 +8059,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 					if handled[i] {
 						continue
 					}
-					key := e.arg_names[i] if i < len(e.arg_names) else ""
+					key := literal_key_at(e, i)
 					if key == "" {
 						continue
 					}
@@ -8014,7 +8089,7 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			}
 			for arg, i in e.args {
 				if !handled[i] {
-					key := e.arg_names[i] if i < len(e.arg_names) else ""
+					key := literal_key_at(e, i)
 					diag.add(env.diags, arg.pos, "struct '%s' has no field '%s'", e.name, key)
 					return false
 				}
@@ -18798,6 +18873,46 @@ struct_literal_keyed_rec :: proc(c: ^Checker, struct_id: types.ID, args: []^ast.
 			out.args[fi] = ca
 			continue
 		}
+		if f.is_using && types.kind_of(tt, strip_distinct_id(tt, f.type)) == .Array {
+			ainfo_k := types.info_of(tt, strip_distinct_id(tt, f.type))
+			if ainfo_k.array_len <= 4 {
+				sub_k := new_expr(c)
+				sub_k.kind = .Array_Literal
+				sub_k.type = f.type
+				sub_k.pos = pos
+				sub_k.args = make([]^checked.Expr, ainfo_k.array_len)
+				any_k := false
+				for a, ai in args {
+					if handled[ai] { continue }
+					key := arg_names[ai] if ai < len(arg_names) else ""
+					idx_k := using_array_index(key)
+					if idx_k < 0 || idx_k >= ainfo_k.array_len { continue }
+					convert_brace_literal(c, a, ainfo_k.elem)
+					saved_exp_k := c.expected_type
+					c.expected_type = ainfo_k.elem
+					ca_k := check_expr(c, a, false)
+					c.expected_type = saved_exp_k
+					if ca_k == nil {
+						return nil, false
+					}
+					if !coerce_expr(c, ca_k, ainfo_k.elem) {
+						diag.add(c.diags, a.pos, "array element has type %s, expected %s", type_name(tt, ca_k.type), type_name(tt, ainfo_k.elem))
+						return nil, false
+					}
+					if sub_k.args[idx_k] != nil {
+						diag.add(c.diags, a.pos, "duplicate field '%s' in '%s' literal", key, types.name_of(tt, struct_id))
+						return nil, false
+					}
+					sub_k.args[idx_k] = ca_k
+					handled[ai] = true
+					any_k = true
+				}
+				if any_k {
+					out.args[fi] = sub_k
+				}
+			}
+			continue
+		}
 		if f.is_using && types.kind_of(tt, f.type) == .Struct {
 			sub_args := make([dynamic]^ast.Expr, 0, 2)
 			sub_names := make([dynamic]string, 0, 2)
@@ -18964,6 +19079,22 @@ Bit_Field_Info :: struct {
 	bit_width: u16,
 }
 
+// using_array_index maps a promoted name of a `using` array field to its
+// element index: x/y/z/w and the colour aliases r/g/b/a up to 4 elements.
+@(private)
+using_array_index :: proc(name: string) -> int {
+	if len(name) != 1 {
+		return -1
+	}
+	switch name[0] {
+	case 'x', 'r': return 0
+	case 'y', 'g': return 1
+	case 'z', 'b': return 2
+	case 'w', 'a': return 3
+	}
+	return -1
+}
+
 find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: string, base_offset: int, depth: int, bit: ^Bit_Field_Info = nil) -> (offset: int, type: types.ID, found: bool) {
 	if depth > 64 {
 		return 0, types.INVALID, false
@@ -18991,7 +19122,22 @@ find_promoted_field :: proc(tt: ^types.Table, struct_id_in: types.ID, name: stri
 		if !f.is_using {
 			continue
 		}
-		if types.kind_of(tt, f.type) != .Struct {
+		fk := types.kind_of(tt, strip_distinct_id(tt, f.type))
+		if fk == .Array {
+			// `using p: [3]T` promotes p's elements as x/y/z (r/g/b).
+			ainfo := types.info_of(tt, strip_distinct_id(tt, f.type))
+			if ainfo.array_len > 4 {
+				continue
+			}
+			if idx := using_array_index(name); idx >= 0 && idx < ainfo.array_len {
+				if bit != nil {
+					bit^ = Bit_Field_Info{}
+				}
+				return base_offset + f.offset + idx * types.size_of(tt, ainfo.elem), ainfo.elem, true
+			}
+			continue
+		}
+		if fk != .Struct {
 			continue
 		}
 		off, ft, ok := find_promoted_field(tt, f.type, name, base_offset + f.offset, depth + 1, bit)
