@@ -636,6 +636,38 @@ elem_of :: proc(t: ^Table, id: ID) -> ID {
 	return info_of(t, id).elem
 }
 
+// find_using_allocator_offset locates the `runtime.Allocator` inside `tid`,
+// following `using` struct fields: an explicit allocator argument may be a
+// wrapper aggregate whose allocator sits at an offset. Returns the byte offset
+// from the start of the value and whether one was found.
+find_using_allocator_offset :: proc(t: ^Table, tid, alloc_tid: ID, base: int = 0, depth: int = 0) -> (int, bool) {
+	if tid == alloc_tid {
+		return base, true
+	}
+	if depth > 8 || tid == INVALID {
+		return 0, false
+	}
+	cur := tid
+	for t != nil && is_distinct(t, cur) {
+		cur = elem_of(t, cur)
+	}
+	if kind_of(t, cur) != .Struct {
+		return 0, false
+	}
+	for f in struct_data(t, cur).fields {
+		if !f.is_using {
+			continue
+		}
+		if f.type == alloc_tid {
+			return base + f.offset, true
+		}
+		if sub_off, sub_ok := find_using_allocator_offset(t, f.type, alloc_tid, base + f.offset, depth + 1); sub_ok {
+			return sub_off, true
+		}
+	}
+	return 0, false
+}
+
 is_aggregate :: proc(t: ^Table, id: ID) -> bool {
 	k := kind_of(t, id)
 	return k == .Struct || k == .Array || k == .String || k == .Slice || k == .Any || k == .Union || k == .Complex64 || k == .Complex128 || k == .Simd || k == .Dynamic || k == .Map || k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Matrix || k == .Soa || k == .Soa_Pointer

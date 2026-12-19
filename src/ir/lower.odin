@@ -821,20 +821,23 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			if l.failed {
 				return
 			}
-			returns := l.program.procs[stmt.exprs[0].callee].returns
+			returns, returns_owned := multi_call_result_types(l, stmt.exprs[0])
+			defer if returns_owned {
+				delete(returns)
+			}
 			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
 				if len(returns) == 0 {
 					lower_fail(l, "multi-return or_check without results")
 					return
 				}
 				cursor_err := 0
-				err_type := returns[len(returns) - 1].type
+				err_type := returns[len(returns) - 1]
 				err_off := 0
-				for r, ri in returns {
-					off := multi_return_slot_offset(l.tt, r.type, &cursor_err)
+				for rt, ri in returns {
+					off := multi_return_slot_offset(l.tt, rt, &cursor_err)
 					if ri == len(returns) - 1 {
 						err_off = off
-						err_type = r.type
+						err_type = rt
 					}
 				}
 				err_val := slot_value(l, buf, err_off, err_type)
@@ -849,7 +852,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 			cursor := 0
 			for index, i in stmt.locals {
-				ret_type := returns[i].type
+				ret_type := returns[i]
 				off := multi_return_slot_offset(l.tt, ret_type, &cursor)
 				local_type := l.pd.locals[index].type
 				if local_type != ret_type {
@@ -1013,20 +1016,23 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			if l.failed {
 				return
 			}
-			returns := l.program.procs[stmt.exprs[0].callee].returns
+			returns, returns_owned := multi_call_result_types(l, stmt.exprs[0])
+			defer if returns_owned {
+				delete(returns)
+			}
 			if stmt.or_err_index >= 0 || stmt.or_action != 0 {
 				if len(returns) == 0 {
 					lower_fail(l, "multi-return or_check without results")
 					return
 				}
 				cursor_err := 0
-				err_type := returns[len(returns) - 1].type
+				err_type := returns[len(returns) - 1]
 				err_off := 0
-				for r, ri in returns {
-					off := multi_return_slot_offset(l.tt, r.type, &cursor_err)
+				for rt, ri in returns {
+					off := multi_return_slot_offset(l.tt, rt, &cursor_err)
 					if ri == len(returns) - 1 {
 						err_off = off
-						err_type = r.type
+						err_type = rt
 					}
 				}
 				err_val := slot_value(l, buf, err_off, err_type)
@@ -1041,7 +1047,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			}
 			cursor := 0
 			for addr, i in addrs {
-				ret_type := returns[i].type
+				ret_type := returns[i]
 				off := multi_return_slot_offset(l.tt, ret_type, &cursor)
 				if stmt.lhs_list[i].type != ret_type {
 					lower_fail(l, "multi-return assignment type mismatch")
@@ -2684,6 +2690,30 @@ allocator_call :: proc(l: ^Lowerer, info: Allocator_Info, mode: u64, size, align
 	return allocator_call_from(l, info, callee_v, data_v, mode, size, align, old_ptr, old_size)
 }
 
+// allocator_words resolves an explicit allocator argument to its
+// {procedure, data} words, following `using` fields to the Allocator.
+@(private)
+allocator_words :: proc(l: ^Lowerer, e: ^checked.Expr, info: Allocator_Info) -> (proc_v, data_v: Value_ID, ok: bool) {
+	if e == nil || e.kind == .Nil_Literal {
+		return INVALID_VALUE, INVALID_VALUE, false
+	}
+	av := lower_expr(l, e)
+	if l.failed {
+		return INVALID_VALUE, INVALID_VALUE, false
+	}
+	if value_class(l.tt, e.type) != .Mem {
+		lower_fail(l, "allocator argument is not an aggregate value")
+		return INVALID_VALUE, INVALID_VALUE, false
+	}
+	base := av
+	if off, found := types.find_using_allocator_offset(l.tt, e.type, info.alloc_type); found && off != 0 {
+		base = field_ptr(&l.b, av, off, types.add_pointer(l.tt, info.alloc_type))
+	}
+	proc_v = load(&l.b, field_ptr(&l.b, base, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
+	data_v = load(&l.b, field_ptr(&l.b, base, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	return proc_v, data_v, true
+}
+
 // allocator_call_from is allocator_call with an explicit allocator (the one a
 // dynamic-array header carries, or the context's).
 @(private)
@@ -2733,10 +2763,6 @@ lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lower_fail(l, "new without an available context allocator")
 		return INVALID_VALUE
 	}
-	if len(e.args) > 0 && e.args[0] != nil {
-		lower_fail(l, "new with an explicit allocator")
-		return INVALID_VALUE
-	}
 	elem_type := types.elem_of(l.tt, e.type)
 	size := types.size_of(l.tt, elem_type)
 	if size < 1 {
@@ -2744,7 +2770,24 @@ lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	size_v := const_int(&l.b, types.INT, u64(size))
 	align_v := const_int(&l.b, types.INT, u64(max(types.align_of(l.tt, elem_type), 1)))
-	buf := allocator_call(l, info, 0, size_v, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+	alloc_proc: Value_ID
+	alloc_data: Value_ID
+	if len(e.args) > 0 && e.args[0] != nil {
+		alloc_proc, alloc_data, _ = allocator_words(l, e.args[0], info)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	} else {
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_fail(l, "new needs a context this procedure has none for")
+			return INVALID_VALUE
+		}
+		alloc_ptr := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
+		alloc_proc = load(&l.b, field_ptr(&l.b, alloc_ptr, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
+		alloc_data = load(&l.b, field_ptr(&l.b, alloc_ptr, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	}
+	buf := allocator_call_from(l, info, alloc_proc, alloc_data, 0, size_v, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
 	if l.failed {
 		return INVALID_VALUE
 	}
@@ -2763,20 +2806,18 @@ lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return coerce_operand(l, data, e.type)
 }
 
-// lower_free lowers `free(x[, allocator])` for pointer-like arguments, slices,
-// strings, dynamic arrays and maps: the allocator is invoked in free mode when
-// the payload pointer is not nil, and a container header's own allocator takes
-// precedence over the context's (the direct emitter's rule).
+// lower_free lowers `free(x[, allocator])` and `delete(x[, allocator])` for
+// pointer-like arguments, slices, strings, dynamic arrays and maps: the
+// allocator is invoked in free mode when the payload pointer is not nil, and a
+// container header's own allocator takes precedence over the explicit or
+// context one (the direct emitter's rule). The result is the allocator's error
+// value (the checked expression's type), zero when nothing was freed.
 @(private)
-lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
+lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	info := allocator_info(l)
 	if !info.available {
 		lower_fail(l, "free without an available context allocator")
-		return
-	}
-	if len(e.args) > 0 && e.args[0] != nil {
-		lower_fail(l, "free with an explicit allocator")
-		return
+		return INVALID_VALUE
 	}
 	arg_kind := types.kind_of(l.tt, e.left.type)
 	base := resolve_distinct_type(l.tt, e.left.type)
@@ -2788,7 +2829,7 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 		} else {
 			lower_failf(l, "free of unsupported type: %s (expr %v, type %s)", arg_kind, e.left.kind, types.name_of(l.tt, e.left.type))
 		}
-		return
+		return INVALID_VALUE
 	}
 	hdr := INVALID_VALUE
 	hdr_alloc_off := 0
@@ -2800,7 +2841,7 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 		// the header.
 		handle := lower_expr(l, e.left)
 		if l.failed {
-			return
+			return INVALID_VALUE
 		}
 		data_word := load(&l.b, field_ptr(&l.b, handle, 0, types.add_pointer(l.tt, types.U64)), types.U64)
 		ptr_raw = binary(&l.b, .And, types.U64, data_word, const_int(&l.b, types.U64, ~u64(63)))
@@ -2811,7 +2852,7 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 		// Header {data, len[, cap]}: free the payload with its size.
 		hdr = lower_addr(l, e.left)
 		if l.failed {
-			return
+			return INVALID_VALUE
 		}
 		data := load(&l.b, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
 		ptr_raw = data
@@ -2837,26 +2878,44 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 	} else {
 		ptr := lower_expr(l, e.left)
 		if l.failed {
-			return
+			return INVALID_VALUE
 		}
 		ptr_raw = coerce_operand(l, ptr, types.RAWPTR)
 		old_size = const_int(&l.b, types.INT, 0)
 	}
+	// The result is the allocator's error (the checked expression's type),
+	// zero when the pointer is nil: a phi joins the skipped and invoked paths.
+	want_err := types.kind_of(l.tt, e.type) != .Rawptr && e.type != types.INVALID && types.kind_of(l.tt, e.type) != .Void
+	zero_err := INVALID_VALUE
+	if want_err {
+		zero_err = zero_value(l, e.type)
+	}
+	entry_end := l.b.current
 	call_bb := create_block(&l.b)
 	done_bb := create_block(&l.b)
 	cond := icmp(&l.b, .Ne, types.BOOL, ptr_raw, const_int(&l.b, fn_operand_type(l, ptr_raw), 0))
 	cond_br(&l.b, cond, call_bb, done_bb)
 	switch_block(&l.b, call_bb)
 	l.terminated = false
-	// The allocator: the header's when it carries one, else the context's.
-	ctx := context_value(l)
-	if ctx == INVALID_VALUE {
-		lower_fail(l, "free needs a context this procedure has none for")
-		return
+	// The allocator: the header's when it carries one, else the explicit
+	// argument's, else the context's.
+	ctx_proc: Value_ID
+	ctx_data: Value_ID
+	if len(e.args) > 0 && e.args[0] != nil {
+		ctx_proc, ctx_data, _ = allocator_words(l, e.args[0], info)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	} else {
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_fail(l, "free needs a context this procedure has none for")
+			return INVALID_VALUE
+		}
+		ctx_alloc := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
+		ctx_proc = load(&l.b, field_ptr(&l.b, ctx_alloc, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
+		ctx_data = load(&l.b, field_ptr(&l.b, ctx_alloc, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
 	}
-	ctx_alloc := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
-	ctx_proc := load(&l.b, field_ptr(&l.b, ctx_alloc, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
-	ctx_data := load(&l.b, field_ptr(&l.b, ctx_alloc, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
 	use_proc := ctx_proc
 	use_data := ctx_data
 	if hdr_alloc_off != 0 {
@@ -2866,7 +2925,18 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 		use_proc = select_value(&l.b, info.proc_type, has_proc, hdr_proc, ctx_proc)
 		use_data = select_value(&l.b, types.RAWPTR, has_proc, hdr_data, ctx_data)
 	}
-	_ = allocator_call_from(l, info, use_proc, use_data, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), ptr_raw, old_size)
+	buf := allocator_call_from(l, info, use_proc, use_data, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), ptr_raw, old_size)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	err_v := INVALID_VALUE
+	if want_err {
+		err_v = coerce_operand(l, slot_value(l, buf, info.ret_err_off, info.ret_err_type), e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	call_end := l.b.current
 	br(&l.b, done_bb)
 	switch_block(&l.b, done_bb)
 	l.terminated = false
@@ -2874,6 +2944,10 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 	// take the header by value and never clear the caller's copy, so a len
 	// read after `delete` still sees the old value (SOA is the exception and
 	// falls back to the direct emitter).
+	if want_err {
+		return phi(&l.b, e.type, []Value_ID{zero_err, err_v}, []Block_ID{entry_end, call_end})
+	}
+	return INVALID_VALUE
 }
 
 // lower_make lowers `make(T, len[, cap][, allocator])` for slices and dynamic
@@ -2894,10 +2968,6 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	if !info.available {
 		lower_fail(l, "make without an available context allocator")
-		return INVALID_VALUE
-	}
-	if len(e.args) > 0 && e.args[0] != nil {
-		lower_fail(l, "make with an explicit allocator")
 		return INVALID_VALUE
 	}
 	if k != .Slice && k != .Dynamic {
@@ -2944,20 +3014,6 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	}
 	hdr := alloca_raw(&l.b, (hdr_sz + 7) &~ 7, max(types.align_of(l.tt, e.type), 8))
 	mem_zero(&l.b, hdr, i64((hdr_sz + 7) &~ 7))
-	if k == .Dynamic {
-		// A dynamic header is {data, len, cap, allocator}: keep the allocator
-		// that later append/free operations use.
-		ctx := context_value(l)
-		if ctx == INVALID_VALUE {
-			lower_fail(l, "make needs a context this procedure has none for")
-			return INVALID_VALUE
-		}
-		alloc_ptr := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
-		proc_v := load(&l.b, field_ptr(&l.b, alloc_ptr, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
-		data_v := load(&l.b, field_ptr(&l.b, alloc_ptr, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
-		store(&l.b, field_ptr(&l.b, hdr, 24 + info.proc_off, types.add_pointer(l.tt, info.proc_type)), proc_v)
-		store(&l.b, field_ptr(&l.b, hdr, 24 + info.data_off, types.add_pointer(l.tt, types.RAWPTR)), data_v)
-	}
 
 	// The payload is capacity-sized (the direct emitter's layout), with its
 	// overflow check.
@@ -2972,8 +3028,31 @@ lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	cond_br(&l.b, ovf, done_bb, alloc_bb)
 	switch_block(&l.b, alloc_bb)
 	l.terminated = false
+	// The allocator: the explicit argument's, else the context's. A dynamic
+	// header keeps it ({data, len, cap, allocator}) for later append/free.
+	alloc_proc: Value_ID
+	alloc_data: Value_ID
+	if len(e.args) > 0 && e.args[0] != nil {
+		alloc_proc, alloc_data, _ = allocator_words(l, e.args[0], info)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	} else {
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_fail(l, "make needs a context this procedure has none for")
+			return INVALID_VALUE
+		}
+		alloc_ptr := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
+		alloc_proc = load(&l.b, field_ptr(&l.b, alloc_ptr, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
+		alloc_data = load(&l.b, field_ptr(&l.b, alloc_ptr, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	}
+	if k == .Dynamic {
+		store(&l.b, field_ptr(&l.b, hdr, 24 + info.proc_off, types.add_pointer(l.tt, info.proc_type)), alloc_proc)
+		store(&l.b, field_ptr(&l.b, hdr, 24 + info.data_off, types.add_pointer(l.tt, types.RAWPTR)), alloc_data)
+	}
 	align_v := const_int(&l.b, types.INT, u64(max(types.align_of(l.tt, elem_type), 1)))
-	buf := allocator_call(l, info, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+	buf := allocator_call_from(l, info, alloc_proc, alloc_data, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
 	if l.failed {
 		return INVALID_VALUE
 	}
@@ -3787,8 +3866,7 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return lower_new(l, e)
 
 	case .Free:
-		lower_free(l, e)
-		return INVALID_VALUE
+		return lower_free(l, e)
 
 	case .Struct_Literal, .Array_Literal:
 		return lower_literal(l, e)
@@ -3835,12 +3913,18 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		return lower_caller_location(l, e)
 
 	case .Type_Info_Of:
-		// The static type info address is patched like a procedure address.
-		// The dynamic form (a runtime typeid indexing the type table) is not
-		// lowered.
+		// The static type info address is patched like a procedure address;
+		// a runtime type id indexes the generated type table.
 		if e.dyn_ti {
-			lower_fail(l, "type_info_of of a runtime type id")
-			return INVALID_VALUE
+			if e.or_index == 1 {
+				lower_fail(l, "type_info_of of a runtime type id (base unwrap)")
+				return INVALID_VALUE
+			}
+			idx := lower_expr(l, e.left)
+			if l.failed {
+				return INVALID_VALUE
+			}
+			return type_info_dynamic(&l.b, e.type, idx)
 		}
 		return type_info(&l.b, types.RAWPTR, types.ID(e.int_value))
 
@@ -6498,15 +6582,11 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 		if len(callee.returns) > 1 {
-			if !e.single_optional {
-				lower_failf(l, "call to '%s' with multiple results", callee.name)
-				return INVALID_VALUE
-			}
-			// A call whose optional trailing result is dropped in a
-			// single-value context (`x := f()` with f's last result an
-			// optional allocator error): lower it through the hidden result
-			// buffer and keep the first result, the direct emitter's
-			// single_optional semantics.
+			// A multi-result call used as a single value (an optional
+			// trailing result dropped, or `return f()` from a one-result
+			// procedure): lower it through the hidden result buffer and
+			// keep the first result. The direct emitter does the same by
+			// reading the buffer's first slot.
 			buf := lower_multi_call(l, e)
 			if l.failed {
 				return INVALID_VALUE
@@ -6660,14 +6740,33 @@ lower_variadic_pack :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return make_pair(&l.b, e.type, buf, length)
 }
 
-// is_multi_call_expr reports whether `e` is a direct call to a procedure with
-// more than one result (the only multi-return form the IR lowers).
+// is_multi_call_expr reports whether `e` is a call to a procedure with more
+// than one result (direct, or through a procedure value whose type has them).
 @(private)
 is_multi_call_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> bool {
-	if e.kind != .Call || e.callee < 0 || e.callee >= len(l.program.procs) {
+	if e.kind != .Call {
 		return false
 	}
-	return len(l.program.procs[e.callee].returns) > 1
+	if e.callee >= 0 && e.callee < len(l.program.procs) {
+		return len(l.program.procs[e.callee].returns) > 1
+	}
+	return len(types.proc_data(l.tt, e.left.type).returns) > 1
+}
+
+// multi_call_result_types returns the result types of a multi-result call
+// expression: a direct callee's returns, or the procedure type for an indirect
+// call. The slice is caller-owned only when `owned` is set.
+@(private)
+multi_call_result_types :: proc(l: ^Lowerer, e: ^checked.Expr) -> (res: []types.ID, owned: bool) {
+	if e.callee >= 0 && e.callee < len(l.program.procs) {
+		returns := l.program.procs[e.callee].returns
+		res = make([]types.ID, len(returns))
+		for r, i in returns {
+			res[i] = r.type
+		}
+		return res, true
+	}
+	return types.proc_data(l.tt, e.left.type).returns[:], false
 }
 
 // lower_multi_call lowers a call with multiple results and returns the address
@@ -6678,27 +6777,47 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
 		return INVALID_VALUE
 	}
-	if e.callee < 0 || e.callee >= len(l.program.procs) {
-		lower_fail(l, "indirect multi-return call")
-		return INVALID_VALUE
+	indirect := e.callee < 0 || e.callee >= len(l.program.procs)
+	has_context := false
+	callee_v: Value_ID
+	ret_types: []types.ID
+	ret_types_owned := false
+	if indirect {
+		pd := types.proc_data(l.tt, e.left.type)
+		if pd.is_variadic {
+			lower_fail(l, "indirect variadic multi-return call")
+			return INVALID_VALUE
+		}
+		has_context = !pd.is_contextless
+		ret_types = pd.returns[:]
+	} else {
+		callee := &l.program.procs[e.callee]
+		if callee.is_foreign {
+			lower_failf(l, "foreign call to '%s'", callee.name)
+			return INVALID_VALUE
+		}
+		if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
+			// Compiler builtins are expanded inline at the call site by the direct
+			// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
+			lower_failf(l, "call to builtin '%s'", callee.name)
+			return INVALID_VALUE
+		}
+		has_context = callee.has_context
+		ret_types = make([]types.ID, len(callee.returns))
+		ret_types_owned = true
+		for r, i in callee.returns {
+			ret_types[i] = r.type
+		}
 	}
-	callee := &l.program.procs[e.callee]
-	if callee.is_foreign {
-		lower_failf(l, "foreign call to '%s'", callee.name)
-		return INVALID_VALUE
+	defer if ret_types_owned {
+		delete(ret_types)
 	}
-	if len(callee.name) >= 10 && callee.name[:10] == "__builtin$" {
-		// Compiler builtins are expanded inline at the call site by the direct
-		// emitter (e.g. __builtin$c_va_start); their stub bodies are zeros.
-		lower_failf(l, "call to builtin '%s'", callee.name)
-		return INVALID_VALUE
-	}
-	if len(callee.returns) < 2 {
+	if len(ret_types) < 2 {
 		lower_fail(l, "multi-return call with fewer than two results")
 		return INVALID_VALUE
 	}
-	for r in callee.returns {
-		#partial switch value_class(l.tt, r.type) {
+	for rt in ret_types {
+		#partial switch value_class(l.tt, rt) {
 		case .Int, .Float, .Pair_Int, .Pair_Float, .Mem:
 		case:
 			lower_fail(l, "multi-return call with unsupported result type")
@@ -6706,7 +6825,7 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 	}
 	n_args := len(e.args)
-	if callee.has_context {
+	if has_context {
 		n_args += 1
 	}
 	args := make([]Value_ID, n_args)
@@ -6717,25 +6836,22 @@ lower_multi_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return INVALID_VALUE
 		}
 	}
-	if callee.has_context {
+	if has_context {
 		ctx := context_value(l)
 		if ctx == INVALID_VALUE {
-			lower_failf(l, "call to '%s' needs a context this procedure has none for", callee.name)
+			lower_fail(l, "multi-return call needs a context this procedure has none for")
 			return INVALID_VALUE
 		}
 		args[len(e.args)] = ctx
 	}
-	param_types := make([]types.ID, callee.param_count)
-	defer delete(param_types)
-	for i in 0 ..< callee.param_count {
-		param_types[i] = callee.locals[i].type
+	if indirect {
+		callee_v = lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	} else {
+		callee_v = proc_addr(&l.b, types.RAWPTR, e.callee)
 	}
-	ret_types := make([]types.ID, len(callee.returns))
-	defer delete(ret_types)
-	for r, i in callee.returns {
-		ret_types[i] = r.type
-	}
-	callee_v := proc_addr(&l.b, types.RAWPTR, e.callee)
 	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
 	call_multi(&l.b, callee_v, args, buf)
 	return buf

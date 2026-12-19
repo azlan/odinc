@@ -681,7 +681,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
-	case .Alloca, .Global_Addr, .Proc_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr:
+	case .Alloca, .Global_Addr, .Proc_Addr, .Rodata_Addr, .Map_Info_Addr, .Type_Info_Addr, .Type_Info_Table_Addr:
 		if inst.dst.kind != .GP {
 			gp = mgp(.RAX)
 		}
@@ -1328,6 +1328,20 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 			offset = u64(off), kind = .PC32, target = .Data, addend = -4,
 		})
 		append(&s.m.ti_fixups, Ti_Fixup{reloc_index = len(s.m.relocations) - 1, tid = types.ID(inst.imm)})
+		enc_store_gp(s, inst.dst, reg)
+
+	case .Type_Info_Table_Addr:
+		// The runtime type-info table base: patched by the linker like the
+		// direct emitter's dynamic type_info_of address.
+		reg := Reg.RAX
+		if inst.dst.kind == .GP {
+			reg = Reg(u8(inst.dst.id))
+		}
+		off := lea_reg_rip(e, reg)
+		append(&s.m.relocations, elf.Relocation{
+			offset = u64(off), kind = .PC32, target = .Data, addend = -4,
+		})
+		append(&s.m.ti_table_relocs, len(s.m.relocations) - 1)
 		enc_store_gp(s, inst.dst, reg)
 
 	case .Rodata_Addr:

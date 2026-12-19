@@ -10159,35 +10159,6 @@ emit_context_allocator_to_temps :: proc(p: ^Proc_Builder, info: Allocator_Backen
 }
 
 @(private)
-find_using_allocator_offset :: proc(tt: ^types.Table, tid, alloc_tid: types.ID, base: int = 0, depth: int = 0) -> (int, bool) {
-	if tid == alloc_tid {
-		return base, true
-	}
-	if depth > 8 || tid == types.INVALID {
-		return 0, false
-	}
-	cur := tid
-	for types.is_distinct(tt, cur) {
-		cur = types.elem_of(tt, cur)
-	}
-	if types.kind_of(tt, cur) != .Struct {
-		return 0, false
-	}
-	for f in types.struct_data(tt, cur).fields {
-		if !f.is_using {
-			continue
-		}
-		if f.type == alloc_tid {
-			return base + f.offset, true
-		}
-		if sub_off, sub_ok := find_using_allocator_offset(tt, f.type, alloc_tid, base + f.offset, depth + 1); sub_ok {
-			return sub_off, true
-		}
-	}
-	return 0, false
-}
-
-@(private)
 emit_allocator_to_temps :: proc(p: ^Proc_Builder, info: Allocator_Backend_Info, alloc_expr: ^checked.Expr, proc_temp, data_temp: int) -> bool {
 	e := &p.m.e
 	if !info.available {
@@ -10204,7 +10175,7 @@ emit_allocator_to_temps :: proc(p: ^Proc_Builder, info: Allocator_Backend_Info, 
 		// Allocator is a 16-byte aggregate result: RAX is its address.
 		mov_r64_r64(e, .RCX, .RAX)
 		if alloc_expr.type != info.alloc_type {
-			if off_u, ok_u := find_using_allocator_offset(&p.m.program.types, alloc_expr.type, info.alloc_type); ok_u && off_u != 0 {
+			if off_u, ok_u := types.find_using_allocator_offset(&p.m.program.types, alloc_expr.type, info.alloc_type); ok_u && off_u != 0 {
 				add_r64_imm32(e, .RCX, u32(off_u))
 			}
 		}

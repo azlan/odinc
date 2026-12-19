@@ -3030,6 +3030,130 @@ main :: proc() -> int {
 	return 42
 }`,
 	},
+	{
+		// A multi-result call in tail position of a one-result procedure:
+		// the return keeps the first result of clone's hidden buffer.
+		"single_optional_return",
+		`package main
+import "core:strings"
+f :: #force_no_inline proc(s: string) -> string { return strings.clone(s) }
+main :: proc() -> int {
+	x := f("hi")
+	defer delete(x)
+	if x != "hi" { return 1 }
+	y := strings.clone("yo")
+	defer delete(y)
+	if y != "yo" { return 2 }
+	return 42
+}`,
+	},
+	{
+		// Explicit allocator arguments: make/new/free/delete use the given
+		// allocator (including one reached through a `using` field at a
+		// non-zero offset) instead of the context's.
+		"explicit_allocator",
+		`package main
+Wrap :: struct { pad: int, using alloc: Allocator }
+main :: proc() -> int {
+	my_alloc := context.allocator
+	s := make([]int, 4, my_alloc)
+	if len(s) != 4 { return 1 }
+	s[0] = 7
+	d := make([dynamic]int, 0, 8, my_alloc)
+	append(&d, 5)
+	if d[0] != 5 { return 2 }
+	p := new(int, my_alloc)
+	p^ = 9
+	if p^ != 9 { return 3 }
+	free(p, my_alloc)
+	w := Wrap{pad = 3, alloc = my_alloc}
+	q := make([]int, 2, w)
+	if len(q) != 2 { return 4 }
+	delete(q, w)
+	delete(s, my_alloc)
+	delete(d)
+	return 42
+}`,
+	},
+	{
+		// Multi-result calls through a procedure value: the signature comes
+		// from the procedure type, and a discarded call statement still
+		// invokes the buffer ABI.
+		"indirect_multi_return",
+		`package main
+pair :: #force_no_inline proc(x: int) -> (int, int) { return x, x * 2 }
+main :: proc() -> int {
+	f: proc(int) -> (int, int) = pair
+	a, b := f(3)
+	if a != 3 || b != 6 { return 1 }
+	f2 := f
+	c, d := f2(4)
+	if c != 4 || d != 8 { return 2 }
+	f(5)
+	return 42
+}`,
+	},
+	{
+		// 2-word shifts by a runtime count: copy at 0, cross-shift below 64,
+		// other-word shift 64..127, zero/sign fill at 128 and above.
+		"pair_shifts",
+		`package main
+shl :: #force_no_inline proc(a: u128, n: int) -> u128 { return a << uint(n) }
+shr :: #force_no_inline proc(a: u128, n: int) -> u128 { return a >> uint(n) }
+sar :: #force_no_inline proc(a: i128, n: int) -> i128 { return a >> uint(n) }
+main :: proc() -> int {
+	x := u128(0x123456789abcdef0_fedcba9876543210)
+	if shl(x, 0) != x { return 1 }
+	if shl(x, 4) != 0x23456789abcdef0f_edcba98765432100 { return 2 }
+	if shl(x, 64) != 0xfedcba9876543210_0000000000000000 { return 3 }
+	if shl(x, 68) != 0xedcba98765432100_0000000000000000 { return 4 }
+	if shl(x, 128) != 0 { return 5 }
+	if shl(x, 130) != 0 { return 6 }
+	if shr(x, 0) != x { return 7 }
+	if shr(x, 4) != 0x0123456789abcdef_0fedcba987654321 { return 8 }
+	if shr(x, 64) != 0x123456789abcdef0 { return 9 }
+	if shr(x, 68) != 0x0123456789abcdef { return 10 }
+	if shr(x, 130) != 0 { return 11 }
+	y := i128(-0x1000000000000000)
+	if sar(y, 20) != -0x10000000000 { return 12 }
+	if sar(y, 64) != -1 { return 13 }
+	if sar(y, 100) != -1 { return 14 }
+	if sar(y, 200) != -1 { return 15 }
+	if sar(i128(x), 4) != 0x0123456789abcdef_0fedcba987654321 { return 16 }
+	return 42
+}`,
+	},
+	{
+		// type_info_of of a runtime type id indexes the generated type table.
+		"dynamic_type_info",
+		`package main
+import "base:runtime"
+look :: #force_no_inline proc(id: typeid) -> ^runtime.Type_Info {
+	return type_info_of(id)
+}
+main :: proc() -> int {
+	ti := look(typeid(int))
+	if ti == nil { return 1 }
+	if ti.size != size_of(int) { return 2 }
+	tf := look(typeid(f32))
+	if tf == nil { return 3 }
+	if tf.size != size_of(f32) { return 4 }
+	return 42
+}`,
+	},
+	{
+		// Negating a float pair (complex128) negates both components.
+		"pair_float_neg",
+		`package main
+neg :: #force_no_inline proc(z: complex128) -> complex128 { return -z }
+main :: proc() -> int {
+	z := complex128(-5.5 + 6.25i)
+	w := neg(z)
+	if real(w) != 5.5 { return 1 }
+	if imag(w) != -6.25 { return 2 }
+	return 42
+}`,
+	},
 }
 
 @(test)

@@ -48,6 +48,7 @@ Inst_Kind :: enum u8 {
 	Proc_Addr,
 	Map_Info,  // address of the runtime map info for the map type in int_value
 	Type_Info, // address of the runtime type info for the type in int_value
+	Type_Info_Dynamic, // runtime type id lookup: args = index; result = type info
 	Undef,
 	Phi,
 	Copy,
@@ -587,6 +588,13 @@ map_info :: proc(b: ^Builder, type: types.ID, map_type: types.ID) -> Value_ID {
 // type_info materializes the address of the runtime type info for `tid`.
 type_info :: proc(b: ^Builder, type: types.ID, tid: types.ID) -> Value_ID {
 	return append_inst(b, Inst{kind = .Type_Info, type = type, int_value = u64(tid)})
+}
+
+// type_info_dynamic looks up the runtime type info pointer for a runtime type
+// id: the type-info table indexed by the id.
+type_info_dynamic :: proc(b: ^Builder, type: types.ID, index: Value_ID) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{index})
+	return append_inst(b, Inst{kind = .Type_Info_Dynamic, type = type, args_start = start, args_len = n})
 }
 
 global_addr :: proc(b: ^Builder, type: types.ID, global_index: int) -> Value_ID {

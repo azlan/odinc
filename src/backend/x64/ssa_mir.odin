@@ -95,6 +95,7 @@ M_Op :: enum u8 {
 	Rodata_Addr,   // dst = address of string literal `imm` (index into strings)
 	Map_Info_Addr,  // dst = address of map info `imm` (a types.ID, patched fixup)
 	Type_Info_Addr, // dst = address of type info `imm` (a types.ID, patched fixup)
+	Type_Info_Table_Addr, // dst = address of the runtime type-info table (patched)
 	Proc_Addr,   // dst = address of procedure `imm` (proc_value fixup)
 	Load,        // dst = *[a]; type = loaded type
 	Store,       // *[a] = b; type = stored type
@@ -284,6 +285,7 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .Rodata_Addr: return "rodata_addr"
 	case .Map_Info_Addr: return "map_info_addr"
 	case .Type_Info_Addr: return "type_info_addr"
+	case .Type_Info_Table_Addr: return "type_info_table_addr"
 	case .Proc_Addr: return "proc_addr"
 	case .Load: return "load"
 	case .Store: return "store"

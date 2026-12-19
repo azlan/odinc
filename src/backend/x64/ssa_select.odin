@@ -633,6 +633,22 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = .Type_Info_Addr, dst = m_vreg(v), imm = i64(inst.int_value)})
 
+	case .Type_Info_Dynamic:
+		// ti_table[id]: the table base is a linker-patched address, entries
+		// are pointers.
+		idx := sel_vreg(s, args[0])
+		v := sel_vreg(s, inst.result)
+		if s.failed {
+			return
+		}
+		tab := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		scaled := m_new_vreg(s.mir, .Int, types.U64)
+		addr := m_new_vreg(s.mir, .Int, types.RAWPTR)
+		m_emit(s.mir, M_Instr{op = .Type_Info_Table_Addr, type = types.RAWPTR, dst = m_vreg(tab)})
+		m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(scaled), a = m_vreg(idx), b = m_imm(3)})
+		m_emit(s.mir, M_Instr{op = .Add, type = types.RAWPTR, dst = m_vreg(addr), a = m_vreg(tab), b = m_vreg(scaled)})
+		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(addr)})
+
 	case .Const_Str:
 		v := sel_vreg(s, inst.result)
 		if s.failed {
@@ -720,9 +736,24 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		sel_bin(s, inst, inst.kind == .And ? .And : (inst.kind == .Or ? .Or : .Xor))
-	case .Shl:   sel_bin(s, inst, .Shl)
-	case .Shr:   sel_bin(s, inst, .Shr)
-	case .Sar:   sel_bin(s, inst, .Sar)
+	case .Shl:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
+			sel_pair_shift(s, inst, true, false)
+			return
+		}
+		sel_bin(s, inst, .Shl)
+	case .Shr:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
+			sel_pair_shift(s, inst, false, false)
+			return
+		}
+		sel_bin(s, inst, .Shr)
+	case .Sar:
+		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
+			sel_pair_shift(s, inst, false, true)
+			return
+		}
+		sel_bin(s, inst, .Sar)
 	case .Neg:
 		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
 			sel_pair_neg(s, inst)
@@ -1979,8 +2010,93 @@ sel_string_icmp :: proc(s: ^Sel, inst: ^ir.Inst, pred: ir.Cmp_Pred) {
 	m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
 }
 
-// sel_pair_neg negates a 2-word value: ~x + 1, the carry chained from the low
-// word into the high one.
+// sel_pair_shift legalizes a 2-word shift by a one-word count, mirroring the
+// direct emitter's emit_int128_binary: the count is an unsigned 64-bit number,
+// 0 copies the value, >= 128 gives zero (or the sign fill for an arithmetic
+// right shift), 64..127 shifts the other word and 1..63 cross-shifts. Every
+// partial shift is by a count in 1..63, so the scalar checked-shift semantics
+// only ever fire on the complementary count 64-cnt, where the x86-masked
+// result would be the identity: zero is exactly what the composition wants.
+@(private)
+sel_pair_shift :: proc(s: ^Sel, inst: ^ir.Inst, is_left, signed_right: bool) {
+	if ir.value_class(s.tt, inst.type) == .Pair_Float {
+		sel_fail(s, "shift of a float pair")
+		return
+	}
+	args := ir.inst_args(s.fn, inst)
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	c := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	cnt := m_new_vreg(s.mir, .Int, types.U64)
+	rlo := m_new_vreg(s.mir, .Int, types.U64)
+	rhi := m_new_vreg(s.mir, .Int, types.U64)
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.U64, dst = m_vreg(cnt), a = m_vreg(c)})
+	done_l := m_new_label(s.mir)
+	nz_l := m_new_label(s.mir)
+	m_emit(s.mir, M_Instr{op = .Test, type = types.U64, a = m_vreg(cnt)})
+	m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(nz_l), op2 = u8(ir.Cmp_Pred.Ne)})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.U64, dst = m_vreg(rlo), a = m_vreg_word(a, 0)})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.U64, dst = m_vreg(rhi), a = m_vreg_word(a, 1)})
+	m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(done_l)})
+
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(nz_l)})
+	lt128_l := m_new_label(s.mir)
+	m_emit(s.mir, M_Instr{op = .Cmp, type = types.U64, a = m_vreg(cnt), b = m_imm(128)})
+	m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(lt128_l), op2 = u8(ir.Cmp_Pred.Ult)})
+	if signed_right {
+		m_emit(s.mir, M_Instr{op = .Sar, type = types.U64, dst = m_vreg(rhi), a = m_vreg_word(a, 1), b = m_imm(63)})
+		m_emit(s.mir, M_Instr{op = .Mov, type = types.U64, dst = m_vreg(rlo), a = m_vreg(rhi)})
+	} else {
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U64, dst = m_vreg(rlo), imm = 0})
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U64, dst = m_vreg(rhi), imm = 0})
+	}
+	m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(done_l)})
+
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(lt128_l)})
+	lt64_l := m_new_label(s.mir)
+	m_emit(s.mir, M_Instr{op = .Cmp, type = types.U64, a = m_vreg(cnt), b = m_imm(64)})
+	m_emit(s.mir, M_Instr{op = .Jcc, imm = i64(lt64_l), op2 = u8(ir.Cmp_Pred.Ult)})
+	cnt64 := m_new_vreg(s.mir, .Int, types.U64)
+	m_emit(s.mir, M_Instr{op = .Sub, type = types.U64, dst = m_vreg(cnt64), a = m_vreg(cnt), b = m_imm(64)})
+	if is_left {
+		m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(rhi), a = m_vreg_word(a, 0), b = m_vreg(cnt64)})
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U64, dst = m_vreg(rlo), imm = 0})
+	} else if signed_right {
+		m_emit(s.mir, M_Instr{op = .Sar, type = types.U64, dst = m_vreg(rhi), a = m_vreg_word(a, 1), b = m_imm(63)})
+		m_emit(s.mir, M_Instr{op = .Sar, type = types.U64, dst = m_vreg(rlo), a = m_vreg_word(a, 1), b = m_vreg(cnt64)})
+	} else {
+		m_emit(s.mir, M_Instr{op = .Shr, type = types.U64, dst = m_vreg(rlo), a = m_vreg_word(a, 1), b = m_vreg(cnt64)})
+		m_emit(s.mir, M_Instr{op = .Mov_Imm, type = types.U64, dst = m_vreg(rhi), imm = 0})
+	}
+	m_emit(s.mir, M_Instr{op = .Jmp, imm = i64(done_l)})
+
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(lt64_l)})
+	comp := m_new_vreg(s.mir, .Int, types.U64)
+	m_emit(s.mir, M_Instr{op = .Sub, type = types.U64, dst = m_vreg(comp), a = m_imm(64), b = m_vreg(cnt)})
+	t := m_new_vreg(s.mir, .Int, types.U64)
+	if is_left {
+		m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(rlo), a = m_vreg_word(a, 0), b = m_vreg(cnt)})
+		m_emit(s.mir, M_Instr{op = .Shr, type = types.U64, dst = m_vreg(t), a = m_vreg_word(a, 0), b = m_vreg(comp)})
+		m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(rhi), a = m_vreg_word(a, 1), b = m_vreg(cnt)})
+		m_emit(s.mir, M_Instr{op = .Or, type = types.U64, dst = m_vreg(rhi), a = m_vreg(rhi), b = m_vreg(t)})
+	} else {
+		m_emit(s.mir, M_Instr{op = .Shr, type = types.U64, dst = m_vreg(rlo), a = m_vreg_word(a, 0), b = m_vreg(cnt)})
+		m_emit(s.mir, M_Instr{op = .Shl, type = types.U64, dst = m_vreg(t), a = m_vreg_word(a, 1), b = m_vreg(comp)})
+		m_emit(s.mir, M_Instr{op = .Or, type = types.U64, dst = m_vreg(rlo), a = m_vreg(rlo), b = m_vreg(t)})
+		op := signed_right ? M_Op.Sar : M_Op.Shr
+		m_emit(s.mir, M_Instr{op = op, type = types.U64, dst = m_vreg(rhi), a = m_vreg_word(a, 1), b = m_vreg(cnt)})
+	}
+
+	m_emit(s.mir, M_Instr{op = .Label, imm = i64(done_l)})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.U64, dst = m_vreg_word(v, 0), a = m_vreg(rlo)})
+	m_emit(s.mir, M_Instr{op = .Mov, type = types.U64, dst = m_vreg_word(v, 1), a = m_vreg(rhi)})
+}
+
+// sel_pair_neg negates a 2-word value: an integer pair is ~x + 1 with the carry
+// chained from the low word, a float pair (complex128) is component negate.
 @(private)
 sel_pair_neg :: proc(s: ^Sel, inst: ^ir.Inst) {
 	args := ir.inst_args(s.fn, inst)
@@ -1989,16 +2105,26 @@ sel_pair_neg :: proc(s: ^Sel, inst: ^ir.Inst) {
 	if s.failed {
 		return
 	}
+	if ir.value_class(s.tt, inst.type) == .Pair_Float {
+		m_emit(s.mir, M_Instr{op = .FNeg, type = types.F64, dst = m_vreg_word(v, 0), a = m_vreg_word(a, 0)})
+		m_emit(s.mir, M_Instr{op = .FNeg, type = types.F64, dst = m_vreg_word(v, 1), a = m_vreg_word(a, 1)})
+		return
+	}
 	m_emit(s.mir, M_Instr{op = .Not, type = types.U64, dst = m_vreg_word(v, 0), a = m_vreg_word(a, 0)})
 	m_emit(s.mir, M_Instr{op = .Not, type = types.U64, dst = m_vreg_word(v, 1), a = m_vreg_word(a, 1)})
 	m_emit(s.mir, M_Instr{op = .Add, type = types.U64, dst = m_vreg_word(v, 0), a = m_vreg_word(v, 0), b = m_imm(1)})
 	m_emit(s.mir, M_Instr{op = .Adc, type = types.U64, dst = m_vreg_word(v, 1), a = m_vreg_word(v, 1), b = m_imm(0)})
 }
 
-// sel_pair_mul multiplies two 2-word values (the low 128 bits are the same for
-// signed and unsigned): hi = high(a_lo*b_lo) + a_lo*b_hi + a_hi*b_lo.
+// sel_pair_mul multiplies two 2-word integer values (the low 128 bits are the
+// same for signed and unsigned): hi = high(a_lo*b_lo) + a_lo*b_hi + a_hi*b_lo.
+// A float pair is complex multiplication, which is not lowered.
 @(private)
 sel_pair_mul :: proc(s: ^Sel, inst: ^ir.Inst) {
+	if ir.value_class(s.tt, inst.type) == .Pair_Float {
+		sel_fail(s, "complex multiply")
+		return
+	}
 	args := ir.inst_args(s.fn, inst)
 	v := sel_vreg(s, inst.result)
 	a := sel_vreg(s, args[0])
