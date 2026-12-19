@@ -2082,6 +2082,357 @@ allows_or_multi_return :: proc(l: ^Lowerer, callee: ^checked.Procedure) -> bool 
 	return true
 }
 
+// --- Allocation ---------------------------------------------------------
+
+// Allocator_Info is the context allocator's ABI, derived from the checked
+// program's Context/Allocator types (the SSA counterpart of the direct
+// emitter's get_allocator_backend_info).
+@(private)
+Allocator_Info :: struct {
+	available:       bool,
+	alloc_type:      types.ID,
+	alloc_field_off: int,
+	proc_off:        int,
+	data_off:        int,
+	proc_type:       types.ID,
+	contextless:     bool,
+	loc_type:        types.ID,
+	param_types:     []types.ID,
+	ret_data_type:   types.ID,
+	ret_data_off:    int,
+	ret_err_type:    types.ID,
+	ret_err_off:     int,
+}
+
+@(private)
+allocator_info :: proc(l: ^Lowerer) -> Allocator_Info {
+	info := Allocator_Info{
+		alloc_type = types.INVALID, proc_type = types.INVALID,
+		loc_type = types.INVALID, ret_err_type = types.INVALID,
+	}
+	if l.pd.context_local < 0 {
+		return info
+	}
+	ctx_id := types.find_runtime_context(l.tt)
+	if ctx_id == types.INVALID {
+		return info
+	}
+	ctx_ltk := types.kind_of(l.tt, l.pd.locals[l.pd.context_local].type)
+	if ctx_ltk != .Struct && ctx_ltk != .Context {
+		return info
+	}
+	alloc_type: types.ID = types.INVALID
+	for f in types.struct_data(l.tt, ctx_id).fields {
+		if f.name == "allocator" {
+			info.alloc_field_off = f.offset
+			alloc_type = f.type
+			break
+		}
+	}
+	if alloc_type == types.INVALID {
+		alloc_type = types.find_by_suffix(l.tt, "$Allocator")
+	}
+	if alloc_type == types.INVALID || types.kind_of(l.tt, alloc_type) != .Struct {
+		return info
+	}
+	info.alloc_type = alloc_type
+	for f in types.struct_data(l.tt, alloc_type).fields {
+		if f.name == "procedure" {
+			info.proc_off = f.offset
+			info.proc_type = f.type
+		} else if f.name == "data" {
+			info.data_off = f.offset
+		}
+	}
+	if info.proc_type == types.INVALID || types.kind_of(l.tt, info.proc_type) != .Procedure {
+		return info
+	}
+	pd := types.proc_data(l.tt, info.proc_type)
+	if len(pd.params) < 6 || len(pd.returns) < 2 {
+		return info
+	}
+	info.available = true
+	info.contextless = pd.is_contextless
+	info.param_types = pd.params[:]
+	if len(pd.params) >= 7 {
+		info.loc_type = pd.params[6]
+	}
+	cursor := 0
+	info.ret_data_type = pd.returns[0]
+	info.ret_data_off = multi_return_slot_offset(l.tt, pd.returns[0], &cursor)
+	info.ret_err_type = pd.returns[1]
+	info.ret_err_off = multi_return_slot_offset(l.tt, pd.returns[1], &cursor)
+	return info
+}
+
+// allocator_call invokes the context allocator and returns the result buffer
+// holding ([]byte, Allocator_Error) at the multi-return slots. `mode` is the
+// Allocator_Mode value (0 alloc, 1 free, 2 resize).
+@(private)
+allocator_call :: proc(l: ^Lowerer, info: Allocator_Info, mode: u64, size, align, old_ptr, old_size: Value_ID) -> Value_ID {
+	ctx := context_value(l)
+	if ctx == INVALID_VALUE {
+		lower_fail(l, "allocator call needs a context this procedure has none for")
+		return INVALID_VALUE
+	}
+	alloc_ptr := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
+	proc_slot := field_ptr(&l.b, alloc_ptr, info.proc_off, types.add_pointer(l.tt, info.proc_type))
+	callee := load(&l.b, proc_slot, info.proc_type)
+	data_slot := field_ptr(&l.b, alloc_ptr, info.data_off, types.add_pointer(l.tt, types.RAWPTR))
+	data := load(&l.b, data_slot, types.RAWPTR)
+
+	argc := 6
+	if info.loc_type != types.INVALID {
+		argc = 7
+	}
+	n := argc
+	if !info.contextless {
+		n += 1
+	}
+	args := make([]Value_ID, n)
+	defer delete(args)
+	args[0] = data
+	args[1] = const_int(&l.b, info.param_types[1], mode)
+	args[2] = size
+	args[3] = align
+	args[4] = old_ptr
+	args[5] = old_size
+	if argc == 7 {
+		// Caller location: the checked program keeps no source table for an
+		// arbitrary expression position, so it is zeroed; the allocator uses
+		// it for diagnostics only.
+		loc_sz := (types.size_of(l.tt, info.loc_type) + 7) &~ 7
+		loc := alloca_raw(&l.b, loc_sz, max(types.align_of(l.tt, info.loc_type), 8))
+		mem_zero(&l.b, loc, i64(loc_sz))
+		args[6] = loc
+	}
+	if !info.contextless {
+		args[argc] = ctx
+	}
+	ret_types := []types.ID{info.ret_data_type, info.ret_err_type}
+	buf := alloca_raw(&l.b, multi_return_buffer_size(l.tt, ret_types), 8)
+	call_multi(&l.b, callee, args, buf)
+	return buf
+}
+
+// lower_new lowers `new(T[, allocator])`: allocate one object, zero it, and
+// return its address.
+@(private)
+lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	info := allocator_info(l)
+	if !info.available {
+		lower_fail(l, "new without an available context allocator")
+		return INVALID_VALUE
+	}
+	if len(e.args) > 0 && e.args[0] != nil {
+		lower_fail(l, "new with an explicit allocator")
+		return INVALID_VALUE
+	}
+	elem_type := types.elem_of(l.tt, e.type)
+	size := types.size_of(l.tt, elem_type)
+	if size < 1 {
+		size = 1
+	}
+	size_v := const_int(&l.b, types.INT, u64(size))
+	align_v := const_int(&l.b, types.INT, u64(max(types.align_of(l.tt, elem_type), 1)))
+	buf := allocator_call(l, info, 0, size_v, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+	if l.failed {
+		return INVALID_VALUE
+	}
+	data := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	// Zero the object on success (a failed allocation returns nil).
+	zero_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	cond := icmp(&l.b, .Ne, types.BOOL, data, const_int(&l.b, types.RAWPTR, 0))
+	cond_br(&l.b, cond, zero_bb, done_bb)
+	switch_block(&l.b, zero_bb)
+	l.terminated = false
+	mem_zero(&l.b, data, i64(size))
+	br(&l.b, done_bb)
+	switch_block(&l.b, done_bb)
+	l.terminated = false
+	return convert_value(l, data, types.RAWPTR, e.type)
+}
+
+// lower_free lowers `free(ptr[, allocator])` for pointer-like arguments: the
+// allocator is invoked in free mode when the pointer is not nil.
+@(private)
+lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
+	info := allocator_info(l)
+	if !info.available {
+		lower_fail(l, "free without an available context allocator")
+		return
+	}
+	if len(e.args) > 0 && e.args[0] != nil {
+		lower_fail(l, "free with an explicit allocator")
+		return
+	}
+	arg_kind := types.kind_of(l.tt, e.left.type)
+	if arg_kind != .Pointer && arg_kind != .Multi_Pointer && arg_kind != .Rawptr && arg_kind != .CString &&
+	   arg_kind != .Slice && arg_kind != .Dynamic {
+		lower_failf(l, "free of unsupported type: %s", arg_kind)
+		return
+	}
+	hdr := INVALID_VALUE
+	ptr_raw: Value_ID
+	old_size: Value_ID
+	if arg_kind == .Slice || arg_kind == .Dynamic {
+		// Header {data, len[, cap]}: free the payload with its size, then
+		// zero the header so the variable can be reused.
+		hdr = lower_addr(l, e.left)
+		if l.failed {
+			return
+		}
+		data := load(&l.b, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+		ptr_raw = data
+		elem_size := types.size_of(l.tt, types.elem_of(l.tt, e.left.type))
+		if elem_size < 1 {
+			elem_size = 1
+		}
+		len_off := arg_kind == .Dynamic ? 16 : 8
+		ln := load(&l.b, field_ptr(&l.b, hdr, len_off, types.add_pointer(l.tt, types.INT)), types.INT)
+		old_size = binary(&l.b, .Mul, types.INT, ln, const_int(&l.b, types.INT, u64(elem_size)))
+	} else {
+		ptr := lower_expr(l, e.left)
+		if l.failed {
+			return
+		}
+		ptr_raw = convert_value(l, ptr, e.left.type, types.RAWPTR)
+		old_size = const_int(&l.b, types.INT, 0)
+	}
+	call_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	cond := icmp(&l.b, .Ne, types.BOOL, ptr_raw, const_int(&l.b, types.RAWPTR, 0))
+	cond_br(&l.b, cond, call_bb, done_bb)
+	switch_block(&l.b, call_bb)
+	l.terminated = false
+	_ = allocator_call(l, info, 1, const_int(&l.b, types.INT, 0), const_int(&l.b, types.INT, 0), ptr_raw, old_size)
+	br(&l.b, done_bb)
+	switch_block(&l.b, done_bb)
+	l.terminated = false
+	if hdr != INVALID_VALUE {
+		mem_zero(&l.b, hdr, i64(types.size_of(l.tt, e.left.type)))
+	}
+}
+
+// lower_make lowers `make(T, len[, cap][, allocator])` for slices and dynamic
+// arrays: allocate the payload, then fill the {data, len[, cap]} header. An
+// overflowing size leaves the zeroed header (the direct emitter reports an
+// allocator error instead; the error value is not observable here because the
+// checked AST discards it outside or_else).
+@(private)
+lower_make :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	info := allocator_info(l)
+	if !info.available {
+		lower_fail(l, "make without an available context allocator")
+		return INVALID_VALUE
+	}
+	if len(e.args) > 0 && e.args[0] != nil {
+		lower_fail(l, "make with an explicit allocator")
+		return INVALID_VALUE
+	}
+	make_base := e.type
+	for types.is_distinct(l.tt, make_base) {
+		make_base = types.elem_of(l.tt, make_base)
+	}
+	k := types.kind_of(l.tt, make_base)
+	if k != .Slice && k != .Dynamic {
+		lower_failf(l, "make of unsupported type: %s", k)
+		return INVALID_VALUE
+	}
+	if k == .Dynamic && types.info_of(l.tt, e.type).is_fixed_cap {
+		lower_fail(l, "make of a fixed-capacity dynamic array")
+		return INVALID_VALUE
+	}
+	elem_type := types.elem_of(l.tt, make_base)
+	elem_size := types.size_of(l.tt, elem_type)
+	if elem_size < 1 {
+		elem_size = 1
+	}
+	len_v: Value_ID
+	if e.left != nil {
+		len_v = lower_expr(l, e.left)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		len_v = convert_value(l, len_v, e.left.type, types.INT)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	} else {
+		len_v = const_int(&l.b, types.INT, 0)
+	}
+	cap_v := len_v
+	if e.right != nil {
+		cap_v = lower_expr(l, e.right)
+		if l.failed {
+			return INVALID_VALUE
+		}
+		cap_v = convert_value(l, cap_v, e.right.type, types.INT)
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
+	hdr_ty := k == .Dynamic ? e.type : e.type
+	hdr_sz := k == .Dynamic ? types.size_of(l.tt, e.type) : 16
+	if hdr_sz < 16 {
+		hdr_sz = 16
+	}
+	hdr := alloca_raw(&l.b, (hdr_sz + 7) &~ 7, max(types.align_of(l.tt, e.type), 8))
+	mem_zero(&l.b, hdr, i64((hdr_sz + 7) &~ 7))
+	if k == .Dynamic {
+		// A dynamic header is {data, len, cap, allocator}: keep the allocator
+		// that later append/free operations use.
+		ctx := context_value(l)
+		if ctx == INVALID_VALUE {
+			lower_fail(l, "make needs a context this procedure has none for")
+			return INVALID_VALUE
+		}
+		alloc_ptr := field_ptr(&l.b, ctx, info.alloc_field_off, types.add_pointer(l.tt, info.alloc_type))
+		proc_v := load(&l.b, field_ptr(&l.b, alloc_ptr, info.proc_off, types.add_pointer(l.tt, info.proc_type)), info.proc_type)
+		data_v := load(&l.b, field_ptr(&l.b, alloc_ptr, info.data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+		store(&l.b, field_ptr(&l.b, hdr, 24 + info.proc_off, types.add_pointer(l.tt, info.proc_type)), proc_v)
+		store(&l.b, field_ptr(&l.b, hdr, 24 + info.data_off, types.add_pointer(l.tt, types.RAWPTR)), data_v)
+	}
+
+	// The payload is capacity-sized (the direct emitter's layout), with its
+	// overflow check.
+	size := binary(&l.b, .Mul, types.INT, cap_v, const_int(&l.b, types.INT, u64(elem_size)))
+	ovf := const_int(&l.b, types.BOOL, 0)
+	if elem_size > 1 {
+		back := binary(&l.b, .UDiv, types.INT, size, const_int(&l.b, types.INT, u64(elem_size)))
+		ovf = icmp(&l.b, .Ne, types.BOOL, back, cap_v)
+	}
+	alloc_bb := create_block(&l.b)
+	done_bb := create_block(&l.b)
+	cond_br(&l.b, ovf, done_bb, alloc_bb)
+	switch_block(&l.b, alloc_bb)
+	l.terminated = false
+	align_v := const_int(&l.b, types.INT, u64(max(types.align_of(l.tt, elem_type), 1)))
+	buf := allocator_call(l, info, 0, size, align_v, const_int(&l.b, types.RAWPTR, 0), const_int(&l.b, types.INT, 0))
+	if l.failed {
+		return INVALID_VALUE
+	}
+	data := load(&l.b, field_ptr(&l.b, buf, info.ret_data_off, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	data_slot := field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR))
+	store(&l.b, data_slot, data)
+	len_slot := field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT))
+	store(&l.b, len_slot, len_v)
+	if k == .Dynamic {
+		cap_slot := field_ptr(&l.b, hdr, 16, types.add_pointer(l.tt, types.INT))
+		store(&l.b, cap_slot, cap_v)
+	}
+	br(&l.b, done_bb)
+	switch_block(&l.b, done_bb)
+	l.terminated = false
+	if k == .Dynamic {
+		return hdr
+	}
+	lo := load(&l.b, field_ptr(&l.b, hdr, 0, types.add_pointer(l.tt, types.RAWPTR)), types.RAWPTR)
+	hi := load(&l.b, field_ptr(&l.b, hdr, 8, types.add_pointer(l.tt, types.INT)), types.INT)
+	return make_pair(&l.b, e.type, lo, hi)
+}
+
 @(private)
 lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
@@ -2565,6 +2916,16 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			return ep
 		}
 		return load(&l.b, ep, elem_type)
+
+	case .Make:
+		return lower_make(l, e)
+
+	case .New_Alloc:
+		return lower_new(l, e)
+
+	case .Free:
+		lower_free(l, e)
+		return INVALID_VALUE
 
 	case .Struct_Literal, .Array_Literal:
 		return lower_literal(l, e)
@@ -3564,6 +3925,15 @@ is_int_rep :: proc(tt: ^types.Table, id: types.ID) -> bool {
 }
 
 @(private)
+is_pointer_rep :: proc(k: types.Kind) -> bool {
+	#partial switch k {
+	case .Pointer, .Multi_Pointer, .Rawptr, .CString:
+		return true
+	}
+	return false
+}
+
+@(private)
 fn_operand_type :: proc(l: ^Lowerer, v: Value_ID) -> types.ID {
 	return l.fn.values[int(v)].type
 }
@@ -3578,6 +3948,11 @@ convert_value :: proc(l: ^Lowerer, v: Value_ID, from, to: types.ID) -> Value_ID 
 	}
 	fk := types.kind_of(l.tt, from)
 	tk := types.kind_of(l.tt, to)
+	if is_pointer_rep(fk) && is_pointer_rep(tk) && types.size_of(l.tt, from) == types.size_of(l.tt, to) {
+		// Pointer-to-pointer conversions (rawptr -> ^T, ^A -> ^B) are
+		// representation-preserving: never an integer extension.
+		return v
+	}
 	if value_class(l.tt, from) == .Vec128 && value_class(l.tt, to) == .Vec128 {
 		// Same XMM representation (e.g. a shift count's vector type).
 		return v

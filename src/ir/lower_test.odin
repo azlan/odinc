@@ -1315,6 +1315,33 @@ PAIR_CASES := []struct {
 	text: string,
 }{
 	{
+		// make lowers through the context allocator (an indirect call) and
+		// fills the slice/dynamic-array headers.
+		"make_slice_dynamic",
+		`package main
+make_probe :: #force_no_inline proc(n: int) -> (int, int, int) {
+	s := make([]int, n)
+	for i in 0 ..< n { s[i] = i }
+	d := make([dynamic]int, n, n + 2)
+	return len(s), len(d), cap(d)
+}
+new_probe :: #force_no_inline proc() -> int {
+	q := new(int)
+	q^ = 42
+	if q^ != 42 { return 1 }
+	free(q)
+	return 0
+}
+main :: proc() -> int {
+	a, b, c := make_probe(4)
+	if a != 4 { return 1 }
+	if b != 4 { return 2 }
+	if c != 6 { return 3 }
+	if new_probe() != 0 { return 4 }
+	return 0
+}`,
+	},
+	{
 		"pair_param_len",
 		`package main
 str_len :: #force_no_inline proc(s: string) -> int {
