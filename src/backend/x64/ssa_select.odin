@@ -1238,15 +1238,21 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	layout := classify_arguments(s.tt, ret_type, has_out, arg_types, has_ctx, false)
 	defer delete(layout.locations)
 	if callee_idx < 0 {
-		// Known miscompile: an indirect call with a stack-passed aggregate
-		// argument (the sort network's comparator call) produces a null
-		// callee. Keep those procedures on the direct emitter until the
-		// argument staging is fixed (docs/ssa_backend_status.md M8.56).
+		// Known miscompile: an indirect call with several stack-passed
+		// aggregate arguments (the sort network's comparator call has two)
+		// produces a null callee. Keep those procedures on the direct
+		// emitter until the argument staging is fixed
+		// (docs/ssa_backend_status.md M8.56). A single stack aggregate -
+		// the allocator's caller location - is allowed.
+		stack_aggs := 0
 		for loc, i in layout.locations {
 			if loc.kind == .Stack && ir.value_class(s.tt, arg_types[i]) == .Mem {
-				sel_fail(s, "indirect call with a stack-passed aggregate argument")
-				return
+				stack_aggs += 1
 			}
+		}
+		if stack_aggs >= 2 {
+			sel_fail(s, "indirect call with stack-passed aggregate arguments")
+			return
 		}
 	}
 	// f16 values are integer-classed inside the SSA subset but ABI-passed in
