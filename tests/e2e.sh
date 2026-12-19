@@ -10571,6 +10571,27 @@ main :: proc() -> int {
 	return 42
 }'
 
+# #load_directory embeds the regular files of a directory (sorted by name,
+# subdirectories skipped) as a []File_Info.
+LOAD_DIR_FIX="$TMP/load_dir_fix"
+mkdir -p "$LOAD_DIR_FIX/data/sub"
+printf 'hello' > "$LOAD_DIR_FIX/data/b.txt"
+printf 'xy' > "$LOAD_DIR_FIX/data/a.txt"
+printf 'zzz' > "$LOAD_DIR_FIX/data/sub/c.txt"
+cat > "$LOAD_DIR_FIX/main.odin" <<'EOF'
+package main
+D := #load_directory("data")
+sub := #load_directory("data/sub")
+main :: proc() -> int {
+	if len(D) != 2 { return 1 }
+	if D[0].name != "a.txt" || string(D[0].data) != "xy" { return 2 }
+	if D[1].name != "b.txt" || string(D[1].data) != "hello" { return 3 }
+	if len(sub) != 1 || sub[0].name != "c.txt" || string(sub[0].data) != "zzz" { return 4 }
+	return 42
+}
+EOF
+run_package_program load_directory_files "$LOAD_DIR_FIX" 42 ""
+
 # #location of an entity (and of the call site) is usable in globals and
 # expressions, and both agree.
 build_and_run location_global_and_expr 42 'package main

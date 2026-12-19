@@ -99,6 +99,9 @@ Expr :: struct {
 	// `#run f(...)`: the marked expression is executed at compile time and
 	// replaced by its constant result.
 	is_run: bool,
+	// `#load_directory(path)`: the Load expression names a directory whose
+	// entries become a []File_Info value.
+	load_dir: bool,
 	// `#partial` was applied to this expression (compound literals). Only
 	// enumerated array literals consult it: it suppresses the missing-case
 	// diagnostics.

@@ -261,9 +261,15 @@ Both directories now pass (`test_issue_const_array_broadcast`, `test_issue_6302`
 | --- | --- | --- | --- |
 | 57 | `main_symbol := #location(main)` as a global (`test_issue_7564`) | `#location` already lowered to the `Caller_Location` checked node (expression contexts worked), but the constant/global paths had no case for it: `infer_global_type` could not type it and the aggregate constant initializer could not produce the two string fields | `infer_global_type` maps it to `Source_Code_Location`; the aggregate constant initializer writes `file_path`/`procedure` as runtime string init descriptors plus the line/column bytes |
 
-`#load_directory` is still unimplemented: it returns `[]File_Info`, whose
-per-file string and slice descriptors need the same runtime-init machinery for
-every directory entry.
+### Round 18 (#load_directory)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 58 | `D := #load_directory("data")` (`test_paths_load_directory_subdirs`, `test_issue_8177`) | the directive was not lowered at all | the parser lowers it to a `Load` expression with `load_dir`; the global slice initializer reads the directory (regular files only, sorted by name, hidden files included), emits a backing blob global plus a backing `[N]File_Info` array whose `name`/`data` fields are string and slice init descriptors, and points the `[]File_Info` global at it. `File_Info` is found by shape, or created when `base:runtime` is not imported |
+
+`test_paths_load_directory_subdirs` passes; `test_issue_8177` builds but its
+binary panics at startup, so it stays open (the rest of that directory -
+nested slice literals in globals - is the remaining work).
 
 ### tests/issues
 

@@ -4064,6 +4064,109 @@ read_load_file :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]u8, bo
 	return data_ld, true
 }
 
+// Dir_Entry is one regular file of a #load_directory.
+@(private)
+Dir_Entry :: struct {
+	name: string,
+	data: []u8,
+}
+
+// find_load_dir_file_info finds runtime.File_Info by shape ({name: string,
+// data: []u8}): several packages (core:os) have a File_Info of their own.
+@(private)
+find_load_dir_file_info :: proc(tt: ^types.Table) -> types.ID {
+	for id in 0 ..< len(tt.infos) {
+		if tt.infos[id].kind != .Struct {
+			continue
+		}
+		data := types.struct_data(tt, types.ID(id))
+		if len(data.fields) != 2 {
+			continue
+		}
+		if data.fields[0].name != "name" || data.fields[1].name != "data" {
+			continue
+		}
+		if types.kind_of(tt, data.fields[0].type) != .String {
+			continue
+		}
+		if types.kind_of(tt, data.fields[1].type) != .Slice {
+			continue
+		}
+		return types.ID(id)
+	}
+	return types.INVALID
+}
+
+// ensure_load_dir_file_info is find_load_dir_file_info, creating the
+// {name: string, data: []u8} struct when base:runtime was not imported.
+@(private)
+ensure_load_dir_file_info :: proc(tt: ^types.Table) -> types.ID {
+	if t := find_load_dir_file_info(tt); t != types.INVALID {
+		return t
+	}
+	id := types.add_struct_placeholder(tt, "load_directory_file_info")
+	data := types.struct_data(tt, id)
+	data.fields = make([dynamic]types.Field, 0, 2)
+	append(&data.fields, types.Field{name = "name", type = types.STRING, offset = 0})
+	append(&data.fields, types.Field{name = "data", type = types.add_slice(tt, types.U8), offset = 16})
+	data.size = 32
+	data.align = 8
+	data.complete = true
+	info := types.info_of(tt, id)
+	info.size = 32
+	info.align = 8
+	return id
+}
+
+// read_load_directory reads the regular files of a directory (sorted by
+// name, subdirectories skipped), the shape the reference's
+// `#load_directory` produces for []File_Info.
+@(private)
+read_load_directory :: proc(env: ^Const_Env, pos: int, path_str: string) -> ([]Dir_Entry, bool) {
+	f, ferr := os.open(path_str)
+	if ferr != nil {
+		diag.add(env.diags, pos, "Failed to `#load_directory`: %s; directory cannot be found", path_str)
+		return nil, false
+	}
+	fis, derr := os.read_directory(f, 0, context.allocator)
+	os.close(f)
+	if derr != nil {
+		diag.add(env.diags, pos, "Failed to `#load_directory`: %s; directory cannot be read", path_str)
+		return nil, false
+	}
+	entries := make([dynamic]Dir_Entry, 0, len(fis))
+	for fi in fis {
+		if fi.type == .Directory {
+			os.file_info_delete(fi, context.allocator)
+			continue
+		}
+		full := make([]u8, len(path_str) + 1 + len(fi.name))
+		copy(full, path_str)
+		full[len(path_str)] = '/'
+		copy(full[len(path_str) + 1:], fi.name)
+		data, rerr := os.read_entire_file(string(full), context.allocator)
+		delete(full)
+		if rerr != nil {
+			diag.add(env.diags, pos, "Failed to `#load_directory`: cannot read '%s'", fi.name)
+			os.file_info_delete(fi, context.allocator)
+			return nil, false
+		}
+		name_copy := make([]u8, len(fi.name))
+		copy(name_copy, fi.name)
+		append(&entries, Dir_Entry{name = string(name_copy), data = data})
+		os.file_info_delete(fi, context.allocator)
+	}
+	// The reference orders the entries by name.
+	for i_e in 1 ..< len(entries) {
+		j_e := i_e
+		for j_e > 0 && entries[j_e].name < entries[j_e - 1].name {
+			entries[j_e], entries[j_e - 1] = entries[j_e - 1], entries[j_e]
+			j_e -= 1
+		}
+	}
+	return entries[:], true
+}
+
 string_arg_value :: proc(tt: ^types.Table, e: ^ast.Expr) -> (string, bool) {
 	if e == nil {
 		return "", false
@@ -7853,6 +7956,12 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 
 	case .Caller_Location:
 		return types.CALLER_LOCATION, true
+
+	case .Load:
+		if e.load_dir {
+			fi_t := ensure_load_dir_file_info(env.tt)
+			return types.add_slice(env.tt, fi_t), true
+		}
 
 	case .Ident:
 		if env.program != nil {
@@ -37918,6 +38027,106 @@ types.add_alias(&program.types, cd.name, tid)
 			continue
 
 		case .Slice:
+			if gd.expr.kind == .Load && gd.expr.load_dir {
+				// #load_directory: one []File_Info global over a backing
+				// array of File_Info, whose name strings and data slices
+				// point at a backing blob of the file contents.
+				path_ld := ""
+				pv_ld, pv_ld_ok := const_eval_expr(&const_env, gd.expr.args[0], false)
+				if pv_ld_ok && (pv_ld.type == types.STRING || pv_ld.type == types.CSTRING) {
+					path_ld = string(pv_ld.string_bytes)
+				}
+				if path_ld == "" {
+					diag.add(diags, gd.pos, "'#load_directory' path must be a compile-time string")
+					global_valid = false
+					continue
+				}
+				entries_ld, entries_ld_ok := read_load_directory(&const_env, gd.expr.pos, path_ld)
+				if !entries_ld_ok {
+					global_valid = false
+					continue
+				}
+				fi_type := types.elem_of(&program.types, g.type)
+				fi_data := types.struct_data(&program.types, strip_distinct_id(&program.types, fi_type))
+				fi_size := types.size_of(&program.types, fi_type)
+				name_off := 0
+				data_off := 16
+				for f_ld in fi_data.fields {
+					if f_ld.name == "name" { name_off = f_ld.offset }
+					if f_ld.name == "data" { data_off = f_ld.offset }
+				}
+				if len(entries_ld) == 0 {
+					for en_ld in entries_ld {
+						delete(en_ld.name)
+						delete(en_ld.data)
+					}
+					delete(entries_ld)
+					continue
+				}
+				total_ld := 0
+				for en_ld in entries_ld {
+					total_ld += len(en_ld.data)
+				}
+				blob_ld := make([]u8, total_ld)
+				info_buf_ld := make([]u8, fi_size * len(entries_ld))
+				info_inits_ld := make([dynamic]checked.Global_Init, 0, 2 * len(entries_ld))
+				blob_off_ld := 0
+				for en_ld, ei_ld in entries_ld {
+					if len(en_ld.data) > 0 {
+						copy(blob_ld[blob_off_ld:], en_ld.data)
+					}
+					name_bytes_ld := make([]u8, len(en_ld.name))
+					copy(name_bytes_ld, en_ld.name)
+					append_fast(&info_inits_ld, checked.Global_Init{
+						kind = .String,
+						offset = ei_ld * fi_size + name_off,
+						bytes = name_bytes_ld,
+						length = len(name_bytes_ld),
+					})
+					append_fast(&info_inits_ld, checked.Global_Init{
+						kind = .Slice,
+						offset = ei_ld * fi_size + data_off,
+						target = -1, // patched below to the blob global
+						target_offset = blob_off_ld,
+						length = len(en_ld.data),
+					})
+					blob_off_ld += len(en_ld.data)
+				}
+				blob_gi_ld := len(program.globals)
+				append_fast(&program.globals, checked.Global{
+					name = fmt.aprintf("__load_dir_data_%d", blob_gi_ld),
+					type = types.add_array(&program.types, types.U8, total_ld),
+					aggregate_bytes = blob_ld,
+				})
+				info_gi_ld := len(program.globals)
+				info_arr_t_ld := types.add_array(&program.types, fi_type, len(entries_ld))
+				for &it_ld in info_inits_ld {
+					if it_ld.kind == .Slice {
+						it_ld.target = blob_gi_ld
+					}
+				}
+				append_fast(&program.globals, checked.Global{
+					name = fmt.aprintf("__load_dir_infos_%d", info_gi_ld),
+					type = info_arr_t_ld,
+					aggregate_bytes = info_buf_ld,
+					inits = info_inits_ld,
+				})
+				n_entries_ld := len(entries_ld)
+				for en_ld in entries_ld {
+					delete(en_ld.name)
+					delete(en_ld.data)
+				}
+				delete(entries_ld)
+				g = &program.globals[i]
+				append_fast(&g.inits, checked.Global_Init{
+					kind = .Slice,
+					offset = 0,
+					target = info_gi_ld,
+					target_offset = 0,
+					length = n_entries_ld,
+				})
+				continue
+			}
 			if gd.expr.kind == .Load {
 				cv_ld_g, cv_ld_g_ok := const_eval_expr(&const_env, gd.expr, false)
 				if cv_ld_g_ok {

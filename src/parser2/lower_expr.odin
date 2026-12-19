@@ -759,6 +759,8 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args: []^Node) -> ^
 		return nil
 	case "load":
 		return lower_load_directive(l, args)
+	case "load_directory":
+		return lower_load_directive(l, args, true)
 	case "run":
 		if len(args) == 1 {
 			inner := lower_expr(l, args[0])
@@ -796,13 +798,14 @@ lower_basic_directive_call :: proc(l: ^Lower, callee: ^Node, args: []^Node) -> ^
 	return nil
 }
 
-lower_load_directive :: proc(l: ^Lower, args: []^Node) -> ^ast.Expr {
+lower_load_directive :: proc(l: ^Lower, args: []^Node, directory: bool = false) -> ^ast.Expr {
 	e := new_expr_node(l)
 	e.pos = 0
 	if len(args) > 0 {
 		e.pos = int(args[0].begin)
 	}
 	e.kind = .Load
+	e.load_dir = directory
 	if len(args) == 0 {
 		return e
 	}
