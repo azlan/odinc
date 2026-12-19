@@ -9712,6 +9712,15 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 			return false
 		}
 		asdata := types.struct_data(&c.program.types, at_base)
+		if te.anon_bit_backing != nil {
+			// bit_field $T {...}: bind the backing type from the argument.
+			if !asdata.is_bit_field || asdata.bit_backing == types.INVALID {
+				return false
+			}
+			if !infer_poly_from_type(c, tmpl, te.anon_bit_backing, asdata.bit_backing, bounds, int_bounds) {
+				return false
+			}
+		}
 		for fld_a, i_a in te.anon_fields {
 			if fld_a.type_expr == nil {
 				continue

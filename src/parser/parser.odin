@@ -693,6 +693,7 @@ fixup_bare_poly_te :: proc(te: ^ast.Type_Expr, introduced: []string) {
 		}
 	}
 	if te.elem != nil { fixup_bare_poly_te(te.elem, introduced) }
+	if te.anon_bit_backing != nil { fixup_bare_poly_te(te.anon_bit_backing, introduced) }
 	if te.key_elem != nil { fixup_bare_poly_te(te.key_elem, introduced) }
 	fixup_bare_poly_te(te.array_index_type, introduced)
 	for ta in te.type_args {
@@ -5425,6 +5426,7 @@ collect_type_poly_names :: proc(te: ^ast.Type_Expr, names: ^[dynamic]string) {
 		}
 	}
 	if te.elem != nil { collect_type_poly_names(te.elem, names) }
+	if te.anon_bit_backing != nil { collect_type_poly_names(te.anon_bit_backing, names) }
 	if te.key_elem != nil { collect_type_poly_names(te.key_elem, names) }
 	for ta in te.type_args {
 		collect_type_poly_names(ta, names)
