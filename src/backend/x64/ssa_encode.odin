@@ -821,6 +821,31 @@ encode_mir :: proc(m: ^Module_Builder, fn: ^M_Function, alloc: ^M_Alloc) {
 	alloc.folds += s.folds
 }
 
+// alu_fold_plan decides whether an ALU instruction's operands can fold into
+// the instruction's memory form: only ops with a memory encoding in the fold
+// switch do. Adc/Sbb never fold - they have no memory form there, so folding
+// either operand would silently drop the instruction and its carry.
+@(private)
+alu_fold_plan :: proc(op: M_Op, a_kind, b_kind: M_Operand_Kind) -> (fold: bool, swapped: bool) {
+	has_mem_form := false
+	#partial switch op {
+	case .Add, .Sub, .And, .Or, .Xor, .IMul:
+		has_mem_form = true
+	}
+	if !has_mem_form {
+		return false, false
+	}
+	if b_kind == .Frame {
+		return true, false
+	}
+	// The first operand is spilled: compute b into the accumulator and fold
+	// the reload of a into the (commutative) memory form.
+	if op != .Sub && a_kind == .Frame {
+		return true, true
+	}
+	return false, false
+}
+
 @(private)
 enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 	e := &s.m.e
@@ -984,18 +1009,7 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		if have_acc {
 			acc = Reg(u8(inst.dst.id))
 		}
-		commutative := inst.op != .Sub && inst.op != .Sbb
-		fold := inst.b.kind == .Frame && inst.op != .Adc && inst.op != .Sbb
-		swapped := false
-		// Adc/Sbb read the carry/borrow of the preceding Add/Sub: they must keep
-		// their own instruction (the fold switch below has no Adc/Sbb form), so
-		// they never take the swapped fold path even though Adc is commutative.
-		if !fold && commutative && inst.op != .Adc && inst.op != .Sbb && inst.a.kind == .Frame {
-			// The first operand is spilled: compute b into the accumulator and
-			// fold the reload of a into the (commutative) memory form.
-			fold = true
-			swapped = true
-		}
+		fold, swapped := alu_fold_plan(inst.op, inst.a.kind, inst.b.kind)
 		if fold {
 			enc_load_gp(s, swapped ? inst.b : inst.a, acc)
 		} else if have_acc {

@@ -46,3 +46,33 @@ test_encode_adc_keeps_instruction_with_spilled_first_operand :: proc(t: ^testing
 	}
 	testing.expect(t, has_adc, "the Adc with a spilled first operand must still encode an adc")
 }
+
+// The ALU encoder folds a spilled operand into the instruction's memory form.
+// Adc/Sbb have no memory form in the fold switch, so folding them would drop
+// the instruction: that is what happened for a 2-word add whose high-word
+// first operand was spilled under linear scan (the carry was lost and the
+// high word came out one too small). Only the linear scan turns spilled
+// operands into Frame ones; the all-spilled reference keeps VRegs, which is
+// why the bug was invisible there.
+@(test)
+test_alu_fold_plan_never_folds_adc_sbb :: proc(t: ^testing.T) {
+	fold, swapped := alu_fold_plan(.Adc, .Frame, .GP)
+	testing.expect(t, !fold)
+	testing.expect(t, !swapped)
+	fold, swapped = alu_fold_plan(.Adc, .GP, .Frame)
+	testing.expect(t, !fold)
+	testing.expect(t, !swapped)
+	fold, swapped = alu_fold_plan(.Sbb, .Frame, .GP)
+	testing.expect(t, !fold)
+	testing.expect(t, !swapped)
+	fold, _ = alu_fold_plan(.Sbb, .GP, .Frame)
+	testing.expect(t, !fold)
+
+	// Add still folds either spilled operand, swapping when only the first is.
+	fold, swapped = alu_fold_plan(.Add, .Frame, .GP)
+	testing.expect(t, fold)
+	testing.expect(t, swapped)
+	fold, swapped = alu_fold_plan(.Add, .GP, .Frame)
+	testing.expect(t, fold)
+	testing.expect(t, !swapped)
+}
