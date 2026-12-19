@@ -69,6 +69,13 @@ def terminates(s):
         stmts = s['stmts'] if 'stmts' in s else s['body']['stmts']
         if stmts:
             return terminates(stmts[-1])
+    if k == 'when':
+        # Only the active branch is checked, so its termination is known.
+        if s['cond']:
+            if s['body']['stmts']:
+                return terminates(s['body']['stmts'][-1])
+        elif s['els'] is not None and s['els']['stmts']:
+            return terminates(s['els']['stmts'][-1])
     return False
 
 
@@ -81,6 +88,13 @@ class Ctx:
         self.breakable_labels = []   # labels of enclosing breakables (labeled break)
         self.label_n = 0
         self.var_n = 0
+        # Inside a `defer { ... }` body: or_return/or_break/or_continue are
+        # rejected by the oracle, and only the defer body's own loops may be
+        # targets (outer labels are hidden by gen_defer_loop).
+        self.in_defer = False
+        # The body being generated belongs to a proc with named multi-results:
+        # `or_return` is legal and `return` takes values.
+        self.multi_return = False
 
     def new_label(self):
         self.label_n += 1
@@ -89,6 +103,67 @@ class Ctx:
     def new_var(self):
         self.var_n += 1
         return 'v%d' % self.var_n
+
+
+CONDS = ['n % 2 == 0', 'n < 3', 'n % 3 != 1', 'true', 'n >= 0']
+
+
+def gen_defer_body(rng, ctx, depth):
+    """Body of a `defer { ... }`: marks, nested defers and a bounded loop with
+    its own break/continue, all executed when the deferred block runs."""
+    saved_in_defer = ctx.in_defer
+    ctx.in_defer = True
+    inner = block()
+    for _ in range(rng.randint(1, 3)):
+        r = rng.random()
+        if r < 0.2 and depth < 2:
+            inner['stmts'].append(gen_kind('defer_block', rng, ctx, depth + 1))
+        elif r < 0.4:
+            inner['stmts'].append(gen_defer_loop(rng, ctx, depth))
+        else:
+            inner['stmts'].append(gen_kind(rng.choice(['mark', 'defer_k']), rng, ctx, depth))
+    ctx.in_defer = saved_in_defer
+    # The oracle rejects labelled break/continue inside a defer body; the
+    # unlabeled forms target the same (innermost) loop.
+    for x in walk_nodes(inner):
+        if x.get('kind') in ('break', 'continue'):
+            x['label'] = None
+    return inner
+
+
+def gen_defer_loop(rng, ctx, depth):
+    # A defer body is a fresh scope for labels: hide the enclosing loops so
+    # the body only ever targets this loop.
+    saved_loop_labels = ctx.loop_labels
+    saved_breakable_labels = ctx.breakable_labels
+    ctx.loop_labels = []
+    ctx.breakable_labels = []
+    loop = gen_kind(rng.choice(['for_index', 'for_string']), rng, ctx, depth)
+    ctx.loop_labels = saved_loop_labels
+    ctx.breakable_labels = saved_breakable_labels
+    body = loop['body']
+    if not terminates(body) and rng.random() < 0.7:
+        body['stmts'].append({'kind': rng.choice(['break', 'continue']), 'label': None})
+    return loop
+
+
+def gen_coll_loop(rng, ctx, depth, kind):
+    label = ctx.new_label() if rng.random() < 0.4 else None
+    var = ctx.new_var()
+    ivar = ctx.new_var() if kind == 'for_slice' else None
+    ctx.loop_depth += 1
+    ctx.breakable_depth += 1
+    if label:
+        ctx.loop_labels.append(label)
+        ctx.breakable_labels.append(label)
+    body = gen_block(rng, ctx, depth + 1, lo=1)
+    if label:
+        ctx.loop_labels.pop()
+        ctx.breakable_labels.pop()
+    ctx.loop_depth -= 1
+    ctx.breakable_depth -= 1
+    maybe_probe_var(rng, body, var)
+    return {'kind': kind, 'label': label, 'var': var, 'ivar': ivar, 'body': body}
 
 
 def gen_stmt(rng, ctx, depth):
@@ -104,13 +179,24 @@ def gen_stmt(rng, ctx, depth):
         ('for_index', 2 if depth < ctx.max_depth else 0),
         ('for_string', 2 if depth < ctx.max_depth else 0),
         ('for_map', 2 if depth < ctx.max_depth else 0),
+        ('for_array', 2 if depth < ctx.max_depth else 0),
+        ('for_slice', 2 if depth < ctx.max_depth else 0),
         ('switch', 2 if depth < ctx.max_depth else 0),
+        ('if_init', 2 if depth < ctx.max_depth else 0),
+        ('or_else', 2),
     ]
     if ctx.breakable_depth > 0 or ctx.breakable_labels:
         choices.append(('break', 3))
     if ctx.loop_depth > 0 or ctx.loop_labels:
         choices.append(('continue', 3))
-    if depth >= 1:
+    if not ctx.in_defer:
+        if ctx.breakable_depth > 0:
+            choices.append(('or_break', 1))
+        if ctx.loop_depth > 0:
+            choices.append(('or_continue', 1))
+    if ctx.multi_return and not ctx.in_defer:
+        choices.append(('or_return', 2))
+    if depth >= 1 and not ctx.in_defer:
         choices.append(('return', 1))
     kinds, weights = zip(*[(k, w) for k, w in choices if w > 0])
     kind = rng.choices(kinds, weights)[0]
@@ -125,11 +211,9 @@ def gen_kind(kind, rng, ctx, depth):
     if kind == 'defer_expr':
         return {'kind': 'defer_expr'}
     if kind == 'defer_block':
-        # Nested defers inside a deferred block run LIFO when the block runs.
-        inner = block()
-        for _ in range(rng.randint(1, 3)):
-            inner['stmts'].append(gen_kind(rng.choice(['mark', 'defer_k', 'defer_block']), rng, ctx, depth))
-        return {'kind': 'defer_block', 'body': inner}
+        # Nested defers inside a deferred block run LIFO when the block runs;
+        # loops in the block push their own break/continue targets.
+        return {'kind': 'defer_block', 'body': gen_defer_body(rng, ctx, depth)}
     if kind == 'block':
         label = ctx.new_label() if rng.random() < 0.3 else None
         if label:
@@ -146,11 +230,14 @@ def gen_kind(kind, rng, ctx, depth):
         els = gen_block(rng, ctx, depth + 1) if rng.random() < 0.5 else None
         if label:
             ctx.breakable_labels.pop()
-        return {'kind': 'if', 'cond': rng.choice(['n % 2 == 0', 'n < 3', 'n % 3 != 1', 'true', 'n >= 0']),
+        return {'kind': 'if', 'cond': rng.choice(CONDS),
                 'label': label, 'then': then, 'els': els}
     if kind == 'when':
-        # `when` opens no defer scope: its defers belong to the enclosing one.
-        return {'kind': 'when', 'body': gen_block(rng, ctx, depth + 1)}
+        # `when` opens no defer scope: defers in the active branch belong to
+        # the enclosing one. Both branches are parsed; only one is checked.
+        return {'kind': 'when', 'cond': rng.random() < 0.5,
+                'body': gen_block(rng, ctx, depth + 1),
+                'els': gen_block(rng, ctx, depth + 1) if rng.random() < 0.6 else None}
     if kind == 'for_range':
         label = ctx.new_label() if rng.random() < 0.3 else None
         var = ctx.new_var()
@@ -236,6 +323,27 @@ def gen_kind(kind, rng, ctx, depth):
             ctx.breakable_labels.pop()
         return {'kind': 'switch', 'label': label, 'cases': cases,
                 'has_default': has_default, 'fall': fall}
+    if kind == 'if_init':
+        # `if v := ...; cond`: the bound variable is in scope in both branches.
+        v = ctx.new_var()
+        return {'kind': 'if_init', 'var': v,
+                'then': gen_block(rng, ctx, depth + 1),
+                'els': gen_block(rng, ctx, depth + 1) if rng.random() < 0.5 else None}
+    if kind == 'for_array':
+        return gen_coll_loop(rng, ctx, depth, 'for_array')
+    if kind == 'for_slice':
+        return gen_coll_loop(rng, ctx, depth, 'for_slice')
+    if kind == 'or_else':
+        v = ctx.new_var()
+        return {'kind': 'or_else', 'var': v, 'cond': rng.choice(CONDS), 'fallback': rng.randint(1, 9)}
+    if kind == 'or_break':
+        label = rng.choice(ctx.loop_labels) if ctx.loop_labels and rng.random() < 0.3 else None
+        return {'kind': 'or_break', 'var': ctx.new_var(), 'cond': rng.choice(CONDS), 'label': label}
+    if kind == 'or_continue':
+        label = rng.choice(ctx.loop_labels) if ctx.loop_labels and rng.random() < 0.3 else None
+        return {'kind': 'or_continue', 'var': ctx.new_var(), 'cond': rng.choice(CONDS), 'label': label}
+    if kind == 'or_return':
+        return {'kind': 'or_return', 'var': ctx.new_var(), 'cond': rng.choice(CONDS)}
     if kind == 'break':
         label = None
         if ctx.breakable_labels and (ctx.breakable_depth == 0 or rng.random() < 0.5):
@@ -247,7 +355,7 @@ def gen_kind(kind, rng, ctx, depth):
             label = rng.choice(ctx.loop_labels)
         return {'kind': 'continue', 'label': label}
     if kind == 'return':
-        return {'kind': 'return'}
+        return {'kind': 'return', 'multi': ctx.multi_return}
     raise AssertionError(kind)
 
 
@@ -292,8 +400,11 @@ def render_stmt(s, ind):
         out.append('%s}' % t)
         return out
     if k == 'when':
-        out = ['%swhen true {' % t]
+        out = ['%swhen %s {' % (t, 'true' if s['cond'] else 'false')]
         out += render_block(s['body'], ind + 1)
+        if s['els'] is not None:
+            out.append('%s} else {' % t)
+            out += render_block(s['els'], ind + 1)
         out.append('%s}' % t)
         return out
     if k == 'for_range':
@@ -340,18 +451,69 @@ def render_stmt(s, ind):
                 out += body
         out.append('%s}' % t)
         return out
+    if k == 'if_init':
+        v = s['var']
+        out = ['%sif %s := n %% 3; %s == 0 {' % (t, v, v)]
+        out += render_block(s['then'], ind + 1)
+        if s['els'] is not None:
+            out.append('%s} else {' % t)
+            out += render_block(s['els'], ind + 1)
+        out.append('%s}' % t)
+        return out
+    if k == 'for_array':
+        lab = '%s: ' % s['label'] if s['label'] else ''
+        out = ['%s%sfor %s in arr {' % (t, lab, s['var'])]
+        out += render_block(s['body'], ind + 1)
+        out.append('%s}' % t)
+        return out
+    if k == 'for_slice':
+        lab = '%s: ' % s['label'] if s['label'] else ''
+        out = ['%s%sfor %s, %s in sl {' % (t, lab, s['var'], s['ivar'])]
+        out += render_block(s['body'], ind + 1)
+        out.append('%s}' % t)
+        return out
+    if k in ('or_else', 'or_break', 'or_continue', 'or_return'):
+        v = s['var']
+        if k == 'or_else':
+            out = ['%s%s := fallible(%s) or_else %d' % (t, v, s['cond'], s['fallback'])]
+        elif k == 'or_return':
+            out = ['%s%s := fallible(%s) or_return' % (t, v, s['cond'])]
+        else:
+            kw = 'or_break' if k == 'or_break' else 'or_continue'
+            lab = ' ' + s['label'] if s.get('label') else ''
+            out = ['%s%s := fallible(%s) %s%s' % (t, v, s['cond'], kw, lab)]
+        out.append('%smark(u8(%s %% 8))' % (t, v))
+        return out
     if k == 'break':
         return ['%sbreak%s' % (t, ' ' + s['label'] if s['label'] else '')]
     if k == 'continue':
         return ['%scontinue%s' % (t, ' ' + s['label'] if s['label'] else '')]
     if k == 'return':
-        return ['%sreturn' % t]
+        return ['%sreturn 1, true' % t] if s.get('multi') else ['%sreturn' % t]
     if k == 'fallthrough':
         return ['%sfallthrough' % t]
     raise AssertionError(k)
 
 
-def render_program(tree):
+def tree_uses(node, kinds):
+    for x in walk_nodes(node):
+        if x.get('kind') in kinds:
+            return True
+    return False
+
+
+def render_proc_body(lines, tree, ind):
+    if tree_uses(tree, ('for_array',)):
+        lines.append('\tarr := [3]int{1, 2, 3}')
+    if tree_uses(tree, ('for_slice',)):
+        lines.append('\tsl := []int{4, 5, 6}')
+    lines += render_block(tree, ind)
+    return lines
+
+
+def render_program(prog):
+    sub = prog['sub']
+    run = prog['run']
     lines = [
         'package main',
         '',
@@ -367,12 +529,32 @@ def render_program(tree):
         '\tn += int(k)',
         '}',
         '',
+        'fallible :: proc(b: bool) -> (int, bool) {',
+        '\tif b { return 5, true }',
+        '\treturn 0, false',
+        '}',
+        '',
+        'sub :: proc() -> (res: int, ok: bool) {',
+    ]
+    if tree_uses(sub, ('for_map',)):
+        lines += ['\tm := make(map[int]int)', '\tm[1] = 10', '\tm[2] = 20']
+    render_proc_body(lines, sub, 1)
+    # Only a direct trailing `return` makes appended code an error; unreachable
+    # returns after if/when/block are accepted by the oracle.
+    if not (sub['stmts'] and sub['stmts'][-1]['kind'] == 'return'):
+        lines.append('\treturn 1, true')
+    lines += [
+        '}',
+        '',
         'run :: proc() {',
         '\tm := make(map[int]int)',
         '\tm[1] = 10',
         '\tm[2] = 20',
+        '\tv_sub, ok_sub := sub()',
+        '\tmark(ok_sub ? 1 : 2)',
+        '\tmark(u8(v_sub % 8))',
     ]
-    lines += render_block(tree, 1)
+    render_proc_body(lines, run, 1)
     lines += [
         '}',
         '',
@@ -388,8 +570,12 @@ def render_program(tree):
 def gen_program(seed):
     rng = random.Random(seed)
     ctx = Ctx(max_depth=rng.randint(2, 4))
-    tree = gen_block(rng, ctx, 0, lo=2, hi=5)
-    return tree
+    run = gen_block(rng, ctx, 0, lo=2, hi=5)
+    # The second proc has named multi-results: or_return is legal there and
+    # `return` takes values.
+    ctx.multi_return = True
+    sub = gen_block(rng, ctx, 0, lo=1, hi=3)
+    return {'kind': 'program', 'run': run, 'sub': sub}
 
 
 # --- Running ---------------------------------------------------------------
@@ -465,7 +651,10 @@ def run_source(cfg, idx, seed, src, keep):
 def slots(node):
     """Yield (container, key, child) for every removable child of node."""
     k = node['kind']
-    if k == 'block':
+    if k == 'program':
+        yield ('dict', node, 'run', node['run'])
+        yield ('dict', node, 'sub', node['sub'])
+    elif k == 'block':
         if 'stmts' in node:
             for i, s in enumerate(node['stmts']):
                 yield ('list', node['stmts'], i, s)
@@ -475,9 +664,15 @@ def slots(node):
         yield ('dict', node, 'then', node['then'])
         if node['els'] is not None:
             yield ('dict', node, 'els', node['els'])
+    elif k == 'if_init':
+        yield ('dict', node, 'then', node['then'])
+        if node['els'] is not None:
+            yield ('dict', node, 'els', node['els'])
     elif k == 'when':
         yield ('dict', node, 'body', node['body'])
-    elif k in ('for_range', 'for_index', 'for_string', 'for_map', 'defer_block'):
+        if node['els'] is not None:
+            yield ('dict', node, 'els', node['els'])
+    elif k in ('for_range', 'for_index', 'for_string', 'for_map', 'for_array', 'for_slice', 'defer_block'):
         yield ('dict', node, 'body', node['body'])
     elif k == 'switch':
         for i, c in enumerate(node['cases']):
@@ -511,6 +706,8 @@ def minimize(cfg, seed, src, diverges_fn, max_rounds=6):
             if slot is None:
                 continue  # root or already removed
             kind, cont, key, child = slot
+            if kind == 'dict' and key in ('run', 'sub'):
+                continue
             if kind == 'list':
                 saved = cont[key]
                 del cont[key]
