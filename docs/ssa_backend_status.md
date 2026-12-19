@@ -10,6 +10,10 @@ allocation family (`make`/`new`/`free`) in the lowering and fixed two
 spill-store soundness bugs the self-host chain exposed (the chain reaches its
 fixed point again, g2 == g3); dynamic-array `append` is lowered too, after an
 allocator soundness pass and an aggregate-staging fix (see the M8.62 evidence).
+M8.63 removed the indirect-call stack-aggregate quarantine (the self-host
+chain's fixed point confirms the sort-network miscompile is gone), fixed the
+`append` value result (it returned the allocator error instead of the number
+appended) and stopped SSA `free` from clearing the caller's header.
 Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
@@ -2792,6 +2796,55 @@ verifier-clean); `src/ir` has the `large_agg_call` pair/interp case (a
 mutation-after-call checks) plus the `test_vec128_transmute_retypes` and
 `test_verify_vec_shuffle_multi_source` unit tests.
 
+### M8.63 evidence
+
+**Append value result.** `lower_append` returned the allocator error (a phi
+typed as the append expression's int) instead of the number of elements
+appended, so `n := append(&d, x)` read 0 under SSA while the direct emitter
+leaves the count in RAX. The failed-allocation path also jumped into the common
+copy block and appended every staged element past the existing capacity. Both
+paths now meet in one join block that writes `min(count, cap - len)` staged
+elements, bumps the length by that many and returns it: after a successful grow
+the capacity always fits, after a failed allocation only the remaining
+capacity is filled and reported (the direct emitter's partial-success rule).
+Repro: `grow :: #force_no_inline proc(p: ^[dynamic]int, x: int) -> int {
+return append(p, x) }` returned 0 instead of 1. A failing allocator
+(`context.allocator = runtime.nil_allocator()`) now appends nothing instead of
+writing through the nil buffer. Regression: the `ssa_append_ptr` e2e case
+(which also asserts `grow_probe`/`append_probe` are SSA-emitted; the pair
+corpus cannot cover it because append needs a runtime context, which a
+standalone pair program does not load).
+
+**Free leaves the header alone.** The SSA `free` lowering zeroed the
+slice/dynamic header after freeing the payload, but the official runtime's
+`delete_*` procedures take the header by value and never clear the caller's
+copy: a `len` read after `delete` printed 0 under SSA where the direct emitter
+and the oracle print the old length (the `stdlib_enum_arrays_nested_generics_
+and_abi_edges` e2e case caught it).
+
+**Indirect-call stack-aggregate quarantine removed.** With the allocator
+soundness fixes in place, the sort-network comparator call (an indirect call
+passing two stack aggregates) no longer produces a null callee: the SSA
+self-host chain g1 -> g2 -> g3 reaches its fixed point with **g2 == g3
+byte-identical** with the quarantine removed. The `indirect_call_stack_
+aggregates` pair case covers the shape (and `run` is really SSA-emitted).
+
+**Also re-checked:** `internal_variadic_procedures` (the M8.11 variadic
+segfault) and the KDF suite (`test_argon2id`) both pass under `-backend:ssa`
+now.
+
+**Still open:** the append lowering's raw-pointer arithmetic (`add` of a
+`rawptr` and an `int`) and its `^u8` staging allocas are reported by the strict
+IR verifier (`ODINC_IR_VERIFY=1`) - pre-existing, the selector accepts them and
+the driver still emits; making them verifier-clean needs typed staging allocas
+and `elem_ptr` pointer math throughout the append copy loops.
+
+Evidence: `src/ir` 34/34 and `src/backend/x64` 77/77 with the built compiler;
+fuzz 300/0 (seed 42); SSA e2e 925 passed / 14 failed (13 incremental, emit-
+replay, interface-cache and session tests, bypassed under SSA, plus the
+load-flaky bst timing gate at 303 ms under load); the SSA self-host chain
+byte-identical as above; the KDF test suite 3/3 under `-backend:ssa`.
+
 ## Known gaps / next
 
 1. Aggregate coverage is partial: no aggregate hashing, no map operations
@@ -2808,8 +2861,7 @@ mutation-after-call checks) plus the `test_vec128_transmute_retypes` and
 3. More statement/expression lowering: or-else, dynamic type info,
    `append` (grow/copy through the allocator), atomics, `for` over strings,
    `component`, and the inline-only builtins the direct emitter expands at
-   the call site (e.g. `c_va_start`). Indirect calls are lowered behind the
-   stack-aggregate quarantine (M8.57).
+   the call site (e.g. `c_va_start`).
 4. The SSA-built compiler needs about twice the default stack to compile
    itself (segfaults at 8 MB, passes at 16 MB): SSA frames are larger and the
    compiler recurses deeply.

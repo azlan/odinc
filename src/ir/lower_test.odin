@@ -1495,6 +1495,27 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Indirect call with two stack-passed aggregate arguments - the
+		// comparator shape of the sort network that used to be quarantined
+		// (it produced a null callee before the allocator soundness fixes).
+		"indirect_call_stack_aggregates",
+		`package main
+Big :: struct { a, b, c, d, e, f, g: int }
+cmp :: #force_no_inline proc(x, y: Big) -> bool {
+	return x.a < y.a
+}
+run :: #force_no_inline proc(f: proc(x, y: Big) -> bool, x, y: Big) -> bool {
+	return f(x, y)
+}
+main :: proc() -> int {
+	x := Big{1, 2, 3, 4, 5, 6, 7}
+	y := Big{8, 9, 10, 11, 12, 13, 14}
+	if !run(cmp, x, y) { return 1 }
+	if run(cmp, y, x) { return 2 }
+	return 42
+}`,
+	},
+	{
 		"pair_param_len",
 		`package main
 str_len :: #force_no_inline proc(s: string) -> int {

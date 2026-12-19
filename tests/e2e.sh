@@ -1003,6 +1003,39 @@ _e2e_ssa_vec_and_direct() {
 	pass=$((pass + 1))
 }
 ssa_vec_and_direct() { e2e_run_async _e2e_ssa_vec_and_direct "$@"; }
+
+# SSA backend on the append-through-pointer path: the append result must be
+# the number of elements appended (not the allocator error) and the appending
+# procedures must really be SSA-emitted, not silently fell back.
+_e2e_ssa_append() {
+	local name="$1" text="$2"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! ODINC_SSA_DEBUG=1 ODINC_SSA_VERIFY=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/$name-ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local want_proc
+	for want_proc in grow_probe append_probe; do
+		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
+			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
+			fail=$((fail + 1))
+			return
+		fi
+	done
+	local got
+	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (append through a pointer, SSA)"
+	pass=$((pass + 1))
+}
+ssa_append() { e2e_run_async _e2e_ssa_append "$@"; }
 expect_dynamic_load_failure() { e2e_run_async _e2e_expect_dynamic_load_failure "$@"; }
 expect_runtime_failure() { e2e_run_async _e2e_expect_runtime_failure "$@"; }
 expect_trap() { e2e_run_async _e2e_expect_trap "$@"; }
@@ -5682,6 +5715,31 @@ main :: proc() -> int {
 	bsa := transmute([8]i32, bigs)
 	if bsa[7] != 16 || bsa[0] != 2 { return 15 }
 	return 42
+}'
+
+ssa_append ssa_append_ptr 'package main
+
+import "base:runtime"
+
+grow_probe :: #force_no_inline proc(p: ^[dynamic]int, x: int) -> int {
+	return append(p, x)
+}
+
+append_probe :: #force_no_inline proc() -> int {
+	d: [dynamic]int
+	defer delete(d)
+	n := 0
+	n += grow_probe(&d, 10)
+	n += grow_probe(&d, 20)
+	n += grow_probe(&d, 30)
+	if n != 3 { return 1 }
+	if len(d) != 3 { return 2 }
+	if d[0] != 10 || d[1] != 20 || d[2] != 30 { return 3 }
+	return 0
+}
+
+main :: proc() -> int {
+	return append_probe()
 }'
 
 ssa_vec_and_direct vec128_ssa 'package main
