@@ -9347,6 +9347,34 @@ infer_matrix_dim :: proc(int_bounds: ^[dynamic]Int_Bound, name: string, lit: int
 	return true
 }
 
+// ast_compound_branch_is_untyped reports whether a ternary branch is an
+// untyped compound literal (a brace literal, or a nested ternary of them).
+@(private)
+ast_compound_branch_is_untyped :: proc(e: ^ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	#partial switch e.kind {
+	case .Set_Literal, .Struct_Literal, .Array_Literal:
+		return true
+	case .Ternary:
+		return ast_ternary_is_untyped_compound(e)
+	}
+	return false
+}
+
+// ast_ternary_is_untyped_compound reports whether both branches of a ternary
+// are untyped compound literals: the ternary then has no default type and
+// must not decide a polymorphic parameter (the oracle rejects such an
+// argument as untyped when no other argument determines the parameter).
+@(private)
+ast_ternary_is_untyped_compound :: proc(e: ^ast.Expr) -> bool {
+	if e == nil || e.kind != .Ternary {
+		return false
+	}
+	return ast_compound_branch_is_untyped(e.right) && ast_compound_branch_is_untyped(e.low)
+}
+
 // untyped_literal_elem_type is the default type of one element of an untyped
 // brace literal, or INVALID when it is not a plain literal.
 @(private)
@@ -23365,6 +23393,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 				args_ok := true
 				for a, i in e.args {
 					ca: ^checked.Expr = nil
+					saved_nd_argchk := len(c.diags.items)
 					if a.kind == .Spread {
 						inner_spread := check_expr(c, a.left, false)
 						if inner_spread != nil {
@@ -23396,6 +23425,10 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						if a != nil && a.type_expr == nil {
 							#partial switch a.kind {
 							case .Set_Literal, .Array_Literal, .Struct_Literal:
+								// The failed check was speculative: the
+								// argument is checked again against the
+								// instantiated parameter type below.
+								resize(&c.diags.items, saved_nd_argchk)
 								ph := new_expr(c)
 								#partial switch a.kind {
 								case .Struct_Literal: ph.kind = .Struct_Literal
@@ -23406,6 +23439,16 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								ph.type = types.INVALID
 								checked_args[i] = ph
 								continue
+							case .Ternary:
+								if ast_ternary_is_untyped_compound(a) {
+									resize(&c.diags.items, saved_nd_argchk)
+									ph := new_expr(c)
+									ph.kind = .Ternary
+									ph.pos = a.pos
+									ph.type = types.INVALID
+									checked_args[i] = ph
+									continue
+								}
 							}
 						}
 						args_ok = false
@@ -23866,6 +23909,16 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						oa := sorted_orig_args[arg_cursor]
 						if oa >= 0 && oa < len(e.args) && e.args[oa] != nil && e.args[oa].type_expr == nil {
 							#partial switch e.args[oa].kind {
+							case .Ternary:
+								// A ternary of untyped compound literals has no
+								// default type: like a bare brace literal it
+								// must not decide a poly parameter; the argument
+								// check resolves it once the other arguments
+								// bound the parameter (the oracle rejects it as
+								// untyped when nothing else determines it).
+								if ast_ternary_is_untyped_compound(e.args[oa]) {
+									skip_infer_lit = true
+								}
 							case .Set_Literal, .Struct_Literal, .Array_Literal:
 								// Defer to the argument check only when the other
 								// arguments already bound every poly parameter this
