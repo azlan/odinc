@@ -1236,6 +1236,95 @@ incremental_fallback_reply :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	return false
 }
 
+
+// incremental_apply_body_edits re-checks the procedures of `new_ast` whose
+// bodies differ from the session's, applying plain body edits and, when the
+// skeleton except constant values changed, constant edits. The session's AST
+// bodies are updated in place. Returns false when the edit cannot be replayed
+// and the caller must rebuild.
+incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.File, diags: ^diag.List) -> (changed: []int, ok: bool) {
+	if state == nil || new_ast == nil || state.session.file == nil {
+		if session_persist_debug() { fmt.eprintfln("incremental edit: missing state (state %v, ast %v, file %v)", state != nil, new_ast != nil, state != nil && state.session.file != nil) }
+		return nil, false
+	}
+	if !counts_equal(new_ast, state.main_counts) {
+		if session_persist_debug() {
+			fmt.eprintfln("incremental edit: counts differ procs %d/%d groups %d/%d consts %d/%d globals %d/%d structs %d/%d enums %d/%d imports %d/%d", len(new_ast.procs), state.main_counts.procs, len(new_ast.proc_groups), state.main_counts.groups, len(new_ast.consts), state.main_counts.consts, len(new_ast.globals), state.main_counts.globals, len(new_ast.structs), state.main_counts.structs, len(new_ast.enums), state.main_counts.enums, len(new_ast.imports), state.main_counts.imports)
+		}
+		return nil, false
+	}
+	new_skel := hash_file_skeleton(new_ast, state.main_counts)
+	new_hashes := make([]packages.Fingerprint, state.main_counts.procs)
+	changed_dyn := make([dynamic]int, 0, 4)
+	for i in 0 ..< state.main_counts.procs {
+		nh := hash_proc_body(new_ast, i)
+		new_hashes[i] = nh
+		if !fingerprints_equal(nh, state.body_hashes[i]) {
+			append(&changed_dyn, i)
+			base := &state.session.file.procs[i]
+			np := &new_ast.procs[i]
+			base.body = np.body
+			base.pos = np.pos
+			base.name_pos = np.name_pos
+			base.end_pos = np.end_pos
+		}
+	}
+	state.body_hashes = new_hashes
+	const_path := false
+	if !fingerprints_equal(new_skel, state.skel_hash) {
+		// Not a plain body edit. If the skeleton except constant values is
+		// unchanged, the edit only touched constant declarations; replaying it
+		// requires rebuilding every cached value derived from them.
+		new_base := hash_file_skeleton_base(new_ast, state.main_counts)
+		if !fingerprints_equal(new_base, state.skel_base_hash) {
+			if session_persist_debug() { fmt.eprintln("incremental edit: skeleton base differs") }
+			return nil, false
+		}
+		affected, dep_recheck, const_ok := plan_const_edits(state, new_ast)
+		if !const_ok {
+			if session_persist_debug() { fmt.eprintln("incremental edit: const plan failed") }
+			return nil, false
+		}
+		if !sema.apply_session_const_edits(&state.session, new_ast.consts[:state.main_counts.consts], affected[:]) {
+			if session_persist_debug() { fmt.eprintln("incremental edit: const apply failed") }
+			return nil, false
+		}
+		state.skel_hash = new_skel
+		const_path = true
+		// Re-check every ordinary procedure, plus the generic templates that
+		// mention an affected constant (recheck_session_procs rejects those).
+		recheck_set := make([]bool, state.main_counts.procs)
+		for i in changed_dyn {
+			recheck_set[i] = true
+		}
+		for i in dep_recheck {
+			recheck_set[i] = true
+		}
+		resize(&changed_dyn, 0)
+		for i in 0 ..< state.main_counts.procs {
+			if recheck_set[i] {
+				append(&changed_dyn, i)
+			}
+		}
+	}
+	if !sema.recheck_session_procs(&state.session, changed_dyn[:], diags) {
+		if session_persist_debug() { fmt.eprintln("incremental edit: recheck failed") }
+		return nil, false
+	}
+	if const_path {
+		// Re-checking may have appended types/procedures that a fresh check of
+		// the edited source would never have created. Replaying then could not
+		// reproduce a full build byte for byte, so rebuild instead.
+		if len(state.session.program.procs) != state.guard_proc_count ||
+		   len(state.session.program.types.infos) != state.guard_type_count ||
+		   len(state.session.program.globals) != state.guard_global_count {
+			if session_persist_debug() { fmt.eprintfln("incremental edit: const guard (procs %d/%d types %d/%d globals %d/%d)", len(state.session.program.procs), state.guard_proc_count, len(state.session.program.types.infos), state.guard_type_count, len(state.session.program.globals), state.guard_global_count) }
+			return nil, false
+		}
+	}
+	return changed_dyn[:], true
+}
+
 @(private)
 incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 	t_start := time.tick_now()
@@ -1294,74 +1383,11 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		return incremental_fallback_reply(fd, state)
 	}
 	t_parse := time.tick_now()
-	if !counts_equal(new_ast, state.main_counts) {
-		return incremental_fallback_reply(fd, state)
-	}
-	new_skel := hash_file_skeleton(new_ast, state.main_counts)
-	new_hashes := make([]packages.Fingerprint, state.main_counts.procs)
-	changed := make([dynamic]int, 0, 4)
-	for i in 0 ..< state.main_counts.procs {
-		nh := hash_proc_body(new_ast, i)
-		new_hashes[i] = nh
-		if !fingerprints_equal(nh, state.body_hashes[i]) {
-			append(&changed, i)
-			base := &state.session.file.procs[i]
-			np := &new_ast.procs[i]
-			base.body = np.body
-			base.pos = np.pos
-			base.name_pos = np.name_pos
-			base.end_pos = np.end_pos
-		}
-	}
-	state.body_hashes = new_hashes
-	const_path := false
-	if !fingerprints_equal(new_skel, state.skel_hash) {
-		// Not a plain body edit. If the skeleton except constant values is
-		// unchanged, the edit only touched constant declarations; replaying it
-		// requires rebuilding every cached value derived from them.
-		new_base := hash_file_skeleton_base(new_ast, state.main_counts)
-		if !fingerprints_equal(new_base, state.skel_base_hash) {
-			return incremental_fallback_reply(fd, state)
-		}
-		affected, dep_recheck, const_ok := plan_const_edits(state, new_ast)
-		if !const_ok {
-			return incremental_fallback_reply(fd, state)
-		}
-		if !sema.apply_session_const_edits(&state.session, new_ast.consts[:state.main_counts.consts], affected[:]) {
-			return incremental_fallback_reply(fd, state)
-		}
-		state.skel_hash = new_skel
-		const_path = true
-		// Re-check every ordinary procedure, plus the generic templates that
-		// mention an affected constant (recheck_session_procs rejects those).
-		recheck_set := make([]bool, state.main_counts.procs)
-		for i in changed {
-			recheck_set[i] = true
-		}
-		for i in dep_recheck {
-			recheck_set[i] = true
-		}
-		resize(&changed, 0)
-		for i in 0 ..< state.main_counts.procs {
-			if recheck_set[i] {
-				append(&changed, i)
-			}
-		}
-	}
 	// Since the new AST and its source text live in the persistent arena, they
 	// remain valid for future incremental requests.
-	if !sema.recheck_session_procs(&state.session, changed[:], &diags) {
+	changed, edit_ok := incremental_apply_body_edits(state, new_ast, &diags)
+	if !edit_ok {
 		return incremental_fallback_reply(fd, state)
-	}
-	if const_path {
-		// Re-checking may have appended types/procedures that a fresh check of
-		// the edited source would never have created. Replaying then could not
-		// reproduce a full build byte for byte, so rebuild instead.
-		if len(state.session.program.procs) != state.guard_proc_count ||
-		   len(state.session.program.types.infos) != state.guard_type_count ||
-		   len(state.session.program.globals) != state.guard_global_count {
-			return incremental_fallback_reply(fd, state)
-		}
 	}
 	t_sema := time.tick_now()
 
@@ -1430,6 +1456,17 @@ incremental_handle_request :: proc(fd: i32, state: ^Incremental_State) -> bool {
 		memo := proc_hash_memo_init(&state.session.program)
 		emit_persist_save(pkey, &state.emit_cache, &state.session.program, &memo)
 		proc_hash_memo_destroy(&memo)
+	}
+	// Persist the checker session too, so a later process can resume the
+	// re-check state instead of re-checking the program: the next build after
+	// a daemon restart is then warm. Saved after the reply, like the emission
+	// entry; the entry is re-validated on load, so a stale one is only a miss.
+	if session_persist_enabled() {
+		memo_s := proc_hash_memo_init(&state.session.program)
+		if session_persist_save(&state.session, state.session.file, state.main_counts, state.body_hashes, state.imports_fp, state.compiler_fp, state.skel_hash, state.test_mode, state.main_abs, &memo_s) {
+			session_persist_trim()
+		}
+		proc_hash_memo_destroy(&memo_s)
 	}
 	context.allocator = persistent_alloc
 	arena.destroy(&req_ar)

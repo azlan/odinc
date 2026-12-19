@@ -824,8 +824,23 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	// cache lookup, so the whole key space stays consistent.
 	prune_on := prune && cache_on && backend == .Direct && package_emit_cache_enabled() && interface_cache_enabled() && build_iface_enabled()
 	abs_src := src_path
+	if a, a_err := os.get_absolute_path(src_path, context.allocator); a_err == nil && len(a) > 0 {
+		abs_src = a
+	}
 	if cache_on {
 		cache_prepare_context(&cc, src_path, text, test_mode)
+		// A session resume needs every package's AST: the stored session names
+		// declarations of imported packages. When a candidate entry exists,
+		// interface pruning is off for this build (a stale entry then only
+		// costs the unpruned load, never correctness).
+		if backend == .Direct && session_persist_enabled() && session_persist_available(abs_src, cc.compiler_fp, test_mode) {
+			prune_on = false
+			// Resuming hashes main-file bodies and may re-check edited ones, so
+			// every body must be materialized - the same requirement the
+			// incremental daemon has.
+			lazy_bodies = false
+			packages.lazy_bodies_enabled = false
+		}
 		if prune_on {
 			marker := [1]u8{7}
 			packages.fingerprint_add_bytes(&cc.context_key, marker[:])
@@ -852,9 +867,6 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 				fmt.eprintfln("timings: total %.1f ms", time.duration_milliseconds(time.tick_diff(t_total0, time.tick_now())))
 			}
 			return true
-		}
-		if a, a_err := os.get_absolute_path(src_path, context.allocator); a_err == nil && len(a) > 0 {
-			abs_src = a
 		}
 		if backend == .Direct {
 			inc_res, inc_msg := incremental_try_client(out_path, src_path, abs_src, test_mode, show_timings, cc.compiler_fp)
@@ -1118,12 +1130,84 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	t_sema0 := time.tick_now()
 	program: checked.Program
 	checked_ok: bool
-	if cache_on && inc_state != nil {
-		program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on, iface_ptr, extra_reach)
-	} else {
-		program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, pkg_emit_on, extra_reach)
+	// Persistent session resume: a previous daemon (or build) left its checker
+	// session on disk for this exact program identity. The entry is
+	// re-validated during the import (type table fingerprint, program shape,
+	// every procedure's checked-content hash); the procedures edited since it
+	// was saved are then re-checked exactly like a daemon request would.
+	session_warm := false
+	session_entry: Session_Persist
+	memo: Proc_Hash_Memo
+	memo_ready := false
+	defer session_persist_destroy(&session_entry)
+	if cache_on && inc_state != nil && backend == .Direct && !has_skips && session_persist_enabled() {
+		skel_now := hash_file_skeleton(ast_file, main_counts_before)
+		session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs)
+		if session_entry.valid {
+			t_sw0 := time.tick_now()
+			if session_persist_import(&session_entry, &inc_state.session, ast_file, &diags, &memo) {
+				memo_ready = true
+				// The session matches the stored source, not necessarily the
+				// current text: start the edit bookkeeping from the stored body
+				// hashes so exactly the edited procedures are re-checked.
+				incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+				copy(inc_state.body_hashes, session_entry.body_hashes)
+				// The edit bookkeeping works on a parse of the main file alone
+				// (the session's AST is the flattened program), exactly like a
+				// daemon request.
+				changed_warm: []int
+				edit_ok := false
+				{
+					file_src: src.File
+					src.file_init(&file_src, src_path, text)
+					new_ast, parsed := parse_main_file(&file_src, &diags)
+					if parsed && len(diags.items) == 0 && new_ast != nil &&
+					   packages.rewrite_incremental_file(&inc_state.rewriting, new_ast, abs_src, text, &diags) {
+						changed_warm, edit_ok = incremental_apply_body_edits(inc_state, new_ast, &diags)
+					}
+				}
+				if edit_ok {
+					// The memo was seeded with the stored hashes: the procedures
+					// just re-checked no longer match it.
+					if memo_ready {
+						for ai in changed_warm {
+							if ai < 0 || ai >= len(inc_state.session.proc_index_of_apd) {
+								continue
+							}
+							pi := inc_state.session.proc_index_of_apd[ai]
+							if pi >= 0 && pi < len(memo.done) {
+								memo.done[pi] = false
+							}
+						}
+					}
+					session_warm = true
+					program = inc_state.session.program
+					checked_ok = true
+				} else if session_persist_debug() {
+					fmt.eprintfln("session persist: edit replay failed (%d diagnostics)", len(diags.items))
+					for d in diags.items {
+						fmt.eprintfln("  diag: %s", d.message)
+					}
+				}
+			}
+			if show_timings {
+				fmt.eprintfln("timings: session resume %.1f ms%s", time.duration_milliseconds(time.tick_diff(t_sw0, time.tick_now())), "" if session_warm else " (rejected)")
+			}
+			if !session_warm {
+				// The imported state is discarded; the full check below builds
+				// its own program and session.
+				session_entry.valid = false
+			}
+		}
 	}
-	if show_timings {
+	if !session_warm {
+		if cache_on && inc_state != nil {
+			program, checked_ok = sema.check_with_session(ast_file, &diags, true, show_timings, &inc_state.session, pkg_emit_on, iface_ptr, extra_reach)
+		} else {
+			program, checked_ok = sema.check(ast_file, &diags, true, show_timings, false, nil, nil, iface_ptr, pkg_emit_on, extra_reach)
+		}
+	}
+	if show_timings && !session_warm {
 		fmt.eprintfln("timings: sema %.1f ms", time.duration_milliseconds(time.tick_diff(t_sema0, time.tick_now())))
 	}
 	if v, dbg := os.lookup_env("ODINC_EMIT_REPLAY_DEBUG", context.allocator); dbg && v != "" && v != "0" && has_skips {
@@ -1184,7 +1268,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	// The daemon keeps the checked session in memory; a pruned session has
 	// interface-backed procedures for the pruned packages, so it is not used
 	// as a baseline.
-	if cache_on && inc_state != nil && !has_skips {
+	if cache_on && inc_state != nil && !has_skips && !session_warm {
 		incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
 	}
 
@@ -1206,7 +1290,6 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	// against the checked program; any mismatch is a full emission.
 	persist_on := cache_on && backend == .Direct && emit_persist_enabled() && !has_skips
 	persist: Emit_Persist
-	memo: Proc_Hash_Memo
 	persist_key: packages.Fingerprint
 	replay_cache: x64.Emit_Cache
 	emit_cache_ptr: ^x64.Emit_Cache = nil
@@ -1214,10 +1297,22 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	emit_stats: x64.Emit_Stats
 	defer emit_persist_destroy(&persist)
 	defer proc_hash_memo_destroy(&memo)
+	skel_hash: packages.Fingerprint
+	if cache_on {
+		skel_hash = hash_file_skeleton(ast_file, main_counts_before)
+	}
 	if persist_on {
-		skel_hash := hash_file_skeleton(ast_file, main_counts_before)
 		persist_key = emit_persist_key(cc.compiler_fp, backend, regalloc, passes, test_mode, loaded.imports_fp, skel_hash)
-		memo = proc_hash_memo_init(&program)
+		if memo_ready && len(memo.hashes) != len(program.procs) {
+			// Re-checks can append procedures: the restored memo no longer
+			// covers the program.
+			proc_hash_memo_destroy(&memo)
+			memo_ready = false
+		}
+		if !memo_ready {
+			memo = proc_hash_memo_init(&program)
+			memo_ready = true
+		}
 		t_pl0 := time.tick_now()
 		persist = emit_persist_load(persist_key)
 		emit_cache_ptr = &replay_cache
@@ -1268,6 +1363,17 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		emit_persist_save(persist_key, emit_cache_ptr, &program, &memo)
 		if show_timings {
 			fmt.eprintfln("timings: emit replay save %.1f ms", time.duration_milliseconds(time.tick_diff(t_ps0, time.tick_now())))
+		}
+	}
+	if cache_on && inc_state != nil && !has_skips && session_persist_enabled() {
+		t_ss0 := time.tick_now()
+		memo_s := proc_hash_memo_init(&program)
+		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, skel_hash, test_mode, abs_src, &memo_s) {
+			session_persist_trim()
+		}
+		proc_hash_memo_destroy(&memo_s)
+		if show_timings {
+			fmt.eprintfln("timings: session persist save %.1f ms", time.duration_milliseconds(time.tick_diff(t_ss0, time.tick_now())))
 		}
 	}
 	if show_timings && emit_stats.replayed {
