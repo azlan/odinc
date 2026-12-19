@@ -19,10 +19,14 @@ test_pkg_canon_name_is_program_independent :: proc(t: ^testing.T) {
 	testing.expect_value(t, a, b)
 	testing.expect(t, a != "__pkg1$foo")
 
-	// An unknown index is kept verbatim (conservative: never a wrong package).
+	// An unknown index becomes an unresolved sentinel token, which matches no
+	// real package path (conservative: never a wrong package, even though the
+	// entry key is index-free).
 	c.package_paths = c.package_paths[:1]
 	kept := pkg_canon_name(&c, "__pkg1$foo")
-	testing.expect_value(t, kept, "__pkg1$foo")
+	testing.expect_value(t, kept, "\x01?unresolved\x02foo")
+	_, materialized := pkg_materialize_name(&c, kept)
+	testing.expect(t, !materialized)
 }
 
 // A stored identity materializes back to the current program's names, and

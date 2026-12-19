@@ -5,9 +5,8 @@ Status: **format v2 (cross-shape reuse) implemented, on by default**
 only. Any miss falls back to the normal emitter; correctness never depends on
 the cache.
 
-Related: `docs/export_data_design.md` (the per-package interface cache this
-reuses the key of), `src/backend/x64/pkg_emit_cache.odin`,
-`src/driver/package_emit_cache.odin`.
+Related: `docs/export_data_design.md` (the per-package interface cache),
+`src/backend/x64/pkg_emit_cache.odin`, `src/driver/package_emit_cache.odin`.
 
 ## 1. Why
 
@@ -63,19 +62,34 @@ trusted.
 ## 3. Keying
 
 ```
-pkg_key(P) = H(interface_key(P), "odinc-pkgobj-v1", backend_flags)
+pkg_key(P) = H(compiler fingerprint,
+               "odinc-pkgobj-v2",
+               backend_flags,
+               P.path,                       // resolved package path
+               P.content fingerprint,
+               (dep.path, pkg_key(dep))* sorted by dep.path)
 path(P)    = <cache>/pkgobj/<pkg_key.a><pkg_key.b>.bin
 ```
 
-`interface_key(P)` is the same key the check cache uses
-(`src/driver/interface_cache.odin`): compiler fingerprint, package index,
-package content fingerprint, and the interface keys of direct imports. The
-backend flag keeps backends apart (only `.Direct` is stored today).
+The key is an identity of the package, not of its position: it does **not**
+contain the flattened package index. The interface key does, because an
+interface payload embeds `__pkgN$` names; an emission record instead stores
+every package reference by resolved path (see below), so the same package
+content is the same emitted code whether discovery put it at index 1 or 7 -
+in another program, after an import was added, or in a pruned versus an
+unpruned load of one program. Folding discovery order in made a copied store
+miss on replay whenever the order differed between the writing and the
+reading run.
 
-The package index is part of the key because flattened names (`__pkgN$`)
-embed it, exactly as for interfaces. Two programs that import the same package
-at the same flattened index with the same dependencies share entries; a
-different import order does not.
+The recursive dependency keys preserve the interface key's invalidation
+property: any change to a package or to its transitive imports changes every
+importer's key, so a record can never be replayed against a changed
+dependency. Direct dependencies are folded in resolved-path order, so the key
+does not depend on import order either. A package in an import cycle (or
+importing one) gets a zero key: its content cannot be captured, so it neither
+reads nor writes the store.
+
+The backend flag keeps backends apart (only `.Direct` is stored today).
 
 Because entries are shared, they are not first-writer-wins: a later build
 merges its new records into the existing blob by procedure identity (old
@@ -89,6 +103,10 @@ identifier or path contains). Instantiation keys are length-prefixed, so their
 prefixes are recomputed from the canonical payloads. At replay the identity is
 either compared in canonical form or turned back into the current program's
 `__pkgN$` names; a path the program does not load is a miss, never a guess.
+A token whose package index has no resolved path is written as an
+`?unresolved` path token, which matches no real package: since the key is
+index-free, keeping the raw index would let it match an unrelated package that
+happens to sit at that index.
 Entries written before format v6 are rejected by the version check.
 
 There is no shape fingerprint in the key (v1 had one). Everything a record

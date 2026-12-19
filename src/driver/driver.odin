@@ -828,7 +828,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	cc.out_path = out_path
 	cc.show_timings = show_timings
 	// Package-level emission cache (on by default, ODINC_CACHE=all,-pkg_emit opts out): per-package emitted code
-	// keyed by the interface key. Entries are loaded lazily during emission.
+	// keyed by an index-free package identity (package_emit_keys). Entries are loaded lazily during emission.
 	pkg_cache: x64.Pkg_Emit_Cache
 	pkg_cache_ptr: ^x64.Pkg_Emit_Cache = nil
 	pkg_emit_keys: []x64.Pkg_Key
@@ -1013,21 +1013,16 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		return false
 	}
 
-	// Per-package emission cache. Keys compose the interface key with the
-	// emission format and backend flags; the backend adds a program-shape
-	// gate of its own before replaying anything. Its identity for generic
-	// specializations is the portable instantiation key, captured below.
+	// Per-package emission cache. Keys are the index-free package identity
+	// (package_emit_keys) with the backend flags folded in; the backend adds a
+	// program-shape gate of its own before replaying anything. Its identity for
+	// generic specializations is the portable instantiation key, captured below.
 	pkg_emit_on := use_pkg_cache && cache_on && backend == .Direct && package_emit_cache_enabled()
 	if pkg_emit_on {
-		iface_keys := interface_keys(&loaded, compiler_fingerprint())
-		defer delete(iface_keys)
-		pkg_emit_keys = make([]x64.Pkg_Key, len(iface_keys))
-		for k, i in iface_keys {
-			fp := k
-			packages.fingerprint_add_string(&fp, "odinc-pkgobj-v1")
-			packages.fingerprint_add_u64(&fp, u64(backend) + 1)
-			pkg_emit_keys[i] = x64.Pkg_Key{a = fp.a, b = fp.b}
-		}
+		// Index-free per-package identity: an emission record names packages
+		// by resolved path, so its entry is shared by every program that has
+		// the same package content, wherever discovery put it.
+		pkg_emit_keys = package_emit_keys(&loaded, compiler_fingerprint(), backend)
 		x64.pkg_emit_cache_init(&pkg_cache, cache_dir(), pkg_emit_keys)
 		// Stored records name packages by resolved path, not by the
 		// program-local flattened index, so an entry stays valid when a

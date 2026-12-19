@@ -294,6 +294,56 @@ EOF7
 		echo "package emission cache: cross-program replay differs from a normal build" >&2
 		exit 1
 	fi
+	# Index-free keying: a record names every package by resolved path, so a
+	# store written by a program that placed a package at one flattened index
+	# must replay into a program that places it at another. The entry key used
+	# to fold the discovery-order index in, so a copied store could miss.
+	mkdir -p "$CACHE_TMP/shiftpkg"
+	cat > "$CACHE_TMP/shiftpkg/shift.odin" <<'EOF12'
+package shiftpkg
+
+one :: proc() -> int { return 1 }
+EOF12
+	cat > "$CACHE_TMP/shift_main.odin" <<'EOF13'
+package main
+
+import "shiftpkg"
+import "core:encoding/hex"
+
+main :: proc() -> int {
+	_ = shiftpkg.one()
+	b, _ := hex.decode_sequence("41")
+	return int(b)
+}
+EOF13
+	cat > "$CACHE_TMP/shift_other.odin" <<'EOF14'
+package main
+
+import "core:encoding/hex"
+
+main :: proc() -> int {
+	b, _ := hex.decode_sequence("41")
+	return int(b)
+}
+EOF14
+	SHIFT_SEED="$CACHE_TMP/shift-seed"
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SHIFT_SEED" ODINC_NO_INCREMENTAL=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/shift_main.odin" -o "$CACHE_TMP/shift_seed_bin"
+	# shift_other drops the extra import: hex moves from index 2 to index 1.
+	mkdir -p "$CACHE_TMP/shift-on" "$CACHE_TMP/shift-off"
+	cp -r "$SHIFT_SEED/pkgobj" "$CACHE_TMP/shift-on/"
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/shift-off" ODINC_NO_INCREMENTAL=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/shift_other.odin" -o "$CACHE_TMP/shift_off"
+	shift_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/shift-on" ODINC_DEBUG_PKG_EMIT=1 ODINC_NO_INCREMENTAL=1 \
+		"$ROOT/bin/odinc" build "$CACHE_TMP/shift_other.odin" -o "$CACHE_TMP/shift_on" 2>&1)"
+	if ! grep -qE '[1-9][0-9]* proc\(s\) replayed' <<<"$shift_out"; then
+		echo "package emission cache: no replay after a package index shift: $shift_out" >&2
+		exit 1
+	fi
+	if ! cmp -s "$CACHE_TMP/shift_off" "$CACHE_TMP/shift_on"; then
+		echo "package emission cache: index-shift replay differs from a normal build" >&2
+		exit 1
+	fi
 	# Generic specializations are stored and replayed by their portable
 	# instantiation key (the serial suffix in their name is not portable).
 	mkdir -p "$CACHE_TMP/genpkg"

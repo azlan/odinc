@@ -4,9 +4,10 @@
 // skip re-checking an imported package, but `build` still needs checked bodies
 // to emit machine code. This cache stores the *emitted* result of a package's
 // procedures - text bytes, fixup lists, relocations, and the .rodata/.data
-// contributions they append - keyed by the same per-package interface key, so
-// a later build can splice the bytes back into the module instead of running
-// the emitter for those procedures.
+// contributions they append - keyed by a stable per-package identity (content
+// fingerprint and dependency keys, no flattened index; see the driver's
+// package_emit_keys), so a later build can splice the bytes back into the
+// module instead of running the emitter for those procedures.
 //
 // Cross-shape reuse (format v2): a record carries no program-wide raw index or
 // offset. Every reference that embeds one is stored symbolically and resolved
@@ -21,9 +22,9 @@
 //   .rodata relocations        offset inside the procedure's own contribution
 //   text offsets               re-based by the text delta
 //
-// so an entry can be reused by any program that imports the package at the
-// same flattened index with the same dependency keys - the key already binds
-// the package index, content and dependency interfaces.
+// so an entry can be reused by any program that has the same package content
+// and dependency identities - the key already binds both, and the records
+// resolve every program-local index symbolically.
 //
 // A procedure is only stored when its output depends on nothing but its
 // checked body and that package identity:
@@ -49,8 +50,11 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 
-// Pkg_Key is a per-package content key. The driver derives it from the same
-// interface key the check cache uses.
+// Pkg_Key is a per-package content key. The driver derives it from the
+// package's resolved path, content fingerprint and dependency keys (index-free:
+// records name packages by path, so discovery order is not part of the
+// identity). A zero key means "no stable identity": that package neither reads
+// nor writes the store.
 Pkg_Key :: struct {
 	a: u64,
 	b: u64,
@@ -473,9 +477,11 @@ PKG_ID_OPEN :: u8(1)
 PKG_ID_CLOSE :: u8(2)
 
 // pkg_canon_name rewrites every "__pkg<N>$" token of s to a path token. A
-// token whose index has no known path is kept verbatim: it can then only
-// match a program that assigns the same flattened index, never a wrong
-// package.
+// token whose index has no known path is rewritten to an unresolved sentinel
+// token instead: it can never match a real package path, so a record that
+// contains one is a miss in every program (keys are index-free, so keeping the
+// index verbatim would let it match a different program's unrelated package at
+// that index).
 @(private)
 pkg_canon_name :: proc(c: ^Pkg_Emit_Cache, s: string) -> string {
 	if !strings.contains(s, "__pkg") {
@@ -491,9 +497,13 @@ pkg_canon_name :: proc(c: ^Pkg_Emit_Cache, s: string) -> string {
 				n = n * 10 + int(s[j] - '0')
 				j += 1
 			}
-			if j > i + 5 && j < len(s) && s[j] == '$' && n < len(c.package_paths) && c.package_paths[n] != "" {
+			if j > i + 5 && j < len(s) && s[j] == '$' {
 				strings.write_byte(&b, PKG_ID_OPEN)
-				strings.write_string(&b, c.package_paths[n])
+				if n < len(c.package_paths) && c.package_paths[n] != "" {
+					strings.write_string(&b, c.package_paths[n])
+				} else {
+					strings.write_string(&b, "?unresolved")
+				}
 				strings.write_byte(&b, PKG_ID_CLOSE)
 				i = j + 1
 				continue
@@ -907,7 +917,9 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 
 @(private)
 pkg_entry_load :: proc(c: ^Pkg_Emit_Cache, index: int) -> ^Pkg_Emit_Entry {
-	if index < 0 || index >= len(c.keys) {
+	if index < 0 || index >= len(c.keys) || c.keys[index] == {} {
+		// A zero key is a package without a stable identity (import cycle):
+		// never read another run's entry through it.
 		return nil
 	}
 	if c.loaded[index] {
@@ -1769,6 +1781,9 @@ pkg_write_record :: proc(w: ^Pkg_Writer, c: ^Pkg_Emit_Cache, m: ^Module_Builder,
 // coverage grows across programs instead of being fixed by the first one.
 @(private)
 pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capture: ^Emit_Capture) -> bool {
+	if index <= 0 || index >= len(c.keys) || c.keys[index] == {} {
+		return false
+	}
 	old := pkg_entry_load(c, index)
 	body := Pkg_Writer{}
 	defer delete(body.buf)
