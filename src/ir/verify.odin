@@ -579,10 +579,15 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 				verr(errs, "%s: source and result must be floats", ctx)
 			}
 		case .Ext, .Trunc:
-			// A bool is a 0/1 byte: extending it to an integer is its zero
-			// extension (b8/b16/b32/b64 are integer-backed booleans).
-			if (!types.is_integer(tt, src) && types.kind_of(tt, src) != .Bool) || !types.is_integer(tt, inst.type) {
-				verr(errs, "%s: source and result must be integers", ctx)
+			// A bool is a 0/1 byte and typeid an 8-byte type identity: both
+			// are integer-backed and extending them is their zero extension
+			// (b8/b16/b32/b64 are integer-backed booleans too).
+			sk := types.kind_of(tt, src)
+			if !types.is_integer(tt, src) && sk != .Bool && sk != .Typeid {
+				verr(errs, "%s: %s source type %s is not an integer", ctx, inst.kind == .Ext ? "Ext" : "Trunc", types.name_of(tt, src))
+			}
+			if !types.is_integer(tt, inst.type) {
+				verr(errs, "%s: %s result type %s is not an integer", ctx, inst.kind == .Ext ? "Ext" : "Trunc", types.name_of(tt, inst.type))
 			}
 		}
 	case .Alloca:

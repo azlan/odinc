@@ -1488,6 +1488,18 @@ main :: proc() -> int {
 	if neg_u(7) == 0 { return 2 }
 	return 0
 }`)
+	// An `any` header stores a typeid in its u64 id word: typeid is an
+	// 8-byte integer-backed type, so the Ext is legal IR (the verifier used
+	// to reject it, failing every fmt program under ODINC_DEBUG_IR_VERIFY).
+	lower_and_verify(t, "any_header_typeid", `package main
+make_any :: proc(p: rawptr, id: typeid) -> any {
+	return any{p, id}
+}
+main :: proc() {
+	x := 5
+	a := make_any(&x, typeid_of(int))
+	_ = a
+}`)
 	// complex128 add: component-wise float adds, not an integer add on the pair.
 	lower_and_verify(t, "complex128_add", `package main
 addc :: proc(a, b: complex128) -> complex128 { return a + b }
