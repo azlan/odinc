@@ -715,20 +715,15 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 	// Reference/static/SOA-view locals carry checker-level meaning that a
 	// plain caller local would not reproduce.
 	for loc in callee.locals {
-		if loc.is_ref || loc.is_static || loc.is_soa_for_ref {
+		if loc.is_ref || loc.is_static || loc.is_soa_for_ref || loc.by_ptr {
 			return nil, false
 		}
 	}
-	// Multi-return splicing (both the explicit and the automatic form) is
-	// limited to straight-line bodies: a return inside a loop or switch of
-	// the spliced body is not supported yet. Automatic splicing is further
-	// limited to tiny helpers (the math/bits add/mul shape): their call
-	// frame, argument shuffle and result copies cost more than their body,
-	// but duplicating larger bodies would only bloat code.
+	// Automatic splicing is limited to tiny helpers (the math/bits add/mul
+	// shape): their call frame, argument shuffle and result copies cost more
+	// than their body, but duplicating larger bodies would only bloat code.
+	// Explicit #force_inline callees are spliced regardless of size.
 	if is_multi {
-		if !inline_body_is_simple(callee.stmts[:]) {
-			return nil, false
-		}
 		if !callee.force_inline && inline_stmt_nodes(callee.stmts[:]) > INLINE_AUTO_STMT_MAX_NODES {
 			return nil, false
 		}
@@ -757,7 +752,7 @@ inline_try_stmt :: proc(st: ^Inline_State, s: ^checked.Stmt) -> (repl: []^checke
 			continue
 		}
 		ni := len(st.c.procedure.locals)
-		append(&st.c.procedure.locals, checked.Local{name = loc.name, type = loc.type, pos = loc.pos, any_int = loc.any_int})
+		append(&st.c.procedure.locals, loc)
 		remap[i] = ni
 		if i < callee.param_count {
 			pst := new_stmt(st.c, .Init_Local, s.pos)
