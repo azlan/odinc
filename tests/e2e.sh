@@ -13051,7 +13051,9 @@ for bi_round in 1 2 3; do
 	mkdir -p "$BI_DIR/dep"
 
 	bi_build() {
-		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=1 ODINC_PKG_EMIT_DEBUG=1 "$ODIN_BIN" "$@"
+		# Session persist is on by default and would intercept these builds
+		# (resume forces an unpruned load); these cases isolate pruning.
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_SESSION_PERSIST=0 ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=1 ODINC_PKG_EMIT_DEBUG=1 "$ODIN_BIN" "$@"
 	}
 
 	cat > "$BI_DIR/dep/dep.odin" <<'EOF'
