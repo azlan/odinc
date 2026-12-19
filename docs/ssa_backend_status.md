@@ -4,7 +4,8 @@ Status: M8.57 complete (indirect calls are SSA-emitted again, with one
 documented limitation that keeps the known-miscompiled sort-network shape on
 the direct emitter; the self-host chain is byte-identical again). M8.58 did
 not reproduce the bug outside the sort network; M8.59 froze a stable repro;
-M8.60 narrowed it to lowering/selection, not register allocation. Opt-in via
+M8.60 narrowed it to lowering/selection, not register allocation; M8.61
+located the loss inside one procedure (parity_swap_five). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -567,6 +568,32 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.61 evidence
+
+Walking the comparator upward with the M8.59 frozen repro: entry breakpoints
+on the eight active chain layers, logging rsi/rdx/rcx/r8/r9 at each entry.
+
+- At `hodgepodge_parity_swap_five$803`'s entry the comparator is present
+  (`rcx = r9 = 0x13096e6`).
+- At `hodgepodge_greater$795`'s entry the comparator register (`rsi`) is nil.
+
+So the **first layer receiving nil is greater**, and the value is lost
+**inside `parity_swap_five$803`** - not in the layers above it, and not in the
+allocator (M8.60). In the corresponding specialization analysable from a
+fresh build (`parity_swap_five$136`): the prologue maps the comparator from
+RCX into RBX, spills it **once** to slot 184 at MIR 24, reloads it into RSI at
+every comparator call, and RBX is reallocated immediately after the spill -
+that instance is clean, so the defect must be read from $803's own MIR
+(which needs a MIR dump of the frozen build, since the frozen binary only
+dumps the program it compiles).
+- The instance matching the failing call in the current build
+  (`parity_swap_five$813`, RSI reloaded from slot 184 for the 14-word call):
+  prologue `RBX <- RCX` for the comparator, one spill to slot 184 at MIR 24,
+  no earlier RBX writes, reloads at every call - clean as well.
+- Lifting the quarantine on the current tree still fails: the stage-1
+  compiler dies with `type id out of range` while building the stage-2
+  compiler, so the defect is still present and the quarantine stays.
 
 ### M8.60 evidence
 
