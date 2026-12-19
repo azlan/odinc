@@ -126,12 +126,21 @@ This exposed three latent format bugs, fixed along the way:
 - On by default when the disk cache is enabled; `ODINC_SESSION_PERSIST=0`
   opts out. `ODINC_SESSION_PERSIST_DEBUG=1` turns on diagnostics (rejection
   reasons, stage names); it never changes behavior. `ODINC_NO_CACHE=1`
-  disables it with the rest of the disk cache. Programs whose main file uses
-  `#load` skip persist entirely (section 7).
+  disables it with the rest of the disk cache.
 - Saves: after a full build (driver), and in the daemon after each served
-  request. Loads: at the start of `compile_and_link`, after package load,
+  request. Saves are dirty-only when a previous entry exists: procedure
+  records whose content hash is unchanged are copied byte-for-byte from
+  the previous payload (records are length-prefixed), and the normalized
+  type-table fingerprint is reused when the raw table bytes are unchanged.
+  Loads: at the start of `compile_and_link`, after package load,
   only for the direct backend without interface-pruned skips and with lazy
   bodies disabled for the resumed program (body hashes need real bodies).
+- `#load`: loaded target bytes are hashed into the skeleton (whole file)
+  and into the body hash of each procedure that uses them, so data-file
+  edits invalidate correctly while unrelated edits still resume.
+  Unresolvable loads (non-literal paths, `#load_directory`) and loads in
+  imported files still skip persist (and the daemon falls back to a full
+  build), which is always correct.
 - Test mode (`odinc test`) resumes the same way (the slot key includes the
   test-mode flag); `-keep-executable` binaries are byte-identical to fresh
   builds.
@@ -157,12 +166,11 @@ This exposed three latent format bugs, fixed along the way:
 
 ## 7. Residual risks / next steps
 
-- `#load` blind spot (also in the in-memory daemon): loaded bytes are
-  invisible to body/skeleton hashes, so an edit touching only a loaded file
-  leaves stale constants. Persist skips such programs entirely (full check,
-  always correct); the daemon keeps the stale behavior. Fold
-  `ODINC_SESSION_PERSIST` into the cache knob cleanup described in
-  AGENTS.md.
+- `#load` with non-literal paths, `#load_directory`, and loads in imported
+  files still fall back unconditionally (their data files are not covered
+  by the main-file fingerprints). Fold `ODINC_SESSION_PERSIST` into the
+  cache knob cleanup described in AGENTS.md when the other cache knobs
+  allow it (the build-iface e2e cases need the opt-out).
 - The dangling intern-map entries seen in source tables traced to data
   races in the parallel package rewrite (shared symbol maps, mangle chunks
   and spec cache across workers); those are now mutex-guarded/per-worker.
