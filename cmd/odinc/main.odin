@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:sys/linux"
 import "../../src/driver"
 import ir "../../src/ir"
@@ -14,6 +15,20 @@ VERSION :: "0.0.0-dev"
 foreign import libc "system:c"
 foreign libc {
 	system :: proc(cmd: cstring) -> i32 ---
+}
+
+// default_out_name mirrors Odin's default output naming: a single-file build is
+// named after the file stem (hello.odin -> hello) in the current directory, and
+// ".bin" is appended when that name is already a directory.
+default_out_name :: proc(src_path: string) -> string {
+	name := filepath.base(src_path)
+	if strings.has_suffix(name, ".odin") {
+		name = name[:len(name)-5]
+	}
+	if !strings.contains_rune(name, '.') && os.is_directory(name) {
+		return strings.concatenate({name, ".bin"}, context.allocator)
+	}
+	return name
 }
 
 // apply_lazy_bodies_arg consumes "-lazy-bodies:on|off": defer procedure bodies
@@ -157,7 +172,7 @@ main :: proc() {
 
 	case "build":
 		src_path := ""
-		out_path := "a.out"
+		out_path := ""
 		show_timings := false
 		no_cache := false
 		backend := default_backend()
@@ -217,6 +232,9 @@ main :: proc() {
 		if src_path == "" {
 			fmt.eprintln("odinc: no input file")
 			os.exit(2)
+		}
+		if out_path == "" {
+			out_path = default_out_name(src_path)
 		}
 
 		data, read_err := os.read_entire_file(src_path, context.allocator)
@@ -232,7 +250,7 @@ main :: proc() {
 
 	case "test":
 		src_path := ""
-		out_path := "odinc_test_bin"
+		out_path := ""
 		show_timings := false
 		no_cache := false
 		backend := default_backend()
@@ -292,6 +310,9 @@ main :: proc() {
 		if src_path == "" {
 			fmt.eprintln("odinc: no input file")
 			os.exit(2)
+		}
+		if out_path == "" {
+			out_path = default_out_name(src_path)
 		}
 		data, read_err := os.read_entire_file(src_path, context.allocator)
 		if read_err != nil {
