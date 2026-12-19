@@ -4853,6 +4853,11 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Deref:
 		return lower_expr(l, e.left)
 
+	case .Struct_Literal, .Array_Literal:
+		// A literal has no lvalue of its own: materialize it and use the
+		// temporary's address.
+		return lower_expr(l, e)
+
 	case .Field:
 		base := e.left
 		bk := types.kind_of(l.tt, base.type)

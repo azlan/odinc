@@ -3119,6 +3119,23 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// Addressing a struct/array literal directly: the literal is
+		// materialized and its temporary addressed (previously an
+		// unsupported lvalue).
+		"literal_lvalue",
+		`package main
+S :: struct { x: int, y: int }
+get :: #force_no_inline proc(p: ^S) -> int { return p.x + p.y }
+main :: proc() -> int {
+	if get(&S{3, 4}) != 7 { return 1 }
+	a := &[3]int{10, 20, 30}
+	if a[1] != 20 { return 2 }
+	b := &S{x = 5, y = 6}
+	if b.y != 6 { return 3 }
+	return 42
+}`,
+	},
+	{
 		// 2-word shifts by a runtime count: copy at 0, cross-shift below 64,
 		// other-word shift 64..127, zero/sign fill at 128 and above.
 		"pair_shifts",
