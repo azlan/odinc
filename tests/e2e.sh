@@ -3973,6 +3973,23 @@ run :: proc() -> int {
 }
 main :: proc() -> int { return run() }'
 
+# A `continue` in a `for ... in string` loop used to run the body's defers
+# twice: once inline on the continue path and again after the continue
+# target label, which was bound before the defers were popped.
+build_and_run defer_string_loop_continue 3 "package main
+add :: proc(p: ^int) { p^ += 1 }
+run :: proc() -> int {
+	n := 0
+	for c in \"abc\" {
+		defer add(&n)
+		if c == 'a' { continue }
+		if c == 'b' { continue }
+		break
+	}
+	return n
+}
+main :: proc() -> int { return run() }"
+
 
 build_and_run compile_time_type_queries 42 'package main
 P :: struct { a: u8, b: int, c: bool }

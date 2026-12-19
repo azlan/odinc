@@ -18178,8 +18178,12 @@ emit_stmt_inner :: proc(p: ^Proc_Builder, stmt: ^checked.Stmt) {
 			emit_stmt(p, s)
 		}
 		resize(&p.loops, len(p.loops) - 1)
-		bind_label(p, post_label)
+		// Pop the body's defers before binding the continue target: a
+		// `continue` already emitted them inline (see .Continue), and running
+		// the post_label code would execute them a second time. This mirrors
+		// the .For and .For_Map paths below.
 		emit_and_pop_defers(p, loop_defer_mark_fs)
+		bind_label(p, post_label)
 		mov_r64_m64(e, .RAX, .RBP, -i32(idx_temp))
 		mov_r64_m64(e, .RCX, .RBP, -i32(width_temp))
 		add_r64_r64(e, .RAX, .RCX)
