@@ -8484,6 +8484,10 @@ Template_Alias :: struct {
 Int_Bound :: struct {
 	name: string,
 	value: int,
+	// Declared type of the constant when known (e.g. bool for `$signed: bool`
+	// of a generic struct), so an instantiated proc's body resolves the
+	// constant with its real type instead of defaulting to int.
+	type_id: types.ID,
 }
 
 String_Bound :: struct {
@@ -8988,13 +8992,16 @@ arg_compat_score :: proc(c: ^Checker, arg: ^checked.Expr, want: types.ID) -> int
 }
 
 @(private)
-bind_int_bound :: proc(int_bounds: ^[dynamic]Int_Bound, name: string, value: int) -> bool {
-	for b in int_bounds^ {
+bind_int_bound :: proc(int_bounds: ^[dynamic]Int_Bound, name: string, value: int, type_id: types.ID = types.INVALID) -> bool {
+	for &b, i in int_bounds^ {
 		if b.name == name {
+			if b.type_id == types.INVALID && type_id != types.INVALID {
+				int_bounds^[i].type_id = type_id
+			}
 			return b.value == value
 		}
 	}
-	append(int_bounds, Int_Bound{name = name, value = value})
+	append(int_bounds, Int_Bound{name = name, value = value, type_id = type_id})
 	return true
 }
 
@@ -9449,7 +9456,7 @@ infer_poly_from_untyped_literal :: proc(c: ^Checker, tmpl: ^Generic_Template, te
 	return true, true
 }
 
-infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at_in: types.ID, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound) -> bool {
+infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type_Expr, at_in: types.ID, bounds: []types.ID, int_bounds: ^[dynamic]Int_Bound, string_bounds: ^[dynamic]String_Bound = nil) -> bool {
 	at := at_in
 	if at == types.CONTEXT {
 		at = types.find_runtime_context(&c.program.types)
@@ -9484,7 +9491,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 			return false
 		}
 		if te.elem != nil {
-			return infer_poly_from_type(c, tmpl, te.elem, at, bounds, int_bounds)
+			return infer_poly_from_type(c, tmpl, te.elem, at, bounds, int_bounds, string_bounds)
 		}
 		return true
 	}
@@ -9502,6 +9509,33 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 				// parameters (e.g. Chan($T) for Chan($T, $D = .Both)).
 				for b, bi in inst.bounds {
 					if bi >= len(te.type_args) { break }
+					str_bound := ""
+					has_str_bound := false
+					for sb_gi in inst.str_bounds {
+						if sb_gi.index == bi {
+							str_bound = sb_gi.value
+							has_str_bound = true
+							break
+						}
+					}
+					if has_str_bound {
+						// String-bound poly param: carry the value into the
+						// caller's string bounds so the instantiation key and
+						// the body substitutions see it.
+						ta_sb := te.type_args[bi]
+						pname_sb := ""
+						if ta_sb.kind == .Polymorphic {
+							pname_sb = ta_sb.name
+						} else if ta_sb.kind == .Named {
+							for pn_sb in tmpl.poly_names {
+								if pn_sb == ta_sb.name { pname_sb = pn_sb }
+							}
+						}
+						if pname_sb != "" && string_bounds != nil {
+							append_fast(string_bounds, String_Bound{name = fmt.aprintf("$%s", pname_sb), value = str_bound})
+						}
+						continue
+					}
 					if b == types.INVALID && bi < len(inst.int_bounds) {
 						// Int-bound poly param (e.g. $D): bind from instance.
 						ta_ib := te.type_args[bi]
@@ -9514,11 +9548,24 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 							}
 						}
 						if pname_ib != "" {
-							bind_int_bound(int_bounds, fmt.aprintf("$%s", pname_ib), inst.int_bounds[bi])
+							// Carry the parameter's declared type (e.g. bool)
+							// so the instantiated body sees a typed constant.
+							hint_ib: types.ID = types.INVALID
+							for &g_hint in c.program.types.generic_structs {
+								if g_hint.name == canonical_template_name(&c.program.types, inst.name) || same_base_name(g_hint.name, inst.name) {
+									if bi < len(g_hint.poly_constraints) {
+										if h_tid, h_ok := type_id_from_name(&c.program.types, g_hint.poly_constraints[bi]); h_ok {
+											hint_ib = h_tid
+										}
+									}
+									break
+								}
+							}
+							bind_int_bound(int_bounds, fmt.aprintf("$%s", pname_ib), inst.int_bounds[bi], hint_ib)
 						}
 						continue
 					}
-					if !infer_poly_from_type(c, tmpl, te.type_args[bi], b, bounds, int_bounds) {
+					if !infer_poly_from_type(c, tmpl, te.type_args[bi], b, bounds, int_bounds, string_bounds) {
 						return false
 					}
 				}
@@ -9647,18 +9694,18 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		if ak_p != .Pointer && ak_p != .Multi_Pointer {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds, string_bounds)
 	case .Multi_Pointer:
 		ak_mp := types.kind_of(&c.program.types, at_base)
 		if ak_mp != .Multi_Pointer && ak_mp != .Pointer {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds, string_bounds)
 	case .Slice:
 		if types.kind_of(&c.program.types, at_base) != .Slice {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds, string_bounds)
 	case .Dynamic:
 		if types.kind_of(&c.program.types, at_base) != .Dynamic {
 			return false
@@ -9672,7 +9719,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 				return false
 			}
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds, string_bounds)
 	case .Soa:
 		if types.kind_of(&c.program.types, at_base) != .Soa {
 			return false
@@ -9688,13 +9735,13 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		} else if te.array_len_name == "" && (sinfo_sc.soa_kind == 1 || sinfo_sc.soa_kind == 4) && te.array_len > 0 && sinfo_sc.array_len != te.array_len {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, sinfo_sc.elem, bounds, int_bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, sinfo_sc.elem, bounds, int_bounds, string_bounds)
 	case .Matrix:
 		if types.kind_of(&c.program.types, at_base) != .Matrix {
 			return false
 		}
 		minfo_mx := types.info_of(&c.program.types, at_base)
-		if !infer_poly_from_type(c, tmpl, te.elem, minfo_mx.elem, bounds, int_bounds) {
+		if !infer_poly_from_type(c, tmpl, te.elem, minfo_mx.elem, bounds, int_bounds, string_bounds) {
 			return false
 		}
 		if !infer_matrix_dim(int_bounds, te.array_len_name, te.array_len, minfo_mx.mat_rows) {
@@ -9734,7 +9781,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		} else if ainfo.array_len != te.array_len {
 			return false
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, ainfo.elem, bounds, int_bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, ainfo.elem, bounds, int_bounds, string_bounds)
 	case .Anonymous_Struct:
 		if types.kind_of(&c.program.types, at_base) != .Struct {
 			return false
@@ -9745,7 +9792,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 			if !asdata.is_bit_field || asdata.bit_backing == types.INVALID {
 				return false
 			}
-			if !infer_poly_from_type(c, tmpl, te.anon_bit_backing, asdata.bit_backing, bounds, int_bounds) {
+			if !infer_poly_from_type(c, tmpl, te.anon_bit_backing, asdata.bit_backing, bounds, int_bounds, string_bounds) {
 				return false
 			}
 		}
@@ -9767,7 +9814,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 			if target == types.INVALID {
 				return false
 			}
-			if !infer_poly_from_type(c, tmpl, fld_a.type_expr, target, bounds, int_bounds) {
+			if !infer_poly_from_type(c, tmpl, fld_a.type_expr, target, bounds, int_bounds, string_bounds) {
 				return false
 			}
 		}
@@ -9798,7 +9845,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 			if !matched_au {
 				for av, ai in uvars {
 					if used_uv[ai] { continue }
-					if infer_poly_from_type(c, tmpl, tv_au, av, bounds, int_bounds) {
+					if infer_poly_from_type(c, tmpl, tv_au, av, bounds, int_bounds, string_bounds) {
 						used_uv[ai] = true
 						matched_au = true
 						break
@@ -9818,7 +9865,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		for prm_uri, pi_uri in te.proc_params {
 			if pi_uri >= len(pd_uri.params) { break }
 			if prm_uri.type_expr != nil {
-				if !infer_poly_from_type(c, tmpl, prm_uri.type_expr, pd_uri.params[pi_uri], bounds, int_bounds) {
+				if !infer_poly_from_type(c, tmpl, prm_uri.type_expr, pd_uri.params[pi_uri], bounds, int_bounds, string_bounds) {
 					return false
 				}
 			}
@@ -9826,7 +9873,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 		for ret_uri, ri_uri in te.proc_returns {
 			if ri_uri >= len(pd_uri.returns) { break }
 			if ret_uri.type_expr != nil {
-				if !infer_poly_from_type(c, tmpl, ret_uri.type_expr, pd_uri.returns[ri_uri], bounds, int_bounds) {
+				if !infer_poly_from_type(c, tmpl, ret_uri.type_expr, pd_uri.returns[ri_uri], bounds, int_bounds, string_bounds) {
 					return false
 				}
 			}
@@ -9837,7 +9884,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 			return false
 		}
 		minfo := types.info_of(&c.program.types, at_base)
-		return infer_poly_from_type(c, tmpl, te.key_elem, minfo.key_elem, bounds, int_bounds) && infer_poly_from_type(c, tmpl, te.elem, minfo.elem, bounds, int_bounds)
+		return infer_poly_from_type(c, tmpl, te.key_elem, minfo.key_elem, bounds, int_bounds, string_bounds) && infer_poly_from_type(c, tmpl, te.elem, minfo.elem, bounds, int_bounds, string_bounds)
 	case .Bit_Set:
 		if types.kind_of(&c.program.types, at_base) != .Bit_Set {
 			return false
@@ -9862,7 +9909,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 				}
 			}
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds, string_bounds)
 	case .Simd:
 		if types.kind_of(&c.program.types, at_base) != .Simd {
 			return false
@@ -9872,7 +9919,7 @@ infer_poly_from_type :: proc(c: ^Checker, tmpl: ^Generic_Template, te: ^ast.Type
 				return false
 			}
 		}
-		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds)
+		return infer_poly_from_type(c, tmpl, te.elem, types.elem_of(&c.program.types, at_base), bounds, int_bounds, string_bounds)
 	}
 	resolved, resolved_ok := resolve_type_expr(&c.program.types, te, c.diags, "parameter type")
 	return resolved_ok && resolved == at
@@ -10496,6 +10543,11 @@ instantiate_generic :: proc(c: ^Checker, tidx: int, bounds_in: []types.ID, int_b
 					annotated_t = atid
 				}
 			}
+		}
+		if annotated_t == types.INVALID {
+			// A constant declared by an enclosing generic (e.g. `$signed: bool`
+			// of a generic struct) carries its declared type on the bound.
+			annotated_t = ib.type_id
 		}
 		if annotated_t == types.INVALID {
 			// Enclosing-poly captures (nested literals) are not params of
@@ -12798,7 +12850,7 @@ generic_constraint_is_int :: proc(tt: ^types.Table, constraint: string) -> bool 
 		return false
 	}
 	if tid, ok := type_id_from_name(tt, constraint); ok {
-		return types.is_integer(tt, tid)
+		return types.is_integer(tt, tid) || tid == types.BOOL
 	}
 	return false
 }
@@ -12823,6 +12875,9 @@ generic_int_type :: proc(tt: ^types.Table, constraint: string) -> types.ID {
 	if constraint == "" || constraint == "int" {
 		return types.INT
 	}
+	if constraint == "bool" {
+		return types.BOOL
+	}
 	if tid, ok := type_id_from_name(tt, constraint); ok && types.is_integer(tt, tid) {
 		return tid
 	}
@@ -12846,6 +12901,12 @@ eval_generic_value_arg :: proc(tt: ^types.Table, ta: ^ast.Type_Expr, diags: ^dia
 	}
 	if ta.kind == .Named {
 		name := ta.name
+		if name == "true" {
+			return 1, types.BOOL, true
+		}
+		if name == "false" {
+			return 0, types.BOOL, true
+		}
 		if iv, ok_i := types.lookup_int_subst(tt, name); ok_i {
 			return iv, types.INT, true
 		}
@@ -12870,12 +12931,39 @@ eval_generic_value_arg :: proc(tt: ^types.Table, ta: ^ast.Type_Expr, diags: ^dia
 		saved := len(diags.items)
 		env := seed_const_env(tt, diags)
 		cv, cv_ok := const_eval_expr(&env, ta.const_expr, false)
-		if cv_ok && types.is_integer(tt, cv.type) {
+		if cv_ok && (types.is_integer(tt, cv.type) || cv.type == types.BOOL) {
+			if cv.type == types.BOOL {
+				return 1 if cv.bool_value else 0, types.BOOL, true
+			}
 			return int(cv.int_value), cv.type, true
 		}
 		resize(&diags.items, saved)
 	}
 	return 0, types.INVALID, false
+}
+
+// eval_generic_string_arg evaluates a string-valued generic constant argument:
+// an enclosing string substitution, or a constant string expression.
+@(private)
+eval_generic_string_arg :: proc(tt: ^types.Table, ta: ^ast.Type_Expr) -> (string, bool) {
+	if ta == nil {
+		return "", false
+	}
+	if ta.kind == .Polymorphic || ta.kind == .Named {
+		if sv, ok_s := types.lookup_string_subst(tt, ta.name); ok_s {
+			return sv, true
+		}
+	}
+	if ta.kind == .Expr_Arg && ta.const_expr != nil {
+		scratch: diag.List
+		env := seed_const_env(tt, &scratch)
+		cv, cv_ok := const_eval_expr(&env, ta.const_expr, false)
+		diag.destroy(&scratch)
+		if cv_ok && types.kind_of(tt, cv.type) == .String {
+			return string(cv.string_bytes), true
+		}
+	}
+	return "", false
 }
 
 @(private)
@@ -13131,6 +13219,10 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	defer delete(int_types)
 	has_int := make([]bool, nparams)
 	defer delete(has_int)
+	str_values := make([]string, nparams)
+	defer delete(str_values)
+	str_set := make([]bool, nparams)
+	defer delete(str_set)
 	for ta, i in te.type_args {
 		constraint := ""
 		if i < len(tmpl.poly_constraints) {
@@ -13170,13 +13262,27 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			}
 			has_int[i] = true
 			int_bounds[i] = val
-			if types.is_integer(tt, vt) {
+			ct_id, ct_ok := type_id_from_name(tt, constraint)
+			if ct_ok && ct_id == types.BOOL {
+				int_types[i] = types.BOOL
+			} else if types.is_integer(tt, vt) {
 				int_types[i] = vt
 			} else {
 				int_types[i] = generic_int_type(tt, constraint)
 			}
 			bounds[i] = types.INVALID
 			continue
+		}
+		{
+			ct_id_s, ct_ok_s := type_id_from_name(tt, constraint)
+			if ct_ok_s && ct_id_s != types.INVALID && types.kind_of(tt, ct_id_s) == .String {
+				if sv_s, sv_ok_s := eval_generic_string_arg(tt, ta); sv_ok_s {
+					str_values[i] = sv_s
+					str_set[i] = true
+					bounds[i] = types.INVALID
+					continue
+				}
+			}
 		}
 		if ta.kind == .Expr_Arg && ta.const_expr != nil {
 			scratch_ta: diag.List
@@ -13224,6 +13330,12 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 				bounds[i] = types.INVALID
 				continue
 			}
+			if sv_i, sok_si := types.lookup_string_subst(tt, pn_i); sok_si {
+				str_values[i] = sv_i
+				str_set[i] = true
+				bounds[i] = types.INVALID
+				continue
+			}
 		}
 		if def_gs == nil {
 			diag.add(diags, te.pos, "generic type '%s' expects %d type argument(s), got %d", te.name, nparams, len(te.type_args))
@@ -13242,9 +13354,26 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			}
 			has_int[i] = true
 			int_bounds[i] = val
-			int_types[i] = vt if types.is_integer(tt, vt) else generic_int_type(tt, constraint)
+			ct_id_d, ct_ok_d := type_id_from_name(tt, constraint)
+			if ct_ok_d && ct_id_d == types.BOOL {
+				int_types[i] = types.BOOL
+			} else {
+				int_types[i] = vt if types.is_integer(tt, vt) else generic_int_type(tt, constraint)
+			}
 			bounds[i] = types.INVALID
 			continue
+		}
+		{
+			ct_id_sd, ct_ok_sd := type_id_from_name(tt, constraint)
+			if ct_ok_sd && ct_id_sd != types.INVALID && types.kind_of(tt, ct_id_sd) == .String {
+				tmp_te_sd := ast.Type_Expr{kind = .Expr_Arg, pos = def_gs.pos, const_expr = def_gs}
+				if sv_sd, sv_ok_sd := eval_generic_string_arg(tt, &tmp_te_sd); sv_ok_sd {
+					str_values[i] = sv_sd
+					str_set[i] = true
+					bounds[i] = types.INVALID
+					continue
+				}
+			}
 		}
 		scratch_gs2: diag.List
 		if tid_gs, tid_gs_ok := resolve_type_arg(tt, def_gs, &scratch_gs2, "default type argument"); tid_gs_ok && tid_gs != types.INVALID && tid_gs != types.VOID {
@@ -13286,6 +13415,25 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 			}
 		}
 		if same {
+			n_str := 0
+			for i in 0 ..< nparams {
+				if str_set[i] { n_str += 1 }
+			}
+			if n_str != len(inst.str_bounds) {
+				same = false
+			} else {
+				si := 0
+				for i in 0 ..< nparams {
+					if !str_set[i] { continue }
+					if inst.str_bounds[si].index != i || inst.str_bounds[si].value != str_values[i] {
+						same = false
+						break
+					}
+					si += 1
+				}
+			}
+		}
+		if same {
 			// A recursive reference (normally through a pointer) while the
 			// layout is being computed must not re-enter layout computation.
 			// By-value self references are rejected by the field-type check
@@ -13323,6 +13471,29 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 					append_fast(&name_buf, digits[di])
 				}
 			}
+		} else if str_set[i] {
+			// Length-prefixed so a string containing the separators cannot
+			// collide with another instantiation's name.
+			sv_n := str_values[i]
+			v := len(sv_n)
+			digits: [16]u8
+			nd := 0
+			if v == 0 {
+				append_fast(&name_buf, '0')
+			} else {
+				for v > 0 {
+					digits[nd] = u8('0' + v % 10)
+					nd += 1
+					v /= 10
+				}
+				for di := nd - 1; di >= 0; di -= 1 {
+					append_fast(&name_buf, digits[di])
+				}
+			}
+			append_fast(&name_buf, ':')
+			for j in 0 ..< len(sv_n) {
+				append_fast(&name_buf, sv_n[j])
+			}
 		} else {
 			bn := types.name_of(tt, bounds[i])
 			for j in 0 ..< len(bn) {
@@ -13342,15 +13513,26 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 	copy(bounds_copy, bounds)
 	int_bounds_copy := make([]int, nparams)
 	copy(int_bounds_copy, int_bounds)
-	append_fast(&tt.generic_insts, types.Generic_Instantiation{name = te.name, bounds = bounds_copy, int_bounds = int_bounds_copy, id = id, in_progress = true})
+	str_bounds_copy := make([dynamic]types.Generic_Str_Bound, 0, 2)
+	for i in 0 ..< nparams {
+		if str_set[i] {
+			append_fast(&str_bounds_copy, types.Generic_Str_Bound{index = i, value = str_values[i]})
+		}
+	}
+	append_fast(&tt.generic_insts, types.Generic_Instantiation{name = te.name, bounds = bounds_copy, int_bounds = int_bounds_copy, str_bounds = str_bounds_copy[:], id = id, in_progress = true})
 	saved_names_len := len(tt.subst_names)
 	saved_ids_len := len(tt.subst_ids)
 	saved_int_names_gs := len(tt.int_subst_names)
 	saved_int_types_gs := len(tt.int_subst_types)
 	saved_int_values_gs := len(tt.int_subst_values)
+	saved_str_names_gs := len(tt.string_subst_names)
+	saved_str_values_gs := len(tt.string_subst_values)
 	for n, i in tmpl.poly_names {
 		if has_int[i] {
 			types.push_int_subst(tt, n, int_types[i], int_bounds[i])
+		} else if str_set[i] {
+			append_fast(&tt.string_subst_names, n)
+			append_fast(&tt.string_subst_values, str_values[i])
 		} else {
 			types.push_subst(tt, n, bounds[i])
 		}
@@ -13362,11 +13544,14 @@ instantiate_generic_struct :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: 
 		resize(&tt.int_subst_names, saved_int_names_gs)
 		resize(&tt.int_subst_types, saved_int_types_gs)
 		resize(&tt.int_subst_values, saved_int_values_gs)
+		resize(&tt.string_subst_names, saved_str_names_gs)
+		resize(&tt.string_subst_values, saved_str_values_gs)
 		tt.generic_insts[inst_idx].in_progress = !complete_c
 		if !ok_c {
 			tt.generic_insts[inst_idx].name = ""
 			tt.generic_insts[inst_idx].bounds = nil
 			tt.generic_insts[inst_idx].int_bounds = nil
+			tt.generic_insts[inst_idx].str_bounds = nil
 			return types.INVALID, false
 		}
 		return id, true
@@ -23701,12 +23886,12 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 								}
 								if bound_ok_t2 {
 									if param.type_expr != nil && param.type_expr.kind == .Polymorphic && param.type_expr.elem != nil {
-										if !infer_poly_from_type(c, tmpl, param.type_expr.elem, bound_tid2, bounds, &int_bounds) {
+										if !infer_poly_from_type(c, tmpl, param.type_expr.elem, bound_tid2, bounds, &int_bounds, &string_bounds) {
 											bound_ok_t2 = false
 										}
 									}
 									if bound_ok_t2 && param.type_expr != nil {
-										infer_poly_from_type(c, tmpl, param.type_expr, bound_tid2, bounds, &int_bounds)
+										infer_poly_from_type(c, tmpl, param.type_expr, bound_tid2, bounds, &int_bounds, &string_bounds)
 									}
 									append_fast(&consumed_tid_args, sorted_orig_args[arg_cursor])
 									arg_cursor += 1
@@ -23792,7 +23977,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						}
 						if param.type_expr != nil && param.type_expr.kind == .Procedure {
 							aval_pc := checked_args[arg_cursor]
-							if !infer_poly_from_type(c, tmpl, param.type_expr, aval_pc.type, bounds, &int_bounds) {
+							if !infer_poly_from_type(c, tmpl, param.type_expr, aval_pc.type, bounds, &int_bounds, &string_bounds) {
 								infer_ok = false
 								break
 							}
@@ -24005,7 +24190,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 						infer_ok = false
 						break
 					}
-					if !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds) {
+					if !skip_infer_lit && !infer_poly_from_type(c, tmpl, param.type_expr, infer_arg_type, bounds, &int_bounds, &string_bounds) {
 						// Literal args that conflict with an already-bound
 						// poly type can still be valid via coercion (e.g. a
 						// string literal boxed into a union $T, or a string
@@ -24076,7 +24261,7 @@ diag.add(c.diags, e.pos, "'or_else' fallback has type %s, expected %s", type_nam
 					if len(param.name) > 1 && param.name[0] == '$' {
 						for pn, pi2 in tmpl.poly_names {
 							if pn == param.name[1:] && bounds[pi2] != types.INVALID {
-								infer_poly_from_type(c, tmpl, param.type_expr, bounds[pi2], bounds, &int_bounds)
+								infer_poly_from_type(c, tmpl, param.type_expr, bounds[pi2], bounds, &int_bounds, &string_bounds)
 							}
 						}
 					}

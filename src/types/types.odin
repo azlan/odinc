@@ -185,10 +185,18 @@ Generic_Union_Instantiation :: struct {
 	in_progress: bool,
 }
 
+// Generic_Str_Bound is one string-valued polymorphic constant of a generic
+// struct instantiation (e.g. `$name: string`), by parameter index.
+Generic_Str_Bound :: struct {
+	index: int,
+	value: string,
+}
+
 Generic_Instantiation :: struct {
 	name: string,
 	bounds: []ID,
 	int_bounds: []int,
+	str_bounds: []Generic_Str_Bound,
 	id: ID,
 	in_progress: bool,
 }

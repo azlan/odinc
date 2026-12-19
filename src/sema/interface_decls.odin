@@ -956,7 +956,7 @@ interface_capture_generic_types :: proc(program: ^checked.Program) {
 		copy(poly, g.poly_names)
 		append(&program.iface_generic_templates, types.Interface_Generic_Template{name = g.name, is_union = true, poly_names = poly})
 	}
-	capture_one :: proc(program: ^checked.Program, name: string, bounds: []types.ID, int_bounds: []int, id: types.ID, in_progress: bool, is_union: bool) {
+	capture_one :: proc(program: ^checked.Program, name: string, bounds: []types.ID, int_bounds: []int, str_bounds: []types.Generic_Str_Bound, id: types.ID, in_progress: bool, is_union: bool) {
 		if in_progress {
 			return
 		}
@@ -965,10 +965,18 @@ interface_capture_generic_types :: proc(program: ^checked.Program) {
 			return
 		}
 		poly := generic_template_poly_names(&program.types, name, is_union)
+		str_idx := make(map[int]bool, len(str_bounds))
+		defer delete(str_idx)
+		for sb in str_bounds {
+			str_idx[sb.index] = true
+		}
 		ints := make([dynamic]types.Instantiation_Int_Bound, 0, len(int_bounds))
 		defer delete(ints)
 		for v, i in int_bounds {
 			if i < len(bounds) && bounds[i] != types.INVALID {
+				continue
+			}
+			if str_idx[i] {
 				continue
 			}
 			bn := ""
@@ -977,7 +985,16 @@ interface_capture_generic_types :: proc(program: ^checked.Program) {
 			}
 			append(&ints, types.Instantiation_Int_Bound{name = bn, value = i64(v)})
 		}
-		key, ok := types.instantiation_key(&program.types, name, 0, bounds, ints[:], nil)
+		strs := make([dynamic]types.Instantiation_String_Bound, 0, len(str_bounds))
+		defer delete(strs)
+		for sb in str_bounds {
+			bn := ""
+			if sb.index < len(poly) {
+				bn = poly[sb.index]
+			}
+			append(&strs, types.Instantiation_String_Bound{name = bn, value = sb.value})
+		}
+		key, ok := types.instantiation_key(&program.types, name, 0, bounds, ints[:], strs[:])
 		if !ok || id == types.INVALID {
 			delete(key)
 			program.generic_types_covered[p] = false
@@ -986,10 +1003,10 @@ interface_capture_generic_types :: proc(program: ^checked.Program) {
 		append(&program.iface_generic_insts, types.Interface_Generic_Inst{key = key, template = name, id = id})
 	}
 	for &inst in tt.generic_insts {
-		capture_one(program, inst.name, inst.bounds, inst.int_bounds, inst.id, inst.in_progress, false)
+		capture_one(program, inst.name, inst.bounds, inst.int_bounds, inst.str_bounds, inst.id, inst.in_progress, false)
 	}
 	for &inst in tt.generic_union_insts {
-		capture_one(program, inst.name, inst.bounds, inst.int_bounds, inst.id, inst.in_progress, true)
+		capture_one(program, inst.name, inst.bounds, inst.int_bounds, nil, inst.id, inst.in_progress, true)
 	}
 }
 
