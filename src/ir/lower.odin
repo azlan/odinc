@@ -2457,8 +2457,11 @@ lower_copy_bytes :: proc(l: ^Lowerer, dst, src, size: Value_ID) {
 	l.terminated = false
 	i := phi(&l.b, types.INT, []Value_ID{zero, zero}, []Block_ID{head, loop_bb})
 	next_v := add(&l.b, types.INT, i, one)
-	src_p := add(&l.b, types.RAWPTR, src, i)
-	dst_p := add(&l.b, types.RAWPTR, dst, i)
+	// Typed pointer math, not rawptr + int: the verifier requires both
+	// operands of an Add to be the result type (like the string loops).
+	byte_ty := types.add_pointer(l.tt, types.U8)
+	src_p := elem_ptr(&l.b, src, i, 1, 0, byte_ty)
+	dst_p := elem_ptr(&l.b, dst, i, 1, 0, byte_ty)
 	byte := load(&l.b, src_p, types.U8)
 	store(&l.b, dst_p, byte)
 	still := icmp(&l.b, .Lt, types.BOOL, next_v, size)
@@ -2520,7 +2523,15 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if l.failed {
 			return INVALID_VALUE
 		}
-		tmp := alloca_raw(&l.b, elem_size, elem_align)
+		// A typed staging slot, not a raw ^u8 byte slot: the verifier checks
+		// that a stored value's type is the slot's pointee. A zero-sized
+		// element keeps the raw one-byte slot (it is only ever blitted).
+		tmp: Value_ID
+		if types.size_of(l.tt, elem_type) > 0 {
+			tmp = alloca(&l.b, elem_type)
+		} else {
+			tmp = alloca_raw(&l.b, elem_size, elem_align)
+		}
 		// An aggregate element's value is its address: copy the object,
 		// not the address word (like lower_variadic_pack).
 		if value_class(l.tt, elem_type) == .Mem {
@@ -2622,8 +2633,10 @@ lower_append :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	write_count := select_value(&l.b, types.INT, no_room, avail, const_int(&l.b, types.INT, u64(count)))
 	for stage, i in stages {
 		idx := add(&l.b, types.INT, len1, const_int(&l.b, types.INT, u64(i)))
-		off := binary(&l.b, .Mul, types.INT, idx, const_int(&l.b, types.INT, u64(elem_size)))
-		dst := add(&l.b, types.RAWPTR, data1, off)
+		// Element addressing through Elem_Ptr (base + index*stride) instead of
+		// rawptr + int: the verifier only accepts an Add whose operands share
+		// the result type.
+		dst := elem_ptr(&l.b, data1, idx, elem_size, 0, types.add_pointer(l.tt, elem_type))
 		room := icmp(&l.b, .Ugt, types.BOOL, write_count, const_int(&l.b, types.INT, u64(i)))
 		copy_i := create_block(&l.b)
 		skip_i := create_block(&l.b)
