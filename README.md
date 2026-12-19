@@ -55,6 +55,9 @@ code. `test` builds and runs a test file.
 | `ODINC_CACHE_DIR` | Cache directory (default `$XDG_CACHE_HOME/odinc`) |
 | `ODINC_NO_CACHE` | `1` disables all caching |
 | `ODINC_INTERFACE_CACHE` | `0` disables the per-package interface cache |
+| `ODINC_BUILD_IFACE` | `0` disables interface-pruned builds (on by default) |
+| `ODINC_EMIT_REPLAY` | `0` disables persistent emission replay (on by default) |
+| `ODINC_PKG_EMIT_CACHE` | `0` disables the package emission store (on by default) |
 | `ODINC_PARSER` | `parser2` or `production` |
 | `ODINC_BACKEND` | `direct`, `ssa` or `llvm` |
 | `ODINC_SSA_REGALLOC` | `linear` or `spill` |
