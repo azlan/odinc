@@ -1,8 +1,9 @@
 # SSA backend status: MIR, selection, allocation, IR passes
 
-Status: M8.55 complete (no procedure is demoted for a callee; the huge-frame
-procedures are rejected by their own lowering on the allocation family, now
-documented precisely, and `pop` was added). Opt-in via
+Status: M8.56 complete as a negative result (indirect calls were implemented
+and pass the corpus, but they make the sort network SSA and expose a
+wrong-value miscompile the verifier does not catch, so the change was
+reverted). Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -553,6 +554,33 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.56 evidence
+
+**Attempt: indirect calls in SSA.** Implemented and tested: a `Call_Indirect`
+MIR op (`call *reg`), `sel_call` resolving an indirect callee's signature from
+its procedure type (`types.proc_data`: params, returns, `is_contextless`) and
+moving the callee address into R11 inside the argument parallel group,
+multi-return indirect calls through the hidden result buffer, the peephole
+and clobber bookkeeping, and interpreter support (a procedure value is the
+procedure index). An `indirect_call` corpus case through a local, a copy and
+a parameter passed all three SSA configurations with zero fallbacks and both
+verifiers.
+
+**Why it is not enabled.** With indirect calls SSA-emitted,
+`hodgepodge_greater$795` - the sort network's comparator wrapper, previously
+direct because it contains an indirect call - is now SSA and is
+miscompiled: the comparator value is null and the sort calls address 0
+(`rip=0`, `r11=0`). `ODINC_SSA_VERIFY=1` is clean over the whole self-build,
+so this is a wrong-value bug in argument staging, not an overlapping live
+range; it does not reproduce in isolated small programs. The self-host chain
+breaks (a stage-2 compiler segfaults building stage 3), and the discipline
+requires a green chain, so the change was reverted.
+
+**Consequence for the allocation family.** Indirect calls are representable,
+but the procedure-value passing path has a wrong-value bug in SSA-emitted
+code that has to be fixed before the wider SSA set is trustworthy. `make`,
+`new`, `free` and `append` remain blocked (M8.55).
 
 ### M8.55 evidence
 
