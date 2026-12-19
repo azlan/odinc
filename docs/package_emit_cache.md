@@ -95,6 +95,11 @@ Because entries are shared, they are not first-writer-wins: a later build
 merges its new records into the existing blob by procedure identity (old
 records are copied verbatim, the header count is updated), so one early
 program with a small reachable set cannot fix a package's coverage forever.
+The read-merge-write runs under an exclusive advisory lock on a side
+`<key>.bin.lock` file, taken by `pkg_write_entry`, so two compiler processes
+sharing a cache directory cannot lose each other's records. (The entry file
+itself is replaced by rename, so the lock cannot live on it.) A process that
+cannot take the lock proceeds unlocked, as before.
 
 Record identities are program-independent: every `__pkgN$` flattened prefix
 inside a stored name, instantiation key, type key or symbol is written as
@@ -168,6 +173,13 @@ resolves: callee names to reachable procedures, global names to reachable
 globals, type keys to table entries, TLS layout when used. Each record is
 independent; a failed record falls back to the emitter and later records may
 still replay.
+
+A replay is atomic: every reference that can fail is resolved before the
+record's text, data or fixups are appended, so a refused record leaves the
+module exactly as it was. A half-applied record would leave text no captured
+procedure owns (invisible to the replay cache and to the strict replay
+invariant) and shift every later procedure, breaking byte identity with a
+normal build.
 
 Helper references are only *validated* at replay, never materialized there:
 a normal build creates the shared hashers, map info and map cells in

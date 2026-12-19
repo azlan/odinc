@@ -384,6 +384,13 @@ EOF9
 		echo "package emission cache: nothing replayed: $spec_out" >&2
 		exit 1
 	fi
+	# Replaying a specialization must not emit text outside a captured
+	# procedure (the coverage check in emit_module_full): such text is
+	# invisible to the replay cache and shifts every later procedure.
+	if grep -qF 'emitted outside any procedure' <<<"$spec_out"; then
+		echo "package emission cache: specialization replay emitted text outside a procedure: $spec_out" >&2
+		exit 1
+	fi
 	# The replayed program may order the same procedures differently, so
 	# compare behavior rather than bytes.
 	spec_off_rc=0

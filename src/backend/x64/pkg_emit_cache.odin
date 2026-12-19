@@ -49,6 +49,7 @@ import elf "../../object/elf"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sys/linux"
 
 // Pkg_Key is a per-package content key. The driver derives it from the
 // package's resolved path, content fingerprint and dependency keys (index-free:
@@ -916,6 +917,24 @@ pkg_entry_parse :: proc(e: ^Pkg_Emit_Entry) -> bool {
 }
 
 @(private)
+pkg_entry_read :: proc(dir: string, key: Pkg_Key) -> ^Pkg_Emit_Entry {
+	path := pkg_emit_path(dir, key)
+	defer delete(path)
+	buf, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		return nil
+	}
+	e := new(Pkg_Emit_Entry)
+	e.buffer = buf
+	e.key = key
+	if !pkg_entry_parse(e) {
+		pkg_entry_destroy(e)
+		return nil
+	}
+	return e
+}
+
+@(private)
 pkg_entry_load :: proc(c: ^Pkg_Emit_Cache, index: int) -> ^Pkg_Emit_Entry {
 	if index < 0 || index >= len(c.keys) || c.keys[index] == {} {
 		// A zero key is a package without a stable identity (import cycle):
@@ -926,21 +945,35 @@ pkg_entry_load :: proc(c: ^Pkg_Emit_Cache, index: int) -> ^Pkg_Emit_Entry {
 		return c.entries[index]
 	}
 	c.loaded[index] = true
-	path := pkg_emit_path(c.dir, c.keys[index])
-	defer delete(path)
-	buf, err := os.read_entire_file(path, context.allocator)
-	if err != nil {
-		return nil
-	}
-	e := new(Pkg_Emit_Entry)
-	e.buffer = buf
-	e.key = c.keys[index]
-	if !pkg_entry_parse(e) {
-		pkg_entry_destroy(e)
+	e := pkg_entry_read(c.dir, c.keys[index])
+	if e == nil {
 		return nil
 	}
 	c.entries[index] = e
 	return e
+}
+
+// pkg_entry_lock takes an exclusive advisory lock on the entry's side lock
+// file, serializing the read-merge-write of one entry between compiler
+// processes sharing a cache directory (entries are replaced by rename, so the
+// lock cannot live on the entry itself). Returns nil when the lock cannot be
+// taken: the write then proceeds unlocked, as before.
+@(private)
+pkg_entry_lock :: proc(dir: string, key: Pkg_Key) -> ^os.File {
+	path := pkg_emit_path(dir, key)
+	defer delete(path)
+	lock_path := fmt.aprintf("%s.lock", path)
+	defer delete(lock_path)
+	f, err := os.open(lock_path, {.Read, .Write, .Create}, os.Permissions_Read_All + {.Write_User})
+	if err != nil {
+		return nil
+	}
+	fl := linux.FLock{type = .WRLCK, whence = .SET}
+	if errno := linux.fcntl_setlkw(linux.Fd(os.fd(f)), linux.F_SETLKW, &fl); errno != .NONE {
+		os.close(f)
+		return nil
+	}
+	return f
 }
 
 // pkg_reloc_is_patched_later reports whether a relocation's addend is filled in
@@ -1411,19 +1444,44 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 		}
 	}
 
-	// Resolve everything that can fail before mutating the module.
+	// Resolve everything that can fail before mutating the module. Past the
+	// first append below nothing may return false: a half-applied record would
+	// leave text no captured procedure owns (the coverage check in
+	// emit_module_full reports it) and fixups pointing into it.
 	for fix in rec.call_fixups {
+		target: int
 		if fix.inst {
-			if _, ok := pkg_resolve_inst(c, m, fix.callee); !ok {
+			ok: bool
+			target, ok = pkg_resolve_inst(c, m, fix.callee)
+			if !ok {
 				if c.debug { fmt.eprintfln("pkg emit: unresolved call target (inst) %q in %q", fix.callee, pd.name) }
 				return false
 			}
-		} else if _, ok := pkg_resolve_proc(c, m, fix.callee); !ok {
-			if c.debug {
-				_, exists := pkg_lookup_proc(c, m.program, fix.callee)
-				fmt.eprintfln("pkg emit: unresolved call target %q in %q (exists=%v)", fix.callee, pd.name, exists)
+		} else {
+			ok: bool
+			target, ok = pkg_resolve_proc(c, m, fix.callee)
+			if !ok {
+				if c.debug {
+					_, exists := pkg_lookup_proc(c, m.program, fix.callee)
+					fmt.eprintfln("pkg emit: unresolved call target %q in %q (exists=%v)", fix.callee, pd.name, exists)
+				}
+				return false
 			}
-			return false
+		}
+		if fix.relative {
+			// Call into the middle of another procedure: only valid when that
+			// procedure was replayed unchanged (its text keeps the offset).
+			// The owner may not have been replayed yet (procedures are emitted
+			// in program order, and the owner can come later), so for an
+			// interface-backed owner replay-ness is validated when the fixup
+			// is patched - by then every replay has happened. An owner with a
+			// checked body can be emitted normally, with different
+			// instruction offsets, so the stored intra offset is useless:
+			// give up this record and let the owner emit normally.
+			if target < 0 || target >= len(m.program.procs) || (!c.replayed[target] && !m.program.procs[target].from_interface) {
+				if c.debug { fmt.eprintfln("pkg emit: relative-call owner %q not replayed yet for %q", fix.callee, pd.name) }
+				return false
+			}
 		}
 	}
 	for fix in rec.proc_value_fixups {
@@ -1440,13 +1498,24 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 			return false
 		}
 	}
-	for rel in rec.relocations {
+	// The relocation symbols are materialized in the append loop; do it here
+	// instead, into a scratch slice, so a failure cannot leave the record half
+	// applied. The strings themselves are owned by the module once appended.
+	rel_symbols := make([]string, len(rec.relocations))
+	defer delete(rel_symbols)
+	for rel, k in rec.relocations {
 		if rel.class == PKG_REL_GLOBAL {
 			if _, ok := pkg_resolve_global(c, m, rel.global); !ok {
 				if c.debug { fmt.eprintfln("pkg emit: unresolved global %q in %q", rel.global, pd.name) }
 				return false
 			}
 		}
+		sym, sym_ok := pkg_materialize_name(c, rel.rel.symbol)
+		if !sym_ok {
+			if c.debug { fmt.eprintfln("pkg emit: unresolved relocation symbol %q in %q", rel.rel.symbol, pd.name) }
+			return false
+		}
+		rel_symbols[k] = sym
 	}
 	for fix in rec.ti_fixups {
 		if _, ok := pkg_resolve_type(c, m, fix.key); !ok {
@@ -1517,26 +1586,12 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	lo := len(m.call_fixups)
 	for fix in rec.call_fixups {
 		if fix.relative {
-			// Call into the middle of another procedure: only valid when that
-			// procedure was replayed unchanged (its text keeps the offset).
+			// Owner and replay-ness were validated above.
 			owner: int
 			if fix.inst {
 				owner, _ = pkg_resolve_inst(c, m, fix.callee)
 			} else {
 				owner, _ = pkg_resolve_proc(c, m, fix.callee)
-			}
-			if owner < 0 {
-				return false
-			}
-			// The owner may not have been replayed yet (procedures are
-			// emitted in program order, and the owner can come later), so
-			// for an interface-backed owner replay-ness is validated when the
-			// fixup is patched - by then every replay has happened. An owner
-			// with a checked body can be emitted normally, with different
-			// instruction offsets, so the stored intra offset is useless:
-			// give up this record and let the owner emit normally.
-			if !c.replayed[owner] && !m.program.procs[owner].from_interface {
-				return false
 			}
 			append(&m.relative_calls, Relative_Call{disp_offset = fix.disp_offset + delta, owner = owner, intra = int(fix.intra)})
 			continue
@@ -1570,13 +1625,9 @@ pkg_emit_try_replay :: proc(m: ^Module_Builder, offsets: []int, i: int, capture:
 	live.bounds_fixups = Span{lo = lo, hi = len(m.bounds_fixups)}
 
 	reloc_base := len(m.relocations)
-	for pr in rec.relocations {
+	for pr, k in rec.relocations {
 		r2 := pr.rel
-		sym, sym_ok := pkg_materialize_name(c, pr.rel.symbol)
-		if !sym_ok {
-			return false
-		}
-		r2.symbol = sym
+		r2.symbol = rel_symbols[k]
 		r2.offset = u64(int(pr.rel.offset) + delta)
 		switch pr.class {
 		case PKG_REL_RAW:
@@ -1784,7 +1835,22 @@ pkg_write_entry :: proc(c: ^Pkg_Emit_Cache, index: int, m: ^Module_Builder, capt
 	if index <= 0 || index >= len(c.keys) || c.keys[index] == {} {
 		return false
 	}
+	// Serialize the read-merge-write against other compiler processes sharing
+	// this cache directory. Without it two concurrent builds can both read the
+	// same entry and the later rename silently drops the earlier one's records
+	// (a replay miss later, never wrong code - but avoidable).
+	lock := pkg_entry_lock(c.dir, c.keys[index])
+	defer if lock != nil { os.close(lock) }
 	old := pkg_entry_load(c, index)
+	fresh: ^Pkg_Emit_Entry = nil
+	if lock != nil {
+		// The cached entry was read lazily during emission, possibly before
+		// another process merged records into it: merge into the file as it is
+		// now, under the lock.
+		fresh = pkg_entry_read(c.dir, c.keys[index])
+		old = fresh
+	}
+	defer if fresh != nil { pkg_entry_destroy(fresh) }
 	body := Pkg_Writer{}
 	defer delete(body.buf)
 	added := 0

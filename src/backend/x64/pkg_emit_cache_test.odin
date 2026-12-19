@@ -1,6 +1,8 @@
 package x64
 
 import "core:testing"
+import checked "../../checked"
+import elf "../../object/elf"
 
 // Identities stored in the package emission cache name packages by resolved
 // path, so the same package at a different flattened index must canonicalize
@@ -73,4 +75,124 @@ test_pkg_canon_inst_key :: proc(t: ^testing.T) {
 	got := pkg_canon_inst_key(&c, with_value)
 	_, made_ok := pkg_materialize_name(&c, got)
 	testing.expect(t, made_ok)
+}
+
+// A replay that cannot resolve a relocation symbol must be refused before it
+// changes the module: appending the record's text first and failing after
+// would leave text no captured procedure owns (the coverage check in
+// emit_module_full reports it) and shift every later procedure.
+@(test)
+test_pkg_replay_atomic_on_unresolved_symbol :: proc(t: ^testing.T) {
+	program := checked.Program{}
+	append(&program.procs, checked.Procedure{name = "__pkg1$f"})
+	defer delete(program.procs)
+
+	entry := new(Pkg_Emit_Entry)
+	entry.key = Pkg_Key{a = 1, b = 2}
+	entry.records = make([]Pkg_Proc_Record, 1)
+	entry.by_name = make(map[string]int)
+	entry.by_name["\x01/somewhere/p\x02f"] = 0
+	entry.records[0].name = "\x01/somewhere/p\x02f"
+	entry.records[0].text = []u8{0x90, 0x90}
+	entry.records[0].relocations = make([]Pkg_Reloc, 1)
+	entry.records[0].relocations[0] = Pkg_Reloc{
+		rel   = elf.Relocation{offset = 0, symbol = "\x01/absent\x02x"},
+		class = PKG_REL_RAW,
+	}
+	defer {
+		delete(entry.records[0].relocations)
+		delete(entry.records)
+		delete(entry.by_name)
+		free(entry)
+	}
+
+	keys := [2]Pkg_Key{{}, {1, 2}}
+	paths := [2]string{"/main", "/somewhere/p"}
+	c := Pkg_Emit_Cache{}
+	c.keys = keys[:]
+	c.package_paths = paths[:]
+	c.entries = make([]^Pkg_Emit_Entry, 2)
+	defer delete(c.entries)
+	c.loaded = make([]bool, 2)
+	defer delete(c.loaded)
+	c.loaded[1] = true
+	c.entries[1] = entry
+	c.replayed = make([]bool, 1)
+	defer delete(c.replayed)
+	c.pkg_replayed = make([]bool, 2)
+	defer delete(c.pkg_replayed)
+	c.ready = true
+
+	m := Module_Builder{program = &program, backend = .Direct}
+	m.reachable = make([]bool, 1)
+	defer delete(m.reachable)
+	m.reachable[0] = true
+	offsets := make([]int, 1)
+	defer delete(offsets)
+
+	ok := pkg_emit_try_replay(&m, offsets, 0, nil, &c)
+	testing.expect(t, !ok)
+	testing.expect_value(t, len(m.e.code), 0)
+	testing.expect_value(t, len(m.relocations), 0)
+}
+
+// Same property for a relative call whose owner has not been replayed: the
+// owner check must happen before the text is appended.
+@(test)
+test_pkg_replay_atomic_on_unreplayed_relative_owner :: proc(t: ^testing.T) {
+	program := checked.Program{}
+	append(&program.procs, checked.Procedure{name = "__pkg1$f"})
+	append(&program.procs, checked.Procedure{name = "__pkg1$g"})
+	defer delete(program.procs)
+
+	entry := new(Pkg_Emit_Entry)
+	entry.key = Pkg_Key{a = 1, b = 2}
+	entry.records = make([]Pkg_Proc_Record, 1)
+	entry.by_name = make(map[string]int)
+	entry.by_name["\x01/somewhere/p\x02f"] = 0
+	entry.records[0].name = "\x01/somewhere/p\x02f"
+	entry.records[0].text = []u8{0x90, 0x90}
+	entry.records[0].call_fixups = make([]Pkg_Call, 1)
+	entry.records[0].call_fixups[0] = Pkg_Call{
+		disp_offset = 0,
+		callee      = "\x01/somewhere/p\x02g",
+		relative    = true,
+		intra       = 8,
+	}
+	defer {
+		delete(entry.records[0].call_fixups)
+		delete(entry.records)
+		delete(entry.by_name)
+		free(entry)
+	}
+
+	keys := [2]Pkg_Key{{}, {1, 2}}
+	paths := [2]string{"/main", "/somewhere/p"}
+	c := Pkg_Emit_Cache{}
+	c.keys = keys[:]
+	c.package_paths = paths[:]
+	c.entries = make([]^Pkg_Emit_Entry, 2)
+	defer delete(c.entries)
+	c.loaded = make([]bool, 2)
+	defer delete(c.loaded)
+	c.loaded[1] = true
+	c.entries[1] = entry
+	c.replayed = make([]bool, 2) // neither f nor g replayed
+	defer delete(c.replayed)
+	c.pkg_replayed = make([]bool, 2)
+	defer delete(c.pkg_replayed)
+	c.ready = true
+
+	m := Module_Builder{program = &program, backend = .Direct}
+	m.reachable = make([]bool, 2)
+	defer delete(m.reachable)
+	m.reachable[0] = true
+	m.reachable[1] = true
+	offsets := make([]int, 2)
+	defer delete(offsets)
+
+	ok := pkg_emit_try_replay(&m, offsets, 0, nil, &c)
+	testing.expect(t, !ok)
+	testing.expect_value(t, len(m.e.code), 0)
+	testing.expect_value(t, len(m.relative_calls), 0)
 }
