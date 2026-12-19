@@ -302,7 +302,16 @@ one location each (`M_Alloc.segs`, `seg_head`):
   between them cannot be entered in the middle), and also when any later read
   of the tail is in a block the store does not dominate - the same-block check
   alone is vacuous when the next use is the split point's own group source.
-  The interval that needed the register is spilled instead.
+  The interval that needed the register is spilled instead. A split position
+  that lands exactly on a block label emits its store at the end of the
+  *previous* block, so dominance is checked against the block that really
+  executes the store: checked against the label's own block, a loop header
+  reached from a back edge passes while the store never runs on that path and
+  the reloads read a stale reused slot. That stale-slot wrong value was the
+  last SSA self-host chain break (earlier reported as a segfault in
+  `apply_parser_arg`): with the check reverted, an SSA-built stage-1 compiler
+  fails to build stage 2 (`type id out of range`); with it, g1 -> g2 -> g3
+  succeeds and g2 == g3 byte-identical.
 - **Boundary moves are one parallel copy.** All location changes starting at
   one instruction are resolved together, so a reload cannot clobber a register
   another reload still reads; rematerializations run after the moves that read
