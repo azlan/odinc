@@ -5953,7 +5953,12 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 			}
 			comp_cq: f64
 			switch ce_cb {
-			case "real": comp_cq = av_cq.float_value
+			case "real":
+				if types.is_integer(env.tt, av_cq.type) {
+					comp_cq = f64(av_cq.int_value) if types.is_unsigned_integer(env.tt, av_cq.type) else f64(i64(av_cq.int_value))
+				} else {
+					comp_cq = av_cq.float_value
+				}
 			case "imag": comp_cq = av_cq.imag_value
 			case "jmag": comp_cq = av_cq.j_value
 			case "kmag": comp_cq = av_cq.k_value
@@ -15528,20 +15533,14 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 		if sv, sv_ok := tt.scoped_expr_values[uintptr(te.array_len_expr)]; sv_ok && sv.has_int {
 			return sv.int_value, true
 		}
-		if tt.array_len_consts == nil {
-			// The map is filled per package during the preamble, which can
-			// run after an early layout pass. Lengths that do not need it
-			// (len of a global array, enum lengths) still resolve.
-			if v, ok := eval_array_len_expr2(tt, te.array_len_expr, nil); ok {
+		// array_len_consts is filled per package during the preamble, which
+		// can run after an early layout pass. Lengths that do not need it
+		// (len of a global array, enum lengths) still resolve without it.
+		if tt.array_len_consts != nil {
+			if v, ok := eval_array_len_expr2(tt, te.array_len_expr, &tt.array_len_consts); ok {
 				return v, true
 			}
-			if !expr_has_poly_ref(te.array_len_expr) {
-				diag.add(diags, te.pos, "array length must be a compile-time constant")
-			}
-			return 0, false
-		}
-		v, ok := eval_array_len_expr2(tt, te.array_len_expr, &tt.array_len_consts)
-		if ok {
+		} else if v, ok := eval_array_len_expr2(tt, te.array_len_expr, nil); ok {
 			return v, true
 		}
 		{
@@ -15555,6 +15554,15 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 					return int(i64(wrapped)), true
 				}
 				return int(wrapped), true
+			}
+			// An integral float is a valid array count too (`[3.0]u8`).
+			if cv_ok && types.is_float(tt, cv.type) {
+				fv_al := cv.float_value
+				iv_al := i64(fv_al)
+				if f64(iv_al) == fv_al && iv_al >= 0 {
+					resize(&diags.items, saved_diags)
+					return int(iv_al), true
+				}
 			}
 			resize(&diags.items, saved_diags)
 		}
@@ -27541,6 +27549,27 @@ diag.add(c.diags, e.args[0].pos, "panic message must be a string, got %s", type_
 			}
 			arg_kind := types.kind_of(&c.program.types, arg.type)
 			if !types.is_complex(&c.program.types, arg.type) && arg_kind != .Quaternion64 && arg_kind != .Quaternion128 && arg_kind != .Quaternion256 {
+				// An untyped numeric constant is an untyped complex/quaternion
+				// with only its real part: jmag/kmag answer zero, real is the
+				// value itself and imag is zero.
+				if (types.is_integer(&c.program.types, arg.type) || types.is_float(&c.program.types, arg.type)) && (arg.kind == .Int_Literal || arg.kind == .Float_Literal) {
+					outz := new_expr(c)
+					outz.pos = e.pos
+					if call_cb == "real" && arg.kind == .Int_Literal {
+						outz.kind = .Int_Literal
+						outz.type = types.INT
+						outz.int_value = arg.int_value
+					} else if call_cb == "real" {
+						outz.kind = .Float_Literal
+						outz.type = types.F64
+						outz.float_value = arg.float_value if arg.kind == .Float_Literal else f64(i64(arg.int_value))
+					} else {
+						outz.kind = .Float_Literal
+						outz.type = types.F64
+						outz.float_value = 0
+					}
+					return outz
+				}
 				diag.add(c.diags, e.pos, "'%s' requires a complex argument, got %s", e.name, type_name(&c.program.types, arg.type))
 				return nil
 			}
@@ -28277,21 +28306,34 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				return out
 			}
 		}
-		if callee_index < 0 && (call_cb == "type_elem_type" || call_cb == "type_integer_to_unsigned" || call_cb == "type_integer_to_signed" || call_cb == "type_base_type" || call_cb == "type_core_type" || call_cb == "type_bit_set_elem_type" || call_cb == "type_field_type" || call_cb == "type_field_index_of" || call_cb == "type_proc_parameter_count") {
+		if callee_index < 0 && (call_cb == "type_elem_type" || call_cb == "type_integer_to_unsigned" || call_cb == "type_integer_to_signed" || call_cb == "type_base_type" || call_cb == "type_core_type" || call_cb == "type_bit_set_elem_type" || call_cb == "type_field_type" || call_cb == "type_field_index_of" || call_cb == "type_field_bit_size" || call_cb == "type_field_bit_offset" || call_cb == "type_proc_parameter_count") {
 			scratch_tx: diag.List
 			var_tx: u64 = 0
 			tx_ok := false
-			if call_cb == "type_field_type" || call_cb == "type_field_index_of" {
+			if call_cb == "type_field_type" || call_cb == "type_field_index_of" || call_cb == "type_field_bit_size" || call_cb == "type_field_bit_offset" {
 				if len(e.args) == 2 {
 					tid_ftx, tid_ftx_ok := resolve_type_arg(&c.program.types, e.args[0], &scratch_tx, call_cb)
 					fname_tx, fname_tx_ok := string_arg_value(&c.program.types, e.args[1])
 					if tid_ftx_ok && fname_tx_ok && types.kind_of(&c.program.types, tid_ftx) == .Struct {
 						for fld_tx, fidx_tx in types.struct_data(&c.program.types, tid_ftx).fields {
 							if fld_tx.name == fname_tx {
-								if call_cb == "type_field_type" {
+								switch call_cb {
+								case "type_field_type":
 									var_tx = u64(fld_tx.type)
-								} else {
+								case "type_field_index_of":
 									var_tx = u64(fidx_tx)
+								case "type_field_bit_size":
+									if fld_tx.bit_width > 0 {
+										var_tx = u64(fld_tx.bit_width)
+									} else {
+										var_tx = u64(types.size_of(&c.program.types, fld_tx.type) * 8)
+									}
+								case "type_field_bit_offset":
+									if fld_tx.bit_width > 0 {
+										var_tx = u64(fld_tx.bit_offset)
+									} else {
+										var_tx = u64(fld_tx.offset * 8)
+									}
 								}
 								tx_ok = true
 								break
@@ -28320,7 +28362,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			if tx_ok {
 				out := new_expr(c)
 				out.kind = .Int_Literal
-				out.type = types.INT if call_cb == "type_field_index_of" || call_cb == "type_proc_parameter_count" else types.TYPEID
+				out.type = types.INT if call_cb == "type_field_index_of" || call_cb == "type_proc_parameter_count" || call_cb == "type_field_bit_size" || call_cb == "type_field_bit_offset" else types.TYPEID
 				out.pos = e.pos
 				out.int_value = var_tx
 				return out

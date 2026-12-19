@@ -14726,6 +14726,112 @@ spin :: proc() -> int {
 X :: #run spin()
 main :: proc() -> int { return X }'
 
+# A procedure group declared in a procedure body: its members are hoisted
+# procedures and the group must name the hoisted ones (and not merge with a
+# same-named group of another body).
+build_and_run nested_proc_group_call 0 'package main
+main :: proc() -> int {
+	proc_int :: proc(a: int) -> int { return a }
+	group :: proc{proc_int}
+	x: int = group(1)
+	if x != 1 { return 1 }
+	return 0
+}'
+
+# complex(...)/quaternion(...) constant constructors and the component builtins.
+build_and_run complex_quaternion_constants 0 'package main
+W :: quaternion(w=1, x=2, y=3, z=4)
+C :: complex(1, 2)
+R :: real(2+3i)
+J :: jmag(3j)
+main :: proc() -> int {
+	if W.w != 1 || W.x != 2 || W.y != 3 || W.z != 4 { return 1 }
+	if real(C) != 1 || imag(C) != 2 { return 2 }
+	if R != 2 || J != 3 { return 3 }
+	return 0
+}'
+
+# simd_approx_recip(_sqrt) and simd_pairwise_add/sub.
+build_and_run simd_recip_and_pairwise 0 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	v: #simd[4]f32 = {1, 2, 3, 4}
+	r := intrinsics.simd_approx_recip(v)
+	if abs(intrinsics.simd_extract(r, 2) - 1.0/3.0) > 1e-3 { return 1 }
+	s := intrinsics.simd_approx_recip_sqrt(v)
+	if abs(intrinsics.simd_extract(s, 3) - 1.0/2.0) > 1e-3 { return 2 }
+	a: #simd[2]i32 = {10, 3}
+	b: #simd[2]i32 = {20, 4}
+	if intrinsics.simd_extract(intrinsics.simd_pairwise_add(a, b), 0) != 13 { return 3 }
+	if intrinsics.simd_extract(intrinsics.simd_pairwise_sub(a, b), 1) != 16 { return 4 }
+	return 0
+}'
+
+# string16 constants: declared-type constants, slicing and len in UTF-16 units.
+build_and_run string16_constant_ops 0 'package main
+Latin : string16 : "héllo"
+main :: proc() -> int {
+	A :: Latin[0:2]
+	if len(A) != 2 { return 1 }
+	if A[0] != 0x68 || A[1] != 0xE9 { return 2 }
+	X : string16 : "日本語"
+	if len(X) != 3 { return 3 }
+	if X[0] != 0x65E5 { return 4 }
+	return 0
+}'
+
+# A file-private generic type used as a typeid value: the conversion target
+# is the declared base name, not the $file artifact segment.
+build_and_run file_private_generic_typeid 0 'package main
+@(private="file")
+Box :: struct($T: typeid) { x: T }
+@(private="file")
+Holder :: struct { t: typeid }
+main :: proc() -> int {
+	h := Holder{Box(int)}
+	if h.t != typeid_of(Box(int)) { return 1 }
+	return 0
+}'
+
+# A union constant built from a conversion of another constant.
+build_and_run union_conversion_constant 0 'package main
+Inner :: union { int, f32 }
+X :: Inner(1)
+main :: proc() -> int {
+	if v, ok := X.(int); ok && v == 1 { return 0 }
+	return 1
+}'
+
+# type_integer_to_unsigned/signed preserve the operand endianness.
+build_and_run integer_type_procs 0 'package main
+import "base:intrinsics"
+main :: proc() -> int {
+	if typeid_of(intrinsics.type_integer_to_unsigned(i16le)) != typeid_of(u16le) { return 1 }
+	if typeid_of(intrinsics.type_integer_to_signed(u32)) != typeid_of(i32) { return 2 }
+	return 0
+}'
+
+# An integral float is a valid array count.
+build_and_run array_count_integral_float 0 'package main
+main :: proc() -> int {
+	if len([3.0]u8{}) != 3 { return 1 }
+	if size_of([3.0]u32) != 12 { return 2 }
+	return 0
+}'
+
+# type_field_bit_size/offset and the component builtins on plain numerics.
+build_and_run bit_field_type_procs 0 'package main
+import "base:intrinsics"
+BF :: bit_field u32 { a: u8 | 3, b: u16 | 9, c: bool | 1, d: u8 | 7 }
+main :: proc() -> int {
+	if intrinsics.type_field_bit_size(BF, "a") != 3 { return 1 }
+	if intrinsics.type_field_bit_offset(BF, "b") != 3 { return 2 }
+	if intrinsics.type_field_bit_offset(BF, "d") != 13 { return 3 }
+	if jmag(3) != 0 || kmag(3.5) != 0 { return 4 }
+	if real(3) != 3 || imag(3) != 0 { return 5 }
+	return 0
+}'
+
 # stdlib example: tests/src/bst.odin (tracking allocator-backed BST).
 BST_SRC="$ROOT/tests/src/bst.odin"
 if odinc_bin build "$BST_SRC" -o "$TMP/bst_example" >"$TMP/bst_build.out" 2>"$TMP/bst_build.err"; then
