@@ -3,7 +3,7 @@
 Status: M8.57 complete (indirect calls are SSA-emitted again, with one
 documented limitation that keeps the known-miscompiled sort-network shape on
 the direct emitter; the self-host chain is byte-identical again). M8.58 did
-not reproduce the bug outside the sort network; the limitation remains.
+not reproduce the bug outside the sort network; M8.59 froze a stable repro.
 Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
@@ -564,6 +564,38 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.59 evidence
+
+**Stable, self-contained repro.** The compiler binary built at M8.56
+(indirect calls, no quarantine) crashes deterministically on a frozen input
+snapshot:
+
+```
+# frozen artifacts (local, not in the repo):
+#   /var/tmp/m856_s2map      compiler built at M8.56
+#   /var/tmp/m856_s2map.log  its emit map (text base 0x401210)
+#   /var/tmp/m859_src        source snapshot of 7b47890 (git archive)
+ulimit -s 262144
+ODIN_ROOT=<odin> /var/tmp/m856_s2map build /var/tmp/m859_src/cmd/odinc/main.odin     -backend:ssa -o /var/tmp/out
+# -> deterministic SIGSEGV
+```
+
+**What it shows.** Under gdb: `rip = 0`, `r11 = 0`, and `[rsp] = 0x1588008`
+= `hodgepodge_greater$795 + 0x22E`, the indirect comparator call. The
+frozen binary's own env-driven dumps (plus a locally rebuilt compiler for the
+prologue print) give, for that specialization: `params=3, has_context=true,
+ctx_reg=0`, with prologue moves `R8 <- RSI` for the third parameter (the
+procedure value) and `R9 <- RDI` for the context. The comparator is expected
+in RSI because both aggregate parameters are stack-passed - so the callee's
+parameter-to-ABI mapping is correct, and the caller stages `RSI = nil` for
+this invocation.
+
+**Conclusion.** The null comparator is a procedure value lost in the sort
+network's caller chain (from `Sort_Shared_Call{greatest, &call}` down to the
+comparator call), not an overlapping live range (machine verifier clean) and
+not a callee-side layout mismatch. The repro makes the value traceable; the
+quarantine stays until it is found.
 
 ### M8.58 evidence
 
