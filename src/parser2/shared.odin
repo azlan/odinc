@@ -1121,7 +1121,9 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 	}
 	rewrite_decl_exprs :: proc(p2: ^Helper, kind: u8, idx: int, from_name, to_name: string) {
 		switch kind {
-		case 1: rewrite_expr_ref_name(p2.nested_consts[idx].expr, from_name, to_name)
+		case 1:
+			rewrite_type_ref_name(p2.nested_consts[idx].type_expr, from_name, to_name)
+			rewrite_expr_ref_name(p2.nested_consts[idx].expr, from_name, to_name)
 		case 2:
 			for &fld2 in p2.nested_structs[idx].fields { rewrite_type_ref_name(fld2.type_expr, from_name, to_name) }
 		case 3:

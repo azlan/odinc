@@ -677,12 +677,17 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 			}
 			delete(libraries)
 		}
+		missing_libs: [dynamic]string
+		defer delete(missing_libs)
 		for spec in program.foreign_lib_specs {
 			res, lib_err := linker.resolve_foreign_lib_spec(spec.spec, spec.dir)
 			if lib_err != .None {
+				// Like the reference compiler, a foreign library that no
+				// emitted symbol needs does not fail the build: keep it for
+				// the link error message and let the link decide.
 				linker.resolve_destroy(&res)
-				fmt.eprintfln("odinc: cannot find library '%s'", spec.spec)
-				return nil, false
+				append(&missing_libs, spec.spec)
+				continue
 			}
 			switch res.kind {
 			case .Ignore:
@@ -766,6 +771,9 @@ emit_and_link_impl :: proc(program: ^checked.Program, show_timings: bool, cache:
 				delete(msg)
 			}
 			delete(link_diags)
+			for ml in missing_libs {
+				fmt.eprintfln("odinc: cannot find library '%s'", ml)
+			}
 			fmt.eprintfln("odinc: dynamic link failed: %v", dynamic_err)
 			return nil, false
 		}

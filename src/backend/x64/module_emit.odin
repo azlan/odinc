@@ -14362,6 +14362,21 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 	case .Load_Data:
 		{
 			tt_ld := &p.m.program.types
+			// The data is read as elements of the target type: align it for
+			// them and count elements, not bytes.
+			align_ld := 1
+			elem_sz_ld := 1
+			if types.kind_of(tt_ld, expr.type) == .Slice {
+				elem_ld := types.elem_of(tt_ld, expr.type)
+				align_ld = types.align_of(tt_ld, elem_ld)
+				elem_sz_ld = types.size_of(tt_ld, elem_ld)
+				if elem_sz_ld < 1 { elem_sz_ld = 1 }
+			}
+			if align_ld > 1 {
+				for len(p.m.rodata) % align_ld != 0 {
+					append(&p.m.rodata, 0)
+				}
+			}
 			ld_off := len(p.m.rodata)
 			for b_ld in expr.string_bytes {
 				append(&p.m.rodata, b_ld)
@@ -14391,7 +14406,7 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 				})
 				lea_r64_m64(e, .RCX, .RBP, -i32(temp_ld2))
 				mov_m64_r64(e, .RCX, 0, .RAX)
-				mov_r64_imm64(e, .RAX, u64(len(expr.string_bytes)))
+				mov_r64_imm64(e, .RAX, u64(len(expr.string_bytes)) / u64(elem_sz_ld))
 				mov_m64_r64(e, .RCX, 8, .RAX)
 				lea_r64_m64(e, .RAX, .RBP, -i32(temp_ld2))
 			}

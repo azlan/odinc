@@ -1097,8 +1097,6 @@ builtin_type_id_from_name :: proc(tt: ^types.Table, name: string) -> (types.ID, 
 			return types.RAWPTR, true
 		case "typeid":
 			return types.TYPEID, true
-		case "double":
-			return types.F64, true
 		case "ushort":
 			return types.U16, true
 		case "size_t":
@@ -1747,6 +1745,95 @@ type_is_comparable_rec :: proc(tt: ^types.Table, tid_in: types.ID, depth: int) -
 		return false
 	}
 	return types.is_integer(tt, tid)
+}
+
+// load_elem_is_simple reports whether a #load element type can be read from
+// raw file bytes: scalars and aggregates of scalars, with no pointers,
+// slices, strings or other runtime descriptors.
+// cast_checked_to converts an already-checked expression to `target` the way
+// an explicit `cast` does: arrays of the same length convert element by
+// element, scalars use the implicit coercion when one exists and an explicit
+// conversion node otherwise. Returns nil when no conversion applies.
+@(private)
+cast_checked_to :: proc(c: ^Checker, expr: ^checked.Expr, target: types.ID) -> ^checked.Expr {
+	if expr == nil || target == types.INVALID {
+		return nil
+	}
+	tt := &c.program.types
+	if expr.type == target {
+		return expr
+	}
+	tk := types.kind_of(tt, strip_distinct_id(tt, target))
+	sk := types.kind_of(tt, strip_distinct_id(tt, expr.type))
+	if tk == .Array && sk == .Array {
+		ti := types.info_of(tt, strip_distinct_id(tt, target))
+		si := types.info_of(tt, strip_distinct_id(tt, expr.type))
+		if ti.array_len != si.array_len || ti.elem == types.INVALID {
+			return nil
+		}
+		out := new_expr(c)
+		out.kind = .Array_Literal
+		out.pos = expr.pos
+		out.type = target
+		out.args = make([]^checked.Expr, ti.array_len)
+		for i in 0 ..< ti.array_len {
+			idx := new_expr(c)
+			idx.kind = .Int_Literal
+			idx.type = types.INT
+			idx.pos = expr.pos
+			idx.int_value = u64(i)
+			ie := new_expr(c)
+			ie.kind = .Index
+			ie.pos = expr.pos
+			ie.left = expr
+			ie.right = idx
+			ie.type = si.elem
+			out.args[i] = cast_checked_to(c, ie, ti.elem)
+			if out.args[i] == nil {
+				return nil
+			}
+		}
+		return out
+	}
+	cp := new_expr(c)
+	cp^ = expr^
+	if coerce_expr(c, cp, target) {
+		return cp
+	}
+	both_numeric := (types.is_integer(tt, target) || types.is_float(tt, target)) && (types.is_integer(tt, expr.type) || types.is_float(tt, expr.type))
+	if both_numeric {
+		out := new_expr(c)
+		out.kind = .Conversion
+		out.type = target
+		out.pos = expr.pos
+		out.left = expr
+		return out
+	}
+	return nil
+}
+
+@(private)
+load_elem_is_simple :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> bool {
+	if depth > 16 || tid == types.INVALID || tid == types.VOID {
+		return false
+	}
+	if types.is_distinct(tt, tid) {
+		return load_elem_is_simple(tt, types.elem_of(tt, tid), depth + 1)
+	}
+	#partial switch types.kind_of(tt, tid) {
+	case .Bool, .Int, .I8, .U8, .I16, .U16, .I32, .U32, .I64, .U64, .I128, .U128, .F16, .F32, .F64, .Bit_Set:
+		return true
+	case .Array, .Simd, .Matrix:
+		return load_elem_is_simple(tt, types.elem_of(tt, tid), depth + 1)
+	case .Struct:
+		for f in types.struct_data(tt, tid).fields {
+			if !load_elem_is_simple(tt, f.type, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 @(private)
@@ -7188,6 +7275,48 @@ decode_const_value_expr :: proc(c: ^Checker, type_id: types.ID, bytes: []u8, off
 	return out
 }
 
+// const_value_with_declared_type gives a constant the declared type of its
+// declaration: numeric conversions, and aggregate evaluation for typed
+// aggregate constants (`CONST_ARR : [4]S : S{MAGIC}`, `X : [4]int : 1`).
+@(private)
+const_value_with_declared_type :: proc(env: ^Const_Env, decl_expr: ^ast.Expr, declared_tid: types.ID, val_in: Const_Value) -> Const_Value {
+	val := val_in
+	if declared_tid == types.INVALID || declared_tid == val.type {
+		return val
+	}
+	if cv_tc, cv_tc_ok := const_int_to_type(env.tt, val, declared_tid); cv_tc_ok {
+		return cv_tc
+	}
+	if types.kind_of(env.tt, declared_tid) == types.kind_of(env.tt, val.type) {
+		val.type = declared_tid
+		return val
+	}
+	if types.is_float(env.tt, declared_tid) && (types.is_integer(env.tt, val.type) || types.is_float(env.tt, val.type)) {
+		val.type = declared_tid
+		if !types.is_integer(env.tt, declared_tid) && val.float_value == 0 && !types.is_float(env.tt, val.type) {
+			val.float_value = f64(val.int_value)
+		}
+		return val
+	}
+	dk_tc := types.kind_of(env.tt, declared_tid)
+	if dk_tc == .Array || dk_tc == .Struct || dk_tc == .Simd || dk_tc == .Matrix || dk_tc == .Soa || dk_tc == .Union {
+		buf_tc := make([]u8, types.size_of(env.tt, declared_tid))
+		inits_tc := make([dynamic]checked.Global_Init, 0, 4)
+		scratch_tc: diag.List
+		env_tc := env^
+		env_tc.diags = &scratch_tc
+		ok_tc := const_eval_aggregate_into(&env_tc, decl_expr, declared_tid, buf_tc, 0, &inits_tc)
+		diag.destroy(&scratch_tc)
+		if ok_tc && len(inits_tc) == 0 {
+			delete(inits_tc)
+			return Const_Value{type = declared_tid, bytes = buf_tc}
+		}
+		delete(buf_tc)
+		delete(inits_tc)
+	}
+	return val
+}
+
 resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 	entry := &env.entries[index]
 	saved_nd_retry := len(env.diags.items)
@@ -7238,16 +7367,7 @@ resolve_const :: proc(env: ^Const_Env, index: int) -> bool {
 		return false
 	}
 	if declared_tid != types.INVALID && declared_tid != val.type {
-		if cv_tc, cv_tc_ok := const_int_to_type(env.tt, val, declared_tid); cv_tc_ok {
-			val = cv_tc
-		} else if types.kind_of(env.tt, declared_tid) == types.kind_of(env.tt, val.type) {
-			val.type = declared_tid
-		} else if types.is_float(env.tt, declared_tid) && (types.is_integer(env.tt, val.type) || types.is_float(env.tt, val.type)) {
-			val.type = declared_tid
-			if types.is_integer(env.tt, declared_tid) == false && val.float_value == 0 && !types.is_float(env.tt, val.type) {
-				val.float_value = f64(val.int_value)
-			}
-		}
+		val = const_value_with_declared_type(env, entry.decl.expr, declared_tid, val)
 	}
 
 	entry.value = val
@@ -7520,7 +7640,8 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 		if types.kind_of(env.tt, aid) == .Slice {
 			return aid, true
 		}
-		if types.kind_of(env.tt, aid) != .Array && types.kind_of(env.tt, aid) != .Soa {
+		ak_ig := types.kind_of(env.tt, aid)
+		if ak_ig != .Array && ak_ig != .Soa && ak_ig != .Matrix && ak_ig != .Simd {
 			diag.add(env.diags, e.pos, "array literal requires an array type, got %s", type_name(env.tt, aid))
 			return types.INVALID, false
 		}
@@ -7726,6 +7847,18 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 			return true
 		}
 	case .Struct:
+		if e.kind == .Array_Literal && e.type_expr != nil {
+			// `T{...}` with a struct name arrives as an array literal.
+			scratch_re: diag.List
+			re_tid, re_ok := resolve_type_expr(env.tt, e.type_expr, &scratch_re, "struct type")
+			diag.destroy(&scratch_re)
+			if re_ok && strip_distinct_id(env.tt, re_tid) == strip_distinct_id(env.tt, expected) {
+				copy_re := new(ast.Expr)
+				copy_re^ = e^
+				copy_re.kind = .Struct_Literal
+				return const_eval_aggregate_into(env, copy_re, expected, dst, base, inits)
+			}
+		}
 		if e.kind != .Struct_Literal && e.kind != .Set_Literal {
 			diag.add(env.diags, e.pos, "aggregate global initializer must be a %s literal", type_name(env.tt, expected))
 			return false
@@ -7819,6 +7952,20 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 		}
 		if !actual_ok {
 			return false
+		}
+		// A single value of the element type fills the whole array
+		// (`CONST_ARR : [4]S : S{MAGIC}`): broadcast it into every slot.
+		if actual_ok {
+			exp_info_br := types.info_of(env.tt, strip_distinct_id(env.tt, expected))
+			if exp_info_br.elem != types.INVALID && actual != expected && strip_distinct_id(env.tt, actual) == strip_distinct_id(env.tt, exp_info_br.elem) {
+				esz_br := types.size_of(env.tt, exp_info_br.elem)
+				for i_br in 0 ..< exp_info_br.array_len {
+					if !const_eval_aggregate_into(env, e, exp_info_br.elem, dst, base + i_br * esz_br, inits) {
+						return false
+					}
+				}
+				return true
+			}
 		}
 		if actual != expected && e.type_expr != nil && e.type_expr.array_len_name != "?" {
 			allow_slice_lit := types.kind_of(env.tt, actual) == .Slice && types.kind_of(env.tt, expected) == .Array && types.elem_of(env.tt, actual) == types.elem_of(env.tt, expected)
@@ -14478,6 +14625,23 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 				return iv2, true
 			}
 		}
+		{
+			// A polymorphic type parameter bound to an enum used as a length:
+			// `[E]int` with `$E: typeid` instantiated with an enum type.
+			if sid_el, sok_el := types.lookup_subst(tt, te.array_len_name); sok_el && types.is_enum(tt, sid_el) {
+				return types.info_of(tt, sid_el).array_len, true
+			}
+			if len(te.array_len_name) > 0 && te.array_len_name[0] != '$' {
+				dbuf_el := make([]u8, 1 + len(te.array_len_name))
+				dbuf_el[0] = '$'
+				copy(dbuf_el[1:], te.array_len_name)
+				sid_el2, sok_el2 := types.lookup_subst(tt, string(dbuf_el))
+				delete(dbuf_el)
+				if sok_el2 && types.is_enum(tt, sid_el2) {
+					return types.info_of(tt, sid_el2).array_len, true
+				}
+			}
+		}
 		if tt.array_len_consts == nil {
 			tt.array_len_consts = make(map[string]int)
 		}
@@ -19969,6 +20133,13 @@ check_expr_impl :: proc(c: ^Checker, e: ^ast.Expr, allow_i64_min_magnitude: bool
 				saved_nd_ov := len(c.diags.items)
 				if cv_ov, cv_ov_ok := const_eval_expr(c.const_env, ov_decl.expr, false); cv_ov_ok {
 					resize(&c.diags.items, saved_nd_ov)
+					if ov_decl.type_expr != nil {
+						scratch_ov: diag.List
+						if tid_ov, tid_ov_ok := resolve_type_expr(&c.program.types, ov_decl.type_expr, &scratch_ov, "type"); tid_ov_ok {
+							cv_ov = const_value_with_declared_type(c.const_env, ov_decl.expr, tid_ov, cv_ov)
+						}
+						diag.destroy(&scratch_ov)
+					}
 					if out_ov_const := checked_expr_from_const_value(c, e.pos, e.name, cv_ov); out_ov_const != nil {
 						c.expected_type = saved_exp_ov
 						return out_ov_const
@@ -20374,8 +20545,9 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 				return out_ld
 			}
 			if tk_ld == .Slice {
-				if types.elem_of(&c.program.types, target_ld) != types.U8 {
-					diag.add(c.diags, e.pos, "'#load' slice target must be []byte, got %s", type_name(&c.program.types, target_ld))
+				elem_ld := types.elem_of(&c.program.types, target_ld)
+				if !load_elem_is_simple(&c.program.types, elem_ld, 0) {
+					diag.add(c.diags, e.pos, "'#load' slice element type must be a simple type, got %s", type_name(&c.program.types, elem_ld))
 					return nil
 				}
 				out_ld2 := new_expr(c)
@@ -20409,8 +20581,36 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 
 	case .Cast:
 	{
+		saved_nd_cast0 := len(c.diags.items)
 		target, target_ok := resolve_type_expr(&c.program.types, e.type_expr, c.diags, "cast type")
 		if !target_ok {
+			// `(name)(x)` where `name` is not a type but a procedure: the
+			// reference calls the procedure (a parenthesized callee is not a
+			// cast unless it names a type). Re-check as a call expression.
+			if e.type_expr != nil && e.type_expr.kind == .Named && e.left != nil {
+				resize(&c.diags.items, saved_nd_cast0)
+				callee := new(ast.Expr)
+				callee.pos = e.type_expr.pos
+				if e.type_expr.pkg != "" {
+					pkg_id_cast := new(ast.Expr)
+					pkg_id_cast.kind = .Ident
+					pkg_id_cast.pos = e.type_expr.pos
+					pkg_id_cast.name = e.type_expr.pkg
+					callee.kind = .Field
+					callee.name = e.type_expr.name
+					callee.left = pkg_id_cast
+				} else {
+					callee.kind = .Ident
+					callee.name = e.type_expr.name
+				}
+				call_cast := new(ast.Expr)
+				call_cast.kind = .Call
+				call_cast.pos = e.pos
+				call_cast.left = callee
+				call_cast.args = make([]^ast.Expr, 1)
+				call_cast.args[0] = e.left
+				return check_expr(c, call_cast, false)
+			}
 			return nil
 		}
 		saved_exp_cast := c.expected_type
@@ -20483,6 +20683,15 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 					operand.pos = e.pos
 					return operand
 				}
+			}
+		}
+		if tk == .Matrix && ak != .Matrix {
+			// A scalar converts to the diagonal matrix (`(matrix[4,4]f32)(1)`).
+			cp_mat := new_expr(c)
+			cp_mat^ = operand^
+			if coerce_expr(c, cp_mat, target) {
+				cp_mat.pos = e.pos
+				return cp_mat
 			}
 		}
 		if tk == .Bool && types.is_integer_kind(ak) && (ast_is_untyped_int_const(c, e.left) || operand.kind == .Int_Literal) {
@@ -20560,6 +20769,20 @@ diag.add(c.diags, e.pos, "undeclared identifier '%s'", e.name)
 					out.args[i_cv] = ie_cv
 				}
 				return out
+			}
+		}
+		if tk == .Array && ak == .Array {
+			// Element-wise array conversion (`cast([2][2]int)a`); the operand
+			// must be stable because the desugared literal reads it per element.
+			stable := false
+			#partial switch operand.kind {
+			case .Local, .Global, .Field, .Index, .Deref, .Int_Literal, .Float_Literal, .String_Literal, .Array_Literal, .Struct_Literal:
+				stable = true
+			}
+			if stable {
+				if conv_arr := cast_checked_to(c, operand, target); conv_arr != nil {
+					return conv_arr
+				}
 			}
 		}
 		if types.size_of(&c.program.types, operand.type) == types.size_of(&c.program.types, target) && valid_cast_kind(ak) && valid_cast_kind(tk) {
@@ -25461,6 +25684,45 @@ diag.add(c.diags, e.pos, "ambiguous call to overloaded procedure '%s'", e.name)
 				}
 				resize(&c.diags.items, saved_nd_sz3)
 			}
+		}
+		if callee_index < 0 && call_cb == "offset_of" && len(e.args) == 1 && e.args[0].kind == .Field && e.args[0].left != nil {
+			// offset_of(selector): the selector's base is a type or a value.
+			arg_of := e.args[0]
+			tid_of: types.ID = types.INVALID
+			use_value_of := arg_of.left.kind == .Ident && scopes_lookup(&c.scopes, arg_of.left.name) >= 0
+			if !use_value_of {
+				scratch_of: diag.List
+				if t1_of, ok_of := resolve_type_arg(&c.program.types, arg_of.left, &scratch_of, "offset_of"); ok_of {
+					tid_of = t1_of
+				}
+				diag.destroy(&scratch_of)
+			}
+			if tid_of == types.INVALID {
+				base_of := check_expr(c, arg_of.left, false)
+				if base_of == nil {
+					return nil
+				}
+				tid_of = base_of.type
+				for types.kind_of(&c.program.types, tid_of) == .Pointer {
+					tid_of = types.elem_of(&c.program.types, tid_of)
+				}
+			}
+			tid_of_b := strip_distinct_id(&c.program.types, tid_of)
+			if types.kind_of(&c.program.types, tid_of_b) == .Struct {
+				bf_of: Bit_Field_Info
+				if off_of, _ft_of, ok_of2 := find_promoted_field(&c.program.types, tid_of_b, arg_of.name, 0, 0, &bf_of); ok_of2 {
+					out_of := new_expr(c)
+					out_of.kind = .Int_Literal
+					out_of.type = types.INT
+					out_of.pos = e.pos
+					out_of.int_value = u64(off_of)
+					return out_of
+				}
+				diag.add(c.diags, arg_of.pos, "struct '%s' has no field '%s'", type_name(&c.program.types, tid_of_b), arg_of.name)
+				return nil
+			}
+			diag.add(c.diags, arg_of.pos, "'offset_of' requires a struct type, got %s", type_name(&c.program.types, tid_of))
+			return nil
 		}
 		if callee_index < 0 && (call_cb == "size_of" || call_cb == "align_of" || call_cb == "offset_of") {
 			value, value_ok := eval_type_query_intrinsic(&c.program.types, e, c.diags)

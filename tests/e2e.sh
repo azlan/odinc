@@ -3308,14 +3308,19 @@ main :: proc() {
 	if tid != 0 { puts("multi-lib") }
 }'
 
-# A library that cannot be found is reported at link time instead of being
-# emitted as a DT_NEEDED entry the loader will reject.
+# A foreign library that no emitted symbol needs does not fail the build
+# (like the oracle); a used symbol from it is reported at link time instead of
+# being emitted as a DT_NEEDED entry the loader will reject.
 expect_reject missing_custom_library "cannot find library 'libodinc_missing_test.so'" 'package main
 foreign import libc "system:c"
 foreign import missing "libodinc_missing_test.so"
 foreign libc { puts :: proc(s: cstring) -> i32 --- }
 foreign missing { nope :: proc() -> int --- }
-main :: proc() { puts("unreachable") }'
+main :: proc() { puts("reachable"); _ = nope() }'
+build_and_run unused_missing_library 42 'package main
+foreign import missing "libodinc_missing_test.so"
+foreign missing { nope :: proc() -> int --- }
+main :: proc() -> int { return 42 }'
 
 
 run_package_program() {
