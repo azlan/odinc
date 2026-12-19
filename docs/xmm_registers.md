@@ -194,3 +194,11 @@ a broadcast count vector is not a valid count. The encoder reduces the count
 to one dword and uses the packed shift only when all lanes agree and are
 < 32 (the direct emitter's fast-path condition), otherwise it shifts the
 lanes one by one with the direct emitter's 64-bit semantics.
+
+Follow-up kinds landed after the slice: general lane-granular shuffles
+(multi-source and sub-dword, expanded through memory temps), scalar shift
+counts (`simd.shl(v, n)`), float-lane add/sub/mul/div (`addps`/`addpd`/...),
+and lane extract/replace. The merged crypto program gains six procedures
+from the general shuffle (1043 emitted / 648 fell back); the other kinds are
+not used there. Vector compares/reductions/permutes and vectors wider than
+16 bytes remain open.
