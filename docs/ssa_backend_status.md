@@ -2766,6 +2766,32 @@ covers slot stores/reads the rewrite emits; value flow through registers at
 boundaries is still only covered by the dominance and interference checks,
 not by a full symbolic execution.
 
+## Vec128 IR verifier and large stack aggregates
+
+Two selector/verifier gaps closed:
+
+- A multi-source vector shuffle is legal: the general `Vec_Shuffle` lane
+  form concatenates its sources (the pshufd form is the one-source special
+  case), so the verifier accepts one or more Vec128 sources instead of
+  exactly one.
+- A Vec128 `transmute` between different SIMD types is still one XMM word,
+  but it lowers to a typed `Bitcast` instead of returning the source value:
+  consumers (shifts, returns) read the value's declared type, and the old
+  elision made a shift on a transmuted vector fail to verify (u32x4 operand,
+  i32x4 result).
+- By-value aggregate arguments above the 256-byte unrolled cap are no longer
+  rejected: a stack-passed aggregate is copied to the outgoing area with one
+  `rep movsb` (`Rep_Copy` accepts a stack destination). The ABI is
+  unchanged: exactly `loc.size` bytes at the argument's stack offset, the
+  same copy the direct emitter performs.
+
+Regression coverage: the `vec128_ssa` e2e case now runs its SSA build with
+`ODINC_IR_VERIFY=1` (its emission check then also proves the vector IR is
+verifier-clean); `src/ir` has the `large_agg_call` pair/interp case (a
+256-byte aggregate at the cap and 264/512-byte ones above it, with
+mutation-after-call checks) plus the `test_vec128_transmute_retypes` and
+`test_verify_vec_shuffle_multi_source` unit tests.
+
 ## Known gaps / next
 
 1. Aggregate coverage is partial: no aggregate hashing, no map operations

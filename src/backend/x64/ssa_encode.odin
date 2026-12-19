@@ -1412,7 +1412,15 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		append(&e.code, 0xF3, 0xAA) // rep stosb
 
 	case .Rep_Copy:
-		enc_load_gp(s, inst.a, .RDI)
+		if inst.a.kind == .Stack {
+			// Destination is the outgoing call area: copy to its address,
+			// not to the value stored there. The source address is a live
+			// vreg at this instruction, so the allocator keeps it out of the
+			// rdi/rsi/rcx scratch set.
+			lea_r64_m64(e, .RDI, .RSP, inst.a.disp)
+		} else {
+			enc_load_gp(s, inst.a, .RDI)
+		}
 		enc_load_gp(s, inst.b, .RSI)
 		mov_imm_gp(e, .RCX, u64(inst.imm))
 		append(&e.code, 0xFC)       // cld

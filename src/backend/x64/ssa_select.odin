@@ -1298,16 +1298,21 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 
 	// Aggregate arguments are addresses: load each ABI word into a temp
 	// first (before any parallel argument move can overwrite the address
-	// register), then move or store the temps like scalar arguments.
+	// register), then move or store the temps like scalar arguments. A large
+	// stack-passed aggregate skips the temps: it is one `rep movsb` copy
+	// straight to the outgoing area (see the stack-argument pass below).
 	agg_total := 0
 	agg_off := make([]int, arg_count)
 	defer delete(agg_off)
 	for loc, i in layout.locations {
 		agg_off[i] = -1
 		if ir.value_class(s.tt, arg_types[i]) == .Mem {
-			if loc.size > int(BLIT_MAX_UNROLL) {
+			if loc.size > int(BLIT_MAX_UNROLL) && loc.kind != .Stack {
 				sel_fail(s, "aggregate argument too large")
 				return
+			}
+			if loc.size > int(BLIT_MAX_UNROLL) {
+				continue
 			}
 			agg_off[i] = agg_total
 			agg_total += loc.words
@@ -1343,6 +1348,18 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	// do not clobber incoming register arguments.
 	for loc, i in layout.locations {
 		if loc.kind != .Stack {
+			continue
+		}
+		if ir.value_class(s.tt, arg_types[i]) == .Mem && loc.size > int(BLIT_MAX_UNROLL) {
+			// Large by-value aggregate: one rep movsb into the outgoing area
+			// (the same compact form sel_blit uses for big local copies). The
+			// source address is a live vreg at this instruction, so the
+			// allocator keeps it out of the rdi/rsi/rcx scratch set.
+			av := sel_vreg(s, args[arg_base + i])
+			if s.failed {
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Rep_Copy, a = m_stack(loc.stack_offset), b = m_vreg(av), imm = i64(loc.size)})
 			continue
 		}
 		if agg_off[i] >= 0 {

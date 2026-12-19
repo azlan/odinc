@@ -705,6 +705,39 @@ main :: proc() -> int {
 		0,
 	},
 	{
+		// By-value aggregate arguments at and above the selector's unrolled
+		// cap (256 bytes): the outgoing copy is one rep movsb above it, and
+		// the callee's writes to its parameter must not reach the caller.
+		"large_agg_call",
+		`package main
+A32 :: struct { v: [32]int }
+A33 :: struct { v: [33]int }
+sum32 :: #force_no_inline proc(a: A32) -> int {
+	s := 0
+	for x in a.v { s += x }
+	a.v[0] = 1000
+	return s
+}
+sum33 :: #force_no_inline proc(a: A33, k: int) -> int {
+	s := 0
+	for x in a.v { s += x }
+	a.v[0] = 1000
+	return s + k
+}
+main :: proc() -> int {
+	a: A32
+	for i in 0 ..< 32 { a.v[i] = i + 1 }
+	if sum32(a) != 528 { return 1 }
+	if a.v[0] != 1 { return 2 }
+	b: A33
+	for i in 0 ..< 33 { b.v[i] = i + 1 }
+	if sum33(b, 7) != 568 { return 3 }
+	if b.v[0] != 1 { return 4 }
+	return 0
+}`,
+		0,
+	},
+	{
 		"string_order",
 		`package main
 main :: proc() -> int {
@@ -2615,6 +2648,57 @@ main :: proc() -> int {
 		sum += x
 	}
 	if sum != 30 { return 1 }
+	return 42
+}`,
+	},
+	{
+		// By-value aggregate arguments around the selector's 256-byte
+		// unrolled cap: A32 is exactly at it, A33 and A64 cross it (one
+		// rep movsb to the outgoing area). The callee mutates its copy, so
+		// the caller's checks prove pass-by-value; the register argument
+		// between the copies proves the staging survives the rep scratch.
+		"large_agg_call",
+		`package main
+A32 :: struct { v: [32]int }
+A33 :: struct { v: [33]int }
+A64 :: struct { v: [64]int }
+sum32 :: #force_no_inline proc(a: A32) -> int {
+	s := 0
+	for x in a.v { s += x }
+	a.v[0] = 1000
+	return s
+}
+sum33 :: #force_no_inline proc(a: A33) -> int {
+	s := 0
+	for x in a.v { s += x }
+	a.v[0] = 1000
+	return s
+}
+sum64 :: #force_no_inline proc(a: A64, k: int) -> int {
+	s := 0
+	for x in a.v { s += x }
+	a.v[1] = 2000
+	return s + k
+}
+mix :: #force_no_inline proc(x: int, a: A33, y: int) -> int {
+	s := 0
+	for q in a.v { s += q }
+	return x * 1000 + s + y * 100000
+}
+main :: proc() -> int {
+	a: A32
+	for i in 0 ..< 32 { a.v[i] = i + 1 }
+	if sum32(a) != 528 { return 1 }
+	if a.v[0] != 1 { return 2 }
+	b: A33
+	for i in 0 ..< 33 { b.v[i] = i + 1 }
+	if sum33(b) != 561 { return 3 }
+	if b.v[0] != 1 { return 4 }
+	c: A64
+	for i in 0 ..< 64 { c.v[i] = i + 1 }
+	if sum64(c, 7) != 2087 { return 5 }
+	if c.v[1] != 2 { return 6 }
+	if mix(3, b, 5) != 503561 { return 7 }
 	return 42
 }`,
 	},
