@@ -9,7 +9,7 @@ the runtime gap. It does not change any defaults.
 | suite | odinc | oracle | ratio |
 | --- | --- | --- | --- |
 | core:crypto (official tests, merged) | 216-271 s | 33-39 s | 5.4x instructions (~5.5x wall); see Phase 0 below |
-| core:compress (official tests) | ~3.6x slower per test | 1048 s total (harness timeout) | ~3.6x |
+| core:compress (official tests, merged) | 5848.2 G (N=2) | 2885.3 G (N=2) | 2.03x instructions (~1.7x wall); see "Phase 0 results (compress)" |
 
 Both binaries run the same Odin source; the difference is generated-code
 quality. The oracle compiles with LLVM at Odin's default `-o:minimal`, which
@@ -456,6 +456,207 @@ halves the cost of every 16-byte aggregate copy around a vector operation.
 The bench repeats to +-0.00%; the suite is inside its random-input noise.
 Self-host fixed point byte-identical; full e2e 910 passed with only the
 load-flaky bst timing gate failing (282 ms under load).
+
+## Phase 0 results (compress, 2026-12-19)
+
+Measurement only - no compiler change came out of this round. Artifacts
+(merged sources, binaries, perf data, sym maps, matrix) live in
+`/var/tmp/phase0-compress`.
+
+### Setup and the like-for-like check
+
+- The official compress test directory (41 files, 284 tests) is merged into
+  one program with `tools/mk_official_test.py`, mirroring the test tree with
+  symlinks so `#load` paths resolve (the same strategy as
+  `tools/official_chunks.sh`). The merged `main` is generated with
+  `MERGE_TIME=1`, so one run yields both the instruction count and per-test
+  wall times; the timing wrapper costs a few microseconds per test and does
+  not move the instruction counts.
+- Oracle: `/home/server/code/Odin/odin` (dev-2026-12:210bf08f5). odinc: this
+  worktree at `0e0ba89`.
+- **Oracle build mode: the default, `-o:minimal`.** Neither the official
+  test harness nor `odin test` passes an `-o` flag, and
+  `src/build_settings.cpp` (2209-2216) sets `optimization_level = 0` when no
+  `-o` flag and no `-debug` is given. LLVM at level 0 still runs mem2reg,
+  SROA, always-inline, early-cse and simplifycfg, so the oracle baseline
+  already includes the passes that matter most here. odinc has a single
+  codegen mode; `-o:` flags do not select optimizations.
+- Instruction counts (`perf stat -e instructions:u`) decide. Wall time is
+  only indicative: the machine is shared (8 threads, load average ~9 during
+  these runs).
+- Profiles are `perf record -e instructions:u -c 10000000` (fixed period, no
+  lost samples, so total = samples x 10M), symbolized through
+  `ODINC_SYM_MAP` with the text base recovered by prologue consensus
+  (`0x400620`).
+
+### Measurements (full merged suite, 284 tests)
+
+| build | instructions | wall | N |
+| --- | ---: | ---: | ---: |
+| oracle `-o:minimal` (harness default) | 2890.8 / 2879.7 G (mean 2885.3) | 506.6 / 464.1 s | 2 |
+| odinc direct | 5924.9 / 5771.4 G (mean 5848.2) | 837 / 830 s | 2 |
+| odinc `-backend:ssa` | crashes after 8 tests | 0.6 s | 3 |
+
+The direct/oracle ratio is **2.03x instructions** on the N=2 means (2.05x /
+2.00x per run pair; wall 1.65x / 1.79x; the chunked harness measured 1.89x
+wall). The "~3.6x" in the agent notes is a stale wall figure from before the
+byte-copy and TLS fixes; the current gap is ~2x.
+
+The top-10 heaviest tests (58% of the suite's wall time) were also measured
+three times as a subset: direct 3012.3 / 2932.8 / 2931.8 G = **2958.9 G mean,
++-1.4%**.
+
+### Per-test split (12 heaviest tests, each built as an isolated program)
+
+G instructions, one run each (N=1); `exits` are oracle/direct/SSA. A `*`
+marks an SSA cell where the binary crashed or panicked - the count is the
+work done before the fault and is not comparable.
+
+| test | oracle | direct | SSA | exits |
+| --- | ---: | ---: | ---: | --- |
+| codec_truncated | 239.8 | 657.2 | 663.2 | ok/ok/ok |
+| codec_sinks_round_trip | 122.3 | 261.4 | 257.9 | ok/ok/ok |
+| codec_writer_bzip2_identity | 305.4 | 415.3 | 363.6 | ok/ok/ok |
+| codec_sinks_fuzz | 109.2 | 375.2 | 0.3* | ok/ok/panic |
+| lzma_writer_identity | 105.5 | 288.3 | 250.9 | ok/ok/ok |
+| deflate64_fuzz_crafted | 162.8 | 323.0 | 365.8 | ok/ok/ok |
+| test_xz_stream_errors | 103.3 | 279.5 | 250.6 | ok/ok/ok |
+| ppmd_writer_identity | 39.9 | 90.8 | 157.1* | ok/ok/segv |
+| codec_sinks_vectors | 109.7 | 181.1 | 182.4 | ok/ok/ok |
+| codec_writer_lz4_identity | 94.2 | 155.2 | 23.8* | ok/ok/panic |
+| deflate_output_limit | 107.1 | 168.1 | 0.03* | ok/ok/segv |
+| ppmd_stream_fuzz | 18.6 | 59.6 | 6.6* | ok/ok/segv |
+
+Weighted over the 12: direct/oracle = 2.01x, consistent with the suite. The
+spread of the per-test ratios (1.36x bzip2 identity .. 3.44x
+codec_sinks_fuzz) is the per-algorithm picture: bzip2 and lz4 are closest to
+the oracle, the ppmd/fuzz/truncation tests are farthest.
+
+### Where the instructions go (odinc direct)
+
+Top-20 self cost, 592,491 samples over the full suite (37 outside the emit
+map). `rbp-mem` is the share of the procedure's instructions with an
+rbp-relative memory operand (stack-slot spill/reload); static size is bytes
+in the direct vs the SSA build.
+
+| # | proc | share | G | static B dir -> SSA | rbp-mem | calls | SSA |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | `__pkg46$bzip2_decode_block` | 17.3% | 1023.5 | 12776 -> 12776 | 40% | 69 | fallback: `or_*` on a multi-return call |
+| 2 | `__pkg50$mf_skip` | 6.3% | 372.5 | 6001 -> 4823 | 28% | 3 | ssa |
+| 3 | `__pkg46$bzip2_generate_mtf_values` | 3.3% | 197.8 | 4892 -> 4081 | 26% | 66 | ssa |
+| 4 | `__pkg50$mf_get_matches` | 2.6% | 154.4 | 13116 -> 12781 | 32% | 4 | ssa |
+| 5 | `__pkg42$deflate_block_level$240` | 2.5% | 147.8 | 15271 -> 17167 | 28% | 33 | ssa |
+| 6 | `__pkg46$bzip2_fallback_sort` | 2.3% | 136.1 | 7305 -> 7305 | 34% | 55 | fallback: memory zero |
+| 7 | `__pkg42$deflate_block_level$335` | 2.2% | 127.7 | 15854 -> 18147 | 28% | 34 | ssa |
+| 8 | `__pkg48$lz4_gather$268` | 1.9% | 115.3 | 1571 -> 1578 | 34% | 4 | ssa |
+| 9 | `__pkg52$sha2_transf$file0$121` | 1.6% | 96.8 | 5025 -> 3004 | 21% | 12 | ssa |
+| 10 | `__pkg50$rc_literal$140` | 1.6% | 95.3 | 910 -> 919 | 31% | 0 | ssa |
+| 11 | `__pkg2$memset` | 1.6% | 95.0 | 238 -> 238 | 36% | 0 | fallback: unsupported kind |
+| 12 | `__pkg42$deflate_find_match$242` | 1.5% | 91.3 | 3703 -> 2850 | 24% | 9 | ssa |
+| 13 | `__pkg2$copy_slice_raw` | 1.5% | 91.2 | 345 -> 345 | 27% | 0 | fallback: unsupported kind |
+| 14 | `__pkg22$equal` | 1.5% | 86.6 | 215 -> 261 | 24% | 0 | ssa |
+| 15 | `__pkg57$i_decode_symbol` | 1.4% | 85.5 | 11799 -> 8590 | 37% | 25 | ssa |
+| 16 | `__pkg50$lit_encode` | 1.4% | 84.5 | 1041 -> 642 | 45% | 1 | ssa |
+| 17 | `__pkg46$bzip2_fallback_qsort3` | 1.4% | 81.4 | 7532 -> 7532 | 34% | 85 | fallback: memory zero |
+| 18 | `__pkg42$deflate_load_u64` | 1.2% | 74.0 | 48 -> 49 | 40% | 0 | ssa |
+| 19 | `__pkg41$refill_window` | 1.2% | 73.6 | 2076 -> 2076 | 33% | 2 | fallback: multi-return assignment |
+| 20 | `__pkg57$h_decode_symbol` | 1.2% | 71.2 | 10981 -> 7961 | 38% | 31 | ssa |
+
+By package family (prefix): bzip2 34.0%, lzma 21.7%, deflate 15.7%, ppmd
+7.1%, lz4 6.0%, runtime 5.7%, sha2 1.6%, bytes.equal 1.5%, compress context
+1.4%.
+
+### Attribution
+
+- **Spills (stack-slot traffic): 33.1% of all instructions** in the top-20
+  procedures are rbp-relative loads/stores (weighted by sample share; the
+  top-20 cover 62.7%). This is a lower bound on the spill cost - the
+  register moves around each stack slot access are extra. Worst:
+  `lit_encode` 45%, `bzip2_decode_block` 40%, `deflate_load_u64` 40%,
+  `h_decode_symbol` 38%, `i_decode_symbol` 37%.
+- **Missing inlining: 5.7%** of instructions are in tiny helpers that are
+  real calls: `memset` 1.6% (238 B), `copy_slice_raw` 1.5% (345 B),
+  `equal` 1.5% (215 B), `deflate_load_u64` 1.2% (48 B). `bzip2_decode_block`
+  alone makes 69 calls in 2700 instructions.
+- **Bounds checks: not a lever.** 12,282 static check sites; samples landing
+  exactly on a check's conditional jump are 0.048% (0.096% doubled for the
+  compare that precedes it; a lower bound - perf skid loses exact hits). The
+  crypto phase 0 measured the same way and found the same non-result.
+- **SSA reach: 58.3% of executed instructions at most** (procedures outside
+  the initial lowering-failure set), before the call-graph fixpoint demotes
+  more.
+
+Weighted by family on the top-10 subset (the same program built and profiled
+with both compilers; oracle and direct N=1 each, totals cross-checked against
+independent runs within 1%; direct total 2982.2 G vs oracle 1406.6 G = 2.12x
+there):
+
+| family | oracle G | direct G | ratio | gap G |
+| --- | ---: | ---: | ---: | ---: |
+| bzip2 | 682.3 | 1680.8 | 2.46 | 998.4 |
+| lzma | 187.4 | 437.3 | 2.33 | 250.0 |
+| lz4 | 120.4 | 197.5 | 1.64 | 77.1 |
+| ppmd | 31.4 | 74.3 | 2.37 | 42.9 |
+| deflate | 37.7 | 73.0 | 1.94 | 35.3 |
+| runtime | 121.7 | 187.1 | 1.54 | 65.4 |
+| other | 99.2 | 332.2 | 3.35 | 233.0 |
+| bounds-panic entry (symbol smear) | 124.6 | - | - | - |
+
+bzip2 alone is **~63% of the total instruction gap** (998 G of 1576 G), and no
+family is below 1.5x. The oracle's 8.9% `bounds_check_error*` entry is the
+same symbol-smear artifact the crypto phase 0 saw (nothing can call the panic
+that often and still pass); the "other" row is not a clean comparison
+(direct shows separate `equal`/`sha2`/`xxhash`/context procedures that the
+oracle inlines into callers).
+
+### SSA experiment
+
+Coverage (`-show-timings`): the full merged suite builds **989 procedures
+SSA-emitted, 1126 fell back to direct** (46.8%); the top-10 subset
+631/527. Static code: 11.78 MB direct vs 11.97 MB SSA (+1.6%). SSA shrinks
+the ppmd symbol codecs (`i_decode_symbol` 11.8 -> 8.6 KB,
+`h_decode_symbol` 11.0 -> 8.0 KB), the lzma match finder (`mf_skip`
+6.0 -> 4.8 KB) and others 1.2-1.4x, but grows many small procedures (some
+readers 4x).
+
+The SSA build **cannot run the suite**: it segfaults after 8 tests
+(`branch_init_bad_arch`) in `__pkg42$deflate_put_bits$227` (`movslq (%rax)`);
+the per-test matrix adds segfaults/panics on `codec_sinks_fuzz`,
+`ppmd_writer_identity`, `codec_writer_lz4_identity`, `deflate_output_limit`
+and `ppmd_stream_fuzz`.
+
+Of the 12 heaviest tests, 7 complete under SSA: **net -3.0%** instructions
+(wins: `codec_writer_bzip2_identity` -12.4%, `lzma_writer_identity` -13.0%,
+`test_xz_stream_errors` -10.3%, `codec_sinks_round_trip` -1.3%; losses:
+`deflate64_fuzz_crafted` +13.3%, `codec_truncated` +0.9%,
+`codec_sinks_vectors` +0.7%). A wash - and it cannot reach the hottest
+procedure.
+
+Main fallback reasons (attempted procedures): `Free` 145, `Make` 93,
+`Append` 75, `Unaligned_Store` 68, `or_*` on multi-return call 56,
+`New_Alloc` 29, multi-return assignment 27, set literal 23, multi-value init
+23, `Load_Data` 21. Weighted by executed instructions the largest single gap
+is **`or_*` on a multi-return call: 17.4%**, all of it in
+`bzip2_decode_block`.
+
+### Recommended next step
+
+The compress gap is ~2x, spread over bzip2 (34%), lzma (22%), deflate (16%),
+ppmd (7%) and lz4 (6%): there is no single helper to fix like crypto's
+add/mul. Ranked:
+
+1. **Fix the SSA miscompiles** that kill it on this suite
+   (`deflate_put_bits$227` segv, ppmd segv/panic, lz4 panic). They are
+   backend bugs, not compress ones (crypto has the same class:
+   `test_argon2id`), and until they are fixed SSA cannot be measured end to
+   end on either suite.
+2. **Extend SSA lowering to `or_*` on multi-return calls** - the largest
+   fallback by executed instructions (17.4%), all in `bzip2_decode_block`.
+   Then re-measure bzip2 (a third of the suite) under SSA.
+3. The general lever is spill traffic (33%): direct-emitter peepholes
+   (load-after-store folding, address modes) or wider SSA coverage with the
+   linear-scan allocator.
+4. Inline the tiny hot helpers (`deflate_load_u64` is 48 bytes yet 1.2%).
 
 ## Workstreams, ranked by expected payoff
 
