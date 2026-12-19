@@ -16161,9 +16161,34 @@ mark_static_init_targets :: proc(c: ^Checker, gi: int) {
 	}
 }
 
+// static_backing_name is the portable identity of a compiler-generated static
+// (or TLS) backing global: the owning procedure's flattened name plus the
+// local's name. The old "%d" (global index) form changed between programs, so
+// an emission record stored by one program could never name it in another.
+// The owner prefix keeps the "__pkgN$" marker, which the emission store
+// rewrites to the package path like any other symbol. Repeated local names in
+// one procedure (separate scopes) get an ordinal suffix.
+@(private)
+static_backing_name :: proc(c: ^Checker, local_name: string) -> string {
+	owner := "?"
+	if c.procedure != nil {
+		owner = c.procedure.name
+	}
+	ord := 0
+	for e in parent_statics_list {
+		if e.parent == owner && e.name == local_name {
+			ord += 1
+		}
+	}
+	if ord == 0 {
+		return fmt.aprintf("__odinc_static_%s$%s", owner, local_name)
+	}
+	return fmt.aprintf("__odinc_static_%s$%s$%d", owner, local_name, ord)
+}
+
 register_static_local :: proc(c: ^Checker, index: int, local_name: string, type: types.ID, pos: int, is_tls: bool = false) -> int {
 	gi := len(c.program.globals)
-	gname := fmt.aprintf("__odinc_static_%d_%s", gi, local_name)
+	gname := static_backing_name(c, local_name)
 	glob_index := len(c.program.globals)
 	append_fast(&c.program.globals, checked.Global{name = gname, type = type, pos = pos, zero_initialized = true, is_thread_local = is_tls})
 	register_global_index(c.program, gname, glob_index)
@@ -16228,8 +16253,15 @@ static_global_init_from_expr :: proc(c: ^Checker, gi: int, expr: ^ast.Expr, type
 		lit_inits_sg := make([dynamic]checked.Global_Init, 0, 4)
 		if const_eval_aggregate_into(c.const_env, expr, arr_sg, buf_sg, 0, &lit_inits_sg) {
 			backing_gi_sg := len(c.program.globals)
+			// The marker keeps the slice backing out of name resolution for
+			// nested procedures (no source identifier can contain it) while
+			// still giving repeated slice literals distinct portable names.
+			backing_name := static_backing_name(c, "\x01slice")
+			if c.procedure != nil {
+				append_fast(&parent_statics_list, Static_Entry{parent = c.procedure.name, name = "\x01slice", gi = backing_gi_sg, pos = -1})
+			}
 			append_fast(&c.program.globals, checked.Global{
-				name = fmt.aprintf("__odinc_static_slice_%d", backing_gi_sg),
+				name = backing_name,
 				type = arr_sg,
 				aggregate_bytes = buf_sg,
 				inits = lit_inits_sg,
