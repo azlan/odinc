@@ -71,17 +71,12 @@ lex_all :: proc(file: ^source.File, diags: ^diag.List) -> []Token
   the official parser does (comments are grouped/consumed; our AST has no
   comment fields yet), and `parse_file` collects `Token_FileTag` tokens from the
   stream and applies them after the package clause, like the reference parser.
-- The driver and package loader use lexer2 whenever parser2 is selected
-  (`-parser:parser2` / `ODINC_PARSER=parser2`); `-parser2-lexer:legacy`
-  (or `ODINC_PARSER2_LEXER=legacy`) switches back to the adapter.
-- parser2 is the default frontend (set at startup through
-  `driver.set_parser_choice(.Parser2)`, so the package loader sees it too);
-  `-parser:production` / `ODINC_PARSER=production` selects the production
-  parser, which still consumes `src/lexer`.
+- Since 2026-12-19 parser2 over lexer2 is the only frontend: the production
+  parser, the legacy token adapter and the `-parser:`/`-parser2-lexer:` flags
+  (`ODINC_PARSER`/`ODINC_PARSER2_LEXER`) were removed.
 
-Lowering (`parser2.lower_file`) still takes `[]lexer.Token` for literal values
-(integer/float payloads, imaginary flags), so the parser2 path currently lexes
-twice. Retiring that is the main remaining integration step.
+Lowering (`parser2.lower_file`) consumes parser2's own `File`; the old
+`[]lexer.Token` adapter and the double lexing it caused are gone.
 
 ## Validation
 

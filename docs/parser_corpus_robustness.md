@@ -1,8 +1,9 @@
 # Production parser: corpus robustness pass
 
-parser2 (`src/parser2`, a port of the official parser) is the default
-frontend; `-parser:production` (or `ODINC_PARSER=production`) selects the
-original production parser (`src/parser`). Running
+parser2 (`src/parser2`, a port of the official parser) is the only
+frontend since 2026-12-19: the production parser, `-parser:` and
+`ODINC_PARSER` were removed. The pass below was done on the production
+parser before that. Running
 `tools/parser2_diff.sh --full` over the official corpus (2539 files: the Odin
 checkout's `tests/` + `core/` plus this repo) used to show crashes and
 rejections of files the official compiler accepts. This pass fixed all of them

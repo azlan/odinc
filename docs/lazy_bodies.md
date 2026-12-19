@@ -103,12 +103,10 @@ lowering functions run on the same tokens with the same recorded state.
 
 Verified:
 
-- `./tests/run.sh` (production parser via `ODINC_PARSER=production`): unchanged behaviour (only
-  the pre-existing failures: the load-flaky `check_bst_under_150ms` timing
-  gate and the pre-existing `sema.test_check_variadic_errors` unit test).
-- `./tests/run.sh` with `ODINC_PARSER=parser2 ODINC_LAZY_BODIES=on`: all
-  unit tests and 514/515 e2e cases pass; the only failure is the same
-  load-flaky `check_bst_under_150ms` gate.
+- `./tests/run.sh` (`ODINC_LAZY_BODIES=on`; parser2 was selected with the
+  since-removed `ODINC_PARSER=parser2`): all unit tests and 514/515 e2e
+  cases passed; the only failure was the same load-flaky
+  `check_bst_under_150ms` gate.
 - `ODINC_DEBUG_DUMP_PROGRAM` comparisons with `ODINC_DEBUG_FULL_CHECK=1` (pruning off, so
   every body is materialized): byte-identical on files without generic/when
   heavy imports (e.g. a 100-procedure test file, a two-package program).
