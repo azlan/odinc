@@ -707,6 +707,23 @@ lower_bit_field_read :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return lower_bit_field_read_at(l, e, addr, storage)
 }
 
+// coerce_value_type returns `v` retyped to `type_id` when the IR value type
+// differs but the machine representation is the same (e.g. a cstring slot
+// receiving the same word from a rawptr conversion): a Bitcast instruction,
+// which the selector turns into a plain word move. Memory objects are left
+// alone (their value is an address the verifier matches structurally).
+@(private)
+coerce_value_type :: proc(l: ^Lowerer, v: Value_ID, type_id: types.ID) -> Value_ID {
+	if type_id == types.INVALID || l.fn.values[int(v)].type == type_id {
+		return v
+	}
+	cl := value_class(l.tt, type_id)
+	if cl != value_class(l.tt, l.fn.values[int(v)].type) || cl == .Mem {
+		return v
+	}
+	return convert(&l.b, .Bitcast, type_id, v)
+}
+
 // store_local_value writes `v` into local `index` (a blit for memory objects).
 @(private)
 store_local_value :: proc(l: ^Lowerer, index: int, v: Value_ID, ty: types.ID) {
@@ -717,7 +734,7 @@ store_local_value :: proc(l: ^Lowerer, index: int, v: Value_ID, ty: types.ID) {
 	if value_class(l.tt, ty) == .Mem {
 		blit(&l.b, addr, v, i64(types.size_of(l.tt, ty)))
 	} else {
-		store(&l.b, addr, v)
+		store(&l.b, addr, coerce_value_type(l, v, ty))
 	}
 }
 
@@ -762,7 +779,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			if l.failed {
 				return
 			}
-			store(&l.b, addr, v)
+			store(&l.b, addr, coerce_value_type(l, v, local_type))
 		}
 
 	case .Init_Locals:
@@ -865,7 +882,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 					}
 					blit(&l.b, addr, v, i64(types.size_of(l.tt, local_type)))
 				} else {
-					store(&l.b, addr, v)
+					store(&l.b, addr, coerce_value_type(l, v, local_type))
 				}
 			}
 		} else {
@@ -933,7 +950,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 			if l.failed {
 				return
 			}
-			store(&l.b, addr, v)
+			store(&l.b, addr, coerce_value_type(l, v, stmt.lhs.type))
 		} else {
 			old := load(&l.b, addr, stmt.lhs.type)
 			rhs := lower_expr(l, stmt.expr)
@@ -1064,7 +1081,7 @@ lower_stmt :: proc(l: ^Lowerer, stmt: ^checked.Stmt) {
 				}
 				blit(&l.b, addr, vals[i], i64(types.size_of(l.tt, stmt.lhs_list[i].type)))
 			} else {
-				store(&l.b, addr, vals[i])
+				store(&l.b, addr, coerce_value_type(l, vals[i], stmt.lhs_list[i].type))
 			}
 		}
 
@@ -2888,8 +2905,9 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			}
 			if field.bit_width > 0 {
 				// A bit field member: merge into the backing storage instead of
-				// overwriting the neighbouring fields.
-				storage := bit_field_storage_type(l, field.type)
+				// overwriting the neighbouring fields. The storage width is the
+				// bit_field container's, not the member's declared type.
+				storage := bit_field_storage_type(l, lit_ty)
 				bf_addr := field_ptr(&l.b, buf, field.offset, types.add_pointer(l.tt, storage))
 				bit_field_insert(l, bf_addr, storage, int(field.bit_offset), int(field.bit_width), v)
 				continue

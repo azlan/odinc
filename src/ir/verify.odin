@@ -567,7 +567,9 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 				verr(errs, "%s: source and result must be floats", ctx)
 			}
 		case .Ext, .Trunc:
-			if !types.is_integer(tt, src) || !types.is_integer(tt, inst.type) {
+			// A bool is a 0/1 byte: extending it to an integer is its zero
+			// extension (b8/b16/b32/b64 are integer-backed booleans).
+			if (!types.is_integer(tt, src) && types.kind_of(tt, src) != .Bool) || !types.is_integer(tt, inst.type) {
 				verr(errs, "%s: source and result must be integers", ctx)
 			}
 		}
@@ -616,7 +618,9 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		if !need_args(errs, ctx, len(args), 1) { return }
 	case .Cond_Br:
 		if !need_args(errs, ctx, len(args), 3) { return }
-		if types.kind_of(tt, arg_type(fn, args[0])) != .Bool {
+		// Integer-backed booleans (b8/b16/b32/b64) branch on nonzero, exactly
+		// like the direct emitter.
+		if types.kind_of(tt, arg_type(fn, args[0])) != .Bool && !is_boolean_type(tt, arg_type(fn, args[0])) {
 			verr(errs, "%s: condition %%%d must be bool, not %s", ctx, u32(args[0]), types.name_of(tt, arg_type(fn, args[0])))
 		}
 	case .Ret:
