@@ -2,7 +2,9 @@
 
 Status: M8.57 complete (indirect calls are SSA-emitted again, with one
 documented limitation that keeps the known-miscompiled sort-network shape on
-the direct emitter; the self-host chain is byte-identical again). Opt-in via
+the direct emitter; the self-host chain is byte-identical again). M8.58 did
+not reproduce the bug outside the sort network; the limitation remains.
+Opt-in via
 `-backend:ssa` (or
 `ODINC_BACKEND=ssa`);
 the direct emitter stays the default backend. The register allocator is
@@ -562,6 +564,29 @@ Evidence:
   bst timing gate at 247 ms under parallel test load); full e2e under
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
+
+### M8.58 evidence
+
+Attempt to fix the wrong-value staging bug so the stack-aggregate quarantine
+could be lifted. It was not fixed; the quarantine remains.
+
+- **Repro hunt failed.** With the quarantine removed, 50 generated variants
+  (aggregate argument 24..96 bytes, 0..16 live values across the call, with
+  and without a 2-word argument) all ran correctly, and a variant verified in
+  the MIR dump to spill the callee vreg itself also ran correctly.
+- **Real-crash evidence.** Breaking at the indirect call when the target is
+  null, the failing invocation of the sort network's comparator wrapper shows
+  the caller staged `rsi = nil`, and the callee vreg is in R8, fed by the
+  incoming RSI in the prologue. The ABI puts the first aggregate words in
+  RSI, so this is equally consistent with a legitimate zero aggregate word
+  and with a wrong parameter-to-vreg mapping; they could not be
+  distinguished.
+- **Why it is hard to finish:** the sort specialization indices shift with
+  every source change (the M8.56 culprit `hodgepodge_greater$795` is
+  `$805` after the next merge), so the binary artifacts and the MIR dumps no
+  longer line up between attempts. A stable, minimal repro is the
+  prerequisite for the next attempt.
+- A filtered prologue-move dump was used locally as the debugging aid.
 
 ### M8.57 evidence
 
