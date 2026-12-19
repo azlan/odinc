@@ -64,6 +64,42 @@ parse_main_file :: proc(file: ^src.File, diags: ^diag.List) -> (^ast.File, bool)
 	return lower_main_file(file, diags, p2file, lf)
 }
 
+// parse_main_baseline_file parses the main file alone and applies the
+// incremental rewrite: the same AST shape a daemon request hashes against.
+// Baseline body/skeleton hashes must come from this parse, never the
+// flattened program AST: package loading const-folds array lengths (and
+// similar) in the flattened AST, so flattened-based hashes disagree with
+// every later main-only comparison and spuriously re-check procedures
+// (duplicating their @static backing globals on every resume).
+@(private)
+parse_main_baseline_file :: proc(state: ^Incremental_State, src_path, text, abs_src: string, diags: ^diag.List) -> ^ast.File {
+	saved_lazy := lazy_bodies
+	lazy_bodies = false
+	defer lazy_bodies = saved_lazy
+	file_src: src.File
+	src.file_init(&file_src, src_path, text)
+	f, parsed := parse_main_file(&file_src, diags)
+	if !parsed || f == nil || len(diags.items) != 0 {
+		return nil
+	}
+	if !packages.rewrite_incremental_file(&state.rewriting, f, abs_src, text, diags) {
+		return nil
+	}
+	return f
+}
+
+// session_blocked_by_load reports whether the main file uses #load: loaded
+// bytes are baked into constants at check time but are invisible to the
+// body/skeleton hashes that gate edit replay, so a resumed session could
+// keep stale loaded content after the loaded file changes (the in-memory
+// daemon has the same blind spot). Skipping persist for such programs
+// falls back to a full check, which is always correct.
+@(private)
+
+session_blocked_by_load :: proc(text: string) -> bool {
+	return strings.contains(text, "#load")
+}
+
 @(private)
 lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.File, lazy: ^parser2.Lazy_File = nil) -> (^ast.File, bool) {
 	// The production parser registers this file's top-level names for
@@ -833,7 +869,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		// declarations of imported packages. When a candidate entry exists,
 		// interface pruning is off for this build (a stale entry then only
 		// costs the unpruned load, never correctness).
-		if backend == .Direct && session_persist_enabled() && session_persist_available(abs_src, cc.compiler_fp, test_mode) {
+		if backend == .Direct && session_persist_enabled() && !session_blocked_by_load(text) && session_persist_available(abs_src, cc.compiler_fp, test_mode) {
 			prune_on = false
 			// Resuming hashes main-file bodies and may re-check edited ones, so
 			// every body must be materialized - the same requirement the
@@ -1140,9 +1176,15 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	memo: Proc_Hash_Memo
 	memo_ready := false
 	defer session_persist_destroy(&session_entry)
-	if cache_on && inc_state != nil && backend == .Direct && !has_skips && session_persist_enabled() {
-		skel_now := hash_file_skeleton(ast_file, main_counts_before)
-		session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs)
+	if cache_on && inc_state != nil && backend == .Direct && !has_skips && session_persist_enabled() && !session_blocked_by_load(text) {
+		// The skeleton and all later body-hash comparisons use a main-only
+		// parse (see parse_main_baseline_file), for both the entry check
+		// here and the daemon baseline below.
+		new_ast := parse_main_baseline_file(inc_state, src_path, text, abs_src, &diags)
+		if new_ast != nil {
+			skel_now := hash_file_skeleton(new_ast, main_counts_before)
+			session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs)
+		}
 		if session_entry.valid {
 			t_sw0 := time.tick_now()
 			if session_persist_import(&session_entry, &inc_state.session, ast_file, &diags, &memo) {
@@ -1150,22 +1192,12 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 				// The session matches the stored source, not necessarily the
 				// current text: start the edit bookkeeping from the stored body
 				// hashes so exactly the edited procedures are re-checked.
-				incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+				// Baselines come from the main-only parse above, exactly like
+				// a daemon request (the session's own AST is the flattened
+				// program, which package loading const-folded differently).
+				incremental_finalize_baseline(inc_state, new_ast, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
 				copy(inc_state.body_hashes, session_entry.body_hashes)
-				// The edit bookkeeping works on a parse of the main file alone
-				// (the session's AST is the flattened program), exactly like a
-				// daemon request.
-				changed_warm: []int
-				edit_ok := false
-				{
-					file_src: src.File
-					src.file_init(&file_src, src_path, text)
-					new_ast, parsed := parse_main_file(&file_src, &diags)
-					if parsed && len(diags.items) == 0 && new_ast != nil &&
-					   packages.rewrite_incremental_file(&inc_state.rewriting, new_ast, abs_src, text, &diags) {
-						changed_warm, edit_ok = incremental_apply_body_edits(inc_state, new_ast, &diags)
-					}
-				}
+				changed_warm, edit_ok := incremental_apply_body_edits(inc_state, new_ast, &diags)
 				if edit_ok {
 					// The memo was seeded with the stored hashes: the procedures
 					// just re-checked no longer match it.
@@ -1269,7 +1301,14 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	// interface-backed procedures for the pruned packages, so it is not used
 	// as a baseline.
 	if cache_on && inc_state != nil && !has_skips && !session_warm {
-		incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+		// Baseline from a main-only parse (see parse_main_baseline_file);
+		// the flattened AST would disagree with every later daemon/resume
+		// comparison. Fall back to the flattened file if that parse fails.
+		if bf := parse_main_baseline_file(inc_state, src_path, text, abs_src, &diags); bf != nil {
+			incremental_finalize_baseline(inc_state, bf, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+		} else {
+			incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+		}
 	}
 
 	t_emit0 := time.tick_now()
@@ -1365,10 +1404,10 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 			fmt.eprintfln("timings: emit replay save %.1f ms", time.duration_milliseconds(time.tick_diff(t_ps0, time.tick_now())))
 		}
 	}
-	if cache_on && inc_state != nil && !has_skips && session_persist_enabled() {
+	if cache_on && inc_state != nil && !has_skips && session_persist_enabled() && !session_blocked_by_load(text) {
 		t_ss0 := time.tick_now()
 		memo_s := proc_hash_memo_init(&program)
-		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, skel_hash, test_mode, abs_src, &memo_s) {
+		if session_persist_save(&inc_state.session, ast_file, main_counts_before, inc_state.body_hashes, loaded.imports_fp, cc.compiler_fp, inc_state.skel_hash, test_mode, abs_src, &memo_s) {
 			session_persist_trim()
 		}
 		proc_hash_memo_destroy(&memo_s)
