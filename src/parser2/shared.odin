@@ -36,6 +36,9 @@ Helper :: struct {
 	nested_bit_sets: [dynamic]ast.Bit_Set_Decl,
 	nested_simd_types: [dynamic]ast.Simd_Decl,
 	nested_counter: int,
+	// Original -> hoisted name for nested procedure declarations, so a
+	// nested procedure group's members can name the hoisted procedures.
+	nested_proc_names: map[string]string,
 	has_caller_loc: bool,
 }
 
@@ -953,7 +956,7 @@ nested_mangled_name :: proc(orig: string, counter: int) -> string {
 	return string(buf)
 }
 
-mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs: int) {
+mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs, snap_groups: int) {
 	// Nothing to mangle (and no nested-proc aliases to hoist) when parsing the
 	// body introduced no nested declarations at all: skip the whole walk.
 	if len(p.nested_consts) == snap_consts &&
@@ -963,7 +966,8 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 	   len(p.nested_distincts) == snap_distincts &&
 	   len(p.nested_bit_sets) == snap_bit_sets &&
 	   len(p.nested_simd_types) == snap_simds &&
-	   len(p.nested_procs) == snap_procs {
+	   len(p.nested_procs) == snap_procs &&
+	   len(p.nested_groups) == snap_groups {
 		return
 	}
 	apply :: proc(p2: ^Helper, body: []^ast.Stmt, from_name, to_name: string) {
@@ -1105,6 +1109,7 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 		case 5: return p2.nested_distincts[idx].name
 		case 6: return p2.nested_bit_sets[idx].name
 		case 7: return p2.nested_simd_types[idx].name
+		case 8: return p2.nested_groups[idx].name
 		}
 		return ""
 	}
@@ -1117,6 +1122,7 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 		case 5: p2.nested_distincts[idx].name = name
 		case 6: p2.nested_bit_sets[idx].name = name
 		case 7: p2.nested_simd_types[idx].name = name
+		case 8: p2.nested_groups[idx].name = name
 		}
 	}
 	rewrite_decl_exprs :: proc(p2: ^Helper, kind: u8, idx: int, from_name, to_name: string) {
@@ -1147,10 +1153,15 @@ mangle_nested_decls :: proc(p: ^Helper, body: []^ast.Stmt, snap_consts, snap_str
 		mk := markers[mi]
 		orig := decl_name_of(p, mk.kind, mk.idx)
 		reuse_mangled := ""
-		for pe in processed {
-			if pe.scope_key == mk.scope_key && pe.orig == orig {
-				reuse_mangled = pe.mangled
-				break
+		// Procedure groups are always renamed: bodies from different
+		// procedures of one file share the file-level group table, so an
+		// unrenamed group would merge with every same-named group.
+		if mk.kind != 8 {
+			for pe in processed {
+				if pe.scope_key == mk.scope_key && pe.orig == orig {
+					reuse_mangled = pe.mangled
+					break
+				}
 			}
 		}
 		mangled := reuse_mangled

@@ -4367,6 +4367,26 @@ builtin_const_defs := [24]Builtin_Const_Def{
 	{"ODIN_DEBUG", "bool", 0},
 }
 
+@(private)
+// Convert a scalar constant (integer, float, enum, bool) to f64 for the
+// complex/quaternion constructors.
+const_scalar_to_f64 :: proc(tt: ^types.Table, v: Const_Value) -> (f64, bool) {
+	k := types.kind_of(tt, v.type)
+	if k == .Bool {
+		return 1.0 if v.bool_value else 0.0, true
+	}
+	if types.is_enum(tt, v.type) || types.is_integer_kind(k) {
+		if types.is_signed_integer(tt, v.type) {
+			return f64(i64(v.int_value)), true
+		}
+		return f64(v.int_value), true
+	}
+	if k == .F16 || k == .F32 || k == .F64 {
+		return v.float_value, true
+	}
+	return 0, false
+}
+
 const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: bool) -> (val: Const_Value, ok: bool) {
 	if e.is_run && e.kind != .Call {
 		diag.add(env.diags, e.pos, "'#run' expects a procedure call")
@@ -4465,6 +4485,49 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 	case .String_Literal:
 		return Const_Value{type = types.STRING, string_bytes = e.string_bytes}, true
 
+	case .Slice_Expr:
+		// Constant string slicing (`Cjk[1:3]`): string16 indices count UTF-16
+		// code units while the constant keeps UTF-8 bytes.
+		base_sl, base_sl_ok := const_eval_expr(env, e.left, false)
+		if !base_sl_ok {
+			return {}, false
+		}
+		base_k_sl := types.kind_of(env.tt, base_sl.type)
+		if base_k_sl != .String && base_k_sl != .CString {
+			return {}, false
+		}
+		lo_sl := 0
+		if e.low != nil {
+			lv_sl, lv_sl_ok := const_eval_expr(env, e.low, false)
+			if !lv_sl_ok || !types.is_integer(env.tt, lv_sl.type) {
+				return {}, false
+			}
+			lo_sl = int(lv_sl.int_value)
+		}
+		hi_sl := -1
+		if e.high != nil {
+			hv_sl, hv_sl_ok := const_eval_expr(env, e.high, false)
+			if !hv_sl_ok || !types.is_integer(env.tt, hv_sl.type) {
+				return {}, false
+			}
+			hi_sl = int(hv_sl.int_value)
+		}
+		bytes_sl := base_sl.string_bytes
+		is16_sl := types.info_of(env.tt, base_sl.type).string_encoding == 1
+		lo_b := lo_sl
+		hi_b := len(bytes_sl)
+		if hi_sl >= 0 {
+			hi_b = hi_sl
+		}
+		if is16_sl {
+			lo_b = utf16_unit_to_utf8_offset(bytes_sl, lo_sl)
+			hi_b = utf16_unit_to_utf8_offset(bytes_sl, hi_b)
+		}
+		if lo_b < 0 || hi_b < lo_b || hi_b > len(bytes_sl) {
+			return {}, false
+		}
+			return Const_Value{type = base_sl.type, string_bytes = bytes_sl[lo_b:hi_b]}, true
+
 	case .Nil_Literal:
 		diag.add(env.diags, e.pos, "'nil' is not a compile-time constant without a type")
 		return {}, false
@@ -4553,7 +4616,28 @@ const_eval_expr :: proc(env: ^Const_Env, e: ^ast.Expr, allow_i64_min_magnitude: 
 			return Const_Value{type = types.TYPEID, int_value = u64(tid_ce)}, true
 		}
 		if ov_decl := find_nested_override(env, e.name); ov_decl != nil && ov_decl.expr != nil && !(ov_decl.expr.kind == .Ident && ov_decl.expr.name == e.name) {
-			return const_eval_expr(env, ov_decl.expr, allow_i64_min_magnitude)
+			// The override decl carries its declared type, which the bare
+			// expression evaluation would not apply (`Latin : string16 : "héllo"`
+			// must not evaluate as a plain string).
+			saved_exp_ovc := env.expected_type
+			declared_ovc: types.ID = types.INVALID
+			if ov_decl.type_expr != nil {
+				scratch_ovc: diag.List
+				if tid_ovc, tid_ovc_ok := resolve_type_expr(env.tt, ov_decl.type_expr, &scratch_ovc, "type"); tid_ovc_ok && tid_ovc != types.INVALID {
+					env.expected_type = tid_ovc
+					declared_ovc = tid_ovc
+				}
+				diag.destroy(&scratch_ovc)
+			}
+			val_ovc, val_ovc_ok := const_eval_expr(env, ov_decl.expr, allow_i64_min_magnitude)
+			env.expected_type = saved_exp_ovc
+			if !val_ovc_ok {
+				return {}, false
+			}
+			if declared_ovc != types.INVALID && declared_ovc != val_ovc.type {
+				val_ovc = const_value_with_declared_type(env, ov_decl.expr, declared_ovc, val_ovc)
+			}
+			return val_ovc, true
 		}
 		if env.expected_type != types.INVALID && env.enums != nil {
 			exp_enum := env.expected_type
@@ -5539,6 +5623,13 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				if av_ln.type == types.STRING {
 					return Const_Value{type = types.INT, int_value = u64(len(av_ln.string_bytes))}, true
 				}
+				if types.kind_of(env.tt, av_ln.type) == .String {
+					// string16 lengths count UTF-16 code units.
+					if types.info_of(env.tt, av_ln.type).string_encoding == 1 {
+						return Const_Value{type = types.INT, int_value = u64(utf16_unit_count(av_ln.string_bytes))}, true
+					}
+					return Const_Value{type = types.INT, int_value = u64(len(av_ln.string_bytes))}, true
+				}
 			}
 		}
 		if ce_cb == "type_merge" && len(e.args) == 2 {
@@ -5750,6 +5841,85 @@ diag.add(env.diags, e.pos, "division by zero in constant expression")
 				value = f64(f32(value))
 			}
 			return Const_Value{type = target_type, float_value = value}, true
+		}
+		// `complex(real, imag)` and `quaternion(imag, jmag, kmag, real)` are
+		// builtin constructors (base/builtin declares them with a `---` body),
+		// so they have no procedure body the constant interpreter could run.
+		// Evaluate the component arguments and assemble the constant here.
+		if ce_cb == "complex" && len(e.args) == 2 {
+			real_v, real_ok := const_eval_expr(env, e.args[0], false)
+			imag_v, imag_ok := const_eval_expr(env, e.args[1], false)
+			if !real_ok || !imag_ok {
+				return {}, false
+			}
+			re_f, re_ok := const_scalar_to_f64(env.tt, real_v)
+			im_f, im_ok := const_scalar_to_f64(env.tt, imag_v)
+			if !re_ok || !im_ok {
+				diag.add(env.diags, e.pos, "'complex' requires numeric arguments")
+				return {}, false
+			}
+			target := types.COMPLEX128
+			if env.expected_type != types.INVALID {
+				ek := types.kind_of(env.tt, env.expected_type)
+				if ek == .Complex64 || ek == .Complex128 {
+					target = env.expected_type
+				}
+			}
+			return Const_Value{type = target, float_value = re_f, imag_value = im_f}, true
+		}
+		if ce_cb == "quaternion" && len(e.args) == 4 {
+			comp_names := [8]string{"w", "x", "y", "z", "real", "imag", "jmag", "kmag"}
+			comps: [4]f64
+			for an, ai in e.args {
+				idx_q := ai
+				if ai < len(e.arg_names) && e.arg_names[ai] != "" {
+					idx_q = -1
+					for cn, ci in comp_names {
+						if cn == e.arg_names[ai] {
+							idx_q = ci
+							break
+						}
+					}
+					if idx_q >= 4 {
+						idx_q -= 4
+					}
+				}
+				if idx_q < 0 || idx_q >= 4 {
+					return {}, false
+				}
+				av, av_ok := const_eval_expr(env, an, false)
+				if !av_ok {
+					return {}, false
+				}
+				af, af_ok := const_scalar_to_f64(env.tt, av)
+				if !af_ok {
+					diag.add(env.diags, e.pos, "'quaternion' requires numeric arguments")
+					return {}, false
+				}
+				comps[idx_q] = af
+			}
+			target := types.QUAT256
+			if env.expected_type != types.INVALID {
+				ek := types.kind_of(env.tt, env.expected_type)
+				if ek == .Quaternion64 || ek == .Quaternion128 || ek == .Quaternion256 {
+					target = env.expected_type
+				}
+			}
+			return Const_Value{type = target, float_value = comps[0], imag_value = comps[1], j_value = comps[2], k_value = comps[3]}, true
+		}
+		if (ce_cb == "real" || ce_cb == "imag" || ce_cb == "jmag" || ce_cb == "kmag") && len(e.args) == 1 {
+			av_cq, av_cq_ok := const_eval_expr(env, e.args[0], false)
+			if !av_cq_ok {
+				return {}, false
+			}
+			comp_cq: f64
+			switch ce_cb {
+			case "real": comp_cq = av_cq.float_value
+			case "imag": comp_cq = av_cq.imag_value
+			case "jmag": comp_cq = av_cq.j_value
+			case "kmag": comp_cq = av_cq.k_value
+			}
+			return Const_Value{type = types.F64, float_value = comp_cq}, true
 		}
 		if e.name == "typeid_of" {
 			if len(e.args) != 1 {
@@ -12302,6 +12472,53 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		out.type = left.type
 		return out
 	}
+	if name == "simd_pairwise_add" || name == "simd_pairwise_sub" {
+		if len(e.args) != 2 {
+			diag.add(c.diags, e.pos, "'%s' expects exactly 2 arguments, got %d", e.name, len(e.args))
+			c.ok = false
+			return nil
+		}
+		x := check_expr(c, e.args[0], false)
+		if x == nil {
+			c.ok = false
+			return nil
+		}
+		y := check_expr(c, e.args[1], false)
+		if y == nil {
+			c.ok = false
+			return nil
+		}
+		if types.kind_of(tt, x.type) != .Simd {
+			diag.add(c.diags, e.pos, "'%s' expects a SIMD vector argument, got %s", e.name, type_name(tt, x.type))
+			c.ok = false
+			return nil
+		}
+		if x.type != y.type && !coerce_expr(c, y, x.type) {
+			diag.add(c.diags, e.pos, "'%s' expects 2 arguments of the same type, got %s vs %s", e.name, type_name(tt, x.type), type_name(tt, y.type))
+			c.ok = false
+			return nil
+		}
+		lanes_pw := types.info_of(tt, x.type).array_len
+		if lanes_pw % 2 != 0 {
+			diag.add(c.diags, e.pos, "'%s' expects a SIMD vector with an even lane count, got %d", e.name, lanes_pw)
+			c.ok = false
+			return nil
+		}
+		elem_pw := types.elem_of(tt, x.type)
+		if !types.is_integer(tt, elem_pw) && !types.is_float(tt, elem_pw) {
+			diag.add(c.diags, e.pos, "'%s' expects a SIMD vector with an integer or floating point element, got %s", e.name, type_name(tt, x.type))
+			c.ok = false
+			return nil
+		}
+		out_pw := new_expr(c)
+		out_pw.kind = .Simd_Pairwise
+		out_pw.or_index = 0 if name == "simd_pairwise_add" else 1
+		out_pw.pos = e.pos
+		out_pw.left = x
+		out_pw.right = y
+		out_pw.type = x.type
+		return out_pw
+	}
 	if name == "simd_clamp" {
 		if len(e.args) != 3 {
 			diag.add(c.diags, e.pos, "'simd_clamp' expects exactly 3 arguments, got %d", len(e.args))
@@ -12578,6 +12795,34 @@ check_simd_intrinsic :: proc(c: ^Checker, e: ^ast.Expr) -> ^checked.Expr {
 		out_r.type = arg_r.type
 		out_r.or_index = 0 if name == "simd_trunc" else (1 if name == "simd_floor" else (2 if name == "simd_ceil" else 3))
 		return out_r
+	case "simd_approx_recip", "simd_approx_recip_sqrt":
+		if len(e.args) != 1 {
+			diag.add(c.diags, e.pos, "'%s' expects exactly 1 argument, got %d", e.name, len(e.args))
+			c.ok = false
+			return nil
+		}
+		arg_ar := check_expr(c, e.args[0], false)
+		if arg_ar == nil {
+			c.ok = false
+			return nil
+		}
+		if types.kind_of(tt, arg_ar.type) != .Simd {
+			diag.add(c.diags, e.pos, "'%s' expects a SIMD vector argument, got %s", e.name, type_name(tt, arg_ar.type))
+			c.ok = false
+			return nil
+		}
+		elem_ar := types.kind_of(tt, types.elem_of(tt, arg_ar.type))
+		if elem_ar != .F32 && elem_ar != .F64 {
+			diag.add(c.diags, e.pos, "'%s' expects a floating-point SIMD vector, got %s", e.name, type_name(tt, arg_ar.type))
+			c.ok = false
+			return nil
+		}
+		out_ar := new_expr(c)
+		out_ar.kind = .Simd_Approx_Recip if name == "simd_approx_recip" else .Simd_Approx_Recip_Sqrt
+		out_ar.pos = e.pos
+		out_ar.left = arg_ar
+		out_ar.type = arg_ar.type
+		return out_ar
 	case "simd_indices":
 		if len(e.args) != 1 {
 			diag.add(c.diags, e.pos, "'simd_indices' expects exactly 1 argument, got %d", len(e.args))
@@ -18236,8 +18481,62 @@ utf8_bytes_to_utf16le_bytes :: proc(bytes: []u8) -> []u8 {
 }
 
 @(private)
-utf16le_bytes_to_utf8_bytes :: proc(bytes: []u8) -> []u8 {
-	out := make([dynamic]u8, 0, len(bytes))
+// utf16_unit_count counts the UTF-16 code units of UTF-8 text.
+utf16_unit_count :: proc(bytes: []u8) -> int {
+	units := 0
+	i := 0
+	for i < len(bytes) {
+		b0 := bytes[i]
+		w := 1
+		if b0 >= 0xF0 {
+			w = 4
+		} else if b0 >= 0xE0 {
+			w = 3
+		} else if b0 >= 0xC0 {
+			w = 2
+		}
+		if i + w > len(bytes) {
+			w = 1
+		}
+		units += 2 if w == 4 else 1
+		i += w
+	}
+	return units
+}
+
+@(private)
+// utf16_unit_to_utf8_offset maps a UTF-16 code unit index into UTF-8 text to
+// the byte offset of the code point containing it (clamped to the text end).
+utf16_unit_to_utf8_offset :: proc(bytes: []u8, unit: int) -> int {
+	if unit <= 0 {
+		return 0
+	}
+	units := 0
+	i := 0
+	for i < len(bytes) {
+		if units >= unit {
+			return i
+		}
+		b0 := bytes[i]
+		w := 1
+		if b0 >= 0xF0 {
+			w = 4
+		} else if b0 >= 0xE0 {
+			w = 3
+		} else if b0 >= 0xC0 {
+			w = 2
+		}
+		if i + w > len(bytes) {
+			w = 1
+		}
+		units += 2 if w == 4 else 1
+		i += w
+	}
+	return len(bytes)
+}
+
+@(private)
+utf16le_bytes_to_utf8_bytes :: proc(bytes: []u8) -> []u8 {	out := make([dynamic]u8, 0, len(bytes))
 	defer delete(out)
 	i := 0
 	for i + 1 < len(bytes) {
@@ -20012,21 +20311,33 @@ checked_expr_from_const_value :: proc(c: ^Checker, pos: int, name: string, v: Co
 			out.args[ci_cv] = arg_cv
 		}
 	} else {
-		switch v.type {
-		case types.F16, types.F32, types.F64:
-			out.kind = .Float_Literal
-			out.float_value = v.float_value
-		case types.BOOL:
-			out.kind = .Bool_Literal
-			out.bool_value = v.bool_value
-		case types.CSTRING, types.STRING:
-			bytes := make([]u8, len(v.string_bytes))
-			copy(bytes, v.string_bytes)
+		k_cv2 := types.kind_of(&c.program.types, v.type)
+		if k_cv2 == .String || k_cv2 == .CString {
 			out.kind = .String_Literal
-			out.string_bytes = bytes
-		case:
-			diag.add(c.diags, pos, "constant '%s' has no value", name)
-			return nil
+			// Constant string bytes are UTF-8; a UTF-16 string type needs the
+			// literal in its own encoding (the emitter counts units, not bytes).
+			if types.info_of(&c.program.types, v.type).string_encoding == 1 {
+				out.string_bytes = utf8_bytes_to_utf16le_bytes(v.string_bytes)
+			} else {
+				out.string_bytes = v.string_bytes
+			}
+		} else {
+			switch v.type {
+			case types.F16, types.F32, types.F64:
+				out.kind = .Float_Literal
+				out.float_value = v.float_value
+			case types.BOOL:
+				out.kind = .Bool_Literal
+				out.bool_value = v.bool_value
+			case types.CSTRING, types.STRING:
+				bytes := make([]u8, len(v.string_bytes))
+				copy(bytes, v.string_bytes)
+				out.kind = .String_Literal
+				out.string_bytes = bytes
+			case:
+				diag.add(c.diags, pos, "constant '%s' has no value", name)
+				return nil
+			}
 		}
 	}
 	return out
@@ -22789,6 +23100,20 @@ diag.add(c.diags, e.pos, "logical operator requires 'bool' operands, got %s and 
 				left.type = right.type
 			} else if right.kind == .Set_Literal && types.kind_of(&c.program.types, left.type) == .Bit_Set {
 				right.type = left.type
+			}
+			// A scalar constant compared against a complex/quaternion is
+			// converted to the complex/quaternion type (W == 0).
+			{
+				lk_qe := types.kind_of(&c.program.types, left.type)
+				rk_qe := types.kind_of(&c.program.types, right.type)
+				is_cq :: proc(k: types.Kind) -> bool {
+					return k == .Quaternion64 || k == .Quaternion128 || k == .Quaternion256 || k == .Complex64 || k == .Complex128
+				}
+				if left.type != right.type && is_cq(lk_qe) && !is_cq(rk_qe) && (is_const_int_expr(right) || is_const_float_expr(c, right)) {
+					coerce_expr(c, right, left.type)
+				} else if left.type != right.type && is_cq(rk_qe) && !is_cq(lk_qe) && (is_const_int_expr(left) || is_const_float_expr(c, left)) {
+					coerce_expr(c, left, right.type)
+				}
 			}
 			if left.kind == .String_Literal && types.kind_of(&c.program.types, right.type) == .CString {
 				coerce_expr(c, left, right.type)
@@ -28072,11 +28397,15 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 			diag.add(c.diags, e.pos, "'%s' requires a compile-time constant argument", call_cb)
 			return nil
 		}
-		if callee_index < 0 && (call_cb == "c_va_start" || call_cb == "c_va_end" || call_cb == "c_va_copy" || call_cb == "c_va_arg") {
+		if call_cb == "c_va_start" || call_cb == "c_va_end" || call_cb == "c_va_copy" || call_cb == "c_va_arg" {
 			stub_name_va := "__builtin$c_va_start"
 			if call_cb == "c_va_end" { stub_name_va = "__builtin$c_va_end" }
 			if call_cb == "c_va_copy" { stub_name_va = "__builtin$c_va_copy" }
 			if call_cb == "c_va_arg" { stub_name_va = "__builtin$c_va_arg" }
+			// Package flattening may rewrite the call to the builtin stub's
+			// name; the stub is still the intrinsic, not a user procedure.
+			callee_is_stub_va := callee_index >= 0 && callee_index < len(c.program.procs) && c.program.procs[callee_index].name == stub_name_va
+			if callee_index < 0 || callee_is_stub_va {
 			stub_idx_va := ensure_stub_proc(c, stub_name_va)
 			if stub_idx_va < 0 {
 				diag.add(c.diags, e.pos, "'%s' expects a C variadic procedure context", call_cb)
@@ -28123,6 +28452,7 @@ diag.add(c.diags, e.pos, "undeclared procedure '%s'", e.name)
 				out_va.or_index = gp_va | (fp_va << 16)
 			}
 			return out_va
+		}
 		}
 		if callee_index < 0 && (call_cb == "overflow_add" || call_cb == "overflow_sub" || call_cb == "overflow_mul") {
 			if len(e.args) != 2 {
@@ -37301,7 +37631,22 @@ types.add_alias(&program.types, cd.name, tid)
 					continue
 				}
 				saved_gd := len(const_env.diags.items)
-				if gv, gv_ok := const_eval_expr(&const_env, gd.expr, false); gv_ok {
+				saved_exp_g := const_env.expected_type
+				declared_g: types.ID = types.INVALID
+				if gd.type_expr != nil {
+					scratch_g: diag.List
+					if tid_g, tid_g_ok := resolve_type_expr(&program.types, gd.type_expr, &scratch_g, "type"); tid_g_ok && tid_g != types.INVALID {
+						const_env.expected_type = tid_g
+						declared_g = tid_g
+					}
+					diag.destroy(&scratch_g)
+				}
+				gv, gv_ok := const_eval_expr(&const_env, gd.expr, false)
+				const_env.expected_type = saved_exp_g
+				if gv_ok {
+					if declared_g != types.INVALID && declared_g != gv.type {
+						gv = const_value_with_declared_type(&const_env, gd.expr, declared_g, gv)
+					}
 					resize(&const_env.diags.items, saved_gd)
 					const_env.global_consts[gd.name] = gv
 				} else {

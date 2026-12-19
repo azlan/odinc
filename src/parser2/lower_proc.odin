@@ -226,6 +226,7 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 	snap_bit_sets := len(l.helper.nested_bit_sets)
 	snap_simds := len(l.helper.nested_simd_types)
 	snap_procs := len(l.helper.nested_procs)
+	snap_groups := len(l.helper.nested_groups)
 
 	body := lower_block_stmts(l, n.b, false)
 
@@ -245,8 +246,9 @@ lower_proc_lit :: proc(l: ^Lower, n: ^Node, name: string, name_pos: int, is_decl
 	   len(l.helper.nested_distincts) != snap_distincts ||
 	   len(l.helper.nested_bit_sets) != snap_bit_sets ||
 	   len(l.helper.nested_simd_types) != snap_simds ||
-	   len(l.helper.nested_procs) != snap_procs {
-		mangle_nested_decls(&l.helper, body, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs)
+	   len(l.helper.nested_procs) != snap_procs ||
+	   len(l.helper.nested_groups) != snap_groups {
+		mangle_nested_decls(&l.helper, body, snap_consts, snap_structs, snap_enums, snap_unions, snap_distincts, snap_bit_sets, snap_simds, snap_procs, snap_groups)
 	}
 
 	resize(&l.helper.poly_scope, saved_scope)
@@ -609,6 +611,10 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		}
 		rewrite_stmts_self_refs(pd.body, name_node.text, mangled, param_shadow)
 		append(&l.helper.nested_procs, pd)
+		if l.helper.nested_proc_names == nil {
+			l.helper.nested_proc_names = make(map[string]string)
+		}
+		l.helper.nested_proc_names[name_node.text] = mangled
 
 		s := new_stmt_node(l)
 		s.kind = .Var_Decl
@@ -631,6 +637,10 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 		pd.name = mangled
 		pd.parent_proc_name = l.cur_proc_name
 		append(&l.helper.nested_procs, pd)
+		if l.helper.nested_proc_names == nil {
+			l.helper.nested_proc_names = make(map[string]string)
+		}
+		l.helper.nested_proc_names[name_node.text] = mangled
 
 		s := new_stmt_node(l)
 		s.kind = .Var_Decl
@@ -659,12 +669,18 @@ lower_nested_value_decl :: proc(l: ^Lower, n: ^Node) -> ^ast.Stmt {
 			}
 			mn := dotted_name(l, m)
 			if mn != "" {
+				// A member declared in this body was hoisted under a
+				// mangled name; the group must name the hoisted procedure.
+				if hoisted, ok := l.helper.nested_proc_names[mn]; ok {
+					mn = hoisted
+				}
 				append(&members, mn)
 			}
 		}
 		gd.members = members[:]
+		idx := len(l.helper.nested_groups)
 		append(&l.helper.nested_groups, gd)
-		return empty_marker(l, int(name_node.begin))
+		return marker(l, int(name_node.begin), 8, idx, 1)
 
 	case .Struct_Type:
 		sd := ast.Struct_Decl{

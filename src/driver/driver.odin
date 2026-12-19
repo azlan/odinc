@@ -110,6 +110,9 @@ lower_main_file :: proc(file: ^src.File, diags: ^diag.List, p2file: ^parser2.Fil
 	delete(vnames)
 	delete(imports)
 	result, ok := parser2.lower_file(p2file, file, diags, defined_names, 0, type_names, value_names, lazy)
+	if dump_path, dump_ok := os.lookup_env("ODINC_DEBUG_DUMP_AST", context.allocator); dump_ok && dump_path != "" && result != nil {
+		_ = os.write_entire_file(dump_path, transmute([]u8)parser2.dump_ast_file(result))
+	}
 	if lazy == nil {
 		parser2.destroy_file(p2file)
 		free(p2file)

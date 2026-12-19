@@ -3403,7 +3403,7 @@ emit_lvalue_addr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		lea_r64_m64(e, .RAX, .RBP, -i32(nil_temp))
 
 	case .Make, .New_Alloc, .Free, .Ternary, .Variadic_Pack, .Spread, .Caller_Location, .Min_Max, .Range_Expr, .Shuffle, .Mem_Copy, .Mem_Zero, .Mem_Move, .Mem_Compare, .Int_Literal, .Float_Literal, .Bool_Literal, .String_Literal, .Unary, .Binary, .Call, .Address_Of,
-	     .Slice_Expr, .Len, .To_CString, .Assert, .Panic, .Trap, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave, .Matrix_Transpose, .Matrix_Hadamard, .Matrix_Outer, .Fixed_Point:
+	     .Slice_Expr, .Len, .To_CString, .Assert, .Panic, .Trap, .Transmute, .Proc_Value, .Or_Return, .Or_Break, .Or_Continue, .Or_Else, .Type_Assert, .Type_Of, .Imaginary_Literal, .Component, .Append, .Pop, .Clear, .Cap, .Syscall, .Raw_Data, .Type_Info_Of, .Simd_Extract, .Simd_Replace, .Simd_Indices, .Simd_Select, .Simd_Swizzle, .Simd_Reduce, .Unaligned_Store, .Atomic, .Complex_Construct, .Overflow_Op, .Multi_Result, .Alloca, .Map_Info, .Map_Cell_Info, .Simd_Deinterleave, .Matrix_Transpose, .Matrix_Hadamard, .Matrix_Outer, .Fixed_Point, .Simd_Approx_Recip, .Simd_Approx_Recip_Sqrt, .Simd_Pairwise:
 		unreachable()
 	}
 }
@@ -7893,6 +7893,87 @@ emit_simd_round :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 		}
 	}
 	lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
+}
+
+@(private)
+// Approximate reciprocal (and reciprocal square root) of a SIMD vector. The
+// hardware approximations are what the reference emits; the exact 1/x and
+// 1/sqrt(x) per lane are within the documented tolerance and need no
+// target-specific instruction.
+emit_simd_approx_recip :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	elem := types.elem_of(tt, expr.type)
+	elem_kind := types.kind_of(tt, elem)
+	elem_size := types.size_of(tt, elem)
+	size := types.size_of(tt, expr.type)
+	do_sqrt := expr.kind == .Simd_Approx_Recip_Sqrt
+	emit_expr(p, expr.left)
+	out_off := alloc_temp(p, size)
+	lea_r64_m64(e, .RCX, .RBP, -i32(out_off))
+	emit_copy_bytes(e, size)
+	for k in 0 ..< size / elem_size {
+		off := k * elem_size
+		lea_r64_m64(e, .RAX, .RBP, -i32(out_off) + i32(off))
+		if elem_kind == .F64 {
+			movsd_xmm_m64(e, .XMM0, .RAX, 0)
+			if do_sqrt { sqrtsd_xmm_xmm(e, .XMM0, .XMM0) }
+			mov_r64_imm64(e, .RAX, transmute(u64)f64(1.0))
+			movq_xmm_r64(e, .XMM1, .RAX)
+			divsd_xmm_xmm(e, .XMM1, .XMM0)
+			movq_r64_xmm(e, .RAX, .XMM1)
+			mov_m64_r64(e, .RBP, -i32(out_off - off), .RAX)
+		} else {
+			movss_xmm_m32(e, .XMM0, .RAX, 0)
+			if do_sqrt { sqrtss_xmm_xmm(e, .XMM0, .XMM0) }
+			mov_r32_imm32(e, .RAX, transmute(u32)f32(1.0))
+			movd_xmm_r32(e, .XMM1, .RAX)
+			divss_xmm_xmm(e, .XMM1, .XMM0)
+			movd_r32_xmm(e, .RAX, .XMM1)
+			mov_m32_r64(e, .RBP, -i32(out_off - off), .RAX)
+		}
+	}
+	lea_r64_m64(e, .RAX, .RBP, -i32(out_off))
+}
+
+@(private)
+// Pairwise add/sub of two SIMD vectors: the concatenated lane sequence is
+// reduced in adjacent pairs (a0 op a1, a2 op a3, ..., b0 op b1, ...), the
+// same shuffle-then-op lowering the reference uses.
+emit_simd_pairwise :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
+	e := &p.m.e
+	tt := &p.m.program.types
+	elem := types.elem_of(tt, expr.type)
+	elem_kind := types.kind_of(tt, elem)
+	elem_size := types.size_of(tt, elem)
+	size := types.size_of(tt, expr.type)
+	lanes := types.info_of(tt, expr.type).array_len
+	half := lanes / 2
+	emit_expr(p, expr.left)
+	l_off := alloc_temp(p, size)
+	lea_r64_m64(e, .RCX, .RBP, -i32(l_off))
+	emit_copy_bytes(e, size)
+	emit_expr(p, expr.right)
+	r_off := alloc_temp(p, size)
+	lea_r64_m64(e, .RCX, .RBP, -i32(r_off))
+	emit_copy_bytes(e, size)
+	x_off := alloc_temp(p, size)
+	y_off := alloc_temp(p, size)
+	// 8-byte lane reads of 4-byte lanes may touch the bytes after a temp.
+	_ = alloc_temp(p, 16)
+	for i in 0 ..< lanes {
+		src_off := l_off if i < half else r_off
+		k := i if i < half else i - half
+		simd_lane_load(e, elem_kind, .RCX, .RBP, -i32(src_off) + i32(2*k*elem_size))
+		simd_lane_store(e, elem_size, .RBP, -i32(x_off) + i32(i*elem_size), .RCX)
+		simd_lane_load(e, elem_kind, .RCX, .RBP, -i32(src_off) + i32((2*k+1)*elem_size))
+		simd_lane_store(e, elem_size, .RBP, -i32(y_off) + i32(i*elem_size), .RCX)
+	}
+	lea_r64_m64(e, .R8, .RBP, -i32(x_off))
+	lea_r64_m64(e, .R9, .RBP, -i32(y_off))
+	lea_r64_m64(e, .R10, .RBP, -i32(x_off))
+	emit_simd_arith_mem(p, .Add if expr.or_index == 0 else .Sub, expr.type, .R8, .R9, .R10)
+	lea_r64_m64(e, .RAX, .RBP, -i32(x_off))
 }
 
 emit_simd_permute :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
@@ -14413,6 +14494,12 @@ emit_expr :: proc(p: ^Proc_Builder, expr: ^checked.Expr) {
 
 	case .Simd_Round:
 		emit_simd_round(p, expr)
+
+	case .Simd_Approx_Recip, .Simd_Approx_Recip_Sqrt:
+		emit_simd_approx_recip(p, expr)
+
+	case .Simd_Pairwise:
+		emit_simd_pairwise(p, expr)
 
 	case .Simd_Deinterleave:
 		{
