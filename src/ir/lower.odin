@@ -664,6 +664,12 @@ lower_bit_field_read_at :: proc(l: ^Lowerer, e: ^checked.Expr, addr: Value_ID, s
 	if width < 64 {
 		masked = binary(&l.b, .And, storage, shifted, const_int(&l.b, storage, mask))
 	}
+	if types.kind_of(l.tt, e.type) == .Bool {
+		// A bool member: the masked bits are 0/1 and a Trunc to bool is not a
+		// valid IR conversion (bool is not an integer kind) - the nonzero test
+		// is what the direct emitter's setne computes.
+		return icmp(&l.b, .Ne, types.BOOL, masked, const_int(&l.b, storage, 0))
+	}
 	if types.is_signed_integer(l.tt, e.type) && width < 64 {
 		// A signed field is sign-extended from its width, not its type's.
 		// The shl/sar pair runs on i64 so the shifted-out bits survive until
@@ -718,16 +724,22 @@ lower_bit_field_read :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 // coerce_value_type returns `v` retyped to `type_id` when the IR value type
 // differs but the machine representation is the same (e.g. a cstring slot
 // receiving the same word from a rawptr conversion): a Bitcast instruction,
-// which the selector turns into a plain word move. Memory objects are left
-// alone (their value is an address the verifier matches structurally).
+// which the selector turns into a plain word move. A width change is a real
+// conversion (Trunc/Ext), and memory objects are left alone (their value is an
+// address the verifier matches structurally).
 @(private)
 coerce_value_type :: proc(l: ^Lowerer, v: Value_ID, type_id: types.ID) -> Value_ID {
 	if type_id == types.INVALID || l.fn.values[int(v)].type == type_id {
 		return v
 	}
+	from := l.fn.values[int(v)].type
 	cl := value_class(l.tt, type_id)
-	if cl != value_class(l.tt, l.fn.values[int(v)].type) || cl == .Mem {
+	from_cl := value_class(l.tt, from)
+	if cl != from_cl || cl == .Mem {
 		return v
+	}
+	if types.size_of(l.tt, from) != types.size_of(l.tt, type_id) {
+		return convert_value(l, v, from, type_id)
 	}
 	return convert(&l.b, .Bitcast, type_id, v)
 }
@@ -2259,7 +2271,7 @@ lower_new :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	br(&l.b, done_bb)
 	switch_block(&l.b, done_bb)
 	l.terminated = false
-	return convert_value(l, data, types.RAWPTR, e.type)
+	return coerce_operand(l, data, e.type)
 }
 
 // lower_free lowers `free(ptr[, allocator])` for pointer-like arguments: the
@@ -2305,7 +2317,7 @@ lower_free :: proc(l: ^Lowerer, e: ^checked.Expr) {
 		if l.failed {
 			return
 		}
-		ptr_raw = convert_value(l, ptr, e.left.type, types.RAWPTR)
+		ptr_raw = coerce_operand(l, ptr, types.RAWPTR)
 		old_size = const_int(&l.b, types.INT, 0)
 	}
 	call_bb := create_block(&l.b)
@@ -2736,7 +2748,7 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		local_ty := l.pd.locals[e.local].type
 		v := load(&l.b, addr, local_ty)
 		if e.type != local_ty {
-			v = convert(&l.b, .Bitcast, e.type, v)
+			v = coerce_operand(l, v, e.type)
 		}
 		return v
 
@@ -3202,8 +3214,10 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			if l.failed {
 				return INVALID_VALUE
 			}
-			elem := types.elem_of(l.tt, e.left.type)
-			ptr := field_ptr(&l.b, base, 0, types.add_pointer(l.tt, elem))
+			// The data word is read as the result type itself ([^]T): a
+			// pointer to the element type would make the load's type differ
+			// from its pointee.
+			ptr := field_ptr(&l.b, base, 0, types.add_pointer(l.tt, e.type))
 			return load(&l.b, ptr, e.type)
 		}
 		return lower_expr(l, e.left)
@@ -3474,6 +3488,13 @@ lower_shuffle :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			if l.failed {
 				return INVALID_VALUE
 			}
+			// The operand may carry a distinct vector type; the pshufd form
+			// is a lane permutation of one 16-byte value, so retype it to the
+			// result's type first (a no-op move at machine level).
+			x = coerce_operand(l, x, e.type)
+			if l.failed {
+				return INVALID_VALUE
+			}
 			return vec_shuffle(&l.b, e.type, x, imm)
 		}
 	}
@@ -3558,7 +3579,10 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				}
 				blit(&l.b, dst, v, i64(types.size_of(l.tt, field.type)))
 			} else {
-				store(&l.b, dst, v)
+				store(&l.b, dst, coerce_operand(l, v, field.type))
+				if l.failed {
+					return INVALID_VALUE
+				}
 			}
 		}
 	} else {
@@ -3581,7 +3605,10 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				}
 				blit(&l.b, dst, v, i64(esize))
 			} else {
-				store(&l.b, dst, v)
+				store(&l.b, dst, coerce_operand(l, v, elem))
+				if l.failed {
+					return INVALID_VALUE
+				}
 			}
 		}
 	}
@@ -4169,6 +4196,37 @@ fn_operand_type :: proc(l: ^Lowerer, v: Value_ID) -> types.ID {
 	return l.fn.values[int(v)].type
 }
 
+// coerce_operand retypes `v` to `to` for an instruction whose operand slots
+// require one representation: a bitcast when the size and value class already
+// agree (pointer <-> rawptr, int <-> uint of the same width, i128 <-> u128),
+// the ordinary numeric conversion otherwise (a narrow result truncates, a
+// wider one extends). The frontend leaves such operands unconverted in a few
+// places (untyped constants, nil, contextually typed expressions); the direct
+// emitter never notices because it works on machine words. Memory objects are
+// left alone (their value is an address the verifier matches structurally).
+@(private)
+coerce_operand :: proc(l: ^Lowerer, v: Value_ID, to: types.ID) -> Value_ID {
+	if v == INVALID_VALUE || int(v) >= len(l.fn.values) {
+		return v
+	}
+	from := fn_operand_type(l, v)
+	if from == to || to == types.INVALID {
+		return v
+	}
+	to_cls := value_class(l.tt, to)
+	from_cls := value_class(l.tt, from)
+	if to_cls == .Mem || from_cls == .Mem {
+		return v
+	}
+	if to_cls == from_cls && types.size_of(l.tt, from) == types.size_of(l.tt, to) {
+		return convert(&l.b, .Bitcast, to, v)
+	}
+	if (to_cls != .Int && to_cls != .Float) || (from_cls != .Int && from_cls != .Float) {
+		return v
+	}
+	return convert_value(l, v, from, to)
+}
+
 // convert_value coerces a scalar value from one representation to another
 // (used for operands the frontend leaves with a different but compatible type,
 // such as shift counts).
@@ -4211,14 +4269,30 @@ convert_value :: proc(l: ^Lowerer, v: Value_ID, from, to: types.ID) -> Value_ID 
 }
 
 @(private)
-lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID) -> Value_ID {
+lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x_in: Value_ID) -> Value_ID {
+	x := x_in
+	if types.kind_of(l.tt, e.type) == .F16 {
+		// A half is a raw 16-bit word in this IR; its arithmetic and
+		// conversions are float operations the subset does not model (the
+		// selector rejects f16 arithmetic as well), so fall back.
+		lower_fail(l, "f16 unary operation")
+		return INVALID_VALUE
+	}
 	#partial switch e.unary_op {
 	case .Neg:
+		x = coerce_operand(l, x, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
 		if is_float_scalar(types.kind_of(l.tt, e.type)) {
 			return unary(&l.b, .FNeg, e.type, x)
 		}
 		return unary(&l.b, .Neg, e.type, x)
 	case .Not:
+		x = coerce_operand(l, x, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
 		if types.kind_of(l.tt, e.type) == .Bool {
 			one := const_int(&l.b, e.type, 1)
 			return binary(&l.b, .Xor, e.type, x, one)
@@ -4231,12 +4305,28 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID) -> Value_ID {
 		}
 		return unary(&l.b, .Not, e.type, x)
 	case .Complement:
+		x = coerce_operand(l, x, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
 		return unary(&l.b, .Not, e.type, x)
 	case .Count_Leading_Zeros:
+		x = coerce_operand(l, x, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
 		return unary(&l.b, .Clz, e.type, x)
 	case .Count_Trailing_Zeros:
+		x = coerce_operand(l, x, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
 		return unary(&l.b, .Ctz, e.type, x)
 	case .Abs:
+		x = coerce_operand(l, x, e.type)
+		if l.failed {
+			return INVALID_VALUE
+		}
 		k := types.kind_of(l.tt, e.type)
 		if k == .F32 || k == .F64 {
 			// Clear the sign bit: abs(-0.0) is +0.0 and NaN stays NaN.
@@ -4251,7 +4341,8 @@ lower_unary :: proc(l: ^Lowerer, e: ^checked.Expr, x: Value_ID) -> Value_ID {
 				return x
 			}
 			neg := unary(&l.b, .Neg, e.type, x)
-			neg_cond := icmp(&l.b, .Lt, types.BOOL, x, const_int(&l.b, e.type, 0))
+			// zero_value, not const_int: a 2-word type's zero is a pair.
+			neg_cond := icmp(&l.b, .Lt, types.BOOL, x, zero_value(l, e.type))
 			return select_value(&l.b, e.type, neg_cond, neg, x)
 		}
 		lower_failf(l, "unsupported abs of %s", types.name_of(l.tt, e.type))
@@ -4276,9 +4367,30 @@ cmp_pred :: proc(op: checked.Binary_Op, signed: bool) -> Cmp_Pred {
 }
 
 @(private)
-lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x, y: Value_ID) -> Value_ID {
+lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x_in, y_in: Value_ID) -> Value_ID {
+	x := x_in
+	y := y_in
 	k := types.kind_of(l.tt, operand_type)
+	if k == .F16 {
+		// See lower_unary: no half arithmetic in the IR subset.
+		lower_fail(l, "f16 arithmetic")
+		return INVALID_VALUE
+	}
 	signed := types.is_signed_integer(l.tt, operand_type)
+	is_cmp := op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge
+	if !is_cmp {
+		// The result type is the operand type for arithmetic: an untyped
+		// constant or a contextually retyped subexpression may arrive with a
+		// different (but convertible) one. A shift count is exempt: it is
+		// deliberately wider than the operand and is converted to u64 below.
+		x = coerce_operand(l, x, type_id)
+		if op != .Shl && op != .Shr {
+			y = coerce_operand(l, y, type_id)
+		}
+		if l.failed {
+			return INVALID_VALUE
+		}
+	}
 	if k == .Simd {
 		// A vector's lanes carry the signedness: simd.shr on signed lanes is an
 		// arithmetic shift (the direct emitter dispatches on the lane kind).
@@ -4303,6 +4415,18 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			return lower_bit_set_cmp(l, op, operand_type, x, y)
 		}
 	}
+	if k == .Complex128 && (op == .Add || op == .Sub) {
+		// A complex128 is a pair of f64 words (real, imag): add and subtract
+		// component-wise instead of treating it as one integer.
+		word := op == .Add ? Inst_Kind.FAdd : Inst_Kind.FSub
+		xr := pair_lo(&l.b, types.F64, x)
+		xi := pair_hi(&l.b, types.F64, x)
+		yr := pair_lo(&l.b, types.F64, y)
+		yi := pair_hi(&l.b, types.F64, y)
+		re := binary(&l.b, word, types.F64, xr, yr)
+		im := binary(&l.b, word, types.F64, xi, yi)
+		return make_pair(&l.b, operand_type, re, im)
+	}
 	if is_float_scalar(k) {
 		#partial switch op {
 		case .Add: return binary(&l.b, .FAdd, type_id, x, y)
@@ -4310,7 +4434,7 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 		case .Mul: return binary(&l.b, .FMul, type_id, x, y)
 		case .Quo: return binary(&l.b, .FDiv, type_id, x, y)
 		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
-			return fcmp(&l.b, cmp_pred(op, true), x, y)
+			return fcmp(&l.b, cmp_pred(op, true), coerce_operand(l, x, operand_type), coerce_operand(l, y, operand_type))
 		case:
 			lower_failf(l, "unsupported float binary operator: %s", op)
 			return INVALID_VALUE
@@ -4384,7 +4508,7 @@ lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: 
 			}
 			return lower_cstring_cmp(l, x, y, op)
 		}
-		return icmp(&l.b, cmp_pred(op, signed), type_id, x, y)
+		return icmp(&l.b, cmp_pred(op, signed), type_id, coerce_operand(l, x, operand_type), coerce_operand(l, y, operand_type))
 	case:
 		lower_failf(l, "unsupported binary operator: %s", op)
 		return INVALID_VALUE
@@ -4400,6 +4524,10 @@ lower_compound :: proc(l: ^Lowerer, op: checked.Assign_Op, type_id: types.ID, x,
 	signed := types.is_signed_integer(l.tt, type_id)
 	if types.kind_of(l.tt, type_id) == .Simd {
 		signed = simd_lane_signed(l.tt, type_id)
+	}
+	if types.kind_of(l.tt, type_id) == .F16 {
+		lower_fail(l, "f16 compound assignment")
+		return INVALID_VALUE
 	}
 	is_float := is_float_scalar(types.kind_of(l.tt, type_id))
 	if is_float {
@@ -5171,12 +5299,23 @@ lower_ternary :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if l.failed {
 		return INVALID_VALUE
 	}
+	// The arms keep their own expression types (an untyped rune constant
+	// merged into a byte-typed result, an int constant into a u64 one): the
+	// phi's type is the ternary's, so each arm is coerced in its own block.
+	then_v = coerce_operand(l, then_v, e.type)
+	if l.failed {
+		return INVALID_VALUE
+	}
 	then_end := l.b.current
 	br(&l.b, join_bb)
 
 	switch_block(&l.b, else_bb)
 	l.terminated = false
 	else_v := lower_expr(l, e.low)
+	if l.failed {
+		return INVALID_VALUE
+	}
+	else_v = coerce_operand(l, else_v, e.type)
 	if l.failed {
 		return INVALID_VALUE
 	}
@@ -5329,9 +5468,11 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	if len(ret_types) == 1 && proc_type_uses_sret(l.tt, ret_types[0]) {
 		// Sret call: the result arrives in a caller buffer passed as the
 		// hidden first argument; the buffer address is the result value.
+		// The buffer is a typed object (^ret_ty), not a raw byte block: the
+		// value is consumed as the aggregate itself (phi arms, returns,
+		// argument slots match it against ret_ty structurally).
 		ret_ty := ret_types[0]
-		size := types.size_of(l.tt, ret_ty)
-		buf := alloca_raw(&l.b, (size + 7) &~ 7, max(types.align_of(l.tt, ret_ty), 8))
+		buf := alloca_object(l, ret_ty)
 		call_multi(&l.b, callee_v, args, buf)
 		return buf
 	}
@@ -5347,6 +5488,20 @@ lower_call :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		ret_type = types.INVALID
 	}
 	return call(&l.b, callee_v, args, ret_type)
+}
+
+// alloca_object reserves a padded frame object of `type_id` and returns its
+// address typed ^type_id (rather than a raw ^u8 buffer): aggregate values are
+// addresses, and consumers match them against the aggregate type structurally.
+@(private)
+alloca_object :: proc(l: ^Lowerer, type_id: types.ID) -> Value_ID {
+	size := types.size_of(l.tt, type_id)
+	return append_inst(&l.b, Inst{
+		kind = .Alloca,
+		type = types.add_pointer(l.tt, type_id),
+		size = i64((size + 7) &~ 7),
+		align = max(i64(types.align_of(l.tt, type_id)), 8),
+	})
 }
 
 // lower_arg lowers one call argument, materializing the variadic list.
@@ -6152,7 +6307,15 @@ lower_type_switch_bind :: proc(l: ^Lowerer, c: ^checked.Switch_Case, t: Type_Tag
 		return
 	}
 	if c.bound_ref {
-		store(&l.b, addr, payload_ptr(l, t.payload, bt))
+		// The bound local is a reference: its type is already a pointer to
+		// the payload type (sema declares it ^bound_type), so the stored
+		// value is the payload address retyped to the local's type - not a
+		// pointer to it.
+		ref_ty := bt
+		if types.kind_of(l.tt, bt) == .Pointer {
+			ref_ty = types.elem_of(l.tt, bt)
+		}
+		store(&l.b, addr, payload_ptr(l, t.payload, ref_ty))
 		return
 	}
 	if c.is_default && !t.is_union {
@@ -6456,6 +6619,13 @@ lower_conversion :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		}
 		n := types.info_of(l.tt, src).array_len
 		return make_pair(&l.b, dst, x, const_int(&l.b, types.INT, u64(n)))
+	}
+	if types.kind_of(l.tt, src) == .F16 || types.kind_of(l.tt, dst) == .F16 {
+		// No half arithmetic in the IR subset (see lower_unary): converting a
+		// half's bit pattern as an integer is not the float value, so fall
+		// back instead of building a wrong instruction.
+		lower_fail(l, "f16 conversion")
+		return INVALID_VALUE
 	}
 	sc := value_class(l.tt, src)
 	dc := value_class(l.tt, dst)
