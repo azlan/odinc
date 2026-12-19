@@ -1513,7 +1513,8 @@ add_simd :: proc(t: ^Table, elem: ID, lanes: int) -> ID {
 		align = size,
 		elem = elem,
 		array_len = lanes,
-		name = "#simd",
+		name = fmt.aprintf("#simd[%d]%s", lanes, name_of(t, elem)),
+		owns_name = true,
 	})
 	id := ID(len(t.infos) - 1)
 	t.simd_ids[skey] = id
@@ -1553,7 +1554,8 @@ add_matrix :: proc(t: ^Table, elem: ID, rows: int, cols: int, row_major: bool) -
 		mat_rows = rows,
 		mat_cols = cols,
 		mat_row_major = row_major,
-		name = "matrix",
+		name = fmt.aprintf("matrix[%d, %d]%s", rows, cols, name_of(t, elem)),
+		owns_name = true,
 	})
 	id := ID(len(t.infos) - 1)
 	key_copy := make([]u8, len(key))

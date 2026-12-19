@@ -345,6 +345,20 @@ internal suite now proceeds past the signature stage. e2e regressions:
 `nested_sig_type_of_enclosing_local`, `nested_sig_type_of_proc_literal_arg`,
 `nested_sig_type_of_later_local`.
 
+### Round 29 (ABI conformance)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 70 | `S :: struct($T: typeid) { x: T }` with `S(#simd[2]f32)` and `S(#simd[4]f32)` (`test_abi_conformance`) | every SIMD type was named `#simd` (and every matrix `matrix`), and generic instantiation identity is name-based (`find_named_exact`), so the first SIMD/matrix instantiation of a generic type was reused for all other SIMD/matrix bounds | SIMD and matrix type names are unique and official-style: `#simd[2]f32`, `matrix[2, 2]f32` |
+| 71 | runtime `Type_Info` of a `bit_field` (`test_abi_conformance`) | the type-info emitter classified a bit_field as a plain struct, so the runtime saw field byte offsets instead of bit sizes and bit offsets | emit `Type_Info_Bit_Field` with its backing type and per-member bit sizes/offsets |
+| 72 | `PK :: struct #packed { a: u8, b: f64 }` passed and returned by value (`test_abi_conformance`) | SysV eightbyte classification marked only the eightbyte containing a field's start, so the second eightbyte of an f64 at offset 1 stayed NO_CLASS and its bytes were dropped in registers | mark every eightbyte a field spans |
+| 73 | `f :: proc(x: u8, a: any, y: f64, b: any, z: i32) -> (any, u8)` with the second `any` stack passed (`test_abi_conformance`) | the prologue's stack-parameter copy handled every 16-byte type except `any`, copying only its data word (the typeid was stale stack memory) | include `.Any` in the 16-byte stack copy |
+
+`test_abi_conformance` now builds and passes all 4 tests (was 608 compile
+errors); the merged internal suite's error count fell from 1100 to 492. e2e
+regressions: `generic_inst_simd_matrix_identity`, `bit_field_type_info`,
+`packed_struct_abi`, `stack_passed_any_param`.
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where

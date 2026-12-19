@@ -10651,6 +10651,67 @@ main :: proc() {
 	_ = n
 }'
 
+# Distinct SIMD and matrix types are distinct generic instantiation bounds:
+# their display names are part of the instantiation identity.
+build_and_run generic_inst_simd_matrix_identity 0 'package main
+S :: struct($T: typeid) { x: T }
+main :: proc() -> int {
+	a: S(#simd[2]f32)
+	b: S(#simd[4]f32)
+	if size_of(a) != 8 || size_of(b) != 16 { return 1 }
+	if typeid_of(type_of(a)) == typeid_of(type_of(b)) { return 2 }
+	ma: S(matrix[2, 2]f32)
+	mb: S(matrix[4, 4]f32)
+	if size_of(ma) != 16 || size_of(mb) != 64 { return 3 }
+	if typeid_of(type_of(ma)) == typeid_of(type_of(mb)) { return 4 }
+	return 0
+}'
+
+# A bit_field's runtime type info is Type_Info_Bit_Field with per-member bit
+# sizes and offsets, not a plain struct.
+build_and_run bit_field_type_info 0 'package main
+import "base:runtime"
+BF :: bit_field u32 { a: u8 | 3, b: u16 | 9, c: i32 | 20 }
+main :: proc() -> int {
+	ti := runtime.type_info_base(type_info_of(BF))
+	got := false
+	#partial switch v in ti.variant {
+	case ^runtime.Type_Info_Bit_Field:
+		got = true
+		if v.field_count != 3 { return 1 }
+		if v.bit_sizes[0] != 3 || v.bit_sizes[1] != 9 || v.bit_sizes[2] != 20 { return 2 }
+		if v.bit_offsets[0] != 0 || v.bit_offsets[1] != 3 || v.bit_offsets[2] != 12 { return 3 }
+	}
+	if !got { return 4 }
+	return 0
+}'
+
+# A field straddling an eightbyte boundary contributes its class to every
+# eightbyte it covers (#packed keeps f64 at offset 1).
+build_and_run packed_struct_abi 0 'package main
+PK :: struct #packed { a: u8, b: f64 }
+id :: #force_no_inline proc(x: PK) -> PK { return x }
+main :: proc() -> int {
+	p := PK{a = 7, b = 2.5}
+	q := id(p)
+	if q.a != 7 || q.b != 2.5 { return 1 }
+	return 0
+}'
+
+# A stack-passed `any` parameter copies both of its words.
+build_and_run stack_passed_any_param 0 'package main
+f :: #force_no_inline proc(x: u8, a: any, y: f64, b: any, z: i32) -> (any, u8) { return b, x }
+main :: proc() -> int {
+	av := 111
+	bv := 222
+	b: any = bv
+	r, x := f(1, av, 2.0, b, 3)
+	if x != 1 { return 1 }
+	if r.id != b.id || r.data != b.data { return 2 }
+	if (^int)(r.data)^ != 222 { return 3 }
+	return 0
+}'
+
 # A single value fills an array constant at every nesting level, and a union
 # variant is reached through the union.
 build_and_run const_aggregate_broadcast 42 'package main

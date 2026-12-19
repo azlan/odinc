@@ -1023,6 +1023,25 @@ mark_eightbyte_class :: proc(classes: ^[2]Eightbyte_Class, offset: int, cls: Eig
 	classes[word] = merge_eightbyte_class(classes[word], cls)
 }
 
+// mark_eightbyte_span marks every eightbyte a value of `size` bytes at
+// `offset` overlaps. A field that straddles an eightbyte boundary contributes
+// its class to both (e.g. the high byte of an f64 at offset 1 is SSE).
+@(private)
+mark_eightbyte_span :: proc(classes: ^[2]Eightbyte_Class, offset: int, size: int, cls: Eightbyte_Class) {
+	if size <= 0 {
+		mark_eightbyte_class(classes, offset, cls)
+		return
+	}
+	first := offset / 8
+	last := (offset + size - 1) / 8
+	for word in first ..= last {
+		if word < 0 || word >= len(classes) {
+			continue
+		}
+		classes[word] = merge_eightbyte_class(classes[word], cls)
+	}
+}
+
 @(private)
 classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^[2]Eightbyte_Class) {
 	k := types.kind_of(tt, id)
@@ -1054,7 +1073,7 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 				classify_type_into(tt, info.elem, base + i * elem_size, classes)
 			}
 		} else {
-			mark_eightbyte_class(classes, base, .Integer)
+			mark_eightbyte_span(classes, base, types.size_of(tt, id), .Integer)
 		}
 	case .Array, .Matrix:
 		info := types.info_of(tt, id)
@@ -1077,24 +1096,19 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 					classes[w] = merged
 				}
 			}
-			mark_eightbyte_class(classes, base + udata.tag_offset, .Integer)
+			mark_eightbyte_span(classes, base + udata.tag_offset, udata.tag_size, .Integer)
 		}
 	case .Quaternion64:
 		// Four f16 components (8 bytes): mark every component's eightbyte so a
 		// quaternion straddling an eightbyte boundary is classified fully.
-		for i in 0 ..< 4 {
-			mark_eightbyte_class(classes, base + i * 2, .SSE)
-		}
+		mark_eightbyte_span(classes, base, 8, .SSE)
 	case .Quaternion128, .Quaternion256:
-		mark_eightbyte_class(classes, base, .SSE)
-		mark_eightbyte_class(classes, base + 8, .SSE)
+		mark_eightbyte_span(classes, base, 16, .SSE)
 	case .Complex64:
 		// Two f32 components: they can sit in different eightbytes.
-		mark_eightbyte_class(classes, base, .SSE)
-		mark_eightbyte_class(classes, base + 4, .SSE)
+		mark_eightbyte_span(classes, base, 8, .SSE)
 	case .Complex128:
-		mark_eightbyte_class(classes, base, .SSE)
-		mark_eightbyte_class(classes, base + 8, .SSE)
+		mark_eightbyte_span(classes, base, 16, .SSE)
 	case .Simd:
 		{
 			sz := types.size_of(tt, id)
@@ -1113,15 +1127,13 @@ classify_type_into :: proc(tt: ^types.Table, id: types.ID, base: int, classes: ^
 			}
 		}
 	case .String, .Slice, .Any, .Soa_Pointer:
-		mark_eightbyte_class(classes, base, .Integer)
-		mark_eightbyte_class(classes, base + 8, .Integer)
+		mark_eightbyte_span(classes, base, types.size_of(tt, id), .Integer)
 	case .F32, .F64, .F16:
-		mark_eightbyte_class(classes, base, .SSE)
+		mark_eightbyte_span(classes, base, types.size_of(tt, id), .SSE)
 	case .Int, .U8, .I8, .I16, .I32, .I64, .U16, .U32, .U64, .Bool, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr, .Bit_Set, .Context, .Map:
-		mark_eightbyte_class(classes, base, .Integer)
+		mark_eightbyte_span(classes, base, types.size_of(tt, id), .Integer)
 	case .I128, .U128:
-		mark_eightbyte_class(classes, base, .Integer)
-		mark_eightbyte_class(classes, base + 8, .Integer)
+		mark_eightbyte_span(classes, base, 16, .Integer)
 	case .Invalid, .Void:
 	}
 }
@@ -18616,7 +18628,7 @@ emit_procedure :: proc(m: ^Module_Builder, offsets: []int, index: int, pd: ^chec
 		} else if pkind == .F64 {
 			movsd_xmm_m64(&m.e, .XMM0, .RBP, stack_disp)
 			movsd_m64_xmm(&m.e, .RBP, disp, .XMM0)
-		} else if pkind == .String || pkind == .Slice || pkind == .Soa_Pointer || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Soa || pkind == .Map || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .Matrix || pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16) {
+		} else if pkind == .String || pkind == .Slice || pkind == .Any || pkind == .Soa_Pointer || pkind == .Struct || pkind == .Array || pkind == .Union || pkind == .Complex64 || pkind == .Complex128 || pkind == .Simd || pkind == .Dynamic || pkind == .Soa || pkind == .Map || pkind == .Quaternion64 || pkind == .Quaternion128 || pkind == .Quaternion256 || pkind == .Matrix || pkind == .I128 || pkind == .U128 || (pkind == .Bit_Set && types.size_of(&m.program.types, ptype) == 16) {
 			emit_copy_rbp_to_rbp(&m.e, stack_disp, disp, loc.size)
 		} else {
 			if is_int_scalar_kind(pkind) {
@@ -18972,7 +18984,12 @@ ti_variant_struct :: proc(m: ^Module_Builder, tid: types.ID) -> types.ID {
 			suffix = "$Type_Info_Dynamic_Array"
 		}
 	case .Soa: suffix = "$Type_Info_Struct"
-	case .Struct: suffix = "$Type_Info_Struct"
+	case .Struct:
+		if types.struct_data(tt, tid).is_bit_field {
+			suffix = "$Type_Info_Bit_Field"
+		} else {
+			suffix = "$Type_Info_Struct"
+		}
 	case .Union: suffix = "$Type_Info_Union"
 	case .Map: suffix = "$Type_Info_Map"
 	case .Bit_Set: suffix = "$Type_Info_Bit_Set"
@@ -19387,6 +19404,42 @@ ti_alloc :: proc(m: ^Module_Builder, tid: types.ID, ti_struct: types.ID, force_b
 		put_field_u64(m, off, variant_id, "upper", u64(bsinfo_ti.bitset_upper))
 	case .Struct, .Soa:
 		data := types.struct_data(tt, tid)
+		if data.is_bit_field {
+			// `bit_field Backing { ... }`: the runtime describes the members
+			// by bit size and bit offset into the backing integer instead of
+			// byte offsets.
+			put_field_ptr(m, off, variant_id, "backing_type", ti_off_of(m, data.bit_backing, ti_struct))
+			bf_count := len(data.fields)
+			bf_types_off := ti_alloc_data(m, bf_count * 8, 8)
+			bf_names_off := ti_alloc_data(m, bf_count * 16, 8)
+			bf_sizes_off := ti_alloc_data(m, bf_count * 8, 8)
+			bf_offsets_off := ti_alloc_data(m, bf_count * 8, 8)
+			bf_tags_off := ti_alloc_data(m, bf_count * 16, 8)
+			for f, fi in data.fields {
+				ti_put_ptr(m, bf_types_off + fi * 8, ti_off_of(m, f.type, ti_struct))
+				str_off := len(m.data)
+				for i_fn in 0 ..< len(f.name) {
+					append(&m.data, f.name[i_fn])
+				}
+				ti_put_slice(m, bf_names_off + fi * 16, str_off, len(f.name))
+				ti_put_u64(m.data[:], bf_sizes_off + fi * 8, u64(f.bit_width))
+				ti_put_u64(m.data[:], bf_offsets_off + fi * 8, u64(f.bit_offset))
+				if len(f.tag) > 0 {
+					tag_off := len(m.data)
+					for i_ft in 0 ..< len(f.tag) {
+						append(&m.data, f.tag[i_ft])
+					}
+					ti_put_slice(m, bf_tags_off + fi * 16, tag_off, len(f.tag))
+				}
+			}
+			put_field_ptr(m, off, variant_id, "names", bf_names_off)
+			put_field_ptr(m, off, variant_id, "types", bf_types_off)
+			put_field_ptr(m, off, variant_id, "bit_sizes", bf_sizes_off)
+			put_field_ptr(m, off, variant_id, "bit_offsets", bf_offsets_off)
+			put_field_ptr(m, off, variant_id, "tags", bf_tags_off)
+			put_field_u32(m, off, variant_id, "field_count", u32(bf_count))
+			return off
+		}
 		count := len(data.fields)
 		types_off := ti_alloc_data(m, count * 8, 8)
 		names_off := ti_alloc_data(m, count * 16, 8)
@@ -19564,7 +19617,11 @@ mark_ti_closure :: proc(tt: ^types.Table, tid: types.ID, needed: ^map[types.ID]b
 			mark_ti_closure(tt, v, needed, visited)
 		}
 	case .Struct:
-		for f in types.struct_data(tt, tid).fields {
+		sdata_mt := types.struct_data(tt, tid)
+		if sdata_mt.is_bit_field && sdata_mt.bit_backing != types.INVALID {
+			mark_ti_closure(tt, sdata_mt.bit_backing, needed, visited)
+		}
+		for f in sdata_mt.fields {
 			mark_ti_closure(tt, f.type, needed, visited)
 		}
 	case .Procedure:
