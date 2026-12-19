@@ -10568,6 +10568,19 @@ main :: proc() -> int {
 	return 42
 }'
 
+# #location of an entity (and of the call site) is usable in globals and
+# expressions, and both agree.
+build_and_run location_global_and_expr 42 'package main
+first :: proc() -> int { return 1 }
+loc_first := #location(first)
+main :: proc() -> int {
+	if loc_first != #location(first) { return 1 }
+	here := #location()
+	if here.line <= loc_first.line { return 2 }
+	if here.file_path != loc_first.file_path { return 3 }
+	return 42
+}'
+
 # An array of matrices combines with a matrix (or another such array) element
 # by element, compound assignment included.
 build_and_run matrix_array_broadcast 42 'package main

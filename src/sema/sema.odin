@@ -7851,6 +7851,9 @@ infer_global_type :: proc(env: ^Const_Env, e: ^ast.Expr) -> (types.ID, bool) {
 	case .Nil_Literal:
 		return types.INVALID, false
 
+	case .Caller_Location:
+		return types.CALLER_LOCATION, true
+
 	case .Ident:
 		if env.program != nil {
 			if pi := find_proc(env.program, e.name); pi >= 0 {
@@ -7924,6 +7927,29 @@ const_eval_aggregate_into :: proc(env: ^Const_Env, e: ^ast.Expr, expected: types
 	saved_exp_ai := env.expected_type
 	env.expected_type = expected
 	defer env.expected_type = saved_exp_ai
+	if e.kind == .Caller_Location && expected == types.CALLER_LOCATION {
+		// Source_Code_Location{file_path, line, column, procedure}: the two
+		// strings become runtime init descriptors, the position is bytes.
+		file_b := ""
+		proc_b := ""
+		line_b := 0
+		col_b := 0
+		if e.call_loc != nil {
+			file_b = e.call_loc.file
+			proc_b = e.call_loc.proc_name
+			line_b = e.call_loc.line
+			col_b = e.call_loc.col
+		}
+		file_bytes := make([]u8, len(file_b))
+		copy(file_bytes, file_b)
+		append(inits, checked.Global_Init{kind = .String, offset = base, bytes = file_bytes, length = len(file_bytes)})
+		write_le_int(dst, base + 16, 4, u64(u32(line_b)))
+		write_le_int(dst, base + 20, 4, u64(u32(col_b)))
+		proc_bytes := make([]u8, len(proc_b))
+		copy(proc_bytes, proc_b)
+		append(inits, checked.Global_Init{kind = .String, offset = base + 24, bytes = proc_bytes, length = len(proc_bytes)})
+		return true
+	}
 	kind := types.kind_of(env.tt, expected)
 	if e.kind == .Nil_Literal {
 		#partial switch kind {

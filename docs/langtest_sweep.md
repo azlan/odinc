@@ -255,6 +255,16 @@ failure is a promoted bit_field member reached through `using`
 
 Both directories now pass (`test_issue_const_array_broadcast`, `test_issue_6302`).
 
+### Round 17 (#location in constant contexts)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 57 | `main_symbol := #location(main)` as a global (`test_issue_7564`) | `#location` already lowered to the `Caller_Location` checked node (expression contexts worked), but the constant/global paths had no case for it: `infer_global_type` could not type it and the aggregate constant initializer could not produce the two string fields | `infer_global_type` maps it to `Source_Code_Location`; the aggregate constant initializer writes `file_path`/`procedure` as runtime string init descriptors plus the line/column bytes |
+
+`#load_directory` is still unimplemented: it returns `[]File_Info`, whose
+per-file string and slice descriptors need the same runtime-init machinery for
+every directory entry.
+
 ### tests/issues
 
 17 DIFF entries in the first sweep: runtime crashes or failing tests where
