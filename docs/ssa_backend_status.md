@@ -702,6 +702,43 @@ Evidence:
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
 
+### M8.66 evidence
+
+**Fallback-set reduction, round 3.**
+
+- `x &&= y` / `x ||= y` on bools lower as the direct emitter's test plus
+  conditional store: the right side only runs when the old value does not
+  already decide the result.
+- `byte_swap` is a new `Byte_Swap` IR op: MIR `Bswap` reverses the word's
+  bytes within the operand width (`bswap` plus a shift for sub-64-bit widths,
+  then normalize); a 2-word value swaps each word and exchanges them; the
+  interpreter evaluates it too.
+- `or_*` error checks handle aggregate errors (dynamic arrays, maps, structs)
+  by testing the header words - the direct emitter's OR test, bounded by the
+  object's size.
+- A trailing optional error result may be dropped in a multi-target
+  declaration/assignment of an `#optional_ok` callee.
+- `lower_addr` materializes a temporary for a non-lvalue base (a call
+  result), and a never-returning (`-> !`) procedure's fall-off is
+  unreachable instead of a lowering failure.
+- Failure diagnostics now name the offending type, op or slot (load, store,
+  arithmetic, unary, set literal, aggregate literal, multi-return, or_return).
+
+Not kept: addressing a struct/array literal directly (`&Int{}`). It flips
+several `core:math/big` procedures to SSA, and the resulting program
+miscomputes a 521-bit primality test under the linear-scan allocator (the
+reference all-spilled allocator is correct and both verifiers stay clean).
+That is a latent allocator defect exposed by more SSA coverage; the literal
+case stays unsupported until it is found and fixed.
+
+Coverage (`ODINC_DEBUG_SSA`, `ODINC_NO_CACHE=1`): bst 286 -> 291 emitted of
+1147. Self-host odinc: 4003 -> 4015 emitted (5465 -> 5468 procedures). The
+removed groups (self-host plan-phase counts): `byte_swap` 2 -> 0, `LOr`
+compound 3 -> 0, aggregate-error checks 5 -> 0, optional-result drops
+3 -> 0, `unsupported lvalue: Call` 9 -> 0.
+
+New corpus cases: `byte_swap` (interpreter), `pair_byte_swap`, `lor_compound`.
+
 ### M8.65 evidence
 
 **Fallback-set reduction, round 2.** Continued the M8.64 sweep:
