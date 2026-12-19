@@ -7793,7 +7793,7 @@ rec :: proc(n: int) -> (int, int) {
 count_digits :: #force_inline proc(s: string) -> (int, bool) {
 	n := 0
 	for ch in s {
-		if ch < '0' || ch > '9' { return n, false }
+		if ch < 48 || ch > 57 { return n, false } // not a digit
 		n += 1
 	}
 	return n, true
