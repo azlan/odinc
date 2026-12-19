@@ -749,6 +749,41 @@ Evidence:
   `ODINC_BACKEND=ssa`: 672 passed, 3 failed - only the incremental-daemon
   tests, which are intentionally bypassed under SSA.
 
+### M8.67 evidence
+
+**A dropped `adc` in the ALU encoder's fold path.** Root cause of the M8.66
+latent miscompile (the 521-bit primality test wrong under linear scan once
+`&Int{}` literals became addressable):
+
+- The ALU encoder folds a spilled operand into the instruction's memory form.
+  The trigger for the *first* operand (`inst.a.kind == .Frame`, swapped into
+  the commutative memory form) did not exclude `Adc`/`Sbb`, but the fold
+  switch has no memory form for them: the instruction was silently dropped,
+  keeping only the load of the second operand. The high word of a 2-word add
+  (`adc hi, carry_hi, product_hi`) therefore lost its addition (and carry).
+- Only the linear scan turns spilled operands into `Frame` ones; the
+  all-spilled reference leaves them as `VReg` and reads them through the
+  encoder's slot lookup - which is why the reference allocator was correct.
+- Isolated repro: with only `internal_int_mul_digit` SSA-emitted
+  (`ODINC_DEBUG_SSA_ONLY`), the primality driver loops forever on corrupted
+  big-int state; `-ssa-regalloc:spill` returns 42. Instrumenting the
+  procedure showed the 128-bit product's high word one below the true value
+  with every limb intermediate correct: the low-word add carried (carry-out
+  1) and the `adc` never added it.
+- Fix: `alu_fold_plan`, a pure helper that encodes the rule "only ops with a
+  memory form fold" (`Add/Sub/And/Or/Xor/IMul`); `Adc`/`Sbb` keep both
+  operands in registers. Regression:
+  `test_alu_fold_plan_never_folds_adc_sbb` in
+  `src/backend/x64/ssa_encode_test.odin`.
+- With the fix, `&Int{}` addressing is enabled again: the big.Int primality
+  driver returns 42 under linear scan, and the corpus gains `literal_lvalue`.
+
+Coverage (`ODINC_DEBUG_SSA`, `ODINC_NO_CACHE=1`): bst 291 emitted of 1147
+(unchanged - the literal case does not occur there) and self-host odinc 4015
+of 5469. The fix changes generated code, not coverage: the gain is that the
+big.Int procedures now emit correctly, and `when_branch_array_len_first_local`
+(the 521-bit primality e2e case) passes under `ODINC_BACKEND=ssa` again.
+
 ### M8.66 evidence
 
 **Fallback-set reduction, round 3.**
@@ -771,12 +806,12 @@ Evidence:
 - Failure diagnostics now name the offending type, op or slot (load, store,
   arithmetic, unary, set literal, aggregate literal, multi-return, or_return).
 
-Not kept: addressing a struct/array literal directly (`&Int{}`). It flips
-several `core:math/big` procedures to SSA, and the resulting program
-miscomputes a 521-bit primality test under the linear-scan allocator (the
-reference all-spilled allocator is correct and both verifiers stay clean).
-That is a latent allocator defect exposed by more SSA coverage; the literal
-case stays unsupported until it is found and fixed.
+Not kept in this round: addressing a struct/array literal directly
+(`&Int{}`). It flips several `core:math/big` procedures to SSA, and the
+resulting program miscomputed a 521-bit primality test under the linear-scan
+allocator (the all-spilled reference was correct and both verifiers stayed
+clean) - a latent allocator defect exposed by more SSA coverage, root-caused
+and fixed in M8.67.
 
 Coverage (`ODINC_DEBUG_SSA`, `ODINC_NO_CACHE=1`): bst 286 -> 291 emitted of
 1147. Self-host odinc: 4003 -> 4015 emitted (5465 -> 5468 procedures). The
