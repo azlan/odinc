@@ -5,6 +5,7 @@ import "core:os"
 import "base:runtime"
 import "core:time"
 import "core:slice"
+import "core:strings"
 import "../arena"
 import "../ast"
 import "../diag"
@@ -523,11 +524,11 @@ hash_proc_body :: proc(f: ^ast.File, index: int) -> packages.Fingerprint {
 // Loaded bytes are baked into constants at check time. Hashing them into
 // the skeleton (whole file) and body hashes (per procedure) makes data-file
 // edits invalidate exactly like declaration edits, while unrelated edits
-// keep the hashes stable so replay/resume still applies. Loads whose path
-// is not a plain string literal (or #load_directory) cannot be hashed this
-// way; load_gate_blocked reports them (plus any load in an imported file,
-// whose data files are not covered by the main-file fingerprints) so
-// callers fall back to a full check.
+// keep the hashes stable so replay/resume still applies. #load_directory
+// targets expand to their regular files (sorted by name). Expression paths
+// are resolved statically where possible (literals, #file/#directory
+// lowers, concatenation, const identifiers); anything still unresolvable
+// is reported by load_gate_blocked so callers fall back to a full check.
 
 Load_Entry :: struct {
 	path:  string,
@@ -535,8 +536,15 @@ Load_Entry :: struct {
 	meta:  File_Meta,
 }
 
+Load_Dir_Entry :: struct {
+	path:  string,
+	names: []string,
+	meta:  File_Meta,
+}
+
 file_loads_cache_file: ^ast.File
 file_loads_cache: []Load_Entry
+file_loads_cache_dirs: []Load_Dir_Entry
 file_loads_cache_unres: bool
 
 load_sink :: struct {
@@ -545,98 +553,142 @@ load_sink :: struct {
 	unres: bool,
 }
 
-collect_load_expr :: proc(e: ^ast.Expr, sink: ^load_sink) {
+// resolve_load_path statically evaluates a #load path argument: string
+// literals (the parser already absolutizes relative literals and lowers
+// #file/#directory to literals), concatenation thereof, and identifiers
+// naming constant declarations in the same file.
+resolve_load_path :: proc(e: ^ast.Expr, f: ^ast.File, depth: int) -> (string, bool) {
+	if e == nil || depth > 16 {
+		return "", false
+	}
+	#partial switch e.kind {
+	case .String_Literal:
+		return string(e.string_bytes), true
+	case .Binary:
+		if e.binary_op == .Add {
+			l, ok_l := resolve_load_path(e.left, f, depth + 1)
+			if !ok_l {
+				return "", false
+			}
+			r, ok_r := resolve_load_path(e.right, f, depth + 1)
+			if !ok_r {
+				return "", false
+			}
+			res, cerr := strings.concatenate([]string{l, r}, context.temp_allocator)
+			if cerr != nil {
+				return "", false
+			}
+			return res, true
+		}
+	case .Ident:
+		if f != nil {
+			for c in f.consts {
+				if c.name == e.name {
+					return resolve_load_path(c.expr, f, depth + 1)
+				}
+			}
+			for g in f.globals {
+				if g.name == e.name && g.expr != nil {
+					return resolve_load_path(g.expr, f, depth + 1)
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+collect_load_expr :: proc(e: ^ast.Expr, f: ^ast.File, sink: ^load_sink) {
 	if e == nil {
 		return
 	}
 	if e.kind == .Load {
-		if len(e.args) == 1 && e.args[0] != nil && e.args[0].kind == .String_Literal {
+		path, path_ok := resolve_load_path(e.args[0] if len(e.args) == 1 else nil, f, 0)
+		if path_ok {
 			if e.load_dir {
-				append(&sink.dirs, string(e.args[0].string_bytes))
+				append(&sink.dirs, path)
 			} else {
-				append(&sink.paths, string(e.args[0].string_bytes))
+				append(&sink.paths, path)
 			}
-		}
-		if e.load_dir || len(e.args) != 1 || e.args[0] == nil || e.args[0].kind != .String_Literal {
+		} else {
 			sink.unres = true
 		}
 	}
-	collect_load_expr(e.left, sink)
-	collect_load_expr(e.right, sink)
-	collect_load_expr(e.low, sink)
-	collect_load_expr(e.high, sink)
-	collect_load_texpr(e.type_expr, sink)
+	collect_load_expr(e.left, f, sink)
+	collect_load_expr(e.right, f, sink)
+	collect_load_expr(e.low, f, sink)
+	collect_load_expr(e.high, f, sink)
+	collect_load_texpr(e.type_expr, f, sink)
 	for a in e.args {
-		collect_load_expr(a, sink)
+		collect_load_expr(a, f, sink)
 	}
 	for a in e.key_exprs {
-		collect_load_expr(a, sink)
+		collect_load_expr(a, f, sink)
 	}
 }
 
-collect_load_texpr :: proc(te: ^ast.Type_Expr, sink: ^load_sink) {
+collect_load_texpr :: proc(te: ^ast.Type_Expr, f: ^ast.File, sink: ^load_sink) {
 	if te == nil {
 		return
 	}
-	collect_load_expr(te.array_len_expr, sink)
-	collect_load_expr(te.const_expr, sink)
-	collect_load_expr(te.bitset_lower_expr, sink)
-	collect_load_expr(te.bitset_upper_expr, sink)
-	collect_load_expr(te.mat_cols_expr, sink)
-	collect_load_texpr(te.elem, sink)
-	collect_load_texpr(te.key_elem, sink)
-	collect_load_texpr(te.array_index_type, sink)
-	collect_load_texpr(te.bitset_underlying_te, sink)
+	collect_load_expr(te.array_len_expr, f, sink)
+	collect_load_expr(te.const_expr, f, sink)
+	collect_load_expr(te.bitset_lower_expr, f, sink)
+	collect_load_expr(te.bitset_upper_expr, f, sink)
+	collect_load_expr(te.mat_cols_expr, f, sink)
+	collect_load_texpr(te.elem, f, sink)
+	collect_load_texpr(te.key_elem, f, sink)
+	collect_load_texpr(te.array_index_type, f, sink)
+	collect_load_texpr(te.bitset_underlying_te, f, sink)
 }
 
-collect_load_stmt :: proc(st: ^ast.Stmt, sink: ^load_sink) {
+collect_load_stmt :: proc(st: ^ast.Stmt, f: ^ast.File, sink: ^load_sink) {
 	if st == nil {
 		return
 	}
-	collect_load_texpr(st.type_expr, sink)
-	collect_load_expr(st.lhs, sink)
+	collect_load_texpr(st.type_expr, f, sink)
+	collect_load_expr(st.lhs, f, sink)
 	for le in st.lhs_list {
-		collect_load_expr(le, sink)
+		collect_load_expr(le, f, sink)
 	}
-	collect_load_expr(st.expr, sink)
+	collect_load_expr(st.expr, f, sink)
 	for ee in st.exprs {
-		collect_load_expr(ee, sink)
+		collect_load_expr(ee, f, sink)
 	}
-	collect_load_expr(st.cond, sink)
-	collect_load_stmt(st.init, sink)
-	collect_load_stmt(st.post, sink)
+	collect_load_expr(st.cond, f, sink)
+	collect_load_stmt(st.init, f, sink)
+	collect_load_stmt(st.post, f, sink)
 	for c in st.cases {
 		for v in c.values {
-			collect_load_expr(v, sink)
+			collect_load_expr(v, f, sink)
 		}
 		for b in c.body {
-			collect_load_stmt(b, sink)
+			collect_load_stmt(b, f, sink)
 		}
 	}
 	for b in st.body {
-		collect_load_stmt(b, sink)
+		collect_load_stmt(b, f, sink)
 	}
 	for b in st.else_body {
-		collect_load_stmt(b, sink)
+		collect_load_stmt(b, f, sink)
 	}
 }
 
-collect_load_params :: proc(params: []ast.Param, sink: ^load_sink) {
+collect_load_params :: proc(params: []ast.Param, f: ^ast.File, sink: ^load_sink) {
 	for prm in params {
-		collect_load_texpr(prm.type_expr, sink)
-		collect_load_expr(prm.default_expr, sink)
+		collect_load_texpr(prm.type_expr, f, sink)
+		collect_load_expr(prm.default_expr, f, sink)
 	}
 }
 
-collect_load_proc :: proc(pr: ^ast.Proc, sink: ^load_sink) {
-	collect_load_params(pr.params, sink)
-	collect_load_params(pr.returns, sink)
-	collect_load_texpr(pr.return_type, sink)
-	collect_load_expr(pr.where_expr, sink)
-	collect_load_expr(pr.export_expr, sink)
-	collect_load_expr(pr.disabled_expr, sink)
+collect_load_proc :: proc(pr: ^ast.Proc, f: ^ast.File, sink: ^load_sink) {
+	collect_load_params(pr.params, f, sink)
+	collect_load_params(pr.returns, f, sink)
+	collect_load_texpr(pr.return_type, f, sink)
+	collect_load_expr(pr.where_expr, f, sink)
+	collect_load_expr(pr.export_expr, f, sink)
+	collect_load_expr(pr.disabled_expr, f, sink)
 	for st in pr.body {
-		collect_load_stmt(st, sink)
+		collect_load_stmt(st, f, sink)
 	}
 }
 
@@ -645,73 +697,109 @@ collect_load_proc :: proc(pr: ^ast.Proc, sink: ^load_sink) {
 collect_file_loads :: proc(f: ^ast.File, counts: Main_Counts, main_sink, imp_sink: ^load_sink) {
 	for c, i in f.consts {
 		sink := main_sink if i < counts.consts else imp_sink
-		collect_load_expr(c.expr, sink)
-		collect_load_texpr(c.type_expr, sink)
-		collect_load_expr(c.when_cond, sink)
+		collect_load_expr(c.expr, f, sink)
+		collect_load_texpr(c.type_expr, f, sink)
+		collect_load_expr(c.when_cond, f, sink)
 	}
 	for g, i in f.globals {
 		sink := main_sink if i < counts.globals else imp_sink
-		collect_load_texpr(g.type_expr, sink)
-		collect_load_expr(g.expr, sink)
-		collect_load_expr(g.export_expr, sink)
+		collect_load_texpr(g.type_expr, f, sink)
+		collect_load_expr(g.expr, f, sink)
+		collect_load_expr(g.export_expr, f, sink)
 	}
 	for sd, i in f.structs {
 		sink := main_sink if i < counts.structs else imp_sink
-		collect_load_params(sd.fields, sink)
-		collect_load_expr(sd.align_expr, sink)
-		collect_load_expr(sd.min_field_align_expr, sink)
-		collect_load_expr(sd.max_field_align_expr, sink)
-		collect_load_texpr(sd.bit_field_backing, sink)
+		collect_load_params(sd.fields, f, sink)
+		collect_load_expr(sd.align_expr, f, sink)
+		collect_load_expr(sd.min_field_align_expr, f, sink)
+		collect_load_expr(sd.max_field_align_expr, f, sink)
+		collect_load_texpr(sd.bit_field_backing, f, sink)
 		for e in sd.bit_sizes {
-			collect_load_expr(e, sink)
+			collect_load_expr(e, f, sink)
 		}
 		for e in sd.poly_defaults {
-			collect_load_expr(e, sink)
+			collect_load_expr(e, f, sink)
 		}
 	}
 	for ed, i in f.enums {
 		sink := main_sink if i < counts.enums else imp_sink
-		collect_load_texpr(ed.underlying, sink)
+		collect_load_texpr(ed.underlying, f, sink)
 		for fld in ed.fields {
-			collect_load_expr(fld.value, sink)
+			collect_load_expr(fld.value, f, sink)
 		}
 	}
 	for d, i in f.distincts {
 		sink := main_sink if i < counts.distincts else imp_sink
-		collect_load_texpr(d.underlying, sink)
+		collect_load_texpr(d.underlying, f, sink)
 	}
 	for pt, i in f.proc_types {
 		sink := main_sink if i < counts.proc_types else imp_sink
-		collect_load_texpr(pt.type_expr, sink)
+		collect_load_texpr(pt.type_expr, f, sink)
 	}
 	for u, i in f.unions {
 		sink := main_sink if i < counts.unions else imp_sink
 		for v in u.variants {
-			collect_load_texpr(v, sink)
+			collect_load_texpr(v, f, sink)
 		}
 	}
 	for bs, i in f.bit_sets {
 		sink := main_sink if i < counts.bit_sets else imp_sink
-		collect_load_texpr(bs.type_expr, sink)
+		collect_load_texpr(bs.type_expr, f, sink)
 	}
 	for sd, i in f.simd_types {
 		sink := main_sink if i < counts.simd_types else imp_sink
-		collect_load_texpr(sd.type_expr, sink)
-		collect_load_expr(sd.when_cond, sink)
-		collect_load_texpr(sd.when_else, sink)
+		collect_load_texpr(sd.type_expr, f, sink)
+		collect_load_expr(sd.when_cond, f, sink)
+		collect_load_texpr(sd.when_else, f, sink)
 	}
 	for i in 0 ..< len(f.procs) {
 		sink := main_sink if i < counts.procs else imp_sink
-		collect_load_proc(&f.procs[i], sink)
+		collect_load_proc(&f.procs[i], f, sink)
 	}
 }
 
-// file_load_entries returns the sorted, deduplicated resolvable #load
-// targets of f with their contents, cached per file pointer and validated
-// by stat so data edits are picked up without re-walking the file.
-file_load_entries :: proc(f: ^ast.File) -> (entries: []Load_Entry, unresolvable: bool) {
-	if f == nil {
+// read_load_dir_names returns the sorted regular-file names in dir.
+read_load_dir_names :: proc(dir: string) -> (names: []string, ok: bool) {
+	fis, err := os.read_all_directory_by_path(dir, context.allocator)
+	if err != nil {
 		return nil, false
+	}
+	defer os.file_info_slice_delete(fis, context.allocator)
+	out := make([dynamic]string, 0, len(fis))
+	for fi in fis {
+		if fi.type == .Regular {
+			append(&out, strings.clone(fi.name, context.allocator))
+		}
+	}
+	slice.sort(out[:])
+	return out[:], true
+}
+
+free_loads_cache :: proc() {
+	for e in file_loads_cache {
+		delete(e.bytes)
+	}
+	delete(file_loads_cache)
+	file_loads_cache = nil
+	for d in file_loads_cache_dirs {
+		for n in d.names {
+			delete(n)
+		}
+		delete(d.names)
+	}
+	delete(file_loads_cache_dirs)
+	file_loads_cache_dirs = nil
+	file_loads_cache_file = nil
+	file_loads_cache_unres = false
+}
+
+// file_load_entries returns the sorted, deduplicated resolvable #load
+// targets of f with their contents (directories expand to their regular
+// files), cached per file pointer and validated by stat + directory
+// listings so data edits are picked up without re-walking the file.
+file_load_entries :: proc(f: ^ast.File) -> (entries: []Load_Entry, dirs: []Load_Dir_Entry, unresolvable: bool) {
+	if f == nil {
+		return nil, nil, false
 	}
 	if file_loads_cache_file == f {
 		valid := true
@@ -723,15 +811,31 @@ file_load_entries :: proc(f: ^ast.File) -> (entries: []Load_Entry, unresolvable:
 			}
 		}
 		if valid {
-			return file_loads_cache, file_loads_cache_unres
+			for d in file_loads_cache_dirs {
+				names, ok_rd := read_load_dir_names(d.path)
+				if !ok_rd || len(names) != len(d.names) {
+					valid = false
+				} else {
+					for ni in 0 ..< len(names) {
+						if names[ni] != d.names[ni] {
+							valid = false
+							break
+						}
+					}
+				}
+				for n in names {
+					delete(n)
+				}
+				delete(names)
+				if !valid {
+					break
+				}
+			}
 		}
-		for e in file_loads_cache {
-			delete(e.bytes)
+		if valid {
+			return file_loads_cache, file_loads_cache_dirs, file_loads_cache_unres
 		}
-		delete(file_loads_cache)
-		file_loads_cache = nil
-		file_loads_cache_file = nil
-		file_loads_cache_unres = false
+		free_loads_cache()
 	}
 	all_counts := Main_Counts{
 		procs = len(f.procs), groups = len(f.proc_groups), consts = len(f.consts),
@@ -747,32 +851,60 @@ file_load_entries :: proc(f: ^ast.File) -> (entries: []Load_Entry, unresolvable:
 	defer delete(imp_sink.paths)
 	defer delete(imp_sink.dirs)
 	collect_file_loads(f, all_counts, &sink, &imp_sink)
-	unres := sink.unres
+	unres := sink.unres || imp_sink.unres
 	slice.sort(sink.paths[:])
 	out := make([dynamic]Load_Entry, 0, len(sink.paths))
 	prev_path := ""
+	read_one := proc(path: string, out: ^[dynamic]Load_Entry, unres: ^bool) {
+		data, err := os.read_entire_file(path, context.allocator)
+		if err != nil {
+			unres^ = true
+			return
+		}
+		meta, _ := fast_stat(path)
+		append(out, Load_Entry{path = path, bytes = data, meta = meta})
+	}
 	for path in sink.paths {
 		if path == prev_path {
 			continue
 		}
 		prev_path = path
-		data, err := os.read_entire_file(path, context.allocator)
-		if err != nil {
+		read_one(path, &out, &unres)
+	}
+	dir_entries := make([dynamic]Load_Dir_Entry, 0, len(sink.dirs))
+	slice.sort(sink.dirs[:])
+	prev_dir := ""
+	for dir in sink.dirs {
+		if dir == prev_dir {
+			continue
+		}
+		prev_dir = dir
+		names, ok_rd := read_load_dir_names(dir)
+		if !ok_rd {
 			unres = true
 			continue
 		}
-		meta, _ := fast_stat(path)
-		append(&out, Load_Entry{path = path, bytes = data, meta = meta})
+		dmeta, _ := fast_stat(dir)
+		append(&dir_entries, Load_Dir_Entry{path = dir, names = names, meta = dmeta})
+		base := strings.trim_suffix(dir, "/")
+		for n in names {
+			full := strings.concatenate([]string{base, "/", n}, context.temp_allocator)
+			read_one(full, &out, &unres)
+		}
 	}
+	// Expanded directory files sort into the same namespace: re-sort the
+	// merged entries by path so the fingerprint is order-stable.
+	slice.sort_by(out[:], proc(a, b: Load_Entry) -> bool { return a.path < b.path })
 	file_loads_cache = out[:]
+	file_loads_cache_dirs = dir_entries[:]
 	file_loads_cache_file = f
 	file_loads_cache_unres = unres
-	return file_loads_cache, unres
+	return file_loads_cache, file_loads_cache_dirs, unres
 }
 
 // file_load_fp fingerprints every resolvable #load target in f.
 file_load_fp :: proc(f: ^ast.File) -> (fp: packages.Fingerprint, has: bool) {
-	entries, unres := file_load_entries(f)
+	entries, _, unres := file_load_entries(f)
 	if len(entries) == 0 && !unres {
 		return {}, false
 	}
@@ -797,29 +929,42 @@ proc_load_fp :: proc(f: ^ast.File, index: int) -> (fp: packages.Fingerprint, has
 	sink: load_sink
 	defer delete(sink.paths)
 	defer delete(sink.dirs)
-	collect_load_proc(&f.procs[index], &sink)
-	if len(sink.paths) == 0 && !sink.unres {
+	collect_load_proc(&f.procs[index], f, &sink)
+	if len(sink.paths) == 0 && len(sink.dirs) == 0 && !sink.unres {
 		return {}, false
 	}
-	entries, _ := file_load_entries(f)
+	entries, _, _ := file_load_entries(f)
 	slice.sort(sink.paths[:])
+	slice.sort(sink.dirs[:])
 	fp = packages.fingerprint_new()
 	hash_u64(&fp, 0x10ad10ad10ad10ae)
 	if sink.unres {
 		hash_u64(&fp, 1)
 	}
-	prev_path := ""
-	for path in sink.paths {
-		if path == prev_path {
-			continue
+	seen := make(map[string]bool)
+	defer delete(seen)
+	mix_path := proc(fp: ^packages.Fingerprint, path: string, entries: []Load_Entry, seen: ^map[string]bool) {
+		if seen^[path] {
+			return
 		}
-		prev_path = path
-		hash_str(&fp, path)
+		seen^[path] = true
+		hash_str(fp, path)
 		for e in entries {
 			if e.path == path {
-				hash_int(&fp, len(e.bytes))
-				packages.fingerprint_add_bytes(&fp, e.bytes)
+				hash_int(fp, len(e.bytes))
+				packages.fingerprint_add_bytes(fp, e.bytes)
 				break
+			}
+		}
+	}
+	for path in sink.paths {
+		mix_path(&fp, path, entries, &seen)
+	}
+	for dir in sink.dirs {
+		base := strings.trim_suffix(dir, "/")
+		for e in entries {
+			if strings.has_prefix(e.path, base) && (len(e.path) == len(base) || e.path[len(base)] == '/') {
+				mix_path(&fp, e.path, entries, &seen)
 			}
 		}
 	}
@@ -827,8 +972,9 @@ proc_load_fp :: proc(f: ^ast.File, index: int) -> (fp: packages.Fingerprint, has
 }
 
 // load_gate_blocked reports whether persist/daemon replay must fall back
-// for this file: any unresolvable #load anywhere, or any #load in an
-// imported file (whose data files are outside the main-file fingerprints).
+// for this file: any #load that cannot be resolved statically (non-literal
+// path expression or directory). Resolvable loads anywhere in the file —
+// main or imported — are covered by the content fingerprints.
 load_gate_blocked :: proc(f: ^ast.File, counts: Main_Counts) -> bool {
 	if f == nil {
 		return true
@@ -840,10 +986,23 @@ load_gate_blocked :: proc(f: ^ast.File, counts: Main_Counts) -> bool {
 	defer delete(imp_sink.paths)
 	defer delete(imp_sink.dirs)
 	collect_file_loads(f, counts, &main_sink, &imp_sink)
-	if main_sink.unres || imp_sink.unres {
-		return true
+	return main_sink.unres || imp_sink.unres
+}
+
+// fp_with_flattened_loads mixes f's whole-file load fingerprint into a
+// skeleton computed from a main-only parse, so imported loads invalidate
+// session entries and daemon baselines exactly like main-file loads.
+fp_with_flattened_loads :: proc(base: packages.Fingerprint, f: ^ast.File) -> packages.Fingerprint {
+	lfp, has := file_load_fp(f)
+	if !has {
+		return base
 	}
-	return len(imp_sink.paths) > 0
+	out := packages.fingerprint_new()
+	vals := [4]u64{base.a, base.b, lfp.a, lfp.b}
+	for v in vals {
+		packages.fingerprint_add_u64(&out, v)
+	}
+	return out
 }
 
 // collect_load_targets returns every statically resolvable #load file and
@@ -866,10 +1025,24 @@ collect_load_targets :: proc(f: ^ast.File) -> (files, dirs: [dynamic]string) {
 	collect_file_loads(f, all_counts, &sink, &imp_sink)
 	delete(imp_sink.paths)
 	delete(imp_sink.dirs)
+	// Expand directories into their regular files too: the manifest stats
+	// files individually, and a directory meta alone does not change when
+	// a file's contents are edited in place.
+	for dir in sink.dirs {
+		if names, ok_rd := read_load_dir_names(dir); ok_rd {
+			base := strings.trim_suffix(dir, "/")
+			for n in names {
+				full := strings.concatenate([]string{base, "/", n}, context.temp_allocator)
+				append(&sink.paths, full)
+			}
+			for n in names {
+				delete(n)
+			}
+			delete(names)
+		}
+	}
 	return sink.paths, sink.dirs
 }
-
-
 
 fingerprints_equal :: proc(a, b: packages.Fingerprint) -> bool {
 	return a.a == b.a && a.b == b.b
@@ -1620,7 +1793,7 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		}
 		return nil, false
 	}
-	new_skel := hash_file_skeleton(new_ast, state.main_counts)
+	new_skel := fp_with_flattened_loads(hash_file_skeleton(new_ast, state.main_counts), state.session.file)
 	new_hashes := make([]packages.Fingerprint, state.main_counts.procs)
 	changed_dyn := make([dynamic]int, 0, 4)
 	for i in 0 ..< state.main_counts.procs {
@@ -1642,7 +1815,7 @@ incremental_apply_body_edits :: proc(state: ^Incremental_State, new_ast: ^ast.Fi
 		// Not a plain body edit. If the skeleton except constant values is
 		// unchanged, the edit only touched constant declarations; replaying it
 		// requires rebuilding every cached value derived from them.
-		new_base := hash_file_skeleton_base(new_ast, state.main_counts)
+		new_base := fp_with_flattened_loads(hash_file_skeleton_base(new_ast, state.main_counts), state.session.file)
 		if !fingerprints_equal(new_base, state.skel_base_hash) {
 			if session_persist_debug() { fmt.eprintln("incremental edit: skeleton base differs") }
 			return nil, false

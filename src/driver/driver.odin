@@ -1190,7 +1190,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		// here and the daemon baseline below.
 		new_ast := parse_main_baseline_file(inc_state, src_path, text, abs_src, &diags)
 		if new_ast != nil {
-			skel_now := hash_file_skeleton(new_ast, main_counts_before)
+			skel_now := fp_with_flattened_loads(hash_file_skeleton(new_ast, main_counts_before), ast_file)
 			session_entry = session_persist_load(abs_src, cc.compiler_fp, test_mode, loaded.imports_fp, skel_now, main_counts_before.procs)
 		}
 		if session_entry.valid {
@@ -1204,6 +1204,8 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 				// a daemon request (the session's own AST is the flattened
 				// program, which package loading const-folded differently).
 				incremental_finalize_baseline(inc_state, new_ast, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+				inc_state.skel_hash = fp_with_flattened_loads(inc_state.skel_hash, ast_file)
+				inc_state.skel_base_hash = fp_with_flattened_loads(inc_state.skel_base_hash, ast_file)
 				copy(inc_state.body_hashes, session_entry.body_hashes)
 				changed_warm, edit_ok := incremental_apply_body_edits(inc_state, new_ast, &diags)
 				if edit_ok {
@@ -1314,6 +1316,8 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		// comparison. Fall back to the flattened file if that parse fails.
 		if bf := parse_main_baseline_file(inc_state, src_path, text, abs_src, &diags); bf != nil {
 			incremental_finalize_baseline(inc_state, bf, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
+			inc_state.skel_hash = fp_with_flattened_loads(inc_state.skel_hash, ast_file)
+			inc_state.skel_base_hash = fp_with_flattened_loads(inc_state.skel_base_hash, ast_file)
 		} else {
 			incremental_finalize_baseline(inc_state, ast_file, main_counts_before, loaded.imports_fp, cc.compiler_fp, manifest_paths, test_mode, cache_dir(), abs_src)
 		}
