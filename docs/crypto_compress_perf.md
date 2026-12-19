@@ -374,6 +374,52 @@ repeatable win; the suite difference is inside its random-input noise and
 cannot resolve it. What remains in `_dq_round_simd128` is the rotates
 (vector-count shifts, still scalar per lane) and the shuffles.
 
+## Phase 4 results (2026-12-19): packed shifts and swizzles
+
+Two more per-lane SIMD paths became real SSE:
+
+- `emit_swizzle_expr` (the `simd.shuffle` shape) copied one element at a
+  time. A 128-bit dword swizzle whose lanes all come from one operand is now
+  a single `pshufd`.
+- `emit_simd_binary`'s shift path shifted each lane separately. For one
+  128-bit vector of dword lanes it checks that every count lane agrees
+  (`pcmpeqd` + `pmovmskb`) and that the count is 0..31 (the scalar path masks
+  the count by the hardware's 63, so larger counts keep the scalar path for
+  exactness), then uses `pslld`/`psrld`/`psrad`. The count must be one dword
+  with the rest zero: the packed shift reads its count from the low 64 bits,
+  a broadcast vector would shift by a huge count.
+
+| | det bench |
+| --- | ---: |
+| phase 3 end | 13,470.6 M |
+| `pshufd` swizzle | 12,756.0 M |
+| packed shifts | **12,630.2 M (-6.2% total)** |
+
+The merged crypto suite passes (57/57); as before, its random-input noise
+cannot resolve a few percent, so the deterministic bench decides.
+
+### The second multi-return splicing bug: status
+
+With the straight-line restriction removed (and the phase-3 sentinel fix),
+the merged crypto suite misbehaves (`crypto/noise` panics: "invalid state for
+WriteMessage") and the compiler segfaults compiling the noise-only program.
+The crash is in `lex_tokens`, after `map_alloc_dynamic`, with a broken frame
+chain and a rip that decodes as a privileged `in` instruction - i.e. memory
+corruption, not a simple wrong value. Not root-caused. A lead: the spliced
+locals are only partially copied (`Local` metadata such as `immutable`,
+`by_ptr` and constant-value fields is dropped); a build that copies the whole
+`Local` and rejects `#by_ptr` callees was made but could not be verified in
+time. The straight-line restriction therefore stays.
+
+The reported `@(test)`/testing.runner failures could not be reproduced with a
+correctly built compiler: the e2e test-mode program and the minimal
+`@(test) proc(t: ^testing.T)` repro ran 50-100 times each, unloaded and under
+eight CPU hogs, without a hang or crash. Every failure observed during this
+work happened while `bin/odinc` was being rebuilt concurrently (a build
+rewrites the compiler in place while test runs exec it), which produces
+exactly these hang/SIGILL/SIGSEGV-in-random-proc symptoms. Re-test after a
+clean rebuild with no concurrent builds.
+
 ## Workstreams, ranked by expected payoff
 
 *Phase 0 re-ranks these: SSA reaches only ~25% of executed instructions and is
