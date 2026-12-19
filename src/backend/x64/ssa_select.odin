@@ -268,7 +268,7 @@ sel_mem_kind_ok :: proc(s: ^Sel, type_id: types.ID) -> bool {
 	case .F32, .F64:
 		return true
 	case .Bool, .U8, .I8, .U16, .I16, .U32, .I32, .Int, .I64, .U64, .F16,
-	     .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .CString, .Typeid:
+	     .Pointer, .Multi_Pointer, .Rawptr, .Procedure, .CString, .Typeid, .Context:
 		return true
 	}
 	return false
@@ -530,7 +530,7 @@ sel_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 		return
 	}
 	if is_pair_class(ir.value_class(s.tt, inst.type)) || is_pair_class(ir.value_class(s.tt, s.fn.values[int(args[0])].type)) || is_pair_class(ir.value_class(s.tt, s.fn.values[int(args[1])].type)) {
-		sel_fail(s, "arithmetic on a 2-word value")
+		sel_fail(s, fmt.tprintf("arithmetic on a 2-word value (%v: %s, %s)", inst.kind, types.name_of(s.tt, s.fn.values[int(args[0])].type), types.name_of(s.tt, s.fn.values[int(args[1])].type)))
 		return
 	}
 	if !sel_arith_type_ok(s, inst.type) || !sel_arith_type_ok(s, s.fn.values[int(args[0])].type) || !sel_arith_type_ok(s, s.fn.values[int(args[1])].type) {
@@ -984,7 +984,7 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			return
 		}
 		if !sel_mem_kind_ok(s, inst.type) {
-			sel_fail(s, "load of unsupported type")
+			sel_fail(s, fmt.tprintf("load of unsupported type %s (%%%d from %%%d: %s)", types.name_of(s.tt, inst.type), u32(v), u32(args[0]), types.name_of(s.tt, s.fn.values[int(args[0])].type)))
 			return
 		}
 		m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(p)})

@@ -384,9 +384,10 @@ emit_load_int_from_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp: i
 		mov_r32_m32(e, .RAX, base, disp)
 	case .I32:
 		movsxd_r64_m32(e, .RAX, base, disp)
-	case .Int, .I64, .U64, .I128, .U128:
+	case .Int, .I64, .U64, .I128, .U128, .Context:
+		// `context` is an 8-byte pointer-sized placeholder: one word.
 		mov_r64_m64(e, .RAX, base, disp)
-	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
+	case .Invalid, .Void, .CString, .Pointer, .Multi_Pointer, .Array, .Struct, .String, .Slice, .F32, .F64, .Procedure, .Typeid, .Rawptr, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
 		unreachable()
 	}
 }
@@ -421,9 +422,9 @@ emit_store_int_reg_to_mem :: proc(e: ^Emitter, kind: types.Kind, base: Reg, disp
 		mov_m16_r64(e, base, disp, src)
 	case .I32, .U32:
 		mov_m32_r64(e, base, disp, src)
-	case .Int, .I64, .U64, .I128, .U128, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr:
+	case .Int, .I64, .U64, .I128, .U128, .CString, .Pointer, .Multi_Pointer, .Procedure, .Typeid, .Rawptr, .Context:
 		mov_m64_r64(e, base, disp, src)
-	case .Invalid, .Void, .Array, .Struct, .String, .Slice, .F32, .F64, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Context, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
+	case .Invalid, .Void, .Array, .Struct, .String, .Slice, .F32, .F64, .Any, .Union, .Bit_Set, .Complex64, .Complex128, .Simd, .Dynamic, .Map, .Quaternion64, .Quaternion128, .Quaternion256, .Matrix, .Soa, .Soa_Pointer:
 		unreachable()
 	}
 }
