@@ -1,7 +1,7 @@
 # Persistent checker session (daemon state on disk)
 
 Status: **implemented, on by default** when the disk cache is enabled
-(`ODINC_SESSION_PERSIST=0` opts out; direct backend only). Any validation
+(`ODINC_CACHE=all,-session_persist` opts out; direct backend only). Any validation
 miss falls back to a full check; a stale binary is impossible by
 construction (section 3). The full 53-suite session differential passes
 (section 6).
@@ -123,8 +123,8 @@ This exposed three latent format bugs, fixed along the way:
 
 ## 5. Gating and lifecycle
 
-- On by default when the disk cache is enabled; `ODINC_SESSION_PERSIST=0`
-  opts out. `ODINC_SESSION_PERSIST_DEBUG=1` turns on diagnostics (rejection
+- On by default when the disk cache is enabled; `ODINC_CACHE=all,-session_persist`
+  opts out. `ODINC_DEBUG_SESSION=1` turns on diagnostics (rejection
   reasons, stage names); it never changes behavior. `ODINC_NO_CACHE=1`
   disables it with the rest of the disk cache.
 - Saves: after a full build (driver), and in the daemon after each served
@@ -173,9 +173,9 @@ This exposed three latent format bugs, fixed along the way:
 
 - `#load` with truly dynamic path expressions (not statically resolvable
   to a literal/concatenation/const path) still falls back unconditionally.
-  Fold `ODINC_SESSION_PERSIST` into the cache knob cleanup described in
-  AGENTS.md when the other cache knobs allow it (the build-iface e2e cases
-  need the opt-out).
+  The opt-out is now the `session_persist` feature of `ODINC_CACHE`
+  (`all,-session_persist`); the build-iface e2e cases still need per-feature
+  isolation, which that knob provides.
 - The dangling intern-map entries seen in source tables traced to data
   races in the parallel package rewrite (shared symbol maps, mangle chunks
   and spec cache across workers); those are now mutex-guarded/per-worker.

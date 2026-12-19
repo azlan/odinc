@@ -139,7 +139,7 @@ EOF2
 	for run in 1 2; do
 		iface_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_CACHE" "$ROOT/bin/odinc" check "$CACHE_TMP/imp.odin" -show-timings 2>&1)"
 	done
-	# The store is on by default for check (ODINC_INTERFACE_CACHE unset): the
+	# The store is on by default for check (ODINC_CACHE unset): the
 	# second check must be served from it.
 	if ! grep -Eq 'interface load [0-9.]+ ms \(([1-9][0-9]*) hit\)' <<<"$iface_out"; then
 		echo "interface cache test: second check had no interface hit" >&2
@@ -150,11 +150,11 @@ EOF2
 		echo "interface cache test: store is empty" >&2
 		exit 1
 	fi
-	# ODINC_INTERFACE_CACHE=0 opts out: nothing is written to the store.
+	# ODINC_CACHE=all,-iface opts out: nothing is written to the store.
 	IFACE_OFF="$CACHE_TMP/iface-off"
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_OFF" ODINC_INTERFACE_CACHE=0 "$ROOT/bin/odinc" check "$CACHE_TMP/imp.odin"
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_OFF" ODINC_CACHE=all,-iface "$ROOT/bin/odinc" check "$CACHE_TMP/imp.odin"
 	if find "$IFACE_OFF/iface" -name '*.bin' 2>/dev/null | grep -q .; then
-		echo "interface cache test: ODINC_INTERFACE_CACHE=0 wrote the store" >&2
+		echo "interface cache test: ODINC_CACHE=all,-iface wrote the store" >&2
 		exit 1
 	fi
 	# A local package with generic procedures and a generic struct: the stored
@@ -191,7 +191,7 @@ main :: proc() -> int {
 }
 EOF4
 	for run in 1 2; do
-		gen_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_CACHE" ODINC_INTERFACE_CACHE=1 "$ROOT/bin/odinc" check "$CACHE_TMP/gen_main.odin" -show-timings 2>&1)"
+		gen_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$IFACE_CACHE" "$ROOT/bin/odinc" check "$CACHE_TMP/gen_main.odin" -show-timings 2>&1)"
 		if [[ "$run" == 2 ]]; then
 			attempts="$(grep -c 'packages discover' <<<"$gen_out" || true)"
 			if [[ "$attempts" != 1 ]]; then
@@ -219,7 +219,7 @@ main :: proc() -> int {
 	return int(b)
 }
 EOF5
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EMIT_SEED" ODINC_PKG_EMIT_CACHE=1 \
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EMIT_SEED" \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_seed_bin"
 	if ! find "$EMIT_SEED/pkgobj" -name '*.bin' 2>/dev/null | grep -q .; then
 		echo "package emission cache: store is empty" >&2
@@ -233,7 +233,7 @@ EOF5
 	cp -r "$EMIT_SEED/pkgobj" "$CACHE_TMP/emit-on/"
 	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-off" \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_off"
-	replay_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-on" ODINC_PKG_EMIT_CACHE=1 ODINC_PKG_EMIT_DEBUG=1 \
+	replay_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-on" ODINC_PKG_EMIT_DEBUG=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_on" 2>&1)"
 	if ! grep -qE '[1-9][0-9]* proc\(s\) replayed' <<<"$replay_out"; then
 		echo "package emission cache: nothing replayed: $replay_out" >&2
@@ -250,7 +250,7 @@ EOF5
 		printf 'corrupt' > "$f"
 		break
 	done
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-bad" ODINC_PKG_EMIT_CACHE=1 \
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-bad" \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_main.odin" -o "$CACHE_TMP/emit_corrupt"
 	if ! cmp -s "$CACHE_TMP/emit_off" "$CACHE_TMP/emit_corrupt"; then
 		echo "package emission cache: corrupt entry changed the output" >&2
@@ -281,7 +281,7 @@ EOF7
 	cp -r "$EMIT_SEED/pkgobj" "$CACHE_TMP/emit-cross-on/"
 	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-cross-off" \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_other.odin" -o "$CACHE_TMP/emit_other_off"
-	cross_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-cross-on" ODINC_PKG_EMIT_CACHE=1 ODINC_PKG_EMIT_DEBUG=1 \
+	cross_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/emit-cross-on" ODINC_PKG_EMIT_DEBUG=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/emit_other.odin" -o "$CACHE_TMP/emit_other_on" 2>&1)"
 	if ! grep -qE '[1-9][0-9]* proc\(s\) replayed' <<<"$cross_out"; then
 		echo "package emission cache: no cross-program replay: $cross_out" >&2
@@ -313,7 +313,7 @@ main :: proc() -> int {
 }
 EOF9
 	SPEC_SEED="$CACHE_TMP/spec-seed"
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SPEC_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_NO_INCREMENTAL=1 \
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SPEC_SEED" ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/spec_main.odin" -o "$CACHE_TMP/spec_seed_bin"
 	# Edit the main body: the image cache misses and the package keys stay.
 	sed -i 's/return genpkg.id(3)$/return genpkg.id(3) + 1/' "$CACHE_TMP/spec_main.odin"
@@ -321,7 +321,7 @@ EOF9
 	cp -r "$SPEC_SEED/pkgobj" "$CACHE_TMP/spec-on/"
 	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/spec-off" ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/spec_main.odin" -o "$CACHE_TMP/spec_off"
-	spec_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/spec-on" ODINC_PKG_EMIT_CACHE=1 ODINC_PKG_EMIT_DEBUG=1 ODINC_EMIT_REPLAY=0 ODINC_NO_INCREMENTAL=1 \
+	spec_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/spec-on" ODINC_PKG_EMIT_DEBUG=1 ODINC_CACHE=all,-emit_replay ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/spec_main.odin" -o "$CACHE_TMP/spec_on" 2>&1)"
 	# Specialization replay is best effort: the closure proof refuses a
 	# record whose machine code has a call it cannot re-base, so a
@@ -373,10 +373,10 @@ main :: proc() -> int {
 }
 EOF11
 	MAP_SEED="$CACHE_TMP/map-seed"
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=0 ODINC_EMIT_REPLAY=0 ODINC_NO_INCREMENTAL=1 \
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_CACHE=all,-build_iface,-emit_replay ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_seed_bin"
 	sed -i 's/return mappkg.lookup(3)$/return mappkg.lookup(3) + 1/' "$CACHE_TMP/map_main.odin"
-	map_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=0 ODINC_EMIT_REPLAY=0 ODINC_PKG_EMIT_DEBUG=1 ODINC_NO_INCREMENTAL=1 \
+	map_out="$(env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$MAP_SEED" ODINC_CACHE=all,-build_iface,-emit_replay ODINC_PKG_EMIT_DEBUG=1 ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_bin" 2>&1)"
 	if grep -qE 'replayed "__pkg[0-9]+\$lookup"' <<<"$map_out"; then
 		echo "package emission cache: replayed a procedure with in-range helper code: $map_out" >&2
@@ -397,7 +397,7 @@ EOF11
 		exit 1
 	fi
 	# The replayed binary must also be byte-identical to a normal build.
-	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/map-off" ODINC_BUILD_IFACE=0 ODINC_EMIT_REPLAY=0 ODINC_NO_INCREMENTAL=1 \
+	env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$CACHE_TMP/map-off" ODINC_CACHE=all,-build_iface,-emit_replay ODINC_NO_INCREMENTAL=1 \
 		"$ROOT/bin/odinc" build "$CACHE_TMP/map_main.odin" -o "$CACHE_TMP/map_off"
 	if ! cmp -s "$CACHE_TMP/map_off" "$CACHE_TMP/map_bin"; then
 		echo "package emission cache: map-using replay differs from a normal build" >&2

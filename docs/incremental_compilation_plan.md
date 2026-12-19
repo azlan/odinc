@@ -31,7 +31,8 @@ plus the full e2e suite and the self-host fixed point.
 
 ### Phase A - interface pruning must become a timing win
 
-`ODINC_BUILD_IFACE` (design in `docs/iface_payload_manifest.md`) is at
+Interface pruning (the `build_iface` feature of `ODINC_CACHE`; design in
+`docs/iface_payload_manifest.md`) is at
 parity, not a win: the pruned check is ~50% faster but one uncovered
 procedure discards the attempt.
 
@@ -46,7 +47,7 @@ procedure discards the attempt.
    transitive dependency set must be present and reachable, or the attempt
    aborts to a plain retry (the `sys/posix` counterexample is a regression
    test in `tools/emit_replay_diff.py`).
-4. Acceptance: `ODINC_BUILD_IFACE` beats the baseline on bst and hello
+4. Acceptance: the `build_iface` feature beats the baseline on bst and hello
    edit builds, with the 53-suite differential total. Only then is it
    considered for default-on.
 

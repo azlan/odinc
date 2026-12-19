@@ -51,19 +51,13 @@ EMIT_PERSIST_VERSION :: u16(1)
 @(private)
 EMIT_PERSIST_HEADER :: 52
 
-// emit_persist_enabled controls the persistent emission replay. On by default
-// whenever the disk cache is enabled (ODINC_NO_CACHE unset): the entry is
-// re-validated before any byte is replayed and any miss is a full emission, so
-// the cache can only make a build faster. ODINC_EMIT_REPLAY=0 opts out; any
-// other non-empty value opts in explicitly.
+// emit_persist_enabled controls the persistent emission replay ("emit_replay"
+// in ODINC_CACHE). On by default whenever the disk cache is enabled
+// (ODINC_NO_CACHE unset): the entry is re-validated before any byte is
+// replayed and any miss is a full emission, so the cache can only make a
+// build faster.
 emit_persist_enabled :: proc() -> bool {
-	if cache_disabled() {
-		return false
-	}
-	if v, ok := os.lookup_env("ODINC_EMIT_REPLAY", context.allocator); ok && v != "" {
-		return v != "0"
-	}
-	return true
+	return cache_feature_enabled(.Emit_Replay)
 }
 
 // emit_persist_key derives the entry key. Every input is part of the identity

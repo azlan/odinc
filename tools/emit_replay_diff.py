@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Corpus-wide differential for the interface-pruned build path
-# (ODINC_BUILD_IFACE=1 with the package emission store).
+# (ODINC_CACHE=all with the package emission store).
 #
 # usage: ODIN_ROOT=<odin tree> python3 tools/emit_replay_diff.py [suite ...]
 # Runs every official suite (or the named ones) as a merged program:
@@ -93,12 +93,10 @@ def build(merged: Path, out: Path, cache: Path, prune: bool, sym: Path, timeout)
     env = dict(os.environ, ODIN_ROOT=str(ODIN_ROOT), ODINC_CACHE_DIR=str(cache),
                ODINC_NO_INCREMENTAL='1', ODINC_SYM_MAP=str(sym))
     if prune:
-        env['ODINC_BUILD_IFACE'] = '1'
-        env['ODINC_PKG_EMIT_CACHE'] = '1'
+        env['ODINC_CACHE'] = 'all'
     else:
         # Interface pruning is on by default: the reference build must opt out.
-        env['ODINC_BUILD_IFACE'] = '0'
-        env.pop('ODINC_PKG_EMIT_CACHE', None)
+        env['ODINC_CACHE'] = 'all,-build_iface'
     return run([str(ODINC), 'build', str(merged), '-o', str(out), '-show-timings'], env, timeout)
 
 def append_comment(merged: Path, text: str):

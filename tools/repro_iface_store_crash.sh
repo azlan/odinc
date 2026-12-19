@@ -61,7 +61,7 @@ sha256sum "$ODIN_BIN" | awk '{print "repro: compiler " $1}'
 
 echo "repro: pruned build"
 rm -f "$CACHE"/*.bin "$CACHE"/*.man
-run env ODINC_BUILD_IFACE=1 ODINC_PKG_EMIT_CACHE=1 "$ODIN_BIN" build "$SRC" -o "$CACHE.pruned" >/dev/null 2>&1
+run env ODINC_CACHE=all "$ODIN_BIN" build "$SRC" -o "$CACHE.pruned" >/dev/null 2>&1
 
 if [[ ! -x "$CACHE.pruned" ]]; then
 	echo "repro: pruned build failed (not a crash repro)" >&2

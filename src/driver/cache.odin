@@ -2,6 +2,7 @@ package driver
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:time"
 import "core:sys/linux"
 import "../packages"
@@ -83,6 +84,83 @@ cache_dir :: proc() -> string {
 		}
 	}
 	return "/tmp/odinc-cache"
+}
+
+// The disk-cache features that ODINC_CACHE can enable or disable one by one.
+// ODINC_NO_CACHE=1 disables all of them regardless of ODINC_CACHE.
+@(private)
+Cache_Feature :: enum {
+	Iface,           // per-package interface store (check, and builds with Build_Iface)
+	Build_Iface,     // interface-pruned builds
+	Emit_Replay,     // persistent emission replay
+	Pkg_Emit,        // package emission store
+	Session_Persist, // persistent checker session
+}
+
+@(private)
+cache_feature_name :: proc(f: Cache_Feature) -> string {
+	switch f {
+	case .Iface:           return "iface"
+	case .Build_Iface:     return "build_iface"
+	case .Emit_Replay:     return "emit_replay"
+	case .Pkg_Emit:        return "pkg_emit"
+	case .Session_Persist: return "session_persist"
+	}
+	return ""
+}
+
+// cache_feature_enabled reports whether one cache feature is on.
+//
+// ODINC_CACHE is a comma-separated feature list:
+//   unset, "", "1" or "all"   every feature (the default)
+//   "0" or "none"            no feature
+//   "iface,pkg_emit"         exactly the named features
+//   "all,-session_persist"   every feature except the named ones
+// A list whose first token starts with '-' starts from every feature;
+// otherwise it starts from none. Unknown names are ignored. ODINC_NO_CACHE=1
+// still disables everything.
+@(private)
+cache_feature_enabled :: proc(f: Cache_Feature) -> bool {
+	if cache_disabled() {
+		return false
+	}
+	v, ok := os.lookup_env("ODINC_CACHE", context.allocator)
+	if !ok || v == "" {
+		return true
+	}
+	defer delete(v)
+	name := cache_feature_name(f)
+	enabled := false
+	first := true
+	rest := v
+	for len(rest) > 0 {
+		tok := rest
+		if i := strings.index_byte(rest, ','); i >= 0 {
+			tok = rest[:i]
+			rest = rest[i+1:]
+		} else {
+			rest = ""
+		}
+		if len(tok) == 0 {
+			continue
+		}
+		neg := tok[0] == '-'
+		nm := tok[1:] if neg else tok
+		if first {
+			// The first token selects the base set.
+			enabled = nm == "all" || nm == "1" || neg
+			first = false
+		}
+		switch {
+		case nm == "all" || nm == "1":
+			enabled = true
+		case nm == "none" || nm == "0":
+			enabled = false
+		case nm == name:
+			enabled = !neg
+		}
+	}
+	return enabled
 }
 
 @(private)

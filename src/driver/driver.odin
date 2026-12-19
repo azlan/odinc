@@ -827,7 +827,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 	cc: Cache_Context
 	cc.out_path = out_path
 	cc.show_timings = show_timings
-	// Package-level emission cache (on by default, ODINC_PKG_EMIT_CACHE=0 opts out): per-package emitted code
+	// Package-level emission cache (on by default, ODINC_CACHE=all,-pkg_emit opts out): per-package emitted code
 	// keyed by the interface key. Entries are loaded lazily during emission.
 	pkg_cache: x64.Pkg_Emit_Cache
 	pkg_cache_ptr: ^x64.Pkg_Emit_Cache = nil
@@ -1335,7 +1335,7 @@ compile_and_link :: proc(src_path, text, out_path: string, test_mode: bool = fal
 		}
 		return true
 	}
-	// Persistent emission replay (ODINC_EMIT_REPLAY=1): load the previous
+	// Persistent emission replay (ODINC_CACHE=all): load the previous
 	// module's replay state for this exact program identity so unchanged
 	// procedures are replayed instead of re-emitted. The entry is re-validated
 	// against the checked program; any mismatch is a full emission.

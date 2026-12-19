@@ -2,8 +2,8 @@
 
 Design note plus working slices. Status: **S4 partially implemented** - the
 type-declaration skip path, a driver-level keyed interface store and its suite test
-exist, all off by default. The default pipeline is unchanged; the new code is only
-reached from tests, `tools/export_diff` and `ODINC_INTERFACE_CACHE=1`. Background and ranking: `docs/go_compiler_lessons.md` (rank 1). Go
+exist; the store is on by default for `check` (section 20). The new code is
+reached from tests, `tools/export_diff` and every cache-enabled `check`. Background and ranking: `docs/go_compiler_lessons.md` (rank 1). Go
 reference: `cmd/compile/internal/noder/{writer,reader,linker}.go`, `internal/pkgbits`,
 `cmd/go/internal/work` (action IDs).
 
@@ -367,7 +367,7 @@ emission replay is the natural partner.
 | **S1 (done)** | merge-capable importer: canonical keys, relocation, named-type reuse, patch pass | import A then B where B references A's type: one shared ID, idempotent, no prefix requirement |
 | **S2 (done)** | canonical type keys, package-origin inference, key-based package interface format, real stdlib capture | interface of one stdlib package imports into a fresh table and every type matches up to ID relocation; idempotent |
 | **S3 (partial)** | sema skip path for prechecked package interfaces behind an off-by-default parameter; differential harness | differential green on one stdlib package; proc/const/global payload and driver/cache integration remain |
-| **S4 (partial)** | driver-level keyed interface store (`ODINC_INTERFACE_CACHE=1`), per-package content fingerprints and dependency-composed keys, all-or-nothing import | store populated and reused; bst check measured; declaration payload (procs/globals/consts) still missing, so no latency win yet |
+| **S4 (partial)** | driver-level keyed interface store (`ODINC_CACHE=all`), per-package content fingerprints and dependency-composed keys, all-or-nothing import | store populated and reused; bst check measured; declaration payload (procs/globals/consts) still missing, so no latency win yet |
 | S4 | generics: template AST retention, specialization warm start, hash-keyed instantiation cache | generic-heavy programs match |
 | S5 | driver integration: per-package keys, manifest validation, daemon reuse, emission cache | warm build latency win, invalidation tests |
 
@@ -479,7 +479,8 @@ Remaining for the full S3 acceptance:
   imports)` in dependency order; `interface_load` reads content-addressed blobs
   (`<cache>/iface/<key>.bin`, header binds magic+key+payload length); `interface_save`
   captures and stores a package interface after a successful check, only when absent.
-  Enabled by `ODINC_INTERFACE_CACHE=1` in cache-enabled builds, off by default.
+  Selected by the `iface` ODINC_CACHE feature in cache-enabled builds (on by
+  default for check since S11; off by default when this slice landed).
 - `check_file` loads the interfaces into `sema.check` and saves them after a clean
   check. The import is all-or-nothing: every interface is first materialized into a
   scratch table, and the real table is only touched if all of them resolve, so a
@@ -668,7 +669,7 @@ moves the decision into discovery.
 
 ### 15.2 Measured result
 
-bst check (`ODINC_INTERFACE_CACHE=1`), 8 interleaved rounds on a machine at
+bst check (`ODINC_CACHE=all`), 8 interleaved rounds on a machine at
 load average ~10-30, best/median of total ms:
 
 | configuration | best | median |
@@ -1160,7 +1161,7 @@ coverage as expected.
 
 ### 19.6 Recommendation on enabling by default
 
-Keep `ODINC_INTERFACE_CACHE` opt-in for now, but the win is real and large
+Keep `ODINC_CACHE` opt-in for now, but the win is real and large
 (~37% median on bst check). Retiring the validation stamp needs:
 
 1. the last dynamic-global package (or an accepted retry),
@@ -1177,8 +1178,9 @@ reasonable.
 ## 20. S11: on by default for `check`
 
 The interface cache is now the default for `odinc check` whenever the disk
-cache is enabled: `ODINC_INTERFACE_CACHE` unset means on, `=0` opts out, any
-other non-empty value opts in. `ODINC_NO_CACHE=1` still disables everything.
+cache is enabled: `ODINC_CACHE` unset means every feature on, `none` (or `0`)
+disables them all, and a feature list such as `all,-iface` disables one.
+`ODINC_NO_CACHE=1` still disables everything.
 Builds are untouched: `compile_and_link` never consults the store (procedure
 bodies are still required), so the default only changes the check pipeline.
 
@@ -1189,8 +1191,8 @@ is merged into one program with `tools/mk_official_test.py`, placed in a
 mirrored tree so `#load` paths resolve, and checked in two configurations with
 separate cache directories, each warmed twice:
 
-- baseline: `ODINC_INTERFACE_CACHE=0`;
-- interface: `ODINC_INTERFACE_CACHE` unset (the shipped default).
+- baseline: `ODINC_CACHE=all,-iface`;
+- interface: `ODINC_CACHE` unset (the shipped default).
 
 Compared: exit code, stdout, stderr (timings stripped) and the
 `ODINC_DUMP_PROGRAM` dump (types by canonical key, signature locals, procs,
@@ -1231,7 +1233,7 @@ bst check, 16 interleaved rounds, warm cache, shared machine under load
 
 | configuration | best ms | median ms |
 | --- | ---: | ---: |
-| `ODINC_INTERFACE_CACHE=0` | 468.9 | 740.0 |
+| `ODINC_CACHE=all,-iface` | 468.9 | 740.0 |
 | default (interfaces on) | 213.4 | 380.2 |
 
 ~49% off the median, ~55% off the best in this window; the recorded quiet
@@ -1256,7 +1258,7 @@ fail in both modes identically (`math` and `encoding/json` now pass, they were
 fail-equal at the time of the flip). The opt-out paths were checked on
 `strings`, `encoding/cbor` and `slice`:
 
-- `ODINC_INTERFACE_CACHE=0` against a populated store equals the plain
+- `ODINC_CACHE=all,-iface` against a populated store equals the plain
   baseline (exit code, stdout, stderr, dump) and logs no `interface load`;
 - `ODINC_NO_CACHE=1` against a populated store equals a fresh no-cache run,
   logs no `interface load`, and writes no interface file.

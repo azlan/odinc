@@ -12688,7 +12688,7 @@ inc_build() {
 	# Interface pruning is on by default and has its own section below; these
 	# cases assert the incremental/whole-program cache, which a pruned attempt
 	# routes around (a pruned build is not served by the incremental session).
-	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$INC_CACHE" ODINC_BUILD_IFACE=0 "$ODIN_BIN" "$@"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$INC_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@"
 }
 
 inc_run_exit() {
@@ -13077,7 +13077,7 @@ else
 	fail=$((fail + 1))
 fi
 
-# Persistent emission replay (ODINC_EMIT_REPLAY=1): a fresh process with no
+# Persistent emission replay (ODINC_CACHE=all): a fresh process with no
 # daemon replays unchanged procedures from the previous build's emission state.
 echo "== persistent emission replay =="
 
@@ -13086,7 +13086,7 @@ EP_CACHE="$TMP/emit_cache"
 mkdir -p "$EP_DIR/dep"
 
 ep_build() {
-	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_EMIT_REPLAY=1 "$ODIN_BIN" "$@"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" "$@"
 }
 
 ep_run_exit() {
@@ -13190,7 +13190,7 @@ fi
 # 4. A daemon-served rebuild refreshes the on-disk entry, so a restarted
 # daemon resumes from the last served request and not from the last full build.
 ep_build_daemon() {
-	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_EMIT_REPLAY=1 "$ODIN_BIN" "$@"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" "$ODIN_BIN" "$@"
 }
 printf '\n// daemon warm\n' >> "$EP_DIR/main.odin"
 ep_build_daemon build "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep7.out" 2>"$TMP/ep7.err" || true
@@ -13259,10 +13259,10 @@ else
 	fail=$((fail + 1))
 fi
 
-# 6. The replay is on by default: with ODINC_EMIT_REPLAY unset a body edit
+# 6. The replay is on by default: with ODINC_CACHE unset a body edit
 # still replays.
 sed -i 's/return x + 2/return x + 7/' "$EP_DIR/main.odin"
-if timeout "$E2E_CMD_TIMEOUT" env -u ODINC_EMIT_REPLAY ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build -show-timings "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep10.out" 2>"$TMP/ep10.err" &&
+if timeout "$E2E_CMD_TIMEOUT" env -u ODINC_CACHE ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$EP_CACHE" ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build -show-timings "$EP_DIR/main.odin" -o "$EP_DIR/prog" >"$TMP/ep10.out" 2>"$TMP/ep10.err" &&
    grep -q "timings: emit replay (" "$TMP/ep10.err"; then
 	echo "ok   emit_replay_on_by_default"
 	pass=$((pass + 1))
@@ -13272,7 +13272,7 @@ else
 	fail=$((fail + 1))
 fi
 
-# Interface pruning for builds (ODINC_BUILD_IFACE=1, needs the package
+# Interface pruning for builds (ODINC_CACHE=all, needs the package
 # emission store): a pruned package's procedures must replay, otherwise the
 # build retries from source. Both outcomes must produce the right program.
 # Repeated (the store poisoning this guards against was intermittent): a stub
@@ -13287,7 +13287,7 @@ for bi_round in 1 2 3; do
 	bi_build() {
 		# Session persist is on by default and would intercept these builds
 		# (resume forces an unpruned load); these cases isolate pruning.
-		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_SESSION_PERSIST=0 ODINC_PKG_EMIT_CACHE=1 ODINC_BUILD_IFACE=1 ODINC_PKG_EMIT_DEBUG=1 "$ODIN_BIN" "$@"
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$BI_CACHE" ODINC_NO_INCREMENTAL=1 ODINC_CACHE=all,-session_persist ODINC_PKG_EMIT_DEBUG=1 "$ODIN_BIN" "$@"
 	}
 
 	cat > "$BI_DIR/dep/dep.odin" <<'EOF'
@@ -13382,7 +13382,7 @@ EOF
 	fi
 done
 
-# Persistent daemon session (ODINC_SESSION_PERSIST=1): the daemon's checker
+# Persistent daemon session (ODINC_CACHE=all): the daemon's checker
 # session is written to disk, so the first build after a daemon restart resumes
 # it instead of re-checking the whole program. Every resumed build must match
 # an independent full build byte for byte.
@@ -13393,7 +13393,7 @@ SP_CACHE="$TMP/sess_cache"
 mkdir -p "$SP_DIR"
 
 sp_build() {
-	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP_CACHE" ODINC_SESSION_PERSIST=1 ODINC_BUILD_IFACE=0 "$ODIN_BIN" "$@"
+	timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP_CACHE" ODINC_CACHE=all,-build_iface "$ODIN_BIN" "$@"
 }
 
 sp_run_exit() {
@@ -13427,7 +13427,7 @@ if sp_build build "$SP_DIR/main.odin" -o "$SP_DIR/prog" >"$TMP/sp1.out" 2>"$TMP/
 	   sp_run_exit "$SP_DIR/prog" 43 &&
 	   grep -q "timings: session resume" "$TMP/sp2.err" &&
 	   ! grep -q "timings: sema" "$TMP/sp2.err"; then
-		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP_CACHE.ref" ODINC_BUILD_IFACE=0 ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SP_DIR/main.odin" -o "$SP_DIR/prog_ref" >/dev/null 2>&1
+		timeout "$E2E_CMD_TIMEOUT" env ODINC_NO_CACHE=0 ODINC_CACHE_DIR="$SP_CACHE.ref" ODINC_CACHE=all,-build_iface ODINC_NO_INCREMENTAL=1 "$ODIN_BIN" build "$SP_DIR/main.odin" -o "$SP_DIR/prog_ref" >/dev/null 2>&1
 		if cmp -s "$SP_DIR/prog" "$SP_DIR/prog_ref"; then
 			echo "ok   session_resume_after_daemon_restart"
 			pass=$((pass + 1))

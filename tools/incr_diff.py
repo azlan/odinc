@@ -15,7 +15,7 @@
 #
 # Modes (DIFF_MODE):
 #   default : nothing forced (emit replay and interface cache are on by default)
-#   store   : ODINC_PKG_EMIT_CACHE=1 (per-package emission store in play)
+#   store   : the pkg_emit ODINC_CACHE feature (per-package emission store in play)
 #   nocache : ODINC_NO_CACHE=1 for every build (control: no caches at all)
 #
 # usage: [ODIN_ROOT=<tree>] [DIFF_MODE=...] [DIFF_JOBS=n] python3 tools/incr_diff.py [suite ...]
@@ -40,14 +40,12 @@ RUN_TIMEOUT = int(os.environ.get('DIFF_RUN_TIMEOUT', '600'))
 def build(merged: Path, out: Path, cache: Path, mode: str, replay: bool, sym: Path, timeout: int):
     env = dict(os.environ, ODIN_ROOT=str(ODIN_ROOT), ODINC_CACHE_DIR=str(cache),
                ODINC_NO_INCREMENTAL='1', ODINC_SYM_MAP=str(sym))
-    env['ODINC_BUILD_IFACE'] = '0'  # pruning is on by default; the reference is plain
-    env.pop('ODINC_EMIT_REPLAY', None)
-    env.pop('ODINC_PKG_EMIT_CACHE', None)
+    env['ODINC_CACHE'] = 'all,-build_iface'  # pruning is on by default; the reference is plain
     env.pop('ODINC_NO_CACHE', None)
     if not replay:
-        env['ODINC_EMIT_REPLAY'] = '0'
+        env['ODINC_CACHE'] = 'all,-build_iface,-emit_replay'
     if mode == 'store':
-        env['ODINC_PKG_EMIT_CACHE'] = '1'
+        env['ODINC_CACHE'] = 'all,-build_iface'  # package emission store in play
         env['ODINC_PKG_EMIT_DEBUG'] = '1'
     elif mode == 'nocache':
         env['ODINC_NO_CACHE'] = '1'

@@ -1,7 +1,7 @@
 # Persistent emission replay for builds
 
 Status: **implemented, on by default** when the disk cache is enabled
-(`ODINC_EMIT_REPLAY=0` opts out), direct backend only. Any validation miss
+(`ODINC_CACHE=all,-emit_replay` opts out), direct backend only. Any validation miss
 falls back to a full emission; correctness never depends on the cache. Design and implementation of the emission half of persistent
 incremental builds; the front-end (interface) half and why it is gated on this
 are described in section 8.
@@ -152,8 +152,8 @@ Size on `hello`-class programs (fmt imported, 1109 procedures): 1.77 MB. Load
 Enabling:
 
 ```
-ODINC_EMIT_REPLAY=0        # opt out (on by default; ODINC_NO_CACHE disables it too)
-ODINC_EMIT_REPLAY_DEBUG=1  # stderr diagnostics: entry, validation, sizes
+ODINC_CACHE=all,-emit_replay        # opt out (on by default; ODINC_NO_CACHE disables it too)
+ODINC_DEBUG_EMIT_REPLAY=1  # stderr diagnostics: entry, validation, sizes
 ODINC_NO_INCREMENTAL=1     # bypass the daemon (cache tests and benchmarks)
 ```
 
@@ -176,9 +176,10 @@ share of the total is small because the check still dominates (~165 ms of a
 ## 8. The front-end half (interface store in builds)
 
 `odinc check` serves imported packages from their interface blobs (~35% off
-bst check, 25/30 packages). Builds do the same, on by default:
-`ODINC_BUILD_IFACE` (requires the package emission store, also on by default;
-`ODINC_BUILD_IFACE=0` or `ODINC_NO_CACHE` disables it). A pruned build only
+bst check, 25/30 packages). Builds do the same, on by default via the
+`build_iface` feature of `ODINC_CACHE` (requires the package emission store,
+also on by default; `ODINC_CACHE=all,-build_iface` or `ODINC_NO_CACHE`
+disables it). A pruned build only
 wins when *every* reachable procedure of a pruned package can be replayed;
 otherwise one full build follows (section 8.3).
 
@@ -328,7 +329,7 @@ behavior. Result: **53/53 suites agree, 0 divergences** (49 with replay, 1815
 pruned package-builds, 4 merged programs fail-equal). The path is correct; it
 is not yet profitable everywhere.
 
-`ODINC_BUILD_IFACE` is now on by default: the differential is total and the
+`build_iface` is now on by default: the differential is total and the
 pruned attempt wins on bst and hello (interleaved medians: bst 142.7 vs
 408.6 ms plain, hello 126.3 vs 252.1 ms, first-attempt sema ~45 vs ~110-178 ms,
 interface import ~18-19 ms, 0 retries). The residual risk is the strict
@@ -346,7 +347,7 @@ dead placement difference does not hide a live one.
   - a daemon-served rebuild refreshes the on-disk entry;
   - a `@static` local initializer edit invalidates the entry (globals
     fingerprint);
-  - with `ODINC_EMIT_REPLAY` unset the replay still happens (default on).
+  - with `ODINC_CACHE` unset (every feature on) the replay still happens.
 - `src/backend/x64/emit_cache_io_test.odin`: export/import round trip of every
   field group with a deterministic byte-identical re-export, and rejection of
   garbage/truncated input.
@@ -404,12 +405,12 @@ output (synthesized names and data can depend on source content), so e2 must
 not be compared with b2. Latest result on this machine: 53/53 agree in the
 default mode (931 s) and with `ODINC_NO_CACHE=1` (959 s), 0 divergences.
 
-e2e: the full suite with `ODINC_EMIT_REPLAY=1` forced on: 706/707, only the
+e2e: the full suite with `ODINC_CACHE=all` forced on: 706/707, only the
 load-flaky bst 150 ms check gate failing (243 ms at load average 5.4); with the
 shipped default (on): 707/708, again only the bst gate (255 ms at load average
 10). All unit tests and the export-data differential are green in both runs.
 
-Decision: **on by default** (`ODINC_EMIT_REPLAY=0` opts out). The differential
+Decision: **on by default** (`ODINC_CACHE=all,-emit_replay` opts out). The differential
 is total over the corpus (53/53, no divergence), every replayed executable was
 byte-identical to an independent full build, and an entry is re-validated
 before any byte is replayed, so a stale binary is impossible by construction.

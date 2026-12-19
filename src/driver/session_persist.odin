@@ -19,7 +19,7 @@
 // are re-checked exactly like a daemon request would; any other mismatch
 // discards the entry and runs a full check.
 //
-// On by default (ODINC_SESSION_PERSIST=0 opts out): the 53-suite corpus
+// On by default (ODINC_CACHE without "session_persist" opts out): the 53-suite corpus
 // differential proves a resumed build byte-identical to a full build of
 // the same source (docs/session_persist.md section 6).
 
@@ -53,13 +53,9 @@ SESSION_PERSIST_VERSION :: u16(2)
 SESSION_PERSIST_HEADER :: 100
 
 // session_persist_enabled is on by default when the disk cache is enabled;
-// ODINC_SESSION_PERSIST=0 opts out.
+// ODINC_CACHE without "session_persist" opts out.
 session_persist_enabled :: proc() -> bool {
-	if cache_disabled() {
-		return false
-	}
-	v, ok := os.lookup_env("ODINC_SESSION_PERSIST", context.allocator)
-	return !ok || v != "0"
+	return cache_feature_enabled(.Session_Persist)
 }
 
 @(private)

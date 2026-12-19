@@ -9,9 +9,9 @@
 // and nothing else. The package index is part of the key because an interface
 // stores flattened names ("__pkgN$"), which are only meaningful for the same
 // discovery order. Loading and saving are on by default whenever the disk cache
-// is enabled (ODINC_NO_CACHE unset; ODINC_INTERFACE_CACHE=0 opts out). Only the
-// check driver consumes them: builds need procedure bodies. Any failure is a
-// miss and the normal check path runs.
+// is enabled (ODINC_NO_CACHE unset; ODINC_CACHE without "iface" opts out).
+// Only the check driver consumes them: builds need procedure bodies. Any
+// failure is a miss and the normal check path runs.
 //
 // Beside each blob the store keeps a per-package *manifest* (keyed by the
 // resolved package path, not by content) with the file stats, content
@@ -41,30 +41,20 @@ IFACE_HEADER_SIZE :: 32
 
 @(private)
 interface_cache_enabled :: proc() -> bool {
-	if cache_disabled() {
-		return false
-	}
-	// On by default: the interface path is pure cache with a source retry, and
-	// only `check` consults it. ODINC_INTERFACE_CACHE=0 opts out; any other
-	// non-empty value opts in explicitly.
-	if v, ok := os.lookup_env("ODINC_INTERFACE_CACHE", context.allocator); ok && v != "" {
-		return v != "0"
-	}
-	return true
+	// The interface path is pure cache with a source retry, and only `check`
+	// consults it. ODINC_CACHE disables it with "-iface" (or by not listing it).
+	return cache_feature_enabled(.Iface)
 }
 
-// build_iface_enabled is ODINC_BUILD_IFACE: use the interface store to prune
-// packages while building too. On by default (ODINC_BUILD_IFACE=0 opts out,
-// ODINC_NO_CACHE still disables everything): with the interface and package
-// emission stores warm, a pruned build of bst/hello checks in ~45 ms instead
-// of ~110 and completes without a retry. An attempt that cannot replay every
-// procedure of a pruned package falls back to one full build, never a loop.
+// build_iface_enabled is the "build_iface" ODINC_CACHE feature: use the
+// interface store to prune packages while building too. On by default
+// (ODINC_CACHE=all,-build_iface opts out, ODINC_NO_CACHE still disables
+// everything): with the interface and package emission stores warm, a pruned
+// build of bst/hello checks in ~45 ms instead of ~110 and completes without a
+// retry. An attempt that cannot replay every procedure of a pruned package
+// falls back to one full build, never a loop.
 build_iface_enabled :: proc() -> bool {
-	v, ok := os.lookup_env("ODINC_BUILD_IFACE", context.allocator)
-	if !ok || v == "" {
-		return true
-	}
-	return v != "0"
+	return cache_feature_enabled(.Build_Iface)
 }
 
 // interface_keys derives one key per loaded package (index 0 is the main
