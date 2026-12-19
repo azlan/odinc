@@ -154,6 +154,8 @@ er_struct_data :: proc(r: ^Export_Reader) -> Struct_Data {
 		f.is_using = er_bool(r)
 		f.is_subtype = er_bool(r)
 		f.tag = er_string(r)
+		f.bit_offset = er_u16(r)
+		f.bit_width = er_u16(r)
 		if r.err != .None {
 			break
 		}
@@ -166,6 +168,8 @@ er_struct_data :: proc(r: ^Export_Reader) -> Struct_Data {
 	sd.is_raw_union = er_bool(r)
 	sd.is_packed = er_bool(r)
 	sd.align_override = er_int(r)
+	sd.is_bit_field = er_bool(r)
+	sd.bit_backing = er_id(r)
 	return sd
 }
 
@@ -431,6 +435,8 @@ import_struct_side :: proc(st: ^Import_State, src_index: int) -> int {
 			name       = strings.clone(f.name),
 			type       = f.type,
 			offset     = f.offset,
+			bit_offset = f.bit_offset,
+			bit_width  = f.bit_width,
 			is_using   = f.is_using,
 			is_subtype = f.is_subtype,
 			tag        = strings.clone(f.tag),
@@ -889,6 +895,17 @@ remap_id :: proc(v: ID, remap: []ID) -> ID {
 	return INVALID
 }
 
+// restore_map_string_id replaces dst with src (IDs relocated), unlike the
+// merge importer which must keep the target's existing entries.
+@(private)
+restore_map_string_id :: proc(dst: ^map[string]ID, src: map[string]ID, remap: []ID) {
+	delete(dst^)
+	dst^ = make(map[string]ID, len(src))
+	for k, v in src {
+		dst^[strings.clone(k)] = remap_id(v, remap)
+	}
+}
+
 @(private)
 merge_map_string_id :: proc(dst: ^map[string]ID, src: map[string]ID, remap: []ID) -> bool {
 	for k, v in src {
@@ -993,14 +1010,25 @@ merge_anon_enum_members :: proc(dst: ^map[ID][]Anon_Enum_Member, src: map[ID][]A
 }
 
 @(private)
-import_merge_maps :: proc(st: ^Import_State) -> bool {
+import_merge_maps :: proc(st: ^Import_State, exact: bool = false) -> bool {
 	t := st.t
 	m := &st.data.maps
-	if !merge_map_string_id(&t.aliases, m.aliases, st.remap) { return false }
-	if !merge_map_string_id(&t.named_ids, m.named_ids, st.remap) { return false }
-	invalidate_nominal_names(t)
-	if !merge_map_string_id(&t.suffix_ids, m.suffix_ids, st.remap) { return false }
-	if !merge_map_string_id(&t.anon_struct_shapes, m.anon_struct_shapes, st.remap) { return false }
+	if exact {
+		// Exact restore: the payload is the complete map state of the source
+		// table, including sentinel values (-1 for ambiguous names) that a
+		// merge would refuse to reconcile with the builtin prefix.
+		restore_map_string_id(&t.aliases, m.aliases, st.remap)
+		restore_map_string_id(&t.named_ids, m.named_ids, st.remap)
+		invalidate_nominal_names(t)
+		restore_map_string_id(&t.suffix_ids, m.suffix_ids, st.remap)
+		restore_map_string_id(&t.anon_struct_shapes, m.anon_struct_shapes, st.remap)
+	} else {
+		if !merge_map_string_id(&t.aliases, m.aliases, st.remap) { return false }
+		if !merge_map_string_id(&t.named_ids, m.named_ids, st.remap) { return false }
+		invalidate_nominal_names(t)
+		if !merge_map_string_id(&t.suffix_ids, m.suffix_ids, st.remap) { return false }
+		if !merge_map_string_id(&t.anon_struct_shapes, m.anon_struct_shapes, st.remap) { return false }
+	}
 	if !merge_map_string_int(&t.array_len_consts, m.array_len_consts) { return false }
 	if !merge_map_string_int(&t.const_array_lens, m.const_array_lens) { return false }
 	if !merge_map_string_string(&t.string_consts, m.string_consts) { return false }
@@ -1018,12 +1046,129 @@ import_merge_maps :: proc(st: ^Import_State) -> bool {
 	return true
 }
 
+// import_identity restores a complete exported table verbatim into a
+// pristine (builtin-prefix-only) table: every source info keeps its ID, no
+// composite collapsing/shifting happens, and the intern maps are restored
+// wholesale. Session restore requires this: checked trees store type IDs
+// from the source table, so any ID shift would silently repoint them.
+@(private)
+import_identity :: proc(t: ^Table, dm: ^Import_Data, bp: ^Builtin_Prefix) -> Export_Error {
+	st: Import_State
+	st.t = t
+	st.data = dm
+	st.base_infos = bp.infos
+	st.remap = make([]ID, len(dm.infos))
+	defer delete(st.remap)
+	for i in 0 ..< len(dm.infos) {
+		st.remap[i] = ID(i)
+	}
+	for i in bp.infos ..< len(dm.infos) {
+		src := dm.infos[i]
+		info := src
+		info.name = strings.clone(src.name)
+		info.owns_name = true
+		append_fast(&t.infos, info)
+	}
+	for si in bp.structs ..< len(dm.structs) {
+		ss := dm.structs[si]
+		sd := ss
+		sd.fields = make([dynamic]Field, len(ss.fields))
+		for f, j in ss.fields {
+			sd.fields[j] = Field{
+				name       = strings.clone(f.name),
+				type       = f.type,
+				offset     = f.offset,
+				bit_offset = f.bit_offset,
+				bit_width  = f.bit_width,
+				is_using   = f.is_using,
+				is_subtype = f.is_subtype,
+				tag        = strings.clone(f.tag),
+			}
+		}
+		append_fast(&t.structs, sd)
+	}
+	for ui in bp.unions ..< len(dm.unions) {
+		su := dm.unions[ui]
+		ud := su
+		ud.variants = make([dynamic]ID, len(su.variants))
+		for v, j in su.variants {
+			ud.variants[j] = v
+		}
+		append_fast(&t.unions, ud)
+	}
+	for pi in bp.procs ..< len(dm.procs) {
+		pd := dm.procs[pi]
+		nd := pd
+		nd.params = make([dynamic]ID, len(pd.params))
+		for v, j in pd.params {
+			nd.params[j] = v
+		}
+		nd.returns = make([dynamic]ID, len(pd.returns))
+		for v, j in pd.returns {
+			nd.returns[j] = v
+		}
+		if len(pd.param_names) > 0 {
+			nd.param_names = make([]string, len(pd.param_names))
+			for sname, j in pd.param_names {
+				nd.param_names[j] = strings.clone(sname)
+			}
+		}
+		nd.defaults = nil
+		append_fast(&t.proc_types, nd)
+	}
+	n_pi0 := len(t.proc_infos)
+	for pid in dm.proc_infos[n_pi0:] {
+		append_fast(&t.proc_infos, pid)
+	}
+	// Intern maps are restored wholesale, dropping entries whose value is
+	// not a valid info index: a heavily mutated source table can contain
+	// dangling entries (values past the end of infos) that are unreachable
+	// by lookup in the source but would become findable here and poison
+	// later interning. Dropped entries are simply re-interned on demand.
+	restore_map_id_id(&t.pointer_ids, dm.maps.pointer_ids, len(dm.infos))
+	restore_map_id_id(&t.multi_pointer_ids, dm.maps.multi_pointer_ids, len(dm.infos))
+	restore_map_id_id(&t.slice_ids, dm.maps.slice_ids, len(dm.infos))
+	restore_map_id_id(&t.dynamic_ids, dm.maps.dynamic_ids, len(dm.infos))
+	restore_map_int_id(&t.array_ids, dm.maps.array_ids, len(dm.infos))
+	restore_map_int_id(&t.enum_array_ids, dm.maps.enum_array_ids, len(dm.infos))
+	restore_map_string_id(&t.bit_set_ids, dm.maps.bit_set_ids, st.remap)
+	restore_map_int_id(&t.simd_ids, dm.maps.simd_ids, len(dm.infos))
+	restore_map_string_id(&t.matrix_ids, dm.maps.matrix_ids, st.remap)
+	restore_map_int_id(&t.map_ids, dm.maps.map_ids, len(dm.infos))
+	if !import_merge_maps(&st, true) {
+		return .Prefix_Mismatch
+	}
+	return .None
+}
+
+@(private)
+restore_map_id_id :: proc(dst: ^map[ID]ID, src: map[ID]ID, n_infos: int) {
+	delete(dst^)
+	dst^ = make(map[ID]ID, len(src))
+	for k, v in src {
+		if v >= 0 && int(v) < n_infos {
+			dst^[k] = v
+		}
+	}
+}
+
+@(private)
+restore_map_int_id :: proc(dst: ^map[int]ID, src: map[int]ID, n_infos: int) {
+	delete(dst^)
+	dst^ = make(map[int]ID, len(src))
+	for k, v in src {
+		if v >= 0 && int(v) < n_infos {
+			dst^[k] = v
+		}
+	}
+}
+
 // import_table merges export data into t. t must contain the builtin prefix
 // (any table_init table does); everything beyond it is merged by identity:
 // named types are reused by name, composites by interning, aggregates are
 // patched after materialization. Importing the same data twice is idempotent.
 // All imported strings are copied, so the input buffer may be freed.
-import_table :: proc(t: ^Table, data: []u8) -> Export_Error {
+import_table :: proc(t: ^Table, data: []u8, exact_maps: bool = false, identity: bool = false) -> Export_Error {
 	if len(data) < EXPORT_HEADER_SIZE {
 		return .Truncated
 	}
@@ -1155,11 +1300,11 @@ import_table :: proc(t: ^Table, data: []u8) -> Export_Error {
 		}
 		r.pos += length
 	}
-	return import_merge(t, &dm)
+	return import_merge(t, &dm, exact_maps, identity)
 }
 
 @(private)
-import_merge :: proc(t: ^Table, dm: ^Import_Data) -> Export_Error {
+import_merge :: proc(t: ^Table, dm: ^Import_Data, exact_maps: bool = false, identity: bool = false) -> Export_Error {
 	bp := builtin_prefix()
 	if len(t.infos) < bp.infos || len(dm.infos) < bp.infos {
 		return .Prefix_Mismatch
@@ -1188,6 +1333,11 @@ import_merge :: proc(t: ^Table, dm: ^Import_Data) -> Export_Error {
 		if !union_data_equal(dm.unions[i], t.unions[i]) {
 			return .Prefix_Mismatch
 		}
+	}
+
+	if identity && len(t.infos) == bp.infos && len(t.structs) == bp.structs &&
+	   len(t.proc_types) == bp.procs && len(t.unions) == bp.unions {
+		return import_identity(t, dm, &bp)
 	}
 
 	st: Import_State
@@ -1254,7 +1404,7 @@ import_merge :: proc(t: ^Table, dm: ^Import_Data) -> Export_Error {
 	if st.err != .None {
 		return st.err
 	}
-	if !import_merge_maps(&st) {
+	if !import_merge_maps(&st, exact_maps) {
 		return .Prefix_Mismatch
 	}
 	return .None

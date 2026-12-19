@@ -10,6 +10,11 @@
 //
 // Format (little-endian):
 //
+//	v2 (current): struct fields also carry bit_offset/bit_width and
+//	  Struct_Data carries is_bit_field/bit_backing (dropped by v1, which
+//	  mis-emitted bit_field literals after an interface/session restore).
+//	v1: no bit-field data.
+//
 //	header: magic[8] "ODINXD01", u16 version, u16 flags
 //	core payload:
 //	  infos (u32 count, then each Info)
@@ -55,7 +60,7 @@ Export_Error :: enum {
 }
 
 EXPORT_MAGIC :: [8]u8{'O', 'D', 'I', 'N', 'X', 'D', '0', '1'}
-EXPORT_FORMAT_VERSION :: u16(1)
+EXPORT_FORMAT_VERSION :: u16(2)
 EXPORT_HEADER_SIZE :: 12
 EXPORT_SECTION_HEADER_SIZE :: 6
 EXPORT_FLAGS_SUPPORTED :: u16(0)
@@ -219,7 +224,10 @@ er_bool :: proc(r: ^Export_Reader) -> bool {
 
 @(private)
 er_id :: proc(r: ^Export_Reader) -> ID {
-	return ID(er_u32(r))
+	// IDs travel as 32-bit words, but ID is a signed int and negative values
+	// are sentinels (INVALID, ambiguity markers in the name maps): sign-extend
+	// so -1 comes back as -1 and not as 4294967295.
+	return ID(i32(er_u32(r)))
 }
 
 @(private)
@@ -296,6 +304,8 @@ ew_struct_data :: proc(w: ^[dynamic]u8, sd: Struct_Data) {
 		ew_bool(w, f.is_using)
 		ew_bool(w, f.is_subtype)
 		ew_string(w, f.tag)
+		ew_u16(w, f.bit_offset)
+		ew_u16(w, f.bit_width)
 	}
 	ew_int(w, sd.size)
 	ew_int(w, sd.align)
@@ -303,6 +313,8 @@ ew_struct_data :: proc(w: ^[dynamic]u8, sd: Struct_Data) {
 	ew_bool(w, sd.is_raw_union)
 	ew_bool(w, sd.is_packed)
 	ew_int(w, sd.align_override)
+	ew_bool(w, sd.is_bit_field)
+	ew_id(w, sd.bit_backing)
 }
 
 @(private)
@@ -341,20 +353,20 @@ ew_union_data :: proc(w: ^[dynamic]u8, ud: Union_Data) {
 	ew_bool(w, ud.complete)
 }
 
+// The map helpers below collect keys into a fresh list before writing:
+// iterating a heavily mutated map can yield more live buckets than len(m)
+// reports (observed in array_ids), so len(m) must never be trusted for
+// indexing. The written count is the collected count; the importer
+// bounds-checks every count and hash validation rejects any mismatch.
 @(private)
 ew_map_string_id :: proc(w: ^[dynamic]u8, m: map[string]ID) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]string, len(m))
+	keys: [dynamic]string
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		append(&keys, k)
 	}
-	slice.sort(keys)
+	ew_u32(w, u32(len(keys)))
+	slice.sort(keys[:])
 	for k in keys {
 		ew_string(w, k)
 		ew_id(w, m[k])
@@ -363,18 +375,13 @@ ew_map_string_id :: proc(w: ^[dynamic]u8, m: map[string]ID) {
 
 @(private)
 ew_map_id_id :: proc(w: ^[dynamic]u8, m: map[ID]ID) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]ID, len(m))
+	keys: [dynamic]ID
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		append(&keys, k)
 	}
-	slice.sort(keys)
+	ew_u32(w, u32(len(keys)))
+	slice.sort(keys[:])
 	for k in keys {
 		ew_id(w, k)
 		ew_id(w, m[k])
@@ -383,18 +390,13 @@ ew_map_id_id :: proc(w: ^[dynamic]u8, m: map[ID]ID) {
 
 @(private)
 ew_map_int_id :: proc(w: ^[dynamic]u8, m: map[int]ID) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]int, len(m))
+	keys: [dynamic]int
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		append(&keys, k)
 	}
-	slice.sort(keys)
+	ew_u32(w, u32(len(keys)))
+	slice.sort(keys[:])
 	for k in keys {
 		ew_int(w, k)
 		ew_id(w, m[k])
@@ -403,18 +405,13 @@ ew_map_int_id :: proc(w: ^[dynamic]u8, m: map[int]ID) {
 
 @(private)
 ew_map_string_int :: proc(w: ^[dynamic]u8, m: map[string]int) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]string, len(m))
+	keys: [dynamic]string
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		append(&keys, k)
 	}
-	slice.sort(keys)
+	ew_u32(w, u32(len(keys)))
+	slice.sort(keys[:])
 	for k in keys {
 		ew_string(w, k)
 		ew_int(w, m[k])
@@ -423,18 +420,13 @@ ew_map_string_int :: proc(w: ^[dynamic]u8, m: map[string]int) {
 
 @(private)
 ew_map_string_string :: proc(w: ^[dynamic]u8, m: map[string]string) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]string, len(m))
+	keys: [dynamic]string
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		append(&keys, k)
 	}
-	slice.sort(keys)
+	ew_u32(w, u32(len(keys)))
+	slice.sort(keys[:])
 	for k in keys {
 		ew_string(w, k)
 		ew_string(w, m[k])
@@ -443,18 +435,13 @@ ew_map_string_string :: proc(w: ^[dynamic]u8, m: map[string]string) {
 
 @(private)
 ew_map_string_u64 :: proc(w: ^[dynamic]u8, m: map[string]u64) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]string, len(m))
+	keys: [dynamic]string
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		append(&keys, k)
 	}
-	slice.sort(keys)
+	ew_u32(w, u32(len(keys)))
+	slice.sort(keys[:])
 	for k in keys {
 		ew_string(w, k)
 		ew_u64(w, m[k])
@@ -463,18 +450,13 @@ ew_map_string_u64 :: proc(w: ^[dynamic]u8, m: map[string]u64) {
 
 @(private)
 ew_map_id_members :: proc(w: ^[dynamic]u8, m: map[ID][]Anon_Enum_Member) {
-	ew_u32(w, u32(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]ID, len(m))
+	keys: [dynamic]ID
 	defer delete(keys)
-	i := 0
 	for k in m {
-		keys[i] = k
-		i += 1
+		append(&keys, k)
 	}
-	slice.sort(keys)
+	ew_u32(w, u32(len(keys)))
+	slice.sort(keys[:])
 	for k in keys {
 		ew_id(w, k)
 		members := m[k]
@@ -489,9 +471,12 @@ ew_map_id_members :: proc(w: ^[dynamic]u8, m: map[ID][]Anon_Enum_Member) {
 // export_table serializes the persistent state of t. The returned bytes are
 // owned by the caller (free with delete). It fails with .Unsupported_State
 // when the table holds AST-backed generic templates, which belong to the
-// package AST interface rather than the type table.
-export_table :: proc(t: ^Table) -> (data: []u8, err: Export_Error) {
-	if len(t.generic_structs) > 0 || len(t.generic_unions) > 0 {
+// package AST interface rather than the type table - unless
+// omit_generic_templates is set, in which case they are left out and the
+// importer is expected to re-create them from the AST (the persistent daemon
+// session does exactly that).
+export_table :: proc(t: ^Table, omit_generic_templates: bool = false) -> (data: []u8, err: Export_Error) {
+	if !omit_generic_templates && (len(t.generic_structs) > 0 || len(t.generic_unions) > 0) {
 		return nil, .Unsupported_State
 	}
 	w: [dynamic]u8
