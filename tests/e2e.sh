@@ -444,6 +444,146 @@ ODIN_EOF
 	pass=$((pass + 1))
 }
 
+# Multiple results from a foreign (C ABI) procedure: the tuple of results is
+# classified like a struct. Up to two eightbytes come back in RAX/RDX and
+# XMM0/XMM1, larger tuples through a hidden result pointer in RDI. Each case
+# checks the value a C function of the matching shape stored.
+foreign_multi_return() {
+	local name="foreign_multi_return"
+	if ! command -v cc >/dev/null 2>&1; then
+		echo "ok   $name (skipped: cc not found)"
+		return
+	fi
+	cat > "$TMP/$name.c" <<'CEOF'
+#include <stdint.h>
+
+typedef struct { uint64_t a; uint32_t b; } S_u64_u32;
+S_u64_u32 c_u64_u32(void) { S_u64_u32 s = {0x1122334455667788ull, 0xAABBCCDDu}; return s; }
+
+typedef struct { uint32_t a; uint32_t b; } S_u32_u32;
+S_u32_u32 c_u32_u32(void) { S_u32_u32 s = {0x11112222u, 0x33334444u}; return s; }
+
+typedef struct { double a; double b; } S_f64_f64;
+S_f64_f64 c_f64_f64(void) { S_f64_f64 s = {1.5, 2.5}; return s; }
+
+typedef struct { float a; float b; } S_f32_f32;
+S_f32_f32 c_f32_f32(void) { S_f32_f32 s = {3.5f, 4.5f}; return s; }
+
+typedef struct { int32_t a; _Bool b; } S_i32_bool;
+S_i32_bool c_i32_bool(void) { S_i32_bool s = {-7, 1}; return s; }
+
+typedef struct { int64_t a; double b; } S_i64_f64;
+S_i64_f64 c_i64_f64(void) { S_i64_f64 s = {1234567890123ll, 9.25}; return s; }
+
+typedef struct { double a; int64_t b; } S_f64_i64;
+S_f64_i64 c_f64_i64(void) { S_f64_i64 s = {6.75, -987654321ll}; return s; }
+
+typedef struct { float a; int32_t b; } S_f32_i32;
+S_f32_i32 c_f32_i32(void) { S_f32_i32 s = {1.25f, -99}; return s; }
+
+typedef struct { uint8_t a; uint8_t b; } S_u8_u8;
+S_u8_u8 c_u8_u8(void) { S_u8_u8 s = {0x11, 0x22}; return s; }
+
+typedef struct { uint32_t a; uint32_t b; uint32_t c; } S_3xu32;
+S_3xu32 c_3xu32(void) { S_3xu32 s = {0x01020304u, 0x05060708u, 0x090A0B0Cu}; return s; }
+
+typedef struct { uint64_t a; uint64_t b; uint64_t c; } S_3xu64;
+S_3xu64 c_3xu64(void) { S_3xu64 s = {11, 22, 33}; return s; }
+
+typedef struct { uint64_t a; uint32_t b; uint32_t c; uint32_t d; uint32_t e; } S_big;
+S_big c_big(void) { S_big s = {1, 2, 3, 4, 5}; return s; }
+
+typedef struct { uint64_t a; float b; float c; } S_u64_f32_f32;
+S_u64_f32_f32 c_u64_f32_f32(void) { S_u64_f32_f32 s = {0xDEADBEEFCAFEBABEull, 2.5f, 3.5f}; return s; }
+CEOF
+	if ! cc -c "$TMP/$name.c" -o "$TMP/$name.o" 2>"$TMP/$name.ccerr"; then
+		echo "FAIL $name: C compile failed" >&2
+		cat "$TMP/$name.ccerr" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	cat > "$TMP/$name.odin" <<'ODIN_EOF'
+package main
+
+foreign import cobj "foreign_multi_return.o"
+
+foreign cobj {
+	c_u64_u32     :: proc() -> (u64, u32) ---
+	c_u32_u32     :: proc() -> (u32, u32) ---
+	c_f64_f64     :: proc() -> (f64, f64) ---
+	c_f32_f32     :: proc() -> (f32, f32) ---
+	c_i32_bool    :: proc() -> (i32, bool) ---
+	c_i64_f64     :: proc() -> (i64, f64) ---
+	c_f64_i64     :: proc() -> (f64, i64) ---
+	c_f32_i32     :: proc() -> (f32, i32) ---
+	c_u8_u8       :: proc() -> (u8, u8) ---
+	c_3xu32       :: proc() -> (u32, u32, u32) ---
+	c_3xu64       :: proc() -> (u64, u64, u64) ---
+	c_big         :: proc() -> (u64, u32, u32, u32, u32) ---
+	c_u64_f32_f32 :: proc() -> (u64, f32, f32) ---
+}
+
+main :: proc() -> int {
+	a, b := c_u64_u32()
+	if a != 0x1122334455667788 || b != 0xAABBCCDD { return 1 }
+	c, d := c_u32_u32()
+	if c != 0x11112222 || d != 0x33334444 { return 2 }
+	e, f := c_f64_f64()
+	if e != 1.5 || f != 2.5 { return 3 }
+	g, h := c_f32_f32()
+	if g != 3.5 || h != 4.5 { return 4 }
+	i, j := c_i32_bool()
+	if i != -7 || !j { return 5 }
+	k, l := c_i64_f64()
+	if k != 1234567890123 || l != 9.25 { return 6 }
+	m, n := c_f64_i64()
+	if m != 6.75 || n != -987654321 { return 7 }
+	o, p := c_f32_i32()
+	if o != 1.25 || p != -99 { return 8 }
+	q, r := c_u8_u8()
+	if q != 0x11 || r != 0x22 { return 9 }
+	s, t, u := c_3xu32()
+	if s != 0x01020304 || t != 0x05060708 || u != 0x090A0B0C { return 10 }
+	v, w, x := c_3xu64()
+	if v != 11 || w != 22 || x != 33 { return 11 }
+	y, z, aa, bb, cc := c_big()
+	if y != 1 || z != 2 || aa != 3 || bb != 4 || cc != 5 { return 12 }
+	dd, ee, ff := c_u64_f32_f32()
+	if dd != 0xDEADBEEFCAFEBABE || ee != 2.5 || ff != 3.5 { return 13 }
+	return 0
+}
+ODIN_EOF
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -o "$TMP/$name" 2>"$TMP/$name.err"; then
+		echo "FAIL $name: compile failed" >&2
+		cat "$TMP/$name.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local got
+	if "$TMP/$name"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name: expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	# The SSA backend falls back to the direct emitter for foreign calls; the
+	# result must still be identical.
+	if ! "$ODIN_BIN" build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/$name-ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if "$TMP/$name-ssa"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (C ABI multiple results: registers, SSE and hidden pointer)"
+	pass=$((pass + 1))
+}
+
 # f16 across the C ABI: scalar and aggregate parameters/results, stack-passed
 # arguments and an exported Odin f16 callback. The C bodies only pass values
 # through (no _Float16 arithmetic), so no compiler-rt helpers are needed.
@@ -2245,6 +2385,7 @@ static_build_without_tools
 dynamic_build_without_tools
 export_c_callback
 export_c_data
+foreign_multi_return
 f16_c_abi
 abi_stack_layout
 abi_vector_packing
