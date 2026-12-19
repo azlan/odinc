@@ -10568,6 +10568,44 @@ main :: proc() -> int {
 	return 42
 }'
 
+# An array of matrices combines with a matrix (or another such array) element
+# by element, compound assignment included.
+build_and_run matrix_array_broadcast 42 'package main
+M :: matrix[2,2]f32
+main :: proc() -> int {
+	a := [2]M{{0, 1, 2, 3}, {4, 5, 6, 7}}
+	b := M{10, 10, 10, 10}
+	apb := a + b
+	if apb[0][0,0] != 10 || apb[0][0,1] != 11 || apb[1][1,1] != 17 { return 1 }
+	bma := b - a
+	if bma[0][0,1] != 9 || bma[1][1,1] != 3 { return 2 }
+	abm := a * b
+	if abm[0][0,0] != 10 || abm[0][1,1] != 50 || abm[1][0,0] != 90 { return 3 }
+	ba := b * a
+	if ba[0][0,0] != 20 || ba[1][0,1] != 120 { return 4 }
+	aa := a * a
+	if aa[0][0,1] != 3 || aa[1][0,1] != 55 { return 5 }
+	a *= b
+	if a[0][0,0] != 10 || a[0][1,1] != 50 { return 6 }
+	return 42
+}'
+
+# A file-private call name ends in "$fileN": the last-segment base-name
+# fallback must not match an unrelated procedure that shares that suffix.
+build_and_run file_private_base_collision 42 'package main
+@(private="file")
+U :: union { int }
+@(private="file")
+take :: proc(count: int) -> int { return count + 100 }
+main :: proc() -> int {
+	x: U = U(5)
+	v, ok := x.(int)
+	if !ok { return 1 }
+	if v != 5 { return 2 }
+	if take(3) != 103 { return 3 }
+	return 42
+}'
+
 # bit_field member constants and promoted members through `using` extract
 # their bits from the storage word (reads and keyed writes).
 build_and_run bit_field_members_through_using 42 'package main

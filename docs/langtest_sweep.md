@@ -15,7 +15,7 @@ uses the official `run.sh` corpus generator instead (it needs clang).
 | suite | classification | detail |
 | --- | --- | --- |
 | `tests/internal` | **OUR_BUILD_FAIL** (partial) | 382 tests in 111 platform-relevant files. After the fixes below, the merged harness source builds except 5 `type_of(value)` errors in hoisted nested procedure signatures (all in test_signature_scope.odin, see remaining divergence 1); the subset does not yet build end to end, so no pass count is quoted. |
-| `tests/issues` | **mixed** | 284 directories processed (round 13 re-run at `1db55ae`): 107 PASS, 78 PASS (both reject), 54 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
+| `tests/issues` | **mixed** | 284 directories processed (round 16 re-run): 108 PASS, 78 PASS (both reject), 53 OUR_BUILD_FAIL, 35 ORACLE_FAIL (odinc accepts what the oracle rejects), 2 DIFF, 8 SKIP. Both DIFFs are non-defects (see below). The full table at the end is the first sweep's snapshot. |
 | `tests/parapoly` | **PASS** | 23 tests; the merged harness source builds and runs under odinc (PASSED 23) with the same output as the oracle. Fixed in this round: float brace literals through `[]$T`/`[$N]$T` (a speculative diagnostic leaked), untyped ternary arguments to poly params, mixed int/string/bool const params of a generic struct, the `append` builtin group with untyped braces, deferred selector/empty literals, `when ODIN_DEBUG` (build-context constants past index 17). |
 | `tests/parapoly_concurrency` | **SKIP** | `poly_stress.py` stress-tests the official compiler's *multithreaded* checker (deadlocks, races, nondeterminism across thread counts). odinc's checker is single threaded and has no equivalent failure mode. |
 | `tests/abi` | **OUR_BUILD_FAIL / DIFF** | The generated corpus (`abi_corpus.odin`, 229 tests) links against `abi_corpus_c.o`, whose C functions call back into `@(export)` Odin procs. `@(export)` is not implemented in odinc, so the link fails (`undefined reference to 'o_big_make'`). `com.odin` (3 tests, C++ method ABI) builds but `odin_calls_cpp` fails at runtime and the binary then segfaults. |
@@ -245,6 +245,15 @@ failure is a promoted bit_field member reached through `using`
 | 54 | `BF :: bit_field u32 { x: u32 | 16, y: u32 | 16 }`, `C :: BF{x = 5}` read back `C.y == 5` | bit_field members share one storage offset; constant writes wrote the whole value at that offset without masking/shifting, and constant reads (the field path and `decode_const_value_expr`) read the storage as the member's type | constant writes merge the masked, shifted member into the storage word (`const_eval_bit_field_into`); constant reads extract offset/width (sign-extended, bool from a non-zero payload), also for members promoted through `using` |
 
 `test_issue_4137` now passes completely (all 6 test procs).
+
+### Round 16 (file-private call bases, matrix-array broadcasting)
+
+| # | repro | root cause | fix |
+| --- | --- | --- | --- |
+| 55 | `U :: union { int }` and `take :: proc(...)` both `@(private="file")`, then `U(5)` | the `call_has_dollar` callee fallback looked a procedure up by `call_base_name(name)`, which is the LAST `$` segment - for a file-private name that is the artifact `file0`, so an unrelated procedure registered under the same artifact matched (the call silently became `take(5)`, and a parameter-count mismatch surfaced at the union call's position) | `declared_base_name` (first segment after the package prefix) must match before accepting the base-index hit |
+| 56 | `[2]matrix + matrix`, `b - a`, `a * b`, `b * a`, `a * a`, `a *= b`, nested `[2][2]matrix * matrix` | matrix binary checking only combined matrix-with-matrix or matrix-with-scalar at the top level | `mat_broadcast_op` recursively builds the element-wise operation (an array literal of per-element matrix binaries); compound assignment of an array of matrices desugars to that binary then assigns |
+
+Both directories now pass (`test_issue_const_array_broadcast`, `test_issue_6302`).
 
 ### tests/issues
 

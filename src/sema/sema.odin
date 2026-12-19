@@ -9363,6 +9363,28 @@ call_base_name :: #force_inline proc(name: string) -> string #no_bounds_check {
 	return name
 }
 
+// declared_base_name is the declared name of a possibly mangled symbol: the
+// first segment after an optional package prefix ("__pkg1$Foo$file0" -> "Foo").
+// Unlike call_base_name (the last segment), a file or instantiation suffix
+// ("$file0", "$T=int") never changes it.
+@(private)
+declared_base_name :: proc(name: string) -> string #no_bounds_check {
+	i := 0
+	if len(name) > 5 && name[:5] == "__pkg" {
+		for i < len(name) && name[i] != '$' {
+			i += 1
+		}
+		if i < len(name) {
+			i += 1
+		}
+	}
+	j := i
+	for j < len(name) && name[j] != '$' {
+		j += 1
+	}
+	return name[i:j]
+}
+
 register_proc_index :: proc(program: ^checked.Program, name: string, idx: int) {
 	if len(program.proc_first_by_name.hashes) == 0 {
 		// Grown on demand: the main proc loop presizes these before use.
@@ -18046,6 +18068,122 @@ const_int_value_fits :: proc(tt: ^types.Table, v: u64, want: types.ID) -> bool {
 	return false
 }
 
+// array_of_matrix_len reports whether `tid` is an array (possibly nested) whose
+// innermost element is a matrix, and returns the outermost length.
+@(private)
+array_of_matrix_len :: proc(tt: ^types.Table, tid: types.ID, depth: int) -> (n: int, ok: bool) {
+	if depth > 8 {
+		return 0, false
+	}
+	base := strip_distinct_id(tt, tid)
+	if types.kind_of(tt, base) != .Array {
+		return 0, false
+	}
+	info := types.info_of(tt, base)
+	if types.kind_of(tt, strip_distinct_id(tt, info.elem)) == .Matrix {
+		return info.array_len, true
+	}
+	return array_of_matrix_len(tt, info.elem, depth + 1)
+}
+
+@(private)
+is_array_of_matrix :: proc(tt: ^types.Table, tid: types.ID) -> bool {
+	_, ok := array_of_matrix_len(tt, tid, 0)
+	return ok
+}
+
+@(private)
+mat_broadcast_index :: proc(c: ^Checker, base: ^checked.Expr, elem: types.ID, i: int, pos: int) -> ^checked.Expr {
+	idx := new_expr(c)
+	idx.kind = .Int_Literal
+	idx.type = types.INT
+	idx.pos = pos
+	idx.int_value = u64(i)
+	out := new_expr(c)
+	out.kind = .Index
+	out.pos = pos
+	out.left = base
+	out.right = idx
+	out.type = elem
+	return out
+}
+
+// mat_broadcast_op builds the element-wise matrix operation for an array of
+// matrices combined with another array or a matrix (recursing through nested
+// arrays). Returns nil when the shapes do not combine.
+@(private)
+mat_broadcast_op :: proc(c: ^Checker, left, right: ^checked.Expr, op: ast.Binary_Op, pos: int) -> ^checked.Expr {
+	tt := &c.program.types
+	lb := strip_distinct_id(tt, left.type)
+	rb := strip_distinct_id(tt, right.type)
+	nl, l_arr := array_of_matrix_len(tt, lb, 0)
+	nr, r_arr := array_of_matrix_len(tt, rb, 0)
+	if l_arr || r_arr {
+		if l_arr && r_arr && nl != nr {
+			return nil
+		}
+		n := nl if l_arr else nr
+		linfo := types.info_of(tt, lb)
+		rinfo := types.info_of(tt, rb)
+		out := new_expr(c)
+		out.kind = .Array_Literal
+		out.pos = pos
+		out.args = make([]^checked.Expr, n)
+		for i in 0 ..< n {
+			el := left
+			if l_arr {
+				el = mat_broadcast_index(c, left, linfo.elem, i, pos)
+			}
+			er := right
+			if r_arr {
+				er = mat_broadcast_index(c, right, rinfo.elem, i, pos)
+			}
+			out.args[i] = mat_broadcast_op(c, el, er, op, pos)
+			if out.args[i] == nil {
+				return nil
+			}
+		}
+		res_elem := out.args[0].type
+		src_elem := linfo.elem if l_arr else rinfo.elem
+		src_type := left.type if l_arr else right.type
+		out.type = src_type if strip_distinct_id(tt, res_elem) == strip_distinct_id(tt, src_elem) else types.add_array(tt, res_elem, n)
+		return out
+	}
+	if types.kind_of(tt, lb) != .Matrix || types.kind_of(tt, rb) != .Matrix {
+		return nil
+	}
+	li := types.info_of(tt, lb)
+	ri := types.info_of(tt, rb)
+	res: types.ID = types.INVALID
+	#partial switch op {
+	case .Add, .Sub:
+		if lb == rb {
+			res = left.type
+		}
+	case .Mul:
+		if li.mat_cols == ri.mat_rows && strip_distinct_id(tt, li.elem) == strip_distinct_id(tt, ri.elem) && li.mat_row_major == ri.mat_row_major {
+			res_mm := types.add_matrix(tt, li.elem, li.mat_rows, ri.mat_cols, li.mat_row_major)
+			res = res_mm
+			if lb == res_mm {
+				res = left.type
+			} else if rb == res_mm {
+				res = right.type
+			}
+		}
+	}
+	if res == types.INVALID {
+		return nil
+	}
+	bin := new_expr(c)
+	bin.kind = .Binary
+	bin.pos = pos
+	bin.binary_op = checked.Binary_Op(op)
+	bin.left = left
+	bin.right = right
+	bin.type = res
+	return bin
+}
+
 coerce_expr :: proc(c: ^Checker, expr: ^checked.Expr, want: types.ID) -> bool {
 	if expr.type == types.INT && want == types.INT {
 		if expr.kind == .Int_Literal {
@@ -21488,11 +21626,105 @@ diag.add(c.diags, e.pos, "range bound has type %s, expected %s", type_name(&c.pr
 			rb_m := strip_distinct_id(&c.program.types, right.type)
 			lk_m := types.kind_of(&c.program.types, lb_m)
 			rk_m := types.kind_of(&c.program.types, rb_m)
+			if (e.binary_op == .Add || e.binary_op == .Sub || e.binary_op == .Mul) && (is_array_of_matrix(&c.program.types, lb_m) || is_array_of_matrix(&c.program.types, rb_m)) {
+				// `[N]matrix OP matrix` (either side, any nesting): apply the
+				// matrix operation to every element of the array.
+				if mb_am := mat_broadcast_op(c, left, right, e.binary_op, e.pos); mb_am != nil {
+					return mb_am
+				}
+			}
 			if lk_m == .Matrix || rk_m == .Matrix {
 				mat_elem_ok :: proc(c2: ^Checker, ex: ^checked.Expr, eid: types.ID) -> bool {
 					if ex.type == eid { return true }
 					if ex.kind == .Int_Literal || ex.kind == .Float_Literal { return true }
 					return false
+				}
+				{
+					// `[N]matrix OP matrix` (either side): apply the matrix
+					// operation to every element of the array.
+					arr_side_m: types.ID = types.INVALID
+					if lk_m == .Array && types.kind_of(&c.program.types, types.elem_of(&c.program.types, lb_m)) == .Matrix {
+						arr_side_m = lb_m
+					} else if rk_m == .Array && types.kind_of(&c.program.types, types.elem_of(&c.program.types, rb_m)) == .Matrix {
+						arr_side_m = rb_m
+					}
+					if arr_side_m != types.INVALID && (e.binary_op == .Add || e.binary_op == .Sub || e.binary_op == .Mul) {
+						ainfo_m := types.info_of(&c.program.types, arr_side_m)
+						elem_m := strip_distinct_id(&c.program.types, ainfo_m.elem)
+						res_elem: types.ID = types.INVALID
+						if e.binary_op == .Add || e.binary_op == .Sub {
+							other_m := right if arr_side_m == lb_m else left
+							if strip_distinct_id(&c.program.types, other_m.type) == elem_m {
+								res_elem = elem_m
+							}
+						} else {
+							l_el := elem_m
+							r_el := elem_m
+							if lk_m == .Array {
+								l_el = strip_distinct_id(&c.program.types, types.info_of(&c.program.types, lb_m).elem)
+							} else {
+								l_el = strip_distinct_id(&c.program.types, left.type)
+							}
+							if rk_m == .Array {
+								r_el = strip_distinct_id(&c.program.types, types.info_of(&c.program.types, rb_m).elem)
+							} else {
+								r_el = strip_distinct_id(&c.program.types, right.type)
+							}
+							li_m := types.info_of(&c.program.types, l_el)
+							ri_m := types.info_of(&c.program.types, r_el)
+							if types.kind_of(&c.program.types, l_el) == .Matrix && types.kind_of(&c.program.types, r_el) == .Matrix && li_m.mat_cols == ri_m.mat_rows && strip_distinct_id(&c.program.types, li_m.elem) == strip_distinct_id(&c.program.types, ri_m.elem) && li_m.mat_row_major == ri_m.mat_row_major {
+								res_elem = types.add_matrix(&c.program.types, li_m.elem, li_m.mat_rows, ri_m.mat_cols, li_m.mat_row_major)
+							}
+						}
+						if res_elem != types.INVALID {
+							out_m := new_expr(c)
+							out_m.kind = .Array_Literal
+							out_m.pos = e.pos
+							out_m.type = arr_side_m if res_elem == ainfo_m.elem else types.add_array(&c.program.types, res_elem, ainfo_m.array_len)
+							out_m.args = make([]^checked.Expr, ainfo_m.array_len)
+							for i_m in 0 ..< ainfo_m.array_len {
+								el_m := left
+								if lk_m == .Array {
+									idx_m := new_expr(c)
+									idx_m.kind = .Int_Literal
+									idx_m.type = types.INT
+									idx_m.pos = e.pos
+									idx_m.int_value = u64(i_m)
+									ie_m := new_expr(c)
+									ie_m.kind = .Index
+									ie_m.pos = e.pos
+									ie_m.left = left
+									ie_m.right = idx_m
+									ie_m.type = types.elem_of(&c.program.types, lb_m)
+									el_m = ie_m
+								}
+								er_m := right
+								if rk_m == .Array {
+									idx_m2 := new_expr(c)
+									idx_m2.kind = .Int_Literal
+									idx_m2.type = types.INT
+									idx_m2.pos = e.pos
+									idx_m2.int_value = u64(i_m)
+									ie_m2 := new_expr(c)
+									ie_m2.kind = .Index
+									ie_m2.pos = e.pos
+									ie_m2.left = right
+									ie_m2.right = idx_m2
+									ie_m2.type = types.elem_of(&c.program.types, rb_m)
+									er_m = ie_m2
+								}
+								eb_m := new_expr(c)
+								eb_m.kind = .Binary
+								eb_m.pos = e.pos
+								eb_m.binary_op = checked.Binary_Op(e.binary_op)
+								eb_m.left = el_m
+								eb_m.right = er_m
+								eb_m.type = res_elem
+								out_m.args[i_m] = eb_m
+							}
+							return out_m
+						}
+					}
 				}
 				switch e.binary_op {
 				case .Add, .Sub:
@@ -25589,7 +25821,10 @@ diag.add(c.diags, e.pos, "cannot infer polymorphic type arguments for '%s'", e.n
 			if callee_index < 0 {
 				if call_has_dollar && !call_is_builtin && !is_intrinsic_base_name(call_cb) {
 					if len(c.program.proc_base_index.hashes) > 0 {
-						if bidx, bok := strtab.get(&c.program.proc_base_index, call_cb); bok && bidx >= 0 {
+						// call_cb is the LAST '$' segment, which for a suffixed
+						// name is an artifact ("$file0", "$T=int"): never match
+						// a procedure whose declared base differs.
+						if bidx, bok := strtab.get(&c.program.proc_base_index, call_cb); bok && bidx >= 0 && declared_base_name(c.program.procs[bidx].name) == declared_base_name(e.name) {
 							callee_index = bidx
 						}
 					} else {
@@ -31637,6 +31872,21 @@ diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s
 				return nil, false
 			}
 		} else {
+			if (stmt.assign_op == .Add || stmt.assign_op == .Sub || stmt.assign_op == .Mul) && is_array_of_matrix(&c.program.types, lhs.type) {
+				// `a *= b` on an array of matrices: rewrites to `a = a * b`,
+				// where the binary broadcast builds the per-element operation.
+				bin_ca := ast.Binary_Op.Mul
+				if stmt.assign_op == .Add { bin_ca = .Add } else if stmt.assign_op == .Sub { bin_ca = .Sub }
+				if mb_ca := mat_broadcast_op(c, lhs, rhs, bin_ca, stmt.pos); mb_ca != nil {
+					if !coerce_expr(c, mb_ca, lhs.type) {
+						diag.add(c.diags, stmt.pos, "cannot assign value of type %s to target of type %s", type_name(&c.program.types, mb_ca.type), type_name(&c.program.types, lhs.type))
+						return nil, false
+					}
+					s.assign_op = .Set
+					s.expr = mb_ca
+					return s, true
+				}
+			}
 			if types.is_integer(&c.program.types, lhs.type) && rhs.type == types.INT {
 				_, _, is_neg_lit := negative_int_literal_magnitude(rhs)
 				if rhs.kind == .Int_Literal || is_neg_lit {
