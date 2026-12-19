@@ -966,6 +966,52 @@ build_and_run_both() { e2e_run_async _e2e_build_and_run_both "$@"; }
 expect_reject() { e2e_run_async _e2e_expect_reject "$@"; }
 build_and_run_output() { e2e_run_async _e2e_build_and_run_output "$@"; }
 build_and_run_with_binary_needle() { e2e_run_async _e2e_build_and_run_with_binary_needle "$@"; }
+
+# SSA backend on 16-byte SIMD (#simd[4]u32) values: the Vec128 slice. The
+# program is self-checking (exit 0 = every lane matches a scalar reference);
+# the SSA debug log must also show the vector procedures were really
+# SSA-emitted, not silently fell back to the direct emitter.
+_e2e_ssa_vec_and_direct() {
+	local name="$1" text="$2"
+	printf '%s\n' "$text" > "$TMP/$name.odin"
+	if ! ODINC_SSA_DEBUG=1 odinc_bin build "$TMP/$name.odin" -backend:ssa -o "$TMP/$name-ssa" 2>"$TMP/$name-ssa.err"; then
+		echo "FAIL $name (ssa): compile failed" >&2
+		cat "$TMP/$name-ssa.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	local want_proc
+	for want_proc in dq_round shift_checks; do
+		if ! grep -q "ssa emit: $want_proc" "$TMP/$name-ssa.err"; then
+			echo "FAIL $name: $want_proc was not SSA-emitted" >&2
+			grep -E "ssa (fallback|lower failed|select failed): $want_proc" "$TMP/$name-ssa.err" >&2 || true
+			fail=$((fail + 1))
+			return
+		fi
+	done
+	local got
+	if run_bin "$TMP/$name-ssa"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name (ssa): expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! odinc_bin build "$TMP/$name.odin" -o "$TMP/$name-direct" 2>"$TMP/$name-direct.err"; then
+		echo "FAIL $name (direct): compile failed" >&2
+		cat "$TMP/$name-direct.err" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if run_bin "$TMP/$name-direct"; then got=0; else got=$?; fi
+	if [[ "$got" -ne 0 ]]; then
+		echo "FAIL $name (direct): expected exit 0, got $got" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	echo "ok   $name (Vec128 SSA and direct)"
+	pass=$((pass + 1))
+}
+ssa_vec_and_direct() { e2e_run_async _e2e_ssa_vec_and_direct "$@"; }
 expect_dynamic_load_failure() { e2e_run_async _e2e_expect_dynamic_load_failure "$@"; }
 expect_runtime_failure() { e2e_run_async _e2e_expect_runtime_failure "$@"; }
 expect_trap() { e2e_run_async _e2e_expect_trap "$@"; }
@@ -5640,6 +5686,164 @@ main :: proc() -> int {
 	bsa := transmute([8]i32, bigs)
 	if bsa[7] != 16 || bsa[0] != 2 { return 15 }
 	return 42
+}'
+
+ssa_vec_and_direct vec128_ssa 'package main
+
+import "core:simd"
+
+// The _dq_round_simd128 kind set: aggregate local init/copy, vector add/xor,
+// shifts by a vector count, shuffles and a 4-result return.
+_ROT_16: simd.u32x4 : {16, 16, 16, 16}
+_ROT_12L: simd.u32x4 : {12, 12, 12, 12}
+_ROT_12R: simd.u32x4 : {20, 20, 20, 20}
+_ROT_8L: simd.u32x4 : {8, 8, 8, 8}
+_ROT_8R: simd.u32x4 : {24, 24, 24, 24}
+_ROT_7L: simd.u32x4 : {7, 7, 7, 7}
+_ROT_7R: simd.u32x4 : {25, 25, 25, 25}
+
+dq_round :: proc(v0, v1, v2, v3: simd.u32x4) -> (simd.u32x4, simd.u32x4, simd.u32x4, simd.u32x4) {
+	v0, v1, v2, v3 := v0, v1, v2, v3
+
+	v0 = simd.add(v0, v1)
+	v3 = simd.bit_xor(v3, v0)
+	v3 = simd.bit_xor(simd.shl(v3, _ROT_16), simd.shr(v3, _ROT_16))
+
+	v2 = simd.add(v2, v3)
+	v1 = simd.bit_xor(v1, v2)
+	v1 = simd.bit_xor(simd.shl(v1, _ROT_12L), simd.shr(v1, _ROT_12R))
+
+	v0 = simd.add(v0, v1)
+	v3 = simd.bit_xor(v3, v0)
+	v3 = simd.bit_xor(simd.shl(v3, _ROT_8L), simd.shr(v3, _ROT_8R))
+
+	v2 = simd.add(v2, v3)
+	v1 = simd.bit_xor(v1, v2)
+	v1 = simd.bit_xor(simd.shl(v1, _ROT_7L), simd.shr(v1, _ROT_7R))
+
+	v1 = simd.shuffle(v1, v1, 1, 2, 3, 0)
+	v2 = simd.shuffle(v2, v2, 2, 3, 0, 1)
+	v3 = simd.shuffle(v3, v3, 3, 0, 1, 2)
+	return v0, v1, v2, v3
+}
+
+// A single vector result (XMM0 return) with a vector literal operand.
+bump :: proc(v: simd.u32x4) -> simd.u32x4 {
+	return simd.add(v, simd.u32x4{1, 2, 3, 4})
+}
+
+lanes :: proc(v: simd.u32x4) -> [4]u32 {
+	p := &v
+	w0 := (^u64)(p)^
+	w1 := (^u64)(rawptr(uintptr(p) + 8))^
+	return {u32(w0), u32(w0 >> 32), u32(w1), u32(w1 >> 32)}
+}
+
+vec :: proc(v: [4]u32) -> simd.u32x4 {
+	return transmute(simd.u32x4)v
+}
+
+// Scalar references with the direct emitter lane semantics: a lane is
+// widened to 64 bits, shifted by count modulo 64, then truncated.
+eq4 :: proc(a, b: [4]u32) -> bool {
+	for i in 0 ..< 4 {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+ref_add :: proc(x, y: [4]u32) -> [4]u32 {
+	out: [4]u32
+	for i in 0 ..< 4 {
+		out[i] = x[i] + y[i]
+	}
+	return out
+}
+
+ref_xor :: proc(x, y: [4]u32) -> [4]u32 {
+	out: [4]u32
+	for i in 0 ..< 4 {
+		out[i] = x[i] ~ y[i]
+	}
+	return out
+}
+
+ref_rotl :: proc(x: [4]u32, n: uint) -> [4]u32 {
+	out: [4]u32
+	for v, i in x {
+		out[i] = (v << n) | (v >> (32 - n))
+	}
+	return out
+}
+
+ref_shl :: proc(x, c: [4]u32) -> [4]u32 {
+	out: [4]u32
+	for i in 0 ..< 4 {
+		out[i] = u32(u64(x[i]) << (u64(c[i]) & 63))
+	}
+	return out
+}
+
+ref_shr :: proc(x, c: [4]u32) -> [4]u32 {
+	out: [4]u32
+	for i in 0 ..< 4 {
+		out[i] = u32(u64(x[i]) >> (u64(c[i]) & 63))
+	}
+	return out
+}
+
+ref_sar :: proc(x, c: [4]u32) -> [4]u32 {
+	out: [4]u32
+	for i in 0 ..< 4 {
+		out[i] = u32(i64(i32(x[i])) >> (u64(c[i]) & 63))
+	}
+	return out
+}
+
+ref_dq :: proc(v0, v1, v2, v3: [4]u32) -> ([4]u32, [4]u32, [4]u32, [4]u32) {
+	a, b, c, d := v0, v1, v2, v3
+	a = ref_add(a, b); d = ref_xor(d, a); d = ref_rotl(d, 16)
+	c = ref_add(c, d); b = ref_xor(b, c); b = ref_rotl(b, 12)
+	a = ref_add(a, b); d = ref_xor(d, a); d = ref_rotl(d, 8)
+	c = ref_add(c, d); b = ref_xor(b, c); b = ref_rotl(b, 7)
+	b = {b[1], b[2], b[3], b[0]}
+	c = {c[2], c[3], c[0], c[1]}
+	d = {d[3], d[0], d[1], d[2]}
+	return a, b, c, d
+}
+
+main :: proc() -> int {
+	in0 := [4]u32{0x11111111, 0x22222222, 0x33333333, 0x44444444}
+	in1 := [4]u32{0x55555555, 0x66666666, 0x77777777, 0x88888888}
+	in2 := [4]u32{0x99999999, 0xAAAA_AAAA, 0xBBBB_BBBB, 0xCCCC_CCCC}
+	in3 := [4]u32{0xDDDD_DDDD, 0xEEEE_EEEE, 0xFFFF_FFFF, 0x0101_0101}
+	a, b, c, d := dq_round(vec(in0), vec(in1), vec(in2), vec(in3))
+	ra, rb, rc, rd := ref_dq(in0, in1, in2, in3)
+	if !eq4(lanes(a), ra) { return 1 }
+	if !eq4(lanes(b), rb) { return 2 }
+	if !eq4(lanes(c), rc) { return 3 }
+	if !eq4(lanes(d), rd) { return 4 }
+	want := ref_add(in0, [4]u32{1, 2, 3, 4})
+	if !eq4(lanes(bump(vec(in0))), want) { return 5 }
+
+	if rc := shift_checks(); rc != 0 { return rc }
+	return 0
+}
+
+// Non-uniform and oversized shift counts take the scalar path; uniform
+// counts under 32 take the packed one.
+shift_checks :: proc() -> int {
+	x := [4]u32{0x11111111, 0x82222222, 0x33333333, 0x84444444}
+	c1 := [4]u32{0, 1, 2, 3}
+	if !eq4(lanes(simd.shl(vec(x), vec(c1))), ref_shl(x, c1)) { return 6 }
+	c2 := [4]u32{32, 33, 4, 63}
+	if !eq4(lanes(simd.shr(vec(x), vec(c2))), ref_shr(x, c2)) { return 7 }
+	if !eq4(lanes(transmute(simd.u32x4)simd.shr(transmute(simd.i32x4)vec(x), transmute(simd.i32x4)vec(c2))), ref_sar(x, c2)) { return 8 }
+	c3 := [4]u32{16, 16, 16, 16}
+	if !eq4(lanes(simd.shl(vec(x), vec(c3))), ref_shl(x, c3)) { return 9 }
+	return 0
 }'
 
 build_and_run simd_negative_literal_broadcast 42 'package main

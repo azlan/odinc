@@ -449,7 +449,9 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 
 	#partial switch inst.kind {
 	case .Const_Int:
-		if fn.values[int(inst.result)].class != .Int {
+		cls := fn.values[int(inst.result)].class
+		// A Vec128 constant is only the all-zero vector (an XMM immediate).
+		if cls != .Int && cls != .Vec128 {
 			verr(errs, "%s: result type must be a one-word integer/pointer scalar", ctx)
 		}
 	case .Const_Float:
@@ -481,14 +483,24 @@ check_inst_types :: proc(errs: ^[dynamic]string, tt: ^types.Table, fn: ^Function
 		// A bit set is an integer-like aggregate: `+`/`-` are union and
 		// difference and the bitwise operators apply word by word, so the
 		// 16-byte pair form is a legal operand even though is_integer does
-		// not list Bit_Set.
-		if !types.is_integer(tt, inst.type) && k != .Pointer && k != .Multi_Pointer && k != .Rawptr && k != .Bool && k != .Bit_Set {
+		// not list Bit_Set. A 16-byte SIMD vector is a whole XMM value with
+		// packed lane arithmetic (Vec128).
+		is_vec := k == .Simd && value_class(tt, inst.type) == .Vec128
+		if !is_vec && !types.is_integer(tt, inst.type) && k != .Pointer && k != .Multi_Pointer && k != .Rawptr && k != .Bool && k != .Bit_Set {
 			verr(errs, "%s: result type %s is not an integer scalar", ctx, types.name_of(tt, inst.type))
 		}
 		for a in args {
 			if arg_type(fn, a) != inst.type {
 				verr(errs, "%s: operand %%%d type %d does not match result type %d", ctx, u32(a), arg_type(fn, a), inst.type)
 			}
+		}
+	case .Vec_Shuffle:
+		if !need_args(errs, ctx, len(args), 1) { return }
+		if value_class(tt, inst.type) != .Vec128 {
+			verr(errs, "%s: result must be a 16-byte SIMD value", ctx)
+		}
+		if arg_type(fn, args[0]) != inst.type {
+			verr(errs, "%s: operand %%%d type %d does not match result type %d", ctx, u32(args[0]), arg_type(fn, args[0]), inst.type)
 		}
 	case .Neg, .Not:
 		if need_args(errs, ctx, len(args), 1) && arg_type(fn, args[0]) != inst.type {

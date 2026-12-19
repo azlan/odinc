@@ -884,6 +884,9 @@ movups_m128_xmm :: proc(e: ^Emitter, base: Reg, disp: i32, src: Xmm) {
 	emit_sse_mem(e, 0, 0x11, u8(src), base, disp, false)
 }
 
+// movups xmm, xmm (register form): a full 16-byte copy between XMM registers.
+movups_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x10, u8(dst), u8(src), false) }
+
 addps_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0, 0x58, u8(dst), u8(src), false) }
 
 // Packed integer arithmetic (SSE2): the same operation on every lane.
@@ -898,8 +901,13 @@ psubq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xFB, u
 pand_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xDB, u8(dst), u8(src), false) }
 
 pcmpeqd_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0x76, u8(dst), u8(src), false) }
+psllw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF1, u8(dst), u8(src), false) }
 pslld_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF2, u8(dst), u8(src), false) }
+psllq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xF3, u8(dst), u8(src), false) }
+psrlw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xD1, u8(dst), u8(src), false) }
 psrld_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xD2, u8(dst), u8(src), false) }
+psrlq_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xD3, u8(dst), u8(src), false) }
+psraw_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xE1, u8(dst), u8(src), false) }
 psrad_xmm_xmm :: proc(e: ^Emitter, dst, src: Xmm) { emit_sse_rr(e, 0x66, 0xE2, u8(dst), u8(src), false) }
 
 // pmovmskb r32, xmm (SSE2): one bit per byte of the source's sign bits.

@@ -229,10 +229,11 @@ truncate_defers :: proc(l: ^Lowerer, mark: int) {
 	}
 }
 
-// type_is_simd_or_matrix reports whether a type (through pointers and
-// distincts) is a SIMD or matrix type, whose values are not scalar words.
+// type_is_unsupported_vector reports whether a type (through pointers and
+// distincts) is a matrix or a SIMD vector wider than one XMM register: those
+// values have no IR value class. 16-byte SIMD lowers as .Vec128.
 @(private)
-type_is_simd_or_matrix :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
+type_is_unsupported_vector :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
 	t := type_id
 	if t == types.INVALID {
 		return false
@@ -244,7 +245,21 @@ type_is_simd_or_matrix :: proc(tt: ^types.Table, type_id: types.ID) -> bool {
 		t = types.elem_of(tt, t)
 	}
 	k := types.kind_of(tt, t)
-	return k == .Simd || k == .Matrix
+	if k == .Matrix {
+		return true
+	}
+	return k == .Simd && value_class(tt, t) != .Vec128
+}
+
+// simd_lane_signed reports whether a SIMD type's lanes are signed integers
+// (through distincts).
+@(private)
+simd_lane_signed :: proc(tt: ^types.Table, id: types.ID) -> bool {
+	t := id
+	for types.is_distinct(tt, t) {
+		t = types.elem_of(tt, t)
+	}
+	return types.is_signed_integer(tt, types.elem_of(tt, t))
 }
 
 // proc_type_uses_sret reports whether a single-result procedure returns its
@@ -293,12 +308,12 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		return false, fmt.aprintf("builtin stub procedure (%s)", pd.name)
 	}
 	for local in pd.locals {
-		if type_is_simd_or_matrix(tt, local.type) {
+		if type_is_unsupported_vector(tt, local.type) {
 			return false, fmt.aprintf("simd/matrix local in '%s'", pd.name)
 		}
 	}
 	for r in pd.returns {
-		if type_is_simd_or_matrix(tt, r.type) {
+		if type_is_unsupported_vector(tt, r.type) {
 			return false, fmt.aprintf("simd/matrix result in '%s'", pd.name)
 		}
 	}
@@ -311,7 +326,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 			for r in pd.returns {
 				cls := value_class(tt, r.type)
 				#partial switch cls {
-				case .Int, .Float, .Pair_Int, .Pair_Float, .Mem:
+				case .Int, .Float, .Pair_Int, .Pair_Float, .Mem, .Vec128:
 				case:
 					return false, fmt.aprintf("multi-return of unsupported type")
 				}
@@ -341,7 +356,7 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		// address and they are copied with Blit/Mem_Zero.
 		if cls == .Int || cls == .Float || cls == .Pair_Int || cls == .Pair_Float {
 			l.local_addr[i] = alloca(&l.b, local.type)
-		} else if cls == .Mem {
+		} else if cls == .Mem || cls == .Vec128 {
 			// Pad the object to a whole machine word: ABI and blit copies move
 			// full words, and a 12-byte struct would otherwise be overrun.
 			size := i64(types.size_of(tt, local.type))
@@ -2070,6 +2085,9 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	case .Slice_Expr:
 		return lower_slice_expr(l, e)
 
+	case .Shuffle, .Swizzle:
+		return lower_shuffle(l, e)
+
 	case .Field:
 		addr := lower_addr(l, e)
 		if l.failed {
@@ -2283,7 +2301,7 @@ lower_expr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 					// Same words, retyped (returns check the IR value type).
 					return convert(&l.b, .Bitcast, e.type, x)
 				}
-				if dc == .Pair_Float {
+				if dc == .Pair_Float || dc == .Vec128 {
 					// Same register representation: the bits are already right.
 					return x
 				}
@@ -2457,6 +2475,55 @@ lower_syscall :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 	return append_inst(&l.b, Inst{kind = .Syscall, type = ret_type, args_start = start, args_len = u16(len(vals))})
 }
 
+// lower_shuffle lowers a whole-vector 4-lane dword shuffle (Swizzle or
+// 2-source Shuffle) whose lanes all come from one operand to the pshufd form
+// (Vec_Shuffle). Anything else - sub-dword lanes, multi-source lanes, other
+// widths - has no IR form yet and falls back to the direct emitter.
+@(private)
+lower_shuffle :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
+	elem := types.elem_of(l.tt, e.type)
+	if types.size_of(l.tt, e.type) != 16 || types.size_of(l.tt, elem) != 4 ||
+	   len(e.indices) != 4 || len(e.args) == 0 {
+		lower_fail(l, "unsupported shuffle")
+		return INVALID_VALUE
+	}
+	lanes_a := types.info_of(l.tt, e.args[0].type).array_len
+	if lanes_a != 4 {
+		lower_fail(l, "unsupported shuffle source")
+		return INVALID_VALUE
+	}
+	src_op := -1
+	imm := u8(0)
+	for idx, lane in e.indices {
+		oi := 0
+		src_lane := idx
+		if e.kind == .Shuffle && idx >= lanes_a {
+			oi = 1
+			src_lane = idx - lanes_a
+		}
+		if src_op < 0 {
+			src_op = oi
+		} else if oi != src_op {
+			lower_fail(l, "multi-source shuffle")
+			return INVALID_VALUE
+		}
+		if src_lane < 0 || src_lane >= 4 {
+			lower_fail(l, "shuffle lane out of range")
+			return INVALID_VALUE
+		}
+		imm |= u8(src_lane) << (2 * u8(lane))
+	}
+	if src_op < 0 || src_op >= len(e.args) {
+		lower_fail(l, "shuffle operand out of range")
+		return INVALID_VALUE
+	}
+	x := lower_expr(l, e.args[src_op])
+	if l.failed {
+		return INVALID_VALUE
+	}
+	return vec_shuffle(&l.b, e.type, x, imm)
+}
+
 // lower_literal lowers a struct/array literal: a zeroed padded alloca with
 // each given field/element stored (or blitted, for aggregate fields) at its
 // offset; omitted entries stay zero. The result value is the alloca address.
@@ -2470,7 +2537,8 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		lit_ty = types.elem_of(l.tt, lit_ty)
 	}
 	kind := types.kind_of(l.tt, lit_ty)
-	if kind != .Struct && kind != .Array {
+	is_vec := value_class(l.tt, lit_ty) == .Vec128
+	if kind != .Struct && kind != .Array && !(kind == .Simd && is_vec) {
 		lower_fail(l, "literal of unsupported aggregate kind")
 		return INVALID_VALUE
 	}
@@ -2532,6 +2600,11 @@ lower_literal :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 				store(&l.b, dst, v)
 			}
 		}
+	}
+	if is_vec {
+		// The lanes were stored into the object; the vector value is the
+		// whole 16-byte load of it.
+		return load(&l.b, buf, e.type)
 	}
 	return buf
 }
@@ -2954,10 +3027,12 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 		if value_class(l.tt, base.type) == .Pair_Int {
 			return lower_pair_index_addr(l, e)
 		}
-		if bk == .Array || (bk == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, base.type)) == .Array) {
-			// Addressable array (or pointer to array): bounds check against
-			// the fixed length unless #no_bounds_check, then element address.
-			base_addr := bk == .Array ? lower_addr(l, base) : lower_expr(l, base)
+		if bk == .Array || bk == .Simd || (bk == .Pointer && types.kind_of(l.tt, types.elem_of(l.tt, base.type)) == .Array) {
+			// Addressable array or SIMD vector (or pointer to array): bounds
+			// check against the fixed length unless #no_bounds_check, then
+			// element address. A vector's lanes are indexed like array elements.
+			base_is_object := bk == .Array || bk == .Simd
+			base_addr := base_is_object ? lower_addr(l, base) : lower_expr(l, base)
 			if l.failed {
 				return INVALID_VALUE
 			}
@@ -2969,7 +3044,12 @@ lower_addr :: proc(l: ^Lowerer, e: ^checked.Expr) -> Value_ID {
 			if l.failed {
 				return INVALID_VALUE
 			}
-			array_ty := bk == .Array ? base.type : types.elem_of(l.tt, base.type)
+			array_ty := base.type
+			if bk == .Pointer {
+				array_ty = types.elem_of(l.tt, base.type)
+			} else if bk == .Simd {
+				array_ty = resolve_distinct_type(l.tt, base.type)
+			}
 			length := const_int(&l.b, types.INT, u64(types.info_of(l.tt, array_ty).array_len))
 			if !l.no_bounds_check {
 				cond := icmp(&l.b, .Ult, types.BOOL, idx_int, length)
@@ -3091,6 +3171,10 @@ convert_value :: proc(l: ^Lowerer, v: Value_ID, from, to: types.ID) -> Value_ID 
 	}
 	fk := types.kind_of(l.tt, from)
 	tk := types.kind_of(l.tt, to)
+	if value_class(l.tt, from) == .Vec128 && value_class(l.tt, to) == .Vec128 {
+		// Same XMM representation (e.g. a shift count's vector type).
+		return v
+	}
 	if is_float_scalar(fk) && is_float_scalar(tk) {
 		fsz := types.size_of(l.tt, from)
 		tsz := types.size_of(l.tt, to)
@@ -3176,6 +3260,11 @@ cmp_pred :: proc(op: checked.Binary_Op, signed: bool) -> Cmp_Pred {
 lower_binary :: proc(l: ^Lowerer, op: checked.Binary_Op, operand_type, type_id: types.ID, x, y: Value_ID) -> Value_ID {
 	k := types.kind_of(l.tt, operand_type)
 	signed := types.is_signed_integer(l.tt, operand_type)
+	if k == .Simd {
+		// A vector's lanes carry the signedness: simd.shr on signed lanes is an
+		// arithmetic shift (the direct emitter dispatches on the lane kind).
+		signed = simd_lane_signed(l.tt, operand_type)
+	}
 	if k == .String && op == .Add {
 		// String '+' is concatenation (the direct emitter's inline concat),
 		// not pair arithmetic on {data, len}.
@@ -3268,6 +3357,9 @@ lower_compound :: proc(l: ^Lowerer, op: checked.Assign_Op, type_id: types.ID, x,
 		return INVALID_VALUE
 	}
 	signed := types.is_signed_integer(l.tt, type_id)
+	if types.kind_of(l.tt, type_id) == .Simd {
+		signed = simd_lane_signed(l.tt, type_id)
+	}
 	is_float := is_float_scalar(types.kind_of(l.tt, type_id))
 	if is_float {
 		#partial switch op {

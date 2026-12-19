@@ -242,6 +242,199 @@ enc_store_xmm :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm, is_f32: bool) {
 	}
 }
 
+// --- 16-byte SIMD (Vec128) moves ------------------------------------------
+//
+// A Vec128 value is one whole XMM register: every move to or from memory is
+// one 16-byte movups (unaligned is always allowed and the spill slots are only
+// 8-byte aligned). Narrow scalar helpers (movsd/movss) must never be used for
+// it: they would move half the value.
+
+@(private)
+enc_load_vec :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm) {
+	e := &s.m.e
+	switch op.kind {
+	case .VReg:
+		movups_xmm_m128(e, xmm, .RBP, enc_slot_disp(s, op.id))
+	case .XMM:
+		if Xmm(op.id) != xmm {
+			movups_xmm_xmm(e, xmm, Xmm(op.id))
+		}
+	case .Frame:
+		movups_xmm_m128(e, xmm, .RBP, -op.disp)
+	case .Stack:
+		movups_xmm_m128(e, xmm, .RSP, op.disp)
+	case .Imm, .GP, .None:
+		panic("ssa: invalid Vec128 source")
+	}
+}
+
+@(private)
+enc_store_vec :: proc(s: ^M_Encoder, op: M_Operand, xmm: Xmm) {
+	e := &s.m.e
+	switch op.kind {
+	case .VReg:
+		movups_m128_xmm(e, .RBP, enc_slot_disp(s, op.id), xmm)
+	case .XMM:
+		if Xmm(op.id) != xmm {
+			movups_xmm_xmm(e, Xmm(op.id), xmm)
+		}
+	case .Frame:
+		movups_m128_xmm(e, .RBP, -op.disp, xmm)
+	case .Stack:
+		movups_m128_xmm(e, .RSP, op.disp, xmm)
+	case .Imm, .GP, .None:
+		panic("ssa: invalid Vec128 destination")
+	}
+}
+
+// enc_vec_elem_size returns the lane size of a SIMD type (through distincts).
+@(private)
+enc_vec_elem_size :: proc(s: ^M_Encoder, t: types.ID) -> int {
+	ty := t
+	for types.is_distinct(s.tt, ty) {
+		ty = types.elem_of(s.tt, ty)
+	}
+	return types.size_of(s.tt, types.elem_of(s.tt, ty))
+}
+
+// enc_vec_mov encodes a 16-byte move (the .Mov op with a Vec128 type).
+@(private)
+enc_vec_mov :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	if inst.dst.kind == .XMM {
+		enc_load_vec(s, inst.a, Xmm(u8(inst.dst.id)))
+	} else if inst.a.kind == .XMM {
+		enc_store_vec(s, inst.dst, Xmm(u8(inst.a.id)))
+	} else {
+		// Memory to memory: stage the whole value through XMM0.
+		enc_load_vec(s, inst.a, .XMM0)
+		enc_store_vec(s, inst.dst, .XMM0)
+	}
+}
+
+// enc_vec_alu encodes one packed element-wise vector operation: the second
+// source is read into XMM1 (always a scratch register) and the first is
+// accumulated in the destination when it is an XMM register, else in XMM0.
+@(private)
+enc_vec_alu :: proc(s: ^M_Encoder, inst: ^M_Instr) {
+	e := &s.m.e
+	acc := Xmm.XMM0
+	if inst.dst.kind == .XMM {
+		acc = Xmm(u8(inst.dst.id))
+	}
+	// Load the second source first: it may live in the accumulator's register.
+	enc_load_vec(s, inst.b, .XMM1)
+	enc_load_vec(s, inst.a, acc)
+	esize := enc_vec_elem_size(s, inst.type)
+	#partial switch inst.op {
+	case .Vec_Add:
+		switch esize {
+		case 1: paddb_xmm_xmm(e, acc, .XMM1)
+		case 2: paddw_xmm_xmm(e, acc, .XMM1)
+		case 4: paddd_xmm_xmm(e, acc, .XMM1)
+		case 8: paddq_xmm_xmm(e, acc, .XMM1)
+		case:   panic("ssa: unsupported vector add width")
+		}
+	case .Vec_Sub:
+		switch esize {
+		case 1: psubb_xmm_xmm(e, acc, .XMM1)
+		case 2: psubw_xmm_xmm(e, acc, .XMM1)
+		case 4: psubd_xmm_xmm(e, acc, .XMM1)
+		case 8: psubq_xmm_xmm(e, acc, .XMM1)
+		case:   panic("ssa: unsupported vector sub width")
+		}
+	case .Vec_And: pand_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Or:  por_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Xor: pxor_xmm_xmm(e, acc, .XMM1)
+	case .Vec_Shl, .Vec_Shr, .Vec_Shr_A:
+		enc_vec_shift(s, inst, acc, esize)
+		enc_store_vec(s, inst.dst, acc)
+		return
+	}
+	enc_store_vec(s, inst.dst, acc)
+}
+
+// enc_vec_shift encodes a lane shift of `acc` by the vector count in XMM1.
+// For 4-byte lanes the packed form is used when every lane holds the same
+// count and that count is < 32 (the direct emitter fast-path condition; the
+// packed instruction takes its count from the low 64 bits of the operand).
+// Otherwise the lanes are shifted one by one with the direct emitter scalar
+// semantics: the lane is widened to 64 bits, shifted by the count modulo 64,
+// then truncated back. The scratch area is the red zone below rsp: nothing
+// between the writes and the read can call out, and no signal frame touches
+// it.
+@(private)
+enc_vec_shift :: proc(s: ^M_Encoder, inst: ^M_Instr, acc: Xmm, esize: int) {
+	e := &s.m.e
+	use_packed := esize == 4
+	done := enc_new_label(s)
+	if use_packed {
+		slow := enc_new_label(s)
+		// if (count != broadcast(count[0])) goto slow
+		pshufd_xmm_xmm_imm(e, .XMM2, .XMM1, 0)
+		pcmpeqd_xmm_xmm(e, .XMM2, .XMM1)
+		pmovmskb_r32_xmm(e, .RAX, .XMM2)
+		cmp_r64_imm32(e, .RAX, 0xffff)
+		enc_jcc(s, .NE, slow)
+		// if (count[0] > 31) goto slow
+		movd_r32_xmm(e, .RAX, .XMM1)
+		cmp_r64_imm32(e, .RAX, 31)
+		enc_jcc(s, .A, slow)
+		// Reduce the broadcast count to one dword and shift every lane.
+		movd_xmm_r32(e, .XMM1, .RAX)
+		#partial switch inst.op {
+		case .Vec_Shl: pslld_xmm_xmm(e, acc, .XMM1)
+		case .Vec_Shr: psrld_xmm_xmm(e, acc, .XMM1)
+		case .Vec_Shr_A: psrad_xmm_xmm(e, acc, .XMM1)
+		}
+		enc_jmp(s, done)
+		enc_bind(s, slow)
+	}
+	// [rsp-32, rsp-16) = value, [rsp-16, rsp) = counts.
+	movups_m128_xmm(e, .RSP, -32, acc)
+	movups_m128_xmm(e, .RSP, -16, .XMM1)
+	for i in 0 ..< 16 / esize {
+		off := i32(i * esize)
+		switch esize {
+		case 1:
+			movzx_r64_m8(e, .RAX, .RSP, -32 + off)
+			movzx_r64_m8(e, .RCX, .RSP, -16 + off)
+		case 2:
+			movzx_r64_m16(e, .RAX, .RSP, -32 + off)
+			movzx_r64_m16(e, .RCX, .RSP, -16 + off)
+		case 4:
+			mov_r32_m32(e, .RAX, .RSP, -32 + off)
+			mov_r32_m32(e, .RCX, .RSP, -16 + off)
+		case 8:
+			mov_r64_m64(e, .RAX, .RSP, -32 + off)
+			mov_r64_m64(e, .RCX, .RSP, -16 + off)
+		}
+		#partial switch inst.op {
+		case .Vec_Shl:
+			shl_r64_cl(e, .RAX)
+		case .Vec_Shr:
+			shr_r64_cl(e, .RAX)
+		case .Vec_Shr_A:
+			switch esize {
+			case 1: movsx_r64_r8(e, .RAX, .RAX)
+			case 2: movsx_r64_r16(e, .RAX, .RAX)
+			case 4: movsxd_r64_r32(e, .RAX, .RAX)
+			case:
+			}
+			sar_r64_cl(e, .RAX)
+		}
+		switch esize {
+		case 1: mov_m8_r64(e, .RSP, -32 + off, .RAX)
+		case 2: mov_m16_r64(e, .RSP, -32 + off, .RAX)
+		case 4: mov_m32_r64(e, .RSP, -32 + off, .RAX)
+		case 8: mov_m64_r64(e, .RSP, -32 + off, .RAX)
+		}
+	}
+	movups_xmm_m128(e, acc, .RSP, -32)
+	if use_packed {
+		enc_bind(s, done)
+	}
+}
+
 // --- Scratch clobbers ---
 //
 // Every register except rsp/rbp can be allocated (see ssa_regalloc), so an
@@ -280,6 +473,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		kind = types.kind_of(tt, inst.type)
 	}
 	is_float := kind == .F32 || kind == .F64
+	is_vec := tt != nil && ir.value_class(tt, inst.type) == .Vec128
 	#partial switch inst.op {
 	case .Label, .Jmp, .Jcc, .Ret, .Ud2, .Call, .Call_Indirect:
 		// No scratch (call clobbers are handled as call-crossing values).
@@ -302,7 +496,12 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 	case .Test, .Setcc, .Setcc_F:
 		gp = mgp(.RAX)
 	case .Mov:
-		if is_float {
+		if is_vec {
+			// Vec128 moves stage memory-to-memory through XMM0.
+			if inst.dst.kind != .XMM && inst.a.kind != .XMM {
+				xmm = mxmm(.XMM0)
+			}
+		} else if is_float {
 			if inst.dst.kind == .XMM {
 				if inst.a.kind == .Imm {
 					gp = mgp(.RAX) // materialize the immediate bits
@@ -317,9 +516,13 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 			gp = mgp(.RAX)
 		}
 	case .Mov_Imm:
-		gp = mgp(.RAX)
-		if is_float {
-			xmm = mxmm(.XMM0)
+		if is_vec {
+			xmm = mxmm(.XMM0) // pxor zeroes the vector
+		} else {
+			gp = mgp(.RAX)
+			if is_float {
+				xmm = mxmm(.XMM0)
+			}
 		}
 	case .Lea:
 		if inst.dst.kind != .GP {
@@ -349,6 +552,27 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		} else {
 			xmm = mxmm(.XMM0, .XMM1)
 		}
+	case .Vec_Add, .Vec_Sub, .Vec_And, .Vec_Or, .Vec_Xor:
+		// Accumulates in the destination when it is an XMM register, else in
+		// XMM0; the second source is read into XMM1.
+		if inst.dst.kind == .XMM {
+			xmm = mxmm(.XMM1)
+		} else {
+			xmm = mxmm(.XMM0, .XMM1)
+		}
+	case .Vec_Shl, .Vec_Shr, .Vec_Shr_A:
+		// Same accumulator, plus the uniformity check (XMM2, rax) and the
+		// scalar slow path (rax, rcx).
+		gp = mgp(.RAX, .RCX)
+		if inst.dst.kind == .XMM {
+			xmm = mxmm(.XMM1, .XMM2)
+		} else {
+			xmm = mxmm(.XMM0, .XMM1, .XMM2)
+		}
+	case .Vec_Shuffle:
+		if inst.dst.kind != .XMM {
+			xmm = mxmm(.XMM0)
+		}
 	case .FNeg:
 		xmm = mxmm(.XMM0)
 		gp = mgp(.RAX, .RCX)
@@ -367,7 +591,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		xmm = mxmm(.XMM0)
 	case .Load:
 		gp = mgp(.RAX)
-		if is_float {
+		if is_float || is_vec {
 			xmm = mxmm(.XMM0)
 		}
 		if tt != nil && types.info_of(tt, inst.type).endian != 0 {
@@ -375,7 +599,7 @@ m_instr_scratch :: proc(inst: ^M_Instr, tt: ^types.Table) -> (gp, xmm: u16) {
 		}
 	case .Store:
 		gp = mgp(.R10, .RAX)
-		if is_float {
+		if is_float || is_vec {
 			xmm = mxmm(.XMM0)
 		}
 		if tt != nil && types.info_of(tt, inst.type).endian != 0 {
@@ -487,6 +711,10 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		enc_store_gp(s, inst.dst, .RAX)
 
 	case .Mov:
+		if ir.value_class(s.tt, inst.type) == .Vec128 {
+			enc_vec_mov(s, inst)
+			return
+		}
 		// Never route a move through a scratch register when both ends are
 		// concrete locations: boundary moves run next to instructions that
 		// still read fixed ABI registers (a call's return in RAX/XMM0), and a
@@ -527,6 +755,16 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 
 	case .Mov_Imm:
+		if ir.value_class(s.tt, inst.type) == .Vec128 {
+			// Only the all-zero vector has an immediate form (selected that
+			// way): pxor.
+			if inst.imm != 0 {
+				panic("ssa: non-zero vector immediate")
+			}
+			pxor_xmm_xmm(e, .XMM0, .XMM0)
+			enc_store_vec(s, inst.dst, .XMM0)
+			return
+		}
 		if kind == .F32 || kind == .F64 {
 			bits := u64(inst.imm)
 			if is_f32 {
@@ -776,6 +1014,18 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 		}
 		enc_store_xmm(s, inst.dst, .XMM0, is_f32)
 
+	case .Vec_Add, .Vec_Sub, .Vec_And, .Vec_Or, .Vec_Xor, .Vec_Shl, .Vec_Shr, .Vec_Shr_A:
+		enc_vec_alu(s, inst)
+
+	case .Vec_Shuffle:
+		acc := Xmm.XMM0
+		if inst.dst.kind == .XMM {
+			acc = Xmm(u8(inst.dst.id))
+		}
+		enc_load_vec(s, inst.a, acc)
+		pshufd_xmm_xmm_imm(e, acc, acc, u8(inst.imm))
+		enc_store_vec(s, inst.dst, acc)
+
 	case .Ext:
 		enc_load_gp(s, inst.a, .RAX)
 		src_kind := types.kind_of(s.tt, inst.type2)
@@ -937,6 +1187,11 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Load:
 		enc_load_gp(s, inst.a, .RAX)
+		if ir.value_class(s.tt, inst.type) == .Vec128 {
+			movups_xmm_m128(e, .XMM0, .RAX, 0)
+			enc_store_vec(s, inst.dst, .XMM0)
+			return
+		}
 		if kind == .F32 || kind == .F64 {
 			emit_load_float_at_reg(e, kind, .RAX, 0)
 			enc_store_xmm(s, inst.dst, .XMM0, is_f32)
@@ -953,6 +1208,11 @@ enc_inst :: proc(s: ^M_Encoder, inst: ^M_Instr) {
 
 	case .Store:
 		enc_load_gp(s, inst.a, .R10)
+		if ir.value_class(s.tt, inst.type) == .Vec128 {
+			enc_load_vec(s, inst.b, .XMM0)
+			movups_m128_xmm(e, .R10, 0, .XMM0)
+			return
+		}
 		if kind == .F32 || kind == .F64 {
 			enc_load_xmm(s, inst.b, .XMM0, is_f32)
 			emit_store_float_at_reg(e, kind, .R10, 0)

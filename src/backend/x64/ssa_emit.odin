@@ -357,7 +357,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			}
 			return false
 		}
-		if aggregate_has_sseup(tt, pt) {
+		if aggregate_has_sseup(tt, pt) && ir.value_class(tt, pt) != .Vec128 {
 			m.ssa.fell_back += 1
 			if debug {
 				fmt.eprintfln("ssa fallback: %s (SSEUP parameter)", pd.name)
@@ -365,7 +365,7 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			return false
 		}
 	}
-	if types.kind_of(tt, pd.return_type) == .F16 || aggregate_has_sseup(tt, pd.return_type) {
+	if types.kind_of(tt, pd.return_type) == .F16 || (aggregate_has_sseup(tt, pd.return_type) && ir.value_class(tt, pd.return_type) != .Vec128) {
 		m.ssa.fell_back += 1
 		if debug {
 			fmt.eprintfln("ssa fallback: %s (f16/SSEUP result)", pd.name)
@@ -437,6 +437,17 @@ emit_procedure_ssa :: proc(m: ^Module_Builder, offsets: []int, index: int) -> bo
 			if ir.value_class(tt, type_id) == .Mem {
 				if off := agg_param_frame_off(&mir, &alloc, i); off != 0 {
 					emit_aggregate_param(m, off, loc)
+				}
+				continue
+			}
+			if ir.value_class(tt, type_id) == .Vec128 {
+				// One whole XMM word: a single 16-byte store into the slot.
+				slot := alloc.slots[int(v)]
+				if loc.kind == .Stack {
+					movups_xmm_m128(e, .XMM0, .RBP, 16 + i32(loc.stack_offset))
+					movups_m128_xmm(e, .RBP, -slot, .XMM0)
+				} else {
+					movups_m128_xmm(e, .RBP, -slot, Xmm(u8(loc.word_reg[0])))
 				}
 				continue
 			}
@@ -550,6 +561,35 @@ ra_needs_normalize :: proc(kind: types.Kind) -> bool {
 emit_mach_move :: proc(m: ^Module_Builder, dst, src: M_Operand, type_id: types.ID) {
 	e := &m.e
 	kind := types.kind_of(&m.program.types, type_id)
+	if ir.value_class(&m.program.types, type_id) == .Vec128 {
+		// One whole XMM register: every move is a 16-byte movups.
+		#partial switch dst.kind {
+		case .XMM:
+			#partial switch src.kind {
+			case .XMM:
+				if dst.id != src.id {
+					movups_xmm_xmm(e, Xmm(u8(dst.id)), Xmm(u8(src.id)))
+				}
+			case .Frame:
+				movups_xmm_m128(e, Xmm(u8(dst.id)), .RBP, -src.disp)
+			case:
+				panic("ssa: invalid Vec128 parameter source")
+			}
+		case .Frame:
+			#partial switch src.kind {
+			case .XMM:
+				movups_m128_xmm(e, .RBP, -dst.disp, Xmm(u8(src.id)))
+			case .Frame:
+				movups_xmm_m128(e, .XMM0, .RBP, -src.disp)
+				movups_m128_xmm(e, .RBP, -dst.disp, .XMM0)
+			case:
+				panic("ssa: invalid Vec128 parameter source")
+			}
+		case:
+			panic("ssa: invalid Vec128 parameter destination")
+		}
+		return
+	}
 	if kind == .F32 || kind == .F64 || src.kind == .XMM || dst.kind == .XMM {
 		is_f32 := kind == .F32
 		#partial switch dst.kind {
@@ -690,6 +730,7 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 		dst:  M_Operand,
 		kind: types.Kind,
 		word: int,
+		vec:  bool,
 	}
 	stack_params := make([dynamic]Stack_Param)
 	defer delete(stack_params)
@@ -708,6 +749,15 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 		}
 		vl := alloc.locs[int(v)]
 		kind := types.kind_of(tt, type_id)
+		if ir.value_class(tt, type_id) == .Vec128 {
+			// One whole XMM word: a single 16-byte move, not per-word moves.
+			if loc.kind == .Stack {
+				append(&stack_params, Stack_Param{loc = loc, dst = loc_operand(vl), kind = kind, word = 0, vec = true})
+			} else {
+				append(&moves, M_Move{dst = loc_operand(vl), src = m_xmm(Xmm(u8(loc.word_reg[0]))), type_id = type_id})
+			}
+			continue
+		}
 		words := 1
 		if ra_vreg_words(mir, int(v)) == 2 {
 			words = 2
@@ -752,6 +802,15 @@ emit_param_moves_linear :: proc(m: ^Module_Builder, mir: ^M_Function, alloc: ^M_
 
 	for sp in stack_params {
 		disp := 16 + i32(sp.loc.stack_offset) + i32(8 * sp.word)
+		if sp.vec {
+			movups_xmm_m128(e, .XMM0, .RBP, disp)
+			if sp.dst.kind == .XMM {
+				movups_xmm_xmm(e, Xmm(u8(sp.dst.id)), .XMM0)
+			} else {
+				movups_m128_xmm(e, .RBP, -sp.dst.disp, .XMM0)
+			}
+			continue
+		}
 		if sp.kind == .F32 {
 			movss_xmm_m32(e, .XMM0, .RBP, disp)
 			if sp.dst.kind == .XMM {

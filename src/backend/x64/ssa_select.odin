@@ -196,7 +196,7 @@ sel_class :: proc(s: ^Sel, type_id: types.ID) -> (ir.Val_Class, bool) {
 		// An aggregate value is an address: one GP word.
 		return .Int, true
 	}
-	return cls, cls == .Int || cls == .Float || cls == .Pair_Int || cls == .Pair_Float
+	return cls, cls == .Int || cls == .Float || cls == .Pair_Int || cls == .Pair_Float || cls == .Vec128
 }
 
 @(private)
@@ -244,6 +244,12 @@ sel_kind :: proc(s: ^Sel, type_id: types.ID) -> types.Kind {
 sel_is_float :: proc(s: ^Sel, type_id: types.ID) -> bool {
 	k := sel_kind(s, type_id)
 	return k == .F32 || k == .F64
+}
+
+// sel_is_vec reports whether value `v` is a 16-byte SIMD value (one XMM word).
+@(private)
+sel_is_vec :: proc(s: ^Sel, v: ir.Value_ID) -> bool {
+	return int(v) < len(s.fn.values) && ir.value_class(s.tt, s.fn.values[int(v)].type) == .Vec128
 }
 
 // sel_mem_kind_ok reports whether Load/Store can encode a value of this type:
@@ -340,9 +346,69 @@ sel_mem_zero :: proc(s: ^Sel, ptr: VReg, size: i64) -> bool {
 
 // --- Instruction selection ---
 
+// sel_vec_of maps an integer MIR op to its packed SIMD form.
+@(private)
+sel_vec_of :: proc(op: M_Op) -> M_Op {
+	#partial switch op {
+	case .Add: return .Vec_Add
+	case .Sub: return .Vec_Sub
+	case .And: return .Vec_And
+	case .Or:  return .Vec_Or
+	case .Xor: return .Vec_Xor
+	case .Shl: return .Vec_Shl
+	case .Shr: return .Vec_Shr
+	case .Sar: return .Vec_Shr_A
+	}
+	return .Invalid
+}
+
+// sel_vec_elem_kind returns the lane kind of a SIMD type (through distincts).
+@(private)
+sel_vec_elem_kind :: proc(s: ^Sel, type_id: types.ID) -> types.Kind {
+	t := type_id
+	for types.is_distinct(s.tt, t) {
+		t = types.elem_of(s.tt, t)
+	}
+	return types.kind_of(s.tt, types.elem_of(s.tt, t))
+}
+
+// sel_vec_bin selects a packed element-wise operation on 16-byte vectors.
+@(private)
+sel_vec_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
+	args := ir.inst_args(s.fn, inst)
+	vop := sel_vec_of(op)
+	if vop == .Invalid {
+		sel_fail(s, "unsupported vector operation")
+		return
+	}
+	ek := sel_vec_elem_kind(s, inst.type)
+	if !is_int_scalar_kind(ek) {
+		sel_fail(s, "unsupported vector element type")
+		return
+	}
+	esize := types.size_of(s.tt, types.elem_of(s.tt, inst.type))
+	if vop == .Vec_Shl || vop == .Vec_Shr || vop == .Vec_Shr_A {
+		if esize != 2 && esize != 4 && esize != 8 {
+			sel_fail(s, "unsupported vector shift width")
+			return
+		}
+	}
+	v := sel_vreg(s, inst.result)
+	a := sel_vreg(s, args[0])
+	b := sel_vreg(s, args[1])
+	if s.failed {
+		return
+	}
+	m_emit(s.mir, M_Instr{op = vop, type = inst.type, dst = m_vreg(v), a = m_vreg(a), b = m_vreg(b)})
+}
+
 @(private)
 sel_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 	args := ir.inst_args(s.fn, inst)
+	if sel_is_vec(s, inst.result) || sel_is_vec(s, args[0]) || sel_is_vec(s, args[1]) {
+		sel_vec_bin(s, inst, op)
+		return
+	}
 	if ir.value_class(s.tt, inst.type) == .Pair_Int || ir.value_class(s.tt, s.fn.values[int(args[0])].type) == .Pair_Int || ir.value_class(s.tt, s.fn.values[int(args[1])].type) == .Pair_Int {
 		sel_fail(s, "arithmetic on a 2-word value")
 		return
@@ -363,6 +429,12 @@ sel_bin :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 @(private)
 sel_un :: proc(s: ^Sel, inst: ^ir.Inst, op: M_Op) {
 	args := ir.inst_args(s.fn, inst)
+	if op != .Mov && (sel_is_vec(s, inst.result) || sel_is_vec(s, args[0])) {
+		// Only whole-value copies have a Vec128 encoding; unary arithmetic
+		// on vectors is not selected.
+		sel_fail(s, "unsupported vector unary operation")
+		return
+	}
 	if ir.value_class(s.tt, inst.type) == .Pair_Int || ir.value_class(s.tt, s.fn.values[int(args[0])].type) == .Pair_Int {
 		sel_fail(s, "unary operation on a 2-word value")
 		return
@@ -386,6 +458,15 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	case .Const_Int:
 		v := sel_vreg(s, inst.result)
 		if s.failed {
+			return
+		}
+		if cls := ir.value_class(s.tt, inst.type); cls == .Vec128 {
+			// Only the all-zero vector has an immediate form (pxor).
+			if inst.int_value != 0 {
+				sel_fail(s, "non-zero vector constant")
+				return
+			}
+			m_emit(s.mir, M_Instr{op = .Mov_Imm, type = inst.type, dst = m_vreg(v), imm = 0})
 			return
 		}
 		if cls := ir.value_class(s.tt, inst.type); cls == .Pair_Int || cls == .Pair_Float {
@@ -520,6 +601,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 	case .FNeg: sel_un(s, inst, .FNeg)
 
 	case .ICmp:
+		if sel_is_vec(s, args[0]) || sel_is_vec(s, args[1]) {
+			sel_fail(s, "vector comparison")
+			return
+		}
 		if sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
 			sel_pair_icmp(s, inst)
 			return
@@ -540,6 +625,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 
 	case .FCmp:
+		if sel_is_vec(s, args[0]) || sel_is_vec(s, args[1]) {
+			sel_fail(s, "vector comparison")
+			return
+		}
 		if sel_pair_operand(s, args[0]) || sel_pair_operand(s, args[1]) {
 			sel_fail(s, "comparison of a 2-word value")
 			return
@@ -558,6 +647,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Setcc_F, type = inst.type, dst = m_vreg(v), op2 = inst.op})
 
 	case .Ext:
+		if sel_is_vec(s, inst.result) || sel_is_vec(s, args[0]) {
+			sel_fail(s, "extend of a vector value")
+			return
+		}
 		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
 			sel_fail(s, "extend of a 2-word value")
 			return
@@ -574,6 +667,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Ext, type = inst.type, type2 = s.fn.values[int(args[0])].type, dst = m_vreg(v), a = m_vreg(a), op2 = inst.op & 1})
 
 	case .Trunc:
+		if sel_is_vec(s, inst.result) || sel_is_vec(s, args[0]) {
+			sel_fail(s, "truncate of a vector value")
+			return
+		}
 		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
 			sel_fail(s, "truncate of a 2-word value")
 			return
@@ -590,6 +687,13 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		m_emit(s.mir, M_Instr{op = .Trunc, type = inst.type, dst = m_vreg(v), a = m_vreg(a)})
 
 	case .Bitcast:
+		if (sel_is_vec(s, inst.result) || sel_is_vec(s, args[0])) &&
+		   !(sel_is_vec(s, inst.result) && sel_is_vec(s, args[0])) {
+			// Vector <-> non-vector reinterpretation needs a memory hop the
+			// selector does not build; vector <-> vector is a whole-XMM move.
+			sel_fail(s, "bitcast between a vector and a non-vector value")
+			return
+		}
 		if sel_pair_operand(s, inst.result) || sel_pair_operand(s, args[0]) {
 			// Same-size 2-word reinterpretations (string <-> []u8, ...) are
 			// just a word copy; anything else falls back.
@@ -656,6 +760,18 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		}
 		m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(v), a = m_vreg_word(x, word)})
 
+	case .Vec_Shuffle:
+		if !sel_is_vec(s, inst.result) || !sel_is_vec(s, args[0]) {
+			sel_fail(s, "vec_shuffle of a non-vector value")
+			return
+		}
+		v := sel_vreg(s, inst.result)
+		a := sel_vreg(s, args[0])
+		if s.failed {
+			return
+		}
+		m_emit(s.mir, M_Instr{op = .Vec_Shuffle, type = inst.type, dst = m_vreg(v), a = m_vreg(a), imm = i64(inst.op)})
+
 	case .SIToFP: sel_un(s, inst, .SIToFP)
 	case .UIToFP: sel_un(s, inst, .UIToFP)
 	case .FPToSI: sel_un(s, inst, .FPToSI)
@@ -688,6 +804,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 			sel_pair_load(s, v, p, s.fn.values[int(args[0])].type)
 			return
 		}
+		if ir.value_class(s.tt, inst.type) == .Vec128 {
+			m_emit(s.mir, M_Instr{op = .Load, type = inst.type, dst = m_vreg(v), a = m_vreg(p)})
+			return
+		}
 		if !sel_mem_kind_ok(s, inst.type) {
 			sel_fail(s, "load of unsupported type")
 			return
@@ -707,6 +827,10 @@ sel_inst :: proc(s: ^Sel, inst: ^ir.Inst) {
 		vt := s.fn.values[int(args[1])].type
 		if ir.value_class(s.tt, vt) == .Pair_Int {
 			sel_pair_store(s, p, val, s.fn.values[int(args[0])].type)
+			return
+		}
+		if ir.value_class(s.tt, vt) == .Vec128 {
+			m_emit(s.mir, M_Instr{op = .Store, type = vt, a = m_vreg(p), b = m_vreg(val)})
 			return
 		}
 		if !sel_mem_kind_ok(s, vt) {
@@ -968,14 +1092,15 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 	}
 	// f16 values are integer-classed inside the SSA subset but ABI-passed in
 	// XMM; the cross-bank moves are not built here. Fall back to the direct
-	// emitter for the whole function.
+	// emitter for the whole function. 16-byte SIMD is SSE + SSEUP in one whole
+	// XMM register, which the Vec128 moves handle, so it is not rejected here.
 	for at in arg_types {
-		if sel_kind(s, at) == .F16 || aggregate_has_sseup(s.tt, at) {
+		if sel_kind(s, at) == .F16 || (aggregate_has_sseup(s.tt, at) && ir.value_class(s.tt, at) != .Vec128) {
 			sel_fail(s, "f16/SSEUP call argument")
 			return
 		}
 	}
-	if sel_kind(s, ret_type) == .F16 || aggregate_has_sseup(s.tt, ret_type) {
+	if sel_kind(s, ret_type) == .F16 || (aggregate_has_sseup(s.tt, ret_type) && ir.value_class(s.tt, ret_type) != .Vec128) {
 		sel_fail(s, "f16/SSEUP call result")
 		return
 	}
@@ -1055,6 +1180,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if s.failed {
 			return
 		}
+		if ir.value_class(s.tt, arg_types[i]) == .Vec128 {
+			// One whole XMM word: a single 16-byte store, not per-word moves.
+			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_stack(loc.stack_offset), a = m_vreg(av)})
+			continue
+		}
 		words := int(ra_vreg_words(s.mir, int(av)))
 		if words != loc.words {
 			sel_fail(s, "stack argument word count mismatch")
@@ -1086,6 +1216,11 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 		if loc.float_reg {
 			// A scalar float argument: one XMM word.
 			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_xmm(Xmm(u8(loc.reg_start))), a = m_vreg_word(av, 0), par = par})
+			continue
+		}
+		if ir.value_class(s.tt, arg_types[i]) == .Vec128 {
+			// One whole XMM register carries the vector (SSE + SSEUP).
+			m_emit(s.mir, M_Instr{op = .Mov, type = arg_types[i], dst = m_xmm(Xmm(u8(loc.word_reg[0]))), a = m_vreg(av), par = par})
 			continue
 		}
 		if agg_off[i] >= 0 {
@@ -1218,6 +1353,9 @@ sel_call :: proc(s: ^Sel, inst: ^ir.Inst) {
 				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 0), a = m_xmm(.XMM0), par = par})
 				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg_word(rv, 1), a = m_xmm(.XMM1), par = par})
 			case .Float:
+				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_xmm(.XMM0)})
+			case .Vec128:
+				// 16-byte vector result: the whole value is in XMM0.
 				m_emit(s.mir, M_Instr{op = .Mov, type = inst.type, dst = m_vreg(rv), a = m_xmm(.XMM0)})
 			case:
 				m_emit(s.mir, M_Instr{op = .Normalize, type = inst.type, dst = m_vreg(rv), a = m_gp(.RAX)})
@@ -1399,6 +1537,9 @@ sel_terminator :: proc(s: ^Sel, from: ir.Block_ID, inst: ^ir.Inst) {
 				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM0), a = m_vreg_word(v, 0), par = par})
 				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM1), a = m_vreg_word(v, 1), par = par})
 			case .Float:
+				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM0), a = m_vreg(v)})
+			case .Vec128:
+				// 16-byte vector return: the whole value goes to XMM0.
 				m_emit(s.mir, M_Instr{op = .Mov, type = t, dst = m_xmm(.XMM0), a = m_vreg(v)})
 			case:
 				rt := t

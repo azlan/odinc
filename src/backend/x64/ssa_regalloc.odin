@@ -762,10 +762,20 @@ ra_vreg_words :: proc(fn: ^M_Function, v: int) -> u8 {
 	return 1
 }
 
+// ra_vreg_bytes is the storage size of one vreg: a Vec128 value is one XMM
+// register but 16 bytes of spill slot.
+@(private)
+ra_vreg_bytes :: proc(fn: ^M_Function, v: int) -> int {
+	if fn.vregs[v].class == .Vec128 {
+		return 16
+	}
+	return int(ra_vreg_words(fn, v)) * 8
+}
+
 @(private)
 ra_vreg_is_float :: proc(fn: ^M_Function, v: int) -> bool {
 	class := fn.vregs[v].class
-	return class == .Float || class == .Pair_Float
+	return class == .Float || class == .Pair_Float || class == .Vec128
 }
 
 @(private)
@@ -892,7 +902,7 @@ ra_crossed_calls :: proc(call_positions: []int, start, end: int) -> int {
 ra_spill_seg :: proc(fn: ^M_Function, seg: ^Ra_Seg, slot_list: ^[dynamic]Ra_Slot) {
 	seg.state = .Spilled
 	seg.loc = M_Loc{kind = .Slot}
-	size := int(ra_vreg_words(fn, seg.vreg)) * 8
+	size := ra_vreg_bytes(fn, seg.vreg)
 	for &sl, si in slot_list {
 		if sl.size >= size && sl.end < seg.start {
 			sl.end = seg.end
@@ -1069,8 +1079,7 @@ ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 	alloc.vregs = len(fn.vregs)
 	used := 0
 	for &slot, i in alloc.slots {
-		words := int(ra_vreg_words(fn, i))
-		used = align_up_int(used + words * 8, 8)
+		used = align_up_int(used + ra_vreg_bytes(fn, i), 8)
 		slot = i32(used)
 		alloc.locs[i] = M_Loc{kind = .Slot, slot = slot}
 	}
@@ -1103,6 +1112,11 @@ ra_allocate_spill :: proc(fn: ^M_Function, outgoing: int) -> M_Alloc {
 // ra_remat_kind classifies a value's definition for rematerialization.@(private)
 ra_remat_kind :: proc(fn: ^M_Function, v: int, def_inst: int) -> (Remat_Kind, i64) {
 	if def_inst < 0 || ra_vreg_words(fn, v) != 1 {
+		return .None, 0
+	}
+	// A Vec128 value has no materializable immediate form in MIR: its moves
+	// are whole-register movups, never a folded immediate.
+	if fn.vregs[v].class == .Vec128 {
 		return .None, 0
 	}
 	inst := &fn.insts[def_inst]

@@ -55,10 +55,15 @@ vr_reg_allocatable :: proc(kind: M_Loc_Kind, reg: u8) -> bool {
 @(private)
 vr_loc_valid :: proc(fn: ^M_Function, v: int, loc: M_Loc, state: Ra_Seg_State) -> bool {
 	words := int(ra_vreg_words(fn, v))
+	class := fn.vregs[v].class
 	switch state {
 	case .Remat:
 		return true
 	case .Active:
+		// Bank check: a Vec128 value is one whole XMM register.
+		if class == .Vec128 && loc.kind != .XMM {
+			return false
+		}
 		if !vr_reg_allocatable(loc.kind, loc.reg) {
 			return false
 		}
@@ -72,6 +77,16 @@ vr_loc_valid :: proc(fn: ^M_Function, v: int, loc: M_Loc, state: Ra_Seg_State) -
 		return false
 	}
 	return false
+}
+
+// vr_slot_words is the number of 8-byte words a vreg occupies in a spill slot:
+// a Vec128 value is one register but 16 bytes of slot.
+@(private)
+vr_slot_words :: proc(fn: ^M_Function, v: int) -> int {
+	if fn.vregs[v].class == .Vec128 {
+		return 2
+	}
+	return int(ra_vreg_words(fn, v))
 }
 
 // vr_covers reports whether the segment chain of a vreg has a segment covering
@@ -167,6 +182,9 @@ vr_check_loc_overlap :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]s
 			continue
 		}
 		words := int(ra_vreg_words(fn, seg.vreg))
+		if seg.loc.kind == .Slot {
+			words = vr_slot_words(fn, seg.vreg)
+		}
 		for w in 0 ..< words {
 			key := 0
 			switch seg.loc.kind {
@@ -251,6 +269,9 @@ vr_check_live_set :: proc(fn: ^M_Function, alloc: ^M_Alloc, live: []u64, pos: in
 			continue
 		}
 		words := int(ra_vreg_words(fn, v))
+		if alloc.segs[s].loc.kind == .Slot {
+			words = vr_slot_words(fn, v)
+		}
 		for w in 0 ..< words {
 			reg := w == 0 ? alloc.segs[s].loc.reg : alloc.segs[s].loc.reg2
 			key := vr_enc_loc(alloc.segs[s].loc.kind, w, reg, alloc.segs[s].loc.slot)
@@ -687,8 +708,7 @@ vr_check_linear :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string
 		if seg.state != .Spilled {
 			continue
 		}
-		words := int(ra_vreg_words(fn, seg.vreg))
-		if seg.loc.slot - i32(8 * (words - 1)) < 8 || int(seg.loc.slot) > alloc.frame_size {
+		if int(seg.loc.slot) < ra_vreg_bytes(fn, seg.vreg) || int(seg.loc.slot) > alloc.frame_size {
 			vr_push(errs, "v%d slot %d outside the frame (%d)", seg.vreg, seg.loc.slot, alloc.frame_size)
 		}
 	}
@@ -711,12 +731,12 @@ vr_check_spill :: proc(fn: ^M_Function, alloc: ^M_Alloc, errs: ^[dynamic]string)
 	}
 	prev_end := 0
 	for &slot, i in alloc.slots {
-		words := int(ra_vreg_words(fn, i))
+		bytes := ra_vreg_bytes(fn, i)
 		if int(slot) <= prev_end {
 			vr_push(errs, "spill mode: v%d slot %d overlaps the previous slot", i, slot)
 		}
-		if int(slot) - 8 * (words - 1) < 1 {
-			vr_push(errs, "spill mode: v%d slot %d has no room for %d word(s)", i, slot, words)
+		if int(slot) < bytes {
+			vr_push(errs, "spill mode: v%d slot %d has no room for %d byte(s)", i, slot, bytes)
 		}
 		prev_end = int(slot)
 		if int(slot) > alloc.frame_size {

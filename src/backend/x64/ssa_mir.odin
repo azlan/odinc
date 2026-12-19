@@ -65,6 +65,18 @@ M_Op :: enum u8 {
 	// Float ALU.
 	FAdd, FSub, FMul, FDiv, FNeg,
 
+	// 16-byte SIMD ALU (Vec128 values: one XMM register each). The packed
+	// opcode is derived from `type` (the SIMD type) at encode time.
+	Vec_Add,     // dst = a + b, packed lane add (padd*)
+	Vec_Sub,     // dst = a - b, packed lane subtract (psub*)
+	Vec_And,     // dst = a & b (pand)
+	Vec_Or,      // dst = a | b (por)
+	Vec_Xor,     // dst = a ^ b (pxor)
+	Vec_Shl,     // dst = a << b, packed lane shift left by vector count (psll*)
+	Vec_Shr,     // dst = a >> b, packed lane logical shift right (psrl*)
+	Vec_Shr_A,   // dst = a >> b, packed lane arithmetic shift right (psra*)
+	Vec_Shuffle, // dst = pshufd(a, imm8)
+
 	// Conversions.
 	Ext,     // dst = extend a; type = dst, type2 = src, op2 = 1 when signed
 	Trunc,   // dst = truncate a to type
@@ -235,6 +247,15 @@ m_op_name :: proc(op: M_Op) -> string {
 	case .FMul: return "fmul"
 	case .FDiv: return "fdiv"
 	case .FNeg: return "fneg"
+	case .Vec_Add: return "vec_add"
+	case .Vec_Sub: return "vec_sub"
+	case .Vec_And: return "vec_and"
+	case .Vec_Or: return "vec_or"
+	case .Vec_Xor: return "vec_xor"
+	case .Vec_Shl: return "vec_shl"
+	case .Vec_Shr: return "vec_shr"
+	case .Vec_Shr_A: return "vec_shr_a"
+	case .Vec_Shuffle: return "vec_shuffle"
 	case .Ext: return "ext"
 	case .Trunc: return "trunc"
 	case .Bitcast_Int_Float: return "bitcast_i_f"

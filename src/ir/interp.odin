@@ -756,6 +756,10 @@ interp_load :: proc(it: ^Interp, addr: u64, type_id: types.ID) -> (r: Reg, ok: b
 		interp_error(it, "load of an aggregate value")
 		return {}, false
 	}
+	if cls == .Vec128 {
+		interp_error(it, "load of a 16-byte SIMD value")
+		return {}, false
+	}
 	if cls == .Pair_Int || cls == .Pair_Float {
 		lo, ok1 := mem_read_int(it, addr, 8)
 		hi, ok2 := mem_read_int(it, addr + 8, 8)
@@ -803,6 +807,10 @@ interp_store :: proc(it: ^Interp, addr: u64, type_id: types.ID, r: Reg) -> bool 
 	cls := value_class(tt, type_id)
 	if cls == .Mem {
 		interp_error(it, "store of an aggregate value")
+		return false
+	}
+	if cls == .Vec128 {
+		interp_error(it, "store of a 16-byte SIMD value")
 		return false
 	}
 	if cls == .Pair_Int || cls == .Pair_Float {

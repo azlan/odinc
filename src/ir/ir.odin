@@ -34,6 +34,7 @@ Val_Class :: enum u8 {
 	Pair_Int,   // 2 GP words
 	Pair_Float, // 2 SSE words
 	Mem,        // address of an in-memory object
+	Vec128,     // one 16-byte SIMD value: one XMM register
 }
 
 Inst_Kind :: enum u8 {
@@ -106,6 +107,9 @@ Inst_Kind :: enum u8 {
 	Make_Pair,
 	Pair_Lo,
 	Pair_Hi,
+
+	// 16-byte SIMD (Vec128 values).
+	Vec_Shuffle, // op = imm8 lane selector within one source (pshufd form)
 
 	// Calls.
 	Call,
@@ -219,7 +223,14 @@ value_class :: proc(tt: ^types.Table, id: types.ID) -> Val_Class {
 			return .Pair_Int
 		}
 		return .Int
-	case .Struct, .Array, .Union, .Dynamic, .Simd, .Matrix, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Soa_Pointer:
+	case .Simd:
+		// A 16-byte SIMD value fits one XMM register; wider vectors stay
+		// memory objects until the backend grows multi-register vectors.
+		if size == 16 {
+			return .Vec128
+		}
+		return .Mem
+	case .Struct, .Array, .Union, .Dynamic, .Matrix, .Quaternion64, .Quaternion128, .Quaternion256, .Soa, .Soa_Pointer:
 		return .Mem
 	}
 	if size > 8 {
@@ -482,6 +493,13 @@ pair_lo :: proc(b: ^Builder, type: types.ID, x: Value_ID) -> Value_ID {
 
 pair_hi :: proc(b: ^Builder, type: types.ID, x: Value_ID) -> Value_ID {
 	return unary(b, .Pair_Hi, type, x)
+}
+
+// vec_shuffle shuffles the 4 dword lanes of a 16-byte vector by `imm` (the
+// pshufd immediate: lane i takes source lane (imm >> 2i) & 3).
+vec_shuffle :: proc(b: ^Builder, type: types.ID, x: Value_ID, imm: u8) -> Value_ID {
+	start, n := push_operands(b, []Value_ID{x})
+	return append_inst(b, Inst{kind = .Vec_Shuffle, type = type, op = imm, args_start = start, args_len = n})
 }
 
 fcmp :: proc(b: ^Builder, pred: Cmp_Pred, x, y: Value_ID) -> Value_ID {
