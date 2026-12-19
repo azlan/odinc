@@ -480,6 +480,14 @@ lower_procedure :: proc(tt: ^types.Table, program: ^checked.Program, pd: ^checke
 		return false, l.reason
 	}
 	if !l.terminated {
+		// Falling off the end of the body is an implicit return: pending
+		// defers still run (the explicit .Return path does the same).
+		emit_defers_above(&l, 0)
+		if l.failed {
+			return false, l.reason
+		}
+	}
+	if !l.terminated {
 		if len(pd.stmts) == 0 {
 			// A body can be empty when the frontend pruned it (stdlib procedures
 			// already validated in an earlier run): the procedure is still

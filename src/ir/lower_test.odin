@@ -2406,6 +2406,22 @@ main :: proc() -> int {
 }`,
 	},
 	{
+		// A procedure that falls off the end still runs its pending defers.
+		"defer_fall_off_end",
+		`package main
+zero :: proc(p: ^[2]u64) { p^ = {} }
+f :: proc(p: ^[2]u64) {
+	defer(zero(p))
+	p[0] = 7
+}
+main :: proc() -> int {
+	x: [2]u64
+	f(&x)
+	if x[0] != 0 { return 1 }
+	return 42
+}`,
+	},
+	{
 		// The loop condition of a call iterator is a b32 (integer-backed
 		// boolean): `!cond` must be logical, not a bitwise complement.
 		"for_in_call_b32",
