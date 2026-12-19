@@ -14415,6 +14415,25 @@ resolve_array_len :: proc(tt: ^types.Table, te: ^ast.Type_Expr, diags: ^diag.Lis
 					}
 				}
 			}
+			// A nested local constant of the enclosing generic body
+			// (`K :: int(N-1)`) is pushed as a mangled int substitution
+			// ("K$nested1"): match it by base name, like lookup_int_subst
+			// does for mangled references. The substitution stack is scoped
+			// to the current instantiation, so the value is the right one
+			// (unlike the global name map, which the first instantiation
+			// would fill with another instantiation's value).
+			for si_n := len(tt.int_subst_names) - 1; si_n >= 0; si_n -= 1 {
+				sn_n := tt.int_subst_names[si_n]
+				seg_start := 0
+				for ci_n := 0; ci_n <= len(sn_n); ci_n += 1 {
+					if ci_n == len(sn_n) || sn_n[ci_n] == '$' {
+						if ci_n > seg_start && sn_n[seg_start:ci_n] == te.array_len_name {
+							return tt.int_subst_values[si_n], true
+						}
+						seg_start = ci_n + 1
+					}
+				}
+			}
 			diag.add(diags, te.pos, "unknown array length constant '%s'", te.array_len_name)
 			return 0, false
 		}
